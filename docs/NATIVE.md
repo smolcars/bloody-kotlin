@@ -163,8 +163,12 @@ shared checks.
   discovered test, subtest, skip reason, report and test-only flag. The
   verifier passed 29 conformance cases and the four sharding checks.
   Subtests report through the parent test record without pointer arithmetic.
-- [ ] `entry.blood` and `main.blood` — check startup, arguments and exit
-  status in both builds. Keep the verifier entry out of the shipped CLI.
+- [x] `entry.blood` and `main.blood` — check startup, arguments and exit
+  status in both builds. Only the verifier supplies registration code for
+  test flags, parser fixtures and conformance. The CLI matched 4b on
+  16 startup probes, including rejection of all three test-only flags.
+  The verifier listed CLI tests and passed the 29 conformance and ten
+  foundation cases.
 
 ### 4c · Shared operations
 

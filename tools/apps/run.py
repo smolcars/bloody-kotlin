@@ -57,8 +57,17 @@ def audit(evidence, root, app, digest, reference, exit_code):
     if not evidence.exists():
         raise ValueError(f"Gradle failed ({exit_code}). See the private build log")
     events = [json.loads(line) for line in evidence.read_text().splitlines()]
-    # Element's ordinary unit-test configuration excludes its Paparazzi classes.
-    empty = {":tests:uitests:testDebugUnitTest"} if app == "element" else set()
+    empty = set()
+    if app == "element":
+        # The ordinary test task excludes the Paparazzi screenshot classes.
+        empty.add(":tests:uitests:testDebugUnitTest")
+    if app == "ha":
+        # This module has device tests only. Its empty JVM task still runs.
+        target = ":microwakeword:compileDebugUnitTestKotlin"
+        if not any(e["kind"] == "end" and e["task"] == target and
+                   e["skipped"] == "NO-SOURCE" for e in events):
+            raise ValueError("Expected no local Kotlin tests for the wake-word module")
+        empty.add(":microwakeword:testDebugUnitTest")
     report = inspect(events, root, digest, reference, allow_empty=app == "gallery",
                      exit_code=exit_code, empty_suites=empty)
     if app == "element" and len(report["modules"].get(":tests:uitests:compileDebugUnitTestKotlin", [])) != 7:

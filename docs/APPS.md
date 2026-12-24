@@ -110,6 +110,9 @@ them. A broken test runner or unrelated Gradle error always blocks the run.
 - Home Assistant uses its own [debug setup](https://github.com/home-assistant/android/blob/f90307c61e8ec6316155ca01911018d12d203817/.github/actions/setup-build-env/action.yml#L18-L24).
   The runner copies the public mock Google Services configuration to the
   app, wear and automotive modules. A different local file blocks the run.
+  The [wake-word module](https://github.com/home-assistant/android/blob/f90307c61e8ec6316155ca01911018d12d203817/microwakeword/build.gradle.kts#L47-L50)
+  has only instrumented tests. Require its local test compilation to report
+  `NO-SOURCE` and its unit-test task to execute successfully with zero tests.
 
 ### Tasks on Apple Silicon
 

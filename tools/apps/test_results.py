@@ -1,9 +1,11 @@
+import json
+import unittest.mock
 import unittest
 from tempfile import TemporaryDirectory
 from pathlib import Path
 
 from results import compare, inspect
-from run import record_reference
+from run import audit, record_reference
 
 
 class AuditTest(unittest.TestCase):
@@ -126,6 +128,25 @@ class AuditTest(unittest.TestCase):
                 inspect(self.events[:-1] + [end], self.root, "kc", False, empty_suites={"screenshots"})
         with self.assertRaises(ValueError):
             inspect(self.events[:-2], self.root, "kc", False, empty_suites={"screenshots"})
+
+    def test_wake_word_empty_task_requires_no_unit_test_sources(self):
+        compile_task = ":microwakeword:compileDebugUnitTestKotlin"
+        test_task = ":microwakeword:testDebugUnitTest"
+        self.events.extend([dict(kind="suite", task=test_task),
+                            dict(kind="end", task=test_task, skipped=None, failed=False)])
+        self.events[2].update(version="2.5.0", task="compile")
+        script = unittest.mock.Mock()
+        def check():
+            script.read_text.return_value = "\n".join(json.dumps(e) for e in self.events)
+            return audit(script, self.root, "ha", "kc", True, 0)
+        with self.assertRaises(ValueError):
+            check()
+        self.events.extend([dict(kind="compile", task=compile_task),
+                            dict(kind="end", task=compile_task, skipped="NO-SOURCE", failed=False)])
+        self.assertIn(test_task, check()["suites"])
+        self.events[-1]["skipped"] = "SKIPPED"
+        with self.assertRaises(ValueError):
+            check()
 
     def test_known_empty_suite(self):
         self.events.pop(5)

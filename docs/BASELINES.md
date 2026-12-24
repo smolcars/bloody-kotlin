@@ -104,6 +104,27 @@ JetBrains output below. Investigate any change before accepting the result.
 | `ForYouScreenPopulatedAndLoading_phone_dark_actual.png` | `17413a5a2b7a9bbeed75dcc85b1a552de8fdafbc102feeec74cd9e470e0eab20` |
 | `ForYouScreenPopulatedFeed_phone_actual.png` | `18a0999023fab47de8bf368150d54f9e747cfa828a1a1129c936be3191ae5e3b` |
 
+## Held-out reference builds
+
+These checks use only the JetBrains compiler. Run the finished Blood
+compiler on each of these apps once at the end of Gate 2.
+
+| App | Kotlin tasks | Kotlin inputs | APKs | Pass | Skip | Fail |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Home Assistant | 15 | 1,838 | 1 | 3,695 | 0 | 0 |
+| StreetComplete | 3 | 1,670 | 1 | 2,479 | 1 | 0 |
+
+Home Assistant passed tests in six modules. Its wake-word module has
+instrumented tests only. The local compile reported `NO-SOURCE` and the
+empty test task succeeded, as its build file specifies. The first audit
+flagged the empty task. Rechecking the full run against the pinned module's
+rules accounted for all nine test tasks and matched the XML results.
+
+StreetComplete's Android-only run matched the 2,480 individual results
+from the initial build that also compiled the desktop executable.
+`TracksApiClientImplTest.create works without error` has an upstream
+`@Ignore` because it would upload a track.
+
 ## Fallback check
 
 A two-task Gradle fixture compiled with kotlinc 2.5.0 and then with kc.

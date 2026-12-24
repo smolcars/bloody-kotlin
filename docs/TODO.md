@@ -67,6 +67,12 @@ open item. All paths below the work folder are relative to
   Go passed 5,621 checks with 489 existing skips. All box and diagnostics
   reports matched the baseline. The LibreTube replay now gets past
   Parcelize, with nine errors left at 0015.
+- [x] Patches 0016–0017 unblock the data and source-local modules of
+  Mihon. The app module has six errors left in the first full retry.
+  The Wikipedia replay no longer rejects the inherited private type.
+  Go passed 5,627 checks with 489 existing skips. The first candidate
+  misnamed six companion-extension diagnostics. After narrowing the
+  change, all JetBrains reports matched the baseline.
 - [ ] Reproduce and patch each blocking compiler bug in Go. List upstream candidates.
 - [ ] Pass kc checks, builds and unit tests for noah, Mihon, Wikipedia and LibreTube.
 - [ ] Review Gate 1, report and clean up before porting.

@@ -117,3 +117,20 @@ Omit ignored properties, restore defaults in their original positions
 and preserve the integer marker for empty payloads. Reject ignored
 arguments without defaults. Check the wire format and the following
 parcel with `go test -count=1 ./internal/driver -run '^TestParcelize$'`.
+
+## 0016 · Imported members, factories and delegates
+
+Use the object bound by a renamed import even when a local class has
+the same short name. Keep the companion qualifier for class names.
+Try applicable factory extensions when a nested constructor cannot
+take the arguments. Check private accessor visibility independently
+of field storage, and use the declared type of a mutable property for
+a generic object factory that returns a read-write delegate.
+Run `go test -count=1 ./internal/driver -run '^TestMemberCalls$'`.
+
+## 0017 · Private types in inherited serialized properties
+
+A subclass serializer may need a private serializable type nested in
+an ancestor. Permit that use in generated code within the same package.
+Check a JSON round trip and a rejected source access together with
+`go test -count=1 ./internal/driver -run '^TestSerialization$/^private_nested_property$'`.

@@ -1,0 +1,239 @@
+diff --git a/internal/check/callexpr.go b/internal/check/callexpr.go
+index 5c66d6f1b264c33bff221d25839f32d8a6a20e9d..369d05b026cb966aed6680e8516cadcca0417425 100644
+--- a/internal/check/callexpr.go
++++ b/internal/check/callexpr.go
+@@ -756,7 +756,7 @@ func (c *Checker) callMember(x *syntax.Call, fn *syntax.Member, want types.Type,
+ 	if t, ok := c.javaNestedOrStatic(x, fn, want, sink); ok {
+ 		return t
+ 	}
+-	if cls := c.classRef(fn); cls != nil && !c.companionFunBeatsInner(cls, fn) {
++	if cls := c.classRef(fn); cls != nil && !c.companionFunBeatsInner(cls, fn) && !c.companionFactory(cls, fn, x) {
+ 		if name := c.qualifiedName(fn); name != "" {
+ 			if a := c.lookupAlias(name); a != nil {
+ 				c.recordAlias(x, a)
+@@ -1376,6 +1376,30 @@ func (c *Checker) companionFunBeatsInner(cls *types.ClassSym, fn *syntax.Member)
+ 	return len(c.javaMethods(cls.Outer.Companion, fn.Name)) > 0
+ }
+ 
++// companionFactory reports whether Q.N(...) can call an extension of
++// Q's companion when the nested class N has no applicable constructor.
++func (c *Checker) companionFactory(n *types.ClassSym, fn *syntax.Member, x *syntax.Call) bool {
++	q := c.classRef(fn.X)
++	if q == nil || q.Companion == nil || n.Object || n.Interface {
++		return false
++	}
++	methods := c.extCallees(fn.Name, q.Companion.This())
++	if len(methods) == 0 {
++		return false
++	}
++	n.Ensure()
++	ts := c.argTypes(x)
++	if c.takeTypes(userCtors(n), x, ts) {
++		return false
++	}
++	for _, m := range methods {
++		if c.takeTypes([]*types.FunSym{m.f}, x, ts) {
++			return true
++		}
++	}
++	return false
++}
++
+ // javaNestedOrStatic resolves Q.N(args) of a Java class Q with both a
+ // nested class N and static methods named N, which K2 finds at one level:
+ // of a constructor and a method that both take the arguments with the
+diff --git a/internal/check/class.go b/internal/check/class.go
+index 57cf0080c3730eb9e0173799928534e553f1cbdc..e9c3a5243496cecf84058bd1e47efb9d5ec60634 100644
+--- a/internal/check/class.go
++++ b/internal/check/class.go
+@@ -1770,7 +1770,12 @@ func (c *Checker) superProps(cls *types.ClassSym, name string) []superProp {
+ 			// same name neither hides nor overrides it.
+ 			if p := s.Prop(name); p != nil {
+ 				for p := range altProps(p) {
+-					if p.Private {
++					// Private accessors are methods, so the field-only
++					// Private bit isn't enough. A delegate's storage
++					// never participates in property overrides.
++					vis, _ := propVisibility(p)
++					pd, _ := p.Decl.(*syntax.PropDecl)
++					if p.Private || vis == syntax.Private || pd != nil && pd.DelegateOf != nil {
+ 						continue
+ 					}
+ 					ensureVar(p)
+@@ -1780,7 +1785,6 @@ func (c *Checker) superProps(cls *types.ClassSym, name string) []superProp {
+ 						fd, _ := types.Desc(types.FieldType(p))
+ 						setter = types.SetterJVM(p) + "(" + fd + ")V"
+ 					}
+-					vis, _ := propVisibility(p)
+ 					setterVis := vis
+ 					if pd, ok := p.Decl.(*syntax.PropDecl); ok && pd.SetterVis != syntax.Public {
+ 						setterVis = pd.SetterVis
+diff --git a/internal/check/delegatewant.go b/internal/check/delegatewant.go
+index 8835ffccf76ff5fb87ba9a091307a378e15e9723..88bde414272f2b415de4ddd888baffcb4269c66a 100644
+--- a/internal/check/delegatewant.go
++++ b/internal/check/delegatewant.go
+@@ -74,9 +74,42 @@ func (c *Checker) delegateWant(d *syntax.PropDecl) types.Type {
+ 	if !delegateTyped(p) {
+ 		return noWant
+ 	}
++	// A mutable property's getValue and setValue constrain the value
++	// parameter of ReadWriteProperty in both directions. Fix it before
++	// null can fix it to Nothing? in a call with a callback.
++	if call, ok := d.Init.(*syntax.Call); ok && p.Mutable && len(call.TypeArgs) == 0 {
++		c.constrainDelegateFactory(call, p.Sym.Type)
++	}
+ 	return c.delegateExprWant(d.Init, p.Sym.Type, c.delegateThis(p))
+ }
+ 
++func (c *Checker) constrainDelegateFactory(call *syntax.Call, t types.Type) {
++	m, ok := call.Fun.(*syntax.Member)
++	if !ok || m.Safe {
++		return
++	}
++	cls := c.classRef(m.X)
++	if cls == nil {
++		return
++	}
++	cls.Ensure()
++	if !cls.Object {
++		return
++	}
++	methods := c.javaMethods(cls, m.Name)
++	if len(methods) != 1 {
++		return
++	}
++	f := methods[0]
++	ensureFun(f)
++	r := f.Ret
++	if r.K == types.Class && r.C.Name == "kotlin/properties/ReadWriteProperty" && r.A.Len() == 2 && len(f.TypeParams) == 1 {
++		if v := r.A.Get(1).T; v.IsParam() && v.Param() == f.TypeParams[0] {
++			call.TypeArgs = []*syntax.TypeArg{{P: call.P, Type: &syntax.TypeRef{P: call.P, Known: &t}}}
++		}
++	}
++}
++
+ // delegateTyped reports whether delegated property p's type is declared.
+ func delegateTyped(p *syntax.PropDecl) bool {
+ 	return p != nil && p.Sym != nil && p.Sym.Resolved && p.Type != nil && p.Sym.Type.K != types.Invalid
+diff --git a/internal/check/java.go b/internal/check/java.go
+index 43d93b1ddecdcfa7cae84397342b1bc490262915..e865d1dcea94d655de0bf763e7c9a2ae0e26018e 100644
+--- a/internal/check/java.go
++++ b/internal/check/java.go
+@@ -2974,6 +2974,13 @@ func (c *Checker) libraryPackageVar(x *syntax.Member) *types.VarSym {
+ func (c *Checker) classRef(x syntax.Expr) *types.ClassSym {
+ 	switch x := x.(type) {
+ 	case *syntax.Ident:
++		// The object of an imported member has already been bound.
++		// Its display name may also name a nested class at the call.
++		// A class name that stands for its companion still qualifies
++		// companion extensions on the class.
++		if x.Object != nil && x.Name == x.Object.DisplayName() {
++			return x.Object
++		}
+ 		if c.isVar(x.Name) {
+ 			return nil
+ 		}
+diff --git a/internal/driver/members_regression_test.go b/internal/driver/members_regression_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..1530134661c750c909eb9c39af12d45df861a78d
+--- /dev/null
++++ b/internal/driver/members_regression_test.go
+@@ -0,0 +1,18 @@
++package driver
++
++import "testing"
++
++func TestMemberCalls(t *testing.T) {
++	if stdlib() == "" {
++		t.Skip("need Kotlin standard library")
++	}
++	for _, name := range []string{"Factory", "HiddenDelegate", "Observable", "RenamedObject"} {
++		t.Run(name, func(t *testing.T) {
++			main := name + "Kt"
++			if name == "RenamedObject" {
++				main = "nested." + main
++			}
++			checkedProgram(t, Options{ClassPath: []string{stdlib()}}, "testdata/"+name+".kt", main)
++		})
++	}
++}
+diff --git a/internal/driver/testdata/Factory.kt b/internal/driver/testdata/Factory.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..f6e007dc6117c66303700e657252b835a7d6703f
+--- /dev/null
++++ b/internal/driver/testdata/Factory.kt
+@@ -0,0 +1,11 @@
++sealed interface Store {
++    class Disk(val path: () -> String) : Store
++    companion object
++}
++fun Store.Companion.Disk(dir: String, file: String) = Store.Disk { dir + "/" + file }
++fun Store.Companion.Disk(path: String) = Store.Disk { path }
++fun main() {
++    check(Store.Disk("home", "db").path() == "home/db")
++    check(Store.Disk("file").path() == "file")
++    check(Store.Disk { "local" }.path() == "local")
++}
+diff --git a/internal/driver/testdata/HiddenDelegate.kt b/internal/driver/testdata/HiddenDelegate.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..2d62b073550671617022e4d68b781253f59ae789
+--- /dev/null
++++ b/internal/driver/testdata/HiddenDelegate.kt
+@@ -0,0 +1,15 @@
++open class Base {
++    private val label by lazy { "base" }
++    private val length get() = label.length
++    fun first() = label + length
++}
++class Child : Base() {
++    private val label by lazy { "child" }
++    private val length get() = label.length
++    fun second() = label + length
++}
++fun main() {
++    val x = Child()
++    check(x.first() == "base4")
++    check(x.second() == "child5")
++}
+diff --git a/internal/driver/testdata/Observable.kt b/internal/driver/testdata/Observable.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..516be114b3d0968b5bcd37fe13e1b79ce12e2263
+--- /dev/null
++++ b/internal/driver/testdata/Observable.kt
+@@ -0,0 +1,15 @@
++import kotlin.properties.Delegates
++
++class Box<T : Any> {
++    val changes = mutableListOf<Int>()
++    var data: List<T>? by Delegates.observable(null) { _, old, new ->
++        changes.add((old?.size ?: 0) + (new?.size ?: 0))
++    }
++}
++fun main() {
++    val b = Box<String>()
++    b.data = listOf("a", "b")
++    b.data = listOf("z")
++    b.data = null
++    check(b.changes == listOf(2, 3, 1))
++}
+diff --git a/internal/driver/testdata/RenamedObject.kt b/internal/driver/testdata/RenamedObject.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..3488e80cc383ba793ff8c54ded6447d63762477e
+--- /dev/null
++++ b/internal/driver/testdata/RenamedObject.kt
+@@ -0,0 +1,15 @@
++package nested
++import nested.Archive.valid as isValid
++object Archive {
++    fun valid(value: Int) = value > 1
++}
++sealed interface Format {
++    data class Archive(val value: Int) : Format
++    companion object {
++        fun select(x: Int) = if (isValid(x)) Archive(x) else null
++    }
++}
++fun main() {
++    check(Format.select(1) == null)
++    check(Format.select(2) == Format.Archive(2))
++}

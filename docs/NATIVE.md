@@ -767,6 +767,18 @@ We also ran the usual order, the reverse twice, then the usual order
 on four fresh copies of 4c. Putting the workspace check first moved
 the median combined time from 26.4 to 26.2 seconds and raised median
 check RSS from 5,816 to 6,986 MiB. Keep the existing order and checks.
-The next target is the cost of evaluating chains of typed field
-positions. Keep the alignment, aliasing and recovery checks when
-changing that representation.
+
+### Field evaluation in 4d
+
+We kept the owner and value types on all 5,104 field selectors and
+changed each constant into an inline function. Two rounds of constants,
+functions, functions, constants used fresh workspaces and caches with
+four workers. All 47 tests ran on each copy. The median workspace check
+fell by 4.54 seconds. All 34 CLI comparisons with 4c also matched.
+
+| Step | Fields | Wall (s) | CPU (s) | Peak RSS (MiB) |
+| --- | --- | ---: | ---: | ---: |
+| Native tests | Constants | 6.03 | 13.88 | 3,082 |
+| Native tests | Functions | 5.94 | 13.78 | 3,095 |
+| Workspace check | Constants | 20.56 | 53.81 | 5,829 |
+| Workspace check | Functions | 16.02 | 40.58 | 5,653 |

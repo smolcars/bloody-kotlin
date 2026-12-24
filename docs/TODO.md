@@ -611,7 +611,7 @@ Use the [migration checklist](NATIVE.md) for individual tasks and evidence.
   their keys and values can survive collection without the old storage.
   Repeat the full verification before closing Phase 4.
 - [ ] Reduce the [4c workspace check regression](NATIVE.md#phase-4c-ci).
-  Profile typed field layout evaluation before changing the workflow.
+  Inline selectors cut the local median from 20.56 to 16.02 seconds.
   Keep every check and compare with the original 56-second job budget.
 
 ## Phase 5 · Kotlin compatibility

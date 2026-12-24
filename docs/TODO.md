@@ -1,0 +1,49 @@
+# Work log
+
+Use the [plan](PLAN.md) for scope and pass criteria. Resume at the first
+open item. All paths below the work folder are relative to
+`$BLOODY_KOTLIN_WORK`.
+
+## 0 · Reference builds
+
+- [x] Record project rules, pins, gates and concurrency limits.
+- [x] Check out all ten [app commits](apps.tsv) independently and verify
+  their remotes, revisions and Gradle roots. Use a project-owned SDK copy.
+- [ ] Record licenses and third-party notices.
+- [ ] Check the unmodified kc test suite and document skips.
+- [ ] Build the reference runner. Prove compiler coverage and test comparison
+  with both successful and deliberately failed runs.
+- [ ] Save kotlinc 2.5.0 builds and per-test baselines for the eight apps.
+- [ ] Verify the two held-out reference builds. Confirm all ten builds are
+  independent of earlier temporary copies and notify their owner.
+- [ ] Review the phase, report resource use and clean up.
+
+## 1a · Unmodified Go compiler
+
+- [ ] Run pinned kc on each of the eight apps. Record failures by cause.
+- [ ] Review the phase, report and clean up.
+
+## 1b · Gate 1
+
+- [ ] Reproduce and patch each blocking compiler bug in Go. List upstream candidates.
+- [ ] Pass kc checks, builds and unit tests for noah, Mihon, Wikipedia and LibreTube.
+- [ ] Review Gate 1, report and clean up before porting.
+
+## 2a · Package translation
+
+- [ ] Bring in the pinned translator and runtime, generate the escape list and check for translation errors.
+- [ ] Compare package tests through parsing, type checking and JVM output.
+- [ ] Review the phase, report and clean up.
+
+## 2b · Compiler parity
+
+- [ ] Verify a clean Blood build and reproducible translation.
+- [ ] Match per-test results on kc's tests, Kotlin box tests and diagnostics.
+- [ ] Review the phase, report and clean up.
+
+## 2c · Gate 2
+
+- [ ] Verify all eight Blood builds, unit tests and emulator launches.
+- [ ] Record comparable timings and peak memory. Try each held-out app once.
+- [ ] Review Gate 2 and clean up. Report evidence, exceptions and the proposed
+  transition to maintaining Blood. Stop before optimization.

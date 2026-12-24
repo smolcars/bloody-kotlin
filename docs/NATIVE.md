@@ -125,8 +125,10 @@ shared checks.
   environment. Each scratch frame is released on normal scope exit.
   Runtime recovery still unwinds panics. The formatter and test reporter
   keep their existing interfaces at the boundary.
-- [ ] `syntax`, `psi` and `javasrc` — token positions, error recovery, syntax
-  trees, Java source discovery and malformed inputs.
+- [x] `syntax`, `psi` and `javasrc` — token positions, error recovery, syntax
+  trees, Java source discovery and malformed inputs. The release verifier
+  passed all 239 syntax, 38 PSI and 16 Java source cases. Parser captures
+  share the syntax tree handles for the lifetime of their owner.
 - [x] Give the classpath name filter pointer-free storage. The
   unchanged analysis retention case passed three times and all 21
   classpath tests passed. The allocator trace identified filter data

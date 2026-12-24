@@ -134,3 +134,24 @@ A subclass serializer may need a private serializable type nested in
 an ancestor. Permit that use in generated code within the same package.
 Check a JSON round trip and a rejected source access together with
 `go test -count=1 ./internal/driver -run '^TestSerialization$/^private_nested_property$'`.
+
+## 0018 · Java arrays and callback arguments
+
+Keep the dimensions of Java arrays in method arguments and match an
+override against invariant arrays. Accept a callback instance at a
+flexible Java type argument while retaining the nullable parameter for
+an inferred lambda. Reject a callback for a different class.
+Run `go test -count=1 ./internal/driver -run '^TestJavaArrayAndCallbackParameters$|^TestErrors$/^javaNullForFlexibleParam$'`.
+
+## 0019 · Integral lambda results
+
+Use the constrained integral type for signed literals in a lambda and
+its branches. Exercise both branches and check the unboxed result on
+the JVM with `go test -count=1 ./internal/driver -run '^TestJvmResults$'`.
+
+## 0020 · Raw Parcelize elements
+
+Handle the nullable return type of Android's readValue when reading a
+raw element into a collection of Any. Preserve each element's value
+and runtime class. Check the heterogeneous round trip with
+`go test -count=1 ./internal/driver -run '^TestParcelize$'`.

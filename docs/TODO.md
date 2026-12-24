@@ -73,6 +73,11 @@ open item. All paths below the work folder are relative to
   Go passed 5,627 checks with 489 existing skips. The first candidate
   misnamed six companion-extension diagnostics. After narrowing the
   change, all JetBrains reports matched the baseline.
+- [x] Patches 0018–0020 build LibreTube debug with both Kotlin tasks,
+  504 source inputs and all nine tests passing. A first attempt at
+  Java callbacks lost unsafe-call diagnostics. The corrected candidate
+  matches all eight JetBrains reports, with 5,631 Go tests passing,
+  489 existing skips and no missing tests. Repeat on the final compiler.
 - [ ] Reproduce and patch each blocking compiler bug in Go. List upstream candidates.
 - [ ] Pass kc checks, builds and unit tests for noah, Mihon, Wikipedia and LibreTube.
 - [ ] Review Gate 1, report and clean up before porting.

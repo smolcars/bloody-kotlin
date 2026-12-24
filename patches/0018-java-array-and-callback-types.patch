@@ -1,0 +1,239 @@
+diff --git a/internal/check/api.go b/internal/check/api.go
+index e2b6678d1dbf8dfc89e10c81bfe435b157119b93..a64d6a7405a363e0dc6e902548d6c54c2e0be4c7 100644
+--- a/internal/check/api.go
++++ b/internal/check/api.go
+@@ -199,7 +199,7 @@ func (l *Library) JavaMethods(name string, owner *types.ClassSym) []*types.FunSy
+ 			continue
+ 		}
+ 		for _, p := range f.Params {
+-			p.Type = javaParam(p.Type)
++			p.Type = javaArray(p.Type)
+ 		}
+ 		out = append(out, f)
+ 	}
+diff --git a/internal/check/call.go b/internal/check/call.go
+index 0e6c80e79a7fcab897caccc562e4c251582e9589..24e7f447a4e29e8aef15e5e0e73cbbd03a88714c 100644
+--- a/internal/check/call.go
++++ b/internal/check/call.go
+@@ -13,6 +13,34 @@ import (
+ 	"github.com/barteo/kotlin-compiler-go/internal/types"
+ )
+ 
++// javaCallArguments preserves the flexible occurrence of T! inside
++// a Java parameter like Listener<Box<T>> for an explicit call argument
++// T = X?. A lambda still infers X? for its parameter, as does an
++// occurrence with an explicitly nullable bound or a receiver-supplied T.
++func javaCallArguments(raw types.Type, params []*types.TypeParamSym, sub types.Subst) types.Subst {
++	var out types.Subst
++	raw.Has(func(t types.Type) bool {
++		if t.K != types.TypeParam || !t.P || !slices.Contains(params, t.Param()) {
++			return false
++		}
++		p := t.Param()
++		a := sub[p]
++		if p.JavaNullableBound || p.JavaNotNull || a.V != types.Inv || !a.T.N || a.T.P || a.T.K == types.Null || a.T.K == types.Nothing || a.T.IsParam() {
++			return false
++		}
++		if out == nil {
++			out = maps.Clone(sub)
++		}
++		a.T = a.T.Platform()
++		out[p] = a
++		return false
++	})
++	if out != nil {
++		return out
++	}
++	return sub
++}
++
+ // callee is a function a call may resolve to. recv maps the type
+ // parameters of the class declaring it to the receiver's type arguments;
+ // tparams are the parameters the call infers or takes explicitly: the
+@@ -2149,7 +2177,12 @@ func (c *Checker) resolve1(x *syntax.Call, cands []callee, want types.Type, sink
+ 			} else if cs := capturedSubst(cd.sub, cl.recv, cl.argType(j, x.Args), x.Args[j]); cs != nil {
+ 				cd.params[j] = cs.ApplyIn(cl.argType(j, x.Args))
+ 			} else {
+-				cd.params[j] = cd.sub.ApplyParam(cl.argType(j, x.Args))
++				raw := cl.argType(j, x.Args)
++				sub := cd.sub
++				if _, lambda := x.Args[j].(*syntax.Lambda); !lambda && cd.explicit && raw.K == types.Class && raw.A != nil && cl.f.Owner != nil && isJavaClass(cl.f.Owner) {
++					sub = javaCallArguments(raw, cl.tparams, sub)
++				}
++				cd.params[j] = sub.ApplyParam(raw)
+ 			}
+ 			// A T? or a Java T! that is Unit takes null: Unit?.
+ 			cd.params[j] = c.unitResult(cl.argType(j, x.Args), cd.params[j])
+diff --git a/internal/check/class.go b/internal/check/class.go
+index e9c3a5243496cecf84058bd1e47efb9d5ec60634..3dae5607e720d3128d34d30d5824a0d90240fc28 100644
+--- a/internal/check/class.go
++++ b/internal/check/class.go
+@@ -1322,7 +1322,7 @@ func (c *Checker) sameParams(rt types.Type, f, g *types.FunSym) bool {
+ 			}
+ 			continue
+ 		}
+-		if !c.sameType(ft, gt) && !c.sameType(ft, invArray(gt)) && !(java && descOf(ft) == descOf(gt)) {
++		if !c.sameType(ft, gt) && !(g.Owner != nil && isJavaClass(g.Owner) && c.sameType(ft, invariantArray(gt))) && !(java && descOf(ft) == descOf(gt)) {
+ 			return false
+ 		}
+ 		if !java && nestedDNNFlex(ft, gt, false) {
+@@ -1434,16 +1434,6 @@ func mapTypeArgs(t types.Type, f func(types.Type) types.Type) types.Type {
+ 	return t
+ }
+ 
+-// invArray returns the type of a Java method's array parameter, T[], which
+-// Kotlin sees as Array<(out) T>!, as Array<T>!: an override may declare
+-// either.
+-func invArray(t types.Type) types.Type {
+-	if !t.P || t.K != types.Class || t.C != types.ArrayClass || t.A.Get(0).V != types.Out {
+-		return t
+-	}
+-	return types.GenericType(t.C, []types.Arg{{T: t.A.Get(0).T}}).Platform()
+-}
+-
+ // sameBounds reports whether the type parameters of methods f and g,
+ // whose types sameParams maps by fs and gs, have the same upper bounds,
+ // in any order: functions that differ only in them are overloads, as
+diff --git a/internal/check/java.go b/internal/check/java.go
+index e865d1dcea94d655de0bf763e7c9a2ae0e26018e..60c2307b6a7b0723d47edd0c669b66382c16252f 100644
+--- a/internal/check/java.go
++++ b/internal/check/java.go
+@@ -603,7 +603,7 @@ func (t *classTable) load(cls *types.ClassSym) {
+ 			ok = t.methodSignature(f, cls, sig, len(f.Params), m.BoundAnnotations, m.TypeNulls, marked)
+ 		}
+ 		for _, p := range f.Params {
+-			p.Type = javaParam(p.Type)
++			p.Type = javaArray(p.Type)
+ 		}
+ 		if off := len(f.Params) - len(m.ParamNames); len(m.ParamNames) > 0 && off >= 0 {
+ 			// A Java source's names, by the last parameters: an inner
+@@ -1391,15 +1391,6 @@ func (t *classTable) signature(f *types.FunSym, d string, classFile bool) bool {
+ 	return ok && rok
+ }
+ 
+-// javaParam returns the type of a Java method's parameter as Kotlin sees
+-// it: an array parameter, T[], also takes arrays of subtypes of T.
+-func javaParam(t types.Type) types.Type {
+-	if t.K != types.Class || t.C != types.ArrayClass || t.A.Get(0).V != types.Inv {
+-		return t
+-	}
+-	return types.GenericType(t.C, []types.Arg{{V: types.Out, T: t.A.Get(0).T}}).Platform()
+-}
+-
+ // javaArray returns a Java array type, T[] as Kotlin sees it, Array<(out)
+ // T>!, as the type of what it takes: an array of T's subtypes, and so on
+ // for the arrays it holds, Array<(out) Array<(out) E>!>! for E[][].
+diff --git a/internal/driver/arrays_regression_test.go b/internal/driver/arrays_regression_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..c5c056f746f0418f88a029641ba269d0a47caff8
+--- /dev/null
++++ b/internal/driver/arrays_regression_test.go
+@@ -0,0 +1,26 @@
++package driver
++
++import (
++	"os/exec"
++	"testing"
++)
++
++func TestJavaArrayAndCallbackParameters(t *testing.T) {
++	javac, err := exec.LookPath("javac")
++	if err != nil || stdlib() == "" {
++		t.Skip("need javac and Kotlin standard library")
++	}
++	const dir = "testdata/interop/"
++	dep := t.TempDir()
++	if out, err := exec.Command(javac, "-d", dep, dir+"Matrix.java", dir+"Player.java", dir+"NotNull.java").CombinedOutput(); err != nil {
++		t.Fatalf("javac: %v\n%s", err, out)
++	}
++	opts := Options{ClassPath: []string{stdlib(), dep}, OutDir: t.TempDir()}
++	for _, name := range []string{"Arrays", "Callback"} {
++		t.Run(name, func(t *testing.T) {
++			checkedProgram(t, opts, dir+name+".kt", name+"Kt")
++		})
++	}
++	files := []string{dir + "BadCallback.kt"}
++	checkErrors(t, files, Compile(files, opts))
++}
+diff --git a/internal/driver/testdata/interop/Arrays.kt b/internal/driver/testdata/interop/Arrays.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..6a9b1aed81654db34e199bd583a1ac84ed3988eb
+--- /dev/null
++++ b/internal/driver/testdata/interop/Arrays.kt
+@@ -0,0 +1,11 @@
++class Impl : Matrix() {
++    override fun select(entries: Array<String?>) { entries[0] = "ok" }
++    override fun load(parts: Array<out Array<out IntArray>>): Int = super.load(parts)
++    fun verify() {
++        val data = arrayOfNulls<String>(1)
++        select(data)
++        check(data.first() == "ok")
++        check(load(arrayOf(arrayOf(intArrayOf(7)))) == 7)
++    }
++}
++fun main() = Impl().verify()
+diff --git a/internal/driver/testdata/interop/BadCallback.kt b/internal/driver/testdata/interop/BadCallback.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..9b03a140776b47d236fe604ffb38ec346457de6e
+--- /dev/null
++++ b/internal/driver/testdata/interop/BadCallback.kt
+@@ -0,0 +1,9 @@
++class Track : Player.Track
++class Different : Player.Track
++class Wrong : Player.Callback<Player<Different>> {
++    override fun got(r: Player<Different>) {}
++    fun load() = Player<Track?>(Track(), this) // ERROR type mismatch
++}
++fun unsafe() {
++    Player.observe<String?> { it.length } // ERROR only safe
++}
+diff --git a/internal/driver/testdata/interop/Callback.kt b/internal/driver/testdata/interop/Callback.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..b1d759b67d1f27e293f9ba10e0699032141ed5fe
+--- /dev/null
++++ b/internal/driver/testdata/interop/Callback.kt
+@@ -0,0 +1,11 @@
++class Audio : Player.Track
++class Listener : Player.Callback<Player<Audio>> {
++    var received = false
++    override fun got(r: Player<Audio>) { received = true }
++    fun run() = Player<Audio?>(Audio(), this)
++}
++fun main() {
++    val listener = Listener()
++    listener.run()
++    check(listener.received)
++}
+diff --git a/internal/driver/testdata/interop/Matrix.java b/internal/driver/testdata/interop/Matrix.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..008fa00241b7fc397be4be7a93a91ee088283d2d
+--- /dev/null
++++ b/internal/driver/testdata/interop/Matrix.java
+@@ -0,0 +1,4 @@
++public abstract class Matrix {
++    public abstract void select(@org.jetbrains.annotations.NotNull String[] entries);
++    protected int load(int[][][] parts) { return parts[0][0][0]; }
++}
+diff --git a/internal/driver/testdata/interop/NotNull.java b/internal/driver/testdata/interop/NotNull.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..28ee8394998921b088d014dd56edaea94edbc3e8
+--- /dev/null
++++ b/internal/driver/testdata/interop/NotNull.java
+@@ -0,0 +1,5 @@
++package org.jetbrains.annotations;
++import java.lang.annotation.*;
++@Retention(RetentionPolicy.CLASS)
++@Target(ElementType.PARAMETER)
++public @interface NotNull {}
+diff --git a/internal/driver/testdata/interop/Player.java b/internal/driver/testdata/interop/Player.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..f924ed49bf108e5a0c6b830cbec4626e285f2578
+--- /dev/null
++++ b/internal/driver/testdata/interop/Player.java
+@@ -0,0 +1,6 @@
++public class Player<T extends Player.Track> {
++    public interface Track {}
++    public interface Callback<R> { void got(R r); }
++    public static <U> void observe(Callback<U> callback) {}
++    public Player(T source, Callback<Player<T>> callback) { callback.got(this); }
++}

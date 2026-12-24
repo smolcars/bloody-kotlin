@@ -141,12 +141,15 @@ shared checks.
 - [x] `types` — canonical identities, substitutions, nullability and cycles.
   The four type tests and all 855 checker tests passed. Canonical symbols
   still belong to the traced heap and keep their original identities.
-- [ ] `check` — compare all diagnostic details after each group.
-  - [ ] Declaration lookup, imports, symbols and scopes.
-  - [ ] Subtyping, constraints, inference and overload resolution.
-  - [ ] Expressions, receivers, lambdas, operators and smart casts.
-  - [ ] Control flow, initialization, visibility and warnings.
-  - [ ] Annotation and plugin checks, including Compose and serialization.
+- [x] `check` — compare all diagnostic details after each group.
+  The first pass applied the same scope and capture changes to all five
+  areas. All 855 checker cases passed. All eight Kotlin reports matched
+  the frozen results, including individual marks and warning details.
+  - [x] Declaration lookup, imports, symbols and scopes.
+  - [x] Subtyping, constraints, inference and overload resolution.
+  - [x] Expressions, receivers, lambdas, operators and smart casts.
+  - [x] Control flow, initialization, visibility and warnings.
+  - [x] Annotation and plugin checks, including Compose and serialization.
 - [x] `analysis`, `kaops` and `interop` — symbol lifetimes, facts, optional
   dumps and invalidation. The first run matched 77 analysis, 93 analysis
   API and 12 operation cases, including six existing skips. Recheck

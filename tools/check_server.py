@@ -11,8 +11,9 @@ import subprocess
 import sys
 import tempfile
 import time
+import zipfile
 
-from apps.artifacts import COMPILER, ROOT, digest, verified_origin, workspace
+from apps.artifacts import COMPILER, ROOT, digest, isolate, verified_origin, workspace
 
 
 def program(root, count):
@@ -56,7 +57,7 @@ def sampler(pid):
     return sample
 
 
-def request(server, sample, args):
+def exchange(server, sample, args):
     cpu, rss = sample()
     start = time.perf_counter()
     server.stdin.write(json.dumps(args) + "\n")
@@ -70,10 +71,20 @@ def request(server, sample, args):
     if not line:
         raise RuntimeError("Server closed before answering")
     end, after = sample()
-    reply = json.loads(line)
+    return json.loads(line), (wall, end - cpu, max(rss, after))
+
+
+def request(server, sample, args):
+    reply, metrics = exchange(server, sample, args)
     if reply != {"code": 0, "out": ""}:
         raise RuntimeError(f"Unexpected reply {reply!r}")
-    return wall, end - cpu, max(rss, after)
+    return metrics
+
+
+def run_jvm(root, cp, main):
+    args = ["java", "-XX:-UsePerfData", "-Djava.io.tmpdir=" + os.environ["TMPDIR"],
+            "-Duser.home=" + os.environ["HOME"], "-Xverify:all", "-cp", cp, main]
+    return subprocess.check_output(args, cwd=root, text=True, timeout=60).strip()
 
 
 def protocol(binary, root):
@@ -93,16 +104,27 @@ def protocol(binary, root):
     for i in (1, 2):
         name = f"Lib{i}.kt"
         (root / name).write_text(f'package example\nconst val value = {i}\n')
-        add(name, f"lib{i}")
+        add(name, f"built{i}")
+        # Directory entries bypass the shared cache. Each jar creates
+        # a distinct key, forcing eviction with a single cache slot.
+        classes = root / f"lib{i}"
+        subprocess.run([binary, "-classpath", lib, "-jvm-target", "17", "-d", classes, name],
+                       cwd=root, check=True, timeout=60)
+        with zipfile.ZipFile(root / f"lib{i}.jar", "x") as jar:
+            for file in classes.rglob("*"):
+                if file.is_file():
+                    jar.write(file, file.relative_to(classes))
 
-    for i, version in enumerate((1, 1, 2, 1)):
-        output = f"client{i}"
-        cp = f"lib{version}{os.pathsep}{lib}"
-        add("Client.kt", output, cp)
-        outputs.append((os.pathsep.join((output, cp)), version))
-        if i == 1:
-            add("Bad.kt", "bad")
-            expected[-1] = {"code": 1, "out": "Bad.kt:1:12: type mismatch: inferred type is String but Int was expected\n"}
+    for kind in ("directory", "jar"):
+        for i, version in enumerate((1, 1, 2, 1)):
+            output = f"{kind}{i}"
+            entry = f"lib{version}.jar" if kind == "jar" else f"built{version}"
+            cp = entry + os.pathsep + lib
+            add("Client.kt", output, cp)
+            outputs.append((os.pathsep.join((output, cp)), version))
+            if i == 1:
+                add("Bad.kt", f"bad{kind}")
+                expected[-1] = {"code": 1, "out": "Bad.kt:1:12: type mismatch: inferred type is String but Int was expected\n"}
 
     # Include whitespace and an unterminated final line. Read-ahead in the
     # server's buffered reader must survive a collection on an earlier line.
@@ -111,8 +133,7 @@ def protocol(binary, root):
     if result.returncode or result.stderr or [json.loads(x) for x in result.stdout.splitlines()] != expected:
         raise RuntimeError(f"Pipeline failed: {result!r}")
     for cp, version in outputs:
-        got = subprocess.check_output(["java", "-Xverify:all", "-cp", cp, "ClientKt"], cwd=root, text=True)
-        if got.strip() != str(version):
+        if run_jvm(root, cp, "ClientKt") != str(version):
             raise RuntimeError("Stale constant after switching libraries")
 
     malformed = subprocess.run(cmd, input="{\n", cwd=root, text=True, capture_output=True, timeout=15)
@@ -139,6 +160,35 @@ def server(binary, root):
             raise RuntimeError("Server did not finish cleanly")
 
 
+def threads(pid):
+    if sys.platform == "darwin":
+        listing = subprocess.check_output(["ps", "-M", "-p", str(pid), "-o", "pid="])
+        return len(listing.splitlines())
+    return len(list(Path(f"/proc/{pid}/task").iterdir()))
+
+
+def syntax_errors(binary, root):
+    """Repeated lowerer bailouts must release their recovery helpers."""
+    (root / "Syntax.kt").write_text("fun foo() = @\n")
+    args = ["-no-jdk", "-j", "1", "-d", "out", "Syntax.kt"]
+    diagnostic = ("Syntax.kt:1:13: Expected annotation identifier after '@'\n"
+                  "Syntax.kt:1:14: Expecting an element\n")
+    with server(binary, root) as (proc, sample):
+        counts = []
+        for _ in range(24):
+            reply, _ = exchange(proc, sample, args)
+            if reply != {"code": 1, "out": diagnostic}:
+                raise RuntimeError(f"Unexpected syntax diagnostic {reply!r}")
+            counts.append(threads(proc.pid))
+        print("Threads after syntax errors (first, last, peak)", counts[0], counts[-1], max(counts))
+        if max(counts[6:]) > max(counts[:6]) + 8:
+            raise RuntimeError("Syntax errors kept spawning permanent workers")
+        (root / "Syntax.kt").write_text("fun foo() = 1\n")
+        request(proc, sample, args)
+        if not (root / "out/SyntaxKt.class").is_file():
+            raise RuntimeError("Missing output after fixing the syntax error")
+
+
 def peak_growth(rows):
     # Compare the whole run with the first three post-warmup peaks. Looking
     # only at the last sample could hide a spike or late memory pressure.
@@ -160,10 +210,7 @@ def benchmark(root, binaries, count, rounds):
                 row = request(*clients[name], ["-d", folder, *args])
                 records[name].append(row)
                 print(name, i + 1, *(round(x, 4) for x in row), flush=True)
-                result = subprocess.check_output(["java", "-Xverify:all", "-cp",
-                                                  folder + os.pathsep + str(stdlib), "MainKt"],
-                                                 cwd=root, text=True, timeout=60)
-                if result.strip() != expected:
+                if run_jvm(root, folder + os.pathsep + str(stdlib), "MainKt") != expected:
                     raise RuntimeError("Wrong program result")
     if count == 300:
         return
@@ -185,6 +232,9 @@ if __name__ == "__main__":
     options = parser.parse_args()
     if options.rounds < 9:
         parser.error("Need at least nine rounds")
+    kotlin = os.environ["KOTLIN_HOME"]
+    isolate(work)
+    os.environ["KOTLIN_HOME"] = kotlin
     candidate = work / "bin" / COMPILER
     origin = verified_origin(work)
     binaries = {}
@@ -195,10 +245,11 @@ if __name__ == "__main__":
     binaries["candidate"] = candidate
     with tempfile.TemporaryDirectory(dir=work / "tmp") as tmp:
         root = Path(tmp)
-        for stage in ("warm", "large", "protocol"):
+        for stage in ("warm", "large", "protocol", "syntax"):
             (root / stage).mkdir()
         benchmark(root / "warm", binaries, 30, options.rounds)
         benchmark(root / "large", {"candidate": candidate}, 300, 2)
         protocol(candidate, root / "protocol")
+        syntax_errors(candidate, root / "syntax")
     if verified_origin(work) != origin:
         raise RuntimeError("Compiler inputs changed during the measurement")

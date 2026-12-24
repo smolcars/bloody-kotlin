@@ -40,7 +40,7 @@ git grep -nE 'rt\.(gc_|defer_|frame\(|handle\()' -- compiler/cmd/kc
   three functions serve Kotlin integer literals and Java constants. The
   package comparisons still use their original expected values.
 - [x] Add the Linux push check. The pinned Linux download passed the
-  checksum check. All 21 Blood tests, workspace type checking and all
+  checksum check. All 24 Blood tests, workspace type checking and all
   44 Python tests passed on macOS. Measure the Linux job on the push.
 - [ ] Run the shared checks below, review and record the first delivery.
 
@@ -149,7 +149,17 @@ That allows allocator variation but catches even one more request's worth
 of growth on the starting binary. Increase `--rounds` to check a longer run.
 The check also compiles and runs a 301-file program twice in a fresh server
 and sends a batch with changing classpaths, diagnostics, blank lines and
-an unterminated last request. Invalid JSON must terminate a separate server.
+an unterminated last request. Two JARs supply different values for the
+same Kotlin constant. A single cache slot must handle hits, eviction and
+reloading. Each client must print the correct value. Invalid JSON must
+terminate a separate server.
+
+Send a malformed file 24 times, compare both diagnostics on every reply,
+then fix the source and require a class file from the same server. Sample
+the thread count after each error. Allow eight threads above the largest
+of the first six samples to accommodate scheduling and asynchronous exits.
+The runtime tests also check frame retention, delayed worker shutdown and
+output still in progress when collection starts.
 
 ### Measurements
 
@@ -163,6 +173,30 @@ In the first alternating comparison warm growth measured 996 MiB for
 Phase 3 and 2.5 MiB for the revised compiler. Median warm wall times were
 144 ms and 358 ms respectively. The host was busy and both processes lost
 resident pages late in the run. Keep this trial separate from repeat runs.
+
+The repeat run after the worker fixes used the Phase 3 release
+(`c84256addc39`) and the 4a release (`2e7dae96b5b8`) on the same busy
+Apple Silicon host. Both identifiers are SHA-256 prefixes of executables.
+Here are the medians for the 31-file program. Memory is in MiB.
+
+| Mode | Version | Wall (ms) | CPU (ms) | Peak RSS | Growth after warm-up |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Server | Phase 3 | 122 | 374 | 938 | 879.2 |
+| Server | 4a | 358 | 748 | 764 | 1.8 |
+| Fresh process | Phase 3 | 234 | 491 | 285 | — |
+| Fresh process | 4a | 257 | 527 | 285 | — |
+
+For fresh processes, use the same program, four workers, classpath and
+target. Omit `-serve`, alternate order for eight pairs, discard two pairs
+and measure process start through exit. Take CPU and peak RSS from
+`wait4`. Verify each output on the JVM separately.
+
+The server paid for collection on each request. Its first peak rose from
+287 to 711 MiB, while its largest sampled peak over 24 requests fell from
+1,572 to 766 MiB. The 301-file program reached 3,234 MiB on its second run.
+The syntax test saw six threads after every error and compiled the fixed
+file. Use these numbers as a baseline. Other work on this host affected
+both wall time and resident memory.
 
 ### Limits
 
@@ -186,8 +220,29 @@ classpath filter contained a bit pattern matching a handle 512 bytes into
 a live-looking block. That block kept a discarded function declaration
 reachable. The unmodified `analysis/TestSessionRetained` caught it on
 three consecutive runs. With the filter in a byte slice the same test
-passed three consecutive runs. Only the storage itself is traced. Keep checking the original retention,
+passed three consecutive runs. The slice pointer keeps the buffer alive.
+The collector skips its byte payload. Keep checking the original retention,
 classpath and weak-reference cases when changing the heap layout.
+
+### Worker lifetime
+
+The first version lost finished replies when a joined worker took over
+100 ms to park. Collection now waits until the scheduler confirms it is
+safe. A final flush must complete before a worker joins the idle list.
+A test holds the output lock to exercise this ordering.
+
+A recovered syntax error used to park a helper on a word in a recyclable
+catch object. Its thread and frame roots outlived the request. The first
+24-error run rose from 9 to 78 threads. In a traced scope a helper now
+clears its frames and scratch space, returns its block to the scheduler
+and exits. On Linux, pthreads own new traced workers' stack mappings.
+Single-shot processes still park untraced helpers on their own thread
+blocks until process exit.
+
+The scheduler has no deadline for a genuinely stuck worker. Timeouts
+belong to the client. Keep monitoring thread and memory use on new error
+paths. Remove obsolete trace literals with the shared offset tables in
+4d so that this change leaves unrelated offsets intact.
 
 ## CI budget
 

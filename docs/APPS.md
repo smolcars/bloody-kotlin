@@ -72,6 +72,10 @@ them. A broken test runner or unrelated Gradle error always blocks the run.
 - Gradle configures all modules. The app's generators run normally. Build
   logic and the Kotlin DSL run with Gradle's toolchain. They do not supply
   app classes.
+- StreetComplete's Android host task includes its shared tests. Its separate
+  desktop executable and the desktop variant of the shared library are
+  outside the Android build. The desktop test task had no test sources on
+  the pinned revision.
 - The reference hook invokes JetBrains' 2.5.0 compiler in an isolated class
   loader after source generation. It uses Gradle's arguments, libraries,
   Java sources and plugins, with matching 2.5.0 Kotlin compiler plugins.

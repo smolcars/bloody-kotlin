@@ -1,0 +1,199 @@
+diff --git a/internal/check/branches.go b/internal/check/branches.go
+index 72c1e2c41b43a90810ec22cb378bbe7259655c2e..0793e60f65208d3bc57fc8cac7af38246958a896 100644
+--- a/internal/check/branches.go
++++ b/internal/check/branches.go
+@@ -91,6 +91,13 @@ func (c *Checker) ifExpr(x *syntax.If, want types.Type, valueUsed bool) types.Ty
+ 	// Of two literals, one that nothing infers the elements of, as [[]],
+ 	// is checked second: if (c) [[]] else [[1]] is a List<List<Int>>.
+ 	deferThen := thenDeep && (!elseDeep || c.clVacant(x.Then) && !c.clVacant(x.Else))
++	// A lambda without an explicit parameter list may need the function
++	// type of a later branch to acquire its implicit parameter. Check
++	// the non-lambda first, preserving each branch's own flow facts.
++	if l := blockLambda(x.Then); l != nil && !l.Arrow && l.Ref == nil && !l.Anon && !l.SuspendMod &&
++		x.Else != nil && blockLambda(x.Else) == nil && valueUsed && want.K == types.Invalid && !elseDeep {
++		deferThen = true
++	}
+ 	elselessValue := x.Else == nil && valueUsed && !c.tailIfs[x] && !missingBranch(x.Then) && !c.unitReturned(x, want)
+ 	thenT := types.NothingType
+ 	var thenExit *branchExit
+@@ -155,8 +162,10 @@ func (c *Checker) ifExpr(x *syntax.If, want types.Type, valueUsed bool) types.Ty
+ 		c.scope.narrows = whenTrue
+ 		thenExit = c.watchExit(vars)
+ 		exits[0] = thenExit
+-		c.clBranchFor(x.Then, append([]types.Type{pendingType(pending, x.Else, elseT)}, outer...))
+-		thenWant := branchWant(x.Then)
++		if thenDeep {
++			c.clBranchFor(x.Then, append([]types.Type{pendingType(pending, x.Else, elseT)}, outer...))
++		}
++		thenWant := lambdaBranchWant(x.Then, elseT, branchWant(x.Then), valueUsed)
+ 		if elselessValue {
+ 			// K2 types an if without else used as a value by its branch,
+ 			// which then mismatches an expected type as a whole:
+diff --git a/internal/codegen/annotationimpl.go b/internal/codegen/annotationimpl.go
+index 3c406b493750309a0140297b31a3b6705917a571..8a9847f5a9f4a2c3c78d92f7b42695eab00d484d 100644
+--- a/internal/codegen/annotationimpl.go
++++ b/internal/codegen/annotationimpl.go
+@@ -37,7 +37,7 @@ func (g *gen) annotationNew(x *syntax.Call) {
+ 	impl := g.annotationImpl(x.Ctor, x.Sym.Params, x.Elements, x.P.Line)
+ 	d := methodDesc(x.Sym.Params, types.UnitType)
+ 	var mask argMask
+-	if g.argsSuspend(x.Args) || inlinesCode(x.Args) {
++	if g.argsSuspend(x.Args) || g.inlinesCode(x.Args) {
+ 		mask = g.argsFirst(x, impl) // as a class's constructor call
+ 	} else {
+ 		g.code.New(impl)
+diff --git a/internal/codegen/expr.go b/internal/codegen/expr.go
+index 93d85e6f410bd414f01ba0b2e2e1c4e4f46087b2..a7fd1c4a9d57d66ba312e526643a3d603984ae62 100644
+--- a/internal/codegen/expr.go
++++ b/internal/codegen/expr.go
+@@ -1863,7 +1863,7 @@ type heldArgs struct {
+ func (g *gen) holdArgs(args []syntax.Expr) *heldArgs {
+ 	n := 0
+ 	for _, a := range args {
+-		if a != nil && inlinesCode([]syntax.Expr{a}) {
++		if a != nil && g.inlinesCode([]syntax.Expr{a}) {
+ 			n++
+ 		}
+ 	}
+@@ -1876,7 +1876,7 @@ func (g *gen) holdArgs(args []syntax.Expr) *heldArgs {
+ // before moves the arguments evaluated since the last move to locals, if
+ // the arguments about to be evaluated inline code.
+ func (h *heldArgs) before(g *gen, args ...syntax.Expr) {
+-	if h == nil || g.code.Depth() == h.depth || !inlinesCode(args) {
++	if h == nil || g.code.Depth() == h.depth || !g.inlinesCode(args) {
+ 		return
+ 	}
+ 	h.hold(g)
+@@ -2345,7 +2345,7 @@ func (g *gen) ungroupedCall(x *syntax.Call) {
+ 	case x.Ctor != nil:
+ 		d := ctorJVMDesc(x.Sym)
+ 		var mask argMask
+-		if g.argsSuspend(x.Args) || inlinesCode(x.Args) {
++		if g.argsSuspend(x.Args) || g.inlinesCode(x.Args) {
+ 			// The object under construction can't be stored while the
+ 			// arguments suspend, or in the locals that inlined code
+ 			// moves the stack to (see spillStack): they are evaluated
+diff --git a/internal/codegen/gen.go b/internal/codegen/gen.go
+index 490f7ecc3353f32540f857c72581f836eb29d384..3a0d9fde7a975337ecf66beb74a56949c5d834f0 100644
+--- a/internal/codegen/gen.go
++++ b/internal/codegen/gen.go
+@@ -3186,7 +3186,7 @@ func (g *gen) staticInit(cd *syntax.ClassDecl) {
+ 			f := e.Call.Sym
+ 			d := "(Ljava/lang/String;I" + ctorJVMDesc(f)[1:]
+ 			var mask argMask
+-			if inlinesCode(e.Call.Args) {
++			if g.inlinesCode(e.Call.Args) {
+ 				// Inlined code starts with the stack in locals (see
+ 				// spillStack), which can't hold the entry under
+ 				// construction: the arguments are evaluated first, as
+diff --git a/internal/codegen/inlinefun.go b/internal/codegen/inlinefun.go
+index e0603243baaadb542d4162a0363af439ecf51515..15b418a618e8cab11c911e73012de9381b442710 100644
+--- a/internal/codegen/inlinefun.go
++++ b/internal/codegen/inlinefun.go
+@@ -496,7 +496,7 @@ func (g *gen) copyScope(x *syntax.Call, d *syntax.FunDecl, mask argMask) *flagSc
+ // evaluates them first, as kotlinc does: Foo(list.sumOf { it }), and
+ // ktor's AttributeKey(name, typeInfo<T>()), whose typeInfo calls
+ // typeOfOrNull, a try.
+-func inlinesCode(xs []syntax.Expr) bool {
++func (g *gen) inlinesCode(xs []syntax.Expr) bool {
+ 	found := false
+ 	inline := func(f *types.FunSym) bool {
+ 		return syntax.SourceInline(f) != nil || f != nil && f.Inline != nil && inlineBody(f, nil) != nil
+@@ -507,6 +507,10 @@ func inlinesCode(xs []syntax.Expr) bool {
+ 			return n.Inline
+ 		case *syntax.LocalFun:
+ 			return false
++		case *syntax.Ident:
++			// A caller in another module can supply a lambda that
++			// suspends. Keep the stack clear in the published body.
++			found = found || g.inlineParams[n.Sym]
+ 		case *syntax.Try, *syntax.While, *syntax.For:
+ 			found = true
+ 		case *syntax.Call:
+diff --git a/internal/driver/suspension_args_test.go b/internal/driver/suspension_args_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..af44ce886e9307d3a1921478755d6b42b3eacc1e
+--- /dev/null
++++ b/internal/driver/suspension_args_test.go
+@@ -0,0 +1,19 @@
++package driver
++
++import "testing"
++
++func TestSuspendArguments(t *testing.T) {
++	lib := stdlib()
++	if lib == "" {
++		t.Skip("need Kotlin standard library")
++	}
++	dir := t.TempDir()
++	if err := Compile([]string{"testdata/callers/MapInline.kt"}, Options{OutDir: dir, ClassPath: []string{lib}}); err != nil {
++		t.Fatal(err)
++	}
++	for _, name := range []string{"FirstLambda", "ResumeCtor"} {
++		t.Run(name, func(t *testing.T) {
++			checkedProgram(t, Options{ClassPath: []string{lib, dir}}, "testdata/"+name+".kt", name+"Kt")
++		})
++	}
++}
+diff --git a/internal/driver/testdata/FirstLambda.kt b/internal/driver/testdata/FirstLambda.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..680326257d87a828d8c2d8f34f9ecdd5dae002a5
+--- /dev/null
++++ b/internal/driver/testdata/FirstLambda.kt
+@@ -0,0 +1,19 @@
++inline fun <T> remember(a: Any, b: Any, block: () -> T): T = block()
++fun accept(change: (Int) -> Unit) = change(4)
++fun use(flag: Boolean, notify: (Int) -> Unit) {
++    val listener = remember(notify, flag) {
++        if (flag) {
++            {}
++        } else {
++            notify
++        }
++    }
++    accept(listener)
++}
++fun main() {
++    var sum = 0
++    use(true) { sum += it }
++    check(sum == 0)
++    use(false) { sum += it }
++    check(sum == 4)
++}
+diff --git a/internal/driver/testdata/ResumeCtor.kt b/internal/driver/testdata/ResumeCtor.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..c26a3e034c43b80f50e97c907865b5f927c638ec
+--- /dev/null
++++ b/internal/driver/testdata/ResumeCtor.kt
+@@ -0,0 +1,22 @@
++import kotlin.coroutines.*
++
++class Members(val a: List<Int>, val b: List<Int>)
++var waiting: Continuation<Int>? = null
++suspend fun pause(): Int = suspendCoroutine { waiting = it }
++suspend fun load(items: List<Int>): Members = Members(
++    a = Box(items.first()).mapValue { listOf(it + pause()) }.value,
++    b = items.map { it * pause() }.toList()
++)
++
++fun main() {
++    var result: Members? = null
++    suspend { load(listOf(2)) }.startCoroutine(object : Continuation<Members> {
++        override val context = EmptyCoroutineContext
++        override fun resumeWith(r: Result<Members>) { result = r.getOrThrow() }
++    })
++    check(result == null)
++    waiting!!.resume(3)
++    check(result == null)
++    waiting!!.resume(4)
++    check(result!!.a.single() == 5 && result!!.b.single() == 8)
++}
+diff --git a/internal/driver/testdata/callers/MapInline.kt b/internal/driver/testdata/callers/MapInline.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..7278e5d18f7601871968814171ab22811f60e3b2
+--- /dev/null
++++ b/internal/driver/testdata/callers/MapInline.kt
+@@ -0,0 +1,3 @@
++class Box<T>(val value: T)
++inline fun <T, R> Box<T>.mapValue(transform: (T) -> R): Box<R> =
++    Box(transform(value))

@@ -286,6 +286,20 @@ open item. All paths below the work folder are relative to
 - [x] Fix the Metro map key and three more Element X compilation failures.
   At 0066 all eight Kotlin reports matched the Gate 1 Go reference. The
   Go suite had 5,703 passes and 489 skips in `logs/go-check-0066.jsonl`.
+- [x] Resolve the remaining extension overloads and builder inference.
+  All 14 Element X failures from `results/element-go-5ervyxtf` passed
+  on replay. A clean 0067 run reached 356 successful compilations, three
+  further compile failures and 51 test failures in two test tasks.
+  See `results/element-go-3q0ra3go`.
+- [x] Reproduce callback inference, constructor arguments across suspension,
+  resume frames, delegated defaults and a listener capturing a suspend
+  receiver. The first frame fix also changed unrelated coroutine shapes.
+  Narrow it to temporaries inside the copied suspension markers. Keep the
+  original golden file. See `logs/precise-frame` and `logs/receiver-object-green`.
+- [x] At 0070 all 6,141 prior Go results from 0040 stayed unchanged and 62
+  new cases passed. See `logs/go-check-0070.jsonl` for 5,714 passes and
+  489 existing skips. All eight Kotlin reports in `results/kc-0070`
+  matched `results/kc-0039` byte for byte.
 - [ ] Recheck compiler parity and the plugin probes on the final tree.
 
 - [ ] Verify all eight Blood builds, unit tests and emulator launches. Check

@@ -498,3 +498,45 @@ type tests. Select an applicable outer member past an inapplicable extension
 and let a constructor overload constrain the type arguments of a nested call.
 Check all three and the overlapping-branch rejection with
 `go test -count=1 ./internal/check ./internal/driver -run '^Test(BranchAndReceiver|WhenExitOverlap)$'`.
+
+## 0067 · Extension bounds and reified arguments
+
+Keep classpath extensions with distinct type parameter bounds, including
+declarations in separate files that erase to the same JVM signature.
+Check receiver bounds before choosing an extension property. During
+builder inference, check reified arguments after the pending type
+variables have concrete values. Exercise the matching calls and reject
+an actual non-reified parameter with
+`go test -count=1 ./internal/driver -run '^TestExtensionBounds$'`.
+
+## 0068 · First-branch callbacks and inline arguments
+
+Let an implicit-parameter lambda in the first branch of an `if` infer that
+parameter from a later function value. Keep each branch's own flow facts.
+When publishing a library inline function, evaluate constructor arguments
+that use inline parameters before allocating the object. An inlined caller
+can suspend there. Run
+`go test -count=1 ./internal/driver -run '^TestSuspendArguments$'`.
+The caller suspends twice and checks both values after resuming.
+
+## 0069 · Suspension frames and delegated defaults in libraries
+
+Library bytecode can leave locals in a stack map frame after an inline
+suspension point. Initialize the new slots on resume and check liveness
+after code generation. Stop if the resumed code needs any of their values.
+Retire private locals at the end of an inlined body to keep subsequent
+suspensions from reading those slots.
+
+Some library metadata repeats default flags on delegated functions. Use
+the interface that declares the defaults when selecting the JVM method.
+Run `go test -count=1 ./internal/check ./internal/driver -run '^Test(ImportedLibrary|DelegatedDefaultFlags)$'`.
+These tests include a caller of a kotlinc library and a separate metadata
+case for the repeated flags.
+
+## 0070 · Objects inside suspend lambdas
+
+Keep a suspend lambda's receiver when the only use is in an object
+expression. The constructor must capture that receiver. Previously it
+received the continuation, which failed when the listener ran. Check
+both a member and an extension on the captured interface with
+`go test -count=1 ./internal/driver -run '^TestSuspendReceiverObject$'`.

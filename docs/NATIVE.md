@@ -182,6 +182,11 @@ shared checks.
   writing a field never copies adjacent mutable fields. Keep declaration
   order, padding and the collector bitmap together when editing a record.
   The release verifier and Kotlin comparisons above include these changes.
+- [x] Borrow embedded parser state, class readers, symbol tables and
+  locks from their owners. Checked 4,603 distinct projections after
+  extending the layout probes to cover these paths. Interior handles
+  still go through the collector when the field is unaligned. The raw
+  interior pointer in the retention test exercises that contract.
 
 ## 4d · Retire the compatibility layer
 

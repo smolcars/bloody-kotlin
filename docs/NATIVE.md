@@ -156,8 +156,10 @@ shared checks.
   1,892 lowering (31 existing skips), six inline and three codegen cases.
   Per-method workspaces release after deferred callbacks. Output class
   bytes remain owned by the writer.
-- [ ] `bench`, remaining `cmd` tools and test infrastructure — preserve every
-  discovered test, subtest, skip reason, report and test-only flag.
+- [x] `bench`, remaining `cmd` tools and test infrastructure — preserve every
+  discovered test, subtest, skip reason, report and test-only flag. The
+  verifier passed 29 conformance cases and the four sharding checks.
+  Subtests report through the parent test record without pointer arithmetic.
 - [ ] `entry.blood` and `main.blood` — check startup, arguments and exit
   status in both builds. Keep the verifier entry out of the shipped CLI.
 

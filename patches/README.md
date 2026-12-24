@@ -540,3 +540,20 @@ expression. The constructor must capture that receiver. Previously it
 received the continuation, which failed when the listener ran. Check
 both a member and an extension on the captured interface with
 `go test -count=1 ./internal/driver -run '^TestSuspendReceiverObject$'`.
+
+## 0071 · Metro declarations in a library
+
+Find a graph extension's nested factory in the class file and include
+its parameters when resolving bindings. Read the static provider declared
+by a Kotlin object. Resolve unqualified objects to their singleton, including
+a named companion that contributes a binding. Keep explicit classes and
+their companion bridges distinct. Check the two-module examples with
+`go test -count=1 ./internal/driver -run '^TestMetroClassPath$'`.
+
+## 0072 · Local function references
+
+Resolve a callable reference to a local function that shares its name
+with a parameter. Reading the parameter and discarding its value used
+to produce a callback that did nothing. Invoke the reference and check
+the captured argument with
+`go test -count=1 ./internal/driver -run '^TestLocalListener$'`.

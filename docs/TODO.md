@@ -300,6 +300,17 @@ open item. All paths below the work folder are relative to
   new cases passed. See `logs/go-check-0070.jsonl` for 5,714 passes and
   489 existing skips. All eight Kotlin reports in `results/kc-0070`
   matched `results/kc-0039` byte for byte.
+- [x] Run Element X on 0070. The three earlier compilation failures
+  and 51 test failures cleared. The app module exposed more Metro and
+  field assignment errors. Seven newly reached click tests failed.
+  See `results/element-go-4jevfs97`.
+- [x] Check the new Metro classpath cases and callback invocation.
+  The original JVM listener test failed with a dropped callback. Both it
+  and the Metro probes now run. The Go suite at 0072 has 5,720 passes,
+  489 existing skips and no changed outcomes from 0040. See
+  `logs/go-check-0072.jsonl`. All eight reports in `results/kc-0072`
+  match Gate 1. Recheck the app after fixing the imported field and
+  the dependencies used by generated Metro code.
 - [ ] Recheck compiler parity and the plugin probes on the final tree.
 
 - [ ] Verify all eight Blood builds, unit tests and emulator launches. Check

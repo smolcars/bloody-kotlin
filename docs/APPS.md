@@ -23,10 +23,14 @@ in the private work folder.
    `python3 tools/apps/check_reference.py` before building any app. It
    resolves the [compiler, plugins and their libraries](../tools/apps/reference-jars.gradle)
    from Maven Central in a separate Gradle project, then runs the check below.
+   The reference hook checks the [JAR hashes](../tools/apps/reference.sha256)
+   before using the pinned compiler, libraries and Kotlin plugins.
    A private copy of a populated cache can avoid downloading artifacts again.
 4. For the unmodified Go survey, put Go 1.27.2 on `PATH` and run
    `python3 tools/apps/build_go.py`. It checks the source tree and embedded
    Git revision before installing the binary at `bin/kc` in the work folder.
+   The runner checks the revision, clean source tree and recorded binary
+   and Gradle script hashes when it runs kc.
    The Blood executable will go in `bin/bloody-kotlin` after Gate 1.
    The reference run requires neither binary.
 
@@ -35,6 +39,7 @@ in the private work folder.
 ```sh
 python3 -m unittest discover -s tools/apps
 python3 tools/apps/check_reference.py
+python3 tools/apps/check_reference.py --candidate go
 python3 tools/apps/run.py noah reference
 python3 tools/apps/run.py noah go
 ```
@@ -42,9 +47,13 @@ python3 tools/apps/run.py noah go
 The integration check uses the pinned Mihon Gradle wrapper with a tiny
 Kotlin/JVM project, the older 2.3.0 Gradle plugin and two repeated compiler
 flags. It requires 2.5.0 for both compilations and a passing JUnit test.
+With a candidate installed, the second command repeats the test on that
+compiler, then forces fallback on both tasks. The audit must reject the
+successful Gradle build.
 
 Use `blood` in place of `go` after the port. Keep Home Assistant and
-StreetComplete on `reference` until the final held-out run.
+StreetComplete on `reference` until the final held-out run. Only that run
+uses `blood --held-out`.
 
 Each invocation records its own directory in `results`. It contains the
 private Gradle log and task events. Successful runs also save an inventory of
@@ -72,6 +81,12 @@ them. A broken test runner or unrelated Gradle error always blocks the run.
 - Gradle configures all modules. The app's generators run normally. Build
   logic and the Kotlin DSL run with Gradle's toolchain. They do not supply
   app classes.
+- The runner sets `America/New_York` for the build and tests. It records
+  the Gradle JVM version, zone, available test tasks and included builds.
+  A change blocks comparison. Every unselected task must be an alternate
+  flavor of a covered module, a listed desktop task or a standalone Home
+  Assistant screenshot task. Tasks uses F-Droid debug in `composeApp` and
+  generic debug in `app`.
 - StreetComplete's Android host task includes its shared tests. Its separate
   desktop executable and the desktop variant of the shared library are
   outside the Android build. The desktop test task had no test sources on
@@ -83,8 +98,12 @@ them. A broken test runner or unrelated Gradle error always blocks the run.
   module. A wrapper records the executable hash, output directory and input
   files only on success. The independent Gradle audit checks the expected
   inputs. A fallback or unaccounted compilation fails the comparison.
-- The runner disables build-cache reuse and forces the Kotlin and unit-test
-  tasks to run. It checks the chosen variant's APK for a manifest and DEX.
+- The runner clears ignored Gradle build directories in disposable copies
+  before starting, disables build-cache reuse and forces the Kotlin and
+  unit-test tasks to run. Each candidate launch requires an empty class
+  destination and writes a separate private record. The audit rejects a
+  task that continues through Gradle's built-in compiler. It verifies the
+  APK split set and checks each APK for a manifest and DEX.
   The audit compares test identities with multiplicities, including repeated
   names. A newly skipped or failing test blocks the run.
 

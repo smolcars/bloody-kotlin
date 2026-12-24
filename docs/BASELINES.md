@@ -62,10 +62,21 @@ verdict totals were checked against the APK files and Gradle XML reports.
 | Wikipedia | 4 | 1,100 | 1 | 514 | 0 | 0 |
 | LibreTube | 2 | 504 | 1 | 9 | 0 | 0 |
 | Fossify Gallery | 1 | 121 | 1 | 0 | 0 | 0 |
-| Tasks | 17 | 2,454 | 1 | 4,757 | 3 | 2 |
+| Tasks | 18 | 2,507 | 1 | 4,757 | 3 | 2 |
 | Now in Android | 49 | 268 | 1 | 170 | 0 | 3 |
 | Element X | 368 | 4,777 | 5 | 5,031 | 16 | 0 |
-| Total | 463 | 11,208 | 16 | 15,136 | 19 | 5 |
+| Total | 464 | 11,261 | 16 | 15,136 | 19 | 5 |
+
+The eight builds scheduled 176 unit-test tasks including empty ones.
+The task inventory check found 45 other flavor tasks and one desktop
+task. The included Gradle builds supply conventions and plugins.
+
+The Gradle JVM was 21.0.11 for the eight apps and 25.0.5.1 for both
+held-out apps. The original reports predate automatic environment
+recording. For those reports, the JDK comes from the matching Gradle
+daemon and the test inventory and local time zone from a separate
+configuration of the same pinned checkout. The two expanded Tasks runs
+recorded these values directly.
 
 ### Setup observations
 
@@ -93,11 +104,17 @@ analytics module compiled with their unit tests. All 514 tests passed.
 
 ### Tasks
 
-Two full reference builds produced the same 4,762 results across six
+The initial run missed the separate `composeApp` Android target. It offers
+no generic flavor. Adding its F-Droid debug unit task compiled 53 more
+Kotlin files and one Java file. Gradle reported `NO-SOURCE` for unit tests
+on this target. Its desktop tests are outside the Android scope.
+
+Two expanded reference builds produced the same 4,762 results across six
 nonempty test tasks. Both runs failed
 `VTodoTest.parsesAllDayTaskAndReadsFloatingTimestampsAsUtc` on the
 `kmp` module's JVM and Android targets. The parsed timestamp was five hours
-later than expected. Keep the time zone the same across runs.
+later than expected in the pinned `America/New_York` zone. The two exception
+types and messages matched the original builds.
 
 The project marks three tests with `@Ignore`.
 
@@ -169,5 +186,7 @@ A two-task Gradle fixture compiled with kotlinc 2.5.0 and then with kc.
 Both runs passed the same JUnit test. In a third run, deliberately leaving
 the production task with kotlinc still gave a successful Gradle build and
 a passing test. The independent audit rejected it for missing evidence on
-`:compileKotlin`. The [runner](APPS.md) removes inherited compiler overrides
-before building an app.
+`:compileKotlin`. The repeatable fixture now fails the candidate on both
+compilations and checks that a successful Gradle fallback is rejected.
+The [runner](APPS.md) removes inherited compiler overrides before building
+an app.

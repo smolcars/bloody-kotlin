@@ -1,17 +1,23 @@
-"""Integration regression for repeated compiler flags and older Gradle plugins."""
+"""Exercise the real Gradle hooks on two compilations and one test."""
 from pathlib import Path
-import json
+import argparse
+import hashlib
 import os
 import subprocess
 import tempfile
 
-from run import HERE, REFERENCE, inspect, workspace
+from run import HERE, REFERENCE, audit, compare, isolate, workspace
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--candidate", choices=("go", "blood"))
+    args = parser.parse_args()
     work = workspace()
-    env = dict(os.environ, HOME=str(work / "home"), GRADLE_USER_HOME=str(work / "cache/gradle"),
-               TMPDIR=str(work / "tmp"), BK_APP="fixture", BK_VARIANT="debug",
+    isolate(work)
+    env = os.environ.copy()
+    env.update(HOME=str(work / "home"), GRADLE_USER_HOME=str(work / "cache/gradle"), TZ="America/New_York",
+               BK_JARS=str(HERE / "reference.sha256"), BK_APP="fixture", BK_VARIANT="debug",
                JAVA_TOOL_OPTIONS=f"-Duser.home={work}/home -Djava.io.tmpdir={work}/tmp -XX:-UsePerfData")
     with tempfile.TemporaryDirectory(dir=work / "tmp") as temp:
         root = Path(temp)
@@ -19,7 +25,8 @@ def main():
         env["BK_EVIDENCE"] = str(events)
         (root / "settings.gradle").write_text("rootProject.name = 'verifier'\n")
         gradle = ["bash", work / "apps/mihon/gradlew", "--no-daemon", "--no-build-cache",
-                  "--max-workers=1", "-Dorg.gradle.jvmargs=-Xmx1200m"]
+                  "--max-workers=1", "-Dorg.gradle.jvmargs=-Xmx1200m",
+                  "-Pkotlin.compiler.execution.strategy=in-process"]
         (root / "build.gradle").write_bytes((HERE / "reference-jars.gradle").read_bytes())
         subprocess.run([*gradle, ":resolveReference"], check=True, cwd=root, env=env)
         # Losing the second -opt-in turns its value into a bogus source path.
@@ -43,12 +50,46 @@ class AnswerTest {
             path = root / "src" / source
             path.parent.mkdir(parents=True)
             path.write_text(code)
-        subprocess.run([*gradle, "-I", HERE / "reference.init.gradle",
-                        "-I", HERE / "audit.init.gradle", ":bkTest"], check=True, cwd=root, env=env)
-        report = inspect([json.loads(line) for line in events.read_text().splitlines()],
-                         root, REFERENCE, True)
+        def run(script, digest, reference):
+            events.unlink(missing_ok=True)
+            for file in root.glob("compiled-*.json"):
+                file.unlink()
+            subprocess.run([*gradle, "-I", script, "-I", HERE / "audit.init.gradle", ":bkTest"],
+                           check=True, cwd=root, env=env)
+            return audit(events, root, "fixture", digest, reference, 0)
+
+        report = run(HERE / "reference.init.gradle", REFERENCE, True)
         if len(report["modules"]) != 2 or report["tests"] != [[":test", "AnswerTest", "answerIs42", "SUCCESS"]]:
             raise ValueError("Expected both Kotlin compilations and one passing test")
+        if not args.candidate:
+            return
+        script = work / "src/kc/tools/gradle/use-kc.init.gradle.kts"
+        binary = work / "bin" / ("kc" if args.candidate == "go" else "bloody-kotlin")
+        digest = hashlib.sha256(binary.read_bytes()).hexdigest()
+        env.update(KC=str(HERE / "kc.py"), BK_COMPILER=str(binary), KC_STRICT="1",
+                   KC_ANY_KOTLIN="1", KC_SERVE="0", KC_IGNORE_PLUGINS="")
+        stale = root / "stale"
+        stale.mkdir()
+        (stale / "Old.class").touch()
+        check = subprocess.run([env["KC"], "-d", stale, root / "src/main/kotlin/Answer.kt"],
+                               cwd=root, env=env, capture_output=True, text=True)
+        if not check.returncode or "empty Kotlin class output" not in check.stderr:
+            raise ValueError("Expected a stale destination rejection")
+        compare(report, run(script, digest, False))
+
+        # Only in this fixture, make kc fail and let Gradle fall back to kotlinc.
+        broken = root / "broken"
+        broken.write_text('#!/bin/sh\nif [ "$1" = -kotlin-version ]; then echo 2.5.0; else exit 1; fi\n')
+        broken.chmod(0o700)
+        env.update(BK_COMPILER=str(broken), KC_STRICT="0")
+        try:
+            run(script, digest, False)
+        except ValueError as error:
+            if "fallback" not in str(error) or len(list(root.glob("failed-*.json"))) != 2:
+                raise
+            print("Rejected a successful Gradle run with two fallbacks")
+        else:
+            raise ValueError("Fallback accepted")
 
 
 if __name__ == "__main__":

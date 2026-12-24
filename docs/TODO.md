@@ -173,7 +173,10 @@ open item. All paths below the work folder are relative to
   growth limit passed ten more runs. Check `logs/managed13-repeat-*`.
   The final boundary suite matched all 15 results, including a retained
   buffer large enough to fail that threshold. Check `logs/weak-after2`.
-- [ ] Verify a clean Blood build and reproducible translation.
+- [x] Verify the [standalone release build](TRANSLATION.md#standalone-compiler).
+  Two independent generations matched. The compiler reported 2.5.0.
+  Check `logs/release01` and `bin/bloody-kotlin.json`. All 26 app
+  harness tests and the generated source digest test passed.
 - [x] Compare all 23 packages against the Gate 1 Go JSON. The release test
   binary matched 5,650 passes and 489 existing skips with zero differences
   across 799 top-level tests and their subtests. See `logs/full01-compare`.

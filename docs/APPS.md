@@ -35,8 +35,12 @@ in the private work folder.
    The runner verifies the patched Git tree, binary and Gradle script
    hashes. Rebuild after any patch change. Use revision `b5741cd` of this
    repository to repeat the [unmodified Go survey](SURVEY.md).
-   The Blood executable will go in `bin/bloody-kotlin` after Gate 1.
    The reference run requires neither binary.
+5. For the Blood candidate, follow the [standalone build](TRANSLATION.md#standalone-compiler)
+   on the same patched tree. Use `blood` in place of `go` in the two
+   candidate commands below. The app runner verifies the executable,
+   toolchain version, translator inputs, patched tree and Gradle hook
+   against the saved build record before invoking Gradle.
 
 ## Run
 

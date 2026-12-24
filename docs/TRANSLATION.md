@@ -154,3 +154,23 @@ python3 tools/compare_packages.py "$GO_RESULTS" "$ws/main"
 Keep the complete Go results and the per-package summaries. Delete each
 generated workspace once the result has been checked. Run lint separately
 as for the small build.
+
+## Standalone compiler
+
+Run `python3 tools/build_blood.py` at the repository root with the same
+toolchain as the package tests. It creates two independent workspaces,
+regenerates the stack allocation list and every Blood source, and
+checks their paths and contents for equality. It compiles the first copy
+with `blood build app.main --release --lto thin`, checks the inputs again,
+and verifies the version with `-kotlin-version`. Find `bloody-kotlin` and
+its JSON build record in the work folder's `bin` directory. No generated
+source belongs in the repository.
+
+The first build on the [Gate 1 source tree](GO.md) took 85.25 seconds
+including both translations. Peak sampled process-tree RSS was 6,260 MiB.
+The local executable had SHA-256
+`17b5655d6ebdf18d8bf35fdfb2ad318cafdc0863d9114504c0a11ffcd4f526d6`.
+The generated source and escape list digest was
+`b1aa106be32057798a1e5f7df770fd1ce076859a2fb099af34f6ca9c2a11ca0b`.
+The source check compares two generations on the same host. Executables
+can differ across toolchains and hosts.

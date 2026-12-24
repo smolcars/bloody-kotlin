@@ -28,6 +28,37 @@ def provenance(folder, digest):
                 hook=hashlib.sha256((folder / HOOK).read_bytes()).hexdigest())
 
 
+def blood_inputs():
+    """Identify translator, overlays, runtime and compiler toolchain together."""
+    root = HERE.parents[1]
+    version = subprocess.check_output(["blood", "--version"], text=True).strip()
+    if not version.startswith("blood 0.0.21 "):
+        raise ValueError("Use Blood 0.0.21")
+    files = [HERE.parent / f for f in ("build_blood.py", "translate.py", "escapes.py")]
+    for folder in ("tools/blood", "tools/go2blood", "rt"):
+        files.extend(sorted(f for f in (root / folder).rglob("*") if f.is_file()))
+    digest = hashlib.sha256(version.encode())
+    for file in files:
+        digest.update(file.relative_to(root).as_posix().encode() + b"\0")
+        digest.update(hashlib.sha256(file.read_bytes()).digest())
+    return digest.hexdigest()
+
+
+def verified_origin(work, folder, compiler, digest):
+    data = provenance(folder, digest)
+    if compiler == "blood":
+        receipt = json.loads((work / "bin/bloody-kotlin.json").read_text())
+        generated = receipt.get("generated")
+        if not isinstance(generated, str) or len(generated) != 64 or len(bytes.fromhex(generated)) != 32:
+            raise ValueError("Missing translated source digest")
+        data.update(blood=blood_inputs(), generated=generated)
+    else:
+        receipt = json.loads((work / "bin/kc.json").read_text())
+    if data != receipt:
+        raise ValueError("Compiler, sources or Gradle hook differ from the recorded build")
+    return data
+
+
 def workspace():
     work = Path(os.environ["BLOODY_KOTLIN_WORK"])
     if not work.is_absolute() or not work.is_dir() or work.resolve() != work:
@@ -193,9 +224,7 @@ def build(work, app, compiler, held_out=False):
         script = folder / HOOK
         binary = work / "bin" / ("kc" if compiler == "go" else "bloody-kotlin")
         digest = hashlib.sha256(binary.read_bytes()).hexdigest()
-        origin = provenance(folder, digest)
-        if compiler == "go" and origin != json.loads((work / "bin/kc.json").read_text()):
-            raise ValueError("Compiler or Gradle hook differs from build_go.py")
+        origin = verified_origin(work, folder, compiler, digest)
         version = subprocess.check_output([binary, "-kotlin-version"], env=env, text=True)
         if version.strip() != "2.5.0":
             raise ValueError("Wrong Kotlin compiler version")

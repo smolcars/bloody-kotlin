@@ -722,3 +722,46 @@ a monotonic wall clock. Peak RSS is for each Blood process.
 The extra test time was also visible locally. The longer workspace
 check did not reproduce. Keep the original 56-second runner baseline
 and compare the next required code push before changing the workflow.
+
+### Phase 4c CI
+
+The [4c push](https://github.com/smolcars/bloody-kotlin/actions/runs/51678661840)
+at `6654c54` passed in 81 seconds, with 78 seconds of job time
+(1.30 runner minutes). This is an 18-second regression against 4b and
+22 seconds above the original budget. The job ran all 47 native tests,
+workspace checking and all 44 Python tests. From the step logs, native
+tests took 12.4 seconds compared with 12.3 in 4b. Workspace checking
+rose from 39.7 to 55.5 seconds.
+
+We repeated the local 4b measurement protocol with 4b, 4c, 4c, 4b
+twice, four workers and a fresh source directory and cache for each
+pair. All 42 or 47 tests executed on each run. The medians confirm the
+increase in both check time and CPU use.
+
+| Step | Version | Wall (s) | CPU (s) | Peak RSS (MiB) |
+| --- | --- | ---: | ---: | ---: |
+| Native tests | 4b | 5.91 | 13.68 | 3,063 |
+| Native tests | 4c | 5.88 | 13.78 | 3,111 |
+| Workspace check | 4b | 14.50 | 37.05 | 5,774 |
+| Workspace check | 4c | 20.45 | 53.55 | 5,788 |
+
+To locate the change we ran `blood check --self-profile` on separate
+fresh copies. Checking took 15.48 seconds at `704ea0a`, 20.81 after
+typed field layouts at `a476300`, 21.21 at `cff6bb0` and 21.69 at
+`722e723`. The time Blood attributed to constant evaluation
+(`bake`) rose from 1.46 to 12.80 seconds across the field change.
+Those totals include parallel work. Each profile is a single run.
+
+A local cache trial transferred the 512 MiB workspace store from
+`f762896` into a fresh checkout of `722e723`. Both ran all 47 tests.
+The changed-source check took 24.49 seconds before accounting for
+cache transfer, compared with 20.42 for the original clean check.
+A separate invalid return type in a disposable copy was rejected.
+
+We also ran the usual order, the reverse twice, then the usual order
+on four fresh copies of 4c. Putting the workspace check first moved
+the median combined time from 26.4 to 26.2 seconds and raised median
+check RSS from 5,816 to 6,986 MiB. Keep the existing order and checks.
+The next target is the cost of evaluating chains of typed field
+positions. Keep the alignment, aliasing and recovery checks when
+changing that representation.

@@ -82,6 +82,9 @@ git grep -nE 'rt\.(gc_|defer_|frame\(|handle\()' -- compiler/cmd/kc
   All 32 native tests, workspace check and 326 package cases passed across
   intbits, jvmstring, classfile, syntax and PSI. Compare diagnostic spans
   in the shared run. Keep traced buffers at the 4c subsystem boundaries.
+  Length-only callers now count directly over borrowed input. Checked
+  large constants, malformed input, isolated units and invalid code point
+  replacement. All 40 native tests and the workspace check passed.
 - [ ] Move maps and sets to native collections per owner. Exercise equality,
   missing keys, stable output ordering, deletion and concurrent access in
   `cmap`. Remove each compatibility operation after its last caller.

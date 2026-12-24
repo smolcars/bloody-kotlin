@@ -36,6 +36,8 @@ priv const AT_STARTING: u64 = 24
 priv const AT_THREADS: u64 = 28
 priv const AT_ENTERED: u64 = 32
 priv const AT_SPARE: u64 = 36
+/// Blocks detached from recovery helpers. TB_IDLE links them.
+priv const AT_RETIRED: u64 = 40
 
 @repr(C)
 @derive(Copy)
@@ -215,15 +217,17 @@ priv fn start_new(word: u64, seen: u32, ns: u64) needs { Go } {
         lock(ST_SCHED)
         let block = load<u32>(ST_SCHED + AT_SPARE)
         store<u32>(ST_SCHED + AT_SPARE, 0)
-        unlock(ST_SCHED)
         let attr: u32 = 0
-        if block == 0 {
-            block = thread_block()
-            attr = alloc(512)
-        } else {
+        if block != 0 {
             attr = load<u32>(addr(block) + TB_IDLE)
-            store<u32>(addr(block) + TB_IDLE, 0)
+        } else {
+            block = load<u32>(ST_SCHED + AT_RETIRED)
+            if block != 0 { store<u32>(ST_SCHED + AT_RETIRED, load<u32>(addr(block) + TB_IDLE)) }
         }
+        unlock(ST_SCHED)
+        if block == 0 { block = thread_block() }
+        if attr == 0 { attr = alloc(512) }
+        store<u32>(addr(block) + TB_IDLE, 0)
         if start_thread(block.to_u64(), 0, attr) { return }
         store<u32>(addr(block) + TB_IDLE, attr)
         lock(ST_SCHED)
@@ -273,26 +277,66 @@ priv fn park() needs { Go } {
     while atomic_load_u32(tb(TB_PARK)) == 0 { wait(tb(TB_PARK), 0) }
 }
 
+/// A recovered panic abandons the native call stack. No deferred calls
+/// remain. Release the scheduler slot while this worker is still counted
+/// as an unsafe waiter, then give back its block and empty frame chain.
+@overflow(wrap)
+priv fn retire_helper() needs { Go } {
+    gc_wait(false)
+    leave()
+    let block = Thread.block()
+    let first = load<u32>(tb(TB_STACKS))
+    let piece = first
+    while piece != 0 {
+        let at = addr(piece)
+        zero_mem(at + 8, (STACK_UNITS.to_u64() - 1) * 8)
+        piece = load<u32>(at)
+    }
+    // Keep the thread's heap allocation cursor and never reuse a live
+    // object in its ordinary heap chunk. Discard all scratch references.
+    zero_mem(addr(block) + 8, TB_BYTES - 8)
+    store<u32>(tb(TB_STACKS), first)
+    store<u32>(tb(TB_STACK), STACK_UNITS - 1)
+    lock(ST_SCHED)
+    store<u32>(ST_SCHED + AT_THREADS, load<u32>(ST_SCHED + AT_THREADS) - 1)
+    store<u32>(tb(TB_IDLE), load<u32>(ST_SCHED + AT_RETIRED))
+    store<u32>(ST_SCHED + AT_RETIRED, block)
+    unlock(ST_SCHED)
+    // The block may belong to a new worker now. Only use the OS stack.
+    if std.os.target() is .Windows { C.exit_thread(0) } else { C.exit_pthread(0) }
+    fatal("rt: thread exit returned\n")
+}
+
 /// What a thread does all its life.
 @overflow(wrap)
 priv fn work() needs { Go } {
     let fresh = true
+    let flushed = false
     while true {
         lock(ST_SCHED)
         if fresh { store<u32>(ST_SCHED + AT_STARTING, 0) }
         fresh = false
         let s = load<Sched>(ST_SCHED)
         if s.first == 0 || s.running > s.limit {
+            // An idle worker's scratch space is available to the collector.
+            // Finish I/O first, then recheck for work queued during flush.
+            if s.running == 1 && !flushed {
+                unlock(ST_SCHED)
+                flush()
+                flushed = true
+                continue
+            }
             store<u32>(ST_SCHED + AT_RUNNING, s.running - 1)
             store<u32>(tb(TB_IDLE), s.idle)
             store<u32>(ST_SCHED + AT_IDLE, Thread.block())
             store<u32>(tb(TB_PARK), 0)
             unlock(ST_SCHED)
-            if s.running == 1 { flush() }
+            flushed = false
             park()
             fresh = true
             continue
         }
+        flushed = false
         let t = load<Task>(addr(s.first))
         put_u32(ST_SCHED + AT_FIRST, t.next)
         let w = next_worker()
@@ -345,6 +389,9 @@ priv fn start_thread(block: u64, main: u64, place: u32) -> bool needs { Go } {
 @overflow(wrap)
 priv fn give_stack(attr: u64, bytes: u64) -> u64 needs { Go } {
     if std.os.target() is .Linux {
+        // Traced workers can exit on recovery. Let pthreads own their
+        // stacks so detaching also releases the virtual mapping.
+        if collecting() { return if C.attr_stack(attr, bytes) == 0 { 1 } else { 0 } }
         // PROT_READ | PROT_WRITE; MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_STACK
         let at = C.mmap(0, bytes, 3, 0x24022, -1, 0)
         if at >= 0xffff_ffff_ffff_f000 { return 0 }

@@ -194,3 +194,19 @@ Let a pending constructor lambda use the expected type supplied by the
 outer call when the intermediate lambda is still being inferred.
 Exercise a String member in the innermost lambda and verify its result
 with `go test -count=1 ./internal/driver -run '^TestJvmResults$/^NestedBox$'`.
+
+## 0026 · Inherited Java members
+
+Look up inherited nested annotations in an object expression, include
+inherited static fields in superclass constructor arguments and match
+a Kotlin setter override against its generic Java accessor pair.
+Run `go test -count=1 ./internal/driver -run '^TestInheritedJavaMembers$'`.
+
+## 0027 · Smart casts and argument scope
+
+Give a constructor parameter priority over an outer property in the
+superclass call. Preserve non-null facts inside safe assignments and
+smart cast final Java fields declared in the same compilation. Let an
+indexed read infer its result from a cast just as an explicit get call
+can. Check both nullable paths and the Java module boundary with
+`go test -count=1 ./internal/driver -run '^TestJavaSourceField$|^TestJvmResults$'`.

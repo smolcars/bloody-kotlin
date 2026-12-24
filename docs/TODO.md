@@ -87,6 +87,10 @@ open item. All paths below the work folder are relative to
   source inputs and all 151 tests passing. The Go suite passed 5,637
   tests with 489 existing skips. The eight JetBrains reports matched.
   Rerun with noah and LibreTube once Wikipedia passes.
+- [x] Patches 0026–0027 reduce the Wikipedia app compilation from
+  32 errors to 14 on replay. Go passed 5,645 tests with 489 existing
+  skips and no JetBrains report changed. Remaining groups include
+  inference in two view models and the analytics assertions.
 - [ ] Reproduce and patch each blocking compiler bug in Go. List upstream candidates.
 - [ ] Pass kc checks, builds and unit tests for noah, Mihon, Wikipedia and LibreTube.
 - [ ] Review Gate 1, report and clean up before porting.

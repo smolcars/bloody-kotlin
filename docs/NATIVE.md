@@ -51,16 +51,23 @@ git grep -nE 'rt\.(gc_|defer_|frame\(|handle\()' -- compiler/cmd/kc
   All three original package cases passed alongside the width test.
 - [x] Run all 21 original integer vectors in three native tests. The
   package dispatcher calls the same checks under the original three names.
-  All 27 native tests passed. Recheck package identities in the shared run.
-- [ ] `jvmstring` — check UTF-16 indexing, modified UTF-8, malformed bytes and
+  All 27 native tests and the three original package identities passed.
+- [x] `jvmstring` — check UTF-16 indexing, modified UTF-8, malformed bytes and
   isolated surrogates before converting the builders and decoders.
 - [ ] `mavenver` — preserve ordering across numeric components and qualifiers.
 - [ ] `langfeat` — compare defaults, explicit flags and unknown features.
-- [ ] Replace string operations at explicit file, token and JVM boundaries.
+- [x] Replace string operations at explicit file, token and JVM boundaries.
   Separate raw bytes from validated text. Preserve offsets through Unicode,
   zero bytes, malformed input and compiler diagnostic spans.
-- [ ] Replace slices with borrowed views or owned growable buffers. Test
+- [x] Replace slices with borrowed views or owned growable buffers. Test
   append with shared capacity, aliasing, zero length and nil distinctions.
+  Source normalization and the lexer borrow live byte ranges. Literal
+  fragments copy into traced storage before the builder is reused. JVM
+  operations own their UTF-16 vectors. Only the class reader replaces
+  unpaired surrogates. Tested overlapping append with and without growth.
+  All 32 native tests, workspace check and 326 package cases passed across
+  intbits, jvmstring, classfile, syntax and PSI. Compare diagnostic spans
+  in the shared run. Keep traced buffers at the 4c subsystem boundaries.
 - [ ] Move maps and sets to native collections per owner. Exercise equality,
   missing keys, stable output ordering, deletion and concurrent access in
   `cmap`. Remove each compatibility operation after its last caller.

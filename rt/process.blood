@@ -1,0 +1,490 @@
+/// The program's arguments and environment, other processes, and signals.
+namespace rt
+
+/// os.Args: the program's name comes first.
+pub fn arguments() -> Slice<Str> needs { Go } { start_values(0) }
+
+/// os.Environ as it was at the start: "NAME=value" each.
+pub fn environment() -> Slice<Str> needs { Go } { start_values(1) }
+
+@overflow(wrap)
+priv fn start_values(which: u32) -> Slice<Str> needs { Go } {
+    let at = tb(TB_TEMP)
+    store<Slice<Str>>(at, Slice.nil<Str>())
+    let _ = C.start_values_address()
+    C.start_values(which, at, Thread.block())
+    load<Slice<Str>>(at)
+}
+
+/// A function for C, because only those and `main` can say where Blood's `Env` comes from.
+@c_fn("rt_start_values")
+priv fn start_values_entry(which: u32, out: u64, block: u32) {
+    provide { std.Unsafe, C, Thread.Live(block), std.sys.SystemEnv } {
+        let all = Slice.nil<Str>()
+        if which == 0 {
+            all = all.push(match std.sys.Env.arg0_bytes() { .Some(b) => str_of_bytes(b.view_of()), .None => Str.empty() })
+            let i: u64 = 0
+            while std.sys.Env.arg_bytes(i) is .Some(b) {
+                all = all.push(str_of_bytes(b.view_of()))
+                i += 1
+            }
+        } else {
+            for e in std.sys.Env.vars_bytes() {
+                all = all.push(str_of_bytes(e.key.view_of()).concat3(Str.of("="), str_of_bytes(e.value.view_of())))
+            }
+        }
+        store<Slice<Str>>(out, all)
+    }
+}
+
+priv fn str_of_bytes(b: [u8]) -> Str needs { Go } {
+    let at = addr(alloc(b.len()))
+    copy_in(at, b)
+    Str.lit(at, b.len())
+}
+
+pub fn process_id() -> i64 needs { Go } { if std.os.target() is .Windows { C.process_id().to_i64() } else { C.getpid().to_i64() } }
+
+/// Makes a pipe and stores the descriptors of its reading and its writing end at `out`.
+@overflow(wrap)
+pub fn make_pipe(out: u64) -> i64 needs { Go } {
+    let raw = os_buffer() + OS_OUT
+    if std.os.target() is .Windows {
+        if C.create_pipe(base() + raw, base() + raw + 8, 0, 0) == 0 { return win_error() }
+        store<u64>(out, load<u64>(raw))
+        store<u64>(out + 8, load<u64>(raw + 8))
+        return 0
+    }
+    // O_CLOEXEC. macOS sets that afterwards: F_SETFD, FD_CLOEXEC.
+    let r = if std.os.target() is .MacOs {
+        try { C.pipe(base() + raw)?.to_i64() } catch { std.os.Errno { code } => error(code) }
+    } else {
+        try { C.pipe2(base() + raw, 0x80000)?.to_i64() } catch { std.os.Errno { code } => error(code) }
+    }
+    if r < 0 { return r }
+    for i in 0u64..2 {
+        let fd = load<i32>(raw + i * 4)
+        if std.os.target() is .MacOs { let _ = C.fcntl(fd, 2, 1) }
+        store<i64>(out + i * 8, fd.to_i64())
+    }
+    0
+}
+
+/// Starts a program. `files` become its descriptors 0, 1, ...; below 0 is none. Windows has only the
+/// three standard streams. An empty `dir` is the current directory. On Windows `args` is one string, the command line. Stores the process id at
+/// `out`, and Windows's handle after it.
+@overflow(wrap)
+pub fn process_start(path: Str, args: Slice<Str>, env: Slice<Str>, dir: Str, files: Slice<i64>, out: u64) -> i64 needs { Go } {
+    // The program may print to the same place.
+    flush()
+    if std.os.target() is .Windows { return win_start(path, args, env, dir, files, out) }
+    let p = c_path(path, OS_PATH)
+    if p == 0 { return bad_path(path) }
+    let d = c_path(dir, OS_PATH2)
+    if d == 0 { return bad_path(dir) }
+    let a = c_strings(args)
+    let v = c_strings(env)
+    if a == 0 || v == 0 { return 0 - EINVAL }
+    let actions = os_buffer() + OS_OUT
+    let _ = C.actions_init(base() + actions)
+    let e = if dir.is_empty() { 0 } else { C.actions_dir(base() + actions, d) }
+    // A file whose number another one gets is copied out of the way first. So is one above 2 that keeps
+    // its number, because only a copy stays open in the new program. F_DUPFD_CLOEXEC
+    let copies = Slice.nil<i64>()
+    let count = files.len()
+    for i in 0i64..count {
+        let fd = files.at(i).to_i32()
+        if fd >= 0 && fd.to_i64() < count && (fd.to_i64() != i || i > 2) {
+            fd = try { C.copy_fd(fd, if std.os.target() is .MacOs { 67 } else { 1030 }, if count > 3 { count.to_i32() } else { 3 })? } catch { std.os.Errno { code } => { e = code; -1 } }
+            if e != 0 { break }
+            copies = copies.push(fd.to_i64())
+        }
+        if fd >= 0 {
+            e = C.actions_dup(base() + actions, fd, i.to_i32())
+        } else if i < 3 || C.fcntl(i.to_i32(), 1, 0) >= 0 {
+            // F_GETFD: whether it is open
+            e = C.actions_close(base() + actions, i.to_i32())
+        }
+        if e != 0 { break }
+    }
+    // The new program starts without blocked signals. POSIX_SPAWN_SETSIGMASK
+    let attr = actions + 128
+    let _ = C.spawn_attr_init(base() + attr)
+    let _ = C.spawn_attr_mask(base() + attr, signal_set(0))
+    let _ = C.spawn_attr_flags(base() + attr, 8)
+    let pid = actions + 640
+    if e == 0 { e = C.spawn(base() + pid, p, base() + actions, base() + attr, base() + a, base() + v) }
+    for i in 0i64..copies.len() { let _ = file_close(copies.at(i)) }
+    let _ = C.actions_destroy(base() + actions)
+    let _ = C.spawn_attr_destroy(base() + attr)
+    if e != 0 { return error(e) }
+    store<i64>(out, load<i32>(pid).to_i64())
+    store<i64>(out + 8, load<i32>(pid).to_i64())
+    0
+}
+
+/// C's array of strings, which ends with a null pointer. 0 if one has a zero byte, which would end it for C.
+@overflow(wrap)
+priv fn c_strings(list: Slice<Str>) -> u64 needs { Go } {
+    let at = addr(alloc((list.len().to_u64() + 1) * 8))
+    for i in 0i64..list.len() {
+        let s = list.at(i)
+        let n = s.v & STR_MAX
+        if mem_index_byte(s.addr(), n, 0) >= 0 { return 0 }
+        let to = addr(alloc(n + 1))
+        copy_mem(to, s.addr(), n)
+        store<u64>(at + i.to_u64() * 8, base() + to)
+    }
+    at
+}
+
+priv fn has_zero(list: Slice<Str>) -> bool needs { Go } {
+    for i in 0i64..list.len() {
+        let s = list.at(i)
+        if mem_index_byte(s.addr(), s.v & STR_MAX, 0) >= 0 { return true }
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn win_start(path: Str, args: Slice<Str>, env: Slice<Str>, dir: Str, files: Slice<i64>, out: u64) -> i64 needs { Go } {
+    if std.os.target() is .Windows {
+        // ERROR_NOT_SUPPORTED
+        if files.len() > 3 { return win_code(50) }
+        let p = win_path(path, OS_PATH)
+        if p == 0 { return bad_path(path) }
+        let d: u64 = 0
+        if !dir.is_empty() {
+            d = win_path(dir, OS_PATH2)
+            if d == 0 { return bad_path(dir) }
+        }
+        let command = args.at(0)
+        if has_zero(args) || has_zero(env) { return 0 - EINVAL }
+        let line = addr(alloc(command.len().to_u64() * 2 + 2))
+        let _ = put_wide(command, line)
+        let size: u64 = 4
+        for i in 0i64..env.len() { size += env.at(i).len().to_u64() * 2 + 2 }
+        let block = addr(alloc(size))
+        let to = block
+        for i in 0i64..env.len() { to += put_wide(env.at(i), to) * 2 + 2 }
+        // STARTUPINFOW: its size, STARTF_USESTDHANDLES, the three handles. PROCESS_INFORMATION is after it.
+        let info = addr(alloc(136))
+        store<u32>(info, 104)
+        store<u32>(info + 60, 0x100)
+        // Only copies of the handles can be inherited, and only for this moment: one process starts at a time.
+        lock(ST_SPAWN)
+        for i in 0i64..files.len() {
+            let fd = files.at(i)
+            // DUPLICATE_SAME_ACCESS
+            if fd >= 0 { let _ = C.duplicate_handle(NO_HANDLE, win_handle(fd), NO_HANDLE, base() + info + 80 + i.to_u64() * 8, 0, 1, 2) }
+        }
+        // CREATE_UNICODE_ENVIRONMENT
+        let ok = C.create_process(p, base() + line, 0, 0, 1, 0x400, base() + block, d, base() + info, base() + info + 104) != 0
+        let e = C.last_error()
+        for i in 0u64..3 {
+            let h = load<u64>(info + 80 + i * 8)
+            if h != 0 { let _ = C.close_handle(h) }
+        }
+        unlock(ST_SPAWN)
+        if !ok { return win_code(e) }
+        let _ = C.close_handle(load<u64>(info + 112))
+        store<u64>(out, load<u32>(info + 120).to_u64())
+        store<u64>(out + 8, load<u64>(info + 104))
+    }
+    0
+}
+
+/// Waits for the end of a process that this one started and returns its status in Unix's form: the exit
+/// code times 256, or a signal. `id` is the process id, or Windows's handle.
+@overflow(wrap)
+pub fn process_wait(id: i64) -> i64 needs { Go } {
+    let raw = os_buffer() + OS_OUT
+    leave()
+    let r: i64 = 0
+    if std.os.target() is .Windows {
+        let _ = C.wait_for_object(id.to_u64(), 0xffff_ffff)
+        r = if C.exit_code(id.to_u64(), base() + raw) != 0 { load<u32>(raw).to_i64() << 8 } else { win_error() }
+        let _ = C.close_handle(id.to_u64())
+    } else {
+        while true {
+            r = try { C.waitpid(id.to_i32(), base() + raw, 0)?.to_i64() } catch { std.os.Errno { code } => error(code) }
+            if r != 0 - EINTR { break }
+        }
+        if r >= 0 { r = load<u32>(raw).to_i64() }
+    }
+    enter()
+    r
+}
+
+/// What `process_wait` wants for a process that this one did not start: its id, or a handle on Windows.
+pub fn process_open(pid: i64) -> i64 needs { Go } {
+    if std.os.target() is .Windows {
+        // SYNCHRONIZE, PROCESS_QUERY_LIMITED_INFORMATION
+        let h = C.open_process(0x101000, 0, pid.to_u32())
+        return if h == 0 { win_error() } else { h.to_i64() }
+    }
+    pid
+}
+
+/// Sends a signal. 0 only asks whether the process is there. Windows knows that and SIGKILL.
+@overflow(wrap)
+pub fn process_signal(pid: i64, sig: i64) -> i64 needs { Go } {
+    if sig != 0 && pid == process_id() { flush() }
+    if std.os.target() is .Windows {
+        // SYNCHRONIZE, PROCESS_TERMINATE
+        let h = C.open_process(if sig == 0 { 0x100000 } else { 1 }, 0, pid.to_u32())
+        if h == 0 { return win_error() }
+        let r: i64 = 0
+        if sig == 0 {
+            // WAIT_TIMEOUT: it still runs. Else ESRCH
+            if C.wait_for_object(h, 0) != 258 { r = -3 }
+        } else if C.terminate(h, 1) == 0 { r = win_error() }
+        let _ = C.close_handle(h)
+        return r
+    }
+    try { C.kill(pid.to_i32(), system_signal(sig))?.to_i64() } catch { std.os.Errno { code } => error(code) }
+}
+
+/// The system's number for a signal. The program sees Linux's, which differ for SIGUSR1 and SIGUSR2 among
+/// those that matter here.
+priv fn system_signal(sig: i64) -> i32 {
+    if std.os.target() is .MacOs {
+        return match sig { 10 => 30, 12 => 31, x => x.to_i32() }
+    }
+    sig.to_i32()
+}
+
+/// The state of signals: one bit for each that arrived, a counter to wait on, one bit for each that the
+/// program wants to get, and for each that it ignores.
+priv const AT_SIGNALS: u64 = 0
+priv const AT_ARRIVED: u64 = 8
+priv const AT_CAUGHT: u64 = 16
+priv const AT_IGNORED: u64 = 24
+/// 1 while the program works on signals that `signal_wait` returned.
+priv const AT_BUSY: u64 = 32
+/// 1 asks the first thread to take no more signals, 2 is its answer.
+priv const AT_HOLD: u64 = 36
+/// One bit for each signal that the parent said to ignore, and that the program wanted to get.
+priv const AT_WAS_IGNORED: u64 = 40
+priv const SIGALRM: i64 = 14
+/// SIGHUP, SIGINT, SIGQUIT, SIGUSR1, SIGUSR2, SIGALRM and SIGTERM, which the program can catch.
+priv const CATCHABLE: u64 = 0xd40e
+priv const SIGPIPE: i64 = 13
+
+/// Every thread blocks the signals that can be caught, and the first thread, which has nothing else to
+/// do, waits for them. So no code ever runs in the middle of other code. SIGPIPE is blocked too: a
+/// write to a pipe that nobody reads then is an error.
+@overflow(wrap)
+priv fn block_signals() needs { Go } {
+    if std.os.target() is .Windows { return }
+    let _ = C.signal_mask(if std.os.target() is .MacOs { 1 } else { 0 }, signal_set(CATCHABLE | 1u64 << SIGPIPE.to_u64()), 0)
+}
+
+/// C's `sigset_t` for a set of signals, in the thread's buffer.
+@overflow(wrap)
+priv fn signal_set(bits: u64) -> u64 needs { Go } {
+    let at = os_buffer() + OS_OUT + 1024
+    zero_mem(at, 128)
+    let raw: u64 = 0
+    for sig in 1i64..32 {
+        if bits >> sig.to_u64() & 1 != 0 { raw |= 1u64 << (system_signal(sig) - 1).to_u64() }
+    }
+    if std.os.target() is .MacOs { store<u32>(at, raw.to_u32()) } else { store<u64>(at, raw) }
+    base() + at
+}
+
+/// What the first thread does until the program ends.
+@overflow(wrap)
+priv fn watch_signals() needs { Go } {
+    if std.os.target() is .Windows {
+        while true { wait_for(ST_SIGNAL + AT_ARRIVED + 4, 0, 0) }
+        return
+    }
+    let raw = os_buffer() + OS_OUT + 1280
+    while true {
+        if C.signal_wait(signal_set(CATCHABLE), base() + raw) != 0 { continue }
+        let sig = go_signal(load<i32>(raw))
+        if sig == SIGALRM.to_u64() && atomic_load_u32(ST_SIGNAL + AT_HOLD) == 1 {
+            atomic_store_u32(ST_SIGNAL + AT_HOLD, 2)
+            wake(ST_SIGNAL + AT_HOLD, true)
+            while atomic_load_u32(ST_SIGNAL + AT_HOLD) == 2 { wait(ST_SIGNAL + AT_HOLD, 2) }
+            continue
+        }
+        if atomic_load_u64(ST_SIGNAL + AT_IGNORED) >> sig & 1 != 0 { continue }
+        if atomic_load_u64(ST_SIGNAL + AT_CAUGHT) >> sig & 1 != 0 {
+            note_signal(sig)
+        } else {
+            flush_or_give_up()
+            die_of(sig.to_i64())
+        }
+    }
+}
+
+/// From here on signals wait until `release_signals`, or for the program that this process turns into.
+@overflow(wrap)
+priv fn hold_signals() needs { Go } {
+    if std.os.target() is .Windows { return }
+    atomic_store_u32(ST_SIGNAL + AT_HOLD, 1)
+    // Only the first thread can take it, which may be waiting for one.
+    let _ = try { C.kill(C.getpid(), system_signal(SIGALRM))? } catch { std.os.Errno { .. } => 0 }
+    // Not forever: SIGALRM can be ignored.
+    let end = monotonic() + 200000000
+    while atomic_load_u32(ST_SIGNAL + AT_HOLD) == 1 && monotonic() < end { wait_for(ST_SIGNAL + AT_HOLD, 1, 50000000) }
+}
+
+@overflow(wrap)
+priv fn release_signals() needs { Go } {
+    atomic_store_u32(ST_SIGNAL + AT_HOLD, 0)
+    wake(ST_SIGNAL + AT_HOLD, true)
+}
+
+/// Whether a signal has come so far that the program wanted to get.
+pub fn signal_came() -> bool needs { Go } { atomic_load_u32(ST_SIGNAL + AT_ARRIVED) != 0 }
+
+/// Does what the system does by default for a signal: the end, unless the parent said to ignore it.
+@overflow(wrap)
+priv fn die_of(sig: i64) needs { Go } {
+    if std.os.target() is .Windows { return }
+    let _ = C.signal_mask(if std.os.target() is .MacOs { 2 } else { 1 }, signal_set(1u64 << sig.to_u64()), 0)
+    let _ = try { C.kill(C.getpid(), system_signal(sig))? } catch { std.os.Errno { .. } => 0 }
+}
+
+@overflow(wrap)
+priv fn note_signal(sig: u64) needs { Early } {
+    let _ = atomic_or_u64(ST_SIGNAL + AT_SIGNALS, 1u64 << sig)
+    let _ = atomic_add_u32(ST_SIGNAL + AT_ARRIVED, 1)
+    wake(ST_SIGNAL + AT_ARRIVED, false)
+}
+
+/// Go's number for a signal of the system.
+priv fn go_signal(sig: i32) -> u64 {
+    if std.os.target() is .MacOs { return match sig { 30 => 10, 31 => 12, x => x.to_u64() } }
+    sig.to_u64()
+}
+
+/// Windows calls this on a new thread. Ctrl+C and Ctrl+Break are SIGINT. The others end the process as
+/// soon as this returns, so it does not, and the program has a few seconds to finish.
+@c_fn("rt_on_console")
+@overflow(wrap)
+priv fn on_console(kind: u32) -> i32 {
+    if std.os.target() is .Windows {
+        provide { std.Unsafe, C } {
+            let sig: u64 = if kind < 2 { 2 } else { 15 }
+            if atomic_load_u64(ST_SIGNAL + AT_IGNORED) >> sig & 1 != 0 { return 1 }
+            if atomic_load_u64(ST_SIGNAL + AT_CAUGHT) >> sig & 1 == 0 { return 0 }
+            note_signal(sig)
+            if kind >= 2 { C.sleep_ms(0xffff_ffff) }
+            return 1
+        }
+    }
+    0
+}
+
+/// Says what happens on a signal: 0 the system's default, 1 nothing, 2 `signal_wait` gets it.
+@overflow(wrap)
+pub fn signal_action(sig: i64, how: i64) needs { Go } {
+    if sig < 0 || sig > 31 { return }
+    let bit = 1u64 << sig.to_u64()
+    if std.os.target() is .Windows {
+        if atomic_load_u64(ST_SIGNAL + AT_CAUGHT) | atomic_load_u64(ST_SIGNAL + AT_IGNORED) == 0 && how != 0 { let _ = C.console_handler(C.on_console(), 1) }
+    }
+    if std.os.target() is .Linux || std.os.target() is .MacOs {
+        // What the system does by itself. It also holds for programs that this one starts.
+        if how == 2 && signal_ignored(sig) && atomic_load_u64(ST_SIGNAL + AT_IGNORED) & bit == 0 { let _ = atomic_or_u64(ST_SIGNAL + AT_WAS_IGNORED, bit) }
+        let act = os_buffer() + OS_OUT
+        zero_mem(act, 256)
+        // SIG_IGN is 1, SIG_DFL 0
+        store<u64>(act, if how == 1 || how == 0 && atomic_load_u64(ST_SIGNAL + AT_WAS_IGNORED) & bit != 0 { 1 } else { 0 })
+        let _ = C.signal_state(system_signal(sig), base() + act, 0)
+    }
+    if how == 1 { let _ = atomic_or_u64(ST_SIGNAL + AT_IGNORED, bit) } else { let _ = atomic_and_u64(ST_SIGNAL + AT_IGNORED, ~bit) }
+    if how == 2 { let _ = atomic_or_u64(ST_SIGNAL + AT_CAUGHT, bit) } else { let _ = atomic_and_u64(ST_SIGNAL + AT_CAUGHT, ~bit) }
+}
+
+/// signal.Ignored: by the program, or from the start by its parent.
+@overflow(wrap)
+pub fn signal_ignored(sig: i64) -> bool needs { Go } {
+    if sig < 0 || sig > 31 { return false }
+    if atomic_load_u64(ST_SIGNAL + AT_IGNORED) >> sig.to_u64() & 1 != 0 { return true }
+    if std.os.target() is .Windows { return false }
+    let old = os_buffer() + OS_OUT + 1024
+    zero_mem(old, 160)
+    let _ = C.signal_state(system_signal(sig), 0, base() + old)
+    // SIG_IGN
+    load<u64>(old) == 1
+}
+
+/// Waits until the program has worked on all signals that came. signal.Stop promises that.
+@overflow(wrap)
+pub fn signal_idle() needs { Go } {
+    while atomic_load_u64(ST_SIGNAL + AT_SIGNALS) != 0 || atomic_load_u32(ST_SIGNAL + AT_BUSY) != 0 { sleep(50000) }
+}
+
+/// Waits for signals and returns the set of those that came: bit n is signal n.
+@overflow(wrap)
+pub fn signal_wait() -> u64 needs { Go } {
+    atomic_store_u32(ST_SIGNAL + AT_BUSY, 0)
+    leave()
+    let got: u64 = 0
+    while true {
+        let seen = atomic_load_u32(ST_SIGNAL + AT_ARRIVED)
+        // Set before the signals are taken, so `signal_idle` never sees neither.
+        atomic_store_u32(ST_SIGNAL + AT_BUSY, 1)
+        got = atomic_swap_u64(ST_SIGNAL + AT_SIGNALS, 0)
+        if got != 0 { break }
+        atomic_store_u32(ST_SIGNAL + AT_BUSY, 0)
+        wait(ST_SIGNAL + AT_ARRIVED, seen)
+    }
+    enter()
+    got
+}
+
+/// Nanoseconds that the processors have worked for this process, on all its threads.
+@overflow(wrap)
+pub fn processor_time() -> i64 needs { Go } {
+    if std.os.target() is .Windows {
+        // When it started, when it ended, the time in the system and in the program, in units of 100 ns.
+        let raw = os_buffer() + OS_OUT
+        zero_mem(raw, 32)
+        let at = base() + raw
+        let _ = C.process_times(NO_HANDLE, at, at + 8, at + 16, at + 24)
+        return (load<i64>(raw + 16) + load<i64>(raw + 24)) * 100
+    }
+    let t: [i64; 2] = [0, 0]
+    // CLOCK_PROCESS_CPUTIME_ID
+    let _ = C.clock(if std.os.target() is .MacOs { 12 } else { 2 }, mut t)
+    t[0] * 1000000000 + t[1]
+}
+
+/// How many bytes of memory this process costs the computer. Less than `heap_used`, because a thread
+/// takes more from the heap at once than it needs.
+@overflow(wrap)
+pub fn memory_used() -> u64 needs { Go } {
+    let raw = os_buffer() + OS_OUT
+    zero_mem(raw, 256)
+    if std.os.target() is .Windows {
+        // PROCESS_MEMORY_COUNTERS: its size, PagefileUsage
+        store<u32>(raw, 72)
+        let _ = C.memory_info(NO_HANDLE, base() + raw, 72)
+        return load<u64>(raw + 56)
+    }
+    if std.os.target() is .MacOs {
+        // rusage_info_v0: ri_phys_footprint
+        let _ = C.process_usage(C.getpid(), 0, base() + raw)
+        return load<u64>(raw + 72)
+    }
+    // Pages: the size of the address space, those in memory, those of them that belong to files.
+    let fd = file_open(Str.of("/proc/self/statm"), 0, 0)
+    if fd < 0 { return heap_used() }
+    let n = file_read(fd, raw, 255, false)
+    let _ = file_close(fd)
+    if n <= 0 { return heap_used() }
+    let numbers: [u64; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    let at: u64 = 0
+    for i in 0..n.to_u64() {
+        let c = load<u8>(raw + i)
+        if c >= '0' && c <= '9' { numbers[at] = numbers[at] * 10 + (c - '0').to_u64() } else if at < 7 { at += 1 }
+    }
+    // _SC_PAGESIZE
+    (numbers[1] - numbers[2]) * C.sysconf(30).to_u64()
+}

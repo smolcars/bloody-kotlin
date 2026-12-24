@@ -128,7 +128,10 @@ open item. All paths below the work folder are relative to
 
 ## 2a · Package translation
 
-- [ ] Bring in the pinned translator and runtime, generate the escape list and check for translation errors.
+- [x] Import the pinned translator and runtime, regenerate escape data
+  and [compare six package tests](TRANSLATION.md) against Gate 1.
+  Blood ran all 16 runtime tests. Lint warnings are recorded there.
+- [ ] Resolve the two translation failures and check address alignment.
 - [ ] Compare package tests through parsing, type checking and JVM output.
 - [ ] Review the phase, report and clean up.
 

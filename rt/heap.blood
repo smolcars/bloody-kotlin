@@ -1,0 +1,375 @@
+/// The heap: one range of addresses that is the same in every run, and a bump allocator for each
+/// thread. docs/DESIGN.md describes the layout.
+///
+/// An address is a byte offset from `base()`, a handle is an address divided by 8.
+namespace rt
+
+/// Where the calling thread keeps its data: the handle of its block (the `TB_` constants below).
+pub service Thread { fn block() -> u32; }
+pub layer Thread.Live(h: u32): Thread { fn block() -> u32 { h } }
+
+/// What every generated function needs.
+pub bundle Go = { std.Unsafe, C, Thread }
+/// What the code that runs before a thread has its block needs.
+pub bundle Early = { std.Unsafe, C }
+
+/// 32 GiB, the reach of a handle.
+pub const HEAP_BYTES: u64 = 0x800000000
+/// Bytes at the end that are never handed out, so that reading a whole vector at the last
+/// object stays inside of the heap.
+priv const HEAP_SLACK: u64 = 0x10000
+/// Zero and read-only: handle 0 points here.
+pub const NIL_BYTES: u64 = 0x10000
+/// The runtime's own global state (the `ST_` constants).
+pub const STATE: u64 = 0x10000
+/// Where the program's constant data starts. Its global variables follow.
+pub const DATA: u64 = 0x40000
+
+/// The lowest free unit of the shared part of the heap (`u64`, in handles).
+priv const ST_NEXT: u64 = 0x10000
+/// Slices over the whole heap that turn an address into an atomic cell: see atomic.blood.
+pub const ST_ATOMICS: u64 = 0x10010
+/// The number of threads started so far.
+pub const ST_THREADS: u64 = 0x10080
+/// The end of the program's constants and global variables.
+priv const ST_DATA_END: u64 = 0x10088
+/// How many processors there are, and Linux's number of the futex call (`u32` each).
+pub const ST_PROCESSORS: u64 = 0x10090
+priv const ST_FUTEX: u64 = 0x10094
+/// The end of the part of the heap for which `more_huge` has decided about huge pages.
+priv const ST_HUGE: u64 = 0x100a0
+/// The address of the table that says what boxed values consist of: see `box_part`.
+pub const ST_BOXES: u64 = 0x10098
+/// The state of the scheduler, see thread.blood, and the lock of all channels.
+priv const ST_SCHED: u64 = 0x10200
+priv const ST_CHAN: u64 = 0x10240
+/// Signals, and the lock for starting processes on Windows: see process.blood.
+priv const ST_SIGNAL: u64 = 0x10280
+priv const ST_SPAWN: u64 = 0x102c0
+/// The clock of a test: see bubble.blood.
+priv const ST_BUBBLE: u64 = 0x10300
+/// The state of the output buffers: see output.blood.
+pub const ST_OUT: u64 = 0x10100
+pub const ST_OUT_BUFFER: u64 = 0x20000
+
+/// The thread's block. The next free unit and the end of its chunk, as handles (`u32`).
+priv const TB_NEXT: u64 = 0
+priv const TB_END: u64 = 4
+/// The address just after the last string that `Str.concat` built, which can grow in place.
+pub const TB_TAIL: u64 = 8
+/// Scratch space for `bytes`, one pair of words.
+pub const TB_PAIR: u64 = 16
+/// The number of the thread. The main thread is 1.
+pub const TB_ID: u64 = 32
+/// What the thread sleeps on (see `Sched`), and the next one in the list of idle threads.
+priv const TB_PARK: u64 = 48
+priv const TB_IDLE: u64 = 52
+/// Channel operations: the one that another thread completed, and those that are waited for.
+priv const TB_MATCH: u64 = 56
+priv const TB_PENDING: u64 = 60
+/// Scratch space for number formatting and small C structs.
+pub const TB_TEMP: u64 = 64
+pub const TB_TEMP_BYTES: u64 = 512
+/// Free blocks of the hash tables, one list for each power of two below 2^FREE_CLASSES.
+priv const TB_FREE: u64 = 576
+priv const FREE_CLASSES: u64 = 36
+/// The buffer for paths and what the system returns: see os.blood.
+priv const TB_OS: u64 = 1016
+/// How many `try_` calls of this round there were: see chan.blood.
+priv const TB_TRIES: u64 = 1020
+/// The end of the thread's stack of frames, and the first piece of it: see frame.blood.
+priv const TB_STACK: u64 = 1000
+priv const TB_STACKS: u64 = 1004
+/// See recover.blood: the deferred calls, the panic, the one that the function which
+/// starts now can recover, and what catches a panic of the goroutine. Each may be 0.
+priv const TB_DEFERS: u64 = 984
+priv const TB_PANIC: u64 = 976
+priv const TB_DIRECT: u64 = 980
+priv const TB_CATCH: u64 = 1008
+/// The last number of `select_random`.
+priv const TB_TURN: u64 = 1012
+priv const TB_BYTES: u64 = 1024
+
+/// A thread takes this much from the shared heap at a time.
+priv const CHUNK: u64 = 0x100000
+/// Linux is asked for pages of 2 MiB (HUGE) for each further HUGE_STEP of the heap that comes into use. They
+/// make a run 15 % faster. But when little memory is free in blocks of that size, the kernel first has to move
+/// other memory, which costs more than it saves. So below HUGE_FREE we go on with pages of 4 KiB.
+priv const HUGE: u64 = 0x200000
+priv const HUGE_STEP: u64 = 0x10000000
+priv const HUGE_FREE: u64 = 0x10000000
+/// Objects of this size or more come straight from the shared heap.
+priv const LARGE: u64 = 0x10000
+
+/// Address 0 of the heap. On Linux it is below 2 GiB, so x86-64 can add it to a handle inside of
+/// the memory operand: reading a field is one instruction without a base register. macOS and
+/// Windows keep their own things there.
+@inline(always)
+pub fn base() -> u64 { if std.os.linux() { 0x40000000 } else { 0x100000000000 } }
+
+/// Reads the `T` at an address that is aligned for it.
+@inline(always)
+@overflow(wrap)
+pub fn load<T: std.Copy>(addr: u64) -> T needs { std.Unsafe } { std.ffi.MutPtr.from_raw<T>(base() + addr).read() }
+
+/// Writes a `T` at an address that is aligned for it.
+@inline(always)
+@overflow(wrap)
+pub fn store<T: std.Copy>(addr: u64, move v: T) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<T>(base() + addr).write(move v) }
+
+/// The address of a handle.
+@inline(always)
+@overflow(wrap)
+pub fn addr(h: u32) -> u64 { h.to_u64() * 8 }
+
+/// The handle of an address, which must be a multiple of 8.
+@inline(always)
+pub fn handle(addr: u64) -> u32 needs { Go } {
+    if CHECK && addr & 7 != 0 { panic(Str.of("rt: a pointer to an address that is not a multiple of 8")) }
+    (addr >> 3).to_u32()
+}
+
+/// The zero value of any type. Address 0 is zero for 64 KiB, larger types do not occur.
+@inline(always)
+pub fn zero<T: std.Copy>() -> T needs { std.Unsafe } { load<T>(0) }
+
+/// The address of a field of the thread's block.
+@inline(always)
+@overflow(wrap)
+pub fn tb(field: u64) -> u64 needs { Thread } { Thread.block().to_u64() * 8 + field }
+
+/// Allocates zeroed memory and returns its handle. Zero bytes give a valid handle too.
+@inline(always)
+@overflow(wrap)
+pub fn alloc(bytes: u64) -> u32 needs { Go } {
+    let at: u64 = load<u32>(tb(TB_NEXT)).to_u64()
+    let next: u64 = at + ((bytes + 7) >> 3)
+    if next > load<u32>(tb(TB_END)).to_u64() { return alloc_slow(bytes) }
+    store<u32>(tb(TB_NEXT), next.to_u32())
+    at.to_u32()
+}
+
+/// The chunk is full, or the object is large.
+@cold
+@overflow(wrap)
+priv fn alloc_slow(bytes: u64) -> u32 needs { Go } {
+    if bytes >= LARGE {
+        let h = reuse(size_class(bytes))
+        if h == 0 { return take(bytes) }
+        zero_mem(h.to_u64() * 8, bytes)
+        return h
+    }
+    // A smaller chunk is not for large objects: the end of a chunk that is too small for one is lost.
+    let chunk = LARGE
+    let h = if bytes <= LARGE / 16 { reuse(size_class(LARGE)) } else { 0 }
+    if h == 0 {
+        chunk = CHUNK
+        h = take(CHUNK)
+    } else {
+        zero_mem(h.to_u64() * 8, chunk)
+    }
+    let next = h.to_u64() + ((bytes + 7) >> 3)
+    store<u32>(tb(TB_NEXT), next.to_u32())
+    store<u32>(tb(TB_END), h + (chunk >> 3).to_u32())
+    h
+}
+
+/// A block of 2^k bytes that is, or was part of, one that was given back with `recycle`. 0 if there is none.
+@overflow(wrap)
+priv fn reuse(k: u64) -> u32 needs { Go } {
+    for j in k..FREE_CLASSES {
+        let list = tb(TB_FREE) + j * 4
+        let h = load<u32>(list)
+        if h != 0 {
+            store<u32>(list, load<u32>(h.to_u64() * 8))
+            // The upper half is free again, then that of the lower half, and so on.
+            for i in k..j { recycle(h + (1u64 << i >> 3).to_u32(), 1u64 << i) }
+            return h
+        }
+    }
+    0
+}
+
+/// Takes memory from the shared heap.
+@overflow(wrap)
+priv fn take(bytes: u64) -> u32 needs { Early } {
+    let units: u64 = (bytes + 7) >> 3
+    let at = atomic_add_u64(ST_NEXT, units) - units
+    if bytes > HEAP_BYTES || at + units > (HEAP_BYTES - HEAP_SLACK) >> 3 { fatal("fatal error: out of memory\n") }
+    if std.os.target() is .Windows { commit(at * 8, units * 8, 4) }
+    if std.os.target() is .Linux && (at + units) * 8 > atomic_load_u64(ST_HUGE) { more_huge((at + units) * 8) }
+    at.to_u32()
+}
+
+/// Asks for huge pages up to `end` at least, if enough of them are free.
+@cold
+@overflow(wrap)
+priv fn more_huge(end: u64) needs { Early } {
+    loop {
+        let from = atomic_load_u64(ST_HUGE)
+        if from >= end { return }
+        if atomic_cas_u64(ST_HUGE, from, from + HUGE_STEP) && free_huge() >= HUGE_FREE {
+            // The first 2 MiB hold the pages that nobody may write. MADV_HUGEPAGE.
+            let start = if from == 0 { HUGE } else { from }
+            if std.os.target() is .Linux { let _ = C.madvise(base() + start, from + HUGE_STEP - start, 14) }
+        }
+    }
+}
+
+/// How many bytes are free in blocks of 2 MiB or more, or a lot if Linux doesn't say. A line of the file is
+///
+///     Node 0, zone   Normal   1733   7507   2605  10127  15550   9056   4626   2647   1366    379     57
+///
+/// with the number of free blocks of 4 KiB, 8 KiB and so on.
+@overflow(wrap)
+priv fn free_huge() -> u64 needs { Early } {
+    // The compiler wants to see in each function that calls Linux that it runs only there.
+    if std.os.target() is .Linux {
+        let text: [u8; 4096] = [0; 4096]
+        let fd = C.open_early("/proc/buddyinfo\0", 0)
+        if fd < 0 { return HEAP_BYTES }
+        let n = C.read_early(fd, mut text, 4096)
+        let _ = C.close_early(fd)
+        if n >= 0 { return count_huge(text[0..n.to_u64()]) }
+    }
+    HEAP_BYTES
+}
+
+@overflow(wrap)
+priv fn count_huge(text: [u8]) -> u64 {
+    let total: u64 = 0
+    let word: u64 = 0
+    let column: u64 = 0
+    let inside = false
+    for b in text {
+        if b > ' ' {
+            if !inside { word = 0 }
+            inside = true
+            word = word * 10 + (b - '0').to_u64()
+        } else {
+            if inside { column += 1 }
+            // Four words come before the numbers, so this is the 10th number or a later one.
+            if inside && column > 13 { total += word << (column - 14 + 21) }
+            inside = false
+            if b == '\n' { column = 0 }
+        }
+    }
+    total
+}
+
+/// Grows the block that ends at `end` to `more` further bytes, if it is the last one in the thread's
+/// chunk. Whoever owns it keeps its address.
+@inline(always)
+@overflow(wrap)
+pub fn extend(end: u64, more: u64) -> bool needs { Go } {
+    let at: u64 = load<u32>(tb(TB_NEXT)).to_u64()
+    if end != at << 3 { return false }
+    let next: u64 = at + ((more + 7) >> 3)
+    if next > load<u32>(tb(TB_END)).to_u64() { return false }
+    store<u32>(tb(TB_NEXT), next.to_u32())
+    true
+}
+
+/// Memory that was given back with `recycle`, or new memory. It is not zeroed.
+/// `bytes` is rounded up to a power of two.
+@overflow(wrap)
+pub fn alloc_dirty(bytes: u64) -> u32 needs { Go } {
+    let k = size_class(bytes)
+    let list = tb(TB_FREE) + k * 4
+    let h = load<u32>(list)
+    if h == 0 {
+        if 1u64 << k >= LARGE { h = reuse(k) }
+        return if h != 0 { h } else { alloc(1u64 << k) }
+    }
+    store<u32>(list, load<u32>(h.to_u64() * 8))
+    h
+}
+
+/// Gives back a block of `alloc_dirty(bytes)` that nothing points to anymore. The thread uses it again: a
+/// large one for anything, a small one for `alloc_dirty`.
+@overflow(wrap)
+pub fn recycle(h: u32, bytes: u64) needs { Go } {
+    let list = tb(TB_FREE) + size_class(bytes) * 4
+    store<u32>(h.to_u64() * 8, load<u32>(list))
+    store<u32>(list, h)
+}
+
+/// The power of two that holds `bytes`, at least 8. Entries of a map and elements of a slice can have no size at all.
+@inline(always)
+@overflow(wrap)
+priv fn size_class(bytes: u64) -> u64 {
+    let last = if bytes == 0 { 0 } else { bytes - 1 }
+    64 - (last | 7).leading_zeros()
+}
+
+/// Reserves the heap, copies the program's constants to `DATA`, and leaves `zeroed` bytes of zeros
+/// after them (at the next multiple of 8) for its global variables. Returns the main thread's block:
+///
+///     provide { std.Unsafe, rt.C } {
+///         let t = rt.boot(CONSTANTS, GLOBALS)
+///         provide { rt.Thread.Live(t) } { .. }
+///     }
+@overflow(wrap)
+pub fn boot(constants: [u8], zeroed: u64) -> u32 needs { Early } {
+    reserve()
+    if std.os.target() is .Windows { commit(STATE, DATA + constants.len() + zeroed, 4) }
+    let end = DATA + ((constants.len() + 7) & ~7u64) + zeroed
+    store<u64>(ST_NEXT, (end + 7) >> 3)
+    store<u64>(ST_DATA_END, end)
+    atomics_boot()
+    copy_in(DATA, constants)
+    threads_boot()
+    thread_block()
+}
+
+/// The block of a new thread.
+@overflow(wrap)
+pub fn thread_block() -> u32 needs { Early } {
+    let h = take(CHUNK)
+    let at = h.to_u64() * 8
+    store<u32>(at + TB_NEXT, h + (TB_BYTES >> 3).to_u32())
+    store<u32>(at + TB_END, h + (CHUNK >> 3).to_u32())
+    store<u64>(at + TB_ID, atomic_add_u64(ST_THREADS, 1))
+    // The end of a piece that does not exist, so that the first frame gets a new one.
+    store<u32>(at + TB_STACK, STACK_UNITS - 1)
+    h
+}
+
+/// How many bytes the threads have taken from the heap so far.
+@overflow(wrap)
+pub fn heap_used() -> u64 needs { std.Unsafe } { atomic_load_u64(ST_NEXT) * 8 }
+
+/// Whether an address lies in the program's constants or global variables.
+pub fn is_static(addr: u64) -> bool needs { std.Unsafe } { addr >= DATA && addr < load<u64>(ST_DATA_END) }
+
+priv fn reserve() needs { Early } {
+    let got: u64 = 0
+    if std.os.target() is .Linux {
+        // PROT_READ | PROT_WRITE; MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE
+        got = C.mmap(base(), HEAP_BYTES, 3, 0x104022, -1, 0)
+    } else if std.os.target() is .MacOs {
+        // MAP_PRIVATE | MAP_ANON | MAP_NORESERVE. Without MAP_FIXED the address is a wish, which
+        // the kernel grants when the range is free.
+        got = C.mmap(base(), HEAP_BYTES, 3, 0x1042, -1, 0)
+    } else if std.os.target() is .Windows {
+        // MEM_RESERVE, PAGE_READWRITE. `commit` makes the parts usable that are handed out.
+        got = C.virtual_alloc(base(), HEAP_BYTES, 0x2000, 4)
+    }
+    if got != base() { fatal("fatal error: cannot reserve the heap's address range\n") }
+    if std.os.target() is .Windows {
+        // PAGE_READONLY
+        commit(0, NIL_BYTES, 2)
+        return
+    }
+    if C.mprotect(base(), NIL_BYTES, 1) != 0 { fatal("fatal error: mprotect failed\n") }
+}
+
+/// Windows gives memory only on request. Reads may go a little past the end (see bytes.blood).
+@overflow(wrap)
+priv fn commit(addr: u64, bytes: u64, protect: u32) needs { Early } {
+    if std.os.target() is .Windows {
+        let slack: u64 = if protect == 4 { 64 } else { 0 }
+        // MEM_COMMIT
+        if C.virtual_alloc(base() + addr, bytes + slack, 0x1000, protect) == 0 { fatal("fatal error: out of memory\n") }
+    }
+}

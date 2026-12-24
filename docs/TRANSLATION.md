@@ -1,0 +1,50 @@
+# Translating kc
+
+Use the [pinned tools](PLAN.md#inputs), a mounted external work folder
+and the same clean source and environment as the [Go build](GO.md).
+Set the tool caches, home and temporary directories under
+`BLOODY_KOTLIN_WORK` before running Blood. Keep each generated workspace
+there. Python 3.9 or later is required.
+
+The [translator](../tools/go2blood) and [runtime](../rt) start at the
+bloody-tsc revision in the plan. Only standard library overlays are needed.
+[The design at that revision](https://github.com/smolcars/bloody-tsc/blob/c59089960f0240dcc98a32bc10d7ecee98e83ffc/docs/DESIGN.md)
+explains the heap, stack frames and type layout. Blood pointers in the Go
+heap use 32-bit handles in units of eight bytes. The runtime traps when an
+address cannot be represented.
+
+## Check packages
+
+Run from the repository root. Set `GO_RESULTS` to the complete JSON lines
+from `go test -count=1 -json -timeout 30m ./...` on the same patched tree.
+The Gate 1 reference is `$BLOODY_KOTLIN_WORK/logs/go-check-0039.jsonl`.
+
+```sh
+set -eu
+set -- internal/intbits internal/jvmstring internal/cmap
+ws=$(python3 tools/translate.py "$@")
+(cd "$ws" && blood test && blood check)
+(cd "$ws" && blood lint)
+(cd "$ws" && blood build app.main --opt 0 -o "$ws/main")
+python3 tools/compare_packages.py "$GO_RESULTS" "$ws/main" "$@"
+```
+
+Run the lint command separately while investigating warnings. It exits
+nonzero on the initial three-package build with 62 unused generated locals
+and four sleeps in runtime tests. The runtime tests, check, binary build
+and six translated tests all passed. Two translations produced identical
+generated sources and escape records.
+
+Each invocation writes a fresh directory. The translator uses the Go
+compiler's escape diagnostics with inlining disabled, the pure Go build
+tags and the same library source selection as go2blood. It refuses an
+existing output directory. Unsupported translations fail before generation
+is published. No tests can be excluded by name during translation. The
+comparison checks starts, exits, skips, subtest names and outcomes.
+Run `python3 tools/test_compare_packages.py` for its negative cases and
+`(cd tools/go2blood && go test .)` for translator checks.
+
+Omit the package list to translate the compiler entry point. At the
+initial import, translation stops on a nonconstant runtime architecture
+and a four-element array key. The translator also reports 14 sites
+where the runtime needs to check address alignment.

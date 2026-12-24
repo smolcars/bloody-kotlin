@@ -1,0 +1,189 @@
+/// Standard output and error, and the ways a program ends.
+namespace rt
+
+/// Both streams have a buffer. Writing to one flushes the other, so the order that a terminal shows
+/// is the order of the writes.
+///
+/// State of stream `fd` (1 or 2), at `ST_OUT + fd * 16`: bytes in its buffer (u64).
+/// `ST_OUT`: a lock (u32).
+priv const OUT_BUFFER: u64 = 0x10000
+/// When the last flush was.
+priv const ST_OUT_FLUSHED: u64 = 0x10148
+/// How many nanoseconds text may wait in a buffer.
+priv const OUT_AGE: i64 = 20000000
+
+@overflow(wrap)
+priv fn out_len(fd: i32) -> u64 { ST_OUT + fd.to_u64() * 16 }
+@overflow(wrap)
+priv fn out_buffer(fd: i32) -> u64 { ST_OUT_BUFFER + (fd.to_u64() - 1) * OUT_BUFFER }
+
+/// Writes bytes to standard output (1) or standard error (2) through the buffer.
+@overflow(wrap)
+pub fn print(fd: i32, s: Str) needs { Go } {
+    lock(ST_OUT)
+    flush_locked(3 - fd)
+    let n = s.v & STR_MAX
+    if load<u64>(out_len(fd)) + n > OUT_BUFFER { flush_locked(fd) }
+    if n > OUT_BUFFER {
+        write_out(fd, s.addr(), n)
+    } else {
+        let have = load<u64>(out_len(fd))
+        copy_mem(out_buffer(fd) + have, s.addr(), n)
+        put_u64(out_len(fd), have + n)
+        // The first text after a pause is out at once.
+        if monotonic() - load<i64>(ST_OUT_FLUSHED) > OUT_AGE { flush_locked(fd) }
+    }
+    unlock(ST_OUT)
+}
+
+/// Writes out what `print` holds back. Call it before the program waits for a person.
+pub fn flush() needs { Go } {
+    lock(ST_OUT)
+    flush_locked(1)
+    flush_locked(2)
+    unlock(ST_OUT)
+}
+
+/// The same before the end by a signal. A goroutine can hold the lock and wait for a reader that has
+/// stopped to read, and then the program must end all the same.
+@overflow(wrap)
+priv fn flush_or_give_up() needs { Go } {
+    let tries: u64 = 0
+    while !atomic_cas_u32(ST_OUT, 0, 1) {
+        if tries == 100 { return }
+        tries += 1
+        wait_for(ST_OUT, atomic_load_u32(ST_OUT), 1000000)
+    }
+    for fd in 1i32..3 {
+        let at = out_buffer(fd)
+        let end = at + load<u64>(out_len(fd))
+        while at < end && can_go_on(fd.to_i64(), POLL_OUT) {
+            let n = if end - at > pipe_part() { pipe_part() } else { end - at }
+            if file_write(fd.to_i64(), at, n) < 0 { break }
+            at += n
+        }
+        put_u64(out_len(fd), 0)
+    }
+    unlock(ST_OUT)
+}
+
+@overflow(wrap)
+priv fn flush_locked(fd: i32) needs { Go } {
+    let n = load<u64>(out_len(fd))
+    if n == 0 { return }
+    put_u64(out_len(fd), 0)
+    put_u64(ST_OUT_FLUSHED, monotonic().to_u64())
+    write_out(fd, out_buffer(fd), n)
+}
+
+/// Writes everything. If nobody reads the pipe anymore the program ends, as in Go. There is nobody to
+/// tell about other errors.
+priv fn write_out(fd: i32, at: u64, n: u64) needs { Go } { if file_write(fd.to_i64(), at, n) == 0 - EPIPE { die_of(SIGPIPE) } }
+
+/// Whether output waits that was printed a while ago. Goroutines ask when they start and before they
+/// wait, so it does not stay there until the end.
+@inline(always)
+@overflow(wrap)
+priv fn output_waits() -> bool needs { Go } {
+    peek_u64(ST_OUT + 16) | peek_u64(ST_OUT + 32) != 0 && monotonic() - peek_u64(ST_OUT_FLUSHED).to_i64() > OUT_AGE
+}
+
+/// `os.Exit`.
+@cold
+@overflow(wrap)
+pub fn exit(code: i64) needs { Go } {
+    flush()
+    leave_memory()
+    // Windows has statuses of 32 bits without a sign, such as 0xc000013a.
+    C.exit((code << 32 >> 32).to_i32())
+}
+
+/// Comes after each call that panics. Blood has no type for "does not return", but LLVM understands a loop without an
+/// end. So it knows that a check without a problem changed nothing, and that nothing has to survive the call: most small
+/// functions then save no registers. It is 2 bytes of code.
+@inline(always)
+pub fn never() { while true {} }
+
+/// Go's `panic` with text.
+@inline(always)
+pub fn panic(msg: Str) needs { Go } {
+    panics(msg)
+    never()
+}
+@cold
+priv fn panics(msg: Str) needs { Go } { panic_with(Iface.nil(), msg) }
+
+/// The end of a program that does not recover: status 2.
+@cold
+priv fn die(msg: Str) needs { Go } {
+    print(2, Str.of("panic: "))
+    print(2, msg)
+    print(2, Str.of("\n\ngoroutine "))
+    print(2, Str.from_i64(load<u64>(tb(TB_ID)).to_i64()))
+    print(2, Str.of(" [running]:\n"))
+    exit(2)
+}
+
+/// `panic` for the errors that Go's runtime finds.
+@inline(always)
+priv fn panic_runtime(msg: Str) needs { Go } {
+    runtime_panics(msg)
+    never()
+}
+@cold
+priv fn runtime_panics(msg: Str) needs { Go } { panic(Str.of("runtime error: ").concat(msg)) }
+
+@inline(always)
+pub fn panic_index(i: i64, len: i64) needs { Go } {
+    index_panics(i, len)
+    never()
+}
+@cold
+priv fn index_panics(i: i64, len: i64) needs { Go } { panic_runtime(index_message(i, len)) }
+
+priv fn index_message(i: i64, len: i64) -> Str needs { Go } {
+    let m = Str.of("index out of range [").concat(Str.from_i64(i))
+    if i < 0 { return m.concat(Str.of("]")) }
+    m.concat(Str.of("] with length ")).concat(Str.from_i64(len))
+}
+
+/// The limit that `to` broke is the capacity, or the length.
+@inline(always)
+pub fn panic_slice(from: i64, to: i64, cap: i64) needs { Go } {
+    slice_panics(from, to, cap)
+    never()
+}
+@inline(always)
+pub fn panic_slice_len(from: i64, to: i64, len: i64) needs { Go } {
+    slice_len_panics(from, to, len)
+    never()
+}
+@cold
+priv fn slice_panics(from: i64, to: i64, cap: i64) needs { Go } { panic_runtime(slice_message(from, to, cap, "capacity")) }
+@cold
+priv fn slice_len_panics(from: i64, to: i64, len: i64) needs { Go } { panic_runtime(slice_message(from, to, len, "length")) }
+
+priv fn slice_message(from: i64, to: i64, limit: i64, what: str) -> Str needs { Go } {
+    let m = Str.of("slice bounds out of range [")
+    if to < 0 || to > limit {
+        m = m.concat(Str.of(":")).concat(Str.from_i64(to)).concat(Str.of("]"))
+        if to < 0 { return m }
+        return m.concat(Str.of(" with $what ")).concat(Str.from_i64(limit))
+    }
+    m = m.concat(Str.from_i64(from)).concat(Str.of(":"))
+    if from >= 0 { m = m.concat(Str.from_i64(to)) }
+    m.concat(Str.of("]"))
+}
+
+/// Ends the program when there is no heap to work with.
+@cold
+priv fn fatal(text: str) needs { Early } {
+    if std.os.target() is .Windows {
+        let done: [u32; 1] = [0]
+        // STD_ERROR_HANDLE
+        let _ = C.write_file(C.std_handle(-12), text, text.len().to_u32(), mut done, 0)
+    } else {
+        let _ = C.write(2, text)
+    }
+    C.exit_now(2)
+}

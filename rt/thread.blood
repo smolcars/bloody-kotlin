@@ -1,0 +1,379 @@
+/// Goroutines.
+///
+/// A goroutine runs on one thread from start to end, and the thread then takes the next one.
+/// Go programs can start thousands of goroutines. No more than `limit` of
+/// them (Go's GOMAXPROCS) run at the same time. One that has to wait for another calls `leave`,
+/// which lets a new one start in its place, so waiting never stops the program.
+namespace rt
+
+@repr(C)
+@derive(Copy)
+priv struct Sched {
+    lock: u32
+    /// Goroutines that run and do not wait.
+    running: u32
+    limit: u32
+    /// Threads without work: the block of the first one. `TB_IDLE` links them.
+    idle: u32
+    /// The goroutines that have not started.
+    first: u32
+    last: u32
+    /// 1 while a thread wakes up that will take work. It then wakes the next one, so `go` never
+    /// has to start more than one thread.
+    starting: u32
+    threads: u32
+    /// Counts every `enter`.
+    entered: u32
+    /// What a thread needs that the system refused to start: its block, whose TB_IDLE has the place for the attributes.
+    spare: u32
+}
+priv const AT_RUNNING: u64 = 4
+priv const AT_LIMIT: u64 = 8
+priv const AT_IDLE: u64 = 12
+priv const AT_FIRST: u64 = 16
+priv const AT_LAST: u64 = 20
+priv const AT_STARTING: u64 = 24
+priv const AT_THREADS: u64 = 28
+priv const AT_ENTERED: u64 = 32
+priv const AT_SPARE: u64 = 36
+
+@repr(C)
+@derive(Copy)
+priv struct Task { f: Func, next: u32, _p: u32 }
+
+/// Threads get this much address space for the stack, because the compiler recurses as deep as its
+/// input is nested. Go stops at 1 GiB, but its frames may be smaller. Only used pages cost memory.
+priv const STACK_BYTES: u64 = 0x1_0000_0000
+/// In place of a thread's block: none, or one that must be made.
+priv const NOBODY: u32 = 0
+priv const NEW_THREAD: u32 = 0xffff_ffff
+
+@overflow(wrap)
+priv fn threads_boot() needs { Early } {
+    let n: u32 = 1
+    if std.os.target() is .Linux {
+        // Call 202 is futex on x86-64. On ARM it is accept, which fails here, and futex is 98.
+        let ok = C.futex(202, base() + ST_FUTEX, 129, 1, 0, 0, 0) >= 0
+        store<u32>(ST_FUTEX, if ok { 202 } else { 98 })
+        let mask: [u64; 16] = [0; 16]
+        if C.affinity(0, 128, mut mask) >= 0 {
+            n = 0
+            for i in 0u64..16 { n += mask[i].popcount().to_u32() }
+        }
+    } else if std.os.target() is .MacOs {
+        // _SC_NPROCESSORS_ONLN
+        n = C.sysconf(58).to_u32()
+    } else if std.os.target() is .Windows {
+        n = C.processors(0xffff)
+    }
+    if n == 0 || n > 0xffff { n = 1 }
+    store<u32>(ST_PROCESSORS, n)
+    store<u32>(ST_SCHED + AT_LIMIT, n)
+    store<u32>(ST_SCHED + AT_RUNNING, 1)
+}
+
+/// runtime.NumCPU
+pub fn processors() -> i64 needs { std.Unsafe } { load<u32>(ST_PROCESSORS).to_i64() }
+
+/// Whether the processor is a 64-bit ARM and not an x86-64. There is no Blood for Intel Macs or
+/// Windows on ARM.
+pub fn is_arm() -> bool needs { std.Unsafe } { std.os.target() is .MacOs || load<u32>(ST_FUTEX) == 98 }
+
+/// runtime.GOMAXPROCS: sets the limit if `n` is at least 1, and returns the old one.
+pub fn max_running(n: i64) -> i64 needs { Go } {
+    lock(ST_SCHED)
+    let old = load<u32>(ST_SCHED + AT_LIMIT)
+    if n >= 1 { store<u32>(ST_SCHED + AT_LIMIT, if n > 0xffff { 0xffff } else { n.to_u32() }) }
+    let w = next_worker()
+    unlock(ST_SCHED)
+    start_worker(w)
+    old.to_i64()
+}
+
+/// `go f()`
+@overflow(wrap)
+pub fn go(f: Func) needs { Go } {
+    let t = Ptr.new(Task { f: f, next: 0, _p: 0 }).h
+    lock(ST_SCHED)
+    let last = load<u32>(ST_SCHED + AT_LAST)
+    if load<u32>(ST_SCHED + AT_FIRST) == 0 {
+        put_u32(ST_SCHED + AT_FIRST, t)
+    } else {
+        store<u32>(last.to_u64() * 8 + 8, t)
+    }
+    store<u32>(ST_SCHED + AT_LAST, t)
+    let w = next_worker()
+    unlock(ST_SCHED)
+    start_worker(w)
+}
+
+/// Runs the program: `rt_call_func0(0, 0, ..)`, on a thread with a large stack. Then it exits with
+/// status 0. Never returns. The caller's block now belongs to that thread, and the caller's thread waits
+/// for signals.
+pub fn run() needs { Go } {
+    block_signals()
+    let own = thread_block()
+    if !start_thread(tb(0) >> 3, 1, alloc(512)) { fatal(NO_THREAD) }
+    provide { Thread.Live(own) } { watch_signals() }
+}
+
+/// Before the calling goroutine waits for something outside.
+priv fn leave() needs { Go } { leave_for(0, 0, 0) }
+
+/// Before it waits until the word at `word` isn't `seen` anymore, or for `ns` nanoseconds. 0 is no word, or no limit.
+@overflow(wrap)
+priv fn leave_for(word: u64, seen: u32, ns: u64) needs { Go } {
+    lock(ST_SCHED)
+    let running = load<u32>(ST_SCHED + AT_RUNNING) - 1
+    store<u32>(ST_SCHED + AT_RUNNING, running)
+    let w = next_worker()
+    unlock(ST_SCHED)
+    // Nothing runs anymore, so somebody outside has to do the next step, and may wait for the output.
+    if running == 0 && w == NOBODY || output_waits() { flush() }
+    if w == NEW_THREAD { start_new(word, seen, ns) } else { start_worker(w) }
+}
+
+/// Sleeps again while the word is `seen`, after `leave_for` and before `enter`: it has changed, but not to what the
+/// goroutine waits for. `leave_for` may have left something that waits for a thread because of that change.
+priv fn stay(word: u64, seen: u32) needs { Go } {
+    if peek_u32(ST_SCHED + AT_FIRST) != 0 {
+        lock(ST_SCHED)
+        let w = next_worker()
+        unlock(ST_SCHED)
+        if w == NEW_THREAD { start_new(word, seen, 0) } else { start_worker(w) }
+    }
+    wait(word, seen)
+}
+
+/// After the wait. For a moment more than `limit` may run.
+@overflow(wrap)
+priv fn enter() needs { Go } {
+    lock(ST_SCHED)
+    store<u32>(ST_SCHED + AT_RUNNING, load<u32>(ST_SCHED + AT_RUNNING) + 1)
+    store<u32>(ST_SCHED + AT_ENTERED, load<u32>(ST_SCHED + AT_ENTERED) + 1)
+    unlock(ST_SCHED)
+}
+
+/// runtime.Gosched
+pub fn yield_now() needs { Go } {
+    // The first goroutine that has not started gets the place of this one.
+    let queued = peek_u32(ST_SCHED + AT_FIRST) != 0
+    if queued { leave() }
+    if std.os.target() is .Windows { let _ = C.switch_thread() } else { let _ = C.sched_yield() }
+    if queued { enter() }
+}
+
+/// Sleeps while the word is `expected`, and lets another goroutine run meanwhile.
+priv fn rest(addr: u64, expected: u32) needs { Go } { rest_for(addr, expected, 0) }
+
+/// The same, but not longer than `ns` nanoseconds. 0 is forever.
+@overflow(wrap)
+pub fn rest_for(addr: u64, expected: u32, ns: u64) needs { Go } {
+    let start = if ns == 0 { 0 } else { monotonic() }
+    leave_for(addr, expected, ns)
+    // That can take a while, if there is no other thread.
+    let gone = if ns == 0 { 0 } else { (monotonic() - start).to_u64() }
+    if ns == 0 || gone < ns { wait_for(addr, expected, ns - gone) }
+    enter()
+}
+
+/// The thread that should start to take work now. The caller holds the lock.
+@overflow(wrap)
+priv fn next_worker() -> u32 needs { Go } {
+    let s = load<Sched>(ST_SCHED)
+    if s.first == 0 || s.starting != 0 || s.running >= s.limit { return NOBODY }
+    store<u32>(ST_SCHED + AT_RUNNING, s.running + 1)
+    store<u32>(ST_SCHED + AT_STARTING, 1)
+    if s.idle == 0 {
+        store<u32>(ST_SCHED + AT_THREADS, s.threads + 1)
+        return NEW_THREAD
+    }
+    store<u32>(ST_SCHED + AT_IDLE, load<u32>(addr(s.idle) + TB_IDLE))
+    s.idle
+}
+
+@inline(always)
+priv fn start_worker(w: u32) needs { Go } {
+    if w == NOBODY { return }
+    if w == NEW_THREAD { start_new(0, 0, 0) } else { unpark(w) }
+}
+
+priv const NO_THREAD: str = "fatal error: cannot start a thread\n"
+
+/// Starts another thread. The system has a limit on them: if it refuses, the goroutine still waits for one, and those that
+/// run go on. They take it when they are done, or try this again. The parameters are those of `leave_for`.
+@overflow(wrap)
+priv fn start_new(word: u64, seen: u32, ns: u64) needs { Go } {
+    for tries in 0u64..6000 {
+        lock(ST_SCHED)
+        let block = load<u32>(ST_SCHED + AT_SPARE)
+        store<u32>(ST_SCHED + AT_SPARE, 0)
+        unlock(ST_SCHED)
+        let attr: u32 = 0
+        if block == 0 {
+            block = thread_block()
+            attr = alloc(512)
+        } else {
+            attr = load<u32>(addr(block) + TB_IDLE)
+            store<u32>(addr(block) + TB_IDLE, 0)
+        }
+        if start_thread(block.to_u64(), 0, attr) { return }
+        store<u32>(addr(block) + TB_IDLE, attr)
+        lock(ST_SCHED)
+        let running = load<u32>(ST_SCHED + AT_RUNNING) - 1
+        store<u32>(ST_SCHED + AT_RUNNING, running)
+        store<u32>(ST_SCHED + AT_THREADS, load<u32>(ST_SCHED + AT_THREADS) - 1)
+        store<u32>(ST_SCHED + AT_STARTING, 0)
+        store<u32>(ST_SCHED + AT_SPARE, block)
+        // Meanwhile another thread may have run out of work.
+        let other = if load<u32>(ST_SCHED + AT_IDLE) != 0 { next_worker() } else { NOBODY }
+        unlock(ST_SCHED)
+        if other != NOBODY {
+            unpark(other)
+            return
+        }
+        if running != 0 { return }
+        // Nobody runs who could do it later. One of the threads that wait may take it, or there is place for another one soon.
+        if word == 0 {
+            wait_for(addr(block) + TB_IDLE, attr, 10000000)
+        } else {
+            wait_for(word, seen, 10000000)
+            // This goroutine goes on, or tries this again in `stay`.
+            if atomic_load_u32(word) != seen { return }
+        }
+        if ns != 0 && (tries + 1) * 10000000 >= ns { return }
+        lock(ST_SCHED)
+        let w = next_worker()
+        unlock(ST_SCHED)
+        if w == NOBODY { return }
+        if w != NEW_THREAD {
+            unpark(w)
+            return
+        }
+    }
+    fatal(NO_THREAD)
+}
+
+/// Wakes the thread with this block out of `park`.
+@overflow(wrap)
+priv fn unpark(block: u32) needs { Go } {
+    atomic_store_u32(addr(block) + TB_PARK, 1)
+    wake(addr(block) + TB_PARK, false)
+}
+
+/// Sleeps until `unpark`. `TB_PARK` was set to 0 before anybody could know that this thread waits.
+priv fn park() needs { Go } {
+    while atomic_load_u32(tb(TB_PARK)) == 0 { wait(tb(TB_PARK), 0) }
+}
+
+/// What a thread does all its life.
+@overflow(wrap)
+priv fn work() needs { Go } {
+    let fresh = true
+    while true {
+        lock(ST_SCHED)
+        if fresh { store<u32>(ST_SCHED + AT_STARTING, 0) }
+        fresh = false
+        let s = load<Sched>(ST_SCHED)
+        if s.first == 0 || s.running > s.limit {
+            store<u32>(ST_SCHED + AT_RUNNING, s.running - 1)
+            store<u32>(tb(TB_IDLE), s.idle)
+            store<u32>(ST_SCHED + AT_IDLE, Thread.block())
+            store<u32>(tb(TB_PARK), 0)
+            unlock(ST_SCHED)
+            if s.running == 1 { flush() }
+            park()
+            fresh = true
+            continue
+        }
+        let t = load<Task>(addr(s.first))
+        put_u32(ST_SCHED + AT_FIRST, t.next)
+        let w = next_worker()
+        unlock(ST_SCHED)
+        start_worker(w)
+        if output_waits() { flush() }
+        C.call_func0(t.f.id(), t.f.env(), Thread.block())
+    }
+}
+
+/// `block` is the block of the new thread, `place` has 512 bytes for the attributes. `main` is 1 for the thread that runs
+/// the program's main. Returns false if the system refuses.
+@overflow(wrap)
+priv fn start_thread(block: u64, main: u64, place: u32) -> bool needs { Go } {
+    let entry = C.thread_main()
+    let _ = C.call_func0_address()
+    let arg = block | main << 32
+    let ok = false
+    let stack = STACK_BYTES
+    // Not in the thread's scratch space: the first thread of Go code uses that too, and is running
+    // before pthread_create has read all of this.
+    let attr = base() + addr(place)
+    // A system with little memory or a limit on address space may refuse the large stack.
+    while !ok && stack >= 0x100000 {
+        if std.os.target() is .Windows {
+            // STACK_SIZE_PARAM_IS_A_RESERVATION
+            let handle = C.create_thread(0, stack, entry, arg, 0x10000, 0)
+            if handle != 0 {
+                ok = true
+                let _ = C.close_handle(handle)
+            }
+        } else {
+            if C.attr_init(attr) == 0 {
+                // PTHREAD_CREATE_DETACHED
+                let _ = C.attr_detached(attr, if std.os.target() is .MacOs { 2 } else { 1 })
+                let at = give_stack(attr, stack)
+                if at != 0 { ok = C.thread_create(attr + 256, attr, entry, arg) == 0 }
+                if at > 1 && !ok { let _ = C.munmap(at, stack) }
+                let _ = C.attr_destroy(attr)
+            }
+        }
+        stack = stack >> 1
+    }
+    ok
+}
+
+/// Linux counts the stack of `pthread_attr_setstacksize` as memory in use, which can fail. So there
+/// the runtime maps it itself, without that (MAP_NORESERVE). Returns where it is, 1 if the system will map it, or 0.
+@overflow(wrap)
+priv fn give_stack(attr: u64, bytes: u64) -> u64 needs { Go } {
+    if std.os.target() is .Linux {
+        // PROT_READ | PROT_WRITE; MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_STACK
+        let at = C.mmap(0, bytes, 3, 0x24022, -1, 0)
+        if at >= 0xffff_ffff_ffff_f000 { return 0 }
+        // The lowest pages stay closed, so running out of stack is a crash. MADV_NOHUGEPAGE.
+        let _ = C.mprotect(at, 0x10000, 0)
+        let _ = C.madvise(at, bytes, 15)
+        if C.attr_stack_at(attr, at, bytes) == 0 { return at }
+        let _ = C.munmap(at, bytes)
+    }
+    if std.os.target() is .MacOs { if C.attr_stack(attr, bytes) == 0 { return 1 } }
+    0
+}
+
+@c_fn("rt_thread_main")
+@overflow(wrap)
+priv fn thread_main(arg: u64) -> u64 {
+    let block = (arg & 0xffff_ffff).to_u32()
+    provide { std.Unsafe, C, Thread.Live(block) } {
+        if arg >> 32 == 0 { work() }
+        C.call_func0(0, 0, block)
+        exit(0)
+    }
+    0
+}
+
+/// time.Sleep
+@overflow(wrap)
+pub fn sleep(ns: i64) needs { Go } {
+    if ns <= 0 { return }
+    let end = monotonic() + ns
+    leave_for(0, 0, ns.to_u64())
+    // Nobody ever changes or wakes this word of the thread's own.
+    store<u32>(tb(TB_PARK), 0)
+    while true {
+        let left = if end < 0 { ns } else { end - monotonic() }
+        if left <= 0 { break }
+        wait_for(tb(TB_PARK), 0, left.to_u64())
+    }
+    enter()
+}

@@ -11,8 +11,8 @@ open item. All paths below the work folder are relative to
   their remotes, revisions and Gradle roots. Use a project-owned SDK copy.
 - [x] Record licenses and third-party notices.
 - [x] Check the unmodified kc suite and [document skips and failures](BASELINES.md).
-- [ ] Build the reference runner. Prove compiler coverage and test comparison
-  with both successful and deliberately failed runs.
+- [x] Build the [reference runner](APPS.md). Prove compiler coverage and
+  test comparison with successful runs, a real fallback and negative tests.
 - [ ] Save kotlinc 2.5.0 builds and per-test baselines for the eight apps.
 - [ ] Verify the two held-out reference builds. Confirm all ten builds are
   independent of earlier temporary copies and notify their owner.

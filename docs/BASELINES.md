@@ -41,3 +41,21 @@ They are different workloads from compiler-only benchmarks.
 Gallery's FOSS debug build compiled 121 Kotlin sources including seven
 generated files. Its test compile and test task both returned `NO-SOURCE`.
 This is the only app expected to have no unit tests.
+
+Mihon passed 151 tests across the app (32), core common (26) and domain
+(93). The audit matched 20 Kotlin compilations with 1,323 source inputs.
+The first audit miscounted an option ending in a Kotlin filename on
+`:i18n:compileAndroidMain`. Replaying the recorded events with the corrected
+parser matched the two actual sources. The XML reports confirmed the total.
+
+LibreTube assembled with the [two explicit return types](APPS.md) and
+passed its nine tests. Both Kotlin tasks together compiled 504 Kotlin inputs.
+
+## Fallback check
+
+A two-task Gradle fixture compiled with kotlinc 2.5.0 and then with kc.
+Both runs passed the same JUnit test. In a third run, deliberately leaving
+the production task with kotlinc still gave a successful Gradle build and
+a passing test. The independent audit rejected it for missing evidence on
+`:compileKotlin`. The [runner](APPS.md) removes inherited compiler overrides
+before building an app.

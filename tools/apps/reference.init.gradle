@@ -1,0 +1,71 @@
+// Keep each project's library versions and generators. Run the 2.5.0
+// compiler with the arguments Gradle produced after source generation.
+import groovy.json.JsonOutput
+import org.gradle.api.tasks.StopExecutionException
+
+if (gradle.parent != null) return
+
+def jars = new File(gradle.gradleUserHomeDir, 'caches/modules-2/files-2.1')
+def jar = { name, version = '2.5.0', group = 'org.jetbrains.kotlin' ->
+    def folder = new File(jars, "$group/$name/$version")
+    def matches = folder.listFiles()?.collect { new File(it, "$name-${version}.jar") }?.findAll { it.isFile() }
+    if (matches?.size() != 1) throw new GradleException("Need a unique $group:$name:$version in the Gradle cache")
+    matches.first()
+}
+def compilerJars = ['kotlin-compiler-embeddable', 'kotlin-build-tools-api', 'kotlin-stdlib',
+                    'kotlin-daemon-embeddable', 'kotlin-script-runtime'].collect { jar(it) }
+compilerJars += [jar('kotlin-reflect', '1.6.10'), jar('annotations', '13.0', 'org.jetbrains'),
+                 jar('kotlinx-coroutines-core-jvm', '1.8.0', 'org.jetbrains.kotlinx')]
+def loader = new URLClassLoader(compilerJars.collect { it.toURI().toURL() } as URL[],
+                                ClassLoader.platformClassLoader)
+def compiler = loader.loadClass('org.jetbrains.kotlin.cli.jvm.K2JVMCompiler')
+def version = loader.loadClass('org.jetbrains.kotlin.config.KotlinCompilerVersion').getField('VERSION').get(null)
+if (version != '2.5.0') throw new GradleException("Unexpected kotlinc $version")
+
+def evidence = new File(System.getenv('BK_EVIDENCE'))
+def compilerHash = java.security.MessageDigest.getInstance('SHA-256').digest(compilerJars.first().bytes).encodeHex().toString()
+
+def plugin = { String file ->
+    def path = new File(file).toPath()
+    def group = path.parent?.parent?.parent?.parent?.fileName?.toString()
+    def name = path.parent?.parent?.parent?.fileName?.toString()
+    if (group == 'org.jetbrains.kotlin' && name.contains('compiler')) return jar(name).absolutePath
+    file
+}
+
+gradle.taskGraph.whenReady { graph ->
+    graph.allTasks.findAll { it.class.name - '_Decorated' == 'org.jetbrains.kotlin.gradle.tasks.KotlinCompile' }.each { kt ->
+        kt.outputs.upToDateWhen { false }
+        kt.doFirst {
+            def sources = (kt.sources.files + kt.javaSources.files).findAll { it.name.endsWith('.kt') || it.name.endsWith('.java') }
+            if (!sources.any { it.name.endsWith('.kt') }) return
+            def cl = kt.class.classLoader
+            def context = cl.loadClass('org.jetbrains.kotlin.gradle.plugin.KotlinCompilerArgumentsProducer$CreateCompilerArgumentsContext').Companion.default
+            def options = kt.createCompilerArguments(context)
+            def dest = kt.destinationDirectory.get().asFile
+            options.destination = dest.path
+            options.classpath = kt.libraries.files.findAll { it.exists() }*.path.join(File.pathSeparator)
+            options.pluginClasspaths = (options.pluginClasspaths ?: []).collect(plugin) as String[]
+            options.freeArgs = (options.freeArgs + sources*.path).unique()
+            def args = cl.loadClass('org.jetbrains.kotlin.compilerRunner.ArgumentUtils').convertArgumentsToStringList(options)
+            def thread = Thread.currentThread()
+            def previous = thread.contextClassLoader
+            try {
+                thread.contextClassLoader = loader
+                kt.project.delete(dest)
+                dest.mkdirs()
+                def status = compiler.getConstructor().newInstance().exec(System.err, args as String[])
+                if (status.toString() != 'OK') throw new GradleException("kotlinc failed on $kt.path ($status)")
+                def row = [kind:'compiled', task:kt.path, version:version, sha256:compilerHash,
+                           output:dest.path, files:args.findAll { it.endsWith('.kt') }.sort()]
+                synchronized (evidence) {
+                    evidence.append(JsonOutput.toJson(row) + '\n', 'UTF-8')
+                }
+                kt.logger.lifecycle("kotlinc $version: $kt.path: ${sources.size()} files")
+            } finally {
+                thread.contextClassLoader = previous
+            }
+            throw new StopExecutionException()
+        }
+    }
+}

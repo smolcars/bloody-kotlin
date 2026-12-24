@@ -557,3 +557,22 @@ with a parameter. Reading the parameter and discarding its value used
 to produce a callback that did nothing. Invoke the reference and check
 the captured argument with
 `go test -count=1 ./internal/driver -run '^TestLocalListener$'`.
+
+## 0073 · Writes to imported fields
+
+Bind writes to the imported Kotlin object's identity, even when a local
+class has the same simple name. Exercise an assignment, an increment and
+a compound assignment through an alias. Reject the read-only field with
+`go test -count=1 ./internal/driver -run '^TestImportedFields$'`.
+
+## 0074 · Runtime dependencies of Metro graph extensions
+
+Metro's generated extension classes live inside the root graph. Resolve
+library binding and assisted factory types there, including the descriptors
+of runtime dependencies. Keep the access specific to the generated graph
+position and class identity. A source call accessing the same implementation
+class in the same file must still fail for its missing supertype.
+
+Run `go test -count=1 ./internal/driver -run '^TestMetro(Extension|Implementation)Dependency$'`.
+The fixtures build three modules. The last module compiles without the
+first on its classpath. The JVM verifies and runs all three together.

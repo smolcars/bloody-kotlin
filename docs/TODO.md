@@ -311,6 +311,21 @@ open item. All paths below the work folder are relative to
   `logs/go-check-0072.jsonl`. All eight reports in `results/kc-0072`
   match Gate 1. Recheck the app after fixing the imported field and
   the dependencies used by generated Metro code.
+- [x] Preserve the imported field owner for assignment and forward missing
+  library types for the generated graph and its assisted factories. A
+  three-module example runs with the implementation only on the runtime
+  classpath. Source code using that dependency directly still fails.
+  Both compilers checked the example. All Metro tests, the listener and
+  field tests passed in `logs/assisted-after`. All 19 Kotlin inputs in
+  the Element X app module compiled on replay.
+- [x] Build Element X with Go at 0074. Check all five APKs and all 371
+  compiler records for 4,781 inputs. All 109 test tasks matched the
+  reference, with 5,031 passes and 16 existing skips. See
+  `results/element-go-w6ug8hsi`. Cleaned the app outputs.
+- [x] At 0074 the Go suite passed 5,722 cases with the same 489 skips,
+  including all 6,141 unchanged results from 0040. See
+  `logs/go-check-0074.jsonl`. All eight reports in `results/kc-0074`
+  match `results/kc-0039` byte for byte.
 - [ ] Recheck compiler parity and the plugin probes on the final tree.
 
 - [ ] Verify all eight Blood builds, unit tests and emulator launches. Check

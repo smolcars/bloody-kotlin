@@ -131,7 +131,12 @@ open item. All paths below the work folder are relative to
 - [x] Import the pinned translator and runtime, regenerate escape data
   and [compare six package tests](TRANSLATION.md) against Gate 1.
   Blood ran all 16 runtime tests. Lint warnings are recorded there.
-- [ ] Resolve the two translation failures and check address alignment.
+- [x] Translate the complete kc entry point after adding array keys of
+  length four and providing the host architecture as a Go constant.
+  Both new regression checks failed on the initial import and now pass.
+- [ ] Address the first Blood check failures and 14 alignment warnings.
+  Check reserved method and field names, string addresses, compressed
+  data and the library services needed for JVM name mangling.
 - [ ] Compare package tests through parsing, type checking and JVM output.
 - [ ] Review the phase, report and clean up.
 

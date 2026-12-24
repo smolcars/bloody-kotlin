@@ -179,7 +179,9 @@ func (f *finder) add(path string) error {
 func newFinder(src, overlay, goos, goarch string) (*finder, error) {
 	f := &finder{build: build.Default, src: src, overlay: overlay, modules: map[string]string{}, found: map[string]*source{}}
 	f.build.GOOS, f.build.GOARCH, f.build.CgoEnabled = goos, goarch, false
-	f.build.BuildTags = []string{"math_big_pure_go", "purego"}
+	// The library files come from a portable target. Blood builds for
+	// the host, so runtime.GOARCH must name the actual target.
+	f.build.BuildTags = []string{"math_big_pure_go", "purego", "blood_" + runtime.GOARCH}
 	cmd := exec.Command("go", "list", "-m", "-f", "{{.Path}}\t{{.Dir}}", "all")
 	cmd.Dir = src
 	cmd.Env = append(os.Environ(), "GOWORK=off")

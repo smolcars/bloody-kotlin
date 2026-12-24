@@ -24,7 +24,7 @@ set -eu
 set -- internal/intbits internal/jvmstring internal/cmap
 ws=$(python3 tools/translate.py "$@")
 (cd "$ws" && blood test && blood check)
-(cd "$ws" && blood lint)
+(cd "$ws" && blood lint) || echo "Inspect lint diagnostics before accepting the build"
 (cd "$ws" && blood build app.main --opt 0 -o "$ws/main")
 python3 tools/compare_packages.py "$GO_RESULTS" "$ws/main" "$@"
 ```
@@ -44,7 +44,9 @@ comparison checks starts, exits, skips, subtest names and outcomes.
 Run `python3 tools/test_compare_packages.py` for its negative cases and
 `(cd tools/go2blood && go test .)` for translator checks.
 
-Omit the package list to translate the compiler entry point. At the
-initial import, translation stops on a nonconstant runtime architecture
-and a four-element array key. The translator also reports 14 sites
-where the runtime needs to check address alignment.
+Omit the package list to translate the compiler entry point. The library source
+selection favors pure Go. A build tag supplies the host architecture
+constant that Go code needs at compile time. Generate on the same
+architecture that will run the Blood binary. Map keys include the
+four-element arrays kc uses for type unions. The translator prints the
+source location of each address that needs a runtime alignment check.

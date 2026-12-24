@@ -8,18 +8,6 @@ func system() int
 // GOOS is a variable, so that one translated program works on all systems.
 var GOOS = [...]string{"linux", "darwin", "windows"}[system()]
 
-//blood:rt.is_arm
-func isARM() bool
-
-var GOARCH = arch()
-
-func arch() string {
-	if isARM() {
-		return "arm64"
-	}
-	return "amd64"
-}
-
 const Compiler = "gc"
 
 func Version() string { return "go1.27" }

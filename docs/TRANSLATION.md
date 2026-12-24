@@ -27,12 +27,11 @@ set -eu
 set -- internal/intbits internal/jvmstring internal/cmap
 ws=$(python3 tools/translate.py "$@")
 (cd "$ws" && blood test && blood check)
-(cd "$ws" && blood lint) || echo "Inspect lint diagnostics before accepting the build"
 (cd "$ws" && blood build app.main --opt 0 -o "$ws/main")
 python3 tools/compare_packages.py "$GO_RESULTS" "$ws/main" "$@"
 ```
 
-Run the lint command separately while investigating warnings. It exits
+Run `(cd "$ws" && blood lint)` separately and inspect the warnings. It exits
 nonzero on the initial three-package build with 62 unused generated locals
 and four sleeps in runtime tests. The runtime tests, check, binary build
 and six translated tests all passed. Two translations produced identical
@@ -45,7 +44,9 @@ existing output directory. Unsupported translations fail before generation
 is published. No tests can be excluded by name during translation. The
 comparison checks starts, exits, skips, subtest names and outcomes.
 Run `python3 tools/test_compare_packages.py` for its negative cases and
-`(cd tools/go2blood && go test .)` for translator checks.
+`(cd tools/go2blood && go test .)` for translator checks. Run
+`python3 tools/test_translation.py` to build and run a fresh Go and Blood
+fixture for reflection, byte pointers, file offsets and call frames.
 
 Omit the package list to translate the compiler entry point. The library source
 selection favors pure Go. A build tag supplies the host architecture
@@ -60,3 +61,33 @@ storage, JDK, libraries and tools as the Go suite. Pass JVM properties
 as command arguments. The JVM prints environment options to standard
 error, which some tests compare. Test binaries run in the original
 package directories to locate their fixtures.
+
+## Compiler packages
+
+Use the commands above with this package list. The first complete run
+matched Go on 3,078 passes and 33 skips. The skips are the same 31
+lowering corpus exclusions and two opt-in metadata dumps. The tests
+include 851 checker results, 237 parser results, JVM name mangling and
+bytecode verification. Two generations produced identical sources.
+Blood passed 17 runtime tests and the workspace check. Lint reported
+540 unused generated locals and four sleeps in runtime tests.
+
+```sh
+set -- internal/intbits internal/jvmstring internal/cmap internal/syntax \
+    internal/langfeat internal/types internal/classfile internal/classpath \
+    internal/check internal/codegen internal/lower internal/inline \
+    internal/javasrc internal/kcabi internal/kcabi/wire internal/kmeta
+```
+
+The file overlay serializes positioned reads and writes while it moves
+and restores a file's cursor. Reflection allows exported fields of an
+unexported embedded struct and uses the same handles as direct pointer
+operations. The runtime records kc function and closure names and their
+Go definition locations. A running goroutine owns its thread, so its
+thread ID identifies the owner of the checker's inference lock.
+
+shortcut: stack traces include the current thread's translated kc frames
+only, extend them if kc needs Go library frames or all goroutines.
+
+The compiler command, driver, conformance harness, analysis, analysis/ka,
+kaops and psi test packages are part of the full suite in phase 2b.

@@ -129,6 +129,8 @@ func (t *Translator) generate() {
 	for _, f := range t.reach.FuncOrder {
 		if f.Decl.Body != nil {
 			t.findPointedAt(f, f.Decl.Body)
+		} else if t.native(f.Obj) == "" {
+			t.problem(f.Decl.Pos(), "missing Blood implementation for %s", f.Key)
 		}
 	}
 	for p := range t.reach.inits {

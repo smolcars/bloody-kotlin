@@ -53,3 +53,25 @@ func TestHostArchitecture(t *testing.T) {
 		t.Fatalf("GOARCH = %v, want %q", cpu, runtime.GOARCH)
 	}
 }
+
+func TestMissingNative(t *testing.T) {
+	dir := t.TempDir()
+	root := filepath.Join(dir, "cmd/kc")
+	if err := os.MkdirAll(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module "+modulePath+"\n\ngo 1.27.2\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	const src = "package main\nfunc hostCall()\nfunc main() { hostCall() }\n"
+	if err := os.WriteFile(filepath.Join(root, "main.go"), []byte(src), 0600); err != nil {
+		t.Fatal(err)
+	}
+	opts := options{src: dir, roots: "cmd/kc.main", out: filepath.Join(dir, "gen"), os: "linux", arch: "mips64le"}
+	if err := run(opts); err == nil || err.Error() != "translation failed with 1 diagnostics" {
+		t.Fatalf("expected one unresolved native, got %v", err)
+	}
+	if _, err := os.Stat(opts.out); !os.IsNotExist(err) {
+		t.Fatalf("partial translation published, stat: %v", err)
+	}
+}

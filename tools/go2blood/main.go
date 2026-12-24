@@ -87,7 +87,7 @@ func run(o options) error {
 		t := newTranslator(prog, reach)
 		t.generate()
 		if n := t.printProblems(); n > 0 {
-			return fmt.Errorf("%d problems", n)
+			return fmt.Errorf("translation failed with %d diagnostics", n)
 		}
 		if err := t.write(o.out); err != nil {
 			return err

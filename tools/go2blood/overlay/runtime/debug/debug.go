@@ -1,4 +1,4 @@
-// Package debug replaces Go's. There is no garbage collector to steer and no stack to print.
+// Package debug replaces Go's. There is no garbage collector to steer.
 package debug
 
 import "time"
@@ -17,7 +17,8 @@ func SetTraceback(level string) {}
 
 func FreeOSMemory() {}
 
-func Stack() []byte { return []byte("goroutine 1 [running]:\n") }
+//blood:rt.stack_bytes
+func Stack() []byte
 
 func PrintStack() {}
 

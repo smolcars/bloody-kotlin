@@ -108,7 +108,7 @@ func (t *Translator) layout(s *Struct) *Struct {
 
 func roundUp(n, to int64) int64 { return (n + to - 1) / to * to }
 
-// sizeof gives the size and alignment of a type, as in docs/DESIGN.md.
+// sizeof gives the size and alignment of a type, as in docs/TRANSLATION.md.
 func (t *Translator) sizeof(typ types.Type) (size, align int64) {
 	switch u := typ.Underlying().(type) {
 	case *types.Basic:

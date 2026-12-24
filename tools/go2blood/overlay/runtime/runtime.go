@@ -102,7 +102,8 @@ func Caller(skip int) (pc uintptr, file string, line int, ok bool) { return 0, "
 
 func Callers(skip int, pc []uintptr) int { return 0 }
 
-func Stack(buf []byte, all bool) int { return 0 }
+//blood:rt.stack_into
+func Stack(buf []byte, all bool) int
 
 type Func struct{}
 

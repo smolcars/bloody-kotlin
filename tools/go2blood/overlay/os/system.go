@@ -117,8 +117,9 @@ type file struct {
 	unclosed   atomic.Int64 // what the last of them has to close, plus 1
 	name       string
 	dirinfo    atomic.Pointer[dirInfo]
-	listing    sync.Mutex // for readdir
-	writing    sync.Mutex // one write to a pipe at a time, so that their bytes don't mix
+	position   sync.RWMutex // keep positioned I/O independent of the shared cursor
+	listing    sync.Mutex   // for readdir
+	writing    sync.Mutex   // one write to a pipe at a time, so that their bytes don't mix
 	appendMode bool
 	waits      bool // reading and writing can take long, as with a pipe
 	direct     bool // see Direct
@@ -192,6 +193,14 @@ func (f *File) closeNow() int {
 }
 
 func (f *File) read(b []byte) (int, error) {
+	if !f.waits {
+		f.position.RLock()
+		defer f.position.RUnlock()
+	}
+	return f.readUnlocked(b)
+}
+
+func (f *File) readUnlocked(b []byte) (int, error) {
 	fd, err := f.begin()
 	if err != nil {
 		return 0, err
@@ -237,6 +246,14 @@ func (f *File) writeDirect(fd int, b []byte) (n int, err error) {
 // Standard output and error have buffers, which the runtime writes out before it waits or ends. So
 // errors of these writes are lost, but for that of a closed pipe, which ends the program as in Go.
 func (f *File) write(b []byte) (n int, err error) {
+	if !f.waits {
+		f.position.RLock()
+		defer f.position.RUnlock()
+	}
+	return f.writeUnlocked(b)
+}
+
+func (f *File) writeUnlocked(b []byte) (n int, err error) {
 	fd, err := f.begin()
 	if err != nil {
 		return 0, err
@@ -287,6 +304,14 @@ func (f *File) writePipe(fd int, b []byte) (n int, err error) {
 }
 
 func (f *File) seek(offset int64, whence int) (int64, error) {
+	if !f.waits {
+		f.position.RLock()
+		defer f.position.RUnlock()
+	}
+	return f.seekUnlocked(offset, whence)
+}
+
+func (f *File) seekUnlocked(offset int64, whence int) (int64, error) {
 	fd, err := f.begin()
 	if err != nil {
 		return 0, err
@@ -299,19 +324,36 @@ func (f *File) seek(offset int64, whence int) (int64, error) {
 	return int64(n), failed(n)
 }
 
-// Reading and writing at an offset moves the position, unlike in Go.
-func (f *File) pread(b []byte, off int64) (int, error) {
-	if _, err := f.seek(off, io.SeekStart); err != nil {
+// A seek and a read are separate system calls. Keep the shared cursor
+// exclusive until it is restored, including after a short read or EOF.
+func (f *File) positioned(b []byte, off int64, write bool) (int, error) {
+	f.position.Lock()
+	defer f.position.Unlock()
+	before, err := f.seekUnlocked(0, io.SeekCurrent)
+	if err != nil {
 		return 0, err
 	}
-	return f.read(b)
+	if _, err := f.seekUnlocked(off, io.SeekStart); err != nil {
+		return 0, err
+	}
+	var n int
+	if write {
+		n, err = f.writeUnlocked(b)
+	} else {
+		n, err = f.readUnlocked(b)
+	}
+	if _, restore := f.seekUnlocked(before, io.SeekStart); err == nil {
+		err = restore
+	}
+	return n, err
+}
+
+func (f *File) pread(b []byte, off int64) (int, error) {
+	return f.positioned(b, off, false)
 }
 
 func (f *File) pwrite(b []byte, off int64) (int, error) {
-	if _, err := f.seek(off, io.SeekStart); err != nil {
-		return 0, err
-	}
-	return f.write(b)
+	return f.positioned(b, off, true)
 }
 
 func (f *File) readFrom(r io.Reader) (int64, bool, error) { return 0, false, nil }

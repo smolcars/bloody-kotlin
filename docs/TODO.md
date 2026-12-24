@@ -140,14 +140,18 @@ open item. All paths below the work folder are relative to
   packages matched 2,202 passes and 33 skips, including syntax, lowering,
   class files, metadata and code generation. The seven-package lint run
   reported 504 unused generated locals and four sleeps in tests.
-- [ ] Fix concurrent class path reads, checker reflection and stack traces
-  in kcabi. Compare with the private `logs/core1-*` results. The separate
-  analysis packages also need hash and weak pointer support.
-- [ ] Compare package tests through parsing, type checking and JVM output.
+- [x] Fix concurrent class path reads, promoted fields, interior pointers
+  reached through reflection and stack traces. Reject unmapped native
+  functions before writing any generated files.
+- [x] [Compare 16 packages](TRANSLATION.md#compiler-packages) through
+  parsing, type checking and JVM output. The first complete run is
+  in `logs/core3-*`. Check the fresh rerun in `logs/core4-compare`.
 - [ ] Review the phase, report and clean up.
 
 ## 2b · Compiler parity
 
+- [ ] Resolve the remaining test dependencies, including hash and weak
+  pointer operations in the analysis packages. See `logs/phase2a-translate`.
 - [ ] Verify a clean Blood build and reproducible translation.
 - [ ] Match per-test results on kc's tests, Kotlin box tests and diagnostics.
 - [ ] Review the phase, report and clean up.

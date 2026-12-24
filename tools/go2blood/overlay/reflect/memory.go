@@ -1,7 +1,12 @@
 package reflect
 
-// Memory is read and written by address: a field need not start at a multiple of 8, so there is no
-// pointer to it. An address is a number here, as uintptr is everywhere.
+// Memory operations take byte offsets. Pointers held as values use handles.
+
+//blood:rt.handle
+func handle(at uintptr) uint32
+
+//blood:rt.addr
+func address(h uint32) uintptr
 
 //blood:rt.load<u8>
 func load8(at uintptr) uint8

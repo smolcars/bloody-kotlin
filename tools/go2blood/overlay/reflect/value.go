@@ -18,9 +18,11 @@ type flag uint32
 const (
 	flagWord     flag = 1 << iota
 	flagAddr          // a variable, not a copy
-	flagReadOnly      // found through a field that is not exported
-	flagExact         // the address of a small element. No pointer can hold it, so at is the address
+	flagStickyRO      // reached through a non-embedded unexported field
+	flagEmbedRO       // the embedded field itself is unexported
 )
+
+const flagReadOnly = flagStickyRO | flagEmbedRO
 
 // How an interface holds a value: see rt.Iface.
 const (
@@ -94,9 +96,6 @@ func inInterface(typ, kind uint32, data uint64) Value {
 
 // word gives a value of up to 8 bytes as an interface holds it.
 func (v Value) word() uint64 {
-	if v.flag&flagExact != 0 {
-		panic("reflect: no pointer can point to this " + v.typ.elem.str + ", its address is not a multiple of 8")
-	}
 	if v.flag&flagWord != 0 {
 		return uint64(v.at)
 	}
@@ -218,17 +217,12 @@ func TypeAssert[T any](v Value) (T, bool) {
 	return x, ok
 }
 
-// Addr gives the pointer to a variable. A pointer can only point to a multiple of 8. The translator puts
-// fields whose type has methods on its pointer there. Other small fields and elements may be elsewhere.
-// Their Addr is only good for Pointer and Elem.
+// Addr gives the pointer to a variable, including an interior byte.
 func (v Value) Addr() Value {
 	if v.flag&flagAddr == 0 {
 		panic("reflect.Value.Addr of unaddressable value")
 	}
-	if v.at%8 != 0 {
-		return Value{typ: pointerTo(v.typ), flag: flagWord | flagExact | v.flag&flagReadOnly, at: v.at}
-	}
-	return Value{typ: pointerTo(v.typ), flag: flagWord | v.flag&flagReadOnly, at: v.at / 8}
+	return Value{typ: pointerTo(v.typ), flag: flagWord | v.flag&flagReadOnly, at: uintptr(handle(v.at))}
 }
 
 func (v Value) UnsafeAddr() uintptr {
@@ -305,9 +299,6 @@ func (v Value) Bytes() []byte {
 func (v Value) IsNil() bool {
 	switch v.Kind() {
 	case Pointer, Map, Chan, UnsafePointer:
-		if v.flag&flagExact != 0 {
-			return false
-		}
 		return v.word() == 0
 	case Func, Interface:
 		return load32(v.at) == 0
@@ -393,14 +384,11 @@ func (v Value) Elem() Value {
 		x.flag |= v.flag & flagReadOnly
 		return x
 	case Pointer:
-		if v.flag&flagExact != 0 {
-			return Value{typ: v.typ.elem, flag: flagAddr | v.flag&flagReadOnly, at: v.at}
-		}
 		h := v.word()
 		if h == 0 {
 			return Value{}
 		}
-		return Value{typ: v.typ.elem, flag: flagAddr | v.flag&flagReadOnly, at: uintptr(h) * 8}
+		return Value{typ: v.typ.elem, flag: flagAddr | v.flag&flagReadOnly, at: address(uint32(h))}
 	}
 	v.bad("Elem")
 	return Value{}
@@ -440,9 +428,15 @@ func (v Value) Field(i int) Value {
 		panic("reflect: Field index out of range")
 	}
 	f := &v.typ.fields[i]
-	x := Value{typ: f.typ, flag: v.flag & (flagAddr | flagReadOnly), at: v.at + f.off}
+	// Exported fields promoted through an unexported embedded struct
+	// remain accessible, unless another enclosing field was private.
+	x := Value{typ: f.typ, flag: v.flag & (flagAddr | flagStickyRO), at: v.at + f.off}
 	if f.pkgPath != "" {
-		x.flag |= flagReadOnly
+		if f.embedded {
+			x.flag |= flagEmbedRO
+		} else {
+			x.flag |= flagStickyRO
+		}
 	}
 	return x
 }
@@ -504,10 +498,7 @@ func (v Value) Index(i int) Value {
 func (v Value) Pointer() uintptr {
 	switch v.Kind() {
 	case Pointer, Map, Chan, UnsafePointer:
-		if v.flag&flagExact != 0 {
-			return v.at
-		}
-		return uintptr(v.word()) * 8
+		return address(uint32(v.word()))
 	case Slice:
 		return uintptr(load64(v.at))
 	case Func:
@@ -519,7 +510,7 @@ func (v Value) Pointer() uintptr {
 	return 0
 }
 
-// UnsafePointer panics for an address that no pointer can hold.
+// UnsafePointer preserves the byte offset of an interior pointer.
 func (v Value) UnsafePointer() unsafe.Pointer { return unsafe.Pointer(v.Pointer()) }
 
 // assignTo gives v as a value of type t, which it must be assignable to.
@@ -687,7 +678,7 @@ func New(t Type) Value {
 
 // NewAt gives a pointer of type *t to p.
 func NewAt(t Type, p unsafe.Pointer) Value {
-	return Value{typ: pointerTo(t.common()), flag: flagWord, at: uintptr(p) / 8}
+	return Value{typ: pointerTo(t.common()), flag: flagWord, at: uintptr(handle(uintptr(p)))}
 }
 
 // VariableAt gives the variable of type t at an address. Go's package has no such function: there,

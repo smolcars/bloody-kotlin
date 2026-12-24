@@ -54,7 +54,11 @@ git grep -nE 'rt\.(gc_|defer_|frame\(|handle\()' -- compiler/cmd/kc
   All 27 native tests and the three original package identities passed.
 - [x] `jvmstring` — check UTF-16 indexing, modified UTF-8, malformed bytes and
   isolated surrogates before converting the builders and decoders.
-- [ ] `mavenver` — preserve ordering across numeric components and qualifiers.
+- [x] `mavenver` — parse into owned numeric and qualifier items. Sort
+  parameter indices stably and retain the first spelling of equal versions.
+  Only traced strings enter the syntax visitor. All 34 native tests and
+  workspace check passed, including pairwise ordering, decimal overflow,
+  equivalent versions, omission masks and the unversioned overload.
 - [ ] `langfeat` — compare defaults, explicit flags and unknown features.
 - [x] Replace string operations at explicit file, token and JVM boundaries.
   Separate raw bytes from validated text. Preserve offsets through Unicode,

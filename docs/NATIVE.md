@@ -31,7 +31,7 @@ git grep -nE 'rt\.(gc_|defer_|frame\(|handle\()' -- compiler/cmd/kc
 - [ ] Give the server an explicit session and a request lifetime. Keep
   the classpath cache alive. Reclaim request storage with workers idle.
   Prove that good builds, diagnostics, invalid requests, buffered input,
-  output failures and EOF retain their protocol behavior.
+  class output failures and EOF retain their protocol behavior.
 - [ ] Check repeated requests, changing programs and cached dependencies.
   Require bounded growth on a fixed workload. Record peak memory and any
   latency tradeoff. Test inputs that exceed the old test collector's limit.
@@ -45,9 +45,14 @@ git grep -nE 'rt\.(gc_|defer_|frame\(|handle\()' -- compiler/cmd/kc
 
 ## 4b · Values and collection ownership
 
-- [ ] Finish the leaf packages `intbits`, `jvmstring`, `mavenver` and
-  `langfeat`. Test narrowing, modified UTF-8, unpaired surrogates, version
-  ordering and language flags against the previous implementation.
+- [x] Replace the three `intbits` operations with native casts and shifts.
+  All three original package cases passed alongside the width test.
+- [ ] Move the remaining `intbits` test adapter to the native test harness
+  once it can preserve every package test identity.
+- [ ] `jvmstring` — check UTF-16 indexing, modified UTF-8, malformed bytes and
+  isolated surrogates before converting the builders and decoders.
+- [ ] `mavenver` — preserve ordering across numeric components and qualifiers.
+- [ ] `langfeat` — compare defaults, explicit flags and unknown features.
 - [ ] Replace string operations at explicit file, token and JVM boundaries.
   Separate raw bytes from validated text. Preserve offsets through Unicode,
   zero bytes, malformed input and compiler diagnostic spans.
@@ -69,17 +74,28 @@ shared checks.
   streams, classpath lifetime and worker shutdown. Replay multi-module builds.
 - [ ] `syntax`, `psi` and `javasrc` — token positions, error recovery, syntax
   trees, Java source discovery and malformed inputs.
-- [ ] `classfile`, `classpath`, `kmeta`, `kcabi` and `metadump` — JDK lookup,
+- [x] Give the classpath name filter pointer-free storage. The
+  unchanged analysis retention case passed three times and all 21
+  classpath tests passed. The allocator trace identified filter data
+  that looked like an interior handle into an old syntax tree.
+- [ ] `classfile`, `classfile_test`, remaining `classpath`, `kmeta`, `kcabi`
+  and `metadump` — JDK lookup,
   jar and directory precedence, binary metadata and mixed compiler clients.
-- [ ] `types` and `check` — type identity, cycles, nullability, inference,
-  overloads, flow and feature checks. Split by operation in this list
-  before starting this large package. Compare all diagnostic details.
+- [ ] `types` — canonical identities, substitutions, nullability and cycles.
+- [ ] `check` — compare all diagnostic details after each group.
+  - [ ] Declaration lookup, imports, symbols and scopes.
+  - [ ] Subtyping, constraints, inference and overload resolution.
+  - [ ] Expressions, receivers, lambdas, operators and smart casts.
+  - [ ] Control flow, initialization, visibility and warnings.
+  - [ ] Annotation and plugin checks, including Compose and serialization.
 - [ ] `analysis`, `kaops` and `interop` — symbol lifetimes, facts, optional
   dumps and invalidation. Repeat the retained-memory tests.
 - [ ] `lower`, `inline` and `codegen` — captures, inlining, default arguments,
   coroutines, plugin output, exception tables and JVM verification.
 - [ ] `bench`, remaining `cmd` tools and test infrastructure — preserve every
   discovered test, subtest, skip reason, report and test-only flag.
+- [ ] `entry.blood` and `main.blood` — check startup, arguments and exit
+  status in both builds. Keep the verifier entry out of the shipped CLI.
 
 ## 4d · Retire the compatibility layer
 

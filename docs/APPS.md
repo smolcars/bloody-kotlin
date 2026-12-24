@@ -81,3 +81,35 @@ them. A broken test runner or unrelated Gradle error always blocks the run.
   out the existing `Unit` return type on `addAsNext` and `addToQueueAsync`.
   The unmodified 2.5.0 reference first failed at those two returns. With the
   adjustment it assembled the APK and passed all nine unit tests.
+- Tasks targets Java 25 in its two JVM test suites. Include a JDK 25 in
+  Gradle's local toolchains. Its Android targets remain unchanged. Hilt's
+  annotation processors in Tasks and Now in Android use Kotlin's 2.5.0
+  metadata reader. The older reader rejected 2.5.0 class files in Tasks.
+  This override is confined to the Hilt processor configuration.
+
+### Tasks on Apple Silicon
+
+The build hardcodes Intel protoc. Select the native artifact of the same
+4.33.2 release in the disposable copy. The macOS arm64 artifact of gRPC's
+Java generator 1.73.0 is itself an Intel executable. Build the generator
+from the [same release](https://github.com/grpc/grpc-java/tree/7f28d46c1083db30af5001888a33e1867c53d474/compiler/src/java_plugin/cpp)
+and put it at `tools/protoc-gen-grpc-java` under the work folder.
+
+The following command uses C++17, protobuf 34.0 and Abseil 20260107.1.
+Set `PROTOBUF` and `ABSEIL` to their library prefixes, and `ABSEIL_DEV` to
+the prefix containing the Abseil headers. Run it from the pinned gRPC Java
+source checkout on the work volume.
+
+```sh
+test "$(git rev-parse HEAD)" = 7f28d46c1083db30af5001888a33e1867c53d474 || exit 1
+clang++ -std=c++17 -I"$PROTOBUF/include" -I"$ABSEIL_DEV/include" \
+  -L"$PROTOBUF/lib" -L"$ABSEIL/lib" -DGRPC_VERSION=1.73.0 \
+  compiler/src/java_plugin/cpp/*.cpp -lprotoc -lprotobuf -labsl_strings \
+  -labsl_log_internal_check_op -labsl_log_internal_message -labsl_base \
+  -labsl_raw_hash_set -labsl_hash -labsl_raw_logging_internal \
+  -o "$BLOODY_KOTLIN_WORK/tools/protoc-gen-grpc-java"
+```
+
+The runner changes only the two generator selections in the pinned
+`wear-datalayer` build file and rejects unrelated edits. Verify the output
+with the module's `generateDebugProto` task.

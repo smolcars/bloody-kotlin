@@ -1,29 +1,45 @@
-"""Source compatibility changes applied equally to every compiler's app copy."""
+"""Compatibility changes applied equally to every compiler's app copy."""
 from pathlib import Path
+import platform
 import subprocess
+import sys
 
 
 def prepare(app, checkout):
     def status():
         return subprocess.check_output(["git", "status", "--porcelain"], cwd=checkout, text=True)
-    if app != "libretube":
+
+    if app == "libretube":
+        # Nonlocal returns in expression bodies need explicit types since 2.5.
+        # These functions both inferred Unit on Kotlin 2.3.
+        path = Path("app/src/main/java/com/github/libretube/util/PlayingQueue.kt")
+        edits = {line: (b") = synchronized(", b"): Unit = synchronized(") for line in (75, 155)}
+    elif app == "tasks" and sys.platform == "darwin" and platform.machine() == "arm64":
+        # The app hardcodes Intel protoc. The published arm64 gRPC plugin
+        # also contains an Intel executable, so use a native build of its tag.
+        path = Path("wear-datalayer/build.gradle.kts")
+        if not (checkout.parents[1] / "tools/protoc-gen-grpc-java").is_file():
+            raise ValueError("Build the native gRPC Java 1.73.0 plugin as described in docs/APPS.md")
+        edits = {
+            45: (b"+ archSuffix", b'+ ":osx-aarch_64"'),
+            52: (b"artifact = libs.protobuf.protoc.gen.grpc.java.get().toString()",
+                 b'path = rootProject.file("../../tools/protoc-gen-grpc-java").absolutePath'),
+        }
+    else:
         if status():
             raise ValueError("App copy has local changes")
         return
 
-    # Since Kotlin 2.5 a nonlocal return inside an expression body needs an
-    # explicit type. Both functions were inferred as Unit on Kotlin 2.3.
-    path = Path("app/src/main/java/com/github/libretube/util/PlayingQueue.kt")
     original = subprocess.check_output(["git", "show", f"HEAD:{path}"], cwd=checkout)
     lines = original.splitlines(keepends=True)
-    for number in (75, 155):
+    for number, (before, after) in edits.items():
         line = lines[number - 1]
-        if line.count(b") = synchronized(") != 1:
-            raise ValueError("LibreTube pin no longer matches the Kotlin 2.5 adjustment")
-        lines[number - 1] = line.replace(b") = synchronized(", b"): Unit = synchronized(")
+        if line.count(before) != 1:
+            raise ValueError(f"{app} pin no longer matches the adjustment at {path}:{number}")
+        lines[number - 1] = line.replace(before, after)
     revised = b"".join(lines)
     source = checkout / path
-    if status() == "" and source.read_bytes() == original:
+    if not status() and source.read_bytes() == original:
         source.write_bytes(revised)
     if status() != f" M {path}\n" or source.read_bytes() != revised:
-        raise ValueError("Unexpected changes in the LibreTube copy")
+        raise ValueError(f"Unexpected changes in the {app} copy")

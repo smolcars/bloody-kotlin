@@ -203,9 +203,7 @@ func (t *Translator) function(f *Func, k *known) {
 	}
 	name, results := c.splitResults(&out.body, name, in, append(typs, varTypes(c.sig.Params())...), c.sig)
 	fmt.Fprintf(&out.body, "@overflow(wrap)\npub fn %s(%s)%s needs { rt.Go } {\n", name, strings.Join(in, ", ")+results, c.resultText())
-	if c.collects {
-		out.body.WriteString("    rt.gc_begin()\n    defer { rt.gc_end() }\n")
-	}
+	out.body.WriteString(c.gcFrame())
 	out.body.WriteString(c.traceFrame(f.Decl.Pos()))
 	out.body.WriteString(c.openFrame())
 	out.body.WriteString(c.withEnds())

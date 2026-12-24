@@ -146,9 +146,9 @@ func (c *fn) to(e ast.Expr, target types.Type, suffix bool) string {
 	if types.IsInterface(target) && !types.IsInterface(from) {
 		if v := c.constOf(e); v != nil {
 			from = types.Default(from)
-			return c.t.toIface(from, c.constText(v, from, true))
+			return c.interfaceValue(from, c.constText(v, from, true))
 		}
-		return c.t.toIface(from, c.value(e, true))
+		return c.interfaceValue(from, c.value(e, true))
 	}
 	if v := c.constOf(e); v != nil {
 		if ref, ok := c.constRef(e, target); ok {
@@ -157,6 +157,14 @@ func (c *fn) to(e ast.Expr, target types.Type, suffix bool) string {
 		return c.constText(v, target, suffix)
 	}
 	return c.value(e, suffix)
+}
+
+func (c *fn) interfaceValue(from types.Type, v string) string {
+	value := c.t.toIface(from, v)
+	if c.collects {
+		return "rt.gc_keep<rt.Iface>(" + value + ")"
+	}
+	return value
 }
 
 // converted changes a value that is already written to another type, as an assignment does.
@@ -168,6 +176,14 @@ func (c *fn) converted(value string, from, target types.Type) string {
 }
 
 func (c *fn) value(e ast.Expr, suffix bool) string {
+	value := c.expression(e, suffix)
+	if c.collects && !c.isNil(e) {
+		return c.gcKeep(value, c.typeOf(e))
+	}
+	return value
+}
+
+func (c *fn) expression(e ast.Expr, suffix bool) string {
 	e = ast.Unparen(e)
 	if text, ok := c.hoisted[e]; ok {
 		return text

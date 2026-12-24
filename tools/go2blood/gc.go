@@ -54,3 +54,30 @@ func (c *fn) callsGC(body *ast.BlockStmt) bool {
 	})
 	return found
 }
+
+// Only programs reaching runtime.GC need to guard against a callback
+// collecting while a caller without shadow roots is suspended.
+func (c *fn) gcFrame() string {
+	if c.collects {
+		return "    let gc_scope_ = rt.gc_begin()\n    defer { rt.gc_end(gc_scope_) }\n"
+	}
+	if c.t.reach.Natives["runtime.GC"] > 0 {
+		return "    rt.gc_enter()\n    defer { rt.gc_leave() }\n"
+	}
+	return ""
+}
+
+// Blood locals and registers are invisible to the marker. Save expression
+// results, including range operands and hoisted calls, until the enclosing
+// statement finishes. A multiple result is unpacked directly into slots.
+func (c *fn) gcKeep(value string, typ types.Type) string {
+	switch t := typ.Underlying().(type) {
+	case *types.Tuple:
+		return value
+	case *types.Basic:
+		if t.Info()&types.IsString == 0 && t.Kind() != types.UnsafePointer && t.Kind() != types.Uintptr {
+			return value
+		}
+	}
+	return "rt.gc_keep<" + c.t.typ(typ) + ">(" + value + ")"
+}

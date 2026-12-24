@@ -1,6 +1,7 @@
 package interop
 
 import (
+	"os"
 	"runtime"
 	"testing"
 	"weak"
@@ -116,4 +117,58 @@ func TestLiveInterior(t *testing.T) {
 		t.Fatal("lost owner of unaligned interior pointer")
 	}
 	runtime.KeepAlive(p)
+}
+
+// The range operand has no source variable, but the next iteration still
+// needs its backing array and the second node after the first collection.
+func TestRangeRoot(t *testing.T) {
+	for i, n := range []*Node{new(Node), new(Node)} {
+		runtime.GC()
+		if n == nil {
+			t.Fatalf("lost range element %d", i)
+		}
+		fresh := make([]*Node, 2)
+		if fresh[1] != nil {
+			t.Fatal("new slice is not zeroed")
+		}
+		runtime.KeepAlive(fresh)
+	}
+}
+
+func collected() int {
+	runtime.GC()
+	return 1
+}
+
+func withGC(fn func() int) int { return fn() }
+
+func TestGCThroughCallback(t *testing.T) {
+	runtime.GC()
+	if os.Getenv("BK_NESTED_GC") == "1" {
+		withGC(collected)
+	}
+}
+
+// An argument computed before a nested collection is live until the call.
+func TestArgumentRoot(t *testing.T) {
+	var seen weak.Pointer[Node]
+	makeNode := func() *Node {
+		n := new(Node)
+		n.Data[1] = 42
+		seen = weak.Make(n)
+		return n
+	}
+	check := func(n *Node, v int) {
+		other := new(Node)
+		if n.Data[1] != 42 || n == other || v != 1 {
+			t.Fatal("lost call argument")
+		}
+		runtime.KeepAlive(other)
+	}
+	runtime.GC()
+	check(makeNode(), collected())
+	runtime.GC()
+	if seen.Value() != nil {
+		t.Fatal("argument retained after the call")
+	}
 }

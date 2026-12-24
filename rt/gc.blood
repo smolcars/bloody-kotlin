@@ -20,6 +20,9 @@ priv const GC_LIST: u64 = 0x11020
 priv const GC_OLDER: u64 = 0x11028
 priv const GC_OWNER: u64 = 0x11030
 priv const GC_WAITING: u64 = 0x11038
+priv const GC_TEMPS: u64 = 0x11040
+priv const GC_DEPTH: u64 = 0x11044
+priv const GC_THREAD: u64 = 0x11048
 priv const GC_FREE: u64 = 0x11100
 priv const GC_BASE: u64 = 0x6_a000_0000
 priv const GC_META: u64 = GC_BASE + 0x4000_0000
@@ -43,7 +46,7 @@ priv fn gc_address(at: u64) -> bool { at >= GC_BASE && at < GC_META }
 priv fn meta(at: u64) -> u64 { GC_META + (at - GC_BASE) }
 
 @overflow(wrap)
-pub fn gc_begin() needs { Go } {
+pub fn gc_begin() -> u32 needs { Go } {
     lock(GC_LOCK)
     if !collecting() {
         if heap_used() >= GC_BASE { fatal("rt: no room for traced heap\n") }
@@ -60,15 +63,20 @@ pub fn gc_begin() needs { Go } {
         if std.os.target() is .Windows { commit(PRIOR, cutoff, 4) }
         copy_mem(PRIOR + DATA, DATA, cutoff - DATA)
         store<u64>(GC_OWNER, load<u64>(tb(TB_GOID)))
+        store<u32>(GC_DEPTH, load<u32>(tb(TB_GC_DEPTH)))
+        store<u32>(GC_THREAD, Thread.block())
     }
     if load<u64>(GC_OWNER) != load<u64>(tb(TB_GOID)) { fatal("rt: overlapping collector scopes\n") }
+    check_caller()
     let _ = atomic_add_u32(GC_ACTIVE, 1)
     unlock(GC_LOCK)
+    gc_mark()
 }
 
 @overflow(wrap)
-pub fn gc_end() needs { Go } {
+pub fn gc_end(mark: u32) needs { Go } {
     lock(GC_LOCK)
+    gc_drop(mark)
     if atomic_add_u32(GC_ACTIVE, 0xffff_ffff) == 0 {
         // Subsequent calls may retain objects through their callers.
         let i = GC_BASE
@@ -79,6 +87,42 @@ pub fn gc_end() needs { Go } {
         }
     }
     unlock(GC_LOCK)
+}
+
+// A callback through an uninstrumented frame could collect the caller's
+// locals. Count such frames even in Go library code omitted from traces.
+@inline(always)
+@overflow(wrap)
+pub fn gc_enter() needs { Go } {
+    let p = tb(TB_GC_DEPTH)
+    store<u32>(p, load<u32>(p) + 1)
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn gc_leave() needs { Go } {
+    let p = tb(TB_GC_DEPTH)
+    store<u32>(p, load<u32>(p) - 1)
+}
+
+priv fn check_caller() needs { Go } {
+    if Thread.block() != load<u32>(GC_THREAD) || load<u32>(tb(TB_GC_DEPTH)) != load<u32>(GC_DEPTH) {
+        fatal("rt: collection across an unrooted caller\n")
+    }
+}
+
+// A temporary belongs to the statement evaluating it. The previous link
+// is in the first word, so the ordinary mark walk visits the entire chain.
+pub fn gc_mark() -> u32 needs { std.Unsafe } { load<u32>(GC_TEMPS) }
+pub fn gc_drop(mark: u32) needs { std.Unsafe } { store<u32>(GC_TEMPS, mark) }
+
+@overflow(wrap)
+pub fn gc_keep<T: std.Copy>(move v: T) -> T needs { Go } {
+    let h = managed(8 + std.mem.size_of<T>(), 0)
+    store<u32>(addr(h), gc_mark())
+    store<T>(addr(h) + 8, move v)
+    store<u32>(GC_TEMPS, h)
+    load<T>(addr(h) + 8)
 }
 
 priv fn raw_bytes(n: u64) -> u32 needs { Go } {
@@ -203,6 +247,7 @@ pub fn collect() needs { Go } {
     if !collecting() || load<u64>(GC_OWNER) != load<u64>(tb(TB_GOID)) {
         fatal("rt: collection outside a traced call\n")
     }
+    check_caller()
     let start = monotonic()
     loop {
         lock(ST_SCHED)
@@ -225,6 +270,7 @@ pub fn collect() needs { Go } {
         store<u32>(base_ + TB_OS, 0)
         thread = if thread == Thread.block() { load<u32>(ST_SCHED + AT_IDLE) } else { load<u32>(base_ + TB_IDLE) }
     }
+    shade(addr(gc_mark()), end)
     scan(DATA, heap_used(), end)
     let i = GC_BASE
     while i < end {

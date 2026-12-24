@@ -115,6 +115,13 @@ func (c *fn) stmt(s ast.Stmt, label string) {
 	hoisted := c.hoisted
 	c.hoisted = nil
 	defer func() { c.hoisted = hoisted }()
+	if c.collects && !jumps([]ast.Stmt{s}) {
+		// Nested statements drop only their own temporaries. A return
+		// restores the caller's mark in gc_end.
+		mark := c.tempName()
+		c.line("let %s = rt.gc_mark()", mark)
+		defer c.line("rt.gc_drop(%s)", mark)
+	}
 	switch s := s.(type) {
 	case *ast.EmptyStmt:
 	case *ast.LabeledStmt:

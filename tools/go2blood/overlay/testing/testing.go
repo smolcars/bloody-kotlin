@@ -254,10 +254,13 @@ func takes() bool {
 
 // Run runs a subtest.
 func (t *T) Run(name string, f func(t *T)) bool {
+	// Number equal names before splitting work so each shard sees the
+	// same numbering as an unsharded Go run.
+	name = t.subName(name)
 	if t.parent != nil && t.parent.parent == nil && !takes() {
 		return true
 	}
-	sub := &T{common: common{name: t.subName(name), parent: &t.common}}
+	sub := &T{common: common{name: name, parent: &t.common}}
 	sub.run(func() { f(sub) })
 	return !sub.failed
 }

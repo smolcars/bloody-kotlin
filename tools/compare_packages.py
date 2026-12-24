@@ -79,6 +79,23 @@ def compare(package, expected, actual):
     print(f"{package}  {counts['pass']} passed, {counts['skip']} skipped", flush=True)
 
 
+def test_environment(work):
+    # A case-sensitive test volume may be mounted through a link inside
+    # the work folder. Reject paths outside it and links to the root disk.
+    tmp = Path(os.environ.get("TMPDIR") or work / "tmp")
+    real = tmp.resolve(strict=True)
+    nested_mount = any(p != work and p.is_relative_to(work) and p.is_symlink()
+                       and p.resolve().is_mount() and p.resolve().parent != p.resolve()
+                       and real.is_relative_to(p.resolve()) for p in tmp.parents)
+    if (not tmp.is_relative_to(work) or ".." in tmp.parts or not real.is_dir()
+            or not (real.is_relative_to(work) or nested_mount)):
+        raise ValueError("Test temporary folder must be on the work volume")
+    return dict(os.environ, TMPDIR=str(tmp), TMP=str(tmp), TEMP=str(tmp),
+                HOME=str(work / "home"), GOCACHE=str(work / "cache/go"),
+                GOPATH=str(work / "cache/gopath"), GOMODCACHE=str(work / "cache/mod"),
+                GOENV="off", GOTOOLCHAIN="local", GOTELEMETRY="off")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("reference", type=Path)
@@ -86,6 +103,7 @@ def main():
     parser.add_argument("packages", nargs="*", help="Default to all packages with tests")
     args = parser.parse_args()
     work = workspace()
+    env = test_environment(work)
     kc = source(work)
     with args.reference.open() as stream:
         expected = go_results(stream)
@@ -93,7 +111,7 @@ def main():
     for package in args.packages or sorted(expected):
         if package not in expected or not valid_package(kc, package):
             parser.error("Unrecognized package")
-        result = subprocess.run([binary], cwd=kc / package, env=dict(os.environ, TEST_PACKAGE=package),
+        result = subprocess.run([binary], cwd=kc / package, env=dict(env, TEST_PACKAGE=package),
                                 stdout=subprocess.PIPE, text=True, errors="replace")
         if result.returncode:
             raise SystemExit(f"{package} exited with {result.returncode}\n{result.stdout[-2000:]}")

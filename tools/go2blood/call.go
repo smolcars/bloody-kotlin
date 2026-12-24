@@ -372,12 +372,11 @@ func (c *fn) builtin(name string, e *ast.CallExpr) string {
 			return paren(c.expr(call.Args[0])) + ".unsafe_bytes().first(" + c.index(e.Args[1]) + ")"
 		}
 		elem := c.typeOf(e.Args[0]).Underlying().(*types.Pointer).Elem()
-		return fmt.Sprintf("rt.slice_at<%s>(%s, %s)", c.t.typ(elem), c.expr(e.Args[0]), c.index(e.Args[1]))
+		return fmt.Sprintf("rt.slice_from_ptr<%s>(%s.h, %s)", c.t.typ(elem), paren(c.expr(e.Args[0])), c.index(e.Args[1]))
 	case "StringData":
 		return "rt.str_data(" + c.expr(e.Args[0]) + ")"
 	case "SliceData":
-		elem := c.typeOf(e.Args[0]).Underlying().(*types.Slice).Elem()
-		return fmt.Sprintf("rt.slice_data<%s>(%s)", c.t.typ(elem), c.expr(e.Args[0]))
+		return fmt.Sprintf("%s { h: rt.handle(%s.off) }", c.t.typ(c.typeOf(e)), paren(c.expr(e.Args[0])))
 	}
 	c.t.problem(e.Pos(), "builtin %s", name)
 	return "rt.panic(rt.Str {})"

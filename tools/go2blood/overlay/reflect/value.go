@@ -616,7 +616,7 @@ func (v Value) SetBytes(x []byte) {
 func (v Value) SetPointer(x unsafe.Pointer) {
 	v.mustSet("SetPointer")
 	v.must(UnsafePointer, "SetPointer")
-	store32(v.at, uint32(uintptr(x)/8))
+	store32(v.at, handle(uintptr(x)))
 }
 
 func (v Value) SetLen(n int) {

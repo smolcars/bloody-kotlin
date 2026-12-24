@@ -145,7 +145,12 @@ open item. All paths below the work folder are relative to
   functions before writing any generated files.
 - [x] [Compare 16 packages](TRANSLATION.md#compiler-packages) through
   parsing, type checking and JVM output. The first complete run is
-  in `logs/core3-*`. Check the fresh rerun in `logs/core4-compare`.
+  in `logs/core3-*`. The fresh rerun in `logs/core4-compare` agreed.
+- [x] Preserve identity across recovery and worker reuse, support interior
+  pointers through SetPointer, unsafe.Slice and SliceData, and check the
+  test runner's temporary folder. Fix PrintStack and protect seekable
+  NewFile descriptors against concurrent cursor changes. All eight
+  boundary fixtures passed on macOS. Windows truncation is untested.
 - [ ] Review the phase, report and clean up.
 
 ## 2b · Compiler parity

@@ -1,4 +1,9 @@
+import compare_packages
 import json
+import os
+from pathlib import Path
+import tempfile
+from unittest.mock import patch
 import unittest
 
 from compare_packages import MODULE, blood_results, compare, go_results
@@ -11,6 +16,20 @@ class Outcomes(unittest.TestCase):
         self.go = [json.dumps(dict(Package=MODULE + "pkg", Action=a, Test=t)) for a, t in events]
         self.blood = ["=== RUN   TestA", "=== RUN   TestA/sub", "--- SKIP: TestA/sub",
                       "--- PASS: TestA", "PASS"]
+
+    def test_temporary_storage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp).resolve()
+            (work / "tmp").mkdir()
+            with patch.dict(os.environ, {}, clear=True):
+                env = compare_packages.test_environment(work)
+                for key in ("TMP", "TEMP", "TMPDIR"):
+                    self.assertEqual(env[key], str(work / "tmp"))
+                (work / "link").symlink_to(work.parent)
+                for forbidden in (work.parent, work / "link"):
+                    os.environ["TMPDIR"] = str(forbidden)
+                    with self.assertRaises(ValueError):
+                        compare_packages.test_environment(work)
 
     def test_match(self):
         self.assertEqual(go_results(self.go)["pkg"], blood_results(self.blood))

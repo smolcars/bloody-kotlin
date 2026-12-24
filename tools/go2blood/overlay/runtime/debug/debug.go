@@ -1,7 +1,10 @@
 // Package debug replaces Go's. There is no garbage collector to steer.
 package debug
 
-import "time"
+import (
+	"os"
+	"time"
+)
 
 func SetGCPercent(percent int) int { return 100 }
 
@@ -20,7 +23,7 @@ func FreeOSMemory() {}
 //blood:rt.stack_bytes
 func Stack() []byte
 
-func PrintStack() {}
+func PrintStack() { os.Stderr.Write(Stack()) }
 
 type GCStats struct {
 	LastGC         time.Time

@@ -117,6 +117,7 @@ type file struct {
 	unclosed   atomic.Int64 // what the last of them has to close, plus 1
 	name       string
 	dirinfo    atomic.Pointer[dirInfo]
+	cursor     bool         // seekable, even for a potentially blocking NewFile descriptor
 	position   sync.RWMutex // keep positioned I/O independent of the shared cursor
 	listing    sync.Mutex   // for readdir
 	writing    sync.Mutex   // one write to a pipe at a time, so that their bytes don't mix
@@ -131,7 +132,7 @@ const (
 )
 
 func newFile(fd int, name string, waits bool) *File {
-	f := &File{&file{name: name, waits: waits}}
+	f := &File{&file{name: name, waits: waits, cursor: !waits}}
 	f.sysfd.Store(int64(fd))
 	return f
 }
@@ -140,7 +141,10 @@ func newFileFromNewFile(fd uintptr, name string) *File {
 	if int(fd) < 0 {
 		return nil
 	}
-	return newFile(int(fd), name, true)
+	f := newFile(int(fd), name, true)
+	// A pipe must not hold a cursor lock while it waits for a writer.
+	f.cursor = fileSeek(int(fd), 0, io.SeekCurrent) >= 0
+	return f
 }
 
 func openFileNolog(name string, flag int, perm FileMode) (*File, error) {
@@ -193,7 +197,7 @@ func (f *File) closeNow() int {
 }
 
 func (f *File) read(b []byte) (int, error) {
-	if !f.waits {
+	if f.cursor {
 		f.position.RLock()
 		defer f.position.RUnlock()
 	}
@@ -246,7 +250,7 @@ func (f *File) writeDirect(fd int, b []byte) (n int, err error) {
 // Standard output and error have buffers, which the runtime writes out before it waits or ends. So
 // errors of these writes are lost, but for that of a closed pipe, which ends the program as in Go.
 func (f *File) write(b []byte) (n int, err error) {
-	if !f.waits {
+	if f.cursor {
 		f.position.RLock()
 		defer f.position.RUnlock()
 	}
@@ -304,7 +308,7 @@ func (f *File) writePipe(fd int, b []byte) (n int, err error) {
 }
 
 func (f *File) seek(offset int64, whence int) (int64, error) {
-	if !f.waits {
+	if f.cursor {
 		f.position.RLock()
 		defer f.position.RUnlock()
 	}
@@ -413,6 +417,11 @@ func (f *File) Truncate(size int64) error {
 		return f.wrapErr("truncate", err)
 	}
 	defer f.end()
+	if windows && f.cursor {
+		// SetEndOfFile temporarily moves the shared cursor.
+		f.position.Lock()
+		defer f.position.Unlock()
+	}
 	return pathError("truncate", f.name, fileTruncate(fd, size))
 }
 

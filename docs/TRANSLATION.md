@@ -46,7 +46,9 @@ comparison checks starts, exits, skips, subtest names and outcomes.
 Run `python3 tools/test_compare_packages.py` for its negative cases and
 `(cd tools/go2blood && go test .)` for translator checks. Run
 `python3 tools/test_translation.py` to build and run a fresh Go and Blood
-fixture for reflection, byte pointers, file offsets and call frames.
+fixture for reflection, byte and slice pointers, file offsets, call frames
+and recovery across threads. The runner defaults to the work folder's
+temporary directory and accepts a nested case-sensitive test volume.
 
 Omit the package list to translate the compiler entry point. The library source
 selection favors pure Go. A build tag supplies the host architecture
@@ -80,13 +82,17 @@ set -- internal/intbits internal/jvmstring internal/cmap internal/syntax \
 ```
 
 The file overlay serializes positioned reads and writes while it moves
-and restores a file's cursor. Reflection allows exported fields of an
+and restores a file's cursor. This includes seekable descriptors wrapped
+with NewFile. Pipes can still block without holding the cursor lock.
+Reflection allows exported fields of an
 unexported embedded struct and uses the same handles as direct pointer
 operations. The runtime records kc function and closure names and their
-Go definition locations. A running goroutine owns its thread, so its
-thread ID identifies the owner of the checker's inference lock.
+Go definition locations. Each goroutine has a logical ID for the checker's
+reentrant inference lock. A recovery helper runs on a different thread
+but shares that ID and the waiting caller's frames. PrintStack writes
+the trace to standard error.
 
-shortcut: stack traces include the current thread's translated kc frames
+shortcut: stack traces include the current goroutine's translated kc frames
 only, extend them if kc needs Go library frames or all goroutines.
 
 The compiler command, driver, conformance harness, analysis, analysis/ka,

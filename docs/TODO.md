@@ -595,7 +595,17 @@ Use the [migration checklist](NATIVE.md) for individual tasks and evidence.
   [All comparisons and nine launches matched](NATIVE.md#4a-verification).
   Removed temporary builds, APKs, dependencies and Linux staging. The work
   folder measured 53 GiB after cleanup, including cached tools and evidence.
-- [ ] 4b · Replace compatibility values, strings and collections. Resume
-  with the [test adapter and JVM strings](NATIVE.md#4b--values-and-collection-ownership).
-- [ ] 4c · Migrate each compiler subsystem and its tests.
+- [x] 4b · Migrate [values, strings and collections](NATIVE.md#4b--values-and-collection-ownership).
+  [Compiler comparisons, nine builds and nine launches](NATIVE.md#4b-verification)
+  matched the baseline. Removed the Linux staging folder, disposable app
+  outputs, dependencies and comparison builds. The work folder measured
+  53 GiB including tools, caches and private evidence.
+- [ ] 4c · Migrate each compiler subsystem and its tests. Start with the
+  [CLI and driver](NATIVE.md#4c--one-compiler-subsystem-at-a-time).
+  Keep shared cache storage traced until the checker and type owners move.
 - [ ] 4d · Retire unused compatibility code and verify the full migration.
+
+## Phase 5 · Kotlin compatibility
+
+- [ ] Add the [two-parameter version ordering case](NATIVE.md#phase-5-follow-up)
+  and its inverse to the Kotlin 2.5.0 comparisons before changing the checker.

@@ -91,16 +91,18 @@ git grep -nE 'rt\.(gc_|defer_|frame\(|handle\()' -- compiler/cmd/kc
   Length-only callers now count directly over borrowed input. Checked
   large constants, malformed input, isolated units and invalid code point
   replacement. All 40 native tests and the workspace check passed.
-- [ ] Move maps and sets to native collections per owner. Exercise equality,
+- [x] Move maps and sets to native collections per owner. Exercise equality,
   missing keys, stable output ordering, deletion and concurrent access in
   `cmap`. Remove each compatibility operation after its last caller.
+  Feature flags use a native set. Conformance directives use a native
+  map of last occurrences with a separate vector for source order.
   One generic table now serves 12 use sites with different key and
   value types. Its lock stays at byte zero, traced map handle at byte
   eight, and shared pointer at four bytes. Read and write recovery still
   use the two existing dispatcher slots. The checker visits entries
-  through typed closures. Native tests (38), workspace check and Python
-  tests (44) passed. Lint produced the same 766 warnings as 4a. Run the
-  package map tests in both release builds before closing the item.
+  through typed closures. The concurrent map tests passed in the macOS
+  and Linux release verifiers. See [4b verification](#4b-verification)
+  and [review](#4b-review).
   shortcut: Shared tables still use the traced heap for handle keys and
   values, move storage when the 4c checker and type owners can root them.
 
@@ -354,6 +356,129 @@ pthread-managed stack and a possible delay in flushing concurrent output.
 The server waits for idle workers before writing its reply. The compiler
 also flushes on process exit. The current tests do not simulate stack
 exhaustion or output arriving in that final scheduling window.
+
+## 4b verification
+
+On macOS we built the CLI (`0464a1151ec7`) and
+verifier (`ea91ce5ad1b3`) at `79e29cd` with Blood 0.0.22 and no Go.
+The identifiers in parentheses are executable SHA-256 prefixes.
+The builds took 101 and 103 seconds. Sampled process-tree RSS peaked
+at 6,849 and 6,099 MiB.
+All 42 native tests, workspace checking and 44 Python tests passed.
+Lint exited with the same 766 warnings as 4a after normalizing source
+positions. There were 762 unused locals and four sleeps in tests.
+
+On Linux x86-64 the same 42 native tests, workspace check and 44 Python
+tests passed in 72 seconds on two CPUs. The release verifier passed all
+ten cases in the integer, JVM string, concurrent table and feature flag
+packages, then ran the concurrent case 20 more times successfully. The
+full suites ran on macOS. Windows was not exercised.
+
+The macOS verifier matched 5,730 passes and 489 skips across all
+23 packages. All 22 interoperability cases and four sharding cases passed.
+The eight Kotlin box and diagnostics reports matched byte for byte.
+
+### JVM and diagnostics
+
+Against the 4a release, 18 probes matched exit status, both output
+streams and every emitted file. They covered byte offsets, Unicode,
+overload selection, feature flags and conformance directives. For the
+21-version constructor, `javap -s` confirmed the final Boolean parameter
+was restored. Both class files were identical at 18,087 bytes.
+
+Another 36 probes used 22 to 121 distinct versions with a comparison
+cycle. All 12 constructors with distinct parameter types and five of
+the 12 with repeated types produced identical class files across the
+two releases. The remaining seven produced the same JVM clash diagnostic.
+Both releases rejected all 12 shuffled lists with the same version
+ordering errors. These checks compare releases.
+
+### Phase 5 follow-up
+
+JetBrains Kotlin 2.5.0 rejected the 21-version example and all 12 mixed
+lists for an earlier reason. The last version is lower than a previous
+one. This smaller case reproduces the difference on JVM 17.
+
+```kotlin
+@file:OptIn(ExperimentalVersionOverloading::class)
+class PairProbe(
+    @IntroducedAt("1-sp") first: Int = 1,
+    @IntroducedAt("1.0-alpha") second: Boolean = false
+)
+```
+
+Both 4a and 4b accepted this source and emitted identical classes.
+Before changing the comparison, pin the JetBrains diagnostic on the
+second parameter, cover the inverse order and recheck generated
+descriptors for valid lists. Keep the migration comparison separate
+from the Kotlin compatibility test.
+
+### Source size
+
+Counting all tracked `.blood` files including tests, 4a had 846,303
+lines and 4b has 845,363. The concurrent table package fell from 1,090
+to 223 lines. The remaining `compiler/go` library accounts for 152,167
+lines. Native replacements and their tests contribute to the final size.
+
+### Server
+
+This run alternated the two releases using the [server checks](#server-checks).
+The table gives medians after three warm-ups on a busy Apple Silicon host.
+
+| Release | Wall (ms) | CPU (ms) | Peak RSS (MiB) | Growth after warm-up (MiB) |
+| --- | ---: | ---: | ---: | ---: |
+| 4a | 341.2 | 718.3 | 755.9 | 3.0 |
+| 4b | 327.4 | 710.0 | 726.7 | 2.6 |
+
+All 24 outputs per release ran on the JVM. The 301-file case peaked at
+3,262 MiB. The server held at six threads after each of 24 syntax errors
+and compiled the corrected source. Buffered requests, changing libraries,
+invalid JSON and EOF passed. Treat these timings as one comparison under
+load. Repeat before drawing performance conclusions.
+
+### Android verification
+
+All nine [pinned debug variants](INDEPENDENCE.md#android-results) built
+with one 4b binary. The audit matched 486 fresh Kotlin compilations,
+12,054 source inputs, 207 unit-test tasks and 17 APK outputs. Separate
+negative checks rejected fallback, missing or active KSP generation
+during compiler substitution and unsupported redaction. The app builds
+used their usual generators.
+
+The 15,168 individual results matched Kotlin 2.5.0 and Phase 3. There
+were 15,144 passes, 19 skips and five baseline failures. The two Tasks
+timestamp assertions matched. All three Now in Android failure images
+were byte-identical to the saved images. Gallery has zero unit tests.
+
+Each app opened to its expected first screen on Android 16. The crash
+log stayed empty during startup. Wikipedia used its explicit activity.
+Only Blixt needed a clean regtest reinstall. The device helper reported
+a session conflict, so ADB reinstalled that APK and the helper opened
+it to the peer prompt. No wallet was created. The checks cover startup.
+Neither held-out trial was repeated.
+
+Seven apps produced the same APK bytes as in Phase 3. Mihon embeds
+build time. Blixt's APK hash also changed. A fresh build with the
+reproduced 4a executable matched its original APK. Comparing that
+build to 4b found all 1,714 class files, 19 Kotlin module files and
+28 DEX files identical. Of 1,297 APK entries, only `resources.arsc`
+changed. The Android resource dump differed in one string,
+`react_native_dev_server_ip`, set by the React Native Gradle plugin.
+
+## 4b review
+
+Claude Opus 5.6 and Gemini 4 Neon approved `79e29cd` in round three.
+Both used high reasoning effort. They reviewed the initial migration
+at `f6f39fc` and its first corrections at `9ace9cb`.
+The long-list case came from testing a limit raised in round two.
+
+| Finding | Resolution |
+| --- | --- |
+| A-1 | Reproduced false JVM clashes in a constructor and a function. Deduplicate equivalent versions before sorting. |
+| A-2 | Reproduced a changed JVM descriptor on a long list. Preserve comparison order even when versions form a cycle. |
+| G-1 | The scalar probe and native test confirmed replacement with U+FFFD for both -1 and 0x110000. |
+| G-2 | Count UTF-16 units without allocating a vector in all three length-only callers. |
+| G-3 | Document the infallible hashing and equality requirement. Add recovery before using a key that can panic. |
 
 ## CI budget
 

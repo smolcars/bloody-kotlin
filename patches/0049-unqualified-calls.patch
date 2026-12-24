@@ -1,0 +1,209 @@
+diff --git a/internal/check/callexpr.go b/internal/check/callexpr.go
+index d5ed539d616d8e234c55fa13dee8c107cf3fd080..3e1536e9271ae2fa25f1dce8d0b88c129594f4e7 100644
+--- a/internal/check/callexpr.go
++++ b/internal/check/callexpr.go
+@@ -319,7 +319,14 @@ func (c *Checker) callIdent(x *syntax.Call, fn *syntax.Ident, want types.Type, s
+ 		cls = types.ArrayClass // kotlin.Array(n) { }, past a class Array of the program's
+ 	}
+ 	var fs []*types.FunSym
+-	if cls == nil || !constructible(cls) {
++	if cls != nil && cls.Fun && len(x.Args) == 1 && c.sam(cls) != nil {
++		// A library fun interface also has a one-argument SAM constructor.
++		// A same-named function with a different arity cannot hide it.
++		gs := c.kotlinFuns(name, false)
++		if c.anyMayTake(gs, x) && !c.samCtorBeatsFuns(cls, gs, x) {
++			fs = gs
++		}
++	} else if cls == nil || !constructible(cls) {
+ 		// A function may have a class's name: kotlin.random.Random(seed).
+ 		fs = c.kotlinFuns(name, false)
+ 	} else if gs := c.kotlinFuns(name, false); len(gs) > 0 && cls.External {
+@@ -329,7 +336,7 @@ func (c *Checker) callIdent(x *syntax.Call, fn *syntax.Ident, want types.Type, s
+ 		if !c.ctorsFit(cls, gs, x) {
+ 			fs = gs
+ 		}
+-	} else if len(gs) > 0 && !c.ctorsTake(cls, x) && c.anyMayTake(gs, x) {
++	} else if len(gs) > 0 && c.anyMayTake(gs, x) && (!c.ctorsTake(cls, x) || !c.ctorsFit(cls, gs, x)) {
+ 		// Or a function of the default imports, past a class of the
+ 		// program none of whose constructors takes the call, as K2
+ 		// goes on to the next level of scope: the standard
+@@ -478,6 +485,13 @@ func (c *Checker) callInClass(x *syntax.Call, fn *syntax.Ident, name string, wan
+ 				return c.resolve(x, methodCallees(fs, nil), want, sink), true
+ 			}
+ 		}
++		// An imported Kotlin function can also take a call when the
++		// member has the right arity but cannot take a computed argument.
++		if fs := c.kotlinFuns(name, false); len(fs) != 0 && c.anyMayTake(fs, x) {
++			if ts := c.argTypes(x); !c.takeTypes(ms, x, ts) && c.takeTypes(fs, x, ts) {
++				return c.resolve(x, methodCallees(fs, nil), want, sink), true
++			}
++		}
+ 		c.captureThis()
+ 		return c.resolve(x, c.memberCallees(ms, c.cls.This()), want, sink), true
+ 	}
+@@ -544,6 +558,19 @@ func (c *Checker) callInClass(x *syntax.Call, fn *syntax.Ident, name string, wan
+ 		retarget(x, implicitObject(obj, fn.P), name, fn.P)
+ 		return c.call(x, want, sink), true
+ 	}
++	if own && !refFun {
++		if narrowed, ok := c.narrowedThis(); ok {
++			if cls := c.classOf(narrowed); cls != nil {
++				if prop := c.userProp(cls, name); prop != nil {
++					ensureVar(prop)
++					if c.invokable(prop.Type) {
++						retarget(x, classThis(fn.P), name, fn.P)
++						return c.call(x, want, sink), true
++					}
++				}
++			}
++		}
++	}
+ 	if own && c.thisMethods(name) {
+ 		// A method of this's smart-cast type: f() is this.f().
+ 		retarget(x, classThis(fn.P), name, fn.P)
+diff --git a/internal/check/receiver.go b/internal/check/receiver.go
+index d21276d7c8f5569d13d44f05ea55081275ce64aa..6a8b59f1f200fa05be629111116f23bf737fb754 100644
+--- a/internal/check/receiver.go
++++ b/internal/check/receiver.go
+@@ -887,6 +887,9 @@ func (c *Checker) memberFun(t types.Type, name string, x *syntax.Call) bool {
+ 		}
+ 		if cls := c.classOf(t); cls != nil {
+ 			cls.Ensure()
++			if name == "get" && len(x.Args) == 1 && c.isCharSequence(cls) {
++				return true // Kotlin's CharSequence.get is charAt on the JVM.
++			}
+ 			if !cls.Missing && fits(c.accessible(cls, c.javaMethods(cls, name))) {
+ 				return true
+ 			}
+@@ -999,7 +1002,8 @@ func (c *Checker) invokableWith(t types.Type, x *syntax.Call) bool {
+ // would defer its errors, as in append(run(listOf("a"))). If it has
+ // errors, it goes back to f(args) (id), and onReceiver reports false.
+ func (c *Checker) onReceiver(x *syntax.Call, id *syntax.Ident, want types.Type, sink *system) (types.Type, bool) {
+-	if hasLambda(x.Args) || !c.anyMayTake(c.topFuns(id.Name), x) && !c.anyMayTake(c.kotlinFuns(id.Name, false), x) {
++	// A same-named constructor can also apply past an inapplicable extension.
++	if hasLambda(x.Args) || !c.anyMayTake(c.topFuns(id.Name), x) && !c.anyMayTake(c.kotlinFuns(id.Name, false), x) && !c.ctorTakes(id.Name, x) {
+ 		return c.call(x, want, sink), true
+ 	}
+ 	n := len(c.errs)
+diff --git a/internal/driver/calls_regression_test.go b/internal/driver/calls_regression_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..cde4f00d1ba7c47274915f5a3cebfe1dd427f4d7
+--- /dev/null
++++ b/internal/driver/calls_regression_test.go
+@@ -0,0 +1,20 @@
++package driver
++
++import "testing"
++
++// Kotlin checks applicability before accepting a nearer declaration.
++func TestUnqualifiedCalls(t *testing.T) {
++	lib := stdlib()
++	if lib == "" {
++		t.Skip("need Kotlin standard library")
++	}
++	dir := t.TempDir()
++	if err := Compile([]string{"testdata/callers/Library.kt"}, Options{OutDir: dir, ClassPath: []string{lib}}); err != nil {
++		t.Fatal(err)
++	}
++	for _, name := range []string{"Member", "Constructor", "Factory", "Implicit", "Smart", "Receiver"} {
++		t.Run(name, func(t *testing.T) {
++			checkedProgram(t, Options{ClassPath: []string{lib, dir}}, "testdata/callers/"+name+".kt", name+"Kt")
++		})
++	}
++}
+diff --git a/internal/driver/testdata/callers/Constructor.kt b/internal/driver/testdata/callers/Constructor.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..97fb62cef9c18febfb34b0e3c4eece4b99e43eb9
+--- /dev/null
++++ b/internal/driver/testdata/callers/Constructor.kt
+@@ -0,0 +1,11 @@
++import library.Icon
++import library.Text
++
++class Image(val label: String?) { fun painter() = Text("x") }
++interface Items {
++    class Icon(val image: Image, val action: () -> Unit) : Items {
++        fun run(): String = run { Icon(image.painter(), image.label) }
++        fun create(n: Image) = Icon(n) {}
++    }
++}
++fun main() { check(Items.Icon(Image("a")) {}.create(Image("y")).run() == "xy") }
+diff --git a/internal/driver/testdata/callers/Factory.kt b/internal/driver/testdata/callers/Factory.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..702add4d461cc3b08fdeef0b39db35ed03520b7a
+--- /dev/null
++++ b/internal/driver/testdata/callers/Factory.kt
+@@ -0,0 +1,8 @@
++import library.Wrap
++
++fun box(): Wrap = Wrap { child -> child() }
++fun main() {
++    var value = 0
++    Wrap(box()) { value++ }
++    check(value == 1)
++}
+diff --git a/internal/driver/testdata/callers/Implicit.kt b/internal/driver/testdata/callers/Implicit.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..4ff2e63452e286b07705004722f879d3b6c0978c
+--- /dev/null
++++ b/internal/driver/testdata/callers/Implicit.kt
+@@ -0,0 +1,2 @@
++private fun CharSequence.initial(): Char = get(0)
++fun main() { check("works".initial() == 'w') }
+diff --git a/internal/driver/testdata/callers/Library.kt b/internal/driver/testdata/callers/Library.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..4270bded16ecc0d997ca5e0bceed0a949d0cbafe
+--- /dev/null
++++ b/internal/driver/testdata/callers/Library.kt
+@@ -0,0 +1,8 @@
++package library
++
++class Text(val value: String)
++open class Parent { fun label(id: Int): String = id.toString() }
++fun label(text: Text, vararg args: Any) = text.value
++fun Icon(text: Text, name: String?) = text.value + name
++fun interface Wrap { fun render(body: () -> Unit) }
++fun Wrap(outer: Wrap, body: () -> Unit) { outer.render(body) }
+diff --git a/internal/driver/testdata/callers/Member.kt b/internal/driver/testdata/callers/Member.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..d04b001aac3e52fc948ad2ad6257d50a44b0b198
+--- /dev/null
++++ b/internal/driver/testdata/callers/Member.kt
+@@ -0,0 +1,9 @@
++import library.Parent
++import library.Text
++import library.label
++
++class Child : Parent() {
++    fun text(t: Text) = t
++    fun run(t: Text) = label(text(t)) + label(7)
++}
++fun main() { check(Child().run(Text("x")) == "x7") }
+diff --git a/internal/driver/testdata/callers/Receiver.kt b/internal/driver/testdata/callers/Receiver.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..7602c5925d95b8f9931c17403b54e712328ccccf
+--- /dev/null
++++ b/internal/driver/testdata/callers/Receiver.kt
+@@ -0,0 +1,7 @@
++class Insets(val value: Int)
++class Adapter(val insets: Insets) {
++    fun current(): Int = insets.value
++}
++object Device
++fun Device.Insets(adapter: Adapter): String = Insets(adapter.current()).value.toString()
++fun main() { check(Device.Insets(Adapter(Insets(3))) == "3") }
+diff --git a/internal/driver/testdata/callers/Smart.kt b/internal/driver/testdata/callers/Smart.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..0fb8ffe66fd585ef892e823511a27ccd979058c7
+--- /dev/null
++++ b/internal/driver/testdata/callers/Smart.kt
+@@ -0,0 +1,9 @@
++sealed interface Entry {
++    class Custom(val content: (Boolean) -> String) : Entry
++    object Empty : Entry
++    fun show(enabled: Boolean) = when (this) {
++        is Custom -> content(enabled)
++        Empty -> ""
++    }
++}
++fun main() { check(Entry.Custom { it.toString() }.show(true) == "true") }

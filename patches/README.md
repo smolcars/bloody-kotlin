@@ -379,3 +379,30 @@ another short jump overflows. Keep the JVM's 65,535-byte code limit.
 Run `go test -count=1 ./internal/classfile`. The tests include a loop with
 both switch encodings executed under JVM verification, a second jump
 forced to widen by the first and a method exceeding the size limit.
+
+## 0048 · Parcelize type aliases
+
+Resolve the annotation class on a raw parcel value. The Android
+actual type alias in Tasks names `kotlinx.parcelize.RawValue`. An
+unrelated annotation with the same simple name gives no such permission.
+Check a nullable map containing arbitrary values in the extra-marker
+round trip with `go test -count=1 ./internal/driver -run '^TestParcelize$'`.
+
+## 0049 · Calls without an explicit receiver
+
+Check argument types before choosing a member or constructor over
+an imported library function. Keep an applicable constructor available
+past an incompatible extension, including a fun interface constructor
+when the library declares a function of the same name. Look up
+`CharSequence.get` on implicit receivers and function properties on a
+smart-cast `this`. Verify six programs against a separately compiled
+library with `go test -count=1 ./internal/driver -run '^TestUnqualifiedCalls$'`.
+
+## 0050 · Inlining through a local copy
+
+An inline function compiled in a separate module may have copied its
+function parameter into a local before invoking it. Track that local if
+every store copies the same parameter, with no jump into the store.
+Check alternate entries and overwritten slots, then suspend and resume
+inside the inlined call with
+`go test -count=1 ./internal/inline ./internal/driver -run '^Test(ParameterAliasStores|InlineParameterAlias)$'`.

@@ -1,0 +1,175 @@
+diff --git a/internal/driver/modules_regression_test.go b/internal/driver/modules_regression_test.go
+index 4a7773fb564ab784f257850106f11df2d154d9a8..eb0dfb53d5557b446102ac227a66287747a084b3 100644
+--- a/internal/driver/modules_regression_test.go
++++ b/internal/driver/modules_regression_test.go
+@@ -122,3 +122,15 @@ func TestInlineForwardReturn(t *testing.T) {
+ 	}
+ 	checkedProgram(t, Options{ClassPath: []string{lib, dep}}, "testdata/InlineForward.kt", "InlineForwardKt")
+ }
++
++func TestInlineParameterAlias(t *testing.T) {
++	lib := stdlib()
++	if lib == "" {
++		t.Skip("need Kotlin standard library")
++	}
++	dir := t.TempDir()
++	if err := Compile([]string{"testdata/InlineAliasLib.kt"}, Options{OutDir: dir, ClassPath: []string{lib}}); err != nil {
++		t.Fatal(err)
++	}
++	checkedProgram(t, Options{ClassPath: []string{lib, dir}}, "testdata/InlineAlias.kt", "InlineAliasKt")
++}
+diff --git a/internal/driver/testdata/InlineAlias.kt b/internal/driver/testdata/InlineAlias.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..67450937376f3c7c4bf2ba003ea535a73a2cfc81
+--- /dev/null
++++ b/internal/driver/testdata/InlineAlias.kt
+@@ -0,0 +1,20 @@
++import kotlin.coroutines.*
++import links.chain
++
++private var resume: Continuation<String>? = null
++private suspend fun waitForValue(): String = suspendCoroutine { resume = it }
++private suspend fun run(): String = Result.success("a").chain { value ->
++    Result.success(value + waitForValue())
++}.getOrThrow()
++
++fun main() {
++    var actual = ""
++    val block: suspend () -> String = { run() }
++    block.startCoroutine(object : Continuation<String> {
++        override val context = EmptyCoroutineContext
++        override fun resumeWith(result: Result<String>) { actual = result.getOrThrow() }
++    })
++    check(actual.isEmpty())
++    resume!!.resume("b")
++    check(actual == "ab")
++}
+diff --git a/internal/driver/testdata/InlineAliasLib.kt b/internal/driver/testdata/InlineAliasLib.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..b456e742e6098d374d69e764b2e5cace808e8903
+--- /dev/null
++++ b/internal/driver/testdata/InlineAliasLib.kt
+@@ -0,0 +1,4 @@
++package links
++
++inline fun <T, R> Result<T>.chain(next: (T) -> Result<R>): Result<R> =
++    map(next).fold({ it }, { Result.failure(it) })
+diff --git a/internal/inline/inline.go b/internal/inline/inline.go
+index cedcc4b5199e8b1ea1b3d950a3331c0383ac88ab..f422c415e17cbebd8e01ee32dfe13abc2c3ab302 100644
+--- a/internal/inline/inline.go
++++ b/internal/inline/inline.go
+@@ -74,8 +74,8 @@ type Body struct {
+ 	// Regens are the templates whose copies the body's IntoTemplate
+ 	// parameters are passed to, by the index of their new instruction.
+ 	Regens map[int]*Regen
+-	// Aliases are the locals of a template's method that hold one of its
+-	// field parameters, by slot: the parameters' indexes.
++	// Aliases maps local slots to the indexes of the function or
++	// captured field parameters copied to them.
+ 	Aliases map[int]int
+ 	reify   map[int]string
+ 	copy    map[int]string
+@@ -460,16 +460,16 @@ func (b *Body) fieldParam(i int) int {
+ 	return -1
+ }
+ 
+-// aliasStore reports whether instruction i stores the field parameter on
++// aliasStore reports whether instruction i stores the parameter on
+ // top of stack st in the local that Aliases says holds it.
+ func (b *Body) aliasStore(i int, st []val) bool {
+ 	pi, ok := b.Aliases[b.Insns[i].Local]
+ 	return ok && len(st) > 0 && int(st[len(st)-1].param) == pi
+ }
+ 
+-// findAliases sets b.Aliases: the locals that each store of which stores
+-// a field parameter that the getfield right before loads, the same one,
+-// and that are no parameters' slots.
++// findAliases recognizes local slots whose every store copies the same
++// function parameter or captured field. A jump into the store could
++// substitute a different value, so require a straight-line copy.
+ func (b *Body) findAliases() {
+ 	params := 0
+ 	for _, p := range b.Params {
+@@ -477,14 +477,26 @@ func (b *Body) findAliases() {
+ 			params = max(params, p.Slot+cf.KindOf(p.Desc).Size)
+ 		}
+ 	}
++	bySlot := map[int]int{}
++	for i, p := range b.Params {
++		if p.Field == "" && p.Arity >= 0 {
++			bySlot[p.Slot] = i
++		}
++	}
+ 	alias, bad := map[int]int{}, map[int]bool{}
+ 	for i, in := range b.Insns {
+ 		if !isStore(in.Op) && in.Op != cf.IINC {
+ 			continue
+ 		}
+ 		pi := -1
+-		if in.Op == cf.ASTORE && i > 0 {
+-			pi = b.fieldParam(i - 1)
++		if in.Op == cf.ASTORE && i > 0 && b.Frames[in.Off] == nil {
++			if prev := b.Insns[i-1]; prev.Op == cf.ALOAD {
++				if j, ok := bySlot[prev.Local]; ok {
++					pi = j
++				}
++			} else {
++				pi = b.fieldParam(i - 1)
++			}
+ 		}
+ 		if in.Op == cf.LSTORE || in.Op == cf.DSTORE {
+ 			bad[in.Local+1] = true
+@@ -596,8 +608,11 @@ func analyzeWith(m *cf.Method, read func(name, desc string) (*cf.Method, error),
+ 		n, _ := functionArity(f.desc)
+ 		b.Params = append(b.Params, &Param{Slot: -1, Desc: f.desc, Arity: n, Field: f.name})
+ 	}
+-	if len(fields) > 0 {
+-		b.findAliases()
++	for _, p := range b.Params {
++		if p.Arity >= 0 {
++			b.findAliases()
++			break
++		}
+ 	}
+ 	for _, in := range insns {
+ 		targets := in.Targets
+@@ -1083,7 +1098,7 @@ func (b *Body) flow(escaped map[int]string) error {
+ 			}
+ 			st = append(st, v)
+ 		case op == cf.ASTORE && b.aliasStore(i, st):
+-			// A field parameter's local (see Aliases).
++			// A parameter's local copy (see Aliases).
+ 			pi := int(st[len(st)-1].param)
+ 			b.Params[pi].Loads = append(b.Params[pi].Loads, i)
+ 			st = st[:len(st)-1]
+diff --git a/internal/inline/inline_test.go b/internal/inline/inline_test.go
+index b788b082fee5c5e047ccc4668afcd085a1783610..75480b6338acd5be5d00c704314fb048e727d681 100644
+--- a/internal/inline/inline_test.go
++++ b/internal/inline/inline_test.go
+@@ -296,3 +296,26 @@ func TestAnalyzeInvalidName(t *testing.T) {
+ 		}
+ 	}
+ }
++
++func TestParameterAliasStores(t *testing.T) {
++	makeBody := func(extra ...cf.Insn) *Body {
++		return &Body{
++			Method: &cf.Method{Frames: map[int]*cf.Frame{}},
++			Params: []*Param{{Slot: 0, Desc: "Lkotlin/jvm/functions/Function0;", Arity: 0}},
++			Insns:  append([]cf.Insn{{Op: cf.ALOAD, Local: 0}, {Op: cf.ASTORE, Local: 1, Off: 2}}, extra...),
++		}
++	}
++	direct := makeBody()
++	direct.findAliases()
++	if pi, ok := direct.Aliases[1]; !ok || pi != 0 {
++		t.Fatal("lost copy")
++	}
++	branch := makeBody()
++	branch.Frames[2] = &cf.Frame{}
++	for _, b := range []*Body{branch, makeBody(cf.Insn{Op: cf.ACONST_NULL}, cf.Insn{Op: cf.ASTORE, Local: 1})} {
++		b.findAliases()
++		if len(b.Aliases) != 0 {
++			t.Fatal("unsafe copy")
++		}
++	}
++}

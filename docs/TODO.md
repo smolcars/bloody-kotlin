@@ -245,6 +245,20 @@ open item. All paths below the work folder are relative to
   JVM data module produced 770 classes. Its Android data module still
   needs aliased raw values. The certificate UI selected the wrong
   overload and Element X has errors in four modules.
+- [x] Resolve aliased raw values. On 0048 both Tasks data modules
+  compiled in isolation. The Blood release passed the disabled and
+  enabled Redacted probes. Gallery built with Blood, ran zero tests
+  and opened its folder view and permissions dialog. Check
+  `logs/release04`, `logs/redacted-0048-blood` and
+  `results/gallery-blood-2kev6hvv`.
+- [x] Fix unqualified calls. All six JVM programs passed on Kotlin
+  2.5.0 and Go. On 0049 Now in Android built with Go. All 49 compile
+  tasks matched, 170 tests passed and the three existing failures
+  produced identical images. See `results/nia-go-_xtbxwkc/renders`.
+- [x] Preserve inline function parameters in local copies. All four
+  previously failing Element X modules compiled in isolation. The
+  suspension and control-flow tests passed in `logs/alias-arg-green`
+  and `logs/alias-inline`. Check subsequent modules separately.
 - [ ] Recheck compiler parity and the plugin probes on the final tree.
 
 - [ ] Verify all eight Blood builds, unit tests and emulator launches. Check

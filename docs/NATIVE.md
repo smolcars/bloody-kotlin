@@ -75,7 +75,8 @@ git grep -nE 'rt\.(gc_|defer_|frame\(|handle\()' -- compiler/cmd/kc
   cover unknown and unsupported flags, overrides, duplicates, stable output
   and malformed directive names. All 37 native tests and workspace check
   passed. Keep the argument frame and the conformance runner's global
-  settings in traced storage until the respective 4c owners migrate.
+  settings in traced storage while the flag parser and test registry
+  hold references to them.
 - [x] Replace string operations at explicit file, token and JVM boundaries.
   Separate raw bytes from validated text. Preserve offsets through Unicode,
   zero bytes, malformed input and compiler diagnostic spans.
@@ -104,7 +105,8 @@ git grep -nE 'rt\.(gc_|defer_|frame\(|handle\()' -- compiler/cmd/kc
   and Linux release verifiers. See [4b verification](#4b-verification)
   and [review](#4b-review).
   shortcut: Shared tables still use the traced heap for handle keys and
-  values, move storage when the 4c checker and type owners can root them.
+  values, move storage when the collector can trace keys and values
+  in a native collection or when they no longer contain handles.
 
 ## 4c · One compiler subsystem at a time
 
@@ -212,6 +214,9 @@ shared checks.
 - [ ] Replace the remaining library calls under `compiler/go` by family,
   including files, archives, JSON, errors, concurrency and test services.
   Check failure paths, cleanup and thread shutdown for each.
+- [ ] Follow the remaining traced values across the flag parser, test
+  registry, checker caches, canonical types and saved callbacks. Prove
+  lookup identity, collection and recovery before releasing their roots.
 - [ ] Retire `anon`, `typeid`, `lit` and `gen` tables only after proving
   there are no remaining users of their tags, offsets or indirect calls.
 - [ ] With scheduler changes, check the Linux pthread stack guard and
@@ -545,6 +550,126 @@ The long-list case came from testing a limit raised in round two.
 | G-1 | The scalar probe and native test confirmed replacement with U+FFFD for both -1 and 0x110000. |
 | G-2 | Count UTF-16 units without allocating a vector in all three length-only callers. |
 | G-3 | Document the infallible hashing and equality requirement. Add recovery before using a key that can panic. |
+
+## 4c verification
+
+The release builds at `722e723` used Blood 0.0.22 and Clang without
+Go on the path. On Apple Silicon the CLI (`39823ad15012`) built in
+119 seconds and the verifier (`e7936e4f39a8`) in 123 seconds. The
+identifiers are SHA-256 prefixes of the executables. Sampled peak
+process-tree RSS was 7,713 and 7,689 MiB respectively.
+
+All 47 native tests ran without cached verdicts. The workspace check
+and 44 Python tests passed. Lint exited with the same 766 warnings as
+4b after normalizing line and column numbers. These were 762 unused
+locals and four sleeps in tests. On Linux x86-64 two CPUs ran the same
+47 tests, workspace check and Python tests in 111 seconds. The Linux release
+verifier passed 14 cases across integers, JVM strings, the concurrent
+map, language features and types, then passed the concurrent cache
+test 20 more times. The full comparison ran on macOS. Windows was
+not exercised.
+
+### Compiler comparisons
+
+Across the 23 compiler packages we matched all 5,730 passes and 489
+existing skips. The 22 interoperability and four sharding cases passed.
+All eight Kotlin box and diagnostics reports matched byte for byte.
+
+The CLI matched the 4b release in 34 comparisons of exit status,
+both output streams and emitted file bytes. Cases included byte
+positions, malformed input, Unicode, overloads, version ordering,
+feature flags, command-line parsing and startup. The verifier still
+registers its test flags. Its release entry passed the 29 conformance
+cases and the ten integer, string, feature flag and concurrent map cases.
+
+### Size and remaining dependencies
+
+All tracked Blood source, including tests, fell from 845,363 lines to
+743,486, down 101,877 lines (12.1%). The 20 compiler directories in
+the 4c checklist fell from 543,363 lines to 474,133. The biggest
+individual reductions were in the checker (41,410 lines) and in
+`compiler/go` (32,877 lines). The latter still has 119,290 lines.
+
+The collector still owns shared objects, including canonical symbols,
+tree nodes, saved callbacks and mutable lookup tables. A typed view
+borrows this storage. Ordinary Blood scope exit releases scratch
+frames and runs deferred callbacks. Recovery still uses the runtime
+unwinder. Removing these dependencies requires migrating both sides of
+each remaining library, dispatcher and storage boundary in 4d.
+
+### Server checks on 4c
+
+The [alternating comparison](#server-checks) ran 24 requests per process.
+These medians exclude three warm-ups. All outputs ran on the JVM.
+
+| Release | Wall (ms) | CPU (ms) | Peak RSS (MiB) | Growth after warm-up (MiB) |
+| --- | ---: | ---: | ---: | ---: |
+| 4b | 303.4 | 669.1 | 731.1 | 3.1 |
+| 4c | 300.5 | 651.6 | 725.0 | 3.7 |
+
+The earlier comparison before the seven guard changes measured 317.9 ms
+for 4b and 332.9 ms for 4c. The runs under load disagree on which
+compiler was faster. The 301-file run peaked at 3,263 MiB. The server
+recovered after 24 syntax errors. It started and finished that sequence
+with six threads, briefly reaching seven. Buffered requests, library
+changes, diagnostics, invalid JSON and EOF passed.
+
+### Android checks on 4c
+
+All nine [pinned debug builds](INDEPENDENCE.md#android-results) used
+one release CLI. The audit matched 486 fresh Kotlin tasks, 12,054 file
+inputs, 207 unit-test tasks and 17 APK outputs including splits. The usual
+generators stayed enabled. Separate controls caught a successful Gradle
+run with two compiler fallbacks, missing generation and unsupported
+plugin settings.
+
+We compared every test and assertion with both the JetBrains Kotlin
+2.5.0 reference and 4b. The same 15,144 cases passed, 19 were skipped
+and five failed. Both [Tasks](BASELINES.md#tasks) timestamp failures
+matched. All three [Now in Android](BASELINES.md#now-in-android)
+failure images were identical to the reference. Gallery has zero
+unit tests.
+
+Seven apps produced APKs identical to 4b. Mihon embeds the build time.
+For Blixt every class file (1,714), Kotlin module file (19) and DEX
+file (28) matched 4b. Only `resources.arsc` differed among 1,297 APK
+entries.
+
+These are individual Gradle runs including tests. The peak is the
+sampled resident memory of the launched process tree. Separate daemons
+can fall outside that tree. In particular, Element X measured 9,146 MiB
+here and 5,214 MiB in 4b. The sample does not isolate compiler memory.
+
+| App | Kotlin tasks | Wall (s) | Peak (MiB) |
+| --- | ---: | ---: | ---: |
+| Mihon | 20 | 46.72 | 4,605 |
+| Wikipedia | 4 | 96.96 | 5,371 |
+| LibreTube | 2 | 26.01 | 3,593 |
+| noah | 2 | 60.85 | 5,716 |
+| Fossify Gallery | 1 | 22.13 | 3,727 |
+| Blixt Wallet | 19 | 159.75 | 7,325 |
+| Now in Android | 49 | 97.08 | 5,591 |
+| Tasks | 18 | 161.01 | 5,949 |
+| Element X | 371 | 563.14 | 9,146 |
+
+All nine apps reached their first screen on Android 16 with an empty
+startup crash log. Wikipedia used its main activity. The device helper
+reported a session conflict when reinstalling Blixt. We reinstalled
+only the regtest APK with ADB, then opened it through the helper to
+the peer prompt. We stopped before creating a wallet. The checks cover
+startup only. Neither held-out trial was repeated.
+
+## 4c review
+
+Claude Opus 5.6 and Gemini 4 Neon both approved `722e723` in the
+first round at high reasoning effort. Both reviews were static. They
+covered layout and capture consistency, frame slots, aliasing, recovery,
+syntax dispatch, job lifetime, removed specializations and startup.
+The release checks above ran on that same source revision.
+
+Claude's A-1 requested updating the resume point once verification
+finished. The phase-closing commit updates the [checklist](TODO.md).
+Neither review identified a blocker or a correctness change.
 
 ## CI budget
 

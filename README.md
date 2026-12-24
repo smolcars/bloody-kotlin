@@ -14,8 +14,9 @@ and testing it requires no Go installation or separate kc checkout.
 >
 > - **Expect new projects to fail.** It builds the nine apps we fixed it
 >   against. The two apps we held back as a surprise test both failed.
-> - **Tested on one platform.** All checks ran on an Apple Silicon Mac.
->   Linux and Windows are untested.
+> - **Limited platform coverage.** The full suite ran on Apple Silicon.
+>   Linux x86-64 passed [a subset of checks](docs/NATIVE.md#4c-verification).
+>   Windows remains untested.
 > - **Kotlin 2.5.0 for the JVM and Android only.** No Kotlin/Native, JS or Wasm.
 > - **Server mode is experimental.** Use a fresh process per compile for Android.
 >   See [the server checks and limits](docs/NATIVE.md#server-checks).

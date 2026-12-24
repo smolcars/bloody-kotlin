@@ -600,10 +600,16 @@ Use the [migration checklist](NATIVE.md) for individual tasks and evidence.
   matched the baseline. Removed the Linux staging folder, disposable app
   outputs, dependencies and comparison builds. The work folder measured
   53 GiB including tools, caches and private evidence.
-- [ ] 4c · Migrate each compiler subsystem and its tests. Resume at the first
-  open [subsystem](NATIVE.md#4c--one-compiler-subsystem-at-a-time).
-  Keep shared cache storage traced until the checker and type owners move.
-- [ ] 4d · Retire unused compatibility code and verify the full migration.
+- [x] 4c · Migrate compiler operations and tests across all 20
+  [subsystem directories](NATIVE.md#4c--one-compiler-subsystem-at-a-time).
+  [All comparisons, nine builds and launches](NATIVE.md#4c-verification)
+  matched the baseline. Removed Linux staging, temporary compiler copies,
+  app build outputs and installation packages. The work folder measured
+  54 GiB including tools, caches and private evidence.
+- [ ] 4d · Retire [the compatibility layer](NATIVE.md#4d--retire-the-compatibility-layer).
+  Start with the remaining library callers. Keep traced tables until
+  their keys and values can survive collection without the old storage.
+  Repeat the full verification before closing Phase 4.
 
 ## Phase 5 · Kotlin compatibility
 

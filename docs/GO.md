@@ -16,14 +16,14 @@ were no missing tasks, fallback compilations or reused class outputs.
 
 | App | Variant | Kotlin tasks | File inputs | Test suites | Passed | APKs | Wall time | Peak MiB |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| noah | regtestDebug | 2 | 661 | 1 | 4,504 | 1 | 63.78 s | 5,814 |
-| Mihon | debug | 20 | 1,323 | 17 | 151 | 5 | 44.74 s | 4,434 |
-| Wikipedia | devDebug | 4 | 1,100 | 2 | 514 | 1 | 99.95 s | 5,035 |
-| LibreTube | debug | 2 | 504 | 1 | 9 | 1 | 29.09 s | 3,501 |
+| noah | regtestDebug | 2 | 661 | 1 | 4,504 | 1 | 62.80 s | 5,731 |
+| Mihon | debug | 20 | 1,323 | 17 | 151 | 5 | 45.41 s | 4,597 |
+| Wikipedia | devDebug | 4 | 1,100 | 2 | 514 | 1 | 97.70 s | 4,538 |
+| LibreTube | debug | 2 | 504 | 1 | 9 | 1 | 26.80 s | 3,502 |
 
-The patched kc Git tree was `d92fbb7d2ce923835b94d6fb73a75547dfc9b0dc`.
+The patched kc Git tree was `b4de0841fb2ba0cc41d857ec79869f3c3185a9ec`.
 The local binary's SHA-256 was
-`bf56b83ac20274f6b1664b603f75c97e5971bf1b8f70a9cbe649bcb69fc2de02`.
+`273026a1d529033c65922a5063ea96d4dca70037a24f14ebfcf4bdf66aa06c32`.
 This identifies the executable used in these runs. Local builds on other
 machines can have different hashes.
 
@@ -89,13 +89,13 @@ go test -count=1 -json -timeout 30m ./... > "$reports/go.jsonl"
 
 ## Compiler checks
 
-The Go suite passed 5,648 tests and subtests with zero failures. Each
+The Go suite passed 5,650 tests and subtests with zero failures. Each
 previous test still had an outcome. The 489 existing skips comprised
 450 cases requiring the standard library, 31 differential parser inputs
 and eight optional dumps or experiments. All 450 standard-library
 counterparts passed. The Compose signature test that failed on the
-original revision now passes. The full run took 105.81 seconds and
-peaked at 1,976 MiB in sampled process-tree RSS.
+original revision now passes. The full run took 105.63 seconds and
+peaked at 1,982 MiB in sampled process-tree RSS.
 
 The Kotlin 2.5.0 box suite passed 7,329 cases and skipped 411. The
 diagnostics suite accepted 5,181 valid inputs and rejected 5,719 invalid

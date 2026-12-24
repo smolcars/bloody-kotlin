@@ -95,7 +95,7 @@ open item. All paths below the work folder are relative to
   and restore the JSON keys that its analytics filters expect. All 514
   Wikipedia tests passed. The [local patch list](../patches/README.md)
   records the focused tests and potential upstream contributions.
-- [x] Verify the [four app builds and compiler checks](GO.md) on one
+- [x] Verify the first four successful app builds and compiler checks on one
   executable. All 5,178 app tests passed, 5,648 Go tests and subtests
   passed, and no JetBrains report changed. For private evidence, use
   `logs/<app>-gate1-0029` to find each run, `results/kc-0029` for the
@@ -113,6 +113,11 @@ open item. All paths below the work folder are relative to
   infer delegate factory results and retain parent scopes in debug
   tables. The focused driver checks passed, including the comparison
   with kotlinc for three nested inline calls through a library.
+- [x] Repeat the [app and compiler checks](GO.md) on the full patch
+  series after review fixes. All 5,178 app tests and 5,650 compiler
+  tests and subtests passed. Reference reports and existing skips were
+  unchanged. Use `logs/<app>-gate1-0039`, `results/kc-0039` and
+  `logs/go-check-0039.jsonl` as the comparison point for Blood.
 - [ ] Review Gate 1, report and clean up before porting.
 
 ## 2a · Package translation

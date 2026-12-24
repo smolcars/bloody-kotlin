@@ -9,7 +9,7 @@ open item. All paths below the work folder are relative to
 - [x] Record project rules, pins, gates and concurrency limits.
 - [x] Check out all ten [app commits](apps.tsv) independently and verify
   their remotes, revisions and Gradle roots. Use a project-owned SDK copy.
-- [ ] Record licenses and third-party notices.
+- [x] Record licenses and third-party notices.
 - [ ] Check the unmodified kc test suite and document skips.
 - [ ] Build the reference runner. Prove compiler coverage and test comparison
   with both successful and deliberately failed runs.

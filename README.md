@@ -5,10 +5,10 @@ A Kotlin/JVM compiler for Kotlin 2.5.0, written in
 [kc](https://github.com/barteo/kotlin-compiler-go). The native executable
 compiles Kotlin to JVM class files. Go is required to regenerate the compiler.
 
-The [Go build](docs/GO.md) passed all 5,178 unit tests across noah, Mihon,
-Wikipedia and LibreTube. The first complete [Blood build](docs/TRANSLATION.md#kotlin-conformance)
-matched Go on the compiler tests and all eight Kotlin conformance reports.
-See the [work log](docs/TODO.md#2c--gate-2) for the eight Android app checks.
+The [Go compiler](docs/GO.md) passed Gate 1. The [Blood compiler](docs/GATE2.md)
+matched Go on 6,213 compiler test outcomes and eight Kotlin conformance
+reports. It built all eight Android apps with no unit-test regressions.
+Seven opened on Android 16. Gate 2 still needs Wikipedia's launch check.
 
 ## Build the compiler
 

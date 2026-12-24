@@ -364,9 +364,19 @@ open item. All paths below the work folder are relative to
   passed with masking disabled and rejected enabled masking. See
   `logs/release06`, `results/kotlin-7ltm0rmg` and
   `logs/redacted-0075a-*`. Use the same executable for every app.
-- [ ] Verify all eight Blood builds, unit tests and emulator launches. Check
-  any remaining Now in Android screenshot failures against the actual
-  [reference renders](BASELINES.md#now-in-android).
-- [ ] Record comparable timings and peak memory. Try each held-out app once.
+- [x] Build all eight apps with the same 0075 Blood executable. The
+  [report](GATE2.md) covers 467 verified invocations, 15,136 passes,
+  19 skips and five identical baseline failures. Compared all three
+  Now in Android image hashes. See `logs/*-gate2-0075a` for the private
+  report directories. Each includes `report.json`. All seven confirmed
+  launches have screenshots, APK digests, snapshots and crash logs.
+- [x] Check fallback rejection in `logs/no-fallback-0075a` and the tool
+  and interop suites in `logs/tools-final-0075a`. Record the warm
+  benchmark in `results/bench02/runs.json` and [Gate 2](GATE2.md).
+- [ ] Verify Wikipedia's first screen and startup log on the designated
+  emulator. The APK in `results/wikipedia-blood-et1wk1kh` has the same
+  digest as the installed build. The device helper could not launch it
+  twice. Obtain approval for another route before proceeding.
+- [ ] Try each held-out app once with the final compiler. Report separately.
 - [ ] Review Gate 2 and clean up. Report evidence, exceptions and the proposed
   transition to maintaining Blood. Stop before optimization.

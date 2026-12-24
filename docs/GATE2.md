@@ -1,13 +1,13 @@
 # Gate 2 verification
 
 **Gate 2 is open.** The [compiler checks](#compiler-checks) and
-[measurements](#warm-compiler-measurements) cover patch 0079. Blixt
-Wallet joined after the original eight apps. Five apps have passed
-the new build, test and launch checks so far. Home Assistant and
-StreetComplete remain held out. Their [reference results](BASELINES.md#held-out-reference-builds)
+[measurements](#warm-compiler-measurements) cover patch 0082 on Blood
+0.0.22. The app results below cover earlier builds. All nine are due
+for a repeat on this toolchain. Home Assistant and StreetComplete
+remain held out. Their [reference results](BASELINES.md#held-out-reference-builds)
 use only JetBrains Kotlin. This phase used zero CI runner minutes.
 
-## Blixt Wallet
+## Blixt Wallet at patch 0079
 
 The regtest debug APK built in 64.31 seconds and peaked at 6,400 MiB.
 Blood compiled 789 inputs in 19 invocations, including 772 files from
@@ -78,36 +78,36 @@ its welcome screen under both Go and Blood.
 
 ## Compiler checks
 
-[Changes 0041 through 0079](../patches/README.md) fix Kotlin resolution,
+[Changes 0041 through 0082](../patches/README.md) fix Kotlin resolution,
 coroutines, JVM code generation and plugin behavior on top of the
 [first complete translation](TRANSLATION.md). Build the [pinned inputs](PLAN.md)
 using the [Go](GO.md#reproduction) and [Blood](TRANSLATION.md) instructions.
-The patched kc Git tree is `20c694b5d64bd0dabfdc942d13cf092a602d5bf8`.
+The patched kc Git tree is `d8ce13ccf7e8e145bbb81567aaca642cdddbcabb`.
 
-All 23 packages matched Go by test and subtest. Both runs recorded 5,727
+All 23 packages matched Go by test and subtest. Both runs recorded 5,730
 passes and 489 existing skips. The 6,141 outcomes from patch 0040 stayed
-unchanged and the 75 added cases passed. See the [skip inventory](BASELINES.md#unmodified-kc).
+unchanged and the 78 added cases passed. See the [skip inventory](BASELINES.md#unmodified-kc).
 The eight Metro tests ran. All 18 runtime tests and Blood check passed.
 Lint reported 693 unused generated locals and four sleeps in tests.
 
-The standalone build took 88.45 s and peaked at 6,342 MiB. It generated
+The standalone build took 101.75 s and peaked at 6,203 MiB. It generated
 identical sources twice, including the stack allocation list. The test
 executable includes kc's tests and is a separate translation. These
 SHA-256 digests identify the local artifacts.
 
 | Artifact | SHA-256 |
 | --- | --- |
-| Go compiler | `7562854bf50dc722b594558246ac590609f8eaa060926ed8310075f5cbc560d3` |
-| Blood compiler | `52874b186126ae4dad11fb9e6de446763e7df0822e9f4769f926995018e8a32a` |
-| Compiler generation | `9e6f0cc532268c1f75d36fc62f1082d5c2ccf69b208b18a0ca652a3faf1f090d` |
-| Go package results | `e695537f1a36793a41698f1f17ab44460d4b22872a329c5ab3beedfb337034c5` |
-| Blood package test executable | `a3791b4d3ee03ff968d12bb20dfc791cc48142de7e02a252676da7bf3c1988b1` |
-| Package test generation | `e173f84cadf7e3f6c5dd6a8f8626afed45fd2d437511cad0d521ca54cbd41467` |
+| Go compiler | `9dfc914ef22c73d584fcada3e6c90a28098d61a485ab8403e49222d60e6cba59` |
+| Blood compiler | `e5f9cb5c74c9ebe5aacd0a5139665c2a1655ee29df5c5ce66a13ac587c1420e6` |
+| Compiler generation | `fccf2c90ee2175f805330f6b4d27933b17082a6927adb205108744dcdf6e8be2` |
+| Go package results | `e01410a6edf67648d92fcf2e04395d5c39ea0407fc306e4941ac688fd577c20a` |
+| Blood package test executable | `c6f552ed17a5a880399dca43ee706298cb16618754c48e7eb6ad5fcfcc972fad` |
+| Package test generation | `1abf180bfa1d1275e045a2013c2d2cf49f62a12cc19e543fd3eb8f9b36481ca0` |
 
 In the [Kotlin 2.5.0 harness](TRANSLATION.md#kotlin-conformance), Go first
 reproduced the Gate 1 reports. The standalone Blood executable then matched
 all eight fresh reports byte for byte, including individual diagnostics.
-The comparison took 225.35 s and peaked at 1,812 MiB.
+The comparison took 265.78 s and peaked at 1,797 MiB.
 
 - Box had 7,329 passes and 411 existing skips.
 - Diagnostics accepted 5,181 valid cases and rejected 5,719 invalid ones,
@@ -124,7 +124,7 @@ when given active processor options or no separately generated input.
 The audit also rejected a deliberately successful Gradle build that used
 kotlinc for both tasks. Reproduce it with
 `python3 tools/apps/check_reference.py --candidate blood`. The runner's
-27 unit tests, the 11 translation and comparison tests, the translator's
+28 unit tests, the 11 translation and comparison tests, the translator's
 Go tests, four sharding cases and 22 Go/Blood interop cases passed.
 
 ## Warm compiler measurements
@@ -150,12 +150,12 @@ include other build work and use fresh compiler processes.
 
 | Compiler | Wall time | Process CPU | Peak RSS |
 | --- | ---: | ---: | ---: |
-| Blood | 101.6 ms | 329.5 ms | 726.9 MiB |
-| Go | 84.1 ms | 258.0 ms | 158.1 MiB |
-| JetBrains 2.5.0 | 1,554.6 ms | 4,972.1 ms | 1,248.8 MiB |
+| Blood | 114.2 ms | 359.2 ms | 724.4 MiB |
+| Go | 100.2 ms | 302.8 ms | 162.3 MiB |
+| JetBrains 2.5.0 | 1,774.6 ms | 5,207.1 ms | 962.0 MiB |
 
 All 27 verified programs printed `checksum: 83958`. Blood's measured
-peak grew from 279.6 MiB on the first request to 927.0 MiB on the ninth.
+peak grew from 278.0 MiB on the first request to 924.5 MiB on the ninth.
 Use a fresh compiler process per invocation. The [runtime](TRANSLATION.md#explicit-collection)
 does not automatically reclaim unused allocations between requests.
 The short benchmark does not establish sustained server performance

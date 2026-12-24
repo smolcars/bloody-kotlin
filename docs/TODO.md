@@ -492,8 +492,18 @@ open item. All paths below the work folder are relative to
   See `logs/release09`. The binary reported Kotlin 2.5.0, passed
   the README example with JVM verification and matched the review
   examples, including both sets of caller offsets.
-- [ ] Verify the Kotlin reports, plugin and fallback checks. Repeat
-  the warm measurements.
+- [x] Verify the standalone release against all eight fresh Kotlin
+  reports with `results/kotlin-va7m48ac`. Both compilers matched
+  Gate 1 byte for byte. All plugin probes and the deliberate double
+  fallback check passed. See `logs/ksp-0082-*`, `logs/redacted-0082-*`,
+  `logs/no-fallback-0082` and `logs/tools-final-0082`.
+- [x] Verify 27 JVM outputs under full verification. Record six
+  measured requests per compiler after three warm-ups. See
+  `results/bench04/runs.json` and `logs/bench04`.
+- [x] Resolve the remaining source-location and linked-build findings
+  with both reviewers in round three. Both also approved the requested
+  toolchain upgrade at `aaea741` in round four. The review record is in
+  `results/phase2c-review.md`.
 - [x] Remove ignored Gradle output from Blixt's linked libraries.
   The earlier cleanup left the library builds intact. See the failing
   `logs/before-clean-linked` and 28 passing tests in `logs/clean-linked2`.

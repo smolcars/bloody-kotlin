@@ -36,7 +36,9 @@ open item. All paths below the work folder are relative to
   run directory under `results/`. The eight builds all failed. The 42
   completed compilations and 48 test passes match the reference inputs
   and results for the tasks that ran.
-- [ ] Review the phase, report and clean up.
+- [x] Both reviewers approved the survey in round one. Removed generated
+  builds and the reduced Wikipedia request. The work folder used 42 GiB
+  after cleanup. CI used zero runner minutes.
 
 ## 1b · Gate 1
 

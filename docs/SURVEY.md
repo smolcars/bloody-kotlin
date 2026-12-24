@@ -19,12 +19,16 @@ done
 The executable had SHA-256
 `86c9ab2a89562ffb5f56faed269d63e1356922cef253eae2529e93a3e7d4823b`.
 Gradle used strict mode with version checks relaxed only for the app's
-Kotlin plugin version. We supplied no argument or plugin exclusions. Each
-completed Kotlin compilation had a fresh destination, this binary hash
-and the reference source list. No fallback was observed. Successful test
-identities and outcomes also matched the corresponding reference entries.
+Kotlin plugin version. We supplied no argument or plugin exclusions.
+The runner stops on build failure. We separately checked the saved
+Gradle events and `compiled-*.json` records. Each completed Kotlin
+compilation had a fresh destination, this binary hash and the reference
+source list. No fallback was observed. All 48 tests that ran passed,
+with no failures or skips. Their identities and outcomes matched the
+corresponding reference entries.
 
-The first seven runs used the runner before the Element X coverage fix.
+The first seven runs used the runner at `b5d6797`, before the Element X
+coverage fix in `9ca6563`.
 Separate Gradle dry runs showed identical Kotlin and test task graphs for
 those seven apps. The Element X result below is from the expanded graph.
 
@@ -84,6 +88,19 @@ import kotlinx.serialization.*
 @Serializable class Generic<T> { var ids: Collection<T>? = null }
 ```
 
+For the standalone check, save the example as `Cases.kt` in an empty
+directory on the work drive. Set `SERIALIZATION_CORE` to the
+`kotlinx-serialization-core-jvm` 1.13.0 JAR. Use a fresh output directory
+for each compiler.
+
+```sh
+cp="$KOTLIN_HOME/lib/kotlin-stdlib.jar:$SERIALIZATION_CORE"
+"$KOTLIN_HOME/bin/kotlinc" -cp "$cp" -d reference Cases.kt \
+    -Xplugin="$KOTLIN_HOME/lib/kotlinx-serialization-compiler-plugin.jar"
+"$BLOODY_KOTLIN_WORK/bin/kc" -serialization -cp "$cp" -d candidate Cases.kt
+```
+
 Start Gate 1 with the known Compose getter failure, then unblock the
-Gradle hook and rerun each app. Preserve the requested compiler behavior.
+Gradle hook and rerun noah, Mihon, Wikipedia and LibreTube.
+Preserve the requested compiler behavior.
 Reduce subsequent errors to focused tests before patching kc.

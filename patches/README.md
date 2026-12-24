@@ -241,6 +241,11 @@ The JVM tests check the encoded JSON and decode it again. The enum
 library is compiled separately with kotlinc. Run
 `go test -count=1 ./internal/driver -run '^TestSerialization$'`.
 
+shortcut: The serializer rejects some valid constant expressions, including
+a reference initialized with a string template and concatenation written
+directly in SerialName. Extend constant evaluation when a target needs
+these forms. Check the exact wire names against kotlinc.
+
 ## 0031 · String switches
 
 Hash the UTF-16 units in a string case exactly as the JVM does. Otherwise
@@ -290,3 +295,8 @@ the corresponding marker in the caller. Compare local names against
 kotlinc for a trailing call and three nested calls across a library
 boundary with and without numbered library scopes. Run
 `go test -count=1 ./internal/driver -run '^(TestNumberedInlineScopes|TestNumberedInlineLibrary|TestSMAP)$'`.
+
+shortcut: When the caller is also inlined, a local whose range ends
+with a nested call can still get the nested scope number. This affects
+debugger names only. Track parameter identity explicitly when extending
+debugger support and compare the numbered local table against kotlinc.

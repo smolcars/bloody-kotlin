@@ -118,7 +118,13 @@ open item. All paths below the work folder are relative to
   tests and subtests passed. Reference reports and existing skips were
   unchanged. Use `logs/<app>-gate1-0039`, `results/kc-0039` and
   `logs/go-check-0039.jsonl` as the comparison point for Blood.
-- [ ] Review Gate 1, report and clean up before porting.
+- [x] Gate 1 passed. Both reviewers approved the code in round two.
+  The [patch notes](../patches/README.md) record two remaining limits
+  for constant expressions in SerialName and nested debugger scopes.
+  Removed generated app outputs, old test binaries and obsolete compiler
+  trees. The work folder measured 56 GiB including the SDK and caches.
+  Local checks only, zero CI runner minutes. Start phase 2a from the
+  patched tree in [the Go report](GO.md).
 
 ## 2a · Package translation
 

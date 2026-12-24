@@ -1,7 +1,7 @@
 # Reproducing an app run
 
 The [matrix](apps.tsv) pins one debug variant per checkout. Run this harness
-locally. It needs Python 3, Git, Bash, the app's normal build dependencies
+locally. It needs Python 3, Git, Git LFS, Bash, the app's normal build dependencies
 and JDKs. The Android builds and tests can execute arbitrary code. Use an
 isolated environment without credentials. Raw reports, logs and APKs stay
 in the private work folder.
@@ -14,7 +14,9 @@ in the private work folder.
    from the repository root to fetch or check the source pins.
 2. Place a separate Android SDK in `tools/sdk` under the work folder. Provide
    JDK 21 through `JAVA_HOME` and `JAVA21_HOME`. List additional toolchain
-   paths in the private `cache/gradle/gradle.properties` if needed. Use the
+   paths in the private `cache/gradle/gradle.properties` if needed. StreetComplete
+   requires JDK 25 as `JAVA_HOME` to load its build logic. Home Assistant needs
+   NDK 29.0.14206865 and CMake 4.1.2 in the private SDK. Use the
    SDK and build tools requested by each pinned app. SDK downloads by the
    Android plugin are disabled.
 3. The runner uses `cache/gradle` as its Gradle home. Run
@@ -118,6 +120,11 @@ The runner changes only the two generator selections in the pinned
 with the module's `generateDebugProto` task.
 
 ### Element X
+
+The checkout script fetches seven media fixtures with Git LFS. Keep
+`git-lfs` on `PATH` for subsequent builds. The runner verifies every size
+and SHA-256 against the corresponding pointer stored in the pinned commit.
+Leaving the pointer files in place caused eight media test failures.
 
 The pinned project separates Paparazzi screenshot tests from ordinary unit
 tests. Its [unit-test configuration](https://github.com/element-hq/element-x-android/blob/b77ba320351bfc0bfd0f1c79e5d23ac6d8afea40/plugins/src/main/kotlin/extension/CommonConventions.kt#L204-L210)

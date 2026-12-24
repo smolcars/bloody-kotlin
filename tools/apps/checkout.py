@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 
+from compat import MEDIA, verify_media
 from run import APPS, git, workspace
 
 KC = "a7c399348f5bd04eb8757572908e6fdac9b75885"
@@ -26,7 +27,8 @@ def checkout(folder, repo, revision):
         return
     subprocess.run(["git", "fetch", "-q", "--depth=1", "--no-tags", "origin", revision],
                    cwd=folder, check=True)
-    subprocess.run(["git", "checkout", "-q", "--detach", revision], cwd=folder, check=True)
+    subprocess.run(["git", "checkout", "-q", "--detach", revision], cwd=folder,
+                   env=dict(os.environ, GIT_LFS_SKIP_SMUDGE="1"), check=True)
     if git(folder, "rev-parse", "HEAD") != revision:
         raise ValueError(f"Failed to check out {repo} at its pin")
 
@@ -38,7 +40,15 @@ def main():
     os.environ["TMPDIR"] = str(work / "tmp")
     checkout(work / "src/kc", "barteo/kotlin-compiler-go", KC)
     for name, (repo, revision, project, variant) in APPS.items():
-        checkout(work / "apps" / name, repo, revision)
+        root = work / "apps" / name
+        checkout(root, repo, revision)
+        if name == "element":
+            # Only fetch assets required by the unit tests. Keep filters local.
+            subprocess.run(["git", "lfs", "install", "--local", "--skip-repo", "--skip-smudge"],
+                           cwd=root, check=True)
+            subprocess.run(["git", "lfs", "pull", "--include", MEDIA + "/*", "--exclude=", "origin"],
+                           cwd=root, check=True)
+            verify_media(root)
         if not (work / "apps" / name / project / "gradlew").is_file():
             raise ValueError(f"Missing Gradle wrapper for {name}")
         print(f"{name} {revision[:12]} {variant}")

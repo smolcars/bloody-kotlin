@@ -1,8 +1,26 @@
 """Compatibility changes applied equally to every compiler's app copy."""
 from pathlib import Path
+import hashlib
 import platform
 import subprocess
 import sys
+
+MEDIA = "libraries/mediaupload/impl/src/test/assets"
+
+
+def verify_media(checkout):
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=checkout, text=True)
+
+    paths = git("ls-tree", "-r", "--name-only", "HEAD", "--", MEDIA).splitlines()
+    if len(paths) != 7:
+        raise ValueError("Unexpected Element X media fixtures")
+    for path in paths:
+        pointer = git("show", f"HEAD:{path}").splitlines()
+        data = (checkout / path).read_bytes()
+        if (f"size {len(data)}" not in pointer or
+                f"oid sha256:{hashlib.sha256(data).hexdigest()}" not in pointer):
+            raise ValueError(f"Missing or incorrect Git LFS fixture {path}. Rerun checkout.py")
 
 
 def prepare(app, checkout):
@@ -26,6 +44,8 @@ def prepare(app, checkout):
                  b'path = rootProject.file("../../tools/protoc-gen-grpc-java").absolutePath'),
         }
     else:
+        if app == "element":
+            verify_media(checkout)
         if status():
             raise ValueError("App copy has local changes")
         return

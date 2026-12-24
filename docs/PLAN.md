@@ -1,7 +1,7 @@
 # Plan
 
 Build one Kotlin/JVM compiler for Kotlin 2.5.0. Start with kc in Go. Prove it
-on real apps, then translate it to Blood. Keep Go as the reference throughout.
+on real apps, then translate it to Blood. Use Go as the reference through Gate 2.
 The [task list](TODO.md) records where to resume.
 
 ## Inputs
@@ -52,6 +52,7 @@ has no unit tests. Record zero, verify its build and open it at Gate 2.
 | 2a | Adapt go2blood and the runtime. Generate the stack allocation list for kc. Compare Go and translated package tests, starting with small packages, then parsing, checking and code generation. Fail translation on unsupported constructs. |
 | 2b | Build a standalone Blood compiler. Match Go's results per test and subtest on kc's suite and per case on the Kotlin box and diagnostics suites. Check diagnostics, warnings and skips. Check regeneration from the pins. |
 | 2c · Gate 2 | Retain compiler parity, build and test all nine apps with Blood, then install and open each APK on the designated emulator. Verify the first screen and check for startup crashes. Try Home Assistant and StreetComplete once with Blood at the end and report separately. Stop here. |
+| 3 · Independence | Maintain one Blood compiler, shared with its tests. Build from a fresh checkout without Go or a kc checkout. Match the frozen Gate 2 compiler, conformance and nine-app results, including startup. Retire the translator and patches from the active tree. |
 
 The original eight are the Gate 1 set plus Tasks, Fossify Gallery, Now in
 Android and Element X. Blixt Wallet joined at Gate 2. Use its regtest debug
@@ -60,7 +61,13 @@ Only run the JetBrains reference on held-out apps during setup.
 Never use their results to tune the compiler. If another app needs a semantic
 fix during the port, patch Go first, rerun the earlier checks and regenerate.
 
-## How to verify
+Phase 3 uses a final combined export so test and production code share
+function bodies, type identities and layouts. Keep the compatibility
+runtime. Once the export is adopted, fix Kotlin behavior in Blood.
+Use JetBrains Kotlin 2.5.0 for new regression cases. Changes to Kotlin
+semantics, runtime redesign and speed work are separate projects.
+
+## How to verify the original port
 
 - In a clean kc checkout, set `JAVA_HOME`, `KOTLIN_HOME` and put both
   `bin` directories on `PATH`. Check `kotlinc -version` and `kc -kotlin-version`.

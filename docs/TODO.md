@@ -1,6 +1,6 @@
 # Work log
 
-[Gate 2 passed](GATE2.md). The [plan](PLAN.md) defines the scope and
+[Gate 2 passed](GATE2.md). Continue with Phase 3 below. The [plan](PLAN.md) defines the scope and
 pass criteria. All paths below the work folder are relative to
 `$BLOODY_KOTLIN_WORK`.
 
@@ -535,3 +535,29 @@ pass criteria. All paths below the work folder are relative to
   measured 51 GiB. Local verification used zero CI runner minutes.
   Stop here. Keep Go and the translator until a separate migration plan
   establishes Blood as the maintained source and preserves the test suite.
+
+## 3 · Independent Blood source
+
+Gate 2 is frozen at `bfdb101`. Its [compiler and Android results](GATE2.md)
+are the migration baseline. Phase 3 authorizes one last export, then
+direct edits to the Blood source. Keep prior inputs in Git history.
+Kotlin stays at 2.5.0 and Blood at 0.0.22. No speed work here.
+
+- [x] Check the saved Go and Blood binaries and package reference against
+  the recorded digests. Keep the eight matching reports under the private
+  work folder. Reuse the established limit of one heavy build or test
+  run at a time and at most two reviewers.
+- [ ] Export a single compiler shared by the CLI and verification tools.
+  Preserve the Gradle hook, Kotlin and Java fixtures, runtime coverage,
+  source credits, and the existing package and conformance inventories.
+- [ ] Build and verify the checked-in source without Go, kc, patches
+  or the translator. Check that a controlled change to the shared
+  compiler affects both the CLI and a test.
+- [ ] Match all 6,219 outcomes across 23 packages, including 489 skips.
+  Run the interop and sharding checks. Reproduce the eight Kotlin
+  reports, including case identities and diagnostic details.
+- [ ] Rebuild, test and open all nine Gate 2 apps. Check the exact
+  executable, fallback detection and test outcomes. Leave the two
+  one-time held-out trials closed.
+- [ ] Retire Go-dependent tooling, adapt CI, complete both reviews,
+  publish reproduction steps and evidence, clean up and stop.

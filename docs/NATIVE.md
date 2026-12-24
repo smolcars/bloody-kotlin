@@ -133,10 +133,14 @@ shared checks.
   unchanged analysis retention case passed three times and all 21
   classpath tests passed. The allocator trace identified filter data
   that looked like an interior handle into an old syntax tree.
-- [ ] `classfile`, `classfile_test`, remaining `classpath`, `kmeta`, `kcabi`
-  and `metadump` — JDK lookup,
-  jar and directory precedence, binary metadata and mixed compiler clients.
-- [ ] `types` — canonical identities, substitutions, nullability and cycles.
+- [x] `classfile`, `classfile_test`, remaining `classpath`, `kmeta`, `kcabi`
+  and `metadump` — JDK lookup, jar and directory precedence, binary
+  metadata and mixed compiler clients. Matched 45 classfile, 21 classpath,
+  21 metadata (two existing skips), 8 ABI and 22 interop cases. Readers
+  hold their source through parsing. Scoped callbacks close resources.
+- [x] `types` — canonical identities, substitutions, nullability and cycles.
+  The four type tests and all 855 checker tests passed. Canonical symbols
+  still belong to the traced heap and keep their original identities.
 - [ ] `check` — compare all diagnostic details after each group.
   - [ ] Declaration lookup, imports, symbols and scopes.
   - [ ] Subtyping, constraints, inference and overload resolution.

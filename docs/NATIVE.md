@@ -49,8 +49,9 @@ git grep -nE 'rt\.(gc_|defer_|frame\(|handle\()' -- compiler/cmd/kc
 
 - [x] Replace the three `intbits` operations with native casts and shifts.
   All three original package cases passed alongside the width test.
-- [ ] Move the remaining `intbits` test adapter to the native test harness
-  once it can preserve every package test identity.
+- [x] Run all 21 original integer vectors in three native tests. The
+  package dispatcher calls the same checks under the original three names.
+  All 27 native tests passed. Recheck package identities in the shared run.
 - [ ] `jvmstring` — check UTF-16 indexing, modified UTF-8, malformed bytes and
   isolated surrogates before converting the builders and decoders.
 - [ ] `mavenver` — preserve ordering across numeric components and qualifiers.

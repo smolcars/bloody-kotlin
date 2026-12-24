@@ -183,6 +183,16 @@ open item. All paths below the work folder are relative to
   All 17 runtime tests and the workspace check passed. Lint reported 693
   unused generated locals and four sleeps in tests. The test build used
   7,709 MiB peak sampled process-tree RSS and took 98.65 seconds.
+- [x] Reproduce the first Blood box difference on both runtimes and
+  [fix the suspended inline stack](../patches/README.md#0040--inline-returns-after-a-lambda)
+  in Go. See `logs/kotlin01`, `logs/before-0040` and
+  `logs/before-0040-bridge`. Both JVM regressions and three related
+  checks passed on the fix in `logs/after-0040-bridge`.
+- [x] Verify Go on patch 0040. `logs/go-check-0040.jsonl` retains every
+  earlier outcome plus the two new passes. All eight Kotlin reports in
+  `results/kc-0040` matched the Gate 1 versions byte for byte.
+- [ ] Rebuild Blood from patch 0040. Check all 6,141 outcomes against
+  the new Go run and use that binary for the Kotlin and app checks.
 - [ ] Match per-case results on Kotlin box tests and diagnostics.
 - [ ] Review the phase, report and clean up.
 

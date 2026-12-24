@@ -300,3 +300,18 @@ shortcut: When the caller is also inlined, a local whose range ends
 with a nested call can still get the nested scope number. This affects
 debugger names only. Track parameter identity explicitly when extending
 debugger support and compare the numbered local table against kotlinc.
+
+## 0040 · Inline returns after a lambda
+
+A lambda passed to an inline function runs with its caller's prefix of
+the inline stack. A nested call can append into unused capacity and
+overwrite a suspended copy. After a catch, the return then jumps to the
+nested call's already placed label. Limit the saved prefix's capacity to
+its length for both default arguments and the function body.
+
+Blood exposed this on Kotlin's `unmatchedInlineMarkers.kt`. A slice of
+compressed pointers starts with more spare capacity than the equivalent
+Go slice. Two extra levels of inlining reproduced the failure in Go.
+Check both direct invocation and forwarding through a compiled library
+with `go test -count=1 ./internal/driver -run '^TestInline(Catch|Forward)Return$'`.
+Both tests run the generated main with JVM verification enabled.

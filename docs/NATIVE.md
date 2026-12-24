@@ -59,7 +59,12 @@ git grep -nE 'rt\.(gc_|defer_|frame\(|handle\()' -- compiler/cmd/kc
   Only traced strings enter the syntax visitor. All 34 native tests and
   workspace check passed, including pairwise ordering, decimal overflow,
   equivalent versions, omission masks and the unversioned overload.
-- [ ] `langfeat` — compare defaults, explicit flags and unknown features.
+- [x] `langfeat` — compared all 461 name/default pairs, 21 flag IDs and
+  four prerelease switches with the original constant data. Native tests
+  cover unknown and unsupported flags, overrides, duplicates, stable output
+  and malformed directive names. All 37 native tests and workspace check
+  passed. Keep the argument frame and the conformance runner's global
+  settings in traced storage until the respective 4c owners migrate.
 - [x] Replace string operations at explicit file, token and JVM boundaries.
   Separate raw bytes from validated text. Preserve offsets through Unicode,
   zero bytes, malformed input and compiler diagnostic spans.

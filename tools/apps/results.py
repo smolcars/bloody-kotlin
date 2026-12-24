@@ -47,6 +47,8 @@ def inspect(events, root, compiler_hash, reference, allow_empty=False, exit_code
         invocation = binaries.pop(inputs["output"], None)
         if not invocation or invocation["sha256"] != compiler_hash:
             raise ValueError(f"wrong or missing compiler for {task}")
+        if not reference and invocation.get("fresh") is not True:
+            raise ValueError(f"no evidence of fresh output for {task}")
         if reference and (invocation["version"] != "2.5.0" or invocation["task"] != task):
             raise ValueError(f"wrong reference for {task}")
         # Multiplatform options such as -Xfragment-sources also end in .kt.

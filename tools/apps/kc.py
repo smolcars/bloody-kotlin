@@ -13,8 +13,14 @@ def main(args):
     compiler = Path(os.environ["BK_COMPILER"])
     if args == ["-kotlin-version"]:
         os.execv(compiler, [str(compiler), *args])
-    if "-d" not in args or "-serve" in args:
+    if args.count("-d") != 1 or "-serve" in args:
         raise SystemExit("Expected one direct kc compilation")
+    destination = Path(args[args.index("-d") + 1])
+    # The upstream hook deletes the destination. Verify that succeeded
+    # before an old class can hide a missing compiler output.
+    if destination.is_symlink() or (destination.exists() and
+                                    (not destination.is_dir() or any(destination.iterdir()))):
+        raise SystemExit("Expected an empty Kotlin class output directory")
     result = subprocess.run([compiler, *args])
     if result.returncode:
         # Preserve failed modules for local reproduction. Never print the
@@ -24,7 +30,7 @@ def main(args):
                                          suffix=".json", delete=False) as stream:
             json.dump(dict(cwd=os.getcwd(), args=args), stream)
         return result.returncode
-    row = dict(kind="compiled", output=args[args.index("-d") + 1],
+    row = dict(kind="compiled", output=str(destination), fresh=True,
                files=sorted(arg for arg in args if arg.endswith(".kt")),
                sha256=hashlib.sha256(compiler.read_bytes()).hexdigest())
     with open(os.environ["BK_EVIDENCE"], "a", encoding="utf-8") as stream:

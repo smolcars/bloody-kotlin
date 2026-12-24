@@ -15,7 +15,7 @@ class AuditTest(unittest.TestCase):
         self.events = [
             dict(kind="compile", task="compile"),
             dict(kind="sources", task="compile", output="classes", files=self.files),
-            dict(kind="compiled", output="classes", files=self.files, sha256="kc"),
+            dict(kind="compiled", output="classes", files=self.files, sha256="kc", fresh=True),
             dict(kind="end", task="compile", failed=False, skipped=None),
             dict(kind="suite", task="test"),
             dict(kind="test", task="test", className="DaoTest", name="load", status="SUCCESS"),
@@ -57,6 +57,11 @@ class AuditTest(unittest.TestCase):
     def test_cached_task(self):
         self.events[3]["skipped"] = "FROM-CACHE"
         with self.assertRaisesRegex(ValueError, "did not run"):
+            self.report()
+
+    def test_candidate_must_attest_to_fresh_output(self):
+        del self.events[2]["fresh"]
+        with self.assertRaisesRegex(ValueError, "fresh"):
             self.report()
 
     def test_duplicate_test_names_still_count(self):

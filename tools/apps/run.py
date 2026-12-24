@@ -53,6 +53,19 @@ def apks(project, variant):
     return artifacts
 
 
+def audit(evidence, root, app, digest, reference, exit_code):
+    if not evidence.exists():
+        raise ValueError(f"Gradle failed ({exit_code}). See the private build log")
+    events = [json.loads(line) for line in evidence.read_text().splitlines()]
+    # Element's ordinary unit-test configuration excludes its Paparazzi classes.
+    empty = {":tests:uitests:testDebugUnitTest"} if app == "element" else set()
+    report = inspect(events, root, digest, reference, allow_empty=app == "gallery",
+                     exit_code=exit_code, empty_suites=empty)
+    if app == "element" and len(report["modules"].get(":tests:uitests:compileDebugUnitTestKotlin", [])) != 7:
+        raise ValueError("Expected all seven Element X screenshot module inputs")
+    return report
+
+
 def record_reference(baseline, report):
     if baseline.exists():
         compare(json.loads(baseline.read_text()), report)
@@ -114,11 +127,7 @@ def build(work, app, compiler):
                "--init-script", HERE / "audit.init.gradle", assemble, ":bkTest"]
     with (run / "build.log").open("w") as log:
         result = subprocess.run(command, env=env, cwd=root, stdout=log, stderr=subprocess.STDOUT)
-    if not evidence.exists():
-        raise ValueError(f"Gradle failed ({result.returncode}). See the private build log")
-    events = [json.loads(line) for line in evidence.read_text().splitlines()]
-    report = inspect(events, root, digest, reference, allow_empty=app == "gallery",
-                     exit_code=result.returncode)
+    report = audit(evidence, root, app, digest, reference, result.returncode)
     report.update(app=app, revision=revision, variant=variant, compiler=compiler, sha256=digest,
                   apks=apks(root / module, variant))
     (run / "report.json").write_text(json.dumps(report, indent=2) + "\n")

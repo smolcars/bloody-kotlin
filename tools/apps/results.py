@@ -14,7 +14,7 @@ def index(events, kind, key="task"):
     return found
 
 
-def inspect(events, root, compiler_hash, reference, allow_empty=False, exit_code=0):
+def inspect(events, root, compiler_hash, reference, allow_empty=False, exit_code=0, empty_suites=()):
     graph = index(events, "compile")
     suites = index(events, "suite")
     ended = index(events, "end")
@@ -69,9 +69,15 @@ def inspect(events, root, compiler_hash, reference, allow_empty=False, exit_code
                 assertions.append(tests[-1][:-1] + [event["assertion"]])
     if not tests and not allow_empty:
         raise ValueError("no test results")
+    if set(empty_suites) - suites.keys():
+        raise ValueError("missing expected empty task")
     for task in suites:
         end = ended[task]
         count = sum(row[0] == task for row in tests)
+        if task in empty_suites:
+            if count or end["skipped"] or end["failed"]:
+                raise ValueError(f"expected a successful empty test task for {task}")
+            continue
         if end["skipped"] == "NO-SOURCE" and not count:
             continue
         if not count or end["skipped"]:

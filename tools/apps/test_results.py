@@ -113,6 +113,20 @@ class AuditTest(unittest.TestCase):
             record_reference(baseline, first)
             self.assertTrue(baseline.exists())
 
+    def test_screenshot_only_task_must_still_execute(self):
+        self.events.extend([dict(kind="suite", task="screenshots"),
+                            dict(kind="end", task="screenshots", skipped=None, failed=False)])
+        with self.assertRaisesRegex(ValueError, "missing test results"):
+            self.report()
+        report = inspect(self.events, self.root, "kc", False, empty_suites={"screenshots"})
+        self.assertEqual(report["suites"], ["screenshots", "test"])
+        for field, value in (("failed", True), ("skipped", "NO-SOURCE"), ("skipped", "SKIPPED")):
+            end = dict(self.events[-1], **{field: value})
+            with self.assertRaises(ValueError):
+                inspect(self.events[:-1] + [end], self.root, "kc", False, empty_suites={"screenshots"})
+        with self.assertRaises(ValueError):
+            inspect(self.events[:-2], self.root, "kc", False, empty_suites={"screenshots"})
+
     def test_known_empty_suite(self):
         self.events.pop(5)
         self.events[-1]["skipped"] = "NO-SOURCE"

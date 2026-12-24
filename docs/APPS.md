@@ -116,3 +116,13 @@ clang++ -std=c++17 -I"$PROTOBUF/include" -I"$ABSEIL_DEV/include" \
 The runner changes only the two generator selections in the pinned
 `wear-datalayer` build file and rejects unrelated edits. Verify the output
 with the module's `generateDebugProto` task.
+
+### Element X
+
+The pinned project separates Paparazzi screenshot tests from ordinary unit
+tests. Its [unit-test configuration](https://github.com/element-hq/element-x-android/blob/b77ba320351bfc0bfd0f1c79e5d23ac6d8afea40/plugins/src/main/kotlin/extension/CommonConventions.kt#L204-L210)
+excludes the screenshot packages. The [UI module](https://github.com/element-hq/element-x-android/blob/b77ba320351bfc0bfd0f1c79e5d23ac6d8afea40/tests/uitests/build.gradle.kts#L23-L26)
+has only those six test classes and their provider file. Require compilation
+of all seven files and successful execution of
+`:tests:uitests:testDebugUnitTest` with zero discovered unit tests. A missing
+or skipped task fails the run. All other suites retain the usual checks.

@@ -10,7 +10,7 @@ open item. All paths below the work folder are relative to
 - [x] Check out all ten [app commits](apps.tsv) independently and verify
   their remotes, revisions and Gradle roots. Use a project-owned SDK copy.
 - [x] Record licenses and third-party notices.
-- [ ] Check the unmodified kc test suite and document skips.
+- [x] Check the unmodified kc suite and [document skips and failures](BASELINES.md).
 - [ ] Build the reference runner. Prove compiler coverage and test comparison
   with both successful and deliberately failed runs.
 - [ ] Save kotlinc 2.5.0 builds and per-test baselines for the eight apps.
@@ -25,6 +25,7 @@ open item. All paths below the work folder are relative to
 
 ## 1b · Gate 1
 
+- [ ] Fix the [extra Compose getter](BASELINES.md) and verify it on case-sensitive storage.
 - [ ] Reproduce and patch each blocking compiler bug in Go. List upstream candidates.
 - [ ] Pass kc checks, builds and unit tests for noah, Mihon, Wikipedia and LibreTube.
 - [ ] Review Gate 1, report and clean up before porting.

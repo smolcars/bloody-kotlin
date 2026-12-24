@@ -100,6 +100,11 @@ open item. All paths below the work folder are relative to
   passed, and no JetBrains report changed. For private evidence, use
   `logs/<app>-gate1-0029` to find each run, `results/kc-0029` for the
   conformance reports and `logs/go-check-0029.jsonl` for the Go suite.
+- [x] Patches 0030–0033 resolve serialization constants in scope, read
+  named enum entries in dependencies and hash string switch keys as JVM
+  code units. The serialization and escaped string tests passed. Keep
+  the new dependency separate from the 1,848-file parser corpus. Its
+  original reference trees still match.
 - [ ] Review Gate 1, report and clean up before porting.
 
 ## 2a · Package translation

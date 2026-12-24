@@ -227,3 +227,23 @@ symbol registration and before generating serializer bodies. Unsupported
 keys must report an error instead of defaulting to the property name.
 Check constructor and body properties with
 `go test -count=1 ./internal/driver -run '^TestSerialization$/^constant_property_names$'`.
+
+## 0030, 0032 and 0033 · Serialization names and scopes
+
+Resolve constant references in the annotation's own scope after registering
+all declarations. A companion constant or nested object can hide a file
+declaration. Apply the same lookup to properties, sealed subclasses,
+objects, enums and their entries. Report an unsupported name when the
+constant cannot be read. For a plain enum in a compiled library, read
+the annotated fields in ordinal order and keep the other entry names.
+
+The JVM tests check the encoded JSON and decode it again. The enum
+library is compiled separately with kotlinc. Run
+`go test -count=1 ./internal/driver -run '^TestSerialization$'`.
+
+## 0031 · String switches
+
+Hash the UTF-16 units in a string case exactly as the JVM does. Otherwise
+a lone surrogate or a pair assembled from separate constants can reach
+the wrong switch branch. Test a switch large enough to use hash buckets
+with `go test -count=1 ./internal/driver -run '^TestJvmResults$/^EscapedUnits$'`.

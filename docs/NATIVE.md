@@ -41,7 +41,7 @@ git grep -nE 'rt\.(gc_|defer_|frame\(|handle\()' -- compiler/cmd/kc
   package comparisons still use their original expected values.
 - [x] Add the Linux push check. The pinned Linux download passed the
   checksum check. All 24 Blood tests, workspace type checking and all
-  44 Python tests passed on macOS. Measure the Linux job on the push.
+  44 Python tests passed on macOS and Linux. See the [CI budget](#ci-budget).
 - [x] Run the shared checks below, review and record the first delivery.
   See the [verification](#4a-verification) and [review](#4a-review).
 
@@ -329,3 +329,10 @@ measurements and Android work local. The workflow checks the compiler
 source. It does not link the CLI or prove Linux app support. Record the
 job time and runner minutes after each code push. Investigate increases
 before extending coverage or changing runners.
+
+The [first code push](https://github.com/smolcars/bloody-kotlin/actions/runs/51652430061)
+at `f15c7a7` passed on one Ubuntu 24.04 runner. GitHub recorded 59 seconds
+from workflow creation to completion and 56 seconds of job time (0.93
+runner minutes). Checkout and tool installation took two seconds each.
+Native tests and workspace checking took 47 seconds. The Python tests
+took one second. Use this run as the cost baseline.

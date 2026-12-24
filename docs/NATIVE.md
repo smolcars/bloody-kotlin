@@ -501,3 +501,33 @@ from workflow creation to completion and 56 seconds of job time (0.93
 runner minutes). Checkout and tool installation took two seconds each.
 Native tests and workspace checking took 47 seconds. The Python tests
 took one second. Use this run as the cost baseline.
+
+### Phase 4b CI
+
+The [4b push](https://github.com/smolcars/bloody-kotlin/actions/runs/51664322069)
+at `a37e873` passed in 64 seconds, with 60 seconds of job time
+(1.00 runner minute). That is five seconds more elapsed and four
+more on the runner than 4a. Coverage increased from 24 to 42 native
+tests. Both runs executed all native tests and 44 Python tests.
+
+Log timestamps put native testing at 11.2 seconds for 4a and 12.3 for
+4b. Workspace checking took 35.5 and 39.7 seconds. Checkout and Python
+test times were unchanged to the nearest second. Tool installation
+rose from two to three seconds. These are single runs on separate hosts.
+
+On Apple Silicon we ran `blood test` then `blood check` with four
+workers in a fresh source directory and private cache for each pair.
+We ran the sequence 4a, 4b, 4b, 4a twice. All tests executed each time.
+These are the medians from `wait4` and
+a monotonic wall clock. Peak RSS is for each Blood process.
+
+| Step | Version | Wall (s) | CPU (s) | Peak RSS (MiB) |
+| --- | --- | ---: | ---: | ---: |
+| Native tests | 4a | 6.20 | 14.15 | 3,078 |
+| Native tests | 4b | 6.68 | 14.82 | 3,050 |
+| Workspace check | 4a | 16.95 | 42.45 | 5,748 |
+| Workspace check | 4b | 15.87 | 40.31 | 5,740 |
+
+The extra test time was also visible locally. The longer workspace
+check did not reproduce. Keep the original 56-second runner baseline
+and compare the next required code push before changing the workflow.

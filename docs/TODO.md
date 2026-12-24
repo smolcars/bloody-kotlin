@@ -466,9 +466,18 @@ open item. All paths below the work folder are relative to
   Patch 0081 uses the declaration file. The original and new Compose
   and listener tests passed under the race detector. See
   `logs/after81-race` and `results/phase2c-review.md`.
-- [ ] Verify patched tree `1cc84d6a43855dc1f131c5398b9b392bbd293ea2`.
-  Compare the two additional tests and all earlier outcomes, repeat
-  the Kotlin and plugin checks, and measure the final release.
+- [x] Run the Go suite through 0081. All 6,216 previous outcomes
+  matched, both new tests passed, and all eight Kotlin reports matched
+  Gate 1. See `logs/go-check-0081.jsonl` and `results/kc-0081`.
+- [x] Reproduce the next review case from an inline function returning
+  an object in a different file. The method failed at 32:44. Patch
+  0082 keeps its declaration file and verifies the JetBrains offsets
+  in the caller. See `logs/before82`, `logs/trial82` and
+  `logs/after82-race`. Five focused tests passed with the race detector.
+- [ ] Verify tree `d8ce13ccf7e8e145bbb81567aaca642cdddbcabb`. Repeat
+  package, Kotlin, plugin and fallback checks and warm measurements.
+- [ ] Remove the linked Android outputs before each Blixt build and
+  repeat the reference with fresh generated files.
 - [ ] Rebuild, test and open all nine apps on the same compiler.
 - [ ] Try each held-out app once with the final compiler. Report separately.
 - [ ] Review Gate 2 and clean up. Report evidence, exceptions and the proposed

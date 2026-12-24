@@ -660,3 +660,15 @@ Run `go test -race -count=1 ./internal/driver -run '^Test(ComposeFunctionKeys|In
 on a host with the Go race detector. The two-file test exercises an
 inline body whose line does not exist in the caller. Both the original
 and the copy must carry offsets 122 and 125 as on Kotlin 2.5.0.
+
+## 0082 · Methods of inlined object expressions
+
+Inline functions can also contain object expressions that implement a
+composable method. The ordinary index of file and class members does
+not see those local declarations. Record their source during the
+existing lambda traversal. The copied override in the caller must
+still describe the original method.
+
+Run `go test -count=1 ./internal/driver -run '^TestInlineComposeObject$'`.
+The caller is one line long. Its copy of the method from line 32 must
+have the same offsets of 231 and 255 as on Kotlin 2.5.0.

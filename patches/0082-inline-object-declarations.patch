@@ -1,0 +1,112 @@
+diff --git a/internal/codegen/smap.go b/internal/codegen/smap.go
+index e1145ba1aed045573a38ff7e6a3350c258f8b2a1..73fe96eacf436d4f209196bc4d5f7a9e302af499 100644
+--- a/internal/codegen/smap.go
++++ b/internal/codegen/smap.go
+@@ -83,7 +83,7 @@ type LambdaInfo struct {
+ // $name, and then $n, numbered in the order they are written among
+ // those of the same code. A lambda's own code is the code around those in
+ // it. The code of a class's constructors and init blocks is the class's.
+-func LambdaNames(files []*syntax.File) map[*syntax.Lambda]LambdaInfo {
++func LambdaNames(files []*syntax.File, inlines map[*syntax.FunDecl]*syntax.File) map[*syntax.Lambda]LambdaInfo {
+ 	names := map[*syntax.Lambda]LambdaInfo{}
+ 	var source *syntax.File
+ 	counts := map[string]int{}
+@@ -146,6 +146,9 @@ func LambdaNames(files []*syntax.File) map[*syntax.Lambda]LambdaInfo {
+ 		if d == nil {
+ 			return
+ 		}
++		// InlineFiles starts with file and class members. The lambda walk
++		// also reaches local declarations, including object expressions.
++		inlines[d] = source
+ 		if d.Continuation != "" {
+ 			counts[prefix]++ // a suspend function's continuation class
+ 		}
+diff --git a/internal/driver/compose_keys_test.go b/internal/driver/compose_keys_test.go
+index 4c1b1f4c082a46da4ac79da3309951af489c3af5..724b7a60ef8ba9a804a107fe86b0a83c35b469f3 100644
+--- a/internal/driver/compose_keys_test.go
++++ b/internal/driver/compose_keys_test.go
+@@ -113,6 +113,21 @@ func TestComposeFunctionKeys(t *testing.T) {
+ // Kotlin 2.5.0 emits offsets 122..125 for this lambda in Defs.kt.
+ // Neither the line nor the declaration exists at that point in Use.kt.
+ func TestInlineComposeOffsets(t *testing.T) {
++	checkInlineOffsets(t, "inline fun makeContent(): @Composable () -> Unit = { }\n", "fun use() = makeContent()\n", "*.class", "", 122, 125, 2)
++}
++
++// The override belongs to the object expression, even in the caller's
++// class file. Kotlin 2.5.0 gives both copies the offsets of Content.
++func TestInlineComposeObject(t *testing.T) {
++	const screen = `interface Screen { @Composable fun Content() }
++inline fun screen(crossinline body: @Composable () -> Unit): Screen =
++    object : Screen { @Composable override fun Content() { body() } }
++`
++	checkInlineOffsets(t, screen, "fun use() = screen { }\n", "UseKt*.class", "Content", 231, 255, 1)
++}
++
++func checkInlineOffsets(t *testing.T, declaration, caller, pattern, method string, start, end int64, minimum int) {
++	t.Helper()
+ 	jars := composeJars(t, t.TempDir())
+ 	if stdlib() == "" || jars == nil {
+ 		t.Skip("need Kotlin stdlib and Compose runtime")
+@@ -120,17 +135,17 @@ func TestInlineComposeOffsets(t *testing.T) {
+ 	dir := t.TempDir()
+ 	defs := filepath.Join(dir, "Defs.kt")
+ 	use := filepath.Join(dir, "Use.kt")
+-	input := "import androidx.compose.runtime.Composable\n" + strings.Repeat("\n", 28) + "inline fun makeContent(): @Composable () -> Unit = { }\n"
++	input := "import androidx.compose.runtime.Composable\n" + strings.Repeat("\n", 28) + declaration
+ 	if err := os.WriteFile(defs, []byte(input), 0644); err != nil {
+ 		t.Fatal(err)
+ 	}
+-	if err := os.WriteFile(use, []byte("fun use() = makeContent()\n"), 0644); err != nil {
++	if err := os.WriteFile(use, []byte(caller), 0644); err != nil {
+ 		t.Fatal(err)
+ 	}
+ 	if err := Compile([]string{use, defs}, Options{OutDir: dir, ClassPath: append(jars, stdlib()), Compose: true, FunctionKeyMeta: true, Jobs: 2}); err != nil {
+ 		t.Fatal(err)
+ 	}
+-	files, err := filepath.Glob(filepath.Join(dir, "*.class"))
++	files, err := filepath.Glob(filepath.Join(dir, pattern))
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
+@@ -145,6 +160,9 @@ func TestInlineComposeOffsets(t *testing.T) {
+ 			t.Fatal(err)
+ 		}
+ 		for _, m := range ms {
++			if method != "" && m.Name != method {
++				continue
++			}
+ 			anns, err := cf.ReadMethodAnnotations(data, m.Name, m.Desc)
+ 			if err != nil {
+ 				t.Fatal(err)
+@@ -158,13 +176,13 @@ func TestInlineComposeOffsets(t *testing.T) {
+ 				for _, v := range ann.Values {
+ 					fields[v.Name] = v.Value.Const.(int64)
+ 				}
+-				if fields["startOffset"] != 122 || fields["endOffset"] != 125 || fields["key"] == 0 {
++				if fields["startOffset"] != start || fields["endOffset"] != end || fields["key"] == 0 {
+ 					t.Fatalf("%s.%s metadata %v", path, m.Name, fields)
+ 				}
+ 			}
+ 		}
+ 	}
+-	if count < 2 {
+-		t.Fatalf("expected the original lambda and an inline copy, got %d annotations", count)
++	if count < minimum {
++		t.Fatalf("expected at least %d annotations, got %d", minimum, count)
+ 	}
+ }
+diff --git a/internal/driver/driver.go b/internal/driver/driver.go
+index a46567c9c918d221883f94196da38eb1596b1858..c4d2e89a769573011271f0091bc77443fbb92377 100644
+--- a/internal/driver/driver.go
++++ b/internal/driver/driver.go
+@@ -681,8 +681,9 @@ func compile(paths []string, opts Options, warnings *[]*syntax.Error) error {
+ 		Spilling: cp.Has("kotlin/coroutines/jvm/internal/SpillingKt") && !opts.Debug, InlineScopes: opts.InlineScopes, Compose: opts.Compose,
+ 		JVMDefaultCompat: opts.JVMDefaultCompat, JVMTarget: major, StringConcat: opts.StringConcat, JavaParameters: opts.JavaParameters, Cache: &codegen.Cache{},
+ 		APIVersion: opts.APIVersion, Program: codegen.ProgramClasses(files), ClassFile: cp.Load,
+-		Inlines: codegen.InlineFiles(files), Lambdas: codegen.LambdaNames(files),
++		Inlines:    codegen.InlineFiles(files),
+ 		PreRelease: opts.Features.PreRelease(), AreEqual: opts.Features.On(langfeat.FullValueClasses)}
++	genOpts.Lambdas = codegen.LambdaNames(files, genOpts.Inlines)
+ 	if opts.Compose {
+ 		genOpts.ShouldExecute = hasMethod(cp, "androidx/compose/runtime/Composer", "shouldExecute", "(ZI)Z")
+ 	}

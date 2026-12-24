@@ -32,6 +32,22 @@ filesystem. To repeat the targeted check after setting up those inputs, run
 
 ## Android reference checks
 
+These are local builds of the [pinned variants](apps.tsv) with JetBrains
+Kotlin 2.5.0. Count Kotlin input paths once per compilation. A shared source
+compiled for two targets counts twice. Each APK hash and every test task's
+verdict totals were checked against the APK files and Gradle XML reports.
+
+| App | Kotlin tasks | Kotlin inputs | APKs | Pass | Skip | Fail |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| noah | 2 | 661 | 1 | 4,504 | 0 | 0 |
+| Mihon | 20 | 1,323 | 5 | 151 | 0 | 0 |
+| Wikipedia | 4 | 1,100 | 1 | 514 | 0 | 0 |
+| LibreTube | 2 | 504 | 1 | 9 | 0 | 0 |
+| Fossify Gallery | 1 | 121 | 1 | 0 | 0 | 0 |
+| Tasks | 17 | 2,454 | 1 | 4,757 | 3 | 2 |
+
+### Setup observations
+
 The initial noah build ran both Kotlin tasks, assembled the regtest debug
 APK and passed all 4,504 tests in 223 XML reports with no skips. Wall time
 was 155.47 s with 5,924 MiB peak sampled process-tree RSS. A second run with
@@ -53,6 +69,20 @@ passed its nine tests. Both Kotlin tasks together compiled 504 Kotlin inputs.
 
 Wikipedia assembled its development debug variant. Both the app and the
 analytics module compiled with their unit tests. All 514 tests passed.
+
+### Tasks
+
+Two full reference builds produced the same 4,762 results across six
+nonempty test tasks. Both runs failed
+`VTodoTest.parsesAllDayTaskAndReadsFloatingTimestampsAsUtc` on the
+`kmp` module's JVM and Android targets. The parsed timestamp was five hours
+later than expected. Keep the time zone the same across runs.
+
+The project marks three tests with `@Ignore`.
+
+- `ThunderbirdTests.dontCrashOnMultipleTasks`
+- `VTodoFieldFidelityTest.rewritesADateDueWhenTheStartIsATime`
+- `VTodoFieldFidelityTest.rewritesADateStartWhenTheDueIsATime`
 
 ## Fallback check
 

@@ -35,8 +35,10 @@ git grep -nE 'rt\.(gc_|defer_|frame\(|handle\()' -- compiler/cmd/kc
 - [ ] Check repeated requests, changing programs and cached dependencies.
   Require bounded growth on a fixed workload. Record peak memory and any
   latency tradeoff. Test inputs that exceed the old test collector's limit.
-- [ ] Exercise native numeric operations on all narrowing widths, including
-  signed boundaries. Keep the original package cases and compare outputs.
+- [x] Exercise native numeric operations on all narrowing widths, including
+  signed boundaries. The native test passed for every width. The same
+  three functions serve Kotlin integer literals and Java constants. The
+  package comparisons still use their original expected values.
 - [ ] Start a Linux push check using the pinned Blood compiler. Verify the
   commands locally first. Skip docs, coalesce queued runs and record cost.
 - [ ] Run the shared checks below, review and record the first delivery.

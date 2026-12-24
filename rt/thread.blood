@@ -307,6 +307,12 @@ priv fn retire_helper() needs { Go } {
     fatal("rt: thread exit returned\n")
 }
 
+priv fn needs_last_flush(running: u32, flushed: bool) -> bool needs { Go } {
+    // Another worker can write and park while we drop the scheduler
+    // lock for I/O. Recheck both streams before publishing the idle slot.
+    running == 1 && (!flushed || output_pending())
+}
+
 /// What a thread does all its life.
 @overflow(wrap)
 priv fn work() needs { Go } {
@@ -320,7 +326,7 @@ priv fn work() needs { Go } {
         if s.first == 0 || s.running > s.limit {
             // An idle worker's scratch space is available to the collector.
             // Finish I/O first, then recheck for work queued during flush.
-            if s.running == 1 && !flushed {
+            if needs_last_flush(s.running, flushed) {
                 unlock(ST_SCHED)
                 flush()
                 flushed = true
@@ -384,6 +390,8 @@ priv fn start_thread(block: u64, main: u64, place: u32) -> bool needs { Go } {
     ok
 }
 
+priv const STACK_GUARD: u64 = 0x10000
+
 /// Linux counts the stack of `pthread_attr_setstacksize` as memory in use, which can fail. So there
 /// the runtime maps it itself, without that (MAP_NORESERVE). Returns where it is, 1 if the system will map it, or 0.
 @overflow(wrap)
@@ -391,12 +399,18 @@ priv fn give_stack(attr: u64, bytes: u64) -> u64 needs { Go } {
     if std.os.target() is .Linux {
         // Traced workers can exit on recovery. Let pthreads own their
         // stacks so detaching also releases the virtual mapping.
-        if collecting() { return if C.attr_stack(attr, bytes) == 0 { 1 } else { 0 } }
+        if collecting() {
+            if C.attr_guard(attr, STACK_GUARD) != 0 { return 0 }
+            return if C.attr_stack(attr, bytes) == 0 { 1 } else { 0 }
+        }
         // PROT_READ | PROT_WRITE; MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_STACK
         let at = C.mmap(0, bytes, 3, 0x24022, -1, 0)
         if at >= 0xffff_ffff_ffff_f000 { return 0 }
         // The lowest pages stay closed, so running out of stack is a crash. MADV_NOHUGEPAGE.
-        let _ = C.mprotect(at, 0x10000, 0)
+        if C.mprotect(at, STACK_GUARD, 0) != 0 {
+            let _ = C.munmap(at, bytes)
+            return 0
+        }
         let _ = C.madvise(at, bytes, 15)
         if C.attr_stack_at(attr, at, bytes) == 0 { return at }
         let _ = C.munmap(at, bytes)

@@ -219,8 +219,13 @@ shared checks.
   lookup identity, collection and recovery before releasing their roots.
 - [ ] Retire `anon`, `typeid`, `lit` and `gen` tables only after proving
   there are no remaining users of their tags, offsets or indirect calls.
-- [ ] With scheduler changes, check the Linux pthread stack guard and
-  a concurrent write during the last worker's final flush (A-5 and A-6).
+- [x] Check the Linux pthread stack guard and concurrent output (A-5
+  and A-6). Both tests failed on Linux before the fix. A traced worker
+  requested a 4 KiB guard instead of 64 KiB. Both stack paths now require
+  a 64 KiB guard. The last worker rechecks pending bytes before parking,
+  including a buffered write by a second thread after the first flush.
+  All 26 runtime tests passed on Linux. The guard test inspects pthread
+  attributes and does not deliberately exhaust the stack.
 - [ ] Remove unused runtime handles, collector, panic bridges, scheduler
   and compatibility allocators. Keep required host operations explicit.
   Confirm fresh CLI and test builds have no compatibility dependencies.

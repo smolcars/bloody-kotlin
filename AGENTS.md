@@ -73,8 +73,9 @@ new work and recheck before pushing. No pull requests, no force pushes.
 Fix a red `main` first. Review the complete phase with both designated
 reviewers before its closing push. Do not push during review.
 
-CI time and cost matter. Test locally first. Use Blacksmith on Linux, macOS
-and Windows only for changes needing those checks. Run real apps locally.
+CI time and cost matter. Test locally first. Use GitHub's free Linux runner.
+Use Blacksmith only when that is measurably too slow, and macOS or Windows
+only for changes needing those checks. Run real apps locally.
 Skip docs-only changes, coalesce waiting pushes, cache expensive work and
 avoid scheduled runs. Record wall time and runner minutes. Investigate
 increases and never silently drop coverage.

@@ -1,0 +1,158 @@
+diff --git a/internal/classfile/debug.go b/internal/classfile/debug.go
+index 157dfb9e4507a23d5a900b0862faf501d5ac7967..7a3d2c3ec48acfa434ea476a273e79000815ad90 100644
+--- a/internal/classfile/debug.go
++++ b/internal/classfile/debug.go
+@@ -18,6 +18,7 @@ type lineEntry struct{ pc, line int }
+ type localVar struct {
+ 	start, end, slot int
+ 	name             string
++	parent           int // defining marker of a copied lambda, one-based index in vars
+ }
+ 
+ // Line records that the code from here on comes from source line n. A
+@@ -67,6 +68,19 @@ func (c *Code) NameLocal(slot int, name string) {
+ 	c.vars = append(c.vars, localVar{start: start, end: -1, slot: slot, name: name})
+ }
+ 
++// NameInlineMarker records a copied scope and returns its identifier.
++// A library's numbered lambdas refer to the scope where they were
++// declared, which can be several levels outside the current call.
++func (c *Code) NameInlineMarker(slot int, name string, parent int) int {
++	i := len(c.vars)
++	c.NameLocal(slot, name)
++	if i == len(c.vars) {
++		return 0
++	}
++	c.vars[i].parent = parent
++	return i + 1
++}
++
+ // stored starts the range of a named local that had no value yet.
+ func (c *Code) stored(slot int) {
+ 	for i := len(c.vars) - 1; i >= 0; i-- {
+@@ -248,7 +262,7 @@ func (c *Code) LineNumbers() [][2]int {
+ // Function markers carry scope and call line. Lambda markers also identify
+ // the scope where the lambda was written, which can be several calls out.
+ func (c *Code) numberScopes() []localVar {
+-	type frame struct{ id, depth, end int }
++	type frame struct{ id, depth, end, marker int }
+ 	vs := slices.Clone(c.vars)
+ 	order := make([]int, 0, len(vs))
+ 	for i, v := range vs {
+@@ -306,8 +320,8 @@ func (c *Code) numberScopes() []localVar {
+ 			}
+ 			parent := 0
+ 			for j := len(stack) - 1; j > 0; j-- {
+-				if stack[j].depth == depth {
+-					parent = stack[j].id
++				if v.parent != 0 && stack[j].marker == v.parent || v.parent == 0 && stack[j].depth == depth {
++					parent, depth = stack[j].id, stack[j].depth
+ 					break
+ 				}
+ 			}
+@@ -315,10 +329,14 @@ func (c *Code) numberScopes() []localVar {
+ 		}
+ 		v.name = name + suffix
+ 		for _, j := range params[v.end] {
+-			localName(j, next)
++			// The enclosing block can end at the same instruction.
++			// Only copied function parameters carry the $iv suffix.
++			if lambda || strings.HasSuffix(c.vars[j].name, "$iv") {
++				localName(j, next)
++			}
+ 		}
+ 		delete(params, v.end)
+-		stack = append(stack, frame{next, depth, v.end})
++		stack = append(stack, frame{next, depth, v.end, i + 1})
+ 	}
+ 	return vs
+ }
+diff --git a/internal/codegen/inline.go b/internal/codegen/inline.go
+index 4d7a4e2cd47ec2f25789badcf5fad87a3f56b076..16a0fe992a6c0ce0d3fb2412e5db9ba528d752ad 100644
+--- a/internal/codegen/inline.go
++++ b/internal/codegen/inline.go
+@@ -122,6 +122,7 @@ type localKey struct {
+ 
+ // inliner copies one body into the code being generated.
+ type inliner struct {
++	scopes map[string]int // library scope number to the copied marker
+ 	g      *gen
+ 	mapped map[int]int // the body's lines mapped so far: see mapLine
+ 	c      *cf.Code
+@@ -552,17 +553,35 @@ func (in *inliner) debugInfo() (lines map[int]int, starts, ends map[int][]cf.Loc
+ // inlined functions.
+ func (in *inliner) nameLocal(v cf.LocalVar) {
+ 	name := v.Name
++	slot := in.local(v.Slot, kind(v.Desc))
+ 	if in.g.shared.opts.InlineScopes {
+-		// Scope numbers and source lines belong to the library method.
+-		// The caller assigns fresh ones over the copied local ranges.
++		// Preserve the library's parent links while assigning fresh
++		// numbers and line positions to each copy. Scope zero is the
++		// library method itself, marked without a number.
++		id, parent := "0", 0
+ 		if base, numbers, ok := strings.Cut(name, "\\"); ok && numbers != "" && strings.Trim(numbers, "0123456789\\") == "" {
+ 			name = base
++			parts := strings.Split(numbers, "\\")
++			id = parts[0]
++			if len(parts) == 3 {
++				parent = in.scopes[parts[2]]
++			}
++		}
++		if strings.HasPrefix(name, "$i$f$") || strings.HasPrefix(name, "$i$a$-") {
++			if in.scopes == nil {
++				in.scopes = make(map[string]int)
++			}
++			if strings.HasPrefix(name, "$i$a$-") {
++				name += "$iv"
++			}
++			in.scopes[id] = in.c.NameInlineMarker(slot, name, parent)
++			return
+ 		}
+ 	}
+ 	if !strings.HasPrefix(name, "$i$f$") {
+ 		name += "$iv"
+ 	}
+-	in.c.NameLocal(in.local(v.Slot, kind(v.Desc)), name)
++	in.c.NameLocal(slot, name)
+ }
+ 
+ // mapLine returns the class's line for a line of the body, as kotlinc's
+diff --git a/internal/driver/inline_scopes_test.go b/internal/driver/inline_scopes_test.go
+index 7f3526a527f17028d3a64a80839e9aee7174d86b..cee0ad19c6d4822ba505059dd74a0efded6b2917 100644
+--- a/internal/driver/inline_scopes_test.go
++++ b/internal/driver/inline_scopes_test.go
+@@ -30,6 +30,15 @@ fun compute(input: Int): Int = once(input) { n ->
+     val local = n + 1
+     local
+ }
++inline fun consume(x: Int, block: (Int) -> Unit) {
++    block(x)
++}
++fun example(flag: Boolean) {
++    if (flag) {
++        val outer = 1
++        consume(outer) { println(it) }
++    }
++}
+ `
+ 	if err := os.WriteFile(file, []byte(src), 0644); err != nil {
+ 		t.Fatal(err)
+@@ -83,6 +92,9 @@ inline fun invokeOnce(x:Int,block:(Int)->Int):Int {
+ inline fun invokeOuter(x:Int,block:(Int)->Int):Int {
+     return invokeOnce(x){n->block(n+1)}
+ }
++inline fun invokeThird(x:Int,block:(Int)->Int):Int {
++    return invokeOuter(x){m->block(m+2)}
++}
+ `), 0644); err != nil {
+ 		t.Fatal(err)
+ 	}
+@@ -91,6 +103,7 @@ fun call(x:Int) = invokeOuter(x){i->
+     val y=i+1
+     y
+ }
++fun nested(x:Int) = lib.invokeThird(x){i->i+1}
+ `), 0644); err != nil {
+ 		t.Fatal(err)
+ 	}

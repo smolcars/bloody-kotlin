@@ -109,6 +109,10 @@ open item. All paths below the work folder are relative to
   across modules and reject eager cycles through a set first requested
   lazily. Both library compilers passed the injection checks. The lazy
   set ran and the additional eager dependency was rejected.
+- [x] Patches 0037–0039 preserve nullable callback inputs in branches,
+  infer delegate factory results and retain parent scopes in debug
+  tables. The focused driver checks passed, including the comparison
+  with kotlinc for three nested inline calls through a library.
 - [ ] Review Gate 1, report and clean up before porting.
 
 ## 2a · Package translation

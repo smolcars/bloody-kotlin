@@ -265,3 +265,28 @@ element. Record those edges once and check later requests against them.
 Verify both the legal lazy cycle on the JVM and rejection of a second
 eager path with
 `go test -count=1 ./internal/driver -run '^TestMetroDeferredCycle$'`.
+
+## 0037 · Conditional Java callbacks
+
+Preserve an explicitly nullable parameter when a Java callback lambda
+is the result of a branch. The unsafe cases cover if, when and try.
+Check a safe conditional callback and the existing callback instance
+alongside them with
+`go test -count=1 ./internal/driver -run '^TestJavaArrayAndCallbackParameters$'`.
+
+## 0038 · Nullable delegate factory results
+
+Constrain the returned ReadWriteProperty by the declared property type.
+A factory whose value type is T? can satisfy a String? property with a
+non-nullable T. Check assignments of a string and null, plus inference
+inside an observable delegate's callback, with
+`go test -count=1 ./internal/driver -run '^TestMemberCalls$'`.
+
+## 0039 · Inline scope parents
+
+Keep a caller's local in its own scope when it ends at the same
+instruction as an inlined call. Map a copied lambda's defining scope to
+the corresponding marker in the caller. Compare local names against
+kotlinc for a trailing call and three nested calls across a library
+boundary with and without numbered library scopes. Run
+`go test -count=1 ./internal/driver -run '^(TestNumberedInlineScopes|TestNumberedInlineLibrary|TestSMAP)$'`.

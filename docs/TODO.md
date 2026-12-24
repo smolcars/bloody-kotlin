@@ -200,6 +200,20 @@ open item. All paths below the work folder are relative to
   with patch 0040 on both compilers. `logs/release02` records the new
   generation and binary digests. `logs/kotlin02` names the directory
   compared against `results/kc-0040`. No case or diagnostic changed.
+- [x] Rebuild the four Go apps on 0040. All 28 Kotlin tasks and all
+  5,178 tests passed again. Check the four `logs/*-gate1-0040` runs.
+  The Blood integration rejected stale outputs and both forced fallbacks.
+- [x] Fix the first review's lost range operand, unsafe callback, sparse
+  map clearing and duplicate names in sharded tests. All 22 interop
+  outcomes matched, including a second comparison of four outcomes
+  across two shards. A callback crossing an unrooted frame failed
+  explicitly. See `logs/after-sharding` and `logs/after-map-clear`.
+  The collector change matched 6,141 results in `logs/full03-compare`.
+  Recheck the whole suite after the map and sharding fixes.
+- [x] Check executable, generated source and reference digests around
+  the package comparison. Run the verified Go compiler as part of
+  Kotlin comparison. Seven package and three Kotlin comparator tests
+  passed. Keep the records in the private results directory.
 - [ ] Review the phase, report and clean up.
 
 ## 2c · Gate 2

@@ -17,6 +17,23 @@ class Outcomes(unittest.TestCase):
         self.blood = ["=== RUN   TestA", "=== RUN   TestA/sub", "--- SKIP: TestA/sub",
                       "--- PASS: TestA", "PASS"]
 
+    def test_package_inputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            binary = root / "main"
+            src = root / "app/gen/test.blood"
+            src.parent.mkdir(parents=True)
+            reference = root / "go.jsonl"
+            inputs = (src, root / "stays.txt", reference, binary)
+            for i, path in enumerate(inputs):
+                path.write_text(str(i))
+            saved = compare_packages.identity(binary, reference)
+            for i, path in enumerate(inputs):
+                path.write_text("changed")
+                self.assertNotEqual(saved, compare_packages.identity(binary, reference))
+                path.write_text(str(i))
+            self.assertEqual(saved, compare_packages.identity(binary, reference))
+
     def test_temporary_storage(self):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp).resolve()

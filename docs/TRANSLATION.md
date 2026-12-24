@@ -20,7 +20,9 @@ The table never evicts an entry and the runtime stops if it fills up.
 
 Run from the repository root. Set `GO_RESULTS` to the complete JSON lines
 from `go test -count=1 -json -timeout 30m ./...` on the same patched tree.
-The Gate 1 reference is `$BLOODY_KOTLIN_WORK/logs/go-check-0039.jsonl`.
+The Phase 2b reference is `$BLOODY_KOTLIN_WORK/logs/go-check-0040.jsonl`.
+The older Gate 1 run predates the two inline regressions. Generate a
+fresh reference after changing the Go patches.
 
 ```sh
 set -eu
@@ -109,7 +111,16 @@ ordinary reference gives the wrong answers on both checks.
 
 A function containing a call to `runtime.GC`, including a call inside a
 function literal, starts a traced scope. Its locals have addressable root
-slots. New objects go in a separate non-moving arena. A collection waits
+slots. Expression results use a separate linked list of temporary roots.
+A statement saves the head and restores it when done. This keeps a
+range operand alive across iterations and an earlier call argument alive
+while a later one collects. The function restores the previous head on
+return. An intervening translated function without root slots makes
+nested collection unsafe, so the runtime stops with a diagnostic. The
+guard includes library frames omitted from stack traces and is emitted
+only for programs that reach `runtime.GC`.
+
+New objects go in a separate non-moving arena. A collection waits
 for workers to be idle or at known safe waits, then traces roots, changed
 words in older storage and the objects they reach. Typed allocations
 carry a layout so numeric fields such as ZIP checksums cannot keep
@@ -128,7 +139,10 @@ cover cycles, global roots, maps, weak identity and interior pointers.
 shortcut: the collector supports the explicit collection sites used by
 kc. Extend root tracking before allowing arbitrary collection in nested
 calls or during concurrent work. Current locals remain roots through the
-scope and survivors stay pinned on return. Each top-level compiler test
+scope and survivors stay pinned on return. A collecting subtest cannot
+overlap a collecting parent on another goroutine. Abandoning a collecting
+test through a panic, `SkipNow` or `FailNow` can leave a scope active.
+These cases stop subsequent collection. Each top-level compiler test
 runs in a new process. The normal compiler uses a process per invocation
 and the bump allocator, with no automatic collection. Do not use a
 persistent compiler server for the app or conformance checks.
@@ -151,7 +165,10 @@ ws=$(python3 tools/translate.py "$@")
 python3 tools/compare_packages.py "$GO_RESULTS" "$ws/main"
 ```
 
-Keep the complete Go results and the per-package summaries. Delete each
+The comparator prints SHA-256 digests of the test executable, its generated
+sources including the escape list, and the reference JSON to standard error.
+It checks them again after the run. Keep that record with the complete
+Go results and per-package summaries. Delete each
 generated workspace once the result has been checked. Run lint separately
 as for the small build.
 
@@ -187,13 +204,16 @@ Go run. Keep raw logs private.
 python3 tools/compare_kotlin.py "$TMPDIR/kc-kotlin-tests" "$reports"
 ```
 
-This builds the Go test harness from the patched tree and passes it the
-absolute path of the checked Blood executable. It leaves `-kotlinc`
-unset. Four workers compile cases in fresh processes with `-serve=false`.
-Two JVMs execute box tests. The runner checks the pinned test checkout,
-compiler identity and reference inventory before starting. It prints
-the directory of fresh reports and compares all eight against Go byte
-for byte. This covers each case's classification and detail, diagnostic
+This verifies both installed compilers against their build records, builds
+the harness from the patched tree and checks the pinned test checkout and
+reference inventory. Four workers run the Go compiler with its usual
+server mode, then run the Blood executable in fresh processes with
+`-serve=false`. Both use absolute executable paths and leave `-kotlinc`
+unset. Two JVMs execute box tests. The output directory contains a separate
+build record and reports for each compiler. The fresh Go reports must
+match the earlier reference. All eight fresh Blood reports must match the
+fresh Go results byte for byte. Both compiler identities are checked again
+after the run. This covers each case's classification and detail, diagnostic
 marks, missed errors and warnings, misnamed errors, and unexpected errors
 and warnings. Use `python3 tools/test_compare_kotlin.py` to check missing
 reports, changed contents, missing cases and duplicate paths.

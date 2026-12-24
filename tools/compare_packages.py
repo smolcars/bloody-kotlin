@@ -2,11 +2,15 @@
 """Compare a translated test binary with per-test outcomes from go test -json."""
 import argparse
 from collections import Counter
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
+import sys
+
+from build_blood import generated
 
 from translate import source, valid_package, workspace
 
@@ -133,6 +137,12 @@ def test_environment(work):
                 GOENV="off", GOTOOLCHAIN="local", GOTELEMETRY="off")
 
 
+def identity(binary, reference):
+    return dict(binary=hashlib.sha256(binary.read_bytes()).hexdigest(),
+                generated=generated(binary.parent),
+                go_results=hashlib.sha256(reference.read_bytes()).hexdigest())
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("reference", type=Path)
@@ -142,14 +152,18 @@ def main():
     work = workspace()
     env = test_environment(work)
     kc = source(work)
+    binary = args.binary.resolve(strict=True)
+    inputs = identity(binary, args.reference)
+    print(json.dumps(inputs, sort_keys=True), file=sys.stderr, flush=True)
     with args.reference.open() as stream:
         expected = go_results(stream)
-    binary = args.binary.resolve(strict=True)
     for package in args.packages or sorted(expected):
         if package not in expected or not valid_package(kc, package):
             parser.error("Unrecognized package")
         actual = run_tests(binary, kc / package, dict(env, TEST_PACKAGE=package), expected[package])
         compare(package, expected[package], actual)
+    if inputs != identity(binary, args.reference):
+        raise ValueError("Package inputs changed during comparison")
 
 
 if __name__ == "__main__":

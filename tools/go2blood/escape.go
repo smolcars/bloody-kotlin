@@ -169,6 +169,10 @@ func (c *fn) boxedIn(room, value string, typ types.Type) string {
 // variable writes the creation of a Go variable that needs an address. It has one place in the frame,
 // also when a loop makes it many times.
 func (c *fn) variable(l *local, value string) string {
+	if c.collects {
+		size, _ := c.t.sizeof(l.typ)
+		return c.boxedIn(fmt.Sprintf("rt.gc_root(%d)", size), value, l.typ)
+	}
 	if l.stays && l.room == "" {
 		size, _ := c.t.sizeof(l.typ)
 		l.room, l.stays = c.room(size)

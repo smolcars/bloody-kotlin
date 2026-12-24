@@ -417,7 +417,7 @@ func (c *fn) assignMany(lhs []ast.Expr, rhs ast.Expr, define bool) {
 		vars[i] = c.isNew(l)
 		if vars[i] == nil && !isBlankIdent(l) {
 			direct = false
-		} else if v := vars[i]; v != nil && (c.vars.pointed[v] || c.vars.captured[v] && c.vars.assigned[v] || types.IsInterface(v.Type()) != types.IsInterface(from[i])) {
+		} else if v := vars[i]; v != nil && (c.collects || c.vars.pointed[v] || c.vars.captured[v] && c.vars.assigned[v] || types.IsInterface(v.Type()) != types.IsInterface(from[i])) {
 			direct = false
 		}
 	}

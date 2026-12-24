@@ -167,10 +167,20 @@ open item. All paths below the work folder are relative to
   and all 1,848 reference trees matched. Bound large test runs by
   comparing the top-level inventory before splitting subtests. Six
   comparator tests passed, including missing and duplicate cases.
-- [ ] Implement collection and weak references for the four memory tests.
-  The driver retained 105 MB across eight compilations in the first run.
+- [x] Implement [explicit collection and weak references](TRANSLATION.md#explicit-collection).
+  The driver initially retained 105 MB across eight compilations. All
+  four memory tests passed in a focused build. The unchanged 4 MiB
+  growth limit passed ten more runs. Check `logs/managed13-repeat-*`.
+  The final boundary suite matched all 15 results, including a retained
+  buffer large enough to fail that threshold. Check `logs/weak-after2`.
 - [ ] Verify a clean Blood build and reproducible translation.
-- [ ] Match per-test results on kc's tests, Kotlin box tests and diagnostics.
+- [x] Compare all 23 packages against the Gate 1 Go JSON. The release test
+  binary matched 5,650 passes and 489 existing skips with zero differences
+  across 799 top-level tests and their subtests. See `logs/full01-compare`.
+  All 17 runtime tests and the workspace check passed. Lint reported 693
+  unused generated locals and four sleeps in tests. The test build used
+  7,709 MiB peak sampled process-tree RSS and took 98.65 seconds.
+- [ ] Match per-case results on Kotlin box tests and diagnostics.
 - [ ] Review the phase, report and clean up.
 
 ## 2c · Gate 2

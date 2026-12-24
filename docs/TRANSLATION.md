@@ -97,3 +97,60 @@ only, extend them if kc needs Go library frames or all goroutines.
 
 The compiler command, driver, conformance harness, analysis, analysis/ka,
 kaops and psi test packages are part of the full suite in phase 2b.
+
+## Explicit collection
+
+Four compiler tests use Go's explicit garbage collection to check object
+lifetimes. The driver warms the class path, measures live allocations,
+compiles another eight times and checks for growth over 4 MiB. The
+analysis packages use weak references to detect retained syntax and
+symbols. Counting resident pages or treating a weak pointer as an
+ordinary reference gives the wrong answers on both checks.
+
+A function containing a call to `runtime.GC`, including a call inside a
+function literal, starts a traced scope. Its locals have addressable root
+slots. New objects go in a separate non-moving arena. A collection waits
+for workers to be idle or at known safe waits, then traces roots, changed
+words in older storage and the objects they reach. Typed allocations
+carry a layout so numeric fields such as ZIP checksums cannot keep
+unrelated objects alive. Untyped storage is scanned conservatively.
+The runtime follows both aligned and interior pointers. It clears dead
+weak tokens before recycling blocks. A later allocation at the same
+address gets a new identity.
+
+`HeapAlloc` in a scope counts the original heap reservation in use at
+entry plus live Go blocks rounded to their allocation sizes. Worker and
+frame storage acquired during the scope stays outside this count. Use
+external measurements for resident memory. The boundary tests retain a
+6 MiB buffer and release it to check both directions. Other fixtures
+cover cycles, global roots, maps, weak identity and interior pointers.
+
+shortcut: the collector supports the explicit collection sites used by
+kc. Extend root tracking before allowing arbitrary collection in nested
+calls or during concurrent work. Current locals remain roots through the
+scope and survivors stay pinned on return. Each top-level compiler test
+runs in a new process. The normal compiler uses a process per invocation
+and the bump allocator, with no automatic collection. Do not use a
+persistent compiler server for the app or conformance checks.
+
+## All compiler packages
+
+Append the remaining seven packages to the sixteen listed above. For
+the full test build, use the release settings and compare without a
+package list. This checks every package with tests in the Go run. The
+runner checks the translated inventory first. It splits large tests using
+the harness's subtest sharding and requires the same parent result in
+each shard. Every subtest must occur exactly once across the shards.
+
+```sh
+set -eu
+set -- "$@" analysis analysis/ka bench/conformance cmd/kc internal/driver internal/kaops psi
+ws=$(python3 tools/translate.py "$@")
+(cd "$ws" && blood test && blood check)
+(cd "$ws" && blood build app.main --release --lto thin -o "$ws/main")
+python3 tools/compare_packages.py "$GO_RESULTS" "$ws/main"
+```
+
+Keep the complete Go results and the per-package summaries. Delete each
+generated workspace once the result has been checked. Run lint separately
+as for the small build.

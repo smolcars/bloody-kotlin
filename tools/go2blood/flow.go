@@ -160,7 +160,7 @@ func (c *fn) rangeStmt(s *ast.RangeStmt, label string) {
 	// The loop's own variable can count if the body does not change it.
 	counter := func(typ types.Type, first string) string {
 		if key != nil {
-			if v := c.isNew(key); v != nil && !c.vars.assigned[v] && !c.vars.pointed[v] {
+			if v := c.isNew(key); v != nil && !c.collects && !c.vars.assigned[v] && !c.vars.pointed[v] {
 				l := c.declare(v)
 				key = nil
 				c.busy = append(c.busy, l.name)

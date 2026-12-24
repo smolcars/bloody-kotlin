@@ -364,13 +364,13 @@ func (t *Translator) emitStruct(s *Struct) {
 			fmt.Fprintf(b, "    %s: %s = %s,\n", fd.name, t.typ(fd.typ), t.zeroField(fd.typ))
 			continue
 		}
-		if natural := roundUp(off, t.naturalAlign(fd.typ)); natural < fd.off {
+		if off < fd.off {
 			pad(fd.off)
 		}
 		fmt.Fprintf(b, "    %s: %s = %s,\n", fd.name, t.typ(fd.typ), t.zeroField(fd.typ))
 		off = fd.off + fd.size
 	}
-	if roundUp(off, t.naturalAlign(s.typOf())) < s.size {
+	if off < s.size {
 		pad(s.size)
 	}
 	fmt.Fprintf(b, "}\n")
@@ -380,7 +380,7 @@ func (t *Translator) emitStruct(s *Struct) {
 	q := s.qualified()
 	fmt.Fprintf(b, "@inline(always)\npub fn %s.get_(p: %s) -> %s needs { rt.Go } { rt.load<%s>(rt.addr(p.h)) }\n", h, h, q, q)
 	fmt.Fprintf(b, "@inline(always)\npub fn %s.set_(p: %s, v: %s) needs { rt.Go } { rt.store<%s>(rt.addr(p.h), v) }\n", h, h, q, q)
-	fmt.Fprintf(b, "@inline(always)\npub fn %s.new_(v: %s) -> %s needs { rt.Go } {\n    let p = %s { h: rt.alloc(%d) }\n    p.set_(v)\n    p\n}\n", h, q, h, h, s.size)
+	fmt.Fprintf(b, "@inline(always)\npub fn %s.new_(v: %s) -> %s needs { rt.Go } {\n    let p = %s { h: rt.typed(%d, %s) }\n    p.set_(v)\n    p\n}\n", h, q, h, h, s.size, t.gcLayout(s.typOf()))
 	for _, path := range s.accOrder {
 		a := s.accessors[path]
 		typ := t.typ(a.typ)

@@ -42,7 +42,8 @@ func NumCgoCall() int64 { return 0 }
 //blood:rt.yield_now
 func Gosched()
 
-func GC() {}
+//blood:rt.collect
+func GC()
 
 func Breakpoint() {}
 
@@ -80,7 +81,7 @@ type MemStats struct {
 	EnableGC, DebugGC                                                  bool
 }
 
-//blood:rt.native.memory_used
+//blood:rt.heap_live
 func memoryUsed() uint64
 
 func ReadMemStats(m *MemStats) {

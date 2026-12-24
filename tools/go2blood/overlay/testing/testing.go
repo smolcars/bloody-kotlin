@@ -184,12 +184,18 @@ func (c *common) call(f func()) {
 		f()
 		c.end <- true
 	}()
+	gcWait(true)
 	<-c.end
+	gcWait(false)
 }
+
+//blood:rt.gc_wait
+func gcWait(waiting bool)
 
 // giveUp ends the function that call runs.
 func (c *common) giveUp() {
 	c.end <- false
+	gcWait(true)
 	select {}
 }
 

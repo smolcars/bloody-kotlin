@@ -1,0 +1,303 @@
+/// Scoped, non-moving collection for explicit runtime.GC calls. Normal
+/// compiler processes keep the per-thread bump allocator. In a traced
+/// scope all new Go allocations use blocks in a separate address range.
+/// Only one goroutine may collect, with other workers at safe wait points.
+///
+/// One metadata word per allocation holds its size in 8-byte units and
+/// flags, followed by a link for either the mark stack or a free list.
+/// Zero links are unmarked. The mark stack ends at 1. An interior marker
+/// every 256 bytes bounds the backwards search for an allocation's start.
+/// shortcut: a 1 GiB traced arena with a snapshot of up to 256 MiB of
+/// pre-existing heap, revisit before enabling collection in a server.
+namespace rt
+
+priv const GC_LOCK: u64 = 0x11000
+priv const GC_ACTIVE: u64 = 0x11004
+priv const GC_END: u64 = 0x11008
+priv const PRIOR: u64 = 0x7_3000_0000
+priv const GC_LIVE: u64 = 0x11018
+priv const GC_LIST: u64 = 0x11020
+priv const GC_OLDER: u64 = 0x11028
+priv const GC_OWNER: u64 = 0x11030
+priv const GC_WAITING: u64 = 0x11038
+priv const GC_FREE: u64 = 0x11100
+priv const GC_BASE: u64 = 0x6_a000_0000
+priv const GC_META: u64 = GC_BASE + 0x4000_0000
+priv const DEAD: u32 = 0x8000_0000
+priv const ROOT: u32 = 0x4000_0000
+priv const BYTES: u32 = 0x2000_0000
+priv const INTERIOR: u32 = 0x1000_0000
+priv const UNITS: u32 = 0x0fff_ffff
+priv const WEAK: u64 = GC_META + 0x4000_0000
+priv const GC_FIELDS: u64 = 0x7_9000_0000
+priv const WEAK_SIZE: u64 = 0x100000
+
+@inline(always)
+priv fn collecting() -> bool needs { std.Unsafe } { atomic_load_u32(GC_ACTIVE) != 0 }
+
+@inline(always)
+priv fn gc_address(at: u64) -> bool { at >= GC_BASE && at < GC_META }
+
+@inline(always)
+@overflow(wrap)
+priv fn meta(at: u64) -> u64 { GC_META + (at - GC_BASE) }
+
+@overflow(wrap)
+pub fn gc_begin() needs { Go } {
+    lock(GC_LOCK)
+    if !collecting() {
+        if heap_used() >= GC_BASE { fatal("rt: no room for traced heap\n") }
+        if load<u64>(GC_END) == 0 {
+            if std.os.target() is .Windows { commit(WEAK, WEAK_SIZE * 8, 4) }
+            atomic_store_u64(GC_END, GC_BASE)
+        }
+        let cutoff = heap_used()
+        // No address in the new range could be live at entry. A snapshot
+        // excludes unchanged words in tables and raw data whose bit
+        // patterns could otherwise look like handles in the new range.
+        if cutoff > 0x1000_0000 { fatal("rt: collection scope starts too late\n") }
+        store<u64>(GC_OLDER, cutoff)
+        if std.os.target() is .Windows { commit(PRIOR, cutoff, 4) }
+        copy_mem(PRIOR + DATA, DATA, cutoff - DATA)
+        store<u64>(GC_OWNER, load<u64>(tb(TB_GOID)))
+    }
+    if load<u64>(GC_OWNER) != load<u64>(tb(TB_GOID)) { fatal("rt: overlapping collector scopes\n") }
+    let _ = atomic_add_u32(GC_ACTIVE, 1)
+    unlock(GC_LOCK)
+}
+
+@overflow(wrap)
+pub fn gc_end() needs { Go } {
+    lock(GC_LOCK)
+    if atomic_add_u32(GC_ACTIVE, 0xffff_ffff) == 0 {
+        // Subsequent calls may retain objects through their callers.
+        let i = GC_BASE
+        while i < load<u64>(GC_END) {
+            let flags = load<u32>(meta(i))
+            if flags & DEAD == 0 { store<u32>(meta(i), flags | ROOT) }
+            i += (flags & UNITS).to_u64() * 8
+        }
+    }
+    unlock(GC_LOCK)
+}
+
+priv fn raw_bytes(n: u64) -> u32 needs { Go } {
+    if collecting() { managed(n, BYTES) } else { alloc(n) }
+}
+
+priv fn elements(n: u64, size: u64) -> u32 needs { Go } {
+    if size < 4 { raw_bytes(n * size) } else { alloc(n * size) }
+}
+
+@overflow(wrap)
+pub fn typed(bytes: u64, layout: Str) -> u32 needs { Go } {
+    if !collecting() { return alloc(bytes) }
+    let h = managed(bytes, 0)
+    copy_mem(GC_FIELDS + ((addr(h) - GC_BASE) >> 3), layout.addr(), layout.len().to_u64())
+    h
+}
+
+pub fn gc_root(bytes: u64) -> u32 needs { Go } { managed(bytes, ROOT) }
+
+@overflow(wrap)
+priv fn managed(bytes: u64, flag: u32) -> u32 needs { Go } {
+    let k = size_class(bytes)
+    if k > 30 { fatal("rt: allocation exceeds traced heap\n") }
+    let size = 1u64 << k
+    let slot = GC_FREE + k * 4
+    lock(GC_LOCK)
+    let h = load<u32>(slot)
+    if h == 0 {
+        let at = load<u64>(GC_END)
+        let end = at + size
+        if end > GC_META { fatal("rt: traced heap exhausted\n") }
+        if std.os.target() is .Windows {
+            commit(at, size, 4)
+            commit(meta(at), size, 4)
+            commit(GC_FIELDS + ((at - GC_BASE) >> 3), size >> 3, 4)
+        }
+        h = (at >> 3).to_u32()
+        atomic_store_u64(GC_END, end)
+    } else {
+        store<u32>(slot, load<u32>(meta(addr(h)) + 4))
+        zero_mem(addr(h), size)
+        zero_mem(GC_FIELDS + ((addr(h) - GC_BASE) >> 3), size >> 3)
+    }
+    let delta: u64 = 256
+    while delta < size {
+        store<u32>(meta(addr(h) + delta), INTERIOR | (delta >> 3).to_u32())
+        delta += 256
+    }
+    store<u32>(meta(addr(h)), flag | (size >> 3).to_u32())
+    store<u32>(meta(addr(h)) + 4, 0)
+    store<u64>(GC_LIVE, load<u64>(GC_LIVE) + size)
+    unlock(GC_LOCK)
+    h
+}
+
+/// Count the pre-existing heap and unswept Go blocks. Additional chunks
+/// for native workers and frame stacks are not managed Go allocations.
+@overflow(wrap)
+pub fn heap_live() -> u64 needs { Go } {
+    lock(GC_LOCK)
+    let n = load<u64>(GC_LIVE) + (if collecting() { load<u64>(GC_OLDER) } else { heap_used() })
+    unlock(GC_LOCK)
+    n
+}
+
+@overflow(wrap)
+priv fn object_start(at: u64) -> u64 needs { std.Unsafe } {
+    let i = at & ~7u64
+    while load<u32>(meta(i)) == 0 { i -= 8 }
+    let marker = load<u32>(meta(i))
+    if marker & INTERIOR != 0 { return i - (marker & UNITS).to_u64() * 8 }
+    i
+}
+
+@overflow(wrap)
+priv fn shade(at: u64, end: u64) needs { std.Unsafe } {
+    if at < GC_BASE || at >= end { return }
+    let i = object_start(at)
+    let m = meta(i)
+    if load<u32>(m) & DEAD != 0 || load<u32>(m + 4) != 0 { return }
+    store<u32>(m + 4, load<u32>(GC_LIST))
+    store<u32>(GC_LIST, (i >> 3).to_u32())
+}
+
+@overflow(wrap)
+priv fn scan(from: u64, to: u64, end: u64) needs { std.Unsafe } {
+    let i = from
+    while i < to {
+        if gc_address(i) && load<u8>(GC_FIELDS + ((i - GC_BASE) >> 3)) == 48 { i += 8; continue }
+        let x = load<u64>(i)
+        if i < load<u64>(GC_OLDER) && x == load<u64>(PRIOR + i) { i += 8; continue }
+        // Either handle in a word, a slice offset or a packed string.
+        shade(addr(x.to_u32()), end)
+        shade(addr((x >> 32).to_u32()), end)
+        shade(x, end)
+        shade(x >> 28, end)
+        i += 8
+    }
+}
+
+// A waiting test runner, the timer service and terminated threads keep
+// no managed references solely in registers. Other waiters are unsafe.
+pub fn gc_wait(waiting: bool) needs { Go } {
+    store<u32>(tb(TB_GC_WAIT), if waiting { 1 } else { 0 })
+}
+
+@overflow(wrap)
+priv fn can_collect() -> bool needs { std.Unsafe } {
+    if load<u32>(ST_SCHED + AT_RUNNING) != 1 || load<u32>(ST_SCHED + AT_FIRST) != 0 { return false }
+    let n = load<u32>(GC_WAITING)
+    let worker = load<u32>(ST_SCHED + AT_IDLE)
+    while worker != 0 {
+        n += 1
+        worker = load<u32>(addr(worker) + TB_IDLE)
+    }
+    n == load<u32>(ST_SCHED + AT_THREADS)
+}
+
+@overflow(wrap)
+pub fn collect() needs { Go } {
+    if !collecting() || load<u64>(GC_OWNER) != load<u64>(tb(TB_GOID)) {
+        fatal("rt: collection outside a traced call\n")
+    }
+    let start = monotonic()
+    loop {
+        lock(ST_SCHED)
+        if can_collect() { break }
+        unlock(ST_SCHED)
+        if monotonic() - start > 100000000 { fatal("rt: collection requires idle workers\n") }
+        yield_now()
+    }
+    lock(GC_LOCK)
+    let end = load<u64>(GC_END)
+    store<u32>(GC_LIST, 1)
+    // The caller and idle workers own no active OS calls. Drop their
+    // scratch buffers here. A worker lazily acquires one on its next call.
+    let thread = Thread.block()
+    while thread != 0 {
+        let base_ = addr(thread)
+        store<u64>(base_ + TB_TAIL, 0)
+        zero_mem(base_ + TB_PAIR, 16)
+        zero_mem(base_ + TB_TEMP, TB_TEMP_BYTES)
+        store<u32>(base_ + TB_OS, 0)
+        thread = if thread == Thread.block() { load<u32>(ST_SCHED + AT_IDLE) } else { load<u32>(base_ + TB_IDLE) }
+    }
+    scan(DATA, heap_used(), end)
+    let i = GC_BASE
+    while i < end {
+        let flags = load<u32>(meta(i))
+        if flags & ROOT != 0 { shade(i, end) }
+        i += (flags & UNITS).to_u64() * 8
+    }
+    while load<u32>(GC_LIST) != 1 {
+        i = addr(load<u32>(GC_LIST))
+        let slot = meta(i) + 4
+        store<u32>(GC_LIST, load<u32>(slot))
+        store<u32>(slot, 1)
+        let flags = load<u32>(meta(i))
+        if flags & BYTES == 0 { scan(i, i + (flags & UNITS).to_u64() * 8, end) }
+    }
+    for j in 0u64..WEAK_SIZE {
+        let slot = WEAK + j * 8
+        let at = load<u64>(slot)
+        if at >= GC_BASE && at < end && load<u32>(meta(object_start(at)) + 4) == 0 {
+            store<u64>(slot, 1)
+        }
+    }
+    i = GC_BASE
+    let remaining: u64 = 0
+    while i < end {
+        let m = meta(i)
+        let flags = load<u32>(m)
+        let size = (flags & UNITS).to_u64() * 8
+        if flags & DEAD == 0 {
+            if load<u32>(m + 4) == 0 {
+                let slot = GC_FREE + size_class(size) * 4
+                store<u32>(m, flags | DEAD)
+                store<u32>(m + 4, load<u32>(slot))
+                store<u32>(slot, (i >> 3).to_u32())
+            } else {
+                store<u32>(m + 4, 0)
+                remaining += size
+            }
+        }
+        i += size
+    }
+    store<u64>(GC_LIVE, remaining)
+    unlock(GC_LOCK)
+    unlock(ST_SCHED)
+}
+
+/// Tokens identify an allocation for life. A dead slot becomes a tombstone
+/// so reuse of the same address cannot resurrect an earlier weak reference.
+@overflow(wrap)
+pub fn weak_register(at: u64) -> u64 needs { Go } {
+    if at == 0 { return 0 }
+    if atomic_load_u64(GC_END) == 0 {
+        lock(GC_LOCK)
+        if load<u64>(GC_END) == 0 {
+            if heap_used() >= GC_BASE { fatal("rt: no room for weak references\n") }
+            if std.os.target() is .Windows { commit(WEAK, WEAK_SIZE * 8, 4) }
+            atomic_store_u64(GC_END, GC_BASE)
+        }
+        unlock(GC_LOCK)
+    }
+    let j = ((at >> 3) * 0x9e3779b97f4a7c15) >> 44
+    for _ in 0u64..WEAK_SIZE {
+        let slot = WEAK + j * 8
+        if atomic_cas_u64(slot, 0, at) || atomic_load_u64(slot) == at { return j + 1 }
+        j = (j + 1) & (WEAK_SIZE - 1)
+    }
+    fatal("rt: weak reference table full\n")
+    0
+}
+
+@overflow(wrap)
+pub fn weak_value(token: u64) -> u64 needs { Go } {
+    if token == 0 { return 0 }
+    let at = atomic_load_u64(WEAK + (token - 1) * 8)
+    if at == 1 { 0 } else { at }
+}

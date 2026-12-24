@@ -77,7 +77,7 @@ func (c *fn) liftBody(node ast.Node, typ *ast.FuncType, body *ast.BlockStmt, sig
 	c.top.lits++
 	name := fmt.Sprintf("%s_f%d", c.top.name, c.top.lits)
 	in := &fn{
-		t: c.t, pkg: c.pkg, ns: c.ns, name: name, subst: c.subst, parent: c, top: c.top,
+		t: c.t, pkg: c.pkg, ns: c.ns, name: name, subst: c.subst, parent: c, top: c.top, collects: c.collects && c.callsGC(body),
 		sig: sig, locals: map[*types.Var]*local{}, vars: c.vars, hoisted: map[ast.Expr]string{}, depth: 1, yields: y, framed: true,
 	}
 	params := []string{"env: u32"}
@@ -115,6 +115,9 @@ func (c *fn) liftBody(node ast.Node, typ *ast.FuncType, body *ast.BlockStmt, sig
 	typs := append([]types.Type{types.Typ[types.Uint32]}, varTypes(sig.Params())...)
 	bodyName, results := in.splitResults(&b, name, params, typs, sig)
 	fmt.Fprintf(&b, "@overflow(wrap)\npub fn %s(%s)%s needs { rt.Go } {\n", bodyName, strings.Join(params, ", ")+results, in.resultText())
+	if in.collects {
+		b.WriteString("    rt.gc_begin()\n    defer { rt.gc_end() }\n")
+	}
 	b.WriteString(in.traceFrame(node.Pos()))
 	b.WriteString(in.openFrame())
 	b.WriteString(environment.loads())

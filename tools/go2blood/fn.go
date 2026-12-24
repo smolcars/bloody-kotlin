@@ -13,13 +13,14 @@ import (
 
 // fn is one Blood function while it is written: a Go function or a function literal in one.
 type fn struct {
-	t      *Translator
-	pkg    *Package
-	ns     string
-	name   string // for the names of the literals inside
-	subst  Subst
-	parent *fn
-	top    *fn
+	collects bool
+	t        *Translator
+	pkg      *Package
+	ns       string
+	name     string // for the names of the literals inside
+	subst    Subst
+	parent   *fn
+	top      *fn
 
 	sig        *types.Signature
 	results    []*types.Var // named results
@@ -174,6 +175,7 @@ func (t *Translator) function(f *Func, k *known) {
 		c.known = k.ids
 	}
 	c.vars = c.analyze(f.Decl)
+	c.collects = c.callsGC(f.Decl.Body)
 	c.comments = commentsIn(f.Pkg, f.Decl)
 	c.sig = t.prog.apply(f.Subst, types.NewSignatureType(nil, nil, nil, sig.Params(), sig.Results(), false)).(*types.Signature)
 
@@ -201,6 +203,9 @@ func (t *Translator) function(f *Func, k *known) {
 	}
 	name, results := c.splitResults(&out.body, name, in, append(typs, varTypes(c.sig.Params())...), c.sig)
 	fmt.Fprintf(&out.body, "@overflow(wrap)\npub fn %s(%s)%s needs { rt.Go } {\n", name, strings.Join(in, ", ")+results, c.resultText())
+	if c.collects {
+		out.body.WriteString("    rt.gc_begin()\n    defer { rt.gc_end() }\n")
+	}
 	out.body.WriteString(c.traceFrame(f.Decl.Pos()))
 	out.body.WriteString(c.openFrame())
 	out.body.WriteString(c.withEnds())
@@ -296,6 +301,10 @@ func (c *fn) boxed(value string, typ types.Type) string {
 		s.needNew = true
 		return fmt.Sprintf("%sPtr.new_(%s)", s.qualified(), value)
 	}
+	if _, ok := typ.Underlying().(*types.Array); ok {
+		size, _ := c.t.sizeof(typ)
+		return c.boxedIn(fmt.Sprintf("rt.typed(%d, %s)", size, c.t.gcLayout(typ)), value, typ)
+	}
 	return fmt.Sprintf("rt.Ptr.new<%s>(%s)", c.t.typ(typ), value)
 }
 
@@ -310,7 +319,7 @@ func (c *fn) declare(v *types.Var) *local {
 		name = strings.TrimPrefix(name, "r#") + c.tempName()
 	}
 	l := &local{name: name, typ: c.t.prog.apply(c.subst, v.Type())}
-	l.boxed = c.vars.pointed[v] || c.vars.captured[v] && c.vars.assigned[v]
+	l.boxed = c.collects || c.vars.pointed[v] || c.vars.captured[v] && c.vars.assigned[v]
 	l.stays = l.boxed && c.variableStays(v)
 	c.locals[v] = l
 	return l

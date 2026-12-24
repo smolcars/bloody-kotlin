@@ -1,0 +1,180 @@
+diff --git a/internal/check/checker.go b/internal/check/checker.go
+index 181fb3484445f356853d0086eef73c89486ddb73..41e19342a4d394e1e364f339ebfd4384462561db 100644
+--- a/internal/check/checker.go
++++ b/internal/check/checker.go
+@@ -33,6 +33,7 @@ type loopCtx struct {
+ 
+ // Checker checks one file. Only one goroutine uses a Checker at a time.
+ type Checker struct {
++	metroOpaque map[syntax.Pos]map[string]*types.ClassSym
+ 	// quiet counts the quietly calls under way, in which the checker
+ 	// records nothing (see recorder).
+ 	quiet int
+diff --git a/internal/check/metro.go b/internal/check/metro.go
+index 4ff2313fcfbc0157019e3f634341976bee05d06c..c426797ac45f91feb6b9f0a36eb68c18293b2ecf 100644
+--- a/internal/check/metro.go
++++ b/internal/check/metro.go
+@@ -42,6 +42,9 @@ import (
+ 
+ // MetroPlan is what the plugin adds to a module, computed by PlanMetro.
+ type MetroPlan struct {
++	// opaque records provider result types that generated graph code
++	// forwards between library methods without needing their members.
++	opaque map[string]map[string]*types.ClassSym
+ 	// members are the Kotlin members to add to classes, by internal name.
+ 	members map[string][]string
+ 	// supers are supertypes to add to classes, by internal name.
+@@ -360,6 +363,14 @@ func (c *Checker) metroInsert() {
+ 				cd.Supers = append(cd.Supers, &syntax.SuperType{Type: ref})
+ 			}
+ 			if srcs := plan.members[name]; len(srcs) > 0 {
++				if opaque := plan.opaque[name]; opaque != nil {
++					// parseMembers anchors all the generated positions at
++					// the class keyword. No source expression shares it.
++					if c.metroOpaque == nil {
++						c.metroOpaque = make(map[syntax.Pos]map[string]*types.ClassSym)
++					}
++					c.metroOpaque[cd.P] = opaque
++				}
+ 				members, err := parseMembers(c.file.Path, cd.P, strings.Join(srcs, "\n"))
+ 				if err != nil {
+ 					c.errorf(cd.P, "", "metro: %v\n%s", err, strings.Join(srcs, "\n"))
+diff --git a/internal/check/metrograph.go b/internal/check/metrograph.go
+index e8e2f7a0835cb657a2becaeaaea5c1d4193d6f79..8faf782e87b310b43322f4e50fedb045c8cfce87 100644
+--- a/internal/check/metrograph.go
++++ b/internal/check/metrograph.go
+@@ -2359,6 +2359,18 @@ func (gr *mGraph) fun(b *mBinding, vwrap []mWrap) string {
+ 		return ""
+ 	}
+ 	gr.stack = gr.stack[:len(gr.stack)-1]
++	if b.t.K == types.Class && isMissingDep(b.t.C) && b.t.A == nil {
++		// A provider may return a dependency its module keeps off
++		// consumers' compile paths. Retain the descriptor from metadata.
++		plan := gr.m.plan
++		if plan.opaque == nil {
++			plan.opaque = make(map[string]map[string]*types.ClassSym)
++		}
++		if plan.opaque[gr.g.Name] == nil {
++			plan.opaque[gr.g.Name] = make(map[string]*types.ClassSym)
++		}
++		plan.opaque[gr.g.Name][missingName(b.t.C)] = b.t.C
++	}
+ 	ts, ok := kotlinTypeSrc(b.t)
+ 	if !ok {
+ 		gr.unsupported("kc can't name %s", b.t)
+diff --git a/internal/check/missingdep.go b/internal/check/missingdep.go
+index cafc3e2fa01ec283906d25600567bd755ed65df6..c1cef5ed48d1e851414bd68a66b4613013500425 100644
+--- a/internal/check/missingdep.go
++++ b/internal/check/missingdep.go
+@@ -259,6 +259,11 @@ func (c *Checker) missingDependencies() {
+ 		return ms
+ 	}
+ 	report := func(p syntax.Pos, s missingSet) {
++		if opaque := c.metroOpaque[p]; opaque != nil {
++			s = slices.DeleteFunc(slices.Clone(s), func(cls *types.ClassSym) bool {
++				return opaque[missingName(cls)] == cls
++			})
++		}
+ 		if len(s) == 0 || reported[p] {
+ 			return
+ 		}
+diff --git a/internal/check/typeref.go b/internal/check/typeref.go
+index 4267a7f1a598014aeb8a374e89037260a6484f10..b4bc804e00f41293de55fa16cceb80302b9c05cf 100644
+--- a/internal/check/typeref.go
++++ b/internal/check/typeref.go
+@@ -45,6 +45,13 @@ func (c *Checker) resolveType(ref *syntax.TypeRef) types.Type {
+ 
+ // resolveTypeRef is resolveType without the type's DSL markers.
+ func (c *Checker) resolveTypeRef(ref *syntax.TypeRef) types.Type {
++	if opaque := c.metroOpaque[ref.P][ref.Name]; opaque != nil {
++		t := types.ClassType(opaque)
++		if ref.Nullable {
++			return t.Nullable()
++		}
++		return t
++	}
+ 	if ref.Known != nil {
+ 		if ref.Known.K == types.Invalid {
+ 			// The annotations of a type syntax errors leave out,
+diff --git a/internal/driver/metrohidden_regression_test.go b/internal/driver/metrohidden_regression_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..543bdc4ed4eb6bf1d733f44a738aded80cee7da6
+--- /dev/null
++++ b/internal/driver/metrohidden_regression_test.go
+@@ -0,0 +1,37 @@
++package driver
++
++import (
++	"os"
++	"os/exec"
++	"strings"
++	"testing"
++)
++
++func TestMetroImplementationDependency(t *testing.T) {
++	rt, _ := metroJars()
++	if rt == "" || stdlib() == "" {
++		t.Skip("need Kotlin standard library and Metro runtime")
++	}
++	const dir = "testdata/metrohidden/"
++	base := []string{stdlib(), rt}
++	compile := func(name string, cp []string) string {
++		t.Helper()
++		out := t.TempDir()
++		opts := Options{OutDir: out, ModuleName: name, ClassPath: cp, Metro: true, JVMTarget: "17"}
++		if err := Compile([]string{dir + name + ".kt"}, opts); err != nil {
++			t.Fatalf("%s: %v", name, err)
++		}
++		return out
++	}
++	backend := compile("Backend", base)
++	store := compile("Store", append(base, backend))
++	visible := append(base, store)
++	graph := compile("StoreGraph", visible)
++	// The implementation module only joins the app at runtime.
++	cp := strings.Join(append(visible, graph, backend), string(os.PathListSeparator))
++	if b, err := exec.Command("java", "-XX:-UsePerfData", "-Xverify:all", "-cp", cp, "StoreGraphKt").CombinedOutput(); err != nil {
++		t.Fatalf("run graph: %v\n%s", err, b)
++	}
++	files := []string{dir + "StoreAccess.kt"}
++	checkErrors(t, files, Compile(files, Options{OutDir: t.TempDir(), ClassPath: visible, Metro: true, JVMTarget: "17"}))
++}
+diff --git a/internal/driver/testdata/metrohidden/Backend.kt b/internal/driver/testdata/metrohidden/Backend.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..ffb5c041f659d940062c399e86425541929fe368
+--- /dev/null
++++ b/internal/driver/testdata/metrohidden/Backend.kt
+@@ -0,0 +1,2 @@
++package db
++class Backend(val id: Int)
+diff --git a/internal/driver/testdata/metrohidden/Store.kt b/internal/driver/testdata/metrohidden/Store.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..5d507abdc6837d517d0ac835694da7dfa1ffde2b
+--- /dev/null
++++ b/internal/driver/testdata/metrohidden/Store.kt
+@@ -0,0 +1,8 @@
++package store
++import db.Backend
++import dev.zacsweers.metro.*
++@ContributesTo(AppScope::class)
++interface Store {
++    @Provides @SingleIn(AppScope::class) fun backend(): Backend = Backend(6)
++    @Provides fun size(backend: Backend): Int = backend.id
++}
+diff --git a/internal/driver/testdata/metrohidden/StoreAccess.kt b/internal/driver/testdata/metrohidden/StoreAccess.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..1fa4c00a8de7ed0167db9dbd13e8374b1161c448
+--- /dev/null
++++ b/internal/driver/testdata/metrohidden/StoreAccess.kt
+@@ -0,0 +1,2 @@
++import store.Store
++fun consume(store: Store) = store.backend() // ERROR cannot access class 'db.Backend'
+diff --git a/internal/driver/testdata/metrohidden/StoreGraph.kt b/internal/driver/testdata/metrohidden/StoreGraph.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..5c6e3b26f790f65e0dda091afa23a6c13197a4aa
+--- /dev/null
++++ b/internal/driver/testdata/metrohidden/StoreGraph.kt
+@@ -0,0 +1,3 @@
++import dev.zacsweers.metro.*
++@DependencyGraph(AppScope::class) interface StoreGraph { val size: Int }
++fun main() { check(createGraph<StoreGraph>().size == 6) }

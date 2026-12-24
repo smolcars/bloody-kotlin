@@ -179,3 +179,18 @@ when the companion loads first. Check JVM execution with a dependency
 compiled by kc and with one compiled by kotlinc and Metro, plus a
 negative check for source access.
 Run `go test -count=1 ./internal/driver -run '^TestMetro(PrivateInjection|KotlinInjector)$'`.
+
+## 0024 · Forwarding a provider result across modules
+
+Preserve the JVM descriptor of an implementation dependency as the
+generated Metro graph passes an instance from one provider to another.
+A source-level call using the missing type still fails. Check the
+three modules with the dependency available only at runtime to the app
+using `go test -count=1 ./internal/driver -run '^TestMetroImplementationDependency$'`.
+
+## 0025 · Nested constructor inference
+
+Let a pending constructor lambda use the expected type supplied by the
+outer call when the intermediate lambda is still being inferred.
+Exercise a String member in the innermost lambda and verify its result
+with `go test -count=1 ./internal/driver -run '^TestJvmResults$/^NestedBox$'`.

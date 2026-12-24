@@ -83,6 +83,10 @@ open item. All paths below the work folder are relative to
   tests with 489 existing skips. All eight JetBrains reports matched.
   The app still needs a provider with a runtime-only type and inference
   inside nested calls. A successful app build and tests remain open.
+- [x] Patches 0024–0025 build Mihon debug with 20 Kotlin tasks, 1,323
+  source inputs and all 151 tests passing. The Go suite passed 5,637
+  tests with 489 existing skips. The eight JetBrains reports matched.
+  Rerun with noah and LibreTube once Wikipedia passes.
 - [ ] Reproduce and patch each blocking compiler bug in Go. List upstream candidates.
 - [ ] Pass kc checks, builds and unit tests for noah, Mihon, Wikipedia and LibreTube.
 - [ ] Review Gate 1, report and clean up before porting.

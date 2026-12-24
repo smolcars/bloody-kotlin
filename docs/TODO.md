@@ -333,8 +333,37 @@ open item. All paths below the work folder are relative to
   locals and four test sleeps. See `logs/full05-*` and `logs/release05`.
   The standalone compiler had two identical source generations and passed
   the [JVM example](../README.md#compile-a-kotlin-program).
-- [ ] Recheck compiler parity and the plugin probes on the final tree.
-
+- [x] Run all eight apps with the 0074 Blood executable. All 467 Kotlin
+  compilations and 15,160 test outcomes matched. The three Now in Android
+  images matched byte for byte. Six apps opened. Mihon showed a crash
+  screen and the device helper failed to launch Wikipedia. See the
+  `logs/*-gate2-0074` records. Unit tests alone missed this regression.
+- [x] Reproduce Mihon's cache corruption with a Kotlin driver that
+  recomposes a wrapper containing a captured composable. Both the runtime
+  case and a forbidden call failed before 0075 and passed afterwards.
+  Kotlin 2.5.0 confirmed the same cache identities, four visits and
+  diagnostic. See `logs/cache-before-v2`, `logs/cache-after-v2` and
+  `logs/kt-cache-03`. A Go build with the fix passed 151 tests and opened
+  the welcome screen in `results/mihon-go-kk9rjv0x`. Keep the regression
+  fixtures under the driver. The first attempt changed the parser corpus
+  inputs and failed its hash check. Restored the corpus unchanged.
+- [x] At 0075 Go passed 5,724 cases with 489 existing skips. All 6,211
+  previous results matched 0074. Both new tests passed and the eight
+  reports matched Gate 1 byte for byte. See `logs/go-check-0075a.jsonl`
+  and `results/kc-0075a`. The patched source tree is
+  `0de0d0e3e82303282d241be9be35ccef6a8e0f29`.
+- [x] Translate 0075 and compare all 23 packages in `logs/full06-compare`.
+  Blood matched Go on 5,724 passes and 489 skips including both new
+  Compose cases. All 18 runtime tests and check passed. Lint reported
+  the same 693 unused generated locals and four sleeps in tests. Verified
+  the executable, generation and reference digests, then removed the
+  temporary workspace.
+- [x] Build the standalone compiler at 0075 after comparing two fresh
+  source generations. Both matched. All eight
+  Kotlin reports matched the fresh Go run and Gate 1. Both plugin probes
+  passed with masking disabled and rejected enabled masking. See
+  `logs/release06`, `results/kotlin-7ltm0rmg` and
+  `logs/redacted-0075a-*`. Use the same executable for every app.
 - [ ] Verify all eight Blood builds, unit tests and emulator launches. Check
   any remaining Now in Android screenshot failures against the actual
   [reference renders](BASELINES.md#now-in-android).

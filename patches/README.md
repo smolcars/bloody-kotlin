@@ -576,3 +576,20 @@ class in the same file must still fail for its missing supertype.
 Run `go test -count=1 ./internal/driver -run '^TestMetro(Extension|Implementation)Dependency$'`.
 The fixtures build three modules. The last module compiles without the
 first on its classpath. The JVM verifies and runs all three together.
+
+## 0075 · Closures created inside Compose cache calculations
+
+`remember` runs its calculation only on a cache miss. If the compiler
+caches a captured lambda inside that calculation, the next composition
+can read the lambda in place of the enclosing value. Mihon crashed on
+this cast when building its navigation decorators.
+
+Read `@DisallowComposableCalls` on source and library parameters. Keep
+the caller's slots untouched when creating closures inside the inlined
+calculation. Reject an explicit call that would capture the caller's
+Composer with Kotlin's `CAPTURED_COMPOSABLE_INVOCATION` diagnostic.
+
+Run `go test -count=1 ./internal/driver -run '^TestCompose$'`. The Kotlin
+driver changes state and recomposes with the same key. The fixture reads
+the cached wrapper, invokes its content and checks a regular closure
+created through nested inline calls. The existing output stays unchanged.

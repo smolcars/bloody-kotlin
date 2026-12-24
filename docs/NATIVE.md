@@ -147,8 +147,10 @@ shared checks.
   - [ ] Expressions, receivers, lambdas, operators and smart casts.
   - [ ] Control flow, initialization, visibility and warnings.
   - [ ] Annotation and plugin checks, including Compose and serialization.
-- [ ] `analysis`, `kaops` and `interop` — symbol lifetimes, facts, optional
-  dumps and invalidation. Repeat the retained-memory tests.
+- [x] `analysis`, `kaops` and `interop` — symbol lifetimes, facts, optional
+  dumps and invalidation. The first run matched 77 analysis, 93 analysis
+  API and 12 operation cases, including six existing skips. Recheck
+  retention and all 22 mixed compiler clients in the final verifier.
 - [ ] `lower`, `inline` and `codegen` — captures, inlining, default arguments,
   coroutines, plugin output, exception tables and JVM verification.
 - [ ] `bench`, remaining `cmd` tools and test infrastructure — preserve every

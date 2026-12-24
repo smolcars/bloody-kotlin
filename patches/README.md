@@ -635,3 +635,15 @@ When a Java superclass implements a Kotlin method, the Java array can
 be on the implementation side of the override. Match its invariant form.
 Exercise both a compatible reference array and a different element type
 with `go test -count=1 ./internal/driver -run '^TestJavaArrayImplementation$'`.
+
+## 0080 · Shadowed callable references
+
+A parameter sharing a name with a top-level function could turn a
+zero-argument callback into a no-op or invoke the parameter instead.
+Resolve the reference without ordinary local variables and parameters.
+Keep constructor properties visible and consider receiver methods.
+
+Run `go test -count=1 ./internal/driver -run '^Test(Local|Shadowed)Listener$'`.
+Check both compatible and incompatible parameter arities, the actual
+side effects of the top-level function and a member, and rejection of
+a reference whose target takes an extra argument.

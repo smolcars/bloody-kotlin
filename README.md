@@ -10,7 +10,8 @@ matched Go on 6,216 compiler test outcomes and eight Kotlin conformance
 reports. All eight original Android apps built with no unit-test regressions
 and opened on Android 16. Blixt Wallet also passed its eight tests and
 opened on a clean install. Gate 2 remains open for the repeat checks
-on the latest compiler.
+on the latest compiler and one trial each of Home Assistant and
+StreetComplete.
 
 ## Build the compiler
 

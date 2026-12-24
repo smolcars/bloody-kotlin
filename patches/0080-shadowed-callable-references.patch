@@ -1,0 +1,125 @@
+diff --git a/internal/check/reflect.go b/internal/check/reflect.go
+index e24866a2675f6066e04b9abb60681691d7427481..b200cd0c9e4185b2fb9c862ecb6959c728ab6bab 100644
+--- a/internal/check/reflect.go
++++ b/internal/check/reflect.go
+@@ -758,16 +758,24 @@ func (c *Checker) checkRef1(x *syntax.Lambda, w lambdaWant) ([]types.Type, types
+ 	localFunction := false
+ 	if r.X == nil && r.Type == nil {
+ 		v, _ := c.scope.find(r.Name)
+-		if v != nil && c.variableRef(v, r.Name) {
++		if v != nil && c.variableRef(v, r) {
+ 			c.errorf(p, "UNSUPPORTED", "references to variables aren't supported yet")
+ 			return nil, types.InvalidType, false
+ 		}
+-		// A local or parameter cannot be the property in ::name. If a
+-		// local function shadows it, trying the property first could
+-		// silently discard a read of the variable as a Unit result.
+-		if v != nil && (v.Kind == types.Local || v.Kind == types.Param) {
++		// ::name cannot denote a local variable or a parameter. Hide
++		// them while checking both the synthetic getter and the call,
++		// which could otherwise invoke a function-valued parameter.
++		if v != nil && refLocal(v, r.Name) {
+ 			fs, _ := c.scope.findFuns(r.Name)
+ 			localFunction = len(fs) != 0
++			saved := c.scope
++			c.scope = copyScopes(saved)
++			defer func() { c.scope = saved }()
++			for sc := c.scope; sc != nil; sc = sc.parent {
++				sc.vars = slices.DeleteFunc(slices.Clone(sc.vars), func(s *types.VarSym) bool {
++					return refLocal(s, r.Name)
++				})
++			}
+ 		}
+ 		if slices.ContainsFunc(c.uninitParams, func(q *syntax.Param) bool { return q.Name == r.Name && q.Sym != nil }) && c.unqualifiedRefCands(r, 0) == 0 {
+ 			// fun f(g: () -> Unit = ::g): as K2, a parameter, in scope
+@@ -3013,26 +3021,25 @@ func implicitRecvThis(x syntax.Expr) *syntax.This {
+ 	return nil
+ }
+ 
++func refLocal(v *types.VarSym, name string) bool {
++	if v.Name != name || v.Kind != types.Local && v.Kind != types.Param {
++		return false
++	}
++	cp, ok := v.Decl.(*syntax.CtorParam)
++	return !ok || !cp.IsProp
++}
++
+ // variableRef reports whether ::name, which finds local v, refers to v:
+ // a local, a parameter or a property's field, which Kotlin can't refer
+ // to. A function or a property of the name wins, as K2 resolves callable
+ // references: a constructor parameter's property, a member's or a
+ // top-level one.
+-func (c *Checker) variableRef(v *types.VarSym, name string) bool {
+-	switch v.Kind {
+-	case types.BackingField:
++func (c *Checker) variableRef(v *types.VarSym, r *syntax.CallableRef) bool {
++	if v.Kind == types.BackingField {
+ 		return true
+-	case types.Local, types.Param:
+-		if cp, ok := v.Decl.(*syntax.CtorParam); ok && cp.IsProp {
+-			return false
+-		}
+-		if c.nonLocalVar(name) {
+-			return false
+-		}
+-		fs, _ := c.scope.findFuns(name)
+-		return len(fs) == 0 && len(c.topFuns(name)) == 0 && (!c.u.ext.kotlin || len(c.kotlinFuns(name, false)) == 0)
+ 	}
+-	return false
++	return refLocal(v, r.Name) && !c.nonLocalVar(r.Name) && c.unqualifiedRefCands(r, 0) == 0 &&
++		(!c.u.ext.kotlin || len(c.kotlinFuns(r.Name, false)) == 0)
+ }
+ 
+ // starAliasBounds warns at p if t, the expansion of a typealias written
+diff --git a/internal/driver/local_listener_test.go b/internal/driver/local_listener_test.go
+index 53eb639e589e1aa63ce423b557ee7812a288d7f9..fe7ece9a727f6cd51db86ad32aebf139ad8961d5 100644
+--- a/internal/driver/local_listener_test.go
++++ b/internal/driver/local_listener_test.go
+@@ -9,3 +9,14 @@ func TestLocalListener(t *testing.T) {
+ 	}
+ 	checkedProgram(t, Options{ClassPath: []string{lib}}, "testdata/LocalListener.kt", "LocalListenerKt")
+ }
++
++func TestShadowedListener(t *testing.T) {
++	lib := stdlib()
++	if lib == "" {
++		t.Skip("need Kotlin standard library")
++	}
++	opts := Options{ClassPath: []string{lib}, OutDir: t.TempDir()}
++	checkedProgram(t, opts, "testdata/ShadowedListener.kt", "ShadowedListenerKt")
++	files := []string{"testdata/BadListener.kt"}
++	checkErrors(t, files, Compile(files, opts))
++}
+diff --git a/internal/driver/testdata/BadListener.kt b/internal/driver/testdata/BadListener.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..619ba72efee25b7cf3daf9c49c1639690276631f
+--- /dev/null
++++ b/internal/driver/testdata/BadListener.kt
+@@ -0,0 +1,4 @@
++fun count(n: Int) = n
++fun test(count: Int) {
++    val callback: () -> Int = ::count // ERROR type mismatch
++}
+diff --git a/internal/driver/testdata/ShadowedListener.kt b/internal/driver/testdata/ShadowedListener.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..f4c2ad9093b1fdcf3b90fca2c9c7794723e06c38
+--- /dev/null
++++ b/internal/driver/testdata/ShadowedListener.kt
+@@ -0,0 +1,17 @@
++var calls = 0
++fun accept(callback: () -> Unit) = callback()
++fun listener() { calls++ }
++fun first(listener: (Int) -> Unit) = accept(::listener)
++fun second(listener: () -> Unit) = accept(::listener)
++class Target {
++    fun member() { calls += 10 }
++    fun event(member: (Int) -> Unit) = accept(::member)
++}
++fun main() {
++    first { error("first") }
++    check(calls == 1)
++    second { error("second") }
++    check(calls == 2)
++    Target().event { error("event") }
++    check(calls == 12)
++}

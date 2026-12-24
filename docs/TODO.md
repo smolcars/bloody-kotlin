@@ -453,7 +453,16 @@ open item. All paths below the work folder are relative to
 - [x] Verify the 0079 rebuilds and launches of Mihon, Wikipedia,
   LibreTube and noah. Each matched its earlier startup controls with
   an empty crash log. See `logs/<app>-gate2-0079` for the run directory.
-- [ ] Verify the other four app comparisons and launches on 0079.
+- [x] Verify 170 passes and the three reference PNGs for Now in
+  Android at 0079. See `results/nia-blood-8oqsmtqa`. Stop the run
+  before launch to address two confirmed review findings first.
+- [x] Reproduce shadowed callable references at 0079. JetBrains Kotlin
+  called the function. Go and Blood silently dropped the call in one
+  case and accepted a wrong arity in another. Patch 0080 covers both
+  with a JVM test and a compile failure. See `logs/before80`,
+  `logs/trial80b` and `results/phase2c-review.md`.
+- [ ] Fix cross-file Compose source offsets. Regenerate and recheck
+  all nine apps after the compiler fixes.
 - [ ] Try each held-out app once with the final compiler. Report separately.
 - [ ] Review Gate 2 and clean up. Report evidence, exceptions and the proposed
   transition to maintaining Blood. Stop before optimization.

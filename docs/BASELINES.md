@@ -184,8 +184,9 @@ The project marks 16 cases with `@Ignore`.
 
 ## Held-out reference builds
 
-These checks use only the JetBrains compiler. Run the finished Blood
-compiler on each of these apps once at the end of Gate 2.
+These counts cover the original JetBrains Kotlin 2.5.0 builds.
+The [one-time Blood trials](GATE2.md#held-out-trials) ran after the
+nine gate apps opened. Both trials failed before packaging.
 
 | App | Kotlin tasks | Kotlin inputs | APKs | Pass | Skip | Fail |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |

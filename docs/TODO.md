@@ -1,7 +1,7 @@
 # Work log
 
-Use the [plan](PLAN.md) for scope and pass criteria. Resume at the first
-open item. All paths below the work folder are relative to
+[Gate 2 passed](GATE2.md). The [plan](PLAN.md) defines the scope and
+pass criteria. All paths below the work folder are relative to
 `$BLOODY_KOTLIN_WORK`.
 
 ## 0 · Reference builds
@@ -511,7 +511,27 @@ open item. All paths below the work folder are relative to
   fresh JetBrains run `results/blixt-reference-emt04sxd` executed
   KSP again and recreated both Room sources. The 789 inputs and eight
   XML cases matched, and the APK contained the runtime helper.
-- [ ] Rebuild, test and open all nine apps on the same compiler.
-- [ ] Try each held-out app once with the final compiler. Report separately.
-- [ ] Review Gate 2 and clean up. Report evidence, exceptions and the proposed
-  transition to maintaining Blood. Stop before optimization.
+- [x] Rebuild, test and open all nine apps on the same compiler.
+  See [Gate 2](GATE2.md#app-results), `logs/<app>-gate2-0082` and the
+  matching run directories under `results`. All 486 fresh Kotlin
+  compilations used the same binary and covered 12,054 inputs.
+  All 15,168 test outcomes and five baseline assertions matched.
+  The three differing screenshots matched the JetBrains renders
+  byte for byte. All nine installed APK digests matched the build
+  reports. First screens matched and startup crash logs were empty.
+  Blixt used a clean regtest install. Its APK matched the Go build
+  in `results/blixt-go-fk_t7i3o` byte for byte.
+- [x] Try each held-out app once with the final compiler. See the
+  [separate results](GATE2.md#held-out-trials). The Home Assistant
+  common module and four lint tests failed. StreetComplete stopped
+  at the unsupported All-open plugin. No APKs, retries or fixes.
+  See `logs/ha-gate2-0082`, `logs/streetcomplete-gate2-0082` and
+  the corresponding build logs in `results/ha-blood-2liv1tm9`
+  and `results/streetcomplete-blood-uf4o2ivd`.
+- [x] Close Gate 2 after the [review](GATE2.md#review). Removed app build
+  output, APK copies, temporary argument files, Blixt dependencies and
+  local Go and Blood object caches. Kept the compiler binaries, pinned
+  checkouts, SDK, dependency caches and private evidence. The work folder
+  measured 51 GiB. Local verification used zero CI runner minutes.
+  Stop here. Keep Go and the translator until a separate migration plan
+  establishes Blood as the maintained source and preserves the test suite.

@@ -143,9 +143,20 @@ scope and survivors stay pinned on return. A collecting subtest cannot
 overlap a collecting parent on another goroutine. Abandoning a collecting
 test through a panic, `SkipNow` or `FailNow` can leave a scope active.
 These cases stop subsequent collection. Each top-level compiler test
-runs in a new process. The normal compiler uses a process per invocation
-and the bump allocator, with no automatic collection. Do not use a
-persistent compiler server for the app or conformance checks.
+runs in a new process.
+
+All three analysis tests collect in standalone statements. The driver
+collects in a zero-argument heap measurement function. These sites
+do not collect during a map literal, an immediate closure call with
+captures, a string concatenation or initialization of a named result
+captured by a defer. Intermediate storage in those expressions can be
+lost if a nested call collects. Condition temporaries can remain live
+through an entire branch or loop. Extend lifetime tracking and add
+fixtures for those forms before translating new collection sites.
+
+The normal Blood compiler uses a process per invocation and the bump
+allocator, with no automatic collection. Keep the Blood compiler server
+off for the app and conformance checks.
 
 ## All compiler packages
 
@@ -237,13 +248,13 @@ Its Git tree is `b32eaca6ac89ed029d9097299beb8ba26e86aca7`.
 Repeat the Go suite and comparison on this tree. The two new tests
 bring the Go reference to 5,652 passes and 489 skips.
 
-The rebuilt executable has SHA-256
+The first executable built from patch 0040 had SHA-256
 `af76f4a070b7cca03cc489d485786677698a844c08b2cd6829fdd8282eaa604f`.
 Both regenerated source sets had digest
 `33201bd32b3b7a567b993438c448b2ad766a1f3c0f4a686819fb36f8217b0d5f`.
 The build took 85.84 seconds and peaked at 6,119 MiB. Go and Blood both
 returned `OK` on the previously failing example under JVM verification.
-The full Blood conformance run took 185.68 seconds and peaked at 1,221
+The first Blood conformance run on this patch took 185.68 seconds and peaked at 1,221
 MiB of sampled process-tree RSS. These times cover different work and
 are separate from compiler performance measurements.
 
@@ -255,3 +266,28 @@ are separate from compiler performance measurements.
 All eight reports matched the patched Go reports byte for byte. This
 preserves the [known diagnostic differences](BASELINES.md#jetbrains-test-data)
 from JetBrains. It does not establish full Kotlin language conformance.
+
+### After the Phase 2b review fixes
+
+The standalone rebuild took 79.15 seconds with 6,117 MiB peak sampled
+process-tree RSS. Its two independent generations matched. The fresh
+comparison of both compilers took 229.27 seconds with 1,735 MiB peak
+sampled RSS. Go first reproduced all eight prior reports on the same
+patched tree. Blood then matched the fresh Go reports byte for byte.
+The local records include these SHA-256 digests.
+
+| Input | Digest |
+| --- | --- |
+| Go executable | `4885be13046ca4b0f2f39280331a5cedcddefc3bb75a3b95927ad96b77092596` |
+| Blood executable | `3c6a4d810ce833354288f11812bb9e1fafa8966ebf361c59ffc2ecfc7761d418` |
+| Compiler generation | `33201bd32b3b7a567b993438c448b2ad766a1f3c0f4a686819fb36f8217b0d5f` |
+| Go package results | `933dd8967206fc9005fbff1a0c0f47409a59ba412a2e735c6dc6f8d58d0196c0` |
+| Blood package test executable | `e0adf93dd6378b15fa675a9188531e049dbf47d3b36d09bead7e4a039644a751` |
+| Package test generation | `691c269a10172ac0802e4a5deefc1e5bc15ea586481b597f57ac415cbf6fda27` |
+
+The final release test build took 95.64 seconds with 6,841 MiB peak
+sampled RSS. After the collector, map and test sharding fixes, Blood
+matched Go on all 23 packages, including every subtest, with 5,652
+passes and 489 existing skips. All 18 runtime tests passed. Blood
+check passed. Lint reported 693 unused generated locals and four sleeps
+in tests.

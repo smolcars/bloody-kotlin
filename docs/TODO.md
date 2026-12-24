@@ -209,11 +209,18 @@ open item. All paths below the work folder are relative to
   across two shards. A callback crossing an unrooted frame failed
   explicitly. See `logs/after-sharding` and `logs/after-map-clear`.
   The collector change matched 6,141 results in `logs/full03-compare`.
-  Recheck the whole suite after the map and sharding fixes.
+- [x] Recheck all 23 packages after the map and sharding fixes.
+  All 5,652 passes and 489 existing skips matched in `logs/full04-compare`.
+  All 18 runtime tests passed. See `logs/full04-*` and `results/full04-build.json`.
 - [x] Check executable, generated source and reference digests around
   the package comparison. Run the verified Go compiler as part of
   Kotlin comparison. Seven package and three Kotlin comparator tests
   passed. Keep the records in the private results directory.
+- [x] [Rebuild after review fixes](TRANSLATION.md#after-the-phase-2b-review-fixes).
+  The generation digest stayed the same. The executable changed. The
+  new comparison verified both builds before and after the run and
+  matched all eight reports. See `logs/release03`, `logs/kotlin03`
+  and the two compiler records in `results/kotlin-wn2wxiqv`.
 - [ ] Review the phase, report and clean up.
 
 ## 2c · Gate 2

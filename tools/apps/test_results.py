@@ -1,7 +1,9 @@
 import unittest
+from tempfile import TemporaryDirectory
 from pathlib import Path
 
 from results import compare, inspect
+from run import record_reference
 
 
 class AuditTest(unittest.TestCase):
@@ -66,11 +68,50 @@ class AuditTest(unittest.TestCase):
         passing = self.report()
         for change in ("FAILURE", "SKIPPED"):
             self.events[5]["status"] = change
+            self.events[5]["assertion"] = "same" if change == "FAILURE" else None
             changed = self.report()
             with self.assertRaisesRegex(ValueError, "new failing or skipped"):
                 compare(passing, changed)
             compare(changed, changed)
             compare(changed, passing)
+
+    def test_only_confirmed_assertions_can_explain_a_failed_build(self):
+        self.events[5].update(status="FAILURE", assertion="first")
+        self.events[6]["failed"] = True
+        self.events.append(dict(kind="verification", tasks=["test"]))
+        failed = inspect(self.events, self.root, "kc", False, exit_code=1)
+        compare(failed, failed)
+        self.events[5]["assertion"] = "different"
+        with self.assertRaisesRegex(ValueError, "assertion changed"):
+            compare(failed, inspect(self.events, self.root, "kc", False, exit_code=1))
+        for event in [dict(kind="verification", tasks=["compile"]),
+                      dict(kind="runnerFailure", task="test")]:
+            with self.assertRaises(ValueError):
+                inspect(self.events[:-1] + [event], self.root, "kc", False, exit_code=1)
+        self.events[5]["assertion"] = None
+        with self.assertRaisesRegex(ValueError, "assertion"):
+            inspect(self.events, self.root, "kc", False, exit_code=1)
+
+    def test_failed_gradle_without_matching_assertions(self):
+        with self.assertRaisesRegex(ValueError, "Gradle failed"):
+            inspect(self.events, self.root, "kc", False, exit_code=1)
+
+    def test_needs_two_matching_reference_failures(self):
+        self.events[2].update(version="2.5.0", task="compile")
+        self.events[5].update(status="FAILURE", assertion="first")
+        self.events[6]["failed"] = True
+        self.events.append(dict(kind="verification", tasks=["test"]))
+        with TemporaryDirectory() as directory:
+            baseline = Path(directory) / "reference.json"
+            first = inspect(self.events, self.root, "kc", True, exit_code=1)
+            with self.assertRaisesRegex(ValueError, "Repeat the reference"):
+                record_reference(baseline, first)
+            self.events[5]["assertion"] = "second"
+            with self.assertRaisesRegex(ValueError, "assertion changed"):
+                record_reference(baseline, inspect(self.events, self.root, "kc", True, exit_code=1))
+            self.assertFalse(baseline.exists())
+            record_reference(baseline, first)
+            self.assertTrue(baseline.exists())
 
     def test_known_empty_suite(self):
         self.events.pop(5)

@@ -53,6 +53,23 @@ def apks(project, variant):
     return artifacts
 
 
+def record_reference(baseline, report):
+    if baseline.exists():
+        compare(json.loads(baseline.read_text()), report)
+        return
+    if report["assertions"]:
+        pending = baseline.with_suffix(".pending.json")
+        if not pending.exists():
+            with pending.open("x") as out:
+                json.dump(report, out)
+            raise ValueError("Repeat the reference to confirm failing assertions")
+        earlier = json.loads(pending.read_text())
+        compare(earlier, report)
+        compare(report, earlier)
+    with baseline.open("x") as out:
+        json.dump(report, out)
+
+
 def build(work, app, compiler):
     repo, revision, project, variant = APPS[app]
     root = (work / "apps" / app / project).resolve()
@@ -97,10 +114,11 @@ def build(work, app, compiler):
                "--init-script", HERE / "audit.init.gradle", assemble, ":bkTest"]
     with (run / "build.log").open("w") as log:
         result = subprocess.run(command, env=env, cwd=root, stdout=log, stderr=subprocess.STDOUT)
-    if result.returncode:
+    if not evidence.exists():
         raise ValueError(f"Gradle failed ({result.returncode}). See the private build log")
     events = [json.loads(line) for line in evidence.read_text().splitlines()]
-    report = inspect(events, root, digest, reference, allow_empty=app == "gallery")
+    report = inspect(events, root, digest, reference, allow_empty=app == "gallery",
+                     exit_code=result.returncode)
     report.update(app=app, revision=revision, variant=variant, compiler=compiler, sha256=digest,
                   apks=apks(root / module, variant))
     (run / "report.json").write_text(json.dumps(report, indent=2) + "\n")
@@ -108,11 +126,7 @@ def build(work, app, compiler):
           f" tests {dict(Counter(t[-1] for t in report['tests']))}")
     baseline = work / "results" / f"{app}-reference.json"
     if reference:
-        if baseline.exists():
-            compare(json.loads(baseline.read_text()), report)
-        else:
-            with baseline.open("x") as out:
-                json.dump(report, out)
+        record_reference(baseline, report)
     else:
         expected = json.loads(baseline.read_text())
         if expected["revision"] != revision or expected["variant"] != variant:

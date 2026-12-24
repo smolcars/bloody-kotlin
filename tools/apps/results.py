@@ -14,12 +14,19 @@ def index(events, kind, key="task"):
     return found
 
 
-def inspect(events, root, compiler_hash, reference, allow_empty=False):
+def inspect(events, root, compiler_hash, reference, allow_empty=False, exit_code=0):
     graph = index(events, "compile")
     suites = index(events, "suite")
     ended = index(events, "end")
     tasks = index(events, "sources")
     binaries = index(events, "compiled", "output")
+    if any(e["kind"] == "runnerFailure" for e in events):
+        raise ValueError("test runner failed")
+    verification = [sorted(e["tasks"]) for e in events if e["kind"] == "verification"]
+    failed = sorted(t for t in suites if ended.get(t, {}).get("failed"))
+    if exit_code or verification or failed:
+        if exit_code != 1 or not failed or verification != [failed]:
+            raise ValueError("Gradle failed outside of test verification")
     if graph.keys() | suites.keys() != ended.keys():
         raise ValueError("incomplete task graph")
     if not tasks.keys() <= graph.keys():
@@ -50,12 +57,16 @@ def inspect(events, root, compiler_hash, reference, allow_empty=False):
         modules[task] = [str(Path(f).relative_to(root)) for f in files]
     if binaries or not modules:
         raise ValueError("unexpected or missing compiler invocations")
-    tests = []
+    tests, assertions = [], []
     for event in events:
         if event["kind"] == "test":
             if event["task"] not in suites or event["status"] not in ("SUCCESS", "SKIPPED", "FAILURE"):
                 raise ValueError("unexpected test result")
             tests.append([event[k] for k in ("task", "className", "name", "status")])
+            if event["status"] == "FAILURE":
+                if not event.get("assertion"):
+                    raise ValueError("failed test without an assertion")
+                assertions.append(tests[-1][:-1] + [event["assertion"]])
     if not tests and not allow_empty:
         raise ValueError("no test results")
     for task in suites:
@@ -67,7 +78,8 @@ def inspect(events, root, compiler_hash, reference, allow_empty=False):
             raise ValueError(f"missing test results for {task}")
         if end["failed"] and not any(row[0] == task and row[-1] == "FAILURE" for row in tests):
             raise ValueError(f"test runner failed for {task}")
-    return dict(modules=modules, suites=sorted(suites), tests=sorted(tests))
+    return dict(modules=modules, suites=sorted(suites), tests=sorted(tests),
+                assertions=sorted(assertions))
 
 
 def compare(baseline, current):
@@ -82,3 +94,5 @@ def compare(baseline, current):
     regressions = sum(n for row, n in (after - before).items() if row[-1] != "SUCCESS")
     if regressions:
         raise ValueError(f"{regressions} new failing or skipped tests")
+    if Counter(map(tuple, current.get("assertions", []))) - Counter(map(tuple, baseline.get("assertions", []))):
+        raise ValueError("failing assertion changed")

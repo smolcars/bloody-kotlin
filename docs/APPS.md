@@ -48,6 +48,13 @@ outcomes. The first successful reference sets the app's baseline. Later
 runs compare against that file. Preserve failed runs for diagnosis. Do not
 replace a baseline to resolve a mismatch.
 
+If Gradle fails only on test assertions, a first reference run saves a
+pending report and exits unsuccessfully. Repeat the reference on the same
+checkout. Both runs must still produce the APK and finish all compilations
+and test tasks. The failing test identities, exception types and assertion
+messages must agree. Candidate runs must match these failures or improve on
+them. A broken test runner or unrelated Gradle error always blocks the run.
+
 ## What the runner does
 
 - Gradle configures all modules. The app's generators run normally. Build

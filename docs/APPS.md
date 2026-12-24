@@ -17,11 +17,11 @@ in the private work folder.
    paths in the private `cache/gradle/gradle.properties` if needed. Use the
    SDK and build tools requested by each pinned app. SDK downloads by the
    Android plugin are disabled.
-3. The runner uses `cache/gradle` as its Gradle home. It needs the JetBrains
-   compiler and plugin JARs from Maven Central in that cache. See
-   [reference.init.gradle](../tools/apps/reference.init.gradle) for the exact
-   artifacts. An independent copy of a populated dependency cache and the
-   Gradle wrapper distributions can save downloading them again.
+3. The runner uses `cache/gradle` as its Gradle home. Run
+   `python3 tools/apps/check_reference.py` before building any app. It
+   resolves the [compiler, plugins and their libraries](../tools/apps/reference-jars.gradle)
+   from Maven Central in a separate Gradle project, then runs the check below.
+   A private copy of a populated cache can avoid downloading artifacts again.
 4. Put the pinned Go compiler in `bin/kc` and, after Gate 1, the Blood
    executable in `bin/bloody-kotlin`. The reference run requires neither.
 

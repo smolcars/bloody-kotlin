@@ -468,7 +468,9 @@ open item. All paths below the work folder are relative to
   `logs/after81-race` and `results/phase2c-review.md`.
 - [x] Run the Go suite through 0081. All 6,216 previous outcomes
   matched, both new tests passed, and all eight Kotlin reports matched
-  Gate 1. See `logs/go-check-0081.jsonl` and `results/kc-0081`.
+  Gate 1. All 23 Blood packages matched the 6,218 Go outcomes and
+  the 18 runtime tests passed. See `logs/go-check-0081.jsonl`,
+  `results/kc-0081` and `logs/full09-compare`.
 - [x] Reproduce the next review case from an inline function returning
   an object in a different file. The method failed at 32:44. Patch
   0082 keeps its declaration file and verifies the JetBrains offsets
@@ -476,8 +478,13 @@ open item. All paths below the work folder are relative to
   `logs/after82-race`. Five focused tests passed with the race detector.
 - [ ] Verify tree `d8ce13ccf7e8e145bbb81567aaca642cdddbcabb`. Repeat
   package, Kotlin, plugin and fallback checks and warm measurements.
-- [ ] Remove the linked Android outputs before each Blixt build and
-  repeat the reference with fresh generated files.
+- [x] Remove ignored Gradle output from Blixt's linked libraries.
+  The earlier cleanup left the library builds intact. See the failing
+  `logs/before-clean-linked` and 28 passing tests in `logs/clean-linked2`.
+  Verified removal and regeneration of all 30 linked outputs. The
+  fresh JetBrains run `results/blixt-reference-emt04sxd` executed
+  KSP again and recreated both Room sources. The 789 inputs and eight
+  XML cases matched, and the APK contained the runtime helper.
 - [ ] Rebuild, test and open all nine apps on the same compiler.
 - [ ] Try each held-out app once with the final compiler. Report separately.
 - [ ] Review Gate 2 and clean up. Report evidence, exceptions and the proposed

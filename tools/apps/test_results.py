@@ -45,6 +45,43 @@ class WorkspaceTest(unittest.TestCase):
             self.assertTrue((root / "src/build/old").exists())
             self.assertTrue((root / "tracked/build/old").exists())
 
+    def test_linked_android_outputs(self):
+        with TemporaryDirectory() as temp:
+            checkout = Path(temp).resolve()
+            git(checkout, "init", "-q")
+            root = checkout / "android"
+            root.mkdir()
+            (checkout / ".gitignore").write_text("node_modules/\n")
+
+            def library(name):
+                module = checkout / "node_modules" / name / "android"
+                output = module / "build"
+                output.mkdir(parents=True)
+                (module / "build.gradle").touch()
+                (output / "old").touch()
+                return output
+
+            plain, scoped = library("plain"), library("@scope/pkg")
+            other = plain.parent.parent / "build"
+            other.mkdir()
+            (other / "keep").touch()
+            clean_outputs(root, linked=True)
+            self.assertFalse(plain.exists())
+            self.assertFalse(scoped.exists())
+            self.assertTrue((other / "keep").exists())
+            self.assertTrue((plain.parent / "build.gradle").exists())
+
+            plain.symlink_to(other, target_is_directory=True)
+            with self.assertRaisesRegex(ValueError, "disposable"):
+                clean_outputs(root, linked=True)
+            self.assertTrue((other / "keep").exists())
+            plain.unlink()
+            tracked = library("tracked")
+            git(checkout, "add", "-f", "node_modules/tracked/android/build/old")
+            with self.assertRaisesRegex(ValueError, "disposable"):
+                clean_outputs(root, linked=True)
+            self.assertTrue((tracked / "old").exists())
+
 
 class AuditTest(unittest.TestCase):
     def setUp(self):

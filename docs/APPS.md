@@ -219,11 +219,15 @@ sources stay unchanged.
 
 Kotlin inputs are relative to the checkout because the app links Android
 modules under `node_modules` alongside `android`. Include their compilation
-and local test tasks in the audit. The included React Native Gradle plugin
-is build logic. The linked `react-native-hash` library only declares its
-JUnit 5 dependencies in a standalone build. Supply Jupiter 5.13.4 and
-its launcher to that module's tests and select the JUnit Platform on
-both builds. Keep the app on its declared JUnit 4 runner.
+and local test tasks in the audit. Before each build remove the ignored
+Android Gradle outputs in these linked modules too. This reruns KSP
+even when the input files have not changed. The included React Native
+Gradle plugin is build logic.
+
+The linked `react-native-hash` library only declares its JUnit 5
+dependencies in a standalone build. Supply Jupiter 5.13.4 and its
+launcher to that module's tests and select the JUnit Platform on both
+builds. Keep the app on its declared JUnit 4 runner.
 
 Use Kotlin 2.5.0 on the application module's runtime classpaths. Keep
 the linked modules' runtimes unchanged so AsyncStorage's KSP task can

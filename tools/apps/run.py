@@ -81,21 +81,39 @@ def isolate(work):
                       GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
 
 
-def clean_outputs(root):
+def clean_outputs(root, linked=False):
     # Only disposable, ignored Gradle output. Never follow a symlink or
     # remove tracked files, sources named "build", or nested repositories.
     ignored = git(root, "ls-files", "-z", "--others", "--ignored", "--exclude-standard",
                   "--directory", "--no-empty-directory")
     scripts = ("settings.gradle", "settings.gradle.kts", "build.gradle", "build.gradle.kts")
-    for entry in ignored.split("\0"):
-        if not entry.endswith("/") or Path(entry).name != "build":
-            continue
-        folder = root / entry
+
+    def remove(base, folder):
+        if folder.resolve() != folder or not folder.is_dir() or (folder / ".git").exists():
+            raise ValueError("Expected disposable Gradle outputs")
         if not any((folder.parent / name).is_file() for name in scripts):
-            continue
-        if folder.resolve() != folder or (folder / ".git").exists() or git(root, "ls-files", "--", entry):
+            return
+        relative = str(folder.relative_to(base))
+        if git(base, "ls-files", "--", relative):
+            raise ValueError("Expected disposable Gradle outputs")
+        if base != root and subprocess.run(["git", "check-ignore", "-q", "--", relative], cwd=base).returncode:
             raise ValueError("Expected disposable Gradle outputs")
         shutil.rmtree(folder)
+
+    for entry in ignored.split("\0"):
+        if entry.endswith("/") and Path(entry).name == "build":
+            remove(root, root / entry)
+
+    if linked:
+        # Git collapses the ignored node_modules tree to one entry. Inspect
+        # only the Android modules of the pinned, installed packages.
+        checkout = root.parent
+        packages = checkout / "node_modules"
+        for pattern in ("*/android/build", "@*/*/android/build"):
+            for folder in packages.glob(pattern):
+                if any((part / ".git").exists() for part in folder.parents if checkout in part.parents):
+                    raise ValueError("Expected disposable Gradle outputs")
+                remove(checkout, folder)
 
 
 def apks(project, variant):
@@ -216,7 +234,7 @@ def build(work, app, compiler, held_out=False):
     if checkout.resolve() != checkout or git(checkout, "remote", "get-url", "origin") != f"https://github.com/{repo}.git":
         raise ValueError("Expected an independent app checkout")
     prepare(app, checkout)
-    clean_outputs(root)
+    clean_outputs(root, linked=app == "blixt")
     run = Path(tempfile.mkdtemp(prefix=f"{app}-{compiler}-", dir=work / "results"))
     print(f"Recording {app} in {run.name}", flush=True)
     evidence = run / "events.jsonl"

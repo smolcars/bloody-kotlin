@@ -13,7 +13,7 @@ def main(args):
     compiler = Path(os.environ["BK_COMPILER"])
     if args == ["-kotlin-version"]:
         os.execv(compiler, [str(compiler), *args])
-    if args.count("-d") != 1 or "-serve" in args:
+    if args.count("-d") != 1 or any(arg.split("=")[0] in ("-serve", "--serve") for arg in args):
         raise SystemExit("Expected one direct kc compilation")
     destination = Path(args[args.index("-d") + 1])
     # The upstream hook deletes the destination. Verify that succeeded
@@ -21,11 +21,11 @@ def main(args):
     if destination.is_symlink() or (destination.exists() and
                                     (not destination.is_dir() or any(destination.iterdir()))):
         raise SystemExit("Expected an empty Kotlin class output directory")
+    directory = Path(os.environ["BK_EVIDENCE"]).parent
     result = subprocess.run([compiler, *args])
     if result.returncode:
         # Preserve failed modules for local reproduction. Never print the
         # arguments or mix them into the portable test inventory.
-        directory = Path(os.environ["BK_EVIDENCE"]).parent
         with tempfile.NamedTemporaryFile("w", dir=directory, prefix="failed-",
                                          suffix=".json", delete=False) as stream:
             json.dump(dict(cwd=os.getcwd(), args=args), stream)
@@ -33,8 +33,11 @@ def main(args):
     row = dict(kind="compiled", output=str(destination), fresh=True,
                files=sorted(arg for arg in args if arg.endswith(".kt")),
                sha256=hashlib.sha256(compiler.read_bytes()).hexdigest())
-    with open(os.environ["BK_EVIDENCE"], "a", encoding="utf-8") as stream:
-        stream.write(json.dumps(row) + "\n")
+    # Each subprocess writes its own record, even if several tasks finish
+    # together. Gradle alone writes the shared task log.
+    with tempfile.NamedTemporaryFile("w", dir=directory, prefix="compiled-",
+                                     suffix=".json", delete=False) as stream:
+        json.dump(row, stream)
     return 0
 
 

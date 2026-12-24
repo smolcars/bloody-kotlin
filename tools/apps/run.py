@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -16,6 +17,8 @@ from compat import prepare
 from results import inspect, compare
 
 HERE = Path(__file__).resolve().parent
+KC = "a7c399348f5bd04eb8757572908e6fdac9b75885"
+HOOK = Path("tools/gradle/use-kc.init.gradle.kts")
 REFERENCE = "16f389272d6bfd2a02dde9b2f5b99048de8a55ffa03877accb45ec46fba15b81"
 with (HERE.parents[1] / "docs/apps.tsv").open() as stream:
     APPS = {name: fields for name, *fields in csv.reader(stream, delimiter="\t")}
@@ -25,6 +28,12 @@ def git(path, *args):
     return subprocess.check_output(["git", *args], cwd=path, text=True).strip()
 
 
+def provenance(source, digest):
+    if git(source, "rev-parse", "HEAD") != KC or git(source, "status", "--porcelain"):
+        raise ValueError("Expected the clean pinned kc checkout")
+    return dict(kc=KC, sha256=digest, hook=hashlib.sha256((source / HOOK).read_bytes()).hexdigest())
+
+
 def workspace():
     work = Path(os.environ["BLOODY_KOTLIN_WORK"])
     if not work.is_absolute() or not work.is_dir() or work.resolve() != work:
@@ -32,6 +41,36 @@ def workspace():
     if not any(folder.is_mount() and folder.parent != folder for folder in work.parents):
         raise ValueError("Work folder must be on a mounted external volume")
     return work
+
+
+def isolate(work):
+    # The CLI runs third-party Gradle builds. Only forward the toolchain
+    # and locale, never the caller's credentials, Git settings or JVM flags.
+    keep = {"PATH", "LANG", "LC_ALL", "LC_CTYPE", "JAVA_HOME", "JAVA21_HOME", "JAVA25_HOME",
+            "BLOODY_KOTLIN_WORK", "PYTHONDONTWRITEBYTECODE"}
+    for key in set(os.environ) - keep:
+        del os.environ[key]
+    os.environ.update(HOME=str(work / "home"), TMPDIR=str(work / "tmp"),
+                      TEMP=str(work / "tmp"), TMP=str(work / "tmp"),
+                      XDG_CACHE_HOME=str(work / "cache"), GIT_TERMINAL_PROMPT="0",
+                      GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+
+
+def clean_outputs(root):
+    # Only disposable, ignored Gradle output. Never follow a symlink or
+    # remove tracked files, sources named "build", or nested repositories.
+    ignored = git(root, "ls-files", "-z", "--others", "--ignored", "--exclude-standard",
+                  "--directory", "--no-empty-directory")
+    scripts = ("settings.gradle", "settings.gradle.kts", "build.gradle", "build.gradle.kts")
+    for entry in ignored.split("\0"):
+        if not entry.endswith("/") or Path(entry).name != "build":
+            continue
+        folder = root / entry
+        if not any((folder.parent / name).is_file() for name in scripts):
+            continue
+        if folder.resolve() != folder or (folder / ".git").exists() or git(root, "ls-files", "--", entry):
+            raise ValueError("Expected disposable Gradle outputs")
+        shutil.rmtree(folder)
 
 
 def apks(project, variant):
@@ -53,10 +92,43 @@ def apks(project, variant):
     return artifacts
 
 
+def environment(events, app, suites):
+    rows = [e for e in events if e["kind"] == "environment"]
+    if len(rows) != 1 or rows[0]["zone"] != "America/New_York":
+        raise ValueError("Missing or unexpected build environment")
+    row = rows[0]
+    # Only the apps' Gradle conventions and plugin builds live outside the root build.
+    included = {"mihon": ["build-logic"], "nia": ["build-logic"],
+                "ha": ["build-logic"], "element": ["plugins"]}
+    if row["includes"] != included.get(app, []):
+        raise ValueError("Unexpected included builds")
+    # Allow another flavor only if we ran the selected Android unit tests in that module.
+    flavors = {"noah": ["Mainnet", "Signet"], "wikipedia": ["Alpha", "Beta", "Custom", "Fdroid", "Prod"],
+               "tasks": ["Googleplay"], "gallery": ["Gplay"], "element": ["Gplay"],
+               "nia": ["Prod"], "ha": ["Full"]}
+    other = {f"test{flavor}DebugUnitTest" for flavor in flavors.get(app, [])}
+    desktop = {"tasks": [":composeApp:desktopTest"], "streetcomplete": [":desktopApp:test", ":app:desktopTest"]}
+    available = set(row["available"])
+    if not set(suites) <= available:
+        raise ValueError("Unit-test task absent from inventory")
+    for task in sorted(available - set(suites)):
+        project, _, name = task.rpartition(":")
+        if task in desktop.get(app, []):
+            continue
+        if app == "ha" and name.endswith("DebugScreenshotTestDefaultTestSuite"):
+            continue  # Separate Android screenshot verification and update tasks.
+        if name in other and any(t.rpartition(":")[0] == project and t.endswith("DebugUnitTest") for t in suites):
+            continue
+        raise ValueError(f"unaccounted test task {task}")
+    return {key: row[key] for key in ("zone", "jdk", "available", "includes")}
+
+
 def audit(evidence, root, app, digest, reference, exit_code):
     if not evidence.exists():
         raise ValueError(f"Gradle failed ({exit_code}). See the private build log")
     events = [json.loads(line) for line in evidence.read_text().splitlines()]
+    if not reference:
+        events.extend(json.loads(f.read_text()) for f in evidence.parent.glob("compiled-*.json"))
     empty = set()
     if app == "element":
         # The ordinary test task excludes the Paparazzi screenshot classes.
@@ -70,6 +142,7 @@ def audit(evidence, root, app, digest, reference, exit_code):
         empty.add(":microwakeword:testDebugUnitTest")
     report = inspect(events, root, digest, reference, allow_empty=app == "gallery",
                      exit_code=exit_code, empty_suites=empty)
+    report["environment"] = environment(events, app, report["suites"])
     if app == "element" and len(report["modules"].get(":tests:uitests:compileDebugUnitTestKotlin", [])) != 7:
         raise ValueError("Expected all seven Element X screenshot module inputs")
     return report
@@ -92,7 +165,11 @@ def record_reference(baseline, report):
         json.dump(report, out)
 
 
-def build(work, app, compiler):
+def build(work, app, compiler, held_out=False):
+    final = app in ("ha", "streetcomplete") and compiler != "reference"
+    if held_out != final or (final and compiler != "blood"):
+        raise ValueError("Held-out candidates require Blood and --held-out at the end of Gate 2")
+    isolate(work)
     repo, revision, project, variant = APPS[app]
     root = (work / "apps" / app / project).resolve()
     if work not in root.parents or git(root, "rev-parse", "HEAD") != revision:
@@ -101,29 +178,33 @@ def build(work, app, compiler):
     if checkout.resolve() != checkout or git(checkout, "remote", "get-url", "origin") != f"https://github.com/{repo}.git":
         raise ValueError("Expected an independent app checkout")
     prepare(app, checkout)
+    clean_outputs(root)
     run = Path(tempfile.mkdtemp(prefix=f"{app}-{compiler}-", dir=work / "results"))
     print(f"Recording {app} in {run.name}", flush=True)
     evidence = run / "events.jsonl"
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("KC_", "BK_"))}
-    env.update(BK_APP=app, BK_VARIANT=variant, BK_EVIDENCE=str(evidence),
-               HOME=str(work / "home"), GRADLE_USER_HOME=str(work / "cache/gradle"),
+    env = os.environ.copy()
+    env.update(BK_APP=app, BK_VARIANT=variant, BK_EVIDENCE=str(evidence), TZ="America/New_York",
+               GRADLE_USER_HOME=str(work / "cache/gradle"),
                ANDROID_HOME=str(work / "tools/sdk"), ANDROID_SDK_ROOT=str(work / "tools/sdk"),
-               ANDROID_USER_HOME=str(work / "home/.android"),
-               TMPDIR=str(work / "tmp"), TEMP=str(work / "tmp"), TMP=str(work / "tmp"))
+               ANDROID_USER_HOME=str(work / "home/.android"))
     env["JAVA_TOOL_OPTIONS"] = (f"-Djava.io.tmpdir={work}/tmp -Duser.home={work}/home "
-                                "-XX:-UsePerfData -XX:ActiveProcessorCount=4")
+                                "-Duser.timezone=America/New_York -XX:-UsePerfData -XX:ActiveProcessorCount=4")
     reference = compiler == "reference"
     if reference:
         script = HERE / "reference.init.gradle"
+        env["BK_JARS"] = str(HERE / "reference.sha256")
         digest = REFERENCE
     else:
-        script = work / "src/kc/tools/gradle/use-kc.init.gradle.kts"
+        script = work / "src/kc" / HOOK
         binary = work / "bin" / ("kc" if compiler == "go" else "bloody-kotlin")
         digest = hashlib.sha256(binary.read_bytes()).hexdigest()
+        origin = provenance(work / "src/kc", digest)
+        if compiler == "go" and origin != json.loads((work / "bin/kc.json").read_text()):
+            raise ValueError("Compiler or Gradle hook differs from build_go.py")
         version = subprocess.check_output([binary, "-kotlin-version"], env=env, text=True)
         if version.strip() != "2.5.0":
             raise ValueError("Wrong Kotlin compiler version")
-        env.update(KC=str(HERE / "kc.py"), BK_COMPILER=str(binary), KC_STRICT="1",
+        env.update(KC=str(HERE / "kc.py"), BK_COMPILER=str(binary), KC_STRICT="1", KC_IGNORE_PLUGINS="",
                    KC_ANY_KOTLIN="1", KC_SERVE="0", KC_JOBS="4")
     module = "androidApp" if app == "streetcomplete" else "app"
     assemble = f":{module}:assemble{variant[0].upper()}{variant[1:]}"
@@ -137,6 +218,8 @@ def build(work, app, compiler):
     with (run / "build.log").open("w") as log:
         result = subprocess.run(command, env=env, cwd=root, stdout=log, stderr=subprocess.STDOUT)
     report = audit(evidence, root, app, digest, reference, result.returncode)
+    if not reference:
+        report["provenance"] = origin
     report.update(app=app, revision=revision, variant=variant, compiler=compiler, sha256=digest,
                   apks=apks(root / module, variant))
     (run / "report.json").write_text(json.dumps(report, indent=2) + "\n")
@@ -147,8 +230,6 @@ def build(work, app, compiler):
         record_reference(baseline, report)
     else:
         expected = json.loads(baseline.read_text())
-        if expected["revision"] != revision or expected["variant"] != variant:
-            raise ValueError("Reference revision or variant differs")
         compare(expected, report)
 
 
@@ -157,8 +238,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("app", choices=APPS)
     parser.add_argument("compiler", choices=("reference", "go", "blood"))
+    parser.add_argument("--held-out", action="store_true", help="final Gate 2 Blood check only")
     args = parser.parse_args()
     try:
-        build(workspace(), args.app, args.compiler)
+        build(workspace(), args.app, args.compiler, args.held_out)
     except (ValueError, OSError) as exc:
         sys.exit(str(exc))

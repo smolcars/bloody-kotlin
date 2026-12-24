@@ -1,11 +1,49 @@
 import json
+import os
 import unittest.mock
 import unittest
 from tempfile import TemporaryDirectory
 from pathlib import Path
 
 from results import compare, inspect
-from run import audit, record_reference
+from run import audit, build, clean_outputs, git, isolate, record_reference
+
+
+class WorkspaceTest(unittest.TestCase):
+    def test_held_out_apps(self):
+        for app in ("ha", "streetcomplete"):
+            for compiler, flag in (("go", True), ("go", False), ("blood", False)):
+                with self.assertRaisesRegex(ValueError, "Held-out"):
+                    build(None, app, compiler, flag)
+
+    def test_host_settings_do_not_leak_into_builds(self):
+        with unittest.mock.patch.dict(os.environ, JAVA_OPTS="unexpected", ANDROID_PREFS_ROOT="shared",
+                                      KC_IGNORE_ARGS="all", GRADLE_OPTS="unexpected"):
+            work = Path("scratch")
+            isolate(work)
+            for key in ("JAVA_OPTS", "ANDROID_PREFS_ROOT", "KC_IGNORE_ARGS", "GRADLE_OPTS"):
+                self.assertNotIn(key, os.environ)
+            self.assertEqual(os.environ["HOME"], str(work / "home"))
+            for name in ("TMP", "TEMP", "TMPDIR"):
+                self.assertEqual(os.environ[name], str(work / "tmp"))
+
+    def test_only_ignored_gradle_outputs_are_disposable(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            git(root, "init", "-q")
+            (root / ".gitignore").write_text("build/\n")
+            for module in ("lib", "tracked", "src"):
+                folder = root / module / "build"
+                folder.mkdir(parents=True)
+                (folder / "old").touch()
+            for module in ("lib", "tracked"):
+                (root / module / "build.gradle.kts").touch()
+            git(root, "add", "lib/build.gradle.kts", "tracked/build.gradle.kts")
+            git(root, "add", "-f", "tracked/build/old")
+            clean_outputs(root)
+            self.assertFalse((root / "lib/build").exists())
+            self.assertTrue((root / "src/build/old").exists())
+            self.assertTrue((root / "tracked/build/old").exists())
 
 
 class AuditTest(unittest.TestCase):
@@ -53,6 +91,42 @@ class AuditTest(unittest.TestCase):
         baseline["modules"]["compileLibrary"] = ["Library.kt"]
         with self.assertRaisesRegex(ValueError, "modules or sources"):
             compare(baseline, self.report())
+
+    def test_environment_change(self):
+        original = dict(self.report(), environment={"jdk": "21.0.11", "zone": "America/New_York"})
+        for key, value in (("zone", "UTC"), ("jdk", "25")):
+            changed = dict(original, environment={**original["environment"], key: value})
+            with self.assertRaisesRegex(ValueError, "environment"):
+                compare(original, changed)
+
+    def test_same_app_variant_and_splits(self):
+        original = dict(self.report(), revision="rev", variant="debug", apks={"a": "1", "b": "2"})
+        compare(original, dict(original, apks={"a": "3", "b": "4"}))
+        for change in (dict(apks={"a": "3"}), dict(revision="changed"), dict(variant="otherDebug")):
+            with self.assertRaises(ValueError):
+                compare(original, dict(original, **change))
+
+    def test_gradle_action_after_candidate(self):
+        self.events.append(dict(kind="fallback", task="compile"))
+        with self.assertRaisesRegex(ValueError, "fallback"):
+            self.report()
+
+    def test_unaccounted_test_target_or_build(self):
+        script = unittest.mock.Mock()
+        script.parent.glob.return_value = []
+        self.events[4]["task"] = self.events[5]["task"] = self.events[6]["task"] = ":app:testGenericDebugUnitTest"
+        env = dict(kind="environment", available=[self.events[4]["task"], ":app:testGoogleplayDebugUnitTest"],
+                   includes=[], jdk="21.0.11", zone="America/New_York")
+        def check(**changes):
+            rows = self.events + [dict(env, **changes)]
+            script.read_text.return_value = "\n".join(json.dumps(e) for e in rows)
+            return audit(script, self.root, "tasks", "kc", False, 0)
+        check()
+        for target in (":composeApp:testFdroidDebugUnitTest", ":lib:testGoogleplayDebugUnitTest", ":app:otherTest"):
+            with self.assertRaisesRegex(ValueError, "unaccounted"):
+                check(available=env["available"] + [target])
+        with self.assertRaisesRegex(ValueError, "included"):
+            check(includes=["extra"])
 
     def test_cached_task(self):
         self.events[3]["skipped"] = "FROM-CACHE"
@@ -148,6 +222,8 @@ class AuditTest(unittest.TestCase):
             check()
         self.events.extend([dict(kind="compile", task=compile_task),
                             dict(kind="end", task=compile_task, skipped="NO-SOURCE", failed=False)])
+        self.events.insert(0, dict(kind="environment", available=["test", test_task], includes=["build-logic"],
+                                   jdk="25.0.5.1", zone="America/New_York"))
         self.assertIn(test_task, check()["suites"])
         self.events[-1]["skipped"] = "SKIPPED"
         with self.assertRaises(ValueError):

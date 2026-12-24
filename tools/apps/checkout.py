@@ -5,9 +5,7 @@ import subprocess
 import sys
 
 from compat import MEDIA, verify_media
-from run import APPS, git, workspace
-
-KC = "a7c399348f5bd04eb8757572908e6fdac9b75885"
+from run import APPS, KC, git, isolate, workspace
 
 
 def checkout(folder, repo, revision):
@@ -37,7 +35,7 @@ def main():
     work = workspace()
     for folder in ("apps", "src", "bin", "tools", "tmp", "home", "cache", "logs", "results"):
         (work / folder).mkdir(exist_ok=True)
-    os.environ["TMPDIR"] = str(work / "tmp")
+    isolate(work)
     checkout(work / "src/kc", "barteo/kotlin-compiler-go", KC)
     for name, (repo, revision, project, variant) in APPS.items():
         root = work / "apps" / name

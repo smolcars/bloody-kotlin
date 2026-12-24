@@ -20,6 +20,8 @@ def inspect(events, root, compiler_hash, reference, allow_empty=False, exit_code
     ended = index(events, "end")
     tasks = index(events, "sources")
     binaries = index(events, "compiled", "output")
+    if any(e["kind"] == "fallback" for e in events):
+        raise ValueError("Gradle compiler fallback")
     if any(e["kind"] == "runnerFailure" for e in events):
         raise ValueError("test runner failed")
     verification = [sorted(e["tasks"]) for e in events if e["kind"] == "verification"]
@@ -91,6 +93,12 @@ def inspect(events, root, compiler_hash, reference, allow_empty=False, exit_code
 
 
 def compare(baseline, current):
+    if any(baseline.get(key) != current.get(key) for key in ("app", "revision", "variant")):
+        raise ValueError("Reference app, revision or variant differs")
+    if baseline.get("apks", {}).keys() != current.get("apks", {}).keys():
+        raise ValueError("APK splits changed")
+    if baseline.get("environment") != current.get("environment"):
+        raise ValueError("build environment or available tasks changed")
     if baseline["modules"] != current["modules"]:
         raise ValueError("Kotlin modules or sources changed")
     if baseline["suites"] != current["suites"]:

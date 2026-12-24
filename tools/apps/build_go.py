@@ -1,16 +1,18 @@
 """Build the unmodified Go compiler for the initial app survey."""
 import hashlib
+import json
 import os
 from pathlib import Path
 import subprocess
 import tempfile
 
-from checkout import KC, checkout
-from run import git, workspace
+from checkout import checkout
+from run import KC, git, isolate, provenance, workspace
 
 
 def main():
     work = workspace()
+    isolate(work)
     source = work / "src/kc"
     env = dict(os.environ, GOENV="off", GOTOOLCHAIN="local", GOTELEMETRY="off",
                GOWORK="off", GOFLAGS="", GOMAXPROCS="4", HOME=str(work / "home"),
@@ -35,8 +37,11 @@ def main():
         version = subprocess.check_output([binary, "-kotlin-version"], env=env, text=True).strip()
         if version != "2.5.0":
             raise SystemExit("Unexpected Kotlin version")
-        print(f"kc {KC}, Kotlin {version}, SHA-256 {hashlib.sha256(binary.read_bytes()).hexdigest()}")
+        digest = hashlib.sha256(binary.read_bytes()).hexdigest()
+        data = provenance(source, digest)
         binary.replace(work / "bin/kc")
+        (work / "bin/kc.json").write_text(json.dumps(data) + "\n")
+        print(f"kc {KC}, Kotlin {version}, SHA-256 {digest}")
 
 
 if __name__ == "__main__":

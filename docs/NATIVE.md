@@ -114,8 +114,17 @@ Move package tests with the implementation. Keep adapters at the unported
 edges until both sides agree. Use the following checks in addition to the
 shared checks.
 
-- [ ] `cmd/kc` and `driver` — options, response files, error status, input
-  streams, classpath lifetime and worker shutdown. Replay multi-module builds.
+- [x] `cmd/kc` and `driver` — options, response files, error status, input
+  streams, classpath lifetime and worker shutdown. The first release
+  verifier matched all 24 CLI cases and 2,826 driver cases (450 existing
+  skips). Repeat multi-module builds in the shared checks.
+  Response file words own their bytes until copied to the flag parser.
+  A batch holds its input and output handles until every worker joins.
+  Workers own disjoint indices. The scheduler takes one entry for all
+  four job kinds. Callbacks that outlive an expression keep a traced
+  environment. Each scratch frame is released on normal scope exit.
+  Runtime recovery still unwinds panics. The formatter and test reporter
+  keep their existing interfaces at the boundary.
 - [ ] `syntax`, `psi` and `javasrc` — token positions, error recovery, syntax
   trees, Java source discovery and malformed inputs.
 - [x] Give the classpath name filter pointer-free storage. The

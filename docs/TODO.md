@@ -600,8 +600,8 @@ Use the [migration checklist](NATIVE.md) for individual tasks and evidence.
   matched the baseline. Removed the Linux staging folder, disposable app
   outputs, dependencies and comparison builds. The work folder measured
   53 GiB including tools, caches and private evidence.
-- [ ] 4c · Migrate each compiler subsystem and its tests. Start with the
-  [CLI and driver](NATIVE.md#4c--one-compiler-subsystem-at-a-time).
+- [ ] 4c · Migrate each compiler subsystem and its tests. Resume at the first
+  open [subsystem](NATIVE.md#4c--one-compiler-subsystem-at-a-time).
   Keep shared cache storage traced until the checker and type owners move.
 - [ ] 4d · Retire unused compatibility code and verify the full migration.
 

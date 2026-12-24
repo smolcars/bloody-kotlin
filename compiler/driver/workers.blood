@@ -1,0 +1,150 @@
+namespace driver
+
+/// A batch borrows the input buffers until every worker joins. Only the
+/// worker assigned an index writes its results. Do not retain a batch
+/// in a classpath cache or across a server request.
+@derive(Copy)
+priv enum FileJob {
+    Parse {
+        paths: rt.Slice<rt.Str>,
+        io_errors: rt.Slice<rt.Iface>,
+        sources: rt.Slice<rt.Str>,
+        files: rt.Slice<syntax.FilePtr>,
+        errors: rt.Slice<rt.Slice<syntax.ErrorPtr>>,
+        warnings: rt.Slice<rt.Slice<syntax.ErrorPtr>>,
+        frontend: rt.Str,
+    },
+    Emit {
+        options: codegen.OptionsPtr,
+        sources: rt.Slice<rt.Str>,
+        files: rt.Slice<syntax.FilePtr>,
+        errors: rt.Slice<rt.Iface>,
+        parts: rt.Slice<classfile.ClassPtr>,
+        facades: rt.Slice<bool>,
+        writer: ClassWriterPtr,
+        output: rt.Str,
+    },
+    Java {
+        paths: rt.Slice<rt.Str>,
+        errors: rt.Slice<rt.Iface>,
+        files: rt.Slice<javasrc.FilePtr>,
+        roots: rt.Map<rt.Str, rt.Str>,
+    },
+    Reparse {
+        output: rt.Slice<syntax.FilePtr>,
+        frontend: rt.Str,
+        files: rt.Slice<syntax.FilePtr>,
+        sources: rt.Slice<rt.Str>,
+    },
+}
+
+@derive(Copy)
+priv struct Batch { indices: rt.Chan<i64>, job: FileJob }
+
+priv fn worker_count(count: i64, jobs: i64) -> i64 {
+    if count < 1 { return 0 }
+    if jobs < 1 { return 1 }
+    if count < jobs { count } else { jobs }
+}
+
+test "only start workers for existing files" {
+    assert worker_count(0, 8) == 0
+    assert worker_count(7, 0) == 1
+    assert worker_count(7, -1) == 1
+    assert worker_count(2, 10) == 2
+    assert worker_count(10, 2) == 2
+}
+
+priv fn parallel(count: i64, jobs: i64, job: FileJob) needs { rt.Go } {
+    rt.enter_call(lit.s_driver_parallel____driver_go_188_)
+    defer { rt.leave_call() }
+    let workers = worker_count(count, jobs)
+    if workers == 0 { return }
+    let group = go.sync.WaitGroupPtr.new_(go.sync.WaitGroup {})
+    let indices = rt.Chan.make<i64>(0)
+    let batch = rt.Ptr.new<Batch>(Batch { indices: indices, job: job })
+    for _ in 0i64..workers {
+        // The scheduler's zero-argument dispatcher owns this one entry.
+        group.Go(rt.Func.of(31, batch.h))
+    }
+    for index in 0i64..count { indices.send(index) }
+    indices.close()
+    group.Wait()
+}
+
+pub fn run_worker(env: u32) needs { rt.Go } {
+    rt.enter_call(lit.s_driver_parallel_f1____driver_go_195_)
+    defer { rt.leave_call() }
+    let batch = (rt.Ptr<Batch> { h: env }).get()
+    loop {
+        let (index, open) = batch.indices.receive2()
+        if !open { return }
+        batch.job.run(index)
+    }
+}
+
+priv fn FileJob.run(job: FileJob, i: i64) needs { rt.Go } {
+    match job {
+        .Parse { paths, io_errors, sources, files, errors, warnings, frontend } => {
+            rt.enter_call(lit.s_driver_compile_f9____driver_go_496_)
+            defer { rt.leave_call() }
+            let path = paths.at(i)
+            let (data, err) = go.os.ReadFile(path)
+            if !err.is_nil() {
+                io_errors.set(i, err)
+                return
+            }
+            let src = psi.SourceText(data)
+            sources.set(i, src)
+            let (file, hard, soft) = parse(frontend, path, src)
+            files.set(i, file)
+            errors.set(i, hard)
+            warnings.set(i, soft)
+        }
+        .Java { paths, errors, files, roots } => {
+            rt.enter_call(lit.s_driver_addJava_f1____driver_go_809_)
+            defer { rt.leave_call() }
+            let path = paths.at(i)
+            let (data, err) = go.os.ReadFile(path)
+            if !err.is_nil() {
+                errors.set(i, err)
+                return
+            }
+            let (file, parse_error) = javasrc.Parse(path, rt.Str.from_bytes(data))
+            files.set(i, file)
+            // A recovered Java file is usable. javac owns its syntax errors.
+            if file.is_nil() {
+                errors.set(i, parse_error)
+                return
+            }
+            errors.set(i, rt.Iface {})
+            let (root, found) = roots.get2(path)
+            if found { javaRootClasses(file, root) }
+        }
+        .Reparse { output, frontend, files, sources } => {
+            rt.enter_call(lit.s_driver_planMetro_f1____driver_go_1233_)
+            defer { rt.leave_call() }
+            let (file, _, _) = parse(frontend, files.at(i).Path(), sources.at(i))
+            output.set(i, file)
+        }
+        .Emit { options, sources, files, errors, parts, facades, writer, output } => {
+            rt.enter_call(lit.s_driver_compile_f11____driver_go_697_)
+            defer { rt.leave_call() }
+            let file = files.at(i)
+            let settings = options.get_()
+            // Metro can generate additional files without source offsets.
+            if i >= sources.len() { settings.FunctionOffsets = rt.Map<syntax.FilePtr, rt.Func> {} }
+            let (classes, err) = codegen.GenerateFile(file, settings)
+            if !err.is_nil() {
+                errors.set(i, err)
+                return
+            }
+            for index in 0i64..classes.len() {
+                let c = classes.at(index)
+                if !c.Part.is_nil() { parts.set(i, c.Part) }
+                if !facades.at(i) && rt.Str.eq(c.Name, file.Class()) { facades.set(i, true) }
+                writer.write(output, c.Name, c.Bytes)
+            }
+        }
+    }
+}

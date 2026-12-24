@@ -17,7 +17,8 @@ and testing it requires no Go installation or separate kc checkout.
 > - **Tested on one platform.** All checks ran on an Apple Silicon Mac.
 >   Linux and Windows are untested.
 > - **Kotlin 2.5.0 for the JVM and Android only.** No Kotlin/Native, JS or Wasm.
-> - **Memory grows if you keep it running.** Start a fresh process for each compile.
+> - **Server mode is experimental.** Use a fresh process per compile for Android.
+>   See [the server checks and limits](docs/NATIVE.md#server-checks).
 
 ## Status
 
@@ -95,9 +96,10 @@ before the move to a shared source tree.
 
 These are medians of six runs on a small generated program with 31 files. All
 three compilers were already warmed up and stayed running between compiles.
-**This does not predict full Android build times.** Blood's memory rose from
-278 to 925 MiB over nine compiles, because it does not free memory between them.
-See [how we measured](docs/GATE2.md#warm-compiler-measurements).
+At Gate 2 Blood's memory rose from 278 to 925 MiB over nine compiles.
+The current server reclaims request storage. See [the latest measurements
+and tradeoffs](docs/NATIVE.md#server-checks). The numbers above describe
+the earlier compiler and do not predict full Android build times.
 
 ## Compiler plugins
 

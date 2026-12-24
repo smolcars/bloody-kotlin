@@ -157,9 +157,13 @@ lost if a nested call collects. Condition temporaries can remain live
 through an entire branch or loop. Extend lifetime tracking and add
 fixtures for those forms before translating new collection sites.
 
-The normal Blood compiler uses a process per invocation and the bump
-allocator, with no automatic collection. Keep the Blood compiler server
-off for the app and conformance checks.
+A single invocation uses the bump allocator. Keep server mode off for the
+app and conformance checks. Since Phase 4 the server opens a traced scope
+before reading requests. The reader, encoder and library cache share a
+session root. A temporary root protects the reply during collection, after
+the compile returns and before encoding. The server discards that root
+after writing the reply. A terminal compiler failure exits without another
+collection. See [server checks and limits](NATIVE.md#server-checks).
 
 ## All compiler packages
 

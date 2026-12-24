@@ -33,8 +33,9 @@ type tags. The tables in `gen` and `lit` encode method dispatch, initialization
 data, literals and offsets. Preserve the layout when changing types.
 A function can allocate or call other code while holding references, so
 preserve its stack roots and deferred cleanup. The [runtime notes](TRANSLATION.md)
-explain the memory model. Use a new compiler process for each compile.
-The runtime still retains memory across server requests.
+explain the memory model. The app and conformance checks still use a
+new compiler process for each compile. Test the long-running server
+separately with the [Phase 4 workload](NATIVE.md#server-checks).
 
 For a new Kotlin bug, reduce it to a small input and establish the expected
 diagnostic or JVM behavior with JetBrains 2.5.0. Write a failing CLI regression in

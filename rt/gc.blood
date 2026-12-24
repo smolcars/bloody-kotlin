@@ -7,8 +7,8 @@
 /// flags, followed by a link for either the mark stack or a free list.
 /// Zero links are unmarked. The mark stack ends at 1. An interior marker
 /// every 256 bytes bounds the backwards search for an allocation's start.
-/// shortcut: a 1 GiB traced arena with a snapshot of up to 256 MiB of
-/// pre-existing heap, revisit before enabling collection in a server.
+/// shortcut: 9 GiB of traced objects and a 256 MiB entry snapshot,
+/// revisit if a single request or the retained library cache reaches either limit.
 namespace rt
 
 priv const GC_LOCK: u64 = 0x11000
@@ -24,14 +24,17 @@ priv const GC_TEMPS: u64 = 0x11040
 priv const GC_DEPTH: u64 = 0x11044
 priv const GC_THREAD: u64 = 0x11048
 priv const GC_FREE: u64 = 0x11100
-priv const GC_BASE: u64 = 0x6_a000_0000
-priv const GC_META: u64 = GC_BASE + 0x4000_0000
+// The data and metadata ranges grow down from the unchanged weak table
+// in the virtual address reservation. Pages are touched only as needed.
+priv const GC_BYTES: u64 = 9 << 30
+priv const GC_BASE: u64 = 0x7_2000_0000 - 2 * GC_BYTES
+priv const GC_META: u64 = GC_BASE + GC_BYTES
 priv const DEAD: u32 = 0x8000_0000
 priv const ROOT: u32 = 0x4000_0000
 priv const BYTES: u32 = 0x2000_0000
 priv const INTERIOR: u32 = 0x1000_0000
 priv const UNITS: u32 = 0x0fff_ffff
-priv const WEAK: u64 = GC_META + 0x4000_0000
+priv const WEAK: u64 = GC_META + GC_BYTES
 priv const GC_FIELDS: u64 = 0x7_9000_0000
 priv const WEAK_SIZE: u64 = 0x100000
 
@@ -75,6 +78,8 @@ pub fn gc_begin() -> u32 needs { Go } {
 
 @overflow(wrap)
 pub fn gc_end(mark: u32) needs { Go } {
+    stop_workers()
+    defer { unlock(ST_SCHED) }
     lock(GC_LOCK)
     gc_drop(mark)
     if atomic_add_u32(GC_ACTIVE, 0xffff_ffff) == 0 {
@@ -148,25 +153,40 @@ priv fn managed(bytes: u64, flag: u32) -> u32 needs { Go } {
     let k = size_class(bytes)
     if k > 30 { fatal("rt: allocation exceeds traced heap\n") }
     let size = 1u64 << k
+    // Only a stop-the-world sweep puts blocks back. Between sweeps a
+    // head can never reappear. A competing pop can still read its link
+    // until it loses the compare-and-swap, so clearing it is atomic too.
     let slot = GC_FREE + k * 4
-    lock(GC_LOCK)
-    let h = load<u32>(slot)
-    if h == 0 {
-        let at = load<u64>(GC_END)
-        let end = at + size
-        if end > GC_META { fatal("rt: traced heap exhausted\n") }
-        if std.os.target() is .Windows {
-            commit(at, size, 4)
-            commit(meta(at), size, 4)
-            commit(GC_FIELDS + ((at - GC_BASE) >> 3), size >> 3, 4)
-        }
-        h = (at >> 3).to_u32()
-        atomic_store_u64(GC_END, end)
-    } else {
-        store<u32>(slot, load<u32>(meta(addr(h)) + 4))
-        zero_mem(addr(h), size)
-        zero_mem(GC_FIELDS + ((addr(h) - GC_BASE) >> 3), size >> 3)
+    loop {
+        let h = atomic_load_u32(slot)
+        if h == 0 { break }
+        let at = addr(h)
+        let link = meta(at) + 4
+        if !atomic_cas_u32(slot, h, atomic_load_u32(link)) { continue }
+        zero_mem(at, size)
+        zero_mem(GC_FIELDS + ((at - GC_BASE) >> 3), size >> 3)
+        // Size classes are exact. Interior markers survive recycling.
+        store<u32>(meta(at), flag | (size >> 3).to_u32())
+        atomic_store_u32(link, 0)
+        let _ = atomic_add_u64(GC_LIVE, size)
+        return h
     }
+    fresh_block(size, flag)
+}
+
+@overflow(wrap)
+priv fn fresh_block(size: u64, flag: u32) -> u32 needs { Go } {
+    lock(GC_LOCK)
+    let at = load<u64>(GC_END)
+    let end = at + size
+    if end > GC_META { fatal("rt: traced heap exhausted\n") }
+    if std.os.target() is .Windows {
+        commit(at, size, 4)
+        commit(meta(at), size, 4)
+        commit(GC_FIELDS + ((at - GC_BASE) >> 3), size >> 3, 4)
+    }
+    let h = (at >> 3).to_u32()
+    atomic_store_u64(GC_END, end)
     let delta: u64 = 256
     while delta < size {
         store<u32>(meta(addr(h) + delta), INTERIOR | (delta >> 3).to_u32())
@@ -174,7 +194,7 @@ priv fn managed(bytes: u64, flag: u32) -> u32 needs { Go } {
     }
     store<u32>(meta(addr(h)), flag | (size >> 3).to_u32())
     store<u32>(meta(addr(h)) + 4, 0)
-    store<u64>(GC_LIVE, load<u64>(GC_LIVE) + size)
+    let _ = atomic_add_u64(GC_LIVE, size)
     unlock(GC_LOCK)
     h
 }
@@ -184,7 +204,7 @@ priv fn managed(bytes: u64, flag: u32) -> u32 needs { Go } {
 @overflow(wrap)
 pub fn heap_live() -> u64 needs { Go } {
     lock(GC_LOCK)
-    let n = load<u64>(GC_LIVE) + (if collecting() { load<u64>(GC_OLDER) } else { heap_used() })
+    let n = atomic_load_u64(GC_LIVE) + (if collecting() { load<u64>(GC_OLDER) } else { heap_used() })
     unlock(GC_LOCK)
     n
 }
@@ -242,20 +262,26 @@ priv fn can_collect() -> bool needs { std.Unsafe } {
     n == load<u32>(ST_SCHED + AT_THREADS)
 }
 
+// Keep the scheduler locked while walking allocation metadata.
+@overflow(wrap)
+priv fn stop_workers() needs { Go } {
+    let start = monotonic()
+    loop {
+        lock(ST_SCHED)
+        if can_collect() { return }
+        unlock(ST_SCHED)
+        if monotonic() - start > 100000000 { fatal("rt: collection requires idle workers\n") }
+        yield_now()
+    }
+}
+
 @overflow(wrap)
 pub fn collect() needs { Go } {
     if !collecting() || load<u64>(GC_OWNER) != load<u64>(tb(TB_GOID)) {
         fatal("rt: collection outside a traced call\n")
     }
     check_caller()
-    let start = monotonic()
-    loop {
-        lock(ST_SCHED)
-        if can_collect() { break }
-        unlock(ST_SCHED)
-        if monotonic() - start > 100000000 { fatal("rt: collection requires idle workers\n") }
-        yield_now()
-    }
+    stop_workers()
     lock(GC_LOCK)
     let end = load<u64>(GC_END)
     store<u32>(GC_LIST, 1)

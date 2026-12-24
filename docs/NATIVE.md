@@ -26,13 +26,13 @@ git grep -nE 'rt\.(gc_|defer_|frame\(|handle\()' -- compiler/cmd/kc
 
 ## 4a · Establish the checks and own the server lifetime
 
-- [ ] Establish a repeatable memory, wall and CPU baseline. Verify the
+- [x] Establish a repeatable memory, wall and CPU baseline. Verify the
   result of every timed compilation on the JVM, outside the timed window.
-- [ ] Give the server an explicit session and a request lifetime. Keep
+- [x] Give the server an explicit session and a request lifetime. Keep
   the classpath cache alive. Reclaim request storage with workers idle.
   Prove that good builds, diagnostics, invalid requests, buffered input,
   class output failures and EOF retain their protocol behavior.
-- [ ] Check repeated requests, changing programs and cached dependencies.
+- [x] Check repeated requests, changing programs and cached dependencies.
   Require bounded growth on a fixed workload. Record peak memory and any
   latency tradeoff. Test inputs that exceed the old test collector's limit.
 - [x] Exercise native numeric operations on all narrowing widths, including
@@ -122,3 +122,68 @@ Keep generators, including KSP. Repeat launch checks for changes that can
 affect generated apps and at phase close. Leave both held-out trials closed.
 Keep the one-heavy-job limit, external storage and two-reviewer budget in
 [the plan](PLAN.md#resources-and-delivery).
+
+## Server checks
+
+Build the CLI and set up the [verification environment](INDEPENDENCE.md#verification).
+On macOS or Linux run the following from the repository root.
+
+```sh
+python3 tools/check_server.py
+```
+
+To compare versions, save the older release build outside the checkout
+before rebuilding. Pass its path with `--baseline`. The test alternates
+which compiler goes first. One process per version receives 24 requests.
+Each compiles the [Gate 2 program](GATE2.md#warm-compiler-measurements)
+into a fresh directory. It requests four workers, targets JVM 17 and uses
+the Kotlin 2.5.0 standard library. Every output must run with JVM verification
+and print the reference checksum. Timing ends on receipt of the reply,
+including collection. Running the program is outside the timed interval.
+
+Discard three warm-ups. Record median wall time, process CPU and peak RSS
+sampled at request boundaries and every 5 ms. The candidate fails if any
+later peak exceeds the largest of requests 4 through 6 by more than 64 MiB.
+That allows allocator variation but catches even one more request's worth
+of growth on the starting binary. Increase `--rounds` to check a longer run.
+The check also compiles and runs a 301-file program twice in a fresh server
+and sends a batch with changing classpaths, diagnostics, blank lines and
+an unterminated last request. Invalid JSON must terminate a separate server.
+
+### Measurements
+
+The Phase 3 binary failed the 24-request check. Peak RSS climbed from
+286 MiB to 2,129 MiB and rose by 1,438 MiB beyond the warm-up allowance.
+The initial traced implementation failed the large case with the old
+1 GiB arena. The revised compiler passed both sizes. It also passed
+the buffered protocol checks and all 6,219 original package outcomes.
+
+In the first alternating comparison warm growth measured 996 MiB for
+Phase 3 and 2.5 MiB for the revised compiler. Median warm wall times were
+144 ms and 358 ms respectively. The host was busy and both processes lost
+resident pages late in the run. Keep this trial separate from repeat runs.
+
+### Limits
+
+The collector reuses freed blocks. Resident memory can stay at the largest
+request's working set. Changes to sources and cached libraries can raise it.
+The test establishes a bound only on the fixed workload. The virtual arena
+holds 9 GiB of traced blocks, with a 1 GiB limit per block. Metadata and
+worker stacks are separate. A request that exceeds capacity fails. Keep
+one process per invocation for Gradle and the conformance harness.
+
+The server still uses compatibility adapters for JSON, I/O, panic cleanup
+and library ownership. Retire those with the CLI and driver. Its session
+and current reply are explicit roots. Workers must finish before sweeping.
+During a sweep the scheduler is locked. Between sweeps workers only remove
+blocks from size-specific free lists, so a reused block cannot reappear at
+the head until the next sweep. The signal watcher gets its private buffer
+before the compiler starts.
+
+The first attempt to expand the arena exposed a false reference. A 64 KiB
+classpath filter contained a bit pattern matching a handle 512 bytes into
+a live-looking block. That block kept a discarded function declaration
+reachable. The unmodified `analysis/TestSessionRetained` caught it on
+three consecutive runs. With the filter in a byte slice the same test
+passed three consecutive runs. Only the storage itself is traced. Keep checking the original retention,
+classpath and weak-reference cases when changing the heap layout.

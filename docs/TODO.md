@@ -43,6 +43,12 @@ open item. All paths below the work folder are relative to
 ## 1b · Gate 1
 
 - [x] Fix the [extra Compose getter](BASELINES.md) and verify it on case-sensitive storage.
+- [x] Apply [patches 0001–0005](../patches/) in a separate kc checkout.
+  With the compiler test dependencies present, the full Go run passed
+  5,592 tests and subtests with 489 skips and no regressions. The strict
+  Gradle probe caught both deliberately forced fallbacks. All four apps
+  now get past the initial failures. Wikipedia analytics compiles but
+  eight of its 24 tests fail. Gate 1 remains open.
 - [ ] Reproduce and patch each blocking compiler bug in Go. List upstream candidates.
 - [ ] Pass kc checks, builds and unit tests for noah, Mihon, Wikipedia and LibreTube.
 - [ ] Review Gate 1, report and clean up before porting.

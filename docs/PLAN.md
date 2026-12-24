@@ -51,10 +51,12 @@ has no unit tests. Record zero, verify its build and open it at Gate 2.
 | 1b · Gate 1 | Reproduce bugs in small tests, fix them in Go, rerun kc's tests and verify builds and unit tests on noah, Mihon, Wikipedia and LibreTube. Only then start translating. |
 | 2a | Adapt go2blood and the runtime. Generate the stack allocation list for kc. Compare Go and translated package tests, starting with small packages, then parsing, checking and code generation. Fail translation on unsupported constructs. |
 | 2b | Build a standalone Blood compiler. Match Go's results per test and subtest on kc's suite and per case on the Kotlin box and diagnostics suites. Check diagnostics, warnings and skips. Check regeneration from the pins. |
-| 2c · Gate 2 | Retain compiler parity, build and test all eight apps with Blood, then install and open each APK on the designated emulator. Verify the first screen and check for startup crashes. Try Home Assistant and StreetComplete once with Blood at the end and report separately. Stop here. |
+| 2c · Gate 2 | Retain compiler parity, build and test all nine apps with Blood, then install and open each APK on the designated emulator. Verify the first screen and check for startup crashes. Try Home Assistant and StreetComplete once with Blood at the end and report separately. Stop here. |
 
-The eight are the Gate 1 set plus Tasks, Fossify Gallery, Now in Android and
-Element X. Only run the JetBrains reference on held-out apps during setup.
+The original eight are the Gate 1 set plus Tasks, Fossify Gallery, Now in
+Android and Element X. Blixt Wallet joined at Gate 2. Use its regtest debug
+variant with the regular native library and a Kotlin 2.5.0 reference.
+Only run the JetBrains reference on held-out apps during setup.
 Never use their results to tune the compiler. If another app needs a semantic
 fix during the port, patch Go first, rerun the earlier checks and regenerate.
 

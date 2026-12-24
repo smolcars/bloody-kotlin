@@ -128,6 +128,30 @@ class AuditTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "included"):
             check(includes=["extra"])
 
+    def test_blixt_linked_module_and_flavors(self):
+        script = unittest.mock.Mock()
+        script.parent.glob.return_value = []
+        unit = ":app:testChainregtestNormalDebugUnitTest"
+        self.events[4]["task"] = self.events[5]["task"] = self.events[6]["task"] = unit
+        self.files[:] = ["app/android/app/src/Main.kt", "app/node_modules/library/android/src/Link.kt"]
+        env = dict(kind="environment", available=[unit, ":app:testChainsignetNormalDebugUnitTest"],
+                   includes=["gradle-plugin"], jdk="21.0.11", zone="America/New_York")
+
+        def run():
+            script.read_text.return_value = "\n".join(json.dumps(e) for e in [*self.events, env])
+            return audit(script, self.root / "android", "blixt", "kc", False, 0)
+
+        env["available"].extend([":app:testChainmainnetFakelndReleaseUnitTest",
+                                 ":app:testChainregtestNormalDebugOptimizedUnitTest"])
+        self.assertIn("node_modules/library/android/src/Link.kt", run()["modules"]["compile"])
+        env["available"].append(":library:testReleaseUnitTest")
+        with self.assertRaisesRegex(ValueError, "unaccounted"):
+            run()
+        env["available"].pop()
+        env["available"].append(":library:testDebugUnitTest")
+        with self.assertRaisesRegex(ValueError, "unaccounted"):
+            run()
+
     def test_cached_task(self):
         self.events[3]["skipped"] = "FROM-CACHE"
         with self.assertRaisesRegex(ValueError, "did not run"):

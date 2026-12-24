@@ -124,7 +124,7 @@ def environment(events, app, suites):
     row = rows[0]
     # Only the apps' Gradle conventions and plugin builds live outside the root build.
     included = {"mihon": ["build-logic"], "nia": ["build-logic"],
-                "ha": ["build-logic"], "element": ["plugins"]}
+                "ha": ["build-logic"], "element": ["plugins"], "blixt": ["gradle-plugin"]}
     if row["includes"] != included.get(app, []):
         raise ValueError("Unexpected included builds")
     # Allow another flavor only if we ran the selected Android unit tests in that module.
@@ -132,12 +132,23 @@ def environment(events, app, suites):
                "tasks": ["Googleplay"], "gallery": ["Gplay"], "element": ["Gplay"],
                "nia": ["Prod"], "ha": ["Full"]}
     other = {f"test{flavor}DebugUnitTest" for flavor in flavors.get(app, [])}
+    if app == "blixt":
+        # React Native also exposes release and optimized debug tasks.
+        other = {f"testChain{chain}{mode}{build}UnitTest"
+                 for chain in ("regtest", "testnet", "signet", "mainnet")
+                 for mode in ("Normal", "Fakelnd") for build in ("Debug", "DebugOptimized", "Release")}
     desktop = {"tasks": [":composeApp:desktopTest"], "streetcomplete": [":desktopApp:test", ":app:desktopTest"]}
     available = set(row["available"])
     if not set(suites) <= available:
         raise ValueError("Unit-test task absent from inventory")
     for task in sorted(available - set(suites)):
         project, _, name = task.rpartition(":")
+        if app == "blixt":
+            if project == ":app" and name in other and ":app:testChainregtestNormalDebugUnitTest" in suites:
+                continue
+            if name == "testReleaseUnitTest" and f"{project}:testDebugUnitTest" in suites:
+                continue
+            raise ValueError(f"unaccounted test task {task}")
         if task in desktop.get(app, []):
             continue
         if app == "ha" and name.endswith("DebugScreenshotTestDefaultTestSuite"):
@@ -165,7 +176,9 @@ def audit(evidence, root, app, digest, reference, exit_code):
                    e["skipped"] == "NO-SOURCE" for e in events):
             raise ValueError("Expected no local Kotlin tests for the wake-word module")
         empty.add(":microwakeword:testDebugUnitTest")
-    report = inspect(events, root, digest, reference, allow_empty=app == "gallery",
+    # Blixt links Android library projects from node_modules beside android/.
+    sources = root.parent if app == "blixt" else root
+    report = inspect(events, sources, digest, reference, allow_empty=app == "gallery",
                      exit_code=exit_code, empty_suites=empty)
     report["environment"] = environment(events, app, report["suites"])
     if app == "element" and len(report["modules"].get(":tests:uitests:compileDebugUnitTestKotlin", [])) != 7:
@@ -214,6 +227,10 @@ def build(work, app, compiler, held_out=False):
                ANDROID_USER_HOME=str(work / "home/.android"))
     env["JAVA_TOOL_OPTIONS"] = (f"-Djava.io.tmpdir={work}/tmp -Duser.home={work}/home "
                                 "-Duser.timezone=America/New_York -XX:-UsePerfData -XX:ActiveProcessorCount=4")
+    if app == "blixt":
+        env.update(BUN_INSTALL_CACHE_DIR=str(work / "cache/bun"), CI="1",
+                   BUN_RUNTIME_TRANSPILER_CACHE_PATH=str(work / "cache/bun-transpiler"),
+                   npm_config_cache=str(work / "cache/npm"), CMAKE_BUILD_PARALLEL_LEVEL="3")
     reference = compiler == "reference"
     if reference:
         script = HERE / "reference.init.gradle"

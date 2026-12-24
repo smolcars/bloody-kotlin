@@ -42,6 +42,25 @@ in the private work folder.
    toolchain version, translator inputs, patched tree and Gradle hook
    against the saved build record before invoking Gradle.
 
+### Blixt Wallet dependencies
+
+Use Node 24 and Bun 1.4.2 on the build host. Prepare the pinned copy once.
+Use the app's lockfile and the Android target of its native library
+downloader. The downloader verifies the archive against its checksum.
+The Android SDK needs NDK 28.2.13676358 and CMake 3.22.1.
+
+```sh
+set -eu
+work=${BLOODY_KOTLIN_WORK:?}
+cd "$work/apps/blixt"
+export HOME="$work/home" TMPDIR="$work/tmp" TMP="$work/tmp" TEMP="$work/tmp"
+export XDG_CACHE_HOME="$work/cache" BUN_INSTALL_CACHE_DIR="$work/cache/bun"
+export BUN_RUNTIME_TRANSPILER_CACHE_PATH="$work/cache/bun-transpiler"
+export npm_config_cache="$work/cache/npm"
+bun install --frozen-lockfile --ignore-scripts
+node node_modules/react-native-turbo-lnd/fetch-lnd.js --targets=android
+```
+
 ## Run
 
 ```sh
@@ -184,3 +203,31 @@ has only those six test classes and their provider file. Require compilation
 of all seven files and successful execution of
 `:tests:uitests:testDebugUnitTest` with zero discovered unit tests. A missing
 or skipped task fails the run. All other suites retain the usual checks.
+
+### Blixt Wallet
+
+The runner uses `chainregtestNormalDebug` for Android ARM64. Its packaging
+adjustment removes this variant from the React Native plugin's list of
+variants that skip JavaScript bundling. The APK can then load the app
+without a running Metro server. The Android build type stays debug.
+
+Kotlin 2.5.0 rejects two always-false interface checks in Vision Camera
+5.2.3. The runner verifies the hashes of the packaged Nitro view managers
+and declares the two local variables with the views' abstract spec types.
+Both compilers see the same objects and recycling checks. The app's Kotlin
+sources stay unchanged.
+
+Kotlin inputs are relative to the checkout because the app links Android
+modules under `node_modules` alongside `android`. Include their compilation
+and local test tasks in the audit. The included React Native Gradle plugin
+is build logic. The linked `react-native-hash` library only declares its
+JUnit 5 dependencies in a standalone build. Supply Jupiter 5.13.4 and
+its launcher to that module's tests and select the JUnit Platform on
+both builds. Keep the app on its declared JUnit 4 runner.
+
+Use Kotlin 2.5.0 on the application module's runtime classpaths. Keep
+the linked modules' runtimes unchanged so AsyncStorage's KSP task can
+read the library metadata. With the original APK runtime, the eight
+JVM tests passed but AsyncStorage failed to initialize on Android.
+Five DEX files referenced
+`TailCallAsyncStackTraceEntryKt` and none supplied its definition.

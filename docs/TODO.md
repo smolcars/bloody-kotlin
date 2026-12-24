@@ -389,9 +389,25 @@ open item. All paths below the work folder are relative to
 - [x] Launch Wikipedia's installed APK by explicit activity on Android
   16. The onboarding screen opened and the crash log was empty. See
   `results/wikipedia-blood-et1wk1kh`. All eight 0075 builds opened.
-- [ ] Repeat the app comparisons and startup checks on the reviewed compiler.
-- [ ] Include Blixt Wallet in Gate 2. Establish its regtest debug baseline,
-  compare all linked modules and JVM tests, and verify the first screen.
+- [x] Compare all eight Kotlin reports at 0076 in
+  `results/kotlin-0n7075nt`. Before starting another full app run, add
+  the ninth app to the same gate.
+- [x] Pin Blixt Wallet and include the Android modules linked from
+  `node_modules`. Kotlin 2.5.0 rejected two Nitro checks and the hash
+  library did not provide Jupiter in a linked build. The adjusted
+  reference at `results/blixt-reference-u1dyjgb_` ran 31 JVM test tasks
+  and passed all eight tests. Keep the original baseline.
+- [x] Repeat the reference with Kotlin 2.5.0 on Blixt's app runtime
+  classpaths. Forcing that version in the linked libraries broke the
+  old KSP reader in `logs/blixt-reference-03`. With the change scoped
+  to the app, `results/blixt-reference-lvi_3_kx` matched all 789 inputs
+  and eight test outcomes. Verified the XML, JS bundle, native library
+  and one definition of the coroutine helper. All 27 runner tests passed.
+- [ ] Adapt kc to the older Gradle plugin and separately generated
+  KSP inputs. Fix the three reduced callback cases in the Go source
+  and check both translations.
+- [ ] Verify the helper and first screen on Go and Blood.
+- [ ] Repeat the app comparisons and startup checks on the final compiler.
 - [ ] Try each held-out app once with the final compiler. Report separately.
 - [ ] Review Gate 2 and clean up. Report evidence, exceptions and the proposed
   transition to maintaining Blood. Stop before optimization.

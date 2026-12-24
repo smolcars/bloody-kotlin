@@ -53,6 +53,13 @@ outcomes. The first successful reference sets the app's baseline. Later
 runs compare against that file. Preserve failed runs for diagnosis. Do not
 replace a baseline to resolve a mismatch.
 
+On a failed candidate compilation, the wrapper saves the working directory
+and exact arguments in a private `failed-*.json` file beside the log. Use it
+to reproduce that module while the generated sources and dependencies still
+exist. Redirect `-d` to a fresh work directory for each reproduction. These
+files can contain sensitive app data. Never print, commit or share them.
+Delete them once the failure is reduced to a test.
+
 If Gradle fails only on test assertions, a first reference run saves a
 pending report and exits unsuccessfully. Repeat the reference on the same
 checkout. Both runs must still produce the APK and finish all compilations

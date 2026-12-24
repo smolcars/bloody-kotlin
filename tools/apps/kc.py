@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 
 
 def main(args):
@@ -16,6 +17,12 @@ def main(args):
         raise SystemExit("Expected one direct kc compilation")
     result = subprocess.run([compiler, *args])
     if result.returncode:
+        # Preserve failed modules for local reproduction. Never print the
+        # arguments or mix them into the portable test inventory.
+        directory = Path(os.environ["BK_EVIDENCE"]).parent
+        with tempfile.NamedTemporaryFile("w", dir=directory, prefix="failed-",
+                                         suffix=".json", delete=False) as stream:
+            json.dump(dict(cwd=os.getcwd(), args=args), stream)
         return result.returncode
     row = dict(kind="compiled", output=args[args.index("-d") + 1],
                files=sorted(arg for arg in args if arg.endswith(".kt")),

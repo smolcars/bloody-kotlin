@@ -151,7 +151,14 @@ open item. All paths below the work folder are relative to
   test runner's temporary folder. Fix PrintStack and protect seekable
   NewFile descriptors against concurrent cursor changes. All eight
   boundary fixtures passed on macOS. Windows truncation is untested.
-- [ ] Review the phase, report and clean up.
+- [x] Phase 2a closed. Both reviewers approved the fixes in round two.
+  The final clean run in `logs/core6-*` matched 3,078 passes and 33
+  existing skips again. The 17 runtime tests, workspace check, build,
+  translator and comparator tests passed. Lint still reports 540 unused
+  generated locals and four sleeps. Use a subfolder of the linked
+  case-sensitive volume for test scratch. Check Windows pipe handling
+  before claiming Windows validation. Removed disposable workspaces.
+  The work folder measured 58 GiB. Local checks used zero CI minutes.
 
 ## 2b · Compiler parity
 

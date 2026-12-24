@@ -5,7 +5,8 @@ A native Kotlin/JVM compiler for Kotlin 2.5.0, written in
 class files without running on the JVM itself.
 
 We build it by translating a patched copy of
-[kc](https://github.com/barteo/kotlin-compiler-go), a Kotlin compiler written in Go.
+[kotlin-compiler-go](https://github.com/barteo/kotlin-compiler-go) (`kc`), a Kotlin
+compiler written in Go.
 
 > [!WARNING]
 > **This is an experiment. Do not use it for production or release builds.**

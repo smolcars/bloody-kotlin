@@ -191,8 +191,11 @@ open item. All paths below the work folder are relative to
 - [x] Verify Go on patch 0040. `logs/go-check-0040.jsonl` retains every
   earlier outcome plus the two new passes. All eight Kotlin reports in
   `results/kc-0040` matched the Gate 1 versions byte for byte.
-- [ ] Rebuild Blood from patch 0040. Check all 6,141 outcomes against
-  the new Go run and use that binary for the Kotlin and app checks.
+- [x] Rebuild Blood from patch 0040. The release test binary in
+  `logs/full02-*` matched all 6,141 results from 23 packages, with
+  5,652 passes and 489 existing skips. All 17 runtime tests passed.
+  Check passed. Lint still reports 693 unused generated locals and
+  four sleeps. Build time was 97.65 s with peak sampled RSS of 7,057 MiB.
 - [x] [Match the eight Kotlin reports](TRANSLATION.md#kotlin-conformance)
   with patch 0040 on both compilers. `logs/release02` records the new
   generation and binary digests. `logs/kotlin02` names the directory

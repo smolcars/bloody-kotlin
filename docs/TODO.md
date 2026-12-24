@@ -584,3 +584,12 @@ Kotlin stays at 2.5.0 and Blood at 0.0.22. No speed work here.
   The work folder measured 53 GiB including pinned checkouts, tools,
   dependency caches and private evidence. Zero CI runner minutes.
   No performance work or further held-out runs.
+
+## Phase 4 · Native Blood
+
+Use the [migration checklist](NATIVE.md) for individual tasks and evidence.
+
+- [ ] 4a · Measure and bound server memory, start native leaf code and fast Blood CI.
+- [ ] 4b · Replace compatibility values, strings and collections.
+- [ ] 4c · Migrate each compiler subsystem and its tests.
+- [ ] 4d · Retire unused compatibility code and verify the full migration.

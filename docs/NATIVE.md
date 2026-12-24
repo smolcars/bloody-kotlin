@@ -1,0 +1,106 @@
+# Phase 4 · Native Blood
+
+The starting point is [52ff95a](https://github.com/smolcars/bloody-kotlin/commit/52ff95a3291237b36379a7715955d0257f1fc662).
+Both programs already build without Go. The work here is to replace the
+Go conventions inside the Blood source. Keep Kotlin at 2.5.0. A migration
+must leave the observable compiler and test behavior intact.
+
+## How to resume
+
+Start at the first open item. Read its callers, tests and shared layouts.
+Write down who owns each value and how long it lives, especially across
+callbacks, recovery, threads and compile requests. Reproduce a bug before
+changing behavior. Convert one complete operation at a time. Port the
+callers, then remove the old path. Check off the item with the commit
+that passes its checks. Record any remaining adapters and the condition
+for removing them. Use [the build guide](INDEPENDENCE.md) for commands.
+
+For a package inventory, run these from the repository root. The matches
+locate dependencies. A falling count alone cannot establish correctness.
+
+```sh
+git ls-files 'compiler/*.blood' | cut -d/ -f2 | sort | uniq -c
+git grep -lE 'rt\.|go\.|typeid\.|gen\.|anon\.|lit\.' -- 'compiler/*.blood'
+git grep -nE 'rt\.(gc_|defer_|frame\(|handle\()' -- compiler/cmd/kc
+```
+
+## 4a · Establish the checks and own the server lifetime
+
+- [ ] Establish a repeatable memory, wall and CPU baseline. Verify the
+  result of every timed compilation on the JVM, outside the timed window.
+- [ ] Give the server an explicit session and a request lifetime. Keep
+  the classpath cache alive. Reclaim request storage with workers idle.
+  Prove that good builds, diagnostics, invalid requests, buffered input,
+  output failures and EOF retain their protocol behavior.
+- [ ] Check repeated requests, changing programs and cached dependencies.
+  Require bounded growth on a fixed workload. Record peak memory and any
+  latency tradeoff. Test inputs that exceed the old test collector's limit.
+- [ ] Exercise native numeric operations on all narrowing widths, including
+  signed boundaries. Keep the original package cases and compare outputs.
+- [ ] Start a Linux push check using the pinned Blood compiler. Verify the
+  commands locally first. Skip docs, coalesce queued runs and record cost.
+- [ ] Run the shared checks below, review and record the first delivery.
+
+## 4b · Values and collection ownership
+
+- [ ] Finish the leaf packages `intbits`, `jvmstring`, `mavenver` and
+  `langfeat`. Test narrowing, modified UTF-8, unpaired surrogates, version
+  ordering and language flags against the previous implementation.
+- [ ] Replace string operations at explicit file, token and JVM boundaries.
+  Separate raw bytes from validated text. Preserve offsets through Unicode,
+  zero bytes, malformed input and compiler diagnostic spans.
+- [ ] Replace slices with borrowed views or owned growable buffers. Test
+  append with shared capacity, aliasing, zero length and nil distinctions.
+- [ ] Move maps and sets to native collections per owner. Exercise equality,
+  missing keys, stable output ordering, deletion and concurrent access in
+  `cmap`. Remove each compatibility operation after its last caller.
+
+## 4c · One compiler subsystem at a time
+
+Within each row replace boxed values, offsets and synthetic control flow
+with named types, enums, ordinary loops, direct calls and scoped cleanup.
+Move package tests with the implementation. Keep adapters at the unported
+edges until both sides agree. Use the following checks in addition to the
+shared checks.
+
+- [ ] `cmd/kc` and `driver` — options, response files, error status, input
+  streams, classpath lifetime and worker shutdown. Replay multi-module builds.
+- [ ] `syntax`, `psi` and `javasrc` — token positions, error recovery, syntax
+  trees, Java source discovery and malformed inputs.
+- [ ] `classfile`, `classpath`, `kmeta`, `kcabi` and `metadump` — JDK lookup,
+  jar and directory precedence, binary metadata and mixed compiler clients.
+- [ ] `types` and `check` — type identity, cycles, nullability, inference,
+  overloads, flow and feature checks. Split by operation in this list
+  before starting this large package. Compare all diagnostic details.
+- [ ] `analysis`, `kaops` and `interop` — symbol lifetimes, facts, optional
+  dumps and invalidation. Repeat the retained-memory tests.
+- [ ] `lower`, `inline` and `codegen` — captures, inlining, default arguments,
+  coroutines, plugin output, exception tables and JVM verification.
+- [ ] `bench`, remaining `cmd` tools and test infrastructure — preserve every
+  discovered test, subtest, skip reason, report and test-only flag.
+
+## 4d · Retire the compatibility layer
+
+- [ ] Replace the remaining library calls under `compiler/go` by family,
+  including files, archives, JSON, errors, concurrency and test services.
+  Check failure paths, cleanup and thread shutdown for each.
+- [ ] Retire `anon`, `typeid`, `lit` and `gen` tables only after proving
+  there are no remaining users of their tags, offsets or indirect calls.
+- [ ] Remove unused runtime handles, collector, panic bridges, scheduler
+  and compatibility allocators. Keep required host operations explicit.
+  Confirm fresh CLI and test builds have no compatibility dependencies.
+- [ ] Update the source guide and notices. Repeat the shared checks and
+  nine emulator launches, record final cost and memory, then close Phase 4.
+
+## Shared checks for each delivery
+
+Run focused tests during development. Before shipping changes to shared
+compiler behavior run Blood tests, check, lint and both builds. Compare all
+23 packages (6,219 outcomes), interop, sharding and the eight Kotlin reports.
+Build all nine pinned debug apps locally with strict compiler accounting
+and compare individual tests with the [reference](INDEPENDENCE.md#android-results).
+Gallery has zero tests. Fail on any regression, missing case or fallback.
+Keep generators, including KSP. Repeat launch checks for changes that can
+affect generated apps and at phase close. Leave both held-out trials closed.
+Keep the one-heavy-job limit, external storage and two-reviewer budget in
+[the plan](PLAN.md#resources-and-delivery).

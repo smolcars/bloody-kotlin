@@ -21,7 +21,12 @@ open item. All paths below the work folder are relative to
   Reported that the old copies are no longer needed. Removed verified app
   build outputs. The work folder measured 41 GiB with caches and SDK.
   No CI was configured or triggered. Billed runner minutes were zero.
-- [ ] Review the phase, report resource use and clean up.
+- [x] Review the phase, report resource use and clean up. Both reviewers
+  approved the expanded graph in round three. The ten app inventories
+  matched, including the additional Tasks and Element X compilations.
+  All 22 runner tests and the Gradle fallback fixture passed. The work
+  folder measured 42 GiB after cleanup. Keep kc tests on case-sensitive
+  storage and recheck there if app class names ever collide.
 
 ## 1a · Unmodified Go compiler
 

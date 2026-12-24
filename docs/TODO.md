@@ -563,9 +563,11 @@ Kotlin stays at 2.5.0 and Blood at 0.0.22. No speed work here.
   Without Go one failed and the other skipped. Both now pass with
   the Blood fixture generator. The two directly built targets report
   the expected versions or inventory with the old inputs denied.
-- [ ] Match all 6,219 outcomes across 23 packages, including 489 skips.
+- [x] Match all 6,219 outcomes across 23 packages, including 489 skips.
   Run the interop and sharding checks. Reproduce the eight Kotlin
   reports, including case identities and diagnostic details.
+  The [final binaries](INDEPENDENCE.md#independence-results) passed all
+  comparisons in a sandbox with Go execution denied.
 - [ ] Rebuild, test and open all nine Gate 2 apps. Check the exact
   executable, fallback detection and test outcomes. Leave the two
   one-time held-out trials closed.

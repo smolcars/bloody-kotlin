@@ -123,3 +123,49 @@ done
 Both tests passed in the sandbox without Go. The six nonempty outputs
 included the full set of 201 source names in each generated project.
 Neither run substitutes for the frozen package comparison.
+
+## Independence results
+
+The migration used Blood 0.0.22 and Kotlin 2.5.0 on Apple Silicon.
+The build started from the files in Git and an empty work folder.
+A restricted search path excluded Go. A process sandbox also denied
+access to the old checkout, tools and Go execution during both native
+builds and the compiler suites. The host itself still has Go installed. The example in
+the README printed `OK` under full JVM verification. The staged and
+committed source fingerprints matched for both targets.
+
+| Local check | Wall seconds | Peak MiB | Result |
+| --- | ---: | ---: | --- |
+| Native compiler | 94.43 | 6,791 | Reports Kotlin 2.5.0 |
+| Verification executable | 104.02 | 6,732 | Exposes the compiler package tests |
+| Package and compatibility tests | 244.08 | 1,707 | 5,730 passes and the same 489 skips across 23 packages, 22 interop passes and four sharding passes |
+| Box and diagnostics | 240.20 | 1,551 | All eight reports matched byte for byte |
+
+Measurements are single local runs. Peak memory is the largest sum of
+process-tree RSS sampled at 350 ms intervals, including shared pages.
+The combined export increases build memory and executable size. The new
+CLI occupied 39,928,202 bytes. No speedup is claimed.
+
+In a disposable copy of the first combined build, changing only `printVersion` in
+[cmd/kc/main.blood](../compiler/cmd/kc/main.blood) made the CLI print
+a different prefix. The existing `TestPrintVersion` reported that exact
+prefix and failed. The original CLI and test still passed. The test
+expectation was unchanged.
+
+The Kotlin report covers 7,329 box passes, 411 box skips, 5,181 accepted
+valid inputs, 5,719 rejected invalid inputs and 708 diagnostics skips.
+The comparison includes 37,902 diagnostic marks and every detailed
+warning and error report. It preserves the [known differences](BASELINES.md#jetbrains-test-data).
+All 18 runtime tests, Blood check and 42 Python checks passed. Blood lint
+reported 762 unused locals and four sleeps in tests. Those warnings remain.
+An early sandbox rule also blocked the temporary shell server used by
+`TestKcPool` because its name is `kc`. After limiting that block to the
+archived compiler and retaining the Go execution ban, all 29 conformance
+harness tests passed.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Compiler | `c84256addc391d18d54d3bf736c368b75dbe8f09c3adb22a1540b54324b5ffc2` |
+| Verification executable | `9b52266586ec1e23195b11d70d1f6c682ab0cf4b5abc2db7fdc9690ee1808758` |
+| Compiler sources | `912996afa5a1581d8f545bc7a0f40ca4017f05d24423a5fe2aa95977fe64e871` |
+| Verification sources | `fb2819b089067fcb0ab432f9ad65f24f0a1719faa5083c7e60f157f817fcd5a1` |

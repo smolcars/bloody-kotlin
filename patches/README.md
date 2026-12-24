@@ -155,3 +155,27 @@ Handle the nullable return type of Android's readValue when reading a
 raw element into a collection of Any. Preserve each element's value
 and runtime class. Check the heterogeneous round trip with
 `go test -count=1 ./internal/driver -run '^TestParcelize$'`.
+
+## 0021 · Import and extension priority
+
+Allow importing a public function with the same name as a private
+class. The constructor stays inaccessible. Reject an extension with
+a concrete, unsatisfied upper bound during candidate selection so a
+matching extension in a wider scope can win.
+Run `go test -count=1 ./internal/driver -run '^TestExtensionAndImportPriority$'`.
+
+## 0022 · Deferred dependencies in Metro graphs
+
+Track eager dependencies independently of the order in which Metro
+writes binding functions. Allow a cycle through Lazy or Provider,
+while still rejecting a second, eager path to the same binding.
+Run `go test -count=1 ./internal/driver -run '^TestMetroDeferredCycle$'`.
+
+## 0023 · Metro injection across visibility boundaries
+
+Generate and use a members injector for private and protected properties.
+Find an external companion's singleton on its declaring class even
+when the companion loads first. Check JVM execution with a dependency
+compiled by kc and with one compiled by kotlinc and Metro, plus a
+negative check for source access.
+Run `go test -count=1 ./internal/driver -run '^TestMetro(PrivateInjection|KotlinInjector)$'`.

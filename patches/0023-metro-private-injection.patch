@@ -1,0 +1,224 @@
+diff --git a/internal/check/kotlin.go b/internal/check/kotlin.go
+index 9e1e358176efe4fd55b424ca1588cbe89eb3e513..7b4d10117622877f8753072ee80b4202ded14820 100644
+--- a/internal/check/kotlin.go
++++ b/internal/check/kotlin.go
+@@ -2070,6 +2070,12 @@ func (t *classTable) loadKotlin(cls *types.ClassSym, info *classfile.Info, kc *k
+ 	cls.Abstract = cls.Interface || mod == kmeta.Abstract || mod == kmeta.Sealed
+ 	cls.Final = !cls.Interface && mod == kmeta.Final
+ 	cls.Object = kc.Kind() == kmeta.KindObject || kc.Kind() == kmeta.KindCompanion
++	// A nested companion can be loaded before its owner. Synthetic
++	// owners may also omit the companion name in their own metadata.
++	// The JVM stores its singleton in the outer class in both cases.
++	if kc.Kind() == kmeta.KindCompanion && info.Inner != nil && info.Inner.Outer != "" {
++		cls.CompanionOf = t.class(info.Inner.Outer)
++	}
+ 	cls.Data = kc.Flags&kmeta.ClassData != 0
+ 	if kc.IsInner() && info.Inner != nil && info.Inner.Outer != "" {
+ 		// An inner class: its constructors take the outer class's
+diff --git a/internal/check/metrofactory.go b/internal/check/metrofactory.go
+index f7d1e5db2185602f328f75c6fd09eef2618297ea..937dd28552ae93e8a664567fff8475ebd4f58b26 100644
+--- a/internal/check/metrofactory.go
++++ b/internal/check/metrofactory.go
+@@ -341,7 +341,7 @@ func (m *metroAnalysis) injectedMembers(c *Checker, d *syntax.ClassDecl) ([]mInj
+ 		}
+ 		switch md := md.(type) {
+ 		case *syntax.PropDecl:
+-			if md.Sym == nil || md.Sym.Private {
++			if md.Sym == nil {
+ 				return nil, false
+ 			}
+ 			p, ok := m.factoryParam(md.Name, md.Sym.Type, as)
+diff --git a/internal/check/metrograph.go b/internal/check/metrograph.go
+index a476a18910d37fea48bd0dd6044f89f19859cc3d..e8e2f7a0835cb657a2becaeaaea5c1d4193d6f79 100644
+--- a/internal/check/metrograph.go
++++ b/internal/check/metrograph.go
+@@ -1705,6 +1705,10 @@ func (gr *mGraph) memberInjections(t types.Type, x, what string) ([]string, bool
+ 				if v == "" {
+ 					return nil, false
+ 				}
++				if md.Sym.Private || md.Visibility == syntax.Protected {
++					stmts = append(stmts, metroInjectField(s, md.Name, x, v))
++					continue
++				}
+ 				stmts = append(stmts, fmt.Sprintf("%s.%s = %s", x, backtick(md.Name), v))
+ 			case *syntax.FunDecl:
+ 				var own []syntax.Annotation
+@@ -1737,6 +1741,24 @@ func (gr *mGraph) memberInjections(t types.Type, x, what string) ([]string, bool
+ 	return stmts, true
+ }
+ 
++func metroInjectField(s *types.ClassSym, name, x, value string) string {
++	return fmt.Sprintf("%s.%s.Companion.%s(%s, %s)", metroClassName(s), mInjectorName, backtick("inject"+capitalize(name)), x, value)
++}
++
++// injectorParam reads the field type from the public injection method.
++// A private Kotlin field has no public property in the class path.
++func (m *metroAnalysis) injectorParam(s *types.ClassSym, field string) types.Type {
++	if companion := m.class(s.Name + "$" + mInjectorName + "$Companion"); companion != nil {
++		companion.Ensure()
++		for _, f := range companion.Methods["inject"+capitalize(field)] {
++			if !f.Private && len(f.Params) == 2 && f.Params[0].Type.C == s {
++				return f.Params[1].Type
++			}
++		}
++	}
++	return types.Type{}
++}
++
+ // classPathInjections returns the statements that inject the members
+ // that class s of the class path, a superclass of type t or its class,
+ // declares into x: its fields annotated @Inject, which kotlinc writes for
+@@ -1760,6 +1782,7 @@ func (gr *mGraph) classPathInjections(t types.Type, s *types.ClassSym, x string)
+ 			continue
+ 		}
+ 		var ft types.Type
++		bridge := false
+ 		if kp := s.KProps[f.Name]; kp != nil && kp.Getter != nil {
+ 			if kp.Setter == nil {
+ 				gr.unsupported("kc can't inject %s.%s, whose setter it can't call", s.DisplayName(), f.Name)
+@@ -1773,6 +1796,8 @@ func (gr *mGraph) classPathInjections(t types.Type, s *types.ClassSym, x string)
+ 			}
+ 		} else if i := slices.IndexFunc(s.Props, func(v *types.VarSym) bool { return v.Name == f.Name }); i >= 0 && f.Access&private == 0 {
+ 			ft = s.Props[i].Type
++		} else if t := m.injectorParam(s, f.Name); t.K != types.Invalid {
++			ft, bridge = t, true
+ 		} else {
+ 			gr.unsupported("kc can't inject %s.%s, a field it can't set", s.DisplayName(), f.Name)
+ 			return nil, false
+@@ -1786,6 +1811,10 @@ func (gr *mGraph) classPathInjections(t types.Type, s *types.ClassSym, x string)
+ 		if v == "" {
+ 			return nil, false
+ 		}
++		if bridge {
++			stmts = append(stmts, metroInjectField(s, f.Name, x, v))
++			continue
++		}
+ 		stmts = append(stmts, fmt.Sprintf("%s.%s = %s", x, backtick(f.Name), v))
+ 	}
+ 	for _, am := range cf.Methods {
+diff --git a/internal/check/metroplan.go b/internal/check/metroplan.go
+index 5aa9f9f55fcb7ad00e38050eafb37db2810da5e6..d2fe9db72888ceee051747c9ad4f5b2c8b273d16 100644
+--- a/internal/check/metroplan.go
++++ b/internal/check/metroplan.go
+@@ -296,6 +296,17 @@ func (m *metroAnalysis) run() {
+ 			m.anvilSite(c, d)
+ 			if m.generateFactories {
+ 				m.factories(c, d)
++			} else {
++				// Other modules have no direct setter for a private
++				// injected property. Emit its public Metro bridge even
++				// when general factory generation is disabled.
++				for _, md := range d.Members {
++					prop, ok := md.(*syntax.PropDecl)
++					if ok && prop.Sym != nil && (prop.Sym.Private || prop.Visibility == syntax.Protected) && m.findRole(c.fromSource(prop.Annotations, d.Sym), rInject) != nil {
++						m.membersInjector(c, d)
++						break
++					}
++				}
+ 			}
+ 		}
+ 	}
+diff --git a/internal/driver/metroprivate_regression_test.go b/internal/driver/metroprivate_regression_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..9f9f1e6621f2a258e28ff2386e26f04b4b021387
+--- /dev/null
++++ b/internal/driver/metroprivate_regression_test.go
+@@ -0,0 +1,40 @@
++package driver
++
++import (
++	"os/exec"
++	"testing"
++)
++
++func TestMetroPrivateInjection(t *testing.T) {
++	rt, _ := metroJars()
++	if rt == "" || stdlib() == "" {
++		t.Skip("need the Kotlin standard library and Metro runtime")
++	}
++	const dir = "testdata/metroprivate/"
++	opts := Options{OutDir: t.TempDir(), ClassPath: []string{stdlib(), rt}, Metro: true, JVMTarget: "17", ModuleName: "lib"}
++	if err := Compile([]string{dir + "InjectLib.kt"}, opts); err != nil {
++		t.Fatal(err)
++	}
++	opts.ClassPath = append(opts.ClassPath, opts.OutDir)
++	opts.ModuleName = "app"
++	opts.OutDir = t.TempDir()
++	checkedProgram(t, opts, dir+"InjectMain.kt", "InjectMainKt")
++	checkedProgram(t, opts, dir+"Protected.kt", "ProtectedKt")
++	files := []string{dir + "Forbidden.kt"}
++	checkErrors(t, files, Compile(files, opts))
++}
++
++func TestMetroKotlinInjector(t *testing.T) {
++	rt, plugin := metroJars()
++	compiler, err := exec.LookPath("kotlinc")
++	if err != nil || rt == "" || plugin == "" || stdlib() == "" {
++		t.Skip("need kotlinc, Kotlin standard library and Metro")
++	}
++	const dir = "testdata/metroprivate/"
++	lib := t.TempDir()
++	if b, err := exec.Command(compiler, "-jvm-target", "17", "-Xplugin="+plugin, "-cp", rt, "-d", lib, dir+"InjectLib.kt").CombinedOutput(); err != nil {
++		t.Fatalf("kotlinc: %v\n%s", err, b)
++	}
++	opts := Options{OutDir: t.TempDir(), ClassPath: []string{stdlib(), rt, lib}, Metro: true, JVMTarget: "17"}
++	checkedProgram(t, opts, dir+"InjectMain.kt", "InjectMainKt")
++}
+diff --git a/internal/driver/testdata/metroprivate/Forbidden.kt b/internal/driver/testdata/metroprivate/Forbidden.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..e733ae760905f6a4b73a58464b2188c39188476b
+--- /dev/null
++++ b/internal/driver/testdata/metroprivate/Forbidden.kt
+@@ -0,0 +1,4 @@
++import fixtures.*
++fun bypass(w: Widget, value: Engine) {
++    w.engine = value // ERROR cannot access 'engine': it is private in 'Base'
++}
+diff --git a/internal/driver/testdata/metroprivate/InjectLib.kt b/internal/driver/testdata/metroprivate/InjectLib.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..7adddab80ac05c4d2561995403eac8a76cdfb6fc
+--- /dev/null
++++ b/internal/driver/testdata/metroprivate/InjectLib.kt
+@@ -0,0 +1,8 @@
++package fixtures
++import dev.zacsweers.metro.*
++@Inject class Engine { fun value() = 42 }
++@HasMemberInjections abstract class Base {
++    @Inject private lateinit var engine: Engine
++    fun run() = engine.value()
++}
++class Widget : Base()
+diff --git a/internal/driver/testdata/metroprivate/InjectMain.kt b/internal/driver/testdata/metroprivate/InjectMain.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..2bb518e9e4941fc5005b87a842c178af36e27a11
+--- /dev/null
++++ b/internal/driver/testdata/metroprivate/InjectMain.kt
+@@ -0,0 +1,8 @@
++import dev.zacsweers.metro.*
++import fixtures.*
++@DependencyGraph interface Root { fun inject(w: Widget) }
++fun main() {
++    val w = Widget()
++    createGraph<Root>().inject(w)
++    check(w.run() == 42)
++}
+diff --git a/internal/driver/testdata/metroprivate/Protected.kt b/internal/driver/testdata/metroprivate/Protected.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..4db41068121d94320b51fcbc4dba2f63d3fc5c0d
+--- /dev/null
++++ b/internal/driver/testdata/metroprivate/Protected.kt
+@@ -0,0 +1,14 @@
++import dev.zacsweers.metro.*
++@Inject class Status
++@HasMemberInjections abstract class Screen {
++    @Inject protected lateinit var status: Status
++    fun ready() = ::status.isInitialized
++}
++class Page : Screen()
++@DependencyGraph interface Graph { fun inject(screen: Screen) }
++fun main() {
++    val page = Page()
++    check(!page.ready())
++    createGraph<Graph>().inject(page)
++    check(page.ready())
++}

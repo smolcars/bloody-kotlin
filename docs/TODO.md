@@ -78,6 +78,11 @@ open item. All paths below the work folder are relative to
   Java callbacks lost unsafe-call diagnostics. The corrected candidate
   matches all eight JetBrains reports, with 5,631 Go tests passing,
   489 existing skips and no missing tests. Repeat on the final compiler.
+- [x] Patches 0021–0023 fix Mihon import and extension priority,
+  deferred Metro dependencies and member injection. Go passed 5,635
+  tests with 489 existing skips. All eight JetBrains reports matched.
+  The app still needs a provider with a runtime-only type and inference
+  inside nested calls. A successful app build and tests remain open.
 - [ ] Reproduce and patch each blocking compiler bug in Go. List upstream candidates.
 - [ ] Pass kc checks, builds and unit tests for noah, Mihon, Wikipedia and LibreTube.
 - [ ] Review Gate 1, report and clean up before porting.

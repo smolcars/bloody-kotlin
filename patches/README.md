@@ -247,3 +247,21 @@ Hash the UTF-16 units in a string case exactly as the JVM does. Otherwise
 a lone surrogate or a pair assembled from separate constants can reach
 the wrong switch branch. Test a switch large enough to use hash buckets
 with `go test -count=1 ./internal/driver -run '^TestJvmResults$/^EscapedUnits$'`.
+
+## 0034–0035 · Injected properties in libraries
+
+Read a private property's Metro qualifier from its annotation method.
+Use the members injector for a protected setter in an external class.
+The test graph offers two strings and checks that the requested named
+one arrives. Both the kc and kotlinc libraries must initialize the
+protected property. Source-level private access still fails. Run
+`go test -count=1 ./internal/driver -run '^TestMetro(PrivateInjection|KotlinInjector)$'`.
+
+## 0036 · Collection dependency cycles
+
+Give each set or map binding a stable identity. A lazy request may create
+the function first, but building the collection still needs every eager
+element. Record those edges once and check later requests against them.
+Verify both the legal lazy cycle on the JVM and rejection of a second
+eager path with
+`go test -count=1 ./internal/driver -run '^TestMetroDeferredCycle$'`.

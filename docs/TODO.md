@@ -105,6 +105,10 @@ open item. All paths below the work folder are relative to
   code units. The serialization and escaped string tests passed. Keep
   the new dependency separate from the 1,848-file parser corpus. Its
   original reference trees still match.
+- [x] Patches 0034–0036 preserve named and protected Metro injection
+  across modules and reject eager cycles through a set first requested
+  lazily. Both library compilers passed the injection checks. The lazy
+  set ran and the additional eager dependency was rejected.
 - [ ] Review Gate 1, report and clean up before porting.
 
 ## 2a · Package translation

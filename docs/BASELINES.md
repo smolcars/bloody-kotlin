@@ -45,6 +45,7 @@ verdict totals were checked against the APK files and Gradle XML reports.
 | LibreTube | 2 | 504 | 1 | 9 | 0 | 0 |
 | Fossify Gallery | 1 | 121 | 1 | 0 | 0 | 0 |
 | Tasks | 17 | 2,454 | 1 | 4,757 | 3 | 2 |
+| Now in Android | 49 | 268 | 1 | 170 | 0 | 3 |
 
 ### Setup observations
 
@@ -83,6 +84,25 @@ The project marks three tests with `@Ignore`.
 - `ThunderbirdTests.dontCrashOnMultipleTasks`
 - `VTodoFieldFidelityTest.rewritesADateDueWhenTheStartIsATime`
 - `VTodoFieldFidelityTest.rewritesADateStartWhenTheDueIsATime`
+
+### Now in Android
+
+Two builds passed 170 tests. Both reported the same three Roborazzi
+differences in `ForYouScreenScreenshotTests` on the phone layout.
+The failing methods were `forYouScreenPopulatedAndLoading`,
+`forYouScreenPopulatedAndLoading_dark` and `forYouScreenPopulatedFeed`.
+The two sets of actual PNGs were byte-for-byte identical. The original
+golden images remain unchanged.
+
+If a comparison still fails, check the actual render in
+`feature/foryou/impl/build/outputs/roborazzi` against the corresponding
+JetBrains output below. Investigate any change before accepting the result.
+
+| File | SHA-256 |
+| --- | --- |
+| `ForYouScreenPopulatedAndLoading_phone_actual.png` | `40eb0d592860b55b03342cc70375d61610cadc9072917aba912c2801ec4258d1` |
+| `ForYouScreenPopulatedAndLoading_phone_dark_actual.png` | `17413a5a2b7a9bbeed75dcc85b1a552de8fdafbc102feeec74cd9e470e0eab20` |
+| `ForYouScreenPopulatedFeed_phone_actual.png` | `18a0999023fab47de8bf368150d54f9e747cfa828a1a1129c936be3191ae5e3b` |
 
 ## Fallback check
 

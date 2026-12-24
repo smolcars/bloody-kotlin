@@ -44,7 +44,9 @@ open item. All paths below the work folder are relative to
 
 ## 2c · Gate 2
 
-- [ ] Verify all eight Blood builds, unit tests and emulator launches.
+- [ ] Verify all eight Blood builds, unit tests and emulator launches. Check
+  any remaining Now in Android screenshot failures against the actual
+  [reference renders](BASELINES.md#now-in-android).
 - [ ] Record comparable timings and peak memory. Try each held-out app once.
 - [ ] Review Gate 2 and clean up. Report evidence, exceptions and the proposed
   transition to maintaining Blood. Stop before optimization.

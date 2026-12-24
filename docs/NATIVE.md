@@ -80,6 +80,15 @@ git grep -nE 'rt\.(gc_|defer_|frame\(|handle\()' -- compiler/cmd/kc
 - [ ] Move maps and sets to native collections per owner. Exercise equality,
   missing keys, stable output ordering, deletion and concurrent access in
   `cmap`. Remove each compatibility operation after its last caller.
+  One generic table now serves 12 use sites with different key and
+  value types. Its lock stays at byte zero, traced map handle at byte
+  eight, and shared pointer at four bytes. Read and write recovery still
+  use the two existing dispatcher slots. The checker visits entries
+  through typed closures. Native tests (38), workspace check and Python
+  tests (44) passed. Lint produced the same 766 warnings as 4a. Run the
+  package map tests in both release builds before closing the item.
+  shortcut: Shared tables still use the traced heap for handle keys and
+  values, move storage when the 4c checker and type owners can root them.
 
 ## 4c · One compiler subsystem at a time
 

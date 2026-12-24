@@ -647,3 +647,16 @@ Run `go test -count=1 ./internal/driver -run '^Test(Local|Shadowed)Listener$'`.
 Check both compatible and incompatible parameter arities, the actual
 side effects of the top-level function and a member, and rejection of
 a reference whose target takes an extra argument.
+
+## 0081 · Compose metadata across files
+
+Record the file that declares each lambda alongside its name. Inlining
+can generate a lambda method in another file. Use the original source
+for its UTF-16 offsets, and serialize access to each lazy syntax tree
+when several workers read it. Keep generated Metro files without source
+text out of the lookup.
+
+Run `go test -race -count=1 ./internal/driver -run '^Test(ComposeFunctionKeys|InlineComposeOffsets)$'`
+on a host with the Go race detector. The two-file test exercises an
+inline body whose line does not exist in the caller. Both the original
+and the copy must carry offsets 122 and 125 as on Kotlin 2.5.0.

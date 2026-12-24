@@ -461,8 +461,15 @@ open item. All paths below the work folder are relative to
   case and accepted a wrong arity in another. Patch 0080 covers both
   with a JVM test and a compile failure. See `logs/before80`,
   `logs/trial80b` and `results/phase2c-review.md`.
-- [ ] Fix cross-file Compose source offsets. Regenerate and recheck
-  all nine apps after the compiler fixes.
+- [x] Reproduce a cross-file Compose failure in `logs/before81`.
+  Verify the lambda offsets in JetBrains class files with `javap`.
+  Patch 0081 uses the declaration file. The original and new Compose
+  and listener tests passed under the race detector. See
+  `logs/after81-race` and `results/phase2c-review.md`.
+- [ ] Verify patched tree `1cc84d6a43855dc1f131c5398b9b392bbd293ea2`.
+  Compare the two additional tests and all earlier outcomes, repeat
+  the Kotlin and plugin checks, and measure the final release.
+- [ ] Rebuild, test and open all nine apps on the same compiler.
 - [ ] Try each held-out app once with the final compiler. Report separately.
 - [ ] Review Gate 2 and clean up. Report evidence, exceptions and the proposed
   transition to maintaining Blood. Stop before optimization.

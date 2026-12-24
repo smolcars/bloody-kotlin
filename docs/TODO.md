@@ -228,6 +228,15 @@ open item. All paths below the work folder are relative to
 
 ## 2c · Gate 2
 
+- [x] Reproduce Now in Android's copy visibility flag and Tasks' Compose
+  and Redacted settings. Patches 0041–0043 passed the JVM, CLI and
+  strict Gradle checks in `logs/after-keys-interface` and
+  `logs/redacted-0043-go`. Ten Compose spans matched kotlinc 2.5.0.
+- [x] Verify a first Blood build of noah on 0040. All 4,504 tests
+  passed and the installed APK reached onboarding. Retain the report
+  and launch capture in `results/noah-blood-jlobdwje`.
+- [ ] Recheck compiler parity and the plugin probes on the final tree.
+
 - [ ] Verify all eight Blood builds, unit tests and emulator launches. Check
   any remaining Now in Android screenshot failures against the actual
   [reference renders](BASELINES.md#now-in-android).

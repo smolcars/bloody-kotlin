@@ -315,3 +315,31 @@ Go slice. Two extra levels of inlining reproduced the failure in Go.
 Check both direct invocation and forwarding through a compiled library
 with `go test -count=1 ./internal/driver -run '^TestInline(Catch|Forward)Return$'`.
 Both tests run the generated main with JVM verification enabled.
+
+## 0041 · Data class copy visibility
+
+Now in Android passes `-Xconsistent-data-class-copy-visibility`.
+Give the generated copy method the primary constructor's visibility,
+including the module suffix for internal methods. Preserve the public
+method for `@ExposedCopyVisibility` and diagnose redundant annotations.
+Check JVM names, flags and calls from another module with
+`go test -count=1 ./cmd/kc -run '^TestCopyVisibility$'`.
+
+## 0042 · Compose function keys
+
+Tasks requests `generateFunctionKeyMetaAnnotations`. Forward this
+option, validate the value and emit runtime-visible `FunctionKeyMeta`
+annotations. Use the compiler's own Compose group key. Convert source
+spans to UTF-16 offsets, including supplementary characters. Test enabled
+and disabled output, group keys, accessors and interface implementations
+with `go test -count=1 ./cmd/kc ./internal/driver -run '^Test(OptionFlags|ComposeFunctionKeys)$'`.
+
+## 0043 · Disabled Redacted plugin
+
+Tasks leaves the Redacted compiler plugin on the classpath for debug
+builds. Require the exact plugin coordinates and a single explicit
+`enabled=false`. Reject enabled, conflicting and unspecified settings.
+From the project root with the pinned Tasks checkout, run
+`python3 tools/apps/check_redacted.py go`. The probe verifies the
+unmasked result and compiler identity, then requires a strict failure
+with masking enabled. Repeat with `blood` after translation.

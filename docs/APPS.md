@@ -22,8 +22,11 @@ in the private work folder.
    resolves the [compiler, plugins and their libraries](../tools/apps/reference-jars.gradle)
    from Maven Central in a separate Gradle project, then runs the check below.
    A private copy of a populated cache can avoid downloading artifacts again.
-4. Put the pinned Go compiler in `bin/kc` and, after Gate 1, the Blood
-   executable in `bin/bloody-kotlin`. The reference run requires neither.
+4. For the unmodified Go survey, put Go 1.27.2 on `PATH` and run
+   `python3 tools/apps/build_go.py`. It checks the source tree and embedded
+   Git revision before installing the binary at `bin/kc` in the work folder.
+   The Blood executable will go in `bin/bloody-kotlin` after Gate 1.
+   The reference run requires neither binary.
 
 ## Run
 

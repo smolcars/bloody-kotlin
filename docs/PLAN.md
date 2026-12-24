@@ -52,7 +52,7 @@ has no unit tests. Record zero, verify its build and open it at Gate 2.
 | 2a | Adapt go2blood and the runtime. Generate the stack allocation list for kc. Compare Go and translated package tests, starting with small packages, then parsing, checking and code generation. Fail translation on unsupported constructs. |
 | 2b | Build a standalone Blood compiler. Match Go's results per test and subtest on kc's suite and per case on the Kotlin box and diagnostics suites. Check diagnostics, warnings and skips. Check regeneration from the pins. |
 | 2c · Gate 2 | Retain compiler parity, build and test all nine apps with Blood, then install and open each APK on the designated emulator. Verify the first screen and check for startup crashes. Try Home Assistant and StreetComplete once with Blood at the end and report separately. Stop here. |
-| 3 · Independence | Maintain one Blood compiler, shared with its tests. Build from a fresh checkout without Go or a kc checkout. Match the frozen Gate 2 compiler, conformance and nine-app results, including startup. Retire the translator and patches from the active tree. |
+| 3 · [Independence](INDEPENDENCE.md) | Maintain one Blood compiler, shared with its tests. Build from a fresh checkout without Go or a kc checkout. Match the frozen Gate 2 compiler, conformance and nine-app results, including startup. Retire the translator and patches from the active tree. |
 
 The original eight are the Gate 1 set plus Tasks, Fossify Gallery, Now in
 Android and Element X. Blixt Wallet joined at Gate 2. Use its regtest debug

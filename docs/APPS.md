@@ -36,7 +36,9 @@ in the private work folder.
 
 ### Blixt Wallet dependencies
 
-Use Node 24 and Bun 1.4.2 on the build host. Prepare the pinned copy once.
+Use Node 24 and Bun 1.4.2 on the build host. Include `node`, `bun` and
+`bunx` on the build path. Gradle calls `bunx` for React Native module
+discovery. Prepare the pinned copy once.
 Use the app's lockfile and the Android target of its native library
 downloader. The downloader verifies the archive against its checksum.
 The Android SDK needs NDK 28.2.13676358 and CMake 3.22.1.

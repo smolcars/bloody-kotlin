@@ -130,8 +130,8 @@ The migration used Blood 0.0.22 and Kotlin 2.5.0 on Apple Silicon.
 The build started from the files in Git and an empty work folder.
 A restricted search path excluded Go. A process sandbox also denied
 access to the old checkout, tools and Go execution during both native
-builds and the compiler suites. The host itself still has Go installed. The example in
-the README printed `OK` under full JVM verification. The staged and
+builds and the compiler suites. The host still has Go installed.
+The example in the README printed `OK` under full JVM verification. The staged and
 committed source fingerprints matched for both targets.
 
 | Local check | Wall seconds | Peak MiB | Result |
@@ -169,3 +169,78 @@ harness tests passed.
 | Verification executable | `9b52266586ec1e23195b11d70d1f6c682ab0cf4b5abc2db7fdc9690ee1808758` |
 | Compiler sources | `912996afa5a1581d8f545bc7a0f40ca4017f05d24423a5fe2aa95977fe64e871` |
 | Verification sources | `fb2819b089067fcb0ab432f9ad65f24f0a1719faa5083c7e60f157f817fcd5a1` |
+
+## Android results
+
+We ran the [pinned debug variants](apps.tsv) with fresh Kotlin class
+outputs, the usual code generators and the same compiler that passed
+conformance. The sandbox denied Go execution. Every Kotlin task had
+a matching successful invocation from that binary. The [Gradle checks](APPS.md#run)
+also rejected a successful build that had fallen back to kotlinc twice,
+stale classes, active KSP processor options and active Redacted masking.
+
+The table counts Kotlin compile tasks and source inputs. Files compiled
+for multiple targets count each time. Times and memory cover the entire
+local Gradle invocation including packaging and unit tests. Each row
+reflects a single run.
+
+| App | Kotlin tasks | Inputs | Pass | Skip | Fail | Seconds | MiB | Android 16 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| noah | 2 | 661 | 4,504 | 0 | 0 | 65.00 | 5,257 | Wallet welcome |
+| Mihon | 20 | 1,323 | 151 | 0 | 0 | 51.23 | 4,574 | Theme setup |
+| Wikipedia | 4 | 1,100 | 514 | 0 | 0 | 99.39 | 5,003 | Onboarding |
+| LibreTube | 2 | 504 | 9 | 0 | 0 | 31.21 | 3,832 | Sync setup |
+| Tasks | 18 | 2,507 | 4,757 | 3 | 2 | 164.61 | 5,640 | Account setup |
+| Fossify Gallery | 1 | 121 | 0 | 0 | 0 | 25.31 | 3,739 | Permission prompt |
+| Now in Android | 49 | 268 | 170 | 0 | 3 | 98.97 | 4,603 | Topic picker |
+| Element X | 371 | 4,781 | 5,031 | 16 | 0 | 597.37 | 6,957 | Sign-in options |
+| Blixt Wallet | 19 | 789 | 8 | 0 | 0 | 168.90 | 6,989 | Regtest peer prompt |
+
+All 486 compilations, 12,054 file inputs, 207 unit-test tasks and
+15,168 individual test outcomes matched the previous run. We verified
+17 APK outputs including splits and checked the installed APK against
+its own build report. We opened one APK per app, selecting ARM64 for
+split builds. Each displayed its first screen with an empty startup
+crash log. We did not proceed through setup or exercise later screens.
+
+There were 15,144 passes and the same 19 skips and five failures as
+JetBrains Kotlin 2.5.0. The two [Tasks](BASELINES.md#tasks) timestamp
+assertions matched the reference exceptions and messages. All three
+[Now in Android](BASELINES.md#now-in-android) images matched the original
+failure images byte for byte. Gallery has no local unit tests.
+
+Wikipedia used its explicit main activity. Blixt initially stopped
+during React Native project discovery because the isolated path lacked
+`bunx`. Supplying that existing executable let Gradle find the linked
+modules. We reinstalled only the regtest test APK through ADB after the
+device helper reported a session conflict. The app reached the peer
+prompt. No wallet was created. We left the two one-time held-out trials closed.
+
+The comparison checks behavior and split names. APK bytes can vary
+between builds. For example, Mihon's APK hashes changed. Its debug build
+includes the current time in `BUILD_TIME`. The other eight apps had the
+same APK hashes as Gate 2, including Blixt Wallet.
+
+## Review
+
+Claude Opus 5.6 and Gemini 4 Neon reviewed the migration on high.
+Both approved the first version with minor findings. We followed up on
+the optional dump dependency and reviewed the revised code separately.
+
+| Finding | Decision |
+| --- | --- |
+| A-1 | Documented a place for new CLI regressions outside the frozen fixture inventory. |
+| A-2, G-2 | Restricted parser test flags to the verification executable. Other shared package data still initializes in both builds. |
+| A-3, G-1 | Used a NUL after each source path in the digest and rebuilt both executables. |
+| A-4 | Replaced references to retired translator files with the runtime rules or current source locations. |
+| G-3 | Deferred hashing the helper that computes the build record itself. Changes to the resolved sources or hook already invalidate the record. A change confined to environment setup in that helper requires a manual rebuild. |
+| G-4 | Corrected the Gradle comment. The ignored plugin list defaults to empty. |
+| A-5, G-5 | Deferred remaining historical wording in runtime comments to future edits of those files. The source guide identifies the current owners of the layout and tables. |
+| G-6 | No change to the optional generator's GC guards. Both callers already protect the full call and the generator cannot collect. Recheck that guarantee before adding callers. |
+
+Both reviewers approved the revised implementation at `7a0efff`.
+They reviewed the source. The local runs above establish the results.
+
+Verification ran locally and consumed zero CI runner minutes. The
+repository had no CI workflow to migrate. Linux and Windows remain
+unchecked. Native refactoring and performance work remain separate.

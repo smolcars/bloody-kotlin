@@ -1,6 +1,7 @@
 # Work log
 
-[Gate 2 passed](GATE2.md). Continue with Phase 3 below. The [plan](PLAN.md) defines the scope and
+[Gate 3 passed](INDEPENDENCE.md). Blood is the maintained source.
+The [plan](PLAN.md) defines the scope and
 pass criteria. All paths below the work folder are relative to
 `$BLOODY_KOTLIN_WORK`.
 
@@ -568,11 +569,18 @@ Kotlin stays at 2.5.0 and Blood at 0.0.22. No speed work here.
   reports, including case identities and diagnostic details.
   The [final binaries](INDEPENDENCE.md#independence-results) passed all
   comparisons in a sandbox with Go execution denied.
-- [ ] Rebuild, test and open all nine Gate 2 apps. Check the exact
+- [x] Rebuild, test and open all nine Gate 2 apps. Check the exact
   executable, fallback detection and test outcomes. Leave the two
-  one-time held-out trials closed.
+  one-time held-out trials closed. All 486 Kotlin tasks used the same
+  Blood binary. The [Android report](INDEPENDENCE.md#android-results)
+  records nine launches, zero new failures and no missing tests.
 - [x] Retire Go-dependent tooling and document [direct maintenance](INDEPENDENCE.md).
   The three patch application tests retired with that system. Direct
   build tests cover isolation, input drift and failed installation.
   All 42 Python checks passed. There is no CI workflow on main.
-- [ ] Complete both reviews, publish evidence, clean up and stop.
+- [x] Complete both reviews, publish evidence, clean up and stop.
+  Both reviewers approved the revised implementation. Removed temporary
+  exports, build copies, app outputs, APK copies and Blixt dependencies.
+  The work folder measured 53 GiB including pinned checkouts, tools,
+  dependency caches and private evidence. Zero CI runner minutes.
+  No performance work or further held-out runs.

@@ -51,6 +51,9 @@ parser matched the two actual sources. The XML reports confirmed the total.
 LibreTube assembled with the [two explicit return types](APPS.md) and
 passed its nine tests. Both Kotlin tasks together compiled 504 Kotlin inputs.
 
+Wikipedia assembled its development debug variant. Both the app and the
+analytics module compiled with their unit tests. All 514 tests passed.
+
 ## Fallback check
 
 A two-task Gradle fixture compiled with kotlinc 2.5.0 and then with kc.

@@ -29,9 +29,14 @@ in the private work folder.
 
 ```sh
 python3 -m unittest discover -s tools/apps
+python3 tools/apps/check_reference.py
 python3 tools/apps/run.py noah reference
 python3 tools/apps/run.py noah go
 ```
+
+The integration check uses the pinned Mihon Gradle wrapper with a tiny
+Kotlin/JVM project, the older 2.3.0 Gradle plugin and two repeated compiler
+flags. It requires 2.5.0 for both compilations and a passing JUnit test.
 
 Use `blood` in place of `go` after the port. Keep Home Assistant and
 StreetComplete on `reference` until the final held-out run.

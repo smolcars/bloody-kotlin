@@ -268,6 +268,17 @@ open item. All paths below the work folder are relative to
   compilations in `results/element-go-5ervyxtf`, six now compile in
   isolation. At 0054 the full Go suite passed 5,672 tests in 23 packages
   with 489 skips. The Kotlin reference and kc both ran the resume test.
+- [x] Compile both shared Tasks modules (662 Android and 612 JVM files).
+  The next Go build in `results/tasks-go-pp7gf3wo` exposed four later
+  compile failures, two DEX issues and three test crashes. The name and
+  dispatch fixtures pass. Three of the four compilations passed in replay.
+  The full Tasks build still needs another run.
+- [x] Infer sibling branch types and resolve imported enum entries. Eight
+  of the 14 Element X failures now compile in replay.
+- [x] Repair two box regressions and a missed nullable suspend diagnostic
+  detected at 0058. At 0062 all eight reports in `results/kc-0062` matched
+  `results/kc-0039` byte for byte. The Go suite had 5,690 passes and 489
+  skips in `logs/go-check-0062.jsonl`.
 - [ ] Recheck compiler parity and the plugin probes on the final tree.
 
 - [ ] Verify all eight Blood builds, unit tests and emulator launches. Check

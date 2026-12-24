@@ -436,3 +436,37 @@ the continuation passed to the replaced call. Keep the suspension markers
 of the inlined body. Test a real suspension and the store on resume across
 a module boundary with
 `go test -count=1 ./internal/driver -run '^TestSuspendInlineDefault$'`.
+
+## 0055–0058 · Library calls and flow across branches
+
+- 0055 resolves factories on an object with a nested interface of the
+  same name. Use the known fallback of an Elvis argument to rule out
+  constructors that cannot take it.
+- 0056 keeps a non-null type across a try block if the assignments inside
+  an in-place lambda also preserve it. Test nullable writes separately.
+- 0057 infers a factory's invariant result argument together with the
+  enclosing lambda when earlier arguments constrain it.
+- 0058 uses a common generic supertype to infer an unfinished branch in
+  a nested call. Keep enum entries out of a companion's property lookup.
+
+Run `go test -count=1 ./internal/check ./internal/driver -run '^Test(LibraryFactories|TryAssignedInPlace|TryNullableWrite|SaveableStateInference|BranchCalls)$'`.
+
+## 0059–0060 · Android class files
+
+Use the existing initializer spellings for inlined objects and suspend
+lambdas. DEX rejects angle brackets in class names. An explicit override
+of `CharSequence.get` produces a JVM `charAt` bridge, so delegation must
+leave that method to the override. Verify the names and dispatch with
+`go test -count=1 ./internal/driver -run '^Test(InlineInitializerNames|DelegateCharSequence)$'`.
+
+## 0061–0062 · Statement boundaries and overloads
+
+Preserve line breaks inside lambda blocks in string templates. Distinguish
+a call to `field(...)` from a property access. Continue to an applicable
+library function past an inapplicable local or companion extension.
+Include source primary constructors when comparing factories. Resolve
+inner constructors once, preserving explicit alias arguments. Check a
+suspend type for nullability after parsing its parentheses.
+
+Run `go test -count=1 ./internal/syntax ./internal/driver -run '^Test(LaterErrors|StatementCalls|GenericConstructors)$'`.
+Recheck both Kotlin suites, including the diagnostic locations and names.

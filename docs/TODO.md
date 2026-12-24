@@ -49,6 +49,11 @@ open item. All paths below the work folder are relative to
   Gradle probe caught both deliberately forced fallbacks. All four apps
   now get past the initial failures. Wikipedia analytics compiles but
   eight of its 24 tests fail. Gate 1 remains open.
+- [x] Patches 0006–0009 compile noah’s 445 production sources, including
+  the callback that failed JVM verification in isolation. The unit-test
+  compilation still has 12 errors. The Go suite passed 5,601 checks with
+  489 existing skips and no missing cases. All 7,329 box passes and all
+  diagnostic results matched the unmodified kc reports.
 - [ ] Reproduce and patch each blocking compiler bug in Go. List upstream candidates.
 - [ ] Pass kc checks, builds and unit tests for noah, Mihon, Wikipedia and LibreTube.
 - [ ] Review Gate 1, report and clean up before porting.

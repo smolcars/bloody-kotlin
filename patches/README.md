@@ -36,3 +36,33 @@ with `go test -count=1 ./internal/driver -run '^(TestNumberedInlineScopes|TestNu
 Forward repeated `-Xcompiler-plugin-order` arguments. Accept the two
 orders the driver implements, Metro before Compose or serialization.
 Reject other orders. Run `go test -count=1 ./cmd/kc -run '^TestOptionFlags$'`.
+
+## 0006 · Calls in enclosing scopes
+
+When the current declaration cannot take a call, check applicable
+enclosing members, outer objects and imported Java static methods.
+`TestEnclosingCalls` exercises all three paths.
+
+## 0007 · Generic calls and conditional lambdas
+
+Use the enclosing result for a conditional where one arm jumps. Postpone
+lambda parameter inference through nullable generic parameters and
+conditional branches. A generic call returning a functional interface
+does not by itself convert a branch to that interface. Check
+`TestBranchInference` and the diagnostics for KT-56409.
+
+## 0008 · Stable aliases
+
+A safe call can establish that an earlier receiver and its later stable
+alias are non-null. Check the positive case and rejection of a mutable
+property with `TestSafeCallAlias`.
+
+## 0009 · Copied inline callbacks
+
+A callback copied into a class must capture the values read by a local
+function it calls. `TestCopiedLambdaLocalCall` uses a library built by
+kotlinc, invokes the generated callback under full JVM verification and
+checks that the right object changed at the right time.
+
+Run the four groups with
+`go test -count=1 ./internal/driver -run '^(TestEnclosingCalls|TestBranchInference|TestSafeCallAlias|TestCopiedLambdaLocalCall)$'`.

@@ -24,7 +24,7 @@ None skipped for a missing JDK, Kotlin compiler or Kotlin standard library.
   and matched its expected output. The next check, `TestCompose/shapes`,
   exposed an extra `getArea()I` on `OpenWrappedOutline`, `ValueOutline` and
   `WrappedOutline`. JetBrains emits only the Compose form of this getter.
-  This test remains red and blocks Gate 1.
+  This failed on unmodified kc. The [patched compiler](GO.md) fixes it.
 
 Keep the test temp directory and kotlinc fixture cache on a case-sensitive
 filesystem. To repeat the targeted check after setting up those inputs, run

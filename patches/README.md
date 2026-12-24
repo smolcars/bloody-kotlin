@@ -210,3 +210,20 @@ smart cast final Java fields declared in the same compilation. Let an
 indexed read infer its result from a cast just as an explicit get call
 can. Check both nullable paths and the Java module boundary with
 `go test -count=1 ./internal/driver -run '^TestJavaSourceField$|^TestJvmResults$'`.
+
+## 0028 · Inference across returns and property initializers
+
+For a postponed return, use the matching supertype of another branch
+to infer type arguments. An empty List and a MutableList of strings
+can both be a List of strings. Check a member call on a named receiver
+before inferring a same-named property as a possible extension function
+value. This avoids introducing a cycle between property initializers.
+Run `go test -count=1 ./internal/driver -run '^TestJvmResults$/^(EarlyList|CodeCycle)$'`.
+
+## 0029 · Constant JSON property names
+
+Read constant references in property SerialName annotations after
+symbol registration and before generating serializer bodies. Unsupported
+keys must report an error instead of defaulting to the property name.
+Check constructor and body properties with
+`go test -count=1 ./internal/driver -run '^TestSerialization$/^constant_property_names$'`.

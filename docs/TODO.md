@@ -91,8 +91,15 @@ open item. All paths below the work folder are relative to
   32 errors to 14 on replay. Go passed 5,645 tests with 489 existing
   skips and no JetBrains report changed. Remaining groups include
   inference in two view models and the analytics assertions.
-- [ ] Reproduce and patch each blocking compiler bug in Go. List upstream candidates.
-- [ ] Pass kc checks, builds and unit tests for noah, Mihon, Wikipedia and LibreTube.
+- [x] Patches 0028–0029 fix return and member inference in Wikipedia
+  and restore the JSON keys that its analytics filters expect. All 514
+  Wikipedia tests passed. The [local patch list](../patches/README.md)
+  records the focused tests and potential upstream contributions.
+- [x] Verify the [four app builds and compiler checks](GO.md) on one
+  executable. All 5,178 app tests passed, 5,648 Go tests and subtests
+  passed, and no JetBrains report changed. For private evidence, use
+  `logs/<app>-gate1-0029` to find each run, `results/kc-0029` for the
+  conformance reports and `logs/go-check-0029.jsonl` for the Go suite.
 - [ ] Review Gate 1, report and clean up before porting.
 
 ## 2a · Package translation

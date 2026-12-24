@@ -166,6 +166,16 @@ shared checks.
 - [ ] `entry.blood` and `main.blood` — check startup, arguments and exit
   status in both builds. Keep the verifier entry out of the shipped CLI.
 
+### 4c · Shared operations
+
+- [x] Use direct predicates, typed captures and generic slice operations.
+  The traversals keep the entry length, read elements when visited and clear
+  removed elements for existing aliases. Recursive predicates call themselves
+  directly. Removed 1,887 unused specializations. Indirect callers still go
+  through the original numbered dispatcher. The second checker comparison
+  passed all 855 cases and matched all eight Kotlin reports. All 18 CLI
+  comparisons with 4b agreed on status, output, diagnostics and class bytes.
+
 ## 4d · Retire the compatibility layer
 
 - [ ] Replace the remaining library calls under `compiler/go` by family,

@@ -264,6 +264,10 @@ open item. All paths below the work folder are relative to
   the missing constants. Both KMP compilations still have seven errors
   each in `results/tasks-go-59z9uhar`. See `logs/partial-0054.jsonl` for
   the Go suite including the next two fixes.
+- [x] Resolve local calls and inline suspend defaults. Of the 14 failed
+  compilations in `results/element-go-5ervyxtf`, six now compile in
+  isolation. At 0054 the full Go suite passed 5,672 tests in 23 packages
+  with 489 skips. The Kotlin reference and kc both ran the resume test.
 - [ ] Recheck compiler parity and the plugin probes on the final tree.
 
 - [ ] Verify all eight Blood builds, unit tests and emulator launches. Check

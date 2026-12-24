@@ -420,3 +420,19 @@ Publish companion constants on their enclosing annotation class, where
 separately compiled clients look up both imports and qualified names.
 Check both forms with
 `go test -count=1 ./internal/driver -run '^TestAnnotationCompanion$'`.
+
+## 0053 · Local functions and suspend receiver types
+
+A function-valued parameter can share a name with a local function.
+Look past it for a callable reference or a call whose arity it cannot
+take. Recognize a suspend function type with a parenthesized receiver.
+Check with `go test -count=1 ./internal/driver -run '^TestLocalCallOverload$'`
+and `go test -count=1 ./internal/syntax`.
+
+## 0054 · Suspend lambdas through inline defaults
+
+When replacing a suspend function invocation with its lambda body, drop
+the continuation passed to the replaced call. Keep the suspension markers
+of the inlined body. Test a real suspension and the store on resume across
+a module boundary with
+`go test -count=1 ./internal/driver -run '^TestSuspendInlineDefault$'`.

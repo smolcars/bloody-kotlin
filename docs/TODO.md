@@ -13,9 +13,14 @@ open item. All paths below the work folder are relative to
 - [x] Check the unmodified kc suite and [document skips and failures](BASELINES.md).
 - [x] Build the [reference runner](APPS.md). Prove compiler coverage and
   test comparison with successful runs, a real fallback and negative tests.
-- [ ] Save kotlinc 2.5.0 builds and per-test baselines for the eight apps.
-- [ ] Verify the two held-out reference builds. Confirm all ten builds are
+- [x] Save kotlinc 2.5.0 builds and per-test baselines for the eight apps.
+- [x] Verify the two held-out reference builds. Confirm all ten builds are
   independent of earlier temporary copies and notify their owner.
+  Checked all ten APK sets and XML totals. Saved private reports in
+  `results/<app>-reference.json` and [published the counts](BASELINES.md).
+  Reported that the old copies are no longer needed. Removed verified app
+  build outputs. The work folder measured 41 GiB with caches and SDK.
+  No CI was configured or triggered. Billed runner minutes were zero.
 - [ ] Review the phase, report resource use and clean up.
 
 ## 1a · Unmodified Go compiler

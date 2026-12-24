@@ -30,6 +30,24 @@ Keep the test temp directory and kotlinc fixture cache on a case-sensitive
 filesystem. To repeat the targeted check after setting up those inputs, run
 `go test -count=1 ./internal/driver -run '^(TestCompose|TestMetro.*)$'`.
 
+### JetBrains test data
+
+Ran kc's `bench/kotlin-tests.sh` on the pinned Kotlin 2.5.0 test data with
+four compiler workers and two JVMs. Use case-sensitive scratch space. Put
+the output reports outside the checkout with the harness output flags to
+preserve the checked-in results. All six tracked TSV files matched byte for
+byte, including the four files tracking differences in diagnostics.
+
+| Suite | Results | Skipped | Wall time | Sampled peak RSS |
+| --- | --- | ---: | ---: | ---: |
+| Box | 7,329 passed | 411 | 11.86 s | 1,712 MiB |
+| Diagnostics | 5,181 valid accepted, 5,719 invalid rejected | 708 | 35.36 s | 1,066 MiB |
+
+Matching accept or reject decisions does not imply identical diagnostics.
+The harness lists two missed errors, one missed warning, two misnamed errors
+and seven unexpected errors. Keep the individual results for comparison
+after patches and translation.
+
 ## Android reference checks
 
 These are local builds of the [pinned variants](apps.tsv) with JetBrains
@@ -46,6 +64,8 @@ verdict totals were checked against the APK files and Gradle XML reports.
 | Fossify Gallery | 1 | 121 | 1 | 0 | 0 | 0 |
 | Tasks | 17 | 2,454 | 1 | 4,757 | 3 | 2 |
 | Now in Android | 49 | 268 | 1 | 170 | 0 | 3 |
+| Element X | 368 | 4,777 | 5 | 5,031 | 16 | 0 |
+| Total | 463 | 11,208 | 16 | 15,136 | 19 | 5 |
 
 ### Setup observations
 
@@ -103,6 +123,24 @@ JetBrains output below. Investigate any change before accepting the result.
 | `ForYouScreenPopulatedAndLoading_phone_actual.png` | `40eb0d592860b55b03342cc70375d61610cadc9072917aba912c2801ec4258d1` |
 | `ForYouScreenPopulatedAndLoading_phone_dark_actual.png` | `17413a5a2b7a9bbeed75dcc85b1a552de8fdafbc102feeec74cd9e470e0eab20` |
 | `ForYouScreenPopulatedFeed_phone_actual.png` | `18a0999023fab47de8bf368150d54f9e747cfa828a1a1129c936be3191ae5e3b` |
+
+### Element X
+
+The runner scheduled 109 test tasks, covering all 106 modules containing
+Kotlin unit tests. After fetching the [seven media fixtures](APPS.md#element-x),
+eight media failures became passes. The Kotlin inputs, test identities and
+all 5,039 other outcomes stayed the same.
+
+The project marks 16 cases with `@Ignore`.
+
+| Class | Skipped cases |
+| --- | --- |
+| `DefaultDirectLogoutViewTest` | Back callback |
+| `TimelineViewTest` | Scroll to trigger prefetch |
+| `RoomDetailsEditViewTest` | Choose, remove and take an avatar photo |
+| `MessageEventTypeKtTest` | Rust to Kotlin type mapping |
+| `StateEventTypeTest` | Rust type mapping |
+| `AndroidMediaPreProcessorTest` | GIF, JPEG, PNG and video processing, JPEG and PNG with deletion, JPEG, PNG and video without compression |
 
 ## Held-out reference builds
 

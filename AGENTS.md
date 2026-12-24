@@ -32,8 +32,8 @@ Reject unsupported work explicitly. Never substitute another compiler.
 Never edit generated Blood by hand. Regenerate it with the change that caused
 it and check for drift. The translator must stop with a diagnostic on anything
 it cannot represent. Keep the Go source and translator until a separate
-decision to retire them. Record patches worth offering upstream. Do not open
-upstream issues or pull requests.
+decision to retire them. Record patches worth offering upstream. Open
+upstream issues or pull requests only when the user approves each one.
 
 ## Prove it
 

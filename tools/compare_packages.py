@@ -79,6 +79,43 @@ def compare(package, expected, actual):
     print(f"{package}  {counts['pass']} passed, {counts['skip']} skipped", flush=True)
 
 
+def plan_tests(expected, listed):
+    """Run every top-level test in a fresh process and bound large corpus runs."""
+    counts = Counter(case.partition("/")[0] for case in expected)
+    if sorted(listed) != sorted(counts):
+        raise ValueError("Translated test inventory differs from Go")
+    # Up to 80 outcomes per process kept the largest driver suite near 1 GiB.
+    return [(name, (counts[name] + 79) // 80) for name in listed]
+
+
+def merge_shards(name, shards):
+    merged = {}
+    for part in shards:
+        if name not in part or part[name] != merged.get(name, part[name]):
+            raise ValueError(f"Inconsistent or missing parent {name}")
+        for case, status in part.items():
+            if case != name and (not case.startswith(name + "/") or case in merged):
+                raise ValueError(f"Unexpected or repeated subtest {case}")
+            merged[case] = status
+    return merged
+
+
+def run_tests(binary, directory, env, expected):
+    def run(name, shard):
+        result = subprocess.run([binary, name], cwd=directory, env=dict(env, TEST_SHARD=shard),
+                                stdout=subprocess.PIPE, text=True, errors="replace")
+        if result.returncode:
+            raise SystemExit(f"{env['TEST_PACKAGE']} {name} {shard} exited with {result.returncode}\n"
+                             f"{result.stdout[-2000:]}")
+        return result.stdout.splitlines()
+
+    actual = {}
+    for name, count in plan_tests(expected, run("list", "0/1")):
+        parts = (blood_results(run(name, f"{i}/{count}")) for i in range(count))
+        actual.update(merge_shards(name, parts))
+    return actual
+
+
 def test_environment(work):
     # A case-sensitive test volume may be mounted through a link inside
     # the work folder. Reject paths outside it and links to the root disk.
@@ -111,11 +148,8 @@ def main():
     for package in args.packages or sorted(expected):
         if package not in expected or not valid_package(kc, package):
             parser.error("Unrecognized package")
-        result = subprocess.run([binary], cwd=kc / package, env=dict(env, TEST_PACKAGE=package),
-                                stdout=subprocess.PIPE, text=True, errors="replace")
-        if result.returncode:
-            raise SystemExit(f"{package} exited with {result.returncode}\n{result.stdout[-2000:]}")
-        compare(package, expected[package], blood_results(result.stdout.splitlines()))
+        actual = run_tests(binary, kc / package, dict(env, TEST_PACKAGE=package), expected[package])
+        compare(package, expected[package], actual)
 
 
 if __name__ == "__main__":

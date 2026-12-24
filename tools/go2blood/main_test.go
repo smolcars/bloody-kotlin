@@ -75,3 +75,13 @@ func TestMissingNative(t *testing.T) {
 		t.Fatalf("partial translation published, stat: %v", err)
 	}
 }
+
+func TestManifestNames(t *testing.T) {
+	tr := &Translator{files: map[string]*File{}}
+	for _, name := range []string{"package", "workspace"} {
+		tr.file("example.nested", name)
+		if tr.files["example/nested/"+name+".blood"] != nil {
+			t.Errorf("translated %s.go as a Blood manifest", name)
+		}
+	}
+}

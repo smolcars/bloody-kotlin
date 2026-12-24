@@ -162,8 +162,13 @@ open item. All paths below the work folder are relative to
 
 ## 2b · Compiler parity
 
-- [ ] Resolve the remaining test dependencies, including hash and weak
-  pointer operations in the analysis packages. See `logs/phase2a-translate`.
+- [x] Translate the parser corpus digest and analysis hash keys, and avoid
+  naming Go source files as Blood manifests. The ten boundary fixtures
+  and all 1,848 reference trees matched. Bound large test runs by
+  comparing the top-level inventory before splitting subtests. Six
+  comparator tests passed, including missing and duplicate cases.
+- [ ] Implement collection and weak references for the four memory tests.
+  The driver retained 105 MB across eight compilations in the first run.
 - [ ] Verify a clean Blood build and reproducible translation.
 - [ ] Match per-test results on kc's tests, Kotlin box tests and diagnostics.
 - [ ] Review the phase, report and clean up.

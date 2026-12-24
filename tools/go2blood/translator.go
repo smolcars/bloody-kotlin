@@ -99,6 +99,10 @@ func newTranslator(prog *Program, reach *Reach) *Translator {
 }
 
 func (t *Translator) file(ns, name string) *File {
+	// A nested package.blood would hide the directory from the parent build.
+	if strings.EqualFold(name, "package") || strings.EqualFold(name, "workspace") {
+		name += "_"
+	}
 	// Blood takes some names of files and folders for tests, and builds leave them out.
 	for _, end := range []string{"_spec", "_test", "_tests"} {
 		if strings.HasSuffix(name, end) {

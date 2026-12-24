@@ -31,6 +31,25 @@ class Outcomes(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         compare_packages.test_environment(work)
 
+    def test_shards(self):
+        first = {"TestA": "pass", "TestA/x": "skip"}
+        second = {"TestA": "pass", "TestA/y": "pass"}
+        merged = compare_packages.merge_shards("TestA", [first, second])
+        self.assertEqual(merged, first | second)
+        for bad in [first, {"TestA": "skip"}, {"TestA/y": "pass"},
+                    {"TestA": "pass", "TestAnother": "pass"}]:
+            with self.assertRaises(ValueError):
+                compare_packages.merge_shards("TestA", [first, bad])
+        with self.assertRaises(ValueError):
+            compare("pkg", first | second, compare_packages.merge_shards("TestA", [first]))
+
+    def test_inventory(self):
+        for inventory in [["TestB"], ["TestA", "TestA"], [], ["TestA", "TestB"]]:
+            with self.assertRaises(ValueError):
+                compare_packages.plan_tests({"TestA": "pass"}, inventory)
+        cases = {"TestA": "pass"} | {f"TestA/{i}": "pass" for i in range(80)}
+        self.assertEqual(compare_packages.plan_tests(cases, ["TestA"]), [("TestA", 2)])
+
     def test_match(self):
         self.assertEqual(go_results(self.go)["pkg"], blood_results(self.blood))
 

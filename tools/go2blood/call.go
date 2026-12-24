@@ -769,7 +769,9 @@ func (c *fn) elements(e *ast.CompositeLit, elem types.Type, n int64) (before str
 			fmt.Sscan(c.constOf(kv.Key).ExactString(), &at)
 			x = kv.Value
 		}
-		values[at] = c.slot(x, elem)
+		// An indexed array literal has no surrounding array type in Blood.
+		// Give its first element a type, and type any hoisted temporaries.
+		values[at] = c.to(x, elem, before != "" || (n > 0 && at == 0))
 		if before != "" {
 			name := c.tempName()
 			before += fmt.Sprintf("let %s = %s; ", name, values[at])

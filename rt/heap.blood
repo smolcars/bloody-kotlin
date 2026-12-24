@@ -1,7 +1,7 @@
 /// The heap: one range of addresses that is the same in every run, and a bump allocator for each
 /// thread. docs/DESIGN.md describes the layout.
 ///
-/// An address is a byte offset from `base()`, a handle is an address divided by 8.
+/// An address is a byte offset from `base()`. A handle encodes an address in 32 bits.
 namespace rt
 
 /// Where the calling thread keeps its data: the handle of its block (the `TB_` constants below).
@@ -18,6 +18,14 @@ pub const HEAP_BYTES: u64 = 0x800000000
 /// Bytes at the end that are never handed out, so that reading a whole vector at the last
 /// object stays inside of the heap.
 priv const HEAP_SLACK: u64 = 0x10000
+
+/// Aligned pointers encode an offset directly. The top 24-bit range of
+/// handles indexes a table of interior byte addresses. Keys never move or
+/// disappear, so equal pointers compare equal across threads and calls.
+/// shortcut: at most 2^24 distinct unaligned addresses per process, revisit if a compiler workload fills the table.
+priv const INDIRECT: u64 = 0xff00_0000
+priv const SLOTS: u64 = 0x100_0000
+priv const TABLE: u64 = INDIRECT * 8
 /// Zero and read-only: handle 0 points here.
 pub const NIL_BYTES: u64 = 0x10000
 /// The runtime's own global state (the `ST_` constants).
@@ -120,13 +128,32 @@ pub fn store<T: std.Copy>(addr: u64, move v: T) needs { std.Unsafe } { std.ffi.M
 /// The address of a handle.
 @inline(always)
 @overflow(wrap)
-pub fn addr(h: u32) -> u64 { h.to_u64() * 8 }
+pub fn addr(h: u32) -> u64 needs { std.Unsafe } {
+    let at = h.to_u64() * 8
+    if at < TABLE { at } else { atomic_load_u64(at) }
+}
 
-/// The handle of an address, which must be a multiple of 8.
 @inline(always)
-pub fn handle(addr: u64) -> u32 needs { Go } {
-    if CHECK && addr & 7 != 0 { panic(Str.of("rt: a pointer to an address that is not a multiple of 8")) }
-    (addr >> 3).to_u32()
+@overflow(wrap)
+pub fn handle(at: u64) -> u32 needs { Go } {
+    if at >= TABLE { panic(Str.of("rt: address outside allocation range")) }
+    if at & 7 == 0 { return (at >> 3).to_u32() }
+    indirect(at)
+}
+
+@overflow(wrap)
+priv fn indirect(at: u64) -> u32 needs { Go } {
+    let index = (at * 11400714819323198485) >> 40
+    for _ in 0u64..SLOTS {
+        let slot = TABLE + 8 * index
+        let old = atomic_load_u64(slot)
+        if old == at || (old == 0 && (atomic_cas_u64(slot, 0, at) || atomic_load_u64(slot) == at)) {
+            return (INDIRECT + index).to_u32()
+        }
+        index = (index + 1) & (SLOTS - 1)
+    }
+    fatal("rt: interior pointer table full\n")
+    0
 }
 
 /// The zero value of any type. Address 0 is zero for 64 KiB, larger types do not occur.
@@ -195,7 +222,7 @@ priv fn reuse(k: u64) -> u32 needs { Go } {
 priv fn take(bytes: u64) -> u32 needs { Early } {
     let units: u64 = (bytes + 7) >> 3
     let at = atomic_add_u64(ST_NEXT, units) - units
-    if bytes > HEAP_BYTES || at + units > (HEAP_BYTES - HEAP_SLACK) >> 3 { fatal("fatal error: out of memory\n") }
+    if bytes > HEAP_BYTES || at + units > (TABLE - HEAP_SLACK) >> 3 { fatal("fatal error: out of memory\n") }
     if std.os.target() is .Windows { commit(at * 8, units * 8, 4) }
     if std.os.target() is .Linux && (at + units) * 8 > atomic_load_u64(ST_HUGE) { more_huge((at + units) * 8) }
     at.to_u32()
@@ -312,7 +339,11 @@ priv fn size_class(bytes: u64) -> u64 {
 @overflow(wrap)
 pub fn boot(constants: [u8], zeroed: u64) -> u32 needs { Early } {
     reserve()
-    if std.os.target() is .Windows { commit(STATE, DATA + constants.len() + zeroed, 4) }
+    if std.os.target() is .Windows {
+        commit(STATE, DATA + constants.len() + zeroed, 4)
+        // commit() adds 64 bytes to cover vector reads.
+        commit(TABLE, HEAP_BYTES - TABLE - 64, 4)
+    }
     let end = DATA + ((constants.len() + 7) & ~7u64) + zeroed
     store<u64>(ST_NEXT, (end + 7) >> 3)
     store<u64>(ST_DATA_END, end)

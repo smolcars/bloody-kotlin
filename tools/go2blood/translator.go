@@ -58,10 +58,9 @@ type Translator struct {
 	testOrder []*types.Interface
 	roots     map[string]bool // first parts of the namespaces
 
-	at        token.Pos // the statement that is translated now
-	inits     []string  // calls that set the package variables, in order
-	problems  map[string]int
-	unaligned int // how many places take an address that may not be a multiple of 8
+	at       token.Pos // the statement that is translated now
+	inits    []string  // calls that set the package variables, in order
+	problems map[string]int
 }
 
 // Sig is one function signature with the functions that are used as values of it.
@@ -225,11 +224,12 @@ func (t *Translator) funcName(fn *types.Func, args []types.Type, recv types.Type
 			ptr, r = "Ptr", types.Unalias(p.Elem())
 		}
 		if s := t.structOf(r); s != nil {
-			name := escape(clip(fn.Name() + suffix))
-			if name == "clone" {
-				name = "clone_" // every Blood type has a clone
+			name := clip(fn.Name() + suffix)
+			if name == "clone" || name == "copy" {
+				name += "_" // Blood reserves both names even on raw identifiers.
 			}
-			return s.ns, s.name + ptr + "." + name
+			name = t.names.get(s.qualified()+ptr, name, "companion "+key+" "+t.prog.typeKey(recv))
+			return s.ns, s.name + ptr + "." + escape(name)
 		}
 		return ns, t.names.get(ns, clip(t.short(recv)+"_"+fn.Name()+suffix), "func "+key+" "+t.prog.typeKey(recv))
 	}

@@ -12,7 +12,7 @@ import (
 // Blood's keywords. Used as names they are written r#name.
 var bloodKeywords = wordSet(`all as assert break buf bundle catch const continue copy default defer dyn else ensures enum
 errdefer extern fail fails false fn for fork from if impl in is layer let linear loop match move mut namespace needs priv
-prop provide pub quote race race_ok recur region requires return scope self service shareable simd struct test trait true
+prop provide pub quote race race_ok recur region requires return scope self Self service shareable simd struct test trait true
 try type view where while with_timeout`)
 
 // Method names that Blood's own traits and built-in types have too: a call must name the function in full.

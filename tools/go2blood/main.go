@@ -124,9 +124,6 @@ func (t *Translator) printProblems() int {
 			total += len(p.Errors)
 		}
 	}
-	if t.unaligned > 0 {
-		fmt.Fprintf(os.Stderr, "%4d  addresses may not be a multiple of 8: where one is not, the program panics\n", t.unaligned)
-	}
 	return total
 }
 

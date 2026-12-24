@@ -385,7 +385,7 @@ func (t *Translator) emitStruct(s *Struct) {
 		a := s.accessors[path]
 		typ := t.typ(a.typ)
 		if a.get {
-			fmt.Fprintf(b, "@inline(always)\n@overflow(wrap)\npub fn %s.%s(p: %s) -> %s needs { rt.Go } { rt.load<%s>(%s) }\n", h, escape(path), h, typ, typ, plus("rt.addr(p.h)", a.off))
+			fmt.Fprintf(b, "@inline(always)\n@overflow(wrap)\npub fn %s.%s(p: %s) -> %s needs { rt.Go } { rt.load<%s>(%s) }\n", h, t.getterName(s, path), h, typ, typ, plus("rt.addr(p.h)", a.off))
 		}
 		if a.set {
 			fmt.Fprintf(b, "@inline(always)\n@overflow(wrap)\npub fn %s.set_%s(p: %s, v: %s) needs { rt.Go } { rt.store<%s>(%s, v) }\n", h, path, h, typ, typ, plus("rt.addr(p.h)", a.off))
@@ -685,3 +685,13 @@ pub fn not_nil(i: rt.Iface) -> rt.Iface needs { rt.Go } {
     i
 }
 `
+
+// The generated getter for a Go field is a Blood method too.
+func (t *Translator) getterName(s *Struct, path string) string {
+	name := path
+	if name == "copy" || name == "clone" {
+		name += "_"
+	}
+	ns := s.qualified() + "Ptr"
+	return escape(t.names.get(ns, name, "getter "+ns+"."+path))
+}

@@ -134,9 +134,15 @@ open item. All paths below the work folder are relative to
 - [x] Translate the complete kc entry point after adding array keys of
   length four and providing the host architecture as a Go constant.
   Both new regression checks failed on the initial import and now pass.
-- [ ] Address the first Blood check failures and 14 alignment warnings.
-  Check reserved method and field names, string addresses, compressed
-  data and the library services needed for JVM name mangling.
+- [x] Build a test program including kc's backend. Resolve reserved names,
+  indexed array literals and the [interior pointers](TRANSLATION.md) used
+  for JDK and class file reads. All 17 runtime tests passed. Thirteen
+  packages matched 2,202 passes and 33 skips, including syntax, lowering,
+  class files, metadata and code generation. The seven-package lint run
+  reported 504 unused generated locals and four sleeps in tests.
+- [ ] Fix concurrent class path reads, checker reflection and stack traces
+  in kcabi. Compare with the private `logs/core1-*` results. The separate
+  analysis packages also need hash and weak pointer support.
 - [ ] Compare package tests through parsing, type checking and JVM output.
 - [ ] Review the phase, report and clean up.
 

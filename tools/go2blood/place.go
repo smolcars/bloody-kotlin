@@ -5,7 +5,6 @@ import (
 	"go/ast"
 	"go/token"
 	"go/types"
-	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -254,7 +253,7 @@ func (c *fn) load(p place) string {
 			return paren(p.text) + ".get_()"
 		}
 		p.base.accessor(p).get = true
-		return c.accessorCall(p, escape(p.path), "")
+		return c.accessorCall(p, c.t.getterName(p.base, p.path), "")
 	case inPtr:
 		return paren(p.text) + ".get()"
 	case inMemory:
@@ -317,32 +316,17 @@ func (c *fn) addressOf(p place, pos token.Pos) string {
 		if p.path == "" {
 			return p.text
 		}
-		if !c.checkAligned(p.off, pos) {
-			return fmt.Sprintf("%s { h: rt.handle(rt.addr(%s.h) + %d) }", ptr, paren(p.text), p.off) // panics
-		}
-		return fmt.Sprintf("%s { h: %s.h + %d }", ptr, paren(p.text), p.off/8)
+		return fmt.Sprintf("%s { h: rt.handle(rt.addr(%s.h) + %d) }", ptr, paren(p.text), p.off)
 	case inPtr:
 		return p.text
 	case inMemory:
-		c.checkAligned(p.off, pos)
 		return fmt.Sprintf("%s { h: rt.handle(%s) }", ptr, plus(p.text, p.off))
 	case inSlice:
-		size, _ := c.t.sizeof(p.typ)
-		c.checkAligned(size, pos)
 		return fmt.Sprintf("%s { h: rt.handle(%s.addr(%s)) }", ptr, paren(p.text), p.index)
 	case isValue: // a value that has no place gets one: a method with a pointer receiver on a result
 		return c.boxed(p.text, p.typ)
 	}
 	panic(fmt.Sprintf("%s: address of a local variable", c.t.prog.Fset.Position(pos)))
-}
-
-// checkAligned counts the addresses that a handle may not be able to hold. The runtime panics there.
-func (c *fn) checkAligned(off int64, pos token.Pos) bool {
-	if off%8 != 0 {
-		c.t.unaligned++
-		fmt.Fprintf(os.Stderr, "alignment check at %v (offset or stride %d)\n", c.t.prog.Fset.Position(pos), off)
-	}
-	return off%8 == 0
 }
 
 // root is the variable that a text starts with: x of x.f[1].

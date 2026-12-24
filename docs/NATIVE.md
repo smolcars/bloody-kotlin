@@ -248,6 +248,18 @@ shared checks.
   the Linux stack guard test. All 56 native tests and workspace checking
   passed. Lint has 504 warnings, all present before this change.
 
+- [x] Replace the packed registry with 861 named cases and direct calls.
+  Only the verifier registers test flags and dispatches the runner. Each
+  run owns its quiet setting and shard counter. Parents number duplicate
+  names before sharding. Each report owns its worker and cleanup stack.
+  The registry stores no callback IDs. Keep the old space reserved until
+  remaining data offsets can move. All 6,219 package results matched,
+  including the two fuzz tests. All 56 native tests passed on the Mac.
+  Interop and shard checks passed, as did 71 CLI and verifier argument
+  comparisons against 4c. All eight Kotlin reports matched.
+  `shortcut: failed and skipped workers park after notifying the runner,
+  replace parking when worker cancellation can unwind all nested calls.`
+
 - [ ] Replace the remaining library calls under `compiler/go` by family,
   including files, archives, JSON, errors, concurrency and test services.
   Check failure paths, cleanup and thread shutdown for each.
@@ -833,4 +845,7 @@ The JVM returned the expected checksum after each compile.
 | Inlined | 0.3522 | 0.6311 | 764.7 | 3.1 |
 
 The wall, CPU and peak values are warm medians. Peak memory rose in this
-pair. Measure it again against 4c on the complete compiler.
+pair. The next 24-request comparison, after replacing the test registry,
+measured 0.3182 seconds wall, 0.7357 CPU and 725.2 MiB on 4c and
+0.3095 seconds wall, 0.6950 CPU and 722.8 MiB here. Growth after warmup
+was 2.6 and 5.4 MiB respectively.

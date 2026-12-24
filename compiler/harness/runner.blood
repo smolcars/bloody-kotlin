@@ -1,0 +1,192 @@
+namespace harness
+
+/// This configuration is entered only by the verifier.
+pub fn configure() needs { rt.Go } {
+    let _ = go.flag.String(lit.s_test_run, rt.Str.empty(), rt.Str.empty())
+    let _ = go.flag.String(lit.s_test_fuzz, rt.Str.empty(), rt.Str.empty())
+    let _ = go.flag.Bool(lit.s_test_v, false, rt.Str.empty())
+    let _ = go.flag.Bool(lit.s_test_short, false, rt.Str.empty())
+}
+
+@derive(Copy)
+pub struct Runner { entries: rt.Slice<Entry> }
+
+/// One runner owns the subtest counter for all selected packages.
+/// Only immediate children of top-level tests consume a turn.
+@derive(Copy)
+pub struct Session {
+    quiet: bool,
+    shard: i64,
+    count: i64,
+    turn: rt.Ptr<i64>,
+}
+
+priv fn new_session(quiet: bool) -> rt.Ptr<Session> needs { rt.Go } {
+    let options = Session { quiet: quiet, shard: 0, count: 1, turn: rt.Ptr.new<i64>(0) }
+    let (index, total, found) = go.os.Getenv(lit.s_TEST_SHARD).cut(lit.s_x2f)
+    if found {
+        let (i, _) = go.strconv.Atoi(index)
+        let (n, _) = go.strconv.Atoi(total)
+        options.shard = i
+        options.count = n
+    }
+    rt.Ptr.new<Session>(options)
+}
+
+priv fn matches(pattern: rt.Str, name: rt.Str) -> bool needs { rt.Go } {
+    let (rest, start) = pattern.cut_prefix(lit.s_x5e)
+    let (word, end) = rest.cut_suffix(lit.s_x24)
+    if start && end { return rt.Str.eq(name, word) }
+    if start { return name.has_prefix(word) }
+    if end { return name.has_suffix(word) }
+    name.contains(word)
+}
+
+pub fn Runner.Run(runner: Runner) -> i64 needs { rt.Go } {
+    rt.gc_enter()
+    defer { rt.gc_leave() }
+    if !go.flag.Parsed() { go.flag.Parse() }
+    let names = go.flag.Args()
+    if names.len() == 1 && rt.Str.eq(names.at(0), lit.s_list) {
+        for i in 0i64..runner.entries.len() {
+            show(runner.entries.at(i).name.concat(lit.s_x0a))
+        }
+        return 0
+    }
+    let quiet = false
+    let pattern = gen.m_String_3(go.flag.Lookup(lit.s_test_run).Value())
+    if !pattern.is_empty() {
+        // Remaining positional arguments are for the selected test.
+        names = rt.Slice.nil<rt.Str>()
+        quiet = !rt.Str.eq(gen.m_String_3(go.flag.Lookup(lit.s_test_v).Value()), lit.s_true)
+    }
+    let session = new_session(quiet)
+    let root = Report.start(rt.Str.empty(), Report {}, session)
+    for i in 0i64..runner.entries.len() {
+        let entry = runner.entries.at(i)
+        if names.len() > 0 && !names.any_match({ name => rt.Str.eq(name, entry.name) }) { continue }
+        if !matches(pattern, entry.name) { continue }
+        let report = Report.start(entry.name, root, session)
+        report.run(.Registered(entry.body))
+    }
+    if root.failed() {
+        show(lit.s_FAIL_)
+        return 1
+    }
+    show(lit.s_PASS_)
+    0
+}
+
+pub fn show(line: rt.Str) needs { rt.Go } { rt.native.write_out(line.bytes()) }
+
+/// Enumeration, execution and nested callbacks have separate lifetimes.
+/// Only nested tests and cleanup actions retain a callback environment.
+@derive(Copy)
+priv enum Body {
+    Registered(Case),
+    Child(rt.Func),
+    Seed(go.reflect.Value, rt.Slice<rt.Iface>),
+    Cleanup(rt.Func),
+}
+
+@derive(Copy)
+priv struct Invocation { report: Report, body: Body }
+
+/// This slot is interpreted by the verifier entry point exclusively.
+pub const WORKER: u32 = 823
+
+pub fn run_worker(env: u32) needs { rt.Go } {
+    rt.gc_enter()
+    defer { rt.gc_leave() }
+    let action = (rt.Ptr<Invocation> { h: env }).get()
+    let subject = Test { h: action.report.h }
+    match action.body {
+        .Registered(id) => execute(id, subject)
+        .Child(callback) => gen.call_TPtr(callback, subject)
+        .Seed(target, input) => subject.invoke_seed(target, input)
+        .Cleanup(callback) => gen.call(callback)
+    }
+    action.report.end().send(true)
+}
+
+priv fn Report.call(report: Report, body: Body) needs { rt.Go } {
+    report.set_end(rt.Chan.make<bool>(1))
+    let action = rt.Ptr.new<Invocation>(Invocation { report: report, body: body })
+    rt.go(rt.Func.of(WORKER, action.h))
+    rt.gc_wait(true)
+    let _ = report.end().receive()
+    rt.gc_wait(false)
+}
+
+priv fn Report.finish(report: Report) needs { rt.Go } {
+    if !report.cancel().is_nil() { gen.call(report.cancel()) }
+    let mutex = report.mutex()
+    loop {
+        mutex.Lock()
+        let actions = report.cleanups()
+        if actions.len() == 0 {
+            mutex.Unlock()
+            return
+        }
+        let index = actions.len()-1
+        let cleanup = actions.at(index)
+        report.set_cleanups(actions.sub(0, index))
+        mutex.Unlock()
+        // A cleanup may register additional cleanup actions.
+        report.call(.Cleanup(cleanup))
+    }
+}
+
+priv fn Report.run(report: Report, body: Body) needs { rt.Go } {
+    let quiet = report.session().get().quiet
+    if !quiet { show(lit.s_____RUN___.concat(report.name()).concat(lit.s_x0a)) }
+    report.call(body)
+    report.finish()
+    let status = if report.failed() { lit.s_FAIL } else if report.skipped() { lit.s_SKIP } else { lit.s_PASS }
+    if !quiet || report.failed() {
+        show(lit.s_x2d2d2d20.concat(status).concat(lit.s_x3a20).concat(report.name()).concat(lit.s_x0a))
+    }
+}
+
+pub fn Test.Run(subject: Test, label: rt.Str, callback: rt.Func) -> bool needs { rt.Go } {
+    subject.child(label, .Child(callback))
+}
+
+pub fn Test.run_seed(subject: Test, label: rt.Str, target: go.reflect.Value, input: rt.Slice<rt.Iface>) needs { rt.Go } {
+    let _ = subject.child(label, .Seed(target, input))
+}
+
+priv fn Test.child(subject: Test, label: rt.Str, body: Body) -> bool needs { rt.Go } {
+    rt.gc_enter()
+    defer { rt.gc_leave() }
+    let parent = subject.report()
+    // Resolve duplicate names before sharding. Descendants stay together.
+    let name = parent.subName(label)
+    if !parent.parent().is_nil() && parent.parent().parent().is_nil() {
+        let session = parent.session().get()
+        let lock = parent.parent().mutex()
+        lock.Lock()
+        let index = session.turn.get()
+        session.turn.set(index+1)
+        lock.Unlock()
+        if rt.rem<i64>(index, session.count) != session.shard { return true }
+    }
+    let child = Report.start(name, parent, parent.session())
+    child.run(body)
+    !child.failed()
+}
+
+priv fn Report.subName(report: Report, label: rt.Str) -> rt.Str needs { rt.Go } {
+    let name = report.name().concat(lit.s_x2f).concat(rewrite(label))
+    let mutex = report.mutex()
+    mutex.Lock()
+    defer { mutex.Unlock() }
+    if report.subs().is_nil() { report.set_subs(rt.Map.make<rt.Str, i64>(0)) }
+    let counts = report.subs()
+    let index = counts.get(name)
+    counts.set(name, index+1)
+    if index == 0 && !label.is_empty() { return name }
+    let numbered = go.fmt.Sprintf(lit.s__s__02d, rt.slice_of<rt.Iface>([bridge.text(name), bridge.integer(index)]))
+    counts.set(numbered, counts.get(numbered)+1)
+    numbered
+}

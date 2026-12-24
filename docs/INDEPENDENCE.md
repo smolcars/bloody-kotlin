@@ -16,7 +16,7 @@ history for comparison.
 | Unicode and text I/O | [text](../compiler/text) owns readers, writers and Unicode predicates. [Byte operations](../rt/text.blood) work on the runtime string representation. |
 | Library compatibility | [go](../compiler/go) contains Blood implementations of the library functions the compiler uses. |
 | Memory and host operations | [rt](../rt) implements handles, roots, goroutines, strings, maps and slices. |
-| Package tests and Kotlin harness | Tests live beside the package they exercise. [cmd/unittest](../compiler/cmd/unittest) runs them. [bench/conformance](../compiler/bench/conformance) runs Kotlin test data. |
+| Package tests and Kotlin harness | Tests live beside the package they exercise. [cmd/unittest](../compiler/cmd/unittest) selects a package. The [runner](../compiler/harness) executes it. [bench/conformance](../compiler/bench/conformance) runs Kotlin test data. |
 
 The [builder](../tools/build_blood.py) copies the workspace to a fresh
 directory. Only [the entry point](../compiler/entry.blood) changes for the
@@ -44,7 +44,11 @@ diagnostic or JVM behavior with JetBrains 2.5.0. Write a failing CLI regression 
 Run it again after the fix. Keep new cases outside `tests/fixtures`. The
 driver discovers those files automatically and the comparison requires
 the exact frozen inventory. Adding a package function alone would also
-leave it out of the static test dispatch table.
+leave it out of the [named case registry](../compiler/harness/cases.blood).
+The registry selects entries for a package and maps each case to a direct
+call. The verifier owns the root report and shard counter. Child reports
+share the session, keep their own cleanup stacks and run on workers.
+Nested callbacks and fuzz signatures still use the shared dispatch tables.
 
 ## Verification
 

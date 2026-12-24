@@ -211,6 +211,13 @@ shared checks.
 
 ## 4d · Retire the compatibility layer
 
+- [x] Use typed Blood operations for in-place edits, binary searches
+  and ordering. Preserve aliases, zero discarded tails, keep stable
+  ties in input order and retain the original quicksort pivot rules.
+  Removed the reflected sorts, per-type sort implementations and 128
+  dispatchers without callers. All 51 native tests, workspace checking
+  and 34 CLI comparisons with 4c passed.
+
 - [ ] Replace the remaining library calls under `compiler/go` by family,
   including files, archives, JSON, errors, concurrency and test services.
   Check failure paths, cleanup and thread shutdown for each.

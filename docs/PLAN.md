@@ -11,7 +11,7 @@ The [task list](TODO.md) records where to resume.
 | [kc](https://github.com/barteo/kotlin-compiler-go) | `a7c399348f5bd04eb8757572908e6fdac9b75885` |
 | [JetBrains Kotlin](https://github.com/JetBrains/kotlin) | `v2.5.0`, commit `9e595e8c8769c928d75875e38cf9daa27f10105e` |
 | [go2blood and runtime](https://github.com/smolcars/bloody-tsc) | `c59089960f0240dcc98a32bc10d7ecee98e83ffc` |
-| Go / Blood / test JDK | 1.27.2 / 0.0.21 / 21 |
+| Go / Blood / test JDK | 1.27.2 / 0.0.22 / 21 |
 | [App copies](apps.tsv) | Each row gives the name, GitHub repository, commit, Gradle root and variant |
 
 Keep pins stable within phases. Review upstream changes separately between

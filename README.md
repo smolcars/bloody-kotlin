@@ -15,8 +15,9 @@ StreetComplete.
 
 ## Build the compiler
 
-Use Python 3.9 or later, Git, Go 1.27.2, [Blood](https://github.com/anomalyco/blood)
-0.0.21 and Clang. Put the tools on `PATH`. Set `BLOODY_KOTLIN_WORK` to an
+Use Python 3.9 or later, Git, Go 1.27.2, Clang and
+[Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22).
+Put the tools on `PATH`. Set `BLOODY_KOTLIN_WORK` to an
 existing absolute directory on a mounted external volume. Start in the
 repository root. For a new workspace, fetch just the compiler source.
 

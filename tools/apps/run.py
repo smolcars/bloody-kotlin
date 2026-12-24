@@ -32,8 +32,8 @@ def blood_inputs():
     """Identify translator, overlays, runtime and compiler toolchain together."""
     root = HERE.parents[1]
     version = subprocess.check_output(["blood", "--version"], text=True).strip()
-    if not version.startswith("blood 0.0.21 "):
-        raise ValueError("Use Blood 0.0.21")
+    if not version.startswith("blood 0.0.22 "):
+        raise ValueError("Use Blood 0.0.22")
     files = [HERE.parent / f for f in ("build_blood.py", "translate.py", "escapes.py")]
     for folder in ("tools/blood", "tools/go2blood", "rt"):
         files.extend(sorted(f for f in (root / folder).rglob("*") if f.is_file()))

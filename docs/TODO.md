@@ -476,8 +476,24 @@ open item. All paths below the work folder are relative to
   0082 keeps its declaration file and verifies the JetBrains offsets
   in the caller. See `logs/before82`, `logs/trial82` and
   `logs/after82-race`. Five focused tests passed with the race detector.
-- [ ] Verify tree `d8ce13ccf7e8e145bbb81567aaca642cdddbcabb`. Repeat
-  package, Kotlin, plugin and fallback checks and warm measurements.
+- [x] Run Go at 0082. All 6,218 previous results were unchanged,
+  the new inline object regression passed, and all eight Kotlin reports
+  matched Gate 1. See `logs/go-check-0082.jsonl` and `results/kc-0082`.
+- [x] Update the Blood workspace and build identity check to 0.0.22.
+  Verify the manifest in a fresh translation, acceptance of the pinned
+  toolchain and rejection of the previous version. See `logs/blood22-old`.
+  All 18 runtime tests and Blood check passed. Lint reported 693 unused
+  generated locals and four sleeps in tests.
+- [x] Verify tree `d8ce13ccf7e8e145bbb81567aaca642cdddbcabb`
+  with Blood 0.0.22. All 23 packages matched, with 5,730 passes and
+  489 existing skips. Check `logs/full10-compare` for the generation,
+  test binary and reference digests.
+- [x] Generate the standalone sources twice with identical results.
+  See `logs/release09`. The binary reported Kotlin 2.5.0, passed
+  the README example with JVM verification and matched the review
+  examples, including both sets of caller offsets.
+- [ ] Verify the Kotlin reports, plugin and fallback checks. Repeat
+  the warm measurements.
 - [x] Remove ignored Gradle output from Blixt's linked libraries.
   The earlier cleanup left the library builds intact. See the failing
   `logs/before-clean-linked` and 28 passing tests in `logs/clean-linked2`.

@@ -59,6 +59,11 @@ git grep -nE 'rt\.(gc_|defer_|frame\(|handle\()' -- compiler/cmd/kc
   Only traced strings enter the syntax visitor. All 34 native tests and
   workspace check passed, including pairwise ordering, decimal overflow,
   equivalent versions, omission masks and the unversioned overload.
+  Review found a cycle in the legacy comparison. Mixed `1`, `1-sp`,
+  `1.0-alpha`, `1.0` and `2` produced five rows instead of four after a
+  sort, causing a false JVM clash in both constructors and functions.
+  Deduplicate before ordering. The added test failed with five rows
+  before the fix. All 39 native tests and workspace check then passed.
 - [x] `langfeat` — compared all 461 name/default pairs, 21 flag IDs and
   four prerelease switches with the original constant data. Native tests
   cover unknown and unsupported flags, overrides, duplicates, stable output

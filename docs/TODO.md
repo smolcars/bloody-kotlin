@@ -30,7 +30,12 @@ open item. All paths below the work folder are relative to
 
 ## 1a · Unmodified Go compiler
 
-- [ ] Run pinned kc on each of the eight apps. Record failures by cause.
+- [x] Run pinned kc on each of the eight apps. [Failures by cause](SURVEY.md)
+  include the strict Gradle refusals on seven apps and a serialization
+  reproducer for Wikipedia. Check `logs/<app>-go-verified` for the private
+  run directory under `results/`. The eight builds all failed. The 42
+  completed compilations and 48 test passes match the reference inputs
+  and results for the tasks that ran.
 - [ ] Review the phase, report and clean up.
 
 ## 1b · Gate 1

@@ -197,6 +197,9 @@ shared checks.
   the difference between a missing interface, a typed null, a concrete
   identifier, a different node kind and a non-syntax value. Mixed
   interface switches retain their foreign cases until 4d.
+  Seven guards now test the node kind and its extra conditions in two
+  steps. All 47 native tests ran again, workspace checking passed and
+  the normalized lint warnings match 4b.
 - [x] Read slice records through typed elements. Resolve a writable
   field before calling code that can change its backing array. The
   nested write test checks alignment, aliasing and adjacent fields.

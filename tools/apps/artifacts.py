@@ -34,7 +34,7 @@ def sources(root, target):
 def fingerprint(files):
     h = hashlib.sha256()
     for path, file in sorted(files.items()):
-        h.update(path.as_posix().encode() + b"\\0")
+        h.update(path.as_posix().encode() + b"\0")
         h.update(bytes.fromhex(digest(file)))
     return h.hexdigest()
 

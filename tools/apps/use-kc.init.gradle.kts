@@ -66,8 +66,7 @@
 //   KC_JOBS    kc's -j, how many goroutines check and generate code (default: one per CPU)
 //   KC_JDK_HOME  JDK to compile against, in place of the task's Java toolchain
 //   KC_IGNORE_PLUGINS  comma-separated compiler plugins, as artifact or group:artifact, that kc
-//              may leave out because the program works without them (default:
-//              compose-stability-compiler, which adds recomposition tracing and stability reports).
+//              may leave out because the program works without them. The default list is empty.
 //              Kotlin's scripting plugin, which only compiles .kts scripts, is always left out.
 //   KC_METRO_FACTORIES  1: modules that use Metro also get the factory classes and metadata that
 //              Metro writes, kc's option generate-factories=true, so that the graphs of modules

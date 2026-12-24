@@ -554,9 +554,15 @@ Kotlin stays at 2.5.0 and Blood at 0.0.22. No speed work here.
   runtime tests passed and Blood checked the shared compiler. The CLI
   compiled the README example with no kc checkout or Go on the path.
   The verification build passed all 22 interop and four sharding cases.
-- [ ] Build and verify the checked-in source without Go, kc, patches
+- [x] Build and verify the checked-in source without Go, kc, patches
   or the translator. Check that a controlled change to the shared
-  compiler affects both the CLI and a test.
+  compiler affects both the CLI and a test. A changed prefix showed up
+  in the disposable CLI and failed the unchanged version test. The
+  original passed. Review found two optional analysis dumps outside
+  the default run that used Go to generate a synthetic Kotlin project.
+  Without Go one failed and the other skipped. Both now pass with
+  the Blood fixture generator. The two directly built targets report
+  the expected versions or inventory with the old inputs denied.
 - [ ] Match all 6,219 outcomes across 23 packages, including 489 skips.
   Run the interop and sharding checks. Reproduce the eight Kotlin
   reports, including case identities and diagnostic details.

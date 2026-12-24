@@ -37,10 +37,12 @@ explain the memory model. Use a new compiler process for each compile.
 The runtime still retains memory across server requests.
 
 For a new Kotlin bug, reduce it to a small input and establish the expected
-diagnostic or JVM behavior with JetBrains 2.5.0. Add a failing regression
-under the relevant package or a fixture exercised by the CLI. Keep the
-migration reference intact. A new standalone test can exercise the
-executable directly without adding an entry to the old dispatch tables.
+diagnostic or JVM behavior with JetBrains 2.5.0. Write a failing CLI regression in
+`tools/test_*.py` that runs the built executable in a temporary directory.
+Run it again after the fix. Keep new cases outside `tests/fixtures`. The
+driver discovers those files automatically and the comparison requires
+the exact frozen inventory. Adding a package function alone would also
+leave it out of the static test dispatch table.
 
 ## Verification
 
@@ -89,3 +91,35 @@ preserve each package outcome and all eight Kotlin reports from
 [Gate 2](GATE2.md#compiler-checks). The reports contain known differences
 from JetBrains. See the [app instructions](APPS.md) for the fallback,
 generator and Android tests. Leave the two held-out trials closed.
+
+### Optional analysis dumps
+
+The normal inventory has two `TestDumpFacts` skips when `KC_FACTS_DUMP`
+is unset. Run them separately to exercise the [project generator](../compiler/analysis/project_test_.blood).
+It fills the original Kotlin templates with 200 numbered files and a
+checksum program. The two dumps use different analysis APIs. Both used
+to invoke `go run` for this input.
+
+Use a private copy of the fixtures. Keep `KC_RETAIN_N` unset for the
+standard size and allow about 1 GiB of temporary output.
+
+```sh
+set -eu
+work=${BLOODY_KOTLIN_WORK:?}
+out=$(mktemp -d "${TMPDIR:?}/facts.XXXXXXXX")
+cp -R tests/fixtures "$out/fixtures"
+mkdir -p "$out/fixtures/analysis/ka" "$out/analysis"
+for pkg in analysis analysis/ka
+do
+  (
+    cd "$out/fixtures/$pkg"
+    export TEST_PACKAGE="$pkg" KC_FACTS_DUMP="$out/$pkg-out"
+    "$work/bin/verify-kotlin" TestDumpFacts >"$out/$pkg.log"
+    grep -qx -- '--- PASS: TestDumpFacts' "$out/$pkg.log"
+  )
+done
+```
+
+Both tests passed in the sandbox without Go. The six nonempty outputs
+included the full set of 201 source names in each generated project.
+Neither run substitutes for the frozen package comparison.

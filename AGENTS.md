@@ -31,7 +31,7 @@ Reject unsupported work explicitly. Never substitute another compiler.
 
 Edit Blood directly. There is one implementation for the CLI and tests.
 Preserve type tags, data offsets, dispatch tables and runtime rooting
-invariants when changing shared layouts. Keep test-only startup out of the CLI.
+invariants when changing shared layouts. Keep test entry points and test flag registration out of the CLI.
 Do not regenerate from Go. Open upstream issues or pull requests only
 when the user approves each one.
 

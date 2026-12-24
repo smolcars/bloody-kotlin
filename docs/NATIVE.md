@@ -64,6 +64,12 @@ git grep -nE 'rt\.(gc_|defer_|frame\(|handle\()' -- compiler/cmd/kc
   sort, causing a false JVM clash in both constructors and functions.
   Deduplicate before ordering. The added test failed with five rows
   before the fix. All 39 native tests and workspace check then passed.
+  With 21 distinct versions, a cycle across the old insertion run
+  boundary changed the JVM constructor signature. The regression test
+  picked parameter 19 instead of 18. Preserve the original 20-element
+  runs and symmetric merge splits using native indices and slice
+  rotations. Added a shuffled 83-version test covering every omission
+  mask. All 42 native tests and the workspace check passed.
 - [x] `langfeat` — compared all 461 name/default pairs, 21 flag IDs and
   four prerelease switches with the original constant data. Native tests
   cover unknown and unsupported flags, overrides, duplicates, stable output

@@ -64,8 +64,8 @@ verdict totals were checked against the APK files and Gradle XML reports.
 | Fossify Gallery | 1 | 121 | 1 | 0 | 0 | 0 |
 | Tasks | 18 | 2,507 | 1 | 4,757 | 3 | 2 |
 | Now in Android | 49 | 268 | 1 | 170 | 0 | 3 |
-| Element X | 368 | 4,777 | 5 | 5,031 | 16 | 0 |
-| Total | 464 | 11,261 | 16 | 15,136 | 19 | 5 |
+| Element X | 371 | 4,781 | 5 | 5,031 | 16 | 0 |
+| Total | 467 | 11,265 | 16 | 15,136 | 19 | 5 |
 
 The eight builds scheduled 176 unit-test tasks including empty ones.
 The task inventory check found 45 other flavor tasks and one desktop
@@ -75,8 +75,8 @@ The Gradle JVM was 21.0.11 for the eight apps and 25.0.5.1 for both
 held-out apps. The original reports predate automatic environment
 recording. For those reports, the JDK comes from the matching Gradle
 daemon and the test inventory and local time zone from a separate
-configuration of the same pinned checkout. The two expanded Tasks runs
-recorded these values directly.
+configuration of the same pinned checkout. The expanded Tasks and Element X
+runs recorded these values directly.
 
 ### Setup observations
 
@@ -147,6 +147,14 @@ The runner scheduled 109 test tasks, covering all 106 modules containing
 Kotlin unit tests. After fetching the [seven media fixtures](APPS.md#element-x),
 eight media failures became passes. The Kotlin inputs, test identities and
 all 5,039 other outcomes stayed the same.
+
+An independent Gradle task inventory found six debug libraries without
+unit-test tasks outside the F-Droid APK dependency graph. Explicitly
+requesting their production compilations added one Kotlin file each from
+`features:callnative:posthog` and `features:ftue:test`, plus two from
+`libraries:cachestore:test`. The remaining three reported `NO-SOURCE`.
+The new build preserved all prior inputs, all 5,047 test outcomes and
+all five APK splits. It took 503.17 s with 7,538 MiB peak process-tree RSS.
 
 The project marks 16 cases with `@Ignore`.
 

@@ -14,8 +14,10 @@ in the private work folder.
    from the repository root to fetch or check the source pins.
 2. Place a separate Android SDK in `tools/sdk` under the work folder. Provide
    JDK 21 through `JAVA_HOME` and `JAVA21_HOME`. List additional toolchain
-   paths in the private `cache/gradle/gradle.properties` if needed. StreetComplete
-   requires JDK 25 as `JAVA_HOME` to load its build logic. Home Assistant needs
+   paths in the private `cache/gradle/gradle.properties` if needed. Match the
+   exact Gradle JVM version in the baseline. Both held-out builds ran Gradle
+   on 25.0.5.1. StreetComplete needs JDK 25 as `JAVA_HOME` to load build logic.
+   Home Assistant selects JDK 25 through its Gradle daemon settings and needs
    NDK 29.0.14206865 and CMake 4.1.2 in the private SDK. Use the
    SDK and build tools requested by each pinned app. SDK downloads by the
    Android plugin are disabled.
@@ -78,7 +80,9 @@ them. A broken test runner or unrelated Gradle error always blocks the run.
 
 ## What the runner does
 
-- Gradle configures all modules. The app's generators run normally. Build
+- Gradle configures all modules. Request the Android and JVM production
+  compilation tasks even in projects without a test task or a dependency
+  from the APK. The app's generators run normally. Build
   logic and the Kotlin DSL run with Gradle's toolchain. They do not supply
   app classes.
 - The runner sets `America/New_York` for the build and tests. It records

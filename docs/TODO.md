@@ -54,6 +54,12 @@ open item. All paths below the work folder are relative to
   compilation still has 12 errors. The Go suite passed 5,601 checks with
   489 existing skips and no missing cases. All 7,329 box passes and all
   diagnostic results matched the unmodified kc reports.
+- [x] Patches 0010–0012 address noah’s test compilation and Mihon’s
+  domain module. The first candidate built noah’s debug APK and ran all
+  4,504 tests, with 57 failing. Mihon reached the data and source-local
+  modules. Corrected a duplicate overload found by KT-82683 before
+  publishing. Rechecked all 7,329 box passes and diagnostic reports
+  against the baseline. Go passed 5,611 checks with 489 existing skips.
 - [ ] Reproduce and patch each blocking compiler bug in Go. List upstream candidates.
 - [ ] Pass kc checks, builds and unit tests for noah, Mihon, Wikipedia and LibreTube.
 - [ ] Review Gate 1, report and clean up before porting.

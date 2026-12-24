@@ -66,3 +66,26 @@ checks that the right object changed at the right time.
 
 Run the four groups with
 `go test -count=1 ./internal/driver -run '^(TestEnclosingCalls|TestBranchInference|TestSafeCallAlias|TestCopiedLambdaLocalCall)$'`.
+
+## 0010 · Functions and enums across modules
+
+For a qualified call, include dependency functions from the same package.
+Keep the source definition when the same signature appears twice. Resolve
+an applicable package function ahead of a Java star import and respect
+friend paths. Avoid replacing enum entries with nullable companion fields.
+
+## 0011 · Lambda assignments and results
+
+Retain stable smart casts when every captured assignment preserves them.
+Distinguish an explicitly Unit-returning callback from a generic callback
+whose enclosing call has an expected result containing Unit. Test both
+rejected programs and warning locations.
+
+## 0012 · Inlined enum operations and compound assignments
+
+Specialize reified enum operations copied into callbacks while retaining
+branch offsets. Keep a smart cast when a compound assignment mutates a
+collection without reassigning the variable.
+
+Run these checks with
+`go test -count=1 ./internal/driver -run '^(TestFriendPackage|TestLambdaAssignments|TestGenericUnitArgument|TestSmartCastPlusAssign|TestInlineEnumCallbacks)$'`.

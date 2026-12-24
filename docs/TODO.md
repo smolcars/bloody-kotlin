@@ -259,6 +259,11 @@ open item. All paths below the work folder are relative to
   previously failing Element X modules compiled in isolation. The
   suspension and control-flow tests passed in `logs/alias-arg-green`
   and `logs/alias-inline`. Check subsequent modules separately.
+- [x] Fix long coroutine branch layout and annotation companion fields.
+  The Tasks rerun passed the schema validator compilation and resolved
+  the missing constants. Both KMP compilations still have seven errors
+  each in `results/tasks-go-59z9uhar`. See `logs/partial-0054.jsonl` for
+  the Go suite including the next two fixes.
 - [ ] Recheck compiler parity and the plugin probes on the final tree.
 
 - [ ] Verify all eight Blood builds, unit tests and emulator launches. Check

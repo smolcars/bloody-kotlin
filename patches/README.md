@@ -406,3 +406,17 @@ every store copies the same parameter, with no jump into the store.
 Check alternate entries and overwritten slots, then suspend and resume
 inside the inlined call with
 `go test -count=1 ./internal/inline ./internal/driver -run '^Test(ParameterAliasStores|InlineParameterAlias)$'`.
+
+## 0051 · Long coroutine branches
+
+Finish patching spill loads and stores before widening jumps changes
+their byte offsets. Run a state machine with a branch over 32 KiB through
+suspension and resumption with
+`go test -count=1 ./internal/driver -run '^TestLongCoroutine$'`.
+
+## 0052 · Constants on annotation classes
+
+Publish companion constants on their enclosing annotation class, where
+separately compiled clients look up both imports and qualified names.
+Check both forms with
+`go test -count=1 ./internal/driver -run '^TestAnnotationCompanion$'`.

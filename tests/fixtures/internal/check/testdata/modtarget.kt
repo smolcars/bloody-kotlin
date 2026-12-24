@@ -1,0 +1,14 @@
+// The warnings kotlinc 2.5.0 reports of the modifiers below, which mean nothing where they are, as
+// TestWarningsModifierTarget reads them: each line ends with a comment naming
+// the warnings it reports, if any.
+open interface I1 // REDUNDANT_MODIFIER_FOR_TARGET
+public open interface I2 { open interface N } // REDUNDANT_MODIFIER_FOR_TARGET
+abstract interface I3
+open abstract interface I4 // REDUNDANT_MODIFIER REDUNDANT_MODIFIER_FOR_TARGET
+abstract open interface I7 // REDUNDANT_MODIFIER REDUNDANT_MODIFIER_FOR_TARGET
+open fun interface I5 { fun f() } // REDUNDANT_MODIFIER_FOR_TARGET
+@Suppress("REDUNDANT_MODIFIER_FOR_TARGET")
+open interface I6
+open class C1 { open interface N } // REDUNDANT_MODIFIER_FOR_TARGET
+final enum class E0 { X }
+final object O

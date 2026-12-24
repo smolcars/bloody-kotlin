@@ -547,9 +547,13 @@ Kotlin stays at 2.5.0 and Blood at 0.0.22. No speed work here.
   the recorded digests. Keep the eight matching reports under the private
   work folder. Reuse the established limit of one heavy build or test
   run at a time and at most two reviewers.
-- [ ] Export a single compiler shared by the CLI and verification tools.
+- [x] Export a single compiler shared by the CLI and verification tools.
   Preserve the Gradle hook, Kotlin and Java fixtures, runtime coverage,
   source credits, and the existing package and conformance inventories.
+  The two final exports matched before whitespace normalization. All 18
+  runtime tests passed and Blood checked the shared compiler. The CLI
+  compiled the README example with no kc checkout or Go on the path.
+  The verification build passed all 22 interop and four sharding cases.
 - [ ] Build and verify the checked-in source without Go, kc, patches
   or the translator. Check that a controlled change to the shared
   compiler affects both the CLI and a test.

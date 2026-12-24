@@ -5,13 +5,17 @@ The following sources retain their own terms. Pins are in the [plan](docs/PLAN.m
 
 | Material | Source | Terms |
 | --- | --- | --- |
-| Kotlin compiler code, patches derived from it and its translation to Blood | [kc](https://github.com/barteo/kotlin-compiler-go), its authors and contributors | [Apache License 2.0](licenses/kc/LICENSE) and [third-party notices](licenses/kc/THIRD_PARTY_NOTICES.md), including Kotlin and IntelliJ Platform code in the parser |
+| Kotlin compiler, package tests, conformance harness and fixtures, and the Gradle hook | [kc](https://github.com/barteo/kotlin-compiler-go), its authors and contributors | [Apache License 2.0](licenses/kc/LICENSE) and [third-party notices](licenses/kc/THIRD_PARTY_NOTICES.md), including Kotlin and IntelliJ Platform code in the parser |
 | Translated Go standard library code | [Go](https://go.dev/), Copyright 2009 The Go Authors | [BSD 3-Clause](licenses/Go.txt) |
-| Translator and runtime | [bloody-tsc](https://github.com/smolcars/bloody-tsc), Copyright (c) 2026 smolcars | [MIT](LICENSE) |
+| Compatibility runtime, library overlays and interop tests | [bloody-tsc](https://github.com/smolcars/bloody-tsc), Copyright (c) 2026 smolcars | [MIT](LICENSE) |
 
-The Go patches record changes to kc before translation. The translator
-converts Go to Blood and overlays replace selected library operations.
-Adapted library code retains the notices and terms of its source.
+The Blood sources are a modified translation. The last export combined
+the compiler, its tests and the conformance harness, and adapted the entry
+points and platform detection. See the [original patches](https://github.com/smolcars/bloody-kotlin/tree/bfdb101/patches).
+The translated standard library is in `compiler/go`. Its Blood replacements
+and runtime include changes for this project. The shared tables in
+`compiler/gen`, `compiler/anon`, `compiler/typeid` and `compiler/lit` include
+data from all three sources. Each part retains its own terms.
 
 The reference compiler, Android apps and their build outputs are separate
 test inputs. This project is independent of JetBrains, Go and Blood.

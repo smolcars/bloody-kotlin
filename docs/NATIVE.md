@@ -241,8 +241,12 @@ shared checks.
   Replacement rules run in order and do not scan replacement text.
   All 56 native tests, workspace checking, 34 CLI probes, 22 interop
   cases and four shard checks passed. All 6,219 package outcomes and
-  all eight Kotlin reports matched. Investigate the warm server cost
-  before delivery. The 30-file median rose from 0.324 to 0.435 seconds.
+  all eight Kotlin reports matched.
+- [x] Inline both layout helpers inside field selectors. Preserve the
+  owner type, alignment and padding. The [field experiment](#field-evaluation-in-4d)
+  compares releases. Check the collector transitions on every host in
+  the Linux stack guard test. All 56 native tests and workspace checking
+  passed. Lint has 504 warnings, all present before this change.
 
 - [ ] Replace the remaining library calls under `compiler/go` by family,
   including files, archives, JSON, errors, concurrency and test services.
@@ -815,3 +819,18 @@ fell by 4.54 seconds. All 34 CLI comparisons with 4c also matched.
 | Native tests | Functions | 5.94 | 13.78 | 3,095 |
 | Workspace check | Constants | 20.56 | 53.81 | 5,829 |
 | Workspace check | Functions | 16.02 | 40.58 | 5,653 |
+
+A separate release check found a cost the workspace timing missed. On
+30 generated files the warm server median was 0.324 seconds on 4c and
+0.435 at `07ba316`. Adding `@inline(always)` to both `first_field` and
+`after_field` reduced the CLI from 51,141,338 to 37,962,627 bytes.
+Twelve alternating requests per process compared those two 4d binaries.
+The JVM returned the expected checksum after each compile.
+
+| Field helpers | Wall (s) | CPU (s) | Peak RSS (MiB) | Growth after warmup (MiB) |
+| --- | ---: | ---: | ---: | ---: |
+| Default | 0.4155 | 0.8440 | 736.3 | 2.3 |
+| Inlined | 0.3522 | 0.6311 | 764.7 | 3.1 |
+
+The wall, CPU and peak values are warm medians. Peak memory rose in this
+pair. Measure it again against 4c on the complete compiler.

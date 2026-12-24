@@ -15,23 +15,17 @@ from collections import Counter
 
 from compat import prepare
 from results import inspect, compare
+from patches import KC, HOOK, git, source
 
 HERE = Path(__file__).resolve().parent
-KC = "a7c399348f5bd04eb8757572908e6fdac9b75885"
-HOOK = Path("tools/gradle/use-kc.init.gradle.kts")
 REFERENCE = "16f389272d6bfd2a02dde9b2f5b99048de8a55ffa03877accb45ec46fba15b81"
 with (HERE.parents[1] / "docs/apps.tsv").open() as stream:
     APPS = {name: fields for name, *fields in csv.reader(stream, delimiter="\t")}
 
 
-def git(path, *args):
-    return subprocess.check_output(["git", *args], cwd=path, text=True).strip()
-
-
-def provenance(source, digest):
-    if git(source, "rev-parse", "HEAD") != KC or git(source, "status", "--porcelain"):
-        raise ValueError("Expected the clean pinned kc checkout")
-    return dict(kc=KC, sha256=digest, hook=hashlib.sha256((source / HOOK).read_bytes()).hexdigest())
+def provenance(folder, digest):
+    return dict(kc=KC, tree=git(folder, "write-tree"), sha256=digest,
+                hook=hashlib.sha256((folder / HOOK).read_bytes()).hexdigest())
 
 
 def workspace():
@@ -195,10 +189,11 @@ def build(work, app, compiler, held_out=False):
         env["BK_JARS"] = str(HERE / "reference.sha256")
         digest = REFERENCE
     else:
-        script = work / "src/kc" / HOOK
+        folder = source(work)
+        script = folder / HOOK
         binary = work / "bin" / ("kc" if compiler == "go" else "bloody-kotlin")
         digest = hashlib.sha256(binary.read_bytes()).hexdigest()
-        origin = provenance(work / "src/kc", digest)
+        origin = provenance(folder, digest)
         if compiler == "go" and origin != json.loads((work / "bin/kc.json").read_text()):
             raise ValueError("Compiler or Gradle hook differs from build_go.py")
         version = subprocess.check_output([binary, "-kotlin-version"], env=env, text=True)

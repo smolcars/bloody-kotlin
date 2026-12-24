@@ -6,6 +6,7 @@ import os
 import subprocess
 import tempfile
 
+from patches import HOOK, source as kc_source
 from run import HERE, REFERENCE, audit, compare, isolate, workspace
 
 
@@ -63,7 +64,7 @@ class AnswerTest {
             raise ValueError("Expected both Kotlin compilations and one passing test")
         if not args.candidate:
             return
-        script = work / "src/kc/tools/gradle/use-kc.init.gradle.kts"
+        script = kc_source(work) / HOOK
         binary = work / "bin" / ("kc" if args.candidate == "go" else "bloody-kotlin")
         digest = hashlib.sha256(binary.read_bytes()).hexdigest()
         env.update(KC=str(HERE / "kc.py"), BK_COMPILER=str(binary), KC_STRICT="1",

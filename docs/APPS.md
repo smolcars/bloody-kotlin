@@ -28,11 +28,13 @@ in the private work folder.
    The reference hook checks the [JAR hashes](../tools/apps/reference.sha256)
    before using the pinned compiler, libraries and Kotlin plugins.
    A private copy of a populated cache can avoid downloading artifacts again.
-4. For the unmodified Go survey, put Go 1.27.2 on `PATH` and run
-   `python3 tools/apps/build_go.py`. It checks the source tree and embedded
-   Git revision before installing the binary at `bin/kc` in the work folder.
-   The runner checks the revision, clean source tree and recorded binary
-   and Gradle script hashes when it runs kc.
+4. For the Go candidate, put Go 1.27.2 on `PATH` and run
+   `python3 tools/apps/build_go.py`. It applies the [patches](../patches/)
+   in order to an isolated copy and checks the embedded Git revision and
+   modification flag before installing `bin/kc` in the work folder.
+   The runner verifies the patched Git tree, binary and Gradle script
+   hashes. Rebuild after any patch change. Use revision `b5741cd` of this
+   repository to repeat the [unmodified Go survey](SURVEY.md).
    The Blood executable will go in `bin/bloody-kotlin` after Gate 1.
    The reference run requires neither binary.
 
@@ -98,7 +100,7 @@ them. A broken test runner or unrelated Gradle error always blocks the run.
 - The reference hook invokes JetBrains' 2.5.0 compiler in an isolated class
   loader after source generation. It uses Gradle's arguments, libraries,
   Java sources and plugins, with matching 2.5.0 Kotlin compiler plugins.
-- Candidate runs use the pinned kc Gradle script in strict mode, once per
+- Candidate runs use the candidate's kc Gradle script in strict mode, once per
   module. A wrapper records the executable hash, output directory and input
   files only on success. The independent Gradle audit checks the expected
   inputs. A fallback or unaccounted compilation fails the comparison.

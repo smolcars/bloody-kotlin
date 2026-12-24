@@ -42,7 +42,7 @@ open item. All paths below the work folder are relative to
 
 ## 1b · Gate 1
 
-- [ ] Fix the [extra Compose getter](BASELINES.md) and verify it on case-sensitive storage.
+- [x] Fix the [extra Compose getter](BASELINES.md) and verify it on case-sensitive storage.
 - [ ] Reproduce and patch each blocking compiler bug in Go. List upstream candidates.
 - [ ] Pass kc checks, builds and unit tests for noah, Mihon, Wikipedia and LibreTube.
 - [ ] Review Gate 1, report and clean up before porting.

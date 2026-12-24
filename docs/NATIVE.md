@@ -39,8 +39,9 @@ git grep -nE 'rt\.(gc_|defer_|frame\(|handle\()' -- compiler/cmd/kc
   signed boundaries. The native test passed for every width. The same
   three functions serve Kotlin integer literals and Java constants. The
   package comparisons still use their original expected values.
-- [ ] Start a Linux push check using the pinned Blood compiler. Verify the
-  commands locally first. Skip docs, coalesce queued runs and record cost.
+- [x] Add the Linux push check. The pinned Linux download passed the
+  checksum check. All 21 Blood tests, workspace type checking and all
+  44 Python tests passed on macOS. Measure the Linux job on the push.
 - [ ] Run the shared checks below, review and record the first delivery.
 
 ## 4b · Values and collection ownership
@@ -187,3 +188,18 @@ reachable. The unmodified `analysis/TestSessionRetained` caught it on
 three consecutive runs. With the filter in a byte slice the same test
 passed three consecutive runs. Only the storage itself is traced. Keep checking the original retention,
 classpath and weak-reference cases when changing the heap layout.
+
+## CI budget
+
+The [Linux workflow](../.github/workflows/ci.yml) runs native tests,
+type-checks the full workspace and tests both sets of Python tools. It
+uses one standard Linux runner with a five-minute timeout, a checksummed
+Blood archive and read-only repository access. It keeps only the latest
+waiting push. Documentation and license changes alone do not start it.
+There was no active workflow at the Phase 3 baseline.
+
+Keep release linking, the package and conformance comparisons, server
+measurements and Android work local. The workflow checks the compiler
+source. It does not link the CLI or prove Linux app support. Record the
+job time and runner minutes after each code push. Investigate increases
+before extending coverage or changing runners.

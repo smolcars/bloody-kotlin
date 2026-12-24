@@ -15,70 +15,12 @@ from collections import Counter
 
 from compat import prepare
 from results import inspect, compare
-from patches import KC, HOOK, git, source
+from artifacts import COMPILER, HOOK, git, isolate, verified_origin, workspace
 
 HERE = Path(__file__).resolve().parent
 REFERENCE = "16f389272d6bfd2a02dde9b2f5b99048de8a55ffa03877accb45ec46fba15b81"
 with (HERE.parents[1] / "docs/apps.tsv").open() as stream:
     APPS = {name: fields for name, *fields in csv.reader(stream, delimiter="\t")}
-
-
-def provenance(folder, digest):
-    return dict(kc=KC, tree=git(folder, "write-tree"), sha256=digest,
-                hook=hashlib.sha256((folder / HOOK).read_bytes()).hexdigest())
-
-
-def blood_inputs():
-    """Identify translator, overlays, runtime and compiler toolchain together."""
-    root = HERE.parents[1]
-    version = subprocess.check_output(["blood", "--version"], text=True).strip()
-    if not version.startswith("blood 0.0.22 "):
-        raise ValueError("Use Blood 0.0.22")
-    files = [HERE.parent / f for f in ("build_blood.py", "translate.py", "escapes.py")]
-    for folder in ("tools/blood", "tools/go2blood", "rt"):
-        files.extend(sorted(f for f in (root / folder).rglob("*") if f.is_file()))
-    digest = hashlib.sha256(version.encode())
-    for file in files:
-        digest.update(file.relative_to(root).as_posix().encode() + b"\0")
-        digest.update(hashlib.sha256(file.read_bytes()).digest())
-    return digest.hexdigest()
-
-
-def verified_origin(work, folder, compiler, digest):
-    data = provenance(folder, digest)
-    if compiler == "blood":
-        receipt = json.loads((work / "bin/bloody-kotlin.json").read_text())
-        generated = receipt.get("generated")
-        if not isinstance(generated, str) or len(generated) != 64 or len(bytes.fromhex(generated)) != 32:
-            raise ValueError("Missing translated source digest")
-        data.update(blood=blood_inputs(), generated=generated)
-    else:
-        receipt = json.loads((work / "bin/kc.json").read_text())
-    if data != receipt:
-        raise ValueError("Compiler, sources or Gradle hook differ from the recorded build")
-    return data
-
-
-def workspace():
-    work = Path(os.environ["BLOODY_KOTLIN_WORK"])
-    if not work.is_absolute() or not work.is_dir() or work.resolve() != work:
-        raise ValueError("Need an existing absolute work folder")
-    if not any(folder.is_mount() and folder.parent != folder for folder in work.parents):
-        raise ValueError("Work folder must be on a mounted external volume")
-    return work
-
-
-def isolate(work):
-    # The CLI runs third-party Gradle builds. Only forward the toolchain
-    # and locale, never the caller's credentials, Git settings or JVM flags.
-    keep = {"PATH", "LANG", "LC_ALL", "LC_CTYPE", "JAVA_HOME", "JAVA21_HOME", "JAVA25_HOME",
-            "BLOODY_KOTLIN_WORK", "PYTHONDONTWRITEBYTECODE"}
-    for key in set(os.environ) - keep:
-        del os.environ[key]
-    os.environ.update(HOME=str(work / "home"), TMPDIR=str(work / "tmp"),
-                      TEMP=str(work / "tmp"), TMP=str(work / "tmp"),
-                      XDG_CACHE_HOME=str(work / "cache"), GIT_TERMINAL_PROMPT="0",
-                      GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
 
 
 def clean_outputs(root, linked=False):
@@ -225,6 +167,8 @@ def build(work, app, compiler, held_out=False):
     final = app in ("ha", "streetcomplete") and compiler != "reference"
     if held_out != final or (final and compiler != "blood"):
         raise ValueError("Held-out candidates require Blood and --held-out at the end of Gate 2")
+    if compiler not in ("reference", "blood"):
+        raise ValueError("Expected the JetBrains reference or Blood")
     isolate(work)
     repo, revision, project, variant = APPS[app]
     root = (work / "apps" / app / project).resolve()
@@ -255,11 +199,10 @@ def build(work, app, compiler, held_out=False):
         env["BK_JARS"] = str(HERE / "reference.sha256")
         digest = REFERENCE
     else:
-        folder = source(work)
-        script = folder / HOOK
-        binary = work / "bin" / ("kc" if compiler == "go" else "bloody-kotlin")
-        digest = hashlib.sha256(binary.read_bytes()).hexdigest()
-        origin = verified_origin(work, folder, compiler, digest)
+        script = HOOK
+        binary = work / "bin" / COMPILER
+        origin = verified_origin(work)
+        digest = origin["sha256"]
         version = subprocess.check_output([binary, "-kotlin-version"], env=env, text=True)
         if version.strip() != "2.5.0":
             raise ValueError("Wrong Kotlin compiler version")
@@ -278,6 +221,8 @@ def build(work, app, compiler, held_out=False):
         result = subprocess.run(command, env=env, cwd=root, stdout=log, stderr=subprocess.STDOUT)
     report = audit(evidence, root, app, digest, reference, result.returncode)
     if not reference:
+        if verified_origin(work) != origin:
+            raise ValueError("Compiler changed while building the app")
         report["provenance"] = origin
     report.update(app=app, revision=revision, variant=variant, compiler=compiler, sha256=digest,
                   apks=apks(root / module, variant))
@@ -296,7 +241,7 @@ if __name__ == "__main__":
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("app", choices=APPS)
-    parser.add_argument("compiler", choices=("reference", "go", "blood"))
+    parser.add_argument("compiler", choices=("reference", "blood"))
     parser.add_argument("--held-out", action="store_true", help="final Gate 2 Blood check only")
     args = parser.parse_args()
     try:

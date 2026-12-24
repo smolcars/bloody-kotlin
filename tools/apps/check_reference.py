@@ -1,18 +1,17 @@
 """Exercise the real Gradle hooks on two compilations and one test."""
 from pathlib import Path
 import argparse
-import hashlib
 import os
 import subprocess
 import tempfile
 
-from patches import HOOK, source as kc_source
+from artifacts import COMPILER, HOOK, verified_origin
 from run import HERE, REFERENCE, audit, compare, isolate, workspace
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--candidate", choices=("go", "blood"))
+    parser.add_argument("--candidate", choices=("blood",))
     args = parser.parse_args()
     work = workspace()
     isolate(work)
@@ -64,9 +63,9 @@ class AnswerTest {
             raise ValueError("Expected both Kotlin compilations and one passing test")
         if not args.candidate:
             return
-        script = kc_source(work) / HOOK
-        binary = work / "bin" / ("kc" if args.candidate == "go" else "bloody-kotlin")
-        digest = hashlib.sha256(binary.read_bytes()).hexdigest()
+        script = HOOK
+        binary = work / "bin" / COMPILER
+        digest = verified_origin(work)["sha256"]
         env.update(KC=str(HERE / "kc.py"), BK_COMPILER=str(binary), KC_STRICT="1",
                    KC_ANY_KOTLIN="1", KC_SERVE="0", KC_IGNORE_PLUGINS="")
         stale = root / "stale"

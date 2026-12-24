@@ -1,17 +1,14 @@
 #!/usr/bin/env python3
-"""Run the pinned Kotlin suites with Blood and compare every report with Go."""
+"""Run the pinned Kotlin suites in Blood and compare all eight reference reports."""
 import argparse
-import hashlib
 import json
 import os
 from pathlib import Path
 import subprocess
 import tempfile
 
-from compare_packages import test_environment
-from translate import source, workspace
-from patches import git
-from run import verified_origin
+from apps.artifacts import COMPILER, VERIFIER, digest, git, verified_origin, workspace
+from compare_packages import BASELINE, FIXTURES, test_environment
 
 KOTLIN = "9e595e8c8769c928d75875e38cf9daa27f10105e"
 CASES = {"box": 7740, "diagnostics": 11608}
@@ -26,30 +23,39 @@ def inventory(lines, count):
         raise ValueError("Incomplete or duplicate conformance results")
 
 
-def compare_reports(go, blood):
+def compare_reports(reference, blood):
     for name in REPORTS:
-        if (go / name).read_bytes() != (blood / name).read_bytes():
-            raise ValueError(f"Blood differs from Go in {name}")
+        if (reference / name).read_bytes() != (blood / name).read_bytes():
+            raise ValueError(f"Blood differs from the baseline in {name}")
 
 
-def compilers(work, kc):
-    records = {}
-    for compiler, name in (("go", "kc"), ("blood", "bloody-kotlin")):
-        binary = work / "bin" / name
-        digest = hashlib.sha256(binary.read_bytes()).hexdigest()
-        records[compiler] = dict(binary=name, sha256=digest,
-                                 build=verified_origin(work, kc, compiler, digest))
-    return records
+def compilers(work):
+    return {name: verified_origin(work, name) for name in (COMPILER, VERIFIER)}
+
+
+def run_suite(mode, work, env, lib, kotlin, scratch, out):
+    cmd = [work / "bin" / VERIFIER, "-kc", work / "bin" / COMPILER, "-serve=false",
+           "-mode", mode, "-j", "4", "-jvms", "2", "-kotlin", kotlin, "-tag", "v2.5.0",
+           "-work", scratch / mode, "-stdlib", lib / "kotlin-stdlib.jar",
+           "-test", lib / "kotlin-test.jar", "-reflect", lib / "kotlin-reflect.jar",
+           "-annotations", lib / "annotations-13.0.jar",
+           "-annotations-jvm", lib / "kotlin-annotations-jvm.jar",
+           "-o", out / f"{mode}.md", "-tsv", out / f"{mode}.tsv"]
+    if mode == "diagnostics":
+        for flag, suffix in DETAILS.items():
+            cmd.extend(["-" + flag, out / f"diagnostics-{suffix}.tsv"])
+    with (out / f"{mode}.log").open("wb") as log:
+        subprocess.run(cmd, cwd=FIXTURES, env=env, check=True, stdout=log, stderr=subprocess.STDOUT)
+    inventory((out / f"{mode}.tsv").read_text().splitlines(), CASES[mode])
+    print(f"Completed {mode}", flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("kotlin", type=Path, help="Pinned JetBrains source checkout")
-    parser.add_argument("reference", type=Path, help="Directory of previously verified TSV reports")
     args = parser.parse_args()
     work = workspace()
     env = test_environment(work)
-    kc = source(work)
     kotlin = args.kotlin.resolve(strict=True)
     if (git(kotlin, "rev-parse", "HEAD") != KOTLIN or git(kotlin, "diff", "HEAD", "--name-only")
             or git(kotlin, "ls-files", "--others", "--", "compiler/testData")):
@@ -59,40 +65,20 @@ def main():
         raise ValueError("Expected the Kotlin 2.5.0 distribution")
     lib = home / "lib"
     for mode, count in CASES.items():
-        inventory((args.reference / f"{mode}.tsv").read_text().splitlines(), count)
-    records = compilers(work, kc)
+        inventory((BASELINE / f"{mode}.tsv").read_text().splitlines(), count)
+    records = compilers(work)
+    baseline = {name: digest(BASELINE / name) for name in REPORTS}
+    (work / "results").mkdir(exist_ok=True)
     out = Path(tempfile.mkdtemp(prefix="kotlin-", dir=work / "results"))
     print(out, flush=True)
+    (out / "compilers.json").write_text(json.dumps(records, sort_keys=True) + "\n")
     with tempfile.TemporaryDirectory(dir=env["TMPDIR"]) as scratch:
-        harness = Path(scratch) / "conformance"
-        subprocess.run(["go", "build", "-o", harness, "./bench/conformance"], cwd=kc, env=env, check=True)
-        # Reproduce the Go baseline with the verified Go executable. As in
-        # bench/kotlin-tests.sh only Go uses the persistent compiler server.
-        for compiler, record in records.items():
-            binary = work / "bin" / record["binary"]
-            serve = "true" if compiler == "go" else "false"
-            folder = out / compiler
-            folder.mkdir()
-            for mode in CASES:
-                cmd = [harness, "-kc", binary, f"-serve={serve}", "-mode", mode, "-j", "4", "-jvms", "2",
-                       "-kotlin", kotlin, "-tag", "v2.5.0", "-work", Path(scratch) / compiler / mode,
-                       "-stdlib", lib / "kotlin-stdlib.jar", "-test", lib / "kotlin-test.jar",
-                       "-reflect", lib / "kotlin-reflect.jar", "-annotations", lib / "annotations-13.0.jar",
-                       "-annotations-jvm", lib / "kotlin-annotations-jvm.jar",
-                       "-o", folder / f"{mode}.md", "-tsv", folder / f"{mode}.tsv"]
-                if mode == "diagnostics":
-                    for flag, suffix in DETAILS.items():
-                        cmd.extend(["-" + flag, folder / f"diagnostics-{suffix}.tsv"])
-                with (folder / f"{mode}.log").open("wb") as log:
-                    subprocess.run(cmd, cwd=kc, env=env, check=True, stdout=log, stderr=subprocess.STDOUT)
-                print(f"Completed {compiler} {mode}", flush=True)
-            (folder / "compiler.json").write_text(json.dumps(record, sort_keys=True) + "\n")
-            if compiler == "go":
-                compare_reports(args.reference, folder)
-    if compilers(work, kc) != records:
-        raise ValueError("Compiler changed while running conformance tests")
-    compare_reports(out / "go", out / "blood")
-    print(f"All {len(REPORTS)} reports match Go with Blood binary {records['blood']['sha256']}")
+        for mode in CASES:
+            run_suite(mode, work, env, lib, kotlin, Path(scratch), out)
+    if compilers(work) != records or baseline != {name: digest(BASELINE / name) for name in REPORTS}:
+        raise ValueError("Compiler or baseline changed during conformance tests")
+    compare_reports(BASELINE, out)
+    print(f"All {len(REPORTS)} reports matched with {records[COMPILER]['sha256']}")
 
 
 if __name__ == "__main__":

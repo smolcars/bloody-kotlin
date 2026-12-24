@@ -1,51 +1,37 @@
 #!/usr/bin/env python3
-"""Compare a translated test binary with per-test outcomes from go test -json."""
+"""Compare the Blood package tests and subtests with the frozen migration baseline."""
 import argparse
 from collections import Counter
-import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+import shutil
+import tempfile
 
-from build_blood import generated
+from apps.artifacts import ROOT, VERIFIER, digest, verified_origin, workspace
 
-from translate import source, valid_package, workspace
+BASELINE = ROOT / "tests/baseline"
+FIXTURES = ROOT / "tests/fixtures"
 
-MODULE = "github.com/barteo/kotlin-compiler-go/"
 
-
-def go_results(lines):
+def package_results(lines):
+    """Read the frozen per-test outcomes. Treat repeats and malformed rows as errors."""
     packages = {}
-    finished = set()
     for line in lines:
-        event = json.loads(line)
-        name = event.get("Package", "")
-        if not name.startswith(MODULE):
-            continue
-        package = name[len(MODULE):]
-        action = event["Action"]
-        case = event.get("Test")
-        if action == "start":
-            if package in packages:
-                raise ValueError(f"Duplicate package {package}")
-            packages[package] = {}
-        if action not in ("run", "pass", "fail", "skip"):
-            continue
-        if package in finished or package not in packages or action == "fail":
-            raise ValueError(f"Unexpected Go result for {package} {case}")
-        results = packages[package]
-        if case:
-            record(results, case, action)
-        else:
-            if bool(results) != (action == "pass") or "run" in results.values():
-                raise ValueError(f"Incomplete Go results for {package}")
-            finished.add(package)
-    if not packages or finished != packages.keys():
-        raise ValueError("Incomplete Go run")
-    return {p: results for p, results in packages.items() if results}
+        package, status, case = line.rstrip("\r\n").split("\t")
+        if (not re.fullmatch(r"[a-z0-9_-]+(?:/[a-z0-9_-]+)*", package)
+                or status not in {"pass", "skip"} or not case):
+            raise ValueError("Invalid package test record")
+        results = packages.setdefault(package, {})
+        if case in results:
+            raise ValueError(f"Duplicate test {package} {case}")
+        results[case] = status
+    if not packages:
+        raise ValueError("Empty package test inventory")
+    return packages
 
 
 def record(results, case, action):
@@ -87,7 +73,7 @@ def plan_tests(expected, listed):
     """Run every top-level test in a fresh process and bound large corpus runs."""
     counts = Counter(case.partition("/")[0] for case in expected)
     if sorted(listed) != sorted(counts):
-        raise ValueError("Translated test inventory differs from Go")
+        raise ValueError("Test inventory differs from the baseline")
     # Up to 80 outcomes per process kept the largest driver suite near 1 GiB.
     return [(name, (counts[name] + 79) // 80) for name in listed]
 
@@ -131,40 +117,64 @@ def test_environment(work):
     if (not tmp.is_relative_to(work) or ".." in tmp.parts or not real.is_dir()
             or not (real.is_relative_to(work) or nested_mount)):
         raise ValueError("Test temporary folder must be on the work volume")
-    return dict(os.environ, TMPDIR=str(tmp), TMP=str(tmp), TEMP=str(tmp),
-                HOME=str(work / "home"), GOCACHE=str(work / "cache/go"),
-                GOPATH=str(work / "cache/gopath"), GOMODCACHE=str(work / "cache/mod"),
-                GOENV="off", GOTOOLCHAIN="local", GOTELEMETRY="off")
+    env = dict(os.environ, TMPDIR=str(tmp), TMP=str(tmp), TEMP=str(tmp),
+               HOME=str(work / "home"), KC_KOTLINC_CACHE=str(tmp.parent / "kotlinc-cache"))
+    for key in ("TEST_PACKAGE", "TEST_SHARD", "BK_NESTED_GC", "KC_UPDATE_WRAPCONTINUATION"):
+        env.pop(key, None)
+    return env
 
 
-def identity(binary, reference):
-    return dict(binary=hashlib.sha256(binary.read_bytes()).hexdigest(),
-                generated=generated(binary.parent),
-                go_results=hashlib.sha256(reference.read_bytes()).hexdigest())
+def identity(work):
+    return dict(binary=verified_origin(work, VERIFIER), packages=digest(BASELINE / "packages.tsv"),
+                interop=digest(BASELINE / "interop.tsv"))
+
+
+def check_interop(binary, directory, env, expected):
+    env = dict(env, TEST_PACKAGE="interop")
+    # A callback cannot collect across a suspended frame without roots.
+    nested = subprocess.run([binary, "TestGCThroughCallback"], cwd=directory,
+                            env=dict(env, BK_NESTED_GC="1"), capture_output=True, text=True)
+    if not nested.returncode or "unrooted caller" not in nested.stderr + nested.stdout:
+        raise ValueError("Collection across an unrooted caller was not rejected")
+    name = "TestShardNames"
+    parts = []
+    for shard in ("0/2", "1/2"):
+        result = subprocess.check_output([binary, name], cwd=directory,
+                                         env=dict(env, TEST_SHARD=shard), text=True)
+        parts.append(blood_results(result.splitlines()))
+    subset = {k: v for k, v in expected.items() if k.split("/")[0] == name}
+    compare("sharded", subset, merge_shards(name, parts))
+    compare("interop", expected, run_tests(binary, directory, env, expected))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("reference", type=Path)
-    parser.add_argument("binary", type=Path)
-    parser.add_argument("packages", nargs="*", help="Default to all packages with tests")
+    parser.add_argument("packages", nargs="*", help="Default to all packages and interop tests")
     args = parser.parse_args()
     work = workspace()
     env = test_environment(work)
-    kc = source(work)
-    binary = args.binary.resolve(strict=True)
-    inputs = identity(binary, args.reference)
+    binary = work / "bin" / VERIFIER
+    inputs = identity(work)
     print(json.dumps(inputs, sort_keys=True), file=sys.stderr, flush=True)
-    with args.reference.open() as stream:
-        expected = go_results(stream)
-    for package in args.packages or sorted(expected):
-        if package not in expected or not valid_package(kc, package):
-            parser.error("Unrecognized package")
-        actual = run_tests(binary, kc / package, dict(env, TEST_PACKAGE=package), expected[package])
-        compare(package, expected[package], actual)
-    if inputs != identity(binary, args.reference):
+    expected = package_results((BASELINE / "packages.tsv").read_text().splitlines())
+    interop = package_results((BASELINE / "interop.tsv").read_text().splitlines())["interop"]
+    with tempfile.TemporaryDirectory(dir=env["TMPDIR"]) as tmp:
+        root = Path(tmp) / "fixtures"
+        shutil.copytree(FIXTURES, root)
+        for package in args.packages or ["interop", *sorted(expected)]:
+            if package == "interop":
+                check_interop(binary, root, env, interop)
+                continue
+            if package not in expected:
+                parser.error("Unrecognized package")
+            directory = root / package
+            directory.mkdir(parents=True, exist_ok=True)
+            actual = run_tests(binary, directory, dict(env, TEST_PACKAGE=package), expected[package])
+            compare(package, expected[package], actual)
+    if identity(work) != inputs:
         raise ValueError("Package inputs changed during comparison")
 
 
 if __name__ == "__main__":
+    os.umask(0o077)
     main()

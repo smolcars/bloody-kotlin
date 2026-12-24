@@ -1,38 +1,34 @@
 import compare_packages
-import json
 import os
 from pathlib import Path
 import tempfile
 from unittest.mock import patch
 import unittest
 
-from compare_packages import MODULE, blood_results, compare, go_results
+from compare_packages import blood_results, compare, package_results
 
 
 class Outcomes(unittest.TestCase):
     def setUp(self):
-        events = [("start", ""), ("run", "TestA"), ("run", "TestA/sub"),
-                  ("skip", "TestA/sub"), ("pass", "TestA"), ("pass", "")]
-        self.go = [json.dumps(dict(Package=MODULE + "pkg", Action=a, Test=t)) for a, t in events]
+        self.reference = ["pkg\tpass\tTestA", "pkg\tskip\tTestA/sub"]
         self.blood = ["=== RUN   TestA", "=== RUN   TestA/sub", "--- SKIP: TestA/sub",
                       "--- PASS: TestA", "PASS"]
 
     def test_package_inputs(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            binary = root / "main"
-            src = root / "app/gen/test.blood"
-            src.parent.mkdir(parents=True)
-            reference = root / "go.jsonl"
-            inputs = (src, root / "stays.txt", reference, binary)
-            for i, path in enumerate(inputs):
-                path.write_text(str(i))
-            saved = compare_packages.identity(binary, reference)
-            for i, path in enumerate(inputs):
-                path.write_text("changed")
-                self.assertNotEqual(saved, compare_packages.identity(binary, reference))
-                path.write_text(str(i))
-            self.assertEqual(saved, compare_packages.identity(binary, reference))
+            packages, interop = root / "packages.tsv", root / "interop.tsv"
+            for path in (packages, interop):
+                path.write_text("original")
+            with patch.object(compare_packages, "BASELINE", root), patch.object(
+                    compare_packages, "verified_origin", return_value={"binary": "before"}) as origin:
+                saved = compare_packages.identity(root)
+                for path in (packages, interop):
+                    path.write_text("different")
+                    self.assertNotEqual(saved, compare_packages.identity(root))
+                    path.write_text("original")
+                origin.return_value = {"binary": "after"}
+                self.assertNotEqual(saved, compare_packages.identity(root))
 
     def test_temporary_storage(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -68,20 +64,23 @@ class Outcomes(unittest.TestCase):
         self.assertEqual(compare_packages.plan_tests(cases, ["TestA"]), [("TestA", 2)])
 
     def test_match(self):
-        self.assertEqual(go_results(self.go)["pkg"], blood_results(self.blood))
+        self.assertEqual(package_results(self.reference)["pkg"], blood_results(self.blood))
 
     def test_different(self):
-        expected = go_results(self.go)["pkg"]
+        expected = package_results(self.reference)["pkg"]
         for lines in (self.blood[:1] + self.blood[3:],
                       [line.replace("SKIP", "PASS") for line in self.blood]):
             with self.assertRaises(ValueError):
                 compare("pkg", expected, blood_results(lines))
 
     def test_incomplete_or_duplicate(self):
-        for results, lines in ((go_results, self.go), (blood_results, self.blood)):
-            for bad in ([], lines[:-1], lines[:2] + lines[1:], lines[:-2] + lines[-1:]):
-                with self.assertRaises(ValueError):
-                    results(bad)
+        for bad in ([], self.reference * 2, ["pkg\tfail\tfoo"], ["../pkg\tpass\tfoo"], ["pkg"]):
+            with self.assertRaises(ValueError):
+                package_results(bad)
+        lines = self.blood
+        for bad in ([], lines[:-1], lines[:2] + lines[1:], lines[:-2] + lines[-1:]):
+            with self.assertRaises(ValueError):
+                blood_results(bad)
 
 
 if __name__ == "__main__":

@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from run import verified_origin
+from artifacts import COMPILER, VERIFIER, digest, verified_origin
 
 
 class CompilerOrigin(unittest.TestCase):
@@ -12,19 +12,23 @@ class CompilerOrigin(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
             (work / "bin").mkdir()
-            path = work / "bin/bloody-kotlin.json"
-            source = dict(kc="kc", tree="patched", hook="init", sha256="binary")
-            good = dict(source, generated="ab" * 32, blood="inputs")
-            with patch("run.provenance", side_effect=lambda *_: source.copy()), patch("run.blood_inputs", return_value="inputs"):
-                path.write_text(json.dumps(good))
-                self.assertEqual(verified_origin(work, work, "blood", "binary"), good)
-                for key in good:
-                    path.write_text(json.dumps(dict(good, **{key: "wrong"})))
+            for target in (COMPILER, VERIFIER):
+                binary = work / "bin" / target
+                path = binary.with_suffix(".json")
+                binary.write_bytes(b"native executable")
+                source = dict(target=target, sources="source", hook="hook", blood="version", builder="script")
+                good = dict(source, sha256=digest(binary))
+                with patch("artifacts.inputs", return_value=source):
+                    path.write_text(json.dumps(good))
+                    self.assertEqual(verified_origin(work, target), good)
+                    for key in good:
+                        path.write_text(json.dumps(dict(good, **{key: "wrong"})))
+                        with self.assertRaises(ValueError):
+                            verified_origin(work, target)
+                    path.write_text(json.dumps(good))
+                    binary.write_bytes(b"different")
                     with self.assertRaises(ValueError):
-                        verified_origin(work, work, "blood", "binary")
-                path.write_text(json.dumps(source))
-                with self.assertRaises(ValueError):
-                    verified_origin(work, work, "blood", "binary")
+                        verified_origin(work, target)
 
 
 if __name__ == "__main__":

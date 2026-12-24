@@ -16,6 +16,10 @@ class WorkspaceTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "Held-out"):
                     build(None, app, compiler, flag)
 
+    def test_only_supported_compilers(self):
+        with self.assertRaisesRegex(ValueError, "JetBrains reference or Blood"):
+            build(None, "mihon", "go")
+
     def test_host_settings_do_not_leak_into_builds(self):
         with unittest.mock.patch.dict(os.environ, JAVA_OPTS="unexpected", ANDROID_PREFS_ROOT="shared",
                                       KC_IGNORE_ARGS="all", GRADLE_OPTS="unexpected"):

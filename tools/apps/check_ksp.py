@@ -1,27 +1,24 @@
 #!/usr/bin/env python3
 """Exercise the older JVM Gradle plugin with separate and active KSP inputs."""
 import argparse
-import hashlib
 import json
 import os
 from pathlib import Path
 import subprocess
 import tempfile
 
-from patches import HOOK, source
-from run import HERE, isolate, verified_origin, workspace
+from artifacts import COMPILER, HOOK, verified_origin
+from run import HERE, isolate, workspace
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("compiler", choices=("go", "blood"))
-    compiler = parser.parse_args().compiler
+    parser.add_argument("compiler", choices=("blood",))
+    parser.parse_args()
     work = workspace()
     isolate(work)
-    kc = source(work)
-    binary = work / "bin" / ("kc" if compiler == "go" else "bloody-kotlin")
-    digest = hashlib.sha256(binary.read_bytes()).hexdigest()
-    verified_origin(work, kc, compiler, digest)
+    binary = work / "bin" / COMPILER
+    digest = verified_origin(work)["sha256"]
     with tempfile.TemporaryDirectory(dir=work / "tmp") as tmp:
         root = Path(tmp)
         (root / "settings.gradle").write_text("""
@@ -72,7 +69,7 @@ tasks.register('probe', JavaExec) {
                    KC_SERVE="0", BK_COMPILER=str(binary), BK_EVIDENCE=str(root / "events.jsonl"))
         command = ["bash", work / "apps/blixt/android/gradlew", "--no-daemon", "--no-configuration-cache",
                    "--no-build-cache", "--max-workers=1", "--console=plain", "-Dorg.gradle.jvmargs=-Xmx1200m",
-                   "--init-script", kc / HOOK, "--rerun-tasks", ":probe"]
+                   "--init-script", HOOK, "--rerun-tasks", ":probe"]
         args = dict(cwd=root, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         run = subprocess.run([*command, "-Pmode=separate"], **args)
         if run.returncode or "generated result" not in run.stdout.splitlines():

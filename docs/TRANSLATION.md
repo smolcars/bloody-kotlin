@@ -174,3 +174,64 @@ The generated source and escape list digest was
 `b1aa106be32057798a1e5f7df770fd1ce076859a2fb099af34f6ca9c2a11ca0b`.
 The source check compares two generations on the same host. Executables
 can differ across toolchains and hosts.
+
+## Kotlin conformance
+
+Use the Kotlin 2.5.0 sparse checkout and the eight TSV files from the
+[Go comparison](GO.md#reproduction). Set `KOTLIN_HOME` to the Kotlin
+distribution and `TMPDIR` to a case-sensitive scratch directory in the
+work folder. Supply JDK 21 on `PATH` and the same JVM settings as the
+Go run. Keep raw logs private.
+
+```sh
+python3 tools/compare_kotlin.py "$TMPDIR/kc-kotlin-tests" "$reports"
+```
+
+This builds the Go test harness from the patched tree and passes it the
+absolute path of the checked Blood executable. It leaves `-kotlinc`
+unset. Four workers compile cases in fresh processes with `-serve=false`.
+Two JVMs execute box tests. The runner checks the pinned test checkout,
+compiler identity and reference inventory before starting. It prints
+the directory of fresh reports and compares all eight against Go byte
+for byte. This covers each case's classification and detail, diagnostic
+marks, missed errors and warnings, misnamed errors, and unexpected errors
+and warnings. Use `python3 tools/test_compare_kotlin.py` to check missing
+reports, changed contents, missing cases and duplicate paths.
+
+### Inline return regression
+
+The first standalone compiler ran a value class and lambda example
+under full JVM verification. It printed `sum=30` just like Go and
+kotlinc. All three rejected the invalid companion example, which
+returned a String from an Int function. On the full Kotlin run, all
+seven diagnostics reports matched, but one box case failed during
+code generation. The driver tests alone did not expose it.
+
+In `controlStructures/tryCatchInExpressions/unmatchedInlineMarkers.kt`,
+a call inside a copied lambda replaced a suspended inline function's
+return label. The next return tried to jump back into unreachable
+code. Nesting the calls more deeply exposed the same bug in Go.
+[Patch 0040](../patches/README.md#0040--inline-returns-after-a-lambda)
+preserves the caller's stack across both direct and forwarded calls.
+Its Git tree is `b32eaca6ac89ed029d9097299beb8ba26e86aca7`.
+Repeat the Go suite and comparison on this tree. The two new tests
+bring the Go reference to 5,652 passes and 489 skips.
+
+The rebuilt executable has SHA-256
+`af76f4a070b7cca03cc489d485786677698a844c08b2cd6829fdd8282eaa604f`.
+Both regenerated source sets had digest
+`33201bd32b3b7a567b993438c448b2ad766a1f3c0f4a686819fb36f8217b0d5f`.
+The build took 85.84 seconds and peaked at 6,119 MiB. Go and Blood both
+returned `OK` on the previously failing example under JVM verification.
+The full Blood conformance run took 185.68 seconds and peaked at 1,221
+MiB of sampled process-tree RSS. These times cover different work and
+are separate from compiler performance measurements.
+
+| Kotlin 2.5.0 suite | Outcomes identical to Go | Existing skips |
+| --- | --- | ---: |
+| Box | 7,329 passed | 411 |
+| Diagnostics | 5,181 valid accepted and 5,719 invalid rejected | 708 |
+
+All eight reports matched the patched Go reports byte for byte. This
+preserves the [known diagnostic differences](BASELINES.md#jetbrains-test-data)
+from JetBrains. It does not establish full Kotlin language conformance.

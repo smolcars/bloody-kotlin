@@ -193,7 +193,10 @@ open item. All paths below the work folder are relative to
   `results/kc-0040` matched the Gate 1 versions byte for byte.
 - [ ] Rebuild Blood from patch 0040. Check all 6,141 outcomes against
   the new Go run and use that binary for the Kotlin and app checks.
-- [ ] Match per-case results on Kotlin box tests and diagnostics.
+- [x] [Match the eight Kotlin reports](TRANSLATION.md#kotlin-conformance)
+  with patch 0040 on both compilers. `logs/release02` records the new
+  generation and binary digests. `logs/kotlin02` names the directory
+  compared against `results/kc-0040`. No case or diagnostic changed.
 - [ ] Review the phase, report and clean up.
 
 ## 2c · Gate 2

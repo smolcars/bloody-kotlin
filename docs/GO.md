@@ -1,5 +1,8 @@
 # Go compiler results
 
+This report describes the original port. Use [the archived checkout](https://github.com/smolcars/bloody-kotlin/tree/bfdb101)
+for the old tooling and the [independence guide](INDEPENDENCE.md) for current builds.
+
 ## App checks
 
 Use the [pinned source copies and variants](apps.tsv), the
@@ -40,7 +43,7 @@ The reference comparison also checks the app revision, variant, test task
 list, test identities and outcomes, environment and APK split names.
 Raw invocation arguments and test events stay in the private work folder.
 
-The [patch list](../patches/README.md) links the failure groups to regression
+The [patch list](https://github.com/smolcars/bloody-kotlin/tree/bfdb101/patches/README.md) links the failure groups to regression
 checks. For example, Wikipedia first produced eight wrong event-filter
 results in its analytics tests. Its generated JSON descriptor used field
 names where the app supplied constants for wire names. A focused round trip

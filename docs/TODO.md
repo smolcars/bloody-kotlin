@@ -43,7 +43,7 @@ pass criteria. All paths below the work folder are relative to
 ## 1b · Gate 1
 
 - [x] Fix the [extra Compose getter](BASELINES.md) and verify it on case-sensitive storage.
-- [x] Apply [patches 0001–0005](../patches/) in a separate kc checkout.
+- [x] Apply [patches 0001–0005](https://github.com/smolcars/bloody-kotlin/tree/bfdb101/patches/) in a separate kc checkout.
   With the compiler test dependencies present, the full Go run passed
   5,592 tests and subtests with 489 skips and no regressions. The strict
   Gradle probe caught both deliberately forced fallbacks. All four apps
@@ -93,7 +93,7 @@ pass criteria. All paths below the work folder are relative to
   inference in two view models and the analytics assertions.
 - [x] Patches 0028–0029 fix return and member inference in Wikipedia
   and restore the JSON keys that its analytics filters expect. All 514
-  Wikipedia tests passed. The [local patch list](../patches/README.md)
+  Wikipedia tests passed. The [local patch list](https://github.com/smolcars/bloody-kotlin/tree/bfdb101/patches/README.md)
   records the focused tests and potential upstream contributions.
 - [x] Verify the first four successful app builds and compiler checks on one
   executable. All 5,178 app tests passed, 5,648 Go tests and subtests
@@ -119,7 +119,7 @@ pass criteria. All paths below the work folder are relative to
   unchanged. Use `logs/<app>-gate1-0039`, `results/kc-0039` and
   `logs/go-check-0039.jsonl` as the comparison point for Blood.
 - [x] Gate 1 passed. Both reviewers approved the code in round two.
-  The [patch notes](../patches/README.md) record two remaining limits
+  The [patch notes](https://github.com/smolcars/bloody-kotlin/tree/bfdb101/patches/README.md) record two remaining limits
   for constant expressions in SerialName and nested debugger scopes.
   Removed generated app outputs, old test binaries and obsolete compiler
   trees. The work folder measured 56 GiB including the SDK and caches.
@@ -184,7 +184,7 @@ pass criteria. All paths below the work folder are relative to
   unused generated locals and four sleeps in tests. The test build used
   7,709 MiB peak sampled process-tree RSS and took 98.65 seconds.
 - [x] Reproduce the first Blood box difference on both runtimes and
-  [fix the suspended inline stack](../patches/README.md#0040--inline-returns-after-a-lambda)
+  [fix the suspended inline stack](https://github.com/smolcars/bloody-kotlin/tree/bfdb101/patches/README.md#0040--inline-returns-after-a-lambda)
   in Go. See `logs/kotlin01`, `logs/before-0040` and
   `logs/before-0040-bridge`. Both JVM regressions and three related
   checks passed on the fix in `logs/after-0040-bridge`.
@@ -563,5 +563,8 @@ Kotlin stays at 2.5.0 and Blood at 0.0.22. No speed work here.
 - [ ] Rebuild, test and open all nine Gate 2 apps. Check the exact
   executable, fallback detection and test outcomes. Leave the two
   one-time held-out trials closed.
-- [ ] Retire Go-dependent tooling, adapt CI, complete both reviews,
-  publish reproduction steps and evidence, clean up and stop.
+- [x] Retire Go-dependent tooling and document [direct maintenance](INDEPENDENCE.md).
+  The three patch application tests retired with that system. Direct
+  build tests cover isolation, input drift and failed installation.
+  All 42 Python checks passed. There is no CI workflow on main.
+- [ ] Complete both reviews, publish evidence, clean up and stop.

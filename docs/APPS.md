@@ -28,19 +28,11 @@ in the private work folder.
    The reference hook checks the [JAR hashes](../tools/apps/reference.sha256)
    before using the pinned compiler, libraries and Kotlin plugins.
    A private copy of a populated cache can avoid downloading artifacts again.
-4. For the Go candidate, put Go 1.27.2 on `PATH` and run
-   `python3 tools/apps/build_go.py`. It applies the [patches](../patches/)
-   in order to an isolated copy and checks the embedded Git revision and
-   modification flag before installing `bin/kc` in the work folder.
-   The runner verifies the patched Git tree, binary and Gradle script
-   hashes. Rebuild after any patch change. Use revision `b5741cd` of this
-   repository to repeat the [unmodified Go survey](SURVEY.md).
-   The reference run requires neither binary.
-5. For the Blood candidate, follow the [standalone build](TRANSLATION.md#standalone-compiler)
-   on the same patched tree. Use `blood` in place of `go` in the two
-   candidate commands below. The app runner verifies the executable,
-   toolchain version, translator inputs, patched tree and Gradle hook
-   against the saved build record before invoking Gradle.
+4. For Blood, follow the [standalone build](../README.md#build-the-compiler).
+   The runner verifies the executable, Blood toolchain, source, build script
+   and [Gradle hook](../tools/apps/use-kc.init.gradle.kts) against the saved
+   build record before and after each app. Rebuild after changes. The
+   JetBrains reference needs no Blood executable.
 
 ### Blixt Wallet dependencies
 
@@ -66,21 +58,22 @@ node node_modules/react-native-turbo-lnd/fetch-lnd.js --targets=android
 ```sh
 python3 -m unittest discover -s tools/apps
 python3 tools/apps/check_reference.py
-python3 tools/apps/check_reference.py --candidate go
+python3 tools/apps/check_reference.py --candidate blood
+python3 tools/apps/check_ksp.py blood
+python3 tools/apps/check_redacted.py blood
 python3 tools/apps/run.py noah reference
-python3 tools/apps/run.py noah go
+python3 tools/apps/run.py noah blood
 ```
 
 The integration check uses the pinned Mihon Gradle wrapper with a tiny
 Kotlin/JVM project, the older 2.3.0 Gradle plugin and two repeated compiler
 flags. It requires 2.5.0 for both compilations and a passing JUnit test.
-With a candidate installed, the second command repeats the test on that
+With a candidate installed, `--candidate blood` repeats the test on that
 compiler, then forces fallback on both tasks. The audit must reject the
 successful Gradle build.
 
-Use `blood` in place of `go` after the port. Keep Home Assistant and
-StreetComplete on `reference` until the final held-out run. Only that run
-uses `blood --held-out`.
+Home Assistant and StreetComplete were one-time held-out trials at Gate 2.
+Leave them out of subsequent runs.
 
 Each invocation records its own directory in `results`. It contains the
 private Gradle log and task events. Successful runs also save an inventory of
@@ -123,7 +116,7 @@ them. A broken test runner or unrelated Gradle error always blocks the run.
 - The reference hook invokes JetBrains' 2.5.0 compiler in an isolated class
   loader after source generation. It uses Gradle's arguments, libraries,
   Java sources and plugins, with matching 2.5.0 Kotlin compiler plugins.
-- Candidate runs use the candidate's kc Gradle script in strict mode, once per
+- Candidate runs use the checked-in Gradle hook in strict mode, once per
   module. A wrapper records the executable hash, output directory and input
   files only on success. The independent Gradle audit checks the expected
   inputs. A fallback or unaccounted compilation fails the comparison.

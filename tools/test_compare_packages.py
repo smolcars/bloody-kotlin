@@ -14,6 +14,19 @@ class Outcomes(unittest.TestCase):
         self.blood = ["=== RUN   TestA", "=== RUN   TestA/sub", "--- SKIP: TestA/sub",
                       "--- PASS: TestA", "PASS"]
 
+    def test_migration_inventory(self):
+        def read(name):
+            return package_results((compare_packages.BASELINE / name).read_text().splitlines())
+
+        packages = read("packages.tsv")
+        self.assertEqual(len(packages), 23)
+        self.assertEqual(sum(map(len, packages.values())), 6219)
+        self.assertEqual(sum(status == "skip" for tests in packages.values()
+                             for status in tests.values()), 489)
+        interop = read("interop.tsv")
+        self.assertEqual(list(interop), ["interop"])
+        self.assertEqual(len(interop["interop"]), 22)
+
     def test_package_inputs(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

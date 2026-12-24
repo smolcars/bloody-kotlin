@@ -1,5 +1,8 @@
 # Unmodified Go compiler
 
+This report describes the original port. Use [the archived checkout](https://github.com/smolcars/bloody-kotlin/tree/bfdb101)
+for the old tooling and the [independence guide](INDEPENDENCE.md) for current builds.
+
 None of the eight debug builds completed with the [pinned kc](PLAN.md).
 These results cover the first errors Gradle reached. A blocked module can
 hide further compiler errors. No candidate result counts toward Gate 1 yet.

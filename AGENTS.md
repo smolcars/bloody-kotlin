@@ -1,8 +1,8 @@
 # Working on bloody-kotlin
 
-Build a Kotlin/JVM 2.5.0 compiler in Blood by translating the pinned Go compiler
-kc. First prove the Go compiler on four Android apps. Start the port only
-after Gate 1. Stop after Gate 2 and report. Speed work comes later.
+Maintain the Kotlin/JVM 2.5.0 compiler directly in Blood 0.0.22. The Go
+port is complete. The [independence guide](docs/INDEPENDENCE.md) describes
+the source layout, test prerequisites and verification commands.
 
 ## Before a change
 
@@ -24,16 +24,16 @@ Reject unsupported work explicitly. Never substitute another compiler.
 
 | Problem | Change here |
 | --- | --- |
-| Kotlin semantics, diagnostics or JVM output | A focused patch against pinned kc, with its reason and Go regression test |
-| How a Go construct translates | The go2blood translator |
-| A library operation that needs a different implementation | An overlay for that package |
-| Memory, strings, maps, slices, threads or host operations | The Blood runtime |
+| Kotlin semantics, diagnostics or JVM output | The relevant package under `compiler/` and a regression test |
+| Standard library compatibility | The Blood library code under `compiler/go/` |
+| Memory, strings, maps, slices, threads or host operations | The Blood runtime under `rt/` |
+| Gradle integration and proof of compilation | The hook and audit under `tools/apps/` |
 
-Never edit generated Blood by hand. Regenerate it with the change that caused
-it and check for drift. The translator must stop with a diagnostic on anything
-it cannot represent. Keep the Go source and translator until a separate
-decision to retire them. Record patches worth offering upstream. Open
-upstream issues or pull requests only when the user approves each one.
+Edit Blood directly. There is one implementation for the CLI and tests.
+Preserve type tags, data offsets, dispatch tables and runtime rooting
+invariants when changing shared layouts. Keep test-only startup out of the CLI.
+Do not regenerate from Go. Open upstream issues or pull requests only
+when the user approves each one.
 
 ## Prove it
 
@@ -55,8 +55,8 @@ upstream issues or pull requests only when the user approves each one.
 - Use an absolute `BLOODY_KOTLIN_WORK` on the designated external drive.
   Verify the mount first. Stop if it is absent. Keep clones, app copies,
   worktrees, tools, logs, builds, caches and temporary files there. Set
-  `TMPDIR`, JVM temp and home, `GOCACHE`, `GOMODCACHE`, `KC_KOTLINC_CACHE`
-  and the translator cache explicitly. Check tools for hard-coded temp paths.
+  `TMPDIR`, JVM temp and home, Blood and Clang caches and
+  `KC_KOTLINC_CACHE` explicitly. Check tools for hard-coded temp paths.
 - Work only on pinned, disposable app copies. Leave original repositories,
   shared caches, SDKs and other devices alone. Use only the designated test
   emulator. Follow the plan's concurrency limit.

@@ -1,12 +1,15 @@
 # Translating kc
 
+This report describes the original port. Use [the archived checkout](https://github.com/smolcars/bloody-kotlin/tree/bfdb101)
+for the old tooling and the [independence guide](INDEPENDENCE.md) for current builds.
+
 Use the [pinned tools](PLAN.md#inputs), a mounted external work folder
 and the same clean source and environment as the [Go build](GO.md).
 Set the tool caches, home and temporary directories under
 `BLOODY_KOTLIN_WORK` before running Blood. Keep each generated workspace
 there. Python 3.9 or later is required.
 
-The [translator](../tools/go2blood) and [runtime](../rt) start at the
+The [translator](https://github.com/smolcars/bloody-kotlin/tree/bfdb101/tools/go2blood) and [runtime](../rt) start at the
 bloody-tsc revision in the plan. Only standard library overlays are needed.
 [The design at that revision](https://github.com/smolcars/bloody-tsc/blob/c59089960f0240dcc98a32bc10d7ecee98e83ffc/docs/DESIGN.md)
 explains the heap, stack frames and type layout. Most pointers in the Go heap use 32-bit handles in
@@ -242,7 +245,7 @@ In `controlStructures/tryCatchInExpressions/unmatchedInlineMarkers.kt`,
 a call inside a copied lambda replaced a suspended inline function's
 return label. The next return tried to jump back into unreachable
 code. Nesting the calls more deeply exposed the same bug in Go.
-[Patch 0040](../patches/README.md#0040--inline-returns-after-a-lambda)
+[Patch 0040](https://github.com/smolcars/bloody-kotlin/tree/bfdb101/patches/README.md#0040--inline-returns-after-a-lambda)
 preserves the caller's stack across both direct and forwarded calls.
 Its Git tree is `b32eaca6ac89ed029d9097299beb8ba26e86aca7`.
 Repeat the Go suite and comparison on this tree. The two new tests

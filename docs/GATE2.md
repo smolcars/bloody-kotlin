@@ -1,5 +1,8 @@
 # Gate 2 verification
 
+This report describes the original port. Use [the archived checkout](https://github.com/smolcars/bloody-kotlin/tree/bfdb101)
+for the old tooling and the [independence guide](INDEPENDENCE.md) for current builds.
+
 **Gate 2 passed.** The Blood compiler built all nine debug apps with no
 fallback or unit-test regressions. All nine opened on Android 16.
 These results cover patch 0082 and Blood 0.0.22. All checks ran
@@ -73,7 +76,7 @@ These measurements include React Native packaging, Gradle and tests.
 
 The initial run through patch 0074 had identical unit-test results, yet
 Mihon crashed on startup. On recomposition it received a lambda where
-it expected a navigation decorator. [Patch 0075](../patches/README.md#0075--closures-created-inside-compose-cache-calculations)
+it expected a navigation decorator. [Patch 0075](https://github.com/smolcars/bloody-kotlin/tree/bfdb101/patches/README.md#0075--closures-created-inside-compose-cache-calculations)
 preserves the cache entry. The JVM regression checks the wrapper's
 identity on repeated frames and a change of key. Mihon then reached
 its welcome screen under both Go and Blood.
@@ -113,7 +116,7 @@ tests ran. The hook kept fallback and plugin suppression disabled.
 
 ## Compiler checks
 
-[Changes 0041 through 0082](../patches/README.md) fix Kotlin resolution,
+[Changes 0041 through 0082](https://github.com/smolcars/bloody-kotlin/tree/bfdb101/patches/README.md) fix Kotlin resolution,
 coroutines, JVM code generation and plugin behavior on top of the
 [first complete translation](TRANSLATION.md). Build the [pinned inputs](PLAN.md)
 using the [Go](GO.md#reproduction) and [Blood](TRANSLATION.md) instructions.

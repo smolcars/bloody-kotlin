@@ -4,9 +4,10 @@ A native Kotlin/JVM compiler for Kotlin 2.5.0, written in
 [Blood](https://github.com/anomalyco/blood). It turns Kotlin source into JVM
 class files without running on the JVM itself.
 
-We build it by translating a patched copy of
-[kotlin-compiler-go](https://github.com/barteo/kotlin-compiler-go) (`kc`), a Kotlin
-compiler written in Go.
+We started with [kotlin-compiler-go](https://github.com/barteo/kotlin-compiler-go)
+(`kc`), fixed it on real Android apps and translated it to Blood.
+The [compiler](compiler/) is now maintained directly in Blood. Building
+and testing it requires no Go installation or separate kc checkout.
 
 > [!WARNING]
 > **This is an experiment. Do not use it for production or release builds.**
@@ -24,29 +25,28 @@ compiler written in Go.
 | --- | --- |
 | Target Android apps | ✅ 9 of 9 build, and open on an Android 16 emulator |
 | Unit tests in those apps | ✅ All 15,168 outcomes match JetBrains Kotlin |
-| Compiler tests | ✅ All 6,219 outcomes match the Go compiler |
-| Kotlin conformance reports | ✅ All 8 match the Go compiler |
+| Compiler tests | ✅ All 6,219 outcomes match the Gate 2 baseline |
+| Kotlin conformance reports | ✅ All 8 match the Gate 2 baseline |
 | Held-out Android apps | ❌ 0 of 2 build |
 
 "Match" includes tests that are skipped or fail on both sides. The Go compiler
 has [known differences from JetBrains Kotlin](docs/BASELINES.md#jetbrains-test-data),
-and this one shares them. See the [full report](docs/GATE2.md).
+and this one shares them. See the [independence checks](docs/INDEPENDENCE.md) and [Gate 2 report](docs/GATE2.md).
 
 ## How it works
 
 ```mermaid
 flowchart LR
-    kc["kc<br/>(Go source)"] --> patches["Our fixes<br/>(Go patches)"]
-    patches --> translator["go2blood<br/>translator"]
-    runtime["Blood runtime and<br/>library replacements"] --> compiler
-    translator --> compiler["bloody-kotlin<br/>(native compiler)"]
+    blood["Blood source<br/>compiler/ and rt/"] --> compiler["bloody-kotlin"]
+    blood --> tests["verify-kotlin"]
     kt[".kt files"] --> compiler
     compiler --> classes[".class files"]
+    tests --> reports["Test results"]
 ```
 
-Kotlin fixes go into the Go code first, as [patches](patches/README.md) with
-regression tests. The Blood compiler code is always generated, never edited
-by hand.
+Edit the same [Blood source](compiler/) for the CLI and tests. The
+[build script](tools/build_blood.py) selects the entry point in a private
+copy and records the source and executable hashes.
 
 ## Tested apps
 
@@ -78,6 +78,9 @@ We tried two more apps once each and made no fixes for them:
 | [StreetComplete](https://github.com/streetcomplete/StreetComplete) | ❌ Failed | Needs Kotlin's All-open plugin, which is not supported |
 
 ## Speed and memory
+
+These measurements are from [Gate 2](docs/GATE2.md#warm-compiler-measurements),
+before the move to a shared source tree.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/benchmark-dark.svg">
@@ -113,44 +116,29 @@ it does not support.
 
 ## Build the compiler
 
-You need:
-
-| Tool | Version |
-| --- | --- |
-| [Blood](https://github.com/anomalyco/blood/releases/tag/v0.0.22) | 0.0.22 |
-| Go | 1.27.2 |
-| Python | 3.9 or later |
-| Git and Clang | Any recent version |
-
-Put the tools on `PATH`. Set `BLOODY_KOTLIN_WORK` to an existing absolute
-directory on a mounted external volume. Then, from the repository root, set up
-the work folder and fetch the Go source:
+Put [Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22),
+Clang and Python 3.9 or later on `PATH`. Set `BLOODY_KOTLIN_WORK` to an
+existing absolute directory on a mounted external volume. From this
+checkout run the following commands.
 
 ```sh
 set -eu
 work=${BLOODY_KOTLIN_WORK:?}
 export PYTHONDONTWRITEBYTECODE=1
-PYTHONPATH=tools/apps python3 -c 'from run import workspace; workspace()'
+PYTHONPATH=tools/apps python3 -c 'from artifacts import workspace; workspace()'
 export TMPDIR="$work/tmp"
-mkdir -p "$TMPDIR" "$work/home" "$work/src"
-git clone https://github.com/barteo/kotlin-compiler-go.git "$work/src/kc"
-git -C "$work/src/kc" checkout --detach a7c399348f5bd04eb8757572908e6fdac9b75885
-```
-
-Build the compiler. The script applies our patches to a fresh copy, translates
-it twice to check that both results are identical, and builds the executable:
-
-```sh
-set -eu
-export PYTHONDONTWRITEBYTECODE=1
+mkdir -p "$TMPDIR"
 python3 tools/build_blood.py
-"$BLOODY_KOTLIN_WORK/bin/bloody-kotlin" -kotlin-version
+"$work/bin/bloody-kotlin" -kotlin-version
 ```
+
+The expected result is `2.5.0`. See the [verification guide](docs/INDEPENDENCE.md)
+for the test executable and its dependencies.
 
 ## Compile a Kotlin program
 
 You also need JDK 21, and `KOTLIN_HOME` set to a Kotlin 2.5.0 distribution for
-its standard library. This example prints `OK`:
+its standard library. This example prints `OK`.
 
 ```sh
 set -eu
@@ -169,9 +157,10 @@ To build an Android app, follow the [app instructions](docs/APPS.md).
 
 | Document | What's in it |
 | --- | --- |
-| [Verification report](docs/GATE2.md) | Full app, compiler and speed results |
-| [Patches](patches/README.md) | Every fix to the Go compiler and how to test it |
-| [Translation](docs/TRANSLATION.md) | How the Go code becomes Blood, and the runtime's limits |
+| [Independent build](docs/INDEPENDENCE.md) | Current source layout, checks and results |
+| [Gate 2](docs/GATE2.md) | Original app, compiler and speed results |
+| [Archived patches](https://github.com/smolcars/bloody-kotlin/tree/bfdb101/patches) | Every fix to the Go compiler and how to test it |
+| [Translation](docs/TRANSLATION.md) | How we translated the compiler, and the runtime's limits |
 | [Android apps](docs/APPS.md) | How to rebuild the tested apps |
 | [Reference results](docs/BASELINES.md) | JetBrains' results and known failures |
 | [Plan](docs/PLAN.md) | Pinned versions and acceptance criteria |

@@ -1,7 +1,7 @@
 # Plan
 
-Build one Kotlin/JVM compiler for Kotlin 2.5.0. Start with kc in Go. Prove it
-on real apps, then translate it to Blood. Use Go as the reference through Gate 2.
+Maintain one Kotlin/JVM compiler for Kotlin 2.5.0 in Blood. Use the
+[independence guide](INDEPENDENCE.md) to build and test current sources.
 The [task list](TODO.md) records where to resume.
 
 ## Inputs
@@ -14,10 +14,10 @@ The [task list](TODO.md) records where to resume.
 | Go / Blood / test JDK | 1.27.2 / 0.0.22 / 21 |
 | [App copies](apps.tsv) | Each row gives the name, GitHub repository, commit, Gradle root and variant |
 
-Keep pins stable within phases. Review upstream changes separately between
-phases. Store focused Go fixes in `patches/` in application order. Apply them
-to a fresh copy of the pinned source and verify the result builds and tests.
-Keep the list of candidates to contribute later with the patches.
+Keep pins stable within phases. Review upstream changes separately.
+The kc, Go and translator pins describe the original port through Gate 2.
+The [patch list](https://github.com/smolcars/bloody-kotlin/tree/bfdb101/patches)
+records the changes worth contributing upstream.
 
 ## What counts
 
@@ -58,16 +58,15 @@ The original eight are the Gate 1 set plus Tasks, Fossify Gallery, Now in
 Android and Element X. Blixt Wallet joined at Gate 2. Use its regtest debug
 variant with the regular native library and a Kotlin 2.5.0 reference.
 Only run the JetBrains reference on held-out apps during setup.
-Never use their results to tune the compiler. If another app needs a semantic
-fix during the port, patch Go first, rerun the earlier checks and regenerate.
+Never use their results to tune the compiler.
 
-Phase 3 uses a final combined export so test and production code share
+Phase 3 adopted a final combined export so test and production code share
 function bodies, type identities and layouts. Keep the compatibility
-runtime. Once the export is adopted, fix Kotlin behavior in Blood.
+runtime. Fix Kotlin behavior in Blood.
 Use JetBrains Kotlin 2.5.0 for new regression cases. Changes to Kotlin
 semantics, runtime redesign and speed work are separate projects.
 
-## How to verify the original port
+## How to verify the original port at `bfdb101`
 
 - In a clean kc checkout, set `JAVA_HOME`, `KOTLIN_HOME` and put both
   `bin` directories on `PATH`. Check `kotlinc -version` and `kc -kotlin-version`.
@@ -81,13 +80,14 @@ semantics, runtime redesign and speed work are separate projects.
   `logs`, checkouts in `apps` and `src`, disposable tools in `tools` and
   caches in `cache`. Publish only sanitized summaries and reproductions.
 - Report warm median time and memory for comparable runs of all three
-  compilers. Speed is measured, never a gate. Suggest when to retire Go
-  and the translator in the final report. Do not remove them.
+  compilers. Speed is measured, never a gate. The original
+  sources and translator remain available at that revision.
 
 ## Resources and delivery
 
 Use at most **two sub-agents** at once, including reviewers. Allow one heavy
-build or suite at a time on the 24 GiB host. Start with four Go workers.
+build or suite at a time on the 24 GiB host. Use four Blood build workers.
+For comparison, these were the measurements from the original port.
 A cold `go build ./cmd/kc` took 9.25 s and peaked at 1,282 MiB. A separate
 `go test -count=1 ./psi` took 1.84 s and peaked at 106 MiB. These are sums
 of sampled process-tree RSS at 350 ms intervals, including shared pages.

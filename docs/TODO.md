@@ -435,9 +435,25 @@ open item. All paths below the work folder are relative to
   compare the results. Both generations matched. The binary in
   `logs/release08` verified the README example. Both compilers passed
   the three review probes and rejected active Redacted settings.
-- [ ] Match the eight conformance reports with Blood and rerun the
-  translation and fallback checks. Measure warm requests locally.
-- [ ] Repeat the app comparisons and startup checks on the final compiler.
+- [x] Compare both compilers at 0079 to the Gate 1 Kotlin reports.
+  All eight files matched for each compiler. Verified the binary and
+  build records in `results/kotlin-hbks3gsk`. The 27 app tests, 11
+  comparison and translation tests, translator, four sharding checks
+  and 22 interop tests passed. The audit rejected two deliberate
+  fallbacks. See `logs/tools-final-0079` and `logs/no-fallback-0079`.
+- [x] Repeat the warm compiler benchmark before running Gradle.
+  All 27 programs passed full JVM verification with the same output.
+  See `results/bench03/runs.json`, `logs/bench03` and
+  [the measurements](GATE2.md#warm-compiler-measurements).
+- [x] Compare the Blixt Blood build with the reference and Go. All
+  eight XML cases matched. The APK in `results/blixt-blood-7vkkjuwa`
+  matched Go byte for byte. The installation over unfinished setup
+  showed a missing network setting. See `from-go-prompt` in that run.
+  A clean install reached the same peer prompt as Go with no crash.
+- [x] Verify the 0079 rebuilds and launches of Mihon, Wikipedia,
+  LibreTube and noah. Each matched its earlier startup controls with
+  an empty crash log. See `logs/<app>-gate2-0079` for the run directory.
+- [ ] Verify the other four app comparisons and launches on 0079.
 - [ ] Try each held-out app once with the final compiler. Report separately.
 - [ ] Review Gate 2 and clean up. Report evidence, exceptions and the proposed
   transition to maintaining Blood. Stop before optimization.

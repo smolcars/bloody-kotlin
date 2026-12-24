@@ -6,10 +6,11 @@ A Kotlin/JVM compiler for Kotlin 2.5.0, written in
 compiles Kotlin to JVM class files. Go is required to regenerate the compiler.
 
 The [Go compiler](docs/GO.md) passed Gate 1. The [Blood compiler](docs/GATE2.md)
-matched Go on 6,213 compiler test outcomes and eight Kotlin conformance
+matched Go on 6,216 compiler test outcomes and eight Kotlin conformance
 reports. All eight original Android apps built with no unit-test regressions
-and opened on Android 16. Gate 2 is open for Blixt Wallet and the rerun
-after the review fix.
+and opened on Android 16. Blixt Wallet also passed its eight tests and
+opened on a clean install. Gate 2 remains open for the repeat checks
+on the latest compiler.
 
 ## Build the compiler
 

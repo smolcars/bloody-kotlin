@@ -231,3 +231,11 @@ read the library metadata. With the original APK runtime, the eight
 JVM tests passed but AsyncStorage failed to initialize on Android.
 Five DEX files referenced
 `TailCallAsyncStackTraceEntryKt` and none supplied its definition.
+
+For the launch check use a clean test installation. The regtest build
+asks for a Neutrino peer on first launch. Stop at that prompt. The app
+sets its first-run flag before prompting and writes the network config
+afterward. Restarting midway can skip the prompt and fail with missing
+network settings, even when reinstalling a byte-identical APK. Use
+`aapt2 dump badging` to check the activity. The older `aapt` aborted
+while reading this APK.

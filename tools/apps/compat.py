@@ -32,6 +32,10 @@ def prepare(app, checkout):
         # These functions both inferred Unit on Kotlin 2.3.
         path = Path("app/src/main/java/com/github/libretube/util/PlayingQueue.kt")
         edits = {line: (b") = synchronized(", b"): Unit = synchronized(") for line in (75, 155)}
+    elif app == "nia":
+        path = Path("core/notifications/src/main/kotlin/com/google/samples/apps/"
+                    "nowinandroid/core/notifications/SystemTrayNotifier.kt")
+        edits = {62: (b") = with(context)", b"): Unit = with(context)")}
     elif app == "tasks" and sys.platform == "darwin" and platform.machine() == "arm64":
         # The app hardcodes Intel protoc. The published arm64 gRPC plugin
         # also contains an Intel executable, so use a native build of its tag.

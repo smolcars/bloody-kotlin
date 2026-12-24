@@ -86,6 +86,11 @@ them. A broken test runner or unrelated Gradle error always blocks the run.
   out the existing `Unit` return type on `addAsNext` and `addToQueueAsync`.
   The unmodified 2.5.0 reference first failed at those two returns. With the
   adjustment it assembled the APK and passed all nine unit tests.
+- Now in Android has the same early return in `postNewsNotifications`.
+  Spell out the interface's `Unit` return type in the disposable copy. Its
+  Kotlin 2.3.0 standard library lacks `TailCallAsyncStackTraceEntryKt`.
+  Both network deserialization tests failed to load that class. Resolve the
+  2.5.0 standard library on this app's runtime classpaths.
 - Tasks targets Java 25 in its two JVM test suites. Include a JDK 25 in
   Gradle's local toolchains. Its Android targets remain unchanged. Hilt's
   annotation processors in Tasks and Now in Android use Kotlin's 2.5.0

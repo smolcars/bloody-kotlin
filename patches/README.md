@@ -359,3 +359,23 @@ A protobuf generator wraps long receiver types before the dot of an
 extension function. The parser already found that dot. Allow a newline
 before it when checking the parsed type. Run
 `go test -count=1 ./internal/syntax -run '^TestExtensionDecls$'`.
+
+## 0046 · Extra Parcelize markers
+
+Tasks uses a multiplatform marker for Parcelable classes. Forward each
+`additionalAnnotation` argument to Parcelize, preserve it in the library
+cache key and honor import aliases and sealed parents. Reject the option
+without the plugin. Check command-line handling and JVM parcel round
+trips with `go test -count=1 ./cmd/kc ./internal/driver -run '^Test(OptionFlags|Parcelize)$'`.
+
+## 0047 · Branches beyond a signed 16-bit offset
+
+Room's generated schema validator needs a jump of 45,612 bytes.
+Recompute the layout when a short jump overflows. Emit `goto_w` for a
+long jump. For a conditional, invert it over the wide jump and emit a
+frame for its new target. Recalculate switch padding and move the frames,
+debug ranges and exception handlers with the instructions. Repeat if
+another short jump overflows. Keep the JVM's 65,535-byte code limit.
+Run `go test -count=1 ./internal/classfile`. The tests include a loop with
+both switch encodings executed under JVM verification, a second jump
+forced to widen by the first and a method exceeding the size limit.

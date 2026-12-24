@@ -240,6 +240,11 @@ open item. All paths below the work folder are relative to
   build through 0046, Gallery built with zero tests and Now in Android
   compiled the protobuf module. Its app test module still failed.
   See `logs/when-*`, `logs/nl-*` and `logs/{gallery,nia}-go2-0046`.
+- [x] Forward extra Parcelize markers and emit wide JVM jumps. Check
+  `logs/parcel-add-green` and `logs/long-final`. Replaying Tasks'
+  JVM data module produced 770 classes. Its Android data module still
+  needs aliased raw values. The certificate UI selected the wrong
+  overload and Element X has errors in four modules.
 - [ ] Recheck compiler parity and the plugin probes on the final tree.
 
 - [ ] Verify all eight Blood builds, unit tests and emulator launches. Check

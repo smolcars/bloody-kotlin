@@ -409,5 +409,35 @@ open item. All paths below the work folder are relative to
   present. Both standalone probes rejected active or missing generation
   and verified the generated function under the JVM. See
   `logs/ksp-0079-go` and `logs/ksp-0079-blood`.
-- [ ] Fix and verify three callback cases, then repeat the app builds.
-- [ ] Try both held-out apps once, finish review and report Gate 2.
+- [x] Reproduce three compiler bugs in Blixt's dependencies and activity.
+  Run the callback fixtures with JetBrains Kotlin 2.5.0, including
+  the three rejection cases. Patches 0078 and 0079 fix the reduced tests
+  and the original compilations. See `logs/before-78`, `logs/before-79`
+  and `logs/after-79`.
+- [x] Run Blixt on Go at 0079. All 19 Kotlin compilations and eight
+  tests matched the baseline, including the Gradle XML. Startup in
+  `results/blixt-go-26_s904f` showed an initialization error. The APK
+  referenced a missing coroutine helper in five DEX files.
+- [x] Verify all previous Go test results and three new passes at
+  0079. See `logs/go-check-0079.jsonl`. All eight reports in
+  `results/kc-0079` matched Gate 1. The patched tree is
+  `20c694b5d64bd0dabfdc942d13cf092a602d5bf8`.
+- [x] Verify the release test translation at 0079 against all 23 Go
+  packages in `logs/full08-compare`. Both recorded 5,727 passes and
+  489 existing skips. All 18 runtime tests and Blood check passed.
+  Lint found 693 unused locals and four sleeps in tests. Verified the
+  generation, executable and reference digests before cleanup.
+- [x] Run Go with the APK runtime adjustment. All 19 compilations and
+  eight tests matched. One DEX file defined the helper. The app opened
+  on the regtest peer prompt with an empty crash log. Check
+  `results/blixt-go-34e5xa3m` and the prompt in `src/state/index.ts`.
+- [x] Build the standalone release twice through source generation and
+  compare the results. Both generations matched. The binary in
+  `logs/release08` verified the README example. Both compilers passed
+  the three review probes and rejected active Redacted settings.
+- [ ] Match the eight conformance reports with Blood and rerun the
+  translation and fallback checks. Measure warm requests locally.
+- [ ] Repeat the app comparisons and startup checks on the final compiler.
+- [ ] Try each held-out app once with the final compiler. Report separately.
+- [ ] Review Gate 2 and clean up. Report evidence, exceptions and the proposed
+  transition to maintaining Blood. Stop before optimization.

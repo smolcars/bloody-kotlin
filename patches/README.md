@@ -617,3 +617,21 @@ Run `python3 tools/apps/check_ksp.py go` and repeat with `blood` from the
 repository root. The probe checks the generated input, the compiler
 identity, JVM output and strict rejection with active options or no
 generated input.
+
+## 0078 · Inherited getters and captured properties
+
+Check Java subinterfaces for default methods implementing Kotlin
+read-only properties. Match the JVM signature and reject a more specific
+interface that makes the getter abstract again. In a callback object,
+carry the enclosing receiver's smart cast of its stable property into
+the object. A mutable property stays nullable.
+
+Run `go test -count=1 ./internal/driver -run '^Test(JavaDefaultGetters|OuterCallback)$'`.
+Both cases include a JVM run and a rejection.
+
+## 0079 · Java arrays in method implementations
+
+When a Java superclass implements a Kotlin method, the Java array can
+be on the implementation side of the override. Match its invariant form.
+Exercise both a compatible reference array and a different element type
+with `go test -count=1 ./internal/driver -run '^TestJavaArrayImplementation$'`.

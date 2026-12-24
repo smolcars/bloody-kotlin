@@ -14,3 +14,11 @@ The resulting extra zero-argument getter could call itself. Carry over the
 Compose calling convention. Check the existing delegated property and
 a second property against JetBrains' JVM signatures on case-sensitive
 storage with `go test -count=1 ./internal/driver -run '^TestCompose$'`.
+
+## 0002 · Serialization of collections and literal names
+
+The serializer for a declared `Collection<T>` needs that type at generated
+call sites even though it decodes to a list. Escape dollar signs in serial
+names when generating Kotlin. Check set input, missing and null fields,
+generic elements and JSON round trips with
+`go test -count=1 ./internal/driver -run '^TestSerialization$'`.

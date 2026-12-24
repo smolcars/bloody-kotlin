@@ -151,8 +151,11 @@ shared checks.
   dumps and invalidation. The first run matched 77 analysis, 93 analysis
   API and 12 operation cases, including six existing skips. Recheck
   retention and all 22 mixed compiler clients in the final verifier.
-- [ ] `lower`, `inline` and `codegen` — captures, inlining, default arguments,
-  coroutines, plugin output, exception tables and JVM verification.
+- [x] `lower`, `inline` and `codegen` — captures, inlining, default arguments,
+  coroutines, plugin output, exception tables and JVM verification. Matched
+  1,892 lowering (31 existing skips), six inline and three codegen cases.
+  Per-method workspaces release after deferred callbacks. Output class
+  bytes remain owned by the writer.
 - [ ] `bench`, remaining `cmd` tools and test infrastructure — preserve every
   discovered test, subtest, skip reason, report and test-only flag.
 - [ ] `entry.blood` and `main.blood` — check startup, arguments and exit

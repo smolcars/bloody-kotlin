@@ -193,6 +193,12 @@ shared checks.
   the difference between a missing interface, a typed null, a concrete
   identifier, a different node kind and a non-syntax value. Mixed
   interface switches retain their foreign cases until 4d.
+- [x] Read slice records through typed elements. Resolve a writable
+  field before calling code that can change its backing array. The
+  nested write test checks alignment, aliasing and adjacent fields.
+  Union keys now use a local four-element record. Long lists still
+  intern the remaining types in slot four. The CLI passed the direct
+  probes and all 47 native tests passed without a verdict cache.
 
 ## 4d · Retire the compatibility layer
 

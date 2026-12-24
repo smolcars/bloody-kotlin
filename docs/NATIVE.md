@@ -224,6 +224,13 @@ shared checks.
   checking passed. The four output-worker tests, 22 interop tests,
   four shard checks and six focused packages matched the baseline
   (1,057 passes and five expected skips in the six packages).
+- [x] Replace the comparison helpers and six weak pointer types. A weak
+  key uses its registration token for equality and hashing. A resolved
+  value still needs a root while it is live across collection. The
+  54 native tests and workspace check passed. The release verifier
+  matched 22 interop cases, four shard checks and 170 analysis results
+  including five expected skips. These cover retained, released and
+  replacement objects. Keep the collector while these users need it.
 
 - [ ] Replace the remaining library calls under `compiler/go` by family,
   including files, archives, JSON, errors, concurrency and test services.

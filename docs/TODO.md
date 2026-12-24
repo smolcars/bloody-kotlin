@@ -326,6 +326,13 @@ open item. All paths below the work folder are relative to
   including all 6,141 unchanged results from 0040. See
   `logs/go-check-0074.jsonl`. All eight reports in `results/kc-0074`
   match `results/kc-0039` byte for byte.
+- [x] Rebuild Blood from 0074. `logs/full05-compare` matched Go on all
+  23 packages, with 5,722 passes and 489 existing skips. Verified the
+  three input digests before removing the temporary workspace. All 18
+  runtime tests and check passed. Lint reported 693 unused generated
+  locals and four test sleeps. See `logs/full05-*` and `logs/release05`.
+  The standalone compiler had two identical source generations and passed
+  the [JVM example](../README.md#compile-a-kotlin-program).
 - [ ] Recheck compiler parity and the plugin probes on the final tree.
 
 - [ ] Verify all eight Blood builds, unit tests and emulator launches. Check

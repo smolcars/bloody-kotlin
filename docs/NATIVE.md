@@ -217,6 +217,13 @@ shared checks.
   Removed the reflected sorts, per-type sort implementations and 128
   dispatchers without callers. All 51 native tests, workspace checking
   and 34 CLI comparisons with 4c passed.
+- [x] Replace map and slice iterators. The output worker consumes a
+  queue of name slices. Its producer collects names before sending,
+  including names from the previous build. Character matching advances
+  by one rune after an empty match. All 52 native tests and workspace
+  checking passed. The four output-worker tests, 22 interop tests,
+  four shard checks and six focused packages matched the baseline
+  (1,057 passes and five expected skips in the six packages).
 
 - [ ] Replace the remaining library calls under `compiler/go` by family,
   including files, archives, JSON, errors, concurrency and test services.

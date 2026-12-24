@@ -343,3 +343,19 @@ From the project root with the pinned Tasks checkout, run
 `python3 tools/apps/check_redacted.py go`. The probe verifies the
 unmasked result and compiler identity, then requires a strict failure
 with masking enabled. Repeat with `blood` after translation.
+
+## 0044 · Assertions in when conditions
+
+A subjectless `when` evaluates a condition such as `test(s!!)` even if
+the function returns false. Carry facts from evaluating the condition
+into later branches, including invalidations. A short-circuited call or
+a safe call can skip its arguments. Check all three cases against the
+diagnostics of Kotlin 2.5.0 with
+`go test -count=1 ./internal/check -run '^TestWhenAssertionFlow$'`.
+
+## 0045 · Line breaks before extension names
+
+A protobuf generator wraps long receiver types before the dot of an
+extension function. The parser already found that dot. Allow a newline
+before it when checking the parsed type. Run
+`go test -count=1 ./internal/syntax -run '^TestExtensionDecls$'`.

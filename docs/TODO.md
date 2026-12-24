@@ -235,6 +235,11 @@ open item. All paths below the work folder are relative to
 - [x] Verify a first Blood build of noah on 0040. All 4,504 tests
   passed and the installed APK reached onboarding. Retain the report
   and launch capture in `results/noah-blood-jlobdwje`.
+- [x] Fix the Gallery smart cast and the generated extension declarations
+  in Now in Android. Replayed both failing compilations. On the Go
+  build through 0046, Gallery built with zero tests and Now in Android
+  compiled the protobuf module. Its app test module still failed.
+  See `logs/when-*`, `logs/nl-*` and `logs/{gallery,nia}-go2-0046`.
 - [ ] Recheck compiler parity and the plugin probes on the final tree.
 
 - [ ] Verify all eight Blood builds, unit tests and emulator launches. Check

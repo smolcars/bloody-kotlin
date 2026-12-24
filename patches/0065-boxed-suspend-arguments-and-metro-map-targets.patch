@@ -1,0 +1,150 @@
+diff --git a/internal/check/annotations.go b/internal/check/annotations.go
+index 9ecdb3f56a5d558db00e12c52051e85539fdbb0d..dd6e34242a33832340b3269fd84bf8b61c6a445d 100644
+--- a/internal/check/annotations.go
++++ b/internal/check/annotations.go
+@@ -1445,7 +1445,17 @@ func (c *Checker) declAnnotations(d syntax.Decl, owner *types.ClassSym) {
+ 		c.noParamTarget(d.Annotations)
+ 		c.noFileTarget(d.Annotations)
+ 		c.publishedApi(&d.Modifiers)
+-		fun(d, funSite(owner))
++		site := funSite(owner)
++
++		if owner != nil {
++			// Metro copies a class's map key to a synthetic binding
++			// after source target checks. The original key may only
++			// target classes. Retain it on the generated JVM method.
++			if cd, ok := owner.Decl.(*syntax.ClassDecl); ok && cd.Generated && cd.Find("", "dev.zacsweers.metro.internal.MetroContribution") != nil && d.Find("", "dev.zacsweers.metro.IntoMap") != nil {
++				site.targets |= types.TargetClass
++			}
++		}
++		fun(d, site)
+ 		c.anyOverrideAnnotations(d, owner)
+ 		c.equalityBounds(d, owner)
+ 		c.typeParamAnnotations(d.TypeParams, owner)
+diff --git a/internal/codegen/expr.go b/internal/codegen/expr.go
+index c137d9cef020d19441c8b30905440c94266e7fbf..93d85e6f410bd414f01ba0b2e2e1c4e4f46087b2 100644
+--- a/internal/codegen/expr.go
++++ b/internal/codegen/expr.go
+@@ -1683,6 +1683,15 @@ func superCall(x *syntax.Call) bool {
+ // argAs pushes argument a of a parameter of type t: a Unit one is a
+ // kotlin.Unit on the JVM.
+ func (g *gen) argAs(a syntax.Expr, t types.Type) {
++	// Just like an erased generic result, a primitive suspend result
++	// already has the right representation for an Object parameter.
++	if call, ok := a.(*syntax.Call); ok && call.Sym != nil && call.Sym.Suspend && call.T.IsPrimitive() && types.JVMRet(call.Sym) == call.T && desc(t) == objectDesc {
++		if m, ok := call.Fun.(*syntax.Member); !ok || !m.Safe {
++			saved, was := g.boxedSuspend, g.leftObject
++			g.boxedSuspend, g.leftObject = call, false
++			defer func() { g.boxedSuspend, g.leftObject = saved, was }()
++		}
++	}
+ 	g.exprAs(a, t)
+ 	if t.K == types.Unit && !t.N {
+ 		g.coerce(types.UnitType, types.AnyType)
+diff --git a/internal/driver/metro_target_test.go b/internal/driver/metro_target_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..7f60dffe5478508c76a9e43925817f58105de1f4
+--- /dev/null
++++ b/internal/driver/metro_target_test.go
+@@ -0,0 +1,23 @@
++package driver
++
++import (
++	"strings"
++	"testing"
++)
++
++func TestMetroMapTarget(t *testing.T) {
++	rt, _ := metroJars()
++	if rt == "" || stdlib() == "" {
++		t.Skip("need Kotlin standard library and Metro")
++	}
++	opt := Options{OutDir: t.TempDir(), ClassPath: []string{stdlib(), rt}, Metro: true, JVMTarget: "17", ModuleName: "label"}
++	if err := Compile([]string{"testdata/metroprivate/BadMapTarget.kt"}, opt); err == nil || !strings.Contains(err.Error(), "not applicable to target") {
++		t.Fatalf("expected source target error, got %v", err)
++	}
++	dep := Options{OutDir: t.TempDir(), ClassPath: []string{stdlib(), rt}, JVMTarget: "17", ModuleName: "keys"}
++	if err := Compile([]string{"testdata/metroprivate/MapLib.kt"}, dep); err != nil {
++		t.Fatal(err)
++	}
++	opt.ClassPath = append(opt.ClassPath, dep.OutDir)
++	checkedProgram(t, opt, "testdata/metroprivate/MapTarget.kt", "MapTargetKt")
++}
+diff --git a/internal/driver/overload_shapes_test.go b/internal/driver/overload_shapes_test.go
+index 2ab71b6ece5489f7a2d72484065183d97872dcc1..2671458a0d9fe36f8cae8ef7119caedbe9df7350 100644
+--- a/internal/driver/overload_shapes_test.go
++++ b/internal/driver/overload_shapes_test.go
+@@ -11,7 +11,7 @@ func TestCallShapes(t *testing.T) {
+ 	if err := Compile([]string{"testdata/callers/Setter.kt"}, Options{OutDir: dir, ClassPath: []string{lib}}); err != nil {
+ 		t.Fatal(err)
+ 	}
+-	for _, name := range []string{"CoerceUnit", "BoxedTail", "callers/UseSetter"} {
++	for _, name := range []string{"CoerceUnit", "BoxedTail", "BoxedArgument", "callers/UseSetter"} {
+ 		t.Run(name, func(t *testing.T) {
+ 			path := "testdata/" + name + ".kt"
+ 			if name == "callers/UseSetter" {
+diff --git a/internal/driver/testdata/BoxedArgument.kt b/internal/driver/testdata/BoxedArgument.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..a8d4c7a949702ecd12f30cfbe9af99b9abd302da
+--- /dev/null
++++ b/internal/driver/testdata/BoxedArgument.kt
+@@ -0,0 +1,18 @@
++import kotlin.coroutines.*
++import java.lang.reflect.Proxy
++
++interface Sink { suspend fun save(name: String): Long }
++fun <T> invoke(block: suspend () -> T): Any? {
++    var returned: Any? = "missing"
++    block.startCoroutine(object : Continuation<T> {
++        override val context = EmptyCoroutineContext
++        override fun resumeWith(result: Result<T>) { returned = result.getOrThrow() }
++    })
++    return returned
++}
++fun <T> observe(value: T): Any? = value
++fun main() {
++    val type = Sink::class.java
++    val sink = Proxy.newProxyInstance(type.classLoader, arrayOf(type)) { _, _, _ -> null } as Sink
++    check(invoke { observe(sink.save("x")) } == null)
++}
+diff --git a/internal/driver/testdata/metroprivate/BadMapTarget.kt b/internal/driver/testdata/metroprivate/BadMapTarget.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..830c3d73156fd75238c32eb726c9105865328962
+--- /dev/null
++++ b/internal/driver/testdata/metroprivate/BadMapTarget.kt
+@@ -0,0 +1,5 @@
++import dev.zacsweers.metro.*
++@MapKey
++@Target(AnnotationTarget.CLASS)
++annotation class Label(val value: String)
++class Bad { @Label("bad") fun run() {} }
+diff --git a/internal/driver/testdata/metroprivate/MapLib.kt b/internal/driver/testdata/metroprivate/MapLib.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..c6ae1ce018318465b9a8cf2f25e77e581ad574fa
+--- /dev/null
++++ b/internal/driver/testdata/metroprivate/MapLib.kt
+@@ -0,0 +1,6 @@
++import dev.zacsweers.metro.*
++
++@MapKey
++@Target(AnnotationTarget.CLASS, AnnotationTarget.PROPERTY)
++@Retention(AnnotationRetention.RUNTIME)
++annotation class Label(val value: String)
+diff --git a/internal/driver/testdata/metroprivate/MapTarget.kt b/internal/driver/testdata/metroprivate/MapTarget.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..418e1ea5ac6e0b57c17227ad1f27a68f45c9859f
+--- /dev/null
++++ b/internal/driver/testdata/metroprivate/MapTarget.kt
+@@ -0,0 +1,12 @@
++import dev.zacsweers.metro.*
++interface Service
++abstract class Scope
++@Inject
++@Label("ok")
++@ContributesIntoMap(Scope::class)
++class Impl : Service
++fun main() {
++    val binding = Impl::class.java.declaredClasses.flatMap { it.declaredMethods.toList() }
++        .single { it.getAnnotation(Label::class.java) != null }
++    check(binding.getAnnotation(Label::class.java).value == "ok")
++}

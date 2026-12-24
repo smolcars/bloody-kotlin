@@ -279,6 +279,13 @@ open item. All paths below the work folder are relative to
   detected at 0058. At 0062 all eight reports in `results/kc-0062` matched
   `results/kc-0039` byte for byte. The Go suite had 5,690 passes and 489
   skips in `logs/go-check-0062.jsonl`.
+- [x] Rebuild Tasks under Go at 0065. All 18 Kotlin compilations ran
+  (2,507 inputs). The test comparison found 4,757 passes, three skips and
+  the same two timestamp failures as the reference, with no regressions.
+  See `results/tasks-go-hjcgpo5a`. Removed the app build outputs.
+- [x] Fix the Metro map key and three more Element X compilation failures.
+  At 0066 all eight Kotlin reports matched the Gate 1 Go reference. The
+  Go suite had 5,703 passes and 489 skips in `logs/go-check-0066.jsonl`.
 - [ ] Recheck compiler parity and the plugin probes on the final tree.
 
 - [ ] Verify all eight Blood builds, unit tests and emulator launches. Check

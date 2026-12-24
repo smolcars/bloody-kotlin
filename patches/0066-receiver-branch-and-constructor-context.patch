@@ -1,0 +1,229 @@
+diff --git a/internal/check/call.go b/internal/check/call.go
+index 718f06a0187d638b1c1c3d0ffa18ab537ead932a..61abde2c07b17305c38cad7062a45780b19a18b8 100644
+--- a/internal/check/call.go
++++ b/internal/check/call.go
+@@ -2324,7 +2324,11 @@ func (c *Checker) resolve1(x *syntax.Call, cands []callee, want types.Type, sink
+ 			}
+ 			c.sink = inner
+ 			ts[i] = c.value(a, noWant)
+-			if plain && len(inner.lambdas) == 0 && !inner.freeLits() && inner.selfInferable(ts[i]) {
++			// An overloaded constructor can supply the invariant type
++			// arguments of a generic result, such as Map<Key, String>
++			// for mapOf(Derived() to "x"). Keep that call open.
++			contextual := x.Ctor != nil && ts[i].K == types.Class && ts[i].A != nil && ts[i].HasVars()
++			if plain && !contextual && len(inner.lambdas) == 0 && !inner.freeLits() && inner.selfInferable(ts[i]) {
+ 				// Among plain candidates, a call that can be inferred on
+ 				// its own is: println(maxOf(a, b)) picks println(Int).
+ 				// One of integer literals isn't: or(1, 2) is a Long for
+diff --git a/internal/check/receiver.go b/internal/check/receiver.go
+index 41f495835643fcf37fc952ee239e747ba4f09fcc..3b29f6a148b9c2d3647b819f413f1e023e4c845c 100644
+--- a/internal/check/receiver.go
++++ b/internal/check/receiver.go
+@@ -466,6 +466,19 @@ func (c *Checker) recvCall(x *syntax.Call, id *syntax.Ident) bool {
+ 			}
+ 		}
+ 		if inner == nil && i > 0 && !c.memberFun(t, id.Name, x) && !c.hasFunProp(t, id.Name, x) {
++			// An inapplicable inner extension cannot hide a member of
++			// the next receiver. In particular, run(this) can call an
++			// outer run(Scope) even with the generic scope function.
++			outer := c.scope.narrowed(c.recvs[i-1].sym)
++			if !hasLambda(x.Args) && c.memberFun(outer, id.Name, x) {
++				if ts == nil {
++					ts = c.argTypes(x)
++				}
++				if c.membersTake(outer, id.Name, x, ts) && !c.inferTakes(c.extCalleesFor(id.Name, t, x), x, ts) {
++					inner = m
++					continue
++				}
++			}
+ 			if ts == nil {
+ 				ts = c.argTypes(x)
+ 			}
+diff --git a/internal/check/when.go b/internal/check/when.go
+index ecdc5d7fbac11b7fca74b4221efe9673e0645395..4948492671b56c405aa92a8fbe4b2ba9a1bb76e5 100644
+--- a/internal/check/when.go
++++ b/internal/check/when.go
+@@ -63,7 +63,16 @@ func (c *Checker) whenExpr(x *syntax.When, want types.Type, valueUsed bool) type
+ 	// types: merged in the enclosing scope, after the pop below.
+ 	vars := c.watchedVars(x)
+ 	var exits []*branchExit
+-	defer func() { c.merge(vars, exits) }()
++	var excluded narrow
++	defer func() {
++		c.merge(vars, exits)
++		if excluded.not != nil {
++			if before := c.scope.excluded(nil, excluded.sym); before != nil {
++				excluded.not.merge(before)
++			}
++			c.scope.narrows = append(c.scope.narrows, excluded)
++		}
++	}()
+ 	var st types.Type
+ 	// subj is the stable value that conditions on the subject smart cast:
+ 	// the subject's variable, a variable or a stable property.
+@@ -470,6 +479,17 @@ func (c *Checker) whenExpr(x *syntax.When, want types.Type, valueUsed bool) type
+ 		// Nothing until then, but doesn't jump.
+ 		jumped := bt.K == types.Nothing && len(pending) == npending
+ 		anyJump = anyJump || jumped
++		// An unguarded type branch that leaves the function excludes
++		// that subtype afterwards, provided earlier conditions could
++		// not have consumed the same value on a continuing path.
++		if jumped && single && !br.Else && br.Guard == nil && hasSubj && !unstableSubj &&
++			st.K == types.Class && st.C.Sealed && subj.sym != nil && subj.recv == nil && !isVar(subj.sym) &&
++			br.Conds[0].Is && c.disjointWhenArm(x, br) {
++			if excluded.not == nil {
++				excluded = narrow{sym: subj.sym, t: st, onlyNot: true, not: &coverage{}}
++			}
++			excluded.not.classes = append(excluded.not.classes, br.Conds[0].Target.C)
++		}
+ 		if !jumped {
+ 			allJump = false
+ 		}
+@@ -863,3 +883,23 @@ func (c *Checker) leftReturnValue(x *syntax.Jump) {
+ 		c.errorf(x.P, "RETURN_TYPE_MISMATCH", "this function must return a value of type %s", c.retType)
+ 	}
+ }
++
++// disjointWhenArm checks positive tests of unrelated concrete classes.
++// An arbitrary expression or an interface can overlap the target.
++func (c *Checker) disjointWhenArm(x *syntax.When, branch *syntax.WhenBranch) bool {
++	t := branch.Conds[0].Target
++	if t.K != types.Class || t.C.Interface || t.N {
++		return false
++	}
++	for _, prev := range x.Branches {
++		if prev == branch {
++			return true
++		}
++		for _, cond := range prev.Conds {
++			if !cond.Is || cond.Target.K != types.Class || cond.Target.C.Interface || !c.disjointClasses(t, cond.Target) {
++				return false
++			}
++		}
++	}
++	return false
++}
+diff --git a/internal/check/when_exit_test.go b/internal/check/when_exit_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..81184bfbee439b483b6699e0c9a82addfa662c8e
+--- /dev/null
++++ b/internal/check/when_exit_test.go
+@@ -0,0 +1,24 @@
++package check
++
++import (
++	"strings"
++	"testing"
++)
++
++func TestWhenExitOverlap(t *testing.T) {
++	const src = `sealed interface Root
++open class First: Root
++class Child : First()
++class Second: Root
++fun unsafe(x: Root): Int {
++    when(x) {
++        is Child -> Unit
++        is First -> return 1
++        is Second -> Unit
++    }
++    return when(x) { is Second -> 2 }
++}`
++	if got := strings.Join(checkErrorNames(t, src), " "); got != "11:NO_ELSE_IN_WHEN" {
++		t.Fatal(got)
++	}
++}
+diff --git a/internal/driver/testdata/AfterWhen.kt b/internal/driver/testdata/AfterWhen.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..813e829c18030ae1c001071e3e0d33d203c96d28
+--- /dev/null
++++ b/internal/driver/testdata/AfterWhen.kt
+@@ -0,0 +1,21 @@
++sealed interface Entry
++class Open : Entry
++class Closed : Entry
++class Ignore : Entry
++private fun Entry.total(): Int {
++    val a = when (this) {
++        is Open -> 1
++        is Closed -> 2
++        is Ignore -> return 0
++    }
++    val b = when(this) {
++        is Open -> 10
++        is Closed -> 20
++    }
++    return a + b
++}
++fun main() {
++    check(Open().total() == 11)
++    check(Closed().total() == 22)
++    check(Ignore().total() == 0)
++}
+diff --git a/internal/driver/testdata/ScopeRun.kt b/internal/driver/testdata/ScopeRun.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..e2ca3d799934085ad7374b669f871bf4a3426d53
+--- /dev/null
++++ b/internal/driver/testdata/ScopeRun.kt
+@@ -0,0 +1,5 @@
++class Scope
++class Machine { fun run(s: Scope) = "ok" }
++fun launch(body: Scope.() -> String) = Scope().body()
++fun Machine.start() = launch { run(this) }
++fun main() { check(Machine().start() == "ok") }
+diff --git a/internal/driver/testdata/callers/Registry.kt b/internal/driver/testdata/callers/Registry.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..6477b79d4e7beff204f7a63c7045d39e33211f64
+--- /dev/null
++++ b/internal/driver/testdata/callers/Registry.kt
+@@ -0,0 +1,10 @@
++package registry
++open class Key
++class Small: Key()
++interface Index<K, out V> { fun read(): V }
++class Mapping<K, out V>(val value: V): Index<K, V> { override fun read() = value }
++fun <K,V> map(vararg entries: Pair<K,V>): Mapping<K,V> = Mapping(entries.first().second)
++class State<T>(val value: T)
++class Registry(val names: State<Index<Int,String>>, val labels: State<Index<Key,String>>) {
++    constructor(names: Index<Int,String>, labels: Index<Key,String>) : this(State(names), State(labels))
++}
+diff --git a/internal/driver/testdata/callers/UseRegistry.kt b/internal/driver/testdata/callers/UseRegistry.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..77ad35ea1d5fa1ba53be2bb662bb920d063dd187
+--- /dev/null
++++ b/internal/driver/testdata/callers/UseRegistry.kt
+@@ -0,0 +1,5 @@
++import registry.*
++fun main() {
++    val n = Registry(names = map(1 to "test"), labels = map(Small() to "label"))
++    check(n.labels.value.read()=="label")
++}
+diff --git a/internal/driver/when_flow_test.go b/internal/driver/when_flow_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..1aa23f5fe32622f46ef2c7b3fd18af3a004ea16a
+--- /dev/null
++++ b/internal/driver/when_flow_test.go
+@@ -0,0 +1,23 @@
++package driver
++
++import "testing"
++
++func TestBranchAndReceiver(t *testing.T) {
++	lib := stdlib()
++	if lib == "" {
++		t.Skip("need Kotlin standard library")
++	}
++	dir := t.TempDir()
++	if err := Compile([]string{"testdata/callers/Registry.kt"}, Options{OutDir: dir, ClassPath: []string{lib}}); err != nil {
++		t.Fatal(err)
++	}
++	for _, name := range []string{"AfterWhen", "ScopeRun", "UseRegistry"} {
++		t.Run(name, func(t *testing.T) {
++			path := "testdata/" + name + ".kt"
++			if name == "UseRegistry" {
++				path = "testdata/callers/UseRegistry.kt"
++			}
++			checkedProgram(t, Options{ClassPath: []string{lib, dir}}, path, name+"Kt")
++		})
++	}
++}

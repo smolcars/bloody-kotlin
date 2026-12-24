@@ -470,3 +470,31 @@ suspend type for nullability after parsing its parentheses.
 
 Run `go test -count=1 ./internal/syntax ./internal/driver -run '^Test(LaterErrors|StatementCalls|GenericConstructors)$'`.
 Recheck both Kotlin suites, including the diagnostic locations and names.
+
+## 0063–0065 · Tasks and Metro
+
+- Recognize non-null Java string constants. Runtime-initialized platform
+  fields still require a null check. Resolve a factory argument that ends
+  in a scope call once. Let a discarded safe-call result have its own type.
+- Preserve the boxed return of a suspend call passed directly to an erased
+  parameter or returned from a suspend lambda. A Java proxy can return null
+  here. Premature unboxing crashed the setup of 392 Tasks tests.
+- Compare captured `out` projections using the platform upper bound of a
+  Java type parameter. Preserve the errors for invariant arguments, unrelated
+  classes and a Kotlin type parameter with a nullable upper bound.
+- Retain a library map key on Metro's generated binding method. Check by
+  reflection. Reject use on handwritten functions when the target forbids
+  it. The fixture compiles the key in a separate module without the plugin,
+  as in Element X.
+
+With Metro configured, run
+`go test -count=1 ./internal/driver -run '^Test(StaticStringConstant|CallShapes|ProjectedJavaType|MetroMapTarget)$'`.
+
+## 0066 · Element X branches and calls
+
+After an unguarded type branch returns, exclude that class from a later
+exhaustiveness check on the same stable subject. Require disjoint prior
+type tests. Select an applicable outer member past an inapplicable extension
+and let a constructor overload constrain the type arguments of a nested call.
+Check all three and the overlapping-branch rejection with
+`go test -count=1 ./internal/check ./internal/driver -run '^Test(BranchAndReceiver|WhenExitOverlap)$'`.

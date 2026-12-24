@@ -42,7 +42,8 @@ git grep -nE 'rt\.(gc_|defer_|frame\(|handle\()' -- compiler/cmd/kc
 - [x] Add the Linux push check. The pinned Linux download passed the
   checksum check. All 24 Blood tests, workspace type checking and all
   44 Python tests passed on macOS. Measure the Linux job on the push.
-- [ ] Run the shared checks below, review and record the first delivery.
+- [x] Run the shared checks below, review and record the first delivery.
+  See the [verification](#4a-verification) and [review](#4a-review).
 
 ## 4b · Values and collection ownership
 
@@ -105,6 +106,8 @@ shared checks.
   Check failure paths, cleanup and thread shutdown for each.
 - [ ] Retire `anon`, `typeid`, `lit` and `gen` tables only after proving
   there are no remaining users of their tags, offsets or indirect calls.
+- [ ] With scheduler changes, check the Linux pthread stack guard and
+  a concurrent write during the last worker's final flush (A-5 and A-6).
 - [ ] Remove unused runtime handles, collector, panic bridges, scheduler
   and compatibility allocators. Keep required host operations explicit.
   Confirm fresh CLI and test builds have no compatibility dependencies.
@@ -243,6 +246,74 @@ The scheduler has no deadline for a genuinely stuck worker. Timeouts
 belong to the client. Keep monitoring thread and memory use on new error
 paths. Remove obsolete trace literals with the shared offset tables in
 4d so that this change leaves unrelated offsets intact.
+
+## 4a verification
+
+Checked the release from `60bea43` with Blood 0.0.22 and Kotlin 2.5.0.
+The compiler and verifier built without Go. Native tests (24), workspace
+checking and Python tests (44) passed on macOS and Linux x86-64. Lint on
+macOS still reports 762 unused locals and four sleeps in tests. Windows
+was not exercised.
+
+The Linux test commands took 63 seconds on two CPUs before CI. Use a
+short, private temporary directory. Blood adds its own directory and a
+process-specific name to the socket path. The first run exceeded the
+Unix socket path limit. A long path reproduced the failure and a short
+path passed with caching disabled. The workflow uses the runner's
+temporary directory.
+
+The standalone Linux release also reported Kotlin 2.5.0. On Linux
+the server held at five threads over 24 malformed requests, then emitted
+the corrected class. This smoke test ran without a JDK. The JVM,
+compiler suites and Android checks ran on macOS.
+
+The macOS verifier matched all 6,219 package outcomes (5,730 passes and
+489 skips), 22 interoperability cases and the four sharding cases. Every
+one of the eight Kotlin reports matched byte for byte. The box inventory
+included 7,329 passes and 411 skips. The diagnostics inventory included
+11,608 cases, with the same 708 skips and
+[known differences](BASELINES.md#jetbrains-test-data).
+
+### Android
+
+All nine pinned debug variants built with the same Blood executable.
+The Gradle checks rejected fallback and stale classes. The audit matched
+486 fresh Kotlin tasks, 12,054 source inputs, 207 unit-test tasks and
+17 APKs including splits. Each app's results matched the
+[Phase 3 table](INDEPENDENCE.md#android-results). Eight apps produced
+byte-identical APKs. Mihon's build embeds the time.
+
+There were 15,144 passes, 19 skips and five existing failures. The two
+Tasks timestamp assertions matched the Kotlin 2.5.0 reference. All three
+Now in Android screenshots matched the saved failure images byte for
+byte. Gallery has zero unit tests. Neither held-out trial was repeated.
+
+One APK per app opened to the expected first screen on Android 16 with
+no startup crashes in the logs. Wikipedia used its explicit activity.
+Mihon needed a second launch after the device helper failed to close it.
+Only Blixt's regtest APK needed a clean reinstall. It reached the peer
+prompt. No wallet was created. These checks cover startup only.
+
+## 4a review
+
+Claude Opus 5.6 and Gemini 4 Neon reviewed the source on high. Both
+requested changes in the first round and approved `60bea43` in the
+second. A denotes Claude and G denotes Gemini.
+
+| Findings | Outcome |
+| --- | --- |
+| A-1, G-3 (P2) | Wait for a safe collection point and finish output before reporting a worker idle. Both regression tests failed before the fixes. |
+| G-1 (P1), A-2 (P2), A-3 (P3) | Release traced recovery helpers and prevent waiting on recycled catch storage. Check both retained frames and repeated syntax errors. |
+| G-2 (P1), G-5 (P3) | Set the runner's temporary directory and isolate the benchmark's subprocesses. |
+| G-4 (P2), G-6 (P3) | Exercise both JARs and directories and document which bytes the collector skips. |
+| A-4 (P3) | Retire obsolete trace strings with the shared tables in 4d. |
+| A-5, A-6 (P3) | Revisit the Linux stack guard and output arriving during the last worker's flush with the scheduler work. |
+
+The last two runtime follow-ups concern extreme stack exhaustion on a
+pthread-managed stack and a possible delay in flushing concurrent output.
+The server waits for idle workers before writing its reply. The compiler
+also flushes on process exit. The current tests do not simulate stack
+exhaustion or output arriving in that final scheduling window.
 
 ## CI budget
 

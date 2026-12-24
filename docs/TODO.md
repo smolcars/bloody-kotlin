@@ -589,7 +589,13 @@ Kotlin stays at 2.5.0 and Blood at 0.0.22. No speed work here.
 
 Use the [migration checklist](NATIVE.md) for individual tasks and evidence.
 
-- [ ] 4a · Measure and bound server memory, start native leaf code and fast Blood CI.
-- [ ] 4b · Replace compatibility values, strings and collections.
+- [x] 4a · Bound server memory on repeated requests, migrate integer
+  conversions and the classpath filter, and add Linux CI. Warm growth fell
+  from 879.2 to 1.8 MiB. Median server time rose from 122 to 358 ms.
+  [All comparisons and nine launches matched](NATIVE.md#4a-verification).
+  Removed temporary builds, APKs, dependencies and Linux staging. The work
+  folder measured 53 GiB after cleanup, including cached tools and evidence.
+- [ ] 4b · Replace compatibility values, strings and collections. Resume
+  with the [test adapter and JVM strings](NATIVE.md#4b--values-and-collection-ownership).
 - [ ] 4c · Migrate each compiler subsystem and its tests.
 - [ ] 4d · Retire unused compatibility code and verify the full migration.

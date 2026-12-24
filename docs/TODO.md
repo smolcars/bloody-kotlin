@@ -221,7 +221,10 @@ open item. All paths below the work folder are relative to
   new comparison verified both builds before and after the run and
   matched all eight reports. See `logs/release03`, `logs/kotlin03`
   and the two compiler records in `results/kotlin-wn2wxiqv`.
-- [ ] Review the phase, report and clean up.
+- [x] Both reviewers approved the compiler comparison. Removed the
+  generated test projects. The work folder measured 59 GiB. All
+  checks ran locally with zero CI runner minutes. Next, verify the
+  eight Blood builds and open their APKs.
 
 ## 2c · Gate 2
 

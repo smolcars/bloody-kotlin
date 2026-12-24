@@ -60,6 +60,13 @@ open item. All paths below the work folder are relative to
   modules. Corrected a duplicate overload found by KT-82683 before
   publishing. Rechecked all 7,329 box passes and diagnostic reports
   against the baseline. Go passed 5,611 checks with 489 existing skips.
+- [x] First full noah pass with the Go candidate through 0014. Both
+  Kotlin tasks ran without fallback, with 661 distinct source inputs.
+  The debug APK assembled and all 4,504 tests passed. Run it again on
+  the Gate 1 compiler. After adding the split-surrogate case and 0015,
+  Go passed 5,621 checks with 489 existing skips. All box and diagnostics
+  reports matched the baseline. The LibreTube replay now gets past
+  Parcelize, with nine errors left at 0015.
 - [ ] Reproduce and patch each blocking compiler bug in Go. List upstream candidates.
 - [ ] Pass kc checks, builds and unit tests for noah, Mihon, Wikipedia and LibreTube.
 - [ ] Review Gate 1, report and clean up before porting.

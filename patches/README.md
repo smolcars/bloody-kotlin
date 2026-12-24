@@ -89,3 +89,31 @@ collection without reassigning the variable.
 
 Run these checks with
 `go test -count=1 ./internal/driver -run '^(TestFriendPackage|TestLambdaAssignments|TestGenericUnitArgument|TestSmartCastPlusAssign|TestInlineEnumCallbacks)$'`.
+
+## 0013 · JVM results and strings
+
+Give Result setters the name their callers use. A safe call to a local
+extension must skip argument evaluation on null. Leave unused generic
+suspend results boxed, except where a safe call needs a typed join.
+Check both direct and safe calls with JVM verification enabled.
+
+Keep UTF-16 units from escaped literals through concatenation,
+constant evaluation and class-file emission. An isolated surrogate can
+meet its other half at runtime. The existing class-file reader still
+replaces isolated surrogates from dependencies. Check the source cases
+with `go test -count=1 ./internal/jvmstring ./internal/driver -run '^(TestUnits|TestJvmResults)$'`.
+
+## 0014 · Enum entry names
+
+Use the serial names declared by entries of an enum without its own
+generated serializer. Resolve their annotations in the declaring file.
+Check both serialization directions and unnamed entries with
+`go test -count=1 ./internal/driver -run '^TestSerialization$'`.
+
+## 0015 · Parcel properties
+
+Recognize the legacy Parcelize package, including sealed hierarchies.
+Omit ignored properties, restore defaults in their original positions
+and preserve the integer marker for empty payloads. Reject ignored
+arguments without defaults. Check the wire format and the following
+parcel with `go test -count=1 ./internal/driver -run '^TestParcelize$'`.

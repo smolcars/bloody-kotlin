@@ -231,6 +231,10 @@ shared checks.
   matched 22 interop cases, four shard checks and 170 analysis results
   including five expected skips. These cover retained, released and
   replacement objects. Keep the collector while these users need it.
+- [x] Move byte searches, prefix and suffix checks, joining, splitting
+  and replacement to the string type. Preserve byte offsets and advance
+  one rune for empty patterns, including malformed input. All 55 native
+  tests, workspace checking and the 34 CLI comparisons with 4c passed.
 
 - [ ] Replace the remaining library calls under `compiler/go` by family,
   including files, archives, JSON, errors, concurrency and test services.

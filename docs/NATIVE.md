@@ -187,6 +187,12 @@ shared checks.
   extending the layout probes to cover these paths. Interior handles
   still go through the collector when the field is unaligned. The raw
   interior pointer in the retention test exercises that contract.
+- [x] Dispatch syntax by node kind. All 688 switches containing only
+  supported syntax pointer tags or nil now use `syntax.Node`. A view
+  borrows its payload, which can be a typed null. The new test covers
+  the difference between a missing interface, a typed null, a concrete
+  identifier, a different node kind and a non-syntax value. Mixed
+  interface switches retain their foreign cases until 4d.
 
 ## 4d · Retire the compatibility layer
 

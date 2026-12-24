@@ -175,6 +175,13 @@ shared checks.
   through the original numbered dispatcher. The second checker comparison
   passed all 855 cases and matched all eight Kotlin reports. All 18 CLI
   comparisons with 4b agreed on status, output, diagnostics and class bytes.
+- [x] Project traced records by field. The first 4,332 distinct projections
+  agreed with their old byte positions. Layout probes checked all 1,497
+  distinct callback size and slot combinations. Explicit padding preserves
+  the capture positions the runtime needs during recovery. Reading and
+  writing a field never copies adjacent mutable fields. Keep declaration
+  order, padding and the collector bitmap together when editing a record.
+  The release verifier and Kotlin comparisons above include these changes.
 
 ## 4d · Retire the compatibility layer
 

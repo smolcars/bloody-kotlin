@@ -403,11 +403,11 @@ open item. All paths below the work folder are relative to
   to the app, `results/blixt-reference-lvi_3_kx` matched all 789 inputs
   and eight test outcomes. Verified the XML, JS bundle, native library
   and one definition of the coroutine helper. All 27 runner tests passed.
-- [ ] Adapt kc to the older Gradle plugin and separately generated
-  KSP inputs. Fix the three reduced callback cases in the Go source
-  and check both translations.
-- [ ] Verify the helper and first screen on Go and Blood.
-- [ ] Repeat the app comparisons and startup checks on the final compiler.
-- [ ] Try each held-out app once with the final compiler. Report separately.
-- [ ] Review Gate 2 and clean up. Report evidence, exceptions and the proposed
-  transition to maintaining Blood. Stop before optimization.
+- [x] Adapt the hook for older Gradle plugin options and separately
+  generated KSP inputs. See `logs/blixt-go-0076` and
+  `logs/blixt-go-0077`. Verify that both generated implementations are
+  present. Both standalone probes rejected active or missing generation
+  and verified the generated function under the JVM. See
+  `logs/ksp-0079-go` and `logs/ksp-0079-blood`.
+- [ ] Fix and verify three callback cases, then repeat the app builds.
+- [ ] Try both held-out apps once, finish review and report Gate 2.

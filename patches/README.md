@@ -604,3 +604,16 @@ chosen function as a call through a value in generated code.
 Run `go test -count=1 ./internal/driver -run '^TestUnqualifiedCalls$/^Smart$'`.
 The Boolean argument invokes the property. An integer literal, a computed
 integer and a call with no arguments select the top-level functions.
+
+## 0077 · Kotlin Gradle plugin 2.1 and separate KSP generation
+
+Read the JVM default method setting from the free compiler arguments
+when the plugin has no typed getter. The target language stays Kotlin
+2.5.0. KSP 1 can leave its registrar on the compile classpath after a
+separate task runs. Require generated input and reject KSP options on the
+compile task. The Blixt Wallet build compiles both Room implementations.
+
+Run `python3 tools/apps/check_ksp.py go` and repeat with `blood` from the
+repository root. The probe checks the generated input, the compiler
+identity, JVM output and strict rejection with active options or no
+generated input.

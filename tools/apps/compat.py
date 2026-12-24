@@ -52,6 +52,16 @@ def prepare(app, checkout):
             verify_media(checkout)
         if status():
             raise ValueError("App copy has local changes")
+        if app == "ha":
+            # Match the pinned project's public debug setup action.
+            mock = (checkout / ".github/mock-google-services.json").read_bytes()
+            for module in ("app", "wear", "automotive"):
+                target = checkout / module / "google-services.json"
+                if not target.exists():
+                    with target.open("xb") as stream:
+                        stream.write(mock)
+                if target.is_symlink() or target.read_bytes() != mock:
+                    raise ValueError("Expected Home Assistant's checked-in mock configuration")
         return
 
     original = subprocess.check_output(["git", "show", f"HEAD:{path}"], cwd=checkout)

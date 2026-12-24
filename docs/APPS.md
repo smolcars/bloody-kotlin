@@ -103,6 +103,9 @@ them. A broken test runner or unrelated Gradle error always blocks the run.
   annotation processors in Tasks and Now in Android use Kotlin's 2.5.0
   metadata reader. The older reader rejected 2.5.0 class files in Tasks.
   This override is confined to the Hilt processor configuration.
+- Home Assistant uses its own [debug setup](https://github.com/home-assistant/android/blob/f90307c61e8ec6316155ca01911018d12d203817/.github/actions/setup-build-env/action.yml#L18-L24).
+  The runner copies the public mock Google Services configuration to the
+  app, wear and automotive modules. A different local file blocks the run.
 
 ### Tasks on Apple Silicon
 

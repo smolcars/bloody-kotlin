@@ -235,6 +235,14 @@ shared checks.
   and replacement to the string type. Preserve byte offsets and advance
   one rune for empty patterns, including malformed input. All 55 native
   tests, workspace checking and the 34 CLI comparisons with 4c passed.
+- [x] Move Unicode operations and text I/O to `compiler/text`. A writer
+  owns the buffer. Published strings can share its current prefix, so
+  reset drops the buffer. A reader owns its cursor and previous rune.
+  Replacement rules run in order and do not scan replacement text.
+  All 56 native tests, workspace checking, 34 CLI probes, 22 interop
+  cases and four shard checks passed. All 6,219 package outcomes and
+  all eight Kotlin reports matched. Investigate the warm server cost
+  before delivery. The 30-file median rose from 0.324 to 0.435 seconds.
 
 - [ ] Replace the remaining library calls under `compiler/go` by family,
   including files, archives, JSON, errors, concurrency and test services.

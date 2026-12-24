@@ -373,10 +373,25 @@ open item. All paths below the work folder are relative to
 - [x] Check fallback rejection in `logs/no-fallback-0075a` and the tool
   and interop suites in `logs/tools-final-0075a`. Record the warm
   benchmark in `results/bench02/runs.json` and [Gate 2](GATE2.md).
-- [ ] Verify Wikipedia's first screen and startup log on the designated
-  emulator. The APK in `results/wikipedia-blood-et1wk1kh` has the same
-  digest as the installed build. The device helper could not launch it
-  twice. Obtain approval for another route before proceeding.
+- [x] Reproduce the review finding on smart-cast properties. Kotlin
+  2.5.0 ran the extended Smart fixture. The old compiler rejected three
+  calls and the first fix left a stale invocation in code generation.
+  Patch 0076 passed all ten focused cases. See `logs/r1-c2-before`,
+  `logs/r1-c2-trace` and `logs/r1-c2-after2`. Go's 6,213 test outcomes
+  matched 0075 and all eight Kotlin reports matched Gate 1. See
+  `logs/go-check-0076.jsonl` and `results/kc-0076`. The patched tree is
+  `342246cd45a5e572ea61442689fd92e91e01b943`.
+- [x] Match all 23 Blood packages and all 18 runtime tests, check and
+  lint at 0076. Verified the package and generation digests before
+  removing the test workspace. See `logs/full07-compare`. Two fresh
+  standalone generations matched in `logs/release07`. Both executables
+  passed the review examples under full JVM verification.
+- [x] Launch Wikipedia's installed APK by explicit activity on Android
+  16. The onboarding screen opened and the crash log was empty. See
+  `results/wikipedia-blood-et1wk1kh`. All eight 0075 builds opened.
+- [ ] Repeat the app comparisons and startup checks on the reviewed compiler.
+- [ ] Include Blixt Wallet in Gate 2. Establish its regtest debug baseline,
+  compare all linked modules and JVM tests, and verify the first screen.
 - [ ] Try each held-out app once with the final compiler. Report separately.
 - [ ] Review Gate 2 and clean up. Report evidence, exceptions and the proposed
   transition to maintaining Blood. Stop before optimization.

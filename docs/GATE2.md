@@ -1,13 +1,15 @@
 # Gate 2 verification
 
-**Gate 2 is open.** One Blood executable built all eight debug apps with
-no fallback and no unit-test regressions. Seven apps opened on Android 16.
-The Wikipedia APK installed, but the device helper could not launch it
-on either attempt. The device log did not show the app starting. The
-new build produced the same APK byte for byte. Startup is unverified.
+**Gate 2 is open.** This report records the run through patch 0075.
+The same Blood executable built all eight original debug apps with no
+fallback or unit-test regressions. All eight opened on Android 16.
+The device helper failed to start Wikipedia by package name twice.
+Launching the installed APK by explicit activity opened its onboarding
+screen. The APK matched the rebuilt one byte for byte.
 
-Home Assistant and StreetComplete remain held out until the launch
-check is complete. The [reference results](BASELINES.md#held-out-reference-builds)
+Repeat with the review fix and include Blixt Wallet in the app set.
+Home Assistant and StreetComplete remain held out until then.
+The [reference results](BASELINES.md#held-out-reference-builds)
 use only JetBrains Kotlin. This phase used zero CI runner minutes.
 
 ## App results
@@ -35,7 +37,7 @@ warm requests instead.
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
 | noah | 2 | 661 | 4,504 | 0 | 0 | 65.60 | 5,846 | Wallet welcome |
 | Mihon | 20 | 1,323 | 151 | 0 | 0 | 49.31 | 4,546 | Theme setup |
-| Wikipedia | 4 | 1,100 | 514 | 0 | 0 | 100.04 | 5,474 | Unverified |
+| Wikipedia | 4 | 1,100 | 514 | 0 | 0 | 100.04 | 5,474 | Onboarding |
 | LibreTube | 2 | 504 | 9 | 0 | 0 | 29.80 | 3,762 | Sync setup |
 | Tasks | 18 | 2,507 | 4,757 | 3 | 2 | 287.75 | 7,020 | Account setup |
 | Fossify Gallery | 1 | 121 | 0 | 0 | 0 | 25.24 | 3,840 | Folders and permission prompt |

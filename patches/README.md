@@ -593,3 +593,14 @@ Run `go test -count=1 ./internal/driver -run '^TestCompose$'`. The Kotlin
 driver changes state and recomposes with the same key. The fixture reads
 the cached wrapper, invokes its content and checks a regular closure
 created through nested inline calls. The existing output stays unchanged.
+
+## 0076 · Calls after a smart cast of this
+
+A function-valued property of a narrower type can take an implicit call.
+If its arguments do not fit, try the outer overloads. Probe the receiver
+on a copy of the call so a rejected property invocation cannot mark the
+chosen function as a call through a value in generated code.
+
+Run `go test -count=1 ./internal/driver -run '^TestUnqualifiedCalls$/^Smart$'`.
+The Boolean argument invokes the property. An integer literal, a computed
+integer and a call with no arguments select the top-level functions.

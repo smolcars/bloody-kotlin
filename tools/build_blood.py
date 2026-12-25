@@ -27,8 +27,9 @@ def build(work, target):
         if fingerprint(sources(stage, COMPILER)) != record["sources"]:
             raise ValueError("Sources changed while staging the build")
         binary = stage / target
+        # The default cache is keyed by path, so each temporary stage would leave one behind.
         subprocess.run(["blood", "build", "compiler.main", "--release", "--lto", "thin",
-                        "-o", binary], cwd=stage, check=True)
+                        "--db", ".blood", "-o", binary], cwd=stage, check=True)
         if inputs(target) != record or fingerprint(sources(stage, COMPILER)) != record["sources"]:
             raise ValueError("Inputs changed during the build")
         if target == COMPILER:

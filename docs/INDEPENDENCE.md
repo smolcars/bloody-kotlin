@@ -75,8 +75,10 @@ Use the [pinned versions](PLAN.md#inputs) and a case-sensitive work
 filesystem. Set `JAVA_HOME` to a JDK 21 with sources and `KOTLIN_HOME` to
 the [Kotlin 2.5.0 distribution](BASELINES.md). Put both `bin` directories
 on `PATH`. Keep a private home, temporary files, JVM and tool caches on
-the external volume. Keep the temporary path short, because Blood creates a
-socket there and Linux limits its length. Kotlin fixture classes with names differing only in
+the external volume. Set `BLOOD_CACHE_DIR` there too, because Blood keeps
+each checkout's build cache in the user cache folder by default. Keep the
+temporary path short, because Blood creates a socket there and Linux limits
+its length. Kotlin fixture classes with names differing only in
 case must remain distinct. The test runner sets the kotlinc fixture cache
 beside the temporary directory. It uses the work folder's `home` for tests.
 

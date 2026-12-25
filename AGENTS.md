@@ -1,6 +1,6 @@
 # Working on bloody-kotlin
 
-Maintain the Kotlin/JVM 2.5.0 compiler directly in Blood 0.0.22. The Go
+Maintain the Kotlin/JVM 2.5.0 compiler directly in Blood 0.0.23. The Go
 port is complete. The [independence guide](docs/INDEPENDENCE.md) describes
 the source layout, test prerequisites and verification commands.
 

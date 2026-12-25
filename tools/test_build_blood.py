@@ -28,7 +28,7 @@ class BuildInputs(unittest.TestCase):
         binary.write_text("previous")
         with patch.dict(os.environ), patch.object(build_blood, "ROOT", self.root), patch(
                 "apps.artifacts.ROOT", self.root), patch("apps.artifacts.HOOK", self.root / "hook"), patch(
-                "subprocess.check_output", return_value="blood 0.0.22 (fixture)"), patch(
+                "subprocess.check_output", return_value="blood 0.0.23 (fixture)"), patch(
                 "subprocess.run", side_effect=compile_):
             (self.root / "tools/build_blood.py").touch()
             (self.root / "hook").touch()

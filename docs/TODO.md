@@ -695,7 +695,9 @@ Use the [migration checklist](NATIVE.md) for individual tasks and evidence.
 - [x] 4d · Verify the [final delivery](NATIVE.md#final-4d-delivery).
   Both reviewers approved `a9e927d` in the third round. All compiler
   comparisons and nine app builds, test comparisons and launches
-  matched the baseline.
+  matched the baseline. Removed disposable builds, installation copies
+  and app dependencies. The work folder measured 59 GiB including
+  caches, tools and evidence.
 - [x] Reduce the [4c workspace check regression](NATIVE.md#phase-4c-ci).
   Inline selectors cut the local median from 20.56 to 16.02 seconds.
   The [first 4d CI run](NATIVE.md#first-4d-ci-run) checked the workspace
@@ -709,6 +711,9 @@ Use the [migration checklist](NATIVE.md) for individual tasks and evidence.
 - [x] Measure the cost of the Unicode tables on the [fourth 4d push](NATIVE.md#fourth-4d-ci-run).
   All 91 tests ran. The job met the 56-second budget, and the median
   local workspace check fell from 14.92 to 14.36 seconds.
+- [x] Measure the cost of the [final 4d push](NATIVE.md#final-4d-ci-run).
+  All 93 tests ran. The job took 46 seconds, and the median local
+  workspace check fell from 14.46 to 12.33 seconds.
 
 ## Phase 5 · Kotlin compatibility
 

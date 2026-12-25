@@ -2117,6 +2117,29 @@ previous first screens, with the same elements on screen and empty
 startup crash logs. We reinstalled only our own Blixt regtest package. No
 wallet was created. The held-out apps stayed closed.
 
+### Final 4d CI run
+
+The [push at `69a65df`](https://github.com/smolcars/bloody-kotlin/actions/runs/51775272596)
+passed in 49 seconds. The job took 46 seconds (0.77 runner minutes),
+within the budget and ten seconds below the previous job. The workflow
+and runner were unchanged. All 93 native tests ran in about 12.1 seconds,
+workspace checking took 25.4 seconds and the two Python suites passed all
+44 tests. The native tests took 1.5 seconds longer than in the previous
+run, though they are faster in the local pairs below.
+
+We also measured three alternating pairs of clean local copies on
+macOS, reversing order in the middle pair. Each ran the full suite for
+its revision, including two additional native tests in this delivery.
+
+| Step | Version | Median wall (s) | CPU (s) | Peak RSS (MiB) |
+| --- | --- | ---: | ---: | ---: |
+| Native tests | `22bc90f` | 6.29 | 13.57 | 2,792 |
+| Native tests | `a9e927d` | 4.82 | 10.35 | 1,805 |
+| Workspace check | `22bc90f` | 14.46 | 36.63 | 4,788 |
+| Workspace check | `a9e927d` | 12.33 | 30.38 | 4,625 |
+
+Median combined wall time fell from 20.75 to 17.14 seconds.
+
 ### Phase 4 in total
 
 | | Phase 3 | Phase 4 |

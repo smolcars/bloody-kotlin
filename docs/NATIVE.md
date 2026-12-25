@@ -955,3 +955,12 @@ These were the remaining low-priority findings.
 | A-1 | Removed the ZIP stat and directory listing methods with no remaining callers, including the obsolete cursor and search helpers. Preserve the open-directory layout and the read, close and open interfaces still in use. |
 | A-2, G-4 | Added a direct walk and copy test. A failed cache copy can otherwise be hidden by a successful recompilation. |
 | G-3 | Marked the shared directory entry with an explicit C layout. Its file information remains at offset zero. |
+
+Both reviewers confirmed the earlier fixes in round 3. Gemini reported
+G-5 (P2). The new link test used a slash in its fixture even on Windows,
+where link creation converts the target to host separators. An isolated
+test ran the same fixture through the actual Blood conversion functions
+with both separator settings. Equality failed for the backslash setting.
+The fixture now uses the host spelling before link creation. The same
+exact target comparison passed with both settings. The filesystem checks
+run on macOS and Linux. Windows link creation has not been run.

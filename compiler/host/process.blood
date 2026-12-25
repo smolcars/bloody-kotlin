@@ -1,0 +1,147 @@
+namespace subprocess
+
+/// The PID is used for cancellation. On Windows the object waited on is
+/// a different, owned handle. Never read the atomic flag non-atomically.
+@repr(C)
+@derive(Copy)
+priv struct Child {
+    pid: i64,
+    wait_id: i64,
+    done: u32 = 0,
+}
+
+@repr(transparent)
+@derive(Copy, Eq)
+pub struct Process { h: u32 = 0 }
+
+@repr(transparent)
+@derive(Copy, Eq)
+pub struct Exit { h: u32 = 0 }
+
+pub const finished: rt.Ptr<rt.Iface> = rt.Ptr<rt.Iface> { h: 768638 }
+
+priv fn pid_field() -> rt.Field<Child, i64> { rt.first_field<Child, i64>() }
+priv fn wait_field() -> rt.Field<Child, i64> { rt.after_field<Child, i64, i64>(pid_field()) }
+priv fn Process.done(p: Process) -> go.sync.atomic.Uint32Ptr needs { rt.Go } {
+    let field = rt.after_field<Child, i64, u32>(wait_field())
+    go.sync.atomic.Uint32Ptr { h: field.embedded(p.h) }
+}
+
+pub fn Process.is_nil(p: Process) -> bool { p.h == 0 }
+pub fn Exit.is_nil(e: Exit) -> bool { e.h == 0 }
+
+pub fn spawn(name: rt.Str, args: rt.Slice<rt.Str>, dir: rt.Str, env: rt.Slice<rt.Str>, files: rt.Slice<go.os.FilePtr>) -> (Process, rt.Iface) needs { rt.Go } {
+    rt.gc_enter()
+    defer { rt.gc_leave() }
+    if dir.len() > 0 {
+        let (_, err) = go.os.Stat(dir)
+        if !err.is_nil() {
+            let cause = filetree.PathError { h: gen.expect(err, typeid.T_fs_PathErrorPtr).d.to_u32() }
+            cause.set_Op(lit.s_chdir)
+            return (Process {}, err)
+        }
+    }
+    let variables = if env.is_nil() { environment.snapshot() } else { env }
+    let fds = rt.Slice.make<i64>(0, files.len())
+    for i in 0i64..files.len() { fds = fds.push(files.at(i).Fd().to_i64()) }
+    let program = name
+    let argv = args
+    if rt.paths.host().windows {
+        let (path, err) = windows_path(dir, name)
+        if !err.is_nil() { return (Process {}, filetree.path_error(lit.s_fork_exec, name, err)) }
+        program = path
+        argv = rt.slice_of<rt.Str>([windows_line(args)])
+    }
+    let ids = rt.Ptr.at<[i64; 2]>(rt.typed(16, lit.s_00), [0i64, 0i64])
+    let result = rt.native.process_start(program, argv, variables, dir, fds, ids)
+    if result < 0 { return (Process {}, filetree.path_error(lit.s_fork_exec, name, hostio.status(result))) }
+    let pair = ids.get()
+    let child = Child { pid: pair[0], wait_id: pair[1] }
+    let slot = rt.Ptr.at<Child>(rt.typed(std.mem.size_of<Child>(), lit.s_000), child)
+    (Process { h: slot.h }, rt.Iface {})
+}
+
+priv fn windows_path(dir: rt.Str, name: rt.Str) -> (rt.Str, rt.Iface) needs { rt.Go } {
+    let style = rt.paths.host()
+    if dir.len() == 0 || style.is_absolute(name) || style.volume(name).len() > 0 {
+        return (name, rt.Iface {})
+    }
+    let base = dir
+    if !style.is_absolute(dir) {
+        let (cwd, err) = go.os.Getwd()
+        if !err.is_nil() { return (rt.Str.empty(), err) }
+        base = go.os.joinPath(cwd, dir)
+    }
+    if name.len() > 0 && style.is_separator(name.at(0)) { base = style.volume(base) }
+    (go.os.joinPath(base, name), rt.Iface {})
+}
+
+/// Windows reads one command line. Backslashes before a literal quote
+/// or the closing delimiter have to double so the parser keeps them.
+pub fn windows_line(args: rt.Slice<rt.Str>) -> rt.Str needs { rt.Go } {
+    let line = rt.Slice<u8> {}
+    for i in 0i64..args.len() {
+        if i > 0 { line = line.push(32) }
+        let word = args.at(i)
+        let quote = word.len() == 0 || rt.native.index_byte_str(word, 32) >= 0 || rt.native.index_byte_str(word, 9) >= 0
+        if quote { line = line.push(34) }
+        let slashes = 0i64
+        for j in 0i64..word.len() {
+            let c = word.at(j)
+            if c == 34 {
+                for _ in 0i64..(slashes + 1) { line = line.push(92) }
+            }
+            line = line.push(c)
+            slashes = if c == 92 { slashes + 1 } else { 0 }
+        }
+        if quote {
+            for _ in 0i64..slashes { line = line.push(92) }
+            line = line.push(34)
+        }
+    }
+    rt.Str.from_bytes(line)
+}
+
+pub fn Process.terminate(p: Process) -> rt.Iface needs { rt.Go } {
+    if p.done().Load() != 0 { return finished.get() }
+    let pid = pid_field().read(p.h)
+    if pid == 0 { return failures.message(lit.s_os__process_not_initialized) }
+    let result = rt.native.process_signal(pid, 9)
+    if result == -3 { return finished.get() }
+    hostio.status(result)
+}
+
+pub fn Process.wait(p: Process) -> (Exit, rt.Iface) needs { rt.Go } {
+    rt.gc_enter()
+    defer { rt.gc_leave() }
+    if p.done().Load() != 0 { return (Exit {}, finished.get()) }
+    let status = rt.native.process_wait(wait_field().read(p.h))
+    if status < 0 { return (Exit {}, go.os.NewSyscallError(lit.s_wait, hostio.status(status))) }
+    p.done().Store(1)
+    let pair = [pid_field().read(p.h), status]
+    let record = rt.Ptr.at<[i64; 2]>(rt.typed(16, lit.s_00), pair)
+    (Exit { h: record.h }, rt.Iface {})
+}
+
+priv fn Exit.status(e: Exit) -> i64 needs { rt.Go } {
+    let record = rt.Ptr<[i64; 2]> { h: e.h }
+    record.get()[1]
+}
+
+pub fn Exit.success(e: Exit) -> bool needs { rt.Go } { !e.is_nil() && e.status() == 0 }
+
+pub fn Exit.String(e: Exit) -> rt.Str needs { rt.Go } {
+    rt.gc_enter()
+    defer { rt.gc_leave() }
+    if e.is_nil() { return lit.s__nil_ }
+    let status = e.status()
+    if (status & 127) == 0 {
+        let code = status >> 8
+        if code >= 65536 { return lit.s_exit_status_0x.concat(go.strconv.FormatUint(code.to_u64(), 16)) }
+        return lit.s_exit_status_.concat(go.strconv.Itoa(code))
+    }
+    let signal = hostio.wait_signal(status.to_u32())
+    let text = lit.s_signal__.concat(hostio.signal_text(signal))
+    if (status & 128) != 0 { return text.concat(lit.s___core_dumped_) }
+    text
+}

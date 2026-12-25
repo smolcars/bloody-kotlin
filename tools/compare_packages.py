@@ -159,7 +159,8 @@ def main():
     expected = package_results((BASELINE / "packages.tsv").read_text().splitlines())
     # Additional Blood-only integration checks have no upstream result.
     expected["filetree"] = {
-        "TestEnvironment": "pass", "TestPaths": "pass", "TestWalkAndCopy": "pass",
+        "TestEnvironment": "pass", "TestPaths": "pass",
+        "TestProcess": "pass", "TestWalkAndCopy": "pass",
     }
     interop = package_results((BASELINE / "interop.tsv").read_text().splitlines())["interop"]
     with tempfile.TemporaryDirectory(dir=env["TMPDIR"]) as tmp:

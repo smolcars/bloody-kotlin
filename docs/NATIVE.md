@@ -355,9 +355,14 @@ shared checks.
   tests and the workspace check passed. The release verifier passed 42
   focused cases including empty, invalid, replaced and unset variables
   and mutation of a snapshot. All 46 release CLI comparisons matched.
-- [ ] Move file and process ownership out of `go.os`.
-  Check short I/O, close on recovery, exit status,
-  cancellation and pipe cleanup with the verifier's JVM subprocesses.
+- [x] Move subprocess ownership into [the host package](../compiler/host/process.blood).
+  Use typed process and pipe copy records. Only a first start attempt
+  owns the prepared pipes. Test a real JVM's exit status and output,
+  cancellation before and after start, repeated starts and waits, pipe
+  closure and Windows command line quoting. All 62 native tests, workspace
+  checking and 43 focused verifier cases passed on the Mac.
+- [ ] Move file handles out of `go.os`. Check short I/O, cursor
+  restoration, close on recovery and file identity.
 - [ ] Move ZIP, compression, byte order, binary encodings and checksums.
   Compare reads and writes of real JARs and reject truncated data.
 - [ ] Move JSON encoding, decoding and streaming. Test server protocol

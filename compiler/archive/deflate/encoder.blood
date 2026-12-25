@@ -1,0 +1,132 @@
+namespace archive.deflate
+
+/// Only the two encoders used by the compiler are selectable. Readers
+/// accept stored, fixed and dynamic blocks from any DEFLATE producer.
+@derive(Copy)
+pub enum Profile { Jar, Zlib }
+
+@derive(Copy)
+priv struct Encoder {
+    profile: Profile,
+    bits: HuffmanBitWriterPtr,
+    matches: MatcherPtr,
+    tokens: TokensPtr,
+    window: rt.Slice<u8>,
+    used: i64 = 0,
+    error: rt.Iface = rt.Iface {},
+}
+
+@repr(transparent)
+@derive(Copy, Eq)
+pub struct Writer { h: u32 = 0 }
+
+pub fn Writer.is_nil(w: Writer) -> bool { w.h == 0 }
+
+priv fn Writer.state(w: Writer) -> rt.Ptr<Encoder> { rt.Ptr<Encoder> { h: w.h } }
+
+pub fn writer(sink: rt.Iface, profile: Profile) -> Writer needs { rt.Go } {
+    rt.gc_enter()
+    defer { rt.gc_leave() }
+    let bits = newHuffmanBitWriter(sink)
+    bits.set_logNewTablePenalty(7)
+    let matches = MatcherPtr { h: rt.typed(std.mem.size_of<Matcher>(), lit.s_1000000000000000000000000000000000000000_5) }
+    matches.set_cur(65535)
+    let tokens = TokensPtr { h: rt.typed(std.mem.size_of<Tokens>(), lit.s_0000000000000000000000000000000000000000_9) }
+    Writer { h: rt.Ptr.new<Encoder>(Encoder {
+        profile: profile,
+        bits: bits,
+        matches: matches,
+        tokens: tokens,
+        window: rt.Slice.make<u8>(65535, 65535),
+    }).h }
+}
+
+pub fn Writer.Reset(w: Writer, sink: rt.Iface) needs { rt.Go } {
+    rt.gc_enter()
+    defer { rt.gc_leave() }
+    let state = w.state().get()
+    state.bits.reset(sink)
+    state.matches.history().reset()
+    state.tokens.Reset()
+    state.used = 0
+    state.error = rt.Iface {}
+    w.state().set(state)
+}
+
+priv fn stored(bits: HuffmanBitWriterPtr, data: rt.Slice<u8>) needs { rt.Go } {
+    bits.writeStoredHeader(data.len(), false)
+    if bits.err().is_nil() { bits.writeBytes(data) }
+}
+
+/// A full window is emitted when the next byte arrives. Only Close
+/// emits a partial window, where searching for matches can be skipped.
+priv fn Encoder.emit(state: Encoder, closing: bool) -> Encoder needs { rt.Go } {
+    let state = state
+    if state.used == 0 { return state }
+    let data = state.window.sub(0, state.used)
+    if state.used < 128 {
+        if state.used <= 32 { stored(state.bits, data) }
+        else { state.bits.writeBlockHuff(false, data, true) }
+        state.matches.history().reset()
+    } else {
+        match state.profile {
+            .Jar => { state.matches.encode_jar(state.tokens, data) }
+            .Zlib => { state.matches.encode_zlib(state.tokens, data) }
+        }
+        let count = state.tokens.n().to_i64()
+        if count == 0 {
+            stored(state.bits, data)
+        } else if count > state.used - (state.used >> 4) {
+            state.bits.writeBlockHuff(false, data, closing)
+        } else {
+            state.bits.writeBlockDynamic(state.tokens, false, data, closing)
+        }
+    }
+    state.error = state.bits.err()
+    state.used = 0
+    state.tokens.Reset()
+    state
+}
+
+pub fn Writer.Write(w: Writer, data: rt.Slice<u8>) -> (i64, rt.Iface) needs { rt.Go } {
+    rt.gc_enter()
+    defer { rt.gc_leave() }
+    let state = w.state().get()
+    if !state.error.is_nil() { return (0, state.error) }
+    let rest = data
+    while rest.len() > 0 {
+        if state.used == state.window.len() {
+            state = state.emit(false)
+            if !state.error.is_nil() {
+                w.state().set(state)
+                return (0, state.error)
+            }
+        }
+        let copied = rt.Slice.copy_from<u8>(state.window.from(state.used), rest)
+        state.used += copied
+        rest = rest.from(copied)
+    }
+    w.state().set(state)
+    (data.len(), rt.Iface {})
+}
+
+pub fn Writer.Close(w: Writer) -> rt.Iface needs { rt.Go } {
+    rt.gc_enter()
+    defer { rt.gc_leave() }
+    let state = w.state().get()
+    if rt.iface_eq(state.error, errWriterClosed.get()) { return rt.Iface {} }
+    if !state.error.is_nil() { return state.error }
+    state = state.emit(true)
+    if state.error.is_nil() {
+        state.bits.writeStoredHeader(0, true)
+        if state.bits.err().is_nil() { state.bits.flush() }
+        state.error = state.bits.err()
+    }
+    let problem = state.error
+    if problem.is_nil() {
+        state.error = errWriterClosed.get()
+        state.bits.reset(rt.Iface {})
+    }
+    w.state().set(state)
+    problem
+}

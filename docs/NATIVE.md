@@ -414,8 +414,16 @@ shared checks.
   0 through 9. The 13 inputs include empty, repeated and random data
   up to 230,176 bytes. Python decoded all 26 outputs and the digests
   matched the pre-migration writer.
-- [ ] Move the DEFLATE writer.
-  Compare reads and writes of real JARs and reject truncated data.
+- [x] Give the [DEFLATE writer](../compiler/archive/deflate/encoder.blood)
+  two profiles, JAR level 5 and zlib default level 6. These cover every
+  writer call. Remove unused compression modes, unify match history
+  and replace the frequency table offsets with typed views. The reader
+  accepts all compression levels. All 67 native tests, workspace checking
+  and an isolated release build passed. After both changes, 260 independent
+  streams decoded correctly. All 26 files written in 4,093-byte chunks
+  matched the old bytes and decompressed correctly in Python. The corpus
+  includes 32,768 bytes and the three sizes around 65,535. The harness
+  tests cover malformed input and JARs built by the JDK tools.
 - [ ] Move JSON encoding, decoding and streaming. Test server protocol
   framing, duplicate fields, invalid input and the next valid request.
 - [ ] Replace numeric conversion, formatting, logging, remaining Unicode

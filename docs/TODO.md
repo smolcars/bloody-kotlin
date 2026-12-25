@@ -619,7 +619,7 @@ Use the [migration checklist](NATIVE.md) for individual tasks and evidence.
 - [x] 4d · Migrate host operations, including environment snapshots,
   file handles, subprocesses and pipe lifetimes.
 - [x] 4d · Replace byte order and text encodings for binary data.
-- [ ] 4d · Replace archive handling and checksums.
+- [x] 4d · Replace archive handling and checksums.
   Validate class files, JAR contents and rejection of damaged inputs.
 - [ ] 4d · Retire the remaining [shared storage and runtime adapters](NATIVE.md#remaining-storage-and-runtime-work).
   Keep traced tables until their keys and values can survive collection

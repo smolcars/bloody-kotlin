@@ -454,6 +454,13 @@ shared checks.
   and regular expression helpers. Compare diagnostics and test filters.
 - [ ] Migrate time, cancellation and synchronization. Include worker
   shutdown, cleanup after skips and failures, and concurrent writes.
+  - [x] Release a child start's cancellation poll immediately (G-1).
+    Three consecutive starts with a live context and an invalid child
+    environment left a pending wait in the calling thread. The release
+    verifier failed this check before the fix. The same process test
+    then passed ten times, including cancellation before and after
+    startup and checking pipe cleanup. All 67 native tests, workspace
+    checking and 44 Python tests passed. Lint remained at 344 warnings.
 - [ ] Inventory remaining reflective and internal helpers, remove unused
   ones and verify any surviving calls against both release entry points.
 

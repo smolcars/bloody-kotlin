@@ -751,6 +751,15 @@ shared checks.
   scheduler for compile workers. Five signals, with their default action
   and ignored, and a closed output pipe end the server and the CLI the
   same way as on the fourth delivery.
+- [x] Fix what the review of this delivery found (A-2, G-1 and G-2). Two
+  [readers](../compiler/byteio/reader.blood) had become one word smaller than
+  the shared type table says, so reading one through the table returned
+  the next object's memory. Workers could also crash while
+  [looking up a pointer type](../compiler/inspect/types.blood) that another
+  worker was adding. [TestInspection](../compiler/inspect/inspect_test_.blood)
+  now covers both. The size check failed on every run without the fix, and
+  the lookup crashed 4 of 12 runs. All 12 passed with both fixes. The
+  Windows branch of the current directory test compares the whole path again.
 - [ ] Update the source guide and notices. Repeat the shared checks and
   nine emulator launches, record final cost and memory, then close Phase 4.
 

@@ -277,9 +277,8 @@ shared checks.
   result after replacing every byte. Count matches before allocating
   to keep the original length, capacity and empty result.
   All 35 runtime tests passed on Linux. The Mac ran 58 native tests
-  and workspace checking. Before the final capacity fix, both release
-  builds passed 34 CLI probes, 71 argument comparisons, eight packages,
-  interop and sharding. Repeat them with the next release build.
+  and workspace checking. Both release builds passed the comparisons
+  again after the capacity fix. See the first 4d review below.
 
 - [x] Replace the generic error search with typed lookups for the five
   error types requested by this compiler. Test identity before custom
@@ -287,7 +286,8 @@ shared checks.
   backing reader when borrowing or limiting it. A random read inside a
   section leaves its stream cursor alone. Removed the discard pool and
   unused dispatch helpers. All 58 native tests and workspace checking
-  passed on the Mac and Linux. Verify both changes with buffered I/O.
+  passed on the Mac and Linux. The combined release checks below
+  cover this change with buffered I/O.
 
 - [x] Replace buffered I/O and the four line scanners. Keep incomplete
   runes across refills and return a pending error after the last byte.
@@ -897,3 +897,21 @@ and test to the runtime keeps the test in the same workspace suite.
 Two clean runs took 8.08 and 6.32 seconds, both under 3,100 MiB and
 with all 58 tests executed. The second included the regression checks
 for an allocated empty result and exact replacement capacity.
+
+### Review of the first 13 commits
+
+Claude Opus 5.6 and Gemini 4 Neon reviewed `f212473..f14860f` at high
+effort and approved. Claude reported no findings. Gemini found two P3s.
+
+| ID | Resolution |
+| --- | --- |
+| G-1 | A new cursor test failed with an offset of −3. After growth compacts away a decoded rune, consume the undo operation without moving before the start of the buffer. Keep normal undo when the prefix is present. |
+| G-2 | Removed the duplicated allocation-counter limitation from report logging. It remains on the allocation helper. |
+
+Both Mac release binaries at `f14860f` passed the 34 CLI probes, 71
+argument comparisons and six directory comparisons against 4c. The
+23 packages matched on 5,730 passes and 489 skips. All 22 interop
+checks, four shard checks and eight Kotlin reports matched. The server
+passed diagnostics, input, classpath and thread checks. Other builds
+overlapped the timings, so repeat the measurements on the next build.
+The cursor regression raised the native total to 59, all passing.

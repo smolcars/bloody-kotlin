@@ -515,10 +515,16 @@ shared checks.
 - [ ] Follow the remaining traced values across the flag parser, test
   registry, checker caches, canonical types and saved callbacks. Prove
   lookup identity, collection and recovery before releasing their roots.
-- [ ] Remove the now unused [radix conversions](../rt/binary/radix.blood)
-  and [decoder](../compiler/byteio/alphabet.blood) with the typed errors
-  and dispatch entries that served the old JSON library (G-3). Verify
-  both binaries have no callers, then repeat the server comparisons.
+- [x] Remove the general radix codecs, decoder errors and their dispatch
+  entries (G-3). Two encoders still had callers. The verifier builds
+  lowercase hex cache keys and the compiler uses seven URL-safe Base64
+  characters in Kotlin JVM method names. [Both operations](../rt/binary/keys.blood)
+  matched the previous bytes on 32,768 inputs. Dedicated tests replace
+  the removed encoder and decoder tests. All 71 native and 44 Python tests,
+  checking and both release builds passed. Seven focused packages passed
+  106 cases with two inherited skips. The 46 CLI comparisons, 205 server
+  sessions and 1,251 additional protocol cases matched. Lint still exits
+  1 with 324 inherited warnings.
 - [ ] Retire `anon`, `typeid`, `lit` and `gen` tables only after proving
   there are no remaining users of their tags, offsets or indirect calls.
 - [x] Check the Linux pthread stack guard and concurrent output (A-5

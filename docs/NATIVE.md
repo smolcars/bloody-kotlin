@@ -1749,3 +1749,128 @@ runner log did not reproduce at that scale. Two additional fresh
 Constant evaluation took 1.45 seconds in both. The cause of the
 larger CI swing is unconfirmed. Keep the 56-second job budget and
 check the effect of the Unicode tables on the next push.
+
+## Fourth 4d delivery
+
+### Unicode, patterns, clocks and shared state
+
+From `4dd6e2d` through `22bc90f`, the compiler moved Unicode tables,
+pattern matching, clocks, deadlines and synchronization into Blood
+packages. The [operation checks](#remaining-library-work) cover every
+code point, all fixed patterns, five time zones, timer shutdown and
+publication by competing workers.
+
+| Tracked Blood source, including tests | Third delivery | Fourth delivery | Change |
+| --- | ---: | ---: | ---: |
+| `compiler/go` | 22,764 | 3,964 | −18,800 |
+| Other Blood files | 644,329 | 644,445 | +116 |
+| All Blood files | 667,093 | 648,409 | −18,684 |
+
+### Compiler checks on the fourth 4d delivery
+
+A fresh macOS copy passed 91 native tests in 6.14 seconds and the
+workspace check in 14.03 seconds. All 44 Python tests passed. Lint
+exited 1 with 210 inherited warnings, down from 294. The release CLI
+built in 127.94 seconds and the verifier in 123.21 seconds. Sampled
+peak memory for the process trees was 8,269 and 8,493 MiB respectively.
+
+Both releases agreed with the previous delivery on all 71 flag and
+package probes. The CLI matched on 34 general cases, 12 filesystem
+cases, 205 server sessions and 1,251 extra protocol cases. The verifier
+matched on 14 fatal paths. The seven focused packages yielded 1,104
+passes and five expected skips. The release verifier passed the
+expanded worker test 12 times.
+
+Comparison of all 23 packages took 236.42 seconds with a peak of
+1,816 MiB. All 5,730 passes and 489 skips matched by name, including
+subtests. Ten filetree, 22 interoperability and four sharding checks
+also passed.
+
+All eight Kotlin reports matched the frozen results in 179.42 seconds
+with a peak of 1,714 MiB. Box recorded 7,329 passes and 411 skips.
+Diagnostics rejected 5,719 invalid cases, accepted 5,181 valid cases
+and skipped 708. The [known differences](BASELINES.md#jetbrains-test-data)
+remain.
+
+### Linux checks on the fourth 4d delivery
+
+On x86-64 Linux the corrected build passed all 91 native tests,
+workspace checking, 12 consecutive concurrency checks, the process
+test and classpath retention. We used a release verifier with optimizer
+level zero and link-time optimization off to limit memory on two cores.
+Nine additional package comparisons matched all 1,172 passes. The
+Linux setup used a JRE with wrappers for Java and javac and matching
+JDK 21 source and module fixtures. We corrected a missing coroutines
+JAR and reran the full checker package. The 855 checker cases passed
+with no skips.
+
+Windows checks covered cross-compilation to intermediate code only.
+We did not run the compiler on Windows.
+
+### Server checks on the fourth 4d delivery
+
+Using the [server protocol](#server-checks), we alternated 24 requests
+per compiler and excluded the first three. All JVM executions produced
+the expected checksum.
+
+| 30 files, warm medians | Wall (ms) | CPU (ms) | Peak RSS (MiB) |
+| --- | ---: | ---: | ---: |
+| Third delivery | 301.1 | 637.9 | 744.7 |
+| Fourth delivery | 292.2 | 628.9 | 718.4 |
+
+Peak growth after warmup was 2.8 MiB on the new compiler. The separate
+300-file run, pipe and error checks passed. The thread count stayed
+at six after syntax errors. Timings varied with host load. An earlier
+comparison before the worker fix went the other way (339.5 and
+352.7 ms). We draw no speed conclusion from these runs.
+
+### Review of the fourth 4d delivery
+
+Claude found a premature completion signal on fatal errors. We
+[reproduced it](#remaining-library-work) before changing the dispatcher.
+Claude and Gemini approved `22bc90f` in the second round. The
+[remaining work](TODO.md) tracks the optional benchmark, recovered
+initializer and test helper cases.
+
+### Android checks on the fourth 4d delivery
+
+These are single builds with unit tests. Memory is the sampled peak
+of the process tree. The last column compares the complete APK sets
+with the third delivery.
+
+| App | Kotlin tasks | Pass | Skip | Fail | Seconds | Peak MiB | Identical APKs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| noah | 2 | 4,504 | 0 | 0 | 60.92 | 5,691 | yes |
+| Mihon | 20 | 151 | 0 | 0 | 45.43 | 4,630 | no |
+| Wikipedia | 4 | 514 | 0 | 0 | 96.65 | 5,225 | yes |
+| LibreTube | 2 | 9 | 0 | 0 | 26.87 | 3,485 | yes |
+| Fossify Gallery | 1 | 0 | 0 | 0 | 22.80 | 3,826 | yes |
+| Blixt Wallet | 19 | 8 | 0 | 0 | 157.76 | 6,673 | no |
+| Now in Android | 49 | 170 | 0 | 3 | 94.62 | 5,481 | yes |
+| Tasks | 18 | 4,757 | 3 | 2 | 161.54 | 5,737 | yes |
+| Element X | 371 | 5,031 | 16 | 0 | 486.80 | 8,775 | yes |
+
+The builds produced 17 APKs from 486 fresh Kotlin tasks covering 12,054
+source inputs. The audit verified each compilation against the new
+binary, including generated sources and unit tests. All 207 suites
+matched the reference by test and assertion. The totals were 15,144
+passes, 19 skips and five baseline failures. The three Now in Android
+failure images matched byte for byte. Tasks had the other two failures.
+Gallery has no unit tests.
+
+Seven APK sets were identical to the third delivery. Mihon's debug
+build includes a timestamp, which we checked in the generated source.
+For Blixt, all 1,714 class files and 19 module files matched. Only the
+resource table differed among 1,297 APK entries. All 28 DEX files
+matched. A same-day comparison with the previous compiler passed
+the same eight tests. We verified both APK digests and compared the
+decoded tables. Only the React Native debug server address differed
+across 33,955 lines.
+
+We installed one APK per app on Android 16. All nine opened to their
+previous first screens with empty startup crash logs. Wikipedia used
+its main activity. T3 declined to reinstall Blixt because of a session
+conflict. We checked the reported owner against our bound session and
+matched the installed APK's digest to an earlier project run. With approval,
+we reinstalled only the regtest package via ADB and opened it through
+the device helper. No wallet was created. The held-out apps stayed closed.

@@ -652,14 +652,22 @@ Use the [migration checklist](NATIVE.md) for individual tasks and evidence.
 - [x] 4d · Replace shared maps, locks, atomic cells and worker groups.
   - [x] Signal completion only after the job returns. Test a panic that
     escapes the worker with recovery outside the job (A-1).
-- [ ] 4d · Verify the fourth delivery against the full compiler baseline,
-  the nine Android apps and both reviewers.
+- [x] 4d · Verify the [fourth delivery](NATIVE.md#fourth-4d-delivery).
+  Both reviewers approved `22bc90f` after the worker fix. All compiler
+  comparisons and nine app builds, test comparisons and launches
+  matched the baseline. Removed disposable builds, installation copies
+  and app dependencies. The work folder measured 58 GiB including
+  caches, tools and evidence.
 - [ ] 4d · Retire the [remaining library code](NATIVE.md#remaining-library-work).
   The inventory after synchronization covers 3,964 lines.
   - [ ] Replace hash wrappers (377 lines). Check seeded cache keys,
     incremental signatures and compiler test cache digests.
   - [ ] Remove runtime wrappers and profiling adapters (457 lines).
     Compare host selection, retention, stack output and profile records.
+    - [ ] Reject unsupported `-blockprofile` explicitly. On both the
+      third and fourth deliveries a one-file compile exited successfully
+      and wrote an empty file. Check the exit status, diagnostic and
+      absence of an output file. CPU and memory profiles decoded correctly.
   - [ ] Retire internal helpers (356 lines). Check path handling,
     deterministic map output, error lookup and unused byte searches.
   - [ ] Replace reflection (2,774 lines). Cover serialization, property
@@ -670,6 +678,18 @@ Use the [migration checklist](NATIVE.md) for individual tasks and evidence.
   without the old storage. Repeat full verification before closing Phase 4.
   - [ ] Revisit the formatter's recovery record and trace mask when
     retiring the panic bridge (third review G-2).
+  - [ ] Move the optional lint benchmark to the normal worker path and
+    remove callback 1019 (fourth review A-2). Its deferred signal can
+    wake a joiner during a fatal panic. Run the benchmark with source
+    inputs and test a failing worker before retiring the callback.
+  - [ ] Check recovery across repeated reads of a failed initializer
+    (fourth review A-3). shortcut: a recovered initializer can leave
+    a zero result for later readers, preserve and replay the panic
+    before supporting reuse of that cache after recovery. No production
+    caller is known to reuse a failed result.
+  - [ ] Let the verifier report failure if a panic probe returns
+    normally (fourth review G-3). Both current callbacks always panic.
+    Cover a returning callback when changing the recovery stack.
 - [x] Reduce the [4c workspace check regression](NATIVE.md#phase-4c-ci).
   Inline selectors cut the local median from 20.56 to 16.02 seconds.
   The [first 4d CI run](NATIVE.md#first-4d-ci-run) checked the workspace

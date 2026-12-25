@@ -444,6 +444,12 @@ shared checks.
   nesting on both sides of the 10,000-level limit. All 46 CLI comparisons
   matched. The release verifier passed 225 focused cases with five inherited
   skips across filetree, the CLI, conformance and both analysis packages.
+- [x] Remove unused locals from the migrated archive and host packages.
+  Keep the channel bookkeeping and receive operations when discarding
+  unread values. A cold run passed all 67 native tests and workspace
+  checking. Both Python suites passed (18 and 26 tests). Lint still
+  exits 1. Its 340 unused locals and four sleeps in tests all occurred
+  in `330b400`, which had 475 warnings.
 - [ ] Replace numeric conversion, formatting, logging, remaining Unicode
   and regular expression helpers. Compare diagnostics and test filters.
 - [ ] Migrate time, cancellation and synchronization. Include worker

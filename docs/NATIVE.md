@@ -260,6 +260,16 @@ shared checks.
   `shortcut: failed and skipped workers park after notifying the runner,
   replace parking when worker cancellation can unwind all nested calls.`
 
+- [x] Give each command its own option definitions and supplied names.
+  A binding points to the caller's value. Aliases share a value and
+  repeatable options still run their callbacks in argument order.
+  The verifier registers its own options during startup. Removed five
+  global flag slots, reflective setters, usage callbacks and flag visits.
+  Both hosts passed 56 native tests and workspace checking. Compared
+  exit codes, stdout and stderr with 4c on 44 compiler commands, 14
+  verifier commands and 13 package selections. All 71 matched. So did
+  34 CLI probes, six packages, 22 interop cases and four shard checks.
+
 - [ ] Replace the remaining library calls under `compiler/go` by family,
   including files, archives, JSON, errors, concurrency and test services.
   Check failure paths, cleanup and thread shutdown for each.

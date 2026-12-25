@@ -13,7 +13,8 @@ The Blood sources are a modified translation. The last export combined
 the compiler, its tests and the conformance harness, and adapted the entry
 points and platform detection. See the [original patches](https://github.com/smolcars/bloody-kotlin/tree/bfdb101/patches).
 The translated standard library is in `compiler/go`. Adaptations of the
-Go library in `compiler/text`, `rt/text.blood` and `rt/order.blood` also
+Go library in `compiler/options`, `compiler/text`, `rt/text.blood` and
+`rt/order.blood` also
 retain the Go license. The runtime includes changes for this project.
 The shared tables in
 `compiler/gen`, `compiler/anon`, `compiler/typeid` and `compiler/lit` include

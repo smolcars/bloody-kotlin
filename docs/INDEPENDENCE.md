@@ -10,7 +10,7 @@ history for comparison.
 
 | Area | Source |
 | --- | --- |
-| Command line and compile requests | [cmd/kc](../compiler/cmd/kc) and [driver](../compiler/driver) |
+| Command line and compile requests | [cmd/kc](../compiler/cmd/kc), [options](../compiler/options) and [driver](../compiler/driver) |
 | Syntax, types, checking and lowering | [syntax](../compiler/syntax), [types](../compiler/types), [check](../compiler/check) and [lower](../compiler/lower) |
 | JVM output | [codegen](../compiler/codegen) and [classfile](../compiler/classfile) |
 | Unicode and text I/O | [text](../compiler/text) owns readers, writers and Unicode predicates. [Byte operations](../rt/text.blood) work on the runtime string representation. |

@@ -397,7 +397,16 @@ shared checks.
   with and without a preset dictionary. Wrong dictionaries, bad headers,
   truncation and bad checksums failed as expected. The two metadata skips
   were unchanged.
-- [ ] Move ZIP and DEFLATE.
+- [x] Move ZIP handling into [the archive package](../compiler/archive/zip).
+  Read and write fixed header fields at their wire offsets. Bound nested
+  extra fields by their declared sizes. Use typed field access for shared
+  records and select stored or compressed data directly. Remove the method
+  registries and use the existing panic-safe mutex cleanup for pooled
+  streams. All 67 native tests, checking, both release builds, 46 CLI
+  comparisons and 103 focused tests passed. The same two dumps skipped.
+  Python also read the stored ZIP64 fixture. The verifier rejected an
+  unsupported method and a truncated ZIP64 size field in modified copies.
+- [ ] Move DEFLATE.
   Compare reads and writes of real JARs and reject truncated data.
 - [ ] Move JSON encoding, decoding and streaming. Test server protocol
   framing, duplicate fields, invalid input and the next valid request.

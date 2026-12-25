@@ -22,12 +22,21 @@ records the fixes to kc that are worth contributing upstream.
 
 ## Remaining work
 
-Neither phase has started. Each needs a go-ahead first.
+Phase 5 is under way. Phase 6 needs a go-ahead first.
 
 **Phase 5 · Kotlin compatibility.** Compare language behavior, diagnostics
 and plugin support directly with JetBrains. Define new acceptance cases
 before changing the pinned behavior.
 
+- [x] Build seven more apps to see what breaks: DuckDuckGo, Signal,
+  Thunderbird, WordPress, bitchat, Bluesky and Mattermost. Ours built 701 of
+  their 844 modules.
+- [x] Fix the code that compiled but then crashed or did something else, and
+  the seven causes behind most of the valid code ours rejected. The small
+  programs that showed these bugs are in [tests/cases](../tests/cases).
+  [compare_cases.py](../tools/compare_cases.py) runs them with both compilers.
+- [ ] Build the seven apps again and list what is left. The smaller causes
+  and more compiler plugins each need a go-ahead.
 - [ ] Reject version annotations that go backwards. JetBrains 2.5.0 rejects
   the example below because the second version is lower than the first. Ours
   accepts it. Pin the diagnostic, cover the opposite order and recheck the
@@ -79,8 +88,9 @@ run them again and never use their results to tune the compiler.
 Run focused tests during development. Before shipping a change to shared
 compiler behavior, run everything in the [verification guide](INDEPENDENCE.md#verification):
 native tests, workspace check, lint, both builds, all 23 packages, the
-eight Kotlin reports and the [server checks](RUNTIME.md#server-checks).
-Then build the [nine apps](APPS.md) and compare each test with the
+eight Kotlin reports, the [small programs](../tests/cases) and the
+[server checks](RUNTIME.md#server-checks). Then build the
+[nine apps](APPS.md) and compare each test with the
 [reference](BASELINES.md). Open the apps again if the change can affect
 generated code.
 

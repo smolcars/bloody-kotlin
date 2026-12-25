@@ -384,7 +384,13 @@ shared checks.
   probes. The verifier passed 55 compiler and five filetree cases with
   the same two skipped metadata dumps. Server output, recovery and worker
   counts passed against `330b400`.
-- [ ] Move ZIP, compression and checksums.
+- [x] Store running ZIP and zlib checksums directly in their stream
+  records. Compare independent CRC-32 and Adler-32 results at 13 splits
+  and after two full blocks of the maximum byte value. All 67 native
+  tests, workspace checking and 103 focused verifier cases passed with
+  the same two metadata skips. The archive test reads valid output,
+  truncates each format and changes one bit of each checksum.
+- [ ] Move ZIP, zlib framing and DEFLATE.
   Compare reads and writes of real JARs and reject truncated data.
 - [ ] Move JSON encoding, decoding and streaming. Test server protocol
   framing, duplicate fields, invalid input and the next valid request.

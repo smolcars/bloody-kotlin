@@ -1078,3 +1078,21 @@ activity. The device helper reported a session conflict for Blixt, so
 we verified the session and reinstalled only its regtest APK with ADB.
 It opened to the peer prompt. We stopped before creating a wallet.
 Neither held-out trial was repeated.
+
+### First 4d CI run
+
+The [push at `4f49c19`](https://github.com/smolcars/bloody-kotlin/actions/runs/51702563574)
+passed in 60 seconds. The job took 57 seconds (0.95 runner minutes),
+down from 78 in 4c and one second above the original 56-second budget.
+The workflow and worker count stayed the same. The logs show all 60
+native tests ran, the workspace check passed and all 44 Python tests ran.
+
+| Step from runner logs | 4c (s) | First 4d push (s) |
+| --- | ---: | ---: |
+| Native tests | 12.4 | 15.0 |
+| Workspace check | 55.5 | 33.7 |
+
+The first 4d push ran 13 more native tests. The [local field measurements](#field-evaluation-in-4d)
+also show a shorter workspace check. These CI figures are single runs.
+Recheck both steps on the next code push. Keep the original budget and
+all checks.

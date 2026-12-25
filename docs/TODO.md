@@ -642,9 +642,11 @@ Use the [migration checklist](NATIVE.md) for individual tasks and evidence.
   library has 22,764 lines left. Removed Linux staging, disposable
   builds, installation copies and app dependencies. The work folder
   measured 56 GiB including tools, caches and private evidence.
-- [ ] 4d · Finish the [remaining library work](NATIVE.md#remaining-library-work)
-  for Unicode, regular expressions, time and synchronization.
-  - [ ] Exercise recovery for a typed nil error receiver (third review G-1).
+- [x] 4d · Replace Unicode classification, casing, property lookup and
+  UTF-16 handling. Check recovery for a typed nil error receiver (G-1).
+- [ ] 4d · Migrate the regular expressions used by the compiler and tests.
+- [ ] 4d · Continue the [remaining library work](NATIVE.md#remaining-library-work)
+  for time, synchronization, reflection and internal helpers.
 - [ ] 4d · Retire the remaining [shared storage and runtime adapters](NATIVE.md#remaining-storage-and-runtime-work).
   Keep traced tables until their keys and values can survive collection
   without the old storage. Repeat full verification before closing Phase 4.

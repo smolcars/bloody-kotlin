@@ -12,12 +12,17 @@ The following sources retain their own terms. Pins are in the [plan](docs/PLAN.m
 The Blood sources are a modified translation. The last export combined
 the compiler, its tests and the conformance harness, and adapted the entry
 points and platform detection. See the [original patches](https://github.com/smolcars/bloody-kotlin/tree/bfdb101/patches).
-The translated standard library is in `compiler/go`. Adaptations of the
-Go library in `compiler/archive`, `compiler/byteio`, `compiler/failures`, `compiler/files`,
-`compiler/host`, `compiler/options`, `compiler/protocol`, `compiler/streams`,
-`compiler/text`, `rt/binary`, `rt/order.blood`,
-`rt/paths`, `rt/scan.blood`, `rt/text.blood` and `rt/utf8.blood`
-also retain the Go license. The runtime includes project changes.
+The translated standard library is in `compiler/go`. The same Go license
+applies to code and tables adapted from that library in these locations.
+
+- `compiler/archive`, `compiler/byteio`, `compiler/display`, `compiler/failures`,
+  `compiler/files`, `compiler/harness/inputs.blood`, `compiler/host`,
+  `compiler/numeric`, `compiler/options`, `compiler/protocol`, `compiler/streams`
+  and `compiler/text`, including the Unicode range and case tables.
+- `rt/binary`, `rt/numbers`, `rt/order.blood`, `rt/paths`, `rt/quoted`,
+  `rt/scan.blood`, `rt/text.blood` and `rt/utf8.blood`.
+
+The runtime includes project changes.
 The shared tables in
 `compiler/gen`, `compiler/anon`, `compiler/typeid` and `compiler/lit` include
 data from all three sources. Each part retains its own terms.

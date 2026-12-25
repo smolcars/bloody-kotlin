@@ -537,8 +537,27 @@ shared checks.
   1,251 extra protocol cases, 14 fatal paths and 71 flag comparisons
   matched. Five packages passed 228 cases with five inherited skips.
   Lint still exits 1 with 294 inherited warnings.
-- [ ] Replace the remaining Unicode and regular expression helpers.
-  Compare case folding, malformed text, empty matches and test filters.
+- [x] Store the [Unicode tables](../compiler/text/unicode) as read-only
+  spans and case pairs. Share identifier and whitespace predicates
+  across the lexer, checker and code generator. Use native UTF-16
+  units for Java source escapes and JVM accessor names. Keep a separate
+  reference decoder for the 200,000 modified UTF-8 comparisons.
+  A private verifier compared the old and new character operations at
+  all 1,114,112 code points and three out-of-range values. It compared
+  every span, stride, fold extension and sign for 1,300 property-name
+  inputs and all 65,536 two-byte names. The original startup image
+  lost 92,056 bytes of table initializers. All other bytes and offsets
+  matched. The reserved address space is unchanged.
+  The Linux draft passed 79 native tests, workspace checking, ten
+  filetree tests, the UTF-16 unit test and the class-file decoder test.
+  The private probe and the permanent [formatting test](../compiler/display/display_test_.blood)
+  both checked recovery from a typed nil error receiver (G-1).
+  On macOS, 79 native tests ran and passed. Workspace checking, both
+  release builds and 44 Python tests passed. Lint exited 1 with 287
+  inherited warnings. All 46 CLI cases, 205 sessions, 1,251 extra
+  requests and nine focused packages matched (529 passes, five skips).
+- [ ] Replace regular expression helpers. Compare captures, malformed
+  text, empty matches and test filters.
 - [ ] Migrate time, cancellation and synchronization. Include worker
   shutdown, cleanup after skips and failures, and concurrent writes.
   - [x] Release a child start's cancellation poll immediately (G-1).

@@ -66,6 +66,12 @@ the external volume. Kotlin fixture classes with names differing only in
 case must remain distinct. The test runner sets the kotlinc fixture cache
 beside the temporary directory. It uses the work folder's `home` for tests.
 
+Keep `TMPDIR` short on Unix. Blood adds a directory name before the
+runtime test creates its socket. The [socket address](../rt/unix.blood)
+allows at most 107 path bytes on Linux and 103 on macOS. If the listener
+returns `-22`, check the full path and rerun with a shorter directory
+on the same work volume.
+
 The driver tests need these classpaths. Paths in each list use the host
 path separator. The tests also look in the private home's Gradle cache.
 

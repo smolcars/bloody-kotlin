@@ -624,6 +624,10 @@ Use the [migration checklist](NATIVE.md) for individual tasks and evidence.
 - [x] 4d · Write JSON requests and replies directly.
 - [x] 4d · Serialize the analysis dumps directly.
 - [x] 4d · Read the server protocol and retire the reflective JSON library.
+- [x] 4d · Verify the [second delivery](NATIVE.md#second-4d-delivery).
+  Both reviewers approved `96acbaa` after the cancellation fix. All
+  compiler comparisons and nine app builds, test comparisons and
+  launches passed. The library has 33,630 lines left.
 - [ ] 4d · Finish the [remaining library work](NATIVE.md#remaining-library-work)
   for formatting, Unicode, regular expressions, time and synchronization.
 - [ ] 4d · Retire the remaining [shared storage and runtime adapters](NATIVE.md#remaining-storage-and-runtime-work).

@@ -450,8 +450,12 @@ shared checks.
   checking. Both Python suites passed (18 and 26 tests). Lint still
   exits 1. Its 340 unused locals and four sleeps in tests all occurred
   in `330b400`, which had 475 warnings.
-- [ ] Replace numeric conversion, formatting, logging, remaining Unicode
-  and regular expression helpers. Compare diagnostics and test filters.
+- [ ] Replace numeric conversion. Compare signed boundaries, overflow,
+  parsing failures and float round trips with the previous release.
+- [ ] Replace formatting and logging. Compare diagnostics, command-line
+  usage and failure output from the test runner.
+- [ ] Replace the remaining Unicode and regular expression helpers.
+  Compare case folding, malformed text, empty matches and test filters.
 - [ ] Migrate time, cancellation and synchronization. Include worker
   shutdown, cleanup after skips and failures, and concurrent writes.
   - [x] Release a child start's cancellation poll immediately (G-1).
@@ -469,6 +473,10 @@ shared checks.
 - [ ] Follow the remaining traced values across the flag parser, test
   registry, checker caches, canonical types and saved callbacks. Prove
   lookup identity, collection and recovery before releasing their roots.
+- [ ] Remove the now unused [radix conversions](../rt/binary/radix.blood)
+  and [decoder](../compiler/byteio/alphabet.blood) with the typed errors
+  and dispatch entries that served the old JSON library (G-3). Verify
+  both binaries have no callers, then repeat the server comparisons.
 - [ ] Retire `anon`, `typeid`, `lit` and `gen` tables only after proving
   there are no remaining users of their tags, offsets or indirect calls.
 - [x] Check the Linux pthread stack guard and concurrent output (A-5
@@ -1215,3 +1223,157 @@ The first 4d push ran 13 more native tests. The [local field measurements](#fiel
 also show a shorter workspace check. These CI figures are single runs.
 Recheck both steps on the next code push. Keep the original budget and
 all checks.
+
+## Second 4d delivery
+
+### Scope and size
+
+The signed range from `330b400` through `96acbaa` moves paths, file
+handles, processes, binary operations, archives and compiler messages
+into dedicated Blood packages. This includes the client and server,
+the conformance harness and the analysis fixtures. See the
+[package guide](INDEPENDENCE.md#where-to-edit) and
+[per-operation comparisons](#remaining-library-work).
+
+| Tracked Blood source, including tests | First delivery | Second delivery | Change |
+| --- | ---: | ---: | ---: |
+| `compiler/go` | 73,146 | 33,630 | −39,516 |
+| Other Blood files | 628,326 | 642,093 | +13,767 |
+| All Blood files | 701,472 | 675,723 | −25,749 |
+
+This counts lines in tracked `*.blood` files. Moving code across the
+package boundary accounts for part of the decrease in `compiler/go`.
+The largest remaining packages are regular expressions (8,056 lines),
+time (6,349) and formatting (4,451). The [runtime migration](#remaining-storage-and-runtime-work)
+is still open.
+
+### Compiler checks
+
+On macOS, all 67 native tests ran from a fresh copy in 6.24 seconds.
+Workspace checking took 14.17 seconds. Both Python suites passed all 44
+cases. Lint reported 344 inherited warnings, down from 475. The CLI
+release build took 109.61 seconds with a sampled peak of 8,241 MiB
+across the process tree. The verifier took 117.23 seconds and peaked
+at 8,434 MiB. These are single builds.
+
+The CLI matched `330b400` on 34 general probes and 12 filesystem
+cases. All 71 flag and package comparisons across the CLI and verifier
+matched. The server matched on 205 protocol sessions and 1,251 extra
+cases covering bytes, partial input and deep nesting.
+
+The release verifier matched all 6,219 outcomes in the 23 baseline
+packages, including 5,730 passes and 489 expected skips. Seven filetree
+cases, 22 interoperability checks and four sharding checks passed.
+The complete run took 236.29 seconds.
+
+All eight Kotlin reports matched the frozen results for 7,740 box cases
+and 11,608 diagnostics cases in 186.11 seconds. The box run had 7,329
+passes and 411 skips. The diagnostics run rejected 5,719 invalid cases,
+accepted 5,181 valid cases and skipped 708. The [original differences
+from JetBrains Kotlin](BASELINES.md#jetbrains-test-data) remain.
+
+### Linux checks on the second 4d delivery
+
+A clean x86-64 run executed all 67 native tests. Workspace checking
+and the 44 Python tests passed. The release verifier ran seven filetree
+tests and ten additional tests for integer conversions, the concurrent
+map, JVM strings and language features. All passed, including ten
+extra repetitions of the child-process test and twenty of the
+concurrent map test. We removed the 4.2 GiB test directory.
+
+An earlier run failed to create a Unix socket. A trace showed a path
+at the 107-byte limit, with a generated directory name under the
+test root. We shortened the temporary path by two bytes. The same
+test passed in the clean run and ten more times on its own. The
+[verification guide](INDEPENDENCE.md#verification) explains the limit.
+Windows paths and quoting have lexical tests only. We did not run
+on Windows.
+
+### Server checks on the second 4d delivery
+
+Each release handled 24 requests for the 30-file fixture. We alternated
+execution order, verified every result on the JVM and excluded the first
+three requests per release from these medians.
+
+| Release | Wall (ms) | CPU (ms) | Peak (MiB) | Growth (MiB) |
+| --- | ---: | ---: | ---: | ---: |
+| `330b400` | 314.0 | 655.6 | 764.8 | 3.4 |
+| `96acbaa` | 311.1 | 650.3 | 762.1 | 2.8 |
+
+The pair before the review fix measured 316.2 and 296.8 ms, with 764.2
+and 721.1 MiB peaks. Those larger differences did not repeat. There
+is no clear speed or memory win. Both 300-file compilations passed.
+Buffered input, diagnostics, classpath changes, malformed JSON and
+end of input passed. The syntax error exercise stayed at six threads.
+
+### Review of the second 4d delivery
+
+Claude Opus 5.6 and Gemini 4 Neon reviewed `330b400..f32f29f` at
+high effort. Both used static inspection. Claude approved. Gemini
+requested a correction to process cancellation.
+
+- G-1. The verifier reproduced the retained cancellation wait after
+  three failed starts. Start a separate channel round for the poll and
+  recycle its wait record immediately. The regression checks the thread
+  before a later blocking call can hide the problem.
+- G-2. Keep the inherited dictionary behavior for now. Only a reused
+  zlib reader with a supplied dictionary and an invalid stream lacking
+  the dictionary flag can observe the difference. The JDK image
+  reader opens a fresh stream with no dictionary. Record this case
+  for the next change to dictionary support.
+- G-3. The last general-purpose JSON consumer went away in `a89bd30`.
+  Retire the unused text encodings with their error dispatch and type
+  entries during [shared table cleanup](#remaining-storage-and-runtime-work).
+  Keep the direct encoding tests until then.
+
+Claude also noted an inherited ZIP limitation. A missing ZIP64
+extra field can leave the sentinel for compressed size or header
+offset in the directory entry. Neither reader changed that rule in
+this migration.
+
+Both reviewers approved `96acbaa` in round two. Both confirmed G-1
+was resolved and accepted the two optional deferrals. No blocker or
+substantive review finding remains.
+
+### Android checks on the second 4d delivery
+
+We rebuilt all nine [pinned variants](INDEPENDENCE.md#android-results)
+from fresh output after the review fix. The release CLI from `96acbaa`
+compiled all 486 Kotlin tasks, covering 12,054 file inputs. Normal code
+generation stayed enabled. Three separate probes verified rejection
+of fallback, missing generation and unsupported plugin options.
+
+The 207 unit-test tasks recorded 15,144 passes, 19 skips and five
+failures. Every outcome and assertion matched Kotlin 2.5.0 and the
+first 4d delivery. The two [Tasks](BASELINES.md#tasks) timestamp
+assertions matched. The three [Now in Android](BASELINES.md#now-in-android)
+failure images matched the reference byte for byte. Gallery has no
+unit tests.
+
+Each row covers one Gradle build including unit tests. Peak memory
+is the sampled sum across the local process tree. The last column
+compares every APK, including splits, with the first 4d delivery.
+
+| App | Kotlin tasks | Pass | Skip | Fail | Seconds | Peak MiB | Identical APKs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| noah | 2 | 4,504 | 0 | 0 | 60.43 | 5,676 | yes |
+| Mihon | 20 | 151 | 0 | 0 | 45.40 | 4,522 | no |
+| Wikipedia | 4 | 514 | 0 | 0 | 95.80 | 5,431 | yes |
+| LibreTube | 2 | 9 | 0 | 0 | 26.91 | 3,682 | yes |
+| Fossify Gallery | 1 | 0 | 0 | 0 | 23.53 | 3,848 | yes |
+| Blixt Wallet | 19 | 8 | 0 | 0 | 129.69 | 7,568 | yes |
+| Now in Android | 49 | 170 | 0 | 3 | 93.52 | 5,320 | yes |
+| Tasks | 18 | 4,757 | 3 | 2 | 155.29 | 5,574 | yes |
+| Element X | 371 | 5,031 | 16 | 0 | 507.37 | 9,246 | yes |
+
+Eight apps produced identical APKs. Mihon includes the build time.
+Of the 17 APKs, we installed one per app. Blixt also matched on
+1,714 class files, 19 Kotlin module files and all 1,297 APK entries,
+including 28 DEX files.
+
+All nine opened on Android 16. We checked the first screen and the
+startup crash log for each app. Wikipedia opened via its main activity.
+The device helper reported a session conflict during Blixt reinstall.
+After matching the device and session, we reinstalled only its regtest
+APK with ADB. It opened to the peer prompt. We created no wallet.
+We left the two held-out apps untouched.

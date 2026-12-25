@@ -622,8 +622,8 @@ Use the [migration checklist](NATIVE.md) for individual tasks and evidence.
 - [x] 4d · Replace archive handling and checksums.
   Validate class files, JAR contents and rejection of damaged inputs.
 - [x] 4d · Write JSON requests and replies directly.
-- [ ] 4d · Move analysis dumps, read the server protocol and retire
-  the reflective JSON library.
+- [x] 4d · Serialize the analysis dumps directly.
+- [ ] 4d · Read the server protocol and retire the reflective JSON library.
 - [ ] 4d · Retire the remaining [shared storage and runtime adapters](NATIVE.md#remaining-storage-and-runtime-work).
   Keep traced tables until their keys and values can survive collection
   without the old storage. Repeat full verification before closing Phase 4.

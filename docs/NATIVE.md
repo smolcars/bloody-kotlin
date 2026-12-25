@@ -431,7 +431,11 @@ shared checks.
   matched byte for byte on both streams and returned the same statuses.
   The cases include HTML escapes, Unicode separators, invalid UTF-8,
   syntax errors, wrong argument types and buffered requests.
-- [ ] Move the analysis dumps to typed JSON records.
+- [x] Write the verifier's nine [analysis record types](../compiler/analysis/records_test_.blood)
+  directly. Compare zero, populated and explicitly empty values in isolated
+  release verifiers. All 27 byte comparisons matched, including optional
+  pointers to false or empty strings, null and empty arrays, field names,
+  order and escaping. All 67 native tests and workspace checking passed.
 - [ ] Move JSON decoding and remove the reflective codecs. Test server protocol
   framing, duplicate fields, invalid input and the next valid request.
 - [ ] Replace numeric conversion, formatting, logging, remaining Unicode

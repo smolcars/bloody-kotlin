@@ -375,7 +375,15 @@ shared checks.
   workspace checking and 46 release comparisons passed. The verifier
   passed 97 class file, classpath, ABI, metadata and type cases plus
   five filetree tests. The same two metadata dumps remain skipped.
-- [ ] Move hexadecimal, Base32 and Base64 text conversions.
+- [x] Share a typed alphabet across hexadecimal, both Base32 alphabets
+  and both Base64 alphabets. The JSON reader and writer now select it
+  directly. All 66 native tests and workspace checking passed. Isolated
+  comparison with the prior Base32 and Base64 implementations matched
+  1,028 encodings and 40,000 generated decode inputs, including the
+  returned prefix and error offset. The release CLI matched all 46
+  probes. The verifier passed 55 compiler and five filetree cases with
+  the same two skipped metadata dumps. Server output, recovery and worker
+  counts passed against `330b400`.
 - [ ] Move ZIP, compression and checksums.
   Compare reads and writes of real JARs and reject truncated data.
 - [ ] Move JSON encoding, decoding and streaming. Test server protocol

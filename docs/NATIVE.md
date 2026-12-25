@@ -602,8 +602,24 @@ shared checks.
     then passed ten times, including cancellation before and after
     startup and checking pipe cleanup. All 67 native tests, workspace
     checking and 44 Python tests passed. Lint remained at 344 warnings.
-- [ ] Migrate synchronization. Include worker shutdown, cleanup after
-  skips and failures, concurrent writes and one-time initialization.
+- [x] Migrate synchronization. The [shared cells and locks](../rt/shared)
+  keep eight-byte slots and four-byte handles. The [worker groups and
+  caches](../compiler/parallel) use the same recovery stack as the
+  dispatcher. An immutable index points to replaceable values. Removing
+  a key clears the old link before a new insertion can publish its own.
+  Ten result signatures share one initialization path. The two tags
+  still used for values in interface caches retain their identities.
+  The [sharing test](../compiler/parallel/sharing_test_.blood) runs in
+  the verifier's concurrent inline cache test. It starts 32 workers and
+  requires one insertion, one initialization and agreement on the
+  returned pair. It checks replacement, a stored nil, removal, reinsertion
+  and a panic that must release the lock without a second attempt.
+  Twelve runs on each of macOS and Linux passed. Both hosts also passed
+  the process and classpath retention tests and all 91 native tests.
+  On macOS the workspace check, both release builds and 44 Python tests
+  passed. Lint exited 1 with 210 inherited warnings. All 46 CLI cases,
+  205 sessions, 1,251 extra requests and 16 focused packages matched
+  (1,432 passes, six inherited skips).
 - [ ] Inventory remaining reflective and internal helpers, remove unused
   ones and verify any surviving calls against both release entry points.
 

@@ -1,0 +1,151 @@
+namespace parallel
+
+/// Readers share immutable key indexes. Each key refers to an atomic
+/// link so replacing a value is visible in every published index.
+@repr(C)
+@derive(Copy)
+priv struct Snapshot {
+    entries: rt.Map<rt.Iface, rt.shared.Link<rt.Iface>>,
+    padding: u32 = 0,
+    stale: rt.shared.Word = rt.shared.Word {},
+}
+
+/// Only the entries and snapshot words contain traced handles.
+@repr(C)
+@derive(Copy)
+pub struct Storage {
+    lock: rt.shared.Word = rt.shared.Word {},
+    entries: rt.Map<rt.Iface, rt.shared.Link<rt.Iface>> = rt.Map<rt.Iface, rt.shared.Link<rt.Iface>> {},
+    padding: u32 = 0,
+    snapshot: rt.shared.Target<Snapshot> = rt.shared.Target<Snapshot> {},
+    misses: rt.shared.Word = rt.shared.Word {},
+}
+
+@repr(transparent)
+@derive(Copy, Eq)
+pub struct Cache { h: u32 = 0 }
+
+pub fn Cache.new() -> Cache needs { rt.Go } {
+    Cache { h: rt.typed(std.mem.size_of<Storage>(), lit.s_0110) }
+}
+
+priv fn Cache.table(c: Cache) -> rt.Ptr<rt.Map<rt.Iface, rt.shared.Link<rt.Iface>>> {
+    rt.Ptr<rt.Map<rt.Iface, rt.shared.Link<rt.Iface>>> { h: c.h + 1 }
+}
+
+priv fn Cache.index(c: Cache) -> rt.shared.Link<Snapshot> {
+    rt.shared.Link<Snapshot> { h: c.h + 2 }
+}
+
+priv fn stale(snapshot: rt.Ptr<Snapshot>) -> rt.shared.Flag { rt.shared.Flag { h: snapshot.h + 1 } }
+
+/// An interface key's hash or comparison may panic. In that case the
+/// recovery dispatcher must still release the lock (as in cmap).
+priv fn Cache.begin_write(c: Cache) -> u32 needs { rt.Go } {
+    let mark = rt.defer_mark()
+    rt.rw_lock(rt.addr(c.h))
+    rt.defer_call(rt.Func.of(49, c.h))
+    mark
+}
+
+/// Refresh only when misses have paid for a full copy. Another writer
+/// may have done the same work while we waited for exclusive access.
+priv fn Cache.refresh(c: Cache) needs { rt.Go } {
+    let mark = c.begin_write()
+    let entries = c.table().get()
+    let count = rt.addr(c.h + 3)
+    if rt.atomic_load_u32(count).to_i64() > entries.len() {
+        rt.atomic_store_u32(count, 0)
+        let copy = rt.Map.make<rt.Iface, rt.shared.Link<rt.Iface>>(entries.len())
+        let i = entries.first()
+        while i >= 0 {
+            copy.set(entries.key_at(i), entries.value_at(i))
+            i = entries.next(i)
+        }
+        let next = rt.Ptr<Snapshot> { h: rt.typed(std.mem.size_of<Snapshot>(), lit.s_10) }
+        next.set(Snapshot { entries: copy })
+        c.index().set(next)
+    }
+    rt.defer_end(mark)
+}
+
+pub fn Cache.Load(c: Cache, key: rt.Iface) -> (rt.Iface, bool) needs { rt.Go } {
+    let snapshot = c.index().read()
+    if !snapshot.is_nil() {
+        // Read only the first word. A writer may be changing stale.
+        let entries = rt.load<rt.Map<rt.Iface, rt.shared.Link<rt.Iface>>>(snapshot.addr())
+        let link = entries.get(key)
+        if link.h != 0 {
+            let value = link.read()
+            if !value.is_nil() { return (value.get(), true) }
+        }
+        if !stale(snapshot).read() { return (rt.Iface {}, false) }
+    }
+
+    let mark = rt.defer_mark()
+    rt.rw_read_lock(rt.addr(c.h))
+    rt.defer_call(rt.Func.of(379, c.h))
+    let entries = c.table().get()
+    let link = entries.get(key)
+    let size = entries.len()
+    let result = if link.h == 0 { rt.Ptr<rt.Iface> {} } else { link.read() }
+    rt.defer_end(mark)
+    if rt.atomic_add_u32(rt.addr(c.h + 3), 1).to_i64() > size { c.refresh() }
+    if result.is_nil() { (rt.Iface {}, false) } else { (result.get(), true) }
+}
+
+/// Recheck the key with exclusive access. Publish a fresh link for a
+/// newly inserted key, even when an older snapshot retains a tombstone.
+priv fn Cache.write(c: Cache, key: rt.Iface, value: rt.Iface, replace: bool) -> (rt.Iface, bool) needs { rt.Go } {
+    let mark = c.begin_write()
+    let entries = c.table().get()
+    if entries.is_nil() {
+        entries = rt.Map.make<rt.Iface, rt.shared.Link<rt.Iface>>(0)
+        c.table().set(entries)
+    }
+    let existing = entries.get(key)
+    let result = value
+    if existing.h != 0 {
+        if replace { existing.set(rt.Ptr.new(value)) } else { result = existing.read().get() }
+    } else {
+        let link = rt.shared.Link.empty<rt.Iface>()
+        link.set(rt.Ptr.new(value))
+        entries.set(key, link)
+        let snapshot = c.index().read()
+        if !snapshot.is_nil() { stale(snapshot).raise() }
+    }
+    rt.defer_end(mark)
+    (result, existing.h != 0)
+}
+
+pub fn Cache.Store(c: Cache, key: rt.Iface, value: rt.Iface) needs { rt.Go } {
+    let _ = c.write(key, value, true)
+}
+
+pub fn Cache.LoadOrStore(c: Cache, key: rt.Iface, value: rt.Iface) -> (rt.Iface, bool) needs { rt.Go } {
+    let (previous, found) = c.Load(key)
+    if found { return (previous, true) }
+    c.write(key, value, false)
+}
+
+pub fn Cache.LoadAndDelete(c: Cache, key: rt.Iface) -> (rt.Iface, bool) needs { rt.Go } {
+    let mark = c.begin_write()
+    let entries = c.table().get()
+    let link = entries.get(key)
+    let previous = rt.Iface {}
+    if link.h != 0 {
+        previous = link.take().get()
+        entries.delete(key)
+    }
+    rt.defer_end(mark)
+    (previous, link.h != 0)
+}
+
+pub fn Cache.Delete(c: Cache, key: rt.Iface) needs { rt.Go } {
+    let _ = c.LoadAndDelete(key)
+}
+
+test "cache keeps its traced slots and alignment" {
+    assert std.mem.size_of<Storage>() == 32 && std.mem.align_of<Storage>() == 4
+    assert std.mem.size_of<Snapshot>() == 16 && std.mem.size_of<Cache>() == 4
+}

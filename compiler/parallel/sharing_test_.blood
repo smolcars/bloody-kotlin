@@ -1,0 +1,104 @@
+namespace parallel
+
+// Only the verification entry point can start these callbacks.
+pub const TEST_RACE: u32 = 0x7fff_fffa
+pub const TEST_FAILURE: u32 = 0x7fff_fffb
+pub const TEST_CATCH: u32 = 0x7fff_fffc
+
+@derive(Copy)
+priv struct Race {
+    jobs: Group,
+    cache: Cache,
+    starts: rt.shared.Counter,
+    inserts: rt.shared.Counter,
+    calls: rt.shared.Counter,
+    failures: rt.shared.Counter,
+    shared: rt.Func,
+}
+
+pub fn race(h: u32) needs { rt.Go } {
+    let state = rt.load<Race>(rt.addr(h))
+    let id = state.starts.add(1)
+    let (chosen, found) = state.cache.LoadOrStore(bridge.integer(7), bridge.integer(id))
+    if !found { let _ = state.inserts.add(1) }
+    let (name, winner) = value<(rt.Str, rt.Iface)>(state.shared.env(), { _ =>
+        let _ = state.calls.add(1)
+        (rt.Str.of("published"), chosen)
+    })
+    if !name.eq(rt.Str.of("published")) || winner != chosen {
+        let _ = state.failures.add(1)
+    }
+    state.jobs.finish()
+}
+
+@derive(Copy)
+priv struct Failure {
+    once: Once,
+    catcher: u32,
+    caught: rt.Ptr<bool>,
+}
+
+pub fn fail_once(h: u32) needs { rt.Go } {
+    let state = rt.load<Failure>(rt.addr(h))
+    rt.catch_begin(state.catcher)
+    rt.defer_call(rt.recovering(rt.Func.of(TEST_CATCH, h)))
+    state.once.perform({ => rt.panic_with(rt.Iface {}, rt.Str.of("once probe")) })
+}
+
+pub fn catch_failure(h: u32) needs { rt.Go } {
+    let (caught, _, message) = rt.recover_from(rt.direct())
+    let state = rt.load<Failure>(rt.addr(h))
+    state.caught.set(caught && message.eq(rt.Str.of("once probe")))
+}
+
+priv fn require(t: harness.Test, ok: bool, label: str) needs { rt.Go } {
+    if !ok { t.report().Fatal(rt.slice_of<rt.Iface>([bridge.text(rt.Str.of(label))])) }
+}
+
+pub fn check_sharing(t: harness.Test) needs { rt.Go } {
+    let cache = Cache.new()
+    let state = Race {
+        jobs: Group.new(), cache,
+        starts: rt.shared.Counter.new(), inserts: rt.shared.Counter.new(),
+        calls: rt.shared.Counter.new(), failures: rt.shared.Counter.new(),
+        shared: compiler_id(rt.Func {}),
+    }
+    let probe = rt.Ptr.new(state)
+    for _ in 0..32 {
+        state.jobs.reserve()
+        rt.go(rt.Func.of(TEST_RACE, probe.h))
+    }
+    state.jobs.join()
+    require(t, state.starts.read() == 32 && state.inserts.read() == 1, "one cache insertion")
+    require(t, state.calls.read() == 1 && state.failures.read() == 0, "one complete shared result")
+
+    let key = bridge.integer(7)
+    // Warm the read index, replace the entry and publish a new key.
+    for _ in 0..4 {
+        let (item, ok) = cache.Load(key)
+        require(t, ok && item.d >= 1 && item.d <= 32, "cached winner")
+    }
+    cache.Store(key, bridge.integer(99))
+    let (updated, present) = cache.Load(key)
+    require(t, present && updated == bridge.integer(99), "replace in a published index")
+    cache.Store(bridge.integer(8), rt.Iface {})
+    let (empty, exists) = cache.Load(bridge.integer(8))
+    require(t, exists && empty.is_nil(), "stored nil differs from an absent entry")
+    let (removed, had) = cache.LoadAndDelete(key)
+    require(t, had && removed == updated, "remove the last published value")
+    let (_, remains) = cache.Load(key)
+    require(t, !remains, "deleted value is absent from the read index")
+    let (_, reused) = cache.LoadOrStore(key, bridge.integer(100))
+    let (current, live) = cache.Load(key)
+    require(t, !reused && live && current == bridge.integer(100), "reinsertion uses a new link")
+
+    let failure = Failure { once: Once.new(), catcher: rt.catch_new(), caught: rt.Ptr.new(false) }
+    rt.go(rt.Func.of(TEST_FAILURE, rt.Ptr.new(failure).h))
+    rt.catch_wait(failure.catcher)
+    require(t, failure.caught.get(), "one-time initializer panic recovered")
+    let lock = rt.addr(failure.once.h + 1)
+    require(t, rt.mutex_try(lock), "initializer released its lock on panic")
+    rt.mutex_unlock(lock)
+    failure.once.perform({ => failure.caught.set(false) })
+    require(t, failure.caught.get(), "failed initializer ran only once")
+}

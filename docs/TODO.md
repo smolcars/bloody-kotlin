@@ -649,9 +649,20 @@ Use the [migration checklist](NATIVE.md) for individual tasks and evidence.
   compare selection by the verifier’s independent test-name filters.
 - [x] 4d · Replace timestamps, duration parsing, timers and cancellation.
   Check local time on two platforms and clear stopped timers’ pending waits.
-- [ ] 4d · Replace shared maps, locks, atomic cells and worker groups.
-- [ ] 4d · Check the [remaining library work](NATIVE.md#remaining-library-work)
-  for reflection and internal helpers.
+- [x] 4d · Replace shared maps, locks, atomic cells and worker groups.
+- [ ] 4d · Verify the fourth delivery against the full compiler baseline,
+  the nine Android apps and both reviewers.
+- [ ] 4d · Retire the [remaining library code](NATIVE.md#remaining-library-work).
+  The inventory after synchronization covers 3,964 lines.
+  - [ ] Replace hash wrappers (377 lines). Check seeded cache keys,
+    incremental signatures and compiler test cache digests.
+  - [ ] Remove runtime wrappers and profiling adapters (457 lines).
+    Compare host selection, retention, stack output and profile records.
+  - [ ] Retire internal helpers (356 lines). Check path handling,
+    deterministic map output, error lookup and unused byte searches.
+  - [ ] Replace reflection (2,774 lines). Cover serialization, property
+    and lambda analysis, syntax equality, formatting and verifier comparisons.
+    Audit dynamic calls in both the CLI and verifier before retiring tags.
 - [ ] 4d · Retire the remaining [shared storage and runtime adapters](NATIVE.md#remaining-storage-and-runtime-work).
   Keep traced tables until their keys and values can survive collection
   without the old storage. Repeat full verification before closing Phase 4.

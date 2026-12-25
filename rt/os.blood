@@ -27,7 +27,6 @@ priv const O_EXCL: i64 = 0x80
 priv const O_TRUNC: i64 = 0x200
 priv const O_APPEND: i64 = 0x400
 priv const O_DIRECTORY: i64 = 0x10000
-priv const O_PATH: i64 = 0x200000
 
 /// Each thread has a buffer for paths and for what the system fills in, at `TB_OS`. Only the pages
 /// that are used cost memory.
@@ -126,7 +125,7 @@ pub fn file_close(fd: i64) -> i64 needs { Go } {
 
 /// Reads up to `n` bytes to `at`. 0 is the end of the file. If `wait`, the read may take long, as from
 /// a pipe or a terminal, so others can run meanwhile. It then returns EAGAIN from time to time, for the
-/// caller to see whether the file was closed. (On Windows only from a named pipe: it cannot wait for others.)
+/// caller to see whether the file was closed. Windows cannot wait for others.
 pub fn file_read(fd: i64, at: u64, n: u64, wait: bool) -> i64 needs { Go } {
     if !wait { return read_some(fd, at, n) }
     leave()
@@ -137,14 +136,6 @@ pub fn file_read(fd: i64, at: u64, n: u64, wait: bool) -> i64 needs { Go } {
 
 priv const POLL_IN: u64 = 1
 priv const POLL_OUT: u64 = 4
-
-/// syscall.Read: one read, which takes as long as the system wants.
-pub fn plain_read(fd: i64, at: u64, n: u64) -> i64 needs { Go } {
-    leave()
-    let got = read_some(fd, at, n)
-    enter()
-    got
-}
 
 /// Waits up to 100 ms until a read or a write of up to `pipe_part()` bytes would not wait.
 priv fn can_go_on(fd: i64, what: u64) -> bool needs { Go } {
@@ -160,8 +151,7 @@ priv fn read_some(fd: i64, at: u64, n: u64) -> i64 needs { Go } {
     if std.os.target() is .Windows {
         let part = if n > IO_MAX { IO_MAX } else { n }
         let done: [u32; 1] = [0]
-        let got = if is_named_pipe(fd) { pipe_transfer(fd, at, part, false) }
-            else if C.read_file(win_handle(fd), base() + at, part.to_u32(), mut done, 0) != 0 { done[0].to_i64() }
+        let got = if C.read_file(win_handle(fd), base() + at, part.to_u32(), mut done, 0) != 0 { done[0].to_i64() }
             else { win_error() }
         // ERROR_BROKEN_PIPE, ERROR_HANDLE_EOF: the end
         return if got == win_code(109) || got == win_code(38) { 0 } else { got }
@@ -192,7 +182,7 @@ pub fn file_write(fd: i64, at: u64, n: u64) -> i64 needs { Go } {
 @overflow(wrap)
 pub fn write_some(fd: i64, at: u64, n: u64) -> i64 needs { Go } {
     let part = if n > IO_MAX { IO_MAX } else { n }
-    if std.os.target() is .Windows { return if is_named_pipe(fd) { pipe_transfer(fd, at, part, true) } else { win_write(win_handle(fd), at, part) } }
+    if std.os.target() is .Windows { return win_write(win_handle(fd), at, part) }
     while true {
         let wrote = try { C.write_at(fd.to_i32(), base() + at, part)? } catch { std.os.Errno { code } => error(code) }
         if wrote != 0 - EINTR { return wrote }
@@ -227,26 +217,6 @@ pub fn file_seek(fd: i64, offset: i64, whence: i64) -> i64 needs { Go } {
         return if C.set_position(win_handle(fd), offset, mut at, whence.to_u32()) != 0 { at[0] } else { win_error() }
     }
     try { C.lseek(fd.to_i32(), offset, whence.to_i32())? } catch { std.os.Errno { code } => error(code) }
-}
-
-/// Makes an open file shorter or longer.
-pub fn file_truncate(fd: i64, size: i64) -> i64 needs { Go } {
-    if std.os.target() is .Windows {
-        // At the end of the file as Windows sees it, which is the position
-        let before = file_seek(fd, 0, 1)
-        let r = file_seek(fd, size, 0)
-        if r < 0 { return r }
-        r = if C.set_end(win_handle(fd)) != 0 { 0 } else { win_error() }
-        let _ = file_seek(fd, before, 0)
-        return r
-    }
-    try { C.truncate(fd.to_i32(), size)?.to_i64() } catch { std.os.Errno { code } => error(code) }
-}
-
-/// os.Geteuid and os.Getuid. Windows has no such numbers.
-pub fn user_id(effective: bool) -> i64 needs { Go } {
-    if std.os.target() is .Windows { return -1 }
-    (if effective { C.effective_user() } else { C.user() }).to_i64()
 }
 
 /// Fills the 8 words at `out`: see `STAT_TAG`. `follow` is false for os.Lstat.
@@ -301,40 +271,6 @@ priv fn read_stat(raw: u64, out: u64) needs { std.Unsafe } {
         store<u64>(out + 32, load<u64>(raw))
     }
     store<u64>(out + 40, load<u64>(raw + 8))
-}
-
-/// os.ReadFile: the whole file. On failure the error is at `err`.
-@overflow(wrap)
-pub fn file_contents(path: Str, err: u64) -> Slice<u8> needs { Go } {
-    let fd = file_open(path, 0, 0)
-    if fd < 0 {
-        store<i64>(err, fd)
-        return Slice.nil<u8>()
-    }
-    // A file of a known size needs one read. Others, as in /proc, say 0 and are read until the end.
-    let info = os_buffer() + OS_OUT + 512
-    let size: u64 = if fd_stat(fd, info) >= 0 { load<u64>(info + 8) } else { 0 }
-    let room = if size < 512 || size > 0xffff_ff00 { 512 } else { size }
-    let at = addr(raw_bytes(room))
-    let len: u64 = 0
-    while true {
-        if len == room {
-            if room > 0x7fff_ffff { break }
-            let bigger = addr(raw_bytes(room * 2))
-            copy_mem(bigger, at, len)
-            at = bigger
-            room = room * 2
-        }
-        let got = file_read(fd, at + len, room - len, false)
-        if got < 0 {
-            store<i64>(err, got)
-            break
-        }
-        len += got.to_u64()
-        if got == 0 || len == size { break }
-    }
-    let _ = file_close(fd)
-    Slice<u8> { off: at, len: len.to_u32(), cap: room.to_u32() }
 }
 
 /// The names in a directory, without "." and "..", in the order of the system. `fd` is the directory if
@@ -462,22 +398,6 @@ priv fn read_link_at(p: u64, err: u64) -> Str needs { Go } {
     str_copy(to, n.to_u64())
 }
 
-/// The path without symbolic links, as the system itself resolves it. Linux needs /proc for it, and
-/// without it the error is ENOENT although the file exists. macOS has no such call that keeps the
-/// letter case, so Go walks along the path there.
-@overflow(wrap)
-pub fn real_path(path: Str, err: u64) -> Str needs { Go } {
-    if std.os.target() is .Windows { return win_real_path(path, err) }
-    let fd = file_open(path, O_PATH, 0)
-    if fd < 0 {
-        store<i64>(err, fd)
-        return Str.empty()
-    }
-    let r = read_link(Str.of("/proc/self/fd/").concat(Str.from_i64(fd)), err)
-    let _ = file_close(fd)
-    r
-}
-
 pub fn set_mode(path: Str, mode: u32) -> i64 needs { Go } {
     if std.os.target() is .Windows { return win_set_mode(path, mode) }
     let p = c_path(path, OS_PATH)
@@ -531,13 +451,6 @@ pub fn current_dir(err: u64) -> Str needs { Go } {
 /// The string that ends before the next zero byte.
 priv fn c_str(at: u64) -> Str needs { Go } { str_copy(at, mem_index_byte(at, PATH_LIMIT, 0).to_u64()) }
 
-pub fn change_dir(path: Str) -> i64 needs { Go } {
-    if std.os.target() is .Windows { return win_change_dir(path) }
-    let p = c_path(path, OS_PATH)
-    if p == 0 { return bad_path(path) }
-    try { C.chdir(p)?.to_i64() } catch { std.os.Errno { code } => error(code) }
-}
-
 /// The path of the running program. It can be relative on macOS.
 @overflow(wrap)
 pub fn executable(err: u64) -> Str needs { Go } {
@@ -552,30 +465,4 @@ pub fn executable(err: u64) -> Str needs { Go } {
     // Linux says so when the file is gone.
     let gone = Str.of(" (deleted)")
     if p.len() > 10 && p.from(p.len() - 10).eq(gone) { p.sub(0, p.len() - 10) } else { p }
-}
-
-/// Whether the descriptor is a terminal.
-pub fn is_terminal(fd: i64) -> bool needs { Go } {
-    if std.os.target() is .Windows {
-        let mode: [u32; 1] = [0]
-        return C.console_mode(win_handle(fd), mut mode) != 0
-    }
-    C.isatty(fd.to_i32()) == 1
-}
-
-/// The columns and rows of the terminal, or an error.
-@overflow(wrap)
-pub fn terminal_size(fd: i64) -> (i64, i64, i64) needs { Go } {
-    let at = os_buffer() + OS_OUT
-    if std.os.target() is .Windows {
-        if C.console_info(win_handle(fd), base() + at) == 0 { return (0, 0, win_error()) }
-        // CONSOLE_SCREEN_BUFFER_INFO: the window is left, top, right, bottom, with both ends inside.
-        let w = load<i16>(at + 14).to_i64() - load<i16>(at + 10).to_i64() + 1
-        let h = load<i16>(at + 16).to_i64() - load<i16>(at + 12).to_i64() + 1
-        return (w, h, 0)
-    }
-    // TIOCGWINSZ
-    let r = try { C.ioctl(fd.to_i32(), if std.os.target() is .MacOs { 0x40087468 } else { 0x5413 }, base() + at)?.to_i64() } catch { std.os.Errno { code } => error(code) }
-    if r < 0 { return (0, 0, r) }
-    (load<u16>(at + 2).to_i64(), load<u16>(at).to_i64(), 0)
 }

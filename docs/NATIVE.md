@@ -674,9 +674,16 @@ shared checks.
 
 ### Remaining storage and runtime work
 
-- [ ] Follow the remaining traced values across the flag parser, test
-  registry, checker caches, canonical types and saved callbacks. Prove
-  lookup identity, collection and recovery before releasing their roots.
+- [x] Follow the remaining traced values across the flag parser, test
+  registry, checker caches, canonical types and saved callbacks. They keep
+  their roots because the server uses them after a collection. It
+  [collects between requests](../compiler/cmd/kc/serve.blood) with only the
+  session, its library cache and package variables alive. The
+  [retention](../compiler/analysis/retain_test_.blood) and
+  [reuse](../compiler/analysis/ka/retain_test_.blood) tests collect twice,
+  look the same symbols up again and require the same IDs. The
+  [sharing test](../compiler/parallel/sharing_test_.blood) covers recovery and
+  the [server check](#server-checks) bounds growth over 24 requests.
 - [x] Remove the general radix codecs, decoder errors and their dispatch
   entries (G-3). Two encoders still had callers. The verifier builds
   lowercase hex cache keys and the compiler uses seven URL-safe Base64
@@ -699,8 +706,35 @@ shared checks.
   exited 1 with the same 201 inherited warnings. All 46 CLI cases, 205
   sessions, 1,251 extra requests, 23 packages (5,730 passes, 489 inherited
   skips), eight Kotlin reports and the server comparison matched.
-- [ ] Retire `anon`, `typeid`, `lit` and `gen` tables only after proving
-  there are no remaining users of their tags, offsets or indirect calls.
+- [x] Retire the entries of the shared tables that have no users. The
+  compiler's index (`blood show --callers`) lists the callers of every
+  function, and walking it from both release entry points left out about
+  1,100. Callback numbers repeat between signatures, so matching a number
+  isn't enough. 544 cases in dispatchers still in use had no creator left.
+  In 531 the function that made the closure now calls it directly, twelve
+  belonged to functions with only specialized copies left, and one called
+  a method that no type has. A second table repeated the 1,460 names in
+  the type table. Another 446 struct types, 1,086 tag names and 2,954
+  literals had no mention left.
+  Numbers and offsets of surviving entries didn't change. What remains has
+  a caller in the CLI or the verifier, and Blood can't store a closure, so
+  saved callbacks still need [numbered dispatch](../compiler/gen/call.blood).
+  The workspace check, 93 native and 44 Python tests and both release
+  builds passed. Lint exited 1 with the same 201 inherited warnings. All 46
+  CLI cases, 205 sessions, 1,251 extra requests, 23 packages (5,730
+  passes, 489 inherited skips), eight Kotlin reports and the server
+  comparison matched.
+
+  | Lines | Fourth delivery | Now |
+  | --- | --- | --- |
+  | `compiler/gen` | 88,411 | 83,037 |
+  | `compiler/lit` | 32,935 | 29,981 |
+  | `compiler/anon` | 4,218 | 1,503 |
+  | `compiler/typeid` | 1,484 | 378 |
+  | Other `types.blood` files | 54,701 | 47,012 |
+  | `rt` | 12,857 | 11,344 |
+  | All Blood sources | 648,409 | 621,941 |
+
 - [x] Check the Linux pthread stack guard and concurrent output (A-5
   and A-6). Both tests failed on Linux before the fix. A traced worker
   requested a 4 KiB guard instead of 64 KiB. Both stack paths now require
@@ -708,9 +742,15 @@ shared checks.
   including a buffered write by a second thread after the first flush.
   All 26 runtime tests passed on Linux. The guard test inspects pthread
   attributes and does not deliberately exhaust the stack.
-- [ ] Remove unused runtime handles, collector, panic bridges, scheduler
-  and compatibility allocators. Keep required host operations explicit.
-  Confirm fresh CLI and test builds have no compatibility dependencies.
+- [x] Remove the parts of the runtime that nothing uses: file watching,
+  sockets, named pipes, terminal and user queries, the test clock, signal
+  handlers and process replacement, with their 37 foreign functions. Three
+  native tests covered only deleted code. In the same index every other
+  runtime function has a caller, apart from helpers of the native tests.
+  The collector stays for the server, helper threads for recovery and the
+  scheduler for compile workers. Five signals, with their default action
+  and ignored, and a closed output pipe end the server and the CLI the
+  same way as on the fourth delivery.
 - [ ] Update the source guide and notices. Repeat the shared checks and
   nine emulator launches, record final cost and memory, then close Phase 4.
 

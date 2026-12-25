@@ -677,6 +677,10 @@ Use the [migration checklist](NATIVE.md) for individual tasks and evidence.
 - [ ] 4d · Retire the remaining [shared storage and runtime adapters](NATIVE.md#remaining-storage-and-runtime-work).
   Keep traced tables until their keys and values can survive collection
   without the old storage. Repeat full verification before closing Phase 4.
+  - [x] Remove table entries, types and functions without users
+    (about 22,000 lines). Numbers and offsets in use didn't change.
+  - [x] Remove runtime operations without users. Compare signals and
+    closed pipes with the fourth delivery.
   - [x] Check the formatter's recovery record against its trace mask
     (third review G-2). A native test fails if the record outgrows it.
   - [x] Move the optional lint benchmark to the normal worker path and

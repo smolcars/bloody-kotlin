@@ -657,7 +657,10 @@ Use the [migration checklist](NATIVE.md) for individual tasks and evidence.
 - [x] Check both steps on [the second 4d push](NATIVE.md#second-4d-ci-run).
   The 62-second job exceeded the budget. The combined check took one
   second longer in CI and less time in three paired local runs.
-- [ ] Recheck setup and native test times on the next code push.
+- [x] Check setup and native tests on the [third 4d push](NATIVE.md#third-4d-ci-run).
+  The 64-second job included 13.6 seconds of native tests and a 37.8-second
+  workspace check. Local profiles did not reproduce the large CI swing.
+- [ ] Measure the cost of the Unicode tables and recheck CI on the next push.
   Retain the 56-second budget and every check.
 
 ## Phase 5 · Kotlin compatibility

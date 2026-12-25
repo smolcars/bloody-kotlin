@@ -1632,3 +1632,37 @@ conflict during Blixt reinstall. We verified the owner matched the
 current session, reinstalled only the regtest APK with ADB and opened
 it with the device helper. It reached the peer prompt. No wallet was
 created. We left the two held-out apps untouched.
+
+### Third 4d CI run
+
+The [push at `edf8cd2`](https://github.com/smolcars/bloody-kotlin/actions/runs/51740254211)
+passed in 67 seconds. The job took 64 seconds (1.07 runner minutes),
+two seconds above the previous job and eight over budget. All 75
+native tests executed. Workspace checking and all 44 Python tests
+passed. We used the same workflow, runner and worker count.
+
+| Step from runner logs | Second 4d push (s) | Third 4d push (s) |
+| --- | ---: | ---: |
+| Native tests | 21.8 | 13.6 |
+| Workspace check | 28.0 | 37.8 |
+
+Setup, checkout and installation took eight seconds. The combined
+test and check step went from 50 to 52 seconds. To check how much
+of this reproduced locally, we alternated three pairs of clean macOS
+copies, reversing order in the second pair. Both versions ran every
+native test, including the eight additions on the new version.
+
+| Step | Version | Wall (s) | CPU (s) | Peak RSS (MiB) |
+| --- | --- | ---: | ---: | ---: |
+| Native tests | `8b2c06e` | 6.07 | 13.49 | 2,767 |
+| Native tests | `5fd4196` | 6.61 | 13.73 | 2,723 |
+| Workspace check | `8b2c06e` | 14.46 | 36.88 | 5,030 |
+| Workspace check | `5fd4196` | 14.86 | 37.51 | 5,002 |
+
+Median combined time went from 20.42 to 21.68 seconds. The check
+increased by 0.40 seconds locally. The 9.8-second increase in the
+runner log did not reproduce at that scale. Two additional fresh
+`blood check --self-profile` runs took 15.15 and 15.55 seconds.
+Constant evaluation took 1.45 seconds in both. The cause of the
+larger CI swing is unconfirmed. Keep the 56-second job budget and
+check the effect of the Unicode tables on the next push.

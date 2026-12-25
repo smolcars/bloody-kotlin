@@ -26,7 +26,7 @@ history for comparison.
 | Host integration | [Paths](../rt/paths), [descriptors](../compiler/host/descriptors.blood), [environment snapshots](../compiler/host/environment.blood) and [child processes](../compiler/host/process.blood) |
 | Classpath archives | [ZIP and DEFLATE](../compiler/archive) read JARs and JDK images using [binary operations](../rt/binary). |
 | Server protocol | [protocol](../compiler/protocol) reads and writes JSON lines. The verifier owns [analysis record encoding](../compiler/analysis/records_test_.blood). |
-| Library compatibility | [go](../compiler/go) contains Blood implementations of the library functions the compiler uses. |
+| Values of a type known only while running | [inspect](../compiler/inspect) reads the shared type tables. Tree copies, syntax comparison, printing and the tests use it. |
 | Memory and host operations | [rt](../rt) implements handles, roots, goroutines, strings, maps and slices. |
 | Package tests and Kotlin harness | Tests live beside the package they exercise. [cmd/unittest](../compiler/cmd/unittest) selects a package. The [runner](../compiler/harness) executes it. [bench/conformance](../compiler/bench/conformance) runs Kotlin test data. |
 

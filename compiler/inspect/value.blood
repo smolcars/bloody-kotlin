@@ -1,0 +1,293 @@
+namespace inspect
+
+// A value of at most eight bytes can sit in `at` itself.
+priv const IN_WORD: u32 = 1
+// It is a variable, so it can change.
+priv const VARIABLE: u32 = 2
+// It was reached through a private field. Public fields of a private
+// embedded struct stay accessible, those of any other don't.
+priv const PRIVATE: u32 = 4
+priv const PRIVATE_EMBEDDED: u32 = 8
+priv const HIDDEN: u32 = 12
+
+/// A value of a type known only while running: its address, or its bits.
+@repr(C)
+@derive(Copy)
+pub struct Value {
+    typ: Type = Type {},
+    flags: u32 = 0,
+    at: u64 = 0,
+}
+
+/// Fail instead of reading memory as another type.
+@inline(never)
+priv fn misuse(what: str, t: Type) needs { rt.Go } {
+    let name = if t.is_nil() { lit.s_nil } else { t.text() }
+    gen.panic_value(bridge.text(rt.Str.of("inspect: ${what} ").concat(name)))
+}
+
+pub fn Value.expect(v: Value, ok: bool, what: str) needs { rt.Go } {
+    if !ok { misuse(what, v.typ) }
+}
+
+/// The value in an interface.
+pub fn of(i: rt.Iface) -> Value needs { rt.Go } {
+    if i.is_nil() { return Value {} }
+    if i.k == rt.KIND_COPY { return Value { typ: type_at(i.t), at: i.d * 8 } }
+    Value { typ: type_at(i.t), flags: IN_WORD, at: i.d }
+}
+
+/// A new zero variable.
+pub fn zero(t: Type) -> Value needs { rt.Go } {
+    Value { typ: t, flags: VARIABLE, at: rt.native.alloc_at(t.size()) }
+}
+
+/// The variable that `p` points to. Its type must have the size of `T`.
+pub fn at<T: std.Copy>(p: rt.Ptr<T>, t: Type) -> Value needs { rt.Go } {
+    let v = Value { typ: t, flags: VARIABLE, at: rt.addr(p.h) }
+    v.expect(!p.is_nil() && std.mem.size_of<T>() == t.size(), "wrong size for")
+    v
+}
+
+/// The value as the native type that its type stands for.
+pub fn Value.read<T: std.Copy>(v: Value) -> T needs { rt.Go } {
+    v.expect(v.is_valid() && std.mem.size_of<T>() == v.typ.size(), "can't read")
+    rt.load<T>(v.address())
+}
+
+pub fn Value.write<T: std.Copy>(v: Value, move x: T) needs { rt.Go } {
+    v.set(at<T>(rt.Ptr.new<T>(move x), v.typ))
+}
+
+/// A pointer to a variable, which may lie inside a larger one.
+pub fn Value.reference(v: Value) -> Value needs { rt.Go } {
+    v.expect(v.is_variable(), "no pointer to")
+    Value { typ: v.typ.pointer_to(), flags: IN_WORD | (v.flags & HIDDEN), at: rt.handle(v.at).to_u64() }
+}
+
+@inline(always)
+pub fn Value.is_valid(v: Value) -> bool { !v.typ.is_nil() }
+
+pub fn Value.kind(v: Value) -> Kind needs { rt.Go } {
+    if v.typ.is_nil() { .Invalid } else { v.typ.kind() }
+}
+
+pub fn Value.can_change(v: Value) -> bool { v.flags & (VARIABLE | HIDDEN) == VARIABLE }
+pub fn Value.is_variable(v: Value) -> bool { v.flags & VARIABLE != 0 }
+/// Values from private fields can be read here but not handed out.
+pub fn Value.is_accessible(v: Value) -> bool { v.flags & HIDDEN == 0 }
+
+/// The bits of a value of up to eight bytes, as an interface holds them.
+@overflow(wrap)
+pub fn Value.word(v: Value) -> u64 needs { rt.Go } {
+    if v.flags & IN_WORD != 0 { return v.at }
+    match v.kind() {
+        .Bool | .Uint8 => rt.load<u8>(v.at).to_u64()
+        .Uint16 => rt.load<u16>(v.at).to_u64()
+        .Uint32 | .Pointer | .Map | .Chan | .UnsafePointer => rt.load<u32>(v.at).to_u64()
+        .Int8 => rt.load<i8>(v.at).to_u64()
+        .Int16 => rt.load<i16>(v.at).to_u64()
+        .Int32 => rt.load<i32>(v.at).to_u64()
+        .Float32 => std.f64.to_bits(rt.load<f32>(v.at).to_f64())
+        _ => rt.load<u64>(v.at)
+    }
+}
+
+/// Write the value to the address of a variable of its type.
+@overflow(wrap)
+pub fn Value.copy_to(v: Value, at: u64) needs { rt.Go } {
+    if v.flags & IN_WORD == 0 {
+        rt.copy_mem(at, v.at, v.typ.size())
+        return
+    }
+    let bits = v.at
+    if v.kind() is .Float32 {
+        rt.store<f32>(at, std.f64.from_bits(bits).to_f32())
+        return
+    }
+    match v.typ.size() {
+        1 => rt.store<u8>(at, bits.to_u8())
+        2 => rt.store<u16>(at, bits.to_u16())
+        4 => rt.store<u32>(at, bits.to_u32())
+        _ => rt.store<u64>(at, bits)
+    }
+}
+
+/// The address of the value, or of a copy.
+pub fn Value.address(v: Value) -> u64 needs { rt.Go } {
+    if v.flags & IN_WORD == 0 { return v.at }
+    let at = rt.native.alloc_at(v.typ.size())
+    v.copy_to(at)
+    at
+}
+
+priv fn Value.box(v: Value) -> rt.Iface needs { rt.Go } {
+    let form = match v.kind() {
+        .Interface => { return rt.load<rt.Iface>(v.at) }
+        .String => rt.KIND_STR
+        .Float32 | .Float64 => rt.KIND_F64
+        .Map => rt.KIND_MAP
+        .Complex64 | .Complex128 | .Array | .Func | .Slice | .Struct => rt.KIND_COPY
+        _ => rt.KIND_BITS
+    }
+    if form != rt.KIND_COPY { return rt.Iface { t: v.typ.tag(), k: form, d: v.word() } }
+    let at = v.at
+    // An interface holds a copy, which its variable can't change.
+    if v.is_variable() || at % 8 != 0 {
+        at = rt.native.alloc_at(v.typ.size())
+        rt.copy_mem(at, v.at, v.typ.size())
+    }
+    rt.Iface { t: v.typ.tag(), k: rt.KIND_COPY, d: at / 8 }
+}
+
+pub fn Value.boxed(v: Value) -> rt.Iface needs { rt.Go } {
+    v.expect(v.is_valid() && v.is_accessible(), "no access to")
+    v.box()
+}
+
+/// A copy for a message, whatever field the value comes from.
+pub fn Value.boxed_copy(v: Value) -> rt.Iface needs { rt.Go } {
+    v.expect(v.is_valid(), "no access to")
+    v.box()
+}
+
+/// The value as one of type `t`: its own type or an interface it implements.
+pub fn Value.fit(v: Value, t: Type) -> Value needs { rt.Go } {
+    v.expect(v.is_valid() && v.is_accessible(), "no access to")
+    if v.typ == t { return v }
+    v.expect(v.typ.implements(t), "wrong type to store,")
+    Value { typ: t, at: rt.Ptr.new<rt.Iface>(v.box()).h.to_u64() * 8 }
+}
+
+pub fn Value.set(v: Value, x: Value) needs { rt.Go } {
+    v.expect(v.can_change(), "can't change")
+    x.fit(v.typ).copy_to(v.at)
+}
+
+pub fn Value.is_nil(v: Value) -> bool needs { rt.Go } {
+    match v.kind() {
+        .Pointer | .Map | .Chan | .UnsafePointer => v.word() == 0
+        .Func | .Interface => rt.load<u32>(v.at) == 0
+        .Slice => rt.load<u64>(v.at) == 0
+        _ => { misuse("no nil for", v.typ); false }
+    }
+}
+
+/// What a pointer points to or an interface holds, or none if it is nil.
+@overflow(wrap)
+pub fn Value.elem(v: Value) -> Value needs { rt.Go } {
+    match v.kind() {
+        .Interface => {
+            let x = of(rt.load<rt.Iface>(v.at))
+            x.flags |= v.flags & HIDDEN
+            x
+        }
+        .Pointer => {
+            let h = v.word().to_u32()
+            if h == 0 { return Value {} }
+            Value { typ: v.typ.elem(), flags: VARIABLE | (v.flags & HIDDEN), at: rt.addr(h) }
+        }
+        _ => { misuse("nothing inside", v.typ); Value {} }
+    }
+}
+
+/// What the value refers to, for comparing identity.
+pub fn Value.pointer(v: Value) -> u64 needs { rt.Go } {
+    match v.kind() {
+        .Pointer | .Map | .Chan | .UnsafePointer => rt.addr(v.word().to_u32())
+        .Slice => rt.load<u64>(v.at)
+        .Func => rt.load<u32>(v.at).to_u64()
+        _ => { misuse("no address in", v.typ); 0 }
+    }
+}
+
+pub fn Value.len(v: Value) -> i64 needs { rt.Go } {
+    match v.kind() {
+        .Slice => rt.load<u32>(v.at + 8).to_i64()
+        .Array => v.typ.length()
+        .Map => rt.native.map_len(v.word().to_u32())
+        _ => { misuse("no length for", v.typ); 0 }
+    }
+}
+
+@overflow(wrap)
+pub fn Value.index(v: Value, i: i64) -> Value needs { rt.Go } {
+    v.expect(i >= 0 && i < v.len(), "index out of range for")
+    let elem = v.typ.elem()
+    let offset = i.to_u64() * elem.size()
+    if v.kind() is .Array { return Value { typ: elem, flags: v.flags & (VARIABLE | HIDDEN), at: v.at + offset } }
+    v.expect(v.kind() is .Slice, "no index for")
+    Value { typ: elem, flags: VARIABLE | (v.flags & HIDDEN), at: rt.load<u64>(v.at) + offset }
+}
+
+pub fn Value.fields(v: Value) -> i64 needs { rt.Go } {
+    v.expect(v.kind() is .Struct, "no fields in")
+    v.typ.fields().len()
+}
+
+@overflow(wrap)
+pub fn Value.field(v: Value, i: i64) -> Value needs { rt.Go } {
+    v.expect(i < v.fields(), "no such field in")
+    let f = v.typ.fields().at(i)
+    let flags = v.flags & (VARIABLE | PRIVATE)
+    if !f.is_public() { flags |= if f.embedded { PRIVATE_EMBEDDED } else { PRIVATE } }
+    Value { typ: f.typ, flags: flags, at: v.at + f.offset }
+}
+
+pub fn Value.bool(v: Value) -> bool needs { rt.Go } {
+    v.expect(v.kind() is .Bool, "not a Boolean:")
+    v.word() != 0
+}
+
+pub fn Value.int(v: Value) -> i64 needs { rt.Go } {
+    v.expect(v.kind().is_signed(), "not a signed integer:")
+    v.word().to_i64()
+}
+
+pub fn Value.uint(v: Value) -> u64 needs { rt.Go } {
+    v.expect(v.kind().is_unsigned(), "not an unsigned integer:")
+    v.word()
+}
+
+pub fn Value.float(v: Value) -> f64 needs { rt.Go } {
+    v.expect(v.kind().is_float(), "not a float:")
+    std.f64.from_bits(v.word())
+}
+
+pub fn Value.text(v: Value) -> rt.Str needs { rt.Go } {
+    v.expect(v.kind() is .String, "not text:")
+    rt.Str { v: v.word() }
+}
+
+/// Only floats can be zero with bits set, and negative zero isn't zero here.
+@overflow(wrap)
+pub fn Value.is_zero(v: Value) -> bool needs { rt.Go } {
+    match v.kind() {
+        .Array => {
+            for i in 0i64..v.len() { if !v.index(i).is_zero() { return false } }
+            true
+        }
+        .Struct => {
+            let fields = v.typ.fields()
+            for i in 0i64..fields.len() {
+                if !rt.Str.eq(fields.at(i).name, lit.s_x5f) && !v.field(i).is_zero() { return false }
+            }
+            true
+        }
+        .Func | .Interface | .Slice => v.is_nil()
+        .String => v.text().is_empty()
+        .Invalid | .Complex64 | .Complex128 => { misuse("no zero for", v.typ); false }
+        _ => v.word() == 0
+    }
+}
+
+/// A slice of `n` zero elements.
+@overflow(wrap)
+pub fn make_slice(t: Type, n: i64) -> Value needs { rt.Go } {
+    Value { typ: t }.expect(t.kind() is .Slice && n >= 0, "not a slice:")
+    let head = rt.native.alloc_at(16)
+    rt.store<u64>(head, rt.native.alloc_at(n.to_u64() * t.elem().size()))
+    rt.store<u32>(head + 8, n.to_u32())
+    rt.store<u32>(head + 12, n.to_u32())
+    Value { typ: t, at: head }
+}

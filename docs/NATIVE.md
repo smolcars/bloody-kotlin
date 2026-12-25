@@ -655,8 +655,22 @@ shared checks.
   only difference in 46 CLI cases, 205 sessions and 1,251 extra requests.
   All 23 packages (5,730 passes, 489 inherited skips), eight Kotlin
   reports and the server comparison matched.
-- [ ] Inventory remaining reflective and internal helpers, remove unused
-  ones and verify any surviving calls against both release entry points.
+- [x] Replace reflection and the last internal helpers. The compiler still
+  copies, compares and prints values whose type is known only while running.
+  The [inspector](../compiler/inspect) reads them through the shared type tables
+  in 673 lines. It fails on a mismatched type instead of reading the memory.
+  The checker's three tree copies share [one function](../compiler/check/trees.blood)
+  and syntax comparison walks trees without building field names. Calls
+  chosen by a type's method table are gone, along with 13 type tags used
+  only by reflection. A [native test](../compiler/inspect/inspect_test_.blood)
+  covers type identity, map order and updates, nil slices and values that
+  contain themselves. The workspace check, 95 native and 44 Python tests
+  and both release builds passed. Lint exited 1 with 201 inherited warnings,
+  down from 204. All 46 CLI cases, 205 sessions, 1,251 extra requests, 23
+  packages (5,730 passes, 489 inherited skips), eight Kotlin reports and
+  the server comparison matched. The file tree suite passed 11 cases,
+  including the new one. The Blood sources
+  went from 647,134 to 643,834 lines.
 
 ### Remaining storage and runtime work
 

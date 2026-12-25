@@ -12,12 +12,12 @@ The following sources retain their own terms. Pins are in the [plan](docs/PLAN.m
 The Blood sources are a modified translation. The last export combined
 the compiler, its tests and the conformance harness, and adapted the entry
 points and platform detection. See the [original patches](https://github.com/smolcars/bloody-kotlin/tree/bfdb101/patches).
-The translated standard library is in `compiler/go`. The same Go license
-applies to code and tables adapted from that library in these locations.
+The Go license also applies to code and tables adapted from its
+standard library in these locations.
 
 - `compiler/archive`, `compiler/byteio`, `compiler/display`, `compiler/failures`,
   `compiler/files`, `compiler/harness/inputs.blood`, `compiler/host`,
-  `compiler/numeric`, `compiler/options`, `compiler/parallel`, `compiler/protocol`,
+  `compiler/inspect`, `compiler/numeric`, `compiler/options`, `compiler/parallel`, `compiler/protocol`,
   `compiler/schedule`, `compiler/streams` and `compiler/text`, including
   the Unicode range and case tables.
 - `rt/binary`, `rt/clock`, `rt/duration`, `rt/numbers`, `rt/order.blood`,

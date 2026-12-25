@@ -658,8 +658,8 @@ Use the [migration checklist](NATIVE.md) for individual tasks and evidence.
   matched the baseline. Removed disposable builds, installation copies
   and app dependencies. The work folder measured 58 GiB including
   caches, tools and evidence.
-- [ ] 4d · Retire the [remaining library code](NATIVE.md#remaining-library-work).
-  The inventory after synchronization covers 3,964 lines.
+- [x] 4d · Retire the [remaining library code](NATIVE.md#remaining-library-work).
+  The inventory after synchronization covered 3,964 lines. `compiler/go` is gone.
   - [x] Replace hash wrappers (377 lines) with [native fingerprints](../compiler/fingerprint).
     Seeded cache keys, incremental signatures and cache digests kept their bytes.
   - [x] Remove runtime wrappers and profiling adapters (457 lines).
@@ -668,11 +668,12 @@ Use the [migration checklist](NATIVE.md) for individual tasks and evidence.
       third and fourth deliveries a one-file compile exited successfully
       and wrote an empty file. It is now an unknown option with exit
       status 2 and no output file. CPU and memory profiles decode correctly.
-  - [ ] Retire internal helpers (356 lines). Check path handling,
+  - [x] Retire internal helpers (356 lines). Check path handling,
     deterministic map output, error lookup and unused byte searches.
-  - [ ] Replace reflection (2,774 lines). Cover serialization, property
-    and lambda analysis, syntax equality, formatting and verifier comparisons.
-    Audit dynamic calls in both the CLI and verifier before retiring tags.
+  - [x] Replace reflection (2,774 lines) with a [value inspector](../compiler/inspect).
+    Cover serialization, property and lambda analysis, syntax equality,
+    formatting and verifier comparisons. Retired 13 tags with no users
+    in either the CLI or the verifier.
 - [ ] 4d · Retire the remaining [shared storage and runtime adapters](NATIVE.md#remaining-storage-and-runtime-work).
   Keep traced tables until their keys and values can survive collection
   without the old storage. Repeat full verification before closing Phase 4.

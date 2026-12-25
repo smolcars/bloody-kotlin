@@ -306,8 +306,17 @@ shared checks.
   for each visitor. The 59 native tests and workspace check passed.
   Exercise traversal again with the file operations that use it.
 
+- [x] Replace the filesystem adapters with a typed file entry, shared
+  path errors and direct directory copies. The two copy callers both
+  use host directories. Keep exclusive creation, relative names on
+  source errors and the existing close callback during panic recovery.
+  Test valid UTF-8 names, dot components, separators and empty paths.
+  Removed the last `go.io` and `go.int.oserror` packages. All 60 native
+  tests, 44 tooling tests and workspace checking passed. Lint still
+  returns a failure for 475 inherited warnings. No new warnings.
+
 - [ ] Replace the remaining library calls under `compiler/go` by family,
-  including files, archives, JSON, concurrency and test services.
+  including host files, path handling, archives, JSON and concurrency.
   Check failure paths, cleanup and thread shutdown for each.
 - [ ] Follow the remaining traced values across the flag parser, test
   registry, checker caches, canonical types and saved callbacks. Prove

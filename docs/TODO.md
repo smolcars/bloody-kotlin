@@ -637,8 +637,11 @@ Use the [migration checklist](NATIVE.md) for individual tasks and evidence.
   Inline selectors cut the local median from 20.56 to 16.02 seconds.
   The [first 4d CI run](NATIVE.md#first-4d-ci-run) checked the workspace
   in 33.7 seconds, down from 55.5 in 4c.
-- [ ] Check both steps on the next code push. The job took 57 seconds
-  against the original 56-second budget. Keep every check.
+- [x] Check both steps on [the second 4d push](NATIVE.md#second-4d-ci-run).
+  The 62-second job exceeded the budget. The combined check took one
+  second longer in CI and less time in three paired local runs.
+- [ ] Recheck setup and native test times on the next code push.
+  Retain the 56-second budget and every check.
 
 ## Phase 5 · Kotlin compatibility
 

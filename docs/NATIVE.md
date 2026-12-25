@@ -1377,3 +1377,37 @@ The device helper reported a session conflict during Blixt reinstall.
 After matching the device and session, we reinstalled only its regtest
 APK with ADB. It opened to the peer prompt. We created no wallet.
 We left the two held-out apps untouched.
+
+### Second 4d CI run
+
+The [push at `7881979`](https://github.com/smolcars/bloody-kotlin/actions/runs/51725105727)
+passed in 65 seconds. Its one job took 62 seconds (1.03 runner
+minutes), five seconds longer than the first 4d push and six over
+the 56-second budget. All 67 native tests ran, the workspace check
+passed and both Python suites passed all 44 tests.
+
+| Step from runner logs | First 4d push (s) | Second 4d push (s) |
+| --- | ---: | ---: |
+| Native tests | 15.0 | 21.8 |
+| Workspace check | 33.7 | 28.0 |
+
+The combined step went from 49 to 50 seconds. Setup, checkout and
+installation together went from 5 to 10 seconds. The workflow,
+runner type and worker count stayed the same.
+
+To check for a source regression, we compared three fresh macOS
+copies per version with four workers, reversing the order in the
+middle pair. Each row shows the median of three runs.
+
+| Step | Version | Wall (s) | CPU (s) | Peak RSS (MiB) |
+| --- | --- | ---: | ---: | ---: |
+| Native tests | `330b400` | 6.10 | 13.79 | 2,924 |
+| Native tests | `7881979` | 5.86 | 13.46 | 2,776 |
+| Workspace check | `330b400` | 14.88 | 38.01 | 5,189 |
+| Workspace check | `7881979` | 14.17 | 36.40 | 5,004 |
+
+Median combined wall time fell from 20.95 to 20.07 seconds. The
+native test slowdown did not reproduce locally. A single runner
+comparison cannot isolate the cost of the seven additional tests.
+Keep the budget and all checks. Recheck both steps on the next
+code push.

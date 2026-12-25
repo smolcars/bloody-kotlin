@@ -606,10 +606,19 @@ Use the [migration checklist](NATIVE.md) for individual tasks and evidence.
   matched the baseline. Removed Linux staging, temporary compiler copies,
   app build outputs and installation packages. The work folder measured
   54 GiB including tools, caches and private evidence.
-- [ ] 4d · Retire [the compatibility layer](NATIVE.md#4d--retire-the-compatibility-layer).
-  Start with the remaining library callers. Keep traced tables until
-  their keys and values can survive collection without the old storage.
-  Repeat the full verification before closing Phase 4.
+- [x] 4d · Migrate [collections, text, the test harness, command-line
+  options, streams and directory operations](NATIVE.md#4d--retire-the-compatibility-layer).
+  [Compiler checks](NATIVE.md#4d-verification) and all [nine app builds,
+  test runs and launches](NATIVE.md#android-checks-on-the-first-4d-delivery)
+  matched the baseline. Removed 42,014 lines of Blood including tests.
+  Cleared staging, build outputs, app dependencies and installation
+  copies. The work folder measured 54 GiB including caches and evidence.
+- [ ] 4d · Continue [library migration](NATIVE.md#remaining-library-work)
+  with slash and host paths, globbing and symlink resolution. Check
+  compiler inputs, errors and output on path lists and link cycles.
+- [ ] 4d · Retire the remaining [shared storage and runtime adapters](NATIVE.md#remaining-storage-and-runtime-work).
+  Keep traced tables until their keys and values can survive collection
+  without the old storage. Repeat full verification before closing Phase 4.
 - [ ] Reduce the [4c workspace check regression](NATIVE.md#phase-4c-ci).
   Inline selectors cut the local median from 20.56 to 16.02 seconds.
   Keep every check and compare with the original 56-second job budget.

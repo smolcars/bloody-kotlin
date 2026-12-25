@@ -304,7 +304,7 @@ shared checks.
   handling of a skipped directory and a skipped file. Removed three
   callback dispatchers, the specialized walks and the packed arguments
   for each visitor. The 59 native tests and workspace check passed.
-  Exercise traversal again with the file operations that use it.
+  The direct test below exercises the traversal and copy callers together.
 
 - [x] Replace the filesystem adapters with a typed file entry, shared
   path errors and direct directory copies. The two copy callers both
@@ -325,9 +325,28 @@ shared checks.
   All 60 native tests, 44 tooling tests and workspace checking passed.
   Lint still reports 475 inherited warnings. All 34 CLI, six directory
   and 71 argument comparisons with 4c matched.
-- [ ] Replace the remaining library calls under `compiler/go` by family,
-  including host files, path handling, archives, JSON and concurrency.
-  Check failure paths, cleanup and thread shutdown for each.
+
+### Remaining library work
+
+- [ ] Replace slash and host path operations, globbing and symlink
+  resolution. Compare the compiler's file list, diagnostics and output
+  for relative paths, path lists, missing files and link cycles.
+- [ ] Move file, process and environment ownership out of `go.os` and
+  its syscall helpers. Check short I/O, close on recovery, exit status,
+  cancellation and pipe cleanup with the verifier's JVM subprocesses.
+- [ ] Move ZIP, compression, byte order, binary encodings and checksums.
+  Compare reads and writes of real JARs and reject truncated data.
+- [ ] Move JSON encoding, decoding and streaming. Test server protocol
+  framing, duplicate fields, invalid input and the next valid request.
+- [ ] Replace numeric conversion, formatting, logging, remaining Unicode
+  and regular expression helpers. Compare diagnostics and test filters.
+- [ ] Migrate time, cancellation and synchronization. Include worker
+  shutdown, cleanup after skips and failures, and concurrent writes.
+- [ ] Inventory remaining reflective and internal helpers, remove unused
+  ones and verify any surviving calls against both release entry points.
+
+### Remaining storage and runtime work
+
 - [ ] Follow the remaining traced values across the flag parser, test
   registry, checker caches, canonical types and saved callbacks. Prove
   lookup identity, collection and recovery before releasing their roots.
@@ -964,3 +983,98 @@ with both separator settings. Equality failed for the backslash setting.
 The fixture now uses the host spelling before link creation. The same
 exact target comparison passed with both settings. The filesystem checks
 run on macOS and Linux. Windows link creation has not been run.
+
+In round 4 both reviewers approved `40dec40` and confirmed G-5 was
+resolved. No open review findings remain for this delivery.
+
+## 4d verification
+
+The first delivery covers collections, text, command-line options, the
+test harness, streams and directory operations. Through `40dec40` the
+tracked Blood source including tests shrank by 42,014 lines, from
+743,486 to 701,472. The remaining library under `compiler/go` accounts
+for 73,146 lines, down from 119,290.
+The name describes the API it implements. Both builds use Blood alone.
+
+On macOS all 60 native tests and 44 tooling tests passed. A fresh
+workspace check took 16.07 seconds. Lint still exits with 475 inherited
+warnings, four sleeps in tests and 471 unused locals. No new warnings.
+The CLI release build took 114.80 seconds and peaked at 7,626 MiB.
+Its digest matched the previous build before the link fixture change.
+The verifier took 127.49 seconds and peaked at 7,577 MiB. Both build
+memory figures are sampled sums for the process tree.
+
+The CLI matched 4c on 34 probes and six directory cases. All 71
+argument and package comparisons across both executables matched.
+The verifier passed the direct filetree test, 22 interoperability
+checks and four sharding checks. The 23 baseline packages matched
+on every outcome, including 5,730 passes and 489 expected skips.
+The complete package run took 245.80 seconds. All eight Kotlin reports
+matched the frozen results for 7,740 box and 11,608 diagnostic cases
+in 214.70 seconds. The original [differences from JetBrains Kotlin](BASELINES.md#jetbrains-test-data)
+remain part of that baseline.
+
+Linux ran all 60 native tests and 44 tooling tests, checked the CLI and
+verifier and built the release verifier. The direct filetree test and
+14 cases covering integer conversions, the concurrent map, JVM strings,
+language features and types passed. Twenty further runs of the concurrent
+map test also passed. Removed the 3.2 GiB staging directory.
+
+### Server checks on the first 4d delivery
+
+We alternated 24 requests per release on the 30-file fixture, ran the
+compiled program on the JVM each time and excluded the first three
+requests per release from the medians.
+
+| Release | Wall (ms) | CPU (ms) | Peak (MiB) | Growth (MiB) |
+| --- | ---: | ---: | ---: | ---: |
+| 4c | 317.5 | 664.6 | 766.9 | 2.2 |
+| 4d | 316.2 | 659.7 | 763.8 | 3.0 |
+
+The previous pair measured 336.4 and 343.5 ms respectively. The order
+reversed between runs, so these measurements show no clear speedup.
+Both larger compilations succeeded. Buffered input, diagnostics,
+classpath changes, end of input and malformed JSON passed. The syntax
+error check started with seven threads, ended with six and peaked at seven.
+
+### Android checks on the first 4d delivery
+
+All nine [pinned debug builds](INDEPENDENCE.md#android-results) used the
+same release CLI. We verified the executable digest and fresh output on
+all 486 Kotlin tasks covering 12,054 file inputs. The builds produced 17
+APKs including splits. The usual generators remained enabled. Separate
+probes confirmed that the audit rejects a successful build with two
+compiler fallbacks, missing generation and unsupported plugin settings.
+
+Across 207 unit-test tasks, every test and assertion matched the
+JetBrains Kotlin 2.5.0 reference and 4c. There were 15,144 passes,
+19 skips and five known failures. Both [Tasks](BASELINES.md#tasks)
+timestamp assertions matched. The three [Now in Android](BASELINES.md#now-in-android)
+failure images matched the reference byte for byte. Gallery has no tests.
+
+Seven apps produced APKs identical to 4c. Mihon includes the build time.
+Blixt matched on 1,714 class files, 19 Kotlin module files and 28 DEX
+files. Only `resources.arsc` differed among the 1,297 APK entries.
+
+Each row is one Gradle run including unit tests. The peak is sampled
+resident memory across the launched process tree. Separate daemons may
+fall outside the sample.
+
+| App | Kotlin tasks | Wall (s) | Peak (MiB) |
+| --- | ---: | ---: | ---: |
+| Mihon | 20 | 51.05 | 4,336 |
+| Wikipedia | 4 | 111.40 | 4,877 |
+| LibreTube | 2 | 27.11 | 3,648 |
+| noah | 2 | 62.80 | 4,245 |
+| Fossify Gallery | 1 | 25.63 | 3,857 |
+| Blixt Wallet | 19 | 169.76 | 6,093 |
+| Now in Android | 49 | 99.98 | 5,111 |
+| Tasks | 18 | 165.25 | 5,496 |
+| Element X | 371 | 528.71 | 7,093 |
+
+All nine apps opened on Android 16 with empty startup crash logs. We
+checked the first screen only. Wikipedia opened through its main
+activity. The device helper reported a session conflict for Blixt, so
+we verified the session and reinstalled only its regtest APK with ADB.
+It opened to the peer prompt. We stopped before creating a wallet.
+Neither held-out trial was repeated.

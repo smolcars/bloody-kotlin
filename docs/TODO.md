@@ -629,7 +629,7 @@ Use the [migration checklist](NATIVE.md) for individual tasks and evidence.
   compiler comparisons and nine app builds, test comparisons and
   launches passed. The library has 33,630 lines left.
 - [x] 4d · Replace integer and Boolean conversion and numeric error handling.
-- [ ] 4d · Replace floating-point parsing, formatting and decimal rounding.
+- [x] 4d · Replace floating-point parsing, formatting and decimal rounding.
 - [ ] 4d · Finish the [remaining library work](NATIVE.md#remaining-library-work)
   for formatting, Unicode, regular expressions, time and synchronization.
 - [ ] 4d · Retire the remaining [shared storage and runtime adapters](NATIVE.md#remaining-storage-and-runtime-work).

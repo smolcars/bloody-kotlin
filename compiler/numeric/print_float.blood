@@ -1,0 +1,199 @@
+namespace numeric
+
+pub fn format_float(f: f64, fmt: u8, precision: i64, bits: i64) -> rt.Str needs { rt.Go } {
+    if bits != 32 && bits != 64 {
+        gen.panic_value(rt.Iface { t: typeid.T_string, k: 1, d: lit.s_strconv__illegal_FormatFloat_bitSize.v })
+    }
+    let buf = rt.Slice.make<u8>(0, rt.max_i64(precision + 4, 24))
+    rt.Str.unsafe_of(append_float(buf, f, fmt, precision, bits))
+}
+
+pub fn append_float(dst: rt.Slice<u8>, f: f64, fmt: u8, precision: i64, bits: i64) -> rt.Slice<u8> needs { rt.Go } {
+    rt.gc_enter()
+    defer { rt.gc_leave() }
+    if bits != 32 && bits != 64 {
+        gen.panic_value(rt.Iface { t: typeid.T_string, k: 1, d: lit.s_strconv__illegal_AppendFloat_bitSize.v })
+    }
+    let info = if bits == 32 { binary32 } else { binary64 }
+    let raw = if bits == 32 { std.f32.to_bits(f.to_f32()).to_u64() } else { std.f64.to_bits(f) }
+    let neg = raw >> (info.expbits + info.mantbits) != 0
+    let mask = (1u64 << info.expbits) - 1
+    let implicit = 1u64 << info.mantbits
+    let exp = ((raw >> info.mantbits) & mask).to_i64()
+    let mant = raw & (implicit - 1)
+    if exp == mask.to_i64() {
+        if mant != 0 { return rt.push_str(dst, lit.s_NaN) }
+        if neg { return rt.push_str(dst, lit.s__Inf) }
+        return rt.push_str(dst, lit.s__Inf_2)
+    }
+    if exp == 0 { exp = 1 } else { mant |= implicit }
+    exp += info.bias
+    let exponent = exp - info.mantbits.to_i64()
+    if fmt == 'b' {
+        let out = if neg { dst.push('-') } else { dst }
+        out = append_uint(out, mant, 10).push('p')
+        if exponent >= 0 { out = out.push('+') }
+        return append_int(out, exponent, 10)
+    }
+    if fmt == 'x' || fmt == 'X' {
+        return hex_float(dst, precision, fmt, neg, mant, exp, info.mantbits.to_i64())
+    }
+    let shortest = precision < 0
+    let prec = precision
+    let buf: [u8; 24] = [0; 24]
+    if mant == 0 { return render(dst, neg, buf[0..0], 0, prec, fmt, shortest) }
+
+    // Left-align the mantissa for the common power-of-ten scaler.
+    let shift = 64 - go.math.bits.Len64(mant)
+    let m = mant << shift.to_u64()
+    let e = exponent - shift
+    if shortest {
+        let (d, p) = short_float(m, e, info)
+        let (point, count) = decimal_digits(mut buf, d, p)
+        match fmt {
+            'e' | 'E' => { prec = rt.max_i64(count - 1, 0) }
+            'f' => { prec = rt.max_i64(count - point, 0) }
+            'g' | 'G' => { prec = count }
+            _ => {}
+        }
+        return render(dst, neg, buf[0..count.to_u64()], point, prec, fmt, true)
+    }
+    let count = 1i64
+    match fmt {
+        'f' => {
+            count = if exp >= 0 { 1 + log10Pow2(1 + exp) + prec } else { 1 + prec - log10Pow2(-exp) }
+        }
+        'e' | 'E' => { count = prec + 1 }
+        'g' | 'G' => {
+            if prec == 0 { prec = 1 }
+            count = prec
+        }
+        _ => {}
+    }
+    if count <= 18 {
+        let point = 0i64
+        let length = 0i64
+        if count > 0 {
+            let (d, p) = fixedWidthFloat(m, e, count, prec, fmt)
+            if d != 0 {
+                let (pos, size) = decimal_digits(mut buf, d, p)
+                point = pos
+                length = size
+            }
+        }
+        return render(dst, neg, buf[0..length.to_u64()], point, prec, fmt, false)
+    }
+
+    let exact = Decimal {}
+    decimal_assign(mut exact, mant)
+    decimal_shift(mut exact, exponent)
+    match fmt {
+        'e' | 'E' => { decimal_round(mut exact, prec + 1) }
+        'f' => { decimal_round(mut exact, exact.dp + prec) }
+        'g' | 'G' => { decimal_round(mut exact, prec) }
+        _ => {}
+    }
+    render(dst, neg, exact.digits[0..exact.nd.to_u64()], exact.dp, prec, fmt, false)
+}
+
+priv fn decimal_digits(mut buf: [u8; 24], d: u64, p: i64) -> (i64, i64) needs { rt.Go } {
+    let value = d
+    let count = numDigits(d)
+    let i = count
+    while i > 0 {
+        i -= 1
+        buf[i.to_u64()] = '0' + (value % 10).to_u8()
+        value /= 10
+    }
+    let point = count + p
+    while count > 0 && buf[(count - 1).to_u64()] == '0' { count -= 1 }
+    (point, count)
+}
+
+priv fn append_exponent(dst: rt.Slice<u8>, exp: i64) -> rt.Slice<u8> needs { rt.Go } {
+    let out = if exp < 0 { dst.push('-') } else { dst.push('+') }
+    let magnitude = if exp < 0 { -exp } else { exp }
+    if magnitude < 10 { out = out.push('0') }
+    append_int(out, magnitude, 10)
+}
+
+priv fn render(dst: rt.Slice<u8>, neg: bool, s: [u8], point: i64, precision: i64, format: u8, shortest: bool) -> rt.Slice<u8> needs { rt.Go } {
+    let out = dst
+    let prec = precision
+    let fmt = format
+    let nd = s.len().to_i64()
+    if fmt == 'g' || fmt == 'G' {
+        let threshold = prec
+        if prec > nd && nd >= point { threshold = nd }
+        if shortest { threshold = 6 }
+        let exp = point - 1
+        if exp < -4 || exp >= threshold {
+            prec = rt.min_i64(prec, nd) - 1
+            fmt = if fmt == 'g' { 'e' } else { 'E' }
+        } else {
+            if prec > point { prec = nd }
+            prec = rt.max_i64(prec - point, 0)
+            fmt = 'f'
+        }
+    }
+    if fmt != 'e' && fmt != 'E' && fmt != 'f' { return dst.push2('%', fmt) }
+    if neg { out = out.push('-') }
+    if fmt != 'f' {
+        out = out.push(if nd == 0 { '0' } else { s[0] })
+        if prec > 0 {
+            out = out.push('.')
+            for i in 1i64..(prec + 1) {
+                out = out.push(if i < nd { s[i.to_u64()] } else { '0' })
+            }
+        }
+        return append_exponent(out.push(fmt), if nd == 0 { 0 } else { point - 1 })
+    }
+    if point <= 0 { out = out.push('0') }
+    for i in 0i64..point {
+        out = out.push(if i < nd { s[i.to_u64()] } else { '0' })
+    }
+    if prec > 0 {
+        out = out.push('.')
+        for i in 0i64..prec {
+            let j = point + i
+            out = out.push(if j >= 0 && j < nd { s[j.to_u64()] } else { '0' })
+        }
+    }
+    out
+}
+
+/// Align the leading bit above fifteen hex digits, round ties to even
+/// and renormalize if the rounded mantissa crosses a power of two.
+@overflow(wrap)
+priv fn hex_float(dst: rt.Slice<u8>, prec: i64, fmt: u8, neg: bool, mant: u64, exp: i64, bits: i64) -> rt.Slice<u8> needs { rt.Go } {
+    let exponent = if mant == 0 { 0i64 } else { exp }
+    let value = mant << (60 - bits).to_u64()
+    let unit = 1u64 << 60
+    while value != 0 && value & unit == 0 {
+        value <<= 1
+        exponent -= 1
+    }
+    if prec >= 0 && prec < 15 {
+        let drop = (60 - prec * 4).to_u64()
+        let tail = value & ((1u64 << drop) - 1)
+        value >>= drop
+        if (tail | (value & 1)) > (1u64 << (drop - 1)) { value += 1 }
+        value <<= drop
+        if value >= unit * 2 {
+            value >>= 1
+            exponent += 1
+        }
+    }
+    let hex = if fmt == 'X' { lit.s_0123456789ABCDEF } else { lit.s_0123456789abcdef }
+    let out = if neg { dst.push('-') } else { dst }
+    out = out.push3('0', fmt, '0' + (value >> 60).to_u8())
+    value <<= 4
+    let i = 0i64
+    while i < prec || (prec < 0 && value != 0) {
+        if i == 0 { out = out.push('.') }
+        out = out.push(hex.at((value >> 60).to_i64()))
+        value <<= 4
+        i += 1
+    }
+    append_exponent(out.push(if fmt == 'X' { 'P' } else { 'p' }), exponent)
+}

@@ -463,8 +463,18 @@ shared checks.
   - shortcut: one-bit signed parsing of negative overflow preserves the
     previous result of -1 without an error, revisit before adding a
     one-bit caller. All signed integer callers use 64 bits.
-- [ ] Replace floating-point conversion. Compare shortest representations,
-  halfway cases, very long decimals and bit patterns with the previous release.
+- [x] Replace floating-point conversion. [Both widths](../compiler/numeric)
+  use one scanner and one formatter. Scale and round using local typed
+  values and fixed arrays. Keep the immutable powers and shift cutoffs
+  in the shared image. The 69,425 rows above still match `8b2c06e`.
+  A further 1,392 parsing rows and 122,880 formatting rows matched byte
+  for byte. They cover halfway cases, inputs over 1,000 digits, all
+  2,048 binary64 exponent fields and both output widths. TestNumbers
+  checks binary32 and binary64 round trips, signed zero, subnormals,
+  range errors and high-precision rounding. The clean run passed 69
+  native tests, workspace checking, both release builds, 44 Python
+  tests, 46 CLI comparisons and 205 server sessions. Lint still exits
+  1 with 335 inherited warnings.
 - [ ] Replace formatting and logging. Compare diagnostics, command-line
   usage and failure output from the test runner.
 - [ ] Replace the remaining Unicode and regular expression helpers.

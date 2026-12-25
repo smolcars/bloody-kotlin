@@ -1,0 +1,211 @@
+namespace numeric
+
+/// Slow path for long inputs, exact rounding and large fixed precision.
+/// The decimal point is independent of leading and trailing zeros. If we
+/// exhaust the buffer, keep the sticky bit for rounding a later tie.
+@derive(Copy)
+priv struct Decimal {
+    digits: [u8; 800] = [0; 800],
+    nd: i64 = 0,
+    dp: i64 = 0,
+    neg: bool = false,
+    trunc: bool = false,
+}
+
+priv fn Decimal.trim(mut d: Decimal) {
+    while d.nd > 0 && d.digits[(d.nd - 1).to_u64()] == '0' { d.nd -= 1 }
+    if d.nd == 0 { d.dp = 0 }
+}
+
+priv fn decimal_assign(mut d: Decimal, mantissa: u64) {
+    let value = mantissa
+    let count = 0i64
+    while value > 0 {
+        count += 1
+        value /= 10
+    }
+    d.nd = count
+    d.dp = count
+    value = mantissa
+    while count > 0 {
+        count -= 1
+        d.digits[count.to_u64()] = '0' + (value % 10).to_u8()
+        value /= 10
+    }
+    d.trim()
+}
+
+priv fn Decimal.round_up(d: Decimal, keep: i64) -> bool {
+    if keep < 0 || keep >= d.nd { return false }
+    let next = d.digits[keep.to_u64()]
+    if next != '5' || keep + 1 < d.nd { return next >= '5' }
+    // Exact halves round to the even digit.
+    d.trunc || (keep > 0 && (d.digits[(keep - 1).to_u64()] & 1) != 0)
+}
+
+priv fn decimal_round(mut d: Decimal, keep: i64) {
+    if keep < 0 || keep >= d.nd { return }
+    if !d.round_up(keep) {
+        d.nd = keep
+        d.trim()
+        return
+    }
+    let i = keep
+    while i > 0 {
+        i -= 1
+        if d.digits[i.to_u64()] != '9' {
+            d.digits[i.to_u64()] += 1
+            d.nd = i + 1
+            return
+        }
+    }
+    d.digits[0] = '1'
+    d.nd = 1
+    d.dp += 1
+}
+
+@overflow(wrap)
+priv fn Decimal.rounded_integer(d: Decimal) -> u64 {
+    if d.dp > 20 { return 0xffffffffffffffff }
+    let n = 0u64
+    let i = 0i64
+    while i < d.dp {
+        n *= 10
+        if i < d.nd { n += (d.digits[i.to_u64()] - '0').to_u64() }
+        i += 1
+    }
+    if d.round_up(d.dp) { n += 1 }
+    n
+}
+
+priv fn Decimal.before(d: Decimal, cutoff: rt.Str) -> bool needs { rt.Go } {
+    for i in 0i64..cutoff.len() {
+        if i >= d.nd { return true }
+        let c = d.digits[i.to_u64()]
+        if c != cutoff.at(i) { return c < cutoff.at(i) }
+    }
+    false
+}
+
+priv fn decimal_put(mut d: Decimal, i: i64, digit: u64) {
+    if i < 800 {
+        d.digits[i.to_u64()] = '0' + digit.to_u8()
+    } else if digit != 0 {
+        d.trunc = true
+    }
+}
+
+/// For each shift, the leading digits determine which of two possible
+/// lengths the product has. Multiply from right to left in the same array.
+priv fn Decimal.left(mut d: Decimal, bits: u64) needs { rt.Go } {
+    let rule = leftcheats.get().at(bits.to_i64())
+    let extra = rule.delta
+    if d.before(rule.cutoff) { extra -= 1 }
+    let read = d.nd
+    let write = d.nd + extra
+    let carry = 0u64
+    while read > 0 || carry != 0 {
+        if read > 0 {
+            read -= 1
+            carry += (d.digits[read.to_u64()] - '0').to_u64() << bits
+        }
+        write -= 1
+        decimal_put(mut d, write, carry % 10)
+        carry /= 10
+    }
+    d.nd = rt.min_i64(d.nd + extra, 800)
+    d.dp += extra
+    d.trim()
+}
+
+/// Long division by a power of two. After the input runs out the
+/// remainder still contributes fractional digits.
+priv fn Decimal.right(mut d: Decimal, bits: u64) {
+    let mask = (1u64 << bits) - 1
+    let read = 0i64
+    let write = 0i64
+    let carry = 0u64
+    while read < d.nd || carry != 0 {
+        carry *= 10
+        if read < d.nd { carry += (d.digits[read.to_u64()] - '0').to_u64() }
+        read += 1
+        let digit = carry >> bits
+        carry &= mask
+        if write == 0 && digit == 0 {
+            d.dp -= 1
+            continue
+        }
+        decimal_put(mut d, write, digit)
+        write += 1
+    }
+    d.nd = rt.min_i64(write, 800)
+    d.trim()
+}
+
+priv fn decimal_shift(mut d: Decimal, distance: i64) needs { rt.Go } {
+    if d.nd == 0 { return }
+    // At most 60 bits per step so 10 * carry + digit fits in a u64.
+    let remaining = distance
+    while remaining > 0 {
+        let n = rt.min_i64(remaining, 60)
+        d.left(n.to_u64())
+        remaining -= n
+    }
+    while remaining < 0 {
+        let n = rt.min_i64(-remaining, 60)
+        d.right(n.to_u64())
+        remaining += n
+    }
+}
+
+/// Approximate log2(10^n) from below. Larger steps still converge,
+/// but limit the shift to stay within the carry bound.
+priv fn shift_distance(n: i64) -> i64 {
+    if n >= 9 { return 27 }
+    let distances = [1i64, 3, 6, 9, 13, 16, 19, 23, 26]
+    distances[n.to_u64()]
+}
+
+priv fn decimal_as_float(mut d: Decimal, info: FloatInfo) -> (f64, rt.numbers.Status) needs { rt.Go } {
+    let sign = if d.neg { 1u64 << (info.mantbits + info.expbits) } else { 0u64 }
+    let max = (1i64 << info.expbits.to_i64()) - 1
+    let inf = sign | (max.to_u64() << info.mantbits)
+    if d.nd == 0 || d.dp < -330 { return (unpack_float(info, sign), .Ok) }
+    if d.dp > 310 { return (unpack_float(info, inf), .Range) }
+
+    // Normalize into [0.5, 1), then fix the exponent for subnormals.
+    let exp = 0i64
+    while d.dp > 0 {
+        let step = shift_distance(d.dp)
+        decimal_shift(mut d, -step)
+        exp += step
+    }
+    while d.dp < 0 || (d.dp == 0 && d.digits[0] < '5') {
+        let step = shift_distance(-d.dp)
+        decimal_shift(mut d, step)
+        exp -= step
+    }
+    exp -= 1
+    if exp < info.bias + 1 {
+        decimal_shift(mut d, exp - (info.bias + 1))
+        exp = info.bias + 1
+    }
+    if exp - info.bias >= max { return (unpack_float(info, inf), .Range) }
+
+    decimal_shift(mut d, info.mantbits.to_i64() + 1)
+    let mant = d.rounded_integer()
+    let implicit = 1u64 << info.mantbits
+    if mant == implicit * 2 {
+        mant >>= 1
+        exp += 1
+        if exp - info.bias >= max { return (unpack_float(info, inf), .Range) }
+    }
+    if mant & implicit == 0 { exp = info.bias }
+    let bits = sign | (mant & (implicit - 1)) | ((exp - info.bias).to_u64() << info.mantbits)
+    (unpack_float(info, bits), .Ok)
+}
+
+priv fn unpack_float(info: FloatInfo, bits: u64) -> f64 {
+    if info.mantbits == 23 { return std.f32.from_bits(bits.to_u32()).to_f64() }
+    std.f64.from_bits(bits)
+}

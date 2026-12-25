@@ -476,7 +476,8 @@ shared checks.
   tests, 46 CLI comparisons and 205 server sessions. Lint still exits
   1 with 335 inherited warnings.
 - [x] Use Blood bit operations, wide multiplication and float intrinsics.
-  Keep explicit [JVM remainder, NaN and binary scaling](../rt/numbers/math.blood).
+  Keep explicit [JVM remainder and NaN](../rt/numbers/math.blood).
+  The general scanner also used a power-of-two scaling helper at this step.
   The old and new implementations returned identical bits on 4,076
   combinations of values and exponents including infinities, NaNs,
   subnormals and signed zero. All 193,697 numeric rows, 46 CLI cases
@@ -494,8 +495,26 @@ shared checks.
   packages passed 248 cases with five inherited skips. The 46 CLI cases
   and 205 server sessions matched. Lint still exits 1 with 324 inherited
   warnings.
-- [ ] Replace formatting and logging. Compare diagnostics, command-line
-  usage and failure output from the test runner.
+- [x] Read numeric prefixes and source positions [directly](../rt/numbers/scan.blood).
+  The five callers need only a seed or line number, or all four fields
+  of a decimal span. They retain a valid first field when a column is
+  missing, or reject an incomplete span. All 4,352 inputs matched the
+  old reader. Running all malformed inputs in one untraced process
+  exhausted the old scanner's recovery threads. The comparison used
+  34 processes of 128 inputs each. The new reader starts no threads.
+  Removed the scanner's power-of-two helper and error mutation. TestNumbers
+  checks those exponent boundaries and complete tokens through live parsers.
+- [x] Report fatal conformance errors with a single timestamped write.
+  All 14 failure paths matched the previous release on exit code, stdout
+  and message bytes. Checked each UTC timestamp against the invocation
+  interval. All 72 native tests, 44 Python tests, workspace checking
+  and both release builds passed. Six packages matched 2,603 passes
+  and 455 inherited skips. The 71 flag probes, 46 CLI comparisons and
+  205 server sessions matched. Lint still exits 1 with 312 inherited warnings.
+- [ ] Replace diagnostic quoting and the test corpus literal reader.
+  Compare printable ranges, escaping and malformed input.
+- [ ] Replace formatting. Compare diagnostics, command-line usage and
+  failure output from the test runner.
 - [ ] Replace the remaining Unicode and regular expression helpers.
   Compare case folding, malformed text, empty matches and test filters.
 - [ ] Migrate time, cancellation and synchronization. Include worker

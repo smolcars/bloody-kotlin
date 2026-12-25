@@ -633,6 +633,7 @@ Use the [migration checklist](NATIVE.md) for individual tasks and evidence.
 - [x] 4d · Replace the math and bit operations used by both compiler builds.
 - [x] 4d · Move seeded fixture generation and conformance sampling into the test harness.
 - [x] 4d · Encode cache keys and JVM method names directly and retire the unused codecs (G-3).
+- [x] 4d · Parse seeds and source positions directly and report runner errors without the logger.
 - [ ] 4d · Finish the [remaining library work](NATIVE.md#remaining-library-work)
   for formatting, Unicode, regular expressions, time and synchronization.
 - [ ] 4d · Retire the remaining [shared storage and runtime adapters](NATIVE.md#remaining-storage-and-runtime-work).

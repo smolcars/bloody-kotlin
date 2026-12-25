@@ -328,9 +328,21 @@ shared checks.
 
 ### Remaining library work
 
-- [ ] Replace slash and host path operations, globbing and symlink
-  resolution. Compare the compiler's file list, diagnostics and output
-  for relative paths, path lists, missing files and link cycles.
+- [x] Share a byte-oriented path implementation across host and
+  slash-only callers. Borrow the parts of each join. Keep Windows volume,
+  device, separator and quoting rules explicit. Remove both packed path
+  buffers and the duplicate separator settings from the callers.
+  On macOS all 61 native tests, workspace checking, 34 CLI probes and
+  12 directory and path comparisons with `330b400` passed. These include
+  a link cycle, a missing target, relative paths, classpath lists and a
+  rejected empty classpath entry. Compare exit status, both output streams,
+  emitted file names and every file digest.
+  An isolated test compared 6,859 input names per style with the old
+  code. It caught a protected Windows root after removing a component
+  ending in two dots. Preserve that spelling. All 13,718 comparisons
+  passed after the fix. These are lexical tests on a Mac.
+- [ ] Replace glob expansion and symlink resolution. Test selection order,
+  malformed patterns, relative targets and link cycles directly.
 - [ ] Move file, process and environment ownership out of `go.os` and
   its syscall helpers. Check short I/O, close on recovery, exit status,
   cancellation and pipe cleanup with the verifier's JVM subprocesses.

@@ -2,7 +2,7 @@ import kotlin.coroutines.*
 @JvmInline value class Any1(val x: Any)
 @JvmInline value class Int1(val x: Int)
 @JvmInline value class Gen1<A>(val x: A)
-interface Box<T> { val value: T; var item: T; fun get(): T; fun put(x: T): String; fun two(n: Int, x: T): T; fun T.ext(o: T): String; var T.prop: T; suspend fun wait(x: T): T }
+interface Box<T> { val value: T; var item: T; fun get(): T; fun put(x: T): String; fun two(n: Int, x: T): T; fun T.ext(o: T): String; var T.prop: T; suspend fun wait(x: T): T; fun def(x: T): T = x }
 class Impl<T>(override val value: T) : Box<T> { override var item = value; override fun get() = item; override fun put(x: T) = "put $x"; override fun two(n: Int, x: T) = x; override fun T.ext(o: T) = "$this/$o"; override var T.prop: T get() = this; set(v) { println("prop $this $v") }; override suspend fun wait(x: T) = x }
 class DelegatedGeneric<T>(b: Box<T>) : Box<T> by b
 
@@ -26,7 +26,7 @@ class ResultContinuation(c: Continuation<Result<Int>>) : Continuation<Result<Int
 class ResultLazyWritten(override val value: Result<Int>) : Lazy<Result<Int>> { override fun isInitialized() = true }
 
 fun co(f: suspend () -> Any?): Any? { var r: Any? = "none"; f.startCoroutine(Continuation(EmptyCoroutineContext) { r = it.getOrThrow() }); return r }
-fun <T> generic(b: Box<T>, x: T) = with(b) { println("$value ${get()}"); item = x; println("$item ${put(x)} ${two(1, x)} ${x.ext(x)}"); x.prop = x; println("${x.prop} ${co { wait(x) }}") }
+fun <T> generic(b: Box<T>, x: T) = with(b) { println("$value ${get()}"); item = x; println("$item ${put(x)} ${two(1, x)} ${x.ext(x)} ${def(x)}"); x.prop = x; println("${x.prop} ${co { wait(x) }}") }
 fun results(b: Box<Result<Int>>, x: Result<Int>) = with(b) { println("$value ${get()}"); item = x; println("$item ${put(x)} ${two(1, x)} ${x.ext(x)}"); x.prop = x; println("${x.prop} ${co { wait(x) }}") }
 fun main() {
   val r = Result.success(1); val s = Result.success(2); val a = Any1("a"); val b = Any1("b")

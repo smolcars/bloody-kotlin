@@ -297,6 +297,15 @@ shared checks.
   tests passed. Checked both the compiler and the Linux verifier.
   Lint reported 475 inherited warnings and no new warning classes.
 
+- [x] Give all 39 directory visitors typed arguments. A host walk
+  starts with a link check. A rooted filesystem follows a symlink
+  at the root. Both visit sorted entries before descending. Metadata
+  visitors see any listing error on the first visit. Keep the different
+  handling of a skipped directory and a skipped file. Removed three
+  callback dispatchers, the specialized walks and the packed arguments
+  for each visitor. The 59 native tests and workspace check passed.
+  Exercise traversal again with the file operations that use it.
+
 - [ ] Replace the remaining library calls under `compiler/go` by family,
   including files, archives, JSON, concurrency and test services.
   Check failure paths, cleanup and thread shutdown for each.

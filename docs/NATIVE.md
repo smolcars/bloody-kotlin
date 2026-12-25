@@ -390,7 +390,14 @@ shared checks.
   tests, workspace checking and 103 focused verifier cases passed with
   the same two metadata skips. The archive test reads valid output,
   truncates each format and changes one bit of each checksum.
-- [ ] Move ZIP, zlib framing and DEFLATE.
+- [x] Move zlib framing into the archive package. Keep a single buffered
+  source through the trailer and reuse the decoder after reset. All 67
+  native tests and the workspace check passed. The release verifier passed
+  103 focused tests including JDK images and independent zlib streams
+  with and without a preset dictionary. Wrong dictionaries, bad headers,
+  truncation and bad checksums failed as expected. The two metadata skips
+  were unchanged.
+- [ ] Move ZIP and DEFLATE.
   Compare reads and writes of real JARs and reject truncated data.
 - [ ] Move JSON encoding, decoding and streaming. Test server protocol
   framing, duplicate fields, invalid input and the next valid request.

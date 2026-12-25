@@ -631,6 +631,17 @@ shared checks.
     test passed 12 consecutive runs on the development verifier.
     All 91 native and 44 Python tests and workspace checking passed.
     Lint still exited 1 with 210 inherited warnings.
+- [x] Replace the hash wrappers. The [fingerprint package](../compiler/fingerprint)
+  computes the FNV-1a values for Compose keys, Metro names and incremental
+  signatures. It also seeds the keys of the intern tables. Test cache
+  digests use the standard library's SHA-256 through [one helper](../rt/binary/keys.blood).
+  The new code hashes the same fields in the same order, without separators
+  that the old code didn't have. This removed seven type tags and their
+  dispatch cases. The workspace check, 93 native and 44 Python tests and
+  both release builds passed. Lint exited 1 with 210 inherited warnings.
+  All 46 CLI cases, 205 sessions, 1,251 extra requests, 23 packages
+  (5,730 passes, 489 inherited skips), eight Kotlin reports and the
+  server comparison matched.
 - [ ] Inventory remaining reflective and internal helpers, remove unused
   ones and verify any surviving calls against both release entry points.
 

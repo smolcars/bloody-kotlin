@@ -660,8 +660,8 @@ Use the [migration checklist](NATIVE.md) for individual tasks and evidence.
   caches, tools and evidence.
 - [ ] 4d · Retire the [remaining library code](NATIVE.md#remaining-library-work).
   The inventory after synchronization covers 3,964 lines.
-  - [ ] Replace hash wrappers (377 lines). Check seeded cache keys,
-    incremental signatures and compiler test cache digests.
+  - [x] Replace hash wrappers (377 lines) with [native fingerprints](../compiler/fingerprint).
+    Seeded cache keys, incremental signatures and cache digests kept their bytes.
   - [ ] Remove runtime wrappers and profiling adapters (457 lines).
     Compare host selection, retention, stack output and profile records.
     - [ ] Reject unsupported `-blockprofile` explicitly. On both the

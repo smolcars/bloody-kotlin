@@ -30,13 +30,47 @@ before changing the pinned behavior.
 
 - [x] Build seven more apps to see what breaks: DuckDuckGo, Signal,
   Thunderbird, WordPress, bitchat, Bluesky and Mattermost. Ours built 701 of
-  their 844 modules.
+  their 844 modules. JetBrains built the rest, so the later modules could be
+  tried too.
 - [x] Fix the code that compiled but then crashed or did something else, and
   the seven causes behind most of the valid code ours rejected. The small
   programs that showed these bugs are in [tests/cases](../tests/cases).
   [compare_cases.py](../tools/compare_cases.py) runs them with both compilers.
-- [ ] Build the seven apps again and list what is left. The smaller causes
-  and more compiler plugins each need a go-ahead.
+- [x] Build the seven apps again and list what is left. No app builds with
+  ours alone yet.
+
+  | App | Before | Now | Modules |
+  | --- | ---: | ---: | ---: |
+  | DuckDuckGo | 288 | 313 | 322 |
+  | Mattermost | 30 | 33 | 36 |
+  | Signal | 79 | 86 | 96 |
+  | Thunderbird | 265 | 288 | 322 |
+  | bitchat | 9 | 9 | 12 |
+  | WordPress | 7 | 8 | 11 |
+  | Bluesky | 23 | 23 | 45 |
+  | Total | 701 | 760 | 844 |
+
+  No test that JetBrains passes failed. DuckDuckGo's 7,952 app tests didn't
+  run, because the Metro plugin in JetBrains' compiler rejects modules that
+  ours built.
+- [ ] Fix the smaller causes, about 40. Needs a go-ahead. bitchat has two left:
+  `?:` between two number types, and a quote inside a name in backticks.
+  Mattermost has four. The ones that several apps share are a private Java
+  field chosen over its public getter, smart casts and `Unit?`, type
+  inference, line breaks the parser misses and an object called like a
+  function.
+- [ ] Support more compiler plugins. Needs a go-ahead. Pika blocks all 22
+  modules left in Bluesky, kapt and All-open block WordPress, and Thunderbird
+  has a plugin of its own.
+- [ ] Fix the older bugs that the reviews found. Needs a go-ahead.
+  - An error found while an argument is only being tried is lost, so a private
+    function can be called.
+  - A generic call as an argument, `add(mutableListOf(1))`, is judged without
+    its expected type and can pick another function.
+  - A number for a `Comparable<Long>`, or `1u` for a `Comparable<UByte>`, is
+    rejected or picks another function.
+  - A library class that overrides an extension function with default values
+    has to be given all of them.
 - [ ] Reject version annotations that go backwards. JetBrains 2.5.0 rejects
   the example below because the second version is lower than the first. Ours
   accepts it. Pin the diagnostic, cover the opposite order and recheck the
@@ -106,6 +140,6 @@ Resolve findings before the closing push, with a maximum of four rounds.
 
 The [Linux workflow](../.github/workflows/ci.yml) runs the native tests,
 the workspace check and the Python tests. Changes to documentation alone
-don't start it. Keep the job under 56 seconds. The last run took 46 seconds
-(0.77 runner minutes). Release builds, comparisons, server measurements and
+don't start it. Keep the job under 56 seconds. The last run took 56 seconds
+(0.93 runner minutes), 46 of them for the tests and the check. Release builds, comparisons, server measurements and
 app tests stay local.

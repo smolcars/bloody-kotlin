@@ -94,7 +94,7 @@ python3 tools/compare_kotlin.py "${KOTLIN_SOURCE:?}"
 Run `blood lint` separately and inspect all warnings. To focus on a
 package, use a command such as `python3 tools/compare_packages.py cmd/kc`.
 Run `python3 tools/compare_packages.py filetree` to check directory
-traversal, wildcard expansion, links and exclusive copies directly. The
+traversal, wildcard expansion, links, copies and environment snapshots. The
 full run includes these tests in addition to the 23 original packages. It also tests
 interop, sharding and rejection of collection
 through an unrooted caller. A missing dependency that causes another

@@ -349,8 +349,14 @@ shared checks.
   version on 98,304 pattern and name pairs across both separator styles.
   The filetree tests cover selection order, malformed patterns, relative
   targets, missing targets and link cycles on disk.
-- [ ] Move file, process and environment ownership out of `go.os` and
-  its syscall helpers. Check short I/O, close on recovery, exit status,
+- [x] Give the compiler one locked environment and hand a separate
+  snapshot to each child. Map native status values at the host boundary.
+  Remove the indirect test logger and environment dispatch. All 62 native
+  tests and the workspace check passed. The release verifier passed 42
+  focused cases including empty, invalid, replaced and unset variables
+  and mutation of a snapshot. All 46 release CLI comparisons matched.
+- [ ] Move file and process ownership out of `go.os`.
+  Check short I/O, close on recovery, exit status,
   cancellation and pipe cleanup with the verifier's JVM subprocesses.
 - [ ] Move ZIP, compression, byte order, binary encodings and checksums.
   Compare reads and writes of real JARs and reject truncated data.

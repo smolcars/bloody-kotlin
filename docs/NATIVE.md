@@ -578,8 +578,23 @@ shared checks.
   both release builds and 44 Python tests passed. Lint exited 1 with
   268 inherited warnings. All 46 CLI probes, 205 sessions, 1,251 extra
   requests and nine package comparisons matched (529 passes, five skips).
-- [ ] Migrate time, cancellation and synchronization. Include worker
-  shutdown, cleanup after skips and failures, and concurrent writes.
+- [x] Use [clock values](../rt/clock), [durations](../rt/duration)
+  and [one-shot timers and cancellation tokens](../compiler/schedule).
+  The old and new implementations agreed on 65,536 pairs of DOS date
+  and time fields, 65,536 intervals, 26 boundary cases and 2,048
+  timestamp samples per zone. The comparison ran on macOS and Linux
+  in UTC, New York, Kathmandu, Berlin and Lord Howe. The Windows
+  local-time call compiled to target IR. It has not run on Windows.
+  The [process test](../compiler/files/process_test_.blood) reproduced
+  a pending channel wait after stopping a timer on the previous build.
+  The timer queue now removes a pending event under its lock and
+  completes any poll for a buffered tick. Ten consecutive process runs
+  passed, including manual cancellation racing a deadline. The startup
+  image lost another 680 bytes without moving other values.
+  All 86 native and 44 Python tests, workspace checking and both release
+  builds passed. Lint exited 1 with 223 inherited warnings. The 46 CLI
+  cases, 205 sessions, 1,251 extra requests and 11 focused packages
+  matched (1,405 passes and five inherited skips).
   - [x] Release a child start's cancellation poll immediately (G-1).
     Three consecutive starts with a live context and an invalid child
     environment left a pending wait in the calling thread. The release
@@ -587,6 +602,8 @@ shared checks.
     then passed ten times, including cancellation before and after
     startup and checking pipe cleanup. All 67 native tests, workspace
     checking and 44 Python tests passed. Lint remained at 344 warnings.
+- [ ] Migrate synchronization. Include worker shutdown, cleanup after
+  skips and failures, concurrent writes and one-time initialization.
 - [ ] Inventory remaining reflective and internal helpers, remove unused
   ones and verify any surviving calls against both release entry points.
 

@@ -647,8 +647,11 @@ Use the [migration checklist](NATIVE.md) for individual tasks and evidence.
 - [x] 4d · Migrate the regular expressions used by the compiler and tests.
   Compare captures and replacements against the previous engine, and
   compare selection by the verifier’s independent test-name filters.
-- [ ] 4d · Continue the [remaining library work](NATIVE.md#remaining-library-work)
-  for time, synchronization, reflection and internal helpers.
+- [x] 4d · Replace timestamps, duration parsing, timers and cancellation.
+  Check local time on two platforms and clear stopped timers’ pending waits.
+- [ ] 4d · Replace shared maps, locks, atomic cells and worker groups.
+- [ ] 4d · Check the [remaining library work](NATIVE.md#remaining-library-work)
+  for reflection and internal helpers.
 - [ ] 4d · Retire the remaining [shared storage and runtime adapters](NATIVE.md#remaining-storage-and-runtime-work).
   Keep traced tables until their keys and values can survive collection
   without the old storage. Repeat full verification before closing Phase 4.

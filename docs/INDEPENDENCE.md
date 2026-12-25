@@ -21,6 +21,7 @@ history for comparison.
 | Byte buffers and input | [byteio](../compiler/byteio) owns buffers and cursors. [Scanning](../rt/scan.blood) and [UTF-8](../rt/utf8.blood) operate on borrowed bytes. |
 | Errors and streams | [failures](../compiler/failures) owns messages, joined errors and typed lookup. [streams](../compiler/streams) owns buffered I/O, line scanning and bounded reads from borrowed sources. |
 | Files | [Directory walks](../compiler/files/walk.blood) take borrowed visitors. A callback receives the path, entry and error directly. [Directory copies](../compiler/files/copy.blood) and [file information](../compiler/files/info.blood) share the same entry and errors. |
+| Time and cancellation | [Clock values](../rt/clock) keep calendar and elapsed time separate. [Durations](../rt/duration) read and print intervals. [Timers and cancellation tokens](../compiler/schedule) govern deadlines and child processes. |
 | Host integration | [Paths](../rt/paths), [descriptors](../compiler/host/descriptors.blood), [environment snapshots](../compiler/host/environment.blood) and [child processes](../compiler/host/process.blood) |
 | Classpath archives | [ZIP and DEFLATE](../compiler/archive) read JARs and JDK images using [binary operations](../rt/binary). |
 | Server protocol | [protocol](../compiler/protocol) reads and writes JSON lines. The verifier owns [analysis record encoding](../compiler/analysis/records_test_.blood). |

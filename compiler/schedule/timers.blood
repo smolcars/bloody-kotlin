@@ -1,0 +1,131 @@
+namespace schedule
+
+/// The queue occupies its existing traced global slots. All edits hold
+/// LOCK. A nil queue means no worker, while an empty allocated queue
+/// still belongs to the worker finishing its last wakeup.
+priv const LOCK: rt.Ptr<u32> = rt.Ptr<u32> { h: 768585 }
+priv const QUEUE: rt.Ptr<rt.Slice<Timer>> = rt.Ptr<rt.Slice<Timer>> { h: 768586 }
+priv const CHANGED: rt.Ptr<u32> = rt.Ptr<u32> { h: 768588 }
+
+@repr(C)
+@derive(Copy)
+priv struct Event {
+    deadline: i64,
+    callback: rt.Func,
+    channel: rt.Chan<rt.clock.Stamp>,
+}
+
+@repr(transparent)
+@derive(Copy, Eq)
+pub struct Timer { h: u32 = 0 }
+
+pub fn Timer.is_nil(timer: Timer) -> bool { timer.h == 0 }
+
+priv fn event(timer: Timer) -> Event needs { rt.Go } {
+    rt.load<Event>(rt.addr(timer.h))
+}
+
+pub fn Timer.channel(timer: Timer) -> rt.Chan<rt.clock.Stamp> needs { rt.Go } {
+    event(timer).channel
+}
+
+priv fn wake_worker() needs { rt.Go } {
+    let _ = rt.atomic_add_u32(CHANGED.addr(), 1)
+    rt.native.wake_word(CHANGED)
+}
+
+priv fn enqueue(delay: i64, callback: rt.Func, channel: rt.Chan<rt.clock.Stamp>) -> Timer needs { rt.Go } {
+    let now = rt.native.nano()
+    let delta = std.num.max(0i64, delay)
+    let deadline = if now > std.i64.MAX - delta { std.i64.MAX } else { now + delta }
+    let id = rt.typed(std.mem.size_of<Event>(), rt.Str.of("011"))
+    rt.store<Event>(rt.addr(id), Event { deadline, callback, channel })
+    let timer = Timer { h: id }
+
+    rt.mutex_lock(LOCK.addr())
+    defer { rt.mutex_unlock(LOCK.addr()) }
+    let list = QUEUE.get()
+    let idle = list.is_nil()
+    let i = list.len()
+    list = list.push(timer)
+    while i > 0 && event(list.at(i - 1)).deadline > deadline {
+        list.set(i, list.at(i - 1))
+        i -= 1
+    }
+    list.set(i, timer)
+    QUEUE.set(list)
+    if idle { rt.go(rt.Func.of(719, 0)) } else if i == 0 { wake_worker() }
+    timer
+}
+
+pub fn after_call(delay: i64, callback: rt.Func) -> Timer needs { rt.Go } {
+    enqueue(delay, callback, rt.Chan<rt.clock.Stamp> {})
+}
+
+pub fn start(delay: i64) -> Timer needs { rt.Go } {
+    enqueue(delay, rt.Func {}, rt.Chan.make<rt.clock.Stamp>(1))
+}
+
+pub fn after(delay: i64) -> rt.Chan<rt.clock.Stamp> needs { rt.Go } {
+    start(delay).channel()
+}
+
+priv fn remove(list: rt.Slice<Timer>, index: i64) needs { rt.Go } {
+    let last = list.len() - 1
+    for i in index..last { list.set(i, list.at(i + 1)) }
+    list.set(last, Timer {})
+    QUEUE.set(list.sub(0, last))
+}
+
+/// Stop wins before dispatch or while a delivered tick remains buffered.
+/// Complete the channel poll here, even when the caller never polls again.
+pub fn Timer.stop(timer: Timer) -> bool needs { rt.Go } {
+    if timer.is_nil() { rt.panic(lit.s_time__Stop_called_on_uninitialized_Timer) }
+    rt.mutex_lock(LOCK.addr())
+    defer { rt.mutex_unlock(LOCK.addr()) }
+    let list = QUEUE.get()
+    for i in 0i64..list.len() {
+        if list.at(i) == timer {
+            remove(list, i)
+            if i == 0 { wake_worker() }
+            return true
+        }
+    }
+    let channel = timer.channel()
+    if channel.is_nil() { return false }
+    rt.chan_ticket()
+    let (ready, _, _) = channel.try_receive()
+    rt.chan_ticket()
+    ready
+}
+
+/// Keep the next alarm rooted in QUEUE while parked. A changed generation
+/// prevents sleeping through an insertion or removal at the head.
+pub fn serve() needs { rt.Go } {
+    loop {
+        rt.mutex_lock(LOCK.addr())
+        let list = QUEUE.get()
+        if list.len() == 0 {
+            QUEUE.set(rt.Slice.nil<Timer>())
+            rt.mutex_unlock(LOCK.addr())
+            return
+        }
+        let next = event(list.at(0))
+        let now = rt.native.nano()
+        if next.deadline > now {
+            let generation = rt.atomic_load_u32(CHANGED.addr())
+            rt.mutex_unlock(LOCK.addr())
+            rt.native.wait_word(CHANGED, generation, next.deadline - now)
+            continue
+        }
+        remove(list, 0)
+        if next.channel.is_nil() {
+            rt.go(next.callback)
+        } else {
+            rt.chan_ticket()
+            let _ = next.channel.try_send(rt.clock.now())
+            rt.chan_ticket()
+        }
+        rt.mutex_unlock(LOCK.addr())
+    }
+}

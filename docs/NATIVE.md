@@ -361,8 +361,14 @@ shared checks.
   cancellation before and after start, repeated starts and waits, pipe
   closure and Windows command line quoting. All 62 native tests, workspace
   checking and 43 focused verifier cases passed on the Mac.
-- [ ] Move file handles out of `go.os`. Check short I/O, cursor
-  restoration, close on recovery and file identity.
+- [x] Move file handles out of `go.os`. Use typed access to the
+  descriptor, user count, pending close and cursor locks. Retain the
+  runtime cleanup stack for panic recovery. The test deliberately
+  panics with an active user and a deferred close, checks closed reads
+  and a repeated close, then reopens the file and checks its contents.
+  It also checks EOF on a partial read, restored cursor and file identity.
+  All 62 native tests, workspace checking, five filetree cases and
+  39 related verifier cases passed. The release CLI matched all 46 probes.
 - [ ] Move ZIP, compression, byte order, binary encodings and checksums.
   Compare reads and writes of real JARs and reject truncated data.
 - [ ] Move JSON encoding, decoding and streaming. Test server protocol

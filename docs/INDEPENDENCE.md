@@ -12,7 +12,10 @@ history for comparison.
 | --- | --- |
 | Command line and compile requests | [cmd/kc](../compiler/cmd/kc), [options](../compiler/options) and [driver](../compiler/driver) |
 | Syntax, types, checking and lowering | [syntax](../compiler/syntax), [types](../compiler/types), [check](../compiler/check) and [lower](../compiler/lower) |
-| JVM output | [codegen](../compiler/codegen) and [classfile](../compiler/classfile) |
+| JVM output | [codegen](../compiler/codegen), [classfile](../compiler/classfile) and [inline](../compiler/inline), which copies inline function bodies into their callers |
+| Libraries on the class path | [classpath](../compiler/classpath) indexes JARs and the JDK. [kmeta](../compiler/kmeta) reads and writes Kotlin metadata. [javasrc](../compiler/javasrc) reads Java source files. |
+| Language settings | [langfeat](../compiler/langfeat) lists language features and their versions. [mavenver](../compiler/mavenver) orders Maven versions. |
+| Analysis for tools | [analysis](../compiler/analysis), its [Kotlin API](../compiler/analysis/ka) and [syntax trees](../compiler/psi). [kaops](../compiler/kaops) serves them through the binary interface in [kcabi](../compiler/kcabi). |
 | Numeric literals and diagnostics | [numeric](../compiler/numeric) parses and prints both JVM float widths and reports conversion errors. [numbers](../rt/numbers) handles integer bounds, separators, JVM math and diagnostic positions. |
 | Formatting | [display](../compiler/display) formats arguments and keeps the causes of wrapped errors. [quoted](../rt/quoted) shares printable ranges between diagnostics and test fixtures. |
 | Value-class method names | [types](../compiler/types/value.blood) assembles the mangling input. [Binary keys](../rt/binary/keys.blood) encode the five-byte digest prefix. |
@@ -27,6 +30,8 @@ history for comparison.
 | Classpath archives | [ZIP and DEFLATE](../compiler/archive) read JARs and JDK images using [binary operations](../rt/binary). |
 | Server protocol | [protocol](../compiler/protocol) reads and writes JSON lines. The verifier owns [analysis record encoding](../compiler/analysis/records_test_.blood). |
 | Values of a type known only while running | [inspect](../compiler/inspect) reads the shared type tables. Tree copies, syntax comparison, printing and the tests use it. |
+| Cache keys and profiles | [fingerprint](../compiler/fingerprint) digests cache keys and incremental signatures. [profile](../compiler/profile) writes CPU and memory profiles. |
+| Shared tables | [typeid](../compiler/typeid) names the type tags. [gen](../compiler/gen) holds startup data and maps callback numbers and interface methods to functions. [lit](../compiler/lit) locates string literals. [anon](../compiler/anon) declares unnamed struct types. |
 | Memory and host operations | [rt](../rt) implements handles, roots, goroutines, strings, maps and slices. |
 | Package tests and Kotlin harness | Tests live beside the package they exercise. [cmd/unittest](../compiler/cmd/unittest) selects a package. The [runner](../compiler/harness) executes it. [bench/conformance](../compiler/bench/conformance) runs Kotlin test data. |
 
@@ -39,11 +44,14 @@ file contents, Blood version, build script, entry point, Gradle hook and
 executable are covered by the build records in `bin` under the work folder.
 The checks reject a stale executable. Rebuild both after a compiler edit.
 
-The final export combined the command line, all tests and the conformance
-tool. The two independent exports matched. The `Go:` comments and trace
-labels give the original locations. Names under `typeid` refer to shared
-type tags. The tables in `gen` and `lit` encode method dispatch, initialization
-data, literals and offsets. Preserve the layout when changing types.
+The `Go:` comments and trace labels give the original locations. Callback
+numbers restart for each signature, so the same number means different
+functions in different dispatchers. Removing a type, literal or callback
+leaves a gap and the numbers and offsets of the rest stay the same. The
+[type table](../compiler/gen/data.blood) describes each layout. Keep
+both in step when changing a type. To find code without callers, run
+`blood show --callers` and start from both entry points. A function
+used only by the tests looks unused from the CLI.
 A function can allocate or call other code while holding references, so
 preserve its stack roots and deferred cleanup. The [runtime notes](TRANSLATION.md)
 explain the memory model. The app and conformance checks still use a

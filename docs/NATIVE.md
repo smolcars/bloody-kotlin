@@ -1874,3 +1874,27 @@ conflict. We checked the reported owner against our bound session and
 matched the installed APK's digest to an earlier project run. With approval,
 we reinstalled only the regtest package via ADB and opened it through
 the device helper. No wallet was created. The held-out apps stayed closed.
+
+### Fourth 4d CI run
+
+The [push at `42d009c`](https://github.com/smolcars/bloody-kotlin/actions/runs/51755787801)
+passed in 59 seconds. The job took 56 seconds (0.93 runner minutes),
+meeting the budget and finishing eight seconds below the previous
+job. The workflow and runner were unchanged. All 91 native tests ran
+in about 10.6 seconds, workspace checking took 35.6 seconds and the
+two Python suites passed all 44 tests.
+
+We also measured three alternating pairs of clean local copies on
+macOS, reversing order in the middle pair. Each ran the full suite for
+its revision, including 16 additional native tests in this delivery.
+
+| Step | Version | Median wall (s) | CPU (s) | Peak RSS (MiB) |
+| --- | --- | ---: | ---: | ---: |
+| Native tests | `4dd6e2d` | 5.83 | 13.45 | 2,757 |
+| Native tests | `22bc90f` | 6.59 | 14.45 | 2,680 |
+| Workspace check | `4dd6e2d` | 14.92 | 37.49 | 5,002 |
+| Workspace check | `22bc90f` | 14.36 | 36.54 | 4,865 |
+
+Median combined wall time was 20.75 and 20.95 seconds respectively.
+The new Unicode tables did not increase workspace check time in
+these runs. The comparison includes all four library changes.

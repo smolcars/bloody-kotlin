@@ -613,9 +613,11 @@ Use the [migration checklist](NATIVE.md) for individual tasks and evidence.
   matched the baseline. Removed 42,014 lines of Blood including tests.
   Cleared staging, build outputs, app dependencies and installation
   copies. The work folder measured 54 GiB including caches and evidence.
-- [ ] 4d · Continue [library migration](NATIVE.md#remaining-library-work)
+- [x] 4d · Continue [library migration](NATIVE.md#remaining-library-work)
   with slash and host paths, globbing and symlink resolution. Check
   compiler inputs, errors and output on path lists and link cycles.
+- [ ] 4d · Migrate host operations, including environment snapshots,
+  file handles, subprocesses and pipe lifetimes.
 - [ ] 4d · Retire the remaining [shared storage and runtime adapters](NATIVE.md#remaining-storage-and-runtime-work).
   Keep traced tables until their keys and values can survive collection
   without the old storage. Repeat full verification before closing Phase 4.

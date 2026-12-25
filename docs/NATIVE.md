@@ -341,8 +341,14 @@ shared checks.
   code. It caught a protected Windows root after removing a component
   ending in two dots. Preserve that spelling. All 13,718 comparisons
   passed after the fix. These are lexical tests on a Mac.
-- [ ] Replace glob expansion and symlink resolution. Test selection order,
-  malformed patterns, relative targets and link cycles directly.
+- [x] Replace glob expansion and symlink resolution. Use a stack for
+  wildcard levels and limit link traversal to 255 hops. Both release
+  binaries built. All 62 native tests, workspace checking, 46 CLI and
+  filesystem comparisons, two filetree tests and 39 focused compiler
+  tests passed. On the Mac, the matcher also agreed with the previous
+  version on 98,304 pattern and name pairs across both separator styles.
+  The filetree tests cover selection order, malformed patterns, relative
+  targets, missing targets and link cycles on disk.
 - [ ] Move file, process and environment ownership out of `go.os` and
   its syscall helpers. Check short I/O, close on recovery, exit status,
   cancellation and pipe cleanup with the verifier's JVM subprocesses.

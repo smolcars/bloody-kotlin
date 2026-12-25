@@ -642,6 +642,19 @@ shared checks.
   All 46 CLI cases, 205 sessions, 1,251 extra requests, 23 packages
   (5,730 passes, 489 inherited skips), eight Kotlin reports and the
   server comparison matched.
+- [x] Replace the runtime wrappers. The [CLI](../compiler/cmd/kc/profile.blood)
+  starts and stops CPU and memory profiles itself and one
+  [encoder](../compiler/profile/record.blood) writes their records. Two native
+  tests decode those records. The runtime doesn't track waiting threads, so
+  `-blockprofile` only ever wrote an empty file. It is no longer an option.
+  The probe that failed on the fourth delivery now passes: exit status 2,
+  a diagnostic and no output file. Host selection reads the build target, so
+  the branches for Plan 9, iOS and Android are gone. The workspace check, 95
+  native and 44 Python tests and both release builds passed. Lint exited 1
+  with 204 inherited warnings, down from 210. Two usage lines are the
+  only difference in 46 CLI cases, 205 sessions and 1,251 extra requests.
+  All 23 packages (5,730 passes, 489 inherited skips), eight Kotlin
+  reports and the server comparison matched.
 - [ ] Inventory remaining reflective and internal helpers, remove unused
   ones and verify any surviving calls against both release entry points.
 

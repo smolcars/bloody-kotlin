@@ -662,12 +662,12 @@ Use the [migration checklist](NATIVE.md) for individual tasks and evidence.
   The inventory after synchronization covers 3,964 lines.
   - [x] Replace hash wrappers (377 lines) with [native fingerprints](../compiler/fingerprint).
     Seeded cache keys, incremental signatures and cache digests kept their bytes.
-  - [ ] Remove runtime wrappers and profiling adapters (457 lines).
+  - [x] Remove runtime wrappers and profiling adapters (457 lines).
     Compare host selection, retention, stack output and profile records.
-    - [ ] Reject unsupported `-blockprofile` explicitly. On both the
+    - [x] Reject unsupported `-blockprofile` explicitly. On both the
       third and fourth deliveries a one-file compile exited successfully
-      and wrote an empty file. Check the exit status, diagnostic and
-      absence of an output file. CPU and memory profiles decoded correctly.
+      and wrote an empty file. It is now an unknown option with exit
+      status 2 and no output file. CPU and memory profiles decode correctly.
   - [ ] Retire internal helpers (356 lines). Check path handling,
     deterministic map output, error lookup and unused byte searches.
   - [ ] Replace reflection (2,774 lines). Cover serialization, property

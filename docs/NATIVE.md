@@ -281,8 +281,16 @@ shared checks.
   builds passed 34 CLI probes, 71 argument comparisons, eight packages,
   interop and sharding. Repeat them with the next release build.
 
+- [x] Replace the generic error search with typed lookups for the five
+  error types requested by this compiler. Test identity before custom
+  matching and visit joined errors in depth-first order. Retain the
+  backing reader when borrowing or limiting it. A random read inside a
+  section leaves its stream cursor alone. Removed the discard pool and
+  unused dispatch helpers. All 58 native tests and workspace checking
+  passed on the Mac and Linux. Verify both changes with buffered I/O.
+
 - [ ] Replace the remaining library calls under `compiler/go` by family,
-  including files, archives, JSON, errors, concurrency and test services.
+  including files, archives, JSON, concurrency and test services.
   Check failure paths, cleanup and thread shutdown for each.
 - [ ] Follow the remaining traced values across the flag parser, test
   registry, checker caches, canonical types and saved callbacks. Prove

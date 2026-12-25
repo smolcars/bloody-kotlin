@@ -650,6 +650,8 @@ Use the [migration checklist](NATIVE.md) for individual tasks and evidence.
 - [x] 4d · Replace timestamps, duration parsing, timers and cancellation.
   Check local time on two platforms and clear stopped timers’ pending waits.
 - [x] 4d · Replace shared maps, locks, atomic cells and worker groups.
+  - [x] Signal completion only after the job returns. Test a panic that
+    escapes the worker with recovery outside the job (A-1).
 - [ ] 4d · Verify the fourth delivery against the full compiler baseline,
   the nine Android apps and both reviewers.
 - [ ] 4d · Retire the [remaining library code](NATIVE.md#remaining-library-work).

@@ -603,9 +603,10 @@ shared checks.
     startup and checking pipe cleanup. All 67 native tests, workspace
     checking and 44 Python tests passed. Lint remained at 344 warnings.
 - [x] Migrate synchronization. The [shared cells and locks](../rt/shared)
-  keep eight-byte slots and four-byte handles. The [worker groups and
-  caches](../compiler/parallel) use the same recovery stack as the
-  dispatcher. An immutable index points to replaceable values. Removing
+  keep eight-byte slots and four-byte handles. The [parallel package](../compiler/parallel)
+  uses the dispatcher's recovery stack to release locks and finish
+  one-time initialization. Workers signal completion only after their
+  callbacks return. An immutable index points to replaceable values. Removing
   a key clears the old link before a new insertion can publish its own.
   Ten result signatures share one initialization path. The two tags
   still used for values in interface caches retain their identities.
@@ -620,6 +621,16 @@ shared checks.
   passed. Lint exited 1 with 210 inherited warnings. All 46 CLI cases,
   205 sessions, 1,251 extra requests and 16 focused packages matched
   (1,432 passes, six inherited skips).
+  - [x] Keep a fatal worker from waking its joiner during panic handling
+    (A-1). The first implementation deferred the completion signal.
+    The dispatcher ran it before reporting a fatal error, so the joining
+    thread could use incomplete output. The regression test catches a
+    panic outside the submitted job and checks the outstanding count.
+    It failed before the fix. Now only a worker that returns signals
+    completion, including one that recovers internally. The expanded
+    test passed 12 consecutive runs on the development verifier.
+    All 91 native and 44 Python tests and workspace checking passed.
+    Lint still exited 1 with 210 inherited warnings.
 - [ ] Inventory remaining reflective and internal helpers, remove unused
   ones and verify any surviving calls against both release entry points.
 

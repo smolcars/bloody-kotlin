@@ -450,8 +450,21 @@ shared checks.
   checking. Both Python suites passed (18 and 26 tests). Lint still
   exits 1. Its 340 unused locals and four sleeps in tests all occurred
   in `330b400`, which had 475 warnings.
-- [ ] Replace numeric conversion. Compare signed boundaries, overflow,
-  parsing failures and float round trips with the previous release.
+- [x] Replace integer and Boolean conversion and use typed numeric errors.
+  [Native tests](../rt/numbers/parse_test.blood) cover prefixes, separator
+  placement, saturation and error order. [TestNumbers](../compiler/numeric/numbers_test_.blood)
+  checks both append and format operations, parsing in bases 2 through
+  36, Boolean spellings and diagnostic identity. Compared with `8b2c06e`,
+  11,205 parsing rows, 37,100 integer rows and 21,120 float rows matched
+  byte for byte, including error strings and parsed float bits. All 69
+  native tests, workspace checking, 44 Python tests, 46 CLI comparisons
+  and 205 server sessions passed. Lint still exits 1 with 342 inherited
+  warnings, down from 344.
+  - shortcut: one-bit signed parsing of negative overflow preserves the
+    previous result of -1 without an error, revisit before adding a
+    one-bit caller. All signed integer callers use 64 bits.
+- [ ] Replace floating-point conversion. Compare shortest representations,
+  halfway cases, very long decimals and bit patterns with the previous release.
 - [ ] Replace formatting and logging. Compare diagnostics, command-line
   usage and failure output from the test runner.
 - [ ] Replace the remaining Unicode and regular expression helpers.

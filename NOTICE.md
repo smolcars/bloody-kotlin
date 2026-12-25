@@ -15,7 +15,7 @@ points and platform detection. See the [original patches](https://github.com/smo
 The translated standard library is in `compiler/go`. Adaptations of the
 Go library in `compiler/byteio`, `compiler/failures`, `compiler/files`,
 `compiler/host`, `compiler/options`, `compiler/streams`, `compiler/text`,
-`rt/order.blood`,
+`rt/binary`, `rt/order.blood`,
 `rt/paths`, `rt/scan.blood`, `rt/text.blood` and `rt/utf8.blood`
 also retain the Go license. The runtime includes project changes.
 The shared tables in

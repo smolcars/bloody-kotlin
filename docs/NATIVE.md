@@ -369,7 +369,14 @@ shared checks.
   It also checks EOF on a partial read, restored cursor and file identity.
   All 62 native tests, workspace checking, five filetree cases and
   39 related verifier cases passed. The release CLI matched all 46 probes.
-- [ ] Move ZIP, compression, byte order, binary encodings and checksums.
+- [x] Share typed fixed-width and variable-length integer reads and
+  writes. Remove the reflective writer after switching its four callers
+  in the JDK image fixture to explicit 32-bit writes. All 64 native tests,
+  workspace checking and 46 release comparisons passed. The verifier
+  passed 97 class file, classpath, ABI, metadata and type cases plus
+  five filetree tests. The same two metadata dumps remain skipped.
+- [ ] Move hexadecimal, Base32 and Base64 text conversions.
+- [ ] Move ZIP, compression and checksums.
   Compare reads and writes of real JARs and reject truncated data.
 - [ ] Move JSON encoding, decoding and streaming. Test server protocol
   framing, duplicate fields, invalid input and the next valid request.

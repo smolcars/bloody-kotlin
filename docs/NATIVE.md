@@ -406,7 +406,15 @@ shared checks.
   comparisons and 103 focused tests passed. The same two dumps skipped.
   Python also read the stored ZIP64 fixture. The verifier rejected an
   unsupported method and a truncated ZIP64 size field in modified copies.
-- [ ] Move DEFLATE.
+- [x] Resume DEFLATE reads with a typed choice of block, Huffman
+  symbol, partial backwards copy or stored bytes. Share the initializer
+  with reset and use typed references to the history and code tables.
+  All 67 native tests and checking passed. An isolated release verifier
+  read 260 independent streams from Python zlib and zipfile at levels
+  0 through 9. The 13 inputs include empty, repeated and random data
+  up to 230,176 bytes. Python decoded all 26 outputs and the digests
+  matched the pre-migration writer.
+- [ ] Move the DEFLATE writer.
   Compare reads and writes of real JARs and reject truncated data.
 - [ ] Move JSON encoding, decoding and streaming. Test server protocol
   framing, duplicate fields, invalid input and the next valid request.

@@ -289,6 +289,14 @@ shared checks.
   unused dispatch helpers. All 58 native tests and workspace checking
   passed on the Mac and Linux. Verify both changes with buffered I/O.
 
+- [x] Replace buffered I/O and the four line scanners. Keep incomplete
+  runes across refills and return a pending error after the last byte.
+  Preserve short writes and the first write error. Each scanner borrows
+  a line until the next scan and copies text only on request. Keep the
+  larger limit for JVM subprocess output. All 58 native and 44 tooling
+  tests passed. Checked both the compiler and the Linux verifier.
+  Lint reported 475 inherited warnings and no new warning classes.
+
 - [ ] Replace the remaining library calls under `compiler/go` by family,
   including files, archives, JSON, concurrency and test services.
   Check failure paths, cleanup and thread shutdown for each.

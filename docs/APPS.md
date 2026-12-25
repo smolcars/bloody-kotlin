@@ -74,7 +74,7 @@ With a candidate installed, `--candidate blood` repeats the test on that
 compiler, then forces fallback on both tasks. The audit must reject the
 successful Gradle build.
 
-Home Assistant and StreetComplete were one-time held-out trials at Gate 2.
+Home Assistant and StreetComplete were [tried once](BASELINES.md#held-out-apps).
 Leave them out of subsequent runs.
 
 Each invocation records its own directory in `results`. It contains the

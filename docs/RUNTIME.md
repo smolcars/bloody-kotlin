@@ -1,0 +1,79 @@
+# Runtime and server
+
+How the [runtime](../rt) manages memory, and what to check after changing
+it. Comments in the source have the details. The runtime started as the
+one from [bloody-tsc](https://github.com/smolcars/bloody-tsc/blob/c59089960f0240dcc98a32bc10d7ecee98e83ffc/docs/DESIGN.md).
+
+## Heap
+
+The [heap](../rt/heap.blood) reserves 32 GiB of addresses. A pointer is a
+32-bit handle that counts units of eight bytes. The top 2^24 handles index
+a table of addresses that don't fall on such a unit, for example inside a
+string. The table never drops an entry, and the runtime stops if it fills up.
+
+A normal compile only allocates and never collects. Each thread takes
+memory from its own chunk, and the process returns everything on exit.
+
+## Collection
+
+Server mode and a few tests open a traced scope with `gc_begin`. New
+objects then go to a separate range that the [collector](../rt/gc.blood)
+can sweep. Objects never move. Keep these rules when changing code that
+runs inside a scope.
+
+- Only one goroutine collects, while all other workers are idle or at a
+  known safe wait. Workers must finish their output before they join the
+  idle list.
+- A value that must survive a collection needs a root. Temporary roots
+  form a list. `gc_mark` saves its head and `gc_drop` restores it.
+- Collection stops the process if a calling function holds references
+  without roots.
+- Typed objects carry a layout, so their numeric fields can't keep other
+  objects alive. Untyped storage is scanned for anything that looks like
+  a handle. Put raw data such as filters in a byte slice.
+- Objects boxed under a type tag must match the size and fields in the
+  [shared type table](../compiler/gen/data.blood).
+- After a recovered panic, a helper thread in a scope releases its memory
+  and exits. Outside a scope it waits until the process ends.
+
+A scope holds up to 9 GiB of objects and one object up to 1 GiB. A compile
+that needs more fails.
+
+After changing the layout, run the
+[retention](../compiler/analysis/retain_test_.blood),
+[reuse](../compiler/analysis/ka/retain_test_.blood) and
+[weak reference](../compiler/interop/retention_test_.blood) tests.
+They have caught false references that the other tests missed.
+
+## Server mode
+
+With `-serve` the compiler reads one JSON array of arguments per line and
+answers each with a JSON object. It keeps the libraries it has read and
+collects everything else after each request. The [source](../compiler/cmd/kc/serve.blood)
+describes the protocol.
+
+Memory stays level across requests, but can stay at the size of the
+largest one. Collecting also takes time. In our
+[measurements](../README.md#speed-and-memory) a new process was faster and
+used less memory. The Gradle hook and the conformance checks
+start a new process for each compile.
+
+The server has no timeout for a stuck worker. That is up to the client.
+
+## Server checks
+
+Set up the [verification environment](INDEPENDENCE.md#verification) and
+run this on macOS or Linux from the repository root.
+
+```sh
+python3 tools/check_server.py
+```
+
+It sends 24 compiles of a generated 31-file program to one process, runs
+each result on the JVM and fails if memory keeps growing after the warm-up.
+It also covers a 301-file program, changing class paths, diagnostics,
+broken input and the number of threads after syntax errors.
+
+To compare two versions, keep the older executable outside the checkout
+and pass it with `--baseline`. The order alternates, and the medians leave
+out three warm-up requests.

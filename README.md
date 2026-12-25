@@ -5,21 +5,19 @@ A native Kotlin/JVM compiler for Kotlin 2.5.0, written in
 class files without running on the JVM itself.
 
 We started with [kotlin-compiler-go](https://github.com/barteo/kotlin-compiler-go)
-(`kc`), fixed it on real Android apps and translated it to Blood.
-The [compiler](compiler/) is now maintained directly in Blood. Building
-and testing it requires no Go installation or separate kc checkout.
+(`kc`), fixed it on real Android apps and translated it to Blood. The
+[compiler](compiler/) is now maintained directly in Blood and needs no Go.
 
 > [!WARNING]
 > **This is an experiment. Do not use it for production or release builds.**
 >
 > - **Expect new projects to fail.** It builds the nine apps we fixed it
 >   against. The two apps we held back as a surprise test both failed.
-> - **Limited platform coverage.** The full suite ran on Apple Silicon.
->   Linux x86-64 passed [a subset of checks](docs/NATIVE.md#4d-verification).
->   Windows remains untested.
+> - **Tested on Apple Silicon.** Linux x86-64 passed the native tests and some
+>   of the compiler tests. It has never run on Windows.
 > - **Kotlin 2.5.0 for the JVM and Android only.** No Kotlin/Native, JS or Wasm.
-> - **Server mode is experimental.** Use a fresh process per compile for Android.
->   See [the server checks and limits](docs/NATIVE.md#server-checks).
+> - **[Server mode](docs/RUNTIME.md#server-mode) is experimental.** Use a fresh
+>   process per compile for Android.
 
 ## Status
 
@@ -27,28 +25,13 @@ and testing it requires no Go installation or separate kc checkout.
 | --- | --- |
 | Target Android apps | ✅ 9 of 9 build, and open on an Android 16 emulator |
 | Unit tests in those apps | ✅ All 15,168 outcomes match JetBrains Kotlin |
-| Compiler tests | ✅ All 6,219 outcomes match the Gate 2 baseline |
-| Kotlin conformance reports | ✅ All 8 match the Gate 2 baseline |
-| Held-out Android apps | ❌ 0 of 2 build |
+| Compiler tests | ✅ All 6,219 outcomes match the Go compiler |
+| Kotlin conformance reports | ✅ All 8 match the Go compiler |
+| Two other apps we made no fixes for | ❌ Neither builds |
 
-"Match" includes tests that are skipped or fail on both sides. The Go compiler
-has [known differences from JetBrains Kotlin](docs/BASELINES.md#jetbrains-test-data),
-and this one shares them. See the [independence checks](docs/INDEPENDENCE.md) and [Gate 2 report](docs/GATE2.md).
-
-## How it works
-
-```mermaid
-flowchart LR
-    blood["Blood source<br/>compiler/ and rt/"] --> compiler["bloody-kotlin"]
-    blood --> tests["verify-kotlin"]
-    kt[".kt files"] --> compiler
-    compiler --> classes[".class files"]
-    tests --> reports["Test results"]
-```
-
-Edit the same [Blood source](compiler/) for the CLI and tests. The
-[build script](tools/build_blood.py) selects the entry point in a private
-copy and records the source and executable hashes.
+"Match" includes tests that are skipped or fail on both sides. The Go compiler,
+with our fixes, has a few [known differences from JetBrains Kotlin](docs/BASELINES.md#jetbrains-test-data),
+and this one shares them.
 
 ## Tested apps
 
@@ -72,35 +55,40 @@ The five failures also happen with JetBrains Kotlin. Gallery has no unit
 tests. A file compiled for two targets counts twice. Some apps needed small
 [build adjustments](docs/APPS.md#adjustments-applied-equally), applied to both compilers.
 
-We tried two more apps once each and made no fixes for them:
-
-| Held-out app | Result | Why |
-| --- | --- | --- |
-| [Home Assistant](https://github.com/home-assistant/android) | ❌ Failed | Nine compiler errors in one module, and four lint tests failed |
-| [StreetComplete](https://github.com/streetcomplete/StreetComplete) | ❌ Failed | Needs Kotlin's All-open plugin, which is not supported |
+We also tried two apps once each as a surprise test, without fixing anything
+for them. [Both failed](docs/BASELINES.md#held-out-apps).
+[Home Assistant](https://github.com/home-assistant/android) hit nine compiler
+errors in one module. [StreetComplete](https://github.com/streetcomplete/StreetComplete)
+needs Kotlin's All-open plugin.
 
 ## Speed and memory
 
-These measurements are from [Gate 2](docs/GATE2.md#warm-compiler-measurements),
-before the move to a shared source tree.
-
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/benchmark-dark.svg">
-  <img src="docs/images/benchmark-light.svg" width="760" alt="Bar charts. Compile time: Blood 114 ms, Go 100 ms, JetBrains 1,775 ms. Peak memory: Blood 724 MiB, Go 162 MiB, JetBrains 962 MiB.">
+  <img src="docs/images/benchmark-light.svg" width="760" alt="Bar charts for 301 files. Compile time: Blood 1.7 s started fresh and 2.5 s kept running, JetBrains 21.6 s and 16.2 s. Peak memory: Blood 1,000 MiB and 3,249 MiB, JetBrains 1,872 MiB and 2,559 MiB.">
 </picture>
 
-| Compiler | Compile time | CPU time | Peak memory |
-| --- | ---: | ---: | ---: |
-| **Blood** | 114 ms | 359 ms | 724 MiB |
-| Go (kc) | 100 ms | 303 ms | 162 MiB |
-| JetBrains 2.5.0 | 1,775 ms | 5,207 ms | 962 MiB |
+| Program | Compiler | Compile time | CPU time | Peak memory |
+| --- | --- | ---: | ---: | ---: |
+| 31 files, started fresh | **Blood** | 0.21 s | 0.40 s | 280 MiB |
+| | JetBrains 2.5.0 | 6.23 s | 22.8 s | 676 MiB |
+| 31 files, kept running | **Blood** | 0.32 s | 0.58 s | 717 MiB |
+| | JetBrains 2.5.0 | 1.36 s | 3.9 s | 1,066 MiB |
+| 301 files, started fresh | **Blood** | 1.74 s | 2.97 s | 1,000 MiB |
+| | JetBrains 2.5.0 | 21.6 s | 77.5 s | 1,872 MiB |
+| 301 files, kept running | **Blood** | 2.52 s | 4.65 s | 3,249 MiB |
+| | JetBrains 2.5.0 | 16.2 s | 55.9 s | 2,559 MiB |
 
-These are medians of six runs on a small generated program with 31 files. All
-three compilers were already warmed up and stayed running between compiles.
-At Gate 2 Blood's memory rose from 278 to 925 MiB over nine compiles.
-The current server reclaims request storage. See [the latest measurements
-and tradeoffs](docs/NATIVE.md#server-checks). The numbers above describe
-the earlier compiler and do not predict full Android build times.
+Our Gradle hook starts a fresh compiler for each task by default. JetBrains'
+compiler normally stays running between builds. When ours stays running it
+[cleans up after each compile](docs/RUNTIME.md#server-mode), which costs time
+and memory.
+
+These are medians of 4 to 10 runs on an Apple M4 with 24 GB of memory,
+measured on 25 December 2026 at `a9e927d`. The programs are generated, both
+compilers used four threads, and JetBrains had a 2 GiB heap limit. Every
+result ran correctly on the JVM. Full Android builds gain much less, because
+they spend most of their time on other work.
 
 ## Compiler plugins
 
@@ -114,15 +102,15 @@ the earlier compiler and do not predict full Android build times.
 | All-open | ❌ |
 
 Support covers what the tested apps use, so some options may be missing. In
-strict mode, the Gradle integration stops the build when it finds a plugin
-it does not support.
+strict mode, the Gradle hook stops the build when it finds a plugin it does
+not support.
 
 ## Build the compiler
 
 Put [Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22),
 Clang and Python 3.9 or later on `PATH`. Set `BLOODY_KOTLIN_WORK` to an
-existing absolute directory on a mounted external volume. From this
-checkout run the following commands.
+existing absolute directory on a mounted external volume. Then run this
+from the checkout.
 
 ```sh
 set -eu
@@ -135,8 +123,8 @@ python3 tools/build_blood.py
 "$work/bin/bloody-kotlin" -kotlin-version
 ```
 
-The expected result is `2.5.0`. See the [verification guide](docs/INDEPENDENCE.md)
-for the test executable and its dependencies.
+It should print `2.5.0`. To run the tests, see the
+[maintainer guide](docs/INDEPENDENCE.md#verification).
 
 ## Compile a Kotlin program
 
@@ -160,13 +148,14 @@ To build an Android app, follow the [app instructions](docs/APPS.md).
 
 | Document | What's in it |
 | --- | --- |
-| [Independent build](docs/INDEPENDENCE.md) | Current source layout, checks and results |
-| [Gate 2](docs/GATE2.md) | Original app, compiler and speed results |
-| [Archived patches](https://github.com/smolcars/bloody-kotlin/tree/bfdb101/patches) | Every fix to the Go compiler and how to test it |
-| [Translation](docs/TRANSLATION.md) | How we translated the compiler, and the runtime's limits |
+| [Maintainer guide](docs/INDEPENDENCE.md) | Where the code lives and how to test it |
+| [Runtime and server](docs/RUNTIME.md) | How memory works, server mode and its limits |
 | [Android apps](docs/APPS.md) | How to rebuild the tested apps |
 | [Reference results](docs/BASELINES.md) | JetBrains' results and known failures |
-| [Plan](docs/PLAN.md) | Pinned versions and acceptance criteria |
+| [Plan](docs/PLAN.md) | Pinned versions, remaining work and what a change must pass |
+
+The reports from the original port and the move to Blood are in the
+[archived docs](https://github.com/smolcars/bloody-kotlin/tree/de06aa2/docs).
 
 ## Credits and license
 

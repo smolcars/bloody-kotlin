@@ -166,6 +166,7 @@ def main():
         "TestArchives": "pass",
         "TestProtocol": "pass",
         "TestNumbers": "pass",
+        "TestInputs": "pass",
         "TestWalkAndCopy": "pass",
     }
     interop = package_results((BASELINE / "interop.tsv").read_text().splitlines())["interop"]

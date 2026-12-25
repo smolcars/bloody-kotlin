@@ -483,7 +483,17 @@ shared checks.
   and 205 server sessions matched. All 71 native and 44 Python tests
   passed, along with checking and both release builds. Lint still
   exits 1 with 326 inherited warnings.
-- [ ] Reproduce the seeded test inputs and conformance sampling order.
+- [x] Reproduce the seeded test inputs and conformance sampling order in
+  [the harness](../compiler/harness/inputs.blood). Pass local state to
+  pool operations and shuffle cases directly. Removed the unused dynamic
+  calls and both random source implementations. A private verifier
+  compared 585,728 pairs of fixture indices and shuffle positions with
+  `8b2c06e` across 11 seeds and 13 bounds. Every pair matched. TestInputs
+  covers the transition from 31-bit to 63-bit draws. All 71 native and
+  44 Python tests, both release builds and checking passed. Five focused
+  packages passed 248 cases with five inherited skips. The 46 CLI cases
+  and 205 server sessions matched. Lint still exits 1 with 324 inherited
+  warnings.
 - [ ] Replace formatting and logging. Compare diagnostics, command-line
   usage and failure output from the test runner.
 - [ ] Replace the remaining Unicode and regular expression helpers.

@@ -1,0 +1,174 @@
+namespace display
+
+/// Formatting state belongs to one call. Only Errorf needs the positions
+/// of wrapped errors, including explicit argument reordering.
+@derive(Copy)
+pub struct Printer {
+    out: rt.Slice<u8> = rt.Slice<u8> {},
+    wrapped: rt.Slice<i64> = rt.Slice<i64> {},
+    reordered: bool = false,
+    wrapping: bool = false,
+    erroring: bool = false,
+    panicking: bool = false,
+}
+
+@derive(Copy)
+priv struct Cursor {
+    at: i64 = 0,
+    arg: i64 = 0,
+    valid: bool = true,
+}
+
+priv fn count(s: rt.Str, start: i64, end: i64) -> (i64, bool, i64) needs { rt.Go } {
+    let i = start
+    let value = 0i64
+    while i < end {
+        let c = s.at(i)
+        if c < '0' || c > '9' { break }
+        if value > 1000000 { return (0, false, end) }
+        value = 10 * value + (c - '0').to_i64()
+        i += 1
+    }
+    (value, i > start, i)
+}
+
+/// An index selects the next operand. A malformed index suppresses
+/// extra-argument diagnostics but leaves the next argument unchanged.
+priv fn index(mut p: Printer, mut pos: Cursor, fmt: rt.Str, length: i64) -> bool needs { rt.Go } {
+    if pos.at == fmt.len() || fmt.at(pos.at) != '[' { return false }
+    p.reordered = true
+    pos.at += 1
+    if pos.at + 1 < fmt.len() {
+        let end = pos.at
+        while end < fmt.len() && fmt.at(end) != ']' { end += 1 }
+        if end < fmt.len() {
+            let (n, found, after) = count(fmt, pos.at, end)
+            pos.at = end + 1
+            if found && after == end {
+                if n > 0 && n <= length { pos.arg = n - 1 } else { pos.valid = false }
+                return true
+            }
+        }
+    }
+    pos.valid = false
+    false
+}
+
+priv fn dynamic_count(mut pos: Cursor, args: rt.Slice<rt.Iface>) -> (i64, bool) needs { rt.Go } {
+    pos.at += 1
+    if pos.arg == args.len() { return (0, false) }
+    let value = go.reflect.ValueOf(args.at(pos.arg))
+    pos.arg += 1
+    match value.Kind() {
+        go.reflect.Int | go.reflect.Int8 | go.reflect.Int16 | go.reflect.Int32 | go.reflect.Int64 => {
+            let n = value.Int()
+            if n >= -1000000 && n <= 1000000 { return (n, true) }
+        }
+        go.reflect.Uint | go.reflect.Uint8 | go.reflect.Uint16 | go.reflect.Uint32 | go.reflect.Uint64 | go.reflect.Uintptr => {
+            let n = value.Uint()
+            if n <= 1000000 { return (n.to_i64(), true) }
+        }
+        _ => {}
+    }
+    (0, false)
+}
+
+priv fn field(mut p: Printer, mut pos: Cursor, fmt: rt.Str, args: rt.Slice<rt.Iface>) -> Field needs { rt.Go } {
+    let f = Field {}
+    while pos.at < fmt.len() {
+        match fmt.at(pos.at) {
+            '#' => { f.alternate = true }
+            '0' => { f.zero = true }
+            '+' => { f.plus = true }
+            '-' => { f.left = true }
+            ' ' => { f.space = true }
+            _ => { break }
+        }
+        pos.at += 1
+    }
+    let selected = index(mut p, mut pos, fmt, args.len())
+    if pos.at < fmt.len() && fmt.at(pos.at) == '*' {
+        let (width, ok) = dynamic_count(mut pos, args)
+        if !ok { p.out = rt.push_str(p.out, lit.s____BADWIDTH_) }
+        if width < 0 {
+            f.left = true
+            f.zero = false
+            f.width = -width
+        } else { f.width = width }
+        selected = false
+    } else {
+        let (width, present, end) = count(fmt, pos.at, fmt.len())
+        if selected && present { pos.valid = false }
+        f.width = width
+        pos.at = end
+    }
+    if pos.at + 1 < fmt.len() && fmt.at(pos.at) == '.' {
+        if selected { pos.valid = false }
+        pos.at += 1
+        selected = index(mut p, mut pos, fmt, args.len())
+        if pos.at < fmt.len() && fmt.at(pos.at) == '*' {
+            let (precision, ok) = dynamic_count(mut pos, args)
+            if ok && precision >= 0 {
+                f.precision = precision
+            } else {
+                p.out = rt.push_str(p.out, lit.s____BADPREC_)
+            }
+            selected = false
+        } else {
+            let (precision, _, end) = count(fmt, pos.at, fmt.len())
+            f.precision = precision
+            pos.at = end
+        }
+    }
+    if !selected { let _ = index(mut p, mut pos, fmt, args.len()) }
+    f
+}
+
+pub fn render(fmt: rt.Str, args: rt.Slice<rt.Iface>, wrap: bool) -> Printer needs { rt.Go } {
+    let p = Printer { wrapping: wrap }
+    let pos = Cursor {}
+    while pos.at < fmt.len() {
+        let start = pos.at
+        while pos.at < fmt.len() && fmt.at(pos.at) != '%' { pos.at += 1 }
+        if pos.at > start { p.out = rt.push_str(p.out, fmt.sub(start, pos.at)) }
+        if pos.at == fmt.len() { break }
+        pos.at += 1
+        pos.valid = true
+        let f = field(mut p, mut pos, fmt, args)
+        if pos.at >= fmt.len() {
+            p.out = rt.push_str(p.out, lit.s____NOVERB_)
+            break
+        }
+        let (verb, size) = fmt.rune_at(pos.at)
+        pos.at += size
+        if verb == '%' {
+            p.out = p.out.push('%')
+        } else if !pos.valid || pos.arg >= args.len() {
+            let problem = if pos.valid { lit.s__MISSING_ } else { lit.s__BADINDEX_ }
+            p.out = rt.push_str(p.out.push2('%', '!').append_rune(verb), problem)
+        } else {
+            if verb == 'w' { p.wrapped = p.wrapped.push(pos.arg) }
+            if verb == 'v' || verb == 'w' {
+                f.detailed = f.alternate
+                f.named = f.plus
+                f.alternate = false
+                f.plus = false
+            }
+            argument(mut p, f, args.at(pos.arg), verb)
+            pos.arg += 1
+        }
+    }
+    if !p.reordered && pos.arg < args.len() {
+        p.out = rt.push_str(p.out, lit.s____EXTRA_)
+        for i in pos.arg..args.len() {
+            if i > pos.arg { p.out = rt.push_str(p.out, lit.s_x2c20) }
+            let arg = args.at(i)
+            if !arg.is_nil() {
+                p.out = rt.push_str(p.out, gen.m_String(go.reflect.TypeOf(arg))).push('=')
+            }
+            argument(mut p, Field {}, arg, 'v')
+        }
+        p.out = p.out.push(')')
+    }
+    p
+}

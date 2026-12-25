@@ -13,6 +13,9 @@ history for comparison.
 | Command line and compile requests | [cmd/kc](../compiler/cmd/kc), [options](../compiler/options) and [driver](../compiler/driver) |
 | Syntax, types, checking and lowering | [syntax](../compiler/syntax), [types](../compiler/types), [check](../compiler/check) and [lower](../compiler/lower) |
 | JVM output | [codegen](../compiler/codegen) and [classfile](../compiler/classfile) |
+| Numeric literals and diagnostics | [numeric](../compiler/numeric) parses and prints both JVM float widths and reports conversion errors. [numbers](../rt/numbers) handles integer bounds, separators, JVM math and diagnostic positions. |
+| Formatting | [display](../compiler/display) formats arguments and keeps the causes of wrapped errors. [quoted](../rt/quoted) shares printable ranges between diagnostics and test fixtures. |
+| Value-class method names | [types](../compiler/types/value.blood) assembles the mangling input. [Binary keys](../rt/binary/keys.blood) encode the five-byte digest prefix. |
 | Unicode and text I/O | [text](../compiler/text) owns readers, writers and Unicode predicates. [Byte operations](../rt/text.blood) work on the runtime string representation. |
 | Byte buffers and input | [byteio](../compiler/byteio) owns buffers and cursors. [Scanning](../rt/scan.blood) and [UTF-8](../rt/utf8.blood) operate on borrowed bytes. |
 | Errors and streams | [failures](../compiler/failures) owns messages, joined errors and typed lookup. [streams](../compiler/streams) owns buffered I/O, line scanning and bounded reads from borrowed sources. |

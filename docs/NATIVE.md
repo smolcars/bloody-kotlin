@@ -522,8 +522,21 @@ shared checks.
   passed 227 cases with five inherited skips. The 46 CLI comparisons,
   205 sessions, 1,251 additional protocol cases, 14 fatal paths and
   71 flag probes matched. Lint still exits 1 with 310 inherited warnings.
-- [ ] Replace formatting. Compare diagnostics, command-line usage and
-  failure output from the test runner.
+- [x] Replace formatting. [Each call](../compiler/display) owns its
+  argument cursor, output and list of wrapped errors. Only calls to
+  user methods need recovery. The single and multiple cause layouts
+  retain their distinct trace masks. All 966 direct callers use these
+  functions. The old reflective map ordering helper remains until the
+  reflection migration.
+  [TestFormatting](../compiler/display/display_test_.blood) covers
+  positional fields, malformed directives, spacing, quoting and the
+  order and identity of wrapped errors. A private probe reproduced
+  10,283 formatting results and the 779,425 numeric and sampling rows.
+  The clean check passed all 75 native and 44 Python tests, workspace
+  checking and both release builds. The 46 CLI cases, 205 sessions,
+  1,251 extra protocol cases, 14 fatal paths and 71 flag comparisons
+  matched. Five packages passed 228 cases with five inherited skips.
+  Lint still exits 1 with 294 inherited warnings.
 - [ ] Replace the remaining Unicode and regular expression helpers.
   Compare case folding, malformed text, empty matches and test filters.
 - [ ] Migrate time, cancellation and synchronization. Include worker

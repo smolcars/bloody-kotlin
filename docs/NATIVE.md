@@ -424,7 +424,15 @@ shared checks.
   matched the old bytes and decompressed correctly in Python. The corpus
   includes 32,768 bytes and the three sizes around 65,535. The harness
   tests cover malformed input and JARs built by the JDK tools.
-- [ ] Move JSON encoding, decoding and streaming. Test server protocol
+- [x] Write argument lists and complete server replies directly. Keep
+  the writer rooted in the session and finish encoding before the single
+  write per reply. Native tests (67), checking, the release CLI and all 46
+  comparisons passed. Compared with `330b400`, 205 separate server sessions
+  matched byte for byte on both streams and returned the same statuses.
+  The cases include HTML escapes, Unicode separators, invalid UTF-8,
+  syntax errors, wrong argument types and buffered requests.
+- [ ] Move the analysis dumps to typed JSON records.
+- [ ] Move JSON decoding and remove the reflective codecs. Test server protocol
   framing, duplicate fields, invalid input and the next valid request.
 - [ ] Replace numeric conversion, formatting, logging, remaining Unicode
   and regular expression helpers. Compare diagnostics and test filters.

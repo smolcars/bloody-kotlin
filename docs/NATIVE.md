@@ -511,8 +511,17 @@ shared checks.
   and both release builds passed. Six packages matched 2,603 passes
   and 455 inherited skips. The 71 flag probes, 46 CLI comparisons and
   205 server sessions matched. Lint still exits 1 with 312 inherited warnings.
-- [ ] Replace diagnostic quoting and the test corpus literal reader.
-  Compare printable ranges, escaping and malformed input.
+- [x] Replace [diagnostic quoting and the corpus literal reader](../rt/quoted).
+  Fold the two exception tables into 741 printable ranges. All 1,114,112
+  code points agreed with the old classification. All 65,536 two-byte
+  inputs matched on normal, ASCII and raw quoting decisions. The same
+  pairs in three delimiters, with and without a backslash, matched on
+  decoding and errors. Removing the 3,704 bytes from the startup image
+  preserved every other byte and offset. All 75 native and 44 Python
+  tests, workspace checking and both release builds passed. Five packages
+  passed 227 cases with five inherited skips. The 46 CLI comparisons,
+  205 sessions, 1,251 additional protocol cases, 14 fatal paths and
+  71 flag probes matched. Lint still exits 1 with 310 inherited warnings.
 - [ ] Replace formatting. Compare diagnostics, command-line usage and
   failure output from the test runner.
 - [ ] Replace the remaining Unicode and regular expression helpers.

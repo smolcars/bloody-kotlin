@@ -93,7 +93,10 @@ python3 tools/compare_kotlin.py "${KOTLIN_SOURCE:?}"
 
 Run `blood lint` separately and inspect all warnings. To focus on a
 package, use a command such as `python3 tools/compare_packages.py cmd/kc`.
-The full run also tests interop, sharding and rejection of collection
+Run `python3 tools/compare_packages.py filetree` to check directory
+traversal, links and exclusive copies directly. The full run includes
+this test in addition to the 23 original packages. It also tests
+interop, sharding and rejection of collection
 through an unrooted caller. A missing dependency that causes another
 skip fails the comparison. The [frozen results](../tests/baseline)
 preserve each package outcome and all eight Kotlin reports from

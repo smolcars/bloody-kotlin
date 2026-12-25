@@ -315,6 +315,16 @@ shared checks.
   tests, 44 tooling tests and workspace checking passed. Lint still
   returns a failure for 475 inherited warnings. No new warnings.
 
+- [x] Verify the walk and copy operations independently of cache hits.
+  `python3 tools/compare_packages.py filetree` runs the direct test.
+  It uses a temporary directory to exercise traversal order, both skip
+  rules, a missing directory during listing, root and nested symlinks,
+  relative errors and refusal to overwrite a file. The full comparison
+  keeps all existing expected results and runs this test separately.
+  The release verifier passed this test and 39 other focused tests.
+  All 60 native tests, 44 tooling tests and workspace checking passed.
+  Lint still reports 475 inherited warnings. All 34 CLI, six directory
+  and 71 argument comparisons with 4c matched.
 - [ ] Replace the remaining library calls under `compiler/go` by family,
   including host files, path handling, archives, JSON and concurrency.
   Check failure paths, cleanup and thread shutdown for each.
@@ -340,7 +350,8 @@ shared checks.
 
 Run focused tests during development. Before shipping changes to shared
 compiler behavior run Blood tests, check, lint and both builds. Compare all
-23 packages (6,219 outcomes), interop, sharding and the eight Kotlin reports.
+23 baseline packages (6,219 outcomes), the filetree integration test,
+interop, sharding and the eight Kotlin reports.
 Build all nine pinned debug apps locally with strict compiler accounting
 and compare individual tests with the [reference](INDEPENDENCE.md#android-results).
 Gallery has zero tests. Fail on any regression, missing case or fallback.
@@ -933,3 +944,14 @@ checks, four shard checks and eight Kotlin reports matched. The server
 passed diagnostics, input, classpath and thread checks. Other builds
 overlapped the timings, so repeat the measurements on the next build.
 The cursor regression raised the native total to 59, all passing.
+
+### Directory and file review
+
+Both reviewers approved `0ba0c7a` and confirmed the two earlier fixes.
+These were the remaining low-priority findings.
+
+| ID | Resolution |
+| --- | --- |
+| A-1 | Removed the ZIP stat and directory listing methods with no remaining callers, including the obsolete cursor and search helpers. Preserve the open-directory layout and the read, close and open interfaces still in use. |
+| A-2, G-4 | Added a direct walk and copy test. A failed cache copy can otherwise be hidden by a successful recompilation. |
+| G-3 | Marked the shared directory entry with an explicit C layout. Its file information remains at offset zero. |

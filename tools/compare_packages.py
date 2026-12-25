@@ -157,6 +157,8 @@ def main():
     inputs = identity(work)
     print(json.dumps(inputs, sort_keys=True), file=sys.stderr, flush=True)
     expected = package_results((BASELINE / "packages.tsv").read_text().splitlines())
+    # Additional Blood-only integration checks have no upstream result.
+    expected["filetree"] = {"TestWalkAndCopy": "pass"}
     interop = package_results((BASELINE / "interop.tsv").read_text().splitlines())["interop"]
     with tempfile.TemporaryDirectory(dir=env["TMPDIR"]) as tmp:
         root = Path(tmp) / "fixtures"

@@ -1,0 +1,210 @@
+namespace byteio
+
+/// Buffer storage can be embedded in another record or backed by a
+/// stack frame. Its first word points into the mutable backing array.
+@repr(C)
+@derive(Copy)
+pub struct Storage {
+    data: rt.Slice<u8> = rt.Slice<u8> {},
+    start: i64 = 0,
+    rune_width: i8 = 0,
+    padding: [u8; 7] = [0; 7],
+}
+
+@repr(transparent)
+@derive(Copy, Eq)
+pub struct Buffer { h: u32 = 0 }
+
+pub fn Buffer.is_nil(b: Buffer) -> bool { b.h == 0 }
+
+pub fn Buffer.at(h: u32) -> Buffer needs { rt.Go } {
+    rt.store<Storage>(rt.addr(h), Storage {})
+    Buffer { h: h }
+}
+
+pub fn Buffer.create() -> Buffer needs { rt.Go } {
+    Buffer.at(rt.typed(std.mem.size_of<Storage>(), lit.s_1000))
+}
+
+priv fn Buffer.state(b: Buffer) -> Storage needs { rt.Go } { rt.load<Storage>(rt.addr(b.h)) }
+priv fn Buffer.save(b: Buffer, value: Storage) needs { rt.Go } { rt.store<Storage>(rt.addr(b.h), value) }
+priv fn Storage.unread(s: Storage) -> rt.Slice<u8> needs { rt.Go } { s.data.from(s.start) }
+
+pub fn Buffer.Bytes(b: Buffer) -> rt.Slice<u8> needs { rt.Go } { b.state().unread() }
+pub fn Buffer.Len(b: Buffer) -> i64 needs { rt.Go } { b.Bytes().len() }
+
+pub fn Buffer.String(b: Buffer) -> rt.Str needs { rt.Go } {
+    if b.h == 0 { return lit.s__nil_ }
+    rt.Str.from_bytes(b.Bytes())
+}
+
+pub fn Buffer.Reset(b: Buffer) needs { rt.Go } {
+    b.save(Storage { data: b.state().data.sub(0, 0) })
+}
+
+pub fn Buffer.Truncate(b: Buffer, n: i64) needs { rt.Go } {
+    if n == 0 { b.Reset(); return }
+    let state = b.state()
+    state.rune_width = 0
+    if n < 0 || n > state.unread().len() {
+        b.save(state)
+        gen.panic_value(bridge.text(lit.s_bytes_Buffer__truncation_out_of_range))
+    }
+    state.data = state.data.sub(0, state.start + n)
+    b.save(state)
+}
+
+pub fn Buffer.AvailableBuffer(b: Buffer) -> rt.Slice<u8> needs { rt.Go } {
+    let data = b.state().data
+    data.from(data.len())
+}
+
+pub fn Buffer.Available(b: Buffer) -> i64 needs { rt.Go } { b.AvailableBuffer().cap() }
+
+/// Keep the read prefix until growth needs it. Compact only when doing
+/// so leaves at least half the capacity free after the pending write.
+priv fn Storage.reserve(s: Storage, extra: i64) -> Storage needs { rt.Go } {
+    let state = s
+    if state.start != 0 && state.start == state.data.len() {
+        state = Storage { data: state.data.sub(0, 0) }
+    }
+    if extra <= state.data.cap() - state.data.len() { return state }
+    if state.data.is_nil() && extra <= 64 {
+        state.data = rt.Slice.make<u8>(0, 64)
+        return state
+    }
+    let live = state.unread()
+    if extra <= state.data.cap()/2 - live.len() {
+        let _ = state.data.copy_from(live)
+        state.data = state.data.sub(0, live.len())
+    } else {
+        // The backing slice has a 32-bit length. Reject impossible growth
+        // before doing the addition or asking the allocator for a block.
+        if extra > 0xffff_ffffi64 - state.data.len() { gen.panic_value(go.errors.New(lit.s_bytes_Buffer__too_large)) }
+        let size = std.num.max(state.data.len() + extra, 2*live.cap())
+        if size > 0xffff_ffffi64 { gen.panic_value(go.errors.New(lit.s_bytes_Buffer__too_large)) }
+        let next = rt.Slice.nil<u8>().push_zeros(size)
+        let _ = next.copy_from(live)
+        state.data = next.sub(0, live.len())
+    }
+    state.start = 0
+    state
+}
+
+pub fn Buffer.Grow(b: Buffer, n: i64) needs { rt.Go } {
+    if n < 0 { gen.panic_value(bridge.text(lit.s_bytes_Buffer_Grow__negative_count)) }
+    b.save(b.state().reserve(n))
+}
+
+priv fn Buffer.extend(b: Buffer, count: i64) -> rt.Slice<u8> needs { rt.Go } {
+    let state = b.state()
+    state.rune_width = 0
+    if count > state.data.cap() - state.data.len() { state = state.reserve(count) }
+    let end = state.data.len()
+    state.data = state.data.sub(0, end + count)
+    b.save(state)
+    state.data.from(end)
+}
+
+pub fn Buffer.Write(b: Buffer, bytes: rt.Slice<u8>) -> (i64, rt.Iface) needs { rt.Go } {
+    (b.extend(bytes.len()).copy_from(bytes), rt.Iface {})
+}
+
+pub fn Buffer.WriteString(b: Buffer, value: rt.Str) -> (i64, rt.Iface) needs { rt.Go } {
+    (rt.copy_str(b.extend(value.len()), value), rt.Iface {})
+}
+
+pub fn Buffer.WriteByte(b: Buffer, byte: u8) -> rt.Iface needs { rt.Go } {
+    b.extend(1).set(0, byte)
+    rt.Iface {}
+}
+
+priv fn Buffer.consume(b: Buffer, count: i64, width: i8) needs { rt.Go } {
+    let state = b.state()
+    state.start += count
+    state.rune_width = width
+    b.save(state)
+}
+
+pub fn Buffer.Next(b: Buffer, count: i64) -> rt.Slice<u8> needs { rt.Go } {
+    let data = b.Bytes()
+    let n = std.num.min(count, data.len())
+    let result = data.sub(0, n)
+    b.consume(n, 0)
+    result
+}
+
+pub fn Buffer.Read(b: Buffer, dest: rt.Slice<u8>) -> (i64, rt.Iface) needs { rt.Go } {
+    let data = b.Bytes()
+    if data.len() == 0 {
+        b.Reset()
+        if dest.len() > 0 { return (0i64, go.io.EOF.get()) }
+        return (0i64, rt.Iface {})
+    }
+    let n = dest.copy_from(data)
+    b.consume(n, 0)
+    (n, rt.Iface {})
+}
+
+pub fn Buffer.ReadByte(b: Buffer) -> (u8, rt.Iface) needs { rt.Go } {
+    let data = b.Bytes()
+    if data.len() == 0 {
+        b.Reset()
+        return (0u8, go.io.EOF.get())
+    }
+    b.consume(1, 0)
+    (data.at(0), rt.Iface {})
+}
+
+pub fn Buffer.ReadRune(b: Buffer) -> (i32, i64, rt.Iface) needs { rt.Go } {
+    let data = b.Bytes()
+    if data.len() == 0 {
+        b.Reset()
+        return (0i32, 0i64, go.io.EOF.get())
+    }
+    let (r, width) = rt.Slice.first_rune(data)
+    b.consume(width, width.to_i8())
+    (r, width, rt.Iface {})
+}
+
+pub fn Buffer.UnreadRune(b: Buffer) -> rt.Iface needs { rt.Go } {
+    let width = b.state().rune_width
+    if width <= 0 { return go.errors.New(lit.s_bytes_Buffer__UnreadRune__previous_opera) }
+    b.consume(-width.to_i64(), 0)
+    rt.Iface {}
+}
+
+pub fn Buffer.WriteTo(b: Buffer, writer: rt.Iface) -> (i64, rt.Iface) needs { rt.Go } {
+    rt.gc_enter()
+    defer { rt.gc_leave() }
+    b.consume(0, 0)
+    let data = b.Bytes()
+    if data.len() > 0 {
+        let (n, err) = gen.m_Write(writer, data)
+        if n > data.len() { gen.panic_value(bridge.text(lit.s_bytes_Buffer_WriteTo__invalid_Write_coun)) }
+        b.consume(n, 0)
+        if !err.is_nil() { return (n, err) }
+        if n != data.len() { return (n, go.io.ErrShortWrite.get()) }
+    }
+    b.Reset()
+    (data.len(), rt.Iface {})
+}
+
+pub fn Buffer.ReadFrom(b: Buffer, reader: rt.Iface) -> (i64, rt.Iface) needs { rt.Go } {
+    rt.gc_enter()
+    defer { rt.gc_leave() }
+    let total = 0i64
+    b.consume(0, 0)
+    loop {
+        b.Grow(512)
+        let dest = b.AvailableBuffer()
+        let (n, err) = gen.m_Read_2(reader, dest.sub(0, dest.cap()))
+        if n < 0 { gen.panic_value(go.errors.New(lit.s_bytes_Buffer__reader_returned_negative_c)) }
+        let state = b.state()
+        state.data = state.data.sub(0, state.data.len() + n)
+        b.save(state)
+        total += n
+        if rt.iface_eq(err, go.io.EOF.get()) { return (total, rt.Iface {}) }
+        if !err.is_nil() { return (total, err) }
+    }
+}

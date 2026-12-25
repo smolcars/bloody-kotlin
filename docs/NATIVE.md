@@ -270,6 +270,17 @@ shared checks.
   verifier commands and 13 package selections. All 71 matched. So did
   34 CLI probes, six packages, 22 interop cases and four shard checks.
 
+- [x] Give byte readers a cursor and buffers an owned backing array.
+  Use one UTF-8 decoder for strings and byte slices. Incomplete input
+  can span reads. Bad bytes advance one byte. Trimming returns views,
+  replacement returns a copy. An added regression test caught a nil
+  result after replacing every byte. Count matches before allocating
+  to keep the original length, capacity and empty result.
+  All 35 runtime tests passed on Linux. The Mac ran 58 native tests
+  and workspace checking. Before the final capacity fix, both release
+  builds passed 34 CLI probes, 71 argument comparisons, eight packages,
+  interop and sharding. Repeat them with the next release build.
+
 - [ ] Replace the remaining library calls under `compiler/go` by family,
   including files, archives, JSON, errors, concurrency and test services.
   Check failure paths, cleanup and thread shutdown for each.
@@ -859,3 +870,14 @@ pair. The next 24-request comparison, after replacing the test registry,
 measured 0.3182 seconds wall, 0.7357 CPU and 725.2 MiB on 4c and
 0.3095 seconds wall, 0.6950 CPU and 722.8 MiB here. Growth after warmup
 was 2.6 and 5.4 MiB respectively.
+
+### Byte operation test cost
+
+The first 58-test run with a byte scan test under the compiler took
+61.88 seconds and peaked at 8,163 MiB on a fresh Mac copy. Separating
+the code that reports compiler errors still took 54.13 seconds.
+The scanner needs only runtime operations. Moving its implementation
+and test to the runtime keeps the test in the same workspace suite.
+Two clean runs took 8.08 and 6.32 seconds, both under 3,100 MiB and
+with all 58 tests executed. The second included the regression checks
+for an allocated empty result and exact replacement capacity.

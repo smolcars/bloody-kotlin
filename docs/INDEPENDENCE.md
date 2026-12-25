@@ -14,6 +14,7 @@ history for comparison.
 | Syntax, types, checking and lowering | [syntax](../compiler/syntax), [types](../compiler/types), [check](../compiler/check) and [lower](../compiler/lower) |
 | JVM output | [codegen](../compiler/codegen) and [classfile](../compiler/classfile) |
 | Unicode and text I/O | [text](../compiler/text) owns readers, writers and Unicode predicates. [Byte operations](../rt/text.blood) work on the runtime string representation. |
+| Byte buffers and input | [byteio](../compiler/byteio) owns buffers and cursors. [Scanning](../rt/scan.blood) and [UTF-8](../rt/utf8.blood) operate on borrowed bytes. |
 | Library compatibility | [go](../compiler/go) contains Blood implementations of the library functions the compiler uses. |
 | Memory and host operations | [rt](../rt) implements handles, roots, goroutines, strings, maps and slices. |
 | Package tests and Kotlin harness | Tests live beside the package they exercise. [cmd/unittest](../compiler/cmd/unittest) selects a package. The [runner](../compiler/harness) executes it. [bench/conformance](../compiler/bench/conformance) runs Kotlin test data. |

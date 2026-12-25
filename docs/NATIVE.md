@@ -556,8 +556,28 @@ shared checks.
   release builds and 44 Python tests passed. Lint exited 1 with 287
   inherited warnings. All 46 CLI cases, 205 sessions, 1,251 extra
   requests and nine focused packages matched (529 passes, five skips).
-- [ ] Replace regular expression helpers. Compare captures, malformed
-  text, empty matches and test filters.
+- [x] Replace the translated regular expression engine with a
+  [matcher](../rt/pattern) for compiler-owned expressions. The parser
+  accepts all 174 distinct patterns from the compiler and verifier.
+  It rejects unsupported syntax before processing the source. Ordered
+  states preserve leftmost choices and greedy or lazy repetition.
+  Captures use byte offsets, with a whole scalar consumed for a match
+  on a non-ASCII character and one byte for ill-formed input.
+  The old and new engines agreed on 4,464 input pairs (174 expressions
+  and 12 edge cases, each on 24 inputs). The private check compared
+  boolean results, string and byte ranges, repeated matches and four
+  replacement templates. The two analysis dumps now share the same
+  snapshot name lookup. Removed the unused regex property dictionary,
+  retaining all 1,902 spans for the 13 character classes still in use.
+  The remaining startup data kept its offsets after removing 888 bytes.
+  Sixteen verifier filters selected the same 29 test runs per build.
+  The first test placement pulled the compiler into the runtime test
+  build. That took 52.92 seconds and 10.05 GB. With the matcher in
+  the runtime package, fresh runs took 5.75 and 5.86 seconds with
+  all 82 tests executed and under 2.9 GB peak RSS. Workspace checking,
+  both release builds and 44 Python tests passed. Lint exited 1 with
+  268 inherited warnings. All 46 CLI probes, 205 sessions, 1,251 extra
+  requests and nine package comparisons matched (529 passes, five skips).
 - [ ] Migrate time, cancellation and synchronization. Include worker
   shutdown, cleanup after skips and failures, and concurrent writes.
   - [x] Release a child start's cancellation poll immediately (G-1).

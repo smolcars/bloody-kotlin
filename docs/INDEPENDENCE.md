@@ -17,6 +17,7 @@ history for comparison.
 | Formatting | [display](../compiler/display) formats arguments and keeps the causes of wrapped errors. [quoted](../rt/quoted) shares printable ranges between diagnostics and test fixtures. |
 | Value-class method names | [types](../compiler/types/value.blood) assembles the mangling input. [Binary keys](../rt/binary/keys.blood) encode the five-byte digest prefix. |
 | Unicode and text I/O | [text](../compiler/text) owns readers and writers. [Unicode](../compiler/text/unicode) defines identifier categories, whitespace, case mapping and simple folding. [Byte operations](../rt/text.blood) work on the runtime string representation. |
+| Compiler patterns | [Pattern matching](../rt/pattern) handles fixed compiler and verifier expressions. [Test selection](../compiler/harness/runner.blood) checks literal name filters separately. |
 | Byte buffers and input | [byteio](../compiler/byteio) owns buffers and cursors. [Scanning](../rt/scan.blood) and [UTF-8](../rt/utf8.blood) operate on borrowed bytes. |
 | Errors and streams | [failures](../compiler/failures) owns messages, joined errors and typed lookup. [streams](../compiler/streams) owns buffered I/O, line scanning and bounded reads from borrowed sources. |
 | Files | [Directory walks](../compiler/files/walk.blood) take borrowed visitors. A callback receives the path, entry and error directly. [Directory copies](../compiler/files/copy.blood) and [file information](../compiler/files/info.blood) share the same entry and errors. |

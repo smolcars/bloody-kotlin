@@ -19,8 +19,8 @@ applies to code and tables adapted from that library in these locations.
   `compiler/files`, `compiler/harness/inputs.blood`, `compiler/host`,
   `compiler/numeric`, `compiler/options`, `compiler/protocol`, `compiler/streams`
   and `compiler/text`, including the Unicode range and case tables.
-- `rt/binary`, `rt/numbers`, `rt/order.blood`, `rt/paths`, `rt/quoted`,
-  `rt/scan.blood`, `rt/text.blood` and `rt/utf8.blood`.
+- `rt/binary`, `rt/numbers`, `rt/order.blood`, `rt/paths`, `rt/pattern`,
+  `rt/quoted`, `rt/scan.blood`, `rt/text.blood` and `rt/utf8.blood`.
 
 The runtime includes project changes.
 The shared tables in

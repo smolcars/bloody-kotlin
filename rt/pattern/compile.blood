@@ -1,0 +1,178 @@
+namespace rt.pattern
+
+/// A fragment has one entry and one continuation to patch. Finalizing
+/// it appends an accept instruction. Split always tries next first.
+@derive(Copy, Eq)
+priv enum Kind { Consume, Start, End, Boundary, Save, Jump, Split, Accept }
+
+@derive(Copy)
+priv struct Step {
+    kind: Kind,
+    next: u32 = 0,
+    other: u32 = 0,
+    set: RuneSet = RuneSet {},
+}
+
+@derive(Copy)
+priv struct Part { start: u32, tail: u32 }
+
+priv struct Builder {
+    at: u64 = 0,
+    groups: u32 = 0,
+    multiline: bool = false,
+    code: Vec<Step> = [],
+}
+
+priv fn Builder.emit(mut b: Builder, step: Step) -> Part {
+    let i = b.code.len().to_u32()
+    b.code.push(step)
+    Part { start: i, tail: i }
+}
+
+priv fn Builder.link(mut b: Builder, a: Part, z: Part) -> Part {
+    b.code[a.tail.to_u64()].next = z.start
+    Part { start: a.start, tail: z.tail }
+}
+
+priv fn Builder.take(mut b: Builder, src: [u8], c: u8) -> bool {
+    if b.at == src.len() || src[b.at] != c { return false }
+    b.at += 1
+    true
+}
+
+priv fn Builder.byte(mut b: Builder, src: [u8]) -> u8 fails { std.Malformed } {
+    if b.at == src.len() || src[b.at] >= 128 { fail std.Malformed { at: b.at } }
+    b.at += 1
+    src[b.at - 1]
+}
+
+priv fn Builder.brackets(mut b: Builder, src: [u8]) -> RuneSet fails { std.Malformed } {
+    let inverse = b.take(src, '^')
+    let result = RuneSet {}
+    let first = b.at
+    while !b.take(src, ']') {
+        let c = b.byte(src)?
+        if c == '\\' {
+            let code = b.byte(src)?
+            let extra = escape(code, b.at - 1)?
+            result.low |= extra.low
+            result.high |= extra.high
+            result.other = result.other || extra.other
+        } else if b.at + 1 < src.len() && src[b.at] == '-' && src[b.at + 1] != ']' {
+            b.at += 1
+            let last = b.byte(src)?
+            if last < c || last == '\\' { fail std.Malformed { at: b.at - 1 } }
+            for i in c.to_u64()..(last.to_u64() + 1) { add(mut result, i.to_u8()) }
+        } else {
+            if c == '[' { fail std.Malformed { at: b.at - 1 } }
+            add(mut result, c)
+        }
+    }
+    if first + 1 == b.at { fail std.Malformed { at: first } }
+    if inverse { invert(result) } else { result }
+}
+
+priv fn Builder.atom(mut b: Builder, src: [u8]) -> Part fails { std.Malformed } {
+    let c = b.byte(src)?
+    let set = RuneSet {}
+    match c {
+        '(' => {
+            let slot = 0u32
+            if b.take(src, '?') {
+                if !b.take(src, ':') { fail std.Malformed { at: b.at } }
+            } else {
+                b.groups += 1
+                // shortcut: four capture groups cover the compiler's fixed
+                // expressions, grow the inline capture buffer for larger ones.
+                if b.groups > GROUPS { fail std.Malformed { at: b.at - 1 } }
+                slot = 2 * b.groups
+            }
+            let body = b.alternatives(src)?
+            if !b.take(src, ')') { fail std.Malformed { at: b.at } }
+            if slot == 0 { return body }
+            let begin = b.emit(Step { kind: .Save, other: slot })
+            let end = b.emit(Step { kind: .Save, other: slot + 1 })
+            let prefix = b.link(begin, body)
+            return b.link(prefix, end)
+        }
+        '^' => { return b.emit(Step { kind: .Start }) }
+        '$' => { return b.emit(Step { kind: .End }) }
+        '[' => { set = b.brackets(src)? }
+        '.' => {
+            add(mut set, 10)
+            set = invert(set)
+        }
+        '\\' => {
+            let code = b.byte(src)?
+            if code == 'b' { return b.emit(Step { kind: .Boundary }) }
+            set = escape(code, b.at - 1)?
+        }
+        '*' | '+' | '?' | '{' | '}' => { fail std.Malformed { at: b.at - 1 } }
+        _ => { add(mut set, c) }
+    }
+    b.emit(Step { kind: .Consume, set })
+}
+
+priv fn Builder.repeat(mut b: Builder, src: [u8], part: Part) -> Part {
+    if b.at == src.len() { return part }
+    let c = src[b.at]
+    if c != '*' && c != '+' && c != '?' { return part }
+    b.at += 1
+    let lazy = b.take(src, '?')
+    let exit = b.emit(Step { kind: .Jump })
+    let fork = b.emit(Step {
+        kind: .Split,
+        next: if lazy { exit.start } else { part.start },
+        other: if lazy { part.start } else { exit.start },
+    })
+    b.code[part.tail.to_u64()].next = if c == '?' { exit.start } else { fork.start }
+    Part { start: if c == '+' { part.start } else { fork.start }, tail: exit.tail }
+}
+
+priv fn Builder.sequence(mut b: Builder, src: [u8]) -> Part fails { std.Malformed } {
+    let part: Option<Part> = .None
+    while b.at < src.len() && src[b.at] != ')' && src[b.at] != '|' {
+        let atom = b.atom(src)?
+        let item = b.repeat(src, atom)
+        part = if part is .Some(prefix) { .Some(b.link(prefix, item)) } else { .Some(item) }
+    }
+    if part is .Some(result) { return result }
+    b.emit(Step { kind: .Jump })
+}
+
+priv fn Builder.alternatives(mut b: Builder, src: [u8]) -> Part fails { std.Malformed } {
+    let part = b.sequence(src)?
+    while b.take(src, '|') {
+        let right = b.sequence(src)?
+        let exit = b.emit(Step { kind: .Jump })
+        let _ = b.link(part, exit)
+        let _ = b.link(right, exit)
+        let fork = b.emit(Step { kind: .Split, next: part.start, other: right.start })
+        part = Part { start: fork.start, tail: exit.tail }
+    }
+    part
+}
+
+priv const GROUPS: u32 = 4
+
+priv struct Plan {
+    entry: u32,
+    code: Vec<Step>,
+    groups: u32,
+    multiline: bool,
+}
+
+/// Only compiler-owned patterns enter this parser. Reject unsupported
+/// forms here, before the compiler processes source text.
+priv fn parse(src: [u8]) -> Plan fails { std.Malformed } {
+    let b = Builder {}
+    if src.len() >= 4 && src[0] == '(' && src[1] == '?' && src[2] == 'm' && src[3] == ')' {
+        b.multiline = true
+        b.at = 4
+    }
+    let body = b.alternatives(src)?
+    if b.at != src.len() { fail std.Malformed { at: b.at } }
+    let end = b.emit(Step { kind: .Accept })
+    let _ = b.link(body, end)
+    Plan { entry: body.start, groups: b.groups, multiline: b.multiline, code: b.code }
+}

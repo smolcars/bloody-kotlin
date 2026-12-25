@@ -644,7 +644,9 @@ Use the [migration checklist](NATIVE.md) for individual tasks and evidence.
   measured 56 GiB including tools, caches and private evidence.
 - [x] 4d · Replace Unicode classification, casing, property lookup and
   UTF-16 handling. Check recovery for a typed nil error receiver (G-1).
-- [ ] 4d · Migrate the regular expressions used by the compiler and tests.
+- [x] 4d · Migrate the regular expressions used by the compiler and tests.
+  Compare captures and replacements against the previous engine, and
+  compare selection by the verifier’s independent test-name filters.
 - [ ] 4d · Continue the [remaining library work](NATIVE.md#remaining-library-work)
   for time, synchronization, reflection and internal helpers.
 - [ ] 4d · Retire the remaining [shared storage and runtime adapters](NATIVE.md#remaining-storage-and-runtime-work).

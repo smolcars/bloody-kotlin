@@ -636,11 +636,20 @@ Use the [migration checklist](NATIVE.md) for individual tasks and evidence.
 - [x] 4d · Parse seeds and source positions directly and report runner errors without the logger.
 - [x] 4d · Quote diagnostics and decode corpus literals with typed Unicode ranges.
 - [x] 4d · Format diagnostics, test output and wrapped errors in Blood.
+- [x] 4d · Verify the [third delivery](NATIVE.md#third-4d-delivery).
+  Both reviewers approved `5fd4196`. Compiler results, all nine fresh
+  builds, test comparisons and launches matched the baseline. The
+  library has 22,764 lines left. Removed Linux staging, disposable
+  builds, installation copies and app dependencies. The work folder
+  measured 56 GiB including tools, caches and private evidence.
 - [ ] 4d · Finish the [remaining library work](NATIVE.md#remaining-library-work)
   for Unicode, regular expressions, time and synchronization.
+  - [ ] Exercise recovery for a typed nil error receiver (third review G-1).
 - [ ] 4d · Retire the remaining [shared storage and runtime adapters](NATIVE.md#remaining-storage-and-runtime-work).
   Keep traced tables until their keys and values can survive collection
   without the old storage. Repeat full verification before closing Phase 4.
+  - [ ] Revisit the formatter's recovery record and trace mask when
+    retiring the panic bridge (third review G-2).
 - [x] Reduce the [4c workspace check regression](NATIVE.md#phase-4c-ci).
   Inline selectors cut the local median from 20.56 to 16.02 seconds.
   The [first 4d CI run](NATIVE.md#first-4d-ci-run) checked the workspace

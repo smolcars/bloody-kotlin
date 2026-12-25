@@ -1500,3 +1500,135 @@ native test slowdown did not reproduce locally. A single runner
 comparison cannot isolate the cost of the seven additional tests.
 Keep the budget and all checks. Recheck both steps on the next
 code push.
+
+## Third 4d delivery
+
+### Numeric conversion and diagnostic output
+
+From `8b2c06e` to `5fd4196`, the compiler moved numeric conversion,
+bit operations, seeded samples, JVM name suffixes, diagnostic positions,
+quoting, formatting and wrapped errors into Blood packages. The
+[operation checks](#remaining-library-work) cover rounding, malformed
+input, case selection, output bytes and error identity.
+
+| Tracked Blood source, including tests | Second delivery | Third delivery | Change |
+| --- | ---: | ---: | ---: |
+| `compiler/go` | 33,630 | 22,764 | −10,866 |
+| Other Blood files | 642,093 | 644,329 | +2,236 |
+| All Blood files | 675,723 | 667,093 | −8,630 |
+
+### Compiler checks on the third 4d delivery
+
+A fresh macOS copy passed all 75 native tests in 6.00 seconds and
+workspace checking in 14.69 seconds. Both Python suites passed all
+44 cases. Lint exited 1 with 294 inherited warnings, down from 344.
+The CLI release built in 113.06 seconds and the verifier in 121.60 seconds.
+The sampled process trees peaked at 8,619 and 8,825 MiB respectively.
+These are individual build measurements.
+
+Both releases agreed with `8b2c06e` on the 71 flag and package probes.
+The CLI matched on 34 general cases, 12 filesystem cases, 205 server
+sessions and 1,251 extra protocol cases. The verifier matched on 14
+fatal paths. Comparing the 23 packages took 237.01 seconds including
+the ten filetree, 22 interoperability and four sharding checks.
+All 5,730 passes and 489 expected skips matched, and all 36 additional
+checks passed.
+
+The eight Kotlin reports matched the frozen results in 188.26 seconds.
+Box recorded 7,329 passes and 411 skips. Diagnostics rejected 5,719
+invalid cases, accepted 5,181 valid cases and skipped 708. This retains
+the [known differences](BASELINES.md#jetbrains-test-data).
+
+### Linux checks on the third 4d delivery
+
+The x86-64 machine ran all 75 native tests from a clean copy and
+repeated the socket tests ten times. The workflow took 61 seconds
+on two cores. Its second native run reused 30 results and executed
+45 tests. Workspace checking and all 44 Python tests passed.
+The release verifier with a test-only comparison probe ran 20 cases
+across five packages. All passed. The 22 files containing 193,697
+numeric results, 585,728 sample pairs and 10,283 formatting results
+matched the arm64 run byte for byte. We did not run Windows.
+
+### Server checks on the third 4d delivery
+
+The 30-file fixture ran 24 times per release in alternating order.
+The JVM checked every result. The medians exclude the first three
+requests per process.
+
+| Release | Wall (ms) | CPU (ms) | Peak (MiB) | Growth (MiB) |
+| --- | ---: | ---: | ---: | ---: |
+| `8b2c06e` | 312.5 | 653.5 | 760.7 | 3.7 |
+| `5fd4196` | 290.6 | 628.2 | 721.1 | 2.3 |
+
+The differences are within the variation seen across earlier runs.
+The candidate also passed two 300-file compilations, buffered input,
+diagnostics, library changes, invalid JSON and end-of-input checks.
+The syntax error exercise stayed at six threads.
+
+### Review of the third 4d delivery
+
+Opus 5.6 and Gemini 4 Neon approved the eight signed commits through
+`5fd4196` on the first pass. Both reviewed the source and checked the
+formatter call replacements. Neither ran the builds. Opus confirmed
+the removal of the old codecs (G-3 from the second delivery).
+
+Gemini suggested a focused test for errors with typed nil receivers
+(G-1) and a precise trace mask for the method recovery record if it
+survives the runtime migration (G-2). The collector currently scans
+every word in that record. The gate number may conservatively retain
+an unrelated allocation until the call is released. Track these with
+the remaining recovery work.
+
+### Android checks on the third 4d delivery
+
+The release CLI from `5fd4196` compiled 486 Kotlin tasks with fresh
+outputs for the [nine debug variants](INDEPENDENCE.md#android-results).
+The task records matched its binary digest and accounted for all 12,054
+source inputs. The compiler, generator and plugin rejection probes
+passed. The apps used their usual generators.
+
+Across 207 unit-test tasks we compared every outcome and recorded
+assertion with Kotlin 2.5.0 and the previous release. There were 15,144
+passes, 19 skips and five known failures. The two [Tasks](BASELINES.md#tasks)
+assertions matched and the three [Now in Android](BASELINES.md#now-in-android)
+failure images were byte-identical. Gallery has zero tests.
+
+The timings cover one build with unit tests. Memory is the sampled
+process tree peak. The last column compares the APK set, including
+splits, with the original second delivery run.
+
+| App | Kotlin tasks | Pass | Skip | Fail | Seconds | Peak MiB | Identical APKs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| noah | 2 | 4,504 | 0 | 0 | 61.14 | 5,579 | yes |
+| Mihon | 20 | 151 | 0 | 0 | 47.73 | 4,516 | no |
+| Wikipedia | 4 | 514 | 0 | 0 | 98.70 | 5,581 | no |
+| LibreTube | 2 | 9 | 0 | 0 | 26.83 | 3,635 | yes |
+| Fossify Gallery | 1 | 0 | 0 | 0 | 23.50 | 3,878 | yes |
+| Blixt Wallet | 19 | 8 | 0 | 0 | 160.28 | 7,341 | no |
+| Now in Android | 49 | 170 | 0 | 3 | 96.25 | 5,579 | yes |
+| Tasks | 18 | 4,757 | 3 | 2 | 156.16 | 5,735 | yes |
+| Element X | 371 | 5,031 | 16 | 0 | 504.95 | 9,225 | yes |
+
+Six APK sets matched the preceding run byte for byte. We investigated
+the other three separately.
+
+- Mihon embeds the build time. We verified its generated debug field.
+- Wikipedia's version name includes the date. The builds straddled
+  midnight. A same-day rebuild with the previous compiler passed the
+  same 514 tests and produced an identical APK.
+- For Blixt, all 1,714 class files, 19 module files and 28 DEX files
+  matched. Of 1,297 APK entries, only the resource table differed.
+  We recovered the installed APK, verified its digest against the launch
+  record and compared the two decoded tables. Only the React Native
+  Gradle plugin's debug server address changed. The same-day rebuild
+  with the previous compiler passed the same eight tests. A repeat
+  build with the new compiler matched that APK byte for byte.
+
+The builds produced 17 APKs. We installed one per app on Android 16.
+All nine opened to the same first screens with empty startup crash
+logs. Wikipedia opened via its main activity. T3 reported a session
+conflict during Blixt reinstall. We verified the owner matched the
+current session, reinstalled only the regtest APK with ADB and opened
+it with the device helper. It reached the peer prompt. No wallet was
+created. We left the two held-out apps untouched.

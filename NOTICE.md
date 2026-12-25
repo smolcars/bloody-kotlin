@@ -7,7 +7,7 @@ The following sources retain their own terms. Pins are in the [plan](docs/PLAN.m
 | --- | --- | --- |
 | Kotlin compiler, package tests, conformance harness and fixtures, and the Gradle hook | [kc](https://github.com/barteo/kotlin-compiler-go), its authors and contributors | [Apache License 2.0](licenses/kc/LICENSE) and [third-party notices](licenses/kc/THIRD_PARTY_NOTICES.md), including Kotlin and IntelliJ Platform code in the parser |
 | Translated Go standard library code | [Go](https://go.dev/), Copyright 2009 The Go Authors | [BSD 3-Clause](licenses/Go.txt) |
-| Runtime, host operations and interop tests | [bloody-tsc](https://github.com/smolcars/bloody-tsc), Copyright (c) 2026 smolcars | [MIT](LICENSE) |
+| Runtime, host operations, interop tests and logo lettering | [bloody-tsc](https://github.com/smolcars/bloody-tsc), Copyright (c) 2026 smolcars | [MIT](LICENSE) |
 
 The Blood sources are a modified translation. We have since rewritten the
 standard library code for this compiler and removed what it didn't use.

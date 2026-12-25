@@ -1,4 +1,9 @@
-# bloody-kotlin
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/wordmark-dark.svg">
+    <img src="docs/images/wordmark.svg" width="400" alt="bloody-kotlin">
+  </picture>
+</h1>
 
 A native Kotlin/JVM compiler for Kotlin 2.5.0, written in
 [Blood](https://github.com/anomalyco/blood). It turns Kotlin source into JVM

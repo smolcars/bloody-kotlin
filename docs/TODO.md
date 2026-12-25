@@ -674,7 +674,7 @@ Use the [migration checklist](NATIVE.md) for individual tasks and evidence.
     Cover serialization, property and lambda analysis, syntax equality,
     formatting and verifier comparisons. Retired 13 tags with no users
     in either the CLI or the verifier.
-- [ ] 4d · Retire the remaining [shared storage and runtime adapters](NATIVE.md#remaining-storage-and-runtime-work).
+- [x] 4d · Retire the remaining [shared storage and runtime adapters](NATIVE.md#remaining-storage-and-runtime-work).
   Keep traced tables until their keys and values can survive collection
   without the old storage. Repeat full verification before closing Phase 4.
   - [x] Remove table entries, types and functions without users
@@ -690,6 +690,12 @@ Use the [migration checklist](NATIVE.md) for individual tasks and evidence.
     (fourth review A-3). They used to get an empty result.
   - [x] Let the verifier report failure if a panic probe returns
     normally (fourth review G-3). It used to wait forever.
+  - [x] Fix two reader sizes and a race between workers found in review
+    (A-2 and G-1 to G-5), and a third reader from an earlier delivery.
+- [x] 4d · Verify the [final delivery](NATIVE.md#final-4d-delivery).
+  Both reviewers approved `a9e927d` in the third round. All compiler
+  comparisons and nine app builds, test comparisons and launches
+  matched the baseline.
 - [x] Reduce the [4c workspace check regression](NATIVE.md#phase-4c-ci).
   Inline selectors cut the local median from 20.56 to 16.02 seconds.
   The [first 4d CI run](NATIVE.md#first-4d-ci-run) checked the workspace

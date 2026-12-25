@@ -768,8 +768,9 @@ shared checks.
   both. The size check failed on every run without the fix, and the lookup
   crashed 4 of 12 runs. All 12 passed with both fixes. The Windows branch
   of the current directory test compares the whole path again.
-- [ ] Update the source guide and notices. Repeat the shared checks and
-  nine emulator launches, record final cost and memory, then close Phase 4.
+- [x] Update the [source guide](INDEPENDENCE.md#where-to-edit) and
+  [notices](../NOTICE.md). Repeat the shared checks and nine emulator
+  launches and [record the final cost and memory](#final-4d-delivery).
 
 ## Shared checks for each delivery
 
@@ -2005,3 +2006,129 @@ its revision, including 16 additional native tests in this delivery.
 Median combined wall time was 20.75 and 20.95 seconds respectively.
 The new Unicode tables did not increase workspace check time in
 these runs. The comparison includes all four library changes.
+
+## Final 4d delivery
+
+### Library, shared tables and runtime
+
+From `210b6bf` through `a9e927d`, the last translated library code left
+the compiler, along with the shared table entries and runtime operations
+that nothing used. The [library](#remaining-library-work) and
+[runtime](#remaining-storage-and-runtime-work) lists describe each step
+and what was compared.
+
+| Tracked Blood source, including tests | Fourth delivery | Final delivery | Change |
+| --- | ---: | ---: | ---: |
+| `compiler/go` | 3,964 | 0 | −3,964 |
+| Other Blood files | 644,445 | 621,979 | −22,466 |
+| All Blood files | 648,409 | 621,979 | −26,430 |
+
+### Compiler checks on the final 4d delivery
+
+These results are for the two release binaries built from `a9e927d`. All
+93 native tests, the workspace check and 44 Python tests passed. Lint
+exited 1 with 201 inherited warnings, down from 210. The CLI built in
+100.06 seconds and the verifier in 115.62 seconds. Sampled peak memory
+for the process trees was 7,563 and 8,325 MiB. The CLI is 31,810,730
+bytes, down from 31,877,658.
+
+The CLI matched the previous delivery on 46 command line and filesystem
+cases, 205 server sessions and 1,251 extra protocol cases. The two usage
+lines without `-blockprofile` are the only difference. All 14 fatal paths
+passed. In the 23 packages, all 5,730 passes and 489 skips matched by
+name, including subtests. Eleven filetree, 22 interoperability and four
+sharding checks passed. All eight Kotlin reports matched the frozen
+results in 151.91 seconds with a peak of 2,947 MiB. The
+[known differences](BASELINES.md#jetbrains-test-data) remain.
+
+### Linux and Windows checks on the final 4d delivery
+
+On x86-64 Linux, the same commit passed all 93 native tests and the
+workspace check. A release verifier with optimizer level zero matched
+eleven package groups with 1,191 passes and eight inherited skips. They
+include the filetree, interoperability and sharding checks.
+
+For Windows, the CLI from `3072290` compiled to intermediate code. No
+remaining foreign function needs the library we stopped linking. We did
+not run the compiler on Windows.
+
+### Server checks on the final 4d delivery
+
+Using the [server protocol](#server-checks), we alternated 24 requests
+per compiler and excluded the first three. We ran the comparison four
+times. The table has the median of the four results.
+
+| 30 files, warm medians | Wall (ms) | CPU (ms) | Peak RSS (MiB) |
+| --- | ---: | ---: | ---: |
+| Fourth delivery | 293.5 | 627.7 | 736.1 |
+| Final delivery | 299.2 | 634.3 | 738.5 |
+
+Peak growth after warmup was at most 3.7 MiB. Both compilers settled near
+either 710 or 757 MiB in different runs. The last three runs, after the
+app builds, were within 1% of each other on all three measures. We draw no
+speed conclusion. The 300-file run, pipe and error checks passed and the
+thread count stayed at six after syntax errors.
+
+### Review of the final 4d delivery
+
+Claude and Gemini reviewed the delivery in three rounds and approved
+`a9e927d`. Gemini found the reader sizes and the race between workers.
+We [reproduced both](#remaining-storage-and-runtime-work) before fixing
+them. One finding was wrong: Claude read the removed `GODEBUG` settings
+as a behavior change, but the old code never read that variable.
+
+### Android checks on the final 4d delivery
+
+These are single builds with unit tests. Memory is the sampled peak
+of the process tree. The last column compares the complete APK sets
+with the fourth delivery.
+
+| App | Kotlin tasks | Pass | Skip | Fail | Seconds | Peak MiB | Identical APKs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| noah | 2 | 4,504 | 0 | 0 | 59.99 | 5,766 | yes |
+| Mihon | 20 | 151 | 0 | 0 | 45.10 | 4,487 | no |
+| Wikipedia | 4 | 514 | 0 | 0 | 96.22 | 5,642 | yes |
+| LibreTube | 2 | 9 | 0 | 0 | 27.27 | 3,868 | yes |
+| Fossify Gallery | 1 | 0 | 0 | 0 | 23.21 | 3,691 | yes |
+| Blixt Wallet | 19 | 8 | 0 | 0 | 131.87 | 6,982 | no |
+| Now in Android | 49 | 170 | 0 | 3 | 94.19 | 5,499 | yes |
+| Tasks | 18 | 4,757 | 3 | 2 | 156.30 | 5,969 | yes |
+| Element X | 371 | 5,031 | 16 | 0 | 479.76 | 9,334 | yes |
+
+The builds produced 17 APKs from 486 fresh Kotlin tasks covering 12,054
+source inputs. The audit verified each compilation against the new
+binary, including generated sources and unit tests. All 207 suites
+matched the reference and the previous delivery by test and assertion.
+The totals were 15,144 passes, 19 skips and five baseline failures. The
+three Now in Android failure images matched byte for byte. Tasks had the
+other two failures. Gallery has no unit tests.
+
+Seven APK sets were identical to the fourth delivery. In Mihon, the
+build time and a hash from its resource generator changed. Both are in
+the generated source files. Two builds on the same day differed only in
+those two values and the checksums over them. For Blixt, all 1,714 class
+files, 19 module files and 28 DEX files matched and only the resource
+table differed. We built Blixt again the same day with the fourth
+delivery's compiler. Its APK was identical to the new one, so our
+compiler didn't cause the difference.
+
+We installed one APK per app on Android 16. All nine opened to their
+previous first screens, with the same elements on screen and empty
+startup crash logs. We reinstalled only our own Blixt regtest package. No
+wallet was created. The held-out apps stayed closed.
+
+### Phase 4 in total
+
+| | Phase 3 | Phase 4 |
+| --- | ---: | ---: |
+| All Blood files (lines) | 846,133 | 621,979 |
+| Translated library in `compiler/go` (lines) | 152,468 | 0 |
+| CLI size (bytes) | 39,928,202 | 31,810,730 |
+
+Compiler, Kotlin and app results stayed the same throughout. The code
+still uses the translated memory model, shared type tables and numbered
+callbacks, because Blood can't store a closure. The DEFLATE writer and
+three archive types that hold a checksum differ from their type table
+entries and are marked `shortcut:` in the source.
+Windows has never run the compiler. [Phase 5](TODO.md#phase-5--kotlin-compatibility)
+has not started.

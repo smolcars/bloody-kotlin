@@ -687,6 +687,18 @@ shared checks.
   106 cases with two inherited skips. The 46 CLI comparisons, 205 server
   sessions and 1,251 additional protocol cases matched. Lint still exits
   1 with 324 inherited warnings.
+- [x] Close the open findings on recovery (third review G-2, fourth review
+  A-2, A-3 and G-3). A one-time initializer that panics now keeps the panic
+  in its [completion word](../compiler/parallel/once.blood) and every later
+  reader panics with the same value. The new check failed on a verifier
+  with only the test changes ("later readers get the same panic") and passed
+  12 consecutive runs after the fix. A probe that returns without a panic
+  wakes its caller and counts as a failure. The lint benchmark submits
+  its jobs like production code and callback 1019 is gone. The workspace
+  check, 96 native and 44 Python tests and both release builds passed. Lint
+  exited 1 with the same 201 inherited warnings. All 46 CLI cases, 205
+  sessions, 1,251 extra requests, 23 packages (5,730 passes, 489 inherited
+  skips), eight Kotlin reports and the server comparison matched.
 - [ ] Retire `anon`, `typeid`, `lit` and `gen` tables only after proving
   there are no remaining users of their tags, offsets or indirect calls.
 - [x] Check the Linux pthread stack guard and concurrent output (A-5

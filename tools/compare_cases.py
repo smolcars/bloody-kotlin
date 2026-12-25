@@ -3,9 +3,12 @@
 
 A case is one file. `// FILE: name` starts each source; text before the first one is Main.kt.
 Sources under `lib/` form a library that Main uses. Every mix of compilers has to work then.
+The library's classes of package `hidden` aren't there when Main compiles, only when it runs.
 The program is the `main` in Main.kt. Header lines before any code can say
   // PLUGIN: serialization    also compose or metro, on both sides
   // REJECT: text             both must refuse Main, and our message must contain the text
+  // LIBRARY: metro           it has Metro's declarations, which JetBrains' plugin reads only from
+                              its own classes: don't try ours with it
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -28,7 +31,7 @@ def read(path):
     """Split a case into its header options and its library and program sources."""
     options, lib, main, name = {}, {}, {}, "Main.kt"
     for line in path.read_text().splitlines(keepends=True):
-        if match := re.match(r"// (PLUGIN|REJECT): (.*)", line):
+        if match := re.match(r"// (PLUGIN|REJECT|LIBRARY): (.*)", line):
             options[match[1]] = match[2]
         elif match := re.match(r"// FILE: (\S+)", line):
             name = match[1]
@@ -78,13 +81,18 @@ def outcomes(path, binary, ours_only):
             if code:
                 yield (a,), False, text
             else:
+                (root / f"hidden-{a}").mkdir()
+                if (out / "hidden").exists():
+                    (out / "hidden").rename(root / f"hidden-{a}/hidden")
                 libs[a] = f"{base}:{out}"
         for a, b in [(a, b) for a in libs for b in who] if lib else [(None, b) for b in who]:
+            if (a, b) == (OURS, JETBRAINS) and options.get("LIBRARY") == "metro":
+                continue
             classpath, out = libs[a] if lib else base, root / f"main-{a}-{b}"
             code, text = compile_module(b, binary, plugin, [root / "src" / n for n in main], classpath, out)
             if code == 0 and "REJECT" not in options:
                 start = next(out.rglob("MainKt.class")).relative_to(out).with_suffix("")
-                code, text = run("java", "-Xverify:all", "-cp", f"{out}:{classpath}", ".".join(start.parts))
+                code, text = run("java", "-Xverify:all", "-cp", f"{out}:{classpath}:{root / f'hidden-{a}'}", ".".join(start.parts))
                 yield (a, b), True, f"exit {code}\n{text}"
             else:
                 yield (a, b), code == 0, text

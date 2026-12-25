@@ -14,7 +14,12 @@ fun args(show: Int.(Int) -> String, count: Int.(Int) -> Int) {
 }
 fun safe(a: Array<Int>?, update: S.(String) -> S): Int? { a?.update { it + 9 }; return a?.get(0) }
 fun gen(pick: Map<String, Int>.(Int) -> Int) = listOf("a", "b").pick(1) + mapOf("k" to 1).pick(4)
+fun Int.of(x: Any) = "ext $x"
+fun numbers(of: Int.(Long) -> String) = 0.of(1) + " " + 0.of(60 * 1000) + " " + 0.of("s")
+fun small(of: Int.(Byte) -> String) = 0.of(1) + " " + 0.of(1000)
+fun starred(of: Function2<Int, *, String>) = 0.of(1)
 fun main() {
+    println(numbers { "long $it" }); println(small { "byte $it" }); println(starred { _, x: Int -> "value $x" })
     val p = P { S(it) }
     println(p.go()); println(p.safe(arrayOf(1)))
     args({ "val $it" }, { it * 10 })

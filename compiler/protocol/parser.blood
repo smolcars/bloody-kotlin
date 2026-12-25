@@ -1,0 +1,213 @@
+namespace protocol
+
+@derive(Copy, Eq)
+priv enum Kind { String, Null, Bool, Number, Array, Object }
+
+@derive(Copy)
+pub struct Reply {
+    code: i64 = 0,
+    output: rt.Str = rt.Str {},
+    exit: bool = false,
+}
+
+@derive(Copy)
+priv struct Message {
+    args: rt.Slice<rt.Str> = rt.Slice<rt.Str> {},
+    reply: Reply = Reply {},
+    error: rt.Iface = rt.Iface {},
+}
+
+@derive(Copy, Eq)
+priv enum Target { Request, Reply }
+
+pub fn request(line: rt.Slice<u8>) -> (rt.Slice<rt.Str>, rt.Iface) needs { rt.Go } {
+    rt.gc_enter()
+    defer { rt.gc_leave() }
+    let message = parse(line, .Request)
+    (message.args, message.error)
+}
+
+pub fn reply(line: rt.Slice<u8>) -> (Reply, rt.Iface) needs { rt.Go } {
+    rt.gc_enter()
+    defer { rt.gc_leave() }
+    let message = parse(line, .Reply)
+    (message.reply, message.error)
+}
+
+priv fn whitespace(src: rt.Slice<u8>, start: i64) -> i64 needs { rt.Go } {
+    let i = start
+    while i < src.len() {
+        let b = src.at(i)
+        if b != 32 && b != 9 && b != 10 && b != 13 { break }
+        i += 1
+    }
+    i
+}
+
+priv fn literal(src: rt.Slice<u8>, start: i64, word: rt.Str) -> (i64, rt.Iface) needs { rt.Go } {
+    for i in 1i64..word.len() {
+        if start + i == src.len() { return (start, unexpected_end()) }
+        if src.at(start + i) != word.at(i) {
+            let expected = go.strconv.QuoteRune(word.at(i).to_i32())
+            let where_ = rt.Str.of("in literal ").concat(word).concat(rt.Str.of(" (expecting ")).concat(expected).concat(rt.Str.of(")"))
+            return (start, invalid(src, start + i, where_))
+        }
+    }
+    (start + word.len(), rt.Iface {})
+}
+
+priv fn digit(c: u8) -> bool { c >= 48 && c <= 57 }
+
+priv fn number(src: rt.Slice<u8>, start: i64) -> (i64, rt.Iface) needs { rt.Go } {
+    let i = start
+    if src.at(i) == 45 { i += 1 }
+    if i == src.len() || !digit(src.at(i)) {
+        return (i, invalid(src, i, rt.Str.of("in numeric literal")))
+    }
+    if src.at(i) == 48 { i += 1 }
+    else { while i < src.len() && digit(src.at(i)) { i += 1 } }
+    if i < src.len() && src.at(i) == 46 {
+        i += 1
+        let begin = i
+        while i < src.len() && digit(src.at(i)) { i += 1 }
+        if i == begin { return (i, invalid(src, i, rt.Str.of("in numeric literal"))) }
+    }
+    if i < src.len() && (src.at(i) == 69 || src.at(i) == 101) {
+        i += 1
+        if i < src.len() && (src.at(i) == 43 || src.at(i) == 45) { i += 1 }
+        let begin = i
+        while i < src.len() && digit(src.at(i)) { i += 1 }
+        if i == begin { return (i, invalid(src, i, rt.Str.of("in numeric literal"))) }
+    }
+    (i, rt.Iface {})
+}
+
+priv fn value(src: rt.Slice<u8>, i: i64) -> (Kind, rt.Str, i64, rt.Iface) needs { rt.Go } {
+    let c = src.at(i)
+    if c == 34 {
+        let (s, next, err) = read_string(src, i)
+        return (.String, s, next, err)
+    }
+    if c == 91 { return (.Array, rt.Str {}, i + 1, rt.Iface {}) }
+    if c == 123 { return (.Object, rt.Str {}, i + 1, rt.Iface {}) }
+    if c == 110 {
+        let (next, err) = literal(src, i, rt.Str.of("null"))
+        return (.Null, rt.Str {}, next, err)
+    }
+    if c == 116 || c == 102 {
+        let word = if c == 116 { rt.Str.of("true") } else { rt.Str.of("false") }
+        let (next, err) = literal(src, i, word)
+        return (.Bool, word, next, err)
+    }
+    if c == 45 || digit(c) {
+        let (next, err) = number(src, i)
+        return (.Number, rt.Str.from_bytes(src.sub(i, next)), next, err)
+    }
+    (.Null, rt.Str {}, i, invalid(src, i, rt.Str.of("looking for beginning of value")))
+}
+
+priv fn wrong(kind: Kind, destination: rt.Str) -> rt.Iface needs { rt.Go } {
+    let name = match kind {
+        .Array => { rt.Str.of("array") }
+        .Object => { rt.Str.of("object") }
+        .String => { rt.Str.of("string") }
+        .Number => { rt.Str.of("number") }
+        .Bool => { rt.Str.of("bool") }
+        .Null => { rt.Str.of("null") }
+    }
+    failures.message(rt.Str.of("json: cannot unmarshal ").concat(name).concat(rt.Str.of(" into ")).concat(destination))
+}
+
+priv fn field(reply: Reply, name: rt.Str, kind: Kind, text: rt.Str) -> (Reply, rt.Iface) needs { rt.Go } {
+    let result = reply
+    if kind == .Null { return (result, rt.Iface {}) }
+    if characters.equal_fold(name, rt.Str.of("code")) {
+        if kind != .Number { return (result, wrong(kind, rt.Str.of("code of type int"))) }
+        let (code, err) = go.strconv.ParseInt(text, 10, 64)
+        if !err.is_nil() { return (result, err) }
+        result.code = code
+    } else if characters.equal_fold(name, rt.Str.of("out")) {
+        if kind != .String { return (result, wrong(kind, rt.Str.of("out of type string"))) }
+        result.output = text
+    } else if characters.equal_fold(name, rt.Str.of("exit")) {
+        if kind != .Bool { return (result, wrong(kind, rt.Str.of("exit of type bool"))) }
+        result.exit = text.eq(rt.Str.of("true"))
+    }
+    (result, rt.Iface {})
+}
+
+/// Validate unknown fields and wrong-shaped values without recursively
+/// allocating a tree. A later syntax error takes precedence over a type
+/// error. The stack stores the required closing byte of each container.
+priv fn parse(src: rt.Slice<u8>, target: Target) -> Message needs { rt.Go } {
+    let result = Message {}
+    let stack = rt.Slice<u8> {}
+    let name = rt.Str {}
+    let i = 0i64
+    let first = true
+    loop {
+        i = whitespace(src, i)
+        if !first && stack.len() == 0 {
+            if i != src.len() { result.error = invalid(src, i, rt.Str.of("after top-level value")) }
+            return result
+        }
+        if i == src.len() { return Message { error: unexpected_end() } }
+        let depth = stack.len()
+        if depth > 0 {
+            let close = stack.at(depth - 1)
+            if src.at(i) == close {
+                i += 1
+                stack = stack.sub(0, depth - 1)
+                first = false
+                continue
+            }
+            if !first {
+                if src.at(i) != 44 {
+                    let where_ = if close == 93 { rt.Str.of("after array element") } else { rt.Str.of("after object key:value pair") }
+                    return Message { error: invalid(src, i, where_) }
+                }
+                i = whitespace(src, i + 1)
+                if i == src.len() { return Message { error: unexpected_end() } }
+            }
+            if close == 125 {
+                if src.at(i) != 34 { return Message { error: invalid(src, i, rt.Str.of("looking for beginning of object key string")) } }
+                let (key, end, err) = read_string(src, i)
+                if !err.is_nil() { return Message { error: err } }
+                if depth == 1 { name = key }
+                i = whitespace(src, end)
+                if i == src.len() || src.at(i) != 58 { return Message { error: invalid(src, i, rt.Str.of("after object key")) } }
+                i = whitespace(src, i + 1)
+                if i == src.len() { return Message { error: unexpected_end() } }
+            }
+        }
+
+        let (kind, text, next, problem) = value(src, i)
+        if !problem.is_nil() { return Message { error: problem } }
+        i = next
+        if depth == 0 {
+            if target == .Request {
+                if kind == .Array { result.args = rt.Slice.make<rt.Str>(0, 0) }
+                else if kind != .Null { result.error = wrong(kind, rt.Str.of("Go value of type []string")) }
+            } else if kind != .Object && kind != .Null {
+                result.error = wrong(kind, rt.Str.of("answer"))
+            }
+        } else if depth == 1 && result.error.is_nil() {
+            if target == .Request {
+                if kind == .String || kind == .Null { result.args = result.args.push(text) }
+                else {
+                    let index = go.strconv.Itoa(result.args.len())
+                    result.error = wrong(kind, rt.Str.of(".").concat(index).concat(rt.Str.of(" of type string")))
+                }
+            } else {
+                let (updated, err) = field(result.reply, name, kind, text)
+                result.reply = updated
+                result.error = err
+            }
+        }
+        first = kind == .Array || kind == .Object
+        if first {
+            if depth == 10000 { return Message { error: failures.message(rt.Str.of("exceeded max depth")) } }
+            stack = stack.push(if kind == .Array { 93u8 } else { 125u8 })
+        }
+    }
+}

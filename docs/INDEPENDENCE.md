@@ -18,6 +18,8 @@ history for comparison.
 | Errors and streams | [failures](../compiler/failures) owns messages, joined errors and typed lookup. [streams](../compiler/streams) owns buffered I/O, line scanning and bounded reads from borrowed sources. |
 | Files | [Directory walks](../compiler/files/walk.blood) take borrowed visitors. A callback receives the path, entry and error directly. [Directory copies](../compiler/files/copy.blood) and [file information](../compiler/files/info.blood) share the same entry and errors. |
 | Host integration | [Paths](../rt/paths), [descriptors](../compiler/host/descriptors.blood), [environment snapshots](../compiler/host/environment.blood) and [child processes](../compiler/host/process.blood) |
+| Classpath archives | [ZIP and DEFLATE](../compiler/archive) read JARs and JDK images using [binary operations](../rt/binary). |
+| Server protocol | [protocol](../compiler/protocol) reads and writes JSON lines. The verifier owns [analysis record encoding](../compiler/analysis/records_test_.blood). |
 | Library compatibility | [go](../compiler/go) contains Blood implementations of the library functions the compiler uses. |
 | Memory and host operations | [rt](../rt) implements handles, roots, goroutines, strings, maps and slices. |
 | Package tests and Kotlin harness | Tests live beside the package they exercise. [cmd/unittest](../compiler/cmd/unittest) selects a package. The [runner](../compiler/harness) executes it. [bench/conformance](../compiler/bench/conformance) runs Kotlin test data. |
@@ -96,8 +98,9 @@ Run `blood lint` separately and inspect all warnings. To focus on a
 package, use a command such as `python3 tools/compare_packages.py cmd/kc`.
 Run `python3 tools/compare_packages.py filetree` to check directory
 traversal, wildcard expansion, links, copies, file handles, environment
-snapshots, JVM child processes and ZIP and zlib streams. The full run includes these tests
-in addition to the 23 original packages. It also tests
+snapshots, JVM child processes, ZIP and zlib streams and JSON messages.
+The full run includes these tests in addition to the 23 original packages.
+It also tests
 interop, sharding and rejection of collection
 through an unrooted caller. A missing dependency that causes another
 skip fails the comparison. The [frozen results](../tests/baseline)

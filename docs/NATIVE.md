@@ -436,8 +436,14 @@ shared checks.
   release verifiers. All 27 byte comparisons matched, including optional
   pointers to false or empty strings, null and empty arrays, field names,
   order and escaping. All 67 native tests and workspace checking passed.
-- [ ] Move JSON decoding and remove the reflective codecs. Test server protocol
-  framing, duplicate fields, invalid input and the next valid request.
+- [x] Read requests and replies in [protocol](../compiler/protocol).
+  Remove the reflective JSON library. Check framing, duplicate fields,
+  invalid input and the next valid request in `filetree.TestProtocol`.
+  Against `330b400`, all 205 server sessions and 1,251 additional cases
+  matched, including every byte at several positions, truncation, and
+  nesting on both sides of the 10,000-level limit. All 46 CLI comparisons
+  matched. The release verifier passed 225 focused cases with five inherited
+  skips across filetree, the CLI, conformance and both analysis packages.
 - [ ] Replace numeric conversion, formatting, logging, remaining Unicode
   and regular expression helpers. Compare diagnostics and test filters.
 - [ ] Migrate time, cancellation and synchronization. Include worker

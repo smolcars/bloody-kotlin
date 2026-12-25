@@ -475,6 +475,15 @@ shared checks.
   native tests, workspace checking, both release builds, 44 Python
   tests, 46 CLI comparisons and 205 server sessions. Lint still exits
   1 with 335 inherited warnings.
+- [x] Use Blood bit operations, wide multiplication and float intrinsics.
+  Keep explicit [JVM remainder, NaN and binary scaling](../rt/numbers/math.blood).
+  The old and new implementations returned identical bits on 4,076
+  combinations of values and exponents including infinities, NaNs,
+  subnormals and signed zero. All 193,697 numeric rows, 46 CLI cases
+  and 205 server sessions matched. All 71 native and 44 Python tests
+  passed, along with checking and both release builds. Lint still
+  exits 1 with 326 inherited warnings.
+- [ ] Reproduce the seeded test inputs and conformance sampling order.
 - [ ] Replace formatting and logging. Compare diagnostics, command-line
   usage and failure output from the test runner.
 - [ ] Replace the remaining Unicode and regular expression helpers.

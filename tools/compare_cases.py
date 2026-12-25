@@ -96,7 +96,9 @@ def check(path, binary, ours_only):
     problems, reference = [], None
     for who, compiled, text in outcomes(path, binary, ours_only):
         label = " then ".join(w for w in who if w)
-        if expected is not None:
+        if len(who) == 1:
+            problems.append(f"{label}: the library did not compile\n{text}")
+        elif expected is not None:
             if compiled:
                 problems.append(f"{label}: accepted invalid code")
             elif who[-1] == OURS and expected not in text:

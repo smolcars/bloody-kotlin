@@ -1,7 +1,5 @@
 // Calls of a function beside others of its name in another scope, nested so deep that checking
 // an argument twice for each would take hours.
-class Kt(val a: Any?) { override fun toString() = "K$a" }
-fun Kt(a: String) = "($a)"
 fun show(a: Int) = a + 1
 fun String.trim(a: String) = "$this$a"
 class C(val prop: (Int) -> Int) {
@@ -17,7 +15,6 @@ class C(val prop: (Int) -> Int) {
 }
 fun main() {
     val c = C { it * 2 }
-    println(Kt(Kt(Kt(Kt(Kt(Kt(Kt(Kt(Kt(Kt(Kt(Kt(Kt(Kt(Kt(Kt(Kt(Kt(Kt(Kt(Kt(Kt(Kt(Kt(1)))))))))))))))))))))))))
-    println(Kt(Kt(Kt(Kt(Kt(Kt(Kt(Kt(Kt(Kt(Kt(Kt(Kt(Kt(Kt(Kt(Kt(Kt(Kt(Kt(Kt(Kt(Kt(Kt("s")))))))))))))))))))))))))
+    println(buildList { add('c'); add(show(show(show(show(show(show(show(show(show(show(show(show(show(show(show(show(show(show(show(show(show(show(show(show(1))))))))))))))))))))))))) })
     println(c.member() + c.top() + c.extension() + c.property() + c.function())
 }

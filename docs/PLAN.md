@@ -76,7 +76,9 @@ before changing the pinned behavior.
   statement is never reached, Java methods that Kotlin hides, `vararg` arrays
   of the wrong class, and `reified` enum types that nothing but their bound
   gives. Known and left: a number literal passed to a builder beside a `Long`,
-  as in `buildList { add(aLong); add(1) }`, is stored as an `Int`.
+  as in `buildList { add(aLong); add(1) }`, is stored as an `Int`, and one in
+  a generic call in a branch, as in `f(if (c) id(1) else 2)`, counts as an `Int`
+  when an overload of `f` is chosen.
 - [x] Reject version annotations that go backwards, by the order Maven gives
   them, as JetBrains does.
 
@@ -136,6 +138,6 @@ Resolve findings before the closing push, with a maximum of four rounds.
 
 The [Linux workflow](../.github/workflows/ci.yml) runs the native tests,
 the workspace check and the Python tests. Changes to documentation alone
-don't start it. Keep the job under 56 seconds. The last run took 50 seconds
-(0.83 runner minutes), 39 of them for the tests and the check. Release builds,
+don't start it. Keep the job under 56 seconds. The last run took 46 seconds
+(0.77 runner minutes), 37 of them for the tests and the check. Release builds,
 comparisons, server measurements and app tests stay local.

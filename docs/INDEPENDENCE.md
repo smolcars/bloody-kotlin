@@ -62,8 +62,8 @@ For a new Kotlin bug, reduce it to a small program and add it to
 [tests/cases](../tests/cases) before the fix. `python3 tools/compare_cases.py NAME`
 compiles it with JetBrains 2.5.0 and with ours and compares what both
 programs print. A case can hold several files, a library, a compiler plugin
-or code that both must reject. The [runner](../tools/compare_cases.py)
-describes the format. A library is built and used with every mix of the two
+or code that both must reject or print the same warnings for. The
+[runner](../tools/compare_cases.py) describes the format. A library is built and used with every mix of the two
 compilers. For behavior of the command itself, write a failing test in
 `tools/test_*.py` that runs the built executable in a temporary directory.
 Run it again after the fix. Keep new cases outside `tests/fixtures`. The

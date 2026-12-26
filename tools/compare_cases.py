@@ -8,6 +8,8 @@ The program is the `main` in Main.kt. Header lines before any code can say
   // PLUGIN: serialization    also compose, metro or parcelize, on both sides
   // LIBRARY: friend          Main is the library's test module, which sees its internals
   // REJECT: text             both must refuse Main, and our message must contain the text
+  // MESSAGES: options        with these options, if any, both must print the same errors and
+                              warnings for Main, which doesn't run
   // LIBRARY: metro           it has Metro's declarations, which JetBrains' plugin reads only from
                               its own classes: don't try ours with it
 """
@@ -15,6 +17,7 @@ import argparse
 import base64
 import binascii
 from concurrent.futures import ThreadPoolExecutor
+import difflib
 import hashlib
 import json
 import os
@@ -43,8 +46,8 @@ def read(path):
     """Split a case into its header options and its library and program sources."""
     options, lib, main, name = {}, {}, {}, "Main.kt"
     for line in path.read_text().splitlines(keepends=True):
-        if match := re.match(r"// (PLUGIN|REJECT|LIBRARY): (.*)", line):
-            options[match[1]] = match[2]
+        if match := re.match(r"// (PLUGIN|REJECT|MESSAGES|LIBRARY):(.*)", line):
+            options[match[1]] = match[2].strip()
         elif match := re.match(r"// FILE: (\S+)", line):
             name = match[1]
         else:
@@ -337,7 +340,7 @@ class CaseRuntime:
     def __exit__(self, *_):
         self.close()
 
-    def _cache_key(self, plugin, sources, src_root, classpath, friend=None):
+    def _cache_key(self, plugin, sources, src_root, classpath, friend=None, extra=()):
         kotlin = Path(os.environ["KOTLIN_HOME"])
         h = hashlib.sha256(b"compare_cases_v2\0")
         build_txt = kotlin / "build.txt"
@@ -371,6 +374,8 @@ class CaseRuntime:
         if friend:
             # What it has is in the classpath's part of the key.
             h.update(b"\0friend\0")
+        if extra:
+            h.update(b"\0options\0" + "\0".join(extra).encode("utf-8"))
         h.update(b"\0src\0")
         for src in sorted(sources, key=lambda p: p.relative_to(src_root).as_posix()):
             h.update(src.relative_to(src_root).as_posix().encode("utf-8") + b"\0")
@@ -457,8 +462,8 @@ class CaseRuntime:
         finally:
             shutil.rmtree(backup, ignore_errors=True)
 
-    def compile_jetbrains(self, plugin, sources, src_root, classpath, out, friend=None):
-        key = self._cache_key(plugin, sources, src_root, classpath, friend) if self.cache_dir is not None else None
+    def compile_jetbrains(self, plugin, sources, src_root, classpath, out, friend=None, extra=()):
+        key = self._cache_key(plugin, sources, src_root, classpath, friend, extra) if self.cache_dir is not None else None
         if key is not None:
             hit = self.cache_get(key, out)
             if hit is not None:
@@ -471,7 +476,7 @@ class CaseRuntime:
             kt_args.append(f"-Xplugin={kotlin / 'lib' / jar if jar else os.environ['KC_METRO_PLUGIN']}")
         if friend:
             kt_args.append(f"-Xfriend-paths={friend}")
-        kt_args.extend(["-jvm-target", "17", "-cp", classpath, "-d", str(out), *(str(s) for s in sources)])
+        kt_args.extend([*extra, "-jvm-target", "17", "-cp", classpath, "-d", str(out), *(str(s) for s in sources)])
 
         res = self._compile_pool.call("K", *kt_args) if self._compile_pool is not None else None
         if res is None:
@@ -496,10 +501,10 @@ class CaseRuntime:
         return run("java", "-Xverify:all", "-cp", full_cp, main_class)
 
 
-def compile_module(who, binary, plugin, sources, classpath, out, runtime=None, src_root=None, friend=None):
+def compile_module(who, binary, plugin, sources, classpath, out, runtime=None, src_root=None, friend=None, extra=()):
     if who == JETBRAINS and runtime is not None:
         inferred_root = src_root or Path(os.path.commonpath([s.parent for s in sources]))
-        return runtime.compile_jetbrains(plugin, sources, inferred_root, classpath, out, friend)
+        return runtime.compile_jetbrains(plugin, sources, inferred_root, classpath, out, friend, extra)
     kotlin = Path(os.environ["KOTLIN_HOME"])
     args = [binary] if who == OURS else [*_kotlinc_command(kotlin), "-no-stdlib"]
     if plugin and who == OURS:
@@ -509,7 +514,7 @@ def compile_module(who, binary, plugin, sources, classpath, out, runtime=None, s
         args.append(f"-Xplugin={kotlin / 'lib' / jar if jar else os.environ['KC_METRO_PLUGIN']}")
     if friend:
         args += ["-friend-paths", friend] if who == OURS else [f"-Xfriend-paths={friend}"]
-    code, text = run(*args, "-jvm-target", "17", "-cp", classpath, "-d", out, *sources)
+    code, text = run(*args, *extra, "-jvm-target", "17", "-cp", classpath, "-d", out, *sources)
     java = [s for s in sources if s.suffix == ".java"]
     if code == 0 and java:
         if runtime is not None:
@@ -556,8 +561,9 @@ def outcomes(path, binary, ours_only, runtime=None):
             code, text = compile_module(
                 b, binary, plugin, [src_root / n for n in main], classpath, out,
                 runtime=runtime, src_root=src_root, friend=friend,
+                extra=options.get("MESSAGES", "").split(),
             )
-            if code == 0 and "REJECT" not in options:
+            if code == 0 and not {"REJECT", "MESSAGES"} & options.keys():
                 start = next(out.rglob("MainKt.class")).relative_to(out).with_suffix("")
                 main_class = ".".join(start.parts)
                 full_cp = f"{out}{os.pathsep}{classpath}{os.pathsep}{root / f'hidden-{a}'}"
@@ -570,9 +576,19 @@ def outcomes(path, binary, ours_only, runtime=None):
                 yield (a, b), code == 0, text
 
 
+def messages(text):
+    """The errors and warnings in a compiler's output, without the sources' directory.
+
+    Ours doesn't write the word error or a final dot.
+    """
+    found = re.findall(r"^(?:.*[/\\])?([^/\\:]+\.kt:\d+:\d+: )(?:error: )?(.*?)\.?$", text, re.M)
+    return [place + words for place, words in found]
+
+
 def check(path, binary, ours_only, runtime=None):
     """Return a list of differences from JetBrains."""
-    expected = read(path)[0].get("REJECT")
+    options = read(path)[0]
+    expected = options.get("REJECT")
     problems, reference = [], None
     for who, compiled, text in outcomes(path, binary, ours_only, runtime=runtime):
         label = " then ".join(w for w in who if w)
@@ -583,6 +599,14 @@ def check(path, binary, ours_only, runtime=None):
                 problems.append(f"{label}: accepted invalid code")
             elif who[-1] == OURS and expected not in text:
                 problems.append(f"{label}: expected '{expected}'\n{text}")
+        elif "MESSAGES" in options:
+            found = messages(text)
+            if who[-1] == JETBRAINS:
+                reference = found
+                if not found:
+                    problems.append(f"{label}: printed no message\n{text}")
+            elif not ours_only and found != reference:
+                problems.append("\n".join([f"{label}: the messages differ", *difflib.unified_diff(reference, found, JETBRAINS, OURS, lineterm="", n=0)]))
         elif not compiled:
             problems.append(f"{label}: did not compile\n{text}")
         elif text.startswith("exit 0\n") is False:

@@ -30,6 +30,17 @@ class Cases(unittest.TestCase):
         self.assertEqual(self.problems("// REJECT: no x\nfun main() {}\n", both), [])
         self.assertEqual(len(self.problems("// REJECT: no y\nfun main() {}\n", both)), 1)
 
+    def test_messages_are_compared_by_place_and_text(self):
+        case = "// MESSAGES: -Werror\nfun main() {}\n"
+        jetbrains = ((None, "jetbrains"), False, "/a/src/Main.kt:1:5: warning: unused.\nfun f() = 1\n    ^\n"
+                     "/a/src/Main.kt:2:1: error: bad.")
+        same = ((None, "ours"), True, "/b/src/Main.kt:1:5: warning: unused\n/b/src/Main.kt:2:1: bad\n")
+        self.assertEqual(self.problems(case, [jetbrains, same]), [])
+        for other in ("", same[2].replace("1:5", "1:6"), same[2].replace("warning: ", ""), same[2] + "Main.kt:3:1: more"):
+            self.assertEqual(len(self.problems(case, [jetbrains, (same[0], True, other)])), 1)
+        silent = [((None, who), True, "") for who in ("jetbrains", "ours")]
+        self.assertEqual(len(self.problems(case, silent)), 1)
+
     def test_cache_root_honors_disable_values_and_rejects_relative_paths(self):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp) / "work"
@@ -78,6 +89,7 @@ class Cases(unittest.TestCase):
                         (lib_dir / "Lib.class").write_bytes(b"class-v2")
                         k3 = rt._cache_key(None, [main_kt], src_root, cp)
                         self.assertNotEqual(k1, k3)
+                        self.assertNotEqual(k3, rt._cache_key(None, [main_kt], src_root, cp, extra=["-Werror"]))
 
     def test_cache_validates_entries_and_replaces_incomplete_ones(self):
         with tempfile.TemporaryDirectory() as tmp:

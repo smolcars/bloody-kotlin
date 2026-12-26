@@ -52,6 +52,24 @@ class Conformance(unittest.TestCase):
             with self.assertRaises(ValueError):
                 inventory(bad, 2)
 
+    def test_run_suite_enables_compiler_server(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "out"
+            out.mkdir()
+            recorded = []
+
+            def fake_run(cmd, **kwargs):
+                recorded.append(cmd)
+                (out / "box.tsv").write_text("path\tcategory\tkey\tdetail\n" + "".join(
+                    f"case_{i}.kt\tpass\t\t\n" for i in range(compare_kotlin.CASES["box"])
+                ))
+
+            with patch.object(compare_kotlin.subprocess, "run", side_effect=fake_run):
+                compare_kotlin.run_suite("box", root / "work", {}, root / "lib", root / "kotlin", root / "scratch", out)
+            self.assertEqual(len(recorded), 1)
+            self.assertIn("-serve=true", recorded[0])
+
 
 if __name__ == "__main__":
     unittest.main()

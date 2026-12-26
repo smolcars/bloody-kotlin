@@ -116,22 +116,21 @@ def run_tests(binary, directory, env, expected, jobs=1):
     for name, count in plan:
         weight = (counts[name] + count - 1) // count
         for i in range(count):
-            tasks.append((weight, name, count, i, f"{i}/{count}"))
+            tasks.append((weight, name, f"{i}/{count}"))
     # Longest-first ordering avoids straggler shards at the tail when parallel.
     if jobs > 1:
         tasks.sort(key=lambda item: -item[0])
 
     merged_by_name = {name: {} for name, _ in plan}
     if jobs <= 1 or len(tasks) <= 1:
-        for _, name, _, _, shard in tasks:
+        for _, name, shard in tasks:
             _merge_shard_into(name, merged_by_name[name], blood_results(_run_shard(binary, directory, env, name, shard)))
     else:
         with ThreadPoolExecutor(min(jobs, len(tasks))) as pool:
-            futures = {
-                pool.submit(_run_shard, binary, directory, env, name, shard): name
-                for _, name, _, _, shard in tasks
-            }
+            futures = {}
             try:
+                for _, name, shard in tasks:
+                    futures[pool.submit(_run_shard, binary, directory, env, name, shard)] = name
                 for future in as_completed(futures):
                     name = futures[future]
                     _merge_shard_into(name, merged_by_name[name], blood_results(future.result()))
@@ -177,11 +176,11 @@ def check_interop(binary, directory, env, expected, jobs=1):
     if not nested.returncode or "unrooted caller" not in nested.stderr + nested.stdout:
         raise ValueError("Collection across an unrooted caller was not rejected")
     name = "TestShardNames"
-    parts = []
+    merged = {}
     for shard in ("0/2", "1/2"):
-        parts.append(blood_results(_run_shard(binary, directory, env, name, shard)))
+        _merge_shard_into(name, merged, blood_results(_run_shard(binary, directory, env, name, shard)))
     subset = {k: v for k, v in expected.items() if k.split("/")[0] == name}
-    compare("sharded", subset, merge_shards(name, parts))
+    compare("sharded", subset, merged)
     compare("interop", expected, run_tests(binary, directory, env, expected, jobs=jobs))
 
 

@@ -154,7 +154,6 @@ class Outcomes(unittest.TestCase):
         expected = {f"pkg_{i}": {f"Test{i}": "pass"} for i in range(12)}
         interop = {"TestShardNames": "pass"}
         started = []
-        gc_failed = threading.Event()
 
         def fake_shard(binary, directory, env, name, shard):
             pkg = env["TEST_PACKAGE"]
@@ -172,7 +171,6 @@ class Outcomes(unittest.TestCase):
             stdout = ""
 
         def fake_gc(*args, **kwargs):
-            gc_failed.set()
             return BadGC()
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -255,6 +253,28 @@ class Outcomes(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "Inconsistent or missing parent"):
                     compare_packages.run_tests(Path("verify"), Path(tmp), {"TEST_PACKAGE": "p"}, expected, jobs=1)
         self.assertEqual(ran, ["TestFirst"])
+
+    def test_serial_check_interop_rejects_bad_first_shard_immediately(self):
+        interop = {"TestShardNames": "pass", "TestShardNames/a": "pass", "TestShardNames/b": "pass"}
+        shards = []
+
+        def fake_shard(binary, directory, env, name, shard):
+            shards.append(shard)
+            if shard == "0/2":
+                return ["=== RUN   WrongParent", "--- PASS: WrongParent", "PASS"]
+            raise SystemExit("should not run second shard")
+
+        class GoodGC:
+            returncode = 1
+            stderr = "rt: collection across an unrooted caller"
+            stdout = ""
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(compare_packages.subprocess, "run", return_value=GoodGC()), patch.object(
+                    compare_packages, "_run_shard", side_effect=fake_shard):
+                with self.assertRaisesRegex(ValueError, "Inconsistent or missing parent"):
+                    compare_packages.check_interop(Path("verify"), Path(tmp), {}, interop, jobs=1)
+        self.assertEqual(shards, ["0/2"])
 
 
 if __name__ == "__main__":

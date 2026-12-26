@@ -53,20 +53,19 @@ before changing the pinned behavior.
   No test that JetBrains passes failed. DuckDuckGo's 7,952 app tests didn't
   run, because the Metro plugin in JetBrains' compiler rejects modules that
   ours built.
-- [ ] Fix the smaller causes, about 40. Needs a go-ahead. bitchat has two left:
+- [ ] Fix the smaller causes, about 40. bitchat has two left:
   `?:` between two number types, and a quote inside a name in backticks.
-  Mattermost has four. The ones that several apps share are a private Java
+  Mattermost has four. Those two apps come first. The rest needs a go-ahead.
+  The ones that several apps share are a private Java
   field chosen over its public getter, smart casts and `Unit?`, type
   inference, line breaks the parser misses and an object called like a
   function.
 - [ ] Support more compiler plugins. Needs a go-ahead. Pika blocks all 22
   modules left in Bluesky, kapt and All-open block WordPress, and Thunderbird
   has a plugin of its own.
-- [ ] Fix the older bugs that the reviews found. Needs a go-ahead.
-  - An error found while an argument is only being tried is lost, so a private
-    function can be called.
-  - A generic call as an argument, `add(mutableListOf(1))`, is judged without
-    its expected type and can pick another function.
+- [ ] Fix the older bugs that the reviews found. Fixed so far: errors lost
+  while an argument is only being tried, and five ways to pick another
+  function than JetBrains. Left:
   - A number for a `Comparable<Long>`, or `1u` for a `Comparable<UByte>`, is
     rejected or picks another function.
   - A library class that overrides an extension function with default values

@@ -83,8 +83,7 @@ before changing the pinned behavior.
   of a `?:` that is itself a branch, or in a `listOf` beside a `Long`. One
   passed for a `T : Comparable<Long>` is a `Long` in a few calls that Kotlin
   refuses, as `f(least(1))` for an `f(Int)` and an `f(Long)`. Ours refuses
-  `longs += id(1)` for a `MutableList<Long>` and a nullable default in
-  `map.getOrDefault("a", x)`.
+  `longs += id(1)` for a `MutableList<Long>`.
 - [x] Reject version annotations that go backwards, by the order Maven gives
   them, as JetBrains does.
 

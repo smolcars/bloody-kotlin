@@ -4,7 +4,7 @@ class Outer {
         interface NI // ERROR a class is not allowed here
         enum class NE { X } // ERROR a class is not allowed here
         companion object // ERROR a class is not allowed here
-        inner class Ok
+        inner class Ok // ERROR a class is not allowed here
     }
 }
 enum class E {

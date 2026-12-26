@@ -66,8 +66,9 @@ before changing the pinned behavior.
 - [ ] Fix the older bugs that the reviews found. Fixed so far: errors lost
   while an argument is only being tried, wrong functions called for numbers,
   generic calls, function values and references, default values that weren't
-  inherited, and nulls that should have thrown. Left:
-  - Overriding through a raw Java class, and the identity of boxed numbers.
+  inherited, nulls that should have thrown, and what a class overrides
+  through a raw Java class. Left:
+  - The identity of boxed numbers.
   - `String::uppercase` without an expected type is accepted, though it is
     ambiguous.
 - [x] Reject version annotations that go backwards, by the order Maven gives

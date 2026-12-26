@@ -20,6 +20,13 @@ fun <T> madeOf(a: T, f: (T) -> T): List<T> = listOf(f(a))
 fun <T> called(f: () -> T): T? = f()
 fun <T> takes(f: (T) -> Int): List<T> = listOf()
 fun <T, R> conv(t: T, f: (T) -> R): R = f(t)
+interface Marker<M : Marker<M>>
+class Marked<C : Marker<C>> { override fun toString() = "marked" }
+fun <F : Marker<F>> marked(a: Marked<F>?): Marked<F> { val r = a ?: Marked(); return r }
+enum class E { A }
+fun <E : Enum<E>> noEnums(): Set<E> = setOf()
+fun enums(a: Set<E>?): Set<E> { val r = a ?: noEnums(); return r }
+fun enums2(a: Set<E>?, c: Boolean): Set<E> { val r = a ?: if (c) noEnums() else run { noEnums() }; return r }
 
 fun main() {
     val c = true; val z = listOf("a")
@@ -35,6 +42,7 @@ fun main() {
     val e1 = ln ?: id(1); println(nm(e1)); val e2 = ln ?: nullable(1); println(nm(e2)); val e3 = b ?: nullable(1); println(nm(e3)); val e4 = ln ?: if (c) nullable(1) else null; println(nm(e4)); val e5 = ln ?: conv("a") { 1 }; println(nm(e5)); val e6 = ln ?: called { 1 }; println(nm(e6)); val e7 = ln ?: none() ?: nullable(1); println(nm(e7)); val e8 = ln ?: conv(1) { it }; println(nm(e8))
     // nothing else gives a type
     val f1 = ls ?: emptyList(); println(nm(f1)); val f2 = ls ?: takes { it.length }; println(nm(f2)); val f3 = ls ?: run { emptyList() }; println(nm(f3)); val f4 = lll ?: z.map { emptyList() }; println(nm(f4)); val f5 = lf ?: z.map { { x -> x } }; println(nm(f5)); val f6 = fn ?: run { { x -> x } }; println(nm(f6)); val f7 = ll ?: buildList { add(1) }; println(nm(f7)); val f8 = ls ?: if (c) emptyList() else listOf("a"); println(nm(f8))
+    println(marked<Nothing>(null)); println(enums(null)); println(enums2(null, c))
     // a declared type is expected of the call
     val g1: List<Long> = ll ?: listOf(1); println(nm(g1)); val g2: Collection<Long>? = ll ?: nullables(1); println(nm(g2)); val g3: List<Long> = ll ?: z.map { 1 }; println(nm(g3)); val g4: Any = ll ?: listOf(1); println(nm(g4))
 }

@@ -80,7 +80,8 @@ before changing the pinned behavior.
   generic call in a branch, as in `f(if (c) id(1) else 2, x)`, can be an `Int`
   instead of a `Long`, or the reverse, when another argument is a lambda, a
   generic `f` also takes it, or that branch is on the right of a `?:` that is
-  itself a branch.
+  itself a branch. One passed for a `T : Comparable<Long>` is a `Long` in a few
+  calls that Kotlin refuses, as `f(least(1))` for an `f(Int)` and an `f(Long)`.
 - [x] Reject version annotations that go backwards, by the order Maven gives
   them, as JetBrains does.
 

@@ -64,6 +64,76 @@ class BuildInputs(unittest.TestCase):
         with self.assertRaises(subprocess.CalledProcessError):
             self.run_build(fail)
 
+    def test_incremental_stage_preserves_cache_and_skips_unchanged(self):
+        work = self.root / "work"
+        work.mkdir()
+        (self.root / "tools").mkdir(exist_ok=True)
+        (self.root / "tools/build_blood.py").touch()
+        (self.root / "hook").touch()
+        calls = []
+
+        def fake_build(command, cwd, check):
+            calls.append(cwd)
+            (cwd / ".blood").mkdir(exist_ok=True)
+            (cwd / ".blood/cache.marker").write_text("kept")
+            out = Path(command[command.index("-o") + 1])
+            out.write_text("built-binary")
+
+        def fake_check_output(command, **kwargs):
+            if command == ["blood", "--version"]:
+                return "blood 0.0.23 (fixture)"
+            return "2.5.0\n"
+
+        with patch.dict(os.environ), patch.object(build_blood, "ROOT", self.root), patch(
+                "apps.artifacts.ROOT", self.root), patch("apps.artifacts.HOOK", self.root / "hook"), patch(
+                "subprocess.check_output", side_effect=fake_check_output), patch(
+                "subprocess.run", side_effect=fake_build):
+            build_blood.build(work, COMPILER)
+            self.assertEqual(len(calls), 1)
+            stage = calls[0]
+            untouched = stage / "rt/heap.blood"
+            mtime_before = untouched.stat().st_mtime_ns
+            # Second build with unchanged sources skips invoking blood build.
+            build_blood.build(work, COMPILER)
+            self.assertEqual(len(calls), 1)
+            # Editing one file rebuilds while keeping .blood cache and untouched file mtime.
+            (self.root / "compiler/check/resolve.blood").write_text("edited")
+            build_blood.build(work, COMPILER)
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(calls[1], stage)
+            self.assertEqual((stage / ".blood/cache.marker").read_text(), "kept")
+            self.assertEqual(untouched.stat().st_mtime_ns, mtime_before)
+            # --clean wipes the stage and rebuilds even when inputs are unchanged.
+            build_blood.build(work, COMPILER, clean=True)
+            self.assertEqual(len(calls), 3)
+
+    def test_blood_version_change_invalidates_stage_cache(self):
+        work = self.root / "work"
+        work.mkdir()
+        (self.root / "tools").mkdir(exist_ok=True)
+        (self.root / "tools/build_blood.py").touch()
+        (self.root / "hook").touch()
+        version = ["blood 0.0.23 (v1)"]
+        saw_old_marker = []
+
+        def fake_build(command, cwd, check):
+            saw_old_marker.append((cwd / ".blood/old.marker").exists())
+            (cwd / ".blood").mkdir(exist_ok=True)
+            (cwd / ".blood/old.marker").write_text("v1")
+            Path(command[command.index("-o") + 1]).write_text("bin")
+
+        def fake_check_output(command, **kwargs):
+            return version[0] if command == ["blood", "--version"] else "2.5.0\n"
+
+        with patch.dict(os.environ), patch.object(build_blood, "ROOT", self.root), patch(
+                "apps.artifacts.ROOT", self.root), patch("apps.artifacts.HOOK", self.root / "hook"), patch(
+                "subprocess.check_output", side_effect=fake_check_output), patch(
+                "subprocess.run", side_effect=fake_build):
+            build_blood.build(work, COMPILER)
+            version[0] = "blood 0.0.23 (v2)"
+            build_blood.build(work, COMPILER)
+        self.assertEqual(saw_old_marker, [False, False])
+
     def test_one_implementation(self):
         compiler = sources(self.root, COMPILER)
         verifier = sources(self.root, VERIFIER)

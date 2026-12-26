@@ -36,6 +36,7 @@ public class JvmVerifier {
         Base64.Decoder dec = Base64.getDecoder();
         Base64.Encoder enc = Base64.getEncoder();
         ClassLoader platform = ClassLoader.getPlatformClassLoader();
+        proto.println("READY");
         for (String line; (line = in.readLine()) != null; ) {
             if (line.isEmpty()) continue;
             String[] parts = line.split("\\t", -1);
@@ -52,9 +53,14 @@ public class JvmVerifier {
                 System.setIn(InputStream.nullInputStream());
                 System.setOut(outCapture);
                 System.setErr(errCapture);
-                String[] entries = cp.split(File.pathSeparator);
-                URL[] urls = new URL[entries.length];
-                for (int i = 0; i < entries.length; i++) urls[i] = Path.of(entries[i]).toUri().toURL();
+                URL[] urls;
+                if (cp.isEmpty()) {
+                    urls = new URL[0];
+                } else {
+                    String[] entries = cp.split(File.pathSeparator);
+                    urls = new URL[entries.length];
+                    for (int i = 0; i < entries.length; i++) urls[i] = Path.of(entries[i]).toUri().toURL();
+                }
                 loader = new URLClassLoader(urls, platform);
                 Thread.currentThread().setContextClassLoader(loader);
                 Class<?> cls = Class.forName(mainClass, false, loader);
@@ -165,20 +171,27 @@ class _JvmVerifier:
         self._proc = None
         src = scratch / "JvmVerifier.java"
         src.write_text(_VERIFIER_SOURCE)
+        tmpdir = os.environ.get("TMPDIR", str(scratch))
+        home = os.environ.get("HOME", str(scratch))
         try:
-            compiled = subprocess.run(["javac", "-d", str(scratch), str(src)],
-                                      capture_output=True, text=True)
+            compiled = subprocess.run(
+                ["javac", "-J-XX:-UsePerfData", "-J-Djava.io.tmpdir=" + tmpdir,
+                 "-J-Duser.home=" + home, "-d", str(scratch), str(src)],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60,
+            )
             if compiled.returncode != 0 or not (scratch / "JvmVerifier.class").is_file():
                 return
             self._proc = subprocess.Popen(
                 ["java", "-XX:-UsePerfData", "-XX:TieredStopAtLevel=1",
-                 "-Djava.io.tmpdir=" + os.environ.get("TMPDIR", str(scratch)),
-                 "-Duser.home=" + os.environ.get("HOME", str(scratch)),
+                 "-Djava.io.tmpdir=" + tmpdir, "-Duser.home=" + home,
                  "-Xverify:all", "-cp", str(scratch), "JvmVerifier"],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             )
-        except OSError:
-            self._proc = None
+            ready = self._readline_deadline(self._proc.stdout, timeout=60.0)
+            if ready is None or ready.strip() != "READY":
+                self.close()
+        except (OSError, subprocess.TimeoutExpired, TimeoutError, ValueError):
+            self.close()
 
     @staticmethod
     def _readline_deadline(stream, timeout=60.0):
@@ -205,7 +218,8 @@ class _JvmVerifier:
     def run(self, root, cp, main):
         if self._proc is None or self._proc.poll() is not None:
             return run_jvm(root, cp, main)
-        resolved_cp = os.pathsep.join(str((root / entry).resolve()) for entry in cp.split(os.pathsep) if entry)
+        root_path = Path(root)
+        resolved_cp = os.pathsep.join(str((root_path / entry).resolve()) for entry in cp.split(os.pathsep) if entry)
         payload = (
             base64.b64encode(resolved_cp.encode("utf-8")).decode("ascii")
             + "\t"
@@ -218,15 +232,20 @@ class _JvmVerifier:
             reply = self._readline_deadline(self._proc.stdout, timeout=60.0)
             if not reply or "\t" not in reply:
                 self.close()
-                return run_jvm(root, cp, main)
-            code_str, out_b64 = reply.rstrip("\r\n").split("\t", 1)
-            text = base64.b64decode(out_b64.encode("ascii"), validate=True).decode("utf-8", errors="replace")
-            if int(code_str) != 0:
-                raise RuntimeError(f"Verified program {main} failed:\n{text}")
-            return text.strip()
+                fallback = True
+            else:
+                code_str, out_b64 = reply.rstrip("\r\n").split("\t", 1)
+                text = base64.b64decode(out_b64.encode("ascii"), validate=True).decode("utf-8", errors="replace")
+                code = int(code_str)
+                fallback = False
         except (OSError, TimeoutError, ValueError, binascii.Error):
             self.close()
+            fallback = True
+        if fallback:
             return run_jvm(root, cp, main)
+        if code != 0:
+            raise RuntimeError(f"Verified program {main} failed:\n{text}")
+        return text.strip()
 
     def close(self):
         proc = self._proc

@@ -66,17 +66,15 @@ before changing the pinned behavior.
 - [ ] Support more compiler plugins. Needs a go-ahead. Pika blocks all 22
   modules left in Bluesky, kapt and All-open block WordPress, and Thunderbird
   has a plugin of its own.
-- [ ] Fix the older bugs that the reviews found. Fixed so far: errors lost
-  while an argument is only being tried, wrong functions called for numbers,
-  generic calls, function values and references, default values that weren't
-  inherited, nulls that should have thrown, what a class overrides
-  through a raw Java class, the identity and class of boxed numbers, and
-  references and properties that JetBrains calls ambiguous. Left:
-  - The type of a `try`, `if` or lambda whose last statement is never reached.
-  - `name()` and other members of Java's enums and collections that Kotlin
-    hides are accepted.
-  - An array of the wrong class for a reified `vararg` called from a generic
-    function.
+- [x] Fix the older bugs that the reviews found: errors lost while an
+  argument is only being tried, wrong functions called for numbers, generic
+  calls, function values and references, default values that weren't
+  inherited, nulls that should have thrown, what a class overrides through a
+  raw Java class, the identity and class of boxed numbers, ambiguous
+  references and properties that were accepted, number literals in branches,
+  lambdas and `?:`, branches whose last statement is never reached, Java
+  methods that Kotlin hides, `vararg` arrays of the wrong class, and `reified`
+  enum types that nothing but their bound gives.
 - [x] Reject version annotations that go backwards, by the order Maven gives
   them, as JetBrains does.
 

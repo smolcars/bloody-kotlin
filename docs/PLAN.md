@@ -76,9 +76,11 @@ before changing the pinned behavior.
   statement is never reached, Java methods that Kotlin hides, `vararg` arrays
   of the wrong class, and `reified` enum types that nothing but their bound
   gives. Known and left: a number literal passed to a builder beside a `Long`,
-  as in `buildList { add(aLong); add(1) }`, is stored as an `Int`, and one in
-  a generic call in a branch, as in `f(if (c) id(1) else 2)`, counts as an `Int`
-  when an overload of `f` is chosen.
+  as in `buildList { add(aLong); add(1) }`, is stored as an `Int`. One in a
+  generic call in a branch, as in `f(if (c) id(1) else 2, x)`, counts as an `Int`
+  when an overload of `f` is chosen, if one of them is generic or `x` is
+  another such branch, a generic call, a lambda or a property that only some of
+  them take.
 - [x] Reject version annotations that go backwards, by the order Maven gives
   them, as JetBrains does.
 

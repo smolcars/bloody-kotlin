@@ -282,12 +282,14 @@ priv fn decidesLits(p: types.Type) -> bool needs { rt.Go } {
 }
 
 // OpenWant is an argument and the type that it has to be for the call to be what
-// is expected of it, sure unless that is only of one of several candidates.
+// is expected of it, sure unless that is only of one of several candidates. lits is
+// set if that one takes integer literals before the others, as none takes an Int.
 @derive(Copy)
 pub struct OpenWant {
     arg: rt.Iface = rt.Iface {},
     t: types.Type = types.Type {},
     sure: bool = false,
+    lits: bool = false,
 }
 
 // callWant returns what the result of call x has to be: want, but not a hint (see
@@ -324,7 +326,7 @@ fn CheckerPtr.openLitsOf(c: check.CheckerPtr, cs: rt.Slice<check.CandidatePtr>, 
         return found
     }
     let sure = want.sure && cs.len() == 1
-    c.set_openWant(rt.Ptr.new<check.OpenWant>(check.OpenWant { arg: a, t: found, sure: sure }))
+    c.set_openWant(rt.Ptr.new<check.OpenWant>(check.OpenWant { arg: a, t: found, sure: sure, lits: want.lits && cs.len() == 1 }))
     if !check.isLong(found) || check.isCallArg(a) {
         return check.noWant.get_()
     }
@@ -353,19 +355,81 @@ fn CheckerPtr.asOpenWant(c: check.CheckerPtr, x: rt.Iface, s: check.SystemPtr, t
 
 // plainWant returns the Long that one of the candidates cs, of a call without type
 // parameters, takes for the first of args with a call in a branch, if any.
-fn plainWant(cs: rt.Slice<check.Callee>, args: rt.Slice<rt.Iface>) -> rt.Ptr<check.OpenWant> needs { rt.Go } {
+fn CheckerPtr.plainWant(c: check.CheckerPtr, cs: rt.Slice<check.Callee>, args: rt.Slice<rt.Iface>) -> rt.Ptr<check.OpenWant> needs { rt.Go } {
     for i in 0i64..args.len() {
         if !check.passesBranches(args.at(i)) {
             continue
         }
+        let (found, fits, int) = (check.noWant.get_(), false, false)
         for k in 0i64..cs.len() {
             let t = check.CalleePtr { h: rt.handle(cs.addr(k)) }.argType(i, args)
+            // JetBrains finds a call with literals for a Short and a Long ambiguous.
+            int = int || t.K == types.Int || t.K == types.Short || t.K == types.Byte
             if check.isLong(t) {
-                return rt.Ptr.new<check.OpenWant>(check.OpenWant { arg: args.at(i), t: t })
+                found = if found.K == types.Invalid || found.N && !t.N { t } else { found }
+                fits = fits || c.othersFit(cs, k, args, i)
             }
+        }
+        if found.K != types.Invalid {
+            return rt.Ptr.new<check.OpenWant>(check.OpenWant { arg: args.at(i), t: found, lits: fits && !int })
         }
     }
     return rt.Ptr<check.OpenWant> {}
+}
+
+// othersFit reports whether candidate k of cs takes args but the one at i, as far
+// as they tell before they are checked.
+fn CheckerPtr.othersFit(c: check.CheckerPtr, cs: rt.Slice<check.Callee>, k: i64, args: rt.Slice<rt.Iface>, i: i64) -> bool needs { rt.Go } {
+    for j in 0i64..args.len() {
+        let p = check.CalleePtr { h: rt.handle(cs.addr(k)) }.argType(j, args)
+        if j == i || check.fitsLitArg(args.at(j), p) || check.fitsLitBranches(args.at(j), p) {
+            continue
+        }
+        let (t, ok) = c.peekType(args.at(j))
+        let int = check.literalArith(args.at(j)) && c.subtype(types.IntType.get_(), p)
+        // What every other candidate takes, this one does.
+        let all = true
+        for n in 0i64..cs.len() {
+            all = all && c.subtype(check.CalleePtr { h: rt.handle(cs.addr(n)) }.argType(j, args), p)
+        }
+        let fits = all || int || ok && c.subtype(t, p)
+        if !fits {
+            return false
+        }
+    }
+    return true
+}
+
+// litsWant returns the Long that the values of the branches pending are, those of an
+// argument of an overloaded call, if they all are integer literals or calls of only
+// such: 1 and 2 of f(if (c) id(1) else 2) for an f(Long) and an f(Any).
+fn CheckerPtr.litsWant(c: check.CheckerPtr, pending: rt.Slice<check.PendingBranch>) -> types.Type needs { rt.Go } {
+    let none = check.noWant.get_()
+    if c.openWant().is_nil() || pending.len() == 0 {
+        return none
+    }
+    let want = c.openWant().get()
+    if !want.lits || want.t.K != types.Long || !check.endsWith(want.arg, check.lastExpr(pending.at(0).body)) {
+        return none
+    }
+    if !check.litsAllFit(pending, want.t) {
+        return none
+    }
+    for i in 0i64..pending.len() {
+        let p = pending.at(i)
+        if !p.lit.is_nil() {
+            continue
+        }
+        if p.lambda || p.sys.is_nil() || p.sys.unfixedVar(p.t).is_nil() || p.sys.typed(p.t) {
+            return none
+        }
+        let lambdas = p.sys.lambdas()
+        let odd = p.sys.vars().any_match({ v => v.lits().len() > 0 && !check.litsFit(v.lits(), want.t) })
+        if odd || lambdas.len() == 0 && !p.sys.freeLits() || lambdas.any_match({ pl => !check.litValueFits(check.lastExpr(pl.l.Body()), want.t) || !check.checksAlone(pl.l.Body().as_node()) }) {
+            return none
+        }
+    }
+    return want.t
 }
 
 // longWant returns the Long that an operator of a number takes for operand y, with a
@@ -379,7 +443,7 @@ fn longWant(y: rt.Iface) -> rt.Ptr<check.OpenWant> needs { rt.Go } {
 
 // isLong reports whether t is an integer type that a literal takes only where it
 // is expected: Long, not Int.
-priv fn isLong(t: types.Type) -> bool needs { rt.Go } {
+fn isLong(t: types.Type) -> bool needs { rt.Go } {
     return t.K == types.Long || t.K == types.Short || t.K == types.Byte || check.isUnsigned(t)
 }
 

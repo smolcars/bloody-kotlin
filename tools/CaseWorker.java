@@ -2,16 +2,26 @@ import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileDescriptor;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.io.OutputStream;
 import java.io.PrintStream;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.net.URL;
 import java.net.URLClassLoader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.Base64;
+import java.util.Collections;
+import java.util.IdentityHashMap;
+import java.util.Locale;
+import java.util.Properties;
+import java.util.Set;
+import java.util.TimeZone;
 import javax.tools.JavaCompiler;
 import javax.tools.ToolProvider;
 
@@ -23,7 +33,7 @@ import javax.tools.ToolProvider;
  *     Reads tab-separated commands:
  *       K<TAB><base64-arg>...   compile Kotlin via K2JVMCompiler.exec
  *       J<TAB><base64-arg>...   compile Java via ToolProvider.getSystemJavaCompiler()
- *     Replies: <exitCode><TAB><base64-output>
+ *     Replies: <exitCode><TAB><base64-output>  (exitCode < 0 signals infrastructure fallback)
  *
  *   run
  *     Reads tab-separated commands:
@@ -33,24 +43,29 @@ import javax.tools.ToolProvider;
 public class CaseWorker {
     private static final Base64.Decoder DEC = Base64.getDecoder();
     private static final Base64.Encoder ENC = Base64.getEncoder();
+    private static final PrintStream SINK = new PrintStream(OutputStream.nullOutputStream());
 
     public static void main(String[] args) throws Exception {
-        if (args.length < 1) {
+        if (args.length < 1 || ("compile".equals(args[0]) && args.length < 2)) {
             System.err.println("usage: CaseWorker compile <kotlin-compiler.jar> | run");
             System.exit(2);
         }
         PrintStream proto = new PrintStream(
                 new FileOutputStream(FileDescriptor.out), true, StandardCharsets.UTF_8);
         BufferedReader in = new BufferedReader(
-                new InputStreamReader(System.in, StandardCharsets.UTF_8));
+                new InputStreamReader(new FileInputStream(FileDescriptor.in), StandardCharsets.UTF_8));
+        // Detach standard streams from the protocol pipes before running any compiler or case code.
+        System.setIn(InputStream.nullInputStream());
+        System.setOut(SINK);
+        System.setErr(SINK);
         if ("compile".equals(args[0])) {
             runCompiler(args[1], in, proto);
         } else if ("run".equals(args[0])) {
             runExecutor(in, proto);
         } else {
-            System.err.println("unknown mode: " + args[0]);
             System.exit(2);
         }
+        System.exit(0);
     }
 
     private static void runCompiler(String compilerJar, BufferedReader in, PrintStream proto) throws Exception {
@@ -71,11 +86,11 @@ public class CaseWorker {
             }
             ByteArrayOutputStream buf = new ByteArrayOutputStream();
             PrintStream capture = new PrintStream(buf, true, StandardCharsets.UTF_8);
-            PrintStream prevOut = System.out;
-            PrintStream prevErr = System.err;
             ClassLoader prevCl = Thread.currentThread().getContextClassLoader();
             int code;
+            boolean infraFailure = false;
             try {
+                System.setIn(InputStream.nullInputStream());
                 System.setOut(capture);
                 System.setErr(capture);
                 if ("K".equals(kind)) {
@@ -84,29 +99,44 @@ public class CaseWorker {
                     Object exit = execMethod.invoke(instance, capture, (Object) cmdArgs);
                     Method getCode = exit.getClass().getMethod("getCode");
                     code = ((Integer) getCode.invoke(exit)).intValue();
+                    if (code != 0 && code != 1) {
+                        infraFailure = true;
+                        code = -1;
+                    }
                 } else if ("J".equals(kind)) {
                     if (javac == null) {
                         capture.println("System JavaCompiler unavailable");
-                        code = 1;
+                        infraFailure = true;
+                        code = -1;
                     } else {
-                        code = javac.run(null, capture, capture, cmdArgs);
+                        code = javac.run(InputStream.nullInputStream(), capture, capture, cmdArgs);
+                        if (code != 0 && code != 1) {
+                            infraFailure = true;
+                            code = -1;
+                        }
                     }
                 } else {
                     capture.println("Unknown command: " + kind);
-                    code = 2;
+                    infraFailure = true;
+                    code = -1;
                 }
             } catch (Throwable t) {
                 Throwable cause = (t instanceof InvocationTargetException && t.getCause() != null)
                         ? t.getCause() : t;
                 cause.printStackTrace(capture);
-                code = 1;
+                infraFailure = true;
+                code = -1;
             } finally {
                 capture.flush();
-                System.setOut(prevOut);
-                System.setErr(prevErr);
+                System.setIn(InputStream.nullInputStream());
+                System.setOut(SINK);
+                System.setErr(SINK);
                 Thread.currentThread().setContextClassLoader(prevCl);
             }
             proto.println(code + "\t" + ENC.encodeToString(buf.toByteArray()));
+            if (infraFailure) {
+                break;
+            }
         }
     }
 
@@ -118,26 +148,36 @@ public class CaseWorker {
             if (line.isEmpty()) continue;
             String[] parts = line.split("\t", -1);
             if (parts.length != 3 || !"R".equals(parts[0])) {
-                proto.println("2\t" + encode("Bad request"));
-                continue;
+                proto.println("-1\t" + encode("Bad request"));
+                break;
             }
             String fullCp = decode(parts[1]);
             String mainClass = decode(parts[2]);
 
             ByteArrayOutputStream buf = new ByteArrayOutputStream();
             PrintStream capture = new PrintStream(buf, true, StandardCharsets.UTF_8);
-            PrintStream prevOut = System.out;
-            PrintStream prevErr = System.err;
             ClassLoader prevCl = Thread.currentThread().getContextClassLoader();
+            Properties savedProps = (Properties) System.getProperties().clone();
+            Locale savedLocale = Locale.getDefault();
+            Locale savedDisplay = Locale.getDefault(Locale.Category.DISPLAY);
+            Locale savedFormat = Locale.getDefault(Locale.Category.FORMAT);
+            TimeZone savedTz = TimeZone.getDefault();
+            Set<Thread> beforeThreads = liveThreads();
             int code = 0;
+            boolean tainted = false;
             URLClassLoader caseLoader = null;
             try {
+                System.setIn(InputStream.nullInputStream());
                 System.setOut(capture);
                 System.setErr(capture);
                 caseLoader = new URLClassLoader(toUrls(fullCp), platform);
                 Thread.currentThread().setContextClassLoader(caseLoader);
                 Class<?> cls = Class.forName(mainClass, true, caseLoader);
-                Method main = cls.getDeclaredMethod("main", String[].class);
+                Method main = cls.getMethod("main", String[].class);
+                int mods = main.getModifiers();
+                if (!Modifier.isPublic(mods) || !Modifier.isStatic(mods) || main.getReturnType() != void.class) {
+                    throw new NoSuchMethodException("main(String[]) must be public static void");
+                }
                 main.setAccessible(true);
                 main.invoke(null, (Object) new String[0]);
             } catch (Throwable t) {
@@ -147,18 +187,54 @@ public class CaseWorker {
                 code = 1;
             } finally {
                 capture.flush();
-                System.setOut(prevOut);
-                System.setErr(prevErr);
+                System.setIn(InputStream.nullInputStream());
+                System.setOut(SINK);
+                System.setErr(SINK);
                 Thread.currentThread().setContextClassLoader(prevCl);
+                System.setProperties(savedProps);
+                Locale.setDefault(savedLocale);
+                Locale.setDefault(Locale.Category.DISPLAY, savedDisplay);
+                Locale.setDefault(Locale.Category.FORMAT, savedFormat);
+                TimeZone.setDefault(savedTz);
                 if (caseLoader != null) {
                     try {
                         caseLoader.close();
                     } catch (Throwable ignored) {
                     }
                 }
+                for (Thread t : liveThreads()) {
+                    if (!beforeThreads.contains(t)) {
+                        tainted = true;
+                        break;
+                    }
+                }
             }
-            proto.println(code + "\t" + ENC.encodeToString(buf.toByteArray()));
+            proto.println((tainted ? "T" : "") + code + "\t" + ENC.encodeToString(buf.toByteArray()));
+            if (tainted) {
+                break;
+            }
         }
+    }
+
+    private static Set<Thread> liveThreads() {
+        ThreadGroup root = Thread.currentThread().getThreadGroup();
+        while (root.getParent() != null) {
+            root = root.getParent();
+        }
+        int cap = Math.max(16, root.activeCount() * 2);
+        Thread[] arr = new Thread[cap];
+        int count = root.enumerate(arr, true);
+        while (count == arr.length) {
+            arr = new Thread[arr.length * 2];
+            count = root.enumerate(arr, true);
+        }
+        Set<Thread> set = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (int i = 0; i < count; i++) {
+            if (arr[i] != null && arr[i].isAlive()) {
+                set.add(arr[i]);
+            }
+        }
+        return set;
     }
 
     private static URL[] toUrls(String cp) throws Exception {

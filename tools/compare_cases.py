@@ -19,6 +19,7 @@ import os
 from pathlib import Path
 import queue
 import re
+import select
 import shutil
 import subprocess
 import tempfile
@@ -106,11 +107,16 @@ class _WorkerPool:
                 proc.wait(timeout=5)
             except (OSError, subprocess.TimeoutExpired):
                 pass
+        finally:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
         with self._lock:
             if proc in self._procs:
                 self._procs.remove(proc)
 
-    def call(self, kind, *args):
+    def call(self, kind, *args, timeout=120.0):
         proc = self._slots.get()
         try:
             if proc is None or proc.poll() is not None:
@@ -120,13 +126,28 @@ class _WorkerPool:
             line = "\t".join([kind, *(_encode(a) for a in args)]) + "\n"
             proc.stdin.write(line)
             proc.stdin.flush()
+            if os.name == "posix" and not select.select([proc.stdout], [], [], timeout)[0]:
+                self._discard(proc)
+                proc = None
+                return None
             reply = proc.stdout.readline()
             if not reply or "\t" not in reply:
                 self._discard(proc)
                 proc = None
                 return None
             code_str, b64 = reply.rstrip("\r\n").split("\t", 1)
-            return int(code_str), clean_output(_decode(b64))
+            tainted = code_str.startswith("T")
+            if tainted:
+                code_str = code_str[1:]
+            code = int(code_str)
+            if code < 0:
+                self._discard(proc)
+                proc = None
+                return None
+            if tainted:
+                self._discard(proc)
+                proc = None
+            return code, clean_output(_decode(b64))
         except (OSError, ValueError):
             self._discard(proc)
             proc = None
@@ -151,6 +172,11 @@ class _WorkerPool:
                     proc.kill()
                     proc.wait(timeout=5)
                 except (OSError, subprocess.TimeoutExpired):
+                    pass
+            finally:
+                try:
+                    proc.stdout.close()
+                except OSError:
                     pass
 
 
@@ -182,8 +208,14 @@ class _HashMemo:
 def _cache_root(use_cache):
     if not use_cache:
         return None
-    if os.environ.get("KC_KOTLINC_CACHE"):
-        return Path(os.environ["KC_KOTLINC_CACHE"]) / "cases-v1"
+    raw = os.environ.get("KC_KOTLINC_CACHE")
+    if raw:
+        if raw.strip().lower() in ("off", "0", "false"):
+            return None
+        path = Path(raw)
+        if not path.is_absolute():
+            raise ValueError(f"KC_KOTLINC_CACHE must be an absolute path, or off/0/false: {raw!r}")
+        return path / "cases-v1"
     if os.environ.get("BLOODY_KOTLIN_WORK"):
         return workspace() / "cache/cases-v1"
     return None
@@ -310,33 +342,59 @@ class CaseRuntime:
             h.update(hashlib.sha256(src.read_bytes()).digest())
         return h.hexdigest()[:40]
 
-    def cache_get(self, key, out):
-        if self.cache_dir is None:
-            return None
-        entry = self.cache_dir / key
+    @staticmethod
+    def _read_cache_meta(entry):
         meta = entry / "meta.json"
         if not meta.is_file():
             return None
         try:
             info = json.loads(meta.read_text())
-            cached_out = entry / "out"
-            if cached_out.is_dir():
-                shutil.copytree(cached_out, out, dirs_exist_ok=True)
-            return info["code"], info["text"]
-        except (OSError, KeyError, json.JSONDecodeError):
+        except (OSError, json.JSONDecodeError):
+            return None
+        code = info.get("code")
+        text = info.get("text")
+        if type(code) is not int or code not in (0, 1) or not isinstance(text, str):
+            return None
+        if code == 0 and not (entry / "out").is_dir():
+            return None
+        return code, text
+
+    def cache_get(self, key, out):
+        if self.cache_dir is None:
+            return None
+        entry = self.cache_dir / key
+        parsed = self._read_cache_meta(entry)
+        if parsed is None:
+            return None
+        code, text = parsed
+        try:
+            if code == 0:
+                shutil.copytree(entry / "out", out, dirs_exist_ok=True)
+            return code, text
+        except OSError:
+            shutil.rmtree(out, ignore_errors=True)
             return None
 
     def cache_put(self, key, out, code, text):
-        if self.cache_dir is None:
+        if self.cache_dir is None or type(code) is not int or code not in (0, 1):
+            return
+        if code == 0 and not out.is_dir():
             return
         entry = self.cache_dir / key
-        if (entry / "meta.json").is_file():
+        if self._read_cache_meta(entry) is not None:
             return
         tmp = Path(tempfile.mkdtemp(prefix="entry-", dir=self.cache_dir))
         try:
-            if code == 0 and out.is_dir():
+            if code == 0:
                 shutil.copytree(out, tmp / "out")
             (tmp / "meta.json").write_text(json.dumps({"code": code, "text": text}))
+            if entry.exists() and self._read_cache_meta(entry) is None:
+                stale = self.cache_dir / f"stale-{tmp.name}"
+                try:
+                    entry.rename(stale)
+                    shutil.rmtree(stale, ignore_errors=True)
+                except OSError:
+                    pass
             try:
                 tmp.rename(entry)
             except OSError:
@@ -360,6 +418,7 @@ class CaseRuntime:
 
         res = self._compile_pool.call("K", *kt_args) if self._compile_pool is not None else None
         if res is None:
+            shutil.rmtree(out, ignore_errors=True)
             code, text = run(kotlin / "bin/kotlinc", *kt_args)
         else:
             code, text = res
@@ -373,7 +432,7 @@ class CaseRuntime:
             else:
                 code, text = jres
 
-        if key is not None:
+        if key is not None and code in (0, 1):
             self.cache_put(key, out, code, text)
         return code, text
 
@@ -387,7 +446,8 @@ class CaseRuntime:
 
 def compile_module(who, binary, plugin, sources, classpath, out, runtime=None, src_root=None):
     if who == JETBRAINS and runtime is not None:
-        return runtime.compile_jetbrains(plugin, sources, src_root or sources[0].parent, classpath, out)
+        inferred_root = src_root or Path(os.path.commonpath([s.parent for s in sources]))
+        return runtime.compile_jetbrains(plugin, sources, inferred_root, classpath, out)
     kotlin = Path(os.environ["KOTLIN_HOME"])
     args = [binary] if who == OURS else [kotlin / "bin/kotlinc", "-no-stdlib"]
     if plugin and who == OURS:
@@ -422,7 +482,6 @@ def outcomes(path, binary, ours_only, runtime=None):
             (src_root / name).parent.mkdir(parents=True, exist_ok=True)
             (src_root / name).write_text(text)
         libs = {}
-        lib_outs = {}
         for a in who if lib else []:
             out = root / f"lib-{a}"
             code, text = compile_module(
@@ -436,7 +495,6 @@ def outcomes(path, binary, ours_only, runtime=None):
                 if (out / "hidden").exists():
                     (out / "hidden").rename(root / f"hidden-{a}/hidden")
                 libs[a] = f"{base}{os.pathsep}{out}"
-                lib_outs[a] = out
         for a, b in [(a, b) for a in libs for b in who] if lib else [(None, b) for b in who]:
             if (a, b) == (OURS, JETBRAINS) and options.get("LIBRARY") == "metro":
                 continue

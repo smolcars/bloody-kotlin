@@ -375,7 +375,7 @@ class CaseRuntime:
             # What it has is in the classpath's part of the key.
             h.update(b"\0friend\0")
         if extra:
-            h.update(b"\0options\0" + "\0".join(extra).encode("utf-8"))
+            h.update(b"\0messages\0" + "\0".join(extra).encode("utf-8"))
         h.update(b"\0src\0")
         for src in sorted(sources, key=lambda p: p.relative_to(src_root).as_posix()):
             h.update(src.relative_to(src_root).as_posix().encode("utf-8") + b"\0")
@@ -487,7 +487,8 @@ class CaseRuntime:
 
         java = [s for s in sources if s.suffix == ".java"]
         if code == 0 and java:
-            code, text = self.compile_java(java, classpath, out)
+            code, more = self.compile_java(java, classpath, out)
+            text += more
 
         if key is not None and code in (0, 1):
             self.cache_put(key, out, code, text)
@@ -518,9 +519,10 @@ def compile_module(who, binary, plugin, sources, classpath, out, runtime=None, s
     java = [s for s in sources if s.suffix == ".java"]
     if code == 0 and java:
         if runtime is not None:
-            code, text = runtime.compile_java(java, classpath, out)
+            code, more = runtime.compile_java(java, classpath, out)
         else:
-            code, text = run("javac", "-proc:none", "-cp", f"{out}{os.pathsep}{classpath}", "-d", out, *java)
+            code, more = run("javac", "-proc:none", "-cp", f"{out}{os.pathsep}{classpath}", "-d", out, *java)
+        text += more
     return code, text
 
 

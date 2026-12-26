@@ -201,6 +201,24 @@ def small_requests(binary, root):
     print("Small-request peak growth after warmup (MiB)", round(growth, 1))
     if growth > 64:
         raise RuntimeError("Repeated small requests grew by more than 64 MiB")
+    psi_args = ["-no-jdk", "-j", "1", "-d", "psi-out",
+                str(ROOT / "tests/fixtures/psi/testdata/src/errors.kt")]
+    psi_rows = []
+    expected = None
+    with server(binary, root) as (proc, sample):
+        for _ in range(512):
+            reply, metrics = exchange(proc, sample, psi_args)
+            if reply["code"] != 1 or not reply["out"]:
+                raise RuntimeError(f"Unexpected PSI error reply {reply!r}")
+            if expected is None:
+                expected = reply
+            elif reply != expected:
+                raise RuntimeError("PSI error diagnostics changed across requests")
+            psi_rows.append(metrics)
+    psi_growth = peak_growth(psi_rows)
+    print("Repeated PSI-error peak growth after warmup (MiB)", round(psi_growth, 1))
+    if psi_growth > 64:
+        raise RuntimeError("Repeated PSI error requests grew by more than 64 MiB")
 
 
 def peak_growth(rows):

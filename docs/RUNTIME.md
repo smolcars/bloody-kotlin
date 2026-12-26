@@ -49,8 +49,9 @@ They have caught false references that the other tests missed.
 
 With `-serve` the compiler reads one JSON array of arguments per line and
 answers each with a JSON object. It keeps the libraries it has read and
-collects once traced allocations grow past its headroom, or on a blank line.
-The [source](../compiler/cmd/kc/serve.blood) describes the protocol.
+collects once traced allocations grow past its headroom, after a recovered
+panic, or on a blank line. The [source](../compiler/cmd/kc/serve.blood)
+describes the protocol.
 
 Memory stays level across requests, but can stay at the size of the
 largest one. Collecting also takes time. In our

@@ -77,10 +77,10 @@ before changing the pinned behavior.
   of the wrong class, and `reified` enum types that nothing but their bound
   gives. Known and left: a number literal passed to a builder beside a `Long`,
   as in `buildList { add(aLong); add(1) }`, is stored as an `Int`. One in a
-  generic call in a branch, as in `f(if (c) id(1) else 2, x)`, counts as an `Int`
-  when an overload of `f` is chosen, if one of them is generic or `x` is
-  another such branch, a generic call, a lambda or a property that only some of
-  them take.
+  generic call in a branch, as in `f(if (c) id(1) else 2, x)`, can be an `Int`
+  instead of a `Long`, or the reverse, when another argument is a lambda, a
+  generic `f` also takes it, or that branch is on the right of a `?:` that is
+  itself a branch.
 - [x] Reject version annotations that go backwards, by the order Maven gives
   them, as JetBrains does.
 
@@ -140,6 +140,6 @@ Resolve findings before the closing push, with a maximum of four rounds.
 
 The [Linux workflow](../.github/workflows/ci.yml) runs the native tests,
 the workspace check and the Python tests. Changes to documentation alone
-don't start it. Keep the job under 56 seconds. The last run took 53 seconds
-(0.88 runner minutes), 40 of them for the tests and the check. Release builds,
+don't start it. Keep the job under 56 seconds. The last run took 43 seconds
+(0.72 runner minutes), 36 of them for the tests and the check. Release builds,
 comparisons, server measurements and app tests stay local.

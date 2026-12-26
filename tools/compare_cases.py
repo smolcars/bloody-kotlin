@@ -6,6 +6,7 @@ Sources under `lib/` form a library that Main uses. Every mix of compilers has t
 The library's classes of package `hidden` aren't there when Main compiles, only when it runs.
 The program is the `main` in Main.kt. Header lines before any code can say
   // PLUGIN: serialization    also compose or metro, on both sides
+  // LIBRARY: friend          Main is the library's test module, which sees its internals
   // REJECT: text             both must refuse Main, and our message must contain the text
   // LIBRARY: metro           it has Metro's declarations, which JetBrains' plugin reads only from
                               its own classes: don't try ours with it
@@ -335,7 +336,7 @@ class CaseRuntime:
     def __exit__(self, *_):
         self.close()
 
-    def _cache_key(self, plugin, sources, src_root, classpath):
+    def _cache_key(self, plugin, sources, src_root, classpath, friend=None):
         kotlin = Path(os.environ["KOTLIN_HOME"])
         h = hashlib.sha256(b"compare_cases_v2\0")
         build_txt = kotlin / "build.txt"
@@ -366,6 +367,9 @@ class CaseRuntime:
                         h.update(hashlib.sha256(file.read_bytes()).digest())
             else:
                 h.update(b"m\0" + entry.encode("utf-8"))
+        if friend:
+            # What it has is in the classpath's part of the key.
+            h.update(b"\0friend\0")
         h.update(b"\0src\0")
         for src in sorted(sources, key=lambda p: p.relative_to(src_root).as_posix()):
             h.update(src.relative_to(src_root).as_posix().encode("utf-8") + b"\0")
@@ -452,8 +456,8 @@ class CaseRuntime:
         finally:
             shutil.rmtree(backup, ignore_errors=True)
 
-    def compile_jetbrains(self, plugin, sources, src_root, classpath, out):
-        key = self._cache_key(plugin, sources, src_root, classpath) if self.cache_dir is not None else None
+    def compile_jetbrains(self, plugin, sources, src_root, classpath, out, friend=None):
+        key = self._cache_key(plugin, sources, src_root, classpath, friend) if self.cache_dir is not None else None
         if key is not None:
             hit = self.cache_get(key, out)
             if hit is not None:
@@ -464,6 +468,8 @@ class CaseRuntime:
         if plugin:
             jar = PLUGINS[plugin][1]
             kt_args.append(f"-Xplugin={kotlin / 'lib' / jar if jar else os.environ['KC_METRO_PLUGIN']}")
+        if friend:
+            kt_args.append(f"-Xfriend-paths={friend}")
         kt_args.extend(["-jvm-target", "17", "-cp", classpath, "-d", str(out), *(str(s) for s in sources)])
 
         res = self._compile_pool.call("K", *kt_args) if self._compile_pool is not None else None
@@ -489,10 +495,10 @@ class CaseRuntime:
         return run("java", "-Xverify:all", "-cp", full_cp, main_class)
 
 
-def compile_module(who, binary, plugin, sources, classpath, out, runtime=None, src_root=None):
+def compile_module(who, binary, plugin, sources, classpath, out, runtime=None, src_root=None, friend=None):
     if who == JETBRAINS and runtime is not None:
         inferred_root = src_root or Path(os.path.commonpath([s.parent for s in sources]))
-        return runtime.compile_jetbrains(plugin, sources, inferred_root, classpath, out)
+        return runtime.compile_jetbrains(plugin, sources, inferred_root, classpath, out, friend)
     kotlin = Path(os.environ["KOTLIN_HOME"])
     args = [binary] if who == OURS else [*_kotlinc_command(kotlin), "-no-stdlib"]
     if plugin and who == OURS:
@@ -500,6 +506,8 @@ def compile_module(who, binary, plugin, sources, classpath, out, runtime=None, s
     elif plugin:
         jar = PLUGINS[plugin][1]
         args.append(f"-Xplugin={kotlin / 'lib' / jar if jar else os.environ['KC_METRO_PLUGIN']}")
+    if friend:
+        args += ["-friend-paths", friend] if who == OURS else [f"-Xfriend-paths={friend}"]
     code, text = run(*args, "-jvm-target", "17", "-cp", classpath, "-d", out, *sources)
     java = [s for s in sources if s.suffix == ".java"]
     if code == 0 and java:
@@ -542,9 +550,10 @@ def outcomes(path, binary, ours_only, runtime=None):
             if (a, b) == (OURS, JETBRAINS) and options.get("LIBRARY") == "metro":
                 continue
             classpath, out = libs[a] if lib else base, root / f"main-{a}-{b}"
+            friend = root / f"lib-{a}" if options.get("LIBRARY") == "friend" else None
             code, text = compile_module(
                 b, binary, plugin, [src_root / n for n in main], classpath, out,
-                runtime=runtime, src_root=src_root,
+                runtime=runtime, src_root=src_root, friend=friend,
             )
             if code == 0 and "REJECT" not in options:
                 start = next(out.rglob("MainKt.class")).relative_to(out).with_suffix("")

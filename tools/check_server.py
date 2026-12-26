@@ -1,5 +1,7 @@
 """Compile and run the Gate 2 program repeatedly in one compiler process."""
 import argparse
+import base64
+import binascii
 from contextlib import ExitStack, contextmanager
 import ctypes
 import json
@@ -14,6 +16,81 @@ import time
 import zipfile
 
 from apps.artifacts import COMPILER, ROOT, digest, isolate, verified_origin, workspace
+
+_VERIFIER_SOURCE = """import java.io.*;
+import java.lang.reflect.*;
+import java.net.*;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
+import java.util.Base64;
+
+public class JvmVerifier {
+    private static final PrintStream SINK = new PrintStream(OutputStream.nullOutputStream());
+
+    public static void main(String[] args) throws Exception {
+        PrintStream proto = new PrintStream(new FileOutputStream(FileDescriptor.out), true, StandardCharsets.UTF_8);
+        BufferedReader in = new BufferedReader(new InputStreamReader(new FileInputStream(FileDescriptor.in), StandardCharsets.UTF_8));
+        System.setIn(InputStream.nullInputStream());
+        System.setOut(SINK);
+        System.setErr(SINK);
+        Base64.Decoder dec = Base64.getDecoder();
+        Base64.Encoder enc = Base64.getEncoder();
+        ClassLoader platform = ClassLoader.getPlatformClassLoader();
+        proto.println("READY");
+        for (String line; (line = in.readLine()) != null; ) {
+            if (line.isEmpty()) continue;
+            String[] parts = line.split("\\t", -1);
+            String cp = new String(dec.decode(parts[0]), StandardCharsets.UTF_8);
+            String mainClass = new String(dec.decode(parts[1]), StandardCharsets.UTF_8);
+            ByteArrayOutputStream outBuf = new ByteArrayOutputStream();
+            ByteArrayOutputStream errBuf = new ByteArrayOutputStream();
+            PrintStream outCapture = new PrintStream(outBuf, true, StandardCharsets.UTF_8);
+            PrintStream errCapture = new PrintStream(errBuf, true, StandardCharsets.UTF_8);
+            ClassLoader prevCl = Thread.currentThread().getContextClassLoader();
+            int code = 0;
+            URLClassLoader loader = null;
+            try {
+                System.setIn(InputStream.nullInputStream());
+                System.setOut(outCapture);
+                System.setErr(errCapture);
+                URL[] urls;
+                if (cp.isEmpty()) {
+                    urls = new URL[0];
+                } else {
+                    String[] entries = cp.split(File.pathSeparator);
+                    urls = new URL[entries.length];
+                    for (int i = 0; i < entries.length; i++) urls[i] = Path.of(entries[i]).toUri().toURL();
+                }
+                loader = new URLClassLoader(urls, platform);
+                Thread.currentThread().setContextClassLoader(loader);
+                Class<?> cls = Class.forName(mainClass, false, loader);
+                Method m = cls.getMethod("main", String[].class);
+                int mods = m.getModifiers();
+                if (!Modifier.isPublic(mods) || !Modifier.isStatic(mods) || m.getReturnType() != void.class) {
+                    throw new NoSuchMethodException("main(String[]) must be public static void");
+                }
+                m.setAccessible(true);
+                m.invoke(null, (Object) new String[0]);
+            } catch (Throwable t) {
+                Throwable cause = (t instanceof InvocationTargetException && t.getCause() != null) ? t.getCause() : t;
+                cause.printStackTrace(errCapture);
+                code = 1;
+            } finally {
+                outCapture.flush();
+                errCapture.flush();
+                System.setIn(InputStream.nullInputStream());
+                System.setOut(SINK);
+                System.setErr(SINK);
+                Thread.currentThread().setContextClassLoader(prevCl);
+                if (loader != null) try { loader.close(); } catch (Throwable ignored) {}
+            }
+            byte[] replyBytes = code == 0 ? outBuf.toByteArray() : errBuf.toByteArray();
+            proto.println(code + "\\t" + enc.encodeToString(replyBytes));
+        }
+        System.exit(0);
+    }
+}
+"""
 
 
 def program(root, count):
@@ -87,7 +164,117 @@ def run_jvm(root, cp, main):
     return subprocess.check_output(args, cwd=root, text=True, timeout=60).strip()
 
 
-def protocol(binary, root):
+class _JvmVerifier:
+    """Persistent -Xverify:all JVM that runs each generated program in a fresh URLClassLoader."""
+
+    def __init__(self, scratch):
+        self._proc = None
+        src = scratch / "JvmVerifier.java"
+        src.write_text(_VERIFIER_SOURCE)
+        tmpdir = os.environ.get("TMPDIR", str(scratch))
+        home = os.environ.get("HOME", str(scratch))
+        try:
+            compiled = subprocess.run(
+                ["javac", "-J-XX:-UsePerfData", "-J-Djava.io.tmpdir=" + tmpdir,
+                 "-J-Duser.home=" + home, "-d", str(scratch), str(src)],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60,
+            )
+            if compiled.returncode != 0 or not (scratch / "JvmVerifier.class").is_file():
+                return
+            self._proc = subprocess.Popen(
+                ["java", "-XX:-UsePerfData", "-XX:TieredStopAtLevel=1",
+                 "-Djava.io.tmpdir=" + tmpdir, "-Duser.home=" + home,
+                 "-Xverify:all", "-cp", str(scratch), "JvmVerifier"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            )
+            ready = self._readline_deadline(self._proc.stdout, timeout=60.0)
+            if ready is None or ready.strip() != "READY":
+                self.close()
+        except (OSError, subprocess.TimeoutExpired, TimeoutError, ValueError):
+            self.close()
+
+    @staticmethod
+    def _readline_deadline(stream, timeout=60.0):
+        fd = stream.fileno()
+        deadline = time.monotonic() + timeout
+        buf = bytearray()
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("JVM verifier did not reply")
+            if not select.select([fd], [], [], remaining)[0]:
+                raise TimeoutError("JVM verifier did not reply")
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                return None
+            buf.extend(chunk)
+            if b"\n" in chunk:
+                break
+        line = bytes(buf)
+        if not line.endswith(b"\n"):
+            return None
+        return line.decode("utf-8", errors="strict")
+
+    def run(self, root, cp, main):
+        if self._proc is None or self._proc.poll() is not None:
+            return run_jvm(root, cp, main)
+        root_path = Path(root)
+        resolved_cp = os.pathsep.join(str((root_path / entry).resolve()) for entry in cp.split(os.pathsep) if entry)
+        payload = (
+            base64.b64encode(resolved_cp.encode("utf-8")).decode("ascii")
+            + "\t"
+            + base64.b64encode(main.encode("utf-8")).decode("ascii")
+            + "\n"
+        ).encode("utf-8")
+        try:
+            self._proc.stdin.write(payload)
+            self._proc.stdin.flush()
+            reply = self._readline_deadline(self._proc.stdout, timeout=60.0)
+            if not reply or "\t" not in reply:
+                self.close()
+                fallback = True
+            else:
+                code_str, out_b64 = reply.rstrip("\r\n").split("\t", 1)
+                text = base64.b64decode(out_b64.encode("ascii"), validate=True).decode("utf-8", errors="replace")
+                code = int(code_str)
+                fallback = False
+        except (OSError, TimeoutError, ValueError, binascii.Error):
+            self.close()
+            fallback = True
+        if fallback:
+            return run_jvm(root, cp, main)
+        if code != 0:
+            raise RuntimeError(f"Verified program {main} failed:\n{text}")
+        return text.strip()
+
+    def close(self):
+        proc = self._proc
+        self._proc = None
+        if proc is None:
+            return
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+        finally:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+
+def protocol(binary, root, verifier=None):
     """Pipelined requests must survive diagnostics and classpath eviction."""
     lib = str(Path(os.environ["KOTLIN_HOME"]) / "lib/kotlin-stdlib.jar")
     cmd = [binary, "-serve", "-libraries", "1"]
@@ -132,8 +319,9 @@ def protocol(binary, root):
     result = subprocess.run(cmd, input=batch, cwd=root, text=True, capture_output=True, timeout=120)
     if result.returncode or result.stderr or [json.loads(x) for x in result.stdout.splitlines()] != expected:
         raise RuntimeError(f"Pipeline failed: {result!r}")
+    execute = verifier.run if verifier is not None else run_jvm
     for cp, version in outputs:
-        if run_jvm(root, cp, "ClientKt") != str(version):
+        if execute(root, cp, "ClientKt") != str(version):
             raise RuntimeError("Stale constant after switching libraries")
 
     malformed = subprocess.run(cmd, input="{\n", cwd=root, text=True, capture_output=True, timeout=15)
@@ -196,12 +384,13 @@ def peak_growth(rows):
     return max(peaks) - max(peaks[:3])
 
 
-def benchmark(root, binaries, count, rounds):
+def benchmark(root, binaries, count, rounds, verifier=None):
     sources = program(root, count)
     stdlib = Path(os.environ["KOTLIN_HOME"]) / "lib/kotlin-stdlib.jar"
     args = ["-j", "4", "-classpath", str(stdlib), "-jvm-target", "17", *sources]
     expected = {30: "checksum: 83958", 300: "checksum: 1158257"}[count]
     records = {name: [] for name in binaries}
+    execute = verifier.run if verifier is not None else run_jvm
     with ExitStack() as stack:
         clients = {k: stack.enter_context(server(v, root)) for k, v in binaries.items()}
         for i in range(rounds):
@@ -210,7 +399,7 @@ def benchmark(root, binaries, count, rounds):
                 row = request(*clients[name], ["-d", folder, *args])
                 records[name].append(row)
                 print(name, i + 1, *(round(x, 4) for x in row), flush=True)
-                if run_jvm(root, folder + os.pathsep + str(stdlib), "MainKt") != expected:
+                if execute(root, folder + os.pathsep + str(stdlib), "MainKt") != expected:
                     raise RuntimeError("Wrong program result")
     if count == 300:
         return
@@ -245,11 +434,12 @@ if __name__ == "__main__":
     binaries["candidate"] = candidate
     with tempfile.TemporaryDirectory(dir=work / "tmp") as tmp:
         root = Path(tmp)
-        for stage in ("warm", "large", "protocol", "syntax"):
+        for stage in ("warm", "large", "protocol", "syntax", "verifier"):
             (root / stage).mkdir()
-        benchmark(root / "warm", binaries, 30, options.rounds)
-        benchmark(root / "large", {"candidate": candidate}, 300, 2)
-        protocol(candidate, root / "protocol")
+        with _JvmVerifier(root / "verifier") as verifier:
+            benchmark(root / "warm", binaries, 30, options.rounds, verifier=verifier)
+            benchmark(root / "large", {"candidate": candidate}, 300, 2, verifier=verifier)
+            protocol(candidate, root / "protocol", verifier=verifier)
         syntax_errors(candidate, root / "syntax")
     if verified_origin(work) != origin:
         raise RuntimeError("Compiler inputs changed during the measurement")

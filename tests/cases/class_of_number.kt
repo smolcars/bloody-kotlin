@@ -33,4 +33,7 @@ fun main() {
     println("${m.let { it.javaClass }} ${m.run { javaClass }} ${with(m) { this::class.java }} ${l.map { it.javaClass }} ${n.a!!.javaClass} ${n.b.javaClass}")
     println("${javaClassOf(5)} ${classOf(5)} ${inlined(5)} ${reified(5)} ${reifiedJavaClass(5)} ${first(l)} ${bounded(5)} ${reified(v)} ${5.own()} ${5.implicit()} ${5.ofAny()}")
     nullable(5, 6, true); nullable(5, 6, false)
+    // A box from Java has its own class.
+    val i = java.lang.Integer.valueOf(5); val k: Int = i; val u = java.util.Collections.max(l)
+    println("${i::class.java} ${i.javaClass} ${java.lang.Long.valueOf(5L)::class.java} ${k::class.java} ${u::class.java} ${Math.abs(5)::class.java} ${java.lang.Boolean.valueOf(true)::class.java}")
 }

@@ -11,16 +11,26 @@ The program is the `main` in Main.kt. Header lines before any code can say
                               its own classes: don't try ours with it
 """
 import argparse
+import base64
+import binascii
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import json
 import os
 from pathlib import Path
+import queue
 import re
+import select
+import shutil
 import subprocess
 import tempfile
+import threading
+import time
 
 from apps.artifacts import ROOT, workspace
 
 CASES = ROOT / "tests/cases"
+WORKER_SOURCE = Path(__file__).resolve().parent / "CaseWorker.java"
 OURS, JETBRAINS = "ours", "jetbrains"
 PLUGINS = {"serialization": ("KC_SERIALIZATION_CP", "kotlinx-serialization-compiler-plugin.jar"),
            "compose": ("KC_COMPOSE_CP", "compose-compiler-plugin.jar"),
@@ -41,14 +51,450 @@ def read(path):
     return options, lib, {k: v for k, v in main.items() if v.strip()}
 
 
+def clean_output(text):
+    return "\n".join(line for line in text.splitlines() if "JAVA_TOOL_OPTIONS" not in line)
+
+
 def run(*args):
     result = subprocess.run([str(a) for a in args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    return result.returncode, "\n".join(l for l in result.stdout.splitlines() if "JAVA_TOOL_OPTIONS" not in l)
+    return result.returncode, clean_output(result.stdout)
 
 
-def compile_module(who, binary, plugin, sources, classpath, out):
+def _kotlinc_command(kotlin):
+    if os.name == "nt":
+        compiler_jar = kotlin / "lib/kotlin-compiler.jar"
+        if compiler_jar.is_file():
+            # Invoke java.exe directly on Windows so cmd.exe batch parsing
+            # does not split -Xplugin=... or semicolon-delimited -cp entries.
+            return ["java", "-cp", compiler_jar, "org.jetbrains.kotlin.cli.jvm.K2JVMCompiler"]
+        return [kotlin / "bin/kotlinc.bat"]
+    return [kotlin / "bin/kotlinc"]
+
+
+def _encode(text):
+    return base64.b64encode(str(text).encode("utf-8")).decode("ascii")
+
+
+def _decode(text):
+    return base64.b64decode(text.encode("ascii"), validate=True).decode("utf-8", errors="replace")
+
+
+class _WorkerPool:
+    """Bounded pool of lazy persistent CaseWorker JVMs."""
+
+    def __init__(self, command, size):
+        if os.name != "posix":
+            raise RuntimeError("_WorkerPool requires POSIX")
+        self._command = [str(a) for a in command]
+        self._slots = queue.Queue()
+        self._lock = threading.Lock()
+        self._procs = []
+        for _ in range(max(1, size)):
+            self._slots.put(None)
+
+    def _spawn(self):
+        proc = subprocess.Popen(
+            self._command,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+        with self._lock:
+            self._procs.append(proc)
+        return proc
+
+    @staticmethod
+    def _readline_deadline(stream, timeout):
+        fd = stream.fileno()
+        deadline = time.monotonic() + timeout
+        buf = bytearray()
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            if not select.select([fd], [], [], remaining)[0]:
+                return None
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                return None
+            buf.extend(chunk)
+            if b"\n" in chunk:
+                break
+        line = bytes(buf)
+        return line if line.endswith(b"\n") else None
+
+    def _discard(self, proc):
+        if proc is None:
+            return
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            proc.terminate()
+            proc.wait(timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            try:
+                proc.kill()
+                proc.wait(timeout=5)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        finally:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+        with self._lock:
+            if proc in self._procs:
+                self._procs.remove(proc)
+
+    def call(self, kind, *args, timeout=120.0):
+        proc = self._slots.get()
+        try:
+            if proc is None or proc.poll() is not None:
+                if proc is not None:
+                    self._discard(proc)
+                proc = self._spawn()
+            line = ("\t".join([kind, *(_encode(a) for a in args)]) + "\n").encode("utf-8")
+            proc.stdin.write(line)
+            proc.stdin.flush()
+            raw = self._readline_deadline(proc.stdout, timeout)
+            if raw is None:
+                self._discard(proc)
+                proc = None
+                return None
+            reply = raw.decode("utf-8", errors="strict")
+            if "\t" not in reply:
+                self._discard(proc)
+                proc = None
+                return None
+            code_str, b64 = reply.rstrip("\r\n").split("\t", 1)
+            code = int(code_str)
+            if code < 0:
+                self._discard(proc)
+                proc = None
+                return None
+            return code, clean_output(_decode(b64))
+        except (OSError, ValueError, binascii.Error):
+            self._discard(proc)
+            proc = None
+            return None
+        finally:
+            self._slots.put(proc)
+
+    def close(self):
+        with self._lock:
+            procs = list(self._procs)
+            self._procs.clear()
+        for proc in procs:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+        for proc in procs:
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+            finally:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
+
+
+class _HashMemo:
+    """Thread-safe memoized SHA-256 digest cache for immutable JARs and tools."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._files = {}
+
+    def file_digest(self, path):
+        path = Path(path)
+        st = path.stat()
+        key = (str(path), st.st_size, st.st_mtime_ns)
+        with self._lock:
+            hit = self._files.get(key)
+        if hit is not None:
+            return hit
+        h = hashlib.sha256()
+        with path.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1 << 20), b""):
+                h.update(chunk)
+        value = h.digest()
+        with self._lock:
+            self._files[key] = value
+        return value
+
+
+def _cache_root(use_cache):
+    if not use_cache:
+        return None
+    raw = os.environ.get("KC_KOTLINC_CACHE")
+    if raw:
+        if raw.strip().lower() in ("off", "0", "false"):
+            return None
+        path = Path(raw)
+        if not path.is_absolute():
+            raise ValueError(f"KC_KOTLINC_CACHE must be an absolute path, or off/0/false: {raw!r}")
+        return path / "cases-v2"
+    if os.environ.get("BLOODY_KOTLIN_WORK"):
+        return workspace() / "cache/cases-v2"
+    return None
+
+
+class CaseRuntime:
+    """Shared worker JVMs and content-addressed JetBrains cache for a compare_cases run."""
+
+    def __init__(self, jobs=4, use_cache=True):
+        self.jobs = max(1, jobs)
+        self.hashes = _HashMemo()
+        self.cache_dir = _cache_root(use_cache)
+        if self.cache_dir is not None:
+            self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self._java_version = self._probe_java_version()
+        self._temp_classes = None
+        # shortcut: persistent JVM worker pools use POSIX select timeouts; Windows
+        # falls back to parallel subprocesses with the cases-v2 cache, revisit if
+        # Windows compare_cases latency becomes a bottleneck.
+        self._worker_dir = self._prepare_worker_classes() if os.name == "posix" else None
+        self._compile_pool = None
+        self._run_pool = None
+        if self._worker_dir is not None:
+            kotlin = Path(os.environ["KOTLIN_HOME"]) if "KOTLIN_HOME" in os.environ else None
+            compiler_jar = kotlin / "lib/kotlin-compiler.jar" if kotlin else None
+            if compiler_jar and compiler_jar.is_file():
+                self._compile_pool = _WorkerPool(
+                    ["java", "-XX:-UsePerfData", "-cp", self._worker_dir,
+                     "CaseWorker", "compile", compiler_jar],
+                    self.jobs,
+                )
+            self._run_pool = _WorkerPool(
+                ["java", "-Xverify:all", "-XX:TieredStopAtLevel=1", "-XX:-UsePerfData",
+                 "-cp", self._worker_dir, "CaseWorker", "run"],
+                self.jobs,
+            )
+
+    @staticmethod
+    def _probe_java_version():
+        try:
+            _, text = run("java", "-version")
+            return text
+        except OSError:
+            return ""
+
+    def _prepare_worker_classes(self):
+        if not WORKER_SOURCE.is_file():
+            return None
+        key = hashlib.sha256(
+            WORKER_SOURCE.read_bytes() + b"\0" + self._java_version.encode("utf-8")
+        ).hexdigest()[:24]
+        if self.cache_dir is not None:
+            target = self.cache_dir / f"worker-{key}"
+            if (target / "CaseWorker.class").is_file():
+                return target
+            tmp = Path(tempfile.mkdtemp(prefix="worker-build-", dir=self.cache_dir))
+            try:
+                code, _ = run("javac", "-d", tmp, WORKER_SOURCE)
+                if code != 0 or not (tmp / "CaseWorker.class").is_file():
+                    shutil.rmtree(tmp, ignore_errors=True)
+                    return None
+                try:
+                    tmp.rename(target)
+                except OSError:
+                    shutil.rmtree(tmp, ignore_errors=True)
+                return target if (target / "CaseWorker.class").is_file() else None
+            except OSError:
+                shutil.rmtree(tmp, ignore_errors=True)
+                return None
+        tmp_dir = os.environ.get("TMPDIR")
+        self._temp_classes = tempfile.TemporaryDirectory(prefix="case-worker-", dir=tmp_dir)
+        out = Path(self._temp_classes.name)
+        try:
+            code, _ = run("javac", "-d", out, WORKER_SOURCE)
+        except OSError:
+            return None
+        return out if code == 0 and (out / "CaseWorker.class").is_file() else None
+
+    def close(self):
+        if self._compile_pool is not None:
+            self._compile_pool.close()
+        if self._run_pool is not None:
+            self._run_pool.close()
+        if self._temp_classes is not None:
+            self._temp_classes.cleanup()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+    def _cache_key(self, plugin, sources, src_root, classpath):
+        kotlin = Path(os.environ["KOTLIN_HOME"])
+        h = hashlib.sha256(b"compare_cases_v2\0")
+        build_txt = kotlin / "build.txt"
+        h.update(build_txt.read_bytes() if build_txt.is_file() else str(kotlin).encode("utf-8"))
+        h.update(b"\0")
+        compiler_jar = kotlin / "lib/kotlin-compiler.jar"
+        if compiler_jar.is_file():
+            h.update(self.hashes.file_digest(compiler_jar))
+        else:
+            h.update(b"no-compiler-jar")
+        h.update(b"\0" + self._java_version.encode("utf-8") + b"\0")
+        if plugin:
+            jar = PLUGINS[plugin][1]
+            plugin_path = kotlin / "lib" / jar if jar else Path(os.environ["KC_METRO_PLUGIN"])
+            h.update(plugin.encode("utf-8") + b"\0" + self.hashes.file_digest(plugin_path))
+        h.update(b"\0cp\0")
+        for entry in classpath.split(os.pathsep):
+            if not entry:
+                continue
+            p = Path(entry)
+            if p.is_file():
+                h.update(b"f\0" + self.hashes.file_digest(p))
+            elif p.is_dir():
+                h.update(b"d\0")
+                for file in sorted(p.rglob("*")):
+                    if file.is_file():
+                        h.update(file.relative_to(p).as_posix().encode("utf-8") + b"\0")
+                        h.update(hashlib.sha256(file.read_bytes()).digest())
+            else:
+                h.update(b"m\0" + entry.encode("utf-8"))
+        h.update(b"\0src\0")
+        for src in sorted(sources, key=lambda p: p.relative_to(src_root).as_posix()):
+            h.update(src.relative_to(src_root).as_posix().encode("utf-8") + b"\0")
+            h.update(hashlib.sha256(src.read_bytes()).digest())
+        return h.hexdigest()[:40]
+
+    @staticmethod
+    def _read_cache_meta(entry):
+        meta = entry / "meta.json"
+        if not meta.is_file():
+            return None
+        try:
+            info = json.loads(meta.read_text())
+        except (OSError, ValueError):
+            return None
+        if not isinstance(info, dict):
+            return None
+        code = info.get("code")
+        text = info.get("text")
+        if type(code) is not int or code not in (0, 1) or not isinstance(text, str):
+            return None
+        if code == 0 and not (entry / "out").is_dir():
+            return None
+        return code, text
+
+    def cache_get(self, key, out):
+        if self.cache_dir is None:
+            return None
+        entry = self.cache_dir / key
+        parsed = self._read_cache_meta(entry)
+        if parsed is None:
+            return None
+        code, text = parsed
+        try:
+            if code == 0:
+                shutil.copytree(entry / "out", out, dirs_exist_ok=True)
+            return code, text
+        except OSError:
+            shutil.rmtree(out, ignore_errors=True)
+            return None
+
+    def cache_put(self, key, out, code, text):
+        if self.cache_dir is None or type(code) is not int or code not in (0, 1):
+            return
+        if code == 0 and not out.is_dir():
+            return
+        entry = self.cache_dir / key
+        if self._read_cache_meta(entry) is not None:
+            return
+        tmp = Path(tempfile.mkdtemp(prefix="entry-", dir=self.cache_dir))
+        try:
+            if code == 0:
+                shutil.copytree(out, tmp / "out")
+            (tmp / "meta.json").write_text(json.dumps({"code": code, "text": text}))
+            if entry.exists() and self._read_cache_meta(entry) is None:
+                stale = self.cache_dir / f"stale-{tmp.name}"
+                try:
+                    entry.rename(stale)
+                    shutil.rmtree(stale, ignore_errors=True)
+                except OSError:
+                    pass
+            try:
+                tmp.rename(entry)
+            except OSError:
+                shutil.rmtree(tmp, ignore_errors=True)
+        except OSError:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def compile_java(self, java, classpath, out):
+        jc_args = ["-proc:none", "-cp", f"{out}{os.pathsep}{classpath}", "-d", str(out), *(str(s) for s in java)]
+        if self._compile_pool is None:
+            return run("javac", *jc_args)
+        backup = Path(tempfile.mkdtemp(prefix="pre-javac-", dir=out.parent))
+        try:
+            if out.is_dir():
+                shutil.copytree(out, backup / "out")
+            jres = self._compile_pool.call("J", *jc_args)
+            if jres is not None:
+                return jres
+            shutil.rmtree(out, ignore_errors=True)
+            if (backup / "out").is_dir():
+                shutil.copytree(backup / "out", out)
+            return run("javac", *jc_args)
+        finally:
+            shutil.rmtree(backup, ignore_errors=True)
+
+    def compile_jetbrains(self, plugin, sources, src_root, classpath, out):
+        key = self._cache_key(plugin, sources, src_root, classpath) if self.cache_dir is not None else None
+        if key is not None:
+            hit = self.cache_get(key, out)
+            if hit is not None:
+                return hit
+
+        kotlin = Path(os.environ["KOTLIN_HOME"])
+        kt_args = ["-no-stdlib"]
+        if plugin:
+            jar = PLUGINS[plugin][1]
+            kt_args.append(f"-Xplugin={kotlin / 'lib' / jar if jar else os.environ['KC_METRO_PLUGIN']}")
+        kt_args.extend(["-jvm-target", "17", "-cp", classpath, "-d", str(out), *(str(s) for s in sources)])
+
+        res = self._compile_pool.call("K", *kt_args) if self._compile_pool is not None else None
+        if res is None:
+            shutil.rmtree(out, ignore_errors=True)
+            code, text = run(*_kotlinc_command(kotlin), *kt_args)
+        else:
+            code, text = res
+
+        java = [s for s in sources if s.suffix == ".java"]
+        if code == 0 and java:
+            code, text = self.compile_java(java, classpath, out)
+
+        if key is not None and code in (0, 1):
+            self.cache_put(key, out, code, text)
+        return code, text
+
+    def run_java(self, full_cp, main_class):
+        if self._run_pool is not None:
+            res = self._run_pool.call("R", full_cp, main_class)
+            if res is not None:
+                return res
+        return run("java", "-Xverify:all", "-cp", full_cp, main_class)
+
+
+def compile_module(who, binary, plugin, sources, classpath, out, runtime=None, src_root=None):
+    if who == JETBRAINS and runtime is not None:
+        inferred_root = src_root or Path(os.path.commonpath([s.parent for s in sources]))
+        return runtime.compile_jetbrains(plugin, sources, inferred_root, classpath, out)
     kotlin = Path(os.environ["KOTLIN_HOME"])
-    args = [binary] if who == OURS else [kotlin / "bin/kotlinc", "-no-stdlib"]
+    args = [binary] if who == OURS else [*_kotlinc_command(kotlin), "-no-stdlib"]
     if plugin and who == OURS:
         args.append(f"-{plugin}")
     elif plugin:
@@ -57,52 +503,67 @@ def compile_module(who, binary, plugin, sources, classpath, out):
     code, text = run(*args, "-jvm-target", "17", "-cp", classpath, "-d", out, *sources)
     java = [s for s in sources if s.suffix == ".java"]
     if code == 0 and java:
-        code, text = run("javac", "-proc:none", "-cp", f"{out}:{classpath}", "-d", out, *java)
+        if runtime is not None:
+            code, text = runtime.compile_java(java, classpath, out)
+        else:
+            code, text = run("javac", "-proc:none", "-cp", f"{out}{os.pathsep}{classpath}", "-d", out, *java)
     return code, text
 
 
-def outcomes(path, binary, ours_only):
+def outcomes(path, binary, ours_only, runtime=None):
     """Yield the compilers used, whether Main compiled, and the compiler's or the program's output."""
     options, lib, main = read(path)
     plugin = options.get("PLUGIN")
     base = str(Path(os.environ["KOTLIN_HOME"]) / "lib/kotlin-stdlib.jar")
     if plugin:
-        base += ":" + os.environ[PLUGINS[plugin][0]]
+        base += os.pathsep + os.environ[PLUGINS[plugin][0]]
     who = [OURS] if ours_only else [JETBRAINS, OURS]
     with tempfile.TemporaryDirectory(prefix="case-", dir=os.environ["TMPDIR"]) as scratch:
         root = Path(scratch)
+        src_root = root / "src"
         for name, text in {**lib, **main}.items():
-            (root / "src" / name).parent.mkdir(parents=True, exist_ok=True)
-            (root / "src" / name).write_text(text)
+            (src_root / name).parent.mkdir(parents=True, exist_ok=True)
+            (src_root / name).write_text(text)
         libs = {}
         for a in who if lib else []:
             out = root / f"lib-{a}"
-            code, text = compile_module(a, binary, plugin, [root / "src" / n for n in lib], base, out)
+            code, text = compile_module(
+                a, binary, plugin, [src_root / n for n in lib], base, out,
+                runtime=runtime, src_root=src_root,
+            )
             if code:
                 yield (a,), False, text
             else:
                 (root / f"hidden-{a}").mkdir()
                 if (out / "hidden").exists():
                     (out / "hidden").rename(root / f"hidden-{a}/hidden")
-                libs[a] = f"{base}:{out}"
+                libs[a] = f"{base}{os.pathsep}{out}"
         for a, b in [(a, b) for a in libs for b in who] if lib else [(None, b) for b in who]:
             if (a, b) == (OURS, JETBRAINS) and options.get("LIBRARY") == "metro":
                 continue
             classpath, out = libs[a] if lib else base, root / f"main-{a}-{b}"
-            code, text = compile_module(b, binary, plugin, [root / "src" / n for n in main], classpath, out)
+            code, text = compile_module(
+                b, binary, plugin, [src_root / n for n in main], classpath, out,
+                runtime=runtime, src_root=src_root,
+            )
             if code == 0 and "REJECT" not in options:
                 start = next(out.rglob("MainKt.class")).relative_to(out).with_suffix("")
-                code, text = run("java", "-Xverify:all", "-cp", f"{out}:{classpath}:{root / f'hidden-{a}'}", ".".join(start.parts))
+                main_class = ".".join(start.parts)
+                full_cp = f"{out}{os.pathsep}{classpath}{os.pathsep}{root / f'hidden-{a}'}"
+                if runtime is not None:
+                    code, text = runtime.run_java(full_cp, main_class)
+                else:
+                    code, text = run("java", "-Xverify:all", "-cp", full_cp, main_class)
                 yield (a, b), True, f"exit {code}\n{text}"
             else:
                 yield (a, b), code == 0, text
 
 
-def check(path, binary, ours_only):
+def check(path, binary, ours_only, runtime=None):
     """Return a list of differences from JetBrains."""
     expected = read(path)[0].get("REJECT")
     problems, reference = [], None
-    for who, compiled, text in outcomes(path, binary, ours_only):
+    for who, compiled, text in outcomes(path, binary, ours_only, runtime=runtime):
         label = " then ".join(w for w in who if w)
         if len(who) == 1:
             problems.append(f"{label}: the library did not compile\n{text}")
@@ -127,7 +588,11 @@ def main():
     parser.add_argument("names", nargs="*", help="Cases to run instead of all")
     parser.add_argument("--compiler", type=Path, help="Another build of our compiler")
     parser.add_argument("--ours-only", action="store_true", help="Only check that ours works, for a quick look")
+    parser.add_argument("--no-cache", action="store_true", help="Re-run JetBrains without reading or writing the case cache")
+    parser.add_argument("-j", "--jobs", type=int, default=4, help="Concurrent case workers (default: 4)")
     args = parser.parse_args()
+    if args.jobs < 1:
+        parser.error("--jobs must be at least 1")
     binary = args.compiler or workspace() / "bin/bloody-kotlin"
     paths = sorted(CASES.glob("*.kt"))
     if args.names:
@@ -135,10 +600,12 @@ def main():
     if not paths:
         raise ValueError("No cases")
     failed = 0
-    with ThreadPoolExecutor(4) as pool:
-        for path, problems in zip(paths, pool.map(lambda p: check(p, binary, args.ours_only), paths)):
-            failed += bool(problems)
-            print(f"{'FAIL' if problems else 'ok'} {path.stem}", *(p[:1500] for p in problems), sep="\n  ", flush=True)
+    jobs = min(args.jobs, len(paths))
+    with CaseRuntime(jobs=jobs, use_cache=not args.no_cache) as runtime:
+        with ThreadPoolExecutor(jobs) as pool:
+            for path, problems in zip(paths, pool.map(lambda p: check(p, binary, args.ours_only, runtime=runtime), paths)):
+                failed += bool(problems)
+                print(f"{'FAIL' if problems else 'ok'} {path.stem}", *(p[:1500] for p in problems), sep="\n  ", flush=True)
     print(f"{len(paths) - failed} of {len(paths)} cases match")
     raise SystemExit(bool(failed))
 

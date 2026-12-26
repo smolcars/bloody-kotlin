@@ -1,6 +1,12 @@
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
 import unittest
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import compare_cases
@@ -8,7 +14,7 @@ import compare_cases
 
 class Cases(unittest.TestCase):
     def problems(self, text, outcomes):
-        with TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "case.kt"
             path.write_text(text)
             with patch.object(compare_cases, "outcomes", return_value=outcomes):
@@ -23,6 +29,323 @@ class Cases(unittest.TestCase):
         both = [((None, "jetbrains"), False, "other words"), ((None, "ours"), False, "bad: no x")]
         self.assertEqual(self.problems("// REJECT: no x\nfun main() {}\n", both), [])
         self.assertEqual(len(self.problems("// REJECT: no y\nfun main() {}\n", both)), 1)
+
+    def test_cache_root_honors_disable_values_and_rejects_relative_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp) / "work"
+            for disabled in ("off", "OFF", "0", "false", "False"):
+                with patch.dict(
+                    os.environ,
+                    {"KC_KOTLINC_CACHE": disabled, "BLOODY_KOTLIN_WORK": str(work)},
+                    clear=False,
+                ):
+                    self.assertIsNone(compare_cases._cache_root(True))
+            with patch.dict(os.environ, {"KC_KOTLINC_CACHE": "relative/dir"}, clear=False):
+                with self.assertRaises(ValueError):
+                    compare_cases._cache_root(True)
+
+    def test_cache_key_changes_with_sources_and_classpath(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            kotlin = root / "kotlin"
+            (kotlin / "lib").mkdir(parents=True)
+            (kotlin / "build.txt").write_text("2.5.0\n")
+            (kotlin / "lib/kotlin-compiler.jar").write_bytes(b"compiler-jar")
+            stdlib = kotlin / "lib/kotlin-stdlib.jar"
+            stdlib.write_bytes(b"stdlib-jar")
+
+            src_root = root / "src"
+            src_root.mkdir()
+            main_kt = src_root / "Main.kt"
+            main_kt.write_text("fun main() = println(1)\n")
+
+            lib_dir = root / "lib-out"
+            lib_dir.mkdir()
+            (lib_dir / "Lib.class").write_bytes(b"class-v1")
+            cp = f"{stdlib}{os.pathsep}{lib_dir}"
+
+            with patch.dict(os.environ, {"KOTLIN_HOME": str(kotlin), "KC_KOTLINC_CACHE": str(root / "cache")}):
+                with patch.object(compare_cases.CaseRuntime, "_prepare_worker_classes", return_value=None):
+                    with compare_cases.CaseRuntime(jobs=1, use_cache=True) as rt:
+                        k1 = rt._cache_key(None, [main_kt], src_root, cp)
+                        self.assertEqual(k1, rt._cache_key(None, [main_kt], src_root, cp))
+
+                        main_kt.write_text("fun main() = println(2)\n")
+                        k2 = rt._cache_key(None, [main_kt], src_root, cp)
+                        self.assertNotEqual(k1, k2)
+
+                        main_kt.write_text("fun main() = println(1)\n")
+                        (lib_dir / "Lib.class").write_bytes(b"class-v2")
+                        k3 = rt._cache_key(None, [main_kt], src_root, cp)
+                        self.assertNotEqual(k1, k3)
+
+    def test_cache_validates_entries_and_replaces_incomplete_ones(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache = root / "cache"
+            with patch.dict(os.environ, {"KC_KOTLINC_CACHE": str(cache)}):
+                with patch.object(compare_cases.CaseRuntime, "_prepare_worker_classes", return_value=None):
+                    with compare_cases.CaseRuntime(jobs=1, use_cache=False) as rt:
+                        self.assertIsNone(rt.cache_dir)
+                    with compare_cases.CaseRuntime(jobs=1, use_cache=True) as rt:
+                        # Incomplete code=0 entry missing out/ must be treated as a miss.
+                        damaged = rt.cache_dir / "abc123"
+                        damaged.mkdir(parents=True)
+                        (damaged / "meta.json").write_text(json.dumps({"code": 0, "text": ""}))
+                        self.assertIsNone(rt.cache_get("abc123", root / "miss"))
+
+                        # Malformed JSON objects (list, null, invalid UTF-8) must be treated as misses.
+                        for idx, payload in enumerate((b"[]", b"null", b"\xff\xfe")):
+                            bad = rt.cache_dir / f"bad-{idx}"
+                            bad.mkdir(parents=True)
+                            (bad / "meta.json").write_bytes(payload)
+                            self.assertIsNone(rt.cache_get(f"bad-{idx}", root / f"miss-{idx}"))
+
+                        # Non-compilation exit codes must not be cached.
+                        out = root / "out"
+                        out.mkdir()
+                        (out / "MainKt.class").write_bytes(b"\xca\xfe\xba\xbe")
+                        rt.cache_put("bad-exit", out, 2, "internal error")
+                        rt.cache_put("killed", out, -9, "")
+                        self.assertIsNone(rt.cache_get("bad-exit", root / "r1"))
+                        self.assertIsNone(rt.cache_get("killed", root / "r2"))
+
+                        # Valid cache_put replaces the damaged entry and round-trips cleanly.
+                        rt.cache_put("abc123", out, 0, "ok")
+                        restored = root / "restored"
+                        hit = rt.cache_get("abc123", restored)
+                        self.assertEqual(hit, (0, "ok"))
+                        self.assertEqual((restored / "MainKt.class").read_bytes(), b"\xca\xfe\xba\xbe")
+
+    def test_worker_kotlin_infra_failure_falls_back_and_does_not_poison_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            kotlin = root / "kotlin"
+            (kotlin / "lib").mkdir(parents=True)
+            (kotlin / "build.txt").write_text("2.5.0\n")
+            (kotlin / "lib/kotlin-compiler.jar").write_bytes(b"jar")
+            src = root / "src/Main.kt"
+            src.parent.mkdir()
+            src.write_text("fun main() {}\n")
+            out = root / "out"
+
+            with patch.dict(os.environ, {"KOTLIN_HOME": str(kotlin), "KC_KOTLINC_CACHE": str(root / "cache")}):
+                with patch.object(compare_cases.CaseRuntime, "_prepare_worker_classes", return_value=None):
+                    with compare_cases.CaseRuntime(jobs=1, use_cache=True) as rt:
+                        class FakePool:
+                            def call(self, *args, **kwargs):
+                                out.mkdir(parents=True, exist_ok=True)
+                                (out / "Partial.class").write_bytes(b"stale")
+                                return None
+
+                            def close(self):
+                                pass
+
+                        rt._compile_pool = FakePool()
+                        with patch.object(compare_cases, "run", return_value=(2, "internal error")) as run_mock:
+                            code, text = rt.compile_jetbrains(None, [src], src.parent, "", out)
+                            self.assertEqual((code, text), (2, "internal error"))
+                            run_mock.assert_called_once()
+                        self.assertFalse(out.exists())
+                        self.assertEqual(list(rt.cache_dir.iterdir()), [])
+
+    def test_worker_infra_failure_and_javac_fallback_restore_clean_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            kotlin = root / "kotlin"
+            (kotlin / "lib").mkdir(parents=True)
+            (kotlin / "build.txt").write_text("2.5.0\n")
+            (kotlin / "lib/kotlin-compiler.jar").write_bytes(b"jar")
+            src_kt = root / "src/Main.kt"
+            src_java = root / "src/Helper.java"
+            src_kt.parent.mkdir()
+            src_kt.write_text("fun main() {}\n")
+            src_java.write_text("public class Helper {}\n")
+            out = root / "out"
+
+            with patch.dict(os.environ, {"KOTLIN_HOME": str(kotlin), "KC_KOTLINC_CACHE": str(root / "cache")}):
+                with patch.object(compare_cases.CaseRuntime, "_prepare_worker_classes", return_value=None):
+                    with compare_cases.CaseRuntime(jobs=1, use_cache=True) as rt:
+                        class FakePool:
+                            def call(self, kind, *args, **kwargs):
+                                if kind == "K":
+                                    out.mkdir(parents=True, exist_ok=True)
+                                    (out / "MainKt.class").write_bytes(b"kotlin-ok")
+                                    return 0, ""
+                                # Simulate javac worker leaving partial output then crashing.
+                                (out / "Partial.class").write_bytes(b"stale")
+                                return None
+
+                            def close(self):
+                                pass
+
+                        rt._compile_pool = FakePool()
+                        seen_files = []
+
+                        def fake_run(*args):
+                            seen_files.extend(sorted(p.name for p in out.iterdir()))
+                            return 2, "internal error"
+
+                        with patch.object(compare_cases, "run", side_effect=fake_run):
+                            code, text = rt.compile_jetbrains(None, [src_kt, src_java], src_kt.parent, "", out)
+                            self.assertEqual((code, text), (2, "internal error"))
+                        # Pre-javac Kotlin class was preserved while partial javac class was removed.
+                        self.assertEqual(seen_files, ["MainKt.class"])
+                        # Exit code 2 must not have been persisted to cache.
+                        self.assertEqual(list(rt.cache_dir.iterdir()), [])
+
+    def test_worker_pool_enforces_full_line_deadline_and_strict_base64(self):
+        if os.name != "posix":
+            self.skipTest("_WorkerPool is POSIX-only")
+        slow = [sys.executable, "-u", "-c",
+                "import sys, time; sys.stdin.readline(); sys.stdout.write('0\\t'); sys.stdout.flush(); time.sleep(0.5); sys.stdout.write('b2s=\\n'); sys.stdout.flush()"]
+        pool = compare_cases._WorkerPool(slow, 1)
+        try:
+            self.assertIsNone(pool.call("R", "cp", "Main", timeout=0.15))
+        finally:
+            pool.close()
+
+        # Timeout cleanup must return promptly even when a descendant inherits stdout.
+        inherited = [sys.executable, "-u", "-c",
+                     "import subprocess, sys, time; sys.stdin.readline(); "
+                     "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(1.5)']); "
+                     "time.sleep(1.5)"]
+        pool = compare_cases._WorkerPool(inherited, 1)
+        try:
+            start = time.monotonic()
+            self.assertIsNone(pool.call("R", "cp", "Main", timeout=0.15))
+            self.assertLess(time.monotonic() - start, 0.8)
+        finally:
+            pool.close()
+
+        unterminated = [sys.executable, "-u", "-c",
+                        "import sys; sys.stdin.readline(); sys.stdout.write('0\\tb2s='); sys.stdout.flush(); sys.exit(2)"]
+        pool = compare_cases._WorkerPool(unterminated, 1)
+        try:
+            self.assertIsNone(pool.call("R", "cp", "Main", timeout=5.0))
+        finally:
+            pool.close()
+
+        bad_b64 = [sys.executable, "-u", "-c",
+                   "import sys; sys.stdin.readline(); sys.stdout.write('0\\t!!!\\n'); sys.stdout.flush()"]
+        pool = compare_cases._WorkerPool(bad_b64, 1)
+        try:
+            self.assertIsNone(pool.call("R", "cp", "Main", timeout=5.0))
+        finally:
+            pool.close()
+
+    def test_non_posix_skips_worker_pools_and_keeps_cache_and_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            kotlin = root / "kotlin"
+            (kotlin / "lib").mkdir(parents=True)
+            (kotlin / "build.txt").write_text("2.5.0\n")
+            compiler_jar = kotlin / "lib/kotlin-compiler.jar"
+            compiler_jar.write_bytes(b"jar")
+            src = root / "src/Main.kt"
+            src.parent.mkdir()
+            src.write_text("fun main() {}\n")
+            out = root / "out"
+            with patch.dict(os.environ, {"KOTLIN_HOME": str(kotlin), "KC_KOTLINC_CACHE": str(root / "cache")}):
+                with patch.object(compare_cases, "Path", type(root)), patch.object(compare_cases.os, "name", "nt"):
+                    with self.assertRaises(RuntimeError):
+                        compare_cases._WorkerPool(["java"], 1)
+                    self.assertEqual(
+                        compare_cases._kotlinc_command(kotlin),
+                        ["java", "-cp", compiler_jar, "org.jetbrains.kotlin.cli.jvm.K2JVMCompiler"],
+                    )
+                    self.assertEqual(
+                        compare_cases._kotlinc_command(root / "no-jar"),
+                        [root / "no-jar/bin/kotlinc.bat"],
+                    )
+
+                    def fake_run(*args):
+                        if "-d" in args:
+                            dest = type(root)(args[args.index("-d") + 1])
+                            dest.mkdir(parents=True, exist_ok=True)
+                            (dest / "MainKt.class").write_bytes(b"ok")
+                        return 0, "ok"
+
+                    with patch.object(compare_cases.CaseRuntime, "_prepare_worker_classes") as prep, \
+                            patch.object(compare_cases, "run", side_effect=fake_run) as run_mock:
+                        with compare_cases.CaseRuntime(jobs=2, use_cache=True) as rt:
+                            prep.assert_not_called()
+                            self.assertIsNone(rt._worker_dir)
+                            self.assertIsNone(rt._compile_pool)
+                            self.assertIsNone(rt._run_pool)
+                            self.assertEqual(rt.cache_dir, root / "cache/cases-v2")
+                            run_mock.reset_mock()
+                            code, text = rt.compile_jetbrains(None, [src], src.parent, "", out)
+                            self.assertEqual((code, text), (0, "ok"))
+                            run_mock.assert_called_once()
+                            cmd = run_mock.call_args[0]
+                            self.assertEqual(
+                                cmd[:4],
+                                ("java", "-cp", compiler_jar, "org.jetbrains.kotlin.cli.jvm.K2JVMCompiler"),
+                            )
+                            self.assertNotIn(kotlin / "bin/kotlinc", cmd)
+                            # Second compile is served from cases-v2 cache without invoking subprocess.
+                            out2 = root / "out2"
+                            self.assertEqual(rt.compile_jetbrains(None, [src], src.parent, "", out2), (0, "ok"))
+                            self.assertEqual(run_mock.call_count, 1)
+                            self.assertEqual((out2 / "MainKt.class").read_bytes(), b"ok")
+                            run_mock.reset_mock()
+                            self.assertEqual(rt.run_java("cp", "Main"), (0, "ok"))
+                            run_mock.assert_called_once_with("java", "-Xverify:all", "-cp", "cp", "Main")
+
+    def test_case_worker_enforces_main_contract_and_isolates_state(self):
+        if os.name != "posix":
+            self.skipTest("_WorkerPool is POSIX-only")
+        if not shutil.which("javac") or not shutil.which("java"):
+            self.skipTest("JDK tools unavailable")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            classes = {
+                "Good": 'public class Good { public static void main(String[] a) { System.out.println("ok"); } }',
+                "PrivMain": 'public class PrivMain { private static void main(String[] a) { System.out.println("nope"); } }',
+                "IntMain": 'public class IntMain { static { System.out.println("clinit"); } public static int main(String[] a) { System.out.println("nope"); return 0; } }',
+                "ReadIn": 'public class ReadIn { public static void main(String[] a) throws Exception { System.out.println(System.in.read()); } }',
+                "MutateState": 'public class MutateState { public static void main(String[] a) { System.out.println(System.getProperty("case.marker") + "|" + Thread.currentThread().getName()); System.setProperty("case.marker", "leaked"); Thread.currentThread().setName("renamed"); } }',
+                "SpawnDaemon": 'public class SpawnDaemon { public static void main(String[] a) { Thread t = new Thread(() -> { try { Thread.sleep(60000); } catch (InterruptedException ignored) {} }); t.setDaemon(true); t.start(); System.out.println("daemon-ok"); } }',
+                "NonDaemon": 'public class NonDaemon { public static void main(String[] a) { new Thread(() -> { try { Thread.sleep(50); } catch (InterruptedException ignored) {} System.out.println("async-ok"); }).start(); System.out.println("main-ok"); } }',
+            }
+            for name, src in classes.items():
+                d = root / name
+                d.mkdir()
+                f = d / f"{name}.java"
+                f.write_text(src + "\n")
+                subprocess.run(["javac", "-d", str(d), str(f)], check=True)
+
+            with patch.dict(os.environ, {"KC_KOTLINC_CACHE": "off"}, clear=False):
+                with compare_cases.CaseRuntime(jobs=1, use_cache=False) as rt:
+                    self.assertIsNotNone(rt._run_pool)
+                    # Entry-point checks match java launcher without triggering <clinit> on invalid main.
+                    self.assertEqual(rt.run_java(str(root / "Good"), "Good"), (0, "ok"))
+                    code, _ = rt.run_java(str(root / "PrivMain"), "PrivMain")
+                    self.assertEqual(code, 1)
+                    code, out_int = rt.run_java(str(root / "IntMain"), "IntMain")
+                    self.assertEqual(code, 1)
+                    self.assertNotIn("clinit", out_int)
+                    # Reading stdin returns EOF (-1) instead of deadlocking protocol.
+                    self.assertEqual(rt.run_java(str(root / "ReadIn"), "ReadIn"), (0, "-1"))
+                    # System properties and thread name do not leak across executions in the same worker.
+                    first = rt.run_java(str(root / "MutateState"), "MutateState")
+                    second = rt.run_java(str(root / "MutateState"), "MutateState")
+                    self.assertEqual(first, second)
+                    self.assertTrue(first[1].startswith("null|"))
+                    # A case leaving a live daemon thread recycles the worker cleanly.
+                    before_daemon_pid = rt._run_pool._procs[0].pid
+                    self.assertEqual(rt.run_java(str(root / "SpawnDaemon"), "SpawnDaemon"), (0, "daemon-ok"))
+                    self.assertEqual(rt.run_java(str(root / "Good"), "Good"), (0, "ok"))
+                    self.assertNotEqual(rt._run_pool._procs[0].pid, before_daemon_pid)
+                    # A case leaving a live non-daemon thread reruns via standalone java and captures its output.
+                    before_pid = rt._run_pool._procs[0].pid
+                    code, out_async = rt.run_java(str(root / "NonDaemon"), "NonDaemon")
+                    self.assertEqual(code, 0)
+                    self.assertEqual(out_async.splitlines(), ["main-ok", "async-ok"])
+                    # Next run uses a freshly spawned worker.
+                    self.assertEqual(rt.run_java(str(root / "Good"), "Good"), (0, "ok"))
+                    self.assertNotEqual(rt._run_pool._procs[0].pid, before_pid)
 
 
 if __name__ == "__main__":

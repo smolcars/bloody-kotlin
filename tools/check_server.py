@@ -189,6 +189,38 @@ def syntax_errors(binary, root):
             raise RuntimeError("Missing output after fixing the syntax error")
 
 
+def small_requests(binary, root):
+    """Repeated tiny requests across multiple deferred collection cycles must stay bounded."""
+    (root / "Tiny.kt").write_text("fun tiny(x: Int) = x + 1\n")
+    args = ["-no-jdk", "-j", "1", "-d", "out", "Tiny.kt"]
+    rows = []
+    with server(binary, root) as (proc, sample):
+        for _ in range(256):
+            rows.append(request(proc, sample, args))
+    growth = peak_growth(rows)
+    print("Small-request peak growth after warmup (MiB)", round(growth, 1))
+    if growth > 64:
+        raise RuntimeError("Repeated small requests grew by more than 64 MiB")
+    psi_args = ["-no-jdk", "-j", "1", "-d", "psi-out",
+                str(ROOT / "tests/fixtures/psi/testdata/src/errors.kt")]
+    psi_rows = []
+    expected = None
+    with server(binary, root) as (proc, sample):
+        for _ in range(512):
+            reply, metrics = exchange(proc, sample, psi_args)
+            if reply["code"] != 1 or not reply["out"]:
+                raise RuntimeError(f"Unexpected PSI error reply {reply!r}")
+            if expected is None:
+                expected = reply
+            elif reply != expected:
+                raise RuntimeError("PSI error diagnostics changed across requests")
+            psi_rows.append(metrics)
+    psi_growth = peak_growth(psi_rows)
+    print("Repeated PSI-error peak growth after warmup (MiB)", round(psi_growth, 1))
+    if psi_growth > 64:
+        raise RuntimeError("Repeated PSI error requests grew by more than 64 MiB")
+
+
 def peak_growth(rows):
     # Compare the whole run with the first three post-warmup peaks. Looking
     # only at the last sample could hide a spike or late memory pressure.
@@ -245,11 +277,12 @@ if __name__ == "__main__":
     binaries["candidate"] = candidate
     with tempfile.TemporaryDirectory(dir=work / "tmp") as tmp:
         root = Path(tmp)
-        for stage in ("warm", "large", "protocol", "syntax"):
+        for stage in ("warm", "large", "protocol", "syntax", "small"):
             (root / stage).mkdir()
         benchmark(root / "warm", binaries, 30, options.rounds)
         benchmark(root / "large", {"candidate": candidate}, 300, 2)
         protocol(candidate, root / "protocol")
         syntax_errors(candidate, root / "syntax")
+        small_requests(candidate, root / "small")
     if verified_origin(work) != origin:
         raise RuntimeError("Compiler inputs changed during the measurement")

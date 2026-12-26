@@ -47,11 +47,13 @@ class St(val a: @JvmSuppressWildcards List<Int>) { @Throws(X::class, IllegalStat
 class Al { @kotlin.Throws(X::class) fun g() {}; @kotlin.jvm.Throws(X::class) fun h() {} }
 data class Dt @Throws(X::class) constructor(val a: Int = 1)
 enum class En @Throws(X::class) constructor(val a: Int = 1) { A }
+class Kv @Throws(X::class) constructor(val v: V, val b: Int = 1)
+class Ge : l.Ge<String>
 fun main() {
-    for (n in listOf("C", "C\$Companion", "I", "J1", "J2", "J3", "J4", "V", "W", "E", "G", "H", "I\$DefaultImpls", "l.K", "l.LKt", "S", "P", "O", "O2", "Prot", "Ob", "Cm", "Cm\$Companion", "Cc", "Cc\$Companion", "Ab", "St", "Al", "Dt", "En", "MainKt")) {
+    for (n in listOf("C", "C\$Companion", "I", "J1", "J2", "J3", "J4", "V", "W", "E", "G", "H", "I\$DefaultImpls", "l.K", "l.LKt", "S", "P", "O", "O2", "Prot", "Ob", "Cm", "Cm\$Companion", "Cc", "Cc\$Companion", "Ab", "St", "Al", "Dt", "En", "Kv", "Ge", "MainKt")) {
         val c = Class.forName(n)
         println(n)
-        for (m in (c.declaredMethods.toList<java.lang.reflect.Executable>() + c.declaredConstructors).filter { !it.isSynthetic }.sortedBy { it.toString() }) if (m.exceptionTypes.size > 0) println("  $m")
+        for (m in (c.declaredMethods.toList<java.lang.reflect.Executable>() + c.declaredConstructors).filter { !it.isSynthetic || n in listOf("Kv", "Ge") }.sortedBy { it.toString() }) if (m.exceptionTypes.size > 0) println("  $m")
     }
 }
 // FILE: lib/L.kt
@@ -59,3 +61,4 @@ package l
 import java.io.IOException as X
 interface K { @get:Throws(X::class) val ka: Int; @Throws(X::class) fun kf(x: Int = 1): Int = 1; @get:Throws(X::class) val kb: Int get() = 1 }
 @get:Throws(X::class) var ltop: Int = 1
+interface Ge<T> { @Throws(X::class) fun ge(t: T): T = t }

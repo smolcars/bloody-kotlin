@@ -5,7 +5,7 @@ A case is one file. `// FILE: name` starts each source; text before the first on
 Sources under `lib/` form a library that Main uses. Every mix of compilers has to work then.
 The library's classes of package `hidden` aren't there when Main compiles, only when it runs.
 The program is the `main` in Main.kt. Header lines before any code can say
-  // PLUGIN: serialization    also compose or metro, on both sides
+  // PLUGIN: serialization    also compose, metro or parcelize, on both sides
   // LIBRARY: friend          Main is the library's test module, which sees its internals
   // REJECT: text             both must refuse Main, and our message must contain the text
   // LIBRARY: metro           it has Metro's declarations, which JetBrains' plugin reads only from
@@ -35,7 +35,8 @@ WORKER_SOURCE = Path(__file__).resolve().parent / "CaseWorker.java"
 OURS, JETBRAINS = "ours", "jetbrains"
 PLUGINS = {"serialization": ("KC_SERIALIZATION_CP", "kotlinx-serialization-compiler-plugin.jar"),
            "compose": ("KC_COMPOSE_CP", "compose-compiler-plugin.jar"),
-           "metro": ("KC_METRO_CP", None)}
+           "metro": ("KC_METRO_CP", None),
+           "parcelize": (None, "parcelize-compiler.jar")}
 
 
 def read(path):
@@ -524,7 +525,8 @@ def outcomes(path, binary, ours_only, runtime=None):
     plugin = options.get("PLUGIN")
     base = str(Path(os.environ["KOTLIN_HOME"]) / "lib/kotlin-stdlib.jar")
     if plugin:
-        base += os.pathsep + os.environ[PLUGINS[plugin][0]]
+        libraries = PLUGINS[plugin][0]
+        base += os.pathsep + (os.environ[libraries] if libraries else str(Path(os.environ["KOTLIN_HOME"]) / "lib/parcelize-runtime.jar"))
     who = [OURS] if ours_only else [JETBRAINS, OURS]
     with tempfile.TemporaryDirectory(prefix="case-", dir=os.environ["TMPDIR"]) as scratch:
         root = Path(scratch)

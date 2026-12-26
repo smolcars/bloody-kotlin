@@ -210,6 +210,35 @@ class BuildInputs(unittest.TestCase):
                 build_blood.build(work, COMPILER)
             self.assertEqual(sentinel.read_text(), "important")
 
+    def test_hardlinked_staged_file_and_directory_stamp_recover_safely(self):
+        work = self._prepare_work()
+        outside = self.root / "outside_file.blood"
+        outside.write_text("external-data")
+        stage = work / "stage" / COMPILER
+        (stage / "rt").mkdir(parents=True)
+        # Hard-link a staged file to an external file; syncing must break the link, not overwrite outside.
+        os.link(outside, stage / "rt/heap.blood")
+        # Directory at stamp path and deeply nested JSON receipt must both recover cleanly.
+        (work / "stage" / f"{COMPILER}.stamp").mkdir()
+        (work / "bin").mkdir(exist_ok=True)
+        self._write_exec(work / "bin" / COMPILER, "old")
+        (work / "bin" / COMPILER).with_suffix(".json").write_text("[" * 2000 + "]" * 2000)
+
+        def fake_build(command, cwd, check, **kwargs):
+            self._write_exec(Path(command[command.index("-o") + 1]))
+
+        def fake_check_output(command, **kwargs):
+            return "blood 0.0.23 (fixture)" if command == ["blood", "--version"] else "2.5.0\n"
+
+        with patch.dict(os.environ), patch.object(build_blood, "ROOT", self.root), patch(
+                "apps.artifacts.ROOT", self.root), patch("apps.artifacts.HOOK", self.root / "hook"), patch(
+                "subprocess.check_output", side_effect=fake_check_output), patch(
+                "subprocess.run", side_effect=fake_build):
+            build_blood.build(work, COMPILER)
+        self.assertEqual(outside.read_text(), "external-data")
+        self.assertEqual((stage / "rt/heap.blood").stat().st_nlink, 1)
+        self.assertEqual((stage / "rt/heap.blood").read_text(), "rt/heap.blood")
+
     def test_child_inherits_stage_lock_on_posix(self):
         if build_blood.fcntl is None:
             self.skipTest("POSIX flock unavailable")
@@ -253,15 +282,22 @@ class BuildInputs(unittest.TestCase):
         compiler = sources(self.root, COMPILER)
         verifier = sources(self.root, VERIFIER)
         self.assertEqual(compiler.keys(), verifier.keys())
-        self.assertNotEqual(fingerprint(compiler), fingerprint(verifier))
+        self.assertEqual([path.as_posix() for path in verifier if compiler[path] != verifier[path]],
+                         ["compiler/entry.blood"])
+        for name in ("workspace.blood", "compiler/check/resolve.blood", "rt/heap.blood"):
+            a, b = fingerprint(compiler), fingerprint(verifier)
+            (self.root / name).write_text("changed")
+            self.assertNotEqual(a, fingerprint(compiler))
+            self.assertNotEqual(b, fingerprint(verifier))
 
     def test_rename_removal_and_links(self):
-        base = fingerprint(sources(self.root, COMPILER))
-        (self.root / "rt/heap.blood").rename(self.root / "rt/renamed.blood")
-        self.assertNotEqual(fingerprint(sources(self.root, COMPILER)), base)
-        (self.root / "rt/renamed.blood").unlink()
-        self.assertNotEqual(fingerprint(sources(self.root, COMPILER)), base)
-        (self.root / "rt/link.blood").symlink_to(self.root / "workspace.blood")
+        before = fingerprint(sources(self.root, COMPILER))
+        file = self.root / "compiler/check/resolve.blood"
+        renamed = file.rename(file.with_name("other.blood"))
+        self.assertNotEqual(before, fingerprint(sources(self.root, COMPILER)))
+        renamed.unlink()
+        self.assertNotEqual(before, fingerprint(sources(self.root, COMPILER)))
+        file.symlink_to(self.root / "workspace.blood")
         with self.assertRaises(ValueError):
             sources(self.root, COMPILER)
 

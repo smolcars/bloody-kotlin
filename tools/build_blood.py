@@ -53,7 +53,7 @@ def _up_to_date_sha(work, target, record):
     try:
         saved = json.loads(receipt.read_text())
         sha = digest(binary)
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return None
     return sha if saved == dict(record, sha256=sha) else None
 
@@ -63,7 +63,7 @@ def _read_stamp(path):
         return None
     try:
         data = json.loads(path.read_text())
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return None
     return data if isinstance(data, dict) else None
 
@@ -103,8 +103,12 @@ def _sync_stage(stage, file_map):
             dst.unlink()
         elif dst.is_dir():
             shutil.rmtree(dst)
-        if dst.is_file() and dst.stat().st_size == src.stat().st_size and dst.read_bytes() == src.read_bytes():
-            continue
+        elif dst.is_file():
+            st = dst.stat()
+            if st.st_nlink > 1:
+                dst.unlink()
+            elif st.st_size == src.stat().st_size and dst.read_bytes() == src.read_bytes():
+                continue
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(src, dst)
 
@@ -135,14 +139,11 @@ def build(work, target, clean=False):
         want_stamp = {"blood": record["blood"], "builder": record["builder"]}
         if clean:
             _remove_path(stage)
-            if stamp_path.exists():
-                stamp_path.unlink()
         elif (stage / ".blood").exists():
             if _read_stamp(stamp_path) != want_stamp or not (stage / ".blood").is_dir():
                 _remove_path(stage / ".blood")
         # Invalidate the stamp before compiling so a failed or mismatched run cannot leave a valid stamp.
-        if stamp_path.exists():
-            stamp_path.unlink()
+        _remove_path(stamp_path)
         _sync_stage(stage, sources(ROOT, target))
         # The staged entry already matches the chosen target.
         if fingerprint(sources(stage, COMPILER)) != record["sources"]:

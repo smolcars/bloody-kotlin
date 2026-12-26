@@ -64,24 +64,14 @@ before changing the pinned behavior.
   modules left in Bluesky, kapt and All-open block WordPress, and Thunderbird
   has a plugin of its own.
 - [ ] Fix the older bugs that the reviews found. Fixed so far: errors lost
-  while an argument is only being tried, and five ways to pick another
-  function than JetBrains. Left:
-  - A number for a `Comparable<Long>`, or `1u` for a `Comparable<UByte>`, is
-    rejected or picks another function.
-  - A library class that overrides an extension function with default values
-    has to be given all of them.
-- [ ] Reject version annotations that go backwards. JetBrains 2.5.0 rejects
-  the example below because the second version is lower than the first. Ours
-  accepts it. Pin the diagnostic, cover the opposite order and recheck the
-  generated descriptors for valid lists.
-
-  ```kotlin
-  @file:OptIn(ExperimentalVersionOverloading::class)
-  class PairProbe(
-      @IntroducedAt("1-sp") first: Int = 1,
-      @IntroducedAt("1.0-alpha") second: Boolean = false
-  )
-  ```
+  while an argument is only being tried, wrong functions called for numbers,
+  generic calls, function values and references, default values that weren't
+  inherited, and nulls that should have thrown. Left:
+  - Overriding through a raw Java class, and the identity of boxed numbers.
+  - `String::uppercase` without an expected type is accepted, though it is
+    ambiguous.
+- [x] Reject version annotations that go backwards, by the order Maven gives
+  them, as JetBrains does.
 
 **Phase 6 · Performance.** Measure incremental builds, persistent workers,
 parallel compilation and Android builder integration.

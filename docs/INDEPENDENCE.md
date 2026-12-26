@@ -34,8 +34,9 @@ remain in history.
 | Memory and host operations | [rt](../rt) implements handles, roots, goroutines, strings, maps and slices. |
 | Package tests and Kotlin harness | Tests live beside the package they exercise. [cmd/unittest](../compiler/cmd/unittest) selects a package. The [runner](../compiler/harness) executes it. [bench/conformance](../compiler/bench/conformance) runs Kotlin test data. |
 
-The [builder](../tools/build_blood.py) copies the workspace to a fresh
-directory. Only [the entry point](../compiler/entry.blood) changes for the
+The [builder](../tools/build_blood.py) syncs the workspace into a locked
+per-target stage under the work folder so incremental builds reuse Blood's
+cache (`--clean` rebuilds from a fresh stage). Only [the entry point](../compiler/entry.blood) changes for the
 [verification target](../tools/verification/entry.blood). The CLI initializes
 production packages. The test executable can also initialize test code.
 Both builds include shared static data and dispatch tables. Source paths,

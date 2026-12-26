@@ -37,7 +37,28 @@ fun whens(name: Net<String>, n: Int): Net<String?> = name.then {
     }
 }
 
+fun <T> run2(block: () -> T): T = block()
+fun <T> same(x: T): T = x
+fun <T> listOrNull(block: () -> List<T>?): List<T>? = block()
+
+// So is what an if gives that is an argument. Its branches needn't have a type in common.
+fun arguments(c: Boolean) {
+    val a: Net<Any?> = same(if (c) okOnly(1) else Net.Failed(2))
+    val b: Map<String, Net<Long>> = mapOf("a" to if (c) Net.Failed(3) else okOnly(1), "b" to okOnly(2))
+    val d: Collection<Long> = same(if (c) listOf(1) else setOf(2))
+    val e: MutableList<CharSequence> = same(if (c) mutableListOf("s") else mutableListOf())
+    println(listOf(a, b, d, e))
+    val f = same(if (c) "s" else listOf(1))
+    val g = run2 { when { c -> okOnly("s"); f is String -> 5; else -> listOf(1) } }
+    println(listOf(f, g))
+    val h: List<Long>? = listOrNull { if (c) listOf(1) else null }
+    val i = run2 { if (c) null else listOf("i") }
+    println(listOf(h?.first(), i?.first()?.length))
+}
+
 fun main() {
+    arguments(true)
+    arguments(false)
     val x: Net<String> = ok("x")
     val y: Net<String> = ok("y")
     println(plain(x))

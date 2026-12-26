@@ -35,8 +35,14 @@ fun endsNested(x: Int, p: Promise<String>): Promise<*> = run {
 fun tried(x: Int, p: Promise<String>): Promise<*> =
     if (x == 0) p else try { make() } catch (e: Exception) { p }
 
+fun triedNested(x: Int, p: Promise<String>): Promise<*> =
+    try { if (x == 0) p else make() } catch (e: Exception) { p }
+fun literals(x: Int): Comparable<*> =
+    try { if (x == 0) 1L else 2 } catch (e: Exception) { 3 }
+
 fun main() {
     for (x in 0..2) {
+        println("${triedNested(x, Of("s"))} ${literals(x)::class.simpleName}")
         arguments(x, Of("s"))
         println("${ends(x, Of("s"))} ${endsNested(x, Of("s"))} ${tried(x, Of("s"))}")
     }

@@ -1417,7 +1417,7 @@ pub fn GenPtr_scanStack_f1(env: u32, n: rt.Iface) -> bool needs { rt.Go } {
                 found.set(scan.accessor(n.Sym(), true))
             }
         }
-        .Member(n) => found.set(scan.call(n.Call()) || scan.function(n.Getter()) || scan.function(n.Setter()) || scan.function(n.Invoked()) || scan.accessor(n.Prop(), true)),
+        .Member(n) => found.set(scan.call(n.Call()) || scan.function(n.Getter(), rt.Slice<i64> {}) || scan.function(n.Setter(), rt.Slice<i64> {}) || scan.function(n.Invoked(), rt.Slice<i64> {}) || scan.accessor(n.Prop(), true)),
         .Call(n) => found.set(scan.call(n)),
         .Assign(n) => found.set(scan.setter(n.Target())),
         .Unary(n) => found.set(scan.call(n.Call()) || ((n.Op() == syntax.INC || n.Op() == syntax.DEC) && scan.setter(n.X()))),
@@ -1478,12 +1478,12 @@ fn StackScan.setter(s: codegen.StackScan, x: rt.Iface) -> bool needs { rt.Go } {
 
 // accessor is function for the getter or setter of property p.
 fn StackScan.accessor(s: codegen.StackScan, p: types.VarSymPtr, getter: bool) -> bool needs { rt.Go } {
-    return !p.is_nil() && s.function(if getter { p.Getter() } else { p.Setter() })
+    return !p.is_nil() && s.function(if getter { p.Getter() } else { p.Setter() }, rt.Slice<i64> {})
 }
 
-// function reports whether function f is inline and its body starts with an
-// empty stack.
-fn StackScan.function(s: codegen.StackScan, f: types.FunSymPtr) -> bool needs { rt.Go } {
+// function reports whether function f is inline and its body, with the default
+// values of the parameters in omitted, starts with an empty stack.
+fn StackScan.function(s: codegen.StackScan, f: types.FunSymPtr, omitted: rt.Slice<i64>) -> bool needs { rt.Go } {
     if f.is_nil() || !s.v.is_nil() {
         return false
     }
@@ -1491,8 +1491,18 @@ fn StackScan.function(s: codegen.StackScan, f: types.FunSymPtr) -> bool needs { 
     if !d.is_nil() {
         return (codegen.inlineAccessor(d) || !syntax.SourceInline(f).is_nil()) && s.body(d)
     }
-    let b = codegen.inlineBody(f, rt.Slice<u32> {})
-    return !b.is_nil() && (b.HasHandlers() || b.Suspends().len() > 0 || b.Loops())
+    let b = codegen.omittingBody(f, omitted)
+    let bits: rt.Slice<i64> = rt.Slice<i64> {}
+    for k in 0i64..omitted.len() {
+        bits = bits.push(f.Contexts().len() + omitted.at(k))
+    }
+    return !b.is_nil() && b.EmptiesStack(types.MaskInts(types.DefaultBits(f)), bits)
+}
+
+// omittingBody returns the body that a call of f without arguments for the
+// parameters in omitted copies (see inlineBody).
+fn omittingBody(f: types.FunSymPtr, omitted: rt.Slice<i64>) -> inline.BodyPtr needs { rt.Go } {
+    return codegen.inlineBody(f, if omitted.len() > 0 { rt.slice_of<u32>([1]) } else { rt.Slice<u32> {} })
 }
 
 fn StackScan.body(s: codegen.StackScan, d: syntax.FunDeclPtr) -> bool needs { rt.Go } {
@@ -1508,7 +1518,9 @@ fn StackScan.call(s: codegen.StackScan, x: syntax.CallPtr) -> bool needs { rt.Go
     if x.is_nil() {
         return false
     }
-    if s.v.is_nil() && (x.Builtin() == types.ArrayInit || codegen.suspensionPoint(x) || s.function(x.Sym())) {
+    let f = x.Sym()
+    let omitted = codegen.omittedParams(x)
+    if s.v.is_nil() && (x.Builtin() == types.ArrayInit || codegen.suspensionPoint(x) || s.function(f, omitted)) {
         return true
     }
     let (m, ok) = syntax.MemberPtr.narrow(x.Fun())
@@ -1523,33 +1535,26 @@ fn StackScan.call(s: codegen.StackScan, x: syntax.CallPtr) -> bool needs { rt.Go
         .Lambda(l) => return s.g.scanStack(rt.slice_of<rt.Iface>([l.Body().as_node()]), s.own, s.v, s.seen),
         _ => {}
     }
-    let f = x.Sym()
     let d = syntax.SourceInline(f)
-    let b = if d.is_nil() && !f.is_nil() { codegen.inlineBody(f, rt.Slice<u32> {}) } else { inline.BodyPtr {} }
-    let passed = rt.Map.make<i64, bool>(0)
+    let b = if d.is_nil() && !f.is_nil() { codegen.omittingBody(f, omitted) } else { inline.BodyPtr {} }
     for k in 0i64..x.Args().len() {
         let i = if x.ArgMap().is_nil() { k } else { x.ArgMap().at(k) }
-        passed.set(i, true)
         let a = codegen.unconverted(x.Args().at(k))
         let (l, _) = syntax.LambdaPtr.narrow(a)
         let (id, ok) = syntax.IdentPtr.narrow(a)
         if (!l.is_nil() && l.Inline()) || (ok && s.lambda(id)) {
-            if s.runs(x, d, b, i) && (l.is_nil() || (s.own && s.v.is_nil()) || s.inlined(l.Body().as_node())) {
+            if s.runs(x, d, b, i, omitted) && (l.is_nil() || (s.own && s.v.is_nil()) || s.inlined(l.Body().as_node())) {
                 return true
             }
         }
     }
-    if passed.len() == (if f.is_nil() { 0i64 } else { f.Params().len() }) {
-        return false
-    }
     // An omitted argument's default value is a part of the function's code,
     // but for a lambda: it is inlined as one that is passed.
-    for i in 0i64..f.Params().len() {
-        if passed.get(i) {
-            continue
-        }
+    for k in 0i64..omitted.len() {
+        let i = omitted.at(k)
         if d.is_nil() {
-            if s.own && s.v.is_nil() && !b.is_nil() && s.runs(x, d, b, i) {
+            let b = codegen.omittingBody(f, rt.Slice<i64> {})
+            if s.own && s.v.is_nil() && !b.is_nil() && s.runs(x, d, b, i, omitted) {
                 return true
             }
             continue
@@ -1560,11 +1565,28 @@ fn StackScan.call(s: codegen.StackScan, x: syntax.CallPtr) -> bool needs { rt.Go
             if s.inlined(e) {
                 return true
             }
-        } else if s.runs(x, d, b, i) && ((s.own && s.v.is_nil()) || s.inlined(l.Body().as_node())) {
+        } else if s.runs(x, d, b, i, omitted) && ((s.own && s.v.is_nil()) || s.inlined(l.Body().as_node())) {
             return true
         }
     }
     return false
+}
+
+// omittedParams returns the parameters with default values that call x has no
+// arguments for.
+fn omittedParams(x: syntax.CallPtr) -> rt.Slice<i64> needs { rt.Go } {
+    let out: rt.Slice<i64> = rt.Slice<i64> {}
+    let f = x.Sym()
+    if f.is_nil() {
+        return out
+    }
+    for i in 0i64..f.Params().len() {
+        let passed = if x.ArgMap().is_nil() { i < x.Args().len() } else { x.ArgMap().index_of(i, { a, b => a == b }) >= 0 }
+        if !passed && (f.Params().at(i).Default() || !f.Params().at(i).Vararg()) {
+            out = out.push(i)
+        }
+    }
+    return out
 }
 
 // lambda reports whether x is the parameter that scanStack looks for, or one
@@ -1583,20 +1605,20 @@ fn StackScan.lambda(s: codegen.StackScan, x: syntax.IdentPtr) -> bool needs { rt
 
 // runs reports whether the inline function that x calls, with declaration d
 // or library body b, runs the lambda passed for parameter i itself, not only
-// in an object or a lambda that it creates. A function the compiler generates
-// inline does.
-fn StackScan.runs(s: codegen.StackScan, x: syntax.CallPtr, d: syntax.FunDeclPtr, b: inline.BodyPtr, i: i64) -> bool needs { rt.Go } {
+// in an object or a lambda that it creates: in its body or in a default value
+// of the parameters in omitted. A function the compiler generates inline does.
+fn StackScan.runs(s: codegen.StackScan, x: syntax.CallPtr, d: syntax.FunDeclPtr, b: inline.BodyPtr, i: i64, omitted: rt.Slice<i64>) -> bool needs { rt.Go } {
     if !d.is_nil() {
-        let p = x.Sym().Params().at(i)
-        let frame_ = rt.frame(4)
-        defer { rt.unframe(frame_) }
-        return s.g.scanStack(rt.slice_at<rt.Iface>(frame_.at, [d.Body().as_node(), d.ExprBody()]), false, p, s.seen)
+        let xs = rt.slice_of<rt.Iface>([d.Body().as_node(), d.ExprBody()])
+        for k in 0i64..omitted.len() {
+            xs = xs.push(d.Params().at(omitted.at(k)).Default())
+        }
+        return s.g.scanStack(xs, false, x.Sym().Params().at(i), s.seen)
     }
     if b.is_nil() {
         return true
     }
-    // The receivers come first.
-    let i = i + (if x.Sym().Ext() { 1i64 } else { 0i64 }) + (if b.This() || x.Sym().Impl() { 1i64 } else { 0i64 })
+    let i = types.JVMParam(x.Sym(), b, i)
     return i < b.Params().len() && b.Params().at(i).Invokes().len() > 0
 }
 

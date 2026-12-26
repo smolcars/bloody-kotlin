@@ -60,6 +60,17 @@ def run(*args):
     return result.returncode, clean_output(result.stdout)
 
 
+def _kotlinc_command(kotlin):
+    if os.name == "nt":
+        compiler_jar = kotlin / "lib/kotlin-compiler.jar"
+        if compiler_jar.is_file():
+            # Invoke java.exe directly on Windows so cmd.exe batch parsing
+            # does not split -Xplugin=... or semicolon-delimited -cp entries.
+            return ["java", "-cp", compiler_jar, "org.jetbrains.kotlin.cli.jvm.K2JVMCompiler"]
+        return [kotlin / "bin/kotlinc.bat"]
+    return [kotlin / "bin/kotlinc"]
+
+
 def _encode(text):
     return base64.b64encode(str(text).encode("utf-8")).decode("ascii")
 
@@ -458,7 +469,7 @@ class CaseRuntime:
         res = self._compile_pool.call("K", *kt_args) if self._compile_pool is not None else None
         if res is None:
             shutil.rmtree(out, ignore_errors=True)
-            code, text = run(kotlin / "bin/kotlinc", *kt_args)
+            code, text = run(*_kotlinc_command(kotlin), *kt_args)
         else:
             code, text = res
 
@@ -483,7 +494,7 @@ def compile_module(who, binary, plugin, sources, classpath, out, runtime=None, s
         inferred_root = src_root or Path(os.path.commonpath([s.parent for s in sources]))
         return runtime.compile_jetbrains(plugin, sources, inferred_root, classpath, out)
     kotlin = Path(os.environ["KOTLIN_HOME"])
-    args = [binary] if who == OURS else [kotlin / "bin/kotlinc", "-no-stdlib"]
+    args = [binary] if who == OURS else [*_kotlinc_command(kotlin), "-no-stdlib"]
     if plugin and who == OURS:
         args.append(f"-{plugin}")
     elif plugin:

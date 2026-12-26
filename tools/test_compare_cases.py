@@ -237,21 +237,61 @@ class Cases(unittest.TestCase):
     def test_non_posix_skips_worker_pools_and_keeps_cache_and_fallback(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            with patch.dict(os.environ, {"KC_KOTLINC_CACHE": str(root / "cache")}):
+            kotlin = root / "kotlin"
+            (kotlin / "lib").mkdir(parents=True)
+            (kotlin / "build.txt").write_text("2.5.0\n")
+            compiler_jar = kotlin / "lib/kotlin-compiler.jar"
+            compiler_jar.write_bytes(b"jar")
+            src = root / "src/Main.kt"
+            src.parent.mkdir()
+            src.write_text("fun main() {}\n")
+            out = root / "out"
+            with patch.dict(os.environ, {"KOTLIN_HOME": str(kotlin), "KC_KOTLINC_CACHE": str(root / "cache")}):
                 with patch.object(compare_cases, "Path", type(root)), patch.object(compare_cases.os, "name", "nt"):
                     with self.assertRaises(RuntimeError):
                         compare_cases._WorkerPool(["java"], 1)
+                    self.assertEqual(
+                        compare_cases._kotlinc_command(kotlin),
+                        ["java", "-cp", compiler_jar, "org.jetbrains.kotlin.cli.jvm.K2JVMCompiler"],
+                    )
+                    self.assertEqual(
+                        compare_cases._kotlinc_command(root / "no-jar"),
+                        [root / "no-jar/bin/kotlinc.bat"],
+                    )
+
+                    def fake_run(*args):
+                        if "-d" in args:
+                            dest = type(root)(args[args.index("-d") + 1])
+                            dest.mkdir(parents=True, exist_ok=True)
+                            (dest / "MainKt.class").write_bytes(b"ok")
+                        return 0, "ok"
+
                     with patch.object(compare_cases.CaseRuntime, "_prepare_worker_classes") as prep, \
-                            patch.object(compare_cases, "run", return_value=(0, "ok")) as fake_run:
+                            patch.object(compare_cases, "run", side_effect=fake_run) as run_mock:
                         with compare_cases.CaseRuntime(jobs=2, use_cache=True) as rt:
                             prep.assert_not_called()
                             self.assertIsNone(rt._worker_dir)
                             self.assertIsNone(rt._compile_pool)
                             self.assertIsNone(rt._run_pool)
                             self.assertEqual(rt.cache_dir, root / "cache/cases-v2")
-                            fake_run.reset_mock()
+                            run_mock.reset_mock()
+                            code, text = rt.compile_jetbrains(None, [src], src.parent, "", out)
+                            self.assertEqual((code, text), (0, "ok"))
+                            run_mock.assert_called_once()
+                            cmd = run_mock.call_args[0]
+                            self.assertEqual(
+                                cmd[:4],
+                                ("java", "-cp", compiler_jar, "org.jetbrains.kotlin.cli.jvm.K2JVMCompiler"),
+                            )
+                            self.assertNotIn(kotlin / "bin/kotlinc", cmd)
+                            # Second compile is served from cases-v2 cache without invoking subprocess.
+                            out2 = root / "out2"
+                            self.assertEqual(rt.compile_jetbrains(None, [src], src.parent, "", out2), (0, "ok"))
+                            self.assertEqual(run_mock.call_count, 1)
+                            self.assertEqual((out2 / "MainKt.class").read_bytes(), b"ok")
+                            run_mock.reset_mock()
                             self.assertEqual(rt.run_java("cp", "Main"), (0, "ok"))
-                            fake_run.assert_called_once_with("java", "-Xverify:all", "-cp", "cp", "Main")
+                            run_mock.assert_called_once_with("java", "-Xverify:all", "-cp", "cp", "Main")
 
     def test_case_worker_enforces_main_contract_and_isolates_state(self):
         if os.name != "posix":

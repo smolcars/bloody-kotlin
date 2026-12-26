@@ -23,6 +23,7 @@ priv const GC_WAITING: u64 = 0x11038
 priv const GC_TEMPS: u64 = 0x11040
 priv const GC_DEPTH: u64 = 0x11044
 priv const GC_THREAD: u64 = 0x11048
+priv const GC_WEAK_USED: u64 = 0x11050
 priv const GC_FREE: u64 = 0x11100
 // The data and metadata ranges grow down from the unchanged weak table
 // in the virtual address reservation. Pages are touched only as needed.
@@ -228,18 +229,48 @@ priv fn shade(at: u64, end: u64) needs { std.Unsafe } {
     store<u32>(GC_LIST, (i >> 3).to_u32())
 }
 
+@inline(always)
 @overflow(wrap)
-priv fn scan(from: u64, to: u64, end: u64) needs { std.Unsafe } {
+priv fn mark_ptr(at: u64, end: u64) needs { std.Unsafe } {
+    if at >= GC_BASE && at < end { shade(at, end) }
+}
+
+@overflow(wrap)
+priv fn scan_pre(from: u64, to: u64, end: u64) needs { std.Unsafe } {
+    let older = load<u64>(GC_OLDER)
+    let split = if to < older { to } else { older }
+    let i = from
+    while i < split {
+        let x = load<u64>(i)
+        if x != load<u64>(PRIOR + i) {
+            mark_ptr(addr(x.to_u32()), end)
+            mark_ptr(addr((x >> 32).to_u32()), end)
+            mark_ptr(x, end)
+            mark_ptr(x >> 28, end)
+        }
+        i += 8
+    }
+    while i < to {
+        let x = load<u64>(i)
+        mark_ptr(addr(x.to_u32()), end)
+        mark_ptr(addr((x >> 32).to_u32()), end)
+        mark_ptr(x, end)
+        mark_ptr(x >> 28, end)
+        i += 8
+    }
+}
+
+@overflow(wrap)
+priv fn scan_traced(from: u64, to: u64, end: u64) needs { std.Unsafe } {
     let i = from
     while i < to {
-        if gc_address(i) && load<u8>(GC_FIELDS + ((i - GC_BASE) >> 3)) == 48 { i += 8; continue }
+        if load<u8>(GC_FIELDS + ((i - GC_BASE) >> 3)) == 48 { i += 8; continue }
         let x = load<u64>(i)
-        if i < load<u64>(GC_OLDER) && x == load<u64>(PRIOR + i) { i += 8; continue }
         // Either handle in a word, a slice offset or a packed string.
-        shade(addr(x.to_u32()), end)
-        shade(addr((x >> 32).to_u32()), end)
-        shade(x, end)
-        shade(x >> 28, end)
+        mark_ptr(addr(x.to_u32()), end)
+        mark_ptr(addr((x >> 32).to_u32()), end)
+        mark_ptr(x, end)
+        mark_ptr(x >> 28, end)
         i += 8
     }
 }
@@ -297,7 +328,7 @@ pub fn collect() needs { Go } {
         thread = if thread == Thread.block() { load<u32>(ST_SCHED + AT_IDLE) } else { load<u32>(base_ + TB_IDLE) }
     }
     shade(addr(gc_mark()), end)
-    scan(DATA, heap_used(), end)
+    scan_pre(DATA, heap_used(), end)
     let i = GC_BASE
     while i < end {
         let flags = load<u32>(meta(i))
@@ -310,13 +341,15 @@ pub fn collect() needs { Go } {
         store<u32>(GC_LIST, load<u32>(slot))
         store<u32>(slot, 1)
         let flags = load<u32>(meta(i))
-        if flags & BYTES == 0 { scan(i, i + (flags & UNITS).to_u64() * 8, end) }
+        if flags & BYTES == 0 { scan_traced(i, i + (flags & UNITS).to_u64() * 8, end) }
     }
-    for j in 0u64..WEAK_SIZE {
-        let slot = WEAK + j * 8
-        let at = load<u64>(slot)
-        if at >= GC_BASE && at < end && load<u32>(meta(object_start(at)) + 4) == 0 {
-            store<u64>(slot, 1)
+    if atomic_load_u64(GC_WEAK_USED) != 0 {
+        for j in 0u64..WEAK_SIZE {
+            let slot = WEAK + j * 8
+            let at = load<u64>(slot)
+            if at >= GC_BASE && at < end && load<u32>(meta(object_start(at)) + 4) == 0 {
+                store<u64>(slot, 1)
+            }
         }
     }
     i = GC_BASE
@@ -360,7 +393,11 @@ pub fn weak_register(at: u64) -> u64 needs { Go } {
     let j = ((at >> 3) * 0x9e3779b97f4a7c15) >> 44
     for _ in 0u64..WEAK_SIZE {
         let slot = WEAK + j * 8
-        if atomic_cas_u64(slot, 0, at) || atomic_load_u64(slot) == at { return j + 1 }
+        if atomic_cas_u64(slot, 0, at) {
+            let _ = atomic_add_u64(GC_WEAK_USED, 1)
+            return j + 1
+        }
+        if atomic_load_u64(slot) == at { return j + 1 }
         j = (j + 1) & (WEAK_SIZE - 1)
     }
     fatal("rt: weak reference table full\n")

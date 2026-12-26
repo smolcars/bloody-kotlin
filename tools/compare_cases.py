@@ -12,6 +12,7 @@ The program is the `main` in Main.kt. Header lines before any code can say
 """
 import argparse
 import base64
+import binascii
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
@@ -24,6 +25,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 
 from apps.artifacts import ROOT, workspace
 
@@ -63,7 +65,7 @@ def _encode(text):
 
 
 def _decode(text):
-    return base64.b64decode(text.encode("ascii")).decode("utf-8", errors="replace")
+    return base64.b64decode(text.encode("ascii"), validate=True).decode("utf-8", errors="replace")
 
 
 class _WorkerPool:
@@ -83,13 +85,33 @@ class _WorkerPool:
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
-            text=True,
-            encoding="utf-8",
-            bufsize=1,
         )
         with self._lock:
             self._procs.append(proc)
         return proc
+
+    @staticmethod
+    def _readline_deadline(stream, timeout):
+        if os.name != "posix":
+            line = stream.readline()
+            return line if line.endswith(b"\n") else None
+        fd = stream.fileno()
+        deadline = time.monotonic() + timeout
+        buf = bytearray()
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            if not select.select([fd], [], [], remaining)[0]:
+                return None
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                return None
+            buf.extend(chunk)
+            if b"\n" in chunk:
+                break
+        line = bytes(buf)
+        return line if line.endswith(b"\n") else None
 
     def _discard(self, proc):
         if proc is None:
@@ -123,32 +145,27 @@ class _WorkerPool:
                 if proc is not None:
                     self._discard(proc)
                 proc = self._spawn()
-            line = "\t".join([kind, *(_encode(a) for a in args)]) + "\n"
+            line = ("\t".join([kind, *(_encode(a) for a in args)]) + "\n").encode("utf-8")
             proc.stdin.write(line)
             proc.stdin.flush()
-            if os.name == "posix" and not select.select([proc.stdout], [], [], timeout)[0]:
+            raw = self._readline_deadline(proc.stdout, timeout)
+            if raw is None:
                 self._discard(proc)
                 proc = None
                 return None
-            reply = proc.stdout.readline()
-            if not reply or "\t" not in reply:
+            reply = raw.decode("utf-8", errors="strict")
+            if "\t" not in reply:
                 self._discard(proc)
                 proc = None
                 return None
             code_str, b64 = reply.rstrip("\r\n").split("\t", 1)
-            tainted = code_str.startswith("T")
-            if tainted:
-                code_str = code_str[1:]
             code = int(code_str)
             if code < 0:
                 self._discard(proc)
                 proc = None
                 return None
-            if tainted:
-                self._discard(proc)
-                proc = None
             return code, clean_output(_decode(b64))
-        except (OSError, ValueError):
+        except (OSError, ValueError, binascii.Error):
             self._discard(proc)
             proc = None
             return None
@@ -215,9 +232,9 @@ def _cache_root(use_cache):
         path = Path(raw)
         if not path.is_absolute():
             raise ValueError(f"KC_KOTLINC_CACHE must be an absolute path, or off/0/false: {raw!r}")
-        return path / "cases-v1"
+        return path / "cases-v2"
     if os.environ.get("BLOODY_KOTLIN_WORK"):
-        return workspace() / "cache/cases-v1"
+        return workspace() / "cache/cases-v2"
     return None
 
 
@@ -307,7 +324,7 @@ class CaseRuntime:
 
     def _cache_key(self, plugin, sources, src_root, classpath):
         kotlin = Path(os.environ["KOTLIN_HOME"])
-        h = hashlib.sha256(b"compare_cases_v1\0")
+        h = hashlib.sha256(b"compare_cases_v2\0")
         build_txt = kotlin / "build.txt"
         h.update(build_txt.read_bytes() if build_txt.is_file() else str(kotlin).encode("utf-8"))
         h.update(b"\0")
@@ -349,7 +366,9 @@ class CaseRuntime:
             return None
         try:
             info = json.loads(meta.read_text())
-        except (OSError, json.JSONDecodeError):
+        except (OSError, ValueError):
+            return None
+        if not isinstance(info, dict):
             return None
         code = info.get("code")
         text = info.get("text")
@@ -402,6 +421,24 @@ class CaseRuntime:
         except OSError:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def compile_java(self, java, classpath, out):
+        jc_args = ["-proc:none", "-cp", f"{out}{os.pathsep}{classpath}", "-d", str(out), *(str(s) for s in java)]
+        if self._compile_pool is None:
+            return run("javac", *jc_args)
+        backup = Path(tempfile.mkdtemp(prefix="pre-javac-", dir=out.parent))
+        try:
+            if out.is_dir():
+                shutil.copytree(out, backup / "out")
+            jres = self._compile_pool.call("J", *jc_args)
+            if jres is not None:
+                return jres
+            shutil.rmtree(out, ignore_errors=True)
+            if (backup / "out").is_dir():
+                shutil.copytree(backup / "out", out)
+            return run("javac", *jc_args)
+        finally:
+            shutil.rmtree(backup, ignore_errors=True)
+
     def compile_jetbrains(self, plugin, sources, src_root, classpath, out):
         key = self._cache_key(plugin, sources, src_root, classpath) if self.cache_dir is not None else None
         if key is not None:
@@ -425,12 +462,7 @@ class CaseRuntime:
 
         java = [s for s in sources if s.suffix == ".java"]
         if code == 0 and java:
-            jc_args = ["-proc:none", "-cp", f"{out}{os.pathsep}{classpath}", "-d", str(out), *(str(s) for s in java)]
-            jres = self._compile_pool.call("J", *jc_args) if self._compile_pool is not None else None
-            if jres is None:
-                code, text = run("javac", *jc_args)
-            else:
-                code, text = jres
+            code, text = self.compile_java(java, classpath, out)
 
         if key is not None and code in (0, 1):
             self.cache_put(key, out, code, text)
@@ -458,12 +490,10 @@ def compile_module(who, binary, plugin, sources, classpath, out, runtime=None, s
     code, text = run(*args, "-jvm-target", "17", "-cp", classpath, "-d", out, *sources)
     java = [s for s in sources if s.suffix == ".java"]
     if code == 0 and java:
-        jc_args = ["-proc:none", "-cp", f"{out}{os.pathsep}{classpath}", "-d", str(out), *(str(s) for s in java)]
-        jres = runtime._compile_pool.call("J", *jc_args) if runtime is not None and runtime._compile_pool is not None else None
-        if jres is None:
-            code, text = run("javac", *jc_args)
+        if runtime is not None:
+            code, text = runtime.compile_java(java, classpath, out)
         else:
-            code, text = jres
+            code, text = run("javac", "-proc:none", "-cp", f"{out}{os.pathsep}{classpath}", "-d", out, *java)
     return code, text
 
 

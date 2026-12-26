@@ -33,12 +33,12 @@ import javax.tools.ToolProvider;
  *     Reads tab-separated commands:
  *       K<TAB><base64-arg>...   compile Kotlin via K2JVMCompiler.exec
  *       J<TAB><base64-arg>...   compile Java via ToolProvider.getSystemJavaCompiler()
- *     Replies: <exitCode><TAB><base64-output>  (exitCode < 0 signals infrastructure fallback)
+ *     Replies: <exitCode><TAB><base64-output>  (exitCode < 0 signals subprocess fallback)
  *
  *   run
  *     Reads tab-separated commands:
  *       R<TAB><base64-classpath><TAB><base64-main-class>
- *     Replies: <exitCode><TAB><base64-output>
+ *     Replies: <exitCode><TAB><base64-output>  (exitCode < 0 signals subprocess fallback)
  */
 public class CaseWorker {
     private static final Base64.Decoder DEC = Base64.getDecoder();
@@ -156,7 +156,12 @@ public class CaseWorker {
 
             ByteArrayOutputStream buf = new ByteArrayOutputStream();
             PrintStream capture = new PrintStream(buf, true, StandardCharsets.UTF_8);
-            ClassLoader prevCl = Thread.currentThread().getContextClassLoader();
+            Thread current = Thread.currentThread();
+            ClassLoader prevCl = current.getContextClassLoader();
+            String savedName = current.getName();
+            int savedPriority = current.getPriority();
+            Thread.UncaughtExceptionHandler savedHandler = current.getUncaughtExceptionHandler();
+            Thread.UncaughtExceptionHandler savedDefaultHandler = Thread.getDefaultUncaughtExceptionHandler();
             Properties savedProps = (Properties) System.getProperties().clone();
             Locale savedLocale = Locale.getDefault();
             Locale savedDisplay = Locale.getDefault(Locale.Category.DISPLAY);
@@ -171,8 +176,8 @@ public class CaseWorker {
                 System.setOut(capture);
                 System.setErr(capture);
                 caseLoader = new URLClassLoader(toUrls(fullCp), platform);
-                Thread.currentThread().setContextClassLoader(caseLoader);
-                Class<?> cls = Class.forName(mainClass, true, caseLoader);
+                current.setContextClassLoader(caseLoader);
+                Class<?> cls = Class.forName(mainClass, false, caseLoader);
                 Method main = cls.getMethod("main", String[].class);
                 int mods = main.getModifiers();
                 if (!Modifier.isPublic(mods) || !Modifier.isStatic(mods) || main.getReturnType() != void.class) {
@@ -190,7 +195,12 @@ public class CaseWorker {
                 System.setIn(InputStream.nullInputStream());
                 System.setOut(SINK);
                 System.setErr(SINK);
-                Thread.currentThread().setContextClassLoader(prevCl);
+                current.setContextClassLoader(prevCl);
+                current.setName(savedName);
+                current.setPriority(savedPriority);
+                current.setUncaughtExceptionHandler(savedHandler);
+                Thread.setDefaultUncaughtExceptionHandler(savedDefaultHandler);
+                Thread.interrupted();
                 System.setProperties(savedProps);
                 Locale.setDefault(savedLocale);
                 Locale.setDefault(Locale.Category.DISPLAY, savedDisplay);
@@ -209,10 +219,12 @@ public class CaseWorker {
                     }
                 }
             }
-            proto.println((tainted ? "T" : "") + code + "\t" + ENC.encodeToString(buf.toByteArray()));
             if (tainted) {
+                // Signal subprocess fallback so background/non-daemon threads follow exact java launcher semantics.
+                proto.println("-1\t" + encode("tainted"));
                 break;
             }
+            proto.println(code + "\t" + ENC.encodeToString(buf.toByteArray()));
         }
     }
 

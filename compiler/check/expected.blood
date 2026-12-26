@@ -262,6 +262,10 @@ pub fn CheckerPtr.hinted(c: check.CheckerPtr, e: rt.Iface) -> bool needs { rt.Go
 // call can't infer by itself, and for integer literals of a type variable that is
 // its type: 1 is a Long in aLong ?: id(1), but an Int in longs ?: id(listOf(1)).
 pub fn CheckerPtr.takesHint(c: check.CheckerPtr, x: syntax.CallPtr, s: check.SystemPtr, ret: types.Type) -> bool needs { rt.Go } {
+    if c.isOperand(x) {
+        let tv = s.unfixedVar(s.apply(ret).NonNull())
+        return tv.is_nil() || s.lambdas().len() == 0 && (s.typedBelow(tv) || s.excludesInt(tv))
+    }
     if !c.hinted(x.as_node()) || s.clAtoms().len() > 0 || s.undecided(ret) {
         return true
     }
@@ -273,21 +277,74 @@ pub fn CheckerPtr.takesHint(c: check.CheckerPtr, x: syntax.CallPtr, s: check.Sys
     return !s.unfixedVar(s.apply(ret).NonNull()).is_nil() && !s.wraps(ret) && (s.typed(ret) || c.openLits(x.as_node(), s, ret))
 }
 
+// isOperand reports whether call x is the operand of a number. As an operator takes each
+// type of number, integer literals are an Int in aLong + id(1), but the Long that
+// another value is in aLong + pick(aLong, 1), or that alone fits a bound of the call.
+fn CheckerPtr.isOperand(c: check.CheckerPtr, x: syntax.CallPtr) -> bool needs { rt.Go } {
+    return !c.openWant().is_nil() && c.openWant().get().number && rt.iface_eq(check.uncheck(c.openWant().get().arg), x.as_node())
+}
+
+// excludesInt reports whether a bound of a variable that integer literals below tv are
+// for takes no Int: the Comparable<Long> of a T.
+fn SystemPtr.excludesInt(s: check.SystemPtr, tv: check.TvarPtr) -> bool needs { rt.Go } {
+    return s.linked(tv, false).any_match({ w => w.lits().len() > 0 && s.linked(w, true).any_match({ v =>
+        v.upper().clipped().push_all(v.v().Bounds()).any_match({ item =>
+            let b = s.apply(item).NonNull()
+            !b.HasVars() && !s.c().subtype(types.IntType.get_(), b)
+        })
+    }) })
+}
+
 // decidesLits reports whether a parameter of type p, a type variable, can decide the
 // type of the integer literals in its argument: one that Kotlin infers as early as
 // theirs, or together with them: that of a T : Comparable<T>, which another argument
-// can make a Long.
+// can make a Long. The latter not for a T?.
 priv fn decidesLits(p: types.Type) -> bool needs { rt.Go } {
-    return p.K == types.TypeVar && (check.reifiedParam(p.Param()) || p.Param().Bounds().any_match({ b => b.K == types.Class && b.HasVars() }))
+    return p.K == types.TypeVar && (check.reifiedParam(p.Param()) || !p.N && p.Param().Bounds().any_match({ b => b.K == types.Class && b.HasVars() }))
+}
+
+// decidesLits reports it for t, or a variable of s that is above it.
+fn SystemPtr.decidesLits(s: check.SystemPtr, t: types.Type) -> bool needs { rt.Go } {
+    let tv = s.unfixedVar(t.NonNull())
+    return !tv.is_nil() && s.linked(tv, true).any_match({ w => check.decidesLits(if t.N { types.VarType(w.v()).Nullable() } else { types.VarType(w.v()) }) })
+}
+
+// typedBefore reports whether a value of e before x, which is checked, has a type of its
+// own, not that of a literal or of a call that is still open, and whether x is one of
+// those of e.
+fn typedBefore(e: rt.Iface, x: rt.Iface) -> (bool, bool) needs { rt.Go } {
+    let e = check.uncheck(e)
+    if rt.iface_eq(e, x) {
+        return (false, true)
+    }
+    let (a, b, elvis) = check.elvisOperands(e)
+    if elvis {
+        let (typed, found) = check.typedBefore(a, x)
+        if typed || found {
+            return (typed, found)
+        }
+        return check.typedBefore(b, x)
+    }
+    let bodies = if syntax.node(e) is .When(w) { check.whenBodies(w) } else { check.valueBodies(e) }
+    for i in 0i64..bodies.len() {
+        let (typed, found) = check.typedBefore(check.lastExpr(bodies.at(i)), x)
+        if typed || found {
+            return (typed, found)
+        }
+    }
+    let t = gen.m_Type(e)
+    return (bodies.len() == 0 && !check.litValue(e) && !check.noValue(e) && t.K != types.Invalid && !t.HasVars(), false)
 }
 
 // OpenWant is an argument and the type that it has to be for the call to be what
 // is expected of it, sure unless that is only of one of several candidates. lits is
 // set if that one takes integer literals before the others, as none takes an Int,
-// and others are the other types than Int that candidates take them as. used holds
+// and others are all types but Int that candidates take them as. used holds
 // whether something took t that isn't sure, and alone is set if the call can be
 // checked again then (see misledBy). tried is set if the argument was checked with t
-// before, with errors.
+// before, with errors. open is set if the call decides the type of integer literals,
+// t or not (see decidesLits), and first if only before another value tells it. number is
+// set for the operand of a number, whose type is a hint for a call (see takesHint).
 @derive(Copy)
 pub struct OpenWant {
     arg: rt.Iface = rt.Iface {},
@@ -298,6 +355,9 @@ pub struct OpenWant {
     used: rt.Ptr<bool> = rt.Ptr<bool> {},
     alone: bool = false,
     tried: bool = false,
+    open: bool = false,
+    first: bool = false,
+    number: bool = false,
     // The next argument's of the same call.
     next: rt.Ptr<check.OpenWant> = rt.Ptr<check.OpenWant> {},
 }
@@ -305,26 +365,75 @@ pub struct OpenWant {
 // callWant returns what the result of call x has to be: want, but not a hint (see
 // hinted), or what the call that x is an argument of expects.
 fn CheckerPtr.callWant(c: check.CheckerPtr, x: syntax.CallPtr, want: types.Type) -> check.OpenWant needs { rt.Go } {
-    if want.K != types.Invalid && !c.hinted(x.as_node()) {
+    if want.K != types.Invalid && !c.hinted(x.as_node()) && !c.isOperand(x) {
         return check.OpenWant { t: want, sure: true }
     }
     let outer = c.wantOf(x.as_node())
+    // Not if something else can be its value too, as the "s" of f(if (c) "s" else x).
+    outer.lits = outer.lits && (outer.alone || check.litTails(outer.arg, outer.t, rt.slice_of<rt.Iface>([x.as_node()])))
     // A Long on the left, for the hint, is one that no candidate for an Int takes.
-    outer.lits = outer.lits || check.isLong(want) && types.Type.same(want, outer.t.NonNull())
+    outer.lits = outer.lits || !outer.number && check.isLong(want) && types.Type.same(want, outer.t.NonNull())
     return outer
 }
 
 // wantOf returns what the call that x is an argument of expects of it, or of what x
-// is the value of a branch of.
+// is the value of a branch of, or of an elvis's left side.
 fn CheckerPtr.wantOf(c: check.CheckerPtr, x: rt.Iface) -> check.OpenWant needs { rt.Go } {
     let w = c.openWant()
     while !w.is_nil() {
         if check.endsWith(w.get().arg, x) {
             return w.get()
         }
+        if check.reaches(w.get().arg, x) {
+            let left = w.get()
+            left.t = if left.t.K == types.Invalid { left.t } else { left.t.Nullable() }
+            return left
+        }
         w = w.get().next
     }
     return check.OpenWant { t: check.noWant.get_() }
+}
+
+// reaches reports whether the value of x is e, or can be, as endsWith does, or that of
+// e but for null: of aLong(e) ?: 1 and e!! too.
+fn reaches(x: rt.Iface, e: rt.Iface) -> bool needs { rt.Go } {
+    if rt.iface_eq(x, e) {
+        return true
+    }
+    if syntax.node(x) is .NotNull(n) {
+        return check.reaches(n.X(), e)
+    }
+    let (l, r, elvis) = check.elvisOperands(x)
+    if elvis {
+        return check.reaches(l, e) || check.reaches(r, e)
+    }
+    let bodies = if syntax.node(x) is .When(w) { check.whenBodies(w) } else { check.valueBodies(x) }
+    let found = false
+    for i in 0i64..bodies.len() {
+        found = found || check.reaches(check.lastExpr(bodies.at(i)), e)
+    }
+    return found
+}
+
+// leftWant returns the Long that the call around an elvis takes for e on its left, a
+// call whose lambda ends in an integer literal or a call: 1 is one in aLong?.let { 1 }
+// ?: 0 for an f(x: Long). One that ends in branches has it by lambdaWants.
+fn CheckerPtr.leftWant(c: check.CheckerPtr, e: rt.Iface) -> types.Type needs { rt.Go } {
+    let (x, ok) = syntax.CallPtr.narrow(e)
+    if !ok || c.openWant().is_nil() || x.Args().len() == 0 {
+        return check.noWant.get_()
+    }
+    let (l, lambda) = syntax.LambdaPtr.narrow(x.Args().at(x.Args().len() - 1))
+    let want = c.wantOf(e)
+    if !lambda || !check.isLong(want.t.NonNull()) || !(want.sure || want.alone && want.lits) {
+        return check.noWant.get_()
+    }
+    let tail = check.lastExpr(l.Body())
+    if check.passesBranches(tail) || !(check.endsInLit(tail) || check.isCallArg(tail)) {
+        return check.noWant.get_()
+    }
+    want.use()
+    return want.t
 }
 
 // openLitsOf prepares the check of argument i of args, those of a call that has to be a
@@ -332,23 +441,26 @@ fn CheckerPtr.wantOf(c: check.CheckerPtr, x: rt.Iface) -> check.OpenWant needs {
 // parameter's type, or the one that want gives it, as the Long of val x: Long =
 // id(if (c) log(1) else aLong) for a reified log. It keeps them open then, for the
 // call to decide (see openArg), and returns that type if the argument can be checked
-// with it. used is where the call notes that, if it has several candidates, unless it
-// isn't hinted (see misledAt).
-fn CheckerPtr.openLitsOf(c: check.CheckerPtr, cs: rt.Slice<check.CandidatePtr>, i: i64, args: rt.Slice<rt.Iface>, ts: rt.Slice<types.Type>, want: check.OpenWant, used: rt.Ptr<bool>) -> types.Type needs { rt.Go } {
+// with it.
+fn CheckerPtr.openLitsOf(c: check.CheckerPtr, cs: rt.Slice<check.CandidatePtr>, i: i64, args: rt.Slice<rt.Iface>, ts: rt.Slice<types.Type>, want: check.OpenWant) -> types.Type needs { rt.Go } {
     let a = args.at(i)
     c.set_openArg(cs.any_match({ cd => check.decidesLits(cd.params().at(i)) }))
     let tried = want.tried || (!c.openWant().is_nil() && c.openWant().get().tried)
     c.set_openWant(if tried { rt.Ptr.new<check.OpenWant>(check.OpenWant { arg: a, t: check.noWant.get_(), tried: true }) } else { rt.Ptr<check.OpenWant> {} })
-    if !check.passesBranches(a) || cs.len() > 1 && used.is_nil() {
+    if !check.passesBranches(a) || cs.len() > 1 && c.misled().get(a) == check.MISLED {
         return check.noWant.get_()
     }
-    let found = check.noWant.get_()
+    let (found, others) = (check.noWant.get_(), rt.Slice<types.Type> {})
     let int = false
     for k in 0i64..cs.len() {
         let t = cs.at(k).litWant(i, ts, want.t)
-        int = int || t.K == types.Int || t.K == types.Short || t.K == types.Byte
-        if cs.len() > 1 && check.hasLong(t) && !c.mayBeBest(cs, k, i, args, ts) {
+        let small = t.K == types.Int || t.K == types.Short || t.K == types.Byte
+        if cs.len() > 1 && (small || check.hasLong(t)) && !c.mayBeBest(cs, k, i, args, ts) {
             continue
+        }
+        int = int || small
+        if check.isLong(t) {
+            others = others.push(t)
         }
         if t.K != types.Invalid && (found.K == types.Invalid || (check.hasLong(t) && !check.hasLong(found)) || (t.K == types.Long && check.isLong(found) && found.K != types.Long)) {
             found = t
@@ -357,12 +469,21 @@ fn CheckerPtr.openLitsOf(c: check.CheckerPtr, cs: rt.Slice<check.CandidatePtr>, 
     if found.K == types.Invalid {
         return found
     }
+    let lits = want.lits
+    if want.number && cs.len() == 1 && check.hasLong(found) {
+        // Another argument for the same type variable makes it a Long: aLong + pick(aLong, a).
+        let p = cs.at(0).params().at(i)
+        for j in 0i64..args.len() {
+            lits = lits || j != i && types.Type.same(cs.at(0).params().at(j), p) && c.longTail(args.at(j))
+        }
+    }
     let sure = (want.sure || want.t.K == types.Invalid) && cs.len() == 1
-    let w = check.OpenWant { arg: a, t: found, sure: sure, lits: want.lits && want.alone, used: want.used, alone: want.alone, tried: tried }
+    let w = check.OpenWant { arg: a, t: found, sure: sure, lits: lits, used: want.used, alone: lits || want.alone, tried: tried }
     if cs.len() > 1 {
         w.lits = !int && found.K == types.Long
-        w.used = used
-        w.alone = !args.any_match({ y => !check.checksAlone(y) })
+        w.others = others
+        w.used = rt.Ptr.new<bool>(false)
+        w.alone = c.checksAgain(args)
     }
     c.set_openWant(rt.Ptr.new<check.OpenWant>(w))
     if !check.isLong(found) || check.isCallArg(a) {
@@ -376,12 +497,14 @@ fn CheckerPtr.openLitsOf(c: check.CheckerPtr, cs: rt.Slice<check.CandidatePtr>, 
 // converts a lambda to a Java interface where another takes it as it is.
 fn CheckerPtr.mayBeBest(c: check.CheckerPtr, cs: rt.Slice<check.CandidatePtr>, k: i64, i: i64, args: rt.Slice<rt.Iface>, ts: rt.Slice<types.Type>) -> bool needs { rt.Go } {
     // Another one can be told only by checking the call again.
-    let may = !args.any_match({ a => !check.checksAlone(a) })
+    let may = c.checksAgain(args)
     if !c.othersFit(cs.len(), k, args, i, ts, may, { n, j => cs.at(n).params().at(j) }) {
         return false
     }
     for n in 0i64..cs.len() {
-        if c.toJavaSAM(cs.at(k), args) && !c.toJavaSAM(cs.at(n), args) && c.othersFit(cs.len(), n, args, i, ts, may, { n, j => cs.at(n).params().at(j) }) {
+        let p = cs.at(n).params().at(i)
+        let takes = p.HasVars() || c.subtype(types.IntType.get_(), p) || c.subtype(types.LongType.get_(), p)
+        if takes && c.toJavaSAM(cs.at(k), args) && !c.toJavaSAM(cs.at(n), args) && c.othersFit(cs.len(), n, args, i, ts, may, { n, j => cs.at(n).params().at(j) }) {
             return false
         }
     }
@@ -395,28 +518,54 @@ fn CheckerPtr.mayBeBest(c: check.CheckerPtr, cs: rt.Slice<check.CandidatePtr>, k
 fn CheckerPtr.lambdaWants(c: check.CheckerPtr, s: check.SystemPtr, ret: types.Type, want: check.OpenWant) needs { rt.Go } {
     let wants = rt.Ptr<check.OpenWant> {}
     c.set_openArg(false)
-    c.set_openWant(wants)
-    if !check.hasLong(want.t) {
-        return
-    }
-    let trial = check.SystemPtr.clone_(s)
-    trial.sub(ret, want.t)
-    if !trial.ok() {
-        return
+    let trial = s
+    if check.hasLong(want.t) {
+        trial = check.SystemPtr.clone_(s)
+        trial.sub(ret, want.t)
+        if !trial.ok() {
+            trial = s
+        }
     }
     let lambdas = s.lambdas()
     for i in 0i64..lambdas.len() {
         let tail = check.lastExpr(lambdas.at(i).l.Body())
-        let (_, r, ok) = check.funcParts(trial.apply(lambdas.at(i).p))
-        if !ok || !check.passesBranches(tail) || s.typed(r) {
+        let (_, r, ok) = check.funcParts(s.apply(lambdas.at(i).p))
+        if !ok || !check.passesBranches(tail) {
             continue
         }
-        let t = if r.K == types.TypeVar { trial.upperHint(r) } else { r }
-        if check.hasLong(t) {
-            wants = rt.Ptr.new<check.OpenWant>(check.OpenWant { arg: tail, t: t, lits: want.lits, used: want.used, tried: want.tried, next: wants })
+        let w = check.OpenWant { arg: tail, t: check.noWant.get_(), lits: want.lits, used: want.used, tried: want.tried, open: s.decidesLits(r), next: wants }
+        // K2 infers the T of a T?, for a T : Comparable<T>, from its first value:
+        // xs.sortedBy { if (c) log(0) else it } is right for a reified log, and with
+        // the branches swapped it isn't.
+        w.first = !w.open && r.N && !s.typed(r) && s.decidesLits(r.NonNull())
+        w.open = w.open || w.first
+        if trial != s && !s.typed(r) {
+            let (_, t, _) = check.funcParts(trial.apply(lambdas.at(i).p))
+            w.t = if t.K == types.TypeVar { trial.upperHint(t) } else { t }
+        }
+        if check.isLong(w.t) && types.Type.same(r, ret) {
+            w.others = want.others
+        }
+        if check.hasLong(w.t) || w.open {
+            wants = rt.Ptr.new<check.OpenWant>(w)
         }
     }
     c.set_openWant(wants)
+}
+
+// resultWant has what lambda l ends with take the Long that one of cs returns, the
+// candidates of a call that its result is to choose from, as its argument i: that of
+// xs.sumOf { sizes[it] ?: log(1) }.
+fn CheckerPtr.resultWant(c: check.CheckerPtr, l: syntax.LambdaPtr, cs: rt.Slice<check.CandidatePtr>, i: i64) needs { rt.Go } {
+    let w = check.OpenWant { arg: check.lastExpr(l.Body()), t: check.noWant.get_() }
+    for k in 0i64..cs.len() {
+        let (_, r, ok) = check.funcParts(cs.at(k).params().at(i))
+        if ok && check.isLong(r) && w.t.K != types.Long {
+            w.t = r
+        }
+        w.open = w.open || ok && check.decidesLits(r)
+    }
+    c.set_openWant(if check.passesBranches(w.arg) { rt.Ptr.new<check.OpenWant>(w) } else { rt.Ptr<check.OpenWant> {} })
 }
 
 // asOpenWant returns the system s of call x, of type t, the value of a branch, with
@@ -449,10 +598,9 @@ fn CheckerPtr.asOpenWant(c: check.CheckerPtr, x: rt.Iface, s: check.SystemPtr, t
 // where one takes a List<Long> or such instead.
 fn CheckerPtr.plainWant(c: check.CheckerPtr, cs: rt.Slice<check.Callee>, args: rt.Slice<rt.Iface>) -> rt.Ptr<check.OpenWant> needs { rt.Go } {
     let wants = rt.Ptr<check.OpenWant> {}
-    let used = rt.Ptr.new<bool>(false)
-    let alone = !args.any_match({ a => !check.checksAlone(a) })
+    let alone = c.checksAgain(args)
     for i in 0i64..args.len() {
-        if !check.passesBranches(args.at(i)) {
+        if !check.passesBranches(args.at(i)) || c.misled().get(args.at(i)) == check.MISLED {
             continue
         }
         let (found, others) = (check.noWant.get_(), rt.Slice<types.Type> {})
@@ -460,12 +608,14 @@ fn CheckerPtr.plainWant(c: check.CheckerPtr, cs: rt.Slice<check.Callee>, args: r
         for k in 0i64..cs.len() {
             let t = check.CalleePtr { h: rt.handle(cs.addr(k)) }.argType(i, args)
             // JetBrains finds a call with literals for a Short and a Long ambiguous.
-            int = int || t.K == types.Int || t.K == types.Short || t.K == types.Byte
+            let small = t.K == types.Int || t.K == types.Short || t.K == types.Byte
+            int = int || small && c.othersFit(cs.len(), k, args, i, rt.Slice<types.Type> {}, true, { n, j => check.CalleePtr { h: rt.handle(cs.addr(n)) }.argType(j, args) })
             some = some || check.hasLong(t)
             if t.K == types.Long {
                 found = if found.K == types.Invalid || found.N && !t.N { t } else { found }
                 fits = fits || c.othersFit(cs.len(), k, args, i, rt.Slice<types.Type> {}, false, { n, j => check.CalleePtr { h: rt.handle(cs.addr(n)) }.argType(j, args) })
-            } else if check.isLong(t) {
+            }
+            if check.isLong(t) {
                 others = others.push(t)
             }
         }
@@ -473,7 +623,7 @@ fn CheckerPtr.plainWant(c: check.CheckerPtr, cs: rt.Slice<check.Callee>, args: r
             found = others.at(0)
         }
         if some {
-            wants = rt.Ptr.new<check.OpenWant>(check.OpenWant { arg: args.at(i), t: found, lits: (alone || fits) && !int, others: others, used: used, alone: alone, next: wants })
+            wants = rt.Ptr.new<check.OpenWant>(check.OpenWant { arg: args.at(i), t: found, lits: (alone || fits) && !int, others: others, used: rt.Ptr.new<bool>(false), alone: alone, next: wants })
         }
     }
     return wants
@@ -496,6 +646,11 @@ fn CheckerPtr.othersFit(c: check.CheckerPtr, n: i64, k: i64, args: rt.Slice<rt.I
         }
         let checked = j < i && j < ts.len() && ts.at(j).K != types.Invalid
         let (t, ok) = if checked { (ts.at(j), !ts.at(j).HasVars()) } else { c.peekType(args.at(j)) }
+        if !ok && !checked && !may && check.simpleExpr(args.at(j)) {
+            let (trial, typed) = c.trialType(args.at(j))
+            t = trial
+            ok = typed
+        }
         let int = check.literalArith(args.at(j)) && c.subtype(types.IntType.get_(), p)
         // What every other candidate takes, this one does.
         let all = true
@@ -506,7 +661,7 @@ fn CheckerPtr.othersFit(c: check.CheckerPtr, n: i64, k: i64, args: rt.Slice<rt.I
             all = all && c.subtype(q, p)
             long = long && q.K != types.Int && (q.K == p.K || !check.isLong(q))
         }
-        if !(all || int || long || (if ok { c.subtype(t, p) } else { may })) {
+        if !(all || int || long || (if ok { c.subtype(t, p) } else { may && !check.literalArith(args.at(j)) })) {
             return false
         }
     }
@@ -525,7 +680,11 @@ fn CheckerPtr.litsWant(c: check.CheckerPtr, pending: rt.Slice<check.PendingBranc
     if !want.lits || want.t.K != types.Long {
         return none
     }
-    if !want.alone && !check.litTails(want.arg, want.t, pending) || !check.litsAllFit(pending, want.t) {
+    let tails = rt.Slice<rt.Iface> {}
+    for i in 0i64..pending.len() {
+        tails = tails.push(check.lastExpr(pending.at(i).body))
+    }
+    if !want.alone && !check.litTails(want.arg, want.t, tails) || !check.litsAllFit(pending, want.t) {
         return none
     }
     for i in 0i64..pending.len() {
@@ -553,78 +712,172 @@ fn OpenWant.use(w: check.OpenWant) needs { rt.Go } {
     }
 }
 
-// misledBy reports whether call x, of candidate best or of none, has to be checked
-// again: an argument of it was checked with hint, the Long that another candidate
-// takes, but best doesn't. It isn't hinted then.
-fn CheckerPtr.misledBy(c: check.CheckerPtr, x: syntax.CallPtr, hint: rt.Ptr<check.OpenWant>, best: check.CalleePtr) -> bool needs { rt.Go } {
-    if hint.is_nil() || !hint.get().used.get() || !hint.get().alone {
+// What misled notes of an argument: that its hint doesn't hold, that its call is a copy
+// that is tried with it, or that the call was tried so (see triesHints).
+const MISLED: u8 = 1
+const TRYING: u8 = 2
+const TRIED: u8 = 3
+
+fn CheckerPtr.noteArg(c: check.CheckerPtr, a: rt.Iface, how: u8) needs { rt.Go } {
+    if c.misled().is_nil() {
+        c.set_misled(rt.Map.make<rt.Iface, u8>(0))
+    }
+    c.misled().set(a, how)
+}
+
+// checksEach reports whether each of args can be checked again (see checksAlone).
+fn checksEach(args: rt.Slice<rt.Iface>) -> bool needs { rt.Go } {
+    return !args.any_match({ a => !check.checksAlone(a) })
+}
+
+// checksAgain reports whether the call of args, of several candidates, can be checked
+// again if none is for the hints that its arguments were checked with: they check
+// alone, or a copy of the call is or was tried.
+fn CheckerPtr.checksAgain(c: check.CheckerPtr, args: rt.Slice<rt.Iface>) -> bool needs { rt.Go } {
+    return args.any_match({ a => c.misled().get(a) != 0 }) || check.checksEach(args)
+}
+
+// triesHints reports whether an argument of call x is misled, one with a lambda or a
+// jump, which can't be checked again as those of misledBy: run checks a copy of x with
+// the hints, which some are if any, and that call's own are not tried.
+// shortcut: not in a builder's lambda or in such a copy, whose hints hold only where
+// they are sure to, until valid code needs them.
+fn CheckerPtr.triesHints(c: check.CheckerPtr, x: syntax.CallPtr, some: bool, run: (syntax.CallPtr) -> types.Type) -> bool needs { rt.Go } {
+    if !some || c.trying() || c.pclaRuns().len() > 0 || check.checksEach(x.Args()) {
         return false
     }
-    let (w, ok) = (hint, !best.is_nil())
-    while ok && !w.is_nil() {
-        let i = x.Args().index_of(w.get().arg, { a, b => rt.iface_eq(a, b) })
-        ok = i >= 0 && check.hasLong(best.argType(i, x.Args()))
+    let (y, ok) = syntax.CallPtr.narrow(check.copy_checked_expression(x.as_node()))
+    if !ok {
+        return false
+    }
+    let args = y.Args().duplicate()
+    for i in 0i64..args.len() {
+        c.noteArg(args.at(i), if c.misled().get(x.Args().at(i)) == check.MISLED { check.MISLED } else { check.TRYING })
+    }
+    let (savedArg, savedOpen, savedWant) = (c.elaArg(), c.openArg(), c.openWant())
+    let want = c.wantOf(x.as_node())
+    want.arg = y.as_node()
+    want.used = rt.Ptr.new<bool>(false)
+    want.next = rt.Ptr<check.OpenWant> {}
+    let undo = c.startTrial()
+    c.set_trying(true)
+    c.set_openWant(rt.Ptr.new<check.OpenWant>(want))
+    let _ = run(y)
+    c.set_trying(false)
+    gen.call(undo)
+    c.set_elaArg(savedArg)
+    c.set_openArg(savedOpen)
+    c.set_openWant(savedWant)
+    let found = false
+    for i in 0i64..args.len() {
+        let how = if c.misled().get(args.at(i)) == check.MISLED { check.MISLED } else { check.TRIED }
+        found = found || how == check.MISLED && c.misled().get(x.Args().at(i)) != check.MISLED
+        c.noteArg(x.Args().at(i), how)
+        c.misled().delete(args.at(i))
+    }
+    return found
+}
+
+// misledBy reports whether the call of args has to be checked again: one of them was
+// checked with its hint of hints, the Long that another candidate takes, but the one
+// that was chosen, with the parameter types that param tells, doesn't, or none was. It
+// isn't hinted then.
+fn CheckerPtr.misledBy(c: check.CheckerPtr, args: rt.Slice<rt.Iface>, hints: rt.Ptr<check.OpenWant>, chosen: bool, param: (i64) -> types.Type) -> bool needs { rt.Go } {
+    let (w, found) = (hints, false)
+    while !w.is_nil() {
+        let i = args.index_of(w.get().arg, { a, b => rt.iface_eq(a, b) })
+        if w.get().used.get() && w.get().alone && c.misled().get(w.get().arg) != check.TRIED && (!chosen || i < 0 || !check.hasLong(param(i))) {
+            c.noteArg(w.get().arg, check.MISLED)
+            found = true
+        }
         w = w.get().next
     }
-    if !ok {
-        c.setMisled(x)
-    }
-    return !ok
+    return found
 }
 
-// misledAt reports it for call x of generic candidates, that was hinted a Long if used
-// is set, and has to be a want. ts are its arguments' types.
-fn CheckerPtr.misledAt(c: check.CheckerPtr, x: syntax.CallPtr, used: rt.Ptr<bool>, best: check.CandidatePtr, ts: rt.Slice<types.Type>, want: check.OpenWant) -> bool needs { rt.Go } {
-    if used.is_nil() || !used.get() || x.Args().any_match({ a => !check.checksAlone(a) }) {
-        return false
+// hintsAny reports whether one of args, those of a call of several candidates cs that has
+// to be a want, may get a hint.
+fn CheckerPtr.hintsAny(c: check.CheckerPtr, cs: rt.Slice<check.CandidatePtr>, args: rt.Slice<rt.Iface>, want: check.OpenWant) -> bool needs { rt.Go } {
+    for i in 0i64..args.len() {
+        if check.passesBranches(args.at(i)) && c.misled().get(args.at(i)) != check.MISLED && !syntax.LambdaPtr.narrow(args.at(i)).1 {
+            for k in 0i64..cs.len() {
+                if check.hasLong(cs.at(k).litWant(i, rt.Slice.make<types.Type>(args.len(), args.len()), want.t)) {
+                    return true
+                }
+            }
+        }
     }
-    let ok = !best.is_nil()
-    for i in 0i64..x.Args().len() {
-        ok = ok && (!check.passesBranches(x.Args().at(i)) || check.hasLong(best.litWant(i, ts, want.t)))
-    }
-    if ok {
-        want.use()
-    } else {
-        c.setMisled(x)
-    }
-    return !ok
+    return false
 }
 
-// setMisled notes that call x isn't hinted again.
-fn CheckerPtr.setMisled(c: check.CheckerPtr, x: syntax.CallPtr) needs { rt.Go } {
-    if c.misled().is_nil() {
-        c.set_misled(rt.Map.make<syntax.CallPtr, bool>(0))
-    }
-    c.misled().set(x, true)
-}
-
-// litTails reports whether all that e can be is an integer literal that fits t, or the
-// value of one of the branches pending: a 0 beside an if of f(if (c) 0 else if (d) id(1)
+// litTails reports whether all that e can be is an integer literal that fits t, a t, or the
+// value of one of known, the branches pending: a 0 beside an if of f(if (c) 0 else if (d) id(1)
 // else 2) is, but not a "s", whose type an f(x: Any) takes.
-fn litTails(e: rt.Iface, t: types.Type, pending: rt.Slice<check.PendingBranch>) -> bool needs { rt.Go } {
-    if pending.any_match({ p => rt.iface_eq(check.lastExpr(p.body), e) }) {
+fn litTails(e: rt.Iface, t: types.Type, known: rt.Slice<rt.Iface>) -> bool needs { rt.Go } {
+    if known.any_match({ k => rt.iface_eq(k, e) }) {
         return true
     }
     let (x, y, elvis) = check.elvisOperands(e)
     if elvis {
-        return (check.noValue(x) || check.litTails(x, t, pending)) && check.litTails(y, t, pending)
+        return (check.noValue(x) || check.litTails(x, t, known)) && check.litTails(y, t, known)
     }
     let bodies = check.valueBodies(e)
     for i in 0i64..bodies.len() {
-        if !check.noValueType(bodies.at(i)) && !check.litTails(check.lastExpr(bodies.at(i)), t, pending) {
+        if !check.noValueType(bodies.at(i)) && !check.litTails(check.lastExpr(bodies.at(i)), t, known) {
             return false
         }
     }
-    return bodies.len() > 0 || check.fitsLitArg(e, t)
+    return bodies.len() > 0 || check.fitsLitArg(e, t) || types.Type.same(gen.m_Type(e).Flex(), t.NonNull())
 }
 
 // longWant returns the Long that an operator of a number takes for operand y, with a
-// call in a branch.
-fn longWant(y: rt.Iface) -> rt.Ptr<check.OpenWant> needs { rt.Go } {
+// call in a branch: its integer literals too if another branch is a Long.
+fn CheckerPtr.longWant(c: check.CheckerPtr, y: rt.Iface) -> rt.Ptr<check.OpenWant> needs { rt.Go } {
     if !check.passesBranches(y) {
-        return rt.Ptr<check.OpenWant> {}
+        return rt.Ptr.new<check.OpenWant>(check.OpenWant { arg: y, t: check.noWant.get_(), number: true })
     }
-    return rt.Ptr.new<check.OpenWant>(check.OpenWant { arg: y, t: types.LongType.get_() })
+    let long = c.longTail(y)
+    return rt.Ptr.new<check.OpenWant>(check.OpenWant { arg: y, t: types.LongType.get_(), lits: long, alone: long, number: true })
+}
+
+// simpleNumber reports whether e may be checked twice as simpleExpr does, or is
+// arithmetic of such: aLong!!, aLong + 1, but for calls with branches.
+fn simpleNumber(e: rt.Iface) -> bool needs { rt.Go } {
+    let e = check.uncheck(e)
+    match syntax.node(e) {
+        .IntLit(_) => { return true }
+        .NotNull(n) => { return check.simpleNumber(n.X()) }
+        .Unary(u) => { return check.simpleNumber(u.X()) }
+        .Binary(b) => {
+            let op = b.Op()
+            let arith = op == syntax.PLUS || op == syntax.MINUS || op == syntax.STAR || op == syntax.SLASH || op == syntax.PERCENT
+            return arith && check.simpleNumber(b.X()) && check.simpleNumber(b.Y())
+        }
+        _ => { return check.simpleExpr(e) && !check.passesBranches(e) }
+    }
+}
+
+// longTail reports whether a branch of e is a Long, one that its name or a simple
+// expression tells.
+fn CheckerPtr.longTail(c: check.CheckerPtr, e: rt.Iface) -> bool needs { rt.Go } {
+    let e = check.uncheck(e)
+    let (x, y, elvis) = check.elvisOperands(e)
+    if elvis {
+        return c.longTail(x) || c.longTail(y)
+    }
+    let bodies = if syntax.node(e) is .When(w) { check.whenBodies(w) } else { check.valueBodies(e) }
+    if bodies.len() == 0 {
+        if e.is_nil() || check.literalArith(e) || !check.simpleNumber(e) {
+            return false
+        }
+        let (t, ok) = c.trialType(e)
+        return ok && t.Flex().NonNull().K == types.Long
+    }
+    let found = false
+    for i in 0i64..bodies.len() {
+        found = found || bodies.at(i).Stmts().len() == 1 && c.longTail(check.lastExpr(bodies.at(i)))
+    }
+    return found
 }
 
 // isLong reports whether t is an integer type that a literal takes only where it
@@ -634,8 +887,13 @@ fn isLong(t: types.Type) -> bool needs { rt.Go } {
 }
 
 // hasLong reports whether t or one of its type arguments is a Long (see isLong).
-priv fn hasLong(t: types.Type) -> bool needs { rt.Go } {
-    return check.isLong(t) || (!t.A.is_nil() && types.ArgsPtr.List(t.A).any_match({ a => a.V != types.Star && check.hasLong(a.T) }))
+fn hasLong(t: types.Type) -> bool needs { rt.Go } {
+    let args = if t.A.is_nil() { rt.Slice<types.Arg> {} } else { types.ArgsPtr.List(t.A) }
+    let found = check.isLong(t)
+    for i in 0i64..args.len() {
+        found = found || args.at(i).V != types.Star && check.hasLong(args.at(i).T)
+    }
+    return found
 }
 
 // passesBranches reports whether argument a is, or a call that it is passes, or a lambda
@@ -645,49 +903,57 @@ priv fn passesBranches(a: rt.Iface) -> bool needs { rt.Go } {
     match syntax.node(a) {
         .Call(x) => { return x.Args().any_match({ y => check.passesBranches(y) }) }
         .Lambda(l) => { return check.passesBranches(check.lastExpr(l.Body())) }
+        .NotNull(n) => { return check.passesBranches(n.X()) }
         _ => { return check.branchCalls(a) }
     }
 }
 
 // branchCalls reports whether one of the branches of a is a call.
-priv fn branchCalls(a: rt.Iface) -> bool needs { rt.Go } {
+fn branchCalls(a: rt.Iface) -> bool needs { rt.Go } {
+    let a = check.uncheck(a)
     let (x, y, elvis) = check.elvisOperands(a)
     if elvis {
         return check.branchCalls(x) || check.branchCalls(y)
     }
-    let bodies = check.valueBodies(a)
-    if syntax.node(a) is .When(w) {
-        bodies = check.whenBodies(w)
+    if syntax.node(a) is .NotNull(n) {
+        return check.branchCalls(n.X())
     }
-    if bodies.len() == 0 {
-        let (_, call) = syntax.CallPtr.narrow(a)
-        return call
+    let bodies = if syntax.node(a) is .When(w) { check.whenBodies(w) } else { check.valueBodies(a) }
+    let (_, found) = syntax.CallPtr.narrow(a)
+    for i in 0i64..bodies.len() {
+        found = found || check.branchCalls(check.lastExpr(bodies.at(i)))
     }
-    return bodies.any_match({ b => check.branchCalls(check.uncheck(check.lastExpr(b))) })
+    return found
 }
 
 // litWant returns the type that argument i of candidate cd has to be for the
 // call's result to be a want, or noWant: a List<Long> of lst(a) for an expected
 // List<List<Long>>.
-priv fn CandidatePtr.litWant(cd: check.CandidatePtr, i: i64, ts: rt.Slice<types.Type>, want: types.Type) -> types.Type needs { rt.Go } {
+fn CandidatePtr.litWant(cd: check.CandidatePtr, i: i64, ts: rt.Slice<types.Type>, want: types.Type) -> types.Type needs { rt.Go } {
     let p = cd.params().at(i)
     if !p.HasVars() {
         return p
     }
     let f = cd.f()
-    if want.K == types.Invalid {
-        // V of m["a"] = x is a Long already for a MutableMap<String, Long> m.
-        let s = check.SystemPtr.clone_(cd.sys())
-        if cd.ext_K() != types.Invalid && f.Recv().HasParams() {
-            s.sub(cd.ext(), types.Subst_ApplyIn(cd.sub(), f.Recv()))
+    // V of m["a"] = x is a Long already for a MutableMap<String, Long> m.
+    let own = check.SystemPtr.clone_(cd.sys())
+    if cd.ext_K() != types.Invalid && f.Recv().HasParams() {
+        own.sub(cd.ext(), types.Subst_ApplyIn(cd.sub(), f.Recv()))
+    }
+    for k in 0i64..i {
+        if ts.at(k).K != types.Invalid && !ts.at(k).HasVars() && cd.params().at(k).HasVars() {
+            own.sub(ts.at(k), cd.params().at(k))
         }
-        for k in 0i64..i {
-            if ts.at(k).K != types.Invalid && !ts.at(k).HasVars() && cd.params().at(k).HasVars() {
-                s.sub(ts.at(k), cd.params().at(k))
-            }
-        }
-        let t = s.equated(p)
-        return if !s.ok() || t.HasVars() { check.noWant.get_() } else { t }
+    }
+    let t = own.equated(p)
+    if t.HasVars() {
+        // T of a MutableCollection<in T>, a MutableList<Long>, is within Long.
+        t = own.atUppers(p)
+        t = if check.hasLong(t) { t } else { check.noWant.get_() }
+    }
+    t = if !own.ok() || t.HasVars() { check.noWant.get_() } else { t }
+    if want.K == types.Invalid || check.hasLong(t) {
+        return t
     }
     let ret = if rt.Str.eq(f.Name(), lit.s__init_) { f.Owner().This() } else { f.Ret() }
     let s = check.SystemPtr.clone_(cd.sys())
@@ -695,6 +961,11 @@ priv fn CandidatePtr.litWant(cd: check.CandidatePtr, i: i64, ts: rt.Slice<types.
     if !s.ok() {
         return check.noWant.get_()
     }
+    return s.atUppers(p)
+}
+
+// atUppers returns p with the upper bounds of its variables in s (see upperHint).
+fn SystemPtr.atUppers(s: check.SystemPtr, p: types.Type) -> types.Type needs { rt.Go } {
     let uppers = rt.Map.make<types.TypeParamSymPtr, types.Arg>(0)
     for k in 0i64..s.vars().len() {
         let v = s.vars().at(k).v()
@@ -715,7 +986,7 @@ fn CheckerPtr.openLits(c: check.CheckerPtr, x: rt.Iface, s: check.SystemPtr, t: 
         return true
     }
     let want = c.wantOf(x)
-    if (!check.isLong(want.t) && !(c.openArg() && check.endsWith(c.elaArg(), x))) || !s.freeLits() {
+    if (!check.isLong(want.t) && !(want.open && (!want.first || !check.typedBefore(want.arg, x).0)) && !(c.openArg() && check.endsWith(c.elaArg(), x))) || !s.freeLits() {
         return false
     }
     want.use()

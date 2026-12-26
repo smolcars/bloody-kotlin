@@ -66,22 +66,25 @@ before changing the pinned behavior.
 - [ ] Support more compiler plugins. Needs a go-ahead. Pika blocks all 22
   modules left in Bluesky, kapt and All-open block WordPress, and Thunderbird
   has a plugin of its own.
-- [x] Fix the older bugs that the reviews found: errors lost while an
-  argument is only being tried, wrong functions called for numbers, generic
-  calls, function values and references, default values that weren't
-  inherited, nulls that should have thrown, what a class overrides through a
-  raw Java class, the identity and class of boxed numbers, ambiguous
-  references and properties that were accepted, number literals in branches,
-  lambdas and `?:`, also where they choose an overload, branches whose last
-  statement is never reached, Java methods that Kotlin hides, `vararg` arrays
-  of the wrong class, and `reified` enum types that nothing but their bound
-  gives. Known and left: a number literal passed to a builder beside a `Long`,
-  as in `buildList { add(aLong); add(1) }`, is stored as an `Int`. One in a
-  generic call in a branch, as in `f(if (c) id(1) else 2, x)`, can be an `Int`
-  instead of a `Long`, or the reverse, when another argument is a lambda, a
-  generic `f` also takes it, or that branch is on the right of a `?:` that is
-  itself a branch. One passed for a `T : Comparable<Long>` is a `Long` in a few
-  calls that Kotlin refuses, as `f(least(1))` for an `f(Int)` and an `f(Long)`.
+- [x] Fix the older bugs that the reviews found: errors lost while an argument
+  is only being tried, wrong functions called for numbers, generic calls,
+  function values and references, default values that weren't inherited, nulls
+  that should have thrown, what a class overrides through a raw Java class,
+  the identity and class of boxed numbers, ambiguous references and properties
+  that were accepted, number literals in branches, lambdas and `?:`, also
+  where they choose an overload or are beside an operator, `in` or `+=`,
+  branches whose last statement is never reached, Java methods that Kotlin
+  hides, `vararg` arrays of the wrong class, and `reified` enum types that
+  nothing but their bound gives. Known and left: a number literal passed to a
+  builder beside a `Long`, as in `buildList { add(aLong); add(1) }`, is stored
+  as an `Int`. One in a generic call in a branch, as in
+  `f(if (c) id(1) else 2, x)`, can be an `Int` instead of a `Long`, or the
+  reverse, when a generic `f` also takes it, when that branch is on the right
+  of a `?:` that is itself a branch, or in a `listOf` beside a `Long`. One
+  passed for a `T : Comparable<Long>` is a `Long` in a few calls that Kotlin
+  refuses, as `f(least(1))` for an `f(Int)` and an `f(Long)`. Ours refuses
+  `longs += id(1)` for a `MutableList<Long>` and a nullable default in
+  `map.getOrDefault("a", x)`.
 - [x] Reject version annotations that go backwards, by the order Maven gives
   them, as JetBrains does.
 
@@ -141,6 +144,6 @@ Resolve findings before the closing push, with a maximum of four rounds.
 
 The [Linux workflow](../.github/workflows/ci.yml) runs the native tests,
 the workspace check and the Python tests. Changes to documentation alone
-don't start it. Keep the job under 56 seconds. The last run took 43 seconds
-(0.72 runner minutes), 36 of them for the tests and the check. Release builds,
+don't start it. Keep the job under 56 seconds. The last run took 51 seconds
+(0.85 runner minutes), 43 of them for the tests and the check. Release builds,
 comparisons, server measurements and app tests stay local.

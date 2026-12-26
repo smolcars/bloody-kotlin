@@ -23,6 +23,27 @@ pub fn GenPtr.unbox(g: codegen.GenPtr, t: types.Type) needs { rt.Go } {
     g.code().Invoke(182, p.Box(), p.Unbox(), lit.s_x2829.concat(t2_))
 }
 
+// unboxLate unboxes the box on the stack to type t, a primitive or a value
+// class, where a smart cast, !!, as or ?. made it non-null. As kotlinc, a
+// use as an object takes the box itself: see uncastErased.
+@overflow(wrap)
+pub fn GenPtr.unboxLate(g: codegen.GenPtr, t: types.Type) needs { rt.Go } {
+    let t = types.HeldAs(t)
+    let value = types.Unboxed(t)
+    let boxed = if value { types.Boxed(t) } else { t.Flex().Nullable() }
+    let live = g.code().Reachable()
+    let top = if live { g.code().StackTop() } else { classfile.Vtype {} }
+    let at = g.code().Pos()
+    if value {
+        g.unboxValue(t)
+    } else {
+        g.unbox(t)
+    }
+    if live {
+        g.set_erasedCast(codegen.ErasedCast { code: g.code(), labels: g.code().placed().len().to_u32(), at: at, end: g.code().Pos(), top: top, erased: boxed })
+    }
+}
+
 // Go: expr.go:17
 @overflow(wrap)
 pub fn GenPtr.box(g: codegen.GenPtr, t: types.Type) needs { rt.Go } {
@@ -42,6 +63,42 @@ pub fn GenPtr.box(g: codegen.GenPtr, t: types.Type) needs { rt.Go } {
 pub fn GenPtr.exprAs(g: codegen.GenPtr, x: rt.Iface, t: types.Type) needs { rt.Go } {
     rt.enter_call(lit.s_codegen_GenPtr_exprAs____expr_go_225_)
     defer { rt.leave_call() }
+    let own = types.HeldAs(gen.m_Type(x))
+    if (own.IsPrimitive() || types.Unboxed(own)) && (t.K == types.Class || t.K == types.Any || types.MayBeNull(t)) && (!types.Unboxed(t)) {
+        // As kotlinc, an if, when, try or ?: is of the type expected of it,
+        // so each branch boxes, or passes a box on. But if that is Any, only
+        // ?: is, and if it is an Int?, ?: is still an Int.
+        let any = t.K == types.Any
+        let nn = t.NonNull()
+        match syntax.node(x) {
+            .If(x) if !any => {
+                g.ifValue(x, t)
+                return
+            }
+            .When(x) if !any => {
+                g.when(x, t, true)
+                return
+            }
+            .Try(x) if !any => {
+                g.r#try(x, t, true)
+                return
+            }
+            .Binary(x) => {
+                if x.Op() == syntax.ELVIS && gen.m_Type(x.Y()).K != types.Nothing && !nn.IsPrimitive() && !types.Unboxed(nn) {
+                    g.elvis(x, t)
+                    return
+                }
+            }
+            _ => {}
+        }
+    }
+    g.ownExprAs(x, t)
+}
+
+// ownExprAs is exprAs for an argument, whose type kotlinc doesn't take
+// from its parameter's.
+@overflow(wrap)
+pub fn GenPtr.ownExprAs(g: codegen.GenPtr, x: rt.Iface, t: types.Type) needs { rt.Go } {
     if gen.m_Type(x).P && codegen.checked(t) && !rt.iface_eq(x, g.javaArg()) {
         // A platform value used as a non-null type is checked in each
         // branch, where it has its own text, as with kotlinc.
@@ -176,7 +233,7 @@ pub fn GenPtr.coerce(g: codegen.GenPtr, r#from: types.Type, to: types.Type) need
         g.box(r#from)
     } else if tp {
         if !rt.Str.eq(codegen.boxClass(r#from.K), rt.Str { v: 0 }) {
-            g.unbox(r#from)
+            g.unboxLate(r#from)
             g.coerce(r#from.NonNull(), to)
             // Int! to Long
         }
@@ -1013,10 +1070,17 @@ pub fn GenPtr.ident(g: codegen.GenPtr, x: syntax.IdentPtr) needs { rt.Go } {
     }
     g.coerce(sym.Type(), x.T())
     // smart cast from T? to T
-    if sym.Type().B {
+    if sym.Type().B || codegen.isRefReceiver(x.as_node()) {
         g.keepCast()
         // of a bound reference's receiver, unboxed even for an Any?
     }
+}
+
+// isRefReceiver reports whether x is the receiver that a bound callable
+// reference, as 5::toString, holds.
+fn isRefReceiver(x: rt.Iface) -> bool needs { rt.Go } {
+    let (id, ok) = syntax.IdentPtr.narrow(x)
+    return ok && !id.Sym().is_nil() && rt.Str.has_prefix(id.Sym().Name(), lit.s__receiver)
 }
 
 // Go: expr.go:540
@@ -1236,10 +1300,8 @@ pub fn GenPtr.r#as(g: codegen.GenPtr, x: syntax.AsPtr) needs { rt.Go } {
             g.code().Checkcast(cls)
         }
     }
-    if to.IsPrimitive() {
-        g.unbox(to)
-    } else if types.Unboxed(to) {
-        g.unboxValue(to)
+    if to.IsPrimitive() || types.Unboxed(to) {
+        g.unboxLate(to)
     } else if x.T_K() == types.Unit {
         g.code().Op(87)
     }
@@ -1407,7 +1469,7 @@ pub fn GenPtr.binary(g: codegen.GenPtr, x: syntax.BinaryPtr) needs { rt.Go } {
             }
         }
         syntax.ELVIS => {
-            g.elvis(x)
+            g.elvis(x, x.T())
         }
         _ => {
             g.boolValue(x.as_node())
@@ -1787,10 +1849,8 @@ pub fn GenPtr.notNull(g: codegen.GenPtr, x: syntax.NotNullPtr) needs { rt.Go } {
     }
     if uncast {
         g.castErased(erased, x.T())
-    } else if x.T().IsPrimitive() {
-        g.unbox(xt)
-    } else if types.Unboxed(x.T()) && (!types.Unboxed(xt)) {
-        g.unboxValue(x.T())
+    } else if x.T().IsPrimitive() || (types.Unboxed(x.T()) && (!types.Unboxed(xt))) {
+        g.unboxLate(x.T())
     }
 }
 
@@ -2019,6 +2079,10 @@ pub fn GenPtr.safeCall(g: codegen.GenPtr, m: syntax.MemberPtr, memberType: types
                 g.castErased(rt_, nn)
             }
         }
+        if safe {
+            // kotlinc has the receiver in a variable of its type.
+            g.keepCast()
+        }
         g.memberBody(body)
         g.coerce(memberType, result)
         return
@@ -2155,10 +2219,8 @@ pub fn GenPtr.unboxSafeReceiver(g: codegen.GenPtr, rt_: types.Type) needs { rt.G
     defer { rt.leave_call() }
     {
         let nn = rt_.NonNull()
-        if nn.IsPrimitive() {
-            g.unbox(rt_)
-        } else if types.Unboxed(nn) && (!types.Unboxed(rt_)) {
-            g.unboxValue(nn)
+        if nn.IsPrimitive() || (types.Unboxed(nn) && (!types.Unboxed(rt_))) {
+            g.unboxLate(nn)
         }
     }
 }
@@ -2224,7 +2286,7 @@ pub fn GenPtr.argAs(g: codegen.GenPtr, a: rt.Iface, t: types.Type) needs { rt.Go
             }
         }
     }
-    g.exprAs(a, t)
+    g.ownExprAs(a, t)
     if t.K == types.Unit && (!t.N) {
         g.coerce(types.UnitType.get_(), types.AnyType.get_())
     }
@@ -3266,13 +3328,12 @@ pub fn isComparison(k: u8) -> bool needs { rt.Go } {
 
 // Go: expr.go:1020
 @overflow(wrap)
-pub fn GenPtr.elvis(g: codegen.GenPtr, x: syntax.BinaryPtr) needs { rt.Go } {
+pub fn GenPtr.elvis(g: codegen.GenPtr, x: syntax.BinaryPtr, res: types.Type) needs { rt.Go } {
     rt.enter_call(lit.s_codegen_GenPtr_elvis____expr_go_1020_)
     defer { rt.leave_call() }
     let frame_ = rt.frame(4)
     defer { rt.unframe(frame_) }
     let xt = gen.m_Type(x.X())
-    let res = x.T()
     g.expr(x.X())
     g.keepCast()
     if (!types.MayBeNull(xt)) && (!codegen.nullableRef(xt)) {

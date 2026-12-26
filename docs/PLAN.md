@@ -138,6 +138,6 @@ Resolve findings before the closing push, with a maximum of four rounds.
 
 The [Linux workflow](../.github/workflows/ci.yml) runs the native tests,
 the workspace check and the Python tests. Changes to documentation alone
-don't start it. Keep the job under 56 seconds. The last run took 46 seconds
-(0.77 runner minutes), 37 of them for the tests and the check. Release builds,
+don't start it. Keep the job under 56 seconds. The last run took 53 seconds
+(0.88 runner minutes), 40 of them for the tests and the check. Release builds,
 comparisons, server measurements and app tests stay local.

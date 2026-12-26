@@ -58,7 +58,7 @@ before changing the pinned behavior.
   another bound, `Unit?`, annotated calls and reified intersections. Ours
   alone now builds bitchat, and its 3,033 test results are the same as with
   JetBrains. Ours compiles all of Mattermost's Kotlin too, but its
-  `expo-image` needs kapt.
+  `expo-image` needs kapt. With Thunderbird's 289, that makes 767 of 844.
 - [ ] Fix the other smaller causes, about 35. Needs a go-ahead. The ones that
   several apps share are a private Java field chosen over its public getter,
   smart casts, type inference, line breaks the parser misses and an object
@@ -72,9 +72,11 @@ before changing the pinned behavior.
   inherited, nulls that should have thrown, what a class overrides through a
   raw Java class, the identity and class of boxed numbers, ambiguous
   references and properties that were accepted, number literals in branches,
-  lambdas and `?:`, branches whose last statement is never reached, Java
-  methods that Kotlin hides, `vararg` arrays of the wrong class, and `reified`
-  enum types that nothing but their bound gives.
+  lambdas and `?:`, also where they choose an overload, branches whose last
+  statement is never reached, Java methods that Kotlin hides, `vararg` arrays
+  of the wrong class, and `reified` enum types that nothing but their bound
+  gives. Known and left: a number literal passed to a builder beside a `Long`,
+  as in `buildList { add(aLong); add(1) }`, is stored as an `Int`.
 - [x] Reject version annotations that go backwards, by the order Maven gives
   them, as JetBrains does.
 
@@ -134,6 +136,6 @@ Resolve findings before the closing push, with a maximum of four rounds.
 
 The [Linux workflow](../.github/workflows/ci.yml) runs the native tests,
 the workspace check and the Python tests. Changes to documentation alone
-don't start it. Keep the job under 56 seconds. The last run took 56 seconds
-(0.93 runner minutes), 46 of them for the tests and the check. Release builds, comparisons, server measurements and
-app tests stay local.
+don't start it. Keep the job under 56 seconds. The last run took 50 seconds
+(0.83 runner minutes), 39 of them for the tests and the check. Release builds,
+comparisons, server measurements and app tests stay local.

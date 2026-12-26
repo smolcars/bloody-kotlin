@@ -41,12 +41,31 @@ class K(val k: Int) {
         set(v) { println(v) }
     val U.r4: Int get() = 1
 }
+interface I {
+    context(u: U) val i: Int
+    context(u: U) var j: U
+    context(c: Ctx) val k: U
+    context(u: U) val d: Int get() = 9
+}
+abstract class A { context(u: U) abstract val i: Int }
+fun use(i: I) = context(U("lib"), Ctx(3)) { i.j = U("z"); "${i.i} ${i.j.s} ${i.k.s} ${i.d}" }
 // FILE: lib/names.kt
 fun names(c: Class<*>) = c.declaredMethods.map { it.toString() }.sorted().forEach(::println)
 // FILE: Main.kt
+class C : A(), I {
+    context(u: U) override val i: Int get() = u.s.length
+    context(u: U) override var j: U
+        get() = u
+        set(v) { println(v.s + u.s) }
+    context(c: Ctx) override val k: U get() = U("${c.n}")
+}
 fun main() {
     names(Class.forName("LibKt"))
     names(K::class.java)
+    names(I::class.java)
+    names(A::class.java)
+    names(C::class.java)
+    println(use(C()))
     context(U("u"), Ctx(1)) {
         println(a(1) + "s".b(U("x")) + "s".c(U("y")) + c2(U("z")) + U("w").d(3) + p + q.s + n(1))
         q = U("1")

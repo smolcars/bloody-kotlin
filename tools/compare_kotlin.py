@@ -34,7 +34,7 @@ def compilers(work):
 
 
 def run_suite(mode, work, env, lib, kotlin, scratch, out):
-    cmd = [work / "bin" / VERIFIER, "-kc", work / "bin" / COMPILER, "-serve=false",
+    cmd = [work / "bin" / VERIFIER, "-kc", work / "bin" / COMPILER, "-serve=true",
            "-mode", mode, "-j", "4", "-jvms", "2", "-kotlin", kotlin, "-tag", "v2.5.0",
            "-work", scratch / mode, "-stdlib", lib / "kotlin-stdlib.jar",
            "-test", lib / "kotlin-test.jar", "-reflect", lib / "kotlin-reflect.jar",

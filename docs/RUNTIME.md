@@ -49,14 +49,15 @@ They have caught false references that the other tests missed.
 
 With `-serve` the compiler reads one JSON array of arguments per line and
 answers each with a JSON object. It keeps the libraries it has read and
-collects everything else after each request. The [source](../compiler/cmd/kc/serve.blood)
+collects once traced allocations grow past its headroom, after a recovered
+panic, or on a blank line. The [source](../compiler/cmd/kc/serve.blood)
 describes the protocol.
 
 Memory stays level across requests, but can stay at the size of the
 largest one. Collecting also takes time. In our
 [measurements](../README.md#speed-and-memory) a new process was faster and
-used less memory. The Gradle hook and the conformance checks
-start a new process for each compile.
+used less memory on multi-file builds. The Gradle hook starts a new process
+for each compile; conformance checks reuse `-serve`.
 
 The server has no timeout for a stuck worker. That is up to the client.
 

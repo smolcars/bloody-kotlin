@@ -53,8 +53,8 @@ both in step when changing a type. To find code without callers, run
 used only by the tests looks unused from the CLI.
 A function can allocate or call other code while holding references, so
 preserve its stack roots and deferred cleanup. The [runtime notes](RUNTIME.md)
-explain the memory model. The app and conformance checks use a new
-compiler process for each compile. Test the long-running server
+explain the memory model. The app checks use a new compiler process for
+each compile; conformance checks use `-serve`. Test the long-running server
 separately with the [server checks](RUNTIME.md#server-checks).
 
 For a new Kotlin bug, reduce it to a small program and add it to

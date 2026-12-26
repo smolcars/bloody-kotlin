@@ -95,6 +95,50 @@ class Outcomes(unittest.TestCase):
             with self.assertRaises(ValueError):
                 blood_results(bad)
 
+    def test_parallel_run_packages_preserves_order_and_failures(self):
+        expected = {
+            "pkg_a": {"TestA": "pass", "TestA/1": "pass"},
+            "pkg_b": {"TestB": "pass"},
+        }
+        interop = {"TestShardNames": "pass", "TestShardNames/a": "pass", "TestShardNames/b": "pass"}
+        printed = []
+
+        def fake_shard(binary, directory, env, name, shard):
+            pkg = env["TEST_PACKAGE"]
+            if name == "list":
+                if pkg == "interop":
+                    return ["TestShardNames"]
+                return ["TestA"] if pkg == "pkg_a" else ["TestB"]
+            if pkg == "interop":
+                if shard == "0/2":
+                    return ["=== RUN   TestShardNames", "=== RUN   TestShardNames/a",
+                            "--- PASS: TestShardNames/a", "--- PASS: TestShardNames", "PASS"]
+                if shard == "1/2":
+                    return ["=== RUN   TestShardNames", "=== RUN   TestShardNames/b",
+                            "--- PASS: TestShardNames/b", "--- PASS: TestShardNames", "PASS"]
+                return ["=== RUN   TestShardNames", "=== RUN   TestShardNames/a",
+                        "--- PASS: TestShardNames/a", "=== RUN   TestShardNames/b",
+                        "--- PASS: TestShardNames/b", "--- PASS: TestShardNames", "PASS"]
+            if pkg == "pkg_a":
+                return ["=== RUN   TestA", "=== RUN   TestA/1", "--- PASS: TestA/1",
+                        "--- PASS: TestA", "PASS"]
+            return ["=== RUN   TestB", "--- PASS: TestB", "PASS"]
+
+        class FakeCompleted:
+            returncode = 1
+            stderr = "rt: collection across an unrooted caller"
+            stdout = ""
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch.object(compare_packages, "_run_shard", side_effect=fake_shard), patch.object(
+                    compare_packages.subprocess, "run", return_value=FakeCompleted()), patch.object(
+                    compare_packages, "compare", side_effect=lambda p, e, a: printed.append((p, e == a))):
+                compare_packages.run_packages(
+                    Path("verify"), root, {}, ["interop", "pkg_a", "pkg_b"], expected, interop, jobs=3
+                )
+        self.assertEqual(printed, [("sharded", True), ("interop", True), ("pkg_a", True), ("pkg_b", True)])
+
 
 if __name__ == "__main__":
     unittest.main()

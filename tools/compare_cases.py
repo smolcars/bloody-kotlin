@@ -72,6 +72,8 @@ class _WorkerPool:
     """Bounded pool of lazy persistent CaseWorker JVMs."""
 
     def __init__(self, command, size):
+        if os.name != "posix":
+            raise RuntimeError("_WorkerPool requires POSIX")
         self._command = [str(a) for a in command]
         self._slots = queue.Queue()
         self._lock = threading.Lock()
@@ -92,22 +94,6 @@ class _WorkerPool:
 
     @staticmethod
     def _readline_deadline(stream, timeout):
-        if os.name != "posix":
-            result = [None]
-
-            def reader():
-                try:
-                    result[0] = stream.readline()
-                except OSError:
-                    result[0] = None
-
-            thread = threading.Thread(target=reader, daemon=True)
-            thread.start()
-            thread.join(timeout)
-            if thread.is_alive():
-                return None
-            line = result[0]
-            return line if line and line.endswith(b"\n") else None
         fd = stream.fileno()
         deadline = time.monotonic() + timeout
         buf = bytearray()
@@ -262,7 +248,10 @@ class CaseRuntime:
             self.cache_dir.mkdir(parents=True, exist_ok=True)
         self._java_version = self._probe_java_version()
         self._temp_classes = None
-        self._worker_dir = self._prepare_worker_classes()
+        # shortcut: persistent JVM worker pools use POSIX select timeouts; Windows
+        # falls back to parallel subprocesses with the cases-v2 cache, revisit if
+        # Windows compare_cases latency becomes a bottleneck.
+        self._worker_dir = self._prepare_worker_classes() if os.name == "posix" else None
         self._compile_pool = None
         self._run_pool = None
         if self._worker_dir is not None:

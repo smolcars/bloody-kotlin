@@ -4,6 +4,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -194,15 +195,28 @@ class Cases(unittest.TestCase):
                         self.assertEqual(list(rt.cache_dir.iterdir()), [])
 
     def test_worker_pool_enforces_full_line_deadline_and_strict_base64(self):
+        if os.name != "posix":
+            self.skipTest("_WorkerPool is POSIX-only")
         slow = [sys.executable, "-u", "-c",
                 "import sys, time; sys.stdin.readline(); sys.stdout.write('0\\t'); sys.stdout.flush(); time.sleep(0.5); sys.stdout.write('b2s=\\n'); sys.stdout.flush()"]
-        for fake_os in (os.name, "nt"):
-            with patch.object(compare_cases.os, "name", fake_os):
-                pool = compare_cases._WorkerPool(slow, 1)
-                try:
-                    self.assertIsNone(pool.call("R", "cp", "Main", timeout=0.15))
-                finally:
-                    pool.close()
+        pool = compare_cases._WorkerPool(slow, 1)
+        try:
+            self.assertIsNone(pool.call("R", "cp", "Main", timeout=0.15))
+        finally:
+            pool.close()
+
+        # Timeout cleanup must return promptly even when a descendant inherits stdout.
+        inherited = [sys.executable, "-u", "-c",
+                     "import subprocess, sys, time; sys.stdin.readline(); "
+                     "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(1.5)']); "
+                     "time.sleep(1.5)"]
+        pool = compare_cases._WorkerPool(inherited, 1)
+        try:
+            start = time.monotonic()
+            self.assertIsNone(pool.call("R", "cp", "Main", timeout=0.15))
+            self.assertLess(time.monotonic() - start, 0.8)
+        finally:
+            pool.close()
 
         unterminated = [sys.executable, "-u", "-c",
                         "import sys; sys.stdin.readline(); sys.stdout.write('0\\tb2s='); sys.stdout.flush(); sys.exit(2)"]
@@ -220,7 +234,28 @@ class Cases(unittest.TestCase):
         finally:
             pool.close()
 
+    def test_non_posix_skips_worker_pools_and_keeps_cache_and_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch.dict(os.environ, {"KC_KOTLINC_CACHE": str(root / "cache")}):
+                with patch.object(compare_cases, "Path", type(root)), patch.object(compare_cases.os, "name", "nt"):
+                    with self.assertRaises(RuntimeError):
+                        compare_cases._WorkerPool(["java"], 1)
+                    with patch.object(compare_cases.CaseRuntime, "_prepare_worker_classes") as prep, \
+                            patch.object(compare_cases, "run", return_value=(0, "ok")) as fake_run:
+                        with compare_cases.CaseRuntime(jobs=2, use_cache=True) as rt:
+                            prep.assert_not_called()
+                            self.assertIsNone(rt._worker_dir)
+                            self.assertIsNone(rt._compile_pool)
+                            self.assertIsNone(rt._run_pool)
+                            self.assertEqual(rt.cache_dir, root / "cache/cases-v2")
+                            fake_run.reset_mock()
+                            self.assertEqual(rt.run_java("cp", "Main"), (0, "ok"))
+                            fake_run.assert_called_once_with("java", "-Xverify:all", "-cp", "cp", "Main")
+
     def test_case_worker_enforces_main_contract_and_isolates_state(self):
+        if os.name != "posix":
+            self.skipTest("_WorkerPool is POSIX-only")
         if not shutil.which("javac") or not shutil.which("java"):
             self.skipTest("JDK tools unavailable")
         with tempfile.TemporaryDirectory() as tmp:

@@ -66,10 +66,14 @@ fun main() {
     val b2: Long? = id(if (c) log(1) else null)
     val b3: Long = two(if (c) log(1) else 2, 3)
     val b4: Long = id(try { log(1) } finally {})
+    val b5: Long = id(if (!c) 3 else if (c) log(1) else 2)
+    val b6: Long = id(if (!c) l else if (c) id(1) else 2)
     show(b1)
     show(b2)
     show(b3)
     show(b4)
+    show(b5)
+    show(b6)
 
     // An elvis that has the type expected of it, and one that has none.
     val e1: Long = none ?: id(if (c) log(1) else l)

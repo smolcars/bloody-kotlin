@@ -2789,6 +2789,84 @@ pub fn CheckerPtr.checkLambda1(c: check.CheckerPtr, x: syntax.LambdaPtr, w: chec
     return (ps, bt, ok)
 }
 
+// noteLitResults records the results of lambda x if each is an integer literal
+// or null, or none: they are recorded for the variable that is their type as
+// literals passed for it are (see addLitResults).
+pub fn CheckerPtr.noteLitResults(c: check.CheckerPtr, x: syntax.LambdaPtr, lr: check.LambdaResultPtr, bt: types.Type, tailLit: bool) needs { rt.Go } {
+    if !c.litLambdas().is_nil() {
+        c.litLambdas().delete(x)
+    }
+    if !tailLit && bt.K != types.Nothing && bt.K != types.Null {
+        return
+    }
+    let lits = rt.Slice<rt.Iface> {}
+    for i in 0i64..lr.vals().len() {
+        let v = lr.vals().at(i)
+        let t = lr.types().at(i)
+        if !v.is_nil() && check.litValue(v) {
+            lits = lits.push(v)
+        } else if t.K != types.Nothing && t.K != types.Null {
+            return
+        }
+    }
+    if tailLit {
+        lits = lits.push(check.lastExpr(x.Body()))
+    }
+    if lits.len() == 0 {
+        return
+    }
+    if c.litLambdas().is_nil() {
+        c.set_litLambdas(rt.Map.make<syntax.LambdaPtr, rt.Slice<rt.Iface>>(0))
+    }
+    c.litLambdas().set(x, lits)
+}
+
+// addLitResults makes the results of lambda l, of type t, lower constraints of
+// r, its result's type. Integer literals stay literals: 0 is a Long in
+// f({ 0 }, { aLong }) for a <T> f(a: () -> T, b: () -> T).
+pub fn CheckerPtr.addLitResults(c: check.CheckerPtr, s: check.SystemPtr, l: syntax.LambdaPtr, t: types.Type, r: types.Type) needs { rt.Go } {
+    let lits = c.litLambdas().get(l)
+    if lits.len() == 0 || r.K != types.TypeVar {
+        s.sub(t, r)
+        return
+    }
+    for i in 0i64..lits.len() {
+        if !s.addLitValue(r, lits.at(i)) {
+            s.sub(t, r)
+            return
+        }
+    }
+    if t.N {
+        s.sub(types.NullType.get_(), r)
+    }
+}
+
+// retypeLitResults gives the results of lambda l, of type t, that are integer
+// literals the type inferred for them, want, and returns their type.
+pub fn CheckerPtr.retypeLitResults(c: check.CheckerPtr, l: syntax.LambdaPtr, t: types.Type, want: types.Type) -> types.Type needs { rt.Go } {
+    let lits = c.litLambdas().get(l)
+    let w = want.Flex().NonNull()
+    for i in 0i64..lits.len() {
+        if !check.litValueFits(lits.at(i), w) {
+            return t
+        }
+    }
+    if lits.len() == 0 {
+        return t
+    }
+    let tail = check.lastExpr(l.Body())
+    for i in 0i64..lits.len() {
+        let r = c.retypeLits(lits.at(i), w)
+        if lits.at(i) == tail {
+            l.Body().set_T(r)
+        }
+    }
+    if t.N {
+        return w.Nullable()
+    }
+    return w
+}
+
 // litResults gives the integer literals among the results of lambda x, the
 // values it returns and its last expression, of type bt, the others' type if
 // they can all be of it, as an if's branches (see litBranch): 0 is a Long in
@@ -2797,6 +2875,7 @@ pub fn CheckerPtr.litResults(c: check.CheckerPtr, x: syntax.LambdaPtr, lr: check
     let vals = lr.vals()
     let tail = check.lastExpr(x.Body())
     let tailLit = bt.K != types.Nothing && check.litValue(tail)
+    c.noteLitResults(x, lr, bt, tailLit)
     let t = types.NothingType.get_()
     if !tailLit {
         t = bt
@@ -5255,7 +5334,7 @@ pub fn CheckerPtr.postponedLambda(c: check.CheckerPtr, s: check.SystemPtr, l: sy
         {
             trial.sub(bt.get_(), r.get_())
             if trial.ok() || (!declared) {
-                s.sub(bt.get_(), r.get_())
+                c.addLitResults(s, l, bt.get_(), r.get_())
                 {
                     let tv = s.unfixedVar(r.get_())
                     if !tv.is_nil() && types.Type.same(bt.get_(), types.UnitType.get_()) && (!l.Anon()) && !l.Body().is_nil() && l.Body().Stmts().len() == 0 {
@@ -5432,7 +5511,7 @@ pub fn CheckerPtr_postponedLambda_f17(env: u32, s: check.SystemPtr) needs { rt.G
     let t66_ = s.final(ret.get_())
     let rr = c.nullableUnit(ret.get_(), t66_)
     if r.get_().HasVars() && (rr.K != types.Unit || !argCall.get().is_nil()) && rr.K != types.Invalid && (!noInferBad.get()) {
-        let bt = s.final(bt.get_())
+        let bt = c.retypeLitResults(l, s.final(bt.get_()), rr)
         // the call it ends with may have been inferred with s
         if !argCall.get().is_nil() {
             c.assignable(bt, check.captured(bt, ret.get_(), rr), syntax.StartPos(argCall.get()), lit.s_ARGUMENT_TYPE_MISMATCH)
@@ -6343,7 +6422,9 @@ pub fn CheckerPtr.checkTail(c: check.CheckerPtr, s: check.SystemPtr, l: syntax.L
     // For save(Saver<String?>) { cell(null) }, complete cell's T
     // with the outer constraints before choosing Nothing?.
     let constrained = r.K == types.Class && bt.K == types.Class && bt.C == r.C && bt.HasVars() && s.known(r)
-    if (!constrained) && tail.lambdas().len() == 0 && tail.clAtoms().len() == 0 && tail.selfInferable(bt) {
+    // Nor is one whose variables have only integer literals, as K2: 1 is a Long
+    // in f({ id(1) }, { aLong }).
+    if (!constrained) && tail.lambdas().len() == 0 && tail.clAtoms().len() == 0 && (!tail.freeLits()) && tail.selfInferable(bt) {
         tail.finish()
         return tail.final(bt)
     }

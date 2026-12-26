@@ -93,8 +93,21 @@ class _WorkerPool:
     @staticmethod
     def _readline_deadline(stream, timeout):
         if os.name != "posix":
-            line = stream.readline()
-            return line if line.endswith(b"\n") else None
+            result = [None]
+
+            def reader():
+                try:
+                    result[0] = stream.readline()
+                except OSError:
+                    result[0] = None
+
+            thread = threading.Thread(target=reader, daemon=True)
+            thread.start()
+            thread.join(timeout)
+            if thread.is_alive():
+                return None
+            line = result[0]
+            return line if line and line.endswith(b"\n") else None
         fd = stream.fileno()
         deadline = time.monotonic() + timeout
         buf = bytearray()

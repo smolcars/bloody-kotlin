@@ -191,6 +191,11 @@ public class CaseWorker {
                 cause.printStackTrace(capture);
                 code = 1;
             } finally {
+                // Check for lingering threads before redirecting output or closing caseLoader so
+                // short-lived threads cannot print to SINK and exit before detection.
+                if (hasNewLiveThread(beforeThreads)) {
+                    tainted = true;
+                }
                 capture.flush();
                 System.setIn(InputStream.nullInputStream());
                 System.setOut(SINK);
@@ -212,11 +217,8 @@ public class CaseWorker {
                     } catch (Throwable ignored) {
                     }
                 }
-                for (Thread t : liveThreads()) {
-                    if (!beforeThreads.contains(t)) {
-                        tainted = true;
-                        break;
-                    }
+                if (!tainted && hasNewLiveThread(beforeThreads)) {
+                    tainted = true;
                 }
             }
             if (tainted) {
@@ -226,6 +228,15 @@ public class CaseWorker {
             }
             proto.println(code + "\t" + ENC.encodeToString(buf.toByteArray()));
         }
+    }
+
+    private static boolean hasNewLiveThread(Set<Thread> beforeThreads) {
+        for (Thread t : liveThreads()) {
+            if (!beforeThreads.contains(t)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static Set<Thread> liveThreads() {

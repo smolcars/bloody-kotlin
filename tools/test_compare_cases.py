@@ -116,6 +116,38 @@ class Cases(unittest.TestCase):
                         self.assertEqual(hit, (0, "ok"))
                         self.assertEqual((restored / "MainKt.class").read_bytes(), b"\xca\xfe\xba\xbe")
 
+    def test_worker_kotlin_infra_failure_falls_back_and_does_not_poison_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            kotlin = root / "kotlin"
+            (kotlin / "lib").mkdir(parents=True)
+            (kotlin / "build.txt").write_text("2.5.0\n")
+            (kotlin / "lib/kotlin-compiler.jar").write_bytes(b"jar")
+            src = root / "src/Main.kt"
+            src.parent.mkdir()
+            src.write_text("fun main() {}\n")
+            out = root / "out"
+
+            with patch.dict(os.environ, {"KOTLIN_HOME": str(kotlin), "KC_KOTLINC_CACHE": str(root / "cache")}):
+                with patch.object(compare_cases.CaseRuntime, "_prepare_worker_classes", return_value=None):
+                    with compare_cases.CaseRuntime(jobs=1, use_cache=True) as rt:
+                        class FakePool:
+                            def call(self, *args, **kwargs):
+                                out.mkdir(parents=True, exist_ok=True)
+                                (out / "Partial.class").write_bytes(b"stale")
+                                return None
+
+                            def close(self):
+                                pass
+
+                        rt._compile_pool = FakePool()
+                        with patch.object(compare_cases, "run", return_value=(2, "internal error")) as run_mock:
+                            code, text = rt.compile_jetbrains(None, [src], src.parent, "", out)
+                            self.assertEqual((code, text), (2, "internal error"))
+                            run_mock.assert_called_once()
+                        self.assertFalse(out.exists())
+                        self.assertEqual(list(rt.cache_dir.iterdir()), [])
+
     def test_worker_infra_failure_and_javac_fallback_restore_clean_output(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -164,11 +196,13 @@ class Cases(unittest.TestCase):
     def test_worker_pool_enforces_full_line_deadline_and_strict_base64(self):
         slow = [sys.executable, "-u", "-c",
                 "import sys, time; sys.stdin.readline(); sys.stdout.write('0\\t'); sys.stdout.flush(); time.sleep(0.5); sys.stdout.write('b2s=\\n'); sys.stdout.flush()"]
-        pool = compare_cases._WorkerPool(slow, 1)
-        try:
-            self.assertIsNone(pool.call("R", "cp", "Main", timeout=0.15))
-        finally:
-            pool.close()
+        for fake_os in (os.name, "nt"):
+            with patch.object(compare_cases.os, "name", fake_os):
+                pool = compare_cases._WorkerPool(slow, 1)
+                try:
+                    self.assertIsNone(pool.call("R", "cp", "Main", timeout=0.15))
+                finally:
+                    pool.close()
 
         unterminated = [sys.executable, "-u", "-c",
                         "import sys; sys.stdin.readline(); sys.stdout.write('0\\tb2s='); sys.stdout.flush(); sys.exit(2)"]
@@ -197,6 +231,7 @@ class Cases(unittest.TestCase):
                 "IntMain": 'public class IntMain { static { System.out.println("clinit"); } public static int main(String[] a) { System.out.println("nope"); return 0; } }',
                 "ReadIn": 'public class ReadIn { public static void main(String[] a) throws Exception { System.out.println(System.in.read()); } }',
                 "MutateState": 'public class MutateState { public static void main(String[] a) { System.out.println(System.getProperty("case.marker") + "|" + Thread.currentThread().getName()); System.setProperty("case.marker", "leaked"); Thread.currentThread().setName("renamed"); } }',
+                "SpawnDaemon": 'public class SpawnDaemon { public static void main(String[] a) { Thread t = new Thread(() -> { try { Thread.sleep(60000); } catch (InterruptedException ignored) {} }); t.setDaemon(true); t.start(); System.out.println("daemon-ok"); } }',
                 "NonDaemon": 'public class NonDaemon { public static void main(String[] a) { new Thread(() -> { try { Thread.sleep(50); } catch (InterruptedException ignored) {} System.out.println("async-ok"); }).start(); System.out.println("main-ok"); } }',
             }
             for name, src in classes.items():
@@ -223,6 +258,11 @@ class Cases(unittest.TestCase):
                     second = rt.run_java(str(root / "MutateState"), "MutateState")
                     self.assertEqual(first, second)
                     self.assertTrue(first[1].startswith("null|"))
+                    # A case leaving a live daemon thread recycles the worker cleanly.
+                    before_daemon_pid = rt._run_pool._procs[0].pid
+                    self.assertEqual(rt.run_java(str(root / "SpawnDaemon"), "SpawnDaemon"), (0, "daemon-ok"))
+                    self.assertEqual(rt.run_java(str(root / "Good"), "Good"), (0, "ok"))
+                    self.assertNotEqual(rt._run_pool._procs[0].pid, before_daemon_pid)
                     # A case leaving a live non-daemon thread reruns via standalone java and captures its output.
                     before_pid = rt._run_pool._procs[0].pid
                     code, out_async = rt.run_java(str(root / "NonDaemon"), "NonDaemon")

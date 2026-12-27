@@ -133,6 +133,17 @@ outcome and all eight Kotlin reports. See the [expected skips and known
 differences](BASELINES.md#compiler-tests) and the [app instructions](APPS.md)
 for the fallback, generator and Android tests.
 
+To show that a cleanup changes nothing, keep the older executable and pass
+both to [compare_outputs.py](../tools/compare_outputs.py). It runs the Kotlin
+suites and `tests/cases` with a compiler that stands in for the two builds
+and reports every class, message or exit code that differs. It can compile
+the modules that a run of the apps recorded, too. The test runner has to be
+built first.
+
+```sh
+python3 tools/compare_outputs.py OLD NEW --kotlin "${KOTLIN_SOURCE:?}"
+```
+
 Two skipped `TestDumpFacts` tests write analysis dumps for inspection. To
 run one, set `KC_FACTS_DUMP` to an output directory and `TEST_PACKAGE` to
 `analysis` or `analysis/ka`. Start `verify-kotlin TestDumpFacts` in that

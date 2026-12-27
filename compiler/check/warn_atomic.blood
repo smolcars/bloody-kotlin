@@ -1,154 +1,81 @@
+/// Calls whose arguments need an identity, or that can't take a spread array.
 namespace check
 
 /// Reports the arguments of a call that kotlinc refuses. No call needs both checks.
 pub fn CheckerPtr.call_errors(c: check.CheckerPtr, call: syntax.CallPtr) needs { rt.Go } {
     if call.Sym().is_nil() || call.Invoke() { return }
-    c.synchronizedLock(call)
-    c.polymorphicSpread(call)
+    if call.Sym().Name().is("synchronized") && call.Sym().Facade().has_prefix(rt.text("kotlin/StandardKt")) { c.synchronized_lock(call) }
+    if call.Sym().Polymorphic() { c.polymorphic_spread(call) }
 }
 
-// atomicWarnings reports the compare-and-set call x on an atomic
-// reference, or array of references, of values without a consistent
-// identity. As kotlinc, it judges the call by its explicit receiver's
-// type, not the member's class: a subclass of AtomicReference<Int> isn't
-// judged.
-@overflow(wrap)
+/// Reports a lock that is a primitive or of a value class: `synchronized(1) {}` locks a new box each time. Not a boxed
+/// `Int?` or `Int!`, but a `V?` of a value class.
+priv fn CheckerPtr.synchronized_lock(c: check.CheckerPtr, call: syntax.CallPtr) needs { rt.Go } {
+    let arguments = call.Args()
+    for i in 0..arguments.len() {
+        let parameter = if i < call.ArgMap().len() { call.ArgMap().at(i) } else { i }
+        let lock = arguments.at(i)
+        if parameter != 0 || lock.is_nil() { continue }
+        let t = gen.m_Type(lock)
+        let is_box = (t.N || t.P) && types.IsPrimitiveKind(t.K)
+        if !is_box && check.noIdentity(t) {
+            c.errorf(syntax.StartPos(lock), rt.text("SYNCHRONIZED_BLOCK_ON_VALUE_CLASS_OR_PRIMITIVE_ERROR"), rt.text("synchronizing on '%s' is forbidden"), rt.slice_of([bridge.kotlin_type(t)]))
+        }
+    }
+}
+
+/// Reports a spread argument of a call whose descriptor comes from its arguments' types, as `mh.invokeExact(*args)`.
+priv fn CheckerPtr.polymorphic_spread(c: check.CheckerPtr, call: syntax.CallPtr) needs { rt.Go } {
+    let arguments = call.Args()
+    for i in 0..arguments.len() {
+        if syntax.node(arguments.at(i)) is .Spread(spread) {
+            c.errorf(spread.P(), rt.text("SPREAD_ON_SIGNATURE_POLYMORPHIC_CALL_ERROR"), rt.text("spread operator is prohibited for arguments to signature-polymorphic calls"), rt.Slice<rt.Iface> {})
+        }
+    }
+}
+
+/// Reports the use of an atomic reference, or an array of them, to compare values without an identity. As in kotlinc,
+/// the type of the receiver decides, not the class of the function: a subclass of `AtomicReference<Int>` isn't judged.
 pub fn CheckerPtr.atomicWarnings(c: check.CheckerPtr, x: syntax.CallPtr) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let frame_ = rt.frame(4)
-    defer { rt.unframe(frame_) }
-    if x.Sym().is_nil() || x.Invoke() || x.SAM() || !x.Ctor().is_nil() || x.Literal() {
-        return
-    }
-    let (m, ok) = syntax.MemberPtr.narrow(x.Fun())
-    if (!ok) || m.X().is_nil() {
-        return
-    }
-    let t = gen.m_Type(m.X()).NonNull()
-    if t.K != types.Class || t.C.is_nil() {
-        return
-    }
-    let k = check.atomicRefKinds.get().get([types.ClassSymPtr.Name(t.C), types.ClassSymPtr.KotlinName(t.C)])
-    if k.is_nil() || (!k.members().get(x.Sym().Name())) {
-        return
-    }
-    if !t.A.is_nil() && types.ArgsPtr.List(t.A).len() > 0 {
-        let arg = types.ArgsPtr.Get(t.A, 0).T
-        if check.noIdentity(arg) {
-            let t2_ = arg.String()
-            let msg = rt.text("This call may have inconsistent results because '").concat(k.name()).concat(rt.text("' uses identity equality and '")).concat(t2_).concat(rt.text("' does not have a consistent identity."))
-            let t3_ = arg.NonNull()
-            let (s, ok) = k.suggest().get2(t3_.K)
-            if ok {
-                msg = msg.concat(rt.text(" Consider using '").concat(s).concat(rt.text("' instead.")))
-            }
-            c.warnf(syntax.StartPos(x.as_node()), rt.text("ATOMIC_REF_WITHOUT_CONSISTENT_IDENTITY"), rt.text("%s"), rt.slice_at<rt.Iface>(frame_.at, [bridge.text(msg)]))
+    if x.Sym().is_nil() || x.Invoke() || x.SAM() || !x.Ctor().is_nil() || x.Literal() { return }
+    let (called, is_member) = syntax.MemberPtr.narrow(x.Fun())
+    if !is_member || called.X().is_nil() { return }
+    let receiver = gen.m_Type(called.X()).NonNull()
+    if receiver.K != types.Class || receiver.C.is_nil() { return }
+    let kind = check.atomicRefKinds.get().get([receiver.C.Name(), receiver.C.KotlinName()])
+    if kind.is_nil() || !kind.members().get(x.Sym().Name()) { return }
+    if types.ArgsPtr.Len(receiver.A) > 0 {
+        let value = types.ArgsPtr.Get(receiver.A, 0).T
+        if check.noIdentity(value) {
+            let (better, has_better) = kind.suggest().get2(value.NonNull().K)
+            let advice = if has_better { rt.text(" Consider using '").concat(better).concat(rt.text("' instead.")) } else { rt.Str.empty() }
+            c.warning(syntax.StartPos(x.as_node()), "ATOMIC_REF_WITHOUT_CONSISTENT_IDENTITY",
+                "This call may have inconsistent results because '%s' uses identity equality and '%s' does not have a consistent identity.%s",
+                [bridge.text(kind.name()), bridge.text(value.String()), bridge.text(advice)])
         }
     }
-    let items = x.Args()
-    for i in 0i64..items.len() {
-        let a = items.at(i)
-        let p = check.callParamIndex(x, i)
-        if p < k.first() || p >= x.Sym().Params().len() {
-            continue
-        }
-        let at = gen.m_Type(a)
-        if check.noIdentity(at) {
-            c.warnf(syntax.StartPos(a), rt.text("ATOMIC_REF_CALL_ARGUMENT_WITHOUT_CONSISTENT_IDENTITY"), rt.text("This call may have inconsistent results because the type of this argument, '%s', does not have a consistent identity."), rt.slice_at<rt.Iface>(frame_.at + 2, [bridge.kotlin_type(at)]))
+    let arguments = x.Args()
+    for i in 0..arguments.len() {
+        let parameter = check.callParamIndex(x, i)
+        if parameter < kind.first() || parameter >= x.Sym().Params().len() { continue }
+        let t = gen.m_Type(arguments.at(i))
+        if check.noIdentity(t) {
+            c.warning(syntax.StartPos(arguments.at(i)), "ATOMIC_REF_CALL_ARGUMENT_WITHOUT_CONSISTENT_IDENTITY",
+                "This call may have inconsistent results because the type of this argument, '%s', does not have a consistent identity.", [bridge.kotlin_type(t)])
         }
     }
 }
 
-// noIdentity reports whether values of type t have no consistent
-// identity: whether t, nullable or not, is a primitive type or a value
-// class.
-@overflow(wrap)
+/// Whether `t`, nullable or not, is a primitive or a value class.
 pub fn noIdentity(t: types.Type) -> bool needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let t = t
-    t = t.NonNull()
-    if types.IsPrimitiveKind(t.K) {
-        return true
-    } else if t.K == types.Class && !t.C.is_nil() {
-        return check.ensured(t.C).Value()
-    }
-    return false
+    let t = t.NonNull()
+    types.IsPrimitiveKind(t.K) || t.K == types.Class && !t.C.is_nil() && check.ensured(t.C).Value()
 }
 
-// callParamIndex returns the index of the parameter of x.Sym that call x
-// passes its argument i to, or -1.
-@overflow(wrap)
+/// The parameter that a call passes its argument number `i` to, or -1.
 pub fn callParamIndex(x: syntax.CallPtr, i: i64) -> i64 needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    if !x.ArgMap().is_nil() {
-        if i >= x.ArgMap().len() {
-            return -1i64
-        }
-        return x.ArgMap().at(i)
-    } else if i < x.Names().len() && !rt.Str.eq(x.Names().at(i), rt.Str { v: 0 }) {
-        let items = x.Sym().Params()
-        for j in 0i64..items.len() {
-            let p = items.at(j)
-            if rt.Str.eq(p.Name(), x.Names().at(i)) {
-                return j
-            }
-        }
-        return -1i64
-    }
-    return i
-}
-
-// synchronizedLock reports a call of kotlin's synchronized whose lock
-// has no consistent identity, as kotlinc does
-// (SYNCHRONIZED_BLOCK_ON_VALUE_CLASS_OR_PRIMITIVE): synchronized(1) {}
-// locks a new box each time. A nullable primitive, Int?, is a box and
-// isn't reported, nor is a platform one, Int!, which only warns (see
-// synchronizedValueBased), but a nullable value class, V?, is.
-@overflow(wrap)
-pub fn CheckerPtr.synchronizedLock(c: check.CheckerPtr, x: syntax.CallPtr) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let frame_ = rt.frame(2)
-    defer { rt.unframe(frame_) }
-    if !x.Sym().Name().is("synchronized") || (!rt.Str.has_prefix(x.Sym().Facade(), rt.text("kotlin/StandardKt"))) {
-        return
-    }
-    let items = x.Args()
-    for i in 0i64..items.len() {
-        let a = items.at(i)
-        let p = i
-        if i < x.ArgMap().len() {
-            p = x.ArgMap().at(i)
-        }
-        if p != 0 || a.is_nil() {
-            continue
-        }
-        let t = gen.m_Type(a)
-        if ((t.N || t.P) && types.IsPrimitiveKind(t.K)) || (!check.noIdentity(t)) {
-            continue
-        }
-        c.errorf(syntax.StartPos(a), rt.text("SYNCHRONIZED_BLOCK_ON_VALUE_CLASS_OR_PRIMITIVE_ERROR"), rt.text("synchronizing on '%s' is forbidden"), rt.slice_at<rt.Iface>(frame_.at, [bridge.kotlin_type(t)]))
-    }
-}
-
-// polymorphicSpread reports a spread argument of a signature-polymorphic
-// call, as mh.invokeExact(*args), whose descriptor the arguments' types
-// give, as kotlinc's FirJvmPolymorphicSignatureCallChecker does.
-@overflow(wrap)
-pub fn CheckerPtr.polymorphicSpread(c: check.CheckerPtr, x: syntax.CallPtr) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    if !x.Sym().Polymorphic() {
-        return
-    }
-    let items = x.Args()
-    for index in 0i64..items.len() {
-        let a = items.at(index)
-        if syntax.node(a) is .Spread(sp) {
-            c.errorf(sp.P(), rt.text("SPREAD_ON_SIGNATURE_POLYMORPHIC_CALL_ERROR"), rt.text("spread operator is prohibited for arguments to signature-polymorphic calls"), rt.Slice<rt.Iface> {})
-        }
-    }
+    if !x.ArgMap().is_nil() { return if i < x.ArgMap().len() { x.ArgMap().at(i) } else { -1 } }
+    if i >= x.Names().len() || x.Names().at(i).is_empty() { return i }
+    let name = x.Names().at(i)
+    x.Sym().Params().find_index({ p => p.Name().eq(name) })
 }

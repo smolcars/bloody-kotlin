@@ -1,6 +1,7 @@
 namespace infer
 
-/// A type in the arena. Equal types have equal IDs, so `==` compares types.
+/// A type in the arena. Equal types have equal IDs, so `==` compares types. It also
+/// tells an `Int.() -> Int` from an `(Int) -> Int`, which `Types.same` doesn't.
 @derive(Copy, Eq, Hash)
 pub struct TypeId {
     priv raw: u32
@@ -57,9 +58,20 @@ pub struct TypeList {
     priv count: u32 = 0
 }
 
+/// What the first parameters of a function type are. An `Int.() -> Int` can always be
+/// used as an `(Int) -> Int` and the other way round.
+@derive(Copy, Eq, Hash)
+pub struct Receivers {
+    /// How many context parameters come first.
+    pub contexts: u8 = 0
+    /// The parameter after those is a receiver.
+    pub extension: bool = false
+}
+
 @derive(Copy, Eq, Hash)
 pub enum Node {
-    Class { class: ClassId, args: ArgList, nullable: bool }
+    /// Only a function type has `receivers`.
+    Class { class: ClassId, args: ArgList, nullable: bool, receivers: Receivers }
     Param { param: ParamId, nullable: bool }
     Var { var: VarId, nullable: bool }
     Captured { capture: CaptureId, nullable: bool }
@@ -91,12 +103,16 @@ priv struct Mentions {
     read: bool = false
     temporary: bool = false
     literal: bool = false
+    /// A function type with receivers.
+    receivers: bool = false
 }
 
 @derive(Copy)
 priv struct Entry {
     node: Node
     mentions: Mentions
+    /// The type without the receivers of function types in it.
+    plain: TypeId
 }
 
 @derive(Copy)
@@ -191,6 +207,19 @@ pub fn Types.has_literal(t: Types, ty: TypeId) -> bool {
     t.mentions(ty).literal
 }
 
+/// Whether two types differ at most in the receivers of function types. K2 takes such
+/// types for equal, and the first one of them stands for both.
+pub fn Types.same(t: Types, a: TypeId, b: TypeId) -> bool {
+    a == b || t.entries[a.raw.to_u64()].plain == t.entries[b.raw.to_u64()].plain
+}
+
+/// Adds `ty` unless `types` has the same type.
+fn Types.push_new(t: Types, mut types: Vec<TypeId>, ty: TypeId) {
+    if !types.any({ known => t.same(known, ty) }) {
+        types.push(ty)
+    }
+}
+
 pub fn Types.arg(t: Types, list: ArgList, i: u64) -> Arg {
     assert i < list.len()
     t.args[list.start.to_u64() + i]
@@ -245,17 +274,49 @@ pub fn Types.intern(mut t: Types, node: Node) -> TypeId {
     if t.ids.lookup(node) is .Some(found) {
         return found
     }
-    let id = TypeId { raw: t.entries.len().to_u32() }
     let mentions = t.mentions_of(node)
-    t.entries.push(Entry { node, mentions })
+    let without = if mentions.receivers { Option.Some(t.without_receivers(node)) } else { Option<TypeId>.None }
+    let id = TypeId { raw: t.entries.len().to_u32() }
+    t.entries.push(Entry { node, mentions, plain: without ?? id })
     t.ids.insert(node, id)
     t.need_all(node)
     id
 }
 
+/// The type `node` without the receivers of function types in it.
+priv fn Types.without_receivers(mut t: Types, node: Node) -> TypeId {
+    match node {
+        .Class { class, args, nullable, .. } => {
+            let plain: Vec<Arg> = []
+            for i in 0..args.len() {
+                let arg = t.arg(args, i)
+                plain.push(if arg is .Of { variance, ty } { Arg.Of { variance, ty: t.plain_of(ty) } } else { arg })
+            }
+            let list = t.arg_list(plain)
+            t.intern(.Class { class, args: list, nullable, receivers: Receivers {} })
+        }
+        .Meet { parts } => {
+            let plain: Vec<TypeId> = []
+            for i in 0..parts.len() {
+                t.push_new(mut plain, t.plain_of(t.member(parts, i)))
+            }
+            t.meet_of(plain)
+        }
+        .Flexible { lower, upper } => t.flexible(t.plain_of(lower), t.plain_of(upper))
+        .Param { .. } | .Var { .. } | .Captured { .. } | .Literal { .. } | .NotNull { .. } | .Error => t.intern(node)
+    }
+}
+
+priv fn Types.plain_of(t: Types, ty: TypeId) -> TypeId {
+    t.entries[ty.raw.to_u64()].plain
+}
+
 priv fn Types.mentions_of(t: Types, node: Node) -> Mentions {
     match node {
-        .Class { args, .. } => t.mentions_in_args(args)
+        .Class { args, receivers, .. } => {
+            let found = t.mentions_in_args(args)
+            Mentions { receivers: found.receivers || receivers != Receivers {}, ..found }
+        }
         .Meet { parts } => t.mentions_in_members(parts)
         .Param { .. } | .Error => Mentions {}
         .Var { .. } => Mentions { var: true }
@@ -265,7 +326,8 @@ priv fn Types.mentions_of(t: Types, node: Node) -> Mentions {
             let found = Mentions { read: !temporary, temporary }
             match t.projection(capture) {
                 .Star => found
-                .Of { ty, .. } => Mentions.join(found, t.mentions(ty))
+                // Another capture is another type, whatever the receivers in it.
+                .Of { ty, .. } => Mentions { receivers: false, ..Mentions.join(found, t.mentions(ty)) }
             }
         }
         .NotNull { of } => t.mentions(of)
@@ -297,17 +359,33 @@ priv fn Mentions.join(a: Mentions, b: Mentions) -> Mentions {
         read: a.read || b.read,
         temporary: a.temporary || b.temporary,
         literal: a.literal || b.literal,
+        receivers: a.receivers || b.receivers,
     }
 }
 
 pub fn Types.class(mut t: Types, class: ClassId, args: [Arg]) -> TypeId {
+    t.function(class, args, Receivers {})
+}
+
+/// A function type whose first parameters are `receivers`.
+pub fn Types.function(mut t: Types, class: ClassId, args: [Arg], receivers: Receivers) -> TypeId {
     let list = t.arg_list(args)
-    t.intern(.Class { class, args: list, nullable: false })
+    t.intern(.Class { class, args: list, nullable: false, receivers })
+}
+
+/// The receivers of the function type `ty`. None for any other type.
+pub fn Types.receivers(t: Types, ty: TypeId) -> Receivers {
+    if t.node(t.lower(ty)) is .Class { receivers, .. } { receivers } else { Receivers {} }
+}
+
+/// How many parameters of the function type are receivers or context parameters.
+fn Receivers.count(receivers: Receivers) -> u64 {
+    receivers.contexts.to_u64() + if receivers.extension { 1u64 } else { 0 }
 }
 
 /// A class without type arguments.
 pub fn Types.plain(mut t: Types, class: ClassId) -> TypeId {
-    t.intern(.Class { class, args: ArgList {}, nullable: false })
+    t.intern(.Class { class, args: ArgList {}, nullable: false, receivers: Receivers {} })
 }
 
 pub fn Types.param(mut t: Types, param: ParamId) -> TypeId {
@@ -326,7 +404,7 @@ pub fn Types.error(mut t: Types) -> TypeId {
 pub fn Types.flexible(mut t: Types, lower: TypeId, upper: TypeId) -> TypeId {
     let low = t.lower(lower)
     let high = t.upper(upper)
-    if low == high { low } else { t.intern(.Flexible { lower: low, upper: high }) }
+    if t.same(low, high) { low } else { t.intern(.Flexible { lower: low, upper: high }) }
 }
 
 pub fn Types.lower(t: Types, ty: TypeId) -> TypeId {

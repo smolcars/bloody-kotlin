@@ -19,6 +19,10 @@ old code in [compiler/check](../compiler/check) still decides every type.
   passed for a type variable, as in `id { 1 }`, waits until the constraints or
   the other lambdas of the variable say what function type it has, or until it
   has to say that itself. Only the tests use this so far.
+- **Receivers.** A function type says how many of its first parameters are
+  context parameters and whether the next one is a receiver, as K2's type
+  attributes do. Such types are distinct, but every check of the constraints
+  treats `Int.() -> Int` and `(Int) -> Int` as equal.
 - **Open literals.** `1` has a type that stands for every integer class it
   fits. It takes a class when the outermost call is solved.
 - **One system.** An expression and everything nested in it share one list of
@@ -67,6 +71,7 @@ that is still open. When the outermost call is done, `declared_type_of` and
 | --- | --- |
 | Supertypes, variance and bounds | Declared before anything is inferred, as `Types.next_missing` asks for them. Inference never calls the checker back. |
 | Types | Converted on the way in and out. The old checker's own handle is kept beside each ID, so a type that didn't change comes back as the same one. |
+| Lambdas | A lambda that is an argument goes to `Solver.invoke` or `Solver.choose`. Anywhere else it goes to `Solver.lambda_alone`, which gives the call that solves it. Before checking a body, `Solver.receivers` says which of its parameters are `this`. |
 | Smart casts, `when` that isn't exhaustive, `if` without `else` | The old checker decides them, as K2 does outside its solver. |
 
 The hard part is an operand that is itself a generic call, such as
@@ -80,14 +85,10 @@ type it gets.
 ## Left out for now
 
 Lambdas passed for a functional interface, and those whose parameters only the
-body determines, as in `buildList { add(1) }`. Also those with parameters whose
-function type comes from a value or an expected type, as in
-`val f: (Int) -> Int = id { it }`, or from the result of a function type that was
-made for lambdas. The type doesn't say yet which parameters are receivers. All
-of these are refused. Also callable references, `@NoInfer`, raw and dynamic
-types, solving a variable by a bound that names it (`T : Comparable<T>`) and
-warnings about empty intersections. Comments marked `shortcut:` name the places
-in the code.
+body determines, as in `buildList { add(1) }`. Both are refused. Also callable
+references, `@NoInfer`, raw and dynamic types, solving a variable by a bound
+that names it (`T : Comparable<T>`) and warnings about empty intersections.
+Comments marked `shortcut:` name the places in the code.
 
 ## Compared with the old checker and kotlinc
 
@@ -153,6 +154,10 @@ wrong until calls, overloads and lambdas are solved in the same system.
 - kotlinc refuses `larger(l, 1!!)` for a `Long` and a `fun <T : Comparable<T>>
   larger(a: T, b: T): T`, but accepts it with the arguments swapped. The engine
   accepts both.
+- kotlinc accepts `two(cell({ a, b: Int -> 1 }), cell(f))` for a
+  `fun <T> two(a: Cell<T>, b: Cell<T>)` and an `f: (Int, String) -> Int`. The
+  program throws a `ClassCastException` when the lambda is called. The engine
+  refuses it, as kotlinc does when the parameter type is known.
 
 ## Tests
 

@@ -1,0 +1,220 @@
+namespace infer
+
+// Lambdas that are passed for something other than a function type. For a type variable,
+// as in `id { 1 }`, the function type comes from what else is known of the variable, if
+// anything is. For a class such as `Any` it comes from the lambda alone.
+
+/// A lambda passed for a type variable, until its function type is known.
+struct Open {
+    /// The variable, which can be marked nullable.
+    expected: TypeId
+    /// The parameters that the lambda lists. None without any.
+    listed: Option<Vec<Option<TypeId>>>
+    /// The function type with as many parameters as the lambda lists.
+    class: ClassId
+}
+
+/// A function type that was made for the lambdas that are passed for a variable.
+struct Revised {
+    var: VarId
+    ty: TypeId
+    /// Its variables, which belong to the lambda it was made for.
+    vars: Vec<VarId>
+}
+
+/// The function type that a constraint gives, seen from the variable.
+struct Given {
+    class: ClassId
+    ty: TypeId
+}
+
+/// What one source says of the parameters: each type and how the parameter's own
+/// type relates to it. None for one without a type.
+priv struct Hints {
+    class: ClassId
+    params: Vec<Option<TypeId>>
+}
+
+/// Whether a lambda for `expected` waits for more to be known. It doesn't if the
+/// code says that the variable is a class without type arguments, as in `id<Any> { }`.
+fn System.stays_open(mut s: System, expected: TypeId) -> bool {
+    let .Some(var) = s.types.as_var(expected) else {
+        return false
+    }
+    !s.constraints(var).any({ c => c.origin == .TypeArgument && s.types.args(c.ty).len() == 0 })
+}
+
+/// Makes a function type for the first of `lambdas` for which something is known, and
+/// returns its index. The others that are passed for the same variable share it.
+// shortcut: K2 also shares it between two variables in the same place of the types of
+// one call, as in `two(cell { a, b: Int -> 1 }, cell { a: Int, b -> 1 })`, which is
+// refused here, when a program needs it.
+// shortcut: a function type with parameters doesn't say how many are receivers, so a
+// lambda for one is refused, when function types carry that themselves.
+fn System.revise(mut s: System, lambdas: [Waiting]) -> Option<u64> {
+    for i in 0..lambdas.len() {
+        let .Some(open) = lambdas[i].open else {
+            continue
+        }
+        let expected = s.resolve(open.expected)
+        let .Some(var) = s.types.as_var(expected) else {
+            continue
+        }
+        if s.revised_for(var).is_some() {
+            continue
+        }
+        let near = s.next_to(var)
+        let given = s.function_types_of(near)
+        if given.any({ one => one.class != given[0].class }) {
+            continue
+        }
+        let hints: Vec<Hints> = []
+        for j in 0..lambdas.len() {
+            if j == i || !(lambdas[j].open is .Some(_)) {
+                continue
+            }
+            let .Some(other) = lambdas[j].open else {
+                continue
+            }
+            let seen = s.resolve(other.expected)
+            if other.listed is .Some(params) && s.types.as_var(seen) is .Some(there) && s.are_related(var, there) {
+                hints.push(Hints { class: other.class, params: [param for param in params] })
+            }
+        }
+        if open.listed is .Some(params) {
+            if given.is_empty() && !params.any({ param => param.is_none() }) {
+                continue
+            }
+            hints.push(Hints { class: open.class, params: [param for param in params] })
+        }
+        if given.is_empty() && hints.is_empty() {
+            continue
+        }
+        s.make_function_type(var, expected, given, hints)
+        return .Some(i)
+    }
+    .None
+}
+
+/// Whether a constraint makes the two variables depend on each other directly, or
+/// both on a third one.
+priv fn System.are_related(mut s: System, a: VarId, b: VarId) -> bool {
+    if a == b {
+        return true
+    }
+    let left = s.next_to(a)
+    let right = s.next_to(b)
+    left.any({ var => var != a && (var == b || right.contains(var)) })
+}
+
+/// The variables that a constraint compares with `var`, and `var` last.
+priv fn System.next_to(mut s: System, var: VarId) -> Vec<VarId> {
+    let found: Vec<VarId> = []
+    for c in s.constraints(var) {
+        if s.types.as_var(c.ty) is .Some(other) && other != var && !found.contains(other) {
+            found.push(other)
+        }
+    }
+    for i in 0..s.vars.len() {
+        let owner = VarId { raw: i.to_u32() }
+        if s.vars[i].fixed.is_some() || owner == var || found.contains(owner) {
+            continue
+        }
+        if s.constraints(owner).any({ c => s.types.as_var(c.ty) == .Some(var) }) {
+            found.push(owner)
+        }
+    }
+    found.push(var)
+    found
+}
+
+fn System.function_types_of(mut s: System, vars: Vec<VarId>) -> Vec<Given> {
+    let found: Vec<Given> = []
+    for var in vars {
+        for c in s.constraints(var) {
+            if s.types.node(s.types.lower(c.ty)) is .Class { class, .. } && s.types.is_function(class) {
+                found.push(Given { class, ty: c.ty })
+            }
+        }
+    }
+    found
+}
+
+/// Makes the function type `(P1, P2) -> R` with new variables and requires that it fits
+/// `expected`, which `var` is.
+priv fn System.make_function_type(mut s: System, var: VarId, expected: TypeId, given: Vec<Given>, hints: Vec<Hints>) {
+    let first = if given.is_empty() { hints[0].class } else { given[0].class }
+    let count = if given.is_empty() { hints[0].params.len() } else { s.types.args(given[0].ty).len() - 1 }
+    if !given.is_empty() && count > 0 {
+        s.fail_shape(expected)
+    }
+    let vars: Vec<VarId> = []
+    let args: Vec<Arg> = []
+    for i in 0..count {
+        let own = s.add_var(VarOptions {})
+        vars.push(own)
+        let bare = s.types.var(own)
+        args.push(.Of { variance: .Inv, ty: bare })
+        for hint in hints {
+            if i < hint.params.len() && hint.params[i] is .Some(ty) {
+                s.require(bare, ty, .Argument)
+            }
+        }
+    }
+    let result = s.add_var(VarOptions {})
+    vars.push(result)
+    args.push(.Of { variance: .Inv, ty: s.types.var(result) })
+    let bare = s.types.class(first, args)
+    let marked = !given.is_empty() && !given.any({ one => !s.types.can_be_null(one.ty) })
+    let ty = if marked { s.types.nullable(bare) } else { bare }
+    s.revised.push(Revised { var, ty, vars })
+    s.require(ty, expected, .Argument)
+}
+
+/// Whether a lambda for `ty` gets its function type from itself.
+fn Types.takes_plain_lambda(t: Types, ty: TypeId) -> bool {
+    match t.head(ty) {
+        .Class { class } => !t.is_function(class) && !t.declared(class).takes_lambda
+        .Error => false
+        _ => true
+    }
+}
+
+fn System.revised_for(s: System, var: VarId) -> Option<TypeId> {
+    for one in s.revised {
+        if one.var == var {
+            return .Some(one.ty)
+        }
+    }
+    .None
+}
+
+/// The parts of a lambda whose function type comes from itself, with new variables for
+/// the types that it doesn't write.
+struct Plain {
+    signature: Signature
+    ty: TypeId
+    vars: Vec<VarId>
+}
+
+fn System.plain_function(mut s: System, shape: LambdaShape) -> Plain {
+    let vars: Vec<VarId> = []
+    let inputs: Vec<TypeId> = []
+    if shape.params is .Some(params) {
+        for param in params {
+            if param is .Some(written) {
+                inputs.push(written)
+            } else {
+                let own = s.add_var(VarOptions {})
+                vars.push(own)
+                inputs.push(s.types.var(own))
+            }
+        }
+    }
+    let result = s.add_var(VarOptions {})
+    vars.push(result)
+    let output = s.types.var(result)
+    let args = [Arg.Of { variance: .Inv, ty: input } for input in inputs]
+    args.push(.Of { variance: .Inv, ty: output })
+    Plain { signature: Signature { inputs, output }, ty: s.types.class(shape.class, args), vars }
+}

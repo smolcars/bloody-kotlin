@@ -15,8 +15,10 @@ old code in [compiler/check](../compiler/check) still decides every type.
 - **Lambdas.** Solving a call stops at a lambda once its parameter types are
   known. `Solver.next_body` names it, the caller checks its body and gives the
   values it can return to `Solver.answer`, and solving goes on. The calls in the
-  body share the system but not the errors of the call around them. Only the
-  tests use this so far.
+  body share the system but not the errors of the call around them. A lambda
+  passed for a type variable, as in `id { 1 }`, waits until the constraints or
+  the other lambdas of the variable say what function type it has, or until it
+  has to say that itself. Only the tests use this so far.
 - **Open literals.** `1` has a type that stands for every integer class it
   fits. It takes a class when the outermost call is solved.
 - **One system.** An expression and everything nested in it share one list of
@@ -49,6 +51,7 @@ Types live in one arena and equal types have equal IDs. Nothing is on the
 | [calls](../compiler/infer/calls.blood) | `FirSyntheticCallGenerator.kt`, `FirCallCompleter.kt`, `FirCallCompletionResultsWriterTransformer.kt` |
 | [functions](../compiler/infer/functions.blood) | `CreateFreshTypeVariableSubstitutorStage.kt`, `CollectTypeVariableUsagesInfo.kt` |
 | [lambdas](../compiler/infer/lambdas.blood) | `PostponedArgumentsAnalyzer.kt`, `ArgumentCheckingProcessor.kt`, `InferenceUtils.kt` |
+| [openlambdas](../compiler/infer/openlambdas.blood) | `PostponedArgumentInputTypesResolver.kt`, `CheckLambdaAgainstTypeVariableContradiction` in `ResolutionStages.kt` |
 | [overloads](../compiler/infer/overloads.blood) | `ConeOverloadConflictResolver.kt`, `FlatSignature.kt` |
 | [emptiness](../compiler/infer/emptiness.blood) | `EmptyIntersectionTypeChecker.kt`, `CheckIncompatibleTypeVariableUpperBounds` in `ResolutionStages.kt` |
 
@@ -76,10 +79,11 @@ type it gets.
 
 ## Left out for now
 
-Lambdas passed for a type variable, as in `run { { 1 } }`, or at the end of one
-that gives Unit, and those whose parameters only the body determines, as in
-`buildList { add(1) }`. All of these are refused. Also callable references, `@NoInfer`, raw and dynamic types, solving a variable by a
-bound that names it (`T : Comparable<T>`)
+Lambdas passed for a functional interface, for a type variable that must be a
+function with parameters, as in `val f: (Int) -> Int = id { it }`, and those
+whose parameters only the body determines, as in `buildList { add(1) }`. All of
+these are refused. Also callable references, `@NoInfer`, raw and dynamic types,
+solving a variable by a bound that names it (`T : Comparable<T>`)
 and warnings about empty intersections. Comments marked `shortcut:` name the
 places in the code.
 

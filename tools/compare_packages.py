@@ -17,6 +17,84 @@ from apps.artifacts import ROOT, VERIFIER, digest, verified_origin, workspace
 BASELINE = ROOT / "tests/baseline"
 FIXTURES = ROOT / "tests/fixtures"
 
+# Heavy driver tests whose subtests invoke kotlinc/JVM. An odd shard count for
+# TestRun balances alternating withLib=false/true pairs across shards.
+_MIN_SHARDS = {
+    ("internal/driver", "TestRun"): 21,
+    ("internal/driver", "TestKotlincLibrary"): 8,
+    ("internal/driver", "TestJavaNullabilityWarnings"): 6,
+    ("internal/driver", "TestCompose"): 6,
+    ("internal/driver", "TestLibrary"): 6,
+    ("internal/driver", "TestSerialization"): 4,
+}
+_ODD_SHARD_TESTS = frozenset({("internal/driver", "TestRun")})
+_DRIVER_SHARD_WEIGHTS = {
+    "TestRun": 185,
+    "TestErrors": 36,
+    "TestKotlincLibrary": 32,
+    "TestJavaNullabilityWarnings": 26,
+    "TestLibrary": 22,
+    "TestCompose": 16,
+    "TestSerialization": 12,
+    "TestMetro": 10,
+    "TestLibraryErrors": 8,
+    "TestJavaInteropResolution": 8,
+    "TestRecoveredErrorNames": 7,
+    "TestParcelize": 7,
+}
+
+
+def parse_shard(spec):
+    match = re.fullmatch(r"(\d+)/(\d+)", spec)
+    if not match:
+        raise ValueError(f"Invalid shard {spec!r}: expected INDEX/COUNT")
+    index, count = int(match[1]), int(match[2])
+    if count < 1 or not (0 <= index < count):
+        raise ValueError(f"Invalid shard {spec!r}: expected 0 <= INDEX < COUNT")
+    return index, count
+
+
+def shard_selection(selected, expected, interop, shard):
+    """Partition selected packages (splitting internal/driver by top-level test) into shard buckets.
+
+    Returns (shard_selected, test_filters) where shard_selected preserves the order
+    of selected and test_filters maps split packages to the exact set of top-level
+    tests owned by this shard. Raises ValueError if the requested shard is empty.
+    """
+    index, count = shard
+    selected = list(dict.fromkeys(selected))
+    units = []
+    for package in selected:
+        if package == "interop":
+            units.append((3, "interop", None))
+        elif package == "internal/driver":
+            counts = Counter(case.partition("/")[0] for case in expected[package])
+            for name in sorted(counts):
+                weight = _DRIVER_SHARD_WEIGHTS.get(name, max(1, (counts[name] + 2) // 3))
+                units.append((weight, package, name))
+        else:
+            weight = max(2, min(35, (len(expected[package]) + 29) // 30))
+            units.append((weight, package, None))
+
+    loads = [0] * count
+    buckets = [[] for _ in range(count)]
+    for weight, package, name in sorted(units, key=lambda item: (-item[0], item[1], item[2] or "")):
+        bucket = min(range(count), key=lambda i: (loads[i], i))
+        loads[bucket] += weight
+        buckets[bucket].append((package, name))
+
+    assigned = buckets[index]
+    if not assigned:
+        raise ValueError(f"Empty shard {index}/{count}")
+
+    whole = {package for package, name in assigned if name is None}
+    filters = {}
+    for package, name in assigned:
+        if name is not None:
+            filters.setdefault(package, set()).add(name)
+    shard_selected = [package for package in selected if package in whole or package in filters]
+    return shard_selected, filters
+
 
 def package_results(lines):
     """Read the frozen per-test outcomes. Treat repeats and malformed rows as errors."""
@@ -74,18 +152,35 @@ def compare(package, expected, actual):
     print(f"{package}  {counts['pass']} passed, {counts['skip']} skipped", flush=True)
 
 
-def plan_tests(expected, listed):
+def plan_tests(expected, listed, package=None):
     """Run every top-level test in a fresh process and bound large corpus runs."""
     counts = Counter(case.partition("/")[0] for case in expected)
     if sorted(listed) != sorted(counts):
         raise ValueError("Test inventory differs from the baseline")
-    # Up to 80 outcomes per process kept the largest driver suite near 1 GiB.
-    return [(name, (counts[name] + 79) // 80) for name in listed]
+    direct_subs = {}
+    for case in expected:
+        head, sep, rest = case.partition("/")
+        if sep:
+            direct_subs.setdefault(head, set()).add(rest.partition("/")[0])
+    plan = []
+    for name in listed:
+        # Up to 80 outcomes per process kept the largest driver suite near 1 GiB.
+        shards = (counts[name] + 79) // 80
+        if package is not None:
+            key = (package, name)
+            target = max(shards, _MIN_SHARDS.get(key, 1))
+            if key in _ODD_SHARD_TESTS and target > 1 and target % 2 == 0:
+                target += 1
+            shards = min(target, max(1, len(direct_subs.get(name, ()))))
+        plan.append((name, shards))
+    return plan
 
 
-def _merge_shard_into(name, merged, part):
+def _merge_shard_into(name, merged, part, require_child=False):
     if name not in part or part[name] != merged.get(name, part[name]):
         raise ValueError(f"Inconsistent or missing parent {name}")
+    if require_child and not any(case != name for case in part):
+        raise ValueError(f"Empty subtest shard for {name}")
     for case, status in part.items():
         if case != name and (not case.startswith(name + "/") or case in merged):
             raise ValueError(f"Unexpected or repeated subtest {case}")
@@ -108,10 +203,31 @@ def _run_shard(binary, directory, env, name, shard):
     return result.stdout.splitlines()
 
 
-def run_tests(binary, directory, env, expected, jobs=1):
+def _filter_expected(expected, only_tests):
+    if only_tests is None:
+        return expected
+    return {case: status for case, status in expected.items() if case.partition("/")[0] in only_tests}
+
+
+def _select_plan(plan, only_tests, package):
+    if only_tests is None:
+        return plan
+    known = {name for name, _ in plan}
+    unknown = set(only_tests) - known
+    if unknown:
+        raise ValueError(f"Unknown test selection for {package or 'package'}: {sorted(unknown)}")
+    selected = [(name, count) for name, count in plan if name in only_tests]
+    if not selected:
+        raise ValueError(f"Empty test selection for {package or 'package'}")
+    return selected
+
+
+def run_tests(binary, directory, env, expected, jobs=1, only_tests=None):
     listed = _run_shard(binary, directory, env, "list", "0/1")
-    plan = plan_tests(expected, listed)
+    package = env.get("TEST_PACKAGE")
+    plan = _select_plan(plan_tests(expected, listed, package=package), only_tests, package)
     counts = Counter(case.partition("/")[0] for case in expected)
+    shard_counts = dict(plan)
     tasks = []
     for name, count in plan:
         weight = (counts[name] + count - 1) // count
@@ -124,7 +240,8 @@ def run_tests(binary, directory, env, expected, jobs=1):
     merged_by_name = {name: {} for name, _ in plan}
     if jobs <= 1 or len(tasks) <= 1:
         for _, name, shard in tasks:
-            _merge_shard_into(name, merged_by_name[name], blood_results(_run_shard(binary, directory, env, name, shard)))
+            _merge_shard_into(name, merged_by_name[name], blood_results(_run_shard(binary, directory, env, name, shard)),
+                              require_child=shard_counts[name] > 1)
     else:
         with ThreadPoolExecutor(min(jobs, len(tasks))) as pool:
             futures = {}
@@ -133,7 +250,8 @@ def run_tests(binary, directory, env, expected, jobs=1):
                     futures[pool.submit(_run_shard, binary, directory, env, name, shard)] = name
                 for future in as_completed(futures):
                     name = futures[future]
-                    _merge_shard_into(name, merged_by_name[name], blood_results(future.result()))
+                    _merge_shard_into(name, merged_by_name[name], blood_results(future.result()),
+                                      require_child=shard_counts[name] > 1)
             except BaseException:
                 for future in futures:
                     future.cancel()
@@ -176,32 +294,40 @@ def check_interop(binary, directory, env, expected, jobs=1):
     if not nested.returncode or "unrooted caller" not in nested.stderr + nested.stdout:
         raise ValueError("Collection across an unrooted caller was not rejected")
     name = "TestShardNames"
+    subset = {k: v for k, v in expected.items() if k.split("/")[0] == name}
     merged = {}
     for shard in ("0/2", "1/2"):
-        _merge_shard_into(name, merged, blood_results(_run_shard(binary, directory, env, name, shard)))
-    subset = {k: v for k, v in expected.items() if k.split("/")[0] == name}
+        _merge_shard_into(name, merged, blood_results(_run_shard(binary, directory, env, name, shard)),
+                          require_child=len(subset) > 2)
     compare("sharded", subset, merged)
     compare("interop", expected, run_tests(binary, directory, env, expected, jobs=jobs))
 
 
-def run_packages(binary, root, env, selected, expected, interop, jobs=4):
+def run_packages(binary, root, env, selected, expected, interop, jobs=4, test_filters=None):
     """Run all selected packages concurrently on a shared bounded worker pool."""
     selected = list(dict.fromkeys(selected))
     if not selected:
-        return
+        return {}
+    test_filters = test_filters or {}
     regular = [pkg for pkg in selected if pkg != "interop"]
     has_interop = "interop" in selected
 
     if jobs <= 1 or (len(regular) <= 1 and not has_interop):
+        results = {}
         for package in selected:
             if package == "interop":
                 check_interop(binary, root, env, interop, jobs=jobs)
+                results["interop"] = interop
                 continue
             directory = root / package
             directory.mkdir(parents=True, exist_ok=True)
-            actual = run_tests(binary, directory, dict(env, TEST_PACKAGE=package), expected[package], jobs=jobs)
-            compare(package, expected[package], actual)
-        return
+            only = test_filters.get(package)
+            actual = run_tests(binary, directory, dict(env, TEST_PACKAGE=package), expected[package],
+                               jobs=jobs, only_tests=only)
+            target = _filter_expected(expected[package], only)
+            compare(package, target, actual)
+            results[package] = actual
+        return results
 
     with ThreadPoolExecutor(jobs) as pool:
         list_futures = {}
@@ -224,12 +350,17 @@ def run_packages(binary, root, env, selected, expected, interop, jobs=4):
                 list_futures[fut] = "interop"
 
             plans = {}
+            shard_counts = {}
+            targets = {}
             tasks = []
             for fut in as_completed(list_futures):
                 package = list_futures[fut]
                 exp = interop if package == "interop" else expected[package]
-                plan = plan_tests(exp, fut.result())
+                only = test_filters.get(package)
+                plan = _select_plan(plan_tests(exp, fut.result(), package=package), only, package)
                 plans[package] = plan
+                shard_counts[package] = dict(plan)
+                targets[package] = _filter_expected(exp, only)
                 counts = Counter(case.partition("/")[0] for case in exp)
                 for name, count in plan:
                     weight = (counts[name] + count - 1) // count
@@ -272,8 +403,7 @@ def run_packages(binary, root, env, selected, expected, interop, jobs=4):
             ready = set()
             for package, rem in remaining.items():
                 if rem == 0:
-                    exp = interop if package == "interop" else expected[package]
-                    _check_expected(package, exp, {})
+                    _check_expected(package, targets[package], {})
                     actuals[package] = {}
                     if package != "interop" or (interop_gc_ok and interop_sharded_remaining == 0):
                         ready.add(package)
@@ -286,8 +416,7 @@ def run_packages(binary, root, env, selected, expected, interop, jobs=4):
                     package = selected[next_idx]
                     if package == "interop":
                         compare("sharded", interop_subset, interop_sharded_merged)
-                    exp = interop if package == "interop" else expected[package]
-                    compare(package, exp, actuals[package])
+                    compare(package, targets[package], actuals[package])
                     next_idx += 1
 
             flush_ready()
@@ -302,7 +431,8 @@ def run_packages(binary, root, env, selected, expected, interop, jobs=4):
                         ready.add("interop")
                         flush_ready()
                 elif kind == "interop_shard":
-                    _merge_shard_into(name, interop_sharded_merged, blood_results(fut.result()))
+                    _merge_shard_into(name, interop_sharded_merged, blood_results(fut.result()),
+                                      require_child=len(interop_subset) > 2)
                     interop_sharded_remaining -= 1
                     if interop_sharded_remaining == 0:
                         _check_expected("sharded", interop_subset, interop_sharded_merged)
@@ -310,19 +440,20 @@ def run_packages(binary, root, env, selected, expected, interop, jobs=4):
                             ready.add("interop")
                             flush_ready()
                 else:
-                    _merge_shard_into(name, merged_by_pkg[package][name], blood_results(fut.result()))
+                    _merge_shard_into(name, merged_by_pkg[package][name], blood_results(fut.result()),
+                                      require_child=shard_counts[package][name] > 1)
                     remaining[package] -= 1
                     if remaining[package] == 0:
-                        exp = interop if package == "interop" else expected[package]
                         actual = {}
                         for test_name, _ in plans[package]:
                             actual.update(merged_by_pkg[package][test_name])
-                        _check_expected(package, exp, actual)
+                        _check_expected(package, targets[package], actual)
                         actuals[package] = actual
                         if package != "interop" or (interop_gc_ok and interop_sharded_remaining == 0):
                             ready.add(package)
                             flush_ready()
             flush_ready()
+            return actuals
         except BaseException:
             for fut in (*list_futures, *work_futures):
                 fut.cancel()
@@ -333,9 +464,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("packages", nargs="*", help="Default to all packages and interop tests")
     parser.add_argument("-j", "--jobs", type=int, default=4, help="Concurrent test processes (default: 4)")
+    parser.add_argument("--shard", help="Run only deterministic slice INDEX/COUNT of the selected packages")
     args = parser.parse_args()
     if args.jobs < 1:
         parser.error("--jobs must be at least 1")
+    shard = None
+    if args.shard is not None:
+        try:
+            shard = parse_shard(args.shard)
+        except ValueError as err:
+            parser.error(str(err))
     work = workspace()
     env = test_environment(work)
     binary = work / "bin" / VERIFIER
@@ -362,12 +500,20 @@ def main():
     for package in selected:
         if package != "interop" and package not in expected:
             parser.error("Unrecognized package")
+    test_filters = None
+    if shard is not None:
+        selected, test_filters = shard_selection(selected, expected, interop, shard)
     with tempfile.TemporaryDirectory(dir=env["TMPDIR"]) as tmp:
         root = Path(tmp) / "fixtures"
         shutil.copytree(FIXTURES, root)
-        run_packages(binary, root, env, selected, expected, interop, jobs=args.jobs)
+        actuals = run_packages(binary, root, env, selected, expected, interop,
+                               jobs=args.jobs, test_filters=test_filters)
     if identity(work) != inputs:
         raise ValueError("Package inputs changed during comparison")
+    if shard is not None:
+        totals = Counter(status for outcomes in actuals.values() for status in outcomes.values())
+        print(f"shard {shard[0]}/{shard[1]}: {totals['pass']} passed, {totals['skip']} skipped "
+              f"({sum(totals.values())} outcomes)", flush=True)
 
 
 if __name__ == "__main__":

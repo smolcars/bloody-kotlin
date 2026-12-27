@@ -1,0 +1,249 @@
+/// The wire format of protocol buffers, in which Kotlin writes its metadata.
+namespace metadata
+
+/// Why metadata can't be read.
+pub enum DecodeError {
+    TruncatedVarint
+    LongVarint
+    TruncatedField
+    WireType(u64)
+    TruncatedVersion
+    BadVersion
+    TruncatedFlags
+    /// Numbers of a string, a qualified name and a type that aren't there.
+    NoString(i32)
+    NoQualifiedName(i32)
+    NoType(i32)
+    /// A declaration without a name, a function without a result type and a
+    /// property without a type.
+    Nameless
+    NoResultType { function: Vec<u8> }
+    NoPropertyType { property: Vec<u8> }
+}
+
+/// How a field's value is written.
+const VARINT: u64 = 0
+const EIGHT_BYTES: u64 = 1
+const LENGTH_FIRST: u64 = 2
+const FOUR_BYTES: u64 = 5
+
+/// Reads a message, which is a part of `bytes`.
+@derive(Copy)
+struct Cursor { bytes: [u8], at: u64, end: u64 }
+
+fn Range.cursor(r: Range, bytes: [u8]) -> Cursor from { bytes } {
+    Cursor { bytes: bytes, at: r.start.to_u64(), end: r.end.to_u64() }
+}
+
+fn Range.whole(bytes: [u8]) -> Range { Range { start: 0, end: bytes.len().to_u32() } }
+
+fn Cursor.more(c: Cursor) -> bool { c.at < c.end }
+
+/// What the cursor hasn't read.
+fn Cursor.rest(c: Cursor) -> Range { Range { start: c.at.to_u32(), end: c.end.to_u32() } }
+
+/// The number of the next field and how its value is written.
+fn Cursor.field(mut c: Cursor) -> (u64, u64) fails { DecodeError } {
+    let key = c.varint()?
+    (key >> 3, key & 7)
+}
+
+fn Cursor.varint(mut c: Cursor) -> u64 fails { DecodeError } {
+    let value: u64 = 0
+    let shift: u64 = 0
+    while shift < 64 {
+        if c.at == c.end { fail .TruncatedVarint }
+        let byte = c.bytes[c.at]
+        c.at += 1
+        value |= (byte & 0x7f).to_u64() << shift
+        if byte < 0x80 { return value }
+        shift += 7
+    }
+    fail .LongVarint
+}
+
+/// A signed number of 32 bits or a number that stands for a name.
+fn Cursor.int(mut c: Cursor) -> i32 fails { DecodeError } { c.varint()?.to_i32() }
+
+fn Cursor.bool(mut c: Cursor) -> bool fails { DecodeError } { c.varint()? != 0 }
+
+/// A number whose lowest bit is its sign.
+fn Cursor.zigzag(mut c: Cursor) -> i64 fails { DecodeError } {
+    let n = c.varint()?
+    if n & 1 == 0 { (n >> 1).to_i64() } else { (~(n >> 1)).to_i64() }
+}
+
+/// A text, a message or a list of numbers.
+fn Cursor.message(mut c: Cursor) -> Range fails { DecodeError } {
+    let len = c.varint()?
+    if len > c.end - c.at { fail .TruncatedField }
+    let start = c.at
+    c.at += len
+    Range { start: start.to_u32(), end: c.at.to_u32() }
+}
+
+/// The next bytes, of a number written with the lowest byte first.
+fn Cursor.little(mut c: Cursor, count: u64) -> u64 fails { DecodeError } {
+    if count > c.end - c.at { fail .TruncatedField }
+    let value: u64 = 0
+    for i in 0..count { value |= c.bytes[c.at + i].to_u64() << (i * 8) }
+    c.at += count
+    value
+}
+
+/// Adds the numbers of a repeated field, which may come one by one or
+/// together.
+fn Cursor.ints(mut c: Cursor, wire: u64, mut numbers: Vec<i32>) fails { DecodeError } {
+    if wire != LENGTH_FIRST {
+        numbers.push(c.int()?)
+        return
+    }
+    let list = c.message()?.cursor(c.bytes)
+    while list.more() { numbers.push(list.int()?) }
+}
+
+fn Cursor.skip(mut c: Cursor, wire: u64) fails { DecodeError } {
+    match wire {
+        VARINT => { let _ = c.varint()? }
+        EIGHT_BYTES => { let _ = c.little(8)? }
+        LENGTH_FIRST => { let _ = c.message()? }
+        FOUR_BYTES => { let _ = c.little(4)? }
+        _ => fail .WireType(wire)
+    }
+}
+
+/// The last value of a field that holds a message or text.
+fn last_message(message: Range, bytes: [u8], wanted: u64) -> Option<Range> fails { DecodeError } {
+    let c = message.cursor(bytes)
+    let found: Option<Range> = .None
+    while c.more() {
+        let (field, wire) = c.field()?
+        if field == wanted && wire == LENGTH_FIRST { found = .Some(c.message()?) } else { c.skip(wire)? }
+    }
+    found
+}
+
+/// The next value of field 1, which holds the entries of all tables.
+fn Cursor.entry(mut c: Cursor) -> Option<Range> fails { DecodeError } {
+    while c.more() {
+        let (field, wire) = c.field()?
+        if field == 1 && wire == LENGTH_FIRST { return .Some(c.message()?) }
+        c.skip(wire)?
+    }
+    .None
+}
+
+fn table_entries(table: Range, bytes: [u8]) -> Vec<Range> fails { DecodeError } {
+    let c = table.cursor(bytes)
+    let entries: Vec<Range> = []
+    while c.entry()? is .Some(entry) { entries.push(entry) }
+    entries
+}
+
+/// Writes a message. Its inner messages are written in place: `open` one,
+/// write its fields and `close` it.
+pub struct Message { pub bytes: Vec<u8> }
+
+/// Where an open message's field and its contents start.
+@derive(Copy)
+priv struct Opened { field: u64, contents: u64 }
+
+pub fn Message.new() -> Message { Message { bytes: [] } }
+
+fn push_varint(mut bytes: Vec<u8>, value: u64) {
+    let left = value
+    while left >= 0x80 {
+        bytes.push(left.to_u8() | 0x80)
+        left >>= 7
+    }
+    bytes.push(left.to_u8())
+}
+
+priv fn Message.key(mut m: Message, field: u64, wire: u64) { push_varint(mut m.bytes, field << 3 | wire) }
+
+/// A negative number takes ten bytes, as protocol buffers extend its sign.
+pub fn Message.int(mut m: Message, field: u64, value: i32) {
+    m.key(field, VARINT)
+    push_varint(mut m.bytes, value.to_i64().to_u64())
+}
+
+/// Writes a flag, unless it's false.
+fn Message.flag(mut m: Message, field: u64, value: bool) { if value { m.int(field, 1) } }
+
+fn Message.zigzag(mut m: Message, field: u64, value: i64) {
+    m.key(field, VARINT)
+    push_varint(mut m.bytes, (value << 1 ^ value >> 63).to_u64())
+}
+
+/// Writes the low bytes of a number, the lowest first.
+fn Message.little(mut m: Message, field: u64, wire: u64, count: u64, value: u64) {
+    m.key(field, wire)
+    for i in 0..count { m.bytes.push((value >> (i * 8)).to_u8()) }
+}
+
+pub fn Message.message(mut m: Message, field: u64, contents: [u8]) {
+    m.key(field, LENGTH_FIRST)
+    push_varint(mut m.bytes, contents.len())
+    m.bytes.push_bytes(contents)
+}
+
+fn Message.open(mut m: Message, field: u64) -> Opened {
+    let start = m.bytes.len()
+    m.key(field, LENGTH_FIRST)
+    Opened { field: start, contents: m.bytes.len() }
+}
+
+/// Puts the length before the contents.
+fn Message.close(mut m: Message, opened: Opened) {
+    let len = m.bytes.len() - opened.contents
+    let width: u64 = 1
+    while width < 10 && len >> (width * 7) != 0 { width += 1 }
+    for _ in 0..width { m.bytes.push(0) }
+    m.bytes.copy_within(opened.contents + width, opened.contents, len)
+    for i in 0..width {
+        let more: u8 = if i + 1 < width { 0x80 } else { 0 }
+        m.bytes[opened.contents + i] = (len >> (i * 7)).to_u8() & 0x7f | more
+    }
+}
+
+/// Closes a message, and leaves it out if it's empty.
+fn Message.close_unless_empty(mut m: Message, opened: Opened) {
+    if m.bytes.len() == opened.contents { m.bytes.truncate(opened.field) } else { m.close(opened) }
+}
+
+/// Writes numbers together, unless there are none.
+fn Message.packed(mut m: Message, field: u64, numbers: Vec<i32>) {
+    let list = m.open(field)
+    for n in numbers { push_varint(mut m.bytes, n.to_i64().to_u64()) }
+    m.close_unless_empty(list)
+}
+
+/// What is wrong, for people.
+pub fn DecodeError.message(e: DecodeError) -> Vec<u8> {
+    let text = match e {
+        .TruncatedVarint => "truncated varint"
+        .LongVarint => "varint too long"
+        .TruncatedField => "truncated field"
+        .WireType(wire) => "unsupported wire type $wire"
+        .TruncatedVersion => "truncated version"
+        .BadVersion => "bad version"
+        .TruncatedFlags => "truncated flags"
+        .NoString(number) => "string index $number out of range"
+        .NoQualifiedName(number) => "qualified name index $number out of range"
+        .NoType(number) => "type id $number out of range"
+        .Nameless => "declaration has no name"
+        .NoResultType { function } => return around("function ", function, " has no return type")
+        .NoPropertyType { property } => return around("property ", property, " has no type")
+    }
+    let out: Vec<u8> = []
+    out.push_bytes(text)
+    out
+}
+
+/// A text around a name, which may hold any bytes.
+priv fn around(before: [u8], name: [u8], after: [u8]) -> Vec<u8> {
+    let text = before.to_vec()
+    text.push_bytes(name)
+    text.push_bytes(after)
+    text
+}

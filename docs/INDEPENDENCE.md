@@ -13,7 +13,7 @@ remain in history.
 | Syntax, types, checking and lowering | [syntax](../compiler/syntax), [types](../compiler/types), [check](../compiler/check) and [lower](../compiler/lower) |
 | Type inference | [infer](../compiler/infer) is the start of a replacement for the inference in check. Nothing uses it yet. See its [design](INFERENCE.md). |
 | JVM output | [codegen](../compiler/codegen), [classfile](../compiler/classfile) and [inline](../compiler/inline), which copies inline function bodies into their callers |
-| Libraries on the class path | [classpath](../compiler/classpath) indexes JARs and the JDK. [kmeta](../compiler/kmeta) reads and writes Kotlin metadata. [javasrc](../compiler/javasrc) reads Java source files. |
+| Libraries on the class path | [classpath](../compiler/classpath) indexes JARs and the JDK. [metadata](../compiler/metadata) reads and writes Kotlin metadata, and [kmeta](../compiler/kmeta) hands it to the packages that still use the shared heap. [javasrc](../compiler/javasrc) reads Java source files. |
 | Language settings | [langfeat](../compiler/langfeat) lists language features and their versions. [mavenver](../compiler/mavenver) orders Maven versions. |
 | Analysis for tools | [analysis](../compiler/analysis), its [Kotlin API](../compiler/analysis/ka) and [syntax trees](../compiler/psi). [kaops](../compiler/kaops) serves them through the binary interface in [kcabi](../compiler/kcabi). |
 | Numeric literals and diagnostics | [numeric](../compiler/numeric) parses and prints both JVM float widths and reports conversion errors. [numbers](../rt/numbers) handles integer bounds, separators, JVM math and diagnostic positions. |
@@ -46,11 +46,10 @@ executable are covered by the build records in `bin` under the work folder.
 The checks reject a stale executable. Rebuild both after a compiler edit.
 
 An internal error lists the functions it happened in. Their names come from the
-executable's symbols, so the build keeps those. The `Go:` comments that are left
-in [kmeta](../compiler/kmeta), which is being rewritten, give original locations.
-Callback numbers restart for each signature, so the same number means different
-functions in different dispatchers. Removing a type or callback leaves a gap and
-the numbers and offsets of the rest stay the same. The
+executable's symbols, so the build keeps those. Callback
+numbers restart for each signature, so the same number means different functions
+in different dispatchers. Removing a type or callback leaves a gap and the
+numbers and offsets of the rest stay the same. The
 [type table](../compiler/gen/data.blood) describes each layout. Keep
 both in step when changing a type. To find code without callers, run
 `blood show --callers` and start from both entry points. A function

@@ -1,0 +1,186 @@
+/// The declarations of a package by name, which are read when they're asked
+/// for, as most of a library's are never needed.
+namespace metadata
+
+pub struct Package {
+    pub source: Source
+    types: Option<TypeTable>
+    requirements: Option<Vec<Range>>
+    names: Texts
+    module: Text = Text {}
+    groups: Vec<Group> = []
+    messages: Vec<Range> = []
+    sorted: Vec<u32> = []
+    functions: arena.List<Group> = arena.List {}
+    properties: arena.List<Group> = arena.List {}
+    aliases: arena.List<Group> = arena.List {}
+}
+
+/// The messages of the declarations of one kind that share a name.
+@derive(Copy)
+pub struct Group { pub name: Range, messages: arena.List<Range> }
+
+/// A package to look declarations up in.
+@derive(Copy)
+pub struct PackageView {
+    pub scope: Scope
+    pub text: [u8]
+    pub module: Range
+    pub groups: [Group]
+    pub messages: [Range]
+    /// The groups of each kind by name, at the places of that kind's groups.
+    pub sorted: [u32]
+    pub functions: arena.List<Group>
+    pub properties: arena.List<Group>
+    pub aliases: arena.List<Group>
+}
+
+pub fn Package.view(p: Package) -> PackageView from { p } {
+    let source = p.source.scope()
+    let types = if p.types is .Some(table) { table.types.view_of() } else { source.types }
+    let first_nullable = if p.types is .Some(table) { table.first_nullable } else { -1 }
+    let requirements = if p.requirements is .Some(table) { table.view_of() } else { source.requirements }
+    PackageView {
+        scope: Scope { types: types, first_nullable: first_nullable, requirements: requirements, ..source }, text: p.names.bytes.view_of(),
+        module: p.names.ranges[p.module.index.to_u64()], groups: p.groups.view_of(), messages: p.messages.view_of(),
+        sorted: p.sorted.view_of(), functions: p.functions, properties: p.properties, aliases: p.aliases,
+    }
+}
+
+/// Indexes a Package message.
+fn Package.of(move source: Source, message: Range) -> Package fails { DecodeError } {
+    let types = type_table(message, source.bytes)?
+    let requirements = requirement_table(message, source.bytes)?
+    let p = Package { source: move source, types: move types, requirements: move requirements, names: Texts.new() }
+    let (functions, properties, aliases): (Vec<(Text, Range)>, Vec<(Text, Range)>, Vec<(Text, Range)>) = ([], [], [])
+    let bytes = p.source.bytes.view_of()
+    let names = p.source.scope().names
+    let c = message.cursor(bytes)
+    while c.more() {
+        let (field, wire) = c.field()?
+        match field {
+            3 | 4 | 5 => {
+                let declaration = c.message()?
+                let name = names.string(name_of(declaration, bytes)?, mut p.names)?
+                match field {
+                    3 => functions.push((name, declaration))
+                    4 => properties.push((name, declaration))
+                    _ => aliases.push((name, declaration))
+                }
+            }
+            101 if wire == VARINT => { p.module = names.string(c.int()?, mut p.names)? }
+            _ => c.skip(wire)?
+        }
+    }
+    p.functions = p.group(functions)
+    p.properties = p.group(properties)
+    p.aliases = p.group(aliases)
+    p
+}
+
+/// Field 2, which is the name of a function, property or type alias.
+priv fn name_of(declaration: Range, bytes: [u8]) -> i32 fails { DecodeError } {
+    let c = declaration.cursor(bytes)
+    while c.more() {
+        let (field, wire) = c.field()?
+        if field == 2 && wire == VARINT { return c.int()? }
+        c.skip(wire)?
+    }
+    fail .Nameless
+}
+
+/// Adds the groups of one kind, in the order of their first declarations.
+priv fn Package.group(mut p: Package, declared: Vec<(Text, Range)>) -> arena.List<Group> {
+    let first = p.groups.len().to_u32()
+    let group_of = Vec.filled(p.names.len(), NOT_GROUPED)
+    for (name, _) in declared {
+        let at = name.index.to_u64()
+        if group_of[at] == NOT_GROUPED {
+            group_of[at] = p.groups.len().to_u32()
+            p.groups.push(Group { name: p.names.ranges[at], messages: arena.List {} })
+        }
+        p.groups[group_of[at].to_u64()].messages.len += 1
+    }
+    let start = p.messages.len().to_u32()
+    for i in first.to_u64()..p.groups.len() {
+        p.groups[i].messages.start = start
+        start += p.groups[i].messages.len
+        p.groups[i].messages.len = 0
+    }
+    while p.messages.len() < start.to_u64() { p.messages.push(Range {}) }
+    for (name, message) in declared {
+        let i = group_of[name.index.to_u64()].to_u64()
+        p.messages[(p.groups[i].messages.start + p.groups[i].messages.len).to_u64()] = message
+        p.groups[i].messages.len += 1
+    }
+    let kind: arena.List<Group> = arena.List { start: first, len: p.groups.len().to_u32() - first }
+    let sorted = [first + i for i in 0..kind.len]
+    let (groups, text) = (p.groups.view_of(), p.names.bytes.view_of())
+    sorted.sort_by({ a, b => groups[a.to_u64()].name.of(text).cmp(groups[b.to_u64()].name.of(text)) })
+    p.sorted.append_copy(sorted)
+    kind
+}
+
+priv const NOT_GROUPED: u32 = 0xffff_ffff
+
+/// The messages of one kind with a name.
+priv fn PackageView.named(p: PackageView, kind: arena.List<Group>, name: [u8]) -> [Range] from { p } {
+    let (low, high) = (kind.start.to_u64(), (kind.start + kind.len).to_u64())
+    while low < high {
+        let middle = low + (high - low) / 2
+        let group = p.groups[p.sorted[middle].to_u64()]
+        match group.name.of(p.text).cmp(name) {
+            .Equal => return group.messages.of(p.messages)
+            .Less => { low = middle + 1 }
+            .Greater => { high = middle }
+        }
+    }
+    p.messages[0..0]
+}
+
+/// Reads the functions with a name.
+pub fn PackageView.read_functions(p: PackageView, name: [u8], mut out: Declarations) -> Vec<Function> fails { DecodeError } {
+    let found: Vec<Function> = []
+    for message in p.named(p.functions, name) { found.push(p.scope.function(message, mut out)?) }
+    found
+}
+
+pub fn PackageView.read_properties(p: PackageView, name: [u8], mut out: Declarations) -> Vec<Property> fails { DecodeError } {
+    let found: Vec<Property> = []
+    for message in p.named(p.properties, name) { found.push(p.scope.property(message, mut out)?) }
+    found
+}
+
+pub fn PackageView.read_aliases(p: PackageView, name: [u8], mut out: Declarations) -> Vec<TypeAlias> fails { DecodeError } {
+    let found: Vec<TypeAlias> = []
+    for message in p.named(p.aliases, name) { found.push(p.scope.type_alias(message, mut out)?) }
+    found
+}
+
+/// All of a package's declarations.
+pub struct Facade {
+    pub functions: Vec<Function> = []
+    pub properties: Vec<Property> = []
+    pub aliases: Vec<TypeAlias> = []
+    pub module: Text = Text {}
+    /// Delegated local variables, which only a written package has.
+    pub locals: Vec<Property> = []
+}
+
+/// Reads all declarations, ordered by name.
+pub fn PackageView.read_all(p: PackageView, mut out: Declarations) -> Facade fails { DecodeError } {
+    let all = Facade { module: out.texts.add(p.module.of(p.text)) }
+    for m in p.by_name(p.functions) { all.functions.push(p.scope.function(m, mut out)?) }
+    for m in p.by_name(p.properties) { all.properties.push(p.scope.property(m, mut out)?) }
+    for m in p.by_name(p.aliases) { all.aliases.push(p.scope.type_alias(m, mut out)?) }
+    all
+}
+
+/// The messages of one kind, ordered by name.
+priv fn PackageView.by_name(p: PackageView, kind: arena.List<Group>) -> Vec<Range> {
+    let messages: Vec<Range> = []
+    for i in kind.start..kind.start + kind.len {
+        for m in p.groups[p.sorted[i.to_u64()].to_u64()].messages.of(p.messages) { messages.push(m) }
+    }
+    messages
+}

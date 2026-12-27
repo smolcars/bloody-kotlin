@@ -1,0 +1,322 @@
+/// Reads and writes contracts, as kotlinc's ContractDeserializer and
+/// FirContractSerializer do.
+namespace metadata
+
+/// The types of an effect.
+priv const RETURNS_CONSTANT: i32 = 0
+priv const CALLS: i32 = 1
+priv const RETURNS_NOT_NULL: i32 = 2
+priv const RETURNS_RESULT_OF: i32 = 3
+priv const RETURNS_PARAMETER: i32 = 4
+
+/// The kinds of an effect with a condition that isn't `returns(value) implies
+/// condition`.
+priv const RETURNS_CONDITION: i32 = 1
+priv const HOLDS_IN_CONDITION: i32 = 2
+
+/// The flags of an expression.
+priv const NEGATED: i32 = 1
+priv const NULL_CHECK: i32 = 2
+
+/// A condition as the message has it. Its own condition is about a
+/// parameter: -1 for the receiver, -2 for none.
+priv struct Expression {
+    flags: i32 = 0
+    param: i32 = -2
+    constant: i32 = -1
+    typ: Option<arena.Id<Type>> = .None
+    ands: Vec<Expression> = []
+    ors: Vec<Expression> = []
+}
+
+/// An effect as the message has it.
+priv struct Effect {
+    typ: i32 = 0
+    condition_kind: i32 = 0
+    /// What a function returns if its conclusion is to hold. None if kc
+    /// doesn't know the value.
+    returns: Option<Returns> = .Some(.Anything)
+    arguments: u32 = 0
+    param: i32 = -2
+    kind: i32 = -1
+    conclusion: Option<Expression> = .None
+}
+
+/// Reads the effects that kc knows and leaves out the others.
+fn Scope.contract(s: Scope, message: Range, mut out: Declarations) -> Contract fails { DecodeError } {
+    let in_place: Vec<InPlace> = []
+    let implies: Vec<Implies> = []
+    let conditional_returns: Vec<Implies> = []
+    let holds_in: Vec<HoldsIn> = []
+    let result_of: Vec<i32> = []
+    let returned: Vec<i32> = []
+    let c = message.cursor(s.bytes)
+    while c.more() {
+        let (field, wire) = c.field()?
+        if field != 1 {
+            c.skip(wire)?
+            continue
+        }
+        let e = s.effect(c.message()?, mut out)?
+        let plain = e.condition_kind == 0
+        // returns(value), with a condition that follows from it or it from.
+        let returning: Option<Returns> = if e.typ == RETURNS_CONSTANT && e.arguments <= 1 { e.returns } else { .None }
+        match e.conclusion {
+            .None => {
+                if !plain || e.param < -1 { continue }
+                match e.typ {
+                    CALLS => in_place.push(InPlace { param: e.param, kind: e.kind })
+                    RETURNS_RESULT_OF => result_of.push(e.param)
+                    RETURNS_PARAMETER => returned.push(e.param)
+                    _ => ()
+                }
+            }
+            .Some(conclusion) => {
+                if plain && e.typ == CALLS && e.param >= -1 {
+                    in_place.push(InPlace { param: e.param, kind: e.kind })
+                } else if plain && returning is .Some(returns) {
+                    for c in conclusion.conditions(mut out) ?? [] { implies.push(Implies { returns: returns, condition: c }) }
+                } else if e.condition_kind == RETURNS_CONDITION && returning is .Some(returns) && conclusion.ands.is_empty() {
+                    if conclusion.conditions(mut out) is .Some(conditions) && conditions.len() == 1 && !(conditions[0] is .Holds { .. } | .Any(_)) {
+                        conditional_returns.push(Implies { returns: returns, condition: conditions[0] })
+                    }
+                } else if e.condition_kind == HOLDS_IN_CONDITION && e.arguments == 1 && e.param >= 0 {
+                    if conclusion.conditions(mut out) is .Some(conditions) && !conditions.any({ c => c is .Any(_) }) {
+                        holds_in.push(HoldsIn { lambda: e.param, conditions: arena.place(mut out.conditions, conditions) })
+                    }
+                }
+            }
+        }
+    }
+    Contract {
+        in_place: arena.place(mut out.in_place, in_place),
+        implies: arena.place(mut out.implies, implies),
+        conditional_returns: arena.place(mut out.implies, conditional_returns),
+        holds_in: arena.place(mut out.holds_in, holds_in),
+        result_of: arena.place(mut out.numbers, result_of),
+        returned: arena.place(mut out.numbers, returned),
+    }
+}
+
+priv fn Scope.effect(s: Scope, message: Range, mut out: Declarations) -> Effect fails { DecodeError } {
+    let e = Effect {}
+    let c = message.cursor(s.bytes)
+    while c.more() {
+        let (field, wire) = c.field()?
+        match field {
+            1 => { e.typ = c.int()? }
+            2 => {
+                let argument = s.expression(c.message()?, mut out)?
+                e.param = argument.param
+                e.returns = match argument.constant {
+                    0 => .Some(.True)
+                    1 => .Some(.False)
+                    2 => .Some(.Null)
+                    _ => .None
+                }
+                e.arguments += 1
+            }
+            3 => { e.conclusion = .Some(s.expression(c.message()?, mut out)?) }
+            4 => { e.kind = c.int()? }
+            5 => { e.condition_kind = c.int()? }
+            _ => c.skip(wire)?
+        }
+    }
+    if e.typ == RETURNS_NOT_NULL && e.arguments == 0 {
+        e.typ = RETURNS_CONSTANT
+        e.returns = .Some(.NotNull)
+    }
+    e
+}
+
+priv fn Scope.expression(s: Scope, message: Range, mut out: Declarations) -> Expression fails { DecodeError } {
+    let x = Expression {}
+    let c = message.cursor(s.bytes)
+    while c.more() {
+        let (field, wire) = c.field()?
+        match field {
+            1 => { x.flags = c.int()? }
+            2 => { x.param = c.int()?.saturating_sub(1) }
+            3 => { x.constant = c.int()? }
+            4 => { x.typ = .Some(s.typ(c.message()?, mut out)?) }
+            5 => { x.typ = .Some(s.numbered_type(c.int()?, mut out)?) }
+            6 => x.ands.push(s.expression(c.message()?, mut out)?)
+            7 => x.ors.push(s.expression(c.message()?, mut out)?)
+            _ => c.skip(wire)?
+        }
+    }
+    x
+}
+
+/// Whether an expression has no condition of its own, only others.
+priv fn Expression.is_only_parts(x: Expression) -> bool { x.flags == 0 && x.param == -2 && x.constant < 0 && x.typ is .None }
+
+/// The conditions that a conclusion says all hold, or None if kc doesn't know
+/// one of them.
+priv fn Expression.conditions(x: Expression, mut out: Declarations) -> Option<Vec<Condition>> {
+    let conditions: Vec<Condition> = []
+    if !(x.is_only_parts() && x.ors.is_empty() && !x.ands.is_empty()) { conditions.push(x.own_or_any(mut out)?) }
+    x.add_ands(mut conditions, mut out)?
+    .Some(move conditions)
+}
+
+/// Adds the conditions of the and_arguments, one by one if they are more in
+/// turn.
+priv fn Expression.add_ands(x: Expression, mut conditions: Vec<Condition>, mut out: Declarations) -> Option<()> {
+    for part in x.ands {
+        match part.condition(mut out)? {
+            .All(parts) => { for p in parts.of(out.conditions) { conditions.push(p) } }
+            c => conditions.push(c)
+        }
+    }
+    .Some(())
+}
+
+/// The condition of an expression that is a part of another: its own and
+/// its and_arguments, or its own or any of its or_arguments.
+priv fn Expression.condition(x: Expression, mut out: Declarations) -> Option<Condition> {
+    if x.ands.is_empty() { return x.own_or_any(mut out) }
+    // kotlinc never writes both kinds in one expression.
+    if !x.ors.is_empty() { return .None }
+    let conditions: Vec<Condition> = []
+    if !x.is_only_parts() { conditions.push(x.own_condition()?) }
+    x.add_ands(mut conditions, mut out)?
+    .Some(.All(arena.place(mut out.conditions, conditions)))
+}
+
+/// The own condition of an expression, or that and its or_arguments. kotlinc
+/// writes `(a && b) || c` as the or_arguments `a` with an and_argument `b`,
+/// and `c`.
+priv fn Expression.own_or_any(x: Expression, mut out: Declarations) -> Option<Condition> {
+    if x.ors.is_empty() { return x.own_condition() }
+    if !x.ands.is_empty() { return .None }
+    let conditions: Vec<Condition> = []
+    if !x.is_only_parts() { conditions.push(x.own_condition()?) }
+    for alternative in x.ors {
+        match alternative.condition(mut out)? {
+            .Any(parts) => { for p in parts.of(out.conditions) { conditions.push(p) } }
+            c => conditions.push(c)
+        }
+    }
+    .Some(.Any(arena.place(mut out.conditions, conditions)))
+}
+
+priv fn Expression.own_condition(x: Expression) -> Option<Condition> {
+    if x.param < -1 { return .None }
+    if x.typ is .Some(typ) {
+        return match x.flags {
+            0 => .Some(.Is { param: x.param, typ: typ, negated: false })
+            NEGATED => .Some(.Is { param: x.param, typ: typ, negated: true })
+            _ => .None
+        }
+    }
+    match x.flags {
+        3 => .Some(.NotNull(x.param))
+        NULL_CHECK => .Some(.IsNull(x.param))
+        0 | NEGATED => if x.constant < 0 { .Some(.Holds { param: x.param, negated: x.flags == NEGATED }) } else { .None }
+        _ => .None
+    }
+}
+
+/// Writes the effects of a contract as the message in a field.
+fn Declarations.write_contract(d: Declarations, mut w: Writer, field: u64, contract: Contract) {
+    let all = w.out.open(field)
+    for i in 0..contract.implies.len { d.write_implies(mut w, contract.implies.at(d.implies, i), 0) }
+    for i in 0..contract.conditional_returns.len {
+        d.write_implies(mut w, contract.conditional_returns.at(d.implies, i), RETURNS_CONDITION)
+    }
+    for i in 0..contract.holds_in.len {
+        let holds = contract.holds_in.at(d.holds_in, i)
+        if holds.conditions.is_empty() { continue }
+        let effect = w.out.open(1)
+        param_reference(mut w.out, holds.lambda)
+        let conclusion = w.out.open(3)
+        d.write_condition(mut w, .All(holds.conditions))
+        w.out.close(conclusion)
+        w.out.int(5, HOLDS_IN_CONDITION)
+        w.out.close(effect)
+    }
+    for calls in contract.in_place.of(d.in_place) {
+        let effect = w.out.open(1)
+        w.out.int(1, CALLS)
+        param_reference(mut w.out, calls.param)
+        if calls.kind != -1 { w.out.int(4, calls.kind) }
+        w.out.close(effect)
+    }
+    for (typ, params) in [(RETURNS_RESULT_OF, contract.result_of), (RETURNS_PARAMETER, contract.returned)] {
+        for param in params.of(d.numbers) {
+            let effect = w.out.open(1)
+            w.out.int(1, typ)
+            param_reference(mut w.out, param)
+            w.out.close(effect)
+        }
+    }
+    w.out.close(all)
+}
+
+/// Writes an effect's argument that is a parameter.
+priv fn param_reference(mut m: Message, param: i32) {
+    let argument = m.open(2)
+    m.int(2, param + 1)
+    m.close(argument)
+}
+
+priv fn Declarations.write_implies(d: Declarations, mut w: Writer, implies: Implies, kind: i32) {
+    let effect = w.out.open(1)
+    w.out.int(1, if implies.returns is .NotNull { RETURNS_NOT_NULL } else { RETURNS_CONSTANT })
+    let constant: Option<i32> = match implies.returns {
+        .True => .Some(0)
+        .False => .Some(1)
+        .Null => .Some(2)
+        .Anything | .NotNull => .None
+    }
+    if constant is .Some(value) {
+        let argument = w.out.open(2)
+        w.out.int(3, value)
+        w.out.close(argument)
+    }
+    let conclusion = w.out.open(3)
+    d.write_condition(mut w, implies.condition)
+    w.out.close(conclusion)
+    if kind != 0 { w.out.int(5, kind) }
+    w.out.close(effect)
+}
+
+/// Writes a condition's fields into an open expression.
+priv fn Declarations.write_condition(d: Declarations, mut w: Writer, condition: Condition) {
+    match condition {
+        .NotNull(param) => {
+            w.out.int(1, NULL_CHECK | NEGATED)
+            w.out.int(2, param + 1)
+        }
+        .IsNull(param) => {
+            w.out.int(1, NULL_CHECK)
+            w.out.int(2, param + 1)
+        }
+        .Holds { param, negated } => {
+            if negated { w.out.int(1, NEGATED) }
+            w.out.int(2, param + 1)
+        }
+        .Is { param, typ, negated } => {
+            if negated { w.out.int(1, NEGATED) }
+            w.out.int(2, param + 1)
+            d.write_type(mut w, 4, typ)
+        }
+        .All(parts) => d.write_parts(mut w, 6, parts, { c => c is .Any(_) })
+        .Any(parts) => d.write_parts(mut w, 7, parts, { c => c is .All(_) })
+    }
+}
+
+/// Writes conditions as and_ or or_arguments. As kotlinc's, which never mixes
+/// the two in one expression, the first one is the expression's own
+/// condition unless it's made of the other kind.
+priv fn Declarations.write_parts(d: Declarations, mut w: Writer, field: u64, parts: arena.List<Condition>, is_other_kind: (Condition) -> bool) {
+    let first = parts.at(d.conditions, 0)
+    let own = !is_other_kind(first)
+    if own { d.write_condition(mut w, first) }
+    for i in (if own { 1u32 } else { 0u32 })..parts.len {
+        let argument = w.out.open(field)
+        d.write_condition(mut w, parts.at(d.conditions, i))
+        w.out.close(argument)
+    }
+}

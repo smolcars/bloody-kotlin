@@ -1,0 +1,200 @@
+/// Reads the files that hold metadata: class files, `.kotlin_builtins` and
+/// `.kotlin_module`.
+namespace metadata
+
+/// The bytes of a file's messages, and tables of the names that they give by
+/// number.
+pub struct Source {
+    bytes: Vec<u8>
+    text: Vec<u8> = []
+    strings: Vec<Range> = []
+    records: Vec<Record> = []
+    record_of: Vec<u32> = []
+    /// A class file has none, but records.
+    qualified: Option<Vec<QualifiedName>> = .None
+}
+
+pub fn Source.scope(s: Source) -> Scope from { s } {
+    let kind: NameKind = match s.qualified {
+        .Some(names) => .Qualified(names.view_of())
+        .None => .Jvm { bytes: s.bytes.view_of(), records: s.records.view_of(), record_of: s.record_of.view_of() }
+    }
+    Scope { bytes: s.bytes.view_of(), names: Names { text: s.text.view_of(), strings: s.strings.view_of(), kind: kind }, types: s.strings.view_of()[0..0], requirements: s.strings.view_of()[0..0] }
+}
+
+/// The source that the d1 and d2 arguments of @Metadata hold, and its message.
+priv fn class_file(d1: [[u8]], d2: [[u8]]) -> (Source, Range) fails { DecodeError } {
+    let bytes = decode_bits(d1)
+    let c = Range.whole(bytes).cursor(bytes)
+    let types = c.message()?
+    let message = c.rest()
+    let (records, record_of) = read_records(types, bytes)?
+    let text: Vec<u8> = []
+    let strings: Vec<Range> = []
+    for string in d2 {
+        let start = text.len().to_u32()
+        text.push_bytes(string)
+        strings.push(Range { start: start, end: text.len().to_u32() })
+    }
+    (Source { bytes: move bytes, text: move text, strings: move strings, records: move records, record_of: move record_of }, message)
+}
+
+/// Reads the metadata of a class, whose kind is 1.
+pub fn read_class(d1: [[u8]], d2: [[u8]], mut out: Declarations) -> Class fails { DecodeError } {
+    let (source, message) = class_file(d1, d2)?
+    source.scope().class(message, mut out)?
+}
+
+/// Reads the function of a lambda's class, whose kind is 3.
+pub fn read_lambda(d1: [[u8]], d2: [[u8]], mut out: Declarations) -> Function fails { DecodeError } {
+    let (source, message) = class_file(d1, d2)?
+    source.scope().function(message, mut out)?
+}
+
+/// Reads what a file facade or a part of one, whose kinds are 2 and 5,
+/// declares. Its declarations stay unread until they're asked for.
+pub fn read_package(d1: [[u8]], d2: [[u8]]) -> Package fails { DecodeError } {
+    let (source, message) = class_file(d1, d2)?
+    Package.of(move source, message)?
+}
+
+/// The tables of a file that isn't a class file.
+priv fn with_tables(move bytes: Vec<u8>, strings: Range, names: Range) -> Source fails { DecodeError } {
+    let entries = table_entries(strings, bytes)?
+    let qualified = read_qualified_names(names, bytes)?
+    Source { text: bytes.clone(), strings: move entries, qualified: .Some(move qualified), bytes: move bytes }
+}
+
+/// Reads the classes of a `.kotlin_builtins` file. Its package must be valid too.
+pub fn read_builtins(file: [u8], mut out: Declarations) -> Vec<Class> fails { DecodeError } {
+    let c = after_version(file, false)?.cursor(file)
+    let (strings, names, package) = (Range {}, Range {}, Range {})
+    let messages: Vec<Range> = []
+    while c.more() {
+        let (field, wire) = c.field()?
+        match field {
+            1 => { strings = c.message()? }
+            2 => { names = c.message()? }
+            3 => { package = c.message()? }
+            4 => messages.push(c.message()?)
+            _ => c.skip(wire)?
+        }
+    }
+    let read = Package.of(with_tables(file.to_vec(), strings, names)?, package)?
+    let classes: Vec<Class> = []
+    for message in messages { classes.push(read.source.scope().class(message, mut out)?) }
+    classes
+}
+
+/// The part of a file after its version, a count and that many numbers, and
+/// after the flags that a module file has since version 1.4.
+priv fn after_version(file: [u8], is_module: bool) -> Range fails { DecodeError } {
+    let len = file.len()
+    if len < 4 { fail .TruncatedVersion }
+    let count = big_endian(file, 0)
+    if count > 1024 || len < 4 + 4 * count { fail .BadVersion }
+    let start = 4 + 4 * count
+    if is_module && count >= 2 {
+        let (major, minor) = (big_endian(file, 4), big_endian(file, 8))
+        if major > 1 || major == 1 && minor >= 4 {
+            if len < start + 4 { fail .TruncatedFlags }
+            start += 4
+        }
+    }
+    Range { start: start.to_u32(), end: len.to_u32() }
+}
+
+priv fn big_endian(file: [u8], at: u64) -> u64 {
+    file[at].to_u64() << 24 | file[at + 1].to_u64() << 16 | file[at + 2].to_u64() << 8 | file[at + 3].to_u64()
+}
+
+/// A class that holds top-level declarations of a package, by internal name.
+/// One of several that make up a facade names it.
+pub struct Part { pub package: Vec<u8>, pub class: Vec<u8>, pub facade: Vec<u8> }
+
+/// A `.kotlin_module` file: the parts of the module's packages, and its
+/// annotation classes marked `@OptionalExpectation`.
+pub struct Module { pub parts: Vec<Part>, pub optional: Vec<Class> }
+
+pub fn read_module(file: [u8], mut out: Declarations) -> Module fails { DecodeError } {
+    let c = after_version(file, true)?.cursor(file)
+    let (strings, names) = (Range {}, Range {})
+    let packages: Vec<Range> = []
+    let jvm_packages: Vec<Range> = []
+    let optional: Vec<Range> = []
+    while c.more() {
+        let (field, wire) = c.field()?
+        match field {
+            1 => packages.push(c.message()?)
+            3 => jvm_packages.push(c.message()?)
+            4 => { strings = c.message()? }
+            5 => { names = c.message()? }
+            16 => optional.push(c.message()?)
+            _ => c.skip(wire)?
+        }
+    }
+    let module = Module { parts: [], optional: [] }
+    if !optional.is_empty() {
+        let source = with_tables(file.to_vec(), strings, names)?
+        for message in optional { module.optional.push(source.scope().class(message, mut out)?) }
+    }
+    for package in packages { read_parts(package, file, jvm_packages, mut module.parts)? }
+    module
+}
+
+/// Reads a PackageParts message. A part's facade is a number, from 1, and a
+/// part with @JvmPackageName is in another package for the JVM.
+priv fn read_parts(message: Range, file: [u8], jvm_packages: Vec<Range>, mut parts: Vec<Part>) fails { DecodeError } {
+    let package = Range {}
+    let names: Vec<Range> = []
+    let jvm_names: Vec<Range> = []
+    let facades: Vec<Range> = []
+    let facade_of: Vec<i32> = []
+    let jvm_facade_of: Vec<i32> = []
+    let jvm_package_of: Vec<i32> = []
+    let c = message.cursor(file)
+    while c.more() {
+        let (field, wire) = c.field()?
+        match field {
+            1 => { package = c.message()? }
+            2 => names.push(c.message()?)
+            3 => c.ints(wire, mut facade_of)?
+            4 => facades.push(c.message()?)
+            5 => jvm_names.push(c.message()?)
+            6 => c.ints(wire, mut jvm_package_of)?
+            7 => c.ints(wire, mut jvm_facade_of)?
+            _ => c.skip(wire)?
+        }
+    }
+    for i in 0..names.len() {
+        parts.push(Part {
+            package: package.of(file).to_vec(), class: internal_name(package.of(file), names[i].of(file)),
+            facade: facade_name(package.of(file), facade_of, i, facades, file),
+        })
+    }
+    for i in 0..jvm_names.len() {
+        // The last package is that of the rest too.
+        let number = if jvm_package_of.is_empty() { -1 } else { jvm_package_of[std.num.min(i, jvm_package_of.len() - 1)] }
+        if number < 0 || number.to_u64() >= jvm_packages.len() { continue }
+        let jvm_package = jvm_packages[number.to_u64()].of(file)
+        parts.push(Part {
+            package: package.of(file).to_vec(), class: internal_name(jvm_package, jvm_names[i].of(file)),
+            facade: facade_name(jvm_package, jvm_facade_of, i, facades, file),
+        })
+    }
+}
+
+/// The facade of the part at a position, or an empty name.
+priv fn facade_name(package: [u8], facade_of: Vec<i32>, part: u64, facades: Vec<Range>, file: [u8]) -> Vec<u8> {
+    if part >= facade_of.len() || facade_of[part] <= 0 || facade_of[part].to_u64() > facades.len() { return [] }
+    internal_name(package, facades[facade_of[part].to_u64() - 1].of(file))
+}
+
+/// The internal name of a class in a package whose name has dots.
+priv fn internal_name(package: [u8], class: [u8]) -> Vec<u8> {
+    let name = package.to_vec()
+    replace_byte(mut name, '.', '/')
+    if !package.is_empty() { name.push('/') }
+    name.push_bytes(class)
+    name
+}

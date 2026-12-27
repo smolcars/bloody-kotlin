@@ -14,18 +14,24 @@ pub struct LambdaShape {
     /// The parameters with their types, if written. None for a lambda without a
     /// list, which can use `it`.
     pub params: Option<Vec<Option<TypeId>>> = Option.None
-    /// How many parameters of the function type are receivers.
-    pub receivers: u64 = 0
 }
 
 struct Lambda {
     shape: LambdaShape
-    /// The rest is set when the lambda is passed. The function type:
+    /// The rest is set when the lambda is passed. How many parameters of the
+    /// function type are receivers:
+    // shortcut: a lambda that another one gives has none, when function types
+    // say it themselves.
+    receivers: u64 = 0
+    /// The type it is passed for, and in the end its own type.
     ty: TypeId
     inputs: Vec<TypeId>
     output: TypeId
     /// The values the body can give. None until it is checked.
     results: Option<Vec<Operand>>
+    /// A `return@call` without a value makes it a function that returns Unit. Then
+    /// this many of the first `results` have to be a Unit as well.
+    unit_results: Option<u64> = Option.None
 }
 
 /// What the body of a lambda gives, once it is checked.
@@ -100,11 +106,21 @@ pub fn Solver.answer(mut v: Solver, call: CallId, move body: Body) {
     let Body { returned, last, returns_unit } = move body
     let output = v.system.resolve(v.output(lambda))
     let to_unit = returns_unit || v.system.types.is_unit(output) || v.system.becomes_unit(output)
+    let unit = v.system.types.plain(ClassId.UNIT)
+    if returns_unit {
+        if v.system.types.has_var(output) || v.system.types.is_unit(output) {
+            v.pass_result(.Value(unit), output)
+            v.lambdas[lambda.index()].unit_results = .Some(returned.len())
+        } else {
+            // It has to return exactly what is expected, though a Unit is also an Any.
+            v.system.faults.push(.Mismatch { lower: unit, upper: output, origin: .Argument })
+        }
+    }
     let results = [operand for operand in returned]
     for operand in returned {
         v.pass_result(operand, output)
     }
-    let gives_value = !returned.is_empty()
+    let gives_value = returns_unit || !returned.is_empty()
     if last is .Some(operand) {
         results.push(operand)
         if to_unit {
@@ -114,9 +130,8 @@ pub fn Solver.answer(mut v: Solver, call: CallId, move body: Body) {
             gives_value = true
         }
     }
-    if !gives_value && !v.system.contradicts() {
-        let unit = v.system.types.plain(ClassId.UNIT)
-        v.system.require(unit, output, .Argument)
+    if !gives_value {
+        v.pass_result(.Value(unit), output)
     }
     v.lambdas[lambda.index()].results = .Some(results)
     v.advance(call, extent)
@@ -151,7 +166,7 @@ priv fn Solver.drop_result(mut v: Solver, operand: Operand, output: TypeId) {
 fn Solver.open_lambda(mut v: Solver, lambda: LambdaId, expected: TypeId) {
     let l = lambda.index()
     let ty = v.system.resolve(expected)
-    let Signature { inputs, output } = v.system.match_shape(v.lambdas[l].shape, ty)
+    let Signature { inputs, output } = v.system.match_shape(v.lambdas[l].shape, v.lambdas[l].receivers, ty)
     v.lambdas[l].ty = ty
     v.lambdas[l].inputs = inputs
     v.lambdas[l].output = output
@@ -162,28 +177,29 @@ struct Signature {
     output: TypeId
 }
 
-/// The parameters and the result of a lambda passed for `expected`. A written type
-/// of a parameter has to accept what the function type gives.
-fn System.match_shape(mut s: System, shape: LambdaShape, expected: TypeId) -> Signature {
+/// The parameters and the result of a lambda passed for `expected`, whose first
+/// `receivers` parameters the lambda doesn't list. A written type of a parameter has
+/// to accept what the function type gives.
+fn System.match_shape(mut s: System, shape: LambdaShape, receivers: u64, expected: TypeId) -> Signature {
     let error = s.types.error()
     let .Some(Signature { inputs: given, output }) = s.types.signature(expected) else {
         s.fail_shape(expected)
         let count = if shape.params is .Some(params) { params.len() } else { 0u64 }
-        return Signature { inputs: [error for _ in 0..count + shape.receivers], output: error }
+        return Signature { inputs: [error for _ in 0..count + receivers], output: error }
     }
     let .Some(params) = shape.params else {
-        if given.len() > shape.receivers + 1 {
+        if given.len() < receivers || given.len() > receivers + 1 {
             s.fail_shape(expected)
         }
         return Signature { inputs: given, output }
     }
-    if given.len() != shape.receivers + params.len() {
+    if given.len() != receivers + params.len() {
         s.fail_shape(expected)
     }
     let inputs: Vec<TypeId> = []
-    for i in 0..shape.receivers + params.len() {
+    for i in 0..receivers + params.len() {
         let from = if i < given.len() { given[i] } else { error }
-        let written = if i < shape.receivers { Option<TypeId>.None } else { params[i - shape.receivers] }
+        let written = if i < receivers { Option<TypeId>.None } else { params[i - receivers] }
         if written is .Some(ty) && i < given.len() {
             s.require(from, ty, .Argument)
         }
@@ -206,9 +222,12 @@ priv fn Types.signature(mut t: Types, ty: TypeId) -> Option<Signature> {
     .Some(Signature { inputs, output })
 }
 
-/// Whether a constraint will make the variable `ty` a Unit.
+/// Whether a constraint will make `ty`, a variable that isn't marked nullable, a Unit.
 priv fn System.becomes_unit(s: System, ty: TypeId) -> bool {
     let .Some(var) = s.types.as_var(ty) else {
+        return false
+    }
+    if s.types.is_marked(s.types.lower(ty)) {
         return false
     }
     s.constraints(var).any({ c => c.kind != .Lower && s.types.is_unit(c.ty) })
@@ -217,6 +236,19 @@ priv fn System.becomes_unit(s: System, ty: TypeId) -> bool {
 priv fn Types.is_unit(t: Types, ty: TypeId) -> bool {
     let low = t.lower(ty)
     t.is_class(low, ClassId.UNIT) && !t.is_marked(low)
+}
+
+/// The function type of a lambda, which can take more than it is passed for.
+priv fn Types.own_type(mut t: Types, lambda: Lambda) -> TypeId {
+    let .Class { class } = t.head(lambda.ty) else {
+        return t.error()
+    }
+    if !t.is_function(class) || lambda.inputs.len() + 1 != t.args(lambda.ty).len() {
+        return t.error()
+    }
+    let args = [Arg.Of { variance: .Inv, ty: input } for input in lambda.inputs]
+    args.push(.Of { variance: .Inv, ty: lambda.output })
+    t.class(class, args)
 }
 
 /// Stops the completion of `call` until the body of `lambda` is checked.
@@ -233,14 +265,21 @@ fn Solver.pause(mut v: Solver, call: CallId, extent: Extent, lambda: LambdaId) {
 /// Gives the lambda and what its body gives their final types.
 fn Solver.finish_lambda(mut v: Solver, lambda: LambdaId) {
     let l = lambda.index()
-    v.lambdas[l].ty = v.system.resolve(v.lambdas[l].ty)
     let output = v.system.resolve(v.lambdas[l].output)
-    v.lambdas[l].output = v.system.widen(output, .Unsettled)
+    let unit = v.system.types.plain(ClassId.UNIT)
+    let bare = v.lambdas[l].unit_results
+    v.lambdas[l].output = if bare.is_some() { unit } else { v.system.widen(output, .Unsettled) }
+    v.lambdas[l].ty = v.system.types.own_type(v.lambdas[l])
     let .Some(results) = v.lambdas[l].results.clone() else {
         assert false
         return
     }
-    v.lambdas[l].results = .Some([v.finish_operand(result, output) for result in results])
+    let finished = [v.finish_operand(result, output) for result in results]
+    for i in 0..bare ?? 0 {
+        let ty = v.type_of(finished[i])
+        v.system.require(ty, unit, .Argument)
+    }
+    v.lambdas[l].results = .Some(finished)
 }
 
 pub fn LambdaId.index(lambda: LambdaId) -> u64 {

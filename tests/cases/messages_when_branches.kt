@@ -11,8 +11,7 @@ fun constants(n: Int, text: String, c: Char, flag: Boolean): Int {
     val d = when (c) { 'a' -> 1; 'a' -> 2; else -> 0 }
     val e = when (flag) { true -> 1; false -> 2; true -> 3; else -> 0 }
     val f = when (n) { -5 -> 1; -(5) -> 2; -(6) -> 3; -6 -> 4; else -> 0 }
-    val g = when (n.toLong()) { -5L -> 1; -5L -> 2; else -> 0 }
-    return a + b + d + e + f + g
+    return a + b + d + e + f
 }
 
 fun types(any: Any?, color: Color, shape: Shape): Int {

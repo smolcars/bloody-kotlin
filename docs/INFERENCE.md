@@ -32,8 +32,9 @@ old code in [compiler/check](../compiler/check) still decides every type.
 - **Callable references.** What `::f` means is looked for when it is passed,
   scope by scope from the inside. The search ends at the first scope where
   something fits, also if that would have to be adapted for a `KFunction`,
-  which is an error. It goes on if a type variable would get bounds without a
-  common subtype. If several functions fit equally well, it waits like a lambda
+  which is an error. It goes on if a type variable of the call then has bounds
+  without a common subtype, and takes the innermost function if that is so for
+  all of them. If several functions fit equally well, it waits like a lambda
   until its parameters are known. Where no call takes it, one that doesn't fit
   is looked up again without the expected type. `Solver.target` says which function it is,
   and `Solver.adaptation` how to call it if it leaves out a default value,

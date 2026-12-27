@@ -1,0 +1,204 @@
+/// The lambdas and objects of a body that get lambdas from the caller. Their classes can be
+/// written again for each caller, with the code of the lambdas in place of the calls.
+/// shortcut: on the records, until codegen uses `Code`.
+namespace inline
+
+/// An object that the body creates with parameters that have function types.
+priv struct Creation {
+    /// The instruction that creates it, or -1 if that isn't known.
+    created: i64
+    /// The one that calls its constructor, or -1 if there are several.
+    call: i64
+    /// The arguments that are such parameters: the number of each, and that of the parameter.
+    arguments: Vec<(i64, i64)> = []
+}
+
+/// Whether a field of the class keeps a lambda. The new class doesn't have it.
+pub fn RegenPtr.LambdaField(r: RegenPtr, name: rt.Str) -> bool needs { rt.Go } {
+    let fields = r.Fields()
+    let entry = fields.first()
+    while entry >= 0 {
+        if rt.Str.eq(fields.value_at(entry), name) { return true }
+        entry = fields.next(entry)
+    }
+    false
+}
+
+/// Finds the classes that can be written again, and the parameters that only they get. The
+/// others with function types stay objects.
+fn BodyPtr.regens(b: BodyPtr, read: rt.Func) needs { rt.Go } {
+    rt.gc_enter()
+    defer { rt.gc_leave() }
+    let creations = b.creations()
+    if creations.is_empty() { return }
+    let made: Vec<RegenPtr> = []
+    let refused: Vec<i64> = []
+    for c in creations {
+        let r = b.regen_of(c, read)
+        made.push(r)
+        if r.is_nil() { for (_, parameter) in c.arguments { refused.push(parameter) } }
+    }
+    // A class that also gets a refused parameter is created as it is, with all of them.
+    let kept: Vec<i64> = []
+    let regens = rt.Map.make<i64, RegenPtr>(0)
+    for i in 0..creations.len() {
+        if std.slice.any(creations[i].arguments, { a => refused.contains(a.1) }) { continue }
+        kept.push(creations[i].created)
+        regens.set(creations[i].created, made[i])
+    }
+    if !kept.is_empty() { b.set_Regens(regens) }
+    let params = b.Params()
+    for i in 0i64..params.len() {
+        let p = params.at(i)
+        if p.into().len() == 0 { continue }
+        if p.into().any_match({ use => !kept.contains(use.new) }) { p.forget_uses() } else { p.set_IntoTemplate(true) }
+    }
+}
+
+priv fn ParamPtr.forget_uses(p: ParamPtr) needs { rt.Go } {
+    p.set_Loads(rt.Slice<i64> {})
+    p.set_Invokes(rt.Slice<i64> {})
+    p.set_Swaps(rt.Slice<i64> {})
+    p.set_InTry(rt.Slice<bool> {})
+    p.set_into(rt.Slice<IntoUse> {})
+}
+
+priv fn BodyPtr.creations(b: BodyPtr) -> Vec<Creation> needs { rt.Go } {
+    let all: Vec<Creation> = []
+    let params = b.Params()
+    for parameter in 0i64..params.len() {
+        let uses = params.at(parameter).into()
+        for k in 0i64..uses.len() {
+            let use = uses.at(k)
+            let i = std.slice.find_index(all, { c => c.created == use.new }) ?? all.len()
+            if i == all.len() { all.push(Creation { created: use.new, call: use.init }) }
+            if all[i].call != use.init { all[i].call = -1 }
+            all[i].arguments.push((use.arg, parameter))
+        }
+    }
+    all
+}
+
+/// What is needed to write the class of an object again, or nil if that isn't possible.
+priv fn BodyPtr.regen_of(b: BodyPtr, c: Creation, read: rt.Func) -> RegenPtr needs { rt.Go } {
+    if c.created < 0 || c.call < 0 { return RegenPtr {} }
+    let class = b.Copies().get(c.created)
+    let (name, unmarked) = b.anon().get2(c.created)
+    if unmarked {
+        let (other, wrong) = loadTemplate(name, { name => gen.call_Str__Slice_byte_error(read, name) }, rt.Slice<rt.Str> {})
+        if wrong.is_nil() && other.ops().len() == 0 { class = other }
+    }
+    if class.is_nil() || !b.only_creates(class.Name(), c.call) { return RegenPtr {} }
+    class.regen(b.Insns().at(c.call).Desc, c)
+}
+
+/// Whether the body has a class only where it creates an object of it.
+priv fn BodyPtr.only_creates(b: BodyPtr, class: rt.Str, call: i64) -> bool needs { rt.Go } {
+    let insns = b.Insns()
+    for i in 0i64..insns.len() {
+        let insn = insns.at(i)
+        if (rt.Str.eq(insn.Class, class) && insn.Op != NEW) || (rt.Str.eq(insn.Owner, class) && i != call) { return false }
+    }
+    let frames = b.Method().Frames()
+    let entry = frames.first()
+    while entry >= 0 {
+        let f = frames.value_at(entry)
+        for types in [f.Locals(), f.Stack()] { if types.any_match({ t => t.Tag() == 7 && rt.Str.eq(t.Class(), class) }) { return false } }
+        entry = frames.next(entry)
+    }
+    true
+}
+
+/// The same for a class that was read. It can create no other class and use no reified type
+/// parameter. Its constructor with this descriptor stores the lambdas in fields, and its
+/// methods only call them.
+priv fn TemplatePtr.regen(t: TemplatePtr, descriptor: rt.Str, c: Creation) -> RegenPtr needs { rt.Go } {
+    let none = RegenPtr {}
+    if t.nested().len() > 0 || t.drop().len() > 0 || t.copied().len() > 0 || t.ops().len() > 0 { return none }
+    let (info, wrong) = classfile.Parse(t.data())
+    if !wrong.is_nil() { return none }
+    let (methods, wrong) = classfile.ReadMethods(t.data())
+    if !wrong.is_nil() || methods.any_match({ m => m.Name().is("<clinit>") || (m.Name().is("<init>") && !rt.Str.eq(m.Desc(), descriptor)) }) { return none }
+    let at = methods.find_index({ m => m.Name().is("<init>") })
+    if at < 0 { return none }
+    let arguments = rt.Map.make<i64, i64>(0)
+    for (argument, parameter) in c.arguments { arguments.set(argument, parameter) }
+    let r = RegenPtr.new_(Regen { Template: t, Info: info, Init: c.call, Ctor: descriptor, Args: arguments, Fields: rt.Map.make<i64, rt.Str>(0) })
+    if !r.read_constructor(methods.at(at), [a.0.to_u64() for a in c.arguments]) { return none }
+    let fields = r.lambda_fields() ?? { return none }
+    for i in 0i64..methods.len() {
+        let m = methods.at(i)
+        if i == at { continue }
+        let member = info.Methods().find_index({ e => rt.Str.eq(e.Name, m.Name()) && rt.Str.eq(e.Desc, m.Desc()) })
+        let (body, wrong) = analyze(m, 0, fields)
+        if member < 0 || !wrong.is_nil() || !body.only_calls_lambdas(r) { return none }
+        r.set_Methods(r.Methods().push(RegenMethod { Member: info.Methods().at(member), Body: body }))
+    }
+    r
+}
+
+/// Reads the constructor. False if it's one that can't be written again.
+priv fn RegenPtr.read_constructor(r: RegenPtr, m: classfile.MethodPtr, lambdas: Vec<u64>) -> bool needs { rt.Go } {
+    let (instructions, wrong) = m.instructions()
+    if !wrong.is_nil() { return false }
+    let types = parameter_types(m)
+    let c = code_of(m, move instructions, types, rt.Slice<TemplateField> {})
+    let super: [u8] = b"java/lang/Object"
+    if r.Info().Super().len() > 0 { super = r.Info().Super().raw() }
+    let made = c.constructor(super, lambdas) ?? { return false }
+    let insns = m.records(c.instructions)
+    let others: Vec<CtorStore> = []
+    for i in 0..made.stores.len() {
+        let parameter = made.stores[i].0
+        let put = insns.at(3 * i.to_i64() + 2)
+        if lambdas.contains(parameter) {
+            r.Fields().set(parameter.to_i64(), put.Name)
+        } else {
+            others.push(CtorStore { Param: parameter.to_i64(), Slot: number_or_none(c.parameters[parameter + 1].local), Field: put.Name, Desc: put.Desc })
+        }
+    }
+    r.set_Stores(listed<CtorStore>(others))
+    let (from, call) = (made.call_from.to_i64(), made.call.to_i64())
+    r.set_Super(insns.sub(from + 1, call + 1))
+    r.set_After(insns.sub(call + 1, insns.len() - 1))
+    true
+}
+
+/// The fields that keep the lambdas, by name. None if the class doesn't have one of them, or
+/// has it as a static one.
+priv fn RegenPtr.lambda_fields(r: RegenPtr) -> Option<rt.Slice<TemplateField>> needs { rt.Go } {
+    let found = rt.Slice<TemplateField> {}
+    let fields = r.Info().Fields()
+    for i in 0i64..fields.len() {
+        let f = fields.at(i)
+        if !r.LambdaField(f.Name) { continue }
+        if f.Access & 8 != 0 { return .None }
+        found = found.push(TemplateField { name: f.Name, desc: f.Desc })
+    }
+    if found.len() != r.Fields().len() { return .None }
+    found.sort_by({ a, b => rt.Str.cmp(a.name, b.name) < 0 })
+    .Some(found)
+}
+
+/// Whether a method of the class only calls the lambdas in its fields. It also creates nothing
+/// that needs a copy, and doesn't suspend.
+priv fn BodyPtr.only_calls_lambdas(b: BodyPtr, r: RegenPtr) -> bool needs { rt.Go } {
+    if b.reify().len() > 0 || b.copy_().len() > 0 || b.Suspends().len() > 0 { return false }
+    !b.Params().any_match({ p => p.Field().len() > 0 && !p.Inlinable() }) && !b.uses_fields(r)
+}
+
+/// Whether the method, or a private one that is copied with it, uses such a field in another way.
+priv fn BodyPtr.uses_fields(b: BodyPtr, r: RegenPtr) -> bool needs { rt.Go } {
+    let insns = b.Insns()
+    for i in 0i64..insns.len() {
+        let insn = insns.at(i)
+        if insn.Op is GET_FIELD | PUT_FIELD && rt.Str.eq(insn.Owner, r.Template().Name()) && r.LambdaField(insn.Name) && !b.fields().get2(i).1 { return true }
+    }
+    let calls = b.Calls()
+    let entry = calls.first()
+    while entry >= 0 {
+        if calls.value_at(entry).uses_fields(r) { return true }
+        entry = calls.next(entry)
+    }
+    false
+}

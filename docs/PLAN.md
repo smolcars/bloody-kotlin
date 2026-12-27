@@ -38,12 +38,14 @@ this order:
    in full. Start with a trial on literals and branches beside the old code.
    Switch only when it is no worse, then delete the old code.
    - [x] [The core](INFERENCE.md), with tests that kotlinc 2.5.0 agrees with.
-   - [x] [Compare it](INFERENCE.md#compared-with-the-old-checker-and-kotlinc)
-     with the old code and kotlinc on the test suites. It types branches of
+   - [x] [Compare it](https://github.com/smolcars/bloody-kotlin/pull/22) with
+     the old code and kotlinc on the test suites. It types branches of
      finished values at least as well in every category.
-   - [ ] Switch literals and branches over and delete their old code.
+   - [x] Switch over the literals and branches whose parts have finished types.
+     The old rules stay for those that hold a generic call or a lambda.
    - [ ] Solve calls in the core as well: generic calls, overloads, lambdas
      and functional interfaces are done; the compiler doesn't use them yet.
+     Then delete the old rules.
 3. [ ] **One parser.** `psi` and `lower` replace the old parser in `syntax`,
    which can't parse some valid code and accepts some invalid code. The switch
    is approved if all of this is true:
@@ -337,6 +339,16 @@ that returns one. None has a fix planned yet.
 - `KG<Long>.KIn.Inner` in a Java source, for a Kotlin `inner class KIn :
   Outer<T>()` in `KG<T>`: ours doesn't find the type, so any use of it is
   accepted.
+
+**Slow**
+
+- `if (c) a else b` takes twice as long with each level of type arguments, if
+  the classes of `a` and `b` share two generic interfaces, as in
+  `P<P<...>>` and `H<H<...>>` for `class P<E> : S<E>, C<E>` and
+  `class H<E> : S<E>, C<E>`. At 18 levels it takes 3 seconds. JetBrains' does the
+  same. The old checker and the new inference both work it out, so it ends for
+  good when the old one no longer joins branches. The new one then has to
+  remember which types it has compared, as it does for the types it has joined.
 
 **Different messages**
 

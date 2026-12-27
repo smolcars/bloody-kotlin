@@ -139,8 +139,8 @@ change that makes a report better also has to update the report.
 
 [compare_generated.py](../tools/compare_generated.py) writes 3,000 random
 statements from a fixed seed, about number literals, branches, overloads and
-lambdas, and nests thirty kinds of call 22 deep to find calls that take
-exponential time. Both compilers must accept the same statements and the
+lambdas, and 400 trees of branches alone. It also nests thirty kinds of call
+22 deep to find calls that take exponential time. Both compilers must accept the same statements and the
 programs must print the same. The [known differences](../tests/generated/known.tsv)
 are bugs to fix. When a change fixes some, run it with `--update-known` and
 check that no new ones came in. Before a change to the checker is merged,
@@ -148,7 +148,7 @@ search further than CI does, against a build from before the change. This
 takes about seven minutes:
 
 ```sh
-python3 tools/compare_generated.py --seed 2 --count 20000 --base OLD_COMPILER
+python3 tools/compare_generated.py --seed 2 --count 20000 --trees 4000 --base OLD_COMPILER
 ```
 
 Run `blood lint` separately and inspect all warnings. To focus on a

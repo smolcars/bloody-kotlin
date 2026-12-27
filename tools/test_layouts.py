@@ -15,7 +15,8 @@ REPO = Path(__file__).resolve().parent.parent
 ROOT = REPO / "compiler"
 SCALARS = {"bool": 1, "u8": 1, "i8": 1, "u16": 2, "i16": 2, "u32": 4, "i32": 4, "f32": 4, "u64": 8, "i64": 8, "f64": 8, "char": 4}
 # Size, alignment and references.
-REFERENCES = {"rt.Str": (8, 8, [0]), "rt.Func": (8, 8, [4]), "rt.Iface": (16, 8, [8]), "rt.Slice": (16, 8, [0])}
+# The parameter of a generic struct is a handle.
+REFERENCES = {"rt.Str": (8, 8, [0]), "rt.Func": (8, 8, [4]), "rt.Iface": (16, 8, [8]), "rt.Slice": (16, 8, [0]), "T": (4, 4, [0])}
 STRUCT = re.compile(r"^(?:pub |priv )?struct (\w+)(?:<[^>\n]*>)? \{(?:([^\n]*)\}$|\n(.*?)^\})", re.M | re.S)
 
 SYNTAX = "github.com/barteo/kotlin-compiler-go/internal/syntax"
@@ -71,6 +72,20 @@ class Layouts:
             else:
                 self.layouts[name] = self.struct([kind for _, kind in fields], name.split(".")[0])
         return self.layouts[name]
+
+    def filled(self, kind, package):
+        """How many bytes of a type belong to a field."""
+        if m := re.fullmatch(r"\[(.+); (\d+)\]", kind):
+            return self.filled(m[1], package) * int(m[2])
+        base = kind.split("<")[0]
+        name = ".".join(f"{package}.{base}".split(".")[-2:])
+        if kind.startswith("("):
+            fields = split(kind[1:-1])
+        elif kind in SCALARS or base in REFERENCES or self.of(kind, package)[0] == 4:
+            return self.of(kind, package)[0]
+        else:
+            fields, package = [f.split("=")[0].split(":", 1)[1].strip() for f in split(self.structs[name])], name.split(".")[0]
+        return sum(self.filled(f, package) for f in fields)
 
     def struct(self, fields, package):
         at, most, refs = 0, 1, []
@@ -131,6 +146,32 @@ class TypeTable:
 
 
 class LayoutTest(unittest.TestCase):
+    def test_no_gaps(self):
+        """The collector also reads the bytes of a record that belong to no field, and Blood may leave an old handle there.
+
+        This checks what lives long: the typed records and the values that are made once.
+        """
+        layouts = Layouts()
+        gaps, checked = set(), 0
+        for source in layouts.sources:
+            package = re.search(r"^namespace ([\w.]+)", source, re.M)
+            kinds = re.findall(r'\.new_\(v: ([^\n]+?)\) -> [^\n]*(?:\n[^\n]*)?rt\.(?:new_)?typed\(', source)
+            code = re.sub(r'"[^"\n]*"|//[^\n]*', "", source)
+            for m in re.finditer(r"(?:\bparallel\.Lazy(?:\.new)?|\.once|\bmemo)<", code):
+                depth = 1
+                end = next(i for i in range(m.end(), len(code)) if (depth := depth + (code[i] in "<(") - (code[i] in ">)")) == 0)
+                kinds.append(code[m.end():end])
+            for kind in kinds:
+                if re.match(r"T\b", kind):
+                    continue
+                at = package[1].split(".")[-1]
+                size = layouts.struct(split(kind[1:-1]), at)[0] if kind.startswith("(") else layouts.of(kind, at)[0]
+                checked += 1
+                if layouts.filled(kind, at) != size:
+                    gaps.add(f"{kind} has {size} bytes and fields for {layouts.filled(kind, at)}")
+        self.assertGreater(checked, 250)
+        self.assertEqual(sorted(gaps), [])
+
     def test_typed_allocations(self):
         layouts = Layouts()
         wrong, checked = [], 0

@@ -1,0 +1,229 @@
+/// What kotlinc writes into the bodies of inline functions for those that copy them: calls
+/// that never run, of `InlineMarker` and `Intrinsics`.
+namespace inline
+
+/// The marks in a body. Each one has the number of its instruction.
+struct Marks {
+    /// The instructions that aren't copied: markers with their constants, and null checks.
+    dropped: Vec<bool>
+    /// What a reified type parameter is used for.
+    operations: Vec<(u64, Operation)> = []
+    /// The starts and ends of finally blocks.
+    blocks: Vec<(u64, BlockMark)> = []
+    /// The places right before a suspending call (0) and right behind it (1).
+    suspensions: Vec<(u64, i64)> = []
+    /// The nulls that stand for the continuation of the caller.
+    continuations: Vec<u64> = []
+    /// The lambdas and objects that the body creates.
+    created: Vec<(u64, Created)> = []
+}
+
+@derive(Copy)
+struct Operation { kind: i64, name: jvm.Text }
+
+/// The depth tells a finally block from those around it.
+@derive(Copy)
+struct BlockMark { starts: bool, depth: i64 }
+
+@derive(Copy)
+struct Created { class: jvm.Text, why: Copying }
+
+/// Why the class of a lambda or object may need a copy.
+@derive(Copy, Eq)
+enum Copying {
+    /// It uses a reified type parameter.
+    Reified
+    /// It's one of the class with the function.
+    Own
+    /// It's one of another class.
+    Other
+}
+
+/// Why a body can't be copied.
+@derive(Copy)
+enum Refusal {
+    Dynamic
+    NoFrames
+    NothingCreated
+    NoConstant(jvm.Text)
+    NoConstants(jvm.Text)
+    EnumValues
+    Operation(i64)
+    Marker(jvm.MemberName)
+}
+
+/// The operations with reified type parameters that kotlinc numbers.
+const CAST: i64 = 1
+const ENUM: i64 = 5
+const TYPE_OF: i64 = 6
+const CATCH: i64 = 7
+
+/// Fails for code that would mean something else in another class, or that has no frames.
+fn Code.check(c: Code) fails { Refusal } {
+    for i in 0..c.len() { if c.opcode(i) == INVOKE_DYNAMIC && !c.joins_strings(i) { fail .Dynamic } }
+    for i in 0..c.len() { for n in 0..c.jumps(i) { if !c.has_frame(c.jump(i, n)) { fail .NoFrames } } }
+    for h in c.handlers { if !c.has_frame(h.target.to_i64()) { fail .NoFrames } }
+}
+
+/// Whether an invokedynamic is a string concatenation whose arguments are constants. The copy
+/// can have the same. A lambda's is for a private method of the class.
+priv fn Code.joins_strings(c: Code, i: u64) -> bool {
+    let .Dynamic { method, .. } = c.instructions.list[i].operand else { return false }
+    let m = method.of(c.instructions.bootstrap_methods)
+    c.pool.is(m.member.owner, b"java/lang/invoke/StringConcatFactory") && !std.slice.any(m.arguments.of(c.instructions.arguments), { a => a is .Other })
+}
+
+fn Code.marks(c: Code) -> Marks fails { Refusal } {
+    let marks = Marks { dropped: Vec.filled(c.len(), false) }
+    for i in 0..c.len() {
+        let m = c.marker(i) ?? { continue }
+        marks.dropped[i] = true
+        if c.pool.is(m.descriptor, b"()V") {
+            if c.pool.is(m.name, b"needClassReification") {
+                marks.created.push((i + 1, Created { class: c.created_class(i + 1) ?? { fail .NothingCreated }, why: .Reified }))
+            }
+        } else if c.pool.is(m.descriptor, b"(I)V") {
+            c.mark_place(i, m.name, mut marks)?
+        } else if c.pool.is(m.descriptor, b"(Ljava/lang/String;)V") {
+            let _ = c.marker_number(i, m.name)?
+            marks.dropped[i - 1] = true
+        } else if c.pool.is(m.descriptor, b"(ILjava/lang/String;)V") {
+            c.mark_operation(i, m.name, mut marks)?
+        } else { fail .Marker(m) }
+    }
+    c.find_created(mut marks)
+    c.find_null_checks(mut marks)
+    marks
+}
+
+/// The marker that an instruction calls.
+priv fn Code.marker(c: Code, i: u64) -> Option<jvm.MemberName> {
+    if c.static_call(i, b"kotlin/jvm/internal/InlineMarker") is .Some(m) { return .Some(m) }
+    let m = c.static_call(i, b"kotlin/jvm/internal/Intrinsics") ?? { return .None }
+    if c.pool.is(m.name, b"reifiedOperationMarker") || c.pool.is(m.name, b"needClassReification") { .Some(m) } else { .None }
+}
+
+/// The number in front of a marker.
+priv fn Code.marker_number(c: Code, i: u64, name: jvm.Text) -> i64 fails { Refusal } {
+    if i == 0 || c.is_meeting(i) { fail .NoConstant(name) }
+    c.number(i - 1) ?? { fail .NoConstant(name) }
+}
+
+/// `mark(n)`, `finallyStart(depth)`, `finallyEnd(depth)` and the like.
+priv fn Code.mark_place(c: Code, i: u64, name: jvm.Text, mut marks: Marks) fails { Refusal } {
+    let n = c.marker_number(i, name)?
+    marks.dropped[i - 1] = true
+    let starts = c.pool.is(name, b"finallyStart")
+    if starts || c.pool.is(name, b"finallyEnd") { marks.blocks.push((i, BlockMark { starts: starts, depth: n })) }
+    if !c.pool.is(name, b"mark") { return }
+    if n is 0 | 1 { marks.suspensions.push((i, n)) }
+    if n == 3 && c.opcode(i + 1) == NULL { marks.continuations.push(i + 1) }
+}
+
+/// `reifiedOperationMarker(kind, "T")`, in front of the operation.
+priv fn Code.mark_operation(c: Code, i: u64, marker: jvm.Text, mut marks: Marks) fails { Refusal } {
+    if i < 2 || i + 1 >= c.len() { fail .NoConstants(marker) }
+    let kind = c.number(i - 2) ?? { fail .NoConstants(marker) }
+    let name = c.string(i - 1) ?? { fail .NoConstants(marker) }
+    let next = c.opcode(i + 1)
+    // enumValues has an empty array for the real call, and valueOf and enumEntries a null.
+    if kind == ENUM && next == 3 {
+        if c.opcode(i + 2) != NEW_ARRAY { fail .EnumValues }
+        marks.dropped[i + 2] = true
+    } else if !is_operation(kind, next) { fail .Operation(kind) }
+    marks.dropped[i - 1] = true
+    marks.dropped[i - 2] = true
+    marks.operations.push((i + 1, Operation { kind: kind, name: name }))
+}
+
+/// Whether kotlinc marks this kind of operation in front of an instruction.
+fn is_operation(kind: i64, opcode: u8) -> bool {
+    match kind {
+        0 => opcode == NEW_ARRAY
+        1 | 2 => opcode == CHECK_CAST
+        3 => opcode == 193
+        4 => opcode == LOAD_CONSTANT
+        5 | 6 => opcode == NULL
+        7 => opcode == STORE_REFERENCE
+        _ => false
+    }
+}
+
+/// The class of the object that an instruction creates, or gets because it's the only one.
+priv fn Code.created_class(c: Code, i: u64) -> Option<jvm.Text> {
+    if i >= c.len() { return .None }
+    if c.opcode(i) == NEW && c.instructions.list[i].operand is .Class(name) { return .Some(name) }
+    if c.opcode(i) != GET_STATIC { return .None }
+    let m = c.member(i) ?? { return .None }
+    if c.pool.is(m.name, b"INSTANCE") && c.pool.raw(m.descriptor) == as_descriptor(c.pool.raw(m.owner)) { .Some(m.owner) } else { .None }
+}
+
+/// Finds the lambdas and objects that are created without a marker, by the names that kotlinc
+/// gives to their classes.
+priv fn Code.find_created(c: Code, mut marks: Marks) {
+    let marked = marks.created.len()
+    for i in 0..c.len() {
+        let class = c.created_class(i) ?? { continue }
+        if std.slice.any(marks.created[0..marked], { m => m.0 == i }) { continue }
+        let text = c.pool.decoded(class)
+        let name = std.bytes.of_str(text)
+        if is_own_object(c.class, name) {
+            marks.created.push((i, Created { class: class, why: .Own }))
+        } else if is_object(name) {
+            marks.created.push((i, Created { class: class, why: .Other }))
+        }
+    }
+}
+
+/// `Outer$f` for `Outer$f$1`: the name of a class without a number behind its last `$`.
+priv fn without_number(name: [u8]) -> Option<[u8]> from { name } {
+    let end = std.bytes.rfind_byte(name, '$') ?? { return .None }
+    let number = name[end + 1..]
+    if number.len() > 0 && std.slice.all(number, { d => d >= '0' && d <= '9' }) { .Some(name[0..end]) } else { .None }
+}
+
+/// Whether kotlinc names lambdas and objects of a class like this: `Outer$f$1`, `Outer$f$1$2`.
+fn is_own_object(owner: [u8], name: [u8]) -> bool {
+    name.starts_with(owner) && name[owner.len()..].starts_with(b"$") && without_number(name[owner.len() + 1..]) is .Some(_)
+}
+
+/// The same for those of any class.
+fn is_object(name: [u8]) -> bool {
+    let rest = without_number(name) ?? { return false }
+    let start = if std.bytes.rfind_byte(rest, '/') is .Some(slash) { slash + 1 } else { 0 }
+    std.bytes.find_byte_opt(rest[start..], '$') is .Some(_)
+}
+
+/// Finds the null checks of parameters. The arguments come from Kotlin code, where they are
+/// checked, so kotlinc's inliner drops these too.
+priv fn Code.find_null_checks(c: Code, mut marks: Marks) {
+    let checked: Vec<u64> = []
+    for p in c.parameters {
+        let local = p.local ?? { continue }
+        if p.descriptor[0] is 'L' | '[' && !c.changes(local) { checked.push(local) }
+    }
+    for i in 2..c.len() {
+        let m = c.static_call(i, b"kotlin/jvm/internal/Intrinsics") ?? { continue }
+        if !c.pool.is(m.name, b"checkNotNullParameter") || c.string(i - 1) is .None || c.opcode(i - 2) != LOAD_REFERENCE { continue }
+        let local = c.local(i - 2) ?? { continue }
+        if !checked.contains(local) || c.is_meeting(i - 1) || c.is_meeting(i) { continue }
+        for k in i - 2..i + 1 { marks.dropped[k] = true }
+    }
+}
+
+/// What is noted for an instruction. The notes are in the order of their instructions.
+fn noted<T: std.Copy>(notes: [(u64, T)], i: u64) -> Option<T> {
+    let at = std.slice.partition_point(notes, { n => n.0 < i })
+    if at < notes.len() && notes[at].0 == i { .Some(notes[at].1) } else { .None }
+}
+
+test "kotlinc's names of lambdas and objects" {
+    let own: [[u8]; 4] = [b"A$f$1", b"A$f$1$2", b"A$$1", b"A$f$23"]
+    for name in own { assert is_own_object(b"A", name) }
+    let others: [[u8]; 7] = [b"A$1", b"A$f", b"A$f$", b"A$f$1x", b"B$f$1", b"AB$f$1", b"A"]
+    for name in others { assert !is_own_object(b"A", name) }
+    let any: [[u8]; 2] = [b"p/A$f$1", b"A$f$1$2"]
+    for name in any { assert is_object(name) }
+    let none: [[u8]; 6] = [b"p/A$1", b"p$q/A$1", b"A$f", b"A$f$x", b"$1", b"A"]
+    for name in none { assert !is_object(name) }
+}

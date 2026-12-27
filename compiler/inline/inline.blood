@@ -1,1555 +1,266 @@
+/// Reads the bodies of inline functions, for the callers that get a copy.
+/// shortcut: makes records of what `Code` finds, until codegen uses that itself.
 namespace inline
 
-// ReturnsSuspended reports whether a suspend function's body returns the
-// result of each of its suspension points as it is: after each
-// AfterSuspend marker, the code only jumps to a return of it. A caller
-// can then return the result of a call in tail position, without a state
-// machine, as kotlinc does.
-@overflow(wrap)
-pub fn BodyPtr.ReturnsSuspended(b: inline.BodyPtr) -> bool needs { rt.Go } {
+/// Reads and analyzes the body of a method. An `Error` says why it can't be copied.
+pub fn Analyze(m: classfile.MethodPtr) -> (BodyPtr, rt.Iface) needs { rt.Go } { analyze(m, 0, rt.Slice<TemplateField> {}) }
+
+/// The same for a method that another one calls, so many calls deep, or for one of an object
+/// with lambdas in these fields.
+fn analyze(m: classfile.MethodPtr, depth: i64, fields: rt.Slice<TemplateField>) -> (BodyPtr, rt.Iface) needs { rt.Go } {
     rt.gc_enter()
     defer { rt.gc_leave() }
-    if b.Suspends().len() == 0 {
-        return false
-    }
-    let t1_ = b.Suspends()
-    let t2_ = t1_.first()
-    let t3_: i64 = 0
-    while t2_ >= 0 {
-        let i = t1_.key_at(t2_)
-        let k = t1_.value_at(t2_)
-        if k != 1 {
-            t2_ = t1_.next(t2_)
-            continue
-        }
-        let seen = rt.Map.make<i64, bool>(0)
-        let t5_: i64 = 0
-        loop {
-            let j = i + 1
-            let t6_: i64 = 0
-            loop {
-                if j >= b.Insns().len() || seen.get(j) {
-                    return false
-                }
-                seen.set(j, true)
-                let r#in = classfile.InsnPtr { h: rt.handle(b.Insns().addr(j)) }
-                if b.Drop().at(j) || r#in.Op() == 0 {
-                } else if r#in.Op() == 167 {
-                    let (t, ok) = b.Index().get2(r#in.Target())
-                    if !ok {
-                        return false
-                    }
-                    j = t - 1
-                } else if r#in.Op() == 176 {
-                    t6_ = 3
-                    break
-                } else {
-                    return false
-                }
-                j += 1
-            }
-            if t6_ == 3 {
-                break
-            }
-            break
-        }
-        t2_ = t1_.next(t2_)
-    }
-    return true
+    let none = BodyPtr {}
+    if !is_method_name(m.Name().raw()) { return (none, refuse("its name %q isn't a valid JVM method name", [bridge.text(m.Name())])) }
+    let (m, wrong) = kTypeFrames(m)
+    if !wrong.is_nil() { return (none, unread(wrong)) }
+    let (instructions, wrong) = m.instructions()
+    if !wrong.is_nil() { return (none, unread(wrong)) }
+    let types = parameter_types(m)
+    let c = code_of(m, move instructions, types, fields)
+    c.check() catch { e => return (none, refusal(m, e)) }
+    let insns = m.records(c.instructions)
+    let wrong = check_frames(m, c)
+    if !wrong.is_nil() { return (none, wrong) }
+    let (calls, wrong) = private_calls(m, c, insns, depth)
+    if !wrong.is_nil() { return (none, wrong) }
+    let marks = c.marks() catch { e => return (none, refusal(m, e)) }
+    let copies = c.local_copies()
+    let paths = c.paths(marks, copies) catch { e => return (none, fault(e)) }
+
+    let index = rt.Map.make<i64, i64>(c.len().to_i64())
+    for i in 0..c.len() { index.set(c.offset(i).to_i64(), i.to_i64()) }
+    let b = BodyPtr.new_(Body {
+        Method: m, Insns: insns, This: c.instance, Drop: rt.slice_of<bool>(marks.dropped), Calls: calls, Index: index, FrameParams: frame_parameters(c, paths),
+        Aliases: numbered<i64>([(l.local, l.parameter.to_i64()) for l in copies]), blocks: finally_blocks(m, c, marks), fields: loaded_fields(c),
+        reify: rt.Map.make<i64, rt.Str>(0), r#copy: rt.Map.make<i64, rt.Str>(0),
+    })
+    b.add_marks(marks)
+    b.add_parameters(c, paths, types, fields)
+    (b, rt.Iface {})
 }
 
-// stores reports whether the body assigns a local.
-// Stores reports whether the body stores to a local: one of its
-// parameters' that it never stores to keeps its argument.
-@overflow(wrap)
-pub fn BodyPtr.Stores(b: inline.BodyPtr, slot: i64) -> bool needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    return b.stores(slot)
+/// Whether the JVM allows a method with this name. It's in the names of the classes that the
+/// copies make, `Caller$method$$inlined$name$1`, and so in the paths of their files.
+fn is_method_name(name: [u8]) -> bool {
+    name == b"<init>" || name == b"<clinit>" || (name.len() > 0 && !std.slice.any(name, { c => c is '.' | ';' | '[' | '/' | '<' | '>' }))
 }
 
-// HasHandlers reports whether the body, or a private method it inlines,
-// has exception handlers. Their frames start with an empty stack.
-@overflow(wrap)
-pub fn BodyPtr.HasHandlers(b: inline.BodyPtr) -> bool needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    if b.Method().Handlers().len() > 0 {
-        return true
-    }
-    let t1_ = b.Calls()
-    let t2_ = t1_.first()
-    while t2_ >= 0 {
-        let c = t1_.value_at(t2_)
-        if c.HasHandlers() {
-            return true
-        }
-        t2_ = t1_.next(t2_)
-    }
-    return false
+/// The descriptors of the parameters, first that of `this`.
+priv fn parameter_types(m: classfile.MethodPtr) -> rt.Slice<rt.Str> needs { rt.Go } {
+    let types = classfile.DescParams(m.Desc())
+    if m.Access() & 8 != 0 { return types }
+    rt.slice_of<rt.Str>([rt.text("L").concat(m.Class()).concat(rt.text(";"))]).push_all(types)
 }
 
-// Ret returns the descriptor of the method's result.
-@overflow(wrap)
-pub fn BodyPtr.Ret(b: inline.BodyPtr) -> rt.Str needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    return classfile.RetDesc(b.Method().Desc())
+priv fn code_of(m: classfile.MethodPtr, move instructions: jvm.Instructions, types: rt.Slice<rt.Str>, fields: rt.Slice<TemplateField>) -> Code needs { rt.Go } {
+    let c = Code { class: m.Class().raw(), pool: m.pool(), instructions: move instructions, instance: m.Access() & 8 == 0 }
+    let local = 0u64
+    for i in 0i64..types.len() {
+        let typ = types.at(i).raw()
+        c.parameters.push(Parameter { local: .Some(local), descriptor: typ, arity: function_arity(typ), field: b"" })
+        local += jvm.slots_for(typ)
+    }
+    for i in 0i64..fields.len() {
+        let f = fields.at(i)
+        c.parameters.push(Parameter { local: .None, descriptor: f.desc.raw(), arity: .Some(function_arity(f.desc.raw()) ?? 0), field: f.name.raw() })
+    }
+    let frames = m.Frames()
+    let at = frames.first()
+    while at >= 0 {
+        c.frames.push(Meeting { at: frames.key_at(at).to_u64(), stack: frames.value_at(at).Stack().len().to_u64() })
+        at = frames.next(at)
+    }
+    let handlers = m.Handlers()
+    for i in 0i64..handlers.len() {
+        let h = handlers.at(i)
+        c.handlers.push(Handler { start: h.Start.to_u64(), end: h.End.to_u64(), target: h.Handler.to_u64(), catches_all: h.Catch.len() == 0 })
+    }
+    c
 }
 
-// Covered reports whether a handler of the body protects the
-// instruction at offset off.
-@overflow(wrap)
-pub fn BodyPtr.Covered(b: inline.BodyPtr, off: i64) -> bool needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let items = b.Method().Handlers()
-    for index in 0i64..items.len() {
-        let h = items.at(index)
-        if h.Start <= off && off < h.End {
-            return true
+/// Says why a body with an object under construction where paths meet can't be copied: `this`,
+/// one in a local, or one that no `new` of the body made.
+priv fn check_frames(m: classfile.MethodPtr, c: Code) -> rt.Iface needs { rt.Go } {
+    let frames = m.Frames()
+    let entry = frames.first()
+    while entry >= 0 {
+        let f = frames.value_at(entry)
+        if f.Locals().any_match({ t => t.Tag() is 6 | 8 }) { return refuse("it keeps an object under construction in a local", []) }
+        for i in 0i64..f.Stack().len() {
+            let t = f.Stack().at(i)
+            if t.Tag() == 6 { return refuse("it branches in a constructor", []) }
+            if t.Tag() != 8 { continue }
+            let made = c.at(t.Off()) ?? c.len()
+            if c.opcode(made) != NEW { return refuse("a frame at %d refers to no new instruction", [bridge.integer(frames.key_at(entry))]) }
         }
+        entry = frames.next(entry)
     }
-    return false
+    rt.Iface {}
 }
 
-// CatchReified returns the reified operation of handler h, which catches a
-// reified type parameter: the marker of the astore that starts it.
-@overflow(wrap)
-pub fn BodyPtr.CatchReified(b: inline.BodyPtr, h: classfile.Handler) -> (inline.Reified, bool) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let (i, ok) = b.Index().get2(h.Handler)
-    while ok && i < b.Insns().len() && b.Drop().at(i) {
-        i += 1
+/// Analyzes the methods of its class that a body calls and that others can't, by instruction:
+/// their code is copied too. Public ones are called as they are.
+priv fn private_calls(m: classfile.MethodPtr, c: Code, insns: rt.Slice<classfile.Insn>, depth: i64) -> (rt.Map<i64, BodyPtr>, rt.Iface) needs { rt.Go } {
+    let calls = rt.Map.make<i64, BodyPtr>(0)
+    for i in 0..c.len() {
+        let op = c.opcode(i)
+        if op < 182 || op > INVOKE_INTERFACE || !c.uses_own_class(i) { continue }
+        let call = insns.at(i.to_i64())
+        let (called, wrong) = m.reader().ReadMethod(call.Name, call.Desc)
+        // It has no code, or a superclass has it.
+        if failures.matches(wrong, classfile.ErrNotFound.get()) && op is 182 | INVOKE_INTERFACE { continue }
+        if !wrong.is_nil() { return (calls, refuse("it calls %s%s, which can't be read: %v", [bridge.text(call.Name), bridge.text(call.Desc), wrong])) }
+        if called.Access() & 1 != 0 { continue }
+        if op == INVOKE_INTERFACE || depth >= 8 { return (calls, refuse("it calls the private method %s", [bridge.text(call.Name)])) }
+        let (body, wrong) = analyze(called, depth + 1, rt.Slice<TemplateField> {})
+        if !wrong.is_nil() { return (calls, wrong) }
+        calls.set(i.to_i64(), body)
     }
-    let (t1_, t2_) = b.Reified().get2(i)
-    let r = t1_
-    ok = t2_
-    return (r, ok && r.Kind == 7)
+    (calls, rt.Iface {})
 }
 
-// Owner returns the class to refer to for a member of class owner. A
-// multifile part's members are referred to through its facade, which
-// inherits them: the part itself isn't public.
-@overflow(wrap)
-pub fn BodyPtr.Owner(b: inline.BodyPtr, owner: rt.Str) -> rt.Str needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    if rt.Str.eq(owner, b.Method().Class()) && !rt.Str.eq(b.Method().Facade(), rt.Str { v: 0 }) {
-        return b.Method().Facade()
-    }
-    return owner
+priv fn Code.uses_own_class(c: Code, i: u64) -> bool {
+    let m = c.member(i) ?? { return false }
+    c.pool.is(m.owner, c.class)
 }
 
-// Finallies returns the finally blocks that a jump from the instruction
-// at offset off out of the body runs, innermost first. It reports false
-// if a handler of any exception covers off whose finally block kc
-// can't copy: one without kotlinc's markers, or with jumps out of it.
-@overflow(wrap)
-pub fn BodyPtr.Finallies(b: inline.BodyPtr, off: i64) -> (rt.Slice<inline.Finally>, bool) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let out: rt.Slice<inline.Finally> = rt.Slice<inline.Finally> {}
-    let seen = rt.Map.make<i64, bool>(0)
-    let items = b.Method().Handlers()
-    for index in 0i64..items.len() {
-        let h = items.at(index)
-        if !rt.Str.eq(h.Catch, rt.Str { v: 0 }) || off < h.Start || off >= h.End || seen.get(h.Handler) {
-            continue
-        }
-        seen.set(h.Handler, true)
-        let (f, ok) = b.finallyAt(h.Handler)
-        if !ok {
-            return (rt.Slice<inline.Finally> {}, false)
-        }
-        out = out.push(f)
-    }
-    return (out, true)
+priv fn frame_parameters(c: Code, paths: Paths) -> rt.Map<i64, rt.Slice<i64>> needs { rt.Go } {
+    let made = rt.Map.make<i64, rt.Slice<i64>>(c.frames.len().to_i64())
+    for i in 0..c.frames.len() { made.set(c.frames[i].at.to_i64(), rt.slice_of<i64>([number_or_none(p) for p in paths.frames[i]])) }
+    made
 }
 
-// finallyAt finds the finally block of the handler at offset off: it
-// stores the exception, runs the block between the markers, then loads
-// and rethrows the exception. The block may branch within itself, as the
-// loops of ReentrantReadWriteLock.write's do, throw, and have trys of its
-// own, as stdlib 2.0's use does, whose finally blocks' markers have a
-// greater depth, or the same if kotlinc inlined them there: those of an
-// end that the exception's rethrow doesn't follow.
-@overflow(wrap)
-pub fn BodyPtr.finallyAt(b: inline.BodyPtr, off: i64) -> (inline.Finally, bool) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let frame_ = rt.frame(5)
-    defer { rt.unframe(frame_) }
-    let (i, ok) = b.Index().get2(off)
-    if (!ok) || b.Insns().at(i).Op != 58 {
-        return (inline.Finally {}, false)
-    }
-    let exc = b.Insns().at(i).Local
-    let start = -1i64
-    let depth = 0i64
-    let k = i + 1
-    while k < b.Insns().len() {
-        let r#in = classfile.InsnPtr { h: rt.handle(b.Insns().addr(k)) }
-        let (m, ok) = b.Finals().get2(k)
-        if start < 0 && ok && m.Start {
-            let t1_ = k + 1
-            let t2_ = m.Depth
-            start = t1_
-            depth = t2_
-        } else if start < 0 {
-            if inline.isBranch(r#in.Op()) || (r#in.Op() >= 168 && r#in.Op() <= 177) || r#in.Op() == 191 || r#in.Op() == 200 || r#in.Op() == 201 {
-                return (inline.Finally {}, false)
-            }
-        } else if ok && (!m.Start) && m.Depth == depth && b.rethrows(k + 1, exc) {
-            let f = { let t3_ = inline.FinallyPtr { h: frame_.at }; t3_.set_(inline.Finally { Start: start, End: k, Frame: off }); t3_ }
-            if !b.innerHandlers(f) {
-                return (inline.Finally {}, false)
-            }
-            let t4_ = b.closed(i + 1, f.get_())
-            return (f.get_(), t4_)
-        } else if r#in.Op() == 168 || r#in.Op() == 169 || (r#in.Op() >= 172 && r#in.Op() <= 177) || r#in.Op() == 200 || r#in.Op() == 201 {
-            return (inline.Finally {}, false)
-        }
-        k += 1
-    }
-    return (inline.Finally {}, false)
+priv fn loaded_fields(c: Code) -> rt.Map<i64, i64> needs { rt.Go } {
+    let loads: Vec<(u64, i64)> = []
+    for i in 0..c.len() { if c.loaded_field(i) is .Some(p) { loads.push((i, p.to_i64())) } }
+    numbered<i64>(loads)
 }
 
-// rethrows reports whether instruction k is the load of the exception in
-// local exc, to throw it. Ours in a body that was itself inlined has a cast.
-fn BodyPtr.rethrows(b: inline.BodyPtr, k: i64, exc: i64) -> bool needs { rt.Go } {
-    let next = if k + 1 < b.Insns().len() && b.Insns().at(k + 1).Op == 192 { k + 2 } else { k + 1 }
-    next < b.Insns().len() && b.Insns().at(k).Op == 25 && b.Insns().at(k).Local == exc && b.Insns().at(next).Op == 191
+/// The finally blocks that can be copied, by the offset of their handler.
+priv fn finally_blocks(m: classfile.MethodPtr, c: Code, marks: Marks) -> rt.Map<i64, Finally> needs { rt.Go } {
+    let found: Vec<(u64, Finally)> = []
+    for h in c.handlers {
+        if !h.catches_all || std.slice.any(found, { f => f.0 == h.target }) { continue }
+        let block = c.finally_block(marks.blocks, h.target) ?? { continue }
+        let inside = listed<classfile.Handler>([m.Handlers().at(i.to_i64()) for i in block.handlers])
+        found.push((h.target, Finally { Start: block.start.to_i64(), End: block.end.to_i64(), Frame: h.target.to_i64(), Handlers: inside }))
+    }
+    numbered<Finally>(found)
 }
 
-// isBranch reports whether op is a conditional branch or a goto.
-@overflow(wrap)
-pub fn isBranch(op: u8) -> bool needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    return (op >= 153 && op <= 166) || op == 167 || op == 198 || op == 199
+priv fn BodyPtr.add_marks(b: BodyPtr, marks: Marks) needs { rt.Go } {
+    let insns = b.Insns()
+    b.set_Suspends(numbered<i64>(marks.suspensions))
+    b.set_Fakes(numbered<bool>([(i, true) for i in marks.continuations]))
+    b.set_Finals(numbered<FinallyMark>([(i, FinallyMark { Start: mark.starts, Depth: mark.depth }) for (i, mark) in marks.blocks]))
+    let operations: Vec<(u64, Reified)> = []
+    for (i, operation) in marks.operations {
+        // The name is in front of the marker, which is in front of the operation.
+        let name = insns.at(i.to_i64() - 2).Str
+        operations.push((i, Reified { Kind: operation.kind, Param: rt.Str.trim_suffix(name, rt.text("?")), Nullable: rt.Str.has_suffix(name, rt.text("?")) }))
+    }
+    b.set_Reified(numbered<Reified>(operations))
+    let others: Vec<(u64, rt.Str)> = []
+    for (i, created) in marks.created {
+        let insn = insns.at(i.to_i64())
+        let class = if insn.Op == NEW { insn.Class } else { insn.Owner }
+        match created.why {
+            .Reified => b.reify().set(i.to_i64(), class)
+            .Own => b.copy_().set(i.to_i64(), class)
+            .Other => others.push((i, class))
+        }
+    }
+    b.set_anon(numbered<rt.Str>(others))
 }
 
-// innerHandlers sets the handlers of finally block f, those whose
-// ranges and targets lie in it, the target after the range. It reports
-// false if another handler's range or target is partly in the block: a
-// handler whose range holds the whole block doesn't protect its copy.
-@overflow(wrap)
-pub fn BodyPtr.innerHandlers(b: inline.BodyPtr, f: inline.FinallyPtr) -> bool needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let start = b.Insns().at(f.Start()).Off
-    let end = b.Insns().at(f.End()).Off
-    let items = b.Method().Handlers()
-    for index in 0i64..items.len() {
-        let h = items.at(index)
-        if inline.BodyPtr_innerHandlers_in(start, end, h.Start) && h.Start == h.Handler {
-        } else if inline.BodyPtr_innerHandlers_in(start, end, h.Start) && h.End <= end && inline.BodyPtr_innerHandlers_in(start, end, h.Handler) && h.Handler >= h.End {
-            // A finally block's in the block, which protects the store
-            // it starts with, that can't throw.
-            f.set_Handlers(f.Handlers().push(h))
-        } else if inline.BodyPtr_innerHandlers_in(start, end, h.Handler) || inline.BodyPtr_innerHandlers_in(start, end, h.Start) || (h.Start < start && h.End > start && h.End < end) {
-            return false
+priv fn BodyPtr.add_parameters(b: BodyPtr, c: Code, paths: Paths, types: rt.Slice<rt.Str>, fields: rt.Slice<TemplateField>) needs { rt.Go } {
+    let monitors = c.monitors()
+    let made: Vec<ParamPtr> = []
+    for i in 0..c.parameters.len() {
+        let p = c.parameters[i]
+        let field = i.to_i64() - types.len()
+        let record = Param { Slot: number_or_none(p.local), Desc: if field < 0 { types.at(i.to_i64()) } else { fields.at(field).desc }, Arity: number_or_none(p.arity) }
+        if field >= 0 { record.Field = fields.at(field).name }
+        if p.arity is .Some(_) {
+            if paths.escapes[i] is .Some(why) { record.Why = why.text() } else { add_uses(mut record, b, c, paths.uses[i], monitors) }
         }
+        made.push(ParamPtr.new_(record))
     }
-    return true
+    b.set_Params(rt.slice_of<ParamPtr>(made))
 }
 
-@overflow(wrap)
-pub fn BodyPtr_innerHandlers_in(start: i64, end: i64, off: i64) -> bool needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    return start <= off && off < end
+priv fn add_uses(mut record: Param, b: BodyPtr, c: Code, uses: Uses, monitors: [u64]) needs { rt.Go } {
+    record.Loads = numbers(uses.loads)
+    record.Invokes = numbers(uses.calls)
+    record.Swaps = numbers(uses.swaps)
+    record.InTry = listed<bool>([!b.Finallies(c.offset(i).to_i64()).1 for i in uses.calls])
+    record.InMonitor = std.slice.any(uses.calls, { i => i < monitors.len() && monitors[i] > 0 })
+    record.into = listed<IntoUse>([IntoUse { new: number_or_none(u.created), init: u.call.to_i64(), arg: u.argument.to_i64() } for u in uses.captures])
+    // LoadTemplates decides whether the class is copied with the lambda in it.
+    if uses.captures.len() > 0 { record.Why = rt.text("the body passes it to a class's constructor") } else { record.Inlinable = true }
 }
 
-// closed reports whether the finally block f only branches within
-// itself, and nothing else jumps into it or into its handler's code
-// before it, from index from: a copy of the block has labels of its own.
-@overflow(wrap)
-pub fn BodyPtr.closed(b: inline.BodyPtr, r#from: i64, f: inline.Finally) -> bool needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    {
-        let k = r#from
-        while k < f.End {
-            let r#in = classfile.InsnPtr { h: rt.handle(b.Insns().addr(k)) }
-            if !b.Method().Frames().get(r#in.Off()).is_nil() && k < f.Start {
-                return false
-            }
-            let items = inline.targets(r#in)
-            for index in 0i64..items.len() {
-                let off = items.at(index)
-                if !inline.BodyPtr_closed_inside(b, f, off) {
-                    return false
-                }
-            }
-            k += 1
-        }
-    }
-    let items = b.Insns()
-    for k in 0i64..items.len() {
-        let r#in = classfile.InsnPtr { h: rt.handle(b.Insns().addr(k)) }
-        if (k < f.Start || k >= f.End) && rt.Slice.any_match(inline.targets(r#in), { item => inline.BodyPtr_closed_inside(b, f, item) }) {
-            return false
-        }
-    }
-    return true
-}
-
-@overflow(wrap)
-pub fn BodyPtr_closed_inside(b: inline.BodyPtr, f: inline.Finally, off: i64) -> bool needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let (k, ok) = b.Index().get2(off)
-    return ok && f.Start <= k && k < f.End
-}
-
-// targets returns the offsets that instruction in may jump to.
-@overflow(wrap)
-pub fn targets(r#in: classfile.InsnPtr) -> rt.Slice<i64> needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    if inline.isBranch(r#in.Op()) {
-        return rt.slice_of<i64>([r#in.Target()])
-    } else if r#in.Op() == 170 || r#in.Op() == 171 {
-        return rt.slice_of<i64>([r#in.Target()]).push_all(r#in.Targets())
-    }
-    return rt.Slice<i64> {}
-}
-
-@overflow(wrap)
-pub fn BodyPtr.stores(b: inline.BodyPtr, slot: i64) -> bool needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let items = b.Insns()
-    for index in 0i64..items.len() {
-        let r#in = items.at(index)
-        if ((54u8 <= r#in.Op && r#in.Op <= 58) || r#in.Op == 132) && r#in.Local == slot {
-            return true
-        }
-    }
-    return false
-}
-
-// Analyze decodes and analyzes a method's body. read reads the other
-// methods of its class, by name and descriptor.
-@overflow(wrap)
-pub fn Analyze(m: classfile.MethodPtr, read: rt.Func) -> (inline.BodyPtr, rt.Iface) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    return inline.analyze(m, read, 0)
-}
-
-// analyzeWith analyzes the body of m, and of a template's method, with a
-// field parameter for each of fields (see Param.Field).
-@overflow(wrap)
-pub fn analyzeWith(m: classfile.MethodPtr, read: rt.Func, depth: i64, fields: rt.Slice<inline.TemplateField>) -> (inline.BodyPtr, rt.Iface) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let frame_ = rt.frame(7)
-    defer { rt.unframe(frame_) }
-    // Its name goes into the names of the classes its copies make,
-    // Caller$method$$inlined$name$N, and so into the paths of their files.
-    if !inline.validMethodName(m.Name()) {
-        return (inline.BodyPtr {}, inline.r#fail(rt.text("its name %q isn't a valid JVM method name"), rt.slice_at<rt.Iface>(frame_.at, [bridge.text(m.Name())])))
-    }
-    let (m, err) = inline.kTypeFrames(m)
-    let insns: rt.Slice<classfile.Insn> = rt.Slice<classfile.Insn> {}
-    if err.is_nil() {
-        let (t1_, t2_) = m.Decode()
-        insns = t1_
-        err = t2_
-    }
-    let (ue, ok) = failures.unsupported_class(err)
-    if ok {
-        return (inline.BodyPtr {}, inline.r#fail(rt.text("%s"), rt.slice_at<rt.Iface>(frame_.at + 2, [bridge.text(ue.Error())])))
-    }
-    if !err.is_nil() {
-        return (inline.BodyPtr {}, err)
-    }
-    let b = inline.BodyPtr.new_(inline.Body { Method: m, Insns: insns, Drop: { let t1_ = insns.len(); rt.Slice.make<bool>(t1_, t1_) }, Calls: rt.Map.make<i64, inline.BodyPtr>(0), FrameParams: rt.Map.make<i64, rt.Slice<i64>>(0), Index: rt.Map.make<i64, i64>(0), reify: rt.Map.make<i64, rt.Str>(0), r#copy: rt.Map.make<i64, rt.Str>(0) })
-    for i in 0i64..insns.len() {
-        let r#in = insns.at(i)
-        b.Index().set(r#in.Off, i)
-        // The copy makes a call site of its own, with the bootstrap
-        // method's static arguments, which string concatenation's are:
-        // constants. A lambda's (LambdaMetafactory) refers to a private
-        // method of the body's class.
-        if r#in.Op == 186 && (!classfile.BootstrapPtr.Owner(r#in.Bootstrap).is("java/lang/invoke/StringConcatFactory") || rt.Slice.any_match(classfile.BootstrapPtr.Args(r#in.Bootstrap), { item => inline.analyzeWith_f1(item) })) {
-            return (inline.BodyPtr {}, inline.r#fail(rt.text("its body uses invokedynamic"), rt.Slice<rt.Iface> {}))
-        }
-    }
-    let slot = 0i64
-    let ds = classfile.DescParams(m.Desc())
-    if (m.Access() & 8) == 0 {
-        b.set_This(true)
-        ds = rt.slice_at<rt.Str>(frame_.at + 4, [rt.text("L").concat(m.Class()).concat(rt.text(";"))]).push_all(ds)
-    }
-    for index in 0i64..ds.len() {
-        let d = ds.at(index)
-        let p = inline.ParamPtr.new_(inline.Param { Slot: slot, Desc: d, Arity: -1 })
-        let (n, ok) = inline.functionArity(d)
-        if ok {
-            p.set_Arity(n)
-        }
-        b.set_Params(b.Params().push(p))
-        slot += 1
-        if d.is("J") || d.is("D") {
-            slot += 1
-        }
-    }
-    for index in 0i64..fields.len() {
-        let f = fields.at(index)
-        let (n, _) = inline.functionArity(f.desc)
-        b.set_Params(b.Params().push(inline.ParamPtr.new_(inline.Param { Slot: -1, Desc: f.desc, Arity: n, Field: f.name })))
-    }
-    let items = b.Params()
-    for index in 0i64..items.len() {
-        let p = items.at(index)
-        if p.Arity() >= 0 {
-            b.findAliases()
-            break
-        }
-    }
-    for index in 0i64..insns.len() {
-        let r#in = insns.at(index)
-        let targets = r#in.Targets
-        if r#in.Op == 167 || (153u8 <= r#in.Op && r#in.Op <= 166) || r#in.Op == 198 || r#in.Op == 199 || r#in.Op == 170 || r#in.Op == 171 {
-            targets = targets.push(r#in.Target)
-        }
-        for index in 0i64..targets.len() {
-            let t = targets.at(index)
-            if m.Frames().get(t).is_nil() {
-                return (inline.BodyPtr {}, inline.r#fail(rt.text("its class file has no stack map frames"), rt.Slice<rt.Iface> {}))
-            }
-        }
-    }
-    let items = m.Handlers()
-    for index in 0i64..items.len() {
-        let h = items.at(index)
-        if m.Frames().get(h.Handler).is_nil() {
-            return (inline.BodyPtr {}, inline.r#fail(rt.text("its class file has no stack map frames"), rt.Slice<rt.Iface> {}))
-        }
-    }
-    let t20_ = m.Frames()
-    let t21_ = t20_.first()
-    while t21_ >= 0 {
-        let off = t20_.key_at(t21_)
-        let f = t20_.value_at(t21_)
-        let items = f.Locals()
-        for index in 0i64..items.len() {
-            let t = items.at(index)
-            if t.Tag() == 8 || t.Tag() == 6 {
-                return (inline.BodyPtr {}, inline.r#fail(rt.text("it keeps an object under construction in a local"), rt.Slice<rt.Iface> {}))
-            }
-        }
-        let items = f.Stack()
-        for index in 0i64..items.len() {
-            let t = items.at(index)
-            if t.Tag() == 6 {
-                return (inline.BodyPtr {}, inline.r#fail(rt.text("it branches in a constructor"), rt.Slice<rt.Iface> {}))
-            }
-            if t.Tag() == 8 {
-                let t26_ = t.Off()
-                let (i, ok) = b.Index().get2(t26_)
-                if (!ok) || insns.at(i).Op != 187 {
-                    return (inline.BodyPtr {}, inline.r#fail(rt.text("a frame at %d refers to no new instruction"), rt.slice_at<rt.Iface>(frame_.at + 5, [bridge.integer(off)])))
-                }
-            }
-        }
-        t21_ = t20_.next(t21_)
-    }
-    let err = b.calls(read, depth)
-    if !err.is_nil() {
-        return (inline.BodyPtr {}, err)
-    }
-    let err = b.markers()
-    if !err.is_nil() {
-        return (inline.BodyPtr {}, err)
-    }
-    b.anonymousObjects()
-    b.nullChecks()
-    // Parameters whose values escape are found by running the analysis
-    // until no more do.
-    let escaped = rt.Map.make<i64, rt.Str>(0)
-    let items = b.Params()
-    for i in 0i64..items.len() {
-        let p = items.at(i)
-        if p.Arity() < 0 {
-        } else if b.stores(p.Slot()) {
-            escaped.set(i, rt.text("the body assigns its parameter"))
-        }
-    }
-    loop {
-        let n = escaped.len()
-        let err = b.flow(escaped)
-        if !err.is_nil() {
-            return (inline.BodyPtr {}, err)
-        }
-        if escaped.len() == n {
-            break
-        }
-    }
-    let items = b.Params()
-    for i in 0i64..items.len() {
-        let p = items.at(i)
-        if p.Arity() < 0 {
-            continue
-        }
-        let (why, ok) = escaped.get2(i)
-        if ok {
-            p.set_Why(why)
-            let t30_ = rt.Slice<i64> {}
-            let t31_ = rt.Slice<i64> {}
-            let t32_ = rt.Slice<i64> {}
-            let t33_ = rt.Slice<bool> {}
-            let t34_ = rt.Slice<inline.IntoUse> {}
-            p.set_Loads(t30_)
-            p.set_Invokes(t31_)
-            p.set_Swaps(t32_)
-            p.set_InTry(t33_)
-            p.set_into(t34_)
-            continue
-        }
-        if p.into().len() > 0 {
-            // LoadTemplates decides whether the classes are regenerated.
-            p.set_Why(rt.text("the body passes it to a class's constructor"))
-        } else {
-            p.set_Inlinable(true)
-        }
-        let items = p.Invokes()
-        for index in 0i64..items.len() {
-            let inv = items.at(index)
-            let (_, ok) = b.Finallies(insns.at(inv).Off)
-            p.set_InTry(p.InTry().push(!ok))
-        }
-    }
-    let monitors = b.monitors()
-    if !monitors.is_nil() {
-        let items = b.Params()
-        for index in 0i64..items.len() {
-            let p = items.at(index)
-            let items = p.Invokes()
-            for index in 0i64..items.len() {
-                let inv = items.at(index)
-                p.set_InMonitor(p.InMonitor() || monitors.at(inv) > 0)
-            }
-        }
-    }
-    return (b, rt.Iface {})
-}
-
-@overflow(wrap)
-pub fn analyzeWith_f1(c: classfile.Const) -> bool needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    return c.Kind == classfile.ConstOther
-}
-
-// fieldParam returns the field parameter that instruction i, a getfield,
-// loads, or -1: a getfield of a template's field that a Param stands
-// for, of this, right after the aload_0, which no jump targets.
-@overflow(wrap)
-pub fn BodyPtr.fieldParam(b: inline.BodyPtr, i: i64) -> i64 needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let r#in = classfile.InsnPtr { h: rt.handle(b.Insns().addr(i)) }
-    if r#in.Op() != 180 || !rt.Str.eq(r#in.Owner(), b.Method().Class()) || (!b.This()) || i == 0 {
-        return -1i64
-    }
-    let prev = classfile.InsnPtr { h: rt.handle(b.Insns().addr(i - 1)) }
-    if prev.Op() != 25 || prev.Local() != 0 || !b.Method().Frames().get(r#in.Off()).is_nil() || b.stores(0) {
-        return -1i64
-    }
-    let items = b.Params()
-    for k in 0i64..items.len() {
-        let p = items.at(k)
-        if rt.Str.eq(p.Field(), r#in.Name()) && rt.Str.eq(p.Desc(), r#in.Desc()) {
-            return k
-        }
-    }
-    return -1i64
-}
-
-// validMethodName reports whether name is a valid name of a method in
-// a class file (JVMS 4.2.2): not empty, without . ; [ /, and without < >
-// but in <init> and <clinit>. A class file on the class path need not
-// keep to it.
-@overflow(wrap)
-pub fn validMethodName(name: rt.Str) -> bool needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    if name.is("<init>") || name.is("<clinit>") {
-        return true
-    }
-    return !rt.Str.eq(name, rt.Str { v: 0 }) && (!characters.contains_any(name, rt.text(".;[/<>")))
-}
-
-@overflow(wrap)
-pub fn r#fail(format: rt.Str, args: rt.Slice<rt.Iface>) -> rt.Iface needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    return rt.Iface { t: typeid.T_inline_ErrorPtr, d: inline.ErrorPtr.new_(inline.Error { Why: display.format(format, args) }).h.to_u64() }
-}
-
-// functionArity returns N for the descriptor of kotlin.jvm.functions.FunctionN.
-@overflow(wrap)
-pub fn functionArity(d: rt.Str) -> (i64, bool) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let (s, ok) = rt.Str.cut_prefix(d, rt.text("Lkotlin/jvm/functions/Function"))
-    if (!ok) || (!rt.Str.has_suffix(s, rt.text(";"))) {
-        return (0i64, false)
-    }
-    let (n, err) = numeric.decimal(s.sub(0, s.len() - 1))
-    return (n, err.is_nil() && n >= 0 && n <= 22)
-}
-
-// findAliases recognizes local slots whose every store copies the same
-// function parameter or captured field. A jump into the store could
-// substitute a different value, so require a straight-line copy.
-@overflow(wrap)
-pub fn BodyPtr.findAliases(b: inline.BodyPtr) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let params = 0i64
-    let items = b.Params()
-    for index in 0i64..items.len() {
-        let p = items.at(index)
-        if rt.Str.eq(p.Field(), rt.Str { v: 0 }) {
-            let t3_ = classfile.KindOf(p.Desc())
-            params = rt.max_i64(params, p.Slot() + t3_.Size())
-        }
-    }
-    let bySlot = rt.Map.make<i64, i64>(0)
-    let items = b.Params()
-    for i in 0i64..items.len() {
-        let p = items.at(i)
-        if rt.Str.eq(p.Field(), rt.Str { v: 0 }) && p.Arity() >= 0 {
-            bySlot.set(p.Slot(), i)
-        }
-    }
-    let alias = rt.Map.make<i64, i64>(0)
-    let bad = rt.Map.make<i64, bool>(0)
-    let items = b.Insns()
-    for i in 0i64..items.len() {
-        let r#in = items.at(i)
-        if (!inline.isStore(r#in.Op)) && r#in.Op != 132 {
-            continue
-        }
-        let pi = -1i64
-        if r#in.Op == 58 && i > 0 && b.Method().Frames().get(r#in.Off).is_nil() {
-            let prev = b.Insns().at(i - 1)
-            if prev.Op == 25 {
-                let (j, ok) = bySlot.get2(prev.Local)
-                if ok {
-                    pi = j
-                }
-            } else {
-                pi = b.fieldParam(i - 1)
-            }
-        }
-        if r#in.Op == 55 || r#in.Op == 57 {
-            bad.set(r#in.Local + 1, true)
-        }
-        let (prev, ok) = alias.get2(r#in.Local)
-        if pi < 0 || r#in.Local < params || (ok && prev != pi) {
-            bad.set(r#in.Local, true)
-            continue
-        }
-        alias.set(r#in.Local, pi)
-    }
-    let t9_ = alias
-    let t10_ = t9_.first()
-    while t10_ >= 0 {
-        let slot = t9_.key_at(t10_)
-        let pi = t9_.value_at(t10_)
-        if !bad.get(slot) {
-            if b.Aliases().is_nil() {
-                b.set_Aliases(rt.Map.make<i64, i64>(0))
-            }
-            b.Aliases().set(slot, pi)
-        }
-        t10_ = t9_.next(t10_)
+priv fn Escape.text(e: Escape) -> rt.Str needs { rt.Go } {
+    match e {
+        .Assigned => rt.text("the body assigns its parameter")
+        .Used => rt.text("the body passes it on or stores it")
+        .Passed => rt.text("the body passes it to another function")
+        .PathsMeet => rt.text("it is used where two paths meet")
     }
 }
 
-// calls finds the calls of the class's own methods: a private or
-// package-private one is inlined, and a public one is called through the
-// facade.
-@overflow(wrap)
-pub fn BodyPtr.calls(b: inline.BodyPtr, read: rt.Func, depth: i64) -> rt.Iface needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let frame_ = rt.frame(8)
-    defer { rt.unframe(frame_) }
-    let items = b.Insns()
-    for i in 0i64..items.len() {
-        let r#in = items.at(i)
-        if !rt.Str.eq(r#in.Owner, b.Method().Class()) || r#in.Op < 182 || r#in.Op > 185 {
-            continue
-        }
-        let (m, err) = gen.call_Str_Str__MethodPtr_error(read, r#in.Name, r#in.Desc)
-        if failures.matches(err, classfile.ErrNotFound.get()) && (r#in.Op == 182 || r#in.Op == 185) {
-            continue
-            // an abstract or inherited method, called as it is
-        }
-        if !err.is_nil() {
-            return inline.r#fail(rt.text("it calls %s%s, which can't be read: %v"), rt.slice_at<rt.Iface>(frame_.at, [bridge.text(r#in.Name), bridge.text(r#in.Desc), err]))
-        }
-        if (m.Access() & 1) != 0 {
-            continue
-        }
-        if r#in.Op == 185 || depth >= 8 {
-            return inline.r#fail(rt.text("it calls the private method %s"), rt.slice_at<rt.Iface>(frame_.at + 6, [bridge.text(r#in.Name)]))
-        }
-        let (t2_, t3_) = inline.analyze(m, read, depth + 1)
-        let c = t2_
-        err = t3_
-        if !err.is_nil() {
-            return err
-        }
-        b.Calls().set(i, c)
-    }
-    return rt.Iface {}
-}
+/// The error for a body that can't be copied.
+fn refuse(format: str, values: [rt.Iface]) -> rt.Iface needs { rt.Go } { r#fail(rt.Str.of(format), rt.slice_of<rt.Iface>(values)) }
 
-// markers marks the calls of kotlin.jvm.internal.InlineMarker and the
-// reified operation markers of Intrinsics, which kotlinc's inliner reads
-// and removes, and the constants they take. A reified operation marker's
-// instruction is recorded in Reified.
-@overflow(wrap)
-pub fn BodyPtr.markers(b: inline.BodyPtr) -> rt.Iface needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let frame_ = rt.frame(10)
-    defer { rt.unframe(frame_) }
-    let items = b.Insns()
-    for i in 0i64..items.len() {
-        let r#in = items.at(i)
-        if r#in.Op != 184 {
-            continue
-        }
-        if r#in.Owner.is("kotlin/jvm/internal/InlineMarker") {
-        } else if r#in.Owner.is("kotlin/jvm/internal/Intrinsics") && (r#in.Name.is("reifiedOperationMarker") || r#in.Name.is("needClassReification")) {
-        } else {
-            // Markers of reified operations, which kotlinc's inliner reads
-            // and removes too.
-            continue
-        }
-        b.Drop().set(i, true)
-        let t2_ = r#in.Desc
-        loop {
-            if t2_.is("()V") {
-                if !r#in.Name.is("needClassReification") {
-                    break
-                }
-                // The class that the next instruction creates operates on a
-                // reified type parameter: copies of it are created.
-                let next = classfile.InsnPtr { h: rt.handle(b.Insns().addr(rt.min_i64(i + 1, b.Insns().len() - 1))) }
-                if (i + 1) < b.Insns().len() && next.Op() == 187 {
-                    b.reify().set(i + 1, next.Class())
-                } else if (i + 1) < b.Insns().len() && next.Op() == 178 && next.Name().is("INSTANCE") && rt.Str.eq(next.Desc(), rt.text("L").concat(next.Owner()).concat(rt.text(";"))) {
-                    b.reify().set(i + 1, next.Owner())
-                } else {
-                    return inline.r#fail(rt.text("its needClassReification call doesn't precede an object's creation"), rt.Slice<rt.Iface> {})
-                }
-            } else if t2_.is("(I)V") || t2_.is("(Ljava/lang/String;)V") {
-                if i == 0 || (!inline.isConst(classfile.InsnPtr { h: rt.handle(b.Insns().addr(i - 1)) })) || !b.Method().Frames().get(b.Insns().at(i).Off).is_nil() {
-                    return inline.r#fail(rt.text("its InlineMarker.%s call doesn't follow a constant"), rt.slice_at<rt.Iface>(frame_.at, [bridge.text(r#in.Name)]))
-                }
-                b.Drop().set(i - 1, true)
-                let start = r#in.Name.is("finallyStart")
-                if (start || r#in.Name.is("finallyEnd")) && r#in.Desc.is("(I)V") {
-                    if b.Finals().is_nil() {
-                        b.set_Finals(rt.Map.make<i64, inline.FinallyMark>(0))
-                    }
-                    let t4_ = inline.constInt(classfile.InsnPtr { h: rt.handle(b.Insns().addr(i - 1)) })
-                    b.Finals().set(i, inline.FinallyMark { Start: start, Depth: t4_ })
-                }
-                let k = inline.constInt(classfile.InsnPtr { h: rt.handle(b.Insns().addr(i - 1)) })
-                if r#in.Name.is("mark") && r#in.Desc.is("(I)V") && (k == 0 || k == 1) {
-                    if b.Suspends().is_nil() {
-                        b.set_Suspends(rt.Map.make<i64, i64>(0))
-                    }
-                    b.Suspends().set(i, k)
-                }
-                let k = inline.constInt(classfile.InsnPtr { h: rt.handle(b.Insns().addr(i - 1)) })
-                if r#in.Name.is("mark") && r#in.Desc.is("(I)V") && k == 3 && (i + 1) < b.Insns().len() && b.Insns().at(i + 1).Op == 1 {
-                    if b.Fakes().is_nil() {
-                        b.set_Fakes(rt.Map.make<i64, bool>(0))
-                    }
-                    b.Fakes().set(i + 1, true)
-                }
-            } else if t2_.is("(ILjava/lang/String;)V") {
-                // reifiedOperationMarker(kind, "T"), before the operation.
-                let kind = classfile.InsnPtr { h: rt.handle(b.Insns().addr(rt.max_i64(i - 2, 0i64))) }
-                let name = classfile.InsnPtr { h: rt.handle(b.Insns().addr(rt.max_i64(i - 1, 0i64))) }
-                if i < 2 || (!inline.isConst(kind)) || name.Op() != 18 || name.Const() != classfile.ConstString || (i + 1) >= b.Insns().len() {
-                    return inline.r#fail(rt.text("its InlineMarker.%s call doesn't follow constants"), rt.slice_at<rt.Iface>(frame_.at + 2, [bridge.text(r#in.Name)]))
-                }
-                let k = inline.constInt(kind)
-                let next = b.Insns().at(i + 1).Op
-                let (op, ok) = inline.reifiedOps.get().get2(k)
-                if k == 6 && next == 1 {
-                } else if k == 5 && next == 1 {
-                    // valueOf's null, or enumEntries', whose cast stays
-                } else if k == 7 && next == 58 {
-                } else if k == 5 && next == 3 {
-                    if (i + 2) >= b.Insns().len() || b.Insns().at(i + 2).Op != 189 {
-                        return inline.r#fail(rt.text("its enumValues placeholder isn't an empty array"), rt.Slice<rt.Iface> {})
-                    }
-                    b.Drop().set(i + 2, true)
-                } else if (!ok) || next != op {
-                    return inline.r#fail(rt.text("it has a reified operation kc doesn't support (%d)"), rt.slice_at<rt.Iface>(frame_.at + 4, [bridge.integer(k)]))
-                }
-                let t7_ = b.Drop()
-                let t8_ = i - 1
-                let t9_ = b.Drop()
-                let t10_ = i - 2
-                let t11_ = true
-                let t12_ = true
-                t7_.set(t8_, t11_)
-                t9_.set(t10_, t12_)
-                if b.Reified().is_nil() {
-                    b.set_Reified(rt.Map.make<i64, inline.Reified>(0))
-                }
-                let t14_ = rt.Str.trim_suffix(name.Str(), rt.text("?"))
-                let t15_ = rt.Str.has_suffix(name.Str(), rt.text("?"))
-                b.Reified().set(i + 1, inline.Reified { Kind: k, Param: t14_, Nullable: t15_ })
-            } else {
-                return inline.r#fail(rt.text("it calls InlineMarker.%s%s"), rt.slice_at<rt.Iface>(frame_.at + 6, [bridge.text(r#in.Name), bridge.text(r#in.Desc)]))
-            }
-            break
-        }
-    }
-    return rt.Iface {}
-}
+priv fn text_of(m: classfile.MethodPtr, text: jvm.Text) -> rt.Iface needs { rt.Go } { bridge.text(rt.Str.of(m.pool().decoded(text))) }
 
-// anonymousObjects records the lambdas and objects of the body's class
-// that its instructions create without a needClassReification call: a
-// new, or the getstatic of an object's INSTANCE, of a class named as
-// kotlinc names them, Class$f$1.
-@overflow(wrap)
-pub fn BodyPtr.anonymousObjects(b: inline.BodyPtr) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let items = b.Insns()
-    for i in 0i64..items.len() {
-        let r#in = items.at(i)
-        let name = rt.Str { v: 0 }
-        if r#in.Op == 187 {
-            name = r#in.Class
-        } else if r#in.Op == 178 && r#in.Name.is("INSTANCE") && rt.Str.eq(r#in.Desc, rt.text("L").concat(r#in.Owner).concat(rt.text(";"))) {
-            name = r#in.Owner
-        } else {
-            continue
-        }
-        let (_, ok) = b.reify().get2(i)
-        if ok {
-            continue
-        }
-        if inline.anonymousOf(b.Method().Class(), name) {
-            b.copy_().set(i, name)
-        } else if inline.anonymousName(name) {
-            if b.anon().is_nil() {
-                b.set_anon(rt.Map.make<i64, rt.Str>(0))
-            }
-            b.anon().set(i, name)
-        }
+priv fn refusal(m: classfile.MethodPtr, e: Refusal) -> rt.Iface needs { rt.Go } {
+    match e {
+        .Dynamic => refuse("its body uses invokedynamic", [])
+        .NoFrames => refuse("its class file has no stack map frames", [])
+        .NothingCreated => refuse("its needClassReification call doesn't precede an object's creation", [])
+        .NoConstant(name) => refuse("its InlineMarker.%s call doesn't follow a constant", [text_of(m, name)])
+        .NoConstants(name) => refuse("its InlineMarker.%s call doesn't follow constants", [text_of(m, name)])
+        .EnumValues => refuse("its enumValues placeholder isn't an empty array", [])
+        .Operation(kind) => refuse("it has a reified operation kc doesn't support (%d)", [bridge.integer(kind)])
+        .Marker(marker) => refuse("it calls InlineMarker.%s%s", [text_of(m, marker.name), text_of(m, marker.descriptor)])
     }
 }
 
-// nullChecks marks the null checks of parameters, which kotlinc's inliner
-// leaves out too: the arguments come from Kotlin code, which is checked.
-// A check is a load of the parameter, a string constant (its name) and a
-// call of Intrinsics.checkNotNullParameter.
-@overflow(wrap)
-pub fn BodyPtr.nullChecks(b: inline.BodyPtr) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let params = rt.Map.make<i64, bool>(0)
-    let items = b.Params()
-    for index in 0i64..items.len() {
-        let p = items.at(index)
-        if p.Desc().at(0) == 76 || p.Desc().at(0) == 91 {
-            let t4_ = b.stores(p.Slot())
-            params.set(p.Slot(), !t4_)
-        }
-    }
-    let i = 2i64
-    while i < b.Insns().len() {
-        let r#in = classfile.InsnPtr { h: rt.handle(b.Insns().addr(i)) }
-        let name = classfile.InsnPtr { h: rt.handle(b.Insns().addr(i - 1)) }
-        let load = classfile.InsnPtr { h: rt.handle(b.Insns().addr(i - 2)) }
-        if r#in.Op() == 184 && r#in.Owner().is("kotlin/jvm/internal/Intrinsics") && r#in.Name().is("checkNotNullParameter") && name.Op() == 18 && name.Const() == classfile.ConstString && load.Op() == 25 && params.get(load.Local()) && b.Method().Frames().get(name.Off()).is_nil() && b.Method().Frames().get(r#in.Off()).is_nil() {
-            let t5_ = b.Drop()
-            let t6_ = b.Drop()
-            let t7_ = i - 1
-            let t8_ = b.Drop()
-            let t9_ = i - 2
-            let t10_ = true
-            let t11_ = true
-            let t12_ = true
-            t5_.set(i, t10_)
-            t6_.set(t7_, t11_)
-            t8_.set(t9_, t12_)
-        }
-        i += 1
+/// The error for a body that can't be read: a refusal if a copy could never have it.
+priv fn unread(wrong: rt.Iface) -> rt.Iface needs { rt.Go } {
+    let (unsupported, found) = failures.unsupported_class(wrong)
+    if found { refuse("%s", [bridge.text(unsupported.Error())]) } else { wrong }
+}
+
+priv fn failure(format: str, values: [i64]) -> rt.Iface needs { rt.Go } {
+    display.failure(rt.Str.of(format), rt.slice_of<rt.Iface>([bridge.integer(n) for n in values]))
+}
+
+priv fn fault(e: Fault) -> rt.Iface needs { rt.Go } {
+    match e {
+        .Underflow(at) => failure("stack underflow at %d", [at.to_i64()])
+        .Sizes(at) => failure("inconsistent stack at %d", [at.to_i64()])
+        .Depths(at) => failure("inconsistent stack depth at %d", [at.to_i64()])
+        .NoInstruction(at) => failure("branch to %d, which is not an instruction", [at])
+        .NoEnd => failure("code falls off the end", [])
+        .Frame { at, frame, code } => failure("the frame at %d has %d stack values, the code %d", [at.to_i64(), frame.to_i64(), code.to_i64()])
     }
 }
 
-// flow runs the analysis: it follows the control flow from the start
-// and from each handler, with the operand stack of each instruction. A
-// function-typed parameter that is used other than by a null check or an
-// invoke is added to escaped, with the reason.
-@overflow(wrap)
-pub fn BodyPtr.flow(b: inline.BodyPtr, escaped: rt.Map<i64, rt.Str>) -> rt.Iface needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let frame_ = rt.frame(28)
-    defer { rt.unframe(frame_) }
-    let items = b.Params()
-    for index in 0i64..items.len() {
-        let p = items.at(index)
-        let t3_ = rt.Slice<i64> {}
-        let t4_ = rt.Slice<i64> {}
-        let t5_ = rt.Slice<i64> {}
-        let t6_ = rt.Slice<inline.IntoUse> {}
-        p.set_Loads(t3_)
-        p.set_Invokes(t4_)
-        p.set_Swaps(t5_)
-        p.set_into(t6_)
-    }
-    let bySlot = rt.Map.make<i64, i64>(0)
-    let items = b.Params()
-    for i in 0i64..items.len() {
-        let p = items.at(i)
-        if p.Arity() >= 0 {
-            let (_, ok) = escaped.get2(i)
-            if !ok {
-                bySlot.set(p.Slot(), i)
-            }
-        }
-    }
-    let escape = rt.Func.of(1, escaped.h)
-    let states = rt.Map.make<i64, rt.Slice<inline.Val>>(0)
-    // by offset: the stack where it is reached
-    let work = rt.Ptr.at<rt.Slice<i64>>(frame_.at, rt.Slice<i64> {})
-    let err = inline.BodyPtr_flow_reach(b, states, work, escape, 0, rt.Slice<inline.Val> {})
-    if !err.is_nil() {
-        return err
-    }
-    while work.get().len() > 0 {
-        let i = work.get().at(work.get().len() - 1)
-        work.set(work.get().sub(0, work.get().len() - 1))
-        let r#in = classfile.InsnPtr { h: rt.handle(b.Insns().addr(i)) }
-        let st = rt.Ptr.at<rt.Slice<inline.Val>>(frame_.at + 5, (rt.Slice<inline.Val> {}).push_all(states.get(r#in.Off())))
-        let items = b.Method().Handlers()
-        for index in 0i64..items.len() {
-            let h = items.at(index)
-            if h.Start <= r#in.Off() && r#in.Off() < h.End {
-                let err = inline.BodyPtr_flow_reach(b, states, work, escape, h.Handler, rt.slice_of<inline.Val>([inline.Val { size: 1, param: -1, newAt: 0 }]))
-                if !err.is_nil() {
-                    return err
-                }
-            }
-        }
-        let pop = rt.Func.of(1, rt.Ptr.at<(rt.Ptr<rt.Slice<inline.Val>>, classfile.InsnPtr, rt.Func)>(frame_.at + 7, (st, r#in, escape)).h)
-        let top = rt.Func.of(1, rt.Ptr.at<(rt.Ptr<rt.Slice<inline.Val>>, classfile.InsnPtr)>(frame_.at + 9, (st, r#in)).h)
-        let next = true
-        let targets: rt.Slice<i64> = rt.Slice<i64> {}
-        let op = r#in.Op()
-        loop {
-            if b.Drop().at(i) {
-                // A marker's call or constant, or enumValues' placeholder
-                // anewarray, which takes the length and leaves the array.
-                let (pops, pushes) = r#in.Effect()
-                let err = gen.call_int__error(pop, pops)
-                if !err.is_nil() {
-                    return err
-                }
-                if pushes > 0 {
-                    st.set(st.get().push(inline.Val { size: pushes.to_i8(), param: -1, newAt: 0 }))
-                }
-            } else if op == 25 {
-                let v = inline.Val { size: 1, param: -1, newAt: 0 }
-                let (pi, ok) = bySlot.get2(r#in.Local())
-                if ok {
-                    v.param = pi.to_i8()
-                    let t13_ = b.Params().at(pi).Loads().push(i)
-                    b.Params().at(pi).set_Loads(t13_)
-                } else {
-                    let (pi, ok) = b.Aliases().get2(r#in.Local())
-                    if ok {
-                        let (_, esc) = escaped.get2(pi)
-                        if !esc {
-                            v.param = pi.to_i8()
-                            let t14_ = b.Params().at(pi).Loads().push(i)
-                            b.Params().at(pi).set_Loads(t14_)
-                        }
-                    }
-                }
-                st.set(st.get().push(v))
-            } else if op == 58 && b.aliasStore(i, st.get()) {
-                // A parameter's local copy (see Aliases).
-                let pi = st.get().at(st.get().len() - 1).param.to_i64()
-                let t15_ = b.Params().at(pi).Loads().push(i)
-                b.Params().at(pi).set_Loads(t15_)
-                st.set(st.get().sub(0, st.get().len() - 1))
-            } else if op == 180 && b.fieldParam(i) >= 0 {
-                let pi = b.fieldParam(i)
-                if st.get().len() == 0 {
-                    return display.failure(rt.text("stack underflow at %d"), rt.slice_at<rt.Iface>(frame_.at + 10, [bridge.integer(r#in.Off())]))
-                }
-                st.set(st.get().sub(0, st.get().len() - 1))
-                // this, of the aload_0 before
-                let v = inline.Val { size: 1, param: -1, newAt: 0 }
-                let (_, esc) = escaped.get2(pi)
-                if !esc {
-                    v.param = pi.to_i8()
-                    let t16_ = b.Params().at(pi).Loads().push2(i - 1, i)
-                    b.Params().at(pi).set_Loads(t16_)
-                }
-                st.set(st.get().push(v))
-            } else if op == 183 && r#in.Name().is("<init>") && b.copiesClass(r#in.Owner()) {
-                // The constructor of a lambda or object of the function's
-                // class, which a function-typed parameter may be passed to
-                // (see Regen).
-                let ds = classfile.DescParams(r#in.Desc())
-                {
-                    let k = ds.len() - 1
-                    while k >= 0 {
-                        if st.get().len() == 0 {
-                            return display.failure(rt.text("stack underflow at %d"), rt.slice_at<rt.Iface>(frame_.at + 12, [bridge.integer(r#in.Off())]))
-                        }
-                        let v = st.get().at(st.get().len() - 1)
-                        st.set(st.get().sub(0, st.get().len() - 1))
-                        if v.size != classfile.KindOf(ds.at(k)).Size().to_i8() {
-                            return display.failure(rt.text("inconsistent stack at %d"), rt.slice_at<rt.Iface>(frame_.at + 14, [bridge.integer(r#in.Off())]))
-                        }
-                        if v.param < 0 || b.Params().at(v.param.to_i64()).Arity() < 0 || !rt.Str.eq(b.Params().at(v.param.to_i64()).Field(), rt.Str { v: 0 }) {
-                            gen.call_Val_Str(escape, v, rt.text("the body passes it on or stores it"))
-                            k -= 1
-                            continue
-                        }
-                        let p = b.Params().at(v.param.to_i64())
-                        p.set_into(p.into().push(inline.IntoUse { arg: k, init: i, new: -1 }))
-                        k -= 1
-                    }
-                }
-                if st.get().len() == 0 {
-                    return display.failure(rt.text("stack underflow at %d"), rt.slice_at<rt.Iface>(frame_.at + 16, [bridge.integer(r#in.Off())]))
-                }
-                let recv = st.get().at(st.get().len() - 1)
-                st.set(st.get().sub(0, st.get().len() - 1))
-                let items = b.Params()
-                for index in 0i64..items.len() {
-                    let p = items.at(index)
-                    let items = p.into()
-                    for k in 0i64..items.len() {
-                        let u = inline.IntoUsePtr { h: rt.handle(p.into().addr(k)) }
-                        if u.init() == i && inline.IntoUsePtr.new(u) < 0 {
-                            u.set_new(recv.newAt.to_i64() - 1)
-                        }
-                    }
-                }
-            } else if op == 185 {
-                let (n, ok) = inline.isInvoke(r#in)
-                if ok {
-                    let (recv, err) = gen.call_int__Val_error(top, n)
-                    if !err.is_nil() {
-                        return err
-                    }
-                    if recv.param >= 0 && b.Params().at(recv.param.to_i64()).Arity() == n {
-                        let p = b.Params().at(recv.param.to_i64())
-                        p.set_Invokes(p.Invokes().push(i))
-                        let items = st.get().from(st.get().len() - n)
-                        for index in 0i64..items.len() {
-                            let v = items.at(index)
-                            gen.call_Val_Str(escape, v, rt.text("the body passes it to another function"))
-                        }
-                        st.set(st.get().sub(0, (st.get().len() - n) - 1).push(inline.Val { size: 1, param: -1, newAt: 0 }))
-                        break
-                    }
-                }
-                let (pops, pushes) = r#in.Effect()
-                match op {
-                    89 | 90 | 91 | 92 | 93 | 94 | 95 => {
-                        let n = st.get().len()
-                        if op == 95 && n >= 2 {
-                            let items = st.get().from(n - 2)
-                            for index in 0i64..items.len() {
-                                let v = items.at(index)
-                                if v.param >= 0 {
-                                    let t24_ = b.Params().at(v.param.to_i64()).Swaps().push(i)
-                                    b.Params().at(v.param.to_i64()).set_Swaps(t24_)
-                                }
-                            }
-                        }
-                        // On a copy: states share their arrays with st.
-                        let ok: bool = false
-                        let (t25_, t26_) = classfile.Permute(op, st.get().duplicate(), { v => v.size.to_i64() })
-                        st.set(t25_)
-                        ok = t26_
-                        if !ok {
-                            return display.failure(rt.text("stack underflow at %d"), rt.slice_at<rt.Iface>(frame_.at + 18, [bridge.integer(r#in.Off())]))
-                        }
-                    }
-                    _ => {
-                        let err = gen.call_int__error(pop, pops)
-                        if !err.is_nil() {
-                            return err
-                        }
-                        if pushes > 0 {
-                            st.set(st.get().push(inline.Val { size: pushes.to_i8(), param: -1, newAt: 0 }))
-                        }
-                        if op == 187 {
-                            Val_newAt.slot(st.get(), st.get().len() - 1).set((i + 1).to_i32())
-                        }
-                    }
-                }
-                if (153u8 <= op && op <= 166) || op == 198 || op == 199 {
-                    targets = targets.push(r#in.Target())
-                } else if op == 167 {
-                    let t27_ = targets.push(r#in.Target())
-                    let t28_ = false
-                    targets = t27_
-                    next = t28_
-                } else if op == 170 || op == 171 {
-                    let t29_ = targets.push(r#in.Target()).push_all(r#in.Targets())
-                    let t30_ = false
-                    targets = t29_
-                    next = t30_
-                } else if (172u8 <= op && op <= 177) || op == 191 {
-                    next = false
-                }
-            } else {
-                let (pops, pushes) = r#in.Effect()
-                match op {
-                    89 | 90 | 91 | 92 | 93 | 94 | 95 => {
-                        let n = st.get().len()
-                        if op == 95 && n >= 2 {
-                            let items = st.get().from(n - 2)
-                            for index in 0i64..items.len() {
-                                let v = items.at(index)
-                                if v.param >= 0 {
-                                    let t33_ = b.Params().at(v.param.to_i64()).Swaps().push(i)
-                                    b.Params().at(v.param.to_i64()).set_Swaps(t33_)
-                                }
-                            }
-                        }
-                        let ok: bool = false
-                        let (t34_, t35_) = classfile.Permute(op, st.get().duplicate(), { v => v.size.to_i64() })
-                        st.set(t34_)
-                        ok = t35_
-                        if !ok {
-                            return display.failure(rt.text("stack underflow at %d"), rt.slice_at<rt.Iface>(frame_.at + 20, [bridge.integer(r#in.Off())]))
-                        }
-                    }
-                    _ => {
-                        let err = gen.call_int__error(pop, pops)
-                        if !err.is_nil() {
-                            return err
-                        }
-                        if pushes > 0 {
-                            st.set(st.get().push(inline.Val { size: pushes.to_i8(), param: -1, newAt: 0 }))
-                        }
-                        if op == 187 {
-                            Val_newAt.slot(st.get(), st.get().len() - 1).set((i + 1).to_i32())
-                        }
-                    }
-                }
-                if (153u8 <= op && op <= 166) || op == 198 || op == 199 {
-                    targets = targets.push(r#in.Target())
-                } else if op == 167 {
-                    let t36_ = targets.push(r#in.Target())
-                    let t37_ = false
-                    targets = t36_
-                    next = t37_
-                } else if op == 170 || op == 171 {
-                    let t38_ = targets.push(r#in.Target()).push_all(r#in.Targets())
-                    let t39_ = false
-                    targets = t38_
-                    next = t39_
-                } else if (172u8 <= op && op <= 177) || op == 191 {
-                    next = false
-                }
-            }
-            break
-        }
-        for index in 0i64..targets.len() {
-            let t = targets.at(index)
-            let err = inline.BodyPtr_flow_reach(b, states, work, escape, t, st.get())
-            if !err.is_nil() {
-                return err
-            }
-        }
-        if next {
-            if (i + 1) >= b.Insns().len() {
-                return display.failure(rt.text("code falls off the end"), rt.Slice<rt.Iface> {})
-            }
-            let err = inline.BodyPtr_flow_reach(b, states, work, escape, b.Insns().at(i + 1).Off, st.get())
-            if !err.is_nil() {
-                return err
-            }
-        }
-    }
-    let t42_ = b.Method().Frames()
-    let t43_ = t42_.first()
-    while t43_ >= 0 {
-        let off = t42_.key_at(t43_)
-        let f = t42_.value_at(t43_)
-        let (st, ok) = states.get2(off)
-        let ps = { let t44_ = f.Stack().len(); rt.Slice.make<i64>(t44_, t44_) }
-        let items = ps
-        for k in 0i64..items.len() {
-            ps.set(k, -1)
-            if ok && k < st.len() {
-                ps.set(k, st.at(k).param.to_i64())
-            }
-        }
-        if ok && st.len() != f.Stack().len() {
-            return display.failure(rt.text("the frame at %d has %d stack values, the code %d"), rt.slice_at<rt.Iface>(frame_.at + 22, [bridge.integer(off), bridge.integer(f.Stack().len()), bridge.integer(st.len())]))
-        }
-        b.FrameParams().set(off, ps)
-        t43_ = t42_.next(t43_)
-    }
-    return rt.Iface {}
-}
+/// A number, or -1 for none.
+priv fn number_or_none(n: Option<u64>) -> i64 { if n is .Some(known) { known.to_i64() } else { -1 } }
 
-@overflow(wrap)
-pub fn BodyPtr_flow_f1(env: u32, v: inline.Val, why: rt.Str) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let escaped = rt.Map<i64, rt.Str> { h: env }
-    if v.param >= 0 {
-        let (_, ok) = escaped.get2(v.param.to_i64())
-        if !ok {
-            escaped.set(v.param.to_i64(), why)
-        }
-    }
-}
+priv fn numbers(list: [u64]) -> rt.Slice<i64> needs { rt.Go } { listed<i64>([n.to_i64() for n in list]) }
 
-@overflow(wrap)
-pub fn BodyPtr_flow_reach(b: inline.BodyPtr, states: rt.Map<i64, rt.Slice<inline.Val>>, work: rt.Ptr<rt.Slice<i64>>, escape: rt.Func, off: i64, st: rt.Slice<inline.Val>) -> rt.Iface needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let frame_ = rt.frame(6)
-    defer { rt.unframe(frame_) }
-    let (i, ok) = b.Index().get2(off)
-    if !ok {
-        return display.failure(rt.text("branch to %d, which is not an instruction"), rt.slice_at<rt.Iface>(frame_.at, [bridge.integer(off)]))
-    }
-    let (prev, seen) = states.get2(off)
-    if !seen {
-        states.set(off, st)
-        work.set(work.get().push(i))
-        return rt.Iface {}
-    }
-    if prev.len() != st.len() {
-        return display.failure(rt.text("inconsistent stack depth at %d"), rt.slice_at<rt.Iface>(frame_.at + 2, [bridge.integer(off)]))
-    }
-    let items = st
-    for k in 0i64..items.len() {
-        if prev.at(k).size != st.at(k).size {
-            return display.failure(rt.text("inconsistent stack at %d"), rt.slice_at<rt.Iface>(frame_.at + 4, [bridge.integer(off)]))
-        }
-        if prev.at(k).param != st.at(k).param {
-            gen.call_Val_Str(escape, prev.at(k), rt.text("it is used where two paths meet"))
-            gen.call_Val_Str(escape, st.at(k), rt.text("it is used where two paths meet"))
-        }
-    }
-    return rt.Iface {}
-}
+/// A slice, nil for no elements.
+priv fn listed<T: std.Copy>(values: [T]) -> rt.Slice<T> needs { rt.Go } { if values.is_empty() { rt.Slice<T> {} } else { rt.slice_of<T>(values) } }
 
-@overflow(wrap)
-pub fn BodyPtr_flow_f3(env: u32, slots: i64) -> rt.Iface needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let frame_ = rt.frame(4)
-    defer { rt.unframe(frame_) }
-    let (st, r#in, escape) = (rt.Ptr<(rt.Ptr<rt.Slice<inline.Val>>, classfile.InsnPtr, rt.Func)> { h: env }).get()
-    let slots = slots
-    while slots > 0 {
-        if st.get().len() == 0 {
-            return display.failure(rt.text("stack underflow at %d"), rt.slice_at<rt.Iface>(frame_.at, [bridge.integer(r#in.Off())]))
-        }
-        let v = st.get().at(st.get().len() - 1)
-        st.set(st.get().sub(0, st.get().len() - 1))
-        gen.call_Val_Str(escape, v, rt.text("the body passes it on or stores it"))
-        slots -= v.size.to_i64()
-    }
-    if slots < 0 {
-        return display.failure(rt.text("inconsistent stack at %d"), rt.slice_at<rt.Iface>(frame_.at + 2, [bridge.integer(r#in.Off())]))
-    }
-    return rt.Iface {}
-}
-
-@overflow(wrap)
-pub fn BodyPtr_flow_f4(env: u32, k: i64) -> (inline.Val, rt.Iface) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let frame_ = rt.frame(2)
-    defer { rt.unframe(frame_) }
-    let (st, r#in) = (rt.Ptr<(rt.Ptr<rt.Slice<inline.Val>>, classfile.InsnPtr)> { h: env }).get()
-    if k >= st.get().len() {
-        return (inline.Val {}, display.failure(rt.text("stack underflow at %d"), rt.slice_at<rt.Iface>(frame_.at, [bridge.integer(r#in.Off())])))
-    }
-    return (st.get().at((st.get().len() - 1) - k), rt.Iface {})
-}
-
-// monitors returns, by instruction index, the number of monitors the
-// body holds where each instruction starts: the monitorenters on the way
-// to it less the monitorexits, the most of any way. It returns nil if
-// the body has no monitorenter.
-@overflow(wrap)
-pub fn BodyPtr.monitors(b: inline.BodyPtr) -> rt.Slice<i64> needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let frame_ = rt.frame(8)
-    defer { rt.unframe(frame_) }
-    if !b.Insns().any_match({ item => inline.BodyPtr_monitors_f1(item) }) {
-        return rt.Slice<i64> {}
-    }
-    let depth = { let t1_ = b.Insns().len(); rt.Slice.make<i64>(t1_, t1_) }
-    let seen = { let t2_ = b.Insns().len(); rt.Slice.make<bool>(t2_, t2_) }
-    let work = rt.Ptr.at<rt.Slice<i64>>(frame_.at, rt.Slice<i64> {})
-    inline.BodyPtr_monitors_reach(b, seen, depth, work, 0, 0)
-    while work.get().len() > 0 {
-        let i = work.get().at(work.get().len() - 1)
-        work.set(work.get().sub(0, work.get().len() - 1))
-        let r#in = classfile.InsnPtr { h: rt.handle(b.Insns().addr(i)) }
-        let d = depth.at(i)
-        let items = b.Method().Handlers()
-        for index in 0i64..items.len() {
-            let h = items.at(index)
-            if h.Start <= r#in.Off() && r#in.Off() < h.End {
-                inline.BodyPtr_monitors_reach(b, seen, depth, work, h.Handler, d)
-            }
-        }
-        match r#in.Op() {
-            194 => {
-                d = rt.min_i64(d + 1, 8i64)
-            }
-            // bounded, for a loop that enters
-            195 => {
-                d = rt.max_i64(d - 1, 0i64)
-            }
-            _ => {}
-        }
-        let next = true
-        let op = r#in.Op()
-        if (153u8 <= op && op <= 166) || op == 198 || op == 199 {
-            inline.BodyPtr_monitors_reach(b, seen, depth, work, r#in.Target(), d)
-        } else if op == 167 {
-            inline.BodyPtr_monitors_reach(b, seen, depth, work, r#in.Target(), d)
-            next = false
-        } else if op == 170 || op == 171 {
-            inline.BodyPtr_monitors_reach(b, seen, depth, work, r#in.Target(), d)
-            let items = r#in.Targets()
-            for index in 0i64..items.len() {
-                let t = items.at(index)
-                inline.BodyPtr_monitors_reach(b, seen, depth, work, t, d)
-            }
-            next = false
-        } else if (172u8 <= op && op <= 177) || op == 191 {
-            next = false
-        }
-        if next && (i + 1) < b.Insns().len() {
-            inline.BodyPtr_monitors_reach(b, seen, depth, work, b.Insns().at(i + 1).Off, d)
-        }
-    }
-    return depth
-}
-
-@overflow(wrap)
-pub fn BodyPtr_monitors_f1(r#in: classfile.Insn) -> bool needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    return r#in.Op == 194
-}
-
-@overflow(wrap)
-pub fn BodyPtr_monitors_reach(b: inline.BodyPtr, seen: rt.Slice<bool>, depth: rt.Slice<i64>, work: rt.Ptr<rt.Slice<i64>>, off: i64, d: i64) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let (i, ok) = b.Index().get2(off)
-    if (!ok) || (seen.at(i) && depth.at(i) >= d) {
-        return
-    }
-    let t3_ = true
-    let t4_ = d
-    seen.set(i, t3_)
-    depth.set(i, t4_)
-    work.set(work.get().push(i))
-}
-
-// aliasStore reports whether instruction i stores the parameter on
-// top of stack st in the local that Aliases says holds it.
-@overflow(wrap)
-pub fn BodyPtr.aliasStore(b: inline.BodyPtr, i: i64, st: rt.Slice<inline.Val>) -> bool needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let (pi, ok) = b.Aliases().get2(b.Insns().at(i).Local)
-    return ok && st.len() > 0 && st.at(st.len() - 1).param.to_i64() == pi
-}
-
-// copiesClass reports whether class is one of the lambdas and objects
-// that the body creates (see Copies and anon).
-@overflow(wrap)
-pub fn BodyPtr.copiesClass(b: inline.BodyPtr, class: rt.Str) -> bool needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let t1_ = b.copy_()
-    let t2_ = t1_.first()
-    while t2_ >= 0 {
-        let c = t1_.value_at(t2_)
-        if rt.Str.eq(c, class) {
-            return true
-        }
-        t2_ = t1_.next(t2_)
-    }
-    let t3_ = b.anon()
-    let t4_ = t3_.first()
-    while t4_ >= 0 {
-        let c = t3_.value_at(t4_)
-        if rt.Str.eq(c, class) {
-            return true
-        }
-        t4_ = t3_.next(t4_)
-    }
-    return false
-}
-
-// isInvoke reports whether an instruction is FunctionN.invoke with its
-// erased signature, and returns N.
-@overflow(wrap)
-pub fn isInvoke(r#in: classfile.InsnPtr) -> (i64, bool) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    if r#in.Op() != 185 || !r#in.Name().is("invoke") {
-        return (0i64, false)
-    }
-    let (n, ok) = inline.functionArity(rt.text("L").concat(r#in.Owner()).concat(rt.text(";")))
-    return (n, ok && { let t1_ = characters.repeat(rt.text("Ljava/lang/Object;"), n); rt.Str.eq(r#in.Desc(), rt.text("(").concat(t1_).concat(rt.text(")Ljava/lang/Object;"))) })
-}
-
-// anonymousOf reports whether class name is a lambda or object of class
-// owner, as kotlinc names them: owner$f$1, owner$f$1$2.
-@overflow(wrap)
-pub fn anonymousOf(owner: rt.Str, name: rt.Str) -> bool needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let (rest, ok) = rt.Str.cut_prefix(name, owner.concat(rt.text("$")))
-    if !ok {
-        return false
-    }
-    let last = rest.from(rt.native.last_index_byte_str(rest, 36) + 1)
-    if rt.Str.eq(last, rt.Str { v: 0 }) || rt.Str.eq(last, rest) {
-        return false
-    }
-    let t1_ = last
-    let t2_: i64 = 0
-    while t2_ < t1_.len() {
-        let (t4_, t3_) = t1_.rune_at(t2_)
-        let r = t4_
-        if r < 48 || r > 57 {
-            return false
-        }
-        t2_ += t3_
-    }
-    return true
-}
-
-// anonymousName reports whether a class is named as kotlinc names
-// lambdas and objects: Outer$f$1.
-@overflow(wrap)
-pub fn anonymousName(name: rt.Str) -> bool needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let k = rt.native.last_index_byte_str(name, 36)
-    if k <= 0 || k == (name.len() - 1) || rt.native.last_index_byte_str(name.sub(0, k), 47) > k {
-        return false
-    }
-    let t1_ = name.from(k + 1)
-    let t2_: i64 = 0
-    while t2_ < t1_.len() {
-        let (t4_, t3_) = t1_.rune_at(t2_)
-        let r = t4_
-        if r < 48 || r > 57 {
-            return false
-        }
-        t2_ += t3_
-    }
-    return rt.Str.contains_rune(name.sub(rt.native.last_index_byte_str(name, 47) + 1, k), 36)
-}
-
-@overflow(wrap)
-pub fn isConst(r#in: classfile.InsnPtr) -> bool needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    match r#in.Op() {
-        2 | 3 | 4 | 5 | 6 | 7 | 8 | 16 | 17 => {
-            return true
-        }
-        18 => {
-            return r#in.Const() == classfile.ConstInt || r#in.Const() == classfile.ConstString
-        }
-        _ => {}
-    }
-    return false
-}
-
-// constInt returns the value of an int constant instruction.
-@overflow(wrap)
-pub fn constInt(r#in: classfile.InsnPtr) -> i64 needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    if r#in.Op() == 2 {
-        return -1i64
-    } else if 3u8 <= r#in.Op() && r#in.Op() <= 8 {
-        return (r#in.Op() - 3).to_i64()
-    }
-    return r#in.Int()
-}
-
-@overflow(wrap)
-pub fn analyze(m: classfile.MethodPtr, read: rt.Func, depth: i64) -> (inline.BodyPtr, rt.Iface) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    return inline.analyzeWith(m, read, depth, rt.Slice<inline.TemplateField> {})
-}
-
-// isStore reports whether op stores a local.
-@overflow(wrap)
-pub fn isStore(op: u8) -> bool needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    return 54u8 <= op && op <= 58
-}
-
-// Reads reports whether the body reads parameter i, other than in the
-// instructions it drops, such as null checks.
-@overflow(wrap)
-pub fn BodyPtr.Reads(b: inline.BodyPtr, i: i64) -> bool needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let slot = b.Params().at(i).Slot()
-    let items = b.Insns()
-    for j in 0i64..items.len() {
-        let r#in = items.at(j)
-        if (!b.Drop().at(j)) && ((21u8 <= r#in.Op && r#in.Op <= 25) || r#in.Op == 132) && r#in.Local == slot {
-            return true
-        }
-    }
-    return false
-}
-
-@overflow(wrap)
-pub fn ErrorPtr.Error(e: inline.ErrorPtr) -> rt.Str needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    return e.Why()
+/// A map by number, nil for no entries.
+priv fn numbered<T: std.Copy>(entries: [(u64, T)]) -> rt.Map<i64, T> needs { rt.Go } {
+    if entries.is_empty() { return rt.Map<i64, T> {} }
+    let made = rt.Map.make<i64, T>(entries.len().to_i64())
+    for i in 0..entries.len() { made.set(entries[i].0.to_i64(), entries[i].1.clone()) }
+    made
 }

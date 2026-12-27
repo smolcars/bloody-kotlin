@@ -1,0 +1,213 @@
+/// Runs programs for the tests and the conformance runner. The compiler itself never starts one.
+namespace subprocess
+
+/// Stops a program that takes too long. Only the verifier dispatches this callback.
+pub const EXPIRE: u32 = 0x7fff_fff8
+
+/// A program that was started: its process id, and what to wait for, which on Windows is a handle.
+@repr(transparent)
+@derive(Copy, Eq)
+pub struct Child { h: u32 = 0 }
+
+priv fn Child.ids(child: Child) -> [i64; 2] needs { rt.Go } { (rt.Ptr<[i64; 2]> { h: child.h }).get() }
+
+/// Starts a program. Without `env` it gets this process's environment. The caller still owns the files.
+pub fn start(program: rt.Str, args: rt.Slice<rt.Str>, env: rt.Slice<rt.Str>, files: [hostio.File; 3]) -> (Child, rt.Iface) needs { rt.Go } {
+    rt.gc_enter()
+    defer { rt.gc_leave() }
+    let (path, missing) = LookPath(program)
+    if !missing.is_nil() { return (Child {}, missing) }
+    let words = rt.slice_of<rt.Str>([program]).push_all(args)
+    if rt.paths.host().windows { words = rt.slice_of<rt.Str>([windows_line(words)]) }
+    let variables = last_values(if env.is_nil() { environment.snapshot() } else { env })
+    let numbers = rt.slice_of<i64>([files[0].Fd().to_i64(), files[1].Fd().to_i64(), files[2].Fd().to_i64()])
+    let ids = rt.Ptr.at<[i64; 2]>(rt.typed(16, "00"), [0i64, 0i64])
+    let result = rt.native.process_start(path, words, variables, rt.Str.empty(), numbers, ids)
+    if result < 0 { return (Child {}, filetree.path_error(rt.text("start"), path, hostio.status(result))) }
+    (Child { h: ids.h }, rt.Iface {})
+}
+
+/// Waits for the end, once. Anything but the exit code 0 is an error.
+pub fn Child.wait(child: Child) -> rt.Iface needs { rt.Go } {
+    rt.gc_enter()
+    defer { rt.gc_leave() }
+    let status = rt.native.process_wait(child.ids()[1])
+    if status <= 0 { return hostio.status(status) }
+    let signal = status & 127
+    if signal != 0 { return failures.message(rt.text("signal: ").concat(hostio.signal_text(signal))) }
+    failures.message(rt.text("exit status ").concat(rt.Str.from_i64(status >> 8)))
+}
+
+/// Ends the program at once. Someone still has to wait for it.
+pub fn Child.kill(child: Child) needs { rt.Go } { let _ = rt.native.process_signal(child.ids()[0], 9) }
+
+/// Runs a program to its end. Returns what it wrote to both of its outputs.
+pub fn run(program: rt.Str, args: rt.Slice<rt.Str>) -> (rt.Slice<u8>, rt.Iface) needs { rt.Go } {
+    let (text, err, _) = run_within(0, program, args, rt.Slice<rt.Str> {})
+    (text, err)
+}
+
+/// The same for at most `limit` nanoseconds, if that isn't 0, and with an environment. Also returns
+/// whether the time ran out.
+pub fn run_within(limit: i64, program: rt.Str, args: rt.Slice<rt.Str>, env: rt.Slice<rt.Str>) -> (rt.Slice<u8>, rt.Iface, bool) needs { rt.Go } {
+    rt.gc_enter()
+    defer { rt.gc_leave() }
+    let (output, err) = Output.create()
+    if !err.is_nil() { return (rt.Slice<u8> {}, err, false) }
+    let (problem, expired) = finish(limit, program, args, env, output.writer, output.writer)
+    (output.finish(), problem, expired)
+}
+
+/// Runs a program to its end and keeps its two outputs apart.
+pub fn run_apart(program: rt.Str, args: rt.Slice<rt.Str>, env: rt.Slice<rt.Str>) -> (rt.Str, rt.Str, rt.Iface) needs { rt.Go } {
+    rt.gc_enter()
+    defer { rt.gc_leave() }
+    let (output, err) = Output.create()
+    if !err.is_nil() { return (rt.Str.empty(), rt.Str.empty(), err) }
+    let (errors, issue) = Output.create()
+    if !issue.is_nil() { return (rt.Str.empty(), rt.Str.empty(), issue) }
+    let (problem, _) = finish(0, program, args, env, output.writer, errors.writer)
+    (rt.Str.from_bytes(output.finish()), rt.Str.from_bytes(errors.finish()), problem)
+}
+
+priv fn finish(limit: i64, program: rt.Str, args: rt.Slice<rt.Str>, env: rt.Slice<rt.Str>, output: hostio.File, errors: hostio.File) -> (rt.Iface, bool) needs { rt.Go } {
+    let (nothing, err) = hostio.Open(hostio.DevNull.get())
+    if !err.is_nil() { return (err, false) }
+    let (child, problem) = start(program, args, env, [nothing, output, errors])
+    let _ = nothing.Close()
+    if !problem.is_nil() { return (problem, false) }
+    let watch = rt.Ptr.new<Watch>(Watch { child })
+    let timer = if limit > 0 { schedule.after_call(limit, rt.Func.of(EXPIRE, watch.h)) } else { schedule.Timer {} }
+    let result = child.wait()
+    if !timer.is_nil() { let _ = timer.stop() }
+    (result, (rt.shared.Flag { h: watch.h + 1 }).read())
+}
+
+/// The flag has the second handle for itself.
+@repr(C)
+@derive(Copy)
+priv struct Watch { child: Child, _pad: u32 = 0, expired: u32 = 0, _end: u32 = 0 }
+
+pub fn expire(env: u32) needs { rt.Go } {
+    (rt.shared.Flag { h: env + 1 }).raise()
+    (rt.Ptr<Watch> { h: env }).get().child.kill()
+}
+
+/// A program that answers what this process sends it.
+@derive(Copy, Eq)
+pub struct Partner { h: u32 = 0 }
+
+@derive(Copy)
+priv struct Talk { child: Child, input: hostio.File, output: hostio.File, errors: Output }
+
+priv fn Partner.talk(partner: Partner) -> Talk needs { rt.Go } { (rt.Ptr<Talk> { h: partner.h }).get() }
+pub fn Partner.input(partner: Partner) -> rt.Iface needs { rt.Go } { stream(partner.talk().input) }
+pub fn Partner.output(partner: Partner) -> rt.Iface needs { rt.Go } { stream(partner.talk().output) }
+/// What it wrote to its standard error since the last call.
+pub fn Partner.errors(partner: Partner) -> rt.Slice<u8> needs { rt.Go } { partner.talk().errors.take() }
+
+pub fn Partner.start(program: rt.Str, args: rt.Slice<rt.Str>) -> (Partner, rt.Iface) needs { rt.Go } {
+    rt.gc_enter()
+    defer { rt.gc_leave() }
+    let (errors, err) = Output.create()
+    if !err.is_nil() { return (Partner {}, err) }
+    let (theirs, input, no_input) = hostio.Pipe()
+    let (output, mine, no_output) = hostio.Pipe()
+    let problem = if !no_input.is_nil() { no_input } else { no_output }
+    let child = Child {}
+    if problem.is_nil() {
+        let (started, failed) = start(program, args, rt.Slice<rt.Str> {}, [theirs, mine, errors.writer])
+        child = started
+        problem = failed
+    }
+    let _ = theirs.Close()
+    let _ = mine.Close()
+    if problem.is_nil() { return (Partner { h: rt.Ptr.new<Talk>(Talk { child, input, output, errors }).h }, problem) }
+    let _ = input.Close()
+    let _ = output.Close()
+    let _ = errors.finish()
+    (Partner {}, problem)
+}
+
+/// Ends it. Returns the rest of its standard error, and how it ended.
+pub fn Partner.stop(partner: Partner) -> (rt.Slice<u8>, rt.Iface) needs { rt.Go } {
+    rt.gc_enter()
+    defer { rt.gc_leave() }
+    let talk = partner.talk()
+    let _ = talk.input.Close()
+    talk.child.kill()
+    let err = talk.child.wait()
+    let _ = talk.output.Close()
+    (talk.errors.finish(), err)
+}
+
+/// Where a program writes: a temporary file that this process reads. Unlike a pipe it never makes the
+/// program wait, and nobody waits for another program that still has it open.
+@derive(Copy)
+priv struct Output { writer: hostio.File, reader: hostio.File }
+
+priv fn Output.create() -> (Output, rt.Iface) needs { rt.Go } {
+    let (writer, err) = hostio.CreateTemp(rt.Str.empty(), rt.text("output"))
+    if !err.is_nil() { return (Output { writer, reader: writer }, err) }
+    let (reader, problem) = hostio.Open(writer.file().name())
+    (Output { writer, reader }, problem)
+}
+
+/// What was written since the last call.
+priv fn Output.take(output: Output) -> rt.Slice<u8> needs { rt.Go } {
+    let text = byteio.Buffer.create()
+    let _ = text.ReadFrom(stream(output.reader))
+    text.Bytes()
+}
+
+priv fn Output.finish(output: Output) -> rt.Slice<u8> needs { rt.Go } {
+    let text = output.take()
+    let _ = output.writer.Close()
+    let _ = output.reader.Close()
+    let _ = hostio.Remove(output.writer.file().name())
+    text
+}
+
+priv fn stream(file: hostio.File) -> rt.Iface { rt.Iface { t: typeid.T_os_FilePtr, d: file.h.to_u64() } }
+
+/// The last value of each variable, which is how the tests change one.
+priv fn last_values(env: rt.Slice<rt.Str>) -> rt.Slice<rt.Str> needs { rt.Go } {
+    let place = rt.Map.make<rt.Str, i64>(env.len())
+    let out = rt.Slice.make<rt.Str>(0, env.len())
+    for i in 0i64..env.len() {
+        let (name, _, _) = env.at(i).cut(rt.text("="))
+        // Windows has names that start with "=".
+        if name.len() == 0 { out = out.push(env.at(i)); continue }
+        let (at, known) = place.get2(name)
+        if known { out.set(at, env.at(i)); continue }
+        place.set(name, out.len())
+        out = out.push(env.at(i))
+    }
+    out
+}
+
+/// Windows reads one command line. Backslashes before a literal quote
+/// or the closing delimiter have to double so the parser keeps them.
+pub fn windows_line(args: rt.Slice<rt.Str>) -> rt.Str needs { rt.Go } {
+    let line = rt.Slice<u8> {}
+    for i in 0i64..args.len() {
+        if i > 0 { line = line.push(32) }
+        let word = args.at(i)
+        let quote = word.len() == 0 || rt.native.index_byte_str(word, 32) >= 0 || rt.native.index_byte_str(word, 9) >= 0
+        if quote { line = line.push(34) }
+        let slashes = 0i64
+        for j in 0i64..word.len() {
+            let c = word.at(j)
+            if c == 34 {
+                for _ in 0i64..(slashes + 1) { line = line.push(92) }
+            }
+            line = line.push(c)
+            slashes = if c == 92 { slashes + 1 } else { 0 }
+        }
+        if quote {
+            for _ in 0i64..slashes { line = line.push(92) }
+            line = line.push(34)
+        }
+    }
+    rt.Str.from_bytes(line)
+}

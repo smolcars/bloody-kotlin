@@ -79,11 +79,12 @@ type it gets.
 
 ## Left out for now
 
-Lambdas passed for a functional interface, for a type variable that must be a
-function with parameters, as in `val f: (Int) -> Int = id { it }`, and those
-whose parameters only the body determines, as in `buildList { add(1) }`. All of
-these are refused. Also callable references, `@NoInfer`, raw and dynamic types,
-solving a variable by a bound that names it (`T : Comparable<T>`)
+Lambdas passed for a functional interface, those for a type variable that must
+be a function with parameters, as in `val f: (Int) -> Int = id { it }`, unless
+the lambda writes the types of all its parameters, and those whose parameters
+only the body determines, as in `buildList { add(1) }`. All of these are
+refused. Also callable references, `@NoInfer`, raw and dynamic types, solving a
+variable by a bound that names it (`T : Comparable<T>`)
 and warnings about empty intersections. Comments marked `shortcut:` name the
 places in the code.
 

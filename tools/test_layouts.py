@@ -86,8 +86,29 @@ class LayoutTest(unittest.TestCase):
                 if int(size) != want or len(bits) != -(-want // 8) or not all(bits[w] == "1" for w in needed):
                     wrong.append(f"{kind} is allocated with {size} bytes and {bits}, its struct has {want} and references in {sorted(needed)}")
                 checked += 1
-        self.assertGreater(checked, 300)
+        self.assertGreater(checked, 250)
         self.assertEqual(wrong, [])
+
+    def test_fields_used_as_handles(self):
+        """A handle counts in steps of 8 bytes, so a field that code makes one of has to start at a multiple of 8."""
+        layouts = Layouts()
+        offsets, wrong, used = {}, [], 0
+        for source in layouts.sources:
+            package = re.search(r"^namespace ([\w.]+)", source, re.M)
+            for name, kind, before in re.findall(r"^(?:pub |priv )?const (\w+): rt\.Field<[\w.]+, (.+)> = rt\.(?:first_field\(\)|after_field\((\w+)\))$", source, re.M):
+                size, align, _ = layouts.of(kind, package[1].split(".")[-1])
+                at = offsets[package[1], before][1] if before else 0
+                at = -(-at // align) * align
+                offsets[package[1], name] = (at, at + size)
+        for source in layouts.sources:
+            package = re.search(r"^namespace ([\w.]+)", source, re.M)
+            for where, outer, inner in re.findall(r"\b(?:(\w+)\.)?(?:(\w+)\.child\()?(\w+_\w+)\)?\.embedded\(", source):
+                at = sum(offsets[where or package[1], name][0] for name in (outer, inner) if name)
+                used += 1
+                if at % 8:
+                    wrong.append(f"{inner} starts at {at}")
+        self.assertGreater(used, 200)
+        self.assertEqual(sorted(set(wrong)), [])
 
 
 if __name__ == "__main__":

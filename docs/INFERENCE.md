@@ -169,6 +169,11 @@ wrong until calls, overloads and lambdas are solved in the same system.
 - kotlinc finds no error in `val f: (Int, String) -> Any? = if (c) g else { { 1 } }`
   for a `g` with a receiver, though the lambda has no parameters, and then crashes
   while it generates code. The engine refuses it.
+- A lambda can decide between an overload with an `Int.() -> String` and one with a
+  type variable that another argument makes a `(String) -> Any`. kotlinc checks the
+  body with an `Int` as `this` and still passes it as a `(String) -> Any`. It crashes
+  while it generates code for `{ val n: Int = this; n + 1 }`. The engine refuses such a
+  call when the receivers or parameters are others than the body was checked with.
 
 ## Tests
 

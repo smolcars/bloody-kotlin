@@ -1,0 +1,48 @@
+// What the statements of tools/compare_generated.py call. Each overload says which one it is, and
+// show() names the class of a value, so that a literal of the wrong type is seen.
+fun show(x: Any?): String = when (x) {
+    null -> "null"
+    is Function<*> -> "function"
+    is List<*> -> x.map { show(it) }.toString()
+    is Pair<*, *> -> "(${show(x.first)}, ${show(x.second)})"
+    else -> "${x.javaClass.simpleName} $x"
+}
+fun p(x: Any?) = print(show(x) + ";")
+fun say(x: String) = print("$x;")
+
+fun <T> id(x: T): T = x
+fun <T> idn(x: T): T? = x
+inline fun <reified T> log(x: T): T { print("<${T::class.simpleName}>"); return x }
+inline fun <reified T> log2(a: T, b: T): T { print("<${T::class.simpleName}>"); return b }
+fun <T> pick(a: T, b: T): T = b
+fun <T : Number> num(x: T): T = x
+fun <T : Comparable<T>> larger(a: T, b: T): T = if (a > b) a else b
+fun <T, R> both(a: T, b: R, f: (T, R) -> T): T = f(a, b)
+fun <T> later(f: () -> T): T = f()
+fun <T> keyed(key: Any?, f: () -> T): T = f()
+fun <T> either(a: () -> T, b: () -> T): T { a(); return b() }
+fun <T, R> chain(a: () -> T, b: (T) -> R): R = b(a())
+infix fun <T> T?.or(other: T): T = this ?: other
+class Box<T>(var value: T) { fun put(x: T): Box<T> { value = x; return this } }
+fun <T> box(x: T): Box<T> = Box(x)
+
+fun a(x: Long) = say("Long $x"); fun a(x: Any) = say("Any ${show(x)}")
+fun b(x: Long?) = say("Long? $x"); fun b(x: Any?) = say("Any? ${show(x)}")
+fun c(x: Int) = say("Int $x"); fun c(x: Long) = say("Long $x"); fun c(x: Any) = say("Any ${show(x)}")
+fun d(x: Long) = say("Long $x"); fun d(x: String) = say("String $x")
+fun e(x: Int, y: Int) = say("Int $x $y"); fun e(x: Long, y: Int) = say("Long $x $y"); fun e(x: Any, y: Any) = say("Any ${show(x)} ${show(y)}")
+fun f(x: Double) = say("Double $x"); fun f(x: Long) = say("Long $x"); fun f(x: Number) = say("Number ${show(x)}")
+fun g(x: UInt) = say("UInt $x"); fun g(x: ULong) = say("ULong $x"); fun g(x: Any) = say("Any ${show(x)}")
+fun h(x: () -> Int) = say("() -> Int ${x()}"); fun h(x: Any) = say("Any ${show(x)}")
+fun k(x: () -> Long) = say("() -> Long ${x()}")
+@JvmName("kString") fun k(x: () -> String) = say("() -> String ${x()}")
+fun l(x: List<Long>) = say("List<Long> ${show(x)}"); fun l(x: Any) = say("Any ${show(x)}")
+fun m(x: Long, f: () -> Any?) = say("Long $x ${show(f())}"); fun m(x: Any, f: () -> Any?) = say("Any ${show(x)} ${show(f())}")
+fun n(x: Long, vararg y: Any) = say("Long $x ${y.size}"); fun n(x: Any, vararg y: Any) = say("Any ${show(x)} ${y.size}")
+fun byte(x: Byte?) = say("Byte $x")
+fun ulong(x: ULong) = say("ULong $x")
+fun String.ext(x: Long) = say("ext Long $x"); fun String.ext(x: Any) = say("ext Any ${show(x)}")
+class Index { operator fun get(x: Long) = "Long $x"; operator fun get(x: Any) = "Any ${show(x)}"; operator fun plus(x: Long) = "Long $x"; operator fun plus(x: Any) = "Any ${show(x)}" }
+
+// Always true, though neither compiler knows it.
+val on: Boolean get() = System.nanoTime() != 0L

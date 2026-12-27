@@ -30,9 +30,8 @@ kind of branch and number literal has rules of its own. The work now goes in
 this order:
 
 1. [ ] **Safety net.** CI runs the checks, Kotlin conformance, the small
-   programs and the package tests on every pull request. Still to come are a
-   tool that generates programs and compares both compilers, and one command
-   for the whole check before a merge.
+   programs, the package tests and 3,030 generated programs on every pull
+   request. One command for the whole check before a merge is still to come.
 2. [ ] **Native inference on K2's design.** Rebuild type inference in native
    Blood, following JetBrains' K2: `if`, `when`, `try` and `?:` are ordinary
    calls, number types stay open until the end and a failed attempt is undone
@@ -284,13 +283,13 @@ review loop runs Astra and Gemini on high, for at most four rounds.
 The [Linux workflow](../.github/workflows/ci.yml) runs the native tests, the
 workspace check and the Python tests on every pull request and on `main`. It
 also builds the compiler and its test runner and compares all 19,348 of
-JetBrains' cases, the small programs and the package tests with their
-baselines. A changed row fails the check, better or worse. Changes to
+JetBrains' cases, the small programs, the generated ones and the package
+tests with their baselines. A changed row fails the check, better or worse. Changes to
 documentation alone don't start it.
 
-A run takes three and a half minutes (nine runner minutes) when the binaries
+A run takes three and a half minutes (eleven runner minutes) when the binaries
 are cached, so when neither the compiler nor its builder changed. A change to
 the compiler adds an optimized build of about eight minutes, twelve in all
-(24 runner minutes). Most of that is link-time optimization, which starts over
+(26 runner minutes). Most of that is link-time optimization, which starts over
 after any change. Release builds, server measurements and app tests stay
 local.

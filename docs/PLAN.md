@@ -73,8 +73,7 @@ go-ahead first.
    - [x] `ConcatItem`
    - [x] `Placement`
    - [x] `TryCtx`, with a named struct because it had one callback
-   - [ ] `ResumeCall` and `StateMachine`. They are objects on the heap, so an
-     enum in them changes their layout.
+   - [x] `ResumeCall` and `StateMachine`
 4. [ ] Replace `m_Type` and `m_Pos` with a match on the kind of node, after the
    new parser and inference, because both change the nodes.
 5. [ ] Turn the package variables into Blood constants. That removes the

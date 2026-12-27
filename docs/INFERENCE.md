@@ -58,8 +58,9 @@ The hard part is an operand that is itself a generic call, such as
 `if (c) listOf() else x`. The old checker keeps such a call half solved in
 its own system and finishes it later. Its variables and constraints would
 have to be copied in and the solutions copied back. A lambda inside it can't
-be: it is checked while the call is being solved. The side-by-side comparison
-will count how often that happens before anything is switched.
+be: it is checked while the call is being solved. Until calls move over, such
+an operand is solved by the old checker first and joined with the finished
+type it gets.
 
 ## Left out for now
 
@@ -68,18 +69,73 @@ in the code, solving a variable by a bound that names it (`T : Comparable<T>`)
 and warnings about empty intersections. Comments marked `shortcut:` name the
 places in the code.
 
+## Compared with the old checker and kotlinc
+
+The test runner can stand in for the compiler. With `INFER_COMPARE` set to an
+existing file it solves every branching expression again from the types of its
+leaves, in [bench/inference](../compiler/bench/inference), and writes both
+answers there. In the compiler itself that call is empty. kotlinc's answers
+come from a plugin that prints the type of every expression.
+
+The sources are 100 generated programs, the 198 small programs with branches,
+68 of the 69 known differences in `tests/generated/known.tsv` and the 7,351
+JetBrains box and diagnostics cases with branches or literals. The counts are
+for outermost expressions, and types only where kotlinc accepts the code.
+
+When every leaf has a finished type of its own:
+
+| | Accepted by kotlinc: new / old accept | Refused by kotlinc: new / old refuse | Types: new / old right |
+| --- | --- | --- | --- |
+| literals | - | - | 5,250 / 5,237 of 5,273 |
+| `if` | 3,484 / 3,484 of 3,484 | 1,650 / 1,651 of 1,656 | 3,450 / 3,205 of 3,455 |
+| `when` | 1,588 / 1,588 of 1,588 | 695 / 708 of 711 | 1,566 / 1,496 of 1,568 |
+| `try` | 837 / 837 of 837 | 613 / 614 of 616 | 826 / 717 of 826 |
+| `?:` | 2,247 / 2,247 of 2,248 | 1,482 / 1,474 of 1,482 | 2,003 / 1,750 of 2,009 |
+| `!!` | 2,681 / 2,681 of 2,681 | 660 / 657 of 660 | 2,645 / 1,806 of 2,665 |
+
+With a generic call, a lambda, a collection literal or an error in a leaf, or
+as a generic call's argument:
+
+| | Accepted by kotlinc: new / old accept | Refused by kotlinc: new / old refuse | Types: new / old right |
+| --- | --- | --- | --- |
+| literals | - | - | 549 / 549 of 707 |
+| `if` | 962 / 975 of 978 | 18 / 29 of 32 | 853 / 839 of 978 |
+| `when` | 287 / 287 of 288 | 11 / 23 of 23 | 257 / 249 of 288 |
+| `try` | 207 / 208 of 208 | 12 / 16 of 16 | 189 / 167 of 208 |
+| `?:` | 585 / 598 of 598 | 10 / 23 of 23 | 511 / 487 of 598 |
+| `!!` | 979 / 995 of 995 | 9 / 12 of 12 | 974 / 966 of 995 |
+
+Every case in the first table that only the old checker gets right was read:
+
+- **Refused code.** None is about the type of a branch. The old checker
+  refuses a `when` condition, a missing `else`, another `return` or the call
+  around the expression, and it goes on doing so.
+- **`*(args ?: null)`** for a Java vararg is accepted by the caller.
+- **Types.** The old checker hands over the wrong type of `p` in `p ?: p`,
+  whose right side only runs when `p` is null (3). It says a lambda's result
+  has an expected type where the call still infers it (4). In the other 4 the
+  declared type is invalid or kotlinc reads `x += null!!` as an operator first.
+
+The old checker accepts 21 generated expressions that mix signed and unsigned
+literals, such as `if (c) 1 else 300u`. kotlinc and the new engine refuse them.
+For `val x: String = null!!` and others the old checker gives `Nothing`, or
+another type than the expected one that kotlinc keeps.
+
+All 68 known differences have a generic call. In 3 of them only the new engine
+gets every branch right, in 24 both do and the bug is in the call, and 41 stay
+wrong until calls, overloads and lambdas are solved in the same system.
+
 ## Known differences from K2
 
-Found in review. Each needs types that only real code can give, so they are
-checked when the engine runs beside the old one.
-
-- A projection in a platform type that is an intersection isn't captured, nor
-  is one inside a type that is already captured.
-- `if (c) a else b` with `a: Source<S<out Int>>`, where `S<E>` is a
-  `Sink<Cell<E>?>` and `b` a `Source<Sink<Any?>>`, gets K2's type but not
-  its error about a captured type.
+- A projection inside a type that is already captured isn't captured. The old
+  checker never hands such a type over. `if (c) s.x else s.x` with a
+  `Self<*>` is a `Comparable<Nothing>` here and a `Comparable<*>` in kotlinc.
 - When two variables are solved at once, a captured type whose class bounds
-  one parameter by another can keep one of them in its bounds.
+  one parameter by another can keep one of them in its bounds. The
+  variables of branches are whole types and never inside a type argument:
+  `Solver.call` asserts that no operand mentions a variable, and the
+  comparison that no captured type does. This has to be fixed before
+  ordinary calls move over.
 
 ## Tests
 

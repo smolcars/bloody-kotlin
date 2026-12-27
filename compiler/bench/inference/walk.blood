@@ -1,0 +1,244 @@
+namespace bench.inference
+
+// Compares the old checker's types of branches and literals with the ones that
+// `infer` gives. Every expression that the old checker finishes is solved again
+// from the types of its leaves, and one line for each part of it goes to the
+// existing file that INFER_COMPARE names. The old checker can visit an expression
+// several times, so readers keep the last line for each place.
+
+/// A part of the expression whose type is compared.
+priv struct Part {
+    kind: str
+    at: syntax.Pos
+    /// How many parts of the same kind start at the same place inside it.
+    level: i64
+    old: types.Type
+    result: Result
+}
+
+@derive(Copy)
+priv enum Result {
+    Whole { operand: infer.Operand }
+    /// A literal, whose type the call it belongs to decides.
+    Operand { call: infer.CallId, i: u64 }
+}
+
+priv struct Walk {
+    parts: Vec<Part>
+    /// What the leaves have that literals and branches alone don't cover.
+    odd: Vec<str>
+}
+
+priv struct Branching {
+    form: infer.Form
+    kind: str
+    operands: Vec<Source>
+}
+
+/// Where the value of an operand comes from.
+@derive(Copy)
+priv enum Source {
+    Expression(rt.Iface)
+    /// A block without a value.
+    Unit
+}
+
+pub fn watch(c: check.CheckerPtr, x: rt.Iface, want: types.Type) needs { rt.Go } {
+    if !(branching(c, x) is .Some(_)) {
+        return
+    }
+    let path = environment.get(rt.Str.of("INFER_COMPARE"))
+    if path.len() == 0 {
+        return
+    }
+    let place = "${c.file().Path().to_str()}\t${syntax.StartPos(x).Line}\t${syntax.StartPos(x).Col}"
+    let way = if want.K == types.Invalid {
+        "alone"
+    } else if c.hinted(x) || rt.iface_eq(c.elaArg(), x) {
+        "argument"
+    } else {
+        "expected"
+    }
+    let out = solve(c, x, want, way, place)
+    let (file, failed) = hostio.OpenFile(path, hostio.O_APPEND | hostio.O_WRONLY, 0)
+    assert failed.is_nil()
+    let (_, unwritten) = file.WriteString(rt.Str.of(out))
+    assert unwritten.is_nil() && file.Close().is_nil()
+}
+
+/// The lines for `x` in a place that treats the type `want` in the given way.
+priv fn solve(c: check.CheckerPtr, x: rt.Iface, want: types.Type, way: str, place: str) -> str needs { rt.Go } {
+    provide { infer.Classes.Checker(c) } {
+        let v = infer.Solver.new()
+        let w = Walk { parts: [], odd: [] }
+        let wanted = if way == "alone" { v.system.types.nullable_any() } else { bring(mut v.system.types, want, mut w.odd) }
+        let mode: infer.Mode = match way {
+            "alone" => .Independent
+            "argument" => .Dependent
+            _ => .Expected { ty: wanted }
+        }
+        let made = w.operand(c, mut v, x, mode)
+        if way == "argument" {
+            made = v.pass_to(made, wanted)
+        }
+        let ty = v.type_of(made)
+        assert v.system.types.captures_are_closed()
+        let good = v.system.faults().is_empty() && (way == "alone" || v.system.is_subtype(.Strict, ty, wanted))
+        let shown = render(v.system.types, wanted)
+        let odd = if w.odd.is_empty() { "-" } else { std.text.join(w.odd, ",") }
+        let out: str = ""
+        for part in w.parts {
+            let new = match part.result {
+                .Whole { operand } => v.type_of(operand)
+                .Operand { call, i } => v.type_of(v.operands(call)[i])
+            }
+            let ignored: Vec<str> = []
+            let old = bring(mut v.system.types, part.old, mut ignored)
+            let old_shown = render(v.system.types, old)
+            let new_shown = render(v.system.types, new)
+            out.push("$place\t${part.kind}\t${part.at.Line}\t${part.at.Col}\t${part.level}\t$way\t$odd\t$good\t$shown\t$old_shown\t$new_shown\n")
+        }
+        out
+    }
+}
+
+/// Reads `value`, a branching expression or a leaf, in a place with the given mode.
+priv fn Walk.operand(mut w: Walk, c: check.CheckerPtr, mut v: infer.Solver, value: rt.Iface, mode: infer.Mode) -> infer.Operand needs { rt.Go, infer.Classes } {
+    let x = check.uncheck(value)
+    let .Some(found) = branching(c, x) else {
+        let ty = w.leaf(mut v.system.types, x)
+        return .Value { ty: v.system.types.literal_in(ty, mode) }
+    }
+    let operands: Vec<infer.Operand> = []
+    let literals: Vec<(u64, rt.Iface)> = []
+    for i in 0..found.operands.len() {
+        let inner = v.system.types.operand_mode(found.form, i, mode)
+        match found.operands[i] {
+            .Unit => operands.push(.Value { ty: v.system.types.plain(infer.ClassId.UNIT) })
+            .Expression(e) => {
+                operands.push(w.operand(c, mut v, e, inner))
+                if syntax.node(check.uncheck(e)) is .IntLit(_) {
+                    literals.push((i, check.uncheck(e)))
+                }
+            }
+        }
+    }
+    let call = v.call(found.form, operands, mode)
+    for (i, e) in literals {
+        w.parts.push(Part { kind: "literal", at: gen.m_Pos(e), level: 0, old: gen.m_Type(e), result: .Operand { call, i } })
+    }
+    let whole = infer.Operand.Call { call }
+    w.parts.push(Part { kind: found.kind, at: syntax.StartPos(x), level: level(x, found.kind), old: gen.m_Type(x), result: .Whole { operand: whole } })
+    whole
+}
+
+/// The type of a leaf. A literal's is still open.
+priv fn Walk.leaf(mut w: Walk, mut arena: infer.Types, x: rt.Iface) -> infer.TypeId needs { rt.Go } {
+    let literal = check.arithLit(x)
+    if syntax.node(x) is .IntLit(l) {
+        literal = l
+    }
+    if !literal.is_nil() {
+        return if literal.Arith() {
+            arena.integer_operator(literal.Unsigned())
+        } else if literal.Long() {
+            arena.plain(if literal.Unsigned() { infer.ClassId.ULONG } else { infer.ClassId.LONG })
+        } else {
+            arena.integer(literal.Val(), literal.Unsigned())
+        }
+    }
+    match syntax.node(x) {
+        .Lambda(_) | .CallableRef(_) => w.odd.push("lambda")
+        .Call(call) => if call.CL() || call.Literal() {
+            w.odd.push("collection")
+        } else if is_open(call) {
+            w.odd.push("generic")
+        }
+        _ => {}
+    }
+    bring(mut arena, gen.m_Type(x), mut w.odd)
+}
+
+/// Whether K2 infers type arguments of `call` that its result mentions.
+priv fn is_open(call: syntax.CallPtr) -> bool needs { rt.Go } {
+    if call.TypeArgs().len() > 0 {
+        return false
+    }
+    if !call.Ctor().is_nil() {
+        return call.Ctor().TypeParams().len() > 0
+    }
+    !call.Sym().is_nil() && call.Sym().TypeParams().len() > 0 && call.Sym().Ret().HasParams()
+}
+
+/// How `x` branches, or none if it is a leaf.
+priv fn branching(c: check.CheckerPtr, x: rt.Iface) -> Option<Branching> needs { rt.Go } {
+    match syntax.node(x) {
+        .If(i) => if i.Else().is_nil() {
+            .None
+        } else {
+            .Some(Branching { form: .Select, kind: "when", operands: [value(i.Then()), value(i.Else())] })
+        }
+        .When(w) => {
+            // One without an else that isn't exhaustive is a Unit.
+            let bodies = check.whenBodies(w)
+            if bodies.len() == 0 {
+                return .None
+            }
+            let last = w.Branches().at(bodies.len() - 1)
+            let covered = last.Else() && last.Guard().is_nil() || c.coveredWhens().get(w)
+            if !covered && gen.m_Type(x).K == types.Unit {
+                return .None
+            }
+            .Some(Branching { form: .Select, kind: "when", operands: values(bodies) })
+        }
+        .Try(_) => .Some(Branching { form: .Try, kind: "try", operands: values(check.valueBodies(x)) })
+        .Binary(b) => if b.Op() == syntax.ELVIS {
+            .Some(Branching { form: .Elvis, kind: "elvis", operands: [.Expression(b.X()), .Expression(b.Y())] })
+        } else {
+            .None
+        }
+        .NotNull(n) => .Some(Branching { form: .NotNull, kind: "notnull", operands: [.Expression(n.X())] })
+        _ => .None
+    }
+}
+
+priv fn values(bodies: rt.Slice<syntax.BlockPtr>) -> Vec<Source> needs { rt.Go } {
+    let found: Vec<Source> = []
+    for i in 0i64..bodies.len() {
+        found.push(value(bodies.at(i)))
+    }
+    found
+}
+
+priv fn value(block: syntax.BlockPtr) -> Source needs { rt.Go } {
+    let last = check.lastExpr(block)
+    if last.is_nil() {
+        return .Unit
+    }
+    if syntax.node(last) is .If(i) && i.Else().is_nil() { .Unit } else { .Expression(last) }
+}
+
+/// How many expressions of this kind start where `x` does, inside it.
+priv fn level(x: rt.Iface, kind: str) -> i64 needs { rt.Go } {
+    let first = match syntax.node(x) {
+        .Call(e) => e.Fun()
+        .Member(e) => e.X()
+        .Binary(e) => e.X()
+        .Index(e) => e.X()
+        .NotNull(e) => e.X()
+        .As(e) => e.X()
+        .Is(e) => e.X()
+        .Unary(e) => if e.Prefix() { rt.Iface {} } else { e.X() }
+        .Checked(e) => e.X()
+        _ => rt.Iface {}
+    }
+    if first.is_nil() {
+        return 0
+    }
+    let same = match syntax.node(first) {
+        .Binary(b) => kind == "elvis" && b.Op() == syntax.ELVIS
+        .NotNull(_) => kind == "notnull"
+        _ => false
+    }
+    level(first, kind) + if same { 1i64 } else { 0i64 }
+}

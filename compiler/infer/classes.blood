@@ -33,6 +33,8 @@ pub struct ClassDecl {
     pub params: Vec<ClassParam>
     /// The direct supertypes, written with the class's own parameters.
     pub supers: Vec<TypeId>
+    /// For a mutable collection, the read-only one that Java can't tell from it.
+    pub read_only: Option<ClassId> = .None
 }
 
 /// The host's class table. Each declaration is asked for at most once.
@@ -45,6 +47,7 @@ pub service Classes {
 priv struct Class {
     params: Vec<ClassParam>
     supers: TypeList
+    read_only: Option<ClassId>
 }
 
 priv fn Types.load(mut t: Types, class: ClassId) needs { Classes } {
@@ -53,7 +56,7 @@ priv fn Types.load(mut t: Types, class: ClassId) needs { Classes } {
     }
     let decl = Classes.class(mut t, class)
     let supers = t.type_list(decl.supers)
-    t.classes.insert(class, Class { params: decl.params, supers })
+    t.classes.insert(class, Class { params: decl.params, supers, read_only: decl.read_only })
 }
 
 pub fn Types.class_param(mut t: Types, class: ClassId, i: u64) -> Option<ClassParam> needs { Classes } {
@@ -200,10 +203,19 @@ pub fn System.capture_read(mut s: System, ty: TypeId) -> TypeId needs { Classes 
         let kept = s.types.flatten_meets([met])
         s.types.captures[first + i].uppers = s.types.type_list(kept)
     }
-    if s.types.node(read) is .Meet { parts } && read != ty {
-        return s.meet([s.types.member(parts, i) for i in 0..parts.len()])
+    if read == ty {
+        return ty
     }
-    read
+    let low = s.types.lower(read)
+    let high = s.types.upper(read)
+    if !(s.types.node(low) is .Meet { .. }) && !(s.types.node(high) is .Meet { .. }) {
+        return read
+    }
+    let lowers = s.types.flatten_meets([low])
+    let uppers = s.types.flatten_meets([high])
+    let below = s.meet(lowers)
+    let above = s.meet(uppers)
+    s.types.flexible(below, above)
 }
 
 priv fn Types.capture_value(mut t: Types, ty: TypeId) -> TypeId needs { Classes } {
@@ -214,6 +226,9 @@ priv fn Types.capture_value(mut t: Types, ty: TypeId) -> TypeId needs { Classes 
             read.push(t.capture_value(part))
         }
         return t.meet_of(read)
+    }
+    if t.node(t.lower(ty)) is .Meet { .. } || t.node(t.upper(ty)) is .Meet { .. } {
+        return t.capture_bounds(ty)
     }
     let .Class { class, args, .. } = t.node(t.lower(ty)) else {
         return ty
@@ -226,6 +241,74 @@ priv fn Types.capture_value(mut t: Types, ty: TypeId) -> TypeId needs { Classes 
     let low = t.with_args(t.lower(ty), list)
     let captured = t.with_args(high, list)
     t.flexible(low, captured)
+}
+
+/// Captures a platform type with an intersection as a bound. A part that is in
+/// both bounds is one value, so it is captured once.
+priv fn Types.capture_bounds(mut t: Types, ty: TypeId) -> TypeId needs { Classes } {
+    if !t.has_projected_part(t.lower(ty)) || !t.has_projected_part(t.upper(ty)) {
+        return ty
+    }
+    let known: Vec<(TypeId, ArgList)> = []
+    let low = t.capture_parts(t.lower(ty), mut known)
+    let high = t.capture_parts(t.upper(ty), mut known)
+    t.flexible(low, high)
+}
+
+priv fn Types.has_projected_part(t: Types, bound: TypeId) -> bool {
+    for part in t.flatten_meets([bound]) {
+        if t.has_projection(t.args(part)) {
+            return true
+        }
+    }
+    false
+}
+
+/// `bound` with its projections captured. `known` has the parts that were
+/// captured before, with their new arguments.
+priv fn Types.capture_parts(mut t: Types, bound: TypeId, mut known: Vec<(TypeId, ArgList)>) -> TypeId needs { Classes } {
+    let read: Vec<TypeId> = []
+    for part in t.flatten_meets([bound]) {
+        let .Class { class, args, .. } = t.node(part) else {
+            read.push(part)
+            continue
+        }
+        if !t.has_projection(args) {
+            read.push(part)
+            continue
+        }
+        let list = Option<ArgList>.None
+        for (other, captured) in known {
+            if t.args(other) == args && t.is_same_value(other, part) {
+                list = .Some(captured)
+                break
+            }
+        }
+        let fixed = list ?? t.capture_args(class, args, false)
+        known.push((part, fixed))
+        read.push(t.with_args(part, fixed))
+    }
+    t.meet_of(read)
+}
+
+/// Whether two parts have the same class, or are the mutable and the read-only
+/// side of a Java collection.
+priv fn Types.is_same_value(mut t: Types, a: TypeId, b: TypeId) -> bool needs { Classes } {
+    let .Class { class: first, .. } = t.node(a) else {
+        return false
+    }
+    let .Class { class: second, .. } = t.node(b) else {
+        return false
+    }
+    first == second || t.read_only(first) == .Some(second) || t.read_only(second) == .Some(first)
+}
+
+priv fn Types.read_only(mut t: Types, class: ClassId) -> Option<ClassId> needs { Classes } {
+    t.load(class)
+    match t.classes.get_view(class) {
+        .Some(found) => found.read_only
+        .None => .None
+    }
 }
 
 priv fn Types.with_args(mut t: Types, ty: TypeId, args: ArgList) -> TypeId {
@@ -289,6 +372,22 @@ priv fn Types.bound_captures(mut t: Types, class: ClassId, args: ArgList, fixed:
         t.captures[next].uppers = t.type_list(uppers)
         next += 1
     }
+}
+
+/// Whether no captured type depends on a type variable, not even through its
+/// bounds. Then solving a variable never has to replace a captured type.
+pub fn Types.captures_are_closed(t: Types) -> bool {
+    for capture in t.captures {
+        if capture.projection is .Of { ty, .. } && t.has_var(ty) {
+            return false
+        }
+        for i in 0..capture.uppers.len() {
+            if t.has_var(t.member(capture.uppers, i)) {
+                return false
+            }
+        }
+    }
+    true
 }
 
 /// `T` for a type captured from `in T`.

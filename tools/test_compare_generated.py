@@ -48,18 +48,22 @@ class Generated(unittest.TestCase):
                     return 1, f"/x/Main.kt:{refused[0]}:5: no\n/x/Main.kt:1:1: warning: w"
                 self.keys = [line.split()[1][1:] for line in lines if line.startswith("class T")]
                 together = all(any(word in line for line in lines) for word in ("left", "right"))
+                if len(self.keys) == 1 and any("slow" in line for line in lines):
+                    return None, SLOW
                 return (2, "panic") if together or any("crash" in line for line in lines) else (0, "")
 
             def run(self, out):
-                return "".join(f"\n#{key} Long  {i};" for key in self.keys for i in (1, 2))
+                return "".join(f"\n#{key} Long  {i};" for key in self.keys for i in (1, 2)) + "\n#end "
 
         with tempfile.TemporaryDirectory() as tmp:
             fake = Fake.__new__(Fake)
             with patch.dict(os.environ, TMPDIR=tmp):
                 found = fake.outcomes("ours", "prelude", {0: "good", 1: "bad", 2: "crash", 3: "good"})
                 together = fake.outcomes("ours", "prelude", {0: "good", 1: "left", 2: "right"})
+                mixed = fake.outcomes("ours", "prelude", {0: "left slow", 1: "right"})
         self.assertEqual(found, {0: "Long  1; | Long  2;", 1: f"{REFUSED}:\tno", 2: "crashed:\tpanic", 3: "Long  1; | Long  2;"})
         self.assertEqual(judge({"p": ("refused: a", "refused: b")}, {})[1], ["p"])
+        self.assertEqual(mixed, {0: SLOW, 1: "crashed:\tpanic"})
         self.assertEqual([key for key, outcome in together.items() if outcome == "crashed:\tpanic"], [1])
 
     def test_outcomes_of_nesting(self):

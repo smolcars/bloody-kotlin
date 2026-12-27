@@ -199,15 +199,16 @@ class Compilers:
                 if len(keys) > 1:
                     for half in (keys[:len(keys) // 2], keys[len(keys) // 2:]):
                         parts.update(self.outcomes(binary, prelude, {key: left[key] for key in half}))
-                if short(whole) not in map(short, parts.values()):
-                    parts[keys[0]] = whole  # Only the statements together do it.
+                kinds = {key: short(parts.get(key, "")) for key in keys}
+                if short(whole) not in kinds.values():
+                    # Only the statements together do it. Tell it at the first that doesn't fail in another way.
+                    parts[next((key for key in keys if kinds[key] not in (SLOW, CRASHED)), keys[0])] = whole
                 return {**found, **parts}
             if left:
                 printed = {key: [] for key in left}
-                for part in self.run(out).split("\n#")[1:]:
+                for part in re.sub(r"\n#end ?$", "", self.run(out)).split("\n#")[1:]:
                     key, _, rest = part.partition(" ")
-                    if key != "end":
-                        printed[int(key)].append(one_line(rest))
+                    printed[int(key)].append(one_line(rest))
                 found.update({key: " | ".join(parts) if len(parts) == 2 else f"died: {parts}" for key, parts in printed.items()})
         return found
 

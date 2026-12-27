@@ -9,6 +9,8 @@ old code in [compiler/check](../compiler/check) still decides every type.
 - **One call form.** `if`, `when`, `try`, `?:` and `!!` are calls of three
   made-up functions, such as `fun <K> select(vararg branches: K): K`. They
   have no rules of their own beyond what K2 gives these functions.
+- **Generic calls.** `Solver.invoke` solves a call of a declared function in the
+  same system. Only the tests use it so far.
 - **Open literals.** `1` has a type that stands for every integer class it
   fits. It takes a class when the outermost call is solved.
 - **One system.** An expression and everything nested in it share one list of
@@ -39,6 +41,7 @@ Types live in one arena and equal types have equal IDs. Nothing is on the
 | [completion](../compiler/infer/completion.blood) | `ConstraintSystemCompleter.kt`, `CompletionModeCalculator.kt` |
 | [modes](../compiler/infer/modes.blood) | `ResolutionMode.kt`, `FirControlFlowStatementsResolveTransformer.kt` |
 | [calls](../compiler/infer/calls.blood) | `FirSyntheticCallGenerator.kt`, `FirCallCompleter.kt`, `FirCallCompletionResultsWriterTransformer.kt` |
+| [functions](../compiler/infer/functions.blood) | `CreateFreshTypeVariableSubstitutorStage.kt`, `CollectTypeVariableUsagesInfo.kt` |
 
 ## Boundary with the old checker
 
@@ -64,8 +67,8 @@ type it gets.
 
 ## Left out for now
 
-Lambdas, overloads, `@NoInfer`, raw and dynamic types, type arguments written
-in the code, solving a variable by a bound that names it (`T : Comparable<T>`)
+Lambdas, overloads, `@NoInfer`, raw and dynamic types, solving a variable by a
+bound that names it (`T : Comparable<T>`)
 and warnings about empty intersections. Comments marked `shortcut:` name the
 places in the code.
 

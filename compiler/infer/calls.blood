@@ -1,7 +1,8 @@
 namespace infer
 
-/// A branching expression: `if`, `when`, `try`, `?:` or `!!`. Each is resolved
-/// as a call of a made-up function with one type parameter.
+/// A call of a function, or a branching expression: `if`, `when`, `try`, `?:` or
+/// `!!`. Each of those is resolved as a call of a made-up function with one type
+/// parameter.
 @derive(Copy, Eq)
 pub struct CallId {
     priv raw: u32
@@ -25,9 +26,12 @@ pub enum Operand {
     Call { call: CallId }
 }
 
-priv struct Call {
-    form: Form
-    var: VarId
+struct Call {
+    /// None for a call of a function.
+    form: Option<Form>
+    vars: Vec<VarId>
+    /// What each operand is passed to.
+    params: Vec<TypeId>
     /// The type that surrounding expressions see. Until the call is done it
     /// can mention type variables.
     ty: TypeId
@@ -90,8 +94,6 @@ pub fn Solver.precise_type_of(v: Solver, operand: Operand) -> TypeId {
 /// there can't be an open trial.
 pub fn Solver.call(mut v: Solver, form: Form, operands: [Operand], mode: Mode) -> CallId {
     assert v.system.trials == 0
-    // The variables of these calls are whole types. None is ever inside a type
-    // argument, which `Types.captures_are_closed` and `edit_capture` rely on.
     for operand in operands {
         assert !(operand is .Value { ty } && v.system.types.has_var(ty))
     }
@@ -99,16 +101,25 @@ pub fn Solver.call(mut v: Solver, form: Form, operands: [Operand], mode: Mode) -
     let seen = mode.seen_by(form)
     let var = v.system.add_var(VarOptions {})
     let bare = v.system.types.var(var)
+    let open = v.system.types.nullable(bare)
     let ty = if form == .NotNull { v.system.types.not_null(bare) } else { bare }
-    let call = CallId { raw: v.calls.len().to_u32() }
-    v.calls.push(Call { form, var, ty, operands: [operand for operand in operands] })
-    for i in 0..operands.len() {
-        v.pass(call, i)
-    }
+    let params = [if form == .NotNull || form == .Elvis && i == 0 { open } else { bare } for i in 0..operands.len()]
+    let call = v.open_call(Call { form: .Some(form), vars: [var], params, ty, operands: [operand for operand in operands] })
     v.expect(call, seen)
     v.solve(call, seen)
     if form == .Elvis {
         v.narrow_elvis(call)
+    }
+    call
+}
+
+/// Adds a call and passes its operands.
+fn Solver.open_call(mut v: Solver, move opened: Call) -> CallId {
+    let call = CallId { raw: v.calls.len().to_u32() }
+    let count = opened.operands.len()
+    v.calls.push(move opened)
+    for i in 0..count {
+        v.pass(call, i)
     }
     call
 }
@@ -140,16 +151,12 @@ pub fn Solver.pass_to(mut v: Solver, operand: Operand, param: TypeId) -> Operand
 
 /// Passes operand `i` to the parameter it belongs to.
 priv fn Solver.pass(mut v: Solver, call: CallId, i: u64) {
-    let form = v.calls[call.index()].form
     let operand = v.calls[call.index()].operands[i]
     if operand is .Call { call: inner } {
         assert !v.calls[inner.index()].nested
         v.calls[inner.index()].nested = true
     }
-    let param = v.system.types.var(v.calls[call.index()].var)
-    if form == .NotNull || form == .Elvis && i == 0 {
-        param = v.system.types.nullable(param)
-    }
+    let param = v.calls[call.index()].params[i]
     let seen = v.type_of(operand)
     let ty = v.system.capture_read(seen)
     v.system.require(ty, param, .Argument)
@@ -165,13 +172,16 @@ priv fn Solver.is_exact(v: Solver, operand: Operand) -> bool {
         return false
     }
     let c = call.index()
-    let itself = Node.Var { var: v.calls[c].var, nullable: false }
-    v.calls[c].form == .Elvis && v.system.types.node(v.calls[c].ty) == itself
+    if v.calls[c].form != .Some(.Elvis) {
+        return false
+    }
+    let itself = Node.Var { var: v.calls[c].vars[0], nullable: false }
+    v.system.types.node(v.calls[c].ty) == itself
 }
 
 /// Adds what the expected type says, unless the operands rule it out. Then the
 /// call is solved without it, and the caller sees that the type doesn't fit.
-priv fn Solver.expect(mut v: Solver, call: CallId, mode: Mode) {
+fn Solver.expect(mut v: Solver, call: CallId, mode: Mode) {
     let .Expected { ty: wanted, forced, last } = mode else {
         return
     }
@@ -190,14 +200,14 @@ priv fn Solver.expect(mut v: Solver, call: CallId, mode: Mode) {
 /// `Nothing` can't decide it. An elvis anywhere inside prevents that.
 priv fn Solver.takes_expected(mut v: Solver, call: CallId, wanted: TypeId) -> bool {
     let upper = v.system.types.upper(wanted)
-    if v.system.types.is_class(upper, ClassId.UNIT) || v.system.types.is_class(upper, ClassId.ANY) {
+    if v.calls[call.index()].form.is_none() || v.system.types.is_class(upper, ClassId.UNIT) || v.system.types.is_class(upper, ClassId.ANY) {
         return false
     }
-    if v.calls[call.index()].form == .NotNull && v.system.types.can_be_null(wanted) {
+    if v.calls[call.index()].form == .Some(.NotNull) && v.system.types.can_be_null(wanted) {
         return false
     }
     for part in v.unsolved(call) {
-        if v.calls[part.index()].form == .Elvis {
+        if v.calls[part.index()].form == .Some(.Elvis) {
             return false
         }
     }
@@ -223,13 +233,18 @@ priv fn Solver.add_unsolved(v: Solver, call: CallId, mut into: Vec<CallId>) {
     }
 }
 
-priv fn Solver.solve(mut v: Solver, call: CallId, mode: Mode) {
+fn Solver.solve(mut v: Solver, call: CallId, mode: Mode) {
     let ty = v.calls[call.index()].ty
     let full = match mode {
         .Independent | .Expected { forced: true, .. } => true
         .Dependent | .Expected { .. } => v.system.extent_for(ty) == .Full
     }
-    let order = [v.calls[part.index()].var for part in v.unsolved(call)]
+    let order: Vec<VarId> = []
+    for part in v.unsolved(call) {
+        for var in v.calls[part.index()].vars {
+            order.push(var)
+        }
+    }
     v.system.complete(ty, order, if full { .Full } else { .Partial })
     if full {
         let solved = v.system.resolve(ty)
@@ -241,22 +256,24 @@ priv fn Solver.solve(mut v: Solver, call: CallId, mode: Mode) {
     }
 }
 
-/// Gives the call and everything nested in it their final types. All literals
-/// inside take the class that the type `around` of the outermost call wants.
+/// Gives the call and everything nested in it their final types. Literals take
+/// the class that the parameter they are passed to wants, or the type `around` the
+/// call if it is a branching expression.
 priv fn Solver.finish(mut v: Solver, call: CallId, around: TypeId) {
     let c = call.index()
     let solved = v.system.resolve(v.calls[c].ty)
     v.calls[c].ty = v.system.widen(solved, .Internal)
     v.calls[c].done = true
     for i in 0..v.calls[c].operands.len() {
+        let wanted = if v.calls[c].form.is_some() { around } else { v.system.resolve(v.calls[c].params[i]) }
         match v.calls[c].operands[i] {
             .Value { ty } => {
-                let settled = v.system.types.settle_literal(ty, .Some(around))
+                let settled = v.system.types.settle_literal(ty, .Some(wanted))
                 v.calls[c].operands[i] = .Value(settled)
             }
             .Call { call: inner } => {
                 if !v.is_done(inner) {
-                    v.finish(inner, around)
+                    v.finish(inner, wanted)
                 }
             }
         }
@@ -274,7 +291,7 @@ priv fn Solver.precise_type(mut v: Solver, call: CallId) -> Option<TypeId> {
         }
         types.push(branch)
     }
-    if v.calls[call.index()].form == .NotNull {
+    if v.calls[call.index()].form == .Some(.NotNull) {
         types[0] = v.system.types.not_null(types[0])
     }
     let common = v.system.join(types)

@@ -1,1337 +1,368 @@
+/// Code that can't run, which kotlinc reports with `-Wextra`.
 namespace check
 
-// deadCode reports the code of the file's checked code that can't run, as
-// kotlinc's extra UnreachableCodeChecker does with -Wextra, as
-// UNREACHABLE_CODE.
-@overflow(wrap)
-pub fn CheckerPtr.deadCode(c: check.CheckerPtr) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let frame_ = rt.frame(1)
-    defer { rt.unframe(frame_) }
-    // Before the walk, so that unreachableWarnings skips the blocks
-    // reported here.
-    let done = rt.Map.make<syntax.ClassDeclPtr, bool>(0)
-    let items = c.classes()
-    for index in 0i64..items.len() {
-        let d = items.at(index)
-        c.classDeadCode(d, done)
-    }
-    let items = check.exprBodies(c.file().Decls())
-    for index in 0i64..items.len() {
-        let d = items.at(index)
-        c.deadExprBody(d)
-    }
-    check.walkCode(c.file().Decls(), rt.Func.of(31, rt.Ptr.at<(check.CheckerPtr, rt.Map<syntax.ClassDeclPtr, bool>)>(frame_.at, (c, done)).h))
+priv struct DeadCode {
+    checker: check.CheckerPtr
+    /// Classes whose initialization is judged.
+    classes: rt.Map<syntax.ClassDeclPtr, bool>
+    // What is in code that is reported, or that nobody wrote. It isn't judged on its own.
+    blocks: rt.Map<syntax.BlockPtr, bool>
+    /// Uses of `&&` and `||`.
+    conditions: rt.Map<syntax.BinaryPtr, bool>
+    /// Calls and other uses of members.
+    selectors: rt.Map<rt.Iface, bool>
 }
 
-@overflow(wrap)
-pub fn CheckerPtr_deadCode_f1(env: u32, n: rt.Iface) -> bool needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let (c, done) = (rt.Ptr<(check.CheckerPtr, rt.Map<syntax.ClassDeclPtr, bool>)> { h: env }).get()
+/// Reports the code of the file that can't run.
+pub fn CheckerPtr.deadCode(c: check.CheckerPtr) needs { rt.Go } {
+    let dead = DeadCode {
+        checker: c, classes: rt.Map.make<syntax.ClassDeclPtr, bool>(0), blocks: rt.Map.make<syntax.BlockPtr, bool>(0),
+        conditions: rt.Map.make<syntax.BinaryPtr, bool>(0), selectors: rt.Map.make<rt.Iface, bool>(0),
+    }
+    // These come first, so that the walk leaves out the blocks that they report.
+    for i in 0..c.classes().len() { dead.judge_initialization(c.classes().at(i)) }
+    dead.judge_expression_bodies(c.file().Decls())
+    check.walk_code(c.file().Decls(), { n =>
+        dead.see(n)
+        true
+    })
+}
+
+priv fn DeadCode.see(mut dead: DeadCode, n: rt.Iface) needs { rt.Go } {
     match syntax.node(n) {
-        .Binary(n) => {
-            c.deadLogicOperand(n)
-        }
-        .Lambda(n) => {
-            if !n.Ref().is_nil() && !n.Body().is_nil() {
-                c.markBlockDead(n.Body())
-                // not written: unreachableWarnings skips it
-            }
-        }
-        .LocalFun(n) => {
-            c.deadExprBody(n.Decl())
-        }
-        .ObjectExpr(n) => {
-            c.classDeadCode(n.Decl(), done)
-            if !n.Decl().is_nil() {
-                let items = check.exprBodies(n.Decl().Members())
-                for index in 0i64..items.len() {
-                    let d = items.at(index)
-                    c.deadExprBody(d)
-                }
-            }
-        }
-        .LocalClass(n) => {
-            c.classDeadCode(n.Decl(), done)
-            if !n.Decl().is_nil() {
-                let items = check.exprBodies(n.Decl().Members())
-                for index in 0i64..items.len() {
-                    let d = items.at(index)
-                    c.deadExprBody(d)
-                }
-            }
-        }
-        .Block(n) => {
-            c.unreachableWarnings(n)
-        }
-        .Call(n) => {
-            c.deadSelector(n.as_node())
-        }
-        .Member(n) => {
-            c.deadSelector(n.as_node())
-        }
-        .While(n) => {
-            if n.Do() {
-                c.deadDoWhileCond(n)
-            } else {
-                c.deadWhileBody(n)
-            }
-        }
+        .Block(x) => { dead.judge_block(x) }
+        .Binary(x) => { dead.judge_right_operand(x) }
+        .Call(_) | .Member(_) => { dead.judge_selector(n) }
+        .While(x) => { if x.Do() { dead.judge_condition_of_do(x) } else { dead.judge_body_of_while(x) } }
+        .LocalFun(x) => { dead.judge_expression_body(x.Decl()) }
+        .ObjectExpr(x) => { dead.judge_local_class(x.Decl()) }
+        .LocalClass(x) => { dead.judge_local_class(x.Decl()) }
+        // Nobody wrote the body of `x::f`.
+        .Lambda(x) => { if !x.Ref().is_nil() && !x.Body().is_nil() { dead.blocks.set(x.Body(), true) } }
         _ => {}
     }
-    return true
 }
 
-// classDeadCode reports the code of class d that can't run, and of the
-// classes nested in it, once: the initializers, init blocks and
-// secondary constructors' bodies that its initialization runs after a
-// property's initializer or an init block that always jumps, as with
-// kotlinc, which judges a class's initialization as one graph.
-@overflow(wrap)
-pub fn CheckerPtr.classDeadCode(c: check.CheckerPtr, d: syntax.ClassDeclPtr, done: rt.Map<syntax.ClassDeclPtr, bool>) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    if d.is_nil() || done.get(d) || d.Generated() || d.Synthetic() || c.deadClasses().get(d) {
-        return
+/// Reports what is at `at`: a statement, an expression, a declaration, or the closing brace of a lambda. Not code that the
+/// compiler made up, which has no position.
+priv fn DeadCode.report(dead: DeadCode, at: syntax.Pos) needs { rt.Go } {
+    if at.Line > 0 { dead.checker.warning(at, "UNREACHABLE_CODE", "unreachable code", []) }
+}
+
+/// Notes that `n` is reported, with all that is in it.
+priv fn DeadCode.cover(mut dead: DeadCode, n: rt.Iface) needs { rt.Go } {
+    syntax.Inspect(n, { n =>
+        match syntax.node(n) {
+            .Call(_) | .Member(_) => { dead.selectors.set(n, true) }
+            .Block(x) => { dead.blocks.set(x, true) }
+            .Binary(x) => { if check.is_and_or(x) { dead.conditions.set(x, true) } }
+            _ => {}
+        }
+        true
+    })
+}
+
+priv fn DeadCode.cover_selectors(mut dead: DeadCode, n: rt.Iface) needs { rt.Go } {
+    syntax.Inspect(n, { n =>
+        if syntax.node(n) is .Call(_) | .Member(_) { dead.selectors.set(n, true) }
+        true
+    })
+}
+
+/// Judges the initialization of `d` and of the classes in it, each as one run of code, as kotlinc does: after an
+/// initializer or an `init` block that always jumps, the others and the bodies of the secondary constructors can't run.
+priv fn DeadCode.judge_initialization(mut dead: DeadCode, d: syntax.ClassDeclPtr) needs { rt.Go } {
+    if d.is_nil() || dead.classes.get(d) || d.Generated() || d.Synthetic() { return }
+    dead.classes.set(d, true)
+    let c = dead.checker
+    let is_dead = false
+    // `todo()` in `class C : B(todo())`. That of an object expression belongs to the code around it.
+    if !d.Anonymous() && c.jumping_super_call(d) is .Some(call) {
+        dead.report(syntax.StartPos(call.as_node()))
+        is_dead = true
     }
-    done.set(d, true)
-    let dead = false
-    let call = c.superCallJumps(d)
-    if !call.is_nil() && (!d.Anonymous()) {
-        // class C : B(todo()): the call, then the initializers. An object
-        // expression's is reported with the code it is in.
-        c.unreachable(call.as_node(), syntax.StartPos(call.as_node()))
-        dead = true
-    }
-    let items = d.Members()
-    for index in 0i64..items.len() {
-        let m = items.at(index)
-        match syntax.node(m) {
-            .ClassDecl(m) => {
-                c.classDeadCode(m, done)
-            }
+    for i in 0..d.Members().len() {
+        match syntax.node(d.Members().at(i)) {
+            .ClassDecl(m) => { dead.judge_initialization(m) }
             .PropDecl(m) => {
-                if m.Init().is_nil() || m.Generated() {
-                } else if dead {
-                    c.deadInit(m.Init())
-                } else if !m.DelegateOf().is_nil() {
-                    dead = c.cfgJumps(m.Init(), false)
-                } else {
-                    dead = c.cfgJumps(m.Init(), !m.Type().is_nil() && (m.Sym().is_nil() || m.Sym().Type_K() != types.Nothing))
+                if m.Init().is_nil() || m.Generated() { continue }
+                if is_dead { dead.report_initializer(m.Init()) } else {
+                    let is_typed = m.DelegateOf().is_nil() && !m.Type().is_nil() && (m.Sym().is_nil() || m.Sym().Type_K() != types.Nothing)
+                    is_dead = c.always_jumps(m.Init(), is_typed)
                 }
             }
-            .InitBlock(m) => {
-                if dead {
-                    c.deadBlock(m.Body())
-                } else {
-                    dead = c.blockCFGJumps(m.Body())
-                }
-            }
+            .InitBlock(m) => { if is_dead { dead.report_block(m.Body()) } else { is_dead = c.block_jumps(m.Body()) } }
             _ => {}
         }
     }
-    if !dead {
-        return
-    }
-    let items = d.Members()
-    for index in 0i64..items.len() {
-        let m = items.at(index)
-        if syntax.node(m) is .SecondaryCtor(s) && s.Serial().is_nil() {
-            // Its body runs after the class's initializers.
-            c.unreachable(s.as_node(), s.P())
-            c.deadBlock(s.Body())
-        }
+    if !is_dead { return }
+    for i in 0..d.Members().len() {
+        let .SecondaryCtor(m) = syntax.node(d.Members().at(i)) else { continue }
+        if !m.Serial().is_nil() { continue }
+        dead.report(m.P())
+        dead.report_block(m.Body())
     }
 }
 
-// exprBodies returns the functions and accessors with expression bodies
-// among decls and the members of the classes among them, nested ones
-// too, but not those in local classes or object expressions.
-@overflow(wrap)
-pub fn exprBodies(decls: rt.Slice<rt.Iface>) -> rt.Slice<syntax.FunDeclPtr> needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let frame_ = rt.frame(5)
-    defer { rt.unframe(frame_) }
-    let out = rt.Ptr.at<rt.Slice<syntax.FunDeclPtr>>(frame_.at, rt.Slice<syntax.FunDeclPtr> {})
-    let fun = rt.Func.of(6, out.h)
-    let visit = rt.Ptr.at<rt.Func>(frame_.at + 2, rt.Func {})
-    visit.set(rt.Func.of(3, rt.Ptr.at<(rt.Func, rt.Ptr<rt.Func>)>(frame_.at + 3, (fun, visit)).h))
-    gen.call_Slice_Decl(visit.get(), decls)
-    return out.get()
+priv fn DeadCode.judge_local_class(mut dead: DeadCode, d: syntax.ClassDeclPtr) needs { rt.Go } {
+    dead.judge_initialization(d)
+    if !d.is_nil() { dead.judge_expression_bodies(d.Members()) }
 }
 
-@overflow(wrap)
-pub fn exprBodies_f1(env: u32, d: syntax.FunDeclPtr) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let out = rt.Ptr<rt.Slice<syntax.FunDeclPtr>> { h: env }
-    if !d.is_nil() && (!d.Generated()) && !d.ExprBody().is_nil() {
-        out.set(out.get().push(d))
-    }
-}
-
-@overflow(wrap)
-pub fn exprBodies_f2(env: u32, decls: rt.Slice<rt.Iface>) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let (fun, visit) = (rt.Ptr<(rt.Func, rt.Ptr<rt.Func>)> { h: env }).get()
-    for index in 0i64..decls.len() {
-        let d = decls.at(index)
-        match syntax.node(d) {
-            .FunDecl(d) => {
-                gen.call_FunDeclPtr(fun, d)
-            }
+/// Reports the parts of expression bodies that can't run, of functions and accessors, also of those in classes.
+priv fn DeadCode.judge_expression_bodies(mut dead: DeadCode, declarations: rt.Slice<rt.Iface>) needs { rt.Go } {
+    for i in 0..declarations.len() {
+        match syntax.node(declarations.at(i)) {
+            .FunDecl(d) => { dead.judge_expression_body(d) }
             .PropDecl(d) => {
                 if !d.Generated() {
-                    gen.call_FunDeclPtr(fun, d.Getter())
-                    gen.call_FunDeclPtr(fun, d.Setter())
+                    dead.judge_expression_body(d.Getter())
+                    dead.judge_expression_body(d.Setter())
                 }
             }
-            .ClassDecl(d) => {
-                if (!d.Generated()) && (!d.Synthetic()) {
-                    gen.call_Slice_Decl(visit.get(), d.Members())
-                }
-            }
+            .ClassDecl(d) => { if !d.Generated() && !d.Synthetic() { dead.judge_expression_bodies(d.Members()) } }
             _ => {}
         }
     }
 }
 
-// deadExprBody reports the part of function d's expression body that
-// can't run, if the body always jumps, as of a statement: kotlinc leaves
-// the body's implicit return out of its graph's unreachable code, and
-// reports what it returns, as x?.let { throw it } ?: fail().
-@overflow(wrap)
-pub fn CheckerPtr.deadExprBody(c: check.CheckerPtr, d: syntax.FunDeclPtr) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    if d.is_nil() || d.Generated() || d.ExprBody().is_nil() {
-        return
-    }
-    let expected = !d.Ret().is_nil() && (d.Sym().is_nil() || d.Sym().Ret_K() != types.Nothing)
-    if c.cfgJumps(d.ExprBody(), expected) {
-        c.partlyDead(rt.Iface { t: typeid.T_syntax_ExprStmtPtr, d: syntax.ExprStmtPtr.new_(syntax.ExprStmt { X: d.ExprBody() }).h.to_u64() })
-    }
+/// The body is judged as a statement: kotlinc doesn't report that it returns its value.
+priv fn DeadCode.judge_expression_body(mut dead: DeadCode, d: syntax.FunDeclPtr) needs { rt.Go } {
+    if d.is_nil() || d.Generated() || d.ExprBody().is_nil() { return }
+    let is_typed = !d.Ret().is_nil() && (d.Sym().is_nil() || d.Sym().Ret_K() != types.Nothing)
+    if dead.checker.always_jumps(d.ExprBody(), is_typed) { dead.judge_rest_of(syntax.ExprStmtPtr.new_(syntax.ExprStmt { X: d.ExprBody() }).as_node()) }
 }
 
-// deadLogicOperand reports the right operand of x, true || y or
-// false && y, which never runs: as kotlinc, only of a Boolean literal,
-// not a constant, and each operand of a && or || on that side apart, as
-// its graph has them.
-@overflow(wrap)
-pub fn CheckerPtr.deadLogicOperand(c: check.CheckerPtr, x: syntax.BinaryPtr) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let frame_ = rt.frame(2)
-    defer { rt.unframe(frame_) }
-    let (l, ok) = syntax.BoolLitPtr.narrow(check.unchecked(x.X()))
-    if c.deadLogic().get(x) || x.Y().is_nil() || (!ok) || l.Val() != (x.Op() == syntax.OR) || (x.Op() != syntax.OR && x.Op() != syntax.AND) {
-        return
-    }
-    let leaves = rt.Ptr.at<rt.Func>(frame_.at, rt.Func {})
-    leaves.set(rt.Func.of(2, rt.Ptr.at<(rt.Ptr<rt.Func>, check.CheckerPtr)>(frame_.at + 1, (leaves, c)).h))
-    gen.call_Expr(leaves.get(), x.Y())
-    c.markDead(x.Y())
+/// Reports what can't run in a block: a part of its first statement that always jumps, and the statements after it.
+priv fn DeadCode.judge_block(mut dead: DeadCode, block: syntax.BlockPtr) needs { rt.Go } {
+    if dead.blocks.get(block) { return }
+    let .Some(jump) = dead.checker.jumping_statement(block) else { return }
+    dead.judge_rest_of(block.Stmts().at(jump))
+    for i in jump + 1..block.Stmts().len() { dead.report_statement(block.Stmts().at(i)) }
 }
 
-@overflow(wrap)
-pub fn CheckerPtr_deadLogicOperand_f1(env: u32, e: rt.Iface) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let (leaves, c) = (rt.Ptr<(rt.Ptr<rt.Func>, check.CheckerPtr)> { h: env }).get()
-    let (b, ok) = syntax.BinaryPtr.narrow(e)
-    if ok && (b.Op() == syntax.AND || b.Op() == syntax.OR) && !b.X().is_nil() && !b.Y().is_nil() {
-        gen.call_Expr(leaves.get(), b.X())
-        gen.call_Expr(leaves.get(), b.Y())
-        return
-    }
-    c.unreachable(e, syntax.StartPos(e))
+/// Reports the right operand of `true || y` or `false && y`, only after a literal, not after a constant. The operands of
+/// each `&&` and `||` in it are reported on their own.
+priv fn DeadCode.judge_right_operand(mut dead: DeadCode, x: syntax.BinaryPtr) needs { rt.Go } {
+    if !check.is_and_or(x) || x.Y().is_nil() || dead.conditions.get(x) { return }
+    let .BoolLit(left) = syntax.node(check.unchecked(x.X())) else { return }
+    if left.Val() != (x.Op() == syntax.OR) { return }
+    dead.report_operands(x.Y())
+    dead.cover(x.Y())
 }
 
-@overflow(wrap)
-pub fn CheckerPtr.markBlockDead(c: check.CheckerPtr, b: syntax.BlockPtr) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    if c.deadBlocks().is_nil() {
-        c.set_deadBlocks(rt.Map.make<syntax.BlockPtr, bool>(0))
-    }
-    c.deadBlocks().set(b, true)
+priv fn DeadCode.report_operands(mut dead: DeadCode, x: rt.Iface) needs { rt.Go } {
+    if syntax.node(x) is .Binary(b) && check.is_and_or(b) && !b.X().is_nil() && !b.Y().is_nil() {
+        dead.report_operands(b.X())
+        dead.report_operands(b.Y())
+    } else { dead.report(syntax.StartPos(x)) }
 }
 
-// unreachableWarnings reports the unreachable code of block b, which
-// isn't in code reported already.
-@overflow(wrap)
-pub fn CheckerPtr.unreachableWarnings(c: check.CheckerPtr, b: syntax.BlockPtr) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    if c.deadBlocks().get(b) {
-        return
-    }
-    let i = c.jumpingStmt(b)
-    if i < 0 {
-        return
-    }
-    c.partlyDead(b.Stmts().at(i))
-    let items = b.Stmts().from(i + 1)
-    for index in 0i64..items.len() {
-        let s = items.at(index)
-        c.deadStmt(s)
-    }
+/// Reports the safe call `x` if its selector can't run, because it is on a safe call whose selector never completes:
+/// `x?.also { throw it }?.hashCode()`. It is reported at the first selector that can't run, with the safe calls on it.
+priv fn DeadCode.judge_selector(mut dead: DeadCode, x: rt.Iface) needs { rt.Go } {
+    if dead.selectors.get(x) { return }
+    let .Some(first) = dead.dead_selector(x) else { return }
+    while dead.dead_selector(check.unchecked(first.X())) is .Some(earlier) { first = earlier }
+    dead.cover_selectors(x)
+    dead.report(position_of_safe_call(first))
 }
 
-// deadSelector reports safe call e, if its selector can't run, as kotlinc
-// does: its receiver is a safe call whose selector never completes, which
-// only that selector's value gets to, as x?.also { throw it }?.hashCode(),
-// at the first selector that can't run. The safe calls on e are reported
-// with it, and e isn't if code reported already has it.
-@overflow(wrap)
-pub fn CheckerPtr.deadSelector(c: check.CheckerPtr, e: rt.Iface) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    if c.deadSels().get(e) {
-        return
-    }
-    let m: syntax.MemberPtr = syntax.MemberPtr {}
-    match syntax.node(e) {
-        .Call(x) => {
-            if !x.Invoke() {
-                let (t3_, _) = syntax.MemberPtr.narrow(x.Fun())
-                m = t3_
-            }
-        }
-        .Member(x) => {
-            m = x
-        }
-        _ => {}
-    }
-    if m.is_nil() || (!m.Safe()) || (!c.safeSelectorJumps(m.X())) {
-        return
-    }
-    let p = check.safePos(m)
-    let x = check.unchecked(m.X())
-    loop {
-        let r#in: syntax.MemberPtr = syntax.MemberPtr {}
-        match syntax.node(x) {
-            .Call(y) => {
-                let (t6_, _) = syntax.MemberPtr.narrow(y.Fun())
-                r#in = t6_
-            }
-            .Member(y) => {
-                r#in = y
-            }
-            _ => {}
-        }
-        if r#in.is_nil() || (!r#in.Safe()) || (!c.safeSelectorJumps(r#in.X())) {
-            break
-        }
-        p = check.safePos(r#in)
-        x = check.unchecked(r#in.X())
-    }
-    c.markSelectors(e)
-    c.unreachable(e, p)
+/// The member that `x` selects, if it is a safe call and the selector can't run.
+priv fn DeadCode.dead_selector(dead: DeadCode, x: rt.Iface) -> Option<syntax.MemberPtr> needs { rt.Go } {
+    let m = check.selected_member(x)?
+    if m.Safe() && dead.checker.safe_selector_jumps(m.X()) { .Some(m) } else { .None }
 }
 
-// deadDoWhileCond reports the condition of do-while loop s if its body
-// always jumps, but not by a continue of s, which goes to the condition.
-@overflow(wrap)
-pub fn CheckerPtr.deadDoWhileCond(c: check.CheckerPtr, s: syntax.WhilePtr) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let frame_ = rt.frame(2)
-    defer { rt.unframe(frame_) }
-    if c.deadBlocks().get(s.Body()) || c.jumpingStmt(s.Body()) < 0 {
-        return
-    }
-    let cont = rt.Ptr.at<bool>(frame_.at, false)
-    syntax.Inspect(s.Body().as_node(), { n => check.CheckerPtr_deadDoWhileCond_visit(s, cont, n) })
-    if !cont.get() {
-        let t1_ = syntax.StartPos(s.Cond())
-        c.unreachable(s.Cond(), t1_)
-        c.markDead(s.Cond())
-    }
+/// Where the `?.` is, if it is right before the name.
+priv fn position_of_safe_call(m: syntax.MemberPtr) -> syntax.Pos needs { rt.Go } {
+    if m.P_Col() > 2 { syntax.Pos { Line: m.P_Line(), Col: m.P_Col() - 2 } } else { m.P() }
 }
 
-@overflow(wrap)
-pub fn CheckerPtr_deadDoWhileCond_visit(s: syntax.WhilePtr, cont: rt.Ptr<bool>, n: rt.Iface) -> bool needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    if syntax.node(n) is .Jump(j) && j.Kind() == syntax.CONTINUE && rt.iface_eq(j.Loop(), s.as_node()) {
-        cont.set(true)
-    }
-    return !cont.get()
+/// Reports the condition of a `do` loop whose body always jumps, but not with a `continue`, which goes to the condition.
+priv fn DeadCode.judge_condition_of_do(mut dead: DeadCode, loop_: syntax.WhilePtr) needs { rt.Go } {
+    if dead.blocks.get(loop_.Body()) || !dead.checker.block_jumps(loop_.Body()) || has_continue(loop_) { return }
+    dead.report_expression(loop_.Cond())
 }
 
-// deadWhileBody reports while loop s, at its start, if its condition is
-// false, whose body never runs: as kotlinc, only the literal.
-@overflow(wrap)
-pub fn CheckerPtr.deadWhileBody(c: check.CheckerPtr, s: syntax.WhilePtr) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    if syntax.node(check.unchecked(s.Cond())) is .BoolLit(l) && (!l.Val()) && (!c.deadBlocks().get(s.Body())) {
-        c.unreachable(s.as_node(), s.P())
-        c.markDead(s.Body().as_node())
-    }
+priv fn has_continue(loop_: syntax.WhilePtr) -> bool needs { rt.Go } {
+    let found = false
+    syntax.Inspect(loop_.Body().as_node(), { n =>
+        if syntax.node(n) is .Jump(jump) && jump.Kind() == syntax.CONTINUE && rt.iface_eq(jump.Loop(), loop_.as_node()) { found = true }
+        !found
+    })
+    found
 }
 
-// unreachable reports the code that can't run at p: node n, a statement,
-// an expression or a declaration, or nil where kotlinc reports what isn't
-// written, as a lambda's implicit return, at its closing brace.
-@overflow(wrap)
-pub fn CheckerPtr.unreachable(c: check.CheckerPtr, n: rt.Iface, p: syntax.Pos) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    if p.Line > 0 && c.u().extraWarnings() {
-        c.warnf(p, rt.text("UNREACHABLE_CODE"), rt.text("unreachable code"), rt.Slice<rt.Iface> {})
-    }
+/// Reports `while (false)`, only with the literal.
+priv fn DeadCode.judge_body_of_while(mut dead: DeadCode, loop_: syntax.WhilePtr) needs { rt.Go } {
+    let .BoolLit(condition) = syntax.node(check.unchecked(loop_.Cond())) else { return }
+    if condition.Val() || dead.blocks.get(loop_.Body()) { return }
+    dead.report(loop_.P())
+    dead.cover(loop_.Body().as_node())
 }
 
-// markDead marks the blocks in n as unreachable code, reported already.
-@overflow(wrap)
-pub fn CheckerPtr.markDead(c: check.CheckerPtr, n: rt.Iface) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    syntax.Inspect(n, { n => check.CheckerPtr_markDead_visit(c, n) })
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_markDead_visit(c: check.CheckerPtr, n: rt.Iface) -> bool needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    match syntax.node(n) {
-        .Call(n) => {
-            c.markSelector(n.as_node())
-        }
-        .Member(n) => {
-            c.markSelector(n.as_node())
-        }
-        .Block(n) => {
-            c.markBlockDead(n)
-        }
-        .Binary(n) => {
-            if n.Op() == syntax.AND || n.Op() == syntax.OR {
-                if c.deadLogic().is_nil() {
-                    c.set_deadLogic(rt.Map.make<syntax.BinaryPtr, bool>(0))
-                }
-                c.deadLogic().set(n, true)
-            }
-        }
-        .ClassDecl(n) => {
-            if c.deadClasses().is_nil() {
-                c.set_deadClasses(rt.Map.make<syntax.ClassDeclPtr, bool>(0))
-            }
-            c.deadClasses().set(n, true)
-        }
-        _ => {}
-    }
-    return true
-}
-
-@overflow(wrap)
-pub fn CheckerPtr.markSelector(c: check.CheckerPtr, e: rt.Iface) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    if c.deadSels().is_nil() {
-        c.set_deadSels(rt.Map.make<rt.Iface, bool>(0))
-    }
-    c.deadSels().set(e, true)
-}
-
-// jumpingStmt returns the index of the statement of block b that always
-// jumps in kotlinc's graph, by kc's judgment (stmtJumps) or not: x::f of
-// an x that jumps, an object expression whose superclass's constructor
-// call jumps. A loop is one only if kc found it never ends. It returns -1
-// if there is none. Past the statement kc found jumps, it looks on only
-// if that one doesn't in kotlinc's graph: val v = try { f() } catch (e:
-// E) { return } is of type Nothing where f() is ambiguous, but only
-// reading v jumps there.
-@overflow(wrap)
-pub fn CheckerPtr.jumpingStmt(c: check.CheckerPtr, b: syntax.BlockPtr) -> i64 needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let frame_ = rt.frame(3)
-    defer { rt.unframe(frame_) }
-    let n = b.Stmts().len()
-    let j = rt.Ptr.at<i64>(frame_.at, -1i64)
-    let (k, ok) = c.blockJumps().get2(b)
-    if ok && c.stmtCFGJumps(b.Stmts().at(k)) {
-        let t1_ = k + 1
-        let t2_ = k
-        n = t1_
-        j.set(t2_)
-    } else if ok {
-        j.set(k)
-    }
-    return { let values_ = b.Stmts().sub(0, n); let context_ = (j, b, c); values_.find_index({ item => check.CheckerPtr_jumpingStmt_f1(context_, item) }) }
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_jumpingStmt_f1(captured: (rt.Ptr<i64>, syntax.BlockPtr, check.CheckerPtr), s: rt.Iface) -> bool needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let (j, b, c) = captured
-    let (_, r#loop) = syntax.WhilePtr.narrow(s)
-    return ((!r#loop) || (j.get() >= 0 && rt.iface_eq(s, b.Stmts().at(j.get())))) && c.stmtCFGJumps(s)
-}
-
-// stmtCFGJumps reports whether statement s, which kc found always jumps,
-// does so in kotlinc's control flow graph too (see cfgJumps). A loop kc
-// found never ends is trusted.
-@overflow(wrap)
-pub fn CheckerPtr.stmtCFGJumps(c: check.CheckerPtr, s: rt.Iface) -> bool needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    match syntax.node(s) {
+/// Reports the part of a statement that always jumps which can't run.
+priv fn DeadCode.judge_rest_of(mut dead: DeadCode, statement: rt.Iface) needs { rt.Go } {
+    let c = dead.checker
+    match syntax.node(statement) {
         .ExprStmt(s) => {
-            return c.cfgJumps(s.X(), false)
-        }
-        .VarStmt(s) => {
-            return s.Delegate().is_nil() && { let t2_ = check.declaredNotNothing(s); c.cfgJumps(s.Init(), t2_) }
-        }
-        .Destructure(s) => {
-            return c.cfgJumps(s.Init(), false)
-        }
-        .Assign(s) => {
-            return c.assignJumps(s)
-        }
-        .For(s) => {
-            return c.cfgJumps(s.Range(), false)
-        }
-        .While(_) => {
-            return true
-        }
-        _ => {}
-    }
-    return false
-}
-
-// cfgJumps reports whether evaluating e always jumps as kotlinc's control
-// flow graph has it, which jumps differs from: there, x as Nothing doesn't
-// jump, nor does x!! where an expected type, as of val y: Int = null!!,
-// gives it that type instead of Nothing. expected is set when e has one.
-@overflow(wrap)
-pub fn CheckerPtr.cfgJumps(c: check.CheckerPtr, e: rt.Iface, expected: bool) -> bool needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    if e.is_nil() {
-        return false
-    }
-    match syntax.node(e) {
-        .As(e) => {
-            return c.cfgJumps(e.X(), false)
-        }
-        .NotNull(e) => {
-            if expected {
-                return c.cfgJumps(e.X(), false)
-            }
-        }
-        .If(e) => {
-            // Its branches don't get its expected type.
-            return c.cfgJumps(e.Cond(), false) || (!e.Else().is_nil() && c.blockCFGJumps(e.Then()) && c.blockCFGJumps(e.Else()))
-        }
-        .When(e) => {
-            if c.cfgJumps(e.Subject(), false) {
-                return true
-            }
-            let exhaustive = c.coveredWhens().get(e)
-            let items = e.Branches()
-            for index in 0i64..items.len() {
-                let br = items.at(index)
-                exhaustive = exhaustive || (br.Else() && br.Guard().is_nil())
-                if !c.blockCFGJumps(br.Body()) {
-                    return false
-                }
-            }
-            return exhaustive
-        }
-        .Try(e) => {
-            if c.blockCFGJumps(e.Finally()) {
-                return true
-            }
-            if !c.blockCFGJumps(e.Body()) {
-                return false
-            }
-            let items = e.Catches()
-            for index in 0i64..items.len() {
-                let ct = items.at(index)
-                if !c.blockCFGJumps(ct.Body()) {
-                    return false
-                }
-            }
-            return true
-        }
-        .Checked(e) => {
-            return c.cfgJumps(e.X(), expected)
-        }
-        .Binary(e) => {
-            if e.Op() == syntax.ELVIS && !e.X().is_nil() && !e.Y().is_nil() {
-                // Not by its type: x?.also { throw it }?.hashCode() ?: fail()
-                // never completes, (if (b) null else fail()) ?: fail() does.
-                return c.cfgJumps(e.X(), false) || c.elvisJumps(e.as_node())
-            }
-            let t = (syntax.ExprBasePtr { h: e.h }).Type()
-            if t.K == types.Nothing && (!t.N) {
-                return true
-            }
-            return c.operandJumps(e.as_node())
-        }
-        .Lambda(e) => {
-            return !e.Ref().is_nil() && c.operandJumps(e.as_node())
-        }
-        // x::f, not a lambda
-        .Jump(_) | .Call(_) | .Member(_) | .Index(_) | .Unary(_) | .Is(_) | .StringLit(_) | .Ident(_) | .This(_) | .ObjectExpr(_) => {
-        }
-        _ => {
-            // A variable of type Nothing too: reading it jumps.
-            return false
-        }
-    }
-    // not judged: a lambda, an object expression, ...
-    let t = gen.m_Type(e)
-    if t.K == types.Nothing && (!t.N) {
-        return true
-    }
-    return c.operandJumps(e)
-}
-
-// declaredNotNothing reports whether variable s is declared with a type
-// other than Nothing, which its initializer has as expected type.
-@overflow(wrap)
-pub fn declaredNotNothing(s: syntax.VarStmtPtr) -> bool needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    return !s.Type().is_nil() && (s.Sym().is_nil() || s.Sym().Type_K() != types.Nothing)
-}
-
-// assignJumps reports whether assignment s always jumps before it
-// assigns. Its value has the target's type as expected type.
-@overflow(wrap)
-pub fn CheckerPtr.assignJumps(c: check.CheckerPtr, s: syntax.AssignPtr) -> bool needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    match syntax.node(s.Target()) {
-        .Member(t) => {
-            if c.cfgJumps(t.X(), false) {
-                return true
-            }
-        }
-        .Index(t) => {
-            if c.cfgJumps(t.X(), false) || ((!check.hasSafeCall(t.X())) && c.anyCFGJumps(t.Args())) {
-                return true
-            }
-        }
-        _ => {}
-    }
-    return c.cfgJumps(s.Value(), true)
-}
-
-@overflow(wrap)
-pub fn CheckerPtr.anyCFGJumps(c: check.CheckerPtr, es: rt.Slice<rt.Iface>) -> bool needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    for index in 0i64..es.len() {
-        let e = es.at(index)
-        if c.cfgJumps(e, false) {
-            return true
-        }
-    }
-    return false
-}
-
-// blockCFGJumps reports whether block b, an if's or a when's branch or a
-// try's block or catch, always jumps (see cfgJumps). A loop does only if
-// kc found it never ends (jumpingStmt): while (true) { if (b) break } in
-// a try's block doesn't.
-@overflow(wrap)
-pub fn CheckerPtr.blockCFGJumps(c: check.CheckerPtr, b: syntax.BlockPtr) -> bool needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    return !b.is_nil() && c.jumpingStmt(b) >= 0
-}
-
-// elvisJumps reports whether e is an elvis x ?: y that never completes in
-// kotlinc's control flow graph, though it evaluates x: x only gives null
-// there (elvisLeftNull), and y always jumps (see cfgJumps).
-@overflow(wrap)
-pub fn CheckerPtr.elvisJumps(c: check.CheckerPtr, e: rt.Iface) -> bool needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let (x, ok) = syntax.BinaryPtr.narrow(check.unchecked(e))
-    return ok && x.Op() == syntax.ELVIS && !x.X().is_nil() && !x.Y().is_nil() && c.elvisLeftNull(x.X()) && c.cfgJumps(x.Y(), false)
-}
-
-// operandJumps reports whether evaluating e always jumps before e itself
-// is: an expression it always evaluates first jumps, as todo() in
-// todo().foo() or bar(todo()), as kotlinc's control flow graph has it
-// (see cfgJumps). That a lambda called in place jumps, as in
-// run { return }, doesn't count: the call is where it jumps from.
-@overflow(wrap)
-pub fn CheckerPtr.operandJumps(c: check.CheckerPtr, e: rt.Iface) -> bool needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    match syntax.node(e) {
-        .Call(e) => {
-            if e.Invoke() {
-                if c.cfgJumps(e.Fun(), false) {
-                    return true
-                }
-            } else {
-                if syntax.node(e.Fun()) is .Member(m) {
-                    if c.cfgJumps(m.X(), false) {
-                        return true
-                    }
-                    if check.hasSafeCall(m.as_node()) {
-                        return false
-                    }
-                }
-            }
-            let items = e.Args()
-            for index in 0i64..items.len() {
-                let a = items.at(index)
-                let (_, ok) = syntax.LambdaPtr.narrow(a)
-                if (!ok) && c.cfgJumps(a, false) {
-                    return true
-                }
-            }
-        }
-        .Member(e) => {
-            return c.cfgJumps(e.X(), false)
-        }
-        .Index(e) => {
-            return c.cfgJumps(e.X(), false) || ((!check.hasSafeCall(e.X())) && c.anyCFGJumps(e.Args()))
-        }
-        .Binary(e) => {
-            // true && y and false || y always evaluate y.
-            let (l, lit_) = syntax.BoolLitPtr.narrow(check.unchecked(e.X()))
-            let always = (e.Op() != syntax.AND && e.Op() != syntax.OR && e.Op() != syntax.ELVIS) || (lit_ && l.Val() == (e.Op() == syntax.AND))
-            return c.cfgJumps(e.X(), false) || (always && c.cfgJumps(e.Y(), false))
-        }
-        .Unary(e) => {
-            return c.cfgJumps(e.X(), false)
-        }
-        .As(e) => {
-            return c.cfgJumps(e.X(), false)
-        }
-        .Is(e) => {
-            return c.cfgJumps(e.X(), false)
-        }
-        .NotNull(e) => {
-            return c.cfgJumps(e.X(), false)
-        }
-        .StringLit(e) => {
-            let items = e.Parts()
-            for index in 0i64..items.len() {
-                let p = items.at(index)
-                if c.cfgJumps(p.X, false) {
-                    return true
-                }
-            }
-        }
-        .Checked(e) => {
-            return c.operandJumps(e.X())
-        }
-        .Lambda(e) => {
-            // (break)::toString: the receiver is evaluated first.
-            let r = e.Ref()
-            if !r.is_nil() {
-                return (!r.X().is_nil() && c.cfgJumps(r.X(), false)) || (!r.BoundExpr().is_nil() && c.cfgJumps(r.BoundExpr(), false))
-            }
-        }
-        .ObjectExpr(e) => {
-            // object : Foo(todo()) {}: the superclass's constructor call.
-            return !e.Decl().is_nil() && !c.superCallJumps(e.Decl()).is_nil()
-        }
-        _ => {}
-    }
-    return false
-}
-
-// superCallJumps returns the call of class d's superclass's constructor
-// in its header, B(x), if an argument of it always jumps, or nil.
-@overflow(wrap)
-pub fn CheckerPtr.superCallJumps(c: check.CheckerPtr, d: syntax.ClassDeclPtr) -> syntax.CallPtr needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let items = d.Supers()
-    for index in 0i64..items.len() {
-        let st = items.at(index)
-        if !st.Call().is_nil() && c.operandJumps(st.Call().as_node()) {
-            return st.Call()
-        }
-    }
-    return syntax.CallPtr {}
-}
-
-// elvisLeftNull reports whether the left operand l of an elvis only ever
-// gives null in kotlinc's control flow graph, which has the edge from l
-// to the elvis's value dead: l is a safe call whose selector never
-// completes (safeSelectorJumps), from which only the receiver's null gets
-// to the right operand, or l's type is Nothing?, as null's, but not as
-// an if's, a when's or a try's, which kotlinc only infers with the
-// elvis's.
-@overflow(wrap)
-pub fn CheckerPtr.elvisLeftNull(c: check.CheckerPtr, l: rt.Iface) -> bool needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let l = l
-    l = check.unchecked(l)
-    if c.safeSelectorJumps(l) {
-        return true
-    }
-    match syntax.node(l) {
-        .If(_) | .When(_) | .Try(_) => {
-            return false
-        }
-        _ => {}
-    }
-    let t = gen.m_Type(l)
-    return t.K == types.Null || (t.K == types.Nothing && t.N)
-}
-
-// safeSelectorJumps reports whether e is a safe call whose selector never
-// completes in kotlinc's control flow graph: a call of type Nothing, or
-// one that calls a lambda it takes at least once that always jumps, as
-// x?.also { throw it }, or a safe call on such a safe call, which only
-// that selector gets to: x?.also { throw it }?.hashCode().
-@overflow(wrap)
-pub fn CheckerPtr.safeSelectorJumps(c: check.CheckerPtr, e: rt.Iface) -> bool needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let m: syntax.MemberPtr = syntax.MemberPtr {}
-    let call: syntax.CallPtr = syntax.CallPtr {}
-    match syntax.node(check.unchecked(e)) {
-        .Call(x) => {
-            let (mm, ok) = syntax.MemberPtr.narrow(x.Fun())
-            if (!ok) || x.Invoke() {
-                return false
-            }
-            let t3_ = mm
-            let t4_ = x
-            m = t3_
-            call = t4_
-        }
-        .Member(x) => {
-            m = x
-        }
-        _ => {
-            return false
-        }
-    }
-    if !m.Safe() {
-        return false
-    }
-    if c.safeSelectorJumps(m.X()) {
-        return true
-    }
-    return !call.is_nil() && c.inPlaceJumps(call)
-}
-
-// inPlaceJumps reports whether call x passes a lambda that always jumps,
-// out of it, to a parameter its callee's contract says it calls at least
-// once, callsInPlace(f, EXACTLY_ONCE) or AT_LEAST_ONCE: kotlinc's graph
-// has the call's end after the lambda's.
-@overflow(wrap)
-pub fn CheckerPtr.inPlaceJumps(c: check.CheckerPtr, x: syntax.CallPtr) -> bool needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let f = x.Sym()
-    if f.is_nil() || (f.Once().is_nil() && f.AtLeastOnce().is_nil()) {
-        return false
-    }
-    let items = x.Args()
-    for k in 0i64..items.len() {
-        let a = items.at(k)
-        let (l, ok) = syntax.LambdaPtr.narrow(check.unchecked(a))
-        if (!ok) || !l.Ref().is_nil() || l.Anon() || l.Body().is_nil() {
-            continue
-        }
-        let i = k
-        if !x.ArgMap().is_nil() {
-            if k >= x.ArgMap().len() {
-                continue
-            }
-            i = x.ArgMap().at(k)
-        }
-        let once = i >= 0 && ((i < f.Once().len() && f.Once().at(i)) || (i < f.AtLeastOnce().len() && f.AtLeastOnce().at(i)))
-        if once && c.blockCFGJumps(l.Body()) && (!check.returnsTo(l)) {
-            return true
-        }
-    }
-    return false
-}
-
-// returnsTo reports whether lambda l's body returns from l, return@label,
-// which completes it.
-@overflow(wrap)
-pub fn returnsTo(l: syntax.LambdaPtr) -> bool needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let frame_ = rt.frame(2)
-    defer { rt.unframe(frame_) }
-    let found = rt.Ptr.at<bool>(frame_.at, false)
-    syntax.Inspect(l.Body().as_node(), { n => check.returnsTo_visit(l, found, n) })
-    return found.get()
-}
-
-@overflow(wrap)
-pub fn returnsTo_visit(l: syntax.LambdaPtr, found: rt.Ptr<bool>, n: rt.Iface) -> bool needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    if syntax.node(n) is .Jump(j) && j.Kind() == syntax.RETURN && j.Lambda() == l {
-        found.set(true)
-    }
-    return !found.get()
-}
-
-// safePos returns where safe call m's ?. is, which kotlinc reports its
-// selector at: before its name, where it is written.
-@overflow(wrap)
-pub fn safePos(m: syntax.MemberPtr) -> syntax.Pos needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    if m.P_Col() > 2 {
-        return syntax.Pos { Line: m.P_Line(), Col: m.P_Col() - 2 }
-    }
-    return m.P()
-}
-
-// markSelectors marks the calls and member accesses in n as in code
-// reported as unreachable, which deadSelector doesn't judge.
-@overflow(wrap)
-pub fn CheckerPtr.markSelectors(c: check.CheckerPtr, n: rt.Iface) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    syntax.Inspect(n, { n => check.CheckerPtr_markSelectors_visit(c, n) })
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_markSelectors_visit(c: check.CheckerPtr, n: rt.Iface) -> bool needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    match syntax.node(n) {
-        .Call(n) => {
-            c.markSelector(n.as_node())
-        }
-        .Member(n) => {
-            c.markSelector(n.as_node())
-        }
-        _ => {}
-    }
-    return true
-}
-
-// partlyDead reports the part of statement s, which always jumps, that
-// can't run.
-@overflow(wrap)
-pub fn CheckerPtr.partlyDead(c: check.CheckerPtr, s: rt.Iface) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let report = false
-    let t1_ = s
-    match syntax.node(t1_) {
-        .ExprStmt(s) => {
-            match syntax.node(s.X()) {
+            let is_partly_dead = match syntax.node(s.X()) {
                 .If(x) => {
-                    if c.cfgJumps(x.Cond(), false) {
-                        c.deadOperation(x.Cond())
-                        c.deadBlock(x.Then())
-                        c.deadBlock(x.Else())
+                    if c.always_jumps(x.Cond(), false) {
+                        dead.judge_rest_of_condition(x.Cond())
+                        dead.report_block(x.Then())
+                        dead.report_block(x.Else())
                     }
                     return
                 }
                 .When(x) => {
-                    if c.cfgJumps(x.Subject(), false) {
-                        c.deadOperation(x.Subject())
-                        c.deadBranches(x)
+                    if c.always_jumps(x.Subject(), false) {
+                        dead.judge_rest_of_condition(x.Subject())
+                        dead.report_branches(x)
                     }
                     return
                 }
-                .Jump(x) => {
-                    // return todo(), but not return null!!, whose null!! takes
-                    // the function's return type, if it isn't Unit.
-                    report = c.cfgJumps(x.X(), true)
-                }
-                _ => {
-                    report = c.operandJumps(s.X())
-                    // An elvis that never completes isn't reported, only
-                    // the code after it.
-                }
+                // `return todo()`, but not `return null!!`, which gets the type that the function returns.
+                .Jump(x) => c.always_jumps(x.X(), true)
+                _ => c.operand_jumps(s.X())
             }
-        }
-        .While(s) => {
-            report = (!s.Do()) && c.cfgJumps(s.Cond(), false)
+            // Of an elvis that always jumps, kotlinc only reports the code after it.
+            if is_partly_dead {
+                // `x::f` starts at `x`.
+                let at = if syntax.node(s.X()) is .Lambda(x) && !x.Ref().is_nil() && !x.Ref().X().is_nil() { syntax.StartPos(x.Ref().X()) } else { c.start_of_rest(s.X()) }
+                dead.cover_selectors(statement)
+                dead.report(at)
+            }
         }
         _ => {
-            let s = t1_
-            // not one that never ends
-            report = c.stmtCFGJumps(s)
+            // Not a loop that never ends.
+            let is_partly_dead = if syntax.node(statement) is .While(x) { !x.Do() && c.always_jumps(x.Cond(), false) } else { c.statement_jumps(statement) }
+            if !is_partly_dead { return }
+            dead.cover_selectors(statement)
+            dead.report(syntax.StmtPos(statement))
         }
-    }
-    if report {
-        let p = syntax.StmtPos(s)
-        let (es, ok) = syntax.ExprStmtPtr.narrow(s)
-        if ok {
-            let (l, ok) = syntax.LambdaPtr.narrow(es.X())
-            if ok && !l.Ref().is_nil() && !l.Ref().X().is_nil() {
-                p = syntax.StartPos(l.Ref().X())
-                // x::f, which starts at x
-            } else {
-                p = c.deadFrom(es.X())
-            }
-        }
-        c.markSelectors(s)
-        c.unreachable(s, p)
     }
 }
 
-// deadStmt reports statement s, which can't run.
-@overflow(wrap)
-pub fn CheckerPtr.deadStmt(c: check.CheckerPtr, s: rt.Iface) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    if syntax.node(s) is .ExprStmt(es) {
-        match syntax.node(es.X()) {
+/// Reports the rest of `x`, the condition of an `if` or the subject of a `when`, if an operand of it always jumps: `x == 2`
+/// for an `x` of type `Nothing`. But not `x` itself, or the `&&` of `true && break`.
+priv fn DeadCode.judge_rest_of_condition(mut dead: DeadCode, x: rt.Iface) needs { rt.Go } {
+    if syntax.node(check.unchecked(x)) is .Binary(b) && is_short_circuit(b) || !dead.checker.operand_jumps(x) { return }
+    dead.cover_selectors(x)
+    dead.report(dead.checker.start_of_rest(x))
+}
+
+priv fn is_short_circuit(x: syntax.BinaryPtr) -> bool needs { rt.Go } { check.is_and_or(x) || x.Op() == syntax.ELVIS }
+
+/// Where the part of `x` that can't run starts, as kotlinc reports it: at the operator of a binary expression, or at the
+/// dot of `x.f(todo())` or `todo().f()`. If only an operand of the left operand jumps, it is in that. Otherwise it is the
+/// start of `x`.
+priv fn CheckerPtr.start_of_rest(c: check.CheckerPtr, x: rt.Iface) -> syntax.Pos needs { rt.Go } {
+    let inner = check.unchecked(x)
+    let (left, operator_) = match syntax.node(inner) {
+        .Binary(b) => if is_short_circuit(b) { (rt.Iface {}, syntax.Pos {}) } else { (b.X(), b.P()) }
+        _ => match check.selected_member(inner) {
+            .Some(m) => if m.Safe() { (rt.Iface {}, syntax.Pos {}) } else { (m.X(), m.Dot()) }
+            .None => (rt.Iface {}, syntax.Pos {})
+        }
+    }
+    if left.is_nil() || operator_.Line == 0 { return syntax.StartPos(x) }
+    if c.always_jumps(left, false) && c.operand_jumps(left) { c.start_of_rest(left) } else { operator_ }
+}
+
+/// Reports a statement that can't run.
+priv fn DeadCode.report_statement(mut dead: DeadCode, statement: rt.Iface) needs { rt.Go } {
+    if syntax.node(statement) is .ExprStmt(s) {
+        match syntax.node(s.X()) {
             .If(x) => {
-                let t2_ = syntax.StartPos(x.Cond())
-                c.unreachable(x.Cond(), t2_)
-                c.markDead(x.Cond())
-                c.deadBlock(x.Then())
-                c.deadBlock(x.Else())
+                dead.report_expression(x.Cond())
+                dead.report_block(x.Then())
+                dead.report_block(x.Else())
                 return
             }
             .When(x) => {
-                if !x.Subject().is_nil() {
-                    let t3_ = syntax.StartPos(x.Subject())
-                    c.unreachable(x.Subject(), t3_)
-                    c.markDead(x.Subject())
-                }
-                c.deadBranches(x)
+                if !x.Subject().is_nil() { dead.report_expression(x.Subject()) }
+                dead.report_branches(x)
                 return
             }
             _ => {}
         }
     }
-    c.markDead(s)
-    let t4_ = s
-    match syntax.node(t4_) {
-        .LocalClass(s) => {
-            c.unreachable(s.Decl().as_node(), s.Decl().P())
-        }
-        _ => {
-            let s = t4_
-            c.unreachable(s, syntax.StmtPos(s))
-        }
-    }
-    c.deadDelegates(s)
+    dead.cover(statement)
+    if syntax.node(statement) is .LocalClass(s) { dead.report(s.Decl().P()) } else { dead.report(syntax.StmtPos(statement)) }
+    dead.report_delegates(statement)
 }
 
-// deadBlock reports the statements of block b, which can't run.
-@overflow(wrap)
-pub fn CheckerPtr.deadBlock(c: check.CheckerPtr, b: syntax.BlockPtr) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    if b.is_nil() {
-        return
-    }
-    c.markBlockDead(b)
-    let items = b.Stmts()
-    for index in 0i64..items.len() {
-        let s = items.at(index)
-        c.deadStmt(s)
-    }
+priv fn DeadCode.report_expression(mut dead: DeadCode, x: rt.Iface) needs { rt.Go } {
+    dead.report(syntax.StartPos(x))
+    dead.cover(x)
 }
 
-// deadBranches reports the branches of when x, which can't run.
-@overflow(wrap)
-pub fn CheckerPtr.deadBranches(c: check.CheckerPtr, x: syntax.WhenPtr) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let items = x.Branches()
-    for index in 0i64..items.len() {
-        let br = items.at(index)
-        let items = br.Conds()
-        for index in 0i64..items.len() {
-            let cond = items.at(index)
-            if !cond.X.is_nil() {
-                c.unreachable(cond.X, syntax.StartPos(cond.X))
-                c.markDead(cond.X)
-            } else {
-                c.unreachable(rt.Iface {}, cond.P)
-            }
+/// Reports each statement of a block that can't run.
+priv fn DeadCode.report_block(mut dead: DeadCode, block: syntax.BlockPtr) needs { rt.Go } {
+    if block.is_nil() { return }
+    dead.blocks.set(block, true)
+    for i in 0..block.Stmts().len() { dead.report_statement(block.Stmts().at(i)) }
+}
+
+/// Reports the branches of a `when` that can't run.
+priv fn DeadCode.report_branches(mut dead: DeadCode, x: syntax.WhenPtr) needs { rt.Go } {
+    for i in 0..x.Branches().len() {
+        let branch = x.Branches().at(i)
+        for k in 0..branch.Conds().len() {
+            let condition = branch.Conds().at(k)
+            if condition.X.is_nil() { dead.report(condition.P) } else { dead.report_expression(condition.X) }
         }
-        if !br.Guard().is_nil() {
-            c.markDead(br.Guard())
-        }
-        c.deadBlock(br.Body())
+        dead.cover(branch.Guard())
+        dead.report_block(branch.Body())
     }
 }
 
-// deadDelegates reports each property delegate in statement s, which
-// can't run, as kotlinc does, at its start: val x by lazy { }, in a
-// lambda, a local class or function or an object expression too.
-@overflow(wrap)
-pub fn CheckerPtr.deadDelegates(c: check.CheckerPtr, s: rt.Iface) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let frame_ = rt.frame(5)
-    defer { rt.unframe(frame_) }
-    let seen = rt.Map.make<syntax.ClassDeclPtr, bool>(0)
-    let members = rt.Ptr.at<rt.Func>(frame_.at, rt.Func {})
-    members.set(rt.Func.of(9, rt.Ptr.at<(rt.Map<syntax.ClassDeclPtr, bool>, check.CheckerPtr, rt.Ptr<rt.Func>)>(frame_.at + 1, (seen, c, members)).h))
-    // walkCode enters the local classes and object expressions in the
-    // code it walks; syntax.Inspect doesn't.
-    let see = rt.Func.of(40, rt.Ptr.at<(check.CheckerPtr, rt.Ptr<rt.Func>)>(frame_.at + 3, (c, members)).h)
-    syntax.Inspect(s, { n => check.CheckerPtr_deadDelegates_visit(see, n) })
+/// Reports each delegate of a property in a statement that can't run on its own, as kotlinc does: `lazy { }` of
+/// `val x by lazy { }`, also in a lambda, a local class or function, or an object expression.
+priv fn DeadCode.report_delegates(mut dead: DeadCode, statement: rt.Iface) needs { rt.Go } {
+    check.walk_node(statement, { n =>
+        match syntax.node(n) {
+            .VarStmt(s) => { if !s.Delegate().is_nil() { dead.report(syntax.StartPos(s.Delegate())) } }
+            .LocalClass(s) => { dead.report_delegates_of_class(s.Decl()) }
+            .ObjectExpr(x) => { dead.report_delegates_of_class(x.Decl()) }
+            _ => {}
+        }
+        true
+    })
 }
 
-@overflow(wrap)
-pub fn CheckerPtr_deadDelegates_f1(env: u32, d: syntax.ClassDeclPtr) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let (seen, c, members) = (rt.Ptr<(rt.Map<syntax.ClassDeclPtr, bool>, check.CheckerPtr, rt.Ptr<rt.Func>)> { h: env }).get()
-    if d.is_nil() || seen.get(d) {
-        return
-    }
-    seen.set(d, true)
-    let items = d.Members()
-    for index in 0i64..items.len() {
-        let m = items.at(index)
-        match syntax.node(m) {
-            .PropDecl(m) => {
-                if !m.DelegateOf().is_nil() && !m.Init().is_nil() {
-                    let t5_ = syntax.StartPos(m.Init())
-                    c.unreachable(m.Init(), t5_)
-                }
-            }
-            .ClassDecl(m) => {
-                gen.call_ClassDeclPtr(members.get(), m)
-            }
+priv fn DeadCode.report_delegates_of_class(mut dead: DeadCode, d: syntax.ClassDeclPtr) needs { rt.Go } {
+    if d.is_nil() { return }
+    for i in 0..d.Members().len() {
+        match syntax.node(d.Members().at(i)) {
+            .PropDecl(m) => { if !m.DelegateOf().is_nil() && !m.Init().is_nil() { dead.report(syntax.StartPos(m.Init())) } }
+            .ClassDecl(m) => { dead.report_delegates_of_class(m) }
             _ => {}
         }
     }
 }
 
-@overflow(wrap)
-pub fn CheckerPtr_deadDelegates_f2(env: u32, n: rt.Iface) -> bool needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let (c, members) = (rt.Ptr<(check.CheckerPtr, rt.Ptr<rt.Func>)> { h: env }).get()
-    match syntax.node(n) {
-        .VarStmt(n) => {
-            if !n.Delegate().is_nil() {
-                let t7_ = syntax.StartPos(n.Delegate())
-                c.unreachable(n.Delegate(), t7_)
-            }
+/// Reports an initializer or a delegate of a property that can't run: at its start and, for a lambda or a call that ends
+/// with one, at the closing brace of that. An object expression is also reported in the properties that have such a
+/// lambda: at its closing brace, and at the start of a call.
+priv fn DeadCode.report_initializer(mut dead: DeadCode, x: rt.Iface) needs { rt.Go } {
+    dead.report(syntax.StartPos(x))
+    if syntax.node(x) is .ObjectExpr(object_) && !object_.Decl().is_nil() {
+        for i in 0..object_.Decl().Members().len() {
+            let .PropDecl(m) = syntax.node(object_.Decl().Members().at(i)) else { continue }
+            let .Some(lambda) = trailing_lambda(m.Init()) else { continue }
+            if syntax.node(m.Init()) is .Call(_) { dead.report(syntax.StartPos(m.Init())) }
+            dead.report(lambda.Body().End())
         }
-        .LocalClass(n) => {
-            gen.call_ClassDeclPtr(members.get(), n.Decl())
-        }
-        .ObjectExpr(n) => {
-            gen.call_ClassDeclPtr(members.get(), n.Decl())
-        }
-        _ => {}
-    }
-    return true
+    } else if trailing_lambda(x) is .Some(lambda) { dead.report(lambda.Body().End()) }
+    dead.cover(x)
 }
 
-@overflow(wrap)
-pub fn CheckerPtr_deadDelegates_visit(see: rt.Func, n: rt.Iface) -> bool needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let frame_ = rt.frame(2)
-    defer { rt.unframe(frame_) }
-    let _ = gen.call_Iface__bool(see, n)
-    let d: syntax.ClassDeclPtr = syntax.ClassDeclPtr {}
-    match syntax.node(n) {
-        .LocalClass(n) => {
-            d = n.Decl()
-        }
-        .ObjectExpr(n) => {
-            d = n.Decl()
-        }
-        _ => {}
-    }
-    if !d.is_nil() {
-        check.walkCode(rt.slice_at<rt.Iface>(frame_.at, [d.as_node()]), see)
-    }
-    return true
-}
-
-// deadOperation reports e, an if's condition or a when's subject that
-// always jumps, if it jumps through an operand, after which the rest of
-// it can't run, as kotlinc does: x == 2 of an x of type Nothing, at the
-// ==, but not x itself, nor the && of true && break.
-@overflow(wrap)
-pub fn CheckerPtr.deadOperation(c: check.CheckerPtr, e: rt.Iface) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let (b, ok) = syntax.BinaryPtr.narrow(check.unchecked(e))
-    if ok && (b.Op() == syntax.AND || b.Op() == syntax.OR || b.Op() == syntax.ELVIS) {
-        return
-    }
-    if c.operandJumps(e) {
-        c.markSelectors(e)
-        c.unreachable(e, c.deadFrom(e))
-    }
-}
-
-// deadFrom returns where the part of expression e that can't run starts,
-// as kotlinc reports it: at the operator of a binary expression whose
-// left operand jumps as a whole, inside that operand if only its own
-// operand does, likewise at the dot of a member access or call, and
-// otherwise at e's start.
-@overflow(wrap)
-pub fn CheckerPtr.deadFrom(c: check.CheckerPtr, e: rt.Iface) -> syntax.Pos needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    if syntax.node(check.unchecked(e)) is .Binary(b) && b.Op() != syntax.AND && b.Op() != syntax.OR && b.Op() != syntax.ELVIS && !b.X().is_nil() && b.P_Line() > 0 {
-        if c.cfgJumps(b.X(), false) && c.operandJumps(b.X()) {
-            return c.deadFrom(b.X())
-        }
-        return b.P()
-    }
-    let m: syntax.MemberPtr = syntax.MemberPtr {}
-    match syntax.node(check.unchecked(e)) {
-        .Call(x) => {
-            if !x.Invoke() {
-                let (t4_, _) = syntax.MemberPtr.narrow(x.Fun())
-                m = t4_
-            }
-        }
-        .Member(x) => {
-            m = x
-        }
-        _ => {}
-    }
-    if !m.is_nil() && !m.X().is_nil() && m.Dot_Line() > 0 && (!m.Safe()) {
-        // At the dot of x.f(todo()) or todo().f(), after x, which runs,
-        // or inside x if only its own operand jumps.
-        if c.cfgJumps(m.X(), false) && c.operandJumps(m.X()) {
-            return c.deadFrom(m.X())
-        }
-        return m.Dot()
-    }
-    return syntax.StartPos(e)
-}
-
-// deadInit reports the initializer or delegate e of a property, which
-// can't run, where kotlinc does: at its start and, of a lambda or a call
-// with a trailing one, as lazy { }, at the lambda's closing brace; of an
-// object expression, at the closing braces of its properties' lambdas,
-// and a delegate call's start.
-@overflow(wrap)
-pub fn CheckerPtr.deadInit(c: check.CheckerPtr, e: rt.Iface) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    c.unreachable(e, syntax.StartPos(e))
-    let (o, ok) = syntax.ObjectExprPtr.narrow(e)
-    if ok && !o.Decl().is_nil() {
-        let items = o.Decl().Members()
-        for index in 0i64..items.len() {
-            let m = items.at(index)
-            if syntax.node(m) is .PropDecl(pd) && !pd.Init().is_nil() {
-                let l = check.trailingLambda(pd.Init())
-                if !l.is_nil() {
-                    let (_, call) = syntax.CallPtr.narrow(pd.Init())
-                    if call {
-                        let t4_ = syntax.StartPos(pd.Init())
-                        c.unreachable(pd.Init(), t4_)
-                    }
-                    c.unreachable(rt.Iface {}, l.Body().End())
-                }
-            }
-        }
-    } else {
-        let l = check.trailingLambda(e)
-        if !l.is_nil() {
-            c.unreachable(rt.Iface {}, l.Body().End())
-        }
-    }
-    c.markDead(e)
-}
-
-// trailingLambda returns e if it is a lambda or an anonymous function,
-// or the lambda that call e takes last, or nil.
-@overflow(wrap)
-pub fn trailingLambda(e: rt.Iface) -> syntax.LambdaPtr needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    match syntax.node(e) {
-        .Lambda(e) => {
-            if !e.Body().is_nil() {
-                return e
-            }
-        }
-        .Call(e) => {
-            if e.Args().len() > 0 {
-                if syntax.node(e.Args().at(e.Args().len() - 1)) is .Lambda(l) && !l.Body().is_nil() {
-                    return l
-                }
-            }
-        }
-        _ => {}
-    }
-    return syntax.LambdaPtr {}
-}
-
-// noteJump records that statement jump of block b always jumps, or, if it
-// is -1, that none does: b's check may be repeated.
-@overflow(wrap)
-pub fn CheckerPtr.noteJump(c: check.CheckerPtr, b: syntax.BlockPtr, jump: i64) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    if jump < 0 {
-        c.blockJumps().delete(b)
-        return
-    }
-    if c.blockJumps().is_nil() {
-        c.set_blockJumps(rt.Map.make<syntax.BlockPtr, i64>(0))
-    }
-    c.blockJumps().set(b, jump)
-}
-
-// markElseless records e, an if without an else or a when that isn't
-// exhaustive used as an expression, which kotlinc reports (see
-// elselessJumps).
-@overflow(wrap)
-pub fn CheckerPtr.markElseless(c: check.CheckerPtr, e: rt.Iface) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    if c.elseless().is_nil() {
-        c.set_elseless(rt.Map.make<rt.Iface, bool>(0))
-    }
-    c.elseless().set(e, true)
-}
-
-// elselessJumps reports whether e is an if or when markElseless recorded
-// whose branches all jump. kotlinc types it Nothing, the join of its
-// branches, so the code after x ?: if (b) return sees x not null.
-@overflow(wrap)
-pub fn CheckerPtr.elselessJumps(c: check.CheckerPtr, e: rt.Iface) -> bool needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let e = e
-    e = check.unchecked(e)
-    if !c.elseless().get(e) {
-        return false
-    }
-    match syntax.node(e) {
-        .If(e) => {
-            return c.blockCFGJumps(e.Then())
-        }
-        .When(e) => {
-            let items = e.Branches()
-            for index in 0i64..items.len() {
-                let br = items.at(index)
-                if !c.blockCFGJumps(br.Body()) {
-                    return false
-                }
-            }
-            return e.Branches().len() > 0
-        }
-        _ => {}
-    }
-    return false
+/// The lambda or anonymous function that `x` is, or that the call `x` takes last.
+priv fn trailing_lambda(x: rt.Iface) -> Option<syntax.LambdaPtr> needs { rt.Go } {
+    let last = x
+    if syntax.node(x) is .Call(call) && call.Args().len() > 0 { last = call.Args().at(call.Args().len() - 1) }
+    if syntax.node(last) is .Lambda(lambda) && !lambda.Body().is_nil() { .Some(lambda) } else { .None }
 }

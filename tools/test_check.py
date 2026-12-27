@@ -10,7 +10,7 @@ from check import APPS, ROOT, checks, run_all
 
 class Check(unittest.TestCase):
     def test_checks_name_real_tools(self):
-        with_apps, without = dict(checks("sources", True)), dict(checks("sources", False))
+        with_apps, without = dict(checks("sources", APPS)), dict(checks("sources", []))
         self.assertEqual(len(with_apps) - len(without), len(APPS))
         for command in with_apps.values():
             if command[0] == sys.executable and command[1] != "-m":

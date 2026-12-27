@@ -2,8 +2,8 @@
 """Run every check that a change to the compiler has to pass before it is merged.
 
 It fetches the pinned inputs, builds the compiler and its test runner and runs the same checks as
-CI, one at a time. --apps then builds the nine apps of docs/APPS.md with our compiler and compares
-them with their reference reports. A failed check doesn't stop the others. Needs Blood and a JDK 21
+CI, one at a time. --apps then builds the nine apps of docs/APPS.md, or those it names, with our
+compiler and compares them with their reference reports. A failed check doesn't stop the others. Needs Blood and a JDK 21
 on the path and BLOODY_KOTLIN_WORK.
 """
 import argparse
@@ -37,9 +37,8 @@ def checks(sources, apps):
     yield "generated programs", python("compare_generated.py")
     yield "Kotlin conformance", python("compare_kotlin.py", sources)
     yield "package tests", python("compare_packages.py")
-    if apps:
-        for app in APPS:
-            yield f"app {app}", python("apps/run.py", app, "blood")
+    for app in apps:
+        yield f"app {app}", python("apps/run.py", app, "blood")
 
 
 def run(name, command, env, log):
@@ -67,10 +66,13 @@ def run_all(commands, env, logs):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--apps", action="store_true", help="Also build the nine apps, which takes hours")
+    parser.add_argument("--apps", nargs="*", metavar="APP", help=f"Also build these apps, by default all of {', '.join(APPS)}")
     args = parser.parse_args()
+    apps = [] if args.apps is None else args.apps or APPS
+    if set(apps) - set(APPS):
+        parser.error(f"Expected apps among {', '.join(APPS)}")
     work = workspace()
-    missing = [app for app in APPS if not (work / f"results/{app}-reference.json").is_file()] if args.apps else []
+    missing = [app for app in apps if not (work / f"results/{app}-reference.json").is_file()]
     if missing:
         parser.error(f"Build {', '.join(missing)} with JetBrains first, as docs/APPS.md describes")
     for folder in ("home", "results", "tmp"):
@@ -81,7 +83,7 @@ def main():
     logs = Path(tempfile.mkdtemp(prefix="check-", dir=work / "results"))
     print(f"Logs in {logs}", flush=True)
     start = time.monotonic()
-    failed = run_all(checks(env["KOTLIN_SOURCE"], args.apps), env, logs)
+    failed = run_all(checks(env["KOTLIN_SOURCE"], apps), env, logs)
     print("Failed: " + ", ".join(failed) if failed else "Everything passed", f"after {(time.monotonic() - start) / 60:.0f} minutes")
     raise SystemExit(bool(failed))
 

@@ -117,8 +117,8 @@ python3 tools/check.py
 It needs only Blood, a JDK 21 and `BLOODY_KOTLIN_WORK`. It fetches the
 inputs, builds the compiler and its test runner, runs the checks below one at
 a time and keeps their output in `results`. `--apps` also builds the nine
-[pinned apps](APPS.md), which have to be set up with their reference reports
-first. A single check runs from the repository root like this, with the
+[pinned apps](APPS.md), or those named after it, which have to be set up
+with their reference reports first. A single check runs from the repository root like this, with the
 variables above set:
 
 ```sh

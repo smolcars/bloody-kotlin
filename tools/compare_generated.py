@@ -33,6 +33,7 @@ BATCH = 50
 REFUSED, CRASHED, SLOW = "refused", "crashed", "slow"
 LEVELS, LIMIT = 22, 10  # A call checked twice at each level takes minutes.
 COUNT = 3000
+END = 'print("\\n#end ")'  # The runner drops a line break at the end of the output.
 
 VALUES = ("val int = 3; val intN: Int? = if (yes) 3 else null; val long = 7L; val longN: Long? = if (yes) 7L else null; "
           "val text = \"s\"; val textN: String? = if (yes) \"s\" else null; val short: Short = 9; val double = 2.5; "
@@ -134,7 +135,7 @@ def nested(name):
     declarations, inner, template = NESTED[name]
     for level in range(LEVELS):
         inner = template.replace("#", str(level)).replace("%", inner)
-    return f"{declarations}\nfun main() {{ println({inner}) }}\n"
+    return f"{declarations}\nfun main() {{\nprintln({inner})\n{END}\n}}\n"
 
 
 def program(prelude, statements):
@@ -148,7 +149,7 @@ def program(prelude, statements):
     for key in statements:
         lines.append(f'for (yes in listOf(true, false)) {{ print("\\n#{key} "); '
                      f"try {{ T{key}().run(yes) }} catch (e: Throwable) {{ print(e.javaClass.simpleName) }} }}")
-    return "\n".join([*lines, "}", ""]), places
+    return "\n".join([*lines, END, "}", ""]), places
 
 
 class Compilers:
@@ -189,23 +190,24 @@ class Compilers:
                 if None in errors:
                     raise ValueError(f"{binary or 'JetBrains'} refused the prelude: {errors[None]}")
                 if errors and code == 1:
-                    found.update({key: f"{REFUSED}: {message}" for key, message in errors.items()})
+                    found.update({key: failure(REFUSED, message) for key, message in errors.items()})
                     left = {key: text for key, text in left.items() if key not in errors}
                     continue
                 # Slow or a crash. Neither names a line, so look for the statement in each half.
-                failure = SLOW if code is None else f"{CRASHED}: {output[:300]}"
+                whole = SLOW if code is None else failure(CRASHED, output)
                 keys, parts = list(left), {}
                 if len(keys) > 1:
                     for half in (keys[:len(keys) // 2], keys[len(keys) // 2:]):
                         parts.update(self.outcomes(binary, prelude, {key: left[key] for key in half}))
-                if not any(short(outcome) in (SLOW, CRASHED) for outcome in parts.values()):
-                    parts[keys[0]] = failure  # Only the statements together do it.
+                if short(whole) not in map(short, parts.values()):
+                    parts[keys[0]] = whole  # Only the statements together do it.
                 return {**found, **parts}
             if left:
                 printed = {key: [] for key in left}
                 for part in self.run(out).split("\n#")[1:]:
                     key, _, rest = part.partition(" ")
-                    printed[int(key)].append(one_line(rest))
+                    if key != "end":
+                        printed[int(key)].append(one_line(rest))
                 found.update({key: " | ".join(parts) if len(parts) == 2 else f"died: {parts}" for key, parts in printed.items()})
         return found
 
@@ -218,17 +220,23 @@ class Compilers:
             if code is None:
                 return SLOW
             if code:
-                return f"{REFUSED if code == 1 else CRASHED}: {output[:300]}"
-            return re.sub(r"@[0-9a-f]+", "@", one_line(self.run(Path(scratch) / "out")))
+                return failure(REFUSED if code == 1 else CRASHED, output)
+            printed = re.sub(r"\n#end ?$", "", self.run(Path(scratch) / "out"))
+            return re.sub(r"@[0-9a-f]+", "@", one_line(printed))
 
 
 def one_line(text):
     return text.replace("\\", "\\\\").replace("\n", "\\n").replace("\t", "\\t")
 
 
+def failure(kind, message):
+    """The tab tells it from what a program printed."""
+    return f"{kind}:\t{message[:300]}"
+
+
 def short(outcome):
     """The compilers word their errors differently, and a crash names temporary files, so only the kind counts."""
-    return next((kind for kind in (REFUSED, CRASHED) if outcome.startswith(kind)), outcome)
+    return next((kind for kind in (REFUSED, CRASHED) if outcome.startswith(f"{kind}:\t")), outcome)
 
 
 def read_known(path=KNOWN):

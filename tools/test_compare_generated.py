@@ -29,9 +29,9 @@ class Generated(unittest.TestCase):
         self.assertEqual([name for name in read_known() if name not in ran], [])
 
     def test_judge(self):
-        results = {"same": ("Long 1", "Long 1"), "both": (f"{REFUSED}: x", f"{REFUSED}: y"),
-                   "new": ("Long 1", "Integer 1"), "known": ("Long 1", f"{REFUSED}: z"),
-                   "gone": ("Long 1", "Long 1"), "other": ("Long 1", SLOW), "crash": ("Long 1", "crashed: a\nb")}
+        results = {"same": ("Long 1", "Long 1"), "both": (f"{REFUSED}:\tx", f"{REFUSED}:\ty"),
+                   "new": ("Long 1", "Integer 1"), "known": ("Long 1", f"{REFUSED}:\tz"),
+                   "gone": ("Long 1", "Long 1"), "other": ("Long 1", SLOW), "crash": ("Long 1", "crashed:\ta")}
         known = {"known": ("Long 1", REFUSED), "gone": ("Long 1", REFUSED), "other": ("Long 1", REFUSED), "crash": ("Long 1", "crashed"), "not run": ("a", "b")}
         different, new, changed = judge(results, known)
         self.assertEqual(sorted(different), ["crash", "known", "new", "other"])
@@ -58,8 +58,9 @@ class Generated(unittest.TestCase):
             with patch.dict(os.environ, TMPDIR=tmp):
                 found = fake.outcomes("ours", "prelude", {0: "good", 1: "bad", 2: "crash", 3: "good"})
                 together = fake.outcomes("ours", "prelude", {0: "good", 1: "left", 2: "right"})
-        self.assertEqual(found, {0: "Long  1; | Long  2;", 1: f"{REFUSED}: no", 2: "crashed: panic", 3: "Long  1; | Long  2;"})
-        self.assertEqual([key for key, outcome in together.items() if outcome == "crashed: panic"], [1])
+        self.assertEqual(found, {0: "Long  1; | Long  2;", 1: f"{REFUSED}:\tno", 2: "crashed:\tpanic", 3: "Long  1; | Long  2;"})
+        self.assertEqual(judge({"p": ("refused: a", "refused: b")}, {})[1], ["p"])
+        self.assertEqual([key for key, outcome in together.items() if outcome == "crashed:\tpanic"], [1])
 
     def test_places(self):
         text, places = program("one\ntwo", {7: "p(1)"})

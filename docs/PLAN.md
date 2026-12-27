@@ -73,8 +73,9 @@ go-ahead first.
    - [x] `Lvalue`
    - [x] `Operand`
    - [x] `ConcatItem`
-   - [ ] `Placement`, `ResumeCall`, `StateMachine` and `TryCtx`. They are objects
-     on the heap, so an enum in them changes their layout.
+   - [x] `Placement`
+   - [ ] `ResumeCall`, `StateMachine` and `TryCtx`. They are objects on the
+     heap, so an enum in them changes their layout.
 4. [ ] Replace `m_Type` and `m_Pos` with a match on the kind of node, after the
    new parser and inference, because both change the nodes.
 5. [ ] Turn the package variables into Blood constants. That removes the

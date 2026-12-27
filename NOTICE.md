@@ -25,7 +25,7 @@ standard library in these locations.
   `rt/utf8.blood`.
 
 The runtime includes project changes. The shared tables in `compiler/gen`,
-`compiler/anon`, `compiler/typeid` and `compiler/lit` include data from
+`compiler/anon` and `compiler/typeid` include data from
 all three sources. Each part retains its own terms.
 
 The reference compiler, Android apps and their build outputs are separate

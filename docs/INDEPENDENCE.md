@@ -31,7 +31,7 @@ remain in history.
 | Server protocol | [protocol](../compiler/protocol) reads and writes JSON lines. The verifier owns [analysis record encoding](../compiler/analysis/records_test_.blood). |
 | Values of a type known only while running | [inspect](../compiler/inspect) reads the shared type tables. Tree copies, syntax comparison, printing and the tests use it. |
 | Cache keys and profiles | [fingerprint](../compiler/fingerprint) digests cache keys and incremental signatures. [profile](../compiler/profile) writes CPU and memory profiles. |
-| Shared tables | [typeid](../compiler/typeid) names the type tags. [gen](../compiler/gen) holds startup data and maps callback numbers and interface methods to functions. [lit](../compiler/lit) locates string literals. [anon](../compiler/anon) declares unnamed struct types. |
+| Shared tables | [typeid](../compiler/typeid) names the type tags. [gen](../compiler/gen) holds startup data and maps callback numbers and interface methods to functions. [anon](../compiler/anon) declares unnamed struct types. |
 | Memory and host operations | [rt](../rt) implements handles, roots, goroutines, strings, maps and slices. |
 | Package tests and Kotlin harness | Tests live beside the package they exercise. [cmd/unittest](../compiler/cmd/unittest) selects a package. The [runner](../compiler/harness) executes it. [bench/conformance](../compiler/bench/conformance) runs Kotlin test data. |
 
@@ -50,7 +50,7 @@ executable's symbols, so the build keeps those. The `Go:` comments that are left
 in [archive](../compiler/archive), [javasrc](../compiler/javasrc) and
 [kmeta](../compiler/kmeta), which are being rewritten, give original locations.
 Callback numbers restart for each signature, so the same number means different functions in
-different dispatchers. Removing a type, literal or callback
+different dispatchers. Removing a type or callback
 leaves a gap and the numbers and offsets of the rest stay the same. The
 [type table](../compiler/gen/data.blood) describes each layout. Keep
 both in step when changing a type. To find code without callers, run

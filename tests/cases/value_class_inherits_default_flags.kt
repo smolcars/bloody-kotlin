@@ -8,6 +8,8 @@ interface I {
     @JvmSynthetic fun syn(a: Int): Int = a + 1
     fun `a-b`(x: Int): Int = x + 2
     fun s(s: S): Int = 1
+    fun `a$b`(s: S): Int = 6
+    fun `a$c`(x: Int): Int = x + 7
     @get:JvmSynthetic val p: Int get() = 5
     fun <T> g(t: T): T = t
 }
@@ -26,8 +28,8 @@ fun methods(c: Class<*>) = c.declaredMethods.map { (if (it.isSynthetic) "~" else
 fun main() {
     val v = V(1)
     val m = M("m")
-    println("${v.syn(2)} ${v.`a-b`(3)} ${v.s(S(""))} ${v.p} ${v.g("s")}")
-    println("${m.syn(2)} ${m.`a-b`(3)} ${m.s(S(""))} ${m.p} ${m.g("s")}")
+    println("${v.syn(2)} ${v.`a-b`(3)} ${v.s(S(""))} ${v.`a$b`(S(""))} ${v.`a$c`(1)} ${v.p} ${v.g("s")}")
+    println("${m.syn(2)} ${m.`a-b`(3)} ${m.s(S(""))} ${m.`a$b`(S(""))} ${m.`a$c`(1)} ${m.p} ${m.g("s")}")
     println("${D(C(2)).a(1)} ${D(C(2)).c} ${E(3).a(4)} ${E(3).c}")
     for (c in listOf(V::class, M::class, D::class, E::class)) methods(c.java)
 }

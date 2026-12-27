@@ -86,11 +86,11 @@ When every leaf has a finished type of its own:
 
 | | Accepted by kotlinc: new / old accept | Refused by kotlinc: new / old refuse | Types: new / old right |
 | --- | --- | --- | --- |
-| literals | - | - | 5,251 / 5,238 of 5,274 |
+| literals | - | - | 5,250 / 5,237 of 5,273 |
 | `if` | 3,484 / 3,484 of 3,484 | 1,650 / 1,651 of 1,656 | 3,450 / 3,205 of 3,455 |
-| `when` | 1,584 / 1,584 of 1,584 | 695 / 708 of 711 | 1,562 / 1,491 of 1,564 |
+| `when` | 1,588 / 1,588 of 1,588 | 695 / 708 of 711 | 1,566 / 1,496 of 1,568 |
 | `try` | 837 / 837 of 837 | 613 / 614 of 616 | 826 / 717 of 826 |
-| `?:` | 2,249 / 2,249 of 2,250 | 1,482 / 1,475 of 1,483 | 2,005 / 1,752 of 2,011 |
+| `?:` | 2,247 / 2,247 of 2,248 | 1,482 / 1,474 of 1,482 | 2,003 / 1,750 of 2,009 |
 | `!!` | 2,681 / 2,681 of 2,681 | 660 / 657 of 660 | 2,645 / 1,806 of 2,665 |
 
 With a generic call, a lambda, a collection literal or an error in a leaf, or
@@ -98,11 +98,11 @@ as a generic call's argument:
 
 | | Accepted by kotlinc: new / old accept | Refused by kotlinc: new / old refuse | Types: new / old right |
 | --- | --- | --- | --- |
-| literals | - | - | 548 / 548 of 706 |
+| literals | - | - | 549 / 549 of 707 |
 | `if` | 962 / 975 of 978 | 18 / 29 of 32 | 853 / 839 of 978 |
-| `when` | 282 / 282 of 283 | 11 / 23 of 23 | 252 / 245 of 283 |
+| `when` | 287 / 287 of 288 | 11 / 23 of 23 | 257 / 249 of 288 |
 | `try` | 207 / 208 of 208 | 12 / 16 of 16 | 189 / 167 of 208 |
-| `?:` | 583 / 596 of 596 | 10 / 22 of 22 | 509 / 485 of 596 |
+| `?:` | 585 / 598 of 598 | 10 / 23 of 23 | 511 / 487 of 598 |
 | `!!` | 979 / 995 of 995 | 9 / 12 of 12 | 974 / 966 of 995 |
 
 Every case in the first table that only the old checker gets right was read:

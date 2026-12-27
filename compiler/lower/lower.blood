@@ -34,16 +34,19 @@ priv fn Provenance.empty() -> Provenance needs { rt.Go } {
 priv fn lowerFile(s: psi.SnapshotPtr, recovering: bool, signatures: bool, provenance: Provenance) -> (syntax.FilePtr, rt.Slice<syntax.ErrorPtr>) needs { rt.Go } {
     rt.gc_enter()
     defer { rt.gc_leave() }
-    let l = LowererPtr.new_(Lowerer {
-        recovering: recovering, signatures: signatures, s: s, src: s.Source(), path: s.Path(), errorIDs: s.error_elements(),
-        prov: provenance.m, annots: provenance.annots, negated: provenance.negated, hoisted: rt.Map.make<u32, bool>(0),
-    })
-    let f = l.file(s.RootNode())
+    let l = Lowerer {
+        tree: s, file: syntax.FilePtr.new_(syntax.File { NoIntroducedAt: true, NoLocals: true }), recovering: recovering, signatures: signatures,
+        provenance: provenance, error_elements: s.error_elements(), reports: ReportsPtr.new_(Reports { path: s.Path() }),
+        lostTops: rt.Map.make<u32, bool>(0), hoisted: rt.Map.make<u32, bool>(0), importAliases: rt.Map.make<rt.Str, rt.Str>(0),
+        deadLabels: rt.Map.make<rt.Iface, rt.Slice<rt.Str>>(0),
+    }
+    l.declarations(s.RootNode())
+    let f = l.file
     f.set_Lines(l.posAt(s.Source().len()).Line)
-    if l.errs().len() == 0 && !signatures {
+    if l.errs.len() == 0 && !signatures {
         // Every error element is under a declaration that reports it;
         // this keeps a file with one from ever lowering cleanly.
-        let items = l.errorIDs()
+        let items = l.error_elements
         for index in 0i64..items.len() {
             let id = items.at(index)
             let e = s.Node(id)
@@ -53,42 +56,29 @@ priv fn lowerFile(s: psi.SnapshotPtr, recovering: bool, signatures: bool, proven
             }
         }
     }
-    f.set_Errors(l.later())
+    f.set_Errors(l.reports.errors())
     if recovering {
         f.set_RedundantPrefixes(redundant_prefixes(s))
-        if l.lost_Decls() || l.lost_Dropped().len() > 0 {
-            let lost = syntax.LostPtr.new_(l.lost())
-            f.set_Lost(lost)
+        if l.lost.Decls || l.lost.Dropped.len() > 0 {
+            f.set_Lost(syntax.LostPtr.new_(l.lost))
         }
     }
-    f.set_SuppressInvisible(l.suppressInvisible())
-    f.set_SuppressShadowed(l.suppressShadowed())
-    f.set_SuppressDSL(l.suppressDSL())
-    f.set_NoIntroducedAt(!l.introducedAt())
-    f.set_NoLocals(!l.locals())
-    f.set_Annotated(l.annotated())
-    f.set_PropTypeArgs(l.propTypeArgs())
-    f.set_PropTypeArgLists(l.propTypeArgLists())
-    f.set_QualifierTypeArgs(l.qualTypeArgs())
-    f.set_MissingOperands(l.missingOps())
-    f.set_LocalTypeAliases(l.localAliases())
-    f.set_IllegalSelectors(l.illegalSels())
-    syntax.ResolveReturnLabels(f, l.deadLabels())
-    syntax.FinishFile(f, l.path())
-    (f, l.errs())
+    syntax.ResolveReturnLabels(f, l.deadLabels)
+    syntax.FinishFile(f, s.Path())
+    (f, l.errs)
 }
 
 /// Notes the error of a declaration, a statement or a branch that is left out, and what the file loses with it.
-pub fn LowererPtr.drop(l: LowererPtr, n: psi.NodeRef, refused: Refused) needs { rt.Go } {
+pub fn Lowerer.drop(mut l: Lowerer, n: psi.NodeRef, refused: Refused) needs { rt.Go } {
     l.note(refused)
     l.lose(n)
 }
 
 /// Adds an error to those of the file, unless it is the last of them.
-pub fn LowererPtr.note(l: LowererPtr, refused: Refused) needs { rt.Go } {
-    let errors = l.errs()
+pub fn Lowerer.note(mut l: Lowerer, refused: Refused) needs { rt.Go } {
+    let errors = l.errs
     let is_known = errors.len() > 0 && syntax.Error.same(errors.at(errors.len() - 1).get_(), refused.error.get_())
-    if !is_known { l.set_errs(errors.push(refused.error)) }
+    if !is_known { l.errs = errors.push(refused.error) }
 }
 
 // lose records, when recovering, that node n, a statement or
@@ -97,11 +87,11 @@ pub fn LowererPtr.note(l: LowererPtr, refused: Refused) needs { rt.Go } {
 // no other declaration sees into (SkippedBody), or else as code that can
 // change what the module sees. An error element of tokens alone, such
 // as a stray brace, loses nothing: kotlinc builds nothing of it either.
-pub fn LowererPtr.lose(l: LowererPtr, n: psi.NodeRef) needs { rt.Go } {
-    if !l.recovering() || is_inert(n) {
+pub fn Lowerer.lose(mut l: Lowerer, n: psi.NodeRef) needs { rt.Go } {
+    if !l.recovering || is_inert(n) {
         return
     }
-    l.set_lost_Dropped(l.lost_Dropped().push(syntax.Span { From: l.pos(n), To: l.end(n) }))
+    l.lost.Dropped = l.lost.Dropped.push(syntax.Span { From: l.pos(n), To: l.end(n) })
     let top: psi.NodeRef = psi.NodeRef {}
     let body: psi.NodeRef = psi.NodeRef {}
     let p = n.Parent()
@@ -125,7 +115,7 @@ pub fn LowererPtr.lose(l: LowererPtr, n: psi.NodeRef) needs { rt.Go } {
     // The outermost body decides: a local declaration's callers are all
     // inside it.
     if !top.Valid() || !body.Valid() || !SkippedBody(body) {
-        l.set_lost_Decls(true)
+        l.lost.Decls = true
         return
     }
     if top.kind() == .ClassInitializer {
@@ -133,41 +123,38 @@ pub fn LowererPtr.lose(l: LowererPtr, n: psi.NodeRef) needs { rt.Go } {
         // initializers.
         top = top.Parent().Parent()
     }
-    if l.lostTops().is_nil() {
-        l.set_lostTops(rt.Map.make<u32, bool>(0))
-    }
-    if !l.lostTops().get(top.ID()) {
-        l.lostTops().set(top.ID(), true)
-        l.set_lost_Bodies(l.lost_Bodies().push(syntax.Span { From: l.pos(top), To: l.end(top) }))
+    if !l.lostTops.get(top.ID()) {
+        l.lostTops.set(top.ID(), true)
+        l.lost.Bodies = l.lost.Bodies.push(syntax.Span { From: l.pos(top), To: l.end(top) })
     }
 }
 
 // pos returns the position of n's first token: its first leaf that isn't
 // trivia, or, for a node without one, the first after it. For no node, it
 // is that of the file's first token.
-pub fn LowererPtr.pos(l: LowererPtr, n: psi.NodeRef) -> syntax.Pos needs { rt.Go } {
-    l.posAt(token_start(l.s(), n.ID()))
+pub fn Lowerer.pos(mut l: Lowerer, n: psi.NodeRef) -> syntax.Pos needs { rt.Go } {
+    l.posAt(token_start(l.tree, n.ID()))
 }
 
 // posAt returns the position of byte offset off: lines count '\n's and
 // columns bytes.
-pub fn LowererPtr.posAt(l: LowererPtr, off: i64) -> syntax.Pos needs { rt.Go } {
-    let (line, column) = l.s().line_and_byte(off, l.line().to_i64())
-    l.set_line(line.to_u32())
+pub fn Lowerer.posAt(mut l: Lowerer, off: i64) -> syntax.Pos needs { rt.Go } {
+    let (line, column) = l.tree.line_and_byte(off, l.line)
+    l.line = line
     syntax.Pos { Line: line, Col: column }
 }
 
 // end returns the position just after n's text.
-pub fn LowererPtr.end(l: LowererPtr, n: psi.NodeRef) -> syntax.Pos needs { rt.Go } {
+pub fn Lowerer.end(mut l: Lowerer, n: psi.NodeRef) -> syntax.Pos needs { rt.Go } {
     l.posAt(n.Range().End)
 }
 
 // syntaxMessage returns the position and message of the psi error
 // element e.
-pub fn LowererPtr.syntaxMessage(l: LowererPtr, e: psi.NodeRef) -> (syntax.Pos, rt.Str) needs { rt.Go } {
+pub fn Lowerer.syntaxMessage(mut l: Lowerer, e: psi.NodeRef) -> (syntax.Pos, rt.Str) needs { rt.Go } {
     let msg = rt.text("syntax error")
     let r = e.Range()
-    let items = l.s().Diagnostics()
+    let items = l.tree.Diagnostics()
     for index in 0i64..items.len() {
         let d = items.at(index)
         if d.Range.Start >= r.Start && d.Range.End <= r.End {
@@ -179,62 +166,58 @@ pub fn LowererPtr.syntaxMessage(l: LowererPtr, e: psi.NodeRef) -> (syntax.Pos, r
 }
 
 /// Notes which node of the source a part of the tree comes from.
-pub fn LowererPtr.record(l: LowererPtr, part: rt.Iface, n: psi.NodeRef) needs { rt.Go } {
-    if l.is_recording() { l.prov().set(part, n.ID()) }
+pub fn Lowerer.record(mut l: Lowerer, part: rt.Iface, n: psi.NodeRef) needs { rt.Go } {
+    if l.is_recording() { l.provenance.m.set(part, n.ID()) }
 }
 
 /// Whether somebody wants to know which nodes the parts of the tree come from. The compiler doesn't.
-pub fn LowererPtr.is_recording(l: LowererPtr) -> bool needs { rt.Go } { !l.prov().is_nil() }
+pub fn Lowerer.is_recording(mut l: Lowerer) -> bool needs { rt.Go } { !l.provenance.m.is_nil() }
 
-pub fn LowererPtr.record_type(l: LowererPtr, part: syntax.TypeRefPtr, n: psi.NodeRef) needs { rt.Go } {
+pub fn Lowerer.record_type(mut l: Lowerer, part: syntax.TypeRefPtr, n: psi.NodeRef) needs { rt.Go } {
     l.record(rt.Iface { t: typeid.T_syntax_TypeRefPtr_2, d: part.h.to_u64() }, n)
 }
 
 /// Notes the annotations of a node that has no place for them.
-pub fn LowererPtr.annotate(l: LowererPtr, part: rt.Iface, annotations: rt.Slice<syntax.Annotation>) needs { rt.Go } {
-    syntax.Annotate(rt.Ptr<rt.Map<rt.Iface, rt.Slice<syntax.Annotation>>> { h: Lowerer_annotated.embedded(l.h) }, part, annotations)
+pub fn Lowerer.annotate(mut l: Lowerer, part: rt.Iface, annotations: rt.Slice<syntax.Annotation>) needs { rt.Go } {
+    syntax.Annotate(rt.Ptr<rt.Map<rt.Iface, rt.Slice<syntax.Annotation>>> { h: syntax.File_Annotated.embedded(l.file.h) }, part, annotations)
 }
 
 /// Refuses a node, with the position of the error. In the message, `%s` stands for a word of the source.
-pub fn LowererPtr.refused_at(l: LowererPtr, at: syntax.Pos, message: str) -> Refused needs { rt.Go } {
+pub fn Lowerer.refused_at(mut l: Lowerer, at: syntax.Pos, message: str) -> Refused needs { rt.Go } {
     l.refused_text(at, rt.Str.of(message))
 }
 
-pub fn LowererPtr.refused_text(l: LowererPtr, at: syntax.Pos, message: rt.Str) -> Refused needs { rt.Go } {
+pub fn Lowerer.refused_text(mut l: Lowerer, at: syntax.Pos, message: rt.Str) -> Refused needs { rt.Go } {
     Refused { error: l.error(at, message) }
 }
 
-pub fn LowererPtr.refused_at_word(l: LowererPtr, at: syntax.Pos, message: str, word: rt.Str) -> Refused needs { rt.Go } {
+pub fn Lowerer.refused_at_word(mut l: Lowerer, at: syntax.Pos, message: str, word: rt.Str) -> Refused needs { rt.Go } {
     l.refused_text(at, with_word(message, word))
 }
 
-pub fn LowererPtr.refused(l: LowererPtr, n: psi.NodeRef, message: str) -> Refused needs { rt.Go } {
+pub fn Lowerer.refused(mut l: Lowerer, n: psi.NodeRef, message: str) -> Refused needs { rt.Go } {
     l.refused_at(l.pos(n), message)
 }
 
-pub fn LowererPtr.refused_word(l: LowererPtr, n: psi.NodeRef, message: str, word: rt.Str) -> Refused needs { rt.Go } {
+pub fn Lowerer.refused_word(mut l: Lowerer, n: psi.NodeRef, message: str, word: rt.Str) -> Refused needs { rt.Go } {
     l.refused_at_word(l.pos(n), message, word)
 }
 
 /// Adds an error that the checker reports after its own.
-pub fn LowererPtr.report(l: LowererPtr, at: syntax.Pos, message: str) needs { rt.Go } { l.report_text(at, rt.Str.of(message)) }
+pub fn Lowerer.report(mut l: Lowerer, at: syntax.Pos, message: str) needs { rt.Go } { l.report_text(at, rt.Str.of(message)) }
 
-pub fn LowererPtr.report_word(l: LowererPtr, at: syntax.Pos, message: str, word: rt.Str) needs { rt.Go } {
+pub fn Lowerer.report_word(mut l: Lowerer, at: syntax.Pos, message: str, word: rt.Str) needs { rt.Go } {
     l.report_text(at, with_word(message, word))
 }
 
-pub fn LowererPtr.report_words(l: LowererPtr, at: syntax.Pos, message: str, first: rt.Str, second: rt.Str) needs { rt.Go } {
+pub fn Lowerer.report_words(mut l: Lowerer, at: syntax.Pos, message: str, first: rt.Str, second: rt.Str) needs { rt.Go } {
     let split = word_place(message) + 2
     l.report_text(at, with_word(message[..split], first).concat(with_word(message[split..], second)))
 }
 
-pub fn LowererPtr.report_text(l: LowererPtr, at: syntax.Pos, message: rt.Str) needs { rt.Go } {
-    l.set_later(l.later().push(l.error(at, message)))
-}
+pub fn Lowerer.report_text(l: Lowerer, at: syntax.Pos, message: rt.Str) needs { rt.Go } { l.reports.add(at, message) }
 
-priv fn LowererPtr.error(l: LowererPtr, at: syntax.Pos, message: rt.Str) -> syntax.ErrorPtr needs { rt.Go } {
-    syntax.ErrorPtr.new_(syntax.Error { File: l.path(), Pos: at, Msg: message, Name: syntax.ErrorName(message) })
-}
+priv fn Lowerer.error(l: Lowerer, at: syntax.Pos, message: rt.Str) -> syntax.ErrorPtr needs { rt.Go } { error_at(l.tree.Path(), at, message) }
 
 /// The message with a word in the place of its `%s`, which must be there.
 priv fn with_word(message: str, word: rt.Str) -> rt.Str needs { rt.Go } {
@@ -244,18 +227,18 @@ priv fn with_word(message: str, word: rt.Str) -> rt.Str needs { rt.Go } {
 
 priv fn word_place(message: str) -> u64 { std.bytes.find(message, 0, message.len(), "%s") }
 
-/// This lowerer for the checks that both parsers share, which report with `Later`.
-pub fn LowererPtr.reporter(l: LowererPtr) -> rt.Iface { rt.Iface { t: typeid.T_lower_lowererPtr, d: l.h.to_u64() } }
+/// Where the checks that both parsers share report to.
+pub fn Lowerer.reporter(l: Lowerer) -> rt.Iface { rt.Iface { t: typeid.T_lower_ReportsPtr, d: l.reports.h.to_u64() } }
 
 /// For an error element.
-pub fn LowererPtr.syntaxRefused(l: LowererPtr, e: psi.NodeRef) -> Refused needs { rt.Go } {
+pub fn Lowerer.syntaxRefused(mut l: Lowerer, e: psi.NodeRef) -> Refused needs { rt.Go } {
     let (pos, message) = l.syntaxMessage(e)
     l.refused_text(pos, message)
 }
 
 /// For a node that the grammar has no place for, or that is missing.
-pub fn LowererPtr.unexpected(l: LowererPtr, n: psi.NodeRef) -> Refused needs { rt.Go } {
-    if !n.Valid() { return l.refused_at(l.posAt(l.src().len()), "unexpected end of file") }
+pub fn Lowerer.unexpected(mut l: Lowerer, n: psi.NodeRef) -> Refused needs { rt.Go } {
+    if !n.Valid() { return l.refused_at(l.posAt(l.tree.Source().len()), "unexpected end of file") }
     l.refused_word(n, "unexpected %s", characters.lower(n.Kind()))
 }
 
@@ -265,10 +248,10 @@ priv const LABELED_KEYWORDS: psi.Kinds = psi.Kinds.of([.ThisExpression, .SuperEx
 // isn't trivia or a semicolon. kc scans a string template as one token,
 // and a keyword with its label, this@L, as another, so a leaf inside
 // one stands for the whole.
-pub fn LowererPtr.lastTok(l: LowererPtr, n: psi.NodeRef) -> syntax.Pos needs { rt.Go } {
+pub fn Lowerer.lastTok(mut l: Lowerer, n: psi.NodeRef) -> syntax.Pos needs { rt.Go } {
     let id = n.SubtreeEnd() - 1
     while id >= n.ID() {
-        let c = l.s().Node(id)
+        let c = l.tree.Node(id)
         if !c.IsLeaf() || c.IsTrivia() || c.Range().Start == c.Range().End || c.kind() == .Semicolon {
             id -= 1
             continue
@@ -297,20 +280,20 @@ pub fn LowererPtr.lastTok(l: LowererPtr, n: psi.NodeRef) -> syntax.Pos needs { r
 }
 
 /// Which of the error elements is the first one from the node with a number on.
-pub fn LowererPtr.first_error(l: LowererPtr, id: u32) -> i64 needs { rt.Go } {
-    rt.seq.first_true(l.errorIDs().len(), { index => l.errorIDs().at(index) >= id })
+pub fn Lowerer.first_error(mut l: Lowerer, id: u32) -> i64 needs { rt.Go } {
+    rt.seq.first_true(l.error_elements.len(), { index => l.error_elements.at(index) >= id })
 }
 
 // syntaxError fails if n contains a psi syntax error, with its message.
 // Errors inside a class body under n don't count: classBody
 // reports those of each member on their own, so the class keeps its other
 // members.
-pub fn LowererPtr.syntaxError(l: LowererPtr, n: psi.NodeRef) needs { rt.Go } fails { Refused } {
+pub fn Lowerer.syntaxError(mut l: Lowerer, n: psi.NodeRef) needs { rt.Go } fails { Refused } {
     let hi = n.SubtreeEnd()
     let i = l.first_error(n.ID())
-    while i < l.errorIDs().len() && l.errorIDs().at(i) < hi {
-        let e = l.s().Node(l.errorIDs().at(i))
-        let is_kept = is_lowered_apart(e, n, l.recovering()) || is_reported_later(e, l.recovering()) || (l.recovering() && is_left_out(e))
+    while i < l.error_elements.len() && l.error_elements.at(i) < hi {
+        let e = l.tree.Node(l.error_elements.at(i))
+        let is_kept = is_lowered_apart(e, n, l.recovering) || is_reported_later(e, l.recovering) || (l.recovering && is_left_out(e))
         if !is_kept { fail l.syntaxRefused(e) }
         i += 1
     }
@@ -318,7 +301,7 @@ pub fn LowererPtr.syntaxError(l: LowererPtr, n: psi.NodeRef) needs { rt.Go } fai
 
 // reserved reports name, an IDENTIFIER, if it is only underscores, as
 // syntax.ReservedName does.
-pub fn LowererPtr.reserved(l: LowererPtr, name: psi.NodeRef, unnamed: bool) needs { rt.Go } {
+pub fn Lowerer.reserved(mut l: Lowerer, name: psi.NodeRef, unnamed: bool) needs { rt.Go } {
     if name.Valid() {
         syntax.ReservedName(ident(name), rt.Str.has_prefix(name.Text(), rt.text("`")), unnamed, l.pos(name), l.reporter())
     }
@@ -327,7 +310,7 @@ pub fn LowererPtr.reserved(l: LowererPtr, name: psi.NodeRef, unnamed: bool) need
 // ident returns the text of an IDENTIFIER leaf without backticks.
 // underscoreRef reports leaf t, a name in a reference, if it is all
 // underscores and not in backticks, as kc's parser does.
-pub fn LowererPtr.underscoreRef(l: LowererPtr, t: psi.NodeRef) needs { rt.Go } {
+pub fn Lowerer.underscoreRef(mut l: Lowerer, t: psi.NodeRef) needs { rt.Go } {
     let s = t.Text()
     if !s.is_empty() && rt.Str.eq(characters.trim(s, rt.text("_")), rt.Str {}) {
         l.report(l.pos(t), "names _, __, ___, ..., can be used only in back-ticks (`_`, `__`, `___`, ...)")
@@ -336,22 +319,16 @@ pub fn LowererPtr.underscoreRef(l: LowererPtr, t: psi.NodeRef) needs { rt.Go } {
 
 // underscoreType is underscoreRef for the name of a type, which an import alias
 // of underscores may give: kotlinc looks at the name of the class.
-pub fn LowererPtr.underscoreType(l: LowererPtr, t: psi.NodeRef) needs { rt.Go } {
-    if !l.importAliases().get2(t.Text()).1 {
+pub fn Lowerer.underscoreType(mut l: Lowerer, t: psi.NodeRef) needs { rt.Go } {
+    if !l.importAliases.get2(t.Text()).1 {
         l.underscoreRef(t)
     }
 }
 
 // newlineBetween reports whether there is a line break between nodes a
 // and b, siblings or not.
-pub fn LowererPtr.newlineBetween(l: LowererPtr, a: psi.NodeRef, b: psi.NodeRef) -> bool needs { rt.Go } {
-    rt.Str.contains(l.src().sub(a.Range().End, token_start(l.s(), b.ID())), rt.text("\n"))
-}
-
-// Later reports the errors of the checks shared with kc's parser, which
-// call it by way of gen.m_Later.
-pub fn LowererPtr.Later(l: LowererPtr, pos: syntax.Pos, format: rt.Str, args: rt.Slice<rt.Iface>) needs { rt.Go } {
-    l.report_text(pos, display.format(format, args))
+pub fn Lowerer.newlineBetween(mut l: Lowerer, a: psi.NodeRef, b: psi.NodeRef) -> bool needs { rt.Go } {
+    rt.Str.contains(l.tree.Source().sub(a.Range().End, token_start(l.tree, b.ID())), rt.text("\n"))
 }
 
 // Node returns the psi node AST node n was lowered from, or 0.

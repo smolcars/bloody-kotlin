@@ -17,8 +17,8 @@ fun local(s: String, xs: List<Int>) {
 }
 
 public final class Top(public final val a: Int = run { fun d(): Int = return 1; ; d() }) { public final fun f(): Int = return 1; public open val g: Int get() = return 2 }
-public object Single { public open fun f(): Unit {}; internal class In { public final val x: Int = 1 } }
+public object Single { public open fun f() {}; internal class In { public final val x: Int = 1 } }
 public interface I { public abstract val x: Int; open fun f(); public open fun g() { val _ = nothing() } }
 sealed abstract class S protected constructor() { public class T : S() { public final override fun toString(): String = return "" } }
-enum class E private constructor(public val a: Int) { A(run { fun e(): Int = return 1; ; e() }) { public override fun f(): Int = return 1 }; open fun f(): Int = return 2 }
+enum class E private constructor(public val a: Int) { A(run { fun e(): Int = return 1; ; e() }) { override fun f(): Int = return 1 }; open fun f(): Int = return 2 }
 var top: Int = run { fun i(): Int = return 1; ; i() }; public set(x: Int) { field = x }

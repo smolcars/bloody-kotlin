@@ -1,0 +1,148 @@
+/// Lambdas and functions without a name.
+namespace lower
+
+pub fn Lowerer.lambda(mut l: Lowerer, n: psi.NodeRef) -> syntax.LambdaPtr needs { rt.Go } fails { Refused } {
+    let literal = n.kid(.FunctionLiteral)
+    let lambda = syntax.LambdaPtr.new_(syntax.Lambda { exprBase: l.base(literal.kid(.Lbrace)) })
+    let list = literal.kid(.ValueParameterList)
+    for node in list.kids() {
+        if node.kind() == .ValueParameter { lambda.set_Params(lambda.Params().push(l.lambda_parameter(node)?)) }
+    }
+    let close = literal.kid(.Rbrace)
+    if !close.Valid() { l.missing_brace(n)? }
+    let arrow = literal.kid(.Arrow)
+    let is_arrow_missing = l.recovering && !arrow.Valid() && lambda.Params().len() > 0 && is_missing_arrow(list.kid(.ErrorElement))
+    lambda.set_Arrow(arrow.Valid() || is_arrow_missing)
+    lambda.set_NoArrow(is_arrow_missing)
+    let block = literal.kid(.Block)
+    let start = if arrow.Valid() { l.after_token(arrow) } else { l.position(block) }
+    let (statements, lost_jump) = l.statements(block)?
+    let end = if close.Valid() { l.position(close) } else { l.end(n) }
+    let body = syntax.BlockPtr.new_(syntax.Block { P: start, End: end, Stmts: statements, LostJump: lost_jump })
+    l.record(body.as_node(), block)
+    lambda.set_Body(body)
+    lambda
+}
+
+priv fn Lowerer.lambda_parameter(mut l: Lowerer, n: psi.NodeRef) -> syntax.LambdaParamPtr needs { rt.Go } fails { Refused } {
+    let destructuring = n.kid(.DestructuringDeclaration)
+    let name = n.kid(.Identifier)
+    let parameter = syntax.LambdaParamPtr.new_(syntax.LambdaParam { P: l.position(either(destructuring, name)), Quoted: is_in_backticks(name) })
+    if destructuring.Valid() {
+        let entries = l.entries(destructuring)?
+        parameter.set_Names(entries.names)
+        parameter.set_NamesP(entries.positions)
+        parameter.set_Types(entries.types)
+        parameter.set_EntryAnnotations(entries.annotations)
+        parameter.set_Form(entries.form)
+    } else {
+        l.reserved(name, true)
+        parameter.set_Name(ident(name))
+    }
+    if n.has(.TypeReference) { parameter.set_Type(l.type_reference(n.kid(.TypeReference))?) }
+    l.record(parameter.as_node(), n)
+    parameter
+}
+
+/// Where the token after a leaf is, or the end of the line if that is first: where a lambda's body starts after `->`.
+priv fn Lowerer.after_token(mut l: Lowerer, leaf: psi.NodeRef) -> syntax.Pos needs { rt.Go } {
+    let (end, next) = (leaf.Range().End, token_start(l.tree, leaf.ID() + 1))
+    l.position_at(if rt.Str.contains(l.tree.Source().sub(end, next), rt.text("\n")) { end } else { next })
+}
+
+/// `fun (x: Int) = x`, with a label. Without one it gets one of its own.
+pub fn Lowerer.anonymous_function(mut l: Lowerer, n: psi.NodeRef, label: rt.Str) -> syntax.LambdaPtr needs { rt.Go } fails { Refused } {
+    let function = syntax.LambdaPtr.new_(syntax.Lambda { exprBase: l.base(n.kid(.FunKeyword)), Arrow: true, Anon: true, Label: label })
+    if label.is_empty() {
+        l.anonymous_functions += 1
+        function.set_Label(rt.text("fun$$").concat(rt.Str.from_i64(l.anonymous_functions)))
+    }
+    if n.has(.ModifierList) { l.function_modifiers(function, n.kid(.ModifierList), label)? }
+    if n.has(.TypeParameterList) { l.dropped_type_parameters(function, n) }
+    let list = n.kid(.ValueParameterList)
+    if !list.Valid() { fail l.refused_at(l.end(n), "expected '('") }
+    let before = list.previous_kid()
+    while before.Valid() {
+        if before.kind() == .TypeReference { function.set_AnonRecv(l.type_reference(before)?) }
+        before = before.previous_kid()
+    }
+    for node in list.kids() {
+        if node.kind() == .ValueParameter { function.set_Params(function.Params().push(l.anonymous_parameter(node)?)) }
+    }
+    let result = kid_after(list, .TypeReference)
+    if result.Valid() { function.set_AnonRet(l.type_reference(result)?) }
+    if n.has(.Block) {
+        function.set_Body(l.block(n.kid(.Block))?)
+        function.set_AnonUnit(!result.Valid())
+    } else if n.has(.Eq) {
+        let value = l.expression(expression_after(n, .Eq))?
+        function.set_Body(block_of(expression_statement(value), gen.m_Pos(value)))
+        function.set_AnonExpr(true)
+    } else if !result.Valid() {
+        // As in kotlinc, an error, and a function that does nothing.
+        l.report(function.P(), "an anonymous function must have a body")
+        function.set_Body(syntax.BlockPtr.new_(syntax.Block { P: l.end(n) }))
+        function.set_AnonUnit(true)
+    } else {
+        fail l.refused_at(l.end(n), "expected the body of an anonymous function")
+    }
+    syntax.LabelReturns(function.Body(), function.Label())
+    function
+}
+
+/// `@A context(a: A) suspend fun () {}`
+priv fn Lowerer.function_modifiers(mut l: Lowerer, function: syntax.LambdaPtr, list: psi.NodeRef, label: rt.Str) needs { rt.Go } fails { Refused } {
+    let annotations = l.annotations_of(list)?
+    for modifier in list.kids() {
+        match modifier.kind() {
+            .AnnotationEntry | .Annotation => {}
+            .ContextParameterList => {
+                if !label.is_empty() || !function.AnonCtx().is_nil() { fail l.unexpected(list) }
+                function.set_P(l.position(modifier))
+                function.set_AnonCtx(l.context_params(modifier)?)
+            }
+            _ => {
+                if !modifier.IsLeaf() { fail l.unexpected(list) }
+                let at = l.position(modifier)
+                // The function starts at its first modifier.
+                if function.AnonMods().is_nil() && function.AnonCtx().is_nil() { function.set_P(at) }
+                // The checker reports it. As in kotlinc, the body of a `suspend` one is checked as such.
+                function.set_AnonMods(function.AnonMods().push(syntax.Mod { Name: modifier.Text(), P: at }))
+                if modifier.kind() == .SuspendKeyword { function.set_SuspendMod(true) }
+            }
+        }
+    }
+    l.annotate_expression(function.as_node(), annotations)
+}
+
+/// Reports the type parameters of a function without a name, which has only their names, as in kotlinc.
+priv fn Lowerer.dropped_type_parameters(mut l: Lowerer, function: syntax.LambdaPtr, n: psi.NodeRef) needs { rt.Go } {
+    let list = n.kid(.TypeParameterList)
+    l.report(l.position(list), "type parameters are not allowed for anonymous functions")
+    let names = rt.Map.make<rt.Str, bool>(0)
+    for parameter in list.kids() {
+        if parameter.kind() != .TypeParameter { continue }
+        let name = ident(parameter.kid(.Identifier))
+        names.set(name, true)
+        function.set_AnonTParams(function.AnonTParams().push(name))
+    }
+    for constraint in n.kid(.TypeConstraintList).kids() {
+        let reference = constraint.kid(.ReferenceExpression)
+        let name = ident(reference.first_kid())
+        if constraint.kind() == .TypeConstraint && !names.get(name) { l.report_word(l.position(reference), UNKNOWN_TYPE_PARAMETER, name) }
+    }
+}
+
+priv fn Lowerer.anonymous_parameter(mut l: Lowerer, n: psi.NodeRef) -> syntax.LambdaParamPtr needs { rt.Go } fails { Refused } {
+    let modifiers = l.without_contexts(l.modifiers(n.kid(.ModifierList))?, "value parameters")
+    let name = n.kid(.Identifier)
+    l.reserved(name, true)
+    let parameter = syntax.LambdaParamPtr.new_(syntax.LambdaParam {
+        P: l.position(name), Name: ident(name), Quoted: is_in_backticks(name), Mods: modifiers.Written, Annotations: modifiers.Annotations,
+    })
+    if n.has(.TypeReference) { parameter.set_Type(l.type_reference(n.kid(.TypeReference))?) }
+    // As in kotlinc, the function is kept without the value.
+    if n.has(.Eq) { l.report(l.position(expression_after(n, .Eq)), "anonymous functions can't have default values") }
+    l.record(parameter.as_node(), n)
+    parameter
+}

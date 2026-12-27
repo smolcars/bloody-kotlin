@@ -1,0 +1,122 @@
+/// Numbers, characters and strings.
+namespace lower
+
+pub fn Lowerer.integer(mut l: Lowerer, n: psi.NodeRef) -> rt.Iface needs { rt.Go } {
+    l.check_glued(n)
+    let text = n.first_kid().Text()
+    let at = l.position(n.first_kid())
+    if syntax.IllegalUnderscore(text) { l.report(at, "illegal underscore") }
+    let messages = syntax.IntLiteralErrors(text)
+    for i in 0..messages.len() { l.report_text(at, messages.at(i)) }
+    let (literal, is_in_range) = syntax.IntLiteral(at, text, is_unsigned(text))
+    if is_in_range { return literal.as_node() }
+    // As in kotlinc, the code around it is checked.
+    l.report(at, "the value is out of range")
+    syntax.Invalid(at)
+}
+
+pub fn is_unsigned(number: rt.Str) -> bool needs { rt.Go } { characters.contains_any(number, rt.text("uU")) }
+
+pub fn Lowerer.float(mut l: Lowerer, n: psi.NodeRef) -> rt.Iface needs { rt.Go } fails { Refused } {
+    l.check_glued(n)
+    let text = n.first_kid().Text()
+    let at = l.position(n.first_kid())
+    if syntax.IllegalUnderscore(text) { l.report(at, "illegal underscore") }
+    let (literal, message) = syntax.FloatLiteral(at, text)
+    if !message.is_empty() { fail l.refused_text(at, message) }
+    literal
+}
+
+pub fn Lowerer.character(mut l: Lowerer, n: psi.NodeRef) -> rt.Iface needs { rt.Go } {
+    l.check_glued(n)
+    let text = n.Text()
+    let (value, message) = syntax.CharValue(text)
+    // `'ab` or `'`
+    if text.len() < 2 || !rt.Str.has_suffix(text, rt.text("'")) { message = rt.text("unterminated character literal") }
+    if !message.is_empty() { l.report_text(l.position(n), message) }
+    syntax.CharLitPtr.new_(syntax.CharLit { exprBase: l.base(n), Val: value, Invalid: !message.is_empty() }).as_node()
+}
+
+/// Reports a literal without a space between it and a name, a number or a keyword.
+priv fn Lowerer.check_glued(mut l: Lowerer, n: psi.NodeRef) needs { rt.Go } {
+    let before = previous_leaf(n)
+    if sticks_to_literals(before) { l.report(l.position(before), "at least one trailing whitespace is required") }
+    let after = next_leaf(n)
+    if sticks_to_literals(after) { l.report(l.position(after), "at least one leading whitespace is required") }
+}
+
+pub fn Lowerer.string(mut l: Lowerer, n: psi.NodeRef) -> rt.Iface needs { rt.Go } fails { Refused } {
+    l.check_glued(n)
+    let prefix = n.kid(.StringInterpolationPrefix).Text().len()
+    let string = syntax.StringLitPtr.new_(syntax.StringLit { exprBase: l.base(n), Prefix: prefix, Src: n.Text().from(prefix) })
+    // The characters since the last expression
+    let literal = std.bytes.Bytes.new()
+    let part = n.first_kid()
+    while part.Valid() {
+        match part.kind() {
+            .LiteralStringTemplateEntry => literal.push_bytes(part.Text().raw())
+            .EscapeStringTemplateEntry => {
+                let value = l.escaped(part)?
+                // Two escapes can be one character.
+                let low = low_surrogate(value, part.next_kid())
+                if low != 0 {
+                    value = std.utf16.surrogate_scalar(value.to_u16(), low.to_u16()).to_i32()
+                    part = part.next_kid()
+                }
+                jvmstring.write_literal(mut literal, value)
+            }
+            .ShortStringTemplateEntry | .LongStringTemplateEntry => {
+                add_literal(string, mut literal)
+                string.set_Parts(string.Parts().push(syntax.TmplPart { X: l.string_expression(part)? }))
+            }
+            _ => {}
+        }
+        part = part.next_kid()
+    }
+    add_literal(string, mut literal)
+    string.as_node()
+}
+
+priv fn add_literal(string: syntax.StringLitPtr, mut literal: std.bytes.Bytes) needs { rt.Go } {
+    if literal.len() == 0 { return }
+    string.set_Parts(string.Parts().push(syntax.TmplPart { Lit: rt.Str.copy_bytes(literal.view_of()) }))
+    literal.clear()
+}
+
+/// The character of `\n` or `\u0041`.
+priv fn Lowerer.escaped(mut l: Lowerer, n: psi.NodeRef) -> i32 needs { rt.Go } fails { Refused } {
+    let (value, is_valid) = syntax.EscapeValue(n.Text())
+    if is_valid { return value }
+    if is_unicode_escape(n) { fail l.refused(n, "invalid unicode escape") }
+    fail l.refused_word(n, "illegal escape: %s", n.Text())
+}
+
+priv fn is_unicode_escape(n: psi.NodeRef) -> bool needs { rt.Go } {
+    n.kind() == .EscapeStringTemplateEntry && rt.Str.has_prefix(n.Text(), rt.text("\\u"))
+}
+
+/// The second half of a character whose first half is a value, if the next escape is one. Otherwise 0.
+priv fn low_surrogate(high: i32, next: psi.NodeRef) -> i32 needs { rt.Go } {
+    if high < 0xd800 || high > 0xdbff || next.kind() != .EscapeStringTemplateEntry { return 0 }
+    let (value, is_valid) = syntax.EscapeValue(next.Text())
+    if is_valid && value >= 0xdc00 && value <= 0xdfff { value } else { 0 }
+}
+
+/// The expression in `$x` or `${x}`. It is lowered apart: the file doesn't get the annotations in it, and its functions without
+/// a name have numbers of their own.
+priv fn Lowerer.string_expression(mut l: Lowerer, n: psi.NodeRef) -> rt.Iface needs { rt.Go } fails { Refused } {
+    let expression = expression_in(n)
+    if !expression.Valid() { fail l.refused_at(l.end(n.first_kid()), "expected an expression") }
+    let (annotated, functions) = (l.file.Annotated(), l.anonymous_functions)
+    let (invisible, shadowed, dsl) = (l.file.SuppressInvisible(), l.file.SuppressShadowed(), l.file.SuppressDSL())
+    l.file.set_Annotated(rt.Map<rt.Iface, rt.Slice<syntax.Annotation>> {})
+    l.anonymous_functions = 0
+    // shortcut: the state isn't restored if this is refused, until such a file has to keep its other annotations.
+    let made = l.expression(expression)?
+    l.file.set_Annotated(annotated)
+    l.anonymous_functions = functions
+    l.file.set_SuppressInvisible(invisible)
+    l.file.set_SuppressShadowed(shadowed)
+    l.file.set_SuppressDSL(dsl)
+    made
+}

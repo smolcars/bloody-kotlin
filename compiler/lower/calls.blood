@@ -1,0 +1,243 @@
+/// Calls and what is after a dot.
+namespace lower
+
+/// A receiver and the dot after it.
+@derive(Copy)
+priv struct Access {
+    receiver: rt.Iface
+    dot: syntax.Pos = syntax.Pos {}
+    /// `?.`
+    is_safe: bool
+    /// `!!.` without a space, an error
+    is_error_safe: bool
+}
+
+/// `a.b`, `a?.b` or `a.b()`
+pub fn Lowerer.qualified(mut l: Lowerer, n: psi.NodeRef) -> rt.Iface needs { rt.Go } fails { Refused } {
+    let sides = operands(n)
+    if sides.count == 1 && l.recovering && is_missing_selector(n.kid(.ErrorElement)) {
+        // `a.b().` with nothing after it: as FIR, the receiver is checked, and this has its type.
+        let receiver = l.expression(sides.left)?
+        let at = syntax.StartPos(receiver)
+        return syntax.AsPtr.new_(syntax.As { exprBase: base_at(at), X: receiver, Ref: invalid_type_at(at), Selectorless: true }).as_node()
+    }
+    if sides.count != 2 { fail l.refused_at(l.end(n), "expected a name") }
+    let access = Access {
+        receiver: l.expression(sides.left)?, is_safe: n.kind() == .SafeAccessExpression, is_error_safe: n.kind() == .ErrorSafeAccessExpression,
+    }
+    let dot = either(n.kid(.Dot), either(n.kid(.SafeAccess), n.kid(.ErrorSafeAccess)))
+    if dot.Valid() { access.dot = l.position(dot) }
+    let selector = sides.right
+    match selector.kind() {
+        .ReferenceExpression => l.member_access(access, selector)?.as_node()
+        .CallExpression => {
+            let callee = expression_in(selector)
+            if callee.kind() == .ReferenceExpression {
+                let member = l.member_access(access, callee)?.as_node()
+                if has_only_type_arguments(selector) { return l.property_with_type_arguments(member, selector)? }
+                return l.call_on(member, l.type_arguments_of(selector)?, selector)?.as_node()
+            }
+            let is_call = !access.is_error_safe && (callee.kind() == .Parenthesized || (l.recovering && !access.is_safe))
+            if !is_call { fail l.refused(selector, "expected a name") }
+            l.call_with_receiver(access, callee, selector)?
+        }
+        _ => {
+            if !l.recovering || selector.kind() == .ErrorElement || selector.IsLeaf() { fail l.refused(selector, "expected a name") }
+            l.illegal_selector(selector)?
+        }
+    }
+}
+
+priv fn Lowerer.member_access(mut l: Lowerer, access: Access, n: psi.NodeRef) -> syntax.MemberPtr needs { rt.Go } fails { Refused } {
+    let name = n.first_kid()
+    if name.kind() != .Identifier { fail l.refused(name, "expected a name") }
+    l.underscore_ref(name)
+    let member = syntax.MemberPtr.new_(syntax.Member {
+        exprBase: l.base(name), X: access.receiver, Name: ident(name), Safe: access.is_safe, ErrorSafe: access.is_error_safe, Written: true, Dot: access.dot,
+    })
+    l.record(member.as_node(), n)
+    member
+}
+
+/// `r.(f)(args)` is `(f)(r, args)`, and so are `r.if (c) f else g()` and `r.{ }()`. `r?.(f)(args)` is only called if `r` isn't null.
+priv fn Lowerer.call_with_receiver(mut l: Lowerer, access: Access, callee: psi.NodeRef, n: psi.NodeRef) -> rt.Iface needs { rt.Go } fails { Refused } {
+    let call = l.call_on(l.expression(callee)?, rt.Slice<syntax.TypeArgPtr> {}, n)?
+    call.set_Args(rt.slice_of<rt.Iface>([access.receiver]).push_all(call.Args()))
+    if !call.Names().is_nil() { call.set_Names(rt.slice_of<rt.Str>([rt.Str {}]).push_all(call.Names())) }
+    call.set_Recv(true)
+    if access.is_safe {
+        call.set_Safe(true)
+        call.set_SafeDot(access.dot)
+    }
+    call.as_node()
+}
+
+/// `a."b"`, `a.{ }` or `a.(b)`: as FIR, an error, and the selector's value. It has no parentheses as the target of an assignment.
+priv fn Lowerer.illegal_selector(mut l: Lowerer, n: psi.NodeRef) -> rt.Iface needs { rt.Go } fails { Refused } {
+    l.report(l.position(n), "the expression cannot be a selector (occur after a dot)")
+    let made = l.expression(n)?
+    if gen.is_base(made.t) { gen.m_base_2(made).ClearInParens() }
+    match syntax.node(made) {
+        .Ident(name) => name.set_Grouped(false)
+        .Member(member) => {
+            // As if it were written after the dot: `"".(C().f)` reads `f` as `C().f` does.
+            member.set_Grouped(false)
+            member.set_Written(true)
+            member.set_Paren(false)
+        }
+        _ => {}
+    }
+    l.file.set_IllegalSelectors(noted(l.file.IllegalSelectors(), made, true))
+    made
+}
+
+pub fn Lowerer.call(mut l: Lowerer, n: psi.NodeRef) -> rt.Iface needs { rt.Go } fails { Refused } {
+    let missing = n.first_kid()
+    if l.recovering && is_missing_callee(missing) { return l.call_without_callee(n, missing)? }
+    let callee = expression_in(n)
+    if callee.kind() == .ReferenceExpression {
+        let lambda = l.suspend_lambda(n, callee)?
+        if !lambda.is_nil() { return lambda.as_node() }
+        if has_only_type_arguments(n) { return l.property_with_type_arguments(l.expression(callee)?, n)? }
+        if is_typed_qualifier(n) {
+            let made = l.expression(callee)?
+            l.file.set_QualifierTypeArgs(noted(l.file.QualifierTypeArgs(), made, l.position(n.kid(.TypeArgumentList))))
+            return made
+        }
+    }
+    let function = l.expression(callee)?
+    l.call_on(function, l.type_arguments_of(n)?, n)?.as_node()
+}
+
+priv fn Lowerer.call_without_callee(mut l: Lowerer, n: psi.NodeRef, missing: psi.NodeRef) -> rt.Iface needs { rt.Go } fails { Refused } {
+    let callee = syntax.Invalid(l.position(missing))
+    if n.has(.ValueArgumentList) || n.has(.LambdaArgument) { return l.call_on(callee, rt.Slice<syntax.TypeArgPtr> {}, n)?.as_node() }
+    // `$x<out Any>`: as FIR, an access of no type, whose type arguments are checked.
+    let arguments = l.type_arguments_of(n)?
+    let call = syntax.CallPtr.new_(syntax.Call { exprBase: l.base(n.kid(.TypeArgumentList)), Fun: callee, TypeArgs: arguments })
+    l.record(call.as_node(), n)
+    call.as_node()
+}
+
+/// The lambda in `suspend { ... }`, which may have annotations and a label. Nil if a call isn't one.
+priv fn Lowerer.suspend_lambda(mut l: Lowerer, n: psi.NodeRef, callee: psi.NodeRef) -> syntax.LambdaPtr needs { rt.Go } fails { Refused } {
+    let none = syntax.LambdaPtr {}
+    if !callee.first_kid().Text().is("suspend") || n.has(.TypeArgumentList) || n.has(.ValueArgumentList) { return none }
+    let argument = n.kid(.LambdaArgument)
+    if !is_lambda_like(argument.first_kid()) || argument.next_kid().Valid() || l.newline_between(callee, argument) { return none }
+    if syntax.node(l.expression(argument.first_kid())?) is .Lambda(lambda) {
+        lambda.set_P(l.position(callee))
+        lambda.set_SuspendMod(true)
+        return lambda
+    }
+    none
+}
+
+/// Whether a node is a lambda or a function without a name, which may have annotations and a label.
+pub fn is_lambda_like(n: psi.NodeRef) -> bool needs { rt.Go } {
+    let inner = n
+    while inner.kind() is .AnnotatedExpression | .LabeledExpression { inner = expression_in(inner) }
+    inner.kind() is .LambdaExpression | .Fun
+}
+
+/// A call of a function with the value arguments and the lambdas of a node.
+pub fn Lowerer.call_on(mut l: Lowerer, function: rt.Iface, type_arguments: rt.Slice<syntax.TypeArgPtr>, n: psi.NodeRef) -> syntax.CallPtr needs { rt.Go } fails { Refused } {
+    let call = syntax.CallPtr.new_(syntax.Call { Fun: function, TypeArgs: type_arguments })
+    let list = n.kid(.ValueArgumentList)
+    if list.Valid() {
+        call.set_P(l.position(list))
+        l.value_arguments(call, list)?
+    }
+    let lambda = n.kid(.LambdaArgument)
+    if lambda.Valid() {
+        if !list.Valid() { call.set_P(l.position(lambda)) }
+        call.set_Args(call.Args().push(l.expression(lambda.first_kid())?))
+        call.set_TrailingNL(list.Valid() && is_on_new_line(lambda))
+        l.extra_lambdas(lambda)
+        call.PassLast()
+        call.set_ModifierForm(!list.Valid() && !n.has(.TypeArgumentList))
+    } else if !list.Valid() {
+        let callee = expression_in(n)
+        if !callee.Valid() || callee.kind() == .ReferenceExpression || !has_only_type_arguments(n) { fail l.refused_at(l.end(n), "expected '('") }
+        // `(x)<Int>`: as FIR, a call of `invoke` with the type arguments and no others, which doesn't resolve.
+        call.set_P(l.position(n.kid(.TypeArgumentList)))
+    }
+    syntax.LabelLambdas(call)
+    l.record(call.as_node(), n)
+    call
+}
+
+priv fn Lowerer.value_arguments(mut l: Lowerer, call: syntax.CallPtr, list: psi.NodeRef) needs { rt.Go } fails { Refused } {
+    let argument = list.first_kid()
+    while argument.Valid() {
+        if argument.kind() == .ValueArgument { call.set_Args(call.Args().push(l.value_argument(call, argument)?)) }
+        argument = argument.next_kid()
+    }
+}
+
+/// An argument. Notes its name in the call.
+priv fn Lowerer.value_argument(mut l: Lowerer, call: syntax.CallPtr, n: psi.NodeRef) -> rt.Iface needs { rt.Go } fails { Refused } {
+    let value = n.first_kid()
+    // `f(g(`: as FIR, an argument of no type.
+    if l.recovering && has_nothing(n) { return syntax.Invalid(l.position(value)) }
+    if value.kind() == .ValueArgumentName {
+        while call.Names().len() < call.Args().len() { call.set_Names(call.Names().push(rt.Str {})) }
+        call.set_Names(call.Names().push(ident(value.first_kid().first_kid())))
+        // After the `=`
+        value = value.next_kid().next_kid()
+    }
+    if value.kind() != .Mul { return l.expression(value)? }
+    let spread = syntax.SpreadPtr.new_(syntax.Spread { exprBase: l.base(value), X: l.expression(value.next_kid())? })
+    l.record(spread.as_node(), n)
+    spread.as_node()
+}
+
+/// Reports the lambdas after the first one, `f() {} {}`, which kotlinc doesn't pass.
+priv fn Lowerer.extra_lambdas(mut l: Lowerer, first: psi.NodeRef) needs { rt.Go } {
+    let lambda = kid_after(first, .LambdaArgument)
+    while lambda.Valid() {
+        l.report(l.position(lambda), if is_on_new_line(lambda) { "unexpected trailing lambda on a new line" } else {
+            "only one lambda expression is allowed outside a parenthesized argument list"
+        })
+        lambda = kid_after(lambda, .LambdaArgument)
+    }
+}
+
+/// Whether the white space before a node breaks the line. A comment with several lines doesn't.
+priv fn is_on_new_line(n: psi.NodeRef) -> bool needs { rt.Go } {
+    let before = n.PreviousSibling()
+    while before.Valid() && before.IsTrivia() {
+        if before.kind() == .WhiteSpace && rt.Str.contains(before.Text(), rt.text("\n")) { return true }
+        before = before.PreviousSibling()
+    }
+    false
+}
+
+pub fn Lowerer.type_arguments_of(mut l: Lowerer, call: psi.NodeRef) -> rt.Slice<syntax.TypeArgPtr> needs { rt.Go } fails { Refused } {
+    let list = call.kid(.TypeArgumentList)
+    if list.Valid() { l.type_arguments(list)? } else { rt.Slice<syntax.TypeArgPtr> {} }
+}
+
+pub fn is_name_with_type_arguments(call: psi.NodeRef) -> bool needs { rt.Go } {
+    call.has(.TypeArgumentList) && !call.has(.ValueArgumentList) && !call.has(.LambdaArgument)
+}
+
+/// Whether a call is `x<Int>`, which is a property to FIR, and kotlinc reports. So is `C<Int>?.x`, but not `C<Int>.x`.
+priv fn has_only_type_arguments(call: psi.NodeRef) -> bool needs { rt.Go } {
+    is_name_with_type_arguments(call) && !(call.Parent().kind() == .DotQualifiedExpression && operands(call.Parent()).left == call)
+}
+
+/// Whether a call is the `C<Int>` in `C<Int>.Companion`, a class to FIR.
+priv fn is_typed_qualifier(call: psi.NodeRef) -> bool needs { rt.Go } {
+    if !is_name_with_type_arguments(call) || call.Parent().kind() != .DotQualifiedExpression { return false }
+    let sides = operands(call.Parent())
+    sides.count == 2 && sides.left == call
+}
+
+/// Notes the type arguments of a name or a member that isn't called.
+priv fn Lowerer.property_with_type_arguments(mut l: Lowerer, made: rt.Iface, n: psi.NodeRef) -> rt.Iface needs { rt.Go } fails { Refused } {
+    l.file.set_PropTypeArgs(noted(l.file.PropTypeArgs(), made, l.position(n.kid(.TypeArgumentList))))
+    let arguments = l.type_arguments_of(n)?
+    l.file.set_PropTypeArgLists(noted(l.file.PropTypeArgLists(), made, arguments))
+    made
+}

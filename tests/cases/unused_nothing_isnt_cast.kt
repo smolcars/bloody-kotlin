@@ -12,6 +12,7 @@ fun returned(n: Int) {
 }
 fun thrown(n: Int): Any? = when (n) { 1 -> J.nil(); else -> throw IllegalStateException() }
 fun everyBranch(n: Int) { when (n) { 1 -> J.other(); else -> return } }
+fun besideNull(n: Int) { if (n == 1) J.other() else null }
 val last: () -> Unit = { try { J.other() } catch (e: IllegalStateException) { throw e } }
 
 fun main() {
@@ -20,6 +21,6 @@ fun main() {
     last()
     give<Nothing>()
     J.other<Nothing?>()
-    for (f in listOf<() -> Any?>({ thrown(1) }, { everyBranch(1) }, { val x: Any? = give<Nothing>(); x }))
+    for (f in listOf<() -> Any?>({ thrown(1) }, { everyBranch(1) }, { besideNull(1) }, { val x: Any? = give<Nothing>(); x }))
         println(runCatching(f).exceptionOrNull()?.javaClass)
 }

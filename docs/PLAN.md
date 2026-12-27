@@ -267,6 +267,10 @@ that returns one. None has a fix planned yet.
 - An inner class of a generic class, where Java names it after a Kotlin class
   (`KSub.Inner`) or names an inner class of a Kotlin one with a dot (`Mid.Deep`).
   Ours takes it as raw, so `put(1)` is accepted where only a `String` is.
+- `Inner` in a Java class that extends a Kotlin `KBase`, where the superclass of
+  `KBase` is an alias of `Outer<String>`. Inside a class that extends
+  `Outer<Integer>`, ours takes it as `Outer<Integer>.Inner`, so `val n: Int =
+  read().get()` compiles and then throws a `ClassCastException`.
 
 **Crashes on invalid code**
 
@@ -283,6 +287,10 @@ that returns one. None has a fix planned yet.
 **Refused, but valid**
 
 - `J.get()!!` at the end of a branch whose value isn't used.
+- A `String` from `Inner` in a static class of a Java class that extends
+  `Outer<String>`: ours takes it as raw.
+- A Java field of type `T.Inner` for a `T extends Outer<String>`: ours takes it
+  as `T`.
 - `run { if (c) J.get() else throw e }`, also with a generic Kotlin function.
 - `return` without a label in an inline function's lambda, inside an anonymous
   function.

@@ -100,6 +100,9 @@ struct Meaning {
     ty: TypeId
     vars: Vec<VarId>
     adaptation: Option<Adaptation>
+    /// It is adapted for a type that promises reflection. That is an error, but K2 doesn't
+    /// look any further then.
+    is_forbidden: bool
     /// The parameters of the type with the function's own type parameters, for the choice
     /// between several.
     declared: Vec<TypeId>
@@ -165,12 +168,13 @@ fn Solver.settle_reference(mut v: Solver, reference: ReferenceId) {
     match v.find_target(reference, expected) {
         .One { spot } => {
             let target = v.references[r].shape.scopes[spot.scope][spot.i].clone()
-            if v.system.open_target(target, expected, v.references[r].is_alone) is .Some(meaning) {
-                let Meaning { ty, vars, adaptation, .. } = move meaning
-                v.references[r].ty = ty
-                v.references[r].vars.append_copy(vars)
-                v.references[r].adaptation = move adaptation
+            let Meaning { ty, vars, adaptation, is_forbidden, .. } = v.system.open_target(target, expected, v.references[r].is_alone)
+            if is_forbidden {
+                v.system.fail_reference(expected)
             }
+            v.references[r].ty = ty
+            v.references[r].vars.append_copy(vars)
+            v.references[r].adaptation = move adaptation
             v.references[r].target = .Some(spot)
             v.references[r].search = .Ended
         }
@@ -187,60 +191,79 @@ fn Solver.settle_reference(mut v: Solver, reference: ReferenceId) {
     }
 }
 
-/// What a reference would mean if it was passed for `expected`. Changes nothing.
+/// What a reference would mean if it was passed for `expected`. Changes nothing. As K2's
+/// `CandidateCollector`, it looks from the inner scopes to the outer ones until something
+/// fits, and takes what fits only with doubt if nothing else is found.
 fn Solver.find_target(mut v: Solver, reference: ReferenceId, expected: TypeId) -> Found {
-    let r = reference.index()
-    for scope in 0..v.references[r].shape.scopes.len() {
-        let targets = v.references[r].shape.scopes[scope].clone()
+    let is_alone = v.references[reference.index()].is_alone
+    // What a target needs can also clash with what the call around knows.
+    let around: Vec<VarId> = []
+    v.system.types.vars_in(expected, mut around)
+    let in_doubt: Found = .None
+    for scope in 0..v.references[reference.index()].shape.scopes.len() {
+        let targets = v.references[reference.index()].shape.scopes[scope].clone()
         let candidates: Vec<Candidate> = []
         let good: Vec<Match> = []
+        let forbidden: Vec<Match> = []
         let doubtful: Vec<Match> = []
-        // What a target needs can also clash with what the call around knows.
-        let around: Vec<VarId> = []
-        v.system.types.vars_in(expected, mut around)
         for i in 0..targets.len() {
             let faults = v.system.faults().len()
             let trial = v.system.begin()
-            let found = v.system.open_target(targets[i], expected, v.references[r].is_alone)
+            let found = v.system.open_target(targets[i], expected, is_alone)
             let candidate = targets[i].as_candidate(found)
-            if found is .Some(meaning) {
-                // As in K2, forks are left to the call around.
-                if v.system.faults().len() == faults {
-                    let place = Match { index: i, converted: [false for _ in candidate.function.params] }
-                    if v.system.has_empty_bounds(meaning.vars) || v.system.has_empty_bounds(around) {
-                        doubtful.push(move place)
-                    } else {
-                        good.push(move place)
-                    }
+            // As in K2, forks are left to the call around.
+            if v.system.faults().len() == faults {
+                let converts = found.adaptation is .Some(how) && how.converts_to_suspend
+                let place = Match { index: i, converted: [false for _ in candidate.function.params], is_adapted: converts }
+                if v.system.has_empty_bounds(found.vars) || v.system.has_empty_bounds(around) {
+                    // K2 takes a forbidden one then, and refuses it later.
+                    doubtful.push(move place)
+                } else if found.is_forbidden {
+                    forbidden.push(move place)
+                } else {
+                    good.push(move place)
                 }
             }
             v.system.roll_back(move trial)
             candidates.push(candidate)
         }
-        let all = if good.is_empty() { move doubtful } else { move good }
-        let fitting = [m.clone() for m in all if !(targets[m.index].repeats && all.any({ other => other.index + 1 == m.index }))]
-        if fitting.len() == 1 {
-            return .One(Spot { scope, i: fitting[0].index })
+        if !good.is_empty() {
+            return v.system.best_target(scope, targets, candidates, good)
         }
-        if !fitting.is_empty() {
-            return if v.system.most_specific(candidates, fitting, .Parameters) is .Some(i) { .One(Spot { scope, i }) } else { .Several }
+        if !forbidden.is_empty() {
+            return .None
+        }
+        if !doubtful.is_empty() && in_doubt is .None {
+            in_doubt = v.system.best_target(scope, targets, candidates, doubtful)
         }
     }
-    .None
+    in_doubt
+}
+
+/// The most specific one of the `fitting` targets in a scope. If there is none, those that
+/// don't have to become suspend functions come first.
+priv fn System.best_target(mut s: System, scope: u64, targets: Vec<Target>, candidates: Vec<Candidate>, fitting: Vec<Match>) -> Found {
+    let different = [m.clone() for m in fitting if !(targets[m.index].repeats && fitting.any({ other => other.index + 1 == m.index }))]
+    if different.len() == 1 {
+        return .One(Spot { scope, i: different[0].index })
+    }
+    if s.most_specific(candidates, different, .Parameters) is .Some(i) {
+        return .One(Spot { scope, i })
+    }
+    let as_is = [m.clone() for m in different if !m.is_adapted]
+    if as_is.is_empty() || as_is.len() == different.len() {
+        return .Several
+    }
+    if s.most_specific(candidates, as_is, .Parameters) is .Some(i) { .One(Spot { scope, i }) } else { .Several }
 }
 
 /// The target with the parameters that the reference's type has in this place. Only the
 /// default values that are used count.
-priv fn Target.as_candidate(target: Target, found: Option<Meaning>) -> Candidate {
+priv fn Target.as_candidate(target: Target, found: Meaning) -> Candidate {
     let Function { type_params, params, result, is_extension } = target.function.clone()
     let all: Vec<TypeId> = if is_extension { [params[0]] } else { [] }
-    let defaults: u64 = 0
-    if found is .Some(meaning) {
-        all.append_copy(meaning.declared)
-        if meaning.adaptation is .Some(how) {
-            defaults = how.passed.count({ passed => passed == Passed.Default })
-        }
-    }
+    all.append_copy(found.declared)
+    let defaults = if found.adaptation is .Some(how) { how.passed.count({ passed => passed == Passed.Default }) } else { 0u64 }
     Candidate {
         function: Function { type_params, params: all, result, is_extension },
         vararg: if target.vararg.is_some() { .Some([]) } else { .None },
@@ -248,9 +271,8 @@ priv fn Target.as_candidate(target: Target, found: Option<Meaning>) -> Candidate
     }
 }
 
-/// Requires that a reference to `target` fits `expected`. None if it would have to be
-/// adapted for a type that promises reflection.
-fn System.open_target(mut s: System, target: Target, expected: TypeId, is_alone: bool) -> Option<Meaning> {
+/// Requires that a reference to `target` fits `expected`.
+fn System.open_target(mut s: System, target: Target, expected: TypeId, is_alone: bool) -> Meaning {
     let first: u64 = if target.function.is_extension { 1 } else { 0 }
     let Opened { vars, params, ty: result } = s.open_function(target.function, [])
     let edits = [Edit { from: .Param(target.function.type_params[i]), to: s.types.var(vars[i]) } for i in 0..vars.len()]
@@ -270,17 +292,16 @@ fn System.open_target(mut s: System, target: Target, expected: TypeId, is_alone:
     let class = target.class
     let output = result
     let adaptation: Option<Adaptation> = .None
+    let is_forbidden = false
     if s.adapt(target, expected, hidden, edits) is .Some(adapted) {
         let Adapted { class: wanted, params: own, how } = move adapted
-        if s.types.promises_reflection(wanted) {
-            return .None
-        }
         class = wanted
         declared.append_copy(own)
         let keeps = is_alone && s.types.head(s.types.lower(target.function.result)) is .Param { .. }
         if how.drops_result && !keeps {
             output = s.types.plain(ClassId.UNIT)
         }
+        is_forbidden = s.types.promises_reflection(wanted)
         adaptation = .Some(move how)
     } else {
         for i in first..target.function.params.len() {
@@ -295,7 +316,7 @@ fn System.open_target(mut s: System, target: Target, expected: TypeId, is_alone:
     let extension = target.function.is_extension && !target.is_property && hidden == 1
     let ty = s.types.function(class, args, Receivers { extension })
     s.require(ty, expected, .Argument)
-    .Some(Meaning { ty, vars, adaptation, declared })
+    Meaning { ty, vars, adaptation, is_forbidden, declared }
 }
 
 /// A function that is called for another type than its own.
@@ -449,6 +470,7 @@ fn Solver.reference_to_waiting(mut v: Solver, reference: ReferenceId) -> Waiting
         let Signature { inputs, output, .. } = v.system.types.parts_of(low)
         return Waiting { ty: expected, inputs, output, is_reference: true }
     }
+    // The class has to be declared, so one that no target has is left out. None fits it.
     let reflected: Vec<ClassId> = []
     for scope in v.references[reference.index()].shape.scopes {
         for target in scope {

@@ -30,10 +30,13 @@ old code in [compiler/check](../compiler/check) still decides every type.
   method. `Solver.conversion` then names the interface that code generation has
   to make.
 - **Callable references.** What `::f` means is looked for when it is passed,
-  scope by scope. If several functions fit equally well, it waits like a lambda
-  until its parameters are known. `Solver.target` says which function it is, and
-  `Solver.adaptation` how to call it if it leaves out a default value, takes a
-  vararg one by one or drops its result.
+  scope by scope from the inside. The search ends at the first scope where
+  something fits, also if that would have to be adapted for a `KFunction`,
+  which is an error. It goes on if a type variable would get bounds without a
+  common subtype. If several functions fit equally well, it waits like a lambda
+  until its parameters are known. `Solver.target` says which function it is,
+  and `Solver.adaptation` how to call it if it leaves out a default value,
+  takes a vararg one by one or drops its result.
 - **Open literals.** `1` has a type that stands for every integer class it
   fits. It takes a class when the outermost call is solved.
 - **One system.** An expression and everything nested in it share one list of
@@ -216,6 +219,15 @@ These valid programs are refused. The old checker accepts those marked "main".
 - [ ] A lambda without a written type for a `F<*>` with a
       `fun interface F<E : Comparable<E>>`, and one for a functional interface that was
       read out of an `in` projection.
+- [ ] main: a function value for a suspend function type, `f(g)` for an
+      `f: suspend () -> Int` and a `g: () -> Int`.
+
+The old checker refuses these as well, so they don't stop working:
+
+- The lambdas above whose listed parameter becomes the receiver. Of the 2,581 calls in
+  the comparison that kotlinc accepts and that don't use an input, the engine refuses 4
+  for that reason.
+- The 141 calls in it that read an `Int` where a `Long` arrives.
 
 ## Tests
 

@@ -5,9 +5,12 @@ It writes random statements about number literals, branches, `?:`, generic calls
 lambdas, which call the functions of tests/generated/Prelude.kt. It also nests thirty kinds of call
 deeply, since a compiler that checks an argument twice takes twice as long for each level.
 
-The default run is the one CI makes. Raise --count or change --seed for a longer search. Statements
-given as arguments run instead of generated ones. tests/generated/known.tsv lists the differences we
-know of. A new one fails, and so does one that is gone, until --update-known records it.
+The default run is the one CI makes. tests/generated/known.tsv lists its differences. A new one
+fails, and so does one that is gone, until --update-known records it.
+
+For a longer search raise --count or change --seed. About one statement in fifty differs already, so
+give the compiler from before a change as --base: then only what that one got right counts. Statements
+given as arguments run instead of generated ones.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -149,17 +152,17 @@ def program(prelude, statements):
 
 
 class Compilers:
-    """Compile and run one file with either compiler."""
+    """Compile and run one file with a build of ours or, for None, with JetBrains' compiler."""
 
-    def __init__(self, binary, runtime):
-        self.binary, self.runtime = binary, runtime
+    def __init__(self, runtime):
+        self.runtime = runtime
         self.stdlib = Path(os.environ["KOTLIN_HOME"]) / "lib/kotlin-stdlib.jar"
 
-    def compile(self, ours, source, out):
-        if not ours:
+    def compile(self, binary, source, out):
+        if binary is None:
             return self.runtime.compile_jetbrains(None, [source], source.parent, str(self.stdlib), out, extra=("-nowarn",))
         try:
-            result = subprocess.run([str(a) for a in (self.binary, "-nowarn", "-jvm-target", "17", "-cp", self.stdlib, "-d", out, source)],
+            result = subprocess.run([str(a) for a in (binary, "-nowarn", "-jvm-target", "17", "-cp", self.stdlib, "-d", out, source)],
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", timeout=LIMIT)
         except subprocess.TimeoutExpired:
             return None, SLOW
@@ -168,7 +171,7 @@ class Compilers:
     def run(self, out):
         return self.runtime.run_java(f"{out}{os.pathsep}{self.stdlib}", "MainKt")[1]
 
-    def outcomes(self, ours, prelude, statements):
+    def outcomes(self, binary, prelude, statements):
         """What each statement printed, or why it didn't compile."""
         found, left = {}, dict(statements)
         with tempfile.TemporaryDirectory(prefix="generated-", dir=os.environ["TMPDIR"]) as scratch:
@@ -178,13 +181,13 @@ class Compilers:
                 text, places = program(prelude, left)
                 source.write_text(text)
                 shutil.rmtree(out, ignore_errors=True)
-                code, output = self.compile(ours, source, out)
+                code, output = self.compile(binary, source, out)
                 if code == 0:
                     break
                 errors = {places.get(int(line)): message
                           for line, message in re.findall(r"Main\.kt:(\d+):\d+: (?!warning)(.*)", output)}
                 if None in errors:
-                    raise ValueError(f"{'Ours' if ours else 'JetBrains'} refused the prelude: {errors[None]}")
+                    raise ValueError(f"{binary or 'JetBrains'} refused the prelude: {errors[None]}")
                 if errors:
                     found.update({key: f"{REFUSED}: {message}" for key, message in errors.items()})
                     left = {key: text for key, text in left.items() if key not in errors}
@@ -195,7 +198,7 @@ class Compilers:
                 else:
                     keys = list(left)
                     for half in (keys[:len(keys) // 2], keys[len(keys) // 2:]):
-                        found.update(self.outcomes(ours, prelude, {key: left[key] for key in half}))
+                        found.update(self.outcomes(binary, prelude, {key: left[key] for key in half}))
                     return found
             if left:
                 printed = {key: [] for key in left}
@@ -205,12 +208,12 @@ class Compilers:
                 found.update({key: " | ".join(parts) if len(parts) == 2 else f"died: {parts}" for key, parts in printed.items()})
         return found
 
-    def nested(self, ours, name):
+    def nested(self, binary, name):
         with tempfile.TemporaryDirectory(prefix="nested-", dir=os.environ["TMPDIR"]) as scratch:
             source = Path(scratch) / "src/Main.kt"
             source.parent.mkdir()
             source.write_text(nested(name))
-            code, output = self.compile(ours, source, Path(scratch) / "out")
+            code, output = self.compile(binary, source, Path(scratch) / "out")
             if code is None:
                 return SLOW
             if code:
@@ -230,9 +233,13 @@ def read_known(path=KNOWN):
     return {row.split("\t")[0]: tuple(row.split("\t")[1:]) for row in rows}
 
 
+def differences(results):
+    return {name: (short(a), short(b)) for name, (a, b, *_) in results.items() if short(a) != short(b)}
+
+
 def judge(results, known):
     """Split the differences into new ones and known ones that are gone or have changed."""
-    different = {name: (short(a), short(b)) for name, (a, b) in results.items() if short(a) != short(b)}
+    different = differences(results)
     new = [name for name, pair in different.items() if name not in known]
     changed = [name for name in results if name in known and different.get(name) != known[name]]
     return different, new, changed
@@ -244,11 +251,14 @@ def main():
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--count", type=int, default=COUNT, help=f"Statements to generate (default: {COUNT})")
     parser.add_argument("--compiler", type=Path, help="Another build of our compiler")
+    parser.add_argument("--base", type=Path, help="An older build. Only what it got right counts")
     parser.add_argument("--no-cache", action="store_true", help="Run JetBrains again without its cache")
     parser.add_argument("--update-known", action="store_true", help="Record the differences of this run as known")
     parser.add_argument("-j", "--jobs", type=int, default=4)
     args = parser.parse_args()
-    binary = args.compiler or workspace() / "bin/bloody-kotlin"
+    if args.update_known and (args.base or args.compiler or args.statements or (args.seed, args.count) != (1, COUNT)):
+        parser.error("--update-known records the default run")
+    binaries = [None, args.compiler or workspace() / "bin/bloody-kotlin", *([args.base] if args.base else [])]
     prelude = PRELUDE.read_text()
     statements = dict(enumerate(args.statements or generate(args.seed, args.count)))
     keys = list(statements)
@@ -256,26 +266,27 @@ def main():
     names = [] if args.statements else list(NESTED)
     start = time.monotonic()
     with CaseRuntime(jobs=args.jobs, use_cache=not args.no_cache) as runtime, ThreadPoolExecutor(args.jobs) as pool:
-        compilers = Compilers(binary, runtime)
-        batch_runs = [[pool.submit(compilers.outcomes, ours, prelude, batch) for ours in (False, True)] for batch in batches]
-        nested_runs = {name: [pool.submit(compilers.nested, ours, name) for ours in (False, True)] for name in names}
+        compilers = Compilers(runtime)
+        batch_runs = [[pool.submit(compilers.outcomes, binary, prelude, batch) for binary in binaries] for batch in batches]
+        nested_runs = {name: [pool.submit(compilers.nested, binary, name) for binary in binaries] for name in names}
         results = {}
-        for batch, (reference, blood) in zip(batches, batch_runs):
-            results.update({text: (reference.result()[key], blood.result()[key]) for key, text in batch.items()})
+        for batch, runs in zip(batches, batch_runs):
+            results.update({text: tuple(run.result()[key] for run in runs) for key, text in batch.items()})
         results.update({f"nested: {name}": tuple(run.result() for run in runs) for name, runs in nested_runs.items()})
-    known = read_known()
+    known = differences({name: (reference, base) for name, (reference, _, base) in results.items()}) if args.base else read_known()
     different, new, changed = judge(results, known)
+    if args.base:
+        changed = [name for name in changed if name in different]
     if args.statements:
         new = list(results)
     for name in new + changed:
-        reference, blood = results[name]
-        print(f"{'new' if name in new else 'was known'}: {name}\n  jetbrains {reference}\n  ours      {blood}")
-    refused = sum(short(reference) == REFUSED for reference, _ in results.values())
+        reference, blood, *_ = results[name]
+        print(f"{'new' if name in new else 'changed' if name in different else 'gone'}: {name}\n  jetbrains {reference}\n  ours      {blood}")
+    refused = sum(short(outcomes[0]) == REFUSED for outcomes in results.values())
     print(f"{len(results)} programs in {time.monotonic() - start:.0f} s, {refused} refused by JetBrains. "
           f"{len(different)} differ, {len(new)} of them new. {len(changed)} known ones changed.")
     if args.update_known:
-        known = {**{name: pair for name, pair in known.items() if name not in results}, **different}
-        KNOWN.write_text("\n".join([HEADER, *("\t".join((name, *pair)) for name, pair in sorted(known.items()))]) + "\n")
+        KNOWN.write_text("\n".join([HEADER, *("\t".join((name, *pair)) for name, pair in sorted(different.items()))]) + "\n")
     elif new or changed:
         raise SystemExit(1)
 

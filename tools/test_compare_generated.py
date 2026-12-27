@@ -41,7 +41,7 @@ class Generated(unittest.TestCase):
     def test_statements_are_told_apart(self):
         """One is refused, one crashes the compiler and one prints."""
         class Fake(Compilers):
-            def compile(self, ours, source, out):
+            def compile(self, binary, source, out):
                 lines = source.read_text().splitlines()
                 refused = [i for i, line in enumerate(lines, 1) if "bad" in line]
                 if refused:
@@ -55,7 +55,7 @@ class Generated(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             fake = Fake.__new__(Fake)
             with patch.dict(os.environ, TMPDIR=tmp):
-                found = fake.outcomes(True, "prelude", {0: "good", 1: "bad", 2: "crash", 3: "good"})
+                found = fake.outcomes("ours", "prelude", {0: "good", 1: "bad", 2: "crash", 3: "good"})
         self.assertEqual(found, {0: "Long 1; | Long 2;", 1: f"{REFUSED}: no", 2: "crashed: panic", 3: "Long 1; | Long 2;"})
 
     def test_places(self):

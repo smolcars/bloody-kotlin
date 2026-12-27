@@ -122,13 +122,27 @@ python3 -m unittest discover -s tools
 python3 -m unittest discover -s tools/apps
 python3 tools/build_blood.py --tests
 python3 tools/compare_cases.py
+python3 tools/compare_generated.py
 python3 tools/compare_packages.py
 python3 tools/compare_kotlin.py "${KOTLIN_SOURCE:?}"
 ```
 
 [CI](../.github/workflows/ci.yml) runs these for every pull request, the last
-three as jobs of their own, and fails on any difference from the baseline. A
+four as jobs of their own, and fails on any difference from the baseline. A
 change that makes a report better also has to update the report.
+
+[compare_generated.py](../tools/compare_generated.py) writes 3,000 random
+statements from a fixed seed, about number literals, branches, overloads and
+lambdas, and nests thirty kinds of call 22 deep to find calls that take
+exponential time. Both compilers must accept the same statements and the
+programs must print the same. The [known differences](../tests/generated/known.tsv)
+are bugs to fix. When a change fixes some, run it with `--update-known` and
+check that no new ones came in. Before a change to the checker is merged,
+search further than CI does, against a build from before the change:
+
+```sh
+python3 tools/compare_generated.py --seed 2 --count 20000 --base OLD_COMPILER
+```
 
 Run `blood lint` separately and inspect all warnings. To focus on a
 package, use a command such as `python3 tools/compare_packages.py cmd/kc`.

@@ -113,13 +113,6 @@ def _sync_stage(stage, file_map):
         shutil.copyfile(src, dst)
 
 
-def _drop_debug_info(binary):
-    """Keep the names of functions, which rt/trace.blood reads after a panic, and nothing else."""
-    if os.name == "nt":
-        return  # it reads none on Windows, which has no strip
-    subprocess.run(["strip", "-S", binary], check=True)
-
-
 def build(work, target, clean=False):
     if target not in (COMPILER, VERIFIER):
         raise ValueError(f"Unsupported build target: {target}")
@@ -128,7 +121,9 @@ def build(work, target, clean=False):
     for name in ("home", "tmp", "bin", "stage"):
         (work / name).mkdir(exist_ok=True)
     isolate(work)
-    os.environ.update(BLOOD_JOBS="4", CLANG_MODULE_CACHE_PATH=str(work / "cache/clang"))
+    # rt/trace.blood reads the names of functions after a panic. --symbols would add the debug
+    # information, which makes the build much slower.
+    os.environ.update(BLOOD_JOBS="4", BLOOD_KEEP_SYMS="1", CLANG_MODULE_CACHE_PATH=str(work / "cache/clang"))
     stage = stage_root / target
     stamp_path = stage_root / f"{target}.stamp"
     with _stage_lock(stage_root / f"{target}.lock") as lock_fd:
@@ -165,9 +160,8 @@ def build(work, target, clean=False):
             if fcntl is not None:
                 run_kwargs["pass_fds"] = (lock_fd,)
             # Keep one persistent .blood cache per target so incremental edits reuse unchanged modules.
-            subprocess.run(["blood", "build", "compiler.main", "--release", "--lto", "thin", "--symbols",
+            subprocess.run(["blood", "build", "compiler.main", "--release", "--lto", "thin",
                             "--db", ".blood", "-o", binary], **run_kwargs)
-            _drop_debug_info(binary)
             if inputs(target) != record or fingerprint(sources(stage, COMPILER)) != record["sources"]:
                 raise ValueError("Inputs changed during the build")
             if target == COMPILER:

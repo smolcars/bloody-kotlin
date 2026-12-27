@@ -1,0 +1,239 @@
+/// Writes the classes that codegen builds.
+/// shortcut: a class and its constants are in the shared heap, until codegen owns a native class.
+namespace classfile
+
+/// What a class file has behind its constants. Writing it adds constants, and their order is
+/// kotlinc's: where a name is asked for, before or after what it's the name of, matters.
+struct Writer { class: ClassPtr, pool: PoolPtr, out: std.bytes.Bytes = std.bytes.Bytes.new() }
+
+fn Writer.of(class: ClassPtr) -> Writer needs { rt.Go } { Writer { class: class, pool: class.pool() } }
+
+/// The class file.
+pub fn ClassPtr.Bytes(c: ClassPtr) -> rt.Slice<u8> needs { rt.Go } {
+    c.set_written(true)
+    let w = Writer.of(c)
+    w.names()
+    w.members(c.fields())
+    w.members(c.methods())
+    let (inner_at, inner) = w.class_attributes()
+    let size = w.pool.bytes().len().to_u64() + w.out.len()
+    let file = rt.Slice.make<u8>(0, size.to_i64()).append_bytes(w.pool.bytes().raw())
+    rt.binary.big.put16(file.from(8), w.pool.count())
+    file.append_bytes(w.out.view_range(0, inner_at)).append_bytes(w.out.view_range(inner, w.out.len())).append_bytes(w.out.view_range(inner_at, inner))
+}
+
+/// The class's flags and name, and what it extends.
+priv fn Writer.names(mut w: Writer) needs { rt.Go } {
+    let c = w.class
+    w.out.push_u16_be(c.Access())
+    w.out.push_u16_be(w.pool.Class(c.Name()))
+    w.out.push_u16_be(w.pool.Class(c.Super()))
+    w.classes(c.Interfaces())
+}
+
+priv fn Writer.classes(mut w: Writer, names: rt.Slice<rt.Str>) needs { rt.Go } {
+    w.number(names.len())
+    for i in 0..names.len() { w.out.push_u16_be(w.pool.Class(names.at(i))) }
+}
+
+/// Class files have the lower 16 bits of a number, such as a line, that needs more.
+@overflow(wrap)
+fn Writer.number(mut w: Writer, n: i64) { w.out.push_u16_be((n & 0xffff).to_u16()) }
+
+/// Fields or methods.
+priv fn Writer.members(mut w: Writer, members: rt.Slice<Member_Ptr>) needs { rt.Go } {
+    w.number(members.len())
+    for i in 0..members.len() {
+        let m = members.at(i)
+        w.out.push_u16_be(m.access())
+        w.out.push_u16_be(m.name())
+        w.out.push_u16_be(m.desc())
+        let list = w.list()
+        if m.constant() != 0 { w.short(list, w.pool.Utf8(rt.text("ConstantValue")), [m.constant()]) }
+        if !m.code().is_nil() { w.code(list, m) }
+        w.class_list(list, rt.text("Exceptions"), m.excNames())
+        w.member_attributes(list, m)
+    }
+}
+
+/// Things that follow each other, given where their number is.
+@derive(Copy)
+struct List { count_at: u64 }
+
+/// Starts a list, with nothing in it yet.
+fn Writer.list(mut w: Writer) -> List {
+    w.out.push_u16_be(0)
+    List { count_at: w.out.len() - 2 }
+}
+
+fn Writer.counted(w: Writer, list: List) -> u16 { std.bytes.load_u16_be(w.out.view_of(), list.count_at) }
+
+/// Counts one more.
+@overflow(wrap)
+fn Writer.count(mut w: Writer, list: List) { w.out.put_u16_be(list.count_at, w.counted(list) + 1) }
+
+/// Makes room for the name and the size of an attribute, and tells where it starts.
+fn Writer.begin(mut w: Writer) -> u64 {
+    w.out.push_u16_be(0)
+    w.out.push_u32_be(0)
+    w.out.len() - 6
+}
+
+/// Ends the attribute that starts at an offset, and adds it to a list.
+fn Writer.end(mut w: Writer, list: List, start: u64, name: u16) { w.end_at(list, start, w.out.len(), name) }
+
+/// The same for one that has another behind it already.
+fn Writer.end_at(mut w: Writer, list: List, start: u64, end: u64, name: u16) {
+    w.out.put_u16_be(start, name)
+    w.out.put_u32_be(start + 2, (end - start - 6).to_u32())
+    w.count(list)
+}
+
+/// Writes an attribute that has a few numbers of constants.
+priv fn Writer.short(mut w: Writer, list: List, name: u16, numbers: [u16]) {
+    let start = w.begin()
+    for n in numbers { w.out.push_u16_be(n) }
+    w.end(list, start, name)
+}
+
+/// Writes an attribute with names of classes, if there are any.
+priv fn Writer.class_list(mut w: Writer, list: List, name: rt.Str, classes: rt.Slice<rt.Str>) needs { rt.Go } {
+    if classes.len() == 0 { return }
+    let start = w.begin()
+    w.classes(classes)
+    w.end(list, start, w.pool.Utf8(name))
+}
+
+/// What fields, methods and record components can have.
+priv fn Writer.member_attributes(mut w: Writer, list: List, m: Member_Ptr) needs { rt.Go } {
+    if m.deprecated() { w.short(list, w.pool.Utf8(rt.text("Deprecated")), []) }
+    w.signature(list, m.signature())
+    w.all_annotations(list, m.anns())
+    if m.params().len() > 0 {
+        w.parameter_annotations(list, m, true)
+        w.parameter_annotations(list, m, false)
+    }
+    if w.class.ParamNames() { w.parameter_names(list, m) }
+    if !m.deflt().is_nil() {
+        let name = w.pool.Utf8(rt.text("AnnotationDefault"))
+        let start = w.begin()
+        w.value(m.deflt().get_())
+        w.end(list, start, name)
+    }
+}
+
+priv fn Writer.signature(mut w: Writer, list: List, signature: rt.Str) needs { rt.Go } {
+    if signature.len() == 0 { return }
+    let name = w.pool.Utf8(rt.text("Signature"))
+    w.short(list, name, [w.pool.Utf8(signature)])
+}
+
+/// Writes the class's own attributes. InnerClasses comes last, as it lists the nested classes
+/// that the constants of all others name, but kotlinc has it earlier. Gives where it belongs
+/// and where it is.
+priv fn Writer.class_attributes(mut w: Writer) -> (u64, u64) needs { rt.Go } {
+    let c = w.class
+    let list = w.list()
+    if c.SourceFile().len() > 0 {
+        let name = w.pool.Utf8(rt.text("SourceFile"))
+        w.short(list, name, [w.pool.Utf8(c.SourceFile())])
+    }
+    let annotations = c.anns()
+    if c.SMAP().Inlined() {
+        let map = c.SMAP().String()
+        let name = w.pool.Utf8(rt.text("SourceDebugExtension"))
+        let start = w.begin()
+        w.out.push_bytes(map.raw())
+        w.end(list, start, name)
+        annotations.invisible = annotations.invisible.clipped().push(source_map_annotation(map))
+    }
+    let inner_at = w.out.len()
+    w.signature(list, c.Signature())
+    if !c.Enclosing().is_nil() { w.enclosing(list, c.Enclosing()) }
+    w.all_annotations(list, annotations)
+    w.class_list(list, rt.text("PermittedSubclasses"), c.Permitted())
+    if c.components().len() > 0 { w.record(list, c.components()) }
+    // The methods' code has added these.
+    if !w.pool.known_bootstraps().is_nil() {
+        let start = w.begin()
+        w.number(w.pool.known_bootstraps().len())
+        w.out.push_bytes(w.pool.bootstraps().raw())
+        w.end(list, start, w.pool.Utf8(rt.text("BootstrapMethods")))
+    }
+    let inner = w.out.len()
+    w.inner_classes(list)
+    (inner_at, inner)
+}
+
+/// The annotation that has a class's source map in parts, for tools that can't read the attribute.
+priv fn source_map_annotation(map: rt.Str) -> Annotation needs { rt.Go } {
+    let parts = rt.Slice.nil<ElementValue>()
+    let texts = smapChunks(map)
+    for i in 0..texts.len() { parts = parts.push(ElementValue { Tag: 's', Const: bridge.text(texts.at(i)) }) }
+    let value = ElementPair { Name: rt.text("value"), Value: ElementValue { Tag: '[', Elems: parts } }
+    Annotation { Type: rt.text("Lkotlin/jvm/internal/SourceDebugExtension;"), Values: rt.slice_of<ElementPair>([value]) }
+}
+
+priv fn Writer.enclosing(mut w: Writer, list: List, e: EnclosingMethodPtr) needs { rt.Go } {
+    let method: u16 = if e.Name().len() == 0 { 0 } else { w.pool.NameAndType(e.Name(), e.Desc()) }
+    let name = w.pool.Utf8(rt.text("EnclosingMethod"))
+    w.short(list, name, [w.pool.Class(e.Class()), method])
+}
+
+priv fn Writer.record(mut w: Writer, list: List, components: rt.Slice<Member_Ptr>) needs { rt.Go } {
+    let start = w.begin()
+    w.number(components.len())
+    for i in 0..components.len() {
+        let m = components.at(i)
+        w.out.push_u16_be(m.name())
+        w.out.push_u16_be(m.desc())
+        let own = w.list()
+        w.member_attributes(own, m)
+    }
+    w.end(list, start, w.pool.Utf8(rt.text("Record")))
+}
+
+priv fn is_nested(class: rt.Str) -> bool needs { rt.Go } { (std.bytes.find_byte_opt(class.raw(), '$') ?? 0) > 0 }
+
+/// Writes the entries of nested classes that codegen gives, and those of the ones that
+/// constants name. A class is behind the classes that it's nested in.
+priv fn Writer.inner_classes(mut w: Writer, list: List) needs { rt.Go } {
+    let entries = rt.Slice.nil<InnerClassEntry>()
+    // The JVM allows one entry for a class, but codegen can add it from the class and from its outer class.
+    let seen = rt.Map.make<rt.Str, bool>(0)
+    let given = w.class.InnerClasses()
+    for i in 0..given.len() {
+        let e = given.at(i)
+        if seen.get(e.Inner) { continue }
+        seen.set(e.Inner, true)
+        entries = entries.push(e)
+    }
+    if !w.class.Nested().is_nil() {
+        let named = rt.Slice.nil<InnerClassEntry>()
+        for text in w.pool.nested_names() {
+            let name = rt.Str.of(text)
+            while !seen.get(name) && is_nested(name) {
+                seen.set(name, true)
+                let (e, known) = gen.call_Str__InnerClassEntry_bool(w.class.Nested(), name)
+                if !known { break }
+                named = named.push(e)
+                name = e.Outer
+            }
+        }
+        named.sort_by({ a, b => rt.Str.cmp(a.Inner, b.Inner) < 0 })
+        entries = entries.push_all(named)
+    }
+    if entries.len() == 0 { return }
+    let start = w.begin()
+    w.number(entries.len())
+    for i in 0..entries.len() {
+        let e = entries.at(i)
+        let outer: u16 = if e.Outer.len() == 0 { 0 } else { w.pool.Class(e.Outer) }
+        let simple: u16 = if e.Simple.len() == 0 { 0 } else { w.pool.Utf8(e.Simple) }
+        w.out.push_u16_be(w.pool.Class(e.Inner))
+        w.out.push_u16_be(outer)
+        w.out.push_u16_be(simple)
+        w.out.push_u16_be(e.Access)
+    }
+    w.end(list, start, w.pool.Utf8(rt.text("InnerClasses")))
+}

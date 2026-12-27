@@ -1,0 +1,391 @@
+/// Follows a value that is written to a local variable, to tell whether anything can read it.
+namespace check
+
+/// What code does with the value that a variable has before it.
+@derive(Eq)
+enum Fate {
+    /// The value is still there after it.
+    Kept
+    /// It overwrites the value or leaves the function, and reads nothing before.
+    Gone
+    /// It may read the value.
+    Read
+}
+
+/// Where a value goes after the statements of a block.
+enum After { Unread, Read, Continues(check.StatementPlace) }
+
+/// Whether nothing reads the value that the statement at `place` writes to `v`: what comes after overwrites it or leaves
+/// the function first, or `v` goes out of scope.
+pub fn LocalCode.is_unread_after(code: check.LocalCode, v: check.LocalVariable, place: check.StatementPlace) -> bool needs { rt.Go } {
+    if code.may_be_read_after_throw(v, place.block) { return false }
+    let lambdas = code.lambdas_around(v, place.block)
+    let at = place
+    loop {
+        match code.after(v, at, lambdas) {
+            .Unread => { return true }
+            .Read => { return false }
+            .Continues(next) => { at = next }
+        }
+    }
+}
+
+/// Any statement may throw, which takes the value to the `catch` and `finally` blocks in the scope of `v`. A `catch` has
+/// to overwrite it or leave, and a `finally` may not read it. From there the value goes to the next `try` around.
+priv fn LocalCode.may_be_read_after_throw(code: check.LocalCode, v: check.LocalVariable, block: syntax.BlockPtr) -> bool needs { rt.Go } {
+    let around_variable = code.tries.get(v.block)
+    let tries = code.tries.get(block)
+    for i in 0..tries.len() {
+        let x = tries.at(i)
+        if around_variable.any_match({ other => other == x }) { continue }
+        for k in 0..x.Catches().len() { if !code.is_gone_in(x.Catches().at(k).Body(), v.symbol) { return true } }
+        if code.fate_in_block(x.Finally(), v.symbol) == .Read { return true }
+    }
+    false
+}
+
+/// The lambdas in the scope of `v` that `block` is in. A `return@label` to one of them skips what follows there.
+priv fn LocalCode.lambdas_around(code: check.LocalCode, v: check.LocalVariable, block: syntax.BlockPtr) -> Vec<syntax.LambdaPtr> needs { rt.Go } {
+    let found: Vec<syntax.LambdaPtr> = []
+    let at = block
+    while at != v.block {
+        let parent = code.parents.get(at)
+        if syntax.node(parent) is .Lambda(lambda) { found.push(lambda) }
+        let .Some(place) = code.place_of(parent) else { break }
+        at = place.block
+    }
+    found
+}
+
+/// Where the value goes after the statement at `place`.
+priv fn LocalCode.after(code: check.LocalCode, v: check.LocalVariable, place: check.StatementPlace, lambdas: Vec<syntax.LambdaPtr>) -> After needs { rt.Go } {
+    let statements = place.block.Stmts()
+    for i in place.index + 1..statements.len() {
+        let statement = statements.at(i)
+        if loop_jump(statement) is .Some(jump) { return code.after_jump(v, place.block, jump) }
+        if !lambdas.is_empty() && returns_to_any(statement, lambdas) { return .Read }
+        match code.fate(statement, v.symbol) {
+            .Gone => { return .Unread }
+            .Read => { return .Read }
+            .Kept => {}
+        }
+    }
+    let parent = code.parents.get(place.block)
+    if place.block != v.block { return code.after_block(v, place.block, parent) }
+    // The condition of a do-while sees the variables of the body.
+    if syntax.node(parent) is .While(x) && x.Do() && check.may_read(x.Cond(), v.symbol) { .Read } else { .Unread }
+}
+
+/// Where the value goes after `block`, a part of `parent`.
+priv fn LocalCode.after_block(code: check.LocalCode, v: check.LocalVariable, block: syntax.BlockPtr, parent: rt.Iface) -> After needs { rt.Go } {
+    match syntax.node(parent) {
+        .If(_) | .When(_) => {}
+        .Try(x) => {
+            if block == x.Finally() {
+                // It goes on with the jump that the parts before end with. The tries around are checked before.
+                if code.always_leaves(x) { return .Unread }
+            } else {
+                match code.fate_in_block(x.Finally(), v.symbol) {
+                    .Gone => { return .Unread }
+                    .Read => { return .Read }
+                    .Kept => {}
+                }
+            }
+        }
+        // The condition comes next, and then the body again or what follows the loop.
+        .While(x) => { if check.may_read(x.Cond(), v.symbol) || code.fate_in_block(x.Body(), v.symbol) == .Read { return .Read } }
+        .For(x) => { if code.fate_in_block(x.Body(), v.symbol) == .Read { return .Read } }
+        .Lambda(x) => {
+            if !check.runs_in_place(x) { return .Read }
+            // It may run again unless a contract says it doesn't.
+            if !x.Once() && !x.AtMostOnce() && code.fate_in_block(x.Body(), v.symbol) == .Read { return .Read }
+            let .Some(place) = code.place_of(parent) else { return .Read }
+            let statement = place.block.Stmts().at(place.index)
+            // The condition or the range of a loop may run again.
+            if syntax.node(statement) is .While(_) | .For(_) || may_read_after(statement, x, v.symbol) { return .Read }
+            return .Continues(place)
+        }
+        _ => { return .Read }
+    }
+    if code.place_of(parent) is .Some(place) { .Continues(place) } else { .Read }
+}
+
+/// Where the value goes with a `break` or `continue` in `block`: through the `finally` blocks between, and then on after
+/// the loop, or to the end of its body.
+priv fn LocalCode.after_jump(code: check.LocalCode, v: check.LocalVariable, block: syntax.BlockPtr, jump: syntax.JumpPtr) -> After needs { rt.Go } {
+    let body = match syntax.node(jump.Loop()) {
+        .While(x) => x.Body()
+        .For(x) => x.Body()
+        _ => syntax.BlockPtr {}
+    }
+    if body.is_nil() { return .Read }
+    let at = block
+    while at != body {
+        if at == v.block { return .Unread }
+        let parent = code.parents.get(at)
+        match syntax.node(parent) {
+            .Try(x) => {
+                if at != x.Finally() {
+                    match code.fate_in_block(x.Finally(), v.symbol) {
+                        .Gone => { return .Unread }
+                        .Read => { return .Read }
+                        .Kept => {}
+                    }
+                }
+            }
+            .If(_) | .When(_) | .While(_) | .For(_) => {}
+            _ => { return .Read }
+        }
+        let .Some(place) = code.place_of(parent) else { return .Read }
+        at = place.block
+    }
+    if jump.Kind() == syntax.CONTINUE {
+        if syntax.node(jump.Loop()) is .While(x) && check.may_read(x.Cond(), v.symbol) { return .Read }
+        if code.fate_in_block(body, v.symbol) == .Read { return .Read }
+    }
+    if body == v.block { return .Unread }
+    if code.place_of(jump.Loop()) is .Some(place) { .Continues(place) } else { .Read }
+}
+
+/// The `break` or `continue` that a statement is, if the checker found its loop.
+priv fn loop_jump(statement: rt.Iface) -> Option<syntax.JumpPtr> needs { rt.Go } {
+    let .ExprStmt(x) = syntax.node(statement) else { return .None }
+    let .Jump(jump) = syntax.node(x.X()) else { return .None }
+    if !jump.Loop().is_nil() && (jump.Kind() == syntax.BREAK || jump.Kind() == syntax.CONTINUE) { .Some(jump) } else { .None }
+}
+
+/// Whether `n` has a `return@label` that ends one of the lambdas early.
+priv fn returns_to_any(n: rt.Iface, lambdas: Vec<syntax.LambdaPtr>) -> bool needs { rt.Go } {
+    let found = false
+    check.walk_with_guards(n, { n =>
+        if syntax.node(n) is .Jump(jump) && jump.Kind() == syntax.RETURN && !jump.Lambda().is_nil() && lambdas.contains(jump.Lambda()) { found = true }
+        !found
+    })
+    found
+}
+
+/// What a block does with the value of `variable`: the first of its statements that doesn't keep it decides.
+priv fn LocalCode.fate_in_block(code: check.LocalCode, block: syntax.BlockPtr, variable: types.VarSymPtr) -> Fate needs { rt.Go } {
+    if block.is_nil() { return .Kept }
+    for i in 0..block.Stmts().len() {
+        let fate = code.fate(block.Stmts().at(i), variable)
+        if fate != .Kept { return fate }
+    }
+    .Kept
+}
+
+priv fn LocalCode.is_gone_in(code: check.LocalCode, block: syntax.BlockPtr, variable: types.VarSymPtr) -> bool needs { rt.Go } { code.fate_in_block(block, variable) == .Gone }
+
+/// What a statement does with the value of `variable`.
+priv fn LocalCode.fate(code: check.LocalCode, statement: rt.Iface, variable: types.VarSymPtr) -> Fate needs { rt.Go } {
+    if has_jump_outside(statement) { return .Read }
+    match syntax.node(statement) {
+        .While(x) => { return code.fate_in_while(x, variable) }
+        .For(x) => { return if check.may_read(x.Range(), variable) || code.fate_in_block(x.Body(), variable) == .Read { .Read } else { .Kept } }
+        .Assign(x) => {
+            if x.Op() == syntax.ASSIGN && syntax.node(x.Target()) is .Ident(id) && id.Sym() == variable { return if check.count_uses(x.Value(), variable) > 0 { .Read } else { .Gone } }
+        }
+        .ExprStmt(x) => {
+            let is_gone = match syntax.node(x.X()) {
+                .Jump(x) => (x.Kind() == syntax.RETURN || x.Kind() == syntax.THROW) && check.count_uses(x.X(), variable) == 0
+                .If(x) => !x.Else().is_nil() && !check.may_read(x.Cond(), variable) && code.is_gone_in(x.Then(), variable) && code.is_gone_in(x.Else(), variable)
+                .When(x) => code.is_gone_in_when(x, variable)
+                .Try(x) => code.is_gone_in_try(x, variable)
+                _ => false
+            }
+            if is_gone { return .Gone }
+        }
+        _ => {}
+    }
+    if check.may_read(statement, variable) { .Read } else { .Kept }
+}
+
+/// The body of a do-while and of `while (true)` runs at least once. A `while (true)` without `break` never ends.
+priv fn LocalCode.fate_in_while(code: check.LocalCode, x: syntax.WhilePtr, variable: types.VarSymPtr) -> Fate needs { rt.Go } {
+    let is_run = x.Do() || is_true(x.Cond())
+    if !is_run && check.may_read(x.Cond(), variable) { return .Read }
+    let in_body = code.fate_in_block(x.Body(), variable)
+    if is_run { return if in_body == .Kept && check.may_read(x.Cond(), variable) { .Read } else { in_body } }
+    if in_body == .Read || x.Infinite() { in_body } else { .Kept }
+}
+
+priv fn is_true(e: rt.Iface) -> bool needs { rt.Go } { syntax.node(check.unchecked(e)) is .BoolLit(x) && x.Val() }
+
+/// Whether a `when` with an `else` overwrites the value on every path and reads it nowhere before.
+priv fn LocalCode.is_gone_in_when(code: check.LocalCode, x: syntax.WhenPtr, variable: types.VarSymPtr) -> bool needs { rt.Go } {
+    if check.may_read(x.Subject(), variable) { return false }
+    let has_else = false
+    for i in 0..x.Branches().len() {
+        let branch = x.Branches().at(i)
+        has_else = has_else || branch.Else()
+        for k in 0..branch.Conds().len() { if check.may_read(branch.Conds().at(k).X, variable) { return false } }
+        if check.may_read(branch.Guard(), variable) || !code.is_gone_in(branch.Body(), variable) { return false }
+    }
+    has_else
+}
+
+/// Whether a `try` overwrites the value on every path and reads it nowhere before: its `finally` block does, or its
+/// block and every `catch`, which may start anywhere in the block.
+priv fn LocalCode.is_gone_in_try(code: check.LocalCode, x: syntax.TryPtr, variable: types.VarSymPtr) -> bool needs { rt.Go } {
+    let (catches_end_it, a_catch_reads) = (true, false)
+    for i in 0..x.Catches().len() {
+        let caught = x.Catches().at(i).Body()
+        catches_end_it = catches_end_it && code.is_gone_in(caught, variable)
+        a_catch_reads = a_catch_reads || check.may_read(caught.as_node(), variable)
+    }
+    if !a_catch_reads && code.is_gone_in(x.Finally(), variable) && !check.may_read(x.Body().as_node(), variable) { return true }
+    catches_end_it && code.is_gone_in(x.Body(), variable) && (x.Finally().is_nil() || !check.may_read(x.Finally().as_node(), variable))
+}
+
+/// Whether the block of a `try` and each `catch` end with a `return` or a `throw` on every path.
+priv fn LocalCode.always_leaves(code: check.LocalCode, x: syntax.TryPtr) -> bool needs { rt.Go } {
+    if !code.is_gone_in(x.Body(), code.unused) { return false }
+    for i in 0..x.Catches().len() { if !code.is_gone_in(x.Catches().at(i).Body(), code.unused) { return false } }
+    true
+}
+
+/// Whether `n` has a `break` or a `continue` of a loop around it. It may take the value to a read after that loop, or in
+/// its next round.
+priv fn has_jump_outside(n: rt.Iface) -> bool needs { rt.Go } {
+    let found = false
+    let loops = rt.Map<rt.Iface, bool> {}
+    syntax.Inspect(n, { n =>
+        match syntax.node(n) {
+            .While(_) | .For(_) => {
+                if loops.is_nil() { loops = rt.Map.make<rt.Iface, bool>(0) }
+                loops.set(n, true)
+            }
+            .Jump(x) => { if (x.Kind() == syntax.BREAK || x.Kind() == syntax.CONTINUE) && (x.Loop().is_nil() || !loops.get(x.Loop())) { found = true } }
+            _ => {}
+        }
+        !found
+    })
+    found
+}
+
+/// How many times `n` uses `variable`.
+pub fn count_uses(n: rt.Iface, variable: types.VarSymPtr) -> i64 needs { rt.Go } {
+    let count = 0i64
+    walk_written(n, { n =>
+        if syntax.node(n) is .Ident(id) && id.Sym() == variable { count += 1 }
+        true
+    })
+    count
+}
+
+/// Whether `n` may read `variable`: it uses it, and not only as the target of `=`.
+pub fn may_read(n: rt.Iface, variable: types.VarSymPtr) -> bool needs { rt.Go } {
+    let found = false
+    let target = syntax.IdentPtr {}
+    walk_written(n, { n =>
+        match syntax.node(n) {
+            // The walk sees its target next.
+            .Assign(x) => { if x.Op() == syntax.ASSIGN && syntax.node(x.Target()) is .Ident(id) { target = id } }
+            .Ident(id) => { if id.Sym() == variable && id != target { found = true } }
+            _ => {}
+        }
+        !found
+    })
+    found
+}
+
+/// Calls `see`, as `check.walk_with_guards` does, for what is written in `n`, not the statements that the checker rewrote
+/// `x += 1` and `x++` to.
+priv fn walk_written(n: rt.Iface, see: (rt.Iface) -> bool) needs { rt.Go } {
+    check.walk_with_guards(n, { n => see(n) && !walk_operands(n, see) })
+}
+
+/// Walks over the operands of an assignment or a step. Returns whether `n` is one.
+priv fn walk_operands(n: rt.Iface, see: (rt.Iface) -> bool) -> bool needs { rt.Go } {
+    match syntax.node(n) {
+        .Assign(x) => {
+            // `may_read` relies on the target being next.
+            walk_written(x.Target(), see)
+            walk_written(x.Value(), see)
+            true
+        }
+        .Unary(x) => {
+            if x.Op() != syntax.INC && x.Op() != syntax.DEC { return false }
+            walk_written(x.X(), see)
+            true
+        }
+        _ => false
+    }
+}
+
+/// Whether `statement` may read `variable` after `lambda`, which is in it, has run.
+priv fn may_read_after(statement: rt.Iface, lambda: syntax.LambdaPtr, variable: types.VarSymPtr) -> bool needs { rt.Go } {
+    let start = syntax.StartPos(lambda.as_node())
+    let found = false
+    check.walk_with_guards(statement, { n =>
+        if found || rt.iface_eq(n, lambda.as_node()) { return false }
+        if syntax.node(n) is .Ident(id) && id.Sym() == variable && !check.before(id.P(), start) { found = true }
+        !found
+    })
+    found
+}
+
+/// Whether the write of `v` at `at`, in the statement at `place`, runs before all code that may read `v` later.
+pub fn LocalCode.is_before_capture(code: check.LocalCode, v: check.LocalVariable, at: syntax.Pos, place: check.StatementPlace) -> bool needs { rt.Go } {
+    let .Some(captured) = v.captured else { return true }
+    // What only assigns it can't read a value.
+    if !v.is_read_captured && !code.is_in_lambda(v, place.block) { return true }
+    if !check.before(at, captured) { return false }
+    let block = place.block
+    while block != v.block {
+        let parent = code.parents.get(block)
+        if !is_choice(parent) { return false }
+        let .Some(outer) = code.place_of(parent) else { return false }
+        block = outer.block
+    }
+    true
+}
+
+/// Whether `n` isn't a loop or code of its own, but an `if`, a `when` or a `try`.
+priv fn is_choice(n: rt.Iface) -> bool needs { rt.Go } { syntax.node(n) is .If(_) | .When(_) | .Try(_) }
+
+/// Whether a block in the scope of `v` is in a lambda, a function or a class there.
+priv fn LocalCode.is_in_lambda(code: check.LocalCode, v: check.LocalVariable, block: syntax.BlockPtr) -> bool needs { rt.Go } {
+    let at = block
+    while at != v.block {
+        let parent = code.parents.get(at)
+        if syntax.node(parent) is .Lambda(_) { return true }
+        let .Some(place) = code.place_of(parent) else { return true }
+        at = place.block
+    }
+    false
+}
+
+/// The outermost lambda in the scope of `v` that `block` is in, if only choices are between, and all lambdas are inlined
+/// where `must_inline`.
+priv fn LocalCode.outermost_lambda(code: check.LocalCode, v: check.LocalVariable, block: syntax.BlockPtr, must_inline: bool) -> Option<syntax.LambdaPtr> needs { rt.Go } {
+    let found: Option<syntax.LambdaPtr> = .None
+    let at = block
+    while at != v.block {
+        let parent = code.parents.get(at)
+        if syntax.node(parent) is .Lambda(lambda) {
+            if must_inline && (!lambda.Inline() || lambda.Crossinline() || !lambda.Ref().is_nil() || lambda.Anon()) { return .None }
+            found = .Some(lambda)
+        } else if !is_choice(parent) { return .None }
+        at = code.place_of(parent)?.block
+    }
+    found
+}
+
+/// Whether nothing reads the value that a lambda, which only assigns `v`, writes at `place`: nothing reads `v` after the
+/// start of the lambda, which isn't in a loop. The lambda may run at any time after that.
+pub fn LocalCode.is_unread_from_lambda(code: check.LocalCode, v: check.LocalVariable, place: check.StatementPlace) -> bool needs { rt.Go } {
+    if v.captured.is_none() || v.is_read_captured { return false }
+    let .Some(lambda) = code.outermost_lambda(v, place.block, false) else { return false }
+    let start = syntax.StartPos(lambda.as_node())
+    for at in v.reads { if !check.before(at, start) { return false } }
+    true
+}
+
+/// Whether nothing reads the value that the lambda of an inline function writes at `place`. It runs, any number of
+/// times, before the statement that it is in ends.
+pub fn LocalCode.is_unread_from_inline_lambda(code: check.LocalCode, v: check.LocalVariable, place: check.StatementPlace) -> bool needs { rt.Go } {
+    let .Some(lambda) = code.outermost_lambda(v, place.block, true) else { return false }
+    let .Some(outer) = code.place_of(lambda.as_node()) else { return false }
+    !check.may_read(outer.block.Stmts().at(outer.index), v.symbol) && code.is_unread_after(v, outer)
+}

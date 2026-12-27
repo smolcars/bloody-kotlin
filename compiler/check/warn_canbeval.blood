@@ -1,108 +1,219 @@
+/// Counts how often the paths through the code assign a local variable, to tell whether it could be a `val`.
 namespace check
 
-// classInitVars returns the local variables of decls, a file's
-// declarations, that are declared in a class's initialization, by where.
-// A lateinit var of either is CAN_BE_VAL_LATEINIT.
-@overflow(wrap)
-pub fn classInitVars(decls: rt.Slice<rt.Iface>) -> rt.Map<syntax.VarStmtPtr, u8> needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let frame_ = rt.frame(3)
-    defer { rt.unframe(frame_) }
-    let out = rt.Map.make<syntax.VarStmtPtr, u8>(0)
-    let mark = rt.Func.of(1, out.h)
-    let class = rt.Ptr.at<rt.Func>(frame_.at, rt.Func {})
-    class.set(rt.Func.of(12, rt.Ptr.at<(rt.Func, rt.Ptr<rt.Func>)>(frame_.at + 1, (mark, class)).h))
-    for index in 0i64..decls.len() {
-        let d = decls.at(index)
-        if syntax.node(d) is .ClassDecl(cd) {
-            gen.call_ClassDeclPtr(class.get(), cd)
-        }
-    }
-    return out
+/// The most assignments on a path through some code, up to 2, or `NO_PATH`.
+priv struct Assignments {
+    /// On a path to the end.
+    to_end: i64 = 0
+    /// On one that leaves it by `return`, `throw` or `break`.
+    out: i64 = NO_PATH
+    /// On one that goes back to the start of a loop by `continue`.
+    back: i64 = NO_PATH
 }
 
-@overflow(wrap)
-pub fn classInitVars_f2(env: u32, n: rt.Iface) -> bool needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let (out, k) = (rt.Ptr<(rt.Map<syntax.VarStmtPtr, u8>, u8)> { h: env }).get()
+priv const NO_PATH: i64 = -1
+
+/// Whether every path assigns `variable` at most once after the statement at `declaration`, as kotlinc's
+/// `CanBeValChecker` judges it. Not if a loop, a lambda, a function or a class that may run more than once assigns it.
+pub fn is_assigned_at_most_once(variable: types.VarSymPtr, declaration: check.StatementPlace) -> bool needs { rt.Go } {
+    let .Some(found) = assignments_in(declaration.block.Stmts().from(declaration.index + 1), variable) else { return false }
+    found.to_end <= 1 && found.out <= 1 && found.back <= 1
+}
+
+/// The sum of two counts on one path.
+priv fn plus(a: i64, b: i64) -> i64 { if a < 0 || b < 0 { NO_PATH } else { std.num.min(a + b, 2) } }
+
+priv fn Assignments.then(a: Assignments, next: Assignments) -> Assignments {
+    Assignments { to_end: plus(a.to_end, next.to_end), out: std.num.max(a.out, plus(a.to_end, next.out)), back: std.num.max(a.back, plus(a.to_end, next.back)) }
+}
+
+priv fn Assignments.or(a: Assignments, b: Assignments) -> Assignments {
+    Assignments { to_end: std.num.max(a.to_end, b.to_end), out: std.num.max(a.out, b.out), back: std.num.max(a.back, b.back) }
+}
+
+/// Those of a loop with this body. A path that runs the body again may not assign. One that leaves the body, even by
+/// `return`, is taken to end the loop.
+priv fn Assignments.repeated(body: Assignments) -> Option<Assignments> {
+    if body.to_end > 0 || body.back > 0 { .None } else { .Some(Assignments { to_end: std.num.max(body.out, 0) }) }
+}
+
+/// The assignments of `variable` in statements. None if they can't be counted, as below.
+priv fn assignments_in(statements: rt.Slice<rt.Iface>, variable: types.VarSymPtr) -> Option<Assignments> needs { rt.Go } {
+    let found = Assignments {}
+    for i in 0..statements.len() {
+        found = found.then(assignments_in_statement(statements.at(i), variable)?)
+        // What follows can't run.
+        if found.to_end < 0 { break }
+    }
+    .Some(found)
+}
+
+priv fn assignments_in_block(block: syntax.BlockPtr, variable: types.VarSymPtr) -> Option<Assignments> needs { rt.Go } {
+    if block.is_nil() { .Some(Assignments {}) } else { assignments_in(block.Stmts(), variable) }
+}
+
+priv fn assignments_in_statement(n: rt.Iface, variable: types.VarSymPtr) -> Option<Assignments> needs { rt.Go } {
     match syntax.node(n) {
-        .VarStmt(n) => {
-            out.set(n, k)
-        }
-        .Destructure(n) => {
-            let items = n.Stmts()
-            for index in 0i64..items.len() {
-                let vs = items.at(index)
-                out.set(vs, k)
+        .ExprStmt(x) => assignments_in_expression(x.X(), variable)
+        .VarStmt(x) => if x.Delegate().is_nil() { assignments_in_expression(x.Init(), variable) } else { assignments_in_parts(n, variable) }
+        .Assign(x) => {
+            let value = assignments_in_expression(x.Value(), variable)?
+            if syntax.node(x.Target()) is .Ident(id) && id.Sym() == variable {
+                // `x += v` reads what was assigned before.
+                return if x.Op() == syntax.ASSIGN { .Some(value.then(Assignments { to_end: 1 })) } else { .None }
             }
+            .Some(assignments_in_parts(x.Target(), variable)?.then(value))
         }
-        _ => {}
+        .While(x) => {
+            let condition = assignments_in_expression(x.Cond(), variable)?
+            if condition.to_end != 0 || condition.out > 0 { return .None }
+            assignments_in_block(x.Body(), variable)?.repeated()
+        }
+        .For(x) => {
+            let range = assignments_in_expression(x.Range(), variable)?
+            .Some(range.then(assignments_in_block(x.Body(), variable)?.repeated()?))
+        }
+        _ => assignments_in_parts(n, variable)
     }
-    return true
 }
 
-@overflow(wrap)
-pub fn classInitVars_f1(env: u32, d: rt.Iface, k: u8) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let frame_ = rt.frame(3)
-    defer { rt.unframe(frame_) }
-    let out = rt.Map<syntax.VarStmtPtr, u8> { h: env }
-    check.walkCode(rt.slice_at<rt.Iface>(frame_.at, [d]), rt.Func.of(65, rt.Ptr.at<(rt.Map<syntax.VarStmtPtr, u8>, u8)>(frame_.at + 2, (out, k)).h))
+priv fn assignments_in_expression(n: rt.Iface, variable: types.VarSymPtr) -> Option<Assignments> needs { rt.Go } {
+    match syntax.node(n) {
+        .Missing => .Some(Assignments {})
+        .If(x) => {
+            let condition = assignments_in_expression(x.Cond(), variable)?
+            let then = assignments_in_block(x.Then(), variable)?
+            .Some(condition.then(then.or(assignments_in_block(x.Else(), variable)?)))
+        }
+        .When(x) => assignments_in_when(x, variable)
+        .Try(x) => assignments_in_try(x, variable)
+        .Jump(x) => {
+            let value = assignments_in_expression(x.X(), variable)?
+            if value.to_end < 0 { return .Some(value) }
+            if x.Kind() == syntax.CONTINUE { return .Some(Assignments { to_end: NO_PATH, out: value.out, back: std.num.max(value.back, value.to_end) }) }
+            .Some(Assignments { to_end: NO_PATH, out: std.num.max(value.out, value.to_end), back: value.back })
+        }
+        .Lambda(x) => {
+            if x.Once() && x.Inline() && x.Ref().is_nil() && !x.Anon() {
+                // It runs once, in place. A `return` leaves it, or more.
+                let body = assignments_in_block(x.Body(), variable)?
+                return .Some(Assignments { to_end: std.num.max(body.to_end, body.out), back: body.back })
+            }
+            if assigns(n, variable) { .None } else { .Some(Assignments {}) }
+        }
+        .ObjectExpr(_) => if assigns(n, variable) { .None } else { .Some(Assignments {}) }
+        _ => assignments_in_parts(n, variable)
+    }
 }
 
-@overflow(wrap)
-pub fn classInitVars_f3(env: u32, cd: syntax.ClassDeclPtr) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let frame_ = rt.frame(76)
-    defer { rt.unframe(frame_) }
-    let (mark, class) = (rt.Ptr<(rt.Func, rt.Ptr<rt.Func>)> { h: env }).get()
-    if cd.is_nil() || cd.Generated() || cd.Synthetic() || cd.Local() || cd.Anonymous() || cd.EnumEntry() {
-        return
+priv fn assignments_in_when(x: syntax.WhenPtr, variable: types.VarSymPtr) -> Option<Assignments> needs { rt.Go } {
+    let subject = assignments_in_expression(x.Subject(), variable)?
+    // Without `else`, there is a path through none of the branches.
+    let found = Assignments { to_end: if check.whenHasElse(x) { NO_PATH } else { 0 } }
+    for i in 0..x.Branches().len() {
+        let branch = x.Branches().at(i)
+        for k in 0..branch.Conds().len() { if assignments_in_parts(branch.Conds().at(k).X, variable)?.to_end != 0 { return .None } }
+        if assignments_in_parts(branch.Guard(), variable)?.to_end != 0 { return .None }
+        found = found.or(assignments_in_block(branch.Body(), variable)?)
     }
-    let k = check.notInInit
-    if cd.Object() && cd.Companion() {
-        k = check.inStaticInit
-    } else if (!cd.Object()) && (!cd.Interface()) {
-        k = check.inClassInit
-    }
-    let items = cd.Entries()
-    for index in 0i64..items.len() {
-        let e = items.at(index)
-        if !e.Body().is_nil() {
-            gen.call_Decl_initVarKind(mark, e.Body().as_node(), check.inStaticInit)
+    .Some(subject.then(found))
+}
+
+/// A `catch` may start after any of the statements of the block.
+priv fn assignments_in_try(x: syntax.TryPtr, variable: types.VarSymPtr) -> Option<Assignments> needs { rt.Go } {
+    let found = assignments_in_block(x.Body(), variable)?
+    let before_catch = Assignments { to_end: std.num.max(std.num.max(found.to_end, found.out), std.num.max(found.back, 0)) }
+    for i in 0..x.Catches().len() { found = found.or(before_catch.then(assignments_in_block(x.Catches().at(i).Body(), variable)?)) }
+    if x.Finally().is_nil() { return .Some(found) }
+    let finally = assignments_in_block(x.Finally(), variable)?.to_end
+    if finally < 0 { return .None }
+    .Some(Assignments { to_end: plus(found.to_end, finally), out: plus(found.out, finally), back: plus(found.back, finally) })
+}
+
+/// The assignments in the parts of `n`, which run one after the other. None if one is where it may not run, or run again.
+priv fn assignments_in_parts(n: rt.Iface, variable: types.VarSymPtr) -> Option<Assignments> needs { rt.Go } {
+    let is_clear = true
+    let count = 0i64
+    check.walk_with_guards(n, { part =>
+        if !is_clear { return false }
+        if rt.iface_eq(part, n) { return true }
+        match syntax.node(part) {
+            .Assign(_) | .Unary(_) => { if is_assignment(part, variable) { is_clear = false } }
+            .Lambda(_) | .If(_) | .When(_) | .Try(_) | .Jump(_) => {
+                if !assigns(part, variable) { return false }
+                let found = assignments_in_expression(part, variable)
+                // Not a branch that jumps out of the middle of `n`.
+                if found is .Some(inner) && inner.to_end >= 0 && inner.out < 0 && inner.back < 0 { count = plus(count, inner.to_end) } else { is_clear = false }
+                return false
+            }
+            .LocalFun(_) | .LocalClass(_) | .ObjectExpr(_) => {
+                if assigns(part, variable) { is_clear = false }
+                return false
+            }
+            _ => {}
         }
+        true
+    })
+    if is_clear { .Some(Assignments { to_end: count }) } else { .None }
+}
+
+/// Whether `n` assigns `variable` or steps it, itself.
+priv fn is_assignment(n: rt.Iface, variable: types.VarSymPtr) -> bool needs { rt.Go } {
+    let target = match syntax.node(n) {
+        .Assign(x) => x.Target()
+        .Unary(x) => if x.Op() == syntax.INC || x.Op() == syntax.DEC { x.X() } else { return false }
+        _ => { return false }
     }
-    let items = cd.Members()
-    for index in 0i64..items.len() {
-        let m = items.at(index)
-        let t9_ = m
-        match syntax.node(t9_) {
-            .ClassDecl(m) => {
-                gen.call_ClassDeclPtr(class.get(), m)
-            }
-            .InitBlock(_) | .SecondaryCtor(_) => {
-                let m = t9_
-                if k != check.notInInit {
-                    gen.call_Decl_initVarKind(mark, m, k)
-                }
-            }
-            .PropDecl(m) => {
-                if k != check.notInInit && !m.Init().is_nil() {
-                    // Its initializer, not its accessors.
-                    let p = { let t10_ = syntax.PropDeclPtr { h: frame_.at }; t10_.set_(m.get_()); t10_ }
-                    let t11_ = p
-                    let t12_ = syntax.FunDeclPtr {}
-                    let t13_ = syntax.FunDeclPtr {}
-                    p.set_Getter(t12_)
-                    t11_.set_Setter(t13_)
-                    gen.call_Decl_initVarKind(mark, p.as_node(), k)
-                }
+    syntax.node(target) is .Ident(id) && id.Sym() == variable
+}
+
+/// Whether anything in `n` assigns `variable`.
+priv fn assigns(n: rt.Iface, variable: types.VarSymPtr) -> bool needs { rt.Go } {
+    let found = false
+    check.walk_with_guards(n, { n =>
+        if is_assignment(n, variable) { found = true }
+        !found
+    })
+    found
+}
+
+/// The local variables in the initializers of the classes among `declarations`, and whether those are of a companion
+/// object or an enum entry.
+pub fn variables_of_initializers(declarations: rt.Slice<rt.Iface>) -> rt.Map<syntax.VarStmtPtr, bool> needs { rt.Go } {
+    let found = rt.Map.make<syntax.VarStmtPtr, bool>(0)
+    for i in 0..declarations.len() { if syntax.node(declarations.at(i)) is .ClassDecl(d) { note_initializers(d, found) } }
+    found
+}
+
+priv fn note_initializers(d: syntax.ClassDeclPtr, found: rt.Map<syntax.VarStmtPtr, bool>) needs { rt.Go } {
+    if d.is_nil() || d.Generated() || d.Synthetic() || d.Local() || d.Anonymous() || d.EnumEntry() { return }
+    for i in 0..d.Entries().len() { note_variables(d.Entries().at(i).Body().as_node(), true, found) }
+    let is_companion = d.Object() && d.Companion()
+    // Those of other objects and of interfaces aren't judged.
+    let is_judged = is_companion || !d.Object() && !d.Interface()
+    for i in 0..d.Members().len() {
+        let member = d.Members().at(i)
+        match syntax.node(member) {
+            .ClassDecl(inner) => { note_initializers(inner, found) }
+            .InitBlock(_) | .SecondaryCtor(_) => { if is_judged { note_variables(member, is_companion, found) } }
+            .PropDecl(p) => {
+                // Not its accessors.
+                if is_judged && !p.Generated() { check.walk_node(p.Init(), { n => note_variable(n, is_companion, found) }) }
             }
             _ => {}
         }
     }
+}
+
+priv fn note_variables(d: rt.Iface, is_static: bool, found: rt.Map<syntax.VarStmtPtr, bool>) needs { rt.Go } {
+    check.walk_declaration(d, { n => note_variable(n, is_static, found) })
+}
+
+priv fn note_variable(n: rt.Iface, is_static: bool, found: rt.Map<syntax.VarStmtPtr, bool>) -> bool needs { rt.Go } {
+    match syntax.node(n) {
+        .VarStmt(d) => { found.set(d, is_static) }
+        .Destructure(d) => { for i in 0..d.Stmts().len() { found.set(d.Stmts().at(i), is_static) } }
+        _ => {}
+    }
+    true
 }

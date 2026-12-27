@@ -1,0 +1,298 @@
+/// What the code of a file does with its local variables, for the checks of unused ones.
+namespace check
+
+/// A statement: its block and its index there.
+@derive(Copy)
+pub struct StatementPlace { block: syntax.BlockPtr, index: i64 }
+
+pub struct LocalVariable {
+    symbol: types.VarSymPtr
+    /// Its declaration, or the `when` whose subject it is.
+    declaration: rt.Iface
+    /// The block that declares it. None for the subject of a `when`.
+    block: syntax.BlockPtr
+    assignments: Vec<syntax.AssignPtr> = []
+    /// The assignments like `x += 1`.
+    updates: Vec<syntax.AssignPtr> = []
+    is_read: bool = false
+    /// Whether `++` or `--` is used on it.
+    is_stepped: bool = false
+    reads: Vec<syntax.Pos> = []
+    /// Where the first lambda, function or class that uses it and may run later starts.
+    captured: Option<syntax.Pos> = .None
+    /// Whether one of those reads it.
+    is_read_captured: bool = false
+    /// Whether an annotation names it. That is a read, but where isn't known.
+    is_in_annotation: bool = false
+}
+
+pub struct LocalCode {
+    variables: Vec<LocalVariable> = []
+    indexes: rt.Map<types.VarSymPtr, i64>
+    /// The constructs that the blocks belong to.
+    parents: rt.Map<syntax.BlockPtr, rt.Iface>
+    /// Where each statement is. For a lambda, a step like `x++`, and an `if`, `when` or `try` used as a statement: the
+    /// innermost statement that it is in.
+    places: rt.Map<rt.Iface, StatementPlace>
+    /// The `try` expressions around the blocks, from the outside.
+    tries: rt.Map<syntax.BlockPtr, rt.Slice<syntax.TryPtr>>
+    /// The steps `x++` and `x--`.
+    postfix: Vec<syntax.UnaryPtr> = []
+    /// The declarations that the variables are destructured by.
+    destructured: rt.Map<syntax.VarStmtPtr, syntax.DestructurePtr>
+    /// A variable that no code uses.
+    unused: types.VarSymPtr
+}
+
+pub fn LocalCode.of(declarations: rt.Slice<rt.Iface>) -> LocalCode needs { rt.Go } {
+    let code = LocalCode {
+        indexes: rt.Map.make<types.VarSymPtr, i64>(0), parents: rt.Map.make<syntax.BlockPtr, rt.Iface>(0), places: rt.Map.make<rt.Iface, StatementPlace>(0),
+        tries: rt.Map.make<syntax.BlockPtr, rt.Slice<syntax.TryPtr>>(0), destructured: rt.Map.make<syntax.VarStmtPtr, syntax.DestructurePtr>(0),
+        unused: types.VarSymPtr.new_(types.VarSym {}),
+    }
+    check.walk_code(declarations, { n => code.see(n) })
+    code
+}
+
+/// kotlinc counts the names in arguments of annotations, which can only be constants, as reads. As it isn't known where
+/// they are, the values of a variable with such a name aren't judged.
+pub fn LocalCode.note_annotations(mut code: LocalCode, names: rt.Map<rt.Str, bool>) needs { rt.Go } {
+    for i in 0..code.variables.len() {
+        if names.get(code.variables[i].symbol.Name()) {
+            code.variables[i].is_read = true
+            code.variables[i].is_in_annotation = true
+        }
+    }
+}
+
+/// The index of a variable that is followed.
+pub fn LocalCode.find(code: LocalCode, symbol: types.VarSymPtr) -> Option<u64> needs { rt.Go } {
+    if symbol.is_nil() { return .None }
+    let (index, is_known) = code.indexes.get2(symbol)
+    if is_known { .Some(index.to_u64()) } else { .None }
+}
+
+/// The variable that `x` names.
+priv fn LocalCode.named_by(code: LocalCode, x: rt.Iface) -> Option<u64> needs { rt.Go } { if syntax.node(x) is .Ident(id) { code.find(id.Sym()) } else { .None } }
+
+/// The place of a statement, or of the statement that something in `places` is in.
+pub fn LocalCode.place_of(code: LocalCode, n: rt.Iface) -> Option<StatementPlace> needs { rt.Go } {
+    let (place, is_known) = code.places.get2(n)
+    if is_known { .Some(place) } else { .None }
+}
+
+/// Whether the values that are given to it can be followed.
+pub fn LocalVariable.is_judged(v: LocalVariable) -> bool { !v.is_in_annotation && !v.block.is_nil() }
+
+/// Whether `d` declares a `var` with a value that is never assigned another.
+pub fn LocalCode.is_never_written(code: LocalCode, d: syntax.VarStmtPtr) -> bool needs { rt.Go } {
+    if !d.Mutable() || d.Init().is_nil() || d.Lateinit() || !d.Delegate().is_nil() { return false }
+    let .Some(index) = code.find(d.Sym()) else { return false }
+    let v = code.variables[index]
+    rt.iface_eq(v.declaration, d.as_node()) && !v.is_in_annotation && v.assignments.is_empty() && v.updates.is_empty() && !v.is_stepped
+}
+
+/// Where kotlinc reports a variable as unused: at its name.
+pub fn LocalCode.name_position(code: LocalCode, declaration: rt.Iface) -> syntax.Pos needs { rt.Go } {
+    match syntax.node(declaration) {
+        .VarStmt(d) => {
+            let whole = code.destructured.get(d)
+            if !whole.is_nil() {
+                let index = whole.Names().index_of(d.Name(), { a, b => a.eq(b) })
+                if index >= 0 && index < whole.NamesP().len() { return whole.NamesP().at(index) }
+            }
+            if d.NameP_Line() > 0 { d.NameP() } else { d.P() }
+        }
+        .When(_) => gen.m_Pos(declaration)
+        _ => syntax.Pos {}
+    }
+}
+
+priv fn LocalCode.declare(mut code: LocalCode, symbol: types.VarSymPtr, name: rt.Str, declaration: rt.Iface, block: syntax.BlockPtr) needs { rt.Go } {
+    if symbol.is_nil() || name.is("_") || name.has_prefix(rt.text("<")) || name.has_prefix(rt.text("$")) || code.find(symbol).is_some() { return }
+    code.indexes.set(symbol, code.variables.len().to_i64())
+    code.variables.push(LocalVariable { symbol: symbol, declaration: declaration, block: block })
+}
+
+priv fn LocalCode.read(mut code: LocalCode, index: u64, at: syntax.Pos) {
+    code.variables[index].is_read = true
+    code.variables[index].reads.push(at)
+}
+
+/// Notes what a part of the code does. Returns whether the walk is to enter it.
+priv fn LocalCode.see(mut code: LocalCode, n: rt.Iface) -> bool needs { rt.Go } {
+    match syntax.node(n) {
+        .Block(block) => { code.see_block(block) }
+        .If(x) => {
+            code.parents.set(x.Then(), n)
+            if !x.Else().is_nil() { code.parents.set(x.Else(), n) }
+        }
+        .When(x) => { code.see_when(x) }
+        .While(x) => {
+            code.parents.set(x.Body(), n)
+            if x.Do() {
+                // The condition sees the variables of the body.
+                code.walk(x.Body().as_node())
+                code.walk(x.Cond())
+                return false
+            }
+        }
+        .For(x) => { code.parents.set(x.Body(), n) }
+        .Try(x) => {
+            code.see_part_of_try(x, x.Body())
+            code.see_part_of_try(x, x.Finally())
+            for i in 0..x.Catches().len() { code.see_part_of_try(x, x.Catches().at(i).Body()) }
+        }
+        .Lambda(lambda) => {
+            if lambda.Ref().is_nil() {
+                code.parents.set(lambda.Body(), n)
+                if !check.runs_in_place(lambda) {
+                    let uses = CapturedUses.none()
+                    check.walk_block(lambda.Body(), { n => uses.see(n) })
+                    code.capture(uses, syntax.StartPos(n))
+                }
+            }
+        }
+        .LocalFun(f) => { code.capture(uses_in(f.Decl().as_node()), f.Decl().P()) }
+        .ObjectExpr(x) => { code.capture(uses_in(x.Decl().as_node()), syntax.StartPos(n)) }
+        .LocalClass(x) => { code.capture(uses_in(x.Decl().as_node()), x.Decl().P()) }
+        .Assign(x) => {
+            // Not its rewritten statements.
+            if code.named_by(x.Target()) is .Some(index) {
+                if x.Op() == syntax.ASSIGN {
+                    code.variables[index].assignments.push(x)
+                } else {
+                    code.read(index, gen.m_Pos(x.Target()))
+                    if !calls_operator(x) { code.variables[index].updates.push(x) }
+                }
+            } else { code.walk(x.Target()) }
+            code.walk(x.Value())
+            return false
+        }
+        .Unary(x) => {
+            if x.Op() != syntax.INC && x.Op() != syntax.DEC { return true }
+            let .Some(index) = code.named_by(x.X()) else { return true }
+            code.read(index, gen.m_Pos(x.X()))
+            code.variables[index].is_stepped = true
+            if !x.Prefix() { code.postfix.push(x) }
+            return false
+        }
+        .Ident(id) => { if code.find(id.Sym()) is .Some(index) { code.read(index, id.P()) } }
+        _ => {}
+    }
+    true
+}
+
+priv fn LocalCode.walk(mut code: LocalCode, n: rt.Iface) needs { rt.Go } { syntax.Inspect(n, { n => code.see(n) }) }
+
+priv fn LocalCode.see_block(mut code: LocalCode, block: syntax.BlockPtr) needs { rt.Go } {
+    let statements = block.Stmts()
+    for i in 0..statements.len() {
+        let statement = statements.at(i)
+        let place = StatementPlace { block: block, index: i }
+        code.places.set(statement, place)
+        match syntax.node(statement) {
+            .VarStmt(d) => {
+                // The checker declares the `x` of `for (x: T in xs)` as `val x: T = <element>`. kotlinc doesn't report it.
+                if !(syntax.node(d.Init()) is .Ident(id) && id.Name().has_prefix(rt.text("<element"))) { code.declare(d.Sym(), d.Name(), statement, block) }
+            }
+            .Destructure(d) => {
+                for k in 0..d.Stmts().len() {
+                    let part = d.Stmts().at(k)
+                    code.declare(part.Sym(), part.Name(), part.as_node(), block)
+                    code.destructured.set(part, d)
+                }
+            }
+            .ExprStmt(x) => { if syntax.node(x.X()) is .If(_) | .When(_) | .Try(_) { code.places.set(x.X(), place) } }
+            _ => {}
+        }
+        syntax.Inspect(statement, { n =>
+            match syntax.node(n) {
+                .Unary(x) => { if x.Op() == syntax.INC || x.Op() == syntax.DEC { code.places.set(n, place) } }
+                .Lambda(_) => { code.places.set(n, place) }
+                _ => {}
+            }
+            true
+        })
+    }
+}
+
+priv fn LocalCode.see_when(mut code: LocalCode, x: syntax.WhenPtr) needs { rt.Go } {
+    let has_conditions = false
+    for i in 0..x.Branches().len() {
+        let branch = x.Branches().at(i)
+        code.parents.set(branch.Body(), x.as_node())
+        code.walk(branch.Guard())
+        has_conditions = has_conditions || branch.Conds().len() > 0
+    }
+    if x.SubjVar().is_empty() { return }
+    code.declare(x.SubjSym(), x.SubjVar(), x.as_node(), syntax.BlockPtr {})
+    // A condition compares the subject with its value.
+    if has_conditions && code.find(x.SubjSym()) is .Some(index) { code.variables[index].is_read = true }
+}
+
+priv fn LocalCode.see_part_of_try(mut code: LocalCode, x: syntax.TryPtr, part: syntax.BlockPtr) needs { rt.Go } {
+    if part.is_nil() { return }
+    code.parents.set(part, x.as_node())
+    syntax.Inspect(part.as_node(), { n =>
+        if syntax.node(n) is .Block(block) && !block.is_nil() { code.tries.set(block, code.tries.get(block).push(x)) }
+        true
+    })
+}
+
+/// The variables that code which may run later uses, and whether it reads them.
+priv struct CapturedUses {
+    uses: rt.Map<types.VarSymPtr, bool>
+    declared: rt.Map<types.VarSymPtr, bool>
+    /// The targets of assignments.
+    assigned: rt.Map<syntax.IdentPtr, bool>
+}
+
+priv fn CapturedUses.none() -> CapturedUses needs { rt.Go } {
+    CapturedUses { uses: rt.Map.make<types.VarSymPtr, bool>(0), declared: rt.Map.make<types.VarSymPtr, bool>(0), assigned: rt.Map.make<syntax.IdentPtr, bool>(0) }
+}
+
+priv fn uses_in(declaration: rt.Iface) -> CapturedUses needs { rt.Go } {
+    let uses = CapturedUses.none()
+    check.walk_declaration(declaration, { n => uses.see(n) })
+    uses
+}
+
+priv fn CapturedUses.see(mut uses: CapturedUses, n: rt.Iface) -> bool needs { rt.Go } {
+    match syntax.node(n) {
+        .VarStmt(d) => { uses.declared.set(d.Sym(), true) }
+        .Destructure(d) => { for i in 0..d.Stmts().len() { uses.declared.set(d.Stmts().at(i).Sym(), true) } }
+        .When(x) => { if !x.SubjVar().is_empty() { uses.declared.set(x.SubjSym(), true) } }
+        .Assign(x) => { if x.Op() == syntax.ASSIGN && syntax.node(x.Target()) is .Ident(id) { uses.assigned.set(id, true) } }
+        .Ident(id) => { if !id.Sym().is_nil() { uses.uses.set(id.Sym(), uses.uses.get(id.Sym()) || !uses.assigned.get(id)) } }
+        _ => {}
+    }
+    true
+}
+
+/// Notes what code that starts at `at` uses of the variables around it. The walk has seen those before.
+priv fn LocalCode.capture(mut code: LocalCode, uses: CapturedUses, at: syntax.Pos) needs { rt.Go } {
+    let i = uses.uses.first()
+    while i >= 0 {
+        let symbol = uses.uses.key_at(i)
+        if !uses.declared.get(symbol) && code.find(symbol) is .Some(index) {
+            let is_first = if code.variables[index].captured is .Some(earlier) { check.before(at, earlier) } else { true }
+            if is_first { code.variables[index].captured = .Some(at) }
+            if uses.uses.value_at(i) { code.variables[index].is_read_captured = true }
+        }
+        i = uses.uses.next(i)
+    }
+}
+
+/// Whether `x += v` calls an operator such as `plusAssign`, or might, rather than `x = x + v`. Then it doesn't assign `x`.
+priv fn calls_operator(x: syntax.AssignPtr) -> bool needs { rt.Go } {
+    x.Ambiguous() || x.Stmts().len() > 0 && !x.Stmts().any_match({ s => syntax.node(s) is .Assign(_) })
+}
+
+/// Whether a function calls a lambda in place, as its contract says.
+pub fn is_called_in_place(n: syntax.LambdaPtr) -> bool needs { rt.Go } { n.InPlace() || n.Once() || n.AtMostOnce() || n.AtLeastOnce() }
+
+/// Whether a lambda only runs while the statement that it is in runs: the argument of an inline function, but not for a
+/// crossinline parameter, or one that a contract says is called in place. What it does with a variable is then judged
+/// where it is.
+pub fn runs_in_place(n: syntax.LambdaPtr) -> bool needs { rt.Go } { (n.Inline() && !n.Crossinline() || check.is_called_in_place(n)) && !n.Anon() && n.Ref().is_nil() }

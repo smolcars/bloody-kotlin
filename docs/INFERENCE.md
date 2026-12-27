@@ -169,8 +169,6 @@ wrong until calls, overloads and lambdas are solved in the same system.
 - kotlinc finds no error in `val f: (Int, String) -> Any? = if (c) g else { { 1 } }`
   for a `g` with a receiver, though the lambda has no parameters, and then crashes
   while it generates code. The engine refuses it.
-- kotlinc refuses `f { return@f }` for an `f` that takes a `() -> Unit?`, but not if
-  the result of the lambda chooses that `f` among several. The engine refuses both.
 
 ## Tests
 

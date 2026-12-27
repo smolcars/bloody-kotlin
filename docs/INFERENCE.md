@@ -68,6 +68,19 @@ in the code, solving a variable by a bound that names it (`T : Comparable<T>`)
 and warnings about empty intersections. Comments marked `shortcut:` name the
 places in the code.
 
+## Known differences from K2
+
+Found in review. Each needs types that only real code can give, so they are
+checked when the engine runs beside the old one.
+
+- A projection in a platform type that is an intersection isn't captured, nor
+  is one inside a type that is already captured.
+- `if (c) a else b` with `a: Source<S<out Int>>`, where `S<E>` is a
+  `Sink<Cell<E>?>` and `b` a `Source<Sink<Any?>>`, gets K2's type but not
+  its error about a captured type.
+- When two variables are solved at once, a captured type whose class bounds
+  one parameter by another can keep one of them in its bounds.
+
 ## Tests
 
 `blood test` runs the package's tests. Types and expressions are written as

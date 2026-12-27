@@ -1,0 +1,184 @@
+/// The open entries of class paths, and the classes read from them.
+namespace classpath
+
+/// An open JAR, directory or JDK. The class paths that list it share it.
+@repr(C)
+@derive(Copy)
+pub struct OpenEntry {
+    /// None for a directory.
+    file: hostio.File = hostio.File {}
+    /// Which packages of a JDK its modules don't export, by their numbers, or no
+    /// value for other entries.
+    hidden: parallel.Lazy<rt.Slice<bool>> = parallel.Lazy<rt.Slice<bool>> {}
+    size: i64 = 0
+    /// The parts of an image. An archive has none.
+    layout: Layout = Layout {}
+    index: rt.Slice<u32> = rt.Slice<u32> {}
+    /// Finds a JDK's classes, so that no class path has to index them again. None for others.
+    jdk: rt.Slice<u32> = rt.Slice<u32> {}
+    /// For each class its bytes, its contents and its methods, once they are read.
+    read: rt.Slice<u32> = rt.Slice<u32> {}
+    module: parallel.Lazy<(classfile.InfoPtr, rt.Iface)> = parallel.Lazy<(classfile.InfoPtr, rt.Iface)> {}
+}
+
+priv const BYTES: i64 = 0
+priv const INFO: i64 = 1
+priv const METHODS: i64 = 2
+priv const READ_KINDS: i64 = 3
+
+/// The most classes, or other files, of an entry.
+priv const MAX_FILES: u64 = 0x80_0000
+
+/// Completes an entry with an index of its files.
+priv fn OpenEntry.with(e: OpenEntry, mut found: Collector) -> rt.Ptr<OpenEntry> needs { rt.Go } fails { Error } {
+    if found.classes.len() > MAX_FILES || found.archived.len() > MAX_FILES { fail .TooManyFiles }
+    let f = rt.Frozen.new()
+    let index = found.index().keep(f)
+    let count = index.classes.len().to_i64() * READ_KINDS
+    let complete = OpenEntry {
+        index: f.finish(index), read: rt.Slice.make<u32>(count, count), module: parallel.Lazy.new<(classfile.InfoPtr, rt.Iface)>(),
+        jdk: if e.is_jdk() { keep_entries([Entry { index: index, last_counts: true }], rt.Frozen.new()) } else { rt.Slice<u32> {} }, ..e
+    }
+    // The handles of files, of lazy values, and of the three slices.
+    let entry = rt.Ptr<OpenEntry> { h: rt.typed(std.mem.size_of<OpenEntry>(), "1000001010101") }
+    entry.set(complete)
+    entry
+}
+
+pub fn OpenEntry.files(e: OpenEntry) -> Index from {} needs { rt.Go } { rt.frozen_root<Index>(e.index) }
+
+pub fn OpenEntry.is_jdk(e: OpenEntry) -> bool { e.hidden.h != 0 }
+
+priv fn open_jar(path: rt.Str) -> rt.Ptr<OpenEntry> needs { rt.Go } fails { Error } {
+    let jar = archive.Archive.open(path) catch { e => fail .File { cause: e } }
+    errdefer jar.close()
+    let found = Collector.new()
+    found.jar(jar.directory)?
+    (OpenEntry { file: jar.file, size: jar.size }).with(mut found)?
+}
+
+priv fn open_directory(root: rt.Str) -> rt.Ptr<OpenEntry> needs { rt.Go } fails { Error } {
+    let found = Collector.new()
+    found.directory(root)?
+    (OpenEntry {}).with(mut found)?
+}
+
+/// Opens a JDK's lib/modules file.
+priv fn open_image(file: hostio.File, size: i64) -> rt.Ptr<OpenEntry> needs { rt.Go } fails { Error } {
+    let f = OpenFile { file: file, size: size }
+    let layout = read_layout(f)?
+    let found = Collector.new()
+    found.image(f, layout)?
+    (OpenEntry { file: file, size: size, layout: layout, hidden: parallel.Lazy.new<rt.Slice<bool>>() }).with(mut found)?
+}
+
+/// Opens what a JDK's lib/ct.sym file has of a release, or nothing if it's the JDK's
+/// own, which its image has.
+priv fn open_release(path: rt.Str, release: i64) -> Option<rt.Ptr<OpenEntry>> needs { rt.Go } fails { Error } {
+    let file = archive.Archive.open(path) catch { e => fail .File { cause: e } }
+    errdefer file.close()
+    let own = newest_release(file.directory)
+    if release == own {
+        file.close()
+        return .None
+    }
+    let found = Collector.new()
+    found.ct_sym(file.directory, own, release)?
+    .Some((OpenEntry { file: file.file, size: file.size, hidden: parallel.Lazy.new<rt.Slice<bool>>() }).with(mut found)?)
+}
+
+/// The data of one of the entry's files.
+priv fn OpenEntry.data(e: OpenEntry, place: Place) -> rt.Slice<u8> needs { rt.Go } fails { Error } {
+    match place {
+        .Packed(entry) => {
+            let header = e.files().archived[entry.to_u64()]
+            archive.heap_bytes(archive.read_from(e.file, e.size, header, false) catch { cause => fail .File { cause: cause } })
+        }
+        .Image { offset, size } => archive.heap_bytes(read_resource(OpenFile { file: e.file, size: e.size }, e.layout, offset, size)?)
+        .File(path) => {
+            let (data, err) = hostio.ReadFile(rt.Str.copy_bytes(e.files().str(path)))
+            if !err.is_nil() { fail .File { cause: .Unreadable { cause: err } } }
+            data
+        }
+        // The class path has the sources.
+        .Source(_) => rt.Slice<u8> {}
+    }
+}
+
+/// The data of a file, or an error with its name.
+pub fn OpenEntry.data_of(e: OpenEntry, place: Place, name: rt.Str) -> (rt.Slice<u8>, rt.Iface) needs { rt.Go } {
+    let data = e.data(place) catch { problem => return (rt.Slice<u8> {}, unread(name, message_of(problem))) }
+    (data, rt.Iface {})
+}
+
+priv fn unread(name: rt.Str, cause: rt.Iface) -> rt.Iface needs { rt.Go } {
+    display.failure(rt.text("reading %s: %w"), rt.slice_of<rt.Iface>([bridge.text(name), cause]))
+}
+
+/// What is read once of a class, for all who ask.
+priv fn OpenEntry.once<T: std.Copy>(e: OpenEntry, class: u32, kind: i64) -> parallel.Lazy<T> needs { rt.Go } {
+    parallel.Lazy.at<T>(e.read.addr(class.to_i64() * READ_KINDS + kind))
+}
+
+pub fn OpenEntry.bytes(e: OpenEntry, class: u32, name: rt.Str) -> (rt.Slice<u8>, rt.Iface) needs { rt.Go } {
+    e.once<(rt.Slice<u8>, rt.Iface)>(class, BYTES).get({ => e.data_of(e.files().classes[class.to_u64()].place, name) })
+}
+
+pub fn OpenEntry.info(e: OpenEntry, class: u32, name: rt.Str, loaded: CounterPtr) -> (classfile.InfoPtr, rt.Iface) needs { rt.Go } {
+    e.once<(classfile.InfoPtr, rt.Iface)>(class, INFO).get({ =>
+        let start = rt.clock.now()
+        let (data, unreadable) = e.bytes(class, name)
+        if !unreadable.is_nil() { return (classfile.InfoPtr {}, unreadable) }
+        let (info, wrong) = classfile.Parse(data)
+        if !wrong.is_nil() { return (classfile.InfoPtr {}, unread(name, wrong)) }
+        loaded.Add(1, rt.clock.elapsed(start))
+        (info, rt.Iface {})
+    })
+}
+
+pub fn OpenEntry.methods(e: OpenEntry, class: u32, name: rt.Str) -> (classfile.MethodReaderPtr, rt.Iface) needs { rt.Go } {
+    e.once<(classfile.MethodReaderPtr, rt.Iface)>(class, METHODS).get({ =>
+        let (data, unreadable) = e.bytes(class, name)
+        if !unreadable.is_nil() { return (classfile.MethodReaderPtr {}, unreadable) }
+        classfile.NewMethodReader(data)
+    })
+}
+
+/// The module-info of a JAR or a directory, or none.
+pub fn OpenEntry.module_info(e: OpenEntry) -> (classfile.InfoPtr, rt.Iface) needs { rt.Go } {
+    let place = e.files().module ?? { return (classfile.InfoPtr {}, rt.Iface {}) }
+    e.module.get({ =>
+        let data = e.data(place) catch { problem => return (classfile.InfoPtr {}, message_of(problem)) }
+        classfile.Parse(data)
+    })
+}
+
+/// The module of a JDK that has a class, and whether it doesn't export the class's
+/// package to all modules. A package counts as exported if the module can't be read.
+pub fn OpenEntry.module_of(e: OpenEntry, class: u32) -> (rt.Str, bool) needs { rt.Go } {
+    let files = e.files()
+    let number = files.classes[class.to_u64()].package
+    let hidden = e.hidden.get({ => e.hidden_packages() })
+    let module = files.packages[number.to_u64()].module ?? Span { start: 0, len: 0 }
+    (rt.Str.copy_bytes(files.str(module)), hidden.at(number.to_i64()))
+}
+
+priv fn OpenEntry.hidden_packages(e: OpenEntry) -> rt.Slice<bool> needs { rt.Go } {
+    let files = e.files()
+    let count = files.packages.len().to_i64()
+    let hidden = rt.Slice.make<bool>(count, count)
+    for m in files.modules {
+        let .Ok(data) = try e.data(m.place) else { continue }
+        let (name, exported, wrong) = classfile.ModuleExports(data)
+        if !wrong.is_nil() || name.raw() != files.str(m.module) { continue }
+        let known = rt.Map.make<rt.Str, bool>(exported.len())
+        for i in 0i64..exported.len() { known.set(exported.at(i), true) }
+        for i in 0i64..count {
+            let package = files.packages[i.to_u64()]
+            let module = package.module ?? { continue }
+            if package.name.len == 0 || files.str(module) != files.str(m.module) { continue }
+            hidden.set(i, !known.has(rt.Str.copy_bytes(files.str(package.name))))
+        }
+    }
+    hidden
+}

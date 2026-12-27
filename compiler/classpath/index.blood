@@ -1,0 +1,185 @@
+/// What one entry of a class path has: a JAR, a directory or a JDK.
+namespace classpath
+
+/// A part of an index's text.
+@derive(Copy, Eq)
+pub struct Span { start: u32, len: u32 }
+
+/// Where a file's data is.
+@derive(Copy, Eq)
+pub enum Place {
+    /// In an archive, as the entry of this number among the index's.
+    Packed { entry: u32 }
+    /// In a JDK's image, after its index.
+    Image { offset: u32, size: u32 }
+    /// In a directory, at this path.
+    File { path: Span }
+    /// It has none: a source file declares the class, the one of this number.
+    Source { number: u32 }
+}
+
+@derive(Copy)
+pub struct ClassFile { hash: u64, name: Span, place: Place, package: u32 }
+
+/// A package that has classes, or that only has other packages.
+@derive(Copy)
+pub struct Package {
+    hash: u64
+    name: Span
+    /// Its classes, which follow each other.
+    first: u32 = 0
+    count: u32 = 0
+    /// The name of the JDK's module that it is in.
+    module: Option<Span> = .None
+}
+
+/// A Kotlin metadata file that isn't a class: a module file, which lists the
+/// classes of each package's top-level declarations, or a description of built-in
+/// classes.
+@derive(Copy)
+pub struct Resource { hash: u64, name: Span, place: Place }
+
+/// The module-info.class of a JDK's module.
+@derive(Copy)
+priv struct ModuleInfo { module: Span, place: Place }
+
+@derive(Copy)
+pub struct Index {
+    /// The names' bytes. A JAR can have any.
+    text: [u8]
+    classes: [ClassFile]
+    packages: [Package]
+    resources: [Resource]
+    archived: [archive.Header]
+    /// The module-info.class of a JAR or a directory.
+    module: Option<Place>
+    /// Those of a JDK.
+    modules: [ModuleInfo]
+}
+
+pub fn Index.str(x: Index, s: Span) -> [u8] from { x } { x.text[s.start.to_u64()..s.start.to_u64() + s.len.to_u64()] }
+
+/// The names of a class path entry's files that the compiler reads.
+priv fn is_resource(name: [u8]) -> bool {
+    if name.ends_with(".kotlin_builtins") { return true }
+    name.starts_with("META-INF/") && name.ends_with(".kotlin_module") && !has(name["META-INF/".len()..], '/')
+}
+
+/// The most bytes that an index's names can have.
+priv const MAX_TEXT: u64 = 0x2000_0000
+
+/// Collects an entry's files. `index` orders them.
+pub struct Collector {
+    text: Vec<u8> = []
+    classes: Vec<ClassFile> = []
+    packages: Vec<Package> = []
+    /// Finds the packages.
+    slots: Vec<Slot> = new_slots(64)
+    /// The package of the last class. Most follow others of the same one.
+    current: u32 = 0
+    resources: Vec<Resource> = []
+    archived: Vec<archive.Header> = []
+    module: Option<Place> = .None
+    modules: Vec<ModuleInfo> = []
+}
+
+pub fn Collector.new() -> Collector {
+    let c = Collector {}
+    // The root package, which every other one is in.
+    let _ = c.add_package(Span { start: 0, len: 0 }, EMPTY_HASH)
+    c
+}
+
+/// Adds a part of a name. The next part follows it.
+pub fn Collector.push(mut c: Collector, part: [u8]) fails { Error } {
+    if part.len() > MAX_TEXT - c.text.len() { fail .TooManyFiles }
+    c.text.push_bytes(part)
+}
+
+pub fn Collector.name(mut c: Collector, name: [u8]) -> Span fails { Error } {
+    let start = c.text.len()
+    c.push(name)?
+    c.since(start)
+}
+
+/// The name whose parts were added since the text had this length.
+pub fn Collector.since(c: Collector, start: u64) -> Span { Span { start: start.to_u32(), len: (c.text.len() - start).to_u32() } }
+
+pub fn Collector.str(c: Collector, s: Span) -> [u8] from { c } { c.text[s.start.to_u64()..s.start.to_u64() + s.len.to_u64()] }
+
+pub fn Collector.pack(mut c: Collector, entry: archive.Header) -> Place {
+    c.archived.push(entry)
+    .Packed { entry: c.archived.len().to_u32() - 1 }
+}
+
+/// Adds a class and returns its package.
+pub fn Collector.class(mut c: Collector, name: Span, place: Place) -> u32 {
+    let package = c.package(Span { len: package_of(c.str(name)).len().to_u32(), ..name })
+    let found = c.packages[package.to_u64()]
+    let hash = hash_from(found.hash, c.str(name)[found.name.len.to_u64()..])
+    c.packages[package.to_u64()].count += 1
+    c.classes.push(ClassFile { hash: hash, name: name, place: place, package: package })
+    package
+}
+
+pub fn Collector.resource(mut c: Collector, name: Span, place: Place) {
+    c.resources.push(Resource { hash: hash_of(c.str(name)), name: name, place: place })
+}
+
+/// Adds the module-info.class of a JDK's module, in place of an earlier one.
+pub fn Collector.module_info(mut c: Collector, module: Span, place: Place) {
+    match c.modules.find_index({ m => c.str(m.module) == c.str(module) }) {
+        .Some(i) => { c.modules[i].place = place }
+        .None => { c.modules.push(ModuleInfo { module: module, place: place }) }
+    }
+}
+
+/// The number of a package, which is added with those that it is in.
+priv fn Collector.package(mut c: Collector, name: Span) -> u32 {
+    if c.str(c.packages[c.current.to_u64()].name) == c.str(name) { return c.current }
+    let next = name
+    while true {
+        let hash = hash_of(c.str(next))
+        let known = Table { slots: c.slots }.find(hash, { p => c.str(c.packages[p.to_u64()].name) == c.str(next) })
+        if known is .Some(p) {
+            if next == name { c.current = p }
+            break
+        }
+        let added = c.add_package(next, hash)
+        if next == name { c.current = added }
+        next = Span { len: package_of(c.str(next)).len().to_u32(), ..next }
+    }
+    c.current
+}
+
+priv fn Collector.add_package(mut c: Collector, name: Span, hash: u64) -> u32 {
+    c.packages.push(Package { hash: hash, name: name })
+    if c.packages.len() * 2 > c.slots.len() {
+        c.slots = new_slots(c.packages.len() * 2)
+        for p in 0..c.packages.len() { put(mut c.slots, c.packages[p].hash, p.to_u32()) }
+    } else {
+        put(mut c.slots, hash, c.packages.len().to_u32() - 1)
+    }
+    c.packages.len().to_u32() - 1
+}
+
+/// Puts the classes of each package together, in the order they were added in.
+pub fn Collector.index(mut c: Collector) -> Index from { c } {
+    let next: u32 = 0
+    for p in 0..c.packages.len() {
+        c.packages[p].first = next
+        next += c.packages[p].count
+    }
+    let free = [p.first for p in c.packages]
+    let sorted = c.classes.clone()
+    for class in c.classes {
+        let at = free[class.package.to_u64()]
+        sorted[at.to_u64()] = class
+        free[class.package.to_u64()] = at + 1
+    }
+    c.classes = sorted
+    Index {
+        text: c.text, classes: c.classes, packages: c.packages, resources: c.resources, archived: c.archived, module: c.module,
+        modules: c.modules,
+    }
+}

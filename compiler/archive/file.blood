@@ -1,0 +1,104 @@
+/// Archives in files.
+namespace archive
+
+/// An open ZIP file and its directory. Close the file when done.
+pub struct Archive {
+    pub file: hostio.File
+    /// The file's size.
+    pub size: i64
+    pub directory: Directory
+}
+
+/// Opens a ZIP file and reads its directory. An entry's name can be anything:
+/// check it before using it as a path.
+pub fn Archive.open(path: rt.Str) -> Archive needs { rt.Go } fails { Error } {
+    let (file, unopened) = hostio.Open(path)
+    if !unopened.is_nil() { fail .Unreadable { cause: unopened } }
+    errdefer close(file)
+    let (info, unknown) = file.Stat()
+    if !unknown.is_nil() { fail .Unreadable { cause: unknown } }
+    let size = gen.m_Size(info)
+    provide { Source.File(file, size) } {
+        let directory = read_directory(size)?
+        return Archive { file: file, size: size, directory: directory }
+    }
+}
+
+/// The data of an entry, whose checksum is right.
+pub fn Archive.read(a: Archive, entry: Header) -> Vec<u8> needs { rt.Go } fails { Error } {
+    read_from(a.file, a.size, entry, a.directory.name(entry).ends_with("/"))?
+}
+
+/// The first entry of exactly this name.
+pub fn Archive.find(a: Archive, name: rt.Str) -> Option<Header> needs { rt.Go } {
+    for entry in a.directory.entries {
+        if a.directory.name(entry) == name.raw() { return .Some(entry) }
+    }
+    .None
+}
+
+pub fn Archive.close(a: Archive) needs { rt.Go } { close(a.file) }
+
+priv fn close(file: hostio.File) needs { rt.Go } { let _ = file.Close() }
+
+/// The data of an entry, whose checksum is right, of an archive's file.
+/// `directory` says if the entry's name ends with a slash.
+pub fn read_from(file: hostio.File, size: i64, entry: Header, directory: bool) -> Vec<u8> needs { rt.Go } fails { Error } {
+    provide { Source.File(file, size) } { return read_entry(entry, directory)? }
+}
+
+/// The bytes of a file from an offset on, up to `length` of them: fewer where
+/// the file ends.
+pub fn read_part(file: hostio.File, size: i64, offset: i64, length: u64) -> Vec<u8> needs { rt.Go } fails { Error } {
+    // Where the file has no data, only it knows if that's its end or an offset it refuses.
+    let present = if offset < 0 || offset >= size { 1 } else { (size - offset).to_u64() }
+    let count = std.num.min(std.num.min(length, present), MAX_PACKED)
+    let room = std.num.min(count, BLOCK)
+    let block = rt.alloc_dirty(room)
+    defer rt.recycle(block, room)
+    let found: Vec<u8> = Vec.with_capacity(count)
+    while found.len() < count {
+        let wanted = std.num.min(count - found.len(), room).to_u32()
+        let part = rt.Slice<u8> { off: rt.addr(block), len: wanted, cap: wanted }
+        let (n, err) = file.ReadAt(part, offset + found.len().to_i64())
+        if !err.is_nil() && !rt.iface_eq(err, streams.EOF.get()) { fail .Unreadable { cause: err } }
+        found.push_bytes(part.first(n).raw())
+        if n < part.len() { break }
+    }
+    found
+}
+
+/// The bytes that a file is read in at a time.
+priv const BLOCK: u64 = 0x10_0000
+
+/// shortcut: compressed data of about 2 GiB is an error, until entries are read in
+/// parts. Data within MAX_DATA that hardly compresses stays far below that.
+priv const MAX_PACKED: u64 = 0x8000_0000
+
+/// An open file.
+layer Source.File(file: hostio.File, size: i64): Source needs { rt.Go } {
+    fn read(offset: i64, length: u64) -> Vec<u8> fails { Error } { read_part(file, size, offset, length)? }
+}
+
+/// shortcut: errors and data as the callers in the shared heap have them, until
+/// check, analysis and bench are native.
+pub fn message_of(e: Error) -> rt.Iface needs { rt.Go } {
+    match e {
+        .Format => failures.message(rt.text("zip: not a valid zip file"))
+        .Algorithm => failures.message(rt.text("zip: unsupported compression algorithm"))
+        .Checksum => failures.message(rt.text("zip: checksum error"))
+        .Corrupt(offset) => failures.message(rt.Str.of("flate: corrupt input before offset $offset"))
+        .Truncated => streams.ErrUnexpectedEOF.get()
+        .End => streams.EOF.get()
+        .ZlibHeader => failures.message(rt.text("zlib: invalid header"))
+        .ZlibDictionary => failures.message(rt.text("zlib: invalid dictionary"))
+        .ZlibChecksum => failures.message(rt.text("zlib: invalid checksum"))
+        .Unreadable(cause) => cause
+    }
+}
+
+pub fn heap_bytes(data: [u8]) -> rt.Slice<u8> needs { rt.Go } {
+    let kept = rt.Slice.make<u8>(data.len().to_i64(), data.len().to_i64())
+    rt.copy_in(kept.start(), data)
+    kept
+}

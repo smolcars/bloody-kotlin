@@ -140,8 +140,13 @@ Known limits outside both phases:
 - Large modules take a lot of memory: DuckDuckGo's app module, 1,656 files,
   takes 9.3 GB.
 - The code still uses the translated [memory model](RUNTIME.md), shared
-  type tables and numbered callbacks. A struct can hold a plain
-  `fn(Env, ...)` beside its data on Blood 0.0.23, so the numbers can go.
+  type tables and numbered callbacks. Blood 0.0.23 can't store a function
+  that reads this heap: a stored `fn(...)` can't use `rt.Go` from around it
+  or open `std.Unsafe` or `rt.C` itself, and a C export can't be one. An enum
+  with a case for each callback can, as in
+  [Reread](../compiler/check/operator.blood). It takes the same 8 bytes, and
+  the checker knows what each case captured. It is aligned to 4 bytes though,
+  not 8, so check the offsets when one replaces a callback inside a struct.
 - Smaller limits are marked `shortcut:` in the source.
 
 ## Known gaps

@@ -17,6 +17,7 @@ var `<s>`: Int = 1; set(`v:`) { field = `v:` }
 
 fun local() {
     println(listOf(1).map { `a>` -> `a>` }.map { `<a>` -> `<a>` }.map { `<>` -> 1 })
+    println(listOf(1 to 2).map { (a, b) -> a + b } + listOf(1 to 2).map { (`o.p`, b) -> `o.p` + b })
     when (val `b.c/` = 1) { 1 -> println(`b.c/`) }
     val (`d/`, `e.f/`) = 1 to 2; println(`d/` + `e.f/`)
     for (`g>` in 1..2) println(`g>`)

@@ -1,16 +1,267 @@
+/// Files of the host. Errors carry the operation and the path, as in "open x.kt: no such file or directory".
 namespace hostio
 
-// Create creates or truncates the named file. If the file already exists,
-// it is truncated. If the file does not exist, it is created with mode 0o666
-// (before umask). If successful, methods on the returned File can
-// be used for I/O; the associated file descriptor has mode [O_RDWR].
-// The directory containing the file must already exist.
-// If there is an error, it will be of type [*PathError].
-@overflow(wrap)
-pub fn Create(name: rt.Str) -> (hostio.File, rt.Iface) needs { rt.Go } {
+pub const Args: rt.Ptr<rt.Slice<rt.Str>> = rt.Ptr<rt.Slice<rt.Str>> { h: 768643 }
+pub const Stdin: rt.Ptr<File> = rt.Ptr<File> { h: 768633 }
+pub const Stdout: rt.Ptr<File> = rt.Ptr<File> { h: 768634 }
+pub const Stderr: rt.Ptr<File> = rt.Ptr<File> { h: 768635 }
+
+/// What `OpenFile` takes: Linux's numbers. The runtime translates them.
+pub const O_WRONLY: i64 = 1
+pub const O_CREATE: i64 = 64
+pub const O_EXCL: i64 = 128
+pub const O_TRUNC: i64 = 512
+pub const O_APPEND: i64 = 1024
+priv const O_RDWR: i64 = 2
+
+pub fn initialize_files() needs { rt.Go } {
+    Args.set(rt.native.arguments())
+    Stdin.set(NewFile(0, rt.text("/dev/stdin")))
+    Stdout.set(NewFile(1, rt.text("/dev/stdout")))
+    Stderr.set(NewFile(2, rt.text("/dev/stderr")))
+    STANDARD.write(Stdout.get().h, true)
+    STANDARD.write(Stderr.get().h, true)
+    if rt.paths.host().windows { rt.native.win_console_setup() }
+}
+
+/// An open file, which several threads can use. Closing it while others still read or write only
+/// takes the descriptor away from new users. The last one then releases it.
+@repr(transparent)
+@derive(Copy, Eq)
+pub struct File { h: u32 = 0 }
+
+/// Threads change the words from `fd` on, so nobody may copy them with the rest.
+@repr(C)
+@derive(Copy)
+priv struct State {
+    name: rt.Str,
+    // Whether it has a position that threads share, and whether reading can wait for another program.
+    seeks: bool,
+    waits: bool,
+    // The runtime buffers what this program writes to its standard streams. Another file can also get
+    // the descriptor 1 or 2, if the program started without them.
+    standard: bool = false,
+    _pad: [u8; 5] = [0; 5],
+    fd: i64,
+    // The threads that use the descriptor, and one more until `Close`
+    users: rt.shared.Word = rt.shared.Word { bits: 1 },
+    // The descriptor that the last user closes, plus one
+    unclosed: i64 = 0,
+    position: rt.shared.Word = rt.shared.Word {},
+    writing: rt.shared.Word = rt.shared.Word {},
+}
+
+priv const NAME: rt.Field<State, rt.Str> = rt.first_field()
+priv const SEEKS: rt.Field<State, bool> = rt.after_field(NAME)
+priv const WAITS: rt.Field<State, bool> = rt.after_field(SEEKS)
+priv const STANDARD: rt.Field<State, bool> = rt.after_field(WAITS)
+
+pub fn File.is_nil(f: File) -> bool { f.h == 0 }
+pub fn File.Name(f: File) -> rt.Str needs { rt.Go } { NAME.read(f.h) }
+pub fn File.Fd(f: File) -> i64 needs { rt.Go } { f.slot().read() }
+/// The file as a reader or a writer.
+pub fn File.stream(f: File) -> rt.Iface { rt.Iface { t: typeid.T_os_FilePtr, d: f.h.to_u64() } }
+
+priv fn File.slot(f: File) -> rt.shared.Counter { rt.shared.Counter { h: f.h + 2 } }
+priv fn File.users(f: File) -> rt.shared.Count { rt.shared.Count { h: f.h + 3 } }
+priv fn File.unclosed(f: File) -> rt.shared.Counter { rt.shared.Counter { h: f.h + 4 } }
+priv fn File.position(f: File) -> rt.shared.RWLock { rt.shared.RWLock { h: f.h + 5 } }
+priv fn File.writing(f: File) -> rt.shared.Mutex { rt.shared.Mutex { h: f.h + 6 } }
+
+priv fn wrap(fd: i64, name: rt.Str, seeks: bool, waits: bool) -> File needs { rt.Go } {
+    File { h: rt.new_typed(State { name, seeks, waits, fd }, "1000000") }
+}
+
+/// A descriptor that somebody else opened. It can be a pipe, which must not hold the lock of the
+/// position while it waits for a writer.
+pub fn NewFile(fd: i64, name: rt.Str) -> File needs { rt.Go } {
+    wrap(fd, name, rt.native.file_seek(fd, 0, 1) >= 0, true)
+}
+
+pub fn Pipe() -> (File, File, rt.Iface) needs { rt.Go } {
     rt.gc_enter()
     defer { rt.gc_leave() }
-    return hostio.OpenFile(name, 578, 438)
+    let ends = rt.Ptr.at<[i64; 2]>(rt.typed(16, "00"), [0i64, 0i64])
+    let result = rt.native.make_pipe(ends)
+    if result < 0 { return (File {}, File {}, path_error("open", rt.text("pipe"), result)) }
+    (wrap(ends.get()[0], rt.text("|0"), false, true), wrap(ends.get()[1], rt.text("|1"), false, true), rt.Iface {})
+}
+
+pub fn OpenFile(name: rt.Str, flag: i64, mode: u32) -> (File, rt.Iface) needs { rt.Go } {
+    rt.gc_enter()
+    defer { rt.gc_leave() }
+    let fd = if name.len() == 0 { -2i64 } else { rt.native.file_open(name, flag, mode) }
+    if fd < 0 { return (File {}, path_error("open", name, fd)) }
+    (wrap(fd, name, true, false), rt.Iface {})
+}
+
+pub fn Open(name: rt.Str) -> (File, rt.Iface) needs { rt.Go } { OpenFile(name, 0, 0) }
+pub fn Create(name: rt.Str) -> (File, rt.Iface) needs { rt.Go } { OpenFile(name, O_RDWR | O_CREATE | O_TRUNC, 438) }
+
+/// Lets a thread use the descriptor until `end`. Look at it only after counting the thread: `Close` takes
+/// it away before it looks at the count.
+pub fn File.begin(f: File) -> (i64, rt.Iface) needs { rt.Go } {
+    if f.is_nil() { return (0, filetree.ErrInvalid.get()) }
+    let _ = f.users().add(1)
+    let fd = f.slot().read()
+    if fd < 0 {
+        f.end()
+        return (0, filetree.ErrClosed.get())
+    }
+    (fd, rt.Iface {})
+}
+
+pub fn File.end(f: File) needs { rt.Go } { let _ = f.leave() }
+
+priv fn File.leave(f: File) -> i64 needs { rt.Go } {
+    if f.users().add(-1) > 0 { return 0 }
+    let stored = f.unclosed().swap(0)
+    if stored == 0 { 0 } else { rt.native.file_close(stored - 1) }
+}
+
+pub fn File.Close(f: File) -> rt.Iface needs { rt.Go } {
+    rt.gc_enter()
+    defer { rt.gc_leave() }
+    if f.is_nil() { return filetree.ErrInvalid.get() }
+    let fd = f.slot().swap(-1)
+    if fd < 0 { return f.failure("close", filetree.ErrClosed.get()) }
+    f.unclosed().set(fd + 1)
+    path_error("close", f.Name(), f.leave())
+}
+
+priv fn File.failure(f: File, operation: str, err: rt.Iface) -> rt.Iface needs { rt.Go } {
+    if err.is_nil() || f.is_nil() || rt.iface_eq(err, streams.EOF.get()) { return err }
+    filetree.path_error(rt.text(operation), f.Name(), err)
+}
+
+/// Threads that use the position together only keep `ReadAt` and `WriteAt` from moving it.
+priv fn File.shares_position(f: File) -> bool needs { rt.Go } {
+    let seeks = !f.is_nil() && SEEKS.read(f.h)
+    if seeks { f.position().read_lock() }
+    seeks
+}
+
+pub fn File.Read(f: File, data: rt.Slice<u8>) -> (i64, rt.Iface) needs { rt.Go } {
+    rt.gc_enter()
+    defer { rt.gc_leave() }
+    let shared = f.shares_position()
+    let (n, err) = f.read(data)
+    if shared { f.position().read_unlock() }
+    (n, f.failure("read", err))
+}
+
+priv fn File.read(f: File, data: rt.Slice<u8>) -> (i64, rt.Iface) needs { rt.Go } {
+    let (fd, err) = f.begin()
+    if !err.is_nil() { return (0, err) }
+    let waits = WAITS.read(f.h)
+    let n = if data.len() == 0 { 0 } else { rt.native.file_read(fd, data, waits) }
+    while n == -11 && waits && f.slot().read() >= 0 { n = rt.native.file_read(fd, data, true) }
+    let closed = n == -11 && waits
+    f.end()
+    if closed { return (0, filetree.ErrClosed.get()) }
+    if n == 0 && data.len() > 0 { return (0, streams.EOF.get()) }
+    (rt.max_i64(n, 0), status(n))
+}
+
+/// Writes everything, or returns how much it wrote and an error.
+pub fn File.Write(f: File, data: rt.Slice<u8>) -> (i64, rt.Iface) needs { rt.Go } {
+    rt.gc_enter()
+    defer { rt.gc_leave() }
+    let shared = f.shares_position()
+    let (n, err) = f.write(data)
+    if shared { f.position().read_unlock() }
+    (n, f.failure("write", err))
+}
+
+pub fn File.WriteString(f: File, text: rt.Str) -> (i64, rt.Iface) needs { rt.Go } { f.Write(text.unsafe_bytes()) }
+
+priv fn File.write(f: File, data: rt.Slice<u8>) -> (i64, rt.Iface) needs { rt.Go } {
+    let (fd, err) = f.begin()
+    if !err.is_nil() { return (0, err) }
+    defer { f.end() }
+    if STANDARD.read(f.h) {
+        // Ends the program if nobody reads them.
+        rt.native.print(fd, data)
+        return (data.len(), rt.Iface {})
+    }
+    let waits = WAITS.read(f.h)
+    if waits { f.writing().lock() }
+    defer { if waits { f.writing().unlock() } }
+    let done = 0i64
+    while done < data.len() {
+        if f.slot().read() < 0 { return (done, filetree.ErrClosed.get()) }
+        let rest = data.from(done)
+        let n = if waits { rt.native.pipe_write(fd, rest) } else { rt.native.write_some(fd, rest) }
+        if n == -11 && waits { continue }
+        if n < 0 { return (done, status(n)) }
+        if n == 0 { return (done, streams.ErrUnexpectedEOF.get()) }
+        done += n
+    }
+    (done, rt.Iface {})
+}
+
+/// `whence` is 0 for the start, 1 for the current position and 2 for the end.
+pub fn File.Seek(f: File, offset: i64, whence: i64) -> (i64, rt.Iface) needs { rt.Go } {
+    rt.gc_enter()
+    defer { rt.gc_leave() }
+    let shared = f.shares_position()
+    let (at, err) = f.seek(offset, whence)
+    if shared { f.position().read_unlock() }
+    (at, f.failure("seek", err))
+}
+
+priv fn File.seek(f: File, offset: i64, whence: i64) -> (i64, rt.Iface) needs { rt.Go } {
+    let (fd, err) = f.begin()
+    if !err.is_nil() { return (0, err) }
+    let at = rt.native.file_seek(fd, offset, whence)
+    f.end()
+    (rt.max_i64(at, 0), status(at))
+}
+
+/// Fills all of `data`, or returns how much there was and an error. Doesn't move the position.
+pub fn File.ReadAt(f: File, data: rt.Slice<u8>, offset: i64) -> (i64, rt.Iface) needs { rt.Go } {
+    let (n, err) = f.transfer_at(data, offset, false)
+    (n, f.failure("read", err))
+}
+
+pub fn File.WriteAt(f: File, data: rt.Slice<u8>, offset: i64) -> (i64, rt.Iface) needs { rt.Go } {
+    let (n, err) = f.transfer_at(data, offset, true)
+    (n, f.failure("write", err))
+}
+
+/// Nobody else can use the position until it is back where it was.
+priv fn File.transfer_at(f: File, data: rt.Slice<u8>, offset: i64, write: bool) -> (i64, rt.Iface) needs { rt.Go } {
+    rt.gc_enter()
+    defer { rt.gc_leave() }
+    if f.is_nil() { return (0, filetree.ErrInvalid.get()) }
+    f.position().lock()
+    defer { f.position().unlock() }
+    let (before, err) = f.seek(0, 1)
+    if !err.is_nil() { return (0, err) }
+    let (_, issue) = f.seek(offset, 0)
+    if !issue.is_nil() { return (0, issue) }
+    let done = 0i64
+    let problem = rt.Iface {}
+    while done < data.len() && problem.is_nil() {
+        let rest = data.from(done)
+        let (n, err) = if write { f.write(rest) } else { f.read(rest) }
+        done += n
+        problem = err
+    }
+    let (_, restore) = f.seek(before, 0)
+    (done, if problem.is_nil() { restore } else { problem })
+}
+
+pub fn File.Stat(f: File) -> (FileStatPtr, rt.Iface) needs { rt.Go } {
+    rt.gc_enter()
+    defer { rt.gc_leave() }
+    let (fd, err) = f.begin()
+    if !err.is_nil() { return (FileStatPtr {}, f.failure("stat", err)) }
+    let out = stat_buffer()
+    let result = rt.native.fd_stat(fd, out)
+    f.end()
+    if result < 0 { return (FileStatPtr {}, path_error("stat", f.Name(), result)) }
+    (new_info(f.Name(), out), rt.Iface {})
 }
 
 pub fn ReadFile(name: rt.Str) -> (rt.Slice<u8>, rt.Iface) needs { rt.Go } {
@@ -18,499 +269,32 @@ pub fn ReadFile(name: rt.Str) -> (rt.Slice<u8>, rt.Iface) needs { rt.Go } {
     defer { rt.gc_leave() }
     let (file, err) = Open(name)
     if !err.is_nil() { return (rt.Slice<u8> {}, err) }
+    // Also closes if there is not enough memory, which callers can survive.
     let mark = rt.defer_mark()
     rt.defer_call(rt.Func.of(32, file.h))
-    let result = read_all(file)
-    rt.defer_end(mark)
-    result
-}
-
-/// Reserve one extra byte for the EOF probe. A virtual file may report
-/// zero length and still require a full block on every read.
-@overflow(wrap)
-priv fn read_all(file: File) -> (rt.Slice<u8>, rt.Iface) needs { rt.Go } {
-    let (info, err) = file.Stat()
-    let size = if err.is_nil() { info.Size() } else { 0i64 }
+    let (info, unknown) = file.Stat()
+    let size = if unknown.is_nil() { info.Size() } else { 0i64 }
+    // One more byte than the size shows the end. A file whose size is unknown, such as a pipe, says 0.
     let data = rt.Slice.make<u8>(0, rt.max_i64(512, size + 1))
     loop {
         let (n, problem) = file.Read(data.sub(data.len(), data.cap()))
         data = data.sub(0, data.len() + n)
-        if rt.iface_eq(problem, streams.EOF.get()) { return (data, rt.Iface {}) }
-        if !problem.is_nil() { return (data, problem) }
+        if !problem.is_nil() {
+            rt.defer_end(mark)
+            return (data, if rt.iface_eq(problem, streams.EOF.get()) { rt.Iface {} } else { problem })
+        }
         let free = data.cap() - data.len()
         if free == 0 || (size == 0 && free < 512) { data = sequence.reserve(data, 512) }
     }
 }
 
-// WriteFile writes data to the named file, creating it if necessary.
-// If the file does not exist, WriteFile creates it with permissions perm (before umask);
-// otherwise WriteFile truncates it before writing, without changing permissions.
-// Since WriteFile requires multiple system calls to complete, a failure mid-operation
-// can leave the file in a partially written state.
-@overflow(wrap)
-pub fn WriteFile(name: rt.Str, data: rt.Slice<u8>, perm: u32) -> rt.Iface needs { rt.Go } {
+/// Replaces what the file has, but keeps the mode if it exists.
+pub fn WriteFile(name: rt.Str, data: rt.Slice<u8>, mode: u32) -> rt.Iface needs { rt.Go } {
     rt.gc_enter()
     defer { rt.gc_leave() }
-    let (f, err) = hostio.OpenFile(name, 577, perm)
-    if !err.is_nil() {
-        return err
-    }
-    let (_, t1_) = f.Write(data)
-    err = t1_
-    let err1 = f.Close()
-    if !err1.is_nil() && err.is_nil() {
-        err = err1
-    }
-    return err
-}
-
-// OpenFile is the generalized open call; most users will use Open
-// or Create instead. It opens the named file with specified flag
-// ([O_RDONLY] etc.). If the file does not exist, and the [O_CREATE] flag
-// is passed, it is created with mode perm (before umask);
-// the containing directory must exist. If successful,
-// methods on the returned File can be used for I/O.
-// If there is an error, it will be of type [*PathError].
-@overflow(wrap)
-pub fn OpenFile(name: rt.Str, flag: i64, perm: u32) -> (hostio.File, rt.Iface) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let (f, err) = hostio.open_file(name, flag, perm)
-    if !err.is_nil() {
-        return (hostio.File {}, err)
-    }
-    f.file().set_appendMode((flag & hostio.O_APPEND) != 0)
-    return (f, rt.Iface {})
-}
-
-// Write writes len(b) bytes from b to the File.
-// It returns the number of bytes written and an error, if any.
-// Write returns a non-nil error when n != len(b).
-@overflow(wrap)
-pub fn File.Write(f: hostio.File, b: rt.Slice<u8>) -> (i64, rt.Iface) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let n: i64 = 0i64
-    let err: rt.Iface = rt.Iface {}
-    {
-        let err = f.checkValid(rt.text("write"))
-        if !err.is_nil() {
-            return (0i64, err)
-        }
-    }
-    let (t1_, t2_) = hostio.File.write(f, b)
-    n = t1_
-    let e = t2_
-    if n < 0 {
-        n = 0
-    }
-    if n != b.len() {
-        err = streams.ErrShortWrite.get()
-    }
-    if !e.is_nil() {
-        err = f.wrapErr(rt.text("write"), e)
-    }
-    return (n, err)
-}
-
-// wrapErr wraps an error that occurred during an operation on an open file.
-// It passes io.EOF through unchanged, otherwise converts
-// poll.ErrFileClosing to ErrClosed and wraps the error in a PathError.
-@overflow(wrap)
-pub fn File.wrapErr(f: hostio.File, op: rt.Str, err: rt.Iface) -> rt.Iface needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let err = err
-    if err.is_nil() || rt.iface_eq(err, streams.EOF.get()) {
-        return err
-    }
-    if rt.iface_eq(err, closing.get()) {
-        err = filetree.ErrClosed.get()
-    } else if hostio.checkWrapErr.get() && failures.matches(err, closing.get()) {
-        gen.panic_value(rt.Iface { t: typeid.T_string, k: 1, d: rt.text("unexpected error wrapping poll.ErrFileClosing: ").concat(gen.m_Error(err)).v })
-    }
-    return filetree.path_error(op, f.file().name(), err)
-}
-
-pub fn Mkdir(name: rt.Str, perm: u32) -> rt.Iface needs { rt.Go } {
-    pathError(rt.text("mkdir"), name, rt.native.make_dir(name, syscallMode(perm)))
-}
-
-// Open opens the named file for reading. If successful, methods on
-// the returned file can be used for reading; the associated file
-// descriptor has mode [O_RDONLY].
-// If there is an error, it will be of type [*PathError].
-@overflow(wrap)
-pub fn Open(name: rt.Str) -> (hostio.File, rt.Iface) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    return hostio.OpenFile(name, hostio.O_RDONLY, 0)
-}
-
-// Read reads up to len(b) bytes from the File and stores them in b.
-// It returns the number of bytes read and any error encountered.
-// At end of file, Read returns 0, io.EOF.
-@overflow(wrap)
-pub fn File.Read(f: hostio.File, b: rt.Slice<u8>) -> (i64, rt.Iface) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let n: i64 = 0i64
-    let err = f.checkValid(rt.text("read"))
-    if !err.is_nil() {
-        return (0i64, err)
-    }
-    let (t1_, t2_) = hostio.File.read(f, b)
-    n = t1_
-    let e = t2_
-    return (n, f.wrapErr(rt.text("read"), e))
-}
-
-// ReadAt reads len(b) bytes from the File starting at byte offset off.
-// It returns the number of bytes read and the error, if any.
-// ReadAt always returns a non-nil error when n < len(b).
-// At end of file, that error is io.EOF.
-@overflow(wrap)
-pub fn File.ReadAt(f: hostio.File, b: rt.Slice<u8>, off: i64) -> (i64, rt.Iface) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let b = b
-    let off = off
-    let n: i64 = 0i64
-    let err: rt.Iface = rt.Iface {}
-    {
-        let err = f.checkValid(rt.text("read"))
-        if !err.is_nil() {
-            return (0i64, err)
-        }
-    }
-    if off < 0 {
-        let t1_ = failures.message(rt.text("negative offset"))
-        return (0i64, filetree.path_error(rt.text("readat"), f.file().name(), t1_))
-    }
-    while b.len() > 0 {
-        let (m, e) = f.positioned(b, off, false)
-        if !e.is_nil() {
-            err = f.wrapErr(rt.text("read"), e)
-            break
-        }
-        n += m
-        b = b.from(m)
-        off += m
-    }
-    return (n, err)
-}
-
-// Readlink returns the destination of the named symbolic link.
-// If there is an error, it will be of type [*PathError].
-//
-// If the link destination is relative, Readlink returns the relative path
-// without resolving it to an absolute one.
-@overflow(wrap)
-pub fn Readlink(name: rt.Str) -> (rt.Str, rt.Iface) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    return hostio.readlink(name)
-}
-
-// openDir opens a file which is assumed to be a directory. As such, it skips
-// the syscalls that make the file descriptor non-blocking as these take time
-// and will fail on file descriptors for directories.
-@overflow(wrap)
-pub fn openDir(name: rt.Str) -> (hostio.File, rt.Iface) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    return hostio.open_directory(name)
-}
-
-// NewFile returns a new [File] with the given file descriptor and name.
-// The returned value will be nil if fd is not a valid file descriptor.
-//
-// After passing it to NewFile, fd may become invalid under the same conditions described
-// in the comments of [File.Fd], and the same constraints apply.
-@overflow(wrap)
-pub fn NewFile(fd: u64, name: rt.Str) -> hostio.File needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    return hostio.newFileFromNewFile(fd, name)
-}
-
-@overflow(wrap)
-pub fn LinkErrorPtr.Unwrap(e: hostio.LinkErrorPtr) -> rt.Iface needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    return e.Err()
-}
-
-@overflow(wrap)
-pub fn LinkErrorPtr.Error(e: hostio.LinkErrorPtr) -> rt.Str needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let t1_ = gen.m_Error(e.Err())
-    return e.Op().concat(rt.text(" ")).concat(e.Old()).concat(rt.text(" ")).concat(e.New()).concat(rt.text(": ")).concat(t1_)
-}
-
-// WriteString is like Write, but writes the contents of string s rather than
-// a slice of bytes.
-@overflow(wrap)
-pub fn File.WriteString(f: hostio.File, s: rt.Str) -> (i64, rt.Iface) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let b = s.unsafe_bytes().first(s.len())
-    return f.Write(b)
-}
-
-// Fd returns the system file descriptor or handle referencing the open file.
-// If f is closed, the descriptor becomes invalid.
-//
-// Do not close the returned descriptor; that could cause a later
-// close of f to close an unrelated descriptor.
-@overflow(wrap)
-pub fn File.Fd(f: hostio.File) -> u64 needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    return f.fd()
-}
-
-// WriteTo implements io.WriterTo.
-@overflow(wrap)
-pub fn File.WriteTo(f: hostio.File, w: rt.Iface) -> (i64, rt.Iface) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let n: i64 = 0i64
-    let err = f.checkValid(rt.text("read"))
-    if !err.is_nil() {
-        return (0i64, err)
-    }
-    let (t1_, t2_, t3_) = f.writeTo(w)
-    n = t1_
-    let handled = t2_
-    let e = t3_
-    if handled {
-        return (n, f.wrapErr(rt.text("read"), e))
-    }
-    return hostio.genericWriteTo(f, w)
-    // without wrapping
-}
-
-// ReadFrom implements io.ReaderFrom.
-@overflow(wrap)
-pub fn File.ReadFrom(f: hostio.File, r: rt.Iface) -> (i64, rt.Iface) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let n: i64 = 0i64
-    let err = f.checkValid(rt.text("write"))
-    if !err.is_nil() {
-        return (0i64, err)
-    }
-    let (t1_, t2_, t3_) = f.readFrom(r)
-    n = t1_
-    let handled = t2_
-    let e = t3_
-    if !handled {
-        return hostio.genericReadFrom(f, r)
-        // without wrapping
-    }
-    return (n, f.wrapErr(rt.text("write"), e))
-}
-
-@overflow(wrap)
-pub fn genericReadFrom(f: hostio.File, r: rt.Iface) -> (i64, rt.Iface) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    return streams.copy(rt.Iface { t: typeid.T_os_fileWithoutReadFrom, k: 3, d: rt.Ptr.new<hostio.FileWithoutReadFrom>(hostio.FileWithoutReadFrom { File: f }).h.to_u64() }, r)
-}
-
-@overflow(wrap)
-pub fn genericWriteTo(f: hostio.File, w: rt.Iface) -> (i64, rt.Iface) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    return streams.copy(w, rt.Iface { t: typeid.T_os_fileWithoutWriteTo, k: 3, d: rt.Ptr.new<hostio.FileWithoutWriteTo>(hostio.FileWithoutWriteTo { File: f }).h.to_u64() })
-}
-
-// WriteTo hides another WriteTo method.
-// It should never be called.
-@overflow(wrap)
-pub fn NoWriteTo.WriteTo(recv_: hostio.NoWriteTo, p0_: rt.Iface) -> (i64, rt.Iface) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    gen.panic_value(rt.Iface { t: typeid.T_string, k: 1, d: rt.text("can't happen").v })
-    (0i64, rt.Iface {})
-}
-
-// ReadFrom hides another ReadFrom method.
-// It should never be called.
-@overflow(wrap)
-pub fn NoReadFrom.ReadFrom(recv_: hostio.NoReadFrom, p0_: rt.Iface) -> (i64, rt.Iface) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    gen.panic_value(rt.Iface { t: typeid.T_string, k: 1, d: rt.text("can't happen").v })
-    (0i64, rt.Iface {})
-}
-
-// Name returns the name of the file as presented to Open.
-//
-// It is safe to call Name after [Close].
-@overflow(wrap)
-pub fn File.Name(f: hostio.File) -> rt.Str needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    return f.file().name()
-}
-
-// Seek sets the offset for the next Read or Write on file to offset, interpreted
-// according to whence: 0 means relative to the origin of the file, 1 means
-// relative to the current offset, and 2 means relative to the end.
-// It returns the new offset and an error, if any.
-// The behavior of Seek on a file opened with [O_APPEND] is not specified.
-@overflow(wrap)
-pub fn File.Seek(f: hostio.File, offset: i64, whence: i64) -> (i64, rt.Iface) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let err = f.checkValid(rt.text("seek"))
-    if !err.is_nil() {
-        return (0i64, err)
-    }
-    let (r, e) = f.seek(offset, whence)
-    if e.is_nil() && !f.directory().read().is_nil() && r != 0 {
-        e = rt.Iface { t: typeid.T_syscall_Errno, d: 21u64 }
-    }
-    if !e.is_nil() {
-        return (0i64, f.wrapErr(rt.text("seek"), e))
-    }
-    return (r, rt.Iface {})
-}
-
-// TempDir returns the default directory to use for temporary files.
-//
-// On Unix systems, it returns $TMPDIR if non-empty, else /tmp.
-// On Windows, it uses GetTempPath, returning the first non-empty
-// value from %TMP%, %TEMP%, %USERPROFILE%, or the Windows directory.
-//
-// The directory is neither guaranteed to exist nor have accessible
-// permissions.
-@overflow(wrap)
-pub fn TempDir() -> rt.Str needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    return hostio.tempDir()
-}
-
-// WriteAt writes len(b) bytes to the File starting at byte offset off.
-// It returns the number of bytes written and an error, if any.
-// WriteAt returns a non-nil error when n != len(b).
-//
-// If file was opened with the [O_APPEND] flag, WriteAt returns an error.
-@overflow(wrap)
-pub fn File.WriteAt(f: hostio.File, b: rt.Slice<u8>, off: i64) -> (i64, rt.Iface) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let b = b
-    let off = off
-    let n: i64 = 0i64
-    let err: rt.Iface = rt.Iface {}
-    {
-        let err = f.checkValid(rt.text("write"))
-        if !err.is_nil() {
-            return (0i64, err)
-        }
-    }
-    if f.file().appendMode() {
-        return (0i64, hostio.errWriteAtInAppendMode.get())
-    }
-    if off < 0 {
-        let t1_ = failures.message(rt.text("negative offset"))
-        return (0i64, filetree.path_error(rt.text("writeat"), f.file().name(), t1_))
-    }
-    while b.len() > 0 {
-        let (m, e) = f.positioned(b, off, true)
-        if !e.is_nil() {
-            err = f.wrapErr(rt.text("write"), e)
-            break
-        }
-        n += m
-        b = b.from(m)
-        off += m
-    }
-    return (n, err)
-}
-
-// Rename renames (moves) oldpath to newpath.
-// If newpath already exists and is not a directory, Rename replaces it.
-// If newpath already exists and is a directory, Rename returns an error.
-// OS-specific restrictions may apply when oldpath and newpath are in different directories.
-// Even within the same directory, on non-Unix platforms Rename is not an atomic operation.
-// If there is an error, it will be of type *LinkError.
-@overflow(wrap)
-pub fn Rename(oldpath: rt.Str, newpath: rt.Str) -> rt.Iface needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    return hostio.rename(oldpath, newpath)
-}
-
-// UserCacheDir returns the default root directory to use for user-specific
-// cached data. Users should create their own application-specific subdirectory
-// within this one and use that.
-//
-// On Unix systems, it returns $XDG_CACHE_HOME as specified by
-// https://specifications.freedesktop.org/basedir-spec/basedir-spec-latest.html if
-// non-empty, else $HOME/.cache.
-// On Darwin, it returns $HOME/Library/Caches.
-// On Windows, it returns %LocalAppData%.
-//
-// If the location cannot be determined (for example, $HOME is not defined) or
-// the path in $XDG_CACHE_HOME is relative, then it will return an error.
-@overflow(wrap)
-pub fn UserCacheDir() -> (rt.Str, rt.Iface) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let dir: rt.Str = rt.Str {}
-    if rt.paths.host().windows {
-        dir = environment.get(rt.text("LocalAppData"))
-        if rt.Str.eq(dir, rt.Str { v: 0 }) {
-            return (rt.Str { v: 0 }, failures.message(rt.text("%LocalAppData% is not defined")))
-        }
-    } else if (std.os.target() is .MacOs) {
-        dir = environment.get(rt.text("HOME"))
-        if rt.Str.eq(dir, rt.Str { v: 0 }) {
-            return (rt.Str { v: 0 }, failures.message(rt.text("$$HOME is not defined")))
-        }
-        dir = dir.concat(rt.text("/Library/Caches"))
-    } else {
-        // Unix
-        dir = environment.get(rt.text("XDG_CACHE_HOME"))
-        if rt.Str.eq(dir, rt.Str { v: 0 }) {
-            dir = environment.get(rt.text("HOME"))
-            if rt.Str.eq(dir, rt.Str { v: 0 }) {
-                return (rt.Str { v: 0 }, failures.message(rt.text("neither $$XDG_CACHE_HOME nor $$HOME are defined")))
-            }
-            dir = dir.concat(rt.text("/.cache"))
-        } else if !rt.paths.host().is_absolute(dir) {
-            return (rt.Str { v: 0 }, failures.message(rt.text("path in $$XDG_CACHE_HOME is relative")))
-        }
-    }
-    return (dir, rt.Iface {})
-}
-
-// UserHomeDir returns the current user's home directory.
-//
-// On Unix, including macOS, it returns the $HOME environment variable.
-// On Windows, it returns %USERPROFILE%.
-//
-// If the expected variable is not set in the environment, UserHomeDir
-// returns either a platform-specific default value or a non-nil error.
-@overflow(wrap)
-pub fn UserHomeDir() -> (rt.Str, rt.Iface) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let env_ = rt.text("HOME")
-    let enverr = rt.text("$$HOME")
-    if rt.paths.host().windows {
-        env_ = rt.text("USERPROFILE")
-        enverr = rt.text("%userprofile%")
-    }
-    let v = environment.get(env_)
-    if !rt.Str.eq(v, rt.Str { v: 0 }) {
-        return (v, rt.Iface {})
-    }
-    return (rt.Str { v: 0 }, failures.message(enverr.concat(rt.text(" is not defined"))))
+    let (file, err) = OpenFile(name, O_WRONLY | O_CREATE | O_TRUNC, mode)
+    if !err.is_nil() { return err }
+    let (_, problem) = file.Write(data)
+    let unclosed = file.Close()
+    if problem.is_nil() { unclosed } else { problem }
 }

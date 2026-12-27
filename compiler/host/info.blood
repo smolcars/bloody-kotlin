@@ -1,393 +1,190 @@
 namespace hostio
 
-@overflow(wrap)
-pub fn Stat(name: rt.Str) -> (hostio.FileStatPtr, rt.Iface) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    return hostio.stat(rt.text("stat"), name, true)
+/// Bits of a mode besides the permissions, in the numbers of `filetree`.
+priv const DEVICE: u32 = 0x0400_0000
+priv const TERMINAL: u32 = 0x0420_0000
+priv const PIPE: u32 = 0x0200_0000
+priv const LINK: u32 = 0x0800_0000
+priv const SOCKET: u32 = 0x0100_0000
+priv const DIRECTORY: u32 = 0x8000_0000
+priv const OTHER: u32 = 0x0008_0000
+
+/// What the system knows about a file.
+@repr(transparent)
+@derive(Copy, Eq)
+pub struct FileStatPtr { h: u32 = 0 }
+
+@repr(C)
+@derive(Copy)
+priv struct FileStat {
+    name: rt.Str,
+    path: rt.Str,
+    size: i64,
+    changed: rt.clock.Stamp,
+    device: i64,
+    // Windows only knows this once the file is open, so it is 0 until somebody asks.
+    inode: i64,
+    mode: u32,
+    _pad: u32 = 0,
+}
+
+priv fn FileStatPtr.get(s: FileStatPtr) -> FileStat needs { rt.Go } { (rt.Ptr<FileStat> { h: s.h }).get() }
+pub fn FileStatPtr.IsDir(s: FileStatPtr) -> bool needs { rt.Go } { filetree.directory(s.Mode()) }
+pub fn FileStatPtr.Name(s: FileStatPtr) -> rt.Str needs { rt.Go } { s.get().name }
+pub fn FileStatPtr.Mode(s: FileStatPtr) -> u32 needs { rt.Go } { s.get().mode }
+pub fn FileStatPtr.Size(s: FileStatPtr) -> i64 needs { rt.Go } { s.get().size }
+pub fn FileStatPtr.ModTime(s: FileStatPtr) -> rt.clock.Stamp needs { rt.Go } { s.get().changed }
+
+/// The runtime's answer: mode, size, seconds, nanoseconds, device, inode, and for Windows a tag and a kind.
+priv fn stat_buffer() -> rt.Ptr<[i64; 8]> needs { rt.Go } { rt.Ptr.at<[i64; 8]>(rt.typed(64, "00000000"), [0i64; 8]) }
+
+priv fn new_info(path: rt.Str, out: rt.Ptr<[i64; 8]>) -> FileStatPtr needs { rt.Go } {
+    let raw = out.get()
+    let mode = if rt.paths.host().windows { windows_mode(raw[0].to_u32(), raw[6].to_u32(), raw[7]) } else { unix_mode(raw[0].to_u32()) }
+    let info = FileStat { name: rt.paths.host().base(path), path, size: raw[1], changed: rt.clock.unix(raw[2], raw[3]), device: raw[4], inode: raw[5], mode }
+    FileStatPtr { h: rt.new_typed(info, "110000000") }
 }
 
 /// The information as a directory entry stores it.
-pub fn FileStatPtr.as_info(s: hostio.FileStatPtr) -> rt.Iface { rt.Iface { t: typeid.T_os_fileStatPtr, d: s.h.to_u64() } }
-pub fn FileStatPtr.of_info(info: rt.Iface) -> hostio.FileStatPtr needs { rt.Go } { hostio.FileStatPtr { h: gen.expect(info, typeid.T_os_fileStatPtr).d.to_u32() } }
+pub fn FileStatPtr.as_info(s: FileStatPtr) -> rt.Iface { rt.Iface { t: typeid.T_os_fileStatPtr, d: s.h.to_u64() } }
+pub fn FileStatPtr.of_info(info: rt.Iface) -> FileStatPtr needs { rt.Go } { FileStatPtr { h: gen.expect(info, typeid.T_os_fileStatPtr).d.to_u32() } }
 
-@overflow(wrap)
-pub fn sameFile(a: hostio.FileStatPtr, b: hostio.FileStatPtr) -> bool needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    return a.identify() && b.identify() && a.dev() == b.dev() && a.inode() == b.inode()
+pub fn Stat(name: rt.Str) -> (FileStatPtr, rt.Iface) needs { rt.Go } { stat("stat", name, true) }
+
+/// Doesn't follow a link, except on Windows with a separator at the end.
+pub fn Lstat(name: rt.Str) -> (FileStatPtr, rt.Iface) needs { rt.Go } {
+    let style = rt.paths.host()
+    stat("lstat", name, style.windows && name.len() > 0 && style.is_separator(name.at(name.len() - 1)))
 }
 
-// identify asks for the numbers of the file, which Windows does not say without opening it.
-@overflow(wrap)
-pub fn FileStatPtr.identify(s: hostio.FileStatPtr) -> bool needs { rt.Go } {
+priv fn stat(operation: str, name: rt.Str, follow: bool) -> (FileStatPtr, rt.Iface) needs { rt.Go } {
     rt.gc_enter()
     defer { rt.gc_leave() }
-    if (!rt.paths.host().windows) || s.inode() != 0 {
-        return true
+    let out = stat_buffer()
+    let result = rt.native.file_stat(name, follow, out)
+    if result < 0 {
+        // Windows names the call that failed.
+        let call = if !rt.paths.host().windows { operation }
+            else if name.len() == 0 { if follow { "Stat" } else { "Lstat" } }
+            else if out.get()[7] == 1 { "CreateFile" } else { "GetFileAttributesEx" }
+        return (FileStatPtr {}, path_error(call, name, result))
     }
-    let fd = rt.native.file_open(s.path(), hostio.O_RDONLY, 0)
-    if fd < 0 {
-        return false
-    }
-    let out = rt.Ptr.at<[i64; 8]>(rt.typed(64, "00000000"), [0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64])
-    let e = rt.native.fd_stat(fd, out)
+    (new_info(name, out), rt.Iface {})
+}
+
+/// Whether both are the same file. Not if there is no information for one of them.
+pub fn SameFile(a: FileStatPtr, b: FileStatPtr) -> bool needs { rt.Go } {
+    if a.h == 0 || b.h == 0 { return false }
+    let (device, inode, known) = a.identity()
+    let (other_device, other_inode, other_known) = b.identity()
+    known && other_known && device == other_device && inode == other_inode
+}
+
+priv fn FileStatPtr.identity(s: FileStatPtr) -> (i64, i64, bool) needs { rt.Go } {
+    let info = s.get()
+    if !rt.paths.host().windows || info.inode != 0 { return (info.device, info.inode, true) }
+    let fd = rt.native.file_open(info.path, 0, 0)
+    if fd < 0 { return (0, 0, false) }
+    let out = stat_buffer()
+    let result = rt.native.fd_stat(fd, out)
     let _ = rt.native.file_close(fd)
-    let t1_ = out.get()[4]
-    let t2_ = out.get()[5]
-    s.set_dev(t1_)
-    s.set_inode(t2_)
-    return e >= 0
+    (out.get()[4], out.get()[5], result >= 0)
 }
 
-@overflow(wrap)
-pub fn stat(op: rt.Str, name: rt.Str, follow: bool) -> (hostio.FileStatPtr, rt.Iface) needs { rt.Go } {
+priv fn unix_mode(raw: u32) -> u32 {
+    let mode = raw & 511
+    // S_ISUID, S_ISGID and S_ISVTX
+    if raw & 2048 != 0 { mode |= 0x0080_0000 }
+    if raw & 1024 != 0 { mode |= 0x0040_0000 }
+    if raw & 512 != 0 { mode |= 0x0010_0000 }
+    mode | match raw >> 12 & 15 {
+        1 => PIPE
+        2 => TERMINAL
+        4 => DIRECTORY
+        6 => DEVICE
+        10 => LINK
+        12 => SOCKET
+        _ => 0u32
+    }
+}
+
+/// `tag` says what a file with the attribute "reparse point" stands for.
+priv fn windows_mode(attributes: u32, tag: u32, kind: i64) -> u32 {
+    let mode = if attributes & 1 != 0 { 292u32 } else { 438u32 }
+    let stands_in = attributes & 1024 != 0
+    if !stands_in || tag & 0x2000_0000 == 0 {
+        if attributes & 16 != 0 { mode |= DIRECTORY | 73 }
+        if kind == 3 { mode |= PIPE }
+        if kind == 2 { mode |= TERMINAL }
+    }
+    if !stands_in { return mode }
+    mode | match tag {
+        0xA000_000C => LINK
+        0x8000_0023 => SOCKET
+        // A file that shares its content with others is a normal file. Else for example a junction
+        0x8000_0013 => 0u32
+        _ => OTHER
+    }
+}
+
+/// An entry of a directory.
+@repr(transparent)
+@derive(Copy, Eq)
+pub struct DirectoryEntryPtr { h: u32 = 0 }
+
+@repr(C)
+@derive(Copy)
+priv struct DirectoryEntry { name: rt.Str, path: rt.Str, info: FileStatPtr, _pad: u32 = 0, kind: u32, _end: u32 = 0 }
+
+priv fn DirectoryEntryPtr.get(d: DirectoryEntryPtr) -> DirectoryEntry needs { rt.Go } { (rt.Ptr<DirectoryEntry> { h: d.h }).get() }
+pub fn DirectoryEntryPtr.IsDir(d: DirectoryEntryPtr) -> bool needs { rt.Go } { filetree.directory(d.Type()) }
+pub fn DirectoryEntryPtr.Name(d: DirectoryEntryPtr) -> rt.Str needs { rt.Go } { d.get().name }
+pub fn DirectoryEntryPtr.Type(d: DirectoryEntryPtr) -> u32 needs { rt.Go } { d.get().kind }
+pub fn DirectoryEntryPtr.String(d: DirectoryEntryPtr) -> rt.Str needs { rt.Go } { filetree.format_entry(d.entry()) }
+pub fn DirectoryEntryPtr.Info(d: DirectoryEntryPtr) -> (FileStatPtr, rt.Iface) needs { rt.Go } {
+    let entry = d.get()
+    if entry.info.h == 0 { Lstat(entry.path) } else { (entry.info, rt.Iface {}) }
+}
+priv fn DirectoryEntryPtr.entry(d: DirectoryEntryPtr) -> rt.Iface { rt.Iface { t: typeid.T_os_dirEntryPtr, d: d.h.to_u64() } }
+
+/// The names in a directory, sorted.
+pub fn names(path: rt.Str) -> (rt.Slice<rt.Str>, rt.Iface) needs { rt.Go } {
+    let (list, _, err) = list(path)
+    list.sort_strings()
+    (list, err)
+}
+
+priv fn list(path: rt.Str) -> (rt.Slice<rt.Str>, rt.Slice<u64>, rt.Iface) needs { rt.Go } {
+    let kinds = rt.Ptr.new<rt.Slice<u64>>(rt.Slice<u64> {})
+    let result = rt.Ptr.new<i64>(0)
+    let found = rt.native.file_list(path, kinds, result)
+    if result.get() < 0 { return (rt.Slice<rt.Str> {}, rt.Slice<u64> {}, path_error("open", path, result.get())) }
+    (found, kinds.get(), rt.Iface {})
+}
+
+/// The entries of a directory, sorted by name. With an error about one of them, those before it.
+pub fn ReadDir(path: rt.Str) -> (rt.Slice<rt.Iface>, rt.Iface) needs { rt.Go } {
     rt.gc_enter()
     defer { rt.gc_leave() }
-    let op = op
-    let out = rt.Ptr.at<[i64; 8]>(rt.typed(64, "00000000"), [0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64])
-    let e = rt.native.file_stat(name, follow, out)
-    if e < 0 {
-        if rt.paths.host().windows {
-            if rt.Str.eq(name, rt.Str { v: 0 }) {
-                op = if follow { rt.text("Stat") } else { rt.text("Lstat") }
-            } else if out.get()[7] == 1 {
-                op = rt.text("CreateFile")
-            } else {
-                op = rt.text("GetFileAttributesEx")
-            }
+    let entries = rt.Slice.make<rt.Iface>(0, 0)
+    let (found, kinds, err) = list(path)
+    let windows = rt.paths.host().windows
+    for i in 0i64..found.len() {
+        let raw = kinds.at(i)
+        let file = joinPath(path, found.at(i))
+        let info = FileStatPtr {}
+        let mode = if windows { windows_mode(raw.to_u32(), (raw >> 32).to_u32(), 0) } else { unix_mode(raw.to_u32() << 12) }
+        if raw == 0 && !windows {
+            // Not every file system tells the kind.
+            let (known, problem) = Lstat(file)
+            if IsNotExist(problem) { continue }
+            if !problem.is_nil() { err = problem; break }
+            info = known
+            mode = known.Mode()
         }
-        return (hostio.FileStatPtr {}, hostio.pathError(op, name, e))
+        let entry = DirectoryEntry { name: found.at(i), path: file, info, kind: filetree.kind(mode) }
+        entries = entries.push((DirectoryEntryPtr { h: rt.new_typed(entry, "1110") }).entry())
     }
-    return (hostio.newStat(name, out), rt.Iface {})
-}
-
-@overflow(wrap)
-pub fn newStat(name: rt.Str, out: rt.Ptr<[i64; 8]>) -> hostio.FileStatPtr needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let t1_ = rt.paths.host().base(name)
-    let t2_ = rt.clock.unix(out.get()[2], out.get()[3])
-    let s = hostio.FileStatPtr.new_(hostio.FileStat { name: t1_, size: out.get()[1], modTime: t2_, dev: out.get()[4], inode: out.get()[5] })
-    if rt.paths.host().windows {
-        s.set_mode(hostio.windowsMode(out.get()[0].to_u32(), out.get()[6].to_u32(), out.get()[7]))
-        s.set_path(name)
-    } else {
-        s.set_mode(hostio.unixMode(out.get()[0].to_u32()))
-    }
-    return s
-}
-
-// windowsMode is Go's rule for the attributes, the tag of a reparse point (a link, or something else)
-// and the type of an open file: 2 is a console or another device, 3 a pipe.
-@overflow(wrap)
-pub fn windowsMode(attributes: u32, tag: u32, kind: i64) -> u32 needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let m: u32 = 0u32
-    // the tag says that it stands for another file
-    m = 438
-    if (attributes & 1) != 0 {
-        m = 292
-    }
-    if (attributes & 1024) == 0 || (tag & 536870912) == 0 {
-        if (attributes & 16) != 0 {
-            m |= 2147483721
-        }
-        match kind {
-            3 => {
-                m |= hostio.ModeNamedPipe
-            }
-            2 => {
-                m |= 69206016
-            }
-            _ => {}
-        }
-    }
-    if (attributes & 1024) != 0 {
-        match tag {
-            2684354572 => {
-                // a symbolic link
-                m |= hostio.ModeSymlink
-            }
-            2147483683 => {
-                m |= hostio.ModeSocket
-            }
-            2147483667 => {
-            }
-            _ => {
-                // a deduplicated file
-                // for example a junction
-                m |= hostio.ModeIrregular
-            }
-        }
-    }
-    return m
-}
-
-@overflow(wrap)
-pub fn unixMode(m: u32) -> u32 needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let mode = m & 511
-    match m & 61440 {
-        24576 => {
-            mode |= hostio.ModeDevice
-        }
-        8192 => {
-            mode |= 69206016
-        }
-        16384 => {
-            mode |= hostio.ModeDir
-        }
-        4096 => {
-            mode |= hostio.ModeNamedPipe
-        }
-        40960 => {
-            mode |= hostio.ModeSymlink
-        }
-        49152 => {
-            mode |= hostio.ModeSocket
-        }
-        _ => {}
-    }
-    if (m & 1024) != 0 {
-        mode |= hostio.ModeSetgid
-    }
-    if (m & 2048) != 0 {
-        mode |= hostio.ModeSetuid
-    }
-    if (m & 512) != 0 {
-        mode |= hostio.ModeSticky
-    }
-    return mode
-}
-
-@overflow(wrap)
-pub fn Lstat(name: rt.Str) -> (hostio.FileStatPtr, rt.Iface) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    return hostio.stat(rt.text("lstat"), name, rt.paths.host().windows && !rt.Str.eq(name, rt.Str { v: 0 }) && rt.paths.host().is_separator(name.at(name.len() - 1)))
-}
-
-@overflow(wrap)
-pub fn File.Stat(f: hostio.File) -> (hostio.FileStatPtr, rt.Iface) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let mark_ = rt.defer_mark()
-    if f.is_nil() {
-        let ret_: (hostio.FileStatPtr, rt.Iface) = (hostio.FileStatPtr {}, filetree.ErrInvalid.get())
-        rt.defer_end(mark_)
-        return ret_
-    }
-    let (fd, err) = f.begin()
-    if !err.is_nil() {
-        let ret_: (hostio.FileStatPtr, rt.Iface) = (hostio.FileStatPtr {}, f.wrapErr(rt.text("stat"), err))
-        rt.defer_end(mark_)
-        return ret_
-    }
-    rt.defer_call(rt.Func.of(374, f.h))
-    let out = rt.Ptr.at<[i64; 8]>(rt.typed(64, "00000000"), [0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64])
-    let e = rt.native.fd_stat(fd, out)
-    if e < 0 {
-        let ret_: (hostio.FileStatPtr, rt.Iface) = (hostio.FileStatPtr {}, hostio.pathError(rt.text("stat"), f.file().name(), e))
-        rt.defer_end(mark_)
-        return ret_
-    }
-    let ret_: (hostio.FileStatPtr, rt.Iface) = (hostio.newStat(f.file().name(), out), rt.Iface {})
-    rt.defer_end(mark_)
-    return ret_
-}
-
-@overflow(wrap)
-pub fn File.readdir(f: hostio.File, n: i64, mode: i64) -> (rt.Slice<rt.Str>, rt.Slice<rt.Iface>, rt.Slice<rt.Iface>, rt.Iface) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let mark_ = rt.defer_mark()
-    let names: rt.Slice<rt.Str> = rt.Slice<rt.Str> {}
-    let dirents: rt.Slice<rt.Iface> = rt.Slice<rt.Iface> {}
-    let infos: rt.Slice<rt.Iface> = rt.Slice<rt.Iface> {}
-    let err: rt.Iface = rt.Iface {}
-    f.listing().lock()
-    rt.defer_call(rt.Func.of(375, f.listing().h))
-    let d = DirInfoPtr { h: f.directory().read().h }
-    if f.fd_slot().read() == (-1) {
-        d = hostio.DirInfoPtr {}
-    }
-    if d.is_nil() {
-        let (fd, err) = f.begin()
-        if !err.is_nil() {
-            let ret_: (rt.Slice<rt.Str>, rt.Slice<rt.Iface>, rt.Slice<rt.Iface>, rt.Iface) = (rt.Slice<rt.Str> {}, rt.Slice<rt.Iface> {}, rt.Slice<rt.Iface> {}, filetree.path_error(rt.text("readdirent"), f.file().name(), err))
-            rt.defer_end(mark_)
-            return ret_
-            // not wrapped, as in Go
-        }
-        rt.defer_call(rt.Func.of(374, f.h))
-        let e = f.list(fd)
-        if e < 0 {
-            let ret_: (rt.Slice<rt.Str>, rt.Slice<rt.Iface>, rt.Slice<rt.Iface>, rt.Iface) = (rt.Slice<rt.Str> {}, rt.Slice<rt.Iface> {}, rt.Slice<rt.Iface> {}, hostio.pathError(rt.text("readdirent"), f.file().name(), e))
-            rt.defer_end(mark_)
-            return ret_
-        }
-        d = DirInfoPtr { h: f.directory().read().h }
-    }
-    let t3_ = d.names()
-    let i: i64 = 0
-    while i < t3_.len() {
-        let name = t3_.at(i)
-        if n > 0 && ((names.len() + dirents.len()) + infos.len()) == n {
-            let t4_ = d.names().from(i)
-            let t5_ = d.kinds().from(i)
-            d.set_names(t4_)
-            d.set_kinds(t5_)
-            let ret_: (rt.Slice<rt.Str>, rt.Slice<rt.Iface>, rt.Slice<rt.Iface>, rt.Iface) = (names, dirents, infos, err)
-            rt.defer_end(mark_)
-            return ret_
-        }
-        if mode == hostio.readdirName {
-            names = names.push(name)
-            i += 1
-            continue
-        }
-        let entry = hostio.DirectoryEntryPtr.new_(hostio.DirectoryEntry { parent: f.file().name(), name: name })
-        if rt.paths.host().windows {
-            entry.set_typ(filetree.kind(hostio.windowsMode(d.kinds().at(i).to_u32(), (d.kinds().at(i) >> 32).to_u32(), 0)))
-        } else {
-            entry.set_typ(filetree.kind(hostio.unixMode(d.kinds().at(i).to_u32() << 12)))
-        }
-        if mode == hostio.readdirFileInfo || (d.kinds().at(i) == 0 && (!rt.paths.host().windows)) {
-            let (info, err) = hostio.Lstat(entry.path())
-            if hostio.IsNotExist(err) {
-                i += 1
-                continue
-                // deleted since then
-            }
-            if !err.is_nil() {
-                let t6_ = d.names().from(i + 1)
-                let t7_ = d.kinds().from(i + 1)
-                d.set_names(t6_)
-                d.set_kinds(t7_)
-                let ret_: (rt.Slice<rt.Str>, rt.Slice<rt.Iface>, rt.Slice<rt.Iface>, rt.Iface) = (names, dirents, infos, err)
-                rt.defer_end(mark_)
-                return ret_
-            }
-            let t8_ = filetree.kind(info.Mode())
-            entry.set_typ(t8_)
-            entry.set_info(info.as_info())
-            if mode == hostio.readdirFileInfo {
-                infos = infos.push(info.as_info())
-                i += 1
-                continue
-            }
-        }
-        dirents = dirents.push(rt.Iface { t: typeid.T_os_dirEntryPtr, d: entry.h.to_u64() })
-        i += 1
-    }
-    let t10_ = rt.Slice<rt.Str> {}
-    let t11_ = rt.Slice<u64> {}
-    d.set_names(t10_)
-    d.set_kinds(t11_)
-    if n > 0 && ((names.len() + dirents.len()) + infos.len()) == 0 {
-        err = streams.EOF.get()
-    }
-    let ret_: (rt.Slice<rt.Str>, rt.Slice<rt.Iface>, rt.Slice<rt.Iface>, rt.Iface) = (names, dirents, infos, err)
-    rt.defer_end(mark_)
-    return ret_
-}
-
-// list reads the names of the directory fd, or of the one with this name if fd is negative.
-@overflow(wrap)
-pub fn File.list(f: hostio.File, fd: i64) -> i64 needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let e = rt.Ptr.new<i64>(0i64)
-    let d = hostio.DirInfoPtr.new_(hostio.DirInfo {})
-    if fd >= 0 {
-        d.set_names(rt.native.fd_list(fd, rt.Ptr<rt.Slice<u64>> { h: DirInfo_kinds.embedded(d.h) }, e))
-    } else {
-        d.set_names(rt.native.file_list(f.file().name(), rt.Ptr<rt.Slice<u64>> { h: DirInfo_kinds.embedded(d.h) }, e))
-    }
-    if e.get() >= 0 {
-        f.directory().set(rt.Ptr<DirInfo> { h: d.h })
-    }
-    return e.get()
-}
-
-@overflow(wrap)
-pub fn DirectoryEntryPtr.path(d: hostio.DirectoryEntryPtr) -> rt.Str needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    return hostio.joinPath(d.parent(), d.name())
-}
-
-// openDirNolog reads the directory at once.
-@overflow(wrap)
-pub fn open_directory(name: rt.Str) -> (hostio.File, rt.Iface) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let f = hostio.newFile(-2, name, false)
-    let e = f.list(-1)
-    if e < 0 {
-        return (hostio.File {}, hostio.pathError(rt.text("open"), name, e))
-    }
-    return (f, rt.Iface {})
-}
-
-@overflow(wrap)
-pub fn DirectoryEntryPtr.IsDir(d: hostio.DirectoryEntryPtr) -> bool needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    return filetree.directory(d.typ())
-}
-
-@overflow(wrap)
-pub fn DirectoryEntryPtr.String(d: hostio.DirectoryEntryPtr) -> rt.Str needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    return filetree.format_entry(rt.Iface { t: typeid.T_os_dirEntryPtr, d: d.h.to_u64() })
-}
-
-@overflow(wrap)
-pub fn FileStatPtr.Mode(fs: hostio.FileStatPtr) -> u32 needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    return fs.mode()
-}
-
-@overflow(wrap)
-pub fn FileStatPtr.Size(fs: hostio.FileStatPtr) -> i64 needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    return fs.size()
-}
-
-@overflow(wrap)
-pub fn FileStatPtr.ModTime(fs: hostio.FileStatPtr) -> rt.clock.Stamp needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    return fs.modTime()
-}
-
-@overflow(wrap)
-pub fn DirectoryEntryPtr.Name(d: hostio.DirectoryEntryPtr) -> rt.Str needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    return d.name()
-}
-
-@overflow(wrap)
-pub fn DirectoryEntryPtr.Type(d: hostio.DirectoryEntryPtr) -> u32 needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    return d.typ()
-}
-
-@overflow(wrap)
-pub fn DirectoryEntryPtr.Info(d: hostio.DirectoryEntryPtr) -> (hostio.FileStatPtr, rt.Iface) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    if !d.info().is_nil() {
-        return (hostio.FileStatPtr.of_info(d.info()), rt.Iface {})
-    }
-    return hostio.Lstat(d.path())
+    entries.sort_by({ a, b => rt.Str.cmp(gen.m_Name_2(a), gen.m_Name_2(b)) < 0 })
+    (entries, err)
 }

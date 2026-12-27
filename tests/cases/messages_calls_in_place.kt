@@ -15,6 +15,7 @@ fun missing(f: () -> Unit) { contract { callsInPlace(f, InvocationKind.EXACTLY_O
 fun loop(f: () -> Unit) { contract { callsInPlace(f, InvocationKind.AT_MOST_ONCE) }; for (i in 1..2) { f() } }
 fun atLeast(f: () -> Unit) { contract { callsInPlace(f, InvocationKind.AT_LEAST_ONCE) }; do { f() } while (flag()) }
 fun caught(f: () -> Unit) { contract { callsInPlace(f, InvocationKind.AT_MOST_ONCE) }; try { f() } catch (e: Exception) { f() } }
+fun forever(f: () -> Unit) { contract { callsInPlace(f, InvocationKind.AT_LEAST_ONCE) }; do { f() } while (true) }
 fun early(f: () -> Unit) { contract { callsInPlace(f, InvocationKind.EXACTLY_ONCE) }; if (flag()) return; f() }
 fun leaks(g: () -> Unit) { contract { callsInPlace(g) }; later(g); later { g() } }
 fun inlined(f: () -> Unit, g: () -> Unit) { contract { callsInPlace(f, InvocationKind.UNKNOWN); callsInPlace(g) }; now(f); now { f() }; kept(g); kept { g() } }

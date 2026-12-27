@@ -1,0 +1,355 @@
+/// Where the values of lambda parameters go on all paths through a body.
+namespace inline
+
+/// What a body does with a parameter that has a function type, by instruction.
+struct Uses {
+    /// The instructions that put it on the stack or move it to another local.
+    loads: Vec<u64> = []
+    calls: Vec<u64> = []
+    swaps: Vec<u64> = []
+    captures: Vec<Capture> = []
+}
+
+/// The constructor of a lambda or object that gets the parameter.
+@derive(Copy)
+struct Capture {
+    call: u64
+    /// Which argument it is.
+    argument: u64
+    /// The instruction that created the object, if that's known.
+    created: Option<u64>
+}
+
+/// Why a lambda can't be put where a parameter is called.
+@derive(Copy, Eq)
+enum Escape { Assigned, Used, Passed, PathsMeet }
+
+/// What is wrong with code whose stack doesn't fit. The numbers are offsets.
+@derive(Copy)
+enum Fault {
+    Underflow(u64)
+    Sizes(u64)
+    Depths(u64)
+    NoInstruction(i64)
+    NoEnd
+    Frame { at: u64, frame: u64, code: u64 }
+}
+
+/// A value on the stack.
+@derive(Copy)
+struct Value {
+    wide: bool = false
+    /// The parameter that it comes from.
+    parameter: Option<u64> = .None
+    /// The instruction that created it, if its constructor wasn't called yet.
+    created: Option<u64> = .None
+}
+
+/// The values on the stack. Stacks share what they have in common.
+@derive(Copy, Eq)
+struct Stack { top: Option<arena.Id<Entry>> = .None }
+
+@derive(Copy)
+struct Entry { value: Value, below: Stack, depth: u64 }
+
+/// A local that always has the same parameter.
+@derive(Copy, Eq)
+struct LocalCopy { local: u64, parameter: u64 }
+
+/// What `Code.paths` finds.
+struct Paths {
+    /// By parameter.
+    uses: Vec<Uses>
+    escapes: Vec<Option<Escape>>
+    /// For each frame, the parameters that the values on the stack come from.
+    frames: Vec<Vec<Option<u64>>>
+}
+
+/// Follows the parameters with function types. Each one that gets out is found by going through
+/// the code again without it, until no more do.
+fn Code.paths(c: Code, marks: Marks, copies: [LocalCopy]) -> Paths fails { Fault } {
+    let escapes = [if p.arity is .Some(_) && p.local is .Some(local) && c.changes(local) { Option<Escape>.Some(.Assigned) } else { Option<Escape>.None } for p in c.parameters]
+    loop {
+        let known = count_known(escapes)
+        let w = Walk { escapes: escapes.clone(), uses: [Uses {} for _ in c.parameters], reached: Vec.filled(c.len(), .None) }
+        w.follow(c, marks, copies)?
+        if count_known(w.escapes) == known {
+            let frames = w.frames(c)?
+            return Paths { uses: w.uses, escapes: w.escapes, frames: frames }
+        }
+        escapes = w.escapes
+    }
+}
+
+priv fn count_known(escapes: [Option<Escape>]) -> u64 {
+    let n = 0u64
+    for e in escapes { if e is .Some(_) { n += 1 } }
+    n
+}
+
+priv struct Walk {
+    escapes: Vec<Option<Escape>>
+    uses: Vec<Uses>
+    /// The stack in front of each instruction, once a path gets there.
+    reached: Vec<Option<Stack>>
+    /// The instructions to go on with.
+    waiting: Vec<u64> = []
+    entries: Vec<Entry> = []
+}
+
+priv fn Walk.follow(mut w: Walk, c: Code, marks: Marks, copies: [LocalCopy]) fails { Fault } {
+    w.reach(c, 0, Stack {})?
+    let thrown = w.push(Stack {}, Value {})
+    while (try w.waiting.pop()).ok() is .Some(i) {
+        let at = c.offset(i)
+        for h in c.handlers { if h.covers(at) { w.reach(c, h.target.to_i64(), thrown)? } }
+        let stack = w.behind(c, marks, copies, i, w.reached[i] ?? Stack {})?
+        for n in 0..c.jumps(i) { w.reach(c, c.jump(i, n), stack)? }
+        if !c.goes_on(i) { continue }
+        if i + 1 >= c.len() { fail .NoEnd }
+        w.reach(c, c.offset(i + 1).to_i64(), stack)?
+    }
+}
+
+/// Notes that a path gets to an offset with this stack.
+priv fn Walk.reach(mut w: Walk, c: Code, offset: i64, stack: Stack) fails { Fault } {
+    let i = c.at(offset) ?? { fail .NoInstruction(offset) }
+    let known = w.reached[i] ?? {
+        w.reached[i] = .Some(stack)
+        w.waiting.push(i)
+        return
+    }
+    let at = c.offset(i)
+    if w.depth(known) != w.depth(stack) { fail .Depths(at) }
+    let (one, other) = (known, stack)
+    while one != other && w.top(one) is .Some(a) && w.top(other) is .Some(b) {
+        if a.value.wide != b.value.wide { fail .Sizes(at) }
+        if a.value.parameter != b.value.parameter {
+            w.let_out(a.value, .PathsMeet)
+            w.let_out(b.value, .PathsMeet)
+        }
+        one = a.below
+        other = b.below
+    }
+}
+
+priv fn Walk.top(w: Walk, s: Stack) -> Option<Entry> {
+    let id = s.top ?? { return .None }
+    .Some(id.of(w.entries))
+}
+
+priv fn Walk.depth(w: Walk, s: Stack) -> u64 { if w.top(s) is .Some(e) { e.depth } else { 0 } }
+
+priv fn Walk.push(mut w: Walk, below: Stack, value: Value) -> Stack {
+    let depth = w.depth(below) + 1
+    Stack { top: .Some(arena.add(mut w.entries, Entry { value: value, below: below, depth: depth })) }
+}
+
+/// Notes the first reason why a parameter gets out.
+priv fn Walk.let_out(mut w: Walk, value: Value, why: Escape) {
+    if value.parameter is .Some(p) && w.escapes[p] is .None { w.escapes[p] = .Some(why) }
+}
+
+/// Takes values with so many slots from the stack, for another use than a call.
+priv fn Walk.drop(mut w: Walk, stack: Stack, slots: u64, at: u64) -> Stack fails { Fault } {
+    let (left, rest) = (slots, stack)
+    while left > 0 {
+        let e = w.top(rest) ?? { fail .Underflow(at) }
+        w.let_out(e.value, .Used)
+        let size = if e.value.wide { 2u64 } else { 1 }
+        if size > left { fail .Sizes(at) }
+        left -= size
+        rest = e.below
+    }
+    rest
+}
+
+/// The stack behind an instruction.
+priv fn Walk.behind(mut w: Walk, c: Code, marks: Marks, copies: [LocalCopy], i: u64, stack: Stack) -> Stack fails { Fault } {
+    let (op, at) = (c.opcode(i), c.offset(i))
+    if !marks.dropped[i] {
+        if op == LOAD_REFERENCE {
+            let parameter = w.parameter_in(c, copies, c.local(i) ?? 0)
+            if parameter is .Some(p) { w.uses[p].loads.push(i) }
+            return w.push(stack, Value { parameter: parameter })
+        }
+        if op == STORE_REFERENCE && copied_to(copies, c.local(i) ?? 0) is .Some(p) && w.top(stack) is .Some(e) && e.value.parameter == .Some(p) {
+            w.uses[p].loads.push(i)
+            return e.below
+        }
+        if c.loaded_field(i) is .Some(p) {
+            let this = w.top(stack) ?? { fail .Underflow(at) }
+            if w.escapes[p] is .Some(_) { return w.push(this.below, Value {}) }
+            w.uses[p].loads.push(i - 1)
+            w.uses[p].loads.push(i)
+            return w.push(this.below, Value { parameter: .Some(p) })
+        }
+        if op == INVOKE_SPECIAL && c.constructed(marks, i) is .Some(descriptor) { return w.construct(c, i, descriptor, stack)? }
+        if c.invoked_arity(i) is .Some(n) {
+            if w.call(c, i, n, stack)? is .Some(behind) { return behind }
+        }
+        if op >= 89 && op <= 95 { return w.shuffle(i, op, at, stack)? }
+    }
+    let (pops, pushes) = c.pool.slots(c.instructions.list[i])
+    let below = w.drop(stack, pops, at)?
+    if pushes == 0 { below } else { w.push(below, Value { wide: pushes == 2, created: if op == NEW { .Some(i) } else { .None } }) }
+}
+
+/// The parameter with a function type that a local has, unless it gets out.
+priv fn Walk.parameter_in(w: Walk, c: Code, copies: [LocalCopy], local: u64) -> Option<u64> {
+    let own = std.slice.find_index(c.parameters, { p => p.arity is .Some(_) && p.local == .Some(local) })
+    let p = own ?? copied_to(copies, local) ?? { return .None }
+    if w.escapes[p] is .None { .Some(p) } else { .None }
+}
+
+/// The descriptor of the constructor that an instruction calls, if it's one of a lambda or object
+/// that the body creates.
+priv fn Code.constructed(c: Code, marks: Marks, i: u64) -> Option<[u8]> from { c } {
+    let m = c.member(i) ?? { return .None }
+    if !c.pool.is(m.name, b"<init>") { return .None }
+    let owner = c.pool.raw(m.owner)
+    if std.slice.any(marks.created, { x => x.1.why != .Reified && c.pool.raw(x.1.class) == owner }) { .Some(c.pool.raw(m.descriptor)) } else { .None }
+}
+
+/// Notes the arguments of such a constructor.
+priv fn Walk.construct(mut w: Walk, c: Code, i: u64, descriptor: [u8], stack: Stack) -> Stack fails { Fault } {
+    let at = c.offset(i)
+    let starts: Vec<u64> = []
+    let next = 1u64
+    while jvm.parameter_end(descriptor, next) is .Some(end) {
+        starts.push(next)
+        next = end
+    }
+    let captured: Vec<(u64, u64)> = []
+    let rest = stack
+    for back in 1..starts.len() + 1 {
+        let argument = starts.len() - back
+        let e = w.top(rest) ?? { fail .Underflow(at) }
+        if e.value.wide != (jvm.slots_for(descriptor[starts[argument]..]) == 2) { fail .Sizes(at) }
+        rest = e.below
+        let p = e.value.parameter ?? { continue }
+        if c.parameters[p].local is .None { w.let_out(e.value, .Used) } else { captured.push((p, argument)) }
+    }
+    let object = w.top(rest) ?? { fail .Underflow(at) }
+    for (p, argument) in captured { w.uses[p].captures.push(Capture { call: i, argument: argument, created: object.value.created }) }
+    object.below
+}
+
+/// Notes the call of a lambda with so many arguments. None if it isn't a parameter's.
+priv fn Walk.call(mut w: Walk, c: Code, i: u64, arguments: u64, stack: Stack) -> Option<Stack> fails { Fault } {
+    let passed: Vec<Value> = []
+    let rest = stack
+    for _ in 0..arguments {
+        let e = w.top(rest) ?? { fail .Underflow(c.offset(i)) }
+        passed.push(e.value)
+        rest = e.below
+    }
+    let lambda = w.top(rest) ?? { fail .Underflow(c.offset(i)) }
+    let p = lambda.value.parameter ?? { return .None }
+    if c.parameters[p].arity != .Some(arguments) { return .None }
+    w.uses[p].calls.push(i)
+    for v in passed { w.let_out(v, .Passed) }
+    .Some(w.push(lambda.below, Value {}))
+}
+
+/// Applies dup, one of its other forms or swap.
+priv fn Walk.shuffle(mut w: Walk, i: u64, op: u8, at: u64, stack: Stack) -> Stack fails { Fault } {
+    let values: Vec<Value> = []
+    let below: Vec<Stack> = [stack]
+    while values.len() < 4 && w.top(below[values.len()]) is .Some(e) {
+        values.push(e.value)
+        below.push(e.below)
+    }
+    // swap
+    if op == 95 && values.len() >= 2 {
+        for v in [values[1], values[0]] { if v.parameter is .Some(p) { w.uses[p].swaps.push(i) } }
+    }
+    let wide = [n < values.len() && values[n].wide for n in 0u64..3]
+    let (taken, depths) = jvm.shuffle(op, [wide[0], wide[1], wide[2]])
+    if taken > values.len() { fail .Underflow(at) }
+    let changed = below[taken]
+    for depth in depths { changed = w.push(changed, values[(depth - '0').to_u64()]) }
+    changed
+}
+
+/// The parameters on the stack at each frame.
+priv fn Walk.frames(w: Walk, c: Code) -> Vec<Vec<Option<u64>>> fails { Fault } {
+    let all: Vec<Vec<Option<u64>>> = []
+    for f in c.frames {
+        let parameters: Vec<Option<u64>> = Vec.filled(f.stack, .None)
+        if c.at(f.at.to_i64()) is .Some(i) && w.reached[i] is .Some(stack) {
+            if w.depth(stack) != f.stack { fail .Frame { at: f.at, frame: f.stack, code: w.depth(stack) } }
+            let rest = stack
+            while w.top(rest) is .Some(e) {
+                parameters[e.depth - 1] = e.value.parameter
+                rest = e.below
+            }
+        }
+        all.push(parameters)
+    }
+    all
+}
+
+priv fn copied_to(copies: [LocalCopy], local: u64) -> Option<u64> {
+    for l in copies { if l.local == local { return .Some(l.parameter) } }
+    .None
+}
+
+/// Finds the locals that only ever get one parameter or field with a function type: each store
+/// is right behind the load, and nothing jumps between them.
+fn Code.local_copies(c: Code) -> Vec<LocalCopy> {
+    let copies: Vec<LocalCopy> = []
+    if !std.slice.any(c.parameters, { p => p.arity is .Some(_) }) { return copies }
+    let first = 0u64
+    for p in c.parameters { if p.local is .Some(local) { first = std.num.max(first, local + jvm.slots_for(p.descriptor)) } }
+    let others: Vec<u64> = []
+    for i in 0..c.len() {
+        let local = c.changed_local(i) ?? { continue }
+        // A long or double also takes the next local.
+        if c.opcode(i) is 55 | 57 { others.push(local + 1) }
+        let p = c.stored_parameter(i) ?? {
+            others.push(local)
+            continue
+        }
+        let known = copied_to(copies, local)
+        if local < first || (known is .Some(_) && known != .Some(p)) {
+            others.push(local)
+        } else if known is .None { copies.push(LocalCopy { local: local, parameter: p }) }
+    }
+    [l for l in copies if !others.contains(l.local)]
+}
+
+/// The parameter that a store gets from the instruction in front of it.
+priv fn Code.stored_parameter(c: Code, i: u64) -> Option<u64> {
+    if c.opcode(i) != STORE_REFERENCE || i == 0 || c.is_meeting(i) { return .None }
+    if c.opcode(i - 1) != LOAD_REFERENCE { return c.loaded_field(i - 1) }
+    std.slice.find_index(c.parameters, { p => p.arity is .Some(_) && p.local == c.local(i - 1) })
+}
+
+/// How many monitors the body holds in front of each instruction, the most of any path. Empty
+/// if it never enters one.
+fn Code.monitors(c: Code) -> Vec<u64> {
+    if !std.slice.any(c.instructions.list, { x => x.opcode == ENTER_MONITOR }) { return [] }
+    let held: Vec<Option<u64>> = Vec.filled(c.len(), .None)
+    let waiting: Vec<u64> = []
+    c.hold(0, 0, mut held, mut waiting)
+    while (try waiting.pop()).ok() is .Some(i) {
+        let n = held[i] ?? 0
+        for h in c.handlers { if h.covers(c.offset(i)) { c.hold(h.target.to_i64(), n, mut held, mut waiting) } }
+        // No more than 8, for a loop that enters one each time.
+        if c.opcode(i) == ENTER_MONITOR { n = std.num.min(n + 1, 8) }
+        if c.opcode(i) == EXIT_MONITOR && n > 0 { n -= 1 }
+        for k in 0..c.jumps(i) { c.hold(c.jump(i, k), n, mut held, mut waiting) }
+        if c.goes_on(i) && i + 1 < c.len() { c.hold(c.offset(i + 1).to_i64(), n, mut held, mut waiting) }
+    }
+    [n ?? 0 for n in held]
+}
+
+/// Notes that a path gets to an offset with so many monitors.
+priv fn Code.hold(c: Code, offset: i64, n: u64, mut held: Vec<Option<u64>>, mut waiting: Vec<u64>) {
+    let i = c.at(offset) ?? { return }
+    let more = if held[i] is .Some(known) { n > known } else { true }
+    if !more { return }
+    held[i] = .Some(n)
+    waiting.push(i)
+}

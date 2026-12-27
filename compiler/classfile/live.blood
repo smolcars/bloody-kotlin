@@ -1,264 +1,89 @@
+/// Which locals still matter at an offset of the code: suspend functions save only those.
+/// shortcut: the code's steps are in the shared heap, until codegen owns native code.
 namespace classfile
 
-// traceEnd records a return or a throw, which Op has emitted: at its
-// opcode, not after it, where a jump target may start.
-@overflow(wrap)
-pub fn CodePtr.traceEnd(c: classfile.CodePtr) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    if c.tracing() {
-        c.set_traces(c.traces().push(classfile.TraceEntry { pos: c.r#buf().len() - 1, kind: classfile.traceEnd, slot: -1 }))
+/// Makes the code record what LiveAt needs.
+pub fn CodePtr.TraceLiveness(c: CodePtr) needs { rt.Go } { c.set_tracing(true) }
+
+/// Records an instruction that starts here.
+fn CodePtr.trace(c: CodePtr, kind: u8, slot: i64, labels: rt.Slice<LabelPtr>) needs { rt.Go } {
+    if c.tracing() { c.set_traces(c.traces().push(TraceEntry { pos: c.r#buf().len(), kind: kind, slot: slot, labels: labels })) }
+}
+
+/// Records a return or a throw, which has been written: at its opcode, as a jump can lead to
+/// the place behind it.
+fn CodePtr.traceEnd(c: CodePtr) needs { rt.Go } {
+    if c.tracing() { c.set_traces(c.traces().push(TraceEntry { pos: c.r#buf().len() - 1, kind: classfile.traceEnd, slot: -1 })) }
+}
+
+/// Whether the value that a local has at an offset can be read later. The code must be
+/// complete.
+pub fn CodePtr.LiveAt(c: CodePtr, pos: i64, slot: i64) -> bool needs { rt.Go } {
+    if c.live().is_nil() { c.find_live() }
+    let step = rt.seq.first_true(c.traces().len(), { i => c.traces().at(i).pos >= pos })
+    step < c.live().len() && bitset_has(c.live().at(step), slot)
+}
+
+/// Finds the locals that are live before each step.
+priv fn CodePtr.find_live(c: CodePtr) needs { rt.Go } {
+    let steps = [as_step(c.traces().at(i)) for i in 0..c.traces().len()]
+    let guards = [as_guard(c.handlers().at(i)) for i in 0..c.handlers().len()]
+    let found = jvm.live_locals(steps, guards)
+    let words = found.words.to_i64()
+    let all = rt.slice_of<u64>(found.sets)
+    c.set_live(rt.slice_of<rt.Slice<u64>>([all.sub(i * words, (i + 1) * words) for i in 0..steps.len().to_i64() + 1]))
+}
+
+priv fn as_step(t: TraceEntry) -> jvm.Step needs { rt.Go } {
+    let slot = t.slot.to_u64()
+    let action: jvm.Action = match t.kind {
+        k if k == traceUse => .Read(slot)
+        k if k == traceDef => .Write(slot)
+        k if k == traceUseDef => .Change(slot)
+        k if k == traceBranch => .Branch
+        k if k == traceGoto => .Goto
+        _ => .End
+    }
+    jvm.Step { at: t.pos.to_u64(), action: action, targets: [t.labels.at(i).pos().to_u64() for i in 0..t.labels.len()] }
+}
+
+priv fn as_guard(h: Handler_) -> jvm.Guard needs { rt.Go } { jvm.Guard { start: h.start.to_u64(), end: h.end.to_u64(), handler: h.handler.pos().to_u64() } }
+
+/// Says that the code doesn't read a temporary local again.
+pub fn CodePtr.Retire(c: CodePtr, slot: i64) needs { rt.Go } { if slot >= 0 { c.set_retired(with_bit(c.retired(), slot)) } }
+
+/// Takes that back: code that follows reads the local again.
+pub fn CodePtr.Unretire(c: CodePtr, slot: i64) needs { rt.Go } { if slot >= 0 { bitset_clear(c.retired(), slot) } }
+
+/// Whether Retire was called for a local.
+pub fn CodePtr.Retired(c: CodePtr, slot: i64) -> bool needs { rt.Go } { bitset_has(c.retired(), slot) }
+
+/// How many slots for locals the code has so far.
+pub fn CodePtr.MaxLocals(c: CodePtr) -> i64 needs { rt.Go } { c.maxLocals() }
+
+/// Retires the locals without a name from a slot on.
+pub fn CodePtr.RetireTemps(c: CodePtr, first: i64) needs { rt.Go } {
+    let named: Vec<bool> = Vec.filled(c.maxLocals().to_u64(), false)
+    for i in 0..c.vars().len() { named[c.vars().at(i).slot.to_u64()] = true }
+    for slot in first..c.maxLocals() {
+        if c.LocalDesc(slot).len() > 0 && !named[slot.to_u64()] { c.Retire(slot) }
     }
 }
 
-@overflow(wrap)
-pub fn CodePtr.trace(c: classfile.CodePtr, kind: u8, slot: i64, labels: rt.Slice<classfile.LabelPtr>) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    if c.tracing() {
-        c.set_traces(c.traces().push(classfile.TraceEntry { pos: c.r#buf().len(), kind: kind, slot: slot, labels: labels }))
-    }
+/// The name of a local, "" if it's a temporary one, and whether its scope is open here.
+pub fn CodePtr.Named(c: CodePtr, slot: i64) -> (rt.Str, bool) needs { rt.Go } {
+    let i = c.last_named(slot)
+    if i < 0 { return (rt.Str {}, false) }
+    let v = c.vars().at(i)
+    (v.name, v.start >= 0 && v.end < 0)
 }
 
-@overflow(wrap)
-pub fn Ptr_bitset_or(b: rt.Ptr<rt.Slice<u64>>, o: rt.Slice<u64>) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    while b.get().len() < o.len() {
-        b.set(b.get().push(0))
-    }
-    for i in 0i64..o.len() {
-        let w = o.at(i)
-        let t2_ = b.get()
-        t2_.set(i, t2_.at(i) | w)
-    }
-}
+/// Replaces an instruction that turned out not to be needed with nops.
+pub fn CodePtr.Patch(c: CodePtr, pos: i64, size: i64) needs { rt.Go } { for i in pos..pos + size { c.r#buf().set(i, 0) } }
 
-// Retire records that a temporary local is dead: the code doesn't read
-// it again.
-@overflow(wrap)
-pub fn CodePtr.Retire(c: classfile.CodePtr, slot: i64) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    if slot >= 0 {
-        classfile.Ptr_bitset_set(rt.Ptr<rt.Slice<u64>> { h: Code_retired.embedded(c.h) }, slot)
-    }
-}
-
-// MaxLocals returns the number of local slots allocated so far.
-@overflow(wrap)
-pub fn CodePtr.MaxLocals(c: classfile.CodePtr) -> i64 needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    return c.maxLocals()
-}
-
-// RetireTemps retires the temporaries allocated since MaxLocals returned
-// from: the locals without a name.
-@overflow(wrap)
-pub fn CodePtr.RetireTemps(c: classfile.CodePtr, r#from: i64) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let named = rt.Map.make<i64, bool>(0)
-    let items = c.vars()
-    for index in 0i64..items.len() {
-        let v = items.at(index)
-        named.set(v.slot, true)
-    }
-    let s = r#from
-    while s < c.maxLocals() {
-        if s < c.descs().len() && !rt.Str.eq(c.descs().at(s), rt.Str { v: 0 }) && (!named.get(s)) {
-            classfile.Ptr_bitset_set(rt.Ptr<rt.Slice<u64>> { h: Code_retired.embedded(c.h) }, s)
-        }
-        s += 1
-    }
-}
-
-// Unretire undoes Retire: code that follows reads the local again.
-@overflow(wrap)
-pub fn CodePtr.Unretire(c: classfile.CodePtr, slot: i64) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    if slot >= 0 {
-        classfile.bitset_clear(c.retired(), slot)
-    }
-}
-
-// Named returns the name of a local, "" if it is a temporary, and
-// whether its scope is open here.
-@overflow(wrap)
-pub fn CodePtr.Named(c: classfile.CodePtr, slot: i64) -> (rt.Str, bool) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let name: rt.Str = rt.Str {}
-    let inScope: bool = false
-    let i = c.vars().len() - 1
-    while i >= 0 {
-        let v = c.vars().at(i)
-        if v.slot == slot {
-            return (v.name, v.start >= 0 && v.end < 0)
-        }
-        i -= 1
-    }
-    return (rt.Str { v: 0 }, false)
-}
-
-// Retired reports whether Retire was called for a local.
-@overflow(wrap)
-pub fn CodePtr.Retired(c: classfile.CodePtr, slot: i64) -> bool needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    return classfile.bitset_has(c.retired(), slot)
-}
-
-// NextLine returns the line of the first entry of the line table after
-// code offset pos whose line isn't line, or -1.
-@overflow(wrap)
-pub fn CodePtr.NextLine(c: classfile.CodePtr, pos: i64, line: i64) -> i64 needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let items = c.lines()
-    for index in 0i64..items.len() {
-        let e = items.at(index)
-        if e.pc > pos && e.line != line {
-            return e.line
-        }
-    }
-    return -1i64
-}
-
-// LiveAt reports whether the value of local slot at code offset pos may
-// be read later: on some path from pos, a load of the local comes before
-// a store to it. Exceptions thrown in a handler's range go to the
-// handler. The code must be complete.
-@overflow(wrap)
-pub fn CodePtr.LiveAt(c: classfile.CodePtr, pos: i64, slot: i64) -> bool needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    if c.live().is_nil() {
-        c.liveness()
-    }
-    let i = rt.seq.first_true(c.traces().len(), { index => c.traces().at(index).pos >= pos })
-    return i < c.live().len() && classfile.bitset_has(c.live().at(i), slot)
-}
-
-// Patch replaces n bytes of code at offset pos with nops: an instruction
-// that turned out not to be needed.
-@overflow(wrap)
-pub fn CodePtr.Patch(c: classfile.CodePtr, pos: i64, n: i64) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let t1_ = n
-    let i: i64 = 0
-    while i < t1_ {
-        c.r#buf().set(pos + i, 0)
-        i += 1
-    }
-}
-
-// liveness computes the locals live before each traced instruction.
-@overflow(wrap)
-pub fn CodePtr.liveness(c: classfile.CodePtr) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let frame_ = rt.frame(3)
-    defer { rt.unframe(frame_) }
-    let tr = c.traces()
-    let n = tr.len()
-    // at returns the first traced instruction at or after offset pos.
-    let at = rt.Func.of(2, rt.Ptr.at<(i64, rt.Slice<classfile.TraceEntry>)>(frame_.at, (n, tr)).h)
-    // The successors of instruction i are succ[first[i]:first[i+1]], and
-    // words is the number of words a set of the traced locals takes.
-    let first = { let t1_ = n + 1; rt.Slice.make<i32>(t1_, t1_) }
-    let succ = rt.Slice.make<i32>(0, n + (n / 2))
-    let words = 1i64
-    for i in 0i64..tr.len() {
-        let e = tr.at(i)
-        first.set(i, succ.len().to_i32())
-        if e.kind != classfile.traceGoto && e.kind != classfile.traceEnd {
-            succ = succ.push((i + 1).to_i32())
-        }
-        let items = e.labels
-        for index in 0i64..items.len() {
-            let l = items.at(index)
-            succ = succ.push(gen.call_int__int(at, l.pos()).to_i32())
-        }
-        let items = c.handlers()
-        for index in 0i64..items.len() {
-            let h = items.at(index)
-            if h.start <= e.pos && e.pos < h.end {
-                succ = succ.push(gen.call_int__int(at, h.handler.pos()).to_i32())
-            }
-        }
-        words = rt.max_i64(words, (e.slot / 64) + 1)
-    }
-    first.set(n, succ.len().to_i32())
-    // The sets, and the one being computed, share one array.
-    let r#all = { let t7_ = (n + 2) * words; rt.Slice.make<u64>(t7_, t7_) }
-    let live = { let t8_ = n + 1; rt.Slice.make<rt.Slice<u64>>(t8_, t8_) }
-    let items = live
-    for i in 0i64..items.len() {
-        live.set(i, r#all.sub3(i * words, (i + 1) * words, (i + 1) * words))
-    }
-    let out = r#all.from((n + 1) * words)
-    let changed = true
-    while changed {
-        changed = false
-        let i = n - 1
-        while i >= 0 {
-            out.clear()
-            let items = succ.sub(first.at(i).to_i64(), first.at(i + 1).to_i64())
-            for index in 0i64..items.len() {
-                let s = items.at(index)
-                let items = live.at(s.to_i64())
-                for k in 0i64..items.len() {
-                    let w = items.at(k)
-                    out.set(k, out.at(k) | w)
-                }
-            }
-            let e = tr.at(i)
-            match e.kind {
-                classfile.traceDef => {
-                    classfile.bitset_clear(out, e.slot)
-                }
-                classfile.traceUse | classfile.traceUseDef => {
-                    let t13_ = e.slot / 64
-                    out.set(t13_, out.at(t13_) | rt.shl<u64>(1u64, rt.shift_count(e.slot % 64)))
-                }
-                _ => {}
-            }
-            if !rt.Slice.same_items(live.at(i), out, { a, b => a == b }) {
-                let _ = rt.Slice.copy_from<u64>(live.at(i), out)
-                changed = true
-            }
-            i -= 1
-        }
-    }
-    c.set_live(live)
-}
-
-@overflow(wrap)
-pub fn CodePtr_liveness_f1(env: u32, pos: i64) -> i64 needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let (n, tr) = (rt.Ptr<(i64, rt.Slice<classfile.TraceEntry>)> { h: env }).get()
-    return rt.seq.first_true(n, { index => tr.at(index).pos >= pos })
-}
-
-@overflow(wrap)
-pub fn bitset_clear(b: rt.Slice<u64>, i: i64) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    if (i / 64) < b.len() {
-        let t1_ = i / 64
-        b.set(t1_, b.at(t1_) & ~rt.shl<u64>(1u64, rt.shift_count(i % 64)))
-    }
-}
-
-// TraceLiveness makes the code record what LiveAt needs.
-@overflow(wrap)
-pub fn CodePtr.TraceLiveness(c: classfile.CodePtr) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    c.set_tracing(true)
+/// The first line behind an offset that isn't the given one, or -1.
+pub fn CodePtr.NextLine(c: CodePtr, pos: i64, line: i64) -> i64 needs { rt.Go } {
+    let lines = c.lines()
+    for i in 0..lines.len() { if lines.at(i).pc > pos && lines.at(i).line != line { return lines.at(i).line } }
+    -1
 }

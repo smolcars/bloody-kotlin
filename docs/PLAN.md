@@ -74,10 +74,10 @@ go-ahead first.
 
 | Where | What is left |
 | --- | --- |
-| `gen/data.blood`, `gen/text.blood` | 8,900 lines of startup data. About 440 package variables point into it by a fixed address. About 800 of its words, in 62 small gaps, belong to nothing any more. |
-| `gen/call.blood` | 12,000 lines that map numbers to functions: 1,500 callbacks in the compiler and 600 in tests |
-| `gen/method.blood` | 46 interface tables with 352 cases. 7 keep `javasrc` independent of the class path. `m_Type` and `m_Pos` have most of the calls. |
-| `typeid/ids.blood` | 313 type numbers, all in use |
+| `gen/data.blood`, `gen/text.blood` | 8,800 lines of startup data. About 370 package variables point into it by a fixed address. The type table still has a record for each of its 1,631 types, but only half of them have a use. |
+| `gen/call.blood` | 9,500 lines that map numbers to 1,700 functions, some of them in tests |
+| `gen/method.blood` | 41 interface tables with 220 cases. 7 keep `javasrc` independent of the class path. `m_Type` and `m_Pos` have most of the calls. |
+| `typeid/ids.blood` | 226 type numbers, all in use |
 
 1. [x] Name the `anon` structs after what they hold.
 2. [x] Call the function directly where an interface table has one case or one
@@ -98,7 +98,7 @@ go-ahead first.
 7. [ ] Deferred calls last, if at all. They also run when the runtime recovers
    from a panic, and a Blood `defer {}` doesn't.
 
-Steps 4 to 7 need a go-ahead first.
+Steps 4, 6 and 7 need a go-ahead first.
 
 **Phase 5 · Kotlin compatibility.** Compare language behavior, diagnostics
 and plugin support directly with JetBrains. Define new acceptance cases

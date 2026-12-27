@@ -44,12 +44,28 @@ this order:
    - [ ] Switch literals and branches over and delete their old code.
    - [ ] Solve calls in the core as well: generic calls, overloads, lambdas
      and functional interfaces are done; the compiler doesn't use them yet.
-3. [ ] **Mechanical cleanup.** Remove trace calls, string tables, numbered
+3. [ ] **One parser.** `psi` and `lower` replace the old parser in `syntax`,
+   which can't parse some valid code and accepts some invalid code. The switch
+   is approved if all of this is true:
+   - The valid code that only the new parser refuses compiles.
+   - No class file changes, exit codes change only for code that kotlinc
+     refuses, and every changed message agrees with kotlinc.
+   - Modules of 31, 301 and 1,000 files don't take longer or clearly more
+     memory.
+   - All nine apps build with the same results.
+   - Both reviewers approve it and all checks are green.
+
+   The steps:
+   - [x] The checker reads annotation arguments as expressions, not as tokens.
+   - [ ] Both parsers build those expressions directly, without the tokens.
+   - [ ] Switch, and delete the old parser, the fallback to the new one and
+     the `KC_FRONTEND` setting.
+4. [ ] **Mechanical cleanup.** Remove trace calls, string tables, numbered
    callbacks and generated accessors, one kind per commit. The class files
    stay the same byte for byte. [What is left](#mechanical-leftovers) has an
    order of its own.
-4. [ ] **Package-by-package rewrite**, from the leaves up.
-5. [ ] **The Go-style heap**, last.
+5. [ ] **Package-by-package rewrite**, from the leaves up.
+6. [ ] **The Go-style heap**, last.
 
 Fixes for plugins and apps are paused during the trial. Phase 6 needs a
 go-ahead first.

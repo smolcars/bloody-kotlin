@@ -4,6 +4,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import compare_outputs
 from compare_outputs import Compiler, compare, summary
@@ -50,8 +51,8 @@ class Outputs(unittest.TestCase):
         args = ["-d", str(out), str(source)]
         command = [sys.executable, compare_outputs.__file__, "--stand-in", self.compiler("old"), new, self.results]
         if serve:
-            return subprocess.run([*command, "-serve"], input=json.dumps(args) + "\n", capture_output=True, text=True)
-        return subprocess.run([*command, *args], capture_output=True, text=True)
+            return subprocess.run([*command, "-serve"], input=json.dumps(args) + "\n", capture_output=True, text=True, errors="replace")
+        return subprocess.run([*command, *args], capture_output=True, text=True, errors="replace")
 
     def rows(self):
         return [json.loads(line) for f in self.results.glob("*.jsonl") for line in f.read_text().splitlines()]
@@ -62,14 +63,14 @@ class Outputs(unittest.TestCase):
             self.assertEqual(done.returncode, 0, done.stderr)
             self.assertIn("warning: m", done.stdout if serve else done.stderr)
         self.assertEqual((self.root / "out/p/Main.class").read_text(), "a")
-        self.assertEqual([row["classes"] for row in self.rows()], [2, 2])
+        self.assertEqual([row["files"] for row in self.rows()], [1, 1])
         self.assertFalse(summary(self.results))
 
     def test_one_byte(self):
         for serve in (False, True):
             self.compile(self.compiler("new", byte="b"), "byte", serve)
         for row in self.rows():
-            self.assertEqual((row["files"], row["answers"]), (["p/Main.class"], False))
+            self.assertEqual((row["different"], row["answers"]), (["p/Main.class"], False))
             kept = self.results / row["kept"]
             self.assertEqual([(kept / side / "p/Main.class").read_text() for side in ("old", "new")], ["a", "b"])
         self.assertTrue(summary(self.results))
@@ -77,13 +78,65 @@ class Outputs(unittest.TestCase):
     def test_message(self):
         for serve in (False, True):
             self.compile(self.compiler("new", message="other"), "", serve)
-        self.assertEqual([(row["files"], row["answers"]) for row in self.rows()], [([], True)] * 2)
+        self.assertEqual([(row.get("different"), row["answers"]) for row in self.rows()], [([], True)] * 2)
 
     def test_crash(self):
         for serve in (False, True):
             done = self.compile(self.compiler("new", byte="b"), "crash", serve)
             self.assertEqual((done.returncode, done.stderr), (1, "panic: b\n"))
         self.assertEqual([row["answers"] for row in self.rows()], [True] * 2)
+
+    def test_killed(self):
+        with self.assertRaisesRegex(ValueError, "killed"):
+            compare(["old", "new"], lambda _: dict(code=-9), ["-d", str(self.root / "out")], self.results)
+
+    def test_crash_while_collecting(self):
+        crashing = self.compiler("new")
+        crashing.write_text(crashing.read_text().replace("        if line.strip():\n", "        if not line.strip():\n            sys.exit(2)\n        else:\n"))
+        line = json.dumps(["-d", str(self.root / "out")]).encode()
+        compiler = Compiler(crashing)
+        self.assertEqual([compiler.request(line).get("code") for _ in range(5)], [None] * 4 + [2])
+
+    def test_crash_at_the_end(self):
+        crashing = self.compiler("new")
+        crashing.write_text(crashing.read_text() + "sys.exit(2)\n")
+        self.compile(crashing, "", True)
+        with self.assertRaisesRegex(ValueError, "servers ended"):
+            summary(self.results)
+
+    def test_many_differences(self):
+        with mock.patch.object(compare_outputs, "KEPT", 1):
+            for _ in range(3):
+                compare(["old", "new"], lambda name: dict(out=name), ["-d", str(self.root / "out")], self.results)
+        self.assertEqual([row["kept"] == "not kept" for row in self.rows()], [False, True, True])
+        self.assertEqual(len(list(self.results.glob("difference-*"))), 1)
+
+    def test_other_bytes_on_stderr(self):
+        noisy = self.root / "noisy"
+        for serve in (False, True):
+            noisy.write_text(self.compiler("new").read_text().replace(
+                "def compile(args):\n", "def compile(args):\n    sys.stderr.buffer.write(b'\\xff')\n    sys.stderr.flush()\n"))
+            noisy.chmod(0o700)
+            self.compile(noisy, "", serve)
+        self.assertEqual([row["answers"] for row in self.rows()], [True] * 2)
+
+    def test_modules(self):
+        source, folder = self.root / "A.kt", self.root / "records"
+        source.write_text("byte")
+        folder.mkdir()
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir()
+        record = dict(cwd=str(self.root), args=["-d", str(elsewhere), "A.kt"])
+        (folder / "failed-1.json").write_text(json.dumps(record))
+        pair = [Compiler(self.compiler("old")), Compiler(self.compiler("new", byte="b"))]
+        compare_outputs.modules([folder], pair, self.results, self.root, 1)
+        self.assertEqual([row["different"] for row in self.rows()], [["p/A.class"]])
+        self.assertEqual(list(elsewhere.iterdir()), [])
+        with self.assertRaisesRegex(ValueError, "No recorded modules"):
+            compare_outputs.modules([folder, elsewhere], pair, self.results, self.root, 1)
+        source.unlink()
+        with self.assertRaisesRegex(ValueError, "needs A.kt"):
+            compare_outputs.modules([folder], pair, self.results, self.root, 1)
 
     def test_broken_comparison(self):
         self.compile(self.root / "missing", "", True)
@@ -98,16 +151,18 @@ class Outputs(unittest.TestCase):
         def compile_one(name):
             self.assertEqual([p.name for p in out.iterdir()], ["kept"])
             (out / name).write_text(name)
+            return {}
 
         compare(["old", "new"], compile_one, ["-d", str(out), "A.kt"], self.results)
-        self.assertEqual(self.rows()[0]["files"], ["new", "old"])
+        self.assertEqual(self.rows()[0]["different"], ["new", "old"])
         self.assertEqual([p.name for p in self.root.iterdir() if "before" in p.name], [])
 
     def test_nothing_compiled(self):
         with self.assertRaisesRegex(ValueError, "Nothing"):
             summary(self.results)
-        with self.assertRaisesRegex(SystemExit, "Expected -d"):
-            compare([Compiler("old")], None, ["A.kt"], self.results)
+        for args in (["A.kt"], ["-d", "a", "-d", "b"], ["-d", "a", "-d=b"], ["-d", "a", "@more"]):
+            with self.assertRaisesRegex(ValueError, "Expected one -d"):
+                compare([Compiler("old")], None, args, self.results)
 
 
 if __name__ == "__main__":

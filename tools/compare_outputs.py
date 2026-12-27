@@ -2,7 +2,7 @@
 """Check that two builds of our compiler write the same classes, messages and exit codes.
 
 Every compile that the Kotlin suites and tests/cases ask for runs with both builds, one after
-the other in the same folder. Both servers collect garbage after every fifth compile, so a lost
+the other in the same folder. Both servers collect garbage before every fifth compile, so a lost
 root shows up early. Name folders to compile the app modules recorded there too, as the failed-*.json
 files of tools/apps/run.py. The differing files of the first 100 differences are kept.
 """
@@ -11,11 +11,13 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import traceback
 
 from apps.artifacts import COMPILER, VERIFIER, digest, workspace
@@ -23,15 +25,15 @@ from compare_kotlin import BASELINE, CASES, compare_reports, run_suite
 from compare_packages import test_environment
 
 KEPT = 100
+# Shorter than the suites' limit for a compile, which covers both builds.
+SERVER_SECONDS = 50
 
 
 def destination(args):
-    """The folder a compile writes to, or None for one that only prints something."""
-    if "-d" in args:
-        return Path(args[len(args) - 1 - args[::-1].index("-d") + 1])
-    if any(arg.endswith(".kt") or arg.startswith("@") for arg in args):
-        raise SystemExit("Expected -d in a compile")
-    return None
+    """The folder a compile writes to. Both builds write there, so nothing else may be meant."""
+    if args.count("-d") != 1 or any(re.match(r"--d$|--?d=|@", arg) for arg in args):
+        raise ValueError("Expected one -d FOLDER and no argument file")
+    return Path(args[args.index("-d") + 1])
 
 
 def read_tree(root):
@@ -39,35 +41,45 @@ def read_tree(root):
             for p in root.rglob("*")} if root.is_dir() else {}
 
 
+def text(output):
+    """Keep bytes that aren't UTF-8 apart."""
+    return output.decode("utf-8", "surrogateescape")
+
+
 class Compiler:
     """One build, which compiles in a process of its own or in a server that it keeps."""
 
     def __init__(self, binary):
-        self.binary, self.server, self.stderr, self.served = binary, None, None, 0
+        self.binary, self.server, self.stderr, self.read, self.served = binary, None, None, 0, 0
 
     def once(self, args, cwd=None):
-        done = subprocess.run([self.binary, *args], cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        return dict(code=done.returncode, out=done.stdout.decode(errors="replace"),
-                    err=done.stderr.decode(errors="replace"))
+        done = subprocess.run([self.binary, *args], cwd=cwd, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, timeout=1800)
+        return dict(code=done.returncode, out=text(done.stdout), err=text(done.stderr))
 
     def request(self, line):
-        """Return the server's answer, or how it ended."""
+        """Return the server's answer, what it wrote to stderr and, if it ended, its exit code."""
         if self.server is None:
-            self.stderr = tempfile.TemporaryFile()
+            self.stderr, self.read = tempfile.TemporaryFile(), 0
             self.server = subprocess.Popen([self.binary, "-serve"], stdin=subprocess.PIPE,
                                            stdout=subprocess.PIPE, stderr=self.stderr)
         self.served += 1
+        watch = threading.Timer(SERVER_SECONDS, self.server.kill)
+        watch.start()
         try:
-            self.server.stdin.write(line + (b"\n" if self.served % 5 else b"\n\n"))  # A blank line collects.
+            # A blank line collects. It goes first, so that the answer shows if that went well.
+            self.server.stdin.write((b"" if self.served % 5 else b"\n") + line + b"\n")
             self.server.stdin.flush()
         except BrokenPipeError:
             pass
-        answer = self.server.stdout.readline()
-        if answer and not json.loads(answer).get("exit"):
-            return dict(answer=answer.decode())
-        code = self.close()
-        self.stderr.seek(0)
-        return dict(answer=answer.decode(), code=code, err=self.stderr.read().decode(errors="replace"))
+        answer = dict(answer=text(self.server.stdout.readline()))
+        if not answer["answer"] or json.loads(answer["answer"]).get("exit"):
+            answer["code"] = self.close()
+        watch.cancel()
+        # The server shares the file's position.
+        err = os.pread(self.stderr.fileno(), 1 << 24, self.read)
+        self.read += len(err)
+        return dict(answer, err=text(err))
 
     def close(self):
         server, self.server = self.server, None
@@ -77,40 +89,51 @@ class Compiler:
             except BrokenPipeError:
                 pass
             server.stdout.close()
-            return server.wait()
+            try:
+                return server.wait(SERVER_SECONDS)
+            except subprocess.TimeoutExpired:
+                server.kill()
+                raise
 
 
 def compare(compilers, compile_one, args, results):
     """Compile with both builds, record what differs and leave what the new one wrote."""
     out = destination(args)
     before = Path(f"{out}.before")
-    if out is not None and out.exists():
+    if out.exists():
         shutil.copytree(out, before)
     answers, trees = [], []
     for i, compiler in enumerate(compilers):
-        if i and out is not None:
-            shutil.rmtree(out, ignore_errors=True)
+        if i:
+            if out.exists():
+                shutil.rmtree(out)
             if before.exists():
                 shutil.copytree(before, out)
         answers.append(compile_one(compiler))
-        trees.append(read_tree(out) if out is not None else {})
-    shutil.rmtree(before, ignore_errors=True)
+        if answers[i].get("code", 0) < 0:
+            raise ValueError(f"A compiler was killed: {answers[i]}")
+        trees.append(read_tree(out))
+    if before.exists():
+        shutil.rmtree(before)
     old, new = trees
     files = sorted(name for name in old.keys() | new.keys()
                    if name not in old or name not in new or old[name] != new[name])
-    row = dict(name=next((a for a in args if a.endswith(".kt")), " ".join(args)), classes=len(new))
+    row = dict(name=next((a for a in args if a.endswith(".kt")), " ".join(args)),
+               files=sum(data is not None for data in new.values()), refused=not new)
     if files or answers[0] != answers[1]:
-        folder = Path(tempfile.mkdtemp(prefix="difference-", dir=results))
-        row.update(files=files, answers=answers[0] != answers[1], kept=folder.name)
-        if len(list(results.glob("difference-*"))) <= KEPT:
+        row.update(different=files, answers=answers[0] != answers[1], kept="not kept")
+        if len(list(results.glob("difference-*"))) < KEPT:
+            folder = Path(tempfile.mkdtemp(prefix="difference-", dir=results))
+            row["kept"] = folder.name
             (folder / "compile.json").write_text(json.dumps(dict(args=args, answers=answers), indent=1))
             for side, tree in zip(("old", "new"), trees):
                 for name in files:
                     if tree.get(name) is not None:
                         (folder / side / name).parent.mkdir(parents=True, exist_ok=True)
                         (folder / side / name).write_bytes(tree[name])
-    with (results / f"compiles-{os.getpid()}.jsonl").open("a") as rows:
-        rows.write(json.dumps(row) + "\n")
+    # One write, because the modules' threads share the file.
+    with (results / f"compiles-{os.getpid()}.jsonl").open("ab", buffering=0) as rows:
+        rows.write(json.dumps(row).encode() + b"\n")
     return answers[1]
 
 
@@ -127,21 +150,23 @@ def stand_in(old, new, results, args):
 def serve_pair(compilers, results, args):
     if args != ["-serve"]:
         answer = compare(compilers, lambda c: c.once(args), args, results)
-        sys.stdout.write(answer["out"])
-        sys.stderr.write(answer["err"])
+        sys.stdout.buffer.write(answer["out"].encode("utf-8", "surrogateescape"))
+        sys.stderr.buffer.write(answer["err"].encode("utf-8", "surrogateescape"))
         return answer["code"]
     for line in sys.stdin.buffer:
         line = line.rstrip(b"\n")
         if line.strip():
             answer = compare(compilers, lambda c: c.request(line), json.loads(line), results)
-            sys.stdout.write(answer["answer"])
+            sys.stdout.buffer.write(answer["answer"].encode("utf-8", "surrogateescape"))
             sys.stdout.flush()
+            sys.stderr.buffer.write(answer["err"].encode("utf-8", "surrogateescape"))
+            sys.stderr.flush()
             if "code" in answer:
-                sys.stderr.write(answer["err"])
                 compilers[0].close()
                 return answer["code"]
-    for compiler in compilers:
-        compiler.close()
+    codes = [compiler.close() for compiler in compilers]
+    if any(codes):
+        raise ValueError(f"The servers ended with {codes}")
     return 0
 
 
@@ -149,13 +174,19 @@ def modules(folders, compilers, results, scratch, jobs):
     """Compile the recorded app modules again, away from the app's own classes."""
     def one(record):
         saved = json.loads(record.read_text())
-        args = saved["args"]
+        args, cwd = saved["args"], Path(saved["cwd"])
         with tempfile.TemporaryDirectory(dir=scratch) as out:
+            destination(args)
             args[args.index("-d") + 1] = out
-            compare(compilers, lambda c: c.once(args, saved["cwd"]), args, results)
-    records = [f for folder in folders for f in sorted(folder.glob("failed-*.json"))]
-    if not records:
-        raise ValueError("No recorded modules")
+            if missing := [a for a in args if a.endswith((".kt", ".java")) and not (cwd / a).is_file()]:
+                raise ValueError(f"{record} needs {missing[0]}")
+            compare(compilers, lambda c: c.once(args, cwd), args, results)
+    records = []
+    for folder in folders:
+        found = sorted(folder.glob("failed-*.json"))
+        if not found:
+            raise ValueError(f"No recorded modules in {folder}")
+        records += found
     with ThreadPoolExecutor(jobs) as pool:
         list(pool.map(one, records))
 
@@ -169,8 +200,9 @@ def summary(results):
     different = [row for row in rows if "kept" in row]
     for row in different:
         print(f"{row['kept']}  {row['name']}: {'messages or exit code, ' if row['answers'] else ''}"
-              f"{len(row['files'])} files {row['files'][:5]}")
-    print(f"{len(rows)} compiles wrote {sum(row['classes'] for row in rows)} files. {len(different)} differ.")
+              f"{len(row['different'])} files {row['different'][:5]}")
+    print(f"{len(rows)} compiles wrote {sum(row['files'] for row in rows)} files, "
+          f"{sum(row['refused'] for row in rows)} wrote none. {len(different)} differ.")
     return bool(different)
 
 
@@ -184,6 +216,8 @@ def main():
     args = parser.parse_args()
     old, new, work = args.old.resolve(strict=True), args.new.resolve(strict=True), workspace()
     env = test_environment(work)
+    # For the cases and the modules, with the cache of kotlinc outputs that the caller chose.
+    os.environ.update(env, KC_KOTLINC_CACHE=os.environ.get("KC_KOTLINC_CACHE", env["KC_KOTLINC_CACHE"]))
     (work / "results").mkdir(exist_ok=True)
     results = Path(tempfile.mkdtemp(prefix="outputs-", dir=work / "results"))
     print(f"{results}\nold {digest(old)}\nnew {digest(new)}", flush=True)
@@ -204,8 +238,9 @@ def main():
             (pair / "bin" / VERIFIER).symlink_to(work / "bin" / VERIFIER)
             lib = Path(env["KOTLIN_HOME"]).resolve(strict=True) / "lib"
             kotlin = args.kotlin.resolve(strict=True)
+            jobs = max(1, args.jobs // len(CASES))
             with ThreadPoolExecutor() as pool:
-                list(pool.map(lambda mode: run_suite(mode, pair, env, lib, kotlin, Path(scratch), results, args.jobs), CASES))
+                list(pool.map(lambda mode: run_suite(mode, pair, env, lib, kotlin, Path(scratch), results, jobs), CASES))
     different = summary(results)
     if args.kotlin:
         compare_reports(BASELINE, results)

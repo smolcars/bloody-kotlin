@@ -1,0 +1,388 @@
+namespace infer
+
+@derive(Copy, Eq)
+pub enum Kind {
+    /// The type is a subtype of the variable.
+    Lower
+    /// The type is a supertype of the variable.
+    Upper
+    Equal
+}
+
+/// Where a constraint came from. Bounds and expected types count for less
+/// than what the arguments of a call say.
+@derive(Copy, Eq)
+pub enum Origin {
+    Argument
+    DeclaredBound
+    ExpectedType
+    Fixed { var: VarId }
+}
+
+@derive(Copy)
+pub struct Constraint {
+    pub kind: Kind
+    pub ty: TypeId
+    pub origin: Origin
+    /// It only says that null has to be possible.
+    pub only_null: bool = false
+    /// It follows from an argument and a declared bound together.
+    pub through_bound: bool = false
+}
+
+@derive(Copy)
+priv struct Pending {
+    var: VarId
+    constraint: Constraint
+}
+
+/// Constraints of which one branch has to hold.
+priv struct Fork {
+    branches: Vec<Vec<Pending>>
+}
+
+/// Why a system has no solution.
+@derive(Copy, Eq)
+pub enum Fault {
+    Mismatch { lower: TypeId, upper: TypeId, origin: Origin }
+    /// A constraint on the variable would need a type that is wrong already.
+    BrokenType { var: VarId }
+    /// A projection's own type would have to be the variable's type.
+    EscapingCapture { var: VarId }
+    /// Nothing says what the variable is.
+    Unknown { var: VarId }
+}
+
+@derive(Copy)
+pub struct VarOptions {
+    pub reified: bool = false
+    /// The variable is in an invariant or contravariant place of the call's
+    /// result, where `T` and `T & Any` make a difference.
+    pub exact_in_result: bool = false
+}
+
+priv struct Variable {
+    options: VarOptions
+    constraints: Vec<Constraint>
+    fixed: Option<TypeId>
+}
+
+/// The one constraint system of an expression and everything nested in it.
+pub struct System {
+    pub types: Types
+    priv vars: Vec<Variable>
+    // shortcut: unsolved calls share one list, when a call that isn't a branch
+    // can stay unsolved with a fault of its own.
+    priv faults: Vec<Fault>
+    priv forks: Vec<Fork>
+    /// The forks that a running comparison is filling in.
+    priv open: Vec<Fork>
+    priv queue: Vec<Pending>
+    priv origin: Origin = Origin.Argument
+    priv through_bound: bool = false
+    priv trials: u64 = 0
+    /// Forks are settled as soon as they appear.
+    priv completing: bool = false
+}
+
+pub fn System.new() -> System {
+    System { types: Types.new(), vars: [], faults: [], forks: [], open: [], queue: [] }
+}
+
+/// Adds a type variable. Its declared bounds are required like any other
+/// constraint, with the origin `.DeclaredBound`.
+pub fn System.add_var(mut s: System, options: VarOptions) -> VarId {
+    let var = VarId { raw: s.vars.len().to_u32() }
+    s.vars.push(Variable { options, constraints: [], fixed: .None })
+    var
+}
+
+pub fn VarId.index(var: VarId) -> u64 {
+    var.raw.to_u64()
+}
+
+pub fn System.solution(s: System, var: VarId) -> Option<TypeId> {
+    s.vars[var.index()].fixed
+}
+
+pub fn System.faults(s: System) -> [Fault] {
+    s.faults.view_of()
+}
+
+/// Requires that `lower` is a subtype of `upper`.
+pub fn System.require(mut s: System, lower: TypeId, upper: TypeId, origin: Origin) needs { Classes } {
+    s.origin = origin
+    s.compare(lower, upper, false)
+    s.settle()
+}
+
+/// Requires that `var` is exactly `ty`.
+priv fn System.require_equal(mut s: System, var: VarId, ty: TypeId, origin: Origin) needs { Classes } {
+    s.origin = origin
+    s.add(var, .Equal, ty, false)
+    s.settle()
+}
+
+/// Adds the constraint only if the system can still be solved with it.
+pub fn System.allow(mut s: System, lower: TypeId, upper: TypeId, origin: Origin) -> bool needs { Classes } {
+    if s.contradicts() {
+        return false
+    }
+    let trial = s.begin()
+    s.require(lower, upper, origin)
+    s.keep_if_solvable(move trial)
+}
+
+/// `allow` in both directions, so that both types become the same.
+pub fn System.allow_equal(mut s: System, a: TypeId, b: TypeId, origin: Origin) -> bool needs { Classes } {
+    if s.contradicts() {
+        return false
+    }
+    let trial = s.begin()
+    s.require(a, b, origin)
+    s.require(b, a, origin)
+    s.keep_if_solvable(move trial)
+}
+
+/// Whether the system can still be solved with `ty` for `var`.
+pub fn System.fits(mut s: System, var: VarId, ty: TypeId) -> bool needs { Classes } {
+    let trial = s.begin()
+    s.require_equal(var, ty, .Argument)
+    let fits = !s.contradicts()
+    s.roll_back(move trial)
+    fits
+}
+
+priv fn System.keep_if_solvable(mut s: System, move trial: Trial) -> bool needs { Classes } {
+    if s.contradicts() {
+        s.roll_back(move trial)
+        false
+    } else {
+        s.keep(move trial)
+        true
+    }
+}
+
+priv fn System.compare(mut s: System, lower: TypeId, upper: TypeId, only_null: bool) needs { Classes } {
+    if !s.relate(.Constrain, lower, upper, only_null) {
+        s.faults.push(.Mismatch { lower, upper, origin: s.origin })
+    }
+}
+
+/// Adds every constraint that the queued ones lead to.
+pub fn System.settle(mut s: System) needs { Classes } {
+    while !s.queue.is_empty() {
+        let batch = std.mem.take(mut s.queue)
+        for pending in batch {
+            s.admit(pending.var, pending.constraint)
+        }
+    }
+    if s.completing {
+        let _ = s.settle_forks()
+    }
+}
+
+/// Queues a constraint on `var`, in the open branch if there is one.
+pub fn System.add(mut s: System, var: VarId, kind: Kind, ty: TypeId, only_null: bool) needs { Classes } {
+    if s.types.node(ty) is .Error {
+        s.faults.push(.BrokenType(var))
+        return
+    }
+    let without = match kind {
+        .Lower => Option.Some(s.widen(ty, .Temporary))
+        .Upper => s.narrow(ty, .Temporary)
+        .Equal => if s.types.has_temporary(ty) { Option<TypeId>.None } else { Option.Some(ty) }
+    }
+    let .Some(known) = without else {
+        s.faults.push(.EscapingCapture(var))
+        return
+    }
+    let constraint = Constraint {
+        kind,
+        ty: known,
+        origin: s.origin,
+        only_null,
+        through_bound: s.through_bound,
+    }
+    let pending = Pending { var, constraint }
+    let forks = s.open.len()
+    if forks == 0 {
+        s.queue.push(pending)
+        return
+    }
+    let branches = s.open[forks - 1].branches.len()
+    s.open[forks - 1].branches[branches - 1].push(pending)
+}
+
+priv fn System.admit(mut s: System, var: VarId, constraint: Constraint) needs { Classes } {
+    assert s.solution(var).is_none()
+    if s.is_empty_claim(var, constraint) {
+        return
+    }
+    let .Some(added) = s.store(var, constraint) else {
+        return
+    }
+    if !added.only_null && !s.types.contains(added.ty, .Var(var)) {
+        s.incorporate(var, added)
+    }
+}
+
+/// `T <: T` and a declared bound of `Any?` say nothing.
+priv fn System.is_empty_claim(s: System, var: VarId, c: Constraint) -> bool {
+    if c.kind == .Equal {
+        return false
+    }
+    if s.types.as_var(c.ty) == Option.Some(var) {
+        return !(c.kind == .Lower && s.types.is_marked(s.types.lower(c.ty)))
+    }
+    c.kind == .Upper && c.origin == .DeclaredBound && s.types.is_class(c.ty, ClassId.ANY) && s.types.is_marked(c.ty)
+}
+
+/// Adds the constraint unless one that says as much is there. A type that is
+/// both a lower and an upper bound becomes an equality. Constraints are only
+/// ever appended, so a trial can be undone by its count.
+priv fn System.store(mut s: System, var: VarId, new: Constraint) -> Option<Constraint> {
+    let merged = new
+    for old in s.constraints(var) {
+        if s.types.is_covered_platform(new, old) {
+            return .None
+        }
+        if old.ty != new.ty || old.only_null != new.only_null {
+            continue
+        }
+        if new.is_implied_by(old) {
+            return .None
+        }
+        if old.kind != new.kind && new.kind != .Equal {
+            let origin = if new.origin == .DeclaredBound { old.origin } else { new.origin }
+            merged = Constraint { kind: .Equal, ty: new.ty, origin }
+        }
+    }
+    s.vars[var.index()].constraints.push(merged)
+    .Some(merged)
+}
+
+/// Whether `old`, about the same type, makes `new` redundant. A constraint
+/// from an argument is kept beside one from a bound or an expected type.
+priv fn Constraint.is_implied_by(new: Constraint, old: Constraint) -> bool {
+    if old.origin == .DeclaredBound && new.origin != .DeclaredBound {
+        return false
+    }
+    if old.origin == .ExpectedType && new.origin != .ExpectedType && old.kind == .Upper && new.kind == .Upper {
+        return false
+    }
+    old.kind == .Equal || old.kind == new.kind
+}
+
+/// Whether the lower bound `new` is `(T & Any)..T?` beside a `T..T?`.
+priv fn Types.is_covered_platform(t: Types, new: Constraint, old: Constraint) -> bool {
+    if new.kind != .Lower || old.kind == .Upper {
+        return false
+    }
+    let .Flexible { lower: new_low, upper: new_high } = t.node(new.ty) else {
+        return false
+    }
+    let .Flexible { lower: old_low, upper: old_high } = t.node(old.ty) else {
+        return false
+    }
+    new_high == old_high && new_low != old_low && t.without_not_null(new_low) == old_low
+}
+
+/// The constraints on `var`, without those that an equality or a stronger
+/// one makes redundant.
+pub fn System.constraints(s: System, var: VarId) -> Vec<Constraint> {
+    let all = s.vars[var.index()].constraints.view_of()
+    // Only these can make another one redundant.
+    let strong = [c for c in all if c.kind == .Equal || s.types.is_flexible(c.ty)]
+    [c for c in all if strong.is_empty() || !s.is_redundant(c, strong)]
+}
+
+priv fn System.is_redundant(s: System, c: Constraint, strong: [Constraint]) -> bool {
+    if c.kind == .Equal {
+        return false
+    }
+    for other in strong {
+        if other.kind == .Equal && other.ty == c.ty || s.types.is_covered_platform(c, other) {
+            return true
+        }
+    }
+    false
+}
+
+/// `A <: T` and `T <: B` lead to `A <: B`.
+priv fn System.incorporate(mut s: System, var: VarId, new: Constraint) needs { Classes } {
+    let others = s.constraints(var)
+    if new.kind != .Lower {
+        for old in others {
+            if old.kind != .Upper && old.ty != new.ty {
+                s.compare(old.ty, new.ty, old.only_null)
+            }
+        }
+    }
+    if new.kind != .Upper {
+        for old in others {
+            if old.kind != .Lower && old.ty != new.ty {
+                s.through_bound = old.origin == .DeclaredBound && s.types.as_var(old.ty).is_none()
+                s.compare(new.ty, old.ty, false)
+                s.through_bound = false
+            }
+        }
+    }
+}
+
+/// Fixes `var` to `ty` and puts `ty` for it in all other constraints.
+pub fn System.fix(mut s: System, var: VarId, ty: TypeId) needs { Classes } {
+    assert s.trials == 0
+    assert s.solution(var).is_none()
+    let broken = s.types.node(ty) is .Error
+    if !broken {
+        s.require_equal(var, ty, .Fixed(var))
+    }
+    let replaced = s.take_mentions(var, ty)
+    s.vars[var.index()].fixed = .Some(ty)
+    if broken {
+        return
+    }
+    for pending in replaced {
+        s.origin = .Fixed(var)
+        s.queue.push(pending)
+        s.settle()
+    }
+}
+
+/// Removes the constraints that mention `var` from the other variables, and
+/// returns them with `ty` in its place.
+priv fn System.take_mentions(mut s: System, var: VarId, ty: TypeId) -> Vec<Pending> needs { Classes } {
+    let edits = [Edit { from: .Var(var), to: ty }]
+    let replaced: Vec<Pending> = []
+    for i in 0..s.vars.len() {
+        if i == var.index() || s.vars[i].fixed.is_some() {
+            continue
+        }
+        let owner = VarId { raw: i.to_u32() }
+        for c in s.constraints(owner) {
+            if s.types.contains(c.ty, .Var(var)) {
+                let edited = s.types.edit(c.ty, edits)
+                let constraint = Constraint { ty: edited, origin: .Fixed(var), ..c }
+                replaced.push(Pending { var: owner, constraint })
+            }
+        }
+        let kept = [c for c in s.vars[i].constraints if !s.types.contains(c.ty, .Var(var))]
+        s.vars[i].constraints = kept
+    }
+    replaced
+}
+
+/// `ty` with the solved variables replaced by their types.
+pub fn System.resolve(mut s: System, ty: TypeId) -> TypeId needs { Classes } {
+    if !s.types.has_var(ty) {
+        return ty
+    }
+    let edits: Vec<Edit> = []
+    for i in 0..s.vars.len() {
+        if s.vars[i].fixed is .Some(to) {
+            edits.push(Edit { from: .Var(VarId { raw: i.to_u32() }), to })
+        }
+    }
+    s.types.edit(ty, edits)
+}

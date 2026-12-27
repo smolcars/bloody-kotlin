@@ -1,0 +1,397 @@
+namespace infer
+
+/// The common supertype of `types`. Unsolved variables among them are
+/// ignored where another type decides.
+pub fn System.join(mut s: System, types: [TypeId]) -> TypeId needs { Classes } {
+    if types.len() == 1 {
+        return types[0]
+    }
+    let deepest: i64 = 0
+    for ty in types {
+        deepest = std.num.max(deepest, s.types.depth(ty))
+    }
+    s.join_within(types, -deepest, true)
+}
+
+/// How deep type arguments are nested in `ty`.
+priv fn Types.depth(t: Types, ty: TypeId) -> i64 {
+    match t.node(ty) {
+        .Class { args, .. } => {
+            let deepest: i64 = 0
+            for i in 0..args.len() {
+                if t.arg(args, i) is .Of { ty: arg, .. } {
+                    deepest = std.num.max(deepest, t.depth(arg))
+                } else {
+                    deepest = std.num.max(deepest, 1)
+                }
+            }
+            deepest + 1
+        }
+        .Meet { parts } => {
+            let deepest: i64 = 0
+            for i in 0..parts.len() {
+                deepest = std.num.max(deepest, t.depth(t.member(parts, i)))
+            }
+            deepest
+        }
+        .Flexible { lower, upper } => std.num.max(t.depth(lower), t.depth(upper))
+        .NotNull { of } => t.depth(of)
+        .Param { .. } | .Var { .. } | .Captured { .. } | .Literal { .. } | .Error => 1
+    }
+}
+
+/// `depth` counts up from minus the depth of the types that were joined.
+/// Above zero the arguments become stars, which ends recursive types.
+priv fn System.join_within(mut s: System, types: [TypeId], depth: i64, top: bool) -> TypeId needs { Classes } {
+    if types.len() == 1 {
+        return types[0]
+    }
+    let lowers = [s.types.lower(ty) for ty in types]
+    let low = s.join_rigid(lowers, depth)
+    if !s.types.any_flexible(types) {
+        return low
+    }
+    let uppers = [s.types.upper(ty) for ty in types]
+    let high = s.join_rigid(uppers, depth)
+    if !top {
+        let solved = [ty for ty in types if s.types.as_var(ty).is_none()]
+        if s.common_equal(.Lenient, solved) is .Some(same) {
+            return same
+        }
+    }
+    s.types.flexible(low, high)
+}
+
+/// The first type that all the others are equal to.
+pub fn System.common_equal(mut s: System, rule: Rule, types: [TypeId]) -> Option<TypeId> needs { Classes } {
+    for candidate in types {
+        let all = true
+        for ty in types {
+            all = all && s.is_equal(rule, ty, candidate)
+        }
+        if all {
+            return .Some(candidate)
+        }
+    }
+    .None
+}
+
+/// Joins types that aren't flexible.
+priv fn System.join_rigid(mut s: System, types: [TypeId], depth: i64) -> TypeId needs { Classes } {
+    let strict = true
+    for ty in types {
+        if s.types.node(ty) is .Error {
+            return ty
+        }
+        let never_null = s.types.as_var(ty).is_some() || !s.types.can_be_null(ty)
+        strict = strict && never_null
+    }
+    if strict {
+        return s.join_not_null(types, depth)
+    }
+    let bare = [s.types.unmarked(ty) for ty in types]
+    let joined = s.join_not_null(bare, depth)
+    if s.types.follows_null_of(joined, types) { joined } else { s.types.nullable(joined) }
+}
+
+/// Whether `joined` is a `T` that can be null and that every type reaches
+/// without a question mark, so it can stay a `T`.
+priv fn Types.follows_null_of(mut t: Types, joined: TypeId, types: [TypeId]) -> bool needs { Classes } {
+    if t.node(joined) is .Class { .. } || !t.can_be_null(joined) {
+        return false
+    }
+    let head = t.head(joined)
+    for ty in types {
+        if !t.reaches_unmarked(ty, head) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn System.join_not_null(mut s: System, types: [TypeId], depth: i64) -> TypeId needs { Classes } {
+    if types.len() == 1 {
+        return types[0]
+    }
+    let solved = [ty for ty in types if s.types.as_var(ty).is_none()]
+    if solved.is_empty() {
+        return types[0]
+    }
+    let unique = s.without_repeats(solved)
+    s.drop_subtypes(mut unique)
+    if unique.len() == 1 {
+        return unique[0]
+    }
+    let heads = s.types.common_heads(unique)
+    let parts = [s.join_at(unique, head, depth) for head in heads]
+    s.meet(parts)
+}
+
+priv fn System.without_repeats(mut s: System, types: [TypeId]) -> Vec<TypeId> needs { Classes } {
+    let unique: Vec<TypeId> = []
+    for ty in types {
+        let repeated = false
+        for known in unique {
+            repeated = repeated
+                || !s.types.is_literal(known) && s.is_equal(.Strict, known, ty) && s.types.equally_flexible(known, ty)
+        }
+        if !repeated {
+            unique.push(ty)
+        }
+    }
+    unique
+}
+
+/// Keeps only the types that aren't below another one. Of two types that are
+/// below each other, as literals are, the later one stays.
+priv fn System.drop_subtypes(mut s: System, mut types: Vec<TypeId>) needs { Classes } {
+    let i = 0
+    while i < types.len() {
+        let candidate = types[i]
+        let covered = false
+        for j in 0..types.len() {
+            let other = types[j]
+            covered = covered
+                || i != j && s.is_subtype(.Strict, candidate, other) && s.types.equally_flexible(candidate, other)
+        }
+        if covered {
+            let _ = types.remove(i) ?? candidate
+        } else {
+            i += 1
+        }
+    }
+}
+
+/// Whether the arguments of two types are flexible in the same places. Types
+/// that aren't can be equal, and still one says more than the other.
+priv fn Types.equally_flexible(t: Types, a: TypeId, b: TypeId) -> bool {
+    if a == b {
+        return true
+    }
+    if t.is_flexible(a) != t.is_flexible(b) {
+        return false
+    }
+    let left = t.args(a)
+    let right = t.args(b)
+    for i in 0..std.num.min(left.len(), right.len()) {
+        if t.arg(left, i) is .Of { ty: x, .. } && t.arg(right, i) is .Of { ty: y, .. } {
+            if !t.equally_flexible(x, y) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// The nearest classes and type parameters that all types share.
+priv fn Types.common_heads(mut t: Types, types: [TypeId]) -> Vec<Head> needs { Classes } {
+    let shared = t.all_heads(types[0])
+    for i in 1..types.len() {
+        let others = t.all_heads(types[i])
+        shared = [head for head in shared if others.contains(head)]
+    }
+    let nearest: Vec<Head> = []
+    for head in shared {
+        let covered = false
+        for other in shared {
+            covered = covered || other != head && t.is_direct_super(other, head)
+        }
+        if !covered {
+            nearest.push(head)
+        }
+    }
+    nearest
+}
+
+/// Whether `above` is a direct supertype of `below`, whatever its arguments.
+priv fn Types.is_direct_super(mut t: Types, below: Head, above: Head) -> bool needs { Classes } {
+    let supers = match below {
+        .Class(class) => t.class_supers(class)
+        .Param(param) => t.param_bounds(param)
+        .Captured(capture) => t.captures[capture.raw.to_u64()].uppers
+        .Meet(parts) => parts
+        .Literal(_) | .Var(_) | .Error => TypeList {}
+    }
+    for i in 0..supers.len() {
+        if t.head(t.member(supers, i)) == above {
+            return true
+        }
+    }
+    false
+}
+
+/// The least type with the head `head` that is above all of `types`.
+priv fn System.join_at(mut s: System, types: [TypeId], head: Head, depth: i64) -> TypeId needs { Classes } {
+    let .Class(class) = head else {
+        return s.types.of_head(head)
+    }
+    let supers: Vec<TypeId> = []
+    for ty in types {
+        for found in s.types.supers_at(ty, head) {
+            supers.push(found)
+        }
+    }
+    let args: Vec<Arg> = []
+    let count = s.types.class_params(class).len()
+    for i in 0..count {
+        args.push(s.join_arg(types, supers, class, i, depth))
+    }
+    s.types.class(class, args)
+}
+
+/// A type with the head and nothing else. A literal or an intersection is
+/// never shared by unrelated types.
+priv fn Types.of_head(mut t: Types, head: Head) -> TypeId {
+    match head {
+        .Class(class) => t.plain(class)
+        .Param(param) => t.param(param)
+        .Var(var) => t.var(var)
+        .Captured(capture) => t.intern(.Captured { capture, nullable: false })
+        .Literal(choices) => t.intern(.Literal { choices, nullable: false })
+        .Meet(parts) => t.intern(.Meet(parts))
+        .Error => t.error()
+    }
+}
+
+priv fn System.join_arg(mut s: System, types: [TypeId], supers: [TypeId], class: ClassId, i: u64, depth: i64) -> Arg needs { Classes } {
+    let given: Vec<Arg> = []
+    for ty in supers {
+        match s.types.uncaptured_arg(ty, i) {
+            .Star => return .Star
+            .Of { variance, ty: arg } => {
+                if s.types.as_var(arg).is_none() {
+                    given.push(.Of { variance, ty: arg })
+                }
+            }
+        }
+    }
+    let declared = s.types.variance(class, i)
+    if given.is_empty() || depth > 0 || declared != .In && s.types.repeats(types, given) {
+        return .Star
+    }
+    let joined = s.join_args(given, declared, depth)
+    if joined is .Of { variance: .Out, ty } && s.types.is_star_at(ty, class, i) { .Star } else { joined }
+}
+
+/// Argument `i` of `ty`, as it was before the search for `ty` captured it.
+priv fn Types.uncaptured_arg(t: Types, ty: TypeId, i: u64) -> Arg {
+    let args = t.args(ty)
+    if i >= args.len() {
+        return .Star
+    }
+    let arg = t.arg(args, i)
+    if arg is .Of { ty: inner, .. } && t.head(inner) is .Captured(capture) && t.is_temporary(capture) {
+        t.projection(capture)
+    } else {
+        arg
+    }
+}
+
+/// Whether the arguments are the joined types again, as for `Enum<Color>` and
+/// `Enum<Shape>` when a Color and a Shape are joined. A star that was read
+/// counts as its bounds.
+priv fn Types.repeats(mut t: Types, types: [TypeId], args: [Arg]) -> bool needs { Classes } {
+    let originals: Vec<TypeId> = []
+    for ty in types {
+        push_new(mut originals, t.without_not_null(ty))
+    }
+    let given: Vec<TypeId> = []
+    for arg in args {
+        if arg is .Of { ty, .. } {
+            push_new(mut given, t.without_not_null(t.lower(ty)))
+        }
+    }
+    if given.len() != originals.len() {
+        return false
+    }
+    let heads: Vec<Head> = []
+    for ty in originals {
+        t.push_heads(ty, mut heads)
+    }
+    for ty in given {
+        if originals.contains(ty) {
+            continue
+        }
+        if !t.is_read_star(ty) || !t.all_supers_in(ty, heads) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn push_new(mut types: Vec<TypeId>, ty: TypeId) {
+    if !types.contains(ty) {
+        types.push(ty)
+    }
+}
+
+priv fn Types.is_read_star(t: Types, ty: TypeId) -> bool {
+    t.node(ty) is .Captured { capture, .. } && t.projection(capture) is .Star
+}
+
+priv fn Types.push_heads(mut t: Types, ty: TypeId, mut heads: Vec<Head>) needs { Classes } {
+    if !t.is_read_star(ty) {
+        heads.push(t.head(ty))
+        return
+    }
+    let supers = t.supers(ty)
+    for i in 0..supers.len() {
+        heads.push(t.head(t.member(supers, i)))
+    }
+}
+
+priv fn Types.all_supers_in(mut t: Types, ty: TypeId, heads: Vec<Head>) -> bool needs { Classes } {
+    let supers = t.supers(ty)
+    for i in 0..supers.len() {
+        if !heads.contains(t.head(t.member(supers, i))) {
+            return false
+        }
+    }
+    true
+}
+
+/// `Foo<out Foo<*>>` says no more than `Foo<*>`.
+priv fn Types.is_star_at(t: Types, ty: TypeId, class: ClassId, i: u64) -> bool {
+    let .Class { class: found, args, .. } = t.node(ty) else {
+        return false
+    }
+    found == class && i < args.len() && t.arg(args, i) is .Star
+}
+
+priv fn System.join_args(mut s: System, args: [Arg], declared: Variance, depth: i64) -> Arg needs { Classes } {
+    let types: Vec<TypeId> = []
+    let any_out = false
+    let any_in = false
+    for arg in args {
+        if arg is .Of { variance, ty } {
+            types.push(ty)
+            any_out = any_out || variance == .Out
+            any_in = any_in || variance == .In
+        }
+    }
+    match declared {
+        .Out => .Of { variance: .Inv, ty: s.join_within(types, depth + 1, false) }
+        .In => .Of { variance: .Inv, ty: s.meet(types) }
+        .Inv => {
+            if any_out && any_in {
+                .Star
+            } else if any_in {
+                .Of { variance: .In, ty: s.meet(types) }
+            } else {
+                s.join_invariant(types, any_out, depth)
+            }
+        }
+    }
+}
+
+priv fn System.join_invariant(mut s: System, types: [TypeId], projected: bool, depth: i64) -> Arg needs { Classes } {
+    if s.common_equal(.Strict, types) is .Some(same) {
+        return .Of { variance: if projected { .Out } else { .Inv }, ty: same }
+    }
+    let joined = s.join_within(types, depth + 1, false)
+    let exact = true
+    for ty in types {
+        exact = exact && s.is_equal(.Lenient, ty, joined)
+    }
+    .Of { variance: if exact { .Inv } else { .Out }, ty: joined }
+}

@@ -1,0 +1,266 @@
+namespace infer
+
+/// A branching expression: `if`, `when`, `try`, `?:` or `!!`. Each is resolved
+/// as a call of a made-up function with one type parameter.
+@derive(Copy, Eq)
+pub struct CallId {
+    priv raw: u32
+}
+
+@derive(Copy, Eq)
+pub enum Form {
+    /// `fun <K> select(vararg branches: K): K`, for `if`, `when` and `try`
+    Select
+    /// `fun <K> elvis(left: K?, right: K): @Exact K`
+    Elvis
+    /// `fun <K> notNull(value: K?): K & Any`
+    NotNull
+}
+
+@derive(Copy)
+pub enum Operand {
+    Value { ty: TypeId }
+    Call { call: CallId }
+}
+
+priv struct Call {
+    form: Form
+    var: VarId
+    /// The type that surrounding expressions see. Until the call is done it
+    /// can mention type variables.
+    ty: TypeId
+    /// Each value here gets its final type when the call is done.
+    operands: Vec<Operand>
+    done: bool = false
+    /// Another call has it as an operand.
+    nested: bool = false
+    /// The expected type was made the call's own type, which can hide a more
+    /// precise one.
+    took_expected: bool = false
+    precise: Option<TypeId> = Option.None
+}
+
+/// The branching expressions of one piece of code and the system that solves
+/// them. A call is solved once and is an operand of one other call at most.
+pub struct Solver {
+    pub system: System
+    priv calls: Vec<Call>
+}
+
+pub fn Solver.new() -> Solver {
+    Solver { system: System.new(), calls: [] }
+}
+
+pub fn CallId.index(call: CallId) -> u64 {
+    call.raw.to_u64()
+}
+
+pub fn Solver.is_done(v: Solver, call: CallId) -> bool {
+    v.calls[call.index()].done
+}
+
+/// The operands of a call. Once the call is done, literals among them have
+/// their final class.
+pub fn Solver.operands(v: Solver, call: CallId) -> [Operand] {
+    v.calls[call.index()].operands.view_of()
+}
+
+pub fn Solver.type_of(v: Solver, operand: Operand) -> TypeId {
+    match operand {
+        .Value { ty } => ty
+        .Call { call } => v.calls[call.index()].ty
+    }
+}
+
+/// What the value is known to be, for smart casts. `val x: Any = if (c) "a"
+/// else "b"` has the type `Any`, but `x` is known to be a String.
+pub fn Solver.precise_type_of(v: Solver, operand: Operand) -> TypeId {
+    if operand is .Call { call } {
+        v.calls[call.index()].precise ?? v.type_of(operand)
+    } else {
+        v.type_of(operand)
+    }
+}
+
+/// Resolves a call whose operands were resolved with the modes that
+/// `Types.operand_mode` gives for them. If the surroundings are another call, it
+/// can stay unsolved until that one is resolved.
+pub fn Solver.call(mut v: Solver, form: Form, operands: [Operand], mode: Mode) -> CallId needs { Classes } {
+    let seen = mode.seen_by(form)
+    let var = v.system.add_var(VarOptions {})
+    let bare = v.system.types.var(var)
+    let ty = if form == .NotNull { v.system.types.not_null(bare) } else { bare }
+    let call = CallId { raw: v.calls.len().to_u32() }
+    v.calls.push(Call { form, var, ty, operands: [operand for operand in operands] })
+    for i in 0..operands.len() {
+        v.pass(call, i)
+    }
+    v.expect(call, seen)
+    v.solve(call, seen)
+    if form == .Elvis {
+        v.narrow_elvis(call)
+    }
+    call
+}
+
+/// Passes operand `i` to the parameter it belongs to.
+priv fn Solver.pass(mut v: Solver, call: CallId, i: u64) needs { Classes } {
+    let form = v.calls[call.index()].form
+    let operand = v.calls[call.index()].operands[i]
+    if operand is .Call { call: inner } {
+        assert !v.calls[inner.index()].nested
+        v.calls[inner.index()].nested = true
+    }
+    let param = v.system.types.var(v.calls[call.index()].var)
+    if form == .NotNull || form == .Elvis && i == 0 {
+        param = v.system.types.nullable(param)
+    }
+    let ty = v.type_of(operand)
+    if operand is .Value(_) {
+        ty = v.system.types.capture_read(ty)
+    }
+    v.system.require(ty, param, .Argument)
+    if v.is_exact(operand) {
+        v.system.require(param, ty, .Argument)
+    }
+}
+
+/// Whether the operand is an elvis that hasn't been solved. Its type is
+/// `@Exact K`, which turns each subtype constraint into an equality.
+priv fn Solver.is_exact(v: Solver, operand: Operand) -> bool {
+    let .Call { call } = operand else {
+        return false
+    }
+    let c = call.index()
+    let itself = Node.Var { var: v.calls[c].var, nullable: false }
+    v.calls[c].form == .Elvis && v.system.types.node(v.calls[c].ty) == itself
+}
+
+/// Adds what the expected type says, unless the operands rule it out. Then the
+/// call is solved without it, and the caller sees that the type doesn't fit.
+priv fn Solver.expect(mut v: Solver, call: CallId, mode: Mode) needs { Classes } {
+    let .Expected { ty: wanted, forced, last } = mode else {
+        return
+    }
+    let ty = v.calls[call.index()].ty
+    let takes = forced && v.takes_expected(call, wanted)
+    v.calls[call.index()].took_expected = takes
+    let unit = last && wanted == v.system.types.plain(ClassId.UNIT)
+    let _ = if takes || unit || v.is_exact(.Call(call)) {
+        v.system.allow_equal(ty, wanted, .ExpectedType)
+    } else {
+        v.system.allow(ty, wanted, .ExpectedType)
+    }
+}
+
+/// Whether the call gets exactly the expected type, so that a branch of type
+/// `Nothing` can't decide it. An elvis anywhere inside prevents that.
+priv fn Solver.takes_expected(mut v: Solver, call: CallId, wanted: TypeId) -> bool needs { Classes } {
+    let upper = v.system.types.upper(wanted)
+    if v.system.types.is_class(upper, ClassId.UNIT) || v.system.types.is_class(upper, ClassId.ANY) {
+        return false
+    }
+    if v.calls[call.index()].form == .NotNull && v.system.types.can_be_null(wanted) {
+        return false
+    }
+    for part in v.unsolved(call) {
+        if v.calls[part.index()].form == .Elvis {
+            return false
+        }
+    }
+    true
+}
+
+/// The call and the unsolved calls nested in it, outer ones first.
+priv fn Solver.unsolved(v: Solver, call: CallId) -> Vec<CallId> {
+    let found: Vec<CallId> = []
+    v.add_unsolved(call, mut found)
+    found
+}
+
+priv fn Solver.add_unsolved(v: Solver, call: CallId, mut into: Vec<CallId>) {
+    if v.is_done(call) {
+        return
+    }
+    into.push(call)
+    for operand in v.operands(call) {
+        if operand is .Call { call: inner } {
+            v.add_unsolved(inner, mut into)
+        }
+    }
+}
+
+priv fn Solver.solve(mut v: Solver, call: CallId, mode: Mode) needs { Classes } {
+    let ty = v.calls[call.index()].ty
+    let full = match mode {
+        .Independent | .Expected { forced: true, .. } => true
+        .Dependent | .Expected { .. } => v.system.extent_for(ty) == .Full
+    }
+    let order = [v.calls[part.index()].var for part in v.unsolved(call)]
+    v.system.complete(ty, order, if full { .Full } else { .Partial })
+    if full {
+        let solved = v.system.resolve(ty)
+        let around = v.system.widen(solved, .Internal)
+        v.finish(call, around)
+        if v.calls[call.index()].took_expected {
+            v.calls[call.index()].precise = v.precise_type(call)
+        }
+    }
+}
+
+/// Gives the call and everything nested in it their final types. All literals
+/// inside take the class that the type `around` of the outermost call wants.
+priv fn Solver.finish(mut v: Solver, call: CallId, around: TypeId) needs { Classes } {
+    let c = call.index()
+    let solved = v.system.resolve(v.calls[c].ty)
+    v.calls[c].ty = v.system.widen(solved, .Internal)
+    v.calls[c].done = true
+    for i in 0..v.calls[c].operands.len() {
+        match v.calls[c].operands[i] {
+            .Value { ty } => {
+                let settled = v.system.types.settle_literal(ty, .Some(around))
+                v.calls[c].operands[i] = .Value(settled)
+            }
+            .Call { call: inner } => {
+                if !v.is_done(inner) {
+                    v.finish(inner, around)
+                }
+            }
+        }
+    }
+}
+
+/// The common type of the branches, if it says more than the expected type.
+priv fn Solver.precise_type(mut v: Solver, call: CallId) -> Option<TypeId> needs { Classes } {
+    let ty = v.calls[call.index()].ty
+    let types: Vec<TypeId> = []
+    for operand in v.operands(call) {
+        types.push(v.type_of(operand))
+    }
+    if v.calls[call.index()].form == .NotNull {
+        types[0] = v.system.types.not_null(types[0])
+    }
+    let common = v.system.join(types)
+    let joined = v.system.widen(common, .Internal)
+    let unit = v.system.types.plain(ClassId.UNIT)
+    if joined != ty && joined != unit && v.system.is_subtype(.Strict, joined, ty) { .Some(joined) } else { .None }
+}
+
+/// The type `K` of an elvis can be null when the right side can't. The type
+/// is made as strict as the two sides allow.
+priv fn Solver.narrow_elvis(mut v: Solver, call: CallId) needs { Classes } {
+    let c = call.index()
+    let left = v.type_of(v.calls[c].operands[0])
+    let right = v.precise_type_of(v.calls[c].operands[1])
+    let ty = v.calls[c].ty
+    if v.type_of(v.calls[c].operands[1]) == v.system.types.nothing() {
+        v.calls[c].ty = v.system.types.not_null(left)
+    } else if v.system.types.as_var(ty).is_some() || !v.system.types.can_be_null(ty) {
+        return
+    } else if !v.system.types.can_be_null(right) {
+        v.calls[c].ty = v.system.types.not_null(ty)
+    } else if v.system.types.is_flexible(right) && !v.system.types.can_be_null(v.system.types.lower(right)) {
+        let low = v.system.types.not_null(v.system.types.lower(ty))
+        v.calls[c].ty = v.system.types.flexible(low, ty)
+    }
+}

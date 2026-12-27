@@ -1,4 +1,4 @@
-// MESSAGES:
+// MESSAGES: -Xcontext-parameters
 // Names in backticks with characters that the JVM doesn't allow.
 enum class Entry(val `a.b;`: Int) {
     First(1) { val `x>`: Int = 1; fun `y;z`() { println(object { val `in/side` = 1 }) } },
@@ -10,6 +10,9 @@ fun `f>`() {}
 class `C<x`
 object `T:`
 fun <`T/`> g(`p;`: Int, q: (`r]`: Int) -> Unit) {}
+val <`X:`> List<`X:`>.`<a.b1>`: Int get() = 1
+context(`w>`: Int) fun h() {}
+context(`w;`: Int) val `<no name provided>`: Int get() = 1
 var `<s>`: Int = 1; set(`v:`) { field = `v:` }
 
 fun local() {
@@ -18,6 +21,10 @@ fun local() {
     val (`d/`, `e.f/`) = 1 to 2; println(`d/` + `e.f/`)
     for (`g>` in 1..2) println(`g>`)
     for ((`h>`, i) in listOf(1 to 2)) println(`h>` + i)
+    for (`<element1>`: Any in 1..2) println(`<element1>`)
+    for (`<element2>`: Int in 1..2) println(`<element2>`)
+    val `<destructured1>` = 1; println(`<destructured1>`)
+    val n = context(`<this>`: Int) fun(`<hidden a.b>`: Int) = `<this>` + `<hidden a.b>`; println(n)
     val `j<` = 1; println(`j<`)
     fun `k>`(`l>`: Int) = `l>`
     val m = fun(`n>`: Int) = `n>`

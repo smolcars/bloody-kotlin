@@ -25,4 +25,12 @@ fun lambdas(work: Work, list: List<Int>) {
     val f: () -> Unit = { work.result() }; val g = { work.result() }; f(); g(); println(g)
 }
 
+fun first(): Int = 1
+fun second(): Int = 2
+fun guards(x: Any, flag: Boolean) {
+    x.let {
+        when (it) { is String -> return@let first(); is Int if (flag || return@let second()) -> 0; else -> 0 }
+    }
+}
+
 class Defaults(val a: Int = run { 1; 2 }) { fun f(b: Int = run { a; 2 }): Int = b; init { a; f() } }

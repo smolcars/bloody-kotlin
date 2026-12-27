@@ -348,6 +348,7 @@ def main():
         "TestHandles": "pass",
         "TestPaths": "pass",
         "TestProcess": "pass",
+        "TestFindProgram": "pass",
         "TestArchives": "pass",
         "TestProtocol": "pass",
         "TestNumbers": "pass",

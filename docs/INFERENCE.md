@@ -9,6 +9,8 @@ old code in [compiler/check](../compiler/check) still decides every type.
 - **One call form.** `if`, `when`, `try`, `?:` and `!!` are calls of three
   made-up functions, such as `fun <K> select(vararg branches: K): K`. They
   have no rules of their own beyond what K2 gives these functions.
+  One is that the branches say the type if a type variable got one that has no
+  values, such as `Int & String`.
 - **Generic calls.** `Solver.invoke` solves a call of a declared function in the
   same system. `Solver.choose` picks one of several functions first: it tries
   each in a trial and compares those that fit. Only the tests use both so far.

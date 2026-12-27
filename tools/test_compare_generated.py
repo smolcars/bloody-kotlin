@@ -69,7 +69,7 @@ class Generated(unittest.TestCase):
     def test_list_of_known_differences(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "known.tsv"
-            for bad in ("", "x\n", HEADER + "\na\tb\n"):
+            for bad in ("", "x\n", HEADER + "\na\tb\n", HEADER + "\na\tb\tc" * 2):
                 path.write_text(bad)
                 with self.assertRaises((ValueError, TypeError)):
                     read_known(path)

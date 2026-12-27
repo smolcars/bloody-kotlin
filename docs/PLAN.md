@@ -287,9 +287,9 @@ JetBrains' cases, the small programs, the generated ones and the package
 tests with their baselines. A changed row fails the check, better or worse. Changes to
 documentation alone don't start it.
 
-A run takes three and a half minutes (nine runner minutes) when the binaries
+A run takes three and a half minutes (eleven runner minutes) when the binaries
 are cached, so when neither the compiler nor its builder changed. A change to
 the compiler adds an optimized build of about eight minutes, twelve in all
-(24 runner minutes). Most of that is link-time optimization, which starts over
+(26 runner minutes). Most of that is link-time optimization, which starts over
 after any change. Release builds, server measurements and app tests stay
 local.

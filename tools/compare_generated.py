@@ -218,7 +218,7 @@ class Compilers:
             if code is None:
                 return SLOW
             if code:
-                return f"{REFUSED}: {output[:300]}"
+                return f"{REFUSED if code == 1 else CRASHED}: {output[:300]}"
             return re.sub(r"@[0-9a-f]+", "@", one_line(self.run(Path(scratch) / "out")))
 
 
@@ -233,7 +233,7 @@ def short(outcome):
 
 def read_known(path=KNOWN):
     header, *rows = path.read_text().splitlines()
-    if header != HEADER or any(row.count("\t") != 2 for row in rows):
+    if header != HEADER or any(row.count("\t") != 2 for row in rows) or len({row.split("\t")[0] for row in rows}) != len(rows):
         raise ValueError("Invalid list of known differences")
     return {row.split("\t")[0]: tuple(row.split("\t")[1:]) for row in rows}
 

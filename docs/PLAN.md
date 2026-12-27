@@ -57,7 +57,7 @@ this order:
 
    The steps:
    - [x] The checker reads annotation arguments as expressions, not as tokens.
-   - [ ] Both parsers build those expressions directly, without the tokens.
+   - [x] Both parsers build those expressions directly, without the tokens.
    - [ ] Switch, and delete the old parser, the fallback to the new one and
      the `KC_FRONTEND` setting.
 4. [ ] **Mechanical cleanup.** Remove trace calls, string tables, numbered

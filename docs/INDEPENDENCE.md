@@ -22,12 +22,12 @@ remain in history.
 | Unicode and text I/O | [text](../compiler/text) owns readers and writers. [Unicode](../compiler/text/unicode) defines identifier categories, whitespace, case mapping and simple folding. [Byte operations](../rt/text.blood) work on the runtime string representation. |
 | Compiler patterns | [Pattern matching](../rt/pattern) handles fixed compiler and verifier expressions. [Test selection](../compiler/harness/runner.blood) checks literal name filters separately. |
 | Byte buffers and input | [byteio](../compiler/byteio) owns buffers and cursors. [Scanning](../rt/scan.blood) and [UTF-8](../rt/utf8.blood) operate on borrowed bytes. |
-| Errors and streams | [failures](../compiler/failures) owns messages, joined errors and typed lookup. [streams](../compiler/streams) owns buffered I/O, line scanning and bounded reads from borrowed sources. |
+| Errors and streams | [failures](../compiler/failures) owns messages, joined errors and typed lookup. [streams](../compiler/streams) owns buffered I/O and line scanning. |
 | Files | [Directory walks](../compiler/files/walk.blood) take borrowed visitors. A callback receives the path, entry and error directly. [Directory copies](../compiler/files/copy.blood) and [file information](../compiler/files/info.blood) share the same entry and errors. |
 | Time and cancellation | [Clock values](../rt/clock) keep calendar and elapsed time separate. [Durations](../rt/duration) read and print intervals. [Timers and cancellation tokens](../compiler/schedule) govern deadlines and child processes. |
 | Shared state | [Locks and atomic cells](../rt/shared) refer to state in the traced heap. [Worker groups and caches](../compiler/parallel) coordinate publication, reuse and cleanup on panic. |
 | Host integration | [Paths](../rt/paths), [descriptors](../compiler/host/descriptors.blood), [environment snapshots](../compiler/host/environment.blood) and [child processes](../compiler/host/process.blood) |
-| Classpath archives | [ZIP and DEFLATE](../compiler/archive) read JARs and JDK images using [binary operations](../rt/binary). |
+| Classpath archives | [archive](../compiler/archive) reads JARs and the compressed resources of JDK images. The JARs of the verifier and the tests come from a [small writer](../compiler/harness/jar.blood). |
 | Server protocol | [protocol](../compiler/protocol) reads and writes JSON lines. The verifier owns [analysis record encoding](../compiler/analysis/records_test_.blood). |
 | Values of a type known only while running | [inspect](../compiler/inspect) reads the shared type tables. Tree copies, syntax comparison, printing and the tests use it. |
 | Cache keys and profiles | [fingerprint](../compiler/fingerprint) digests cache keys and incremental signatures. [profile](../compiler/profile) writes CPU and memory profiles. |
@@ -47,11 +47,10 @@ The checks reject a stale executable. Rebuild both after a compiler edit.
 
 An internal error lists the functions it happened in. Their names come from the
 executable's symbols, so the build keeps those. The `Go:` comments that are left
-in [archive](../compiler/archive), [javasrc](../compiler/javasrc) and
-[kmeta](../compiler/kmeta), which are being rewritten, give original locations.
-Callback numbers restart for each signature, so the same number means different functions in
-different dispatchers. Removing a type or callback
-leaves a gap and the numbers and offsets of the rest stay the same. The
+in [javasrc](../compiler/javasrc) and [kmeta](../compiler/kmeta), which are being
+rewritten, give original locations. Callback numbers restart for each signature,
+so the same number means different functions in different dispatchers. Removing a
+type or callback leaves a gap and the numbers and offsets of the rest stay the same. The
 [type table](../compiler/gen/data.blood) describes each layout. Keep
 both in step when changing a type. To find code without callers, run
 `blood show --callers` and start from both entry points. A function

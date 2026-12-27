@@ -121,6 +121,19 @@ public class Around extends Outer<Integer> {
     }
     public class Alias extends KAlias { public Inner read() { return new Inner(); } }
 }
+// FILE: p/InBox.java
+package p;
+public class InBox extends KBox<Integer>.KMid<String> {
+    public InBox(KBox<Integer> box) { box.super("in a box"); }
+    public Inner read() { return new Inner(); }
+}
+// FILE: p/InRawBox.java
+package p;
+// KPlain has no type parameters, but is raw where KBox is.
+public class InRawBox extends KBox.KPlain {
+    public InRawBox(KBox box) { box.super(); }
+    public Inner read() { return new Inner(); }
+}
 // FILE: p/JPairs.java
 package p;
 public class JPairs extends KOuter<String> {
@@ -135,6 +148,10 @@ package p
 open class KSame<U>(value: U) : Same<U>(value)
 typealias Words = List<String>
 open class KAlias : Same<Words>(listOf("alias"))
+open class KBox<T> {
+    open inner class KMid<U>(value: U) : Outer<U>(value)
+    open inner class KPlain : Outer<String>("in a raw box")
+}
 open class KOuter<A>(val value: A) {
     inner class Pair<B>(val second: B) { fun first(): A = value }
     inner class Plain { fun get(): A = value }
@@ -191,6 +208,8 @@ fun main() {
     println(typeOf(around.Kotlin().read().get()))
     println(typeOf(around.RawKotlin().read().get()))
     println(typeOf(around.Alias().read().get()))
+    println(typeOf(InBox(KBox()).read().get()))
+    println(typeOf(InRawBox(KBox<Int>()).read().get()))
     println(typeOf(JPairs().raw().second))
     println(typeOf(JPairs().given().first()) + typeOf(JPairs().given().second))
     println(typeOf(JPairs().plain().get()))

@@ -30,7 +30,7 @@ remain in history.
 | Classpath archives | [archive](../compiler/archive) reads JARs and the compressed resources of JDK images. The JARs of the verifier and the tests come from a [small writer](../compiler/harness/jar.blood). |
 | Server protocol | [protocol](../compiler/protocol) reads and writes JSON lines. |
 | Values of a type known only while running | [inspect](../compiler/inspect) reads the shared type tables. Tree copies, syntax comparison, printing and the tests use it. |
-| Cache keys and profiles | [fingerprint](../compiler/fingerprint) digests cache keys and incremental signatures. [profile](../compiler/profile) writes CPU and memory profiles. |
+| Cache keys and profiles | [fingerprint](../compiler/fingerprint) digests cache keys. [profile](../compiler/profile) writes CPU and memory profiles. |
 | Shared tables | [typeid](../compiler/typeid) names the type tags. [gen](../compiler/gen) holds startup data and maps callback numbers and interface methods to functions. |
 | Memory and host operations | [rt](../rt) implements handles, roots, goroutines, strings, maps and slices. |
 | Package tests and Kotlin harness | Tests live beside the package they exercise. [cmd/unittest](../compiler/cmd/unittest) selects a package. The [runner](../compiler/harness) executes it. [bench/conformance](../compiler/bench/conformance) runs Kotlin test data. |

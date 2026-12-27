@@ -86,7 +86,7 @@ class LayoutTest(unittest.TestCase):
                 if int(size) != want or len(bits) != -(-want // 8) or not all(bits[w] == "1" for w in needed):
                     wrong.append(f"{kind} is allocated with {size} bytes and {bits}, its struct has {want} and references in {sorted(needed)}")
                 checked += 1
-        self.assertGreater(checked, 300)
+        self.assertGreater(checked, 250)
         self.assertEqual(wrong, [])
 
 

@@ -1,4 +1,4 @@
-// MESSAGES: -Xcontext-parameters
+// MESSAGES: -Xcontext-parameters -Xcompanion-blocks
 // Names in backticks with characters that the JVM doesn't allow.
 enum class Entry(val `a.b;`: Int) {
     First(1) { val `x>`: Int = 1; fun `y;z`() { println(object { val `in/side` = 1 }) } },
@@ -13,6 +13,8 @@ fun <`T/`> g(`p;`: Int, q: (`r]`: Int) -> Unit) {}
 val <`X:`> List<`X:`>.`<a.b1>`: Int get() = 1
 context(`w>`: Int) fun h() {}
 context(`w;`: Int) val `<no name provided>`: Int get() = 1
+context(`v>`: Int) var both: Int get() = 1; set(v) {}
+class Block { companion { fun `f>`() { val `x>` = 1; println(`x>`) }; val `p>` = 1 } }
 var `<s>`: Int = 1; set(`v:`) { field = `v:` }
 
 fun local() {

@@ -36,18 +36,10 @@ struct Lambda {
     returned: u64 = 0
     /// A `return@call` without a value makes it a function that returns Unit.
     returns_unit: bool = false
+    /// The body uses a parameter that the lambda doesn't list.
     uses_unlisted: bool = false
-    /// Set when it is passed once more after `Solver.lambda_alone` checked it.
-    checked: Option<Checked> = Option.None
-}
-
-/// What an earlier check found out about a lambda.
-struct Checked {
-    body: Body
-    ty: TypeId
-    inputs: Vec<TypeId>
-    output: TypeId
-    receivers: Receivers
+    /// The lambda that this one passes once more, which was checked alone.
+    repeats: Option<LambdaId> = Option.None
 }
 
 /// What the body of a lambda gives, once it is checked.
@@ -58,9 +50,6 @@ pub struct Body {
     pub last: Option<Operand> = Option.None
     /// It has a `return@call` without a value.
     pub returns_unit: bool = false
-    /// It uses a parameter that the lambda doesn't list: `it`, `this` or a context
-    /// parameter.
-    pub uses_unlisted: bool = false
 }
 
 /// A call whose completion waits for the body of a lambda.
@@ -101,41 +90,50 @@ fn Solver.as_value(v: Solver, operand: Operand) -> Operand {
     if operand is .Lambda { lambda } && v.lambdas[lambda.index()].results.is_some() { .Value(v.lambdas[lambda.index()].ty) } else { operand }
 }
 
-/// The type of a branch by itself. A lambda has the type that it got alone.
-fn Solver.branch_type_of(v: Solver, operand: Operand) -> TypeId {
-    if operand is .Lambda { lambda } && v.lambdas[lambda.index()].checked is .Some(checked) { checked.ty } else { v.type_of(operand) }
+/// Notes that the lambda's body uses a parameter that the lambda doesn't list: `it`, `this`
+/// or a context parameter. Say so before the lambda is passed on.
+pub fn Solver.uses_unlisted(mut v: Solver, lambda: LambdaId) {
+    v.lambdas[lambda.index()].uses_unlisted = true
 }
 
-/// Prepares a lambda that was checked alone to be passed once more.
-priv fn Solver.renew(mut v: Solver, lambda: LambdaId) {
+/// Makes the lambda that a branching expression gets for one that was checked alone. It
+/// has the types of its listed parameters written, and `checked` stays as it is.
+fn Solver.repeat(mut v: Solver, checked: LambdaId) -> LambdaId {
+    let Lambda { shape, receivers, inputs, .. } = v.lambdas[checked.index()].clone()
+    let listed = inputs[receivers.count()..]
+    let params: Option<Vec<Option<TypeId>>> = if shape.params.is_some() { .Some([.Some(input) for input in listed]) } else { .None }
+    let again = v.lambda(LambdaShape { params, class: shape.class })
+    v.lambdas[again.index()].repeats = .Some(checked)
+    again
+}
+
+/// What the body of `lambda` gave, as finished values.
+priv fn Solver.known_body(v: Solver, lambda: LambdaId) -> Body {
     let l = lambda.index()
-    let Lambda { shape, receivers, ty, inputs, output, results, returned, returns_unit, uses_unlisted, .. } = v.lambdas[l].clone()
-    let values = [if value is .Call { .. } { Operand.Value(v.type_of(value)) } else { value } for value in results ?? []]
+    let values = [if value is .Call { .. } { Operand.Value(v.type_of(value)) } else { value } for value in v.results(lambda)]
+    let returned = v.lambdas[l].returned
     let last = if values.len() > returned { Option.Some(values[returned]) } else { Option<Operand>.None }
-    let body = Body { returned: values[..returned].to_vec(), last, returns_unit, uses_unlisted }
-    let hidden = receivers.count()
-    let params: Option<Vec<Option<TypeId>>> = if shape.params.is_some() { .Some([.Some(input) for input in inputs[hidden..]]) } else { .None }
-    v.lambdas[l] = Lambda {
-        shape: LambdaShape { params, class: shape.class },
-        ty,
-        inputs: [],
-        output,
-        results: .None,
-        checked: .Some(Checked { body, ty, inputs, output, receivers }),
-    }
+    Body { returned: values[..returned].to_vec(), last, returns_unit: v.lambdas[l].returns_unit }
 }
 
-/// Whether a lambda that is passed once more would get other parameters than its body
+/// Whether `lambda` gets other parameters than the body of `checked`, which it repeats,
 /// uses. An `it` counts even if it isn't used, as K2 has added it to the lambda by then.
-priv fn Solver.sees_others(v: Solver, lambda: LambdaId, checked: Checked) -> bool {
-    let l = lambda.index()
-    let now = v.lambdas[l].inputs
-    let other = v.lambdas[l].receivers != checked.receivers || now.len() != checked.inputs.len()
-    for i in 0..std.num.min(now.len(), checked.inputs.len()) {
-        other = other || !v.system.types.same(now[i], checked.inputs[i])
+priv fn Solver.sees_others(v: Solver, lambda: LambdaId, checked: LambdaId) -> bool {
+    let (now, before) = (lambda.index(), checked.index())
+    let has_it = v.lambdas[before].shape.params.is_none() && v.lambdas[before].inputs.len() == v.lambdas[before].receivers.count() + 1
+    if !has_it && !v.lambdas[before].uses_unlisted {
+        return false
     }
-    let has_it = v.lambdas[l].shape.params.is_none() && checked.inputs.len() == checked.receivers.count() + 1
-    other && (checked.body.uses_unlisted || has_it)
+    if v.lambdas[now].receivers != v.lambdas[before].receivers || v.lambdas[now].inputs.len() != v.lambdas[before].inputs.len() {
+        return true
+    }
+    let unlisted = v.lambdas[now].receivers.count() + (if has_it { 1 } else { 0 })
+    for i in 0..unlisted {
+        if !v.system.types.same(v.lambdas[now].inputs[i], v.lambdas[before].inputs[i]) {
+            return true
+        }
+    }
+    false
 }
 
 /// The function type `ty` for a lambda that lists all of its parameters, also the
@@ -193,7 +191,7 @@ pub fn Solver.answer(mut v: Solver, call: CallId, move body: Body) {
     }
     let Pause { extent, lambda, aside, .. } = move pause
     v.system.bring_back(move aside)
-    let Body { returned: given, last: ending, returns_unit, uses_unlisted } = move body
+    let Body { returned: given, last: ending, returns_unit } = move body
     let returned = [v.as_value(operand) for operand in given]
     let last = if ending is .Some(operand) { Option.Some(v.as_value(operand)) } else { ending }
     let l = lambda.index()
@@ -203,7 +201,6 @@ pub fn Solver.answer(mut v: Solver, call: CallId, move body: Body) {
     }
     v.lambdas[l].returned = returned.len()
     v.lambdas[l].returns_unit = returns_unit
-    v.lambdas[l].uses_unlisted = uses_unlisted
     v.lambdas[l].results = .Some(results)
     v.system.resume(v.order_of(call))
     let output = v.system.resolve(v.output(lambda))
@@ -266,9 +263,6 @@ priv fn Solver.drop_result(mut v: Solver, operand: Operand, output: TypeId) {
 /// Passes `lambda` to a parameter of the type `expected`.
 fn Solver.open_lambda(mut v: Solver, lambda: LambdaId, expected: TypeId) {
     let l = lambda.index()
-    if v.lambdas[l].results.is_some() {
-        v.renew(lambda)
-    }
     let ty = v.system.resolve(expected)
     if !v.system.stays_open(ty) {
         v.open_known(lambda, ty, false)
@@ -294,10 +288,10 @@ priv fn Solver.open_known(mut v: Solver, lambda: LambdaId, ty: TypeId, coerces: 
     v.lambdas[l].ty = ty
     v.lambdas[l].inputs = inputs
     v.lambdas[l].output = output
-    if v.lambdas[l].checked is .Some(checked) {
+    if v.lambdas[l].repeats is .Some(checked) {
         // As if the result type were written too.
-        v.system.require(checked.output, output, .Argument)
-        v.lambdas[l].output = checked.output
+        v.system.require(v.output(checked), output, .Argument)
+        v.lambdas[l].output = v.output(checked)
     }
 }
 
@@ -444,22 +438,22 @@ priv fn Types.own_type(mut t: Types, lambda: Lambda) -> TypeId {
     t.function(class, args, lambda.receivers)
 }
 
-/// Stops the completion of `call` until the body of `lambda` is checked. If it was
-/// checked before, the completion goes on with what that gave.
+/// Stops the completion of `call` until the body of `lambda` is checked. If it repeats a
+/// lambda, the completion goes on with what the body of that one gave.
 fn Solver.pause(mut v: Solver, call: CallId, extent: Extent, lambda: LambdaId) {
     let l = lambda.index()
     for i in 0..v.lambdas[l].inputs.len() {
         let found = v.system.resolve(v.lambdas[l].inputs[i])
         v.lambdas[l].inputs[i] = v.system.widen(found, .Unsettled)
     }
-    let known = v.lambdas[l].checked.clone()
+    let known = v.lambdas[l].repeats
     if known is .Some(checked) && v.sees_others(lambda, checked) {
         v.system.fail_shape(v.lambdas[l].ty)
     }
     let aside = v.system.set_aside()
     v.pauses.push(Pause { call, extent, lambda, aside })
     if known is .Some(checked) {
-        v.answer(call, checked.body)
+        v.answer(call, v.known_body(checked))
     }
 }
 

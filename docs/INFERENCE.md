@@ -73,7 +73,7 @@ that is still open. When the outermost call is done, `declared_type_of` and
 | --- | --- |
 | Supertypes, variance and bounds | Declared before anything is inferred, as `Types.next_missing` asks for them. Inference never calls the checker back. |
 | Types | Converted on the way in and out. The old checker's own handle is kept beside each ID, so a type that didn't change comes back as the same one. |
-| Lambdas | A lambda that is an argument goes to `Solver.invoke` or `Solver.choose`. Anywhere else it goes to `Solver.lambda_alone`, which gives the call that solves it. In a branch it is then passed on as an operand, and `Body.uses_unlisted` has to say whether its body uses `it`, `this` or a context parameter. The body isn't checked again. Before checking a body, `Solver.receivers` says which of its parameters are `this`. |
+| Lambdas | A lambda that is an argument goes to `Solver.invoke` or `Solver.choose`. Anywhere else it goes to `Solver.lambda_alone`, which gives the call that solves it. In a branch it is then passed on as an operand, and `Solver.uses_unlisted` has to be called before if its body uses `it`, `this` or a context parameter. The body isn't checked again. Before checking a body, `Solver.receivers` says which of its parameters are `this`. |
 | Smart casts, `when` that isn't exhaustive, `if` without `else` | The old checker decides them, as K2 does outside its solver. |
 
 The hard part is an operand that is itself a generic call, such as

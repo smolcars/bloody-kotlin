@@ -12,6 +12,11 @@ old code in [compiler/check](../compiler/check) still decides every type.
 - **Generic calls.** `Solver.invoke` solves a call of a declared function in the
   same system. `Solver.choose` picks one of several functions first: it tries
   each in a trial and compares those that fit. Only the tests use both so far.
+- **Lambdas.** Solving a call stops at a lambda once its parameter types are
+  known. `Solver.next_body` names it, the caller checks its body and gives the
+  values it can return to `Solver.answer`, and solving goes on. The calls in the
+  body share the system but not the errors of the call around them. Only the
+  tests use this so far.
 - **Open literals.** `1` has a type that stands for every integer class it
   fits. It takes a class when the outermost call is solved.
 - **One system.** An expression and everything nested in it share one list of
@@ -43,6 +48,7 @@ Types live in one arena and equal types have equal IDs. Nothing is on the
 | [modes](../compiler/infer/modes.blood) | `ResolutionMode.kt`, `FirControlFlowStatementsResolveTransformer.kt` |
 | [calls](../compiler/infer/calls.blood) | `FirSyntheticCallGenerator.kt`, `FirCallCompleter.kt`, `FirCallCompletionResultsWriterTransformer.kt` |
 | [functions](../compiler/infer/functions.blood) | `CreateFreshTypeVariableSubstitutorStage.kt`, `CollectTypeVariableUsagesInfo.kt` |
+| [lambdas](../compiler/infer/lambdas.blood) | `PostponedArgumentsAnalyzer.kt`, `ArgumentCheckingProcessor.kt`, `InferenceUtils.kt` |
 | [overloads](../compiler/infer/overloads.blood) | `ConeOverloadConflictResolver.kt`, `FlatSignature.kt` |
 | [emptiness](../compiler/infer/emptiness.blood) | `EmptyIntersectionTypeChecker.kt`, `CheckIncompatibleTypeVariableUpperBounds` in `ResolutionStages.kt` |
 
@@ -70,7 +76,9 @@ type it gets.
 
 ## Left out for now
 
-Lambdas, `@NoInfer`, raw and dynamic types, solving a variable by a
+Lambdas passed for a type variable, as in `run { { 1 } }`, or at the end of one
+that gives Unit, and those whose parameters only the body determines, as in
+`buildList { add(1) }`. All of these are refused. Also callable references, `@NoInfer`, raw and dynamic types, solving a variable by a
 bound that names it (`T : Comparable<T>`)
 and warnings about empty intersections. Comments marked `shortcut:` name the
 places in the code.

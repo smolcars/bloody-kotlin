@@ -8,32 +8,91 @@ pub enum Extent {
     Partial
 }
 
+/// A lambda whose body isn't checked, as the variables see it.
+pub struct Waiting {
+    /// The function type it is passed for.
+    ty: TypeId
+    inputs: Vec<TypeId>
+    output: TypeId
+}
+
 /// Solves variables one at a time, the readiest first. `order` lists the
 /// variables of the call and then those of the calls nested in it, and
-/// decides between equally ready ones.
-// shortcut: no lambda is analyzed between two variables, when calls with
-// lambdas move to this package.
-pub fn System.complete(mut s: System, result: TypeId, order: [VarId], extent: Extent) {
+/// decides between equally ready ones. Stops when the body of one of `lambdas`
+/// has to be checked first, and returns its index.
+// shortcut: a lambda can't say what its own parameters are, as in
+// `buildList { add(1) }`, when the calls in a body share this system with it.
+pub fn System.complete(mut s: System, result: TypeId, order: [VarId], lambdas: [Waiting], extent: Extent) -> Option<u64> {
     let full = extent == .Full
     s.completing = [var for var in order]
-    let kept = if full { [] } else { s.related_to(result) }
     if full {
         s.settle_own_forks()
     }
     s.open_forks = .Some(s.forks.len())
     defer { s.open_forks = .None }
-    while s.next_ready(order, kept) is .Some(var) {
+    loop {
+        if s.next_known(lambdas) is .Some(i) {
+            return .Some(i)
+        }
+        let kept = if full { [] } else { s.related_to(result, lambdas) }
+        let input = s.next_input(lambdas, kept)
+        let .Some(var) = (if input.is_some() { input } else { s.next_ready(order, kept) }) else {
+            break
+        }
         let ty = s.result_type(var)
         s.fix(var, ty)
     }
-    if full {
-        s.fail_unknown(order)
+    if !full {
+        return .None
     }
+    s.fail_unknown(order)
+    if lambdas.is_empty() { .None } else { .Some(0) }
 }
 
-/// The variables that `ty` mentions, and those linked to them by constraints
-/// in either direction.
-priv fn System.related_to(s: System, ty: TypeId) -> Vec<VarId> {
+/// The first lambda whose parameter types are solved.
+priv fn System.next_known(mut s: System, lambdas: [Waiting]) -> Option<u64> {
+    for i in 0..lambdas.len() {
+        let known = true
+        for input in lambdas[i].inputs {
+            let ty = s.resolve(input)
+            known = known && !s.types.has_var(ty)
+        }
+        if known {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// The next variable to solve for the parameters of a lambda, before any other.
+priv fn System.next_input(mut s: System, lambdas: [Waiting], kept: Vec<VarId>) -> Option<VarId> {
+    if lambdas.is_empty() {
+        return .None
+    }
+    let links = s.links()
+    for lambda in lambdas {
+        let related: Vec<VarId> = []
+        for var in s.unsolved_in(lambda.inputs) {
+            related.push(var)
+            related.append_copy(links[var.index()])
+        }
+        if s.next_ready(related, kept) is .Some(var) {
+            return .Some(var)
+        }
+    }
+    .None
+}
+
+priv fn System.unsolved_in(mut s: System, types: [TypeId]) -> Vec<VarId> {
+    let found: Vec<VarId> = []
+    for ty in types {
+        s.types.vars_in(s.resolve(ty), mut found)
+    }
+    found
+}
+
+/// For each variable, those that a constraint links it to in either direction.
+priv fn System.links(s: System) -> Vec<Vec<VarId>> {
     let links: Vec<Vec<VarId>> = [[] for _ in s.vars]
     for i in 0..s.vars.len() {
         if s.vars[i].fixed.is_some() {
@@ -47,6 +106,19 @@ priv fn System.related_to(s: System, ty: TypeId) -> Vec<VarId> {
                 links[i].push(other)
                 links[other.index()].push(owner)
             }
+        }
+    }
+    links
+}
+
+/// The variables that `ty` mentions, those linked to them, and those that the
+/// result of a lambda mentions if its parameters mention one of them.
+priv fn System.related_to(mut s: System, ty: TypeId, lambdas: [Waiting]) -> Vec<VarId> {
+    let links = s.links()
+    for lambda in lambdas {
+        let outputs = s.unsolved_in([lambda.output])
+        for var in s.unsolved_in(lambda.inputs) {
+            links[var.index()].append_copy(outputs)
         }
     }
     let related: Vec<VarId> = []
@@ -80,8 +152,9 @@ priv fn System.fail_unknown(mut s: System, order: [VarId]) {
 /// How much a call nested in another one is completed before the outer one.
 /// K2 completes it in full once each variable of its result has a constraint
 /// that settles it. A bare literal doesn't, because the outer call may still
-/// want another number class.
-pub fn System.extent_for(mut s: System, result: TypeId) -> Extent {
+/// want another number class. A `Nothing` doesn't either if one of `lambdas` can
+/// still say more.
+pub fn System.extent_for(mut s: System, result: TypeId, lambdas: [Waiting]) -> Extent {
     let seen: Set<Need> = Set.new()
     let types: Vec<TypeId> = [result]
     let next = 0
@@ -93,7 +166,7 @@ pub fn System.extent_for(mut s: System, result: TypeId) -> Extent {
             if !seen.insert(need) {
                 continue
             }
-            if !s.has_settling_constraint(need) {
+            if !s.has_settling_constraint(need, lambdas) {
                 return .Partial
             }
             for c in s.constraints(need.var) {
@@ -140,13 +213,15 @@ priv fn Variance.around(outer: Variance, inner: Variance) -> Variance {
     }
 }
 
-priv fn System.has_settling_constraint(s: System, need: Need) -> bool {
+priv fn System.has_settling_constraint(s: System, need: Need, lambdas: [Waiting]) -> bool {
+    let open = lambdas.any({ lambda => s.types.contains(lambda.ty, .Var(need.var)) })
     let literal = false
     let settled = false
     let settled_by_value = false
     for c in s.constraints(need.var) {
         let fits = c.kind == .Equal || c.kind == .Lower && !need.exact
-        if !fits || s.types.has_var(c.ty) {
+        let says_more = open && c.kind == .Lower && s.types.is_nothing(c.ty)
+        if !fits || says_more || s.types.has_var(c.ty) {
             continue
         }
         if s.types.is_literal(c.ty) {

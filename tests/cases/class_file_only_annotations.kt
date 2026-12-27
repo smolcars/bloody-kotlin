@@ -2,8 +2,15 @@
 import androidx.compose.runtime.Composable
 
 // What only compilers see: nullability and @Deprecated on the copies of a declaration, and none on what Java can't call.
-interface G<T> { val x: T; fun T.g(): T = this; context(c: T) fun f(x: T): T = x }
+interface G<T> { val x: T; fun T.g(): T = this; context(c: T) fun f(x: T): T = x; suspend fun su(t: T, n: String?): T = t }
 class Ctor(@get:Deprecated("old") override val x: String) : G<Any>
+interface Def<T> { @Deprecated("old") val d: T? get() = null; @Deprecated("old") var n: Int get() = 1; set(x) {} }
+class Bare(@Deprecated("old") override val x: String) : G<Any>
+class Defs : Def<String>, G<String> { @Deprecated("old") override val x: String = "a" }
+@JvmInline value class DefV(val s: String) : Def<String>
+interface Held<T> { val x: T }
+@JvmInline value class BareV(val s: String) : Held<String> { @Deprecated("old") override val x: String get() = s }
+@JvmInline value class ByV(val by: Defs) : Def<String> by by
 abstract class Contexts : G<String>
 interface Syn { @JvmSynthetic fun f(x: String): String = x; @get:JvmSynthetic val p: String get() = "" }
 class SynC : Syn
@@ -26,6 +33,6 @@ fun members(c: Class<*>): List<List<String>> {
 }
 
 fun main() {
-    for (c in listOf(Ctor::class, Contexts::class, SynC::class)) members(c.java).forEach(::println)
+    for (c in listOf(Ctor::class, Bare::class, Defs::class, DefV::class, BareV::class, ByV::class, Contexts::class, SynC::class)) members(c.java).forEach(::println)
     members(UiC::class.java).forEach { println(it[0] + it.filter { it.endsWith("Composable") }) }
 }

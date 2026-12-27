@@ -48,13 +48,14 @@ class Al { @kotlin.Throws(X::class) fun g() {}; @kotlin.jvm.Throws(X::class) fun
 data class Dt @Throws(X::class) constructor(val a: Int = 1)
 enum class En @Throws(X::class) constructor(val a: Int = 1) { A }
 class Kv @Throws(X::class) constructor(val v: V, val b: Int = 1)
+class Kp @Throws(X::class) private constructor(val v: V) { companion object { fun mk() = Kp(V(1)) } }
 class Ge : l.Ge<String>
 class Cp(@get:Throws(X::class) override val p: String) : l.Gp<Any>
 fun main() {
-    for (n in listOf("C", "C\$Companion", "I", "J1", "J2", "J3", "J4", "V", "W", "E", "G", "H", "I\$DefaultImpls", "l.K", "l.LKt", "S", "P", "O", "O2", "Prot", "Ob", "Cm", "Cm\$Companion", "Cc", "Cc\$Companion", "Ab", "St", "Al", "Dt", "En", "Kv", "Ge", "Cp", "MainKt")) {
+    for (n in listOf("C", "C\$Companion", "I", "J1", "J2", "J3", "J4", "V", "W", "E", "G", "H", "I\$DefaultImpls", "l.K", "l.LKt", "S", "P", "O", "O2", "Prot", "Ob", "Cm", "Cm\$Companion", "Cc", "Cc\$Companion", "Ab", "St", "Al", "Dt", "En", "Kv", "Kp", "Ge", "Cp", "MainKt")) {
         val c = Class.forName(n)
         println(n)
-        for (m in (c.declaredMethods.toList<java.lang.reflect.Executable>() + c.declaredConstructors).filter { !it.isSynthetic || n in listOf("Kv", "Ge", "Cp") }.sortedBy { it.toString() }) if (m.exceptionTypes.size > 0) println("  $m")
+        for (m in (c.declaredMethods.toList<java.lang.reflect.Executable>() + c.declaredConstructors).filter { !it.isSynthetic || n in listOf("Kv", "Kp", "Ge", "Cp") }.sortedBy { it.toString() }) if (m.exceptionTypes.size > 0) println("  $m")
     }
 }
 // FILE: lib/L.kt

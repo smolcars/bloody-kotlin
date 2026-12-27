@@ -23,7 +23,7 @@ import subprocess
 import tempfile
 import time
 
-from apps.artifacts import ROOT, workspace
+from apps.artifacts import ROOT, verified_origin, workspace
 from compare_cases import CaseRuntime, clean_output
 
 PRELUDE = ROOT / "tests/generated/Prelude.kt"
@@ -258,7 +258,11 @@ def main():
     args = parser.parse_args()
     if args.update_known and (args.base or args.compiler or args.statements or (args.seed, args.count) != (1, COUNT)):
         parser.error("--update-known records the default run")
-    binaries = [None, args.compiler or workspace() / "bin/bloody-kotlin", *([args.base] if args.base else [])]
+    binary = args.compiler
+    if binary is None:
+        binary = workspace() / "bin/bloody-kotlin"
+        verified_origin(workspace())
+    binaries = [None, binary, *([args.base] if args.base else [])]
     prelude = PRELUDE.read_text()
     statements = dict(enumerate(args.statements or generate(args.seed, args.count)))
     keys = list(statements)

@@ -9,43 +9,82 @@ pub struct Candidate {
     pub has_vararg: bool = false
     /// How many parameters get their default value.
     pub defaults: u64 = 0
+    /// It is declared in Java, or overrides a method that is.
+    pub is_java: bool = false
 }
 
 /// The candidates that the operands fit and of which none is more specific than
 /// the others: one if the call is clear, several if it is ambiguous. All have to
 /// come from the same scope. The operands aren't resolved again, and nothing in
 /// the system changes.
-///
-/// A function that takes a lambda for a functional interface counts as fitting, though
-/// `Solver.invoke` refuses it: without it, a call that is ambiguous could seem clear.
-// shortcut: whether a lambda fits a functional interface isn't known. A call with such
-// a candidate and another one counts as ambiguous, when `Solver.lambda` can be passed
-// for these.
 // shortcut: a lambda's result doesn't choose between candidates, and callable
 // references aren't seen, when those move to this package.
 pub fn Solver.choose(mut v: Solver, candidates: [Candidate], type_args: [TypeId], operands: [Operand]) -> Vec<u64> {
     assert v.system.trials == 0
-    let fitting: Vec<u64> = []
-    let doubtful: Vec<u64> = []
+    let fitting: Vec<Match> = []
+    let doubtful: Vec<Match> = []
     for i in 0..candidates.len() {
-        match v.fit_of(candidates[i].function, type_args, operands) {
-            .Good => fitting.push(i)
-            .Doubtful => doubtful.push(i)
+        let converted: Vec<bool> = [false for _ in operands]
+        match v.fit_of(candidates[i].function, type_args, operands, mut converted) {
+            .Good => fitting.push(Match { index: i, converted })
+            .Doubtful => doubtful.push(Match { index: i, converted })
             .None => {}
         }
     }
-    if fitting.is_empty() {
-        fitting = doubtful
+    v.system.best_of(candidates, if fitting.is_empty() { doubtful } else { fitting })
+}
+
+/// A candidate that the operands fit.
+priv struct Match {
+    index: u64
+    /// Which operands are converted to a functional interface.
+    converted: Vec<bool>
+}
+
+priv fn Match.converts(m: Match) -> bool {
+    m.converted.any({ is => is })
+}
+
+/// Follows K2's `chooseMaximallySpecificCandidates`.
+priv fn System.best_of(mut s: System, candidates: [Candidate], move among: Vec<Match>) -> Vec<u64> {
+    let left = move among
+    // A Kotlin function that takes a lambda for a Java interface comes last.
+    let kept = [m.clone() for m in left if !(m.converts() && s.types.is_kotlin_for_java(candidates[m.index]))]
+    if !kept.is_empty() {
+        left = kept
     }
-    if fitting.len() < 2 || fitting.any({ i => v.is_unsure_of(candidates[i].function, operands) }) {
-        return fitting
+    loop {
+        if left.len() < 2 {
+            return [m.index for m in left]
+        }
+        for prefer_plain in [false, true] {
+            if s.most_specific(candidates, left, prefer_plain, false) is .Some(best) {
+                return [best]
+            }
+        }
+        let plain = [m.clone() for m in left if !m.converts()]
+        if plain.is_empty() || plain.len() == left.len() {
+            break
+        }
+        left = plain
     }
-    for prefer_plain in [false, true] {
-        if v.system.most_specific(candidates, fitting, prefer_plain) is .Some(best) {
-            return [best]
+    if left.any({ m => m.converts() }) && s.most_specific(candidates, left, false, true) is .Some(best) {
+        return [best]
+    }
+    [m.index for m in left]
+}
+
+/// Whether a function from Kotlin has a parameter that is a functional interface from Java.
+priv fn Types.is_kotlin_for_java(mut t: Types, candidate: Candidate) -> bool {
+    if candidate.is_java {
+        return false
+    }
+    for param in candidate.function.params {
+        if t.method_type(param).is_some() && t.node(t.lower(param)) is .Class { class, .. } && t.declared(class).is_java {
+            return true
         }
     }
-    fitting
+    false
 }
 
 @derive(Copy, Eq)
@@ -57,20 +96,8 @@ priv enum Fit {
     Good
 }
 
-/// Whether a lambda among the operands might not fit though `fit_of` doesn't say so.
-priv fn Solver.is_unsure_of(v: Solver, function: Function, operands: [Operand]) -> bool {
-    for i in 0..operands.len() {
-        if !(operands[i] is .Lambda { .. }) {
-            continue
-        }
-        if v.system.types.may_take_lambda(function.params[i]) {
-            return true
-        }
-    }
-    false
-}
-
-priv fn Solver.fit_of(mut v: Solver, function: Function, type_args: [TypeId], operands: [Operand]) -> Fit {
+/// Notes in `converted` which operands are converted.
+priv fn Solver.fit_of(mut v: Solver, function: Function, type_args: [TypeId], operands: [Operand], mut converted: Vec<bool>) -> Fit {
     assert operands.len() == function.params.len()
     if !type_args.is_empty() && type_args.len() != function.type_params.len() {
         return .None
@@ -89,6 +116,10 @@ priv fn Solver.fit_of(mut v: Solver, function: Function, type_args: [TypeId], op
     let Opened { vars: own, params, .. } = v.system.open_function(function, type_args)
     vars.append_copy(own)
     for i in 0..operands.len() {
+        if v.converted(operands[i], params[i]) is .Some(method) {
+            converted[i] = true
+            params[i] = method
+        }
         match operands[i] {
             .Lambda { lambda } => v.system.try_lambda(v.lambdas[lambda.index()].shape, params[i])
             _ => v.pass_open(operands[i], params[i])
@@ -113,7 +144,7 @@ priv fn Solver.fit_of(mut v: Solver, function: Function, type_args: [TypeId], op
 
 /// Compares a lambda with `param` as far as K2 does before its body is checked.
 priv fn System.try_lambda(mut s: System, shape: LambdaShape, param: TypeId) {
-    if s.stays_open(param) || s.types.may_take_lambda(param) {
+    if s.stays_open(param) {
         return
     }
     if s.types.takes_plain_lambda(param) {
@@ -145,15 +176,15 @@ fn System.may_fit_open(mut s: System, shape: LambdaShape, param: TypeId) -> bool
 /// The candidate that is at least as specific as every other one. If several
 /// are, one without a vararg and with fewer defaults wins. With `prefer_plain`,
 /// a function without type parameters is more specific than one with.
-priv fn System.most_specific(mut s: System, candidates: [Candidate], among: [u64], prefer_plain: bool) -> Option<u64> {
+priv fn System.most_specific(mut s: System, candidates: [Candidate], among: [Match], prefer_plain: bool, declared: bool) -> Option<u64> {
     let best: Vec<u64> = []
     for i in among {
         let all = true
-        for other in among {
-            all = all && (i == other || s.is_as_specific(candidates[i], candidates[other], prefer_plain))
+        for j in among {
+            all = all && (i.index == j.index || s.is_as_specific(candidates, i, j, prefer_plain, declared))
         }
         if all {
-            best.push(i)
+            best.push(i.index)
         }
     }
     for i in best {
@@ -172,8 +203,12 @@ priv fn Candidate.is_as_simple(a: Candidate, b: Candidate) -> bool {
     if a.has_vararg != b.has_vararg { b.has_vararg } else { a.defaults <= b.defaults }
 }
 
-/// Whether whatever `a` takes could also be passed to `b`.
-priv fn System.is_as_specific(mut s: System, a: Candidate, b: Candidate, prefer_plain: bool) -> bool {
+/// Whether whatever `left` takes could also be passed to `right`. A functional interface
+/// that an operand is converted to counts as its method's function type. With `declared`,
+/// the interfaces are compared too.
+priv fn System.is_as_specific(mut s: System, candidates: [Candidate], left: Match, right: Match, prefer_plain: bool, declared: bool) -> bool {
+    let a = candidates[left.index]
+    let b = candidates[right.index]
     let generic = !a.function.type_params.is_empty()
     if prefer_plain && (generic || !b.function.type_params.is_empty()) {
         return !generic
@@ -186,10 +221,23 @@ priv fn System.is_as_specific(mut s: System, a: Candidate, b: Candidate, prefer_
     let Opened { params, .. } = s.open_function(b.function, [])
     let holds = true
     for i in 0..params.len() {
-        holds = holds && s.is_param_as_specific(a.function.params[i], params[i])
+        let specific = s.types.passed_as(a.function.params[i], left.converted[i])
+        let general = s.types.passed_as(params[i], right.converted[i])
+        holds = holds && s.is_param_as_specific(specific, general)
+    }
+    if declared {
+        for i in 0..params.len() {
+            if left.converted[i] && right.converted[i] {
+                holds = holds && s.is_param_as_specific(a.function.params[i], params[i])
+            }
+        }
     }
     s.roll_back(move trial)
     holds
+}
+
+priv fn Types.passed_as(mut t: Types, param: TypeId, converted: bool) -> TypeId {
+    if converted { t.method_type(param) ?? param } else { param }
 }
 
 priv fn System.is_param_as_specific(mut s: System, specific: TypeId, general: TypeId) -> bool {

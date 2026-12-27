@@ -38,6 +38,10 @@ interface Contract {
     @get:Throws(IllegalStateException::class) val abstractThrows: Int
 }
 
+interface Hidden {
+    @get:JvmSynthetic @set:JvmSynthetic var hidden: Int
+    @get:JvmSynthetic val withBody: Int get() = 1
+}
 interface WithDefault {
     @get:Throws(IllegalStateException::class) val withDefault: Int get() = 1
 }
@@ -81,6 +85,7 @@ fun main() {
     describe(Members::class.java)
     describe(Members.Companion::class.java)
     describe(Contract::class.java)
+    describe(Hidden::class.java)
     describe(WithDefault::class.java)
     describe(ByParameter::class.java)
     describe(ByDelegate::class.java)

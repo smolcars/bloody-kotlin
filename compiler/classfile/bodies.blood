@@ -105,18 +105,51 @@ priv fn Handles.body(mut h: Handles, b: jvm.Body, r: MethodReaderPtr, e: MethodE
     }
 }
 
-/// The frames by offset. Their lists are parts of one list, as in `jvm.Frames`.
+/// The frames by offset.
 priv fn Handles.frames(mut h: Handles, frames: jvm.Frames, descriptor: rt.Str) -> rt.Map<i64, FramePtr> needs { rt.Go } {
     let made = rt.Map.make<i64, FramePtr>(frames.list.len().to_i64())
-    let (locals, stacks) = (h.types(frames.locals, descriptor), h.types(frames.stacks, descriptor))
-    for f in frames.list { made.set(f.at.to_i64(), FramePtr.new_(Frame { Locals: part(locals, f.locals), Stack: part(stacks, f.stack) })) }
+    let locals = FrameLocals {}
+    for f in frames.list {
+        h.change_locals(mut locals, frames, f.last, descriptor)
+        let n = locals.types.len()
+        let stack = h.types(f.stack.of(frames.stacks), descriptor)
+        made.set(f.at.to_i64(), FramePtr.new_(Frame { Locals: if n == 0 { rt.Slice<Vtype> {} } else { locals.types.first(n) }, Stack: stack }))
+    }
     made
 }
 
-/// A part of a list, nil for none. It has no room behind it, so that appending to it copies it.
-priv fn part(types: rt.Slice<Vtype>, list: arena.List<jvm.VerificationType>) -> rt.Slice<Vtype> needs { rt.Go } {
-    let (start, end) = (list.start.to_i64(), (list.start + list.len).to_i64())
-    if start == end { rt.Slice<Vtype> {} } else { types.sub3(start, end, end) }
+/// The locals of a frame, and their types with one for each slot: those behind longs and
+/// doubles have none.
+priv struct FrameLocals { ids: Vec<arena.Id<jvm.Local>> = [], types: rt.Slice<Vtype> = rt.Slice<Vtype> {} }
+
+/// Goes on to the frame with this last local. What it has in common with the one before stays
+/// where it is, unless it adds other locals: earlier frames still have those behind it.
+priv fn Handles.change_locals(mut h: Handles, mut locals: FrameLocals, frames: jvm.Frames, last: Option<arena.Id<jvm.Local>>, descriptor: rt.Str) needs { rt.Go } {
+    let added: Vec<arena.Id<jvm.Local>> = []
+    let (count, slots) = (0u64, 0i64)
+    let next = last
+    while next is .Some(id) {
+        let local = id.of(frames.locals)
+        if local.count.to_u64() <= locals.ids.len() && locals.ids[local.count.to_u64() - 1].index == id.index {
+            count = local.count.to_u64()
+            slots = local.slots.to_i64()
+            break
+        }
+        added.push(id)
+        next = local.before
+    }
+    if count < locals.ids.len() {
+        locals.ids.truncate(count)
+        locals.types = locals.types.first(slots)
+    }
+    for i in 0..added.len() {
+        // The last one was found first.
+        let id = added[added.len() - 1 - i]
+        let typ = id.of(frames.locals).typ
+        locals.ids.push(id)
+        locals.types = locals.types.push(h.verification_type(typ, descriptor))
+        if typ is .Long | .Double { locals.types = locals.types.push(Vtype {}) }
+    }
 }
 
 priv fn Handles.types(mut h: Handles, types: [jvm.VerificationType], descriptor: rt.Str) -> rt.Slice<Vtype> needs { rt.Go } {
@@ -207,22 +240,30 @@ priv fn Handles.loadable(mut h: Handles, constant: jvm.Loadable) -> Const needs 
     }
 }
 
-test "a frame's locals end where those of another one start" {
+test "frames share the locals that they have in common" {
     provide { std.Unsafe, rt.C } {
         let t = rt.boot("", 0)
         provide { rt.Thread.Live(t) } {
-            let (none, one, two) = (arena.List<jvm.VerificationType> {}, arena.List<jvm.VerificationType> { len: 1 }, arena.List<jvm.VerificationType> { start: 1, len: 2 })
+            let first: Option<arena.Id<jvm.Local>> = .Some(arena.Id { index: 0 })
             let frames = jvm.Frames {
-                locals: [.Int, .Long, .Top],
-                list: [jvm.Frame { at: at, locals: locals, stack: none } for (at, locals) in [(0u64, none), (4, one), (6, one), (9, two), (12, none)]],
+                // An int with a long behind it, or a float.
+                locals: [
+                    jvm.Local { typ: .Int, before: .None, count: 1, slots: 1 }, jvm.Local { typ: .Long, before: first, count: 2, slots: 3 },
+                    jvm.Local { typ: .Float, before: first, count: 2, slots: 2 },
+                ],
+                list: [jvm.Frame { at: at, last: if last < 3 { .Some(arena.Id { index: last }) } else { .None }, stack: arena.List {} }
+                    for (at, last) in [(0u64, 3u32), (4, 0), (6, 1), (8, 0), (9, 2), (12, 3), (15, 1)]],
             }
             let h = Handles.of_method(rt.Slice.nil<u8>(), jvm.Pool { bytes: b"", starts: [] })
             let made = h.frames(frames, rt.Str {})
-            assert made.len() == 5
-            for (at, wanted) in [(0i64, 0i64), (4, 1), (6, 1), (9, 2), (12, 0)] { assert made.get(at).Locals().len() == wanted }
-            assert made.get(0).Locals().is_nil() && made.get(4).Locals().at(0).tag == 1 && made.get(9).Locals().at(0).tag == 4
-            let more = made.get(4).Locals().push(Vtype { tag: 2 })
-            assert more.at(1).tag == 2 && made.get(9).Locals().at(0).tag == 4
+            assert made.len() == 7
+            for (at, wanted) in [(0i64, 0i64), (4, 1), (6, 3), (8, 1), (9, 2), (12, 0), (15, 3)] { assert made.get(at).Locals().len() == wanted }
+            assert made.get(0).Locals().is_nil() && made.get(4).Locals().at(0).tag == 1
+            assert made.get(6).Locals().at(1).tag == 4 && made.get(6).Locals().at(2).tag == 0 && made.get(9).Locals().at(1).tag == 2
+            assert made.get(6).Locals().start() == made.get(8).Locals().start()
+            // Nobody can write behind a frame's own locals.
+            let more = made.get(8).Locals().push(Vtype { tag: 3 })
+            assert more.at(1).tag == 3 && made.get(6).Locals().at(1).tag == 4
         }
     }
 }

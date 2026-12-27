@@ -13,8 +13,9 @@ class Three
 @Bin(1) @Bin(2) class B
 @Src(1) @Src(2) class S
 @Jav("1") @Jav("2") class J
+@Low("1") @Low("2") class K
 fun main() {
-    for (c in listOf(Three::class, One::class, Two::class, Mine::class, B::class, S::class, J::class)) {
+    for (c in listOf(Three::class, One::class, Two::class, Mine::class, B::class, S::class, J::class, K::class)) {
         println(c.java.annotations.filter { it.annotationClass.simpleName != "Metadata" })
     }
     println(Three::class.java.getAnnotationsByType(Starter::class.java).map { it.name })
@@ -33,3 +34,8 @@ package l;
 import java.lang.annotation.*;
 @Repeatable(Jav.List.class) @Retention(RetentionPolicy.RUNTIME)
 public @interface Jav { String value(); @Retention(RetentionPolicy.RUNTIME) @interface List { Jav[] value(); } }
+// FILE: lib/Low.java
+package l;
+import java.lang.annotation.*;
+@Repeatable(Low.List.class) @Retention(RetentionPolicy.CLASS)
+public @interface Low { String value(); @Retention(RetentionPolicy.RUNTIME) @interface List { Low[] value(); } }

@@ -59,6 +59,18 @@ and call plain functions, as `Outside` in
 nothing that it calls leads back to the `provide`. To see the check's time,
 run `blood build --self-profile` and read the line `access`.
 
+## Closures
+
+Blood 0.0.23 can pass a closure on but not store one. Replace a callback in a
+struct by an enum with a case for each, as `Lvalue` in
+[codegen](../compiler/codegen/lvalue.blood) does. Some structs still hold an
+`rt.Func`, a number that a table turns into a function.
+
+`blood check` accepts a closure that directly calls the function it is written
+in, but `blood build` can refuse it with `bad_callback`. Put a small function in
+between, as [`approxArgs`](../compiler/check/anon.blood) is. So build after a
+change to closures. `blood check` alone doesn't prove that they compile.
+
 ## Server mode
 
 With `-serve` the compiler reads one JSON array of arguments per line and

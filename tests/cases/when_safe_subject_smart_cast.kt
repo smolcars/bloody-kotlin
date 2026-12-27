@@ -18,7 +18,8 @@ class B : Base()
 class Ha(val s: Any)
 // h.s is an Any: A? and B meet in Base, not in Base?.
 fun g(h: Ha?): Base { when (h?.s) { is A?, is B -> if (h != null) return h.s; else -> {} }; return A() }
+fun g1(h: Ha?): Base { when (h?.s) { is A? -> if (h != null) return h.s; else -> {} }; return B() }
 fun main() {
-    println(g(Ha(B()))::class.simpleName)
+    println(g(Ha(B()))::class.simpleName + g1(Ha(A()))::class.simpleName)
     for (h in listOf(H(Ci(3)), H(Cj()), H(Sq(1), H(Ci(4))), H(T3(1)), H(No), H(null), null)) println(listOf(a(h), b(h), c(h), e(h), f(h)))
 }

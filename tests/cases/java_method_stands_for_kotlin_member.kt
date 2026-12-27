@@ -1,0 +1,58 @@
+// A Java method that overrides a Kotlin member is that member for a Kotlin class below it: with a parameter of another
+// nullability, and as the accessor of a property that an interface has too.
+// FILE: org/jetbrains/annotations/NotNull.java
+package org.jetbrains.annotations;
+
+public @interface NotNull {}
+// FILE: J.java
+import org.jetbrains.annotations.NotNull;
+
+public class J extends K {
+    @Override public String any(@NotNull Object a) { return "java" + a; }
+    @Override public String two(@NotNull Object a, Object b) { return "java" + a + b; }
+}
+// FILE: Impl.java
+public class Impl implements G<Integer> {
+    private Integer f = 1;
+    public Integer getFoo() { return f; }
+    public void setFoo(Integer x) { f = x; }
+    public Integer getBar() { return 7; }
+}
+// FILE: Main.kt
+open class K {
+    open fun any(a: Any?) = "any$a"
+    open fun two(a: Any?, b: Any?) = "two$a$b"
+}
+
+class NonNull : J() {
+    override fun any(a: Any) = "nonnull$a"
+    override fun two(a: Any, b: Any?) = "nonnull$a$b"
+}
+
+class Nullable : J() {
+    override fun any(a: Any?) = "nullable$a"
+}
+
+interface G<T> {
+    var foo: T
+    val bar: T
+}
+
+interface C : G<Int> {
+    override var foo: Int
+    override val bar: Int
+}
+
+class Both : C, Impl()
+class Swapped : Impl(), C
+open class Below : Impl()
+class Further : Below(), C
+
+fun main() {
+    val all = listOf<K>(K(), J(), NonNull(), Nullable())
+    println(all.map { it.any(1) + it.two(2, null) })
+    for (c in listOf<C>(Both(), Swapped(), Further())) {
+        c.foo += 5
+        println("${c.foo} ${c.bar} ${(c as G<Int>).foo} ${(c as Impl).foo}")
+    }
+}

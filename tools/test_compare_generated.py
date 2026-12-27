@@ -47,16 +47,19 @@ class Generated(unittest.TestCase):
                 if refused:
                     return 1, f"/x/Main.kt:{refused[0]}:5: no\n/x/Main.kt:1:1: warning: w"
                 self.keys = [line.split()[1][1:] for line in lines if line.startswith("class T")]
-                return (2, "panic") if any("crash" in line for line in lines) else (0, "")
+                together = all(any(word in line for line in lines) for word in ("left", "right"))
+                return (2, "panic") if together or any("crash" in line for line in lines) else (0, "")
 
             def run(self, out):
-                return "".join(f"\n#{key} Long {i};" for key in self.keys for i in (1, 2))
+                return "".join(f"\n#{key} Long  {i};" for key in self.keys for i in (1, 2))
 
         with tempfile.TemporaryDirectory() as tmp:
             fake = Fake.__new__(Fake)
             with patch.dict(os.environ, TMPDIR=tmp):
                 found = fake.outcomes("ours", "prelude", {0: "good", 1: "bad", 2: "crash", 3: "good"})
-        self.assertEqual(found, {0: "Long 1; | Long 2;", 1: f"{REFUSED}: no", 2: "crashed: panic", 3: "Long 1; | Long 2;"})
+                together = fake.outcomes("ours", "prelude", {0: "good", 1: "left", 2: "right"})
+        self.assertEqual(found, {0: "Long  1; | Long  2;", 1: f"{REFUSED}: no", 2: "crashed: panic", 3: "Long  1; | Long  2;"})
+        self.assertEqual([key for key, outcome in together.items() if outcome == "crashed: panic"], [1])
 
     def test_places(self):
         text, places = program("one\ntwo", {7: "p(1)"})

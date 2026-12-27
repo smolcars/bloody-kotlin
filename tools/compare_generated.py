@@ -9,8 +9,8 @@ The default run is the one CI makes. tests/generated/known.tsv lists its differe
 fails, and so does one that is gone, until --update-known records it.
 
 For a longer search raise --count or change --seed. About one statement in fifty differs already, so
-give the compiler from before a change as --base: then only what that one got right counts. Statements
-given as arguments run instead of generated ones.
+give the compiler from before a change as --base: then a difference that it has too doesn't count.
+Statements given as arguments run instead of generated ones.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -188,23 +188,24 @@ class Compilers:
                           for line, message in re.findall(r"Main\.kt:(\d+):\d+: (?!warning)(.*)", output)}
                 if None in errors:
                     raise ValueError(f"{binary or 'JetBrains'} refused the prelude: {errors[None]}")
-                if errors:
+                if errors and code == 1:
                     found.update({key: f"{REFUSED}: {message}" for key, message in errors.items()})
                     left = {key: text for key, text in left.items() if key not in errors}
-                elif len(left) == 1:
-                    # Slow or a crash. Neither names a line.
-                    found[next(iter(left))] = SLOW if code is None else f"{CRASHED}: {output[:300]}"
-                    left = {}
-                else:
-                    keys = list(left)
+                    continue
+                # Slow or a crash. Neither names a line, so look for the statement in each half.
+                failure = SLOW if code is None else f"{CRASHED}: {output[:300]}"
+                keys, parts = list(left), {}
+                if len(keys) > 1:
                     for half in (keys[:len(keys) // 2], keys[len(keys) // 2:]):
-                        found.update(self.outcomes(binary, prelude, {key: left[key] for key in half}))
-                    return found
+                        parts.update(self.outcomes(binary, prelude, {key: left[key] for key in half}))
+                if not any(short(outcome) in (SLOW, CRASHED) for outcome in parts.values()):
+                    parts[keys[0]] = failure  # Only the statements together do it.
+                return {**found, **parts}
             if left:
                 printed = {key: [] for key in left}
                 for part in self.run(out).split("\n#")[1:]:
                     key, _, rest = part.partition(" ")
-                    printed[int(key)].append(" ".join(rest.split()))
+                    printed[int(key)].append(one_line(rest))
                 found.update({key: " | ".join(parts) if len(parts) == 2 else f"died: {parts}" for key, parts in printed.items()})
         return found
 
@@ -218,7 +219,11 @@ class Compilers:
                 return SLOW
             if code:
                 return f"{REFUSED}: {output[:300]}"
-            return re.sub(r"@[0-9a-f]+", "@", " ".join(self.run(Path(scratch) / "out").split()))[:300]
+            return re.sub(r"@[0-9a-f]+", "@", one_line(self.run(Path(scratch) / "out")))
+
+
+def one_line(text):
+    return text.replace("\\", "\\\\").replace("\n", "\\n").replace("\t", "\\t")
 
 
 def short(outcome):
@@ -251,7 +256,7 @@ def main():
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--count", type=int, default=COUNT, help=f"Statements to generate (default: {COUNT})")
     parser.add_argument("--compiler", type=Path, help="Another build of our compiler")
-    parser.add_argument("--base", type=Path, help="An older build. Only what it got right counts")
+    parser.add_argument("--base", type=Path, help="An older build. A difference that it has too doesn't count")
     parser.add_argument("--no-cache", action="store_true", help="Run JetBrains again without its cache")
     parser.add_argument("--update-known", action="store_true", help="Record the differences of this run as known")
     parser.add_argument("-j", "--jobs", type=int, default=4)
@@ -281,11 +286,13 @@ def main():
     different, new, changed = judge(results, known)
     if args.base:
         changed = [name for name in changed if name in different]
-    if args.statements:
-        new = list(results)
-    for name in new + changed:
+    for name in list(results) if args.statements else new + changed:
         reference, blood, *_ = results[name]
-        print(f"{'new' if name in new else 'changed' if name in different else 'gone'}: {name}\n  jetbrains {reference}\n  ours      {blood}")
+        if name in different:
+            kind = "new" if name in new else "changed" if name in changed else "known"
+        else:
+            kind = "gone" if name in changed else "same"
+        print(f"{kind}: {name}\n  jetbrains {reference}\n  ours      {blood}")
     refused = sum(short(outcomes[0]) == REFUSED for outcomes in results.values())
     print(f"{len(results)} programs in {time.monotonic() - start:.0f} s, {refused} refused by JetBrains. "
           f"{len(different)} differ, {len(new)} of them new. {len(changed)} known ones changed.")

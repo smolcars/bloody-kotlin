@@ -121,7 +121,9 @@ def build(work, target, clean=False):
     for name in ("home", "tmp", "bin", "stage"):
         (work / name).mkdir(exist_ok=True)
     isolate(work)
-    os.environ.update(BLOOD_JOBS="4", CLANG_MODULE_CACHE_PATH=str(work / "cache/clang"))
+    # rt/trace.blood reads the names of functions after a panic. --symbols would add the debug
+    # information, which makes the build much slower.
+    os.environ.update(BLOOD_JOBS="4", BLOOD_KEEP_SYMS="1", CLANG_MODULE_CACHE_PATH=str(work / "cache/clang"))
     stage = stage_root / target
     stamp_path = stage_root / f"{target}.stamp"
     with _stage_lock(stage_root / f"{target}.lock") as lock_fd:

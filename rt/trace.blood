@@ -1,5 +1,5 @@
-/// Translated kc frames on the current runtime thread. Go library and
-/// runtime helpers have no entry. Each record is immutable program text.
+/// Which goroutine runs, and the names of the functions that it is in. The names come from the
+/// program's own symbols and only cost something when a program asks for them, after a panic.
 namespace rt
 
 /// Pool workers run many goroutines. Only recovery helpers inherit an ID.
@@ -7,54 +7,237 @@ priv fn start_goroutine() needs { Go } {
     store<u64>(tb(TB_GOID), atomic_add_u64(ST_GOID, 1))
 }
 
-@inline(always)
-pub fn trace_push(name: Str) needs { Go } {
-    let slot = tb(TB_TRACE)
-    store<Slice<Str>>(slot, load<Slice<Str>>(slot).push(name))
+pub fn goroutine_id() -> u64 needs { Go } { load<u64>(tb(TB_GOID)) }
+
+/// The ID on the first line, then a line for each function, the innermost first. A function that
+/// the compiler inlined has no line of its own.
+@cold
+pub fn stack_bytes() -> Slice<u8> needs { Go } {
+    let text = Str.of("goroutine ").concat3(Str.from_i64(goroutine_id().to_i64()), Str.of(" [running]:\n"))
+    text.concat(caller_names()).bytes()
 }
 
-@inline(always)
-@overflow(wrap)
-pub fn trace_pop() needs { Go } {
-    let slot = tb(TB_TRACE)
-    let frames = load<Slice<Str>>(slot)
-    frames.len -= 1
-    store<Slice<Str>>(slot, frames)
-}
+priv const MAX_FRAMES: u64 = 128
 
-/// The checker uses the leading ID for its reentrant inference lock.
-@overflow(wrap)
-priv fn current_stack(limit: i64) -> Str needs { Go } {
-    let id = load<u64>(tb(TB_GOID)).to_i64()
-    let text = Str.of("goroutine ").concat3(Str.from_i64(id), Str.of(" [running]:\n"))
-    let frames = load<Slice<Str>>(tb(TB_TRACE))
-    let i = frames.len.to_i64()
-    while i > 0 && text.len() < limit {
-        i -= 1
-        text = text.concat(frames.at(i))
+/// The functions of this thread, and then of those that wait to recover from its panic.
+@cold
+priv fn caller_names() -> Str needs { Go } {
+    let frames: [u64; 128] = [0; 128]
+    let names = if std.os.target() is .Linux {
+        let n = return_addresses(C.frame_address(0).raw(), mut frames)
+        elf_names(frames[0..n])
+    } else if std.os.target() is .MacOs {
+        let n = C.backtrace(mut frames, MAX_FRAMES.to_i32())
+        dyld_names(frames[0..n.to_u64()])
+    } else {
+        // shortcut: no names on Windows, add them when the compiler runs there
+        Str.empty()
     }
-    text
+    names.concat(parent_names())
 }
 
-pub fn stack_bytes() -> Slice<u8> needs { Go } { current_stack(STR_MAX.to_i64()).bytes() }
-
-pub fn stack_into(dst: Slice<u8>, all: bool) -> i64 needs { Go } {
-    if all { panic(Str.of("runtime.Stack: all goroutines unavailable")) }
-    dst.copy_from(current_stack(dst.len.to_i64()).unsafe_bytes())
+/// Follows the frame pointers, which every function of the program keeps, from the one at `frame`. A
+/// function of the C library may use that register for something else, so its frame is the last one.
+@cold
+@overflow(wrap)
+priv fn return_addresses(frame: u64, mut frames: [u64]) -> u64 needs { Go } {
+    let at = frame
+    let n: u64 = 0
+    if std.os.target() is .Linux {
+        // AT_ENTRY lies in the program.
+        let program = file_base(C.getauxval(9))
+        if program == 0 { return 0 }
+        while n < frames.len() {
+            frames[n] = raw<u64>(at + 8)
+            n += 1
+            if file_base(frames[n - 1]) != program { break }
+            at = raw<u64>(at)
+        }
+    }
+    n
 }
 
-/// Register a compiler call before its first allocation. Collection must
-/// never cross an unrooted caller, including one that is building its trace.
+/// Where the program or library that contains an address was loaded.
+@cold
+priv fn file_base(at: u64) -> u64 needs { Go } {
+    // Dl_info: the file, its base, the symbol's name and its address.
+    let info: [u64; 4] = [0; 4]
+    if std.os.target() is .Linux {
+        if C.dladdr(at, mut info) == 0 { return 0 }
+    }
+    info[1]
+}
+
+@cold
+@overflow(wrap)
+priv fn dyld_names(frames: [u64]) -> Str needs { Go } {
+    let out = Str.empty()
+    if std.os.target() is .MacOs {
+        for at in frames {
+            // Dl_info: the file, its base, the symbol's name and its address.
+            let info: [u64; 4] = [0; 4]
+            if C.dladdr(at - 1, mut info) != 0 && info[2] != 0 {
+                out = out.concat(function_line(info[2], ~0u64))
+            }
+        }
+    }
+    out
+}
+
+/// Reads the symbol table of the running program. dladdr would only know exported functions.
+@cold
+@overflow(wrap)
+priv fn elf_names(frames: [u64]) -> Str needs { Go } {
+    let out = Str.empty()
+    if std.os.target() is .Linux {
+        let fd = C.open_early("/proc/self/exe\0", 0)
+        if fd < 0 { return out }
+        defer { let _ = C.close_early(fd) }
+        let size = C.lseek_early(fd, 0, 2)
+        // PROT_READ, MAP_PRIVATE
+        let file = if size < 64 { 0u64 } else { C.mmap(0, size.to_u64(), 1, 2, fd, 0) }
+        if file == 0 || file > 0xffff_ffff_ffff_f000 { return out }
+        defer { let _ = C.munmap(file, size.to_u64()) }
+        // AT_ENTRY less the entry point in the file is where the program was loaded.
+        out = file_names(frames, C.getauxval(9) - raw<u64>(file + 24), file, size.to_u64())
+    }
+    out
+}
+
+/// The program at `file` runs although nothing has checked its symbols: a damaged table names nothing.
+@cold
+@overflow(wrap)
+priv fn file_names(frames: [u64], base_: u64, file: u64, size: u64) -> Str needs { Go } {
+    let sections = raw<u64>(file + 40)
+    let count = raw<u16>(file + 60).to_u64()
+    if !inside(sections, count * 64, size) { return Str.empty() }
+    for i in 0..count {
+        let section = file + sections + i * 64
+        // SHT_SYMTAB, and the section with its names.
+        if raw<u32>(section + 4) != 2 || raw<u32>(section + 40).to_u64() >= count { continue }
+        let names = file + sections + raw<u32>(section + 40).to_u64() * 64
+        let (symbols, bytes) = (raw<u64>(section + 24), raw<u64>(section + 32))
+        let (strings, length) = (raw<u64>(names + 24), raw<u64>(names + 32))
+        if inside(symbols, bytes, size) && inside(strings, length, size) {
+            // A program has one table. More of them would only be read again.
+            return symbol_names(frames, base_, file + symbols, bytes / 24, file + strings, length)
+        }
+    }
+    Str.empty()
+}
+
+priv fn inside(from: u64, bytes: u64, size: u64) -> bool { from <= size && bytes <= size - from }
+
+@cold
+@overflow(wrap)
+priv fn symbol_names(frames: [u64], base_: u64, symbols: u64, count: u64, strings: u64, length: u64) -> Str needs { Go } {
+    let found: [u64; 128] = [0; 128]
+    for i in 0..count {
+        let symbol = symbols + i * 24
+        // STT_FUNC
+        if raw<u8>(symbol + 4) & 15 != 2 { continue }
+        let start = raw<u64>(symbol + 8)
+        for k in 0u64..frames.len() {
+            // A return address can be the first one after a function that ends with a call.
+            // Addresses outside the program belong to the C library, whose names aren't here.
+            if frames[k] - base_ - 1 - start < raw<u64>(symbol + 16) {
+                found[k] = strings + raw<u32>(symbol).to_u64()
+            }
+        }
+    }
+    let out = Str.empty()
+    for k in 0u64..frames.len() {
+        if found[k] != 0 { out = out.concat(function_line(found[k], strings + length)) }
+    }
+    out
+}
+
 @inline(always)
-pub fn enter_call(name: Str) needs { Go } {
-    gc_enter()
-    trace_push(name)
+priv fn raw<T: std.Copy>(at: u64) -> T needs { std.Unsafe } { std.ffi.Ptr.from_raw<T>(at).read() }
+
+/// "blood$compiler_check.CheckerPtr.inferProp_74c3...$2ece...", which starts at `at` and ends
+/// before `limit`, is "check.CheckerPtr.inferProp". The numbers tell generic instances apart.
+/// A longer name than any in the program comes from a damaged table and is cut.
+@cold
+@overflow(wrap)
+priv fn function_line(at: u64, limit: u64) -> Str needs { Go } {
+    let n: u64 = 0
+    while n < 1024 && at + n < limit && raw<u8>(at + n) != 0 { n += 1 }
+    let h = addr(raw_bytes(n))
+    for i in 0..n { store<u8>(h + i, raw<u8>(at + i)) }
+    let name = Str.lit(h, n)
+    let prefix = Str.of("blood$")
+    if name.has_prefix(prefix) {
+        name = name.from(prefix.len())
+        let end = name.len()
+        while end > 0 && name.at(end - 1) != '$' { end -= 1 }
+        if end > 0 { name = name.sub(0, end - 1) }
+        end = name.len()
+        while end > 0 && is_hex(name.at(end - 1)) { end -= 1 }
+        if end > 0 && name.at(end - 1) == '_' && name.len() - end >= 16 { name = name.sub(0, end - 1) }
+        let start: i64 = 0
+        while start < name.len() && name.at(start) != '_' && name.at(start) != '.' { start += 1 }
+        if start < name.len() && name.at(start) == '_' { name = name.from(start + 1) }
+    }
+    name.concat(Str.of("\n"))
 }
 
-/// Pair with enter_call in a defer. Scratch space and deferred callbacks
-/// must finish before the trace and collection boundary disappear.
-@inline(always)
-pub fn leave_call() needs { Go } {
-    trace_pop()
-    gc_leave()
+priv fn is_hex(c: u8) -> bool { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') }
+
+test "names come from the program's symbols, and none from a damaged table" {
+    provide { std.Unsafe, C } {
+        let t = boot("", 0)
+        provide { Thread.Live(t) } {
+            // The header of the file, two sections, one symbol, its name.
+            let at = addr(alloc(256))
+            store<u64>(at + 40, 64)
+            store<u16>(at + 60, 2)
+            store<u32>(at + 64 + 4, 2)
+            store<u64>(at + 64 + 24, 192)
+            store<u64>(at + 64 + 32, 24)
+            store<u32>(at + 64 + 40, 1)
+            store<u64>(at + 128 + 24, 216)
+            store<u64>(at + 128 + 32, 9)
+            store<u8>(at + 192 + 4, 2)
+            store<u64>(at + 192 + 8, 0x100)
+            store<u64>(at + 192 + 16, 0x10)
+            copy_mem(at + 216, Str.of("app.main").addr(), 8)
+            let file = base() + at
+            let frames: [u64; 1] = [0x5108]
+            assert file_names(frames, 0x5000, file, 225).eq(Str.of("app.main\n"))
+            // Only the first table counts. The section with the names would be another one here.
+            store<u32>(at + 128 + 4, 2)
+            assert file_names(frames, 0x5000, file, 225).eq(Str.of("app.main\n"))
+            store<u32>(at + 128 + 4, 3)
+            // The file ends before the sections, the symbols or the names do.
+            for size in [100u64, 191, 215, 224] { assert file_names(frames, 0x5000, file, size).len() == 0 }
+            // The name doesn't end, or lies behind all names.
+            store<u64>(at + 128 + 32, 3)
+            assert file_names(frames, 0x5000, file, 225).eq(Str.of("app\n"))
+            store<u32>(at + 192, 0xffff_ffff)
+            assert file_names(frames, 0x5000, file, 225).eq(Str.of("\n"))
+            // There is no section with the names.
+            store<u32>(at + 64 + 40, 0xffff_ffff)
+            assert file_names(frames, 0x5000, file, 225).len() == 0
+        }
+    }
+}
+
+priv fn line(symbol: str) -> Str needs { Go } {
+    let s = Str.of(symbol)
+    function_line(base() + s.addr(), base() + s.addr() + s.len().to_u64())
+}
+
+test "a function's line has its package and name without the compiler's additions" {
+    provide { std.Unsafe, C } {
+        let t = boot("", 0)
+        provide { Thread.Live(t) } {
+            assert line("blood$$compiler_check.CheckerPtr.inferProp_74c3aa01b2c4d5e6f7$$2ece01").eq(Str.of("check.CheckerPtr.inferProp\n"))
+            assert line("blood$$std.Map.put_slow_74c3aa01b2c4d5e6f7$$2ece01").eq(Str.of("std.Map.put_slow\n"))
+            assert line("main").eq(Str.of("main\n"))
+            let long = addr(alloc(4096))
+            for i in 0u64..4096 { store<u8>(long + i, 'x') }
+            assert function_line(base() + long, base() + long + 4096).len() == 1025
+        }
+    }
 }

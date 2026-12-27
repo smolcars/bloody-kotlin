@@ -36,7 +36,7 @@ class Layouts:
         for text in self.sources:
             package = re.search(r"^namespace ([\w.]+)", text, re.M)
             for name in re.findall(r"^pub enum (\w+) \{ \w+(?:, \w+)* \}$", text, re.M):
-                self.structs[f"{package[1].split('.')[-1]}.{name}"] = "tag: u32"
+                self.structs[f"{package[1].split('.')[-1]}.{name}"] = "tag: u8"
             for name, line, body in STRUCT.findall(text):
                 self.structs[f"{package[1].split('.')[-1] if package else ''}.{name}"] = re.sub(r"//[^\n]*", "", line or body)
         self.layouts = {}

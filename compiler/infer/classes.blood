@@ -1,0 +1,305 @@
+namespace infer
+
+pub const ClassId.ANY: ClassId = ClassId { raw: 0 }
+pub const ClassId.NOTHING: ClassId = ClassId { raw: 1 }
+pub const ClassId.UNIT: ClassId = ClassId { raw: 2 }
+pub const ClassId.NUMBER: ClassId = ClassId { raw: 3 }
+pub const ClassId.COMPARABLE: ClassId = ClassId { raw: 4 }
+pub const ClassId.INT: ClassId = ClassId { raw: 5 }
+pub const ClassId.LONG: ClassId = ClassId { raw: 6 }
+pub const ClassId.BYTE: ClassId = ClassId { raw: 7 }
+pub const ClassId.SHORT: ClassId = ClassId { raw: 8 }
+pub const ClassId.UINT: ClassId = ClassId { raw: 9 }
+pub const ClassId.ULONG: ClassId = ClassId { raw: 10 }
+pub const ClassId.UBYTE: ClassId = ClassId { raw: 11 }
+pub const ClassId.USHORT: ClassId = ClassId { raw: 12 }
+pub const ClassId.FLOAT: ClassId = ClassId { raw: 13 }
+pub const ClassId.DOUBLE: ClassId = ClassId { raw: 14 }
+pub const ClassId.FIRST_HOST: u32 = 32
+
+/// The signed and unsigned number classes, without Char.
+pub fn ClassId.is_number(class: ClassId) -> bool {
+    class.raw >= ClassId.INT.raw && class.raw <= ClassId.DOUBLE.raw
+}
+
+@derive(Copy, Eq)
+pub struct ClassParam {
+    pub param: ParamId
+    pub variance: Variance
+}
+
+/// What inference needs to know about a class.
+pub struct ClassDecl {
+    pub params: Vec<ClassParam>
+    /// The direct supertypes, written with the class's own parameters.
+    pub supers: Vec<TypeId>
+}
+
+/// The host's class table. Each declaration is asked for at most once.
+pub service Classes {
+    fn class(mut types: Types, class: ClassId) -> ClassDecl;
+    /// The upper bounds of a type parameter. None means `Any?`.
+    fn bounds(mut types: Types, param: ParamId) -> Vec<TypeId>;
+}
+
+priv struct Class {
+    params: Vec<ClassParam>
+    supers: TypeList
+}
+
+priv fn Types.load(mut t: Types, class: ClassId) needs { Classes } {
+    if t.classes.contains(class) {
+        return
+    }
+    let decl = Classes.class(mut t, class)
+    let supers = t.type_list(decl.supers)
+    t.classes.insert(class, Class { params: decl.params, supers })
+}
+
+pub fn Types.class_param(mut t: Types, class: ClassId, i: u64) -> Option<ClassParam> needs { Classes } {
+    t.load(class)
+    let .Some(found) = t.classes.get_view(class) else {
+        return .None
+    }
+    if i < found.params.len() { .Some(found.params[i]) } else { .None }
+}
+
+pub fn Types.class_params(mut t: Types, class: ClassId) -> Vec<ClassParam> needs { Classes } {
+    t.load(class)
+    match t.classes.get_view(class) {
+        .Some(found) => found.params.clone()
+        .None => []
+    }
+}
+
+pub fn Types.class_supers(mut t: Types, class: ClassId) -> TypeList needs { Classes } {
+    t.load(class)
+    match t.classes.get_view(class) {
+        .Some(found) => found.supers
+        .None => TypeList {}
+    }
+}
+
+pub fn Types.param_bounds(mut t: Types, param: ParamId) -> TypeList needs { Classes } {
+    if t.bounds.lookup(param) is .Some(found) {
+        return found
+    }
+    let declared = Classes.bounds(mut t, param)
+    let bounds = if declared.is_empty() {
+        let top = t.nullable_any()
+        t.type_list([top])
+    } else {
+        t.type_list(declared)
+    }
+    t.bounds.insert(param, bounds)
+    bounds
+}
+
+pub fn Types.any(mut t: Types) -> TypeId {
+    t.plain(ClassId.ANY)
+}
+
+pub fn Types.nullable_any(mut t: Types) -> TypeId {
+    t.intern(.Class { class: ClassId.ANY, args: ArgList {}, nullable: true })
+}
+
+pub fn Types.nothing(mut t: Types) -> TypeId {
+    t.plain(ClassId.NOTHING)
+}
+
+pub fn Types.nullable_nothing(mut t: Types) -> TypeId {
+    t.intern(.Class { class: ClassId.NOTHING, args: ArgList {}, nullable: true })
+}
+
+/// Whether `ty` is `Nothing` or `Nothing?`, or lies between the two.
+pub fn Types.is_nothing(t: Types, ty: TypeId) -> bool {
+    t.is_class(ty, ClassId.NOTHING)
+}
+
+/// The direct supertypes of a type that isn't flexible, with its own type
+/// arguments in them. A projected argument has to be captured first.
+pub fn Types.supers(mut t: Types, ty: TypeId) -> TypeList needs { Classes } {
+    match t.node(ty) {
+        .Class { class, args, .. } => {
+            let supers = t.class_supers(class)
+            if args.len() == 0 { supers } else { t.supers_with(class, supers, args) }
+        }
+        .Param { param, .. } => t.param_bounds(param)
+        .Captured { capture, .. } => t.captures[capture.raw.to_u64()].uppers
+        .Meet { parts } => parts
+        .NotNull { of } => t.supers(of)
+        .Literal { choices, .. } => {
+            let itself = t.intern(.Literal { choices, nullable: false })
+            let comparable = t.class(ClassId.COMPARABLE, [Arg.Of { variance: .In, ty: itself }])
+            if choices.is_signed() {
+                let number = t.plain(ClassId.NUMBER)
+                t.type_list([number, comparable])
+            } else {
+                t.type_list([comparable])
+            }
+        }
+        .Var { .. } | .Flexible { .. } | .Error => TypeList {}
+    }
+}
+
+priv fn Types.supers_with(mut t: Types, class: ClassId, supers: TypeList, args: ArgList) -> TypeList needs { Classes } {
+    let edits = t.bind_params(class, args)
+    let found: Vec<TypeId> = []
+    for i in 0..supers.len() {
+        let declared = t.member(supers, i)
+        found.push(t.edit(declared, edits))
+    }
+    t.type_list(found)
+}
+
+/// Replaces a class's parameters with type arguments that have no projection.
+priv fn Types.bind_params(mut t: Types, class: ClassId, args: ArgList) -> Vec<Edit> needs { Classes } {
+    let params = t.class_params(class)
+    let edits: Vec<Edit> = []
+    for i in 0..args.len() {
+        if i < params.len() && t.arg(args, i) is .Of { ty, .. } {
+            edits.push(Edit { from: .Param(params[i].param), to: ty })
+        }
+    }
+    edits
+}
+
+/// `ty` with each projected argument replaced by a captured type: some type
+/// within the projection's bounds. Comparisons use this, and capture the same
+/// type in the same way each time.
+pub fn Types.capture(mut t: Types, ty: TypeId) -> TypeId needs { Classes } {
+    let .Class { class, args, nullable } = t.node(ty) else {
+        return ty
+    }
+    if !t.has_projection(args) {
+        return ty
+    }
+    if t.captured.lookup(ty) is .Some(found) {
+        return found
+    }
+    let list = t.capture_args(class, args, true)
+    let captured = t.intern(.Class { class, args: list, nullable })
+    t.captured.insert(ty, captured)
+    captured
+}
+
+/// The type of an expression that reads a value of type `ty`. Two reads of a
+/// `Cell<*>` don't have to give cells of the same type, so each one captures
+/// its projections anew.
+pub fn System.capture_read(mut s: System, ty: TypeId) -> TypeId needs { Classes } {
+    let first = s.types.captures.len()
+    let read = s.types.capture_value(ty)
+    // As in K2, a captured type has no bounds yet while they are intersected.
+    // Comparing them can capture more types, but only temporary ones.
+    let declared = [s.types.captures[i].uppers for i in first..s.types.captures.len()]
+    for i in 0..declared.len() {
+        s.types.captures[first + i].uppers = TypeList {}
+    }
+    for i in 0..declared.len() {
+        let met = s.meet([s.types.member(declared[i], b) for b in 0..declared[i].len()])
+        let kept = s.types.flatten_meets([met])
+        s.types.captures[first + i].uppers = s.types.type_list(kept)
+    }
+    if s.types.node(read) is .Meet { parts } && read != ty {
+        return s.meet([s.types.member(parts, i) for i in 0..parts.len()])
+    }
+    read
+}
+
+priv fn Types.capture_value(mut t: Types, ty: TypeId) -> TypeId needs { Classes } {
+    if t.node(ty) is .Meet { parts } {
+        let read: Vec<TypeId> = []
+        for i in 0..parts.len() {
+            let part = t.member(parts, i)
+            read.push(t.capture_value(part))
+        }
+        return t.meet_of(read)
+    }
+    let .Class { class, args, .. } = t.node(t.lower(ty)) else {
+        return ty
+    }
+    let high = t.upper(ty)
+    if !t.has_projection(args) || t.args(high) != args {
+        return ty
+    }
+    let list = t.capture_args(class, args, false)
+    let low = t.with_args(t.lower(ty), list)
+    let captured = t.with_args(high, list)
+    t.flexible(low, captured)
+}
+
+priv fn Types.with_args(mut t: Types, ty: TypeId, args: ArgList) -> TypeId {
+    if t.node(ty) is .Class { class, nullable, .. } { t.intern(.Class { class, args, nullable }) } else { ty }
+}
+
+priv fn Types.capture_args(mut t: Types, class: ClassId, args: ArgList, temporary: bool) -> ArgList needs { Classes } {
+    let fixed: Vec<Arg> = []
+    let first = t.captures.len()
+    for i in 0..args.len() {
+        let arg = t.arg(args, i)
+        if arg is .Of { variance: .Inv, .. } {
+            fixed.push(arg)
+            continue
+        }
+        let capture = CaptureId { raw: t.captures.len().to_u32() }
+        let lower = if arg is .Of { variance: .In, ty: bound } { Option.Some(bound) } else { Option<TypeId>.None }
+        let declared = t.class_param(class, i)
+        let param = if declared is .Some(found) { Option.Some(found.param) } else { Option<ParamId>.None }
+        t.captures.push(Capture { projection: arg, param, temporary, uppers: TypeList {}, lower })
+        fixed.push(.Of { variance: .Inv, ty: t.intern(.Captured { capture, nullable: false }) })
+    }
+    let list = t.arg_list(fixed)
+    t.bound_captures(class, args, list, first)
+    list
+}
+
+priv fn Types.has_projection(t: Types, args: ArgList) -> bool {
+    for i in 0..args.len() {
+        if !(t.arg(args, i) is .Of { variance: .Inv, .. }) {
+            return true
+        }
+    }
+    false
+}
+
+/// A captured type is a subtype of its projection and of the bounds that the
+/// class declares, which can mention the captured type itself.
+priv fn Types.bound_captures(mut t: Types, class: ClassId, args: ArgList, fixed: ArgList, first: u64) needs { Classes } {
+    let edits = t.bind_params(class, fixed)
+    let next = first
+    for i in 0..args.len() {
+        let arg = t.arg(args, i)
+        if arg is .Of { variance: .Inv, .. } {
+            continue
+        }
+        let uppers: Vec<TypeId> = []
+        if t.class_param(class, i) is .Some(declared) {
+            let bounds = t.param_bounds(declared.param)
+            for b in 0..bounds.len() {
+                let bound = t.member(bounds, b)
+                let upper = t.edit(bound, edits)
+                if !uppers.contains(upper) {
+                    uppers.push(upper)
+                }
+            }
+        }
+        if arg is .Of { variance: .Out, ty } && !uppers.contains(ty) {
+            uppers.push(ty)
+        }
+        t.captures[next].uppers = t.type_list(uppers)
+        next += 1
+    }
+}
+
+/// `T` for a type captured from `in T`.
+pub fn Types.capture_lower(t: Types, capture: CaptureId) -> Option<TypeId> {
+    t.captures[capture.raw.to_u64()].lower
+}
+
+pub fn Types.projection(t: Types, capture: CaptureId) -> Arg {
+    t.captures[capture.raw.to_u64()].projection
+}
+
+pub fn Types.is_temporary(t: Types, capture: CaptureId) -> bool {
+    t.captures[capture.raw.to_u64()].temporary
+}

@@ -1,0 +1,309 @@
+namespace infer
+
+/// What a comparison does with a type variable.
+@derive(Copy, Eq)
+pub enum Rule {
+    /// Records what the comparison asks of the variable.
+    Constrain
+    /// Takes a variable for equal to anything, as while joining types whose
+    /// variables aren't solved yet.
+    Lenient
+    /// Takes a variable for different from anything but itself.
+    Strict
+}
+
+/// Whether `sub` is a subtype of `sup`. Under `.Constrain` the answer is
+/// about the parts without variables, and the rest becomes constraints.
+pub fn System.is_subtype(mut s: System, rule: Rule, sub: TypeId, sup: TypeId) -> bool needs { Classes } {
+    s.relate(rule, sub, sup, false)
+}
+
+/// `is_subtype` for a lower bound that may only say that null is possible.
+pub fn System.relate(mut s: System, rule: Rule, sub: TypeId, sup: TypeId, only_null: bool) -> bool needs { Classes } {
+    if sub == sup {
+        return true
+    }
+    let low = s.types.lower(sub)
+    let high = s.types.upper(sup)
+    if s.relate_special(rule, low, high) is .Some(known) {
+        if rule == .Constrain {
+            let _ = s.constrain(sub, sup, only_null)
+        }
+        return known
+    }
+    if rule == .Constrain {
+        if s.constrain(sub, sup, only_null) is .Some(known) {
+            return known
+        }
+    }
+    s.relate_rigid(rule, low, high)
+}
+
+/// The cases that don't look at the supertypes of `sub`.
+priv fn System.relate_special(mut s: System, rule: Rule, sub: TypeId, sup: TypeId) -> Option<bool> needs { Classes } {
+    if s.types.node(sub) is .Error || s.types.node(sup) is .Error {
+        return .Some(true)
+    }
+    if rule != .Constrain && (s.types.as_var(sub).is_some() || s.types.as_var(sup).is_some()) {
+        return .Some(rule == .Lenient)
+    }
+    if s.relate_to_capture(rule, sub, sup) is .Some(known) {
+        return .Some(known)
+    }
+    if s.types.node(sup) is .Meet { parts } {
+        for i in 0..parts.len() {
+            let part = s.types.member(parts, i)
+            if !s.is_subtype(rule, sub, part) {
+                return .Some(false)
+            }
+        }
+        return .Some(true)
+    }
+    if s.is_self_bound(sub, sup) { .Some(true) } else { .None }
+}
+
+/// A type below the lower bound of `Captured(in T)` is below the captured
+/// type itself.
+priv fn System.relate_to_capture(mut s: System, rule: Rule, sub: TypeId, sup: TypeId) -> Option<bool> needs { Classes } {
+    let .Captured(capture) = s.types.head(sup) else {
+        return .None
+    }
+    let .Some(bound) = s.types.capture_lower(capture) else {
+        return .None
+    }
+    let lower = if s.types.is_marked(sup) {
+        s.types.nullable(bound)
+    } else if s.types.node(sup) is .NotNull { .. } {
+        s.types.not_null(bound)
+    } else {
+        bound
+    }
+    if rule == .Constrain && s.types.has_var(sub) {
+        if s.types.as_var(sub).is_some() && !s.types.as_var(bound).is_some() {
+            return .None
+        }
+        return .Some(s.is_subtype(rule, sub, lower))
+    }
+    if s.is_subtype(rule, sub, lower) { .Some(true) } else { .None }
+}
+
+/// Whether `sup` is `Foo<C>` for a captured `C` that is `sub`, where `Foo`
+/// bounds its parameter by itself. Then `sub` is a `Foo<C>` by declaration,
+/// and comparing further would never end.
+priv fn System.is_self_bound(mut s: System, sub: TypeId, sup: TypeId) -> bool needs { Classes } {
+    if !(s.types.head(sub) is .Captured(_)) {
+        return false
+    }
+    let .Class { class, .. } = s.types.node(sup) else {
+        return false
+    }
+    let .Some(param) = s.types.param_given(sub, sup) else {
+        return false
+    }
+    s.types.bounds_by(param, class)
+}
+
+/// The first class parameter that has the captured type `given` as its
+/// argument, anywhere in `ty`.
+priv fn Types.param_given(mut t: Types, given: TypeId, ty: TypeId) -> Option<ParamId> needs { Classes } {
+    let .Class { class, args, .. } = t.node(t.lower(ty)) else {
+        return .None
+    }
+    for i in 0..args.len() {
+        let .Of { ty: arg, .. } = t.arg(args, i) else {
+            continue
+        }
+        if t.head(arg) == t.head(given) {
+            return if t.class_param(class, i) is .Some(declared) { .Some(declared.param) } else { .None }
+        }
+        if t.param_given(given, arg) is .Some(found) {
+            return .Some(found)
+        }
+    }
+    .None
+}
+
+/// Compares two types that are neither flexible nor variables to solve.
+priv fn System.relate_rigid(mut s: System, rule: Rule, sub: TypeId, sup: TypeId) -> bool needs { Classes } {
+    if !s.null_allows(sub, sup) {
+        return false
+    }
+    if s.relate_literals(rule, sub, sup) {
+        return true
+    }
+    let target = s.types.head(sup)
+    if target == Head.Class(ClassId.ANY) {
+        return true
+    }
+    if s.types.head(sub) == target && s.types.args(sup).len() == 0 {
+        return true
+    }
+    let found = s.types.supers_at(sub, target)
+    if found.is_empty() {
+        return s.types.is_below_nothing(sub)
+    }
+    if found.len() == 1 {
+        return s.relate_args(rule, found[0], sup)
+    }
+    if s.relate_to_all(rule, found, sup) {
+        return true
+    }
+    s.relate_to_one(rule, found, sup)
+}
+
+/// Whether null being a value of `sub` leaves room for it to be below `sup`.
+priv fn System.null_allows(mut s: System, sub: TypeId, sup: TypeId) -> bool needs { Classes } {
+    if s.types.is_marked(sup) || !s.types.can_be_null(sub) {
+        return true
+    }
+    if !s.types.can_be_null(sup) || s.types.node(sub) is .Class { .. } {
+        return false
+    }
+    let target = s.types.head(sup)
+    s.types.reaches_unmarked(sub, target)
+}
+
+/// A literal type is below every class it can become, and above it too.
+priv fn System.relate_literals(mut s: System, rule: Rule, sub: TypeId, sup: TypeId) -> bool needs { Classes } {
+    let below = s.types.stands_for_literal(sub)
+    let above = s.types.stands_for_literal(sup)
+    if below && above {
+        return true
+    }
+    if s.types.head(sub) is .Literal(choices) {
+        return if s.types.head(sup) is .Class(class) { choices.has(class) } else { false }
+    }
+    let .Literal(choices) = s.types.head(sup) else {
+        return false
+    }
+    if s.types.node(sub) is .Meet { parts } {
+        for i in 0..parts.len() {
+            if s.types.is_literal(s.types.member(parts, i)) {
+                return true
+            }
+        }
+    }
+    for class in choices.classes() {
+        let chosen = s.types.plain(class)
+        if s.types.is_class(sub, class) || s.is_subtype(rule, sub, chosen) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn Types.stands_for_literal(t: Types, ty: TypeId) -> bool {
+    if t.head(ty) is .Captured(capture) && t.projection(capture) is .Of { ty: projected, .. } {
+        t.is_literal(projected)
+    } else {
+        t.is_literal(ty)
+    }
+}
+
+/// Compares the arguments of `sub` and `sup`, two types of the same class.
+priv fn System.relate_args(mut s: System, rule: Rule, sub: TypeId, sup: TypeId) -> bool needs { Classes } {
+    let given = s.types.args(sub)
+    let wanted = s.types.args(sup)
+    if given.len() != wanted.len() {
+        return false
+    }
+    let .Class(class) = s.types.head(sup) else {
+        return true
+    }
+    for i in 0..wanted.len() {
+        let .Of { variance, ty: want } = s.types.arg(wanted, i) else {
+            continue
+        }
+        let .Of { ty: give, .. } = s.types.arg(given, i) else {
+            return false
+        }
+        let declared = s.types.variance(class, i)
+        let holds = match Variance.within(declared, variance) {
+            .Some(.Inv) => s.is_equal(rule, give, want)
+            .Some(.Out) => s.is_subtype(rule, give, want)
+            .Some(.In) => s.is_subtype(rule, want, give)
+            .None => true
+        }
+        if !holds {
+            return false
+        }
+    }
+    true
+}
+
+/// The variance of a use-site projection under a declared variance. `.None`
+/// is `in` and `out` at once.
+pub fn Variance.within(declared: Variance, used: Variance) -> Option<Variance> {
+    if declared == .Inv {
+        .Some(used)
+    } else if used == .Inv || used == declared {
+        .Some(declared)
+    } else {
+        .None
+    }
+}
+
+/// A type with several supertypes of one covariant class is below that class
+/// with the intersection of their arguments.
+priv fn System.relate_to_all(mut s: System, rule: Rule, found: [TypeId], sup: TypeId) -> bool needs { Classes } {
+    let .Class(class) = s.types.head(sup) else {
+        return false
+    }
+    let count = s.types.args(sup).len()
+    let met: Vec<Arg> = []
+    for i in 0..count {
+        if s.types.variance(class, i) != .Out {
+            return false
+        }
+        let parts: Vec<TypeId> = []
+        for ty in found {
+            if s.types.arg(s.types.args(ty), i) is .Of { ty: part, .. } {
+                parts.push(part)
+            }
+        }
+        met.push(.Of { variance: .Inv, ty: s.meet(parts) })
+    }
+    let all = s.types.class(class, met)
+    s.relate_args(rule, all, sup)
+}
+
+/// Any one of several supertypes will do. While solving, each stays open as a
+/// branch of a fork until the other constraints rule it out.
+priv fn System.relate_to_one(mut s: System, rule: Rule, found: [TypeId], sup: TypeId) -> bool needs { Classes } {
+    if rule != .Constrain {
+        for ty in found {
+            if s.relate_args(rule, ty, sup) {
+                return true
+            }
+        }
+        return false
+    }
+    s.open_fork()
+    let any = false
+    for ty in found {
+        s.open_branch()
+        any = s.relate_args(rule, ty, sup) || any
+        s.close_branch()
+    }
+    s.close_fork()
+    any
+}
+
+pub fn System.is_equal(mut s: System, rule: Rule, a: TypeId, b: TypeId) -> bool needs { Classes } {
+    if a == b {
+        return true
+    }
+    if s.types.is_denotable(a) && s.types.is_denotable(b) && s.types.head(a) != s.types.head(b) {
+        return false
+    }
+    s.is_subtype(rule, a, b) && s.is_subtype(rule, b, a)
+}
+
+/// Whether a type with another head is always a different type.
+priv fn Types.is_denotable(t: Types, ty: TypeId) -> bool {
+    match t.node(ty) {
+        .Class { .. } | .Param { .. } => true
+        .Flexible { lower, upper } => t.is_denotable(lower) && t.head(lower) == t.head(upper)
+        .Var { .. } | .Captured { .. } | .Literal { .. } | .NotNull { .. } | .Meet { .. } | .Error => false
+    }
+}

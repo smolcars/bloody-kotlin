@@ -1,0 +1,264 @@
+namespace infer
+
+/// What an approximation takes out of a type.
+@derive(Copy, Eq)
+pub enum Remove {
+    /// Types captured while two types were compared.
+    Temporary
+    /// Everything that a solved expression can't have in its type: captured
+    /// types, literals without a class, and arguments that no value could be
+    /// passed for, such as `Comparable<Int & String>`.
+    Internal
+}
+
+/// The least type above `ty` without what `remove` names.
+pub fn System.widen(mut s: System, ty: TypeId, remove: Remove) -> TypeId needs { Classes } {
+    if remove == .Temporary && !s.types.has_temporary(ty) {
+        return ty
+    }
+    match s.types.node(ty) {
+        .Captured { capture, nullable } => {
+            if !s.types.removes(capture, remove) {
+                return ty
+            }
+            let bound = s.widen_capture(ty, capture, remove)
+            if nullable { s.types.nullable(bound) } else { bound }
+        }
+        .Literal { .. } => s.types.settle_literal(ty, .None)
+        .NotNull { of } => {
+            let bound = s.widen(of, remove)
+            if bound == of { ty } else { s.types.not_null(bound) }
+        }
+        .Flexible { lower, upper } => {
+            let low = s.widen(lower, remove)
+            let high = s.widen(upper, remove)
+            s.types.flexible(low, high)
+        }
+        .Meet { parts } => {
+            let widened: Vec<TypeId> = []
+            for i in 0..parts.len() {
+                let part = s.types.member(parts, i)
+                widened.push(s.widen(part, remove))
+            }
+            if s.types.type_list(widened) == parts { ty } else { s.meet(widened) }
+        }
+        .Class { class, args, nullable } => {
+            let widened: Vec<Arg> = []
+            for i in 0..args.len() {
+                let arg = s.types.arg(args, i)
+                widened.push(s.widen_arg(class, i, arg, remove))
+            }
+            let list = s.types.arg_list(widened)
+            s.types.intern(.Class { class, args: list, nullable })
+        }
+        .Param { .. } | .Var { .. } | .Error => ty
+    }
+}
+
+/// The bound that a captured type goes back to: what its projection says, or
+/// the declared bounds of a star.
+priv fn System.widen_capture(mut s: System, ty: TypeId, capture: CaptureId, remove: Remove) -> TypeId needs { Classes } {
+    // An argument that leads back here has become a star already.
+    if s.widening.contains(ty) {
+        return s.types.error()
+    }
+    let bounds = s.types.supers(ty)
+    let bound = if bounds.len() == 0 {
+        s.types.nullable_any()
+    } else if bounds.len() == 1 {
+        s.types.member(bounds, 0)
+    } else if s.types.projection(capture) is .Of { ty: projected, .. } {
+        projected
+    } else {
+        let all = [s.types.member(bounds, i) for i in 0..bounds.len()]
+        s.meet(all)
+    }
+    s.widening.push(ty)
+    let widened = s.widen(bound, remove)
+    s.widening.truncate(s.widening.len() - 1)
+    widened
+}
+
+/// An argument with the least type above it, or a projection that allows it.
+priv fn System.widen_arg(mut s: System, class: ClassId, i: u64, arg: Arg, remove: Remove) -> Arg needs { Classes } {
+    let .Of { variance, ty } = arg else {
+        return arg
+    }
+    if s.types.is_star_capture(class, i, ty, remove) {
+        return .Star
+    }
+    match s.types.variance(class, i).within(variance) {
+        .Some(.Out) => {
+            if s.leads_back(ty, remove) {
+                return .Star
+            }
+            .Of { variance, ty: s.widen(ty, remove) }
+        }
+        .Some(.In) => {
+            if remove == .Internal && s.types.is_empty_meet(ty) {
+                return .Star
+            }
+            .Of { variance, ty: s.narrow(ty, remove) }
+        }
+        .Some(.Inv) => s.widen_invariant(ty, remove)
+        .None => if s.types.goes(ty, remove) { .Star } else { arg }
+    }
+}
+
+/// `Foo<C>` for a `C` captured from `in Int` is a `Foo<in Int>`. Otherwise the
+/// type above says more than the type below.
+priv fn System.widen_invariant(mut s: System, ty: TypeId, remove: Remove) -> Arg needs { Classes } {
+    let below = s.narrow(ty, remove)
+    if s.types.head(ty) is .Captured(_) {
+        let bare = s.types.unmarked(ty)
+        let least = s.narrow(bare, remove)
+        if below != ty && s.types.lower(least) != s.types.nothing() {
+            return .Of { variance: .In, ty: below }
+        }
+    }
+    if s.leads_back(ty, remove) {
+        return .Star
+    }
+    let wider = s.widen(ty, remove)
+    if wider == ty {
+        return .Of { variance: .Inv, ty }
+    }
+    if s.types.upper(wider) == s.types.nullable_any() && s.types.lower(below) != s.types.nothing() {
+        return .Of { variance: .In, ty: below }
+    }
+    .Of { variance: if s.is_equal(.Strict, ty, wider) { .Inv } else { .Out }, ty: wider }
+}
+
+/// Whether `ty` is a captured star that is clearer as a star again than as its
+/// bound: in the parameter it was captured for, or in a contravariant one.
+priv fn Types.is_star_capture(mut t: Types, class: ClassId, i: u64, ty: TypeId, remove: Remove) -> bool needs { Classes } {
+    let .Captured(capture) = t.head(ty) else {
+        return false
+    }
+    if !(t.projection(capture) is .Star) || !t.removes(capture, remove) {
+        return false
+    }
+    let .Some(declared) = t.class_param(class, i) else {
+        return true
+    }
+    declared.variance == .In || t.captures[capture.raw.to_u64()].param == Option.Some(declared.param)
+}
+
+/// Whether `ty` is a captured type whose own bound is being widened.
+priv fn System.leads_back(s: System, ty: TypeId, remove: Remove) -> bool {
+    let low = s.types.lower(ty)
+    let bare = if s.types.node(low) is .NotNull { of } { of } else { low }
+    if s.types.head(bare) is .Captured(capture) {
+        s.types.removes(capture, remove) && s.widening.contains(bare)
+    } else {
+        false
+    }
+}
+
+priv fn Types.removes(t: Types, capture: CaptureId, remove: Remove) -> bool {
+    remove == .Internal || t.is_temporary(capture)
+}
+
+/// Whether `ty` has a captured type in it that `remove` takes out.
+priv fn Types.goes(t: Types, ty: TypeId, remove: Remove) -> bool {
+    match remove {
+        .Temporary => t.has_temporary(ty)
+        .Internal => t.has_capture(ty)
+    }
+}
+
+/// The greatest type below `ty` without what `remove` names. A class with an
+/// invariant argument that has to change only leaves `Nothing`.
+pub fn System.narrow(mut s: System, ty: TypeId, remove: Remove) -> TypeId needs { Classes } {
+    if remove == .Temporary && !s.types.has_temporary(ty) {
+        return ty
+    }
+    match s.types.node(ty) {
+        .Captured { capture, nullable } => {
+            if !s.types.removes(capture, remove) {
+                return ty
+            }
+            let lower = s.types.capture_lower(capture) ?? s.types.nothing()
+            let bound = s.narrow(lower, remove)
+            if nullable { s.types.nullable(bound) } else { bound }
+        }
+        .Literal { .. } => s.types.settle_literal(ty, .None)
+        .NotNull { of } => {
+            let bound = s.narrow(of, remove)
+            if bound == of { ty } else { s.types.not_null(bound) }
+        }
+        .Flexible { lower, upper } => {
+            let low = s.narrow(lower, remove)
+            let high = s.narrow(upper, remove)
+            s.types.flexible(low, high)
+        }
+        .Meet { parts } => {
+            let narrowed: Vec<TypeId> = []
+            for i in 0..parts.len() {
+                let part = s.types.member(parts, i)
+                narrowed.push(s.narrow(part, remove))
+            }
+            if s.types.type_list(narrowed) == parts { ty } else { s.meet(narrowed) }
+        }
+        .Class { class, args, nullable } => {
+            let narrowed: Vec<Arg> = []
+            for i in 0..args.len() {
+                let arg = s.types.arg(args, i)
+                let .Some(narrower) = s.narrow_arg(class, i, arg, remove) else {
+                    return if nullable { s.types.nullable_nothing() } else { s.types.nothing() }
+                }
+                narrowed.push(narrower)
+            }
+            let list = s.types.arg_list(narrowed)
+            s.types.intern(.Class { class, args: list, nullable })
+        }
+        .Param { .. } | .Var { .. } | .Error => ty
+    }
+}
+
+/// `.None` means that no type argument gives a smaller type.
+priv fn System.narrow_arg(mut s: System, class: ClassId, i: u64, arg: Arg, remove: Remove) -> Option<Arg> needs { Classes } {
+    let .Of { variance, ty } = arg else {
+        return .Some(arg)
+    }
+    let changed = match s.types.variance(class, i).within(variance) {
+        .Some(.In) => {
+            if s.leads_back(ty, remove) || remove == .Internal && s.types.is_empty_meet(ty) {
+                return .Some(.Star)
+            }
+            s.widen(ty, remove)
+        }
+        .Some(.Out) => s.narrow(ty, remove)
+        .Some(.Inv) => {
+            let narrower = s.narrow(ty, remove)
+            if !s.is_equal(.Strict, ty, narrower) {
+                return .None
+            }
+            narrower
+        }
+        .None => return if s.types.goes(ty, remove) { .None } else { .Some(arg) }
+    }
+    .Some(.Of { variance, ty: changed })
+}
+
+/// Whether `ty` is an intersection with a number class in it, such as
+/// `Int & String`. K2 only calls these empty.
+priv fn Types.is_empty_meet(t: Types, ty: TypeId) -> bool {
+    let .Meet { parts } = t.node(ty) else {
+        return false
+    }
+    for i in 0..parts.len() {
+        if t.is_number(t.member(parts, i)) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn Types.is_number(t: Types, ty: TypeId) -> bool {
+    match t.node(ty) {
+        .Literal { nullable: false, .. } => true
+        .Class { class, nullable: false, .. } => class.is_number()
+        _ => false
+    }
+}

@@ -1,0 +1,204 @@
+namespace infer
+
+// shortcut: a type argument written in the code gets no preference among
+// contradicting equalities, when ordinary calls move to this package.
+
+/// The type that the constraints on `var` lead to, following K2's
+/// ResultTypeResolver: an equality first, then the common supertype of the
+/// lower bounds, then the intersection of the upper bounds.
+pub fn System.result_type(mut s: System, var: VarId) -> TypeId needs { Classes } {
+    let constraints = s.constraints(var)
+    let equal = s.equal_type(constraints)
+    if equal is .Some(ty) && !s.types.has_open_literal(ty) {
+        return ty
+    }
+    let bounded = s.bounded_type(var, constraints)
+    let .Some(from_equal) = equal else {
+        return bounded ?? s.types.nullable_any()
+    }
+    let .Some(from_bounds) = bounded else {
+        return from_equal
+    }
+    if !s.types.is_nothing(from_bounds) && s.is_subtype(.Strict, from_bounds, from_equal) {
+        from_bounds
+    } else {
+        from_equal
+    }
+}
+
+/// Whether a constant's own literal type is in `ty`. An operator's doesn't
+/// count, because it can only be an Int or a Long.
+priv fn Types.has_open_literal(t: Types, ty: TypeId) -> bool {
+    if !t.has_literal(ty) {
+        return false
+    }
+    match t.node(ty) {
+        .Literal { choices, .. } => !choices.is_operator()
+        .Class { args, .. } => {
+            for i in 0..args.len() {
+                if t.arg(args, i) is .Of { ty: arg, .. } && t.has_open_literal(arg) {
+                    return true
+                }
+            }
+            false
+        }
+        .Meet { parts } => {
+            for i in 0..parts.len() {
+                if t.has_open_literal(t.member(parts, i)) {
+                    return true
+                }
+            }
+            false
+        }
+        .NotNull { of } => t.has_open_literal(of)
+        .Flexible { lower, upper } => t.has_open_literal(lower) || t.has_open_literal(upper)
+        .Param { .. } | .Var { .. } | .Captured { .. } | .Error => false
+    }
+}
+
+/// The type that stands for all proper equalities. A class wins over a
+/// literal. Without a type that fits all, the first one is as good as any.
+priv fn System.equal_type(mut s: System, constraints: [Constraint]) -> Option<TypeId> needs { Classes } {
+    let types = [c.ty for c in constraints if c.kind == .Equal && !s.types.has_var(c.ty)]
+    if types.is_empty() {
+        return .None
+    }
+    let classes = [ty for ty in types if !s.types.is_literal(ty)]
+    .Some(s.common_equal(.Strict, classes) ?? s.common_equal(.Strict, types) ?? types[0])
+}
+
+priv fn System.bounded_type(mut s: System, var: VarId, constraints: [Constraint]) -> Option<TypeId> needs { Classes } {
+    let upper = s.upper_type(constraints)
+    let below = if s.lower_type(constraints) is .Some(ty) {
+        Option.Some(s.settle_lower(var, ty, upper))
+    } else {
+        Option<TypeId>.None
+    }
+    let above = if upper is .Some(ty) { Option.Some(s.settle_upper(var, ty, constraints)) } else { upper }
+    let .Some(low) = below else {
+        return above
+    }
+    let .Some(high) = above else {
+        return below
+    }
+    if s.is_suitable(var, low, constraints) || !s.is_suitable(var, high, constraints) { below } else { above }
+}
+
+/// The upper bound chooses the class of a literal. Other types are simplified
+/// unless the constraints then no longer hold.
+priv fn System.settle_lower(mut s: System, var: VarId, ty: TypeId, above: Option<TypeId>) -> TypeId needs { Classes } {
+    if s.types.is_literal(ty) {
+        return s.types.settle_literal(ty, above)
+    }
+    let simple = s.widen(ty, .Internal)
+    if simple == ty || s.contradicts() || s.fits(var, simple) { simple } else { ty }
+}
+
+/// The same for the upper bound, which also stays as it is when its class
+/// bounds a parameter by itself.
+priv fn System.settle_upper(mut s: System, var: VarId, ty: TypeId, constraints: [Constraint]) -> TypeId needs { Classes } {
+    let simple = s.narrow(ty, .Internal)
+    let fits = simple == ty || s.types.is_literal(ty) || s.contradicts() || s.fits(var, simple)
+    let kept = !fits || s.types.is_self_typed(ty)
+    let settled = if kept { ty } else { simple }
+    let platform = false
+    for c in constraints {
+        platform = platform || s.types.as_var(c.ty).is_some() && s.types.is_flexible(c.ty)
+    }
+    if platform && !s.types.is_flexible(settled) {
+        let bare = s.types.not_null(settled)
+        s.types.platform(bare)
+    } else {
+        settled
+    }
+}
+
+/// The common supertype of the lower bounds. Bounds that mention unsolved
+/// variables join in only as far as they say something without them.
+priv fn System.lower_type(mut s: System, constraints: [Constraint]) -> Option<TypeId> needs { Classes } {
+    let lowers = [c.ty for c in constraints if c.kind == .Lower]
+    let proper = [ty for ty in lowers if !s.types.has_var(ty)]
+    if proper.is_empty() {
+        return .None
+    }
+    let sunk = s.types.literals_last(lowers)
+    let joined = s.join(sunk)
+    if !s.types.has_var(joined) {
+        return .Some(joined)
+    }
+    let settled = s.types.literals_last(proper)
+    .Some(s.join(settled))
+}
+
+/// Of types that are below each other the last one stays, so a literal goes
+/// after the classes it could become.
+priv fn Types.literals_last(t: Types, types: [TypeId]) -> Vec<TypeId> {
+    let ordered = [ty for ty in types if !t.has_literal(ty)]
+    for ty in types {
+        if t.has_literal(ty) {
+            ordered.push(ty)
+        }
+    }
+    ordered
+}
+
+priv fn System.upper_type(mut s: System, constraints: [Constraint]) -> Option<TypeId> needs { Classes } {
+    let uppers: Vec<TypeId> = []
+    let strict = false
+    for c in constraints {
+        if c.kind != .Upper {
+            continue
+        }
+        if s.types.has_var(c.ty) {
+            strict = strict || !s.types.can_be_null(c.ty)
+        } else {
+            uppers.push(c.ty)
+        }
+    }
+    if uppers.is_empty() {
+        return .None
+    }
+    let met = s.meet(uppers)
+    .Some(if strict { s.types.not_null(met) } else { met })
+}
+
+/// Whether `ty` satisfies the proper constraints and isn't a `Nothing` that
+/// nobody asked for.
+priv fn System.is_suitable(mut s: System, var: VarId, ty: TypeId, constraints: [Constraint]) -> bool needs { Classes } {
+    for c in constraints {
+        if s.types.has_var(c.ty) {
+            continue
+        }
+        let holds = match c.kind {
+            .Lower => s.is_subtype(.Strict, c.ty, ty)
+            .Upper => s.is_subtype(.Strict, ty, c.ty)
+            .Equal => s.is_equal(.Strict, c.ty, ty)
+        }
+        if !holds {
+            return false
+        }
+    }
+    if !s.types.is_nothing(ty) {
+        return true
+    }
+    if s.vars[var.index()].options.reified {
+        return false
+    }
+    if s.types.can_be_null(ty) { only_bounds_above(constraints) } else { !only_null_below(constraints) }
+}
+
+/// Whether nothing but declared bounds limits the variable from above.
+priv fn only_bounds_above(constraints: [Constraint]) -> bool {
+    for c in constraints {
+        if c.kind == .Upper && c.origin != .DeclaredBound && !c.through_bound {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether the one lower bound only says that null is possible.
+priv fn only_null_below(constraints: [Constraint]) -> bool {
+    let lowers = [c for c in constraints if c.kind == .Lower]
+    lowers.len() == 1 && lowers[0].only_null
+}

@@ -34,7 +34,10 @@ pub fn Child.wait(child: Child) -> rt.Iface needs { rt.Go } {
     let status = rt.native.process_wait(child.ids()[1])
     if status <= 0 { return hostio.status(status) }
     let signal = status & 127
-    if signal != 0 { return failures.message(rt.text("signal: ").concat(hostio.signal_text(signal))) }
+    if signal != 0 {
+        let dumped = if status & 128 != 0 { " (core dumped)" } else { "" }
+        return failures.message(rt.text("signal: ").concat(hostio.signal_text(signal)).concat(rt.text(dumped)))
+    }
     failures.message(rt.text("exit status ").concat(rt.Str.from_i64(status >> 8)))
 }
 
@@ -55,7 +58,8 @@ pub fn run_within(limit: i64, program: rt.Str, args: rt.Slice<rt.Str>, env: rt.S
     let (output, err) = Output.create()
     if !err.is_nil() { return (rt.Slice<u8> {}, err, false) }
     let (problem, expired) = finish(limit, program, args, env, output.writer, output.writer)
-    (output.finish(), problem, expired)
+    let (text, unread) = output.finish()
+    (text, if problem.is_nil() { unread } else { problem }, expired)
 }
 
 /// Runs a program to its end and keeps its two outputs apart.
@@ -65,9 +69,15 @@ pub fn run_apart(program: rt.Str, args: rt.Slice<rt.Str>, env: rt.Slice<rt.Str>)
     let (output, err) = Output.create()
     if !err.is_nil() { return (rt.Str.empty(), rt.Str.empty(), err) }
     let (errors, issue) = Output.create()
-    if !issue.is_nil() { return (rt.Str.empty(), rt.Str.empty(), issue) }
+    if !issue.is_nil() {
+        let _ = output.finish()
+        return (rt.Str.empty(), rt.Str.empty(), issue)
+    }
     let (problem, _) = finish(0, program, args, env, output.writer, errors.writer)
-    (rt.Str.from_bytes(output.finish()), rt.Str.from_bytes(errors.finish()), problem)
+    let (text, unread) = output.finish()
+    let (messages, lost) = errors.finish()
+    if problem.is_nil() { problem = if unread.is_nil() { lost } else { unread } }
+    (rt.Str.from_bytes(text), rt.Str.from_bytes(messages), problem)
 }
 
 priv fn finish(limit: i64, program: rt.Str, args: rt.Slice<rt.Str>, env: rt.Slice<rt.Str>, output: hostio.File, errors: hostio.File) -> (rt.Iface, bool) needs { rt.Go } {
@@ -79,18 +89,30 @@ priv fn finish(limit: i64, program: rt.Str, args: rt.Slice<rt.Str>, env: rt.Slic
     let watch = rt.Ptr.new<Watch>(Watch { child })
     let timer = if limit > 0 { schedule.after_call(limit, rt.Func.of(EXPIRE, watch.h)) } else { schedule.Timer {} }
     let result = child.wait()
-    if !timer.is_nil() { let _ = timer.stop() }
-    (result, (rt.shared.Flag { h: watch.h + 1 }).read())
+    if timer.is_nil() || timer.stop() { return (result, false) }
+    // The time ran out, perhaps only after the program ended. Then nothing may be killed any more.
+    let guard = rt.shared.Mutex { h: watch.h + 1 }
+    guard.lock()
+    let expired = (rt.shared.Flag { h: watch.h + 2 }).read()
+    (rt.shared.Flag { h: watch.h + 3 }).raise()
+    guard.unlock()
+    // It can also have ended by itself just before.
+    (result, expired && !result.is_nil())
 }
 
-/// The flag has the second handle for itself.
+/// Every field after the first has a handle for itself.
 @repr(C)
 @derive(Copy)
-priv struct Watch { child: Child, _pad: u32 = 0, expired: u32 = 0, _end: u32 = 0 }
+priv struct Watch { child: Child, _pad: u32 = 0, guard: rt.shared.Word = rt.shared.Word {}, expired: u64 = 0, ended: u64 = 0 }
 
 pub fn expire(env: u32) needs { rt.Go } {
-    (rt.shared.Flag { h: env + 1 }).raise()
-    (rt.Ptr<Watch> { h: env }).get().child.kill()
+    let guard = rt.shared.Mutex { h: env + 1 }
+    guard.lock()
+    if !(rt.shared.Flag { h: env + 3 }).read() {
+        (rt.shared.Flag { h: env + 2 }).raise()
+        (rt.Ptr<Watch> { h: env }).get().child.kill()
+    }
+    guard.unlock()
 }
 
 /// A program that answers what this process sends it.
@@ -104,7 +126,10 @@ priv fn Partner.talk(partner: Partner) -> Talk needs { rt.Go } { (rt.Ptr<Talk> {
 pub fn Partner.input(partner: Partner) -> rt.Iface needs { rt.Go } { stream(partner.talk().input) }
 pub fn Partner.output(partner: Partner) -> rt.Iface needs { rt.Go } { stream(partner.talk().output) }
 /// What it wrote to its standard error since the last call.
-pub fn Partner.errors(partner: Partner) -> rt.Slice<u8> needs { rt.Go } { partner.talk().errors.take() }
+pub fn Partner.errors(partner: Partner) -> rt.Slice<u8> needs { rt.Go } {
+    let (text, _) = partner.talk().errors.take()
+    text
+}
 
 pub fn Partner.start(program: rt.Str, args: rt.Slice<rt.Str>) -> (Partner, rt.Iface) needs { rt.Go } {
     rt.gc_enter()
@@ -129,7 +154,7 @@ pub fn Partner.start(program: rt.Str, args: rt.Slice<rt.Str>) -> (Partner, rt.If
     (Partner {}, problem)
 }
 
-/// Ends it. Returns the rest of its standard error, and how it ended.
+/// Ends it, once. Returns the rest of its standard error, and how it ended.
 pub fn Partner.stop(partner: Partner) -> (rt.Slice<u8>, rt.Iface) needs { rt.Go } {
     rt.gc_enter()
     defer { rt.gc_leave() }
@@ -138,7 +163,8 @@ pub fn Partner.stop(partner: Partner) -> (rt.Slice<u8>, rt.Iface) needs { rt.Go 
     talk.child.kill()
     let err = talk.child.wait()
     let _ = talk.output.Close()
-    (talk.errors.finish(), err)
+    let (rest, _) = talk.errors.finish()
+    (rest, err)
 }
 
 /// Where a program writes: a temporary file that this process reads. Unlike a pipe it never makes the
@@ -150,22 +176,26 @@ priv fn Output.create() -> (Output, rt.Iface) needs { rt.Go } {
     let (writer, err) = hostio.CreateTemp(rt.Str.empty(), rt.text("output"))
     if !err.is_nil() { return (Output { writer, reader: writer }, err) }
     let (reader, problem) = hostio.Open(writer.file().name())
+    if !problem.is_nil() {
+        let _ = writer.Close()
+        let _ = hostio.Remove(writer.file().name())
+    }
     (Output { writer, reader }, problem)
 }
 
 /// What was written since the last call.
-priv fn Output.take(output: Output) -> rt.Slice<u8> needs { rt.Go } {
+priv fn Output.take(output: Output) -> (rt.Slice<u8>, rt.Iface) needs { rt.Go } {
     let text = byteio.Buffer.create()
-    let _ = text.ReadFrom(stream(output.reader))
-    text.Bytes()
+    let (_, err) = text.ReadFrom(stream(output.reader))
+    (text.Bytes(), err)
 }
 
-priv fn Output.finish(output: Output) -> rt.Slice<u8> needs { rt.Go } {
-    let text = output.take()
+priv fn Output.finish(output: Output) -> (rt.Slice<u8>, rt.Iface) needs { rt.Go } {
+    let (text, err) = output.take()
     let _ = output.writer.Close()
     let _ = output.reader.Close()
     let _ = hostio.Remove(output.writer.file().name())
-    text
+    (text, err)
 }
 
 priv fn stream(file: hostio.File) -> rt.Iface { rt.Iface { t: typeid.T_os_FilePtr, d: file.h.to_u64() } }
@@ -178,6 +208,7 @@ priv fn last_values(env: rt.Slice<rt.Str>) -> rt.Slice<rt.Str> needs { rt.Go } {
         let (name, _, _) = env.at(i).cut(rt.text("="))
         // Windows has names that start with "=".
         if name.len() == 0 { out = out.push(env.at(i)); continue }
+        if rt.paths.host().windows { name = characters.lower(name) }
         let (at, known) = place.get2(name)
         if known { out.set(at, env.at(i)); continue }
         place.set(name, out.len())

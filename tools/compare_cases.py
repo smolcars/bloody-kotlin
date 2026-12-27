@@ -212,6 +212,147 @@ class _WorkerPool:
                     pass
 
 
+class _KcPool:
+    """Bounded pool of lazy persistent `bloody-kotlin -serve` processes."""
+
+    def __init__(self, binary, size):
+        if os.name != "posix":
+            raise RuntimeError("_KcPool requires POSIX")
+        self._command = [str(binary), "-serve"]
+        self._slots = queue.Queue()
+        self._lock = threading.Lock()
+        self._procs = []
+        for _ in range(max(1, size)):
+            self._slots.put(None)
+
+    def _spawn(self):
+        stderr_file = tempfile.TemporaryFile(dir=os.environ.get("TMPDIR"))
+        try:
+            proc = subprocess.Popen(
+                self._command,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=stderr_file,
+            )
+        except BaseException:
+            stderr_file.close()
+            raise
+        entry = (proc, stderr_file)
+        with self._lock:
+            self._procs.append(entry)
+        return entry
+
+    def _discard(self, entry):
+        if entry is None:
+            return ""
+        proc, stderr_file = entry
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            proc.terminate()
+            proc.wait(timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            try:
+                proc.kill()
+                proc.wait(timeout=5)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        finally:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+        err_text = ""
+        try:
+            stderr_file.seek(0)
+            err_text = stderr_file.read().decode("utf-8", errors="replace")
+        except OSError:
+            pass
+        finally:
+            try:
+                stderr_file.close()
+            except OSError:
+                pass
+        with self._lock:
+            if entry in self._procs:
+                self._procs.remove(entry)
+        return err_text
+
+    def compile(self, args, timeout=120.0):
+        entry = self._slots.get()
+        try:
+            if entry is None or entry[0].poll() is not None:
+                if entry is not None:
+                    self._discard(entry)
+                entry = self._spawn()
+            proc = entry[0]
+            line = (json.dumps([str(a) for a in args]) + "\n").encode("utf-8")
+            proc.stdin.write(line)
+            proc.stdin.flush()
+            raw = _WorkerPool._readline_deadline(proc.stdout, timeout)
+            if raw is None:
+                detail = self._discard(entry).strip()
+                entry = None
+                msg = f"kc -serve: exited unexpectedly or timed out: {detail}" if detail else "kc -serve: exited unexpectedly or timed out"
+                raise RuntimeError(msg)
+            reply = json.loads(raw.decode("utf-8", errors="strict"))
+            if (not isinstance(reply, dict)
+                    or type(reply.get("code")) is not int
+                    or not isinstance(reply.get("out"), str)
+                    or not isinstance(reply.get("exit", False), bool)):
+                detail = self._discard(entry).strip()
+                entry = None
+                preview = raw.decode("utf-8", errors="replace").strip()[:200]
+                msg = f"kc -serve: malformed reply: {preview}"
+                if detail:
+                    msg = f"{msg}\n{detail}"
+                raise RuntimeError(msg)
+            code, out = reply["code"], reply["out"]
+            if reply.get("exit"):
+                self._discard(entry)
+                entry = None
+            return code, clean_output(out)
+        except (OSError, ValueError) as exc:
+            detail = self._discard(entry).strip() if entry is not None else ""
+            entry = None
+            msg = f"kc -serve: {exc}"
+            if detail:
+                msg = f"{msg}\n{detail}"
+            raise RuntimeError(msg) from exc
+        finally:
+            self._slots.put(entry)
+
+    def close(self):
+        with self._lock:
+            entries = list(self._procs)
+            self._procs.clear()
+        for proc, _ in entries:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+        for proc, stderr_file in entries:
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+            finally:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
+                try:
+                    stderr_file.close()
+                except OSError:
+                    pass
+
+
 class _HashMemo:
     """Thread-safe memoized SHA-256 digest cache for immutable JARs and tools."""
 
@@ -254,9 +395,9 @@ def _cache_root(use_cache):
 
 
 class CaseRuntime:
-    """Shared worker JVMs and content-addressed JetBrains cache for a compare_cases run."""
+    """Shared worker JVMs, optional kc -serve pool, and content-addressed JetBrains cache."""
 
-    def __init__(self, jobs=4, use_cache=True):
+    def __init__(self, jobs=4, use_cache=True, compiler=None):
         self.jobs = max(1, jobs)
         self.hashes = _HashMemo()
         self.cache_dir = _cache_root(use_cache)
@@ -264,12 +405,13 @@ class CaseRuntime:
             self.cache_dir.mkdir(parents=True, exist_ok=True)
         self._java_version = self._probe_java_version()
         self._temp_classes = None
-        # shortcut: persistent JVM worker pools use POSIX select timeouts; Windows
-        # falls back to parallel subprocesses with the cases-v2 cache, revisit if
+        # shortcut: persistent JVM and kc -serve worker pools use POSIX select timeouts;
+        # Windows falls back to parallel subprocesses with the cases-v2 cache, revisit if
         # Windows compare_cases latency becomes a bottleneck.
         self._worker_dir = self._prepare_worker_classes() if os.name == "posix" else None
         self._compile_pool = None
         self._run_pool = None
+        self._kc_pool = _KcPool(compiler, self.jobs) if compiler is not None and os.name == "posix" else None
         if self._worker_dir is not None:
             kotlin = Path(os.environ["KOTLIN_HOME"]) if "KOTLIN_HOME" in os.environ else None
             compiler_jar = kotlin / "lib/kotlin-compiler.jar" if kotlin else None
@@ -327,6 +469,8 @@ class CaseRuntime:
         return out if code == 0 and (out / "CaseWorker.class").is_file() else None
 
     def close(self):
+        if self._kc_pool is not None:
+            self._kc_pool.close()
         if self._compile_pool is not None:
             self._compile_pool.close()
         if self._run_pool is not None:
@@ -494,6 +638,20 @@ class CaseRuntime:
             self.cache_put(key, out, code, text)
         return code, text
 
+    def compile_ours(self, plugin, sources, classpath, out, friend=None, extra=()):
+        kc_args = []
+        if plugin:
+            kc_args.append(f"-{plugin}")
+        if friend:
+            kc_args.extend(["-friend-paths", str(friend)])
+        kc_args.extend([*extra, "-jvm-target", "17", "-cp", str(classpath), "-d", str(out), *(str(s) for s in sources)])
+        code, text = self._kc_pool.compile(kc_args)
+        java = [s for s in sources if s.suffix == ".java"]
+        if code == 0 and java:
+            code, more = self.compile_java(java, classpath, out)
+            text += more
+        return code, text
+
     def run_java(self, full_cp, main_class):
         if self._run_pool is not None:
             res = self._run_pool.call("R", full_cp, main_class)
@@ -506,6 +664,8 @@ def compile_module(who, binary, plugin, sources, classpath, out, runtime=None, s
     if who == JETBRAINS and runtime is not None:
         inferred_root = src_root or Path(os.path.commonpath([s.parent for s in sources]))
         return runtime.compile_jetbrains(plugin, sources, inferred_root, classpath, out, friend, extra)
+    if who == OURS and runtime is not None and runtime._kc_pool is not None:
+        return runtime.compile_ours(plugin, sources, classpath, out, friend=friend, extra=extra)
     kotlin = Path(os.environ["KOTLIN_HOME"])
     args = [binary] if who == OURS else [*_kotlinc_command(kotlin), "-no-stdlib"]
     if plugin and who == OURS:
@@ -641,7 +801,7 @@ def main():
         raise ValueError("No cases")
     failed = 0
     jobs = min(args.jobs, len(paths))
-    with CaseRuntime(jobs=jobs, use_cache=not args.no_cache) as runtime:
+    with CaseRuntime(jobs=jobs, use_cache=not args.no_cache, compiler=binary) as runtime:
         with ThreadPoolExecutor(jobs) as pool:
             for path, problems in zip(paths, pool.map(lambda p: check(p, binary, args.ours_only, runtime=runtime), paths)):
                 failed += bool(problems)

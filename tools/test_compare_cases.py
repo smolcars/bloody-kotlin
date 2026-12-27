@@ -359,6 +359,121 @@ class Cases(unittest.TestCase):
                     self.assertEqual(rt.run_java(str(root / "Good"), "Good"), (0, "ok"))
                     self.assertNotEqual(rt._run_pool._procs[0].pid, before_pid)
 
+    def test_kc_pool_reuses_server_recycles_on_exit_and_fails_loudly_on_crash(self):
+        if os.name != "posix":
+            self.skipTest("_KcPool is POSIX-only")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_kc = root / "fake-kc"
+            fake_kc.write_text(
+                f"#!{sys.executable}\n"
+                "import json, os, sys, time\n"
+                "assert sys.argv[1:] == ['-serve'], sys.argv\n"
+                "for line in sys.stdin:\n"
+                "    args = json.loads(line)\n"
+                "    if 'CRASH' in args:\n"
+                "        sys.stderr.write('panic: boom\\n')\n"
+                "        sys.stderr.flush()\n"
+                "        sys.exit(2)\n"
+                "    if 'MALFORMED' in args:\n"
+                "        sys.stdout.write('not-json\\n')\n"
+                "        sys.stdout.flush()\n"
+                "        continue\n"
+                "    if 'SLOW' in args:\n"
+                "        time.sleep(0.5)\n"
+                "        sys.stdout.write(json.dumps({'code': 0, 'out': ''}) + '\\n')\n"
+                "        sys.stdout.flush()\n"
+                "        continue\n"
+                "    if 'EXIT_AFTER' in args:\n"
+                "        sys.stdout.write(json.dumps({'code': 1, 'out': f'pid={os.getpid()}', 'exit': True}) + '\\n')\n"
+                "        sys.stdout.flush()\n"
+                "        sys.exit(0)\n"
+                "    out = f'pid={os.getpid()}|args={json.dumps(args)}\\nPicked up JAVA_TOOL_OPTIONS: -Xmx1g'\n"
+                "    sys.stdout.write(json.dumps({'code': 0, 'out': out}) + '\\n')\n"
+                "    sys.stdout.flush()\n"
+            )
+            fake_kc.chmod(0o755)
+
+            pool = compare_cases._KcPool(fake_kc, 1)
+            try:
+                c1, out1 = pool.compile(["-serialization", "Main.kt"])
+                c2, out2 = pool.compile(["-friend-paths", "lib", "Main.kt"])
+                self.assertEqual((c1, c2), (0, 0))
+                self.assertNotIn("JAVA_TOOL_OPTIONS", out1)
+                pid1 = out1.split("|", 1)[0]
+                pid2 = out2.split("|", 1)[0]
+                self.assertEqual(pid1, pid2)
+                self.assertIn('["-serialization", "Main.kt"]', out1)
+                self.assertIn('["-friend-paths", "lib", "Main.kt"]', out2)
+
+                # exit=True returns the compiler reply and recycles the worker for the next call.
+                c3, out3 = pool.compile(["EXIT_AFTER"])
+                self.assertEqual((c3, out3), (1, pid1))
+                c4, out4 = pool.compile(["Main.kt"])
+                self.assertEqual(c4, 0)
+                self.assertNotEqual(out4.split("|", 1)[0], pid1)
+
+                # Crash, malformed JSON, and timeout must raise RuntimeError (never hide a -serve bug).
+                with self.assertRaisesRegex(RuntimeError, "panic: boom"):
+                    pool.compile(["CRASH"])
+                with self.assertRaisesRegex(RuntimeError, "kc -serve:"):
+                    pool.compile(["MALFORMED"])
+                with self.assertRaisesRegex(RuntimeError, "exited unexpectedly or timed out"):
+                    pool.compile(["SLOW"], timeout=0.1)
+
+                # Pool recovers cleanly after discarding broken workers.
+                c5, _ = pool.compile(["Main.kt"])
+                self.assertEqual(c5, 0)
+            finally:
+                pool.close()
+
+    def test_compile_module_routes_ours_to_kc_pool_only_when_configured(self):
+        if os.name != "posix":
+            self.skipTest("_KcPool is POSIX-only")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            kotlin = root / "kotlin"
+            (kotlin / "lib").mkdir(parents=True)
+            src_kt = root / "Main.kt"
+            src_java = root / "Helper.java"
+            src_kt.write_text("fun main() {}\n")
+            src_java.write_text("public class Helper {}\n")
+            out = root / "out"
+            out.mkdir()
+            seen = []
+
+            class FakeKcPool:
+                def compile(self, args, timeout=120.0):
+                    seen.append(args)
+                    return 0, "kc-ok"
+
+                def close(self):
+                    pass
+
+            with patch.dict(os.environ, {"KOTLIN_HOME": str(kotlin), "KC_KOTLINC_CACHE": "off"}, clear=False):
+                with patch.object(compare_cases.CaseRuntime, "_prepare_worker_classes", return_value=None):
+                    # Without compiler=, CaseRuntime leaves _kc_pool unset (used by compare_generated.py).
+                    with compare_cases.CaseRuntime(jobs=1, use_cache=False) as rt_plain:
+                        self.assertIsNone(rt_plain._kc_pool)
+                    # With compiler=, compile_module sends ours through _kc_pool and runs compile_java.
+                    with compare_cases.CaseRuntime(jobs=1, use_cache=False, compiler=root / "kc") as rt:
+                        rt._kc_pool = FakeKcPool()
+                        with patch.object(rt, "compile_java", return_value=(0, "\njavac-ok")) as jc, \
+                                patch.object(compare_cases, "run") as run_mock:
+                            code, text = compare_cases.compile_module(
+                                compare_cases.OURS, root / "kc", "compose", [src_kt, src_java],
+                                "cp.jar", out, runtime=rt, friend=root / "lib", extra=["-Werror"],
+                            )
+                            self.assertEqual((code, text), (0, "kc-ok\njavac-ok"))
+                            run_mock.assert_not_called()
+                            jc.assert_called_once_with([src_java], "cp.jar", out)
+                            self.assertEqual(
+                                seen,
+                                [["-compose", "-friend-paths", str(root / "lib"), "-Werror",
+                                  "-jvm-target", "17", "-cp", "cp.jar", "-d", str(out),
+                                  str(src_kt), str(src_java)]],
+                            )
+
 
 if __name__ == "__main__":
     unittest.main()

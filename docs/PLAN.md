@@ -287,8 +287,9 @@ that returns one. None has a fix planned yet.
 **Refused, but valid**
 
 - `J.get()!!` at the end of a branch whose value isn't used.
-- A `String` from `Inner` in a static class of a Java class that extends
-  `Outer<String>`: ours takes it as raw.
+- A `String` from `Inner` in a Java source whose class extends `Outer<String>`,
+  where `Outer` is a library's class or the source names `Inner` in a static
+  class: ours takes it as raw.
 - A Java field of type `T.Inner` for a `T extends Outer<String>`: ours takes it
   as `T`.
 - `run { if (c) J.get() else throw e }`, also with a generic Kotlin function.

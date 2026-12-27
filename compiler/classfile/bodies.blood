@@ -1,0 +1,206 @@
+/// Makes the records of methods' bodies from what `jvm` reads.
+/// shortcut: until inline and codegen use `jvm` values themselves.
+namespace classfile
+
+/// Finds the bodies of a class's methods, without reading them.
+pub fn NewMethodReader(data: rt.Slice<u8>) -> (MethodReaderPtr, rt.Iface) needs { rt.Go } {
+    rt.gc_enter()
+    defer { rt.gc_leave() }
+    let constants = jvm.Constants.of(data.raw()) catch { e => return (MethodReaderPtr {}, issue(e)) }
+    let r = jvm.Reader.open(data.raw(), constants)
+    let b = r.bodies() catch { e => return (MethodReaderPtr {}, issue(e)) }
+    let h = Handles.of_method(data, r.pool)
+    let methods = rt.Map.make<MethodKey, MethodEntryPtr>(b.methods.len().to_i64())
+    let order = [h.entry(place) for place in b.methods]
+    for entry in order {
+        let e = entry.get_()
+        methods.set(MethodKey { name: e.name, desc: e.desc }, entry)
+    }
+    let debug = if b.source_debug is .Some(span) {
+        let text = rt.Str.from_bytes(data.sub(span.start.to_i64(), span.end.to_i64()))
+        ClassDebugPtr.new_(ClassDebug { text: text, smap: parallel.Lazy.new<SMAPPtr>() })
+    } else { ClassDebugPtr {} }
+    let made = MethodReader {
+        data: data, constants: rt.slice_of_words(constants.starts), bootstrap_methods: rt.slice_of_words(b.bootstrap_methods), class: h.text(b.class), facade: h.text(b.facade),
+        source: h.text(b.source), debug: debug, methods: methods, order: listed(order),
+    }
+    (MethodReaderPtr.new_(made), rt.Iface {})
+}
+
+priv fn Handles.entry(mut h: Handles, m: jvm.BodyPlace) -> MethodEntryPtr needs { rt.Go } {
+    MethodEntryPtr.new_(MethodEntry {
+        name: h.text(m.name), desc: h.text(m.descriptor), access: m.access, class_constant: m.class.number,
+        name_constant: m.name.number, descriptor_constant: m.descriptor.number, start: m.place.start, end: m.place.end,
+        body: parallel.Lazy.new<(MethodPtr, rt.Iface)>(),
+    })
+}
+
+priv fn MethodReaderPtr.pool(r: MethodReaderPtr) -> jvm.Pool needs { rt.Go } { jvm.Pool { bytes: r.data().raw(), starts: r.constants().words() } }
+
+/// Reads the body of the method with a name and a descriptor, once for all who ask.
+pub fn MethodReaderPtr.ReadMethod(r: MethodReaderPtr, name: rt.Str, desc: rt.Str) -> (MethodPtr, rt.Iface) needs { rt.Go } {
+    rt.gc_enter()
+    defer { rt.gc_leave() }
+    let entry = r.methods().get(MethodKey { name: name, desc: desc })
+    if entry.is_nil() {
+        return (MethodPtr {}, display.failure(rt.text("%s%s: %w"), rt.slice_of<rt.Iface>([bridge.text(name), bridge.text(desc), ErrNotFound.get()])))
+    }
+    let e = entry.get_()
+    e.body.get({ => r.read_entry(e) })
+}
+
+priv fn MethodReaderPtr.read_entry(r: MethodReaderPtr, e: MethodEntry) -> (MethodPtr, rt.Iface) needs { rt.Go } {
+    let place = jvm.BodyPlace {
+        class: jvm.Text { number: e.class_constant }, access: e.access, name: jvm.Text { number: e.name_constant },
+        descriptor: jvm.Text { number: e.descriptor_constant },
+        place: jvm.Span { start: e.start, end: e.end },
+    }
+    let pool = r.pool()
+    let body = pool.body(place) catch { e2 => {
+        let names = rt.slice_of<rt.Iface>([bridge.text(r.class()), bridge.text(e.name), bridge.text(e.desc), issue(e2)])
+        return (MethodPtr {}, display.failure(rt.text("%s.%s%s: %w"), names))
+    } }
+    let h = Handles.of_method(r.data(), pool)
+    (MethodPtr.new_(h.body(body, r, e)), rt.Iface {})
+}
+
+/// Reads the body of the method with a name and a descriptor.
+pub fn ReadMethod(data: rt.Slice<u8>, name: rt.Str, desc: rt.Str) -> (MethodPtr, rt.Iface) needs { rt.Go } {
+    rt.gc_enter()
+    defer { rt.gc_leave() }
+    let (r, err) = NewMethodReader(data)
+    if err.is_nil() { r.ReadMethod(name, desc) } else { (MethodPtr {}, err) }
+}
+
+/// Reads the bodies of all the methods of a class that have one.
+pub fn ReadMethods(data: rt.Slice<u8>) -> (rt.Slice<MethodPtr>, rt.Iface) needs { rt.Go } {
+    rt.gc_enter()
+    defer { rt.gc_leave() }
+    let (r, err) = NewMethodReader(data)
+    if !err.is_nil() { return (rt.Slice<MethodPtr> {}, err) }
+    let methods: Vec<MethodPtr> = []
+    let order = r.order()
+    for i in 0i64..order.len() {
+        let e = order.at(i).get_()
+        let (m, wrong) = r.ReadMethod(e.name, e.desc)
+        if !wrong.is_nil() { return (rt.Slice<MethodPtr> {}, wrong) }
+        methods.push(m)
+    }
+    (listed(methods), rt.Iface {})
+}
+
+priv fn Handles.body(mut h: Handles, b: jvm.Body, r: MethodReaderPtr, e: MethodEntry) -> Method needs { rt.Go } {
+    Method {
+        Class: r.class(), Facade: r.facade(), Access: e.access, Name: e.name, Desc: e.desc, MaxStack: b.max_stack.to_i64(),
+        MaxLocals: b.max_locals.to_i64(), Code: h.data.sub(b.code.start.to_i64(), b.code.end.to_i64()), CodeOff: b.code.start.to_i64(),
+        Handlers: listed([Handler {
+            Start: handler.start.to_i64(), End: handler.end.to_i64(), Handler: handler.target.to_i64(), Catch: h.text(handler.class),
+        } for handler in b.handlers]),
+        Frames: if b.frames is .Some(frames) { h.frames(frames, e.desc) } else { rt.Map<i64, FramePtr> {} },
+        Lines: listed([[line.at.to_i64(), line.number.to_i64()] for line in b.lines]),
+        Vars: listed([LocalVar {
+            Start: v.start.to_i64(), Length: v.length.to_i64(), Slot: v.slot.to_i64(), Name: h.text(v.name), Desc: h.text(v.descriptor),
+        } for v in b.variables]),
+        Source: r.source(), debug: r.debug(), reader: r,
+    }
+}
+
+/// The frames by offset. Those with the same locals share them.
+priv fn Handles.frames(mut h: Handles, frames: jvm.Frames, descriptor: rt.Str) -> rt.Map<i64, FramePtr> needs { rt.Go } {
+    let made = rt.Map.make<i64, FramePtr>(frames.list.len().to_i64())
+    let last: Option<(u32, rt.Slice<Vtype>)> = .None
+    for f in frames.list {
+        let locals = if last is .Some((start, same)) && start == f.locals.start { same } else { h.types(f.locals.of(frames.types), descriptor) }
+        last = .Some((f.locals.start, locals))
+        made.set(f.at.to_i64(), FramePtr.new_(Frame { Locals: locals, Stack: h.types(f.stack.of(frames.types), descriptor) }))
+    }
+    made
+}
+
+priv fn Handles.types(mut h: Handles, types: [jvm.VerificationType], descriptor: rt.Str) -> rt.Slice<Vtype> needs { rt.Go } {
+    listed([h.verification_type(typ, descriptor) for typ in types])
+}
+
+priv fn Handles.verification_type(mut h: Handles, typ: jvm.VerificationType, descriptor: rt.Str) -> Vtype needs { rt.Go } {
+    match typ {
+        .Top => Vtype {}
+        .Int => Vtype { tag: 1 }
+        .Float => Vtype { tag: 2 }
+        .Double => Vtype { tag: 3 }
+        .Long => Vtype { tag: 4 }
+        .Null => Vtype { tag: 5 }
+        .UninitializedThis => Vtype { tag: 6 }
+        .Object(name) => object(h.text(name))
+        .Parameter(span) => object(descriptor.sub(span.start.to_i64(), span.end.to_i64()))
+        .New(at) => Vtype { tag: 8, off: at.to_i64() }
+    }
+}
+
+/// The source map of the method's class, or nil if it has none, or one that isn't
+/// kotlinc's.
+pub fn MethodPtr.SMAP(m: MethodPtr) -> SMAPPtr needs { rt.Go } {
+    let debug = m.debug()
+    if debug.is_nil() { return SMAPPtr {} }
+    debug.smap().get({ =>
+        let (map, wrong) = ParseSMAP(debug.text())
+        if wrong.is_nil() { map } else { SMAPPtr {} }
+    })
+}
+
+/// The text of the source map of the method's class, or "".
+pub fn MethodPtr.SourceDebug(m: MethodPtr) -> rt.Str needs { rt.Go } { if m.debug().is_nil() { rt.Str {} } else { m.debug().text() } }
+
+/// Reads the instructions of the body, with their constants.
+pub fn MethodPtr.Decode(m: MethodPtr) -> (rt.Slice<Insn>, rt.Iface) needs { rt.Go } {
+    rt.gc_enter()
+    defer { rt.gc_leave() }
+    let pool = m.reader().pool()
+    let found = pool.instructions(m.reader().bootstrap_methods().words(), m.Code().raw()) catch { e => return (rt.Slice<Insn> {}, issue(e)) }
+    let h = Handles.of_method(m.reader().data(), pool)
+    let methods = [h.bootstrap_method(method, found.arguments) for method in found.bootstrap_methods]
+    (listed([h.instruction(i, found.cases, methods) for i in found.list]), rt.Iface {})
+}
+
+priv fn Handles.instruction(mut h: Handles, i: jvm.Instruction, cases: [jvm.Case], methods: [BootstrapPtr]) -> Insn needs { rt.Go } {
+    let plain = Insn { Off: i.at.to_i64(), Op: i.opcode, Len: i.length.to_i64() }
+    match i.operand {
+        .None => plain
+        .Number(n) => Insn { Int: n.to_i64(), ..plain }
+        .Real(n) => Insn { Float: n, ..plain }
+        .Load(constant) => {
+            let c = h.loadable(constant)
+            let (class, text) = if c.Kind == ConstClass { (c.Str, rt.Str {}) } else { (rt.Str {}, c.Str) }
+            Insn { Const: c.Kind, Int: c.Int, Float: c.Float, Str: text, Class: class, ..plain }
+        }
+        .Local(local) => Insn { Local: local.to_i64(), ..plain }
+        .Increment { local, by } => Insn { Local: local.to_i64(), Int: by.to_i64(), ..plain }
+        .Jump(target) => Insn { Target: target, ..plain }
+        .Switch { default, cases: list } => {
+            let own = list.of(cases)
+            Insn { Target: default, Keys: listed([c.key for c in own]), Targets: listed([c.target for c in own]), ..plain }
+        }
+        .Member(m) => Insn { Owner: h.text(m.owner), Name: h.text(m.name), Desc: h.text(m.descriptor), Iface: m.in_interface, ..plain }
+        .Dynamic { name, descriptor, method } => Insn { Name: h.text(name), Desc: h.text(descriptor), Bootstrap: methods[method.index.to_u64()], ..plain }
+        .Class(name) => Insn { Class: h.text(name), ..plain }
+        .Arrays { class, dimensions } => Insn { Class: h.text(class), Int: dimensions.to_i64(), ..plain }
+    }
+}
+
+priv fn Handles.bootstrap_method(mut h: Handles, m: jvm.BootstrapMethod, arguments: [jvm.Loadable]) -> BootstrapPtr needs { rt.Go } {
+    BootstrapPtr.new_(Bootstrap {
+        Kind: m.kind, Owner: h.text(m.member.owner), Name: h.text(m.member.name), Desc: h.text(m.member.descriptor),
+        Iface: m.member.in_interface, Args: listed([h.loadable(a) for a in m.arguments.of(arguments)]),
+    })
+}
+
+priv fn Handles.loadable(mut h: Handles, constant: jvm.Loadable) -> Const needs { rt.Go } {
+    match constant {
+        .Constant(.Int(n)) => Const { Kind: ConstInt, Int: n.to_i64() }
+        .Constant(.Long(n)) => Const { Kind: ConstLong, Int: n }
+        .Constant(.Float(n)) => Const { Kind: ConstFloat, Float: n.to_f64() }
+        .Constant(.Double(n)) => Const { Kind: ConstDouble, Float: n }
+        .Constant(.String(text)) => Const { Kind: ConstString, Str: h.text(text) }
+        .Class(name) => Const { Kind: ConstClass, Str: h.text(name) }
+        .Other => Const { Kind: ConstOther }
+    }
+}

@@ -86,6 +86,22 @@ before changing the pinned behavior.
   `longs += id(1)` for a `MutableList<Long>`.
 - [x] Reject version annotations that go backwards, by the order Maven gives
   them, as JetBrains does.
+- [x] Try three projects that aren't apps, ktfmt, KotlinPoet and ktlint, and
+  fix the nine bugs they showed. Two were silent: `@Synchronized`, `@Strictfp`,
+  `@Throws` and `@JvmSynthetic` on accessors, constructors and fields did
+  nothing, and a repeated annotation crashed reflection. The rest was valid
+  code that ours refused. ktfmt and KotlinPoet now build in full with ours and
+  pass the same 1,642 and 1,150 tests as with JetBrains' compiler. With 29 of
+  ktlint's 34 modules built by ours, its tests end as with JetBrains', 4,972
+  passing. The other five need the Poko compiler plugin, which ours doesn't
+  have. Known and left: `-language-version` only changes the rules for `return`
+  in a function with an expression body, Java's `null` isn't refused in a few
+  statements that throw a `NullPointerException` in Kotlin, and a generic call
+  with `!!` that ends a branch can't be inferred.
+- [x] Fix two errors that had stopped Mihon and noah from building: a lambda
+  checked before the type arguments of a constructor reference in an earlier
+  argument were known, and `else value` read as the modifier `value` when a
+  declaration followed on the next line.
 
 **Phase 6 · Performance.** Measure incremental builds, persistent workers,
 parallel compilation and Android builder integration.

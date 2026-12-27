@@ -258,8 +258,9 @@ object KcArgs {
     "-P plugin:androidx.compose.compiler.plugins.kotlin:metricsDestination",
   )
 
-  // kc does without these: a module is checked as Kotlin 2.5's default mode checks it, its
-  // warnings have their own levels, and its null checks stay.
+  // kc does without these: a module is checked as Kotlin 2.5's default mode checks it, but for
+  // the few rules that follow -language-version, its warnings have their own levels, and its
+  // null checks stay.
   private val without = setOf(
     "-language-version", "-progressive", "-Xwarning-level",
     "-Xno-param-assertions", "-Xno-call-assertions", "-Xno-receiver-assertions",
@@ -435,7 +436,7 @@ if (gradle.parent == null) {
         listOfNotNull(language?.takeIf { kcKotlin != null && !kcKotlin.startsWith("$it.") }?.let { "-language-version $it" }) +
         listOfNotNull("-progressive".takeIf { option("getProgressiveMode") == true })
       for (a in leftOut.distinct()) if (KcKotlin.once("$build $a")) {
-        logger.warn("kc: ${task.path} is compiled with $a, which kc leaves out (this is said once a build)")
+        logger.warn("kc: ${task.path} is compiled with $a, which kc ${if (a.startsWith("-language-version")) "follows only in part" else "leaves out"} (this is said once a build)")
       }
 
       val args = mutableListOf(kc, "-d", dest.path)
@@ -548,6 +549,11 @@ if (gradle.parent == null) {
       // whose getVersion is "2.2"), or an -api-version of its free arguments, which come later.
       (KcArgs.value(freeArgs, "-api-version") ?: option("getApiVersion")?.let { call(it, "getVersion") as String? })
         ?.let { args += listOf("-api-version", it) }
+      // Of the versions kc takes, the nearest to the module's.
+      (KcArgs.value(freeArgs, "-language-version") ?: language)?.split('.')?.mapNotNull { it.toIntOrNull() }
+        ?.takeIf { it.size == 2 }?.let { (major, minor) ->
+          args += listOf("-language-version", if (major < 2) "2.2" else "2.${minor.coerceIn(2, 5)}")
+        }
       // The JVM version the class files are for, the module's jvmTarget, as kotlinc's -jvm-target:
       // a library's inline functions built for a higher one are errors, as with kotlinc.
       (KcArgs.value(freeArgs, "-jvm-target") ?: option("getJvmTarget")?.let { call(it, "getTarget") as String })

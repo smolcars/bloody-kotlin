@@ -15,7 +15,7 @@ remain in history.
 | JVM output | [codegen](../compiler/codegen), [classfile](../compiler/classfile) and [inline](../compiler/inline), which copies inline function bodies into their callers |
 | Libraries on the class path | [classpath](../compiler/classpath) indexes JARs and the JDK. [jvm](../compiler/jvm) reads the declarations of class files, and [classfile](../compiler/classfile) hands them to the packages that still use the shared heap. [metadata](../compiler/metadata) reads and writes Kotlin metadata, and [kmeta](../compiler/kmeta) hands it to the packages that still use the shared heap. [javasrc](../compiler/javasrc) reads Java source files. |
 | Language settings | [langfeat](../compiler/langfeat) lists language features and their versions. [mavenver](../compiler/mavenver) orders Maven versions. |
-| Analysis for tools | [analysis](../compiler/analysis), its [Kotlin API](../compiler/analysis/ka) and [syntax trees](../compiler/psi). [kaops](../compiler/kaops) serves them through the binary interface in [kcabi](../compiler/kcabi). |
+| Syntax trees with all tokens | [psi](../compiler/psi) keeps a file as kotlinc's parser sees it. lower makes the tree for check from it. |
 | Numeric literals and diagnostics | [numeric](../compiler/numeric) parses and prints both JVM float widths and reports conversion errors. [numbers](../rt/numbers) handles integer bounds, separators, JVM math and diagnostic positions. |
 | Formatting | [display](../compiler/display) formats arguments and keeps the causes of wrapped errors. [quoted](../rt/quoted) shares printable ranges between diagnostics and test fixtures. |
 | Value-class method names | [types](../compiler/types/value.blood) assembles the mangling input. [Binary keys](../rt/binary/keys.blood) encode the five-byte digest prefix. |
@@ -28,7 +28,7 @@ remain in history.
 | Shared state | [Locks and atomic cells](../rt/shared) refer to state in the traced heap. [Worker groups and caches](../compiler/parallel) coordinate publication, reuse and cleanup on panic. |
 | Host integration | [Paths](../rt/paths), [open files](../compiler/host/file.blood), [folders](../compiler/host/folders.blood), [environment snapshots](../compiler/host/environment.blood) and [finding programs](../compiler/host/find.blood). The compiler never starts a program. The verifier and the tests do, with a [small helper](../compiler/host/run.blood). |
 | Classpath archives | [archive](../compiler/archive) reads JARs and the compressed resources of JDK images. The JARs of the verifier and the tests come from a [small writer](../compiler/harness/jar.blood). |
-| Server protocol | [protocol](../compiler/protocol) reads and writes JSON lines. The verifier owns [analysis record encoding](../compiler/analysis/records_test_.blood). |
+| Server protocol | [protocol](../compiler/protocol) reads and writes JSON lines. |
 | Values of a type known only while running | [inspect](../compiler/inspect) reads the shared type tables. Tree copies, syntax comparison, printing and the tests use it. |
 | Cache keys and profiles | [fingerprint](../compiler/fingerprint) digests cache keys and incremental signatures. [profile](../compiler/profile) writes CPU and memory profiles. |
 | Shared tables | [typeid](../compiler/typeid) names the type tags. [gen](../compiler/gen) holds startup data and maps callback numbers and interface methods to functions. |
@@ -174,8 +174,3 @@ built first.
 ```sh
 python3 tools/compare_outputs.py OLD NEW --kotlin "${KOTLIN_SOURCE:?}"
 ```
-
-Two skipped `TestDumpFacts` tests write analysis dumps for inspection. To
-run one, set `KC_FACTS_DUMP` to an output directory and `TEST_PACKAGE` to
-`analysis` or `analysis/ka`. Start `verify-kotlin TestDumpFacts` in that
-package's folder of a private copy of `tests/fixtures`.

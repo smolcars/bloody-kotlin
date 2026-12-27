@@ -43,8 +43,6 @@ A scope holds up to 9 GiB of objects and one object up to 1 GiB. A compile
 that needs more fails.
 
 After changing the layout, run the
-[retention](../compiler/analysis/retain_test_.blood),
-[reuse](../compiler/analysis/ka/retain_test_.blood),
 [library](../compiler/check/retained_test_.blood) and
 [weak reference](../compiler/interop/retention_test_.blood) tests.
 They have caught false references that the other tests missed.

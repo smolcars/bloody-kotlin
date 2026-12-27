@@ -283,6 +283,11 @@ that returns one. None has a fix planned yet.
 
 - A Java class in package `p` whose superclass `N` doesn't exist: ours can't
   access `p.N`, JetBrains' `N`.
+- 25% of the errors (6,175 of 24,903) and 9% of the warnings (367 of 4,163)
+  start at another place, nearly always in another column of the same line.
+  Measured on December 27, 2026 on the tests with a single file of JetBrains'
+  diagnostics suite. It doesn't count missing or extra messages, and pairs can be
+  matched wrongly where a kind of message occurs twice on neighboring lines.
 
 **Refused, but valid**
 

@@ -1,458 +1,228 @@
+/// Extensions that can never be called, as a member of the receiver's class is called instead.
 namespace check
 
-// shadowWarnings reports the extensions declared in the file, in its
-// classes and, through localWarnings, in its functions that members
-// shadow.
-@overflow(wrap)
+/// Reports the shadowed extensions among the file's declarations and the members of its classes. The main walk of
+/// `localWarnings` finds the local ones.
 pub fn CheckerPtr.shadowWarnings(c: check.CheckerPtr) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let items = c.file().Decls()
-    for index in 0i64..items.len() {
-        let d = items.at(index)
-        c.extShadowed(d)
-    }
-    let items = c.classes()
-    for index in 0i64..items.len() {
-        let cd = items.at(index)
-        let items = cd.Members()
-        for index in 0i64..items.len() {
-            let m = items.at(index)
-            c.extShadowed(m)
-        }
+    let declarations = c.file().Decls()
+    for i in 0..declarations.len() { c.extShadowed(declarations.at(i)) }
+    let classes = c.classes()
+    for i in 0..classes.len() {
+        let members = classes.at(i).Members()
+        for k in 0..members.len() { c.extShadowed(members.at(k)) }
     }
 }
 
-// extShadowed reports extension d, a function or a property, if a member
-// shadows it.
-@overflow(wrap)
+/// Reports `d` if it is an extension that a member shadows.
 pub fn CheckerPtr.extShadowed(c: check.CheckerPtr, d: rt.Iface) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let frame_ = rt.frame(2)
-    defer { rt.unframe(frame_) }
     match syntax.node(d) {
         .FunDecl(d) => {
-            if !d.Sym().is_nil() && !d.Sym().CompanionRecv().is_nil() && (!d.Sym().Ext()) && (!d.Generated()) && !rt.Str.eq(d.Name(), rt.Str { v: 0 }) && !d.Name().is("<no name provided>") {
-                c.companionExtShadowed(d)
-                return
-            }
-            if d.Recv().is_nil() || d.Sym().is_nil() || (!d.Sym().Ext()) || d.Generated() || rt.Str.eq(d.Name(), rt.Str { v: 0 }) || d.Name().is("<no name provided>") {
-                return
-            }
-            if !c.shadowable(syntax.ModifiersPtr { h: d.h }, d.Sym().Recv()) {
-                return
-            }
-            c.extFunShadowed(d)
+            let f = d.Sym()
+            if f.is_nil() || d.Generated() || d.Name().is_empty() || d.Name().is("<no name provided>") { return }
+            if !f.Ext() {
+                if !f.CompanionRecv().is_nil() { c.shadowed_companion_function(d) }
+            } else if !d.Recv().is_nil() && can_be_shadowed(syntax.ModifiersPtr { h: d.h }, f.Recv()) { c.shadowed_function(d) }
         }
         .PropDecl(d) => {
-            if d.Recv().is_nil() || d.Getter().is_nil() || d.Getter().Sym().is_nil() || d.Generated() {
-                return
-            }
-            if !c.shadowable(syntax.ModifiersPtr { h: d.h }, d.Getter().Sym().Recv()) {
-                return
-            }
-            let (_, ok) = c.shadowingProp(d.Getter().Sym().Recv(), d.Name())
-            if ok || c.builtinPropShadows(d.Getter().Sym().Recv(), d.Name()) {
-                c.warnf(d.P(), rt.text("EXTENSION_SHADOWED_BY_MEMBER"), rt.text("extension is shadowed by a member: %s"), rt.slice_at<rt.Iface>(frame_.at, [bridge.text(d.Name())]))
-            }
+            if d.Recv().is_nil() || d.Getter().is_nil() || d.Getter().Sym().is_nil() || d.Generated() { return }
+            let receiver = d.Getter().Sym().Recv()
+            if !can_be_shadowed(syntax.ModifiersPtr { h: d.h }, receiver) { return }
+            if c.member_property(receiver, d.Name()).is_some() || c.has_built_in_property(receiver, d.Name()) { c.shadowed_by_member(d.P(), d.Name()) }
         }
         _ => {}
     }
 }
 
-// companionExtShadowed reports companion extension function d, companion
-// fun C.f(), if a function of C's companion blocks that is visible
-// everywhere shadows it: C.f() calls that one. C's instance members
-// don't.
-@overflow(wrap)
-pub fn CheckerPtr.companionExtShadowed(c: check.CheckerPtr, d: syntax.FunDeclPtr) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let frame_ = rt.frame(2)
-    defer { rt.unframe(frame_) }
-    let e = d.Sym()
-    if d.Expect() || d.Actual() || !(syntax.ModifiersPtr { h: d.h }).Find(rt.Str { v: 0 }, rt.text("internal.HidesMembers")).is_nil() || !(syntax.ModifiersPtr { h: d.h }).Find(rt.Str { v: 0 }, rt.text("HidesMembers")).is_nil() {
+priv fn CheckerPtr.shadowed_by_member(c: check.CheckerPtr, at: syntax.Pos, name: rt.Str) needs { rt.Go } {
+    c.warning(at, "EXTENSION_SHADOWED_BY_MEMBER", "extension is shadowed by a member: %s", [bridge.text(name)])
+}
+
+/// Reports `companion fun C.f()` if a function in a companion block of `C` shadows it. Members of its instances don't.
+priv fn CheckerPtr.shadowed_companion_function(c: check.CheckerPtr, d: syntax.FunDeclPtr) needs { rt.Go } {
+    let extension = d.Sym()
+    if d.Expect() || d.Actual() || hides_members(syntax.ModifiersPtr { h: d.h }) { return }
+    check.ensureFun(extension)
+    let members = extension.CompanionRecv().Statics().get(d.Name())
+    let is_shadowed = members.any_match({ m => m.CompanionBlock() && !m.Private() && !m.Protected() && c.function_shadows(m, rt.Map<types.TypeParamSymPtr, types.Arg> {}, extension) })
+    if is_shadowed { c.shadowed_by_member(d.P(), d.Name()) }
+}
+
+/// Whether an extension with these modifiers and this receiver may be shadowed. Its receiver has to be a class that is
+/// known, isn't nullable, and has all its type arguments.
+priv fn can_be_shadowed(m: syntax.ModifiersPtr, receiver: types.Type) -> bool needs { rt.Go } {
+    if m.Expect() || m.Actual() || m.Override() || hides_members(m) { return false }
+    if !check.certainCastType(receiver) || types.MayBeNull(receiver) || receiver.IsParam() { return false }
+    receiver.K != types.Class || !receiver.C.is_nil() && types.ArgsPtr.Len(receiver.A) == receiver.C.TypeParams().len()
+}
+
+priv fn hides_members(m: syntax.ModifiersPtr) -> bool needs { rt.Go } {
+    !m.Find(rt.Str.empty(), rt.text("internal.HidesMembers")).is_nil() || !m.Find(rt.Str.empty(), rt.text("HidesMembers")).is_nil()
+}
+
+/// Reports an extension function if a member function shadows it, or a member property whose value can be called.
+priv fn CheckerPtr.shadowed_function(c: check.CheckerPtr, d: syntax.FunDeclPtr) needs { rt.Go } {
+    let extension = d.Sym()
+    check.ensureFun(extension)
+    if is_shadowed_by_any(extension) || is_shadowed_by_operator(extension) {
+        c.shadowed_by_member(d.P(), d.Name())
         return
     }
-    check.ensureFun(e)
-    let items = e.CompanionRecv().Statics().get(d.Name())
-    for index in 0i64..items.len() {
-        let m = items.at(index)
-        if m.CompanionBlock() && (!m.Private()) && (!m.Protected()) && c.funShadows(m, rt.Map<types.TypeParamSymPtr, types.Arg> {}, e) {
-            c.warnf(d.P(), rt.text("EXTENSION_SHADOWED_BY_MEMBER"), rt.text("extension is shadowed by a member: %s"), rt.slice_at<rt.Iface>(frame_.at, [bridge.text(d.Name())]))
-            return
-        }
-    }
-}
-
-// shadowable reports whether an extension with modifiers m and receiver
-// type recv may be shadowed: it isn't expect, actual or an override, nor
-// annotated @HidesMembers, and its receiver is a class's type, not
-// nullable, of the number of type arguments its class takes.
-@overflow(wrap)
-pub fn CheckerPtr.shadowable(c: check.CheckerPtr, m: syntax.ModifiersPtr, recv: types.Type) -> bool needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    if m.Expect() || m.Actual() || m.Override() || !m.Find(rt.Str { v: 0 }, rt.text("internal.HidesMembers")).is_nil() || !m.Find(rt.Str { v: 0 }, rt.text("HidesMembers")).is_nil() {
-        return false
-    }
-    if (!check.certainCastType(recv)) || types.MayBeNull(recv) || recv.IsParam() {
-        return false
-    }
-    if recv.K == types.Class && (recv.C.is_nil() || types.ArgsPtr.Len(recv.A) != types.ClassSymPtr.TypeParams(recv.C).len()) {
-        return false
-    }
-    return true
-}
-
-// extFunShadowed reports extension function d if a member function of
-// its receiver's class shadows it, or else a member property whose value
-// has an invoke operator that does.
-@overflow(wrap)
-pub fn CheckerPtr.extFunShadowed(c: check.CheckerPtr, d: syntax.FunDeclPtr) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let frame_ = rt.frame(6)
-    defer { rt.unframe(frame_) }
-    let e = d.Sym()
-    check.ensureFun(e)
-    if c.anyMemberShadows(e) || check.builtinOperatorShadows(e) {
-        c.warnf(d.P(), rt.text("EXTENSION_SHADOWED_BY_MEMBER"), rt.text("extension is shadowed by a member: %s"), rt.slice_at<rt.Iface>(frame_.at, [bridge.text(d.Name())]))
+    let .Some(class) = class_with_members(extension.Recv()) else { return }
+    if c.has_shadowing_function(class, d.Name(), extension, false) {
+        c.shadowed_by_member(d.P(), d.Name())
         return
     }
-    let cls = check.shadowClass(e.Recv())
-    if cls.is_nil() {
-        return
-    }
-    let this = check.ownType(cls)
-    let items = c.inheritedFuns(cls, this, d.Name())
-    for index in 0i64..items.len() {
-        let m = items.at(index)
-        if c.funShadows(m.f, m.subst, e) {
-            c.warnf(d.P(), rt.text("EXTENSION_SHADOWED_BY_MEMBER"), rt.text("extension is shadowed by a member: %s"), rt.slice_at<rt.Iface>(frame_.at + 2, [bridge.text(d.Name())]))
-            return
-        }
-    }
-    let (p, ok) = c.shadowingProp(e.Recv(), d.Name())
-    if (!ok) || p.ctx {
-        return
-    }
-    let pc = check.shadowClass(types.Subst_Apply(c.memberSubst(this, p.owner), p.typ))
-    if pc.is_nil() {
-        return
-    }
-    let items = c.inheritedFuns(pc, check.ownType(pc), rt.text("invoke"))
-    for index in 0i64..items.len() {
-        let m = items.at(index)
-        if m.f.Operator() && c.funShadows(m.f, m.subst, e) {
-            c.warnf(d.P(), rt.text("EXTENSION_FUNCTION_SHADOWED_BY_MEMBER_PROPERTY_WITH_INVOKE"), rt.text("extension is shadowed by a member property %s with an invoke operator"), rt.slice_at<rt.Iface>(frame_.at + 4, [bridge.text(d.Name())]))
-            return
-        }
+    let .Some(property) = c.member_property(extension.Recv(), d.Name()) else { return }
+    if property.has_contexts { return }
+    let value = types.Subst_Apply(c.memberSubst(own_type(class), property.owner), property.t)
+    if class_with_members(value) is .Some(called) && c.has_shadowing_function(called, rt.text("invoke"), extension, true) {
+        c.warning(d.P(), "EXTENSION_FUNCTION_SHADOWED_BY_MEMBER_PROPERTY_WITH_INVOKE", "extension is shadowed by a member property %s with an invoke operator", [bridge.text(d.Name())])
     }
 }
 
-// shadowingProp returns a property of recv's class, declared or
-// inherited, that is visible everywhere and isn't an extension: a
-// property of name that an extension of recv can never be called over.
-@overflow(wrap)
-pub fn CheckerPtr.shadowingProp(c: check.CheckerPtr, recv: types.Type, name: rt.Str) -> (check.ShadowProp, bool) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let frame_ = rt.frame(7)
-    defer { rt.unframe(frame_) }
-    let cls = check.shadowClass(recv)
-    if cls.is_nil() {
-        return (check.ShadowProp {}, false)
-    }
-    let found = { let t1_ = check.ShadowPropPtr { h: frame_.at }; t1_.set_(check.ShadowProp {}); t1_ }
-    let ok = rt.Ptr.at<bool>(frame_.at + 4, false)
-    cls.Supertypes({ s => check.CheckerPtr_shadowingProp_super(name, found, ok, s) })
-    return (found.get_(), ok.get())
+/// A property that is visible wherever its class is, declared in `owner`.
+@derive(Copy)
+priv struct MemberProperty { t: types.Type, owner: types.ClassSymPtr, has_contexts: bool = false }
+
+/// The property `name` of the class of `receiver`, its own or an inherited one. No extension can be called over it.
+priv fn CheckerPtr.member_property(c: check.CheckerPtr, receiver: types.Type, name: rt.Str) -> Option<MemberProperty> needs { rt.Go } {
+    let .Some(class) = class_with_members(receiver) else { return .None }
+    let found: Vec<MemberProperty> = []
+    class.Supertypes({ s =>
+        if own_property(s, name) is .Some(property) { found.push(property) }
+        found.is_empty()
+    })
+    if found.is_empty() { .None } else { .Some(found[0]) }
 }
 
-@overflow(wrap)
-pub fn CheckerPtr_shadowingProp_super(name: rt.Str, found: check.ShadowPropPtr, ok: rt.Ptr<bool>, s: types.ClassSymPtr) -> bool needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    if s.Name().is("java/lang/Enum") || s.Name().is("kotlin/Enum") {
-        // An enum class's name and ordinal.
-        if name.is("name") || name.is("ordinal") {
-            let t2_ = check.ShadowProp { typ: types.StringType.get_(), owner: s }
-            let t3_ = true
-            found.set_(t2_)
-            ok.set(t3_)
-            if name.is("ordinal") {
-                found.set_typ(types.IntType.get_())
-            }
-        }
-    } else if (s.External() && (!s.FromKotlin())) || !s.Java().is_nil() {
-    } else if s.External() {
-        let p = s.KProps().get(name)
-        if !p.is_nil() && !p.Getter().is_nil() && (!p.Getter().Ext()) && (!p.Getter().Hidden()) && (!p.Getter().Protected()) && rt.Str.eq(p.Getter().Module(), rt.Str { v: 0 }) {
-            let t4_ = check.ShadowProp { typ: p.Getter().Ret(), owner: s }
-            let t5_ = true
-            found.set_(t4_)
-            ok.set(t5_)
-        }
-    } else {
-        let p = s.Prop(name)
-        if !p.is_nil() && p.Kind() == types.Prop && check.everywhereProp(p) {
-            check.ensureVar(p)
-            // a check of only some files may not have inferred it
-            let t6_ = check.ShadowProp { typ: p.Type(), owner: s, ctx: p.Contexts().len() > 0 }
-            let t7_ = true
-            found.set_(t6_)
-            ok.set(t7_)
-        }
+priv fn own_property(class: types.ClassSymPtr, name: rt.Str) -> Option<MemberProperty> needs { rt.Go } {
+    if class.Name().is("java/lang/Enum") || class.Name().is("kotlin/Enum") {
+        if name.is("name") { return .Some(MemberProperty { t: types.StringType.get_(), owner: class }) }
+        return if name.is("ordinal") { .Some(MemberProperty { t: types.IntType.get_(), owner: class }) } else { .None }
     }
-    return !ok.get()
+    if is_java(class) { return .None }
+    if class.External() {
+        let property = class.KProps().get(name)
+        if property.is_nil() || property.Getter().is_nil() { return .None }
+        let getter = property.Getter()
+        // One with a module is internal to it.
+        if getter.Ext() || getter.Hidden() || getter.Protected() || !getter.Module().is_empty() { return .None }
+        return .Some(MemberProperty { t: getter.Ret(), owner: class })
+    }
+    let property = class.Prop(name)
+    if property.is_nil() || property.Kind() != types.Prop || !is_visible_everywhere(property) { return .None }
+    // A check of only some files may not have inferred its type.
+    check.ensureVar(property)
+    .Some(MemberProperty { t: property.Type(), owner: class, has_contexts: property.Contexts().len() > 0 })
 }
 
-// builtinPropShadows reports whether a member property name of the
-// built-in type recv shadows an extension property: the size of a
-// collection, a map or an array, and the length of a string or another
-// CharSequence.
-@overflow(wrap)
-pub fn CheckerPtr.builtinPropShadows(c: check.CheckerPtr, recv: types.Type, name: rt.Str) -> bool needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let t1_ = name
-    if t1_.is("size") {
-        return recv.K == types.Class && !recv.C.is_nil() && (recv.IsArray() || c.isSubclassOfJava(recv.C, rt.text("java/util/Collection")) || c.isSubclassOfJava(recv.C, rt.text("java/util/Map")))
-    } else if t1_.is("length") {
-        return recv.K == types.String || (recv.K == types.Class && !recv.C.is_nil() && c.isSubclassOfJava(recv.C, rt.text("java/lang/CharSequence")))
-    }
-    return false
-}
-
-// shadowClass returns the class whose members kc judges for receiver
-// type recv: one of the program's or a Kotlin one of the class path, but
-// not one that is a Java class on the JVM, or nil.
-@overflow(wrap)
-pub fn shadowClass(recv: types.Type) -> types.ClassSymPtr needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let cls = recv.C
-    if recv.K != types.Class || cls.is_nil() {
-        return types.ClassSymPtr {}
-    }
-    cls.Ensure()
-    if (cls.External() && (!cls.FromKotlin())) || !cls.Java().is_nil() {
-        return types.ClassSymPtr {}
-    }
-    return cls
-}
-
-// everywhereProp reports whether property p of the program is public or
-// internal and not deprecated with level HIDDEN.
-@overflow(wrap)
-pub fn everywhereProp(p: types.VarSymPtr) -> bool needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let (v, ok) = check.propVisibility(p)
-    if (!ok) || (v != syntax.Public && v != syntax.Internal) || p.InheritsProtected() {
-        return false
-    }
+/// Whether a property of the program is public or internal, and not hidden by `@Deprecated`.
+priv fn is_visible_everywhere(p: types.VarSymPtr) -> bool needs { rt.Go } {
+    let (visibility, is_known) = check.propVisibility(p)
+    if !is_known || visibility != syntax.Public && visibility != syntax.Internal || p.InheritsProtected() { return false }
     match syntax.node(p.Decl()) {
-        .PropDecl(d) => {
-            return d.Recv().is_nil() && (!(syntax.ModifiersPtr { h: d.h }).Hidden())
-        }
-        .CtorParam(d) => {
-            return !(syntax.ModifiersPtr { h: d.h }).Hidden()
-        }
-        _ => {}
+        .PropDecl(d) => d.Recv().is_nil() && !(syntax.ModifiersPtr { h: d.h }).Hidden()
+        .CtorParam(d) => !(syntax.ModifiersPtr { h: d.h }).Hidden()
+        _ => false
     }
-    return false
 }
 
-// anyMemberShadows reports whether one of Any's members, which every
-// class has, shadows extension function e: equals(other: Any?),
-// hashCode() and toString().
-@overflow(wrap)
-pub fn CheckerPtr.anyMemberShadows(c: check.CheckerPtr, e: types.FunSymPtr) -> bool needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    if e.TypeParams().len() > 0 || e.Infix() || e.Params().any_match({ item => check.CheckerPtr_anyMemberShadows_f1(item) }) {
-        return false
-    }
-    let t1_ = e.Name()
-    if t1_.is("equals") {
-        return e.Params().len() == 1 && e.Params().at(0).Name().is("other") && check.certainCastType(e.Params().at(0).Type())
-    } else if t1_.is("hashCode") || t1_.is("toString") {
-        return e.Params().len() == 0 && (!e.Operator())
-    }
-    return false
+/// Whether a built-in type has a property `name`: the size of a collection, a map or an array, or the length of text.
+priv fn CheckerPtr.has_built_in_property(c: check.CheckerPtr, receiver: types.Type, name: rt.Str) -> bool needs { rt.Go } {
+    let is_class = receiver.K == types.Class && !receiver.C.is_nil()
+    if name.is("size") { return is_class && (receiver.IsArray() || c.isSubclassOfJava(receiver.C, rt.text("java/util/Collection")) || c.isSubclassOfJava(receiver.C, rt.text("java/util/Map"))) }
+    name.is("length") && (receiver.K == types.String || is_class && c.isSubclassOfJava(receiver.C, rt.text("java/lang/CharSequence")))
 }
 
-@overflow(wrap)
-pub fn CheckerPtr_anyMemberShadows_f1(p: types.VarSymPtr) -> bool needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    return p.Default() || p.Vararg()
+/// The class of a receiver, if its members are judged: not one that is a class of Java when the program runs.
+priv fn class_with_members(receiver: types.Type) -> Option<types.ClassSymPtr> needs { rt.Go } {
+    if receiver.K != types.Class || receiver.C.is_nil() { return .None }
+    receiver.C.Ensure()
+    if is_java(receiver.C) { .None } else { .Some(receiver.C) }
 }
 
-// builtinOperatorShadows reports whether one of the operator functions
-// of the numbers and Char, which take a number or a Char named other,
-// shadows extension function e: Int.rem(other: Int).
-@overflow(wrap)
-pub fn builtinOperatorShadows(e: types.FunSymPtr) -> bool needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let (n, ok) = types.OperatorFuns.get().get2(e.Name())
-    if (!ok) || e.Params().len() != n || e.TypeParams().len() > 0 || e.Infix() || e.Contexts().len() > 0 {
-        return false
+priv fn is_java(class: types.ClassSymPtr) -> bool needs { rt.Go } { class.External() && !class.FromKotlin() || !class.Java().is_nil() }
+
+/// Whether a member that all classes have shadows a function: `equals(other: Any?)`, `hashCode()` or `toString()`.
+priv fn is_shadowed_by_any(f: types.FunSymPtr) -> bool needs { rt.Go } {
+    let parameters = f.Params()
+    if f.TypeParams().len() > 0 || f.Infix() || parameters.any_match({ p => p.Default() || p.Vararg() }) { return false }
+    if f.Name().is("equals") { return parameters.len() == 1 && parameters.at(0).Name().is("other") && check.certainCastType(parameters.at(0).Type()) }
+    (f.Name().is("hashCode") || f.Name().is("toString")) && parameters.len() == 0 && !f.Operator()
+}
+
+/// Whether an operator of the numbers or of Char shadows a function, as `Int.rem(other: Int)`.
+priv fn is_shadowed_by_operator(f: types.FunSymPtr) -> bool needs { rt.Go } {
+    let (count, is_operator) = types.OperatorFuns.get().get2(f.Name())
+    if !is_operator || f.Params().len() != count || f.TypeParams().len() > 0 || f.Infix() || f.Contexts().len() > 0 { return false }
+    if f.Recv().N || !is_number(f.Recv()) { return false }
+    let argument = types.InvalidType.get_()
+    if count == 1 {
+        let p = f.Params().at(0)
+        if !p.Name().is("other") || p.Default() || p.Vararg() || p.Type_N() || !is_number(p.Type()) { return false }
+        argument = p.Type()
     }
-    let recv = e.Recv()
-    if recv.N || ((!recv.IsNumeric()) && !types.Type.same(recv, types.CharType.get_())) {
-        return false
-    }
-    let arg = types.InvalidType.get_()
-    if n == 1 {
-        let p = e.Params().at(0)
-        if !p.Name().is("other") || p.Default() || p.Vararg() || p.Type_N() {
-            return false
+    let (_, _, has_operator) = types.OperatorFunType(f.Name(), f.Recv(), argument)
+    has_operator
+}
+
+priv fn is_number(t: types.Type) -> bool needs { rt.Go } { t.IsNumeric() || types.Type.same(t, types.CharType.get_()) }
+
+/// The type of `class` with its own type parameters as arguments, which its members are declared on.
+priv fn own_type(class: types.ClassSymPtr) -> types.Type needs { rt.Go } {
+    let parameters = class.TypeParams()
+    let arguments = rt.Slice.make<types.Arg>(parameters.len(), parameters.len())
+    for i in 0..parameters.len() { arguments.set(i, types.Arg { T: types.ParamType(parameters.at(i)) }) }
+    types.GenericType(class, arguments)
+}
+
+/// Whether a function `name` of `class`, its own or an inherited one, shadows `extension`. With `only_operators`, only
+/// an operator counts.
+priv fn CheckerPtr.has_shadowing_function(c: check.CheckerPtr, class: types.ClassSymPtr, name: rt.Str, extension: types.FunSymPtr, only_operators: bool) -> bool needs { rt.Go } {
+    let this = own_type(class)
+    let found = rt.Ptr.new<bool>(false)
+    class.Supertypes({ s =>
+        if !is_java(s) {
+            let is_shadowed = s.Methods().get(name).any_match({ f => is_function_everywhere(f, s) && (f.Operator() || !only_operators) && c.function_shadows(f, c.memberSubst(this, s), extension) })
+            if is_shadowed { found.set(true) }
         }
-        arg = p.Type()
-        if (!arg.IsNumeric()) && !types.Type.same(arg, types.CharType.get_()) {
-            return false
-        }
-    }
-    let (_, _, t1_) = types.OperatorFunType(e.Name(), recv, arg)
-    ok = t1_
-    return ok
+        !found.get()
+    })
+    found.get()
 }
 
-// ownType returns cls's type with its own type parameters as arguments,
-// the type its members are declared on.
-@overflow(wrap)
-pub fn ownType(cls: types.ClassSymPtr) -> types.Type needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let args = { let t1_ = cls.TypeParams().len(); rt.Slice.make<types.Arg>(t1_, t1_) }
-    let items = cls.TypeParams()
-    for i in 0i64..items.len() {
-        let p = items.at(i)
-        args.set(i, types.Arg { T: types.ParamType(p) })
-    }
-    return types.GenericType(cls, args)
+/// Whether a member function of `class` is visible wherever the class is, and not hidden by `@Deprecated`.
+priv fn is_function_everywhere(f: types.FunSymPtr, class: types.ClassSymPtr) -> bool needs { rt.Go } {
+    if f.Static() || f.Ext() || f.Hidden() || f.Unsupported() || f.Protected() || f.Private() || f.PackagePrivate() { return false }
+    let visibility = check.memberVisibility(f)
+    // One with a module is internal to it.
+    (visibility == syntax.Public || visibility == syntax.Internal) && !(class.External() && !f.Module().is_empty())
 }
 
-// inheritedFuns returns the member functions name of cls, whose type is
-// this, declared or inherited, that are visible everywhere and not
-// deprecated with level HIDDEN, of the program's classes and the Kotlin
-// ones of the class path.
-@overflow(wrap)
-pub fn CheckerPtr.inheritedFuns(c: check.CheckerPtr, cls: types.ClassSymPtr, this: types.Type, name: rt.Str) -> rt.Slice<check.MemberFun> needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let frame_ = rt.frame(7)
-    defer { rt.unframe(frame_) }
-    let out = rt.Ptr.at<rt.Slice<check.MemberFun>>(frame_.at, rt.Slice<check.MemberFun> {})
-    cls.Supertypes({ s => check.CheckerPtr_inheritedFuns_super(name, out, c, this, s) })
-    return out.get()
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_inheritedFuns_super(name: rt.Str, out: rt.Ptr<rt.Slice<check.MemberFun>>, c: check.CheckerPtr, this: types.Type, s: types.ClassSymPtr) -> bool needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    if (s.External() && (!s.FromKotlin())) || !s.Java().is_nil() {
-        return true
-    }
-    let items = s.Methods().get(name)
-    for index in 0i64..items.len() {
-        let f = items.at(index)
-        if f.Static() || f.Ext() || f.Hidden() || f.Unsupported() || f.Protected() || f.Private() || f.PackagePrivate() {
-            continue
-        }
-        let v = check.memberVisibility(f)
-        if v != syntax.Public && v != syntax.Internal {
-            continue
-        }
-        if s.External() && !rt.Str.eq(f.Module(), rt.Str { v: 0 }) {
-            continue
-            // internal to another module
-        }
-        let t3_ = c.memberSubst(this, s)
-        out.set(out.get().push(check.MemberFun { f: f, subst: t3_ }))
-    }
-    return true
-}
-
-// funShadows reports whether member function m, its owner's type
-// parameters substituted by sub, shadows extension function e, as
-// kotlinc's shadows decides: m takes the parameters e does, by name,
-// default values and varargs, at least as generally, and needs no
-// context parameter e doesn't have, and m is an operator and infix if e
-// is.
-@overflow(wrap)
-pub fn CheckerPtr.funShadows(c: check.CheckerPtr, m: types.FunSymPtr, sub: rt.Map<types.TypeParamSymPtr, types.Arg>, e: types.FunSymPtr) -> bool needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
+/// Whether the member `m` can be called wherever `extension` can. It needs parameters of the same names that take at
+/// least as much, with default values where the extension has them, and no context parameter that the extension lacks.
+/// `of_class` has the type arguments of its class.
+priv fn CheckerPtr.function_shadows(c: check.CheckerPtr, m: types.FunSymPtr, of_class: rt.Map<types.TypeParamSymPtr, types.Arg>, extension: types.FunSymPtr) -> bool needs { rt.Go } {
     check.ensureFun(m)
-    if m.Ext() || m.Params().len() != e.Params().len() || m.TypeParams().len() != e.TypeParams().len() || (e.Operator() && (!m.Operator())) || (e.Infix() && (!m.Infix())) {
-        return false
+    let wanted = extension.Params()
+    if m.Ext() || m.Params().len() != wanted.len() || m.TypeParams().len() != extension.TypeParams().len() || extension.Operator() && !m.Operator() || extension.Infix() && !m.Infix() { return false }
+    for i in 0..wanted.len() {
+        let a = wanted.at(i)
+        let b = m.Params().at(i)
+        if a.Vararg() != b.Vararg() || a.Default() && !b.Default() || !a.Name().eq(b.Name()) || a.Name().is_empty() { return false }
+        if !check.certainCastType(a.Type()) || check.hasInvalid(b.Type(), 0) { return false }
     }
-    let items = e.Params()
-    for i in 0i64..items.len() {
-        let ep = items.at(i)
-        let mp = m.Params().at(i)
-        if ep.Vararg() != mp.Vararg() || (ep.Default() && (!mp.Default())) || !rt.Str.eq(ep.Name(), mp.Name()) || rt.Str.eq(ep.Name(), rt.Str { v: 0 }) {
-            return false
-        }
-        if (!check.certainCastType(ep.Type())) || check.hasInvalid(mp.Type(), 0) || mp.Type_K() == types.Invalid {
-            return false
-        }
+    let system = check.newSystem(c)
+    let inferred = system.fresh(m.TypeParams(), of_class, syntax.Pos {})
+    for i in 0..m.TypeParams().len() {
+        let p = m.TypeParams().at(i)
+        for k in 0..p.Bounds().len() { system.sub(inferred.get(p).T, types.Subst_ApplyIn(inferred, p.Bounds().at(k))) }
     }
-    let sys = check.newSystem(c)
-    let vars = sys.fresh(m.TypeParams(), sub, syntax.Pos {})
-    let items = m.TypeParams()
-    for index in 0i64..items.len() {
-        let p = items.at(index)
-        let v = vars.get(p).T
-        let items = p.Bounds()
-        for index in 0i64..items.len() {
-            let b = items.at(index)
-            sys.sub(v, types.Subst_ApplyIn(vars, b))
-        }
+    for i in 0..wanted.len() { system.sub(wanted.at(i).Type(), types.Subst_ApplyIn(inferred, m.Params().at(i).Type())) }
+    if !system.ok() { return false }
+    for i in 0..m.Contexts().len() {
+        let t = types.Subst_ApplyIn(inferred, m.Contexts().at(i).Type())
+        if t.Has({ part => part.K == types.TypeVar }) || !extension.Contexts().any_match({ context => c.subtype(context.Type(), t) }) { return false }
     }
-    let items = e.Params()
-    for i in 0i64..items.len() {
-        let ep = items.at(i)
-        let t7_ = types.Subst_ApplyIn(vars, m.Params().at(i).Type())
-        sys.sub(ep.Type(), t7_)
-    }
-    if !sys.ok() {
-        return false
-    }
-    // Each of m's context parameters needs one of e's that is at least as
-    // specific.
-    let items = m.Contexts()
-    for index in 0i64..items.len() {
-        let mc = items.at(index)
-        let mt = types.Subst_ApplyIn(vars, mc.Type())
-        if mt.Has({ u => check.CheckerPtr_funShadows_has(u) }) {
-            return false
-        }
-        if !{ let values_ = e.Contexts(); let context_ = (c, 0u32, mt); values_.any_match({ item => check.CheckerPtr_funShadows_f2(context_, item) }) } {
-            return false
-        }
-    }
-    return true
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_funShadows_has(t: types.Type) -> bool needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    return t.K == types.TypeVar
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_funShadows_f2(captured: (check.CheckerPtr, u32, types.Type), ec: types.VarSymPtr) -> bool needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let (c, _, mt) = captured
-    return c.subtype(ec.Type(), mt)
+    true
 }

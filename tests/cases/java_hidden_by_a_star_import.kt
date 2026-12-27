@@ -1,4 +1,4 @@
-// REJECT: I1
+// REJECT: class I1 is not public
 // A star import finds a Java class of another package that isn't public.
 // FILE: example/I0.kt
 package example

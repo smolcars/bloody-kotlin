@@ -19,6 +19,8 @@ fun idIf(b: Boolean): Id = if (b) J.eq(Id(1)) else Id(2)
 fun tryInt(): Int = try { J.boxed() } catch (e: Exception) { J.boxed() }
 fun tryLong(): Long = try { J.nnLong() } catch (e: Exception) { -1L }
 fun tryBranch(b: Boolean): Int = try { if (b) 1 else J.boxed() } catch (e: NullPointerException) { -1 }
+fun unsigned(): UInt = try { J.eq(1u) } catch (e: Exception) { 2u }
+fun unsignedBranch(b: Boolean): UInt = if (b) 1u else try { J.eq(1u) } catch (e: Exception) { 2u }
 fun <T> bound(x: T) where T : Any, T : MutableList<String> { x.add(J.plain()) }
 fun MutableList<String>.ext() { add(J.plain()) }
 
@@ -28,9 +30,13 @@ fun main() {
     t("tryBranch") { tryBranch(true) }; t("tryBranch null") { tryBranch(false) }
     t("inner") { val o = OuterStr(); o.In().g(); o.v }
     t("extension") { val h = Host<String>(); with(h) { "a".f(J.plain()) }; h.v }
+    t("id member") { val o = Outer<Id>(); o.set(J.eq(Id(1))); o.v }; t("opt member") { mutableListOf<Opt>().add(J.eq(Opt("a"))) }
+    t("nullable member") { val o = Outer<Id?>(); o.set(J.eq(Id(1))); o.v }
     t("bound") { bound(mutableListOf("a")) }; t("ext") { mutableListOf("a").ext() }
     t("nonnull box") { val o = Outer<Int>(); o.set(J.nnInt()); o.v }; t("box") { val o = Outer<Int>(); o.set(J.boxed()); o.v }
     t("any") { val x: Any = J.nnInt(); x }; t("nullable") { val x: Int? = J.nnInt(); x }
+    t("getter") { with(J()) { val o = Outer<Int>(); o.set(nnGet); o.v } }; t("index") { val o = Outer<Int>(); o.set(J()[0]); o.v }
+    t("unsigned") { unsigned() }; t("unsigned branch") { unsignedBranch(false) }
     t("any in try") { val x: Any = try { J.nnInt() } catch (e: NullPointerException) { "caught" }; x }
 }
 // FILE: javax/annotation/Nonnull.java
@@ -45,5 +51,7 @@ public class J {
   public static Integer boxed() { return null; }
   @Nonnull public static Integer nnInt() { return null; }
   @Nonnull public static Long nnLong() { return null; }
+  @Nonnull public Integer getNnGet() { return null; }
+  @Nonnull public Integer get(int i) { return null; }
   public static <T> T eq(T t) { return null; }
 }

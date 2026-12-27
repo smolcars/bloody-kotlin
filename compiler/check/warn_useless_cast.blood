@@ -1,0 +1,96 @@
+/// Casts of values to the type that they have.
+namespace check
+
+pub fn CheckerPtr.castWarnings(c: check.CheckerPtr, x: syntax.AsPtr) needs { rt.Go } {
+    if x.X().is_nil() || c.bareErrs().get(x.Ref()) { return }
+    let target = x.Target()
+    match syntax.node(x.X()) {
+        // The cast gives it its type, which changes what it is.
+        .Lambda(_) => { return }
+        // `null as T?` gives null a type, unless that is `Nothing?`.
+        .NullLit(_) => {
+            if target.K == types.Null { c.useless_cast(x) }
+            return
+        }
+        // This Long isn't written with the `L` that kotlinc tells it by.
+        .IntLit(e) => { if e.Long() && !e.Unsigned() && (e.Val() < -2147483648 || e.Val() > 2147483647) { return } }
+        .Call(e) => {
+            if e.Ctor().is_nil() && is_typed_by_cast(e.Sym()) {
+                // But not a safe call, which isn't a call of a function to kotlinc's check. There the cast is useless though it
+                // gives the call its type argument, as in `x?.foo() as? String`.
+                if !(syntax.node(e.Fun()) is .Member(m) && m.Safe()) || e.Invoke() { return }
+                if e.TypeArgs().len() == 0 {
+                    if x.Safe() && c.meets_bounds(target.NonNull(), e.Sym().TypeParams().at(0)) { c.useless_cast(x) }
+                    return
+                }
+            }
+        }
+        _ => {}
+    }
+    // Any type is a subtype of one with an argument that wasn't found.
+    if target.K == types.Invalid || target.K == types.TypeVar || check.hasErrorType(target) { return }
+    // To kotlinc, `java.lang.CharSequence` is another type than Kotlin's.
+    if !x.Ref().is_nil() && x.Ref().Known().is_nil() && target.K == types.Class && check.builtinJava.get().get(types.ClassSymPtr.Name(target.C)) && c.namesPlatformClass(x.Ref().Name(), target.C) { return }
+    if !c.is_cast_to_own_type(x, gen.m_Type(x.X())) { return }
+    // The cast itself may have given the value its type, if this was checked more than once. The first check of a lambda for a
+    // builder may not know the type yet.
+    let (first, is_noted) = c.castFirst().get2(x)
+    if is_noted && first.K != types.Invalid && first.K != types.TypeVar && !first.HasVars() && !c.is_cast_to_own_type(x, first) { return }
+    if is_ambiguous_integer(x.X()) {
+        c.warning(x.P(), "INTEGER_LITERAL_CAST_INSTEAD_OF_TO_CALL", "use 'to%s' to give the type explicitly", [bridge.kotlin_type(target)])
+    } else { c.useless_cast(x) }
+}
+
+priv fn CheckerPtr.useless_cast(c: check.CheckerPtr, x: syntax.AsPtr) needs { rt.Go } { c.warning(x.P(), "USELESS_CAST", "cast is redundant", []) }
+
+/// Whether the cast `x` gives a value of type `t` the type that it has. As in kotlinc, a safe cast to the type without null
+/// isn't useless: it checks for null.
+priv fn CheckerPtr.is_cast_to_own_type(c: check.CheckerPtr, x: syntax.AsPtr, t: types.Type) -> bool needs { rt.Go } {
+    let target = x.Target()
+    if x.Safe() && t.K == types.Null && !types.MayBeNull(target) { return true }
+    if t.K == types.Invalid || t.K == types.TypeVar { return false }
+    let own = if t.P { check.platformUpper(t) } else { t }
+    if x.Safe() && own.N { target = target.Nullable() }
+    own.N == target.N && (types.Type.same(own, target) || c.sameType(own, target))
+}
+
+/// Whether `f` is a function like `fun <T> foo(): T`, whose type argument a cast of its call gives, as in `foo() as String`:
+/// its only type parameter is its result, and nothing that it takes mentions that.
+priv fn is_typed_by_cast(f: types.FunSymPtr) -> bool needs { rt.Go } {
+    if f.is_nil() || f.TypeParams().len() != 1 { return false }
+    let parameter = f.TypeParams().at(0)
+    // Not `T & Any`, which a Java method with `@NotNull T` has.
+    if f.Ret().K != types.TypeParam || f.Ret().Param() != parameter || f.Ret().D { return false }
+    if f.Ext() && check.mentionsParam(f.Recv(), parameter) { return false }
+    !f.Params().any_match({ p => check.mentionsParam(p.Type(), parameter) }) && !f.Contexts().any_match({ p => check.mentionsParam(p.Type(), parameter) })
+}
+
+/// Whether `t`, a type without variables, meets the bounds of `parameter`, if these mention no type parameters.
+priv fn CheckerPtr.meets_bounds(c: check.CheckerPtr, t: types.Type, parameter: types.TypeParamSymPtr) -> bool needs { rt.Go } {
+    if !check.certainCastType(t) { return false }
+    for i in 0..parameter.Bounds().len() {
+        let bound = parameter.Bounds().at(i)
+        if bound.P { bound = check.platformUpper(bound) }
+        if check.mentionsParam(bound, parameter) || !check.certainCastType(bound) || !c.subtype(t, bound) { return false }
+    }
+    true
+}
+
+/// Whether `x` is an integer literal of type Int or UInt, or an operation of such, like `-1` or `1 shl 2`. Its use picks
+/// its type.
+priv fn is_ambiguous_integer(x: rt.Iface) -> bool needs { rt.Go } {
+    match syntax.node(x) {
+        .IntLit(e) => !e.Long()
+        .Unary(e) => (e.Op() == syntax.MINUS || e.Op() == syntax.PLUS) && is_ambiguous_integer(e.X())
+        .Binary(e) => match e.Op() {
+            syntax.PLUS | syntax.MINUS | syntax.STAR | syntax.SLASH | syntax.PERCENT => is_ambiguous_integer(e.X()) && is_ambiguous_integer(e.Y())
+            _ => false
+        }
+        .Call(e) => {
+            let .Member(m) = syntax.node(e.Fun()) else { return false }
+            if m.Safe() || e.Invoke() || e.TypeArgs().len() > 0 || e.Args().len() > 1 || !check.intLiteralOps.get().get(m.Name()) { return false }
+            is_ambiguous_integer(m.X()) && (e.Args().len() == 0 || is_ambiguous_integer(e.Args().at(0)))
+        }
+        _ => false
+    }
+}

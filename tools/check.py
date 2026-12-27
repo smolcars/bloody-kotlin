@@ -44,8 +44,9 @@ def checks(sources, apps):
 def environment(work, inputs):
     """The caller's environment with the inputs added and every temporary file and cache in the work folder."""
     env = {**os.environ, **inputs, "PYTHONDONTWRITEBYTECODE": "1"}
-    for name, folder in (("TMPDIR", "tmp"), ("BLOOD_CACHE_DIR", "cache/blood")):
-        if not Path(env.get(name, "")).is_relative_to(work):  # macOS always sets TMPDIR to its own disk
+    for name, folder in (("TMPDIR", "tmp"), ("BLOOD_CACHE_DIR", "cache/blood"), ("KC_KOTLINC_CACHE", "cache")):
+        path = Path(env.get(name, ""))
+        if ".." in path.parts or not path.is_relative_to(work):  # macOS always sets TMPDIR to its own disk
             env[name] = str(work / folder)
     env["PATH"] = f"{env['KOTLIN_HOME']}/bin{os.pathsep}{env['PATH']}"
     return env

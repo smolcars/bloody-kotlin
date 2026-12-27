@@ -7,3 +7,4 @@ fun interface Shown { @Composable fun show(a: Pair<Int, Int>, b: Int): String }
 
 val pair = Shown { (a, b), _ -> "$a$b" }
 val odd = Shown { `a?`, b -> "$`a?`$b" }
+val none = Shown { (_, a: Int), b -> "$a$b" }

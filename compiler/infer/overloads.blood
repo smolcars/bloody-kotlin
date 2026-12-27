@@ -21,16 +21,15 @@ pub struct Candidate {
 /// the system changes.
 ///
 /// Between several the result of a lambda can still decide, see `Solver.contest`.
-// shortcut: callable references aren't seen, when those move to this package.
 pub fn Solver.choose(mut v: Solver, candidates: [Candidate], type_args: [TypeId], operands: [Operand]) -> Vec<u64> {
     assert v.system.trials == 0
     let fitting: Vec<Match> = []
     let doubtful: Vec<Match> = []
     for i in 0..candidates.len() {
-        let converted: Vec<bool> = [false for _ in operands]
-        match v.fit_of(candidates[i].function, type_args, operands, mut converted) {
-            .Good => fitting.push(Match { index: i, converted })
-            .Doubtful => doubtful.push(Match { index: i, converted })
+        let found = Match { index: i, converted: [false for _ in operands] }
+        match v.fit_of(candidates[i].function, type_args, operands, mut found) {
+            .Good => fitting.push(move found)
+            .Doubtful => doubtful.push(move found)
             .None => {}
         }
     }
@@ -38,10 +37,13 @@ pub fn Solver.choose(mut v: Solver, candidates: [Candidate], type_args: [TypeId]
 }
 
 /// A candidate that the operands fit.
-priv struct Match {
+struct Match {
     index: u64
     /// Which operands are converted to a functional interface.
     converted: Vec<bool>
+    /// A callable reference among the operands isn't called as it is declared. For a target
+    /// of a reference: it becomes a suspend function.
+    is_adapted: bool = false
 }
 
 priv fn Match.converts(m: Match) -> bool {
@@ -56,12 +58,16 @@ priv fn System.best_of(mut s: System, candidates: [Candidate], move among: Vec<M
     if !kept.is_empty() {
         left = kept
     }
+    let direct = [m.clone() for m in left if !m.is_adapted]
+    if !direct.is_empty() {
+        left = direct
+    }
     loop {
         if left.len() < 2 {
             return [m.index for m in left]
         }
-        for prefer_plain in [false, true] {
-            if s.most_specific(candidates, left, prefer_plain, false) is .Some(best) {
+        for by in [Specificity.Parameters, Specificity.PreferPlain] {
+            if s.most_specific(candidates, left, by) is .Some(best) {
                 return [best]
             }
         }
@@ -71,7 +77,7 @@ priv fn System.best_of(mut s: System, candidates: [Candidate], move among: Vec<M
         }
         left = plain
     }
-    if left.any({ m => m.converts() }) && s.most_specific(candidates, left, false, true) is .Some(best) {
+    if left.any({ m => m.converts() }) && s.most_specific(candidates, left, .Interfaces) is .Some(best) {
         return [best]
     }
     [m.index for m in left]
@@ -113,8 +119,8 @@ fn Solver.open_vars(v: Solver, operands: [Operand]) -> Vec<VarId> {
     vars
 }
 
-/// Notes in `converted` which operands are converted.
-fn Solver.fit_of(mut v: Solver, function: Function, type_args: [TypeId], operands: [Operand], mut converted: Vec<bool>) -> Fit {
+/// Notes in `found` which operands are converted or adapted.
+fn Solver.fit_of(mut v: Solver, function: Function, type_args: [TypeId], operands: [Operand], mut found: Match) -> Fit {
     assert operands.len() == function.params.len()
     if !type_args.is_empty() && type_args.len() != function.type_params.len() {
         return .None
@@ -129,15 +135,22 @@ fn Solver.fit_of(mut v: Solver, function: Function, type_args: [TypeId], operand
     vars.append_copy(own)
     for i in 0..operands.len() {
         if !(i == 0 && function.is_extension) && v.converted(operands[i], params[i]) is .Some(method) {
-            converted[i] = true
+            found.converted[i] = true
             params[i] = method
         }
         match v.without_interface(operands[i]) {
             .Lambda { lambda } => v.system.try_lambda(v.lambdas[lambda.index()].shape, params[i])
+            .Reference { .. } => {}
             own => v.pass_open(own, params[i])
         }
     }
-    let fits = !v.system.got_worse(faults)
+    let has_targets = true
+    for i in 0..operands.len() {
+        if v.without_interface(operands[i]) is .Reference { reference } {
+            has_targets = has_targets && v.try_reference(reference, params[i], mut vars, mut found)
+        }
+    }
+    let fits = has_targets && !v.system.got_worse(faults)
     for i in 0..operands.len() {
         if v.without_interface(operands[i]) is .Lambda { lambda } {
             fits = fits && v.system.may_fit_open(v.lambdas[lambda.index()].shape, params[i])
@@ -152,6 +165,23 @@ fn Solver.fit_of(mut v: Solver, function: Function, type_args: [TypeId], operand
     }
     v.system.roll_back(move trial)
     fit
+}
+
+/// Whether a reference can mean something for `param`. If that is clear, the system gets
+/// what it means.
+priv fn Solver.try_reference(mut v: Solver, reference: ReferenceId, param: TypeId, mut vars: Vec<VarId>, mut found: Match) -> bool {
+    let expected = v.system.resolve(param)
+    match v.find_target(reference, expected, vars) {
+        .None => false
+        .Several => true
+        .One { spot } => {
+            let shape = v.references[reference.index()].shape.clone()
+            let meaning = v.system.open_target(shape.scopes[spot.scope][spot.i], expected, false)
+            vars.append_copy(meaning.vars)
+            found.is_adapted = found.is_adapted || meaning.adaptation.is_some()
+            true
+        }
+    }
 }
 
 /// Compares a lambda with `param` as far as K2 does before its body is checked.
@@ -185,15 +215,26 @@ fn System.may_fit_open(mut s: System, shape: LambdaShape, param: TypeId) -> bool
     fits
 }
 
+/// What makes one function more specific than another.
+@derive(Copy, Eq)
+enum Specificity {
+    /// Its parameters. A functional interface that an operand is converted to counts as
+    /// its method's function type.
+    Parameters
+    /// The same, but one without type parameters beats one with.
+    PreferPlain
+    /// The same as `Parameters`, and the interfaces are compared too.
+    Interfaces
+}
+
 /// The candidate that is at least as specific as every other one. If several
-/// are, one without a vararg and with fewer defaults wins. With `prefer_plain`,
-/// a function without type parameters is more specific than one with.
-priv fn System.most_specific(mut s: System, candidates: [Candidate], among: [Match], prefer_plain: bool, declared: bool) -> Option<u64> {
+/// are, one without a vararg and with fewer defaults wins.
+fn System.most_specific(mut s: System, candidates: [Candidate], among: [Match], by: Specificity) -> Option<u64> {
     let best: Vec<u64> = []
     for i in among {
         let all = true
         for j in among {
-            all = all && (i.index == j.index || s.is_as_specific(candidates, i, j, prefer_plain, declared))
+            all = all && (i.index == j.index || s.is_as_specific(candidates, i, j, by))
         }
         if all {
             best.push(i.index)
@@ -215,17 +256,15 @@ priv fn Candidate.is_as_simple(a: Candidate, b: Candidate) -> bool {
     if a.vararg.is_some() != b.vararg.is_some() { b.vararg.is_some() } else { a.defaults <= b.defaults }
 }
 
-/// Whether whatever `left` takes could also be passed to `right`. A functional interface
-/// that an operand is converted to counts as its method's function type. With `declared`,
-/// the interfaces are compared too.
-priv fn System.is_as_specific(mut s: System, candidates: [Candidate], left: Match, right: Match, prefer_plain: bool, declared: bool) -> bool {
+/// Whether whatever `left` takes could also be passed to `right`.
+priv fn System.is_as_specific(mut s: System, candidates: [Candidate], left: Match, right: Match, by: Specificity) -> bool {
     let a = candidates[left.index]
     let b = candidates[right.index]
     let generic = !a.function.type_params.is_empty()
-    if prefer_plain && (generic || !b.function.type_params.is_empty()) {
+    if by == .PreferPlain && (generic || !b.function.type_params.is_empty()) {
         return !generic
     }
-    if a.function.is_extension != b.function.is_extension {
+    if a.function.is_extension != b.function.is_extension || a.function.params.len() != b.function.params.len() {
         return false
     }
     let trial = s.begin()
@@ -237,7 +276,7 @@ priv fn System.is_as_specific(mut s: System, candidates: [Candidate], left: Matc
         let general = s.types.passed_as(b, params, right, i)
         holds = holds && s.is_param_as_specific(specific, general)
     }
-    if declared {
+    if by == .Interfaces {
         for i in 0..params.len() {
             if a.conversion_of(left, i).is_some() && b.conversion_of(right, i).is_some() {
                 holds = holds && s.is_param_as_specific(a.function.params[i], params[i])

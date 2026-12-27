@@ -29,6 +29,16 @@ old code in [compiler/check](../compiler/check) still decides every type.
   another interface with one method is checked against the function type of the
   method. `Solver.conversion` then names the interface that code generation has
   to make.
+- **Callable references.** What `::f` means is looked for when it is passed,
+  scope by scope from the inside. The search ends at the first scope where
+  something fits, also if that would have to be adapted for a `KFunction`,
+  which is an error. It goes on if a type variable of the call then has bounds
+  without a common subtype, and takes the innermost function if that is so for
+  all of them. If several functions fit equally well, it waits like a lambda
+  until its parameters are known. Where no call takes it, one that doesn't fit
+  is looked up again without the expected type. `Solver.target` says which function it is,
+  and `Solver.adaptation` how to call it if it leaves out a default value,
+  takes a vararg one by one or drops its result.
 - **Open literals.** `1` has a type that stands for every integer class it
   fits. It takes a class when the outermost call is solved.
 - **One system.** An expression and everything nested in it share one list of
@@ -63,6 +73,7 @@ Types live in one arena and equal types have equal IDs. Nothing is on the
 | [lambdas](../compiler/infer/lambdas.blood) | `PostponedArgumentsAnalyzer.kt`, `ArgumentCheckingProcessor.kt`, `InferenceUtils.kt` |
 | [openlambdas](../compiler/infer/openlambdas.blood) | `PostponedArgumentInputTypesResolver.kt`, `CheckLambdaAgainstTypeVariableContradiction` in `ResolutionStages.kt` |
 | [interfaces](../compiler/infer/interfaces.blood) | `FirSamResolver.kt`, `ArgumentCheckingProcessor.kt`, `CheckArguments.kt` |
+| [references](../compiler/infer/references.blood) | `CheckCallableReferenceExpectedType.kt`, `CallableReferenceAdaptation.kt`, `FirCallResolver.kt` |
 | [overloads](../compiler/infer/overloads.blood) | `ConeOverloadConflictResolver.kt`, `FlatSignature.kt` |
 | [byresult](../compiler/infer/byresult.blood) | `FirOverloadByLambdaReturnTypeResolver.kt` |
 | [emptiness](../compiler/infer/emptiness.blood) | `EmptyIntersectionTypeChecker.kt`, `CheckIncompatibleTypeVariableUpperBounds` in `ResolutionStages.kt` |
@@ -80,6 +91,7 @@ that is still open. When the outermost call is done, `declared_type_of` and
 | Supertypes, variance and bounds | Declared before anything is inferred, as `Types.next_missing` asks for them. Inference never calls the checker back. |
 | Types | Converted on the way in and out. The old checker's own handle is kept beside each ID, so a type that didn't change comes back as the same one. |
 | Lambdas | A lambda that is an argument goes to `Solver.invoke` or `Solver.choose`. Anywhere else it goes to `Solver.lambda_alone`, which gives the call that solves it. In a branch it is then passed on as an operand, and `Solver.uses_unlisted` has to be called before if its body uses `it`, `this` or a context parameter. The same goes for a lambda whose body decides, before `Solver.decide`. What a lambda inside that body uses can be told later, before the body of the inner one is handed over. The body isn't checked again. Before checking a body, `Solver.receivers` says which of its parameters are `this`. If `Solver.choose` finds several functions, `Solver.contest` can ask for the body first, and `Solver.decide` chooses by its values. |
+| Callable references | It lists everything that the name can mean, inner scopes first, as `Target`s, and gives them to `Solver.reference`. That is an operand like a lambda. Where no call takes it, `Solver.reference_alone` solves it. |
 | Smart casts, `when` that isn't exhaustive, `if` without `else` | The old checker decides them, as K2 does outside its solver. |
 
 The hard part is an operand that is itself a generic call, such as
@@ -93,7 +105,7 @@ type it gets.
 ## Left out for now
 
 Lambdas whose parameters only the body determines, as in `buildList { add(1) }`.
-They are refused. Also callable references, `@NoInfer`, raw and dynamic types,
+They are refused. Also `@NoInfer`, raw and dynamic types,
 solving a variable by a bound that names it (`T : Comparable<T>`) and warnings
 about empty intersections. Comments marked `shortcut:` name the places in the
 code.
@@ -203,12 +215,21 @@ These valid programs are refused. The old checker accepts those marked "main".
 - [ ] The same with `if (c) first(empty()) else first(empty())`, which the old checker
       doesn't compile either.
 - [ ] Lambdas whose parameters only the body determines, as in `buildList { add(1) }`.
-- [ ] Callable references, raw and dynamic types and `@NoInfer`, see "Left out for now".
+- [ ] Raw and dynamic types and `@NoInfer`, see "Left out for now".
 - [ ] A call with two lambdas, of which one is passed for a type variable and the other
       decides between the overloads.
 - [ ] A lambda without a written type for a `F<*>` with a
       `fun interface F<E : Comparable<E>>`, and one for a functional interface that was
       read out of an `in` projection.
+- [ ] main: a function value for a suspend function type, `f(g)` for an
+      `f: suspend () -> Int` and a `g: () -> Int`, or `f(if (c) ::g else ::h)`.
+
+The old checker refuses these as well, so they don't stop working:
+
+- The lambdas above whose listed parameter becomes the receiver. Of the 2,581 calls in
+  the comparison that kotlinc accepts and that don't use an input, the engine refuses 4
+  for that reason.
+- The 141 calls in it that read an `Int` where a `Long` arrives.
 
 ## Tests
 

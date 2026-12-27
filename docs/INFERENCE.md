@@ -135,6 +135,9 @@ wrong until calls, overloads and lambdas are solved in the same system.
 - A projection inside a type that is already captured isn't captured. The old
   checker never hands such a type over. `if (c) s.x else s.x` with a
   `Self<*>` is a `Comparable<Nothing>` here and a `Comparable<*>` in kotlinc.
+- kotlinc refuses `larger(l, 1!!)` for a `Long` and a `fun <T : Comparable<T>>
+  larger(a: T, b: T): T`, but accepts it with the arguments swapped. The engine
+  accepts both.
 
 ## Tests
 

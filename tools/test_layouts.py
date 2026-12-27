@@ -1,8 +1,12 @@
-"""The layout string of each rt.typed and rt.new_typed allocation matches its struct.
+"""What is written down about the layout of a struct matches the struct.
 
-The collector follows only the words marked 1, so a field that moved to a word
-marked 0 is freed while it is in use. Nothing else notices that.
+The collector follows only the words that an rt.typed or rt.new_typed
+allocation marks 1, so a field that moved to a word marked 0 is freed while it
+is in use. The type table in the startup data has the offsets of the fields, by
+which compiler/inspect copies and compares syntax trees. Nothing else notices
+that either is wrong.
 """
+import ast
 import re
 import unittest
 from pathlib import Path
@@ -13,6 +17,14 @@ SCALARS = {"bool": 1, "u8": 1, "i8": 1, "u16": 2, "i16": 2, "u32": 4, "i32": 4, 
 # Size, alignment and references.
 REFERENCES = {"rt.Str": (8, 8, [0]), "rt.Func": (8, 8, [4]), "rt.Iface": (16, 8, [8]), "rt.Slice": (16, 8, [0])}
 STRUCT = re.compile(r"^(?:pub |priv )?struct (\w+)(?:<[^>\n]*>)? \{(?:([^\n]*)\}$|\n(.*?)^\})", re.M | re.S)
+
+SYNTAX = "github.com/barteo/kotlin-compiler-go/internal/syntax"
+# What the checker fills in, so that copies of a tree that isn't checked yet can lack it.
+NOT_IN_TABLE = {
+    "CallableRef.Other", "Error.Kept", "FunDecl.InlineAccessor", "FunDecl.TypedAccessor", "IntLit.Arith", "Lambda.InferredRet", "Member.Invoked",
+}
+# A field that no struct has any more. Its byte is padding.
+ONLY_IN_TABLE = {"Catch.Quoted"}
 
 
 def split(text):
@@ -69,6 +81,54 @@ class Layouts:
             at, most = at + size, max(most, align)
         return -(-at // most) * most, most, refs
 
+    def offsets(self, name):
+        """The offset and the size of each field of a struct but for the padding."""
+        package, at, found = name.split(".")[0], 0, {}
+        for field in split(self.structs[name]):
+            field, kind = (p.strip() for p in field.split("=")[0].split(":", 1))
+            size, align, _ = self.of(kind, package)
+            at = -(-at // align) * align
+            if not re.fullmatch(r"pad\d+_", field):
+                found[field] = (at, size)
+            at += size
+        return found
+
+
+class TypeTable:
+    """The structs in the type table, which compiler/inspect/types.blood reads."""
+
+    def __init__(self):
+        data, texts = ((ROOT / "gen" / f"{name}.blood").read_text() for name in ("data", "text"))
+        self.words = {}
+        for name, body in re.findall(r"^priv const (\w+): \[u64; \d+\] = \[(.*?)\]", data, re.M | re.S):
+            at = re.search(rf"store_words\((\w+), {name}\)", data)[1]
+            at = int(at if at.isdigit() else re.search(rf"const {at}: u64 = (\d+)", data)[1])
+            self.words.update((at + 8 * i, int(word)) for i, word in enumerate(re.findall(r"\d+", body)))
+        self.texts = [(int(at), ast.literal_eval(text).encode()) for at, text in re.findall(r'^    \((\d+), ("(?:[^"\\]|\\.)*")\),$', texts, re.M)]
+        types = (ROOT / "inspect" / "types.blood").read_text()
+        table = 8 * int(re.search(r"const TABLE: [^\n]*\{ h: (\d+) \}", types)[1])
+        self.records = [self.read(table, 8) + 144 * i for i in range(self.read(table + 8, 4))]
+
+    def read(self, at, size):
+        return self.words.get(at & ~7, 0) >> 8 * (at & 7) & (1 << 8 * size) - 1
+
+    def text(self, at):
+        value = self.read(at, 8)
+        start, size = value >> 28, value & 0xFFFFFFF
+        return next((t[start - at:start - at + size].decode() for at, t in self.texts if size and at <= start and start + size <= at + len(t)), "")
+
+    def size(self, record):
+        return self.read(record + 104, 8)
+
+    def structs(self, package):
+        """The name, the size, and the offset and the size of each field of the structs of a package."""
+        for record in self.records:
+            if self.read(record + 140, 1) != 25 or self.text(record + 16) != package:
+                continue
+            first = self.read(record + 24, 8)
+            fields = [first + 40 * i for i in range(self.read(record + 32, 4))]
+            yield self.text(record), self.size(record), {self.text(f): (self.read(f + 32, 8), self.size(8 * self.read(f + 24, 4))) for f in fields}
+
 
 class LayoutTest(unittest.TestCase):
     def test_typed_allocations(self):
@@ -109,6 +169,22 @@ class LayoutTest(unittest.TestCase):
                     wrong.append(f"{inner} starts at {at}")
         self.assertGreater(used, 200)
         self.assertEqual(sorted(set(wrong)), [])
+
+    def test_type_table(self):
+        layouts, wrong, checked = Layouts(), [], 0
+        for name, size, fields in TypeTable().structs(SYNTAX):
+            if name not in layouts.structs:  # a private one, which no tree has
+                continue
+            real, short = layouts.offsets(name), name.split(".")[1]
+            if size != layouts.of(name, "syntax")[0]:
+                wrong.append(f"{name} has {layouts.of(name, 'syntax')[0]} bytes, {size} in the table")
+            for field in sorted({*real, *fields}):
+                known = NOT_IN_TABLE if field not in fields else ONLY_IN_TABLE if field not in real else ()
+                if real.get(field) != fields.get(field) and f"{short}.{field}" not in known:
+                    wrong.append(f"{name}.{field} is at {real.get(field)}, in the table at {fields.get(field)}")
+            checked += 1
+        self.assertGreater(checked, 80)
+        self.assertEqual(wrong, [])
 
 
 if __name__ == "__main__":

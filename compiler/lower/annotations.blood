@@ -1,0 +1,266 @@
+/// Annotations and modifiers.
+namespace lower
+
+pub fn Lowerer.annotation(mut l: Lowerer, n: psi.NodeRef) -> syntax.Annotation needs { rt.Go } fails { Refused } {
+    let type_ = n.kid(.ConstructorCallee).kid(.TypeReference).kid(.UserType)
+    let annotation = syntax.Annotation { P: l.position(n), Target: n.kid(.AnnotationTarget).Text(), Placeholder: placeholder_type(type_) }
+    if l.is_recording() { l.provenance.annots.set(annotation.P, n.ID()) }
+    l.annotation_name(mut annotation, type_, true)?
+    annotation.Args = l.annotation_args(n.kid(.ValueArgumentList))
+    if annotation.Name.is("Suppress") || annotation.Name.is("kotlin.Suppress") {
+        let (invisible, shadowed, dsl) = syntax.Suppressions(syntax.AnnotationPtr.new_(annotation))
+        if invisible { l.file.set_SuppressInvisible(true) }
+        if shadowed { l.file.set_SuppressShadowed(true) }
+        if dsl { l.file.set_SuppressDSL(true) }
+    }
+    if is_annotation(annotation, "IntroducedAt") { l.file.set_NoIntroducedAt(false) }
+    annotation
+}
+
+/// Adds the names of a type, and the type arguments after each, to an annotation.
+priv fn Lowerer.annotation_name(mut l: Lowerer, mut annotation: syntax.Annotation, type_: psi.NodeRef, is_last: bool) needs { rt.Go } fails { Refused } {
+    for part in type_.kids() {
+        match part.kind() {
+            .UserType => l.annotation_name(mut annotation, part, is_last && !type_.has(.ReferenceExpression))?
+            .ReferenceExpression => {
+                let name = part.first_kid()
+                annotation.Name = if annotation.Name.is_empty() { ident(name) } else { annotation.Name.concat(rt.text(".")).concat(ident(name)) }
+                let arguments = type_.kid(.TypeArgumentList)
+                if arguments.Valid() {
+                    annotation.TypeArgs = l.type_arguments(arguments)?
+                    if !is_last {
+                        let at = l.position(arguments)
+                        annotation.SegmentArgs = annotation.SegmentArgs.push(syntax.SegmentArg { Name: annotation.Name, P: at, Args: annotation.TypeArgs })
+                    }
+                }
+                if is_last && !annotation.Placeholder { l.underscore_type(name) }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Whether an annotation has this name, with or without its package.
+pub fn is_annotation(annotation: syntax.Annotation, name: str) -> bool needs { rt.Go } {
+    annotation.Name.is(name) || syntax.qualifiedIs(annotation.Name, rt.text(name))
+}
+
+/// The annotations of `@[A B]` or `@t:[A B]`, each with the target. Without any, it is one without a name, which the
+/// checker skips.
+pub fn Lowerer.bracket_annotations(mut l: Lowerer, n: psi.NodeRef) -> rt.Slice<syntax.Annotation> needs { rt.Go } fails { Refused } {
+    let target = n.kid(.AnnotationTarget).Text()
+    let annotations = rt.Slice<syntax.Annotation> {}
+    for entry in n.kids() {
+        if entry.kind() != .AnnotationEntry { continue }
+        let annotation = l.annotation(entry)?
+        if annotation.Target.is_empty() { annotation.Target = target }
+        annotations = annotations.push(annotation)
+    }
+    if annotations.is_nil() { annotations = annotations.push(syntax.Annotation { P: l.position(n), Target: target }) }
+    annotations
+}
+
+/// The arguments of an annotation, as tokens.
+priv fn Lowerer.annotation_args(mut l: Lowerer, n: psi.NodeRef) -> rt.Slice<syntax.AnnotationArg> needs { rt.Go } {
+    let arguments = rt.Slice<syntax.AnnotationArg> {}
+    for node in n.kids() {
+        if node.kind() != .ValueArgument { continue }
+        let argument = syntax.AnnotationArg {}
+        let value = node.first_kid()
+        if value.kind() == .ValueArgumentName {
+            argument.Name = ident(value.first_kid().first_kid())
+            // After the `=`
+            value = value.next_kid().next_kid()
+        }
+        l.record_argument_lists(node)
+        if value.Valid() {
+            let start = token_start(l.tree, value.ID())
+            let text = l.tree.Source().sub(start, node.Range().End)
+            let (tokens, errors) = syntax.TokenizeArgAt(l.tree.Path(), text, l.position_at(start))
+            // Such as illegal escapes. The checker reads only the tokens.
+            l.reports.set_errors(l.reports.errors().push_all(errors))
+            argument.Toks = syntax.AnnotationArgToks(tokens)
+            if argument.Toks.len() == 1 && argument.Toks.at(0).Kind == syntax.IDENT {
+                argument.Imported = l.import_aliases.get(argument.Toks.at(0).Text)
+            }
+            if l.recovering && !is_only_tokens(node, value) { argument.X = l.annotation_expr(value) }
+        }
+        arguments = arguments.push(argument)
+    }
+    arguments
+}
+
+/// Whether the tokens of an annotation's argument are enough for the checker. They aren't for a class where an
+/// expression belongs, `"a" open class C {}`, for a function with a name, `@A(override fun f() {})`, where recovery took
+/// the member of a class for the argument, and for the arguments after a reference.
+priv fn is_only_tokens(argument: psi.NodeRef, value: psi.NodeRef) -> bool needs { rt.Go } {
+    if value.kind() == .Fun && value.has(.Identifier) || ref_call_error(value).Valid() { return false }
+    for id in argument.ID()..argument.SubtreeEnd() {
+        let node = argument.ContainingFile().Node(id)
+        if (node.kind() is .Class | .ObjectDeclaration) && is_in_expression_place(node) { return false }
+    }
+    true
+}
+
+/// The expression of an annotation's argument, as far as it isn't refused.
+priv fn Lowerer.annotation_expr(mut l: Lowerer, n: psi.NodeRef) -> rt.Iface needs { rt.Go } {
+    let expression = match try l.expression(n) { .Ok(expression) => expression, .Err(_) => return rt.Iface {} }
+    let arguments = ref_call_error(n)
+    if !arguments.Valid() { return expression }
+    // `A::f(x) { }`: as FIR, which resolves these arguments, a call of the reference.
+    match try l.call_on(expression, rt.Slice<syntax.TypeArgPtr> {}, arguments) { .Ok(call) => call.as_node(), .Err(_) => expression }
+}
+
+/// The error element with the arguments that kotlinc's parser took for a part of a callable reference, `A::f(x) { }`.
+priv fn ref_call_error(n: psi.NodeRef) -> psi.NodeRef needs { rt.Go } {
+    if n.kind() != .CallableReferenceExpression { return psi.NodeRef {} }
+    let error = n.kid(.ErrorElement)
+    if is_reference_tail(error) && error.has(.ValueArgumentList) { error } else { psi.NodeRef {} }
+}
+
+/// Notes which nodes the argument lists in an annotation's argument belong to, by their positions.
+priv fn Lowerer.record_argument_lists(mut l: Lowerer, n: psi.NodeRef) needs { rt.Go } {
+    if !l.is_recording() { return }
+    for id in n.ID()..n.SubtreeEnd() {
+        let call = n.ContainingFile().Node(id)
+        if call.kind() != .CallExpression { continue }
+        let list = call.kid(.ValueArgumentList)
+        if list.Valid() {
+            let at = l.position(list)
+            l.provenance.annots.set(at, id)
+        }
+    }
+}
+
+/// The modifiers in a list, if there is one.
+pub fn Lowerer.modifiers(mut l: Lowerer, list: psi.NodeRef) -> syntax.Modifiers needs { rt.Go } fails { Refused } {
+    l.modifiers_from(list.first_kid())?
+}
+
+/// The modifiers from a child of a list on.
+pub fn Lowerer.modifiers_from(mut l: Lowerer, first: psi.NodeRef) -> syntax.Modifiers needs { rt.Go } fails { Refused } {
+    if !first.Valid() { return syntax.Modifiers {} }
+    // shortcut: a place on the Go-style heap for `Set`, as in `changed`.
+    let frame = rt.frame(45)
+    defer { rt.unframe(frame) }
+    let modifiers = syntax.ModifiersPtr { h: frame.at }
+    modifiers.set_(syntax.Modifiers {})
+    let variance = rt.Str {}
+    let n = first
+    while n.Valid() {
+        match n.kind() {
+            .AnnotationEntry => {
+                let annotation = l.annotation(n)?
+                if annotation.Target.is_empty() && is_annotation(annotation, "JvmInline") { modifiers.set_JvmInline(true) }
+                modifiers.set_Annotations(modifiers.Annotations().push(annotation))
+            }
+            .Annotation => modifiers.set_Annotations(modifiers.Annotations().push_all(l.bracket_annotations(n)?))
+            .ContextParameterList => {
+                if !modifiers.Contexts().is_nil() { fail l.refused(n, "repeated context parameter lists") }
+                modifiers.set_Contexts(l.context_params(n)?)
+                modifiers.set_ContextP(l.position(n))
+            }
+            // Of a `fun interface`, which the class notes.
+            .FunKeyword => {}
+            _ => {
+                if !n.IsLeaf() { fail l.refused_word(n, "'%s' is not supported", n.Text()) }
+                let word = n.Text()
+                if !modifiers.Set(word, l.position(n)) { l.misplaced_modifier(n, word, mut variance) }
+            }
+        }
+        n = n.next_kid()
+    }
+    modifiers.get_()
+}
+
+/// Reports a modifier that only type parameters have: `reified`, `in` or `out`, unless it is the opposite of the first
+/// variance written, which kotlinc's checks find before that. The declaration is kept, so that the rest is checked.
+priv fn Lowerer.misplaced_modifier(mut l: Lowerer, n: psi.NodeRef, word: rt.Str, mut variance: rt.Str) needs { rt.Go } {
+    let is_variance = word.is("in") || word.is("out")
+    if is_variance && !variance.is_empty() && !rt.Str.eq(word, variance) {
+        l.report_words(l.position(n), "modifier '%s' is incompatible with '%s'", word, variance)
+        return
+    }
+    if is_variance { variance = word }
+    l.report_word(l.position(n), "modifier '%s' is not applicable here", word)
+}
+
+/// The modifiers without context parameters, which are an error on this sort of declaration.
+pub fn Lowerer.without_contexts(l: Lowerer, modifiers: syntax.Modifiers, declarations: str) -> syntax.Modifiers needs { rt.Go } {
+    if modifiers.Contexts.is_nil() { return modifiers }
+    let reporter = l.reporter()
+    changed(modifiers, { place => syntax.NoContexts(place, rt.text(declarations), reporter) })
+}
+
+/// Modifiers after a check that both parsers share, which changes them in place.
+// shortcut: that place is one on the Go-style heap, until the checks serve only this parser.
+pub fn changed(modifiers: syntax.Modifiers, change: (syntax.ModifiersPtr) -> ()) -> syntax.Modifiers needs { rt.Go } {
+    let frame = rt.frame(45)
+    defer { rt.unframe(frame) }
+    let place = syntax.ModifiersPtr { h: frame.at }
+    place.set_(modifiers)
+    change(place)
+    place.get_()
+}
+
+/// The parameters of `context(a: A, _: B)` before a declaration.
+pub fn Lowerer.context_params(mut l: Lowerer, n: psi.NodeRef) -> rt.Slice<syntax.ParamPtr> needs { rt.Go } fails { Refused } {
+    let parameters = rt.Slice<syntax.ParamPtr> {}
+    for node in n.kids() {
+        let parameter = match node.kind() {
+            .ContextReceiver => l.unnamed_context(node)?
+            .ValueParameter => l.context_param(node)?
+            _ => continue
+        }
+        parameters = parameters.push(syntax.ParamPtr.new_(parameter))
+        l.record(parameters.at(parameters.len() - 1).as_node(), node)
+    }
+    // `context(val a: String)`, whose parameter is read as a property: none
+    if parameters.is_nil() && !(l.recovering && is_unclosed_context(n)) { fail l.refused(n.kid(.Rpar), "expected a context parameter") }
+    parameters
+}
+
+priv const UNNAMED_CONTEXT: str = "context parameters must be named: use '_' for an anonymous one, context(_: Type)"
+
+/// `context(String)`, an error. As in kotlinc, it is kept as one with the name `_`.
+priv fn Lowerer.unnamed_context(mut l: Lowerer, n: psi.NodeRef) -> syntax.Param needs { rt.Go } fails { Refused } {
+    let type_ = n.kid(.TypeReference)
+    let at = l.position(n)
+    let part = type_.first_kid()
+    if l.recovering && is_missing_type(part) && !part.next_kid().Valid() {
+        // `context(, s: String)`: as FIR, of an error type. The parser reports it.
+        return syntax.Param { P: at, Name: rt.text("_"), Type: l.invalid_type(n) }
+    }
+    if !type_.Valid() { fail l.refused(n, UNNAMED_CONTEXT) }
+    l.report(at, UNNAMED_CONTEXT)
+    syntax.Param { P: at, Name: rt.text("_"), Type: l.type_reference(type_)? }
+}
+
+priv fn Lowerer.context_param(mut l: Lowerer, n: psi.NodeRef) -> syntax.Param needs { rt.Go } fails { Refused } {
+    let parameter = syntax.Param {}
+    for modifier in n.kid(.ModifierList).kids() {
+        match modifier.kind() {
+            .AnnotationEntry => parameter.Annotations = parameter.Annotations.push(l.annotation(modifier)?)
+            .Annotation => parameter.Annotations = parameter.Annotations.push_all(l.bracket_annotations(modifier)?)
+            .NoinlineKeyword => parameter.Noinline = true
+            .CrossinlineKeyword => parameter.Crossinline = true
+            .ContextParameterList => fail l.unexpected(modifier)
+            _ => l.report_word(l.position(modifier), "modifier '%s' is not applicable to 'context parameter'", modifier.Text())
+        }
+    }
+    let name = n.kid(.Identifier)
+    if !name.Valid() { fail l.refused(n, UNNAMED_CONTEXT) }
+    let keyword = name.previous_kid()
+    if keyword.kind() is .ValKeyword | .VarKeyword { syntax.ValOnParam(keyword.Text(), rt.text("function"), l.position(keyword), l.reporter()) }
+    let type_ = n.kid(.TypeReference)
+    if !type_.Valid() { fail l.refused_at(l.end(name), "expected ':'") }
+    parameter.P = l.position(name)
+    parameter.Name = ident(name)
+    parameter.Type = l.type_reference(type_)?
+    if n.has(.Eq) {
+        l.report(parameter.P, "context parameters cannot have default values")
+        // For its errors
+        let _ = l.expression(expression_after(n, .Eq))?
+    }
+    parameter
+}

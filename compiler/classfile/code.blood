@@ -1,1441 +1,171 @@
+/// Builds a method's code instruction by instruction, and follows the types of the values in
+/// its locals and on its stack.
+/// shortcut: on the shared heap's lists, until codegen owns native code.
 namespace classfile
 
-@overflow(wrap)
-pub fn CodePtr.finish(c: classfile.CodePtr) -> rt.Iface needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    if !c.err().is_nil() {
-        return c.err()
-    }
-    if c.reachable() {
-        return display.failure(rt.text("code falls off the end of the method"), rt.Slice<rt.Iface> {})
-    }
-    if c.resize() && c.r#buf().len() <= 65535 {
-        let err = c.widen()
-        if !err.is_nil() {
-            return err
-        }
-    }
-    if c.r#buf().len() > 65535 {
-        return display.failure(rt.text("method too large"), rt.Slice<rt.Iface> {})
-    }
-    return rt.Iface {}
+/// Starts the code of a method. `this`, unless it's static, and the parameters have values.
+fn newCode(pool: PoolPtr, class: rt.Str, access: u16, name: rt.Str, desc: rt.Str) -> CodePtr needs { rt.Go } {
+    let has_this = access & 8 == 0
+    let constructor = has_this && name.is("<init>")
+    let c = CodePtr.new_(Code { pool: pool, class: class, name: name, desc: desc, reachable: true, hasThis: has_this, uninitThis: constructor })
+    c.set_locals(rt.Slice.make<Vtype>(0, 8))
+    c.set_stack(rt.Slice.make<Vtype>(0, 4))
+    if has_this { c.add_local(if constructor { Vtype { tag: UNINITIALIZED_THIS } } else { ObjectType(class) }) }
+    let types = DescParams(desc)
+    for i in 0..types.len() { c.add_local(typeOf(types.at(i))) }
+    c.set_params(c.locals().len())
+    for slot in 0..c.params() { c.set_assigned(with_bit(c.assigned(), slot)) }
+    c.set_entry(listed(c.locals_of(c.assigned(), c.uninitThis())))
+    c
 }
 
-// AllocLocal reserves a local of the given type descriptor and returns its
-// slot. The first calls must allocate this and the parameters, in order.
-@overflow(wrap)
-pub fn CodePtr.AllocLocal(c: classfile.CodePtr, desc: rt.Str) -> i64 needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let frame_ = rt.frame(4)
-    defer { rt.unframe(frame_) }
+priv fn CodePtr.add_local(c: CodePtr, t: Vtype) needs { rt.Go } {
+    c.set_locals(c.locals().push(t))
+    if t.size() == 2 { c.set_locals(c.locals().push(Vtype {})) }
+}
+
+/// The method's name.
+pub fn CodePtr.Name(c: CodePtr) -> rt.Str needs { rt.Go } { c.name() }
+
+/// The method's descriptor.
+pub fn CodePtr.Desc(c: CodePtr) -> rt.Str needs { rt.Go } { c.desc() }
+
+/// The name of the method's class.
+pub fn CodePtr.Class(c: CodePtr) -> rt.Str needs { rt.Go } { c.class() }
+
+pub fn CodePtr.Pool(c: CodePtr) -> PoolPtr needs { rt.Go } { c.pool() }
+
+/// The offset of the next instruction.
+pub fn CodePtr.Pos(c: CodePtr) -> i64 needs { rt.Go } { c.r#buf().len() }
+
+/// Whether the next instruction can be reached. Those that can't are left out.
+pub fn CodePtr.Reachable(c: CodePtr) -> bool needs { rt.Go } { c.reachable() }
+
+/// Finishes the code, and gives what is wrong with it: the first problem, if there is one.
+pub fn CodePtr.Err(c: CodePtr) -> rt.Iface needs { rt.Go } {
+    if !c.err().is_nil() { return c.err() }
+    if c.reachable() { return failures.message(rt.text("code falls off the end of the method")) }
+    if c.resize() && c.Pos() <= MAX_CODE {
+        let problem = c.widen()
+        if !problem.is_nil() { return problem }
+    }
+    if c.Pos() > MAX_CODE { failures.message(rt.text("method too large")) } else { rt.Iface {} }
+}
+
+priv const MAX_CODE: i64 = 65535
+
+/// Keeps a problem. Err gives the first one.
+fn CodePtr.problem(c: CodePtr, text: rt.Str) needs { rt.Go } { if c.err().is_nil() { c.set_err(failures.message(text)) } }
+
+/// The problem of an instruction that isn't what a function is for.
+fn CodePtr.wrong_opcode(c: CodePtr, format: rt.Str, op: u8) needs { rt.Go } {
+    c.problem(display.format(format, rt.slice_of<rt.Iface>([rt.Iface { t: typeid.T_uint8, d: op.to_u64() }])))
+}
+
+/// Adds a local for values with a descriptor, and gives its slot. `this` and the parameters
+/// are the first ones. A Unit value takes no slot.
+pub fn CodePtr.AllocLocal(c: CodePtr, desc: rt.Str) -> i64 needs { rt.Go } {
     let slot = c.maxLocals()
-    if desc.is("V") {
-        return slot
-        // a Unit value takes no slot
-    }
-    let t = classfile.typeOf(desc)
-    if t.tag == 7 {
-        t.name = c.visible(t.name)
-    }
-    let n = t.size()
-    while c.descs().len() < (slot + n) {
-        c.set_descs(c.descs().push(rt.Str { v: 0 }))
-    }
+    if desc.is("V") { return slot }
+    let t = typeOf(desc)
+    if t.tag == OBJECT { t.name = c.visible(t.name) }
+    let end = slot + t.size()
+    while c.descs().len() < end { c.set_descs(c.descs().push(rt.Str {})) }
     c.descs().set(slot, desc)
-    if slot >= c.params() {
-        c.set_locals(c.locals().push(t))
-        if n == 2 {
-            c.set_locals(c.locals().push(classfile.Vtype {}))
-        }
-    } else if (slot + n) > c.params() || c.locals().at(slot).size() != n {
-        c.r#fail(rt.text("local %d (%s) does not match the parameters"), rt.slice_at<rt.Iface>(frame_.at, [bridge.integer(slot), bridge.text(desc)]))
+    c.set_maxLocals(end)
+    if slot >= c.params() { c.add_local(t) } else if end > c.params() || c.locals().at(slot).size() != t.size() {
+        c.problem(rt.Str.of("local $slot (").concat(desc).concat(rt.text(") does not match the parameters")))
     }
-    c.set_maxLocals(c.maxLocals() + n)
-    return slot
+    slot
 }
 
-// Local emits a load or store (ILOAD/LLOAD/FLOAD/DLOAD/ALOAD or the store
-// forms).
-@overflow(wrap)
-pub fn CodePtr.Local(c: classfile.CodePtr, op: u8, slot: i64) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let frame_ = rt.frame(5)
-    defer { rt.unframe(frame_) }
-    if !c.reachable() {
-        return
-    }
-    if slot >= c.locals().len() {
-        c.r#fail(rt.text("local %d is not allocated"), rt.slice_at<rt.Iface>(frame_.at, [bridge.integer(slot)]))
-        return
-    }
-    if op >= 54 && op <= 58 {
-        c.trace(classfile.traceDef, slot, rt.Slice<classfile.LabelPtr> {})
-    } else {
-        c.trace(classfile.traceUse, slot, rt.Slice<classfile.LabelPtr> {})
-    }
-    match op {
-        21 => {
-            classfile.CodePtr.push(c, classfile.intType.get_())
-        }
-        22 => {
-            classfile.CodePtr.push(c, classfile.longType.get_())
-        }
-        24 => {
-            classfile.CodePtr.push(c, classfile.doubleType.get_())
-        }
-        23 => {
-            classfile.CodePtr.push(c, classfile.floatType.get_())
-        }
-        25 => {
-            classfile.CodePtr.push(c, c.locals().at(slot))
-        }
-        54 | 55 | 56 | 57 | 58 => {
-            let _ = classfile.CodePtr.pop(c)
-            c.set_assigned(with_bit(c.assigned(), slot))
-        }
-        _ => {
-            c.r#fail(rt.text("opcode %#x is not a load or store"), rt.slice_at<rt.Iface>(frame_.at + 2, [rt.Iface { t: typeid.T_uint8, d: op.to_u64() }]))
-            return
-        }
-    }
-    if slot > 255 {
-        c.set_buf(c.r#buf().push_all(rt.slice_at<u8>(frame_.at + 4, [196, op, (slot >> 8).to_u8(), slot.to_u8()])))
-    } else {
-        c.set_buf(c.r#buf().push2(op, slot.to_u8()))
-    }
-    if op >= 54 && op <= 58 && c.vars().len() > 0 {
-        c.stored(slot)
-    }
+/// The descriptor that a local was added with, or "".
+pub fn CodePtr.LocalDesc(c: CodePtr, slot: i64) -> rt.Str needs { rt.Go } { if slot < c.descs().len() { c.descs().at(slot) } else { rt.Str {} } }
+
+/// The locals that have a value.
+pub fn CodePtr.Assigned(c: CodePtr) -> rt.Slice<i64> needs { rt.Go } {
+    let slots = rt.Slice.nil<i64>()
+    for slot in 0..c.locals().len() { if bitset_has(c.assigned(), slot) { slots = slots.push(slot) } }
+    slots
 }
 
-@overflow(wrap)
-pub fn CodePtr.Invoke(c: classfile.CodePtr, op: u8, owner: rt.Str, name: rt.Str, desc: rt.Str) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    if !c.reachable() {
-        return
-    }
-    c.op2(op, c.pool().Method(owner, name, desc))
-    c.call(op, name, desc)
-}
-
-/// Writes an instruction without operands.
-pub fn CodePtr.Op(c: CodePtr, op: u8) needs { rt.Go } {
-    if !c.reachable() { return }
-    c.set_buf(c.r#buf().push(op))
-    match op {
-        // aaload gives an element of the array.
-        50 => {
-            let _ = c.pop()
-            let array = c.pop()
-            c.push(if array.tag == 7 && array.name.len() > 1 && array.name.at(0) == '[' { typeOf(array.name.from(1)) } else { Vtype { tag: 5 } })
-        }
-        // pop2 takes one value if that has two slots.
-        88 => { if c.pop().size() == 1 { let _ = c.pop() } }
-        89 | 90 | 91 | 92 | 93 | 94 | 95 => {
-            let (stack, enough) = Permute(op, c.stack(), { t => t.size() })
-            if !enough { return c.underflow() }
-            let effect = jvm.effect_of(op) ?? { return }
-            c.set_stack(stack)
-            c.set_depth(c.depth() + jvm.slots_of(effect.pushes) - jvm.slots_of(effect.pops))
-            c.set_max(std.num.max(c.max(), c.depth()))
-        }
-        172 | 173 | 174 | 175 | 176 | 191 => {
-            c.traceEnd()
-            let _ = c.pop()
-            c.set_reachable(false)
-        }
-        177 => {
-            c.traceEnd()
-            c.set_reachable(false)
-        }
-        _ => {
-            let effect = plain_effect(op) ?? {
-                c.r#fail(rt.text("opcode %#x is not an instruction without operands"), rt.slice_of<rt.Iface>([rt.Iface { t: typeid.T_uint8, d: op.to_u64() }]))
-                return
-            }
-            c.popN(effect.pops.len().to_i64())
-            for t in effect.pushes { c.push(stack_type(t)) }
-        }
-    }
-}
-
-/// The effect of an instruction that has no operand and doesn't use a local.
-priv fn plain_effect(op: u8) -> Option<jvm.StackEffect> {
-    let plain = op < 16 || op >= 46 && op < 54 || op >= 79 && op < 153 && op != 132 || op is 190 | 194 | 195
-    if plain { jvm.effect_of(op) } else { .None }
-}
-
-/// The verification type for a letter of an instruction's effect.
-priv fn stack_type(letter: u8) -> Vtype {
-    Vtype { tag: match letter {
-        'I' => 1
-        'F' => 2
-        'D' => 3
-        'J' => 4
-        _ => 5
-    } }
-}
-
-fn CodePtr.underflow(c: CodePtr) needs { rt.Go } {
-    c.r#fail(rt.text("operand stack underflow at offset %d"), rt.slice_of<rt.Iface>([bridge.integer(c.Pos())]))
-}
-
-// Err reports the first assembly error, if any.
-@overflow(wrap)
-pub fn CodePtr.Err(c: classfile.CodePtr) -> rt.Iface needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    return c.finish()
-}
-
-@overflow(wrap)
-pub fn CodePtr.popN(c: classfile.CodePtr, n: i64) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let t1_ = n
-    let t2_: i64 = 0
-    while t2_ < t1_ {
-        let _ = classfile.CodePtr.pop(c)
-        t2_ += 1
-    }
-}
-
-@overflow(wrap)
-pub fn CodePtr.push(c: classfile.CodePtr, t: classfile.Vtype) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    c.set_stack(c.stack().push(t))
-    let t1_ = t.size()
-    c.set_depth(c.depth() + t1_)
-    if c.depth() > c.max() {
-        c.set_max(c.depth())
-    }
-}
-
-@overflow(wrap)
-pub fn CodePtr.pop(c: classfile.CodePtr) -> classfile.Vtype needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let frame_ = rt.frame(2)
-    defer { rt.unframe(frame_) }
-    if c.stack().len() == 0 {
-        c.r#fail(rt.text("operand stack underflow at offset %d"), rt.slice_at<rt.Iface>(frame_.at, [bridge.integer(c.r#buf().len())]))
-        return classfile.Vtype {}
-    }
-    let t = c.stack().at(c.stack().len() - 1)
-    c.set_stack(c.stack().sub(0, c.stack().len() - 1))
-    let t1_ = t.size()
-    c.set_depth(c.depth() - t1_)
-    return t
-}
-
-@overflow(wrap)
-pub fn CodePtr.r#fail(c: classfile.CodePtr, format: rt.Str, args: rt.Slice<rt.Iface>) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    if c.err().is_nil() {
-        c.set_err(display.failure(format, args))
-    }
-}
-
-@overflow(wrap)
-pub fn CodePtr.op2(c: classfile.CodePtr, op: u8, v: u16) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    c.set_buf(c.r#buf().push3(op, (v >> 8).to_u8(), v.to_u8()))
-}
-
-// call pops the arguments and receiver of a call and pushes its result. A
-// constructor call initializes its receiver: every copy of it, on the
-// stack and in the locals, gets its class's type.
-@overflow(wrap)
-pub fn CodePtr.call(c: classfile.CodePtr, op: u8, name: rt.Str, desc: rt.Str) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let (n, _, ret) = classfile.scanDesc(desc)
-    c.popN(n)
-    if op != 184 && op != 186 {
-        let recv = classfile.CodePtr.pop(c)
-        if op == 183 && name.is("<init>") {
-            c.initialize(recv)
-        }
-    }
-    if !ret.is("V") {
-        classfile.CodePtr.push(c, classfile.typeOf(ret))
-    }
-    let r#fn = c.afterCall()
-    if !r#fn.is_nil() {
-        c.set_afterCall(rt.Func {})
-        gen.call(r#fn)
-    }
-}
-
-@overflow(wrap)
-pub fn CodePtr.initialize(c: classfile.CodePtr, recv: classfile.Vtype) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let t: classfile.Vtype = classfile.Vtype {}
-    match recv.tag {
-        6 => {
-            let t1_ = classfile.object(c.class())
-            let t2_ = false
-            t = t1_
-            c.set_uninitThis(t2_)
-        }
-        8 => {
-            t = classfile.object(recv.name)
-        }
-        _ => {
-            return
-        }
-    }
-    let items = c.stack()
-    for i in 0i64..items.len() {
-        if classfile.Vtype.same(c.stack().at(i), recv) {
-            c.stack().set(i, t)
-        }
-    }
-    let items = c.locals()
-    for i in 0i64..items.len() {
-        if classfile.Vtype.same(c.locals().at(i), recv) {
-            c.locals().set(i, t)
-        }
-    }
-}
-
-// visible returns class, a class name or an array descriptor, with
-// java/lang/Object for a class the code can't name: see Class.Hidden.
-@overflow(wrap)
-pub fn CodePtr.visible(c: classfile.CodePtr, class: rt.Str) -> rt.Str needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    if c.hidden().is_nil() {
-        return class
-    }
-    let dims = rt.native.last_index_byte_str(class, 91) + 1
-    let name = class.from(dims)
-    if dims > 0 {
-        if name.at(0) != 76 {
-            return class
-        }
+/// A class or an array as the code can name it: java/lang/Object for a class that is hidden
+/// from it.
+fn CodePtr.visible(c: CodePtr, class: rt.Str) -> rt.Str needs { rt.Go } {
+    if c.hidden().is_nil() { return class }
+    let dimensions = 0i64
+    while dimensions < class.len() && class.at(dimensions) == '[' { dimensions += 1 }
+    let name = class.from(dimensions)
+    if dimensions > 0 {
+        if name.len() < 2 || name.at(0) != 'L' { return class }
         name = name.sub(1, name.len() - 1)
     }
-    if !gen.call_Str__bool(c.hidden(), name) {
-        return class
-    }
-    if dims == 0 {
-        return rt.text("java/lang/Object")
-    }
-    return class.sub(0, dims).concat(rt.text("Ljava/lang/Object;"))
+    if !gen.call_Str__bool(c.hidden(), name) { return class }
+    if dimensions == 0 { rt.text("java/lang/Object") } else { class.sub(0, dimensions).concat(rt.text("Ljava/lang/Object;")) }
 }
 
-@overflow(wrap)
-pub fn newCode(pool: classfile.PoolPtr, class: rt.Str, access: u16, name: rt.Str, desc: rt.Str) -> classfile.CodePtr needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let frame_ = rt.frame(48)
-    defer { rt.unframe(frame_) }
-    let c = classfile.CodePtr.new_(classfile.Code { pool: pool, class: class, name: name, desc: desc, reachable: true, hasThis: (access & 8) == 0 })
-    let r#buf = rt.Ptr.at<[classfile.Vtype; 16]>(frame_.at, [classfile.Vtype {}, classfile.Vtype {}, classfile.Vtype {}, classfile.Vtype {}, classfile.Vtype {}, classfile.Vtype {}, classfile.Vtype {}, classfile.Vtype {}, classfile.Vtype {}, classfile.Vtype {}, classfile.Vtype {}, classfile.Vtype {}, classfile.Vtype {}, classfile.Vtype {}, classfile.Vtype {}, classfile.Vtype {}])
-    let params = classfile.appendParamTypes(rt.Slice<classfile.Vtype> { off: rt.addr(r#buf.h), len: 16, cap: 16 }.sub(0, 0), desc)
-    // The locals and the stack start in one block, with room for the
-    // first few of each.
-    let n = 5i64
-    for index in 0i64..params.len() {
-        let t = params.at(index)
-        n += t.size()
+/// The types of the values on the stack, the top last.
+pub fn CodePtr.Stack(c: CodePtr) -> rt.Slice<Vtype> needs { rt.Go } { c.stack().duplicate() }
+
+/// How many values are on the stack.
+pub fn CodePtr.Depth(c: CodePtr) -> i64 needs { rt.Go } { c.stack().len() }
+
+/// The type of the value on top of the stack.
+pub fn CodePtr.StackTop(c: CodePtr) -> Vtype needs { rt.Go } {
+    let count = c.stack().len()
+    if count == 0 {
+        c.underflow()
+        return Vtype {}
     }
-    let block = { let t3_ = n + 4; rt.Slice.make<classfile.Vtype>(t3_, t3_) }
-    let t4_ = block.sub3(0, 0, n)
-    let t5_ = block.sub3(n, n, n + 4)
-    c.set_locals(t4_)
-    c.set_stack(t5_)
-    if (access & 8) == 0 {
-        let t = classfile.object(class)
-        if name.is("<init>") {
-            let t6_ = classfile.Vtype { tag: 6 }
-            let t7_ = true
-            t = t6_
-            c.set_uninitThis(t7_)
-        }
-        c.set_locals(c.locals().push(t))
-    }
-    for index in 0i64..params.len() {
-        let t = params.at(index)
-        c.set_locals(c.locals().push(t))
-        if t.size() == 2 {
-            c.set_locals(c.locals().push(classfile.Vtype {}))
-        }
-    }
-    c.set_params(c.locals().len())
-    let t10_ = c.params()
-    let i: i64 = 0
-    while i < t10_ {
-        c.set_assigned(with_bit(c.assigned(), i))
-        i += 1
-    }
-    c.set_entry(listed(c.locals_of(c.assigned(), c.uninitThis())))
-    return c
+    c.stack().at(count - 1)
 }
 
-// Name returns the method's name.
-@overflow(wrap)
-pub fn CodePtr.Name(c: classfile.CodePtr) -> rt.Str needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    return c.name()
+fn CodePtr.push(c: CodePtr, t: Vtype) needs { rt.Go } {
+    c.set_stack(c.stack().push(t))
+    c.set_depth(c.depth() + t.size())
+    c.set_max(std.num.max(c.max(), c.depth()))
 }
 
-@overflow(wrap)
-pub fn CodePtr.FieldInsn(c: classfile.CodePtr, op: u8, owner: rt.Str, name: rt.Str, desc: rt.Str) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    if !c.reachable() {
-        return
+fn CodePtr.pop(c: CodePtr) -> Vtype needs { rt.Go } {
+    let t = c.StackTop()
+    let count = c.stack().len()
+    if count > 0 {
+        c.set_stack(c.stack().sub(0, count - 1))
+        c.set_depth(c.depth() - t.size())
     }
-    c.op2(op, c.pool().Field(owner, name, desc))
-    match op {
-        178 => {
-            classfile.CodePtr.push(c, classfile.typeOf(desc))
-        }
-        179 => {
-            let _ = classfile.CodePtr.pop(c)
-        }
-        180 => {
-            let _ = classfile.CodePtr.pop(c)
-            classfile.CodePtr.push(c, classfile.typeOf(desc))
-        }
-        181 => {
-            c.popN(2)
-        }
-        _ => {}
-    }
+    t
 }
 
-// InvokeSpecialInterface calls an interface's default method directly, as
-// super<I>.f() does.
-@overflow(wrap)
-pub fn CodePtr.InvokeSpecialInterface(c: classfile.CodePtr, owner: rt.Str, name: rt.Str, desc: rt.Str) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    if !c.reachable() {
-        return
-    }
-    c.op2(183, c.pool().InterfaceMethod(owner, name, desc))
-    c.call(183, name, desc)
-}
+fn CodePtr.popN(c: CodePtr, count: i64) needs { rt.Go } { for _ in 0..count { let _ = c.pop() } }
 
-// InvokeStaticInterface calls a static method of an interface.
-@overflow(wrap)
-pub fn CodePtr.InvokeStaticInterface(c: classfile.CodePtr, owner: rt.Str, name: rt.Str, desc: rt.Str) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    if !c.reachable() {
-        return
-    }
-    c.op2(184, c.pool().InterfaceMethod(owner, name, desc))
-    c.call(184, name, desc)
-}
+fn CodePtr.underflow(c: CodePtr) needs { rt.Go } { c.problem(rt.Str.of("operand stack underflow at offset ${c.Pos()}")) }
 
-// NewArray creates an array of a primitive type; the length is on the stack.
-@overflow(wrap)
-pub fn CodePtr.NewArray(c: classfile.CodePtr, atype: u8) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    if !c.reachable() {
-        return
-    }
-    c.set_buf(c.r#buf().push2(188, atype))
-    let _ = classfile.CodePtr.pop(c)
-    classfile.CodePtr.push(c, classfile.object(({ let t1_ = rt.Map.make<u8, rt.Str>(8)
-t1_.set(4, rt.text("[Z"))
-t1_.set(5, rt.text("[C"))
-t1_.set(6, rt.text("[F"))
-t1_.set(7, rt.text("[D"))
-t1_.set(8, rt.text("[B"))
-t1_.set(9, rt.text("[S"))
-t1_.set(10, rt.text("[I"))
-t1_.set(11, rt.text("[J"))
-t1_ }).get(atype)))
-}
-
-// Snapshot returns the current state, for Catch.
-@overflow(wrap)
-pub fn CodePtr.Snapshot(c: classfile.CodePtr) -> classfile.Snapshot needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    return classfile.Snapshot { assigned: c.assigned().duplicate(), reachable: c.reachable(), uninitThis: c.uninitThis() }
-}
-
-// Pos returns the offset of the next instruction.
-@overflow(wrap)
-pub fn CodePtr.Pos(c: classfile.CodePtr) -> i64 needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    return c.r#buf().len()
-}
-
-@overflow(wrap)
-pub fn CodePtr.Iconst(c: classfile.CodePtr, v: i32) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    if !c.reachable() {
-        return
-    }
-    if (-1i32) <= v && v <= 5 {
-        c.Op((3i32 + v).to_u8())
-    } else if (-128i32) <= v && v <= 127 {
-        c.set_buf(c.r#buf().push2(16, v.to_u8()))
-        classfile.CodePtr.push(c, classfile.intType.get_())
-    } else if (-32768i32) <= v && v <= 32767 {
-        c.op2(17, v.to_u16())
-        classfile.CodePtr.push(c, classfile.intType.get_())
-    } else {
-        c.ldc(c.pool().Int(v), classfile.intType.get_())
-    }
-}
-
-@overflow(wrap)
-pub fn NewLabel() -> classfile.LabelPtr needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    return classfile.LabelPtr.new_(classfile.Label { pos: -1 })
-}
-
-// Jump emits a branch to l.
-@overflow(wrap)
-pub fn CodePtr.Jump(c: classfile.CodePtr, op: u8, l: classfile.LabelPtr) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    if !c.reachable() {
-        return
-    }
-    match op {
-        153 | 154 | 155 | 156 | 157 | 158 | 198 | 199 => {
-            let _ = classfile.CodePtr.pop(c)
-        }
-        159 | 160 | 161 | 162 | 163 | 164 | 165 | 166 => {
-            c.popN(2)
-        }
-        _ => {}
-    }
-    let at = c.r#buf().len()
-    if op == 167 {
-        c.trace(classfile.traceGoto, -1, rt.slice_of<classfile.LabelPtr>([l]))
-    } else {
-        c.trace(classfile.traceBranch, -1, rt.slice_of<classfile.LabelPtr>([l]))
-    }
-    c.set_buf(c.r#buf().push3(op, 0, 0))
-    c.branch(l, classfile.Fixup { at: at, patch: at + 1 })
-    if op == 167 {
-        c.set_reachable(false)
-    }
-}
-
-// Catch makes l the handler of the exceptions of class catchType ("" for
-// any) thrown by the code in ranges of offsets, [start, end). Unless l is
-// a frame label (NewFrameLabel), whose frame is kept, the handler
-// starts with the exception on the stack, and the locals that held a value
-// at s, the start of the try: locals are never reused, so they hold the
-// same values throughout the try. Entries are written in the order of
-// the calls, which must put the handlers of inner trys first. Empty ranges
-// are dropped; with none left, nothing reaches l.
-@overflow(wrap)
-pub fn CodePtr.Catch(c: classfile.CodePtr, s: classfile.Snapshot, ranges: rt.Slice<[i64; 2]>, l: classfile.LabelPtr, catchType: rt.Str) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    if !s.reachable {
-        return
-    }
-    let ct: u16 = 0u16
-    let exc = classfile.object(rt.text("java/lang/Throwable"))
-    if !rt.Str.eq(catchType, rt.Str { v: 0 }) {
-        ct = c.pool().Class(catchType)
-        exc = classfile.object(catchType)
-    }
-    let n = c.handlers().len()
-    for index in 0i64..ranges.len() {
-        let r: [i64; 2] = ranges.at(index)
-        if r[0] < r[1] {
-            c.set_handlers(c.handlers().push(classfile.Handler_ { start: r[0], end: r[1], handler: l, catchType: ct }))
-        }
-    }
-    if c.handlers().len() == n {
-        return
-    }
-    l.set_jumped(true)
-    if !l.fixed() {
-        l.set_frame(classfile.StatePtr.new_(classfile.State { stack: rt.slice_of<classfile.Vtype>([exc]), assigned: s.assigned.duplicate(), uninitThis: s.uninitThis }))
-    }
-}
-
-// Place binds l to the current position. The code after it starts from
-// l's merged state.
-@overflow(wrap)
-pub fn CodePtr.Place(c: classfile.CodePtr, l: classfile.LabelPtr) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    l.set_pos(c.r#buf().len())
-    let items = l.fixups()
-    for index in 0i64..items.len() {
-        let f = items.at(index)
-        c.patch(f, l.pos())
-    }
-    l.set_fixups(rt.Slice<classfile.Fixup> {})
-    if c.reachable() {
-        c.merge(l)
-    } else if l.fixed() {
-        // Code after an unconditional jump needs a frame.
-        l.set_jumped(true)
-    }
-    if l.frame().is_nil() {
-        return
-        // unreachable, and nothing jumps here yet
-    }
-    c.set_reachable(true)
-    c.set_stack(c.stack().sub(0, 0).push_all(l.frame().stack()))
-    c.set_depth(0)
-    let items = c.stack()
-    for index in 0i64..items.len() {
-        let t = items.at(index)
-        let t5_ = t.size()
-        c.set_depth(c.depth() + t5_)
-    }
-    if c.depth() > c.max() {
-        c.set_max(c.depth())
-        // a handler starts with its exception on the stack
-    }
-    c.set_assigned(c.assigned().sub(0, 0).push_all(l.frame().assigned()))
-    c.set_uninitThis(l.frame().uninitThis())
-    c.set_placed(c.placed().push(l))
-}
-
-@overflow(wrap)
-pub fn CodePtr.patch(c: classfile.CodePtr, f: classfile.Fixup, target: i64) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let off = target - f.at
-    if f.wide {
-        rt.binary.big.put32(c.r#buf().from(f.patch), off.to_i32().to_u32())
-        return
-    }
-    if off < (-32768) || off > 32767 {
-        c.set_resize(true)
-        return
-    }
-    let t1_ = c.r#buf()
-    let t2_ = c.r#buf()
-    let t3_ = f.patch + 1
-    let t4_ = (off >> 8).to_u8()
-    let t5_ = off.to_u8()
-    t1_.set(f.patch, t4_)
-    t2_.set(t3_, t5_)
-}
-
-// merge adds the current state to the states reaching l, which is not
-// placed yet. Locals hold a value only if they do on every edge. Stack
-// values must have the same type, except that null merges with any
-// reference, and the top value of a join takes the join's type.
-@overflow(wrap)
-pub fn CodePtr.merge(c: classfile.CodePtr, l: classfile.LabelPtr) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let frame_ = rt.frame(12)
-    defer { rt.unframe(frame_) }
-    if l.fixed() {
-        c.checkFrame(l)
-        if l.below() > 0 {
-            let ext = rt.Slice.nil<u64>()
-            let t1_ = l.below()
-            let s: i64 = 0
-            while s < t1_ {
-                if classfile.bitset_has(c.assigned(), s) {
-                    ext = with_bit(ext, s)
-                }
-                s += 1
-            }
-            if l.reached() {
-                classfile.bitset_and(l.ext(), ext)
-            } else {
-                let t2_ = ext
-                let t3_ = true
-                l.set_ext(t2_)
-                l.set_reached(t3_)
-            }
-            l.frame().set_assigned(either(l.min(), l.ext()))
-        }
-        return
-    }
-    let f = l.frame()
-    if f.is_nil() {
-        f = classfile.StatePtr.new_(classfile.State { stack: c.stack().duplicate(), assigned: c.assigned().duplicate(), uninitThis: c.uninitThis() })
-        if !l.top().is_nil() && f.stack().len() > 0 {
-            f.stack().set(f.stack().len() - 1, l.top().get_())
-        }
-        l.set_frame(f)
-        return
-    }
-    if f.stack().len() != c.stack().len() {
-        c.r#fail(rt.text("inconsistent stack depth at label: %d vs %d values"), rt.slice_at<rt.Iface>(frame_.at + 2, [bridge.integer(f.stack().len()), bridge.integer(c.stack().len())]))
-        return
-    }
-    if f.uninitThis() != c.uninitThis() {
-        c.r#fail(rt.text("paths to a label differ in whether the super constructor was called"), rt.Slice<rt.Iface> {})
-        return
-    }
-    let items = c.stack()
-    for i in 0i64..items.len() {
-        let t = items.at(i)
-        let ft = f.stack().at(i)
-        if classfile.Vtype.same(ft, t) || (!l.top().is_nil() && i == (f.stack().len() - 1)) || (t.tag == 5 && ft.isRef()) {
-        } else if ft.tag == 5 && t.isRef() {
-            f.stack().set(i, t)
-        } else {
-            c.r#fail(rt.text("stack value %d at label has types %v and %v"), rt.slice_at<rt.Iface>(frame_.at + 6, [bridge.integer(i), rt.Iface { t: typeid.T_classfile_vtype, k: 3, d: rt.Ptr.new<classfile.Vtype>(ft).h.to_u64() }, rt.Iface { t: typeid.T_classfile_vtype, k: 3, d: rt.Ptr.new<classfile.Vtype>(t).h.to_u64() }]))
-        }
-    }
-    classfile.bitset_and(f.assigned(), c.assigned())
-}
-
-// checkFrame checks an edge to a label whose frame is given: the stack
-// must have the frame's depth and kinds of values, and the locals that
-// hold a value must cover the frame's. Reference types aren't compared:
-// the frame comes from verified code, which only the JVM, with the class
-// hierarchy, can check.
-@overflow(wrap)
-pub fn CodePtr.checkFrame(c: classfile.CodePtr, l: classfile.LabelPtr) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let frame_ = rt.frame(10)
-    defer { rt.unframe(frame_) }
-    let f = l.frame()
-    if f.stack().len() != c.stack().len() {
-        c.r#fail(rt.text("inconsistent stack depth at branch to frame: %d vs %d values"), rt.slice_at<rt.Iface>(frame_.at, [bridge.integer(f.stack().len()), bridge.integer(c.stack().len())]))
-        return
-    }
-    if f.uninitThis() != c.uninitThis() {
-        c.r#fail(rt.text("branch to a frame across the super constructor call"), rt.Slice<rt.Iface> {})
-        return
-    }
-    let items = c.stack()
-    for i in 0i64..items.len() {
-        let t = items.at(i)
-        let ft = f.stack().at(i)
-        if !classfile.Vtype.same(ft, t) && (!(ft.isRef() && t.isRef())) {
-            c.r#fail(rt.text("stack value %d at branch to frame has type %v, not %v"), rt.slice_at<rt.Iface>(frame_.at + 4, [bridge.integer(i), rt.Iface { t: typeid.T_classfile_vtype, k: 3, d: rt.Ptr.new<classfile.Vtype>(t).h.to_u64() }, rt.Iface { t: typeid.T_classfile_vtype, k: 3, d: rt.Ptr.new<classfile.Vtype>(ft).h.to_u64() }]))
-        }
-    }
-    if (!classfile.bitset_covers(c.assigned(), l.min())) || (l.pos() >= 0 && (!classfile.bitset_covers(c.assigned(), f.assigned()))) {
-        c.r#fail(rt.text("branch to frame from a state where fewer locals hold a value"), rt.Slice<rt.Iface> {})
-    }
-}
-
-// branch records an edge from the current state to l, whose offset goes
-// where f says.
-@overflow(wrap)
-pub fn CodePtr.branch(c: classfile.CodePtr, l: classfile.LabelPtr, f: classfile.Fixup) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let edge = classfile.BranchEdge { fixup: f, target: l }
-    if (!f.wide) && c.r#buf().at(f.at) != 167 {
-        // A long conditional introduces a new jump target on its fallthrough.
-        edge.fall = classfile.StatePtr.new_(classfile.State { stack: c.stack().duplicate(), assigned: c.assigned().duplicate(), uninitThis: c.uninitThis() })
-    }
-    c.set_edges(c.edges().push(edge))
-    l.set_jumped(true)
-    if l.pos() >= 0 {
-        c.checkBackward(l)
-        c.patch(f, l.pos())
-    } else {
-        c.merge(l)
-        l.set_fixups(l.fixups().push(f))
-    }
-}
-
-// checkBackward checks a jump to the placed label l: its frame, and the
-// code after it, must hold for the current state too.
-@overflow(wrap)
-pub fn CodePtr.checkBackward(c: classfile.CodePtr, l: classfile.LabelPtr) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let frame_ = rt.frame(10)
-    defer { rt.unframe(frame_) }
-    if l.fixed() {
-        c.checkFrame(l)
-        return
-    }
-    let f = l.frame()
-    if f.is_nil() {
-        c.r#fail(rt.text("jump back to unreachable code"), rt.Slice<rt.Iface> {})
-        return
-    }
-    if f.stack().len() != c.stack().len() {
-        c.r#fail(rt.text("inconsistent stack depth at branch to label: %d vs %d values"), rt.slice_at<rt.Iface>(frame_.at, [bridge.integer(f.stack().len()), bridge.integer(c.stack().len())]))
-        return
-    }
-    if f.uninitThis() != c.uninitThis() {
-        c.r#fail(rt.text("branch to a label across the super constructor call"), rt.Slice<rt.Iface> {})
-        return
-    }
-    let items = c.stack()
-    for i in 0i64..items.len() {
-        let t = items.at(i)
-        let ft = f.stack().at(i)
-        if !classfile.Vtype.same(ft, t) && (!(!l.top().is_nil() && i == (f.stack().len() - 1))) && (!(t.tag == 5 && ft.isRef())) {
-            c.r#fail(rt.text("stack value %d at branch to label has type %v, not %v"), rt.slice_at<rt.Iface>(frame_.at + 4, [bridge.integer(i), rt.Iface { t: typeid.T_classfile_vtype, k: 3, d: rt.Ptr.new<classfile.Vtype>(t).h.to_u64() }, rt.Iface { t: typeid.T_classfile_vtype, k: 3, d: rt.Ptr.new<classfile.Vtype>(ft).h.to_u64() }]))
-        }
-    }
-    if !classfile.bitset_covers(c.assigned(), f.assigned()) {
-        c.r#fail(rt.text("branch to label from a state where fewer locals hold a value"), rt.Slice<rt.Iface> {})
-    }
-}
-
-@overflow(wrap)
-pub fn CodePtr.ldc(c: classfile.CodePtr, idx: u16, t: classfile.Vtype) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    if idx <= 255 {
-        c.set_buf(c.r#buf().push2(18, idx.to_u8()))
-    } else {
-        c.op2(19, idx)
-    }
-    classfile.CodePtr.push(c, t)
-}
-
-@overflow(wrap)
-pub fn CodePtr.Sconst(c: classfile.CodePtr, s: rt.Str) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    if !c.reachable() {
-        return
-    }
-    if classfile.ModifiedUTF8Len(s) > 65535 {
-        // Too long for one constant: its parts, concatenated, as
-        // kotlinc writes it.
-        c.New(rt.text("java/lang/StringBuilder"))
-        c.Op(89)
-        c.Iconst(jvmstring.utf16_len(s.raw()).to_i32())
-        // its capacity
-        c.Invoke(183, rt.text("java/lang/StringBuilder"), rt.text("<init>"), rt.text("(I)V"))
-        let items = classfile.SplitString(s)
-        for index in 0i64..items.len() {
-            let part = items.at(index)
-            c.ldc(c.pool().String(part), classfile.stringType.get_())
-            c.Invoke(182, rt.text("java/lang/StringBuilder"), rt.text("append"), rt.text("(Ljava/lang/String;)Ljava/lang/StringBuilder;"))
-        }
-        c.Invoke(182, rt.text("java/lang/StringBuilder"), rt.text("toString"), rt.text("()Ljava/lang/String;"))
-        return
-    }
-    c.ldc(c.pool().String(s), classfile.stringType.get_())
-}
-
-// Class returns the internal name of the method's class.
-@overflow(wrap)
-pub fn CodePtr.Class(c: classfile.CodePtr) -> rt.Str needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    return c.class()
-}
-
-@overflow(wrap)
-pub fn CodePtr.New(c: classfile.CodePtr, class: rt.Str) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    if !c.reachable() {
-        return
-    }
-    let at = c.r#buf().len()
-    c.op2(187, c.pool().Class(class))
-    classfile.CodePtr.push(c, classfile.Vtype { tag: 8, name: class, off: at })
-}
-
-
-
-@overflow(wrap)
-pub fn CodePtr.Checkcast(c: classfile.CodePtr, class: rt.Str) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let class = class
-    if !c.reachable() {
-        return
-    }
-    let v = c.visible(class)
-    if !rt.Str.eq(v, class) {
-        if class.at(0) != 91 {
-            return
-        }
-        class = v
-    }
-    c.op2(192, c.pool().Class(class))
-    let _ = classfile.CodePtr.pop(c)
-    classfile.CodePtr.push(c, classfile.object(class))
-}
-
-// InstanceOf replaces the reference on the stack with 1 if it is an
-// instance of class, and 0 otherwise.
-@overflow(wrap)
-pub fn CodePtr.InstanceOf(c: classfile.CodePtr, class: rt.Str) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    if !c.reachable() {
-        return
-    }
-    c.op2(193, c.pool().Class(class))
-    let _ = classfile.CodePtr.pop(c)
-    classfile.CodePtr.push(c, classfile.intType.get_())
-}
-
-// InvokeInterface calls an interface method; the receiver is below the
-// arguments on the stack.
-@overflow(wrap)
-pub fn CodePtr.InvokeInterface(c: classfile.CodePtr, owner: rt.Str, name: rt.Str, desc: rt.Str) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let frame_ = rt.frame(1)
-    defer { rt.unframe(frame_) }
-    if !c.reachable() {
-        return
-    }
-    let (_, slots, _) = classfile.scanDesc(desc)
-    let idx = c.pool().InterfaceMethod(owner, name, desc)
-    c.set_buf(c.r#buf().push_all(rt.slice_at<u8>(frame_.at, [185, (idx >> 8).to_u8(), idx.to_u8(), (slots + 1).to_u8(), 0])))
-    c.call(185, name, desc)
-}
-
-// LdcClass pushes the Class object of a class: Foo::class.java.
-@overflow(wrap)
-pub fn CodePtr.LdcClass(c: classfile.CodePtr, name: rt.Str) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    if !c.reachable() {
-        return
-    }
-    c.ldc(c.pool().Class(name), classfile.object(rt.text("java/lang/Class")))
-}
-
-// NewJoin returns a label where branches meet that each leave a value on
-// the stack, of reference types that may differ. desc, the value's static
-// type, is a supertype of them all, and the frame uses it.
-@overflow(wrap)
-pub fn NewJoin(desc: rt.Str) -> classfile.LabelPtr needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let t = classfile.VtypePtr.new_(classfile.typeOf(desc))
-    return classfile.LabelPtr.new_(classfile.Label { pos: -1, top: t })
-}
-
-@overflow(wrap)
-pub fn CodePtr.Reachable(c: classfile.CodePtr) -> bool needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    return c.reachable()
-}
-
-// StackTop returns the type of the value on top of the operand stack.
-@overflow(wrap)
-pub fn CodePtr.StackTop(c: classfile.CodePtr) -> classfile.Vtype needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let frame_ = rt.frame(2)
-    defer { rt.unframe(frame_) }
-    if c.stack().len() == 0 {
-        c.r#fail(rt.text("operand stack underflow at offset %d"), rt.slice_at<rt.Iface>(frame_.at, [bridge.integer(c.r#buf().len())]))
-        return classfile.Vtype {}
-    }
-    return c.stack().at(c.stack().len() - 1)
-}
-
-// Pool returns the constant pool of the code's class.
-@overflow(wrap)
-pub fn CodePtr.Pool(c: classfile.CodePtr) -> classfile.PoolPtr needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    return c.pool()
-}
-
-// InvokeDynamic emits an invokedynamic call site with the given bootstrap
-// method; desc is the type of the call.
-@overflow(wrap)
-pub fn CodePtr.InvokeDynamic(c: classfile.CodePtr, bsm: u16, name: rt.Str, desc: rt.Str) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let frame_ = rt.frame(1)
-    defer { rt.unframe(frame_) }
-    if !c.reachable() {
-        return
-    }
-    let idx = c.pool().InvokeDynamic(bsm, name, desc)
-    c.set_buf(c.r#buf().push_all(rt.slice_at<u8>(frame_.at, [186, (idx >> 8).to_u8(), idx.to_u8(), 0, 0])))
-    c.call(186, name, desc)
-}
-
-@overflow(wrap)
-pub fn CodePtr.Dconst(c: classfile.CodePtr, v: f64) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    if (v == 0.0 && (!rt.numbers.sign_bit(v))) || v == 1.0 {
-        c.Op((14i64 + v.to_i64()).to_u8())
-        return
-    }
-    if !c.reachable() {
-        return
-    }
-    c.op2(20, c.pool().Double(v))
-    classfile.CodePtr.push(c, classfile.doubleType.get_())
-}
-
-@overflow(wrap)
-pub fn CodePtr.Fconst(c: classfile.CodePtr, v: f32) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    if (v == 0.0 && (!rt.numbers.sign_bit(v.to_f64()))) || v == 1.0 || v == 2.0 {
-        c.Op((11i64 + v.to_i64()).to_u8())
-        return
-    }
-    if !c.reachable() {
-        return
-    }
-    c.ldc(c.pool().Float(v), classfile.floatType.get_())
-}
-
-@overflow(wrap)
-pub fn CodePtr.Lconst(c: classfile.CodePtr, v: i64) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    if v == 0 || v == 1 {
-        c.Op((9i64 + v).to_u8())
-        return
-    }
-    if !c.reachable() {
-        return
-    }
-    c.op2(20, c.pool().Long(v))
-    classfile.CodePtr.push(c, classfile.longType.get_())
-}
-
-// Desc returns the method's descriptor.
-@overflow(wrap)
-pub fn CodePtr.Desc(c: classfile.CodePtr) -> rt.Str needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    return c.desc()
-}
-
-// Depth returns the number of values on the operand stack.
-@overflow(wrap)
-pub fn CodePtr.Depth(c: classfile.CodePtr) -> i64 needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    return c.stack().len()
-}
-
-// PopTo pops values off the operand stack until depth values are left.
-@overflow(wrap)
-pub fn CodePtr.PopTo(c: classfile.CodePtr, depth: i64) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    while c.reachable() && c.stack().len() > depth {
-        if c.stack().at(c.stack().len() - 1).size() == 2 {
-            c.Op(88)
-        } else {
-            c.Op(87)
-        }
-    }
-}
-
-@overflow(wrap)
-pub fn CodePtr.Iinc(c: classfile.CodePtr, slot: i64, inc: i64) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let frame_ = rt.frame(1)
-    defer { rt.unframe(frame_) }
-    if !c.reachable() {
-        return
-    }
-    c.trace(classfile.traceUseDef, slot, rt.Slice<classfile.LabelPtr> {})
-    if slot > 255 || inc < (-128) || inc > 127 {
-        c.set_buf(c.r#buf().push_all(rt.slice_at<u8>(frame_.at, [196, 132, (slot >> 8).to_u8(), slot.to_u8(), (inc >> 8).to_u8(), inc.to_u8()])))
-        return
-    }
-    c.set_buf(c.r#buf().push3(132, slot.to_u8(), inc.to_i8().to_u8()))
-}
-
-// OnCall makes fn run once, right after the next call instruction is
-// emitted: a suspend function's call is followed by the check of its
-// result. fn nil cancels it.
-@overflow(wrap)
-pub fn CodePtr.OnCall(c: classfile.CodePtr, r#fn: rt.Func) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    c.set_afterCall(r#fn)
-}
-
-// NewFrameLabel returns a label whose frame is given up front: the types
-// on the operand stack, and the locals that hold a value, which have their
-// declared types. It is for code copied from a class file, whose frames
-// come from its StackMapTable. Edges to the label are checked against the
-// frame instead of merged into it: their locals must cover its locals,
-// and their stack values must have the same kinds (a reference type is
-// taken to be a subtype of the frame's), but see Below. Placing the label
-// makes the code after it reachable, even before any edge reaches it, as
-// a loop tested at the bottom needs.
-@overflow(wrap)
-pub fn CodePtr.NewFrameLabel(c: classfile.CodePtr, stack: rt.Slice<classfile.Vtype>, assigned: rt.Slice<i64>) -> classfile.LabelPtr needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let f = classfile.StatePtr.new_(classfile.State { stack: stack.duplicate(), uninitThis: c.uninitThis() })
-    for index in 0i64..assigned.len() {
-        let s = assigned.at(index)
-        f.set_assigned(with_bit(f.assigned(), s))
-    }
-    return classfile.LabelPtr.new_(classfile.Label { pos: -1, frame: f, fixed: true, min: f.assigned().duplicate() })
-}
-
-// Unspill pushes back the values that Spill stored, whose locals are
-// then dead.
-@overflow(wrap)
-pub fn CodePtr.Unspill(c: classfile.CodePtr, slots: rt.Slice<i64>) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let mark_ = rt.defer_mark()
-    defer { rt.defer_end(mark_) }
-    let i = slots.len() - 1
-    while i >= 0 {
-        if slots.at(i) < 0 {
-            c.Op(1)
-            i -= 1
-            continue
-        }
-        rt.defer_call(rt.Func.of(120, rt.Ptr.new<(classfile.CodePtr, i64)>((c, slots.at(i))).h))
-        let op: u8 = 25
-        let t = c.locals().at(slots.at(i))
-        match t.tag {
-            1 => {
-                op = 21
-            }
-            4 => {
-                op = 22
-            }
-            3 => {
-                op = 24
-            }
-            2 => {
-                op = 23
-            }
-            _ => {}
-        }
-        c.Local(op, slots.at(i))
-        i -= 1
-    }
-}
-
-@overflow(wrap)
-pub fn CodePtr_Unspill_go1(env: u32) needs { rt.Go } {
-    let (t1_, t2_) = (rt.Ptr<(classfile.CodePtr, i64)> { h: env }).get()
-    t1_.Retire(t2_)
-}
-
-// Assigned returns the locals that hold a value.
-@overflow(wrap)
-pub fn CodePtr.Assigned(c: classfile.CodePtr) -> rt.Slice<i64> needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let out: rt.Slice<i64> = rt.Slice<i64> {}
-    let items = c.locals()
-    for s in 0i64..items.len() {
-        if classfile.bitset_has(c.assigned(), s) {
-            out = out.push(s)
-        }
-    }
-    return out
-}
-
-// LocalDesc returns the type descriptor a local was allocated with.
-@overflow(wrap)
-pub fn CodePtr.LocalDesc(c: classfile.CodePtr, slot: i64) -> rt.Str needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    if slot < c.descs().len() {
-        return c.descs().at(slot)
-    }
-    return rt.Str { v: 0 }
-}
-
-// ANewArray creates an array of class elements; the length is on the stack.
-@overflow(wrap)
-pub fn CodePtr.ANewArray(c: classfile.CodePtr, class: rt.Str) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let class = class
-    if !c.reachable() {
-        return
-    }
-    class = c.visible(class)
-    c.op2(189, c.pool().Class(class))
-    let _ = classfile.CodePtr.pop(c)
-    if class.at(0) == 91 {
-        classfile.CodePtr.push(c, classfile.object(rt.text("[").concat(class)))
-    } else {
-        classfile.CodePtr.push(c, classfile.object(rt.text("[L").concat(class).concat(rt.text(";"))))
-    }
-}
-
-// Spill moves the values on the operand stack to new locals, so that a
-// try block, whose handlers start with an empty stack, can start there.
-// Unspill puts them back. It reports false if a value is an object that
-// new created and isn't constructed yet, which can't be stored; this
-// before the super constructor call can.
-@overflow(wrap)
-pub fn CodePtr.Spill(c: classfile.CodePtr) -> (rt.Slice<i64>, bool) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    return c.SpillAbove(0)
-}
-
-// SpillAbove is Spill for the values above the first depth on the stack,
-// which stay.
-@overflow(wrap)
-pub fn CodePtr.SpillAbove(c: classfile.CodePtr, depth: i64) -> (rt.Slice<i64>, bool) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    if !c.reachable() {
-        return (rt.Slice<i64> {}, true)
-    }
-    let items = c.stack().from(depth)
-    for index in 0i64..items.len() {
-        let t = items.at(index)
-        if t.tag == 8 {
-            return (rt.Slice<i64> {}, false)
-        }
-    }
-    let slots: rt.Slice<i64> = rt.Slice<i64> {}
-    let i = c.stack().len() - 1
-    while i >= depth {
-        let t = c.stack().at(i)
-        let desc: rt.Str = rt.Str {}
-        let op: u8 = 0u8
-        match t.tag {
-            5 => {
-                c.Op(87)
-                slots = slots.push(-1)
-                // null is pushed again
-                i -= 1
-                continue
-            }
-            1 => {
-                let t3_ = rt.text("I")
-                let t4_ = 54u8
-                desc = t3_
-                op = t4_
-            }
-            4 => {
-                let t5_ = rt.text("J")
-                let t6_ = 55u8
-                desc = t5_
-                op = t6_
-            }
-            3 => {
-                let t7_ = rt.text("D")
-                let t8_ = 57u8
-                desc = t7_
-                op = t8_
-            }
-            2 => {
-                let t9_ = rt.text("F")
-                let t10_ = 56u8
-                desc = t9_
-                op = t10_
-            }
-            6 => {
-                // this before the super constructor call, as the receiver of
-                // this(...) or super(...): its local is uninitializedThis.
-                let slot = c.AllocLocal(rt.text("L").concat(c.class()).concat(rt.text(";")))
-                c.locals().set(slot, t)
-                c.set_thisCopies(c.thisCopies().push(slot))
-                c.Local(58, slot)
-                slots = slots.push(slot)
-                i -= 1
-                continue
-            }
-            _ => {
-                let t11_ = rt.text("L").concat(t.name).concat(rt.text(";"))
-                let t12_ = 58u8
-                desc = t11_
-                op = t12_
-                if t.name.at(0) == 91 {
-                    desc = t.name
-                }
-            }
-        }
-        let slot = c.AllocLocal(desc)
-        c.Local(op, slot)
-        slots = slots.push(slot)
-        i -= 1
-    }
-    return (slots, true)
-}
-
-// Stack returns the types of the values on the operand stack, bottom
-// first.
-@overflow(wrap)
-pub fn CodePtr.Stack(c: classfile.CodePtr) -> rt.Slice<classfile.Vtype> needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    return c.stack().duplicate()
-}
-
-// TableSwitch emits a tableswitch on the int on the stack: keys low,
-// low+1, ... go to targets, others to dflt.
-@overflow(wrap)
-pub fn CodePtr.TableSwitch(c: classfile.CodePtr, low: i32, dflt: classfile.LabelPtr, targets: rt.Slice<classfile.LabelPtr>) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    if !c.reachable() {
-        return
-    }
-    c.trace(classfile.traceGoto, -1, rt.slice_of<classfile.LabelPtr>([dflt]).push_all(targets))
-    let at = c.switchStart(170)
-    // Each offset's bytes are added before the branch, which patches them
-    // at once if the target is placed.
-    c.set_buf(rt.binary.big.append32(c.r#buf(), 0))
-    c.branch(dflt, classfile.Fixup { at: at, patch: c.r#buf().len() - 4, wide: true })
-    c.set_buf(rt.binary.big.append32(c.r#buf(), low.to_u32()))
-    c.set_buf(rt.binary.big.append32(c.r#buf(), ((low + targets.len().to_i32()) - 1).to_u32()))
-    for index in 0i64..targets.len() {
-        let l = targets.at(index)
-        c.set_buf(rt.binary.big.append32(c.r#buf(), 0))
-        c.branch(l, classfile.Fixup { at: at, patch: c.r#buf().len() - 4, wide: true })
-    }
-    c.set_reachable(false)
-}
-
-// switchStart pops a switch's key and emits its opcode and padding. It
-// returns the opcode's offset.
-@overflow(wrap)
-pub fn CodePtr.switchStart(c: classfile.CodePtr, op: u8) -> i64 needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let _ = classfile.CodePtr.pop(c)
-    let at = c.r#buf().len()
-    c.set_buf(c.r#buf().push(op))
-    while (c.r#buf().len() % 4) != 0 {
-        c.set_buf(c.r#buf().push(0))
-    }
-    return at
-}
-
-// Below lets the edges that reach a frame label before it is placed add
-// the locals under slot n that each of them assigns to its frame: an
-// inlined body's frames know the caller's locals that hold a value where
-// it starts, but not those that an inlined lambda assigns, as ktor's
-// var result: Int that the lambda passed to readFromHead does.
-@overflow(wrap)
-pub fn LabelPtr.Below(l: classfile.LabelPtr, n: i64) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    l.set_below(n)
-}
-
-// LookupSwitch emits a lookupswitch on the int on the stack: keys, in
-// increasing order, go to targets, others to dflt.
-@overflow(wrap)
-pub fn CodePtr.LookupSwitch(c: classfile.CodePtr, dflt: classfile.LabelPtr, keys: rt.Slice<i32>, targets: rt.Slice<classfile.LabelPtr>) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    if !c.reachable() {
-        return
-    }
-    c.trace(classfile.traceGoto, -1, rt.slice_of<classfile.LabelPtr>([dflt]).push_all(targets))
-    let at = c.switchStart(171)
-    c.set_buf(rt.binary.big.append32(c.r#buf(), 0))
-    c.branch(dflt, classfile.Fixup { at: at, patch: c.r#buf().len() - 4, wide: true })
-    c.set_buf(rt.binary.big.append32(c.r#buf(), keys.len().to_u32()))
-    for i in 0i64..targets.len() {
-        let l = targets.at(i)
-        c.set_buf(rt.binary.big.append32(c.r#buf(), keys.at(i).to_u32()))
-        c.set_buf(rt.binary.big.append32(c.r#buf(), 0))
-        c.branch(l, classfile.Fixup { at: at, patch: c.r#buf().len() - 4, wide: true })
-    }
-    c.set_reachable(false)
-}
-
-// MultiANewArray creates an array of an array type (a descriptor) with
-// dims dimensions, whose lengths are on the stack.
-@overflow(wrap)
-pub fn CodePtr.MultiANewArray(c: classfile.CodePtr, desc: rt.Str, dims: i64) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let desc = desc
-    if !c.reachable() {
-        return
-    }
-    desc = c.visible(desc)
-    c.op2(197, c.pool().Class(desc))
-    c.set_buf(c.r#buf().push(dims.to_u8()))
-    c.popN(dims)
-    classfile.CodePtr.push(c, classfile.object(desc))
-}
-
-// Uncast removes the instructions from offset at to end, which must be
-// the last: a checkcast and the unboxing after it. It puts back top, the
-// type of the value before them. It reports false and changes nothing if
-// the code since refers to an offset after at: a label, a line, a local's
-// range, a handler or a liveness trace. The instructions' own labels, the
-// last of the labels first placed, and jumps go with them.
-@overflow(wrap)
-pub fn CodePtr.Uncast(c: classfile.CodePtr, at: i64, end: i64, top: classfile.Vtype, labels: i64) -> bool needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    if (!c.reachable()) || at >= end || c.r#buf().len() != end || c.stack().len() == 0 {
-        return false
-    }
-    let n = c.placed().len()
-    if n > 0 && c.placed().at(n - 1).pos() > at && n != labels {
-        return false
-    }
-    {
-        let n = c.lines().len()
-        if n > 0 && c.lines().at(n - 1).pc > at {
-            return false
-        }
-    }
-    {
-        let n = c.traces().len()
-        if n > 0 && c.traces().at(n - 1).pos > at {
-            return false
-        }
-    }
-    let items = c.vars()
-    for index in 0i64..items.len() {
-        let v = items.at(index)
-        if v.start > at || v.end > at {
-            return false
-        }
-    }
-    let items = c.handlers()
-    for index in 0i64..items.len() {
-        let h = items.at(index)
-        if h.end > at {
-            return false
-        }
-    }
-    while n > 0 && c.placed().at(n - 1).pos() > at {
-        n -= 1
-    }
-    c.set_placed(c.placed().sub(0, n))
+/// Takes back the instructions from an offset on, up to the end: a checkcast and the unboxing
+/// behind it. The value on top of the stack gets the type that it had before them. The labels
+/// of these instructions, the last of those that were placed before, and their jumps go too.
+/// Gives false, and changes nothing, if something else refers to an offset behind the first
+/// one.
+pub fn CodePtr.Uncast(c: CodePtr, at: i64, end: i64, top: Vtype, labels: i64) -> bool needs { rt.Go } {
+    let placed = c.placed().len()
+    let last = c.stack().len() - 1
+    if !c.reachable() || at >= end || c.Pos() != end || last < 0 { return false }
+    if placed > 0 && c.placed().at(placed - 1).pos() > at && placed != labels || c.refers_behind(at) { return false }
+    while placed > 0 && c.placed().at(placed - 1).pos() > at { placed -= 1 }
+    c.set_placed(c.placed().sub(0, placed))
     let jumps = c.edges().len()
-    while jumps > 0 && c.edges().at(jumps - 1).fixup.at >= at {
-        jumps -= 1
-    }
+    while jumps > 0 && c.edges().at(jumps - 1).fixup.at >= at { jumps -= 1 }
     c.set_edges(c.edges().sub(0, jumps))
     c.set_buf(c.r#buf().sub(0, at))
-    let last = c.stack().len() - 1
     c.set_depth(c.depth() - c.stack().at(last).size() + top.size())
     c.stack().set(last, top)
-    return true
+    true
 }
 
+/// Whether a line, a step for LiveAt, a named local or a handler refers to an offset behind this one.
+priv fn CodePtr.refers_behind(c: CodePtr, at: i64) -> bool needs { rt.Go } {
+    let (lines, traces, vars, handlers) = (c.lines(), c.traces(), c.vars(), c.handlers())
+    if lines.len() > 0 && lines.at(lines.len() - 1).pc > at || traces.len() > 0 && traces.at(traces.len() - 1).pos > at { return true }
+    for i in 0..vars.len() { if vars.at(i).start > at || vars.at(i).end > at { return true } }
+    for i in 0..handlers.len() { if handlers.at(i).end > at { return true } }
+    false
+}

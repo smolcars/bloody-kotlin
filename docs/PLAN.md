@@ -60,14 +60,14 @@ go-ahead first.
 | --- | --- |
 | `gen/data.blood`, `gen/data2.blood`, `gen/text.blood` | 60,000 lines of startup data and a text of 2 MB. About 440 package variables point into it by a fixed address. Part of it is former test cases. |
 | `gen/call.blood` | 12,000 lines that map numbers to functions: 1,500 callbacks in the compiler and 600 in tests |
-| `gen/method.blood` | 99 interface tables with 633 cases. 31 have one or two cases, and 52 are called from one place. `m_Type` and `m_Pos` have most of the calls. |
+| `gen/method.blood` | 46 interface tables with 352 cases. 7 keep `javasrc` independent of the class path. `m_Type` and `m_Pos` have most of the calls. |
 | `anon/types.blood` | 154 structs without a real name, such as `S23` |
 | `typeid/ids.blood` | 313 type numbers, all in use |
 
 1. [ ] Name the `anon` structs after what they hold, by script, once the new
    parser is in.
-2. [ ] Call the function directly where an interface table has one case or one
-   caller.
+2. [x] Call the function directly where an interface table has one case or one
+   caller. The few that are left are no clearer without the table.
 3. [ ] Make the structs that hold callbacks enums, as
    [Place](../compiler/codegen/lvalue.blood) is.
    - [x] `Lvalue`

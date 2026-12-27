@@ -174,6 +174,10 @@ wrong until calls, overloads and lambdas are solved in the same system.
   body with an `Int` as `this` and still passes it as a `(String) -> Any`. It crashes
   while it generates code for `{ val n: Int = this; n + 1 }`. The engine refuses such a
   call when the receivers or parameters are others than the body was checked with.
+- `f { if (c) return@f; return@f first(empty()) }` can choose between a `() -> Int` and
+  a `() -> Unit?`. kotlinc accepts it, but refuses `return@f null ?: first(empty())`.
+  The engine refuses both, as kotlinc does when there is only one `f`: beside a
+  `return@f` without a value, a generic call has to be a Unit by itself.
 
 ## Tests
 

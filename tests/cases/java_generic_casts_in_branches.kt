@@ -6,6 +6,7 @@ public class J {
  public static String str() {return null;}
  public static <T> T num() {return (T) Integer.valueOf(1);}
  public static <T extends Number> T number() {return null;}
+ public static <T extends Long> T lng() {return (T) Long.valueOf(1L);}
  public static <T extends CharSequence> T chars() {return null;}
  public static <T extends Runnable> T run() {return null;}
 }
@@ -56,7 +57,7 @@ fun i8() { try { J.num() } catch (e: Bad) { 1.5 } }
 fun i9() { try { J.nil() } catch (e: Bad) { VI(1) } }
 // The other branches' type, only where the call's bounds let its value be of it.
 fun bounds(c: Boolean) {
-    t("b1") { b1(c) }; t("b2") { b2(c) }; t("b3") { b3(c) }; t("b4") { b4(c) }; t("b5") { b5(c) }; t("b6") { b6() }
+    t("b1") { b1(c) }; t("b2") { b2(c) }; t("b3") { b3(c) }; t("b4") { b4(c) }; t("b5") { b5(c) }; t("b6") { b6() }; t("b10") { b10(c) }
     t("b7") { val x = if (c) J.number() else "x"; println(x) }
     t("b8") { val x = if (c) J.chars() else "x"; println(x) }
     t("b9") { val x: Any? = when { c -> J.run(); else -> Open() }; println(x) }
@@ -66,6 +67,7 @@ fun b2(c: Boolean) { if (c) J.number() else 1 }
 fun b3(c: Boolean) { if (c) J.chars() else "x" }
 fun b4(c: Boolean) { if (c) J.run() else Open() }
 fun b5(c: Boolean) { when (c) { true -> J.run(); false -> Final() } }
+fun b10(c: Boolean) { if (c) J.lng() else 1L }
 fun b6() { try { J.number() } catch (e: Bad) { "x" } }
 fun main() {
     values(true); bounds(true)

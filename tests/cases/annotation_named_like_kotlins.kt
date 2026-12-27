@@ -21,6 +21,7 @@ class T @Fails(Exception::class) @JvmOverloads constructor(val v: V = V(1), val 
     @Throws(Exception::class) fun fake() {}
     @get:Throws(Exception::class) val fakeToo get() = 1
     @Fails(Exception::class) fun real() {}
+    @Throws(Exception::class) @Fails(Exception::class) fun realToo() {}
 }
 @Often(1) @Often(2) @Both(1) @Both(2) class R
 fun main() {

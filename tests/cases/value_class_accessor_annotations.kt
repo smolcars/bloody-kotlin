@@ -15,9 +15,11 @@ interface I { val b: String; var w: Int }
 @JvmInline value class S(@get:Deprecated("y") val a: String?)
 interface N { val a: String? }
 @JvmInline value class M(@get:JvmSynthetic override val a: String) : N
-interface F { fun getF(x: Int): Int; var p: Int }
+interface F { fun getF(x: Int): Int; var p: Int; fun String.getG(x: Int): Int; var String.q: Int }
 @JvmInline value class O(@all:JvmSynthetic val a: Int) : F {
     @A("fun") @Throws(Exception::class) override fun getF(@P x: Int) = x
+    override fun @receiver:P String.getG(x: Int) = x
+    override var @receiver:P String.q: Int get() = 1; set(@P v) {}
     override var p: Int @A("get") get() = 1; @A("set") set(@P v) {}
 }
 class All { @all:JvmSynthetic @all:A("all") @all:Throws(Exception::class) val getA: List<String> = listOf() }

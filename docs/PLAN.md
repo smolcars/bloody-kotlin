@@ -99,7 +99,9 @@ before changing the pinned behavior.
   statements that throw a `NullPointerException` in Kotlin, nor is a value of
   the wrong class in some branches whose value isn't used, a generic call with
   `!!` that ends a branch can't be inferred, and with `-jvm-default=disable` a
-  property's annotations and `@Throws` aren't on its `DefaultImpls` methods.
+  property's annotations and `@Throws` aren't on its `DefaultImpls` methods. An
+  annotation class marked with the program's own `@Repeatable` can be repeated,
+  and `@JvmOverloads` on a private constructor makes public overloads.
 - [x] Fix two errors that had stopped Mihon and noah from building: a lambda
   checked before the type arguments of a constructor reference in an earlier
   argument were known, and `else value` read as the modifier `value` when a

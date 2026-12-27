@@ -311,6 +311,9 @@ that returns one. None has a fix planned yet.
 
 - An annotation that doesn't exist is reported at its `@`, where JetBrains' has
   the start of its name.
+- An unresolved name after `::` is reported at the `::`, where JetBrains' has the
+  name.
+- An unresolved label is reported at the `return` or `this` before it.
 
 **Different exception**
 

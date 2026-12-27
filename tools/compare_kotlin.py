@@ -33,9 +33,9 @@ def compilers(work):
     return {name: verified_origin(work, name) for name in (COMPILER, VERIFIER)}
 
 
-def run_suite(mode, work, env, lib, kotlin, scratch, out):
+def run_suite(mode, work, env, lib, kotlin, scratch, out, jobs=4):
     cmd = [work / "bin" / VERIFIER, "-kc", work / "bin" / COMPILER, "-serve=true",
-           "-mode", mode, "-j", "4", "-jvms", "2", "-kotlin", kotlin, "-tag", "v2.5.0",
+           "-mode", mode, "-j", str(jobs), "-jvms", str(max(2, jobs // 3)), "-kotlin", kotlin, "-tag", "v2.5.0",
            "-work", scratch / mode, "-stdlib", lib / "kotlin-stdlib.jar",
            "-test", lib / "kotlin-test.jar", "-reflect", lib / "kotlin-reflect.jar",
            "-annotations", lib / "annotations-13.0.jar",

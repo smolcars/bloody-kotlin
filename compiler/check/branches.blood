@@ -196,6 +196,7 @@ pub fn CheckerPtr.ifExpr(c: check.CheckerPtr, x: syntax.IfPtr, want: types.Type,
         let inters = c.statementInters(pending.get(), rt.slice_at<syntax.BlockPtr>(frame_.at + 29, [x.Then(), x.Else()]))
         let t13_ = c.unusedJoin(types.NothingType.get_(), rt.slice_at<syntax.BlockPtr>(frame_.at + 30, [x.Then(), x.Else()]))
         let _ = c.completeBranches(pending.get(), t13_, check.noWant.get_(), false, jumps)
+        c.uncheckTails(rt.slice_of<syntax.BlockPtr>([x.Then(), x.Else()]), t13_)
         gen.call(inters)
         c.noteBranchJoin(x.as_node(), c.statementJoin(rt.slice_at<syntax.BlockPtr>(frame_.at + 31, [x.Then(), x.Else()])))
         let t14_ = check.inferredJump(thenT, x.Then())
@@ -549,7 +550,7 @@ pub fn CheckerPtr.completeBranches(c: check.CheckerPtr, pending: rt.Slice<check.
                 let t5_ = true
                 target = t4_
                 jumpTarget = t5_
-                if target.K == types.Nothing && p.t.N {
+                if target.K == types.Nothing && p.t.N && !p.t.P {
                     // A nullable branch joins a jump as Nothing?: M of
                     // if (b) make() else TODO(), for fun <M> make(): M?.
                     target = types.NullType.get_()
@@ -558,7 +559,10 @@ pub fn CheckerPtr.completeBranches(c: check.CheckerPtr, pending: rt.Slice<check.
             let forced = false
             if target.K != types.Invalid && (!target.HasVars()) && (valueUsed || p.open) {
                 {
-                    let (trial, _) = c.branchTrial(p.sys, p.t, target)
+                    // A Unit? is of kotlin.Unit's class, but a lambda's last
+                    // statement, whose want is a Unit, is only coerced to one.
+                    let unit = if p.t.N && !p.t.P && want.K == types.Invalid { c.unitOrNull(target, types.NullType.get_()) } else { types.InvalidType.get_() }
+                    let (trial, _) = c.branchTrial(p.sys, p.t, if unit.K == types.Invalid { target } else { unit })
                     if trial.is_nil() && valueUsed && !jumpTarget && p.free.is_nil() && types.Type.same(target, result) {
                         let (t2_, _) = c.branchTrial(p.sys, p.t, c.joinKnown(p.sys, p.t, result))
                         trial = t2_
@@ -625,8 +629,22 @@ pub fn CheckerPtr.completeBranches(c: check.CheckerPtr, pending: rt.Slice<check.
                 p.free.force(p.freeAt, p.t, target)
             }
             let bt = p.sys.final(p.t)
-            if !p.unused {
+            // V! of a Java call that only the other branches' non-null type
+            // gives is that type to K2, whose value kotlinc then checks for null,
+            // but not one that V's bounds keep from being of it.
+            let checks = p.t.K == types.TypeVar && p.t.P && target.K != types.Invalid && target.K != types.Unit && !target.HasVars() && !types.MayBeNull(target) && p.sys.takes(p.t, target)
+            if checks {
+                bt = bt.NonNull()
+            }
+            if p.t.K == types.TypeVar && p.t.P && target.K == types.Null {
+                // Beside a null it is a Nothing?, which kotlinc casts to Void
+                // though it isn't used: for codegen's block, a Nothing?! says it.
+                p.body.set_T(types.NullType.get_().Platform())
+            } else if !p.unused {
                 p.body.set_T(bt)
+            } else if checks {
+                // For codegen's block. An Int! is an Int here, so an Any says it.
+                p.body.set_T(if bt.IsPrimitive() { types.AnyType.get_() } else { bt })
             }
             {
                 let (j, ok) = c.join(result, bt)
@@ -643,6 +661,79 @@ pub fn CheckerPtr.completeBranches(c: check.CheckerPtr, pending: rt.Slice<check.
         }
     }
     return result
+}
+
+// takes reports whether target is within the bounds of variable t.
+fn SystemPtr.takes(s: check.SystemPtr, t: types.Type, target: types.Type) -> bool needs { rt.Go } {
+    let trial = check.SystemPtr.clone_(s)
+    trial.sub(target, t)
+    trial.sub(t, target)
+    trial.complete()
+    let v = trial.varOf(t)
+    return trial.ok() && !v.is_nil() && !v.v().Bounds().any_match({ b => !trial.apply(b).HasVars() && !s.c().subtype(target, trial.apply(b)) })
+}
+
+// uncheckTail takes back what completeBranches says of the branches of the if,
+// when or try that ends b: as K2 infers them with what b is for, a call whose
+// type they give isn't checked for null where that is a Unit, as in a lambda
+// that returns one. With all unset, and for a try, only of those the others of
+// which jump.
+fn CheckerPtr.uncheckTail(c: check.CheckerPtr, b: syntax.BlockPtr, r#all: bool) needs { rt.Go } {
+    let e = check.lastExpr(b)
+    if e.is_nil() {
+        return
+    }
+    let bodies = check.valueBodies(e)
+    let all = r#all && !syntax.TryPtr.narrow(e).1
+    if all && bodies.len() == 0 {
+        match syntax.node(e) {
+            .If(x) => {
+                bodies = bodies.push(x.Then())
+            }
+            .When(x) => {
+                bodies = check.whenBodies(x)
+            }
+            _ => {}
+        }
+    }
+    let found = false
+    for i in 0i64..bodies.len() {
+        let body = bodies.at(i)
+        c.uncheckTail(body, all)
+        if (all || body.T_K() == types.Nothing) && check.uncheckCall(body) {
+            found = true
+        }
+    }
+    if found && gen.m_Type(e).K != types.Invalid {
+        gen.m_SetType(e, gen.m_Type(e).Platform())
+    }
+}
+
+// uncheckCall takes back the check of the call that ends b, if any.
+fn uncheckCall(b: syntax.BlockPtr) -> bool needs { rt.Go } {
+    let last = check.lastExpr(b)
+    if !syntax.CallPtr.narrow(last).1 {
+        return false
+    }
+    let t = gen.m_Type(last)
+    if t.P && !b.T().P || t.IsPrimitive() && b.T_K() == types.Any {
+        // A Nothing?! would keep the cast (see completeBranches).
+        b.set_T(if t.K == types.Null { types.NullType.get_() } else { t })
+        return true
+    }
+    return false
+}
+
+// uncheckTails is uncheckTail of the branches bodies, whose values aren't used
+// and are of type t together.
+fn CheckerPtr.uncheckTails(c: check.CheckerPtr, bodies: rt.Slice<syntax.BlockPtr>, t: types.Type) needs { rt.Go } {
+    if t.K == types.Unit || types.MayBeNull(t) {
+        for i in 0i64..bodies.len() {
+            if !bodies.at(i).is_nil() {
+                c.uncheckTail(bodies.at(i), false)
+            }
+        }
+    }
 }
 
 // joinKnown returns the common supertype of result, the type of the other
@@ -982,7 +1073,7 @@ pub fn CheckerPtr.unitReturned(c: check.CheckerPtr, x: rt.Iface, want: types.Typ
 // that can't be inferred on its own, as in K2, which infers the
 // branches together: T of fun <T : S> isEqualTo(): T is the Path in
 // if (c) path else e.isEqualTo(). Pending branches, of variables' types,
-// and Unit ones don't count, and a builder's lambdas, not these types,
+// don't count, and a builder's lambdas, not these types,
 // give its variables, as without them.
 @overflow(wrap)
 pub fn CheckerPtr.unusedJoin(c: check.CheckerPtr, result: types.Type, bodies: rt.Slice<syntax.BlockPtr>) -> types.Type needs { rt.Go } {
@@ -992,15 +1083,12 @@ pub fn CheckerPtr.unusedJoin(c: check.CheckerPtr, result: types.Type, bodies: rt
     {
         for index in 0i64..bodies.len() {
             let b = bodies.at(index)
-            if b.is_nil() || b.Stmts().len() == 0 || b.T_K() == types.Nothing {
+            if b.is_nil() || b.T_K() == types.Nothing {
                 continue
             }
-            let (es, ok) = syntax.ExprStmtPtr.narrow(b.Stmts().at(b.Stmts().len() - 1))
-            if (!ok) || gen.m_Type(es.X()).K == types.Invalid {
-                continue
-            }
-            let bt = gen.m_Type(es.X())
-            if bt.K == types.Invalid || bt.K == types.Unit || bt.K == types.Nothing || bt.HasVars() {
+            let e = check.lastExpr(b)
+            let bt = c.unusedValue(b)
+            if bt.K == types.Invalid || bt.K == types.Nothing || !e.is_nil() && gen.m_Type(e).HasVars() {
                 continue
             }
             if result.K == types.Nothing {

@@ -79,11 +79,17 @@ pub fn CheckerPtr.tryExpr(c: check.CheckerPtr, x: syntax.TryPtr, want: types.Typ
     if valueUsed && sink.is_nil() {
         pending.set(rt.Ptr.at<rt.Slice<check.PendingBranch>>(frame_.at + 20, rt.Slice.make<check.PendingBranch>(0, 0)))
     }
+    // K2 infers a try with a catch as a synthetic call of its blocks even where
+    // its value isn't used: V of fail(), which ends one, is the others' type.
+    let unused = !valueUsed && x.Catches().len() > 0
+    if unused {
+        pending.set(rt.Ptr.at<rt.Slice<check.PendingBranch>>(frame_.at + 20, rt.Slice.make<check.PendingBranch>(0, 0)))
+    }
     let block = rt.Func.of(6, rt.Ptr.at<(rt.Ptr<rt.Ptr<rt.Slice<check.PendingBranch>>>, check.CheckerPtr, types.Type, bool, bool)>(frame_.at + 22, (pending, c, want, valueUsed, dependent)).h)
     c.csrArgTail(x.as_node(), false, false)
     {
         let lit_ = c.clBranch(x.Body())
-        if !lit_.is_nil() && !pending.get().is_nil() && x.Catches().len() > 0 && want.K != types.Invalid && (!want.HasVars()) && (!c.clResolvesBy(want)) {
+        if valueUsed && !lit_.is_nil() && !pending.get().is_nil() && x.Catches().len() > 0 && want.K != types.Invalid && (!want.HasVars()) && (!c.clResolvesBy(want)) {
             // A literal that ends the try block, whose expected type has no
             // operator of and no List below it, takes its class from the
             // catch blocks, as K2 infers the try as a synthetic call of its
@@ -156,7 +162,7 @@ pub fn CheckerPtr.tryExpr(c: check.CheckerPtr, x: syntax.TryPtr, want: types.Typ
             ends.set(ends.get().push(t25_))
             {
                 let lit_ = c.clBranch(cb.Body())
-                if !lit_.is_nil() && !pending.get().is_nil() && c.clBranch(x.Body()).is_nil() {
+                if valueUsed && !lit_.is_nil() && !pending.get().is_nil() && c.clBranch(x.Body()).is_nil() {
                     c.clTryPlan(lit_, want, rt.slice_at<types.Type>(frame_.at + 32, [check.pendingType(pending.get().get(), x.Body(), ts.at(0))]))
                 }
             }
@@ -191,7 +197,22 @@ pub fn CheckerPtr.tryExpr(c: check.CheckerPtr, x: syntax.TryPtr, want: types.Typ
         }
         result = c.joinDead(bodies, open, result, joinWant, x.P())
     }
-    if !pending.get().is_nil() {
+    if unused {
+        let t = types.NothingType.get_()
+        for i in 0i64..bodies.len() {
+            let b = bodies.at(i)
+            if !pending.get().get().any_match({ p => check.jumped_f1(b, p) }) {
+                let (j, ok) = c.join(t, c.unusedValue(b))
+                t = if ok { j } else { t }
+            }
+        }
+        let _ = c.completeBranches(pending.get().get(), t, check.noWant.get_(), true, check.jumped(pending.get().get(), ts, bodies))
+        c.uncheckTails(bodies, t)
+        allJump = true
+        for i in 0i64..bodies.len() {
+            allJump = allJump && check.inferredJump(ts.at(i), bodies.at(i)).K == types.Nothing
+        }
+    } else if !pending.get().is_nil() {
         let t28_ = check.jumped(pending.get().get(), ts, bodies)
         result = c.completeBranches(pending.get().get(), result, check.orHint(joinWant, hint, result), true, t28_)
         if joinWant.K == types.Invalid || c.takesInt(joinWant) {
@@ -248,6 +269,51 @@ pub fn CheckerPtr.tryExpr(c: check.CheckerPtr, x: syntax.TryPtr, want: types.Typ
         return types.UnitType.get_()
     }
     return result
+}
+
+// valueTails reports whether e, whose value isn't used, can be checked as a
+// value: it, and each if, when and try that ends its branches, has an else, but
+// for an if (see markTailIfs), and no branch is a semicolon.
+fn valueTails(e: rt.Iface) -> bool needs { rt.Go } {
+    if syntax.node(e) is .If(x) {
+        if x.Else().is_nil() {
+            return true
+        }
+        if check.bareEmpty(x.Then()) || check.bareEmpty(x.Else()) {
+            return false
+        }
+    }
+    if syntax.WhenPtr.narrow(e).1 && !check.branchValue(e) {
+        return false
+    }
+    let bodies = check.valueBodies(e)
+    for i in 0i64..bodies.len() {
+        if !check.valueTails(check.lastExpr(bodies.at(i))) {
+            return false
+        }
+    }
+    return true
+}
+
+// unusedValue returns the type of the value block b, which is checked, would have
+// if it was used, that of the branches of the if, when or try that ends it too.
+fn CheckerPtr.unusedValue(c: check.CheckerPtr, b: syntax.BlockPtr) -> types.Type needs { rt.Go } {
+    let t = check.blockValue(b)
+    let e = check.lastExpr(b)
+    if t.K != types.Unit || e.is_nil() {
+        return t
+    }
+    let isTry = syntax.TryPtr.narrow(e).1
+    let bodies = if isTry { check.valueBodies(e) } else { check.branchBodies(e) }
+    let v = if bodies.len() == 0 && check.ownBranches(e) && !syntax.BinaryPtr.narrow(e).1 { t } else { gen.m_Type(e) }
+    if bodies.len() > 0 {
+        v = types.NothingType.get_()
+    }
+    for i in 0i64..bodies.len() {
+        let (j, ok) = c.join(v, c.unusedValue(bodies.at(i)))
+        v = if ok { j } else { v }
+    }
+    return if v.K == types.Invalid || v.HasVars() { t } else { v }
 }
 
 // Go: line 44
@@ -327,6 +393,14 @@ pub fn CheckerPtr_tryExpr_f2(env: u32, b: syntax.BlockPtr) -> types.Type needs {
         // val x: Any = try { 1L } catch (e: E) { 0 }. A star says nothing of
         // their calls, though: materialize() of a Promise<*> can't be inferred.
         let star = check.starArgs(want) && check.branchCalls(check.lastExpr(b))
+        if !valueUsed {
+            let e = check.lastExpr(b)
+            let nested = check.nestedBranches(b) && check.branchCalls(e) && check.valueTails(e)
+            if nested {
+                c.markTailIfs(e)
+            }
+            return c.ifBranch(b, want, nested, true, pending.get(), dependent, check.SystemPtr {})
+        }
         return c.ifBranch(b, check.litBranchWant(b, want, dependent || want.K == types.Any), valueUsed, true, pending.get(), dependent || !star, check.SystemPtr {})
     }
     return c.block(b, want, valueUsed)

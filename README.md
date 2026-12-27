@@ -60,6 +60,14 @@ The five failures also happen with JetBrains Kotlin. Gallery has no unit
 tests. A file compiled for two targets counts twice. Some apps needed small
 [build adjustments](docs/APPS.md#adjustments-applied-equally), applied to both compilers.
 
+We also test against two projects that aren't apps. Their main and test code is
+compiled in full by bloody-kotlin, and every test ends as with JetBrains Kotlin.
+
+| Project | Kotlin files | Tests passed | Skipped | Failed |
+| --- | ---: | ---: | ---: | ---: |
+| [KotlinPoet](https://github.com/square/kotlinpoet/tree/eddf56c2dc83409693b3281a6f7e57ee2feea7e4) | 122 | 1,150 | 67 | 0 |
+| [ktfmt](https://github.com/facebook/ktfmt/tree/4bfb4059f2ff3435c1ef92290baffadab5efc7f4) | 89 | 1,642 | 0 | 0 |
+
 We also tried two apps once each as a surprise test, without fixing anything
 for them. [Both failed](docs/BASELINES.md#held-out-apps).
 [Home Assistant](https://github.com/home-assistant/android) hit nine compiler

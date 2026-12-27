@@ -37,6 +37,7 @@ priv fn caller_names() -> Str needs { Go } {
 }
 
 @cold
+@overflow(wrap)
 priv fn dyld_names(frames: [u64]) -> Str needs { Go } {
     let out = Str.empty()
     if std.os.target() is .MacOs {
@@ -44,7 +45,7 @@ priv fn dyld_names(frames: [u64]) -> Str needs { Go } {
             // Dl_info: the file, its base, the symbol's name and its address.
             let info: [u64; 4] = [0; 4]
             if C.dladdr(at - 1, mut info) != 0 && info[2] != 0 {
-                out = out.concat(function_line(info[2]))
+                out = out.concat(function_line(info[2], ~0u64))
             }
         }
     }
@@ -66,23 +67,38 @@ priv fn elf_names(frames: [u64]) -> Str needs { Go } {
         if file == 0 || file > 0xffff_ffff_ffff_f000 { return out }
         defer { let _ = C.munmap(file, size.to_u64()) }
         // AT_ENTRY less the entry point in the file is where the program was loaded.
-        let base_ = C.getauxval(9) - raw<u64>(file + 24)
-        let section = file + raw<u64>(file + 40)
-        for _ in 0..raw<u16>(file + 60).to_u64() {
-            // SHT_SYMTAB
-            if raw<u32>(section + 4) == 2 {
-                let table = file + raw<u64>(file + 40) + raw<u32>(section + 40).to_u64() * 64
-                out = symbol_names(frames, base_, file + raw<u64>(section + 24), raw<u64>(section + 32) / 24, file + raw<u64>(table + 24))
-            }
-            section += 64
+        out = file_names(frames, C.getauxval(9) - raw<u64>(file + 24), file, size.to_u64())
+    }
+    out
+}
+
+/// The program at `file` runs although nothing has checked its symbols: a damaged table names nothing.
+@cold
+@overflow(wrap)
+priv fn file_names(frames: [u64], base_: u64, file: u64, size: u64) -> Str needs { Go } {
+    let out = Str.empty()
+    let sections = raw<u64>(file + 40)
+    let count = raw<u16>(file + 60).to_u64()
+    if !inside(sections, count * 64, size) { return out }
+    for i in 0..count {
+        let section = file + sections + i * 64
+        // SHT_SYMTAB, and the section with its names.
+        if raw<u32>(section + 4) != 2 || raw<u32>(section + 40).to_u64() >= count { continue }
+        let names = file + sections + raw<u32>(section + 40).to_u64() * 64
+        let (symbols, bytes) = (raw<u64>(section + 24), raw<u64>(section + 32))
+        let (strings, length) = (raw<u64>(names + 24), raw<u64>(names + 32))
+        if inside(symbols, bytes, size) && inside(strings, length, size) {
+            out = symbol_names(frames, base_, file + symbols, bytes / 24, file + strings, length)
         }
     }
     out
 }
 
+priv fn inside(from: u64, bytes: u64, size: u64) -> bool { from <= size && bytes <= size - from }
+
 @cold
 @overflow(wrap)
-priv fn symbol_names(frames: [u64], base_: u64, symbols: u64, count: u64, strings: u64) -> Str needs { Go } {
+priv fn symbol_names(frames: [u64], base_: u64, symbols: u64, count: u64, strings: u64, length: u64) -> Str needs { Go } {
     let found: [u64; 128] = [0; 128]
     for i in 0..count {
         let symbol = symbols + i * 24
@@ -99,7 +115,7 @@ priv fn symbol_names(frames: [u64], base_: u64, symbols: u64, count: u64, string
     }
     let out = Str.empty()
     for k in 0u64..frames.len() {
-        if found[k] != 0 { out = out.concat(function_line(found[k])) }
+        if found[k] != 0 { out = out.concat(function_line(found[k], strings + length)) }
     }
     out
 }
@@ -107,13 +123,13 @@ priv fn symbol_names(frames: [u64], base_: u64, symbols: u64, count: u64, string
 @inline(always)
 priv fn raw<T: std.Copy>(at: u64) -> T needs { std.Unsafe } { std.ffi.Ptr.from_raw<T>(at).read() }
 
-/// "blood$compiler_check.CheckerPtr.inferProp_74c3...$2ece...", which starts at `at`, is
-/// "check.CheckerPtr.inferProp". The numbers tell generic instances apart.
+/// "blood$compiler_check.CheckerPtr.inferProp_74c3...$2ece...", which starts at `at` and ends
+/// before `limit`, is "check.CheckerPtr.inferProp". The numbers tell generic instances apart.
 @cold
 @overflow(wrap)
-priv fn function_line(at: u64) -> Str needs { Go } {
+priv fn function_line(at: u64, limit: u64) -> Str needs { Go } {
     let n: u64 = 0
-    while raw<u8>(at + n) != 0 { n += 1 }
+    while at + n < limit && raw<u8>(at + n) != 0 { n += 1 }
     let h = addr(raw_bytes(n))
     for i in 0..n { store<u8>(h + i, raw<u8>(at + i)) }
     let name = Str.lit(h, n)
@@ -127,10 +143,61 @@ priv fn function_line(at: u64) -> Str needs { Go } {
         while end > 0 && is_hex(name.at(end - 1)) { end -= 1 }
         if end > 0 && name.at(end - 1) == '_' && name.len() - end >= 16 { name = name.sub(0, end - 1) }
         let start: i64 = 0
-        while start < name.len() && name.at(start) != '_' { start += 1 }
-        if start < name.len() { name = name.from(start + 1) }
+        while start < name.len() && name.at(start) != '_' && name.at(start) != '.' { start += 1 }
+        if start < name.len() && name.at(start) == '_' { name = name.from(start + 1) }
     }
     name.concat(Str.of("\n"))
 }
 
 priv fn is_hex(c: u8) -> bool { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') }
+
+test "names come from the program's symbols, and none from a damaged table" {
+    provide { std.Unsafe, C } {
+        let t = boot("", 0)
+        provide { Thread.Live(t) } {
+            // The header of the file, two sections, one symbol, its name.
+            let at = addr(alloc(256))
+            store<u64>(at + 40, 64)
+            store<u16>(at + 60, 2)
+            store<u32>(at + 64 + 4, 2)
+            store<u64>(at + 64 + 24, 192)
+            store<u64>(at + 64 + 32, 24)
+            store<u32>(at + 64 + 40, 1)
+            store<u64>(at + 128 + 24, 216)
+            store<u64>(at + 128 + 32, 9)
+            store<u8>(at + 192 + 4, 2)
+            store<u64>(at + 192 + 8, 0x100)
+            store<u64>(at + 192 + 16, 0x10)
+            copy_mem(at + 216, Str.of("app.main").addr(), 8)
+            let file = base() + at
+            let frames: [u64; 1] = [0x5108]
+            assert file_names(frames, 0x5000, file, 225).eq(Str.of("app.main\n"))
+            // The file ends before the sections, the symbols or the names do.
+            for size in [100u64, 191, 215, 224] { assert file_names(frames, 0x5000, file, size).len() == 0 }
+            // The name doesn't end, or lies behind all names.
+            store<u64>(at + 128 + 32, 3)
+            assert file_names(frames, 0x5000, file, 225).eq(Str.of("app\n"))
+            store<u32>(at + 192, 0xffff_ffff)
+            assert file_names(frames, 0x5000, file, 225).eq(Str.of("\n"))
+            // There is no section with the names.
+            store<u32>(at + 64 + 40, 0xffff_ffff)
+            assert file_names(frames, 0x5000, file, 225).len() == 0
+        }
+    }
+}
+
+priv fn line(symbol: str) -> Str needs { Go } {
+    let s = Str.of(symbol)
+    function_line(base() + s.addr(), base() + s.addr() + s.len().to_u64())
+}
+
+test "a function's line has its package and name without the compiler's additions" {
+    provide { std.Unsafe, C } {
+        let t = boot("", 0)
+        provide { Thread.Live(t) } {
+            assert line("blood$$compiler_check.CheckerPtr.inferProp_74c3aa01b2c4d5e6f7$$2ece01").eq(Str.of("check.CheckerPtr.inferProp\n"))
+            assert line("blood$$std.Map.put_slow_74c3aa01b2c4d5e6f7$$2ece01").eq(Str.of("std.Map.put_slow\n"))
+            assert line("main").eq(Str.of("main\n"))
+        }
+    }
+}

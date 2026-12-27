@@ -115,6 +115,8 @@ def _sync_stage(stage, file_map):
 
 def _drop_debug_info(binary):
     """Keep the names of functions, which rt/trace.blood reads after a panic, and nothing else."""
+    if os.name == "nt":
+        return  # it reads none on Windows, which has no strip
     subprocess.run(["strip", "-S", binary], check=True)
 
 

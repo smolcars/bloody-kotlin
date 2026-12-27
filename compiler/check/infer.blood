@@ -4535,32 +4535,132 @@ pub fn SystemPtr_known_f1(env: u32, u: types.Type) -> bool needs { rt.Go } {
     return true
 }
 
-// settles reports whether every variable in t is known, or has a lower bound
-// whose variables settle, as T of a lambda that returns listOf(1 to "").
-fn SystemPtr.settles(s: check.SystemPtr, t: types.Type, depth: i64) -> bool needs { rt.Go } {
+// resultFirst reports whether Kotlin infers variable u, a lambda's result, before
+// the variables of the call around the lambda: it is known, or has a lower
+// bound whose variables are, or are those of calls inferred by themselves.
+fn SystemPtr.resultFirst(s: check.SystemPtr, u: types.Type) -> bool needs { rt.Go } {
+    s.boundFirst(u, 0, types.Inv, rt.Slice<types.TypeParamSymPtr> {})
+}
+
+// resultsFirst reports whether that is so for every variable of t.
+fn SystemPtr.resultsFirst(s: check.SystemPtr, t: types.Type) -> bool needs { rt.Go } {
     let t = s.apply(t)
-    if s.known(t) {
-        return true
-    }
     if t.K == types.TypeVar {
-        let lower = s.byVar().get(t.Param()).lower()
+        return s.resultFirst(t)
+    }
+    let args = types.ArgsPtr.List(t.A)
+    for i in 0i64..args.len() {
+        if args.at(i).V != types.Star && !s.resultsFirst(args.at(i).T) {
+            return false
+        }
+    }
+    return true
+}
+
+// boundFirst reports whether the variables of t are known or inferred by their
+// own call. depth is how many calls t is below the lambda's result: 0 for its
+// variable, 1 for those of the call it ends with, as listOf's in listOf(a to b),
+// and 2 for the others. Of these, each must be at an out position (pos) and
+// have a lower bound other than an integer literal, not from a lambda. in_ are
+// the variables whose bound t is.
+fn SystemPtr.boundFirst(s: check.SystemPtr, t: types.Type, depth: i64, pos: u8, in_: rt.Slice<types.TypeParamSymPtr>) -> bool needs { rt.Go } {
+    let t = s.apply(t)
+    if t.K == types.TypeVar {
+        let tv = s.byVar().get(t.Param())
+        if tv.is_nil() || tv.fixed() || (depth < 2 && s.known(t)) {
+            return true
+        }
+        if (depth == 2 && (pos != types.Out || tv.lambdaGives())) || in_.index_of(t.Param(), { a, b => a == b }) >= 0 {
+            return false
+        }
+        let lower = tv.lower()
         for i in 0i64..lower.len() {
-            if depth < 8 && s.settles(lower.at(i), depth + 1) {
+            let l = s.apply(lower.at(i))
+            // Below a variable, a bound of its own is of the same call.
+            let (d, p) = if l.K == types.TypeVar { (depth, pos) } else if depth == 0 { (1i64, types.Inv) } else { (2i64, types.Out) }
+            if (depth == 2 && s.proper(l)) || s.boundFirst(l, d, p, in_.clipped().push(t.Param())) {
                 return true
             }
         }
         return false
     }
     if t.A.is_nil() {
-        return false
+        return true
     }
     let args = types.ArgsPtr.List(t.A)
+    let params = if t.K == types.Class { types.ClassSymPtr.TypeParams(t.C) } else { rt.Slice<types.TypeParamSymPtr> {} }
     for i in 0i64..args.len() {
-        if args.at(i).V != types.Star && !s.settles(args.at(i).T, depth) {
+        let v = args.at(i).V
+        if v == types.Inv && i < params.len() {
+            v = params.at(i).Var()
+        }
+        if v != types.Star && !s.boundFirst(args.at(i).T, depth, if v == types.Out { pos } else { types.Inv }, in_) {
             return false
         }
     }
     return true
+}
+
+// joinOpen gives tv, before it is fixed, what K2 makes of the bounds of the
+// variables of open below it, whose own variables aren't inferred yet, and
+// returns these: T of listOf(one { 1L }, one { listOf(2 to 3) }) is an Any, and
+// so is one's second T.
+fn SystemPtr.joinOpen(s: check.SystemPtr, tv: check.TvarPtr, open: rt.Slice<types.TypeParamSymPtr>) -> rt.Slice<types.TypeParamSymPtr> needs { rt.Go } {
+    let val = types.NothingType.get_()
+    let below: rt.Slice<types.TypeParamSymPtr> = rt.Slice<types.TypeParamSymPtr> {}
+    for i in 0i64..tv.lower().len() {
+        let l = s.apply(tv.lower().at(i))
+        if s.proper(l) {
+            val = s.c().lub(val, l)
+        } else if l.K == types.TypeVar && open.index_of(l.Param(), { a, b => a == b }) >= 0 {
+            below = below.push(l.Param())
+        }
+    }
+    let none = rt.Slice<types.TypeParamSymPtr> {}
+    if val.K == types.Nothing || val.K == types.Null || val.P {
+        return none
+    }
+    let vars = below.clipped()
+    let i = 0i64
+    let joins = false
+    while i < vars.len() {
+        let lower = s.byVar().get(vars.at(i)).lower()
+        i += 1
+        for j in 0i64..lower.len() {
+            let l = s.apply(lower.at(j))
+            if l.N {
+                val = val.Nullable()
+                s.addLower(tv, val)
+            }
+            if l.K == types.TypeVar && s.isVar(l) && vars.index_of(l.Param(), { a, b => a == b }) < 0 {
+                vars = vars.push(l.Param())
+            }
+            if l.K != types.Class || !l.HasVars() {
+                continue
+            }
+            joins = true
+            if val.K == types.Class && s.c().asSuper(l, val.C).1 {
+                continue
+            }
+            let (sup, ok) = if val.K == types.Class { s.c().asSuper(val, l.C) } else { (types.Type {}, false) }
+            if ok {
+                sup = s.stubArgs(sup, l)
+            } else {
+                let (joined, ok) = if val.K == types.Class { s.stubJoin(val, l) } else { (types.Type {}, false) }
+                sup = joined
+                if !ok {
+                    let stars: rt.Slice<types.Arg> = rt.Slice<types.Arg> {}
+                    for k in 0i64..types.ArgsPtr.Len(l.A) {
+                        stars = stars.push(types.Arg { V: types.Star })
+                    }
+                    sup = s.c().lub(val, types.GenericType(l.C, stars))
+                }
+            }
+            val = if types.MayBeNull(val) { sup.Nullable() } else { sup }
+            s.addLower(tv, val)
+        }
+    }
+    return if joins { below } else { none }
 }
 
 // undecided reports whether nothing but its own declared bound says what a

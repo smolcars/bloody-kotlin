@@ -254,6 +254,23 @@ that returns one. None has a fix planned yet.
 - Two functions that `@JvmExposeBoxed` gives the same signature.
 - A lambda that returns a lambda, where only another type fits:
   `listOf(g({ 1L }) { }, g({ { 1 } }) { })` for a `<T> g(a: () -> T, b: (T) -> Unit)`.
+- An operator with an operand that never returns: `1 + stop()` with
+  `fun stop(): Nothing`. JetBrains' says "overload resolution ambiguity between
+  candidates" and lists every `Int.plus`.
+- In a multiplatform module, an alias of an alias: `expect class Text` with
+  `actual typealias Text = StringBuilder`. JetBrains' says "right-hand side of
+  'actual' type alias must be a class, not another type alias".
+- In a multiplatform module, other names for type parameters:
+  `expect fun <T> over(a: T): T` with `actual fun <U> over(a: U): U`. JetBrains'
+  says "the 'expect' and the 'actual' declarations are incompatible", because
+  "the names of type parameters are different".
+- A static nested Java class that reaches an inner class through a class of the
+  one around it, where both have a type variable of the same name:
+  `class Outer<A> { class Inner { A get() } }` and
+  `class G<T> { class Q extends Outer<T> {} static class S<T> { Q.Inner x() } }`.
+  In JetBrains' `x().get()` has the type `T` of `G`, so
+  `val a: String = s.x().get()` is refused for an `S<String>`. Ours takes the `T`
+  of `S` and accepts it, and the cast can fail at run time.
 
 **Crashes on invalid code**
 

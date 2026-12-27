@@ -31,12 +31,16 @@ _ODD_SHARD_TESTS = frozenset({("internal/driver", "TestRun")})
 _DRIVER_SHARD_WEIGHTS = {
     "TestRun": 185,
     "TestErrors": 36,
+    "TestProgramsWithExtraWarnings": 34,
     "TestKotlincLibrary": 32,
     "TestJavaNullabilityWarnings": 26,
+    "TestProgramsWithoutJDK": 24,
     "TestLibrary": 22,
     "TestCompose": 16,
     "TestSerialization": 12,
     "TestMetro": 10,
+    "TestErrorsWithLibrary": 9,
+    "TestErrorsWithoutJDK": 8,
     "TestLibraryErrors": 8,
     "TestJavaInteropResolution": 8,
     "TestRecoveredErrorNames": 7,
@@ -495,6 +499,15 @@ def main():
         "TestInspection": "pass",
         "TestWalkAndCopy": "pass",
     }
+    expected["internal/check"]["TestLibraryKeepsNoSyntax"] = "pass"
+    for name in ("TestErrorsWithLibrary", "TestErrorsWithoutJDK", "TestProgramsWithoutJDK",
+                 "TestProgramsWithExtraWarnings", "TestBracketedAnnotationErrorNames",
+                 "TestWarningsBesideSyntaxErrors", "TestJavaMembersOfMissingTypes",
+                 "TestRun/stdlibExpectActualKinds/stdlib"):
+        expected["internal/driver"][name] = "pass"
+    expected["internal/driver"]["TestRun/stdlibExpectActualKinds"] = "skip"
+    for name in ("common.kt", "main.kt"):
+        expected["internal/lower"][f"TestDifferential/run/stdlibExpectActualKinds/{name}"] = "pass"
     interop = package_results((BASELINE / "interop.tsv").read_text().splitlines())["interop"]
     selected = args.packages or ["interop", *sorted(expected)]
     for package in selected:

@@ -1,0 +1,219 @@
+namespace jvm
+
+/// The access flag of an annotation class.
+const ANNOTATION: u16 = 0x2000
+
+/// Reads all that follows the constants. A class that can't be used is read to its
+/// end too, to tell a truncated one from one with a bad constant.
+pub fn Reader.class(mut r: Reader) -> Class fails { ReadError } {
+    let access = r.u2()
+    let name = r.needed_class()
+    let number = r.u2()
+    let super = if number == 0 { Text {} } else { r.pool.class_name(number) catch { e => r.note(e) } }
+    let class = Class { access: access, name: name, super: super }
+    for _ in 0..r.u2() { class.interfaces.push(r.needed_class()) }
+    for _ in 0..r.u2() { class.fields.push(r.member(mut class)) }
+    for _ in 0..r.u2() { class.methods.push(r.member(mut class)) }
+    for _ in 0..r.u2() {
+        let attribute = r.needed_attribute()
+        let end = r.attribute_end()
+        r.class_attribute(attribute, end, mut class)
+    }
+    r.check_length()?
+    if r.problem is .Some(problem) { fail problem.clone() }
+    class
+}
+
+/// Reads the name of an attribute, which must be spelled as the JVM wants it.
+priv fn Reader.needed_attribute(mut r: Reader) -> Attribute {
+    let name = r.needed_text()
+    attribute_named(r.pool.raw(name))
+}
+
+priv fn Reader.class_attribute(mut r: Reader, attribute: Attribute, end: u64, mut class: Class) {
+    match attribute {
+        .Signature if end - r.at == 2 => { class.signature = r.needed_text() }
+        .VisibleTypeAnnotations | .InvisibleTypeAnnotations => {
+            let found = r.types_until(end)
+            r.pool.add_bounds(found, CLASS_PARAMETER, CLASS_BOUND, mut class.bounds)
+            r.pool.add_type_nulls(move found, mut class.type_nulls)
+        }
+        .InnerClasses => r.own_inner_class(mut class)
+        .Deprecated => {
+            class.deprecation = .Some(class.deprecation ?? .Java)
+            r.skip_to(end)
+        }
+        .PermittedSubclasses => {
+            class.sealed = true
+            for _ in 0..r.u2() { class.permitted.push(r.needed_class()) }
+        }
+        .Record => {
+            for _ in 0..r.u2() {
+                class.record_components.push(r.needed_text())
+                // Its descriptor.
+                r.skip(2)
+                r.skip_attributes()
+            }
+            r.skip_to(end)
+        }
+        .VisibleAnnotations => {
+            r.visible_annotations(mut class, true) catch { e => { if r.problem is .None { r.problem = .Some(e) } } }
+            r.skip_to(end)
+        }
+        .InvisibleAnnotations => {
+            r.invisible_annotations(mut class)
+            r.skip_to(end)
+        }
+        _ => r.skip_to(end)
+    }
+}
+
+/// Reads the inner classes, of which only the class itself matters.
+priv fn Reader.own_inner_class(mut r: Reader, mut class: Class) {
+    for _ in 0..r.u2() {
+        let (inner, outer) = (r.u2(), r.u2())
+        // Its simple name.
+        r.skip(2)
+        let access = r.u2()
+        if inner == 0 { continue }
+        let name = r.pool.class_name(inner) catch { e => r.note(e) }
+        if !r.pool.same(name, class.name) { continue }
+        let around = if outer == 0 { Text {} } else { r.pool.class_name(outer) catch { e => r.note(e) } }
+        class.inner = .Some(Inner { outer: around, access: access })
+    }
+}
+
+/// Reads the annotations of types in an attribute that ends at `end`.
+priv fn Reader.types_until(mut r: Reader, end: u64) -> Vec<TypeAnnotation> {
+    let found: Vec<TypeAnnotation> = []
+    r.type_annotations(mut found)
+    r.jump_to(end)
+    found
+}
+
+/// Reads a field or a method.
+priv fn Reader.member(mut r: Reader, mut class: Class) -> Member {
+    let m = Member { access: r.u2(), name: r.needed_text(), descriptor: r.needed_text() }
+    for _ in 0..r.u2() {
+        let attribute = r.needed_attribute()
+        let end = r.attribute_end()
+        r.member_attribute(attribute, end, class.access & ANNOTATION != 0, mut m)
+    }
+    m
+}
+
+priv fn Reader.member_attribute(mut r: Reader, attribute: Attribute, end: u64, in_annotation: bool, mut m: Member) {
+    let size = end - r.at
+    match attribute {
+        .Signature if size == 2 => { m.signature = r.needed_text() }
+        .ConstantValue if size == 2 => {
+            let number = r.u2()
+            m.constant = r.pool.constant(number)
+        }
+        .AnnotationDefault if in_annotation => {
+            if r.value(0) is .Some(value) { m.default = .Some(value) }
+            r.jump_to(end)
+        }
+        .Exceptions if size >= 2 => {
+            for _ in 0..r.u2() { m.throws.push(r.needed_class()) }
+            r.jump_to(end)
+        }
+        .Deprecated => {
+            m.deprecation = .Some(m.deprecation ?? .Java)
+            r.skip_to(end)
+        }
+        .VisibleTypeAnnotations | .InvisibleTypeAnnotations => {
+            let found = r.types_until(end)
+            r.pool.add_bounds(found, METHOD_PARAMETER, METHOD_BOUND, mut m.bounds)
+            r.pool.add_type_nulls(move found, mut m.type_nulls)
+        }
+        .VisibleParameterAnnotations | .InvisibleParameterAnnotations => {
+            r.param_annotations(mut m)
+            r.skip_to(end)
+        }
+        .VisibleAnnotations => {
+            r.visible_member_annotations(mut m)
+            r.skip_to(end)
+        }
+        .InvisibleAnnotations => {
+            r.invisible_member_annotations(mut m)
+            r.skip_to(end)
+        }
+        _ => r.skip_to(end)
+    }
+}
+
+/// Adds the annotations of each parameter, up to one with a bad class.
+priv fn Reader.param_annotations(mut r: Reader, mut m: Member) {
+    let count = r.u1().to_u64()
+    while m.params.len() < count { m.params.push([]) }
+    for i in 0..count {
+        for _ in 0..r.u2() {
+            let typ = r.text() ?? Text {}
+            if typ.is_empty() { break }
+            m.params[i].push(typ)
+            let when = r.member_nonnull(typ)
+            if when is .Always { continue }
+            while m.params_nonnull.len() < count { m.params_nonnull.push(.Always) }
+            m.params_nonnull[i] = when
+        }
+    }
+}
+
+/// Reads the elements of an annotation, which matter if it's @Nonnull.
+priv fn Reader.member_nonnull(mut r: Reader, class: Text) -> When {
+    if r.pool.marker(class) is .Nonnull { return r.nonnull_elements() }
+    r.skip_elements()
+    .Always
+}
+
+priv fn Reader.visible_member_annotations(mut r: Reader, mut m: Member) {
+    for _ in 0..r.u2() {
+        let typ = r.text() ?? Text {}
+        if typ.is_empty() { break }
+        m.annotations.push(typ)
+        match r.pool.marker(typ) {
+            .Nonnull => { m.nonnull = r.nonnull_elements() }
+            .JavaDeprecated => {
+                m.deprecation = .Some(m.deprecation ?? .Java)
+                r.skip_elements()
+            }
+            .KotlinDeprecated => { m.deprecation = .Some(r.deprecated_elements()) }
+            .DeprecatedSince => {
+                let since = m.since ?? Since {}
+                r.deprecated_since_elements(mut since)
+                m.since = .Some(since)
+            }
+            _ => r.skip_elements()
+        }
+    }
+    if m.deprecation is .Some(.Kotlin { level: .Some(level), .. }) && r.pool.is(level, "HIDDEN") { m.hidden = true }
+}
+
+priv fn Reader.invisible_member_annotations(mut r: Reader, mut m: Member) {
+    for _ in 0..r.u2() {
+        let typ = r.text() ?? Text {}
+        if typ.is_empty() { break }
+        m.annotations.push(typ)
+        match r.pool.marker(typ) {
+            .SinceKotlin => {
+                let since = m.since ?? Since {}
+                r.since_elements(mut since)
+                m.since = .Some(since)
+            }
+            .WasExperimental => {
+                m.since = .Some(Since { was_experimental: true, ..m.since ?? Since {} })
+                r.skip_elements()
+            }
+            .Nonnull => {
+                let when = r.nonnull_elements()
+                if !(when is .Always) { m.nonnull = when }
+            }
+            .LowPriority => {
+                m.low_priority = true
+                r.skip_elements()
+            }
+            _ => r.skip_elements()
+        }
+    }
+}

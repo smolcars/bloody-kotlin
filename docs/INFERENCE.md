@@ -79,15 +79,15 @@ type it gets.
 
 ## Left out for now
 
-Lambdas passed for a functional interface, those for a type variable that must
-be a function with parameters, as in `val f: (Int) -> Int = id { it }`, unless
-the lambda writes the types of all its parameters, and those whose parameters
-only the body determines, as in `buildList { add(1) }`. A lambda that another
-lambda gives, for a function type that was found for the outer one, has to write
-them too. All of these are refused. Also callable references, `@NoInfer`, raw
-and dynamic types, solving a variable by a bound that names it
-(`T : Comparable<T>`) and warnings about empty intersections. Comments marked
-`shortcut:` name the places in the code.
+Lambdas passed for a functional interface, and those whose parameters only the
+body determines, as in `buildList { add(1) }`. Also those with parameters whose
+function type comes from a value or an expected type, as in
+`val f: (Int) -> Int = id { it }`, or from the result of a function type that was
+made for lambdas. The type doesn't say yet which parameters are receivers. All
+of these are refused. Also callable references, `@NoInfer`, raw and dynamic
+types, solving a variable by a bound that names it (`T : Comparable<T>`) and
+warnings about empty intersections. Comments marked `shortcut:` name the places
+in the code.
 
 ## Compared with the old checker and kotlinc
 

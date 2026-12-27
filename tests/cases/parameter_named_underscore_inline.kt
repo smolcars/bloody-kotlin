@@ -12,6 +12,18 @@ inline fun invoked(`_`: () -> Int) {
     println(`_`.invoke())
 }
 
+inline fun callable(`_`: () -> Int) {
+    for (_ in listOf({ 8 })) println(`_`.invoke())
+    for (_: Any in listOf({ 8 })) println(`_`.invoke())
+    when (val _ = { 9 }) { else -> println(`_`.invoke()) }
+}
+
+fun plain(`_`: Int) {
+    for (_ in 7..8) println(`_`)
+    for (_: Any in 7..8) println(`_`)
+    when (val _ = 9) { else -> println(`_`) }
+}
+
 inline fun hidden(`_`: () -> Int) {
     println(`_`.invoke())
     listOf({ 7 }).forEach { `_` -> println(`_`.invoke()) }
@@ -21,5 +33,7 @@ inline fun hidden(`_`: () -> Int) {
 
 fun main() {
     invoked { 5 }
+    callable { 5 }
+    plain(5)
     hidden { 6 }
 }

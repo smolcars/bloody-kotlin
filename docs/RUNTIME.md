@@ -101,6 +101,15 @@ each result on the JVM and fails if memory keeps growing after the warm-up.
 It also covers a 301-file program, changing class paths, diagnostics,
 broken input and the number of threads after syntax errors.
 
-To compare two versions, keep the older executable outside the checkout
-and pass it with `--baseline`. The order alternates, and the medians leave
-out three warm-up requests.
+```sh
+python3 tools/check_files.py
+```
+
+This compiles missing, unreadable and odd files, and writes to broken pipes
+and full disks. On Linux it compares messages, exit codes and outputs with
+[tests/files.tsv](../tests/files.tsv), which `--print` makes. `--base` compares
+with an older executable instead, also on macOS.
+
+To compare the speed of two versions, keep the older executable outside the
+checkout and pass it to `check_server.py` with `--baseline`. The order
+alternates, and the medians leave out three warm-up requests.

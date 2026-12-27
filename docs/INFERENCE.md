@@ -9,6 +9,9 @@ old code in [compiler/check](../compiler/check) still decides every type.
 - **One call form.** `if`, `when`, `try`, `?:` and `!!` are calls of three
   made-up functions, such as `fun <K> select(vararg branches: K): K`. They
   have no rules of their own beyond what K2 gives these functions.
+- **Generic calls.** `Solver.invoke` solves a call of a declared function in the
+  same system. `Solver.choose` picks one of several functions first: it tries
+  each in a trial and compares those that fit. Only the tests use both so far.
 - **Open literals.** `1` has a type that stands for every integer class it
   fits. It takes a class when the outermost call is solved.
 - **One system.** An expression and everything nested in it share one list of
@@ -39,14 +42,17 @@ Types live in one arena and equal types have equal IDs. Nothing is on the
 | [completion](../compiler/infer/completion.blood) | `ConstraintSystemCompleter.kt`, `CompletionModeCalculator.kt` |
 | [modes](../compiler/infer/modes.blood) | `ResolutionMode.kt`, `FirControlFlowStatementsResolveTransformer.kt` |
 | [calls](../compiler/infer/calls.blood) | `FirSyntheticCallGenerator.kt`, `FirCallCompleter.kt`, `FirCallCompletionResultsWriterTransformer.kt` |
+| [functions](../compiler/infer/functions.blood) | `CreateFreshTypeVariableSubstitutorStage.kt`, `CollectTypeVariableUsagesInfo.kt` |
+| [overloads](../compiler/infer/overloads.blood) | `ConeOverloadConflictResolver.kt`, `FlatSignature.kt` |
+| [emptiness](../compiler/infer/emptiness.blood) | `EmptyIntersectionTypeChecker.kt`, `CheckIncompatibleTypeVariableUpperBounds` in `ResolutionStages.kt` |
 
 ## Boundary with the old checker
 
 The old checker walks the code. For a branching expression it asks
 `Types.operand_mode` what to pass down, checks each operand once and gives
 the results to `Solver.call`. An operand is either a finished type or a call
-that is still open. When the outermost call is done, `type_of` and `operands`
-give the final type of every part.
+that is still open. When the outermost call is done, `declared_type_of` and
+`operands` give the final type of every part.
 
 | Needed from the old checker | How |
 | --- | --- |
@@ -64,8 +70,8 @@ type it gets.
 
 ## Left out for now
 
-Lambdas, overloads, `@NoInfer`, raw and dynamic types, type arguments written
-in the code, solving a variable by a bound that names it (`T : Comparable<T>`)
+Lambdas, `@NoInfer`, raw and dynamic types, solving a variable by a
+bound that names it (`T : Comparable<T>`)
 and warnings about empty intersections. Comments marked `shortcut:` name the
 places in the code.
 
@@ -130,12 +136,9 @@ wrong until calls, overloads and lambdas are solved in the same system.
 - A projection inside a type that is already captured isn't captured. The old
   checker never hands such a type over. `if (c) s.x else s.x` with a
   `Self<*>` is a `Comparable<Nothing>` here and a `Comparable<*>` in kotlinc.
-- When two variables are solved at once, a captured type whose class bounds
-  one parameter by another can keep one of them in its bounds. The
-  variables of branches are whole types and never inside a type argument:
-  `Solver.call` asserts that no operand mentions a variable, and the
-  comparison that no captured type does. This has to be fixed before
-  ordinary calls move over.
+- kotlinc refuses `larger(l, 1!!)` for a `Long` and a `fun <T : Comparable<T>>
+  larger(a: T, b: T): T`, but accepts it with the arguments swapped. The engine
+  accepts both.
 
 ## Tests
 

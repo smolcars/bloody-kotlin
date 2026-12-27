@@ -1,0 +1,178 @@
+namespace infer
+
+/// What a call needs to know of a function. The receivers come first in `params`.
+pub struct Function {
+    /// Each has to be declared, also one that no type here mentions: make its type
+    /// with `Types.param` before asking `Types.next_missing`.
+    pub type_params: Vec<ParamId>
+    pub params: Vec<TypeId>
+    pub result: TypeId
+}
+
+/// Resolves a call of `function`, whose operands were resolved with the mode
+/// `.Dependent`. `type_args` are those written in the code, or empty. Like
+/// `Solver.call`, it can leave the call unsolved.
+pub fn Solver.invoke(mut v: Solver, function: Function, type_args: [TypeId], operands: [Operand], mode: Mode) -> CallId {
+    assert v.system.trials == 0 && operands.len() == function.params.len()
+    assert type_args.is_empty() || type_args.len() == function.type_params.len()
+    assert !(mode is .Expected { ty: wanted, .. } && v.system.types.has_var(wanted))
+    let Opened { vars, params, ty } = v.system.open_function(function, type_args)
+    let call = v.open_call(Call { form: .None, vars, params, ty, operands: [operand for operand in operands] })
+    v.expect(call, mode)
+    v.solve(call, mode)
+    call
+}
+
+/// A function with a variable for each of its type parameters.
+struct Opened {
+    vars: Vec<VarId>
+    params: Vec<TypeId>
+    ty: TypeId
+}
+
+fn System.open_function(mut s: System, function: Function, type_args: [TypeId]) -> Opened {
+    let vars: Vec<VarId> = []
+    let edits: Vec<Edit> = []
+    for param in function.type_params {
+        let exact_in_result = s.types.is_exact_result(function, param)
+        let var = s.add_var(VarOptions { exact_in_result })
+        vars.push(var)
+        edits.push(Edit { from: .Param(param), to: s.types.var(var) })
+    }
+    for i in 0..vars.len() {
+        let bounds = s.types.param_bounds(function.type_params[i])
+        let bare = s.types.var(vars[i])
+        for b in 0..bounds.len() {
+            let bound = s.types.edit(s.types.member(bounds, b), edits)
+            s.require(bare, bound, .DeclaredBound)
+        }
+    }
+    for i in 0..type_args.len() {
+        let bare = s.types.var(vars[i])
+        let ty = s.types.type_argument(function.type_params[i], type_args[i])
+        s.require(bare, ty, .TypeArgument)
+        s.require(ty, bare, .TypeArgument)
+    }
+    let params = [s.types.edit(param, edits) for param in function.params]
+    Opened { vars, params, ty: s.types.edit(function.result, edits) }
+}
+
+/// What `ty` means as the type argument for `param`. Java's `<T> T id(T x)` says
+/// nothing about null, so `id<String>` is one for a `String!`.
+// shortcut: a Java constructor's result is a `J<String!>` too, but a `J<String>`
+// in K2, when constructor calls move to this package.
+priv fn Types.type_argument(mut t: Types, param: ParamId, ty: TypeId) -> TypeId {
+    if t.can_be_null(ty) {
+        return ty
+    }
+    let params: Vec<ParamId> = [param]
+    let next = 0
+    while next < params.len() {
+        let bounds = t.param_bounds(params[next])
+        next += 1
+        for b in 0..bounds.len() {
+            let bound = t.member(bounds, b)
+            if t.is_flexible(bound) {
+                return t.platform(ty)
+            }
+            if t.head(bound) is .Param(other) && !params.contains(other) {
+                params.push(other)
+            }
+        }
+    }
+    ty
+}
+
+// ---- type parameters that must be exact ----
+
+/// Whether `T` and `T & Any` make a difference for the type that `param` gets,
+/// because the function's result has it, or a type parameter related to it by
+/// bounds, as an argument that isn't covariant.
+priv fn Types.is_exact_result(mut t: Types, function: Function, param: ParamId) -> bool {
+    if t.is_exact_in(function.result, param, .Out) {
+        return true
+    }
+    let bounds = t.param_bounds(param)
+    for b in 0..bounds.len() {
+        if t.head(t.member(bounds, b)) is .Param(other) && function.type_params.contains(other) && t.is_exact_in(function.result, other, .Out) {
+            return true
+        }
+    }
+    let bounded = t.bounded_by(function, param)
+    let inner = param
+    let is_exact = false
+    let is_result = false
+    for other in bounded {
+        if t.is_exact_in(function.result, other.param, .Out) {
+            return true
+        }
+        is_exact = is_exact || t.head(other.bound) == .Param(inner) || t.is_exact_in(other.bound, inner, .Out)
+        is_result = is_result || t.mentions_unmarked(function.result, other.param)
+        inner = other.param
+    }
+    is_exact && is_result
+}
+
+@derive(Copy)
+priv struct Bounded {
+    param: ParamId
+    bound: TypeId
+}
+
+/// The function's other type parameters with a bound that mentions `param`, and
+/// those with a bound that mentions one of them.
+priv fn Types.bounded_by(mut t: Types, function: Function, param: ParamId) -> Vec<Bounded> {
+    let found: Vec<Bounded> = []
+    let seen: Vec<ParamId> = [param]
+    let next = 0
+    while next < seen.len() {
+        for other in function.type_params {
+            let bounds = t.param_bounds(other)
+            for b in 0..bounds.len() {
+                let bound = t.member(bounds, b)
+                if !seen.contains(other) && t.contains(bound, .Param(seen[next])) {
+                    seen.push(other)
+                    found.push(Bounded { param: other, bound })
+                }
+            }
+        }
+        next += 1
+    }
+    found
+}
+
+/// Whether `param` is an argument in `ty` that isn't covariant. `outer` is the
+/// variance of the place that `ty` itself is in.
+priv fn Types.is_exact_in(mut t: Types, ty: TypeId, param: ParamId, outer: Variance) -> bool {
+    let .Class { class, args, .. } = t.node(ty) else {
+        return false
+    }
+    for i in 0..args.len() {
+        if t.arg(args, i) is .Of { variance, ty: arg } && !t.is_marked(arg) {
+            let out = outer == .Out && (variance == .Out || t.variance(class, i) == .Out)
+            let place: Variance = if out { .Out } else { .Inv }
+            if !out && t.head(arg) == .Param(param) || t.is_exact_in(arg, param, place) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Whether `param` occurs in `ty` without a question mark.
+priv fn Types.mentions_unmarked(t: Types, ty: TypeId, param: ParamId) -> bool {
+    match t.node(ty) {
+        .Param { nullable, .. } => !nullable && t.head(ty) == .Param(param)
+        .Class { args, .. } => {
+            for i in 0..args.len() {
+                if t.arg(args, i) is .Of { ty: arg, .. } && t.mentions_unmarked(arg, param) {
+                    return true
+                }
+            }
+            false
+        }
+        .NotNull { of } => t.mentions_unmarked(of, param)
+        .Flexible { lower, upper } => t.mentions_unmarked(lower, param) || t.mentions_unmarked(upper, param)
+        _ => false
+    }
+}

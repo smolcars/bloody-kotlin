@@ -342,11 +342,13 @@ class BuildInputs(unittest.TestCase):
             self.assertEqual(seen_cmds[-1][seen_cmds[-1].index("--lto") + 1], "off")
             self.assertEqual(verified_origin(work, COMPILER)["lto"], "off")
 
-            # Rebuilding with the same mode is up to date; explicit lto="thin" rebuilds cleanly.
+            # Rebuilding with the same mode is up to date; explicit lto="thin" rebuilds cleanly
+            # without mutating BLOODY_KOTLIN_LTO for in-process callers.
             build_blood.build(work, COMPILER)
             self.assertEqual(len(seen_cmds), 2)
             build_blood.build(work, COMPILER, lto="thin")
             self.assertEqual(seen_cmds[-1][seen_cmds[-1].index("--lto") + 1], "thin")
+            self.assertEqual(os.environ.get("BLOODY_KOTLIN_LTO"), "off")
             os.environ.pop("BLOODY_KOTLIN_LTO", None)
             self.assertEqual(verified_origin(work, COMPILER)["lto"], "thin")
         self.assertEqual(saw_marker, [False, False, False])

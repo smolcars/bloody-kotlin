@@ -126,7 +126,7 @@ def build(work, target, clean=False, lto=None):
     # information, which makes the build much slower. BLOOD_KEEP_SYMS is in Blood 0.0.23 but not in
     # its documentation. TestFrames fails if it stops working.
     os.environ.update(BLOOD_JOBS="4", BLOOD_KEEP_SYMS="1", BLOOD_CACHE_DIR=str(work / "cache/blood"),
-                      CLANG_MODULE_CACHE_PATH=str(work / "cache/clang"), BLOODY_KOTLIN_LTO=selected_lto)
+                      CLANG_MODULE_CACHE_PATH=str(work / "cache/clang"))
     stage = stage_root / target
     stamp_path = stage_root / f"{target}.stamp"
     with _stage_lock(stage_root / f"{target}.lock") as lock_fd:

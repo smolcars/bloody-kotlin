@@ -1,0 +1,414 @@
+/// Writes declarations as the messages of metadata.proto, with the fields
+/// and names in the order in which kotlinc writes them.
+namespace metadata
+
+/// A file being written.
+struct Writer {
+    out: Message
+    names: NameTable
+    /// The version requirements, whose encoded texts are never empty.
+    requirements: Texts
+}
+
+fn Writer.new(move names: NameTable) -> Writer { Writer { out: Message.new(), names: move names, requirements: Texts.new() } }
+
+/// The arguments of @Metadata: its d1 and d2. Both may hold any bytes.
+pub struct Encoded { pub data: Vec<Vec<u8>>, pub strings: Vec<Vec<u8>> }
+
+/// The records of the names, then the message.
+priv fn Writer.finish(w: Writer) -> Encoded {
+    let records = w.names.write_records()
+    let bytes: Vec<u8> = []
+    push_varint(mut bytes, records.bytes.len())
+    bytes.push_bytes(records.bytes)
+    bytes.push_bytes(w.out.bytes)
+    Encoded { data: encode_bits(bytes), strings: [w.names.texts.of(e.text).to_vec() for e in w.names.entries] }
+}
+
+/// Encodes a class's metadata, whose kind is 1.
+pub fn write_class(class: Class, d: Declarations) -> Encoded {
+    let w = Writer.new(NameTable.of_class_file())
+    d.write_class(mut w, class)
+    w.finish()
+}
+
+/// Encodes a file facade's metadata, whose kind is 2.
+pub fn write_package(p: Facade, d: Declarations) -> Encoded {
+    let w = Writer.new(NameTable.of_class_file())
+    for f in p.functions { d.write_function(mut w, 3, f) }
+    for property in p.properties { d.write_property(mut w, 4, property) }
+    for alias in p.aliases { d.write_type_alias(mut w, 5, alias) }
+    if !p.module.is_empty() { w.string(101, d.texts.of(p.module)) }
+    w.requirement_table()
+    for local in p.locals { d.write_property(mut w, 102, local) }
+    w.finish()
+}
+
+/// Encodes the metadata of a lambda's class, whose kind is 3. The JVM's
+/// signature is what readers expect, unless the function has its own.
+pub fn write_lambda(function: Function, mut d: Declarations) -> Encoded {
+    let function = function
+    if function.signature.name.is_empty() {
+        let types = d.method_types(function.receiver, function.params)
+        let descriptor = d.method_descriptor(types, d.type_descriptor(function.result))
+        function.signature = Signature { name: function.name, descriptor: d.texts.add(descriptor) }
+    }
+    let w = Writer.new(NameTable.of_class_file())
+    d.write_function_fields(mut w, function)
+    w.finish()
+}
+
+/// A class of a package in a module, and its facade if it's a part of one.
+pub struct ModulePart { pub name: Vec<u8>, pub facade: Vec<u8> }
+
+/// A package with a name that has dots.
+pub struct ModulePackage { pub name: Vec<u8>, pub parts: Vec<ModulePart> }
+
+/// Encodes a `.kotlin_module` file. Its optional annotation classes are those
+/// marked `@OptionalExpectation` without an actual class, which the common
+/// code of other modules may still use.
+pub fn write_module(move packages: Vec<ModulePackage>, optional: Vec<Class>, d: Declarations) -> Vec<u8> {
+    // Version 1.9.0, a count and three numbers, and no flags.
+    let file: Vec<u8> = [0, 0, 0, 3, 0, 0, 0, 1, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0]
+    packages.sort_by({ a, b => a.name.view_of().cmp(b.name) })
+    let m = Message.new()
+    for p in mut packages { write_parts(mut m, mut p) }
+    let w = Writer.new(NameTable.of_file())
+    for class in optional {
+        let start = w.out.open(16)
+        d.write_class(mut w, class)
+        w.out.close(start)
+    }
+    // The tables come first. Without such classes they're empty.
+    w.names.write_strings(mut m, 4)
+    w.names.write_qualified_names(mut m, 5)
+    file.push_bytes(m.bytes)
+    file.push_bytes(w.out.bytes)
+    file
+}
+
+/// Writes a PackageParts message. The parts of facades come first, and name
+/// theirs by number, from 1.
+fn write_parts(mut m: Message, mut p: ModulePackage) {
+    p.parts.sort_by({ a, b =>
+        if a.facade.is_empty() != b.facade.is_empty() {
+            if b.facade.is_empty() { .Less } else { .Greater }
+        } else {
+            a.name.view_of().cmp(b.name)
+        }
+    })
+    let package = m.open(1)
+    m.message(1, p.name)
+    let facades: Vec<[u8]> = []
+    let facade_of: Vec<i32> = []
+    for part in p.parts {
+        m.message(2, part.name)
+        if part.facade.is_empty() { continue }
+        let number = facades.find_index({ f => f.eq(part.facade) }) ?? facades.len()
+        if number == facades.len() { facades.push(part.facade.view_of()) }
+        facade_of.push(number.to_i32() + 1)
+    }
+    m.packed(3, facade_of)
+    for facade in facades { m.message(4, facade) }
+    m.close(package)
+}
+
+/// Writes a string's number.
+fn Writer.string(mut w: Writer, field: u64, string: [u8]) { w.out.int(field, w.names.string(string)) }
+
+/// Writes a class's number.
+fn Writer.class(mut w: Writer, field: u64, id: [u8]) { w.out.int(field, w.names.class(id)) }
+
+/// Writes a number that isn't the usual one.
+priv fn Writer.unusual(mut w: Writer, field: u64, value: i32, usual: i32) { if value != usual { w.out.int(field, value) } }
+
+/// Writes a Class message's fields.
+priv fn Declarations.write_class(d: Declarations, mut w: Writer, c: Class) {
+    w.unusual(1, c.flags, DEFAULT_FLAGS)
+    w.class(3, d.texts.of(c.name))
+    if !c.companion.is_empty() { w.string(4, d.texts.of(c.companion)) }
+    for p in c.type_params.of(d.type_params) { d.write_type_param(mut w, 5, p) }
+    for id in c.supers.of(d.type_ids) { d.write_type(mut w, 6, id) }
+    w.out.packed(7, [w.names.string(d.texts.of(name)) for name in c.nested.of(d.names)])
+    for k in c.constructors.of(d.constructors) { d.write_constructor(mut w, 8, k) }
+    for f in c.functions.of(d.functions) { d.write_function(mut w, 9, f) }
+    for p in c.properties.of(d.properties) { d.write_property(mut w, 10, p) }
+    for a in c.aliases.of(d.aliases) { d.write_type_alias(mut w, 11, a) }
+    for name in c.enum_entries.of(d.names) {
+        let entry = w.out.open(13)
+        w.string(1, d.texts.of(name))
+        w.out.close(entry)
+    }
+    w.out.packed(16, [w.names.class(d.texts.of(id)) for id in c.sealed_subclasses.of(d.names)])
+    if !c.underlying_property.is_empty() { w.string(17, d.texts.of(c.underlying_property)) }
+    d.write_optional_type(mut w, 18, c.underlying)
+    d.write_requirements(mut w, c.requirements)
+    w.requirement_table()
+    d.write_plugin_data(mut w, c.plugin_data)
+    if !c.module.is_empty() { w.string(101, d.texts.of(c.module)) }
+    for local in c.locals.of(d.properties) { d.write_property(mut w, 102, local) }
+    w.unusual(104, c.jvm_flags, 0)
+    for name in c.serial_properties.of(d.names) { w.string(SERIAL_PROPERTIES, d.texts.of(name)) }
+}
+
+priv fn Declarations.write_plugin_data(d: Declarations, mut w: Writer, data: arena.List<PluginData>) {
+    for plugin in data.of(d.plugin_data) {
+        let message = w.out.open(33)
+        w.string(1, d.texts.of(plugin.plugin))
+        w.out.message(2, d.texts.of(plugin.data))
+        w.out.close(message)
+    }
+}
+
+priv fn Declarations.write_type_param(d: Declarations, mut w: Writer, field: u64, p: TypeParam) {
+    let message = w.out.open(field)
+    w.out.int(1, p.id)
+    w.string(2, d.texts.of(p.name))
+    w.out.flag(3, p.reified)
+    w.unusual(4, p.variance, INVARIANT)
+    for bound in p.bounds.of(d.type_ids) { d.write_type(mut w, 5, bound) }
+    if p.only_input { w.marker(ONLY_INPUT_TYPES) }
+    for a in p.annotations.of(d.annotations) { d.write_annotation(mut w, 100, a) }
+    w.out.close(message)
+}
+
+/// Writes an annotation of a type or type parameter that has no arguments.
+priv fn Writer.marker(mut w: Writer, class: [u8]) {
+    let message = w.out.open(100)
+    w.class(1, class)
+    w.out.close(message)
+}
+
+priv fn Declarations.write_optional_type(d: Declarations, mut w: Writer, field: u64, typ: Option<arena.Id<Type>>) {
+    if typ is .Some(id) { d.write_type(mut w, field, id) }
+}
+
+/// Writes the type of a declaration that must have one. Only damaged metadata
+/// lacks it. That is written as the first type parameter.
+priv fn Declarations.write_needed_type(d: Declarations, mut w: Writer, field: u64, typ: Option<arena.Id<Type>>) {
+    if typ is .Some(id) { return d.write_type(mut w, field, id) }
+    let message = w.out.open(field)
+    w.out.int(7, 0)
+    w.out.close(message)
+}
+
+/// The id of a flexible type that is Java's, which allows null or not.
+priv const PLATFORM_TYPE: str = "kotlin.jvm.PlatformType"
+
+fn Declarations.write_type(d: Declarations, mut w: Writer, field: u64, id: arena.Id<Type>) {
+    let t = id.of(d.types)
+    let message = w.out.open(field)
+    w.unusual(1, t.flags, 0)
+    for a in t.args.of(d.type_args) {
+        let arg = w.out.open(2)
+        w.unusual(1, a.projection, INVARIANT)
+        d.write_optional_type(mut w, 2, a.typ)
+        w.out.close(arg)
+    }
+    w.out.flag(3, t.nullable)
+    if t.upper is .Some(upper) {
+        w.string(4, PLATFORM_TYPE)
+        d.write_type(mut w, 5, upper)
+    }
+    if !t.class.is_empty() {
+        w.class(6, d.texts.of(t.class))
+    } else if !t.alias.is_empty() {
+        w.class(12, d.texts.of(t.alias))
+    } else if !t.param_name.is_empty() {
+        w.string(9, d.texts.of(t.param_name))
+    } else {
+        w.out.int(7, t.param)
+    }
+    d.write_optional_type(mut w, 10, t.outer)
+    d.write_optional_type(mut w, 13, t.abbreviation)
+    w.out.flag(101, t.raw)
+    if t.composable { w.marker(COMPOSABLE) }
+    if t.extension_function { w.marker(EXTENSION_FUNCTION_TYPE) }
+    if t.no_infer { w.marker(NO_INFER) }
+    if t.contexts > 0 { w.context_count(t.contexts) }
+    for a in t.annotations.of(d.annotations) { d.write_annotation(mut w, 100, a) }
+    w.out.close(message)
+}
+
+/// Writes `@ContextFunctionTypeParams(count)`.
+priv fn Writer.context_count(mut w: Writer, count: i64) {
+    let annotation = w.out.open(100)
+    w.class(1, CONTEXT_FUNCTION_TYPE)
+    let arg = w.out.open(2)
+    w.string(1, "count")
+    let value = w.out.open(2)
+    w.out.int(1, INT_VALUE)
+    w.out.int(2, (count << 1).to_i32())
+    w.out.close(value)
+    w.out.close(arg)
+    w.out.close(annotation)
+}
+
+priv fn Declarations.write_constructor(d: Declarations, mut w: Writer, field: u64, k: Constructor) {
+    let message = w.out.open(field)
+    w.unusual(1, k.flags, DEFAULT_FLAGS)
+    for p in k.params.of(d.params) { d.write_param(mut w, 2, p) }
+    d.write_requirements(mut w, k.requirements)
+    let expected = d.method_descriptor(d.method_types(.None, k.params), "V")
+    d.write_signature(mut w, k.signature, CONSTRUCTOR_NAME, expected)
+    w.out.close(message)
+}
+
+/// Writes what of a method's signature isn't as readers expect. An empty
+/// descriptor says that they can't know it.
+priv fn Declarations.write_signature(d: Declarations, mut w: Writer, signature: Signature, name: [u8], descriptor: [u8]) {
+    let message = w.out.open(100)
+    d.write_differences(mut w, signature, name, descriptor)
+    w.out.close_unless_empty(message)
+}
+
+priv fn Declarations.write_differences(d: Declarations, mut w: Writer, signature: Signature, name: [u8], descriptor: [u8]) {
+    if !d.texts.of(signature.name).eq(name) { w.string(1, d.texts.of(signature.name)) }
+    if descriptor.is_empty() || !d.texts.of(signature.descriptor).eq(descriptor) { w.string(2, d.texts.of(signature.descriptor)) }
+}
+
+priv fn Declarations.write_function(d: Declarations, mut w: Writer, field: u64, f: Function) {
+    let message = w.out.open(field)
+    d.write_function_fields(mut w, f)
+    w.out.close(message)
+}
+
+priv fn Declarations.write_function_fields(d: Declarations, mut w: Writer, f: Function) {
+    w.string(2, d.texts.of(f.name))
+    d.write_needed_type(mut w, 3, f.result)
+    for p in f.type_params.of(d.type_params) { d.write_type_param(mut w, 4, p) }
+    d.write_optional_type(mut w, 5, f.receiver)
+    for p in f.params.of(d.params) { d.write_param(mut w, 6, p) }
+    w.unusual(9, f.flags, DEFAULT_FLAGS)
+    for p in f.context_params.of(d.params) { d.write_needed_type(mut w, 10, p.typ) }
+    for class in f.annotation_classes.of(d.names) {
+        let annotation = w.out.open(12)
+        w.class(1, d.texts.of(class))
+        w.out.close(annotation)
+    }
+    for a in f.annotations.of(d.annotations) { d.write_annotation(mut w, 12, a) }
+    for p in f.context_params.of(d.params) { d.write_param(mut w, 13, p) }
+    d.write_optional_type(mut w, 14, f.companion_receiver)
+    d.write_requirements(mut w, f.requirements)
+    if !f.contract.is_empty() { d.write_contract(mut w, CONTRACT, f.contract) }
+    d.write_plugin_data(mut w, f.plugin_data)
+    // kotlinc always writes that of a companion's extension.
+    let expected: Vec<u8> = if f.companion_receiver is .Some(_) { [] } else {
+        d.method_descriptor(d.method_types(f.receiver, f.params), d.type_descriptor(f.result))
+    }
+    d.write_signature(mut w, f.signature, d.texts.of(f.name), expected)
+}
+
+priv fn Declarations.write_property(d: Declarations, mut w: Writer, field: u64, p: Property) {
+    let message = w.out.open(field)
+    w.string(2, d.texts.of(p.name))
+    d.write_needed_type(mut w, 3, p.typ)
+    for param in p.type_params.of(d.type_params) { d.write_type_param(mut w, 4, param) }
+    d.write_optional_type(mut w, 5, p.receiver)
+    if p.setter_param is .Some(param) { d.write_param(mut w, 6, param) }
+    w.unusual(7, p.getter_flags, p.flags & ACCESSOR_FLAGS)
+    w.unusual(8, p.setter_flags, p.flags & ACCESSOR_FLAGS)
+    w.unusual(11, p.flags, DEFAULT_PROPERTY_FLAGS)
+    for param in p.context_params.of(d.params) { d.write_needed_type(mut w, 12, param.typ) }
+    for param in p.context_params.of(d.params) { d.write_param(mut w, 17, param) }
+    d.write_optional_type(mut w, 18, p.companion_receiver)
+    d.write_requirements(mut w, p.requirements)
+    for (number, contract) in [(40u64, p.getter_contract), (41u64, p.setter_contract)] {
+        if contract is .Some(c) && !c.is_empty() { d.write_contract(mut w, number, c) }
+    }
+    let signatures = w.out.open(100)
+    if p.field is .Some(signature) {
+        let inner = w.out.open(1)
+        d.write_differences(mut w, signature, d.texts.of(p.name), d.type_descriptor(p.typ))
+        w.out.close(inner)
+    }
+    for (number, method) in [(2u64, p.synthetic), (3u64, p.getter), (4u64, p.setter)] {
+        let .Some(signature) = method else { continue }
+        let inner = w.out.open(number)
+        w.string(1, d.texts.of(signature.name))
+        w.string(2, d.texts.of(signature.descriptor))
+        w.out.close(inner)
+    }
+    w.out.close_unless_empty(signatures)
+    w.out.close(message)
+}
+
+priv fn Declarations.write_type_alias(d: Declarations, mut w: Writer, field: u64, a: TypeAlias) {
+    let message = w.out.open(field)
+    w.unusual(1, a.flags, DEFAULT_FLAGS)
+    w.string(2, d.texts.of(a.name))
+    for p in a.type_params.of(d.type_params) { d.write_type_param(mut w, 3, p) }
+    d.write_optional_type(mut w, 4, a.underlying)
+    d.write_optional_type(mut w, 6, a.expanded)
+    for annotation in a.annotations.of(d.annotations) { d.write_annotation(mut w, 8, annotation) }
+    d.write_requirements(mut w, a.requirements)
+    w.out.close(message)
+}
+
+priv fn Declarations.write_param(d: Declarations, mut w: Writer, field: u64, p: Param) {
+    let message = w.out.open(field)
+    w.unusual(1, p.flags, 0)
+    w.string(2, d.texts.of(p.name))
+    d.write_needed_type(mut w, 3, p.typ)
+    d.write_optional_type(mut w, 4, p.vararg)
+    d.write_optional_type(mut w, 9, p.equality_bound)
+    w.out.close(message)
+}
+
+/// Writes the numbers of a declaration's version requirements, and adds the
+/// new ones to the table.
+priv fn Declarations.write_requirements(d: Declarations, mut w: Writer, requirements: arena.List<Requirement>) {
+    for r in requirements.of(d.requirements) {
+        let m = Message.new()
+        if r.major < 8 && r.minor < 16 && r.patch < 128 {
+            m.int(1, (r.major | r.minor << 3 | r.patch << 7).to_i32())
+        } else {
+            m.int(2, (r.major | r.minor << 8 | r.patch << 16).to_i32())
+        }
+        if r.level != LEVEL_ERROR { m.int(3, r.level.to_i32()) }
+        if r.error_code != 0 { m.int(4, r.error_code.to_i32()) }
+        if !r.message.is_empty() { m.int(5, w.names.string(d.texts.of(r.message))) }
+        if r.kind != 0 { m.int(6, r.kind.to_i32()) }
+        // The empty text is number 0.
+        w.out.int(31, w.requirements.add(m.bytes).index.to_i32() - 1)
+    }
+}
+
+/// Writes the table of the version requirements so far, if there are any.
+priv fn Writer.requirement_table(mut w: Writer) {
+    let table = w.out.open(REQUIREMENT_TABLE)
+    for i in 1..w.requirements.len() { w.out.message(1, w.requirements.of(Text { index: i.to_u32() })) }
+    w.out.close_unless_empty(table)
+}
+
+priv fn Declarations.write_annotation(d: Declarations, mut w: Writer, field: u64, a: Annotation) {
+    let message = w.out.open(field)
+    w.class(1, d.texts.of(a.class))
+    for arg in a.args.of(d.annotation_args) {
+        let inner = w.out.open(2)
+        w.string(1, d.texts.of(arg.name))
+        d.write_value(mut w, 2, arg.value)
+        w.out.close(inner)
+    }
+    w.out.close(message)
+}
+
+priv fn Declarations.write_value(d: Declarations, mut w: Writer, field: u64, value: Value) {
+    let message = w.out.open(field)
+    w.out.int(1, value.kind())
+    match value {
+        .Whole(_, n) => w.out.zigzag(2, n)
+        .Float(x) => w.out.little(3, FOUR_BYTES, 4, std.f32.to_bits(x.to_f32()).to_u64())
+        .Double(x) => w.out.little(4, EIGHT_BYTES, 8, std.f64.to_bits(x))
+        .Text(text) => w.string(5, d.texts.of(text))
+        .Class(id) => w.class(6, d.texts.of(id))
+        .Entry { class, name } => {
+            w.class(6, d.texts.of(class))
+            w.string(7, d.texts.of(name))
+        }
+        .Annotation(annotation) => { if annotation is .Some(id) { d.write_annotation(mut w, 8, id.of(d.annotations)) } }
+        .Array(elements) => { for element in elements.of(d.values) { d.write_value(mut w, 9, element) } }
+        .Unknown(_) => ()
+    }
+    w.out.close(message)
+}

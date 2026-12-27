@@ -21,6 +21,9 @@ class BuildInputs(unittest.TestCase):
             file = self.root / name
             file.parent.mkdir(parents=True, exist_ok=True)
             file.write_text(name)
+        strip = patch.object(build_blood, "_drop_debug_info")
+        strip.start()
+        self.addCleanup(strip.stop)
 
     def _prepare_work(self):
         work = self.root / "work"

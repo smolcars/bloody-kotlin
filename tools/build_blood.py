@@ -113,6 +113,11 @@ def _sync_stage(stage, file_map):
         shutil.copyfile(src, dst)
 
 
+def _drop_debug_info(binary):
+    """Keep the names of functions, which rt/trace.blood reads after a panic, and nothing else."""
+    subprocess.run(["strip", "-S", binary], check=True)
+
+
 def build(work, target, clean=False):
     if target not in (COMPILER, VERIFIER):
         raise ValueError(f"Unsupported build target: {target}")
@@ -158,8 +163,9 @@ def build(work, target, clean=False):
             if fcntl is not None:
                 run_kwargs["pass_fds"] = (lock_fd,)
             # Keep one persistent .blood cache per target so incremental edits reuse unchanged modules.
-            subprocess.run(["blood", "build", "compiler.main", "--release", "--lto", "thin",
+            subprocess.run(["blood", "build", "compiler.main", "--release", "--lto", "thin", "--symbols",
                             "--db", ".blood", "-o", binary], **run_kwargs)
+            _drop_debug_info(binary)
             if inputs(target) != record or fingerprint(sources(stage, COMPILER)) != record["sources"]:
                 raise ValueError("Inputs changed during the build")
             if target == COMPILER:

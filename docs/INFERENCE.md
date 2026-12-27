@@ -79,7 +79,7 @@ that is still open. When the outermost call is done, `declared_type_of` and
 | --- | --- |
 | Supertypes, variance and bounds | Declared before anything is inferred, as `Types.next_missing` asks for them. Inference never calls the checker back. |
 | Types | Converted on the way in and out. The old checker's own handle is kept beside each ID, so a type that didn't change comes back as the same one. |
-| Lambdas | A lambda that is an argument goes to `Solver.invoke` or `Solver.choose`. Anywhere else it goes to `Solver.lambda_alone`, which gives the call that solves it. In a branch it is then passed on as an operand, and `Solver.uses_unlisted` has to be called before if its body uses `it`, `this` or a context parameter. The body isn't checked again. Before checking a body, `Solver.receivers` says which of its parameters are `this`. If `Solver.choose` finds several functions, `Solver.contest` can ask for the body first, and `Solver.decide` chooses by its values. |
+| Lambdas | A lambda that is an argument goes to `Solver.invoke` or `Solver.choose`. Anywhere else it goes to `Solver.lambda_alone`, which gives the call that solves it. In a branch it is then passed on as an operand, and `Solver.uses_unlisted` has to be called before if its body uses `it`, `this` or a context parameter. The same goes for a lambda whose body decides, before `Solver.decide`. The body isn't checked again. Before checking a body, `Solver.receivers` says which of its parameters are `this`. If `Solver.choose` finds several functions, `Solver.contest` can ask for the body first, and `Solver.decide` chooses by its values. |
 | Smart casts, `when` that isn't exhaustive, `if` without `else` | The old checker decides them, as K2 does outside its solver. |
 
 The hard part is an operand that is itself a generic call, such as
@@ -177,12 +177,17 @@ wrong until calls, overloads and lambdas are solved in the same system.
   - makes a function with too many or too few parameters, which throws a
     `ClassCastException`. It never adds a receiver that the body didn't see and never
     drops the last context parameters,
-  - or reads a receiver of another number type as an `Int` and cuts it off:
+  - or reads a receiver or an `it` of another number type as an `Int` and cuts it off:
     `{ this + 1 }`, passed as a `Long.() -> Any`, gives 8 for 4294967303.
 
   Of the 50 shapes with at most two inputs that the engine once refused here, kotlinc
   compiles 31 into lambdas that can be called. The engine takes those now. The other 19
   throw the exception.
+- A listed parameter can become the receiver, as in `h(Cell<String.() -> Any>(),
+  { x: Int -> x + 1 })` for a `fun <Y> h(b: Cell<Y>, c: Y)`. The engine and kotlinc refuse
+  that one because `x` gets a `String`. If a third argument also wants a function type for
+  `Y`, kotlinc forgets the check. The engine keeps it, so it also refuses the lambda if
+  the body doesn't use `x` and could run.
 - `f { if (c) return@f; return@f first(empty()) }` can choose between a `() -> Int` and
   a `() -> Unit?`. The engine refuses it, see the list below.
 

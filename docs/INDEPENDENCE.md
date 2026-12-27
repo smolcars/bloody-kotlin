@@ -45,9 +45,11 @@ file contents, Blood version, build script, entry point, Gradle hook and
 executable are covered by the build records in `bin` under the work folder.
 The checks reject a stale executable. Rebuild both after a compiler edit.
 
-The `Go:` comments and trace labels give the original locations. Callback
-numbers restart for each signature, so the same number means different
-functions in different dispatchers. Removing a type, literal or callback
+The trace labels give the original locations. So do the `Go:` comments that
+are left in [archive](../compiler/archive), [javasrc](../compiler/javasrc)
+and [kmeta](../compiler/kmeta), which are being rewritten. Callback numbers
+restart for each signature, so the same number means different functions in
+different dispatchers. Removing a type, literal or callback
 leaves a gap and the numbers and offsets of the rest stay the same. The
 [type table](../compiler/gen/data.blood) describes each layout. Keep
 both in step when changing a type. To find code without callers, run

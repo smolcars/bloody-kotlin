@@ -301,9 +301,6 @@ that returns one. None has a fix planned yet.
 - In Gradle builds, common code that uses something of the platform. The hook in
   `tools/apps/` doesn't pass the fragments of a multiplatform module on, so the
   common code isn't checked on its own.
-- An inner class of a generic class, where Java names it after a Kotlin class
-  (`KSub.Inner`) or names an inner class of a Kotlin one with a dot (`Mid.Deep`).
-  Ours takes it as raw, so `put(1)` is accepted where only a `String` is.
 - `Inner` in a Java class that extends a Kotlin `KBase`, where the superclass of
   `KBase` is an alias of `Outer<String>`. Inside a class that extends
   `Outer<Integer>`, ours takes it as `Outer<Integer>.Inner`, so `val n: Int =
@@ -337,8 +334,7 @@ that returns one. None has a fix planned yet.
 
 - `J.get()!!` at the end of a branch whose value isn't used.
 - A `String` from `Inner` in a Java source whose class extends `Outer<String>`,
-  where `Outer` is a library's class or the source names `Inner` in a static
-  class: ours takes it as raw.
+  where the source names `Inner` in a static class: ours takes it as raw.
 - A Java field of type `T.Inner` for a `T extends Outer<String>`: ours takes it
   as `T`.
 - `run { if (c) J.get() else throw e }`, also with a generic Kotlin function.

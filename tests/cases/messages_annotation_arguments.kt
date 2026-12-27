@@ -1,10 +1,13 @@
 // MESSAGES: -Xreturn-value-checker=full
 // Which warnings @OptIn and @Suppress stop, in every form that kotlinc takes their arguments in.
-package p
+import kotlin.RequiresOptIn.Level.WARNING as ERROR
 
 @RequiresOptIn(level = (RequiresOptIn.Level.WARNING)) annotation class Ask
 @RequiresOptIn("care" + "ful", RequiresOptIn.Level.WARNING) annotation class Care
+@RequiresOptIn(level = (ERROR)) annotation class Alias
 @Ask fun ask() {}
+@Alias fun alias() {}
+fun renamed() { alias() }
 @Care fun care() {}
 fun neither() { ask() }
 @OptIn(Care::class) fun other() { ask(); care() }
@@ -19,3 +22,5 @@ fun value() = 1
 @Suppress(NAME) fun constant() { value() }
 @Suppress(names = ["OTHER", ("RETURN_VALUE_NOT_USED")]) fun array() { value() }
 @Suppress("OTHER") fun none() { value() }
+@Suppress("RETURN_VALUE_NOT_USED" + 1) fun part() { value() }
+@Suppress("RETURN_VALUE_" + ("NOT_USED") + 1) fun parts() { value() }

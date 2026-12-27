@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 import build_blood
 
-from apps.artifacts import COMPILER, VERIFIER, fingerprint, sources
+from apps.artifacts import COMPILER, VERIFIER, fingerprint, lto_mode, sources, verified_origin
 
 
 class BuildInputs(unittest.TestCase):
@@ -300,6 +300,58 @@ class BuildInputs(unittest.TestCase):
         file.symlink_to(self.root / "workspace.blood")
         with self.assertRaises(ValueError):
             sources(self.root, COMPILER)
+
+    def test_lto_mode_controls_build_receipt_stamp_and_blood_cache_isolation(self):
+        work = self._prepare_work()
+        seen_cmds = []
+        seen_caches = []
+        saw_marker = []
+
+        def fake_build(command, cwd, check, **kwargs):
+            seen_cmds.append(command)
+            seen_caches.append(kwargs["env"]["BLOOD_CACHE_DIR"])
+            saw_marker.append((cwd / ".blood/lto.marker").exists())
+            (cwd / ".blood").mkdir(exist_ok=True)
+            (cwd / ".blood/lto.marker").write_text("kept")
+            self._write_exec(Path(command[command.index("-o") + 1]))
+
+        def fake_check_output(command, **kwargs):
+            return "blood 0.0.23 (fixture)" if command == ["blood", "--version"] else "2.5.0\n"
+
+        with patch.dict(os.environ, {"BLOOD_CACHE_DIR": "/outside/cache"}), patch.object(
+                build_blood, "ROOT", self.root), patch("apps.artifacts.ROOT", self.root), patch(
+                "apps.artifacts.HOOK", self.root / "hook"), patch(
+                "subprocess.check_output", side_effect=fake_check_output), patch(
+                "subprocess.run", side_effect=fake_build):
+            os.environ.pop("BLOODY_KOTLIN_LTO", None)
+            self.assertEqual(lto_mode(), "thin")
+            with self.assertRaisesRegex(ValueError, "Unsupported LTO mode"):
+                lto_mode("full")
+
+            # Default builds with --lto thin and isolates BLOOD_CACHE_DIR inside work.
+            build_blood.build(work, COMPILER)
+            self.assertEqual(seen_cmds[-1][seen_cmds[-1].index("--lto") + 1], "thin")
+            self.assertEqual(seen_caches[-1], str(work / "cache/blood"))
+            self.assertEqual(verified_origin(work, COMPILER)["lto"], "thin")
+
+            # Switching to --lto off via env invalidates the stage stamp and records lto="off".
+            os.environ["BLOODY_KOTLIN_LTO"] = "off"
+            with self.assertRaisesRegex(ValueError, "build options"):
+                verified_origin(work, COMPILER)
+            build_blood.build(work, COMPILER)
+            self.assertEqual(seen_cmds[-1][seen_cmds[-1].index("--lto") + 1], "off")
+            self.assertEqual(verified_origin(work, COMPILER)["lto"], "off")
+
+            # Rebuilding with the same mode is up to date; explicit lto="thin" rebuilds cleanly
+            # without mutating BLOODY_KOTLIN_LTO for in-process callers.
+            build_blood.build(work, COMPILER)
+            self.assertEqual(len(seen_cmds), 2)
+            build_blood.build(work, COMPILER, lto="thin")
+            self.assertEqual(seen_cmds[-1][seen_cmds[-1].index("--lto") + 1], "thin")
+            self.assertEqual(os.environ.get("BLOODY_KOTLIN_LTO"), "off")
+            os.environ.pop("BLOODY_KOTLIN_LTO", None)
+            self.assertEqual(verified_origin(work, COMPILER)["lto"], "thin")
+        self.assertEqual(saw_marker, [False, False, False])
 
 
 if __name__ == "__main__":

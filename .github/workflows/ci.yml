@@ -10,6 +10,11 @@ on:
 permissions:
   contents: read
 
+env:
+  # CI builds without link-time optimization so incremental object caching
+  # keeps builds near a minute while release runtime stays within ~1.2x.
+  BLOODY_KOTLIN_LTO: off
+
 # On main a running check finishes and only the newest pending push needs a
 # runner. A new push to a pull request replaces its running check.
 concurrency:
@@ -18,49 +23,145 @@ concurrency:
 
 jobs:
   check:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup
-      - name: Run native tests and check the whole workspace
+        id: setup
+      - name: Restore compiled test object cache
+        id: obj-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: /work/w/cache/blood
+          key: blood-obj-check-${{ steps.setup.outputs.blood }}-${{ steps.setup.outputs.sources }}
+          restore-keys: blood-obj-check-${{ steps.setup.outputs.blood }}-${{ runner.arch }}-
+      - name: Mark restored object cache before checking
+        if: steps.obj-cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main' && github.event_name == 'push'
         run: |
-          blood test
-          blood check
+          touch -d '2000-01-02T00:00:00Z' /work/w/stage/.prune-mark
+          if [ -d /work/w/cache/blood/objs ]; then
+            find /work/w/cache/blood/objs -type f -exec touch -a -d '2000-01-01T00:00:00Z' {} +
+          fi
+      - name: Check the whole workspace and run native tests
+        run: |
+          blood check --db /work/w/stage/check.blood
+          blood test --db /work/w/stage/check.blood
+      - name: Prune untouched objects before saving on main
+        if: steps.obj-cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main' && github.event_name == 'push'
+        run: |
+          if [ -d /work/w/cache/blood/objs ] && [ -n "$(find /work/w/cache/blood/objs -type f -anewer /work/w/stage/.prune-mark -print -quit)" ]; then
+            find /work/w/cache/blood/objs -type f ! -anewer /work/w/stage/.prune-mark -delete
+          fi
+      - name: Save compiled test object cache on main
+        if: steps.obj-cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main' && github.event_name == 'push'
+        uses: actions/cache/save@v6
+        with:
+          path: /work/w/cache/blood
+          key: blood-obj-check-${{ steps.setup.outputs.blood }}-${{ steps.setup.outputs.sources }}
       - name: Test the build and verification tools
         run: |
           python3 -m unittest discover -s tools
           python3 -m unittest discover -s tools/apps
 
-  # The other jobs take both binaries from the cache. The builder does nothing
-  # when they are up to date.
-  build:
+  # Downstream jobs depend only on the binary(ies) they run and take them from
+  # the cache. Object caches (~30 MB, pruned to live objects) are updated on
+  # main pushes only so PRs stay fast without bloating the 10 GB repo cache.
+  build-compiler:
+    name: build (bloody-kotlin)
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 20
-    strategy:
-      matrix:
-        include:
-          - target: bloody-kotlin
-          - target: verify-kotlin
-            options: --tests
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup
         id: setup
-      - uses: actions/cache@v6
+      - id: bin-cache
+        uses: actions/cache@v6
         with:
-          path: /work/w/bin/${{ matrix.target }}*
-          key: bin-${{ matrix.target }}-${{ steps.setup.outputs.sources }}
+          path: /work/w/bin/bloody-kotlin*
+          key: bin-bloody-kotlin-${{ steps.setup.outputs.compiler }}
+      - name: Restore compiled object cache
+        id: obj-cache
+        if: steps.bin-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v6
+        with:
+          path: /work/w/cache/blood
+          key: blood-obj-compiler-${{ steps.setup.outputs.blood }}-${{ env.BLOODY_KOTLIN_LTO }}-${{ hashFiles('tools/build_blood.py') }}-${{ steps.setup.outputs.compiler }}
+          restore-keys: blood-obj-compiler-${{ steps.setup.outputs.blood }}-${{ env.BLOODY_KOTLIN_LTO }}-${{ hashFiles('tools/build_blood.py') }}-${{ runner.arch }}-
+      - name: Mark restored object cache before building
+        if: steps.bin-cache.outputs.cache-hit != 'true' && steps.obj-cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main' && github.event_name == 'push'
+        run: |
+          touch -d '2000-01-02T00:00:00Z' /work/w/stage/.prune-mark
+          if [ -d /work/w/cache/blood/objs ]; then
+            find /work/w/cache/blood/objs -type f -exec touch -a -d '2000-01-01T00:00:00Z' {} +
+          fi
       - name: Build
-        run: python3 tools/build_blood.py ${{ matrix.options }}
+        run: python3 tools/build_blood.py
+      - name: Prune untouched objects before saving on main
+        if: steps.bin-cache.outputs.cache-hit != 'true' && steps.obj-cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main' && github.event_name == 'push'
+        run: |
+          if [ -d /work/w/cache/blood/objs ] && [ -n "$(find /work/w/cache/blood/objs -type f -anewer /work/w/stage/.prune-mark -print -quit)" ]; then
+            find /work/w/cache/blood/objs -type f ! -anewer /work/w/stage/.prune-mark -delete
+          fi
+      - name: Save compiled object cache on main
+        if: steps.bin-cache.outputs.cache-hit != 'true' && steps.obj-cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main' && github.event_name == 'push'
+        uses: actions/cache/save@v6
+        with:
+          path: /work/w/cache/blood
+          key: blood-obj-compiler-${{ steps.setup.outputs.blood }}-${{ env.BLOODY_KOTLIN_LTO }}-${{ hashFiles('tools/build_blood.py') }}-${{ steps.setup.outputs.compiler }}
+
+  build-verifier:
+    name: build (verify-kotlin, --tests)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        id: setup
+      - id: bin-cache
+        uses: actions/cache@v6
+        with:
+          path: /work/w/bin/verify-kotlin*
+          key: bin-verify-kotlin-${{ steps.setup.outputs.verifier }}
+      - name: Restore compiled object cache
+        id: obj-cache
+        if: steps.bin-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v6
+        with:
+          path: /work/w/cache/blood
+          key: blood-obj-verifier-${{ steps.setup.outputs.blood }}-${{ env.BLOODY_KOTLIN_LTO }}-${{ hashFiles('tools/build_blood.py') }}-${{ steps.setup.outputs.verifier }}
+          restore-keys: blood-obj-verifier-${{ steps.setup.outputs.blood }}-${{ env.BLOODY_KOTLIN_LTO }}-${{ hashFiles('tools/build_blood.py') }}-${{ runner.arch }}-
+      - name: Mark restored object cache before building
+        if: steps.bin-cache.outputs.cache-hit != 'true' && steps.obj-cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main' && github.event_name == 'push'
+        run: |
+          touch -d '2000-01-02T00:00:00Z' /work/w/stage/.prune-mark
+          if [ -d /work/w/cache/blood/objs ]; then
+            find /work/w/cache/blood/objs -type f -exec touch -a -d '2000-01-01T00:00:00Z' {} +
+          fi
+      - name: Build
+        run: python3 tools/build_blood.py --tests
+      - name: Prune untouched objects before saving on main
+        if: steps.bin-cache.outputs.cache-hit != 'true' && steps.obj-cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main' && github.event_name == 'push'
+        run: |
+          if [ -d /work/w/cache/blood/objs ] && [ -n "$(find /work/w/cache/blood/objs -type f -anewer /work/w/stage/.prune-mark -print -quit)" ]; then
+            find /work/w/cache/blood/objs -type f ! -anewer /work/w/stage/.prune-mark -delete
+          fi
+      - name: Save compiled object cache on main
+        if: steps.bin-cache.outputs.cache-hit != 'true' && steps.obj-cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main' && github.event_name == 'push'
+        uses: actions/cache/save@v6
+        with:
+          path: /work/w/cache/blood
+          key: blood-obj-verifier-${{ steps.setup.outputs.blood }}-${{ env.BLOODY_KOTLIN_LTO }}-${{ hashFiles('tools/build_blood.py') }}-${{ steps.setup.outputs.verifier }}
 
   # All 19,348 of JetBrains' cases, against the frozen reports.
   conformance:
-    needs: build
+    needs: [build-compiler, build-verifier]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 20
     strategy:
@@ -75,6 +176,8 @@ jobs:
         with:
           comparisons: 'true'
           sources: 'true'
+          compiler: 'true'
+          verifier: 'true'
       - name: Compare the suite with its baseline
         run: python3 tools/compare_kotlin.py "$KOTLIN_SOURCE" --suite ${{ matrix.suite }}
       - uses: actions/upload-artifact@v7
@@ -84,7 +187,7 @@ jobs:
           path: /work/w/results/*/*.tsv
 
   cases:
-    needs: build
+    needs: build-compiler
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 20
     steps:
@@ -94,6 +197,7 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           comparisons: 'true'
+          compiler: 'true'
       # What JetBrains' compiler made, by the content of everything it read. That
       # leaves out how the tools call it, so a changed tool starts afresh.
       - uses: actions/cache@v6
@@ -108,7 +212,7 @@ jobs:
 
   # Programs from a fixed seed, compiled by both compilers.
   generated:
-    needs: build
+    needs: build-compiler
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 10
     steps:
@@ -118,6 +222,7 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           comparisons: 'true'
+          compiler: 'true'
       - uses: actions/cache@v6
         with:
           path: /work/w/cache/cases-v2
@@ -126,7 +231,7 @@ jobs:
         run: python3 tools/compare_generated.py
 
   packages:
-    needs: build
+    needs: build-verifier
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 20
     steps:
@@ -136,6 +241,7 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           comparisons: 'true'
+          verifier: 'true'
       - uses: actions/cache@v6
         with:
           path: /work/w/kotlinc-cache

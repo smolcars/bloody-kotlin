@@ -14,8 +14,8 @@ try:
 except ImportError:  # pragma: no cover - Windows fallback
     fcntl = None
 
-from apps.artifacts import (COMPILER, ROOT, VERIFIER, digest, fingerprint, inputs,
-                            isolate, sources, workspace)
+from apps.artifacts import (COMPILER, LTO_MODES, ROOT, VERIFIER, digest, fingerprint, inputs,
+                            isolate, lto_mode, sources, workspace)
 
 
 def _reject_symlink(path):
@@ -113,9 +113,10 @@ def _sync_stage(stage, file_map):
         shutil.copyfile(src, dst)
 
 
-def build(work, target, clean=False):
+def build(work, target, clean=False, lto=None):
     if target not in (COMPILER, VERIFIER):
         raise ValueError(f"Unsupported build target: {target}")
+    selected_lto = lto_mode(lto)
     stage_root = work / "stage"
     _reject_symlink(stage_root)
     for name in ("home", "tmp", "bin", "stage"):
@@ -124,22 +125,23 @@ def build(work, target, clean=False):
     # rt/trace.blood reads the names of functions after a panic. --symbols would add the debug
     # information, which makes the build much slower. BLOOD_KEEP_SYMS is in Blood 0.0.23 but not in
     # its documentation. TestFrames fails if it stops working.
-    os.environ.update(BLOOD_JOBS="4", BLOOD_KEEP_SYMS="1", CLANG_MODULE_CACHE_PATH=str(work / "cache/clang"))
+    os.environ.update(BLOOD_JOBS="4", BLOOD_KEEP_SYMS="1", BLOOD_CACHE_DIR=str(work / "cache/blood"),
+                      CLANG_MODULE_CACHE_PATH=str(work / "cache/clang"))
     stage = stage_root / target
     stamp_path = stage_root / f"{target}.stamp"
     with _stage_lock(stage_root / f"{target}.lock") as lock_fd:
         _reject_symlink(stage)
         _reject_symlink(stage / ".blood")
         _reject_symlink(stamp_path)
-        record = inputs(target)
+        record = inputs(target, lto=selected_lto)
         if not clean:
             sha = _up_to_date_sha(work, target, record)
             if sha is not None:
-                if inputs(target) != record:
+                if inputs(target, lto=selected_lto) != record:
                     raise ValueError("Inputs changed while checking the build")
                 print(f"{target} {sha}, sources {record['sources']} (up to date)")
                 return
-        want_stamp = {"blood": record["blood"], "builder": record["builder"]}
+        want_stamp = {"blood": record["blood"], "builder": record["builder"], "lto": selected_lto}
         if clean:
             _remove_path(stage)
         elif (stage / ".blood").exists():
@@ -161,9 +163,9 @@ def build(work, target, clean=False):
             if fcntl is not None:
                 run_kwargs["pass_fds"] = (lock_fd,)
             # Keep one persistent .blood cache per target so incremental edits reuse unchanged modules.
-            subprocess.run(["blood", "build", "compiler.main", "--release", "--lto", "thin",
+            subprocess.run(["blood", "build", "compiler.main", "--release", "--lto", selected_lto,
                             "--db", ".blood", "-o", binary], **run_kwargs)
-            if inputs(target) != record or fingerprint(sources(stage, COMPILER)) != record["sources"]:
+            if inputs(target, lto=selected_lto) != record or fingerprint(sources(stage, COMPILER)) != record["sources"]:
                 raise ValueError("Inputs changed during the build")
             if target == COMPILER:
                 output = subprocess.check_output([binary, "-kotlin-version"], text=True)
@@ -189,5 +191,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tests", action="store_true", help="Build the package and conformance runner")
     parser.add_argument("--clean", action="store_true", help="Discard the persistent stage and rebuild from scratch")
+    parser.add_argument("--lto", choices=LTO_MODES, default=None,
+                        help="Link-time optimization mode (default: BLOODY_KOTLIN_LTO or thin)")
     args = parser.parse_args()
-    build(workspace(), VERIFIER if args.tests else COMPILER, clean=args.clean)
+    build(workspace(), VERIFIER if args.tests else COMPILER, clean=args.clean, lto=args.lto)

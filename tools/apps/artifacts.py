@@ -9,6 +9,14 @@ ROOT = Path(__file__).resolve().parents[2]
 HOOK = ROOT / "tools/apps/use-kc.init.gradle.kts"
 COMPILER = "bloody-kotlin"
 VERIFIER = "verify-kotlin"
+LTO_MODES = ("thin", "off")
+
+
+def lto_mode(mode=None):
+    value = os.environ.get("BLOODY_KOTLIN_LTO", "thin") if mode is None else mode
+    if value not in LTO_MODES:
+        raise ValueError(f"Unsupported LTO mode: {value}")
+    return value
 
 
 def digest(file):
@@ -39,19 +47,19 @@ def fingerprint(files):
     return h.hexdigest()
 
 
-def inputs(target):
+def inputs(target, lto=None):
     version = subprocess.check_output(["blood", "--version"], text=True).strip()
     if not version.startswith("blood 0.0.23 "):
         raise ValueError("Use Blood 0.0.23")
     return dict(target=target, blood=version, sources=fingerprint(sources(ROOT, target)),
-                builder=digest(ROOT / "tools/build_blood.py"), hook=digest(HOOK))
+                builder=digest(ROOT / "tools/build_blood.py"), hook=digest(HOOK), lto=lto_mode(lto))
 
 
 def verified_origin(work, target=COMPILER):
     binary = work / "bin" / target
     actual = dict(inputs(target), sha256=digest(binary))
     if json.loads(binary.with_suffix(".json").read_text()) != actual:
-        raise ValueError(f"{target}, its sources, toolchain or Gradle hook changed since the build")
+        raise ValueError(f"{target}, its sources, toolchain, build options or Gradle hook changed since the build")
     return actual
 
 
@@ -72,7 +80,7 @@ def isolate(work):
     # The CLI runs third-party Gradle builds. Only forward the toolchain
     # and locale, never the caller's credentials, Git settings or JVM flags.
     keep = {"PATH", "LANG", "LC_ALL", "LC_CTYPE", "JAVA_HOME", "JAVA21_HOME", "JAVA25_HOME",
-            "BLOODY_KOTLIN_WORK", "PYTHONDONTWRITEBYTECODE"}
+            "BLOODY_KOTLIN_WORK", "BLOODY_KOTLIN_LTO", "PYTHONDONTWRITEBYTECODE"}
     for key in set(os.environ) - keep:
         del os.environ[key]
     os.environ.update(HOME=str(work / "home"), TMPDIR=str(work / "tmp"),

@@ -12,6 +12,7 @@ public class Outer<A> {
     public class Pair<B> {
         public B second;
         public A first() { return value; }
+        public class Deep { public B get() { return second; } }
     }
     public class Plain {
         public class Deep { public A get() { return value; } }
@@ -23,6 +24,7 @@ public class Outer<A> {
         pair.second = 5;
         return pair;
     }
+    public Pair.Deep rawDeep() { return rawPair().new Deep(); }
 }
 // FILE: p/Numbers.java
 package p;
@@ -82,7 +84,7 @@ public class G<T> extends Outer<T> {
         public Inner own() { return new Inner(); }
         public Q.Inner through() { return new Q().new Inner(); }
     }
-    public class J<T> extends Inner {}
+    public class J<T> extends Inner { public J() { G.this.super(); } }
     public static class S<T> {
         public class R extends Outer<T> { public R(T value) { super(value); } }
         public R.Inner visible(T value) { return new R(value).new Inner(); }
@@ -119,7 +121,8 @@ fun main() {
     val fromClass: String = inner.own().get()
     val fromClassThrough: String = inner.through().get()
     val fromField: String = inner.field.get()
-    println("$fromClass ${fromClassThrough.length} ${fromField.length}")
+    val fromHeader: String? = g.J<Int>().get()
+    println("$fromClass ${fromClassThrough.length} ${fromField.length} $fromHeader")
 
     g.hiddenByMethod(true).put("other")
     println(g.value.length)
@@ -138,6 +141,7 @@ fun main() {
     println("$raw $given $deep $last")
 
     println(typeOf(g.rawPair().second))
+    println(typeOf(g.rawDeep().get()))
     println(typeOf(Numbers().FromRaw(g).read().get()))
     println(ArrayOf(arrayOf("one")).any().get() is Array<*>)
 }

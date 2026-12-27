@@ -16,6 +16,8 @@ context(`w;`: Int) val `<no name provided>`: Int get() = 1
 context(`v>`: Int) var both: Int get() = 1; set(v) {}
 class Block { companion { fun `f>`() { val `x>` = 1; println(`x>`) }; val `p>` = 1 } }
 var `<s>`: Int = 1; set(`v:`) { field = `v:` }
+val early: List<Int>
+    field = mutableListOf<Int>().apply { val `z>` = 1; add(`z>`) }
 
 fun local() {
     println(listOf(1).map { `a>` -> `a>` }.map { `<a>` -> `<a>` }.map { `<>` -> 1 })

@@ -23,10 +23,10 @@ inline fun `A)J`.scaled(by: Long = 3L, then: (Long) -> Long = { it }): Long = th
 inline fun <reified T> kind(a: `A)J`, l: Long = 1L): String = "${(a as Any) is T} ${T::class.java.name} $l"
 inline fun <reified T> holder(t: T, a: `A-TT`): Any = object : Two<T, `A-TT`> {
     fun both(t: T, a: `A-TT`): List<T>? = null
-    fun more(i: Int, a: `A-TT`, l: Long, t: T, d: DoubleArray, u: T): List<T>? = null
+    fun more(i: Int, a: `A-TT`, t: T, l: Long, b: `A-TT`, u: Array<T>): List<T>? = null
     fun <U : T> bound(u: U, i: Int, t: List<T>): Two<in T, out U>? = null
     fun inner(a: Outer<T>.`A-TT`, t: T): List<T>? = null
-    fun <`A-TT`> named(x: `A-TT`, i: Int, t: T): Two<`A-TT`, T>? = null
+    fun <`A-TT`> named(i: Int, x: `A-TT`, t: T): Two<`A-TT`, T>? = null
     // Not a signature.
     override fun toString() = T::class.java.name + " (TT;"
 }

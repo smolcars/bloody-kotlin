@@ -61,7 +61,6 @@ go-ahead first.
 | `gen/data.blood`, `gen/data2.blood`, `gen/text.blood` | 60,000 lines of startup data and a text of 2 MB. About 440 package variables point into it by a fixed address. Part of it is former test cases. |
 | `gen/call.blood` | 12,000 lines that map numbers to functions: 1,500 callbacks in the compiler and 600 in tests |
 | `gen/method.blood` | 46 interface tables with 352 cases. 7 keep `javasrc` independent of the class path. `m_Type` and `m_Pos` have most of the calls. |
-| `anon/types.blood` | 6 structs of `classfile` without a real name, such as `S23` |
 | `typeid/ids.blood` | 313 type numbers, all in use |
 
 1. [x] Name the `anon` structs after what they hold.

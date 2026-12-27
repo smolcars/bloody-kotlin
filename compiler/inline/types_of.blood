@@ -1,0 +1,152 @@
+/// The values of `typeOf` in the stack map frames of a body. kotlinc has a null in place of the
+/// value, and so in its frames, too, where paths meet. The copy has a `KType` there.
+namespace inline
+
+/// The places that have such a value in front of an instruction, or can have it.
+struct Places { locals: Vec<bool>, stack: Vec<Item> }
+
+/// A value on the stack.
+@derive(Copy)
+struct Item { wide: bool, is_type: bool }
+
+/// Finds these places for each frame, over all paths. A frame that no path gets to has none.
+/// None if the body has no `typeOf`.
+fn Code.type_places(c: Code) -> Option<Vec<Places>> fails { Refusal } {
+    let made = [c.stands_for_type(i) for i in 0..c.len()]
+    if !made.contains(true) { return .None }
+    let locals = 0u64
+    // A long or double takes two.
+    for i in 0..c.len() { if c.local(i) is .Some(local) { locals = std.num.max(locals, local + 2) } }
+    let w = TypeWalk { reached: Vec.filled(c.len(), .None) }
+    w.meet(c, 0, Places { locals: Vec.filled(locals, false), stack: [] })
+    while (try w.waiting.pop()).ok() is .Some(i) {
+        let places = if w.reached[i] is .Some(p) { p.clone() } else { continue }
+        for h in c.handlers {
+            if h.covers(c.offset(i)) { w.meet(c, h.target.to_i64(), Places { locals: places.locals.clone(), stack: [Item { wide: false, is_type: false }] }) }
+        }
+        places.go_past(c, i, made[i])?
+        for n in 0..c.jumps(i) { w.meet(c, c.jump(i, n), places) }
+        if c.goes_on(i) && i + 1 < c.len() { w.meet(c, c.offset(i + 1).to_i64(), places) }
+    }
+    let found: Vec<Places> = []
+    for f in c.frames {
+        let places = if c.at(f.at.to_i64()) is .Some(i) && w.reached[i] is .Some(p) { p.clone() } else { Places { locals: [], stack: [] } }
+        found.push(places)
+    }
+    .Some(found)
+}
+
+/// Whether an instruction loads the null that stands for the value of a `typeOf`.
+priv fn Code.stands_for_type(c: Code, i: u64) -> bool {
+    if i < 3 || c.opcode(i) != NULL || c.number(i - 3) != .Some(TYPE_OF) { return false }
+    c.static_call(i - 1, b"kotlin/jvm/internal/Intrinsics") is .Some(m) && c.pool.is(m.name, b"reifiedOperationMarker")
+}
+
+priv struct TypeWalk {
+    /// The places in front of each instruction, once a path gets there.
+    reached: Vec<Option<Places>>
+    /// The instructions to go on with.
+    waiting: Vec<u64> = []
+}
+
+/// Adds the places of a path that gets to an offset.
+priv fn TypeWalk.meet(mut w: TypeWalk, c: Code, offset: i64, places: Places) {
+    let i = c.at(offset) ?? { return }
+    let known = if w.reached[i] is .Some(p) { p.clone() } else {
+        w.reached[i] = .Some(places.clone())
+        w.waiting.push(i)
+        return
+    }
+    let more = false
+    for k in 0..places.locals.len() {
+        if places.locals[k] && !known.locals[k] {
+            known.locals[k] = true
+            more = true
+        }
+    }
+    for k in 0..std.num.min(places.stack.len(), known.stack.len()) {
+        if places.stack[k].is_type && !known.stack[k].is_type {
+            known.stack[k] = places.stack[k]
+            more = true
+        }
+    }
+    if more {
+        w.reached[i] = .Some(move known)
+        w.waiting.push(i)
+    }
+}
+
+/// Goes on to the places behind an instruction.
+priv fn Places.go_past(mut p: Places, c: Code, i: u64, makes_type: bool) fails { Refusal } {
+    let op = c.opcode(i)
+    let local = c.local(i) ?? 0
+    if op == LOAD_REFERENCE {
+        p.stack.push(Item { wide: false, is_type: p.locals[local] })
+        return
+    }
+    if op >= 89 && op <= 95 { return p.shuffle(op)? }
+    let (pops, pushes) = c.pool.slots(c.instructions.list[i])
+    if op >= 54 && op <= STORE_REFERENCE {
+        p.locals[local] = op == STORE_REFERENCE && p.stack.len() > 0 && p.stack[p.stack.len() - 1].is_type
+        if pops == 2 { p.locals[local + 1] = false }
+    }
+    let left = pops.to_i64()
+    while left > 0 && (try p.stack.pop()).ok() is .Some(item) { left -= if item.wide { 2i64 } else { 1 } }
+    if pushes > 0 { p.stack.push(Item { wide: pushes == 2, is_type: makes_type }) }
+}
+
+/// Applies dup, one of its other forms or swap.
+priv fn Places.shuffle(mut p: Places, op: u8) fails { Refusal } {
+    let count = p.stack.len()
+    let wide = [depth < count && p.stack[count - 1 - depth].wide for depth in 0u64..3]
+    let (taken, depths) = jvm.shuffle(op, [wide[0], wide[1], wide[2]])
+    if taken > count { fail .EmptyStack }
+    let top = p.stack[count - taken..].to_vec()
+    p.stack.truncate(count - taken)
+    for depth in depths { p.stack.push(top[taken - 1 - (depth - '0').to_u64()]) }
+}
+
+/// The method with these types in its frames, or itself if they have none.
+/// shortcut: on the records, until codegen uses `Code`.
+fn with_types(m: classfile.MethodPtr, c: Code) -> classfile.MethodPtr needs { rt.Go } fails { Refusal } {
+    if !has_nulls(m) { return m }
+    let places = c.type_places()? ?? { return m }
+    let typed = false
+    let frames = rt.Map.make<i64, classfile.FramePtr>(0)
+    for i in 0..c.frames.len() {
+        let at = c.frames[i].at.to_i64()
+        let f = m.Frames().get(at)
+        let (locals, in_locals) = typed_values(f.Locals(), places[i].locals)
+        let (stack, on_stack) = typed_values(f.Stack(), [item.is_type for item in places[i].stack])
+        typed = typed || in_locals || on_stack
+        frames.set(at, classfile.FramePtr.new_(classfile.Frame { Locals: locals, Stack: stack }))
+    }
+    if !typed { return m }
+    let made = classfile.MethodPtr.new_((rt.Ptr<classfile.Method> { h: m.h }).get())
+    made.set_Frames(frames)
+    made
+}
+
+/// Whether a frame has a null.
+fn has_nulls(m: classfile.MethodPtr) -> bool needs { rt.Go } {
+    let frames = m.Frames()
+    let entry = frames.first()
+    while entry >= 0 {
+        let f = frames.value_at(entry)
+        if f.Locals().any_match({ t => t.Tag() == 5 }) || f.Stack().any_match({ t => t.Tag() == 5 }) { return true }
+        entry = frames.next(entry)
+    }
+    false
+}
+
+/// The types with a `KType` for each null at one of the places, and whether there are any.
+priv fn typed_values(types: rt.Slice<classfile.Vtype>, places: [bool]) -> (rt.Slice<classfile.Vtype>, bool) needs { rt.Go } {
+    let (changed, any) = (types.duplicate(), false)
+    for i in 0..places.len() {
+        if i.to_i64() < types.len() && places[i] && types.at(i.to_i64()).Tag() == 5 {
+            changed.set(i.to_i64(), classfile.ObjectType(rt.text("kotlin/reflect/KType")))
+            any = true
+        }
+    }
+    (changed, any)
+}

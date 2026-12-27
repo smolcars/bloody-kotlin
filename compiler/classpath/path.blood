@@ -1,0 +1,261 @@
+/// The class paths of compilations.
+/// shortcut: they and what they return are in the shared heap, as check, analysis and
+/// driver use them, until those are native.
+namespace classpath
+
+/// A list of JARs, directories and a JDK, whose classes can be used.
+@repr(transparent)
+@derive(Copy, Eq)
+pub struct PathPtr { h: u32 = 0 }
+
+@repr(C)
+@derive(Copy)
+priv struct Path {
+    /// The files to give back to the store.
+    files: rt.Slice<rt.Ptr<StoredFile>> = rt.Slice<rt.Ptr<StoredFile>> {}
+    /// The entries but the JDK in their order, and where they have a class.
+    list: rt.Slice<rt.Ptr<OpenEntry>> = rt.Slice<rt.Ptr<OpenEntry>> {}
+    entries: rt.Slice<u32> = rt.Slice<u32> {}
+    sources: rt.Slice<Source> = rt.Slice<Source> {}
+    /// Finds the sources, as an entry of their own.
+    source_index: rt.Slice<u32> = rt.Slice<u32> {}
+    /// The class path that this one adds something to.
+    base: PathPtr = PathPtr {}
+    /// It comes after the entries.
+    jdk: rt.Ptr<OpenEntry> = rt.Ptr<OpenEntry> { h: 0 }
+    /// The counters, one after another.
+    totals: u32 = 0
+    pad: u32 = 0
+    /// It adds entries to its base, whose classes hide theirs, not only sources.
+    adds_entries: bool = false
+    hides_base: bool = false
+    index_time: i64 = 0
+}
+
+/// A Java class that a source file of the module declares.
+@repr(C)
+@derive(Copy)
+pub struct Source {
+    name: rt.Str
+    /// Returns what its class file would hold.
+    info: rt.Func
+    /// Returns what the class file of its module-info.java would hold. None without one.
+    module: rt.Func = rt.Func {}
+}
+
+pub const ErrLayer: rt.Ptr<rt.Iface> = rt.Ptr<rt.Iface> { h: 771108 }
+
+pub fn PathPtr.is_nil(p: PathPtr) -> bool { p.h == 0 }
+
+pub fn PathPtr.get(p: PathPtr) -> Path needs { rt.Go } { (rt.Ptr<Path> { h: p.h }).get() }
+
+pub fn PathPtr.set(p: PathPtr, value: Path) needs { rt.Go } { (rt.Ptr<Path> { h: p.h }).set(value) }
+
+priv fn new_path(path: Path) -> PathPtr needs { rt.Go } {
+    // The handles of the five slices, of the base and the JDK, and of the counters.
+    let p = PathPtr { h: rt.typed(std.mem.size_of<Path>(), "10101010101100") }
+    p.set(Path { totals: rt.typed(6 * 8, "000000"), ..path })
+    p
+}
+
+/// Opens a class path of JARs and directories, then the JDK in `jdkHome`, if any.
+/// Earlier entries hide the classes of later ones. The entries that are also in
+/// `friends` are friend paths (-Xfriend-paths).
+pub fn Open(jdkHome: rt.Str, entries: rt.Slice<rt.Str>, friends: rt.Slice<rt.Str>) -> (PathPtr, rt.Iface) needs { rt.Go } {
+    OpenRelease(jdkHome, 0, entries, friends)
+}
+
+/// Opens a class path with the JDK's classes of an earlier Java release, if `release`
+/// isn't 0, as for -Xjdk-release.
+pub fn OpenRelease(jdkHome: rt.Str, release: i64, entries: rt.Slice<rt.Str>, friends: rt.Slice<rt.Str>) -> (PathPtr, rt.Iface) needs { rt.Go } {
+    let start = rt.clock.now()
+    // The JDK is opened while the other entries are.
+    let jdk = rt.Chan<(UsedFile, rt.Iface)> {}
+    if !jdkHome.is_empty() {
+        jdk = rt.Chan.make<(UsedFile, rt.Iface)>(1)
+        let task = JdkTask { home: jdkHome, release: release, opened: jdk }
+        rt.go(rt.Func.of(726, rt.Ptr.new<JdkTask>(task).h))
+    }
+    let (opened, err) = open_entries(entries, friends)
+    let image = rt.Ptr.nil<OpenEntry>()
+    if !jdk.is_nil() {
+        let (used, jdk_err) = jdk.receive()
+        if err.is_nil() { err = jdk_err }
+        if !used.file.is_nil() { opened.files = opened.files.push(used.file) }
+        image = used.entry
+    }
+    let (merged, err) = opened.merge(err)
+    if !err.is_nil() {
+        opened.release()
+        return (PathPtr {}, err)
+    }
+    (new_path(Path { files: opened.files, list: opened.list, entries: merged, jdk: image, index_time: rt.clock.elapsed(start) }), rt.Iface {})
+}
+
+@derive(Copy)
+priv struct JdkTask { home: rt.Str, release: i64, opened: rt.Chan<(UsedFile, rt.Iface)> }
+
+pub fn run_jdk_task(env: u32) needs { rt.Go } {
+    let task = (rt.Ptr<JdkTask> { h: env }).get()
+    task.opened.send(open_jdk(task.home, task.release))
+}
+
+/// Entries that are open, until a class path has them.
+priv struct Opened {
+    files: rt.Slice<rt.Ptr<StoredFile>> = rt.Slice<rt.Ptr<StoredFile>> {}
+    list: rt.Slice<rt.Ptr<OpenEntry>> = rt.Slice<rt.Ptr<OpenEntry>> {}
+    friends: Vec<bool> = []
+}
+
+pub fn Opened.add(mut o: Opened, file: rt.Ptr<StoredFile>, entry: rt.Ptr<OpenEntry>, friend: bool) needs { rt.Go } {
+    if !file.is_nil() { o.files = o.files.push(file) }
+    o.list = o.list.push(entry)
+    o.friends.push(friend)
+}
+
+priv fn Opened.release(o: Opened) needs { rt.Go } { release_all(o.files) }
+
+priv fn release_all(files: rt.Slice<rt.Ptr<StoredFile>>) needs { rt.Go } {
+    for i in 0i64..files.len() { give_back(files.at(i), true) }
+}
+
+/// The most classes, packages or resources of a class path, however many entries have
+/// each: their table must fit in a block of the heap.
+priv const MAX_NAMES: u64 = 0x200_0000
+/// The most entries, for the same reason.
+priv const MAX_ENTRIES: i64 = 0x10_0000
+
+priv fn too_many() -> rt.Iface needs { rt.Go } {
+    display.failure(rt.text("class path: %w"), rt.slice_of<rt.Iface>([message_of(.TooManyFiles)]))
+}
+
+/// The entries with their classes and resources by name, in heap blocks, unless there
+/// was an error before.
+priv fn Opened.merge(o: Opened, err: rt.Iface) -> (rt.Slice<u32>, rt.Iface) needs { rt.Go } {
+    if !err.is_nil() { return (rt.Slice<u32> {}, err) }
+    let list: Vec<Entry> = []
+    for i in 0..o.friends.len() {
+        let e = o.list.at(i.to_i64()).get()
+        list.push(Entry { index: e.files(), friend: o.friends[i] })
+    }
+    if [Kind.Class, Kind.Package, Kind.Resource].any({ kind => count_all(list, kind) > MAX_NAMES }) { return (rt.Slice<u32> {}, too_many()) }
+    (keep_entries(list, rt.Frozen.new()), rt.Iface {})
+}
+
+pub fn Index.keep(x: Index, f: rt.Frozen) -> Index from {} needs { rt.Go } {
+    Index {
+        text: f.keep(x.text), classes: f.keep(x.classes), packages: f.keep(x.packages), resources: f.keep(x.resources),
+        archived: f.keep(x.archived), module: x.module, modules: f.keep(x.modules),
+    }
+}
+
+priv fn keep_entries(list: [Entry], f: rt.Frozen) -> rt.Slice<u32> needs { rt.Go } {
+    let classes = merge(list, .Class).keep(f)
+    let packages = merge(list, .Package).keep(f)
+    let resources = merge(list, .Resource).keep(f)
+    f.finish(Entries { list: f.keep(list), classes: classes, packages: packages, resources: resources })
+}
+
+pub fn OwnedNames.keep(n: OwnedNames, f: rt.Frozen) -> Names from {} needs { rt.Go } {
+    Names { all: f.keep(n.all), table: Table { slots: f.keep(n.slots) } }
+}
+
+/// Opens JARs and directories, up to the first with an error.
+priv fn open_entries(entries: rt.Slice<rt.Str>, friends: rt.Slice<rt.Str>) -> (Opened, rt.Iface) needs { rt.Go } {
+    let opened = Opened {}
+    if entries.len() > MAX_ENTRIES { return (opened, too_many()) }
+    for i in 0i64..entries.len() {
+        let path = entries.at(i)
+        let (info, missing) = hostio.Stat(path)
+        if !missing.is_nil() { return (opened, display.failure(rt.text("class path: %w"), rt.slice_of<rt.Iface>([missing]))) }
+        let friend = false
+        for f in 0i64..friends.len() { friend = friend || rt.paths.host().clean(friends.at(f)).eq(rt.paths.host().clean(path)) }
+        let directory = gen.m_IsDir_2(info)
+        let file = rt.Ptr.nil<StoredFile>()
+        let (entry, err) = if directory {
+            described(try open_directory(path))
+        } else {
+            let (jar, unreadable) = acquire(key_of(path, info), { => described(try open_jar(path)) })
+            file = jar.file
+            (jar.entry, unreadable)
+        }
+        if !err.is_nil() {
+            return (opened, display.failure(rt.text("class path: %s: %w"), rt.slice_of<rt.Iface>([bridge.text(path), err])))
+        }
+        opened.add(file, entry, friend)
+    }
+    (opened, rt.Iface {})
+}
+
+priv fn described(entry: Result<rt.Ptr<OpenEntry>, Error>) -> (rt.Ptr<OpenEntry>, rt.Iface) needs { rt.Go } {
+    match entry {
+        .Ok(opened) => (opened, rt.Iface {})
+        .Err(e) => (rt.Ptr.nil<OpenEntry>(), message_of(e))
+    }
+}
+
+/// A class path of this one's entries and then others, as `Open` would open them all,
+/// but that shares the classes read from this one. Closing it doesn't close this one.
+/// It fails with ErrLayer if an entry has a class of the JDK's, which would hide the
+/// JDK's on a class path of its own, or if this class path already adds to another.
+pub fn PathPtr.Layer(p: PathPtr, entries: rt.Slice<rt.Str>, friends: rt.Slice<rt.Str>) -> (PathPtr, rt.Iface) needs { rt.Go } {
+    if !p.get().base.is_nil() { return (PathPtr {}, ErrLayer.get()) }
+    let start = rt.clock.now()
+    let (opened, unopened) = open_entries(entries, friends)
+    let (merged, err) = opened.merge(unopened)
+    if !err.is_nil() {
+        opened.release()
+        return (PathPtr {}, err)
+    }
+    let own = rt.frozen_root<Entries>(merged)
+    let hides_base = false
+    for found in own.classes.all {
+        let class = own.class(found)
+        let hiding = p.locate(class.hash, own.index(found).str(class.name)) ?? { continue }
+        if hiding.in_jdk {
+            opened.release()
+            return (PathPtr {}, ErrLayer.get())
+        }
+        hides_base = true
+    }
+    let layer = new_path(Path {
+        files: opened.files, list: opened.list, entries: merged, base: p, adds_entries: true, hides_base: hides_base,
+        index_time: rt.clock.elapsed(start),
+    })
+    (layer, rt.Iface {})
+}
+
+/// A class path of this one's classes, to add sources to that this one doesn't see.
+/// Closing it doesn't close this one, and it counts only what it reads itself.
+pub fn PathPtr.Overlay(p: PathPtr) -> PathPtr needs { rt.Go } { new_path(Path { base: p }) }
+
+/// Adds classes of source files, which hide those of the same names. The last one of
+/// several with a name counts. Call it before others use the class path.
+pub fn PathPtr.AddSources(p: PathPtr, added: rt.Slice<Source>) needs { rt.Go } {
+    let path = p.get()
+    let sources = path.sources.clipped().push_all(added)
+    let c = Collector.new()
+    for i in 0i64..sources.len() {
+        // The names of a module's sources are never that long.
+        let .Ok(name) = try c.name(sources.at(i).name.raw()) else {
+            rt.panic(rt.text("too many sources"))
+            return
+        }
+        let _ = c.class(name, .Source { number: i.to_u32() })
+    }
+    let f = rt.Frozen.new()
+    let entry = Entry { index: c.index().keep(f), last_counts: true }
+    p.set(Path { sources: sources, source_index: keep_entries([entry], f), ..path })
+}
+
+/// Gives the files of this class path's own entries back, not its base's. The store
+/// keeps those that others use, and some more. Closing it again does nothing.
+pub fn PathPtr.Close(p: PathPtr) -> rt.Iface needs { rt.Go } {
+    let path = p.get()
+    p.set(Path { files: rt.Slice<rt.Ptr<StoredFile>> {}, ..path })
+    release_all(path.files)
+    rt.Iface {}
+}
+
+/// How long opening it took, in nanoseconds.
+pub fn PathPtr.IndexTime(p: PathPtr) -> i64 needs { rt.Go } { p.get().index_time }

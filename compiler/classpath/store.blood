@@ -1,204 +1,244 @@
+/// The open files that the class paths of the process share.
+/// shortcut: they are in the shared heap, until analysis and driver own the files they
+/// read.
 namespace classpath
 
-// release counts a user of f out: see acquire.
-@overflow(wrap)
-pub fn StorePtr.release(s: classpath.StorePtr, f: classpath.SharedFilePtr) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    (rt.shared.Mutex { h: s.h }).lock()
-    f.set_refs(f.refs() - 1)
-    if f.refs() > 0 {
-        (rt.shared.Mutex { h: s.h }).unlock()
+/// Which file it is: one rebuilt since is another one.
+@derive(Copy)
+pub struct FileKey {
+    path: rt.Str
+    /// Its size and time. They are text because the collector scans the store's tables:
+    /// it would take some numbers for references.
+    stamp: rt.Str
+}
+
+pub fn FileKey.new(path: rt.Str, size: i64, modified: i64) -> FileKey needs { rt.Go } {
+    FileKey { path: path, stamp: rt.Str.concat3(rt.Str.from_i64(size), rt.Str.of(" "), rt.Str.from_i64(modified)) }
+}
+
+/// The key of a part of the file, or of one way to read it. No clean path has "//", so
+/// it isn't the key of another file.
+pub fn FileKey.part(k: FileKey, name: rt.Str) -> FileKey needs { rt.Go } { FileKey { path: rt.Str.concat3(k.path, rt.text("//"), name), ..k } }
+
+impl rt.Key for FileKey {
+    fn parts(_k: Self) -> u64 { 2 }
+    fn part(k: Self, i: u64) -> rt.Part { rt.Key.part(if i == 0 { k.path } else { k.stamp }, 0) }
+}
+
+/// The key of a file with this information.
+priv fn key_of(path: rt.Str, info: rt.Iface) -> FileKey needs { rt.Go } {
+    let full = path
+    if !rt.paths.host().is_absolute(path) {
+        let (absolute, unknown) = filetree.absolute(path)
+        if unknown.is_nil() { full = absolute }
+    }
+    FileKey.new(rt.paths.host().clean(full), gen.m_Size(info), gen.m_ModTime(info).unix_nanos())
+}
+
+/// Which files stay open that no class path uses.
+@repr(C)
+@derive(Copy)
+pub struct Retention {
+    /// How many.
+    files: i64 = 0
+    /// How long, in nanoseconds, or 0 for no limit.
+    idle: i64 = 0
+}
+
+priv const DEFAULT_RETENTION: Retention = Retention { files: 1024, idle: 600_000_000_000 }
+
+/// It never changes itself, so that all can read it. The rest needs the lock.
+@repr(C)
+@derive(Copy)
+pub struct Store {
+    lock: rt.shared.Mutex
+    files: rt.Map<FileKey, rt.Ptr<StoredFile>>
+    /// The newest of each path.
+    newest: rt.Map<rt.Str, rt.Ptr<StoredFile>>
+    /// How many files no class path uses.
+    unused: rt.Ptr<i64>
+    keep: rt.Ptr<Retention>
+}
+
+/// A JAR, or a JDK's image or release. Whoever reads or changes it holds the store's
+/// lock, unless the store and the class paths have it no more.
+@repr(C)
+@derive(Copy)
+pub struct StoredFile {
+    key: FileKey
+    /// No entry and no error for the release that is the JDK's own.
+    opened: parallel.Lazy<(rt.Ptr<OpenEntry>, rt.Iface)>
+    timer: schedule.Timer = schedule.Timer {}
+    users: i64 = 0
+    /// How many class paths have used it.
+    uses: i64 = 0
+    unused_since: rt.clock.Stamp = rt.clock.Stamp {}
+}
+
+priv const STORE: rt.Ptr<rt.Ptr<Store>> = rt.Ptr<rt.Ptr<Store>> { h: 771110 }
+
+/// Prepares what the class paths of the process share, at its start.
+pub fn start() needs { rt.Go } {
+    ErrLayer.set(failures.message(rt.text("class path entries can't be layered")))
+    let store = rt.Ptr<Store> { h: rt.typed(std.mem.size_of<Store>(), "111") }
+    store.set(Store {
+        lock: rt.shared.Mutex.new(), files: rt.Map.make<FileKey, rt.Ptr<StoredFile>>(0),
+        newest: rt.Map.make<rt.Str, rt.Ptr<StoredFile>>(0), unused: rt.Ptr.new<i64>(0i64), keep: rt.Ptr.new<Retention>(DEFAULT_RETENTION),
+    })
+    STORE.set(store)
+}
+
+/// A file that a class path uses, and what is in it: nothing for the release that is the
+/// JDK's own.
+@derive(Copy)
+priv struct UsedFile { file: rt.Ptr<StoredFile>, entry: rt.Ptr<OpenEntry> }
+
+priv const NO_FILE: UsedFile = UsedFile { file: rt.Ptr<StoredFile> { h: 0 }, entry: rt.Ptr<OpenEntry> { h: 0 } }
+
+/// The shared file of a key, for one more user until `give_back`. The first one opens it.
+priv fn acquire(key: FileKey, open: () -> (rt.Ptr<OpenEntry>, rt.Iface)) -> (UsedFile, rt.Iface) needs { rt.Go } {
+    let s = STORE.get().get()
+    s.lock.lock()
+    let f = s.files.get(key)
+    let replaced = rt.Ptr.nil<StoredFile>()
+    if f.is_nil() {
+        f = rt.Ptr<StoredFile> { h: rt.typed(std.mem.size_of<StoredFile>(), "11100000") }
+        f.set(StoredFile { key: key, opened: parallel.Lazy.new<(rt.Ptr<OpenEntry>, rt.Iface)>() })
+        replaced = s.newest.get(key.path)
+        s.files.set(key, f)
+        s.newest.set(key.path, f)
+    }
+    // No class path will list the file that this one replaces again.
+    let unused = !replaced.is_nil() && replaced.get().users == 0 && remove(replaced)
+    use_again(f)
+    let opened = f.get().opened
+    s.lock.unlock()
+    if unused { close(replaced) }
+    let (entry, err) = opened.get(open)
+    if !err.is_nil() {
+        give_back(f, false)
+        return (NO_FILE, err)
+    }
+    (UsedFile { file: f, entry: entry }, rt.Iface {})
+}
+
+/// The functions from here to `trim` need the lock.
+priv fn use_again(p: rt.Ptr<StoredFile>) needs { rt.Go } {
+    let f = p.get()
+    if f.users == 0 && f.uses > 0 { count_unused(-1) }
+    stop_timer(f)
+    p.set(StoredFile { users: f.users + 1, uses: f.uses + 1, timer: schedule.Timer {}, ..f })
+}
+
+priv fn count_unused(change: i64) needs { rt.Go } {
+    let unused = STORE.get().get().unused
+    unused.set(unused.get() + change)
+}
+
+priv fn stop_timer(f: StoredFile) needs { rt.Go } {
+    if !f.timer.is_nil() { let _ = f.timer.stop() }
+}
+
+/// Takes a file without users out of the store, or returns false if it isn't there.
+priv fn remove(p: rt.Ptr<StoredFile>) -> bool needs { rt.Go } {
+    let s = STORE.get().get()
+    let f = p.get()
+    if s.files.get(f.key) != p { return false }
+    s.files.delete(f.key)
+    if s.newest.get(f.key.path) == p { s.newest.delete(f.key.path) }
+    count_unused(-1)
+    stop_timer(f)
+    true
+}
+
+/// Lets a file without users expire.
+priv fn start_timer(p: rt.Ptr<StoredFile>) needs { rt.Go } {
+    let idle = STORE.get().get().keep.get().idle
+    if idle <= 0 { return }
+    let f = p.get()
+    let unused = rt.Ptr.new<(rt.Ptr<StoredFile>, i64)>((p, f.uses))
+    p.set(StoredFile { timer: schedule.after_call(idle, rt.Func.of(718, unused.h)), ..f })
+}
+
+/// Takes the files that are too many out of the store, those unused the longest.
+priv fn trim() -> rt.Slice<rt.Ptr<StoredFile>> needs { rt.Go } {
+    let removed = rt.Slice<rt.Ptr<StoredFile>> {}
+    let s = STORE.get().get()
+    while s.unused.get() > std.num.max(s.keep.get().files, 0) {
+        let oldest = rt.Ptr.nil<StoredFile>()
+        let unused = unused_files()
+        for i in 0i64..unused.len() {
+            let p = unused.at(i)
+            if oldest.is_nil() || p.get().unused_since.before(oldest.get().unused_since) { oldest = p }
+        }
+        if oldest.is_nil() || !remove(oldest) { break }
+        removed = removed.push(oldest)
+    }
+    removed
+}
+
+priv fn unused_files() -> rt.Slice<rt.Ptr<StoredFile>> needs { rt.Go } {
+    let files = STORE.get().get().files
+    let unused = rt.Slice<rt.Ptr<StoredFile>> {}
+    let i = files.first()
+    while i >= 0 {
+        if files.value_at(i).get().users == 0 { unused = unused.push(files.value_at(i)) }
+        i = files.next(i)
+    }
+    unused
+}
+
+/// Counts out a user of a file. It stays open without any, if it is to be kept.
+priv fn give_back(p: rt.Ptr<StoredFile>, keep: bool) needs { rt.Go } {
+    let s = STORE.get().get()
+    s.lock.lock()
+    let f = p.get()
+    p.set(StoredFile { users: f.users - 1, unused_since: rt.clock.now(), ..f })
+    if f.users > 1 {
+        s.lock.unlock()
         return
     }
-    let closing: rt.Slice<classpath.SharedFilePtr> = rt.Slice<classpath.SharedFilePtr> {}
-    if !f.err().is_nil() || s.ret_Files() <= 0 || !classpath.FileKey.same(s.latest().get(f.key_path()), f.key()) {
-        s.removeLocked(f)
-        closing = closing.push(f)
+    count_unused(1)
+    let closing = if keep && s.keep.get().files > 0 && s.newest.get(f.key.path) == p {
+        start_timer(p)
+        trim()
     } else {
-        f.set_idleAt(rt.clock.now())
-        s.set_idle(s.idle() + 1)
-        if s.ret_Idle() > 0 {
-            let gen_ = f.gen()
-            f.set_timer(schedule.after_call(s.ret_Idle(), rt.Func.of(718, rt.Ptr.new<(classpath.StorePtr, classpath.SharedFilePtr, u64)>((s, f, gen_)).h)))
-        }
-        closing = s.trimLocked()
+        let _ = remove(p)
+        rt.Slice<rt.Ptr<StoredFile>> {}.push(p)
     }
-    (rt.shared.Mutex { h: s.h }).unlock()
-    for index in 0i64..closing.len() {
-        let c = closing.at(index)
-        let _ = c.close()
-    }
+    s.lock.unlock()
+    close_all(closing)
 }
 
-@overflow(wrap)
-pub fn StorePtr_release_f1(env: u32) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let (s, f, gen_) = (rt.Ptr<(classpath.StorePtr, classpath.SharedFilePtr, u64)> { h: env }).get()
-    s.expire(f, gen_)
+/// Closes a file if no class path has used it since its timer started.
+pub fn expire(env: u32) needs { rt.Go } {
+    let (p, uses) = (rt.Ptr<(rt.Ptr<StoredFile>, i64)> { h: env }).get()
+    let s = STORE.get().get()
+    s.lock.lock()
+    let f = p.get()
+    let expired = f.users == 0 && f.uses == uses && remove(p)
+    s.lock.unlock()
+    if expired { close(p) }
 }
 
-// removeLocked takes f, of no users, out of the store.
-@overflow(wrap)
-pub fn StorePtr.removeLocked(s: classpath.StorePtr, f: classpath.SharedFilePtr) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    if s.files().get(f.key()) != f {
-        return
-    }
-    s.files().delete(f.key())
-    if classpath.FileKey.same(s.latest().get(f.key_path()), f.key()) {
-        s.latest().delete(f.key_path())
-    }
-    if f.refs() == 0 && !f.idleAt().is_zero() {
-        s.set_idle(s.idle() - 1)
-    }
-    if !f.timer().is_nil() {
-        let _ = f.timer().stop()
-        f.set_timer(schedule.Timer {})
-    }
+/// Closes the files that no class path uses, and drops the classes read from them.
+pub fn CloseUnused() needs { rt.Go } {
+    let s = STORE.get().get()
+    s.lock.lock()
+    let unused = unused_files()
+    for i in 0i64..unused.len() { let _ = remove(unused.at(i)) }
+    s.lock.unlock()
+    close_all(unused)
 }
 
-// expire closes f if no class path has acquired it since the release of
-// generation gen.
-@overflow(wrap)
-pub fn StorePtr.expire(s: classpath.StorePtr, f: classpath.SharedFilePtr, gen_: u64) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    (rt.shared.Mutex { h: s.h }).lock()
-    if f.refs() > 0 || f.gen() != gen_ || s.files().get(f.key()) != f {
-        (rt.shared.Mutex { h: s.h }).unlock()
-        return
-    }
-    s.removeLocked(f)
-    (rt.shared.Mutex { h: s.h }).unlock()
-    let _ = f.close()
+priv fn close_all(files: rt.Slice<rt.Ptr<StoredFile>>) needs { rt.Go } {
+    for i in 0i64..files.len() { close(files.at(i)) }
 }
 
-// trimLocked takes out of the store the unused files past Retention.Files,
-// those unused the longest, and returns them to be closed.
-@overflow(wrap)
-pub fn StorePtr.trimLocked(s: classpath.StorePtr) -> rt.Slice<classpath.SharedFilePtr> needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let out: rt.Slice<classpath.SharedFilePtr> = rt.Slice<classpath.SharedFilePtr> {}
-    while s.idle() > rt.max_i64(s.ret_Files(), 0i64) {
-        let oldest: classpath.SharedFilePtr = classpath.SharedFilePtr {}
-        let t1_ = s.files()
-        let t2_ = t1_.first()
-        while t2_ >= 0 {
-            let f = t1_.value_at(t2_)
-            if f.refs() == 0 && !f.idleAt().is_zero() && (oldest.is_nil() || f.idleAt().before(oldest.idleAt())) {
-                oldest = f
-            }
-            t2_ = t1_.next(t2_)
-        }
-        if oldest.is_nil() {
-            break
-        }
-        s.removeLocked(oldest)
-        out = out.push(oldest)
-    }
-    return out
-}
-
-@overflow(wrap)
-pub fn SharedFilePtr.close(f: classpath.SharedFilePtr) -> rt.Iface needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    if !f.jar().is_nil() {
-        return f.jar().close()
-    } else if !f.image().is_nil() {
-        return gen.m_close_2(f.image())
-    }
-    return rt.Iface {}
-}
-
-// acquireJar returns the shared jar at path, of which fi is os.Stat's.
-@overflow(wrap)
-pub fn acquireJar(path: rt.Str, fi: rt.Iface) -> (classpath.SharedFilePtr, rt.Iface) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let frame_ = rt.frame(1)
-    defer { rt.unframe(frame_) }
-    let t1_ = classpath.keyOf(path, fi)
-    return classpath.files.get().acquire(t1_, rt.Func.of(1, rt.Ptr.at<rt.Str>(frame_.at, path).h))
-}
-
-@overflow(wrap)
-pub fn acquireJar_f1(env: u32, f: classpath.SharedFilePtr) -> rt.Iface needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let path = (rt.Ptr<rt.Str> { h: env }).get()
-    let (j, err) = classpath.openJar(path)
-    f.set_jar(j)
-    return err
-}
-
-// acquire returns the shared file of key, opening it with open if no
-// class path has, and counts the caller among its users until it calls
-// release. open is called once, even when class paths acquire the file
-// concurrently.
-@overflow(wrap)
-pub fn StorePtr.acquire(s: classpath.StorePtr, key: classpath.FileKey, open: rt.Func) -> (classpath.SharedFilePtr, rt.Iface) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let frame_ = rt.frame(3)
-    defer { rt.unframe(frame_) }
-    (rt.shared.Mutex { h: s.h }).lock()
-    let f = rt.Ptr.at<classpath.SharedFilePtr>(frame_.at, s.files().get(key))
-    let stale: classpath.SharedFilePtr = classpath.SharedFilePtr {}
-    if f.get().is_nil() {
-        f.set(classpath.SharedFilePtr.new_(classpath.SharedFile { key: key }))
-        s.files().set(key, f.get())
-        // A file rebuilt since: the old one isn't listed again.
-        let (old, ok) = s.latest().get2(key.path)
-        if ok && !classpath.FileKey.same(old, key) {
-            let o = s.files().get(old)
-            if !o.is_nil() && o.refs() == 0 {
-                s.removeLocked(o)
-                stale = o
-            }
-        }
-        s.latest().set(key.path, key)
-    }
-    if f.get().refs() == 0 && !f.get().idleAt().is_zero() {
-        s.set_idle(s.idle() - 1)
-        f.get().set_idleAt(rt.clock.Stamp {})
-    }
-    if !f.get().timer().is_nil() {
-        let _ = f.get().timer().stop()
-        f.get().set_timer(schedule.Timer {})
-    }
-    let t1_ = f.get()
-    t1_.set_refs(t1_.refs() + 1)
-    let t2_ = f.get()
-    t2_.set_gen(t2_.gen() + 1)
-    (rt.shared.Mutex { h: s.h }).unlock()
-    if !stale.is_nil() {
-        let _ = stale.close()
-    }
-    (parallel.Once { h: SharedFile_once().embedded(f.get().h) }).run(rt.Func.of(729, rt.Ptr.at<(rt.Ptr<classpath.SharedFilePtr>, rt.Func)>(frame_.at + 1, (f, open)).h))
-    if !f.get().err().is_nil() {
-        let err = f.get().err()
-        s.release(f.get())
-        return (classpath.SharedFilePtr {}, err)
-    }
-    return (f.get(), rt.Iface {})
-}
-
-@overflow(wrap)
-pub fn StorePtr_acquire_f1(env: u32) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let (f, open) = (rt.Ptr<(rt.Ptr<classpath.SharedFilePtr>, rt.Func)> { h: env }).get()
-    let t3_ = gen.call_SharedFilePtr__error(open, f.get())
-    f.get().set_err(t3_)
-}
-
-pub fn FileKey.new(path: rt.Str, size: i64, modified: i64) -> classpath.FileKey needs { rt.Go } {
-    classpath.FileKey { path: path, stamp: rt.Str.concat3(rt.Str.from_i64(size), rt.Str.of(" "), rt.Str.from_i64(modified)) }
+/// Closes a file that has been opened, or couldn't be.
+priv fn close(p: rt.Ptr<StoredFile>) needs { rt.Go } {
+    let (entry, _) = p.get().opened.get({ => (rt.Ptr.nil<OpenEntry>(), rt.Iface {}) })
+    if !entry.is_nil() { let _ = entry.get().file.Close() }
 }
 
 test "the collector doesn't take a file's time for a reference" {
@@ -220,200 +260,4 @@ test "the collector doesn't take a file's time for a reference" {
             rt.gc_end(mark)
         }
     }
-}
-
-// keyOf returns the key of the file at path, of which fi is os.Stat's.
-@overflow(wrap)
-pub fn keyOf(path: rt.Str, fi: rt.Iface) -> classpath.FileKey needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let path = path
-    if !rt.paths.host().is_absolute(path) {
-        let (abs, err) = filetree.absolute(path)
-        if err.is_nil() {
-            path = abs
-        }
-    }
-    return classpath.FileKey.new(rt.paths.host().clean(path), gen.m_Size(fi), gen.m_ModTime(fi).unix_nanos())
-}
-
-// acquireCtSym returns the shared API of release in the JDK's ct.sym at
-// path: see openCtSym. Its image is nil, and ownRelease set, if release
-// is the JDK's own.
-@overflow(wrap)
-pub fn acquireCtSym(path: rt.Str, release: i64) -> (classpath.SharedFilePtr, rt.Iface) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let frame_ = rt.frame(2)
-    defer { rt.unframe(frame_) }
-    let (fi, err) = hostio.Stat(path)
-    if !err.is_nil() {
-        return (classpath.SharedFilePtr {}, err)
-    }
-    let key = classpath.keyOf(path, fi)
-    // Each release of the file is a file of the store's.
-    key.path = key.path.concat(rt.text("!release=").concat(rt.Str.from_i64(release)))
-    return classpath.files.get().acquire(key, rt.Func.of(2, rt.Ptr.at<(rt.Str, i64)>(frame_.at, (path, release)).h))
-}
-
-@overflow(wrap)
-pub fn acquireCtSym_f1(env: u32, f: classpath.SharedFilePtr) -> rt.Iface needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let (path, release) = (rt.Ptr<(rt.Str, i64)> { h: env }).get()
-    let (s, classes, own, err) = classpath.openCtSym(path, release)
-    if !err.is_nil() {
-        return err
-    }
-    if release == own {
-        f.set_ownRelease(true)
-        return rt.Iface {}
-    }
-    let t1_ = rt.Iface { t: typeid.T_classpath_ctSymPtr, d: s.h.to_u64() }
-    let t2_ = classes
-    f.set_image(t1_)
-    f.set_jdk(t2_)
-    return rt.Iface {}
-}
-
-// acquireJDK returns the shared JDK image at path.
-@overflow(wrap)
-pub fn acquireJDK(path: rt.Str) -> (classpath.SharedFilePtr, rt.Iface) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let frame_ = rt.frame(1)
-    defer { rt.unframe(frame_) }
-    let (fi, err) = hostio.Stat(path)
-    if !err.is_nil() {
-        return (classpath.SharedFilePtr {}, err)
-    }
-    let t1_ = classpath.keyOf(path, fi)
-    return classpath.files.get().acquire(t1_, rt.Func.of(3, rt.Ptr.at<rt.Str>(frame_.at, path).h))
-}
-
-@overflow(wrap)
-pub fn acquireJDK_f1(env: u32, f: classpath.SharedFilePtr) -> rt.Iface needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let path = (rt.Ptr<rt.Str> { h: env }).get()
-    let (j, classes, err) = classpath.openJImage(path)
-    if !err.is_nil() {
-        if !j.is_nil() {
-            let _ = j.close()
-        }
-        return err
-    }
-    let t2_ = rt.Iface { t: typeid.T_classpath_jimagePtr, d: j.h.to_u64() }
-    let t3_ = classes
-    f.set_image(t2_)
-    f.set_jdk(t3_)
-    return rt.Iface {}
-}
-
-// CloseUnused closes the files no class path uses, and drops the classes
-// read from them.
-@overflow(wrap)
-pub fn CloseUnused() needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    classpath.files.get().closeUnused()
-}
-
-@overflow(wrap)
-pub fn StorePtr.closeUnused(s: classpath.StorePtr) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    (rt.shared.Mutex { h: s.h }).lock()
-    let closing: rt.Slice<classpath.SharedFilePtr> = rt.Slice<classpath.SharedFilePtr> {}
-    let t1_ = s.files()
-    let t2_ = t1_.first()
-    while t2_ >= 0 {
-        let f = t1_.value_at(t2_)
-        if f.refs() == 0 && !f.idleAt().is_zero() {
-            closing = closing.push(f)
-        }
-        t2_ = t1_.next(t2_)
-    }
-    for index in 0i64..closing.len() {
-        let f = closing.at(index)
-        s.removeLocked(f)
-    }
-    (rt.shared.Mutex { h: s.h }).unlock()
-    for index in 0i64..closing.len() {
-        let f = closing.at(index)
-        let _ = f.close()
-    }
-}
-
-// SetRetention sets which unused files the store keeps, closing those it
-// no longer keeps.
-@overflow(wrap)
-pub fn SetRetention(r: classpath.Retention) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    classpath.files.get().setRetention(r)
-}
-
-@overflow(wrap)
-pub fn StorePtr.setRetention(s: classpath.StorePtr, r: classpath.Retention) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    (rt.shared.Mutex { h: s.h }).lock()
-    s.set_ret(r)
-    let closing = s.trimLocked()
-    let t1_ = s.files()
-    let t2_ = t1_.first()
-    while t2_ >= 0 {
-        let f = t1_.value_at(t2_)
-        if f.refs() > 0 || f.idleAt().is_zero() {
-            t2_ = t1_.next(t2_)
-            continue
-        }
-        if !f.timer().is_nil() {
-            let _ = f.timer().stop()
-            f.set_timer(schedule.Timer {})
-        }
-        if r.Idle <= 0 {
-            t2_ = t1_.next(t2_)
-            continue
-        }
-        let left = r.Idle - rt.clock.elapsed(f.idleAt())
-        let gen_ = f.gen()
-        f.set_timer(schedule.after_call(rt.max_i64(left, 0i64), rt.Func.of(1133, rt.Ptr.new<(classpath.StorePtr, classpath.SharedFilePtr, u64)>((s, f, gen_)).h)))
-        t2_ = t1_.next(t2_)
-    }
-    (rt.shared.Mutex { h: s.h }).unlock()
-    for index in 0i64..closing.len() {
-        let f = closing.at(index)
-        let _ = f.close()
-    }
-}
-
-@overflow(wrap)
-pub fn StorePtr_setRetention_f1(env: u32) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let (s, f, gen_) = (rt.Ptr<(classpath.StorePtr, classpath.SharedFilePtr, u64)> { h: env }).get()
-    s.expire(f, gen_)
-}
-
-// counts returns the number of files the store keeps that no class path
-// uses, and the number it has in all, for tests.
-@overflow(wrap)
-pub fn StorePtr.counts(s: classpath.StorePtr) -> (i64, i64) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let mark_ = rt.defer_mark()
-    defer { rt.defer_end(mark_) }
-    let unused: i64 = 0i64
-    let r#all: i64 = 0i64
-    (rt.shared.Mutex { h: s.h }).lock()
-    rt.defer_call(rt.Func.of(1134, (rt.shared.Mutex { h: s.h }).h))
-    return (s.idle(), s.files().len())
-}
-
-@overflow(wrap)
-pub fn StorePtr_counts_go1(env: u32) needs { rt.Go } {
-    let t1_ = rt.shared.Mutex { h: env }
-    t1_.unlock()
 }

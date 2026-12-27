@@ -1,0 +1,559 @@
+namespace codegen
+
+/// What `x = v`, `x += v` or `x++` writes. `lvalue` makes it, `prepareLvalue` pushes the
+/// receiver once, and `loadLvalue` and `storeLvalue` take the receiver from the stack.
+@derive(Copy)
+pub struct Lvalue {
+    place: codegen.Place
+    /// The type of the value that a load leaves and a store takes.
+    t: types.Type
+    /// The stack slots of the receiver.
+    recv: i64 = 0
+    /// With three slots, an object under a `Long` or `Double`: the type of the upper value.
+    wide: types.Type = types.Type {}
+    /// `++x` loads its value again after the store, because an accessor can change it.
+    reread: bool = false
+}
+
+@derive(Copy)
+pub enum Place {
+    /// An element of an array, `a[i]`.
+    Element(syntax.IndexPtr)
+    Local(types.VarSymPtr)
+    /// A local that a lambda shares, so it is in an array of one element.
+    SharedLocal(types.VarSymPtr)
+    DelegatedLocal(syntax.VarStmtPtr)
+    /// `field` in an accessor of a top-level property.
+    TopLevelBacking(types.VarSymPtr)
+    /// `field` in an accessor of a property with a static field.
+    StaticBacking(types.VarSymPtr)
+    /// `field` in an accessor.
+    Backing(types.VarSymPtr)
+    /// `field`'s symbol where the accessor's `this` is an outer one, as in a lambda.
+    OuterBacking(types.VarSymPtr)
+    /// A top-level property with a setter in the source.
+    TopLevelAccessors(types.VarSymPtr)
+    /// A top-level property whose field this class can write.
+    TopLevelField(types.VarSymPtr)
+    /// A top-level property of another class: the setter `set` of class `owner`.
+    TopLevelSetter { p: types.VarSymPtr, owner: rt.Str, set: rt.Str }
+    /// A static field: a Java one, or a `@JvmField` of an object of the class path.
+    StaticField(syntax.MemberPtr)
+    /// An extension property, `x.p`. Its accessors take the receiver.
+    Extension(syntax.MemberPtr)
+    /// An extension property that a class declares. Its accessors take the object first.
+    MemberExtension(syntax.MemberPtr)
+    /// An extension property whose accessors have reified type parameters. Their bodies are
+    /// copied, as those of inline functions. If a class declares it, the copies take the
+    /// extension receiver under the object, so `prepareLvalue` keeps both in locals.
+    InlineExtension { x: syntax.MemberPtr, get: syntax.CallPtr, receiver: i64, object: i64 }
+    /// `super.p`: calls the supertype's accessors directly.
+    Super { s: syntax.SuperPtr, get: types.FunSymPtr, set: types.FunSymPtr }
+    /// A static property: a class path object's `@JvmStatic` one.
+    StaticAccessors(syntax.MemberPtr)
+    /// A Java property: `getX()` and `setX(v)`.
+    JavaAccessors(syntax.MemberPtr)
+    /// A property of this object with a static field, which needs no receiver.
+    ObjectField(types.VarSymPtr)
+    /// Any other property, of class `cls`. A load or a store goes to the field if this code
+    /// can use it, or else calls the accessor.
+    Property { receiver: codegen.Receiver, cls: types.ClassSymPtr, p: types.VarSymPtr, load_field: bool, store_field: bool }
+}
+
+/// The object whose property is written.
+@derive(Copy)
+pub enum Receiver {
+    This
+    /// `this` of a value class, for an inherited property.
+    BoxedThis
+    Super(syntax.SuperPtr)
+    /// `x` of `x.p`.
+    Of(syntax.MemberPtr)
+    /// The same, cast to the property's class: another bound of a type parameter than the first.
+    CastOf(syntax.MemberPtr)
+    /// The same in the box of its value class, for an inherited property.
+    BoxedOf(syntax.MemberPtr)
+}
+
+pub fn GenPtr.lvalue(g: codegen.GenPtr, x: rt.Iface) -> codegen.Lvalue needs { rt.Go } {
+    rt.gc_enter()
+    defer { rt.gc_leave() }
+    match syntax.node(x) {
+        .Index(x) => { return codegen.Lvalue { place: .Element(x), t: x.Call().T(), recv: 2 } }
+        .Ident(x) => {
+            if x.Sym().is_nil() && !x.Member().is_nil() {
+                // An implicit receiver's, or a static one.
+                return g.lvalue(x.Member().as_node())
+            }
+            let sym = x.Sym()
+            let t = sym.Type()
+            match sym.Kind() {
+                types.Local | types.Param => {
+                    if syntax.node(sym.Decl()) is .VarStmt(vs) && !sym.Delegate().is_nil() {
+                        return codegen.Lvalue { place: .DelegatedLocal(vs), t: t, reread: true }
+                    }
+                    if sym.Boxed() { return codegen.Lvalue { place: .SharedLocal(sym), t: t, recv: 2 } }
+                    return codegen.Lvalue { place: .Local(sym), t: t }
+                }
+                types.BackingField => {
+                    let p = sym.Prop()
+                    if p.Kind() == types.Global { return codegen.Lvalue { place: .TopLevelBacking(p), t: t } }
+                    if p.StaticField() { return codegen.Lvalue { place: .StaticBacking(p), t: t } }
+                    if !sym.OuterOf().is_nil() { return codegen.Lvalue { place: .OuterBacking(sym), t: t, recv: 1 } }
+                    return codegen.Lvalue { place: .Backing(p), t: t, recv: 1 }
+                }
+                types.Global => { return g.topLevelLvalue(sym) }
+                types.Prop => {
+                    let receiver: codegen.Receiver = if sym.Owner().Value() { .This } else { .BoxedThis }
+                    return g.propLvalue(sym, x.T(), receiver, g.thisClass(), true)
+                }
+                _ => {}
+            }
+        }
+        .Member(x) => { return g.memberLvalue(x) }
+        _ => {}
+    }
+    gen.panic_value(bridge.text(rt.text("bad assignment target")))
+    // Not reached, but Blood wants a value.
+    codegen.Lvalue { place: .Local(types.VarSymPtr {}), t: types.Type {} }
+}
+
+priv fn GenPtr.memberLvalue(g: codegen.GenPtr, x: syntax.MemberPtr) -> codegen.Lvalue needs { rt.Go } {
+    rt.gc_enter()
+    defer { rt.gc_leave() }
+    let field = x.Field()
+    if !field.is_nil() {
+        // A companion block's property, C.x, or a static field.
+        return if field.Kind() == types.Global { g.topLevelLvalue(field) } else { codegen.Lvalue { place: .StaticField(x), t: x.T() } }
+    }
+    let get = x.Getter()
+    let set = x.Setter()
+    let p = x.Prop()
+    if !get.is_nil() && get.Ext() && !set.is_nil() { return codegen.extensionLvalue(x) }
+    if syntax.node(x.X()) is .Super(s) {
+        if !p.is_nil() && p.JvmField() { return g.propLvalue(p, x.T(), .Super(s), s.Cls(), false) }
+        let place: codegen.Place = if get.is_nil() {
+            .Super { s: s, get: g.superGetter(s, p), set: g.superSetter(s, p) }
+        } else {
+            .Super { s: s, get: g.superFun(s, get), set: g.superFun(s, set) }
+        }
+        return codegen.Lvalue { place: place, t: x.T().Flex(), recv: 1 }
+    }
+    if !get.is_nil() {
+        if !set.is_nil() && get.Static() && set.Static() {
+            return codegen.Lvalue { place: .StaticAccessors(x), t: x.T().Flex(), reread: true }
+        }
+        let t = x.T().Flex()
+        // It may be null: p.x = n for an n: Int?, unchecked.
+        if x.T_P() { t = t.Nullable() }
+        let size = if get.Impl() { codegen.size(gen.m_Type(x.X()).NonNull()) } else { 1i64 }
+        return codegen.Lvalue { place: .JavaAccessors(x), t: t, recv: size, reread: true }
+    }
+    if p.Kind() == types.Global { return g.topLevelLvalue(p) }
+    let t = gen.m_Type(x.X())
+    let cls = codegen.recvClass(t)
+    let receiver: codegen.Receiver = .Of(x)
+    if t.NonNull().IsParam() && !p.Owner().is_nil() && !cls.is_nil() && !cls.IsSubclassOf(p.Owner()) {
+        receiver = .CastOf(x)
+        cls = p.Owner()
+    } else if types.Unboxed(t) && !p.Owner().is_nil() && !p.Owner().Value() {
+        receiver = .BoxedOf(x)
+    }
+    return g.propLvalue(p, x.T(), receiver, cls, codegen.isThis(x.X()))
+}
+
+// extensionLvalue accesses extension property x, a var.
+priv fn extensionLvalue(x: syntax.MemberPtr) -> codegen.Lvalue needs { rt.Go } {
+    rt.gc_enter()
+    defer { rt.gc_leave() }
+    let f = x.Getter()
+    let t = x.T()
+    let member = !f.Owner().is_nil()
+    if !syntax.SourceInline(f).is_nil() {
+        let get = syntax.CallPtr.new_(syntax.Call { Fun: x.as_node(), Sym: f, Reified: x.Reified() })
+        get.set_P(x.P())
+        get.set_T(t)
+        let size = if member { 0i64 } else { codegen.size(f.Recv()) }
+        return codegen.Lvalue { place: .InlineExtension { x: x, get: get, receiver: 0, object: 0 }, t: t, recv: size, reread: true }
+    }
+    if !member { return codegen.Lvalue { place: .Extension(x), t: t, recv: codegen.size(f.Recv()), reread: true } }
+    let size = codegen.size(codegen.recvType(f))
+    if !f.Static() { size += 1 }
+    let wide = if size == 3 { f.Recv() } else { types.Type {} }
+    return codegen.Lvalue { place: .MemberExtension(x), t: t, recv: size, wide: wide, reread: true }
+}
+
+// topLevelLvalue accesses top-level property p: its field, or its getter or
+// setter if it has one, as a delegated property.
+priv fn GenPtr.topLevelLvalue(g: codegen.GenPtr, p: types.VarSymPtr) -> codegen.Lvalue needs { rt.Go } {
+    rt.gc_enter()
+    defer { rt.gc_leave() }
+    let t = p.Type()
+    if !p.Setter().is_nil() { return codegen.Lvalue { place: .TopLevelAccessors(p), t: t, reread: true } }
+    if g.globalField(p) { return codegen.Lvalue { place: .TopLevelField(p), t: t, reread: !p.Getter().is_nil() } }
+    let owner = p.Facade()
+    let set = types.SetterJVM(p)
+    if p.Private() || p.SetterPrivate() {
+        // The private accessor is in the class of the field: a multi-file
+        // class's part.
+        let access = g.shared().access()
+        access.set(p, access.get(p) | 2)
+        owner = codegen.accessorClass(p)
+        set = codegen.privateSetter(p)
+    }
+    return codegen.Lvalue { place: .TopLevelSetter { p: p, owner: owner, set: set }, t: t, reread: true }
+}
+
+// propLvalue accesses property p as type t, which differs from p's type
+// when p's type mentions a type parameter of its class: directly in its
+// field where this is the receiver and its accessor allows it, or else
+// through the accessors of a receiver of class cls.
+priv fn GenPtr.propLvalue(g: codegen.GenPtr, p: types.VarSymPtr, t: types.Type, receiver: codegen.Receiver, cls: types.ClassSymPtr, this: bool) -> codegen.Lvalue needs { rt.Go } {
+    rt.gc_enter()
+    defer { rt.gc_leave() }
+    let load_field = this && g.directGet(p)
+    let store_field = this && g.directSet(p)
+    if p.StaticField() && load_field && store_field { return codegen.Lvalue { place: .ObjectField(p), t: t } }
+    let size = if !p.Owner().is_nil() && p.Owner().Value() { codegen.size(p.Owner().Underlying().Type()) } else { 1i64 }
+    let place: codegen.Place = .Property { receiver: receiver, cls: cls, p: p, load_field: load_field, store_field: store_field }
+    return codegen.Lvalue { place: place, t: t, recv: size, reread: !load_field }
+}
+
+/// Pushes the receiver of `lv`, if it has one.
+pub fn GenPtr.prepareLvalue(g: codegen.GenPtr, mut lv: codegen.Lvalue) needs { rt.Go } {
+    rt.gc_enter()
+    defer { rt.gc_leave() }
+    match lv.place {
+        .Element(x) => {
+            g.expr(x.X())
+            g.exprAs(x.Args().at(0), types.IntType.get_())
+        }
+        .SharedLocal(sym) => {
+            g.loadStorage(sym)
+            g.code().Iconst(0)
+        }
+        .Backing(_) => { g.loadThis() }
+        .OuterBacking(sym) => { g.loadStorage(sym.OuterOf()) }
+        .Extension(x) => { g.extensionReceiver(x) }
+        .MemberExtension(x) => {
+            if !x.Getter().Static() { g.dispatch(x, x.Getter().Owner()) }
+            g.extensionReceiver(x)
+        }
+        .InlineExtension { x, get, .. } => {
+            g.extensionReceiver(x)
+            let f = x.Getter()
+            if !f.Owner().is_nil() {
+                let receiver = g.storeTemp(f.Recv())
+                g.dispatch(x, f.Owner())
+                let object = g.storeTemp(codegen.selfType(f.Owner()))
+                lv.place = .InlineExtension { x: x, get: get, receiver: receiver, object: object }
+            }
+        }
+        .Super { s, .. } => { g.superThis(s) }
+        .JavaAccessors(x) => {
+            let t = gen.m_Type(x.X()).NonNull()
+            g.expr(x.X())
+            if !x.Getter().Impl() { g.boxReceiver(t) }
+        }
+        .Property { receiver, p, .. } => { g.propertyReceiver(receiver, p) }
+        .Local(_) | .DelegatedLocal(_) | .TopLevelBacking(_) | .StaticBacking(_) | .TopLevelAccessors(_) | .TopLevelField(_) | .TopLevelSetter { .. } | .StaticField(_) | .StaticAccessors(_) | .ObjectField(_) => {}
+    }
+}
+
+priv fn GenPtr.propertyReceiver(g: codegen.GenPtr, receiver: codegen.Receiver, p: types.VarSymPtr) needs { rt.Go } {
+    match receiver {
+        .This => { g.loadThis() }
+        .BoxedThis => {
+            g.loadThis()
+            g.boxThis()
+        }
+        .Super(s) => { g.superThis(s) }
+        .Of(x) => { g.expr(x.X()) }
+        .CastOf(x) => {
+            g.expr(x.X())
+            g.code().Checkcast(p.Owner().Name())
+        }
+        .BoxedOf(x) => {
+            let t = gen.m_Type(x.X())
+            g.expr(x.X())
+            g.boxValue(t)
+        }
+    }
+}
+
+// extensionReceiver pushes the receiver that the accessors of extension
+// property x take.
+priv fn GenPtr.extensionReceiver(g: codegen.GenPtr, x: syntax.MemberPtr) needs { rt.Go } {
+    let t = gen.m_Type(x.X())
+    g.expr(x.X())
+    g.coerce(t, codegen.recvType(x.Getter()))
+}
+
+// storeTemp moves the value of type t on top of the stack to a new local.
+priv fn GenPtr.storeTemp(g: codegen.GenPtr, t: types.Type) -> i64 needs { rt.Go } {
+    let slot = g.code().AllocLocal(codegen.desc(t))
+    g.code().Local(codegen.storeOp(t), slot)
+    return slot
+}
+
+/// Replaces the receiver on the stack with the value.
+pub fn GenPtr.loadLvalue(g: codegen.GenPtr, lv: codegen.Lvalue) needs { rt.Go } {
+    rt.gc_enter()
+    defer { rt.gc_leave() }
+    let t = lv.t
+    match lv.place {
+        .Element(x) => {
+            let array = gen.m_Type(x.X()).NonNull()
+            g.elemLoad(codegen.desc(array))
+            g.coerce(types.StoredElem(array), t)
+        }
+        .Local(sym) => { g.code().Local(codegen.loadOp(t), g.slot(sym)) }
+        .SharedLocal(_) => { g.arrayLoad(t) }
+        .DelegatedLocal(vs) => {
+            g.expr(vs.Get().as_node())
+            g.checkPlatform(vs.Get().as_node(), t)
+            g.coerce(vs.Get().T(), t)
+        }
+        .TopLevelBacking(p) | .StaticBacking(p) => { g.backingField(p, true) }
+        .Backing(p) => { g.getField(p) }
+        .OuterBacking(sym) => { g.outerField(sym.Prop(), false) }
+        .TopLevelAccessors(p) => { g.global(p) }
+        .TopLevelSetter { p, .. } => { g.global(p) }
+        .TopLevelField(p) => {
+            if !p.Getter().is_nil() {
+                g.global(p)
+                return
+            }
+            let ft = types.FieldType(p)
+            g.code().FieldInsn(178, p.FieldClass(), p.Name(), codegen.desc(ft))
+            g.coerce(ft, p.Type())
+        }
+        .StaticField(x) => {
+            let f = x.Field()
+            g.memberField(178, f.Owner(), x.Static().Name(), f)
+            g.coerce(f.Type(), t)
+        }
+        .Extension(x) => {
+            let f = x.Getter()
+            g.invokeFun(codegen.accessorCall(x, f), f, rt.Slice<u32> {})
+            g.coerce(types.JVMRet(f), t)
+        }
+        .MemberExtension(x) => {
+            let f = x.Getter()
+            let body = codegen.inlineBody(f, rt.Slice<u32> {})
+            if body.is_nil() {
+                g.callMethod(f, f.Owner(), f.JVM(), codegen.funDesc(f))
+            } else {
+                // Inline-only, of the class path.
+                g.inline(body, codegen.accessorCall(x, f))
+            }
+            g.coerce(types.JVMRet(f), t)
+        }
+        .InlineExtension { x, get, receiver, object } => {
+            let f = x.Getter()
+            g.loadReceivers(f, receiver, object)
+            g.inlineBody(get, syntax.SourceInline(f))
+            g.coerce(f.Ret(), t)
+        }
+        .Super { s, get, .. } => {
+            g.invokeSuperBody(s, get)
+            g.coerce(types.JVMRet(get), t)
+        }
+        .StaticAccessors(x) => {
+            let f = x.Getter()
+            g.code().Invoke(184, f.Owner().Name(), f.JVM(), codegen.funDesc(f))
+            g.coerce(types.JVMRet(f), t)
+        }
+        .JavaAccessors(x) => {
+            let f = x.Getter()
+            if f.Static() && !f.Ext() {
+                // An object's property with a @JvmStatic getter only.
+                g.code().Op(87)
+                g.code().Invoke(184, f.Owner().Name(), f.JVM(), codegen.funDesc(f))
+            } else if f.Impl() {
+                // A value class's: a static method that takes the value first.
+                g.code().Invoke(184, f.Facade(), f.JVM(), f.Desc())
+            } else {
+                g.invokeJava(f, gen.m_Type(x.X()).NonNull())
+            }
+            g.coerce(types.JVMRet(f), t)
+        }
+        .ObjectField(p) => {
+            g.staticField(178, p)
+            g.lateinit(p)
+            g.coerce(types.FieldType(p), p.Type())
+            g.coerce(p.Type(), t)
+        }
+        .Property { cls, p, load_field, .. } => {
+            if load_field {
+                g.getField(p)
+                g.lateinit(p)
+            } else if !p.Owner().is_nil() && p.Owner().Value() {
+                g.valueGet(p)
+            } else {
+                g.getProp(cls, p)
+            }
+            g.coerce(p.Type(), t)
+        }
+    }
+}
+
+/// Takes the receiver and a value of type `lv.t` above it from the stack.
+pub fn GenPtr.storeLvalue(g: codegen.GenPtr, lv: codegen.Lvalue) needs { rt.Go } {
+    rt.gc_enter()
+    defer { rt.gc_leave() }
+    let t = lv.t
+    match lv.place {
+        .Element(x) => {
+            let array = gen.m_Type(x.X()).NonNull()
+            g.coerce(t, types.StoredElem(array))
+            g.elemStore(codegen.desc(array))
+        }
+        .Local(sym) => { g.code().Local(codegen.storeOp(t), g.slot(sym)) }
+        .SharedLocal(_) => { g.arrayStore(t) }
+        .DelegatedLocal(vs) => {
+            // The delegate's setValue takes the value from a hidden local.
+            let v = vs.ValueSym()
+            g.setSlot(v, g.storeTemp(t))
+            g.expr(vs.Set().as_node())
+            codegen.GenPtr.pop(g, vs.Set().T())
+            g.code().Retire(g.slot(v))
+        }
+        .TopLevelBacking(p) => { g.backingField(p, false) }
+        .StaticBacking(p) => {
+            g.toField(p, types.FieldType(p))
+            g.staticField(179, p)
+        }
+        .Backing(p) => { g.putField(p) }
+        .OuterBacking(sym) => { g.outerField(sym.Prop(), true) }
+        .TopLevelAccessors(p) => {
+            let ft = types.FieldType(p)
+            g.toField(p, ft)
+            g.callStatic(p.Setter(), p.Facade(), p.Setter().JVM(), codegen.setterDesc(ft))
+        }
+        .TopLevelField(p) => {
+            let ft = types.FieldType(p)
+            g.toField(p, ft)
+            g.code().FieldInsn(179, p.FieldClass(), p.Name(), codegen.desc(ft))
+        }
+        .TopLevelSetter { p, owner, set } => {
+            let ft = types.FieldType(p)
+            g.toField(p, ft)
+            g.invokeHost(owner, set, codegen.setterDesc(ft), p.InterfaceStatic())
+        }
+        .StaticField(x) => {
+            let f = x.Field()
+            g.coerce(t, f.Type())
+            g.memberField(179, f.Owner(), x.Static().Name(), f)
+        }
+        .Extension(x) => {
+            let s = x.Setter()
+            g.coerce(t, s.Params().at(0).Type())
+            g.invokeFun(codegen.accessorCall(x, s), s, rt.Slice<u32> {})
+        }
+        .MemberExtension(x) => { g.storeMemberExtension(x, t) }
+        .InlineExtension { x, receiver, object, .. } => { g.storeInlineExtension(x, receiver, object, t) }
+        .Super { s, set, .. } => {
+            g.coerce(t, codegen.paramType(set, 0))
+            g.invokeSuperBody(s, set)
+            codegen.GenPtr.pop(g, types.JVMRet(set))
+        }
+        .StaticAccessors(x) => {
+            let s = x.Setter()
+            g.coerce(t, s.Params().at(0).Type())
+            g.code().Invoke(184, s.Owner().Name(), s.JVM(), codegen.funDesc(s))
+        }
+        .JavaAccessors(x) => {
+            let s = x.Setter()
+            let param = codegen.paramType(s, 0)
+            g.coerce(t, param)
+            if s.Static() && !s.Ext() {
+                // An object's property with a @JvmStatic setter only.
+                g.dropUnder(param)
+                g.code().Invoke(184, s.Owner().Name(), s.JVM(), codegen.funDesc(s))
+            } else if s.Impl() {
+                g.code().Invoke(184, s.Facade(), s.JVM(), s.Desc())
+            } else {
+                g.invokeJava(s, gen.m_Type(x.X()).NonNull())
+            }
+            // A setter can return a value.
+            codegen.GenPtr.pop(g, types.JVMRet(s))
+        }
+        .ObjectField(p) => {
+            g.coerce(t, p.Type())
+            g.toField(p, types.FieldType(p))
+            g.staticField(179, p)
+        }
+        .Property { cls, p, store_field, .. } => {
+            g.coerce(t, p.Type())
+            if store_field {
+                g.putField(p)
+            } else if !p.Owner().is_nil() && p.Owner().Value() {
+                g.valueSet(p)
+            } else {
+                g.setProp(cls, p)
+            }
+        }
+    }
+}
+
+priv fn GenPtr.storeMemberExtension(g: codegen.GenPtr, x: syntax.MemberPtr, t: types.Type) needs { rt.Go } {
+    let s = x.Setter()
+    let param = codegen.paramType(s, 0)
+    g.coerce(t, param)
+    let held = codegen.recvType(x.Getter())
+    let taken = codegen.recvType(s)
+    if types.Unboxed(held) != types.Unboxed(taken) {
+        // A kotlin.Result, which prepareLvalue left as the getter takes it:
+        // under the value, of one slot or two.
+        let two = codegen.size(param) == 2
+        if two {
+            g.code().Op(93)
+            g.code().Op(88)
+        } else {
+            g.code().Op(95)
+        }
+        g.coerce(held, taken)
+        if two {
+            g.code().Op(91)
+            g.code().Op(87)
+        } else {
+            g.code().Op(95)
+        }
+    }
+    let body = codegen.inlineBody(s, rt.Slice<u32> {})
+    if body.is_nil() {
+        g.callMethod(s, s.Owner(), s.JVM(), codegen.funDesc(s))
+    } else {
+        g.inline(body, codegen.accessorCall(x, s))
+    }
+}
+
+priv fn GenPtr.storeInlineExtension(g: codegen.GenPtr, x: syntax.MemberPtr, receiver: i64, object: i64, t: types.Type) needs { rt.Go } {
+    let s = x.Setter()
+    let param = s.Params().at(0)
+    let pt = param.Type()
+    g.coerce(t, pt)
+    // The value is the setter's argument, from a local.
+    let v = types.VarSymPtr.new_(types.VarSym { Name: param.Name(), Type: pt, Kind: types.Local })
+    g.setSlot(v, g.storeTemp(pt))
+    let arg = syntax.IdentPtr.new_(syntax.Ident { Name: v.Name(), Sym: v })
+    arg.set_P(x.P())
+    arg.set_T(pt)
+    let set = syntax.CallPtr.new_(syntax.Call { Fun: x.as_node(), Sym: s, Args: rt.slice_of<rt.Iface>([arg.as_node()]), Reified: x.Reified() })
+    set.set_P(x.P())
+    set.set_T(types.UnitType.get_())
+    g.loadReceivers(x.Getter(), receiver, object)
+    g.inlineBody(set, syntax.SourceInline(s))
+    codegen.GenPtr.pop(g, s.Ret())
+}
+
+// loadReceivers pushes, if a class declares the extension property of
+// getter f, both receivers from their locals.
+priv fn GenPtr.loadReceivers(g: codegen.GenPtr, f: types.FunSymPtr, receiver: i64, object: i64) needs { rt.Go } {
+    if f.Owner().is_nil() { return }
+    g.code().Local(codegen.loadOp(f.Recv()), receiver)
+    g.code().Local(codegen.loadOp(codegen.selfType(f.Owner())), object)
+}
+
+priv fn setterDesc(t: types.Type) -> rt.Str needs { rt.Go } { rt.text("(").concat(codegen.desc(t)).concat(rt.text(")V")) }

@@ -46,12 +46,41 @@ this order:
      with a function type are done; the compiler doesn't use them yet.
 3. [ ] **Mechanical cleanup.** Remove trace calls, string tables, numbered
    callbacks and generated accessors, one kind per commit. The class files
-   stay the same byte for byte.
+   stay the same byte for byte. [What is left](#mechanical-leftovers) has an
+   order of its own.
 4. [ ] **Package-by-package rewrite**, from the leaves up.
 5. [ ] **The Go-style heap**, last.
 
 Fixes for plugins and apps are paused during the trial. Phase 6 needs a
 go-ahead first.
+
+### Mechanical leftovers
+
+| Where | What is left |
+| --- | --- |
+| `gen/data.blood`, `gen/data2.blood`, `gen/text.blood` | 60,000 lines of startup data and a text of 2 MB. About 440 package variables point into it by a fixed address. Part of it is former test cases. |
+| `gen/call.blood` | 12,000 lines that map numbers to functions: 1,500 callbacks in the compiler and 600 in tests |
+| `gen/method.blood` | 99 interface tables with 633 cases. 31 have one or two cases, and 52 are called from one place. `m_Type` and `m_Pos` have most of the calls. |
+| `anon/types.blood` | 154 structs without a real name, such as `S23` |
+| `typeid/ids.blood` | 313 type numbers, all in use |
+
+1. [ ] Name the `anon` structs after what they hold, by script, once the new
+   parser is in.
+2. [ ] Call the function directly where an interface table has one case or one
+   caller.
+3. [ ] Make the structs that hold callbacks enums, as
+   [Place](../compiler/codegen/lvalue.blood) is.
+   - [x] `Lvalue`
+   - [ ] `Operand`
+4. [ ] Replace `m_Type` and `m_Pos` with a match on the kind of node, after the
+   new parser and inference, because both change the nodes.
+5. [ ] Turn the package variables into Blood constants. That removes the
+   startup data. The heap's layout depends on it.
+6. [ ] Remove the type numbers that then have no use.
+7. [ ] Deferred calls last, if at all. They also run when the runtime recovers
+   from a panic, and a Blood `defer {}` doesn't.
+
+Steps 4 to 7 need a go-ahead first.
 
 **Phase 5 · Kotlin compatibility.** Compare language behavior, diagnostics
 and plugin support directly with JetBrains. Define new acceptance cases

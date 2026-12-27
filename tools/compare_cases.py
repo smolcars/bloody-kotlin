@@ -9,7 +9,7 @@ The program is the `main` in Main.kt. Header lines before any code can say
   // LIBRARY: friend          Main is the library's test module, which sees its internals
   // REJECT: text             both must refuse Main, and our message must contain the text
   // MESSAGES: options        with these options, if any, both must print the same errors and
-                              warnings for Main, which doesn't run
+                              warnings for Main, which doesn't run. $SRC is the sources' directory
   // LIBRARY: metro           it has Metro's declarations, which JetBrains' plugin reads only from
                               its own classes: don't try ours with it
 """
@@ -566,7 +566,7 @@ class CaseRuntime:
             # What it has is in the classpath's part of the key.
             h.update(b"\0friend\0")
         if extra:
-            h.update(b"\0messages\0" + "\0".join(extra).encode("utf-8"))
+            h.update(b"\0messages\0" + "\0".join(extra).replace(str(src_root), "$SRC").encode("utf-8"))
         h.update(b"\0src\0")
         for src in sorted(sources, key=lambda p: p.relative_to(src_root).as_posix()):
             h.update(src.relative_to(src_root).as_posix().encode("utf-8") + b"\0")
@@ -770,7 +770,7 @@ def outcomes(path, binary, ours_only, runtime=None):
             code, text = compile_module(
                 b, binary, plugin, [src_root / n for n in main], classpath, out,
                 runtime=runtime, src_root=src_root, friend=friend,
-                extra=options.get("MESSAGES", "").split(),
+                extra=options.get("MESSAGES", "").replace("$SRC", str(src_root)).split(),
             )
             if code == 0 and not {"REJECT", "MESSAGES"} & options.keys():
                 start = next(out.rglob("MainKt.class")).relative_to(out).with_suffix("")

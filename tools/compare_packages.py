@@ -495,6 +495,13 @@ def main():
         "TestInspection": "pass",
         "TestWalkAndCopy": "pass",
     }
+    expected["internal/check"]["TestLibraryKeepsNoSyntax"] = "pass"
+    for name in ("TestErrorsWithLibrary", "TestErrorsWithoutJDK", "TestProgramsWithoutJDK",
+                 "TestProgramsWithExtraWarnings", "TestRun/stdlibExpectActualKinds/stdlib"):
+        expected["internal/driver"][name] = "pass"
+    expected["internal/driver"]["TestRun/stdlibExpectActualKinds"] = "skip"
+    for name in ("common.kt", "main.kt"):
+        expected["internal/lower"][f"TestDifferential/run/stdlibExpectActualKinds/{name}"] = "pass"
     interop = package_results((BASELINE / "interop.tsv").read_text().splitlines())["interop"]
     selected = args.packages or ["interop", *sorted(expected)]
     for package in selected:

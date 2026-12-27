@@ -62,6 +62,23 @@ class Generated(unittest.TestCase):
         self.assertEqual(judge({"p": ("refused: a", "refused: b")}, {})[1], ["p"])
         self.assertEqual([key for key, outcome in together.items() if outcome == "crashed:\tpanic"], [1])
 
+    def test_outcomes_of_nesting(self):
+        class Fake(Compilers):
+            def __init__(self, code, text):
+                self.code, self.text = code, text
+
+            def compile(self, binary, source, out):
+                return self.code, self.text
+
+            def run(self, out):
+                return self.text
+
+        long = "x" * 400
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, TMPDIR=tmp):
+            for code, text, expected in ((0, f"a  C@1f\n{long}\n\n#end ", f"a  C@\\n{long}\\n"), (None, "", SLOW),
+                                         (1, "no", f"{REFUSED}:\tno"), (-11, "x", "crashed:\tx")):
+                self.assertEqual(Fake(code, text).nested("ours", "overload"), expected)
+
     def test_places(self):
         text, places = program("one\ntwo", {7: "p(1)"})
         self.assertEqual(places, {3: 7})

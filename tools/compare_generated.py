@@ -186,10 +186,10 @@ class Compilers:
                 if code == 0:
                     break
                 errors = {places.get(int(line)): message
-                          for line, message in re.findall(r"Main\.kt:(\d+):\d+: (?!warning)(.*)", output)}
+                          for line, message in re.findall(r"Main\.kt:(\d+):\d+: (?!warning)(.*)", output if code == 1 else "")}
                 if None in errors:
                     raise ValueError(f"{binary or 'JetBrains'} refused the prelude: {errors[None]}")
-                if errors and code == 1:
+                if errors:
                     found.update({key: failure(REFUSED, message) for key, message in errors.items()})
                     left = {key: text for key, text in left.items() if key not in errors}
                     continue

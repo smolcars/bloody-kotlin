@@ -226,8 +226,6 @@ that returns one. None has a fix planned yet.
   `NullPointerException`, where JetBrains' prints `null`. The variable is stored
   as an `int`. The [new inference](INFERENCE.md) keeps the type `Int!`, so this
   should go once calls and variables take their types from it.
-- A `long` constant that a Java source converts to `float` is rounded twice:
-  `static final float F = 1152921573326323713L;` is one step too small.
 
 **Accepted, but refused by JetBrains'**
 

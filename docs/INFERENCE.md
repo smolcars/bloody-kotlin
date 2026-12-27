@@ -44,6 +44,7 @@ Types live in one arena and equal types have equal IDs. Nothing is on the
 | [calls](../compiler/infer/calls.blood) | `FirSyntheticCallGenerator.kt`, `FirCallCompleter.kt`, `FirCallCompletionResultsWriterTransformer.kt` |
 | [functions](../compiler/infer/functions.blood) | `CreateFreshTypeVariableSubstitutorStage.kt`, `CollectTypeVariableUsagesInfo.kt` |
 | [overloads](../compiler/infer/overloads.blood) | `ConeOverloadConflictResolver.kt`, `FlatSignature.kt` |
+| [emptiness](../compiler/infer/emptiness.blood) | `EmptyIntersectionTypeChecker.kt`, `CheckIncompatibleTypeVariableUpperBounds` in `ResolutionStages.kt` |
 
 ## Boundary with the old checker
 

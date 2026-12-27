@@ -18,11 +18,10 @@ pub fn System.widen(mut s: System, ty: TypeId, remove: Remove) -> TypeId needs {
     }
     match s.types.node(ty) {
         .Captured { capture, nullable } => {
-            let bound = if s.types.projection(capture) is .Of { variance: .Out, ty: projected } {
-                s.widen(projected, remove)
-            } else {
-                s.widen_bound(ty, remove)
+            if !s.types.removes(capture, remove) {
+                return ty
             }
+            let bound = s.widen_capture(ty, capture, remove)
             if nullable { s.types.nullable(bound) } else { bound }
         }
         .Literal { .. } => s.types.settle_literal(ty, .None)
@@ -56,37 +55,45 @@ pub fn System.widen(mut s: System, ty: TypeId, remove: Remove) -> TypeId needs {
     }
 }
 
-/// The declared bound of a star or `in` projection. A bound that mentions the
-/// captured type again gets stars, which ends the recursion.
-priv fn System.widen_bound(mut s: System, ty: TypeId, remove: Remove) -> TypeId needs { Classes } {
+/// The bound that a captured type goes back to: what its projection says, or
+/// the declared bounds of a star.
+priv fn System.widen_capture(mut s: System, ty: TypeId, capture: CaptureId, remove: Remove) -> TypeId needs { Classes } {
+    // An argument that leads back here has become a star already.
+    if s.widening.contains(ty) {
+        return s.types.error()
+    }
     let bounds = s.types.supers(ty)
-    if bounds.len() == 0 {
-        return s.types.nullable_any()
+    let bound = if bounds.len() == 0 {
+        s.types.nullable_any()
+    } else if bounds.len() == 1 {
+        s.types.member(bounds, 0)
+    } else if s.types.projection(capture) is .Of { ty: projected, .. } {
+        projected
+    } else {
+        let all = [s.types.member(bounds, i) for i in 0..bounds.len()]
+        s.meet(all)
     }
-    let bound = s.types.member(bounds, 0)
-    if s.types.contains(bound, s.types.head(ty)) { s.types.star_of(bound) } else { s.widen(bound, remove) }
+    s.widening.push(ty)
+    let widened = s.widen(bound, remove)
+    s.widening.truncate(s.widening.len() - 1)
+    widened
 }
 
-/// The class with a star for each argument.
-priv fn Types.star_of(mut t: Types, ty: TypeId) -> TypeId {
-    let .Class { class, args, nullable } = t.node(t.lower(ty)) else {
-        return t.nullable_any()
-    }
-    let stars = Vec.filled<Arg>(args.len(), .Star)
-    let list = t.arg_list(stars)
-    t.intern(.Class { class, args: list, nullable })
-}
-
-/// A captured argument goes back to the projection it stands for.
+/// An argument with the least type above it, or a projection that allows it.
 priv fn System.widen_arg(mut s: System, class: ClassId, i: u64, arg: Arg, remove: Remove) -> Arg needs { Classes } {
     let .Of { variance, ty } = arg else {
         return arg
     }
-    if s.types.node(ty) is .Captured { capture, nullable: false } && s.types.goes(ty, remove) {
-        return s.types.projection(capture)
+    if s.types.is_star_capture(class, i, ty, remove) {
+        return .Star
     }
     match s.types.variance(class, i).within(variance) {
-        .Some(.Out) => .Of { variance, ty: s.widen(ty, remove) }
+        .Some(.Out) => {
+            if s.leads_back(ty, remove) {
+                return .Star
+            }
+            .Of { variance, ty: s.widen(ty, remove) }
+        }
         .Some(.In) => {
             if remove == .Internal && s.types.is_empty_meet(ty) {
                 return .Star
@@ -94,12 +101,66 @@ priv fn System.widen_arg(mut s: System, class: ClassId, i: u64, arg: Arg, remove
             let narrowed = s.narrow(ty, remove)
             .Of { variance, ty: narrowed ?? s.types.nothing() }
         }
-        .Some(.Inv) => {
-            let wider = s.widen(ty, remove)
-            .Of { variance: if s.is_equal(.Strict, ty, wider) { .Inv } else { .Out }, ty: wider }
-        }
+        .Some(.Inv) => s.widen_invariant(ty, remove)
         .None => if s.types.goes(ty, remove) { .Star } else { arg }
     }
+}
+
+/// `Foo<C>` for a `C` captured from `in Int` is a `Foo<in Int>`. Otherwise the
+/// type above says more than the type below.
+priv fn System.widen_invariant(mut s: System, ty: TypeId, remove: Remove) -> Arg needs { Classes } {
+    let below = s.narrow(ty, remove)
+    if s.types.head(ty) is .Captured(_) {
+        let bare = s.types.unmarked(ty)
+        let least = s.narrow(bare, remove) ?? s.types.nothing()
+        let nothing = s.types.lower(least) == s.types.nothing()
+        if below is .Some(narrower) && narrower != ty && !nothing {
+            return .Of { variance: .In, ty: narrower }
+        }
+    }
+    if s.leads_back(ty, remove) {
+        return .Star
+    }
+    let wider = s.widen(ty, remove)
+    if wider == ty {
+        return .Of { variance: .Inv, ty }
+    }
+    if s.types.upper(wider) == s.types.nullable_any() {
+        if below is .Some(narrower) && s.types.lower(narrower) != s.types.nothing() {
+            return .Of { variance: .In, ty: narrower }
+        }
+    }
+    .Of { variance: if s.is_equal(.Strict, ty, wider) { .Inv } else { .Out }, ty: wider }
+}
+
+/// Whether `ty` is a captured star that is clearer as a star again than as its
+/// bound: in the parameter it was captured for, or in a contravariant one.
+priv fn Types.is_star_capture(mut t: Types, class: ClassId, i: u64, ty: TypeId, remove: Remove) -> bool needs { Classes } {
+    let .Captured(capture) = t.head(ty) else {
+        return false
+    }
+    if !(t.projection(capture) is .Star) || !t.removes(capture, remove) {
+        return false
+    }
+    let .Some(declared) = t.class_param(class, i) else {
+        return true
+    }
+    declared.variance == .In || t.captures[capture.raw.to_u64()].param == Option.Some(declared.param)
+}
+
+/// Whether `ty` is a captured type whose own bound is being widened.
+priv fn System.leads_back(s: System, ty: TypeId, remove: Remove) -> bool {
+    let low = s.types.lower(ty)
+    let bare = if s.types.node(low) is .NotNull { of } { of } else { low }
+    if s.types.head(bare) is .Captured(capture) {
+        s.types.removes(capture, remove) && s.widening.contains(bare)
+    } else {
+        false
+    }
+}
+
+priv fn Types.removes(t: Types, capture: CaptureId, remove: Remove) -> bool {
+    remove == .Internal || t.is_temporary(capture)
 }
 
 /// Whether `ty` has a captured type in it that `remove` takes out.
@@ -118,7 +179,11 @@ pub fn System.narrow(mut s: System, ty: TypeId, remove: Remove) -> Option<TypeId
     }
     match s.types.node(ty) {
         .Captured { capture, nullable } => {
-            let bound = s.types.capture_lower(capture) ?? s.types.nothing()
+            if !s.types.removes(capture, remove) {
+                return .Some(ty)
+            }
+            let lower = s.types.capture_lower(capture) ?? s.types.nothing()
+            let bound = s.narrow(lower, remove) ?? s.types.nothing()
             .Some(if nullable { s.types.nullable(bound) } else { bound })
         }
         .Literal { .. } => .Some(s.types.settle_literal(ty, .None))

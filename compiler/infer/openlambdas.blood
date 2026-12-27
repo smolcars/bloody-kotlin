@@ -1,0 +1,348 @@
+namespace infer
+
+// Lambdas that are passed for something other than a function type. For a type variable,
+// as in `id { 1 }`, the function type comes from what else is known of the variable, if
+// anything is. For a class such as `Any` it comes from the lambda alone.
+
+/// A lambda passed for a type variable, until its function type is known.
+struct Open {
+    /// The variable, which can be marked nullable.
+    expected: TypeId
+    /// The parameters that the lambda lists. None without any.
+    listed: Option<Vec<Option<TypeId>>>
+    /// The function type with as many parameters as the lambda lists.
+    class: ClassId
+    /// The function type that was made for it.
+    revised: Option<TypeId> = Option.None
+}
+
+/// A function type that was made for lambdas, which has no receivers.
+struct Revised {
+    /// None if it is the type of one lambda that says it itself.
+    place: Option<Place>
+    ty: TypeId
+    /// Its variables, until the lambda it was made for takes them.
+    vars: Vec<VarId>
+}
+
+/// Where a variable that a lambda is passed for occurs in the types around: in a bound
+/// of `var`, inside the arguments that `path` lists. Lambdas in the same place share
+/// their function type, as in `two(cell { a, b: Int -> 1 }, cell { a: Int, b -> 1 })`.
+struct Place {
+    var: VarId
+    /// None if the variable isn't in another one's bound, but `var` itself.
+    path: Option<Vec<Inside>>
+}
+
+/// The type argument `i` of a class.
+@derive(Copy, Eq)
+priv struct Inside {
+    class: ClassId
+    i: u64
+}
+
+/// A function type that a constraint gives.
+priv struct Given {
+    class: ClassId
+    count: u64
+    is_marked: bool
+    kind: Kind
+    /// The parameters of a type that was made for lambdas, which has no receivers.
+    inputs: Option<Vec<TypeId>>
+}
+
+/// What one lambda says of the parameters. None for one without a type.
+priv struct Hints {
+    class: ClassId
+    params: Vec<Option<TypeId>>
+}
+
+/// Whether a lambda for `expected` waits for more to be known. It doesn't if the
+/// code says that the variable is a class without type arguments, as in `id<Any> { }`.
+fn System.stays_open(mut s: System, expected: TypeId) -> bool {
+    let .Some(var) = s.types.as_var(expected) else {
+        return false
+    }
+    !s.constraints(var).any({ c => c.origin == .TypeArgument && c.kind == .Equal && s.types.args(c.ty).len() == 0 })
+}
+
+/// What `System.revise` found.
+@derive(Copy)
+struct Revision {
+    lambda: u64
+    /// Its index in `System.revised`.
+    made: u64
+}
+
+/// Finds a function type for the first of `lambdas` for which something is known: the
+/// one made for another lambda in the same place, or a new one. `result` is the type of
+/// the call.
+// shortcut: a function type from the code doesn't say how many of its parameters are
+// receivers, so a lambda for one with parameters is refused, when function types carry
+// that themselves.
+fn System.revise(mut s: System, result: TypeId, lambdas: [Waiting]) -> Option<Revision> {
+    for i in 0..lambdas.len() {
+        let .Some(open) = lambdas[i].open else {
+            continue
+        }
+        if open.revised.is_some() {
+            continue
+        }
+        let expected = s.resolve(open.expected)
+        let .Some(var) = s.types.as_var(expected) else {
+            continue
+        }
+        let near = s.next_to(var)
+        let given = s.function_types_of(near)
+        if given.any({ one => one.class != given[0].class }) {
+            continue
+        }
+        let hints: Vec<Hints> = []
+        for j in 0..lambdas.len() {
+            if j == i {
+                continue
+            }
+            let .Some(other) = lambdas[j].open else {
+                continue
+            }
+            let seen = s.resolve(other.expected)
+            if other.listed is .Some(params) && s.types.as_var(seen) is .Some(there) && s.are_related(var, there) {
+                hints.push(Hints { class: other.class, params: [param for param in params] })
+            }
+        }
+        let place = s.place_of(var, result)
+        if s.revised_at(place) is .Some(made) {
+            return .Some(Revision { lambda: i, made })
+        }
+        if open.listed is .Some(params) {
+            // It says its type itself, but not whether a parameter is a receiver.
+            if !params.any({ param => param.is_none() }) && !given.any({ one => one.inputs.is_none() && one.count > 0 }) {
+                continue
+            }
+            hints.push(Hints { class: open.class, params: [param for param in params] })
+        }
+        if given.is_empty() && hints.is_empty() {
+            continue
+        }
+        s.make_function_type(place, expected, given, hints)
+        return .Some(Revision { lambda: i, made: s.revised.len() - 1 })
+    }
+    .None
+}
+
+/// Whether a constraint makes the two variables depend on each other directly, or
+/// both on a third one.
+priv fn System.are_related(mut s: System, a: VarId, b: VarId) -> bool {
+    if a == b {
+        return true
+    }
+    let left = s.next_to(a)
+    let right = s.next_to(b)
+    left.any({ var => var != a && (var == b || right.contains(var)) })
+}
+
+/// The variables that a constraint compares with `var`, and `var` last.
+priv fn System.next_to(mut s: System, var: VarId) -> Vec<VarId> {
+    let found: Vec<VarId> = []
+    for c in s.constraints(var) {
+        if s.types.as_var(c.ty) is .Some(other) && other != var && !found.contains(other) {
+            found.push(other)
+        }
+    }
+    for i in 0..s.vars.len() {
+        let owner = VarId { raw: i.to_u32() }
+        if s.vars[i].fixed.is_some() || owner == var || found.contains(owner) {
+            continue
+        }
+        if s.constraints(owner).any({ c => s.types.as_var(c.ty) == .Some(var) }) {
+            found.push(owner)
+        }
+    }
+    found.push(var)
+    found
+}
+
+/// The function types that the types compared with `vars` are or inherit.
+priv fn System.function_types_of(mut s: System, vars: Vec<VarId>) -> Vec<Given> {
+    let found: Vec<Given> = []
+    for var in vars {
+        for c in s.constraints(var) {
+            if s.types.as_var(c.ty).is_none() && s.types.inherited_function(c.ty) is .Some(class) {
+                let count = s.types.class_params(class).len() - 1
+                let own = s.types.signature(c.ty)
+                let inputs = if c.made && own is .Some(made) { Option.Some(made.inputs) } else { Option<Vec<TypeId>>.None }
+                // A `Binary?` is an `(Int, Int) -> Int` that isn't null itself.
+                found.push(Given { class, count, is_marked: own.is_some() && s.types.is_marked(c.ty), kind: c.kind, inputs })
+            }
+        }
+    }
+    found
+}
+
+/// Whether `ty` is a function type that was made for lambdas.
+fn System.is_made(mut s: System, ty: TypeId) -> bool {
+    if s.revised.is_empty() {
+        return false
+    }
+    let bare = s.types.unmarked(ty)
+    s.made.any({ one => s.types.unmarked(one) == bare }) || s.revised.any({ one => s.types.unmarked(one.ty) == bare })
+}
+
+/// Whether every function type that `var` was compared with was made for lambdas.
+fn System.has_made_type(mut s: System, var: VarId) -> bool {
+    let found = false
+    for c in s.vars[var.index()].constraints {
+        if c.origin == .Fixed(var) || s.types.inherited_function(c.ty).is_none() {
+            continue
+        }
+        if !c.made {
+            return false
+        }
+        found = true
+    }
+    found
+}
+
+/// The function type that `ty` is or inherits.
+priv fn Types.inherited_function(mut t: Types, ty: TypeId) -> Option<ClassId> {
+    let low = t.lower(ty)
+    for head in t.all_heads(low) {
+        if head is .Class { class } && t.is_function(class) {
+            return .Some(class)
+        }
+    }
+    .None
+}
+
+/// Makes the function type `(P1, P2) -> R` with new variables and requires that it fits
+/// `expected`, a variable in that place.
+priv fn System.make_function_type(mut s: System, move place: Place, expected: TypeId, given: Vec<Given>, hints: Vec<Hints>) {
+    let first = if given.is_empty() { hints[0].class } else { given[0].class }
+    let count = if given.is_empty() { hints[0].params.len() } else { given[0].count }
+    if count > 0 && given.any({ one => one.inputs.is_none() }) {
+        s.fail_shape(expected)
+    }
+    let vars: Vec<VarId> = []
+    let args: Vec<Arg> = []
+    for i in 0..count {
+        let own = s.add_var(VarOptions {})
+        vars.push(own)
+        let bare = s.types.var(own)
+        args.push(.Of { variance: .Inv, ty: bare })
+        for one in given {
+            if one.inputs is .Some(inputs) {
+                if one.kind != .Upper {
+                    s.require(bare, inputs[i], .Argument)
+                }
+                if one.kind != .Lower {
+                    s.require(inputs[i], bare, .Argument)
+                }
+            }
+        }
+        for hint in hints {
+            if i < hint.params.len() && hint.params[i] is .Some(ty) {
+                s.require(bare, ty, .Argument)
+            }
+        }
+    }
+    let result = s.add_var(VarOptions {})
+    vars.push(result)
+    args.push(.Of { variance: .Inv, ty: s.types.var(result) })
+    let bare = s.types.class(first, args)
+    let marked = !given.is_empty() && !given.any({ one => !one.is_marked })
+    let ty = if marked { s.types.nullable(bare) } else { bare }
+    s.revised.push(Revised { place: .Some(move place), ty, vars })
+    s.require(ty, expected, .Argument)
+}
+
+/// Whether a lambda for `ty` gets its function type from itself.
+fn Types.takes_plain_lambda(t: Types, ty: TypeId) -> bool {
+    match t.head(ty) {
+        .Class { class } => !t.is_function(class) && !t.declared(class).takes_lambda
+        .Error => false
+        _ => true
+    }
+}
+
+/// The place of `var` below the first variable in `result` that a bound relates to it.
+/// As in K2, a `result` that is itself a variable doesn't count.
+priv fn System.place_of(mut s: System, var: VarId, result: TypeId) -> Place {
+    let tops: Vec<VarId> = []
+    if s.types.as_var(result).is_none() {
+        s.types.vars_in(result, mut tops)
+    }
+    for top in tops {
+        if s.solution(top).is_some() {
+            continue
+        }
+        let inside = [c.ty for c in s.constraints(top) if s.types.contains(c.ty, .Var(var))]
+        if inside.is_empty() && !s.constraints(var).any({ c => s.types.contains(c.ty, .Var(top)) }) {
+            continue
+        }
+        let path: Vec<Inside> = []
+        if !inside.is_empty() && s.types.find_path(inside[0], var, mut path) {
+            return Place { var: top, path: .Some(path) }
+        }
+        break
+    }
+    Place { var, path: .None }
+}
+
+/// Extends `path` to where `var` occurs in `ty`, if it does.
+priv fn Types.find_path(t: Types, ty: TypeId, var: VarId, mut path: Vec<Inside>) -> bool {
+    if t.as_var(ty) == .Some(var) {
+        return true
+    }
+    let .Class { class, args, .. } = t.node(t.lower(ty)) else {
+        return false
+    }
+    for i in 0..args.len() {
+        if t.arg(args, i) is .Of { ty: arg, .. } {
+            path.push(Inside { class, i })
+            if t.find_path(arg, var, mut path) {
+                return true
+            }
+            path.truncate(path.len() - 1)
+        }
+    }
+    false
+}
+
+priv fn System.revised_at(s: System, place: Place) -> Option<u64> {
+    for i in 0..s.revised.len() {
+        if s.revised[i].place is .Some(known) && known.var == place.var && known.path == place.path {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// The parts of a lambda whose function type comes from itself, with new variables for
+/// the types that it doesn't write.
+struct Plain {
+    signature: Signature
+    ty: TypeId
+    vars: Vec<VarId>
+}
+
+fn System.plain_function(mut s: System, shape: LambdaShape) -> Plain {
+    let vars: Vec<VarId> = []
+    let inputs: Vec<TypeId> = []
+    if shape.params is .Some(params) {
+        for param in params {
+            if param is .Some(written) {
+                inputs.push(written)
+            } else {
+                let own = s.add_var(VarOptions {})
+                vars.push(own)
+                inputs.push(s.types.var(own))
+            }
+        }
+    }
+    let result = s.add_var(VarOptions {})
+    vars.push(result)
+    let output = s.types.var(result)
+    let args = [Arg.Of { variance: .Inv, ty: input } for input in inputs]
+    args.push(.Of { variance: .Inv, ty: output })
+    Plain { signature: Signature { inputs, output }, ty: s.types.class(shape.class, args), vars }
+}

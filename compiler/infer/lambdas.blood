@@ -7,13 +7,14 @@ pub struct LambdaId {
 }
 
 /// What the code says of a lambda outside its body.
-// shortcut: it can only be passed for a function type, when a lambda moves to this
-// package whose expected type is a type variable, as in `id { 1 }`, or that ends
-// a lambda which gives Unit.
+// shortcut: it can't be passed for a functional interface, when calls move to this
+// package.
 pub struct LambdaShape {
     /// The parameters with their types, if written. None for a lambda without a
     /// list, which can use `it`.
     pub params: Option<Vec<Option<TypeId>>> = Option.None
+    /// The function type with as many parameters as are listed.
+    pub class: ClassId
 }
 
 struct Lambda {
@@ -29,6 +30,10 @@ struct Lambda {
     output: TypeId
     /// The values the body can give. None until it is checked.
     results: Option<Vec<Operand>>
+    /// Set while it is passed for a type variable and its function type isn't known.
+    open: Option<Open> = Option.None
+    /// The variables that were made for its parameters and its result.
+    vars: Vec<VarId> = []
     /// How many of the first `results` come from a `return@call x`.
     returned: u64 = 0
     /// A `return@call` without a value makes it a function that returns Unit.
@@ -41,6 +46,9 @@ pub enum Receivers {
     /// The type came from a type variable. A lambda that has any parameters is refused.
     // shortcut: when function types say themselves whether they have receivers.
     Unknown
+    /// The function type has none: it was made for lambdas. What one that it returns has
+    /// isn't known.
+    MadeHere
     /// The number for the function type, then for the one that it returns, and so on.
     /// Those not listed have none.
     // shortcut: a lambda that a body gives can't list the receiver as its first
@@ -68,6 +76,7 @@ struct Pause {
 
 /// A lambda to be passed to a function as an operand.
 pub fn Solver.lambda(mut v: Solver, move shape: LambdaShape) -> LambdaId {
+    v.system.types.need(.Class(shape.class))
     let error = v.system.types.error()
     let lambda = LambdaId { raw: v.lambdas.len().to_u32() }
     v.lambdas.push(Lambda { shape: move shape, ty: error, declared_output: error, inputs: [], output: error, results: .None })
@@ -179,14 +188,15 @@ priv fn Solver.drop_result(mut v: Solver, from: LambdaId, operand: Operand, outp
             let ty = v.type_of(operand)
             let _ = v.system.allow(ty, output, .Argument)
         }
-        .Lambda { lambda } => v.open_result(from, lambda)
+        // Nothing is expected of it.
+        .Lambda { lambda } => v.shape_plain(lambda, .None)
     }
 }
 
 /// Passes a lambda that the body of `from` gives.
 priv fn Solver.open_result(mut v: Solver, from: LambdaId, lambda: LambdaId) {
     let receivers = match v.lambdas[from.index()].receivers {
-        .Unknown => Receivers.Unknown
+        .Unknown | .MadeHere => Receivers.Unknown
         .Known { counts } => Receivers.Known(if counts.is_empty() { [] } else { counts[1..counts.len()].to_vec() })
     }
     v.open_lambda(lambda, v.lambdas[from.index()].declared_output, receivers)
@@ -195,14 +205,91 @@ priv fn Solver.open_result(mut v: Solver, from: LambdaId, lambda: LambdaId) {
 /// Passes `lambda` to a parameter that is declared with the type `expected`.
 fn Solver.open_lambda(mut v: Solver, lambda: LambdaId, expected: TypeId, move receivers: Receivers) {
     let l = lambda.index()
-    let known: Receivers = if v.system.types.as_var(expected).is_some() { .Unknown } else { move receivers }
+    let known: Receivers = if v.system.types.as_var(expected) is .Some(var) {
+        v.system.receivers_of(var)
+    } else {
+        move receivers
+    }
     let ty = v.system.resolve(expected)
-    let Signature { inputs, output } = v.system.match_shape(v.lambdas[l].shape, known, ty)
-    v.lambdas[l].receivers = move known
-    v.lambdas[l].declared_output = if v.system.types.signature(expected) is .Some(declared) { declared.output } else { output }
+    if v.system.stays_open(ty) {
+        let listed = if v.lambdas[l].shape.params is .Some(params) && !params.is_empty() { Option.Some([param for param in params]) } else { Option<Vec<Option<TypeId>>>.None }
+        v.lambdas[l].open = .Some(Open { expected: ty, listed, class: v.lambdas[l].shape.class })
+        v.lambdas[l].ty = ty
+        v.lambdas[l].inputs = [ty]
+        v.lambdas[l].output = v.system.types.nothing()
+        return
+    }
+    v.lambdas[l].declared_output = if v.system.types.signature(expected) is .Some(declared) { declared.output } else { v.system.types.error() }
+    v.open_known(lambda, ty, known)
+}
+
+/// Passes `lambda` for `ty`, about which nothing more will be known.
+priv fn Solver.open_known(mut v: Solver, lambda: LambdaId, ty: TypeId, move receivers: Receivers) {
+    let l = lambda.index()
+    if v.system.types.takes_plain_lambda(ty) {
+        v.shape_plain(lambda, .Some(ty))
+        return
+    }
+    let Signature { inputs, output } = v.system.match_shape(v.lambdas[l].shape, receivers, ty)
+    v.lambdas[l].receivers = move receivers
+    if v.lambdas[l].declared_output == v.system.types.error() {
+        v.lambdas[l].declared_output = output
+    }
     v.lambdas[l].ty = ty
     v.lambdas[l].inputs = inputs
     v.lambdas[l].output = output
+}
+
+/// Gives `lambda` a function type that was made for it or for another one, and its
+/// variables if no lambda has them yet.
+fn Solver.take_revised(mut v: Solver, lambda: LambdaId, made: u64) {
+    let l = lambda.index()
+    let .Some(open) = v.lambdas[l].open.clone() else {
+        return
+    }
+    v.lambdas[l].open = .Some(Open { revised: .Some(v.system.revised[made].ty), ..open })
+    v.lambdas[l].vars.append_copy(v.system.revised[made].vars)
+    v.system.revised[made].vars = []
+}
+
+/// What is known of the receivers of the function type that `var` stands for.
+priv fn System.receivers_of(mut s: System, var: VarId) -> Receivers {
+    if s.has_made_type(var) { .MadeHere } else { .Unknown }
+}
+
+/// Gives a lambda that is passed for a type variable its function type.
+fn Solver.shape_open(mut v: Solver, lambda: LambdaId) {
+    let l = lambda.index()
+    let .Some(open) = v.lambdas[l].open.clone() else {
+        return
+    }
+    v.lambdas[l].open = .None
+    let known: Receivers = if open.revised.is_some() {
+        .MadeHere
+    } else if v.system.types.as_var(open.expected) is .Some(var) {
+        v.system.receivers_of(var)
+    } else {
+        .Unknown
+    }
+    // The lambdas before it can have solved the variable or the parameters.
+    v.open_known(lambda, v.system.resolve(open.revised ?? open.expected), known)
+}
+
+/// Passes `lambda` for `expected`, which isn't a function type, or for nothing.
+priv fn Solver.shape_plain(mut v: Solver, lambda: LambdaId, expected: Option<TypeId>) {
+    let l = lambda.index()
+    let Plain { signature, ty, vars } = v.system.plain_function(v.lambdas[l].shape)
+    let Signature { inputs, output } = move signature
+    v.lambdas[l].receivers = .MadeHere
+    v.lambdas[l].declared_output = output
+    v.lambdas[l].ty = ty
+    v.lambdas[l].inputs = inputs
+    v.lambdas[l].output = output
+    v.lambdas[l].vars.append_copy(vars)
+    if expected is .Some(wanted) {
+        v.system.revised.push(Revised { place: .None, ty, vars: [] })
+        v.system.require(ty, wanted, .Argument)
+    }
 }
 
 /// How many of the parameters of a lambda, once it is passed, are receivers.
@@ -213,6 +300,7 @@ pub fn Solver.receiver_count(v: Solver, lambda: LambdaId) -> u64 {
 priv fn Receivers.first(receivers: Receivers) -> Option<u64> {
     match receivers {
         .Unknown => .None
+        .MadeHere => .Some(0)
         .Known { counts } => .Some(if counts.is_empty() { 0 } else { counts[0] })
     }
 }
@@ -258,7 +346,7 @@ fn System.match_shape(mut s: System, shape: LambdaShape, kind: Receivers, expect
 }
 
 /// The parts of a function type.
-priv fn Types.signature(mut t: Types, ty: TypeId) -> Option<Signature> {
+fn Types.signature(mut t: Types, ty: TypeId) -> Option<Signature> {
     let .Class { class, args, .. } = t.node(t.lower(ty)) else {
         return .None
     }

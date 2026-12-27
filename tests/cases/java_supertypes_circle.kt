@@ -2,6 +2,8 @@
 // for one asks for the supertypes of the other.
 // MESSAGES:
 // FILE: Main.kt
+import p.Left
+import p.Right
 import p.Star
 
 fun main() {
@@ -45,9 +47,16 @@ public interface Every extends Any1.N, Any1.O, Any2.N {}
 public interface Any1 extends Every.N, Any2.O, Every.O {}
 // FILE: Any2.java
 public interface Any2 extends Every.N, Any1.P, Any2.Q {}
-// FILE: Base.java
+// FILE: p/Base.java
+package p;
 public class Base<T> { public class Inner {} }
-// FILE: Left.java
-public class Left extends Right.Part { public class Part extends Base<Base.Inner> {} }
-// FILE: Right.java
-public class Right extends Left.Part { public class Part extends Base<Base.Inner> {} }
+// FILE: p/Left.java
+package p;
+import p.Base.Inner;
+import p.Right.RightPart;
+public class Left extends RightPart { public class LeftPart extends Base<Inner> {} }
+// FILE: p/Right.java
+package p;
+import p.Base.Inner;
+import p.Left.LeftPart;
+public class Right extends LeftPart { public class RightPart extends Base<Inner> {} }

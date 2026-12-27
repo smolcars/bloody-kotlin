@@ -24,6 +24,15 @@ fun main() {
     println(Bounded<Outer<String>.Inner>().item?.value() == null)
     println(FromKotlin().item?.value?.length)
     println(FromKotlin.Nested().item?.value?.length)
+    println(GenericFromKotlin.Nested<Int>().item?.value == null)
+    val erased = Erased<Names.Member>()
+    erased.put(Names.Member())
+    println(erased.read().first + erased.Within().read().first)
+    println(OwnString().item?.length)
+    println(Fixed.Nested().item?.value()?.length)
+    println(Open<Int>().Middle().read<String>(Open.Middle.Nested())?.length)
+    println(Named.Same<String>().item?.own()?.length)
+    println(Wild().own().value()?.values?.first()?.length)
 }
 // FILE: Base.java
 package p;
@@ -91,3 +100,42 @@ public class FromKotlin extends KotlinMiddle {
     public KotlinInner item;
     public static class Nested extends Base<KotlinInner> {}
 }
+// FILE: GenericFromKotlin.java
+package p;
+public class GenericFromKotlin<T> extends KotlinOuter<T> {
+    public static class Nested<N> extends Base<KotlinInner> {}
+}
+// FILE: Erased.java
+package p;
+import p.Names.Member;
+public class Erased<T extends Member> extends Others {
+    private T last;
+    public void put(T value) { last = value; }
+    public T read() { return last; }
+    public class Within { public T read() { return last; } }
+}
+// FILE: OwnString.java
+package p;
+public class OwnString extends Base<String> { public static class String {} }
+// FILE: Fixed.java
+package p;
+public class Fixed<T> extends Outer<String> { public static class Nested extends Base<Inner> {} }
+// FILE: Open.java
+package p;
+public class Open<T> {
+    public class Middle extends Outer<T> {
+        public static class Nested<N> extends Base<Inner> { public N own() { return null; } }
+        public <N> N read(Nested<N> from) { return from.own(); }
+    }
+}
+// FILE: Named.java
+package p;
+public class Named<Same> { public static class Same<N> extends Base<Same<N>> { public N own() { return null; } } }
+// FILE: Wild.java
+package p;
+public class Wild extends WildBase<String> {
+    public Inner own() { return new Inner(); }
+}
+// FILE: WildBase.java
+package p;
+public class WildBase<X> extends Outer<java.util.Map<?, X>> {}

@@ -138,7 +138,8 @@ exponential time. Both compilers must accept the same statements and the
 programs must print the same. The [known differences](../tests/generated/known.tsv)
 are bugs to fix. When a change fixes some, run it with `--update-known` and
 check that no new ones came in. Before a change to the checker is merged,
-search further than CI does, against a build from before the change:
+search further than CI does, against a build from before the change. This
+takes about seven minutes:
 
 ```sh
 python3 tools/compare_generated.py --seed 2 --count 20000 --base OLD_COMPILER

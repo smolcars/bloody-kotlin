@@ -8,6 +8,7 @@ fun show(x: Any?): String = when (x) {
     else -> "${x.javaClass.simpleName} $x"
 }
 fun p(x: Any?) = print(show(x) + ";")
+fun say(x: String) = print("$x;")
 
 fun <T> id(x: T): T = x
 fun <T> idn(x: T): T? = x
@@ -25,22 +26,22 @@ infix fun <T> T?.or(other: T): T = this ?: other
 class Box<T>(var value: T) { fun put(x: T): Box<T> { value = x; return this } }
 fun <T> box(x: T): Box<T> = Box(x)
 
-fun a(x: Long) = p("Long $x"); fun a(x: Any) = p("Any ${show(x)}")
-fun b(x: Long?) = p("Long? $x"); fun b(x: Any?) = p("Any? ${show(x)}")
-fun c(x: Int) = p("Int $x"); fun c(x: Long) = p("Long $x"); fun c(x: Any) = p("Any ${show(x)}")
-fun d(x: Long) = p("Long $x"); fun d(x: String) = p("String $x")
-fun e(x: Int, y: Int) = p("Int $x $y"); fun e(x: Long, y: Int) = p("Long $x $y"); fun e(x: Any, y: Any) = p("Any ${show(x)} ${show(y)}")
-fun f(x: Double) = p("Double $x"); fun f(x: Long) = p("Long $x"); fun f(x: Number) = p("Number ${show(x)}")
-fun g(x: UInt) = p("UInt $x"); fun g(x: ULong) = p("ULong $x"); fun g(x: Any) = p("Any ${show(x)}")
-fun h(x: () -> Int) = p("() -> Int ${x()}"); fun h(x: Any) = p("Any ${show(x)}")
-fun k(x: () -> Long) = p("() -> Long ${x()}")
-@JvmName("kString") fun k(x: () -> String) = p("() -> String ${x()}")
-fun l(x: List<Long>) = p("List<Long> ${show(x)}"); fun l(x: Any) = p("Any ${show(x)}")
-fun m(x: Long, f: () -> Any?) = p("Long $x ${show(f())}"); fun m(x: Any, f: () -> Any?) = p("Any ${show(x)} ${show(f())}")
-fun n(x: Long, vararg y: Any) = p("Long $x ${y.size}"); fun n(x: Any, vararg y: Any) = p("Any ${show(x)} ${y.size}")
-fun byte(x: Byte?) = p("Byte $x")
-fun ulong(x: ULong) = p("ULong $x")
-fun String.ext(x: Long) = p("ext Long $x"); fun String.ext(x: Any) = p("ext Any ${show(x)}")
+fun a(x: Long) = say("Long $x"); fun a(x: Any) = say("Any ${show(x)}")
+fun b(x: Long?) = say("Long? $x"); fun b(x: Any?) = say("Any? ${show(x)}")
+fun c(x: Int) = say("Int $x"); fun c(x: Long) = say("Long $x"); fun c(x: Any) = say("Any ${show(x)}")
+fun d(x: Long) = say("Long $x"); fun d(x: String) = say("String $x")
+fun e(x: Int, y: Int) = say("Int $x $y"); fun e(x: Long, y: Int) = say("Long $x $y"); fun e(x: Any, y: Any) = say("Any ${show(x)} ${show(y)}")
+fun f(x: Double) = say("Double $x"); fun f(x: Long) = say("Long $x"); fun f(x: Number) = say("Number ${show(x)}")
+fun g(x: UInt) = say("UInt $x"); fun g(x: ULong) = say("ULong $x"); fun g(x: Any) = say("Any ${show(x)}")
+fun h(x: () -> Int) = say("() -> Int ${x()}"); fun h(x: Any) = say("Any ${show(x)}")
+fun k(x: () -> Long) = say("() -> Long ${x()}")
+@JvmName("kString") fun k(x: () -> String) = say("() -> String ${x()}")
+fun l(x: List<Long>) = say("List<Long> ${show(x)}"); fun l(x: Any) = say("Any ${show(x)}")
+fun m(x: Long, f: () -> Any?) = say("Long $x ${show(f())}"); fun m(x: Any, f: () -> Any?) = say("Any ${show(x)} ${show(f())}")
+fun n(x: Long, vararg y: Any) = say("Long $x ${y.size}"); fun n(x: Any, vararg y: Any) = say("Any ${show(x)} ${y.size}")
+fun byte(x: Byte?) = say("Byte $x")
+fun ulong(x: ULong) = say("ULong $x")
+fun String.ext(x: Long) = say("ext Long $x"); fun String.ext(x: Any) = say("ext Any ${show(x)}")
 class Index { operator fun get(x: Long) = "Long $x"; operator fun get(x: Any) = "Any ${show(x)}"; operator fun plus(x: Long) = "Long $x"; operator fun plus(x: Any) = "Any ${show(x)}" }
 
 // Always true, though neither compiler knows it.

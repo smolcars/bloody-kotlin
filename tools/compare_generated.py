@@ -29,7 +29,7 @@ HEADER = "program\tjetbrains\tours"
 BATCH = 50
 REFUSED, SLOW = "refused", "slow"
 LEVELS, LIMIT = 22, 10  # A call checked twice at each level takes minutes.
-COUNT = 1500
+COUNT = 3000
 
 VALUES = ("val int = 3; val intN: Int? = if (yes) 3 else null; val long = 7L; val longN: Long? = if (yes) 7L else null; "
           "val text = \"s\"; val textN: String? = if (yes) \"s\" else null; val short: Short = 9; val double = 2.5; "

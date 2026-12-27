@@ -1,0 +1,160 @@
+/// The package's boundary: handles of open archives and their entries in the
+/// shared heap.
+/// shortcut: handles, rt.Str and rt.Iface errors, until classpath is native.
+/// Then callers own an archive with its Directory and catch an Error.
+namespace archive
+
+// The collector reads the padding too, so it has to be zero.
+@repr(C)
+@derive(Copy)
+priv struct KeptArchive { file: hostio.File, pad: u32 = 0, size: i64, entries: rt.Slice<EntryPtr> }
+
+@repr(C)
+@derive(Copy)
+priv struct KeptEntry { name: rt.Str, archive: ArchivePtr, pad: u32 = 0, header: Header }
+
+/// An open ZIP file.
+@repr(transparent)
+@derive(Copy, Eq)
+pub struct ArchivePtr { h: u32 = 0 }
+
+/// An entry of an open ZIP file.
+@repr(transparent)
+@derive(Copy, Eq)
+pub struct EntryPtr { h: u32 = 0 }
+
+/// Opens a ZIP file and reads its directory. An entry's name can be anything:
+/// check it before using it as a path.
+pub fn open(path: rt.Str) -> (ArchivePtr, rt.Iface) needs { rt.Go } {
+    rt.gc_enter()
+    defer { rt.gc_leave() }
+    let (file, unopened) = hostio.Open(path)
+    if !unopened.is_nil() { return (ArchivePtr {}, unopened) }
+    let (info, unknown) = file.Stat()
+    if !unknown.is_nil() {
+        let _ = file.Close()
+        return (ArchivePtr {}, unknown)
+    }
+    let size = gen.m_Size(info)
+    provide { Source.File(file, size) } {
+        let directory = try { read_directory(size)? } catch { e => {
+            let _ = file.Close()
+            return (ArchivePtr {}, message_of(e))
+        } }
+        return (keep(file, size, directory), rt.Iface {})
+    }
+}
+
+priv fn keep(file: hostio.File, size: i64, directory: Directory) -> ArchivePtr needs { rt.Go } {
+    let archive = ArchivePtr { h: rt.typed(std.mem.size_of<KeptArchive>(), "1010") }
+    let entries: Vec<EntryPtr> = Vec.with_capacity(directory.entries.len())
+    for header in directory.entries {
+        let entry = EntryPtr { h: rt.typed(std.mem.size_of<KeptEntry>(), "11000000") }
+        let name = rt.Str.copy_bytes(directory.names[header.name_start..header.name_end])
+        (rt.Ptr<KeptEntry> { h: entry.h }).set(KeptEntry { name: name, archive: archive, header: header })
+        entries.push(entry)
+    }
+    archive.set(KeptArchive { file: file, size: size, entries: rt.slice_of<EntryPtr>(entries) })
+    archive
+}
+
+priv fn ArchivePtr.get(a: ArchivePtr) -> KeptArchive needs { rt.Go } { (rt.Ptr<KeptArchive> { h: a.h }).get() }
+
+priv fn ArchivePtr.set(a: ArchivePtr, kept: KeptArchive) needs { rt.Go } { (rt.Ptr<KeptArchive> { h: a.h }).set(kept) }
+
+/// The entries in the directory's order.
+pub fn ArchivePtr.entries(a: ArchivePtr) -> rt.Slice<EntryPtr> needs { rt.Go } { a.get().entries }
+
+/// The data of the first entry of exactly this name.
+pub fn ArchivePtr.read(a: ArchivePtr, name: rt.Str) -> (rt.Slice<u8>, rt.Iface) needs { rt.Go } {
+    let entries = a.entries()
+    for i in 0i64..entries.len() {
+        if entries.at(i).name().eq(name) { return entries.at(i).read() }
+    }
+    (rt.Slice<u8> {}, filetree.path_error(rt.text("open"), name, filetree.ErrNotExist.get()))
+}
+
+/// Closes the file. Entries can't be read afterwards.
+pub fn ArchivePtr.close(a: ArchivePtr) -> rt.Iface needs { rt.Go } { a.get().file.Close() }
+
+priv fn EntryPtr.get(e: EntryPtr) -> KeptEntry needs { rt.Go } { (rt.Ptr<KeptEntry> { h: e.h }).get() }
+
+pub fn EntryPtr.name(e: EntryPtr) -> rt.Str needs { rt.Go } { e.get().name }
+
+/// The entry's data, whose checksum is right, or no data and an error.
+pub fn EntryPtr.read(e: EntryPtr) -> (rt.Slice<u8>, rt.Iface) needs { rt.Go } {
+    rt.gc_enter()
+    defer { rt.gc_leave() }
+    let entry = e.get()
+    let archive = entry.archive.get()
+    provide { Source.File(archive.file, archive.size) } {
+        let data = try { read_entry(entry.header, entry.name.raw().ends_with("/"))? } catch { problem => return (rt.Slice<u8> {}, message_of(problem)) }
+        return (heap_bytes(data), rt.Iface {})
+    }
+}
+
+/// The rest of a zlib stream after its header, for `inflate_zlib`.
+pub fn open_zlib(stream: rt.Slice<u8>) -> (rt.Slice<u8>, rt.Iface) needs { rt.Go } {
+    rt.gc_enter()
+    defer { rt.gc_leave() }
+    let payload = try { zlib_payload(stream.raw())?.len() } catch { e => return (rt.Slice<u8> {}, message_of(e)) }
+    (stream.from(stream.len() - payload.to_i64()), rt.Iface {})
+}
+
+/// The first `size` bytes of a zlib stream's data.
+pub fn inflate_zlib(payload: rt.Slice<u8>, size: u64) -> (rt.Slice<u8>, rt.Iface) needs { rt.Go } {
+    rt.gc_enter()
+    defer { rt.gc_leave() }
+    let data = try { zlib_data(payload.raw(), size)? } catch { e => return (rt.Slice<u8> {}, message_of(e)) }
+    (heap_bytes(data), rt.Iface {})
+}
+
+priv fn heap_bytes(data: [u8]) -> rt.Slice<u8> needs { rt.Go } {
+    let kept = rt.Slice.make<u8>(data.len().to_i64(), data.len().to_i64())
+    rt.copy_in(kept.start(), data)
+    kept
+}
+
+/// The bytes that a file is read in at a time.
+priv const BLOCK: u64 = 0x10_0000
+
+/// shortcut: compressed data of about 2 GiB is an error, until entries are read in
+/// parts. Data within MAX_DATA that hardly compresses stays far below that.
+priv const MAX_PACKED: u64 = 0x8000_0000
+
+/// An open file.
+layer Source.File(file: hostio.File, size: i64): Source needs { rt.Go } {
+    fn read(offset: i64, length: u64) -> Vec<u8> fails { Error } {
+        // Where the file has no data, only it knows if that's its end or an offset it refuses.
+        let present = if offset < 0 || offset >= size { 1 } else { (size - offset).to_u64() }
+        let count = std.num.min(std.num.min(length, present), MAX_PACKED)
+        let room = std.num.min(count, BLOCK)
+        let block = rt.alloc_dirty(room)
+        defer rt.recycle(block, room)
+        let found: Vec<u8> = Vec.with_capacity(count)
+        while found.len() < count {
+            let wanted = std.num.min(count - found.len(), room).to_u32()
+            let part = rt.Slice<u8> { off: rt.addr(block), len: wanted, cap: wanted }
+            let (n, err) = file.ReadAt(part, offset + found.len().to_i64())
+            if !err.is_nil() && !rt.iface_eq(err, streams.EOF.get()) { fail .Unreadable { cause: err } }
+            found.push_bytes(part.first(n).raw())
+            if n < part.len() { break }
+        }
+        found
+    }
+}
+
+priv fn message_of(e: Error) -> rt.Iface needs { rt.Go } {
+    match e {
+        .Format => failures.message(rt.text("zip: not a valid zip file"))
+        .Algorithm => failures.message(rt.text("zip: unsupported compression algorithm"))
+        .Checksum => failures.message(rt.text("zip: checksum error"))
+        .Corrupt(offset) => failures.message(rt.Str.of("flate: corrupt input before offset $offset"))
+        .Truncated => streams.ErrUnexpectedEOF.get()
+        .End => streams.EOF.get()
+        .ZlibHeader => failures.message(rt.text("zlib: invalid header"))
+        .ZlibDictionary => failures.message(rt.text("zlib: invalid dictionary"))
+        .ZlibChecksum => failures.message(rt.text("zlib: invalid checksum"))
+        .Unreadable(cause) => cause
+    }
+}

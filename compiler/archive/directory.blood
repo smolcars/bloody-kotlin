@@ -1,0 +1,220 @@
+/// Reads a ZIP file's central directory, which lists its entries.
+namespace archive
+
+/// The file that an archive is in.
+priv service Source {
+    /// The bytes from an offset on, up to `length` of them: fewer where the file ends.
+    fn read(offset: i64, length: u64) -> Vec<u8> fails { Error }
+}
+
+/// An entry as the central directory describes it.
+@derive(Copy)
+priv struct Header {
+    /// Where the name is in the directory's names.
+    name_start: u64
+    name_end: u64
+    method: u16
+    /// The checksum also follows the data.
+    described: bool
+    checksum: u32
+    packed_size: u64
+    size: u64
+    /// Where the entry starts in the file. Damaged archives can have any value.
+    offset: i64
+}
+
+priv struct Directory { names: Vec<u8>, entries: Vec<Header> }
+
+/// What the end of a central directory says of it.
+@derive(Copy)
+priv struct End {
+    /// Where the end record is in the file.
+    at: i64
+    count: u64
+    size: u64
+    /// The directory's offset in the archive, which can have other data in front.
+    offset: u64
+}
+
+priv const END_SIZE: u64 = 22
+priv const LOCATOR_SIZE: u64 = 20
+priv const ZIP64_END_SIZE: u64 = 56
+priv const HEADER_SIZE: u64 = 46
+priv const MAX_OFFSET: u64 = 0x7fff_ffff_ffff_ffff
+
+/// A field with these bits set has its value in a ZIP64 record.
+priv const IN_ZIP64_16: u64 = 0xffff
+priv const IN_ZIP64_32: u64 = 0xffff_ffff
+
+/// The bytes that a directory is read in at a time.
+priv const CHUNK: u64 = 0x10_0000
+
+/// Reads the directory of a file of this size.
+priv fn read_directory(file_size: i64) -> Directory needs { Source } fails { Error } {
+    let end = find_end(file_size)?
+    if end.size > MAX_OFFSET || end.offset > MAX_OFFSET { fail .Format }
+    let start = end.at - end.size.to_i64()
+    if start < 0 || start >= file_size { fail .Format }
+    // The offsets don't count what is in front of the archive, such as a script.
+    let shift = start - end.offset.to_i64()
+    // Some archives have a wrong size, but the right offset.
+    if shift > 0 && starts_entry(end.offset.to_i64(), file_size) {
+        start = end.offset.to_i64()
+        shift = 0
+    }
+    let window = Window { next: start, end: file_size }
+    let names: Vec<u8> = []
+    let entries: Vec<Header> = []
+    // The count may only have its last 16 bits, so read until something isn't a header.
+    let problem = loop {
+        let header = try { window.header(mut names)? } catch {
+            Error.Format => { break Error.Format }
+            Error.Truncated => { break Error.Truncated }
+            _ => ?
+        }
+        entries.push(header.shifted(shift))
+    }
+    if entries.len() & 0xffff != end.count & 0xffff { fail problem }
+    Directory { names: names, entries: entries }
+}
+
+@overflow(wrap)
+priv fn Header.shifted(h: Header, by: i64) -> Header { Header { offset: h.offset + by, ..h } }
+
+priv fn starts_entry(at: i64, file_size: i64) -> bool needs { Source } {
+    let window = Window { next: at, end: file_size }
+    let names: Vec<u8> = []
+    let header = try window.header(mut names)
+    header is .Ok(_)
+}
+
+priv fn find_end(file_size: i64) -> End needs { Source } fails { Error } {
+    let end = match end_within(file_size, 1024)? {
+        .Some(end) => end
+        // A comment of up to 64 KiB can follow the end record.
+        .None => end_within(file_size, 65 * 1024)? ?? { fail .Format }
+    }
+    if end.count != IN_ZIP64_16 && end.size != IN_ZIP64_32 && end.offset != IN_ZIP64_32 { return end }
+    zip64_end(end.at)? ?? end
+}
+
+/// Finds the last end record in the last bytes of the file.
+priv fn end_within(file_size: i64, reach: i64) -> Option<End> needs { Source } fails { Error } {
+    let start = std.num.max(file_size - reach, 0)
+    let tail = Source.read(start, (file_size - start).to_u64())?
+    let at = tail.len()
+    while at >= END_SIZE {
+        let record = tail[at - END_SIZE..]
+        at -= 1
+        if std.bytes.load_u32_le(record, 0) != 0x0605_4b50 { continue }
+        let comment = std.bytes.load_u16_le(record, 20).to_u64()
+        if END_SIZE + comment > record.len() { return .None }
+        return .Some(End {
+            at: start + (at + 1 - END_SIZE).to_i64(), count: std.bytes.load_u16_le(record, 10).to_u64(),
+            size: std.bytes.load_u32_le(record, 12).to_u64(), offset: std.bytes.load_u32_le(record, 16).to_u64(),
+        })
+    }
+    .None
+}
+
+/// Reads the end record of an archive that is too big for the ordinary one, if a
+/// locator in front of that one says where it is.
+priv fn zip64_end(at: i64) -> Option<End> needs { Source } fails { Error } {
+    if at < LOCATOR_SIZE.to_i64() { return .None }
+    let locator = read_all(at - LOCATOR_SIZE.to_i64(), LOCATOR_SIZE)?
+    let disk = std.bytes.load_u32_le(locator, 4)
+    let disks = std.bytes.load_u32_le(locator, 16)
+    let end = std.bytes.load_u64_le(locator, 8).to_i64()
+    if std.bytes.load_u32_le(locator, 0) != 0x0706_4b50 || disk != 0 || disks != 1 || end < 0 { return .None }
+    let record = read_all(end, ZIP64_END_SIZE)?
+    if std.bytes.load_u32_le(record, 0) != 0x0606_4b50 { fail .Format }
+    .Some(End {
+        at: end, count: std.bytes.load_u64_le(record, 32), size: std.bytes.load_u64_le(record, 40),
+        offset: std.bytes.load_u64_le(record, 48),
+    })
+}
+
+/// The bytes from an offset on, all of them.
+priv fn read_all(offset: i64, length: u64) -> Vec<u8> needs { Source } fails { Error } {
+    let bytes = Source.read(offset, length)?
+    if bytes.len() < length { fail .End }
+    bytes
+}
+
+/// The part of a directory that is in memory.
+priv struct Window {
+    bytes: Vec<u8> = []
+    at: u64 = 0
+    /// Where the file goes on after the bytes, and where it ends.
+    next: i64
+    end: i64
+}
+
+/// Has the next `count` bytes in memory.
+priv fn Window.load(mut w: Window, count: u64) needs { Source } fails { Error } {
+    while w.bytes.len() - w.at < count {
+        let present = w.bytes.len() - w.at
+        let wanted = std.num.min(std.num.max(CHUNK, count - present), (w.end - w.next).to_u64())
+        let more = Source.read(w.next, wanted)?
+        if more.is_empty() {
+            if present == 0 { fail .End }
+            fail .Truncated
+        }
+        w.bytes.drop_front(w.at)
+        w.at = 0
+        w.next += more.len().to_i64()
+        w.bytes.append_copy(more)
+    }
+}
+
+/// Reads the next entry and adds its name.
+priv fn Window.header(mut w: Window, mut names: Vec<u8>) -> Header needs { Source } fails { Error } {
+    w.load(HEADER_SIZE)?
+    let fixed = w.bytes[w.at..]
+    if std.bytes.load_u32_le(fixed, 0) != 0x0201_4b50 { fail .Format }
+    let header = Header {
+        name_start: names.len(), name_end: names.len() + std.bytes.load_u16_le(fixed, 28).to_u64(),
+        described: std.bytes.load_u16_le(fixed, 8) & 8 != 0, method: std.bytes.load_u16_le(fixed, 10),
+        checksum: std.bytes.load_u32_le(fixed, 16), packed_size: std.bytes.load_u32_le(fixed, 20).to_u64(),
+        size: std.bytes.load_u32_le(fixed, 24).to_u64(), offset: std.bytes.load_u32_le(fixed, 42).to_i64(),
+    }
+    let name = header.name_end - header.name_start
+    let extra = std.bytes.load_u16_le(fixed, 30).to_u64()
+    let comment = std.bytes.load_u16_le(fixed, 32).to_u64()
+    w.at += HEADER_SIZE
+    w.load(name + extra + comment)?
+    let rest = w.bytes[w.at..]
+    header.widen(rest[name..name + extra])?
+    names.push_bytes(rest[0..name])
+    w.at += name + extra + comment
+    header
+}
+
+/// Takes the values that need 64 bits from the extra data.
+priv fn Header.widen(mut h: Header, extra: [u8]) fails { Error } {
+    let wide_size = h.size == IN_ZIP64_32
+    let wide_packed_size = h.packed_size == IN_ZIP64_32
+    let at: u64 = 0
+    while extra.len() - at >= 4 {
+        let tag = std.bytes.load_u16_le(extra, at)
+        let length = std.bytes.load_u16_le(extra, at + 2).to_u64()
+        at += 4
+        if extra.len() - at < length { return }
+        if tag == 1 {
+            let field = Wide { bytes: extra[at..at + length] }
+            if wide_size { h.size = field.next()? }
+            if wide_packed_size { h.packed_size = field.next()? }
+            if h.offset == IN_ZIP64_32.to_i64() { h.offset = field.next()?.to_i64() }
+        }
+        at += length
+    }
+}
+
+/// The values of a ZIP64 field, which only has those that an entry needs.
+priv struct Wide { bytes: [u8], at: u64 = 0 }
+
+priv fn Wide.next(mut w: Wide) -> u64 fails { Error } {
+    if w.bytes.len() - w.at < 8 { fail .Format }
+    w.at += 8
+    std.bytes.load_u64_le(w.bytes, w.at - 8)
+}

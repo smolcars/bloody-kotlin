@@ -1,0 +1,165 @@
+namespace archive
+
+layer Source.Bytes(bytes: Vec<u8>): Source {
+    fn read(offset: i64, length: u64) -> Vec<u8> {
+        if offset < 0 || offset.to_u64() >= bytes.len() { return [] }
+        let start = offset.to_u64()
+        bytes[start..start + std.num.min(length, bytes.len() - start)].to_vec()
+    }
+}
+
+/// Every entry's data, or the first error.
+priv fn read_archive(bytes: [u8]) -> Result<Vec<Vec<u8>>, Error> {
+    provide { Source.Bytes(bytes.to_vec()) } {
+        return try {
+            let directory = read_directory(bytes.len().to_i64())?
+            let found: Vec<Vec<u8>> = []
+            for h in directory.entries { found.push(read_entry(h, directory.names[h.name_start..h.name_end].ends_with("/"))?) }
+            found
+        }
+    }
+}
+
+/// Twelve lines that repeat each other, a directory and an empty file.
+priv fn sample() -> Vec<u8> {
+    let jar = harness.Jar.new()
+    jar.pack("text", text())
+    jar.pack("directory/", "")
+    jar.pack("empty", "")
+    (move jar).into_bytes()
+}
+
+priv fn owned(bytes: [u8]) -> Vec<u8> { bytes.to_vec() }
+
+priv fn text() -> Vec<u8> {
+    let text: Vec<u8> = []
+    for i in 0u64..12 { text.push_str("line $i of a file that repeats itself\n") }
+    text
+}
+
+priv fn put_u32(mut bytes: Vec<u8>, at: u64, value: u32) { bytes.put_u32_le(at, value) }
+
+/// Where the first header of the sample's directory is.
+priv fn first_header(bytes: [u8]) -> u64 { std.bytes.load_u32_le(bytes, bytes.len() - 6).to_u64() }
+
+test "reads the entries, whatever is in front of the archive" {
+    let bytes = sample()
+    let .Ok(entries) = read_archive(bytes) else { assert false; return }
+    assert entries.len() == 3
+    assert entries[0] == text() && entries[1].is_empty() && entries[2].is_empty()
+    let script = owned("#!/bin/sh\nexec java -jar $$0\n")
+    script.push_bytes(bytes)
+    assert read_archive(script) == read_archive(bytes)
+}
+
+test "a part of an archive is an error" {
+    let bytes = sample()
+    for length in 0..bytes.len() { assert read_archive(bytes[0..length]) is .Err(_) }
+}
+
+test "no damaged byte leads outside the archive, and the checksum finds changed data" {
+    let whole = text()
+    let bytes = sample()
+    for at in 0..bytes.len() {
+        for value in [0u8, 1, 0x7f, 0x80, 0xff, bytes[at] ^ 1, bytes[at] ^ 8] {
+            let damaged = bytes.clone()
+            damaged[at] = value
+            let harmless = match read_archive(damaged) {
+                .Ok(entries) => entries.is_empty() || entries[0].is_empty() || entries[0] == whole
+                .Err(_) => true
+            }
+            assert harmless
+        }
+    }
+}
+
+test "a claimed size doesn't get more room than the data could need" {
+    let bytes = sample()
+    let header = first_header(bytes)
+    put_u32(mut bytes, header + 24, 0xffff_fffe)
+    assert read_archive(bytes) == .Err(.Truncated)
+    // Data that goes on past the claimed size.
+    put_u32(mut bytes, header + 24, 5)
+    assert read_archive(bytes) == .Err(.Format)
+}
+
+test "a descriptor after the data has the checksum, with a signature or without" {
+    let data: [u8] = "kotlin"
+    let checksum = std.hash.crc32(data)
+    for signed in [true, false] {
+        let descriptor: Vec<u8> = []
+        if signed { descriptor.push_u32_le(0x0807_4b50) }
+        descriptor.push_u32_le(checksum)
+        for _ in 0u64..2 { descriptor.push_u32_le(6) }
+        let file: Vec<u8> = Vec.zeroed_u8(30)
+        file.put_u32_le(0, 0x0403_4b50)
+        file.push_bytes(data)
+        file.push_bytes(descriptor)
+        let header = Header {
+            name_start: 0, name_end: 0, method: STORED, described: true, checksum: checksum, packed_size: 6, size: 6, offset: 0,
+        }
+        assert read_one(file, header) == .Ok(data.to_vec())
+        assert read_one(file[0..file.len() - 1], header) == .Err(.Truncated)
+        file[36] = file[36] ^ 1
+        assert read_one(file, header) is .Err(_)
+    }
+}
+
+priv fn read_one(file: [u8], header: Header) -> Result<Vec<u8>, Error> {
+    provide { Source.Bytes(file.to_vec()) } { return try read_entry(header, false) }
+}
+
+priv fn inflated(input: [u8], room: u64) -> (Vec<u8>, Option<Error>) {
+    let out = Vec.zeroed_u8(room)
+    let progress = inflate(input, mut out)
+    out.truncate(progress.written)
+    (out, progress.error)
+}
+
+test "decodes what other encoders write" {
+    // "kotlin" with fixed codes, by zlib.
+    assert inflated([203, 206, 47, 201, 201, 204, 3, 0], 6) == (owned("kotlin"), .None)
+    // One stored block.
+    assert inflated([1, 2, 0, 253, 255, 104, 105], 2) == (owned("hi"), .None)
+    // A single distance code of one bit, which RFC 1951 allows.
+    let noise: Vec<u8> = []
+    let state: u32 = 1
+    for i in 0u64..70_000 {
+        state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345)
+        noise.push(if i % 1000 < 500 { (state >> 16).to_u8() } else { (state >> 28).to_u8() })
+    }
+    let packed: Vec<u8> = []
+    std.compress.deflate.deflate_into(noise, mut packed)
+    assert inflated(packed, noise.len()) == (noise, .None)
+}
+
+test "an error's offset counts the bytes that were needed to notice it" {
+    assert inflated([], 9) == (owned(""), .Some(.Truncated))
+    // A block of the reserved kind.
+    assert inflated([7, 0, 0], 9) == (owned(""), .Some(.Corrupt { offset: 1 }))
+    // A stored block whose length doesn't match its complement.
+    assert inflated([1, 5, 0, 0, 0, 9], 9) == (owned(""), .Some(.Corrupt { offset: 5 }))
+    // A repeat of data from before the start.
+    assert inflated([3, 2, 0, 0], 9) == (owned(""), .Some(.Corrupt { offset: 2 }))
+    // 287 literal codes, one too many.
+    assert inflated([0xf5, 0, 0, 0], 9) == (owned(""), .Some(.Corrupt { offset: 3 }))
+    // A stored block that ends too soon, and one with more data than expected.
+    assert inflated([1, 3, 0, 252, 255, 104, 105], 9) == (owned("hi"), .Some(.Truncated))
+    assert inflated([1, 3, 0, 252, 255, 104, 105], 1) == (owned("h"), .Some(.Format))
+}
+
+test "a zlib stream's checksum matters if there is less data than expected" {
+    let stream: [u8] = [120, 156, 203, 206, 47, 201, 201, 204, 3, 0, 9, 7, 2, 146]
+    let payload = zlib_payload(stream)?
+    assert zlib_data(payload, 6)? == owned("kotlin")
+    assert zlib_data(payload[0..8], 6)? == owned("kotlin")
+    assert zlib_data(payload, 3)? == owned("kot")
+    assert (try zlib_data(payload, 7)) == .Err(.Truncated)
+    assert (try zlib_data(payload[0..11], 7)) == .Err(.Truncated)
+    let damaged = payload.to_vec()
+    damaged[11] = 0
+    assert (try zlib_data(damaged, 7)) == .Err(.ZlibChecksum)
+    assert (try zlib_payload([120])) == .Err(.Truncated)
+    assert (try zlib_payload([120, 157, 0])) == .Err(.ZlibHeader)
+    assert (try zlib_payload([120, 187, 2, 77, 1, 39, 203])) == .Err(.ZlibDictionary)
+}

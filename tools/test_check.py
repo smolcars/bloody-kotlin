@@ -1,11 +1,13 @@
 import contextlib
 import io
+import os
 from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from check import APPS, ROOT, checks, run_all
+from check import APPS, ROOT, checks, environment, run_all
 
 
 class Check(unittest.TestCase):
@@ -17,6 +19,13 @@ class Check(unittest.TestCase):
                 self.assertTrue((ROOT / command[1]).is_file(), command)
         pinned = [line.split("\t")[0] for line in (ROOT / "docs/apps.tsv").read_text().splitlines()]
         self.assertEqual(set(pinned) - set(APPS), {"ha", "streetcomplete"})
+
+    def test_temporary_files_stay_in_the_work_folder(self):
+        work, inputs = Path("/work/w"), {"KOTLIN_HOME": "/work/w/kotlinc"}
+        for inherited, expected in (("/var/folders/tmp", "/work/w/tmp"), ("", "/work/w/tmp"), ("/work/w/tmp/a", "/work/w/tmp/a")):
+            with patch.dict(os.environ, TMPDIR=inherited, BLOOD_CACHE_DIR="/elsewhere"):
+                env = environment(work, inputs)
+            self.assertEqual((env["TMPDIR"], env["BLOOD_CACHE_DIR"]), (expected, "/work/w/cache/blood"))
 
     def test_failures(self):
         def command(code):

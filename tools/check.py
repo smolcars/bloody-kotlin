@@ -41,6 +41,16 @@ def checks(sources, apps):
         yield f"app {app}", python("apps/run.py", app, "blood")
 
 
+def environment(work, inputs):
+    """The caller's environment with the inputs added and every temporary file and cache in the work folder."""
+    env = {**os.environ, **inputs, "PYTHONDONTWRITEBYTECODE": "1"}
+    for name, folder in (("TMPDIR", "tmp"), ("BLOOD_CACHE_DIR", "cache/blood")):
+        if not Path(env.get(name, "")).is_relative_to(work):  # macOS always sets TMPDIR to its own disk
+            env[name] = str(work / folder)
+    env["PATH"] = f"{env['KOTLIN_HOME']}/bin{os.pathsep}{env['PATH']}"
+    return env
+
+
 def run(name, command, env, log):
     """Run one check and print its result, with the end of its output when it fails."""
     start = time.monotonic()
@@ -66,9 +76,9 @@ def run_all(commands, env, logs):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--apps", nargs="*", metavar="APP", help=f"Also build these apps, by default all of {', '.join(APPS)}")
+    parser.add_argument("--apps", nargs="*", action="extend", metavar="APP", help=f"Also build these apps, by default all of {', '.join(APPS)}")
     args = parser.parse_args()
-    apps = [] if args.apps is None else args.apps or APPS
+    apps = [] if args.apps is None else list(dict.fromkeys(args.apps)) or APPS
     if set(apps) - set(APPS):
         parser.error(f"Expected apps among {', '.join(APPS)}")
     work = workspace()
@@ -77,9 +87,7 @@ def main():
         parser.error(f"Build {', '.join(missing)} with JetBrains first, as docs/APPS.md describes")
     for folder in ("home", "results", "tmp"):
         (work / folder).mkdir(exist_ok=True)
-    env = {"TMPDIR": str(work / "tmp"), "BLOOD_CACHE_DIR": str(work / "cache/blood"), **os.environ,
-           **fetch(work, True), "PYTHONDONTWRITEBYTECODE": "1"}
-    env["PATH"] = f"{env['KOTLIN_HOME']}/bin{os.pathsep}{env['PATH']}"
+    env = environment(work, fetch(work, True))
     logs = Path(tempfile.mkdtemp(prefix="check-", dir=work / "results"))
     print(f"Logs in {logs}", flush=True)
     start = time.monotonic()

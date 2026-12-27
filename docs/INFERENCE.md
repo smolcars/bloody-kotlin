@@ -50,7 +50,7 @@ give the final type of every part.
 
 | Needed from the old checker | How |
 | --- | --- |
-| Supertypes, variance and bounds | A `Classes` layer. Each class is read once, when it is first needed. |
+| Supertypes, variance and bounds | Declared before anything is inferred, as `Types.next_missing` asks for them. Inference never calls the checker back. |
 | Types | Converted on the way in and out. The old checker's own handle is kept beside each ID, so a type that didn't change comes back as the same one. |
 | Smart casts, `when` that isn't exhaustive, `if` without `else` | The old checker decides them, as K2 does outside its solver. |
 

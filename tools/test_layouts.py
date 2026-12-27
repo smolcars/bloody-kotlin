@@ -73,19 +73,14 @@ class Layouts:
 class LayoutTest(unittest.TestCase):
     def test_typed_allocations(self):
         layouts = Layouts()
-        # A constant's comment has the start of its text, which TEXT has whole.
-        strings = {n: (int(v) & (1 << 28) - 1, t.rstrip(".")) for n, v, t in re.findall(r'^pub const (s_[01]\w*): rt.Str = rt.Str \{ v: (\d+) \} // "([01]+(?:\.\.\.)?)"$', (ROOT / "lit/strings.blood").read_text(), re.M)}
-        text = " ".join(re.findall("[01]+", (ROOT / "gen/text.blood").read_text()))
         wrong, checked = [], 0
         for source in layouts.sources:
             package = re.search(r"^namespace ([\w.]+)", source, re.M)
-            for kind, size, name, own in re.findall(r'\.new_\(v: ([^\n]+?)\) -> [^\n]*\n[^\n]*rt\.typed\((\d+), (?:lit\.(s_\w+)|rt\.Str\.of\("(\w+)"\))\)', source):
-                length, start = strings.get(name, (len(own), own))
-                places = [own] if own else re.findall(f"(?=({start}[01]{{{length - len(start)}}}))", text)
+            for kind, size, bits in re.findall(r'\.new_\(v: ([^\n]+?)\) -> [^\n]*\n[^\n]*rt\.typed\((\d+), "([01]+)"\)', source):
                 want, _, refs = layouts.of(kind, package[1].split(".")[-1])
                 needed = {r // 8 for r in refs}
-                if int(size) != want or length != -(-want // 8) or not any(all(p[w] == "1" for w in needed) for p in places):
-                    wrong.append(f"{kind} is allocated with {size} bytes and {places}, its struct has {want} and references in {sorted(needed)}")
+                if int(size) != want or len(bits) != -(-want // 8) or not all(bits[w] == "1" for w in needed):
+                    wrong.append(f"{kind} is allocated with {size} bytes and {bits}, its struct has {want} and references in {sorted(needed)}")
                 checked += 1
         self.assertGreater(checked, 300)
         self.assertEqual(wrong, [])

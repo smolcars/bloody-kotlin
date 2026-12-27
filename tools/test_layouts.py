@@ -15,9 +15,8 @@ REPO = Path(__file__).resolve().parent.parent
 ROOT = REPO / "compiler"
 SCALARS = {"bool": 1, "u8": 1, "i8": 1, "u16": 2, "i16": 2, "u32": 4, "i32": 4, "f32": 4, "u64": 8, "i64": 8, "f64": 8, "char": 4}
 # Size, alignment and references.
-# The parameter of a generic struct is a handle.
-REFERENCES = {"rt.Str": (8, 8, [0]), "rt.Func": (8, 8, [4]), "rt.Iface": (16, 8, [8]), "rt.Slice": (16, 8, [0]), "T": (4, 4, [0])}
-STRUCT = re.compile(r"^(?:pub |priv )?struct (\w+)(?:<[^>\n]*>)? \{(?:([^\n]*)\}$|\n(.*?)^\})", re.M | re.S)
+REFERENCES = {"rt.Str": (8, 8, [0]), "rt.Func": (8, 8, [4]), "rt.Iface": (16, 8, [8]), "rt.Slice": (16, 8, [0])}
+STRUCT = re.compile(r"^(?:pub |priv )?struct (\w+)(<[^>\n]*>)? \{(?:([^\n]*)\}$|\n(.*?)^\})", re.M | re.S)
 
 SYNTAX = "github.com/barteo/kotlin-compiler-go/internal/syntax"
 # What the checker fills in, so that copies of a tree that isn't checked yet can lack it.
@@ -44,14 +43,17 @@ def split(text):
 
 class Layouts:
     def __init__(self):
-        self.structs = {}
+        self.structs, self.parameters = {}, {}
         self.sources = [p.read_text() for top in (REPO / "rt", ROOT) for p in sorted(top.rglob("*.blood")) if p.name != "text.blood"]
         for text in self.sources:
             package = re.search(r"^namespace ([\w.]+)", text, re.M)
             for name in re.findall(r"^pub enum (\w+) \{ \w+(?:, \w+)* \}$", text, re.M):
                 self.structs[f"{package[1].split('.')[-1]}.{name}"] = "tag: u8"
-            for name, line, body in STRUCT.findall(text):
-                self.structs[f"{package[1].split('.')[-1] if package else ''}.{name}"] = re.sub(r"//[^\n]*", "", line or body)
+            for name, parameters, line, body in STRUCT.findall(text):
+                name = f"{package[1].split('.')[-1] if package else ''}.{name}"
+                self.parameters[name] = [p.split(":")[0] for p in split(parameters[1:-1])]
+                # The end of a line can separate fields, too.
+                self.structs[name] = re.sub(r"(?<=[^\s,])\s*\n(?=\s*(?:pub )?\w+: )", ",\n", re.sub(r"//[^\n]*", "", line or body).strip())
         self.layouts = {}
 
     def of(self, kind, package):
@@ -65,27 +67,43 @@ class Layouts:
         if base in REFERENCES:
             return REFERENCES[base]
         name = ".".join(f"{package}.{base}".split(".")[-2:])
-        if name not in self.layouts:
-            fields = [[p.strip() for p in f.split("=")[0].split(":", 1)] for f in split(self.structs[name])]
-            if fields == [["h", "u32"]]:  # a handle
-                self.layouts[name] = (4, 4, [0])
+        if (kind, package) not in self.layouts:
+            if re.fullmatch(r"\s*(?:pub )?h: u32(?: = 0)?,?\s*", self.structs[name]):  # a handle
+                self.layouts[kind, package] = (4, 4, [0])
             else:
-                self.layouts[name] = self.struct([kind for _, kind in fields], name.split(".")[0])
-        return self.layouts[name]
+                self.layouts[kind, package] = self.struct(self.fields(kind, package), name.split(".")[0])
+        return self.layouts[kind, package]
 
-    def filled(self, kind, package):
-        """How many bytes of a type belong to a field."""
-        if m := re.fullmatch(r"\[(.+); (\d+)\]", kind):
-            return self.filled(m[1], package) * int(m[2])
-        base = kind.split("<")[0]
+    def fields(self, kind, package):
+        """The types of a struct's fields, with what stands for its parameters."""
+        base, _, given = kind.partition("<")
         name = ".".join(f"{package}.{base}".split(".")[-2:])
+        given = [a if a in SCALARS or a[0] in "([" or "." in a.split("<")[0] else f"{package}.{a}" for a in split(given[:-1])]
+        stands = dict(zip(self.parameters.get(name, []), given))
+        kinds = [f.split(":", 1)[1].split("=")[0].strip() for f in split(self.structs[name])]
+        return [re.sub(r"(?<![\w.])\w+\b", lambda m: stands.get(m[0], m[0]), k) for k in kinds]
+
+    def gaps(self, kind, package):
+        """The size of a type, and which of its bytes belong to no field."""
+        base = kind.split("<")[0]
         if kind.startswith("("):
             fields = split(kind[1:-1])
-        elif kind in SCALARS or base in REFERENCES or self.of(kind, package)[0] == 4:
-            return self.of(kind, package)[0]
+            size = self.struct(fields, package)[0]
+        elif m := re.fullmatch(r"\[(.+); (\d+)\]", kind):
+            fields, size = [m[1]] * int(m[2]), self.of(kind, package)[0]
         else:
-            fields, package = [f.split("=")[0].split(":", 1)[1].strip() for f in split(self.structs[name])], name.split(".")[0]
-        return sum(self.filled(f, package) for f in fields)
+            size = self.of(kind, package)[0]
+            if kind in SCALARS or base in REFERENCES:
+                return size, set()
+            fields = self.fields(kind, package)
+            package = base.split(".")[-2] if "." in base else package
+        at, free = 0, set(range(size))
+        for field in fields:
+            at = -(-at // self.of(field, package)[1]) * self.of(field, package)[1]
+            length, inner = self.gaps(field, package)
+            free -= {at + b for b in range(length) if b not in inner}
+            at += length
+        return size, free
 
     def struct(self, fields, package):
         at, most, refs = 0, 1, []
@@ -149,28 +167,30 @@ class LayoutTest(unittest.TestCase):
     def test_no_gaps(self):
         """The collector also reads the bytes of a record that belong to no field, and Blood may leave an old handle there.
 
-        This checks what lives long: the typed records and the values that are made once.
+        This checks the typed records and the values that are made once, but not the variables of closures.
         """
         layouts = Layouts()
-        gaps, checked = set(), 0
+        found, checked = set(), 0
         for source in layouts.sources:
             package = re.search(r"^namespace ([\w.]+)", source, re.M)
-            kinds = re.findall(r'\.new_\(v: ([^\n]+?)\) -> [^\n]*(?:\n[^\n]*)?rt\.(?:new_)?typed\(', source)
-            code = re.sub(r'"[^"\n]*"|//[^\n]*', "", source)
-            for m in re.finditer(r"(?:\bparallel\.Lazy(?:\.new)?|\.once|\bmemo)<", code):
+            code = re.sub(r"//[^\n]*", "", source)
+            # The collector reads all of a value without a layout.
+            kinds = re.findall(r'\.new_\(v: ([^\n]+?)\) -> [^\n]*(?:\n[^\n]*)?rt\.(?:new_)?typed\([^\n]*, "([01]+)"\)', code)
+            kinds += re.findall(r'\bnew_typed\((\w+) \{[^\n]*\}, "([01]+)"\)', code)
+            for m in re.finditer(r"(?:\bparallel\.Lazy(?:\.new|\.at)?|\.once|\bmemo|\btyped\((?:8 \+ )?std\.mem\.size_of)<", code):
                 depth = 1
                 end = next(i for i in range(m.end(), len(code)) if (depth := depth + (code[i] in "<(") - (code[i] in ">)")) == 0)
-                kinds.append(code[m.end():end])
-            for kind in kinds:
-                if re.match(r"T\b", kind):
+                bits = re.match(r'>\(\), "([01]+)"', code[end:])
+                kinds.append((code[m.end():end], bits[1][m[0].count("8 +"):] if bits else ""))
+            for kind, bits in kinds:
+                if re.search(r"(?<![\w.])[KTV]\b", kind):  # in a generic function
                     continue
-                at = package[1].split(".")[-1]
-                size = layouts.struct(split(kind[1:-1]), at)[0] if kind.startswith("(") else layouts.of(kind, at)[0]
+                size, gaps = layouts.gaps(kind, package[1].split(".")[-1])
                 checked += 1
-                if layouts.filled(kind, at) != size:
-                    gaps.add(f"{kind} has {size} bytes and fields for {layouts.filled(kind, at)}")
-        self.assertGreater(checked, 250)
-        self.assertEqual(sorted(gaps), [])
+                if any(not bits or bits[b // 8] == "1" for b in gaps):
+                    found.add(f"{kind} has no field for its bytes {sorted(gaps)} of {size}")
+        self.assertGreater(checked, 280)
+        self.assertEqual(sorted(found), [])
 
     def test_typed_allocations(self):
         layouts = Layouts()

@@ -18,74 +18,92 @@ pub enum VerificationType {
     New(u16)
 }
 
-pub struct Frames { pub list: Vec<Frame> = [], pub types: Vec<VerificationType> = [] }
+pub struct Frames {
+    pub list: Vec<Frame> = []
+    /// The locals of all frames, a type for each slot: those behind longs and doubles have
+    /// none. A frame that adds locals to those of the one before shares them.
+    pub locals: Vec<VerificationType> = []
+    /// The types on the stacks of all frames, one for each value.
+    pub stacks: Vec<VerificationType> = []
+    /// How many locals had to be copied.
+    copied: u64 = 0
+}
 
 @derive(Copy)
 pub struct Frame {
     /// The offset of its instruction.
     pub at: u64
-    /// A type for each slot: those behind longs and doubles have none.
     pub locals: arena.List<VerificationType>
-    /// A type for each value.
     pub stack: arena.List<VerificationType>
 }
 
-/// How many types the frames of a body can have. They differ from one frame to the next, so
-/// a small malformed file could ask for billions.
-priv const MAX_TYPES: u64 = 16_000_000
+/// The locals of the frame that is being read. A long or double counts once and has two slots.
+@derive(Copy)
+struct Locals { slots: arena.List<VerificationType> = arena.List {}, count: u64 = 0 }
+
+/// How many locals the frames of a body can have beyond those that the class file lists.
+/// Code that can run stays below 90 million, but a small malformed file could ask for billions.
+priv const MAX_COPIED: u64 = 100_000_000
 
 /// Reads the frames, of which each says how it differs from the one before.
 fn Reader.frames(mut r: Reader, m: BodyPlace) -> Frames fails { Problem } {
     let f = Frames {}
-    let locals = r.pool.entry_locals(m)?
-    // The slots of `locals` in `types`, once a frame needs them.
-    let slots: Option<arena.List<VerificationType>> = .None
+    let locals = Locals {}
+    for typ in r.pool.entry_locals(m)? { locals = f.add_local(locals, typ)? }
     let next: u64 = 0
     for _ in 0..r.u2() {
         let kind = r.u1()
-        let stack: Vec<VerificationType> = []
+        let stack = f.stacks.len()
         let delta = if kind < 64 { kind.to_u16() } else if kind < 128 { kind.to_u16() - 64 } else if kind >= 247 { r.u2() } else { fail .FrameKind(kind) }
         match kind {
             248 | 249 | 250 => {
                 let removed = 251 - kind.to_u64()
-                if removed > locals.len() { fail .Chopped { removed: removed, locals: locals.len() } }
-                locals.truncate(locals.len() - removed)
-                slots = .None
+                if removed > locals.count { fail .Chopped { removed: removed, locals: locals.count } }
+                for _ in 0..removed { locals = f.without_last(locals) }
             }
-            252 | 253 | 254 => {
-                for _ in 0..kind - 251 { locals.push(r.verification_type()?) }
-                slots = .None
-            }
+            252 | 253 | 254 => { for _ in 0..kind - 251 { locals = f.add_local(locals, r.verification_type()?)? } }
             255 => {
-                locals.clear()
-                for _ in 0..r.u2() { locals.push(r.verification_type()?) }
-                for _ in 0..r.u2() { stack.push(r.verification_type()?) }
-                slots = .None
+                locals = Locals { slots: arena.List { start: f.locals.len().to_u32() } }
+                for _ in 0..r.u2() { locals = f.add_local(locals, r.verification_type()?)? }
+                for _ in 0..r.u2() { f.stacks.push(r.verification_type()?) }
             }
-            _ => { if kind >= 64 && kind != 251 { stack.push(r.verification_type()?) } }
+            _ => { if kind >= 64 && kind != 251 { f.stacks.push(r.verification_type()?) } }
         }
-        if f.types.len() + 2 * locals.len() + stack.len() > MAX_TYPES { fail .TooManyLocals }
-        let placed = slots ?? f.place_slots(locals)
-        slots = .Some(placed)
         let at = next + delta.to_u64()
-        f.list.push(Frame { at: at, locals: placed, stack: arena.place(mut f.types, stack) })
+        f.list.push(Frame { at: at, locals: locals.slots, stack: arena.List { start: stack.to_u32(), len: (f.stacks.len() - stack).to_u32() } })
         next = at + 1
     }
     r.check_frames()?
     f
 }
 
-priv fn Reader.check_frames(r: Reader) fails { Problem } { if r.truncated { fail .Truncated } }
-
-/// Adds the slots of locals to the types.
-priv fn Frames.place_slots(mut f: Frames, locals: Vec<VerificationType>) -> arena.List<VerificationType> {
-    let start = f.types.len()
-    for typ in locals {
-        f.types.push(typ)
-        if typ is .Long | .Double { f.types.push(.Top) }
+/// These locals and one more. They are copied first if an earlier frame has others behind them.
+fn Frames.add_local(mut f: Frames, locals: Locals, typ: VerificationType) -> Locals fails { Problem } {
+    let slots = locals.slots
+    let start = slots.start.to_u64()
+    let end = start + slots.len.to_u64()
+    if end < f.locals.len() {
+        f.copied += slots.len.to_u64()
+        if f.copied > MAX_COPIED { fail .TooManyLocals }
+        slots.start = f.locals.len().to_u32()
+        for i in start..end { f.locals.push(f.locals[i]) }
     }
-    arena.List { start: start.to_u32(), len: (f.types.len() - start).to_u32() }
+    f.locals.push(typ)
+    if typ is .Long | .Double { f.locals.push(.Top) }
+    slots.len = f.locals.len().to_u32() - slots.start
+    Locals { slots: slots, count: locals.count + 1 }
 }
+
+/// The locals before the last one.
+fn Frames.without_last(f: Frames, locals: Locals) -> Locals {
+    let types = locals.slots.of(f.locals)
+    let n = types.len()
+    // The second slot of a long or double.
+    let size: u32 = if n > 1 && types[n - 1] is .Top && types[n - 2] is .Long | .Double { 2 } else { 1 }
+    Locals { slots: arena.List { start: locals.slots.start, len: locals.slots.len - size }, count: locals.count - 1 }
+}
+
+priv fn Reader.check_frames(r: Reader) fails { Problem } { if r.truncated { fail .Truncated } }
 
 priv fn Reader.verification_type(mut r: Reader) -> VerificationType fails { Problem } {
     match r.u1() {

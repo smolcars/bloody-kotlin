@@ -10,7 +10,8 @@ fun main() {
         @Numbers([1]) fun arrayOf() = 42
         @Numbers([2, 3]) val arrayOf get() = 43
         @Numbers(kotlin.intArrayOf(4)) val intArrayOf get() = 44
+        @Numbers([1 shl 2]) fun shl() = 45
     }
-    println("${deep()} ${Local().arrayOf()} ${Local().arrayOf} ${Local().intArrayOf}")
+    println("${deep()} ${Local().arrayOf()} ${Local().arrayOf} ${Local().intArrayOf} ${Local().shl()}")
     println(Local::class.java.getMethod("arrayOf").getAnnotation(Numbers::class.java).n.toList())
 }

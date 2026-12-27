@@ -1,27 +1,45 @@
 namespace lower
 
-// File lowers a psi snapshot to kc's AST, as syntax.ParseAll parses the
-// same source: after an error in a declaration, it goes on with the next
-// one, so it returns the first error of each declaration that fails.
-pub fn File(s: psi.SnapshotPtr) -> (syntax.FilePtr, ProvenancePtr, rt.Slice<syntax.ErrorPtr>) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    lowerFile(s, false, false)
+/// Makes the tree of a file for the compiler. After an error in a declaration it goes on with the next one, and returns
+/// the first error of each.
+pub fn File(s: psi.SnapshotPtr) -> (syntax.FilePtr, rt.Slice<syntax.ErrorPtr>) needs { rt.Go } {
+    lowerFile(s, false, false, Provenance {})
 }
 
-pub fn lowerFile(s: psi.SnapshotPtr, recovering: bool, signatures: bool) -> (syntax.FilePtr, ProvenancePtr, rt.Slice<syntax.ErrorPtr>) needs { rt.Go } {
+/// As `File`, but leaves out only a statement, or a part of one, that it can't lower. A local variable is then kept with
+/// an invalid type, so that its uses have no errors. The tree is for checks only, never for code.
+pub fn FileRecovering(s: psi.SnapshotPtr) -> (syntax.FilePtr, rt.Slice<syntax.ErrorPtr>) needs { rt.Go } {
+    lowerFile(s, true, false, Provenance {})
+}
+
+/// As `File` or `FileRecovering`, and also notes which nodes the parts of the tree come from.
+pub fn with_provenance(s: psi.SnapshotPtr, recovering: bool) -> (syntax.FilePtr, ProvenancePtr, rt.Slice<syntax.ErrorPtr>) needs { rt.Go } {
+    let provenance = Provenance.empty()
+    let (file, errors) = lowerFile(s, recovering, false, provenance)
+    (file, ProvenancePtr.new_(provenance), errors)
+}
+
+/// As a recovering `with_provenance`, but the blocks that `SkippedBody` names are empty, and their errors aren't found:
+/// enough to check other files that use this one.
+pub fn Signatures(s: psi.SnapshotPtr) -> (syntax.FilePtr, ProvenancePtr, rt.Slice<syntax.ErrorPtr>) needs { rt.Go } {
+    let provenance = Provenance.empty()
+    let (file, errors) = lowerFile(s, true, true, provenance)
+    (file, ProvenancePtr.new_(provenance), errors)
+}
+
+priv fn Provenance.empty() -> Provenance needs { rt.Go } {
+    Provenance { m: rt.Map.make<rt.Iface, u32>(0), annots: rt.Map.make<syntax.Pos, u32>(0), negated: rt.Map.make<u32, syntax.IntLitPtr>(0) }
+}
+
+priv fn lowerFile(s: psi.SnapshotPtr, recovering: bool, signatures: bool, provenance: Provenance) -> (syntax.FilePtr, rt.Slice<syntax.ErrorPtr>) needs { rt.Go } {
     rt.gc_enter()
     defer { rt.gc_leave() }
-    let l = LowererPtr.new_(Lowerer { recovering: recovering, signatures: signatures, s: s, src: s.Source(), path: s.Path(), prov: rt.Map.make<rt.Iface, u32>(0), annots: rt.Map.make<syntax.Pos, u32>(0), negated: rt.Map.make<u32, syntax.IntLitPtr>(0), hoisted: rt.Map.make<u32, bool>(0) })
-    let id = 1u32
-    while id.to_i64() <= s.NodeCount() {
-        if s.Node(id).kind() == .ErrorElement {
-            l.set_errorIDs(l.errorIDs().push(id))
-        }
-        id += 1
-    }
+    let l = LowererPtr.new_(Lowerer {
+        recovering: recovering, signatures: signatures, s: s, src: s.Source(), path: s.Path(), errorIDs: s.error_elements(),
+        prov: provenance.m, annots: provenance.annots, negated: provenance.negated, hoisted: rt.Map.make<u32, bool>(0),
+    })
     let f = l.file(s.RootNode())
-    f.set_Lines(position_at(s, s.Source().len()).Line)
+    f.set_Lines(l.posAt(s.Source().len()).Line)
     if l.errs().len() == 0 && !signatures {
         // Every error element is under a declaration that reports it;
         // this keeps a file with one from ever lowering cleanly.
@@ -57,7 +75,7 @@ pub fn lowerFile(s: psi.SnapshotPtr, recovering: bool, signatures: bool) -> (syn
     f.set_IllegalSelectors(l.illegalSels())
     syntax.ResolveReturnLabels(f, l.deadLabels())
     syntax.FinishFile(f, l.path())
-    (f, ProvenancePtr.new_(Provenance { m: l.prov(), annots: l.annots(), negated: l.negated() }), l.errs())
+    (f, l.errs())
 }
 
 /// Notes the error of a declaration, a statement or a branch that is left out, and what the file loses with it.
@@ -128,13 +146,15 @@ pub fn LowererPtr.lose(l: LowererPtr, n: psi.NodeRef) needs { rt.Go } {
 // trivia, or, for a node without one, the first after it. For no node, it
 // is that of the file's first token.
 pub fn LowererPtr.pos(l: LowererPtr, n: psi.NodeRef) -> syntax.Pos needs { rt.Go } {
-    position_at(l.s(), token_start(l.s(), n.ID()))
+    l.posAt(token_start(l.s(), n.ID()))
 }
 
 // posAt returns the position of byte offset off: lines count '\n's and
 // columns bytes.
 pub fn LowererPtr.posAt(l: LowererPtr, off: i64) -> syntax.Pos needs { rt.Go } {
-    position_at(l.s(), off)
+    let (line, column) = l.s().line_and_byte(off, l.line().to_i64())
+    l.set_line(line.to_u32())
+    syntax.Pos { Line: line, Col: column }
 }
 
 // end returns the position just after n's text.
@@ -159,7 +179,12 @@ pub fn LowererPtr.syntaxMessage(l: LowererPtr, e: psi.NodeRef) -> (syntax.Pos, r
 }
 
 /// Notes which node of the source a part of the tree comes from.
-pub fn LowererPtr.record(l: LowererPtr, part: rt.Iface, n: psi.NodeRef) needs { rt.Go } { l.prov().set(part, n.ID()) }
+pub fn LowererPtr.record(l: LowererPtr, part: rt.Iface, n: psi.NodeRef) needs { rt.Go } {
+    if l.is_recording() { l.prov().set(part, n.ID()) }
+}
+
+/// Whether somebody wants to know which nodes the parts of the tree come from. The compiler doesn't.
+pub fn LowererPtr.is_recording(l: LowererPtr) -> bool needs { rt.Go } { !l.prov().is_nil() }
 
 pub fn LowererPtr.record_type(l: LowererPtr, part: syntax.TypeRefPtr, n: psi.NodeRef) needs { rt.Go } {
     l.record(rt.Iface { t: typeid.T_syntax_TypeRefPtr_2, d: part.h.to_u64() }, n)
@@ -271,14 +296,18 @@ pub fn LowererPtr.lastTok(l: LowererPtr, n: psi.NodeRef) -> syntax.Pos needs { r
     l.pos(n)
 }
 
+/// Which of the error elements is the first one from the node with a number on.
+pub fn LowererPtr.first_error(l: LowererPtr, id: u32) -> i64 needs { rt.Go } {
+    rt.seq.first_true(l.errorIDs().len(), { index => l.errorIDs().at(index) >= id })
+}
+
 // syntaxError fails if n contains a psi syntax error, with its message.
 // Errors inside a class body under n don't count: classBody
 // reports those of each member on their own, so the class keeps its other
 // members.
 pub fn LowererPtr.syntaxError(l: LowererPtr, n: psi.NodeRef) needs { rt.Go } fails { Refused } {
-    let lo = n.ID()
     let hi = n.SubtreeEnd()
-    let i = rt.seq.first_true(l.errorIDs().len(), { index => l.errorIDs().at(index) >= lo })
+    let i = l.first_error(n.ID())
     while i < l.errorIDs().len() && l.errorIDs().at(i) < hi {
         let e = l.s().Node(l.errorIDs().at(i))
         let is_kept = is_lowered_apart(e, n, l.recovering()) || is_reported_later(e, l.recovering()) || (l.recovering() && is_left_out(e))
@@ -319,18 +348,6 @@ pub fn LowererPtr.newlineBetween(l: LowererPtr, a: psi.NodeRef, b: psi.NodeRef) 
     rt.Str.contains(l.src().sub(a.Range().End, token_start(l.s(), b.ID())), rt.text("\n"))
 }
 
-// FileRecovering lowers a file with syntax errors to check as much of it
-// as kotlinc does: as File, but an error in a statement of a block, a
-// psi error element or a construct kc doesn't lower, drops only that
-// statement rather than its whole declaration. A local variable dropped
-// this way is kept with an invalid type, so its uses resolve without
-// errors of their own. The file is for checking only, never for code.
-pub fn FileRecovering(s: psi.SnapshotPtr) -> (syntax.FilePtr, ProvenancePtr, rt.Slice<syntax.ErrorPtr>) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    lowerFile(s, true, false)
-}
-
 // Later reports the errors of the checks shared with kc's parser, which
 // call it by way of gen.m_Later.
 pub fn LowererPtr.Later(l: LowererPtr, pos: syntax.Pos, format: rt.Str, args: rt.Slice<rt.Iface>) needs { rt.Go } {
@@ -352,16 +369,6 @@ pub fn ProvenancePtr.Annotation(p: ProvenancePtr, at: syntax.Pos) -> u32 needs {
         return 0u32
     }
     p.annots().get(at)
-}
-
-// Signatures lowers a file as FileRecovering does, but for the block
-// bodies SkippedBody names, which are lowered empty: what a check of the
-// other files that doesn't check this one (check.Options.Only) needs of
-// it. The errors in the bodies it leaves out aren't found.
-pub fn Signatures(s: psi.SnapshotPtr) -> (syntax.FilePtr, ProvenancePtr, rt.Slice<syntax.ErrorPtr>) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    lowerFile(s, true, true)
 }
 
 // Each calls fn for each AST node and its psi node, in no particular

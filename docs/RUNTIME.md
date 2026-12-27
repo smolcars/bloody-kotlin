@@ -30,7 +30,8 @@ runs inside a scope.
   without roots.
 - Typed objects carry a layout, so their numeric fields can't keep other
   objects alive. Untyped storage is scanned for anything that looks like
-  a handle. Put raw data such as filters in a byte slice.
+  a handle. Put raw data such as filters in a byte slice, and large numbers
+  such as file times that outlive a compile in text.
 - Objects boxed under a type tag must match the size and fields in the
   [shared type table](../compiler/gen/data.blood).
 - After a recovered panic, a helper thread in a scope releases its memory

@@ -31,10 +31,10 @@ class Generated(unittest.TestCase):
     def test_judge(self):
         results = {"same": ("Long 1", "Long 1"), "both": (f"{REFUSED}: x", f"{REFUSED}: y"),
                    "new": ("Long 1", "Integer 1"), "known": ("Long 1", f"{REFUSED}: z"),
-                   "gone": ("Long 1", "Long 1"), "other": ("Long 1", SLOW)}
-        known = {"known": ("Long 1", REFUSED), "gone": ("Long 1", REFUSED), "other": ("Long 1", REFUSED), "not run": ("a", "b")}
+                   "gone": ("Long 1", "Long 1"), "other": ("Long 1", SLOW), "crash": ("Long 1", "crashed: a\nb")}
+        known = {"known": ("Long 1", REFUSED), "gone": ("Long 1", REFUSED), "other": ("Long 1", REFUSED), "crash": ("Long 1", "crashed"), "not run": ("a", "b")}
         different, new, changed = judge(results, known)
-        self.assertEqual(sorted(different), ["known", "new", "other"])
+        self.assertEqual(sorted(different), ["crash", "known", "new", "other"])
         self.assertEqual(new, ["new"])
         self.assertEqual(changed, ["gone", "other"])
 

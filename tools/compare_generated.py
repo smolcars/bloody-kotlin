@@ -30,7 +30,7 @@ PRELUDE = ROOT / "tests/generated/Prelude.kt"
 KNOWN = ROOT / "tests/generated/known.tsv"
 HEADER = "program\tjetbrains\tours"
 BATCH = 50
-REFUSED, SLOW = "refused", "slow"
+REFUSED, CRASHED, SLOW = "refused", "crashed", "slow"
 LEVELS, LIMIT = 22, 10  # A call checked twice at each level takes minutes.
 COUNT = 3000
 
@@ -193,7 +193,7 @@ class Compilers:
                     left = {key: text for key, text in left.items() if key not in errors}
                 elif len(left) == 1:
                     # Slow or a crash. Neither names a line.
-                    found[next(iter(left))] = SLOW if code is None else f"crashed: {output[:300]}"
+                    found[next(iter(left))] = SLOW if code is None else f"{CRASHED}: {output[:300]}"
                     left = {}
                 else:
                     keys = list(left)
@@ -222,8 +222,8 @@ class Compilers:
 
 
 def short(outcome):
-    """The compilers word their errors differently, so only the refusal counts."""
-    return REFUSED if outcome.startswith(REFUSED) else outcome
+    """The compilers word their errors differently, and a crash names temporary files, so only the kind counts."""
+    return next((kind for kind in (REFUSED, CRASHED) if outcome.startswith(kind)), outcome)
 
 
 def read_known(path=KNOWN):

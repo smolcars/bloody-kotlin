@@ -16,12 +16,26 @@ priv struct BranchValue {
     x: rt.Iface = rt.Iface {}
     /// The block that ends in `x`, if it isn't an operand.
     block: syntax.BlockPtr = syntax.BlockPtr {}
+    /// Whether a Unit is expected of `x`, though it needn't be one. An integer literal is an
+    /// Int or a UInt then, and so are those that end the branches of an `if` or a `when`.
+    beside_unit: bool = false
 }
 
 /// An expression in the tree that the inference types.
 priv struct BranchPart {
     value: BranchValue
     result: BranchResult
+}
+
+/// What reading a tree into the inference finds.
+priv struct BranchReading {
+    parts: Vec<BranchPart> = []
+    /// Whether the inference can't stand for the type of a leaf. The old checker's type of
+    /// the tree stays then.
+    odd: bool = false
+    /// The left sides of the elvis operators around the current operand. K2 knows that they
+    /// are null there. The old checker doesn't say so, but gets such a tree right.
+    nulls: Vec<check.FlowKey> = []
 }
 
 @derive(Copy)
@@ -90,11 +104,35 @@ pub fn branches(x: rt.Iface) -> bool needs { rt.Go } {
     check.ownBranches(x) || syntax.node(x) is .NotNull(_)
 }
 
+/// What an expression that branches belongs to, while it is checked.
+@derive(Copy, Eq)
+pub enum BranchPlace {
+    /// Nothing: it is typed on its own.
+    Alone
+    /// The expression or the operator's call around it, which is typed with it.
+    Operand
+    /// A call, which has only one type that its parameter could have. As that is no
+    /// expected type, the branches don't take it.
+    Argument
+    /// A lambda that returns Unit and drops the value: it is typed on its own, and needn't
+    /// be a Unit.
+    Dropped
+    /// The end of a lambda that returns Unit, whose branches get the Unit too.
+    UnitTail
+    /// An `if` or `when` at the end of such a branch.
+    UnitBranch
+}
+
 /// Notes the operands of `x` while it is checked: they are typed with it. So is the
 /// right operand of an operator that can be overloaded, with the operator's call. Returns what
 /// was noted before.
-pub fn CheckerPtr.note_operands(c: CheckerPtr, x: rt.Iface) -> rt.Map<rt.Iface, bool> needs { rt.Go } {
+pub fn CheckerPtr.note_operands(c: CheckerPtr, x: rt.Iface) -> rt.Map<rt.Iface, BranchPlace> needs { rt.Go } {
     let before = c.branchOperands()
+    let place = before.get(x)
+    if place == .UnitTail || place == .UnitBranch {
+        c.note_unit_branches(x, place)
+        return before
+    }
     let values: Vec<BranchValue> = match syntax.node(x) {
         .If(i) => [branch_value(i.Then()), branch_value(i.Else())]
         .When(w) => branch_values(check.whenBodies(w))
@@ -110,10 +148,10 @@ pub fn CheckerPtr.note_operands(c: CheckerPtr, x: rt.Iface) -> rt.Map<rt.Iface, 
         _ => []
     }
     if !values.is_empty() {
-        c.set_branchOperands(rt.Map<rt.Iface, bool> {})
-        if before.get(x) {
+        c.set_branchOperands(rt.Map<rt.Iface, BranchPlace> {})
+        if place == .Operand || place == .Dropped {
             // `x` itself still belongs to the expression around it.
-            c.note_operand(x)
+            c.note_place(x, place)
         }
     }
     for value in values {
@@ -128,18 +166,64 @@ pub fn CheckerPtr.note_operands(c: CheckerPtr, x: rt.Iface) -> rt.Map<rt.Iface, 
 pub fn CheckerPtr.note_operand(c: CheckerPtr, x: rt.Iface) needs { rt.Go } {
     let x = check.uncheck(x)
     if check.branches(x) {
-        if c.branchOperands().is_nil() {
-            c.set_branchOperands(rt.Map.make<rt.Iface, bool>(0))
-        }
-        c.branchOperands().set(x, true)
+        c.note_place(x, .Operand)
     }
 }
 
-/// Notes that `x` is an argument that is checked with a type which its parameter could
-/// have. As that is no expected type, its branches don't take it.
+/// Notes that `x` is an argument that is checked with a type which its parameter could have.
 pub fn CheckerPtr.note_argument(c: CheckerPtr, x: rt.Iface) needs { rt.Go } {
-    c.set_branchOperands(rt.Map.make<rt.Iface, bool>(0))
-    c.branchOperands().set(check.uncheck(x), false)
+    c.set_branchOperands(rt.Map<rt.Iface, BranchPlace> {})
+    c.note_place(check.uncheck(x), .Argument)
+}
+
+/// Whether `x`, which is about to be checked, is typed on its own.
+pub fn CheckerPtr.is_whole(c: CheckerPtr, x: rt.Iface) -> bool needs { rt.Go } {
+    let place = c.branchOperands().get(x)
+    place == .Alone || place == .Argument || place == .Dropped
+}
+
+/// Notes that `x` ends a lambda that returns Unit.
+pub fn CheckerPtr.note_unit_tail(c: CheckerPtr, x: rt.Iface) needs { rt.Go } {
+    c.set_branchOperands(rt.Map<rt.Iface, BranchPlace> {})
+    c.note_place(check.uncheck(x), .UnitTail)
+}
+
+/// Notes the operands of `x`, which ends a lambda that returns Unit. As in K2, an `if` or
+/// a `when` at the end of a branch gets the Unit too.
+priv fn CheckerPtr.note_unit_branches(c: CheckerPtr, x: rt.Iface, place: BranchPlace) needs { rt.Go } {
+    c.set_branchOperands(rt.Map<rt.Iface, BranchPlace> {})
+    c.note_place(x, place)
+    if syntax.node(x) is .Binary(b) {
+        c.note_operand(b.X())
+        c.note_place(check.uncheck(b.Y()), if gets_unit(b.Y()) || is_elvis(b.Y()) { .UnitTail } else { .Dropped })
+        return
+    }
+    let bodies = if syntax.node(x) is .When(w) { check.whenBodies(w) } else { rt.Slice<syntax.BlockPtr> {} }
+    if syntax.node(x) is .If(i) {
+        bodies = bodies.push(i.Then())
+        if !i.Else().is_nil() { bodies = bodies.push(i.Else()) }
+    }
+    for i in 0i64..bodies.len() {
+        let last = check.lastExpr(bodies.at(i))
+        if last.is_nil() { continue }
+        if gets_unit(last) { c.note_place(check.uncheck(last), .UnitBranch) } else { c.note_operand(last) }
+    }
+}
+
+/// The operands of `value`, which branches as `found`.
+priv fn BranchValue.parts(value: BranchValue, found: Branching) -> Vec<BranchValue> {
+    [BranchValue { beside_unit: value.beside_unit && found.form == .Select, ..part } for part in found.operands]
+}
+
+priv fn gets_unit(x: rt.Iface) -> bool needs { rt.Go } { syntax.node(check.uncheck(x)) is .If(_) | .When(_) }
+
+priv fn is_elvis(x: rt.Iface) -> bool needs { rt.Go } { syntax.node(check.uncheck(x)) is .Binary(b) && b.Op() == syntax.ELVIS }
+
+priv fn CheckerPtr.note_place(c: CheckerPtr, x: rt.Iface, place: BranchPlace) needs { rt.Go } {
+    if c.branchOperands().is_nil() {
+        c.set_branchOperands(rt.Map.make<rt.Iface, BranchPlace>(0))
+    }
+    c.branchOperands().set(x, place)
 }
 
 /// Types the tree of `x`, which was checked as `t` in a place that expects `want`, and
@@ -152,15 +236,14 @@ pub fn CheckerPtr.branch_type(c: CheckerPtr, x: rt.Iface, want: types.Type, t: t
     if c.errs().len() != errors || t.K == types.Invalid || !c.is_closed(x) {
         return t
     }
-    // What a call infers its type variables from is typed with the call. A Unit is
-    // expected of what has no value or doesn't need one.
-    if argument && (want.K == types.Invalid || c.openArg()) || want.HasVars() || want.K == types.Unit {
+    // What a call infers its type variables from is typed with the call.
+    if argument && (want.K == types.Invalid || c.openArg()) || want.HasVars() {
         return t
     }
     let v = infer.Solver.new()
     let odd = false
     let wanted = if want.K == types.Invalid { v.system.types.nullable_any() } else { to_infer(mut v.system.types, want, mut odd) }
-    c.declare_missing(mut v.system.types)
+    c.declare_missing(mut v.system.types, mut odd)
     let passed = want.K != types.Invalid && (argument || given || c.hinted(x))
     let mode: infer.Mode = if want.K == types.Invalid {
         .Independent
@@ -169,9 +252,9 @@ pub fn CheckerPtr.branch_type(c: CheckerPtr, x: rt.Iface, want: types.Type, t: t
     } else {
         .Expected { ty: wanted }
     }
-    let parts: Vec<BranchPart> = []
-    let made = c.branch_operand(mut v, BranchValue { x }, mode, mut parts, mut odd)
-    if odd {
+    let read = BranchReading { odd }
+    let made = c.branch_operand(mut v, BranchValue { x }, mode, mut read)
+    if read.odd {
         return t
     }
     if passed {
@@ -188,21 +271,25 @@ pub fn CheckerPtr.branch_type(c: CheckerPtr, x: rt.Iface, want: types.Type, t: t
         }
         return t
     }
-    if !c.take_types(mut v, parts) {
+    if !c.take_types(mut v, read.parts) {
         return t
     }
     let known = v.precise_type_of(made)
-    if check.never_ends(x) || v.system.types.is_nothing(known) {
+    if check.jumps_away(x) || v.system.types.is_nothing(known) {
         return gen.m_Type(x)
     }
     from_infer(c, mut v.system.types, if known == v.type_of(made) { ty } else { known }) ?? gen.m_Type(x)
 }
 
-/// Reports what is wrong in the tree of `x`, a statement. `errors` is how many errors
-/// there were before it was checked. Without an expected type only an unsigned literal
-/// can fail to fit, beside a signed one. As a statement, an `if` without an `else`
-/// and a `when` that isn't exhaustive are inferred too.
-fn CheckerPtr.check_discarded(c: CheckerPtr, x: rt.Iface, errors: i64) needs { rt.Go } {
+/// Reports what is wrong in the tree of `x`, whose value is dropped. `place` is where `x`
+/// is, and `errors` how many errors there were before it was checked. Without an expected
+/// type only an unsigned literal can fail to fit, beside a signed one. An `if` without an
+/// `else` and a `when` that isn't exhaustive are inferred too, each on its own. Whether a
+/// `when` is, and so a part of the statement around it, is known only now.
+fn CheckerPtr.check_discarded(c: CheckerPtr, x: rt.Iface, place: BranchPlace, errors: i64) needs { rt.Go } {
+    if (place == .Operand || place == .UnitBranch) && c.branching(x) is .Some(_) {
+        return
+    }
     let found = match syntax.node(x) {
         .If(i) => Branching {
             form: .Select
@@ -212,15 +299,16 @@ fn CheckerPtr.check_discarded(c: CheckerPtr, x: rt.Iface, errors: i64) needs { r
         .Try(_) => Branching { form: .Try, operands: branch_values(check.valueBodies(x)) }
         _ => return
     }
-    if c.errs().len() != errors || !c.any_unsigned_literal(found.operands) || !c.are_closed(found.operands) {
+    let value = BranchValue { x, beside_unit: place == .UnitTail || place == .UnitBranch }
+    let operands = value.parts(found)
+    if c.errs().len() != errors || !c.any_unsigned_literal(operands) || !c.are_closed(operands) {
         return
     }
     let v = infer.Solver.new()
-    let parts: Vec<BranchPart> = []
-    let odd = false
-    let _ = c.branch_call(mut v, BranchValue { x }, found, .Independent, mut parts, mut odd)
+    let read = BranchReading {}
+    let _ = c.branch_call(mut v, value, found, .Independent, mut read)
     let faults = v.system.faults().to_vec()
-    if !odd && !faults.is_empty() {
+    if !read.odd && !faults.is_empty() {
         c.report_fault(mut v, x, types.UnitType.get_(), faults[0])
     }
 }
@@ -232,10 +320,10 @@ priv fn CheckerPtr.any_unsigned_literal(c: CheckerPtr, values: [BranchValue]) ->
         }
         let x = check.uncheck(value.x)
         if c.branching(x) is .Some(found) {
-            if c.any_unsigned_literal(found.operands) {
+            if c.any_unsigned_literal(value.parts(found)) {
                 return true
             }
-        } else if syntax.node(x) is .IntLit(l) && l.Unsigned() {
+        } else if !value.beside_unit && syntax.node(x) is .IntLit(l) && l.Unsigned() {
             return true
         }
     }
@@ -299,35 +387,56 @@ priv fn infers_result(call: syntax.CallPtr) -> bool needs { rt.Go } {
 }
 
 /// Reads `value`, a branching expression or a leaf, in a place with the given mode.
-priv fn CheckerPtr.branch_operand(c: CheckerPtr, mut v: infer.Solver, value: BranchValue, mode: infer.Mode, mut parts: Vec<BranchPart>, mut odd: bool) -> infer.Operand needs { rt.Go } {
+priv fn CheckerPtr.branch_operand(c: CheckerPtr, mut v: infer.Solver, value: BranchValue, mode: infer.Mode, mut read: BranchReading) -> infer.Operand needs { rt.Go } {
     if value.x.is_nil() {
         return .Value { ty: v.system.types.plain(infer.ClassId.UNIT) }
     }
     let x = check.uncheck(value.x)
     let .Some(found) = c.branching(x) else {
-        let ty = branch_leaf(mut v.system.types, x, mut odd)
-        c.declare_missing(mut v.system.types)
+        if c.is_null_here(x, read.nulls) { read.odd = true }
+        let ty = if value.beside_unit {
+            to_infer(mut v.system.types, gen.m_Type(x), mut read.odd)
+        } else {
+            branch_leaf(mut v.system.types, x, mut read.odd)
+        }
+        c.declare_missing(mut v.system.types, mut read.odd)
         return .Value { ty: v.system.types.literal_in(ty, mode) }
     }
-    c.branch_call(mut v, value, found, mode, mut parts, mut odd)
+    c.branch_call(mut v, value, found, mode, mut read)
 }
 
 /// Resolves `value`, which branches as `found`.
-priv fn CheckerPtr.branch_call(c: CheckerPtr, mut v: infer.Solver, value: BranchValue, found: Branching, mode: infer.Mode, mut parts: Vec<BranchPart>, mut odd: bool) -> infer.Operand needs { rt.Go } {
+priv fn CheckerPtr.branch_call(c: CheckerPtr, mut v: infer.Solver, value: BranchValue, found: Branching, mode: infer.Mode, mut read: BranchReading) -> infer.Operand needs { rt.Go } {
     let x = check.uncheck(value.x)
+    let parts = value.parts(found)
     let operands: Vec<infer.Operand> = []
-    for i in 0..found.operands.len() {
+    let outside = read.nulls.len()
+    for i in 0..parts.len() {
         let inner = v.system.types.operand_mode(found.form, i, mode)
-        operands.push(c.branch_operand(mut v, found.operands[i], inner, mut parts, mut odd))
+        operands.push(c.branch_operand(mut v, parts[i], inner, mut read))
+        if found.form == .Elvis && i == 0 && c.stable_key(parts[0].x) is .Some(key) { read.nulls.push(key) }
     }
+    read.nulls.truncate(outside)
     let call = v.call(found.form, operands, mode)
-    for i in 0..found.operands.len() {
-        if !found.operands[i].x.is_nil() && !branch_literal(check.uncheck(found.operands[i].x)).is_nil() {
-            parts.push(BranchPart { value: found.operands[i], result: .Literal { call, i } })
+    for i in 0..parts.len() {
+        if !parts[i].x.is_nil() && !branch_literal(check.uncheck(parts[i].x)).is_nil() {
+            read.parts.push(BranchPart { value: parts[i], result: .Literal { call, i } })
         }
     }
-    parts.push(BranchPart { value, result: .Whole { call } })
+    read.parts.push(BranchPart { value, result: .Whole { call } })
     .Call { call }
+}
+
+priv fn CheckerPtr.is_null_here(c: CheckerPtr, x: rt.Iface, nulls: [check.FlowKey]) -> bool needs { rt.Go } {
+    if nulls.is_empty() { return false }
+    let .Some(key) = c.stable_key(x) else { return false }
+    nulls.any({ other => check.FlowKey.same(key, other) })
+}
+
+/// The variable or property that `x` reads, if a check of it holds for the next read.
+priv fn CheckerPtr.stable_key(c: CheckerPtr, x: rt.Iface) -> Option<check.FlowKey> needs { rt.Go } {
+    let (found, is_stable) = c.narrowKeyOf(check.uncheck(x))
+    if is_stable { .Some(check.FlowKey { recv: found.recv, sym: found.sym }) } else { .None }
 }
 
 /// The integer literal that `x` is, or that its arithmetic of literals makes.
@@ -377,7 +486,7 @@ priv fn CheckerPtr.take_types(c: CheckerPtr, mut v: infer.Solver, parts: [Branch
 /// Whether every way through `x` jumps, once the parts of `x` have their types. It stays
 /// a Nothing, which says that the code after it never runs. `null!!` only does so if it
 /// is a Nothing in kotlinc too.
-priv fn never_ends(x: rt.Iface) -> bool needs { rt.Go } {
+priv fn jumps_away(x: rt.Iface) -> bool needs { rt.Go } {
     let x = check.uncheck(x)
     if syntax.node(x) is .Try(t) && !t.Finally().is_nil() && t.Finally().T().K == types.Nothing {
         return true
@@ -392,8 +501,8 @@ priv fn never_ends(x: rt.Iface) -> bool needs { rt.Go } {
             }
             bodies.len() > 0 && check.never(gen.m_Type(x))
         }
-        .Binary(b) => if b.Op() == syntax.ELVIS { check.never_ends(b.X()) } else { check.never(gen.m_Type(x)) }
-        .NotNull(n) => check.never_ends(n.X())
+        .Binary(b) => if b.Op() == syntax.ELVIS { check.jumps_away(b.X()) } else { check.never(gen.m_Type(x)) }
+        .NotNull(n) => check.jumps_away(n.X())
         _ => check.never(gen.m_Type(x))
     }
 }
@@ -414,7 +523,7 @@ pub fn gives_value(x: rt.Iface) -> bool needs { rt.Go } {
             false
         }
         .Binary(b) => if b.Op() == syntax.ELVIS {
-            check.gives_value(b.X()) || check.gives_value(b.Y())
+            check.gives_value(b.X()) && gen.m_Type(b.X()).K != types.Null || check.gives_value(b.Y())
         } else {
             !check.never(gen.m_Type(x))
         }
@@ -431,7 +540,7 @@ priv fn CheckerPtr.take_type(c: CheckerPtr, value: BranchValue, t: types.Type, l
         // 1!! does nothing, so what it is used for makes a value of the 1.
         t = gen.m_Type(n.X())
     }
-    if types.Type.same(was, t) || check.never_ends(x) {
+    if types.Type.same(was, t) || check.jumps_away(x) {
         return
     }
     if literal {

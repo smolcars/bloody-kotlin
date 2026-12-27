@@ -301,11 +301,14 @@ that returns one. None has a fix planned yet.
 - A class whose private extension function matches a Java interface's method
   doesn't have to implement it. Calling it throws an `AbstractMethodError`.
 - Two functions that `@JvmExposeBoxed` gives the same signature.
+- Arithmetic of unsigned literals beside a signed one: `if (c) 1u + 2u else 1`. For K2
+  `1u + 2u` is no `UInt` yet. Where a `ULong` is expected of it, JetBrains' compiles
+  some programs that then throw a `ClassCastException`.
+- An unsigned literal beside a signed one, as in `run { if (c) 1u else 300 }`, where the
+  value of a lambda decides its type.
+- `(if (d) { ... })` in parentheses at the end of a branch. JetBrains' wants an `else`.
 - A lambda that returns a lambda, where only another type fits:
   `listOf(g({ 1L }) { }, g({ { 1 } }) { })` for a `<T> g(a: () -> T, b: (T) -> Unit)`.
-- An operator with an operand that never returns: `1 + stop()` with
-  `fun stop(): Nothing`. JetBrains' says "overload resolution ambiguity between
-  candidates" and lists every `Int.plus`.
 - In a multiplatform module, an alias of an alias: `expect class Text` with
   `actual typealias Text = StringBuilder`. JetBrains' says "right-hand side of
   'actual' type alias must be a class, not another type alias".
@@ -387,6 +390,8 @@ that returns one. None has a fix planned yet.
 - A Java field of type `T.Inner` for a `T extends Outer<String>`: ours takes it
   as `T`.
 - `run { if (c) J.get() else throw e }`, also with a generic Kotlin function.
+- `run { try { when { c -> 1 } } finally { } }`, a `when` without an `else` at the end
+  of a `try` whose value is one.
 - `return` without a label in an inline function's lambda, inside an anonymous
   function.
 - `import kotlin.Int.Companion`. Importing its members works.

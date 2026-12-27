@@ -86,6 +86,9 @@ finishes the outermost branching expression,
 again from the types of its leaves. The answer replaces the types of the tree
 and of its literals. A mismatch that only the new inference sees is an error.
 The value of a statement is dropped, so its tree is only checked for errors.
+A lambda that returns `Unit` passes the `Unit` on to an `if` or `when` that ends it and
+to those that end their branches.
+An integer literal that is the value of such a branch is an `Int` or a `UInt` already.
 
 | Needed from the old checker | How |
 | --- | --- |
@@ -96,7 +99,9 @@ The value of a statement is dropped, so its tree is only checked for errors.
 | Smart casts, `when` that isn't exhaustive, `if` without `else`, conditions, `return` | The old checker decides them, as K2 does outside its solver. |
 
 A tree stays with the old checker when a leaf isn't finished: a generic call, a
-lambda, a callable reference or a collection literal. So does an argument that
+lambda, a callable reference or a collection literal. It also does if a class in it has
+a supertype that the inference has no word for, such as a raw one, and if `s` is a value to
+the right of `s ?:`, where K2 knows that it is `null`. So does an argument that
 a call still infers its type variables from or chooses an overload by, and the
 right operand of an operator that can be overloaded. The old checker keeps such a call
 half solved in its own system. Its variables and constraints would have to be
@@ -179,6 +184,24 @@ The old checker refuses these as well, so they don't stop working:
   the comparison that kotlinc accepts and that don't use an input, the engine refuses 4
   for that reason.
 - The 141 calls in it that read an `Int` where a `Long` arrives.
+
+## Still wrong with the old checker's part
+
+Programs where kotlinc disagrees with this compiler, with and without the new
+inference for branches. They come from random trees and from small programs
+written against the rules.
+
+| Program | kotlinc | Here | What it needs |
+| --- | --- | --- | --- |
+| `run { try { when { d -> 1 } } finally { } }` | accepts it | refused, the `when` isn't exhaustive | The step for lambdas: a lambda whose last statement has no value returns `Unit` |
+| `run { if (c) 1u else 300 }` | refuses it | accepted | The step for lambdas: the last expression of a lambda is joined with the call |
+| `if (c) 1u + 2u else 1`, also `1u.plus(2u)` and `1u shl 2` | refuses it | accepted | The step for calls: an operator on unsigned literals keeps an open type |
+| `if (c) 1u * 2u else l` for a `ULong`, also `l ?: (1u + 2u)` | throws a `ClassCastException` | gives a number | The same. Decide then whether to follow kotlinc |
+| `g(if (c) 1u + 2u else 3u)` for a `g(ULong)` | throws a `ClassCastException` | refused | The same |
+| `if (c) l else (if (d) s else (if (e) 1u else 300))` for a `Long` and a `String` | refuses it | accepted | K2's rule for an intersection that isn't below the upper bound, `specialResultForIntersectionType`. Not certain yet |
+| `{ if (c) { (if (d) { f() }) } }` as a `() -> Unit` | wants an `else` | accepted | The step for lambdas: a branch in parentheses is used as a value |
+| `{ (if (c) 1u else 1) ?: s }` as a `() -> Unit`, for a `String` | refuses it | accepted | The step for lambdas: the left side of a last `?:` is joined with the right one |
+| `interface A : List<@Composable () -> String>` | refuses the annotation | accepted | Nothing here, a check of annotation targets |
 
 ## Tests
 

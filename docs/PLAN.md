@@ -22,7 +22,30 @@ records the fixes to kc that are worth contributing upstream.
 
 ## Remaining work
 
-Phase 5 is under way. Phase 6 needs a go-ahead first.
+Our fixes to the checker kept breaking other Kotlin code. Of 64 regressions
+we counted, reviewers found 30 and CI none, because CI compiled no Kotlin.
+The main cause is the design inherited from Go: the checker tries a type,
+drops the errors and tries again, while other state stays changed, and each
+kind of branch and number literal has rules of its own. The work now goes in
+this order:
+
+1. [ ] **Safety net.** Run the checks on every pull request. Add Kotlin
+   conformance and the small programs to CI, then a tool that generates
+   programs and compares both compilers, and one command for the whole check
+   before a merge.
+2. [ ] **Native inference on K2's design.** Rebuild type inference in native
+   Blood, following JetBrains' K2: `if`, `when`, `try` and `?:` are ordinary
+   calls, number types stay open until the end and a failed attempt is undone
+   in full. Start with a trial on literals and branches beside the old code.
+   Switch only when it is no worse, then delete the old code.
+3. [ ] **Mechanical cleanup.** Remove trace calls, string tables, numbered
+   callbacks and generated accessors, one kind per commit. The class files
+   stay the same byte for byte.
+4. [ ] **Package-by-package rewrite**, from the leaves up.
+5. [ ] **The Go-style heap**, last.
+
+Fixes for plugins and apps are paused during the trial. Phase 6 needs a
+go-ahead first.
 
 **Phase 5 · Kotlin compatibility.** Compare language behavior, diagnostics
 and plugin support directly with JetBrains. Define new acceptance cases
@@ -69,9 +92,9 @@ before changing the pinned behavior.
   No test that JetBrains passes fails in any of the seven, except one each in
   DuckDuckGo and WordPress that mix UTC and local dates and fail in the
   evening.
-- [ ] Support more compiler plugins. Needs a go-ahead. Pika blocks all 22
-  modules left in Bluesky, kapt and All-open block WordPress, and Thunderbird
-  has a plugin of its own.
+- [ ] Support more compiler plugins. Paused, and then needs a go-ahead. Pika
+  blocks all 22 modules left in Bluesky, kapt and All-open block WordPress,
+  and Thunderbird has a plugin of its own.
 - [x] Fix the older bugs that the reviews found: errors lost while an argument
   is only being tried, wrong functions called for numbers, generic calls,
   function values and references, default values that weren't inherited, nulls
@@ -115,7 +138,8 @@ Known limits outside both phases:
 - Large modules take a lot of memory: DuckDuckGo's app module, 1,656 files,
   takes 9.3 GB.
 - The code still uses the translated [memory model](RUNTIME.md), shared
-  type tables and numbered callbacks, because Blood can't store a closure.
+  type tables and numbered callbacks. A struct can hold a plain
+  `fn(Env, ...)` beside its data on Blood 0.0.23, so the numbers can go.
 - Smaller limits are marked `shortcut:` in the source.
 
 ## Known gaps
@@ -251,13 +275,11 @@ Use at most **two sub-agents** at once, including reviewers. Allow one heavy
 build or suite at a time on the 24 GiB host. Use four Blood build workers.
 Give editing agents separate worktrees on the external drive.
 
-Push small locally verified commits to main. At each phase boundary review
-the entire phase with Claude Opus 5.6 on high and Gemini 4 Neon on high.
-Resolve findings before the closing push, with a maximum of four rounds.
+Work goes through small pull requests, merged with the full-send skill. Its
+review loop runs Astra and Gemini on high, for at most four rounds.
 
-The [Linux workflow](../.github/workflows/ci.yml) runs the native tests,
-the workspace check and the Python tests. Changes to documentation alone
-don't start it. Keep the job under 56 seconds. The last two runs, of nearly
-the same code, took 49 and 60 seconds (0.8 and 1 runner minutes), 40 and 51 of
-them for the tests and the check. Release builds, comparisons, server
-measurements and app tests stay local.
+The [Linux workflow](../.github/workflows/ci.yml) runs the native tests, the
+workspace check and the Python tests on every pull request and on `main`.
+Changes to documentation alone don't start it. The last runs took about a
+minute (one runner minute). Release builds, comparisons, server measurements
+and app tests stay local for now.

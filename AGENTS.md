@@ -74,13 +74,14 @@ when the user approves each one.
 
 ## Publish
 
-Commit verified steps directly to `main`. Check the remote tip, rebase onto
-new work and recheck before pushing. No pull requests, no force pushes.
-Fix a red `main` first. Review the complete phase with both designated
-reviewers before its closing push. Do not push during review.
+Work in small pull requests and merge them with the full-send skill. Its
+review loop, with Astra and Gemini, reviews each one. Never commit to `main`
+directly. Do not push during a round. Rebase onto the latest `main`, recheck
+what that could affect and merge only when CI is green. Force-push only your
+own branch, with `--force-with-lease`. Fix a red `main` first.
 
-CI time and cost matter. Test locally first. Use Blacksmith on Linux, macOS
-and Windows only for changes needing those checks. Run real apps locally.
-Skip docs-only changes, coalesce waiting pushes, cache expensive work and
-avoid scheduled runs. Record wall time and runner minutes. Investigate
-increases and never silently drop coverage.
+CI time and cost matter. Test locally first. Use GitHub's standard runners
+and ask the user before moving to paid ones. Run real apps locally. Skip
+docs-only changes, coalesce waiting pushes, cache expensive work and avoid
+scheduled runs. Record wall time and runner minutes. Investigate increases
+and never silently drop coverage.

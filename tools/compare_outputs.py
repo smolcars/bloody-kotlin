@@ -77,12 +77,15 @@ class Compiler:
             watch.cancel()
         if not answer["answer"] or json.loads(answer["answer"]).get("exit"):
             answer["code"] = self.close()
-        # The server shares the file's position.
+        return dict(answer, err=self.errors())
+
+    def errors(self):
+        """What the server wrote to stderr since the last call. It shares the file's position."""
         err = os.pread(self.stderr.fileno(), os.fstat(self.stderr.fileno()).st_size - self.read, self.read)
         self.read += len(err)
-        if "code" in answer:
+        if self.server is None:
             self.stderr.close()
-        return dict(answer, err=text(err))
+        return text(err)
 
     def close(self):
         server, self.server = self.server, None
@@ -169,9 +172,9 @@ def serve_pair(compilers, results, args):
             sys.stdout.flush()
             if "code" in answer:
                 return answer["code"]
-    codes = [compiler.close() for compiler in compilers]
-    if any(codes):
-        raise ValueError(f"The servers ended with {codes}")
+    ends = [(compiler.close(), compiler.errors()) for compiler in compilers if compiler.server]
+    if any(end != (0, "") for end in ends):
+        raise ValueError(f"The servers ended with {ends}")
     return 0
 
 
@@ -180,7 +183,9 @@ def servers_end(proxy, scratch, stdlib):
     source = scratch / "A.kt"
     source.write_text("fun a() = 1\n")
     line = json.dumps(["-d", str(scratch / "a"), "-cp", str(stdlib), str(source)]) + "\n"
-    subprocess.run([proxy, "-serve"], input=line * 5, stdout=subprocess.DEVNULL, text=True, check=True)
+    answers = subprocess.run([proxy, "-serve"], input=line * 5, stdout=subprocess.PIPE, text=True, check=True).stdout
+    if answers.count("\n") != 5:
+        raise ValueError(f"The servers ended early: {answers}")
 
 
 def modules(folders, compilers, results, scratch, jobs):
@@ -248,7 +253,6 @@ def main():
         command = [sys.executable, Path(__file__).resolve(), "--stand-in", old, new, results]
         proxy.write_text(f'#!/bin/sh\nexec {shlex.join(map(str, command))} "$@"\n')
         proxy.chmod(0o700)
-        servers_end(proxy, Path(scratch), Path(env["KOTLIN_HOME"]) / "lib/kotlin-stdlib.jar")
         cases = subprocess.run([sys.executable, Path(__file__).with_name("compare_cases.py"), "--compiler", proxy,
                                 "-j", str(args.jobs)], stdout=subprocess.PIPE, text=True)
         print("\n".join(line for line in cases.stdout.splitlines() if not line.startswith("ok ")), flush=True)
@@ -259,7 +263,8 @@ def main():
             jobs = max(1, args.jobs // len(CASES))
             with ThreadPoolExecutor(min(args.jobs, len(CASES))) as pool:
                 list(pool.map(lambda mode: run_suite(mode, pair, env, lib, kotlin, Path(scratch), results, jobs), CASES))
-    different = summary(results)
+        different = summary(results)
+        servers_end(proxy, Path(scratch), Path(env["KOTLIN_HOME"]) / "lib/kotlin-stdlib.jar")
     if digests != (digest(old), digest(new)):
         raise ValueError("A build changed during the comparison")
     if args.kotlin:

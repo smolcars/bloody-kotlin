@@ -1,6 +1,7 @@
 import contextlib
 import json
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -99,14 +100,14 @@ class Outputs(unittest.TestCase):
         self.assertEqual([compiler.request(line).get("code") for _ in range(5)], [None] * 4 + [2])
 
     def test_crash_at_the_end(self):
-        crashing = self.compiler("new")
-        crashing.write_text(crashing.read_text() + "sys.exit(2)\n")
         proxy = self.root / "proxy"
-        for new, fails in ((self.compiler("old"), False), (crashing, True)):
-            proxy.write_text(f'#!/bin/sh\nexec {sys.executable} {compare_outputs.__file__} --stand-in '
-                             f'{self.compiler("old")} {new} {self.results} "$@" 2>/dev/null\n')
+        for end in ("", "sys.exit(2)\n", "print('late', file=sys.stderr)\n"):
+            new = self.compiler("new")
+            new.write_text(new.read_text() + end)
+            command = [sys.executable, compare_outputs.__file__, "--stand-in", self.compiler("old"), new, self.results]
+            proxy.write_text(f'#!/bin/sh\nexec {shlex.join(map(str, command))} "$@" 2>/dev/null\n')
             proxy.chmod(0o700)
-            with self.assertRaises(subprocess.CalledProcessError) if fails else contextlib.nullcontext():
+            with self.assertRaises(subprocess.CalledProcessError) if end else contextlib.nullcontext():
                 compare_outputs.servers_end(proxy, self.root, self.root)
         with self.assertRaisesRegex(ValueError, "servers ended"):
             summary(self.results)

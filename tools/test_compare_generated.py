@@ -43,10 +43,11 @@ class Generated(unittest.TestCase):
         class Fake(Compilers):
             def compile(self, binary, source, out):
                 lines = source.read_text().splitlines()
-                refused = [i for i, line in enumerate(lines, 1) if "bad" in line]
+                self.keys = [line.split()[1][1:] for line in lines if line.startswith("class T")]
+                refused = [i for i, line in enumerate(lines, 1)
+                           if "bad" in line or "alone" in line and len(self.keys) == 1]
                 if refused:
                     return 1, f"/x/Main.kt:{refused[0]}:5: no\n/x/Main.kt:1:1: warning: w"
-                self.keys = [line.split()[1][1:] for line in lines if line.startswith("class T")]
                 together = all(any(word in line for line in lines) for word in ("left", "right"))
                 if len(self.keys) == 1 and any("slow" in line for line in lines):
                     return None, SLOW
@@ -61,9 +62,11 @@ class Generated(unittest.TestCase):
                 found = fake.outcomes("ours", "prelude", {0: "good", 1: "bad", 2: "crash", 3: "good"})
                 together = fake.outcomes("ours", "prelude", {0: "good", 1: "left", 2: "right"})
                 mixed = fake.outcomes("ours", "prelude", {0: "left slow", 1: "right"})
+                alone = fake.outcomes("ours", "prelude", {0: "left alone", 1: "right"})
         self.assertEqual(found, {0: "Long  1; | Long  2;", 1: f"{REFUSED}:\tno", 2: "crashed:\tpanic", 3: "Long  1; | Long  2;"})
         self.assertEqual(judge({"p": ("refused: a", "refused: b")}, {})[1], ["p"])
         self.assertEqual(mixed, {0: SLOW, 1: "crashed:\tpanic"})
+        self.assertEqual(alone, {0: f"{REFUSED}:\tno", 1: "crashed:\tpanic"})
         self.assertEqual([key for key, outcome in together.items() if outcome == "crashed:\tpanic"], [1])
 
     def test_outcomes_of_nesting(self):

@@ -202,7 +202,7 @@ class Compilers:
                 kinds = {key: short(parts.get(key, "")) for key in keys}
                 if short(whole) not in kinds.values():
                     # Only the statements together do it. Tell it at the first that doesn't fail in another way.
-                    parts[next((key for key in keys if kinds[key] not in (SLOW, CRASHED)), keys[0])] = whole
+                    parts[next((key for key in keys if kinds[key] not in (REFUSED, SLOW, CRASHED)), keys[0])] = whole
                 return {**found, **parts}
             if left:
                 printed = {key: [] for key in left}

@@ -1,9 +1,10 @@
 // Methods whose names have the characters that start and end a descriptor's parameters.
-interface Op<T, R> { fun `go(I)`(t: T, l: Long): R; fun `x()`(t: T, i: Int = 7): Any? = "$t$i"; val `p()`: T; fun `d(x`(t: T): Any? = t }
+interface Op<T, R> { fun `go(I)`(t: T, l: Long): R; fun `x()`(t: T, i: Int = 7): Any? = "$t$i"; val `p()`: T; fun `d(x`(t: T): Any? = t; fun `f(VL`(t: T): R }
 open class Plus(override val `p()`: String) : Op<String, String> {
     override fun `go(I)`(t: String, l: Long): String = t + l
     override fun `x()`(t: String, i: Int): String = "plus" + super.`x()`(t, i)
     override fun `d(x`(t: String): String = "$t!"
+    override fun `f(VL`(t: String): String = "f$t"
 }
 @JvmInline value class Meters(val m: Long)
 abstract class Middle<T> { open fun `m)V`(t: T): Any? = t; open fun `m(J)V`(m: Meters?): Any? = m }
@@ -22,7 +23,7 @@ fun shape(c: Class<*>) = c.declaredMethods.map { "${it.modifiers} $it" }.sorted(
 
 fun main() {
     val op: Op<String, String> = Plus("p")
-    println(op.`go(I)`("a", 1L)); println(op.`x()`("b")); println(op.`p()`); println(op.`d(x`("c"))
+    println(op.`go(I)`("a", 1L)); println(op.`x()`("b")); println(op.`p()`); println(op.`d(x`("c")); println(op.`f(VL`("d"))
     val m: Middle<Long> = Last()
     println(m.`m)V`(4L)); println(m.`m(J)V`(null))
     val b: Builder = Final()

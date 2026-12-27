@@ -210,7 +210,7 @@ These valid programs are refused. The old checker accepts those marked "main".
 - [ ] The same with `if (c) first(empty()) else first(empty())`, which the old checker
       doesn't compile either.
 - [ ] Lambdas whose parameters only the body determines, as in `buildList { add(1) }`.
-- [ ] Callable references, raw and dynamic types and `@NoInfer`, see "Left out for now".
+- [ ] Raw and dynamic types and `@NoInfer`, see "Left out for now".
 - [ ] A call with two lambdas, of which one is passed for a type variable and the other
       decides between the overloads.
 - [ ] A lambda without a written type for a `F<*>` with a

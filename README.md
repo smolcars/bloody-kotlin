@@ -120,7 +120,7 @@ not support.
 
 ## Build the compiler
 
-Put [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23),
+Put [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25),
 Clang and Python 3.9 or later on `PATH`. Set `BLOODY_KOTLIN_WORK` to an
 existing absolute directory on a mounted external volume. Then run this
 from the checkout.

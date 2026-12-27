@@ -60,7 +60,7 @@ run `blood build --self-profile` and read the line `access`.
 
 ## Closures
 
-Blood 0.0.23 can pass a closure on but not store one. Replace a callback in a
+Blood 0.0.25 can pass a closure on but not store one. Replace a callback in a
 struct by an enum with a case for each, as `Lvalue` in
 [codegen](../compiler/codegen/lvalue.blood) does. Some structs still hold an
 `rt.Func`, a number that a table turns into a function.

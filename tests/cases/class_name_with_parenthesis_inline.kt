@@ -20,6 +20,12 @@ interface Two<A, B>
 inline fun fold(a: `A)J`, l: Long = 2L, body: (`A)J`, Long) -> Long = { x, y -> x.v + y }): Long = body(a, l)
 inline fun `A)J`.scaled(by: Long = 3L, then: (Long) -> Long = { it }): Long = then(v * by)
 inline fun <reified T> kind(a: `A)J`, l: Long = 1L): String = "${(a as Any) is T} ${T::class.java.name} $l"
-inline fun <reified T> holder(t: T, a: `A-TT`): Any = object : Two<T, `A-TT`> { fun both(t: T, a: `A-TT`): List<T>? = null; override fun toString() = T::class.java.name }
+inline fun <reified T> holder(t: T, a: `A-TT`): Any = object : Two<T, `A-TT`> {
+    fun both(t: T, a: `A-TT`): List<T>? = null
+    fun more(i: Int, a: `A-TT`, l: Long, t: T, d: DoubleArray, u: T): List<T>? = null
+    fun <U : T> bound(u: U, i: Int, t: List<T>): Two<in T, out U>? = null
+    // Not a signature.
+    override fun toString() = T::class.java.name + " (TT;"
+}
 inline fun shared(a: `A)J`, l: Long = 1L, crossinline body: (Long) -> String): String { val r = object { fun go(b: `A)J`, m: Long) = body(b.v + m) }; return r.go(a, l) }
 class Tools(val n: Long) { inline fun use(a: `A)J`, l: Long = n, f: (`A)J`) -> Long = { it.v.toLong() }): Long = f(a) + l }

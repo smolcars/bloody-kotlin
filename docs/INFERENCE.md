@@ -64,6 +64,7 @@ Types live in one arena and equal types have equal IDs. Nothing is on the
 | [openlambdas](../compiler/infer/openlambdas.blood) | `PostponedArgumentInputTypesResolver.kt`, `CheckLambdaAgainstTypeVariableContradiction` in `ResolutionStages.kt` |
 | [interfaces](../compiler/infer/interfaces.blood) | `FirSamResolver.kt`, `ArgumentCheckingProcessor.kt`, `CheckArguments.kt` |
 | [overloads](../compiler/infer/overloads.blood) | `ConeOverloadConflictResolver.kt`, `FlatSignature.kt` |
+| [byresult](../compiler/infer/byresult.blood) | `FirOverloadByLambdaReturnTypeResolver.kt` |
 | [emptiness](../compiler/infer/emptiness.blood) | `EmptyIntersectionTypeChecker.kt`, `CheckIncompatibleTypeVariableUpperBounds` in `ResolutionStages.kt` |
 
 ## Boundary with the old checker
@@ -78,7 +79,7 @@ that is still open. When the outermost call is done, `declared_type_of` and
 | --- | --- |
 | Supertypes, variance and bounds | Declared before anything is inferred, as `Types.next_missing` asks for them. Inference never calls the checker back. |
 | Types | Converted on the way in and out. The old checker's own handle is kept beside each ID, so a type that didn't change comes back as the same one. |
-| Lambdas | A lambda that is an argument goes to `Solver.invoke` or `Solver.choose`. Anywhere else it goes to `Solver.lambda_alone`, which gives the call that solves it. In a branch it is then passed on as an operand, and `Solver.uses_unlisted` has to be called before if its body uses `it`, `this` or a context parameter. The body isn't checked again. Before checking a body, `Solver.receivers` says which of its parameters are `this`. |
+| Lambdas | A lambda that is an argument goes to `Solver.invoke` or `Solver.choose`. Anywhere else it goes to `Solver.lambda_alone`, which gives the call that solves it. In a branch it is then passed on as an operand, and `Solver.uses_unlisted` has to be called before if its body uses `it`, `this` or a context parameter. The body isn't checked again. Before checking a body, `Solver.receivers` says which of its parameters are `this`. If `Solver.choose` finds several functions, `Solver.contest` can ask for the body first, and `Solver.decide` chooses by its values. |
 | Smart casts, `when` that isn't exhaustive, `if` without `else` | The old checker decides them, as K2 does outside its solver. |
 
 The hard part is an operand that is itself a generic call, such as
@@ -168,6 +169,8 @@ wrong until calls, overloads and lambdas are solved in the same system.
 - kotlinc finds no error in `val f: (Int, String) -> Any? = if (c) g else { { 1 } }`
   for a `g` with a receiver, though the lambda has no parameters, and then crashes
   while it generates code. The engine refuses it.
+- kotlinc refuses `f { return@f }` for an `f` that takes a `() -> Unit?`, but not if
+  the result of the lambda chooses that `f` among several. The engine refuses both.
 
 ## Tests
 

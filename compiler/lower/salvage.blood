@@ -1,0 +1,162 @@
+/// What a recovering lowering keeps of statements and branches that it leaves out, as FIR does.
+namespace lower
+
+/// Notes the error of a statement and that it is left out. Adds what is kept of it to the statements.
+pub fn Lowerer.lost_statement(mut l: Lowerer, n: psi.NodeRef, refused: Refused, before: rt.Slice<rt.Iface>) -> rt.Slice<rt.Iface> needs { rt.Go } {
+    l.note(refused)
+    // An error about something that is missing is at the end of the file. It belongs to the statement.
+    let last = l.errors.len() - 1
+    if is_before(l.end(n), l.errors.at(last).Pos()) {
+        let error = syntax.ErrorPtr.new_(l.errors.at(last).get_())
+        error.set_Pos(l.position(n))
+        l.errors.set(last, error)
+    }
+    l.lose(n)
+    let statements = before
+    let name = n.kid(.Identifier)
+    if n.kind() == .Property && name.Valid() { statements = statements.push(l.lost_variable(n, name).as_node()) }
+    l.salvage(n, statements)
+}
+
+priv fn is_before(a: syntax.Pos, b: syntax.Pos) -> bool { a.Line < b.Line || (a.Line == b.Line && a.Col < b.Col) }
+
+/// A local variable whose declaration is left out, so that its uses resolve. It has a value of no type, which the checker says nothing about.
+priv fn Lowerer.lost_variable(mut l: Lowerer, n: psi.NodeRef, name: psi.NodeRef) -> syntax.VarStmtPtr needs { rt.Go } {
+    let keyword = either(n.kid(.VarKeyword), n.kid(.ValKeyword))
+    syntax.VarStmtPtr.new_(syntax.VarStmt {
+        P: l.position(either(keyword, name)), Name: ident(name), Mutable: keyword.kind() == .VarKeyword, Type: l.invalid_type(name),
+        Init: syntax.Invalid(l.position(name)),
+    })
+}
+
+/// The branch in the place of one with a syntax error, so that the `when` keeps the others. Its condition and its value have no type.
+pub fn Lowerer.lost_branch(mut l: Lowerer, n: psi.NodeRef) -> syntax.WhenBranchPtr needs { rt.Go } {
+    let at = l.position(n)
+    // Only the last one can be an `else`.
+    let is_else = n.has(.ElseKeyword) && !kid_after(n, .WhenEntry).Valid()
+    let branch = syntax.WhenBranchPtr.new_(syntax.WhenBranch { P: at, Else: is_else })
+    if !is_else { branch.set_Conds(rt.slice_of<syntax.WhenCond>([syntax.WhenCond { X: syntax.Invalid(at) }])) }
+    branch.set_Body(block_of(expression_statement(syntax.Invalid(at)), at))
+    branch.Body().set_LostJump(has_jump(n))
+    branch
+}
+
+/// Adds the expressions in a node that is left out to the statements, so that they are checked: of
+/// `text.map Any?::toString`, the `map` of `text.map`. FIR keeps them too, around error expressions. Only those that can
+/// be lowered on their own and don't depend on what is around them: no selector, callee or jump, and nothing in a lambda
+/// or a declaration, which has names of its own. The errors of lowering them are dropped, because the ones of the node are
+/// reported already.
+pub fn Lowerer.salvage(mut l: Lowerer, n: psi.NodeRef, before: rt.Slice<rt.Iface>) -> rt.Slice<rt.Iface> needs { rt.Go } {
+    let statements = before
+    for part in n.kids() {
+        if part.is_one_of(NOT_SALVAGED) || is_conditional(part) || changes_flow(part) { continue }
+        if !is_salvageable(part) {
+            statements = l.salvage(part, statements)
+            continue
+        }
+        let (errors, reports) = (l.errors.len(), l.reports.errors().len())
+        let lowered = try l.checked_expression(part)
+        l.errors = l.errors.sub(0, errors)
+        l.reports.set_errors(l.reports.errors().sub(0, reports))
+        statements = match lowered {
+            .Ok(expression) => statements.push(expression_statement(expression))
+            .Err(_) => l.salvage(part, statements)
+        }
+    }
+    statements
+}
+
+/// Adds the arguments of references without parentheses, `::foo(x)`, to the statements. kotlinc's parser takes them for an error in the
+/// reference, which is left out, and FIR resolves them all the same.
+pub fn Lowerer.reference_arguments(mut l: Lowerer, n: psi.NodeRef, before: rt.Slice<rt.Iface>) -> rt.Slice<rt.Iface> needs { rt.Go } {
+    let statements = before
+    let errors = l.error_elements
+    let index = l.first_error(n.ID() + 1)
+    while index < errors.len() && errors.at(index) < n.SubtreeEnd() {
+        let error = l.tree.Node(errors.at(index))
+        index += 1
+        if !is_reference_tail(error) { continue }
+        let arguments = error.kid(.ValueArgumentList)
+        if arguments.Valid() { statements = l.salvage(arguments, statements) }
+        while index < errors.len() && errors.at(index) < error.SubtreeEnd() { index += 1 }
+    }
+    statements
+}
+
+/// An expression without syntax errors.
+priv fn Lowerer.checked_expression(mut l: Lowerer, n: psi.NodeRef) -> rt.Iface needs { rt.Go } fails { Refused } {
+    l.syntax_error(n)?
+    l.expression(n)?
+}
+
+/// Has names of its own, runs only if something else does, or is no code.
+priv const NOT_SALVAGED: psi.Kinds = psi.Kinds.of([
+    .LambdaExpression, .FunctionLiteral, .Fun, .Class, .ObjectLiteral, .ObjectDeclaration, .Property, .TypeReference,
+    .Typealias, .Return, .Throw, .Break, .Continue, .OperationReference, .LabelQualifier, .TypeArgumentList, .ModifierList,
+    .DestructuringDeclaration, .ThisExpression, .SuperExpression, .For, .While, .DoWhile, .Body, .Block, .Then, .Else,
+    .WhenEntry, .Catch, .Finally,
+])
+
+priv const SALVAGED: psi.Kinds = psi.Kinds.of([
+    .CallExpression, .DotQualifiedExpression, .SafeAccessExpression, .ReferenceExpression, .CallableReferenceExpression,
+    .BinaryExpression, .BinaryWithType, .Parenthesized, .PrefixExpression, .PostfixExpression, .ArrayAccessExpression,
+    .IsExpression, .ClassLiteralExpression,
+])
+
+/// Gives a meaning to the expressions in it.
+priv const NAMING_PARENTS: psi.Kinds = psi.Kinds.of([
+    .CallExpression, .CallableReferenceExpression, .ClassLiteralExpression, .UserType, .LabeledExpression,
+    .ValueArgumentName, .ImportDirective, .PackageDirective,
+])
+
+/// Whether a node is an expression that stands on its own: no selector, no callee, no name of something else.
+priv fn is_salvageable(n: psi.NodeRef) -> bool needs { rt.Go } {
+    let parent = n.Parent()
+    if !n.is_one_of(SALVAGED) || parent.is_one_of(NAMING_PARENTS) { return false }
+    let has_selector = parent.kind() is .DotQualifiedExpression | .SafeAccessExpression | .ArrayAccessExpression
+    !has_selector || parent.first_kid() == n
+}
+
+/// Whether a node is the right side of `&&`, `||` or `?:`.
+priv fn is_conditional(n: psi.NodeRef) -> bool needs { rt.Go } {
+    let parent = n.Parent()
+    parent.kind() == .BinaryExpression && parent.first_kid() != n && (operator(parent) is .Andand | .Oror | .Elvis)
+}
+
+priv const JUMPS: psi.Kinds = psi.Kinds.of([.Return, .Throw, .Break, .Continue])
+
+/// Operators after which the code knows more about a variable
+priv const FLOW_OPERATORS: psi.Kinds = psi.Kinds.of([
+    .Exclexcl, .AsKeyword, .AsSafe, .Eq, .Pluseq, .Minuseq, .Multeq, .Diveq, .Perceq, .Plusplus, .Minusminus,
+])
+
+/// Whether a node has something that changes what the code after it knows: `x!!`, `x as T`, an assignment or a jump. An
+/// operator counts only in an operation: not the `=` of a named argument, and not one in an error element.
+priv fn changes_flow(n: psi.NodeRef) -> bool needs { rt.Go } {
+    if n.is_one_of(JUMPS) { return true }
+    if n.is_one_of(FLOW_OPERATORS) { return n.Parent().kind() == .OperationReference }
+    if n.kind() is .LambdaExpression | .ObjectLiteral { return false }
+    let part = n.first_kid()
+    while part.Valid() {
+        if changes_flow(part) { return true }
+        part = part.next_kid()
+    }
+    false
+}
+
+/// Whose jumps are their own
+priv const OWN_JUMPS: psi.Kinds = psi.Kinds.of([
+    .LambdaExpression, .FunctionLiteral, .Fun, .Class, .ObjectLiteral, .ObjectDeclaration,
+])
+
+/// Whether a node has a `return` or a `throw` outside of lambdas and local declarations.
+pub fn has_jump(n: psi.NodeRef) -> bool needs { rt.Go } {
+    if n.kind() is .Return | .Throw { return true }
+    if n.is_one_of(OWN_JUMPS) { return false }
+    let part = n.first_kid()
+    while part.Valid() {
+        if has_jump(part) { return true }
+        part = part.next_kid()
+    }
+    false
+}

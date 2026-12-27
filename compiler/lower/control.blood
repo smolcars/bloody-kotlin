@@ -1,0 +1,236 @@
+/// `if`, `when` and `try`.
+namespace lower
+
+pub fn Lowerer.if_(mut l: Lowerer, n: psi.NodeRef) -> rt.Iface needs { rt.Go } fails { Refused } {
+    let made = syntax.IfPtr.new_(syntax.If { exprBase: l.base(n) })
+    let condition = n.kid(.Condition)
+    let error = n.kid(.ErrorElement)
+    let is_missing = l.recovering && !condition.Valid() && is_missing_condition(error)
+    made.set_Cond(if is_missing { syntax.Invalid(l.position(error)) } else { l.expression(expression_in(condition))? })
+    let then = n.kid(.Then)
+    if !then.Valid() { fail l.refused_at(l.end(n), "expected an expression") }
+    made.set_Then(l.body(then)?)
+    let else_ = n.kid(.Else)
+    if else_.Valid() {
+        made.set_Else(l.body(else_)?)
+    } else if n.has(.ElseKeyword) {
+        fail l.refused_at(l.end(n.kid(.ElseKeyword)), "expected an expression")
+    }
+    made.as_node()
+}
+
+pub fn Lowerer.when(mut l: Lowerer, n: psi.NodeRef) -> rt.Iface needs { rt.Go } fails { Refused } {
+    let made = syntax.WhenPtr.new_(syntax.When { exprBase: l.base(n) })
+    if n.has(.Lpar) { l.subject(made, n)? }
+    let entry = n.kid(.WhenEntry)
+    while entry.Valid() {
+        let branch = match try l.checked_branch(made, entry) {
+            .Ok(branch) => branch
+            .Err(refused) => {
+                if !l.recovering { fail refused }
+                l.drop(entry, refused)
+                l.lost_branch(entry)
+            }
+        }
+        l.record(branch.as_node(), entry)
+        made.set_Branches(made.Branches().push(branch))
+        entry = kid_after(entry, .WhenEntry)
+    }
+    if !n.has(.Rbrace) { l.missing_brace(n)? }
+    made.as_node()
+}
+
+/// What is in the parentheses of a `when`.
+priv fn Lowerer.subject(mut l: Lowerer, made: syntax.WhenPtr, n: psi.NodeRef) needs { rt.Go } fails { Refused } {
+    let destructuring = n.kid(.DestructuringDeclaration)
+    let variable = n.kid(.Property)
+    if destructuring.has(.Eq) {
+        // As in kotlinc, the subject is the declaration, of type `Unit`, without its names.
+        l.report(l.position(destructuring), ILLEGAL_SUBJECT_ENTRIES)
+        let value = l.expression(expression_after(destructuring, .Eq))?
+        let at = syntax.StartPos(value)
+        let unit = syntax.TypeRefPtr.new_(syntax.TypeRef { P: at, Known: types.UnitType })
+        made.set_Subject(syntax.AsPtr.new_(syntax.As { exprBase: base_at(at), X: value, Ref: unit }).as_node())
+    } else if variable.Valid() {
+        l.subject_variable(made, variable)?
+    } else {
+        made.set_Subject(l.expression(expression_in(n))?)
+    }
+}
+
+priv const ILLEGAL_SUBJECT: str = "illegal variable declaration in 'when' subject; only 'val' variables with initializers are allowed"
+priv const ILLEGAL_SUBJECT_ENTRIES: str = "illegal variable declaration in 'when' subject: destructuring declaration; only 'val' variables with initializers are allowed"
+
+/// `when (val x = e)`
+priv fn Lowerer.subject_variable(mut l: Lowerer, made: syntax.WhenPtr, n: psi.NodeRef) needs { rt.Go } fails { Refused } {
+    let name = n.kid(.Identifier)
+    // `val y: Any` or `val y by lazy { 1 }`
+    let has_no_value = !n.has(.Eq) && name.Valid()
+    let (annotations, has_modifiers) = l.subject_annotations(n.kid(.ModifierList))?
+    if has_modifiers || n.has(.VarKeyword) || has_no_value {
+        let is_unknown = (n.has(.TypeReference) && n.has(.Dot)) || (!has_no_value && !n.has(.Eq))
+        if is_unknown { fail l.refused(n, "unexpected declaration in 'when' subject") }
+        // As in kotlinc, the variable is declared all the same.
+        l.report(l.position(n), ILLEGAL_SUBJECT)
+    }
+    let dot = name.previous_kid()
+    let receiver = if name.Valid() && dot.kind() == .Dot { dot.previous_kid() } else { psi.NodeRef {} }
+    let has_receiver = receiver.kind() == .TypeReference
+    if has_receiver {
+        // `val Int.a = e`: K2 declares no `a`.
+        l.report(l.position(receiver), "local extension properties are not allowed")
+    } else if name.Valid() {
+        made.set_SubjVar(ident(name))
+        made.set_SubjVarP(l.position(name))
+        made.set_SubjUnnamed(name.Text().is("_"))
+    } else if is_unnamed_subject(n) {
+        l.report(l.position(n.kid(.ErrorElement)), "expecting property name or receiver type")
+    }
+    if l.is_recording() {
+        l.record(rt.Iface { t: typeid.T_lower_WhenSubject, k: 3, d: rt.Ptr.new<WhenSubject>(WhenSubject { When: made }).h.to_u64() }, n)
+    }
+    if !has_receiver {
+        if n.has(.TypeReference) { made.set_SubjType(l.type_reference(n.kid(.TypeReference))?) } else if has_no_value { l.report(l.position(name), UNTYPED_VARIABLE) }
+    }
+    // As in kotlinc, a delegate gives the subject no value.
+    made.set_Subject(if has_no_value { syntax.Invalid(l.position(n)) } else { l.expression(expression_after(n, .Eq))? })
+    l.annotate(made.Subject(), annotations)
+}
+
+/// The annotations of the variable, and whether it has other modifiers, which are errors.
+priv fn Lowerer.subject_annotations(mut l: Lowerer, list: psi.NodeRef) -> (rt.Slice<syntax.Annotation>, bool) needs { rt.Go } fails { Refused } {
+    let none = rt.Slice<syntax.Annotation> {}
+    let first = list.first_kid()
+    if first.kind() == .ContextParameterList && !first.next_kid().Valid() {
+        // As in kotlinc, only the context parameters are reported.
+        l.report(l.position(list), NO_CONTEXTS)
+        return (none, false)
+    }
+    for modifier in list.kids() { if !(modifier.kind() is .AnnotationEntry | .Annotation) { return (none, true) } }
+    (l.annotations_of(list)?, false)
+}
+
+/// A branch without syntax errors, if the lowering is recovering. Otherwise nothing has any.
+priv fn Lowerer.checked_branch(mut l: Lowerer, when_: syntax.WhenPtr, n: psi.NodeRef) -> syntax.WhenBranchPtr needs { rt.Go } fails { Refused } {
+    if l.recovering { l.syntax_error(n)? }
+    l.branch(when_, n)?
+}
+
+priv fn Lowerer.branch(mut l: Lowerer, when_: syntax.WhenPtr, n: psi.NodeRef) -> syntax.WhenBranchPtr needs { rt.Go } fails { Refused } {
+    let made = syntax.WhenBranchPtr.new_(syntax.WhenBranch { P: l.position(n), Else: n.has(.ElseKeyword) })
+    let has_subject = !when_.Subject().is_nil()
+    let part = n.first_kid()
+    while part.Valid() {
+        match part.kind() {
+            .WhenConditionInRange | .WhenConditionIsPattern | .WhenConditionExpression => {
+                let condition = l.condition(part, has_subject)?
+                if made.Conds().len() > 0 && !has_subject { l.report_comma(part) }
+                made.set_Conds(made.Conds().push(condition))
+            }
+            .WhenEntryGuard => made.set_Guard(l.expression(expression_in(part))?)
+            _ => {}
+        }
+        part = part.next_kid()
+    }
+    if l.recovering && !n.has(.Arrow) {
+        // `is A, is B` without an arrow: as FIR, a branch without a value.
+        let at = l.end(n)
+        made.set_Body(block_of(expression_statement(syntax.Invalid(at)), at))
+        return made
+    }
+    let body = expression_after(n, .Arrow)
+    if !body.Valid() { fail l.refused_at(l.end(n), "expected an expression") }
+    made.set_Body(l.body_of(body)?)
+    made
+}
+
+/// `in x`, `is T` or `x`
+priv fn Lowerer.condition(mut l: Lowerer, n: psi.NodeRef, has_subject: bool) -> syntax.WhenCond needs { rt.Go } fails { Refused } {
+    if n.kind() == .WhenConditionIsPattern {
+        let keyword = n.first_kid()
+        let type_ = l.type_reference(n.kid(.TypeReference))?
+        return syntax.WhenCond { Is: keyword.kind() == .IsKeyword, NotIs: keyword.kind() == .NotIs, P: l.position(keyword), Type: type_ }
+    }
+    let condition = syntax.WhenCond {}
+    if n.kind() == .WhenConditionInRange {
+        condition.In = operator(n) == .InKeyword
+        condition.NotIn = !condition.In
+        condition.P = l.position(op_of(n))
+    } else if l.recovering && has_nothing(n) {
+        // `-> {}`: as FIR, a condition of no type.
+        condition.X = syntax.Invalid(l.position(n.first_kid()))
+        return condition
+    }
+    let value = expression_in(n)
+    condition.X = l.expression(value)?
+    if has_subject {
+        // The checker decides about `a && b`.
+        condition.Confusing = is_confusing_and(value)
+        if !condition.Confusing && is_confusing(value) {
+            l.report(l.position(value), "confusing branch condition: wrap it in parentheses, or use a guard (if)")
+        }
+    }
+    condition
+}
+
+/// Reports the comma before a condition of a `when` without a subject.
+priv fn Lowerer.report_comma(mut l: Lowerer, condition: psi.NodeRef) needs { rt.Go } {
+    let comma = condition.previous_kid()
+    // `a, , b`
+    if is_when_entry_error(comma) { comma = comma.previous_kid() }
+    if comma.kind() != .Comma { return }
+    l.report(l.position(comma), "deprecated syntax: use '||' instead of commas in a when-condition for 'when' without an argument")
+}
+
+pub fn Lowerer.try_(mut l: Lowerer, n: psi.NodeRef) -> rt.Iface needs { rt.Go } fails { Refused } {
+    let body = l.block(n.kid(.Block))?
+    let made = syntax.TryPtr.new_(syntax.Try { exprBase: l.base(n), Body: body })
+    for part in n.kids() {
+        match part.kind() {
+            .Catch => made.set_Catches(made.Catches().push(l.catch_(part)?))
+            .Finally => made.set_Finally(l.block(part.kid(.Block))?)
+            _ => {}
+        }
+    }
+    if made.Catches().len() == 0 && made.Finally().is_nil() {
+        fail l.refused_at(made.P(), "'try' must have at least one 'catch' or 'finally' block")
+    }
+    made.as_node()
+}
+
+priv fn Lowerer.catch_(mut l: Lowerer, n: psi.NodeRef) -> syntax.CatchPtr needs { rt.Go } fails { Refused } {
+    let parameter = n.kid(.ValueParameterList).kid(.ValueParameter)
+    if !parameter.Valid() { fail l.refused_at(l.end(n), "expected a name") }
+    let made = syntax.CatchPtr.new_(syntax.Catch { P: l.position(n), Name: ident(parameter.kid(.Identifier)) })
+    let keyword = either(parameter.kid(.ValKeyword), parameter.kid(.VarKeyword))
+    if keyword.Valid() { l.report_word(l.position(keyword), "'%s' on catch parameter is not allowed", keyword.Text()) }
+    made.set_Annotations(l.catch_annotations(parameter.kid(.ModifierList))?)
+    // As in kotlinc, the `try` is kept without it.
+    if parameter.has(.Eq) { l.report(l.position(parameter), "a catch parameter cannot have a default value") }
+    made.set_Type(l.type_reference(parameter.kid(.TypeReference))?)
+    made.set_Body(l.block(n.kid(.Block))?)
+    l.record(made.as_node(), n)
+    made
+}
+
+/// The annotations of a parameter of `catch`. It can't have modifiers.
+priv fn Lowerer.catch_annotations(mut l: Lowerer, list: psi.NodeRef) -> rt.Slice<syntax.Annotation> needs { rt.Go } fails { Refused } {
+    let annotations = rt.Slice<syntax.Annotation> {}
+    let seen = rt.Slice<rt.Str> {}
+    for modifier in list.kids() {
+        match modifier.kind() {
+            .AnnotationEntry => annotations = annotations.push(l.annotation(modifier)?)
+            .Annotation => annotations = annotations.push_all(l.bracket_annotations(modifier)?)
+            _ => {
+                if !modifier.IsLeaf() { fail l.unexpected(modifier) }
+                let word = modifier.Text()
+                let other = syntax.IncompatibleModifier(word, seen)
+                if other.is_empty() { l.report_word(l.position(modifier), NOT_FOR_VARIABLES, word) } else {
+                    l.report_words(l.position(modifier), "modifier '%s' is incompatible with '%s'", word, other)
+                }
+                seen = seen.push(word)
+            }
+        }
+    }
+    annotations
+}

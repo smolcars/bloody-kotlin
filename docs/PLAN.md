@@ -112,9 +112,10 @@ Known limits outside both phases:
 
 ## Known gaps
 
-Found while fixing what ktfmt, KotlinPoet and ktlint showed, and compared with
-JetBrains Kotlin 2.5.0 on small programs. `J.get()` is a generic Java method,
-`<T> T get()`. None has a fix planned yet.
+Found while fixing what the apps, ktfmt, KotlinPoet and ktlint showed, and
+compared with JetBrains Kotlin 2.5.0 on small programs. `J.get()` is a generic
+Java method, `<T> T get()`, and `J.nn()` one annotated to return no `null`
+that returns one. None has a fix planned yet.
 
 **Different results at run time**
 
@@ -127,6 +128,25 @@ JetBrains Kotlin 2.5.0 on small programs. `J.get()` is a generic Java method,
 - A value that an unchecked cast made a `Nothing?` throws a
   `ClassCastException` in `x.toString()` and as the value of an `if` beside
   `null`, where JetBrains' accepts it.
+- `J.same(7u) / 2u` and other arithmetic on an unsigned number that a generic
+  Java method returns ends in a `VerifyError`.
+- A private extension property of a superclass is chosen over a visible one, and
+  can be used where JetBrains' refuses it. A subclass can't declare its own.
+- `d(h.s)` in `if (h?.s is A?)` calls `d(Any?)`, not `d(A?)`.
+- A suspend `fun interface` made of a lambda, `F<V> { ... }`, returns a value
+  class without its box.
+- `J.nn()` isn't checked where a generic Kotlin function passes it on, as in
+  `id(J.nn())`, `listOf(J.nn())[0]` or `J.nn().also { }`, nor where a lambda
+  returns it, as in `withLock { J.nn() }` or `run { return@run J.nn() }`.
+  Where it is an `Integer`, `J.nn() ?: 3`, `J.nn() == 1` and
+  `J.nn().let { it }` throw instead. So does `m.getOrPut(k) { J.nn() }` if
+  `m`'s type itself comes from a `J.nn()`.
+- `f(if (c) J.get() else "s")` for an `f(String?)` passes the `null` on, where
+  JetBrains' throws.
+- `m.getOrDefault(k, if (c) id(0) else 1)` for a `MutableMap<String, Long>`, with
+  a generic call in a branch, gives an `Int`. Adding `+ 1` to it is refused.
+- The overloads of `@JvmOverloads` constructors of inner and enum classes lack
+  the outer object, or the name and ordinal. They are for Java only.
 
 **Accepted, but refused by JetBrains'**
 
@@ -134,6 +154,11 @@ JetBrains Kotlin 2.5.0 on small programs. `J.get()` is a generic Java method,
   expression body. With 2.2, context parameters and `@all:` still compile.
 - An annotation class marked with the program's own `@Repeatable`, not
   Kotlin's, can be repeated. Reading the annotations then fails.
+- A class whose private extension function matches a Java interface's method
+  doesn't have to implement it. Calling it throws an `AbstractMethodError`.
+- Two functions that `@JvmExposeBoxed` gives the same signature.
+- A lambda that returns a lambda, where only another type fits:
+  `listOf(g({ 1L }) { }, g({ { 1 } }) { })` for a `<T> g(a: () -> T, b: (T) -> Unit)`.
 
 **Refused, but valid**
 
@@ -143,6 +168,13 @@ JetBrains Kotlin 2.5.0 on small programs. `J.get()` is a generic Java method,
   function.
 - `import kotlin.Int.Companion`. Importing its members works.
 - An extension of `Enum.Companion` called as `Enum.ext()`.
+- `class D(i: I) : I by i` for an interface with a property that has context
+  parameters.
+- `h.a` in the `else` branch of `when (h?.a) { is Int? -> 0; else -> h.a }`.
+- `with(C()) { f() }` if C has `f` from an interface and a superclass has a
+  private one.
+- `listOf(g({ listOf(1L to 1) }) { }, g({ listOf(any) }) { })` for the `g` above
+  and an `any: Any`.
 
 **Different class files, seen by reflection or from Java**
 
@@ -156,9 +188,13 @@ JetBrains Kotlin 2.5.0 on small programs. `J.get()` is a generic Java method,
 - `@JvmOverloads` makes public overloads of a private or sealed class's
   constructor.
 - A repeated annotation with Java's `@Retention(SOURCE)` is dropped.
-- In a value class, private functions are public, `@property:` annotations on
-  the wrapped property are lost, some methods have no generic signature, and an
-  interface property's default getter isn't copied into the class.
+- In a value class, private functions are public, some methods have no generic
+  signature, and `@JvmOverloads` writes no overloads.
+- The overloads of a protected `@JvmOverloads` function are public, and so is
+  the setter of a protected extension property. Those of `@IntroducedAt` have
+  no boxed form in a `@JvmExposeBoxed` function. In a class with that
+  annotation, the boxed accessors of a `@PublishedApi internal` property lack
+  the module in their names, and an internal extension property has none.
 
 **Different exception**
 

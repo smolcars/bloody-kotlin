@@ -1,0 +1,131 @@
+/// Tests for what code needs besides its instructions: longer jumps, live locals, numbered
+/// scopes and what instructions do to the stack.
+namespace jvm
+
+/// Code of so many nops, with a jump of three bytes at each offset.
+priv fn with_jumps(size: u64, jumps: [(u64, u8)]) -> Vec<u8> {
+    let code = Vec.filled<u8>(size, 0)
+    for (at, opcode) in jumps { code[at] = opcode }
+    code
+}
+
+priv fn jump(at: u64, target: u64, conditional: bool) -> Jump { Jump { at: at, place: at + 1, wide: false, target: .Some(target), conditional: conditional } }
+
+test "short jumps get their distances" {
+    let .Ok(new) = try widen_jumps(with_jumps(10, [(0, 153), (5, 167)]), [jump(0, 8, true), jump(5, 0, false)]) else { assert false; return }
+    assert new.code.view_of() == b"\x99\x00\x08\x00\x00\xa7\xff\xfb\x00\x00" && new.skipped.is_empty()
+    assert new.moved == [i for i in 0u64..11]
+}
+
+test "a jump is widened from 32768 on" {
+    for (target, size) in [(32767u64, 40000u64), (32768, 40002)] {
+        let .Ok(new) = try widen_jumps(with_jumps(40000, [(0, 167)]), [jump(0, target, false)]) else { assert false; return }
+        assert new.code.len() == size && new.moved[target] == target + size - 40000
+    }
+    // Backwards, one more fits.
+    for (start, size) in [(32768u64, 40000u64), (32769, 40002)] {
+        let .Ok(new) = try widen_jumps(with_jumps(40000, [(start, 167)]), [jump(start, 0, false)]) else { assert false; return }
+        assert new.code.len() == size
+    }
+}
+
+test "a long jump with a condition is behind one over it" {
+    for (opcode, opposite) in [(153u8, 154u8), (154, 153), (165, 166), (166, 165), (198, 199), (199, 198)] {
+        let .Ok(new) = try widen_jumps(with_jumps(40000, [(0, opcode)]), [jump(0, 39000, true)]) else { assert false; return }
+        assert new.code.view_of()[0..3] == [opposite, 0, 8] && new.skipped == [0]
+        // The distance is from goto_w, at 3, to 39005.
+        assert new.code.view_of()[3..8] == [200, 0, 0, 0x98, 0x5a]
+    }
+}
+
+test "a longer jump can make another one too long, and moves a switch's operands" {
+    let near = with_jumps(40000, [(0, 153), (3, 154)])
+    let .Ok(new) = try widen_jumps(near, [jump(0, 32766, true), jump(3, 32780, true)]) else { assert false; return }
+    assert new.skipped == [0, 1] && new.code.len() == 40010
+    // tableswitch at 4 with operands at 8: the default, 0 to 0, one target.
+    let code = with_jumps(40000, [(0, 167), (4, 170)])
+    let jumps = [jump(0, 39000, false), Jump { at: 4, place: 8, wide: true, target: .Some(24), conditional: false }, Jump { at: 4, place: 20, wide: true, target: .Some(25), conditional: false }]
+    let .Ok(new) = try widen_jumps(code, jumps) else { assert false; return }
+    let bytes = new.code.view_of()
+    // At 6 now, so its operands stay at 8, and what is behind them too.
+    assert bytes[6] == 170 && bytes[8..12] == [0, 0, 0, 18] && bytes[20..24] == [0, 0, 0, 19]
+    assert new.moved[4] == 6 && new.moved[24] == 24 && bytes.len() == 40000
+}
+
+test "code that is too large, and a jump without a target" {
+    let .Err(problem) = try widen_jumps(with_jumps(65535, [(0, 167)]), [jump(0, 65000, false)]) else { assert false; return }
+    assert problem == .TooLarge
+    let nowhere = Jump { at: 0, place: 1, wide: false, target: .None, conditional: false }
+    let .Err(problem) = try widen_jumps(with_jumps(5, [(0, 167)]), [nowhere]) else { assert false; return }
+    assert problem == .NoTarget
+}
+
+priv fn is_live(found: LiveLocals, step: u64, local: u64) -> bool { found.sets[step * found.words + local / 64] >> local % 64 & 1 != 0 }
+
+test "locals are live until they are read last" {
+    // 0: a = …; 1: if (…) go to 5; 2: a, 3: b = …; 4: go to 1; 5: far; 6: return
+    let steps = [
+        Step { at: 0, action: .Write(0) }, Step { at: 1, action: .Branch, targets: [5] }, Step { at: 2, action: .Read(0) },
+        Step { at: 3, action: .Write(1) }, Step { at: 4, action: .Goto, targets: [1] }, Step { at: 5, action: .Read(130) }, Step { at: 6, action: .End }
+    ]
+    let found = live_locals(steps, [])
+    assert found.words == 3 && found.sets.len() == 8 * 3
+    assert !is_live(found, 0, 0) && is_live(found, 1, 0) && is_live(found, 4, 0) && !is_live(found, 5, 0)
+    for step in 0u64..7 { assert !is_live(found, step, 1) && is_live(found, step, 130) == (step < 6) }
+}
+
+test "a handler's locals are live in the code that it guards" {
+    let steps = [Step { at: 0, action: .Change(3) }, Step { at: 4, action: .Write(3) }, Step { at: 8, action: .End }, Step { at: 9, action: .Read(3) }, Step { at: 12, action: .End }]
+    let found = live_locals(steps, [Guard { start: 4, end: 8, handler: 9 }])
+    assert is_live(found, 0, 3) && is_live(found, 1, 3) == false && !is_live(found, 2, 3)
+    let found = live_locals(steps, [Guard { start: 8, end: 9, handler: 9 }])
+    assert is_live(found, 2, 3) && !is_live(found, 1, 3)
+    assert live_locals([], []).sets == [0]
+}
+
+priv fn local(name: [u8], start: u64, end: u64) -> ScopedLocal from { name } { ScopedLocal { name: name, start: .Some(start), end: .Some(end), parent: 0 } }
+
+test "locals of inlined code get their scopes' numbers" {
+    let locals = [
+        local(b"x", 0, 90), local(b"$this$run$iv", 10, 50), local(b"$i$f$run", 12, 50), local(b"y$iv", 20, 40),
+        local(b"it", 22, 30), local(b"$i$a$-run-MainKt$f$1", 24, 30), local(b"z", 60, 90)
+    ]
+    let names = numbered_names(locals, [LineAt { at: 0, line: 5 }, LineAt { at: 11, line: 6 }, LineAt { at: 23, line: 30 }, LineAt { at: 24, line: 31 }], 100)
+    let wanted: [Option<str>; 7] = [.None, .Some("$$this$$run\\1"), .Some("$$i$$f$$run\\1\\6"), .Some("y\\1"), .Some("it\\2"), .Some("$$i$$a$$-run-MainKt$$f$$1\\2\\30\\0"), .None]
+    // A dollar in a byte string is one byte.
+    assert FUNCTION.len() == 5 && LAMBDA.len() == 6
+    for i in 0u64..7 {
+        let name: Option<Vec<u8>> = match wanted[i] { .Some(w) => .Some(std.bytes.of_str(w)), .None => .None }
+        assert names[i] == name
+    }
+}
+
+test "what instructions do to the stack" {
+    let effects: [(u8, [u8], [u8]); 6] = [(0, b"", b""), (1, b"", b"N"), (97, b"JJ", b"J"), (148, b"JJ", b"I"), (80, b"AIJ", b""), (177, b"", b"")]
+    for (opcode, pops, pushes) in effects {
+        let .Some(effect) = effect_of(opcode) else { assert false; return }
+        assert effect.pops == pops && effect.pushes == pushes
+    }
+    // Its descriptor decides what a call or a field takes, and 202 on aren't instructions.
+    for opcode in [178u8, 182, 186, 196, 197, 202, 255] { assert effect_of(opcode) is .None }
+    assert slots_of(b"AIJFD") == 7 && slots_of(b"") == 0
+}
+
+priv fn slots_at(wide: [bool; 3], depth: u64) -> u64 { if depth < 3 && wide[depth] { 2 } else { 1 } }
+
+test "dup and its other forms take as many slots as they should" {
+    for a in 0..8 {
+        let wide = [a & 1 != 0, a & 2 != 0, a & 4 != 0]
+        // The forms that can take the values with these sizes, how many slots are copied, and how many are skipped.
+        for (opcode, copied, skipped) in [(89u8, 1u64, 0u64), (90, 1, 1), (91, 1, 2), (92, 2, 0), (93, 2, 1), (94, 2, 2)] {
+            let (taken, depths) = shuffle(opcode, wide)
+            let before = 0u64
+            for depth in 0..taken { before += slots_at(wide, depth) }
+            if before != copied + skipped { continue }
+            let after = 0u64
+            for d in depths { after += slots_at(wide, (d - '0').to_u64()) }
+            assert after == before + copied && depths.len() > taken
+        }
+    }
+    assert shuffle(95, [false; 3]) == (2, b"01")
+}

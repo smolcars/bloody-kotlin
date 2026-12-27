@@ -48,6 +48,17 @@ After changing the layout, run the
 [weak reference](../compiler/interop/retention_test_.blood) tests.
 They have caught false references that the other tests missed.
 
+## Services and build time
+
+Don't `provide` a service inside a circle of calls that goes through most of
+the compiler. The class path asks the Java reader for a class, which asks the
+class path for others. While a service answered the reader, Blood's borrow check
+took 71 s instead of 3 s on every build. Pass the callback's object as a value
+and call plain functions, as `Outside` in
+[javasrc](../compiler/javasrc/sources.blood) does. A service is fine if
+nothing that it calls leads back to the `provide`. To see the check's time,
+run `blood build --self-profile` and read the line `access`.
+
 ## Server mode
 
 With `-serve` the compiler reads one JSON array of arguments per line and

@@ -1,0 +1,214 @@
+/// What the names in a class mean, and the descriptors of its types.
+namespace javasrc
+
+/// Where types are used: in a class, or in one of its methods, with the
+/// method's type parameters.
+@derive(Copy)
+pub struct Scope {
+    pub sources: Sources
+    pub file: u32
+    /// None in a module's declaration.
+    pub class: Option<Id<Class>>
+    pub method_params: List<TypeParam> = List {}
+    /// Whether the member types that classes inherit are in scope, which a
+    /// top-level class's supertypes can't name.
+    pub inherits: bool = true
+}
+
+/// What a type's name means.
+pub enum Named { Class(str), Variable(TypeParam) }
+
+pub fn Sources.scope(s: Sources, c: ClassRef) -> Scope from { s } {
+    Scope { sources: s, file: c.file, class: .Some(c.id()) }
+}
+
+pub fn Scope.f(s: Scope) -> view FileView from { s } { s.sources.files[s.file.to_u64()] }
+
+pub fn Scope.ref(s: Scope, id: Id<Class>) -> ClassRef { ClassRef { file: s.file, class: id.index } }
+
+/// The class or type variable of a simple name.
+pub fn Scope.lookup(s: Scope, name: str) -> Option<Named> needs { rt.Go } {
+    let f = s.f()
+    if f.type_param(s.method_params, name) is .Some(p) { return .Some(.Variable(p)) }
+    let next = s.class
+    while next is .Some(id) {
+        let class = f.class(id)
+        // A class's own type parameter comes before its nested classes,
+        // as in kotlinc's Java resolution (KT-88935): in class x<T> with a
+        // nested class T, a bare T is the type parameter.
+        if f.type_param(class.type_params, name) is .Some(p) { return .Some(.Variable(p)) }
+        if f.str(class.name) == name { return .Some(.Class(s.sources.name(s.ref(id)).to_owned())) }
+        for nested in class.nested.of(f.class_ids) {
+            if f.str(f.class(nested).name) == name { return .Some(.Class(s.sources.name(s.ref(nested)).to_owned())) }
+        }
+        if s.inherits {
+            match s.sources.inherited_type(s.ref(id), name, 0) {
+                .Found(n) => return .Some(.Class(n))
+                .Ambiguous => return .Some(.Class(s.missing(name)))
+                .Missing => {}
+            }
+        }
+        next = class.outer
+    }
+    match s.imported(name) {
+        .Some(n) => .Some(.Class(n))
+        .None => .None
+    }
+}
+
+pub fn FileView.type_param(f: FileView, params: List<TypeParam>, name: str) -> Option<TypeParam> {
+    for p in params.of(f.type_params) {
+        if f.str(p.name) == name { return .Some(p) }
+    }
+    .None
+}
+
+/// The class that a simple name has in the file, outside its classes.
+pub fn Scope.imported(s: Scope, name: str) -> Option<str> needs { rt.Go } {
+    let f = s.f()
+    for i in f.imports {
+        let written = f.str(i.name)
+        if !i.is_static && !i.star && (written == name || ends_in_segment(written, name)) {
+            return .Some(s.sources.qualified(written))
+        }
+    }
+    let own = s.missing(name)
+    if s.sources.known(own) { return .Some(own) }
+    match s.star_imported(name) {
+        .Found(n) => return .Some(n)
+        // Two of the imports name one, which kotlinc leaves unresolved.
+        .Ambiguous => return .Some(own)
+        .Missing => {}
+    }
+    for i in f.imports {
+        if i.is_static && !i.star && ends_in_segment(f.str(i.name), name) {
+            let n = s.sources.qualified(f.str(i.name))
+            if s.sources.known(n) { return .Some(n) }
+        }
+    }
+    let lang = "java/lang/$name"
+    if s.sources.known(lang) { .Some(lang) } else { .None }
+}
+
+/// The class that star imports give a name. `import a.b.*` names a
+/// package's classes, and `import a.b.C.*` and `import static a.b.C.*` the
+/// nested classes of C.
+pub fn Scope.star_imported(s: Scope, name: str) -> MemberType needs { rt.Go } {
+    let f = s.f()
+    let found: Option<str> = .None
+    for i in f.imports {
+        if !i.star { continue }
+        let direct = "${slashed(f.str(i.name))}/$name"
+        let n = if !i.is_static && s.sources.known(direct) {
+            direct
+        } else {
+            match s.sources.member_type(s.sources.qualified(f.str(i.name)), name, 0) {
+                .Found(n) => n
+                .Ambiguous => return .Ambiguous
+                .Missing => continue
+            }
+        }
+        if found is .Some(other) && other != n { return .Ambiguous }
+        found = .Some(n)
+    }
+    match found {
+        .Some(n) => .Found(n)
+        .None => .Missing
+    }
+}
+
+/// Whether a dotted name ends in a dot and a segment.
+priv fn ends_in_segment(name: str, segment: str) -> bool {
+    name.len() > segment.len() && name.ends_with(segment) && name.byte(name.len() - segment.len() - 1) == '.'
+}
+
+/// The name a type that doesn't resolve has: a class of the package that
+/// doesn't exist, as javac would complain.
+pub fn Scope.missing(s: Scope, name: str) -> str { "${s.f().package_path()}$name" }
+
+/// What a dotted name of a type means.
+pub fn Scope.resolve(s: Scope, name: str) -> Named needs { rt.Go } {
+    let first = std.bytes.find_byte(name, 0, name.len(), '.')
+    match s.lookup(name[0..first]) {
+        .Some(.Variable(p)) => .Variable(p)
+        .Some(.Class(n)) => .Class(s.member_path(name, first, n))
+        .None => .Class(if first == name.len() { s.missing(name) } else { s.sources.type_qualified(name) })
+    }
+}
+
+/// The class that the segments of a name after its first ones mean, in the
+/// class that those are.
+pub fn Scope.member_path(s: Scope, name: str, from: u64, class: str) -> str needs { rt.Go } {
+    let class = class.clone()
+    let at = from
+    while at < name.len() {
+        let end = std.bytes.find_byte(name, at + 1, name.len(), '.')
+        let segment = name[at + 1..end]
+        at = end
+        if s.sources.member_type(class, segment, 0) is .Found(n) {
+            class = n
+            continue
+        }
+        // a.b where a is a class without a member type b, but a package's
+        // class: as K2, the package's, test.d's a.b with a class test.a
+        // and a class a.b.
+        let whole = s.sources.qualified(name)
+        if s.sources.known(whole) { return whole }
+        class.push("$")
+        class.push(segment)
+    }
+    class
+}
+
+/// What a class type or type variable means. A primitive type, which
+/// javac rejects where a class has to be, is a class that doesn't exist.
+pub fn Scope.meaning(s: Scope, t: Type) -> Named needs { rt.Go } {
+    match t.name {
+        .Primitive(p) => .Class(s.missing(p.descriptor()))
+        .Class(segments) => s.resolve(s.f().dotted(segments.of(s.f().segments)))
+    }
+}
+
+/// The names of a type's segments, without its type arguments.
+pub fn FileView.dotted(f: FileView, segments: [Segment]) -> str {
+    let name = f.str(segments[0].name).to_owned()
+    for segment in segments[1..segments.len()] {
+        name.push(".")
+        name.push(f.str(segment.name))
+    }
+    name
+}
+
+/// The class that a type names, or "" for a type variable.
+pub fn Scope.class_name(s: Scope, t: Type) -> str needs { rt.Go } {
+    match s.meaning(t) {
+        .Class(n) => n
+        .Variable(_) => ""
+    }
+}
+
+/// A type's descriptor. A type variable's is its first bound's.
+pub fn Scope.descriptor(s: Scope, t: Type) -> str needs { rt.Go } {
+    let out = ""
+    s.push_descriptor(mut out, t, 0)
+    out
+}
+
+pub fn Scope.push_descriptor(s: Scope, mut out: str, t: Type, depth: u32) needs { rt.Go } {
+    for _ in 0..t.dimensions.len { out.push("[") }
+    if t.name is .Primitive(p) {
+        out.push(p.descriptor())
+        return
+    }
+    s.push_erasure(mut out, s.meaning(t), depth)
+}
+
+pub fn Scope.push_erasure(s: Scope, mut out: str, named: Named, depth: u32) needs { rt.Go } {
+    match named {
+        .Class(n) => out.push("L$n;")
+        .Variable(p) => {
+            let bounds = p.bounds.of(s.f().types)
+            if bounds.is_empty() || depth > 8 { out.push("Ljava/lang/Object;") } else { s.push_descriptor(mut out, bounds[0], depth + 1) }
+        }
+    }
+}

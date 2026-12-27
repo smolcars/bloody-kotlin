@@ -47,10 +47,10 @@ The checks reject a stale executable. Rebuild both after a compiler edit.
 
 An internal error lists the functions it happened in. Their names come from the
 executable's symbols, so the build keeps those. The `Go:` comments that are left
-in [javasrc](../compiler/javasrc) and [kmeta](../compiler/kmeta), which are being
-rewritten, give original locations. Callback numbers restart for each signature,
-so the same number means different functions in different dispatchers. Removing a
-type or callback leaves a gap and the numbers and offsets of the rest stay the same. The
+in [kmeta](../compiler/kmeta), which is being rewritten, give original locations.
+Callback numbers restart for each signature, so the same number means different
+functions in different dispatchers. Removing a type or callback leaves a gap and
+the numbers and offsets of the rest stay the same. The
 [type table](../compiler/gen/data.blood) describes each layout. Keep
 both in step when changing a type. To find code without callers, run
 `blood show --callers` and start from both entry points. A function

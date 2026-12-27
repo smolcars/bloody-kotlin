@@ -30,8 +30,8 @@ pub struct Constraint {
     pub only_null: bool = false
     /// It follows from an argument and a declared bound together.
     pub through_bound: bool = false
-    /// `ty` is a function type that was made for lambdas, so it has no receivers.
-    pub made: bool = false
+    /// It is an equality made of a lower and an upper bound.
+    pub merged: bool = false
 }
 
 @derive(Copy)
@@ -87,8 +87,6 @@ pub struct System {
     priv queue: Vec<Pending>
     priv origin: Origin = Origin.Argument
     priv through_bound: bool = false
-    /// The function types made for lambdas among the types that are being compared.
-    priv made: Vec<TypeId> = []
     priv trials: u64 = 0
     /// Captured types whose bounds are being widened.
     priv widening: Vec<TypeId> = []
@@ -153,8 +151,22 @@ pub fn System.allow(mut s: System, lower: TypeId, upper: TypeId, origin: Origin)
     s.keep_if_solvable(move trial)
 }
 
-/// `allow` in both directions, so that both types become the same.
+/// `allow` for the claim that both types are the same.
 pub fn System.allow_equal(mut s: System, a: TypeId, b: TypeId, origin: Origin) -> bool {
+    let .Var { var, nullable: false } = s.types.node(a) else {
+        return s.allow_both(a, b, origin)
+    }
+    if s.contradicts() {
+        return false
+    }
+    let trial = s.begin()
+    s.require_equal(var, b, origin)
+    s.keep_if_solvable(move trial)
+}
+
+/// `allow` in both directions. Unlike after `allow_equal`, bounds that a variable had
+/// before can become redundant.
+pub fn System.allow_both(mut s: System, a: TypeId, b: TypeId, origin: Origin) -> bool {
     if s.contradicts() {
         return false
     }
@@ -225,7 +237,6 @@ pub fn System.add(mut s: System, var: VarId, kind: Kind, ty: TypeId, only_null: 
         origin: s.origin,
         only_null,
         through_bound: s.through_bound,
-        made: s.is_made(known),
     }
     let pending = Pending { var, constraint }
     let forks = s.open.len()
@@ -275,19 +286,15 @@ priv fn System.store(mut s: System, var: VarId, new: Constraint) -> Option<Const
         if s.types.is_covered_platform(new, old) {
             return .None
         }
-        if old.ty != new.ty || old.only_null != new.only_null {
+        if !s.types.same(old.ty, new.ty) || old.only_null != new.only_null {
             continue
         }
         if new.is_implied_by(old) {
-            if old.made && !new.made {
-                // It says that there can be receivers after all.
-                continue
-            }
             return .None
         }
         if old.kind != new.kind && new.kind != .Equal {
             let origin = if new.origin == .DeclaredBound { old.origin } else { new.origin }
-            merged = Constraint { kind: .Equal, ty: new.ty, origin, made: old.made && new.made }
+            merged = Constraint { kind: .Equal, ty: new.ty, origin, merged: true }
         }
     }
     s.vars[var.index()].constraints.push(merged)
@@ -317,7 +324,7 @@ priv fn Types.is_covered_platform(t: Types, new: Constraint, old: Constraint) ->
     let .Flexible { lower: old_low, upper: old_high } = t.node(old.ty) else {
         return false
     }
-    new_high == old_high && new_low != old_low && t.without_not_null(new_low) == old_low
+    t.same(new_high, old_high) && !t.same(new_low, old_low) && t.same(t.without_not_null(new_low), old_low)
 }
 
 /// The constraints on `var`, without those that an equality or a stronger
@@ -329,13 +336,20 @@ pub fn System.constraints(s: System, var: VarId) -> Vec<Constraint> {
     [c for c in all if strong.is_empty() || !s.is_redundant(c, strong)]
 }
 
+/// The constraints on `var` in which K2 looks for the function type of a lambda. It keeps
+/// a bound beside a later equality. The two can differ in receivers.
+fn System.constraints_for_lambda(s: System, var: VarId) -> Vec<Constraint> {
+    let all = s.vars[var.index()].constraints.view_of()
+    let strong = [c for c in all if c.merged || s.types.is_flexible(c.ty)]
+    [c for c in all if strong.is_empty() || !s.is_redundant(c, strong)]
+}
+
 priv fn System.is_redundant(s: System, c: Constraint, strong: [Constraint]) -> bool {
     if c.kind == .Equal {
         return false
     }
     for other in strong {
-        // One with `made` doesn't say that there can be receivers, see `store`.
-        let same = other.kind == .Equal && other.ty == c.ty && (c.made || !other.made)
+        let same = other.kind == .Equal && s.types.same(other.ty, c.ty)
         if same || s.types.is_covered_platform(c, other) {
             return true
         }
@@ -349,7 +363,6 @@ priv fn System.incorporate(mut s: System, var: VarId, new: Constraint) {
     if new.kind != .Lower {
         for old in others {
             if old.kind != .Upper && old.ty != new.ty {
-                s.made = made_types(old, new)
                 s.compare(old.ty, new.ty, old.only_null)
             }
         }
@@ -358,17 +371,11 @@ priv fn System.incorporate(mut s: System, var: VarId, new: Constraint) {
         for old in others {
             if old.kind != .Lower && old.ty != new.ty {
                 s.through_bound = old.origin == .DeclaredBound && s.types.as_var(old.ty).is_none()
-                s.made = made_types(old, new)
                 s.compare(new.ty, old.ty, false)
                 s.through_bound = false
             }
         }
     }
-    s.made = []
-}
-
-priv fn made_types(a: Constraint, b: Constraint) -> Vec<TypeId> {
-    [c.ty for c in [a, b] if c.made]
 }
 
 /// Fixes `var` to `ty` and puts `ty` for it in all other constraints.
@@ -376,15 +383,10 @@ pub fn System.fix(mut s: System, var: VarId, ty: TypeId) {
     assert s.trials == 0
     assert s.solution(var).is_none()
     let broken = s.types.node(ty) is .Error
-    let made = s.has_made_type(var)
     if !broken {
-        if made {
-            s.made = [ty]
-        }
         s.require_equal(var, ty, .Fixed(var))
-        s.made = []
     }
-    let replaced = s.take_mentions(var, ty, made)
+    let replaced = s.take_mentions(var, ty)
     s.vars[var.index()].fixed = .Some(ty)
     if broken {
         return
@@ -397,8 +399,8 @@ pub fn System.fix(mut s: System, var: VarId, ty: TypeId) {
 }
 
 /// Removes the constraints that mention `var` from the other variables, and
-/// returns them with `ty` in its place. `made` says that `ty` was made for lambdas.
-priv fn System.take_mentions(mut s: System, var: VarId, ty: TypeId, made: bool) -> Vec<Pending> {
+/// returns them with `ty` in its place.
+priv fn System.take_mentions(mut s: System, var: VarId, ty: TypeId) -> Vec<Pending> {
     let edits = [Edit { from: .Var(var), to: ty }]
     let replaced: Vec<Pending> = []
     for i in 0..s.vars.len() {
@@ -409,7 +411,7 @@ priv fn System.take_mentions(mut s: System, var: VarId, ty: TypeId, made: bool) 
         for c in s.constraints(owner) {
             if s.types.contains(c.ty, .Var(var)) {
                 let edited = s.types.edit(c.ty, edits)
-                let constraint = Constraint { ty: edited, origin: .Fixed(var), made: c.made || made && s.types.as_var(c.ty).is_some(), ..c }
+                let constraint = Constraint { ty: edited, origin: .Fixed(var), ..c }
                 replaced.push(Pending { var: owner, constraint })
             }
         }

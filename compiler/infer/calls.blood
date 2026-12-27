@@ -24,8 +24,7 @@ pub enum Form {
 pub enum Operand {
     Value { ty: TypeId }
     Call { call: CallId }
-    /// For a lambda that isn't passed to anything, call a function `(T) -> T` with the
-    /// expected type T, or `<K> (K) -> K` without one.
+    /// One that isn't passed to anything goes to `Solver.lambda_alone`.
     Lambda { lambda: LambdaId }
 }
 
@@ -119,20 +118,19 @@ pub fn Solver.call(mut v: Solver, form: Form, operands: [Operand], mode: Mode) -
     let open = v.system.types.nullable(bare)
     let ty = if form == .NotNull { v.system.types.not_null(bare) } else { bare }
     let params = [if form == .NotNull || form == .Elvis && i == 0 { open } else { bare } for i in 0..operands.len()]
-    let call = v.open_call(Call { form: .Some(form), vars: [var], params, ty, operands: [operand for operand in operands], new_elvis: form == .Elvis }, [])
+    let call = v.open_call(Call { form: .Some(form), vars: [var], params, ty, operands: operands.to_vec(), new_elvis: form == .Elvis })
     v.expect(call, seen)
     v.solve(call, seen)
     call
 }
 
-/// Adds a call and passes its operands. `receivers` are those of its parameters, or
-/// empty for a branching expression.
-fn Solver.open_call(mut v: Solver, move opened: Call, receivers: Vec<Receivers>) -> CallId {
+/// Adds a call and passes its operands.
+fn Solver.open_call(mut v: Solver, move opened: Call) -> CallId {
     let call = CallId { raw: v.calls.len().to_u32() }
     let count = opened.operands.len()
     v.calls.push(move opened)
     for i in 0..count {
-        v.pass(call, i, if i < receivers.len() { receivers[i].clone() } else { .Unknown })
+        v.pass(call, i)
     }
     call
 }
@@ -141,7 +139,7 @@ fn Solver.open_call(mut v: Solver, move opened: Call, receivers: Vec<Receivers>)
 /// variables of its own, which ends the inference of the operand.
 pub fn Solver.pass_to(mut v: Solver, operand: Operand, param: TypeId) -> Operand {
     assert v.system.trials == 0 && !v.system.types.has_var(param)
-    match operand {
+    match v.as_value(operand) {
         .Value { ty } => {
             let settled = v.system.types.settle_literal(ty, .Some(param))
             v.system.require(settled, param, .Argument)
@@ -150,6 +148,7 @@ pub fn Solver.pass_to(mut v: Solver, operand: Operand, param: TypeId) -> Operand
         .Call { call } => {
             v.pass_open(operand, param)
             if !v.is_done(call) {
+                v.nest(operand)
                 v.solve(call, .Independent)
             }
             operand
@@ -162,12 +161,16 @@ pub fn Solver.pass_to(mut v: Solver, operand: Operand, param: TypeId) -> Operand
 }
 
 /// Passes operand `i` to the parameter it belongs to.
-priv fn Solver.pass(mut v: Solver, call: CallId, i: u64, move receivers: Receivers) {
+priv fn Solver.pass(mut v: Solver, call: CallId, i: u64) {
     let operand = v.calls[call.index()].operands[i]
     v.nest(operand)
     let param = v.calls[call.index()].params[i]
     match operand {
-        .Lambda { lambda } => v.open_lambda(lambda, param, move receivers)
+        .Lambda { lambda } => {
+            let passed = if v.lambdas[lambda.index()].results.is_some() { v.repeat(lambda) } else { lambda }
+            v.calls[call.index()].operands[i] = .Lambda(passed)
+            v.open_lambda(passed, param)
+        }
         _ => v.pass_open(operand, param)
     }
 }
@@ -214,8 +217,10 @@ fn Solver.expect(mut v: Solver, call: CallId, mode: Mode) {
     let takes = forced && v.takes_expected(call, wanted)
     v.calls[call.index()].took_expected = takes
     let unit = last && wanted == v.system.types.plain(ClassId.UNIT)
-    let _ = if takes || unit || v.is_exact(.Call(call)) {
+    let _ = if takes || unit {
         v.system.allow_equal(ty, wanted, .ExpectedType)
+    } else if v.is_exact(.Call(call)) {
+        v.system.allow_both(ty, wanted, .ExpectedType)
     } else {
         v.system.allow(ty, wanted, .ExpectedType)
     }
@@ -321,7 +326,12 @@ fn Solver.advance(mut v: Solver, call: CallId, extent: Extent) {
     if extent == .Full {
         let solved = v.system.resolve(ty)
         let around = v.system.widen(solved, .Unsettled)
+        let order = v.order_of(call)
         v.finish(call, around)
+        let alone = v.calls[call.index()].form.is_some() && !v.calls[call.index()].nested
+        if alone && v.system.found_nothing(order) {
+            v.calls[call.index()].ty = v.join_operands(call)
+        }
         if v.calls[call.index()].took_expected {
             v.calls[call.index()].precise = v.precise_type(call)
         }
@@ -360,9 +370,19 @@ fn Solver.finish_operand(mut v: Solver, operand: Operand, wanted: TypeId) -> Ope
         .Call { call } => if !v.is_done(call) {
             v.finish(call, wanted)
         }
-        .Lambda { lambda } => v.finish_lambda(lambda)
+        .Lambda { lambda } => {
+            v.finish_lambda(lambda)
+            return .Lambda(v.lambdas[lambda.index()].repeats ?? lambda)
+        }
     }
     operand
+}
+
+/// The type of the branches together. As in K2, it keeps an argument without values,
+/// such as the one of `(Int & String) -> Int`.
+priv fn Solver.join_operands(mut v: Solver, call: CallId) -> TypeId {
+    let types = [v.type_of(operand) for operand in v.operands(call)]
+    v.system.join(types)
 }
 
 /// The common type of the branches, if it says more than the expected type.
@@ -382,7 +402,7 @@ priv fn Solver.precise_type(mut v: Solver, call: CallId) -> Option<TypeId> {
     let common = v.system.join(types)
     let joined = v.system.widen(common, .Internal)
     let unit = v.system.types.plain(ClassId.UNIT)
-    if joined != ty && joined != unit && v.system.is_subtype(.Strict, joined, ty) { .Some(joined) } else { .None }
+    if !v.system.types.same(joined, ty) && joined != unit && v.system.is_subtype(.Strict, joined, ty) { .Some(joined) } else { .None }
 }
 
 /// The type `K` of an elvis can be null when the right side can't. The type

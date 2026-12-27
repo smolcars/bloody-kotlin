@@ -100,7 +100,14 @@ class Outputs(unittest.TestCase):
     def test_crash_at_the_end(self):
         crashing = self.compiler("new")
         crashing.write_text(crashing.read_text() + "sys.exit(2)\n")
-        self.compile(crashing, "", True)
+        command = [sys.executable, compare_outputs.__file__, "--stand-in", self.compiler("old"), crashing, self.results]
+        with subprocess.Popen([*command, "-serve"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL) as runner:
+            runner.stdin.write(json.dumps(["-d", str(self.root / "out")]).encode() + b"\n")
+            runner.stdin.flush()
+            runner.stdout.readline()
+            runner.stdin.close()
+            runner.terminate()
         with self.assertRaisesRegex(ValueError, "servers ended"):
             summary(self.results)
 
@@ -134,6 +141,10 @@ class Outputs(unittest.TestCase):
         self.assertEqual(list(elsewhere.iterdir()), [])
         with self.assertRaisesRegex(ValueError, "No recorded modules"):
             compare_outputs.modules([folder, elsewhere], pair, self.results, self.root, 1)
+        record["args"] += ["-cp", str(source) + ":" + str(self.root / "gone.jar")]
+        (elsewhere / "failed-2.json").write_text(json.dumps(record))
+        with self.assertRaisesRegex(ValueError, "needs .*gone.jar"):
+            compare_outputs.modules([elsewhere], pair, self.results, self.root, 1)
         source.unlink()
         with self.assertRaisesRegex(ValueError, "needs A.kt"):
             compare_outputs.modules([folder], pair, self.results, self.root, 1)
@@ -160,7 +171,8 @@ class Outputs(unittest.TestCase):
     def test_nothing_compiled(self):
         with self.assertRaisesRegex(ValueError, "Nothing"):
             summary(self.results)
-        for args in (["A.kt"], ["-d", "a", "-d", "b"], ["-d", "a", "-d=b"], ["-d", "a", "@more"]):
+        for args in (["A.kt"], ["-d", "a", "-d", "b"], ["-d", "a", "-d=b"], ["-d", "a", "@more"],
+                     ["-d", "a", "-cpuprofile", "b"]):
             with self.assertRaisesRegex(ValueError, "Expected one -d"):
                 compare([Compiler("old")], None, args, self.results)
 

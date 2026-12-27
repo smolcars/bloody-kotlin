@@ -14,6 +14,7 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -21,7 +22,7 @@ import threading
 import traceback
 
 from apps.artifacts import COMPILER, VERIFIER, digest, workspace
-from compare_kotlin import BASELINE, CASES, compare_reports, run_suite
+from compare_kotlin import BASELINE, CASES, compare_reports, pinned_inputs, run_suite
 from compare_packages import test_environment
 
 KEPT = 100
@@ -31,8 +32,8 @@ SERVER_SECONDS = 50
 
 def destination(args):
     """The folder a compile writes to. Both builds write there, so nothing else may be meant."""
-    if args.count("-d") != 1 or any(re.match(r"--d$|--?d=|@", arg) for arg in args):
-        raise ValueError("Expected one -d FOLDER and no argument file")
+    if args.count("-d") != 1 or any(re.match(r"--d$|--?d=|@|--?(cpu|mem)profile", arg) for arg in args):
+        raise ValueError("Expected one -d FOLDER, no profile and no argument file")
     return Path(args[args.index("-d") + 1])
 
 
@@ -70,15 +71,18 @@ class Compiler:
             # A blank line collects. It goes first, so that the answer shows if that went well.
             self.server.stdin.write((b"" if self.served % 5 else b"\n") + line + b"\n")
             self.server.stdin.flush()
+            answer = dict(answer=text(self.server.stdout.readline()))
         except BrokenPipeError:
-            pass
-        answer = dict(answer=text(self.server.stdout.readline()))
+            answer = dict(answer="")
+        finally:
+            watch.cancel()
         if not answer["answer"] or json.loads(answer["answer"]).get("exit"):
             answer["code"] = self.close()
-        watch.cancel()
         # The server shares the file's position.
-        err = os.pread(self.stderr.fileno(), 1 << 24, self.read)
+        err = os.pread(self.stderr.fileno(), os.fstat(self.stderr.fileno()).st_size - self.read, self.read)
         self.read += len(err)
+        if "code" in answer:
+            self.stderr.close()
         return dict(answer, err=text(err))
 
     def close(self):
@@ -119,7 +123,7 @@ def compare(compilers, compile_one, args, results):
     files = sorted(name for name in old.keys() | new.keys()
                    if name not in old or name not in new or old[name] != new[name])
     row = dict(name=next((a for a in args if a.endswith(".kt")), " ".join(args)),
-               files=sum(data is not None for data in new.values()), refused=not new)
+               files=sum(data is not None for data in new.values()))
     if files or answers[0] != answers[1]:
         row.update(different=files, answers=answers[0] != answers[1], kept="not kept")
         if len(list(results.glob("difference-*"))) < KEPT:
@@ -139,6 +143,9 @@ def compare(compilers, compile_one, args, results):
 
 def stand_in(old, new, results, args):
     """Act as the compiler for a test runner."""
+    # The runner of tests/cases sends this after it closed our input. End as usual, to see how the
+    # servers end. The Kotlin suites' runner kills us instead.
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
     try:
         return serve_pair([Compiler(old), Compiler(new)], results, args)
     except BaseException:
@@ -157,12 +164,14 @@ def serve_pair(compilers, results, args):
         line = line.rstrip(b"\n")
         if line.strip():
             answer = compare(compilers, lambda c: c.request(line), json.loads(line), results)
-            sys.stdout.buffer.write(answer["answer"].encode("utf-8", "surrogateescape"))
-            sys.stdout.flush()
-            sys.stderr.buffer.write(answer["err"].encode("utf-8", "surrogateescape"))
-            sys.stderr.flush()
             if "code" in answer:
                 compilers[0].close()
+            # The runner may end this process as soon as it has the answer.
+            sys.stderr.buffer.write(answer["err"].encode("utf-8", "surrogateescape"))
+            sys.stderr.flush()
+            sys.stdout.buffer.write(answer["answer"].encode("utf-8", "surrogateescape"))
+            sys.stdout.flush()
+            if "code" in answer:
                 return answer["code"]
     codes = [compiler.close() for compiler in compilers]
     if any(codes):
@@ -178,7 +187,9 @@ def modules(folders, compilers, results, scratch, jobs):
         with tempfile.TemporaryDirectory(dir=scratch) as out:
             destination(args)
             args[args.index("-d") + 1] = out
-            if missing := [a for a in args if a.endswith((".kt", ".java")) and not (cwd / a).is_file()]:
+            needed = [a for a in args if a.endswith((".kt", ".java"))]
+            needed += [entry for flag, value in zip(args, args[1:]) if flag == "-cp" for entry in value.split(":")]
+            if missing := [a for a in needed if not (cwd / a).exists()]:
                 raise ValueError(f"{record} needs {missing[0]}")
             compare(compilers, lambda c: c.once(args, cwd), args, results)
     records = []
@@ -202,7 +213,7 @@ def summary(results):
         print(f"{row['kept']}  {row['name']}: {'messages or exit code, ' if row['answers'] else ''}"
               f"{len(row['different'])} files {row['different'][:5]}")
     print(f"{len(rows)} compiles wrote {sum(row['files'] for row in rows)} files, "
-          f"{sum(row['refused'] for row in rows)} wrote none. {len(different)} differ.")
+          f"{sum(not row['files'] for row in rows)} wrote none. {len(different)} differ.")
     return bool(different)
 
 
@@ -220,7 +231,10 @@ def main():
     os.environ.update(env, KC_KOTLINC_CACHE=os.environ.get("KC_KOTLINC_CACHE", env["KC_KOTLINC_CACHE"]))
     (work / "results").mkdir(exist_ok=True)
     results = Path(tempfile.mkdtemp(prefix="outputs-", dir=work / "results"))
-    print(f"{results}\nold {digest(old)}\nnew {digest(new)}", flush=True)
+    digests = digest(old), digest(new)
+    print(f"{results}\nold {digests[0]}\nnew {digests[1]}", flush=True)
+    if args.kotlin:
+        kotlin, lib = pinned_inputs(args.kotlin, env)
     with tempfile.TemporaryDirectory(dir=env["TMPDIR"]) as scratch:
         # The runners find the compiler and the verifier here.
         pair = Path(scratch) / "pair"
@@ -236,12 +250,12 @@ def main():
             modules(args.modules, [Compiler(old), Compiler(new)], results, scratch, args.jobs)
         if args.kotlin:
             (pair / "bin" / VERIFIER).symlink_to(work / "bin" / VERIFIER)
-            lib = Path(env["KOTLIN_HOME"]).resolve(strict=True) / "lib"
-            kotlin = args.kotlin.resolve(strict=True)
             jobs = max(1, args.jobs // len(CASES))
-            with ThreadPoolExecutor() as pool:
+            with ThreadPoolExecutor(min(args.jobs, len(CASES))) as pool:
                 list(pool.map(lambda mode: run_suite(mode, pair, env, lib, kotlin, Path(scratch), results, jobs), CASES))
     different = summary(results)
+    if digests != (digest(old), digest(new)):
+        raise ValueError("A build changed during the comparison")
     if args.kotlin:
         compare_reports(BASELINE, results)
     raise SystemExit(different or cases.returncode != 0)

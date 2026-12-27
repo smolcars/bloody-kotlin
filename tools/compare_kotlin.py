@@ -50,20 +50,25 @@ def run_suite(mode, work, env, lib, kotlin, scratch, out, jobs=4):
     print(f"Completed {mode}", flush=True)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("kotlin", type=Path, help="Pinned JetBrains source checkout")
-    args = parser.parse_args()
-    work = workspace()
-    env = test_environment(work)
-    kotlin = args.kotlin.resolve(strict=True)
+def pinned_inputs(kotlin, env):
+    """Return the test sources and the folder of JetBrains' libraries, after checking their versions."""
+    kotlin = kotlin.resolve(strict=True)
     if (git(kotlin, "rev-parse", "HEAD") != KOTLIN or git(kotlin, "diff", "HEAD", "--name-only")
             or git(kotlin, "ls-files", "--others", "--", "compiler/testData")):
         raise ValueError("Expected clean Kotlin 2.5.0 test data")
     home = Path(env["KOTLIN_HOME"]).resolve(strict=True)
     if (home / "build.txt").read_text().strip() != "2.5.0":
         raise ValueError("Expected the Kotlin 2.5.0 distribution")
-    lib = home / "lib"
+    return kotlin, home / "lib"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("kotlin", type=Path, help="Pinned JetBrains source checkout")
+    args = parser.parse_args()
+    work = workspace()
+    env = test_environment(work)
+    kotlin, lib = pinned_inputs(args.kotlin, env)
     for mode, count in CASES.items():
         inventory((BASELINE / f"{mode}.tsv").read_text().splitlines(), count)
     records = compilers(work)

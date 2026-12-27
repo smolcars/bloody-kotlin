@@ -64,6 +64,7 @@ Types live in one arena and equal types have equal IDs. Nothing is on the
 | [openlambdas](../compiler/infer/openlambdas.blood) | `PostponedArgumentInputTypesResolver.kt`, `CheckLambdaAgainstTypeVariableContradiction` in `ResolutionStages.kt` |
 | [interfaces](../compiler/infer/interfaces.blood) | `FirSamResolver.kt`, `ArgumentCheckingProcessor.kt`, `CheckArguments.kt` |
 | [overloads](../compiler/infer/overloads.blood) | `ConeOverloadConflictResolver.kt`, `FlatSignature.kt` |
+| [byresult](../compiler/infer/byresult.blood) | `FirOverloadByLambdaReturnTypeResolver.kt` |
 | [emptiness](../compiler/infer/emptiness.blood) | `EmptyIntersectionTypeChecker.kt`, `CheckIncompatibleTypeVariableUpperBounds` in `ResolutionStages.kt` |
 
 ## Boundary with the old checker
@@ -78,7 +79,7 @@ that is still open. When the outermost call is done, `declared_type_of` and
 | --- | --- |
 | Supertypes, variance and bounds | Declared before anything is inferred, as `Types.next_missing` asks for them. Inference never calls the checker back. |
 | Types | Converted on the way in and out. The old checker's own handle is kept beside each ID, so a type that didn't change comes back as the same one. |
-| Lambdas | A lambda that is an argument goes to `Solver.invoke` or `Solver.choose`. Anywhere else it goes to `Solver.lambda_alone`, which gives the call that solves it. In a branch it is then passed on as an operand, and `Solver.uses_unlisted` has to be called before if its body uses `it`, `this` or a context parameter. The body isn't checked again. Before checking a body, `Solver.receivers` says which of its parameters are `this`. |
+| Lambdas | A lambda that is an argument goes to `Solver.invoke` or `Solver.choose`. Anywhere else it goes to `Solver.lambda_alone`, which gives the call that solves it. In a branch it is then passed on as an operand, and `Solver.uses_unlisted` has to be called before if its body uses `it`, `this` or a context parameter. The same goes for a lambda whose body decides, before `Solver.decide`. What a lambda inside that body uses can be told later, before the body of the inner one is handed over. The body isn't checked again. Before checking a body, `Solver.receivers` says which of its parameters are `this`. If `Solver.choose` finds several functions, `Solver.contest` can ask for the body first, and `Solver.decide` chooses by its values. |
 | Smart casts, `when` that isn't exhaustive, `if` without `else` | The old checker decides them, as K2 does outside its solver. |
 
 The hard part is an operand that is itself a generic call, such as
@@ -168,6 +169,46 @@ wrong until calls, overloads and lambdas are solved in the same system.
 - kotlinc finds no error in `val f: (Int, String) -> Any? = if (c) g else { { 1 } }`
   for a `g` with a receiver, though the lambda has no parameters, and then crashes
   while it generates code. The engine refuses it.
+- A lambda can decide between an overload with an `Int.() -> String` and one with a
+  type variable that another argument makes, say, a `(Int) -> Any`. As in K2 the lambda
+  then takes the receivers and the `it` of that type. The engine refuses it where the
+  body needs what it no longer gets. kotlinc accepts such a call, and then
+  - crashes while it generates code, as for `{ this + 1 }` here,
+  - makes a function with too many or too few parameters, which throws a
+    `ClassCastException`. It never adds a receiver that the body didn't see and never
+    drops the last context parameters,
+  - or reads a receiver or an `it` of another number type as an `Int` and cuts it off:
+    `{ this + 1 }`, passed as a `Long.() -> Any`, gives 8 for 4294967303.
+
+  Of the 50 shapes with at most two inputs that the engine once refused here, kotlinc
+  compiles 31 into lambdas that can be called. The engine takes those now. The other 19
+  throw the exception.
+- A listed parameter can become the receiver, as in `h(Cell<String.() -> Any>(),
+  { x: Int -> x + 1 })` for a `fun <Y> h(b: Cell<Y>, c: Y)`. The engine and kotlinc refuse
+  that one because `x` gets a `String`. If a third argument also wants a function type for
+  `Y`, kotlinc forgets the check. The engine keeps it, so it also refuses the lambda if
+  the body doesn't use `x` and could run.
+- `f { if (c) return@f; return@f first(empty()) }` can choose between a `() -> Int` and
+  a `() -> Unit?`. The engine refuses it, see the list below.
+
+## Has to work before calls are connected
+
+These valid programs are refused. The old checker accepts those marked "main".
+
+- [ ] main: `return@f first(empty())`, `return@f id(first(empty()))` and
+      `return@f (u ?: first(empty()))` for a `Unit?`, beside a `return@f` without a value
+      in a lambda that decides between a `() -> Int` and a `() -> Unit?`. kotlinc refuses
+      `return@f (null ?: first(empty()))`, which the old checker accepts. Which of them
+      kotlinc takes depends on the order in which it solves the variables.
+- [ ] The same with `if (c) first(empty()) else first(empty())`, which the old checker
+      doesn't compile either.
+- [ ] Lambdas whose parameters only the body determines, as in `buildList { add(1) }`.
+- [ ] Callable references, raw and dynamic types and `@NoInfer`, see "Left out for now".
+- [ ] A call with two lambdas, of which one is passed for a type variable and the other
+      decides between the overloads.
+- [ ] A lambda without a written type for a `F<*>` with a
+      `fun interface F<E : Comparable<E>>`, and one for a functional interface that was
+      read out of an `in` projection.
 
 ## Tests
 

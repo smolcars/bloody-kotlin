@@ -13,6 +13,8 @@ pub struct LambdaShape {
     pub params: Option<Vec<Option<TypeId>>> = Option.None
     /// The function type with as many parameters as are listed.
     pub class: ClassId
+    /// The function type with one parameter, which a lambda without a list can have.
+    pub with_it: ClassId
 }
 
 struct Lambda {
@@ -34,13 +36,32 @@ struct Lambda {
     returned: u64 = 0
     /// A `return@call` without a value makes it a function that returns Unit.
     returns_unit: bool = false
-    /// The body uses a parameter that the lambda doesn't list.
-    uses_unlisted: bool = false
+    /// Which of its `inputs` the body uses though the lambda doesn't list them.
+    uses_unlisted: Vec<u64> = []
     /// The lambda that this one passes once more, which was checked alone.
     repeats: Option<LambdaId> = Option.None
     /// The functional interface that it was converted to when it was checked alone. From
     /// then on it is a value of that type.
     interface: Option<TypeId> = Option.None
+    /// Set if its body decides which function is called, see `Solver.contest`.
+    contested: Option<Contested> = Option.None
+    /// Its body decided, and then it was passed for a type variable, so its receivers can
+    /// be others than those that its body saw.
+    decided_first: bool = false
+    /// What `Solver.decide` got, until the call of the chosen function takes it.
+    body: Option<Body> = Option.None
+}
+
+/// How the body of a lambda is checked before the function it is passed to is known, which
+/// is the same for all functions that it can decide between.
+struct Contested {
+    /// Its function type.
+    class: ClassId
+    inputs: Vec<TypeId>
+    receivers: Receivers
+    /// The first function wants a Unit. K2 then takes the body for one that returns a
+    /// Unit with the others too, and refuses a `return@call` with another value.
+    gives_unit: bool
 }
 
 /// What the body of a lambda gives, once it is checked.
@@ -64,6 +85,7 @@ struct Pause {
 /// A lambda to be passed to a function as an operand.
 pub fn Solver.lambda(mut v: Solver, move shape: LambdaShape) -> LambdaId {
     v.system.types.need(.Class(shape.class))
+    v.system.types.need(.Class(shape.with_it))
     let error = v.system.types.error()
     let lambda = LambdaId { raw: v.lambdas.len().to_u32() }
     v.lambdas.push(Lambda { shape: move shape, ty: error, inputs: [], output: error, results: .None })
@@ -96,9 +118,10 @@ fn Solver.as_value(v: Solver, operand: Operand) -> Operand {
 }
 
 /// Notes that the lambda's body uses a parameter that the lambda doesn't list: `it`, `this`
-/// or a context parameter. Say so before the lambda is passed on.
-pub fn Solver.uses_unlisted(mut v: Solver, lambda: LambdaId) {
-    v.lambdas[lambda.index()].uses_unlisted = true
+/// or a context parameter. It is the one at `input` in `Solver.inputs`. Say so before the
+/// lambda is passed on or its body is handed over.
+pub fn Solver.uses_unlisted(mut v: Solver, lambda: LambdaId, input: u64) {
+    v.lambdas[lambda.index()].uses_unlisted.push(input)
 }
 
 /// Makes the lambda that a branching expression gets for one that was checked alone. It
@@ -107,7 +130,7 @@ fn Solver.repeat(mut v: Solver, checked: LambdaId) -> LambdaId {
     let Lambda { shape, receivers, inputs, .. } = v.lambdas[checked.index()].clone()
     let listed = inputs[receivers.count()..]
     let params: Option<Vec<Option<TypeId>>> = if shape.params.is_some() { .Some([.Some(input) for input in listed]) } else { .None }
-    let again = v.lambda(LambdaShape { params, class: shape.class })
+    let again = v.lambda(LambdaShape { params, class: shape.class, with_it: shape.with_it })
     v.lambdas[again.index()].repeats = .Some(checked)
     again
 }
@@ -126,7 +149,7 @@ priv fn Solver.known_body(v: Solver, lambda: LambdaId) -> Body {
 priv fn Solver.sees_others(v: Solver, lambda: LambdaId, checked: LambdaId) -> bool {
     let (now, before) = (lambda.index(), checked.index())
     let has_it = v.lambdas[before].shape.params.is_none() && v.lambdas[before].inputs.len() == v.lambdas[before].receivers.count() + 1
-    if !has_it && !v.lambdas[before].uses_unlisted {
+    if !has_it && v.lambdas[before].uses_unlisted.is_empty() {
         return false
     }
     if v.lambdas[now].receivers != v.lambdas[before].receivers || v.lambdas[now].inputs.len() != v.lambdas[before].inputs.len() {
@@ -177,7 +200,9 @@ pub fn Solver.output(v: Solver, lambda: LambdaId) -> TypeId {
 /// `return@call`.
 pub fn Solver.result_mode(mut v: Solver, lambda: LambdaId, last: bool) -> Mode {
     let output = v.system.resolve(v.output(lambda))
-    if !v.system.types.has_var(output) {
+    if v.lambdas[lambda.index()].contested is .Some(contested) {
+        if contested.gives_unit { .Expected { ty: v.system.types.plain(ClassId.UNIT), last } } else { .Dependent }
+    } else if !v.system.types.has_var(output) {
         .Expected { ty: output, last }
     } else if v.system.becomes_unit(output) {
         .Expected { ty: v.system.types.plain(ClassId.UNIT), last }
@@ -196,6 +221,13 @@ pub fn Solver.answer(mut v: Solver, call: CallId, move body: Body) {
     }
     let Pause { extent, lambda, aside, .. } = move pause
     v.system.bring_back(move aside)
+    v.system.resume(v.order_of(call))
+    v.take_body(lambda, move body)
+    v.advance(call, extent)
+}
+
+/// Passes the values of the body to the result of `lambda`.
+fn Solver.take_body(mut v: Solver, lambda: LambdaId, move body: Body) {
     let Body { returned: given, last: ending, returns_unit } = move body
     let returned = [v.as_value(operand) for operand in given]
     let last = if ending is .Some(operand) { Option.Some(v.as_value(operand)) } else { ending }
@@ -207,16 +239,16 @@ pub fn Solver.answer(mut v: Solver, call: CallId, move body: Body) {
     v.lambdas[l].returned = returned.len()
     v.lambdas[l].returns_unit = returns_unit
     v.lambdas[l].results = .Some(results)
-    v.system.resume(v.order_of(call))
     let output = v.system.resolve(v.output(lambda))
     let unit = v.system.types.plain(ClassId.UNIT)
     let known_unit = v.system.types.is_unit(output)
-    let to_unit = returns_unit || known_unit || v.system.becomes_unit(output)
+    let to_unit = returns_unit || known_unit || v.gives_unit(lambda) || v.system.becomes_unit(output)
     if returns_unit {
-        if v.system.types.has_var(output) || known_unit {
+        if v.system.types.has_var(output) || known_unit || v.lambdas[l].contested.is_some() {
             v.pass_result(.Value(unit), output)
         } else {
             // It has to return exactly what is expected, though a Unit is also an Any.
+            // While its body decides, nothing is expected yet.
             v.system.faults.push(.Mismatch { lower: unit, upper: output, origin: .Argument })
         }
     }
@@ -236,14 +268,22 @@ pub fn Solver.answer(mut v: Solver, call: CallId, move body: Body) {
     if !gives_value {
         v.pass_result(.Value(unit), output)
     }
-    v.advance(call, extent)
+}
+
+/// Whether the body was checked for a function that wants a Unit, before another one
+/// could be chosen.
+priv fn Solver.gives_unit(v: Solver, lambda: LambdaId) -> bool {
+    v.lambdas[lambda.index()].contested is .Some(contested) && contested.gives_unit
 }
 
 /// A value that a body gives has to fit the lambda's result.
 priv fn Solver.pass_result(mut v: Solver, operand: Operand, output: TypeId) {
     v.nest(operand)
     match operand {
-        .Lambda { lambda } => v.open_lambda(lambda, output)
+        // K2 checks a lambda in the body only after the choice.
+        .Lambda { lambda } => if !v.is_deciding {
+            v.open_lambda(lambda, output)
+        }
         _ => if !v.system.contradicts() {
             v.pass_open(operand, output)
         }
@@ -273,11 +313,24 @@ fn Solver.open_lambda(mut v: Solver, lambda: LambdaId, expected: TypeId) {
         v.open_known(lambda, ty, false)
         return
     }
-    let listed = if v.lambdas[l].shape.params is .Some(params) && !params.is_empty() { Option.Some([param for param in params]) } else { Option<Vec<Option<TypeId>>>.None }
-    v.lambdas[l].open = .Some(Open { expected: ty, listed, class: v.lambdas[l].shape.class })
+    let shape = v.known_shape(lambda)
+    let listed = if shape.params is .Some(params) && !params.is_empty() { Option.Some([param for param in params]) } else { Option<Vec<Option<TypeId>>>.None }
+    v.lambdas[l].open = .Some(Open { expected: ty, listed, class: shape.class })
     v.lambdas[l].ty = ty
     v.lambdas[l].inputs = [ty]
     v.lambdas[l].output = v.system.types.nothing()
+}
+
+/// The lambda with the types that its body was checked with, if that is done. As in K2 the
+/// receivers are left out, and an `it` counts as listed.
+priv fn Solver.known_shape(v: Solver, lambda: LambdaId) -> LambdaShape {
+    let shape = v.lambdas[lambda.index()].shape.clone()
+    let .Some(Contested { inputs, receivers, .. }) = v.lambdas[lambda.index()].contested.clone() else {
+        return shape
+    }
+    let has_it = shape.params.is_none() && inputs.len() > receivers.count()
+    let class = if has_it { shape.with_it } else { shape.class }
+    LambdaShape { params: .Some([.Some(input) for input in inputs[receivers.count()..]]), class, ..shape }
 }
 
 /// Passes `lambda` for `ty`, about which nothing more will be known. With `coerces`, the
@@ -320,14 +373,23 @@ fn Solver.shape_open(mut v: Solver, lambda: LambdaId) {
     }
     v.lambdas[l].open = .None
     // The lambdas before it can have solved the variable or the parameters.
-    v.open_known(lambda, v.system.resolve(open.revised ?? open.expected), true)
+    let ty = v.system.resolve(open.revised ?? open.expected)
+    if v.lambdas[l].shape.params.is_some() {
+        v.lambdas[l].shape = v.known_shape(lambda)
+    }
+    v.open_known(lambda, ty, true)
 }
 
 /// Passes `lambda` for `expected`, which isn't a function type, or for nothing.
 priv fn Solver.shape_plain(mut v: Solver, lambda: LambdaId, expected: Option<TypeId>) {
     let l = lambda.index()
-    let Plain { signature, ty, vars } = v.system.plain_function(v.lambdas[l].shape)
-    let Signature { inputs, output, .. } = move signature
+    let Plain { signature, ty, vars } = if v.lambdas[l].contested is .Some(contested) {
+        v.system.written_function([Option.Some(input) for input in contested.inputs], contested.class, contested.receivers)
+    } else {
+        v.system.plain_function(v.lambdas[l].shape)
+    }
+    let Signature { inputs, output, receivers } = move signature
+    v.lambdas[l].receivers = receivers
     v.lambdas[l].ty = ty
     v.lambdas[l].inputs = inputs
     v.lambdas[l].output = output
@@ -415,7 +477,7 @@ fn Types.signature(mut t: Types, ty: TypeId) -> Option<Signature> {
 }
 
 /// Whether a constraint will make `ty`, a variable that isn't marked nullable, a Unit.
-priv fn System.becomes_unit(s: System, ty: TypeId) -> bool {
+fn System.becomes_unit(s: System, ty: TypeId) -> bool {
     let .Some(var) = s.types.as_var(ty) else {
         return false
     }
@@ -425,7 +487,7 @@ priv fn System.becomes_unit(s: System, ty: TypeId) -> bool {
     s.constraints(var).any({ c => c.kind != .Lower && s.types.is_unit(c.ty) })
 }
 
-priv fn Types.is_unit(t: Types, ty: TypeId) -> bool {
+fn Types.is_unit(t: Types, ty: TypeId) -> bool {
     let low = t.lower(ty)
     t.is_class(low, ClassId.UNIT) && !t.is_marked(low)
 }
@@ -443,6 +505,15 @@ priv fn Types.own_type(mut t: Types, lambda: Lambda) -> TypeId {
     t.function(class, args, lambda.receivers)
 }
 
+/// Gives the parameters of `lambda` their final types.
+fn Solver.settle_inputs(mut v: Solver, lambda: LambdaId) {
+    let l = lambda.index()
+    for i in 0..v.lambdas[l].inputs.len() {
+        let found = v.system.resolve(v.lambdas[l].inputs[i])
+        v.lambdas[l].inputs[i] = v.system.final_type(found)
+    }
+}
+
 /// Refuses a lambda that doesn't write the type of a parameter for which nothing gives one.
 // shortcut: K2 accepts it if the type is only inside another one, as in a `List<E>` for
 // `fun interface F<E : Comparable<E>>` and `F<*>`, when a program needs it.
@@ -458,13 +529,11 @@ priv fn Solver.check_unwritten(mut v: Solver, lambda: LambdaId) {
 }
 
 /// Stops the completion of `call` until the body of `lambda` is checked. If it repeats a
-/// lambda, the completion goes on with what the body of that one gave.
+/// lambda, the completion goes on with what the body of that one gave, and if its body
+/// decided which function is called, with what that gave.
 fn Solver.pause(mut v: Solver, call: CallId, extent: Extent, lambda: LambdaId) {
     let l = lambda.index()
-    for i in 0..v.lambdas[l].inputs.len() {
-        let found = v.system.resolve(v.lambdas[l].inputs[i])
-        v.lambdas[l].inputs[i] = v.system.final_type(found)
-    }
+    v.settle_inputs(lambda)
     v.check_unwritten(lambda)
     let known = v.lambdas[l].repeats
     if known is .Some(checked) && v.sees_others(lambda, checked) {
@@ -474,7 +543,39 @@ fn Solver.pause(mut v: Solver, call: CallId, extent: Extent, lambda: LambdaId) {
     v.pauses.push(Pause { call, extent, lambda, aside })
     if known is .Some(checked) {
         v.answer(call, v.known_body(checked))
+    } else if v.lambdas[l].body.clone() is .Some(body) {
+        v.lambdas[l].body = .None
+        v.lambdas[l].decided_first = true
+        v.answer(call, move body)
     }
+}
+
+/// Whether `lambda` can't have the type it got because its body, which decided the function
+/// that is called, was checked with other receivers or another `it`. K2 hardly looks. It
+/// crashes while it generates code, or the lambda it makes can't be called.
+priv fn Solver.loses_input(mut v: Solver, lambda: LambdaId) -> bool {
+    let Lambda { shape, contested, uses_unlisted: used, inputs, receivers: now, .. } = v.lambdas[lambda.index()].clone()
+    let .Some(Contested { inputs: seen, receivers: before, .. }) = move contested else {
+        return false
+    }
+    if shape.params.is_none() && seen.len() > before.count() && inputs.len() == now.count() {
+        return true
+    }
+    // K2 passes it by its place.
+    let becomes_this = before == (Receivers { contexts: 1 }) && now == (Receivers { extension: true })
+    if becomes_this && !v.system.is_subtype(.Strict, inputs[0], seen[0]) {
+        return true
+    }
+    if !becomes_this && ((now.extension && !before.extension) || (now.contexts == 0 && before.contexts > 0)) {
+        // The function that K2 makes has no receiver, or still has the context parameters.
+        return true
+    }
+    used.any({ i =>
+        // K2 can't handle a context parameter of a body that it checked before.
+        let gets = i >= before.count() || becomes_this || (i >= before.contexts.to_u64() && now.extension)
+        let at = if i < before.count() { now.contexts.to_u64() } else { now.count() }
+        !gets || at >= inputs.len() || !v.system.is_subtype(.Strict, inputs[at], seen[i])
+    })
 }
 
 /// Gives the lambda and what its body gives their final types.
@@ -486,9 +587,13 @@ fn Solver.finish_lambda(mut v: Solver, lambda: LambdaId) {
         return
     }
     let finished = [v.finish_operand(result, output) for result in results]
+    // A lambda inside can use them too, and its body is checked only now.
+    if v.lambdas[l].decided_first && v.loses_input(lambda) {
+        v.system.fail_shape(v.lambdas[l].ty)
+    }
     let types = [v.type_of(result) for result in finished]
     let unit = v.system.types.plain(ClassId.UNIT)
-    let is_unit = v.lambdas[l].returns_unit || v.system.types.is_unit(output)
+    let is_unit = v.lambdas[l].returns_unit || v.gives_unit(lambda) || v.system.types.is_unit(output)
     if is_unit {
         for i in 0..v.lambdas[l].returned {
             v.system.require(types[i], unit, .Argument)

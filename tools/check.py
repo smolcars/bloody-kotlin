@@ -46,7 +46,7 @@ def environment(work, inputs):
     env = {**os.environ, **inputs, "PYTHONDONTWRITEBYTECODE": "1"}
     for name, folder in (("TMPDIR", "tmp"), ("BLOOD_CACHE_DIR", "cache/blood"), ("KC_KOTLINC_CACHE", "cache")):
         path = Path(env.get(name, ""))
-        if ".." in path.parts or not path.is_relative_to(work):  # macOS always sets TMPDIR to its own disk
+        if ".." in path.parts or work not in path.parents:  # macOS always sets TMPDIR to its own disk
             env[name] = str(work / folder)
     env["PATH"] = f"{env['KOTLIN_HOME']}/bin{os.pathsep}{env['PATH']}"
     return env

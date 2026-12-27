@@ -23,7 +23,7 @@ class Check(unittest.TestCase):
     def test_temporary_files_stay_in_the_work_folder(self):
         work, inputs = Path("/work/w"), {"KOTLIN_HOME": "/work/w/kotlinc"}
         for inherited, expected in (("/var/folders/tmp", "/work/w/tmp"), ("", "/work/w/tmp"), ("/work/w/../tmp", "/work/w/tmp"),
-                                    ("/work/w/tmp/a", "/work/w/tmp/a")):
+                                    ("/work/w", "/work/w/tmp"), ("/work/w/tmp/a", "/work/w/tmp/a")):
             with patch.dict(os.environ, TMPDIR=inherited, BLOOD_CACHE_DIR="/elsewhere", KC_KOTLINC_CACHE="/elsewhere"):
                 env = environment(work, inputs)
             self.assertEqual([env[name] for name in ("TMPDIR", "BLOOD_CACHE_DIR", "KC_KOTLINC_CACHE")],

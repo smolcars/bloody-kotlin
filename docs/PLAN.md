@@ -94,16 +94,7 @@ before changing the pinned behavior.
   pass the same 1,642 and 1,150 tests as with JetBrains' compiler. With 29 of
   ktlint's 34 modules built by ours, its tests end as with JetBrains', 4,972
   passing. The other five need the Poko compiler plugin, which ours doesn't
-  have. Known and left: `-language-version` only changes the rules for `return`
-  in a function with an expression body, Java's `null` isn't refused in a few
-  statements that throw a `NullPointerException` in Kotlin, nor is a value of
-  the wrong class in some branches whose value isn't used, a generic call with
-  `!!` that ends a branch can't be inferred, and with `-jvm-default=disable` a
-  property's annotations and `@Throws` aren't on its `DefaultImpls` methods. An
-  annotation class marked with the program's own `@Repeatable` can be repeated,
-  and `@JvmOverloads` on a private constructor makes public overloads. Annotations
-  on the parameters of a function with context parameters are one parameter off,
-  and a `typealias` of `@Throws` does nothing on a function.
+  have. What is left is under [known gaps](#known-gaps).
 - [x] Fix two errors that had stopped Mihon and noah from building: a lambda
   checked before the type arguments of a constructor reference in an earlier
   argument were known, and `else value` read as the modifier `value` when a
@@ -118,6 +109,63 @@ Known limits outside both phases:
 - The code still uses the translated [memory model](RUNTIME.md), shared
   type tables and numbered callbacks, because Blood can't store a closure.
 - Smaller limits are marked `shortcut:` in the source.
+
+## Known gaps
+
+Found while fixing what ktfmt, KotlinPoet and ktlint showed, and compared with
+JetBrains Kotlin 2.5.0 on small programs. `J.get()` is a generic Java method,
+`<T> T get()`. None has a fix planned yet.
+
+**Different results at run time**
+
+- A branch whose value isn't used can miss a check. With `null` or a value of
+  the wrong class, JetBrains' throws and ours goes on. It happens when the call
+  ends an `if`, `when` or `try` inside another branch, when it is a generic
+  Kotlin function, and beside a branch of a nullable type:
+  `if (c) J.get() else null as String?`.
+- `val x = if (c) J.get() else Unit` is `null` where JetBrains' gives `Unit`.
+- A value that an unchecked cast made a `Nothing?` throws a
+  `ClassCastException` in `x.toString()` and as the value of an `if` beside
+  `null`, where JetBrains' accepts it.
+
+**Accepted, but refused by JetBrains'**
+
+- `-language-version` only changes the rules for `return` in a function with an
+  expression body. With 2.2, context parameters and `@all:` still compile.
+- An annotation class marked with the program's own `@Repeatable`, not
+  Kotlin's, can be repeated. Reading the annotations then fails.
+
+**Refused, but valid**
+
+- `J.get()!!` at the end of a branch whose value isn't used.
+- `run { if (c) J.get() else throw e }`, also with a generic Kotlin function.
+- `return` without a label in an inline function's lambda, inside an anonymous
+  function.
+- `import kotlin.Int.Companion`. Importing its members works.
+- An extension of `Enum.Companion` called as `Enum.ext()`.
+
+**Different class files, seen by reflection or from Java**
+
+- In a function with context parameters, annotations on the receiver and the
+  parameters are one parameter off for each context parameter. So is one written
+  on a setter's own parameter, as `set(@P v)`. Value classes place these
+  correctly. Annotations on a context parameter itself are lost everywhere.
+- A `typealias` of `@Throws` does nothing on a function.
+- With `-jvm-default=disable`, a property's annotations and `@Throws` aren't on
+  its `DefaultImpls` methods.
+- `@JvmOverloads` makes public overloads of a private or sealed class's
+  constructor.
+- A repeated annotation with Java's `@Retention(SOURCE)` is dropped.
+- In a value class, private functions are public, `@property:` annotations on
+  the wrapped property are lost, some methods have no generic signature, and an
+  interface property's default getter isn't copied into the class.
+
+**Different exception**
+
+- A `null` from `J.get()` after `?:`, or used as a number, throws a
+  `NullPointerException` with another message.
+- `!!` on a value that an unchecked cast made a `Nothing?` throws a
+  `ClassCastException`, not a `KotlinNothingValueException`.
 
 ## What counts
 

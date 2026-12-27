@@ -264,6 +264,9 @@ that returns one. None has a fix planned yet.
   `expect fun <T> over(a: T): T` with `actual fun <U> over(a: U): U`. JetBrains'
   says "the 'expect' and the 'actual' declarations are incompatible", because
   "the names of type parameters are different".
+- An inner class of a generic class, where Java names it after a Kotlin class
+  (`KSub.Inner`) or names an inner class of a Kotlin one with a dot (`Mid.Deep`).
+  Ours takes it as raw, so `put(1)` is accepted where only a `String` is.
 
 **Crashes on invalid code**
 
@@ -296,9 +299,6 @@ that returns one. None has a fix planned yet.
   doesn't exist.
 - `@A l@ val (a, b) = p` for an annotation that expressions can have. JetBrains'
   accepts it, but then nothing can use `a` and `b`.
-- An inner class of a Java class that extends one of arrays, with a wildcard:
-  `ArrayOf<?>.Inner` for `class ArrayOf<T> extends Outer<T[]>`. Ours takes it as
-  raw, so `get()` is an `Any!`, not an `Array<(out) Any!>`.
 
 **Different class files, seen by reflection or from Java**
 

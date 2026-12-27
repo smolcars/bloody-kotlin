@@ -216,6 +216,8 @@ priv fn Scope.inner_of(s: Scope, outer: str, segment: Segment, name: str) -> str
 /// NestedInSuperClass in J1 extends KFirst, where KFirst : SuperClass<String>(),
 /// is `SuperClass<String>.NestedInSuperClass`.
 priv fn Scope.implied_outside(s: Scope, segment: Segment, class: str) -> Option<str> needs { rt.Go } {
+    // As `is_raw`.
+    if segment.args.len == 0 && s.sources.outside.generic_supers(class) is .Some(kotlin) && !kotlin.type_params.is_empty() { return .None }
     let .Some(outer) = s.sources.outside.inner_of(class) else { return .None }
     let next = s.class
     while next is .Some(id) {
@@ -251,7 +253,8 @@ priv fn Scope.qualified_outer(s: Scope, segments: [Segment], class: str) -> Opti
     let own = written[0..written.len() - 1]
     let name = s.sources.file(inner).str(s.sources.class(inner).name)
     if qualifier == outer { return if own.contains("<") { .Some(s.inner_of(own, segments[last], name)) } else { .None } }
-    match s.sources.enclosing_outer(through, s.sources.bind_class(through, own), outer) {
+    let .Some(args) = s.sources.bind_class(through, own) else { return .None }
+    match s.sources.enclosing_outer(through, .Some(args), outer) {
         .Known(signature) => .Some(s.inner_of(signature, segments[last], name))
         .Raw | .Missing => .None
     }
@@ -282,7 +285,7 @@ priv fn Scope.with_owners(s: Scope, signature: str, class: str) -> Option<str> n
 priv enum Extended {
     /// It doesn't.
     Missing
-    /// Without type arguments, or through a class that has none.
+    /// Without type arguments, or with those of a raw class.
     Raw
     /// The signature without its final `;`: `Outer<T>` for Sub extends Mid<T>,
     /// where Mid<X> extends Outer<X>.
@@ -309,7 +312,7 @@ priv fn Sources.outer_through(s: Sources, c: ClassRef, args: Option<Vec<Argument
         let written = scope.signature(t)
         let signature: Option<str> = match args {
             .Some(list) => match scope.with_owners(written[0..written.len() - 1], s.name(c)) {
-                .Some(owned) => substitute(owned, list)
+                .Some(owned) => .Some(substitute(owned, list))
                 .None => .None
             }
             .None => .None
@@ -317,43 +320,47 @@ priv fn Sources.outer_through(s: Sources, c: ClassRef, args: Option<Vec<Argument
         if name == outer {
             return if scope.is_generic(t) && signature is .Some(known) { .Known(known) } else { .Raw }
         }
-        let found = match s.find(name) {
-            .None => s.outer_outside(name, signature, outer, depth + 1)
-            .Some(super_class) => {
-                let bound: Option<Vec<Argument>> = if signature is .Some(known) { s.bind_class(super_class, known) } else { .None }
-                s.outer_through(super_class, bound, outer, depth + 1)
-            }
-        }
+        let found = s.outer_of_super(name, signature, outer, depth + 1)
         if !(found is .Missing) { return found }
     }
     .Missing
 }
 
-/// `outer_through` a class the sources don't have, which a Java class extends
-/// with a signature, or None if it is raw: through the Kotlin classes whose
-/// generic supertypes are known.
-priv fn Sources.outer_outside(s: Sources, name: str, signature: Option<str>, outer: str, depth: u32) -> Extended needs { rt.Go } {
+/// `outer_through` a supertype with a signature, or None if it has no type
+/// arguments. A class without type parameters isn't raw then.
+priv fn Sources.outer_of_super(s: Sources, name: str, signature: Option<str>, outer: str, depth: u32) -> Extended needs { rt.Go } {
+    let known = if signature is .Some(written) { written } else { "" }
+    match s.find(name) {
+        .Some(class) => s.outer_through(class, s.bind_class(class, known), outer, depth)
+        .None => s.outer_outside(name, known, outer, depth)
+    }
+}
+
+/// `outer_of_super` for a class the sources don't have, one of the module's
+/// Kotlin classes. "" is the signature without type arguments.
+priv fn Sources.outer_outside(s: Sources, name: str, signature: str, outer: str, depth: u32) -> Extended needs { rt.Go } {
     if depth > 16 { return .Missing }
     let .Some(supers) = s.outside.generic_supers(name) else { return .Missing }
-    let args: Option<Vec<Argument>> = if signature is .Some(known) { bind(supers.type_params, known) } else { .None }
+    let args = bind(supers.type_params, signature)
     for written in supers.signatures {
-        let end = if written.ends_with(";") { written.len() - 1 } else { written.len() }
-        let from: u64 = if written.starts_with("L") { 1 } else { 0 }
-        let to = std.bytes.find_byte(written, from, end, '<')
-        let super_name = written[from..to]
+        // A type parameter can't be a supertype.
+        if !written.starts_with("L") { continue }
+        let end = written.len() - 1
+        let to = std.bytes.find_byte(written, 1, end, '<')
+        let super_name = written[1..to]
         let super_signature: Option<str> = match args {
             // One of a Kotlin class around this one has no type argument here.
             .Some(list) => if variables(written[0..end]).any({ v => !list.any({ a => a.name == written[v.start..v.end] }) }) {
                 .None
             } else {
-                substitute(written[0..end], list)
+                .Some(substitute(written[0..end], list))
             }
             .None => .None
         }
         if super_name == outer {
             return if to < end && super_signature is .Some(known) { .Known(known) } else { .Raw }
         }
-        let found = s.outer_outside(super_name, super_signature, outer, depth + 1)
+        let found = s.outer_of_super(super_name, super_signature, outer, depth + 1)
         if !(found is .Missing) { return found }
     }
     .Missing
@@ -474,20 +481,26 @@ priv fn variables(signature: str) -> Vec<Place> {
     found
 }
 
-/// Replaces the type variables of a signature that there are arguments for. None
-/// if a wildcard would be where only a type can be, as in an array.
-priv fn substitute(signature: str, args: Vec<Argument>) -> Option<str> {
+/// Replaces the type variables of a signature that there are arguments for. A
+/// wildcard can't follow another one or be an array's element. As in kotlinc,
+/// its bound is there instead, and `? extends ?` is `?`.
+priv fn substitute(signature: str, args: Vec<Argument>) -> str {
     let out = std.text.with_capacity(signature.len())
     let copied: u64 = 0
     for v in variables(signature) {
-        if args.find_index({ a => a.name == signature[v.start..v.end] }) is .Some(at) {
-            let argument = args[at].signature
-            if argument.byte(0) is '*' | '+' | '-' && signature.byte(v.start - 2) is '[' | '+' | '-' { return .None }
-            out.push(signature[copied..v.start - 1])
-            out.push(argument)
-            copied = v.end + 1
+        let .Some(at) = args.find_index({ a => a.name == signature[v.start..v.end] }) else { continue }
+        let argument = args[at].signature
+        let start = v.start - 1
+        match (signature.byte(start - 1), argument.byte(0)) {
+            ('[', '*') => argument = "Ljava/lang/Object;"
+            ('+' | '-', '*') => start -= 1
+            ('[' | '+' | '-', '+' | '-') => argument = argument[1..argument.len()]
+            _ => {}
         }
+        out.push(signature[copied..start])
+        out.push(argument)
+        copied = v.end + 1
     }
     if copied < signature.len() { out.push(signature[copied..signature.len()]) }
-    .Some(out)
+    out
 }

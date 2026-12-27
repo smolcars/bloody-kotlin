@@ -96,8 +96,49 @@ public class H<T> extends G<String>.Q {
     public H(G<String> g) { g.super(); }
     public Inner read() { return new Inner(); }
 }
+// FILE: p/Text.java
+package p;
+public class Text extends Outer<String> { public Text() { super("fixed"); } }
+// FILE: p/FromText.java
+package p;
+public class FromText<T> extends Text {}
+// FILE: p/Same.java
+package p;
+public class Same<T> extends Outer<T> { public Same(T value) { super(value); } }
+// FILE: p/Around.java
+package p;
+public class Around extends Outer<Integer> {
+    public Around() { super(7); }
+    // Text isn't raw where FromText is.
+    public class Fixed extends FromText { public Inner read() { return new Inner(); } }
+    public class Kotlin extends KSame<String> {
+        public Kotlin() { super("through Kotlin"); }
+        public Inner read() { return new Inner(); }
+    }
+    public class RawKotlin extends KSame {
+        public RawKotlin() { super("raw"); }
+        public Inner read() { return new Inner(); }
+    }
+    public class Alias extends KAlias { public Inner read() { return new Inner(); } }
+}
+// FILE: p/JPairs.java
+package p;
+public class JPairs extends KOuter<String> {
+    public JPairs() { super("outer"); }
+    public Pair raw() { return new Pair<Integer>(8); }
+    public Pair<Integer> given() { return new Pair<Integer>(9); }
+    public Plain plain() { return new Plain(); }
+}
 // FILE: p/Main.kt
 package p
+
+open class KSame<U>(value: U) : Same<U>(value)
+typealias Words = List<String>
+open class KAlias : Same<Words>(listOf("alias"))
+open class KOuter<A>(val value: A) {
+    inner class Pair<B>(val second: B) { fun first(): A = value }
+    inner class Plain { fun get(): A = value }
+}
 
 fun typeOf(value: Any?) = "some $value"
 fun typeOf(value: Int?) = "Int $value"
@@ -143,5 +184,14 @@ fun main() {
     println(typeOf(g.rawPair().second))
     println(typeOf(g.rawDeep().get()))
     println(typeOf(Numbers().FromRaw(g).read().get()))
-    println(ArrayOf(arrayOf("one")).any().get() is Array<*>)
+    println(ArrayOf(arrayOf("one")).any().get().size)
+
+    val around = Around()
+    println(typeOf(around.Fixed().read().get()))
+    println(typeOf(around.Kotlin().read().get()))
+    println(typeOf(around.RawKotlin().read().get()))
+    println(typeOf(around.Alias().read().get()))
+    println(typeOf(JPairs().raw().second))
+    println(typeOf(JPairs().given().first()) + typeOf(JPairs().given().second))
+    println(typeOf(JPairs().plain().get()))
 }

@@ -42,6 +42,8 @@ this order:
      with the old code and kotlinc on the test suites. It types branches of
      finished values at least as well in every category.
    - [ ] Switch literals and branches over and delete their old code.
+   - [ ] Solve calls in the core as well: generic calls, overloads and lambdas
+     with a function type are done; the compiler doesn't use them yet.
 3. [ ] **Mechanical cleanup.** Remove trace calls, string tables, numbered
    callbacks and generated accessors, one kind per commit. The class files
    stay the same byte for byte.
@@ -188,6 +190,13 @@ that returns one. None has a fix planned yet.
   a generic call in a branch, gives an `Int`. Adding `+ 1` to it is refused.
 - The overloads of `@JvmOverloads` constructors of inner and enum classes lack
   the outer object, or the name and ordinal. They are for Java only.
+- `var p = list.get(0); p = null; println(p)` for a
+  `java.util.Collections.singletonList<Int>(5)` compiles and then throws a
+  `NullPointerException`, where JetBrains' prints `null`. The variable is stored
+  as an `int`. The [new inference](INFERENCE.md) keeps the type `Int!`, so this
+  should go once calls and variables take their types from it.
+- A `long` constant that a Java source converts to `float` is rounded twice:
+  `static final float F = 1152921573326323713L;` is one step too small.
 
 **Accepted, but refused by JetBrains'**
 
@@ -200,6 +209,13 @@ that returns one. None has a fix planned yet.
 - Two functions that `@JvmExposeBoxed` gives the same signature.
 - A lambda that returns a lambda, where only another type fits:
   `listOf(g({ 1L }) { }, g({ { 1 } }) { })` for a `<T> g(a: () -> T, b: (T) -> Unit)`.
+
+**Crashes on invalid code**
+
+- Java classes that extend each other in a circle through nested classes that
+  don't exist, `class A extends B.N {}` and `class B extends A.M {}`, make the
+  reader of Java sources recurse until the stack is full. JetBrains' says that
+  it can't access `B.N`.
 
 **Refused, but valid**
 

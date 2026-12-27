@@ -24,6 +24,8 @@ pub enum Form {
 pub enum Operand {
     Value { ty: TypeId }
     Call { call: CallId }
+    /// Refused unless it is passed to a function or is the result of another lambda.
+    Lambda { lambda: LambdaId }
 }
 
 struct Call {
@@ -38,6 +40,8 @@ struct Call {
     /// Each value here gets its final type when the call is done.
     operands: Vec<Operand>
     done: bool = false
+    /// An elvis whose first completion hasn't ended.
+    new_elvis: bool = false
     /// Another call has it as an operand.
     nested: bool = false
     /// The expected type was made the call's own type, which can hide a more
@@ -51,10 +55,13 @@ struct Call {
 pub struct Solver {
     pub system: System
     priv calls: Vec<Call>
+    priv lambdas: Vec<Lambda>
+    /// The calls that wait for a lambda's body, each inside the one before.
+    priv pauses: Vec<Pause>
 }
 
 pub fn Solver.new() -> Solver {
-    Solver { system: System.new(), calls: [] }
+    Solver { system: System.new(), calls: [], lambdas: [], pauses: [] }
 }
 
 pub fn CallId.index(call: CallId) -> u64 {
@@ -75,6 +82,7 @@ pub fn Solver.type_of(v: Solver, operand: Operand) -> TypeId {
     match operand {
         .Value { ty } => ty
         .Call { call } => v.calls[call.index()].ty
+        .Lambda { lambda } => v.lambdas[lambda.index()].ty
     }
 }
 
@@ -110,22 +118,20 @@ pub fn Solver.call(mut v: Solver, form: Form, operands: [Operand], mode: Mode) -
     let open = v.system.types.nullable(bare)
     let ty = if form == .NotNull { v.system.types.not_null(bare) } else { bare }
     let params = [if form == .NotNull || form == .Elvis && i == 0 { open } else { bare } for i in 0..operands.len()]
-    let call = v.open_call(Call { form: .Some(form), vars: [var], params, ty, operands: [operand for operand in operands] })
+    let call = v.open_call(Call { form: .Some(form), vars: [var], params, ty, operands: [operand for operand in operands], new_elvis: form == .Elvis }, [])
     v.expect(call, seen)
     v.solve(call, seen)
-    if form == .Elvis {
-        v.narrow_elvis(call)
-    }
     call
 }
 
-/// Adds a call and passes its operands.
-fn Solver.open_call(mut v: Solver, move opened: Call) -> CallId {
+/// Adds a call and passes its operands. `receivers` are those of its parameters, or
+/// empty for a branching expression.
+fn Solver.open_call(mut v: Solver, move opened: Call, receivers: Vec<Receivers>) -> CallId {
     let call = CallId { raw: v.calls.len().to_u32() }
     let count = opened.operands.len()
     v.calls.push(move opened)
     for i in 0..count {
-        v.pass(call, i)
+        v.pass(call, i, if i < receivers.len() { receivers[i].clone() } else { .Unknown })
     }
     call
 }
@@ -147,17 +153,30 @@ pub fn Solver.pass_to(mut v: Solver, operand: Operand, param: TypeId) -> Operand
             }
             operand
         }
+        .Lambda { .. } => {
+            v.system.fail_shape(param)
+            operand
+        }
     }
 }
 
 /// Passes operand `i` to the parameter it belongs to.
-priv fn Solver.pass(mut v: Solver, call: CallId, i: u64) {
+priv fn Solver.pass(mut v: Solver, call: CallId, i: u64, move receivers: Receivers) {
     let operand = v.calls[call.index()].operands[i]
-    if operand is .Call { call: inner } {
-        assert !v.calls[inner.index()].nested
-        v.calls[inner.index()].nested = true
+    v.nest(operand)
+    let param = v.calls[call.index()].params[i]
+    match operand {
+        .Lambda { lambda } => v.open_lambda(lambda, param, move receivers)
+        _ => v.pass_open(operand, param)
     }
-    v.pass_open(operand, v.calls[call.index()].params[i])
+}
+
+/// Notes that `operand` belongs to a call, which can only happen once.
+fn Solver.nest(mut v: Solver, operand: Operand) {
+    if operand is .Call { call } {
+        assert !v.calls[call.index()].nested
+        v.calls[call.index()].nested = true
+    }
 }
 
 /// Requires that `operand` fits `param`, which can mention variables.
@@ -211,7 +230,7 @@ priv fn Solver.takes_expected(mut v: Solver, call: CallId, wanted: TypeId) -> bo
     if v.calls[call.index()].form == .Some(.NotNull) && v.system.types.can_be_null(wanted) {
         return false
     }
-    for part in v.unsolved(call) {
+    for part in v.unsolved(call).calls {
         if v.calls[part.index()].form == .Some(.Elvis) {
             return false
         }
@@ -219,45 +238,85 @@ priv fn Solver.takes_expected(mut v: Solver, call: CallId, wanted: TypeId) -> bo
     true
 }
 
-/// The call and the unsolved calls nested in it, outer ones first.
-fn Solver.unsolved(v: Solver, call: CallId) -> Vec<CallId> {
-    let found: Vec<CallId> = []
-    v.add_unsolved(call, mut found)
+/// What is left to do in a call, outer parts first.
+struct Unsolved {
+    calls: Vec<CallId> = []
+    /// Those whose bodies aren't checked.
+    lambdas: Vec<LambdaId> = []
+}
+
+/// The call and the unsolved calls and lambdas nested in it.
+fn Solver.unsolved(v: Solver, call: CallId) -> Unsolved {
+    let found = Unsolved {}
+    v.add_unsolved(.Call(call), mut found)
     found
 }
 
-priv fn Solver.add_unsolved(v: Solver, call: CallId, mut into: Vec<CallId>) {
-    if v.is_done(call) {
-        return
-    }
-    into.push(call)
-    for operand in v.operands(call) {
-        if operand is .Call { call: inner } {
-            v.add_unsolved(inner, mut into)
+priv fn Solver.add_unsolved(v: Solver, operand: Operand, mut into: Unsolved) {
+    match operand {
+        .Value { .. } => {}
+        .Call { call } => if !v.is_done(call) {
+            into.calls.push(call)
+            for part in v.operands(call) {
+                v.add_unsolved(part, mut into)
+            }
+        }
+        .Lambda { lambda } => if v.lambdas[lambda.index()].results is .Some(results) {
+            for result in results {
+                v.add_unsolved(result, mut into)
+            }
+        } else {
+            into.lambdas.push(lambda)
         }
     }
 }
 
 fn Solver.solve(mut v: Solver, call: CallId, mode: Mode) {
     let ty = v.calls[call.index()].ty
-    let full = match mode {
-        .Independent | .Expected { forced: true, .. } => true
-        .Dependent | .Expected { .. } => v.system.extent_for(ty) == .Full
+    let extent = match mode {
+        .Independent | .Expected { forced: true, .. } => Extent.Full
+        .Dependent | .Expected { .. } => v.system.extent_for(ty, v.waiting(call))
     }
+    v.advance(call, extent)
+}
+
+/// The lambdas of an unsolved call whose bodies aren't checked.
+priv fn Solver.waiting(v: Solver, call: CallId) -> Vec<Waiting> {
+    [v.lambdas[lambda.index()].to_waiting() for lambda in v.unsolved(call).lambdas]
+}
+
+priv fn Lambda.to_waiting(l: Lambda) -> Waiting {
+    Waiting { ty: l.ty, inputs: l.inputs.clone(), output: l.output }
+}
+
+/// The variables of a call and of the unsolved calls nested in it, in the order in
+/// which equally ready ones are solved.
+fn Solver.order_of(v: Solver, call: CallId) -> Vec<VarId> {
     let order: Vec<VarId> = []
-    for part in v.unsolved(call) {
-        for var in v.calls[part.index()].vars {
-            order.push(var)
-        }
+    for part in v.unsolved(call).calls {
+        order.append_copy(v.calls[part.index()].vars)
     }
-    v.system.complete(ty, order, if full { .Full } else { .Partial })
-    if full {
+    order
+}
+
+/// Completes the call, or stops at the next lambda whose body has to be checked.
+fn Solver.advance(mut v: Solver, call: CallId, extent: Extent) {
+    let ty = v.calls[call.index()].ty
+    if v.system.complete(ty, v.order_of(call), v.waiting(call), extent) is .Some(next) {
+        v.pause(call, extent, v.unsolved(call).lambdas[next])
+        return
+    }
+    if extent == .Full {
         let solved = v.system.resolve(ty)
         let around = v.system.widen(solved, .Unsettled)
         v.finish(call, around)
         if v.calls[call.index()].took_expected {
             v.calls[call.index()].precise = v.precise_type(call)
         }
+    }
+    if v.calls[call.index()].new_elvis {
+        v.calls[call.index()].new_elvis = false
+        v.narrow_elvis(call)
     }
 }
 
@@ -278,18 +337,20 @@ priv fn Solver.finish(mut v: Solver, call: CallId, around: TypeId) {
     v.calls[c].done = true
     for i in 0..v.calls[c].operands.len() {
         let wanted = if v.calls[c].form.is_some() { around } else { v.system.resolve(v.calls[c].params[i]) }
-        match v.calls[c].operands[i] {
-            .Value { ty } => {
-                let settled = v.system.types.settle_literal(ty, .Some(wanted))
-                v.calls[c].operands[i] = .Value(settled)
-            }
-            .Call { call: inner } => {
-                if !v.is_done(inner) {
-                    v.finish(inner, wanted)
-                }
-            }
-        }
+        v.calls[c].operands[i] = v.finish_operand(v.calls[c].operands[i], wanted)
     }
+}
+
+/// The operand with its final type, which is passed to a `wanted`.
+fn Solver.finish_operand(mut v: Solver, operand: Operand, wanted: TypeId) -> Operand {
+    match operand {
+        .Value { ty } => return .Value(v.system.types.settle_literal(ty, .Some(wanted)))
+        .Call { call } => if !v.is_done(call) {
+            v.finish(call, wanted)
+        }
+        .Lambda { lambda } => v.finish_lambda(lambda)
+    }
+    operand
 }
 
 /// The common type of the branches, if it says more than the expected type.

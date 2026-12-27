@@ -1,0 +1,231 @@
+/// The parser's position in the tokens. It does what JetBrains' SemanticWhitespaceAwarePsiBuilder does, so that the
+/// trees are the same.
+namespace psi
+
+/// What the code around a position allows.
+@derive(Copy, Eq, Hash)
+pub struct Context {
+    /// Whether the end of a line ends an expression, which it doesn't in parentheses.
+    pub newlines: bool = true
+    /// Whether `?.`, `?:`, `|.` and `!!` are one token each.
+    pub joining: bool = true
+    /// Whether a call can have a lambda after it. After `by`, a brace starts the body of the class.
+    pub lambdas: bool = true
+    /// Where the source ends for the parser, if that is before its end.
+    pub limit: u32 = NOWHERE
+}
+
+pub const NOWHERE: u32 = 0xffff_ffff
+
+/// Parses a file, or a block in it, to the events that make its tree.
+pub struct Parser {
+    source: [u8]
+    /// All of the source's tokens, and an `End`.
+    tokens: Vec<Token>
+    /// The tokens of the part that is parsed.
+    first: u64 = 0
+    end: u64
+    at: u64 = 0
+    /// Whether the position is known to be after white space and comments.
+    settled: bool = false
+    context: Context = Context {}
+    events: Vec<Event> = []
+    /// The last of the part's events that count.
+    last: u32 = NOWHERE
+    /// The newest event that was put before an older one.
+    preceding: u32 = 0
+    messages: Vec<str> = []
+    attempts: Attempts = Attempts {}
+    /// How many of the functions that a source without brackets can nest are running.
+    depth: u32 = 0
+    is_too_deep: bool = false
+}
+
+/// Goes on with a part of the tokens whose text was skipped, as if nothing in it had been parsed.
+pub fn Parser.restart(mut p: Parser, first: u64, end: u64) {
+    for i in first..end { p.tokens[i].kind = p.tokens[i].lexed() }
+    p.first = first
+    p.end = end
+    p.at = first
+    p.settled = false
+    p.context = Context {}
+    p.last = NOWHERE
+    p.preceding = 0
+    p.attempts.forget()
+}
+
+pub fn Parser.is_trivia(p: Parser, token: u64) -> bool { WHITE_SPACE_OR_COMMENTS.has(p.tokens[token].kind) }
+
+/// Whether no tokens are left. Goes to the next one first.
+priv fn Parser.is_done(mut p: Parser) -> bool {
+    if !p.settled {
+        p.settled = true
+        p.skip_trivia()
+    }
+    p.at >= p.end
+}
+
+pub fn Parser.skip_trivia(mut p: Parser) {
+    while p.at < p.end && p.is_trivia(p.at) { p.at += 1 }
+}
+
+/// The next token that isn't white space or a comment.
+priv fn Parser.after(p: Parser, token: u64) -> u64 {
+    let next = token + 1
+    while next < p.end && p.is_trivia(next) { next += 1 }
+    next
+}
+
+priv fn Parser.is_beyond(p: Parser, token: u64) -> bool { p.tokens[std.num.min(token, p.end)].start >= p.context.limit }
+
+pub fn Parser.eof(mut p: Parser) -> bool { p.is_done() || p.is_beyond(p.at) }
+
+/// The kind of the current token, or `End`.
+pub fn Parser.token(mut p: Parser) -> Kind {
+    if p.eof() { return .End }
+    let kind = p.read(p.at)
+    if p.context.joining { p.joined(kind, 1) } else { kind }
+}
+
+/// The keyword that the current token spells, or its kind.
+pub fn Parser.word(p: Parser) -> Kind { p.tokens[p.at].word }
+
+/// The text of the token at the position. There has to be one.
+pub fn Parser.text(p: Parser) -> [u8] from { p } {
+    p.source[p.tokens[p.at].start.to_u64()..p.tokens[p.at + 1].start.to_u64()]
+}
+
+/// The kind of any token some steps away, white space and comments too, or `End`.
+pub fn Parser.neighbor(mut p: Parser, steps: i64) -> Kind {
+    let token = p.at.to_i64() + steps
+    if token < p.first.to_i64() || token >= p.end.to_i64() { return .End }
+    p.read(token.to_u64())
+}
+
+/// The kind of a token, on which the result of the running attempts then depends.
+priv fn Parser.read(mut p: Parser, token: u64) -> Kind {
+    p.attempts.note(token)
+    p.tokens[token].kind
+}
+
+/// The one token that a token makes with that some steps after the current one, or its own kind.
+priv fn Parser.joined(mut p: Parser, kind: Kind, steps: i64) -> Kind {
+    match kind {
+        .Quest => match p.neighbor(steps) {
+            .Dot => .SafeAccess
+            .Colon => .Elvis
+            _ => kind
+        }
+        .Or => if p.neighbor(steps) is .Dot { .ErrorSafeAccess } else { kind }
+        .Excl => if p.neighbor(steps) is .Excl { .Exclexcl } else { kind }
+        _ => kind
+    }
+}
+
+priv fn is_joined(kind: Kind) -> bool { kind is .SafeAccess | .Elvis | .ErrorSafeAccess | .Exclexcl }
+
+/// The kind of the token some steps ahead, or `End`. Two tokens after the current one join only if they are the second
+/// and third after it, as in JetBrains' parser.
+pub fn Parser.ahead(mut p: Parser, steps: u64) -> Kind {
+    if p.eof() { return .End }
+    let is_joining = p.context.joining && p.context.limit == NOWHERE
+    let is_long = is_joining && is_joined(p.token())
+    let token = p.at
+    for _ in 0..if is_long { steps + 1 } else { steps } { token = p.after(token) }
+    if token >= p.end || p.is_beyond(token) { return .End }
+    let kind = p.read(token)
+    if is_joining && !is_long { p.joined(kind, 2) } else { kind }
+}
+
+/// How many tokens of a kind follow the current one, and the kind of the one after them. It is what asking `ahead`
+/// for each would find.
+pub fn Parser.ahead_past(mut p: Parser, kind: Kind) -> (u64, Kind) {
+    if p.eof() { return (0, .End) }
+    let is_joining = p.context.joining && p.context.limit == NOWHERE
+    let token = p.at
+    if is_joining && is_joined(p.token()) {
+        is_joining = false
+        token = p.after(token)
+    }
+    let count = 0u64
+    loop {
+        token = p.after(token)
+        if token >= p.end || p.is_beyond(token) { return (count, .End) }
+        let next = p.read(token)
+        if is_joining { next = p.joined(next, 2) }
+        if next != kind { return (count, next) }
+        count += 1
+    }
+}
+
+/// Where the current token starts.
+pub fn Parser.offset(mut p: Parser) -> u32 {
+    let _ = p.is_done()
+    p.tokens[p.at].start
+}
+
+pub fn Parser.advance(mut p: Parser) {
+    let kind: Kind = if p.context.joining { p.token_or_beyond() } else { .End }
+    if is_joined(kind) {
+        let token = p.mark()
+        p.step()
+        p.step()
+        p.collapse(token, kind)
+    } else {
+        p.step()
+    }
+}
+
+/// The current token, even if it is after the limit.
+priv fn Parser.token_or_beyond(mut p: Parser) -> Kind {
+    if p.is_done() { return .End }
+    let kind = p.read(p.at)
+    p.joined(kind, 1)
+}
+
+/// Goes past one token, without joining it with the next.
+pub fn Parser.step(mut p: Parser) {
+    if p.is_done() { return }
+    p.settled = false
+    p.at += 1
+}
+
+/// Whether the current token is the first on its line, where that matters.
+pub fn Parser.is_after_newline(mut p: Parser) -> bool {
+    if !p.context.newlines { return false }
+    if p.is_done() { return true }
+    let token = p.at
+    while token > p.first && p.is_trivia(token - 1) {
+        token -= 1
+        if p.tokens[token].kind is .WhiteSpace && p.newlines(token) > 0 { return true }
+    }
+    false
+}
+
+/// How many lines end in a token.
+pub fn Parser.newlines(p: Parser, token: u64) -> u64 {
+    let count = 0u64
+    for c in p.source[p.tokens[token].start.to_u64()..p.tokens[token + 1].start.to_u64()] { if c == '\n' { count += 1 } }
+    count
+}
+
+/// Takes the current token for a keyword or a name.
+pub fn Parser.remap(mut p: Parser, kind: Kind) {
+    p.attempts.note_remap(p.at, p.tokens[p.at].kind, kind)
+    p.tokens[p.at].kind = kind
+}
+
+/// Starts brackets. Returns the context to go back to after them.
+pub fn Parser.enter(mut p: Parser, newlines: bool) -> Context {
+    let outer = p.context
+    p.context.newlines = newlines
+    p.context.lambdas = true
+    outer
+}
+
+/// Takes `?.`, `?:`, `|.` and `!!` apart. Returns the context to go back to.
+pub fn Parser.split_operators(mut p: Parser) -> Context {
+    let outer = p.context
+    p.context.joining = false
+    outer
+}

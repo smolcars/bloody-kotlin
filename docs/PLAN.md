@@ -38,7 +38,9 @@ this order:
    in full. Start with a trial on literals and branches beside the old code.
    Switch only when it is no worse, then delete the old code.
    - [x] [The core](INFERENCE.md), with tests that kotlinc 2.5.0 agrees with.
-   - [ ] Compare it with the old code and kotlinc on the test suites.
+   - [x] [Compare it](INFERENCE.md#compared-with-the-old-checker-and-kotlinc)
+     with the old code and kotlinc on the test suites. It types branches of
+     finished values at least as well in every category.
    - [ ] Switch literals and branches over and delete their old code.
 3. [ ] **Mechanical cleanup.** Remove trace calls, string tables, numbered
    callbacks and generated accessors, one kind per commit. The class files

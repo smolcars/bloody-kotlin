@@ -243,10 +243,15 @@ that returns one. None has a fix planned yet.
 
 **Crashes on invalid code**
 
-- Java classes that extend each other in a circle through nested classes that
-  don't exist, `class A extends B.N {}` and `class B extends A.M {}`, make the
-  reader of Java sources recurse until the stack is full. JetBrains' says that
-  it can't access `B.N`.
+- A Java class that extends itself, as `class A extends A {}` or through other
+  classes, makes the compiler run out of memory when Kotlin calls one of its
+  methods. JetBrains' crashes as well, but only on the call: a type `A` or `A()`
+  compiles.
+
+**Different messages**
+
+- A Java class in package `p` whose superclass `N` doesn't exist: ours can't
+  access `p.N`, JetBrains' `N`.
 
 **Refused, but valid**
 
@@ -263,6 +268,8 @@ that returns one. None has a fix planned yet.
   private one.
 - `listOf(g({ listOf(1L to 1) }) { }, g({ listOf(any) }) { })` for the `g` above
   and an `any: Any`.
+- `a.toString()` and the other methods of `Any` on a Java class whose superclass
+  doesn't exist.
 
 **Different class files, seen by reflection or from Java**
 

@@ -264,13 +264,6 @@ that returns one. None has a fix planned yet.
   `expect fun <T> over(a: T): T` with `actual fun <U> over(a: U): U`. JetBrains'
   says "the 'expect' and the 'actual' declarations are incompatible", because
   "the names of type parameters are different".
-- A static nested Java class that reaches an inner class through a class of the
-  one around it, where both have a type variable of the same name:
-  `class Outer<A> { class Inner { A get() } }` and
-  `class G<T> { class Q extends Outer<T> {} static class S<T> { Q.Inner x() } }`.
-  In JetBrains' `x().get()` has the type `T` of `G`, so
-  `val a: String = s.x().get()` is refused for an `S<String>`. Ours takes the `T`
-  of `S` and accepts it, and the cast can fail at run time.
 
 **Crashes on invalid code**
 

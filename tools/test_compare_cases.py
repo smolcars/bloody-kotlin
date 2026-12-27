@@ -427,6 +427,76 @@ class Cases(unittest.TestCase):
             finally:
                 pool.close()
 
+    def test_kc_pool_rejects_between_request_crash_bad_retire_and_shutdown_failure(self):
+        if os.name != "posix":
+            self.skipTest("_KcPool is POSIX-only")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_kc = root / "fake-kc-bad"
+            fake_kc.write_text(
+                f"#!{sys.executable}\n"
+                "import json, sys, time\n"
+                "for line in sys.stdin:\n"
+                "    args = json.loads(line)\n"
+                "    if 'DIE_AFTER_OK' in args:\n"
+                "        sys.stdout.write(json.dumps({'code': 0, 'out': ''}) + '\\n')\n"
+                "        sys.stdout.flush()\n"
+                "        sys.stderr.write('post-reply crash\\n')\n"
+                "        sys.stderr.flush()\n"
+                "        sys.exit(2)\n"
+                "    if 'BAD_EXIT_TRUE' in args:\n"
+                "        sys.stdout.write(json.dumps({'code': 1, 'out': 'err', 'exit': True}) + '\\n')\n"
+                "        sys.stdout.flush()\n"
+                "        sys.stderr.write('retire panic\\n')\n"
+                "        sys.stderr.flush()\n"
+                "        sys.exit(2)\n"
+                "    if 'BAD_SHUTDOWN' in args:\n"
+                "        sys.stdout.write(json.dumps({'code': 0, 'out': ''}) + '\\n')\n"
+                "        sys.stdout.flush()\n"
+                "        for _ in sys.stdin:\n"
+                "            pass\n"
+                "        sys.stderr.write('shutdown panic\\n')\n"
+                "        sys.stderr.flush()\n"
+                "        sys.exit(2)\n"
+                "    if 'HANG_SHUTDOWN' in args:\n"
+                "        sys.stdout.write(json.dumps({'code': 0, 'out': ''}) + '\\n')\n"
+                "        sys.stdout.flush()\n"
+                "        time.sleep(5)\n"
+                "        sys.exit(0)\n"
+            )
+            fake_kc.chmod(0o755)
+
+            # 1. Worker dying between requests must fail loudly on the next compile().
+            pool = compare_cases._KcPool(fake_kc, 1)
+            try:
+                self.assertEqual(pool.compile(["DIE_AFTER_OK"]), (0, ""))
+                # Wait briefly for child to exit before next request.
+                pool._procs[0][0].wait(timeout=5)
+                with self.assertRaisesRegex(RuntimeError, r"(?s)worker exited unexpectedly \(code 2\).*post-reply crash"):
+                    pool.compile(["NEXT"])
+            finally:
+                pool.close()
+
+            # 2. Worker returning exit:true then exiting nonzero must fail loudly.
+            pool = compare_cases._KcPool(fake_kc, 1)
+            try:
+                with self.assertRaisesRegex(RuntimeError, r"(?s)worker exited with code 2.*retire panic"):
+                    pool.compile(["BAD_EXIT_TRUE"])
+            finally:
+                pool.close()
+
+            # 3. Worker exiting nonzero during close() must raise with captured stderr.
+            pool = compare_cases._KcPool(fake_kc, 1)
+            self.assertEqual(pool.compile(["BAD_SHUTDOWN"]), (0, ""))
+            with self.assertRaisesRegex(RuntimeError, r"(?s)worker exited with code 2.*shutdown panic"):
+                pool.close()
+
+            # 4. Worker hanging past shutdown timeout must raise.
+            pool = compare_cases._KcPool(fake_kc, 1)
+            self.assertEqual(pool.compile(["HANG_SHUTDOWN"]), (0, ""))
+            with self.assertRaisesRegex(RuntimeError, "timed out on shutdown"):
+                pool.close(timeout=0.15)
+
     def test_compile_module_routes_ours_to_kc_pool_only_when_configured(self):
         if os.name != "posix":
             self.skipTest("_KcPool is POSIX-only")

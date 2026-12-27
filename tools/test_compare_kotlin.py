@@ -160,31 +160,74 @@ class Conformance(unittest.TestCase):
             (ref / "diagnostics-stray.tsv").write_text("orphan.kt\trejects invalid\tx:1\tE\tm\n")
             with self.assertRaisesRegex(ValueError, "missing from suite inventory"):
                 compare_kotlin.compare_reports(ref, blood, names, suite_subsets=subsets)
+            (ref / "diagnostics-stray.tsv").write_text("b.kt\trejects invalid\tb.kt:2\tSTRAY\tmsg\n")
 
-    def test_run_suite_with_paths_passes_list_and_checks_shard_inventory(self):
+            # Swapped rows across shards in primary or detail baselines fail canonical order checks.
+            (ref / "diagnostics.tsv").write_text(
+                "path\tcategory\tkey\tdetail\n"
+                "b.kt\trejects invalid\t\t\n"
+                "a.kt\taccepts valid\t\t\n"
+            )
+            with self.assertRaisesRegex(ValueError, "canonical path order"):
+                compare_kotlin.compare_reports(ref, blood, ["diagnostics.tsv"], suite_subsets=subsets)
+            (ref / "diagnostics.tsv").write_text(
+                "path\tcategory\tkey\tdetail\n"
+                "a.kt\taccepts valid\t\t\n"
+                "b.kt\trejects invalid\t\t\n"
+            )
+            (ref / "diagnostics-missed.tsv").write_text(
+                "path\tfile:line\tname\tcause\n"
+                "b.kt\tb.kt:1\tERR\tenvironment\n"
+                "a.kt\ta.kt:1\tERR\tenvironment\n"
+            )
+            with self.assertRaisesRegex(ValueError, "canonical line order"):
+                compare_kotlin.compare_reports(ref, blood, ["diagnostics-missed.tsv"], suite_subsets=subsets)
+            (ref / "diagnostics-stray.tsv").write_text(
+                "b.kt\trejects invalid\tb.kt:2\tSTRAY\tmsg\n"
+                "a.kt\taccepts valid\ta.kt:1\tSTRAY\tmsg\n"
+            )
+            with self.assertRaisesRegex(ValueError, "canonical tree-walk order"):
+                compare_kotlin.compare_reports(ref, blood, ["diagnostics-stray.tsv"], suite_subsets=subsets)
+
+    def test_shard_suite_paths_rejects_swapped_baseline_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ref = Path(tmp)
+            lines = (compare_kotlin.BASELINE / "box.tsv").read_text().splitlines()
+            swapped = [lines[0], lines[2], lines[1], *lines[3:]]
+            (ref / "box.tsv").write_text("\n".join(swapped) + "\n")
+            with self.assertRaisesRegex(ValueError, "canonical path order"):
+                compare_kotlin.shard_suite_paths(ref, "box", (0, 2))
+
+    def test_run_suite_with_shard_passes_native_shard_flag_and_checks_inventory(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             out, scratch = root / "out", root / "scratch"
             out.mkdir()
             scratch.mkdir()
             recorded = []
-            list_contents = []
 
             def fake_run(cmd, **kwargs):
                 recorded.append(cmd)
-                idx = cmd.index("-list")
-                list_contents.append(Path(cmd[idx + 1]).read_text().splitlines())
                 (out / "box.tsv").write_text("path\tcategory\tkey\tdetail\na.kt\tpass\t\t\nb.kt\tskip\t\t\n")
 
             with patch.object(compare_kotlin.subprocess, "run", side_effect=fake_run):
                 compare_kotlin.run_suite("box", root / "work", {}, root / "lib", root / "kotlin",
-                                         scratch, out, paths=["a.kt", "b.kt"])
-            self.assertEqual(list_contents, [["a.kt", "b.kt"]])
+                                         scratch, out, shard=(0, 2), expected_count=2)
+            self.assertEqual(len(recorded), 1)
+            self.assertIn("-shard", recorded[0])
+            self.assertEqual(recorded[0][recorded[0].index("-shard") + 1], "0/2")
+            self.assertNotIn("-list", recorded[0])
 
-            # Empty path list fails immediately.
-            with self.assertRaisesRegex(ValueError, "Empty path list"):
-                compare_kotlin.run_suite("box", root / "work", {}, root / "lib", root / "kotlin",
-                                         scratch, out, paths=[])
+            # Newly discovered extra test (3 instead of 2) fails inventory check immediately.
+            def fake_extra(cmd, **kwargs):
+                (out / "box.tsv").write_text(
+                    "path\tcategory\tkey\tdetail\na.kt\tpass\t\t\nb.kt\tskip\t\t\nc.kt\tpass\t\t\n"
+                )
+
+            with patch.object(compare_kotlin.subprocess, "run", side_effect=fake_extra):
+                with self.assertRaisesRegex(ValueError, "Incomplete or duplicate"):
+                    compare_kotlin.run_suite("box", root / "work", {}, root / "lib", root / "kotlin",
+                                             scratch, out, shard=(0, 2), expected_count=2)
 
             # Missing test from shard output fails inventory check.
             def fake_short(cmd, **kwargs):
@@ -193,7 +236,7 @@ class Conformance(unittest.TestCase):
             with patch.object(compare_kotlin.subprocess, "run", side_effect=fake_short):
                 with self.assertRaisesRegex(ValueError, "Incomplete or duplicate"):
                     compare_kotlin.run_suite("box", root / "work", {}, root / "lib", root / "kotlin",
-                                             scratch, out, paths=["a.kt", "b.kt"])
+                                             scratch, out, shard=(0, 2), expected_count=2)
 
 
 if __name__ == "__main__":

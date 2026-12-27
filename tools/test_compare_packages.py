@@ -406,6 +406,72 @@ class Outcomes(unittest.TestCase):
                         jobs=4, test_filters={"internal/driver": set()},
                     )
 
+            # Unknown test name in filter fails immediately even when another name matches.
+            with patch.object(compare_packages, "_run_shard", side_effect=fake_shard):
+                with self.assertRaisesRegex(ValueError, "Unknown test selection"):
+                    compare_packages.run_packages(
+                        Path("verify"), root, {}, ["internal/driver"], expected, {},
+                        jobs=4, test_filters={"internal/driver": {"TestA", "TestTypo"}},
+                    )
+
+    def test_empty_multi_shard_subtest_is_rejected(self):
+        expected = {
+            "TestKotlincLibrary": "pass",
+            "TestKotlincLibrary/a": "pass",
+            "TestKotlincLibrary/b": "pass",
+        }
+
+        def fake_broken_shard(binary, directory, env, name, shard):
+            if name == "list":
+                return ["TestKotlincLibrary"]
+            if shard == "0/2":
+                return [
+                    "=== RUN   TestKotlincLibrary",
+                    "=== RUN   TestKotlincLibrary/a",
+                    "--- PASS: TestKotlincLibrary/a",
+                    "=== RUN   TestKotlincLibrary/b",
+                    "--- PASS: TestKotlincLibrary/b",
+                    "--- PASS: TestKotlincLibrary",
+                    "PASS",
+                ]
+            # Broken TEST_SHARD executes no children on shard 1/2.
+            return ["=== RUN   TestKotlincLibrary", "--- PASS: TestKotlincLibrary", "PASS"]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(compare_packages, "_run_shard", side_effect=fake_broken_shard):
+                with self.assertRaisesRegex(ValueError, "Empty subtest shard"):
+                    compare_packages.run_tests(
+                        Path("verify"), Path(tmp), {"TEST_PACKAGE": "internal/driver"}, expected, jobs=1
+                    )
+
+        # Interop TestShardNames sharding check must also reject an empty 1/2 shard.
+        interop = {
+            "TestShardNames": "pass",
+            "TestShardNames/a": "pass",
+            "TestShardNames/b": "pass",
+        }
+
+        class GoodGC:
+            returncode = 1
+            stderr = "rt: collection across an unrooted caller"
+            stdout = ""
+
+        def fake_broken_interop(binary, directory, env, name, shard):
+            if shard == "0/2":
+                return [
+                    "=== RUN   TestShardNames",
+                    "=== RUN   TestShardNames/a", "--- PASS: TestShardNames/a",
+                    "=== RUN   TestShardNames/b", "--- PASS: TestShardNames/b",
+                    "--- PASS: TestShardNames", "PASS",
+                ]
+            return ["=== RUN   TestShardNames", "--- PASS: TestShardNames", "PASS"]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(compare_packages.subprocess, "run", return_value=GoodGC()), patch.object(
+                    compare_packages, "_run_shard", side_effect=fake_broken_interop):
+                with self.assertRaisesRegex(ValueError, "Empty subtest shard"):
+                    compare_packages.check_interop(Path("verify"), Path(tmp), {}, interop, jobs=1)
+
 
 if __name__ == "__main__":
     unittest.main()

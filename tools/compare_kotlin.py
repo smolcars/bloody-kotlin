@@ -35,13 +35,27 @@ def parse_shard(spec):
     return index, count
 
 
+def _tree_walk_key(path_bytes):
+    return path_bytes.split(b"/")
+
+
 def shard_suite_paths(reference, mode, shard):
-    """Return the deterministic non-empty slice of baseline paths owned by shard."""
+    """Return the deterministic non-empty slice of baseline paths owned by shard.
+
+    verify-kotlin discovers tests in directory tree-walk order (byte-sorted per
+    path component) and slices that sequence by index % count == shard, so the
+    baseline paths are validated in canonical flat order and then ordered by
+    path components before slicing.
+    """
     lines = (reference / f"{mode}.tsv").read_text().splitlines()
     inventory(lines, CASES[mode])
     all_paths = [line.split("\t", 1)[0] for line in lines[1:]]
+    all_bytes = [p.encode("utf-8") for p in all_paths]
+    if any(all_bytes[i] >= all_bytes[i + 1] for i in range(len(all_bytes) - 1)):
+        raise ValueError(f"Baseline {mode}.tsv is not in canonical path order")
+    tree_paths = sorted(all_paths, key=lambda p: _tree_walk_key(p.encode("utf-8")))
     index, count = shard
-    selected = all_paths[index::count]
+    selected = tree_paths[index::count]
     if not selected:
         raise ValueError(f"Empty shard {index}/{count} for {mode}")
     return selected, set(all_paths)
@@ -59,10 +73,21 @@ def expected_report_bytes(reference, name, all_paths, shard_paths):
         header, data_lines = lines[0], [line for line in lines[1:] if line]
     else:
         header, data_lines = None, lines
-    for line in data_lines:
-        if line.split(b"\t", 1)[0] not in all_bytes:
+    row_paths = [line.split(b"\t", 1)[0] for line in data_lines]
+    for path_bytes in row_paths:
+        if path_bytes not in all_bytes:
             raise ValueError(f"Baseline row in {name} is missing from suite inventory")
-    rows = [line for line in data_lines if line.split(b"\t", 1)[0] in shard_bytes]
+    if name in _TSV_HEADER_REPORTS:
+        if any(row_paths[i] >= row_paths[i + 1] for i in range(len(row_paths) - 1)):
+            raise ValueError(f"Baseline {name} is not in canonical path order")
+    elif name in _MAIN_HEADER_REPORTS:
+        if any(data_lines[i] > data_lines[i + 1] for i in range(len(data_lines) - 1)):
+            raise ValueError(f"Baseline {name} is not in canonical line order")
+    else:
+        tree_keys = [_tree_walk_key(p) for p in row_paths]
+        if any(tree_keys[i] > tree_keys[i + 1] for i in range(len(tree_keys) - 1)):
+            raise ValueError(f"Baseline {name} is not in canonical tree-walk order")
+    rows = [line for line, path_bytes in zip(data_lines, row_paths) if path_bytes in shard_bytes]
     if name in _TSV_HEADER_REPORTS:
         return b"\n".join([header, *rows]) + b"\n"
     if name in _MAIN_HEADER_REPORTS:
@@ -102,7 +127,7 @@ def compilers(work):
     return {name: verified_origin(work, name) for name in (COMPILER, VERIFIER)}
 
 
-def run_suite(mode, work, env, lib, kotlin, scratch, out, jobs=4, paths=None):
+def run_suite(mode, work, env, lib, kotlin, scratch, out, jobs=4, shard=None, expected_count=None):
     cmd = [work / "bin" / VERIFIER, "-kc", work / "bin" / COMPILER, "-serve=true",
            "-mode", mode, "-j", str(jobs), "-jvms", str(max(2, jobs // 3)), "-kotlin", kotlin, "-tag", "v2.5.0",
            "-work", scratch / mode, "-stdlib", lib / "kotlin-stdlib.jar",
@@ -110,12 +135,9 @@ def run_suite(mode, work, env, lib, kotlin, scratch, out, jobs=4, paths=None):
            "-annotations", lib / "annotations-13.0.jar",
            "-annotations-jvm", lib / "kotlin-annotations-jvm.jar",
            "-o", out / f"{mode}.md", "-tsv", out / f"{mode}.tsv"]
-    if paths is not None:
-        if not paths:
-            raise ValueError(f"Empty path list for {mode}")
-        list_file = scratch / f"{mode}-shard.txt"
-        list_file.write_text("\n".join(paths) + "\n")
-        cmd.extend(["-list", list_file])
+    if shard is not None:
+        index, count = shard
+        cmd.extend(["-shard", f"{index}/{count}"])
     if mode == "diagnostics":
         for flag, suffix in DETAILS.items():
             cmd.extend(["-" + flag, out / f"diagnostics-{suffix}.tsv"])
@@ -125,9 +147,9 @@ def run_suite(mode, work, env, lib, kotlin, scratch, out, jobs=4, paths=None):
             subprocess.run(cmd, cwd=FIXTURES, env=env, check=True, stdout=stream, stderr=subprocess.STDOUT)
     except subprocess.CalledProcessError as error:
         raise SystemExit(f"{mode} exited with {error.returncode}\n{log.read_text(errors='replace')[-3000:]}")
-    expected_count = len(paths) if paths is not None else CASES[mode]
-    inventory((out / f"{mode}.tsv").read_text().splitlines(), expected_count)
-    print(f"Completed {mode} ({expected_count} tests)", flush=True)
+    want_count = expected_count if expected_count is not None else CASES[mode]
+    inventory((out / f"{mode}.tsv").read_text().splitlines(), want_count)
+    print(f"Completed {mode} ({want_count} tests)", flush=True)
 
 
 def pinned_inputs(kotlin, env):
@@ -176,7 +198,8 @@ def main():
     (out / "compilers.json").write_text(json.dumps(records, sort_keys=True) + "\n")
     with tempfile.TemporaryDirectory(dir=env["TMPDIR"]) as scratch:
         for mode in suites:
-            run_suite(mode, work, env, lib, kotlin, Path(scratch), out, paths=suite_paths.get(mode))
+            count = len(suite_paths[mode]) if shard is not None else None
+            run_suite(mode, work, env, lib, kotlin, Path(scratch), out, shard=shard, expected_count=count)
     if compilers(work) != records or baseline != {name: digest(BASELINE / name) for name in REPORTS}:
         raise ValueError("Compiler or baseline changed during conformance tests")
     names = [name for name in REPORTS if name.startswith(tuple(suites))]

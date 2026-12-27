@@ -242,6 +242,20 @@ class _KcPool:
             self._procs.append(entry)
         return entry
 
+    def _read_and_close_stderr(self, stderr_file):
+        err_text = ""
+        try:
+            stderr_file.seek(0)
+            err_text = stderr_file.read().decode("utf-8", errors="replace")
+        except OSError:
+            pass
+        finally:
+            try:
+                stderr_file.close()
+            except OSError:
+                pass
+        return err_text
+
     def _discard(self, entry):
         if entry is None:
             return ""
@@ -264,28 +278,57 @@ class _KcPool:
                 proc.stdout.close()
             except OSError:
                 pass
-        err_text = ""
-        try:
-            stderr_file.seek(0)
-            err_text = stderr_file.read().decode("utf-8", errors="replace")
-        except OSError:
-            pass
-        finally:
-            try:
-                stderr_file.close()
-            except OSError:
-                pass
+        err_text = self._read_and_close_stderr(stderr_file)
         with self._lock:
             if entry in self._procs:
                 self._procs.remove(entry)
         return err_text
 
+    def _retire(self, entry, timeout=5.0):
+        """Close stdin and require an orderly exit-0 shutdown; return error text or None."""
+        proc, stderr_file = entry
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass
+        timed_out = False
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            try:
+                proc.kill()
+                proc.wait(timeout=5)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        finally:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+        detail = self._read_and_close_stderr(stderr_file).strip()
+        with self._lock:
+            if entry in self._procs:
+                self._procs.remove(entry)
+        if timed_out:
+            return f"kc -serve: worker timed out on shutdown\n{detail}" if detail else "kc -serve: worker timed out on shutdown"
+        if proc.returncode != 0:
+            msg = f"kc -serve: worker exited with code {proc.returncode}"
+            return f"{msg}\n{detail}" if detail else msg
+        return None
+
     def compile(self, args, timeout=120.0):
         entry = self._slots.get()
         try:
-            if entry is None or entry[0].poll() is not None:
-                if entry is not None:
-                    self._discard(entry)
+            if entry is not None and entry[0].poll() is not None:
+                rc = entry[0].returncode
+                detail = self._discard(entry).strip()
+                entry = None
+                msg = f"kc -serve: worker exited unexpectedly (code {rc})"
+                if detail:
+                    msg = f"{msg}\n{detail}"
+                raise RuntimeError(msg)
+            if entry is None:
                 entry = self._spawn()
             proc = entry[0]
             line = (json.dumps([str(a) for a in args]) + "\n").encode("utf-8")
@@ -311,8 +354,10 @@ class _KcPool:
                 raise RuntimeError(msg)
             code, out = reply["code"], reply["out"]
             if reply.get("exit"):
-                self._discard(entry)
+                shutdown_err = self._retire(entry)
                 entry = None
+                if shutdown_err is not None:
+                    raise RuntimeError(shutdown_err)
             return code, clean_output(out)
         except (OSError, ValueError) as exc:
             detail = self._discard(entry).strip() if entry is not None else ""
@@ -324,7 +369,7 @@ class _KcPool:
         finally:
             self._slots.put(entry)
 
-    def close(self):
+    def close(self, timeout=5.0):
         with self._lock:
             entries = list(self._procs)
             self._procs.clear()
@@ -333,24 +378,13 @@ class _KcPool:
                 proc.stdin.close()
             except OSError:
                 pass
-        for proc, stderr_file in entries:
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                try:
-                    proc.kill()
-                    proc.wait(timeout=5)
-                except (OSError, subprocess.TimeoutExpired):
-                    pass
-            finally:
-                try:
-                    proc.stdout.close()
-                except OSError:
-                    pass
-                try:
-                    stderr_file.close()
-                except OSError:
-                    pass
+        errors = []
+        for entry in entries:
+            err = self._retire(entry, timeout=timeout)
+            if err is not None:
+                errors.append(err)
+        if errors:
+            raise RuntimeError("\n".join(errors))
 
 
 class _HashMemo:
@@ -469,20 +503,33 @@ class CaseRuntime:
         return out if code == 0 and (out / "CaseWorker.class").is_file() else None
 
     def close(self):
-        if self._kc_pool is not None:
-            self._kc_pool.close()
-        if self._compile_pool is not None:
-            self._compile_pool.close()
-        if self._run_pool is not None:
-            self._run_pool.close()
-        if self._temp_classes is not None:
-            self._temp_classes.cleanup()
+        kc_err = None
+        try:
+            if self._kc_pool is not None:
+                self._kc_pool.close()
+        except Exception as exc:
+            kc_err = exc
+        finally:
+            if self._compile_pool is not None:
+                self._compile_pool.close()
+            if self._run_pool is not None:
+                self._run_pool.close()
+            if self._temp_classes is not None:
+                self._temp_classes.cleanup()
+        if kc_err is not None:
+            raise kc_err
 
     def __enter__(self):
         return self
 
-    def __exit__(self, *_):
-        self.close()
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if exc_type is not None:
+            try:
+                self.close()
+            except Exception:
+                pass
+        else:
+            self.close()
 
     def _cache_key(self, plugin, sources, src_root, classpath, friend=None, extra=()):
         kotlin = Path(os.environ["KOTLIN_HOME"])

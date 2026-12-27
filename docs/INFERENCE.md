@@ -34,7 +34,8 @@ old code in [compiler/check](../compiler/check) still decides every type.
   something fits, also if that would have to be adapted for a `KFunction`,
   which is an error. It goes on if a type variable would get bounds without a
   common subtype. If several functions fit equally well, it waits like a lambda
-  until its parameters are known. `Solver.target` says which function it is,
+  until its parameters are known. Where no call takes it, one that doesn't fit
+  is looked up again without the expected type. `Solver.target` says which function it is,
   and `Solver.adaptation` how to call it if it leaves out a default value,
   takes a vararg one by one or drops its result.
 - **Open literals.** `1` has a type that stands for every integer class it
@@ -220,7 +221,7 @@ These valid programs are refused. The old checker accepts those marked "main".
       `fun interface F<E : Comparable<E>>`, and one for a functional interface that was
       read out of an `in` projection.
 - [ ] main: a function value for a suspend function type, `f(g)` for an
-      `f: suspend () -> Int` and a `g: () -> Int`.
+      `f: suspend () -> Int` and a `g: () -> Int`, or `f(if (c) ::g else ::h)`.
 
 The old checker refuses these as well, so they don't stop working:
 

@@ -1,0 +1,219 @@
+/// Blocks, statements, local declarations and lambdas.
+namespace psi
+
+priv const STATEMENT_FIRST: Kinds = EXPRESSION_FIRST.or(MODIFIERS).or(Kinds.of([
+    .FunKeyword, .ValKeyword, .VarKeyword, .InterfaceKeyword, .ClassKeyword, .TypeAliasKeyword,
+]))
+/// What is likely to start the next statement, if it is on the same line without a semicolon.
+priv const NEXT_STATEMENT_FIRST: Kinds = STATEMENT_FIRST.and(HARD_KEYWORD_KINDS).without(Kinds.of([.InKeyword])).or(Kinds.of([.EolOrSemicolon]))
+priv const DESTRUCTURED_PARAMETER_FOLLOW: Kinds = Kinds.of([.Arrow, .Comma, .Colon])
+
+/// block: "{" statement* "}"
+/// It is parsed when the tree is written, if it has an opening brace.
+pub fn Parser.block(mut p: Parser) {
+    if !p.at(.Lbrace) { return p.block_contents() }
+    let block = p.mark()
+    p.advance()
+    p.skip_to_brace()
+    p.collapse(block, .Block)
+}
+
+pub fn Parser.block_contents(mut p: Parser) {
+    let block = p.mark()
+    let outer = p.enter(true)
+    let _ = p.expect(.Lbrace, "Expecting '{' to open a block")
+    p.statements(false)
+    let _ = p.expect(.Rbrace, "Expecting '}'")
+    p.context = outer
+    p.done(block, .Block)
+}
+
+/// Goes past the brace that ends the block around the current token, or to the end.
+priv fn Parser.skip_to_brace(mut p: Parser) {
+    let depth = 1u64
+    while depth > 0 && !p.eof() {
+        match p.tokens[p.at].kind {
+            .Lbrace => depth += 1
+            .Rbrace => depth -= 1
+            _ => {}
+        }
+        p.step()
+    }
+}
+
+/// statements: ";"* statement{";"+} ";"*
+pub fn Parser.statements(mut p: Parser, in_script: bool) {
+    p.nest()
+    while p.accept(.Semicolon) {}
+    while !p.eof() && !p.at(.Rbrace) {
+        if !p.at_any(STATEMENT_FIRST) { p.error_token("Expecting an element") }
+        if p.at_any(STATEMENT_FIRST) { p.statement(in_script) }
+        if p.at(.Semicolon) {
+            while p.accept(.Semicolon) {}
+        } else if p.at(.Rbrace) {
+            break
+        } else if !in_script && !p.is_after_newline() {
+            let message = "Unexpected tokens (use ';' to separate expressions on the same line)"
+            if p.at_any(NEXT_STATEMENT_FIRST) {
+                p.error(message)
+            } else {
+                p.error_until(message, Kinds.of([.EolOrSemicolon, .Lbrace, .Rbrace]))
+            }
+        }
+    }
+    p.unnest()
+}
+
+priv fn Parser.statement(mut p: Parser, in_script: bool) {
+    if p.local_declaration(false, in_script) { return }
+    if !p.at_any(EXPRESSION_FIRST) { return p.error_token("Expecting a statement") }
+    let initializer = p.mark()
+    p.block_level_expression()
+    p.done_if(initializer, .ScriptInitializer, in_script)
+}
+
+/// Annotations with a line of their own are those of the whole expression after them.
+pub fn Parser.block_level_expression(mut p: Parser) {
+    if !p.at(.At) { return p.expression() }
+    let expression = p.mark()
+    let _ = p.annotations(.Default)
+    if p.is_after_newline() {
+        p.nest()
+        p.block_level_expression()
+        p.unnest()
+        p.done(expression, .AnnotatedExpression)
+    } else {
+        p.rollback(expression)
+        p.expression()
+    }
+}
+
+/// Parses a declaration if there is one here. Where only an expression can be, that is a function without a name.
+pub fn Parser.local_declaration(mut p: Parser, is_only_function: bool, in_script: bool) -> bool {
+    // A word that is no keyword starts none.
+    if p.token() is .Identifier && p.word() is .Identifier { return false }
+    let .Some(started) = p.attempt(.LocalDeclaration { is_only_function: is_only_function, in_script: in_script }) else { return false }
+    let declaration = p.mark()
+    let modifiers = p.local_modifier_list()
+    let kind: Kind = if is_only_function {
+        if p.token() is .FunKeyword { p.function(true) } else { .End }
+    } else if p.token() is .ObjectKeyword && p.ahead(1) is .Colon | .Lbrace {
+        // `object : Thread() {}` is an expression.
+        .End
+    } else {
+        p.declaration(modifiers, .Required, if in_script { .Script } else { .Local })
+    }
+    if kind is .End {
+        p.rollback(declaration)
+    } else {
+        // Comments before a variable are likely about several statements after them.
+        p.done_declaration(declaration, kind, !(kind is .Property | .DestructuringDeclaration))
+    }
+    p.finish(started, !(kind is .End))
+}
+
+/// lambda: "{" (lambdaParameters "->")? statements "}"
+/// Without an arrow, it is a block where `is_block_allowed`. Else, unless `is_now`, its statements are parsed when the
+/// tree is written.
+pub fn Parser.lambda(mut p: Parser, is_block_allowed: bool, is_now: bool) {
+    let expression = p.mark()
+    let function = p.mark()
+    let outer = p.enter(true)
+    p.advance()
+    let has_parameters = p.lambda_parameters()
+    if !has_parameters && is_block_allowed {
+        p.drop(function)
+        p.statements(false)
+        let _ = p.expect(.Rbrace, "Expecting '}'")
+        p.done(expression, .Block)
+    } else if is_now {
+        let body = p.mark()
+        p.statements(false)
+        p.done_bound(body, .Block, .AllPrecedingComments, .AllTrailingComments)
+        let _ = p.expect(.Rbrace, "Expecting '}'")
+        p.done(function, .FunctionLiteral)
+        p.done(expression, .LambdaExpression)
+    } else {
+        p.skip_to_brace()
+        p.collapse(expression, .LambdaExpression)
+    }
+    p.context = outer
+}
+
+/// (lambdaParameter{","} "->")?
+priv fn Parser.lambda_parameters(mut p: Parser) -> bool {
+    match p.token() {
+        .Arrow => {
+            let list = p.mark()
+            p.done(list, .ValueParameterList)
+            p.advance()
+            return true
+        }
+        .Identifier | .Colon | .Lpar | .Lbracket => {}
+        _ => return false
+    }
+    let start = p.mark()
+    let is_likely = p.ahead(1) is .Comma | .Colon
+    p.lambda_parameter_list()
+    if !p.accept(.Arrow) {
+        if !is_likely || !p.at(.Rbrace) {
+            p.rollback(start)
+            return false
+        }
+        p.error("An -> is expected")
+    }
+    p.drop(start)
+    true
+}
+
+/// lambdaParameter: (SimpleName | destructuring) (":" type)?
+priv fn Parser.lambda_parameter_list(mut p: Parser) {
+    let list = p.mark()
+    while !p.eof() && !p.at(.Arrow) {
+        let parameter = p.mark()
+        if p.at(.Colon) {
+            p.error("Expecting parameter name")
+        } else if p.at(.Lpar) || p.at(.Lbracket) {
+            p.destructured_variable(DESTRUCTURED_PARAMETER_FOLLOW)
+        } else {
+            let _ = p.expect_before(.Identifier, "Expecting parameter name", Kinds.of([.Arrow]))
+        }
+        if p.accept(.Colon) { p.type_ref_before(Kinds.of([.Arrow, .Comma])) }
+        p.done(parameter, .ValueParameter)
+        if p.at(.Arrow) { break }
+        if !p.accept(.Comma) {
+            p.error("Expecting '->' or ','")
+            break
+        }
+    }
+    p.done(list, .ValueParameterList)
+}
+
+/// The names in parentheses or brackets that a lambda or a loop declares.
+pub fn Parser.destructured_variable(mut p: Parser, follow: Kinds) {
+    let declaration = p.mark()
+    let mode: Destructuring = if p.ahead(1) is .ValKeyword { .FullValOnly } else { .Short }
+    p.destructuring(mode, follow, follow.or(PARAMETER_NAME_FOLLOW))
+    p.done(declaration, .DestructuringDeclaration)
+}
+
+/// annotatedLambda: annotation* label? lambda
+/// Parses one if there is one here.
+pub fn Parser.annotated_lambda(mut p: Parser, is_block_allowed: bool) -> bool {
+    if !p.at_label_definition() && !p.at(.Lbrace) { return false }
+    let .Some(started) = p.attempt(.AnnotatedLambda) else { return false }
+    let annotated = p.mark()
+    let has_annotations = p.annotations(.Default)
+    let labeled = p.mark()
+    let has_label = p.at_label_definition()
+    if has_label { p.label_definition() }
+    let found = p.at(.Lbrace)
+    if found {
+        p.lambda(is_block_allowed, false)
+        p.done_if(labeled, .LabeledExpression, has_label)
+        p.done_if(annotated, .AnnotatedExpression, has_annotations)
+    } else {
+        p.rollback(annotated)
+    }
+    p.finish(started, found)
+}

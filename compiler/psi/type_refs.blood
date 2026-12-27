@@ -1,0 +1,270 @@
+/// Types, their arguments and their parameters.
+namespace psi
+
+priv const TYPE_REF_FIRST: Kinds = Kinds.of([.Lbracket, .Identifier, .Lpar, .Hash, .DynamicKeyword])
+priv const NO_TYPE_FOLLOW: Kinds = TOP_LEVEL_DECLARATION_FIRST.or(Kinds.of([
+    .Eq, .Comma, .Gt, .Rbracket, .Dot, .Rpar, .Rbrace, .Lbrace, .Semicolon,
+]))
+priv const USER_TYPE_NAME_FOLLOW: Kinds = EXPRESSION_FIRST.or(EXPRESSION_FOLLOW).or(DECLARATION_FIRST)
+priv const BOUND_FOLLOW: Kinds = TYPE_REF_FIRST.or(Kinds.of([.Lbrace, .Rbrace]))
+priv const BOUND_NAME_FOLLOW: Kinds = BOUND_FOLLOW.or(Kinds.of([.Colon, .Comma]))
+pub const TYPE_PARAMETER_LIST_FOLLOW: Kinds = Kinds.of([.WhereKeyword, .Lpar, .Colon, .Lbrace, .Gt])
+
+pub fn Parser.type_ref(mut p: Parser) { p.type_ref_before(NONE) }
+
+/// A type. Where one is missing, the tokens in `follow` aren't skipped.
+pub fn Parser.type_ref_before(mut p: Parser, follow: Kinds) { p.type_ref_with(follow, true, true) }
+
+/// A type that `&` and `|` don't go on.
+pub fn Parser.simple_type_ref(mut p: Parser) { p.type_ref_with(NONE, false, false) }
+
+priv fn Parser.type_ref_with(mut p: Parser, follow: Kinds, allows_and: bool, allows_or: bool) {
+    let type_ref = p.type_ref_contents(follow, allows_and, allows_or)
+    p.done(type_ref, .TypeReference)
+}
+
+/// type: modifiers contextParameters? (functionType | userType | nullableType | "dynamic")
+/// Returns the node around it, which is still open.
+priv fn Parser.type_ref_contents(mut p: Parser, follow: Kinds, allows_and: bool, allows_or: bool) -> Marker {
+    p.nest()
+    let type_ref = p.mark()
+    let _ = p.modifier_list_of(TYPE_MODIFIERS, .TypeContext, NONE)
+    let (next, second) = (p.ahead(1), p.ahead(2))
+    let has_context = p.at(.ContextKeyword) && next is .Lpar
+    let start = p.mark()
+    if has_context { let _ = p.context_parameter_list(true) }
+
+    let element = p.mark()
+    let is_function = false
+    let is_receiver = true
+    if p.at(.Identifier) && !(next is .Dot && second is .Identifier) && !(next is .Lt) && p.at(.DynamicKeyword) {
+        p.one_token(.DynamicType)
+    } else if p.at(.Identifier) || p.at(.PackageKeyword) || p.at_word_in_parentheses(0, "Mutable") {
+        p.user_type()
+    } else if p.at(.Lpar) {
+        if !p.parenthesized_type() {
+            let function = p.precede(start)
+            p.function_type(function)
+            is_function = true
+        }
+    } else {
+        // Kotlin says "Type expected" for a star too. Lint relies on another message.
+        p.error_before(if p.at(.Mul) { "star projection is not a type" } else { "Type expected" }, NO_TYPE_FOLLOW.or(follow))
+        is_receiver = false
+    }
+    // In `Int?.(Foo) -> Bar`, `?.` is two tokens.
+    let outer = p.split_operators()
+    element = p.nullable_type_suffix(element)
+    p.context = outer
+
+    if allows_and && p.at(.And) {
+        element = p.combined_type(element, .And, .IntersectionType, follow)
+        is_receiver = false
+    }
+    if allows_or && p.at(.Or) {
+        element = p.combined_type(element, .Or, .UnionType, follow)
+        is_receiver = false
+    }
+    if is_receiver && !is_function && p.at(.Dot) {
+        // `A.(B) -> C`
+        let function = p.precede(start)
+        let receiver_type = p.precede(element)
+        let receiver = p.precede(receiver_type)
+        p.done(receiver_type, .TypeReference)
+        p.done(receiver, .FunctionTypeReceiver)
+        p.advance()
+        if p.at(.Lpar) {
+            p.function_type(function)
+        } else {
+            p.drop(function)
+            p.error("Expecting function type")
+        }
+        is_function = true
+    }
+    if has_context && !is_function { p.error_before("Function type expected expected", NO_TYPE_FOLLOW.or(follow)) }
+    p.drop(element)
+    p.drop(start)
+    p.unnest()
+    type_ref
+}
+
+/// The rest of `A & B` or `A | B | C`, whose first type is `first`. Returns a new node around it.
+priv fn Parser.combined_type(mut p: Parser, first: Marker, operator: Kind, kind: Kind, follow: Kinds) -> Marker {
+    let element = p.precede(first)
+    let combined = p.precede(first)
+    p.done(first, .TypeReference)
+    while p.accept(operator) {
+        p.type_ref_with(follow, true, false)
+        // The type after `&` has taken any more of them.
+        if operator is .And { break }
+    }
+    p.done(combined, kind)
+    element
+}
+
+priv fn Parser.nullable_type_suffix(mut p: Parser, first: Marker) -> Marker {
+    let element = first
+    while p.at(.Quest) && !(p.neighbor(1) is .Colon) {
+        let outer = p.precede(element)
+        p.advance()
+        p.done(element, .NullableType)
+        element = outer
+    }
+    element
+}
+
+/// userType: simpleUserType{"."}
+/// Goes on after what stands for platform types in messages: `Foo!`, `(Mutable)List<Foo>!` and `Array<(out) Foo>!`.
+pub fn Parser.user_type(mut p: Parser) {
+    let user_type = p.mark()
+    if p.at(.PackageKeyword) {
+        let keyword = p.mark()
+        p.advance()
+        p.done_error(keyword, "Expecting an element")
+        let _ = p.expect_before(.Dot, "Expecting '.'", Kinds.of([.Identifier, .Lbrace, .Rbrace]))
+    }
+    let reference = p.mark()
+    loop {
+        p.skip_word_in_parentheses("Mutable")
+        if !p.expect_before(.Identifier, "Expecting type name", USER_TYPE_NAME_FOLLOW) {
+            p.drop(reference)
+            break
+        }
+        p.done(reference, .ReferenceExpression)
+        p.type_argument_list()
+        if p.at(.Excl) { p.error_token("Unexpected token") }
+        if !p.at(.Dot) { break }
+        // `Int.(Int) -> Int`
+        if p.ahead(1) is .Lpar && !p.at_word_in_parentheses(1, "Mutable") { break }
+        let outer = p.precede(user_type)
+        p.done(user_type, .UserType)
+        user_type = outer
+        p.advance()
+        reference = p.mark()
+    }
+    p.done(user_type, .UserType)
+}
+
+/// Whether `(word)` and a name are some steps ahead.
+priv fn Parser.at_word_in_parentheses(mut p: Parser, steps: u64, word: str) -> bool {
+    if !(p.ahead(steps) is .Lpar && p.ahead(steps + 1) is .Identifier && p.ahead(steps + 2) is .Rpar && p.ahead(steps + 3) is .Identifier) {
+        return false
+    }
+    let start = p.mark()
+    p.advance_by(steps + 1)
+    let found = !p.eof() && p.text().eq(word)
+    p.rollback(start)
+    found
+}
+
+priv fn Parser.skip_word_in_parentheses(mut p: Parser, word: str) {
+    if p.at_word_in_parentheses(0, word) { p.error_tokens("Unexpected tokens", 3) }
+}
+
+/// "(" type ")", or false if this is the start of a function type, which is then read again.
+priv fn Parser.parenthesized_type(mut p: Parser) -> bool {
+    let .Some(started) = p.attempt(.ParenthesizedType) else { return false }
+    let start = p.mark()
+    p.advance()
+    let type_ref = p.type_ref_contents(NONE, true, true)
+    p.drop(type_ref)
+    let is_type = p.at(.Rpar) && !(p.ahead(1) is .Arrow)
+    if is_type {
+        p.advance()
+        p.drop(start)
+    } else {
+        p.rollback(start)
+    }
+    p.finish(started, is_type)
+}
+
+/// functionType: (type ".")? "(" parameter{","}? ")" "->" type
+priv fn Parser.function_type(mut p: Parser, function: Marker) {
+    p.value_parameter_list(.FunctionType, NONE)
+    let _ = p.expect_before(.Arrow, "Expecting '->' to specify return type of a function type", TYPE_REF_FIRST)
+    p.type_ref()
+    p.done(function, .FunctionType)
+}
+
+pub fn Parser.type_argument_list(mut p: Parser) {
+    if !p.at(.Lt) { return }
+    let list = p.mark()
+    let _ = p.type_arguments(NONE)
+    p.done(list, .TypeArgumentList)
+}
+
+/// "<" (("in" | "out")? type | "*"){","} ">"
+/// Returns whether it ends so. The tokens in `follow` aren't skipped where a type is missing.
+pub fn Parser.type_arguments(mut p: Parser, follow: Kinds) -> bool {
+    let outer = p.enter(false)
+    p.advance()
+    loop {
+        let projection = p.mark()
+        p.skip_word_in_parentheses("out")
+        let _ = p.modifier_list_of(VARIANCES, .None, Kinds.of([.Comma, .Colon, .Gt]))
+        if !p.accept(.Mul) { p.type_ref_before(follow) }
+        p.done(projection, .TypeProjection)
+        if !p.accept(.Comma) || p.at(.Gt) { break }
+    }
+    let is_closed = p.expect(.Gt, "Expecting a '>'")
+    p.context = outer
+    is_closed
+}
+
+/// "<" typeParameter{","} ">"
+pub fn Parser.type_parameter_list(mut p: Parser, follow: Kinds) -> bool {
+    if !p.at(.Lt) { return false }
+    let list = p.mark()
+    let outer = p.enter(false)
+    p.advance()
+    loop {
+        if p.at(.Comma) { p.error_token("Expecting type parameter declaration") }
+        p.type_parameter()
+        if !p.accept(.Comma) || p.at(.Gt) { break }
+    }
+    let _ = p.expect_before(.Gt, "Missing '>'", follow)
+    p.context = outer
+    p.done(list, .TypeParameterList)
+    true
+}
+
+/// typeParameter: modifiers SimpleName (":" type)?
+priv fn Parser.type_parameter(mut p: Parser) {
+    if p.at_any(TYPE_PARAMETER_LIST_FOLLOW) { return p.error("Type parameter declaration expected") }
+    let parameter = p.mark()
+    let _ = p.modifier_list(Kinds.of([.Gt, .Comma, .Colon]))
+    let _ = p.expect_before(.Identifier, "Type parameter name expected", NONE)
+    if p.accept(.Colon) { p.type_ref() }
+    p.done(parameter, .TypeParameter)
+}
+
+/// ("where" typeConstraint{","})?
+pub fn Parser.type_constraints(mut p: Parser, has_type_parameters: bool) {
+    let start = p.mark()
+    let found = p.type_constraint_list()
+    p.error_if(start, found && !has_type_parameters, "Type constraints are not allowed when no type parameters declared")
+}
+
+pub fn Parser.type_constraint_list(mut p: Parser) -> bool {
+    if !p.accept(.WhereKeyword) { return false }
+    let list = p.mark()
+    loop {
+        if p.at(.Comma) { p.error_token("Type constraint expected") }
+        p.type_constraint()
+        if !p.accept(.Comma) { break }
+    }
+    p.done(list, .TypeConstraintList)
+    true
+}
+
+/// typeConstraint: annotations SimpleName ":" type
+priv fn Parser.type_constraint(mut p: Parser) {
+    let constraint = p.mark()
+    let _ = p.annotations(.Default)
+    let reference = p.mark()
+    let has_name = p.expect_before(.Identifier, "Expecting type parameter name", BOUND_NAME_FOLLOW)
+    p.done_if(reference, .ReferenceExpression, has_name)
+    let _ = p.expect_before(.Colon, "Expecting ':' before the upper bound", BOUND_FOLLOW)
+    p.type_ref()
+    p.done(constraint, .TypeConstraint)
+}

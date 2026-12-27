@@ -1,0 +1,267 @@
+/// Loops, conditions, jumps and `try`.
+namespace psi
+
+priv const CATCH_FOLLOW: Kinds = Kinds.of([.Lbrace, .Rbrace, .FinallyKeyword, .CatchKeyword])
+priv const WHEN_ENTRY_FIRST: Kinds = Kinds.of([.Rbrace, .InKeyword, .NotIn, .IsKeyword, .NotIs, .ElseKeyword])
+priv const NO_OPERAND: Kinds = WHEN_ENTRY_FIRST.or(Kinds.of([.Arrow, .Dot]))
+
+/// "(" expression ")"
+priv fn Parser.condition(mut p: Parser) {
+    let outer = p.enter(false)
+    if p.expect_before(.Lpar, "Expecting a condition in parentheses '(...)'", EXPRESSION_FIRST) {
+        let condition = p.mark()
+        p.expression()
+        p.done(condition, .Condition)
+        let _ = p.expect(.Rpar, "Expecting ')")
+    }
+    p.context = outer
+}
+
+/// What `if`, `else`, an arrow or a loop runs: a block, or an expression.
+priv fn Parser.controlled(mut p: Parser) {
+    if !p.annotated_lambda(true) { p.block_level_expression() }
+}
+
+/// "if" "(" expression ")" body? (";"? "else" body?)?
+pub fn Parser.if_expression(mut p: Parser) {
+    let expression = p.mark()
+    p.advance()
+    p.condition()
+    let then = p.mark()
+    if !p.at(.ElseKeyword) && !p.at(.Semicolon) { p.controlled() }
+    if p.at(.Semicolon) && p.ahead(1) is .ElseKeyword { p.advance() }
+    p.done(then, .Then)
+    // `else ->` is the next entry of a `when`.
+    if p.at(.ElseKeyword) && !(p.ahead(1) is .Arrow) {
+        p.advance()
+        let otherwise = p.mark()
+        if !p.at(.Semicolon) { p.controlled() }
+        p.done(otherwise, .Else)
+    }
+    p.done(expression, .If)
+}
+
+/// "when" ("(" (annotations property | expression) ")")? "{" whenEntry* "}"
+pub fn Parser.when_expression(mut p: Parser) {
+    let expression = p.mark()
+    p.advance()
+    let outer = p.enter(false)
+    if p.accept(.Lpar) {
+        p.when_subject()
+        let _ = p.expect(.Rpar, "Expecting ')'")
+    }
+    let _ = p.enter(true)
+    if p.expect(.Lbrace, "Expecting '{'") {
+        while !p.eof() && !p.at(.Rbrace) { p.when_entry() }
+        let _ = p.expect(.Rbrace, "Expecting '}'")
+    }
+    p.context = outer
+    p.done(expression, .When)
+}
+
+priv fn Parser.when_subject(mut p: Parser) {
+    let subject = p.mark()
+    let _ = p.modifier_list_of(NONE, .Default, Kinds.of([.Eq, .Rpar]))
+    if p.at(.ValKeyword) || p.at(.VarKeyword) {
+        let kind = p.property(.Local)
+        p.done_declaration(subject, kind, false)
+    } else {
+        p.rollback(subject)
+        p.expression()
+    }
+}
+
+/// whenEntry: ("else" | whenCondition{","}) guard? "->" body ";"?
+priv fn Parser.when_entry(mut p: Parser) {
+    let entry = p.mark()
+    if p.accept(.ElseKeyword) { p.else_entry() } else { p.conditional_entry() }
+    p.done(entry, .WhenEntry)
+    let _ = p.accept(.Semicolon)
+}
+
+priv fn Parser.else_entry(mut p: Parser) {
+    p.guard()
+    if !p.at(.Arrow) { p.error_until("Expecting '->'", Kinds.of([.Arrow, .Lbrace, .Rbrace, .EolOrSemicolon])) }
+    if p.accept(.Arrow) {
+        p.when_result()
+    } else if p.at(.Lbrace) {
+        p.controlled()
+    } else if !p.at_any(WHEN_ENTRY_FIRST) {
+        p.error_token("Expecting '->'")
+    }
+}
+
+priv fn Parser.conditional_entry(mut p: Parser) {
+    loop {
+        while p.at(.Comma) { p.error_token("Expecting a when-condition") }
+        p.when_condition()
+        if !p.accept(.Comma) || p.at(.Arrow) { break }
+    }
+    p.guard()
+    let _ = p.expect_before(.Arrow, "Expecting '->'", WHEN_ENTRY_FIRST)
+    p.when_result()
+}
+
+priv fn Parser.when_result(mut p: Parser) {
+    if p.at_any(WHEN_ENTRY_FIRST) { p.error("Expecting an element") } else { p.controlled() }
+}
+
+/// guard: "if" expression
+priv fn Parser.guard(mut p: Parser) {
+    if p.at(.Andand) {
+        p.error_until("Unexpected '&&', use 'if' to introduce additional conditions; see https://kotl.in/guards-in-when", BRACES.or(Kinds.of([.Arrow])))
+    } else if p.at(.IfKeyword) {
+        let guard = p.mark()
+        p.advance()
+        p.expression()
+        p.done(guard, .WhenEntryGuard)
+    }
+}
+
+/// whenCondition: expression | ("in" | "!in") expression | ("is" | "!is") type
+priv fn Parser.when_condition(mut p: Parser) {
+    let condition = p.mark()
+    let outer = p.enter(false)
+    let kind: Kind = match p.token() {
+        .InKeyword | .NotIn => {
+            p.one_token(.OperationReference)
+            if p.at_any(NO_OPERAND) { p.error("Expecting an element") } else { p.expression() }
+            .WhenConditionInRange
+        }
+        .IsKeyword | .NotIs => {
+            p.advance()
+            if p.at_any(NO_OPERAND) { p.error("Expecting a type") } else { p.type_ref() }
+            .WhenConditionIsPattern
+        }
+        .Rbrace | .ElseKeyword | .Arrow | .Dot => {
+            p.error("Expecting an expression, is-condition or in-condition")
+            .WhenConditionExpression
+        }
+        _ => {
+            p.expression()
+            .WhenConditionExpression
+        }
+    }
+    p.done(condition, kind)
+    p.context = outer
+}
+
+/// "try" block ("catch" "(" parameter ")" block)* ("finally" block)?
+pub fn Parser.try_expression(mut p: Parser) {
+    let expression = p.mark()
+    p.advance()
+    p.block()
+    let is_complete = false
+    while p.at(.CatchKeyword) {
+        p.catch_clause()
+        is_complete = true
+    }
+    if p.at(.FinallyKeyword) {
+        let clause = p.mark()
+        p.advance()
+        p.block()
+        p.done(clause, .Finally)
+        is_complete = true
+    }
+    if !is_complete { p.error("Expecting 'catch' or 'finally'") }
+    p.done(expression, .Try)
+}
+
+priv fn Parser.catch_clause(mut p: Parser) {
+    let clause = p.mark()
+    p.advance()
+    if p.at_any(CATCH_FOLLOW) {
+        p.error("Expecting exception variable declaration")
+    } else {
+        let parameters = p.mark()
+        let _ = p.expect_before(.Lpar, "Expecting '('", CATCH_FOLLOW)
+        if p.at_any(CATCH_FOLLOW) {
+            p.error("Expecting exception variable declaration")
+        } else {
+            p.value_parameter(true)
+            let _ = p.accept(.Comma)
+            let _ = p.expect_before(.Rpar, "Expecting ')'", CATCH_FOLLOW)
+        }
+        p.done(parameters, .ValueParameterList)
+    }
+    if p.at(.Lbrace) { p.block() } else { p.error("Expecting a block: { ... }") }
+    p.done(clause, .Catch)
+}
+
+/// "for" "(" modifiers ("val" | "var")? (destructuring | SimpleName (":" type)?) "in" expression ")" body
+pub fn Parser.for_loop(mut p: Parser) {
+    let whole = p.mark()
+    p.advance()
+    if p.expect_before(.Lpar, "Expecting '(' to open a loop range", EXPRESSION_FIRST) {
+        let outer = p.enter(false)
+        if p.at(.Rpar) { p.error("Expecting a variable name") } else { p.loop_header() }
+        let _ = p.expect(.Rpar, "Expecting ')'")
+        p.context = outer
+    }
+    p.loop_body()
+    p.done(whole, .For)
+}
+
+priv fn Parser.loop_header(mut p: Parser) {
+    let variable = p.mark()
+    if !p.at(.InKeyword) { let _ = p.modifier_list(Kinds.of([.InKeyword, .Rpar, .Colon])) }
+    if p.at(.ValKeyword) || p.at(.VarKeyword) { p.advance() }
+    if p.at(.Lpar) || p.at(.Lbracket) {
+        p.destructured_variable(Kinds.of([.InKeyword, .Lbrace]))
+    } else {
+        let _ = p.expect_before(.Identifier, "Expecting a variable name", Kinds.of([.Colon, .InKeyword]))
+        if p.accept(.Colon) { p.type_ref_before(Kinds.of([.InKeyword])) }
+    }
+    p.done(variable, .ValueParameter)
+    if p.expect_before(.InKeyword, "Expecting 'in'", Kinds.of([.Lpar, .Lbrace, .Rpar])) {
+        let range = p.mark()
+        p.expression()
+        p.done(range, .LoopRange)
+    }
+}
+
+priv fn Parser.loop_body(mut p: Parser) {
+    let body = p.mark()
+    if !p.at(.Semicolon) { p.controlled() }
+    p.done(body, .Body)
+}
+
+pub fn Parser.while_loop(mut p: Parser) {
+    let whole = p.mark()
+    p.advance()
+    p.condition()
+    p.loop_body()
+    p.done(whole, .While)
+}
+
+pub fn Parser.do_while_loop(mut p: Parser) {
+    let whole = p.mark()
+    p.advance()
+    if !p.at(.WhileKeyword) { p.loop_body() }
+    if p.expect(.WhileKeyword, "Expecting 'while' followed by a post-condition") { p.condition() }
+    p.done(whole, .DoWhile)
+}
+
+pub fn Parser.throw_expression(mut p: Parser) {
+    let expression = p.mark()
+    p.advance()
+    p.expression()
+    p.done(expression, .Throw)
+}
+
+/// "return" ("@" SimpleName)? expression?
+pub fn Parser.return_expression(mut p: Parser) {
+    let expression = p.mark()
+    p.advance()
+    p.label_reference()
+    if p.at_any(EXPRESSION_FIRST) && !p.at(.EolOrSemicolon) { p.expression() }
+    p.done(expression, .Return)
+}
+
+/// ("break" | "continue") ("@" SimpleName)?
+pub fn Parser.jump(mut p: Parser, kind: Kind) {
+    let expression = p.mark()
+    p.advance()
+    p.label_reference()
+    p.done(expression, kind)
+}

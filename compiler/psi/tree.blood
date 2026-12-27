@@ -1,343 +1,178 @@
+/// Turns the parser's events into a tree, as JetBrains' PsiBuilderImpl does: it decides which nodes white space and
+/// comments belong to, and parses the blocks that were only skipped.
 namespace psi
 
-@overflow(wrap)
-pub fn TreeWriterPtr.open(w: psi.TreeWriterPtr, k: u16, start: i32) -> u32 needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let id = psi.TreeWriterPtr.add(w, k, start, start)
-    w.set_stack(w.stack().push(id))
-    w.set_last(w.last().push(0))
-    return id
+priv struct Writer {
+    parser: Parser
+    /// In preorder. The first isn't a node, so that 0 means none.
+    nodes: Vec<Node> = [Node {}]
+    open: Vec<Open> = []
+    errors: Vec<SyntaxError> = []
+    /// How many blocks around this one are being written.
+    blocks: u32 = 0
 }
 
-// leaves adds the tokens [from, to) of b as leaves, skipping empty ones
-// as PsiBuilderImpl.insertLeaves does.
-@overflow(wrap)
-pub fn TreeWriterPtr.leaves(w: psi.TreeWriterPtr, b: psi.BuilderPtr, r#from: i64, to: i64) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let i = r#from
-    while i < to {
-        let s = b.starts().at(i)
-        let e = b.starts().at(i + 1)
-        if s < e {
-            w.leaf(b.types().at(i), s, e)
-        }
-        i += 1
+/// A node that is being written.
+@derive(Copy)
+priv struct Open { node: u64, last_child: u32 = 0, error: u64 = 0 }
+
+pub struct SyntaxError {
+    pub start: u32
+    pub end: u32
+    pub message: str
+}
+
+pub struct Tree { pub nodes: Vec<Node>, pub errors: Vec<SyntaxError> }
+
+/// How many brackets can be open at once.
+priv const MAX_NESTING: u64 = 512
+
+/// How many skipped blocks can be in each other. Only a source with syntax errors gets there before `MAX_NESTING`: with
+/// a `)` between two `{`, for example. Each block reads all that is in it again, so more would take minutes.
+priv const MAX_BLOCKS: u32 = 10_000
+
+pub fn parse(source: [u8], is_script: bool) -> Tree {
+    let tokens = tokenize(source)
+    let is_too_deep = nesting(tokens) > MAX_NESTING
+    let w = Writer { parser: Parser { source: source, end: tokens.len() - 1, tokens: move tokens } }
+    if !is_too_deep {
+        if is_script { w.parser.script() } else { w.parser.file() }
+        if !w.parser.is_too_deep { w.write(0) }
     }
+    if is_too_deep || w.parser.is_too_deep { w.write_flat() }
+    Tree { nodes: std.mem.take(mut w.nodes), errors: std.mem.take(mut w.errors) }
 }
 
-@overflow(wrap)
-pub fn TreeWriterPtr.close(w: psi.TreeWriterPtr, end: i32) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let d = w.stack().len() - 1
-    let id = w.stack().at(d)
-    Node_end().slot(w.nodes(), id.to_i64()).set(end)
-    Node_subtreeEnd().slot(w.nodes(), id.to_i64()).set(w.nodes().len().to_u32())
-    w.set_stack(w.stack().sub(0, d))
-    w.set_last(w.last().sub(0, d))
-}
-
-@overflow(wrap)
-pub fn TreeWriterPtr.syntaxError(w: psi.TreeWriterPtr, start: i32, end: i32, msg: rt.Str) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    w.set_diags(w.diags().push(psi.Diagnostic { Range: psi.Range { Start: start.to_i64(), End: end.to_i64() }, Code: rt.text("syntax_error"), Message: msg }))
-}
-
-// emit balances b's production list and appends its tree.
-@overflow(wrap)
-pub fn TreeWriterPtr.emit(w: psi.TreeWriterPtr, b: psi.BuilderPtr) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    b.balanceWhiteSpaces()
-    let prods = b.prods()
-    let tok = 0i64
-    let lastErr = -1i64
-    // PsiBuilderImpl.bind drops repeated error items at one token
-    let pend: rt.Slice<i64> = rt.Slice<i64> {}
-    // diagnostics of the open ERROR_ELEMENT markers
-    let i = 0i64
-    while i < prods.len() {
-        let p = prods.at(i)
-        let md = psi.MarkerDataPtr { h: rt.handle(b.markers().addr(p.m.to_i64())) }
-        let at = p.lex.to_i64()
-        match p.kind {
-            psi.prodStart => {
-                w.leaves(b, tok, at)
-                tok = at
-                if md.collapsed() {
-                    let j = i + 1
-                    while prods.at(j).m != p.m || prods.at(j).kind != psi.prodDone {
-                        j += 1
-                    }
-                    let end = prods.at(j).lex.to_i64()
-                    if md.lazy() {
-                        w.reparse(b, at, end, md.typ())
-                    } else {
-                        w.leaf(md.typ(), b.starts().at(at), b.starts().at(end))
-                    }
-                    let t1_ = end
-                    let t2_ = j
-                    tok = t1_
-                    i = t2_
-                    i += 1
-                    continue
-                }
-                let k = md.typ()
-                if i == 0 && k == psi.KindKT_FILE {
-                    k = psi.KindFILE
-                }
-                let _ = w.open(k, b.starts().at(at))
-                if k == psi.KindERROR_ELEMENT {
-                    pend = pend.push(w.diags().len())
-                    w.syntaxError(b.starts().at(at), b.starts().at(at), md.msg())
-                }
+priv fn nesting(tokens: [Token]) -> u64 {
+    let (depth, most) = (0i64, 0i64)
+    for token in tokens {
+        match token.kind {
+            .Lpar | .Lbrace | .Lbracket | .LongTemplateEntryStart => {
+                depth += 1
+                most = std.num.max(most, depth)
             }
-            psi.prodDone => {
-                if i == (prods.len() - 1) {
-                    at = b.n()
-                    // the root keeps every token
-                }
-                w.leaves(b, tok, at)
-                tok = at
-                w.close(b.starts().at(at))
-                if md.typ() == psi.KindERROR_ELEMENT {
-                    let d = pend.at(pend.len() - 1)
-                    pend = pend.sub(0, pend.len() - 1)
-                    Diagnostic_Range().child(Range_End()).slot(w.diags(), d).set(b.starts().at(at).to_i64())
-                }
-            }
-            psi.prodError => {
-                w.leaves(b, tok, at)
-                tok = at
-                if at == lastErr {
-                    i += 1
-                    continue
-                }
-                lastErr = at
-                let s = b.starts().at(at)
-                let _ = w.open(psi.KindERROR_ELEMENT, s)
-                w.close(s)
-                w.syntaxError(s, s, md.msg())
-            }
+            .Rpar | .Rbrace | .Rbracket | .LongTemplateEntryEnd => depth -= 1
             _ => {}
         }
-        i += 1
+    }
+    most.to_u64()
+}
+
+/// Makes all tokens children of the file, with one error.
+priv fn Writer.write_flat(mut w: Writer) {
+    w.nodes.truncate(1)
+    w.open.clear()
+    w.errors.clear()
+    w.start(.File, 0)
+    let count = w.parser.tokens.len() - 1
+    for i in 0..count { w.parser.tokens[i].kind = w.parser.tokens[i].lexed() }
+    w.leaves(0, count)
+    w.finish(count)
+    w.errors.push(SyntaxError { start: 0, end: w.offset(count), message: "nesting too deep" })
+}
+
+/// Writes the tree of the parser's part of the tokens, from its first event.
+priv fn Writer.write(mut w: Writer, root: u32) {
+    let at = w.parser.first
+    let last_error = std.u64.MAX
+    let next = root
+    while next != NOWHERE {
+        let event = w.parser.events[next.to_u64()]
+        // The root has all tokens.
+        let edge = if next == root { at } else if event.next == NOWHERE { w.parser.end } else { w.parser.edge_of(event, at) }
+        w.leaves(at, edge)
+        at = edge
+        match event.edge {
+            .Start if event.is_leaf => {
+                let end = w.parser.events[event.next.to_u64()]
+                at = w.parser.edge_of(end, at)
+                if event.kind is .Block | .LambdaExpression { w.write_skipped(event.kind, edge, at) } else { w.leaf(event.kind, edge, at) }
+                if w.parser.is_too_deep { return }
+                next = end.next
+                continue
+            }
+            .Start => {
+                w.start(if event.kind is .KtFile { .File } else { event.kind }, edge)
+                if event.kind is .ErrorElement { w.error(edge, event.message) }
+            }
+            .End => w.finish(edge)
+            .Error if edge != last_error => {
+                w.start(.ErrorElement, edge)
+                w.error(edge, event.message)
+                w.finish(edge)
+                last_error = edge
+            }
+            .Error => {}
+        }
+        next = event.next
     }
 }
 
-// balanceWhiteSpaces is PsiBuilderImpl.balanceWhiteSpaces: it moves every
-// production edge across adjacent trivia as its binder decides.
-@overflow(wrap)
-pub fn BuilderPtr.balanceWhiteSpaces(b: psi.BuilderPtr) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let last = 0i64
-    let i = 1i64
-    while i < (b.prods().len() - 1) {
-        let item = psi.ProdPtr { h: rt.handle(b.prods().addr(i)) }
-        let prev = b.prods().at(i - 1).lex.to_i64()
-        let wsStart = rt.max_i64(item.lex().to_i64(), last)
-        while wsStart > prev && psi.isWhitespaceOrComment(b.types().at(wsStart - 1)) {
-            wsStart -= 1
-        }
-        let wsEnd = wsStart
-        while wsEnd < b.n() && psi.isWhitespaceOrComment(b.types().at(wsEnd)) {
-            wsEnd += 1
-        }
-        if wsStart != wsEnd {
-            item.set_lex((wsStart + b.edgePosition(b.binderOf(item.get_()), wsStart, wsEnd)).to_i32())
-        } else if item.lex().to_i64() < wsStart {
-            item.set_lex(wsStart.to_i32())
-        }
-        last = item.lex().to_i64()
-        i += 1
+/// Parses a block or lambda that was skipped, and writes it. If the source is too deep, nothing after it matters.
+priv fn Writer.write_skipped(mut w: Writer, kind: Kind, first: u64, end: u64) {
+    if w.blocks == MAX_BLOCKS {
+        w.parser.is_too_deep = true
+        return
     }
+    w.blocks += 1
+    let outer = (w.parser.first, w.parser.end)
+    let root = w.parser.events.len()
+    w.parser.restart(first, end)
+    if kind is .Block { w.parser.block_contents() } else { w.parser.lambda(false, true) }
+    if w.parser.is_too_deep { return }
+    w.write(root.to_u32())
+    w.parser.events.truncate(root)
+    w.parser.first = outer.0
+    w.parser.end = outer.1
+    w.blocks -= 1
 }
 
-// reparse expands a lazily collapsed BLOCK or LAMBDA_EXPRESSION over the
-// tokens [lo, hi), as IntelliJ does when the chameleon is first opened:
-// a fresh builder parses just those tokens, as lexed.
-@overflow(wrap)
-pub fn TreeWriterPtr.reparse(w: psi.TreeWriterPtr, b: psi.BuilderPtr, lo: i64, hi: i64, k: u16) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let _ = rt.Slice.copy_from<u16>(b.types().sub(lo, hi), w.lexed().sub(b.base0() + lo, b.base0() + hi))
-    let sb = psi.newBuilder(b.src(), b.types().sub(lo, hi), b.starts().sub(lo, hi + 1), true)
-    sb.set_base0(b.base0() + lo)
-    let p = psi.createForTopLevel(rt.Iface { t: typeid.T_psi_builderPtr, d: sb.h.to_u64() })
-    if k == psi.KindBLOCK {
-        p.parseBlockExpression()
-    } else {
-        p.parseLambdaExpression()
+priv fn Writer.offset(w: Writer, token: u64) -> u32 { w.parser.tokens[token].start }
+
+priv fn Writer.error(mut w: Writer, token: u64, message: u32) {
+    let start = w.offset(token)
+    w.open[w.open.len() - 1].error = w.errors.len()
+    w.errors.push(SyntaxError { start: start, end: start, message: w.parser.messages[message.to_u64()].clone() })
+}
+
+priv fn Writer.start(mut w: Writer, kind: Kind, token: u64) {
+    let start = w.offset(token)
+    let node = w.add(kind, start, start)
+    w.open.push(Open { node: node })
+}
+
+priv fn Writer.finish(mut w: Writer, token: u64) {
+    let open = w.open[w.open.len() - 1]
+    w.open.truncate(w.open.len() - 1)
+    let end = w.offset(token)
+    if w.nodes[open.node].kind == Kind.ErrorElement.index().to_u16() { w.errors[open.error].end = end }
+    w.nodes[open.node].end = end.to_i32()
+    w.nodes[open.node].subtreeEnd = w.nodes.len().to_u32()
+}
+
+/// Writes tokens as they are, without empty ones.
+priv fn Writer.leaves(mut w: Writer, first: u64, end: u64) {
+    for i in first..end { if w.offset(i) < w.offset(i + 1) { w.leaf(w.parser.tokens[i].kind, i, i + 1) } }
+}
+
+priv fn Writer.leaf(mut w: Writer, kind: Kind, first: u64, end: u64) {
+    let node = w.add(kind, w.offset(first), w.offset(end))
+    w.nodes[node].leaf = true
+    w.nodes[node].subtreeEnd = node.to_u32() + 1
+}
+
+/// Adds a node as the last child of the innermost open one.
+priv fn Writer.add(mut w: Writer, kind: Kind, start: u32, end: u32) -> u64 {
+    let id = w.nodes.len()
+    let node = Node { kind: kind.index().to_u16(), start: start.to_i32(), end: end.to_i32() }
+    if !w.open.is_empty() {
+        let depth = w.open.len() - 1
+        let parent = w.open[depth]
+        node.parent = parent.node.to_u32()
+        node.prevSibling = parent.last_child
+        if parent.last_child == 0 { w.nodes[parent.node].firstChild = id.to_u32() } else { w.nodes[parent.last_child.to_u64()].nextSibling = id.to_u32() }
+        w.open[depth].last_child = id.to_u32()
     }
-    w.emit(sb)
-}
-
-@overflow(wrap)
-pub fn TreeWriterPtr.leaf(w: psi.TreeWriterPtr, k: u16, start: i32, end: i32) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let id = psi.TreeWriterPtr.add(w, k, start, end)
-    Node_leaf().slot(w.nodes(), id.to_i64()).set(true)
-    Node_subtreeEnd().slot(w.nodes(), id.to_i64()).set(id + 1)
-}
-
-@overflow(wrap)
-pub fn TreeWriterPtr.add(w: psi.TreeWriterPtr, k: u16, start: i32, end: i32) -> u32 needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let id = w.nodes().len().to_u32()
-    let n = psi.Node { kind: k, start: start, end: end }
-    let d = w.stack().len()
-    if d > 0 {
-        n.parent = w.stack().at(d - 1)
-        let prev = w.last().at(d - 1)
-        if prev != 0 {
-            Node_nextSibling().slot(w.nodes(), prev.to_i64()).set(id)
-            n.prevSibling = prev
-        } else {
-            Node_firstChild().slot(w.nodes(), n.parent.to_i64()).set(id)
-        }
-        w.last().set(d - 1, id)
-    }
-    w.set_nodes(w.nodes().push(n))
-    return id
-}
-
-// edgePosition is WhitespacesAndCommentsBinder.getEdgePosition for the
-// trivia tokens [lo, hi) of b.
-@overflow(wrap)
-pub fn BuilderPtr.edgePosition(b: psi.BuilderPtr, binder: u8, lo: i64, hi: i64) -> i64 needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let frame_ = rt.frame(4)
-    defer { rt.unframe(frame_) }
-    let size = hi - lo
-    if size == 0 {
-        return 0i64
-    }
-    let typ = rt.Func.of(1, rt.Ptr.at<(psi.BuilderPtr, i64)>(frame_.at, (b, lo)).h)
-    let text = rt.Func.of(1, rt.Ptr.at<(psi.BuilderPtr, i64)>(frame_.at + 2, (b, lo)).h)
-    match binder {
-        psi.defaultLeftBinder => {
-            return size
-        }
-        psi.defaultRightBinder | psi.doNotBindAnything | psi.precedingAllBinder => {
-            return 0i64
-        }
-        psi.trailingAllBinder => {
-            return size
-        }
-        psi.precedingDocCommentsBinder => {
-            let i = size - 1
-            while i >= 0 {
-                if gen.call_int__Kind(typ, i) == psi.kDocComment {
-                    return i
-                }
-                i -= 1
-            }
-            return size
-        }
-        psi.precedingCommentsBinder => {
-            let i = size - 1
-            while i >= 0 {
-                if gen.call_int__Kind(typ, i) == psi.kDocComment {
-                    return i
-                }
-                i -= 1
-            }
-            let result = size
-            let i = size - 1
-            while i >= 0 {
-                let t = gen.call_int__Kind(typ, i)
-                if t == psi.KindWHITE_SPACE {
-                    if rt.Str.count(gen.call_int__Str(text, i), rt.text("\n")) > 1 {
-                        break
-                    }
-                } else if psi.tokenSet_has(psi.commentTokens.get(), t) {
-                    if i == 0 || (gen.call_int__Kind(typ, i - 1) == psi.KindWHITE_SPACE && rt.Str.contains(gen.call_int__Str(text, i - 1), rt.text("\n"))) {
-                        result = i
-                    }
-                } else {
-                    break
-                }
-                i -= 1
-            }
-            return result
-        }
-        psi.trailingCommentsBinder => {
-            let result = 0i64
-            let i = 0i64
-            while i < size {
-                match gen.call_int__Kind(typ, i) {
-                    psi.KindWHITE_SPACE => {
-                        if rt.Str.contains(gen.call_int__Str(text, i), rt.text("\n")) {
-                            break
-                        }
-                    }
-                    psi.KindEOL_COMMENT | psi.KindBLOCK_COMMENT => {
-                        result = i + 1
-                    }
-                    _ => {
-                        break
-                    }
-                }
-                i += 1
-            }
-            return result
-        }
-        psi.precedingAllCommentsBinder => {
-            if gen.call_int__Kind(typ, 0) == psi.KindWHITE_SPACE {
-                return 1i64
-            }
-            return 0i64
-        }
-        psi.trailingAllCommentsBinder => {
-            if gen.call_int__Kind(typ, size - 1) == psi.KindWHITE_SPACE {
-                return size - 1
-            }
-            return size
-        }
-        psi.bindFirstShebangWithWhitespaceOnly => {
-            if gen.call_int__Kind(typ, 0) == psi.KindSHEBANG_COMMENT {
-                if size > 1 && gen.call_int__Kind(typ, 1) == psi.KindWHITE_SPACE {
-                    return 2i64
-                }
-                return 1i64
-            }
-            return 0i64
-        }
-        _ => {}
-    }
-    return 0i64
-}
-
-@overflow(wrap)
-pub fn BuilderPtr_edgePosition_f1(env: u32, i: i64) -> u16 needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let (b, lo) = (rt.Ptr<(psi.BuilderPtr, i64)> { h: env }).get()
-    return b.types().at(lo + i)
-}
-
-@overflow(wrap)
-pub fn BuilderPtr_edgePosition_f2(env: u32, i: i64) -> rt.Str needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let (b, lo) = (rt.Ptr<(psi.BuilderPtr, i64)> { h: env }).get()
-    return b.src().sub(b.starts().at(lo + i).to_i64(), b.starts().at((lo + i) + 1).to_i64())
-}
-
-// binderOf returns the edge binder of production entry p.
-@overflow(wrap)
-pub fn BuilderPtr.binderOf(b: psi.BuilderPtr, p: psi.Prod) -> u8 needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    if p.kind == psi.prodStart {
-        return b.markers().at(p.m.to_i64()).left
-    }
-    return b.markers().at(p.m.to_i64()).right
+    w.nodes.push(node)
+    id
 }

@@ -1,0 +1,399 @@
+/// Classes, functions and type aliases, as JetBrains' KotlinParsing.
+namespace psi
+
+pub const TOP_LEVEL_DECLARATION_FIRST: Kinds = Kinds.of([
+    .TypeAliasKeyword, .InterfaceKeyword, .ClassKeyword, .ObjectKeyword, .FunKeyword, .ValKeyword, .VarKeyword, .PackageKeyword,
+])
+pub const DECLARATION_FIRST: Kinds = TOP_LEVEL_DECLARATION_FIRST.or(Kinds.of([
+    .InitKeyword, .GetKeyword, .SetKeyword, .ConstructorKeyword,
+]))
+pub const BRACES: Kinds = Kinds.of([.Lbrace, .Rbrace])
+
+priv const CLASS_NAME_FOLLOW: Kinds = TOP_LEVEL_DECLARATION_FIRST.or(Kinds.of([.Lt, .Lpar, .Colon, .Lbrace]))
+priv const AFTER_CONSTRUCTOR_MODIFIERS: Kinds = Kinds.of([.Lpar, .Lbrace, .Colon, .ConstructorKeyword])
+priv const CONSTRUCTOR_PARAMETERS_FOLLOW: Kinds = Kinds.of([.Lbrace, .Semicolon, .Rpar, .EolOrSemicolon, .Rbrace])
+priv const NOT_BEFORE_ENUM_ENTRY: Kinds = Kinds.of([.Comma, .Semicolon, .Rbrace, .Lpar, .Lbrace])
+priv const FUNCTION_NAME_FOLLOW: Kinds = Kinds.of([.Lt, .Lpar, .Rpar, .Colon, .Eq])
+priv const PARAMETERS_FOLLOW: Kinds = Kinds.of([.Eq, .Lbrace, .Rbrace, .Semicolon, .Rpar])
+
+/// Where a declaration is, which tells what can be in it.
+@derive(Copy)
+pub enum Scope { MemberOrTopLevel, Local, Script }
+
+/// Whether an object has a name.
+@derive(Copy)
+pub enum ObjectName { Required, Allowed, Prohibited }
+
+/// A declaration after its modifiers. Returns its kind, or `End` if there is none.
+pub fn Parser.declaration(mut p: Parser, modifiers: Modifiers, name: ObjectName, scope: Scope) -> Kind {
+    match p.token() {
+        .ClassKeyword | .InterfaceKeyword => p.class(modifiers.has_enum)
+        .FunKeyword => p.function(false)
+        .ValKeyword | .VarKeyword => p.property(scope)
+        .Lpar | .Lbracket => if VAL_VAR.has(p.ahead(1)) { p.property(scope) } else { .End }
+        .TypeAliasKeyword => p.type_alias()
+        .ObjectKeyword => {
+            p.object(name, true)
+            .ObjectDeclaration
+        }
+        .Identifier if modifiers.has_enum && scope is .MemberOrTopLevel => {
+            p.error("'class' keyword is expected after 'enum'")
+            p.class_after_keyword(true)
+        }
+        _ => .End
+    }
+}
+
+/// class: modifiers ("class" | "interface") SimpleName typeParameters? primaryConstructor?
+///     (":" annotations delegationSpecifier{","})? typeConstraints (classBody? | enumClassBody)
+priv fn Parser.class(mut p: Parser, is_enum: bool) -> Kind {
+    p.advance()
+    p.class_after_keyword(is_enum)
+}
+
+priv fn Parser.class_after_keyword(mut p: Parser, is_enum: bool) -> Kind {
+    let _ = p.expect_before(.Identifier, "Name expected", CLASS_NAME_FOLLOW)
+    let has_type_parameters = p.type_parameter_list(TYPE_PARAMETER_LIST_FOLLOW)
+    if p.class_header() {
+        p.type_constraints(has_type_parameters)
+        if p.at(.Lbrace) { if is_enum { p.enum_class_body() } else { p.class_body() } }
+    }
+    .Class
+}
+
+/// object: "object" SimpleName? primaryConstructor? (":" delegationSpecifier{","})? classBody?
+pub fn Parser.object(mut p: Parser, name: ObjectName, is_body_optional: bool) {
+    p.advance()
+    match name {
+        .Required => { let _ = p.expect_before(.Identifier, "Name expected", CLASS_NAME_FOLLOW) }
+        .Allowed => { let _ = p.accept(.Identifier) }
+        .Prohibited => if p.at(.Identifier) { p.error_token("An object expression cannot bind a name") }
+    }
+    let has_type_parameters = p.type_parameter_list(TYPE_PARAMETER_LIST_FOLLOW)
+    if !p.class_header() { return }
+    let where_start = p.mark()
+    let before = p.offset()
+    p.type_constraints(has_type_parameters)
+    p.error_if(where_start, p.offset() != before, "Where clause is not allowed for objects")
+    if p.at(.Lbrace) {
+        p.class_body()
+    } else if !is_body_optional {
+        let body = p.mark()
+        p.error("Expecting a class body")
+        p.done(body, .ClassBody)
+    }
+}
+
+/// primaryConstructor? (":" delegationSpecifier{","})?
+/// primaryConstructor: (modifiers "constructor")? "(" functionParameter{","} ")"
+/// Returns false if the class ended before this, and modifiers of the next declaration follow.
+priv fn Parser.class_header(mut p: Parser) -> bool {
+    let start = p.mark()
+    let constructor = p.mark()
+    let has_modifiers = !p.modifier_list(NONE).is_empty
+    if has_modifiers && !p.at_any(AFTER_CONSTRUCTOR_MODIFIERS) {
+        p.rollback(start)
+        return false
+    }
+    p.drop(start)
+    let has_keyword = p.accept(.ConstructorKeyword)
+    if p.at(.Lpar) {
+        p.value_parameter_list(.Function { need_types: true }, BRACES)
+        p.done(constructor, .PrimaryConstructor)
+    } else if has_modifiers || has_keyword {
+        // `class A private : Foo`
+        p.done(constructor, .PrimaryConstructor)
+        p.error(if has_keyword { "Expecting primary constructor parameter list" } else { "Expecting 'constructor' keyword" })
+    } else {
+        p.drop(constructor)
+    }
+    if p.accept(.Colon) { p.delegation_specifier_list() }
+    true
+}
+
+priv fn Parser.delegation_specifier_list(mut p: Parser) {
+    let list = p.mark()
+    loop {
+        if p.at(.Comma) {
+            p.error_token("Expecting a delegation specifier")
+            continue
+        }
+        p.delegation_specifier()
+        if !p.accept(.Comma) { break }
+    }
+    p.done(list, .SuperTypeList)
+}
+
+/// delegationSpecifier: type (valueArguments | "by" expression)?
+priv fn Parser.delegation_specifier(mut p: Parser) {
+    let specifier = p.mark()
+    let callee = p.mark()
+    p.type_ref()
+    if p.accept(.ByKeyword) {
+        p.drop(callee)
+        let outer = p.context
+        p.context.lambdas = false
+        p.expression()
+        p.context = outer
+        p.done(specifier, .DelegatedSuperTypeEntry)
+    } else if p.at(.Lpar) {
+        p.done(callee, .ConstructorCallee)
+        p.value_argument_list()
+        p.done(specifier, .SuperTypeCallEntry)
+    } else {
+        p.drop(callee)
+        p.done(specifier, .SuperTypeEntry)
+    }
+}
+
+/// classBody: "{" memberDeclaration* "}"
+priv fn Parser.class_body(mut p: Parser) {
+    let body = p.mark()
+    let outer = p.enter(true)
+    if p.expect(.Lbrace, "Expecting a class body") {
+        p.members()
+        let _ = p.expect(.Rbrace, "Missing '}")
+    }
+    p.context = outer
+    p.done(body, .ClassBody)
+}
+
+/// enumClassBody: "{" enumEntries (";" memberDeclaration*)? "}"
+priv fn Parser.enum_class_body(mut p: Parser) {
+    let body = p.mark()
+    let outer = p.enter(true)
+    p.advance()
+    if !p.enum_entries() && !p.at(.Rbrace) {
+        p.error("Expecting ';' after the last enum entry or '}' to close enum class body")
+    }
+    p.members()
+    let _ = p.expect(.Rbrace, "Expecting '}' to close enum class body")
+    p.context = outer
+    p.done(body, .ClassBody)
+}
+
+/// Returns whether members can follow.
+priv fn Parser.enum_entries(mut p: Parser) -> bool {
+    while !p.eof() && !p.at(.Rbrace) {
+        match p.enum_entry() {
+            // Without entries, a semicolon can start the members.
+            .End => return p.accept(.Semicolon)
+            .Comma => {}
+            delimiter => return delimiter is .Semicolon
+        }
+    }
+    false
+}
+
+/// enumEntry: modifiers SimpleName valueArguments? classBody?
+/// Returns the delimiter after it, `Identifier` if there is none, or `End` if this isn't an entry.
+priv fn Parser.enum_entry(mut p: Parser) -> Kind {
+    let entry = p.mark()
+    let _ = p.modifier_list(NOT_BEFORE_ENUM_ENTRY)
+    if p.at_any(Kinds.of([.ConstructorKeyword, .InitKeyword])) || !p.accept(.Identifier) {
+        p.rollback(entry)
+        return .End
+    }
+    if p.at(.Lpar) { p.enum_super_call() }
+    if p.at(.Lbrace) { p.class_body() }
+    let has_comma = p.accept(.Comma)
+    let has_semicolon = p.accept(.Semicolon)
+    p.done_declaration(entry, .EnumEntry, true)
+    if has_semicolon { .Semicolon } else if has_comma { .Comma } else { .Identifier }
+}
+
+/// The arguments of an enum entry, as a call of the class without a name.
+priv fn Parser.enum_super_call(mut p: Parser) {
+    let list = p.mark()
+    let call = p.mark()
+    let callee = p.mark()
+    let type_ref = p.mark()
+    let user_type = p.mark()
+    let reference = p.mark()
+    p.done(reference, .EnumEntrySuperclassReferenceExpression)
+    p.done(user_type, .UserType)
+    p.done(type_ref, .TypeReference)
+    p.done(callee, .ConstructorCallee)
+    p.value_argument_list()
+    p.done(call, .SuperTypeCallEntry)
+    p.done(list, .InitializerList)
+}
+
+priv fn Parser.members(mut p: Parser) {
+    p.nest()
+    while !p.eof() && !p.at(.Rbrace) { p.member() }
+    p.unnest()
+}
+
+priv fn Parser.member(mut p: Parser) {
+    if p.accept(.Semicolon) { return }
+    let member = p.mark()
+    let is_companion_block = p.at(.CompanionKeyword) && p.ahead(1) is .Lbrace
+    let modifiers = p.modifier_list(NONE)
+    let kind: Kind = if is_companion_block {
+        p.class_body()
+        .CompanionBlock
+    } else {
+        p.member_after_modifiers(modifiers)
+    }
+    if kind is .End {
+        p.error_before("Expecting member declaration", NONE)
+        p.drop(member)
+    } else {
+        p.done_declaration(member, kind, true)
+    }
+}
+
+priv fn Parser.member_after_modifiers(mut p: Parser, modifiers: Modifiers) -> Kind {
+    let kind = p.declaration(modifiers, if modifiers.has_companion { .Allowed } else { .Required }, .MemberOrTopLevel)
+    if !(kind is .End) { return kind }
+    if p.accept(.InitKeyword) {
+        if p.at(.Lbrace) { p.block() } else { p.error_tokens("Expecting '{' after 'init'", 0) }
+        return .ClassInitializer
+    }
+    if p.at(.ConstructorKeyword) {
+        p.secondary_constructor()
+        return .SecondaryConstructor
+    }
+    if p.at(.Lbrace) {
+        p.error("Expecting member declaration")
+        p.block()
+        return .Fun
+    }
+    .End
+}
+
+/// secondaryConstructor: modifiers "constructor" valueParameters (":" ("this" | "super") valueArguments)? block?
+priv fn Parser.secondary_constructor(mut p: Parser) {
+    p.advance()
+    if p.at(.Lpar) {
+        p.value_parameter_list(.Function { need_types: true }, CONSTRUCTOR_PARAMETERS_FOLLOW)
+    } else {
+        p.error_before("Expecting '('", CONSTRUCTOR_PARAMETERS_FOLLOW.or(Kinds.of([.Colon])))
+    }
+    let has_call = p.accept(.Colon)
+    let call = p.mark()
+    if !has_call {
+        let callee = p.mark()
+        p.done(callee, .ConstructorDelegationReference)
+    } else if p.at(.ThisKeyword) || p.at(.SuperKeyword) {
+        p.one_token(.ConstructorDelegationReference)
+        p.value_argument_list()
+    } else {
+        p.wrong_delegation_call()
+    }
+    p.done(call, .ConstructorDelegationCall)
+    if p.at(.Lbrace) { p.block() }
+}
+
+priv fn Parser.wrong_delegation_call(mut p: Parser) {
+    p.error("Expecting a 'this' or 'super' constructor call")
+    if p.at(.Lpar) { return p.value_argument_list() }
+    let callee = p.mark()
+    p.advance()
+    p.value_argument_list()
+    if p.at(.Lbrace) { p.drop(callee) } else { p.rollback(callee) }
+}
+
+/// typeAlias: modifiers "typealias" SimpleName typeParameters? "=" type
+priv fn Parser.type_alias(mut p: Parser) -> Kind {
+    p.advance()
+    let _ = p.expect_before(.Identifier, "Type name expected", TOP_LEVEL_DECLARATION_FIRST.or(Kinds.of([.Lt, .Eq, .Semicolon])))
+    let _ = p.type_parameter_list(TYPE_PARAMETER_LIST_FOLLOW)
+    if p.at(.WhereKeyword) {
+        let constraints = p.mark()
+        let _ = p.type_constraint_list()
+        p.done_error(constraints, "Type alias parameters can't have bounds")
+    }
+    let _ = p.expect_before(.Eq, "Expecting '='", TOP_LEVEL_DECLARATION_FIRST.or(Kinds.of([.Semicolon])))
+    p.type_ref()
+    let _ = p.accept(.Semicolon)
+    .Typealias
+}
+
+/// function: modifiers "fun" typeParameters? (type ".")? SimpleName? typeParameters? valueParameters (":" type)?
+///     typeConstraints functionBody?
+/// Returns `End` if it has a name but can't have one, else its kind.
+pub fn Parser.function(mut p: Parser, is_nameless: bool) -> Kind {
+    p.advance()
+    // `class A { fun }`
+    if p.at(.Rbrace) {
+        p.error("Function body expected")
+        return .Fun
+    }
+    let has_type_parameters = p.type_parameter_list(Kinds.of([.Lbracket, .Lbrace, .Rbrace, .Lpar]))
+    let outer = p.split_operators()
+    let has_receiver = p.receiver_type("function", FUNCTION_NAME_FOLLOW)
+    if is_nameless && p.at(.Identifier) {
+        p.context = outer
+        return .End
+    }
+    if !p.at_any(FUNCTION_NAME_FOLLOW) {
+        p.declaration_name(has_receiver, "function", FUNCTION_NAME_FOLLOW.or(BRACES).or(TOP_LEVEL_DECLARATION_FIRST))
+    }
+    p.context = outer
+    if p.at(.Lt) {
+        p.late_type_parameter_list(has_type_parameters)
+        has_type_parameters = true
+    }
+    if p.at(.Lpar) {
+        p.value_parameter_list(.Function { need_types: false }, PARAMETERS_FOLLOW)
+    } else {
+        p.error("Expecting '('")
+    }
+    if p.accept(.Colon) { p.type_ref() }
+    let has_contract = p.contract()
+    p.type_constraints(has_type_parameters)
+    if !has_contract { let _ = p.contract() }
+    if !p.accept(.Semicolon) && (p.at(.Eq) || p.at(.Lbrace)) { p.function_body() }
+    .Fun
+}
+
+/// Type parameters after a function's name. They are an error if there were some before it.
+priv fn Parser.late_type_parameter_list(mut p: Parser, is_second: bool) {
+    let list = p.mark()
+    let _ = p.type_parameter_list(PARAMETERS_FOLLOW.or(Kinds.of([.Lpar])))
+    if !is_second { return p.drop(list) }
+    let end = p.at
+    p.rollback(list)
+    // As in JetBrains' parser, white space counts here, so that this can take more than the list.
+    p.error_tokens("Only one type parameter list is allowed for a function", end - p.at)
+}
+
+/// The name of a function or property.
+pub fn Parser.declaration_name(mut p: Parser, has_receiver: bool, title: str, follow: Kinds) {
+    if p.accept_name(.Identifier) { return }
+    p.error_before(if has_receiver { "Expecting $title name" } else { "Expecting $title name or receiver type" }, follow)
+}
+
+/// contract: "contract" "[" expression{","} "]"
+pub fn Parser.contract(mut p: Parser) -> bool {
+    if !p.accept(.ContractKeyword) { return false }
+    let list = p.mark()
+    let _ = p.expect(.Lbracket, "Expecting '['")
+    let outer = p.enter(true)
+    loop {
+        if p.at(.Comma) { p.error_token("Expecting a contract effect") }
+        if p.at(.Rbracket) { break }
+        let effect = p.mark()
+        p.expression()
+        p.done(effect, .ContractEffect)
+        if !p.accept(.Comma) { break }
+    }
+    let _ = p.expect(.Rbracket, "Expecting ']'")
+    p.context = outer
+    p.done(list, .ContractEffectList)
+    true
+}
+
+/// functionBody: block | "=" expression
+pub fn Parser.function_body(mut p: Parser) {
+    if p.at(.Lbrace) {
+        p.block()
+    } else if p.accept(.Eq) {
+        p.expression()
+        let _ = p.accept(.Semicolon)
+    } else {
+        p.error("Expecting function body")
+    }
+}

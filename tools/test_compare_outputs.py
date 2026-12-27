@@ -1,3 +1,4 @@
+import contextlib
 import json
 from pathlib import Path
 import subprocess
@@ -100,14 +101,13 @@ class Outputs(unittest.TestCase):
     def test_crash_at_the_end(self):
         crashing = self.compiler("new")
         crashing.write_text(crashing.read_text() + "sys.exit(2)\n")
-        command = [sys.executable, compare_outputs.__file__, "--stand-in", self.compiler("old"), crashing, self.results]
-        with subprocess.Popen([*command, "-serve"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                              stderr=subprocess.DEVNULL) as runner:
-            runner.stdin.write(json.dumps(["-d", str(self.root / "out")]).encode() + b"\n")
-            runner.stdin.flush()
-            runner.stdout.readline()
-            runner.stdin.close()
-            runner.terminate()
+        proxy = self.root / "proxy"
+        for new, fails in ((self.compiler("old"), False), (crashing, True)):
+            proxy.write_text(f'#!/bin/sh\nexec {sys.executable} {compare_outputs.__file__} --stand-in '
+                             f'{self.compiler("old")} {new} {self.results} "$@" 2>/dev/null\n')
+            proxy.chmod(0o700)
+            with self.assertRaises(subprocess.CalledProcessError) if fails else contextlib.nullcontext():
+                compare_outputs.servers_end(proxy, self.root, self.root)
         with self.assertRaisesRegex(ValueError, "servers ended"):
             summary(self.results)
 
@@ -146,6 +146,7 @@ class Outputs(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "needs .*gone.jar"):
             compare_outputs.modules([elsewhere], pair, self.results, self.root, 1)
         source.unlink()
+        source.mkdir()  # The compiler would look for sources in it.
         with self.assertRaisesRegex(ValueError, "needs A.kt"):
             compare_outputs.modules([folder], pair, self.results, self.root, 1)
 

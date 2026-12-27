@@ -14,7 +14,6 @@ from pathlib import Path
 import re
 import shlex
 import shutil
-import signal
 import subprocess
 import sys
 import tempfile
@@ -143,9 +142,6 @@ def compare(compilers, compile_one, args, results):
 
 def stand_in(old, new, results, args):
     """Act as the compiler for a test runner."""
-    # The runner of tests/cases sends this after it closed our input. End as usual, to see how the
-    # servers end. The Kotlin suites' runner kills us instead.
-    signal.signal(signal.SIGTERM, signal.SIG_IGN)
     try:
         return serve_pair([Compiler(old), Compiler(new)], results, args)
     except BaseException:
@@ -179,6 +175,14 @@ def serve_pair(compilers, results, args):
     return 0
 
 
+def servers_end(proxy, scratch, stdlib):
+    """The Kotlin suites' runner kills its servers. See here that they end well when their input does."""
+    source = scratch / "A.kt"
+    source.write_text("fun a() = 1\n")
+    line = json.dumps(["-d", str(scratch / "a"), "-cp", str(stdlib), str(source)]) + "\n"
+    subprocess.run([proxy, "-serve"], input=line * 5, stdout=subprocess.DEVNULL, text=True, check=True)
+
+
 def modules(folders, compilers, results, scratch, jobs):
     """Compile the recorded app modules again, away from the app's own classes."""
     def one(record):
@@ -187,9 +191,10 @@ def modules(folders, compilers, results, scratch, jobs):
         with tempfile.TemporaryDirectory(dir=scratch) as out:
             destination(args)
             args[args.index("-d") + 1] = out
-            needed = [a for a in args if a.endswith((".kt", ".java"))]
-            needed += [entry for flag, value in zip(args, args[1:]) if flag == "-cp" for entry in value.split(":")]
-            if missing := [a for a in needed if not (cwd / a).exists()]:
+            missing = [a for a in args if a.endswith((".kt", ".java")) and not (cwd / a).is_file()]
+            missing += [entry for flag, value in zip(args, args[1:]) if flag == "-cp"
+                        for entry in value.split(":") if not (cwd / entry).exists()]
+            if missing:
                 raise ValueError(f"{record} needs {missing[0]}")
             compare(compilers, lambda c: c.once(args, cwd), args, results)
     records = []
@@ -243,6 +248,7 @@ def main():
         command = [sys.executable, Path(__file__).resolve(), "--stand-in", old, new, results]
         proxy.write_text(f'#!/bin/sh\nexec {shlex.join(map(str, command))} "$@"\n')
         proxy.chmod(0o700)
+        servers_end(proxy, Path(scratch), Path(env["KOTLIN_HOME"]) / "lib/kotlin-stdlib.jar")
         cases = subprocess.run([sys.executable, Path(__file__).with_name("compare_cases.py"), "--compiler", proxy,
                                 "-j", str(args.jobs)], stdout=subprocess.PIPE, text=True)
         print("\n".join(line for line in cases.stdout.splitlines() if not line.startswith("ok ")), flush=True)

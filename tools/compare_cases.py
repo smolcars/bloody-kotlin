@@ -31,7 +31,7 @@ import tempfile
 import threading
 import time
 
-from apps.artifacts import ROOT, workspace
+from apps.artifacts import ROOT, verified_origin, workspace
 
 CASES = ROOT / "tests/cases"
 WORKER_SOURCE = Path(__file__).resolve().parent / "CaseWorker.java"
@@ -630,7 +630,10 @@ def main():
     args = parser.parse_args()
     if args.jobs < 1:
         parser.error("--jobs must be at least 1")
-    binary = args.compiler or workspace() / "bin/bloody-kotlin"
+    binary = args.compiler
+    if binary is None:
+        binary = workspace() / "bin/bloody-kotlin"
+        verified_origin(workspace())
     paths = sorted(CASES.glob("*.kt"))
     if args.names:
         paths = [CASES / f"{name}.kt" for name in args.names]

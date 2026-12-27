@@ -91,6 +91,12 @@ its length. Kotlin fixture classes with names differing only in
 case must remain distinct. The test runner sets the kotlinc fixture cache
 beside the temporary directory. It uses the work folder's `home` for tests.
 
+`vars=$(python3 tools/fetch_inputs.py --sources) && eval "$vars"` downloads all of that
+except the JDK to `inputs` in the work folder, checks each file against its
+[pinned hash](../tools/inputs.tsv) and sets `KOTLIN_HOME`, `KOTLIN_SOURCE`
+and the variables below. Then put `$KOTLIN_HOME/bin` first on `PATH`. A
+second run takes a second.
+
 The driver tests need these classpaths. Paths in each list use the host
 path separator. The tests also look in the private home's Gradle cache.
 
@@ -102,8 +108,8 @@ path separator. The tests also look in the private home's Gradle cache.
 | `KC_METRO_INTEROP_CP` | javax.inject 1, jakarta.inject-api 2.0.1, Dagger 2.57 and Metro 1.6.0 interop-javax, interop-jakarta and interop-dagger |
 | `KC_ANVIL_JAR` | Anvil annotations 2.5.1 |
 
-Run the following from the repository root after building the CLI. Set
-`KOTLIN_SOURCE` to a clean JetBrains Kotlin checkout at the pinned commit
+Run the following from the repository root after building the CLI.
+`KOTLIN_SOURCE` is a clean JetBrains Kotlin checkout at the pinned commit
 on case-sensitive storage. The test data must be present. No Kotlin
 compiler build from that checkout is needed.
 
@@ -119,6 +125,10 @@ python3 tools/compare_cases.py
 python3 tools/compare_packages.py
 python3 tools/compare_kotlin.py "${KOTLIN_SOURCE:?}"
 ```
+
+[CI](../.github/workflows/ci.yml) runs these for every pull request, the last
+three as jobs of their own, and fails on any difference from the baseline. A
+change that makes a report better also has to update the report.
 
 Run `blood lint` separately and inspect all warnings. To focus on a
 package, use a command such as `python3 tools/compare_packages.py cmd/kc`.

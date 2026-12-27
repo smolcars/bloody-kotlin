@@ -1,0 +1,477 @@
+namespace infer
+
+// Callable references such as `::f`, `String::length` and `xs::add`. What one means is
+// looked for when it is passed. If several functions fit equally well, it waits like a
+// lambda until the parameters that are expected of it are known.
+
+@derive(Copy, Eq)
+pub struct ReferenceId {
+    priv raw: u32
+}
+
+pub struct ReferenceShape {
+    /// The functions and properties of that name, those of inner scopes first. A scope
+    /// counts only if nothing in the ones before it fits.
+    pub scopes: Vec<Vec<Target>>
+}
+
+/// What stands before the `::`. That of `Int::f` can be the class and also its companion
+/// object, which is a value.
+@derive(Copy)
+pub struct Owner {
+    pub ty: TypeId
+    /// A value, not a class. The function then doesn't take it as an argument.
+    pub is_value: bool = false
+}
+
+/// A function or property that a reference can mean.
+pub struct Target {
+    /// The parameters don't include the object that a member belongs to. That of a vararg
+    /// has the type of the array.
+    pub function: Function
+    pub owner: Option<Owner> = Option.None
+    /// It is the same function as the target before it, with another owner. It only counts
+    /// if that one doesn't fit.
+    pub repeats: bool = false
+    /// The type of the reference without its arguments, as `KFunction2` or `KProperty1`.
+    pub class: ClassId
+    /// Which parameters have a default value.
+    pub defaults: Vec<bool> = []
+    pub vararg: Option<Vararg> = Option.None
+    pub is_property: bool = false
+}
+
+@derive(Copy)
+pub struct Vararg {
+    pub param: u64
+    /// The type of one element.
+    pub element: TypeId
+}
+
+/// How the function is called where it doesn't have the expected type itself.
+pub struct Adaptation {
+    /// For each parameter except the receivers.
+    pub passed: Vec<Passed>
+    /// The result is dropped, because a Unit is expected.
+    pub drops_result: bool
+}
+
+/// What a parameter gets. Arguments are counted without the receivers.
+@derive(Copy, Eq)
+pub enum Passed {
+    Argument { i: u64 }
+    /// The arguments from `from` to before `to`, for a vararg.
+    Elements { from: u64, to: u64 }
+    Default
+}
+
+@derive(Copy, Eq)
+enum Search {
+    New
+    /// Several targets fit so far.
+    Waiting
+    Ended
+}
+
+struct Reference {
+    shape: ReferenceShape
+    /// What it is passed for.
+    expected: TypeId
+    /// It isn't an operand of a call in the code.
+    is_alone: bool = false
+    search: Search = .New
+    ty: TypeId
+    vars: Vec<VarId> = []
+    /// The scope and the place in it. None if nothing fits.
+    target: Option<Spot> = Option.None
+    adaptation: Option<Adaptation> = Option.None
+}
+
+@derive(Copy, Eq)
+struct Spot {
+    scope: u64
+    i: u64
+}
+
+/// One target in the place where the reference is.
+struct Meaning {
+    ty: TypeId
+    vars: Vec<VarId>
+    adaptation: Option<Adaptation>
+    /// The parameters of the type with the function's own type parameters, for the choice
+    /// between several.
+    declared: Vec<TypeId>
+}
+
+/// What the targets of a reference are worth in a place.
+@derive(Copy)
+enum Found {
+    None
+    Several
+    One { spot: Spot }
+}
+
+pub fn ReferenceId.index(reference: ReferenceId) -> u64 {
+    reference.raw.to_u64()
+}
+
+/// A callable reference to be passed to a function as an operand. Each type that it
+/// mentions has to be declared, also the `Function` and `KFunction` classes.
+pub fn Solver.reference(mut v: Solver, move shape: ReferenceShape) -> ReferenceId {
+    let error = v.system.types.error()
+    let reference = ReferenceId { raw: v.references.len().to_u32() }
+    v.references.push(Reference { shape: move shape, expected: error, ty: error })
+    reference
+}
+
+/// Finds what a reference means in a place with the mode `.Independent` or `.Expected`, in
+/// a call of its own. It is then a value wherever it is passed on to.
+pub fn Solver.reference_alone(mut v: Solver, reference: ReferenceId, mode: Mode) -> CallId {
+    assert v.system.trials == 0 && mode != .Dependent
+    let param = if mode is .Expected { ty, .. } && !v.system.types.is_unit(ty) { ty } else { v.system.types.any() }
+    v.references[reference.index()].is_alone = true
+    let call = v.open_call(Call { form: .None, vars: [], params: [param], ty: param, operands: [.Reference(reference)] })
+    if v.conversion(call, 0).is_some() {
+        // As in K2, only a call makes a functional interface of a reference.
+        v.system.fail_reference(param)
+    }
+    v.solve(call, .Independent)
+    call
+}
+
+/// The scope and the target in it that the reference means, once its call is done. None if
+/// it is an error.
+pub fn Solver.target(v: Solver, reference: ReferenceId) -> Option<(u64, u64)> {
+    if v.references[reference.index()].target is .Some(spot) { .Some((spot.scope, spot.i)) } else { .None }
+}
+
+pub fn Solver.adaptation(v: Solver, reference: ReferenceId) -> Option<Adaptation> {
+    v.references[reference.index()].adaptation.clone()
+}
+
+/// Passes `reference` to a parameter of the type `expected` and looks for what it means.
+fn Solver.open_reference(mut v: Solver, reference: ReferenceId, expected: TypeId) {
+    v.references[reference.index()].expected = expected
+    v.settle_reference(reference)
+}
+
+/// Looks for what a reference means. The second time it has to mean one thing.
+fn Solver.settle_reference(mut v: Solver, reference: ReferenceId) {
+    let r = reference.index()
+    let expected = v.system.resolve(v.references[r].expected)
+    let is_last = v.references[r].search == .Waiting
+    match v.find_target(reference, expected) {
+        .One { spot } => {
+            let target = v.references[r].shape.scopes[spot.scope][spot.i].clone()
+            if v.system.open_target(target, expected, v.references[r].is_alone) is .Some(meaning) {
+                let Meaning { ty, vars, adaptation, .. } = move meaning
+                v.references[r].ty = ty
+                v.references[r].vars.append_copy(vars)
+                v.references[r].adaptation = move adaptation
+            }
+            v.references[r].target = .Some(spot)
+            v.references[r].search = .Ended
+        }
+        .Several => if is_last {
+            v.system.fail_reference(expected)
+            v.references[r].search = .Ended
+        } else {
+            v.references[r].search = .Waiting
+        }
+        .None => {
+            v.system.fail_reference(expected)
+            v.references[r].search = .Ended
+        }
+    }
+}
+
+/// What a reference would mean if it was passed for `expected`. Changes nothing.
+fn Solver.find_target(mut v: Solver, reference: ReferenceId, expected: TypeId) -> Found {
+    let r = reference.index()
+    for scope in 0..v.references[r].shape.scopes.len() {
+        let targets = v.references[r].shape.scopes[scope].clone()
+        let candidates: Vec<Candidate> = []
+        let good: Vec<Match> = []
+        let doubtful: Vec<Match> = []
+        // What a target needs can also clash with what the call around knows.
+        let around: Vec<VarId> = []
+        v.system.types.vars_in(expected, mut around)
+        for i in 0..targets.len() {
+            let faults = v.system.faults().len()
+            let trial = v.system.begin()
+            let found = v.system.open_target(targets[i], expected, v.references[r].is_alone)
+            let candidate = targets[i].as_candidate(found)
+            if found is .Some(meaning) {
+                // As in K2, forks are left to the call around.
+                if v.system.faults().len() == faults {
+                    let place = Match { index: i, converted: [false for _ in candidate.function.params] }
+                    if v.system.has_empty_bounds(meaning.vars) || v.system.has_empty_bounds(around) {
+                        doubtful.push(move place)
+                    } else {
+                        good.push(move place)
+                    }
+                }
+            }
+            v.system.roll_back(move trial)
+            candidates.push(candidate)
+        }
+        let all = if good.is_empty() { move doubtful } else { move good }
+        let fitting = [m.clone() for m in all if !(targets[m.index].repeats && all.any({ other => other.index + 1 == m.index }))]
+        if fitting.len() == 1 {
+            return .One(Spot { scope, i: fitting[0].index })
+        }
+        if !fitting.is_empty() {
+            return if v.system.most_specific(candidates, fitting, .Parameters) is .Some(i) { .One(Spot { scope, i }) } else { .Several }
+        }
+    }
+    .None
+}
+
+/// The target with the parameters that the reference's type has in this place. Only the
+/// default values that are used count.
+priv fn Target.as_candidate(target: Target, found: Option<Meaning>) -> Candidate {
+    let Function { type_params, params, result, is_extension } = target.function.clone()
+    let all: Vec<TypeId> = if is_extension { [params[0]] } else { [] }
+    let defaults: u64 = 0
+    if found is .Some(meaning) {
+        all.append_copy(meaning.declared)
+        if meaning.adaptation is .Some(how) {
+            defaults = how.passed.count({ passed => passed == Passed.Default })
+        }
+    }
+    Candidate {
+        function: Function { type_params, params: all, result, is_extension },
+        vararg: if target.vararg.is_some() { .Some([]) } else { .None },
+        defaults,
+    }
+}
+
+/// Requires that a reference to `target` fits `expected`. None if it would have to be
+/// adapted for a type that promises reflection.
+fn System.open_target(mut s: System, target: Target, expected: TypeId, is_alone: bool) -> Option<Meaning> {
+    let first: u64 = if target.function.is_extension { 1 } else { 0 }
+    let Opened { vars, params, ty: result } = s.open_function(target.function, [])
+    let edits = [Edit { from: .Param(target.function.type_params[i]), to: s.types.var(vars[i]) } for i in 0..vars.len()]
+    let declared: Vec<TypeId> = []
+    let inputs: Vec<TypeId> = []
+    if target.owner is .Some(before) {
+        if first == 1 {
+            let from = s.capture_read(before.ty)
+            s.require(from, params[0], .Argument)
+        }
+        if !before.is_value {
+            declared.push(before.ty)
+            inputs.push(before.ty)
+        }
+    }
+    let hidden = inputs.len()
+    let class = target.class
+    let output = result
+    let adaptation: Option<Adaptation> = .None
+    if s.adapt(target, expected, hidden, edits) is .Some(adapted) {
+        let Adapted { class: wanted, params: own, how } = move adapted
+        if s.types.promises_reflection(wanted) {
+            return .None
+        }
+        class = wanted
+        declared.append_copy(own)
+        let keeps = is_alone && s.types.head(s.types.lower(target.function.result)) is .Param { .. }
+        if how.drops_result && !keeps {
+            output = s.types.plain(ClassId.UNIT)
+        }
+        adaptation = .Some(move how)
+    } else {
+        for i in first..target.function.params.len() {
+            declared.push(target.function.params[i])
+        }
+    }
+    for i in hidden..declared.len() {
+        inputs.push(s.types.edit(declared[i], edits))
+    }
+    let args = [Arg.Of { variance: .Inv, ty: input } for input in inputs]
+    args.push(.Of { variance: .Inv, ty: output })
+    let extension = target.function.is_extension && !target.is_property && hidden == 1
+    let ty = s.types.function(class, args, Receivers { extension })
+    s.require(ty, expected, .Argument)
+    .Some(Meaning { ty, vars, adaptation, declared })
+}
+
+/// A function that is called for another type than its own.
+priv struct Adapted {
+    class: ClassId
+    /// What it takes for each expected argument, with its own type parameters.
+    params: Vec<TypeId>
+    how: Adaptation
+}
+
+/// How `target` has to be called for `expected`, whose first `hidden` parameters are
+/// receivers. None if it is called as declared, or can't be called.
+priv fn System.adapt(mut s: System, target: Target, expected: TypeId, hidden: u64, edits: [Edit]) -> Option<Adapted> {
+    let low = s.types.lower(expected)
+    let .Class { class } = s.types.head(low) else {
+        return .None
+    }
+    if target.is_property || !s.types.is_function(class) && !s.types.promises_reflection(class) {
+        return .None
+    }
+    let Signature { inputs, output, .. } = s.types.parts_of(low)
+    if inputs.len() < hidden {
+        return .None
+    }
+    let given = inputs[hidden..].to_vec()
+    let first: u64 = if target.function.is_extension { 1 } else { 0 }
+    let count = target.function.params.len() - first
+    let .Some(found) = target.map_arguments(given, first) else {
+        return .None
+    }
+    let own: Vec<TypeId> = []
+    let as_array = false
+    for i in 0..given.len() {
+        let param = target.function.params[first + found[i]]
+        if target.vararg is .Some(Vararg { param: at, element }) && at == first + found[i] {
+            let is_first = i == 0 || found[i - 1] != found[i]
+            if is_first {
+                as_array = s.takes_as_array(given[i], s.types.edit(param, edits))
+            } else if as_array {
+                return .None
+            }
+            own.push(if as_array { param } else { element })
+        } else {
+            own.push(param)
+        }
+    }
+    let passed: Vec<Passed> = []
+    let is_plain = true
+    for p in 0..count {
+        let takes_many = target.vararg is .Some(vararg) && vararg.param == first + p
+        let at = [i for i in 0..given.len() if found[i] == p]
+        if takes_many && (at.is_empty() || !as_array) {
+            let from = if at.is_empty() { 0u64 } else { at[0] }
+            passed.push(.Elements { from, to: from + at.len() })
+            is_plain = false
+        } else if at.is_empty() {
+            passed.push(.Default)
+            is_plain = false
+        } else {
+            passed.push(.Argument { i: at[0] })
+        }
+    }
+    let unit = s.types.plain(ClassId.UNIT)
+    let drops_result = s.types.is_unit(output) && target.function.result != unit
+    if is_plain && !drops_result {
+        return .None
+    }
+    .Some(Adapted { class, params: own, how: Adaptation { passed, drops_result } })
+}
+
+/// The parameter that each of the arguments of the types `given` is passed to, counted
+/// without the receiver. None if one is left over or a parameter gets nothing.
+priv fn Target.map_arguments(target: Target, given: Vec<TypeId>, first: u64) -> Option<Vec<u64>> {
+    let count = target.function.params.len() - first
+    let vararg: Option<u64> = if target.vararg is .Some(one) { .Some(one.param - first) } else { .None }
+    let found: Vec<u64> = []
+    let next: u64 = 0
+    // Behind a vararg an argument of another type goes to the parameter in its place, if
+    // that has a default value, as if it was named.
+    let is_behind = false
+    for i in 0..given.len() {
+        if vararg is .Some(at) && at < i && given[i] != given[at] {
+            is_behind = true
+        }
+        if is_behind && i < count && target.has_default(first + i) {
+            if found.contains(i) {
+                return .None
+            }
+            found.push(i)
+            next = count
+        } else if next < count {
+            found.push(next)
+            next += if vararg == .Some(next) { 0 } else { 1 }
+        } else {
+            return .None
+        }
+    }
+    for p in 0..count {
+        if !found.contains(p) && vararg != .Some(p) && !target.has_default(first + p) {
+            return .None
+        }
+    }
+    .Some(found)
+}
+
+priv fn Target.has_default(target: Target, param: u64) -> bool {
+    param < target.defaults.len() && target.defaults[param]
+}
+
+/// Whether an argument of the type `given` is the whole `array` of a vararg. A type
+/// variable is, if nothing says that it is something else. As in K2, the `T!` of a Java
+/// function isn't.
+priv fn System.takes_as_array(mut s: System, given: TypeId, array: TypeId) -> bool {
+    let .Some(var) = s.types.as_var(given) else {
+        return s.types.is_array(given)
+    }
+    if s.types.is_flexible(given) {
+        return false
+    }
+    for c in [one for one in s.constraints(var)] {
+        if c.kind != .Upper {
+            let faults = s.faults().len()
+            let trial = s.begin()
+            s.require(c.ty, array, .Argument)
+            let fits = s.faults().len() == faults
+            s.roll_back(move trial)
+            if !fits {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// The parameters and the result of a function type, also of a `KFunction`.
+priv fn Types.parts_of(mut t: Types, ty: TypeId) -> Signature {
+    let args = t.args(ty)
+    let last = args.len() - 1
+    let inputs = [if t.arg(args, i) is .Of { ty: input, .. } { input } else { t.nothing() } for i in 0..last]
+    let output = if t.arg(args, last) is .Of { ty: result, .. } { result } else { t.nullable_any() }
+    Signature { inputs, output }
+}
+
+/// A reference that waits, as the variables see it.
+fn Solver.reference_to_waiting(mut v: Solver, reference: ReferenceId) -> Waiting {
+    let expected = v.system.resolve(v.references[reference.index()].expected)
+    let low = v.system.types.lower(expected)
+    if v.system.types.head(low) is .Class { class } && (v.system.types.is_function(class) || v.system.types.promises_reflection(class)) {
+        let Signature { inputs, output, .. } = v.system.types.parts_of(low)
+        return Waiting { ty: expected, inputs, output, is_reference: true }
+    }
+    let reflected: Vec<ClassId> = []
+    for scope in v.references[reference.index()].shape.scopes {
+        for target in scope {
+            if !target.is_property {
+                reflected.push(target.class)
+            }
+        }
+    }
+    let open: Option<Open> = if v.system.types.as_var(expected).is_some() {
+        .Some(Open { expected, listed: .None, class: ClassId.ANY, reflected })
+    } else {
+        .None
+    }
+    Waiting { ty: expected, inputs: [expected], output: v.system.types.nothing(), open, is_reference: true }
+}
+
+/// Gives a waiting reference a function type that was made for the variable it is passed for.
+fn Solver.revise_reference(mut v: Solver, reference: ReferenceId, made: u64) {
+    let r = reference.index()
+    v.references[r].expected = v.system.revised[made].ty
+    v.references[r].vars.append_copy(v.system.revised[made].vars)
+    v.system.revised[made].vars = []
+}
+
+/// Gives the reference its final type.
+fn Solver.finish_reference(mut v: Solver, reference: ReferenceId) {
+    let r = reference.index()
+    let found = v.system.resolve(v.references[r].ty)
+    v.references[r].ty = v.system.final_type(found)
+}

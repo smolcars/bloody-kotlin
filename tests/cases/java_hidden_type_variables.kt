@@ -17,6 +17,29 @@ public class Outer<A> {
         public class Deep { public A get() { return value; } }
         public Deep deep() { return new Deep(); }
     }
+    // Pair is raw, and so is Outer here.
+    public Pair rawPair() {
+        Pair<Integer> pair = new Pair<>();
+        pair.second = 5;
+        return pair;
+    }
+}
+// FILE: p/Numbers.java
+package p;
+public class Numbers extends Outer<Integer> {
+    public Numbers() { super(6); }
+    // It extends Outer<T> through a raw G, so Inner isn't that of Numbers.
+    public class FromRaw extends G.Q {
+        public FromRaw(G g) { g.super(); }
+        public Inner read() { return new Inner(); }
+    }
+}
+// FILE: p/ArrayOf.java
+package p;
+public class ArrayOf<T> extends Outer<T[]> {
+    public ArrayOf(T[] value) { super(value); }
+    @SuppressWarnings("unchecked")
+    public ArrayOf<?>.Inner any() { return (ArrayOf<?>.Inner) (Object) new Inner(); }
 }
 // FILE: p/Two.java
 package p;
@@ -74,6 +97,10 @@ public class H<T> extends G<String>.Q {
 // FILE: p/Main.kt
 package p
 
+fun typeOf(value: Any?) = "some $value"
+fun typeOf(value: Int?) = "Int $value"
+fun typeOf(value: String?) = "String $value"
+
 fun main() {
     val g = G("text")
     val own: String = g.own().get()
@@ -109,4 +136,8 @@ fun main() {
     arrays.value = "last"
     val last: String = arrays.hidden(1).get()
     println("$raw $given $deep $last")
+
+    println(typeOf(g.rawPair().second))
+    println(typeOf(Numbers().FromRaw(g).read().get()))
+    println(ArrayOf(arrayOf("one")).any().get() is Array<*>)
 }

@@ -59,10 +59,16 @@ before changing the pinned behavior.
   alone now builds bitchat, and its 3,033 test results are the same as with
   JetBrains. Ours compiles all of Mattermost's Kotlin too, but its
   `expo-image` needs kapt. With Thunderbird's 289, that makes 767 of 844.
-- [ ] Fix the other smaller causes, about 35. Needs a go-ahead. The ones that
-  several apps share are a private Java field chosen over its public getter,
-  smart casts, type inference, line breaks the parser misses and an object
-  called like a function.
+- [x] Fix the other smaller causes, about 35, such as a private Java field
+  chosen over its public getter, smart casts, type inference, line breaks the
+  parser missed and an object called like a function. Ours alone now builds
+  Signal, DuckDuckGo and bitchat in full: 96, 322 and 12 modules. The other
+  four need compiler plugins that ours doesn't have: 19 of Thunderbird's 322
+  modules, 22 of Bluesky's 45, and a few in WordPress and Mattermost. Apart
+  from those 19, ours compiles all their code when the plugins are left out.
+  No test that JetBrains passes fails in any of the seven, except one each in
+  DuckDuckGo and WordPress that mix UTC and local dates and fail in the
+  evening.
 - [ ] Support more compiler plugins. Needs a go-ahead. Pika blocks all 22
   modules left in Bluesky, kapt and All-open block WordPress, and Thunderbird
   has a plugin of its own.
@@ -106,6 +112,8 @@ parallel compilation and Android builder integration.
 Known limits outside both phases:
 
 - The compiler has never run on Windows.
+- Large modules take a lot of memory: DuckDuckGo's app module, 1,656 files,
+  takes 9.3 GB.
 - The code still uses the translated [memory model](RUNTIME.md), shared
   type tables and numbered callbacks, because Blood can't store a closure.
 - Smaller limits are marked `shortcut:` in the source.
@@ -249,6 +257,7 @@ Resolve findings before the closing push, with a maximum of four rounds.
 
 The [Linux workflow](../.github/workflows/ci.yml) runs the native tests,
 the workspace check and the Python tests. Changes to documentation alone
-don't start it. Keep the job under 56 seconds. The last run took 51 seconds
-(0.85 runner minutes), 43 of them for the tests and the check. Release builds,
-comparisons, server measurements and app tests stay local.
+don't start it. Keep the job under 56 seconds. The last two runs, of nearly
+the same code, took 49 and 60 seconds (0.8 and 1 runner minutes), 40 and 51 of
+them for the tests and the check. Release builds, comparisons, server
+measurements and app tests stay local.

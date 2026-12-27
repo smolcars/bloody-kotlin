@@ -1,4 +1,4 @@
-"""The layout string of each rt.typed allocation matches its struct.
+"""The layout string of each rt.typed and rt.new_typed allocation matches its struct.
 
 The collector follows only the words marked 1, so a field that moved to a word
 marked 0 is freed while it is in use. Nothing else notices that.
@@ -76,8 +76,12 @@ class LayoutTest(unittest.TestCase):
         wrong, checked = [], 0
         for source in layouts.sources:
             package = re.search(r"^namespace ([\w.]+)", source, re.M)
-            for kind, size, bits in re.findall(r'\.new_\(v: ([^\n]+?)\) -> [^\n]*\n[^\n]*rt\.typed\((\d+), "([01]+)"\)', source):
+            sized = re.findall(r'\.new_\(v: ([^\n]+?)\) -> [^\n]*\n[^\n]*rt\.typed\((\d+), "([01]+)"\)', source)
+            # rt.new_typed takes the size from the type.
+            by_type = [(kind, None, bits) for kind, bits in re.findall(r'\.new_\(v: ([^\n]+?)\) -> [^\n]*rt\.new_typed\(v, "([01]+)"\)', source)]
+            for kind, size, bits in sized + by_type:
                 want, _, refs = layouts.of(kind, package[1].split(".")[-1])
+                size = want if size is None else size
                 needed = {r // 8 for r in refs}
                 if int(size) != want or len(bits) != -(-want // 8) or not all(bits[w] == "1" for w in needed):
                     wrong.append(f"{kind} is allocated with {size} bytes and {bits}, its struct has {want} and references in {sorted(needed)}")

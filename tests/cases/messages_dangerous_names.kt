@@ -1,4 +1,4 @@
-// MESSAGES: -Wextra -Xcontext-parameters
+// MESSAGES: -Wextra
 // Names in backticks with characters that Windows doesn't allow.
 enum class Entry(val `a?b`: Int) {
     First(1) { val `x?`: Int = 1; fun `y?z`() { println(object { val `in|side` = `x?` }) } },

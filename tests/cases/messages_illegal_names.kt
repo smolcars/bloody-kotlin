@@ -1,4 +1,4 @@
-// MESSAGES: -Xcontext-parameters -Xcompanion-blocks
+// MESSAGES: -Xcompanion-blocks
 // Names in backticks with characters that the JVM doesn't allow.
 enum class Entry(val `a.b;`: Int) {
     First(1) { val `x>`: Int = 1; fun `y;z`() { println(object { val `in/side` = 1 }) } },

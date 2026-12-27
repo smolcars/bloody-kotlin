@@ -130,12 +130,6 @@ wrong until calls, overloads and lambdas are solved in the same system.
 - A projection inside a type that is already captured isn't captured. The old
   checker never hands such a type over. `if (c) s.x else s.x` with a
   `Self<*>` is a `Comparable<Nothing>` here and a `Comparable<*>` in kotlinc.
-- When two variables are solved at once, a captured type whose class bounds
-  one parameter by another can keep one of them in its bounds. The
-  variables of branches are whole types and never inside a type argument:
-  `Solver.call` asserts that no operand mentions a variable, and the
-  comparison that no captured type does. This has to be fixed before
-  ordinary calls move over.
 
 ## Tests
 

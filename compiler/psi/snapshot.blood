@@ -61,7 +61,7 @@ priv fn snapshot_of(path: rt.Str, text: rt.Str, tree: Tree) -> SnapshotPtr needs
         id: snapshotIDs.add(1),
         path: path,
         src: text,
-        nodes: rt.slice_of<Node>(tree.nodes),
+        nodes: rt.slice_at<Node>(rt.alloc_dirty(node_bytes(tree.nodes.len())), tree.nodes),
         diags: slice_or_nil<Diagnostic>(errors),
         lineStarts: rt.slice_of<i32>(positions.lines),
         cpOff: slice_or_nil<i32>(positions.bytes),
@@ -69,6 +69,18 @@ priv fn snapshot_of(path: rt.Str, text: rt.Str, tree: Tree) -> SnapshotPtr needs
     }
     SnapshotPtr.new_(snapshot)
 }
+
+/// Gives the memory of the nodes to the next file. Nobody may use the snapshot or its nodes afterwards.
+pub fn SnapshotPtr.release(s: SnapshotPtr) needs { rt.Go } {
+    let snapshot = s.get()
+    let nodes = snapshot.nodes
+    if nodes.len() == 0 { return }
+    snapshot.nodes = rt.Slice<Node> {}
+    (rt.Ptr<Snapshot> { h: s.h }).set(snapshot)
+    rt.recycle((nodes.start() / 8).to_u32(), node_bytes(nodes.len().to_u64()))
+}
+
+priv fn node_bytes(count: u64) -> u64 { count * std.mem.size_of<Node>() }
 
 /// A number that no other snapshot of the process has.
 pub fn SnapshotPtr.ID(s: SnapshotPtr) -> u64 needs { rt.Go } { s.get().id }
@@ -142,11 +154,41 @@ pub fn SnapshotPtr.OffsetPosition(s: SnapshotPtr, offset: i64) -> (i64, i64, i64
     (units, line + 1, units - s.utf16(lines.at(line).to_i64()) + 1, rt.Iface {})
 }
 
-/// The line and the column in bytes of an offset, both from 1. Finds it faster if a line near it is known.
-pub fn SnapshotPtr.line_and_byte(s: SnapshotPtr, offset: i64, near: i64) -> (i64, i64) needs { rt.Go } {
+/// As `Position`, for an offset where a character starts. Finds it faster if a line near it is known.
+pub fn SnapshotPtr.line_and_column(s: SnapshotPtr, offset: i64, near: i64) -> (i64, i64) needs { rt.Go } {
     let lines = s.get().lineStarts
     let line = last_up_to(lines, offset, rt.max_i64(rt.min_i64(near, lines.len()) - 1, 0))
-    (line + 1, offset - lines.at(line).to_i64() + 1)
+    let start = lines.at(line).to_i64()
+    let units = if s.get().cpOff.len() == 0 { offset - start } else if offset - start <= CHECKPOINT_BYTES.to_i64() {
+        units_between(s.src().raw(), start.to_u64(), offset.to_u64())
+    } else {
+        s.utf16(offset) - s.utf16(start)
+    }
+    (line + 1, units + 1)
+}
+
+/// The offset in bytes of a line and a column in UTF-16 units, both from 1, or -1 if the source has no character there.
+pub fn SnapshotPtr.offset_at(s: SnapshotPtr, line: i64, column: i64) -> i64 needs { rt.Go } {
+    let (source, lines) = (s.src().raw(), s.get().lineStarts)
+    if line < 1 || line > lines.len() || column < 1 { return -1 }
+    let start = lines.at(line - 1).to_i64()
+    // Where the last character of the line starts, its `\n`, or the end of the source.
+    let end = if line < lines.len() { lines.at(line).to_i64() - 1 } else { source.len().to_i64() }
+    let checkpoints = s.get().cpOff
+    if checkpoints.len() == 0 { return if column - 1 <= end - start { start + column - 1 } else { -1 } }
+    let wanted = s.utf16(start) + column - 1
+    let checkpoint = last_up_to(s.get().utf16, wanted, 0)
+    let (at, units) = (start, wanted - column + 1)
+    if checkpoints.at(checkpoint).to_i64() > start {
+        at = checkpoints.at(checkpoint).to_i64()
+        units = s.get().utf16.at(checkpoint).to_i64()
+    }
+    while units < wanted && at < end {
+        let (width, size) = character(source, at.to_u64())
+        units += width
+        at += size.to_i64()
+    }
+    if units == wanted && at <= end { at } else { -1 }
 }
 
 priv fn SnapshotPtr.boundary_error(s: SnapshotPtr, offset: i64) -> rt.Iface needs { rt.Go } {
@@ -158,11 +200,14 @@ priv fn SnapshotPtr.utf16(s: SnapshotPtr, offset: i64) -> i64 needs { rt.Go } {
     let checkpoints = s.get().cpOff
     if checkpoints.len() == 0 { return offset }
     let checkpoint = last_up_to(checkpoints, offset, 0)
-    let units = s.get().utf16.at(checkpoint).to_i64()
-    let at = checkpoints.at(checkpoint).to_u64()
-    let source = s.src().raw()
-    while at < offset.to_u64() {
-        let (width, size) = character(source, at)
+    s.get().utf16.at(checkpoint).to_i64() + units_between(s.src().raw(), checkpoints.at(checkpoint).to_u64(), offset.to_u64())
+}
+
+/// How many UTF-16 units a part of the source has.
+priv fn units_between(source: [u8], start: u64, end: u64) -> i64 {
+    let (at, units) = (start, 0i64)
+    while at < end {
+        let (width, size) = if source[at] < 0x80 { (1i64, 1u64) } else { character(source, at) }
         units += width
         at += size
     }

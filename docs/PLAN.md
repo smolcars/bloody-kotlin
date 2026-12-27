@@ -284,6 +284,8 @@ that returns one. None has a fix planned yet.
   and an `any: Any`.
 - `a.toString()` and the other methods of `Any` on a Java class whose superclass
   doesn't exist.
+- `@A l@ val (a, b) = p` for an annotation that expressions can have. JetBrains'
+  accepts it, but then nothing can use `a` and `b`.
 
 **Different class files, seen by reflection or from Java**
 
@@ -304,6 +306,14 @@ that returns one. None has a fix planned yet.
   no boxed form in a `@JvmExposeBoxed` function. In a class with that
   annotation, the boxed accessors of a `@PublishedApi internal` property lack
   the module in their names, and an internal extension property has none.
+
+**Another column in a message**
+
+- An annotation that doesn't exist is reported at its `@`, where JetBrains' has
+  the start of its name.
+- An unresolved name after `::` is reported at the `::`, where JetBrains' has the
+  name.
+- An unresolved label is reported at the `return` or `this` before it.
 
 **Different exception**
 

@@ -97,8 +97,9 @@ before changing the pinned behavior.
   have. Known and left: `-language-version` only changes the rules for `return`
   in a function with an expression body, Java's `null` isn't refused in a few
   statements that throw a `NullPointerException` in Kotlin, nor is a value of
-  the wrong class in a branch whose value isn't used, and a generic call with
-  `!!` that ends a branch can't be inferred.
+  the wrong class in some branches whose value isn't used, a generic call with
+  `!!` that ends a branch can't be inferred, and with `-jvm-default=disable` a
+  property's annotations and `@Throws` aren't on its `DefaultImpls` methods.
 - [x] Fix two errors that had stopped Mihon and noah from building: a lambda
   checked before the type arguments of a constructor reference in an earlier
   argument were known, and `else value` read as the modifier `value` when a

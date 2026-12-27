@@ -23,4 +23,7 @@ fun main() {
     J.other<Nothing?>()
     for (f in listOf<() -> Any?>({ thrown(1) }, { everyBranch(1) }, { besideNull(1) }, { val x: Any? = give<Nothing>(); x }))
         println(runCatching(f).exceptionOrNull()?.javaClass)
+    // Used, it is: but a comparison looks at the value before its cast.
+    for (f in listOf<() -> Any?>({ give<Nothing>() ?: "a" }, { J.other<Nothing?>() ?: "a" }, { give<Nothing>()?.toString() }, { give<Nothing>() == null }, { J.other<Nothing?>() == null }, { give<Nothing>() == "a" }, { J.nil<Nothing?>() == null }))
+        println(runCatching(f).fold({ it }, { it.javaClass }))
 }

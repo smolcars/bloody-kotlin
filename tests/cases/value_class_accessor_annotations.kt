@@ -1,5 +1,6 @@
 // The annotations of a value class's property go to its field and accessors, and to
-// the static methods that its other accessors become.
+// the static methods that its other accessors become. Those of an overriding function
+// and of its parameters go to its instance method too.
 annotation class A(val s: String)
 interface I { val b: String; var w: Int }
 @JvmInline value class V(@field:JvmSynthetic @get:JvmSynthetic val a: Int): I {
@@ -14,8 +15,14 @@ interface I { val b: String; var w: Int }
 @JvmInline value class S(@get:Deprecated("y") val a: String?)
 interface N { val a: String? }
 @JvmInline value class M(@get:JvmSynthetic override val a: String) : N
+interface F { fun getF(x: Int): Int; var p: Int }
+@JvmInline value class O(@all:JvmSynthetic val a: Int) : F {
+    @A("fun") @Throws(Exception::class) override fun getF(@P x: Int) = x
+    override var p: Int @A("get") get() = 1; @A("set") set(@P v) {}
+}
+class All { @all:JvmSynthetic @all:A("all") @all:Throws(Exception::class) val getA: List<String> = listOf() }
 fun main() {
-    for (k in listOf(V::class, U::class, T::class, S::class, M::class, C::class, X::class)) {
+    for (k in listOf(V::class, U::class, T::class, S::class, M::class, C::class, X::class, O::class, All::class)) {
         println(k.java.name)
         for (m in k.java.declaredMethods.filter { it.name.contains("get") || it.name.contains("set") }.sortedBy { it.name + it.returnType }) println("  ${m.modifiers} ${m.toGenericString()} ${m.annotations.toList()} ${m.parameterAnnotations.map { it.toList() }}")
         for (f in k.java.declaredFields) println("  ${f.modifiers} ${f.toGenericString()} ${f.annotations.toList()}")

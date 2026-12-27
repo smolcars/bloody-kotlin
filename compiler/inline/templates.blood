@@ -1,0 +1,321 @@
+/// Loads the classes that bodies create, and copies them for codegen.
+/// shortcut: on the records, until codegen uses `Original` and `Arguments`.
+namespace inline
+
+/// Reads the classes that a body, or a private method that is copied with it, creates. An
+/// `Error` says why one can't be copied.
+pub fn BodyPtr.LoadTemplates(b: BodyPtr, classes: classpath.PathPtr) -> rt.Iface needs { rt.Go } {
+    rt.gc_enter()
+    defer { rt.gc_leave() }
+    let marked = b.reify()
+    let entry = marked.first()
+    while entry >= 0 {
+        let (t, wrong) = load(marked.value_at(entry), classes, [])
+        if !wrong.is_nil() { return wrong }
+        b.add_template(marked.key_at(entry), t)
+        entry = marked.next(entry)
+    }
+    for unmarked in [b.copy_(), b.anon()] {
+        let entry = unmarked.first()
+        while entry >= 0 {
+            let at = unmarked.key_at(entry)
+            let (t, wrong) = load(unmarked.value_at(entry), classes, [])
+            entry = unmarked.next(entry)
+            if failures.inline_error(wrong).1 { return wrong }
+            // One that isn't found keeps its name.
+            if !wrong.is_nil() { continue }
+            if t.uses_parameters() {
+                // An object whose lambda uses a reified type parameter: kotlinc marks only the
+                // class that does so itself, as its inliner copies all those of other modules.
+                b.add_template(at, t)
+            } else if unmarked == b.copy_() {
+                if b.Copies().is_nil() { b.set_Copies(rt.Map.make<i64, TemplatePtr>(0)) }
+                b.Copies().set(at, t)
+            }
+        }
+    }
+    b.regens(classes)
+    let calls = b.Calls()
+    let entry = calls.first()
+    while entry >= 0 {
+        let wrong = calls.value_at(entry).LoadTemplates(classes)
+        if !wrong.is_nil() { return wrong }
+        entry = calls.next(entry)
+    }
+    rt.Iface {}
+}
+
+priv fn BodyPtr.add_template(b: BodyPtr, at: i64, t: TemplatePtr) needs { rt.Go } {
+    if b.Templates().is_nil() { b.set_Templates(rt.Map.make<i64, TemplatePtr>(0)) }
+    b.Templates().set(at, t)
+}
+
+/// Reads a class and those that it creates. `outer` are the ones that create it.
+fn load(name: rt.Str, classes: classpath.PathPtr, outer: [rt.Str]) -> (TemplatePtr, rt.Iface) needs { rt.Go } {
+    let none = TemplatePtr {}
+    if outer.len() > 8 { return (none, refuse("class %s creates templates too deeply", [bridge.text(name)])) }
+    let (data, wrong) = classes.Bytes(name)
+    if !wrong.is_nil() { return (none, wrong) }
+    let (t, created, wrong) = read_template(name, data)
+    if !wrong.is_nil() { return (none, wrong) }
+    let path = outer.to_vec()
+    path.push(name)
+    for (class, call) in created {
+        // It can create objects of the classes around it, and of one class in several places.
+        if std.slice.any(path, { p => rt.Str.eq(p, class) }) || t.nested().any_match({ n => rt.Str.eq(n.t.Name(), class) }) {
+            t.set_copied(t.copied().push(call))
+            continue
+        }
+        let (n, wrong) = load(class, classes, path)
+        if !wrong.is_nil() { return (none, wrong) }
+        t.set_nested(t.nested().push(NestedTemplate { call: call, t: n }))
+    }
+    (t, rt.Iface {})
+}
+
+/// Reads a class file. Also gives the classes that the code creates, with the places of their
+/// calls of `needClassReification`, or -1 for one without.
+fn read_template(name: rt.Str, data: rt.Slice<u8>) -> (TemplatePtr, Vec<(rt.Str, i64)>, rt.Iface) needs { rt.Go } {
+    let none = TemplatePtr {}
+    let class = data.raw()
+    let constants = jvm.Constants.of(class) catch { e => return (none, [], unreadable(name, e)) }
+    let (methods, wrong) = classfile.ReadMethods(data)
+    if !wrong.is_nil() { return (none, [], wrong) }
+    let typed: Vec<classfile.MethodPtr> = []
+    for i in 0i64..methods.len() {
+        let (m, wrong) = typed_method(methods.at(i))
+        if !wrong.is_nil() { return (none, [], wrong) }
+        if m != methods.at(i) { typed.push(m) }
+    }
+    let r = jvm.Reader.open(class, constants)
+    if !typed.is_empty() { return read_template(name, rt.slice_of<u8>(with_frames(class, r.pool, constants.end.to_u64(), typed))) }
+    let (number, places) = r.methods() catch { e => return (none, [], unreadable(name, e)) }
+    let reading = Reading {}
+    for m in in_order(methods) {
+        let (instructions, wrong) = m.instructions()
+        if !wrong.is_nil() { return (none, [], wrong) }
+        let c = code_of(m, move instructions, rt.Slice<rt.Str> {}, rt.Slice<TemplateField> {})
+        let base = m.CodeOff().to_u64()
+        reading.add(c, base, base + m.Code().len().to_u64() + 2) catch { e => return (none, [], class_refusal(name, e)) }
+    }
+    let kept = rt.Frozen.new()
+    let end = if places.is_empty() { number + 2 } else { places[places.len() - 1].place.end.to_u64() }
+    let blocks = kept.finish(Original {
+        starts: kept.keep(constants.starts), behind_constants: constants.end.to_u64(), operations: kept.keep(reading.operations), catches: kept.keep(reading.catches),
+        strings: kept.keep(reading.strings), methods: jvm.Span { start: number.to_u32(), end: end.to_u32() }, twins: kept.keep(twins(r.pool, places)),
+    })
+    let created = [(rt.Str.of(r.pool.decoded(c.name)), number_or_none(c.call)) for c in reading.created]
+    (TemplatePtr.new_(Template { Name: name, data: data, original: blocks }), created, rt.Iface {})
+}
+
+/// The methods in the order in which kotlinc numbers the copies of the classes they create: it
+/// reads `m$$forInline` in place of a suspending `m`. Each one is in front of its `m`.
+priv fn in_order(methods: rt.Slice<classfile.MethodPtr>) -> Vec<classfile.MethodPtr> needs { rt.Go } {
+    let order: Vec<classfile.MethodPtr> = []
+    for i in 0i64..methods.len() {
+        let m = methods.at(i)
+        if m.Name().raw().ends_with(FOR_INLINE) { continue }
+        let twin = methods.find_index({ o => is_twin(o, m) })
+        if twin >= 0 { order.push(methods.at(twin)) }
+        order.push(m)
+    }
+    for i in 0i64..methods.len() { if !order.contains(methods.at(i)) { order.push(methods.at(i)) } }
+    order
+}
+
+priv fn is_twin(m: classfile.MethodPtr, of: classfile.MethodPtr) -> bool needs { rt.Go } {
+    let (name, member) = (m.Name().raw(), of.Name().raw())
+    name.len() == member.len() + FOR_INLINE.len() && name.starts_with(member) && name.ends_with(FOR_INLINE) && rt.Str.eq(m.Desc(), of.Desc())
+}
+
+/// The error for a class file whose constants can't be read.
+priv fn unreadable(name: rt.Str, e: jvm.ReadError) -> rt.Iface needs { rt.Go } {
+    match e {
+        .Bad(.Truncated) => class_refusal(name, .Truncated)
+        .Bad(.ConstantKind(kind)) => class_refusal(name, .ConstantKind(kind))
+        _ => classfile.issue(e)
+    }
+}
+
+/// The error for a class that can't be copied.
+priv fn class_refusal(name: rt.Str, e: ClassRefusal) -> rt.Iface needs { rt.Go } {
+    let class = bridge.text(name)
+    match e {
+        .Truncated => refuse("class %s is truncated", [class])
+        .ConstantKind(kind) => refuse("class %s has a constant of tag %d", [class, bridge.integer(kind.to_i64())])
+        .NothingCreated => refuse("class %s's needClassReification call doesn't precede an object's creation", [class])
+        .Marker => refuse("class %s marks a reified operation kc doesn't read", [class])
+        .NoHandler => refuse("class %s marks a catch block that no handler starts", [class])
+        .EnumValues => refuse("class %s has an invalid enumValues placeholder", [class])
+        .EnumValueOf => refuse("class %s has an invalid enumValueOf placeholder", [class])
+        .EnumOperation => refuse("class %s has an unknown enum placeholder", [class])
+        .Operation(kind) => refuse("class %s has a reified operation kc doesn't support (%d)", [class, bridge.integer(kind)])
+    }
+}
+
+/// What a copy needs to know about the class.
+priv fn TemplatePtr.original(t: TemplatePtr) -> Original needs { rt.Go } { rt.frozen_root<Original>(t.blocks()) }
+
+priv fn TemplatePtr.constants(t: TemplatePtr) -> jvm.Pool needs { rt.Go } { jvm.Pool { bytes: t.data().raw(), starts: t.original().starts } }
+
+/// The reified type parameters that the class uses, and those that it creates.
+pub fn TemplatePtr.Params(t: TemplatePtr) -> rt.Slice<rt.Str> needs { rt.Go } {
+    let pool = t.constants()
+    let all = rt.slice_of<rt.Str>([rt.Str.trim_suffix(rt.Str.of(pool.decoded(op.parameter)), rt.text("?")) for op in t.original().operations])
+    let nested = t.nested()
+    for i in 0i64..nested.len() { all = all.push_all(nested.at(i).t.Params()) }
+    all
+}
+
+fn TemplatePtr.uses_parameters(t: TemplatePtr) -> bool needs { rt.Go } { t.original().operations.len() > 0 || t.nested().any_match({ n => n.t.uses_parameters() }) }
+
+/// Whether copies of the class call `typeOf` with a reified type parameter.
+pub fn TemplatePtr.typeOf(t: TemplatePtr, name: rt.Str) -> bool needs { rt.Go } {
+    let pool = t.constants()
+    if std.slice.any(t.original().operations, { op => op.kind == .Type && op.is_for(pool, name.raw()) }) { return true }
+    t.nested().any_match({ n => n.t.typeOf(name) })
+}
+
+/// Whether a class that creates no others, and uses no type parameters, can be written again.
+fn TemplatePtr.is_simple(t: TemplatePtr) -> bool needs { rt.Go } {
+    let o = t.original()
+    t.nested().len() == 0 && t.copied().len() == 0 && o.operations.len() == 0 && o.twins.len() == 0
+}
+
+/// Whether a copy keeps a marker, or one of the classes that it creates.
+pub fn TemplatePtr.Reifiable(t: TemplatePtr, classes: rt.Map<rt.Str, rt.Str>, open: rt.Map<rt.Str, bool>) -> bool needs { rt.Go } {
+    rt.gc_enter()
+    defer { rt.gc_leave() }
+    let none = rt.Map<rt.Str, rt.Str> {}
+    t.keeps_markers(arguments(classes, open, none, none, rt.Map<rt.Str, bool> {}, none))
+}
+
+priv fn TemplatePtr.keeps_markers(t: TemplatePtr, a: Arguments) -> bool needs { rt.Go } {
+    let pool = t.constants()
+    std.slice.any(t.original().operations, { op => a.keep_marker(pool, op) }) || t.nested().any_match({ n => n.t.keeps_markers(a) })
+}
+
+/// Copies the class and those that it creates, which get the names `name$1`, `name$2` and so on.
+///
+/// `classes` has the type arguments: the name of a class or the descriptor of an array, with a
+/// `?` behind it for a type that can be null. `?S` is a reified type parameter of the caller.
+/// `open` has those with such a parameter in them, `sigs` their generic signatures, `names` the
+/// Kotlin names of those that can't be null, and `special` those that `TypeIntrinsics` checks.
+/// `renames` are the classes that the caller has copied before: an object can take another.
+pub fn TemplatePtr.Instantiate(
+    t: TemplatePtr, name: rt.Str, classes: rt.Map<rt.Str, rt.Str>, open: rt.Map<rt.Str, bool>, sigs: rt.Map<rt.Str, rt.Str>, names: rt.Map<rt.Str, rt.Str>,
+    special: rt.Map<rt.Str, bool>, renames: rt.Map<rt.Str, rt.Str>,
+) -> (rt.Slice<Instance>, rt.Iface) needs { rt.Go } {
+    rt.gc_enter()
+    defer { rt.gc_leave() }
+    let a = arguments(classes, open, sigs, names, special, renames)
+    let copies: Vec<Instance> = []
+    t.rename(name.raw(), mut a)
+    let wrong = t.add_copies(name.raw(), a, mut copies)
+    if wrong.is_nil() { (rt.slice_of<Instance>(copies), wrong) } else { (rt.Slice<Instance> {}, wrong) }
+}
+
+priv fn arguments(
+    classes: rt.Map<rt.Str, rt.Str>, open: rt.Map<rt.Str, bool>, sigs: rt.Map<rt.Str, rt.Str>, names: rt.Map<rt.Str, rt.Str>, special: rt.Map<rt.Str, bool>,
+    renames: rt.Map<rt.Str, rt.Str>,
+) -> Arguments needs { rt.Go } {
+    let a = Arguments { list: [], signatures: [(k.raw(), v.raw()) for (k, v) in pairs(sigs)], renamed: [(k.raw().to_vec(), v.raw().to_vec()) for (k, v) in pairs(renames)] }
+    for (parameter, text) in pairs(classes) {
+        let (class, stays) = rt.Str.cut_prefix(text, rt.text("?"))
+        let (class, nullable) = rt.Str.cut_suffix(class, rt.text("?"))
+        let (kotlin, known) = names.get2(parameter)
+        a.list.push(Argument {
+            parameter: parameter.raw(), class: class.raw(), nullable: nullable, stays: stays, open: open.get(parameter), checked: special.get(parameter),
+            name: if known { .Some(kotlin.raw()) } else { .None },
+        })
+    }
+    a
+}
+
+pub fn pairs(m: rt.Map<rt.Str, rt.Str>) -> Vec<(rt.Str, rt.Str)> needs { rt.Go } {
+    let all: Vec<(rt.Str, rt.Str)> = []
+    let entry = m.first()
+    while entry >= 0 {
+        all.push((m.key_at(entry), m.value_at(entry)))
+        entry = m.next(entry)
+    }
+    all
+}
+
+/// Adds the copy of the class, and behind it those of the classes that it creates.
+priv fn TemplatePtr.add_copies(t: TemplatePtr, name: [u8], a: Arguments, mut copies: Vec<Instance>) -> rt.Iface needs { rt.Go } {
+    let unmarked: Vec<u64> = []
+    // The caller's callers copy the classes with the other marks again.
+    if !t.keeps_markers(a) { for i in 0i64..t.copied().len() { if t.copied().at(i) >= 0 { unmarked.push(t.copied().at(i).to_u64()) } } }
+    let nested = t.nested()
+    for i in 0i64..nested.len() { if nested.at(i).call >= 0 && !nested.at(i).t.keeps_markers(a) { unmarked.push(nested.at(i).call.to_u64()) } }
+    let inner: Vec<Instance> = []
+    for i in 0i64..nested.len() {
+        let n = nested.at(i).t
+        let wrong = n.add_copies(a.new_name(n.Name().raw()), a, mut inner)
+        if !wrong.is_nil() { return wrong }
+    }
+    let made = t.original().make_copy(t.data().raw(), name, a, unmarked) catch { e => return copy_refusal(t.constants(), name, a, e) }
+    copies.push(instance(t.constants(), name, made))
+    for i in inner { copies.push(i) }
+    rt.Iface {}
+}
+
+/// Notes the names of the copies of the class and of those it creates, at any depth: a class
+/// can name one that a lambda in it creates, as the type of the lambda's result.
+priv fn TemplatePtr.rename(t: TemplatePtr, name: [u8], mut a: Arguments) needs { rt.Go } {
+    a.set_name(t.Name().raw(), name)
+    let nested = t.nested()
+    for i in 0i64..nested.len() {
+        let inner = name.to_vec()
+        inner.push_bytes(std.bytes.of_str("$$${i + 1}"))
+        nested.at(i).t.rename(inner, mut a)
+    }
+}
+
+priv fn instance(pool: jvm.Pool, name: [u8], c: Copied) -> Instance needs { rt.Go } {
+    let helpers = [Helper {
+        Name: rt.Str.of(h.name), Desc: rt.Str.from_bytes(rt.slice_of<u8>(h.kind.helper_descriptor())), Kind: h.kind.number(),
+        Param: rt.Str.trim_suffix(rt.Str.of(pool.decoded(h.parameter)), rt.text("?")), Nullable: h.nullable,
+    } for h in c.helpers]
+    Instance {
+        Name: rt.Str.from_bytes(rt.slice_of<u8>(name)), Data: rt.slice_of<u8>(c.bytes), Helpers: listed<Helper>(helpers),
+        poolEnd: c.behind_constants.to_i64(), methodsAt: c.methods.start.to_i64(), methodsEnd: c.methods.end.to_i64(),
+    }
+}
+
+priv fn copy_refusal(pool: jvm.Pool, name: [u8], a: Arguments, e: CopyRefusal) -> rt.Iface needs { rt.Go } {
+    let class = bridge.text(rt.Str.from_bytes(rt.slice_of<u8>(name)))
+    let why = match e {
+        .NoArgument(parameter) => {
+            return display.failure(rt.text("no type argument for reified type parameter %s"), rt.slice_of<rt.Iface>([bridge.text(rt.Str.of(pool.decoded(parameter)))]))
+        }
+        .NoShortConstant(argument) => {
+            let parameter = bridge.text(rt.Str.from_bytes(rt.slice_of<u8>(a.list[argument].class)))
+            return display.failure(rt.text("class %s: no one-byte constant for reified type parameter %s"), rt.slice_of<rt.Iface>([class, parameter]))
+        }
+        .TooManyConstants => "class %s: constant pool overflow"
+        .NullableCheck => "class %s: a nullable type check kc can't reify"
+        .Cast => "class %s: a cast kc can't reify"
+    }
+    display.failure(rt.Str.of(why), rt.slice_of<rt.Iface>([class]))
+}
+
+/// The number of the first constant that the class with a copy's helpers adds.
+pub fn Instance.Constants(c: Instance) -> u16 needs { rt.Go } { u16_at(c.Data.raw(), 8).to_u16() }
+
+/// The copy with the methods of `helpers`, a class with nothing else. Its constants have the
+/// numbers behind those of the copy, and take `size` bytes.
+pub fn Instance.AddHelpers(c: Instance, helpers: rt.Slice<u8>, size: i64) -> rt.Slice<u8> needs { rt.Go } {
+    let (own, other) = (c.Data.raw(), helpers.raw())
+    let behind = 10 + size.to_u64()
+    // Its access and names, no interfaces and fields, and the number of methods.
+    let methods = behind + 12
+    let edits = Edits {}
+    edits.set_u16(8, u16_at(other, 8))
+    edits.insert(c.poolEnd.to_u64(), other[10..behind].to_vec())
+    edits.set_u16(c.methodsAt.to_u64(), u16_at(own, c.methodsAt.to_u64()) + c.Helpers.len().to_u64())
+    // Behind them it has no attributes, only their number.
+    edits.insert(c.methodsEnd.to_u64(), other[methods..other.len() - 2].to_vec())
+    rt.slice_of<u8>(edits.apply(own))
+}

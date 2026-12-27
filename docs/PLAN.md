@@ -71,7 +71,7 @@ go-ahead first.
 3. [ ] Make the structs that hold callbacks enums, as
    [Place](../compiler/codegen/lvalue.blood) is.
    - [x] `Lvalue`
-   - [ ] `Operand`
+   - [x] `Operand`
 4. [ ] Replace `m_Type` and `m_Pos` with a match on the kind of node, after the
    new parser and inference, because both change the nodes.
 5. [ ] Turn the package variables into Blood constants. That removes the

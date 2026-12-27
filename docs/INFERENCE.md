@@ -25,6 +25,10 @@ old code in [compiler/check](../compiler/check) still decides every type.
   context parameters and whether the next one is a receiver, as K2's type
   attributes do. Such types are distinct, but every check of the constraints
   treats `Int.() -> Int` and `(Int) -> Int` as equal.
+- **Functional interfaces.** A lambda or a function value for a `Runnable` or
+  another interface with one method is checked against the function type of the
+  method. `Solver.conversion` then names the interface that code generation has
+  to make.
 - **Open literals.** `1` has a type that stands for every integer class it
   fits. It takes a class when the outermost call is solved.
 - **One system.** An expression and everything nested in it share one list of
@@ -46,7 +50,7 @@ Types live in one arena and equal types have equal IDs. Nothing is on the
 | [literals](../compiler/infer/literals.blood) | `ConeIntegerLiteralTypeImpl.kt`, `ConeIntegerLiteralIntersector.kt` |
 | [subtypes](../compiler/infer/subtypes.blood), [supertypes](../compiler/infer/supertypes.blood) | `AbstractTypeChecker.kt` |
 | [joins](../compiler/infer/joins.blood), [meet](../compiler/infer/meet.blood) | `NewCommonSuperTypeCalculator.kt`, `ConeTypeIntersector.kt` |
-| [approximate](../compiler/infer/approximate.blood) | `AbstractTypeApproximator.kt` |
+| [approximate](../compiler/infer/approximate.blood) | `AbstractTypeApproximator.kt`, `ConeTypeApproximator.kt` |
 | [constrain](../compiler/infer/constrain.blood) | `TypeCheckerStateForConstraintSystem.kt` |
 | [system](../compiler/infer/system.blood) | `ConstraintInjector.kt`, `ConstraintIncorporator.kt`, `MutableConstraintStorage.kt` |
 | [trials](../compiler/infer/trials.blood), [forks](../compiler/infer/forks.blood) | `NewConstraintSystemImpl.kt` |
@@ -58,6 +62,7 @@ Types live in one arena and equal types have equal IDs. Nothing is on the
 | [functions](../compiler/infer/functions.blood) | `CreateFreshTypeVariableSubstitutorStage.kt`, `CollectTypeVariableUsagesInfo.kt` |
 | [lambdas](../compiler/infer/lambdas.blood) | `PostponedArgumentsAnalyzer.kt`, `ArgumentCheckingProcessor.kt`, `InferenceUtils.kt` |
 | [openlambdas](../compiler/infer/openlambdas.blood) | `PostponedArgumentInputTypesResolver.kt`, `CheckLambdaAgainstTypeVariableContradiction` in `ResolutionStages.kt` |
+| [interfaces](../compiler/infer/interfaces.blood) | `FirSamResolver.kt`, `ArgumentCheckingProcessor.kt`, `CheckArguments.kt` |
 | [overloads](../compiler/infer/overloads.blood) | `ConeOverloadConflictResolver.kt`, `FlatSignature.kt` |
 | [emptiness](../compiler/infer/emptiness.blood) | `EmptyIntersectionTypeChecker.kt`, `CheckIncompatibleTypeVariableUpperBounds` in `ResolutionStages.kt` |
 
@@ -86,11 +91,11 @@ type it gets.
 
 ## Left out for now
 
-Lambdas passed for a functional interface, and those whose parameters only the
-body determines, as in `buildList { add(1) }`. Both are refused. Also callable
-references, `@NoInfer`, raw and dynamic types, solving a variable by a bound
-that names it (`T : Comparable<T>`) and warnings about empty intersections.
-Comments marked `shortcut:` name the places in the code.
+Lambdas whose parameters only the body determines, as in `buildList { add(1) }`.
+They are refused. Also callable references, `@NoInfer`, raw and dynamic types,
+solving a variable by a bound that names it (`T : Comparable<T>`) and warnings
+about empty intersections. Comments marked `shortcut:` name the places in the
+code.
 
 ## Compared with the old checker and kotlinc
 

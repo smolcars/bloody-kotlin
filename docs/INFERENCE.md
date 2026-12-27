@@ -51,8 +51,8 @@ Types live in one arena and equal types have equal IDs. Nothing is on the
 The old checker walks the code. For a branching expression it asks
 `Types.operand_mode` what to pass down, checks each operand once and gives
 the results to `Solver.call`. An operand is either a finished type or a call
-that is still open. When the outermost call is done, `type_of` and `operands`
-give the final type of every part.
+that is still open. When the outermost call is done, `declared_type_of` and
+`operands` give the final type of every part.
 
 | Needed from the old checker | How |
 | --- | --- |

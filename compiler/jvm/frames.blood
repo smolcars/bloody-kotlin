@@ -1,0 +1,152 @@
+/// The types of locals and of values on the stack, where paths through a body meet.
+namespace jvm
+
+@derive(Copy)
+pub enum VerificationType {
+    Top
+    Int
+    Float
+    Double
+    Long
+    Null
+    /// `this` before the constructor has called another one.
+    UninitializedThis
+    Object(Text)
+    /// A class or an array in a part of the method's descriptor, once it's decoded.
+    Parameter(Span)
+    /// What the `new` at an offset made, before its constructor is called.
+    New(u16)
+}
+
+pub struct Frames {
+    pub list: Vec<Frame> = []
+    /// The locals of all frames. Frames share those that they have in common.
+    pub locals: Vec<Local> = []
+    /// The types on the stacks of all frames, one for each value.
+    pub stacks: Vec<VerificationType> = []
+}
+
+@derive(Copy)
+pub struct Frame {
+    /// The offset of its instruction.
+    pub at: u64
+    /// The last of its locals.
+    pub last: Option<arena.Id<Local>>
+    pub stack: arena.List<VerificationType>
+}
+
+/// A local and those before it.
+@derive(Copy)
+pub struct Local {
+    pub typ: VerificationType
+    pub before: Option<arena.Id<Local>>
+    /// How many locals these are, and how many slots they take: longs and doubles take two.
+    pub count: u32
+    pub slots: u32
+}
+
+/// How many slots a user of the frames can have to copy, because a frame adds locals where
+/// an earlier one had others. Lists of so many need 24 GB, but a small malformed file could
+/// ask for even more.
+priv const MAX_COPIED: u64 = 1_000_000_000
+
+/// Reads the frames, of which each says how it differs from the one before.
+fn Reader.frames(mut r: Reader, m: BodyPlace) -> Frames fails { Problem } {
+    let f = Frames {}
+    let last: Option<arena.Id<Local>> = .None
+    for typ in r.pool.entry_locals(m)? { last = .Some(f.add_local(last, typ)) }
+    let copied: u64 = 0
+    // Whether an earlier frame has other locals behind these.
+    let shortened = false
+    let next: u64 = 0
+    for _ in 0..r.u2() {
+        let kind = r.u1()
+        let stack = f.stacks.len()
+        let delta = if kind < 64 { kind.to_u16() } else if kind < 128 { kind.to_u16() - 64 } else if kind >= 247 { r.u2() } else { fail .FrameKind(kind) }
+        match kind {
+            248 | 249 | 250 => {
+                for removed in 0..251 - kind {
+                    let local = last ?? { fail .Chopped { removed: (251 - kind).to_u64(), locals: removed.to_u64() } }
+                    last = local.of(f.locals).before
+                }
+                shortened = true
+            }
+            252 | 253 | 254 => {
+                if shortened && last is .Some(local) { copied += local.of(f.locals).slots.to_u64() }
+                if copied > MAX_COPIED { fail .TooManyLocals }
+                shortened = false
+                for _ in 0..kind - 251 { last = .Some(f.add_local(last, r.verification_type()?)) }
+            }
+            255 => {
+                last = .None
+                shortened = false
+                for _ in 0..r.u2() { last = .Some(f.add_local(last, r.verification_type()?)) }
+                for _ in 0..r.u2() { f.stacks.push(r.verification_type()?) }
+            }
+            _ => { if kind >= 64 && kind != 251 { f.stacks.push(r.verification_type()?) } }
+        }
+        let at = next + delta.to_u64()
+        f.list.push(Frame { at: at, last: last, stack: arena.List { start: stack.to_u32(), len: (f.stacks.len() - stack).to_u32() } })
+        next = at + 1
+    }
+    r.check_frames()?
+    f
+}
+
+priv fn Frames.add_local(mut f: Frames, before: Option<arena.Id<Local>>, typ: VerificationType) -> arena.Id<Local> {
+    let (count, slots) = if before is .Some(local) { (local.of(f.locals).count, local.of(f.locals).slots) } else { (0u32, 0u32) }
+    let size: u32 = if typ is .Long | .Double { 2 } else { 1 }
+    arena.add(mut f.locals, Local { typ: typ, before: before, count: count + 1, slots: slots + size })
+}
+
+priv fn Reader.check_frames(r: Reader) fails { Problem } { if r.truncated { fail .Truncated } }
+
+priv fn Reader.verification_type(mut r: Reader) -> VerificationType fails { Problem } {
+    match r.u1() {
+        0 => .Top
+        1 => .Int
+        2 => .Float
+        3 => .Double
+        4 => .Long
+        5 => .Null
+        6 => .UninitializedThis
+        7 => .Object(r.class_name()?)
+        8 => .New(r.u2())
+        kind => fail .TypeKind(kind)
+    }
+}
+
+/// The access flag of a static method.
+const STATIC: u16 = 8
+
+/// The locals that a method starts with: `this` and its parameters.
+priv fn Pool.entry_locals(p: Pool, m: BodyPlace) -> Vec<VerificationType> fails { Problem } {
+    let locals: Vec<VerificationType> = []
+    if m.access & STATIC == 0 { locals.push(if p.is(m.name, "<init>") { .UninitializedThis } else { .Object(m.class) }) }
+    let descriptor = p.decoded(m.descriptor)
+    let text = std.bytes.of_str(descriptor)
+    let at: u64 = 1
+    loop {
+        if at >= text.len() { fail .Descriptor }
+        if text[at] == ')' { return locals }
+        let end = type_end(text, at)?
+        locals.push(match text[at] {
+            'Z' | 'B' | 'C' | 'S' | 'I' => .Int
+            'J' => .Long
+            'D' => .Double
+            'F' => .Float
+            'L' => .Parameter(Span { start: (at + 1).to_u32(), end: (end - 1).to_u32() })
+            _ => .Parameter(Span { start: at.to_u32(), end: end.to_u32() })
+        })
+        at = end
+    }
+}
+
+/// Where the type that starts at an offset of a descriptor ends.
+priv fn type_end(descriptor: [u8], start: u64) -> u64 fails { Problem } {
+    let at = start
+    while at < descriptor.len() && descriptor[at] == '[' { at += 1 }
+    if at < descriptor.len() && descriptor[at] == 'L' { while at < descriptor.len() && descriptor[at] != ';' { at += 1 } }
+    if at >= descriptor.len() { fail .Descriptor }
+    at + 1
+}

@@ -1,0 +1,215 @@
+/// The instructions of a method's body.
+namespace jvm
+
+@derive(Copy)
+pub struct Instruction {
+    /// Its offset in the code.
+    pub at: u64
+    pub length: u64
+    /// What it does: the short forms of an instruction have the opcode of the general one.
+    pub opcode: u8
+    pub operand: Operand = .None
+}
+
+@derive(Copy)
+pub enum Operand {
+    None
+    /// The int or long that it pushes, or the kind of array that it makes.
+    Number(i32)
+    /// The float or double that it pushes.
+    Real(f64)
+    Load(Loadable)
+    Local(u16)
+    Increment { local: u16, by: i16 }
+    /// The offset that it can go to.
+    Jump(i64)
+    Switch { default: i64, cases: arena.List<Case> }
+    Member(MemberName)
+    Dynamic { name: Text, descriptor: Text, method: arena.Id<BootstrapMethod> }
+    Class(Text)
+    /// An array of arrays, of which it makes this many levels.
+    Arrays { class: Text, dimensions: u8 }
+}
+
+@derive(Copy)
+pub struct Case { pub key: i32, pub target: i64 }
+
+/// What makes the target of an invokedynamic.
+@derive(Copy)
+pub struct BootstrapMethod { pub kind: u8, pub member: MemberName, pub arguments: arena.List<Loadable> }
+
+/// Instructions in their order, with their cases and bootstrap methods.
+pub struct Instructions {
+    pub list: Vec<Instruction> = []
+    pub cases: Vec<Case> = []
+    pub bootstrap_methods: Vec<BootstrapMethod> = []
+    pub arguments: Vec<Loadable> = []
+    /// Which one each of the class's bootstrap methods is, for those that were read.
+    known: Map<u16, arena.Id<BootstrapMethod>> = Map.new<u16, arena.Id<BootstrapMethod>>()
+}
+
+/// The opcodes that stand for others.
+const LOAD: u8 = 18
+const FIRST_LOAD: u8 = 21
+const FIRST_STORE: u8 = 54
+const GOTO: u8 = 167
+const INCREMENT: u8 = 132
+const WIDE: u8 = 196
+
+/// Reads the instructions of a body in a class with these constants and with bootstrap
+/// methods at these offsets.
+pub fn Pool.instructions(pool: Pool, bootstrap_methods: [u32], code: [u8]) -> Instructions fails { ReadError } {
+    let found = Instructions {}
+    let at: u64 = 0
+    while at < code.len() {
+        let instruction = found.read(pool, bootstrap_methods, code, at)?
+        found.list.push(instruction)
+        at += instruction.length
+    }
+    found
+}
+
+/// Reads the instruction at an offset.
+priv fn Instructions.read(mut found: Instructions, pool: Pool, bootstrap_methods: [u32], code: [u8], at: u64) -> Instruction fails { ReadError } {
+    let opcode = code[at]
+    match opcode {
+        170 | 171 => return found.switch(code, at, opcode) catch { e => fail .Bad(e) }
+        WIDE => return wide(code, at)?
+        _ => ()
+    }
+    let length = length_of(opcode)
+    if length == 0 { fail .Bad(.Opcode { opcode: opcode, at: at }) }
+    if at + length > code.len() { fail .Bad(.CutInstruction(at)) }
+    let plain = Instruction { at: at, length: length, opcode: opcode }
+    if opcode is 168 | 169 | 201 { fail .Unsupported { opcode: opcode, what: .Subroutine } }
+    // Neighbouring opcodes have the same form.
+    match opcode {
+        op if op < 2 => plain
+        op if op <= 8 => Instruction { operand: .Number(op.to_i32() - 3), ..plain }
+        op if op <= 10 => Instruction { operand: .Number(op.to_i32() - 9), ..plain }
+        op if op <= 13 => Instruction { operand: .Real((op - 11).to_f64()), ..plain }
+        op if op <= 15 => Instruction { operand: .Real((op - 14).to_f64()), ..plain }
+        16 => Instruction { operand: .Number(signed_byte(code[at + 1]).to_i32()), ..plain }
+        17 => Instruction { operand: .Number(short_at(code, at + 1).to_i32()), ..plain }
+        op if op <= 20 => {
+            let number = if op == LOAD { code[at + 1].to_u16() } else { number_at(code, at + 1) }
+            let loaded = pool.loadable(number) catch { e => fail .Bad(e) }
+            if loaded is .Other { fail .Unsupported { opcode: op, what: .DynamicConstant } }
+            Instruction { opcode: LOAD, operand: .Load(loaded), ..plain }
+        }
+        op if op <= 25 => Instruction { operand: .Local(code[at + 1].to_u16()), ..plain }
+        // The short forms for the locals 0 to 3.
+        op if op <= 45 => Instruction { opcode: FIRST_LOAD + (op - 26) / 4, operand: .Local(((op - 26) % 4).to_u16()), ..plain }
+        op if op < FIRST_STORE => plain
+        op if op <= 58 => Instruction { operand: .Local(code[at + 1].to_u16()), ..plain }
+        op if op <= 78 => Instruction { opcode: FIRST_STORE + (op - 59) / 4, operand: .Local(((op - 59) % 4).to_u16()), ..plain }
+        INCREMENT => Instruction { operand: .Increment { local: code[at + 1].to_u16(), by: signed_byte(code[at + 2]) }, ..plain }
+        op if op < 153 => plain
+        op if op <= GOTO || op is 198 | 199 => Instruction { operand: .Jump(at.to_i64() + short_at(code, at + 1).to_i64()), ..plain }
+        op if op < 178 => plain
+        op if op <= 185 => {
+            let member = pool.member(number_at(code, at + 1)) catch { e => fail .Bad(e) }
+            Instruction { operand: .Member(member), ..plain }
+        }
+        186 => Instruction { operand: found.dynamic(pool, bootstrap_methods, number_at(code, at + 1)) catch { e => fail .Bad(e) }, ..plain }
+        187 | 189 | 192 | 193 => {
+            let class = pool.class_name(number_at(code, at + 1)) catch { e => fail .Bad(e) }
+            Instruction { operand: .Class(class), ..plain }
+        }
+        188 => Instruction { operand: .Number(code[at + 1].to_i32()), ..plain }
+        197 => {
+            let class = pool.class_name(number_at(code, at + 1)) catch { e => fail .Bad(e) }
+            Instruction { operand: .Arrays { class: class, dimensions: code[at + 3] }, ..plain }
+        }
+        200 => Instruction { opcode: GOTO, operand: .Jump(at.to_i64() + int_at(code, at + 1).to_i64()), ..plain }
+        _ => plain
+    }
+}
+
+/// How many bytes the instructions from an opcode on have: none for a switch or a wide
+/// one, which say it themselves, and for the opcodes that don't exist.
+priv const LENGTHS: [(u8, u64); 28] = [
+    (0, 1), (16, 2), (17, 3), (18, 2), (19, 3), (21, 2), (26, 1), (54, 2), (59, 1), (132, 3), (133, 1), (153, 3), (169, 2), (170, 0),
+    (172, 1), (178, 3), (185, 5), (187, 3), (188, 2), (189, 3), (190, 1), (192, 3), (194, 1), (196, 0), (197, 4), (198, 3), (200, 5), (202, 0),
+]
+
+priv fn length_of(opcode: u8) -> u64 {
+    let length: u64 = 0
+    for (first, bytes) in LENGTHS { if first <= opcode { length = bytes } }
+    length
+}
+
+/// Reads an instruction whose local or number has two bytes.
+priv fn wide(code: [u8], at: u64) -> Instruction fails { ReadError } {
+    if at + 4 > code.len() { fail .Bad(.CutWide(at)) }
+    let (opcode, local) = (code[at + 1], number_at(code, at + 2))
+    match opcode {
+        INCREMENT => {
+            if at + 6 > code.len() { fail .Bad(.CutWide(at)) }
+            Instruction { at: at, length: 6, opcode: opcode, operand: .Increment { local: local, by: short_at(code, at + 4) } }
+        }
+        169 => fail .Unsupported { opcode: opcode, what: .Subroutine }
+        op if (op >= FIRST_LOAD && op <= 25) || (op >= FIRST_STORE && op <= 58) => {
+            Instruction { at: at, length: 4, opcode: op, operand: .Local(local) }
+        }
+        _ => fail .Bad(.Wide(at))
+    }
+}
+
+priv fn Instructions.switch(mut found: Instructions, code: [u8], at: u64, opcode: u8) -> Instruction fails { Problem } {
+    // What follows starts at a multiple of 4.
+    let start = at + 4 - at % 4
+    if start + 12 > code.len() { fail .CutSwitch(at) }
+    let from = at.to_i64()
+    let default = from + int_at(code, start).to_i64()
+    let cases: Vec<Case> = []
+    let table = opcode == 170
+    let end = if table {
+        let (low, high) = (int_at(code, start + 4).to_i64(), int_at(code, start + 8).to_i64())
+        let end = end_of_cases(code, start + 12, high - low + 1, 4) ?? { fail .TableSwitch(at) }
+        for i in 0..(end - start - 12) / 4 { cases.push(Case { key: (low + i.to_i64()).to_i32(), target: from + int_at(code, start + 12 + 4 * i).to_i64() }) }
+        end
+    } else {
+        let end = end_of_cases(code, start + 8, int_at(code, start + 4).to_i64(), 8) ?? { fail .LookupSwitch(at) }
+        for i in 0..(end - start - 8) / 8 { cases.push(Case { key: int_at(code, start + 8 + 8 * i), target: from + int_at(code, start + 12 + 8 * i).to_i64() }) }
+        end
+    }
+    Instruction { at: at, length: end - at, opcode: opcode, operand: .Switch { default: default, cases: arena.place(mut found.cases, cases) } }
+}
+
+/// Where a number of cases end that have `width` bytes each, if the code has them all.
+priv fn end_of_cases(code: [u8], start: u64, count: i64, width: u64) -> Option<u64> {
+    if count < 0 || count.to_u64() > (code.len() - start) / width { .None } else { .Some(start + width * count.to_u64()) }
+}
+
+/// Reads the constant of an invokedynamic. Those with the same bootstrap method share it.
+priv fn Instructions.dynamic(mut found: Instructions, pool: Pool, bootstrap_methods: [u32], number: u16) -> Operand fails { Problem } {
+    let site = pool.of_kind(number, INVOKE_DYNAMIC)?
+    let (name, descriptor) = pool.name_and_type(pool.second(site))?
+    let method = pool.named(site)
+    if method.to_u64() >= bootstrap_methods.len() { fail .NoBootstrapMethod(method) }
+    let id = found.known.get(method) ?? found.bootstrap_method(pool, bootstrap_methods[method.to_u64()].to_u64())?
+    found.known.insert(method, id)
+    .Dynamic { name: name, descriptor: descriptor, method: id }
+}
+
+/// Reads the bootstrap method at an offset in the class file.
+priv fn Instructions.bootstrap_method(mut found: Instructions, pool: Pool, at: u64) -> arena.Id<BootstrapMethod> fails { Problem } {
+    let handle = pool.of_kind(number_at(pool.bytes, at), METHOD_HANDLE)?
+    let (kind, reference) = pool.handle(handle)
+    let member = pool.member(reference)?
+    let arguments: Vec<Loadable> = []
+    for i in 0..number_at(pool.bytes, at + 2).to_u64() { arguments.push(pool.loadable(number_at(pool.bytes, at + 4 + 2 * i))?) }
+    let list = arena.place(mut found.arguments, arguments)
+    arena.add(mut found.bootstrap_methods, BootstrapMethod { kind: kind, member: member, arguments: list })
+}
+
+/// Big-endian numbers in code that has them.
+priv fn number_at(code: [u8], at: u64) -> u16 { std.bytes.load_u16_be(code, at) }
+
+priv fn short_at(code: [u8], at: u64) -> i16 { std.bytes.load_i16_be(code, at) }
+
+priv fn int_at(code: [u8], at: u64) -> i32 { std.bytes.load_i32_be(code, at) }
+
+@overflow(wrap)
+priv fn signed_byte(byte: u8) -> i16 { byte.to_i8().to_i16() }

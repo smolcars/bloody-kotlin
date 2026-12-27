@@ -108,23 +108,30 @@ path separator. The tests also look in the private home's Gradle cache.
 | `KC_METRO_INTEROP_CP` | javax.inject 1, jakarta.inject-api 2.0.1, Dagger 2.57 and Metro 1.6.0 interop-javax, interop-jakarta and interop-dagger |
 | `KC_ANVIL_JAR` | Anvil annotations 2.5.1 |
 
-Run the following from the repository root after building the CLI.
-`KOTLIN_SOURCE` is a clean JetBrains Kotlin checkout at the pinned commit
-on case-sensitive storage. The test data must be present. No Kotlin
-compiler build from that checkout is needed.
+Before a merge, run everything with one command:
 
 ```sh
-set -eu
-export PYTHONDONTWRITEBYTECODE=1
+python3 tools/check.py
+```
+
+It needs only Blood, a JDK 21 and `BLOODY_KOTLIN_WORK`. It fetches the
+inputs, builds the compiler and its test runner, runs the checks below one at
+a time and keeps their output in `results`. `--apps` also builds the nine
+[pinned apps](APPS.md), or those named after it, which have to be set up
+with their reference reports first. A single check runs from the repository root like this, with the
+variables above set:
+
+```sh
 blood test
 blood check
 python3 -m unittest discover -s tools
 python3 -m unittest discover -s tools/apps
+python3 tools/build_blood.py
 python3 tools/build_blood.py --tests
 python3 tools/compare_cases.py
 python3 tools/compare_generated.py
-python3 tools/compare_packages.py
 python3 tools/compare_kotlin.py "${KOTLIN_SOURCE:?}"
+python3 tools/compare_packages.py
 ```
 
 [CI](../.github/workflows/ci.yml) runs these for every pull request, the last

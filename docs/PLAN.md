@@ -29,9 +29,9 @@ drops the errors and tries again, while other state stays changed, and each
 kind of branch and number literal has rules of its own. The work now goes in
 this order:
 
-1. [ ] **Safety net.** CI runs the checks, Kotlin conformance, the small
+1. [x] **Safety net.** CI runs the checks, Kotlin conformance, the small
    programs, the package tests and 3,030 generated programs on every pull
-   request. One command for the whole check before a merge is still to come.
+   request. `tools/check.py` runs the whole check before a merge.
 2. [ ] **Native inference on K2's design.** Rebuild type inference in native
    Blood, following JetBrains' K2: `if`, `when`, `try` and `?:` are ordinary
    calls, number types stay open until the end and a failed attempt is undone

@@ -96,11 +96,9 @@ def fetch_sources(folder):
     git(folder, "checkout", "-q", KOTLIN)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--sources", action="store_true", help="Also fetch JetBrains' test data")
-    args = parser.parse_args()
-    root = workspace() / "inputs"
+def fetch(work, sources):
+    """Fetch what is missing and return the variables."""
+    root = work / "inputs"
     downloads, unpacked = root / "downloads", root / "unpacked"
     downloads.mkdir(parents=True, exist_ok=True)
     unpacked.mkdir(exist_ok=True)
@@ -109,11 +107,18 @@ def main():
     with ThreadPoolExecutor(4) as pool:
         for row, path in zip(rows, pool.map(lambda r: unpack(download(r, downloads), r["sha256"], unpacked), rows)):
             variables.setdefault(row["variable"], []).append(str(path))
-    if args.sources:
+    if sources:
         fetch_sources(root / "kotlin")
         variables["KOTLIN_SOURCE"] = [str(root / "kotlin")]
-    for name, paths in variables.items():
-        print(f"export {name}={shlex.quote(os.pathsep.join(paths))}")
+    return {name: os.pathsep.join(paths) for name, paths in variables.items()}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--sources", action="store_true", help="Also fetch JetBrains' test data")
+    args = parser.parse_args()
+    for name, value in fetch(workspace(), args.sources).items():
+        print(f"export {name}={shlex.quote(value)}")
 
 
 if __name__ == "__main__":

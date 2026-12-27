@@ -1,0 +1,91 @@
+#!/usr/bin/env python3
+"""Run every check that a change to the compiler has to pass before it is merged.
+
+It fetches the pinned inputs, builds the compiler and its test runner and runs the same checks as
+CI, one at a time. --apps then builds the nine apps of docs/APPS.md with our compiler and compares
+them with their reference reports. A failed check doesn't stop the others. Needs Blood and a JDK 21
+on the path and BLOODY_KOTLIN_WORK.
+"""
+import argparse
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+
+from apps.artifacts import ROOT, workspace
+from fetch_inputs import fetch
+
+# Home Assistant and StreetComplete were held out and tried once.
+APPS = ("noah", "mihon", "wikipedia", "libretube", "gallery", "tasks", "nia", "element", "blixt")
+
+
+def python(script, *args):
+    return [sys.executable, f"tools/{script}", *args]
+
+
+def checks(sources, apps):
+    """Each check's name and command. The builds come before what uses them."""
+    yield "native tests", ["blood", "test"]
+    yield "workspace check", ["blood", "check"]
+    yield "tool tests", [sys.executable, "-m", "unittest", "discover", "-s", "tools"]
+    yield "app tool tests", [sys.executable, "-m", "unittest", "discover", "-s", "tools/apps"]
+    yield "compiler build", python("build_blood.py")
+    yield "test runner build", python("build_blood.py", "--tests")
+    yield "small programs", python("compare_cases.py")
+    yield "generated programs", python("compare_generated.py")
+    yield "Kotlin conformance", python("compare_kotlin.py", sources)
+    yield "package tests", python("compare_packages.py")
+    if apps:
+        for app in APPS:
+            yield f"app {app}", python("apps/run.py", app, "blood")
+
+
+def run(name, command, env, log):
+    """Run one check and print its result, with the end of its output when it fails."""
+    start = time.monotonic()
+    with log.open("wb") as stream:
+        code = subprocess.run(command, cwd=ROOT, env=env, stdout=stream, stderr=subprocess.STDOUT).returncode
+    lines = log.read_text(errors="replace").splitlines()
+    print(f"{'FAIL' if code else 'ok  '} {name}, {time.monotonic() - start:.0f} s", *(lines[-30:] if code else lines[-1:]),
+          sep="\n       ", flush=True)
+    return code == 0
+
+
+def run_all(commands, env, logs):
+    """Return the names of the checks that failed. Nothing after a failed build would test the change."""
+    failed = []
+    for name, command in commands:
+        if not run(name, command, env, logs / f"{name.replace(' ', '-')}.log"):
+            failed.append(name)
+            if name.endswith("build"):
+                print("The checks after it did not run")
+                break
+    return failed
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--apps", action="store_true", help="Also build the nine apps, which takes hours")
+    args = parser.parse_args()
+    work = workspace()
+    missing = [app for app in APPS if not (work / f"results/{app}-reference.json").is_file()] if args.apps else []
+    if missing:
+        parser.error(f"Build {', '.join(missing)} with JetBrains first, as docs/APPS.md describes")
+    for folder in ("home", "results", "tmp"):
+        (work / folder).mkdir(exist_ok=True)
+    env = {"TMPDIR": str(work / "tmp"), "BLOOD_CACHE_DIR": str(work / "cache/blood"), **os.environ,
+           **fetch(work, True), "PYTHONDONTWRITEBYTECODE": "1"}
+    env["PATH"] = f"{env['KOTLIN_HOME']}/bin{os.pathsep}{env['PATH']}"
+    logs = Path(tempfile.mkdtemp(prefix="check-", dir=work / "results"))
+    print(f"Logs in {logs}", flush=True)
+    start = time.monotonic()
+    failed = run_all(checks(env["KOTLIN_SOURCE"], args.apps), env, logs)
+    print("Failed: " + ", ".join(failed) if failed else "Everything passed", f"after {(time.monotonic() - start) / 60:.0f} minutes")
+    raise SystemExit(bool(failed))
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    main()

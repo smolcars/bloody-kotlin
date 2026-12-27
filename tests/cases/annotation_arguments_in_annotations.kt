@@ -5,12 +5,12 @@
 
 @Deep(@Deep(@Deep(@Deep(@Deep(@Deep(@Deep(@Deep(@Deep(@Deep(@Deep(@Deep(@Deep(@Deep(@Deep(@Deep(@Deep(@Deep(@Deep(@Deep(@Deep(@Deep(@Deep(@Deep(@Deep(1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) fun deep() = "deep"
 
-class Local {
-    @Numbers([1]) fun arrayOf() = 42
-    @Numbers([2, 3]) val arrayOf get() = 43
-}
-
 fun main() {
-    println("${deep()} ${Local().arrayOf()} ${Local().arrayOf}")
+    class Local {
+        @Numbers([1]) fun arrayOf() = 42
+        @Numbers([2, 3]) val arrayOf get() = 43
+        @Numbers(kotlin.intArrayOf(4)) val intArrayOf get() = 44
+    }
+    println("${deep()} ${Local().arrayOf()} ${Local().arrayOf} ${Local().intArrayOf}")
     println(Local::class.java.getMethod("arrayOf").getAnnotation(Numbers::class.java).n.toList())
 }

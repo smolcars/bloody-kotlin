@@ -18,7 +18,10 @@ val last: () -> Unit = { try { J.other() } catch (e: IllegalStateException) { th
 fun <T, R> kept(a: T, f: (T) -> R): R = f(a)
 
 @Suppress("UNCHECKED_CAST") fun <T> text(): T = "text" as T
+fun takes(x: Nothing?) = x == null
 fun length(s: String?) = s?.length
+fun interface Check<T : CharSequence?> { fun call(x: T): Int }
+fun <T : CharSequence?> check(x: T, c: Check<T>) = c.call(x)
 
 fun main() {
     returned(1)
@@ -32,6 +35,7 @@ fun main() {
     for (f in listOf<() -> Any?>({ give<Nothing>() ?: "a" }, { J.other<Nothing?>() ?: "a" }, { give<Nothing>()?.toString() }, { give<Nothing>() == null }, { J.other<Nothing?>() == null }, { give<Nothing>() == "a" }, { J.nil<Nothing?>() == null },
         { give<Nothing>().let { 1 } }, { give<Nothing>().run { 1 } }, { with(give<Nothing>()) { 1 } }, { give<Nothing>().also { }; 1 }, { kept(give<Nothing>()) { 1 } }, { listOf(give<Nothing>()).size },
         { null == text<Nothing?>() }, { "text" == text<Nothing?>() }, { text<Nothing?>() != "text" }, { J.nil<Nothing?>() == text<Nothing?>() },
-        { text<Nothing?>() == text<Nothing?>() }, { "text" === text<Nothing?>() }, { null == J.nil<Nothing?>() }, { length(text<Nothing?>()) }))
+        { text<Nothing?>() == text<Nothing?>() }, { "text" === text<Nothing?>() }, { null == J.nil<Nothing?>() }, { length(text<Nothing?>()) }, { check(text<Nothing?>()) { 1 } },
+        { kept(J.nil<Nothing?>()) { x -> { takes(x) }() } }))
         println(runCatching(f).fold({ it }, { it.javaClass }))
 }

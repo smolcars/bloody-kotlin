@@ -101,7 +101,9 @@ before changing the pinned behavior.
   `!!` that ends a branch can't be inferred, and with `-jvm-default=disable` a
   property's annotations and `@Throws` aren't on its `DefaultImpls` methods. An
   annotation class marked with the program's own `@Repeatable` can be repeated,
-  and `@JvmOverloads` on a private constructor makes public overloads.
+  and `@JvmOverloads` on a private constructor makes public overloads. Annotations
+  on the parameters of a function with context parameters are one parameter off,
+  and a `typealias` of `@Throws` does nothing on a function.
 - [x] Fix two errors that had stopped Mihon and noah from building: a lambda
   checked before the type arguments of a constructor reference in an earlier
   argument were known, and `else value` read as the modifier `value` when a

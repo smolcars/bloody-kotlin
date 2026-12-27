@@ -12,14 +12,33 @@ struct Open {
     listed: Option<Vec<Option<TypeId>>>
     /// The function type with as many parameters as the lambda lists.
     class: ClassId
+    /// The function type that was made for it.
+    revised: Option<TypeId> = Option.None
 }
 
-/// A function type that was made for the lambdas that are passed for a variable.
+/// A function type that was made for lambdas, which has no receivers.
 struct Revised {
-    var: VarId
+    /// None if it is the type of one lambda that says it itself.
+    place: Option<Place>
     ty: TypeId
-    /// Its variables, which belong to the lambda it was made for.
+    /// Its variables, until the lambda it was made for takes them.
     vars: Vec<VarId>
+}
+
+/// Where a variable that a lambda is passed for occurs in the types around: in a bound
+/// of `var`, inside the arguments that `path` lists. Lambdas in the same place share
+/// their function type, as in `two(cell { a, b: Int -> 1 }, cell { a: Int, b -> 1 })`.
+struct Place {
+    var: VarId
+    /// None if the variable isn't in another one's bound, but `var` itself.
+    path: Option<Vec<Inside>>
+}
+
+/// The type argument `i` of a class.
+@derive(Copy, Eq)
+priv struct Inside {
+    class: ClassId
+    i: u64
 }
 
 /// A function type that a constraint gives.
@@ -28,7 +47,7 @@ priv struct Given {
     count: u64
     is_marked: bool
     kind: Kind
-    /// The parameters of a type that was made for another variable, which has no receivers.
+    /// The parameters of a type that was made for lambdas, which has no receivers.
     inputs: Option<Vec<TypeId>>
 }
 
@@ -47,24 +66,30 @@ fn System.stays_open(mut s: System, expected: TypeId) -> bool {
     !s.constraints(var).any({ c => c.origin == .TypeArgument && c.kind == .Equal && s.types.args(c.ty).len() == 0 })
 }
 
-/// Makes a function type for the first of `lambdas` for which something is known, and
-/// returns its index. The others that are passed for the same variable share it.
-// shortcut: K2 also shares it between two variables in the same place of the types of
-// one call, as in `two(cell { a, b: Int -> 1 }, cell { a: Int, b -> 1 })`, which is
-// refused here, when a program needs it.
+/// What `System.revise` found.
+@derive(Copy)
+struct Revision {
+    lambda: u64
+    /// Its index in `System.revised`.
+    made: u64
+}
+
+/// Finds a function type for the first of `lambdas` for which something is known: the
+/// one made for another lambda in the same place, or a new one. `result` is the type of
+/// the call.
 // shortcut: a function type from the code doesn't say how many of its parameters are
 // receivers, so a lambda for one with parameters is refused unless it lists all of them
 // with their types, when function types carry that themselves.
-fn System.revise(mut s: System, lambdas: [Waiting]) -> Option<u64> {
+fn System.revise(mut s: System, result: TypeId, lambdas: [Waiting]) -> Option<Revision> {
     for i in 0..lambdas.len() {
         let .Some(open) = lambdas[i].open else {
             continue
         }
-        let expected = s.resolve(open.expected)
-        let .Some(var) = s.types.as_var(expected) else {
+        if open.revised.is_some() {
             continue
         }
-        if s.revised_for(var).is_some() {
+        let expected = s.resolve(open.expected)
+        let .Some(var) = s.types.as_var(expected) else {
             continue
         }
         let near = s.next_to(var)
@@ -85,6 +110,10 @@ fn System.revise(mut s: System, lambdas: [Waiting]) -> Option<u64> {
                 hints.push(Hints { class: other.class, params: [param for param in params] })
             }
         }
+        let place = s.place_of(var, result)
+        if s.revised_at(place) is .Some(made) {
+            return .Some(Revision { lambda: i, made })
+        }
         if open.listed is .Some(params) {
             // It says its type itself, but with fewer parameters it can have a receiver.
             if !params.any({ param => param.is_none() }) && !given.any({ one => one.inputs.is_none() && one.count > params.len() }) {
@@ -95,8 +124,8 @@ fn System.revise(mut s: System, lambdas: [Waiting]) -> Option<u64> {
         if given.is_empty() && hints.is_empty() {
             continue
         }
-        s.make_function_type(var, expected, given, hints)
-        return .Some(i)
+        s.make_function_type(place, expected, given, hints)
+        return .Some(Revision { lambda: i, made: s.revised.len() - 1 })
     }
     .None
 }
@@ -162,8 +191,8 @@ priv fn Types.inherited_function(mut t: Types, ty: TypeId) -> Option<ClassId> {
 }
 
 /// Makes the function type `(P1, P2) -> R` with new variables and requires that it fits
-/// `expected`, which `var` is.
-priv fn System.make_function_type(mut s: System, var: VarId, expected: TypeId, given: Vec<Given>, hints: Vec<Hints>) {
+/// `expected`, a variable in that place.
+priv fn System.make_function_type(mut s: System, move place: Place, expected: TypeId, given: Vec<Given>, hints: Vec<Hints>) {
     let first = if given.is_empty() { hints[0].class } else { given[0].class }
     let count = if given.is_empty() { hints[0].params.len() } else { given[0].count }
     if count > 0 && given.any({ one => one.inputs.is_none() }) {
@@ -198,7 +227,7 @@ priv fn System.make_function_type(mut s: System, var: VarId, expected: TypeId, g
     let bare = s.types.class(first, args)
     let marked = !given.is_empty() && !given.any({ one => !one.is_marked })
     let ty = if marked { s.types.nullable(bare) } else { bare }
-    s.revised.push(Revised { var, ty, vars })
+    s.revised.push(Revised { place: .Some(move place), ty, vars })
     s.require(ty, expected, .Argument)
 }
 
@@ -211,10 +240,54 @@ fn Types.takes_plain_lambda(t: Types, ty: TypeId) -> bool {
     }
 }
 
-fn System.revised_for(s: System, var: VarId) -> Option<TypeId> {
-    for one in s.revised {
-        if one.var == var {
-            return .Some(one.ty)
+/// The place of `var` below the first variable in `result` that a bound relates to it.
+/// As in K2, a `result` that is itself a variable doesn't count.
+priv fn System.place_of(mut s: System, var: VarId, result: TypeId) -> Place {
+    let tops: Vec<VarId> = []
+    if s.types.as_var(result).is_none() {
+        s.types.vars_in(result, mut tops)
+    }
+    for top in tops {
+        if s.solution(top).is_some() {
+            continue
+        }
+        let inside = [c.ty for c in s.constraints(top) if s.types.contains(c.ty, .Var(var))]
+        if inside.is_empty() && !s.constraints(var).any({ c => s.types.contains(c.ty, .Var(top)) }) {
+            continue
+        }
+        let path: Vec<Inside> = []
+        if !inside.is_empty() && s.types.find_path(inside[0], var, mut path) {
+            return Place { var: top, path: .Some(path) }
+        }
+        break
+    }
+    Place { var, path: .None }
+}
+
+/// Extends `path` to where `var` occurs in `ty`, if it does.
+priv fn Types.find_path(t: Types, ty: TypeId, var: VarId, mut path: Vec<Inside>) -> bool {
+    if t.as_var(ty) == .Some(var) {
+        return true
+    }
+    let .Class { class, args, .. } = t.node(t.lower(ty)) else {
+        return false
+    }
+    for i in 0..args.len() {
+        if t.arg(args, i) is .Of { ty: arg, .. } {
+            path.push(Inside { class, i })
+            if t.find_path(arg, var, mut path) {
+                return true
+            }
+            path.truncate(path.len() - 1)
+        }
+    }
+    false
+}
+
+priv fn System.revised_at(s: System, place: Place) -> Option<u64> {
+    for i in 0..s.revised.len() {
+        if s.revised[i].place is .Some(known) && known.var == place.var && known.path == place.path {
+            return .Some(i)
         }
     }
     .None

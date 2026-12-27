@@ -1,1129 +1,199 @@
+/// Contracts that say `callsInPlace(f, kind)`, checked against what the function does with `f`.
 namespace check
 
-// inPlaceWarnings reports, of the file's functions whose contracts say
-// they call parameters in place, callsInPlace(f, kind), the warnings of
-// kotlinc's FirCallsEffectAnalyzer:
-//
-//   - LEAKED_IN_PLACE_LAMBDA, on the effect and on each use of f that
-//     lets it escape: an initializer of a variable, an assigned value, a
-//     returned value, an argument for a parameter that isn't called in
-//     place (neither by a contract of its function nor as an inline
-//     function's inline parameter), and any call of f, or argument, in a
-//     local function, an object, a local class or a lambda that isn't
-//     called in place;
-//   - WRONG_INVOCATION_KIND, on the effect of a parameter that doesn't
-//     leak, when the number of its calls on the paths that return
-//     normally doesn't fit kind.
-//
-// kc judges a function only where it can count as kotlinc does: a
-// parameter used in a crossinline lambda, a callable reference, a safe
-// call or a context argument, or called in a loop that also jumps, in a
-// lambda that jumps or in a when without else that isn't exhaustive, is
-// left alone, and so is a function that never returns normally, which
-// kotlinc reports as not calling f at all, but where its body doesn't
-// use f and ends in a throw or a call of TODO().
-@overflow(wrap)
-pub fn CheckerPtr.inPlaceWarnings(c: check.CheckerPtr) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let frame_ = rt.frame(2)
-    defer { rt.unframe(frame_) }
-    let decls = rt.Ptr.at<rt.Func>(frame_.at, rt.Func {})
-    decls.set(rt.Func.of(4, rt.Ptr.at<(check.CheckerPtr, rt.Ptr<rt.Func>)>(frame_.at + 1, (c, decls)).h))
-    gen.call_Slice_Decl(decls.get(), c.file().Decls())
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_inPlaceWarnings_f1(env: u32, ds: rt.Slice<rt.Iface>) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let (c, decls) = (rt.Ptr<(check.CheckerPtr, rt.Ptr<rt.Func>)> { h: env }).get()
-    for index in 0i64..ds.len() {
-        let d = ds.at(index)
-        match syntax.node(d) {
-            .FunDecl(d) => {
-                if d.Calls().len() > 0 && !d.Body().is_nil() && (!d.Generated()) {
-                    c.inPlaceFun(d)
-                }
-            }
-            .ClassDecl(d) => {
-                gen.call_Slice_Decl(decls.get(), d.Members())
-            }
+/// Reports, for the functions among `declarations` and their members, what kotlinc's `FirCallsEffectAnalyzer` does:
+///
+/// - `LEAKED_IN_PLACE_LAMBDA`, on the effect and on each use of `f` that lets it escape: the value of a variable, an
+///   assigned or a returned value, an argument for a parameter that isn't called in place, and any call of `f` in a
+///   local function, an object, a local class or a lambda that isn't called in place.
+/// - `WRONG_INVOCATION_KIND`, on the effect of a parameter that doesn't leak, when its calls on the paths that return
+///   normally don't fit `kind`.
+///
+/// Reports nothing of a parameter whose calls can't be counted as kotlinc counts them.
+pub fn CheckerPtr.wrong_calls_in_place(c: check.CheckerPtr, declarations: rt.Slice<rt.Iface>) needs { rt.Go } {
+    for i in 0..declarations.len() {
+        match syntax.node(declarations.at(i)) {
+            .FunDecl(d) => { if d.Calls().len() > 0 && !d.Body().is_nil() && !d.Generated() { c.check_calls_in_place(d) } }
+            .ClassDecl(d) => { c.wrong_calls_in_place(d.Members()) }
             _ => {}
         }
     }
 }
 
-// inPlaceFun reports the warnings of inPlaceWarnings of function d.
-@overflow(wrap)
-pub fn CheckerPtr.inPlaceFun(c: check.CheckerPtr, d: syntax.FunDeclPtr) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let frame_ = rt.frame(18)
-    defer { rt.unframe(frame_) }
-    let effects = rt.Map.make<types.VarSymPtr, syntax.CallsEffect>(0)
-    let seen = rt.Map.make<rt.Str, i64>(0)
-    let items = d.Calls()
-    for index in 0i64..items.len() {
-        let e = items.at(index)
-        seen.set(e.Param, seen.get(e.Param) + 1)
-    }
-    let items = d.Calls()
-    for index in 0i64..items.len() {
-        let e = items.at(index)
-        if seen.get(e.Param) > 1 {
+/// A parameter that a contract says is called in place.
+priv struct InPlaceParameter {
+    parameter: syntax.ParamPtr
+    effect: syntax.CallsEffect
+    /// The uses that let it escape.
+    leaks: Vec<syntax.Pos> = []
+    /// Whether it is used in a way that can't be judged.
+    is_unclear: bool = false
+}
+
+/// The name and the type, for a message.
+priv fn InPlaceParameter.shown(p: InPlaceParameter) -> (rt.Iface, rt.Iface) needs { rt.Go } { (bridge.text(p.parameter.Name()), bridge.kotlin_type(p.parameter.Sym().Type())) }
+
+priv struct InPlaceUses {
+    parameters: Vec<InPlaceParameter>
+    /// The arguments found so far that their call runs in place.
+    in_place: rt.Map<syntax.LambdaPtr, bool>
+}
+
+priv fn CheckerPtr.check_calls_in_place(c: check.CheckerPtr, d: syntax.FunDeclPtr) needs { rt.Go } {
+    let parameters = parameters_in_place(d)
+    if parameters.is_empty() { return }
+    let uses = InPlaceUses { parameters: move parameters, in_place: rt.Map.make<syntax.LambdaPtr, bool>(0) }
+    uses.find_in(d.Body().as_node(), true)
+    for p in uses.parameters {
+        if p.is_unclear { continue }
+        if !p.leaks.is_empty() {
+            let (name, t) = p.shown()
+            c.warning(p.effect.P, "LEAKED_IN_PLACE_LAMBDA", "leaked in-place lambda '%s: %s'", [name, t])
+            for at in p.leaks { c.warning(at, "LEAKED_IN_PLACE_LAMBDA", "leaked in-place lambda '%s: %s'", [name, t]) }
             continue
         }
-        let items = d.Params()
-        for index in 0i64..items.len() {
-            let p = items.at(index)
-            if rt.Str.eq(p.Name(), e.Param) && !p.Sym().is_nil() && (!p.Vararg()) && p.Sym().Type().IsFunc() && (!p.Sym().Type_N()) {
-                effects.set(p.Sym(), e)
+        let .Some(promised) = check.InvocationCount.of_kind(p.effect.Kind) else { continue }
+        let .Some(found) = check.count_invocations(d.Body(), p.parameter.Sym()) else { continue }
+        if found.is_within(promised) { continue }
+        let (name, t) = p.shown()
+        c.warning(p.effect.P, "WRONG_INVOCATION_KIND", "wrong invocation kind '%s' for '%s: %s' specified, the actual invocation kind is '%s'", [bridge.text(p.effect.Kind), name, t, bridge.text(found.kind())])
+    }
+}
+
+/// The parameters of `d` that its contract has exactly one effect of.
+priv fn parameters_in_place(d: syntax.FunDeclPtr) -> Vec<InPlaceParameter> needs { rt.Go } {
+    let found: Vec<InPlaceParameter> = []
+    for i in 0..d.Params().len() {
+        let p = d.Params().at(i)
+        if p.Sym().is_nil() || p.Vararg() || !p.Sym().Type().IsFunc() || p.Sym().Type_N() { continue }
+        let effects = 0u64
+        let effect = syntax.CallsEffect {}
+        for k in 0..d.Calls().len() {
+            if d.Calls().at(k).Param.eq(p.Name()) {
+                effects += 1
+                effect = d.Calls().at(k)
             }
         }
+        if effects == 1 { found.push(InPlaceParameter { parameter: p, effect: effect }) }
     }
-    if effects.len() == 0 {
-        return
-    }
-    let s = { let t12_ = check.InPlaceScanPtr { h: frame_.at }; t12_.set_(check.InPlaceScan { params: effects, leaks: rt.Map.make<types.VarSymPtr, rt.Slice<syntax.Pos>>(0), unsure: rt.Map.make<types.VarSymPtr, bool>(0), args: rt.Map.make<syntax.LambdaPtr, check.LambdaArg>(0) }); t12_ }
-    s.block(d.Body(), true)
-    let items = d.Params()
-    for index in 0i64..items.len() {
-        let p = items.at(index)
-        let (e, ok) = effects.get2(p.Sym())
-        if (!ok) || s.unsure().get(p.Sym()) {
-            continue
-        }
-        let uses = s.leaks().get(p.Sym())
-        if uses.len() > 0 {
-            c.warnf(e.P, rt.text("LEAKED_IN_PLACE_LAMBDA"), rt.text("leaked in-place lambda '%s: %s'"), rt.slice_at<rt.Iface>(frame_.at + 2, [bridge.text(p.Name()), bridge.kotlin_type(p.Sym().Type())]))
-            for index in 0i64..uses.len() {
-                let u = uses.at(index)
-                c.warnf(u, rt.text("LEAKED_IN_PLACE_LAMBDA"), rt.text("leaked in-place lambda '%s: %s'"), rt.slice_at<rt.Iface>(frame_.at + 6, [bridge.text(p.Name()), bridge.kotlin_type(p.Sym().Type())]))
-            }
-            continue
-        }
-        let (t17_, t18_) = check.invocationRanges.get().get2(e.Kind)
-        let required = t17_
-        ok = t18_
-        if !ok {
-            continue
-        }
-        let (t19_, t20_) = check.countInvocations(d.Body(), p.Sym())
-        let found = t19_
-        ok = t20_
-        if (!ok) || found.contains(required) {
-            continue
-        }
-        let t21_ = found.coerced()
-        c.warnf(e.P, rt.text("WRONG_INVOCATION_KIND"), rt.text("wrong invocation kind '%s' for '%s: %s' specified, the actual invocation kind is '%s'"), rt.slice_at<rt.Iface>(frame_.at + 10, [bridge.text(e.Kind), bridge.text(p.Name()), bridge.kotlin_type(p.Sym().Type()), bridge.text(t21_)]))
-    }
+    found
 }
 
-@overflow(wrap)
-pub fn InPlaceScanPtr.block(s: check.InPlaceScanPtr, b: syntax.BlockPtr, valid: bool) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    if !b.is_nil() {
-        s.node(b.as_node(), valid)
-    }
-}
-
-// countInvocations returns how many times body calls p on the paths that
-// return normally, and whether kc can tell.
-@overflow(wrap)
-pub fn countInvocations(body: syntax.BlockPtr, p: types.VarSymPtr) -> (check.Occurrences, bool) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let frame_ = rt.frame(7)
-    defer { rt.unframe(frame_) }
-    let k = { let t1_ = check.InvocationCounterPtr { h: frame_.at }; t1_.set_(check.InvocationCounter { p: p }); t1_ }
-    let end = k.stmts(body.Stmts(), check.FlowCount { live: true })
-    if k.unsure() {
-        return (check.Occurrences {}, false)
-    }
-    let exits = k.exits()
-    if end.live {
-        exits = exits.push(end.o)
-    }
-    if exits.len() == 0 {
-        // A function that never returns normally and never uses p
-        // calls it no times to kotlinc, whose count takes the paths
-        // that throw too. kc tells only where it is certain: its body
-        // ends in a throw or a call of a function of type Nothing,
-        // TODO().
-        let used = rt.Ptr.at<bool>(frame_.at + 5, false)
-        syntax.Inspect(body.as_node(), { n => check.countInvocations_visit(p, used, n) })
-        let n = body.Stmts().len()
-        if n > 0 && (!used.get()) {
-            if syntax.node(body.Stmts().at(n - 1)) is .ExprStmt(es) && !es.X().is_nil() {
-                let t = gen.m_Type(es.X())
-                if t.K == types.Nothing && (!t.N) {
-                    return (check.Occurrences { lo: 0, hi: 0 }, true)
-                }
-            }
-        }
-        return (check.Occurrences {}, false)
-    }
-    let r = exits.at(0)
-    let items = exits.from(1)
-    for index in 0i64..items.len() {
-        let e = items.at(index)
-        r = r.join(e)
-    }
-    return (r, true)
-}
-
-@overflow(wrap)
-pub fn countInvocations_visit(p: types.VarSymPtr, used: rt.Ptr<bool>, n: rt.Iface) -> bool needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    if syntax.node(n) is .Ident(id) && id.Sym() == p {
-        used.set(true)
-    }
-    return !used.get()
-}
-
-// contains reports whether r contains o.
-@overflow(wrap)
-pub fn Occurrences.contains(o: check.Occurrences, r: check.Occurrences) -> bool needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    return r.lo <= o.lo && o.hi <= r.hi
-}
-
-// coerced names o as an InvocationKind, as kotlinc's message does.
-@overflow(wrap)
-pub fn Occurrences.coerced(o: check.Occurrences) -> rt.Str needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let t1_ = o
-    if check.Occurrences.same(t1_, check.Occurrences { lo: 1, hi: 1 }) {
-        return rt.text("EXACTLY_ONCE")
-    } else if check.Occurrences.same(t1_, check.Occurrences { lo: 0, hi: 0 }) || check.Occurrences.same(t1_, check.Occurrences { lo: 0, hi: 1 }) {
-        return rt.text("AT_MOST_ONCE")
-    } else if check.Occurrences.same(t1_, check.Occurrences { lo: 1, hi: 2 }) || check.Occurrences.same(t1_, check.Occurrences { lo: 2, hi: 2 }) {
-        return rt.text("AT_LEAST_ONCE")
-    }
-    return rt.text("UNKNOWN")
-}
-
-@overflow(wrap)
-pub fn InvocationCounterPtr.stmts(k: check.InvocationCounterPtr, ss: rt.Slice<rt.Iface>, f: check.FlowCount) -> check.FlowCount needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let f = f
-    for index in 0i64..ss.len() {
-        let s = ss.at(index)
-        if (!f.live) || k.unsure() {
-            return f
-        }
-        f = k.node(s, f)
-    }
-    return f
-}
-
-@overflow(wrap)
-pub fn Occurrences.join(o: check.Occurrences, p: check.Occurrences) -> check.Occurrences needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    return check.Occurrences { lo: rt.min_i8(o.lo, p.lo), hi: rt.max_i8(o.hi, p.hi) }
-}
-
-// node returns the count after statement or expression n, reached at f.
-@overflow(wrap)
-pub fn InvocationCounterPtr.node(k: check.InvocationCounterPtr, n: rt.Iface, f: check.FlowCount) -> check.FlowCount needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let f = f
-    if (!f.live) || k.unsure() {
-        return f
-    }
-    k.throws(f.o)
-    if !k.mentions(n) {
-        k.plainReturns(n, f.o)
-        f.live = check.completes(n)
-        return f
-    }
-    let t1_ = n
-    loop {
-        match syntax.node(t1_) {
-            .Block(n) => {
-                return k.block(n, f)
-            }
-            .ExprStmt(n) => {
-                return k.node(n.X(), f)
-            }
+/// Finds the uses in `n`, code that runs in place or not.
+priv fn InPlaceUses.find_in(mut uses: InPlaceUses, n: rt.Iface, runs_in_place: bool) needs { rt.Go } {
+    syntax.Inspect(n, { n =>
+        match syntax.node(n) {
             .VarStmt(n) => {
-                if !n.Delegate().is_nil() {
-                    break
-                }
-                return k.node(n.Init(), f)
+                uses.leak(n.Init())
+                uses.leak(n.Delegate())
             }
-            .Assign(n) => {
-                if !n.Stmts().is_nil() {
-                    break
-                }
-                f = k.node(n.Target(), f)
-                return k.node(n.Value(), f)
-            }
-            .Checked(n) => {
-                return k.node(n.X(), f)
-            }
-            .Ident(_) => {
-                return f
-            }
-            .If(n) => {
-                f = k.node(n.Cond(), f)
-                let t = k.block(n.Then(), f)
-                let e = f
-                if !n.Else().is_nil() {
-                    e = k.block(n.Else(), f)
-                }
-                return t.join(e)
-            }
-            .When(n) => {
-                return k.when(n, f)
-            }
-            .Binary(n) => {
-                return k.binary(n, f)
-            }
-            .Call(n) => {
-                return k.call(n, f)
-            }
-            .Jump(n) => {
-                f = k.node(n.X(), f)
-                if n.Kind() == syntax.RETURN && n.Lambda().is_nil() && rt.Str.eq(n.Label(), rt.Str { v: 0 }) {
-                    k.ret(f.o)
-                } else if n.Kind() == syntax.THROW {
-                    k.throws(f.o)
-                } else {
-                    k.set_unsure(true)
-                }
-                return check.FlowCount {}
-            }
-            .While(n) => {
-                return k.r#loop(n.as_node(), n.Cond(), n.Body(), n.Do(), f)
-            }
-            .For(n) => {
-                if !n.IterVar().is_nil() || !n.HasNextX().is_nil() || k.mentions(n.Range()) {
-                    break
-                }
-                return k.r#loop(n.as_node(), rt.Iface {}, n.Body(), false, f)
-            }
-            .Try(n) => {
-                return k.r#try(n, f)
-            }
-            _ => {}
-        }
-        break
-    }
-    k.set_unsure(true)
-    return f
-}
-
-// throws records a path that may throw at count o: in a try, its catch
-// blocks may run.
-@overflow(wrap)
-pub fn InvocationCounterPtr.throws(k: check.InvocationCounterPtr, o: check.Occurrences) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let n = k.tries().len()
-    if n > 0 {
-        k.tries().at(n - 1).set_hi(rt.max_i8(k.tries().at(n - 1).hi(), o.hi))
-    }
-}
-
-// mentions reports whether node reads p.
-@overflow(wrap)
-pub fn InvocationCounterPtr.mentions(k: check.InvocationCounterPtr, node: rt.Iface) -> bool needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let frame_ = rt.frame(2)
-    defer { rt.unframe(frame_) }
-    let found = rt.Ptr.at<bool>(frame_.at, false)
-    syntax.Inspect(node, { n => check.InvocationCounterPtr_mentions_visit(k, found, n) })
-    return found.get()
-}
-
-@overflow(wrap)
-pub fn InvocationCounterPtr_mentions_visit(k: check.InvocationCounterPtr, found: rt.Ptr<bool>, n: rt.Iface) -> bool needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    if syntax.node(n) is .Ident(id) && id.Sym() == k.p() {
-        found.set(true)
-    }
-    return !found.get()
-}
-
-// plainReturns records the returns from the function in n, code that
-// doesn't read p, all at count o.
-@overflow(wrap)
-pub fn InvocationCounterPtr.plainReturns(k: check.InvocationCounterPtr, n: rt.Iface, o: check.Occurrences) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    syntax.Inspect(n, { n => check.InvocationCounterPtr_plainReturns_visit(k, o, n) })
-}
-
-@overflow(wrap)
-pub fn InvocationCounterPtr_plainReturns_visit(k: check.InvocationCounterPtr, o: check.Occurrences, m: rt.Iface) -> bool needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let t1_ = m
-    if t1_.t == typeid.T_syntax_LocalFunPtr || t1_.t == typeid.T_syntax_ObjectExprPtr || t1_.t == typeid.T_syntax_LocalClassPtr {
-        return false
-    } else if t1_.t == typeid.T_syntax_LambdaPtr {
-        let m = syntax.LambdaPtr { h: t1_.d.to_u32() }
-        return m.Inline() && (!m.Crossinline()) && m.Ref().is_nil()
-    } else if t1_.t == typeid.T_syntax_JumpPtr {
-        let m = syntax.JumpPtr { h: t1_.d.to_u32() }
-        if m.Kind() == syntax.RETURN && m.Lambda().is_nil() {
-            if !rt.Str.eq(m.Label(), rt.Str { v: 0 }) {
-                k.set_unsure(true)
-            }
-            k.ret(o)
-        }
-    } else if gen.is_Pos_SetType_Type(t1_.t) {
-        let m = t1_
-        let t = gen.m_Type(m)
-        if t.K == types.Nothing && (!t.N) {
-            k.throws(o)
-        }
-    }
-    return true
-}
-
-// completes reports whether n, code that doesn't read p, may complete
-// normally.
-@overflow(wrap)
-pub fn completes(n: rt.Iface) -> bool needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let t1_ = n
-    if t1_.is_nil() {
-        return true
-    } else if t1_.t == typeid.T_syntax_BlockPtr {
-        let n = syntax.BlockPtr { h: t1_.d.to_u32() }
-        if n.is_nil() {
-            return true
-        }
-        let items = n.Stmts()
-        for index in 0i64..items.len() {
-            let s = items.at(index)
-            if !check.completes(s) {
+            .Assign(n) => { if n.Op() == syntax.ASSIGN { uses.leak(n.Value()) } }
+            .Jump(n) => { if n.Kind() == syntax.RETURN { uses.leak(n.X()) } }
+            .Call(n) => { uses.find_in_call(n, runs_in_place) }
+            .Lambda(n) => {
+                if !n.Ref().is_nil() { uses.unclear(n.as_node()) } else { uses.find_in_block(n.Body(), runs_in_place && uses.in_place.get(n)) }
                 return false
             }
+            .LocalFun(n) => {
+                let parameters = n.Decl().Params()
+                for i in 0..parameters.len() { uses.find_in(parameters.at(i).Default(), false) }
+                uses.find_in_block(n.Decl().Body(), false)
+                uses.find_in(n.Decl().ExprBody(), false)
+                return false
+            }
+            .ObjectExpr(n) => {
+                uses.find_in_class(n.Decl())
+                return false
+            }
+            .LocalClass(n) => {
+                uses.find_in_class(n.Decl())
+                return false
+            }
+            _ => {}
         }
-        return true
-    } else if t1_.t == typeid.T_syntax_ExprStmtPtr {
-        let n = syntax.ExprStmtPtr { h: t1_.d.to_u32() }
-        return check.completes(n.X())
-    } else if t1_.t == typeid.T_syntax_VarStmtPtr {
-        let n = syntax.VarStmtPtr { h: t1_.d.to_u32() }
-        return n.Init().is_nil() || check.completes(n.Init())
-    } else if t1_.t == typeid.T_syntax_AssignPtr {
-        let n = syntax.AssignPtr { h: t1_.d.to_u32() }
-        return check.completes(n.Value())
-    } else if t1_.t == typeid.T_syntax_WhilePtr {
-        let n = syntax.WhilePtr { h: t1_.d.to_u32() }
-        if n.Infinite() {
-            return false
-        }
-        return (!check.isTrue(check.unchecked(n.Cond()))) || check.hasBreak(n.Body().as_node(), n.as_node())
-    } else if t1_.t == typeid.T_syntax_ForPtr {
-        return true
-    } else if t1_.t == typeid.T_syntax_IfPtr {
-        let n = syntax.IfPtr { h: t1_.d.to_u32() }
-        if !check.completes(n.Cond()) {
-            return false
-        }
-        return n.Else().is_nil() || check.completes(n.Then().as_node()) || check.completes(n.Else().as_node())
-    } else if t1_.t == typeid.T_syntax_TryPtr {
-        let n = syntax.TryPtr { h: t1_.d.to_u32() }
-        let ok = check.completes(n.Body().as_node())
-        let items = n.Catches()
-        for index in 0i64..items.len() {
-            let c = items.at(index)
-            ok = ok || check.completes(c.Body().as_node())
-        }
-        return ok && (n.Finally().is_nil() || check.completes(n.Finally().as_node()))
-    } else if gen.is_Pos_SetType_Type(t1_.t) {
-        let n = t1_
-        let t = gen.m_Type(n)
-        return !(t.K == types.Nothing && (!t.N))
-    }
-    return true
+        true
+    })
 }
 
-@overflow(wrap)
-pub fn InvocationCounterPtr.block(k: check.InvocationCounterPtr, b: syntax.BlockPtr, f: check.FlowCount) -> check.FlowCount needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    if b.is_nil() {
-        return f
-    }
-    return k.stmts(b.Stmts(), f)
+priv fn InPlaceUses.find_in_block(mut uses: InPlaceUses, block: syntax.BlockPtr, runs_in_place: bool) needs { rt.Go } {
+    if !block.is_nil() { uses.find_in(block.as_node(), runs_in_place) }
 }
 
-@overflow(wrap)
-pub fn FlowCount.join(f: check.FlowCount, g: check.FlowCount) -> check.FlowCount needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    if !f.live {
-        return g
-    } else if !g.live {
-        return f
+/// The code of a local class or an object doesn't run in place, and its properties leak what they start with.
+priv fn InPlaceUses.find_in_class(mut uses: InPlaceUses, d: syntax.ClassDeclPtr) needs { rt.Go } {
+    if d.is_nil() { return }
+    for i in 0..d.Members().len() {
+        if syntax.node(d.Members().at(i)) is .PropDecl(p) { uses.leak(p.Init()) }
     }
-    return check.FlowCount { live: true, o: f.o.join(g.o) }
+    syntax.InspectClass(d, { n =>
+        uses.find_in(n, false)
+        false
+    })
 }
 
-// when counts when x: only one whose conditions don't read p, and with
-// an else branch or exhaustive.
-@overflow(wrap)
-pub fn InvocationCounterPtr.when(k: check.InvocationCounterPtr, x: syntax.WhenPtr, f: check.FlowCount) -> check.FlowCount needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let f = f
-    f = k.node(x.Subject(), f)
-    let hasElse = false
-    let items = x.Branches()
-    for index in 0i64..items.len() {
-        let br = items.at(index)
-        hasElse = hasElse || br.Else()
-        if k.mentions(br.Guard()) {
-            k.set_unsure(true)
-            return f
-        }
-        let items = br.Conds()
-        for index in 0i64..items.len() {
-            let c = items.at(index)
-            if k.mentions(c.X) || (!c.Call.is_nil() && k.mentions(c.Call.as_node())) {
-                k.set_unsure(true)
-                return f
-            }
-        }
+/// Judges the parts of a call that are parameters. The walk still enters the other ones.
+priv fn InPlaceUses.find_in_call(mut uses: InPlaceUses, x: syntax.CallPtr, runs_in_place: bool) needs { rt.Go } {
+    let arguments = x.Args()
+    for i in 0..arguments.len() {
+        // A crossinline lambda doesn't run in place.
+        if syntax.node(arguments.at(i)) is .Lambda(l) { uses.in_place.set(l, check.invocations_of_argument(x, i).is_some() && !check.is_for_crossinline(x, i)) }
     }
-    if (!hasElse) && rt.Str.eq(x.NoMatch(), rt.Str { v: 0 }) {
-        k.set_unsure(true)
-        return f
+    if x.Invoke() && syntax.node(x.Fun()) is .Lambda(l) { uses.unclear(l.as_node()) }
+    for i in 0..x.Ctx().len() {
+        if uses.read_by(x.Ctx().at(i)).is_some() { uses.unclear(x.Ctx().at(i)) }
     }
-    let out = check.FlowCount {}
-    let items = x.Branches()
-    for index in 0i64..items.len() {
-        let br = items.at(index)
-        out = out.join(k.block(br.Body(), f))
+    match syntax.node(x.Fun()) {
+        .Member(f) => { if uses.read_by(f.X()).is_some() { uses.find_in_receiver(x, f, runs_in_place) } }
+        _ => { if x.Invoke() && !runs_in_place { uses.leak(x.Fun()) } }
     }
-    return out
+    for i in 0..arguments.len() {
+        let argument = arguments.at(i)
+        let .Some((index, at)) = uses.read_by(argument) else { continue }
+        if x.Sym().is_nil() && x.Ctor().is_nil() { uses.unclear(argument) } else if !runs_in_place || check.invocations_of_argument(x, i).is_none() { uses.parameters[index].leaks.push(at) }
+    }
 }
 
-@overflow(wrap)
-pub fn InvocationCounterPtr.binary(k: check.InvocationCounterPtr, x: syntax.BinaryPtr, f: check.FlowCount) -> check.FlowCount needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let f = f
-    if !x.Call().is_nil() {
-        k.set_unsure(true)
-        return f
-    }
-    f = k.node(x.X(), f)
-    match x.Op() {
-        syntax.AND | syntax.OR | syntax.ELVIS => {
-            return f.join(k.node(x.Y(), f))
-        }
-        _ => {}
-    }
-    return k.node(x.Y(), f)
-}
-
-// call counts call x: its receiver, its arguments, then its calls of p.
-@overflow(wrap)
-pub fn InvocationCounterPtr.call(k: check.InvocationCounterPtr, x: syntax.CallPtr, f: check.FlowCount) -> check.FlowCount needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let f = f
-    if (x.Ctx().len() > 0 && k.mentions(rt.Iface { t: typeid.T___syntax_Expr, k: 3, d: rt.Ptr.new<rt.Slice<rt.Iface>>(x.Ctx()).h.to_u64() })) || !x.Value().is_nil() || (x.Sym().is_nil() && x.Ctor().is_nil()) {
-        k.set_unsure(true)
-        return f
-    }
-    let calls: rt.Slice<check.Occurrences> = rt.Slice<check.Occurrences> {}
-    let t1_ = x.Fun()
-    match syntax.node(t1_) {
-        .Member(r#fn) => {
-            if r#fn.Safe() {
-                k.set_unsure(true)
-                return f
-            }
-            if k.isP(r#fn.X()) {
-                if !r#fn.Name().is("invoke") || x.Sym().Owner().is_nil() || (!x.Sym().Owner().Func()) {
-                    k.set_unsure(true)
-                    return f
-                }
-                calls = calls.push(check.Occurrences { lo: 1, hi: 1 })
-            } else {
-                f = k.node(r#fn.X(), f)
-            }
-        }
-        .Ident(r#fn) => {
-            if x.Invoke() && k.isP(r#fn.as_node()) {
-                calls = calls.push(check.Occurrences { lo: 1, hi: 1 })
-            } else if r#fn.Sym() == k.p() {
-                k.set_unsure(true)
-                return f
-            }
-        }
-        _ => {
-            let r#fn = t1_
-            f = k.node(r#fn, f)
-        }
-    }
-    let items = x.Args()
-    for i in 0i64..items.len() {
-        let a = items.at(i)
-        if k.isP(a) {
-            let (r, ok) = check.argRange(x, i)
-            if !ok {
-                k.set_unsure(true)
-                return f
-            }
-            calls = calls.push(r)
-        } else if check.isLambdaArg(a) && k.mentions(a) {
-            let l = syntax.LambdaPtr { h: gen.expect(a, typeid.T_syntax_LambdaPtr).d.to_u32() }
-            let (r, ok) = check.argRange(x, i)
-            let j = check.argIndex(x, i)
-            if (!ok) || (check.isInlineFun(x.Sym()) && check.crossinlineParam(x.Sym(), j)) || check.hasJump(l.Body().as_node()) {
-                k.set_unsure(true)
-                return f
-            }
-            let saved = k.tries()
-            k.set_tries(rt.Slice<check.TryCountPtr> {})
-            let r#in = k.block(l.Body(), check.FlowCount { live: true })
-            k.set_tries(saved)
-            if !r#in.live {
-                k.set_unsure(true)
-                return f
-            }
-            calls = calls.push(check.times(r#in.o, r))
-            k.throws(f.o.plus(check.times(r#in.o, r)))
-        } else {
-            f = k.node(a, f)
-        }
-        if k.unsure() || (!f.live) {
-            return f
-        }
-    }
-    for index in 0i64..calls.len() {
-        let c = calls.at(index)
-        f = f.plus(c)
-    }
-    let t = (syntax.ExprBasePtr { h: x.h }).Type()
-    if t.K == types.Nothing && (!t.N) {
-        k.throws(f.o)
-        return check.FlowCount {}
-    }
-    return f
-}
-
-// ret records a return from the function at count o.
-@overflow(wrap)
-pub fn InvocationCounterPtr.ret(k: check.InvocationCounterPtr, o: check.Occurrences) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let n = k.tries().len()
-    if n > 0 {
-        let t = k.tries().at(n - 1)
-        t.set_returns(t.returns().push(o))
-        return
-    }
-    k.set_exits(k.exits().push(o))
-}
-
-// loop counts loop n, while (cond) body or do body while (cond), or a
-// for loop without cond, whose range doesn't read p.
-@overflow(wrap)
-pub fn InvocationCounterPtr.r#loop(k: check.InvocationCounterPtr, n: rt.Iface, cond: rt.Iface, body: syntax.BlockPtr, do: bool, f: check.FlowCount) -> check.FlowCount needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let f = f
-    // while (true) is a loop as any to kotlinc, whose graph has the
-    // condition's false branch: it may not run (KT-64500).
-    if check.hasJump(body.as_node()) || check.hasJump(cond) || (do && !cond.is_nil() && check.isTrue(check.unchecked(cond))) {
-        k.set_unsure(true)
-        return f
-    }
-    // One run of the body and the condition after it, from no calls.
-    let saved = k.exits()
-    let one = k.node(cond, k.block(body, check.FlowCount { live: true }))
-    if do {
-        one = k.block(body, check.FlowCount { live: true })
-        one = k.node(cond, one)
-    }
-    k.set_exits(saved)
-    if (!one.live) || k.unsure() {
-        k.set_unsure(true)
-        return f
-    }
-    if do {
-        // The body runs at least once.
-        f = f.plus(one.o)
+/// Judges a parameter that is the receiver of a call.
+priv fn InPlaceUses.find_in_receiver(mut uses: InPlaceUses, x: syntax.CallPtr, f: syntax.MemberPtr, runs_in_place: bool) needs { rt.Go } {
+    let called = x.Sym()
+    if f.Safe() || called.is_nil() {
+        uses.unclear(f.X())
+    } else if check.is_invoke(x, f) {
+        if !runs_in_place { uses.leak(f.X()) }
+    } else if called.Ext() && called.Recv().IsFunc() {
+        // Its contract may say that it calls its receiver in place, which isn't read.
+        uses.unclear(f.X())
     } else {
-        f = k.node(cond, f)
-    }
-    if one.o.hi > 0 {
-        f.o.hi = 2
-    }
-    k.throws(f.o)
-    return f
-}
-
-// try counts try x: its catch blocks may start at any count reached in
-// its body, and its finally block runs on the paths that leave it,
-// adding its calls to those that complete or return.
-@overflow(wrap)
-pub fn InvocationCounterPtr.r#try(k: check.InvocationCounterPtr, x: syntax.TryPtr, f: check.FlowCount) -> check.FlowCount needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let fin: check.Occurrences = check.Occurrences {}
-    if !x.Finally().is_nil() {
-        if check.hasJump(x.Finally().as_node()) {
-            k.set_unsure(true)
-            return f
-        }
-        let saved = k.tries()
-        k.set_tries(rt.Slice<check.TryCountPtr> {})
-        let ff = k.block(x.Finally(), check.FlowCount { live: true })
-        k.set_tries(saved)
-        if !ff.live {
-            k.set_unsure(true)
-            return f
-        }
-        fin = ff.o
-    }
-    let t = check.TryCountPtr.new_(check.TryCount { hi: f.o.hi })
-    k.set_tries(k.tries().push(t))
-    let body = k.block(x.Body(), f)
-    if body.live {
-        t.set_hi(rt.max_i8(t.hi(), body.o.hi))
-    }
-    let out = body
-    let entry = check.FlowCount { live: true, o: check.Occurrences { lo: f.o.lo, hi: t.hi() } }
-    let items = x.Catches()
-    for index in 0i64..items.len() {
-        let c = items.at(index)
-        out = out.join(k.block(c.Body(), entry))
-    }
-    k.set_tries(k.tries().sub(0, k.tries().len() - 1))
-    if k.unsure() {
-        return f
-    }
-    // What the catch blocks don't catch leaves through the finally block.
-    k.throws((check.Occurrences { lo: 0, hi: t.hi() }).plus(fin))
-    let items = t.returns()
-    for index in 0i64..items.len() {
-        let r = items.at(index)
-        k.ret(r.plus(fin))
-    }
-    return out.plus(fin)
-}
-
-// hasJump reports whether n has a return, break or continue, or a lambda
-// that isn't inlined: code whose paths kc doesn't follow.
-@overflow(wrap)
-pub fn hasJump(n: rt.Iface) -> bool needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let frame_ = rt.frame(1)
-    defer { rt.unframe(frame_) }
-    let found = rt.Ptr.at<bool>(frame_.at, false)
-    syntax.Inspect(n, { n => check.hasJump_visit(found, n) })
-    return found.get()
-}
-
-@overflow(wrap)
-pub fn hasJump_visit(found: rt.Ptr<bool>, m: rt.Iface) -> bool needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    match syntax.node(m) {
-        .Jump(m) => {
-            found.set(found.get() || m.Kind() != syntax.THROW)
-        }
-        .Lambda(_) => {
-            return false
-        }
-        _ => {}
-    }
-    return !found.get()
-}
-
-@overflow(wrap)
-pub fn Occurrences.plus(o: check.Occurrences, p: check.Occurrences) -> check.Occurrences needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    return check.Occurrences { lo: rt.min_i8(o.lo + p.lo, 2i8), hi: rt.min_i8(o.hi + p.hi, 2i8) }
-}
-
-@overflow(wrap)
-pub fn FlowCount.plus(f: check.FlowCount, o: check.Occurrences) -> check.FlowCount needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    if !f.live {
-        return f
-    }
-    return check.FlowCount { live: true, o: f.o.plus(o) }
-}
-
-// isP reports whether e reads p.
-@overflow(wrap)
-pub fn InvocationCounterPtr.isP(k: check.InvocationCounterPtr, e: rt.Iface) -> bool needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let (id, ok) = syntax.IdentPtr.narrow(check.unchecked(e))
-    return ok && id.Sym() == k.p() && id.Member().is_nil() && id.Call().is_nil()
-}
-
-// argRange returns how many times call x calls its argument k in place:
-// by its function's contract, or any number of times as an inline
-// function's inline parameter. ok is false if it doesn't call it in place.
-@overflow(wrap)
-pub fn argRange(x: syntax.CallPtr, k: i64) -> (check.Occurrences, bool) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let r: check.Occurrences = check.Occurrences {}
-    let ok: bool = false
-    let i = check.argIndex(x, k)
-    if i < 0 {
-        return (check.Occurrences {}, false)
-    }
-    let f = x.Sym()
-    if check.argRange_at(i, f.Once()) {
-        return (check.Occurrences { lo: 1, hi: 1 }, true)
-    } else if check.argRange_at(i, f.AtLeastOnce()) {
-        return (check.Occurrences { lo: 1, hi: 2 }, true)
-    } else if check.argRange_at(i, f.AtMostOnce()) {
-        return (check.Occurrences { lo: 0, hi: 1 }, true)
-    } else if check.argRange_at(i, f.InPlace()) {
-        return (check.Occurrences { lo: 0, hi: 2 }, true)
-    } else if check.isInlineFun(f) && check.inlineParam(f, i) && (!check.crossinlineParam(f, i)) {
-        return (check.Occurrences { lo: 0, hi: 2 }, true)
-    }
-    return (check.Occurrences {}, false)
-}
-
-@overflow(wrap)
-pub fn argRange_at(i: i64, bs: rt.Slice<bool>) -> bool needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    return i < bs.len() && bs.at(i)
-}
-
-@overflow(wrap)
-pub fn isLambdaArg(a: rt.Iface) -> bool needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let (l, ok) = syntax.LambdaPtr.narrow(a)
-    return ok && l.Ref().is_nil()
-}
-
-// argIndex returns the index of the parameter of x.Sym that call x
-// passes its argument k to, or -1.
-@overflow(wrap)
-pub fn argIndex(x: syntax.CallPtr, k: i64) -> i64 needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let f = x.Sym()
-    if f.is_nil() || x.SAM() || x.Literal() || !x.Ctor().is_nil() || x.Invoke() {
-        return -1i64
-    }
-    let i = k
-    if !x.ArgMap().is_nil() {
-        if k >= x.ArgMap().len() {
-            return -1i64
-        }
-        i = x.ArgMap().at(k)
-    } else if k < x.Names().len() && !rt.Str.eq(x.Names().at(k), rt.Str { v: 0 }) {
-        i = -1
-        let items = f.Params()
-        for j in 0i64..items.len() {
-            let p = items.at(j)
-            if rt.Str.eq(p.Name(), x.Names().at(k)) {
-                i = j
-            }
-        }
-    }
-    if i < 0 || i >= f.Params().len() {
-        return -1i64
-    }
-    return i
-}
-
-// crossinlineParam reports whether parameter i of inline function f is
-// crossinline.
-@overflow(wrap)
-pub fn crossinlineParam(f: types.FunSymPtr, i: i64) -> bool needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    if syntax.node(f.Decl()) is .FunDecl(d) {
-        return i < d.Params().len() && d.Params().at(i).Crossinline()
-    }
-    return !f.Declared().is_nil() && i < f.Declared().Crossinline().len() && f.Declared().Crossinline().at(i)
-}
-
-// times returns the calls of a lambda's body, o, when the lambda runs r
-// times.
-@overflow(wrap)
-pub fn times(o: check.Occurrences, r: check.Occurrences) -> check.Occurrences needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    if o.hi == 0 {
-        return o
-    }
-    let t1_ = r
-    if check.Occurrences.same(t1_, check.Occurrences { lo: 1, hi: 1 }) {
-        return o
-    } else if check.Occurrences.same(t1_, check.Occurrences { lo: 0, hi: 1 }) {
-        return check.Occurrences { lo: 0, hi: o.hi }
-    } else if check.Occurrences.same(t1_, check.Occurrences { lo: 1, hi: 2 }) {
-        return check.Occurrences { lo: o.lo, hi: 2 }
-    }
-    return check.Occurrences { lo: 0, hi: 2 }
-}
-
-// hasBreak reports whether body has a break out of loop.
-@overflow(wrap)
-pub fn hasBreak(body: rt.Iface, r#loop: rt.Iface) -> bool needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let frame_ = rt.frame(4)
-    defer { rt.unframe(frame_) }
-    let found = rt.Ptr.at<bool>(frame_.at, false)
-    syntax.Inspect(body, { n => check.hasBreak_visit(r#loop, found, n) })
-    return found.get()
-}
-
-@overflow(wrap)
-pub fn hasBreak_visit(r#loop: rt.Iface, found: rt.Ptr<bool>, n: rt.Iface) -> bool needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    if syntax.node(n) is .Jump(j) && j.Kind() == syntax.BREAK && rt.iface_eq(j.Loop(), r#loop) {
-        found.set(true)
-    }
-    return !found.get()
-}
-
-// node scans node, code that runs in place if valid.
-@overflow(wrap)
-pub fn InPlaceScanPtr.node(s: check.InPlaceScanPtr, node: rt.Iface, valid: bool) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    syntax.Inspect(node, { n => check.InPlaceScanPtr_node_visit(s, valid, n) })
-}
-
-@overflow(wrap)
-pub fn InPlaceScanPtr_node_visit(s: check.InPlaceScanPtr, valid: bool, n: rt.Iface) -> bool needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    match syntax.node(n) {
-        .VarStmt(n) => {
-            s.mark(n.Init())
-            s.mark(n.Delegate())
-        }
-        .Assign(n) => {
-            if n.Op() == syntax.ASSIGN {
-                s.mark(n.Value())
-            }
-        }
-        .Jump(n) => {
-            if n.Kind() == syntax.RETURN {
-                s.mark(n.X())
-            }
-        }
-        .Call(n) => {
-            s.call(n, valid)
-        }
-        .Lambda(n) => {
-            let (a, isArg) = s.args().get2(n)
-            if !n.Ref().is_nil() {
-                s.doubt(n.as_node())
-            } else if isArg {
-                // A crossinline lambda doesn't run in place.
-                s.block(n.Body(), valid && a.inPlace && (!a.crossinline))
-            } else {
-                s.block(n.Body(), false)
-            }
-            return false
-        }
-        .LocalFun(n) => {
-            let items = n.Decl().Params()
-            for index in 0i64..items.len() {
-                let p = items.at(index)
-                if !p.Default().is_nil() {
-                    s.node(p.Default(), false)
-                }
-            }
-            s.block(n.Decl().Body(), false)
-            if !n.Decl().ExprBody().is_nil() {
-                s.node(n.Decl().ExprBody(), false)
-            }
-            return false
-        }
-        .ObjectExpr(n) => {
-            s.class(n.Decl())
-            return false
-        }
-        .LocalClass(n) => {
-            s.class(n.Decl())
-            return false
-        }
-        _ => {}
-    }
-    return true
-}
-
-// mark records a leak of the parameter that e reads, if any.
-@overflow(wrap)
-pub fn InPlaceScanPtr.mark(s: check.InPlaceScanPtr, e: rt.Iface) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let id = s.param(e)
-    if !id.is_nil() {
-        let t1_ = s.leaks().get(id.Sym()).push(id.P())
-        s.leaks().set(id.Sym(), t1_)
+        uses.leak(f.X())
     }
 }
 
-// call scans the receiver and the arguments of call x.
-@overflow(wrap)
-pub fn InPlaceScanPtr.call(s: check.InPlaceScanPtr, x: syntax.CallPtr, valid: bool) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let items = x.Args()
-    for k in 0i64..items.len() {
-        let a = items.at(k)
-        if syntax.node(a) is .Lambda(l) {
-            let (_, r#in) = check.argRange(x, k)
-            let i = check.argIndex(x, k)
-            let t2_ = i >= 0 && check.isInlineFun(x.Sym())
-            let t3_ = t2_ && check.crossinlineParam(x.Sym(), i)
-            s.args().set(l, check.LambdaArg { inPlace: r#in, crossinline: t3_ })
-        }
-    }
-    if syntax.node(x.Fun()) is .Lambda(l) && x.Invoke() {
-        s.doubt(l.as_node())
-    }
-    let items = x.Ctx()
-    for index in 0i64..items.len() {
-        let a = items.at(index)
-        if !s.param(a).is_nil() {
-            s.doubt(a)
-        }
-    }
-    // The receiver: invoke's is called exactly once.
-    let t7_ = x.Fun()
-    loop {
-        match syntax.node(t7_) {
-            .Member(f) => {
-                if s.param(f.X()).is_nil() {
-                    break
-                }
-                if f.Safe() || x.Sym().is_nil() {
-                    s.doubt(f.X())
-                } else if f.Name().is("invoke") && !x.Sym().Owner().is_nil() && x.Sym().Owner().Func() {
-                    if !valid {
-                        s.mark(f.X())
-                    }
-                } else if x.Sym().Ext() && x.Sym().Recv().IsFunc() {
-                    // Its contract may call its receiver in place, which kc
-                    // doesn't read.
-                    s.doubt(f.X())
-                } else {
-                    s.mark(f.X())
-                }
-            }
-            _ => {
-                if x.Invoke() && !s.param(x.Fun()).is_nil() && (!valid) {
-                    s.mark(x.Fun())
-                }
-            }
-        }
-        break
-    }
-    let items = x.Args()
-    for k in 0i64..items.len() {
-        let a = items.at(k)
-        if s.param(a).is_nil() {
-            continue
-        }
-        if x.Sym().is_nil() && x.Ctor().is_nil() {
-            s.doubt(a)
-            continue
-        }
-        let (_, ok) = check.argRange(x, k)
-        if (!ok) || (!valid) {
-            s.mark(a)
-        }
-    }
+/// The parameter that `e` is, if it is one of those that are judged, and where.
+priv fn InPlaceUses.read_by(uses: InPlaceUses, e: rt.Iface) -> Option<(u64, syntax.Pos)> needs { rt.Go } {
+    if e.is_nil() { return .None }
+    let .Ident(id) = syntax.node(check.unchecked(e)) else { return .None }
+    if !id.Member().is_nil() || !id.Call().is_nil() { return .None }
+    let index = uses.index_of(id.Sym())?
+    .Some((index, id.P()))
 }
 
-// doubt marks the parameters node mentions as ones kc can't judge.
-@overflow(wrap)
-pub fn InPlaceScanPtr.doubt(s: check.InPlaceScanPtr, node: rt.Iface) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    syntax.Inspect(node, { n => check.InPlaceScanPtr_doubt_visit(s, n) })
+priv fn InPlaceUses.index_of(uses: InPlaceUses, symbol: types.VarSymPtr) -> Option<u64> needs { rt.Go } {
+    if symbol.is_nil() { return .None }
+    for i in 0..uses.parameters.len() {
+        if uses.parameters[i].parameter.Sym() == symbol { return .Some(i) }
+    }
+    .None
 }
 
-@overflow(wrap)
-pub fn InPlaceScanPtr_doubt_visit(s: check.InPlaceScanPtr, n: rt.Iface) -> bool needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let (id, ok) = syntax.IdentPtr.narrow(n)
-    if ok && !id.Sym().is_nil() {
-        let (_, ok) = s.params().get2(id.Sym())
-        if ok {
-            s.unsure().set(id.Sym(), true)
-        }
-    }
-    return true
+/// Notes that `e` escapes, if it is a parameter.
+priv fn InPlaceUses.leak(mut uses: InPlaceUses, e: rt.Iface) needs { rt.Go } {
+    if uses.read_by(e) is .Some((index, at)) { uses.parameters[index].leaks.push(at) }
 }
 
-// class scans local class or object d, whose code doesn't run in place;
-// its properties' initializers and delegates leak what they read.
-@overflow(wrap)
-pub fn InPlaceScanPtr.class(s: check.InPlaceScanPtr, d: syntax.ClassDeclPtr) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let items = d.Members()
-    for index in 0i64..items.len() {
-        let m = items.at(index)
-        if syntax.node(m) is .PropDecl(p) {
-            s.mark(p.Init())
-        }
-    }
-    syntax.InspectClass(d, { n => check.InPlaceScanPtr_class_visit(s, n) })
-}
-
-@overflow(wrap)
-pub fn InPlaceScanPtr_class_visit(s: check.InPlaceScanPtr, n: rt.Iface) -> bool needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    s.node(n, false)
-    return false
-}
-
-// param returns the parameter that e reads, if one of s's.
-@overflow(wrap)
-pub fn InPlaceScanPtr.param(s: check.InPlaceScanPtr, e: rt.Iface) -> syntax.IdentPtr needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    if e.is_nil() {
-        return syntax.IdentPtr {}
-    }
-    let (id, ok) = syntax.IdentPtr.narrow(check.unchecked(e))
-    if (!ok) || id.Sym().is_nil() || !id.Member().is_nil() || !id.Call().is_nil() {
-        return syntax.IdentPtr {}
-    }
-    let (_, ok) = s.params().get2(id.Sym())
-    if !ok {
-        return syntax.IdentPtr {}
-    }
-    return id
+/// Notes that the parameters in `n` can't be judged.
+priv fn InPlaceUses.unclear(mut uses: InPlaceUses, n: rt.Iface) needs { rt.Go } {
+    syntax.Inspect(n, { n =>
+        if syntax.node(n) is .Ident(id) && uses.index_of(id.Sym()) is .Some(index) { uses.parameters[index].is_unclear = true }
+        true
+    })
 }

@@ -1,0 +1,408 @@
+/// Counts how often a function calls one of its parameters.
+namespace check
+
+/// How often code calls a parameter: from `least` to `most` times. 2 stands for any higher number too.
+@derive(Copy, Eq)
+pub struct InvocationCount { least: i8 = 0, most: i8 = 0 }
+
+priv const NEVER: InvocationCount = InvocationCount { least: 0, most: 0 }
+priv const ONCE: InvocationCount = InvocationCount { least: 1, most: 1 }
+priv const AT_MOST_ONCE: InvocationCount = InvocationCount { least: 0, most: 1 }
+priv const AT_LEAST_ONCE: InvocationCount = InvocationCount { least: 1, most: 2 }
+priv const ANY_NUMBER: InvocationCount = InvocationCount { least: 0, most: 2 }
+
+/// The count that the name of a Kotlin `InvocationKind` stands for.
+pub fn InvocationCount.of_kind(name: rt.Str) -> Option<InvocationCount> needs { rt.Go } {
+    if name.is("EXACTLY_ONCE") { return .Some(ONCE) }
+    if name.is("AT_MOST_ONCE") { return .Some(AT_MOST_ONCE) }
+    if name.is("AT_LEAST_ONCE") { return .Some(AT_LEAST_ONCE) }
+    if name.is("UNKNOWN") { return .Some(ANY_NUMBER) }
+    .None
+}
+
+/// The name of the `InvocationKind` for a count, as in kotlinc's message.
+pub fn InvocationCount.kind(n: InvocationCount) -> rt.Str needs { rt.Go } {
+    if n == ONCE { return rt.text("EXACTLY_ONCE") }
+    if n.most < 2 { return rt.text("AT_MOST_ONCE") }
+    if n.least > 0 { rt.text("AT_LEAST_ONCE") } else { rt.text("UNKNOWN") }
+}
+
+pub fn InvocationCount.is_within(n: InvocationCount, range: InvocationCount) -> bool { range.least <= n.least && n.most <= range.most }
+
+/// The count after one of two paths.
+priv fn InvocationCount.or(n: InvocationCount, other: InvocationCount) -> InvocationCount {
+    InvocationCount { least: std.num.min(n.least, other.least), most: std.num.max(n.most, other.most) }
+}
+
+/// The count after two pieces of code that run one after the other.
+priv fn InvocationCount.then(n: InvocationCount, next: InvocationCount) -> InvocationCount {
+    InvocationCount { least: std.num.min(n.least + next.least, 2), most: std.num.min(n.most + next.most, 2) }
+}
+
+/// The count after code that runs `runs` times.
+priv fn InvocationCount.repeated(n: InvocationCount, runs: InvocationCount) -> InvocationCount {
+    if n.most == 0 || runs == ONCE { return n }
+    if runs == AT_MOST_ONCE { return InvocationCount { least: 0, most: n.most } }
+    InvocationCount { least: if runs == AT_LEAST_ONCE { n.least } else { 0 }, most: 2 }
+}
+
+/// Where the count stands at a place in the code, and whether the code gets there.
+@derive(Copy)
+priv struct Reached { is_live: bool = true, count: InvocationCount = InvocationCount {} }
+
+priv const NOWHERE: Reached = Reached { is_live: false }
+
+priv fn Reached.or(a: Reached, b: Reached) -> Reached {
+    if !a.is_live { return b }
+    if !b.is_live { return a }
+    Reached { count: a.count.or(b.count) }
+}
+
+priv fn Reached.then(a: Reached, next: InvocationCount) -> Reached { if a.is_live { Reached { count: a.count.then(next) } } else { a } }
+
+/// The `try` around the code that is counted.
+@derive(Copy)
+priv struct AroundTry {
+    /// The highest count at which the code in it may throw.
+    most: i8
+    /// The counts at its returns.
+    returns: Option<InvocationCount> = .None
+}
+
+/// Its functions give no result where the calls can't be counted.
+priv struct InvocationCounter {
+    parameter: types.VarSymPtr
+    /// The counts at the returns outside of a `try`.
+    returns: Option<InvocationCount> = .None
+    around: Option<AroundTry> = .None
+}
+
+/// How often `body` calls `parameter` on the paths that return normally, unless that can't be counted.
+pub fn count_invocations(body: syntax.BlockPtr, parameter: types.VarSymPtr) -> Option<InvocationCount> needs { rt.Go } {
+    let counter = InvocationCounter { parameter: parameter }
+    let end = counter.statements(body.Stmts(), Reached {})?
+    if end.is_live { counter.returns = either(counter.returns, end.count) }
+    if counter.returns.is_some() { return counter.returns }
+    // To kotlinc, a function that never returns normally and never uses the parameter doesn't call it, as its count
+    // takes the paths that throw too. That is certain only if the body ends in a throw or a call like TODO().
+    let statements = body.Stmts()
+    if statements.len() == 0 { return .None }
+    let .ExprStmt(last) = syntax.node(statements.at(statements.len() - 1)) else { return .None }
+    if !last.X().is_nil() && never_ends(last.X()) && !counter.is_used_in(body.as_node()) { .Some(NEVER) } else { .None }
+}
+
+priv fn either(counts: Option<InvocationCount>, count: InvocationCount) -> Option<InvocationCount> {
+    if counts is .Some(other) { .Some(other.or(count)) } else { .Some(count) }
+}
+
+/// Whether an expression has the type `Nothing`.
+priv fn never_ends(x: rt.Iface) -> bool needs { rt.Go } {
+    let t = gen.m_Type(x)
+    t.K == types.Nothing && !t.N
+}
+
+priv fn InvocationCounter.is_used_in(k: InvocationCounter, n: rt.Iface) -> bool needs { rt.Go } {
+    let parameter = k.parameter
+    let found = false
+    syntax.Inspect(n, { n =>
+        if syntax.node(n) is .Ident(id) && id.Sym() == parameter { found = true }
+        !found
+    })
+    found
+}
+
+/// Whether `e` is the parameter.
+priv fn InvocationCounter.is_parameter(k: InvocationCounter, e: rt.Iface) -> bool needs { rt.Go } {
+    syntax.node(check.unchecked(e)) is .Ident(id) && id.Sym() == k.parameter && id.Member().is_nil() && id.Call().is_nil()
+}
+
+/// Notes that the code may throw at a count. The `catch` blocks of the `try` around it may then run.
+priv fn InvocationCounter.may_throw(mut k: InvocationCounter, count: InvocationCount) {
+    if k.around is .Some(around) { k.around = .Some(AroundTry { most: std.num.max(around.most, count.most), returns: around.returns }) }
+}
+
+priv fn InvocationCounter.may_return(mut k: InvocationCounter, count: InvocationCount) {
+    if k.around is .Some(around) { k.around = .Some(AroundTry { most: around.most, returns: either(around.returns, count) }) } else { k.returns = either(k.returns, count) }
+}
+
+priv fn InvocationCounter.statements(mut k: InvocationCounter, statements: rt.Slice<rt.Iface>, start: Reached) -> Option<Reached> needs { rt.Go } {
+    let reached = start
+    for i in 0..statements.len() {
+        if !reached.is_live { break }
+        reached = k.node(statements.at(i), reached)?
+    }
+    .Some(reached)
+}
+
+priv fn InvocationCounter.block(mut k: InvocationCounter, block: syntax.BlockPtr, start: Reached) -> Option<Reached> needs { rt.Go } {
+    if block.is_nil() { .Some(start) } else { k.statements(block.Stmts(), start) }
+}
+
+/// The count after a statement or an expression.
+priv fn InvocationCounter.node(mut k: InvocationCounter, n: rt.Iface, start: Reached) -> Option<Reached> needs { rt.Go } {
+    if !start.is_live { return .Some(start) }
+    k.may_throw(start.count)
+    if !k.is_used_in(n) {
+        k.note_exits(n, start.count)?
+        return .Some(Reached { is_live: may_end(n), count: start.count })
+    }
+    match syntax.node(n) {
+        .Block(n) => k.block(n, start)
+        .ExprStmt(n) => k.node(n.X(), start)
+        .VarStmt(n) => if n.Delegate().is_nil() { k.node(n.Init(), start) } else { .None }
+        .Assign(n) => {
+            if !n.Stmts().is_nil() { return .None }
+            let target = k.node(n.Target(), start)?
+            k.node(n.Value(), target)
+        }
+        .Checked(n) => k.node(n.X(), start)
+        .Ident(_) => .Some(start)
+        .If(n) => {
+            let condition = k.node(n.Cond(), start)?
+            let then = k.block(n.Then(), condition)?
+            .Some(then.or(k.block(n.Else(), condition)?))
+        }
+        .When(n) => k.when(n, start)
+        .Binary(n) => {
+            if !n.Call().is_nil() { return .None }
+            let left = k.node(n.X(), start)?
+            let right = k.node(n.Y(), left)?
+            let may_skip_right = n.Op() == syntax.AND || n.Op() == syntax.OR || n.Op() == syntax.ELVIS
+            .Some(if may_skip_right { left.or(right) } else { right })
+        }
+        .Call(n) => k.call(n, start)
+        .Jump(n) => {
+            let value = k.node(n.X(), start)?
+            if n.Kind() == syntax.RETURN && n.Lambda().is_nil() && n.Label().is_empty() { k.may_return(value.count) } else if n.Kind() == syntax.THROW { k.may_throw(value.count) } else { return .None }
+            .Some(NOWHERE)
+        }
+        .While(n) => k.repeated(n.Cond(), n.Body(), n.Do(), start)
+        .For(n) => {
+            if !n.IterVar().is_nil() || !n.HasNextX().is_nil() || k.is_used_in(n.Range()) { return .None }
+            k.repeated(rt.Iface {}, n.Body(), false, start)
+        }
+        .Try(n) => k.try_block(n, start)
+        _ => .None
+    }
+}
+
+/// Notes where code that doesn't use the parameter returns. `node` has noted that it may throw.
+priv fn InvocationCounter.note_exits(mut k: InvocationCounter, n: rt.Iface, count: InvocationCount) -> Option<()> needs { rt.Go } {
+    let has_label = false
+    syntax.Inspect(n, { n =>
+        match syntax.node(n) {
+            .LocalFun(_) | .ObjectExpr(_) | .LocalClass(_) => { return false }
+            .Lambda(n) => { return n.Inline() && !n.Crossinline() && n.Ref().is_nil() }
+            .Jump(n) => {
+                if n.Kind() == syntax.RETURN && n.Lambda().is_nil() {
+                    if !n.Label().is_empty() { has_label = true }
+                    k.may_return(count)
+                }
+            }
+            _ => {}
+        }
+        true
+    })
+    if has_label { .None } else { .Some(()) }
+}
+
+/// Whether the code after `n`, which doesn't use the parameter, may run.
+priv fn may_end(n: rt.Iface) -> bool needs { rt.Go } {
+    match syntax.node(n) {
+        .Block(n) => {
+            if n.is_nil() { return true }
+            for i in 0..n.Stmts().len() { if !may_end(n.Stmts().at(i)) { return false } }
+            true
+        }
+        .ExprStmt(n) => may_end(n.X())
+        .VarStmt(n) => may_end(n.Init())
+        .Assign(n) => may_end(n.Value())
+        .While(n) => !n.Infinite() && (!check.isTrue(check.unchecked(n.Cond())) || check.hasBreak(n.Body().as_node(), n.as_node()))
+        .For(_) => true
+        .If(n) => may_end(n.Cond()) && (n.Else().is_nil() || may_end(n.Then().as_node()) || may_end(n.Else().as_node()))
+        .Try(n) => {
+            let ends = may_end(n.Body().as_node())
+            for i in 0..n.Catches().len() { ends = ends || may_end(n.Catches().at(i).Body().as_node()) }
+            ends && may_end(n.Finally().as_node())
+        }
+        _ => !gen.is_Pos_SetType_Type(n.t) || !never_ends(n)
+    }
+}
+
+/// The count after a `when` whose conditions don't use the parameter, and that has an `else` or covers every value.
+priv fn InvocationCounter.when(mut k: InvocationCounter, x: syntax.WhenPtr, start: Reached) -> Option<Reached> needs { rt.Go } {
+    let subject = k.node(x.Subject(), start)?
+    let branches = x.Branches()
+    let has_else = false
+    for i in 0..branches.len() {
+        let branch = branches.at(i)
+        has_else = has_else || branch.Else()
+        if k.is_used_in(branch.Guard()) { return .None }
+        for j in 0..branch.Conds().len() {
+            let condition = branch.Conds().at(j)
+            if k.is_used_in(condition.X) || !condition.Call.is_nil() && k.is_used_in(condition.Call.as_node()) { return .None }
+        }
+    }
+    if !has_else && x.NoMatch().is_empty() { return .None }
+    let end = NOWHERE
+    for i in 0..branches.len() { end = end.or(k.block(branches.at(i).Body(), subject)?) }
+    .Some(end)
+}
+
+/// The count after a call: that of its receiver and its arguments, and then its own calls of the parameter.
+priv fn InvocationCounter.call(mut k: InvocationCounter, x: syntax.CallPtr, start: Reached) -> Option<Reached> needs { rt.Go } {
+    if !x.Value().is_nil() || x.Sym().is_nil() && x.Ctor().is_nil() { return .None }
+    for i in 0..x.Ctx().len() { if k.is_used_in(x.Ctx().at(i)) { return .None } }
+    let reached = start
+    let own = NEVER
+    match syntax.node(x.Fun()) {
+        .Member(f) => {
+            if f.Safe() { return .None }
+            if !k.is_parameter(f.X()) { reached = k.node(f.X(), reached)? } else if check.is_invoke(x, f) { own = ONCE } else { return .None }
+        }
+        .Ident(f) => { if x.Invoke() && k.is_parameter(f.as_node()) { own = ONCE } else if f.Sym() == k.parameter { return .None } }
+        _ => { reached = k.node(x.Fun(), reached)? }
+    }
+    for i in 0..x.Args().len() {
+        let argument = x.Args().at(i)
+        if k.is_parameter(argument) {
+            own = own.then(check.invocations_of_argument(x, i)?)
+        } else if syntax.node(argument) is .Lambda(lambda) && lambda.Ref().is_nil() && k.is_used_in(argument) {
+            let count = k.lambda(x, i, lambda)?
+            own = own.then(count)
+            k.may_throw(reached.count.then(count))
+        } else { reached = k.node(argument, reached)? }
+        if !reached.is_live { return .Some(reached) }
+    }
+    reached = reached.then(own)
+    if never_ends(x.as_node()) {
+        k.may_throw(reached.count)
+        return .Some(NOWHERE)
+    }
+    .Some(reached)
+}
+
+/// How often argument `i` of the call `x`, a lambda, calls the parameter.
+priv fn InvocationCounter.lambda(mut k: InvocationCounter, x: syntax.CallPtr, i: i64, lambda: syntax.LambdaPtr) -> Option<InvocationCount> needs { rt.Go } {
+    let runs = check.invocations_of_argument(x, i)?
+    if check.is_for_crossinline(x, i) || has_jump(lambda.Body().as_node()) { return .None }
+    .Some(k.alone(lambda.Body())?.repeated(runs))
+}
+
+/// The count after a block that is judged without the `try` around it.
+priv fn InvocationCounter.alone(mut k: InvocationCounter, block: syntax.BlockPtr) -> Option<InvocationCount> needs { rt.Go } {
+    let around = k.around
+    k.around = .None
+    let end = k.block(block, Reached {})?
+    k.around = around
+    if end.is_live { .Some(end.count) } else { .None }
+}
+
+/// The count after a loop, one with a condition or a `for` whose range doesn't use the parameter.
+priv fn InvocationCounter.repeated(mut k: InvocationCounter, condition: rt.Iface, body: syntax.BlockPtr, is_do: bool, start: Reached) -> Option<Reached> needs { rt.Go } {
+    // `while (true)` is a loop like any other to kotlinc: its body may not run (KT-64500).
+    if is_do && !condition.is_nil() && check.isTrue(check.unchecked(condition)) || has_jump(body.as_node()) || has_jump(condition) { return .None }
+    let returns = k.returns
+    let after_body = k.block(body, Reached {})?
+    let one = k.node(condition, after_body)?
+    k.returns = returns
+    if !one.is_live { return .None }
+    let end = if is_do { start.then(one.count) } else { k.node(condition, start)? }
+    if one.count.most > 0 { end.count.most = 2 }
+    k.may_throw(end.count)
+    .Some(end)
+}
+
+/// The count after a `try`. Its `catch` blocks may start at any count that its body reaches, and its `finally` block
+/// runs on every path that leaves it.
+priv fn InvocationCounter.try_block(mut k: InvocationCounter, x: syntax.TryPtr, start: Reached) -> Option<Reached> needs { rt.Go } {
+    let finally = NEVER
+    if !x.Finally().is_nil() {
+        if has_jump(x.Finally().as_node()) { return .None }
+        finally = k.alone(x.Finally())?
+    }
+    let outer = k.around
+    k.around = .Some(AroundTry { most: start.count.most })
+    let end = k.block(x.Body(), start)?
+    if end.is_live { k.may_throw(end.count) }
+    let caught = Reached { count: InvocationCount { least: start.count.least, most: k.around?.most } }
+    for i in 0..x.Catches().len() { end = end.or(k.block(x.Catches().at(i).Body(), caught)?) }
+    let left = k.around?
+    k.around = outer
+    // What the `catch` blocks don't catch leaves through the `finally` block.
+    k.may_throw((InvocationCount { least: 0, most: left.most }).then(finally))
+    if left.returns is .Some(returns) { k.may_return(returns.then(finally)) }
+    .Some(end.then(finally))
+}
+
+/// Whether `n` has a `return`, `break` or `continue`, but not in a lambda.
+priv fn has_jump(n: rt.Iface) -> bool needs { rt.Go } {
+    let found = false
+    syntax.Inspect(n, { n =>
+        match syntax.node(n) {
+            .Jump(n) => { if n.Kind() != syntax.THROW { found = true } }
+            .Lambda(_) => { return false }
+            _ => {}
+        }
+        !found
+    })
+    found
+}
+
+/// Whether `body` has a `break` out of `loop_`.
+pub fn hasBreak(body: rt.Iface, loop_: rt.Iface) -> bool needs { rt.Go } {
+    let found = false
+    syntax.Inspect(body, { n =>
+        if syntax.node(n) is .Jump(jump) && jump.Kind() == syntax.BREAK && rt.iface_eq(jump.Loop(), loop_) { found = true }
+        !found
+    })
+    found
+}
+
+/// Whether the call `x` of the member `f` is `invoke` of a function type.
+pub fn is_invoke(x: syntax.CallPtr, f: syntax.MemberPtr) -> bool needs { rt.Go } {
+    f.Name().is("invoke") && !x.Sym().Owner().is_nil() && x.Sym().Owner().Func()
+}
+
+/// Whether an argument is written as a lambda, not as a callable reference.
+pub fn isLambdaArg(a: rt.Iface) -> bool needs { rt.Go } { syntax.node(a) is .Lambda(lambda) && lambda.Ref().is_nil() }
+
+/// How often the call `x` calls its argument `i` in place: what the contract of its function says, or any number of
+/// times for an inline parameter. None if it doesn't call it in place.
+pub fn invocations_of_argument(x: syntax.CallPtr, i: i64) -> Option<InvocationCount> needs { rt.Go } {
+    let index = parameter_of_argument(x, i)?
+    let f = x.Sym()
+    if is_set(f.Once(), index) { return .Some(ONCE) }
+    if is_set(f.AtLeastOnce(), index) { return .Some(AT_LEAST_ONCE) }
+    if is_set(f.AtMostOnce(), index) { return .Some(AT_MOST_ONCE) }
+    if is_set(f.InPlace(), index) || check.isInlineFun(f) && check.inlineParam(f, index) && !is_crossinline(f, index) { .Some(ANY_NUMBER) } else { .None }
+}
+
+/// Whether argument `i` of the call `x` is for a crossinline parameter.
+pub fn is_for_crossinline(x: syntax.CallPtr, i: i64) -> bool needs { rt.Go } {
+    let .Some(index) = parameter_of_argument(x, i) else { return false }
+    check.isInlineFun(x.Sym()) && is_crossinline(x.Sym(), index)
+}
+
+priv fn is_set(marks: rt.Slice<bool>, index: i64) -> bool needs { rt.Go } { index < marks.len() && marks.at(index) }
+
+priv fn is_crossinline(f: types.FunSymPtr, index: i64) -> bool needs { rt.Go } {
+    if syntax.node(f.Decl()) is .FunDecl(d) { return index < d.Params().len() && d.Params().at(index).Crossinline() }
+    !f.Declared().is_nil() && is_set(f.Declared().Crossinline(), index)
+}
+
+/// The index of the parameter that argument `i` of a call of a function is for.
+priv fn parameter_of_argument(x: syntax.CallPtr, i: i64) -> Option<i64> needs { rt.Go } {
+    let f = x.Sym()
+    if f.is_nil() || x.SAM() || x.Literal() || !x.Ctor().is_nil() || x.Invoke() { return .None }
+    let index = i
+    if !x.ArgMap().is_nil() {
+        if i >= x.ArgMap().len() { return .None }
+        index = x.ArgMap().at(i)
+    } else if i < x.Names().len() && !x.Names().at(i).is_empty() {
+        let name = x.Names().at(i)
+        index = -1
+        for k in 0..f.Params().len() { if f.Params().at(k).Name().eq(name) { index = k } }
+    }
+    if index >= 0 && index < f.Params().len() { .Some(index) } else { .None }
+}

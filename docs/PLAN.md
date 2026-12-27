@@ -330,6 +330,8 @@ that returns one. None has a fix planned yet.
   Measured on December 27, 2026 on the tests with a single file of JetBrains'
   diagnostics suite. It doesn't count missing or extra messages, and pairs can be
   matched wrongly where a kind of message occurs twice on neighboring lines.
+- `@A(Nope::name)` for a class `Nope` that doesn't exist: JetBrains' also says
+  "annotation argument must be a compile-time constant".
 
 **Refused, but valid**
 

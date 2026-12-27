@@ -11,7 +11,9 @@ fun main() {
     println(Outer.Inner())
     val star: Star? = null
     val every: Every? = null
-    println(star == null && every == null)
+    val left: Left? = null
+    val right: Right? = null
+    println(star == null && every == null && left == null && right == null)
 }
 // FILE: A.java
 public class A extends B.N {}
@@ -43,3 +45,9 @@ public interface Every extends Any1.N, Any1.O, Any2.N {}
 public interface Any1 extends Every.N, Any2.O, Every.O {}
 // FILE: Any2.java
 public interface Any2 extends Every.N, Any1.P, Any2.Q {}
+// FILE: Base.java
+public class Base<T> { public class Inner {} }
+// FILE: Left.java
+public class Left extends Right.Part { public class Part extends Base<Base.Inner> {} }
+// FILE: Right.java
+public class Right extends Left.Part { public class Part extends Base<Base.Inner> {} }

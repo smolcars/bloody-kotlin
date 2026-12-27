@@ -170,14 +170,40 @@ wrong until calls, overloads and lambdas are solved in the same system.
   for a `g` with a receiver, though the lambda has no parameters, and then crashes
   while it generates code. The engine refuses it.
 - A lambda can decide between an overload with an `Int.() -> String` and one with a
-  type variable that another argument makes a `(String) -> Any`. kotlinc checks the
-  body with an `Int` as `this` and still passes it as a `(String) -> Any`. It crashes
-  while it generates code for `{ val n: Int = this; n + 1 }`. The engine refuses such a
-  call when the receivers or parameters are others than the body was checked with.
+  type variable that another argument makes, say, a `(Int) -> Any`. As in K2 the lambda
+  then takes the receivers and the `it` of that type. The engine refuses it where the
+  body needs what it no longer gets. kotlinc accepts such a call, and then
+  - crashes while it generates code, as for `{ this + 1 }` here,
+  - makes a function with too many or too few parameters, which throws a
+    `ClassCastException`. It never adds a receiver that the body didn't see and never
+    drops the last context parameters,
+  - or reads a receiver of another number type as an `Int` and cuts it off:
+    `{ this + 1 }`, passed as a `Long.() -> Any`, gives 8 for 4294967303.
+
+  Of the 50 shapes with at most two inputs that the engine once refused here, kotlinc
+  compiles 31 into lambdas that can be called. The engine takes those now. The other 19
+  throw the exception.
 - `f { if (c) return@f; return@f first(empty()) }` can choose between a `() -> Int` and
-  a `() -> Unit?`. kotlinc accepts it, but refuses `return@f null ?: first(empty())`.
-  The engine refuses both, as kotlinc does when there is only one `f`: beside a
-  `return@f` without a value, a generic call has to be a Unit by itself.
+  a `() -> Unit?`. The engine refuses it, see the list below.
+
+## Has to work before calls are connected
+
+These valid programs are refused. The old checker accepts those marked "main".
+
+- [ ] main: `return@f first(empty())`, `return@f id(first(empty()))` and
+      `return@f (u ?: first(empty()))` for a `Unit?`, beside a `return@f` without a value
+      in a lambda that decides between a `() -> Int` and a `() -> Unit?`. kotlinc refuses
+      `return@f (null ?: first(empty()))`, which the old checker accepts. Which of them
+      kotlinc takes depends on the order in which it solves the variables.
+- [ ] The same with `if (c) first(empty()) else first(empty())`, which the old checker
+      doesn't compile either.
+- [ ] Lambdas whose parameters only the body determines, as in `buildList { add(1) }`.
+- [ ] Callable references, raw and dynamic types and `@NoInfer`, see "Left out for now".
+- [ ] A call with two lambdas, of which one is passed for a type variable and the other
+      decides between the overloads.
+- [ ] A lambda without a written type for a `F<*>` with a
+      `fun interface F<E : Comparable<E>>`, and one for a functional interface that was
+      read out of an `in` projection.
 
 ## Tests
 

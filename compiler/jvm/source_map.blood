@@ -1,0 +1,259 @@
+/// Which lines of which files a class's line numbers stand for, once inlining has copied
+/// code into it: a source map as JSR 45 describes it, the way kotlinc writes it.
+namespace jvm
+
+/// Lines of a file that follow each other, and the class's lines that stand for them.
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct LineRange {
+    /// The number of the file in the map, from 0.
+    pub file: i64 = 0
+    /// The first of the lines in the file.
+    pub source: i64 = 0
+    pub count: i64 = 1
+    /// The class's line that stands for the first one.
+    pub line: i64 = 0
+    /// The line of the call that the code was copied for, or 0.
+    pub call: i64 = 0
+}
+
+/// A file that a source map names, and the class made from it.
+pub struct MappedFile { pub name: Vec<u8>, pub path: Vec<u8> = [] }
+
+/// The first range has the lines of the class's own file.
+pub struct SourceMap { pub files: Vec<MappedFile> = [], pub ranges: Vec<LineRange> = [] }
+
+@derive(Copy, Eq, Show)
+pub enum SourceMapError { Header, File, Range, UnknownFile, NoKotlin }
+
+/// How many lines after its last one a class's last range can grow to.
+const REACH: i64 = 10
+
+/// The longest text that a constant can have, in bytes.
+const LONGEST_CONSTANT: u64 = 65535
+
+@overflow(wrap)
+priv fn LineRange.stands_for(r: LineRange, line: i64) -> bool { line >= r.line && line < r.line + r.count }
+
+/// Whether the range has a line of its file for a call, or can grow to it. `last` is the
+/// class's last line.
+@overflow(wrap)
+priv fn LineRange.takes(r: LineRange, source: i64, call: i64, last: i64) -> bool {
+    let limit = if r.stands_for(last) { r.count + REACH } else { r.count }
+    let after = source - r.source
+    r.call == call && after >= 0 && after < limit
+}
+
+/// The range for a line of a file that is copied for a call, and its place in the list: it is
+/// a new one if that is the list's end. As kotlinc's SourceMapper does, it takes the file's
+/// last or first range, but never the class's own.
+@overflow(wrap)
+pub fn range_for(ranges: [LineRange], file: i64, source: i64, call: i64) -> (u64, LineRange) {
+    let (first, last) = (Option<u64>.None, Option<u64>.None)
+    let end = 0i64
+    for i in 0..ranges.len() {
+        end = std.num.max(end, ranges[i].line + ranges[i].count - 1)
+        if i == 0 || ranges[i].file != file { continue }
+        if first is .None { first = .Some(i) }
+        last = .Some(i)
+    }
+    for place in [last, first] {
+        let i = place ?? { continue }
+        let r = ranges[i]
+        if !r.takes(source, call, end) { continue }
+        r.count = std.num.max(r.count, source - r.source + 1)
+        return (i, r)
+    }
+    (ranges.len(), LineRange { file: file, source: source, line: end + 1, call: call })
+}
+
+/// The last range that says what a line of the class stands for.
+pub fn range_of(ranges: [LineRange], line: i64) -> Option<LineRange> {
+    let found = Option<LineRange>.None
+    for r in ranges { if r.stands_for(line) { found = .Some(r) } }
+    found
+}
+
+/// The text of a source map: the files, and each one's ranges in the order they were made.
+/// Then the calls that the ranges were copied for, in kotlinc's own part.
+pub fn write_source_map(files: [MappedFile], ranges: [LineRange]) -> std.bytes.Bytes {
+    let own = files[0]
+    let ordered = Vec.with_capacity<LineRange>(ranges.len())
+    for file in 0..files.len() {
+        for r in ranges { if r.file == file.to_i64() { ordered.push(r) } }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("SMAP\n")
+    out.push_bytes(own.name)
+    out.push_str("\nKotlin\n*S Kotlin\n*F\n")
+    for i in 0..files.len() { write_file(mut out, i + 1, files[i]) }
+    out.push_str("*L\n")
+    for r in ordered { write_range(mut out, r.source, r.file + 1, r.count, r.line) }
+    if ordered.any({ r => r.call > 0 }) {
+        out.push_str("*S KotlinDebug\n*F\n")
+        write_file(mut out, 1, own)
+        out.push_str("*L\n")
+        for r in ordered { if r.call > 0 { write_call(mut out, r) } }
+    }
+    out.push_str("*E\n")
+    out
+}
+
+priv fn write_file(mut out: std.bytes.Bytes, number: u64, file: MappedFile) {
+    out.push_str("+ ")
+    out.push_u64(number)
+    out.push_byte(' ')
+    out.push_bytes(file.name)
+    out.push_byte('\n')
+    out.push_bytes(file.path)
+    out.push_byte('\n')
+}
+
+priv fn write_range(mut out: std.bytes.Bytes, source: i64, file: i64, count: i64, line: i64) {
+    out.push_i64(source)
+    out.push_byte('#')
+    out.push_i64(file)
+    write_count(mut out, count)
+    out.push_byte(':')
+    out.push_i64(line)
+    out.push_byte('\n')
+}
+
+/// Here the count is of the class's lines, all of which stand for the call.
+priv fn write_call(mut out: std.bytes.Bytes, r: LineRange) {
+    out.push_i64(r.call)
+    out.push_str("#1:")
+    out.push_i64(r.line)
+    write_count(mut out, r.count)
+    out.push_byte('\n')
+}
+
+priv fn write_count(mut out: std.bytes.Bytes, count: i64) {
+    if count == 1 { return }
+    out.push_byte(',')
+    out.push_i64(count)
+}
+
+/// Where the parts of a source map end that its annotation has as constants. No part ends
+/// inside a character.
+pub fn source_map_parts(text: [u8]) -> Vec<u64> {
+    let ends: Vec<u64> = []
+    let start = 0u64
+    while text.len() - start > LONGEST_CONSTANT {
+        let end = start + LONGEST_CONSTANT
+        while end > start && text[end] & 0xc0 == 0x80 { end -= 1 }
+        // Not a text at all, but it has to end somewhere.
+        if end == start { end = start + LONGEST_CONSTANT }
+        ends.push(end)
+        start = end
+    }
+    ends.push(text.len())
+    ends
+}
+
+@derive(Copy, Eq)
+priv enum Stratum { Kotlin, KotlinDebug, Other }
+
+@derive(Copy, Eq)
+priv enum Section { Files, Lines, Other }
+
+/// Reads the files and ranges of a source map's Kotlin part, and the calls of its
+/// KotlinDebug part.
+pub fn read_source_map(text: [u8]) -> SourceMap fails { SourceMapError } {
+    let lines = lines_of(text)
+    if lines.len() < 3 || lines[0].in_text(text) != b"SMAP" { fail .Header }
+    let map = SourceMap {}
+    let files = Map.new<i64, i64>()
+    let calls = Map.new<i64, i64>()
+    let (stratum, section) = (Stratum.Other, Section.Other)
+    let at = 3u64
+    while at < lines.len() {
+        let line = lines[at].in_text(text)
+        at += 1
+        if line.len() == 0 || line[0] == '*' {
+            section = if line == b"*F" { .Files } else if line == b"*L" { .Lines } else { .Other }
+            if line == b"*E" { stratum = .Other }
+            if line.starts_with(b"*S ") { stratum = Stratum.named(line[3..]) }
+            continue
+        }
+        match section {
+            .Files => {
+                let (number, file) = if line.starts_with(b"+ ") {
+                    // The path is on a line of its own.
+                    if at == lines.len() { fail .File }
+                    at += 1
+                    file_entry(line[2..], lines[at - 1].in_text(text))?
+                } else { file_entry(line, b"")? }
+                if stratum == .Kotlin {
+                    files.insert(number, map.files.len().to_i64())
+                    map.files.push(file)
+                }
+            }
+            .Lines => {
+                let r = range_entry(line)?
+                if stratum == .Kotlin {
+                    r.file = files.get(r.file) ?? { fail .UnknownFile }
+                    map.ranges.push(r)
+                } else if stratum == .KotlinDebug { calls.insert(r.line, r.source) }
+            }
+            .Other => ()
+        }
+    }
+    if map.files.is_empty() || map.ranges.is_empty() { fail .NoKotlin }
+    for i in 0..map.ranges.len() {
+        map.ranges[i].call = calls.get(map.ranges[i].line) ?? 0
+    }
+    map
+}
+
+priv fn Stratum.named(name: [u8]) -> Stratum {
+    let name = std.bytes.trim_ascii(name)
+    if name == b"Kotlin" { .Kotlin } else if name == b"KotlinDebug" { .KotlinDebug } else { .Other }
+}
+
+priv fn Span.in_text(s: Span, text: [u8]) -> [u8] from { text } { text[s.start.to_u64()..s.end.to_u64()] }
+
+priv fn lines_of(text: [u8]) -> Vec<Span> {
+    let lines: Vec<Span> = []
+    let start = 0u64
+    loop {
+        let end = std.bytes.find_byte(text, start, text.len(), '\n')
+        if end == text.len() { break }
+        let kept = if end > start && text[end - 1] == '\r' { end - 1 } else { end }
+        lines.push(Span { start: start.to_u32(), end: kept.to_u32() })
+        start = end + 1
+    }
+    lines.push(Span { start: start.to_u32(), end: text.len().to_u32() })
+    lines
+}
+
+/// Reads `number name`.
+priv fn file_entry(line: [u8], path: [u8]) -> (i64, MappedFile) fails { SourceMapError } {
+    let space = std.bytes.find_byte_opt(line, ' ') ?? { fail .File }
+    (number(line[0..space]) ?? { fail .File }, MappedFile { name: line[space + 1..].to_vec(), path: path.to_vec() })
+}
+
+/// Reads `source#file,count:line`, where the file and the count can be missing. In kotlinc's
+/// own part, the count is after the line.
+priv fn range_entry(line: [u8]) -> LineRange fails { SourceMapError } {
+    let r = LineRange { file: 1 }
+    let colon = std.bytes.find_byte_opt(line, ':') ?? { fail .Range }
+    let (source, target) = (line[0..colon], line[colon + 1..])
+    if std.bytes.find_byte_opt(source, ',') is .Some(comma) {
+        r.count = number(source[comma + 1..]) ?? { fail .Range }
+        source = source[0..comma]
+    }
+    if std.bytes.find_byte_opt(source, '#') is .Some(hash) {
+        r.file = number(source[hash + 1..]) ?? { fail .Range }
+        source = source[0..hash]
+    }
+    r.source = number(source) ?? { fail .Range }
+    if std.bytes.find_byte_opt(target, ',') is .Some(comma) {
+        r.count = number(target[comma + 1..]) ?? { fail .Range }
+        target = target[0..comma]
+    }
+    r.line = number(target) ?? { fail .Range }
+    r
+}
+
+priv fn number(digits: [u8]) -> Option<i64> { (try std.num.parse_i64_bytes(digits)).ok() }

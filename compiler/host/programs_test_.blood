@@ -8,70 +8,86 @@ pub struct Child { h: u32 = 0 }
 
 priv fn Child.ids(child: Child) -> [i64; 2] needs { rt.Go } { (rt.Ptr<[i64; 2]> { h: child.h }).get() }
 
+/// How a program ended and what it wrote. Without a problem its exit code was 0.
+@derive(Copy)
+pub struct Ended {
+    output: arena.Row<u8> = arena.Row<u8> {},
+    /// What it wrote for errors, if that is kept apart.
+    errors: arena.Row<u8> = arena.Row<u8> {},
+    problem: Option<failures.Failure> = .None,
+    /// Its time ran out.
+    is_late: bool = false,
+}
+
+/// The error of a call that gives a number below 0.
+priv fn done(operation: str, path: rt.Str, result: i64) -> i64 needs { rt.Go } fails { failures.Failure } {
+    if result < 0 { fail failures.Failure.joined([disk.Error { operation: operation.clone(), path: path.raw().to_vec(), reason: (-result).to_u64() }.message()]) }
+    result
+}
+
 /// Starts a program. Without `env` it gets this process's environment. The caller still owns the files.
-pub fn start(program: rt.Str, args: arena.Row<rt.Str>, env: arena.Row<rt.Str>, files: [i64; 3]) -> (Child, rt.Iface) needs { rt.Go } {
-    let (path, missing) = LookPath(program)
-    if !missing.is_nil() { return (Child {}, missing) }
+pub fn start(program: rt.Str, args: arena.Row<rt.Str>, env: arena.Row<rt.Str>, files: [i64; 3]) -> Child needs { rt.Go } fails { failures.Failure } {
+    let path = find(program)?
     let words = arena.Row.of<rt.Str>([program]).with_all(args)
     if rt.paths.host().windows { words = arena.Row.of<rt.Str>([windows_line(words)]) }
     let variables = last_values(if env.is_nil() { environment.snapshot() } else { env })
     let numbers = arena.Row.of<i64>(files)
     let ids = rt.Ptr.at<[i64; 2]>(rt.alloc(std.mem.size_of<[i64; 2]>()), [0i64, 0i64])
-    let result = rt.native.process_start(path, words, variables, rt.Str.empty(), numbers, ids)
-    if result < 0 { return (Child {}, hostio.failure_of("start", path, result)) }
-    (Child { h: ids.h }, rt.Iface {})
+    let _ = done("start", path, rt.native.process_start(path, words, variables, rt.Str.empty(), numbers, ids))?
+    Child { h: ids.h }
 }
 
 /// Waits for the end, once. Anything but the exit code 0 is an error.
-pub fn Child.wait(child: Child) -> rt.Iface needs { rt.Go } {
-    let status = rt.native.process_wait(child.ids()[1])
-    if status <= 0 { return hostio.failure_of("wait", rt.text("for a program"), status) }
-    failures.message(rt.Str.of(if status & 127 != 0 { "signal ${status & 127}" } else { "exit status ${status >> 8}" }))
+pub fn Child.wait(child: Child) needs { rt.Go } fails { failures.Failure } {
+    let status = done("wait", rt.text("for a program"), rt.native.process_wait(child.ids()[1]))?
+    if status == 0 { return }
+    fail failures.Failure.of(if status & 127 != 0 { "signal ${status & 127}" } else { "exit status ${status >> 8}" })
 }
 
 /// Ends the program at once. Someone still has to wait for it.
 pub fn Child.kill(child: Child) needs { rt.Go } { let _ = rt.native.process_signal(child.ids()[0], 9) }
 
 /// Runs a program to its end. Returns what it wrote to both of its outputs.
-pub fn run(program: rt.Str, args: arena.Row<rt.Str>) -> (arena.Row<u8>, rt.Iface) needs { rt.Go } {
-    let (text, err, _) = run_within(0, program, args, arena.Row<rt.Str> {})
-    (text, err)
-}
+pub fn run(program: rt.Str, args: arena.Row<rt.Str>) -> Ended needs { rt.Go } { run_within(0, program, args, arena.Row<rt.Str> {}) }
 
-/// The same for at most `limit` nanoseconds, if that isn't 0, and with an environment. Also returns
-/// whether the time ran out.
-pub fn run_within(limit: i64, program: rt.Str, args: arena.Row<rt.Str>, env: arena.Row<rt.Str>) -> (arena.Row<u8>, rt.Iface, bool) needs { rt.Go } {
-    let (output, err) = new_output()
-    if !err.is_nil() { return (arena.Row<u8> {}, err, false) }
-    let (problem, expired) = finish(limit, program, args, env, output, output)
-    let (text, unread) = take_output(output)
-    (text, if problem.is_nil() { unread } else { problem }, expired)
+/// The same for at most `limit` nanoseconds, if that isn't 0, and with an environment.
+pub fn run_within(limit: i64, program: rt.Str, args: arena.Row<rt.Str>, env: arena.Row<rt.Str>) -> Ended needs { rt.Go } {
+    let output = Output.new() catch { e => return Ended { problem: .Some(e) } }
+    let ended = finish(limit, program, args, env, output, output)
+    let output_text = output.take(mut ended)
+    ended.output = output_text
+    ended
 }
 
 /// Runs a program to its end and keeps its two outputs apart.
-pub fn run_apart(program: rt.Str, args: arena.Row<rt.Str>, env: arena.Row<rt.Str>) -> (rt.Str, rt.Str, rt.Iface) needs { rt.Go } {
-    let (output, err) = new_output()
-    if !err.is_nil() { return (rt.Str.empty(), rt.Str.empty(), err) }
-    let (errors, issue) = new_output()
-    if !issue.is_nil() {
-        let _ = take_output(output)
-        return (rt.Str.empty(), rt.Str.empty(), issue)
+pub fn run_apart(program: rt.Str, args: arena.Row<rt.Str>, env: arena.Row<rt.Str>) -> Ended needs { rt.Go } {
+    let output = Output.new() catch { e => return Ended { problem: .Some(e) } }
+    let errors = Output.new() catch { e =>
+        let ended = Ended { problem: .Some(e) }
+        let _ = output.take(mut ended)
+        return ended
     }
-    let (problem, _) = finish(0, program, args, env, output, errors)
-    let (text, unread) = take_output(output)
-    let (messages, lost) = take_output(errors)
-    if problem.is_nil() { problem = if unread.is_nil() { lost } else { unread } }
-    (rt.Str.from_bytes(text), rt.Str.from_bytes(messages), problem)
+    let ended = finish(0, program, args, env, output, errors)
+    let output_text = output.take(mut ended)
+    ended.output = output_text
+    let errors_text = errors.take(mut ended)
+    ended.errors = errors_text
+    ended
 }
 
-priv fn finish(limit: i64, program: rt.Str, args: arena.Row<rt.Str>, env: arena.Row<rt.Str>, output: Output, errors: Output) -> (rt.Iface, bool) needs { rt.Go } {
-    let null = rt.text(if rt.paths.host().windows { "NUL" } else { "/dev/null" })
-    let nothing = rt.native.file_open(null, 0, 0)
-    if nothing < 0 { return (hostio.failure_of("open", null, nothing), false) }
-    let (child, problem) = start(program, args, env, [nothing, output.file, errors.file])
-    let _ = rt.native.file_close(nothing)
-    if !problem.is_nil() { return (problem, false) }
-    if limit <= 0 { return (child.wait(), false) }
+/// Without what the program wrote.
+priv fn finish(limit: i64, program: rt.Str, args: arena.Row<rt.Str>, env: arena.Row<rt.Str>, output: Output, errors: Output) -> Ended needs { rt.Go } {
+    let started = try {
+        let null = rt.text(if rt.paths.host().windows { "NUL" } else { "/dev/null" })
+        let nothing = done("open", null, rt.native.file_open(null, 0, 0))?
+        defer { let _ = rt.native.file_close(nothing) }
+        start(program, args, env, [nothing, output.file, errors.file])?
+    }
+    let child = match started {
+        .Ok(child) => child
+        .Err(e) => return Ended { problem: .Some(e) }
+    }
+    if limit <= 0 { return Ended { problem: (try child.wait()).err() } }
     let watch = Watch {
         child, end: rt.native.nano() + limit, over: parallel.Queue.new<bool>(), watcher: parallel.Group.new(),
         guard: rt.shared.Mutex.new(), ended: rt.Ptr.new(false), expired: rt.Ptr.new(false),
@@ -79,7 +95,7 @@ priv fn finish(limit: i64, program: rt.Str, args: arena.Row<rt.Str>, env: arena.
     watch.watcher.reserve()
     // Only the verifier can start this one, and only it sets a limit.
     parallel.start(.Test(.EndProgram(watch)))
-    let result = child.wait()
+    let problem = (try child.wait()).err()
     // Nothing may be killed any more: another program can have its number.
     watch.guard.lock()
     watch.ended.set(true)
@@ -87,7 +103,7 @@ priv fn finish(limit: i64, program: rt.Str, args: arena.Row<rt.Str>, env: arena.
     watch.over.close()
     watch.watcher.join()
     // It can also have ended by itself just before its time ran out.
-    (result, watch.expired.get() && !result.is_nil())
+    Ended { problem: problem, is_late: watch.expired.get() && problem.is_some() }
 }
 
 /// A program that has time until `end`. `over` closes when it has ended. `guard` is for the last two.
@@ -115,30 +131,35 @@ pub fn Watch.expire(watch: Watch) needs { rt.Go } {
 @derive(Copy)
 priv struct Output { file: i64 = 0, path: rt.Str = rt.Str { v: 0 } }
 
-priv fn new_output() -> (Output, rt.Iface) needs { rt.Go } {
-    let path = hostio.new_path(rt.Str.empty(), rt.text("output"))
+priv fn Output.new() -> Output needs { rt.Go } fails { failures.Failure } {
+    let path = harness.unused_path("output")
     // Linux's numbers: to read and write a new file.
-    let file = rt.native.file_open(path, 2 | 64 | 128, 384)
-    (Output { file: file, path: path }, hostio.failure_of("open", path, file))
+    Output { file: done("open", path, rt.native.file_open(path, 2 | 64 | 128, 384))?, path: path }
 }
 
-/// What the program wrote. The file is gone afterwards.
-priv fn take_output(output: Output) -> (arena.Row<u8>, rt.Iface) needs { rt.Go } {
+/// What the program wrote. The file is gone afterwards. An error counts if there was none before.
+priv fn Output.take(output: Output, mut ended: Ended) -> arena.Row<u8> needs { rt.Go } {
     let _ = rt.native.file_close(output.file)
-    let (text, err) = hostio.ReadFile(output.path)
-    let _ = hostio.RemoveAll(output.path)
-    (text, err)
+    let read = try disk.read(output.path.raw())
+    let _ = try disk.remove(output.path.raw())
+    match read {
+        .Ok(data) => arena.Row.of<u8>(data)
+        .Err(e) => {
+            if ended.problem is .None { ended.problem = .Some(failures.Failure.joined([e.message()])) }
+            arena.Row<u8> {}
+        }
+    }
 }
 
 /// The path of a program: `name` itself if it is a path, or else the first on the PATH. Its links stay, as
 /// some programs do what the name says that they are called by.
-pub fn LookPath(name: rt.Str) -> (rt.Str, rt.Iface) needs { rt.Go } {
+pub fn find(name: rt.Str) -> rt.Str needs { rt.Go } fails { failures.Failure } {
     if !rt.paths.host().base(name).eq(name) {
-        if hostio.Stat(name).0.is_file() { return (name, rt.Iface {}) }
+        if (try disk.info(name.raw())) is .Ok(info) && info.is_file() { return name }
     } else if disk.named_program(name.to_str(), disk.variable("PATH")) is .Some(path) {
-        return (rt.Str.copy_bytes(path), rt.Iface {})
+        return rt.Str.copy_bytes(path)
     }
-    (rt.Str.empty(), failures.message(rt.text("program not found: ").concat(name)))
+    fail failures.Failure.joined(["program not found: ", name.raw()])
 }
 
 /// The last value of each variable, which is how the tests change one.

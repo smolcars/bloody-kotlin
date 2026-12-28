@@ -26,7 +26,7 @@ remain in history.
 | Test selection | The [runner](../compiler/harness/runner.blood) checks literal name filters separately. |
 | Input | [Scanning](../rt/arena/scan.blood) and [UTF-8](../rt/utf8.blood) operate on borrowed bytes. |
 | Errors | A [Failure](../compiler/failures/failure.blood) has a text, and a kind for what callers ask. |
-| Files | [disk](../compiler/disk) reads, writes and lists files, and works on paths. It gives an error with the operation, the path and the reason. The translated tests reach it through [files](../compiler/files). |
+| Files | [disk](../compiler/disk) reads, writes and lists files, and works on paths. It gives an error with the operation, the path and the reason. The tests reach it through [what they need](../compiler/harness/needs.blood). |
 | Time | [Clock values](../rt/clock) keep calendar and elapsed time separate. [Durations](../rt/duration) read and print intervals. |
 | Shared state | [Locks and atomic cells](../rt/shared) refer to state in the heap. [Worker groups and caches](../compiler/parallel) coordinate publication and reuse. |
 | Host integration | [Paths](../rt/paths) and [environment snapshots](../compiler/host/environment.blood). The compiler never starts a program. The tests do, with a [small helper](../compiler/host/programs_test_.blood). |

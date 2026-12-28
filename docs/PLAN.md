@@ -113,7 +113,7 @@ when its callers are written without the Go runtime:
 | Callbacks (`rt.Func`) of the checks, inference, `types`, `classpath`, `classfile`, `codegen`, `parallel`, threads and tests | Tables and type numbers | done |
 | Callbacks in tests of the driver, which small programs replace | Driver | done |
 | Streams and formatted text | Library packages | done |
-| Files and errors | Library packages, Tables and type numbers | open, in views of class files and in tests |
+| Files and errors | Library packages | open, only in the views of class files that `classpath`, `javasrc` and their tests use |
 | [Variables of the process](../compiler/process/variables.blood) | Tables and type numbers | done |
 | Type numbers | Tables and type numbers | done |
 
@@ -158,7 +158,7 @@ package. CI fails when a package gets more of them, unless others lose as many.
    | Where | What they hold | Owner |
    | --- | --- | --- |
    | `classpath`, `javasrc`, `classfile`, `parallel.Answer` | A class that is read, or an error | Library classes |
-   | `host`, `files`, `disk`, `archive`, `failures`, `psi`, `inline`, `check`, `driver`, `metadata` | Errors in tests | Tables and type numbers |
+   | `failures`, `host`, `harness` | What these and their tests need of it | Library classes |
 
 7. [x] Deferred calls, together with panics. A panic ends the process, or in
    code generation the compile, without running what was deferred. Nothing

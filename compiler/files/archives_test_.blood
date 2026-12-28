@@ -1,23 +1,27 @@
 namespace filetree
 
-/// The first entry of the archive with these bytes.
-priv fn read_entry(t: harness.Test, data: arena.Row<u8>) -> (arena.Row<u8>, rt.Iface) needs { rt.Go } {
+/// The first entry of the archive with these bytes, or what is wrong with it.
+priv fn read_entry(t: harness.Test, data: arena.Row<u8>) -> Result<Vec<u8>, archive.Error> needs { rt.Go } {
     let path = rt.paths.host().join([t.report().TempDir(), rt.text("test.jar")])
-    check_io(t, hostio.WriteFile(path, data, 438))
-    let jar = archive.Archive.open(path.raw()) catch { e => return (arena.Row<u8> {}, archive.message_of(e)) }
-    defer { jar.close() }
-    let bytes = jar.read(jar.directory.entries[0]) catch { e => return (arena.Row<u8> {}, archive.message_of(e)) }
-    (archive.heap_bytes(bytes), rt.Iface {})
+    t.write(path, data.raw())
+    try {
+        let jar = archive.Archive.open(path.raw())?
+        defer { jar.close() }
+        jar.read(jar.directory.entries[0])?
+    }
 }
 
 /// The data of a zlib stream, of which more is asked for than it has if the size
 /// is too big.
-priv fn inflate(stream: arena.Row<u8>, size: i64) -> (arena.Row<u8>, rt.Iface) needs { rt.Go } {
-    let data = try { archive.zlib_data(archive.zlib_payload(stream.raw())?, size.to_u64())? } catch { e => return (arena.Row<u8> {}, archive.message_of(e)) }
-    (archive.heap_bytes(data), rt.Iface {})
+priv fn inflate(stream: arena.Row<u8>, size: i64) -> Result<Vec<u8>, archive.Error> needs { rt.Go } {
+    try { archive.zlib_data(archive.zlib_payload(stream.raw())?, size.to_u64())? }
 }
 
-priv fn says(err: rt.Iface, message: str) -> bool needs { rt.Go } { !err.is_nil() && failures.text_of(err).eq(rt.Str.of(message)) }
+priv fn has(result: Result<Vec<u8>, archive.Error>, data: [u8]) -> bool { result is .Ok(found) && found.view_of() == data }
+
+priv fn says(result: Result<Vec<u8>, archive.Error>, message: str) -> bool needs { rt.Go } {
+    result is .Err(e) && std.text.from_utf8_lossy(e.message()) == message
+}
 
 // Python zipfile, ZIP64_LIMIT = 2, stored entry "A", comment "hi".
 // Use sentinel sizes, counts and offset in the ordinary end record so
@@ -39,17 +43,15 @@ priv fn check_zip64(t: harness.Test) needs { rt.Go } {
         0, 0, 0, 0, 1, 0, 0, 0, 80, 75, 5, 6, 0, 0, 0, 0,
         255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 2, 0, 104, 105
     ])
-    let (plain, opened) = read_entry(t, data)
-    check_io(t, opened)
-    require_tree(t, rt.Str.from_bytes(plain).is("kotlin"), "open an independent stored ZIP64 entry")
+    require_tree(t, has(read_entry(t, data), "kotlin"), "open an independent stored ZIP64 entry")
     // The central directory starts at 57, followed by the one-byte
     // name and the two 64-bit sizes in the extra data.
     data.set(57 + 10, 99)
-    let (_, unknown) = read_entry(t, data)
+    let unknown = read_entry(t, data)
     require_tree(t, says(unknown, "zip: unsupported compression algorithm"), "reject unsupported compression")
     data.set(57 + 10, 0)
     data.set(57 + 46 + 1 + 2, 8)
-    let (_, missing) = read_entry(t, data)
+    let missing = read_entry(t, data)
     require_tree(t, says(missing, "zip: not a valid zip file"), "reject a missing ZIP64 size")
 }
 
@@ -59,42 +61,36 @@ pub fn TestArchives(t: harness.Test) needs { rt.Go } {
     let writer = harness.Jar.new()
     writer.add(rt.text("META-INF/MANIFEST.MF"), text.bytes())
     let jar = writer.finish()
-    let (content, problem) = read_entry(t, jar)
-    check_io(t, problem)
-    require_tree(t, rt.Str.from_bytes(content).eq(text), "read the same manifest from the JAR")
-    let (_, truncated) = read_entry(t, jar.sub(0, jar.len() - 1))
-    require_tree(t, !truncated.is_nil(), "reject a truncated central directory trailer")
+    require_tree(t, has(read_entry(t, jar), text.raw()), "read the same manifest from the JAR")
+    let truncated = read_entry(t, jar.sub(0, jar.len() - 1))
+    require_tree(t, truncated is .Err(_), "reject a truncated central directory trailer")
     // This archive has no comment and one entry. Find its central
     // directory via the end record and flip one bit in the recorded CRC.
     let directory = std.bytes.load_u32_le(jar.raw(), (jar.len() - 6).to_u64()).to_i64()
     let crc = directory + 16
     jar.set(crc, jar.at(crc) ^ 1)
-    let (_, damaged) = read_entry(t, jar)
+    let damaged = read_entry(t, jar)
     require_tree(t, says(damaged, "zip: checksum error"), "report the bad ZIP checksum")
 
     // Independent zlib streams for "kotlin", without and with a preset
     // dictionary.
     let external = arena.Row.of<u8>([120, 156, 203, 206, 47, 201, 201, 204, 3, 0, 9, 7, 2, 146])
     let preset = arena.Row.of<u8>([120, 187, 2, 77, 1, 39, 203, 206, 47, 201, 201, 204, 3, 0, 9, 7, 2, 146])
-    let (plain, original) = inflate(external, 6)
-    check_io(t, original)
-    require_tree(t, rt.Str.from_bytes(plain).is("kotlin"), "decode independently written data")
-    let (_, wrong) = inflate(preset, 6)
+    require_tree(t, has(inflate(external, 6), "kotlin"), "decode independently written data")
+    let wrong = inflate(preset, 6)
     require_tree(t, says(wrong, "zlib: invalid dictionary"), "reject a different dictionary")
     external.set(0, 0)
-    let (_, header) = inflate(external, 6)
+    let header = inflate(external, 6)
     require_tree(t, says(header, "zlib: invalid header"), "reject an invalid compression header")
 
     // An image reads as many bytes as a resource should have. The checksum
     // only matters if there are fewer.
     let packed = arena.Row.of<u8>(std.compress.deflate.deflate_zlib(text.raw()).view_of())
-    let (unpacked, decode) = inflate(packed, text.len())
-    check_io(t, decode)
-    require_tree(t, rt.Str.from_bytes(unpacked).eq(text), "read a zlib stream")
+    require_tree(t, has(inflate(packed, text.len()), text.raw()), "read a zlib stream")
     let last = packed.len() - 1
-    let (_, incomplete) = inflate(packed.sub(0, last), text.len() + 1)
+    let incomplete = inflate(packed.sub(0, last), text.len() + 1)
     require_tree(t, says(incomplete, "unexpected EOF"), "reject a missing checksum byte")
     packed.set(last, packed.at(last) ^ 1)
-    let (_, bad) = inflate(packed, text.len() + 1)
+    let bad = inflate(packed, text.len() + 1)
     require_tree(t, says(bad, "zlib: invalid checksum"), "report the bad zlib checksum")
 }

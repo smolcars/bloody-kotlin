@@ -1,0 +1,194 @@
+namespace check
+
+// The types of a call's arguments before a candidate is chosen. Each is checked once: with the type of its parameter if there is one candidate and the type has no variables, or else with nothing. Generic calls among them are inferred with this
+// call, and lambdas are checked last, once a candidate is chosen.
+
+@derive(Copy)
+struct CheckedArguments {
+    /// The type of each, invalid for those that wait
+    types: arena.Row<types.Type>
+    /// The systems of the generic calls among them
+    systems: arena.Row<check.SystemPtr> = arena.Row<check.SystemPtr> {}
+    /// The places of those that wait for the type of a parameter
+    lambdas: arena.Row<i64> = arena.Row<i64> {}
+    /// Simple names that resolve only by it, see `csrAtom`
+    names: arena.Row<i64> = arena.Row<i64> {}
+    /// Collection literals, which resolve by it, see `clCandidates`, or by the bounds of its variable, see `clAtom`
+    literals: arena.Row<i64> = arena.Row<i64> {}
+    /// An if or a when with lambdas, references or collection literals as branches. As in K2's synthetic call, these don't make a candidate inapplicable, but the other branches do, see `clBranchProbe`.
+    branches: arena.Row<i64> = arena.Row<i64> {}
+    /// The Longs that some were checked with, see `misledBy`
+    hints: rt.Ptr<check.OpenWant> = rt.Ptr<check.OpenWant> {}
+}
+
+/// What to restore after the arguments, or before they are checked again.
+@derive(Copy)
+struct BeforeArguments {
+    errors: i64
+    narrows: arena.Row<check.Narrow>
+    argument: syntax.Node
+    is_open: bool
+    want: rt.Ptr<check.OpenWant>
+}
+
+fn Resolution.before_arguments(call: Resolution) -> BeforeArguments needs { arena.Memory } {
+    let c = call.c
+    BeforeArguments { errors: c.get().diagnostics.errs.len(), narrows: c.get().state.r#scope.get().narrows.clipped(), argument: c.get().checking.elaArg, is_open: c.get().checking.openArg, want: c.get().checking.openWant }
+}
+
+fn BeforeArguments.restore_wants(before: BeforeArguments, c: check.CheckerPtr) needs { arena.Memory } {
+    c.set_elaArg(before.argument)
+    c.set_openArg(before.is_open)
+    c.set_openWant(before.want)
+}
+
+/// Checks the arguments. `unstable` are the smart casts that their lambdas end, see `argLambdaNarrows`.
+fn Resolution.argument_types(call: Resolution, candidates: arena.Row<check.CandidatePtr>, before: BeforeArguments, unstable: arena.Table<types.VarSymPtr, types.Type>) -> CheckedArguments needs { arena.Memory } {
+    let c = call.c
+    let args = call.x.get().Args
+    let found = CheckedArguments { types: arena.Row.zeros<types.Type>(args.len()) }
+    let assigned = rt.Ptr.new<arena.Row<types.VarSymPtr>>(arena.Row<types.VarSymPtr> {})
+    let assigned_in_lambdas: arena.Row<types.VarSymPtr> = arena.Row<types.VarSymPtr> {}
+    for i in 0..args.len() {
+        if i > 0 {
+            // The variables that lambdas in the arguments before assign lose their smart casts, though the lambdas are checked later: x of f(g { x = null }, x). Not yet those of a lambda that is an argument, which K2 analyzes after the arguments: x of
+            // foo(x.length, { x = "" }, x.length) is still a String.
+            let last = args.at(i - 1)
+            c.resetUnstable(c.argLambdaVars(last), unstable)
+            if syntax.node(last) is .Lambda(_) { assigned_in_lambdas.push_all(c.watchedVars(check.innerLambdas(last))) }
+            // What the calls in an argument imply once they return holds for the next, as for the statements after them: y of f(checkList(y), y.size).
+            c.argReturnNarrows(last)
+            c.markArgAssigned(last, assigned)
+        }
+        if syntax.node(args.at(i)) is .Lambda(_) {
+            found.lambdas.push(i)
+            continue
+        }
+        c.set_elaArg(args.at(i))
+        found.types.set(i, call.argument_type(candidates, i, mut found))
+    }
+    before.restore_wants(c)
+    c.resetUnstable(assigned_in_lambdas, unstable)
+    c.unmarkArgAssigned(assigned.get())
+    found
+}
+
+/// The type of an argument that isn't a lambda, or an invalid one if it waits.
+priv fn Resolution.argument_type(call: Resolution, candidates: arena.Row<check.CandidatePtr>, i: i64, mut found: CheckedArguments) -> types.Type needs { arena.Memory } {
+    let c = call.c
+    let argument = call.x.get().Args.at(i)
+    let is_single = candidates.len() == 1
+    let is_known = is_single && !candidates.at(0).get().params.at(i).HasVars()
+    let open = c.openLitsOf(candidates, i, call.x.get().Args, found.types, call.literal_want)
+    let hint = c.get().checking.openWant
+    if !is_single && !hint.is_nil() && check.hasLong(hint.get().t) { found.hints = rt.Ptr.new<check.OpenWant>(check.OpenWant { next: found.hints, ..hint.get() }) }
+    if open.kind != .Invalid && !is_known {
+        if c.argument_with_literals(argument, open) is .Some(t) { return t }
+    }
+    if is_known { return call.known_argument(candidates.at(0), i) }
+    // Every candidate takes the same function type: vico's persistentMarkers = remember { { ... } }, whose lambda has the parameter's receiver.
+    let (shared, is_shared) = c.sharedFunParam(candidates, i)
+    if is_shared { return c.value(argument, shared) }
+    if !c.clArg(argument).is_nil() {
+        found.literals.push(i)
+        if i < call.x.get().Args.len() - 1 { c.clFlowProbe(syntax.CallPtr.expect(argument)) }
+        return types.InvalidType
+    }
+    let (_, is_name) = c.csrAtomArg(argument)
+    if is_name {
+        found.names.push(i)
+        return types.InvalidType
+    }
+    if check.isCallArg(argument) { return call.called_argument(candidates, i, mut found) }
+    if !is_single && c.clBranchArg(argument) {
+        let t = c.clBranchProbe(argument)
+        found.branches.push(i)
+        return t
+    }
+    if check.lambdaBranchArg(argument) && (!is_single || check.untypedLambdaBranch(argument)) {
+        let t = c.lambdaOtherBranches(argument)
+        found.branches.push(i)
+        return t
+    }
+    // References to one of several functions, which the parameter's type chooses, see `refBranchesFor`.
+    if is_single && c.refsIn(argument).len() > 0 {
+        found.branches.push(i)
+        return types.NothingType
+    }
+    // If no parameter has a type variable, nothing around the call can change a number.
+    let takes_variable = candidates.any_match({ candidate => candidate.get().params.at(i).HasVars() })
+    let is_open = check.branchValue(argument) && !is_plain_choice(candidates) || check.assertedCall(argument) && !is_single || c.stays_open(argument)
+    let errors = c.get().diagnostics.errs.len()
+    if !is_open {
+        let t = c.value(argument, check.noWant)
+        return if takes_variable { t } else { c.number_type(argument, t, errors) }
+    }
+    // As in K2's synthetic call of an if or a when, branches that are generic calls not inferred on their own are inferred with this call: compareBy's T in nullsLast(if (b) compareBy({ it.a }) else compareBy({ it.b })) for a Comparator<Foo?>.
+    let inner = check.newSystem(c)
+    c.set_branchSink(inner)
+    c.set_branchArg(true)
+    let t = c.value(argument, check.noWant)
+    if !takes_variable { t = c.number_type(argument, t, errors) }
+    c.set_branchSink(check.SystemPtr {})
+    c.set_branchArg(false)
+    if inner.get().vars.len() > 0 || inner.get().fixups.len() > 0 {
+        inner.later(.TypeOfArgument(argument, t))
+        found.systems.push(inner)
+    }
+    t
+}
+
+/// Whether there are several candidates and none is generic.
+priv fn is_plain_choice(candidates: arena.Row<check.CandidatePtr>) -> bool needs { arena.Memory } { candidates.len() != 1 && !candidates.any_match({ candidate => candidate.get().callee.tparams.len() > 0 || candidate.get().callee.recv.len() > 0 }) }
+
+/// Checks an argument with the type that the call gives its integer literals, and gives its type if it fits. If not, the errors are the call's, as in K2, and the calls in it aren't checked twice again.
+priv fn CheckerPtr.argument_with_literals(c: check.CheckerPtr, argument: syntax.Node, want: types.Type) -> Option<types.Type> needs { arena.Memory } {
+    let reported = c.get().diagnostics.errs.len()
+    let operands = c.get().checking.branchOperands
+    // Its nested branches take that type too, so not as an argument, whose are inferred without one, see `litBranchWant`.
+    c.set_elaArg(syntax.Node {})
+    c.note_argument(argument)
+    let t = c.value(argument, want)
+    c.set_branchOperands(operands)
+    if c.get().diagnostics.errs.len() == reported { return .Some(t) }
+    c.set_errs(c.get().diagnostics.errs.sub(0, reported))
+    c.set_elaArg(argument)
+    c.set_openWant(rt.Ptr.new<check.OpenWant>(check.OpenWant { arg: argument, t: want, tried: true }))
+    .None
+}
+
+/// Checks an argument of the only candidate for a parameter whose type is known.
+priv fn Resolution.known_argument(call: Resolution, candidate: check.CandidatePtr, i: i64) -> types.Type needs { arena.Memory } {
+    let c = call.c
+    let args = call.x.get().Args
+    if candidate.typeArgParam(i, args) && !candidate.notNullTypeArgParam(i, args) {
+        c.set_typeArgWant(args.at(i))
+        c.set_typeArgStrict(candidate.strictTypeArgParam(i, args))
+    } else if c.plainArgs(call.x) {
+        c.set_argWant(args.at(i))
+    }
+    let t = c.value(args.at(i), candidate.get().params.at(i))
+    c.set_typeArgWant(syntax.Node {})
+    c.set_typeArgStrict(false)
+    c.set_argWant(syntax.Node {})
+    t
+}
+
+/// Checks an argument that is a call, which stays open if this call can infer it.
+priv fn Resolution.called_argument(call: Resolution, candidates: arena.Row<check.CandidatePtr>, i: i64, mut found: CheckedArguments) -> types.Type needs { arena.Memory } {
+    let c = call.c
+    let args = call.x.get().Args
+    let inner = check.newSystem(c)
+    for earlier in args.sub(0, i).view() { if syntax.node(earlier) is .Lambda(l) && check.untypedParams(l) { inner.set_openLambdas(inner.get().openLambdas.with(l)) } }
+    c.set_sink(inner)
+    let t = c.value(args.at(i), check.noWant)
+    // An overload can supply the invariant type arguments of a generic result, such as Map<Key, String> for mapOf(Derived() to "x").
+    let is_contextual = t.kind == .Class && !t.args.is_nil() && t.HasVars()
+    // Among plain candidates, a call that can be inferred on its own is: println(maxOf(a, b)) picks println(Int). One of integer literals isn't: or(1, 2) is a Long for f(Int?, Long?). Nor is one that only a bound gives a type.
+    if is_plain_choice(candidates) && !is_contextual && inner.get().lambdas.len() == 0 && !inner.freeLits() && inner.selfInferable(t) && !inner.upperOnly(t) {
+        inner.finish()
+        return inner.final(t)
+    }
+    if inner.get().vars.len() > 0 || inner.get().fixups.len() > 0 { found.systems.push(inner) }
+    t
+}

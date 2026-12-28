@@ -1,0 +1,211 @@
+namespace check
+
+// Type variables for which lambdas are passed: whether these are suspend, what their results are, and which variables are solved before them
+
+// Suspend functions
+
+/// Whether `x` is a lambda, not an anonymous function, or a call whose arguments are all such lambdas, as `id { it }`. A suspend function type above its variable makes it suspend.
+priv fn is_plain_lambda(x: syntax.Node) -> bool needs { arena.Memory } {
+    if syntax.node(x) is .Lambda(l) { return !l.get().Anon && l.get().Ref.is_nil() }
+    let .Call(call) = syntax.node(x) else { return false }
+    if call.get().Args.len() == 0 || call.get().Invoke || call.get().Literal || call.get().CL { return false }
+    !call.get().Args.any_match({ argument => !(syntax.node(argument) is .Lambda(l) && !l.get().Anon && l.get().Ref.is_nil()) })
+}
+
+/// Whether the arguments of `v` are all such lambdas. There has to be one.
+priv fn takes_plain_lambdas(v: check.TvarPtr) -> bool needs { arena.Memory } { v.get().args.len() > 0 && !v.get().args.any_match({ argument => !is_plain_lambda(argument) }) }
+
+/// Whether the function types `f` and `g`, which can't be null, only differ in `suspend`.
+priv fn has_shape_of(f: types.Type, g: types.Type) -> bool needs { arena.Memory } {
+    f.IsFunc() && g.IsFunc() && !f.is_nullable && !g.is_nullable && f.has_receiver == g.has_receiver && f.Contexts() == g.Contexts() && has_same_args(f, g)
+}
+
+priv fn has_same_args(f: types.Type, g: types.Type) -> bool needs { arena.Memory } {
+    let count = types.ArgsPtr.Len(f.args)
+    if count != types.ArgsPtr.Len(g.args) { return false }
+    for i in 0..count {
+        let (a, b) = (types.ArgsPtr.Get(f.args, i), types.ArgsPtr.Get(g.args, i))
+        if a.variance != b.variance || !types.Type.same(a.T, b.T) { return false }
+    }
+    true
+}
+
+/// The suspend function type that K2 fixes `v` to if its lower bounds are only the types of lambdas, which it analyzes before: one above them of the shape of a declared bound that isn't suspend. The T of
+/// `takeSimpleFunction(id { it }, { x -> x })` for `<T : (Int) -> Unit, K : T>` is a `suspend (Int) -> Unit` where one is expected, out of its bound (postponedArgumentsAnalysis/suspendFunctionsAfter.kt).
+fn SystemPtr.suspend_lambda_type(s: check.SystemPtr, v: check.TvarPtr, lowers: arena.Row<types.Type>, uppers: arena.Row<types.Type>) -> Option<types.Type> needs { arena.Memory } {
+    if lowers.len() == 0 || v.get().lits.len() > 0 || !takes_plain_lambdas(v) { return .None }
+    let at = uppers.find_index({ upper => upper.IsSuspendFunc() && !upper.is_nullable && !upper.HasVars() })
+    if at < 0 { return .None }
+    let found = uppers.at(at)
+    let is_out_of_bound = v.get().v.get().Bounds.any_match({ declared =>
+        let bound = s.apply(declared)
+        !bound.HasVars() && !bound.IsSuspendFunc() && has_shape_of(found, bound)
+    })
+    if !is_out_of_bound { return .None }
+    for lower in lowers.view() {
+        let parts = if lower.IsIntersection() && !lower.is_nullable { lower.Param().get().Bounds } else { arena.Row.of<types.Type>([lower]) }
+        if parts.any_match({ part => !has_shape_of(found, part) }) { return .None }
+    }
+    .Some(found)
+}
+
+/// Whether `t`, the suspend function type that the upper bounds of `v` give it, is its declared `bound` but for the suspend, and its arguments are all lambdas.
+fn is_suspend_of_bound(v: check.TvarPtr, t: types.Type, bound: types.Type) -> bool needs { arena.Memory } {
+    t.IsSuspendFunc() && bound.IsFunc() && !bound.IsSuspendFunc() && has_shape_of(t, bound) && takes_plain_lambdas(v)
+}
+
+/// The suspend function type of a lambda that is passed for `t`, a variable or an intersection, if its function types all have one shape and one of them is suspend: those that an intersection has or that are
+/// above the variable. As K2's, the lambda is suspend if any of them is: `id { it }` of `takeSuspend(x: T, y: K)` for `<T : suspend (Int) -> Unit, K : T>` where an `(Int) -> Unit` is expected.
+pub fn SystemPtr.suspendBoundHint(s: check.SystemPtr, t: types.Type) -> (types.Type, bool) needs { arena.Memory } {
+    let found: Vec<types.Type> = []
+    let seen: Vec<check.TvarPtr> = []
+    s.collect_functions(t, mut seen, mut found)
+    if found.len() < 2 { return (check.noWant, false) }
+    for one in found {
+        if !check.isSuspendFunc(one) { continue }
+        let has_one_shape = found.all({ other =>
+            let is_plain = !other.is_nullable && !other.IsSuspendFunc() && other.has_receiver == one.has_receiver && other.Contexts() == 0 && one.Contexts() == 0
+            types.Type.same(other, one) || is_plain && has_same_args(other, one)
+        })
+        return if has_one_shape { (one, true) } else { (check.noWant, false) }
+    }
+    (check.noWant, false)
+}
+
+/// Adds the function types that `t` is, has as an intersection or is bounded by to `found`.
+priv fn SystemPtr.collect_functions(s: check.SystemPtr, t: types.Type, mut seen: Vec<check.TvarPtr>, mut found: Vec<types.Type>) needs { arena.Memory } {
+    let t = s.apply(t)
+    let v = s.unfixedVar(t)
+    if !v.is_nil() {
+        if seen.contains(v) { return }
+        seen.push(v)
+        let uppers = v.get().upper
+        for i in 0..uppers.len() { s.collect_functions(uppers.at(i), mut seen, mut found) }
+        return
+    }
+    let parts = if t.IsIntersection() && !t.is_nullable { s.applied(t.Param().get().Bounds) } else { [part for part in [t]] }
+    for bound in parts { if !bound.HasVars() && bound.Flex().IsFunc() { found.push(bound.Flex()) } }
+}
+
+// Inputs and results of lambdas
+
+/// Whether the receiver, a context or a parameter of a lambda that isn't checked yet has `v` in its type.
+fn SystemPtr.is_lambda_input(s: check.SystemPtr, v: check.TvarPtr) -> bool needs { arena.Memory } {
+    let own = v.get().v
+    for lambda in s.get().lambdas.view() {
+        let f = s.apply(lambda.p).Flex().NonNull()
+        if !f.IsFunc() || f.args.is_nil() { continue }
+        for i in 0..types.ArgsPtr.Len(f.args) - 1 {
+            if types.ArgsPtr.Get(f.args, i).T.Has({ part => part.kind == .TypeVar && part.Param() == own }) { return true }
+        }
+    }
+    false
+}
+
+/// Fixes the variables in the parameters of the function types above the variable `t`, which a lambda passed for it needs: the R of a `(Throwable, R, CoroutineContext) -> Unit`.
+pub fn SystemPtr.fixFuncInputs(s: check.SystemPtr, t: types.Type) needs { arena.Memory } {
+    let v = s.get().byVar.get(t.Param())
+    if v.is_nil() { return }
+    let uppers = v.get().upper
+    for i in 0..uppers.len() {
+        let (parameters, _, is_function) = check.funcParts(s.apply(uppers.at(i)).NonNull())
+        if !is_function { continue }
+        for k in 0..parameters.len() { if s.known(parameters.at(k)) { s.fixVarsIn(parameters.at(k)) } }
+    }
+}
+
+/// Whether a declared bound makes a Unit of the variable that `t` is. As in Kotlin, the result of a lambda that returns it is dropped: `build { c -> s }` for a `<BK : Unit> build(t: (Controller<BK>) -> BK)`.
+pub fn SystemPtr.unitBound(s: check.SystemPtr, t: types.Type) -> bool needs { arena.Memory } {
+    let v = s.unfixedVar(t)
+    if v.is_nil() || t.is_nullable { return false }
+    v.get().v.get().Bounds.any_match({ declared =>
+        let bound = s.apply(declared)
+        bound.kind == .Unit && !bound.is_nullable
+    })
+}
+
+/// Whether K2 can't infer `v` from `t`, a function type whose result is an error: that of a lambda which is passed for it, directly or through such a call's variable, as in `id(id { undefined() })`, and nothing
+/// but its declared bounds, the error or variables of an outer call are above it. The lambda doesn't match an expected type otherwise.
+fn SystemPtr.has_failed_lambda(s: check.SystemPtr, v: check.TvarPtr, t: types.Type) -> bool needs { arena.Memory } {
+    let seen: Vec<check.TvarPtr> = []
+    t.IsFunc() && types.ArgsPtr.Get(t.args, types.ArgsPtr.Len(t.args) - 1).T.kind == .Invalid && s.is_bounded_by_lambda_alone(v, mut seen)
+}
+
+/// The same for `v` whatever the lambda gives.
+fn SystemPtr.is_bounded_by_lambda(s: check.SystemPtr, v: check.TvarPtr) -> bool needs { arena.Memory } {
+    let seen: Vec<check.TvarPtr> = []
+    s.is_bounded_by_lambda_alone(v, mut seen)
+}
+
+priv fn SystemPtr.is_bounded_by_lambda_alone(s: check.SystemPtr, v: check.TvarPtr, mut seen: Vec<check.TvarPtr>) -> bool needs { arena.Memory } {
+    if seen.contains(v) { return false }
+    seen.push(v)
+    let has_upper = v.get().upper.any_match({ upper =>
+        let bound = s.apply(upper)
+        !is_bound(v.get().declUp, bound) && !bound.HasVars() && !bound.Has({ part => part.kind == .Invalid })
+    })
+    if has_upper { return false }
+    if v.get().args.any_match({ argument => is_lambda(argument) }) { return true }
+    for lower in v.get().lower.view() {
+        let below = s.unfixedVar(lower)
+        if !below.is_nil() && below != v && s.is_bounded_by_lambda_alone(below, mut seen) { return true }
+    }
+    false
+}
+
+/// The lambdas that are passed for `v`, if its one lower bound is the type of one whose result has a variable that wasn't inferred, as the E of `id { emptyList() }`.
+fn SystemPtr.lambdas_without_result(s: check.SystemPtr, v: check.TvarPtr) -> Vec<syntax.LambdaPtr> needs { arena.Memory } {
+    if v.get().lower.len() != 1 || !v.get().lower.at(0).IsFunc() { return [] }
+    let args = v.get().lower.at(0).args
+    let is_unknown = args.Get(args.Len() - 1).T.Has({ part =>
+        if check.isUninferred(part) { return true }
+        if part.kind != .TypeVar { return false }
+        let other = s.get().byVar.get(part.Param())
+        !other.is_nil() && other != v && other.get().uninferred
+    })
+    if !is_unknown { return [] }
+    let found: Vec<syntax.LambdaPtr> = []
+    for argument in v.get().args.view() { if syntax.node(argument) is .Lambda(l) && l.get().Ref.is_nil() { found.push(l) } }
+    found
+}
+
+// What Kotlin infers first
+
+/// Whether Kotlin infers the variable `t`, the result of a lambda, before the variables of the call around the lambda: it's known, or has a lower bound whose variables are, or are those of calls that are inferred
+/// by themselves.
+fn SystemPtr.resultFirst(s: check.SystemPtr, t: types.Type) -> bool needs { arena.Memory } { s.boundFirst(t, 0, .Invariant, arena.Row<types.TypeParamSymPtr> {}) }
+
+/// Whether that is so for every variable of `t`.
+fn SystemPtr.resultsFirst(s: check.SystemPtr, t: types.Type) -> bool needs { arena.Memory } {
+    let t = s.apply(t)
+    if t.kind == .TypeVar { return s.resultFirst(t) }
+    for arg in types.ArgsPtr.List(t.args).view() { if arg.variance != .Star && !s.resultsFirst(arg.T) { return false } }
+    true
+}
+
+/// Whether the variables of `t` are known or are inferred by their own call. `depth` is how many calls `t` is below the result of the lambda: 0 for its variable, 1 for those of the call it ends with, as that of
+/// `listOf(a to b)`, and 2 for the others. Each of these has to be at an out `position` and to have a lower bound other than a literal, not from a lambda. `t` is a bound of the variables `inside`.
+fn SystemPtr.boundFirst(s: check.SystemPtr, t: types.Type, depth: i64, position: types.Variance, inside: arena.Row<types.TypeParamSymPtr>) -> bool needs { arena.Memory } {
+    let t = s.apply(t)
+    if t.kind != .TypeVar {
+        let args = types.ArgsPtr.List(t.args)
+        for i in 0..args.len() {
+            let arg = args.at(i)
+            let variance = if arg.variance == .Invariant && t.kind == .Class { types.declaredVar(t.class, i) } else { arg.variance }
+            if variance != .Star && !s.boundFirst(arg.T, depth, if variance == .Out { position } else { .Invariant }, inside) { return false }
+        }
+        return true
+    }
+    let own = t.Param()
+    let v = s.get().byVar.get(own)
+    if v.is_nil() || v.get().fixed || depth < 2 && s.known(t) { return true }
+    if depth == 2 && (position != .Out || v.get().lambdaGives) || inside.any_match({ other => other == own }) { return false }
+    let around = inside.clipped().with(own)
+    for bound in v.get().lower.view() {
+        let lower = s.apply(bound)
+        // Below a variable, a bound of its own is of the same call.
+        let (deeper, at) = if lower.kind == .TypeVar { (depth, position) } else if depth == 0 { (1i64, types.Variance.Invariant) } else { (2i64, types.Variance.Out) }
+        if depth == 2 && s.proper(lower) || s.boundFirst(lower, deeper, at, around) { return true }
+    }
+    false
+}

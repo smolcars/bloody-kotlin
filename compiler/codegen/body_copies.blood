@@ -1,0 +1,241 @@
+/// Copies of a library's inline functions in place of their calls.
+///
+/// `inline` has read the body of the function from its class file and knows its parameters, the calls of its lambdas, and what else a copy treats in its own
+/// way. [body_instructions](body_instructions.blood) copies the instructions, [body_frames](body_frames.blood) gives them locals and labels,
+/// [body_finally](body_finally.blood) copies `finally` blocks, and [body_lines](body_lines.blood) the debug information.
+namespace codegen
+
+/// The body that a call of `f` copies: with omitted arguments, that of its `$default` method. None if the call stays a call, also since we can't copy the
+/// body, which the checker has reported if it matters.
+pub fn inlineBody(f: types.FunSymPtr, mask: codegen.ArgMask) -> inline.BodyPtr needs { arena.Memory } {
+    check.inlineBody(f, mask.any()) catch { e => {
+        // The checker refuses such a call, so code generation doesn't get here.
+        rt.panic(arena.Bytes.of("can't inline ${f.get().Name.to_str()}: ${e.message()}"))
+        inline.BodyPtr {}
+    } }
+}
+
+/// Calls a top-level or extension function of a library, or copies its body if it is inline. The arguments are on the stack. The bits in `mask` are those
+/// of omitted arguments.
+pub fn GenPtr.invokeFun(g: codegen.GenPtr, x: syntax.CallPtr, f: types.FunSymPtr, mask: codegen.ArgMask) needs { arena.Memory } {
+    let body = inlineBody(f, mask)
+    if body.is_nil() {
+        if f.get().Suspend { g.calledSuspend(x) }
+        // A member's receiver is below the arguments.
+        let is_member = f.get().Facade.is_empty() && !f.get().Owner.is_nil() && !f.get().Impl && !f.get().Ext
+        if is_member { g.invokeMember(f, f.get().Owner.This(), mask) } else { g.invokeStatic(f.get().Facade, f, mask, false) }
+        return
+    }
+    // The `$default` method takes them behind the arguments.
+    if mask.any() { g.pushMask(mask, types.DefaultBits(f)) }
+    g.inline(body, x)
+    if f.get().Suspend { g.inlinedSuspend(x) }
+}
+
+/// Copies a body in place of a call, whose arguments are on the stack in the order of the body's parameters. The result stays there, of the type in the
+/// body's descriptor. `x` is nil for a body that is copied into another one.
+pub fn GenPtr.inline(g: codegen.GenPtr, body: inline.BodyPtr, x: syntax.CallPtr) needs { arena.Memory } { g.inlineWith(body, x, { _ => () }) }
+
+/// The same, after `prepare` has set up the copy.
+fn GenPtr.inlineWith(g: codegen.GenPtr, body: inline.BodyPtr, x: syntax.CallPtr, prepare: (codegen.InlinerPtr) -> ()) needs { arena.Memory } {
+    if !g.get().code.Reachable() { return }
+    g.keepCast()
+    let (reified, types_of, serializers, line, name) = (g.get().reified, g.get().reifiedTypes, g.get().serializers, g.get().libLine, g.get().libFn)
+    defer {
+        g.set_reified(reified)
+        g.set_reifiedTypes(types_of)
+        g.set_serializers(serializers)
+        g.set_libLine(line)
+        g.set_libFn(name)
+    }
+    if !x.is_nil() { g.enter_call(body, x) }
+    let r = g.new_inliner(body, x)
+    r.find_lambdas(g)
+    prepare(r)
+    r.take_arguments(g)
+    g.copy_body(r)
+}
+
+/// Makes the call `x` the one whose type arguments and line the copy has.
+priv fn GenPtr.enter_call(g: codegen.GenPtr, body: inline.BodyPtr, x: syntax.CallPtr) needs { arena.Memory } {
+    let (classes, arguments) = g.reifiedClasses(x)
+    g.set_reified(classes)
+    g.set_reifiedTypes(arguments)
+    g.set_serializers(if x.get().Sym.is_nil() { x.get().Serializers } else { g.callSerializers(x, x.get().Sym) })
+    // The lines are mapped for the outermost call. A private method that the body calls is copied like the body's code. As with kotlinc, functions that can
+    // only be inlined have no lines.
+    let source = x.get().Sym.get().Inline
+    g.set_libLine(if !source.is_nil() && source.get().Private { -1 } else { g.callLine((syntax.ExprBasePtr { h: x.h }).Pos()) })
+    g.set_libFn(body.get().Method.get().Name)
+}
+
+priv fn GenPtr.new_inliner(g: codegen.GenPtr, body: inline.BodyPtr, x: syntax.CallPtr) -> codegen.InlinerPtr needs { arena.Memory } {
+    codegen.InlinerPtr.new_(codegen.Inliner {
+        c: g.get().code, b: body, x: x, locals: arena.Table.new<codegen.LocalKey, i64>(), refs: arena.Table.new<i64, classfile.Vtype>(), reified: g.get().reified,
+        labels: arena.Table.new<i64, classfile.LabelPtr>(), pos: arena.Table.new<i64, i64>(), lambdas: arena.Table.new<i64, syntax.LambdaPtr>(),
+        invokes: arena.Table.new<i64, syntax.LambdaPtr>(), skip: arena.Table.new<i64, bool>(), typed: arena.Table.new<i64, bool>(),
+        callerLocals: g.get().code.MaxLocals(), cont: -1, contParam: -1, kept: if g.get().sm is .Some(sm) { sm.get().kept } else { arena.Row<i64> {} },
+    })
+}
+
+/// Finds the lambdas of the call that the copy inlines, and the instructions of the body that load and call them.
+priv fn InlinerPtr.find_lambdas(r: codegen.InlinerPtr, g: codegen.GenPtr) needs { arena.Memory } {
+    let x = r.get().x
+    if x.is_nil() { return }
+    let first = types.JVMParam(x.get().Sym, r.get().b, 0)
+    for k in 0i64..x.get().Args.len() {
+        let (lambda, is_literal) = syntax.LambdaPtr.narrow(x.get().Args.at(k))
+        if is_literal {
+            // It stays an object.
+            if !g.inlines(lambda) || lambda.get().Template && !g.copies_templates() { continue }
+        } else {
+            let .Some(passed) = g.forwarded(x.get().Args.at(k)) else { continue }
+            lambda = passed.lambda
+            if r.get().owners.is_nil() {
+                r.set_owners(arena.Table.new<syntax.LambdaPtr, codegen.SrcInlinePtr>())
+                r.set_passedBy(arena.Table.new<syntax.LambdaPtr, types.VarSymPtr>())
+            }
+            r.get().owners.set(lambda, passed.copy)
+            r.get().passedBy.set(lambda, lambda_param(x.get().Args.at(k)))
+        }
+        let index = first + parameter_of(x, k)
+        let param = r.get().b.get().Params.at(index)
+        if !param.get().Inlinable && !(param.get().IntoTemplate && is_literal && lambda.get().Template) {
+            rt.panic(arena.text("a lambda is inlined for a parameter its function doesn't only invoke"))
+        }
+        r.inline_param(index, lambda)
+        if lambda.get().Suspend { r.leave_out_suspensions(param) }
+    }
+    r.find_template_copies(g)
+}
+
+/// Makes `lambda` the one that the copy inlines for a parameter of the body: it leaves out what loads the parameter.
+fn InlinerPtr.inline_param(r: codegen.InlinerPtr, index: i64, lambda: syntax.LambdaPtr) needs { arena.Memory } {
+    let param = r.get().b.get().Params.at(index)
+    r.get().lambdas.set(index, lambda)
+    for at in param.get().Loads.view() { r.get().skip.set(at, true) }
+    for at in param.get().Swaps.view() { r.get().skip.set(at, true) }
+    for at in param.get().Invokes.view() { r.get().invokes.set(at, lambda) }
+}
+
+/// Leaves out the marks of a suspending call around the calls of a `suspend` lambda. The lambda's code has marks of its own, and these would add a second
+/// way to resume.
+priv fn InlinerPtr.leave_out_suspensions(r: codegen.InlinerPtr, param: inline.ParamPtr) needs { arena.Memory } {
+    let marks = r.get().b.get().Suspends
+    for at in param.get().Invokes.view() {
+        if marks.find(at - 1) is .Some(0) && marks.find(at + 2) is .Some(1) {
+            r.get().skip.set(at - 1, true)
+            r.get().skip.set(at + 2, true)
+        }
+    }
+}
+
+/// Stores the arguments, the last of which is on top of the stack, in locals.
+priv fn InlinerPtr.take_arguments(r: codegen.InlinerPtr, g: codegen.GenPtr) needs { arena.Memory } {
+    let params = r.get().b.get().Params
+    for k in 0i64..params.len() {
+        let index = params.len() - 1 - k
+        let param = params.at(index)
+        if !r.get().lambdas.get(index).is_nil() {
+            // A placeholder, unless the lambda is in a field.
+            if param.get().Field.is_empty() { g.op(jvm.POP) }
+            continue
+        }
+        let (slot, kind) = (param.get().Slot, slot_kind(param.get().Desc))
+        if kind == 'A' { r.take_type(g, slot) }
+        let local = r.local(slot, kind)
+        g.local(storeOpOf(slot_descriptor(kind)), local)
+        if !r.get().x.is_nil() && r.get().x.get().Sym.get().Suspend && k == 0 && param.get().Desc.is("Lkotlin/coroutines/Continuation;") {
+            // The caller's continuation, which its resume points restore.
+            g.continuationAlias(local)
+            r.set_cont(local)
+            r.set_contParam(slot)
+        }
+    }
+}
+
+/// Notes the type of the object on the stack, the argument for a parameter in `slot`. If the body never assigns that parameter, its local has this type.
+/// Then loads need no cast, and kotlinc's inliner, which only follows a lambda through plain loads, finds it.
+priv fn InlinerPtr.take_type(r: codegen.InlinerPtr, g: codegen.GenPtr, slot: i64) needs { arena.Memory } {
+    let argument = g.get().code.StackTop()
+    r.get().refs.set(slot, argument)
+    if argument.Tag() != OBJECT || r.get().b.Stores(slot) { return }
+    r.get().locals.set(codegen.LocalKey { slot, kind: 'A' }, g.new_local(object_descriptor(argument.Class()).view()))
+    r.get().typed.set(slot, true)
+}
+
+/// Copies the body, whose arguments are in locals.
+priv fn GenPtr.copy_body(g: codegen.GenPtr, r: codegen.InlinerPtr) needs { arena.Memory } {
+    let (code, result) = (g.get().code, r.get().b.Ret())
+    // The values of the caller go to locals meanwhile: an exception handler starts with an empty stack, and HotSpot only compiles a running loop with one.
+    let spilled = g.spillStack()
+    if !spilled.complete && r.get().b.HasHandlers() {
+        rt.panic(arena.text("an inlined function with exception handlers can't be an argument of a constructor call"))
+    }
+    r.set_prefix(code.Stack())
+    r.set_start(code.Assigned())
+    r.set_snap(code.Snapshot())
+    r.set_end(if slot_kind(result) == 'A' && !result.is("V") { classfile.NewJoin(result) } else { classfile.NewLabel() })
+    let line = code.LastLine()
+    r.set_gaps(codegen.TryCtxPtr.new_(codegen.TryCtx { loops: g.get().loops.len() }))
+    g.set_tries(g.get().tries.with(r.get().gaps))
+    let block = code.Scope()
+    r.copy_instructions(g)
+    g.set_tries(g.get().tries.sub(0, g.get().tries.len() - 1))
+    code.Place(r.get().end)
+    code.EndScope(block)
+    // What follows is on the line of the call again.
+    code.Line(line)
+    g.unspill(spilled, result.view())
+}
+
+/// Copies the instructions and exception handlers.
+priv fn InlinerPtr.copy_instructions(r: codegen.InlinerPtr, g: codegen.GenPtr) needs { arena.Memory } {
+    let (body, code) = (r.get().b, g.get().code)
+    let info = r.debug_info(g)
+    let depth = g.get().finallyDepth
+    r.find_late_objects()
+    for i in 0i64..body.get().Insns.len() {
+        let at = body.get().Insns.at(i).Off
+        if !body.get().Method.get().Frames.get(at).is_nil() { r.place_frame(at) }
+        r.copy_debug_info(g, info, at)
+        r.get().pos.set(at, code.Pos())
+        r.get().gaps.set_protects(body.Covered(at))
+        if r.copy_suspension(g, i) { continue }
+        if body.get().Finals.find(i) is .Some(mark) { r.copy_finally_mark(g, mark) }
+        if !r.is_left_out(i) { r.copy_instruction(g, i) }
+    }
+    g.set_finallyDepth(depth)
+    r.get().pos.set(body.get().Method.get().Code.len(), code.Pos())
+    for h in body.get().Method.get().Handlers.view() {
+        let ranges = r.protected_ranges(h, r.get().pos.get(h.Start), r.get().pos.get(h.End))
+        code.Catch(r.get().snap, ranges, r.label(h.Handler), r.caught_class(h))
+    }
+}
+
+/// Whether the copy leaves out instruction `i`.
+fn InlinerPtr.is_left_out(r: codegen.InlinerPtr, i: i64) -> bool needs { arena.Memory } { r.get().b.get().Drop.at(i) || r.get().skip.get(i) }
+
+/// Finds the objects whose constructor takes arguments that run an inlined lambda or suspend. Such code keeps the stack in locals, which can't hold an
+/// object before its constructor has run. So the copy creates it after the arguments, as kotlinc does where its inliner had to store one.
+priv fn InlinerPtr.find_late_objects(r: codegen.InlinerPtr) needs { arena.Memory } {
+    let instructions = r.get().b.get().Insns
+    // The `new` instructions of the objects under construction.
+    let open: Vec<i64> = []
+    let last = -1i64
+    for i in 0i64..instructions.len() {
+        if r.get().b.get().Suspends.has(i) || r.get().invokes.has(i) { last = i }
+        let ins = instructions.at(i)
+        if ins.Op == jvm.NEW {
+            open.push(i)
+        } else if ins.Op == jvm.INVOKESPECIAL && ins.Name.is("<init>") && open.len() > 0 {
+            let created_at = open.pop() ?? 0
+            if last > created_at && instructions.at(created_at + 1).Op == jvm.DUP && !r.get().regens.has(created_at) {
+                if r.get().late.is_nil() { r.set_late(arena.Table.new<i64, i64>()) }
+                r.get().late.set(i, created_at)
+                r.get().skip.set(created_at, true)
+                r.get().skip.set(created_at + 1, true)
+            }
+        }
+    }
+}

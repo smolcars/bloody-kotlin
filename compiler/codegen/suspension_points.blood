@@ -1,0 +1,405 @@
+/// Calls of suspend functions. Such a call takes the continuation as its last argument and can return `COROUTINE_SUSPENDED` instead of its result.
+namespace codegen
+
+/// What codegen knows of such a call while it writes it.
+@derive(Copy)
+pub struct SuspendPoint {
+    /// The suspend function that the call is in.
+    sm: arena.Ref<StateMachine>
+    /// Nil for the call of an operator, and in the copy of an inline function.
+    call: syntax.CallPtr = syntax.CallPtr {}
+    /// Nil in the copy of an inline function.
+    function: types.FunSymPtr = types.FunSymPtr {}
+    /// The locals with the values that were on the stack before the call.
+    stack: arena.Row<i64> = arena.Row<i64> {}
+    /// The code around puts these values back itself.
+    restores_late: bool = false
+    /// The call has its last argument already.
+    has_continuation: bool = false
+    /// The suspension points can be in the copy of the function's body.
+    is_inline: bool = false
+    /// The call takes the continuation as it is, without wrapping it.
+    keeps_continuation: bool = false
+    /// The locals that have a value at the marker before the call, in the copy of an inline function, and those that get one before the marker after it.
+    before: arena.Row<i64> = arena.Row<i64> {}
+    temporaries: arena.Row<i64> = arena.Row<i64> {}
+    /// In a state machine, the locals to restore: from the fields, without a value to keep, and with the continuation.
+    saved: arena.Row<SavedLocal> = arena.Row<SavedLocal> {}
+    zeroed: arena.Row<ZeroedLocal> = arena.Row<ZeroedLocal> {}
+    aliases: arena.Row<i64> = arena.Row<i64> {}
+    /// The line of the call, and where the code for it begins after the saves.
+    line: i64 = 0
+    position: i64 = 0
+    /// Where the code goes on with the locals restored. Zero if the call never gives a result.
+    resumed: i64 = 0
+}
+
+const CONTINUATION: str = "kotlin/coroutines/Continuation"
+const CONTINUATION_DESCRIPTOR: str = "Lkotlin/coroutines/Continuation;"
+const OBJECT_DESCRIPTOR: str = "Ljava/lang/Object;"
+
+/// How a suspend function is written
+@derive(Copy)
+enum SuspendForm {
+    /// All of its suspension points are in tail form: it passes on its continuation and returns their results.
+    Tail
+    /// It continues after a suspension point when its continuation resumes it.
+    StateMachine
+    /// The body that inliners copy: its suspension points are between markers.
+    ForInliners
+}
+
+fn StateMachine.form(sm: StateMachine) -> SuspendForm needs { arena.Memory } { if sm.for_inliners { .ForInliners } else if sm.class.is_empty() { .Tail } else { .StateMachine } }
+
+/// Whether the code is part of a suspend function.
+fn GenPtr.in_suspend_code(g: codegen.GenPtr) -> bool needs { arena.Memory } { g.get().sm is .Some(_) }
+
+/// The state machine that the code is part of.
+fn GenPtr.state_machine(g: codegen.GenPtr) -> Option<arena.Ref<StateMachine>> needs { arena.Memory } { if g.get().sm is .Some(sm) && sm.get().form() is .StateMachine { .Some(sm) } else { .None } }
+
+/// The innermost suspension point that codegen is in.
+fn GenPtr.current_point(g: codegen.GenPtr) -> Option<arena.Ref<SuspendPoint>> needs { arena.Memory } {
+    let .Some(sm) = g.get().sm else { return .None }
+    let points = sm.get().points
+    if points.len() == 0 { .None } else { .Some(points.at(points.len() - 1)) }
+}
+
+// The start of a suspension point
+
+/// Starts the call `x`, or one without a node, of the function `f`. If it is a suspension point then `suspendEnd` ends it, else it gives none. The values on the stack go to locals, because the code after the call starts with an empty stack when it resumes.
+pub fn GenPtr.suspendStart(g: codegen.GenPtr, x: syntax.CallPtr, f: types.FunSymPtr) -> Option<arena.Ref<SuspendPoint>> needs { arena.Memory } {
+    if f.is_nil() || !f.get().Suspend { return .None }
+    // The body of an inlined lambda is copied: the calls in it are the points.
+    if !x.is_nil() && x.get().Invoke && g.called_lambda(x) is .Some(_) { return .None }
+    let .Some(sm) = g.get().sm else {
+        rt.panic(arena.Bytes.of("suspend call ${f.get().Name.to_str()} outside suspend code"))
+        return .None
+    }
+    let point = SuspendPoint { sm, call: x, function: f }
+    match sm.get().form() {
+        .Tail => { if x.is_nil() || !sm.get().tails.get(x) { rt.panic(arena.Bytes.of("suspension point ${f.get().Name.to_str()} is not a tail call")) } }
+        .StateMachine => {
+            let (stack, is_moved) = g.get().code.Spill()
+            if !is_moved { rt.panic(arena.Bytes.of("a suspension point in the arguments of a constructor call")) }
+            point.stack = stack
+        }
+        .ForInliners => {
+            // The state machine that kotlinc's inliner makes needs an empty stack too.
+            let (stack, is_moved) = g.get().code.Spill()
+            if is_moved { point.stack = stack }
+        }
+    }
+    let p = arena.Ref.new(point)
+    sm.update({ mut s => s.points = s.points.with(p) })
+    .Some(p)
+}
+
+/// Pushes the continuation, the last argument of the call, and saves the locals in it if this is a state machine.
+priv fn GenPtr.pass_continuation(g: codegen.GenPtr, p: arena.Ref<SuspendPoint>) needs { arena.Memory } {
+    let sm = p.get().sm
+    p.update({ mut point => point.has_continuation = true })
+    if g.wrapsContinuation() && !p.get().keeps_continuation { g.wrapContinuation(sm.get().completion, p.get().call) } else { g.currentContinuation() }
+    if sm.get().form() is .ForInliners { g.mark(BEFORE_SUSPENSION) }
+    g.save_locals(p)
+}
+
+/// Pushes the continuation of the code.
+pub fn GenPtr.currentContinuation(g: codegen.GenPtr) needs { arena.Memory } {
+    let .Some(found) = g.get().sm else { return rt.panic(arena.Bytes.of("coroutineContext outside suspend code")) }
+    let sm = found.get()
+    g.local(jvm.ALOAD, if sm.form() is .StateMachine { sm.continuation } else { sm.completion })
+}
+
+/// The suspension point that codegen is at, if `x` is its call.
+priv fn GenPtr.point_of(g: codegen.GenPtr, x: syntax.CallPtr) -> Option<arena.Ref<SuspendPoint>> needs { arena.Memory } {
+    let .Some(p) = g.current_point() else { return .None }
+    if p.get().call == x { .Some(p) } else { .None }
+}
+
+/// Passes the continuation behind the other arguments of `x` if that is the call of the suspension point.
+pub fn GenPtr.continuationArg(g: codegen.GenPtr, x: syntax.CallPtr) needs { arena.Memory } {
+    let .Some(p) = g.point_of(x) else { return }
+    if p.get().has_continuation { return }
+    if !x.get().Sym.get().Inline.is_nil() {
+        // If its body can be copied then the suspension points are in there (see inlineSuspend).
+        p.update({ mut point =>
+            point.has_continuation = true
+            point.is_inline = true
+        })
+        return g.currentContinuation()
+    }
+    g.pass_continuation(p)
+    g.set_waiting(.Some(p))
+}
+
+/// Prepares the call of an inline suspend function that isn't copied, so that the call is the suspension point. The continuation is on the stack.
+pub fn GenPtr.calledSuspend(g: codegen.GenPtr, x: syntax.CallPtr) needs { arena.Memory } {
+    let .Some(p) = g.point_of(x) else { return }
+    if !p.get().is_inline { return }
+    let sm = p.get().sm
+    p.update({ mut point => point.is_inline = false })
+    if g.wrapsContinuation() {
+        g.op(jvm.POP)
+        g.wrapContinuation(sm.get().completion, x)
+    }
+    if sm.get().form() is .ForInliners { g.mark(BEFORE_SUSPENSION) }
+    g.save_locals(p)
+    g.set_waiting(.Some(p))
+}
+
+// The end of a suspension point
+
+/// Ends a suspension point after its call.
+pub fn GenPtr.suspendEnd(g: codegen.GenPtr, p: arena.Ref<SuspendPoint>) needs { arena.Memory } {
+    p.get().sm.update({ mut s => s.points = s.points.sub(0, s.points.len() - 1) })
+    // The call can be code that is never reached.
+    g.set_waiting(.None)
+}
+
+/// Follows each call of a method. If a suspension point waits for its call, then what comes after that comes right behind it.
+fn GenPtr.called(g: codegen.GenPtr) needs { arena.Memory } {
+    let .Some(p) = g.get().waiting else { return }
+    if !g.get().code.Reachable() { return }
+    g.set_waiting(.None)
+    g.suspended(p)
+}
+
+/// Calls a method.
+pub fn GenPtr.invoke(g: codegen.GenPtr, op: u8, owner: arena.Bytes, name: arena.Bytes, descriptor: arena.Bytes) needs { arena.Memory } {
+    g.get().code.Invoke(op, owner, name, descriptor)
+    g.called()
+}
+
+/// Calls a method of an interface: a virtual one or a static one.
+pub fn GenPtr.invokeInterface(g: codegen.GenPtr, owner: arena.Bytes, name: arena.Bytes, descriptor: arena.Bytes) needs { arena.Memory } {
+    g.get().code.InvokeInterface(owner, name, descriptor)
+    g.called()
+}
+pub fn GenPtr.invokeStaticInterface(g: codegen.GenPtr, owner: arena.Bytes, name: arena.Bytes, descriptor: arena.Bytes) needs { arena.Memory } {
+    g.get().code.InvokeStaticInterface(owner, name, descriptor)
+    g.called()
+}
+
+/// Follows the call of a suspension point, whose result is on the stack. A function in tail form returns it, and a state machine does if it is `COROUTINE_SUSPENDED`.
+priv fn GenPtr.suspended(g: codegen.GenPtr, p: arena.Ref<SuspendPoint>) needs { arena.Memory } {
+    let sm = p.get().sm
+    match sm.get().form() {
+        .ForInliners => {
+            g.mark(AFTER_SUSPENSION)
+            g.finish_suspension(p.get())
+        }
+        .StateMachine => {
+            g.resume_here(p)
+            g.finish_suspension(p.get())
+        }
+        .Tail => {
+            if !sm.get().returns_unit { return g.op(jvm.ARETURN) }
+            // A function of type Unit goes on to return Unit itself.
+            g.return_if_suspended()
+            g.result_of(p.get())
+        }
+    }
+}
+
+fn GenPtr.push_suspended_marker(g: codegen.GenPtr) needs { arena.Memory } { g.call_static("kotlin/coroutines/intrinsics/IntrinsicsKt", "getCOROUTINE_SUSPENDED", "()Ljava/lang/Object;") }
+
+/// Returns the object on the stack if it is `COROUTINE_SUSPENDED`, else leaves it there.
+fn GenPtr.return_if_suspended(g: codegen.GenPtr) needs { arena.Memory } {
+    let done = classfile.Label.new()
+    g.op(jvm.DUP)
+    g.push_suspended_marker()
+    g.branch(jvm.IF_ACMPNE, done)
+    g.op(jvm.ARETURN)
+    g.place(done)
+}
+
+/// Puts the values that were on the stack before the call back below its result, and converts the result.
+priv fn GenPtr.finish_suspension(g: codegen.GenPtr, p: SuspendPoint) needs { arena.Memory } {
+    if p.stack.len() > 0 && !p.restores_late {
+        let result = g.new_local(OBJECT_DESCRIPTOR)
+        g.local(jvm.ASTORE, result)
+        g.get().code.Unspill(p.stack)
+        g.local(jvm.ALOAD, result)
+        g.get().code.Retire(result)
+    }
+    g.result_of(p)
+}
+
+/// Converts the object that the call gives to its value, unless the code around can use the object.
+priv fn GenPtr.result_of(g: codegen.GenPtr, p: SuspendPoint) needs { arena.Memory } {
+    if !p.call.is_nil() && p.call == g.get().boxedSuspend { return g.set_leftObject(true) }
+    g.from_returned(types.JVMRet(p.function))
+}
+
+// Results
+
+/// Whether a suspend function returns a result of type `t` unboxed, as with kotlinc: a value class over a reference type. Its continuation boxes it for the caller that it resumes, which unboxes it. One over a primitive type is always boxed.
+pub fn rawSuspendRet(t: types.Type) -> bool needs { arena.Memory } { types.Unboxed(t) && !t.is_nullable && !types.Repr(t).IsPrimitive() }
+
+/// Converts the object that a suspend function with a result of type `t` returned, without suspending, to its value.
+fn GenPtr.from_returned(g: codegen.GenPtr, t: types.Type) needs { arena.Memory } {
+    if !rawSuspendRet(t) { return g.fromObject(t) }
+    let held = desc(types.Repr(t))
+    if !held.is(OBJECT_DESCRIPTOR) { g.cast(class_in(held.view())) }
+}
+
+/// Converts an object to the value of type `t` that a function returns.
+fn GenPtr.fromObject(g: codegen.GenPtr, t: types.Type) needs { arena.Memory } {
+    let held = types.HeldAs(t)
+    if held.kind == .Unit {
+        g.op(jvm.POP)
+    } else if held.kind == .Nothing && !held.is_nullable {
+        g.cast("java/lang/Void")
+    } else {
+        g.castErased(types.Type.Nullable(types.AnyType), held)
+    }
+}
+
+/// Returns the value of type `t` on the stack from the method: from a suspend function as an object.
+pub fn GenPtr.ret(g: codegen.GenPtr, t: types.Type) needs { arena.Memory } {
+    let compose = g.get().compose
+    if !compose.is_nil() && (g.get().lam.is_nil() || g.get().lam.get().fun) {
+        g.endGroups(0)
+        if !compose.get().end.is_nil() {
+            // Goes to the end of the restart group with nothing else on the stack.
+            g.get().code.PopTo(0)
+            return g.get().code.Jump(jvm.GOTO, compose.get().end)
+        }
+    }
+    let .Some(sm) = g.get().sm else { return g.op(returnOp(t)) }
+    let held = types.HeldAs(t)
+    if held.kind == .Unit || held.kind == .Nothing {
+        g.get_static("kotlin/Unit", "INSTANCE", "Lkotlin/Unit;")
+    } else if (!rawSuspendRet(held) || sm.get().is_lambda) && g.uncastErased() is .None {
+        // The result of a generic call is an object already.
+        if types.Unboxed(held) {
+            g.boxValue(held)
+        } else if held.IsPrimitive() {
+            let p = types.PrimOf(held.kind)
+            g.call_static("kotlin/coroutines/jvm/internal/Boxing", joined(["box", types.Kind_Name(held.kind).view()]), joined(["(", p.Desc.view(), ")L", p.Box.view(), ";"]))
+        }
+    }
+    g.op(jvm.ARETURN)
+}
+
+// Copies of inline functions
+
+/// The kinds of kotlin.jvm.internal.InlineMarker.mark, which tell kotlinc's inliner where a body suspends, and which class of a continuation it is to copy.
+priv const BEFORE_SUSPENSION: i64 = 0
+priv const AFTER_SUSPENSION: i64 = 1
+priv const BEFORE_CONTINUATION: i64 = 4
+priv const AFTER_CONTINUATION: i64 = 5
+
+pub fn GenPtr.mark(g: codegen.GenPtr, kind: i64) needs { arena.Memory } {
+    g.int(kind.to_i32())
+    g.call_static("kotlin/jvm/internal/InlineMarker", "mark", "(I)V")
+}
+
+/// Creates a continuation of class `class` between markers for the one in local `k`, and drops it.
+fn GenPtr.mark_continuation(g: codegen.GenPtr, class: [u8], constructor: [u8], k: i64) needs { arena.Memory } {
+    g.mark(BEFORE_CONTINUATION)
+    g.create(class)
+    g.local(jvm.ALOAD, 0)
+    g.local(jvm.ALOAD, k)
+    g.call_constructor(class, constructor)
+    g.mark(AFTER_CONTINUATION)
+    g.op(jvm.POP)
+}
+
+/// Writes what a marker in the copy of an inline suspend function's body stands for: before the call it saves the locals, and after it, it checks the result. The first one starts the point that it gives, which the second one takes.
+pub fn GenPtr.inlineSuspend(g: codegen.GenPtr, kind: i64, p: Option<arena.Ref<SuspendPoint>>) -> Option<arena.Ref<SuspendPoint>> needs { arena.Memory } {
+    let .Some(sm) = g.get().sm else {
+        rt.panic(arena.Bytes.of("a suspension point of an inlined function outside a state machine"))
+        return .None
+    }
+    match sm.get().form() {
+        .ForInliners => {
+            // For those who copy this copy.
+            g.mark(kind)
+            return .None
+        }
+        // The body returns the result of its call, and the function returns that.
+        .Tail => { return .None }
+        .StateMachine => {}
+    }
+    let code = g.get().code
+    if !code.Reachable() { rt.panic(arena.Bytes.of("a suspension point of an inlined function outside a state machine")) }
+    if kind == BEFORE_SUSPENSION {
+        let started = arena.Ref.new(SuspendPoint { sm, before: code.Assigned() })
+        g.save_locals(started)
+        return .Some(started)
+    }
+    if kind != AFTER_SUSPENSION { return p }
+    let .Some(started) = p else {
+        rt.panic(arena.Bytes.of("an inlined function's suspension point ends before it starts"))
+        return .None
+    }
+    // The code of an intrinsic such as suspendCoroutine has locals of its own between the markers, which the frames behind it still describe. They get a value on resuming, but nothing may read it (see check_dropped).
+    let point = started.get()
+    let before = point.before.view()
+    for slot in code.Assigned().view() {
+        if before.any({ s => s == slot }) { continue }
+        point.temporaries = point.temporaries.with(slot)
+        point.zeroed = point.zeroed.with(ZeroedLocal { slot, descriptor: code.LocalDesc(slot) })
+    }
+    started.set(point)
+    g.resume_here(started)
+    .None
+}
+
+/// Ends the call of an inline suspend function that was copied in place of `x`. Its result, an object, is on the stack.
+pub fn GenPtr.inlinedSuspend(g: codegen.GenPtr, x: syntax.CallPtr) needs { arena.Memory } {
+    let .Some(p) = g.point_of(x) else { return }
+    if !p.get().is_inline || !g.get().code.Reachable() { return }
+    // The markers of the body stay in a copy for inliners.
+    if p.get().sm.get().form() is .Tail { g.suspended(p) } else { g.finish_suspension(p.get()) }
+}
+
+/// Says that a local has the continuation too.
+pub fn GenPtr.continuationAlias(g: codegen.GenPtr, slot: i64) needs { arena.Memory } { if g.state_machine() is .Some(sm) { sm.update({ mut s => s.aliases = s.aliases.with(slot) }) } }
+
+// Functions that the compiler knows
+
+/// Reads `kotlin.coroutines.coroutineContext`, the context of the continuation.
+pub fn GenPtr.coroutineContext(g: codegen.GenPtr) needs { arena.Memory } {
+    g.currentContinuation()
+    g.call_interface(CONTINUATION, "getContext", "()Lkotlin/coroutines/CoroutineContext;")
+}
+
+/// Writes `suspendCoroutineUninterceptedOrReturn { c -> ... }`: a suspension point whose call is the inlined lambda with the continuation as its argument.
+pub fn GenPtr.suspendIntrinsic(g: codegen.GenPtr, x: syntax.CallPtr) needs { arena.Memory } {
+    let lambda = syntax.LambdaPtr.expect(x.get().Args.at(0))
+    if g.get().sm is .Some(sm) && !(sm.get().form() is .ForInliners) {
+        if neverSuspends(x) {
+            // It isn't a suspension point, so nothing is saved.
+            g.currentContinuation()
+            return g.inlineLambda(lambda)
+        }
+        if sm.get().form() is .Tail && !sm.get().tails.get(x) { rt.panic(arena.Bytes.of("suspendCoroutineUninterceptedOrReturn outside a state machine")) }
+    }
+    let .Some(p) = g.suspendStart(x, x.get().Sym) else { return rt.panic(arena.Bytes.of("suspendCoroutineUninterceptedOrReturn doesn't suspend")) }
+    if g.wrapsContinuation() {
+        // As with kotlinc, the wrapped continuation replaces the function's, which the lambda gets.
+        let completion = p.get().sm.get().completion
+        g.wrapContinuation(completion, x)
+        g.local(jvm.ASTORE, completion)
+        p.update({ mut point => point.keeps_continuation = true })
+    }
+    g.pass_continuation(p)
+    g.inlineLambda(lambda)
+    if g.get().code.Reachable() { g.suspended(p) }
+    g.suspendEnd(p)
+    if g.get().code.Reachable() { g.coerce(types.JVMRet(x.get().Sym), x.get().exprBase.T) }
+}
+
+/// Calls an operator function without parameters, such as `iterator()`, `hasNext()` and `next()` of a loop, on the receiver of type `t` that `load` pushes.
+fn GenPtr.suspendOperator(g: codegen.GenPtr, f: types.FunSymPtr, t: types.Type, load: () -> ()) needs { arena.Memory } {
+    let point = g.suspendStart(syntax.CallPtr {}, f)
+    load()
+    let .Some(p) = point else { return g.invokeOperator(f, t) }
+    if f.get().Ext { g.coerce(t, f.get().Recv) }
+    g.pass_continuation(p)
+    g.set_waiting(.Some(p))
+    if f.get().Ext { g.invokeStatic(f.get().Facade, f, codegen.ArgMask {}, false) } else { g.invokeOperatorMember(f, t) }
+    g.suspendEnd(p)
+}

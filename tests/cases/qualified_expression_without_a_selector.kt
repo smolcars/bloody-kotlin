@@ -1,4 +1,5 @@
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 val LIST: List<Int> get() = TODO()
 fun f1(): String = (LIST.
 )

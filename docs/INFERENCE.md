@@ -87,7 +87,8 @@ again from the types of its leaves. The answer replaces the types of the tree
 and of its literals. A mismatch that only the new inference sees is an error.
 The value of a statement is dropped, so its tree is only checked for errors.
 A lambda that returns `Unit` passes the `Unit` on to an `if` or `when` that ends it and
-to those that end their branches.
+to those that end their branches. One that returns `Any` passes that on, so nothing at
+its end can be wrong.
 An integer literal that is the value of such a branch is an `Int` or a `UInt` already.
 
 | Needed from the old checker | How |
@@ -102,8 +103,10 @@ A tree stays with the old checker when a leaf isn't finished: a generic call, a
 lambda, a callable reference or a collection literal. It also does if a class in it has
 a supertype that the inference has no word for, such as a raw one, and if `s` is a value to
 the right of `s ?:`, where K2 knows that it is `null`. So does an argument that
-a call still infers its type variables from or chooses an overload by, and the
-right operand of an operator that can be overloaded. The old checker keeps such a call
+a call still infers its type variables from or chooses an overload by, the
+end of a lambda that gives such a variable its type, the
+right operand of an operator that can be overloaded and the left one of `in`. If every
+leaf of such a tree is a number, the inference still says which one it is. The old checker keeps such a call
 half solved in its own system. Its variables and constraints would have to be
 copied in and the solutions copied back, and a lambda is checked while its call
 is being solved.
@@ -201,6 +204,13 @@ written against the rules.
 | `if (c) l else (if (d) s else (if (e) 1u else 300))` for a `Long` and a `String` | refuses it | accepted | K2's rule for an intersection that isn't below the upper bound, `specialResultForIntersectionType`. Not certain yet |
 | `{ if (c) { (if (d) { f() }) } }` as a `() -> Unit` | wants an `else` | accepted | The step for lambdas: a branch in parentheses is used as a value |
 | `{ (if (c) 1u else 1) ?: s }` as a `() -> Unit`, for a `String` | refuses it | accepted | The step for lambdas: the left side of a last `?:` is joined with the right one |
+| `pick(1!!)` for a `pick(Long?)` and a `pick(String?)`, also `maxOf(l, 1!!)` | takes a `Long` | refused, no candidate takes an `Int` | The step for overloads: an argument stays an open literal until the function is chosen |
+| `sum + (if (c) 1!! else l)` for a `plus(Long)` and a `plus(Double)` | takes the `Long` | refused | The same |
+| `i * (try { l!! } catch (e: Exception) { 1!! })` for a `Long?` | gives a `Long` | refused | The step for calls: the operand is inferred with the operator |
+| `() -> Any` as `{ if (c) { if (d) 1 else 2u } else { if (d) 3 } }`, also `{ if (c) 1u else if (d) 300 }` | gives a value or a `Unit` | refused | The step for lambdas: a branch without a value gives a `Unit` |
+| `Callable<Any> { if (c) { if (d) 1u else 300 } }` | refuses it | accepted | The step for lambdas: the type argument that is written doesn't reach the lambda as an expected type |
+| `fun <T> made(v: T): List<() -> String> = listOf(object : () -> String { override fun invoke() = "$v" }, { "b" })` | accepts it | refused, a type mismatch | The step for lambdas |
+| `fun f(): Nothing = error(null)` | refuses it | accepted | The step for calls: `null` for an `Any`. May be fixed in the old checker before |
 | `interface A : List<@Composable () -> String>` | refuses the annotation | accepted | Nothing here, a check of annotation targets |
 
 ## Tests

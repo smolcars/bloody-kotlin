@@ -352,6 +352,10 @@ that returns one. None has a fix planned yet.
   same. The old checker and the new inference both work it out, so it ends for
   good when the old one no longer joins branches. The new one then has to
   remember which types it has compared, as it does for the types it has joined.
+- A long `else if` chain of integer literals without an expected type, as in
+  `val v = if (x == 0) 1 else if (x == 1) 2 ...`. Each branch adds a type variable that is
+  compared with all others. 100 branches take 0.3 seconds and 200 take 4. JetBrains'
+  needs 11 seconds for 100 and runs out of memory at 200. A `when` isn't affected.
 
 **Different messages**
 

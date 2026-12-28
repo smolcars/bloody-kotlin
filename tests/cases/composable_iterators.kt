@@ -35,3 +35,8 @@ fun go() = runBlocking {
         recomposer.cancel(); job.join()
     }
 }
+// FILE: android/os/Looper.kt
+package android.os
+class Looper { fun getThread() = Thread.currentThread(); companion object { private val main = Looper(); @JvmStatic fun getMainLooper() = main } }
+interface Parcelable { interface Creator<T>; interface ClassLoaderCreator<T> : Creator<T> }
+object Trace { @JvmStatic fun beginSection(s: String) {}; @JvmStatic fun endSection() {} }

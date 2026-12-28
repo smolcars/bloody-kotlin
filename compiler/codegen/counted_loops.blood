@@ -1,0 +1,218 @@
+/// Loops over the numbers of a range, `for (i in a..b step n)`, which count without an object for the range, as kotlinc writes them
+namespace codegen
+
+/// The range of a loop over primitive numbers that the checker leaves as it is: `a..b`, `a..<b`, `a until b` or `a downTo b`, with a step or without. `t` is the type of the loop's variable.
+fn written_progression(range: syntax.Node, t: types.Type) -> codegen.Progression needs { arena.Memory } {
+    let x = syntax.BinaryPtr.expect(range)
+    let step = syntax.Node {}
+    if x.Op() == syntax.STEP {
+        step = x.Y()
+        x = syntax.BinaryPtr.expect(x.X())
+    }
+    Progression { op: x.Op(), first: .Expr(x.X()), last: .Expr(x.Y()), step: step, t: t }
+}
+
+fn GenPtr.for_counted(g: codegen.GenPtr, s: syntax.ForPtr, p: codegen.Progression) needs { arena.Memory } { if p.step.is_nil() { g.count_by_one(s, p) } else { g.count_by_step(s, p) } }
+
+/// The type that a loop counts in: Long, or Int for the others.
+priv fn counting_type(p: codegen.Progression) -> types.Type { if p.t.kind == .Long { types.LongType } else { types.IntType } }
+
+/// Pushes a number of type `t`, Int or Long.
+priv fn GenPtr.number(g: codegen.GenPtr, t: types.Type, v: i64) needs { arena.Memory } { if t.kind == .Long { g.long(v) } else { g.int(v.to_i32()) } }
+
+/// Stores an operand in a new local, whose number comes before those of the locals in the operand.
+priv fn GenPtr.operand_local(g: codegen.GenPtr, o: codegen.Operand, t: types.Type) -> i64 needs { arena.Memory } {
+    let slot = g.new_local(desc(t).view())
+    g.operand(o, t)
+    g.local(storeOp(t), slot)
+    slot
+}
+
+// Counting by 1
+
+/// What a loop compares its variable with
+@derive(Copy)
+priv enum LoopBound {
+    Const(i32)
+    Val(types.VarSymPtr)
+    Slot(i64)
+}
+
+/// The bound of a loop that ends at `last`. In kotlinc a constant of type Int or the value of a `val` is the bound itself, and anything else is computed once. A Long always is.
+priv fn GenPtr.loop_bound(g: codegen.GenPtr, last: codegen.Operand, t: types.Type) -> LoopBound needs { arena.Memory } {
+    if t.kind != .Long {
+        match last {
+            .Const(v) => { return .Const(v) }
+            .Expr(x) => {
+                if constant_of(x) is .Some(.Whole(n)) && type_of(x).kind == .Int { return .Const(n.to_i32()) }
+                if fixed_local(x) is .Some(v) { return .Val(v) }
+            }
+            _ => {}
+        }
+    }
+    .Slot(g.operand_local(last, t))
+}
+
+/// The variable or parameter that `x` reads if it's a `val` of type Int, Char or Long, whose value can't change.
+fn fixed_local(x: syntax.Node) -> Option<types.VarSymPtr> needs { arena.Memory } {
+    let .Ident(name) = syntax.node(x) else { return .None }
+    let v = name.Sym()
+    if v.is_nil() || name.Cast() || v.Kind() != .Local && v.Kind() != .Param || v.Mutable() || !v.Delegate().is_nil() { return .None }
+    let t = v.Type()
+    if types.Type.same(t, types.IntType) || types.Type.same(t, types.CharType) || types.Type.same(t, types.LongType) { .Some(v) } else { .None }
+}
+
+/// Compares the loop variable in the local `i` with the bound, and goes to a label by an instruction for ints.
+priv fn GenPtr.branch_at_bound(g: codegen.GenPtr, t: types.Type, i: i64, bound: LoopBound, op: u8, to: classfile.Label) needs { arena.Memory } {
+    g.load(t, i)
+    match bound {
+        .Const(v) => g.int(v)
+        .Val(v) => g.loadStorage(v)
+        .Slot(slot) => g.load(t, slot)
+    }
+    g.branch_compared(t.kind == .Long, op, to)
+}
+
+priv fn GenPtr.count_by_one(g: codegen.GenPtr, s: syntax.ForPtr, p: codegen.Progression) needs { arena.Memory } {
+    let t = counting_type(p)
+    let i = g.new_local(desc(t).view())
+    g.setSlot(s.Sym(), i)
+    g.named(s.Sym())
+    g.operand(p.first, t)
+    g.local(storeOp(t), i)
+    let bound = g.loop_bound(p.last, t)
+    let (top, next, exit) = (classfile.Label.new(), classfile.Label.new(), classfile.Label.new())
+    let is_down = p.op == syntax.DOWN_TO
+    let is_inclusive = is_down || p.op == syntax.RANGE
+    let past = if is_down { jvm.IF_ICMPLT } else if is_inclusive { jvm.IF_ICMPGT } else { jvm.IF_ICMPGE }
+    if !is_inclusive { g.place(top) }
+    g.branch_at_bound(t, i, bound, past, exit)
+    if is_inclusive { g.place(top) }
+    g.for_body(s, exit, next)
+    g.place(next)
+    g.line(s.P())
+    // A loop up to Int.MAX_VALUE ends before the variable would overflow.
+    if is_inclusive { g.branch_at_bound(t, i, bound, jvm.IF_ICMPEQ, exit) }
+    if t.kind == .Long {
+        g.load(t, i)
+        g.long(1)
+        g.op(if is_down { jvm.LSUB } else { jvm.LADD })
+        g.local(jvm.LSTORE, i)
+    } else {
+        g.code().Iinc(i, if is_down { -1 } else { 1 })
+    }
+    g.branch(jvm.GOTO, top)
+    g.place(exit)
+}
+
+// Counting by a step
+
+/// The locals of a loop with a step, which hold values of type `t`
+@derive(Copy)
+priv struct SteppedLoop {
+    t: types.Type
+    first: i64
+    last: i64
+    step: i64
+    is_down: bool
+}
+
+/// Writes a loop with a step. The step has to be positive, an exclusive bound becomes an inclusive one, and the loop ends at the last number that the steps reach. So the variable can't overflow. In reverse it counts from that number back to the first one.
+priv fn GenPtr.count_by_step(g: codegen.GenPtr, s: syntax.ForPtr, p: codegen.Progression) needs { arena.Memory } {
+    let t = counting_type(p)
+    let is_long = t.kind == .Long
+    let first = g.operand_local(p.first, t)
+    let last = g.operand_local(p.last, t)
+    let l = SteppedLoop { t: t, first: first, last: last, step: g.operand_local(.Expr(p.step), t), is_down: p.op == syntax.DOWN_TO }
+    let exit = classfile.Label.new()
+    let is_positive = constant_of(p.step) is .Some(.Whole(n)) && n > 0
+    if !is_positive { g.check_step(l) }
+    if p.op == syntax.RANGE_LT || p.op == syntax.UNTIL { g.include_bound(l, exit) }
+    if g.shared().opts_Stdlib() { g.call_last_element(l) } else { g.compute_last_element(l) }
+    g.branch_by_order(is_long, l.first, l.last, if l.is_down { jvm.IF_ICMPLT } else { jvm.IF_ICMPGT }, exit)
+    let (i, end) = if p.reverse { (l.last, l.first) } else { (l.first, l.last) }
+    g.setSlot(s.Sym(), i)
+    g.named(s.Sym())
+    let (top, next) = (classfile.Label.new(), classfile.Label.new())
+    g.place(top)
+    g.for_body(s, exit, next)
+    g.place(next)
+    g.line(s.P())
+    g.branch_by_order(is_long, i, end, jvm.IF_ICMPEQ, exit)
+    g.load(t, i)
+    g.load(t, l.step)
+    g.op(arithOp(t, if l.is_down != p.reverse { syntax.MINUS } else { syntax.PLUS }))
+    g.local(storeOp(t), i)
+    g.branch(jvm.GOTO, top)
+    g.place(exit)
+}
+
+/// Throws if the step isn't positive. kotlinc's loops do that themselves and don't call the library's `checkStepIsPositive`.
+priv fn GenPtr.check_step(g: codegen.GenPtr, l: SteppedLoop) needs { arena.Memory } {
+    let is_positive = classfile.Label.new()
+    g.load(l.t, l.step)
+    g.number(l.t, 0)
+    g.branch_compared(l.t.kind == .Long, jvm.IF_ICMPGT, is_positive)
+    g.create("java/lang/IllegalArgumentException")
+    g.concat([text_item(["Step must be positive, was: "]), .Local { slot: l.step, t: l.t }, text_item(["."])], false)
+    g.call_constructor("java/lang/IllegalArgumentException", "(Ljava/lang/String;)V")
+    g.op(jvm.ATHROW)
+    g.place(is_positive)
+}
+
+/// Makes the exclusive bound an inclusive one. Nothing is below the smallest number.
+priv fn GenPtr.include_bound(g: codegen.GenPtr, l: SteppedLoop, exit: classfile.Label) needs { arena.Memory } {
+    g.load(l.t, l.last)
+    g.number(l.t, if l.t.kind == .Long { -9223372036854775808 } else { -2147483648 })
+    g.branch_compared(l.t.kind == .Long, jvm.IF_ICMPEQ, exit)
+    g.load(l.t, l.last)
+    g.number(l.t, 1)
+    g.op(arithOp(l.t, syntax.MINUS))
+    g.local(storeOp(l.t), l.last)
+}
+
+/// Makes `last` the last number that the steps reach, by a function of the library.
+priv fn GenPtr.call_last_element(g: codegen.GenPtr, l: SteppedLoop) needs { arena.Memory } {
+    g.load(l.t, l.first)
+    g.load(l.t, l.last)
+    g.load(l.t, l.step)
+    if l.is_down { g.op(if l.t.kind == .Long { jvm.LNEG } else { jvm.INEG }) }
+    let d = desc(l.t).view()
+    g.call_static("kotlin/internal/ProgressionUtilKt", "getProgressionLastElement", joined(["(", d, d, d, ")", d]))
+    g.local(storeOp(l.t), l.last)
+}
+
+/// The same without the library: `last` moves towards `first` by their difference modulo the step.
+priv fn GenPtr.compute_last_element(g: codegen.GenPtr, l: SteppedLoop) needs { arena.Memory } {
+    let is_empty = classfile.Label.new()
+    let (low, high) = if l.is_down { (l.last, l.first) } else { (l.first, l.last) }
+    g.branch_by_order(l.t.kind == .Long, l.first, l.last, if l.is_down { jvm.IF_ICMPLE } else { jvm.IF_ICMPGE }, is_empty)
+    g.load(l.t, l.last)
+    g.load(l.t, high)
+    g.modulo_step(l)
+    g.load(l.t, low)
+    g.modulo_step(l)
+    g.op(arithOp(l.t, syntax.MINUS))
+    g.modulo_step(l)
+    g.op(arithOp(l.t, if l.is_down { syntax.PLUS } else { syntax.MINUS }))
+    g.local(storeOp(l.t), l.last)
+    g.place(is_empty)
+}
+
+/// Replaces the number on the stack with the one modulo the step that isn't negative.
+priv fn GenPtr.modulo_step(g: codegen.GenPtr, l: SteppedLoop) needs { arena.Memory } {
+    let is_right = classfile.Label.new()
+    g.load(l.t, l.step)
+    g.op(arithOp(l.t, syntax.PERCENT))
+    if l.t.kind == .Long {
+        g.op(jvm.DUP2)
+        g.long(0)
+        g.op(jvm.LCMP)
+    } else {
+        g.op(jvm.DUP)
+    }
+    g.branch(jvm.IFGE, is_right)
+    g.load(l.t, l.step)
+    g.op(arithOp(l.t, syntax.PLUS))
+    g.place(is_right)
+}

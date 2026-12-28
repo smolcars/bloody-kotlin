@@ -20,6 +20,8 @@ priv struct CheckedWhen {
     subject_type: types.Type = types.Type {}
     /// The stable value that conditions on the subject smart cast: the subject's variable, a variable or a stable property.
     subject: check.Narrow = check.Narrow {}
+    /// The conditions and guards that have run. What the subject's expression says of a variable that one of them assigns doesn't hold any more.
+    evaluated: arena.Row<syntax.Node> = arena.Row<syntax.Node> {}
     /// It's a property that isn't stable (see `shadowKeyOf`), which smart casts made outside the `when` don't make null or not: see `whenNullType`.
     is_unstable: bool = false
     /// What the branches so far cover
@@ -159,8 +161,14 @@ priv fn CheckerPtr.check_subject(c: check.CheckerPtr, mut w: CheckedWhen) needs 
     let (shadow, is_shadow) = c.shadowKeyOf(x.get().Subject)
     // The smart casts of a property that isn't stable only report its reads: `ctx.doJob(2)` in `when (ctx) { is CtxImpl -> }` of an `open val ctx`. The value of another
     // subject, which the conditions test, is stable: not null after `null ->` in `when (getDateOrNull()) { null -> 0; in a..b -> 1 }`.
-    w.subject = if is_stable { key } else if is_shadow { shadow } else { check.Narrow { sym: x.get().SubjSym, t: t } }
+    // The conditions test the value that a variable had, which one of them may assign, as with `when (val y = x)`.
+    let is_assigned = is_stable && c.narrows_after(conditions_and_guards(x), arena.Row.of([key])).len() == 0
+    w.subject = if is_stable && !is_assigned { key } else if is_shadow { shadow } else { check.Narrow { sym: x.get().SubjSym, t: t } }
     w.is_unstable = !is_stable && is_shadow
+    if is_assigned && c.aliasable(key) {
+        c.alias(x.get().SubjSym, key)
+        c.cover_known(mut w)
+    }
 }
 
 /// The type of the subject here, after its smart casts
@@ -175,9 +183,29 @@ priv fn CheckerPtr.subject_as(c: check.CheckerPtr, w: CheckedWhen, t: types.Type
 priv fn subject_narrow(w: CheckedWhen, t: types.Type) -> check.Narrow { check.Narrow { recv: w.subject.recv, sym: w.subject.sym, t: t } }
 
 /// The smart casts where neither the subject nor the receivers of its safe calls are null, also of one that isn't stable: `e` of `when (e?.kind) { is K -> }`
-priv fn CheckerPtr.subject_not_null(c: check.CheckerPtr, w: CheckedWhen) -> arena.Row<check.Narrow> needs { arena.Memory } { c.equalNonNull(w.x.get().Subject, true) }
+priv fn CheckerPtr.subject_not_null(c: check.CheckerPtr, w: CheckedWhen) -> arena.Row<check.Narrow> needs { arena.Memory } { c.narrows_after(w.evaluated, c.equalNonNull(w.x.get().Subject, true)) }
 
 // Conditions.
+
+/// The conditions of `branch`, but not those with `is`
+priv fn conditions_of(branch: syntax.WhenBranchPtr) -> arena.Row<syntax.Node> needs { arena.Memory } {
+    let found = arena.Row<syntax.Node> {}
+    for i in 0..branch.get().Conds.len() {
+        let x = check.condition_at(branch, i).get().X
+        if !x.is_nil() { found.push(x) }
+    }
+    found
+}
+
+priv fn conditions_and_guards(x: syntax.WhenPtr) -> arena.Row<syntax.Node> needs { arena.Memory } {
+    let found = arena.Row<syntax.Node> {}
+    for i in 0..x.get().Branches.len() {
+        let branch = x.get().Branches.at(i)
+        found.push_all(conditions_of(branch))
+        if !branch.get().Guard.is_nil() { found.push(branch.get().Guard) }
+    }
+    found
+}
 
 /// Tells the later branches that neither the subject nor the receivers of its safe calls are null. That goes first: what is known of the subject itself comes last, and stays.
 priv fn CheckerPtr.rule_out_null(c: check.CheckerPtr, mut w: CheckedWhen, mut found: BranchConditions) needs { arena.Memory } {
@@ -214,13 +242,19 @@ priv fn CheckerPtr.check_branch_of_when(c: check.CheckerPtr, mut w: CheckedWhen,
     c.get().state.r#scope.set_narrows(w.later.duplicate())
     let known = w.later.len()
     let found = BranchConditions { branch: branch, count: branch.get().Conds.len() }
-    for i in 0..found.count { c.check_condition(mut w, mut found, check.condition_at(branch, i)) }
+    let first_end = known
+    for i in 0..found.count {
+        c.check_condition(mut w, mut found, check.condition_at(branch, i))
+        if i == 0 { first_end = c.get().state.r#scope.narrows().len() }
+    }
     if found.count != 1 {
         // None of several is true of null.
         if found.count > 0 && found.not_null == found.count { found.if_true = joined_narrows(c.subject_not_null(w), found.if_true) }
         if has_subject { c.narrow_by_several(w, mut found) }
     }
     known = c.note_evaluated(mut w, mut found, known)
+    // Only the first of several has surely run in the branch.
+    if found.count > 1 { c.mayNotRun(first_end, arena.Row<check.Narrow> {}) }
     if is_guarded { c.check_guard(mut w, mut found, known) }
     let is_null = found.count == 1 && !is_guarded && syntax.node(check.condition_at(branch, 0).get().X) is .NullLit(_)
     let may_be_first_null = has_subject && w.is_null_open && !branch.get().Else
@@ -261,7 +295,7 @@ priv fn CheckerPtr.note_jumping_branch(c: check.CheckerPtr, mut w: CheckedWhen, 
     if is_null {
         let t = c.subject_here(w)
         if types.MayBeNull(t) { w.after_null = joined_narrows(w.after_null, c.subject_as(w, t.NonNull())) }
-        w.after_null = joined_narrows(w.after_null, c.safeReceivers(w.x.get().Subject))
+        w.after_null = joined_narrows(w.after_null, c.narrows_after(w.evaluated, c.safeReceivers(w.x.get().Subject)))
     }
     // A type branch without a guard excludes that subclass, provided that earlier conditions could not have consumed the same value on a path that goes on.
     let t = w.subject_type
@@ -327,13 +361,13 @@ priv fn CheckerPtr.check_is_condition(c: check.CheckerPtr, mut w: CheckedWhen, m
             found.if_true = joined_narrows(found.if_true, narrows)
             // Nor are the receivers of its safe calls null. What is known of the subject itself comes last, and stays.
             if !is_nullable { found.if_true = joined_narrows(c.subject_not_null(w), found.if_true) }
-            found.if_true = joined_narrows(found.if_true, c.safeSubjectIs(w.x.get().Subject, target))
+            found.if_true = joined_narrows(found.if_true, c.safeSubjectIs(w, target))
         } else { w.later = joined_narrows(w.later, narrows) }
     }
     if is_nullable { return }
     if condition.get().Is { found.not_null += 1 } else {
         c.rule_out_null(mut w, mut found)
-        w.later = joined_narrows(w.later, c.safeSubjectIs(w.x.get().Subject, target))
+        w.later = joined_narrows(w.later, c.safeSubjectIs(w, target))
     }
 }
 
@@ -411,11 +445,11 @@ priv fn CheckerPtr.check_value_condition(c: check.CheckerPtr, mut w: CheckedWhen
         let equality = syntax.BinaryPtr.new_(syntax.Binary { Op: syntax.EQ, X: w.x.get().Subject, Y: condition.get().X })
         let (if_true, if_false, is_bool) = c.boolEquality(equality)
         if is_bool {
-            found.if_true = joined_narrows(found.if_true, if_true)
-            w.later = joined_narrows(w.later, if_false)
+            found.if_true = joined_narrows(found.if_true, c.narrows_after(w.evaluated, if_true))
+            w.later = joined_narrows(w.later, c.narrows_after(w.evaluated, if_false))
         }
         // As with `subject == y`: of a final class without an `equals` of its own, `y` is of its type (see `identNarrows`).
-        found.if_true = joined_narrows(found.if_true, c.identNarrows(equality))
+        found.if_true = joined_narrows(found.if_true, c.narrows_after(w.evaluated, c.identNarrows(equality)))
     }
     // Since Kotlin 2.5 a value of a platform type doesn't count (ProhibitNotNullSmartCastsBasedOnFlexibleComponentsInEqualities): `when (r?.action) { File.separator -> }`
     // smart casts neither `r` nor its `action`, though `identNarrows` gives the subject the platform type.
@@ -489,15 +523,15 @@ priv fn when_null_type(w: CheckedWhen) -> types.Type needs { arena.Memory } {
 }
 
 /// The smart casts of `a.b`, and of what holds its value, where `a?.b`, a subject or the value of its variable, is a `t`: `h.s` to an A after the `is A ->` of `when (h?.s)`.
-priv fn CheckerPtr.safeSubjectIs(c: check.CheckerPtr, subject: syntax.Node, t: types.Type) -> arena.Row<check.Narrow> needs { arena.Memory } {
+priv fn CheckerPtr.safeSubjectIs(c: check.CheckerPtr, w: CheckedWhen, t: types.Type) -> arena.Row<check.Narrow> needs { arena.Memory } {
     let none = arena.Row<check.Narrow> {}
-    let .Member(m) = syntax.node(subject) else { return none }
+    let .Member(m) = syntax.node(w.x.get().Subject) else { return none }
     if !m.get().Safe { return none }
     // The type of `b`, which `a?.b` makes nullable
     let (key, is_known) = c.memberKey(m, if m.get().SafeT.kind == .Invalid { (syntax.ExprBasePtr { h: m.h }).Type() } else { m.get().SafeT })
     if !is_known { return none }
     key.t = c.isNarrowed(key.t, t)
-    joined_narrows(arena.Row.of([key]), c.impliedBy(key))
+    c.narrows_after(w.evaluated, joined_narrows(arena.Row.of([key]), c.impliedBy(key)))
 }
 
 /// Adds what several conditions tell of the subject. `is A, is B ->` makes it the common supertype of A and B, and, of a sealed type, none of its other subclasses: a `when`
@@ -519,7 +553,7 @@ priv fn CheckerPtr.narrow_by_several(c: check.CheckerPtr, w: CheckedWhen, mut fo
     }
     if c.sealed_others(here, found.branch) is .Some(others) { narrow.not = .Some(arena.Ref.new(check.Coverage { null: true, classes: others })) }
     if !narrow.onlyNot || narrow.not.is_some() { found.if_true = joined_narrows(found.if_true, arena.Row.of([narrow])) }
-    if !narrow.onlyNot { found.if_true = joined_narrows(found.if_true, c.safeSubjectIs(w.x.get().Subject, narrow.t)) }
+    if !narrow.onlyNot { found.if_true = joined_narrows(found.if_true, joined_narrows(c.impliedBy(narrow), c.safeSubjectIs(w, narrow.t))) }
 }
 
 /// The type of the subject, `here` before, in a branch whose checks have no common type, as `is String, is Any`. It's the join of what each of them makes of the subject. None if that says nothing new.
@@ -631,27 +665,23 @@ priv fn CheckerPtr.check_guard(c: check.CheckerPtr, mut w: CheckedWhen, mut foun
         w.later = if check.neverFalse(guard) { joined_narrows(joined_narrows(first, w.later), last) } else { joined_narrows(w.later, c.eitherNarrows(joined_narrows(first, last), found.if_true, if_false)) }
     }
     found.if_true = joined_narrows(found.if_true, c.narrows_at_end(end, if_true))
+    w.evaluated.push(guard)
 }
 
-/// Takes into account what evaluating the conditions of a branch says of variables, which the scope has after the first `known`. The later branches learn what holds whether they all ran or
-/// not. Returns how many of `w.later` aren't about the conditions' results (see `split_later`).
+/// Takes into account what evaluating the conditions of a branch says of variables, which the scope has after the first `known`. They have all run before the later branches. Returns how
+/// many of `w.later` aren't about the conditions' results (see `split_later`).
 priv fn CheckerPtr.note_evaluated(c: check.CheckerPtr, mut w: CheckedWhen, mut found: BranchConditions, known: i64) -> i64 needs { arena.Memory } {
     // The later branches have it already if there's no subject (see `check_condition`).
     if w.x.get().Subject.is_nil() { return known }
     let (before, first, last) = found.split_later(w, known)
-    let code = arena.Row<syntax.Node> {}
-    for i in 0..found.count {
-        let x = check.condition_at(found.branch, i).get().X
-        if !x.is_nil() { code.push(x) }
-    }
+    let conditions = conditions_of(found.branch)
+    w.evaluated.push_all(conditions)
+    // What a condition says that `true` or `false` is compared with is of its end.
+    let code = if syntax.node(w.x.get().Subject) is .BoolLit(_) { arena.Row<syntax.Node> {} } else { conditions }
     found.if_true = c.narrows_after(code, found.if_true)
     first = c.narrows_after(code, first)
     found.put_first = first.len()
-    let branch = c.get().state.r#scope
-    let narrows = branch.narrows()
-    branch.set_narrows(narrows.sub(0, known).duplicate())
-    before = c.narrows_with_or_without(before, narrows.from(known).duplicate())
-    branch.set_narrows(narrows)
+    before = joined_narrows(before, c.get().state.r#scope.narrows().from(known))
     w.later = joined_narrows(joined_narrows(first, before), c.narrows_after(code, last))
     before.len()
 }

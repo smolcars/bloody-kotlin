@@ -1,0 +1,32 @@
+// What an expression says of a variable that a part of it assigns, and what the conditions of a `when` say once they have run.
+fun two(a: Any?, b: Any?) = 1
+fun isTrue(first: Int?) { var i = first; if ((i != null && i++ > 0) == true) println(i + 1) }
+fun trueIs(first: Int?) { var i = first; if (true == (i != null && i++ > 0)) println(i + 1) }
+fun isNotFalse(first: Int?) { var i = first; if ((i != null && i++ > 0) != false) println(i + 1) }
+fun notIsFalse(first: Int?) { var i = first; if (!(i != null && i++ > 0) == false) println(i + 1) }
+fun notByName(first: Int?) { var i = first; if ((i == null || i++ > 5).not()) println(i + 1) }
+fun whenOfIt(first: Int?) { var i = first; when (i != null && i++ > 0) { true -> println(i + 1); else -> println(i) } }
+fun elvis(first: String?) { var s = first; if (s?.let { true } ?: false) println(s.length) }
+fun equalInSafeCall(first: String?) { var s = first; if (s?.equals("a") == true) println(s.length) }
+fun castFirst(first: String?, c: Boolean) { var s = first; two(s as String, if (c) { s = "cast"; 1 } else 2); println(s.length) }
+fun castAfter(first: String?, c: Boolean) { var s = first; two(if (c) { s = null; 1 } else 2, s as String); println(s.length) }
+fun requiredAfter(first: String?, c: Boolean) { var s = first; two(if (c) { s = null; 1 } else 2, requireNotNull(s)); println(s.length) }
+fun castAfterInCondition(first: String?, c: Boolean) { var s = first; if (two(if (c) { s = null; 1 } else 2, s as String) > 0) println(s.length) }
+fun requiredAtTheEnd(first: String?, c: Boolean) { var s = first; require(two(if (c) { s = null; 1 } else 2, 1) > 0 && s != null); println(s.length) }
+fun assertedAfter(first: String?, b: Boolean, c: Boolean) { var s = first; if (b && two(if (c) { s = null; 1 } else 2, s!!) > 0) println(s.length) }
+fun lengthOf(first: String?) { var s = first; if ((s as String).length > 1) { s = "x" }; println(s.length) }
+fun firstCondition(x: Int, first: String?) { var s = first; when (x) { s!!.length -> println(s.length); else -> println(s.length + 1) } }
+fun firstOfTwo(x: Int, first: String?) { when (x) { first!!.length, 1 -> println(first.length); else -> println(first.length + 1) } }
+fun laterCondition(x: Int, first: String?) { when (x) { 1 -> println("one"); first!!.length -> println(first.length); 2 -> println(first.length + 1); else -> println(first.length + 2) } }
+fun secondOfTwo(x: Int, first: String?) { when (x) { 1, first!!.length -> println("equal"); else -> println(first.length + 1) } }
+fun castInSecond(x: Int, first: Any?) { when (x) { 1, (first as Int) -> println(first); else -> println(first + 1) } }
+fun requiredInSecond(x: Any, first: Any?) { when (x) { 1, requireNotNull(first) -> println(first); else -> { val a: Any = first; println(a) } } }
+fun rangeInSecond(x: Int, first: String?) { when (x) { 1, in 2..first!!.length -> println("in"); else -> println(first.length) } }
+fun main() {
+    for (i in listOf(null, -1, 0, 1, 7)) { isTrue(i); trueIs(i); isNotFalse(i); notIsFalse(i); notByName(i); whenOfIt(i) }
+    for (s in listOf(null, "a", "abc")) { elvis(s); equalInSafeCall(s) }
+    castFirst("a", true); castFirst("a", false); castAfter("a", false); requiredAfter("a", false); castAfterInCondition("a", false); requiredAtTheEnd("a", false)
+    assertedAfter("a", true, false); assertedAfter(null, false, true); lengthOf("a"); lengthOf("abc")
+    for (x in 1..3) { firstCondition(x, "ab"); firstOfTwo(x, "ab"); laterCondition(x, "abc"); secondOfTwo(x, "ab"); castInSecond(x, 2); requiredInSecond(x, 2); rangeInSecond(x, "ab") }
+    laterCondition(1, null); secondOfTwo(1, null); castInSecond(1, null); requiredInSecond(1, null); rangeInSecond(1, null)
+}

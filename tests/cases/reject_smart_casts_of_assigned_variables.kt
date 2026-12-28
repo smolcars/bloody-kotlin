@@ -1,0 +1,49 @@
+// REJECT: nullable receiver of type
+fun two(a: Any?, b: Any?) = 1
+fun either(first: String?, c: Boolean) { var s = first; if (s != null || (if (c) { s = "a"; true } else { s = "b"; true }))
+    println(s.length) }
+fun eitherByRun(first: Any?) { var s = first; if (s is Int || run { s = 5; true })
+    println(s + 1) }
+fun elvis(first: String?) { var s = first; if (s?.let { s = null; true } ?: false)
+    println(s.length) }
+fun elvisWithArgument(first: String?, c: Boolean) { var s = first; if (s?.equals(if (c) { s = null; "a" } else "b") ?: false)
+    println(s.length) }
+fun elvisOfCount(first: Int?) { var i = first; if ((i != null && i++ > 0) ?: false)
+    println(i + 1) }
+fun equalToTrue(first: String?) { var s = first; if (s?.let { s = null; true } == true)
+    println(s.length) }
+fun equalElvis(first: String?, c: Boolean) { var s = first; if ((s ?: (if (c) { s = null; "a" } else "b")) == "x")
+    println(s.length) }
+fun castFirst(first: String?, c: Boolean) { var s = first; two(s as String, if (c) { s = null; 1 } else 2)
+    println(s.length) }
+fun requiredFirst(first: String?, c: Boolean) { var s = first; two(requireNotNull(s), if (c) { s = null; 1 } else 2)
+    println(s.length) }
+fun castInValue(first: String?, c: Boolean) { var s = first; val t = two(s as String, if (c) { s = null; 1 } else 2)
+    println(s.length) }
+fun castInAssignment(first: String?, c: Boolean) { var s = first; var t = 0; t = two(s as String, if (c) { s = null; 1 } else 2)
+    println(s.length + t) }
+fun castBeforeRun(first: String?) { var s = first; two(s as String, run { s = null; 1 })
+    println(s.length) }
+fun castBeforeFittingRun(first: String?) { var s = first; two(s as String, run { s = "b"; 1 })
+    println(s.length) }
+fun castInCondition(first: String?, c: Boolean) { var s = first; if (two(s as String, if (c) { s = null; 1 } else 2) > 0)
+    println(s.length) }
+fun castInReceiver(first: String?) { var s = first; (s as String).let { s = null; 1 }
+    println(s.length) }
+fun castBeforeBranch(first: String?) { var s = first; if ((s as String).length > 1) { s = null }
+    println(s.length) }
+fun secondCondition(x: Int, first: String?) { when (x) { 1, first!!.length
+    -> println(first.length); else -> {} } }
+fun secondConditionOfVar(x: Int, first: String?) { var s = first; when (x) { 1, s!!.length
+    -> println(s.length); else -> {} } }
+fun castInSecond(x: Int, first: Any?) { when (x) { 1, (first as Int)
+    -> println(first + 1); else -> {} } }
+fun rangeInSecond(x: Int, first: String?) { when (x) { 1, in 1..first!!.length
+    -> println(first.length); else -> {} } }
+fun castInGuard(x: Any, first: Any?) { when (x) { is Int if x == (first as Int) -> println(first + 1)
+    2 -> println(first + 1); else -> {} } }
+fun afterSecond(x: Int, first: String?) { when (x) { 1, first!!.length -> {}; else -> {} }
+    println(first.length) }
+fun afterLater(x: Int, first: String?) { when (x) { 1 -> {}; first!!.length -> {}; else -> {} }
+    println(first.length) }
+fun main() {}

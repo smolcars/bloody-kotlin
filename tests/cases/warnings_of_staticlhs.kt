@@ -62,3 +62,4 @@ fun moreRefs() {
     OwnInner::In // UNUSED_EXPRESSION
 }
 // NAMES:
+// OTHER COLUMNS: Main.kt:29:12 Main.kt:30:7 Main.kt:31:8 Main.kt:32:7 Main.kt:50:8 Main.kt:51:12 Main.kt:52:8 Main.kt:53:11 Main.kt:54:14 Main.kt:55:13 Main.kt:56:12 Main.kt:57:18 Main.kt:58:18 Main.kt:59:19 Main.kt:60:11 Main.kt:61:12 Main.kt:62:13

@@ -5,7 +5,6 @@ fun f() {
 }
 // CASE: if without a condition
 // NAMES:
-// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 fun f(x: Any) {
     when (x) {
         if x == "1" -> 1
@@ -62,7 +61,6 @@ class A : (name: ) {
 // CASE: function type with a keyword for a parameter type
 // NAMES:
 // ONLY JETBRAINS: Main.kt:2:14: SYNTAX
-// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 fun test(x: Int, y: Int) {
     if (x < (if (y > 115) 1 else 2)) {
         Unit
@@ -136,7 +134,6 @@ package a
 :Suppress(receiver = 1
 // CASE: annotations that the parser looks past first
 // NAMES:
-// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 annotation class A(val c: Char)
 annotation class T<X>
 fun f(b: Boolean) = if (b) @A('') 1 else 2

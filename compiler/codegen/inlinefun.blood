@@ -1,0 +1,1719 @@
+namespace codegen
+
+/// Locks the inline functions, which all files share, until as many `unlockInline`.
+@overflow(wrap)
+pub fn FileStatePtr.lockInline(state: codegen.FileStatePtr) needs { arena.Memory } {
+    if state.get().inlineDepth == 0 { codegen.inlineMu.lock() }
+    state.set_inlineDepth(state.get().inlineDepth + 1)
+}
+
+@overflow(wrap)
+pub fn FileStatePtr.unlockInline(state: codegen.FileStatePtr) needs { arena.Memory } {
+    state.set_inlineDepth(state.get().inlineDepth - 1)
+    if state.get().inlineDepth == 0 {
+        // Both have nothing to do unless a copy failed.
+        state.restore_captures()
+        state.restoreNames(0)
+        codegen.inlineMu.unlock()
+    }
+}
+
+/// Whether lambda `l` is inlined where it is generated now. The checker decided it, but for a while a copy
+/// can need it the other way: see decided.
+pub fn GenPtr.inlines(g: codegen.GenPtr, l: syntax.LambdaPtr) -> bool needs { arena.Memory } {
+    if g.get().shared.get().inlinedAs.find(l) is .Some(now) { now } else { l.get().Inline }
+}
+
+/// Runs `go` with lambda `l` inlined, or as an object. Only for this file, as other files can have a copy of
+/// the same lambda at the same time.
+pub fn GenPtr.decided(g: codegen.GenPtr, l: syntax.LambdaPtr, inlined: bool, go: () -> ()) needs { arena.Memory } {
+    let lambdas = g.get().shared.get().inlinedAs
+    let (before, had) = lambdas.read(l)
+    lambdas.set(l, inlined)
+    go()
+    if had { lambdas.set(l, before) } else { lambdas.remove(l) }
+}
+
+/// Gives back the lock after a panic, for the other files.
+pub fn FileStatePtr.releaseInline(state: codegen.FileStatePtr) needs { arena.Memory } {
+    if state.get().inlineDepth == 0 { return }
+    state.set_inlineDepth(1)
+    state.unlockInline()
+}
+
+// slot returns the local that holds variable v, a local or a parameter,
+// in the code being generated.
+//
+// The locals are kept by file, not on the VarSyms: those of the program's
+// inline functions, and the captures of their object expressions, are
+// shared by every file that copies them, and files are generated in
+// parallel. One goroutine generates a file, so its map needs no lock.
+@overflow(wrap)
+pub fn GenPtr.slot(g: codegen.GenPtr, v: types.VarSymPtr) -> i64 needs { arena.Memory } {
+    return g.get().shared.get().slots.get(v)
+}
+
+/// Remembers how to take back a change that a copy makes to the file's state.
+@overflow(wrap)
+fn GenPtr.undoable(g: codegen.GenPtr, swap: codegen.Swap) needs { arena.Memory } { g.set_undo(g.get().undo.with(swap)) }
+
+/// Takes back the changes since the list had `n` of them.
+@overflow(wrap)
+fn GenPtr.undo_to(g: codegen.GenPtr, n: i64) needs { arena.Memory } {
+    while g.get().undo.len() > n {
+        let last = g.get().undo.len() - 1
+        let swap = g.get().undo.at(last)
+        g.set_undo(g.get().undo.sub(0, last))
+        let _ = g.swap(swap)
+    }
+}
+
+/// Swaps the variables' locals with the ones that saveSlots recorded.
+fn GenPtr.swap_slots(g: codegen.GenPtr, saved: arena.Table<types.VarSymPtr, i64>) needs { arena.Memory } {
+    for v in saved.keys().view() {
+        let slot = saved.get(v)
+        saved.set(v, g.slot(v))
+        g.setSlot(v, slot)
+    }
+}
+
+// setSlot records that local slot holds variable v: see slot.
+@overflow(wrap)
+pub fn GenPtr.setSlot(g: codegen.GenPtr, v: types.VarSymPtr, slot: i64) needs { arena.Memory } {
+    g.get().shared.get().slots.set(v, slot)
+}
+
+// copyStack returns the copies that the code of a lambda or an object
+// expression nested in the code being generated is in (see gen.copied).
+@overflow(wrap)
+pub fn GenPtr.copyStack(g: codegen.GenPtr) -> arena.Row<codegen.SrcInlinePtr> needs { arena.Memory } {
+    if g.get().srcInl.len() == 0 {
+        return g.get().copied
+    }
+    return g.get().copied.clipped().with_all(g.get().srcInl)
+}
+
+// reifiedSubst returns the type arguments of the reified type parameters
+// of the copy being generated, also in the methods of its lambdas, or nil.
+@overflow(wrap)
+pub fn GenPtr.reifiedSubst(g: codegen.GenPtr) -> arena.Table<types.TypeParamSymPtr, types.Arg> needs { arena.Memory } {
+    let n = g.get().srcInl.len()
+    if n > 0 && !g.get().srcInl.at(n - 1).get().reified.is_nil() {
+        return g.get().srcInl.at(n - 1).get().reified
+    }
+    return g.get().lambdaReified
+}
+
+// srcReturn generates a return from the body of an inline function being
+// copied: the value is computed, the finally blocks of the trys it leaves
+// run, and it jumps to the copy's end, leaving the value.
+@overflow(wrap)
+pub fn GenPtr.srcReturn(g: codegen.GenPtr, x: syntax.JumpPtr, ctx: codegen.SrcInlinePtr) needs { arena.Memory } {
+    let c = g.get().code
+    let ret = ctx.get().d.get().Sym.get().Ret
+    if ret.kind == .Unit {
+        if !x.get().X.is_nil() {
+            g.exprAs(x.get().X, types.UnitType)
+        }
+    } else {
+        g.exprAs(x.get().X, ret)
+    }
+    if !c.Reachable() {
+        return
+    }
+    let tmp = -1i64
+    if codegen.size(ret) > 0 {
+        tmp = c.AllocLocal(codegen.desc(ret))
+        c.Local(codegen.storeOp(ret), tmp)
+    }
+    let groups = g.open_groups()
+    defer { g.set_open_groups(groups) }
+    if x.get().ToMarker { g.toMarker(ctx.get().marker) }
+    let ended = g.leaveGrouped(ctx.get().tries, ctx.get().groups, false)
+    c.PopTo(ctx.get().depth)
+    if tmp >= 0 {
+        c.Local(codegen.loadOp(ret), tmp)
+    }
+    if !ended {
+        g.endGroups(ctx.get().groups)
+    }
+    c.Jump(jvm.GOTO, ctx.get().end)
+}
+
+// inlinedInvoke returns the lambda that an invoke in the body being copied
+// invokes, if it is an inlined lambda's parameter: also in a lambda or
+// an object expression of the body, whose code is generated elsewhere
+// (see place_lambdas).
+@overflow(wrap)
+pub fn GenPtr.inlinedInvoke(g: codegen.GenPtr, x: syntax.CallPtr) -> (syntax.LambdaPtr, codegen.SrcInlinePtr) needs { arena.Memory } {
+    let (id, ok) = syntax.IdentPtr.narrow(x.get().Fun)
+    if !ok {
+        return (syntax.LambdaPtr {}, codegen.SrcInlinePtr {})
+    }
+    return g.inlinedLambda(id.get().Sym)
+}
+
+// inlinedLambda returns the inlined lambda whose parameter v is, in the body
+// being copied, as inlinedInvoke does.
+fn GenPtr.inlinedLambda(g: codegen.GenPtr, v: types.VarSymPtr) -> (syntax.LambdaPtr, codegen.SrcInlinePtr) needs { arena.Memory } {
+    if v.is_nil() {
+        return (syntax.LambdaPtr {}, codegen.SrcInlinePtr {})
+    }
+    let ctx = codegen.copyWith(g.get().srcInl, v)
+    if ctx.is_nil() { ctx = codegen.copyWith(g.get().copied, v) }
+    if ctx.is_nil() { return (syntax.LambdaPtr {}, codegen.SrcInlinePtr {}) }
+    return (ctx.get().lambdas.get(v), ctx)
+}
+
+/// The innermost one of `copies` whose function has the parameter `v`, or nil. The code being
+/// generated can be that of an inline member of an object in it.
+fn copyWith(copies: arena.Row<codegen.SrcInlinePtr>, v: types.VarSymPtr) -> codegen.SrcInlinePtr needs { arena.Memory } {
+    let i = copies.len() - 1
+    while i >= 0 {
+        if copies.at(i).get().d.get().Sym.get().Params.index_of(v, { a, b => a == b }) >= 0 { return copies.at(i) }
+        i -= 1
+    }
+    codegen.SrcInlinePtr {}
+}
+
+/// The copies around ctx, a copy that the method being generated is in. Ctx itself only knows
+/// those of the method that it was copied into.
+fn GenPtr.copiesAround(g: codegen.GenPtr, ctx: codegen.SrcInlinePtr) -> arena.Row<codegen.SrcInlinePtr> needs { arena.Memory } {
+    let i = g.get().copied.index_of(ctx, { a, b => a == b })
+    if i < 0 { ctx.get().outer } else { g.get().copied.sub(0, i) }
+}
+
+/// Generates code of the caller of the copy ctx, of which l is the lambda for param, while the code of that
+/// copy or of others in it is being generated. In the method of a lambda or object of theirs, it
+/// reads its variables from what place_lambdas made the method capture.
+fn GenPtr.asCaller(g: codegen.GenPtr, ctx: codegen.SrcInlinePtr, l: syntax.LambdaPtr, param: types.VarSymPtr, run: () -> ()) needs { arena.Memory } {
+    let (copies, copied, standIns, reified, noLines, lines) = (g.get().srcInl, g.get().copied, g.get().standIns, g.get().lambdaReified, g.get().noLines, g.get().lines)
+    if copies.index_of(ctx, { a, b => a == b }) >= 0 {
+        g.set_srcInl(ctx.get().outer)
+        g.set_noLines(ctx.get().noLines)
+        g.set_lines(ctx.get().lines)
+    } else {
+        g.set_copied(g.copiesAround(ctx))
+        g.set_standIns(g.stand_ins_of(l, param))
+        g.set_srcInl(arena.Row<codegen.SrcInlinePtr> {})
+        g.set_lambdaReified(ctx.get().callerReified)
+        g.set_noLines(noLines + 1)
+    }
+    run()
+    g.set_srcInl(copies)
+    g.set_copied(copied)
+    g.set_standIns(standIns)
+    g.set_lambdaReified(reified)
+    g.set_noLines(noLines)
+    g.set_lines(lines)
+}
+
+// inlinedArg returns the lambda that call x passes for parameter i if it
+// is inlined.
+@overflow(wrap)
+pub fn inlinedArg(x: syntax.CallPtr, i: i64, inlines: (syntax.LambdaPtr) -> bool) -> syntax.LambdaPtr needs { arena.Memory } {
+    let items = x.get().Args
+    for k in 0i64..items.len() {
+        let a = items.at(k)
+        let j = k
+        if !x.get().ArgMap.is_nil() {
+            j = x.get().ArgMap.at(k)
+        }
+        if syntax.node(a) is .Lambda(l) && j == i && inlines(l) {
+            return l
+        }
+    }
+    return syntax.LambdaPtr {}
+}
+
+// convertedArg returns, if call x of the program's inline function d
+// passes for its parameter i a function value converted to a suspend
+// one, the conversion, its lambda and its $f: unless the value is one of
+// the inlined lambdas being forwarded, the lambda is inlined, as kotlinc
+// inlines it, and its invoke of the value is no suspension point. The
+// argument is the value, in $f's local.
+@overflow(wrap)
+pub fn convertedArg(x: syntax.CallPtr, d: syntax.FunDeclPtr, i: i64) -> (syntax.CallPtr, syntax.LambdaPtr, types.VarSymPtr) needs { arena.Memory } {
+    if i >= d.get().Inlinable.len() || (!d.get().Inlinable.at(i)) || d.get().Params.at(i).get().Crossinline {
+        return (syntax.CallPtr {}, syntax.LambdaPtr {}, types.VarSymPtr {})
+    }
+    let items = x.get().Args
+    for k in 0i64..items.len() {
+        let a = items.at(k)
+        let j = k
+        if !x.get().ArgMap.is_nil() {
+            j = x.get().ArgMap.at(k)
+        }
+        if j != i {
+            continue
+        }
+        let (_, l, fv) = codegen.conversion(a)
+        if !l.is_nil() {
+            return (syntax.CallPtr.expect(a), l, fv)
+        }
+    }
+    return (syntax.CallPtr {}, syntax.LambdaPtr {}, types.VarSymPtr {})
+}
+
+// unconverted returns the function value that the suspend conversion x
+// converts, f.let { $f -> { $f() } } (see check's suspendConverted), or
+// x: an inlined lambda converted to a suspend one for an inline function
+// is forwarded to it as it is, as kotlinc does.
+@overflow(wrap)
+pub fn unconverted(x: syntax.Node) -> syntax.Node needs { arena.Memory } {
+    let (call, ok) = syntax.CallPtr.narrow(x)
+    if !ok || call.get().Args.len() != 1 {
+        return x
+    }
+    let (t2_, t3_) = syntax.MemberPtr.narrow(call.get().Fun)
+    let m = t2_
+    ok = t3_
+    if !ok || !m.get().Name.is("let") {
+        return x
+    }
+    let (t5_, t6_) = syntax.CheckedPtr.narrow(m.get().X)
+    let ch = t5_
+    ok = t6_
+    let (l, ok2) = syntax.LambdaPtr.narrow(call.get().Args.at(0))
+    if !ok || !ok2 || l.get().Params.len() != 1 || !l.get().Params.at(0).get().Name.is("$$f") {
+        return x
+    }
+    return ch.get().X
+}
+
+// conversion returns, for suspend conversion x of a function value that
+// isn't nullable, f.let { $f -> { $f() } } (see check's suspendConverted),
+// the converted value, the lambda the conversion makes and its $f.
+@overflow(wrap)
+pub fn conversion(x: syntax.Node) -> (syntax.CheckedPtr, syntax.LambdaPtr, types.VarSymPtr) needs { arena.Memory } {
+    if codegen.unconverted(x) == x {
+        return (syntax.CheckedPtr {}, syntax.LambdaPtr {}, types.VarSymPtr {})
+    }
+    let call = syntax.CallPtr.expect(x)
+    let m = syntax.MemberPtr.expect(call.get().Fun)
+    let outer = syntax.LambdaPtr.expect(call.get().Args.at(0))
+    if m.get().Safe || outer.get().Body.get().Stmts.len() != 1 {
+        return (syntax.CheckedPtr {}, syntax.LambdaPtr {}, types.VarSymPtr {})
+    }
+    let (s, ok) = syntax.ExprStmtPtr.narrow(outer.get().Body.get().Stmts.at(0))
+    if !ok {
+        return (syntax.CheckedPtr {}, syntax.LambdaPtr {}, types.VarSymPtr {})
+    }
+    let (t3_, t4_) = syntax.LambdaPtr.narrow(s.get().X)
+    let l = t3_
+    ok = t4_
+    let ps = outer.ParamSyms()
+    if !ok || ps.len() != 1 || ps.at(0).is_nil() {
+        return (syntax.CheckedPtr {}, syntax.LambdaPtr {}, types.VarSymPtr {})
+    }
+    return (syntax.CheckedPtr.expect(m.get().X), l, ps.at(0))
+}
+
+// selfType returns the type of this in the code of class owner's
+// members: a value class's underlying value, as its -impl methods take it.
+@overflow(wrap)
+pub fn selfType(owner: types.ClassSymPtr) -> types.Type needs { arena.Memory } {
+    if owner.get().Value {
+        return owner.get().Underlying.get().Type
+    }
+    return owner.This()
+}
+
+// inlineBody copies d's body, for call x whose context arguments and
+// receiver, if d is an extension, are on the stack. It leaves the
+// result, of d's result type.
+@overflow(wrap)
+pub fn GenPtr.inlineBody(g: codegen.GenPtr, x: syntax.CallPtr, d: syntax.FunDeclPtr) needs { arena.Memory } {
+    g.get().shared.lockInline()
+    defer { g.get().shared.unlockInline() }
+    let changes = g.get().undo.len()
+    defer { g.undo_to(changes) }
+    g.undoable(.Names { start: g.get().shared.get().renamed.len(), names: arena.Row<codegen.Renamed> {} })
+    let f = d.get().Sym
+    // Inside of another copy of d, this one starts without that one's lambdas.
+    if g.get().shared.get().captured.len() > 0 {
+        g.capture_frames(d, arena.Table<types.VarSymPtr, arena.Row<types.VarSymPtr>> {})
+    }
+    g.ownNames(d)
+    let lambdaParams = g.lambdaArgParams(x, d)
+    if g.reifiedArgs(x, f).len() > 0 {
+        g.nameObjects(d, { a => codegen.GenPtr_inlineBody_test(a) })
+    } else if lambdaParams.len() > 0 || g.get().shared.get().copies.len() > 0 {
+        g.nameObjects(d, { a => g.takesLambda(lambdaParams, a) })
+    }
+    g.copySerializers(x, f)
+    let c = g.get().code
+    let saved = g.saveSlots(d)
+    let hidden = g.hideCaptured(saved)
+    let around = g.get().standIns
+    g.set_standIns(othersStandIns(around, saved))
+    g.undoable(.Slots { slots: saved, hidden, standIns: around })
+    // The copy's lines are mapped to the function's file, for the
+    // outermost call's line, and its locals named with one more $iv.
+    let callerLines = g.get().lines
+    let lines = codegen.LineMapPtr {}
+    let (file, ok) = g.inlineFile(d)
+    if ok && g.get().noLines == 0 {
+        let depth = 1i64
+        if !callerLines.is_nil() {
+            depth = callerLines.get().depth + 1
+        }
+        lines = codegen.LineMapPtr.new_(codegen.LineMap { file: file, call: g.callLine((syntax.ExprBasePtr { h: x.h }).Pos()), depth: depth })
+    }
+    let mapped = !lines.is_nil()
+    // The copy's named locals end with it, so that a later suspension
+    // point zeroes them rather than saving them.
+    let nameScope = c.Scope()
+    let r#self = -1i64
+    if f.get().Ext && !f.get().Owner.is_nil() {
+        r#self = g.storeSelf(f.get().Owner)
+        codegen.nameCopied(c, lines, r#self, arena.text("this_"))
+        let t10_ = c.AllocLocal(codegen.desc(f.get().Recv))
+        g.setSlot(d.get().RecvSym, t10_)
+        c.Local(codegen.storeOp(f.get().Recv), g.slot(d.get().RecvSym))
+        codegen.nameCopied(c, lines, g.slot(d.get().RecvSym), arena.text("$$this$").concat(d.get().Name))
+    } else if f.get().Ext {
+        let t12_ = c.AllocLocal(codegen.desc(f.get().Recv))
+        g.setSlot(d.get().RecvSym, t12_)
+        c.Local(codegen.storeOp(f.get().Recv), g.slot(d.get().RecvSym))
+        codegen.nameCopied(c, lines, g.slot(d.get().RecvSym), arena.text("$$this$").concat(d.get().Name))
+    } else if !f.get().Owner.is_nil() {
+        r#self = g.storeSelf(f.get().Owner)
+        codegen.nameCopied(c, lines, r#self, arena.text("this_"))
+    }
+    {
+        let i = f.get().Contexts.len() - 1
+        while i >= 0 {
+            let p = f.get().Contexts.at(i)
+            g.setSlot(p, c.AllocLocal(codegen.desc(p.get().Type)))
+            c.Local(codegen.storeOp(p.get().Type), g.slot(p))
+            codegen.nameCopied(c, lines, g.slot(p), p.get().Name)
+            i -= 1
+        }
+    }
+    // The body of a member of an inner, local or anonymous class reads
+    // what the class captures, its outer instance among them, from self.
+    let captures = if r#self >= 0 { g.memberCaptures(f.get().Owner, r#self) } else { arena.Table<types.VarSymPtr, i64> {} }
+    let passes = if captures.len() > 0 { g.lambdas_captured_by(f.get().Owner) } else { arena.Table<syntax.LambdaPtr, bool> {} }
+    // A function value converted to a suspend one is inlined as the
+    // conversion's lambda, as kotlinc's: see convertedArg.
+    let convs = arena.Table.new<i64, syntax.LambdaPtr>()
+    let items = f.get().Params
+    for i in 0i64..items.len() {
+        let (l, _) = g.forwardedArg(x, i)
+        if !l.is_nil() {
+            continue
+        }
+        let (conv, l, fv) = codegen.convertedArg(x, d, i)
+        if !l.is_nil() {
+            convs.set(i, l)
+            if g.get().shared.get().inlinedConvs.is_nil() {
+                g.get().shared.set_inlinedConvs(arena.Table.new<syntax.CallPtr, types.VarSymPtr>())
+            }
+            g.undoable(g.swap(.Conversion { call: conv, v: fv }))
+        }
+    }
+    // The arguments, in the parameters' order, go to the parameters'
+    // locals; an inlined lambda's placeholder is dropped. A composable's
+    // copy calls composables with the caller's Composer.
+    let passed = arena.Table.new<i64, syntax.IdentPtr>()
+    let items = f.get().Params
+    for i in 0i64..items.len() {
+        let id = g.passedOnArg(x, d, i)
+        if !id.is_nil() {
+            passed.set(i, id)
+            if g.get().passedOn.is_nil() {
+                g.set_passedOn(arena.Table.new<syntax.IdentPtr, bool>())
+            }
+            g.undoable(g.swap(.Passed { argument: id, on: true }))
+        }
+    }
+    let mask = g.valueArgs(x, f)
+    let lambdas = arena.Table.new<types.VarSymPtr, syntax.LambdaPtr>()
+    let owners = arena.Table.new<syntax.LambdaPtr, codegen.SrcInlinePtr>()
+    let passedBy = arena.Table.new<types.VarSymPtr, types.VarSymPtr>()
+    {
+        let i = f.get().Params.len() - 1
+        while i >= 0 {
+            let p = f.get().Params.at(i)
+            let l = codegen.inlinedArg(x, i, { l => g.inlines(l) })
+            if !l.is_nil() {
+                c.Op(jvm.POP)
+                lambdas.set(p, l)
+                i -= 1
+                continue
+            }
+            let id = passed.get(i)
+            if !id.is_nil() {
+                c.Op(jvm.POP)
+                g.setSlot(p, g.slot(id.get().Sym))
+                g.get().inlineParams.set(p, true)
+                i -= 1
+                continue
+            }
+            let (l, owner) = g.forwardedArg(x, i)
+            if !l.is_nil() {
+                c.Op(jvm.POP)
+                passedBy.set(p, codegen.lambdaParam(codegen.argOf(x, i)))
+                lambdas.set(p, l)
+                owners.set(l, owner)
+                i -= 1
+                continue
+            }
+            let l = convs.get(i)
+            if !l.is_nil() {
+                c.Op(jvm.POP)
+                lambdas.set(p, l)
+                i -= 1
+                continue
+            }
+            g.setSlot(p, c.AllocLocal(codegen.desc(p.get().Type)))
+            if codegen.size(p.get().Type) > 0 {
+                g.storeArg(f, i, mask)
+                codegen.nameCopied(c, lines, g.slot(p), p.get().Name)
+            } else if p.get().Type.kind == .Unit && !p.get().Type.is_nullable {
+                // A Unit argument is a kotlin.Unit, or null if omitted, which
+                // the copy doesn't read.
+                c.Op(jvm.POP)
+            }
+            i -= 1
+        }
+    }
+    // The lambdas that nested code invokes are copied there.
+    g.place_lambdas(d, lambdas, owners, passedBy, captures)
+    // A composable's copy is a flag scope of its own.
+    let r#scope = g.flag_scope()
+    let compose = g.get().compose
+    defer { g.set_compose(compose) }
+    if f.get().Composable && !r#scope.is_nil() { g.enter_flag_scope(g.copyScope(x, d, mask)) }
+    // Omitted arguments are the parameters' default values, which can
+    // read the parameters before them, and a member's this.
+    // The function as the markers of its lambdas name it: the method
+    // kotlinc copies, name$default if arguments are omitted.
+    let r#fn = f.JVM()
+    if mask.any() {
+        r#fn = r#fn.concat(arena.text("$$default"))
+    }
+    let callerReified = g.reifiedSubst()
+    // A lambda resumes its caller's prefix while the rest of the stack
+    // is suspended. Nested calls must not append over those copies,
+    // including when the lambda is forwarded through a library.
+    let outer = g.get().srcInl.clipped()
+    let defaults = codegen.SrcInlinePtr.new_(codegen.SrcInline { d: d, end: codegen.join(f.get().Ret), depth: c.Depth(), tries: g.get().tries.len(), lambdas: lambdas, owners: owners, outer: outer, reified: g.reifiedArgs(x, f), callerReified: callerReified, noLines: g.get().noLines, lines: callerLines, r#fn: r#fn, r#self: r#self, captures: captures, passes: passes, defaults: true, inl: g.get().inl.len(), r#scope: r#scope })
+    g.set_srcInl(g.get().srcInl.with(defaults))
+    if mapped {
+        g.set_lines(lines)
+    } else {
+        g.set_noLines(g.get().noLines + 1)
+    }
+    let items = f.get().Params
+    for i in 0i64..items.len() {
+        let p = items.at(i)
+        if mask.has(f.get().Contexts.len() + i) && !d.get().Params.at(i).get().Default.is_nil() {
+            if mapped {
+                g.line(syntax.StartPos(d.get().Params.at(i).get().Default))
+            }
+            g.exprAs(d.get().Params.at(i).get().Default, p.get().Type)
+            if codegen.size(p.get().Type) > 0 {
+                c.Local(codegen.storeOp(p.get().Type), g.slot(p))
+            }
+        }
+    }
+    g.set_srcInl(defaults.get().outer)
+    g.set_lines(callerLines)
+    if !mapped {
+        g.set_noLines(g.get().noLines - 1)
+    }
+    // The values on the stack go to locals meanwhile, and are put back
+    // below the result (see spillStack). A try in the body would move
+    // them anyway, and a return from it would then leave them behind.
+    let spilled = g.spillStack()
+    let t35_ = codegen.join(f.get().Ret)
+    let t36_ = c.Depth()
+    let t37_ = g.get().tries.len()
+    let t38_ = g.reifiedArgs(x, f)
+    let t39_ = g.groupDepth()
+    let ctx = codegen.SrcInlinePtr.new_(codegen.SrcInline { d: d, end: t35_, depth: t36_, tries: t37_, lambdas: lambdas, owners: owners, outer: outer, reified: t38_, callerReified: callerReified, noLines: g.get().noLines, lines: callerLines, r#fn: r#fn, r#self: r#self, captures: captures, passes: passes, groups: t39_, inl: g.get().inl.len(), r#scope: r#scope, lambdaParams: lambdaParams })
+    g.set_srcInl(g.get().srcInl.with(ctx))
+    let mark: Option<CodeMark> = .None
+    if mapped {
+        mark = g.mark_code(codegen.joined(["$$i$$f$", f.JVM().view()]))
+        g.set_lines(lines)
+    } else {
+        g.set_noLines(g.get().noLines + 1)
+    }
+    if f.get().Composable && d.get().Group {
+        // As the function's method runs its body: see composeStart.
+        g.openGroup(g.siteKey(d.get().P, arena.text("body"), 0))
+    }
+    if f.get().ComposeMarker && !g.get().compose.is_nil() {
+        ctx.set_marker(g.takeMarker())
+    }
+    if !d.get().Body.is_nil() {
+        g.block(d.get().Body, types.UnitType, false)
+        if mapped && c.Reachable() {
+            // The end of the body, as kotlinc's copy has it, where a
+            // debugger stops before it leaves.
+            g.line(d.get().Body.get().End)
+            c.Op(jvm.NOP)
+        }
+    } else {
+        g.inferredAs(d.get().ExprBody, f.get().Ret, codegen.inferredRet(d))
+    }
+    g.closeGroups(ctx.get().groups)
+    if mapped {
+        g.set_lines(callerLines)
+    } else {
+        g.set_noLines(g.get().noLines - 1)
+    }
+    g.set_srcInl(ctx.get().outer)
+    c.Place(ctx.get().end)
+    if mark is .Some(m) { m.end() }
+    c.EndScope(nameScope)
+    g.line((syntax.ExprBasePtr { h: x.h }).Pos())
+    g.unspill(spilled, codegen.retDesc(f.get().Ret).view())
+}
+
+@overflow(wrap)
+pub fn GenPtr_inlineBody_test(p0_: syntax.ObjectExprPtr) -> bool {
+    return true
+}
+
+/// Reports whether a copy of an inline function with inlined lambdas for `lambdaParams` has a copy
+/// of the class of the object expression `o`: if the object captures an object with a copied class,
+/// whose name its fields and constructor have, or one of the lambdas and declares no classes.
+fn GenPtr.takesLambda(g: codegen.GenPtr, lambdaParams: arena.Table<types.VarSymPtr, bool>, o: syntax.ObjectExprPtr) -> bool needs { arena.Memory } {
+    let (captures, copies) = (o.get().Decl.get().Captures, g.get().shared.get().copies)
+    captures.any_match({ v => v.get().Type.kind == .Class && copies.has(v.get().Type.class) }) || captures.any_match({ v => lambdaParams.get(v) }) && !codegen.nestsClasses(o.get().Decl)
+}
+
+/// Names local `slot` of a copy whose lines are mapped with `lines`: `n`, and `$iv` for each copy that it is in.
+@overflow(wrap)
+fn nameCopied(c: classfile.CodePtr, lines: codegen.LineMapPtr, slot: i64, n: arena.Bytes) needs { arena.Memory } {
+    if !lines.is_nil() && n.len() > 0 && !n.is("_") && (!n.has_prefix(arena.text("<"))) {
+        c.NameLocal(slot, n.concat(characters.repeat(arena.text("$$iv"), lines.get().depth)))
+    }
+}
+
+// callSerializers returns the serializers of the type arguments of call
+// x for the reified type parameters of f, by their names: those the
+// checker found (syntax.Call.Serializers), and those of the type
+// parameters of the copies being generated that the call passes on, as
+// decode<T>() in a copy for a T whose serializer is known.
+@overflow(wrap)
+pub fn GenPtr.callSerializers(g: codegen.GenPtr, x: syntax.CallPtr, f: types.FunSymPtr) -> arena.Table<arena.Bytes, syntax.Node> needs { arena.Memory } {
+    let out = x.get().Serializers
+    if g.get().shared.get().serializers.len() == 0 {
+        return out
+    }
+    let cloned = false
+    let items = f.get().TypeParams
+    for i in 0i64..items.len() {
+        let tp = items.at(i)
+        if !tp.get().Reified || i >= x.get().Reified.len() || !out.get(tp.get().Name).is_nil() {
+            continue
+        }
+        let v = g.paramSerializer(x.get().Reified.at(i))
+        if !v.is_nil() {
+            if !cloned {
+                out = out.duplicate()
+                cloned = true
+                if out.is_nil() {
+                    out = arena.Table.new<arena.Bytes, syntax.Node>()
+                }
+            }
+            out.set(tp.get().Name, v)
+        }
+    }
+    return out
+}
+
+// reifiedParam reports whether t is still a reified type parameter where
+// code is generated: in the method of an inline function, which kotlinc's
+// inliner and kc's copy into callers with the call's type argument.
+@overflow(wrap)
+pub fn GenPtr.reifiedParam(g: codegen.GenPtr, t: types.Type) -> bool needs { arena.Memory } {
+    return t.IsParam() && t.Param().get().Reified && g.get().shared.get().opts.Stdlib
+}
+
+// reifiedIn reports whether t is or mentions a type parameter that is
+// still reified where code is generated: see reifiedParam.
+@overflow(wrap)
+pub fn GenPtr.reifiedIn(g: codegen.GenPtr, t: types.Type) -> bool needs { arena.Memory } {
+    if g.reifiedParam(t) {
+        return true
+    }
+    if t.args.is_nil() {
+        return false
+    }
+    return types.ArgsPtr.List(t.args).any_match({ a => a.variance != .Star && g.reifiedIn(a.T) })
+}
+
+// reifiedElem returns the element type of t, at any depth, if it is an
+// Array, or else t itself, and the depth.
+@overflow(wrap)
+pub fn GenPtr.reifiedElem(g: codegen.GenPtr, t: types.Type) -> (types.Type, i64) needs { arena.Memory } {
+    let t = t
+    let depth = 0i64
+    while t.kind == .Class && t.class == types.ArrayClass.get() && !t.args.is_nil() && types.ArgsPtr.Get(t.args, 0).variance != .Star {
+        t = types.ArgsPtr.Get(t.args, 0).T
+        depth += 1
+    }
+    return (t, depth)
+}
+
+// markerName returns the name of t in kotlinc's markers and whether t has
+// one: T for a type parameter that is still reified (see reifiedParam),
+// T? if it is nullable, and [T for Array<T>.
+@overflow(wrap)
+pub fn GenPtr.markerName(g: codegen.GenPtr, t: types.Type) -> (arena.Bytes, bool) needs { arena.Memory } {
+    let (p, depth) = g.reifiedElem(t)
+    if !g.reifiedParam(p) {
+        return (arena.Bytes {}, false)
+    }
+    let name = p.Param().get().Name
+    for _ in 0i64..depth {
+        name = arena.text("[").concat(name)
+    }
+    if t.is_nullable {
+        name = name.concat(arena.text("?"))
+    }
+    return (name, true)
+}
+
+// marked reports whether arrays of type t are marked for copies.
+@overflow(wrap)
+pub fn GenPtr.marked(g: codegen.GenPtr, t: types.Type) -> bool needs { arena.Memory } {
+    let (_, ok) = g.markerName(t)
+    return ok
+}
+
+// typeOperand returns the type that is, as or ::class of type t in the source
+// checks here, and whether it is marked for copies. As with kotlinc, only
+// those of a type parameter take its type argument: a cast to Array<T>
+// is one to an array of T's erasure.
+@overflow(wrap)
+pub fn GenPtr.typeOperand(g: codegen.GenPtr, t: types.Type) -> (types.Type, bool) needs { arena.Memory } {
+    let (_, depth) = g.reifiedElem(t)
+    if depth > 0 {
+        return (t, false)
+    }
+    let t = g.reify(t)
+    return (t, g.marked(t))
+}
+
+// reifiedMarker writes kotlinc's marker of an operation on reified type
+// parameter t, which comes just before the operation's instruction:
+// Intrinsics.reifiedOperationMarker(kind, "T").
+@overflow(wrap)
+pub fn GenPtr.reifiedMarker(g: codegen.GenPtr, t: types.Type, kind: i64) needs { arena.Memory } {
+    let (p, _) = g.reifiedElem(t)
+    if !g.get().reifiedUse.is_nil() && !g.memberParam(p) {
+        g.get().reifiedUse.set(true)
+    }
+    let (name, _) = g.markerName(t)
+    g.get().code.Iconst(kind.to_i32())
+    g.get().code.Sconst(name)
+    g.invoke(jvm.INVOKESTATIC, arena.text("kotlin/jvm/internal/Intrinsics"), arena.text("reifiedOperationMarker"), arena.text("(ILjava/lang/String;)V"))
+}
+
+// memberParam reports whether type parameter t is one of the member
+// function of the class being generated whose own code is being
+// generated, as an object's inline method's: the method's copiers reify
+// it, not those of the class. A lambda's class in it is a template of the
+// method's copiers, which its markers make them copy.
+@overflow(wrap)
+pub fn GenPtr.memberParam(g: codegen.GenPtr, t: types.Type) -> bool needs { arena.Memory } {
+    let f = t.Param().get().Owner.function() ?? { return false }
+    return g.get().lam.is_nil() && !f.get().Owner.is_nil() && f.get().Owner == g.get().owner
+}
+
+// forwarded returns the inlined lambda that x, an argument in a copy of
+// an inline function, is if it is one of the copy's lambda parameters,
+// and the copy whose caller's code the lambda is.
+@overflow(wrap)
+pub fn GenPtr.forwarded(g: codegen.GenPtr, x: syntax.Node) -> (syntax.LambdaPtr, codegen.SrcInlinePtr) needs { arena.Memory } {
+    let (id, ok) = syntax.IdentPtr.narrow(codegen.unconverted(x))
+    if !ok {
+        return (syntax.LambdaPtr {}, codegen.SrcInlinePtr {})
+    }
+    let (l, ctx) = g.inlinedLambda(id.get().Sym)
+    if l.is_nil() {
+        return (syntax.LambdaPtr {}, codegen.SrcInlinePtr {})
+    }
+    let owner = ctx.get().owners.get(l)
+    if !owner.is_nil() {
+        return (l, owner)
+        // forwarded to this copy in turn
+    }
+    return (l, ctx)
+}
+
+// paramSerializer returns the serializer of the type argument that a
+// copy being generated has for t, one of its reified type parameters, or
+// nil.
+@overflow(wrap)
+pub fn GenPtr.paramSerializer(g: codegen.GenPtr, t: types.Type) -> syntax.Node needs { arena.Memory } {
+    if !t.IsParam() || t.is_nullable {
+        return syntax.Node {}
+    }
+    return g.get().shared.get().serializers.get(t.Param())
+}
+
+// reify substitutes the reified type parameters of the copy being
+// generated in t.
+@overflow(wrap)
+pub fn GenPtr.reify(g: codegen.GenPtr, t: types.Type) -> types.Type needs { arena.Memory } {
+    let s = g.reifiedSubst()
+    if !s.is_nil() {
+        return types.Subst_Apply(s, t)
+    }
+    return t
+}
+
+/// The type argument `t` for a reified type parameter, with the arguments of the copy that the call is in. As in kotlinc's
+/// copies, `S & Any` is `Int?` there if `S` is.
+pub fn GenPtr.reify_argument(g: codegen.GenPtr, t: types.Type) -> types.Type needs { arena.Memory } {
+    let argument = g.reify(types.Type { is_not_null: false, ..t })
+    if t.is_not_null && t.IsParam() && !argument.IsParam() { argument } else { g.reify(t) }
+}
+
+// lambdaArgParams returns the crossinline parameters of inline function d
+// that call x passes a lambda, an anonymous function or a callable
+// reference, or a crossinline parameter of a copy it is in that took one:
+// as kotlinc regenerates an object that captures an inlined lambda at
+// each call site, the copy creates an object of a copy of its class (see
+// nameObjects), whose lambda, a function object in kc's, the object then
+// takes.
+@overflow(wrap)
+pub fn GenPtr.lambdaArgParams(g: codegen.GenPtr, x: syntax.CallPtr, d: syntax.FunDeclPtr) -> arena.Table<types.VarSymPtr, bool> needs { arena.Memory } {
+    let m = arena.Table<types.VarSymPtr, bool> {}
+    let items = x.get().Args
+    for k in 0i64..items.len() {
+        let a = items.at(k)
+        let i = k
+        if !x.get().ArgMap.is_nil() {
+            i = x.get().ArgMap.at(k)
+        }
+        if i < 0 || i >= d.get().Params.len() || (!d.get().Params.at(i).get().Crossinline) || d.get().Params.at(i).get().Sym.is_nil() {
+            continue
+        }
+        if !g.inlinableValue(a) {
+            continue
+        }
+        if m.is_nil() {
+            m = arena.Table.new<types.VarSymPtr, bool>()
+        }
+        m.set(d.get().Params.at(i).get().Sym, true)
+    }
+    return m
+}
+
+// reifiedArgs returns the substitution of a call's type arguments for the
+// reified type parameters of f, in the copy being generated: a type
+// argument that is a reified type parameter of the copy the call is in
+// is its own argument. If f is a member of an object expression, the
+// parameters of the inline function that the object is in are too.
+@overflow(wrap)
+pub fn GenPtr.reifiedArgs(g: codegen.GenPtr, x: syntax.CallPtr, f: types.FunSymPtr) -> arena.Table<types.TypeParamSymPtr, types.Arg> needs { arena.Memory } {
+    let s = arena.Table<types.TypeParamSymPtr, types.Arg> {}
+    if !f.get().Owner.is_nil() && f.get().Owner.get().Anonymous && !g.reifiedSubst().is_nil() {
+        s = g.reifiedSubst().duplicate()
+    }
+    if x.get().Reified.is_nil() {
+        return s
+    }
+    if s.is_nil() {
+        s = arena.Table.new<types.TypeParamSymPtr, types.Arg>()
+    }
+    let items = f.get().TypeParams
+    for i in 0i64..items.len() {
+        let tp = items.at(i)
+        if tp.get().Reified && i < x.get().Reified.len() {
+            s.set(tp, types.Arg { T: g.reify_argument(x.get().Reified.at(i)) })
+        }
+    }
+    return s
+}
+
+// nestsClasses reports whether the code of class d declares an object
+// expression, a local class, a local function, or a lambda whose class
+// the checker named, such as a suspend lambda's, which kc's copy of d
+// would have to copy too, or whose method's descriptor names d: d is
+// left as it is, the class of every copy's objects.
+@overflow(wrap)
+pub fn nestsClasses(d: syntax.ClassDeclPtr) -> bool needs { arena.Memory } {
+    let found = false
+    for st in d.get().Supers.view() {
+        syntax.Inspect(st.get().Call.as_node(), { n => codegen.nestsClasses_visit(mut found, n) })
+        syntax.Inspect(st.get().Delegate, { n => codegen.nestsClasses_visit(mut found, n) })
+    }
+    for m in d.get().Members.view() {
+        match syntax.node(m) {
+            .FunDecl(m) => {
+                codegen.nestsClasses_fun({ n => codegen.nestsClasses_visit(mut found, n) }, m)
+            }
+            .PropDecl(m) => {
+                syntax.Inspect(m.get().Init, { n => codegen.nestsClasses_visit(mut found, n) })
+                codegen.nestsClasses_fun({ n => codegen.nestsClasses_visit(mut found, n) }, m.get().Getter)
+                codegen.nestsClasses_fun({ n => codegen.nestsClasses_visit(mut found, n) }, m.get().Setter)
+            }
+            .InitBlock(m) => {
+                syntax.Inspect(m.get().Body.as_node(), { n => codegen.nestsClasses_visit(mut found, n) })
+            }
+            .SecondaryCtor(m) => {
+                syntax.Inspect(m.get().Delegation.as_node(), { n => codegen.nestsClasses_visit(mut found, n) })
+                syntax.Inspect(m.get().Body.as_node(), { n => codegen.nestsClasses_visit(mut found, n) })
+            }
+            .ClassDecl(m) => {
+                found = found || codegen.nestsClasses(m)
+            }
+            _ => {}
+        }
+    }
+    return found
+}
+
+@overflow(wrap)
+pub fn nestsClasses_visit(mut found: bool, n: syntax.Node) -> bool needs { arena.Memory } {
+    match syntax.node(n) {
+        .ObjectExpr(_) | .LocalClass(_) | .LocalFun(_) => {
+            found = true
+        }
+        .Lambda(n) => {
+            found = found || !n.get().Class.is_empty() || !n.get().SerialClass.is_empty() || !n.get().KFunClass.is_empty()
+        }
+        _ => {}
+    }
+    return !found
+}
+
+@overflow(wrap)
+pub fn nestsClasses_fun(visit: (syntax.Node) -> bool, fd: syntax.FunDeclPtr) needs { arena.Memory } {
+    if fd.is_nil() {
+        return
+    }
+    for p in fd.get().Params.view() {
+        syntax.Inspect(p.get().Default, visit)
+    }
+    syntax.Inspect(fd.get().Body.as_node(), visit)
+    syntax.Inspect(fd.get().ExprBody, visit)
+}
+
+// copySerializers records, while a copy of the program's inline function
+// f for call x is generated, the serializers of the call's type
+// arguments, which serializer<T>() in the copy is then, as the
+// serialization plugin replaces it.
+@overflow(wrap)
+pub fn GenPtr.copySerializers(g: codegen.GenPtr, x: syntax.CallPtr, f: types.FunSymPtr) needs { arena.Memory } {
+    let sers = g.callSerializers(x, f)
+    if sers.len() == 0 {
+        return
+    }
+    if g.get().shared.get().serializers.is_nil() {
+        g.get().shared.set_serializers(arena.Table.new<types.TypeParamSymPtr, syntax.Node>())
+    }
+    let saved = arena.Table.new<types.TypeParamSymPtr, syntax.Node>()
+    for tp in f.get().TypeParams.view() {
+        let v = sers.get(tp.get().Name)
+        if !v.is_nil() && tp.get().Reified {
+            saved.set(tp, g.get().shared.get().serializers.get(tp))
+            g.get().shared.get().serializers.set(tp, v)
+        }
+    }
+    g.undoable(.Serializers { of: saved })
+}
+
+// saveSlots records the locals of d's parameters and of the variables
+// declared in its body, which a copy reassigns: a lambda passed to a copy
+// may contain another copy.
+@overflow(wrap)
+pub fn GenPtr.saveSlots(g: codegen.GenPtr, d: syntax.FunDeclPtr) -> arena.Table<types.VarSymPtr, i64> needs { arena.Memory } {
+    let saved = arena.Table.new<types.VarSymPtr, i64>()
+    g.saveSlot(saved, d.get().RecvSym)
+    for p in d.get().Sym.get().Contexts.view() {
+        g.saveSlot(saved, p)
+    }
+    for p in d.get().Sym.get().Params.view() {
+        g.saveSlot(saved, p)
+    }
+    codegen.inspectFun(d, { n => codegen.GenPtr_saveSlots_visit({ p => g.saveSlot(saved, p) }, n) })
+    return saved
+}
+
+@overflow(wrap)
+fn GenPtr.saveSlot(g: codegen.GenPtr, saved: arena.Table<types.VarSymPtr, i64>, v: types.VarSymPtr) needs { arena.Memory } {
+    if !v.is_nil() {
+        saved.set(v, g.slot(v))
+    }
+}
+
+@overflow(wrap)
+pub fn GenPtr_saveSlots_visit(add: (types.VarSymPtr) -> (), n: syntax.Node) -> bool needs { arena.Memory } {
+    match syntax.node(n) {
+        .VarStmt(n) => {
+            add(n.get().Sym)
+            add(n.get().DelegateSym)
+        }
+        .For(n) => {
+            add(n.get().Sym)
+        }
+        .Try(n) => {
+            for c in n.get().Catches.view() {
+                add(c.get().Sym)
+            }
+        }
+        .When(n) => {
+            add(n.get().SubjSym)
+        }
+        .Lambda(n) => {
+            for p in n.ParamSyms().view() {
+                add(p)
+            }
+            if !n.get().Ref.is_nil() {
+                add(n.get().Ref.get().Bound)
+            }
+        }
+        _ => {}
+    }
+    return true
+}
+
+/// Hides variables of a function that the lambda being generated captures, and returns their
+/// locals: the lambda is in one copy of the function, and calls the function again. The new
+/// copy has variables of its own.
+fn GenPtr.hideCaptured(g: codegen.GenPtr, own: arena.Table<types.VarSymPtr, i64>) -> arena.Table<types.VarSymPtr, i64> needs { arena.Memory } {
+    let hidden = arena.Table.new<types.VarSymPtr, i64>()
+    if g.get().lam.is_nil() { return hidden }
+    for v in own.keys().view() {
+        if g.get().lam.get().slots.find(v) is .Some(slot) {
+            hidden.set(v, slot)
+            g.get().lam.get().slots.remove(v)
+        }
+    }
+    hidden
+}
+
+/// `standIns` without those for the variables in `own`: they stand for the ones of an outer copy of
+/// the function whose copy begins.
+fn othersStandIns(standIns: arena.Table<types.VarSymPtr, types.VarSymPtr>, own: arena.Table<types.VarSymPtr, i64>) -> arena.Table<types.VarSymPtr, types.VarSymPtr> needs { arena.Memory } {
+    if standIns.len() == 0 { return standIns }
+    let others = arena.Table.new<types.VarSymPtr, types.VarSymPtr>()
+    let walk = standIns.walk()
+    while walk.next() is .Some((key, value)) {
+        if !own.has(key) { others.set(key, value) }
+    }
+    others
+}
+
+// storeSelf stores the receiver of a copy of an inline member of class
+// owner, on the stack, in a new local, which it returns: a value class's is
+// its underlying value, as in its -impl methods.
+@overflow(wrap)
+pub fn GenPtr.storeSelf(g: codegen.GenPtr, owner: types.ClassSymPtr) -> i64 needs { arena.Memory } {
+    let t = codegen.selfType(owner)
+    let r#self = g.get().code.AllocLocal(codegen.desc(t))
+    g.get().code.Local(codegen.storeOp(t), r#self)
+    return r#self
+}
+
+// forwardedArg returns the lambda that call x passes on for parameter i,
+// if it is a forwarded one, and the copy whose caller's code it is.
+@overflow(wrap)
+pub fn GenPtr.forwardedArg(g: codegen.GenPtr, x: syntax.CallPtr, i: i64) -> (syntax.LambdaPtr, codegen.SrcInlinePtr) needs { arena.Memory } {
+    g.forwarded(codegen.argOf(x, i))
+}
+
+/// The argument of `x` for parameter `i`, or nil.
+fn argOf(x: syntax.CallPtr, i: i64) -> syntax.Node needs { arena.Memory } {
+    let args = x.get().Args
+    for k in 0i64..args.len() {
+        if i == (if x.get().ArgMap.is_nil() { k } else { x.get().ArgMap.at(k) }) { return args.at(k) }
+    }
+    syntax.Node {}
+}
+
+/// The parameter that `x`, an inlined lambda that is invoked or passed on, is the name of, or nil.
+fn lambdaParam(x: syntax.Node) -> types.VarSymPtr needs { arena.Memory } {
+    let (id, ok) = syntax.IdentPtr.narrow(codegen.unconverted(x))
+    if ok { id.get().Sym } else { types.VarSymPtr {} }
+}
+
+// passedOnArg returns the argument that call x of the program's inline
+// function d passes for its parameter i, if it is a parameter of the
+// inline function whose method is being generated that both only invoke:
+// the copy of d reads that parameter's local, as kotlinc's does, without
+// a local of its own, so the method's bytecode still only invokes the
+// parameter, and the copies made from it inline the lambda passed for it.
+@overflow(wrap)
+pub fn GenPtr.passedOnArg(g: codegen.GenPtr, x: syntax.CallPtr, d: syntax.FunDeclPtr, i: i64) -> syntax.IdentPtr needs { arena.Memory } {
+    if g.get().inlineParams.len() == 0 || g.get().srcInl.len() > 0 || i >= d.get().Inlinable.len() || (!d.get().Inlinable.at(i)) {
+        return syntax.IdentPtr {}
+    }
+    let items = x.get().Args
+    for k in 0i64..items.len() {
+        let a = items.at(k)
+        let j = k
+        if !x.get().ArgMap.is_nil() {
+            j = x.get().ArgMap.at(k)
+        }
+        if syntax.node(a) is .Ident(id) && j == i && !id.get().Sym.is_nil() && g.get().inlineParams.get(id.get().Sym) {
+            return id
+        }
+    }
+    return syntax.IdentPtr {}
+}
+
+// copyScope returns the flag scope of the copy of composable inline
+// function d for call x, whose omitted arguments' bits are in mask: its
+// parameters' change flags, which it computes into new locals.
+@overflow(wrap)
+pub fn GenPtr.copyScope(g: codegen.GenPtr, x: syntax.CallPtr, d: syntax.FunDeclPtr, mask: codegen.ArgMask) -> codegen.FlagScopePtr needs { arena.Memory } {
+    let f = d.get().Sym
+    let c = g.get().code
+    g.changedArgs(g.composeCallArgs(x, f, mask), f.get().Changed, false)
+    let flags = arena.Row.zeros<i64>(f.get().Changed)
+    {
+        let i = flags.len() - 1
+        while i >= 0 {
+            flags.set(i, c.AllocLocal(arena.text("I")))
+            c.Local(jvm.ISTORE, flags.at(i))
+            i -= 1
+        }
+    }
+    let params = codegen.compose_parameters(d, !f.get().Owner.is_nil())
+    g.find_varying_defaults(params, d)
+    return codegen.FlagScopePtr.new_(codegen.FlagScope { params: params, typeParams: f.get().TypeParams, flags: flags })
+}
+
+// emptiesStack reports whether kotlinc creates the object of a constructor
+// call after it evaluated the arguments xs, and so initializes the class after
+// them: if their code starts with an empty stack, as an object that isn't
+// constructed yet can't be kept in a local. A try, a loop, a suspension point
+// and an inlined lambda's code do, and the body of an inline function that has
+// a try, a loop or a suspension point.
+pub fn GenPtr.emptiesStack(g: codegen.GenPtr, xs: arena.Row<syntax.Node>) -> bool needs { arena.Memory } {
+    return g.scanStack(xs, true, types.VarSymPtr {}, arena.Table.new<syntax.FunDeclPtr, bool>())
+}
+
+// scanStack is emptiesStack for the code xs: the arguments' own, or that of an
+// inline function they call, in which an inlined lambda's code is only a part
+// of the function's. With a parameter v of that function, it reports whether xs
+// runs the lambda passed for v. seen has the functions looked at before.
+fn GenPtr.scanStack(g: codegen.GenPtr, xs: arena.Row<syntax.Node>, own: bool, v: types.VarSymPtr, seen: arena.Table<syntax.FunDeclPtr, bool>) -> bool needs { arena.Memory } {
+    let found = false
+    for i in 0i64..xs.len() {
+        if !xs.at(i).is_nil() {
+            syntax.Inspect(xs.at(i), { n => codegen.GenPtr_scanStack_visit(g, mut found, v, seen, own, n) })
+        }
+    }
+    return found
+}
+
+pub fn GenPtr_scanStack_visit(g: codegen.GenPtr, mut found: bool, v: types.VarSymPtr, seen: arena.Table<syntax.FunDeclPtr, bool>, own: bool, n: syntax.Node) -> bool needs { arena.Memory } {
+    if found {
+        return false
+    }
+    let scan = codegen.StackScan { own: own, v: v, seen: seen }
+    match syntax.node(n) {
+        .Lambda(n) => {
+            // The call that inlines it looks at its code.
+            if !n.get().Ref.is_nil() {
+                found = scan.code(g, n.get().Ref.get().BoundExpr)
+            }
+            return false
+        }
+        .LocalFun(_) => return false,
+        .Try(_) | .While(_) | .For(_) => found = v.is_nil(),
+        .Ident(n) => {
+            if !n.get().Member.is_nil() {
+                found = scan.code(g, n.get().Member.as_node())
+            } else if !n.get().Call.is_nil() {
+                found = scan.call(g, n.get().Call)
+            } else if !n.get().Sym.is_nil() && !n.get().Sym.get().Delegate.is_nil() {
+                // shortcut: getValue is inlined here, where kotlinc calls a
+                // method that inlines it and creates the object first; add that
+                // method if a class's initializer has to come first.
+                found = scan.delegate(g, n.get().Sym, true)
+            } else {
+                found = scan.accessor(g, n.get().Sym, true)
+            }
+        }
+        .Member(n) => found = scan.call(g, n.get().Call) || scan.function(g, n.get().Getter, arena.Row<i64> {}) || scan.function(g, n.get().Setter, arena.Row<i64> {}) || scan.function(g, n.get().Invoked, arena.Row<i64> {}) || scan.accessor(g, n.get().Prop, true),
+        .Call(n) => found = scan.call(g, n),
+        .Assign(n) => {
+            found = n.get().Stmts.is_nil() && scan.setter(g, n.get().Target) || g.scanStack(codegen.assignmentParts(n), own, v, seen)
+            return false
+        }
+        .Unary(n) => found = scan.call(g, n.get().Call) || ((n.get().Op == syntax.INC || n.get().Op == syntax.DEC) && scan.setter(g, n.get().X)),
+        .Binary(n) => found = scan.call(g, n.get().Call),
+        .Index(n) => found = scan.call(g, n.get().Call),
+        .When(n) => {
+            let calls = codegen.containsCalls(n)
+            for i in 0i64..calls.len() {
+                found = found || scan.call(g, calls.at(i))
+            }
+        }
+        .ObjectExpr(n) => {
+            // Its superclass's arguments are evaluated before it is created.
+            for i in 0i64..n.get().Decl.get().Supers.len() {
+                let c = n.get().Decl.get().Supers.at(i).get().Call
+                if !c.is_nil() {
+                    found = found || g.scanStack(c.get().Args, own, v, seen)
+                }
+            }
+        }
+        _ => {}
+    }
+    return !found
+}
+
+// StackScan is what scanStack looks for.
+@derive(Copy)
+struct StackScan {
+    own: bool,
+    v: types.VarSymPtr,
+    seen: arena.Table<syntax.FunDeclPtr, bool>,
+}
+
+// code is scanStack for one more expression of the same code.
+fn StackScan.code(s: codegen.StackScan, g: codegen.GenPtr, x: syntax.Node) -> bool needs { arena.Memory } {
+    return g.scanStack(arena.Row.of<syntax.Node>([x]), s.own, s.v, s.seen)
+}
+
+// inlined is scanStack for the code x of an inline function or a lambda that
+// the code calls.
+fn StackScan.inlined(s: codegen.StackScan, g: codegen.GenPtr, x: syntax.Node) -> bool needs { arena.Memory } {
+    return g.scanStack(arena.Row.of<syntax.Node>([x]), false, s.v, s.seen)
+}
+
+// setter is accessor for the setter of the property x, which is assigned.
+fn StackScan.setter(s: codegen.StackScan, g: codegen.GenPtr, x: syntax.Node) -> bool needs { arena.Memory } {
+    return match syntax.node(x) {
+        .Ident(x) => if x.get().Member.is_nil() { s.accessor(g, x.get().Sym, false) || s.delegate(g, x.get().Sym, false) } else { s.setter(g, x.get().Member.as_node()) },
+        .Member(x) => s.accessor(g, x.get().Prop, false) || s.function(g, x.get().Setter, arena.Row<i64> {}),
+        _ => false,
+    }
+}
+
+// accessor is function for the getter or setter of property p.
+fn StackScan.accessor(s: codegen.StackScan, g: codegen.GenPtr, p: types.VarSymPtr, getter: bool) -> bool needs { arena.Memory } {
+    return !p.is_nil() && s.function(g, if getter { p.get().Getter } else { p.get().Setter }, arena.Row<i64> {})
+}
+
+/// The same for the call of getValue or setValue that reads or writes a local delegated property.
+fn StackScan.delegate(s: codegen.StackScan, g: codegen.GenPtr, v: types.VarSymPtr, getter: bool) -> bool needs { arena.Memory } {
+    if v.is_nil() || v.get().Delegate.is_nil() { return false }
+    let (d, _) = syntax.VarStmtPtr.narrow(v.get().Decl)
+    !d.is_nil() && s.call(g, if getter { d.get().Get } else { d.get().Set })
+}
+
+// function reports whether function f is inline and its body, with the default
+// values of the parameters in omitted, starts with an empty stack.
+fn StackScan.function(s: codegen.StackScan, g: codegen.GenPtr, f: types.FunSymPtr, omitted: arena.Row<i64>) -> bool needs { arena.Memory } {
+    if f.is_nil() || !s.v.is_nil() {
+        return false
+    }
+    let (d, _) = syntax.FunDeclPtr.narrow(f.get().Decl)
+    if !d.is_nil() {
+        return (codegen.inlineAccessor(d) || !syntax.SourceInline(f).is_nil()) && s.body(g, d)
+    }
+    let b = codegen.omittingBody(f, omitted)
+    let bits = arena.Row<i64> {}
+    for k in 0i64..omitted.len() {
+        bits.push(f.get().Contexts.len() + omitted.at(k))
+    }
+    return !b.is_nil() && b.EmptiesStack(types.MaskInts(types.DefaultBits(f)), bits)
+}
+
+// omittingBody returns the body that a call of f without arguments for the
+// parameters in omitted copies (see inlineBody).
+fn omittingBody(f: types.FunSymPtr, omitted: arena.Row<i64>) -> inline.BodyPtr needs { arena.Memory } {
+    return codegen.inlineBody(f, if omitted.len() > 0 { codegen.ArgMask.first(1) } else { codegen.ArgMask {} })
+}
+
+fn StackScan.body(s: codegen.StackScan, g: codegen.GenPtr, d: syntax.FunDeclPtr) -> bool needs { arena.Memory } {
+    if s.seen.get(d) {
+        return false
+    }
+    s.seen.set(d, true)
+    return s.inlined(g, d.get().Body.as_node()) || s.inlined(g, d.get().ExprBody)
+}
+
+// call is scanStack for call x, nil for none, but for its operands.
+fn StackScan.call(s: codegen.StackScan, g: codegen.GenPtr, x: syntax.CallPtr) -> bool needs { arena.Memory } {
+    if x.is_nil() {
+        return false
+    }
+    let f = x.get().Sym
+    let omitted = codegen.omittedParams(x)
+    if s.v.is_nil() && (x.get().Builtin == .ArrayInit || codegen.suspensionPoint(x) || s.function(g, f, omitted)) {
+        return true
+    }
+    let (m, ok) = syntax.MemberPtr.narrow(x.get().Fun)
+    let called = if ok && m.get().Name.is("invoke") { m.get().X } else { x.get().Fun }
+    match syntax.node(called) {
+        .Ident(id) => {
+            if x.get().Invoke && s.lambda(g, id) {
+                return true
+            }
+        }
+        // { ... }(), whose code kotlinc generates in place
+        .Lambda(l) => return g.scanStack(arena.Row.of<syntax.Node>([l.get().Body.as_node()]), s.own, s.v, s.seen),
+        _ => {}
+    }
+    let d = syntax.SourceInline(f)
+    let b = if d.is_nil() && !f.is_nil() { codegen.omittingBody(f, omitted) } else { inline.BodyPtr {} }
+    for k in 0i64..x.get().Args.len() {
+        let i = if x.get().ArgMap.is_nil() { k } else { x.get().ArgMap.at(k) }
+        let a = codegen.unconverted(x.get().Args.at(k))
+        let (l, _) = syntax.LambdaPtr.narrow(a)
+        let (id, ok) = syntax.IdentPtr.narrow(a)
+        if (!l.is_nil() && g.inlines(l)) || (ok && s.lambda(g, id)) {
+            if s.runs(g, x, d, b, i, omitted) && (l.is_nil() || (s.own && s.v.is_nil()) || s.inlined(g, l.get().Body.as_node())) {
+                return true
+            }
+        }
+    }
+    // An omitted argument's default value is a part of the function's code,
+    // but for a lambda: it is inlined as one that is passed.
+    for i in omitted.view() {
+        if d.is_nil() {
+            let b = codegen.omittingBody(f, arena.Row<i64> {})
+            if s.own && s.v.is_nil() && !b.is_nil() && s.runs(g, x, d, b, i, omitted) {
+                return true
+            }
+            continue
+        }
+        let e = d.get().Params.at(i).get().Default
+        let (l, _) = syntax.LambdaPtr.narrow(e)
+        if l.is_nil() || i >= d.get().Inlinable.len() || !d.get().Inlinable.at(i) {
+            if s.inlined(g, e) {
+                return true
+            }
+        } else if s.runs(g, x, d, b, i, omitted) && ((s.own && s.v.is_nil()) || s.inlined(g, l.get().Body.as_node())) {
+            return true
+        }
+    }
+    return false
+}
+
+// omittedParams returns the parameters with default values that call x has no
+// arguments for.
+fn omittedParams(x: syntax.CallPtr) -> arena.Row<i64> needs { arena.Memory } {
+    let out = arena.Row<i64> {}
+    let f = x.get().Sym
+    if f.is_nil() {
+        return out
+    }
+    for i in 0i64..f.get().Params.len() {
+        let passed = if x.get().ArgMap.is_nil() { i < x.get().Args.len() } else { x.get().ArgMap.index_of(i, { a, b => a == b }) >= 0 }
+        if !passed && (f.get().Params.at(i).get().Default || !f.get().Params.at(i).get().Vararg) {
+            out.push(i)
+        }
+    }
+    return out
+}
+
+// lambda reports whether x is the parameter that scanStack looks for, or one
+// that an inlined lambda is passed for in the arguments' own code. A caller in
+// another module can supply the lambda of a published body's parameter.
+fn StackScan.lambda(s: codegen.StackScan, g: codegen.GenPtr, x: syntax.IdentPtr) -> bool needs { arena.Memory } {
+    if x.get().Sym.is_nil() {
+        return false
+    }
+    if !s.v.is_nil() {
+        return x.get().Sym == s.v
+    }
+    let (l, _) = g.inlinedLambda(x.get().Sym)
+    return s.own && (g.get().inlineParams.get(x.get().Sym) || !l.is_nil())
+}
+
+// runs reports whether the inline function that x calls, with declaration d
+// or library body b, runs the lambda passed for parameter i itself, not only
+// in an object or a lambda that it creates: in its body or in a default value
+// of the parameters in omitted. A function the compiler generates inline does.
+fn StackScan.runs(s: codegen.StackScan, g: codegen.GenPtr, x: syntax.CallPtr, d: syntax.FunDeclPtr, b: inline.BodyPtr, i: i64, omitted: arena.Row<i64>) -> bool needs { arena.Memory } {
+    if !d.is_nil() {
+        let xs = arena.Row.of<syntax.Node>([d.get().Body.as_node(), d.get().ExprBody])
+        for k in 0i64..omitted.len() {
+            xs.push(d.get().Params.at(omitted.at(k)).get().Default)
+        }
+        return g.scanStack(xs, false, x.get().Sym.get().Params.at(i), s.seen)
+    }
+    if b.is_nil() {
+        return true
+    }
+    let i = types.JVMParam(x.get().Sym, b, i)
+    return i < b.get().Params.len() && b.get().Params.at(i).get().Invokes.len() > 0
+}
+
+// inlinesCode reports whether the expressions, outside lambdas that
+// aren't inlined, have a try or a loop, Array(n) { ... }'s included, or
+// call an inline function or an inlined lambda: code that starts with the
+// stack in locals (see spillStack), which an object that new created and
+// isn't constructed yet can't be stored in. A constructor call with such arguments
+// evaluates them first, as kotlinc does: Foo(list.sumOf { it }), and
+// ktor's AttributeKey(name, typeInfo<T>()), whose typeInfo calls
+// typeOfOrNull, a try.
+@overflow(wrap)
+pub fn GenPtr.inlinesCode(g: codegen.GenPtr, xs: arena.Row<syntax.Node>) -> bool needs { arena.Memory } {
+    let found = false
+    for x in xs.view() {
+        if !x.is_nil() {
+            syntax.Inspect(x, { n => codegen.GenPtr_inlinesCode_visit(mut found, g, { f => codegen.GenPtr_inlinesCode_test(f) }, n) })
+        }
+    }
+    return found
+}
+
+@overflow(wrap)
+pub fn GenPtr_inlinesCode_test(f: types.FunSymPtr) -> bool needs { arena.Memory } {
+    return !syntax.SourceInline(f).is_nil() || (!f.is_nil() && !f.get().Inline.is_nil() && !codegen.inlineBody(f, codegen.ArgMask {}).is_nil())
+}
+
+@overflow(wrap)
+pub fn GenPtr_inlinesCode_visit(mut found: bool, g: codegen.GenPtr, inline_: (types.FunSymPtr) -> bool, n: syntax.Node) -> bool needs { arena.Memory } {
+    match syntax.node(n) {
+        .Lambda(n) => {
+            return g.inlines(n)
+        }
+        .LocalFun(_) => {
+            return false
+        }
+        .Ident(n) => {
+            // A caller in another module can supply a lambda that
+            // suspends. Keep the stack clear in the published body.
+            // The code of an inlined lambda is copied for its parameter.
+            let (l, _) = g.inlinedLambda(n.get().Sym)
+            found = found || g.get().inlineParams.get(n.get().Sym) || !l.is_nil()
+        }
+        .Try(_) | .While(_) | .For(_) => {
+            found = true
+        }
+        .Call(n) => {
+            found = found || n.get().Builtin == .ArrayInit || inline_(n.get().Sym)
+        }
+        .Member(n) => {
+            found = found || inline_(n.get().Getter) || inline_(n.get().Setter)
+        }
+        _ => {}
+    }
+    return !found
+}
+
+// inlinableValue reports whether argument x, of a crossinline parameter, is
+// a lambda kotlinc inlines: a lambda, an anonymous function or a callable
+// reference, or a parameter of a copy being generated that took one, or
+// that an inlined lambda is passed for.
+@overflow(wrap)
+pub fn GenPtr.inlinableValue(g: codegen.GenPtr, x: syntax.Node) -> bool needs { arena.Memory } {
+    match syntax.node(codegen.unconverted(x)) {
+        .Lambda(_) => {
+            // a callable reference's too
+            return true
+        }
+        .Ident(x) => {
+            if x.get().Sym.is_nil() {
+                return false
+            }
+            for s in g.copyStack().view() {
+                if s.get().lambdaParams.get(x.get().Sym) || !s.get().lambdas.get(x.get().Sym).is_nil() {
+                    return true
+                }
+            }
+        }
+        _ => {}
+    }
+    return false
+}
+
+// inlineSource generates a call of the program's inline function d: a copy
+// of its body. An extension's receiver is evaluated first, and with ?.,
+// a null receiver skips the call.
+@overflow(wrap)
+pub fn GenPtr.inlineSource(g: codegen.GenPtr, x: syntax.CallPtr, d: syntax.FunDeclPtr) needs { arena.Memory } {
+    if g.inlining(d) {
+        rt.panic(arena.text("inline function ").concat(d.get().Name).concat(arena.text(" calls itself")))
+    }
+    let f = d.get().Sym
+    if !f.get().Owner.is_nil() && f.get().Ext {
+        // A member extension: the extension receiver, then the dispatch
+        // receiver, which can't have side effects.
+        let m = syntax.MemberPtr.expect(x.get().Fun)
+        let rt_ = m.get().exprBase.T
+        g.safeCall(m, f.get().Ret, x.get().exprBase.T, { =>
+            g.coerce(rt_, f.get().Recv)
+            g.contextsUnder(x, f, f.get().Recv)
+            g.dispatch(m, f.get().Owner)
+            g.inlineBody(x, d)
+        })
+        return
+    }
+    if !f.get().Owner.is_nil() {
+        // A member: its receiver is this in the copy.
+        if syntax.node(x.get().Fun) is .Member(m) {
+            g.safeCall(m, f.get().Ret, x.get().exprBase.T, { =>
+                g.coerce(m.get().exprBase.T.NonNull(), f.get().Owner.This())
+                g.contextsUnder(x, f, f.get().Owner.This())
+                g.inlineBody(x, d)
+            })
+            return
+        }
+        g.contextArgs(x, f)
+        g.loadThis()
+        g.inlineBody(x, d)
+        g.coerce(f.get().Ret, x.get().exprBase.T)
+        return
+    }
+    if !f.get().Ext {
+        g.contextArgs(x, f)
+        g.inlineBody(x, d)
+        g.coerce(f.get().Ret, x.get().exprBase.T)
+        return
+    }
+    let m = syntax.MemberPtr.expect(x.get().Fun)
+    let rt_ = m.get().exprBase.T
+    let under = m.get().Safe || !x.get().CtxAt.is_nil()
+    // the receiver is evaluated first
+    if !under {
+        g.contextArgs(x, f)
+    }
+    g.safeCall(m, f.get().Ret, x.get().exprBase.T, { =>
+        g.coerce(rt_, f.get().Recv)
+        if under { g.contextsUnder(x, f, f.get().Recv) }
+        g.inlineBody(x, d)
+    })
+}
+
+// inlining reports whether a copy of d is being generated: an inline
+// function can't be copied into itself.
+@overflow(wrap)
+pub fn GenPtr.inlining(g: codegen.GenPtr, d: syntax.FunDeclPtr) -> bool needs { arena.Memory } {
+    for s in g.get().srcInl.view() {
+        if s.get().d == d && !s.get().defaults {
+            return true
+        }
+    }
+    return false
+}
+
+// isSerializerCall reports whether x calls kotlinx.serialization's
+// serializer<T>().
+@overflow(wrap)
+pub fn isSerializerCall(x: syntax.CallPtr) -> bool needs { arena.Memory } {
+    let f = x.get().Sym
+    return !f.is_nil() && f.get().Name.is("serializer") && !f.get().Ext && f.get().Owner.is_nil() && f.get().Params.len() == 0 && x.get().Reified.len() == 1 && f.get().Facade.is("kotlinx/serialization/SerializersKt")
+}
+
+// invokeInlined generates an invoke of an inlined lambda: its arguments go
+// to the lambda's parameters, and its body is generated there, as the
+// caller's code. It leaves the result, of the invoke's type.
+@overflow(wrap)
+pub fn GenPtr.invokeInlined(g: codegen.GenPtr, x: syntax.CallPtr, l: syntax.LambdaPtr, ctx: codegen.SrcInlinePtr) needs { arena.Memory } {
+    let ctx = ctx
+    let c = g.get().code
+    let r#scope = c.Scope()
+    defer { c.EndScope(r#scope) }
+    // A composable one knows the change flags of its parameters, which
+    // the copy computes as it would pass them to the invoke.
+    let flags = arena.Row<i64> {}
+    if l.get().Composable && !g.get().compose.is_nil() {
+        let n = l.get().exprBase.T.class.get().Methods.get(arena.text("invoke")).at(0).get().Changed
+        g.changedArgs(g.invokeArgs(x), n, false)
+        flags = arena.Row.zeros<i64>(n)
+        let i = n - 1
+        while i >= 0 {
+            flags.set(i, c.AllocLocal(arena.text("I")))
+            c.Local(jvm.ISTORE, flags.at(i))
+            i -= 1
+        }
+    }
+    let params = l.ParamSyms()
+    let slots = arena.Row<i64> {}
+    let items = x.get().Args
+    for i in 0i64..items.len() {
+        let a = items.at(i)
+        let p = params.at(i)
+        g.ownExprAs(a, p.get().Type)
+        let slot = c.AllocLocal(codegen.desc(p.get().Type))
+        if codegen.size(p.get().Type) > 0 {
+            c.Local(codegen.storeOp(p.get().Type), slot)
+        }
+        slots.push(slot)
+    }
+    // Only now: another argument can invoke the same lambda, as in f(1, f(2, 3)).
+    for i in 0i64..items.len() { g.setSlot(params.at(i), slots.at(i)) }
+    let r#fn = ctx.get().r#fn
+    // In a nested lambda's or object's code, the lambda's body reads what
+    // it uses of the code around it from the captures that place_lambdas
+    // gave them, and its this from its own.
+    let owner = ctx.get().owners.get(l)
+    if !owner.is_nil() {
+        ctx = owner
+        // a forwarded lambda: the code of that copy's caller
+    }
+    let remote = !(g.get().srcInl.index_of(ctx, { a, b => a == b }) >= 0)
+    let savedNoLines = g.get().noLines
+    let savedLines = g.get().lines
+    let line = c.LastLine()
+    let (savedCopied, savedThis, savedReified) = (g.get().copied, g.get().standIns, g.get().lambdaReified)
+    defer {
+        if remote {
+            g.set_copied(savedCopied)
+            g.set_standIns(savedThis)
+            g.set_lambdaReified(savedReified)
+        }
+    }
+    if remote {
+        // The lines of the caller's code are another class's.
+        g.set_noLines(savedNoLines + 1)
+        g.set_copied(g.copiesAround(ctx))
+        g.set_standIns(g.stand_ins_of(l, codegen.lambdaParam(x.get().Fun)))
+        g.set_lambdaReified(ctx.get().callerReified)
+    } else {
+        // The lambda is the caller's code.
+        g.set_noLines(ctx.get().noLines)
+        g.set_lines(ctx.get().lines)
+    }
+    defer {
+        g.set_noLines(savedNoLines)
+        g.set_lines(savedLines)
+        // After the lambda's lines, the copy's again.
+        if !savedLines.is_nil() { c.Line(line) }
+    }
+    for p in params.sub(0, x.get().Args.len()).view() {
+        g.named(p)
+    }
+    let mark: Option<CodeMark> = if savedLines.is_nil() { .None } else { g.mark_lambda(r#fn.view(), l) }
+    defer { if mark is .Some(m) { m.end() } }
+    let saved = g.get().srcInl
+    g.set_srcInl(ctx.get().outer)
+    if remote {
+        g.set_srcInl(arena.Row<codegen.SrcInlinePtr> {})
+    }
+    // The copy's values on the stack, as s in s += f(i), go to locals
+    // meanwhile: see spillStack.
+    let spilled = g.spillStack()
+    let lc = codegen.InlineLambdaPtr.new_(codegen.InlineLambda { l: l, end: codegen.join(l.get().Ret), depth: c.Depth(), tries: g.get().tries.len(), direct: true })
+    g.set_inl(g.get().inl.with(lc))
+    let flagScope = ctx.get().r#scope
+    if remote {
+        flagScope = codegen.FlagScopePtr {}
+    }
+    let compose = g.get().compose
+    g.enter_flag_scope(flagScope)
+    g.composeInlineStart(lc, -1, flags, flagScope)
+    // the copy's Composer is the caller's
+    if l.get().Ret.kind == .Unit {
+        g.block(l.get().Body, types.UnitType, false)
+    } else {
+        g.block(l.get().Body, codegen.lambdaRet(l), true)
+    }
+    g.closeGroups(lc.get().groups)
+    g.set_compose(compose)
+    g.set_inl(g.get().inl.sub(0, g.get().inl.len() - 1))
+    g.set_srcInl(saved)
+    c.Place(lc.get().end)
+    g.unspill(spilled, codegen.retDesc(l.get().Ret).view())
+    g.coerce(l.get().Ret, x.get().exprBase.T)
+}
+
+// declaredInCopy reports whether lambda x is in an inline function that
+// a copy is being generated of, not in the caller's code.
+@overflow(wrap)
+pub fn GenPtr.declaredInCopy(g: codegen.GenPtr, x: syntax.LambdaPtr) -> bool needs { arena.Memory } {
+    return !g.copyDeclaring(x).is_nil()
+}
+
+// copyDeclaring returns the innermost copy of the inline function that
+// lambda x is in, or nil if x is the caller's: a copy being generated, or
+// one that the code being generated is nested in, as an object's method.
+@overflow(wrap)
+pub fn GenPtr.copyDeclaring(g: codegen.GenPtr, x: syntax.LambdaPtr) -> codegen.SrcInlinePtr needs { arena.Memory } {
+    let stack = g.copyStack()
+    let i = stack.len() - 1
+    while i >= 0 {
+        let s = stack.at(i)
+        if g.lambdasOf(s.get().d).get(x) {
+            return s
+        }
+        i -= 1
+    }
+    return codegen.SrcInlinePtr {}
+}
+
+/// Returns the lambdas in the declaration of `d`, as `lambdasIn`, which it calls once for each
+/// function.
+fn GenPtr.lambdasOf(g: codegen.GenPtr, d: syntax.FunDeclPtr) -> arena.Table<syntax.LambdaPtr, bool> needs { arena.Memory } {
+    let known = g.get().shared.get().lambdasIn.get(d)
+    if !known.is_nil() { return known }
+    let found = codegen.lambdasIn(d)
+    if g.get().shared.get().lambdasIn.is_nil() {
+        g.get().shared.set_lambdasIn(arena.Table.new<syntax.FunDeclPtr, arena.Table<syntax.LambdaPtr, bool>>())
+    }
+    g.get().shared.get().lambdasIn.set(d, found)
+    found
+}
+
+// lambdasIn returns the lambdas in the declaration of function d, those
+// in its object expressions' classes included.
+@overflow(wrap)
+pub fn lambdasIn(d: syntax.FunDeclPtr) -> arena.Table<syntax.LambdaPtr, bool> needs { arena.Memory } {
+    let m = arena.Table.new<syntax.LambdaPtr, bool>()
+    codegen.inspectFun(d, { n => codegen.lambdasIn_visit(m, n) })
+    return m
+}
+
+// lambdasIn_walkClass visits the code in d with lambdasIn_visit.
+@overflow(wrap)
+pub fn lambdasIn_walkClass(m: arena.Table<syntax.LambdaPtr, bool>, d: syntax.ClassDeclPtr) needs { arena.Memory } {
+    codegen.inspectClass(d, { n => codegen.lambdasIn_visit(m, n) })
+}
+
+@overflow(wrap)
+pub fn lambdasIn_visit(m: arena.Table<syntax.LambdaPtr, bool>, n: syntax.Node) -> bool needs { arena.Memory } {
+    match syntax.node(n) {
+        .Lambda(n) => {
+            m.set(n, true)
+        }
+        .ObjectExpr(n) => {
+            codegen.lambdasIn_walkClass(m, n.get().Decl)
+        }
+        _ => {}
+    }
+    return true
+}
+
+// copiedFromPublicInline reports whether lambda x is in the body of an
+// inline function, copied here, that other modules copy too.
+@overflow(wrap)
+pub fn GenPtr.copiedFromPublicInline(g: codegen.GenPtr, x: syntax.LambdaPtr) -> bool needs { arena.Memory } {
+    if !g.declaredInCopy(x) {
+        return false
+    }
+    for s in g.copyStack().view() {
+        if g.get().shared.get().lambdasIn.get(s.get().d).get(x) && s.get().d.get().Modifiers.Inline && !s.get().d.get().Sym.is_nil() && (!s.get().d.get().Sym.get().Private) {
+            return true
+        }
+    }
+    return false
+}
+
+// copiedAbroad reports whether lambda x is in an inline function of the
+// file that isn't private: its copies, in other packages too, create
+// objects of the class the file generates for x, which must be public.
+@overflow(wrap)
+pub fn GenPtr.copiedAbroad(g: codegen.GenPtr, x: syntax.LambdaPtr) -> bool needs { arena.Memory } {
+    if g.get().shared.get().publicLambdas.is_nil() {
+        g.get().shared.set_publicLambdas(arena.Table.new<syntax.LambdaPtr, bool>())
+        let walk = codegen.function_files(arena.Row.of<syntax.FilePtr>([g.get().file])).walk()
+        while walk.next() is .Some((d, _)) {
+            if (d.get().Modifiers.Inline || codegen.inlineAccessor(d)) && !d.get().Sym.is_nil() && (!d.get().Sym.get().Private) {
+                let t4_ = codegen.lambdasIn(d)
+                g.get().shared.get().publicLambdas.set_all(t4_)
+            }
+        }
+    }
+    return g.get().shared.get().publicLambdas.get(x)
+}

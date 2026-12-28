@@ -2,7 +2,6 @@
 // NAMES:
 // ONLY JETBRAINS: Main.kt:2:16: warning: UNNECESSARY_NOT_NULL_ASSERTION
 // ONLY JETBRAINS: Main.kt:3:13: INVALID_IF_AS_EXPRESSION
-// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 fun f() {
     val y = "s"!!
     val x = if
@@ -14,7 +13,6 @@ fun other(s: String) { val y = s!! }
 // ONLY JETBRAINS: Main.kt:3:8: ANNOTATION_ARGUMENT_MUST_BE_CONST
 // ONLY JETBRAINS: Main.kt:6:8: ANNOTATION_ARGUMENT_MUST_BE_CONST
 // OTHER COLUMNS: Main.kt:1:1 Main.kt:3:5 Main.kt:6:5
-// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 @A({ if }) class B
 fun f() {
     @A({ if }) class C
@@ -27,7 +25,6 @@ fun other(s: String) { val y = s!! }
 // CASE: member
 // NAMES:
 // ONLY JETBRAINS: Main.kt:3:20: warning: UNNECESSARY_NOT_NULL_ASSERTION
-// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 class C {
     fun g() {
         val y = "s"!!
@@ -37,7 +34,6 @@ class C {
 fun other(s: String) { val y = s!! }
 // CASE: local fun
 // NAMES:
-// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 fun f() {
     fun g() {
         if
@@ -46,7 +42,6 @@ fun f() {
 fun other(s: String) { val y = s!! }
 // CASE: init block
 // NAMES:
-// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 class C {
     val a = 1
     init {
@@ -57,7 +52,6 @@ fun other(s: String) { val y = s!! }
 // CASE: accessor
 // NAMES:
 // ONLY JETBRAINS: Main.kt:3:17: INVALID_IF_AS_EXPRESSION
-// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 val p: Int
     get() {
         val x = if
@@ -98,7 +92,6 @@ val p by lazy {
 fun other(s: String) { val y = s!! }
 // CASE: declaration
 // NAMES:
-// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 fun f( {
 }
 fun g() {}

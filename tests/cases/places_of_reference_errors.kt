@@ -120,7 +120,6 @@ val a2 = C::y
 val a3 = C()::y
 // CASE: inline functions that name what their callers can't see
 // NAMES:
-// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 private fun hidden() = 1
 internal fun inner() = 1
 private class Hidden

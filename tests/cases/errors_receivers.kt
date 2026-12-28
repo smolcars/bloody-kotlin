@@ -81,6 +81,7 @@ fun test() {
 }
 // CASE: expected types with context parameters
 // NAMES: -XXLanguage:+CallableReferencesToContextual
+// OTHER COLUMNS: Main.kt:17:33
 class A
 class B
 fun foo0() {}

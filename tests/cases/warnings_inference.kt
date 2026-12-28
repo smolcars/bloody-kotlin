@@ -84,7 +84,7 @@ fun <E> foo(y: Any) {
 }
 // CASE: useless elvis on error type arguments
 // NAMES:
-// OTHER COLUMNS: Main.kt:2:12
+// OTHER COLUMNS: Main.kt:2:12 Main.kt:4:11
 // OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 class P<A>(val a: A)
 fun f() = P(unresolved)!!

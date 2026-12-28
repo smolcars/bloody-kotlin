@@ -35,6 +35,7 @@ class A {
 }
 // CASE: property whose type doesn't fit
 // NAMES:
+// OTHER COLUMNS: Main.kt:3:27
 val p: Int = 1
 fun test() {
     val t: () -> String = ::p

@@ -21,8 +21,8 @@ SYNTAX = "github.com/barteo/kotlin-compiler-go/internal/syntax"
 NOT_IN_TABLE = {
     "CallableRef.Other", "ClassDecl.ComposesInit", "Error.Kept", "FunDecl.InlineAccessor", "FunDecl.TypedAccessor", "IntLit.Arith", "Lambda.InferredRet", "Member.Invoked",
 }
-# A field that no struct has any more. Its byte is padding.
-ONLY_IN_TABLE = {"Catch.Quoted"}
+# Fields that no struct has any more. Their bytes are padding.
+ONLY_IN_TABLE = {"Catch.Quoted", "File.AmbiguousLT", "File.BadAnnotationArg"}
 
 
 def split(text):

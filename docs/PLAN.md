@@ -81,7 +81,7 @@ release wait until it is done.
 
 Go is gone when `compiler/gen` and `compiler/typeid` are deleted, `rt/` holds
 nothing that imitates Go, and no code uses `rt.Go`, `rt.Iface`, `rt.Func`,
-`rt.Str`, `rt.Slice` or `rt.Map`. On 2026-12-28, 18,600 of 413,000 lines were in
+`rt.Str` or `rt.Slice`. `rt.Map` is gone already. On 2026-12-28, 18,600 of 413,000 lines were in
 packages without any of these. Several people work on it at the same time, so
 each part has one owner:
 

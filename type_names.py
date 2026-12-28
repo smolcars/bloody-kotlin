@@ -272,6 +272,19 @@ pub enum Builtin {{
 {"".join(f"    {name}{chr(10)}" for name in BUILTINS)}}}
 """
 BY_HAND = [
+    # Nothing boxes a variance, so nothing asks the table for its name.
+    ("compiler/gen/method.blood", """@inline(never)
+@overflow(wrap)
+priv fn m_String_2_case19(i: rt.Iface) -> rt.Str needs { rt.Go } { types.Variance_String(i.d.to_u8()) }
+
+""", ""),
+    ("compiler/gen/method.blood", """@inline(never)
+@overflow(wrap)
+priv fn m_String_2_case65(i: rt.Iface) -> rt.Str needs { rt.Go } { types.Variance_String((rt.Ptr<u8> { h: i.d.to_u32() }).get()) }
+
+""", ""),
+    ("compiler/gen/method.blood", "        164 => { m_String_2_case19(i) }\n", ""),
+    ("compiler/gen/method.blood", "        671 => { m_String_2_case65(i) }\n", ""),
     ("compiler/check/callexpr.blood", "priv fn assertion(name: rt.Str) -> Option<u8>", "priv fn assertion(name: rt.Str) -> Option<types.Builtin>"),
     ("compiler/check/arrayfuns.blood", "name: str, builtin: u8,", "name: str, builtin: types.Builtin,"),
     ("compiler/check/builtinmember.blood", "conversion(name: rt.Str) -> (u8,", "conversion(name: rt.Str) -> (types.Builtin,"),

@@ -19,7 +19,6 @@ FIXTURES = ROOT / "tests/fixtures"
 
 # Heavy driver tests whose subtests invoke kotlinc/JVM.
 _DRIVER_SHARD_WEIGHTS = {
-    "TestJavaInteropResolution": 8,
     "TestRecoveredErrorNames": 7,
 }
 
@@ -443,7 +442,6 @@ def main():
         "TestProcess": "pass",
         "TestFindProgram": "pass",
         "TestArchives": "pass",
-        "TestProtocol": "pass",
         "TestInputs": "pass",
         "TestFormatting": "pass",
         "TestInspection": "pass",

@@ -1,0 +1,332 @@
+/// Turns the steps of the Compose plugin into instructions.
+namespace codegen
+
+/// What the steps refer to by number.
+@derive(Copy)
+priv struct StepSources {
+    params: rt.Slice<TrackedParam> = rt.Slice<TrackedParam> {}
+    /// The function whose default values the steps compute.
+    d: syntax.FunDeclPtr = syntax.FunDeclPtr {}
+    /// The variables that a lambda captures. nil is the object.
+    captures: rt.Slice<types.VarSymPtr> = rt.Slice<types.VarSymPtr> {}
+    skip: classfile.LabelPtr = classfile.LabelPtr {}
+}
+
+/// Runs steps that only use variables, classes and the composer.
+fn GenPtr.steps(g: codegen.GenPtr, steps: [plugins.compose.Step]) needs { rt.Go } {
+    let _ = g.steps_of(steps, StepSources {}, { => () })
+}
+
+/// `create` pushes the object that is remembered. Gives back the places of the
+/// variables that the steps create.
+priv fn GenPtr.steps_of(g: codegen.GenPtr, steps: [plugins.compose.Step], sources: StepSources, create: () -> ()) -> Vec<i64> needs { rt.Go } {
+    let code = g.code()
+    let locals: Vec<i64> = []
+    let labels: Vec<classfile.LabelPtr> = []
+    for step in steps {
+        match step {
+            .Int { value } => code.Iconst(value)
+            .Load { from } => code.Local(ILOAD, place_of(locals, from))
+            .Store { to } => code.Local(ISTORE, place_of(locals, to))
+            .LoadObject { from } => code.Local(ALOAD, place_of(locals, from))
+            .StoreObject { to } => code.Local(ASTORE, place_of(locals, to))
+            .Increment { local } => code.Iinc(place_of(locals, local), 1)
+            .Number { name } => {
+                let local = code.AllocLocal(rt.text("I"))
+                if !name.is_empty() { code.NameLocal(local, rt.Str.of(name)) }
+                locals.push(local)
+            }
+            .Object => locals.push(code.AllocLocal(rt.text("Ljava/lang/Object;")))
+            .Drop { local } => code.Retire(place_of(locals, local))
+            .And => code.Op(IAND)
+            .Or => code.Op(IOR)
+            .Xor => code.Op(IXOR)
+            .ShiftLeft => code.Op(ISHL)
+            .ShiftRight => code.Op(ISHR)
+            .Jump { when, to } => code.Jump(jump_of(when), label_of(mut labels, sources, to))
+            .Place { label } => code.Place(label_of(mut labels, sources, label))
+            .Composer => g.loadComposer()
+            .Call { method } => {
+                let (name, desc) = method.signature()
+                g.call_composer(name, desc)
+            }
+            .BoxInt => g.box(types.IntType)
+            .Push { value } => g.push_value(value, sources, locals)
+            .Changed { value, by_identity } => g.push_changed(value, by_identity)
+            .Stable { class } =>
+                code.FieldInsn(GETSTATIC, (types.ClassSymPtr { h: class.raw }).Name(), rt.text("$$stable"), rt.text("I"))
+            .Default { parameter } => {
+                let p = sources.d.Params().at(parameter.to_i64())
+                g.exprAs(p.Default(), p.Sym().Type())
+                code.Local(codegen.storeOp(p.Sym().Type()), g.slot(p.Sym()))
+            }
+            .Empty => {
+                let companion = rt.text("androidx/compose/runtime/Composer$$Companion")
+                code.FieldInsn(GETSTATIC, rt.text(COMPOSER), rt.text("Companion"), rt.text("Landroidx/compose/runtime/Composer$$Companion;"))
+                code.Invoke(INVOKEVIRTUAL, companion, rt.text("getEmpty"), rt.text("()Ljava/lang/Object;"))
+            }
+            .Create => create()
+        }
+    }
+    locals
+}
+
+const COMPOSER: str = "androidx/compose/runtime/Composer"
+
+const ILOAD: u8 = 21
+const ALOAD: u8 = 25
+const ISTORE: u8 = 54
+const ASTORE: u8 = 58
+priv const ISHL: u8 = 120
+priv const ISHR: u8 = 122
+priv const IAND: u8 = 126
+priv const IOR: u8 = 128
+priv const IXOR: u8 = 130
+const IFEQ: u8 = 153
+const GOTO: u8 = 167
+const GETSTATIC: u8 = 178
+const INVOKEVIRTUAL: u8 = 182
+const INVOKESTATIC: u8 = 184
+priv const ARRAYLENGTH: u8 = 190
+
+/// Calls a method of the composer, which is below its arguments.
+fn GenPtr.call_composer(g: codegen.GenPtr, name: str, desc: str) needs { rt.Go } {
+    g.code().InvokeInterface(rt.text(COMPOSER), rt.Str.of(name), rt.Str.of(desc))
+}
+
+priv fn place_of(locals: [i64], local: plugins.compose.Local) -> i64 {
+    match local {
+        .At { slot } => slot
+        .New { index } => locals[index.to_u64()]
+    }
+}
+
+priv fn label_of(mut labels: Vec<classfile.LabelPtr>, sources: StepSources, label: plugins.compose.Label) -> classfile.LabelPtr needs { rt.Go } {
+    match label {
+        .Skip => sources.skip
+        .New { index } => {
+            while labels.len() <= index.to_u64() { labels.push(classfile.NewLabel()) }
+            labels[index.to_u64()]
+        }
+    }
+}
+
+priv fn jump_of(when: plugins.compose.When) -> u8 {
+    match when {
+        .Always => GOTO
+        .Zero => IFEQ
+        .NotZero => 154
+        .Equal => 159
+        .NotEqual => 160
+        .AtLeast => 162
+        .Greater => 163
+        .AtMost => 164
+        .NotSame => 166
+    }
+}
+
+priv fn GenPtr.push_value(g: codegen.GenPtr, value: plugins.compose.Pushed, sources: StepSources, locals: [i64]) needs { rt.Go } {
+    match value {
+        .Parameter { index } => {
+            let p = sources.params.at(index.to_i64()).sym
+            if p.is_nil() { g.loadThis() } else { g.code().Local(codegen.loadOp(p.Type()), g.slot(p)) }
+        }
+        .Count { parameter } => {
+            g.code().Local(ALOAD, g.slot(sources.params.at(parameter.to_i64()).sym))
+            g.code().Op(ARRAYLENGTH)
+        }
+        .Element { parameter, at } => {
+            let p = sources.params.at(parameter.to_i64())
+            g.code().Local(ALOAD, g.slot(p.sym))
+            g.code().Local(ILOAD, place_of(locals, at))
+            g.elemLoad(rt.text("[").concat(codegen.desc(p.ty)))
+        }
+        .Capture { index } => {
+            let v = sources.captures.at(index.to_i64())
+            if v.is_nil() { g.loadThis() } else { g.loadStorage(v) }
+        }
+    }
+}
+
+/// Asks the composer whether a value changed.
+priv fn GenPtr.push_changed(g: codegen.GenPtr, value: plugins.compose.Compared, by_identity: bool) needs { rt.Go } {
+    match value {
+        .Primitive { descriptor } => g.call_composer("changed", "(${std.text.from_utf8_lossy([descriptor])})Z")
+        .Enum => {
+            g.code().Invoke(INVOKEVIRTUAL, rt.text("java/lang/Enum"), rt.text("ordinal"), rt.text("()I"))
+            g.call_composer("changed", "(I)Z")
+        }
+        .Object => g.call_composer(if by_identity { "changedInstance" } else { "changed" }, "(Ljava/lang/Object;)Z")
+    }
+}
+
+/// Starts the code of a composable that can skip its body: it finds out whether an
+/// argument changed, and jumps to `c.skip` if none did. The default values of the
+/// omitted arguments of `d`, if it is a function, follow.
+fn GenPtr.skipPrologue(g: codegen.GenPtr, c: codegen.ComposeFnPtr, d: syntax.FunDeclPtr) needs { rt.Go } {
+    let s = c.flagScope()
+    let changed = c.changed().view().to_vec()
+    let dirty = g.steps_of(plugins.compose.copy_changed(changed), StepSources {}, { => () })
+    s.set_dirtyVar(true)
+    s.set_flags(rt.slice_of(dirty))
+    let parameters: Vec<plugins.compose.Parameter> = []
+    for i in 0i64..s.params().len() {
+        let p = s.params().at(i)
+        parameters.push(plugins.compose.Parameter {
+            stability: g.stability(p.ty), compared: compared(p.ty), is_used: p.used,
+            is_function: p.ty.K == types.Class && is_plain_function(p.ty.C),
+            default: if p.default < 0 { .None } else { .Value { parameter: p.default.to_u32(), is_static: !p.varies } },
+            vararg: if p.vararg { .Some(g.siteKey(syntax.Pos {}, rt.text("vararg$").concat(p.sym.Name()), i)) } else { .None },
+        })
+    }
+    let f = plugins.compose.Skippable {
+        parameters, is_lambda: d.is_nil(), changed, dirty, omitted: c.defaults().view().to_vec(),
+        should_execute: g.shared().opts_ShouldExecute(),
+    }
+    c.set_skip(classfile.NewLabel())
+    let sources = StepSources { params: s.params(), d, skip: c.skip() }
+    let _ = g.steps_of(f.check(), sources, { => () })
+    if !d.is_nil() { let _ = g.steps_of(f.defaults(), sources, { => () }) }
+}
+
+/// Ends the body of a composable that can skip it.
+fn GenPtr.skipEpilogue(g: codegen.GenPtr, c: codegen.ComposeFnPtr) needs { rt.Go } {
+    g.code().Place(c.skip())
+    g.loadComposer()
+    g.call_composer("skipToGroupEnd", "()V")
+}
+
+/// Computes the default values of the omitted arguments of a function that always runs.
+fn GenPtr.default_values(g: codegen.GenPtr, c: codegen.ComposeFnPtr, d: syntax.FunDeclPtr) needs { rt.Go } {
+    let parameters: Vec<u32> = []
+    for i in 0i64..d.Params().len() { if !d.Params().at(i).Default().is_nil() { parameters.push(i.to_u32()) } }
+    let _ = g.steps_of(plugins.compose.defaults(c.defaults().view(), parameters), StepSources { d }, { => () })
+}
+
+/// Pushes a number that isn't 0 if the argument of the function's parameter `i` was omitted.
+fn GenPtr.push_omitted(g: codegen.GenPtr, c: codegen.ComposeFnPtr, i: i64) needs { rt.Go } {
+    let at = plugins.compose.omitted(c.defaults().view(), i.to_u64())
+    g.code().Local(ILOAD, at.mask)
+    g.code().Iconst(at.bit)
+    g.code().Op(IAND)
+}
+
+/// The scope of what the code knows of its parameters, or nil.
+pub fn GenPtr.flag_scope(g: codegen.GenPtr) -> codegen.FlagScopePtr needs { rt.Go } {
+    if g.compose().is_nil() { codegen.FlagScopePtr {} } else { g.compose().flagScope() }
+}
+
+/// Lets the code know only of the parameters of `s`, until the caller sets
+/// `g.compose` back to what it was.
+pub fn GenPtr.enter_flag_scope(g: codegen.GenPtr, s: codegen.FlagScopePtr) needs { rt.Go } {
+    if g.compose().is_nil() { return }
+    let c = codegen.ComposeFnPtr.new_(g.compose().get_())
+    c.set_flagScope(s)
+    g.set_compose(c)
+}
+
+/// Pushes what a call says about its arguments, in `n` numbers. A lambda takes them as objects.
+pub fn GenPtr.changedArgs(g: codegen.GenPtr, args: rt.Slice<codegen.CallArg>, n: i64, boxed: bool) needs { rt.Go } {
+    let types_known = g.known_type_arguments()
+    let arguments: Vec<plugins.compose.Argument> = []
+    for i in 0i64..args.len() { arguments.push(g.describe_argument(args.at(i))) }
+    let count = arguments.len()
+    for k in 0..n.to_u64() {
+        let part: view [plugins.compose.Argument] = arguments[std.num.min(10 * k, count)..std.num.min(10 * k + 10, count)]
+        g.steps(plugins.compose.describe(part, types_known))
+        if boxed { g.box(types.IntType) }
+    }
+}
+
+priv fn GenPtr.describe_argument(g: codegen.GenPtr, a: codegen.CallArg) -> plugins.compose.Argument needs { rt.Go } {
+    if a.omitted { return plugins.compose.Argument { stability: plugins.compose.Stability {}, known: .Nothing } }
+    if a.vararg {
+        let stability = if a.args.is_nil() { plugins.compose.Stability { parts: [.Unstable] } } else { g.stability(a.elem) }
+        return plugins.compose.Argument { stability, known: .Nothing }
+    }
+    if a.this { return plugins.compose.Argument { stability: g.stability(a.typ), known: g.known_parameter(types.VarSymPtr {}) } }
+    if a.x.is_nil() { return plugins.compose.Argument { stability: g.stability(a.typ), known: .Nothing } }
+    g.compose_argument(a.x)
+}
+
+/// Remembers the object of a lambda, which `create` pushes.
+pub fn GenPtr.memoize(g: codegen.GenPtr, x: syntax.LambdaPtr, create: () -> ()) needs { rt.Go } {
+    let sources = rt.Slice<types.VarSymPtr> {}
+    let captures: Vec<plugins.compose.Capture> = []
+    if x.This() {
+        let t = g.thisClass().This()
+        let object = types.VarSymPtr {}
+        sources = sources.push(object)
+        captures.push(plugins.compose.Capture { stability: g.stability(t), known: g.known_parameter(object), compared: compared(t) })
+    }
+    for i in 0i64..x.Captures().len() {
+        let v = x.Captures().at(i)
+        let argument = g.compose_argument(paramIdent(v).as_node())
+        sources = sources.push(v)
+        captures.push(plugins.compose.Capture { stability: argument.stability, known: argument.known, compared: compared(v.Type()) })
+    }
+    let _ = g.steps_of(plugins.compose.remember(captures), StepSources { captures: sources }, create)
+    g.code().Checkcast(types.ClassName(types.Erase(x.T())))
+}
+
+/// Pushes what a reference to a composable says about the arguments that it passes
+/// on. As kotlinc's plugin does it, a bound reference, `h::Line`, counts the
+/// receiver that it holds as its first parameter, and the reference itself comes last.
+fn GenPtr.refChanged(g: codegen.GenPtr, c: codegen.ComposeFnPtr, f: types.FunSymPtr, args: rt.Slice<codegen.CallArg>) needs { rt.Go } {
+    let sources: Vec<Option<u64>> = []
+    let params = c.refParams()
+    for i in 0i64..args.len() {
+        let a = args.at(i)
+        let (name, is_name) = syntax.IdentPtr.narrow(a.x)
+        if is_name && !name.Sym().is_nil() {
+            let source = params.len()
+            for k in 0i64..params.len() {
+                if params.at(k) == name.Sym() { source = if c.refBound().is_nil() { k } else { k + 1 } }
+            }
+            if source == params.len() && name.Sym() == c.refBound() { source = 0 }
+            sources.push(.Some(source.to_u64()))
+        } else if a.x.is_nil() && !a.this && !a.omitted && !a.vararg {
+            sources.push(.None)
+        } else {
+            sources.push(.Some(params.len().to_u64()))
+        }
+    }
+    g.steps(plugins.compose.pass_on(c.changed().view(), sources, f.Changed().to_u64()))
+}
+
+/// Adds the field `$stable` that kotlinc's plugin gives public and internal classes,
+/// and the annotation `@StabilityInferred`. They tell other files whether the
+/// class is stable.
+pub fn GenPtr.stableField(g: codegen.GenPtr, c: classfile.ClassPtr, d: syntax.ClassDeclPtr) needs { rt.Go } {
+    let class = d.Sym()
+    let is_hidden = d.Visibility() == syntax.Private || d.Visibility() == syntax.Protected || class.Local() || class.Anonymous()
+    let is_enum = !class.Entries().is_nil() || d.EnumEntry()
+    let is_other_kind = class.Interface() || class.Annotation() || is_enum || !class.CompanionOf().is_nil() || class.Inner() || class.Value()
+    if !g.shared().opts_Compose() || is_hidden || is_other_kind || parcelCreator(d) { return }
+    c.AddField(25, rt.text("$$stable"), rt.text("I"))
+    c.LastField().Annotate(classfile.Annotation { Type: rt.text("Lkotlin/jvm/JvmField;") }, false)
+    let published = g.published_stability(class) ?? { return }
+    let parameters = classfile.ElementValue { Tag: 73, Const: rt.Iface { t: typeid.T_int64, d: published.mask.to_u64() } }
+    c.Annotate(classfile.Annotation {
+        Type: rt.text("Landroidx/compose/runtime/internal/StabilityInferred;"),
+        Values: rt.slice_of([classfile.ElementPair { Name: rt.text("parameters"), Value: parameters }]),
+    }, false)
+    // It is 0 for a stable class.
+    let is_stable = published.field is .Some(classes) && classes.is_empty()
+    if !is_stable { g.shared().stableInits().set(d, true) }
+}
+
+/// Sets the field `$stable` in the static initializer if it isn't 0.
+pub fn GenPtr.stableInit(g: codegen.GenPtr, d: syntax.ClassDeclPtr) needs { rt.Go } {
+    if !g.shared().stableInits().get(d) { return }
+    let published = g.published_stability(d.Sym()) ?? { return }
+    g.steps(plugins.compose.stable_value(published))
+    g.code().FieldInsn(179, d.Sym().Name(), rt.text("$$stable"), rt.text("I"))
+}
+
+/// Whether the class is the `Creator` that the Parcelize plugin adds to a class.
+priv fn parcelCreator(d: syntax.ClassDeclPtr) -> bool needs { rt.Go } {
+    if !d.Generated() || !d.Name().is("Creator") || d.Sym().Outer().is_nil() { return false }
+    let (outer, ok) = syntax.ClassDeclPtr.narrow(d.Sym().Outer().Decl())
+    ok && outer.Parcelize()
+}

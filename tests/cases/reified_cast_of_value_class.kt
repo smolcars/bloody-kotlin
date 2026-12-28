@@ -30,6 +30,8 @@ fun main() {
     }
     println(attempt { ofBounded(3) } + ", " + attempt { ofBounded(4u) })
     println(notNullType<Int?>(1) + ", " + notNullType<Int>(1) + ", " + notNullType<String?>("s") + ", " + notNullType<String>("s"))
+    val nothing: Any? = null
+    println(listOf(attempt { nothing as Number }, attempt { nothing as CharSequence }, attempt { nothing as Throwable }, attempt { nothing as Enum<*> }, attempt { nothing as Annotation }, attempt { nothing as Cloneable }))
     class Local
     println(attempt { (null as Any?) as Local })
 }

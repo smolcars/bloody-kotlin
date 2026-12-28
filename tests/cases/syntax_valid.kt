@@ -333,8 +333,7 @@ class D : I by run({ x })
 fun f(a: Any, b: Any?) = a === b || b !== null
 // CASE: callable references
 // NAMES:
-// ONLY JETBRAINS: Main.kt:1:85: UNRESOLVED_REFERENCE
-// OTHER COLUMNS: Main.kt:1:24 Main.kt:1:46 Main.kt:1:83
+// ONLY JETBRAINS: Main.kt:1:57: UNRESOLVED_REFERENCE
 fun f(x: Any) = listOf(::g, String::length, x::m, this::n, a.b.C::d, Box<*>::get, ::C)
 // CASE: class literals
 // NAMES:
@@ -566,7 +565,7 @@ actual class B
 // CASE: redundant nullable types
 // NAMES:
 // ONLY JETBRAINS: Main.kt:5:14: UNRESOLVED_REFERENCE
-// OTHER COLUMNS: Main.kt:3:13 Main.kt:4:20 Main.kt:5:11
+// OTHER COLUMNS: Main.kt:3:13 Main.kt:5:11
 val a: Int?? = null
 val b: (Int?)? = null
 val c: Int? ? = null

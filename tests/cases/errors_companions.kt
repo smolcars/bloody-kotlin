@@ -184,7 +184,6 @@ fun test() {
 }
 // CASE: inner class constructors of implicit receivers and companions
 // NAMES:
-// OTHER COLUMNS: Main.kt:8:18
 open class Outer<E> { inner class Inner<F> }
 class A {
     companion object : Outer<String>()
@@ -216,7 +215,6 @@ fun test() {
 }
 // CASE: assignment to a built-in type's companion
 // NAMES:
-// OTHER COLUMNS: Main.kt:3:12 Main.kt:4:9
 typealias S = String
 fun f() {
     Char = 1

@@ -202,4 +202,8 @@ fun changeInInitializer(first: String?) { var s = orNull(first ?: "a"); val o = 
     println(s.length) } } }; s = null }
 fun returnAfterNull(first: String?, c: Boolean) { var s = first; s = null; later { s = "a" }; if (c) { s = "x"; return }; if (s != null)
     println(s.length) }
+fun checkInOtherBranch(first: String?, c: Boolean) { var s = first; later { s = "a" }; if (c) s = "x" else if (s != null)
+    println(s.length) }
+fun laterInArgumentAfterNull(first: String?) { var s = first; s = null; two(later { s = "a" }, 2); if (s != null)
+    println(s.length) }
 fun main() {}

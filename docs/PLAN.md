@@ -262,7 +262,13 @@ that returns one. None has a fix planned yet.
   `class C { constructor() { s = "a" }; fun g() { if (s != null) s.length }; constructor(x: Int) }`,
   whose constructors are checked together after `g`. JetBrains' accepts both.
 - After `val w = s; later { s = "a" }`, where `later` may run its lambda at any time, a
-  check of `w` tells kotlinc that `s` isn't null. Ours refuses `s.length` then.
+  check of `w` tells kotlinc that `s` isn't null, and so does `ok` after
+  `val ok = s != null; later { s = "a" }`. Ours refuses `s.length` then. It also refuses it
+  after `try { s!! } finally { later { s = "a" } }`, and in
+  `for (i in 1..2) later { if (s != null) { later { s = "a" }; s.length } }`.
+- In `object { init { val o = object { init { if (s != null) s.length } } } }`, kotlinc lets
+  code after the outer object assign `s`, and in `object { init { if (n.next != null) n.next.x } }`
+  also `n`. Ours refuses that.
 - kotlinc keeps the smart casts of `n` at a `break` that runs
   `finally { p?.x = run { n = other; 1 } }`, though `n` is another value then. Ours
   refuses to use them.

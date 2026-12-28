@@ -136,4 +136,12 @@ fun checkAfterObject(first: Any?) { var s = first; val o = object { fun change()
     if (s is String) println(s.length) }
 fun checkAfterLaterInRun(first: String?) { var s = first; run { later { s = "a" } }
     if (s != null) println(s.length) }
+fun jumpAfterLater(first: String?) { var s = first; later { s = "a" }; if (s == null) return
+    println(s.length) }
+fun whenAfterLater(first: Any?) { var s = first; later { s = "a" }; when (s) { is String -> println(1)
+    else -> println(2) }; when (s) { is String ->
+    println(s.length); else -> {} } }
+@OptIn(ExperimentalContracts::class) fun needsWithLater(x: Any?, f: () -> Any?) { contract { returns() implies (x != null) }; x!! }
+fun requiredWithLater(first: String?) { var s = first; needsWithLater(s) { s = "a" }
+    println(s.length) }
 fun main() {}

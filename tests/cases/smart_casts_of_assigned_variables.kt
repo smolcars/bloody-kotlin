@@ -60,8 +60,12 @@ fun checkOfValueAfterLater(first: String?) { var s = first; later { s = "later" 
 fun checkInLater(first: String?) { var s = first; later { s = "in"; later { if (s != null) println(s.length) } }; val t = s; if (t != null) println(t.length) }
 fun checkedBeforeLater(first: String?) { var s = first; if (s != null) { later { s = "before" }; s!!; println(s.length) } }
 fun checkAfterForEach(first: String?) { var s = first; listOf(1).forEach { s = "each" }; if (s != null) println(s.length) }
+fun laterAfterCondition(first: String?) { var s = first; if (s == null) { later { s = "left" }; return }; println(s.length) }
+fun laterInCondition(first: String?) { var s = first; if (s != null && later { s = "both" } > 0) println(s.length) }
+fun runInInitializer(first: String?) { var s = first; val o = object { val n = run { s = "object"; 2 } }; if (s != null) println(s.length + o.n) }
 fun main() {
     for (s in listOf(null, "a")) { checkInLoopAfterLater(s); checkOfValueAfterLater(s); checkInLater(s); checkedBeforeLater(s); checkAfterForEach(s); jumpBeforeFitting(s, true); jumpBeforeFitting(s, false); jumpAfterFinishedRun(s) }
+    for (s in listOf(null, "ab")) { laterAfterCondition(s); laterInCondition(s); runInInitializer(s) }
     bothAfterBranch("a", true); bothAfterBranch("a", false); messageKnows("a")
     for (c in listOf(true, false)) { neededBefore("a", c); isThereBefore("ab", c); assignedAfterRun("a", c) }
     isThereBefore(null, false); requiredProperty(Node(1, Node(2, null)), Node(3, null)); requiredWithLaterLambda("a"); castAfterFinishedRun(null)

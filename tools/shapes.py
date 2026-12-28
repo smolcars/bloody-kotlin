@@ -209,8 +209,7 @@ COMPARISONS = {198: "null?", 199: "null?", 165: "acmp", 166: "acmp", 159: "icmp"
 def comparison(of, at):
     """The calls that compare value classes, and what boxes, unboxes or compares beside them."""
     if at.op in CALLS:
-        if (at.owner, at.name) == ("java/util/Objects", "equals") or at.name == "areEqual":
-            # Our Objects.equals is kotlinc's Intrinsics.areEqual.
+        if at.name == "areEqual":
             return "areEqual"
         if at.name.startswith("equals"):
             return f"{at.owner}.{at.name}{at.descriptor}"

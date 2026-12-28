@@ -411,6 +411,13 @@ that returns one. None has a fix planned yet.
   without isn't checked everywhere. `t.message` of a `T : Throwable` that also has a
   `context(_: String) val message` is accepted, and so is a plain `x` in an
   interface that inherits both. JetBrains' refuses both.
+- `run { if (c) { s = null; error("") } }` ends the smart cast of `s`, though no way
+  past it assigns `s`. kotlinc keeps it.
+- The setter of a property of an object expression isn't searched for the variables
+  that it assigns, so a loop around the object may keep their smart casts.
+- kotlinc keeps the smart casts of `n` at a `break` that runs
+  `finally { p?.x = run { n = other; 1 } }`, though `n` is another value then. Ours
+  refuses to use them.
 - `p.x` is refused as ambiguous where the class has a `private` or `protected val x`
   that the code can't see and a public `context(_: String) val x`. JetBrains' reads
   the public one.

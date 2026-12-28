@@ -319,7 +319,7 @@ the declarations, describes each one to the rules and reports what they return.
 
 ### The checks that follow control flow
 
-Another 53,400 lines of `check` follow control flow, compute constants and handle
+Another 58,300 lines of `check` follow control flow, compute constants and handle
 classes and names inside expressions. They are rewritten the same way, with one
 or more pull requests for each row.
 
@@ -355,9 +355,10 @@ or more pull requests for each row.
 | 26 | `branches`, `branchlambda` | 531 | yes |
 | 27 | `collectionliteral`: collection literals | 2,047 | yes |
 | 28 | `ela`: overloads by what lambdas return | 856 | yes |
-| 27 | In `call`: captured and projected type arguments, the constraint of an argument | 644 | yes |
+| 29 | In `call`: captured and projected type arguments, the constraint of an argument | 644 | yes |
+| 30 | In `call`: the choice of the function and the constraints of its arguments | 1,960 | yes, nothing is left in `call` and `lambda` |
 
-The other 92,600 lines resolve calls, types and expressions or belong to
+The other 87,700 lines resolve calls, types and expressions or belong to
 plugins. Calls and types are part of the new inference, step 2 above. The plugins
 move into packages of their own.
 

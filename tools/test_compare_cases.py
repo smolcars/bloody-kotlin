@@ -104,6 +104,19 @@ class Cases(unittest.TestCase):
         gone = case.format("// ONLY JETBRAINS: a.kt:3:1: BAD\n")
         self.assertEqual(len(self.problems(gone, [theirs, said("ours", same)])), 1)
 
+    def test_other_columns_are_an_exact_list(self):
+        text = "// NAMES:\n%sfun main() {}\n"
+        ours, theirs = "a.kt:2:1: error: [BAD] no\na.kt:3:1: error: [BAD] no", "a.kt:2:5: error: [BAD] no\na.kt:3:1: error: [BAD] no"
+        def judged(headers, ours=ours):
+            return self.problems(text % headers, [((None, "jetbrains"), False, theirs), ((None, "ours"), False, ours)])
+        self.assertEqual(judged("// OTHER COLUMNS: a.kt:2:1\n"), [])
+        for headers in ("", "// OTHER COLUMNS: a.kt:2:1 a.kt:3:1\n", "// OTHER COLUMNS: a.kt:2:2\n"):
+            self.assertEqual(len(judged(headers)), 1)
+        for other in (theirs, ours.replace("[BAD]", "[WORSE]", 1), ours.replace(":2:1", ":4:1"), ours.splitlines()[0]):
+            self.assertEqual(len(judged("// OTHER COLUMNS: a.kt:2:1\n", other)), 1)
+        with self.assertRaises(ValueError):
+            compare_cases.read("// REJECT: a\n// OTHER COLUMNS: a.kt:2:1\n")
+
     def test_known_bug_must_still_be_there(self):
         case = "// KNOWN BUG: ours then jetbrains: VerifyError\n// FILE: lib/a.kt\nval a = 1\n// FILE: Main.kt\nfun main() {}\n"
         fine, broken = (True, "exit 0\n"), (True, "exit 1\nVerifyError")

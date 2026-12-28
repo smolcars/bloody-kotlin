@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import zipfile
 
 from apps.artifacts import COMPILER, ROOT, verified_origin, workspace
 
@@ -262,6 +263,39 @@ def without_libraries(o):
         o.same(f"assertions {path[:1]}", (code, re.findall(r"^a\.kt:(\d+:\d+): ", output, re.M), "unresolved" in output), (1, lines, bool(path)))
 
 
+REFLECTION = """import kotlin.reflect.*
+fun <R> Any.call(vararg args: Any?): R = TODO()
+fun foo(action: (Int) -> Unit) {}
+class C(val p: Int) { fun m() {} }
+val q = 1
+fun t1() { ::foo.call<Unit>(1) }
+fun t2() = ::foo.name
+fun t3(k: KClass<*>) = k.simpleName
+fun t4() = C::p.get(C(1))
+fun t5() = ::q.get()
+fun t6(x: Any) = x::class
+fun t7(k: KCallable<Int>) = k.call<Int>()
+fun t8(k: KProperty1<C, Int>) = k.getter
+fun t9(t: KType) = t.arguments
+fun t10() = C::m.parameters
+fun t11(v: KVariance) = v == KVariance.IN
+fun t12(f: KFunction<Int>) = f.isSuspend
+fun t13() { ::foo.call(1) }
+"""
+
+
+def parts_of_a_library(o, library):
+    """A library without the classes of kotlin.reflect, whose types have the members that kotlinc has built in, and what is read only once."""
+    small = o.root / "without_reflection.jar"
+    with zipfile.ZipFile(library) as whole, zipfile.ZipFile(small, "w") as rest:
+        for entry in whole.infolist():
+            if not re.fullmatch(r"kotlin/reflect/[^/]*\.class", entry.filename): rest.writestr(entry, whole.read(entry))
+    o.same("a library without reflection", o.diagnostics([REFLECTION], lambda f: f"{f[1].split(':')[0]} {f[3]}", "-cp", str(small)),
+           (1, ["13 UNRESOLVED_REFERENCE", "15 UNRESOLVED_REFERENCE", "17 UNRESOLVED_REFERENCE", "18 CANNOT_INFER_PARAMETER_TYPE"]))
+    names = o.folder(*(f"fun f{i}(s: String) = s.let {{ it.length }}\n" for i in range(16)))
+    o.says("an inline function that all files call", o.run("-time", "-j", "8", "-cp", library, "-d", "out", *names), 0, "(1 bodies of inline functions read")
+
+
 def modules(o, library):
     """Two libraries with the same module name, as Gradle names modules after their folders, have one file each with the same path."""
     libraries = []
@@ -379,7 +413,7 @@ def main():
     library = str(Path(os.environ["KOTLIN_HOME"]) / "lib/kotlin-stdlib.jar")
     with tempfile.TemporaryDirectory(dir=work / "tmp") as tmp:
         o = Options(str((args.compiler or work / "bin" / COMPILER).resolve()), Path(tmp).resolve())
-        options(o); releases(o); warnings(o); recovered(o, library); copies(o, library); without_libraries(o); modules(o, library); outside(o, library); order(o); files(o); server(o)
+        options(o); releases(o); warnings(o); recovered(o, library); copies(o, library); without_libraries(o); parts_of_a_library(o, library); modules(o, library); outside(o, library); order(o); files(o); server(o)
     for difference in o.wrong: print(difference)
     if o.wrong: sys.exit(f"{len(o.wrong)} checks of options failed")
     print(f"{o.checks} compiles did what their options say")

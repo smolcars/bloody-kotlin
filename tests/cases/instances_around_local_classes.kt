@@ -41,6 +41,22 @@ class A(val q: Int) {
         return inl { listOf(q, X().p(), h(), hof { X().p() }) } }
     fun inlinedK(): Any? { class X { fun p() = q }; fun h() = q
         return object : R { val k = 2; override fun go() = inl { listOf(q, k, X().p(), h(), hof { listOf(X().p(), k) }) } }.go() }
+    // Local functions of a lambda that is copied into an object
+    fun copied(): Any? { class X { fun p() = q }; fun h() = q
+        return inl {
+            fun a() = q
+            fun b() = listOf(h(), X().p())
+            fun c(x: Any? = q, y: Any? = hof { h() }) = listOf(x, y)
+            fun String.d() = this + h()
+            fun e(n: Int): Any? = if (n == 0) q else e(n - 1)
+            fun f() = hof { listOf(a(), b()) }
+            class Z { fun p() = q + h() }
+            fun g() = Z().p()
+            listOf(a(), b(), c(), c(2), "".d(), e(2), f(), g(), (::b)(), hof { b() }, object : R { override fun go() = listOf(q, b()) }.go()) } }
+    fun copiedTwice(): Any? { fun h() = q
+        return inl { fun a() = h() + 1
+            inl { fun b() = listOf(a(), h(), q)
+                b() } } }
     fun other(o: A): Any? { class X { fun p() = q }; fun A.mk() = X().p()
         fun String.mk() = X().p()
         fun A.d(x: Any? = X().p()) = x
@@ -87,13 +103,14 @@ class T(override val q: Int) : S
 fun suspended(): Any? { var r: Any? = null; suspend { T(3).m() }.startCoroutine(Continuation(EmptyCoroutineContext) { r = it.getOrThrow() }); paused!!.resume(Unit); return r }
 
 // Copies of a library's objects
-class U(val w: Int) { fun a(): Any? = direct { w }; fun b(): Any? = inLambda { w } }
+class U(val w: Int) { fun a(): Any? = direct { w }; fun b(): Any? = inLambda { w }; fun c(): Any? = direct { fun z() = w
+    z() } }
 
 fun p(n: String, f: () -> Any?) { println(n + " => " + try { f() } catch (t: Throwable) { t.toString().take(150) }) }
 fun main() { val a = A(1); val o = A(9)
     p("objects") { a.objects() }; p("lazies") { a.lazies() }; p("locals") { a.locals() }; p("defaults") { a.defaults() }; p("sequences") { a.sequences() }; p("nested") { a.nested() }; p("nestedK") { a.nestedK() }
-    p("comparators") { a.comparators() }; p("recursion") { a.recursion(2) }; p("recursionLate") { a.recursionLate(2) }; p("recursiveClass") { a.recursiveClass(2) }; p("inlined") { a.inlined() }; p("inlinedK") { a.inlinedK() }
+    p("comparators") { a.comparators() }; p("recursion") { a.recursion(2) }; p("recursionLate") { a.recursionLate(2) }; p("recursiveClass") { a.recursiveClass(2) }; p("inlined") { a.inlined() }; p("inlinedK") { a.inlinedK() }; p("copied") { a.copied() }; p("copiedTwice") { a.copiedTwice() }
     p("other") { a.other(o) }; p("otherFun") { a.otherFun(o) }; p("other2") { a.other2() }; p("ext") { a.callExt(o) }; p("both") { a.callBoth(o) }; p("prop") { a.prop }; p("init") { a.init }; p("enum") { E.P.m() }
     p("va") { V(7).a() }; p("vb") { V(7).b() }; p("vc") { V(7).c() }; p("wa") { W("s").a() }; p("wb") { W(null).b() }
-    p("suspended") { suspended() }; p("direct") { U(9).a() }; p("inLambda") { U(9).b() }
+    p("suspended") { suspended() }; p("direct") { U(9).a() }; p("inLambda") { U(9).b() }; p("copied by a library") { U(9).c() }
 }

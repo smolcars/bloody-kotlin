@@ -301,7 +301,7 @@ the declarations, describes each one to the rules and reports what they return.
 
 ### The checks that follow control flow
 
-Another 29,000 lines of `check` follow control flow, compute constants and handle
+Another 35,500 lines of `check` follow control flow, compute constants and handle
 classes and names inside expressions. They are rewritten the same way, with one
 or more pull requests for each row.
 
@@ -317,8 +317,10 @@ or more pull requests for each row.
 | 8 | `flow`, `narrowing`, `funcnarrow`, `always_jumps` | 4,959 | yes |
 | 9 | `when`, `exceptions`, `equality` | 2,583 | yes |
 | 10 | `stmt` | 4,007 | yes |
+| 11 | `context`, `dsl`, `subtype` | 3,749 | yes |
+| 12 | `receiver` | 2,796 | |
 
-The other 117,000 lines resolve calls, types and expressions or belong to
+The other 110,500 lines resolve calls, types and expressions or belong to
 plugins. Calls and types are part of the new inference, step 2 above. The plugins
 move into packages of their own.
 

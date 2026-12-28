@@ -103,6 +103,11 @@ priv struct Mentions {
     read: bool = false
     temporary: bool = false
     literal: bool = false
+    param: bool = false
+    error: bool = false
+    flexible: bool = false
+    /// An intersection with a number class in it, which has no values.
+    empty: bool = false
     /// A function type with receivers.
     receivers: bool = false
 }
@@ -111,6 +116,8 @@ priv struct Mentions {
 priv struct Entry {
     node: Node
     mentions: Mentions
+    /// How deep type arguments are nested in it.
+    depth: i64
     /// The type without the receivers of function types in it.
     plain: TypeId
 }
@@ -136,6 +143,14 @@ priv struct Recapture {
     bounds: Vec<(Head, TypeId)>
 }
 
+/// What makes two types of the host the same: its class or parameter, its arguments and marks.
+@derive(Copy, Eq, Hash)
+pub struct HostType {
+    pub base: u32
+    pub args: u32
+    pub marks: u64
+}
+
 /// Every type of one inference, and the class declarations it has read.
 pub struct Types {
     priv entries: Vec<Entry>
@@ -155,6 +170,9 @@ pub struct Types {
     /// What the types need. The first `answered` have been declared.
     priv missing: Vec<Missing>
     priv answered: u64
+    /// Types of the host that were read before, by the host's own numbers. They can share
+    /// their parts, so reading each part once per use could take forever.
+    pub read: Map<HostType, (TypeId, bool)>
 }
 
 pub fn Types.new() -> Types {
@@ -173,6 +191,7 @@ pub fn Types.new() -> Types {
         bounds: Map.new(),
         missing: [],
         answered: 0,
+        read: Map.new(),
     }
     for class in [ClassId.ANY, ClassId.NOTHING, ClassId.UNIT] {
         t.need(.Class(class))
@@ -205,6 +224,31 @@ pub fn Types.has_temporary(t: Types, ty: TypeId) -> bool {
 
 pub fn Types.has_literal(t: Types, ty: TypeId) -> bool {
     t.mentions(ty).literal
+}
+
+pub fn Types.has_flexible(t: Types, ty: TypeId) -> bool {
+    t.mentions(ty).flexible
+}
+
+pub fn Types.has_error(t: Types, ty: TypeId) -> bool {
+    t.mentions(ty).error
+}
+
+/// Whether nothing in `ty` can be replaced by `Types.edit`.
+fn Types.has_no_parts_to_edit(t: Types, ty: TypeId) -> bool {
+    let found = t.mentions(ty)
+    !found.param && !found.var
+}
+
+fn Types.has_captured(t: Types, ty: TypeId) -> bool {
+    let found = t.mentions(ty)
+    found.read || found.temporary
+}
+
+/// Whether nothing in `ty` can be approximated.
+fn Types.is_settled(t: Types, ty: TypeId) -> bool {
+    let found = t.mentions(ty)
+    !found.read && !found.temporary && !found.literal && !found.empty
 }
 
 /// Whether two types differ at most in the receivers of function types. K2 takes such
@@ -277,7 +321,7 @@ pub fn Types.intern(mut t: Types, node: Node) -> TypeId {
     let mentions = t.mentions_of(node)
     let without = if mentions.receivers { Option.Some(t.without_receivers(node)) } else { Option<TypeId>.None }
     let id = TypeId { raw: t.entries.len().to_u32() }
-    t.entries.push(Entry { node, mentions, plain: without ?? id })
+    t.entries.push(Entry { node, mentions, depth: t.depth_of(node), plain: without ?? id })
     t.ids.insert(node, id)
     t.need_all(node)
     id
@@ -318,8 +362,12 @@ priv fn Types.mentions_of(t: Types, node: Node) -> Mentions {
             let found = t.mentions_in_args(args)
             Mentions { receivers: found.receivers || receivers != Receivers {}, ..found }
         }
-        .Meet { parts } => t.mentions_in_members(parts)
-        .Param { .. } | .Error => Mentions {}
+        .Meet { parts } => {
+            let found = t.mentions_in_members(parts)
+            Mentions { empty: found.empty || t.is_empty_meet(parts), ..found }
+        }
+        .Param { .. } => Mentions { param: true }
+        .Error => Mentions { error: true }
         .Var { .. } => Mentions { var: true }
         .Literal { .. } => Mentions { literal: true }
         .Captured { capture, .. } => {
@@ -332,8 +380,35 @@ priv fn Types.mentions_of(t: Types, node: Node) -> Mentions {
             }
         }
         .NotNull { of } => t.mentions(of)
-        .Flexible { lower, upper } => Mentions.join(t.mentions(lower), t.mentions(upper))
+        .Flexible { lower, upper } => Mentions { flexible: true, ..Mentions.join(t.mentions(lower), t.mentions(upper)) }
     }
+}
+
+priv fn Types.depth_of(t: Types, node: Node) -> i64 {
+    match node {
+        .Class { args, .. } => {
+            let deepest: i64 = 0
+            for i in 0..args.len() {
+                deepest = std.num.max(deepest, if t.arg(args, i) is .Of { ty, .. } { t.depth(ty) } else { 1 })
+            }
+            deepest + 1
+        }
+        .Meet { parts } => {
+            let deepest: i64 = 0
+            for i in 0..parts.len() {
+                deepest = std.num.max(deepest, t.depth(t.member(parts, i)))
+            }
+            deepest
+        }
+        .Flexible { lower, upper } => std.num.max(t.depth(lower), t.depth(upper))
+        .NotNull { of } => t.depth(of)
+        .Param { .. } | .Var { .. } | .Captured { .. } | .Literal { .. } | .Error => 1
+    }
+}
+
+/// How deep type arguments are nested in `ty`.
+fn Types.depth(t: Types, ty: TypeId) -> i64 {
+    t.entries[ty.raw.to_u64()].depth
 }
 
 priv fn Types.mentions_in_members(t: Types, types: TypeList) -> Mentions {
@@ -360,6 +435,10 @@ priv fn Mentions.join(a: Mentions, b: Mentions) -> Mentions {
         read: a.read || b.read,
         temporary: a.temporary || b.temporary,
         literal: a.literal || b.literal,
+        param: a.param || b.param,
+        error: a.error || b.error,
+        flexible: a.flexible || b.flexible,
+        empty: a.empty || b.empty,
         receivers: a.receivers || b.receivers,
     }
 }
@@ -453,6 +532,9 @@ pub fn Types.contains(t: Types, ty: TypeId, head: Head) -> bool {
     if t.head(ty) == head {
         return true
     }
+    if !t.may_contain(ty, head) {
+        return false
+    }
     match t.node(ty) {
         .Class { args, .. } => t.any_arg_contains(args, head)
         .Meet { parts } => t.any_member_contains(parts, head)
@@ -466,10 +548,26 @@ pub fn Types.contains(t: Types, ty: TypeId, head: Head) -> bool {
     }
 }
 
+/// Types can share their parts, so a search has to skip those that can't have what it looks for.
+fn Types.may_contain(t: Types, ty: TypeId, head: Head) -> bool {
+    let found = t.mentions(ty)
+    match head {
+        .Param(_) => found.param
+        .Var(_) => found.var
+        .Captured(_) => found.read || found.temporary
+        .Literal(_) => found.literal
+        .Error => found.error
+        .Class(_) | .Meet(_) => true
+    }
+}
+
 /// Whether `part` itself is `ty` or a part of it. A `T?` isn't a `T`.
 fn Types.has_part(t: Types, ty: TypeId, part: TypeId) -> bool {
     if ty == part {
         return true
+    }
+    if !t.may_contain(ty, t.head(part)) {
+        return false
     }
     match t.node(ty) {
         .Class { args, .. } => {

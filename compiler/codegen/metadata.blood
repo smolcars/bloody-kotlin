@@ -1,0 +1,185 @@
+/// The `@Metadata` annotations of class files, which tell Kotlin's compiler
+/// and reflection what the classes declare.
+namespace codegen
+
+/// What `@Metadata` says that a class is.
+pub enum MetadataRole {
+    Class(metadata.Encoded)
+    /// A file's facade, with its top-level declarations.
+    File(metadata.Encoded)
+    /// One that the compiler made up, which declares nothing.
+    Synthetic
+    Lambda(metadata.Encoded)
+    /// The facade of a multi-file class, with the names of the parts.
+    Facade { parts: Vec<Vec<u8>> }
+    Part { file: metadata.Encoded, facade: Vec<u8> }
+}
+
+/// The number of the role, which is the annotation's `k`.
+fn MetadataRole.number(role: MetadataRole) -> i64 {
+    match role {
+        .Class(_) => 1
+        .File(_) => 2
+        .Synthetic | .Lambda(_) => 3
+        .Facade { .. } => 4
+        .Part { .. } => 5
+    }
+}
+
+pub struct MetadataHeader {
+    role: MetadataRole
+    /// The annotation's `xi`.
+    flags: i64 = PLAIN_CLASS
+}
+
+/// The version of the metadata's format, that of Kotlin 1.9.
+priv const METADATA_VERSION: [i64; 3] = [1, 9, 0]
+
+/// The flags of most classes.
+pub const PLAIN_CLASS: i64 = 48
+/// Those of a class of local code, such as a continuation class.
+pub const LOCAL_CLASS: i64 = 560
+/// Those of the class of a lambda or a function reference, or one that maps
+/// the entries of an enum.
+pub const LAMBDA_CLASS: i64 = 1328
+/// Those of such classes in an inline function that other modules copy.
+pub const PUBLIC_LOCAL_CLASS: i64 = LOCAL_CLASS | PUBLIC_ABI
+pub const PUBLIC_LAMBDA_CLASS: i64 = 944
+/// Those of the class that initializes the properties of companion blocks.
+pub const COMPANION_BLOCK_CLASS: i64 = 304
+/// An inline function that other modules copy has the class.
+pub const PUBLIC_ABI: i64 = 128
+/// Further flags of the class of a repeatable annotation's container.
+priv const CONTAINER: i64 = 768
+/// The compiler that wrote it isn't a stable version.
+priv const PRE_RELEASE: i64 = 2
+
+/// The header of a class that the compiler made up.
+pub fn synthetic_class(flags: i64) -> MetadataHeader { MetadataHeader { role: .Synthetic, flags: flags } }
+
+priv fn GenPtr.class_header(g: codegen.GenPtr, decl: syntax.ClassDeclPtr) -> MetadataHeader needs { arena.Memory } {
+    let d = metadata.Declarations.new()
+    let class = g.class_metadata(mut d, decl)
+    MetadataHeader { role: .Class(metadata.write_class(class, d)) }
+}
+
+/// The header of the class of an object expression in the code being
+/// generated.
+pub fn GenPtr.object_header(g: codegen.GenPtr, decl: syntax.ClassDeclPtr, copied: bool) -> MetadataHeader needs { arena.Memory } {
+    let out = g.class_header(decl)
+    if copied { out.flags |= PUBLIC_ABI }
+    out
+}
+
+/// The header of a lambda's class.
+pub fn lambda_header(x: syntax.LambdaPtr) -> MetadataHeader needs { arena.Memory } {
+    let d = metadata.Declarations.new()
+    let f = lambda_function(mut d, x)
+    MetadataHeader { role: .Lambda(metadata.write_lambda(f, mut d)), flags: LAMBDA_CLASS }
+}
+
+/// That of a serializable lambda's class, whose method `reflect()` finds by
+/// its function, with the annotations of the lambda.
+pub fn serializable_lambda_header(x: syntax.LambdaPtr, method: [u8], descriptor: [u8], annotations: rt.Slice<syntax.Annotation>) -> MetadataHeader needs { arena.Memory } {
+    let d = metadata.Declarations.new()
+    let f = lambda_function(mut d, x)
+    if x.Anon() { f.name = d.texts.add("<no name provided>") }
+    f.signature = signature(mut d, method, descriptor)
+    let kept = [
+        annotation(mut d, codegen.annotationOf(a))
+        for a in annotation_ptrs(annotations) if !a.Class().is_nil() && a.Class().Retention() != types.RetentionSource
+    ]
+    f.flags |= metadata.annotated_flag(!kept.is_empty())
+    f.annotations = arena.place(mut d.annotations, kept)
+    MetadataHeader { role: .Lambda(metadata.write_lambda(f, mut d)), flags: LAMBDA_CLASS }
+}
+
+/// The header of the file's facade.
+priv fn GenPtr.file_header(g: codegen.GenPtr) -> MetadataHeader needs { arena.Memory } {
+    let d = metadata.Declarations.new()
+    let members = Members {}
+    let s = TypeScope {}
+    for decl in g.file().Decls().view() {
+        match syntax.node(decl) {
+            .FunDecl(f) => members.functions.push(s.function(mut d, f, types.ClassSymPtr {}))
+            // A delegated property's field isn't declared.
+            .PropDecl(p) => if p.DelegateOf().is_nil() && !p.Sym().is_nil() { members.properties.push(declared_property(p, types.ClassSymPtr {}).metadata(g, s, mut d)) }
+            .TypeAliasDecl(alias) => members.aliases.push(s.type_alias(mut d, alias))
+            _ => {}
+        }
+    }
+    let locals = s.local_properties(mut d, g.file().Decls())
+    let encoded = metadata.write_package(metadata.Facade {
+        functions: move members.functions, properties: move members.properties, aliases: move members.aliases, module: d.texts.add(g.module_name()),
+        locals: locals.of(d.properties).to_vec(),
+    }, d)
+    let facade = g.file().Facade().raw()
+    MetadataHeader { role: if g.file().Part().len() > 0 { .Part { file: move encoded, facade: facade.to_vec() } } else { .File(move encoded) } }
+}
+
+/// Annotates the file's classes with their metadata.
+pub fn GenPtr.write_metadata(g: codegen.GenPtr) needs { arena.Memory } {
+    let start = rt.clock.now()
+    // Without a facade, a class may have its name.
+    let facade = g.class_file(g.file().Class().raw())
+    if !facade.is_nil() && g.file().HasFacade() { g.annotateMeta(facade, g.file_header()) }
+    for decl in g.file().Decls().view() { if syntax.node(decl) is .ClassDecl(c) { g.annotate_class(c) } }
+    for object in g.file().Anon().view() {
+        let c = g.class_file(object.Sym().Name().raw())
+        if !c.is_nil() { g.annotateMeta(c, g.object_header(object, in_public_inline(object))) }
+        // Inner classes, and the serialization plugin's companion and
+        // $serializer. They are no members of the file's Anon.
+        for nested in nested_classes(object) { if !nested.Sym().is_nil() { g.annotate_class(nested) } }
+    }
+    let _ = codegen.MetaTime.add(rt.clock.elapsed(start))
+}
+
+/// Annotates a class, those that belong to it and those nested in it.
+priv fn GenPtr.annotate_class(g: codegen.GenPtr, decl: syntax.ClassDeclPtr) needs { arena.Memory } {
+    let name = decl.Sym().Name().raw()
+    let c = g.class_file(name)
+    if !c.is_nil() { g.annotateMeta(c, g.class_header(decl)) }
+    for suffix in ["$$DefaultImpls", "$$ComposeDefaultImpls"] {
+        let implementations = g.class_file(joined([name, suffix]))
+        if !implementations.is_nil() { g.annotateMeta(implementations, synthetic_class(PLAIN_CLASS)) }
+    }
+    let nested = nested_classes(decl)
+    if decl.Sym().Annotation() && !nested.any({ c => c.Name().is("Container") }) {
+        let container = g.class_file(joined([name, "$$Container"]))
+        if !container.is_nil() { g.annotateMeta(container, synthetic_class(PLAIN_CLASS | CONTAINER)) }
+    }
+    for c in nested { g.annotate_class(c) }
+}
+
+/// The metadata of annotation classes for the module's .kotlin_module file.
+pub struct OptionalAnnotations {
+    pub classes: Vec<metadata.Class> = []
+    pub declarations: metadata.Declarations
+}
+
+/// Adds an annotation class marked `@OptionalExpectation` without an actual
+/// class, and the ones nested in it. kotlinc writes them in the module's file
+/// and not in class files, as other modules' common code may still use them.
+/// They are expect classes without the JVM's extensions.
+pub fn OptionalAnnotations.add(mut all: OptionalAnnotations, f: syntax.FilePtr, decl: syntax.ClassDeclPtr, opts: codegen.Options) needs { arena.Memory } {
+    if decl.Sym().is_nil() { return }
+    let class = codegen.newGen(f, opts).class_metadata(mut all.declarations, decl)
+    let constructors = [metadata.Constructor { signature: metadata.Signature {}, ..k } for k in class.constructors.of(all.declarations.constructors)]
+    all.classes.push(metadata.Class {
+        flags: class.flags | metadata.CLASS_EXPECT, constructors: arena.place(mut all.declarations.constructors, constructors), module: metadata.Text {},
+        locals: arena.List {}, jvm_flags: 0, ..class
+    })
+    for nested in nested_classes(decl) { if nested.Annotation() { all.add(f, nested, opts) } }
+}
+
+/// Whether an object expression's class is in an inline function that other
+/// modules copy.
+pub fn in_public_inline(decl: syntax.ClassDeclPtr) -> bool needs { arena.Memory } { !decl.InlineFun().is_nil() && !decl.InlineFun().Private() }
+
+/// Whether other modules copy the code being generated: that of an inline
+/// function that isn't private, and of an object expression's class in one,
+/// also as a copy of a private one's.
+pub fn GenPtr.copiedByOthers(g: codegen.GenPtr) -> bool needs { arena.Memory } {
+    if g.publicInline() || g.inCopy() { return true }
+    !g.owner().is_nil() && syntax.node(g.owner().Decl()) is .ClassDecl(decl) && in_public_inline(decl)
+}

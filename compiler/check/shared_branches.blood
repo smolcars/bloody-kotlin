@@ -1,0 +1,135 @@
+/// The calls in the branches of an `if`, a `when`, a `try` or an elvis, and in the delegate of a property, that are inferred in the system of the code around them, their sink.
+namespace check
+
+/// Whether `p` is a property without a type. The `thisRef` of `getValue` can infer type arguments of its delegate then: the `R` of `val a by MyProperty()` for a `getValue(thisRef: R, ...)`.
+pub fn untypedDelegate(p: syntax.PropDeclPtr) -> bool needs { arena.Memory } { !p.is_nil() && !p.Sym().is_nil() && p.Type().is_nil() }
+
+/// Checks the delegate `x` for the type `want`. A classifier that it names is a value, not the receiver of `getValue`. As in K2, that is one further out with a companion object if the nearest has none, as the `X` of `val d by X` beside a local class `X`.
+pub fn CheckerPtr.delegateValueOf(c: check.CheckerPtr, x: syntax.Node, want: types.Type) -> types.Type needs { arena.Memory } {
+    let outer = c.delegateExpr()
+    c.set_delegateExpr(x)
+    let t = c.value(x, want)
+    c.set_delegateExpr(outer)
+    t
+}
+
+/// Checks the delegate `x`, and infers the variables of its generic calls in `s`.
+pub fn CheckerPtr.delegateValue(c: check.CheckerPtr, x: syntax.Node, s: check.SystemPtr) -> types.Type needs { arena.Memory } {
+    c.set_sink(s)
+    let has_branches = match syntax.node(x) {
+        .If(_) | .When(_) | .Try(_) => true
+        .Binary(b) => b.Op() == syntax.ELVIS
+        _ => false
+    }
+    if has_branches { c.set_branchSink(s) }
+    let t = c.delegateValueOf(x, check.noWant)
+    c.set_branchSink(check.SystemPtr {})
+    t
+}
+
+/// The system in which the calls of an `if`, a `when`, a `try` or an elvis that is a delegate are inferred, or nil. Only the first to ask gets it.
+pub fn CheckerPtr.takeBranchSink(c: check.CheckerPtr) -> check.SystemPtr needs { arena.Memory } {
+    let sink = c.branchSink()
+    c.set_branchSink(check.SystemPtr {})
+    sink
+}
+
+/// Has the last statement of `b` infer its variables in `sink`, if it is a call or has an operand that is one and stays open.
+pub fn CheckerPtr.sinkTail(c: check.CheckerPtr, b: syntax.BlockPtr, sink: check.SystemPtr) needs { arena.Memory } {
+    if sink.is_nil() || b.Stmts().len() == 0 { return }
+    let .ExprStmt(last) = syntax.node(b.Stmts().at(b.Stmts().len() - 1)) else { return }
+    if !(syntax.node(last.X()) is .Call(_)) && !c.stays_open(last.X()) { return }
+    c.set_tailBlock(b)
+    c.set_tailSink(sink)
+    sink.later(.BlockTail(b))
+}
+
+/// Infers the branches `pending` in `sink`, where `completeBranches` would complete them, and returns the type of all with `result`, that of the others.
+pub fn CheckerPtr.sinkBranches(c: check.CheckerPtr, sink: check.SystemPtr, pending: arena.Row<check.PendingBranch>, result: types.Type) -> types.Type needs { arena.Memory } {
+    let all = result
+    // As `completeBranches` does.
+    if all.kind == .Nothing && !all.is_nullable && c.litsWant(pending).kind != .Invalid { all = c.litsWant(pending) }
+    for branch in pending.view() {
+        let t = c.sink_branch(sink, pending, branch, all)
+        all = c.join_in_sink(sink, branch, all, t)
+    }
+    all
+}
+
+/// Infers `branch`, one of `pending`, in `sink`, or on its own if it has nothing to infer there, and returns its type. `result` is the type of the branches so far.
+priv fn CheckerPtr.sink_branch(c: check.CheckerPtr, sink: check.SystemPtr, pending: arena.Row<check.PendingBranch>, branch: check.PendingBranch, result: types.Type) -> types.Type needs { arena.Memory } {
+    // A literal can still take the integral type of another branch when the lambda around it owns the inference.
+    let t = if branch.lit.is_nil() { branch.t } else { c.litBranch(pending, branch, result, check.noWant) }
+    if branch.sunk { return c.sinkLambda(sink, branch) }
+    if branch.lambda { return c.branchLambda(branch, result, check.noWant) }
+    let own = branch.sys
+    if own.is_nil() {
+        if branch.body.T().kind != .Nothing { branch.body.set_T(t) }
+        return t
+    }
+    let last = check.lastExpr(branch.body)
+    if own.lambdas().len() > 0 || !own.freeLits() || !own.selfInferable(branch.t) || own.openBranch(branch.t) || c.stays_open(last) {
+        sink.merge(own)
+        sink.later(.TypeOfBlock(branch.body, branch.t))
+        return t
+    }
+    // shortcut: a call of integer literals alone, id(1), takes the other branches' type, but not the outer call's, until valid code needs it.
+    // Those that the outer call keeps open are its Long, or an Int beside a Short: log(1) of f(run { if (c) aShort else log(1) }).
+    let want = c.wantOf(last)
+    let is_open = own.openLits(t) || !check.isLong(want.t) || c.subtype(result, want.t) || want.others.any_match({ other => c.subtype(result, other) })
+    if is_open && result.kind != .Invalid && result.kind != .Nothing && result.kind != .Null && !result.HasVars() {
+        let (trial, _) = c.branchTrial(own, t, result)
+        if !trial.is_nil() { own = trial }
+    }
+    own.finish()
+    let final_type = own.final(t)
+    branch.body.set_T(final_type)
+    final_type
+}
+
+/// The type of `result`, that of the branches so far, and `t`, that of `branch`. K2 has a variable for all branches, which they are below. They are so below what the enclosing call says of it, but not each other: `mutableListOf(1)` beside `mutableListOf("s")` has a `T` of its own.
+priv fn CheckerPtr.join_in_sink(c: check.CheckerPtr, sink: check.SystemPtr, branch: check.PendingBranch, result: types.Type, t: types.Type) -> types.Type needs { arena.Memory } {
+    let is_null = result.kind == .Null || result.kind == .Nothing && result.is_nullable
+    // `if (b) { -> } else null`
+    if is_null && branch.sunk { return t.Nullable() }
+    if result.kind == .Nothing || result.kind == .Invalid { return t }
+    if !result.HasVars() && !t.HasVars() {
+        let (joined, fits) = c.join(result, t)
+        return if fits { joined } else { result }
+    }
+    if sink.is_tree() { return sink.open_join(result, t, branch.body.P()) }
+    let is_apart = result.kind == .Class && t.kind == .Class && result.HasVars() && t.HasVars()
+    if sink.openLits(result) && !t.HasVars() {
+        // The literal of `id(1)` is a `Long` beside one, but no `String` beside `"a"`.
+        let (taken, all) = c.branchTrial(sink, result, t)
+        if !taken.is_nil() {
+            sink.set_(taken.get_())
+            return all
+        }
+        is_apart = true
+    }
+    if !is_apart {
+        let trial = check.SystemPtr.clone_(sink)
+        trial.sub(t, result)
+        if trial.ok() && trial.litsFitUppers() {
+            sink.set_(trial.get_())
+            return result
+        }
+    }
+    // Beside `null`, `listOf(1)` is a `List`, where the `T` of `make()` is a `Nothing`.
+    if is_null { return t.Nullable() }
+    let all = sink.new_variable("K", branch.body.P())
+    sink.sub(result, all)
+    sink.sub(t, all)
+    all
+}
+
+/// Makes the lambda of the branch `p` a postponed argument of `sink`, for a variable of its own, and returns that.
+pub fn CheckerPtr.sinkLambda(c: check.CheckerPtr, sink: check.SystemPtr, p: check.PendingBranch) -> types.Type needs { arena.Memory } {
+    let l = syntax.LambdaPtr.expect(syntax.ExprStmtPtr.expect(p.body.Stmts().at(0)).X())
+    let v = sink.new_variable("K", l.P())
+    // A lambda with parameters without types needs a function type. That the result of a generic call is a functional interface doesn't convert the branch.
+    sink.set_lambdas(sink.lambdas().with(check.PendingLambda { l: l, p: v, r#scope: p.r#scope, noSAM: l.Params().len() > 0, lambdas: c.lambdas().clipped() }))
+    sink.later(.TypeOfBlock(p.body, v))
+    v
+}

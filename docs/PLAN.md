@@ -353,6 +353,7 @@ for the new one.
 | 10 | `actualalias`, `explicitctx`, `warn_inferredbounds`, `unsupported_feature`, `assignable`, `litarith`, `warn_emptyinter`, `invoketower` | yes, but for `retypeArith`, `invokeTakes` and three functions on constraints, which the inference uses |
 | 11 | `java`, which held the calls of constructors, the search for extensions and the choice between a constructor and a function | yes |
 | 12 | the written type arguments and their bounds in `call` | yes |
+| 13 | `postponed`: the order of lambdas, their expected function types and calls in branches | yes |
 | 22 | `warn_paramname` | yes |
 
 ## Known gaps

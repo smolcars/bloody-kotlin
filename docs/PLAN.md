@@ -387,13 +387,6 @@ that returns one. None has a fix planned yet.
 
 **Different results at run time**
 
-- A lambda that reads a private property of the object expression it is in, when
-  that object is in an inline function that is called with a lambda:
-  `object { private val n = 2; fun go(): Int { val f = { n }; return f() + b() } }`
-  for a `crossinline b: () -> Int`. The copy of the object has no accessor for
-  `n`, so the call fails with a `NoSuchMethodError`.
-- A library's inner class with a `vararg` of unsigned numbers in its constructor
-  ends in a `ClassFormatError`.
 - Two classes whose names differ only in case overwrite each other on a disk that
   ignores case, as on macOS.
 - A public inline function that calls an inline member of its own object, which

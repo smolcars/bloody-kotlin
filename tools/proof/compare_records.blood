@@ -1,0 +1,349 @@
+/// Compares what two builds of our compiler wrote.
+namespace compare_records
+
+/// How many differences the report lists, how many it shows in full and with how many lines.
+priv const LISTED: u64 = 300
+priv const SHOWN: u64 = 40
+priv const LINES: u64 = 40
+/// How many differences and classes of each get explained. Each javap takes a fifth of a second.
+priv const KEPT: u64 = 100
+priv const CLASSES: u64 = 10
+/// A suite that takes this many times what it took, and more than these seconds or megabytes, gets a warning.
+priv const SLOW: f64 = 1.8
+priv const SECONDS: f64 = 5.0
+priv const MEMORY: u64 = 200
+
+/// Compare what two builds of our compiler wrote, as recorded by tools/record_outputs.py.
+///
+/// Prints a report in Markdown whose first line is the result. A difference isn't a failure, because some
+/// changes are meant to make one.
+@derive(cli.Command)
+@cli.Command(name: "compare-records")
+priv struct Options {
+    @cli.Command(positional: true, help: "Record of the build to compare with")
+    old: str
+    @cli.Command(positional: true, help: "Record of the build to check")
+    new: str
+    @cli.Command(arity: 2, value_name: "OLD NEW", help: "What to call them")
+    names: Option<(str, str)>
+    @cli.Command(help: "Folder for the class files and the full text of each difference")
+    details: Option<str>
+    @cli.Command(help: "File for the result in one line")
+    line: Option<str>
+}
+
+pub fn main_(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    try {
+        let options = cli.parse<Options>(args)?
+        let names = options.names ?? ("old", "new")
+        let result = compare(records.Record.read(options.old)?, records.Record.read(options.new)?, names, options.details)?
+        if options.line is .Some(file) { std.sys.write_text(file, "${result.line}\n")? }
+        std.sys.Stdio.write_out(result.report)?
+        0
+    } catch {
+        records.Broken { what } => {
+            std.sys.Stdio.eprintln(what)
+            1
+        }
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("$path: ${kind.message()}")
+            1
+        }
+        usage => cli.report(usage)
+    }
+}
+
+/// What the comparison found, in one line and in full.
+priv struct Comparison { line: str, report: str }
+
+/// Two compiles of the same program, by the numbers of their rows.
+@derive(Copy)
+priv struct Pair { old: u64, new: u64 }
+
+/// The programs of both records in the suites that ended in both.
+priv struct Match { pairs: Vec<Pair>, only_old: Vec<str>, only_new: Vec<str>, uneven: u64 }
+
+priv fn Match.of(old: records.Record, new: records.Record) -> Match {
+    let found = Match { pairs: [], only_old: [], only_new: [], uneven: 0 }
+    let (left, right) = (old.programs(), new.programs())
+    let (i, j): (u64, u64) = (0, 0)
+    while i < left.len() || j < right.len() {
+        let order = if i == left.len() { Ordering.Greater } else if j == right.len() { Ordering.Less } else {
+            old.rows[left[i].first].program.cmp(new.rows[right[j].first].program)
+        }
+        if order == .Equal {
+            for k in 0..std.num.min(left[i].count, right[j].count) { found.pairs.push(Pair { old: left[i].first + k, new: right[j].first + k }) }
+            if left[i].count != right[j].count { found.uneven += 1 }
+        } else if order == .Less {
+            let row: view records.Row = old.rows[left[i].first]
+            if new.suites.contains(row.suite) { found.only_old.push(row.name.clone()) }
+        } else {
+            let row: view records.Row = new.rows[right[j].first]
+            if old.suites.contains(row.suite) { found.only_new.push(row.name.clone()) }
+        }
+        if order != .Greater { i += 1 }
+        if order != .Less { j += 1 }
+    }
+    found.only_old.sort()
+    found.only_old.dedup()
+    found.only_new.sort()
+    found.only_new.dedup()
+    found
+}
+
+/// The class files that only one of them has or that differ.
+priv fn changed_files(old: records.Row, new: records.Row) -> Vec<str> {
+    let found: Vec<str> = []
+    let (i, j): (u64, u64) = (0, 0)
+    while i < old.files.len() || j < new.files.len() {
+        let order = if i == old.files.len() { Ordering.Greater } else if j == new.files.len() { Ordering.Less } else { old.files[i].name.cmp(new.files[j].name) }
+        if order != .Equal || old.files[i].sha != new.files[j].sha {
+            found.push(if order == .Greater { new.files[j].name.clone() } else { old.files[i].name.clone() })
+        }
+        if order != .Greater { i += 1 }
+        if order != .Less { j += 1 }
+    }
+    found
+}
+
+/// Says in a few words how the results differ.
+priv fn kind(old: records.Row, new: records.Row) -> str {
+    if old.code != new.code {
+        if !new.exited() { return "crashes or takes too long now" }
+        if !old.exited() { return "crashed or took too long before" }
+        return if new.code == "0" { "accepted now" } else { "refused now" }
+    }
+    let parts: Vec<str> = []
+    if old.out != new.out || old.err != new.err { parts.push("other messages") }
+    if !changed_files(old, new).is_empty() { parts.push("other class files") }
+    std.text.join(parts, " and ")
+}
+
+/// Processor seconds and highest memory of a suite, for the compiles whose programs both have.
+priv struct Cost { cpu: f64, peak: u64 }
+
+priv fn cost(record: records.Record, suite: str, programs: Set<str>) -> Cost {
+    let found = Cost { cpu: 0.0, peak: 0 }
+    for row in record.rows {
+        if row.suite != suite || !programs.contains(row.program) { continue }
+        found.cpu += row.cpu
+        found.peak = std.num.max(found.peak, row.peak)
+    }
+    found
+}
+
+priv fn seconds(cpu: f64) -> str {
+    let text = ""
+    std.text.push_f64_ties_even(mut text, cpu, 0)
+    text
+}
+
+priv fn compare(old: records.Record, new: records.Record, names: (str, str), details: Option<str>) -> Comparison
+needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let (suites, broken): (Vec<str>, Vec<str>) = ([], [])
+    for suite in records.SUITES {
+        if old.suites.contains(suite) && new.suites.contains(suite) { suites.push(suite.clone()) } else { broken.push(suite.clone()) }
+    }
+    let matched = Match.of(old, new)
+    let shared: Set<str> = Set.new()
+    let different: Vec<Pair> = []
+    // A compile that neither side finished says nothing about its output.
+    let unfinished: u64 = 0
+    for pair in matched.pairs {
+        let (a, b): (view records.Row, view records.Row) = (old.rows[pair.old], new.rows[pair.new])
+        let _ = shared.insert(a.program.clone())
+        if a.result != b.result { different.push(pair) } else if a.code == records.UNFINISHED { unfinished += 1 }
+    }
+    let count = matched.pairs.len() - unfinished
+
+    let line = if count == 0 { "nothing was compared" } else if different.is_empty() {
+        "identical: ${lines.grouped(count)} compiles gave the same class files, messages and exit codes"
+    } else { "${different.len()} of ${lines.grouped(count)} compiles differ" }
+    if unfinished > 0 { line.push(". $unfinished took too long on both sides and can't be compared") }
+    if matched.uneven > 0 { line.push(". ${matched.uneven} programs were compiled more often on one side") }
+    if !matched.only_old.is_empty() || !matched.only_new.is_empty() {
+        line.push(". Not compared, because the program is new or changed: ${matched.only_old.len()} only in ${names.0}, ${matched.only_new.len()} only in ${names.1}")
+    }
+    if !broken.is_empty() { line.push(". NOT COMPARED, because a side broke or is missing: ${std.text.join(broken, ", ")}") }
+
+    let report = "Compiler output, ${names.0} -> ${names.1}: $line\n\n"
+    for suite in suites {
+        let (before, after) = (cost(old, suite, shared), cost(new, suite, shared))
+        if after.cpu > SECONDS && after.cpu > SLOW * before.cpu {
+            report.push("**Warning:** $suite took ${seconds(after.cpu)} s of processor time instead of ${seconds(before.cpu)} s.\n")
+        }
+        if after.peak > MEMORY && after.peak.to_f64() > SLOW * before.peak.to_f64() {
+            report.push("**Warning:** $suite took up to ${after.peak} MB of memory instead of ${before.peak} MB.\n")
+        }
+    }
+    list_extra(mut report, names.0, matched.only_old)
+    list_extra(mut report, names.1, matched.only_new)
+    if !different.is_empty() {
+        list_different(mut report, old, new, different)
+        show_different(mut report, old, new, different, details)?
+    }
+    Comparison { line, report }
+}
+
+priv fn list_extra(mut report: str, side: str, extra: Vec<str>) {
+    if extra.is_empty() { return }
+    report.push("Compiled only with $side, because the program is new or changed: ${extra.len()}\n\n")
+    for i in 0..std.num.min(extra.len(), 20) { report.push("- `${extra[i]}`\n") }
+    if extra.len() > 20 { report.push("- ...\n") }
+    report.push("\n")
+}
+
+/// How many compiles differ in which way, the most frequent first, and which.
+priv fn list_different(mut report: str, old: records.Record, new: records.Record, different: Vec<Pair>) {
+    let kinds: Vec<(str, u64)> = []
+    for pair in different {
+        let name = kind(old.rows[pair.old], new.rows[pair.new])
+        let at: u64 = 0
+        while at < kinds.len() && kinds[at].0 != name { at += 1 }
+        if at < kinds.len() { kinds[at].1 += 1 } else { kinds.push((name, 1)) }
+    }
+    kinds.sort_by { a, b => b.1.cmp(a.1) }
+    report.push("| What | Compiles |\n| --- | ---: |\n")
+    for (name, count) in kinds { report.push("| $name | $count |\n") }
+    report.push("\n")
+    for i in 0..std.num.min(different.len(), LISTED) {
+        let (a, b): (view records.Row, view records.Row) = (old.rows[different[i].old], new.rows[different[i].new])
+        report.push("- `${b.name}`: ${kind(a, b)}")
+        let files = changed_files(a, b)
+        for j in 0..std.num.min(files.len(), 4) { report.push(", `${files[j]}`") }
+        report.push("\n")
+    }
+    if different.len() > LISTED { report.push("- and ${different.len() - LISTED} more\n") }
+    report.push("\n")
+}
+
+priv fn show_different(mut report: str, old: records.Record, new: records.Record, different: Vec<Pair>, details: Option<str>)
+needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let scratch = std.test.TempDir.with_prefix("records")?
+    defer std.test.TempDir.close_quiet(move scratch)
+    let class = scratch.join("A.class")?
+    for i in 0..std.num.min(different.len(), if details.is_some() { KEPT } else { SHOWN }) {
+        let (a, b): (view records.Row, view records.Row) = (old.rows[different[i].old], new.rows[different[i].new])
+        let folder: Option<str> = .None
+        if details is .Some(all) {
+            let name = ""
+            std.text.push_u64_pad_start(mut name, i, 4, std.text.Char('0'))
+            folder = .Some(std.path.join(all, "$name-${file_name(b.name)}"))
+        }
+        let found = explain(a, b, folder, class)?
+        if i >= SHOWN { continue }
+        report.push("<details><summary>${b.name}</summary>\n\n`````diff\n")
+        for j in 0..std.num.min(found.len(), LINES) { report.push("${lines.start(found[j], 300)}\n") }
+        if found.len() > LINES { report.push("... ${found.len() - LINES} more lines\n") }
+        report.push("`````\n</details>\n\n")
+    }
+}
+
+/// The end of a program's name with only the characters that any file name can have.
+priv fn file_name(name: str) -> str {
+    let out = ""
+    let replaced = false
+    for c in name.chars() {
+        let kept = c < 128 && (std.text.is_ascii_alnum(c.to_u8()) || c == '_' || c == '.' || c == '-')
+        if kept { out.push_scalar(c) } else if !replaced { out.push("-") }
+        replaced = !kept
+    }
+    out[(if out.len() > 100 { out.len() - 100 } else { 0 })..].clone()
+}
+
+/// The differences of one program as text. Its class files go into the folder too.
+priv fn explain(old: records.Row, new: records.Row, folder: Option<str>, class: str) -> Vec<str>
+needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let found: Vec<str> = []
+    if old.code != new.code { found.push("exit code ${old.ending()} -> ${new.ending()}") }
+    found.append_move(differences.unified(old.messages(), new.messages(), "old messages", "new messages", 0))
+    let files = changed_files(old, new)
+    for i in 0..files.len() {
+        let name = files[i].clone()
+        let (before, after) = (old.content(name)?, new.content(name)?)
+        if i < CLASSES {
+            let changes = differences.unified(disassemble(before, name, class)?, disassemble(after, name, class)?, "old $name", "new $name", 2)
+            if changes.is_empty() { found.push("$name: only the order or the numbers of its constants differ") }
+            found.append_move(changes)
+        } else {
+            found.push("$name: differs too, not disassembled")
+        }
+        if folder is .Some(all) {
+            keep(all, "old", name, before)?
+            keep(all, "new", name, after)?
+        }
+    }
+    if folder is .Some(all) {
+        std.sys.Fs.make_dir_all(all)?
+        std.sys.write_text(std.path.join(all, "difference.txt"), "${std.text.join(found, "\n")}\n")?
+    }
+    found
+}
+
+priv fn keep(folder: str, side: str, name: str, data: Option<Vec<u8>>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(content) = data else { return }
+    let file = std.path.join(std.path.join(folder, side), name)
+    std.sys.Fs.make_dir_all(std.path.parent(file) ?? folder)?
+    std.sys.Fs.write(file, content)?
+}
+
+/// The class as text without the numbers of its constants, which move together.
+priv fn disassemble(data: Option<Vec<u8>>, name: str, file: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let .Some(content) = data else { return [] }
+    let size = "${content.len()} bytes"
+    if !name.ends_with(".class") { return [size] }
+    std.sys.Fs.write(file, content)?
+    let command = std.sys.command("javap")
+    command.args = ["-p", "-c", "-v", file.clone()]
+    let done = try { std.sys.run_bytes(command, 0)? } catch {
+        // Without a JDK.
+        std.sys.IoError { kind: .NotFound, .. } => { return [size] }
+        _ => ?
+    }
+    if done.truncated { return ["$size that javap prints too much about"] }
+    if !(done.status is .Code(0)) { return ["$size that javap can't read: ${std.text.from_utf8_lossy(done.stderr).trim()}"] }
+    printed(std.text.from_utf8_lossy(done.stdout))
+}
+
+/// What matters of javap's output.
+priv fn printed(text: str) -> Vec<str> {
+    let body = ""
+    let (seen, inside) = (false, false)
+    for line in text.split("\n") {
+        if inside && is_constant(line) { continue }
+        inside = !seen && line == "Constant pool:"
+        if inside { seen = true } else { body.push("$line\n") }
+    }
+    let found: Vec<str> = []
+    for line in lines.split(body) {
+        if line.starts_with("Classfile ") || line.starts_with("  Last modified") || line.starts_with("  SHA-256") || line.starts_with("  Compiled from") { continue }
+        found.push(without_numbers(line).trim_end())
+    }
+    // The text ended with a line feed already.
+    if text.ends_with("\n") { let _ = found.pop() ?? "" }
+    found
+}
+
+/// A line of the constant pool, as `  #7 = Utf8  Main`.
+priv fn is_constant(line: str) -> bool {
+    let hash = line.skip_bytes(0) { c => c == ' ' }
+    if hash == 0 || hash == line.len() || line.byte(hash) != '#' { return false }
+    let end = line.skip_bytes(hash + 1) { c => std.text.is_ascii_digit(c) }
+    end > hash + 1 && line.matches_at(end, " = ")
+}
+
+/// Leaves out the numbers of `#7` and `#7:12`.
+priv fn without_numbers(line: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < line.len() {
+        let next = line.find_from("#", at) ?? line.len()
+        let end = if next == line.len() { next } else { next + 1 }
+        out.push(line[at..end])
+        at = line.skip_bytes(end) { c => std.text.is_ascii_digit(c) }
+        if at == end || at == line.len() || line.byte(at) != ':' { continue }
+        let after = line.skip_bytes(at + 1) { c => std.text.is_ascii_digit(c) }
+        if after > at + 1 { at = after }
+    }
+    out
+}

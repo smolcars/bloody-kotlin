@@ -376,7 +376,6 @@ fun g(x : Int?) = x?.let l {
 }!!
 // CASE: lambdas of a call with an erroneous type argument
 // NAMES:
-// OTHER COLUMNS: Main.kt:8:19
 open class G<X>(f: (Int) -> Int)
 fun <X> k(f: (X) -> Int) {}
 fun testFun(a: Int) = 12

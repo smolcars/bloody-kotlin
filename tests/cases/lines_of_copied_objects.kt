@@ -17,7 +17,22 @@ fun main() {
     println("inline call: " + inObject { at().let { it + at() } })
     println("through another: " + through { at() })
     println("of this file: " + here { at() })
+    println("superclass: " + inSuperclass { at() })
+    println("suspend superclass: " + inSuspendSuperclass { at() })
+    println("delegate: " + inDelegate { at() })
+    println("suspend function: " + resumed { inSuspendFunction { at() } })
+    println("library's superclass: " + librarySuperclass { "x" })
+    println("library's suspend function: " + resumed { librarySuspendFunction { "x" } })
+    println("library's twice: " + libraryTwice { "x" })
+    println("caller in the library's object: " + order(libraryObject { at() }))
+    println("caller in the library's superclass: " + order(librarySuperclass { at() } + " " + librarySuperclass { "x" }))
     println("thrown: " + try { inObject { error("no") } } catch (e: IllegalStateException) { place(e.stackTrace.first { it.className != "l.LibKt" }) })
+}
+
+/** Which lines the caller's code gets in a library's file depends on how the library was compiled, but they're after those of the object. */
+fun order(places: String): String {
+    val (first, caller, last) = places.split(" ")
+    return "$first, ${caller.substringBefore(":")} ${caller.substringAfter(":").toInt() > last.substringAfter(":").toInt()}"
 }
 
 inline fun here(crossinline f: () -> String): String =
@@ -40,6 +55,29 @@ import l.*
 // which is
 // shorter
 // than this one.
+//
+//
+//
+//
+//
+//
+//
+//
+//
+//
+//
+//
+//
+//
+//
+//
+//
+//
+//
+//
+//
+//
+//
 //
 //
 //
@@ -81,6 +119,31 @@ inline fun <reified T> typed(): String =
             at() + T::class.simpleName
     }.go()
 
+inline fun inSuperclass(crossinline f: () -> String): String =
+    object : Base({
+        at() + " " + f()
+    }) {}.f()
+
+inline fun inSuspendSuperclass(crossinline f: () -> String): String =
+    start(object : SuspendBase({
+        at() + " " + f()
+    }) {}.f)
+
+inline fun inDelegate(crossinline f: () -> String): String =
+    object : Text by Made({
+        at() + " " + f()
+    }) {}.text()
+
+inline fun inSuspendFunction(crossinline f: () -> String): Go =
+    object : Go {
+        override suspend fun go(): String {
+            val own = at()
+            pause()
+            return own + " " + f() + " " + resumer() + " " +
+                at()
+        }
+    }
+
 inline fun through(crossinline f: () -> String): String = inObject { at() + "/" + f() }
 
 // FILE: lib/Lib.kt
@@ -101,15 +164,37 @@ fun start(f: suspend () -> String): String {
     return result
 }
 
-//
-//
-//
-//
-//
-//
-//
-//
-//
+open class Base(val f: () -> String)
+
+open class SuspendBase(val f: suspend () -> String)
+
+interface Text {
+    fun text(): String
+}
+
+class Made(val f: () -> String) : Text {
+    override fun text() = f()
+}
+
+interface Go {
+    suspend fun go(): String
+}
+
+var paused: Continuation<Unit>? = null
+
+suspend fun pause() = suspendCoroutine<Unit> { paused = it }
+
+/** The file and line of the continuation that resumed the caller. */
+fun resumer(): String = place(Throwable().stackTrace.first { it.methodName == "invokeSuspend" })
+
+fun resumed(make: () -> Go): String {
+    var result = ""
+    val waiting: suspend () -> String = { make().go() }
+    waiting.startCoroutine(Continuation(EmptyCoroutineContext) { result = it.getOrThrow() })
+    paused!!.resume(Unit)
+    return result
+}
+
 //
 //
 //
@@ -166,3 +251,20 @@ inline fun <reified T> libraryTyped(): String =
         fun go() =
             at() + T::class.simpleName
     }.go()
+
+inline fun librarySuperclass(crossinline f: () -> String): String =
+    object : Base({
+        at() + " " + f()
+    }) {}.f()
+
+inline fun librarySuspendFunction(crossinline f: () -> String): Go =
+    object : Go {
+        override suspend fun go(): String {
+            val own = at()
+            pause()
+            return own + " " + f() + " " + resumer() + " " +
+                at()
+        }
+    }
+
+inline fun libraryTwice(crossinline f: () -> String): String = libraryObject { at() + "/" + f() }

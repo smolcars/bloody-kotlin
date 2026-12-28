@@ -227,11 +227,19 @@ that returns one. None has a fix planned yet.
   o = object {}; fun f() = { "$o${b()}" }() }` for a `crossinline b`. If we compiled
   the library, a caller that JetBrains' compiled ends in a `NoSuchMethodError`.
 - `f()` in an inner class calls the outer class's `f` where JetBrains' calls a
-  property `f` of its own companion, a property or function of a superclass's
-  companion, an extension property `f` of a receiver, or a property that is smart
-  cast to a function type from another: `if (f is Function0<*>) f()` for an `Any`.
+  property or function `f` of a superclass's companion, an extension property `f` of
+  a receiver, or a property that is smart cast to a function type from another:
+  `if (f is Function0<*>) f()` for an `Any`. The same goes for a property `f` of the
+  class if an argument is a reference, an anonymous function, an object or a call
+  with a lambda, and for a `V?` property with a `V?.invoke()`.
+- `f()` in an inner class `N` of an inner class `M` invokes a property of `M` with a
+  top-level `invoke` where JetBrains' calls the function `f` of the class around `M`.
+- An anonymous function with another result type than the expected one compiles, as
+  `k(fun(i: Int): String = "")` for an `(Int) -> Int`, and ends in a `VerifyError`.
 - A copied object of a library that JetBrains' compiled, whose private function or
-  setter writes a field and is inlined there: `VerifyError`.
+  setter writes a field and is inlined there: `VerifyError`. An example is `object {
+  private fun s(v: Int) { q = v }; var q = 1; override fun toString(): String { s(8);
+  return "$q${b()}" } }` for a `crossinline b`.
 - A protected `@JvmStatic` property of a superclass's companion, read in a copied
   object: `IllegalAccessError`.
 - Two classes whose names differ only in case overwrite each other on a disk that

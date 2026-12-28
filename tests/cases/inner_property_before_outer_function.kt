@@ -90,6 +90,37 @@ class Fits {
     inner class D(val p: (String) -> String) { fun a() = p(1 to emptyList()) }
     inner class E(val k: ((Int) -> Int) -> String) { fun a() = k { s: String -> s.length }; fun b() = k { i: Int -> i }; fun c() = k { it }; fun d() = k { a: Any -> 1 } }
 }
+// The outer function is called if it isn't sure that the property takes the arguments.
+open class Shows<T>(val show: (T) -> String, val all: (Map<String, List<T>>) -> String, val k: ((T) -> Int) -> String)
+open class Hides { private operator fun V.invoke() = "hidden" }
+class Both { operator fun invoke(s: String) = "member" }
+fun len(s: String) = s.length
+class Unsure {
+    fun f() = "outer"
+    fun f(b: Any?) = "outer"
+    fun show(x: Any?) = "outer"
+    fun all(x: Any?) = "outer"
+    fun k(b: Any?) = "outer"
+    fun k2(b: (String) -> Int) = "outer"
+    inner class A(val k: (String) -> String) {
+        fun a() = k(listOf(1).map { it + 1 })
+        fun b() = k(object : Runnable { override fun run() {} })
+        fun c(x: Int?): String = k(x ?: return "ret")
+        fun d() = k("s")
+    }
+    inner class B(val k2: ((Int) -> Int) -> String) { fun a() = k2(::len); fun b() = k2(String::length); fun c() = k2(fun(s: String): Int = 1) }
+    inner class C(val k: Function1<*, String>) { fun a() = k("s") }
+    inner class D(val f: V) : Hides() { fun a() = f() }
+    inner class E(val f: Both) { operator fun Both.invoke(i: Int) = "prop"; fun a() = f(1); fun b() = f(1 + 2); fun c() = f("s"); fun d() = f(1.0) }
+    inner class F { operator fun V.invoke() = "between"; inner class G(val f: V) { fun a() = f() } }
+    fun generic() = object : Shows<String>({ "prop" }, { "prop" }, { "prop" }) { fun a() = listOf(show("s"), show(1), all(mapOf("a" to listOf("b"))), all(1), k { s: String -> 1 }, k { i: Int -> 1 }) }.a()
+    fun sum() = object : Shows<Int>({ "prop" }, { "prop" }, { "prop" }) { fun a() = listOf(show(1 + 2), show("s")) }.a()
+}
+fun unsure() {
+    val o = Unsure(); val a = o.A { "prop" }; val b = o.B { "prop" }; val e = o.E(Both())
+    println(listOf(a.a(), a.b(), a.c(1), a.c(null), a.d(), b.a(), b.b(), b.c(), o.C { x: Any? -> "prop" }.a(), o.D(V()).a()))
+    println(listOf(e.a(), e.b(), e.c(), e.d(), o.F().G(V()).a()) + o.generic() + o.sum())
+}
 fun fits() {
     val e = Extended()
     println(listOf(e.A(V()).a(), e.B(V2()).a(), e.C(V3()).a(), e.D(V3()).a(), e.E(V()).a(), e.F("").a(), e.obj()))
@@ -100,6 +131,7 @@ fun fits() {
 }
 fun main() {
     fits()
+    unsure()
     val o = Outer(); val i = o.I({ 4 }, { it * 2 })
   println(listOf(i.a(), i.b(), i.c(), i.d(), i.e(), o.loc(), o.obj(), o.lam { 3 }, o.ext(Outer2()), o.ext3(Outer3())))
   println(listOf(K { 1 }.a(), D { 2 }.a(), R { 3 }.t(), S { 4 }.a(), T().U(Inv()).a(), T().W(1).a()))

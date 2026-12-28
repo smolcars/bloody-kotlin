@@ -107,7 +107,6 @@ variables above set:
 blood test --skip-tag optimized
 blood test --release --tag optimized
 blood check
-python3 -m unittest discover -s tools
 python3 -m unittest discover -s tools/apps
 (cd tools/proof && blood check && blood test && blood build -o "$BLOODY_KOTLIN_WORK/bin/proof")
 export PATH="$BLOODY_KOTLIN_WORK/bin:$PATH"

@@ -272,7 +272,6 @@ program shows the cause.
 | 2 | `'b' < cast('c')` for a `fun <T> cast(x: Any?): T`: refused here. A comparison of a `Char` isn't chosen with its operand yet, only a range |
 | 2 | `for (k in 1..id(i))` and `5.plus(id(i))` for an `i: I` with `I : Int`: refused here. The operand stays an `I` |
 | 2 | `return (when (d) { true -> 1u!!; false -> null.orSo(ub) })!!` for an `Any?`, and `typed(same(1u, -(-(127))))` in such a tree: a branch ends in a generic call where a type is expected |
-| 2 | `listOf(long ?: if (yes) 1.5 else id(1))` for a `Long?`: the `1` becomes a `Long` here, but an `Int` with a function that has no overloads |
 | 2 | `two(1u + 1u, 3)` for a `two(a: T, b: T)`: accepted here |
 | 7 | `second(box, if (on) maybe(1) ?: 2 else 3L)` for a `second(Box<T>, V)` and a `Box<*>`: the `1` is an `Int` here and a `Long` in kotlinc. The captured type leaves the call to the older rules |
 | 7 | A warning about `val m: Map<Int, Any> = WeakHashMap()` calls the key an `Int`, and kotlinc an `Int?` |
@@ -333,10 +332,7 @@ written against the rules.
 | `{ if (c) { (if (d) { f() }) } }` as a `() -> Unit` | wants an `else` | accepted | The step for lambdas: a branch in parentheses is used as a value |
 | `{ (if (c) 1u else 1) ?: s }` as a `() -> Unit`, for a `String` | refuses it | accepted | The step for lambdas: the left side of a last `?:` is joined with the right one |
 | `pick(1!!)` for a `pick(Long?)` and a `pick(String?)`, also `maxOf(l, 1!!)` | takes a `Long` | refused, no candidate takes an `Int` | The step for overloads: an argument stays an open literal until the function is chosen |
-| `sum + (if (c) 1!! else l)` for a `plus(Long)` and a `plus(Double)` | takes the `Long` | refused | The same |
-| `i * (try { l!! } catch (e: Exception) { 1!! })` for a `Long?` | gives a `Long` | refused | The step for calls: the operand is inferred with the operator |
 | `ul + (if (c) 1u!! else ul)` for a `ULong`, also `<`, `+=` and `1u!! ?: ul` | gives a `ULong` | refused | The step for calls: an unsigned literal before a `!!` stays open too |
-| `(n ?: 1)!! in l downTo 0` for an `Int?` and a `Long`, also `i in l downTo 0` | refuses it | accepted | The step for calls: the `contains` of any `Iterable` takes only its elements |
 | `() -> Any` as `{ if (c) { if (d) 1 else 2u } else { if (d) 3 } }`, also `{ if (c) 1u else if (d) 300 }` | gives a value or a `Unit` | refused | The step for lambdas: a branch without a value gives a `Unit` |
 | `Callable<Any> { if (c) { if (d) 1u else 300 } }` | refuses it | accepted | The step for lambdas: the type argument that is written doesn't reach the lambda as an expected type |
 | `fun <T> made(v: T): List<() -> String> = listOf(object : () -> String { override fun invoke() = "$v" }, { "b" })` | accepts it | refused, a type mismatch | The step for lambdas |

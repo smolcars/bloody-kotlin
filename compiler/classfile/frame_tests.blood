@@ -1,0 +1,371 @@
+/// Tests for stack map frames, lines, the names of locals and which locals are still used.
+namespace classfile
+
+fn bytes_of(s: str) -> arena.Bytes needs { arena.Memory } { arena.Bytes.of(std.bytes.of_str(s)) }
+
+/// The code of a static method.
+priv fn method(descriptor: str) -> Code needs { arena.Memory } { Code.start(arena.Ref.new(ConstantPool {}), bytes_of("p/C"), 8, bytes_of("f"), bytes_of(descriptor)) }
+
+priv fn Code.variable(mut c: Code, descriptor: str) -> u64 needs { arena.Memory } { c.add_local(bytes_of(descriptor), Type.of(bytes_of(descriptor))) }
+
+/// Loads or stores locals, or does things that need none.
+priv fn Code.loads(mut c: Code, op: u8, slots: [u64]) needs { arena.Memory } { for slot in slots { c.local(op, slot) } }
+priv fn Code.ops(mut c: Code, ops: [u8]) needs { arena.Memory } { for op in ops { c.op(op) } }
+
+priv fn shown_types(types: [Type]) -> str needs { arena.Memory } { "[${std.text.join([std.text.from_utf8_lossy(t.shown().view()) for t in types], " ")}]" }
+
+/// The frames of the finished code with their locals and stacks, or what is wrong with it.
+priv fn frames_of(mut c: Code) -> str needs { arena.Memory } {
+    if c.finish() is .Some(problem) { return std.text.from_utf8_lossy(problem.view()) }
+    std.text.join(["${f.at}: ${shown_types(c.locals_of(f.state.assigned, f.state.uninitialized))} ${shown_types(f.state.stack.view())}" for f in c.frames()], ", ")
+}
+
+/// while (n > 0) { val s = "x"; n-- }: s has a value only inside.
+priv fn check_lines_and_names() needs { arena.Memory } {
+    let c = method("(I)V")
+    let n = c.variable("I")
+    let _ = c.name_local(n, bytes_of("n"), 0)
+    let (top, exit) = (Label.new(), Label.new())
+    c.place(top)
+    c.line(10)
+    c.local(21, n)
+    c.jump(158, exit)
+    let scope = c.scope()
+    let s = c.variable("Ljava/lang/String;")
+    let _ = c.name_local(s, bytes_of("s"), 0)
+    c.line(11)
+    c.string(b"x")
+    c.local(58, s)
+    c.line(12)
+    c.increment(n, -1)
+    c.end_scope(scope)
+    c.line(10)
+    c.jump(167, top)
+    c.place(exit)
+    c.line(14)
+    c.op(177)
+    // Behind the last instruction, a line has no code.
+    c.line(15)
+    assert frames_of(mut c) == "0: [I] [], 15: [I] []"
+    assert std.text.join(["${l.at}:${l.line}" for l in c.lines.view()], " ") == "0:10 5:11 9:12 12:10 15:14"
+    let class = ClassDraft.new(1, bytes_of("p/C"), bytes_of("java/lang/Object"))
+    let w = Writer.of(class)
+    // n, and s from behind its store until its scope ends, in slot 1. The first number is that of the entries.
+    assert w.variables(c) == 2 && w.out.len() == 22
+    assert w.out.view_range(2, 6) == [0, 0, 0, 16] && w.out.view_range(12, 16) == [0, 9, 0, 3] && w.out.view_range(20, 22) == [0, 1]
+    // The number has 16 bits, but more variables are still a table.
+    let many: arena.Row<LocalName> = arena.Row {}
+    for _ in 0..65536u64 { many.push(LocalName { start: .Some(0), end: .Some(1), slot: 0, name: bytes_of("n") }) }
+    let long = Writer.of(class)
+    assert long.variables(Code { names: many, ..c }) == 65536
+}
+
+priv fn check_types_in_frames() needs { arena.Memory } {
+    // var x = f; if (x > 1f) x = 1f; return x
+    let c = method("(F)F")
+    let (f, x, done) = (c.variable("F"), c.variable("F"), Label.new())
+    c.local(23, f)
+    c.local(56, x)
+    c.local(23, x)
+    c.float(1.0)
+    c.op(149)
+    c.jump(158, done)
+    c.float(1.0)
+    c.local(56, x)
+    c.place(done)
+    c.local(23, x)
+    c.op(174)
+    assert frames_of(mut c) == "14: [F F] []"
+    // var s = 0; for (x in a) s += x
+    let c = method("([I)I")
+    let (a, s, i) = (c.variable("[I"), c.variable("I"), c.variable("I"))
+    for slot in [s, i] {
+        c.int(0)
+        c.local(54, slot)
+    }
+    let (top, exit) = (Label.new(), Label.new())
+    c.place(top)
+    c.local(21, i)
+    c.local(25, a)
+    c.op(190)
+    c.jump(162, exit)
+    c.local(21, s)
+    c.local(25, a)
+    c.local(21, i)
+    c.ops([46, 96])
+    c.local(54, s)
+    c.increment(i, 1)
+    c.jump(167, top)
+    c.place(exit)
+    c.local(21, s)
+    c.op(172)
+    assert frames_of(mut c) == "6: [[I I I] [], 30: [[I I I] []"
+    // A long takes two slots, but a frame has it once.
+    let c = method("(J)V")
+    let (n, i, end) = (c.variable("J"), c.variable("I"), Label.new())
+    c.int(0)
+    c.local(54, i)
+    c.local(22, n)
+    c.long(0)
+    c.op(148)
+    c.jump(153, end)
+    c.increment(i, 1)
+    c.place(end)
+    c.op(177)
+    assert frames_of(mut c) == "13: [J I] []"
+}
+
+priv fn check_objects_in_frames() needs { arena.Memory } {
+    // class SuperArg(b: Boolean) : Exception(if (b) "a" else "b")
+    let c = Code.start(arena.Ref.new(ConstantPool {}), bytes_of("SuperArg"), 1, bytes_of("<init>"), bytes_of("(Z)V"))
+    let (this, b) = (c.variable("LSuperArg;"), c.variable("Z"))
+    let (other, end) = (Label.new(), Label.join(Type.of(bytes_of("Ljava/lang/String;"))))
+    c.local(25, this)
+    c.local(21, b)
+    c.jump(153, other)
+    c.string(b"a")
+    c.jump(167, end)
+    c.place(other)
+    c.string(b"b")
+    c.place(end)
+    c.invoke(183, b"java/lang/Exception", b"<init>", bytes_of("(Ljava/lang/String;)V"))
+    c.op(177)
+    assert frames_of(mut c) == "12: [uninitialized this I] [uninitialized this], 14: [uninitialized this I] [uninitialized this java/lang/String]"
+    // StringBuilder(if (b) "a" else "b")
+    let c = method("(Z)Ljava/lang/Object;")
+    let (b, other, end) = (c.variable("Z"), Label.new(), Label.new())
+    c.create(bytes_of("java/lang/StringBuilder"))
+    c.op(89)
+    c.local(21, b)
+    c.jump(153, other)
+    c.string(b"a")
+    c.jump(167, end)
+    c.place(other)
+    c.string(b"b")
+    c.place(end)
+    c.invoke(183, b"java/lang/StringBuilder", b"<init>", bytes_of("(Ljava/lang/String;)V"))
+    c.op(176)
+    let new = "uninitialized java/lang/StringBuilder@0"
+    assert frames_of(mut c) == "14: [I] [$new $new], 16: [I] [$new $new java/lang/String]"
+    // if (b) "s" else Integer.valueOf(1), whose types only a join can have in common.
+    for (end, wanted) in [
+        (Label.join(Type.of(bytes_of("Ljava/lang/Object;"))), "10: [I] [], 14: [I] [java/lang/Object]"), (Label.new(), "has types java/lang/String and java/lang/Integer")
+    ] {
+        let c = method("(Z)Ljava/lang/Object;")
+        let (b, other) = (c.variable("Z"), Label.new())
+        c.local(21, b)
+        c.jump(153, other)
+        c.string(b"s")
+        c.jump(167, end)
+        c.place(other)
+        c.int(1)
+        c.invoke(184, b"java/lang/Integer", b"valueOf", bytes_of("(I)Ljava/lang/Integer;"))
+        c.place(end)
+        c.op(176)
+        assert frames_of(mut c).contains(wanted)
+    }
+}
+
+priv fn check_handler() needs { arena.Memory } {
+    // try { Integer.parseInt(s) } catch (e: NumberFormatException) { -1 }
+    let c = method("(Ljava/lang/String;)I")
+    let (s, before, end, handler) = (c.variable("Ljava/lang/String;"), c.snapshot(), Label.new(), Label.new())
+    c.local(25, s)
+    c.invoke(184, b"java/lang/Integer", b"parseInt", bytes_of("(Ljava/lang/String;)I"))
+    let stop = c.position()
+    c.jump(167, end)
+    c.handle(before, [(0, stop), (stop, stop)], handler, .Some(bytes_of("java/lang/NumberFormatException")))
+    c.place(handler)
+    c.op(87)
+    c.int(-1)
+    c.place(end)
+    c.op(172)
+    assert frames_of(mut c) == "8: [java/lang/String] [java/lang/NumberFormatException], 10: [java/lang/String] [I]"
+    // Not the empty range.
+    assert c.handlers.len() == 1
+}
+
+priv fn check_labels() needs { arena.Memory } {
+    // Two labels in one place have one frame, with the locals that have a value on all paths to either.
+    let c = method("(Z)V")
+    let (b, x, first, second) = (c.variable("Z"), c.variable("I"), Label.new(), Label.new())
+    c.local(21, b)
+    c.jump(153, second)
+    c.int(1)
+    c.local(54, x)
+    c.local(21, b)
+    c.jump(154, first)
+    c.place(first)
+    c.place(second)
+    c.op(177)
+    assert frames_of(mut c) == "13: [I] []"
+    // var i = 0; while (i < n) i++; with its test at the end, so that the body is placed before a jump to it.
+    let c = method("(I)I")
+    let (n, i) = (c.variable("I"), c.variable("I"))
+    c.int(0)
+    c.local(54, i)
+    let (body, check) = (c.label_with_frame([], [n, i]), c.label_with_frame([], [n, i]))
+    c.jump(167, check)
+    c.place(body)
+    c.increment(i, 1)
+    c.place(check)
+    c.loads(21, [i, n])
+    c.jump(161, body)
+    c.local(21, i)
+    c.op(172)
+    assert frames_of(mut c) == "6: [I I] [], 9: [I I] []"
+    // Such a frame can't have a local without a value.
+    let c = method("(I)V")
+    let (n, x) = (c.variable("I"), c.variable("I"))
+    let l = c.label_with_frame([], [n, x])
+    c.local(21, n)
+    c.jump(153, l)
+    c.place(l)
+    c.op(177)
+    assert frames_of(mut c).contains("fewer locals")
+}
+
+/// when (n) { 0, 1, 2 -> 10 + n; 5 -> 50; 1000 -> 99; else -> -1 }
+priv fn check_switches() needs { arena.Memory } {
+    let c = method("(I)I")
+    let (n, end) = (c.variable("I"), Label.new())
+    let (cases, other, five, big, none) = ([Label.new(), Label.new(), Label.new()], Label.new(), Label.new(), Label.new(), Label.new())
+    c.local(21, n)
+    c.table_switch(0, other, cases)
+    for i in 0..3u64 {
+        c.place(cases[i])
+        c.int(10 + i.to_i32())
+        c.jump(167, end)
+    }
+    c.place(other)
+    c.local(21, n)
+    c.lookup_switch(none, [5, 1000], [five, big])
+    for (l, value) in [(five, 50i32), (big, 99)] {
+        c.place(l)
+        c.int(value)
+        c.jump(167, end)
+    }
+    c.place(none)
+    c.int(-1)
+    c.place(end)
+    c.op(172)
+    assert frames_of(mut c) == "28: [I] [], 33: [I] [], 38: [I] [], 43: [I] [], 72: [I] [], 77: [I] [], 82: [I] [], 83: [I] [I]"
+    // The switch at 2 has its operands at 4. Its default is at 43.
+    assert c.bytes.view()[4..8] == [0, 0, 0, 41]
+}
+
+/// a = 1; b = 2; far = 3; while (n > 0) { n--; a }; far, which has a slot behind the first 64.
+priv fn check_uses() needs { arena.Memory } {
+    let c = method("(I)V")
+    c.traced = true
+    let (n, a, b) = (c.variable("I"), c.variable("I"), c.variable("I"))
+    for _ in 0..70 { let _ = c.variable("I") }
+    let far = c.variable("I")
+    for (slot, value) in [(a, 1i32), (b, 2), (far, 3)] {
+        c.int(value)
+        c.local(54, slot)
+    }
+    let (top, exit, head) = (Label.new(), Label.new(), c.position())
+    c.place(top)
+    c.local(21, n)
+    c.jump(158, exit)
+    c.increment(n, -1)
+    let load = c.position()
+    c.local(21, a)
+    c.op(87)
+    let back = c.position()
+    c.jump(167, top)
+    c.place(exit)
+    let after = c.position()
+    c.local(21, far)
+    c.op(87)
+    let end = c.position()
+    c.op(177)
+    assert c.finish() is .None
+    for (at, live) in [(0u64, [n].to_vec()), (head, [n, a, far]), (back, [n, a, far]), (after, [far]), (end, [])] {
+        for slot in [n, a, b, far] { assert c.live_at(at, slot) == live.contains(slot) }
+    }
+    // A load that saves a local is a use only if the value is used behind the place where the code goes on.
+    let (reads, saved, again) = (c.uses([]), c.uses([(load, after)]), c.uses([(load, head), (after, end)]))
+    assert reads.after(head, a) && !saved.after(head, a) && !again.after(head, a)
+    assert saved.after(head, n) && saved.after(head, far) && !again.after(head, far)
+    // try { call(); return n } catch (…) { use the object }: without the call, nothing can throw.
+    for can_throw in [true, false] {
+        let c = method("(ILjava/lang/Object;)I")
+        c.traced = true
+        let (n, object, before, handler) = (c.variable("I"), c.variable("Ljava/lang/Object;"), c.snapshot(), Label.new())
+        if can_throw { c.invoke(184, b"p/D", b"call", bytes_of("()V")) }
+        c.local(21, n)
+        c.op(172)
+        c.handle(before, [(0, c.position())], handler, .Some(bytes_of("java/lang/Throwable")))
+        c.place(handler)
+        c.op(87)
+        c.local(25, object)
+        c.op(87)
+        c.local(21, n)
+        c.op(172)
+        assert c.finish() is .None && c.uses([]).after(0, object) == can_throw
+    }
+}
+
+/// Jumps over 32767 bytes, in both directions and out of switches.
+priv fn check_long_jumps() needs { arena.Memory } {
+    let c = method("()V")
+    let (top, far, inside, next, n) = (Label.new(), Label.new(), Label.new(), Label.new(), c.variable("I"))
+    c.int(1)
+    c.local(54, n)
+    c.place(top)
+    c.local(21, n)
+    c.jump(153, far)
+    c.int(1)
+    c.table_switch(1, far, [inside])
+    c.place(inside)
+    c.int(7)
+    c.lookup_switch(far, [7], [next])
+    c.place(next)
+    c.int(0)
+    c.local(54, n)
+    for _ in 0..34000 { c.op(0) }
+    c.jump(167, top)
+    c.place(far)
+    c.op(177)
+    assert frames_of(mut c) == "3: [I] [], 13: [I] [], 32: [I] [], 52: [I] [], 34060: [I] []"
+    let code = c.bytes.view()
+    // iload n, an ifne over the goto_w to far, and at 14 and 34 the switches with their operands at multiples of 4.
+    assert code[3..32] == [21, 0, 154, 0, 8, 200, 0, 0, 133, 4, 4, 170, 0, 0, 0, 132, 254, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 18]
+    assert code[32..52] == [16, 7, 171, 0, 0, 0, 132, 234, 0, 0, 0, 1, 0, 0, 0, 7, 0, 0, 0, 18]
+    assert code[34055..34061] == [200, 255, 255, 122, 252, 177] && code.len() == 34061
+    // The second jump gets longer, so the first one has to as well.
+    for (behind, wanted) in [(12u64, ""), (32760, "method too large")] {
+        let c = method("()V")
+        let (near, far) = (Label.new(), Label.new())
+        c.int(1)
+        c.jump(153, near)
+        c.int(1)
+        c.jump(154, far)
+        while c.position() < 32768 { c.op(0) }
+        c.place(near)
+        for _ in 0..behind { c.op(0) }
+        c.place(far)
+        c.op(177)
+        assert std.text.from_utf8_lossy((c.finish() ?? arena.Bytes {}).view()) == wanted
+        let code = c.bytes.view()
+        if wanted == "" { assert [code[1], code[4], code[10], code[13]] == [154u8, 200, 153, 200] }
+    }
+}
+
+test "frames, lines, names and uses of locals" {
+    provide { std.Unsafe, rt.C } {
+        let t = rt.boot([], 0)
+        provide { rt.Thread.Live(t) } {
+            check_lines_and_names()
+            check_types_in_frames()
+            check_objects_in_frames()
+            check_handler()
+            check_labels()
+            check_switches()
+            check_uses()
+            check_long_jumps()
+        }
+    }
+}

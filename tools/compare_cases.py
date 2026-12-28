@@ -58,7 +58,8 @@ def read(path):
 
 
 def clean_output(text):
-    return "\n".join(line for line in text.splitlines() if "JAVA_TOOL_OPTIONS" not in line)
+    """Leave out what a JVM says about its environment, and nothing else."""
+    return re.sub(r".*JAVA_TOOL_OPTIONS.*\n?", "", text)
 
 
 def run(*args):

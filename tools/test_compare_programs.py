@@ -76,6 +76,10 @@ def class_with(code, *parts, name=b"A", more=b""):
     return b"\xca\xfe\xba\xbe\0\0\0\x34" + struct.pack(">H", len(texts) + 2) + pool + struct.pack(">HHHHHH", 0x21, 8, 0, 0, 0, 1) + method + end
 
 
+def frames(count, content):
+    return b"StackMapTable", struct.pack(">H", count) + content
+
+
 def lines(*pairs):
     return b"LineNumberTable", struct.pack(">H", len(pairs)) + b"".join(struct.pack(">HH", *pair) for pair in pairs)
 
@@ -136,6 +140,24 @@ class Classes(unittest.TestCase):
             with self.assertRaises((ValueError, struct.error)):
                 class_problems(broken)
 
+    def test_damaged_code(self):
+        one = lines((0, 1))
+        same = b"\0"
+        for what, *parts in (("Unknown instruction 202", b"\xca\xb1", one),
+                             ("can't be wide", b"\xc4\x60\0\0\xb1", one),
+                             ("goes from 3 to 1", b"\x03\xaa\0\0" + struct.pack(">iii", 3, 3, 1) + b"\xb1", one),
+                             ("names the constant 99", b"\x12\x63\xb1", one),
+                             ("names the constant 99", b"\xbb\0\x63\xb1", one),
+                             ("line numbers have another length", b"\xb1", ("LineNumberTable".encode(), one[1] + b"\0")),
+                             ("two attributes StackMapTable", b"\xb1", one, frames(1, same), frames(1, same)),
+                             ("Unknown type 9", b"\0\xb1", one, frames(1, b"\x41\x09")),
+                             ("more locals than there are", b"\0\xb1", one, frames(1, b"\xfa\0\1")),
+                             ("more locals than there are", b"\0\0\xb1", one, frames(2, b"\xfc\0\1\1\xf9\0\0")),
+                             ("stack map has more", b"\0\xb1", one, frames(1, b"\1\0"))):
+            with self.subTest(what), self.assertRaisesRegex(ValueError, what):
+                class_problems(class_with(*parts))
+        self.assertEqual(class_problems(class_with(b"\0\0\xb1", one, frames(2, b"\xfc\0\1\1\xfa\0\0"))), [])
+
 
 class Programs(unittest.TestCase):
     def setUp(self):
@@ -168,22 +190,47 @@ class Programs(unittest.TestCase):
     def test_errors_are_in_the_marked_lines_and_nowhere_else(self):
         file = self.file("a.kt", "val a = b // ERROR unresolved reference\nval c = 1\nval d = e // ERROR unresolved reference: e\n")
         self.assertEqual(marks([file], r"// ERROR (.+)$"), {(str(file), 1): "unresolved reference", (str(file), 3): "unresolved reference: e"})
-        first, third = (Diagnostic(str(file), line, "error", "", f"unresolved reference: {name}") for line, name in ((1, "b"), (3, "e")))
+        first, third = (Diagnostic(str(file), line, 1, "error", "", f"unresolved reference: {name}") for line, name in ((1, "b"), (3, "e")))
         problems = lambda *found, ok=False, other=(): compare_errors([file], Compiled(ok, "", list(found), list(other)))
         self.assertEqual(problems(first, third), [])
         self.assertEqual(len(problems(first)), 1)
         self.assertEqual(len(problems(first, first)), 1)
-        self.assertEqual(len(problems(first, third, Diagnostic(str(file), 2, "error", "", "unresolved reference"))), 1)
-        self.assertEqual(len(problems(first, third, Diagnostic(str(self.root / "b.kt"), 1, "error", "", "unresolved reference"))), 1)
-        self.assertEqual(problems(first, third, Diagnostic(str(file), 2, "warning", "", "unused")), [])
+        self.assertEqual(len(problems(first, third, Diagnostic(str(file), 2, 1, "error", "", "unresolved reference"))), 1)
+        self.assertEqual(len(problems(first, third, Diagnostic(str(self.root / "b.kt"), 1, 1, "error", "", "unresolved reference"))), 1)
+        self.assertEqual(problems(first, third, Diagnostic(str(file), 2, 1, "warning", "", "unused")), [])
         self.assertEqual(problems(first, third, other=["panic"]), ["The compiler broke: panic"])
         self.assertEqual(problems(first, third, ok=True), ["It accepts invalid code"])
 
     def test_output(self):
         file = self.file("a.out", "one\ntwo\n")
-        self.assertEqual(compare_output("one\ntwo", file), [])
-        self.assertEqual(compare_output("one", file), ["line 2 is None instead of 'two'"])
-        self.assertEqual(compare_output("one\ntwo\n", file), ["line 3 is '' instead of None"])
+        self.assertEqual(compare_output("one\ntwo\n", file), [])
+        self.assertEqual(compare_output("one\n", file), ["line 2 is '' instead of 'two'", "line 3 is None instead of ''"])
+        self.assertEqual(compare_output("one\ntwo", file), ["line 3 is None instead of ''"])
+
+    def checker(self, code, text):
+        with patch.dict(os.environ, KOTLIN_HOME="/kotlin"):
+            return Checker(FakeRuntime(code, text))
+
+    def test_each_warning_comes_once(self):
+        file = self.file("x/a.kt", "val a = b // WARNING UNNECESSARY_SAFE_CALL\n")
+        row = f"{file}\t1:{{}}\twarning\t{{}}\t\tthe text\n"
+        right = row.format(3, "UNNECESSARY_SAFE_CALL")
+
+        def problems(text):
+            return self.checker(0, text).java_warnings(self.root / "x", [], False, self.root / "work")
+
+        self.assertEqual(problems(right + row.format(9, "UNNECESSARY_SAFE_CALL") + row.format(1, "UNUSED")), [])
+        self.assertEqual(problems(right * 2), ["a.kt:1:3 has UNNECESSARY_SAFE_CALL 2 times"])
+        self.assertEqual(problems(""), ["a.kt:1 lacks UNNECESSARY_SAFE_CALL"])
+
+    def test_lenient_kinds_are_looked_at_when_all_their_programs_ran(self):
+        checker = self.checker(0, "")
+        extra = "lenient/run-extra: no program has unreachable code"
+        self.assertEqual(len(checker.lenient_problems([])), 9)
+        self.assertEqual(checker.lenient_problems(["lenient"]), checker.lenient_problems([]))
+        self.assertEqual(checker.lenient_problems(["run", "lenient/run-extra/arrays"]), [])
+        checker.seen["run-extra"].update({"compiled": 1, "refused": 1})
+        self.assertEqual(checker.lenient_problems(["lenient/run-extra/"]), [extra])
 
     def test_what_our_compiler_says(self):
         options = "kc: warning: ATTENTION!\nThis build\n\n-XXLanguage:+A\nUse it at your own risk!\nkc: warning: features: A\n"
@@ -191,12 +238,11 @@ class Programs(unittest.TestCase):
         self.assertEqual(ABOUT_OPTIONS.sub("", options).strip(), "")
 
         def compiled(code, text):
-            with patch.dict(os.environ, KOTLIN_HOME="/kotlin"):
-                checker = Checker(FakeRuntime(code, text))
+            checker = self.checker(code, text)
             return checker.compile(["a.kt"], "out", ["a.jar", "b.jar"], ["-Xdebug", "-Xlambdas=class"]), checker.runtime.args
 
         made, args = compiled(1, options + row.format("error") + "a.kt\t1:1-2:1\tdropped\n")
-        self.assertEqual((made.ok, made.found, made.other), (False, [Diagnostic("a.kt", 3, "error", "NAME", "the text")], []))
+        self.assertEqual((made.ok, made.found, made.other), (False, [Diagnostic("a.kt", 3, 5, "error", "NAME", "the text")], []))
         self.assertEqual(args, ["-features", "-Xdebug", "-cp", f"a.jar{os.pathsep}b.jar", "-d", "out", "a.kt"])
         self.assertEqual(compiled(1, "code generation failed")[0].other, ["code generation failed"])
         self.assertTrue(compiled(0, row.format("warning"))[0].ok)

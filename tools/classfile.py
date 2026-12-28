@@ -3,7 +3,7 @@ from dataclasses import dataclass
 import re
 import struct
 
-SYNTHETIC, BRIDGE = 0x1000, 0x40
+SYNTHETIC, BRIDGE, STATIC = 0x1000, 0x40, 0x8
 
 # How many bytes follow each instruction. The two switches and wide depend on what follows.
 OPERANDS = [0] * 256
@@ -15,6 +15,11 @@ for codes, count in (((16, 18, *range(21, 26), *range(54, 59), 169, 188), 1),
 TABLESWITCH, LOOKUPSWITCH, WIDE, IINC = 170, 171, 196, 132
 BRANCHES = {*range(153, 169), 198, 199}
 WIDE_BRANCHES = {200, 201}
+LAST = 201
+# These name a constant, the first with one byte.
+LDC, CONSTANTS = 18, {19, 20, *range(178, 186), 187, 189, 192, 193, 197}
+# What may follow wide.
+WIDENED = {*range(21, 26), *range(54, 59), 169, IINC}
 
 
 class Reader:
@@ -51,7 +56,10 @@ class Member:
 
     @property
     def code(self):
-        return Code(self.attributes["Code"], self.pool) if "Code" in self.attributes else None
+        if "Code" not in self.attributes:
+            return None
+        parameters = re.findall(r"\[*(?:L[^;]*;|[BCDFIJSZ])", self.descriptor.partition(")")[0])
+        return Code(self.attributes["Code"], self.pool, len(parameters) + (not self.access & STATIC))
 
 
 class ClassFile:
@@ -117,23 +125,33 @@ def attributes(r, pool):
     for _ in range(r.u2()):
         name = pool[r.u2()]
         content = r.bytes(r.u4())
-        # Only the line numbers may come in several parts.
-        found[name] = found[name] + content[2:] if name in found else content
+        if name == "LineNumberTable":
+            if len(content) != 2 + 4 * Reader(content).u2():
+                raise ValueError("The line numbers have another length than they say")
+            # These may come in several parts.
+            found[name] = found.get(name, b"") + content[2:]
+        elif name in found:
+            raise ValueError(f"There are two attributes {name}")
+        else:
+            found[name] = content
     return found
 
 
 class Code:
-    def __init__(self, data, pool):
+    def __init__(self, data, pool, locals_before):
+        """`locals_before` is how many locals have a value at the start, a long counted once."""
         r = Reader(data)
+        self.pool, self.locals_before = pool, locals_before
         r.u4()
         self.code = r.bytes(r.u4())
         r.bytes(8 * r.u2())
         self.attributes = attributes(r, pool)
+        if r.at != len(data):
+            raise ValueError("The code has more after its end")
 
     def lines(self):
         """The offsets where a line's code starts, with the line."""
-        table = self.attributes.get("LineNumberTable", b"\0\0")
-        return list(struct.iter_unpack(">HH", table[2:]))
+        return list(struct.iter_unpack(">HH", self.attributes.get("LineNumberTable", b"")))
 
     def instructions(self):
         """Yield the offset, the operation and, for a jump, the offsets that it can go to."""
@@ -141,6 +159,12 @@ class Code:
         while r.at < len(self.code):
             start, op = r.at, r.u1()
             targets = []
+            if op > LAST:
+                raise ValueError(f"Unknown instruction {op} at {start}")
+            if op == LDC or op in CONSTANTS:
+                index = self.code[r.at] if op == LDC else Reader(self.code[r.at:]).u2()
+                if index not in self.pool:
+                    raise ValueError(f"The instruction at {start} names the constant {index}, which isn't there")
             if op in BRANCHES:
                 targets = [start + r.number(">h")]
             elif op in WIDE_BRANCHES:
@@ -150,13 +174,18 @@ class Code:
                 targets = [start + r.number(">i")]
                 if op == TABLESWITCH:
                     low, high = r.number(">i"), r.number(">i")
+                    if low > high:
+                        raise ValueError(f"The switch at {start} goes from {low} to {high}")
                     targets += [start + r.number(">i") for _ in range(low, high + 1)]
                 else:
                     for _ in range(r.u4()):
                         r.u4()
                         targets.append(start + r.number(">i"))
             elif op == WIDE:
-                r.bytes(4 if r.u1() == IINC else 2)
+                wide = r.u1()
+                if wide not in WIDENED:
+                    raise ValueError(f"The instruction {wide} at {start} can't be wide")
+                r.bytes(4 if wide == IINC else 2)
             else:
                 r.bytes(OPERANDS[op])
             yield start, op, targets
@@ -165,12 +194,16 @@ class Code:
         """How many values are on the stack, by the offsets that a jump can go to."""
         if "StackMapTable" not in self.attributes:
             return {}
-        r, found, offset = Reader(self.attributes["StackMapTable"]), {}, -1
+        r, found, offset, count = Reader(self.attributes["StackMapTable"]), {}, -1, self.locals_before
 
-        def types(count):
-            for _ in range(count):
-                if r.u1() in (7, 8):
+        def types(number):
+            for _ in range(number):
+                tag = r.u1()
+                if tag > 8:
+                    raise ValueError(f"Unknown type {tag} in a stack map frame")
+                if tag in (7, 8):
                     r.u2()
+            return number
 
         for _ in range(r.u2()):
             kind, stack = r.u1(), 0
@@ -181,16 +214,20 @@ class Code:
             else:
                 delta = r.u2()
             if 64 <= kind <= 247:
-                stack = 1
-                types(1)
+                stack = types(1)
+            elif 248 <= kind <= 250:
+                count -= 251 - kind
+                if count < 0:
+                    raise ValueError("A stack map frame takes away more locals than there are")
             elif 252 <= kind <= 254:
-                types(kind - 251)
+                count += types(kind - 251)
             elif kind == 255:
-                types(r.u2())
-                stack = r.u2()
-                types(stack)
+                count = types(r.u2())
+                stack = types(r.u2())
             offset += delta + 1
             found[offset] = stack
+        if r.at != len(r.data):
+            raise ValueError("The stack map has more after its end")
         return found
 
 

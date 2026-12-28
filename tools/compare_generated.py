@@ -2,13 +2,14 @@
 """Generate Kotlin from a seed and compare what both compilers accept and what the programs print.
 
 It writes random statements about number literals, branches, `?:`, generic calls, overloads and
-lambdas, which call the functions of tests/generated/Prelude.kt. It also nests thirty kinds of call
+lambdas, which call the functions of tests/generated/Prelude.kt. It also writes trees of `if`,
+`when`, `try`, `?:` and `!!` alone, for each way to use a value, and nests thirty kinds of call
 deeply, since a compiler that checks an argument twice takes twice as long for each level.
 
 The default run is the one CI makes. tests/generated/known.tsv lists its differences. A new one
 fails, and so does one that is gone, until --update-known records it.
 
-For a longer search raise --count or change --seed. About one statement in fifty differs already, so
+For a longer search raise --count and --trees or change --seed. About one statement in fifty differs already, so
 give the compiler from before a change as --base: then a difference that it has too doesn't count.
 Statements given as arguments run instead of generated ones.
 """
@@ -32,8 +33,8 @@ HEADER = "program\tjetbrains\tours"
 BATCH = 50
 REFUSED, CRASHED, SLOW = "refused", "crashed", "slow"
 LEVELS, LIMIT = 22, 10  # A call checked twice at each level takes minutes.
-COUNT = 3000
-END = 'print("\\n#end ")'  # The runner drops a line break at the end of the output.
+COUNT, TREES = 3000, 400
+END = 'print("\\n#end ")'
 
 VALUES = ("val int = 3; val intN: Int? = if (yes) 3 else null; val long = 7L; val longN: Long? = if (yes) 7L else null; "
           "val text = \"s\"; val textN: String? = if (yes) \"s\" else null; val short: Short = 9; val double = 2.5; "
@@ -67,6 +68,28 @@ STATEMENTS = [
     (1, "p(longs.map { if (yes) it else % })"), (1, "p(longs.sumOf { % })"), (1, "p(longs.fold(0L) { x, y -> % })"),
     (1, "p(mutableMapOf(\"a\" to 1L).getOrPut(\"b\") { % })"), (1, "p(box(long).put(%).value)"), (1, "p(generateSequence(1L) { % }.take(2).toList())"),
     (1, "p(longs.toMutableList().also { it.add(%) })"), (1, "p(longs.toMutableList().also { it += % })"), (1, "p(\"${%}\")"),
+]
+
+# A tree of branches. A & is one of three conditions, and each tree runs with every choice of them.
+INPUTS = {"c": "Boolean", "d": "Boolean", "e": "Boolean", "l": "Long", "ln": "Long?", "i": "Int", "n": "Int?", "b": "Byte",
+          "db": "Double", "s": "String", "sn": "String?", "a": "Any?"}
+TREE_LEAVES = (["1"] * 6 + ["300"] * 4 + ["l"] * 3 + ["null"] * 3 + ["1u", "ln", "ln", "\"s\"", "\"s\"", "javaInts[0]", "javaInts[0]"] +
+               ["-1", "1 + 2", "1L", "i", "n", "b", "db", "s", "sn", "a", "javaTexts[0]"])
+BRANCHES = [
+    (4, "if (&) % else %"), (4, "if (&) { % } else { % }"), (3, "if (&) % else (%)"), (2, "when { & -> %; & -> { % }; else -> % }"),
+    (1, "when (&) { true -> %; false -> { % } }"), (2, "try { % } catch (_: Exception) { % }"), (1, "try { % } finally { s.length }"),
+    (4, "(%) ?: (%)"), (3, "(%)!!"),
+]
+JUMPS = [(1, "return 5"), (1, "return \"r\""), (1, "throw Exception()"), (1, "try { % } finally { return 9 }")]
+USES = [
+    (3, "val x = %; return x"), (1, "val x: Any = %; return x"), (1, "val x: Any? = %; return x"), (1, "val x: Number = %; return x"),
+    (1, "val x: Number? = %; return x"), (1, "val x: Long = %; return x"), (1, "val x: Long? = %; return x"), (1, "val x: Int = %; return x"),
+    (1, "val x: Int? = %; return x"), (1, "val x: Comparable<*> = %; return x"), (1, "val x: Comparable<Int> = %; return x"),
+    (1, "val x: () -> Any? = { % }; return x()"), (2, "return %"), (1, "return any(%)"), (1, "return comparable(%)"), (1, "return 1 + (%)"),
+    (1, "return l + (%)"), (1, "return 1 < (%)"), (1, "return l >= (%)"), (1, "return (%) == 1"), (1, "var x: Any? = a; x = %; return x"),
+    (1, "var x = 1; x += %; return x"), (2, "%; return 0"), (1, "if (d) { % } else { s.length }; return 0"), (1, "for (q in 1..2) { % }; return 0"),
+    (1, "unit { % }; return 0"), (1, "run { % }; return 0"), (1, "return \"${%}\""), (1, "return listOf<Any?>(%)"), (1, "return (%).toString()"),
+    (1, "val x = %"), (1, "val x: Int = %"), (1, "val x = %; val y = x; return y ?: 3"),
 ]
 
 # Each nests its last field in itself, with # for the level. The first field declares what it calls.
@@ -108,15 +131,15 @@ def choose(rng, templates):
     return rng.choices([text for _, text in templates], [weight for weight, _ in templates])[0]
 
 
-def fill(rng, template, leaves, depth):
+def fill(rng, template, leaves, depth, templates=EXPRESSIONS):
     head, *rest = template.split("%")
-    return head + "".join(expression(rng, leaves, depth) + part for part in rest)
+    return head + "".join(expression(rng, leaves, depth, templates) + part for part in rest)
 
 
-def expression(rng, leaves, depth):
+def expression(rng, leaves, depth, templates):
     if depth == 0 or rng.random() < 0.2:
         return rng.choice(leaves)
-    return fill(rng, choose(rng, EXPRESSIONS), leaves, depth - 1)
+    return fill(rng, choose(rng, templates), leaves, depth - 1, templates)
 
 
 def generate(seed, count):
@@ -129,6 +152,26 @@ def generate(seed, count):
         if len(text) <= 300:
             found[text] = None
     return list(found)
+
+
+def generate_trees(seed, count):
+    rng = random.Random(seed)
+    found = {}
+    while len(found) < count:
+        templates = BRANCHES + (JUMPS if rng.random() < 0.3 else [])
+        # Nothing is only a leaf here, since the other statements have those.
+        branch = fill(rng, choose(rng, templates), TREE_LEAVES, rng.choice([0, 1, 1, 2, 2]), templates)
+        text = choose(rng, USES).replace("%", branch)
+        found[re.sub("&", lambda _: rng.choice("cde"), text)] = None
+    return list(found)
+
+
+def tree_statement(text):
+    """Runs the body `text` of a function with INPUTS eight times, once for each c, d and e."""
+    params = ", ".join(f"{name}: {type}" for name, type in INPUTS.items())
+    values = ["m and 1 != 0", "m and 2 != 0", "m and 4 != 0", "7L", "longN", "3", "intN", "5", "2.5", "\"t\"", "textN", "textN"]
+    return (f"fun tree({params}): Any? {{ {text} }}; "
+            f"for (m in 0..7) p(try {{ tree({', '.join(values)}) }} catch (x: Exception) {{ x.javaClass.simpleName }})")
 
 
 def nested(name):
@@ -167,10 +210,10 @@ class Compilers:
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", timeout=LIMIT)
         except subprocess.TimeoutExpired:
             return None, SLOW
-        return result.returncode, clean_output(result.stdout)
+        return result.returncode, clean_output(result.stdout).removesuffix("\n")
 
     def run(self, out):
-        return self.runtime.run_java(f"{out}{os.pathsep}{self.stdlib}", "MainKt")[1]
+        return self.runtime.run_java(f"{out}{os.pathsep}{self.stdlib}", "MainKt")[1].removesuffix("\n")
 
     def outcomes(self, binary, prelude, statements):
         """What each statement printed, or why it didn't compile."""
@@ -264,13 +307,14 @@ def main():
     parser.add_argument("statements", nargs="*", help="Statements to run instead of generated ones")
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--count", type=int, default=COUNT, help=f"Statements to generate (default: {COUNT})")
+    parser.add_argument("--trees", type=int, default=TREES, help=f"Trees of branches to generate (default: {TREES})")
     parser.add_argument("--compiler", type=Path, help="Another build of our compiler")
     parser.add_argument("--base", type=Path, help="An older build. A difference that it has too doesn't count")
     parser.add_argument("--no-cache", action="store_true", help="Run JetBrains again without its cache")
     parser.add_argument("--update-known", action="store_true", help="Record the differences of this run as known")
     parser.add_argument("-j", "--jobs", type=int, default=4)
     args = parser.parse_args()
-    if args.update_known and (args.base or args.compiler or args.statements or (args.seed, args.count) != (1, COUNT)):
+    if args.update_known and (args.base or args.compiler or args.statements or (args.seed, args.count, args.trees) != (1, COUNT, TREES)):
         parser.error("--update-known records the default run")
     binary = args.compiler
     if binary is None:
@@ -278,7 +322,10 @@ def main():
         verified_origin(workspace())
     binaries = [None, binary, *([args.base] if args.base else [])]
     prelude = PRELUDE.read_text()
-    statements = dict(enumerate(args.statements or generate(args.seed, args.count)))
+    named = {text: text for text in args.statements or generate(args.seed, args.count)}
+    if not args.statements:
+        named.update({f"tree: {text}": tree_statement(text) for text in generate_trees(args.seed, args.trees)})
+    texts, statements = list(named), dict(enumerate(named.values()))
     keys = list(statements)
     batches = [{key: statements[key] for key in keys[i:i + BATCH]} for i in range(0, len(keys), BATCH)]
     names = [] if args.statements else list(NESTED)
@@ -289,7 +336,7 @@ def main():
         nested_runs = {name: [pool.submit(compilers.nested, binary, name) for binary in binaries] for name in names}
         results = {}
         for batch, runs in zip(batches, batch_runs):
-            results.update({text: tuple(run.result()[key] for run in runs) for key, text in batch.items()})
+            results.update({texts[key]: tuple(run.result()[key] for run in runs) for key in batch})
         results.update({f"nested: {name}": tuple(run.result() for run in runs) for name, runs in nested_runs.items()})
     known = differences({name: (reference, base) for name, (reference, _, base) in results.items()}) if args.base else read_known()
     different, new, changed = judge(results, known)

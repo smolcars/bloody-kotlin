@@ -10,7 +10,7 @@ Each folder there has programs of one kind, and what kotlinc made of them (see g
   lib           X/app prints X.out. Our compiler makes the library X/lib, and either of the two makes X/app
   klib          the other way round: kotlinc makes X/lib. It also makes X/use, which only sees our X/app
   javawarnings  X has `// WARNING NAME` where its Java classes, or those of the library, lead to a warning. They are
-                given as sources and then compiled
+                given as sources and then compiled. tests/fixtures/checks/shadowed is one more of them
 A first line `// kotlinc: options` has options for the module, and `// friend` lets it see internal names.
 
 The kind `lenient` compiles the files of errors and run once more, with other options than theirs. Most errors then follow
@@ -31,10 +31,11 @@ import traceback
 
 from apps.artifacts import ROOT, verified_origin, workspace
 from classfile import BRIDGE, SYNTHETIC, ClassFile
-from compare_cases import CaseRuntime, clean_output
+from compare_cases import CaseRuntime
 from kotlin_tests import File, facade
 
 PROGRAMS = ROOT / "tests/fixtures/testdata"
+CHECKS = ROOT / "tests/fixtures/checks"
 # Options that change which classes kotlinc writes, and not what they do. Ours has no such choice.
 ONLY_JETBRAINS = ("-Xlambdas=class", "-Xsam-conversions=class")
 # The warnings that the comments in javawarnings are complete for.
@@ -56,6 +57,7 @@ KINDS = ("run", "errors", "liberrors", "lib", "klib", "javawarnings", "lenient")
 class Diagnostic:
     file: str
     line: int
+    column: int
     severity: str
     name: str
     text: str
@@ -133,7 +135,7 @@ class Checker:
         for line in filter(None, ABOUT_OPTIONS.sub("", text).split("\n")):
             parts = line.split("\t", 5)
             if len(parts) == 6 and parts[2] in ("error", "warning"):
-                found.append(Diagnostic(parts[0], int(parts[1].split(":")[0]), parts[2], parts[3], parts[5]))
+                found.append(Diagnostic(parts[0], *map(int, parts[1].split(":")), parts[2], parts[3], parts[5]))
             elif parts[-1] != "dropped":
                 other.append(line)
         if code not in (0, 1) or (code == 0) != (not other and all(d.severity == "warning" for d in found)):
@@ -239,11 +241,11 @@ class Checker:
         got = self.printed("MainKt", [work / "app", *base])
         if (path / "use").exists():
             self.build_with_jetbrains(sources(path / "use"), work / "use", [self.stdlib, work / "app"])
-            got += "\n" + self.printed("UseKt", [work / "use", work / "app", *base])
+            got += self.printed("UseKt", [work / "use", work / "app", *base])
         return compare_output(got, path.with_name(path.name + ".out"))
 
     def javawarnings_tests(self, root):
-        for path in entries(root):
+        for path in [*entries(root), CHECKS / "shadowed"]:
             if path.name != "jsr305":
                 java = [*sources(path, ".java"), *sources(root / "jsr305", ".java")]
                 yield path.name + "/sources", partial(self.java_warnings, path, java, False)
@@ -256,8 +258,10 @@ class Checker:
             classpath.append(work / "java")
         made = self.compile(files if compiled else [*files, *java], work / "classes", classpath, options(files[0]))
         want = {(*at, name) for at, name in marks(files, r"// WARNING ([A-Z_]+)$").items()}
-        got = {(d.file, d.line, d.name) for d in made.found if d.severity == "warning" and JAVA_WARNINGS.fullmatch(d.name)}
+        found = Counter((d.file, d.line, d.column, d.name) for d in made.found if d.severity == "warning" and JAVA_WARNINGS.fullmatch(d.name))
+        got = {(file, line, name) for file, line, _, name in found}
         problems = [f"{Path(file).name}:{line} {'lacks' if (file, line, name) in want else 'has'} {name}" for file, line, name in sorted(want ^ got)]
+        problems += [f"{Path(file).name}:{line}:{column} has {name} {count} times" for (file, line, column, name), count in found.items() if count > 1]
         if marks(files, r"// ERROR (.+)$"):
             return problems + compare_errors(files, made)
         return problems + ([] if made.ok else [f"It has errors\n{made.text}"])
@@ -269,13 +273,14 @@ class Checker:
 
     def lenient(self, kind, file, flags, work):
         made = self.compile([file], work, [self.stdlib], flags)
-        self.seen[kind].update({"compiled": made.ok, "refused": not made.ok, "has unreachable code": any(d.name == "UNREACHABLE_CODE" for d in made.found)})
+        self.seen[kind].update({"compiled": made.ok, "refused": not made.ok, "has unreachable code": any((d.severity, d.name) == ("warning", "UNREACHABLE_CODE") for d in made.found)})
         return [f"The compiler broke: {line}" for line in made.other
                 if not ("-no-jdk" in flags and file.stem in LACK_TYPES and "code generation failed: no descriptor for type <error>" in line)]
 
-    def lenient_problems(self):
-        """The options have to make a difference, or these compiles are no test."""
+    def lenient_problems(self, names):
+        """The options have to make a difference, or these compiles are no test. Only looks at those of which all ran."""
         return [f"lenient/{kind}: no program {what}" for kind, seen in self.seen.items()
+                if not names or any(f"lenient/{kind}/".startswith(name) for name in names)
                 for what in ("compiled", "refused", *(["has unreachable code"] if "-Wextra" in LENIENT[kind] else [])) if not seen[what]]
 
 
@@ -284,7 +289,7 @@ def joined(classpath):
 
 
 def compare_output(got, file):
-    want = clean_output(file.read_text())
+    want = file.read_text()
     if got == want:
         return []
     lines = [(i, w, g) for i, (w, g) in enumerate(zip_longest(want.split("\n"), got.split("\n")), 1) if w != g]
@@ -358,10 +363,9 @@ def main():
                     print(f"FAIL {name}", *(p[:1500] for p in problems[:10]), sep="\n  ", flush=True)
                 else:
                     right[name.partition("/")[0]] += 1
-        if not args.names:
-            problems = checker.lenient_problems()
-            wrong += problems
-            print(*problems, sep="\n", end="\n" if problems else "")
+        problems = checker.lenient_problems(args.names)
+        wrong += problems
+        print(*problems, sep="\n", end="\n" if problems else "")
     print(", ".join(f"{count} of {kind}" for kind, count in right.items()))
     print(f"{len(tests) - len(set(wrong) & set(tests))} of {len(tests)} programs are right")
     raise SystemExit(bool(wrong))

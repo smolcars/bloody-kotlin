@@ -32,7 +32,7 @@ remain in history.
 | Host integration | [Paths](../rt/paths), [open files](../compiler/host/file.blood), [folders](../compiler/host/folders.blood), [environment snapshots](../compiler/host/environment.blood) and [finding programs](../compiler/host/find.blood). The compiler never starts a program. The verifier and the tests do, with a [small helper](../compiler/host/run.blood). |
 | Classpath archives | [archive](../compiler/archive) reads JARs and the compressed resources of JDK images. The JARs of the verifier and the tests come from a [small writer](../compiler/harness/jar.blood). |
 | Server protocol | [protocol](../compiler/protocol) reads and writes JSON lines. |
-| Values of a type known only while running | [inspect](../compiler/inspect) reads the shared type tables. Tree copies, syntax comparison, printing and the tests use it. |
+| Values of a type known only while running | [inspect](../compiler/inspect) reads the shared type tables. Tree copies, printing and the tests use it. |
 | Profiles | [profile](../compiler/profile) writes CPU and memory profiles. |
 | Shared tables | [typeid](../compiler/typeid) names the type tags. [gen](../compiler/gen) holds startup data and maps callback numbers and interface methods to functions. |
 | Memory and host operations | [rt](../rt) implements handles, roots, goroutines, strings, maps and slices. |
@@ -138,6 +138,9 @@ python3 tools/compare_packages.py
 
 [CI](../.github/workflows/ci.yml) runs these for every pull request and fails on any difference from the
 baseline. A change that makes a report better also has to update the report.
+A draft runs nothing until it's marked as ready, and marking a pull request as a draft stops its run.
+Skipped checks aren't passed ones: a push seconds before the mark can leave the newest commit without a run.
+Then mark it as a draft and as ready again.
 
 CI also answers whether a change alters the output. The job `programs` records
 the exit code, messages and class files of all 19,900 compiles in the three

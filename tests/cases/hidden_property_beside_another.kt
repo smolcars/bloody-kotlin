@@ -1,6 +1,11 @@
 // Of two properties with the same name in a class, the one that isn't hidden is read, whichever comes first. A hidden
 // constructor property gives way too, as does one with the annotation's target written, and a hidden override together
 // with what it overrides.
+// FILE: OfJava.java
+public class OfJava extends Has {
+    public OfJava() { super(9); }
+}
+// FILE: Main.kt
 val a = "top"
 val top = "top"
 
@@ -74,6 +79,16 @@ class ForText : ForInt() {
     @Deprecated("", level = DeprecationLevel.HIDDEN) context(_: String) val z: String get() = "for String"
 }
 val ForText.z: String get() = "extension"
+class ThroughJava : OfJava(), Hidden
+abstract class LibraryFirst : Lazy<Int>, HiddenValue
+interface HiddenValue { @Deprecated("", level = DeprecationLevel.HIDDEN) val value: Int }
+class IsLibrary : LibraryFirst() {
+    override val value = 10
+    override fun isInitialized() = true
+}
+fun <T> ofBounds(t: T): Int where T : Shown, T : Hidden = t.x
+fun <T> ofVariable(t: T): Int where T : Hidden, T : Changes = t.x
+fun <T> ofSpecific(t: T): String where T : HiddenText, T : ShownText = t.y
 interface HiddenLater { val y: String }
 class ImplementsHidden : HiddenLater { @Deprecated("", level = DeprecationLevel.HIDDEN) override val y = "passed on" }
 class PassesOn(h: ImplementsHidden) : HiddenLater by h
@@ -100,4 +115,6 @@ fun main() {
     println("${(IsShown() as ShownBeforeHidden).x} ${Inferred().top}")
     println("${HiddenImplements().x} ${with(HiddenFarther()) { x }} ${SpecificSuperclass().y}")
     println("${IsVariable().x} ${(OfVariable() as Variable).x}")
+    println("${ThroughJava().x} ${(IsLibrary() as LibraryFirst).value} ${ofBounds(ShownFirst())}")
+    println("${ofVariable(IsVariable())} ${ofSpecific(IsSpecific())}")
 }

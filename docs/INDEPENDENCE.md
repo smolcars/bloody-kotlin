@@ -12,8 +12,9 @@ remain in history.
 | Command line and compile requests | [cmd/kc](../compiler/cmd/kc), [options](../compiler/options) and [driver](../compiler/driver) |
 | Syntax, types, checking and lowering | [syntax](../compiler/syntax), [types](../compiler/types), [check](../compiler/check) and [lower](../compiler/lower) |
 | Rules about declarations and constants | [checks](../compiler/checks) has the rules that don't need the shared heap. [check](../compiler/check) describes the program to them and reports what they find. |
+| Classes of libraries and Java | [library](../compiler/library) is where the rules for reading them go, without the shared heap. So far it has the settings and names of annotations about null. Files with the kinds' names in check still make the symbols. |
 | Type inference | [infer](../compiler/infer) replaces the inference in check step by step. Literals and branches use it. See its [design](INFERENCE.md). |
-| Compiler plugins | [plugins](../compiler/plugins) has a package for each plugin that is rewritten: Parcelize so far. A package gets plain descriptions of the classes and returns Kotlin code and errors. Files with the plugins' names in check and codegen describe the classes and use the result. |
+| Compiler plugins | [plugins](../compiler/plugins) has a package for each plugin that is rewritten: Parcelize and Compose so far. A package gets plain descriptions of the program. Parcelize returns Kotlin code and errors. Compose returns what to do and a list of steps, which codegen turns into instructions. Files with the plugins' names in check and codegen describe the program and use the result. |
 | JVM output | [codegen](../compiler/codegen), [classfile](../compiler/classfile) and [inline](../compiler/inline), which copies inline function bodies into their callers |
 | Libraries on the class path | [classpath](../compiler/classpath) indexes JARs and the JDK. [jvm](../compiler/jvm) reads the declarations of class files, and [classfile](../compiler/classfile) hands them to the packages that still use the shared heap. [metadata](../compiler/metadata) reads and writes Kotlin metadata, and [kmeta](../compiler/kmeta) hands it to the packages that still use the shared heap. [javasrc](../compiler/javasrc) reads Java source files. |
 | Language settings | [langfeat](../compiler/langfeat) lists language features and their versions. [mavenver](../compiler/mavenver) orders Maven versions. |
@@ -130,6 +131,7 @@ python3 -m unittest discover -s tools/apps
 python3 tools/build_blood.py
 python3 tools/build_blood.py --tests
 python3 tools/compare_cases.py
+python3 tools/compare_programs.py
 python3 tools/compare_generated.py
 python3 tools/compare_kotlin.py "${KOTLIN_SOURCE:?}"
 python3 tools/compare_packages.py
@@ -142,7 +144,7 @@ Skipped checks aren't passed ones: a push seconds before the mark can leave the 
 Then mark it as a draft and as ready again.
 
 CI also answers whether a change alters the output. The job `programs` records
-the exit code, messages and class files of all 19,900 compiles in the three
+the exit code, messages and class files of about 24,000 compiles in the
 program suites and compares them with those of the commit of main that the pull
 request is merged into. Its summary says `identical` or lists what differs, and
 the artifact `output-differences` has the messages and disassembled classes in
@@ -155,6 +157,13 @@ gh workflow run outputs.yml -f old=main -f new=BRANCH
 
 A record is kept for 14 days under the name of the compiler's sources, so a
 commit is only built and run once.
+
+[compare_programs.py](../tools/compare_programs.py) compiles the programs in
+[testdata](../tests/fixtures/testdata), of which kotlinc made the outputs once:
+those that print something, those with errors, libraries that either compiler
+made for a program of the other, and warnings about Java's annotations. Name a
+kind or the start of a program's name to run only those, as in
+`python3 tools/compare_programs.py klib errors/smart`.
 
 [compare_generated.py](../tools/compare_generated.py) writes 3,000 random
 statements from a fixed seed, about number literals, branches, overloads and
@@ -171,10 +180,10 @@ python3 tools/compare_generated.py --seed 2 --count 20000 --trees 4000 --base OL
 ```
 
 Run `blood lint` separately and inspect all warnings. To focus on a
-package, use a command such as `python3 tools/compare_packages.py cmd/kc`.
+package, use a command such as `python3 tools/compare_packages.py internal/inline`.
 Run `python3 tools/compare_packages.py filetree` to check directory
 traversal, wildcard expansion, links, copies, file handles, environment
-snapshots, JVM child processes, ZIP and zlib streams and JSON messages.
+snapshots, JVM child processes, ZIP and zlib streams.
 The full run includes these tests in addition to the 23 original packages.
 It also tests interop and sharding. A missing dependency that causes another skip fails the
 comparison. The [frozen results](../tests/baseline) hold each package

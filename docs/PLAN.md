@@ -165,6 +165,8 @@ package. CI fails when a package gets more of them, unless others lose as many.
      Tables that also know symbols go by where the record or the symbol is.
    - [x] Copy and walk trees by the kind of node, without reflection. [parts.blood](../compiler/syntax/parts.blood) lists
      what each kind of record holds.
+   - [x] The functions of `compiler/syntax`, in native Blood. The writes of single fields in
+     [types.blood](../compiler/syntax/types.blood) follow package by package.
 5. [x] Turn the package variables into Blood constants. That removes the
    startup data. The heap's layout depends on it.
    - [x] The name tables of the checker and the other packages

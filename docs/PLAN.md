@@ -30,7 +30,7 @@ kind of branch and number literal has rules of its own. The work now goes in
 this order:
 
 1. [x] **Safety net.** CI runs the checks, Kotlin conformance, the small
-   programs, the package tests and 3,030 generated programs on every pull
+   programs, the native tests and 3,030 generated programs on every pull
    request. `tools/check.py` runs the whole check before a merge.
 2. [ ] **Native inference on K2's design.** Rebuild type inference in native
    Blood, following JetBrains' K2: `if`, `when`, `try` and `?:` are ordinary
@@ -79,11 +79,11 @@ release wait until it is done.
 
 ### Until no Go is left
 
-Go is gone when `compiler/typeid` is deleted, `rt/` holds nothing that
-imitates Go, no code uses `rt.Iface`, and no record is read and written
-field by field at offsets (`rt.Field`). Reads take the whole record now,
-`p.get().Name`, and only writes still go to an offset. `rt.Map`, `rt.Slice`, `rt.Str`,
-`rt.Func` and `compiler/gen` are gone.
+Go is gone when `rt/` holds nothing that imitates Go, no code uses `rt.Iface`,
+and no record is read and written field by field at offsets (`rt.Field`).
+Reads take the whole record now, `p.get().Name`, and only writes still go to an
+offset. `rt.Map`, `rt.Slice`, `rt.Str`, `rt.Func`, `compiler/gen` and
+`compiler/typeid` are gone.
 
 The name `rt.Go` is gone too, but not what it stood for: nearly every function
 still needs the shared memory of the arena, and says so with
@@ -94,9 +94,8 @@ each part has one owner:
 | Part | Lines | Order |
 | --- | ---: | --- |
 | Runtime: `rt`, `parallel`, the server | 12,500 | Now. Its first step also removes 20,000 lines of bookkeeping from the other packages. |
-| Type numbers: `typeid` | 10 | Now |
 | Library packages: the small ones, `classfile`, `classpath`, `javasrc`, `types`, `driver`, `cmd` | 53,000 | Now, from the leaves up |
-| Test tools: `bench/inference`, `harness`, `classfile_test` | 5,000 | Now, after a shared proof in CI |
+| Test tools: `bench/inference`, `harness`, `classfile_test` | 5,000 | Done |
 | Syntax tree: `syntax`, `psi`, `lower` | 28,000 | After the switch to one parser |
 | Checks of declarations in `check` | 47,000 | After the open fixes |
 | Inference and calls in `check` | most of the rest | After the switch of literals and branches |
@@ -129,18 +128,14 @@ when its callers are written without the Go runtime:
 | Callbacks (`rt.Func`) of the checks, inference, `types`, `classpath`, `classfile`, `codegen`, `parallel`, threads and tests | Tables and type numbers | done |
 | Callbacks in tests of the driver, which small programs replace | Driver | done |
 | Streams and formatted text | Library packages | done |
-| Files and errors | Library packages | open |
+| Files and errors | Library packages | open, only in the translated tests of `classpath` and `javasrc`, and in the file helpers of tests in `host` |
 | [Variables of the process](../compiler/process/variables.blood) | Tables and type numbers | done |
-| The type numbers of errors, the only ones left | Library packages | open |
+| Type numbers | Tables and type numbers | done |
 
 [go_left.py](../tools/go_left.py) counts the uses of the Go runtime in each
 package. CI fails when a package gets more of them, unless others lose as many.
 
 ### Mechanical leftovers
-
-| Where | What is left |
-| --- | --- |
-| `typeid/ids.blood` | Which of three kinds an error is. `failures.text_of` gives its text. |
 
 1. [x] Name the `anon` structs after what they hold.
 2. [x] Call the function directly where an interface table has one case or one
@@ -175,14 +170,8 @@ package. CI fails when a package gets more of them, unless others lose as many.
    - [x] The constants of `types.Type`, such as `types.IntType`
    - [x] The lists of types that can be compared and hashed
    - [x] Reflection over trees, and the type table
-6. [ ] Remove the type numbers that then have no use. Only errors still have one (`rt.Iface`):
-
-   | Where | What they hold | Owner |
-   | --- | --- | --- |
-   | `types`, `parallel.Answer` | The body of an inline function, or an error | Library packages |
-   | `host`, `files`, `disk`, `archive`, `failures`, `syntax`, `psi`, `inline` | Errors, most of them in tests | Library packages |
-   | `driver` | Errors in tests | Driver |
-   | `parallel.Pool` | What is used again | Runtime |
+6. [ ] Remove the type numbers that then have no use. They are gone. What is left is `rt.Iface`, an error or none,
+   in translated tests of `classpath` and `javasrc` and in the file helpers of tests in `host`. No code of the compiler uses it.
 
 7. [x] Deferred calls, together with panics. A panic ends the process, or in
    code generation the compile, without running what was deferred. Nothing
@@ -319,7 +308,7 @@ the declarations, describes each one to the rules and reports what they return.
 
 ### The checks that follow control flow
 
-Another 52,800 lines of `check` follow control flow, compute constants and handle
+Another 58,300 lines of `check` follow control flow, compute constants and handle
 classes and names inside expressions. They are rewritten the same way, with one
 or more pull requests for each row.
 
@@ -336,7 +325,7 @@ or more pull requests for each row.
 | 9 | `when`, `exceptions`, `equality` | 2,583 | yes |
 | 10 | `stmt` | 4,007 | yes |
 | 11 | `context`, `dsl`, `subtype` | 3,749 | yes |
-| 12 | `receiver` | 2,796 | yes, but for `takeTypes` and which member comes before a value, which #233 changes |
+| 12 | `receiver` | 2,796 | yes |
 | 13 | `expr`, `memberexpr` | 3,288 | yes |
 | 14 | `typecheck`: checks for a type, casts, smart casts | 1,585 | yes |
 | 15 | `operator`, `binary`: operators, ranges, elvis, compound assignments | 2,945 | yes |
@@ -346,14 +335,19 @@ or more pull requests for each row.
 | 19 | In `lambda`: the check of the inputs, the body and the result type | 785 | yes |
 | 20 | In `lambda`: captures and function types | 252 | yes |
 | 21 | In `call`: calls without type parameters | 1,042 | yes |
+| 23 | In `lambda`: when the lambdas of a call are checked, with which types, and what their results say | 1,175 | yes |
 | 24 | In `lambda`: the inference of builders from the bodies of their lambdas | 1,511 | yes |
 | 22 | In `call`: the most specific candidate | 1,444 | yes |
 | 23 | In `call`: written arguments, unresolved references and the functions of a name | 1,087 | yes |
 | 24 | In `call`: arguments and receivers that don't fit, suspend conversions | 921 | yes |
 | 25 | `layer`, `unitelvis` | 141 | yes |
 | 26 | `branches`, `branchlambda` | 531 | yes |
+| 27 | `collectionliteral`: collection literals | 2,047 | yes |
+| 28 | `ela`: overloads by what lambdas return | 856 | yes |
+| 29 | In `call`: captured and projected type arguments, the constraint of an argument | 644 | yes |
+| 30 | In `call`: the choice of the function and the constraints of its arguments | 1,960 | yes, nothing is left in `call` and `lambda` |
 
-The other 93,200 lines resolve calls, types and expressions or belong to
+The other 87,700 lines resolve calls, types and expressions or belong to
 plugins. Calls and types are part of the new inference, step 2 above. The plugins
 move into packages of their own.
 
@@ -381,6 +375,8 @@ for the new one, but for builder inference (`pcla`, `builder_systems`,
 | 12 | the written type arguments and their bounds in `call` | yes |
 | 13 | `postponed`: the order of lambdas, their expected function types and calls in branches | yes |
 | 22 | `warn_paramname` | yes |
+| 25 | in `call`: which candidates take the arguments, and the mismatches that all share | yes |
+| 26 | in `lambda`: lambdas and function values for functional interfaces as parameters | yes |
 
 ## Known gaps
 
@@ -413,13 +409,25 @@ that returns one. None has a fix planned yet.
   an object, and calls that function: `ClassFormatError`.
 - `null as T` with a `Comparable` for a reified `T` says "non-null type
   java.lang.Comparable" where JetBrains' says "kotlin.Comparable".
-- An object in an inline function keeps a `T` that isn't `reified` in its generic
-  superclass, `Base<T>`, where JetBrains' has the caller's type. So does a
-  `reified` one that is passed on through three modules, or in a lambda with a
-  class of its own. Only reflection sees it.
-- The other way around, an object has the caller's type for a `reified` `T` that
-  only its members' signatures name, or that is really the `T` of the class
-  around the inline function, where JetBrains' keeps `T`.
+- An object in an inline function keeps `T` in its generic superclass, `Base<T>`,
+  where JetBrains' has the caller's type, if the function has no `reified` type
+  parameter and the object takes a lambda of the call and has another class in its code,
+  or takes only a lambda that is an omitted argument. So does a `reified` one that is passed on
+  through three modules, and an object of a library's inline function that is called in
+  another object or lambda of the inline function. In an inline function of a value
+  class, the class's own `T` stays. Only reflection sees it.
+- The other way around, it has the caller's type where JetBrains' keeps `T` if the
+  inline function is one of a value class or an interface.
+- Some class files for copied code differ from JetBrains' where only reflection
+  and debuggers look. An omitted lambda argument of a library's inline function
+  uses the library's class, where JetBrains' inlines it. `itemsIndexed` without a
+  key makes four classes instead of three. The copy of `map`'s collector has a
+  `Signature` on `emit`. A copy in a property's initializer is named
+  `X$prop$$inlined$map$1` and not `X$special$$inlined$map$1`. Copies
+  of suspend lambdas have no `v = 2` in `@DebugMetadata`. The class made of `Test { ... }`,
+  for a `fun interface Test<T>`, has no generic signatures.
+- The copy of an object also keeps `T` if it comes from an `inline` getter of a
+  library's property, which is called and not copied.
 - A branch whose value isn't used can miss a check. With `null` or a value of
   the wrong class, JetBrains' throws and ours goes on. It happens when the call
   ends an `if`, `when` or `try` inside another branch, when it is a generic
@@ -790,6 +798,12 @@ that returns one. None has a fix planned yet.
 - A type that needs an opt-in isn't reported where it is an inferred type
   argument, as for `l.forEach { }` on a list of that type.
 
+**Other order of messages**
+
+- Ours prints all warnings before the errors, and the common sources first.
+  JetBrains' sorts all messages by place, and the files by path. The cases with
+  `OTHER ORDER` name the reason.
+
 **Repeated warnings**
 
 - In a loop over the program's own map class whose `entries` has a type that
@@ -833,7 +847,7 @@ run them again and never use their results to tune the compiler.
 
 Run focused tests during development. Before shipping a change to shared
 compiler behavior, run everything in the [verification guide](INDEPENDENCE.md#verification):
-native tests, workspace check, lint, both builds, all 23 packages, the
+native tests, workspace check, lint, the build, the
 eight Kotlin reports, the [small programs](../tests/cases) and the
 [server checks](RUNTIME.md#server-checks). Then build the
 [nine apps](APPS.md) and compare each test with the
@@ -853,9 +867,8 @@ enough.
 
 The [Linux workflow](../.github/workflows/ci.yml) runs the native tests, the
 workspace check and the Python tests on every pull request and on `main`. It
-also builds the compiler and its test runner and compares all 19,348 of
-JetBrains' cases, the small programs, the generated ones and the package
-tests with their baselines. A changed row fails the check, better or worse. Changes to
+also builds the compiler and compares all 19,348 of JetBrains' cases, the
+small programs and the generated ones with their baselines. A changed row fails the check, better or worse. Changes to
 documentation alone don't start it.
 
 A run takes three and a half minutes (eleven runner minutes) when the binaries

@@ -1,0 +1,538 @@
+/// Tests that read the metadata of the Kotlin standard library.
+namespace metadata
+
+priv fn open_stdlib() -> classpath.Path needs { arena.Memory } fails { failures.Failure } {
+    classpath.open(arena.Bytes {}, 0, arena.Row.of<arena.Bytes>([classpath.find_stdlib()?]), arena.Row<arena.Bytes> {})?
+}
+
+priv fn unreadable(e: archive.Error) -> failures.Failure needs { arena.Memory } { failures.Failure.joined([e.message()]) }
+
+/// The class files of the standard library that Kotlin's compiler made, but for those of its versions.
+priv fn stdlib_classes() -> Vec<library.JavaClass> needs { arena.Memory } fails { failures.Failure } {
+    let classes: Vec<library.JavaClass> = []
+    let path = classpath.find_stdlib()?
+    let jar = archive.Archive.open(path.view()) catch { e => fail unreadable(e) }
+    defer { jar.close() }
+    for entry in jar.directory.entries {
+        let name = jar.directory.name(entry)
+        if !name.ends_with(".class") || name.starts_with("META-INF/") { continue }
+        let data = jar.read(entry) catch { e => fail unreadable(e) }
+        let class = library.JavaClass.read(archive.heap_bytes(data).view()) catch { _ => fail failures.Failure.of("${std.text.from_utf8_lossy(name)} can't be read") }
+        if class.kotlin is .Some(_) { classes.push(class) }
+    }
+    classes
+}
+
+/// What a class file's metadata declares. A class has itself and its members, a facade only those.
+priv struct Contents {
+    out: Declarations
+    class: Option<Class> = .None
+    constructors: Vec<Constructor> = []
+    functions: Vec<Function> = []
+    properties: Vec<Property> = []
+    aliases: Vec<TypeAlias> = []
+    /// The module that a facade names.
+    module: Text = Text {}
+}
+
+/// Reads what a class file declares, or nothing if it's of a lambda or another class without declarations.
+priv fn contents_of(k: library.KotlinData) -> Option<Contents> needs { arena.Memory } fails { DecodeError } {
+    let data = [part.view() for part in k.data.view()]
+    let strings = [text.view() for text in k.strings.view()]
+    let out = Declarations.new()
+    match k.kind {
+        1 => {
+            let class = read_class(data, strings, mut out)?
+            .Some(out.contents(class))
+        }
+        2 | 5 => {
+            let package = read_package(data, strings)?
+            let all = package.view().read_all(mut out)?
+            .Some(Contents { out: move out, functions: move all.functions, properties: move all.properties, aliases: move all.aliases, module: all.module })
+        }
+        _ => .None
+    }
+}
+
+priv fn Declarations.contents(move d: Declarations, class: Class) -> Contents {
+    let (constructors, functions) = (class.constructors.of(d.constructors).to_vec(), class.functions.of(d.functions).to_vec())
+    let properties = class.properties.of(d.properties).to_vec()
+    Contents { class: .Some(class), constructors: move constructors, functions: move functions, properties: move properties, out: move d }
+}
+
+/// The contents of a class of the standard library, which has some.
+priv fn load_contents(path: classpath.Path, name: str) -> Contents needs { arena.Memory } fails { failures.Failure } {
+    let class = path.class(std.bytes.of_str(name)) ?? { fail failures.Failure.of("$name isn't there") }
+    let data = class.get().kotlin ?? { fail failures.Failure.of("$name has no metadata") }
+    let read = contents_of(data.get()) catch { _ => fail failures.Failure.of("The metadata of $name can't be read") }
+    read ?? { fail failures.Failure.of("$name declares nothing") }
+}
+
+priv fn Contents.functions_of(c: Contents, name: str) -> Vec<Function> { [f for f in c.functions if c.out.shown(f.name) == name] }
+
+/// The class of a type, or `T` for a type parameter.
+priv fn Contents.type_name(c: Contents, typ: Option<arena.Id<Type>>) -> str {
+    let .Some(id) = typ else { return "nothing" }
+    let typ = id.of(c.out.types)
+    if typ.class.is_empty() { c.out.shown(typ.param_name) } else { c.out.shown(typ.class) }
+}
+
+/// Decodes the metadata of every class in the standard library and checks that the JVM signature of each function,
+/// constructor and property accessor names a method of the class file, and that every type parameter that a declaration
+/// uses is in scope.
+priv fn check_signatures(mut problems: Vec<str>) needs { arena.Memory } fails { failures.Failure } {
+    let read = 0u64
+    for class in stdlib_classes()? {
+        let file = std.text.from_utf8_lossy(class.name.view())
+        let data = class.kotlin ?? { continue }
+        let contents = contents_of(data.get()) catch { _ => fail failures.Failure.of("The metadata of $file can't be read") }
+        let c = contents ?? { continue }
+        read += 1
+        c.check_methods(file, library.Methods.of(class), mut problems)
+        c.check_type_parameters(file, mut problems)
+    }
+    if read < 500 { problems.push("decoded $read classes, want at least 500") }
+}
+
+test "the metadata of the library names methods and type parameters that exist" {
+    provide { std.Unsafe, rt.C } {
+        let t = rt.boot("", process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare_libraries()
+            let problems: Vec<str> = []
+            check_signatures(mut problems)?
+            assert problems[0..std.num.min(problems.len(), 20)] == []
+        }
+    }
+}
+
+priv fn Contents.check_methods(c: Contents, file: str, methods: library.Methods, mut problems: Vec<str>) needs { arena.Memory } {
+    let wanted = [f.signature for f in c.functions]
+    let is_annotation = c.class is .Some(class) && ClassKind.of(class.flags) == .Annotation
+    // Annotation classes have constructors only in Kotlin.
+    if !is_annotation { for k in c.constructors { wanted.push(k.signature) } }
+    for p in c.properties {
+        if p.getter is .Some(getter) { wanted.push(getter) }
+        if p.setter is .Some(setter) { wanted.push(setter) }
+    }
+    for s in wanted {
+        if methods.find(c.out.texts.of(s.name), c.out.texts.of(s.descriptor)) is .None {
+            problems.push("$file: ${c.out.shown(s.name)}${c.out.shown(s.descriptor)} not found")
+        }
+    }
+}
+
+priv fn Contents.check_type_parameters(c: Contents, file: str, mut problems: Vec<str>) {
+    let outer: Vec<i32> = []
+    let name = file.clone()
+    if c.class is .Some(class) {
+        name = c.out.shown(class.name)
+        // Anonymous objects copied from inline functions keep the original's metadata.
+        if name.replace(".", "$$") != file && !file.contains("$$$$inlined") { problems.push("$file: metadata names class $name") }
+        // An inner class may use the type parameters of the outer ones.
+        if class.has(CLASS_INNER) { return }
+        for p in class.type_params.of(c.out.type_params) { outer.push(p.id) }
+        c.check_types(name, outer, class.type_params, [.Some(id) for id in class.supers.of(c.out.type_ids)], mut problems)
+    }
+    // Local and anonymous classes may use those of the function that declares them.
+    if is_in_local_class(name) { return }
+    for f in c.functions {
+        let types = param_types(f.params.of(c.out.params))
+        types.push(f.receiver)
+        types.push(f.result)
+        c.check_types("$name.${c.out.shown(f.name)}", outer, f.type_params, types, mut problems)
+    }
+    for k in c.constructors { c.check_types("$name.<init>", outer, arena.List {}, param_types(k.params.of(c.out.params)), mut problems) }
+    for p in c.properties { c.check_types("$name.${c.out.shown(p.name)}", outer, p.type_params, [p.receiver, p.typ], mut problems) }
+}
+
+/// Whether a name has a dollar before a digit.
+priv fn is_in_local_class(name: str) -> bool {
+    for i in 1..name.len() { if name.byte(i - 1) == '$' && name.byte(i) >= '0' && name.byte(i) <= '9' { return true } }
+    false
+}
+
+priv fn Contents.check_types(c: Contents, place: str, outer: Vec<i32>, own: arena.List<TypeParam>, types: Vec<Option<arena.Id<Type>>>, mut problems: Vec<str>) {
+    if is_in_local_class(place) { return }
+    let known = outer.clone()
+    for p in own.of(c.out.type_params) { known.push(p.id) }
+    for typ in types { c.check_type(place, known, typ, mut problems) }
+    for p in own.of(c.out.type_params) { for bound in p.bounds.of(c.out.type_ids) { c.check_type(place, known, .Some(bound), mut problems) } }
+}
+
+priv fn Contents.check_type(c: Contents, place: str, known: Vec<i32>, typ: Option<arena.Id<Type>>, mut problems: Vec<str>) {
+    let .Some(id) = typ else { return }
+    let typ = id.of(c.out.types)
+    if typ.class.is_empty() && !known.contains(typ.param) { problems.push("$place: type parameter ${typ.param} (${c.out.shown(typ.param_name)}) not in scope") }
+    for arg in typ.args.of(c.out.type_args) { c.check_type(place, known, arg.typ, mut problems) }
+    c.check_type(place, known, typ.upper, mut problems)
+}
+
+priv fn check_functions(mut problems: Vec<str>) needs { arena.Memory } fails { failures.Failure } {
+    let path = open_stdlib()?
+    defer { path.close() }
+    let console = load_contents(path, "kotlin/io/ConsoleKt")?
+    let descriptors = [console.out.shown(f.signature.descriptor) for f in console.functions_of("println")]
+    for wanted in ["(Ljava/lang/Object;)V", "(I)V", "()V"] {
+        if !descriptors.contains(wanted) { problems.push("println overloads: ${std.text.join(descriptors, " ")}, without $wanted") }
+    }
+    let collections = load_contents(path, "kotlin/collections/CollectionsKt___CollectionsKt")?
+    let maps = [f for f in collections.functions_of("map") if collections.type_name(f.receiver) == "kotlin/collections/Iterable"]
+    if maps.len() != 1 { fail failures.Failure.of("${maps.len()} functions Iterable<T>.map") }
+    check_map(collections, maps[0], mut problems)?
+    for f in collections.functions_of("joinToString") {
+        let separator = f.params.at(collections.out.params, 0)
+        if collections.out.shown(separator.name) != "separator" || !separator.has(PARAM_DEFAULT) {
+            problems.push("joinToString's separator: ${collections.out.shown(separator.name)}, flags ${separator.flags}")
+        }
+    }
+    // apply's block is a function type with a receiver: T.() -> Unit.
+    let standard = load_contents(path, "kotlin/StandardKt__StandardKt")?
+    let apply = standard.functions_of("apply")
+    if apply.len() != 1 { fail failures.Failure.of("${apply.len()} functions apply") }
+    let block = apply[0].params.at(standard.out.params, 0).typ
+    if standard.type_name(block) != "kotlin/Function1" || !(block is .Some(id) && id.of(standard.out.types).extension_function) {
+        problems.push("apply's parameter: a ${standard.type_name(block)}")
+    }
+    let lists = load_contents(path, "kotlin/collections/CollectionsKt__CollectionsKt")?
+    let has_vararg = lists.functions_of("listOf").any({ f =>
+        let params = f.params.of(lists.out.params)
+        params.len() == 1 && params[0].vararg is .Some(_) && lists.type_name(params[0].typ) == "kotlin/Array"
+    })
+    if !has_vararg { problems.push("listOf(vararg elements: T) not found") }
+}
+
+test "functions of the library have their types, parameters and flags" {
+    provide { std.Unsafe, rt.C } {
+        let t = rt.boot("", process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare_libraries()
+            let problems: Vec<str> = []
+            check_functions(mut problems)?
+            assert problems[0..std.num.min(problems.len(), 20)] == []
+        }
+    }
+}
+
+priv fn check_map(c: Contents, map: Function, mut problems: Vec<str>) needs { arena.Memory } fails { failures.Failure } {
+    if !map.has(FUNCTION_INLINE) || map.type_params.len != 2 || map.params.len != 1 {
+        fail failures.Failure.of("map: flags ${map.flags}, ${map.type_params.len} type parameters, ${map.params.len} parameters")
+    }
+    let .Some(receiver) = map.receiver else { fail failures.Failure.of("map has no receiver") }
+    let element = map.type_params.at(c.out.type_params, 0)
+    let argument = receiver.of(c.out.types).args.at(c.out.type_args, 0).typ
+    if !(argument is .Some(id) && id.of(c.out.types).param == element.id) || c.out.shown(element.name) != "T" { problems.push("map's receiver is not Iterable<T>") }
+    let .Some(transform) = map.params.at(c.out.params, 0).typ else { fail failures.Failure.of("map's parameter has no type") }
+    let typ = transform.of(c.out.types)
+    let is_function = c.out.shown(typ.class) == "kotlin/Function1" && !typ.extension_function
+    if !is_function || typ.args.len != 2 || typ.args.at(c.out.type_args, 0).projection != INVARIANT {
+        problems.push("map's parameter: a ${c.out.shown(typ.class)} with ${typ.args.len} arguments")
+    }
+    let .Some(result) = map.result else { fail failures.Failure.of("map has no result") }
+    let typ = result.of(c.out.types)
+    if c.out.shown(typ.class) != "kotlin/collections/List" || typ.nullable { problems.push("map returns ${c.out.shown(typ.class)}") }
+    let signature = "${c.out.shown(map.signature.name)}${c.out.shown(map.signature.descriptor)}"
+    if signature != "map(Ljava/lang/Iterable;Lkotlin/jvm/functions/Function1;)Ljava/util/List;" { problems.push("map's JVM signature: $signature") }
+}
+
+priv fn check_module(mut problems: Vec<str>) needs { arena.Memory } fails { failures.Failure } {
+    let path = open_stdlib()?
+    defer { path.close() }
+    let out = Declarations.new()
+    let module = read_module(path.resource(arena.text("META-INF/kotlin-stdlib.kotlin_module"))?.view(), mut out) catch { _ => fail failures.Failure.of("The module can't be read") }
+    let parts = shown_parts(module)
+    for wanted in [
+        "kotlin.collections: kotlin/collections/CollectionsKt___CollectionsKt kotlin/collections/CollectionsKt", "kotlin.io: kotlin/io/ConsoleKt ",
+    ] {
+        if !parts.contains(wanted) { problems.push("The module has ${parts.len()} parts, without '$wanted'") }
+    }
+    let found = false
+    for p in module.packages {
+        for part in p.parts {
+            for class in [part.class.view_of(), part.facade.view_of()] {
+                if !class.is_empty() && path.class(class) is .None { problems.push("${std.text.from_utf8_lossy(class)} isn't on the class path") }
+            }
+            if p.name != b"kotlin.collections" { continue }
+            // kotlin.collections.ArrayList is a type alias in one of them.
+            let c = load_contents(path, std.text.from_utf8_lossy(part.class))?
+            for a in c.aliases {
+                if c.out.shown(a.name) == "ArrayList" { found = c.type_name(a.expanded) == "java/util/ArrayList" && a.type_params.len == 1 }
+            }
+        }
+    }
+    if !found { problems.push("typealias ArrayList<E> = java.util.ArrayList<E> not found") }
+    if !module.optional.any({ c => out.shown(c.name) == "kotlin/js/JsName" }) {
+        problems.push("kotlin.js.JsName not among the ${module.optional.len()} optional annotations")
+    }
+}
+
+test "the module file names each part of the packages" {
+    provide { std.Unsafe, rt.C } {
+        let t = rt.boot("", process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare_libraries()
+            let problems: Vec<str> = []
+            check_module(mut problems)?
+            assert problems[0..std.num.min(problems.len(), 20)] == []
+        }
+    }
+}
+
+priv fn check_builtins(mut problems: Vec<str>) needs { arena.Memory } fails { failures.Failure } {
+    let path = open_stdlib()?
+    defer { path.close() }
+    let files = path.resource_names(arena.text(".kotlin_builtins"))
+    if !files.any_match({ f => f.is("kotlin/collections/collections.kotlin_builtins") }) { fail failures.Failure.of("no builtins of kotlin.collections") }
+    let out = Declarations.new()
+    let classes: Vec<Class> = []
+    for i in 0..files.len() {
+        let name = files.at(i).to_str()
+        let read = read_builtins(path.resource(arena.Bytes.of(name))?.view(), mut out) catch { _ => fail failures.Failure.of("$name can't be read") }
+        for c in read { classes.push(c) }
+    }
+    let .Some(list) = class_named(classes, out, "kotlin/collections/List") else { fail failures.Failure.of("no kotlin.collections.List among ${classes.len()} classes") }
+    if ClassKind.of(list.flags) != .Interface || list.type_params.len != 1 || list.type_params.at(out.type_params, 0).variance != OUT {
+        fail failures.Failure.of("List: flags ${list.flags}, ${list.type_params.len} type parameters")
+    }
+    let supers = [out.class_name(.Some(id)) for id in list.supers.of(out.type_ids)]
+    if supers != ["kotlin/collections/Collection"] { problems.push("List's supertypes: ${std.text.join(supers, ", ")}") }
+    let element = list.type_params.at(out.type_params, 0).id
+    let has_get = list.functions.of(out.functions).any({ f =>
+        let params = f.params.of(out.params)
+        let takes_int = params.len() == 1 && out.class_name(params[0].typ) == "kotlin/Int"
+        takes_int && out.shown(f.name) == "get" && f.has(FUNCTION_OPERATOR) && f.result is .Some(id) && id.of(out.types).param == element
+    })
+    if !has_get { problems.push("operator fun get(index: Int): E not found") }
+    if !list.properties.of(out.properties).any({ p => out.shown(p.name) == "size" }) { problems.push("List.size not found") }
+    if !(class_named(classes, out, "kotlin/collections/Map.Entry") is .Some(entry) && entry.type_params.len == 2) { problems.push("Map.Entry is not there or has no two type parameters") }
+    let .Some(int) = class_named(classes, out, "kotlin/Int") else { fail failures.Failure.of("Int not found") }
+    if !int.functions.of(out.functions).any({ f => out.shown(f.name) == "toLong" }) { problems.push("Int.toLong not found") }
+}
+
+test "the built-in classes have their members" {
+    provide { std.Unsafe, rt.C } {
+        let t = rt.boot("", process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare_libraries()
+            let problems: Vec<str> = []
+            check_builtins(mut problems)?
+            assert problems[0..std.num.min(problems.len(), 20)] == []
+        }
+    }
+}
+
+priv fn class_named(classes: [Class], out: Declarations, name: str) -> Option<Class> {
+    for c in classes {
+        if out.shown(c.name) == name { return .Some(c) }
+    }
+    .None
+}
+
+/// Decodes the metadata of every class and facade in the standard library, encodes it again, and checks that it decodes to
+/// the same declarations.
+priv fn check_round_trip(mut problems: Vec<str>) needs { arena.Memory } fails { failures.Failure } {
+    let failed = 0u64
+    for class in stdlib_classes()? {
+        let name = std.text.from_utf8_lossy(class.name.view())
+        let data = class.kotlin ?? { continue }
+        let contents = contents_of(data.get()) catch { _ => fail failures.Failure.of("The metadata of $name can't be read") }
+        let first = contents ?? { continue }
+        // kc doesn't encode context receivers.
+        if first.class is .None && first.functions.any({ f => f.contexts > f.context_params.len.to_i32() }) { continue }
+        let second = first.written_and_read() catch { _ => {
+            problems.push("$name can't be read after it was written")
+            continue
+        } }
+        let difference = first.difference(second)
+        if difference.is_empty() { continue }
+        failed += 1
+        if failed <= 10 { problems.push("$name: other $difference after it was written and read") }
+    }
+    if failed > 10 { problems.push("$failed classes and facades differ") }
+}
+
+test "what the library declares is the same after it was written and read" {
+    provide { std.Unsafe, rt.C } {
+        let t = rt.boot("", process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare_libraries()
+            let problems: Vec<str> = []
+            check_round_trip(mut problems)?
+            assert problems[0..std.num.min(problems.len(), 20)] == []
+        }
+    }
+}
+
+/// The texts start as those of `c`, as kotlinc writes some in another order: then equal texts have equal numbers.
+priv fn Contents.written_and_read(c: Contents) -> Contents fails { DecodeError } {
+    let out = Declarations.new()
+    for number in 1..c.out.texts.len() { out.texts.add(c.out.texts.numbered(number)) }
+    if c.class is .Some(class) {
+        let class = read_class_again(class, c.out, mut out)?
+        return out.contents(class)
+    }
+    let all = Facade { functions: c.functions.clone(), properties: c.properties.clone(), aliases: c.aliases.clone(), module: c.module }
+    let read = read_again(all, c.out, mut out)?
+    Contents { out: move out, functions: move read.functions, properties: move read.properties, aliases: move read.aliases, module: read.module }
+}
+
+/// The first kind of what differs, or "" if nothing does. Both are read in the same order and number their texts alike, so
+/// that equal declarations also have equal numbers.
+priv fn Contents.difference(c: Contents, other: Contents) -> str {
+    if c.out.texts.len() != other.out.texts.len() { return "texts" }
+    if c.out.types != other.out.types { return "types" }
+    if c.out.type_args != other.out.type_args { return "type arguments" }
+    if c.out.type_ids != other.out.type_ids { return "lists of types" }
+    if c.out.type_params != other.out.type_params { return "type parameters" }
+    if c.out.params != other.out.params { return "parameters" }
+    if c.out.requirements != other.out.requirements { return "requirements" }
+    if c.out.annotations != other.out.annotations { return "annotations" }
+    if c.out.annotation_args != other.out.annotation_args { return "annotation arguments" }
+    if c.out.values != other.out.values { return "values" }
+    if !(c.out.in_place == other.out.in_place && c.out.implies == other.out.implies && c.out.conditions == other.out.conditions && c.out.holds_in == other.out.holds_in) { return "contracts" }
+    if c.out.numbers != other.out.numbers { return "numbers" }
+    if c.out.names != other.out.names { return "names" }
+    if c.constructors != other.constructors { return "constructors" }
+    if c.functions != other.functions { return "functions" }
+    if c.properties != other.properties { return "properties" }
+    if c.aliases != other.aliases { return "aliases" }
+    if c.class != other.class { return "class" }
+    if c.module != other.module { return "module" }
+    ""
+}
+
+priv fn count_functions(part: library.KotlinPart) -> u64 needs { arena.Memory } {
+    let count = 0u64
+    for name in part.names() {
+        let (_, found) = part.functions_named(name.view())
+        count += found.len()
+    }
+    count
+}
+
+priv extern service Bodies {
+    @c_symbol("test_read_functions")
+    fn read_functions() -> std.ffi.CFn<u64>;
+}
+
+/// The metadata that the threads read, and how many functions each of them found.
+@derive(Copy)
+priv struct SharedPart { part: library.KotlinPart, found: arena.Row<u64> }
+
+@c_fn("test_read_functions")
+priv fn read_functions(at: u64) -> u64 {
+    provide { std.Unsafe, rt.C } {
+        let start = rt.load<parallel.Start>(at)
+        provide { rt.Thread.Live(start.block) } {
+            let shared = (rt.Ptr<SharedPart> { h: start.shared }).get()
+            shared.found.set(start.index, count_functions(shared.part))
+            start.group.finish()
+        }
+    }
+    0
+}
+
+priv fn check_threads() needs { arena.Memory, Bodies } fails { failures.Failure } {
+    let path = open_stdlib()?
+    defer { path.close() }
+    let class = path.class(b"kotlin/collections/CollectionsKt___CollectionsKt") ?? { fail failures.Failure.of("the class isn't there") }
+    let data = class.get().kotlin ?? { fail failures.Failure.of("the class has no metadata") }
+    let part = data.get().part() ?? { fail failures.Failure.of("the metadata can't be read") }
+    let shared = SharedPart { part: part, found: arena.Row.zeros<u64>(8) }
+    parallel.on_threads(8, Bodies.read_functions(), rt.Ptr.new(shared).h)
+    let count = count_functions(part)
+    assert count > 0 && shared.found.view().all({ found => found == count })
+}
+
+test "eight threads read all functions of a facade" {
+    provide { std.Unsafe, rt.C, Bodies } {
+        let t = rt.boot("", process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare_libraries()
+            check_threads()?
+        }
+    }
+}
+
+/// Decodes the return value statuses that kotlinc writes into the standard library's metadata, which it compiles with
+/// -Xreturn-value-checker=full: must-use but for those it marks @IgnorableReturnValue; and the returnsResultOf contracts of
+/// let and with, which are must-use but for their lambdas' results.
+priv fn check_return_values(mut problems: Vec<str>) needs { arena.Memory } fails { failures.Failure } {
+    let path = open_stdlib()?
+    defer { path.close() }
+    let standard = load_contents(path, "kotlin/StandardKt__StandardKt")?
+    for (name, status) in [("let", checks.ReturnValueStatus.MustUse), ("also", .Ignorable), ("TODO", .MustUse), ("repeat", .MustUse), ("takeIf", .MustUse)] { check_status(standard, name, status, mut problems) }
+    for (name, param) in [("let", 0i32), ("with", 1)] {
+        let found = standard.functions_of(name)
+        if !found.any({ f => f.contract.result_of.of(standard.out.numbers) == [param] && f.contract.returned.is_empty() }) {
+            problems.push("$name doesn't return the result of parameter $param")
+        }
+    }
+    let deque = load_contents(path, "kotlin/collections/ArrayDeque")?
+    check_status(deque, "addFirst", .MustUse, mut problems)
+    check_status(deque, "removeFirst", .Ignorable, mut problems)
+    if deque.constructors.is_empty() || deque.constructors[0].result_status() != .MustUse { problems.push("ArrayDeque's constructor isn't must-use") }
+    let sizes = [p.result_status() for p in deque.properties if deque.out.shown(p.name) == "size"]
+    if sizes.len() != 1 || sizes[0] != .MustUse { problems.push("ArrayDeque.size isn't must-use") }
+}
+
+test "functions of the library say whether their result may be ignored" {
+    provide { std.Unsafe, rt.C } {
+        let t = rt.boot("", process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare_libraries()
+            let problems: Vec<str> = []
+            check_return_values(mut problems)?
+            assert problems[0..std.num.min(problems.len(), 20)] == []
+        }
+    }
+}
+
+priv fn check_status(c: Contents, name: str, status: checks.ReturnValueStatus, mut problems: Vec<str>) needs { arena.Memory } {
+    if !c.functions_of(name).any({ f => f.result_status() == status }) { problems.push("$name doesn't have the return value status ${status.name()}") }
+}
+
+// What the other tests of the package also use.
+
+/// Texts as a class file has them, which writes a zero in two bytes.
+priv fn in_class_file(texts: [Vec<u8>]) -> Vec<Vec<u8>> {
+    let all: Vec<Vec<u8>> = []
+    for text in texts {
+        let bytes: Vec<u8> = []
+        for byte in text { if byte == 0 { bytes.push_bytes([0xc0, 0x80]) } else { bytes.push(byte) } }
+        all.push(move bytes)
+    }
+    all
+}
+
+priv fn views(texts: [Vec<u8>]) -> Vec<[u8]> from { texts } { [t.view_of() for t in texts] }
+
+fn read_again(p: Facade, d: Declarations, mut out: Declarations) -> Facade fails { DecodeError } {
+    let written = write_package(p, d)
+    let data = in_class_file(written.data)
+    let package = read_package(views(data), views(written.strings))?
+    package.view().read_all(mut out)?
+}
+
+priv fn read_class_again(c: Class, d: Declarations, mut out: Declarations) -> Class fails { DecodeError } {
+    let written = write_class(c, d)
+    let data = in_class_file(written.data)
+    read_class(views(data), views(written.strings), mut out)?
+}
+
+fn Declarations.shown(d: Declarations, text: Text) -> str { "${std.text.from_utf8_lossy(d.texts.of(text))}" }
+
+fn Declarations.class_name(d: Declarations, typ: Option<arena.Id<Type>>) -> str {
+    if typ is .Some(id) { d.shown(id.of(d.types).class) } else { "" }
+}
+
+/// Every part's class, with its facade behind it if it has one, by package.
+priv fn shown_parts(module: Module) -> Vec<str> {
+    let lines: Vec<str> = []
+    for p in module.packages {
+        for part in p.parts { lines.push("${shown_bytes(p.name)}: ${shown_bytes(part.class)} ${shown_bytes(part.facade)}") }
+    }
+    lines
+}
+
+priv fn shown_bytes(text: [u8]) -> str { std.text.from_utf8_lossy(text) }

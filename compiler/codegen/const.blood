@@ -12,13 +12,13 @@ priv enum ConstantRules {
 }
 
 /// The value of an expression that kotlinc folds in ordinary code.
-fn constant_of(x: rt.Iface) -> Option<constants.Constant> needs { arena.Memory } { ConstantRules.Folded.value(x, 0) }
+fn constant_of(x: syntax.Node) -> Option<constants.Constant> needs { arena.Memory } { ConstantRules.Folded.value(x, 0) }
 
 /// The value of a checked expression where Kotlin requires a constant.
-pub fn required_constant(x: rt.Iface) -> Option<constants.Constant> needs { arena.Memory } { ConstantRules.Required.value(x, 0) }
+pub fn required_constant(x: syntax.Node) -> Option<constants.Constant> needs { arena.Memory } { ConstantRules.Required.value(x, 0) }
 
 /// `depth` guards against a constant that refers to itself.
-priv fn ConstantRules.value(rules: ConstantRules, e: rt.Iface, depth: u64) -> Option<constants.Constant> needs { arena.Memory } {
+priv fn ConstantRules.value(rules: ConstantRules, e: syntax.Node, depth: u64) -> Option<constants.Constant> needs { arena.Memory } {
     if depth > 32 || e.is_nil() { return .None }
     match syntax.node(e) {
         .IntLit(x) => {
@@ -54,8 +54,11 @@ priv fn ConstantRules.value(rules: ConstantRules, e: rt.Iface, depth: u64) -> Op
 }
 
 priv fn ConstantRules.template(rules: ConstantRules, x: syntax.StringLitPtr, depth: u64) -> Option<constants.Constant> needs { arena.Memory } {
+    let parts = x.Parts().view()
+    // Without a copy, as a long text can be read in many places.
+    if parts.len() == 1 && parts[0].X.is_nil() { return .Some(.Text(arena.Bytes.of_text(parts[0].Lit))) }
     let text: Vec<u8> = []
-    for part in x.Parts().view() {
+    for part in parts {
         if part.X.is_nil() {
             text.push_bytes(part.Lit.raw())
         } else if syntax.node(part.X) is .NullLit(_) {
@@ -63,6 +66,7 @@ priv fn ConstantRules.template(rules: ConstantRules, x: syntax.StringLitPtr, dep
         } else {
             let value = rules.value(part.X, depth + 1) ?? { return .None }
             let shown = rules.shown(value, kind_of(type_of(part.X))) ?? { return .None }
+            if parts.len() == 1 { return .Some(.Text(shown)) }
             text.push_bytes(shown.view())
         }
     }
@@ -84,8 +88,8 @@ priv fn ConstantRules.variable(rules: ConstantRules, p: types.VarSymPtr, depth: 
 }
 
 priv fn ConstantRules.member(rules: ConstantRules, x: syntax.MemberPtr, depth: u64) -> Option<constants.Constant> needs { arena.Memory } {
-    let receiver = type_of(x.X())
-    if x.Prop().is_nil() && x.Name().is("length") && !x.Safe() && receiver.K == types.String && !receiver.N {
+    // `isInitialized` may have no receiver to have a type, as in `::p.isInitialized`.
+    if x.Prop().is_nil() && x.Name().is("length") && !x.Safe() && type_of(x.X()).K == types.String && !type_of(x.X()).N {
         let value = rules.value(x.X(), depth + 1) ?? { return .None }
         return if value is .Text(text) { .Some(.Whole(jvmstring.utf16_len(text.view()).to_i64())) } else { .None }
     }
@@ -113,7 +117,8 @@ priv fn ConstantRules.unary(rules: ConstantRules, x: syntax.UnaryPtr, depth: u64
     match x.Op() {
         syntax.MINUS => constants.unary(.UnaryMinus, value, from, if x.T_K() == types.Int { .Int } else { .Long })
         syntax.PLUS => .Some(value)
-        syntax.NOT => constants.unary(.Not, value, from, .Boolean)
+        // A class file can have a number other than 0 and 1 for a Boolean, which `not()` changes differently.
+        syntax.NOT => if value is .Whole(n) && from == .Boolean { .Some(.Whole(1 - n)) } else { .None }
         _ => .None
     }
 }
@@ -140,6 +145,9 @@ priv fn ConstantRules.binary(rules: ConstantRules, x: syntax.BinaryPtr, depth: u
         _ => {
             let holds: Option<bool> = if is_call {
                 call_compares(x.Op(), a, type_of(x.X()), b, type_of(x.Y()))
+            } else if left == .Boolean && x.Op() != syntax.EQ && x.Op() != syntax.NE {
+                // Only `compareTo` orders Booleans in ordinary code.
+                .None
             } else if left == .Text || right == .Text || type_of(x.X()).N || type_of(x.Y()).N || to.K != types.Bool {
                 .None
             } else {
@@ -215,9 +223,9 @@ priv fn ConstantRules.call(rules: ConstantRules, x: syntax.CallPtr, depth: u64) 
     let argument_type = to
     if x.Args().len() == 1 {
         let y = x.Args().at(0)
-        argument_type = type_of(y)
         argument = rules.value(y, depth + 1)
         if argument.is_none() && !(syntax.node(y) is .NullLit(_)) { return .None }
+        argument_type = type_of(y)
     }
     match syntax.node(x.Fun()) {
         .Member(m) => {
@@ -257,7 +265,7 @@ priv fn called_function(x: syntax.CallPtr, written: str) -> Option<constants.Fun
 
 /// The value of arithmetic of integer literals that is a Long because one is expected, as in `val n: Long = 2147483647 + 1`
 /// or `val n: Long = -(1 shl 31)`. kotlinc computes it with Ints, which overflow, and widens the result.
-fn widened_literal(e: rt.Iface) -> Option<i64> needs { arena.Memory } {
+fn widened_literal(e: syntax.Node) -> Option<i64> needs { arena.Memory } {
     let is_widened = match syntax.node(e) {
         .Unary(x) => x.T_K() == types.Long && !x.T_N() && x.Call().is_nil() && (x.Op() == syntax.MINUS || x.Op() == syntax.PLUS)
         .Binary(x) => x.T_K() == types.Long && x.OpType_K() == types.Long
@@ -269,9 +277,9 @@ fn widened_literal(e: rt.Iface) -> Option<i64> needs { arena.Memory } {
 
 /// The value of arithmetic of integer literals without a type of their own, as Ints: with operators, and with the functions
 /// for them, as in `2.plus(1)` or `1.shl(3)`.
-priv fn literal_int(e: rt.Iface, depth: u64) -> Option<i64> needs { arena.Memory } {
+priv fn literal_int(e: syntax.Node, depth: u64) -> Option<i64> needs { arena.Memory } {
     if depth > 64 { return .None }
-    let (f, left, right): (constants.Function, rt.Iface, Option<rt.Iface>) = match syntax.node(e) {
+    let (f, left, right): (constants.Function, syntax.Node, Option<syntax.Node>) = match syntax.node(e) {
         .IntLit(x) => return if x.Long() || x.Unsigned() { .None } else { .Some(constants.Kind.Int.wrap(x.Val())) }
         .Checked(x) => return literal_int(x.X(), depth + 1)
         .Unary(x) => {
@@ -304,7 +312,8 @@ priv fn literal_int(e: rt.Iface, depth: u64) -> Option<i64> needs { arena.Memory
             } else {
                 f is .Plus | .Minus | .Times | .Div | .Rem | .And | .Or | .Xor | .Shl | .Shr | .Ushr
             }
-            if !is_operator { return .None }
+            // These count as an operator in a call, which is one level more.
+            if !is_operator || f is .Plus | .Minus | .Times | .Div | .Rem && depth > 62 { return .None }
             (f, m.X(), if x.Args().len() == 0 { .None } else { .Some(x.Args().at(0)) })
         }
         _ => return .None
@@ -326,7 +335,7 @@ fn enum_name(x: syntax.MemberPtr) -> Option<arena.Bytes> needs { arena.Memory } 
 }
 
 /// The name of the enum entry that an expression reads, which may have another one from an import.
-priv fn enum_entry_name(e: rt.Iface) -> Option<arena.Bytes> needs { arena.Memory } {
+priv fn enum_entry_name(e: syntax.Node) -> Option<arena.Bytes> needs { arena.Memory } {
     let entry = match syntax.node(e) {
         .Ident(x) => if x.Sym().is_nil() && !x.Member().is_nil() { return enum_entry_name(x.Member().as_node()) } else { x.Sym() }
         .Member(x) => if x.Field().is_nil() { x.Prop() } else { x.Field() }
@@ -399,7 +408,7 @@ fn field_constant(c: classfile.ClassPtr, p: types.VarSymPtr) -> u16 needs { aren
 
 /// Whether an expression names an object, or a class for its companion object. Reading a constant through it doesn't
 /// evaluate it.
-fn names_object(e: rt.Iface) -> bool needs { arena.Memory } {
+fn names_object(e: syntax.Node) -> bool needs { arena.Memory } {
     match syntax.node(e) {
         .Ident(x) => !x.Object().is_nil() && x.Sym().is_nil()
         .Member(x) => !x.Object().is_nil()
@@ -409,7 +418,7 @@ fn names_object(e: rt.Iface) -> bool needs { arena.Memory } {
 
 /// Whether the initializer of a property is what its field has anyway, so that kotlinc doesn't store it: `null`, or a
 /// constant zero, `false` or `'\u0000'` for a primitive field, but not `-0.0`.
-fn is_default_value(p: types.VarSymPtr, init: rt.Iface) -> bool needs { arena.Memory } {
+fn is_default_value(p: types.VarSymPtr, init: syntax.Node) -> bool needs { arena.Memory } {
     if desc(types.FieldType(p)).len() != 1 { return syntax.node(init) is .NullLit(_) }
     if syntax.node(init) is .IntLit(literal) && literal.Unsigned() { return literal.Val() == 0 }
     if constant_of(init) is .Some(value) { value.is_zero() } else { false }

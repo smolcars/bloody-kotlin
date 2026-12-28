@@ -1,0 +1,174 @@
+/// `this`, with and without a label. The implicit receivers that it can mean are those of the lambdas and extension functions around.
+namespace check
+
+/// The `i`th implicit receiver, counted from the innermost one
+fn CheckerPtr.nth_receiver(c: check.CheckerPtr, i: i64) -> check.ImplicitRecvPtr needs { rt.Go } { check.ImplicitRecvPtr { h: rt.handle(c.recvs().addr(c.recvs().len() - 1 - i)) } }
+
+/// The `this` that code at `at` leaves out, for the implicit receiver `r`.
+pub fn recvThis(r: check.ImplicitRecvPtr, at: syntax.Pos) -> syntax.ThisPtr needs { rt.Go } {
+    let this = syntax.ThisPtr.new_(syntax.This { Recv: r.sym(), Implicit: true })
+    this.set_P(at)
+    this
+}
+
+/// The implicit receiver that `x` means, or nil if it's the instance of the class around. In the supertypes of an object expression or a local class, which has no instance yet, it's what `this` means around it.
+pub fn CheckerPtr.receiverFor(c: check.CheckerPtr, x: syntax.ThisPtr) -> check.ImplicitRecvPtr needs { rt.Go } {
+    let none = check.ImplicitRecvPtr {}
+    if x.Class() { return none }
+    if !x.Recv().is_nil() { return c.receiver_of(x.Recv()) }
+    let has_no_own = c.samThis() || c.cls().is_nil() && c.is_in_supertypes_of_object()
+    for i in 0..c.recvs().len() {
+        let r = c.nth_receiver(i)
+        if x.Label().is_empty() { return if r.outer() && !has_no_own { none } else { r } }
+        if x.Label().eq(r.label()) { return r }
+    }
+    none
+}
+
+/// The implicit receiver or context parameter whose value `variable` holds.
+priv fn CheckerPtr.receiver_of(c: check.CheckerPtr, variable: types.VarSymPtr) -> check.ImplicitRecvPtr needs { rt.Go } {
+    for i in 0..c.recvs().len() { if c.nth_receiver(i).sym() == variable { return c.nth_receiver(i) } }
+    for i in 0..c.ctxs().len() { if c.ctxs().at(i).sym == variable { return check.ImplicitRecvPtr { h: rt.handle(c.ctxs().addr(i)) } } }
+    check.ImplicitRecvPtr {}
+}
+
+/// Whether the code is that of the object which a composable lambda for a fun interface becomes (see `composableSAM`). There `this` means what it means around the lambda.
+pub fn CheckerPtr.samThis(c: check.CheckerPtr) -> bool needs { rt.Go } { !c.cls().is_nil() && c.cls().Anonymous() && syntax.node(c.cls().Decl()) is .ClassDecl(d) && d.SAM() }
+
+/// The class whose members the code can name alone. It's none in the object that a composable lambda becomes, where `toString()` is the one of the class around the lambda.
+pub fn CheckerPtr.ownCls(c: check.CheckerPtr) -> types.ClassSymPtr needs { rt.Go } { if c.samThis() { types.ClassSymPtr {} } else { c.cls() } }
+
+/// Whether several declarations with a receiver have the label, as an extension function and its class.
+pub fn CheckerPtr.ambiguousLabel(c: check.CheckerPtr, label: rt.Str) -> bool needs { rt.Go } { c.problem_of_label(label) == .Some(.AmbiguousLabel) }
+
+priv fn CheckerPtr.problem_of_label(c: check.CheckerPtr, label: rt.Str) -> Option<checks.ThisProblem> needs { rt.Go } {
+    let declarations = if c.is_label_of_classes(label) { 2i64 } else if !c.cls().is_nil() && label.eq(check.simpleName(c.cls())) { 1 } else { 0 }
+    let lambdas = 0i64
+    for i in 0..c.recvs().len() {
+        let r = c.recvs().at(i)
+        if !r.label.eq(label) { continue }
+        if syntax.node(r.owner) is .Lambda(_) { lambdas += 1 } else { declarations += 1 }
+    }
+    checks.ThisProblem.of_label(declarations, lambdas)
+}
+
+/// Whether the class and one around it whose instance the code can name have the label: `object A { object B { object A { this@A } } }`.
+priv fn CheckerPtr.is_label_of_classes(c: check.CheckerPtr, label: rt.Str) -> bool needs { rt.Go } {
+    let class = c.cls()
+    if class.is_nil() || !label.eq(check.simpleName(class)) { return false }
+    let is_inner = class.Inner()
+    let around = class.Outer()
+    while !around.is_nil() {
+        if label.eq(check.simpleName(around)) && (is_inner || around.Object()) { return true }
+        is_inner = is_inner && around.Inner()
+        around = around.Outer()
+    }
+    false
+}
+
+/// Checks `this` or `this@label`.
+pub fn CheckerPtr.thisExpr(c: check.CheckerPtr, x: syntax.ThisPtr) -> types.Type needs { rt.Go } {
+    if !x.Label().is_empty() && !x.Class() && x.Recv().is_nil() { c.check_label(x) }
+    // An object around the code that is a context argument (see `contextValue`)
+    if !x.Obj().is_nil() && x.Implicit() { return x.Obj().This() }
+    let r = c.receiverFor(x)
+    let object = c.object_in_header(x, r)
+    if !object.is_nil() {
+        x.set_Obj(object)
+        return object.This()
+    }
+    if !r.is_nil() { return c.type_of_receiver(x, r) }
+    let class = c.cls()
+    if class.is_nil() {
+        let header = c.staticCls()
+        return c.refuse_this(x, checks.ThisProblem.without_instance(x.Label().to_str(), if header.is_nil() { .None } else { .Some((check.simpleName(header).to_str(), header.Object())) }))
+    }
+    if !x.Label().is_empty() && !x.Label().eq(check.simpleName(class)) { return c.refuse_other_class(x) }
+    if x.Label().is_empty() && !x.Class() && c.samThis() { return c.refuse_this(x, .OutsideClass) }
+    c.captureThis()
+    let t = class.This()
+    let (narrowed, is_narrowed) = c.narrowedThis()
+    if !is_narrowed { return t }
+    x.set_Cast(check.needsCast(t, narrowed))
+    narrowed
+}
+
+priv fn CheckerPtr.check_label(c: check.CheckerPtr, x: syntax.ThisPtr) needs { rt.Go } {
+    let .Some(problem) = c.problem_of_label(x.Label()) else { return }
+    if problem != .RepeatedLabel {
+        c.refuse(x.P(), problem.error(), [x.Label().to_str()])
+        return
+    }
+    // At the `@`
+    let (name, text) = problem.error()
+    c.warning(syntax.Pos { Col: x.P().Col + 4, ..x.P() }, name, text)
+}
+
+priv fn CheckerPtr.refuse_this(c: check.CheckerPtr, x: syntax.ThisPtr, problem: checks.ThisProblem) -> types.Type needs { rt.Go } {
+    let values: Vec<str> = if problem == .UnknownLabel { [x.Label().to_str()] } else { [] }
+    c.refuse(x.P(), problem.error(), values)
+    types.InvalidType
+}
+
+/// Reports a label of no instance that the code has, where it has one. As in kotlinc, `this@Outer` has the type of `Outer` also in a nested class, which has no instance of it.
+priv fn CheckerPtr.refuse_other_class(c: check.CheckerPtr, x: syntax.ThisPtr) -> types.Type needs { rt.Go } {
+    let outers = c.inaccessibleOuters()
+    for i in 0..outers.len() {
+        let outer = outers.at(i)
+        if !x.Label().eq(check.simpleName(outer)) { continue }
+        c.refuse(x.P(), checks.ThisProblem.OuterOfNestedClass.error(), [outer.DisplayName().to_str()])
+        return outer.This()
+    }
+    // As K2 has it for `this@A` in an object expression in the header of `A`
+    let header = c.headerCls()
+    let is_in_header = !header.is_nil() && !header.Object() && x.Label().eq(check.simpleName(header))
+    c.refuse_this(x, if is_in_header { .BeforeSuperCall } else { .UnknownLabel })
+}
+
+/// The type of `x`, which means the implicit receiver `r`.
+priv fn CheckerPtr.type_of_receiver(c: check.CheckerPtr, x: syntax.ThisPtr, r: check.ImplicitRecvPtr) -> types.Type needs { rt.Go } {
+    if !x.Implicit() && syntax.node(r.owner()) is .Lambda(lambda) {
+        c.note_unknown_receiver(x, lambda)
+        // As K2 for the receiver in `foo<unresolved.() -> Float> { this }`
+        if check.isPlaceholder(r.sym().Type()) { c.refuse(x.P(), checks.ThisProblem.UnknownReceiverType.error(), []) }
+    }
+    x.set_Recv(r.sym())
+    if r.sym() != c.noCapture() { c.capture(r.sym(), r.depth()) }
+    let t = c.r#scope().narrowed(r.sym())
+    x.set_Cast(check.needsCast(r.sym().Type(), t))
+    t
+}
+
+/// Notes the error for `x` if the call that takes `lambda` can't infer the type of its receiver. As in kotlinc each `this` that is written there has one, like the lambda itself (see `nestedRecvVar`). They are reported once the lambda is
+/// checked (see `postponedLambda`), as an error here would count against the call that `x` is an argument of.
+priv fn CheckerPtr.note_unknown_receiver(c: check.CheckerPtr, x: syntax.ThisPtr, lambda: syntax.LambdaPtr) needs { rt.Go } {
+    let .Some(unknown) = c.uninferredRecv().find(lambda) else { return }
+    let noted = c.uninferredThis().get(lambda)
+    if noted.any_match({ e => syntax.Pos.same(e.Pos(), x.P()) }) { return }
+    let (name, text) = if unknown.nested { checks.ThisProblem.UnknownReceiverType.error() } else { checks.ThisProblem.UnknownTypeParameter.error() }
+    let error = syntax.ErrorPtr.new_(syntax.Error { File: c.file().Path(), Pos: x.P(), Name: rt.Str.of(name), Msg: rt.Str.of(filled(text, [unknown.name.to_str()])) })
+    if c.uninferredThis().is_nil() { c.set_uninferredThis(arena.Table.new<syntax.LambdaPtr, rt.Slice<syntax.ErrorPtr>>()) }
+    c.uninferredThis().set(lambda, noted.push(error))
+}
+
+/// The object that `x` means in the header of a class: in the arguments for its superclass's constructor and in its delegates, where it has no instance yet. As in kotlinc the companions of the class and its superclasses come first, before the
+/// receiver `r` unless that is one of a lambda in the header. Then come the objects in the static scope around (see `scopeObjects`). It's nil if `x` means something else.
+priv fn CheckerPtr.object_in_header(c: check.CheckerPtr, x: syntax.ThisPtr, r: check.ImplicitRecvPtr) -> types.ClassSymPtr needs { rt.Go } {
+    let none = types.ClassSymPtr {}
+    let class = c.staticCls()
+    if !x.Label().is_empty() || !x.Recv().is_nil() || x.Class() || !c.cls().is_nil() || class.is_nil() { return none }
+    let around = c.anon().get(class)
+    let outside = if around.is_nil() { 0i64 } else { around.recvs().len() }
+    for i in 0..c.recvs().len() - outside { if c.nth_receiver(i) == r { return none } }
+    let k = class
+    while !k.is_nil() {
+        k.Ensure()
+        if !k.Companion().is_nil() { return k.Companion() }
+        k = k.Super()
+    }
+    if !r.is_nil() || !around.is_nil() { return none }
+    let objects = c.scopeObjects()
+    // The instance of an object doesn't exist in its own header, so one around it comes first.
+    let other = objects.find_index({ object => object != class })
+    if objects.len() == 0 { none } else { objects.at(std.num.max(other, 0)) }
+}

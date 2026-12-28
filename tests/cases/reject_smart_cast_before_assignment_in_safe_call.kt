@@ -60,4 +60,17 @@ fun objectInFinally(first: Node, other: Node, p: Box?) { var n = first; try { n.
     println(n.next.value) }
 fun increment(first: Counted, p: Box?) { var n = first; if (n.next == null) return; p?.g(n++)
     println(n.next.value) }
+// Nor does what the right side of `&&` or `||` says after a lambda that assigns.
+fun lambdaOnTheRight(b: Boolean, next: String?) { var line: String? = null; if (b && (run { line = next; true } && line != null))
+    println(line.length) }
+fun lambdaOnTheRightOfOr(b: Boolean, next: String?) { var line: String? = null; if (b || (run { line = next; false } || line == null)) return
+    println(line.length) }
+fun castAfterLambda(b: Boolean, next: String?) { var line: String? = null; if (b && (run { line = next; true } && line!!.length > 0))
+    println(line.length) }
+fun lambdaInGuard(x: Any, next: String?) { var line: String? = null; when (x) { is Int if run { line = next; true } && line != null ->
+    println(line.length)
+    else -> {} } }
+fun propertyInGuard(x: Any, first: Node, other: Node) { var n = first; when (x) { is Int if run { n = other; true } && n.next != null ->
+    println(n.next.value)
+    else -> {} } }
 fun main() {}

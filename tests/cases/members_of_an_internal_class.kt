@@ -20,3 +20,14 @@ fun main() {
     check(HasInvoke()() == 2)
     check(HasInvoke().invoke() == 2)
 }
+// CASE: of a friend and of the standard library, which is none
+// LIBRARY: friend
+// NAMES:
+// ONLY JETBRAINS: Main.kt:2:49: INVISIBLE_REFERENCE
+// FILE: lib/friend.kt
+internal class HasInvoke {
+    operator fun invoke() = 2
+}
+// FILE: Main.kt
+fun of_friend() = HasInvoke()()
+fun of_library() = kotlin.collections.EmptyList.size

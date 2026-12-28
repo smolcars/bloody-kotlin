@@ -31,7 +31,11 @@ import a.A
 
 @A(42)
 fun box(): String = ok()
-fun main() = println(box())
+fun main() {
+    println(box())
+    // An expectation that nothing fulfils has no class.
+    println(runCatching { Class.forName("a.B") }.isFailure)
+}
 // CASE: unknown
 // LIBRARY OPTIONS: -Xmulti-platform -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/lib/expected.kt,jvm:$SRC/lib/library.kt -opt-in=kotlin.ExperimentalMultiplatform -module-name library
 // NAMES: -Xmulti-platform -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt

@@ -928,7 +928,7 @@ def check(case, text, binary, ours_only, runtime=None):
         return [str(error)]
     expected = options.get("REJECT", options.get("UNSUPPORTED"))
     bugs = dict(bug.split(": ", 1) for bug in options.get(BUG, []))
-    problems, reference, accepted, lines, printed = [], None, None, None, []
+    problems, reference, accepted, lines, printed, with_theirs = [], None, None, None, [], None
     for who, compiled, text in outcomes(case, text, binary, ours_only, runtime=runtime):
         label = " then ".join(w for w in who if w)
         if not who:
@@ -962,6 +962,10 @@ def check(case, text, binary, ours_only, runtime=None):
         elif {"MESSAGES", "NAMES"} & options.keys():
             found = message_names(text) if "NAMES" in options else messages(text)
             if who[-1] == JETBRAINS:
+                if who == (JETBRAINS, JETBRAINS):
+                    with_theirs = (compiled, found)
+                elif who == (OURS, JETBRAINS) and (compiled, found) != with_theirs:
+                    problems.append(f"{label}: has other messages than with {JETBRAINS}' library\n{text}")
                 reference, accepted = found, compiled
                 if not (found or compiled and "NAMES" in options):
                     problems.append(f"{label}: printed no message\n{text}")

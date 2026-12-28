@@ -1,5 +1,5 @@
 // LIBRARY OPTIONS: -Xreturn-value-checker=check
-// NAMES: -Xreturn-value-checker=check
+// MESSAGES: -Xreturn-value-checker=check
 // FILE: lib/must.kt
 @file:MustUseReturnValues
 package lib

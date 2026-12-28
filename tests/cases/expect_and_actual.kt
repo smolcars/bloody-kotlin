@@ -429,7 +429,7 @@ val x: Int = ""
 expect val numbers: List<Int>
     field = mutableListOf()
 // CASE: generic typealiases
-// NAMES: -Xmulti-platform -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/q.kt,jvm:$SRC/Main.kt
+// OPTIONS: -Xmulti-platform -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/q.kt,jvm:$SRC/Main.kt
 // FILE: common.kt
 package p
 

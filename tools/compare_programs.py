@@ -177,10 +177,10 @@ SHAPES = {
     "inlined/numbered": Shape("checks/classes/scopes.kt", shapes.local_names, NUMBERS),
     **{f"inlined/numbered_{name}": Shape("checks/classes/numbered/app", shapes.local_names, NUMBERS, library="checks/classes/numbered/lib", library_options=options)
        for name, options in (("from_numbered", NUMBERS), ("from_others", ()))},
-    **{f"switches/{target}": Shape("testdata/switch", shapes.switches, ("-jvm-target", target), common=True, least=20, known="switches") for target in ("1.8", "17")},
+    **{f"switches/{target}": Shape("testdata/switch", shapes.switches, ("-jvm-target", target), common=True, least=20) for target in ("1.8", "17")},
     "switches/run": Shape("testdata/run/stdlibWhenSwitches.kt", shapes.switches, common=True, least=20),
     **{f"concatenation/{target}": Shape("testdata/concat", shapes.instructions(shapes.concatenation), ("-jvm-target", target), common=True, least=20,
-                                        more=("big.kt", LONG_TEXT), known="concatenation") for target in ("1.8", "11", "17")},
+                                        more=("big.kt", LONG_TEXT)) for target in ("1.8", "11", "17")},
     "comparisons": Shape("testdata/valueeq", shapes.instructions(shapes.comparison), common=True, least=20),
     **{f"loops/{name}": Shape(f"testdata/run/stdlib{name}Loops.kt", shapes.instructions(shapes.iteration), common=True, least=10, known="loops")
        for name in ("Indices", "Reversed", "Progression")},
@@ -297,6 +297,15 @@ class Checker:
         for path in entries(root, ".out"):
             yield path.name + "/ours", partial(self.library, path, self.build)
             yield path.name + "/jetbrains", partial(self.library, path, self.build_with_jetbrains)
+        yield "without_a_supertype", self.library_without_a_supertype
+
+    def library_without_a_supertype(self, work):
+        """The program runs with another version of the library, in which some classes don't have the supertype that it knows."""
+        base, folder = [self.stdlib], CHECKS / "classes/supertypes"
+        for name in ("lib", "other"):
+            self.build_with_jetbrains(sources(folder / name), work / name, base, ["-module-name", "lib"])
+        self.build(sources(folder / "app"), work / "app", [*base, work / "lib"])
+        return compare_output("".join(self.printed("AppKt", [work / "app", work / name, *base]) for name in ("lib", "other")), "false\ntrue\n")
 
     def library(self, path, build, work):
         files, base = sources(path / "lib"), [self.stdlib, *([self.coroutines] if path.name == "coroutines" else [])]

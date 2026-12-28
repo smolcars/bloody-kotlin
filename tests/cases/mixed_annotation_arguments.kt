@@ -10,6 +10,11 @@ annotation class Box(val size: Size, val others: Array<Size> = [])
 @Names("a", count = 1, "b") class AfterVararg
 @Names(count = 1, "a") class BeforeVararg
 @Names(names = ["a"], count = 1, 2) class NamedVararg
+@Names(names = ["a"], "b") class AfterNamedVararg
+@Suppress(names = ["a"], "b") class FromLibrary
+@Size(height = 1, width = 2, nope) class Unresolved
+@Size(height = 1, width = 2, "text") class WrongType
+@Box(Size(height = 1, width = 2, 3 + 4)) class NestedOperator
 @Box(size = Size(height = 1, width = 2, 3)) class Nested
 @Box(Size(1), others = [Size(height = 1, width = 2, 3)]) class NestedInArray
 

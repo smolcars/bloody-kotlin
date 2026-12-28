@@ -10,7 +10,7 @@ namespace codegen
 // own, is created as a function object for the parameter, as kc's
 // lambdas are, and isn't inlined.
 @overflow(wrap)
-pub fn GenPtr.copyLambdas(g: codegen.GenPtr, d: syntax.FunDeclPtr, lambdas: rt.Map<types.VarSymPtr, syntax.LambdaPtr>, owners: rt.Map<syntax.LambdaPtr, codegen.SrcInlinePtr>) -> rt.Func needs { rt.Go } {
+pub fn GenPtr.copyLambdas(g: codegen.GenPtr, d: syntax.FunDeclPtr, lambdas: rt.Map<types.VarSymPtr, syntax.LambdaPtr>, owners: rt.Map<syntax.LambdaPtr, codegen.SrcInlinePtr>, captures: rt.Map<types.VarSymPtr, i64>) -> rt.Func needs { rt.Go } {
     rt.gc_enter()
     defer { rt.gc_leave() }
     let frames = rt.Map.make<types.VarSymPtr, rt.Slice<types.VarSymPtr>>(0)
@@ -34,33 +34,45 @@ pub fn GenPtr.copyLambdas(g: codegen.GenPtr, d: syntax.FunDeclPtr, lambdas: rt.M
         if !o.is_nil() {
             decl = o.outer()
         }
-        let known = g.shared().copyThis().get(l)
-        let thisCls = if known.is_nil() { g.thisClassIn(decl) } else { known.Type_C() }
+        let known = g.shared().standIns().get(l)
+        let receiver = known.get(types.VarSymPtr {})
+        let thisCls = if receiver.is_nil() { g.thisClassIn(decl) } else { receiver.Type_C() }
         if (!l.Copied()) || l.Composable() || (!g.copyable(d, v)) || (l.This() && (thisCls.is_nil() || thisCls.Value())) {
             if o.is_nil() { g.materialize(d, v, l) } else { g.asCaller(o, l, { => g.materialize(d, v, l) }) }
             lambdas.delete(v)
             continue
         }
-        let frame = l.Captures().duplicate()
+        let seen = codegen.withStandIns(known, rt.Map<types.VarSymPtr, types.VarSymPtr> {})
+        let frame = rt.Slice<types.VarSymPtr> {}
         if l.This() {
-            let tv = g.shared().copyThis().get(l)
-            if tv.is_nil() {
-                tv = types.VarSymPtr.new_(types.VarSym { Name: rt.text("this$0"), Type: thisCls.This(), Kind: types.Param })
+            if receiver.is_nil() {
                 let saved = g.srcInl()
                 g.set_srcInl(decl)
                 g.loadThis()
                 g.set_srcInl(saved)
-                let t3_ = codegen.desc(tv.Type())
-                let slot = g.code().AllocLocal(t3_)
-                g.code().Local(58, slot)
-                g.setSlot(tv, slot)
-                if g.shared().copyThis().is_nil() {
-                    g.shared().set_copyThis(rt.Map.make<syntax.LambdaPtr, types.VarSymPtr>(0))
-                }
-                g.shared().copyThis().set(l, tv)
-                undo.set(undo.get().push(rt.Func.of(249, rt.Ptr.new<(codegen.GenPtr, syntax.LambdaPtr)>((g, l)).h)))
+                receiver = g.standIn(types.VarSym { Name: rt.text("this$0"), Type: thisCls.This(), Kind: types.Param })
+                seen.set(types.VarSymPtr {}, receiver)
             }
-            frame = rt.slice_of<types.VarSymPtr>([tv]).push_all(frame)
+            frame = frame.push(receiver)
+        }
+        for k in 0i64..l.Captures().len() {
+            let captured = l.Captures().at(k)
+            let stand = seen.get(captured)
+            if stand.is_nil() && g.hidesCapture(o, captures, captured) {
+                if o.is_nil() { g.loadStorage(captured) } else { g.asCaller(o, l, { => g.loadStorage(captured) }) }
+                let same = captured.get_()
+                same.OuterOf = types.VarSymPtr {}
+                stand = g.standIn(same)
+                seen.set(captured, stand)
+            }
+            frame = frame.push(if stand.is_nil() { captured } else { stand })
+        }
+        if seen.len() > known.len() {
+            if g.shared().standIns().is_nil() {
+                g.shared().set_standIns(rt.Map.make<syntax.LambdaPtr, rt.Map<types.VarSymPtr, types.VarSymPtr>>(0))
+            }
+            g.shared().standIns().set(l, seen)
+            undo.set(undo.get().push(rt.Func.of(249, rt.Ptr.new<(codegen.GenPtr, syntax.LambdaPtr, rt.Map<types.VarSymPtr, types.VarSymPtr>)>((g, l, known)).h)))
         }
         frames.set(v, frame)
     }
@@ -75,8 +87,73 @@ pub fn GenPtr.copyLambdas(g: codegen.GenPtr, d: syntax.FunDeclPtr, lambdas: rt.M
 pub fn GenPtr_copyLambdas_f1(env: u32) needs { rt.Go } {
     rt.gc_enter()
     defer { rt.gc_leave() }
-    let (g, l) = (rt.Ptr<(codegen.GenPtr, syntax.LambdaPtr)> { h: env }).get()
-    g.shared().copyThis().delete(l)
+    let (g, l, before) = (rt.Ptr<(codegen.GenPtr, syntax.LambdaPtr, rt.Map<types.VarSymPtr, types.VarSymPtr>)> { h: env }).get()
+    if before.is_nil() { g.shared().standIns().delete(l) } else { g.shared().standIns().set(l, before) }
+}
+
+/// Stores the value on the stack in a new local, for a new variable with the properties of `v`.
+fn GenPtr.standIn(g: codegen.GenPtr, v: types.VarSym) -> types.VarSymPtr needs { rt.Go } {
+    let made = types.VarSymPtr.new_(v)
+    let slot = g.code().AllocLocal(codegen.storageDesc(made))
+    g.code().Local(if made.Boxed() { 58u8 } else { codegen.storeOp(made.Type()) }, slot)
+    g.setSlot(made, slot)
+    made
+}
+
+/// Reports whether `v`, a capture of a lambda, is another object's in the copy that gets the lambda:
+/// the copy is of an inline member with `captures`, or in one that the lambda's own code, the code
+/// around the copy `owner`, isn't in.
+fn GenPtr.hidesCapture(g: codegen.GenPtr, owner: codegen.SrcInlinePtr, captures: rt.Map<types.VarSymPtr, i64>, v: types.VarSymPtr) -> bool needs { rt.Go } {
+    if codegen.captureReaches(captures, v) { return true }
+    if owner.is_nil() { return false }
+    let copies = g.srcInl()
+    let first = if copies.index_of(owner, { a, b => a == b }) >= 0 { owner.outer().len() } else { 0i64 }
+    for i in first..copies.len() {
+        if codegen.captureReaches(copies.at(i).captures(), v) { return true }
+    }
+    false
+}
+
+/// The variables that hold what the code of `l` reads, in the method of a lambda or object of a
+/// copy that it is inlined into: its receiver's, for the nil variable, and those that stand for
+/// captures which the copy has from another object. `l` is reached from the code being generated,
+/// so what that has stand-ins for has them in `l` too.
+fn GenPtr.standInsOf(g: codegen.GenPtr, l: syntax.LambdaPtr) -> rt.Map<types.VarSymPtr, types.VarSymPtr> needs { rt.Go } {
+    let own = g.shared().standIns().get(l)
+    let around = g.standIns()
+    if around.len() == 0 { return own }
+    let all = codegen.withStandIns(around, own)
+    if !own.has(types.VarSymPtr {}) { all.delete(types.VarSymPtr {}) }
+    all
+}
+
+fn withStandIns(some: rt.Map<types.VarSymPtr, types.VarSymPtr>, more: rt.Map<types.VarSymPtr, types.VarSymPtr>) -> rt.Map<types.VarSymPtr, types.VarSymPtr> needs { rt.Go } {
+    let all = rt.Map.make<types.VarSymPtr, types.VarSymPtr>(0)
+    rt.Map.copy_entries(all, some)
+    rt.Map.copy_entries(all, more)
+    all
+}
+
+/// Forgets the stand-ins of the lambdas in `d`, and returns the functions that restore them. A copy
+/// of `d` inside another one can be for another object: `a.f { b.f { … } }`.
+fn GenPtr.ownStandIns(g: codegen.GenPtr, d: syntax.FunDeclPtr) -> rt.Slice<rt.Func> needs { rt.Go } {
+    rt.gc_enter()
+    defer { rt.gc_leave() }
+    let own = g.lambdasOf(d)
+    let held = g.shared().standIns()
+    let forgotten = rt.Slice<syntax.LambdaPtr> {}
+    let undo = rt.Slice<rt.Func> {}
+    let entry = held.first()
+    while entry >= 0 {
+        let l = held.key_at(entry)
+        if own.get(l) {
+            forgotten = forgotten.push(l)
+            undo = undo.push(rt.Func.of(249, rt.Ptr.new<(codegen.GenPtr, syntax.LambdaPtr, rt.Map<types.VarSymPtr, types.VarSymPtr>)>((g, l, held.value_at(entry))).h))
+        }
+        entry = held.next(entry)
+    }
+    for i in 0i64..forgotten.len() { held.delete(forgotten.at(i)) }
+    undo
 }
 
 @overflow(wrap)

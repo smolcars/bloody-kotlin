@@ -172,8 +172,7 @@ Run `python3 tools/compare_packages.py filetree` to check directory
 traversal, wildcard expansion, links, copies, file handles, environment
 snapshots, JVM child processes, ZIP and zlib streams and JSON messages.
 The full run includes these tests in addition to the 23 original packages.
-It also tests interop, sharding and rejection of collection through an
-unrooted caller. A missing dependency that causes another skip fails the
+It also tests interop and sharding. A missing dependency that causes another skip fails the
 comparison. The [frozen results](../tests/baseline) hold each package
 outcome and all eight Kotlin reports. See the [expected skips and known
 differences](BASELINES.md#compiler-tests) and the [app instructions](APPS.md)

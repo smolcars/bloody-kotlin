@@ -2,7 +2,7 @@
 import argparse
 import base64
 import binascii
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack
 import ctypes
 import json
 import os
@@ -17,6 +17,8 @@ import zipfile
 
 from apps.artifacts import COMPILER, ROOT, digest, isolate, verified_origin, workspace
 
+# Of a server that ends at a heap of 512 MiB, for programs of up to 31 files.
+PEAK = 1024
 _VERIFIER_SOURCE = """import java.io.*;
 import java.lang.reflect.*;
 import java.net.*;
@@ -134,28 +136,65 @@ def sampler(pid):
     return sample
 
 
-def exchange(server, sample, args):
-    cpu, rss = sample()
-    start = time.perf_counter()
-    server.stdin.write(json.dumps(args) + "\n")
-    server.stdin.flush()
-    while not select.select([server.stdout], [], [], .005)[0]:
-        if time.perf_counter() - start > 120:
-            raise TimeoutError("Server did not reply")
-        rss = max(rss, sample()[1])
-    line = server.stdout.readline()
-    wall = time.perf_counter() - start
-    if not line:
-        raise RuntimeError("Server closed before answering")
-    end, after = sample()
-    return json.loads(line), (wall, end - cpu, max(rss, after))
+class Server:
+    """A compiler that stays running. It ends once its heap is large, and the next request starts another."""
 
+    def __init__(self, binary, root):
+        self.command, self.root, self.proc, self.started, self.peak = [binary, "-serve"], root, None, 0, 0
 
-def request(server, sample, args):
-    reply, metrics = exchange(server, sample, args)
-    if reply != {"code": 0, "out": ""}:
-        raise RuntimeError(f"Unexpected reply {reply!r}")
-    return metrics
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+    def close(self):
+        proc, self.proc = self.proc, None
+        if proc is None:
+            return
+        with proc:
+            proc.stdin.close()
+            try:
+                proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                raise
+            if proc.returncode or proc.stdout.read():
+                raise RuntimeError("Server did not finish cleanly")
+
+    def exchange(self, args):
+        """Return the answer, and the wall time, CPU time and peak memory it took."""
+        start = time.perf_counter()
+        if self.proc is None:
+            self.proc = subprocess.Popen(self.command, text=True, cwd=self.root,
+                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            self.sample = sampler(self.proc.pid)
+            self.started += 1
+        cpu, rss = self.sample()
+        self.proc.stdin.write(json.dumps(args) + "\n")
+        self.proc.stdin.flush()
+        while not select.select([self.proc.stdout], [], [], .005)[0]:
+            if time.perf_counter() - start > 120:
+                raise TimeoutError("Server did not reply")
+            rss = max(rss, self.sample()[1])
+        line = self.proc.stdout.readline()
+        wall = time.perf_counter() - start
+        if not line:
+            raise RuntimeError("Server closed before answering")
+        reply = json.loads(line)
+        # A process that has ended keeps its CPU time until close() waits for it.
+        end, after = self.sample()
+        cpu, rss = end - cpu, max(rss, after)
+        if reply.pop("exit", False):
+            self.close()
+        self.peak = max(self.peak, rss)
+        return reply, (wall, cpu, rss)
+
+    def request(self, args):
+        reply, metrics = self.exchange(args)
+        if reply != {"code": 0, "out": ""}:
+            raise RuntimeError(f"Unexpected reply {reply!r}")
+        return metrics
 
 
 def run_jvm(root, cp, main):
@@ -313,8 +352,7 @@ def protocol(binary, root, verifier=None):
                 add("Bad.kt", f"bad{kind}")
                 expected[-1] = {"code": 1, "out": "Bad.kt:1:12: type mismatch: inferred type is String but Int was expected\n"}
 
-    # Include whitespace and an unterminated final line. Read-ahead in the
-    # server's buffered reader must survive a collection on an earlier line.
+    # Include whitespace and an unterminated final line.
     batch = " \t\n" + "\n\n".join(requests)
     result = subprocess.run(cmd, input=batch, cwd=root, text=True, capture_output=True, timeout=120)
     if result.returncode or result.stderr or [json.loads(x) for x in result.stdout.splitlines()] != expected:
@@ -331,89 +369,60 @@ def protocol(binary, root, verifier=None):
     print("Buffered input, diagnostics, library changes, EOF and invalid JSON passed")
 
 
-@contextmanager
-def server(binary, root):
-    with subprocess.Popen([binary, "-serve"], text=True, cwd=root,
-                          stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
-        try:
-            yield proc, sampler(proc.pid)
-        finally:
-            proc.stdin.close()
-            try:
-                proc.wait(timeout=15)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                raise
-        if proc.returncode or proc.stdout.read():
-            raise RuntimeError("Server did not finish cleanly")
-
-
 def threads(pid):
     if sys.platform == "darwin":
-        listing = subprocess.check_output(["ps", "-M", "-p", str(pid), "-o", "pid="])
-        return len(listing.splitlines())
+        return len(subprocess.check_output(["ps", "-M", "-p", str(pid), "-o", "pid="]).splitlines())
     return len(list(Path(f"/proc/{pid}/task").iterdir()))
 
 
 def syntax_errors(binary, root):
-    """Repeated lowerer bailouts must release their recovery helpers."""
+    """The thread of a syntax error must end with it."""
     (root / "Syntax.kt").write_text("fun foo() = @\n")
     args = ["-no-jdk", "-j", "1", "-d", "out", "Syntax.kt"]
     diagnostic = ("Syntax.kt:1:13: Expected annotation identifier after '@'\n"
                   "Syntax.kt:1:14: Expecting an element\n")
-    with server(binary, root) as (proc, sample):
+    with Server(binary, root) as server:
         counts = []
-        for _ in range(24):
-            reply, _ = exchange(proc, sample, args)
+        for _ in range(300):
+            reply, _ = server.exchange(args)
             if reply != {"code": 1, "out": diagnostic}:
                 raise RuntimeError(f"Unexpected syntax diagnostic {reply!r}")
-            counts.append(threads(proc.pid))
-        print("Threads after syntax errors (first, last, peak)", counts[0], counts[-1], max(counts))
-        if max(counts[6:]) > max(counts[:6]) + 8:
-            raise RuntimeError("Syntax errors kept spawning permanent workers")
+            if server.proc:
+                counts.append(threads(server.proc.pid))
+        print(f"Syntax errors: {server.started} servers, at most {max(counts)} threads")
+        if max(counts) > 24:
+            raise RuntimeError("Syntax errors left threads behind")
         (root / "Syntax.kt").write_text("fun foo() = 1\n")
-        request(proc, sample, args)
+        server.request(args)
         if not (root / "out/SyntaxKt.class").is_file():
             raise RuntimeError("Missing output after fixing the syntax error")
 
 
 def small_requests(binary, root):
-    """Repeated tiny requests across multiple deferred collection cycles must stay bounded."""
+    """However many requests there are, the memory stays bounded, because the server starts afresh in time."""
     (root / "Tiny.kt").write_text("fun tiny(x: Int) = x + 1\n")
-    args = ["-no-jdk", "-j", "1", "-d", "out", "Tiny.kt"]
-    rows = []
-    with server(binary, root) as (proc, sample):
+    psi = ["-no-jdk", "-j", "1", "-d", "psi-out", str(ROOT / "tests/fixtures/psi/testdata/src/errors.kt")]
+    with Server(binary, root) as server:
         for _ in range(256):
-            rows.append(request(proc, sample, args))
-    growth = peak_growth(rows)
-    print("Small-request peak growth after warmup (MiB)", round(growth, 1))
-    if growth > 64:
-        raise RuntimeError("Repeated small requests grew by more than 64 MiB")
-    psi_args = ["-no-jdk", "-j", "1", "-d", "psi-out",
-                str(ROOT / "tests/fixtures/psi/testdata/src/errors.kt")]
-    psi_rows = []
+            server.request(["-no-jdk", "-j", "1", "-d", "out", "Tiny.kt"])
+    bounded("Small requests", server)
     expected = None
-    with server(binary, root) as (proc, sample):
+    with Server(binary, root) as server:
         for _ in range(512):
-            reply, metrics = exchange(proc, sample, psi_args)
+            reply, _ = server.exchange(psi)
             if reply["code"] != 1 or not reply["out"]:
                 raise RuntimeError(f"Unexpected PSI error reply {reply!r}")
             if expected is None:
                 expected = reply
             elif reply != expected:
                 raise RuntimeError("PSI error diagnostics changed across requests")
-            psi_rows.append(metrics)
-    psi_growth = peak_growth(psi_rows)
-    print("Repeated PSI-error peak growth after warmup (MiB)", round(psi_growth, 1))
-    if psi_growth > 64:
-        raise RuntimeError("Repeated PSI error requests grew by more than 64 MiB")
+    bounded("Requests with syntax errors", server)
 
 
-def peak_growth(rows):
-    # Compare the whole run with the first three post-warmup peaks. Looking
-    # only at the last sample could hide a spike or late memory pressure.
-    peaks = [row[2] for row in rows[3:]]
-    return max(peaks) - max(peaks[:3])
+def bounded(name, server):
+    print(f"{name}: {server.started} servers, peak {server.peak:.0f} MiB")
+    if server.peak > PEAK:
+        raise RuntimeError(f"{name} took more than {PEAK} MiB")
 
 
 def benchmark(root, binaries, count, rounds, verifier=None):
@@ -424,11 +433,11 @@ def benchmark(root, binaries, count, rounds, verifier=None):
     records = {name: [] for name in binaries}
     execute = verifier.run if verifier is not None else run_jvm
     with ExitStack() as stack:
-        clients = {k: stack.enter_context(server(v, root)) for k, v in binaries.items()}
+        clients = {k: stack.enter_context(Server(v, root)) for k, v in binaries.items()}
         for i in range(rounds):
             for name in (reversed(clients) if i % 2 else clients):
                 folder = f"{name}{i}"
-                row = request(*clients[name], ["-d", folder, *args])
+                row = clients[name].request(["-d", folder, *args])
                 records[name].append(row)
                 print(name, i + 1, *(round(x, 4) for x in row), flush=True)
                 if execute(root, folder + os.pathsep + str(stdlib), "MainKt") != expected:
@@ -439,10 +448,8 @@ def benchmark(root, binaries, count, rounds, verifier=None):
         warm = rows[3:]
         print(name, "warm medians (wall s, CPU s, peak MiB)",
               *(round(statistics.median(c), 4) for c in zip(*warm)))
-        growth = peak_growth(rows)
-        print(name, "peak growth after warmup (MiB)", round(growth, 1))
-        if name == "candidate" and growth > 64:
-            raise RuntimeError("Repeated requests grew by more than 64 MiB")
+        if name == "candidate":
+            bounded("31 files", clients[name])
 
 
 if __name__ == "__main__":

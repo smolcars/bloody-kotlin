@@ -14,6 +14,8 @@ inline fun <reified T : Reader> variable(x: Reader, other: Reader, flag: Boolean
 open class Base { fun name() = "base"; inline fun orOther(flag: Boolean, other: Base): String { val y: Base = if (flag) this else other; return y.name() } }
 class Sub : Base()
 inline fun first(flag: Boolean, a: Array<out Number>, b: Array<out Number>): Int { val y: Array<out Number> = if (flag) a else b; return y[0].toInt() }
+inline fun supply(crossinline f: () -> Int): java.util.function.Supplier<Int> = object : java.util.function.Supplier<Int> { override fun get(): Int = f() }
+// CASE: functions, and the classes in them
 // FILE: lib/lib.kt
 package lib
 import hidden.*
@@ -26,7 +28,16 @@ inline fun e(i: Int, x: Reader, other: Reader) = switchWithoutLocal<StringReader
 inline fun f(x: Reader, other: Reader, flag: Boolean) = variable<StringReader>(x, other, flag)
 inline fun array(flag: Boolean, a: Array<Int>, b: Array<Number>) = first(flag, a, b)
 inline fun receiver(flag: Boolean) = Sub().orOther(flag, Base())
+class K {
+    inline fun <reified T> later(flag: Boolean, a: Array<Int>, b: Array<Number>): suspend () -> Int = { if (T::class == Int::class) 0 else first(flag, a, b) }
+    inline fun supplied(flag: Boolean, a: Array<Int>, b: Array<Number>) = supply { first(flag, a, b) }
+}
+inline fun suspending(k: K, flag: Boolean, a: Array<Int>, b: Array<Number>) =
+    object : java.util.function.Supplier<suspend () -> Int> { override fun get() = k.later<String>(flag, a, b) }
+inline fun template(k: K, flag: Boolean, a: Array<Int>, b: Array<Number>) =
+    object : java.util.function.Supplier<Int> { override fun get(): Int = k.supplied(flag, a, b).get() }
 // FILE: Main.kt
+import kotlin.coroutines.*
 import lib.*
 import java.io.*
 fun main() {
@@ -34,5 +45,27 @@ fun main() {
     println(listOf(a(true, x, y), a(false, x, y), b(x, y), b(y, y), b("", y), c(true, x, y), c(false, x, y)))
     println(listOf(d(1, x, y), d(3, x, y), d(9, x, y), e(1, x, y), e(3, x, y), f(x, y, true), f(x, y, false)))
     println(listOf(array(true, arrayOf(1), arrayOf(2.5)), array(false, arrayOf(1), arrayOf(2.5)), receiver(true), receiver(false)))
+    suspending(K(), true, arrayOf(1), arrayOf(2.5)).get().startCoroutine(Continuation(EmptyCoroutineContext) { println(it) })
+    println(template(K(), true, arrayOf(1), arrayOf(2.5)).get())
     println(runCatching { a(true, y, x) }.exceptionOrNull() is ClassCastException)
+}
+// CASE: classes in private functions
+// LIBRARY: friend
+// FILE: lib/lib.kt
+package lib
+import hidden.*
+import java.util.function.Supplier
+private inline fun privateObject(flag: Boolean, a: Array<Int>, b: Array<Number>): Supplier<Int> = object : Supplier<Int> { override fun get(): Int = first(flag, a, b) }
+private inline fun privateLambda(flag: Boolean, a: Array<Int>, b: Array<Number>): () -> Int = { first(flag, a, b) }
+private inline fun privateSuspend(flag: Boolean, a: Array<Int>, b: Array<Number>): suspend () -> Int = { first(flag, a, b) }
+internal inline fun ofObject(flag: Boolean, a: Array<Int>, b: Array<Number>) = privateObject(flag, a, b)
+internal inline fun ofLambda(flag: Boolean, a: Array<Int>, b: Array<Number>) = privateLambda(flag, a, b)
+internal inline fun ofSuspend(flag: Boolean, a: Array<Int>, b: Array<Number>) = privateSuspend(flag, a, b)
+// FILE: Main.kt
+import kotlin.coroutines.*
+import lib.*
+fun main() {
+    println(ofObject(true, arrayOf(1), arrayOf(2.5)).get())
+    println(ofLambda(true, arrayOf(1), arrayOf(2.5))())
+    ofSuspend(true, arrayOf(1), arrayOf(2.5)).startCoroutine(Continuation(EmptyCoroutineContext) { println(it) })
 }

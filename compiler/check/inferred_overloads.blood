@@ -1,0 +1,118 @@
+namespace check
+
+// Chooses the function that a call means with `infer`, as K2 does, when an argument has generic
+// calls or branches that are typed only with the function. The rules in chosen_candidates.blood
+// choose every other one, and report the calls that this can't decide.
+
+/// Whether the inference chooses the function of the call among several, as an argument has a call or branches that it can type.
+fn Resolution.infers_choice(call: Resolution) -> bool needs { arena.Memory } {
+    let args = call.x.get().Args
+    let calls: Vec<syntax.CallPtr> = []
+    for argument in args.view() { if !calls_in(argument, mut calls) { return false } }
+    (!calls.is_empty() || args.any_match({ argument => check.branches(check.uncheck(argument)) })) && call.can_infer_choice()
+}
+
+/// Whether the inference can choose the function of the call. It can't yet if an argument has a
+/// lambda, a callable reference or a collection literal, or if the call has to be checked only once.
+fn Resolution.can_infer_choice(call: Resolution) -> bool needs { arena.Memory } {
+    let Resolution { c, x, want, .. } = call
+    let node = x.as_node()
+    if c.in_builder() || want.HasVars() || x.get().TypeArgs.len() > 0 || c.hinted(node) { return false }
+    if c.get().checking.unitLast == node || c.get().checking.typeArgWant == node && c.get().checking.typeArgStrict { return false }
+    if c.call_notes().get().undecided.has(x) { return false }
+    let calls: Vec<syntax.CallPtr> = []
+    !x.get().Args.any_match({ argument => !calls_in(argument, mut calls) || !check.checksAlone(argument) })
+}
+
+/// Whether something in the arguments of the call is still open, so that its function decides their types.
+fn Resolution.has_open_arguments(call: Resolution, found: CheckedArguments) -> bool needs { arena.Memory } {
+    found.types.any_match({ t => t.HasVars() }) || call.x.get().Args.any_match({ argument => check.branches(check.uncheck(argument)) })
+}
+
+/// The candidate that the inference chooses, with what its arguments say of its type variables. None if that isn't clear.
+fn Resolution.inferred_choice(call: Resolution, candidates: arena.Row<check.CandidatePtr>, found: CheckedArguments) -> Option<check.CandidatePtr> needs { arena.Memory } {
+    let Resolution { c, x, .. } = call
+    if found.lambdas.len() + found.names.len() + found.literals.len() + found.branches.len() > 0 { return .None }
+    if found.types.any_match({ t => t.kind == .Invalid || t.Flex().IsFunc() }) { return .None }
+    if call.may_convert_function(candidates, found) { return .None }
+    let .Some(best) = call.best_by_inference(candidates) else { return .None }
+    let one = arena.Row.of<check.CandidatePtr>([candidates.at(best.to_i64())])
+    let chosen = one.at(0)
+    let fitting = c.applicable(one, x, found.types, found.systems, false)
+    if fitting.len() == 0 { fitting = c.applicable(one, x, found.types, found.systems, true) }
+    if fitting.len() > 0 { chosen = fitting.at(0) } else { c.constrain(chosen, x, found.types, found.systems, true) }
+    c.call_notes().get().chosen.set(x, chosen)
+    .Some(chosen)
+}
+
+/// Whether an argument that is known to be a function may be passed by converting it to a functional interface or a suspend function.
+// shortcut: the older rules choose then. They try the conversions, which `best_by_inference` doesn't know: `on(id(f))` is an `on(Handler)`, not an `on(Any)`.
+priv fn Resolution.may_convert_function(call: Resolution, candidates: arena.Row<check.CandidatePtr>, found: CheckedArguments) -> bool needs { arena.Memory } {
+    for i in 0..found.types.len() {
+        if !call.is_function(found.types.at(i), found.systems, 0) { continue }
+        let is_converted = candidates.any_match({ candidate =>
+            let p = candidate.get().params.at(i).NonNull()
+            check.samInterface(p) || p.IsSuspendFunc()
+        })
+        if is_converted { return true }
+    }
+    false
+}
+
+/// Whether `t` is a function type, or a type variable of `systems` that takes one. As in K2, that isn't known for one that only a lambda's result gives a type: `on(run { f })` is an `on(Any)`.
+priv fn Resolution.is_function(call: Resolution, t: types.Type, systems: arena.Row<check.SystemPtr>, depth: i64) -> bool needs { arena.Memory } {
+    if t.kind != .TypeVar { return call.c.funcView(t, -1).1 }
+    if depth > 8 { return true }
+    systems.any_match({ system =>
+        let variable = system.get().byVar.get(t.Param())
+        !variable.is_nil() && variable.get().lower.any_match({ lower => call.is_function(lower, systems, depth + 1) })
+    })
+}
+
+/// Which of the candidates the call means. None if no function fits, if it is ambiguous, or if a part of the call can't be typed yet.
+priv fn Resolution.best_by_inference(call: Resolution, candidates: arena.Row<check.CandidatePtr>) -> Option<u64> needs { arena.Memory } {
+    let Resolution { c, x, .. } = call
+    let v = infer.Solver.new()
+    let read = BranchReading {}
+    c.declare_missing(mut v.system.types, mut read.odd)
+    let receiver = candidates.at(0).get().callee.ext
+    let is_extension = receiver.kind != .Invalid
+    let operands: Vec<infer.Operand> = []
+    if is_extension { operands.push(.Value { ty: to_infer(mut v.system.types, c.platformRecv(x, receiver), mut read.odd) }) }
+    for argument in x.get().Args.view() { operands.push(c.branch_operand(mut v, BranchValue { x: argument }, .Dependent, mut read)) }
+    let functions: Vec<infer.Candidate> = []
+    for candidate in candidates.view() {
+        let extended = candidate.get().callee.ext
+        if (extended.kind != .Invalid) != is_extension || is_extension && !types.Type.same(extended, receiver) { return .None }
+        functions.push(c.function_of(mut v, x, candidate, mut read))
+    }
+    c.declare_missing(mut v.system.types, mut read.odd)
+    if read.odd || !v.system.faults().is_empty() { return .None }
+    let best = v.choose(functions, [], operands)
+    if best.len() == 1 { .Some(best[0]) } else { .None }
+}
+
+/// The function of `candidate` as `x` calls it.
+priv fn CheckerPtr.function_of(c: CheckerPtr, mut v: infer.Solver, x: syntax.CallPtr, candidate: check.CandidatePtr, mut read: BranchReading) -> infer.Candidate needs { arena.Memory } {
+    let f = candidate.get().callee.f
+    let callee = candidate.as_callee()
+    if candidate.get().explicit || f.get().NoInferRecv || !candidate.get().callee.ctx.is_nil() || f.get().LowPriority || !check.has_modifier_for(x, f) { read.odd = true }
+    let type_params = c.variables_of(mut v.system.types, candidate, mut read)
+    let params: Vec<infer.TypeId> = []
+    let is_extension = candidate.get().callee.ext.kind != .Invalid
+    if is_extension { params.push(to_infer(mut v.system.types, types.Subst_ApplyIn(candidate.get().sub, f.get().Recv), mut read.odd)) }
+    let elements: Vec<u64> = []
+    for i in 0i64..x.get().Args.len() {
+        let param = callee.param(i)
+        if param.get().NoInfer || param.get().Exact { read.odd = true }
+        if param.get().Vararg { elements.push(params.len()) }
+        params.push(to_infer(mut v.system.types, candidate.get().params.at(i), mut read.odd))
+    }
+    let owner = f.get().Owner
+    infer.Candidate {
+        function: infer.Function { type_params, params, result: v.system.types.any(), is_extension }
+        vararg: if callee.usesVararg() { .Some(elements) } else { .None }
+        defaults: callee.omitted().to_u64()
+        is_java: !owner.is_nil() && check.isJavaClass(owner)
+    }
+}

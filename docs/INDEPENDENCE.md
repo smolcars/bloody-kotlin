@@ -220,13 +220,13 @@ Build it and list its tools with
 "$BLOODY_KOTLIN_WORK/bin/proof"
 ```
 
-CI builds it once for each version of its sources, with the action
+CI tests and builds it once for each version of its sources, with the action
 [tools](../.github/actions/tools/action.yml), which puts `proof` on the path.
 
 - Each tool is a file and namespace of its own with `pub fn main_(args: Vec<str>) -> u8`
   and a line in [main.blood](../tools/proof/main.blood). It reads its arguments with `cli.parse`.
-- Its tests are in a file `..._tests.blood` beside it. What several tools need goes into a small
-  package beside them, as [lines](../tools/proof/lines.blood) and [differences](../tools/proof/differences.blood).
+- Its tests are in a file `..._tests.blood` beside it. What several tools need goes into a
+  namespace beside them, as [lines](../tools/proof/lines.blood) and [differences](../tools/proof/differences.blood).
 - It uses `std` where it can. Another of Blood's packages has to be downloaded for each build, so add one
   only for something that is worth it.
 - It replaces a tool in Python only when both gave the same results for the same real inputs, also

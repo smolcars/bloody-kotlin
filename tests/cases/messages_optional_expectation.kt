@@ -1,4 +1,4 @@
-// MESSAGES: -Xmulti-platform -Xexpect-actual-classes -opt-in=kotlin.ExperimentalMultiplatform -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/Common.kt,jvm:$SRC/Main.kt,jvm:$SRC/Same.kt
+// MESSAGES: -Xmulti-platform -Xexpect-actual-classes -opt-in=kotlin.ExperimentalMultiplatform -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/Common.kt,common:$SRC/SameCommon.kt,jvm:$SRC/Main.kt,jvm:$SRC/Same.kt
 // Annotation classes that other platforms may have can only be used in common code, and there only as annotations.
 // FILE: Common.kt
 import kotlin.js.JsName
@@ -9,6 +9,12 @@ expect annotation class Elsewhere(val name: String)
 expect annotation class Here()
 
 @Elsewhere("a") @Here @JsName("b") fun allowed() {}
+// FILE: SameCommon.kt
+package same
+
+annotation class OptionalExpectation
+@OptionalExpectation expect annotation class Ordinary()
+fun use(a: Ordinary) = a
 // FILE: Main.kt
 import kotlin.native.concurrent.ThreadLocal
 
@@ -26,5 +32,5 @@ typealias Marked = OptionalExpectation
 // FILE: Same.kt
 package same
 
-annotation class OptionalExpectation
 @OptionalExpectation annotation class Fine
+actual annotation class Ordinary

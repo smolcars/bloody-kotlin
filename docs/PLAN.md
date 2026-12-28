@@ -541,10 +541,6 @@ that returns one. None has a fix planned yet.
   names stand for Kotlin's `Throwable`. `(e as java.lang.Throwable).getMessage()` works.
 - `override fun getMessage(): Int` for a Kotlin interface, in an exception below a Java class
   whose `getMessage()` is final. Ours takes the two for one method.
-- `when (x) { !is Int, !in 1..9 -> ... }`: the later conditions of a branch don't know
-  the smart cast of those before.
-- `when (x) { is String, !is Int -> 0; else -> x + 1 }`: the later branches don't know
-  that `x` is an `Int`.
 - `in 1..3` in a `when` if a generic `contains` of the program takes the subject.
 - `o?.A<Int>(3)` for an inner class `A`: `unresolved reference`.
 - `::f` where the class has a property `f` and the class around it a function `f`.

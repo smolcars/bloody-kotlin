@@ -1,5 +1,5 @@
-// References to constructors of a library that have or take a value class: their signatures, as reflection and
-// equality see them.
+// References to constructors of a library that have or take a value class: their signatures, by which reflection
+// finds them.
 import lib.*
 import kotlin.jvm.internal.FunctionReference
 
@@ -14,7 +14,9 @@ fun main() {
     println(::Text.name)
     val second: (String, Int) -> Two = ::Two
     println(signature(second)); println(second("ab", 1).n)
-    println(signature(::Defaults))
+    println(signature(::Defaults)); println(signature(Outer()::In))
+    val none: () -> Defaults = ::Defaults
+    println(none().a.n)
     val generic: (List<Num>) -> Generic<Num> = ::Generic
     println(signature(generic))
 }
@@ -29,4 +31,5 @@ fun plain(n: Num) = n
 fun boxed(n: Num?): Num? = n
 @JvmInline value class Two(val n: Int) { constructor(s: String, m: Int) : this(s.length + m) }
 class Defaults(val a: Num = Num(1), val b: String = "")
+class Outer { inner class In(val n: Num) }
 @JvmInline value class Generic<T>(val l: List<T>)

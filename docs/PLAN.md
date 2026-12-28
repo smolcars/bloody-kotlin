@@ -452,6 +452,10 @@ that returns one. None has a fix planned yet.
 
 **Refused, but valid**
 
+- A function that is close to the JVM's limit of 64 KB: 500 times `x += a.map { it + 1 }.size`.
+  Each takes 144 bytes with ours and 120 with JetBrains', since the copy of an inline
+  function casts most objects that it loads, and slots 0 to 3 don't use their short
+  instructions.
 - Compose: a `try` around an object whose initializer declares a local `val m by D()` with
   a composable `getValue` and never reads `m`.
 - A contract's `callsInPlace(f, EXACTLY_ONCE)` with

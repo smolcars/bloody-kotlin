@@ -1,0 +1,381 @@
+/// Checks the declarations that code uses.
+namespace check
+
+fn UseWalk.walk(mut w: UseWalk, code: syntax.Node) needs { rt.Go } { syntax.Inspect(code, { n => w.visit(n) }) }
+
+/// Checks `n`, and returns whether the walk is to enter it.
+fn UseWalk.visit(mut w: UseWalk, n: syntax.Node) -> bool needs { rt.Go } {
+    if w.entered != n.d {
+        let own = annotations_of(w.c.file().Annotated(), n)
+        // In an argument of an annotation.
+        if own.len() == 0 { own = annotations_of(w.c.argAnnotations(), n) }
+        if own.len() > 0 {
+            w.check_annotations(own)
+            if syntax.node(n) is .VarStmt(_) { w.check_places_of_markers(own, true) }
+            if syntax.node(n) is .ObjectExpr(_) { w.check_no_subclass_opt_in(own, "a final class") }
+        } else {
+            // In an annotated expression, which the values of the annotation leave out.
+            own = annotations_of(w.c.argScopes(), n)
+        }
+        if own.len() > 0 {
+            let outside = w.entered
+            w.around.push(own)
+            w.entered = n.d
+            w.walk(n)
+            w.entered = outside
+            w.leave()
+            return false
+        }
+    }
+    match syntax.node(n) {
+        .LocalFun(f) => {
+            w.check_function(f.Decl(), types.ClassSymPtr {})
+            return false
+        }
+        .LocalClass(class) => {
+            // It is declared before the code that calls its constructor.
+            if !class.Decl().is_nil() { w.on_local_classes.insert(class.Decl().h, class.Annotations()) }
+            w.check_class_declaration(class.Decl(), class.Annotations())
+            return false
+        }
+        .ObjectExpr(object) => {
+            w.check_class_declaration(object.Decl(), rt.Slice<syntax.Annotation> {})
+            return false
+        }
+        .VarStmt(variable) => {
+            w.check_type(variable.Type())
+            if !variable.Delegate().is_nil() {
+                for call in [variable.Get(), variable.Set()] {
+                    if !call.is_nil() && !call.Sym().is_nil() { w.check_operator(use_position(variable.Delegate()), call.Sym()) }
+                }
+            }
+        }
+        .Destructure(d) => {
+            for part in d.Types().view() { w.check_type(part) }
+            w.check_components(d)
+        }
+        .For(loop_) => return w.check_loop(loop_)
+        .Assign(x) => {
+            w.written.insert(x.Target().d, true)
+            if x.Op() != syntax.ASSIGN { w.updated.insert(x.Target().d, true) }
+        }
+        .Is(x) => w.check_type(x.Ref())
+        .As(x) => w.check_type(x.Ref())
+        .ClassLit(x) => w.check_class_literal(x)
+        .CallableRef(x) => w.check_type(x.Type())
+        .Lambda(x) => w.check_lambda(x)
+        // Calls of a destructuring declaration are uses of its names: see `check_components`.
+        .Call(call) => {
+            if w.c.componentCalls().get(call) { return false }
+            w.check_call(call)
+        }
+        .Binary(x) => w.check_call(x.Call())
+        .Unary(x) => {
+            w.check_call(x.Call())
+            if x.Op() == syntax.INC || x.Op() == syntax.DEC {
+                // The operator uses the value too.
+                let markers = w.markers.of_type(if syntax.node(x.X()) is .Ident(name) && !name.Sym().is_nil() { name.Sym().Type() } else { syntax.node(x.X()).Type() })
+                w.require((syntax.ExprBasePtr { h: x.h }).Pos(), markers)
+                w.written.insert(x.X().d, true)
+                w.updated.insert(x.X().d, true)
+            }
+        }
+        .Index(x) => w.check_call(x.Call())
+        .Ident(x) => w.check_name(x)
+        .Member(x) => w.check_member(x)
+        _ => {}
+    }
+    true
+}
+
+/// Most files have none in arguments of annotations. A map would look at the key even if it is empty.
+priv fn annotations_of(all: rt.Map<syntax.Node, rt.Slice<syntax.Annotation>>, n: syntax.Node) -> rt.Slice<syntax.Annotation> needs { rt.Go } {
+    if all.len() == 0 { rt.Slice<syntax.Annotation> {} } else { all.get(n) }
+}
+
+/// Where a delegate or the range of a loop, whose operators are called without being written, is used: at the name that a call or
+/// a member ends with, and at the operator of another expression.
+fn use_position(x: syntax.Node) -> syntax.Pos needs { rt.Go } {
+    let .Call(call) = syntax.node(x) else { return syntax.node(x).Pos() }
+    let .Member(m) = syntax.node(call.Fun()) else { return syntax.node(call.Fun()).Pos() }
+    // Of `by x`, which calls `x.provideDelegate`: at `x`.
+    if call.Operator() && m.Name().is("provideDelegate") && syntax.node(m.X()) is .Checked(value) { return use_position(value.X()) }
+    if invoked_value(x) is .Some(value) { invoke_position(value) } else { m.P() }
+}
+
+/// The value `x` in `x()`, which calls `x.invoke` without writing it.
+priv fn invoked_value(call: syntax.Node) -> Option<syntax.Node> needs { rt.Go } {
+    if syntax.node(call) is .Call(c) && c.Operator() && syntax.node(c.Fun()) is .Member(m) && m.Name().is("invoke") { .Some(check.unchecked(m.X())) } else { .None }
+}
+
+/// Where `x()` uses the `invoke` of the value `x`: at the name of a variable or a property, else where the value starts.
+/// shortcut: a value in parentheses starts after them, unlike kotlinc's, until the tree has their place.
+priv fn invoke_position(x: syntax.Node) -> syntax.Pos needs { rt.Go } {
+    if syntax.node(x) is .Member(m) { return m.P() }
+    let first = x
+    while invoked_value(first) is .Some(value) { first = value }
+    syntax.StartPos(first)
+}
+
+/// Checks a `for` loop, which calls operators of its range. Returns whether the walk is to enter it.
+priv fn UseWalk.check_loop(mut w: UseWalk, x: syntax.ForPtr) -> bool needs { rt.Go } {
+    w.check_type(x.Type())
+    for part in x.Types().view() { w.check_type(part) }
+    if x.Range().is_nil() { return true }
+    let at = use_position(x.Range())
+    for f in [x.Iter(), x.HasNext(), x.Next()] { if !f.is_nil() { w.check_operator(at, f) } }
+    if x.IterVar().is_nil() { return true }
+    // Operators that were resolved like other calls.
+    w.walk(x.Range())
+    for operator in [check.unchecked(x.IterVar().Init()), x.HasNextX(), x.NextX()] {
+        if syntax.node(operator) is .Call(call) { w.check_call_at(call, at) }
+    }
+    w.walk(x.Body().as_node())
+    false
+}
+
+/// A destructuring declaration uses the value once for each of its names, `_` too, and calls a component for it.
+priv fn UseWalk.check_components(mut w: UseWalk, d: syntax.DestructurePtr) needs { rt.Go } {
+    if d.Stmts().len() == 0 || d.Stmts().at(0).Sym().is_nil() { return }
+    let names = d.NamesP()
+    for entry in d.Stmts().from(1).clipped().push_all(d.Skipped()).view() {
+        let .Call(call) = syntax.node(entry.Init()) else { continue }
+        if !w.c.componentCalls().get(call) || call.Sym().is_nil() { continue }
+        let number = numeric.decimal(call.Sym().Name().trim_prefix(rt.text("component"))) ?? 0
+        if number > 0 && number <= names.len() { w.check_call_at(call, names.at(number - 1)) }
+    }
+    let markers = w.markers.of_type(d.Stmts().at(0).Sym().Type())
+    for at in names.view() { w.require(at, markers) }
+}
+
+priv fn UseWalk.check_class_literal(mut w: UseWalk, x: syntax.ClassLitPtr) needs { rt.Go } {
+    w.is_in_class_literal = true
+    w.check_type(x.Ref())
+    w.is_in_class_literal = false
+    if !x.Ref().is_nil() || x.X().is_nil() || x.Bound() || x.Class_K() != types.Class { return }
+    // A class that is named as an expression, perhaps with annotations: `(@OptIn(M::class) C)::class`.
+    let (class, at) = (x.Class_C(), syntax.node(x.X()).Pos())
+    let own = annotations_of(w.c.file().Annotated(), x.X())
+    if own.len() == 0 { own = annotations_of(w.c.argAnnotations(), x.X()) }
+    w.around.push(annotations_of(w.c.argScopes(), x.X()))
+    w.around.push(own)
+    w.require_class(at, class)
+    w.leave()
+    w.leave()
+    w.check_class(at, class)
+    w.check_not_annotation(at, class, false)
+    match syntax.node(x.X()) {
+        .Ident(name) => w.check_deprecation_in_literal(name, class)
+        .Member(_) => w.check_qualifier(x.X(), class)
+        _ => {}
+    }
+}
+
+/// Checks the class of a class literal that is named by its simple name or by a typealias of the program.
+priv fn UseWalk.check_deprecation_in_literal(mut w: UseWalk, name: syntax.IdentPtr, class: types.ClassSymPtr) needs { rt.Go } {
+    let d = deprecation_of_class(class)
+    let is_by_name = syntax.node(class.Decl()) is .ClassDecl(_) && class.Outer().is_nil() && name.Name().eq(class.DisplayName())
+    if class.External() && d.since != "" || is_by_name {
+        // Only a warning is reported for a class by its own name.
+        if !is_by_name || !d.is_error() { w.check_deprecation(name.P(), class.DisplayName(), move d) }
+        return
+    }
+    for alias in w.markers.program.aliases.get(name.Name()).view() {
+        if !(syntax.node(alias.Decl()) is .TypeAliasDecl(_)) || alias.Class() != class || !deprecated_class_in(alias.Type(), true, 0).is_nil() { continue }
+        let _ = w.report_expansion(name.P(), alias, false)
+        return
+    }
+}
+
+/// Checks the classes that a qualifier names, if a warning says that they are deprecated: `class`, which its last name names, and those
+/// around it, as far as they are written, as in `Outer.Nested`.
+fn UseWalk.check_qualifier(mut w: UseWalk, qualifier: syntax.Node, class: types.ClassSymPtr) needs { rt.Go } {
+    let (written, named) = (qualifier, class)
+    while !named.is_nil() {
+        let (name, at, before) = match syntax.node(written) {
+            .Member(x) => if x.Safe() || !x.Prop().is_nil() { return } else { (x.Name(), x.P(), x.X()) }
+            .Ident(x) => if !x.Sym().is_nil() || x.Implicit() { return } else { (x.Name(), x.P(), syntax.Node {}) }
+            _ => return
+        }
+        if !name.eq(check.simpleName(named)) { return }
+        let d = deprecation_of_class(named)
+        if !d.is_error() { w.check_deprecation(at, named.DisplayName(), move d) }
+        written = before
+        named = named.Outer()
+    }
+}
+
+priv fn UseWalk.check_lambda(mut w: UseWalk, x: syntax.LambdaPtr) needs { rt.Go } {
+    let reference = x.Ref()
+    if !reference.is_nil() {
+        if reference.X().is_nil() && reference.Type().is_nil() {
+            let class = w.c.lookupClass(reference.Name())
+            // `::KotlinActual`
+            if !class.is_nil() && check.isAnnotationClass(class) { w.check_class((syntax.ExprBasePtr { h: x.h }).Pos(), class) }
+        }
+        if !x.Body().is_nil() {
+            syntax.Inspect(x.Body().as_node(), { n =>
+                match syntax.node(n) {
+                    .Ident(name) => if name.Name().eq(reference.Name()) { w.referenced.insert(name.P().key(), true) }
+                    .Member(member) => if member.Name().eq(reference.Name()) { w.referenced.insert(member.P().key(), true) }
+                    _ => {}
+                }
+                true
+            })
+        }
+    }
+    for p in x.Params().view() {
+        if p.is_nil() { continue }
+        w.check_type(p.Type())
+        for part in p.Types().view() { w.check_type(part) }
+    }
+}
+
+priv fn UseWalk.is_referenced(w: UseWalk, at: syntax.Pos) -> bool { w.referenced.contains(at.key()) }
+
+/// Whether the code is outside of the class `owner` and its subclasses: an implicit receiver of that class is no `this` then.
+fn UseWalk.is_outside(w: UseWalk, owner: types.ClassSymPtr) -> bool needs { rt.Go } { !w.classes.any({ class => class.IsSubclassOf(owner) }) }
+
+priv fn UseWalk.check_name(mut w: UseWalk, x: syntax.IdentPtr) needs { rt.Go } {
+    let (is_written, is_updated, at) = (w.written.contains(x.h.to_u64()), w.updated.contains(x.h.to_u64()), x.P())
+    let v = x.Sym()
+    if !v.is_nil() {
+        if is_updated { w.check_variable(v, at, false) }
+        w.check_variable(v, at, is_written)
+        if v.Kind() == types.Prop && !v.Owner().is_nil() && !v.Owner().External() && w.is_outside(v.Owner()) { w.require_class(at, v.Owner()) }
+    } else if !is_written {
+        w.check_property_accessor(x.Name(), x.Getter(), types.FunSymPtr {}, at, false)
+    }
+    let expected = w.c.callExpected().get(x)
+    if !expected.is_nil() { w.check_operator(at, expected) }
+    let member = x.Member()
+    if !member.is_nil() {
+        // A member of an implicit receiver. The old resolution finds hidden functions and overrides of library properties, which kotlinc
+        // resolves around.
+        let p = member.Prop()
+        w.skips_hidden = p.is_nil() || p.Owner().is_nil() || !w.c.gives_way(p, p.Owner())
+        if is_updated { w.check_access(member, false) }
+        w.check_access(member, is_written)
+        w.skips_hidden = false
+        // The `x` of `val b: C = x`, of the companion of `C`.
+        if x.CSR() && syntax.node(member.X()) is .Ident(receiver) && receiver.Implicit() && !receiver.Object().is_nil() { w.check_object(receiver.Object(), at) }
+    }
+    if !x.Object().is_nil() && !x.Implicit() {
+        w.check_object(x.Object(), at)
+        w.check_alias_of_object(x.Name(), x.Object(), at)
+    }
+}
+
+priv fn UseWalk.check_member(mut w: UseWalk, x: syntax.MemberPtr) needs { rt.Go } {
+    let is_written = w.written.contains(x.h.to_u64())
+    let skips = match syntax.node(x.X()) {
+        // The hidden member of a superclass implements the one that is visible.
+        .Super(_) => !x.Prop().is_nil()
+        _ => false
+    }
+    w.skips_hidden = skips
+    if w.updated.contains(x.h.to_u64()) { w.check_access(x, false) }
+    // kotlinc resolves around a property of an implicit receiver whose setter is hidden, to one at the top level.
+    w.skips_hidden = skips || is_written && syntax.node(x.X()) is .This(this) && this.Implicit()
+    w.check_access(x, is_written)
+    w.skips_hidden = false
+    if !x.Object().is_nil() { w.check_object(x.Object(), x.P()) }
+    let is_implicit = syntax.node(x.X()) is .Ident(receiver) && receiver.Implicit()
+    if !x.Static().is_nil() && !x.X().is_nil() && !is_implicit {
+        // The class of a static member: `JavaClass.f()`.
+        let at = syntax.node(x.X()).Pos()
+        w.require_class(at, x.Static())
+        w.check_deprecation(at, x.Static().DisplayName(), deprecation_of_class(x.Static()))
+    }
+}
+
+/// Checks a read or, with `is_write`, an assignment of the property or field `x`.
+priv fn UseWalk.check_access(mut w: UseWalk, x: syntax.MemberPtr, is_write: bool) needs { rt.Go } {
+    let v = if x.Prop().is_nil() { x.Field() } else { x.Prop() }
+    if v.is_nil() { w.check_property_accessor(x.Name(), x.Getter(), x.Setter(), x.P(), is_write) } else { w.check_variable(v, x.P(), is_write) }
+}
+
+/// Checks the use of an object, or of a companion object by the name of its class, as a value.
+fn UseWalk.check_object(mut w: UseWalk, object: types.ClassSymPtr, at: syntax.Pos) needs { rt.Go } {
+    w.require_class(at, object)
+    w.check_not_annotation(at, object, true)
+    let since = w.c.sinceKotlinClassVersion(object)
+    let own = if since.is_empty() { deprecation_of_class(object) } else { checks.Deprecation { level: .Hidden, since: since.to_str() } }
+    let of_class = deprecation_of_class(object.CompanionOf())
+    if of_class.is_worse_than(own) { w.check_deprecation(at, object.CompanionOf().DisplayName(), move of_class) } else { w.check_deprecation(at, object.DisplayName(), move own) }
+}
+
+/// Checks a typealias that is used as the value of the object, or of the companion object, of the class that it stands for.
+priv fn UseWalk.check_alias_of_object(mut w: UseWalk, name: rt.Str, object: types.ClassSymPtr, at: syntax.Pos) needs { rt.Go } {
+    for alias in w.markers.program.aliases.get(name).view() {
+        let class = alias.Class()
+        if class.is_nil() || class != object && class.Companion() != object || !w.sees(alias) { continue }
+        w.check_alias(at, alias)
+    }
+}
+
+/// Checks a use of the typealias itself.
+fn UseWalk.check_alias(mut w: UseWalk, at: syntax.Pos, alias: types.AliasSymPtr) needs { rt.Go } {
+    let markers = w.markers.of_alias(alias, 0)
+    w.require(at, markers)
+    w.check_deprecation(at, alias.Name(), checks.unless_hidden(deprecation_of_alias(alias)))
+}
+
+/// Whether the simple name of the typealias means it in the file: if it is in its package or imported, unless the name of something else is.
+fn UseWalk.sees(w: UseWalk, alias: types.AliasSymPtr) -> bool needs { rt.Go } {
+    if !alias.Outer().is_nil() { return true }
+    if w.c.import_of(alias.Name().to_str()) is .Some(path) { return path.eq(alias.Pkg().concat(rt.text(".")).concat(alias.Name())) }
+    alias.Pkg().eq(w.c.file().Package()) || w.c.file().Imports().any_match({ import => import.Star() && import.Path().eq(alias.Pkg()) })
+}
+
+/// Checks a read or an assignment of a variable, a property or a field.
+priv fn UseWalk.check_variable(mut w: UseWalk, v: types.VarSymPtr, at: syntax.Pos, is_write: bool) needs { rt.Go } {
+    // Only the accessors of a delegated property use its field.
+    if syntax.node(v.Decl()) is .PropDecl(d) && !d.DelegateOf().is_nil() { return }
+    match v.Kind() {
+        types.Global | types.Prop => {
+            if v.Kind() == types.Global && (if is_write { v.InlineSetter() } else { v.InlineGetter() }) { w.check_inline_target(at, if v.Part().is_empty() { v.Facade() } else { v.Part() }) }
+            let markers = w.markers.of_property(v, is_write)
+            w.require(at, markers)
+            w.check_deprecated_property(at, v.Name(), if is_write { deprecation_of_write(v) } else { deprecation_of_read(v, w.is_referenced(at)) })
+        }
+        // The checker makes some variables itself, as for `a[i] += 1`.
+        types.Local | types.Param => if !is_write && !v.Name().has_prefix(rt.text("<")) {
+            // Those of the typealiases in its type too, which only the written type has.
+            let markers = joined(w.markers.of_type(v.Type()), w.markers.of_written_type(written_type_of(v), 0))
+            w.require(at, markers)
+        }
+        types.Static => {
+            if !is_write {
+                let markers = w.markers.of_entry(v)
+                w.require(at, markers)
+            }
+            w.check_deprecation(at, v.Name(), deprecation_of_static(v))
+        }
+        _ => {}
+    }
+}
+
+priv fn written_type_of(v: types.VarSymPtr) -> syntax.TypeRefPtr needs { rt.Go } {
+    match syntax.node(v.Decl()) {
+        .VarStmt(d) => if d.Sym() == v { d.Type() } else { syntax.TypeRefPtr {} }
+        .Param(d) => d.Type()
+        _ => syntax.TypeRefPtr {}
+    }
+}
+
+/// Checks a read or an assignment of the property `name` by its accessors: one of the class path, or an extension property of the program.
+priv fn UseWalk.check_property_accessor(mut w: UseWalk, name: rt.Str, getter: types.FunSymPtr, given_setter: types.FunSymPtr, at: syntax.Pos, is_write: bool) needs { rt.Go } {
+    let setter = if is_write && given_setter.is_nil() && !getter.is_nil() { getter.ExtSetter() } else { given_setter }
+    let f = if is_write && !setter.is_nil() { setter } else { getter }
+    if f.is_nil() { return }
+    let p = w.markers.program.properties.get(f)
+    if !p.is_nil() {
+        w.check_deprecated_property(at, name, if f == setter { deprecation_of_write(p) } else { deprecation_of_read(p, w.is_referenced(at)) })
+    } else if f.Decl().is_nil() {
+        w.check_function_use(f, name, at, types.Type {})
+    } else {
+        // The property of an override of a Java getter: `first` of `getFirst()`.
+        w.check_deprecation(at, name, w.c.deprecation_as_override(f))
+    }
+}

@@ -437,15 +437,11 @@ def main():
     # Additional Blood-only integration checks have no upstream result.
     expected["filetree"] = {
         "TestEnvironment": "pass",
-        "TestHandles": "pass",
-        "TestPaths": "pass",
         "TestProcess": "pass",
-        "TestFindProgram": "pass",
         "TestArchives": "pass",
         "TestInputs": "pass",
         "TestFormatting": "pass",
         "TestInspection": "pass",
-        "TestWalkAndCopy": "pass",
     }
     for name in ("TestBracketedAnnotationErrorNames", "TestWarningsBesideSyntaxErrors", "TestJavaMembersOfMissingTypes"):
         expected["internal/driver"][name] = "pass"

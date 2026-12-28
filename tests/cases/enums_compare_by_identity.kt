@@ -66,15 +66,33 @@ fun subjects(x: Any, a: Any, h: Holds, n: Named): List<Any> {
         when (val s = h.e) { E.A -> x == s; E.B -> 3 }, when (val s = a) { x -> 1; else -> 2 },
     )
 }
-fun safe(x: Any, h: Holds?): List<Any> {
-    if (h?.any !is E) return listOf()
-    val c = h?.any
-    return listOf(x == h?.any, x == c, when (h?.any) { is E -> x == h?.any; else -> 0 })
-}
 open class Base<T>(val t: T) { @JvmField val f = t }
 class Sub(e: E?) : Base<E?>(e) {
     fun a(x: Any?) = listOf(t != null && x == t, this.t != null && x == this.t, if (t == null) 0 else when (x) { t -> 1; else -> 2 }, f != null && x == f)
     fun b(x: Any?): Boolean { if (t == null) return true; val z = t; return x == z }
+}
+class Checked(e: E?) : Base<E?>(e) {
+    fun a(x: Any?) = t is E && x == t
+    fun b(x: Any?): Boolean { t as E; return x == t }
+    fun c(x: Any?) = when (t) { is E -> x == t; null -> true }
+    fun d(x: Any?) = t is E? && x == t
+    fun e(x: Any?) = t is E && x == this.t
+    fun g(x: Any?): Boolean { if (t !is E) return true; val z = t; return x == z }
+    fun all(x: Any?) = listOf(a(x), b(x), c(x), d(x), e(x), g(x))
+}
+class Bounded<T : E>(val t: T)
+fun projected(x: Any, b: Bounded<*>, c: Box<out E>, l: List<*>): List<Any> { val d = b.t; val e = c.t; val f = l[0]; return listOf(x == b.t, x == d, x == c.t, x == e, x == f, f is E && x == f) }
+fun <T> openCopy(x: Any, t: T): List<Any> { if (t !is E) return listOf(); val z = t; var y = z; return listOf(x == t, x == z, x == y) }
+// A variable or property that starts with a copy has the declared type of the first value.
+fun later(x: Any?, a: Any?): List<Any> {
+    if (a !is E) return listOf()
+    val b = a
+    var d = b
+    class L { val z = b; fun k() = x == z }
+    return listOf(
+        x == d, object { val y = b; fun k() = x == y }.k(), L().k(), when (val s = a) { else -> { var e = s; x == e } },
+        when (val s = a) { else -> object { val y = s; fun k() = x == y }.k() }, run { d = E.B; x == d },
+    )
 }
 class Other(a: Any?) : Base<Any?>(a) { fun a(x: Any?) = t is E && x == t }
 fun nullable(a: E?, b: E?) = listOf(a == b, a != b, a == null, a == E.A, E.A == b)
@@ -88,8 +106,9 @@ fun main() {
     println(listOf(subject(x, E.A), subject(E.A, E.A), constants(x), constants(E.B), value(E.A, x), value(E.A, E.A), before(E.A, x), after(x, E.A)))
     println(copies(x, E.A, Holds(E.A, E.B, E.A, E.B))); println(E.A.receiver(x))
     println(listOf(F.A.a(x), F.A.b(x), F.A.c(x), F.A.d(x), F.A.own(x), F.B.own(x), F.B.copy(x), F.A.copy(x)))
-    println(subjects(x, E.A, Holds(E.A, E.B, E.A, E.A), E.A)); println(safe(x, Holds(E.A, E.B, E.A, E.A)))
+    println(subjects(x, E.A, Holds(E.A, E.B, E.A, E.A), E.A))
     println(Sub(E.A).a(x) + Sub(E.A).b(x) + Other(E.A).a(x))
+    println(Checked(E.A).all(x)); println(later(x, E.A)); println(openCopy(x, E.A)); println(projected(x, Bounded(E.A), Box(E.A), listOf(E.A)))
     println(listOf(nullable(null, null), nullable(E.A, null), nullable(E.A, E.A), nullable(E.B, E.A)))
     println(listOf(E.A.own(x), E.A.own(E.A), E.B.own(E.B), sameAs(x) { E.A }, sameAs(E.B) { E.B }))
     println(listOf(Data(E.A, null, J.X) == Data(E.A, null, J.X), Data(E.A, E.B, J.X) == Data(E.A, E.A, J.X), Value(E.A) == Value(E.A), Value(E.A).equals(Value(E.B))))

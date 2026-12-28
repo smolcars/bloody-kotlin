@@ -478,6 +478,9 @@ that returns one. None has a fix planned yet.
 
 **Refused, but valid**
 
+- `h?.any` has no smart cast: `if (h?.any !is E) return null; return h?.any` for an
+  `Any?` in an `H?` is refused. With an enum `E`, `x == h?.any` after it asks the
+  `equals` of `x`, where JetBrains' compares by identity.
 - `Liar() == this` for a class `Liar` in an extension of `Any?` after `this is E`, an
   enum: "operator '==' cannot be applied to Liar and E".
 - Compose: a `try` around an object whose initializer declares a local `val m by D()` with

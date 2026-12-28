@@ -1,0 +1,108 @@
+/// What the type of a receiver alone says about the type parameters of a generic extension. K2 throws out a candidate that can't have the receiver before it looks at the arguments (its INAPPLICABLE_WRONG_RECEIVER).
+namespace check
+
+/// The constraint that a receiver of type `t` has to fit the generic extension `f`, in a system of its own, and the type it has to have there. None if that says nothing.
+priv fn CheckerPtr.receiver_constraint(c: check.CheckerPtr, f: types.FunSymPtr, t: types.Type, at: syntax.Pos) -> Option<(check.SystemPtr, types.Type)> needs { arena.Memory } {
+    if f.Recv_kind() == .Invalid || f.TypeParams().len() == 0 || t.kind == .Invalid { return .None }
+    let s = check.newSystem(c)
+    let wanted = types.Subst_Apply(s.fresh(f.TypeParams(), arena.Table<types.TypeParamSymPtr, types.Arg> {}, at), f.Recv())
+    s.sub(c.with_fresh_stubs(s, t, at)?, wanted)
+    .Some((s, wanted))
+}
+
+/// `t` with fresh variables of `s` for the types that the builders around the code are still to find (see `hasStub`), as nothing else says anything about them here: a `List<R>` is never a `Closeable?`, whatever `R` is. None if `t` has other variables.
+priv fn CheckerPtr.with_fresh_stubs(c: check.CheckerPtr, s: check.SystemPtr, t: types.Type, at: syntax.Pos) -> Option<types.Type> needs { arena.Memory } {
+    let stubs = arena.Row<types.TypeParamSymPtr> {}
+    let has_others = false
+    let _ = t.Has({ part =>
+        if part.kind == .TypeVar {
+            let v = part.Param()
+            if c.stubs().get(v).is_nil() { has_others = true } else if stubs.index_of(v, { a, b => a == b }) < 0 { stubs.push(v) }
+        }
+        false
+    })
+    if has_others { return .None }
+    .Some(if stubs.len() == 0 { t } else { types.Subst_Apply(s.fresh(stubs, arena.Table<types.TypeParamSymPtr, types.Arg> {}, at), t) })
+}
+
+/// Whether the extension `f` can't have a receiver of type `t` whatever its type arguments are, and whether the receiver leaves one of its type parameters without a constraint then.
+pub fn CheckerPtr.recvContradicts(c: check.CheckerPtr, f: types.FunSymPtr, t: types.Type, at: syntax.Pos) -> (bool, bool) needs { arena.Memory } {
+    let (s, _) = c.receiver_constraint(f, t, at) ?? { return (false, false) }
+    if s.ok() { s.complete() }
+    // That nothing says what a variable is isn't the receiver's fault.
+    if s.ok() && !s.errs().any_match({ e => !e.name.has_prefix(arena.text("CANNOT_INFER")) }) { return (false, false) }
+    (true, s.vars().sub(0, f.TypeParams().len()).any_match({ v => v.lower().len() == 0 && v.upper().len() == 0 }))
+}
+
+/// Whether a receiver of type `t` gives a type parameter of the extension `f` a type out of its bounds, as a `List<Int>` does to the `T` of `Closeable?.use`.
+pub fn CheckerPtr.recvOutOf(c: check.CheckerPtr, f: types.FunSymPtr, t: types.Type, at: syntax.Pos) -> bool needs { arena.Memory } {
+    let (s, wanted) = c.receiver_constraint(f, t, at) ?? { return false }
+    c.recvOutOfBounds(s, wanted)
+    s.vars().any_match({ v => v.recvOut() })
+}
+
+/// Marks the variables of `s` in `want`, the type of the receiver that a candidate takes, for which the receiver gives a type out of a bound that has no variables: 1 for `fun <T : A> T.c()`, or an `Optional<Any?>` for
+/// `fun <T : Any> Optional<out T>.getOrNull()`. A captured projection is within the bounds: a `Foo<out Number?>` for `fun <T : Any> Foo<T>.boo()`.
+pub fn CheckerPtr.recvOutOfBounds(c: check.CheckerPtr, s: check.SystemPtr, want: types.Type) needs { arena.Memory } {
+    for v in s.vars().view() {
+        if v.fixed() || v.proj() || !want.Has({ part => part.kind == .TypeVar && part.Param() == v.v() }) { continue }
+        for bound in v.v().Bounds().view() {
+            if bound.HasVars() || bound.HasParams() { continue }
+            for t in v.lower().view() { if check.certainType(t) && !c.subtype(t, bound) { v.set_recvOut(true) } }
+        }
+    }
+}
+
+/// Marks the variables of `s` that the receiver's type `recv` gives the capture of an `out` projection for a `T?`, an invariant type argument of `want`. K2 has no `T?` that is the capture, so the receiver doesn't fit: an `Array<out Int?>` for
+/// `fun <T : Any> Array<T?>.filterNotNull()`.
+pub fn recvNullableCapture(s: check.SystemPtr, recv: types.Type, want: types.Type) needs { arena.Memory } {
+    let given = recv.Flex().NonNull()
+    if want.kind != .Class { return }
+    want.class.Ensure()
+    if given.kind != .Class || given.class != want.class { return }
+    let count = want.args.Len()
+    if count == 0 || given.args.Len() != count || want.class.TypeParams().len() != count { return }
+    for i in 0..count {
+        let (g, w) = (given.args.Get(i), want.args.Get(i))
+        if g.variance != .Out || w.variance != .Invariant || types.declaredVar(want.class, i) != .Invariant { continue }
+        if w.T.kind != .TypeVar || !w.T.is_nullable || w.T.is_platform { continue }
+        let v = s.byVar().get(w.T.Param())
+        if v.is_nil() || v.fixed() { continue }
+        v.set_recvOut(true)
+        v.set_recvNullCapt(true)
+    }
+}
+
+/// Reports the call `x` of `best`, whose system `s` is solved, if the receiver gives a type argument out of its bounds, and says whether it does. Then no candidate takes the receiver. K2 names all it threw out, those of the packages that
+/// every file imports too: `List<T>.getOrNull(index)` next to `Optional<out T>.getOrNull()`.
+pub fn CheckerPtr.recvOutReported(c: check.CheckerPtr, x: syntax.CallPtr, best: check.CandidatePtr, s: check.SystemPtr) -> bool needs { arena.Memory } {
+    if !best.tparams().any_match({ p => s.is_out_of_bounds(best.sub().get(p).T) }) { return false }
+    let name = best.f().Name()
+    let at = check.calleePos(x)
+    let thrown_out = if c.u().ext().tableShared().kotlin() { c.other_functions_with_defaults(name) } else { c.wrongRecvFuns(name) }
+    if thrown_out.len() > 1 { c.report_extensions(at, name, thrown_out) } else { c.refuse(at, checks.OtherReceiver.OutOfBounds.error(), [name.to_str(), c.shown(best.f().Recv())]) }
+    true
+}
+
+/// Whether `recvOutOfBounds` marked the variable `t`.
+priv fn SystemPtr.is_out_of_bounds(s: check.SystemPtr, t: types.Type) -> bool needs { arena.Memory } {
+    if t.kind != .TypeVar { return false }
+    let v = s.byVar().get(t.Param())
+    !v.is_nil() && v.recvOut()
+}
+
+/// Reports the receiver of the call `x` of the generic extension `f`, whose type is `t`, if `f` can't have it at all and the call has errors already. This one is in their place. Those that say what can't be inferred stay if the
+/// receiver leaves a type parameter without a constraint.
+pub fn CheckerPtr.contradictoryRecv(c: check.CheckerPtr, x: syntax.CallPtr, f: types.FunSymPtr, t: types.Type) -> bool needs { arena.Memory } {
+    let at = syntax.node(x.Fun()).Pos()
+    let places = Set.new<syntax.Pos>()
+    let _ = places.insert(at)
+    let _ = places.insert(x.P())
+    for a in x.Args().view() { let _ = places.insert(syntax.StartPos(a)) }
+    if !c.errs().any_match({ e => places.contains(e.Pos()) }) { return false }
+    let (contradicts, leaves_unconstrained) = c.recvContradicts(f, t, at)
+    if !contradicts { return false }
+    c.set_errs(c.errs().remove_matching({ e => places.contains(e.Pos()) && checks.gives_way_to_receiver(e.Name().to_str(), leaves_unconstrained) }))
+    c.refuse(at, checks.OtherReceiver.One.error(), [f.Name().to_str(), c.shown(f.Recv())])
+    true
+}

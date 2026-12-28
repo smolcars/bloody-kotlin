@@ -114,8 +114,11 @@ are left to them:
 
 - calls with a lambda, a callable reference or a collection literal in an argument, and
   calls inside a builder's lambda
-- calls that are an argument of an overloaded function. The right side of a number's operator is
-  solved with the choice of the operator's overload, in [operands.blood](../compiler/check/operands.blood)
+- calls that are an argument of an overloaded function, where
+  [inferred_overloads.blood](../compiler/check/inferred_overloads.blood) can't choose the function,
+  because one is an extension of another type, one needs a context or none is clearly the best.
+  The old rules resolve the call again then, and report the errors. The right side of a number's
+  operator is solved with the choice of its overload, in [operands.blood](../compiler/check/operands.blood)
 - calls with type arguments, context arguments, `@NoInfer` or an argument that turns into a
   functional interface or a suspend function
 - a reified parameter that would be an intersection, which can be an error
@@ -245,9 +248,10 @@ references, with operators on literals, 2 overloads, 3 callable references, 4 la
 5 overloads that a lambda decides, 6 builder inference, 7 the rest of the old inference goes.
 Each bug belongs to the last step it needs. A step's pull request says what became of its bugs.
 
-**`tests/generated/known.tsv`**, 63 programs. They were 69 when the engine was first compared
+**`tests/generated/known.tsv`**, 50 programs. They were 69 when the engine was first compared
 with them. Of the 68 that could be, 41 stayed wrong until calls are solved in the same
-system. The switch for branches changed the list a little since.
+system. The switch for branches changed the list a little since. The table counts them as they
+were then.
 
 | Step | Programs | Which |
 | --- | --- | --- |
@@ -269,10 +273,8 @@ program shows the cause.
 | Step | Program |
 | --- | --- |
 | 1 or 4 | `with(o) { c.with(other) }` for an `o: Over<*>` |
-| 2 | `ul + (if (c) 1u!! else ul)` for a `ULong`: refused here. Only the operators of signed numbers are chosen with their operand |
-| 2 | `'b' < cast('c')` for a `fun <T> cast(x: Any?): T`: refused here. A comparison of a `Char` isn't chosen with its operand yet, only a range |
-| 2 | `for (k in 1..id(i))` and `5.plus(id(i))` for an `i: I` with `I : Int`: refused here. The operand stays an `I` |
 | 2 | `return (when (d) { true -> 1u!!; false -> null.orSo(ub) })!!` for an `Any?`, and `typed(same(1u, -(-(127))))` in such a tree: a branch ends in a generic call where a type is expected |
+| 2 | `l == (maybe(1) ?: 2)` for a `Long` and a `fun <T> maybe(x: T): T?`: refused here, as the right side is an `Int` |
 | 2 | `two(1u + 1u, 3)` for a `two(a: T, b: T)`: accepted here |
 | 7 | `second(box, if (on) maybe(1) ?: 2 else 3L)` for a `second(Box<T>, V)` and a `Box<*>`: the `1` is an `Int` here and a `Long` in kotlinc. The captured type leaves the call to the older rules |
 | 7 | A warning about `val m: Map<Int, Any> = WeakHashMap()` calls the key an `Int`, and kotlinc an `Int?` |
@@ -332,8 +334,6 @@ written against the rules.
 | `if (c) l else (if (d) s else (if (e) 1u else 300))` for a `Long` and a `String` | refuses it | accepted | K2's rule for an intersection that isn't below the upper bound, `specialResultForIntersectionType`. Not certain yet |
 | `{ if (c) { (if (d) { f() }) } }` as a `() -> Unit` | wants an `else` | accepted | The step for lambdas: a branch in parentheses is used as a value |
 | `{ (if (c) 1u else 1) ?: s }` as a `() -> Unit`, for a `String` | refuses it | accepted | The step for lambdas: the left side of a last `?:` is joined with the right one |
-| `pick(1!!)` for a `pick(Long?)` and a `pick(String?)`, also `maxOf(l, 1!!)` | takes a `Long` | refused, no candidate takes an `Int` | The step for overloads: an argument stays an open literal until the function is chosen |
-| `ul + (if (c) 1u!! else ul)` for a `ULong`, also `<`, `+=` and `1u!! ?: ul` | gives a `ULong` | refused | The step for calls: an unsigned literal before a `!!` stays open too |
 | `() -> Any` as `{ if (c) { if (d) 1 else 2u } else { if (d) 3 } }`, also `{ if (c) 1u else if (d) 300 }` | gives a value or a `Unit` | refused | The step for lambdas: a branch without a value gives a `Unit` |
 | `Callable<Any> { if (c) { if (d) 1u else 300 } }` | refuses it | accepted | The step for lambdas: the type argument that is written doesn't reach the lambda as an expected type |
 | `fun <T> made(v: T): List<() -> String> = listOf(object : () -> String { override fun invoke() = "$v" }, { "b" })` | accepts it | refused, a type mismatch | The step for lambdas |

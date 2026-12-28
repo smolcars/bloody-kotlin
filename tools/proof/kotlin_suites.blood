@@ -69,14 +69,14 @@ priv fn Pool.keep(mut pool: Pool, program: Program, move running: partner.Partne
 /// An answer, or what the program said about errors when it gave none.
 priv struct Said { line: Option<str>, late: bool, errors: str }
 
-priv fn Pool.ask(mut pool: Pool, program: Program, command: std.sys.Command, line: str, seconds: u64) -> Said needs { Host } fails { std.sys.IoError, work.Refused } {
+priv fn Pool.ask(mut pool: Pool, program: Program, command: std.sys.Command, line: str, seconds: u64, stop: Atomic<bool>) -> Said needs { Host } fails { std.sys.IoError, work.Refused } {
     let running = match move pool.take(program) {
         .Some(running) => running
         .None => partner.Partner.start(command, std.path.join(pool.folder, if program == .Compiler { "compiler" } else { "java" }))?
     }
     let answer = {
         errdefer partner.Partner.abort(move running)
-        running.ask(line, seconds)?
+        running.ask(line, seconds, stop)?
     }
     if answer.line is .None { return Said { line: .None, late: answer.late, errors: partner.Partner.stop(move running, answer.late)?.said } }
     pool.keep(program, move running)
@@ -166,6 +166,8 @@ pub struct Suite {
     /// The annotations for the tests of each folder in FOREIGN.
     foreign: Vec<Vec<str>> = []
     javac_program: str = "javac"
+    /// Set when one worker can't go on or a signal came. Then none goes on.
+    stop: Atomic<bool> = Atomic.new(false)
 }
 
 pub fn Suite.data(suite: Suite) -> str { std.path.join(suite.kotlin, "compiler/testData") }
@@ -379,7 +381,7 @@ priv fn Suite.compile_kotlin(suite: Suite, args: Vec<str>, names: Map<str, str>,
     let command = std.sys.command(suite.compiler)
     command.args = ["-serve"]
     command.env = .Some(suite.environment.clone())
-    let said = pool.ask(.Compiler, command, std.json.encode(args), suite.limits.compile)?
+    let said = pool.ask(.Compiler, command, std.json.encode(args), suite.limits.compile, suite.stop)?
     let .Some(line) = said.line else { return .Some(Problem { category: "crash", text: if said.late { "timed out" } else { said.errors } }) }
     let reply = server.Reply.read(line)?
     let ended: Option<partner.End> = if reply.exit ?? false { pool.stop(.Compiler)? } else { .None }
@@ -537,7 +539,7 @@ priv fn Suite.run_box(suite: Suite, mut case: kotlin_cases.Test, folder: str, mu
     command.env = .Some(suite.environment.clone())
     done.folders.reverse()
     let line = "x\t${if case.has("WITH_REFLECT") { "1" } else { "0" }}\t${programs.facade(file.name, file.text)}\t${std.text.join(done.folders, ":")}"
-    let said = pool.ask(.Java, command, line, suite.limits.box + 30)?
+    let said = pool.ask(.Java, command, line, suite.limits.box + 30, suite.stop)?
     let (status, detail) = match said.line {
         .Some(answer) => {
             let parts = answer.splitn("\t", 3)
@@ -697,6 +699,9 @@ pub struct Share { done: Vec<(u64, Outcome)>, broken: str }
 /// Takes one test after the other until none is left.
 pub fn Suite.work(suite: Suite, worker: u64, next: Atomic<u64>) -> Share needs { Host } {
     let share = Share { done: [], broken: "" }
+    // The test that runs, to say where it broke.
+    let at = ""
+    let broken = ""
     try {
         let folder = suite.own("worker$worker")
         std.sys.Fs.make_dir_all(folder)?
@@ -704,27 +709,57 @@ pub fn Suite.work(suite: Suite, worker: u64, next: Atomic<u64>) -> Share needs {
         {
             errdefer Pool.abort(move pool)
             loop {
+                if suite.stop.load(.Relaxed) { fail work.refuse("Interrupted") }
                 let number = next.fetch_add(1, .Relaxed)
                 if number >= suite.tests.len() { break }
+                at = "${suite.tests[number].path}: "
                 share.done.push((number, suite.run_one(number, mut pool)?))
+                at = ""
             }
         }
         Pool.close(move pool)?
     } catch {
-        std.sys.IoError { path, kind } => { share.broken = "$path: ${kind.message()}" }
-        work.Refused { why } => { share.broken = why }
+        std.sys.IoError { path, kind } => { broken = "$at$path: ${kind.message()}" }
+        work.Refused { why } => { broken = "$at$why" }
     }
+    // The others only stop because of the first.
+    if !broken.is_empty() && !suite.stop.swap(true, .SeqCst) { share.broken = broken }
     share
 }
 
+/// Stops the workers when someone wants this program to end. Their compilers wouldn't notice, as they are in groups of their own.
+priv fn Suite.watch(suite: Suite, working: Atomic<bool>) needs { std.sys.Signals } fails { std.sys.IoError } {
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer { let _ = try std.sys.Signals.close(move signals) }
+    while working.load(.SeqCst) {
+        if std.sys.Signals.wait(signals, .Some(100_000_000))? is .Some(_) { suite.stop.store(true, .SeqCst) }
+    }
+}
+
 /// Runs all tests of a suite that is prepared. The outcomes are in the order of its folders.
-pub fn Suite.run(suite: Suite, jobs: u64) -> Vec<Outcome> needs { Host, std.tasks.Tasks } fails { work.Refused } {
-    let next: Atomic<u64> = Atomic.new(0)
+pub fn Suite.run(suite: Suite, jobs: u64) -> Vec<Outcome> needs { Host, std.sys.Signals, std.tasks.Tasks } fails { work.Refused } {
+    let (next, working): (Atomic<u64>, Atomic<bool>) = (Atomic.new(0), Atomic.new(true))
     let all: Vec<(u64, Outcome)> = []
-    for share in std.tasks.for_n_bounded(jobs, jobs, { worker => suite.work(worker, next) }) {
+    let shares = scope {
+        let workers = fork {
+            let shares = std.tasks.for_n_bounded(jobs, jobs, { worker => suite.work(worker, next) })
+            working.store(false, .SeqCst)
+            shares
+        }
+        let deaf = try {
+            suite.watch(working)?
+            ""
+        } catch { std.sys.IoError { kind, .. } => "Can't wait for signals: ${kind.message()}" }
+        if !deaf.is_empty() { suite.stop.store(true, .SeqCst) }
+        let shares = std.tasks.Task.join_ok(move workers)
+        if !deaf.is_empty() { shares.push(Share { done: [], broken: deaf }) }
+        shares
+    }
+    for share in shares {
         if !share.broken.is_empty() { fail work.refuse(share.broken) }
         all.append_cloned(share.done)
     }
+    if suite.stop.load(.SeqCst) { fail work.refuse("Interrupted") }
     if all.len() != suite.tests.len() { fail work.refuse("${suite.tests.len()} tests, but ${all.len()} results") }
     all.sort_by { a, b => a.0.cmp(b.0) }
     let outcomes: Vec<Outcome> = []

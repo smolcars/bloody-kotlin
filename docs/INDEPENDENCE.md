@@ -23,36 +23,32 @@ remain in history.
 | Quotes in messages | [display](../compiler/display) puts text in quotes and knows which characters are printable. |
 | Value-class method names | [types](../compiler/types/mangled.blood) hashes the signature and encodes five bytes of the hash. |
 | Unicode and text I/O | [text](../compiler/text) owns writers. [Unicode](../compiler/text/unicode) defines identifier categories, whitespace, case mapping and simple folding. [Byte operations](../rt/arena/text.blood) work on texts in the arena. |
-| Test selection | The [runner](../compiler/harness/runner.blood) checks literal name filters separately. |
 | Input | [Scanning](../rt/arena/scan.blood) and [UTF-8](../rt/utf8.blood) operate on borrowed bytes. |
 | Errors | [failures](../compiler/failures) owns messages, joined errors and typed lookup. |
 | Files | [disk](../compiler/disk) reads, writes and lists files, and works on paths. It gives an error with the operation, the path and the reason. The translated tests reach it through [files](../compiler/files). |
 | Time | [Clock values](../rt/clock) keep calendar and elapsed time separate. [Durations](../rt/duration) read and print intervals. |
 | Shared state | [Locks and atomic cells](../rt/shared) refer to state in the heap. [Worker groups and caches](../compiler/parallel) coordinate publication and reuse. |
-| Host integration | [Paths](../rt/paths) and [environment snapshots](../compiler/host/environment.blood). The compiler never starts a program. The tests do, with a [small helper](../compiler/host/programs_test_.blood). |
-| Classpath archives | [archive](../compiler/archive) reads JARs and the compressed resources of JDK images. The JARs of the tests come from a [small writer](../compiler/harness/jar.blood). |
+| Host integration | [Paths](../rt/paths) and [environment snapshots](../compiler/host/environment.blood). The compiler never starts a program. |
+| Classpath archives | [archive](../compiler/archive) reads JARs and the compressed resources of JDK images. The JARs of the tests come from a [small writer](../compiler/archive/writer_tests.blood). |
 | Server protocol | [protocol](../compiler/protocol) reads and writes JSON lines. |
 | Profiles | [profile](../compiler/profile) writes CPU and memory profiles. |
 | Leftovers of the translation | [typeid](../compiler/typeid) numbers the kinds of errors. |
 | Memory and host operations | [rt](../rt) implements handles, threads, strings, maps and slices. |
-| Package tests and Kotlin harness | Tests live beside the package they exercise. [cmd/unittest](../compiler/cmd/unittest) selects a package. The [runner](../compiler/harness) executes it. [kotlin_suites.py](../tools/kotlin_suites.py) runs Kotlin's own test data, which [kotlin_tests.py](../tools/kotlin_tests.py) reads. |
+| Tests | Native tests live in `*_tests.blood` beside the code. [Programs](../tests/cases) are judged by JetBrains' compiler. [kotlin_suites.py](../tools/kotlin_suites.py) runs Kotlin's own test data, which [kotlin_tests.py](../tools/kotlin_tests.py) reads. |
 
 The [builder](../tools/build_blood.py) syncs the workspace into a locked
 per-target stage under the work folder so incremental builds reuse Blood's
-cache (`--clean` rebuilds from a fresh stage). Only [the entry point](../compiler/entry.blood) changes for the
-[verification target](../tools/verification/entry.blood). The CLI initializes
-production packages. The test executable can also initialize test code.
+cache (`--clean` rebuilds from a fresh stage).
 Source paths, file contents, Blood version, build script, entry point, Gradle hook and
 executable are covered by the build records in `bin` under the work folder.
-The checks reject a stale executable. Rebuild both after a compiler edit.
+The checks reject a stale executable. Rebuild it after a compiler edit.
 
 An internal compiler error names the file that the compiler worked on. With
 `KC_PANIC` set, one in the code generator also lists the functions it happened
 in. Their names come from the executable's symbols, so the build keeps those. Callback
 numbers restart for each signature, so the same number means different functions
 in different dispatchers. Removing one leaves a gap. To find code without callers, run
-`blood show --callers` and start from both entry points. A function
-used only by the tests looks unused from the CLI.
+`blood show --callers`.
 A function can allocate or call other code while holding references, so
 preserve its stack roots and deferred cleanup. The [runtime notes](RUNTIME.md)
 explain the memory model. The app checks use a new compiler process for
@@ -70,13 +66,7 @@ compilers. For behavior of the command itself, write a failing test in
 `tools/test_*.py` that runs the built executable in a temporary directory.
 Run it again after the fix. Keep new cases outside `tests/fixtures`. The
 driver discovers those files automatically and the comparison requires
-the exact frozen inventory. Adding a package function alone would also
-leave it out of the [named case registry](../compiler/harness/cases.blood).
-The registry selects entries for a package and maps each case to a direct
-call. The verifier owns the root report and shard counter. Child reports
-share the session, keep their own cleanup stacks and run on workers.
-Nested cases, work on other threads and cleanups are values of enums. Only the driver's tests still use
-the shared dispatch tables.
+the exact frozen inventory.
 
 ## Verification
 
@@ -115,7 +105,7 @@ python3 tools/check.py
 ```
 
 It needs only Blood, a JDK 21 and `BLOODY_KOTLIN_WORK`. It fetches the
-inputs, builds the compiler and its test runner, runs the checks below one at
+inputs, builds the compiler, runs the checks below one at
 a time and keeps their output in `results`. `--apps` also builds the nine
 [pinned apps](APPS.md), or those named after it, which have to be set up
 with their reference reports first. A single check runs from the repository root like this, with the
@@ -127,7 +117,6 @@ blood check
 python3 -m unittest discover -s tools
 python3 -m unittest discover -s tools/apps
 python3 tools/build_blood.py
-python3 tools/build_blood.py --tests
 python3 tools/compare_cases.py
 python3 tools/compare_programs.py
 python3 tools/compare_generated.py
@@ -135,12 +124,11 @@ python3 tools/compare_kotlin.py "${KOTLIN_SOURCE:?}"
 python3 tools/check_files.py
 python3 tools/check_options.py
 python3 tools/check_same.py
-python3 tools/compare_packages.py
 ```
 
 [CI](../.github/workflows/ci.yml) runs these for every pull request and fails on any difference from the
 baseline. A change that makes a report better also has to update the report.
-A pull request into a branch `proof/...` gets the jobs `check` and `packages`, but not the long one, `programs`.
+A pull request into a branch `proof/...` gets the job `check`, but not the long one, `programs`.
 Such a branch collects several pull requests, and the one that tests it against `main` runs everything.
 A draft runs nothing until it's marked as ready, and marking a pull request as a draft stops its run.
 Skipped checks aren't passed ones: a push seconds before the mark can leave the newest commit without a run.
@@ -184,15 +172,11 @@ takes about seven minutes:
 python3 tools/compare_generated.py --seed 2 --count 20000 --trees 4000 --base OLD_COMPILER
 ```
 
-Run `blood lint` separately and inspect all warnings. To focus on a
-package, use a command such as `python3 tools/compare_packages.py internal/inline`.
-Run `python3 tools/compare_packages.py filetree` to check environment
-snapshots, JVM child processes, ZIP and zlib streams.
-The full run includes these tests in addition to the 23 original packages.
-It also tests interop and sharding. A missing dependency that causes another skip fails the
-comparison. The [frozen results](../tests/baseline) hold each package
-outcome and all eight Kotlin reports. A pull request that removes a test, or
-makes it a skipped one, names it in `tests/baseline/removed.tsv`. See the [expected skips and known
+Run `blood lint` separately and inspect all warnings. `blood test -k TEXT` runs
+the native tests whose names contain a text. They read files of the repository,
+so run them from its root. A missing dependency fails them.
+The [frozen results](../tests/baseline) hold all eight Kotlin reports. A pull
+request that removes a program names it in `tests/baseline/removed.tsv`. See the [expected skips and known
 differences](BASELINES.md#compiler-tests) and the [app instructions](APPS.md)
 for the fallback, generator and Android tests.
 

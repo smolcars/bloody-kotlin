@@ -36,13 +36,16 @@ class BuildInputs(unittest.TestCase):
         path.chmod(0o755)
 
     def run_build(self, compile_):
+        def version(command, **kwargs):
+            return "blood 0.0.25 (fixture)" if command == ["blood", "--version"] else "2.5.0\n"
+
         work = self.root / "work"
         (work / "bin").mkdir(parents=True, exist_ok=True)
         binary = work / "bin" / COMPILER
         self._write_exec(binary, "previous")
         with patch.dict(os.environ), patch.object(build_blood, "ROOT", self.root), patch(
                 "apps.artifacts.ROOT", self.root), patch("apps.artifacts.HOOK", self.root / "hook"), patch(
-                "subprocess.check_output", return_value="blood 0.0.25 (fixture)"), patch(
+                "subprocess.check_output", side_effect=version), patch(
                 "subprocess.run", side_effect=compile_):
             (self.root / "tools/build_blood.py").touch()
             (self.root / "hook").touch()
@@ -288,7 +291,7 @@ class BuildInputs(unittest.TestCase):
         def compile_(command, cwd, check, **kwargs):
             self._write_exec(Path(command[command.index("-o") + 1]), "stripped")
 
-        with patch("subprocess.check_output", return_value="2.5.0\n"), self.assertRaisesRegex(ValueError, "no names"):
+        with self.assertRaisesRegex(ValueError, "no names"):
             self.run_build(compile_)
 
     def test_rename_removal_and_links(self):

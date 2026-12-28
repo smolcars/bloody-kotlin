@@ -379,6 +379,10 @@ that returns one. None has a fix planned yet.
   crashes.
 - An inline `suspend` member that keeps a crossinline `suspend` lambda in one of
   its own: `ClassFormatError`.
+- JetBrains' compiler crashes when it copies a lambda of a public inline function
+  that we compiled, if the lambda starts with a `try` whose first instruction reads
+  the lambda's only captured variable: `{ try { s.trim() } catch (_: Exception) {
+  T::class.simpleName } }`. We store the variable in a local before the `try`.
 - A lambda in a local function of an object that is itself in a local function of
   an object, and calls that function: `ClassFormatError`.
 - `null as T` with a `Comparable` for a reified `T` says "non-null type

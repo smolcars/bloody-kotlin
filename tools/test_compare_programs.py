@@ -83,14 +83,16 @@ def attribute(number, content):
     return struct.pack(">HI", number, len(content)) + content
 
 
-def class_with(code, *parts, name=b"A", more=b""):
-    """A class whose method f has this code. Each part is an attribute of the code by its name."""
-    texts = [name, b"f", b"()V", b"Code", b"LineNumberTable", b"StackMapTable", b"SourceDebugExtension"]
+def class_with(code, *parts, name=b"A", above=b"", result=0, more=b""):
+    """A class whose method f has this code, with the super class `above` if there is one, and with a field `result` that has the flags `result`. Each part is an attribute of the code by its name."""
+    texts = [name, b"f", b"()V", b"Code", b"LineNumberTable", b"StackMapTable", b"SourceDebugExtension", b"result"]
     pool = b"".join(struct.pack(">BH", 1, len(t)) + t for t in texts) + struct.pack(">BH", 7, 1)
+    if above:
+        pool += struct.pack(">BH", 1, len(above)) + above + struct.pack(">BH", 7, len(texts) + 2)
     body = struct.pack(">HHI", 2, 1, len(code)) + code + struct.pack(">HH", 0, len(parts)) + b"".join(attribute(texts.index(n) + 1, c) for n, c in parts)
     method = struct.pack(">HHHH", 9, 2, 3, 1) + attribute(4, body)
     end = struct.pack(">H", 1) + attribute(7, more) if more else struct.pack(">H", 0)
-    return b"\xca\xfe\xba\xbe\0\0\0\x34" + struct.pack(">H", len(texts) + 2) + pool + struct.pack(">HHHHHH", 0x21, 8, 0, 0, 0, 1) + method + end
+    return b"\xca\xfe\xba\xbe\0\0\0\x34" + struct.pack(">H", len(texts) + (4 if above else 2)) + pool + struct.pack(">HHHHHHHHHH", 0x21, 9, len(texts) + 3 if above else 0, 0, 1, result, 8, 3, 0, 1) + method + end
 
 
 def frames(count, content):
@@ -140,6 +142,12 @@ class Classes(unittest.TestCase):
         self.assertEqual(class_problems(class_with(b"\xb1")), ["A.f()V has no line numbers"])
         self.assertEqual(class_problems(class_with(b"\xb1", name=b"A$$inlined$sort$1")), [])
         self.assertEqual(class_problems(class_with(b"\xb1", name=b"ComposableSingletons$AKt")), ["ComposableSingletons$AKt.f()V has no line numbers"])
+        above = b"kotlin/coroutines/jvm/internal/ContinuationImpl"
+        self.assertEqual(class_problems(class_with(b"\xb1", above=above, result=0x1000)), [])
+        self.assertEqual(class_problems(class_with(b"\xb1", lines((0, 1)), above=above, result=0x1000)), ["A.f()V has line numbers, but is a continuation's"])
+        # One that the source has
+        self.assertEqual(class_problems(class_with(b"\xb1", above=above)), ["A.f()V has no line numbers"])
+        self.assertEqual(class_problems(class_with(b"\xb1", lines((0, 1)), above=above)), [])
         self.assertEqual(class_problems(class_with(b"\xb1", lines((1, 5)))), ["A.f()V: line 5 starts at 1, and the code has 1 bytes"])
         self.assertEqual(class_problems(class_with(b"\xb1", lines((0, 0)))), ["A.f()V: line 0 starts at 0, and the code has 1 bytes"])
         smap = SMAP.encode()

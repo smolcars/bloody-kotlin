@@ -394,6 +394,8 @@ def class_problems(data):
     """What is wrong with the line numbers and the loops of a class."""
     of, problems = ClassFile(data), []
     smap = of.source_map
+    # The continuation of a suspend function, not a class of the source that extends ContinuationImpl
+    is_continuation = of.super == "kotlin/coroutines/jvm/internal/ContinuationImpl" and any(f.name == "result" and f.access & SYNTHETIC for f in of.fields)
     for method in of.methods:
         code, name = method.code, f"{of.name}.{method.name}{method.descriptor}"
         if code is None:
@@ -405,10 +407,13 @@ def class_problems(data):
             if smap and line > smap.own_lines and not smap.covers(line):
                 problems.append(f"{name}: line {line} isn't in the source map")
         # Classes copied from the standard library for inlined calls keep its code. As kotlinc's, a static initializer that only
-        # creates $$delegatedProperties has no lines, nor do wrappers for Java's interfaces and the getters of Compose's lambdas.
+        # creates $$delegatedProperties has no lines, nor do wrappers for Java's interfaces, the getters of Compose's lambdas and
+        # the continuations of suspend functions, which never have any.
         holder = "ComposableSingletons$" in of.name and (method.name == "<init>" or method.name.startswith("getLambda$"))
-        if not (lines or method.access & (SYNTHETIC | BRIDGE) or "$$inlined$" in of.name or "$sam$" in of.name or holder or method.name == "<clinit>"):
+        if not (lines or is_continuation or method.access & (SYNTHETIC | BRIDGE) or "$$inlined$" in of.name or "$sam$" in of.name or holder or method.name == "<clinit>"):
             problems.append(f"{name} has no line numbers")
+        if lines and is_continuation:
+            problems.append(f"{name} has line numbers, but is a continuation's")
         stacks = code.stacks()
         # HotSpot only compiles a loop while it runs if the stack is empty where it starts.
         for target in sorted({t for offset, _, targets in code.instructions() for t in targets if t <= offset and stacks.get(t)}):

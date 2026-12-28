@@ -45,12 +45,23 @@ open class Child : Parent() {
 
 class Grandchild : Child()
 
-// Of several supertypes' properties, one stands for all: the first, a superclass's or the one of the most specific type.
+// Of several supertypes' properties, one stands for all: the first in the written order, or else the one of the most
+// specific type or a var. That a superclass's implements an interface's doesn't matter.
 interface Hidden { @Deprecated("", level = DeprecationLevel.HIDDEN) val x: Int }
 interface Shown { val x: Int }
 open class Has(open val x: Int)
 class ShownFirst : Shown, Hidden { override val x = 1 }
-class OfSuperclass : Hidden, Has(2)
+class OfSuperclass : Has(2), Hidden
+open class HasHidden : Shown { @Deprecated("", level = DeprecationLevel.HIDDEN) override val x: Int get() = 5 }
+class HiddenImplements : Shown, HasHidden()
+open class Middle : HasHidden()
+class HiddenFarther : Shown, Middle()
+open class HasText(val y: String)
+class SpecificSuperclass : HiddenText, HasText("superclass")
+interface Changes { var x: Int }
+class IsVariable : Hidden, Changes { override var x = 6 }
+abstract class Variable : Hidden, Changes
+class OfVariable : Variable() { override var x = 7 }
 interface HiddenText { @Deprecated("", level = DeprecationLevel.HIDDEN) val y: CharSequence }
 interface ShownText { val y: String }
 abstract class Specific : HiddenText, ShownText
@@ -66,8 +77,9 @@ val ForText.z: String get() = "extension"
 interface HiddenLater { val y: String }
 class ImplementsHidden : HiddenLater { @Deprecated("", level = DeprecationLevel.HIDDEN) override val y = "passed on" }
 class PassesOn(h: ImplementsHidden) : HiddenLater by h
-interface HidesIt : Shown { @Deprecated("", level = DeprecationLevel.HIDDEN) override val x: Int get() = 5 }
-class ShownBeforeHidden : Shown, HidesIt
+interface HidesIt : Shown { @Deprecated("", level = DeprecationLevel.HIDDEN) override val x: Int }
+abstract class ShownBeforeHidden : Shown, HidesIt
+class IsShown : ShownBeforeHidden() { override val x = 8 }
 open class Inferred { open val top = Overrides().top }
 class Overrides : Inferred() { @Deprecated("", level = DeprecationLevel.HIDDEN) override val top: String = "hidden" }
 val Overrides.top: String get() = "extension"
@@ -85,5 +97,7 @@ fun main() {
     println(with(Parent()) { top })
     println("${ShownFirst().x} ${OfSuperclass().x} ${(IsNotPrivate() as NotPrivate).x}")
     println((IsSpecific() as Specific).y + with(1) { ForText().z } + PassesOn(ImplementsHidden()).y)
-    println("${ShownBeforeHidden().x} ${Inferred().top}")
+    println("${(IsShown() as ShownBeforeHidden).x} ${Inferred().top}")
+    println("${HiddenImplements().x} ${with(HiddenFarther()) { x }} ${SpecificSuperclass().y}")
+    println("${IsVariable().x} ${(OfVariable() as Variable).x}")
 }

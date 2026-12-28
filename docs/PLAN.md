@@ -30,7 +30,7 @@ kind of branch and number literal has rules of its own. The work now goes in
 this order:
 
 1. [x] **Safety net.** CI runs the checks, Kotlin conformance, the small
-   programs, the package tests and 3,030 generated programs on every pull
+   programs, the native tests and 3,030 generated programs on every pull
    request. `tools/check.py` runs the whole check before a merge.
 2. [ ] **Native inference on K2's design.** Rebuild type inference in native
    Blood, following JetBrains' K2: `if`, `when`, `try` and `?:` are ordinary
@@ -95,7 +95,7 @@ each part has one owner:
 | --- | ---: | --- |
 | Runtime: `rt`, `parallel`, the server | 12,500 | Now. Its first step also removes 20,000 lines of bookkeeping from the other packages. |
 | Library packages: the small ones, `classfile`, `classpath`, `javasrc`, `types`, `driver`, `cmd` | 53,000 | Now, from the leaves up |
-| Test tools: `bench/inference`, `harness`, `classfile_test` | 5,000 | Now, after a shared proof in CI |
+| Test tools: `bench/inference`, `harness`, `classfile_test` | 5,000 | Done |
 | Syntax tree: `syntax`, `psi`, `lower` | 28,000 | After the switch to one parser |
 | Checks of declarations in `check` | 47,000 | After the open fixes |
 | Inference and calls in `check` | most of the rest | After the switch of literals and branches |
@@ -418,13 +418,25 @@ that returns one. None has a fix planned yet.
   as its enclosing class where JetBrains' has the class around it.
 - `null as T` with a `Comparable` for a reified `T` says "non-null type
   java.lang.Comparable" where JetBrains' says "kotlin.Comparable".
-- An object in an inline function keeps a `T` that isn't `reified` in its generic
-  superclass, `Base<T>`, where JetBrains' has the caller's type. So does a
-  `reified` one that is passed on through three modules, or in a lambda with a
-  class of its own. Only reflection sees it.
-- The other way around, an object has the caller's type for a `reified` `T` that
-  only its members' signatures name, or that is really the `T` of the class
-  around the inline function, where JetBrains' keeps `T`.
+- An object in an inline function keeps `T` in its generic superclass, `Base<T>`,
+  where JetBrains' has the caller's type, if the function has no `reified` type
+  parameter and the object takes a lambda of the call and has another class in its code,
+  or takes only a lambda that is an omitted argument. So does a `reified` one that is passed on
+  through three modules, and an object of a library's inline function that is called in
+  another object or lambda of the inline function. In an inline function of a value
+  class, the class's own `T` stays. Only reflection sees it.
+- The other way around, it has the caller's type where JetBrains' keeps `T` if the
+  inline function is one of a value class or an interface.
+- Some class files for copied code differ from JetBrains' where only reflection
+  and debuggers look. An omitted lambda argument of a library's inline function
+  uses the library's class, where JetBrains' inlines it. `itemsIndexed` without a
+  key makes four classes instead of three. The copy of `map`'s collector has a
+  `Signature` on `emit`. A copy in a property's initializer is named
+  `X$prop$$inlined$map$1` and not `X$special$$inlined$map$1`. Copies
+  of suspend lambdas have no `v = 2` in `@DebugMetadata`. The class made of `Test { ... }`,
+  for a `fun interface Test<T>`, has no generic signatures.
+- The copy of an object also keeps `T` if it comes from an `inline` getter of a
+  library's property, which is called and not copied.
 - A branch whose value isn't used can miss a check. With `null` or a value of
   the wrong class, JetBrains' throws and ours goes on. It happens when the call
   ends an `if`, `when` or `try` inside another branch, when it is a generic
@@ -843,7 +855,7 @@ run them again and never use their results to tune the compiler.
 
 Run focused tests during development. Before shipping a change to shared
 compiler behavior, run everything in the [verification guide](INDEPENDENCE.md#verification):
-native tests, workspace check, lint, both builds, all 23 packages, the
+native tests, workspace check, lint, the build, the
 eight Kotlin reports, the [small programs](../tests/cases) and the
 [server checks](RUNTIME.md#server-checks). Then build the
 [nine apps](APPS.md) and compare each test with the
@@ -863,9 +875,8 @@ enough.
 
 The [Linux workflow](../.github/workflows/ci.yml) runs the native tests, the
 workspace check and the Python tests on every pull request and on `main`. It
-also builds the compiler and its test runner and compares all 19,348 of
-JetBrains' cases, the small programs, the generated ones and the package
-tests with their baselines. A changed row fails the check, better or worse. Changes to
+also builds the compiler and compares all 19,348 of JetBrains' cases, the
+small programs and the generated ones with their baselines. A changed row fails the check, better or worse. Changes to
 documentation alone don't start it.
 
 A run takes three and a half minutes (eleven runner minutes) when the binaries

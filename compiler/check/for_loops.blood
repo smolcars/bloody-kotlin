@@ -1,0 +1,285 @@
+/// `for` loops
+namespace check
+
+/// Checks a `for` loop, whose body first declares what the loop's variable stands for if that isn't the element itself.
+fn CheckerPtr.check_for(c: check.CheckerPtr, s: syntax.ForPtr) needs { rt.Go } {
+    // An error only for a module without others (see `dropBackendErrors`).
+    if s.OuterLabelP_Line() != 0 { c.refuse(s.OuterLabelP(), checks.StatementProblem.TwoLabels.error(), []) }
+    c.localAnnotations(s.Annotations(), check.localVarSite())
+    if s.Names().len() > 0 && s.Var().is_empty() { if s.NoRange() { declare_untyped_entries(s) } else { c.destructure_element(s) } }
+    // The type variable of a builder is fixed on demand (see `fixedStub`).
+    let range = c.fixedStub(c.rangeExpr(s.Range()))
+    let element = if range.K == types.Range { range.RangeElem() } else { c.forIterator(s, range) }
+    if range.K != types.Range { c.add_narrows(c.iteratorNarrows(s)) }
+    if !s.Type().is_nil() { c.declare_typed_element(s, element) }
+    let variables = c.begin_loop(rt.slice_of([s.Body().as_node()]))
+    check.CheckerPtr.push(c)
+    c.enter_loop(variables.reset, variables.aliased)
+    s.set_Sym(types.VarSymPtr.new_(types.VarSym { Name: s.Var(), Type: element, Kind: types.Local }))
+    // An unnamed one declares no name, but its element, `<element1>`, has one.
+    if !s.Unnamed() || !s.Var().is("_") {
+        c.r#scope().shadow(s.Sym())
+        let _ = c.r#scope().declare(s.Sym())
+    }
+    c.set_loops(c.loops().push(check.LoopCtxPtr.new_(check.LoopCtx { node: s.as_node(), label: s.Label(), lambdas: c.lambdas().len() })))
+    let _ = c.block(s.Body(), check.noWant, false)
+    c.leave_loop()
+    check.CheckerPtr.pop(c)
+    c.end_loop(variables)
+    c.reset(variables.reset)
+}
+
+priv fn add_first(s: syntax.ForPtr, declarations: rt.Slice<syntax.Node>) needs { rt.Go } { s.Body().set_Stmts(declarations.push_all(s.Body().Stmts())) }
+
+/// Declares the entries of a loop without a range, `for ((a, b) x) {}`. As in K2, they are of no type, without `componentN` calls.
+priv fn declare_untyped_entries(s: syntax.ForPtr) needs { rt.Go } {
+    let entries = rt.Slice<syntax.Node> {}
+    for i in 0..s.Names().len() {
+        let name = s.Names().at(i)
+        if name.is("_") { continue }
+        let at = if i < s.NamesP().len() { s.NamesP().at(i) } else { s.P() }
+        let unknown = syntax.TypeRefPtr.new_(syntax.TypeRef { P: at, Known: types.TypePtr.new_(types.InvalidType) })
+        entries = entries.push(syntax.VarStmtPtr.new_(syntax.VarStmt { P: at, NameP: at, Name: name, Type: unknown, Init: syntax.Invalid(at) }).as_node())
+    }
+    s.set_Var(rt.text("_"))
+    s.set_Names(rt.Slice<rt.Str> {})
+    s.set_Unnamed(true)
+    add_first(s, entries)
+}
+
+/// A name for the element that no source has, and what reads it.
+priv fn CheckerPtr.new_element(c: check.CheckerPtr, s: syntax.ForPtr) -> syntax.IdentPtr needs { rt.Go } {
+    c.set_temps(c.temps() + 1)
+    let number = c.temps()
+    let read = syntax.IdentPtr.new_(syntax.Ident { Name: rt.Str.of("<element$number>") })
+    read.set_P(s.P())
+    read
+}
+
+/// Makes `for ((k, v) in m)` a `for (e in m) { val (k, v) = e }`.
+priv fn CheckerPtr.destructure_element(c: check.CheckerPtr, s: syntax.ForPtr) needs { rt.Go } {
+    let element = c.new_element(s)
+    s.set_Var(element.Name())
+    let entries = syntax.DestructurePtr.new_(syntax.Destructure { P: s.P(), Names: s.Names(), NamesP: s.NamesP(), Types: s.Types(), Annotations: s.Entries(), Form: s.Form(), Init: element.as_node() })
+    if c.loopRanges().is_nil() { c.set_loopRanges(arena.Table.new<syntax.DestructurePtr, syntax.Pos>()) }
+    c.loopRanges().set(entries, syntax.node(s.Range()).Pos())
+    if c.paramDestructs().is_nil() { c.set_paramDestructs(arena.Table.new<syntax.DestructurePtr, bool>()) }
+    // The body may shadow the entries.
+    c.paramDestructs().set(entries, true)
+    add_first(s, rt.slice_of([entries.as_node()]))
+}
+
+/// Makes `for (x: T in xs)` a `for (e in xs) { val x: T = e }` unless `T` is the type of the element.
+priv fn CheckerPtr.declare_typed_element(c: check.CheckerPtr, s: syntax.ForPtr, element: types.Type) needs { rt.Go } {
+    s.set_Typed(true)
+    let t = c.resolveType(s.Type())
+    if !types.Type.same(t, element) && t.K != types.Invalid {
+        let read = c.new_element(s)
+        let variable = syntax.VarStmtPtr.new_(syntax.VarStmt { P: s.P(), NameP: s.VarP(), Name: s.Var(), Unnamed: s.Unnamed(), Type: s.Type(), Init: read.as_node() })
+        add_first(s, rt.slice_of([variable.as_node()]))
+        s.set_Var(read.Name())
+        // The written name is now that of the variable in the body.
+        s.set_VarP(syntax.Pos {})
+    }
+    s.set_Type(syntax.TypeRefPtr {})
+}
+
+/// Checks a loop over a collection, or anything else with an `iterator()`, of type `t`, and returns the type of its elements.
+priv fn CheckerPtr.forIterator(c: check.CheckerPtr, s: syntax.ForPtr, t: types.Type) -> types.Type needs { rt.Go } {
+    if t.K == types.Invalid {
+        if c.is_range_unresolved(s) { c.errorRangeIterator(s) }
+        return t
+    }
+    // As for kotlinc, a loop over a union is one over a nullable value of its primary type.
+    let range = t
+    if t.IsUnion() {
+        let (primary, _) = types.UnionParts(t)
+        range = primary.Nullable()
+    }
+    let at = syntax.node(s.Range()).Pos()
+    let name = rt.text("iterator")
+    let value = range.NonNull()
+    let (iterator, iterator_type) = c.operatorMember(value, name)
+    if iterator.is_nil() && c.calls_local_iterator(range) {
+        c.refuse(at, checks.RangeProblem.CallsVariable.error(), [])
+        return types.InvalidType
+    }
+    if types.MayBeNull(range) && !range.P {
+        // An extension of a nullable receiver, `T?.iterator()`
+        if c.opExtension(range, name, rt.Slice<syntax.Node> {}) { return c.forCalls(s) }
+        c.refuse(at, checks.RangeProblem.Nullable.error(), [])
+        return types.InvalidType
+    }
+    // These loop over an index.
+    if value.IsArray() { return types.ArrayElem(value) }
+    if types.Type.same(value, types.StringType) { return types.CharType }
+    // A property with a function type comes before the extensions: it is called, but isn't an operator.
+    if iterator.is_nil() && c.propOperator(value, name, rt.Slice<syntax.Node> {}) {
+        c.refuse(at, checks.RangeProblem.CallsProperty.error(), [])
+        return types.InvalidType
+    }
+    if iterator.is_nil() && c.is_of_library(range, "kotlin/collections/Map") {
+        // A map is iterated through its entries: `Map.iterator()` only exists inlined.
+        let entries = syntax.MemberPtr.new_(syntax.Member { X: s.Range(), Name: rt.text("entries") })
+        entries.set_P(at)
+        let entries_type = c.expr(entries.as_node(), check.noWant)
+        if entries_type.K != types.Invalid {
+            s.set_Range(entries.as_node())
+            let (of_entries, type_of_entries) = c.operatorMember(entries_type.NonNull(), name)
+            iterator = of_entries
+            iterator_type = type_of_entries
+        }
+    }
+    if iterator.is_nil() {
+        // An iterator is its own: `Iterator<T>.iterator()`, which returns it, only exists inlined.
+        if !c.is_of_library(range, "kotlin/collections/Iterator") { return c.forCalls(s) }
+        iterator_type = value
+    }
+    // Only extensions may take one that may be null.
+    if types.MayBeNull(iterator_type) && !iterator_type.P { return c.forCalls(s) }
+    c.iterate(s, iterator, iterator_type.Flex())
+}
+
+/// Lets a loop call the `hasNext()` and `next()` of an iterator, and returns the type of its elements. `iterator` is nil if the range is one itself.
+priv fn CheckerPtr.iterate(c: check.CheckerPtr, s: syntax.ForPtr, iterator: types.FunSymPtr, t: types.Type) -> types.Type needs { rt.Go } {
+    let (has_next, condition) = c.operatorMember(t, rt.text("hasNext"))
+    let (next, element) = c.operatorMember(t, rt.text("next"))
+    if has_next.is_nil() || next.is_nil() || !types.Type.same(condition.Flex(), types.BoolType) { return c.forCalls(s) }
+    // Composable ones are checked as ordinary calls and get the composer.
+    if has_next.Composable() || next.Composable() || !iterator.is_nil() && iterator.Composable() { return c.forCalls(s) }
+    s.set_Iter(iterator)
+    s.set_HasNext(has_next)
+    s.set_Next(next)
+    s.set_IterT(t)
+    for f in [iterator, has_next, next] { if !f.is_nil() { c.suspendCall(syntax.node(s.Range()).Pos(), f) } }
+    let class = c.classOf(t)
+    // The `next()` of an IntIterator, a bridge of that of Iterator<Int>, returns an Int: as from kotlinc's `nextInt()`, the element isn't of a platform type.
+    let is_unboxed = !class.is_nil() && element.P && element.NonNull().IsPrimitive() && checks.is_primitive_iterator(class.Name().to_str())
+    if is_unboxed { element.Flex() } else { element }
+}
+
+/// Whether the range of a loop, whose type isn't known, is missing, an unresolved name or a call of one, which has no `iterator()` either, as kotlinc reports: `for (j in collection)`.
+priv fn CheckerPtr.is_range_unresolved(c: check.CheckerPtr, s: syntax.ForPtr) -> bool needs { rt.Go } {
+    let named = if syntax.node(s.Range()) is .Call(call) && !call.Literal() { call.Fun() } else { s.Range() }
+    if syntax.node(named) is .Ident(name) && c.hasErrorAt(name.P(), rt.text("unresolved reference: ").concat(name.Name())) { return true }
+    c.clUnresolvedAt(s.Range()) || s.NoRange()
+}
+
+/// Whether a local `iterator` with a function type that has a receiver, `T.() -> Iterator<*>`, takes a range of type `t`. It comes before the extensions, but isn't an operator.
+priv fn CheckerPtr.calls_local_iterator(c: check.CheckerPtr, t: types.Type) -> bool needs { rt.Go } {
+    let (_, called, is_found) = c.r#scope().lookup(rt.text("iterator"))
+    is_found && called.IsExtFunc() && types.ArgsPtr.Len(called.A) == 2 && c.subtype(t, types.ArgsPtr.Get(called.A, 0).T)
+}
+
+/// Reports the `iterator()` of a range of an error type. As in K2, every operator extension in scope takes it, so that the first level of scope that has one is that of the call:
+/// with the six of the standard library it's ambiguous, without any it's missing. That of a missing range is reported at the loop.
+priv fn CheckerPtr.errorRangeIterator(c: check.CheckerPtr, s: syntax.ForPtr) needs { rt.Go } {
+    let at = if s.NoRange() { s.P() } else { syntax.StartPos(s.Range()) }
+    let extensions = c.errorRecvOperators(rt.text("iterator"))
+    if extensions == 0 { c.report_missing_operator(at, .Iterator) } else if extensions > 1 { c.refuse(at, checks.RangeProblem.AmbiguousIterator.error(), []) }
+}
+
+priv fn CheckerPtr.report_missing_operator(c: check.CheckerPtr, at: syntax.Pos, call: checks.IterationCall) needs { rt.Go } { c.refuse(at, call.missing(), [call.function()]) }
+
+/// The number of operator extensions with this name that a receiver of an error type may call: those of the first level of scope that has one.
+fn CheckerPtr.errorRecvOperators(c: check.CheckerPtr, name: rt.Str) -> i64 needs { rt.Go } {
+    c.set_errorRecv(true)
+    let callees = c.extCallees(name, types.InvalidType)
+    c.set_errorRecv(false)
+    let operators = 0
+    for i in 0..callees.len() { if callees.at(i).f.Operator() { operators += 1 } }
+    operators
+}
+
+/// An operator without parameters, as `iterator()`, that a receiver of type `t` has, or a top-level extension for it, and its result type. None that is generic.
+priv fn CheckerPtr.operatorMember(c: check.CheckerPtr, t: types.Type, name: rt.Str) -> (types.FunSymPtr, types.Type) needs { rt.Go } {
+    let class = c.classOf(t)
+    if !class.is_nil() {
+        class.Ensure()
+        let members = c.javaMethods(class, name)
+        for i in 0..members.len() {
+            let f = members.at(i)
+            if !is_plain_operator(f) { continue }
+            check.ensureFun(f)
+            return (f, types.Subst_Apply(c.memberSubst(t, f.Owner()), f.Ret()))
+        }
+    }
+    // Among several extensions the call finds the most specific one or reports the ambiguity.
+    let found = types.FunSymPtr {}
+    let callees = c.extCallees(name, t)
+    for i in 0..callees.len() {
+        let f = callees.at(i).f
+        if !f.Owner().is_nil() || !is_plain_operator(f) || !f.Inline().is_nil() { continue }
+        if !found.is_nil() { return (types.FunSymPtr {}, types.InvalidType) }
+        found = f
+    }
+    if found.is_nil() { return (types.FunSymPtr {}, types.InvalidType) }
+    check.ensureFun(found)
+    (found, found.Ret())
+}
+
+priv fn is_plain_operator(f: types.FunSymPtr) -> bool needs { rt.Go } { f.Params().len() == 0 && f.TypeParams().len() == 0 && !f.Unsupported() && f.Operator() }
+
+/// Checks a loop whose `iterator()`, `hasNext()` or `next()` isn't found by `operatorMember` as calls that are resolved like any other: of a member extension of an implicit receiver,
+/// of a generic extension, `<T> FList<T>.iterator()`, of one of a nullable receiver, `<T : Any> T?.iterator()`, or among several extensions, whose ambiguity the calls report.
+/// Returns the type of the elements.
+priv fn CheckerPtr.forCalls(c: check.CheckerPtr, s: syntax.ForPtr) -> types.Type needs { rt.Go } {
+    let at = syntax.node(s.Range()).Pos()
+    let t = syntax.node(s.Range()).Type()
+    let no_call = syntax.CallPtr.new_(syntax.Call {})
+    if !c.hasFun(t, rt.text("iterator"), no_call) {
+        c.report_missing_operator(at, .Iterator)
+        return types.InvalidType
+    }
+    let errors = c.errs().len()
+    let (iterator, iterator_type) = c.call_for_loop(at, check.checked(s.Range(), t).as_node(), .Iterator)
+    if iterator_type.K == types.Invalid { return iterator_type }
+    // For K2, an `iterator()` whose type arguments aren't inferred isn't the loop's: it has none.
+    if c.errs().from(errors).any_match({ error => error.Name().is("CANNOT_INFER_PARAMETER_TYPE") }) {
+        c.report_missing_operator(at, .Iterator)
+        return types.InvalidType
+    }
+    let variable = c.temp(at, rt.text("iterator"), iterator.as_node(), iterator_type)
+    let is_iterator = true
+    for call in [checks.IterationCall.HasNext, checks.IterationCall.Next] {
+        let name = rt.Str.of(call.function())
+        if c.hasFun(iterator_type, name, no_call) { continue }
+        is_iterator = false
+        // As in K2, none fits if a member of its type that isn't nullable or an extension of that name doesn't take it.
+        if types.MayBeNull(iterator_type) && c.hasFun(iterator_type.NonNull(), name, no_call) || c.wrongRecvFuns(name).len() > 0 { c.refuse(at, call.none_fits(), [name.to_str()]) } else { c.report_missing_operator(at, call) }
+    }
+    if !is_iterator { return types.InvalidType }
+    let (has_next, condition) = c.call_for_loop(at, check.tempRef(variable, at).as_node(), .HasNext)
+    let (next, element) = c.call_for_loop(at, check.tempRef(variable, at).as_node(), .Next)
+    if condition.K == types.Invalid || element.K == types.Invalid { return types.InvalidType }
+    if !types.Type.same(condition.Flex(), types.BoolType) {
+        c.refuse(at, checks.RangeProblem.HasNextType.error(), [])
+        return types.InvalidType
+    }
+    s.set_IterVar(variable)
+    s.set_HasNextX(has_next.as_node())
+    s.set_NextX(next.as_node())
+    element
+}
+
+/// Checks a call that a loop makes. An ambiguity, or that no candidate fits, is reported under the names that K2 has for it.
+priv fn CheckerPtr.call_for_loop(c: check.CheckerPtr, at: syntax.Pos, receiver: syntax.Node, call: checks.IterationCall) -> (syntax.CallPtr, types.Type) needs { rt.Go } {
+    let first = c.errs().len()
+    let (made, t) = c.opCall(at, receiver, rt.Str.of(call.function()), rt.Slice<syntax.Node> {}, check.noWant)
+    for i in first..c.errs().len() {
+        let error = c.errs().at(i)
+        if error.Name().is("OVERLOAD_RESOLUTION_AMBIGUITY") {
+            error.set_Name(rt.Str.of(call.ambiguity()))
+        } else if error.Name().is("NONE_APPLICABLE") && syntax.Pos.same(error.Pos(), at) { error.set_Name(rt.Str.of(call.none_fits().0)) }
+    }
+    (made, t)
+}
+
+/// Whether `t` is a `class` of the standard library, if there is one. A Java Iterator, as that of a Stream, is a Kotlin one too.
+priv fn CheckerPtr.is_of_library(c: check.CheckerPtr, t: types.Type, class: str) -> bool needs { rt.Go } {
+    if !c.u().ext().tableShared().kotlin() || class == "kotlin/collections/Map" && t.NonNull().K != types.Class { return false }
+    let found = c.u().ext().kclass(rt.Str.of(class))
+    if found.is_nil() { return false }
+    let (_, is_subtype) = c.asSuper(t.NonNull(), found)
+    is_subtype
+}

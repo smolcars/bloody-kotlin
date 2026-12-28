@@ -12,12 +12,12 @@ priv struct InterfaceBodies {
     class: types.ClassSymPtr = types.ClassSymPtr {}
 }
 
-priv fn InterfaceBodies.new(s: types.ClassSymPtr) -> InterfaceBodies needs { rt.Go } {
+priv fn InterfaceBodies.new(s: types.ClassSymPtr) -> InterfaceBodies needs { arena.Memory } {
     InterfaceBodies { name: s.Name().concat(arena.text("$$DefaultImpls")), is_library: s.External() }
 }
 
 /// Reads the class, and returns whether it is there.
-priv fn InterfaceBodies.load(mut b: InterfaceBodies, c: check.CheckerPtr) -> bool needs { rt.Go } {
+priv fn InterfaceBodies.load(mut b: InterfaceBodies, c: check.CheckerPtr) -> bool needs { arena.Memory } {
     if !b.is_library || !b.class.is_nil() { return true }
     b.class = c.u().ext().class(b.name)
     if b.class.is_nil() { return false }
@@ -26,10 +26,10 @@ priv fn InterfaceBodies.load(mut b: InterfaceBodies, c: check.CheckerPtr) -> boo
 }
 
 /// Whether the body of `f`, a member of the interface, is there: a static method with its name that takes the instance as well.
-priv fn InterfaceBodies.have(mut b: InterfaceBodies, c: check.CheckerPtr, f: types.FunSymPtr) -> bool needs { rt.Go } {
+priv fn InterfaceBodies.have(mut b: InterfaceBodies, c: check.CheckerPtr, f: types.FunSymPtr) -> bool needs { arena.Memory } {
     if !b.is_library { return true }
     if !b.load(c) { return false }
-    let count = f.Params().len() + 1
+    let count = f.Contexts().len() + f.Params().len() + 1
     if f.Ext() { count += 1 }
     // The continuation.
     if f.Suspend() { count += 1 }
@@ -43,14 +43,14 @@ priv fn InterfaceBodies.have(mut b: InterfaceBodies, c: check.CheckerPtr, f: typ
 /// Whether the bodies in the interface `s` are methods of its `DefaultImpls` that classes must call, or `s` is a class, which can
 /// take a body away. The bodies of an interface with JVM default methods are inherited, also if it has a `DefaultImpls` class
 /// (`-jvm-default=enable`).
-priv fn has_default_impls(s: types.ClassSymPtr) -> bool needs { rt.Go } {
+priv fn has_default_impls(s: types.ClassSymPtr) -> bool needs { arena.Memory } {
     if !s.External() { return !s.Interface() || s.HasDefaultImpls() }
     s.Interface() && s.KotlinName().len() > 0 && s.Java().is_nil() && !s.JVMDefault()
 }
 
 /// Declares the methods that call these bodies in the file's classes, as kotlinc does, for the members that neither the class nor a
 /// superclass implements. A member that an interface closer to the class overrides without a body has none.
-pub fn CheckerPtr.defaultImpls(c: check.CheckerPtr) needs { rt.Go } {
+pub fn CheckerPtr.defaultImpls(c: check.CheckerPtr) needs { arena.Memory } {
     for d in c.classes().view() {
         let class = d.Sym()
         if class.Interface() {
@@ -62,12 +62,12 @@ pub fn CheckerPtr.defaultImpls(c: check.CheckerPtr) needs { rt.Go } {
         let supertypes: Vec<types.ClassSymPtr> = []
         for s in supertypes_of(class) { if has_default_impls(s) { supertypes.push(s) } }
         let order = checks.overriding_first(supertypes.len(), { i => supertypes[i].Interface() }, { i, k => supertypes[i].IsSubclassOf(supertypes[k]) })
-        let without_body = Map.new<str, bool>()
+        let without_body = AbstractMembers { functions: [], properties: [], extension_properties: [] }
         for i in order {
             let s = supertypes[i]
             if !s.External() && !s.Interface() {
                 // `abstract class C : I { abstract override fun f() }` has no body to call.
-                add_abstract_members(s, mut without_body)
+                without_body.add_declared(s)
             } else {
                 let bodies = InterfaceBodies.new(s)
                 c.call_functions_of(d, s, mut bodies, mut without_body)
@@ -78,76 +78,84 @@ pub fn CheckerPtr.defaultImpls(c: check.CheckerPtr) needs { rt.Go } {
     }
 }
 
-/// What an override of the function `f` has too. `receiver` is the type of an extension's.
-priv fn function_key(f: types.FunSymPtr, receiver: types.Type) -> str needs { rt.Go } {
-    let key = "${f.Name().to_str()}${paramKey(f).to_str()}"
-    if f.TypeParams().len() > 0 { key = "${key}<${f.TypeParams().len()}" }
-    if f.Ext() { "ext ${key} ${receiver.String().to_str()}" } else { key }
+/// The abstract members of the supertypes that were looked at: the functions, and the getters by the name of the property. A body that
+/// they override isn't called.
+priv struct AbstractMembers {
+    functions: Vec<AbstractMember>
+    properties: Vec<AbstractMember>
+    extension_properties: Vec<AbstractMember>
 }
 
-priv fn property_name_key(name: arena.Bytes) -> str needs { rt.Go } { "prop ${name.to_str()}" }
+priv struct AbstractMember {
+    name: arena.Bytes
+    function: types.FunSymPtr
+}
 
-priv fn extension_property_key(name: arena.Bytes, receiver: types.Type) -> str needs { rt.Go } { "ext prop ${name.to_str()} ${receiver.String().to_str()}" }
+/// Whether one of the `members` overrides `f`, or the property `name` with the getter `f`, in a class of the type `this`.
+priv fn CheckerPtr.is_overridden_by(c: check.CheckerPtr, this: types.Type, members: [AbstractMember], name: arena.Bytes, f: types.FunSymPtr) -> bool needs { arena.Memory } {
+    for member in members { if member.name.eq(name) && c.sameParams(this, member.function, f) { return true } }
+    false
+}
 
-/// Adds the abstract functions and properties that the program's class `s` declares. It infers no omitted types, unlike
-/// `functions_of` and `properties_of`: kotlinc infers them in the order of the declarations, which decides whether `x.f()` may call
-/// a property `f` with a function type (IMPLICIT_PROPERTY_TYPE_MAKES_BEHAVIOR_ORDER_DEPENDANT).
-priv fn add_abstract_members(s: types.ClassSymPtr, mut without_body: Map<str, bool>) needs { rt.Go } {
+/// Adds the abstract functions and properties that the program's class `s` declares. It infers no omitted types, unlike `functions_of`
+/// and `properties_of`: kotlinc infers them in the order of the declarations, which decides whether `x.f()` may call a property `f`
+/// with a function type (IMPLICIT_PROPERTY_TYPE_MAKES_BEHAVIOR_ORDER_DEPENDANT).
+priv fn AbstractMembers.add_declared(mut a: AbstractMembers, s: types.ClassSymPtr) needs { arena.Memory } {
     let .ClassDecl(d) = syntax.node(s.Decl()) else { return }
     for member in d.Members().view() {
         match syntax.node(member) {
-            .FunDecl(f) => if f.Recv().is_nil() && !f.Sym().is_nil() && f.Visibility() != syntax.Private && f.Sym().Abstract() {
-                without_body.insert(function_key(f.Sym(), types.Type {}), true)
+            .FunDecl(f) => if !f.Sym().is_nil() && f.Visibility() != syntax.Private && f.Sym().Abstract() {
+                a.functions.push(AbstractMember { name: f.Name(), function: f.Sym() })
             }
-            .PropDecl(p) => if p.Recv().is_nil() && !p.Sym().is_nil() && p.Sym().Abstract() && p.Contexts().len() == 0 {
-                without_body.insert(property_name_key(p.Name()), true)
+            .PropDecl(p) => if !p.Sym().is_nil() && p.Sym().Abstract() {
+                if p.Recv().is_nil() {
+                    a.properties.push(AbstractMember { name: p.Name(), function: with_accessors(s, p.Sym()).getter })
+                } else if !p.Getter().is_nil() && !p.Getter().Sym().is_nil() {
+                    a.extension_properties.push(AbstractMember { name: p.Name(), function: p.Getter().Sym() })
+                }
             }
             _ => {}
         }
     }
 }
 
-priv fn CheckerPtr.call_functions_of(c: check.CheckerPtr, d: syntax.ClassDeclPtr, s: types.ClassSymPtr, mut bodies: InterfaceBodies, mut without_body: Map<str, bool>) needs { rt.Go } {
+priv fn CheckerPtr.call_functions_of(c: check.CheckerPtr, d: syntax.ClassDeclPtr, s: types.ClassSymPtr, mut bodies: InterfaceBodies, mut without_body: AbstractMembers) needs { arena.Memory } {
     let class = d.Sym()
     let this = class.This()
     let functions = functions_of(s, false)
     for f in functions_of(s, true) { functions.push(f) }
     for f in functions {
-        let key = function_key(f, if f.Ext() { types.Subst_Apply(c.memberSubst(this, s), f.Recv()) } else { types.Type {} })
         if f.Abstract() {
-            without_body.insert(key, true)
+            without_body.functions.push(AbstractMember { name: f.Name(), function: f })
             continue
         }
-        if without_body.contains(key) || c.implemented(class, this, f) || is_implemented_above(class, s) || c.has_function_beside(class, s, f) { continue }
+        if c.is_overridden_by(this, without_body.functions, f.Name(), f) || c.implemented(class, this, f) || is_implemented_above(class, s) || c.has_function_beside(class, s, f) { continue }
         if !bodies.have(c, f) { continue }
         c.enter_function(class, c.add_implementation(d, CalledImplementation { bodies: bodies.name }, f))
     }
 }
 
-priv fn CheckerPtr.call_properties_of(c: check.CheckerPtr, d: syntax.ClassDeclPtr, s: types.ClassSymPtr, mut bodies: InterfaceBodies, mut without_body: Map<str, bool>) needs { rt.Go } {
+priv fn CheckerPtr.call_properties_of(c: check.CheckerPtr, d: syntax.ClassDeclPtr, s: types.ClassSymPtr, mut bodies: InterfaceBodies, mut without_body: AbstractMembers) needs { arena.Memory } {
     let class = d.Sym()
     for p in properties_of(s) {
-        let key = property_name_key(p.name)
         if p.getter.Abstract() {
-            if c.declares_abstract_property(class, s, p.name) { without_body.insert(key, true) }
+            without_body.properties.push(AbstractMember { name: p.name, function: p.getter })
             continue
         }
-        if without_body.contains(key) || c.implements_property(class, s, p.name) || is_implemented_above(class, s) || c.has_property_beside(class, s, p.name) { continue }
+        if c.is_overridden_by(class.This(), without_body.properties, p.name, p.getter) || c.implements_property(class, s, p) || is_implemented_above(class, s) || c.has_property_beside(class, s, p) { continue }
         if !bodies.have(c, p.getter) { continue }
         let _ = c.add_delegated_property(d, s, CalledImplementation { bodies: bodies.name }, p, types.Subst_Apply(c.memberSubst(class.This(), s), p.t))
     }
 }
 
-priv fn CheckerPtr.call_extension_properties_of(c: check.CheckerPtr, d: syntax.ClassDeclPtr, s: types.ClassSymPtr, mut bodies: InterfaceBodies, mut without_body: Map<str, bool>) needs { rt.Go } {
+priv fn CheckerPtr.call_extension_properties_of(c: check.CheckerPtr, d: syntax.ClassDeclPtr, s: types.ClassSymPtr, mut bodies: InterfaceBodies, mut without_body: AbstractMembers) needs { arena.Memory } {
     let class = d.Sym()
     for p in extension_properties_of(s) {
-        let receiver = types.Subst_Apply(c.memberSubst(class.This(), s), p.getter.Recv())
-        let key = extension_property_key(p.name, receiver)
         if p.getter.Abstract() {
-            without_body.insert(key, true)
+            without_body.extension_properties.push(AbstractMember { name: p.name, function: p.getter })
             continue
         }
-        if without_body.contains(key) || c.implements_extension_property(class, s, p.name, receiver) || is_implemented_above(class, s) || c.has_extension_property_beside(class, s, p.name, p.getter) { continue }
+        if c.is_overridden_by(class.This(), without_body.extension_properties, p.name, p.getter) || c.implements_extension_property(class, s, p) || is_implemented_above(class, s) || c.has_extension_property_beside(class, s, p) { continue }
         if !bodies.have(c, p.getter) { continue }
         c.add_extension_property(d, CalledImplementation { bodies: bodies.name }, p)
     }
@@ -156,7 +164,7 @@ priv fn CheckerPtr.call_extension_properties_of(c: check.CheckerPtr, d: syntax.C
 /// Whether a superclass of `class` that is Kotlin's implements the interface `s`. It has the methods that call the bodies, which the
 /// metadata of one in the class path doesn't list, as `get` and `fold` of `AbstractCoroutineContextElement`, and which one of the
 /// program may not have yet.
-priv fn is_implemented_above(class: types.ClassSymPtr, s: types.ClassSymPtr) -> bool needs { rt.Go } {
+priv fn is_implemented_above(class: types.ClassSymPtr, s: types.ClassSymPtr) -> bool needs { arena.Memory } {
     let superclass = class.Super()
     while !superclass.is_nil() {
         if (!superclass.External() || !superclass.KotlinName().is_empty()) && superclass.IsSubclassOf(s) { return true }
@@ -166,7 +174,7 @@ priv fn is_implemented_above(class: types.ClassSymPtr, s: types.ClassSymPtr) -> 
 }
 
 /// Whether `declaration` calls the body of a member of an interface that the interface `s` extends.
-pub fn overriddenBody(declaration: syntax.Node, s: types.ClassSymPtr) -> bool needs { rt.Go } {
+pub fn overriddenBody(declaration: syntax.Node, s: types.ClassSymPtr) -> bool needs { arena.Memory } {
     let .Delegated(added) = syntax.node(declaration) else { return false }
     !added.Impls().is_empty() && added.Target().Owner() != s && s.IsSubclassOf(added.Target().Owner())
 }
@@ -176,7 +184,7 @@ pub fn overriddenBody(declaration: syntax.Node, s: types.ClassSymPtr) -> bool ne
 /// overrides isn't a declaration.
 /// shortcut: not if one of the two is a library's, where the class calls one of the bodies although kotlinc refuses it. Until the
 /// checks of inherited members look at those of libraries.
-priv fn declared_beside(class: types.ClassSymPtr, s: types.ClassSymPtr, declares: (types.ClassSymPtr) -> bool) -> bool needs { rt.Go } {
+priv fn declared_beside(class: types.ClassSymPtr, s: types.ClassSymPtr, declares: (types.ClassSymPtr) -> bool) -> bool needs { arena.Memory } {
     if s.External() { return false }
     let found = false
     class.Supertypes({ t =>
@@ -186,53 +194,31 @@ priv fn declared_beside(class: types.ClassSymPtr, s: types.ClassSymPtr, declares
     found
 }
 
-priv fn CheckerPtr.has_function_beside(c: check.CheckerPtr, class: types.ClassSymPtr, s: types.ClassSymPtr, f: types.FunSymPtr) -> bool needs { rt.Go } {
+priv fn CheckerPtr.has_function_beside(c: check.CheckerPtr, class: types.ClassSymPtr, s: types.ClassSymPtr, f: types.FunSymPtr) -> bool needs { arena.Memory } {
     let this = class.This()
     declared_beside(class, s, { t =>
         methodsNamed(t, f).any_match({ other => !notInherited(other, class) && !overriddenBody(other.Decl(), s) && c.sameParams(this, other, f) })
     })
 }
 
-/// The context parameters of the property `name` that `s` declares, or none if it has several of that name.
-priv fn contexts_of_property(s: types.ClassSymPtr, name: arena.Bytes) -> arena.Row<types.VarSymPtr> needs { rt.Go } {
-    let own = s.Prop(name)
-    if !own.is_nil() { return if own.Alt().is_nil() { own.Contexts() } else { arena.Row<types.VarSymPtr> {} } }
-    let library = s.KProps().get(name)
-    if library.is_nil() || !library.Alt().is_nil() { arena.Row<types.VarSymPtr> {} } else { library.Getter().Contexts() }
-}
-
-priv fn CheckerPtr.has_property_beside(c: check.CheckerPtr, class: types.ClassSymPtr, s: types.ClassSymPtr, name: arena.Bytes) -> bool needs { rt.Go } {
-    let contexts = contexts_of_property(s, name)
+priv fn CheckerPtr.has_property_beside(c: check.CheckerPtr, class: types.ClassSymPtr, s: types.ClassSymPtr, property: InterfaceProperty) -> bool needs { arena.Memory } {
     declared_beside(class, s, { t =>
-        let p = c.propLike(class, t.Prop(name), contexts, s)
+        let p = c.propLike(class, t.Prop(property.name), property.getter.Contexts(), s)
         !p.is_nil() && !propNotInherited(p, class) && !overriddenBody(p.Decl(), s) && !isJavaClass(t)
     })
 }
 
-/// `getter` is the one of the extension property `name` in `s`.
-priv fn CheckerPtr.has_extension_property_beside(c: check.CheckerPtr, class: types.ClassSymPtr, s: types.ClassSymPtr, name: arena.Bytes, getter: types.FunSymPtr) -> bool needs { rt.Go } {
+priv fn CheckerPtr.has_extension_property_beside(c: check.CheckerPtr, class: types.ClassSymPtr, s: types.ClassSymPtr, property: InterfaceExtensionProperty) -> bool needs { arena.Memory } {
     let this = class.This()
     declared_beside(class, s, { t =>
-        let theirs = c.memberSubst(this, t)
-        t.ExtProps().get(name).any_match({ other =>
-            // The type parameters of the two correspond by position.
-            let ours = c.overrideSubst(this, other, getter)
-            !notInherited(other, class) && !overriddenBody(other.Decl(), s) && other.TypeParams().len() == getter.TypeParams().len() && c.sameType(types.Subst_Apply(theirs, other.Recv()), types.Subst_Apply(ours, getter.Recv())) && c.sameContextsIn(other.Contexts(), theirs, getter.Contexts(), ours)
-        })
+        t.ExtProps().get(property.name).any_match({ other => !notInherited(other, class) && !overriddenBody(other.Decl(), s) && c.sameParams(this, other, property.getter) })
     })
 }
 
-/// Whether the interface `s` declares the property `name` without a body. One with context parameters is another property.
-priv fn CheckerPtr.declares_abstract_property(c: check.CheckerPtr, class: types.ClassSymPtr, s: types.ClassSymPtr, name: arena.Bytes) -> bool needs { rt.Go } {
-    let ours = c.propLike(class, s.Prop(name), arena.Row<types.VarSymPtr> {}, s)
-    let library = c.kpropLike(class, s.KProps().get(name), arena.Row<types.VarSymPtr> {}, s)
-    !ours.is_nil() && ours.Abstract() || !library.is_nil() && library.Getter().Abstract()
-}
-
-/// Whether `class` has a property `name` with a body for the one of the interface `s`: in a superclass, or in an interface that
+/// Whether `class` has a property with a body for the one of the interface `s`: in a superclass, or in an interface that
 /// extends `s`. A superclass's call of the body in an interface that `s` extends isn't one, as `s` overrides that body.
-priv fn CheckerPtr.implements_property(c: check.CheckerPtr, class: types.ClassSymPtr, s: types.ClassSymPtr, name: arena.Bytes) -> bool needs { rt.Go } {
-    let contexts = contexts_of_property(s, name)
+priv fn CheckerPtr.implements_property(c: check.CheckerPtr, class: types.ClassSymPtr, s: types.ClassSymPtr, property: InterfaceProperty) -> bool needs { arena.Memory } {
+    let (name, contexts) = (property.name, property.getter.Contexts())
     let found = false
     class.Supertypes({ other =>
         if other != s && (!other.Interface() || other.IsSubclassOf(s)) {
@@ -250,14 +236,14 @@ priv fn CheckerPtr.implements_property(c: check.CheckerPtr, class: types.ClassSy
     found
 }
 
-/// The same for an extension property whose receiver has the type `receiver` in `class`.
-priv fn CheckerPtr.implements_extension_property(c: check.CheckerPtr, class: types.ClassSymPtr, s: types.ClassSymPtr, name: arena.Bytes, receiver: types.Type) -> bool needs { rt.Go } {
+/// The same for an extension property.
+priv fn CheckerPtr.implements_extension_property(c: check.CheckerPtr, class: types.ClassSymPtr, s: types.ClassSymPtr, property: InterfaceExtensionProperty) -> bool needs { arena.Memory } {
     let this = class.This()
     let found = false
     class.Supertypes({ other =>
         if other != s && (!other.Interface() || other.IsSubclassOf(s)) {
             other.Ensure()
-            found = other.ExtProps().get(name).any_match({ getter => !getter.Abstract() && !overriddenBody(getter.Decl(), s) && c.sameType(types.Subst_Apply(c.memberSubst(this, other), getter.Recv()), receiver) })
+            found = other.ExtProps().get(property.name).any_match({ getter => !getter.Abstract() && !overriddenBody(getter.Decl(), s) && c.sameParams(this, getter, property.getter) })
         }
         !found
     })
@@ -268,23 +254,20 @@ priv fn CheckerPtr.implements_extension_property(c: check.CheckerPtr, class: typ
 priv struct Forwarding {
     c: check.CheckerPtr
     d: syntax.ClassDeclPtr
-    /// The members that the interface declares or that were looked at.
+    /// The static methods for the members that the interface declares or that were looked at. See `key_of`.
     seen: Map<str, bool>
 }
 
 /// Finds the bodies that the interface `d` inherits from others compiled without JVM default methods and doesn't override: its
 /// `DefaultImpls` has static methods that call theirs.
-priv fn CheckerPtr.forwarders(c: check.CheckerPtr, d: syntax.ClassDeclPtr) needs { rt.Go } {
+priv fn CheckerPtr.forwarders(c: check.CheckerPtr, d: syntax.ClassDeclPtr) needs { arena.Memory } {
     let class = d.Sym()
     let w = Forwarding { c: c, d: d, seen: Map.new<str, bool>() }
     for are_extensions in [false, true] {
-        for f in functions_of(class, are_extensions) {
-            let key = w.key_of(class, f)
-            w.seen.insert(key, true)
-        }
+        for f in functions_of(class, are_extensions) { w.seen.insert(key_of(f.Name().to_str(), f), true) }
     }
-    for p in properties_of(class) { w.seen.insert(property_name_key(p.name), true) }
-    for p in extension_properties_of(class) { w.seen.insert(extension_property_key(p.name, p.getter.Recv()), true) }
+    for p in properties_of(class) { w.seen.insert(key_of("val ${p.name.to_str()}", p.getter), true) }
+    for p in extension_properties_of(class) { w.seen.insert(key_of("val ${p.name.to_str()}", p.getter), true) }
     for s in supertypes_of(class) {
         if s == class || !s.HasDefaultImpls() { continue }
         let bodies = InterfaceBodies.new(s)
@@ -292,72 +275,68 @@ priv fn CheckerPtr.forwarders(c: check.CheckerPtr, d: syntax.ClassDeclPtr) needs
     }
 }
 
-/// Two functions that differ only in their type parameters would be one static method.
-priv fn Forwarding.key_of(w: Forwarding, s: types.ClassSymPtr, f: types.FunSymPtr) -> str needs { rt.Go } {
-    let key = "${f.Name().to_str()}${paramKey(f).to_str()}"
-    if !f.Ext() { return key }
-    let receiver = types.Subst_Apply(w.c.memberSubst(w.d.Sym().This(), s), f.Recv())
-    "ext ${key} ${receiver.String().to_str()}"
+/// Tells the static methods in `DefaultImpls` for functions and the getters of properties apart. Two functions that differ only in their
+/// type parameters would be one.
+priv fn key_of(name: str, f: types.FunSymPtr) -> str needs { arena.Memory } {
+    let receiver = if f.Ext() { check.descOf(f.Recv()) } else { arena.Bytes {} }
+    "${name} ${receiver.to_str()}${paramKey(f).to_str()}${check.descOf(check.ensuredRet(f)).to_str()}"
 }
 
 /// The interfaces between `s` and the one with the forwarders, and that one if it extends `s`. An override in them has the body or
 /// the forwarder, if there is one.
-priv fn Forwarding.below(w: Forwarding, s: types.ClassSymPtr) -> Vec<types.ClassSymPtr> needs { rt.Go } {
+priv fn Forwarding.below(w: Forwarding, s: types.ClassSymPtr) -> Vec<types.ClassSymPtr> needs { arena.Memory } {
     let below: Vec<types.ClassSymPtr> = []
     for other in supertypes_of(w.d.Sym()) { if other != s && other.Interface() && other.IsSubclassOf(s) { below.push(other) } }
     below
 }
 
-priv fn Forwarding.forward_members_of(mut w: Forwarding, s: types.ClassSymPtr, mut bodies: InterfaceBodies) needs { rt.Go } {
+priv fn Forwarding.forward_members_of(mut w: Forwarding, s: types.ClassSymPtr, mut bodies: InterfaceBodies) needs { arena.Memory } {
     let this = w.d.Sym().This()
     let c = w.c
     for are_extensions in [false, true] {
         for f in functions_of(s, are_extensions) {
             if c.is_function_overridden(this, w.below(s), f) { continue }
-            let key = w.key_of(s, f)
-            w.forward(s, mut bodies, key, f, types.FunSymPtr {})
+            w.forward(s, mut bodies, key_of(f.Name().to_str(), f), f, types.FunSymPtr {})
         }
     }
     for p in properties_of(s) {
-        if !has_written_property(w.below(s), p.name) { w.forward(s, mut bodies, property_name_key(p.name), p.called_getter(s), p.setter) }
+        if !c.is_property_overridden(this, w.below(s), p) { w.forward(s, mut bodies, key_of("val ${p.name.to_str()}", p.getter), p.called_getter(s), p.setter) }
     }
     for p in extension_properties_of(s) {
-        if c.is_extension_property_overridden(this, w.below(s), p) { continue }
-        let receiver = types.Subst_Apply(c.memberSubst(this, s), p.getter.Recv())
-        w.forward(s, mut bodies, extension_property_key(p.name, receiver), p.getter, p.getter.ExtSetter())
+        if !c.is_extension_property_overridden(this, w.below(s), p) { w.forward(s, mut bodies, key_of("val ${p.name.to_str()}", p.getter), p.getter, p.getter.ExtSetter()) }
     }
 }
 
 /// Whether one of the interfaces `below` that of `f` declares a function that overrides it.
-priv fn CheckerPtr.is_function_overridden(c: check.CheckerPtr, this: types.Type, below: [types.ClassSymPtr], f: types.FunSymPtr) -> bool needs { rt.Go } {
+priv fn CheckerPtr.is_function_overridden(c: check.CheckerPtr, this: types.Type, below: [types.ClassSymPtr], f: types.FunSymPtr) -> bool needs { arena.Memory } {
     for s in below {
         let declared = functions_of(s, false)
         for other in functions_of(s, true) { declared.push(other) }
         for other in declared {
-            if other.Name().eq(f.Name()) && c.sameParams(this, other, f) && (!f.Ext() || c.sameType(c.receiver_in(this, other), c.receiver_in(this, f))) { return true }
+            if other.Name().eq(f.Name()) && c.sameParams(this, other, f) { return true }
         }
     }
     false
 }
 
-priv fn has_written_property(interfaces: [types.ClassSymPtr], name: arena.Bytes) -> bool needs { rt.Go } {
-    for s in interfaces {
-        for p in properties_of(s) { if p.name.eq(name) { return true } }
+priv fn CheckerPtr.is_property_overridden(c: check.CheckerPtr, this: types.Type, below: [types.ClassSymPtr], p: InterfaceProperty) -> bool needs { arena.Memory } {
+    for s in below {
+        for other in properties_of(s) { if other.name.eq(p.name) && c.sameParams(this, other.getter, p.getter) { return true } }
     }
     false
 }
 
-priv fn CheckerPtr.is_extension_property_overridden(c: check.CheckerPtr, this: types.Type, below: [types.ClassSymPtr], p: InterfaceExtensionProperty) -> bool needs { rt.Go } {
+priv fn CheckerPtr.is_extension_property_overridden(c: check.CheckerPtr, this: types.Type, below: [types.ClassSymPtr], p: InterfaceExtensionProperty) -> bool needs { arena.Memory } {
     for s in below {
         for other in extension_properties_of(s) {
-            if other.name.eq(p.name) && c.sameType(c.receiver_in(this, other.getter), c.receiver_in(this, p.getter)) { return true }
+            if other.name.eq(p.name) && c.sameParams(this, other.getter, p.getter) { return true }
         }
     }
     false
 }
 
 /// Adds methods that call the body of `f`, a member of `s`, and of `setter`, if it isn't nil.
-priv fn Forwarding.forward(mut w: Forwarding, s: types.ClassSymPtr, mut bodies: InterfaceBodies, key: str, f: types.FunSymPtr, setter: types.FunSymPtr) needs { rt.Go } {
+priv fn Forwarding.forward(mut w: Forwarding, s: types.ClassSymPtr, mut bodies: InterfaceBodies, key: str, f: types.FunSymPtr, setter: types.FunSymPtr) needs { arena.Memory } {
     if w.seen.contains(key) { return }
     w.seen.insert(key.clone(), true)
     if f.Abstract() || !bodies.have(w.c, f) { return }
@@ -368,7 +347,7 @@ priv fn Forwarding.forward(mut w: Forwarding, s: types.ClassSymPtr, mut bodies: 
 
 /// Whether the object of a lambda or a function value converted to the functional interface `cls` must be of a class with methods that
 /// call such bodies: whether the interface or one that it extends has a member with a body. `settleSAMImpls` then finds the methods.
-pub fn CheckerPtr.samImpls(c: check.CheckerPtr, cls: types.ClassSymPtr) -> bool needs { rt.Go } {
+pub fn CheckerPtr.samImpls(c: check.CheckerPtr, cls: types.ClassSymPtr) -> bool needs { arena.Memory } {
     if cls.is_nil() { return false }
     if !cls.SAMImpls().is_nil() || c.samIfaces().any_match({ s => s == cls }) { return true }
     for s in supertypes_of(cls) {
@@ -381,13 +360,13 @@ pub fn CheckerPtr.samImpls(c: check.CheckerPtr, cls: types.ClassSymPtr) -> bool 
 }
 
 /// Whether a member of the interface `s` has a body.
-priv fn has_default_body(s: types.ClassSymPtr) -> bool needs { rt.Go } {
+priv fn has_default_body(s: types.ClassSymPtr) -> bool needs { arena.Memory } {
     functions_of(s, false).any({ f => !f.Abstract() }) || functions_of(s, true).any({ f => !f.Abstract() }) || properties_of(s).any({ p => !p.getter.Abstract() }) || extension_properties_of(s).any({ p => !p.getter.Abstract() })
 }
 
 /// Declares a class for each interface that `samImpls` found in the file, which has the members that the classes of lambdas converted
 /// to the interface have.
-pub fn CheckerPtr.settleSAMImpls(c: check.CheckerPtr) needs { rt.Go } {
+pub fn CheckerPtr.settleSAMImpls(c: check.CheckerPtr) needs { arena.Memory } {
     let classes = c.classes()
     for interface in c.samIfaces().view() {
         if !interface.SAMImpls().is_nil() { continue }

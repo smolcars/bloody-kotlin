@@ -79,16 +79,21 @@ release wait until it is done.
 
 ### Until no Go is left
 
-Go is gone when `compiler/gen` and `compiler/typeid` are deleted, `rt/` holds
-nothing that imitates Go, and no code uses `rt.Go`, `rt.Iface` or
-`rt.Func`. `rt.Map`, `rt.Slice` and `rt.Str` are gone already. On 2026-12-28, 18,600 of 413,000 lines were in
-packages without any of these. Several people work on it at the same time, so
+Go is gone when `compiler/typeid` is deleted, `rt/` holds nothing that
+imitates Go, no code uses `rt.Iface`, and no record is read and written
+field by field at offsets (`rt.Field`). `rt.Map`, `rt.Slice`, `rt.Str`,
+`rt.Func` and `compiler/gen` are gone.
+
+The name `rt.Go` is gone too, but not what it stood for: nearly every function
+still needs the shared memory of the arena, and says so with
+`needs { arena.Memory }`. That ends only where code works on values instead of
+places in memory. Several people work on it at the same time, so
 each part has one owner:
 
 | Part | Lines | Order |
 | --- | ---: | --- |
 | Runtime: `rt`, `parallel`, the server | 12,500 | Now. Its first step also removes 20,000 lines of bookkeeping from the other packages. |
-| Tables and type numbers: `gen`, `typeid` | 600 | Now |
+| Type numbers: `typeid` | 10 | Now |
 | Library packages: the small ones, `classfile`, `classpath`, `javasrc`, `types`, `driver`, `cmd` | 53,000 | Now, from the leaves up |
 | Test tools: `bench/inference`, `harness`, `classfile_test` | 5,000 | Now, after a shared proof in CI |
 | Syntax tree: `syntax`, `psi`, `lower` | 28,000 | After the switch to one parser |
@@ -103,7 +108,7 @@ input. A speed pass comes at the end.
 CI runs on Linux only. The native code for files and processes needs one run on
 macOS and one on Windows before the end.
 
-The code that `gen` and `typeid` still hold has these owners. A part is done
+The code that `gen` and `typeid` held has these owners. A part is done
 when its callers are written without the Go runtime:
 
 | Part | Owner | State |
@@ -113,20 +118,21 @@ when its callers are written without the Go runtime:
 | Keys of maps that can hold several types | Tables and type numbers | done |
 | Walks over syntax trees by reflection, and what described each type for them | Tables and type numbers | done |
 | Callbacks (`rt.Func`) of the checks, inference, `types`, `classpath`, `classfile`, `codegen`, `parallel`, threads and tests | Tables and type numbers | done |
-| Callbacks in tests of the driver, which small programs replace | Driver | open |
+| Callbacks in tests of the driver, which small programs replace | Driver | done |
 | Streams and formatted text | Library packages | done |
 | Files and errors | Library packages | open |
 | [Variables of the process](../compiler/process/variables.blood) | Tables and type numbers | done |
 | The type numbers of errors, the only ones left | Library packages | open |
 
-[go_left.py](../tools/go_left.py) counts the uses of the Go runtime in each
-package. CI fails when a package gets more of them, unless others lose as many.
+[go_left.py](../tools/go_left.py) counts what is left of Go in each package: the
+fields of records at offsets, interfaces, callbacks, `gen`, `typeid`, and
+`@overflow(wrap)`, which marks most translated functions. It doesn't count the
+need for memory. CI fails when a package gets more of them, unless others lose as many.
 
 ### Mechanical leftovers
 
 | Where | What is left |
 | --- | --- |
-| `gen/call.blood` | 520 lines that map numbers to about 80 functions of the driver's tests |
 | `typeid/ids.blood` | Which of three kinds an error is. `failures.text_of` gives its text. |
 
 1. [x] Name the `anon` structs after what they hold.
@@ -164,8 +170,8 @@ package. CI fails when a package gets more of them, unless others lose as many.
 
    | Where | What they hold | Owner |
    | --- | --- | --- |
-   | `types`, `classpath`, `javasrc`, `classfile`, `parallel.Answer` | A class that is read, or an error | Library classes |
-   | `host`, `files`, `disk`, `archive`, `failures`, `syntax`, `psi`, `inline`, `metadump` | Errors, most of them in tests | Library packages |
+   | `types`, `parallel.Answer` | The body of an inline function, or an error | Library packages |
+   | `host`, `files`, `disk`, `archive`, `failures`, `syntax`, `psi`, `inline` | Errors, most of them in tests | Library packages |
    | `driver` | Errors in tests | Driver |
    | `parallel.Pool` | What is used again | Runtime |
 
@@ -265,7 +271,7 @@ Known limits outside both phases:
   takes 9.3 GB.
 - The code still uses the translated [memory model](RUNTIME.md), and the
   tests a few numbered callbacks. Blood 0.0.25 can't store a function
-  that reads this heap: a stored `fn(...)` can't use `rt.Go` from around it
+  that reads this heap: a stored `fn(...)` can't use `arena.Memory` from around it
   or open `std.Unsafe` or `rt.C` itself, and a C export can't be one. An enum
   with a case for each callback can, as in
   [Reread](../compiler/check/operator.blood). It takes the same 8 bytes, and
@@ -304,7 +310,7 @@ the declarations, describes each one to the rules and reports what they return.
 
 ### The checks that follow control flow
 
-Another 35,500 lines of `check` follow control flow, compute constants and handle
+Another 37,200 lines of `check` follow control flow, compute constants and handle
 classes and names inside expressions. They are rewritten the same way, with one
 or more pull requests for each row.
 
@@ -322,8 +328,9 @@ or more pull requests for each row.
 | 10 | `stmt` | 4,007 | yes |
 | 11 | `context`, `dsl`, `subtype` | 3,749 | yes |
 | 12 | `receiver` | 2,796 | yes, but for `takeTypes` and which member comes before a value, which #233 changes |
+| 13 | `expr` | 1,690 | yes |
 
-The other 110,500 lines resolve calls, types and expressions or belong to
+The other 108,800 lines resolve calls, types and expressions or belong to
 plugins. Calls and types are part of the new inference, step 2 above. The plugins
 move into packages of their own.
 
@@ -339,7 +346,7 @@ for the new one.
 | 3 | `warn_staticlhs`, `warn_lhsargs` | yes |
 | 4 | `intersect`, `warn_emptyinter` | yes, but for what the inference uses |
 | 5 | `delegatewant`, `resolvemisc` | yes |
-| 6 | `argmap`, `errorrecv`, `samecapt`, `javaclass` | |
+| 6 | `argmap`, `errorrecv`, `samecapt` | yes |
 | 7 | `pipeline`, `readiness`, `bodies`, `api` | |
 | 8 | `branches` | |
 
@@ -436,6 +443,10 @@ that returns one. None has a fix planned yet.
 - The code of JetBrains' tests `javaEnumAdditionalCases`,
   `javaConstFieldFromKotlinTopLevel` and `javaClassWithEmptyAnnotationName` passes the
   checks and then stops with an error of another kind.
+- `q += 1` in an object expression or a local class after `q = Q()` for a `var q: Q?`,
+  which needs the smart cast of a variable that nested code changes. It runs correctly.
+- `if (c) e++` after `if (e == E.X) return`, and then a `when (e)` without `E.X`. It can
+  throw a `NoWhenBranchMatchedException`.
 - `-language-version` only changes the rules for `return` in a function with an
   expression body. With 2.2, context parameters and `@all:` still compile.
 - `@Suppress("INVISIBLE_REFERENCE")` or `@Suppress("INVISIBLE_MEMBER")` anywhere
@@ -608,12 +619,6 @@ that returns one. None has a fix planned yet.
   erased type (row 14: one definition of "overrides"):
   - `context(xs: List<String>) fun f()` and one with `List<Int>` that an
     interface below adds. Only the second is found.
-  - With `-jvm-default=disable`, `fun f(xs: List<Int>)` in an interface without a
-    body keeps a class from calling the body of `f(xs: List<String>)`. Calls of
-    it fail.
-  - With `-jvm-default=disable`, a plain property that an interface makes abstract
-    again is accepted beside one of the same name with context parameters, and
-    calls of it fail.
 - With `-jvm-default=disable`, the body of an interface's property also counts for
   a library's interface that has nothing to do with it (row 14).
 - `listOf(object : () -> String { ... }, { "b" })` where a `List<() -> String>`
@@ -674,6 +679,20 @@ that returns one. None has a fix planned yet.
   JetBrains', it throws a `ClassCastException`.
 - `@A l@ val (a, b) = p` for an annotation that expressions can have. JetBrains'
   accepts it, but then nothing can use `a` and `b`.
+- `if (value is String) value.length` in a class that inherits an open `value`
+  from a friend module. `this.value` works.
+- `if (x.items != null) for (i in x.items)` for a `var items: List<Int>?`. A loop
+  reads its range once, so JetBrains' takes the smart cast.
+- `for (s in names) r = s` after `r = ""` for a `var r: String?`: after the loop, `r`
+  can be `null` for ours. A `while` loop works.
+- `try { a += 1 } catch (e: Exception) { a.size }` after `a = listOf(1)` for a
+  `var a: List<Int>?`, and `try { r++ } finally { r += 2 }` after `r = 1` for a
+  `var r: Int?`.
+- `x.n` after a loop that only changes `x` with `x += v`, if a lambda in it does `break`
+  or `continue`.
+- `x += run { x = null; 1 }` for a `var x: List<Int>?` that isn't null before.
+- `x += 1L` in a loop, for a `var x: Any` that is known to be an Int.
+- `while (x != E.X) { x++ }` and then a `when (x)` with only `E.X`.
 
 **Different class files, seen by reflection or from Java**
 

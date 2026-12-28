@@ -79,6 +79,14 @@ class ForText : ForInt() {
     @Deprecated("", level = DeprecationLevel.HIDDEN) context(_: String) val z: String get() = "for String"
 }
 val ForText.z: String get() = "extension"
+open class ReadBySuper : Shown, HasHidden()
+class ReadsSuper : ReadBySuper() { fun read() = super.x }
+open class OfContexts {
+    context(_: Int) open val x: String get() = "for Int"
+    context(_: String) open val x: String get() = "for String"
+}
+class HidesOne : OfContexts() { @Deprecated("", level = DeprecationLevel.HIDDEN) context(_: String) override val x: String get() = "hidden" }
+val HidesOne.x: String get() = "extension"
 class ThroughJava : OfJava(), Hidden
 abstract class LibraryFirst : Lazy<Int>, HiddenValue
 interface HiddenValue { @Deprecated("", level = DeprecationLevel.HIDDEN) val value: Int }
@@ -116,5 +124,6 @@ fun main() {
     println("${HiddenImplements().x} ${with(HiddenFarther()) { x }} ${SpecificSuperclass().y}")
     println("${IsVariable().x} ${(OfVariable() as Variable).x}")
     println("${ThroughJava().x} ${(IsLibrary() as LibraryFirst).value} ${ofBounds(ShownFirst())}")
+    println("${ReadsSuper().read()} ${with("") { HidesOne().x }} ${with(1) { HidesOne().x }}")
     println("${ofVariable(IsVariable())} ${ofSpecific(IsSpecific())}")
 }

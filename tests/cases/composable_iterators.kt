@@ -11,7 +11,10 @@ class P { operator fun iterator() = listOf(1, 2).iterator() }
 @Composable fun Twice(v: V): Int { var s = 0; for (i in v) { for (j in P()) { if (j == 2) continue; s += i * j } }; return s }
 class OnlyNext(var n: Int) { @Composable operator fun next(): String = remember { "n" } + n--; operator fun hasNext() = n > 0 }
 class U { operator fun iterator() = OnlyNext(2 + on.value) }
-@Composable fun Screen() { println(Sum(V())); println(Ok(P())); println(Twice(V())); for (s in U()) println(s) }
+@Composable fun Continued(u: U) { for (s in u) { if (s == "n2") continue; println(remember { "r$s" }) }; println(remember { "after" }) }
+@Composable fun Broken(u: U) { for (s in u) { println(remember { "b$s" }); if (s == "n2") break }; println(remember { "end" }) }
+@Composable fun Nested(v: V) { for (i in v) for (s in U()) println(s + remember { i }) }
+@Composable fun Screen() { Continued(U()); Broken(U()); Nested(V()); println(Sum(V())); println(Ok(P())); println(Twice(V())); for (s in U()) println(s) }
 fun main() { go() }
 class Nodes : AbstractApplier<Unit>(Unit) {
     override fun insertTopDown(index: Int, instance: Unit) {}

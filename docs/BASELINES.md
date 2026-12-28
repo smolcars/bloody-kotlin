@@ -19,7 +19,7 @@ packages together have 452 skips:
 - Two are optional dumps.
 
 Keep the test temp directory and kotlinc fixture cache on a case-sensitive
-filesystem. `TestCompose` writes `DefaultsKt$widened$1` and
+filesystem. The Compose program in `compare_programs.py` has `DefaultsKt$widened$1` and
 `DefaultsKt$Widened$1`, which collide elsewhere.
 
 ### JetBrains test data

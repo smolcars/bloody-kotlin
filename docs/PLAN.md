@@ -347,6 +347,7 @@ for the new one.
 | 6 | `argmap`, `errorrecv`, `samecapt` | yes |
 | 7 | `pipeline`, `bodies`, `api`; `readiness` goes with the old inference | yes |
 | 8 | `branches` | yes, but for what the inference uses |
+| 9 | the arguments and parameters in `call` | yes. The choice between overloads goes with the old inference |
 | 10 | `actualalias`, `explicitctx`, `warn_inferredbounds`, `unsupported_feature`, `assignable`, `litarith`, `warn_emptyinter`, `invoketower` | yes, but for `retypeArith`, `invokeTakes` and three functions on constraints, which the inference uses |
 
 ## Known gaps

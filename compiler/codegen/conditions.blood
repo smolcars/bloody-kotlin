@@ -1,0 +1,174 @@
+/// Conditions, which are jumps: the code goes to a label if the condition has one value, and on if it has the other.
+namespace codegen
+
+/// Jumps to `l` if `x` is `jumpIf`.
+pub fn GenPtr.cond(g: codegen.GenPtr, x: syntax.Node, l: classfile.LabelPtr, jumpIf: bool) needs { arena.Memory } { g.jump_if(x, jumpIf, l.native()) }
+
+priv fn GenPtr.jump_if(g: codegen.GenPtr, x: syntax.Node, value: bool, to: classfile.Label) needs { arena.Memory } {
+    match syntax.node(x) {
+        .BoolLit(x) => {
+            if x.Val() == value { g.branch(jvm.GOTO, to) }
+            return
+        }
+        .Unary(x) => if x.Op() == syntax.NOT && x.Call().is_nil() { return g.jump_if(x.X(), !value, to) }
+        .Is(x) => {
+            g.expr(x.X())
+            g.instanceOf(type_of(x.X()), x.Target())
+            return g.jump_on(x.Not() != value, to)
+        }
+        .Binary(x) => {
+            match x.Op() {
+                syntax.AND | syntax.OR => { return g.jump_if_logic(x, value, to) }
+                syntax.EQ | syntax.NE | syntax.EQ_EQ_EQ | syntax.NOT_EQ_EQ => {
+                    if g.jump_if_safe_call_equals(x, value, to) { return }
+                    return g.equals({ => g.expr(x.X()) }, syntax.node(x.X()) is .NullLit(_), type_of(x.X()), x.Y(), x.OpType(), x.Op(), to.shared(), value)
+                }
+                syntax.LT | syntax.GT | syntax.LE | syntax.GE => { return g.jump_if_ordered(x, value, to) }
+                syntax.IN | syntax.NOT_IN => { return g.jump_if_contained(x, value, to) }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    g.operandAs(x, types.BoolType)
+    g.jump_on(value, to)
+}
+
+/// `a && b` and `a || b`
+priv fn GenPtr.jump_if_logic(g: codegen.GenPtr, x: syntax.BinaryPtr, value: bool, to: classfile.Label) needs { arena.Memory } {
+    if x.Groups() {
+        g.push_grouped_logic(x)
+        return g.jump_on(value, to)
+    }
+    if (x.Op() == syntax.AND) != value {
+        // One of them decides it.
+        g.jump_if(x.X(), value, to)
+        return g.jump_if(x.Y(), value, to)
+    }
+    let skip = classfile.Label.new()
+    g.jump_if(x.X(), !value, skip)
+    g.jump_if(x.Y(), value, to)
+    g.place(skip)
+}
+
+/// Pushes `a && b` or `a || b` with composable calls in `b`. That runs in a replace group, and the code that skips it in an empty one, as a jump can't leave a group.
+priv fn GenPtr.push_grouped_logic(g: codegen.GenPtr, x: syntax.BinaryPtr) needs { arena.Memory } {
+    let (skip, end) = (classfile.Label.new(), classfile.Label.new())
+    let is_and = x.Op() == syntax.AND
+    g.jump_if(x.X(), !is_and, skip)
+    g.grouped(true, g.siteKey(x.P(), arena.text("logic"), 0), { => g.operandAs(x.Y(), types.BoolType) })
+    g.branch(jvm.GOTO, end)
+    g.place(skip)
+    g.grouped(true, g.siteKey(x.P(), arena.text("logic"), 1), { => () })
+    g.int(if is_and { 0 } else { 1 })
+    g.place(end)
+}
+
+/// `a < b`, by a `compareTo` or of two numbers, characters or texts
+priv fn GenPtr.jump_if_ordered(g: codegen.GenPtr, x: syntax.BinaryPtr, value: bool, to: classfile.Label) needs { arena.Memory } {
+    let c = comparison(x.Op())
+    if x.Call().is_nil() && x.OpType_kind() != .Class {
+        g.operandAs(x.X(), x.OpType())
+        g.exprAs(x.Y(), x.OpType())
+        return g.jump_on_comparison(x.OpType(), c, value, to)
+    }
+    if x.Call().is_nil() {
+        g.exprAs(x.X(), x.OpType())
+        g.exprAs(x.Y(), types.Type.Nullable(types.AnyType))
+        g.call_interface("java/lang/Comparable", "compareTo", "(Ljava/lang/Object;)I")
+    } else {
+        g.exprAs(x.Call().as_node(), types.IntType)
+    }
+    g.branch((if value { c } else { c.negated() }).with_zero(), to)
+}
+
+// Ranges
+
+/// `a in b`, by a `contains` or with the bounds of a range that is written there
+priv fn GenPtr.jump_if_contained(g: codegen.GenPtr, x: syntax.BinaryPtr, value: bool, to: classfile.Label) needs { arena.Memory } {
+    let is_in = x.Op() == syntax.IN
+    if !x.Call().is_nil() {
+        g.exprAs(x.Call().as_node(), types.BoolType)
+        return g.jump_on(is_in == value, to)
+    }
+    let t = if is_long(type_of(x.X())) { types.LongType } else { types.IntType }
+    let slot = g.new_local(desc(t).view())
+    g.inRange({ =>
+        g.exprAs(x.X(), t)
+        g.local(storeOp(t), slot)
+    }, { => g.load(t, slot) }, t, syntax.BinaryPtr.expect(x.Y()), is_in, to.shared(), value)
+}
+
+priv fn is_long(t: types.Type) -> bool needs { arena.Memory } { types.Type.same(t.Flex(), types.LongType) }
+
+/// Jumps to `l` if it is `jumpIf` that the value of type `t`, an Int or a Long, which `load` pushes is in the range `r`, or isn't if `r#in` is false. They are compared as Longs if one is a Long. As with
+/// kotlinc both bounds are evaluated in their order, and then `eval` evaluates the value.
+pub fn GenPtr.inRange(g: codegen.GenPtr, eval: () -> (), load: () -> (), t: types.Type, r: syntax.BinaryPtr, r#in: bool, l: classfile.LabelPtr, jumpIf: bool) needs { arena.Memory } {
+    let to = l.native()
+    let common = if is_long(t) || is_long(type_of(r.X())) || is_long(type_of(r.Y())) { types.LongType } else { types.IntType }
+    let first = g.bound(r.X(), common)
+    let second = g.bound(r.Y(), common)
+    eval()
+    let (low, high) = if r.Op() == syntax.DOWN_TO { (second, first) } else { (first, second) }
+    let below_high: Comparison = if r.Op() == syntax.RANGE_LT || r.Op() == syntax.UNTIL { .Less } else { .AtMost }
+    let is_wanted_inside = r#in == jumpIf
+    let skip = classfile.Label.new()
+    g.push_bound(low, common)
+    g.load_compared(load, t, common)
+    g.jump_on_comparison(common, .AtMost, false, if is_wanted_inside { skip } else { to })
+    g.load_compared(load, t, common)
+    g.push_bound(high, common)
+    g.jump_on_comparison(common, below_high, is_wanted_inside, to)
+    if is_wanted_inside { g.place(skip) }
+}
+
+/// Pushes the value of type `t` that `load` does as one of type `to`. A `T` that is smart cast to Char, a `Char & T`, is unboxed as a Char.
+priv fn GenPtr.load_compared(g: codegen.GenPtr, load: () -> (), t: types.Type, to: types.Type) needs { arena.Memory } {
+    load()
+    if t.IsIntersection() {
+        for part in t.Param().Bounds().view() {
+            if !part.IsPrimitive() { continue }
+            g.castErased(types.Type.Nullable(types.AnyType), part)
+            return g.coerce(part, to)
+        }
+    }
+    g.coerce(t, to)
+}
+
+/// A bound of a range: an expression that can be evaluated when it's compared, or the local that has it.
+@derive(Copy)
+priv enum Bound {
+    Expr(syntax.Node)
+    Local(i64)
+}
+
+/// A literal or a variable that doesn't change is evaluated later, another expression now.
+priv fn GenPtr.bound(g: codegen.GenPtr, x: syntax.Node, t: types.Type) -> Bound needs { arena.Memory } {
+    if is_constant_variable(x) || is_number_or_character(x) { return .Expr(x) }
+    let slot = g.new_local(desc(t).view())
+    g.exprAs(x, t)
+    g.local(storeOp(t), slot)
+    .Local(slot)
+}
+
+priv fn GenPtr.push_bound(g: codegen.GenPtr, b: Bound, t: types.Type) needs { arena.Memory } {
+    match b {
+        .Expr(x) => g.exprAs(x, t)
+        .Local(slot) => g.load(t, slot)
+    }
+}
+
+priv fn is_constant_variable(x: syntax.Node) -> bool needs { arena.Memory } {
+    let .Ident(x) = syntax.node(x) else { return false }
+    let v = x.Sym()
+    !v.is_nil() && x.Member().is_nil() && x.Getter().is_nil() && !v.Mutable() && (v.Kind() == .Local || v.Kind() == .Param)
+}
+
+/// Whether `x` is a character or a whole number, which may have a minus.
+fn is_number_or_character(x: syntax.Node) -> bool needs { arena.Memory } {
+    match syntax.node(x) {
+        .IntLit(_) | .CharLit(_) => true
+        .Unary(x) => x.Op() == syntax.MINUS && x.Call().is_nil() && syntax.node(x.X()) is .IntLit(_)
+        _ => false
+    }
+}

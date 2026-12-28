@@ -72,7 +72,7 @@ the hook does with KSP and the Redacted plugin.
 Home Assistant and StreetComplete were [tried once](BASELINES.md#held-out-apps).
 `proof` refuses to build them. The runner that built them, with what it had to
 change and to except, is `tools/apps/run.py` in
-[an older commit](https://github.com/smolcars/bloody-kotlin/tree/07e889239/tools/apps).
+[an older commit](https://github.com/smolcars/bloody-kotlin/tree/38adecf79/tools/apps).
 
 Each invocation records its own directory in `results`. It contains the
 private Gradle log and task events. Successful runs also save an inventory of

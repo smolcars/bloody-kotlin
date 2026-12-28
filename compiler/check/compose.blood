@@ -4,11 +4,9 @@ namespace check
 // composable.
 @overflow(wrap)
 pub fn CheckerPtr.composeRead(c: check.CheckerPtr, x: rt.Iface) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
     match syntax.node(x) {
         .Ident(x) => {
-            if (!x.Sym().is_nil() && x.Sym().Composable()) || (!x.Getter().is_nil() && x.Getter().Composable()) {
+            if (!x.Sym().is_nil() && x.Sym().Composable()) || (!x.Getter().is_nil() && x.Getter().Composable()) || check.composableDelegate(x.Sym()) {
                 c.composeCall(x.P(), x.Name(), types.FunSymPtr {})
             }
         }
@@ -25,8 +23,6 @@ pub fn CheckerPtr.composeRead(c: check.CheckerPtr, x: rt.Iface) needs { rt.Go } 
 // nil, of the getter of a property, named name.
 @overflow(wrap)
 pub fn CheckerPtr.composeCall(c: check.CheckerPtr, p: syntax.Pos, name: rt.Str, f: types.FunSymPtr) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
     let frame_ = rt.frame(8)
     defer { rt.unframe(frame_) }
     let p = p
@@ -35,6 +31,7 @@ pub fn CheckerPtr.composeCall(c: check.CheckerPtr, p: syntax.Pos, name: rt.Str, 
         c.unsupported(p, rt.text("compose"), rt.text("'%s' is @Composable: compile with -compose"), rt.slice_at<rt.Iface>(frame_.at, [bridge.text(name)]))
         return
     }
+    c.composedTries()
     let (r#scope, blocked) = c.composeScope()
     if !blocked.is_nil() {
         c.errorf(p, rt.text("CAPTURED_COMPOSABLE_INVOCATION"), rt.text("Composable calls are not allowed inside the %s parameter of %s"), rt.slice_at<rt.Iface>(frame_.at + 2, [bridge.text(blocked.NoComposer().Name()), bridge.text(c.jumps().get(blocked).callee)]))
@@ -97,43 +94,78 @@ pub fn CheckerPtr.composeCall(c: check.CheckerPtr, p: syntax.Pos, name: rt.Str, 
 // The second result identifies a calculation that prohibits a call.
 @overflow(wrap)
 pub fn CheckerPtr.composeScope(c: check.CheckerPtr) -> (i64, syntax.LambdaPtr) needs { rt.Go } {
-    let i = c.lambdas().len() - 1
-    while i >= c.base() {
+    let i = c.innermostCode()
+    if i >= c.base() {
         let l = c.lambdas().at(i)
-        if !l.Ref().is_nil() && l.Composable() {
-            return (1i64, syntax.LambdaPtr {})
-        } else if !l.Ref().is_nil() {
+        if !l.Ref().is_nil() && !l.Composable() {
             // see Lambda.ComposableRef
             return (2i64, syntax.LambdaPtr {})
         } else if l.Composable() {
             return (1i64, syntax.LambdaPtr {})
-        } else if !l.NoComposer().is_nil() {
-            return (0i64, l)
-        } else if l.Inline() && (!c.jumps().get(l).crossinline) {
-            i -= 1
-            continue
         }
-        return (0i64, syntax.LambdaPtr {})
+        return (0i64, if l.NoComposer().is_nil() { syntax.LambdaPtr {} } else { l })
     }
     let f = c.r#fn()
     if (!f.is_nil() && f.Composable()) || (f.is_nil() && !c.defaultsOf().is_nil() && c.defaultsOf().Composable()) {
         return (1i64, syntax.LambdaPtr {})
     }
-    if f.is_nil() && c.defaultsOf().is_nil() && c.init() && !c.cls().is_nil() && c.cls().Anonymous() {
-        // The initializers of an object expression run in the code around it.
-        let ctx = c.anon().get(c.cls())
-        if !ctx.is_nil() && !ctx.around().is_nil() {
-            let saved = c.state()
-            c.set_state(ctx.around().get_())
-            let (around, _) = c.composeScope()
-            c.set_state(saved)
-            if around == 1 && syntax.node(c.cls().Decl()) is .ClassDecl(d) {
-                d.set_ComposesInit(true)
-            }
-            return (around, syntax.LambdaPtr {})
+    let outside = c.outsideInits()
+    if !outside.is_nil() {
+        let saved = c.state()
+        c.set_state(outside.get_())
+        let (around, _) = c.composeScope()
+        c.set_state(saved)
+        if around == 1 && syntax.node(c.cls().Decl()) is .ClassDecl(d) {
+            d.set_ComposesInit(true)
         }
+        return (around, syntax.LambdaPtr {})
     }
     return (0i64, syntax.LambdaPtr {})
+}
+
+/// The index of the innermost lambda whose body is code of its own, or less than `base` if there is none.
+fn CheckerPtr.innermostCode(c: check.CheckerPtr) -> i64 needs { rt.Go } {
+    let i = c.lambdas().len() - 1
+    while i >= c.base() {
+        let l = c.lambdas().at(i)
+        if !l.Ref().is_nil() || l.Composable() || !l.NoComposer().is_nil() || !l.Inline() || c.jumps().get(l).crossinline {
+            return i
+        }
+        i -= 1
+    }
+    i
+}
+
+/// The state around an object expression whose initializers are being checked: they run in the code there.
+fn CheckerPtr.outsideInits(c: check.CheckerPtr) -> check.StatePtr needs { rt.Go } {
+    if c.r#fn().is_nil() && c.defaultsOf().is_nil() && c.init() && !c.cls().is_nil() && c.cls().Anonymous() {
+        let ctx = c.anon().get(c.cls())
+        if !ctx.is_nil() {
+            return ctx.around()
+        }
+    }
+    check.StatePtr {}
+}
+
+/// Reports each try whose body has the composable call that is being checked, as kotlinc does. A
+/// lambda that isn't inlined is code of its own.
+fn CheckerPtr.composedTries(c: check.CheckerPtr) needs { rt.Go } {
+    let code = c.innermostCode()
+    let t = c.tries()
+    while !t.is_nil() {
+        let found = t.get()
+        if found.lambdas > code && !c.errs().any_match({ e => syntax.Pos.same(e.Pos(), found.x.P()) && e.Name().is("ILLEGAL_TRY_CATCH_AROUND_COMPOSABLE") }) {
+            c.errorf(found.x.P(), rt.text("ILLEGAL_TRY_CATCH_AROUND_COMPOSABLE"), rt.text("try catch is not supported around composable function invocations."), rt.Slice<rt.Iface> {})
+        }
+        t = found.outer
+    }
+    let outside = c.outsideInits()
+    if code < c.base() && !outside.is_nil() {
+        let saved = c.state()
+        c.set_state(outside.get_())
+        c.composedTries()
+        c.set_state(saved)
+    }
 }
 
 // composeLambda checks composable lambda x, whose body has been checked,
@@ -235,12 +267,8 @@ pub fn ComposeWalkPtr_calls_visit(w: check.ComposeWalkPtr, found: rt.Ptr<bool>, 
             found.set(w.lambda(n) || found.get())
             return false
         }
-        .ObjectExpr(n) => {
-            // As with kotlinc, calls in its initializers need no group here.
-            w.c().composedInits(n.Decl())
-            return false
-        }
-        .LocalFun(_) | .LocalClass(_) => {
+        // As with kotlinc, calls in an object's initializers need no group here.
+        .LocalFun(_) | .LocalClass(_) | .ObjectExpr(_) => {
             return false
         }
         .If(n) => {
@@ -274,7 +302,7 @@ pub fn ComposeWalkPtr_calls_visit(w: check.ComposeWalkPtr, found: rt.Ptr<bool>, 
             return false
         }
         .Try(n) => {
-            w.composedTry(n)
+            let _ = w.calls(n.Body().as_node())
             // As with kotlinc, a catch or finally block's calls run in
             // no group of their own.
             let items = n.Catches()
@@ -332,60 +360,6 @@ pub fn ComposeWalkPtr_calls_visit(w: check.ComposeWalkPtr, found: rt.Ptr<bool>, 
         found.set(true)
     }
     return false
-}
-
-/// Reports a try whose body calls composables, also in the initializers of an object in it.
-fn ComposeWalkPtr.composedTry(w: check.ComposeWalkPtr, n: syntax.TryPtr) needs { rt.Go } {
-    let objects = rt.Ptr.new<bool>(false)
-    syntax.Inspect(n.Body().as_node(), { m =>
-        match syntax.node(m) {
-            .ObjectExpr(o) => {
-                objects.set(o.Decl().ComposesInit() || objects.get())
-                false
-            }
-            .Lambda(l) => l.Inline(),
-            .LocalFun(_) | .LocalClass(_) => false,
-            _ => true,
-        }
-    })
-    if w.calls(n.Body().as_node()) || objects.get() {
-        w.c().errorf(n.P(), rt.text("ILLEGAL_TRY_CATCH_AROUND_COMPOSABLE"), rt.text("try catch is not supported around composable function invocations."), rt.Slice<rt.Iface> {})
-    }
-}
-
-/// Checks the initializers of object expression `d` that call composables, as composeFlow does the
-/// code around it. They get no groups, as with kotlinc.
-fn CheckerPtr.composedInits(c: check.CheckerPtr, d: syntax.ClassDeclPtr) needs { rt.Go } {
-    if !d.ComposesInit() {
-        return
-    }
-    let frame_ = rt.frame(5)
-    defer { rt.unframe(frame_) }
-    let w = check.ComposeWalkPtr { h: frame_.at }
-    w.set_(check.ComposeWalk { c: c, returns: rt.Map.make<syntax.JumpPtr, bool>(0) })
-    let items = d.Members()
-    for index in 0i64..items.len() {
-        let init = match syntax.node(items.at(index)) {
-            .PropDecl(p) => p.Init(),
-            .InitBlock(b) => b.Body().as_node(),
-            _ => rt.Iface {},
-        }
-        syntax.Inspect(init, { m =>
-            match syntax.node(m) {
-                .Try(n) => {
-                    w.composedTry(n)
-                    true
-                }
-                .ObjectExpr(o) => {
-                    c.composedInits(o.Decl())
-                    false
-                }
-                .Lambda(l) => l.Inline(),
-                .LocalFun(_) | .LocalClass(_) => false,
-                _ => true,
-            }
-        })
-    }
 }
 
 // event records composable code, which realizes the groups pending.

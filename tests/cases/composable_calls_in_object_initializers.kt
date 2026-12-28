@@ -30,6 +30,8 @@ import l.*
 @Composable fun chosen(b: Boolean) { val o = if (b) object : Ctl { val s = remember { made("chosen") }; override fun get() = s.length } else null; Text("${o?.get()}") }
 @Composable fun list(l: List<Int>) { l.forEach { i -> val o = object : Ctl { val s = remember { made("item $i") }; override fun get() = s.length }; Text("${o.get()}") } }
 @Composable fun omitted(c: Ctl = object : Ctl { val s = remember { made("default") }; override fun get() = s.length }) { Text("${c.get()}") }
+class Shown(val k: Int) { @Composable operator fun getValue(r: Any?, p: kotlin.reflect.KProperty<*>) = remember(k) { made("shown $k").length } }
+@Composable fun read(k: Int): Ctl { val n by Shown(k); return object : Ctl { val s = n; val f = try { { s } } finally {}; override fun get() = f() } }
 class Host(val h: Int) { @Composable fun member(k: Int) = object : Ctl { val s = remember(h, k) { h + k }; override fun get() = s + h } }
 @Composable inline fun here(k: Int, crossinline f: (Int) -> Int) = object : Ctl { val s = remember(k) { made("here $k"); f(k) }; override fun get() = f(s) }
 val state = mutableStateOf(1)
@@ -37,7 +39,7 @@ val state = mutableStateOf(1)
     val k = state.value
     Text("screen $k ${one().get()} ${two(k, 3L).get()} ${nested(k).get()} ${delegated(k).get()} ${branches(k, true).get()} ${branches(k, false).get()}")
     val c = calls(k); c.body(4); Text("${c.get()} ${c.same === currentComposer}")
-    Text("${generic("text") { it.length }.get()} ${Host(2).member(k).get()}")
+    Text("${generic("text") { it.length }.get()} ${Host(2).member(k).get()} ${read(k).get()}")
     key(k) { chosen(true) }; chosen(false); list(listOf(1, 2)); omitted()
     Text("${here(k) { it + 10 }.get()} ${there(k).get()} ${thereWith(k) { it + 20 }.get()}")
 }

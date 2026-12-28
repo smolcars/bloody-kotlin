@@ -113,12 +113,8 @@ when its callers are written without the Go runtime:
 | Keys of maps that can hold several types | Tables and type numbers | done |
 | Walks over syntax trees by reflection | Syntax tree | open |
 | The `inspect` tool, once nothing else uses reflection | Tables and type numbers | open |
-| Callbacks (`rt.Func`) in the checks, `types`, `classpath`, `classfile`, `display`, `driver`, `cmd` | Tables and type numbers | open |
-| Callbacks of inference: `infer`, `lambda`, `pcla`, collection literals | Tables and type numbers | after the open changes of inference |
-| Callbacks that read Java and Kotlin classes, and 7 lookups of `javasrc` | Library classes | open |
-| Callbacks of the plugins | Plugins | open |
-| Callbacks of `codegen` | Code generation | open |
-| Callbacks of `parallel`, `cmap`, `host`; the deferred calls | Runtime | open |
+| Callbacks (`rt.Func`) of the checks, inference, `types`, `classpath`, `classfile`, `codegen`, `parallel`, threads and tests | Tables and type numbers | done |
+| Callbacks in tests of the driver, which small programs replace | Driver | open |
 | Streams, files, errors and formatted text | Library packages | open |
 | [Variables of the process](../compiler/process/variables.blood) | Tables and type numbers | done |
 | The type numbers | Tables and type numbers | open |
@@ -131,7 +127,7 @@ package. CI fails when a package gets more of them, unless others lose as many.
 | Where | What is left |
 | --- | --- |
 | `gen/data.blood`, `gen/text.blood` | 6,800 lines of startup data. Only the type table is in use, for `inspect`. All of it goes with that tool. |
-| `gen/call.blood` | 2,200 lines that map numbers to about 300 functions: callbacks in structs and slots, and those of the plugins and the libraries |
+| `gen/call.blood` | 520 lines that map numbers to about 80 functions of the driver's tests |
 | `gen/method.blood` | 24 interface tables with 83 cases. 7 keep `javasrc` independent of the class path. |
 | `typeid/ids.blood` | 38 type numbers, all in use |
 
@@ -149,7 +145,8 @@ package. CI fails when a package gets more of them, unless others lose as many.
    - [x] Callbacks that are only passed on. They are Blood closures now. A local
      function that called itself through a slot is a plain function that takes
      what it uses.
-   - [ ] The callbacks that a struct or a slot keeps
+   - [x] The callbacks that a struct or a slot keeps, as [Fixup](../compiler/check/fixup.blood) of a constraint system,
+     [Undo](../compiler/codegen/undo.blood) of an inlined copy and [Work](../compiler/parallel/work.blood) of a thread
 4. [x] Native nodes: a tree holds `syntax.Node` values, not `rt.Iface` with a type number.
    - [x] `node(x).Type()`, `.Pos()` and `.set_Type(t)` match on the kind of node, in
      [expression.blood](../compiler/syntax/expression.blood). `m_Type`, `m_Pos` and `m_SetType` are gone.
@@ -165,7 +162,16 @@ package. CI fails when a package gets more of them, unless others lose as many.
    - [x] The constants of `types.Type`, such as `types.IntType`
    - [ ] The lists of types that can be compared and hashed
    - [ ] Reflection over trees, and the type table
-6. [ ] Remove the type numbers that then have no use.
+6. [ ] Remove the type numbers that then have no use. Who else still has values of any type (`rt.Iface`):
+
+   | Where | What they hold | Owner |
+   | --- | --- | --- |
+   | `display`, `inspect`, `bridge`, `interop` | What is printed or compared by reflection | Tables and type numbers |
+   | `types`, `classpath`, `javasrc`, `classfile`, `parallel.Answer` | A class that is read, or an error | Library classes |
+   | `host`, `files`, `disk`, `archive`, `failures`, `syntax`, `psi`, `inline`, `metadump` | Errors, most of them in tests | Library packages |
+   | `driver` | Errors in tests | Driver |
+   | `parallel.Pool` | What is used again | Runtime |
+
 7. [x] Deferred calls, together with panics. A panic ends the process, or in
    code generation the compile, without running what was deferred. Nothing
    recovers from one.
@@ -261,7 +267,7 @@ Known limits outside both phases:
 - Large modules take a lot of memory: DuckDuckGo's app module, 1,656 files,
   takes 9.3 GB.
 - The code still uses the translated [memory model](RUNTIME.md), shared
-  type tables and numbered callbacks. Blood 0.0.25 can't store a function
+  type tables and a few numbered callbacks. Blood 0.0.25 can't store a function
   that reads this heap: a stored `fn(...)` can't use `rt.Go` from around it
   or open `std.Unsafe` or `rt.C` itself, and a C export can't be one. An enum
   with a case for each callback can, as in

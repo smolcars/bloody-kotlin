@@ -37,9 +37,10 @@ runs inside a scope.
 - The collector also reads the unused bytes between two fields, and Blood may
   leave anything there. In whatever outlives a compile, give them a field of
   their own that is zero. `tools/test_layouts.py` checks this for typed records
-  and values made once, but not for the variables of a closure. About 60 kinds
-  of those still have such bytes. From reading the code, each belongs to a
-  single compile.
+  and values made once. It doesn't see other values made with `rt.Ptr.new`,
+  such as the variables of a closure, or the elements of slices and maps. About
+  60 kinds of those still have such bytes. From reading the code, each belongs
+  to a single compile or to a tool.
 - Objects boxed under a type tag must match the size and fields in the
   [shared type table](../compiler/gen/data.blood).
 - After a recovered panic, a helper thread in a scope releases its memory

@@ -20,7 +20,15 @@ class OfAny : Sink<Int> { fun put(k: Any): Int = 0 }
 interface Numbers<N : Number> { fun put(n: N): Any? = "inherited $n" }
 class OfNumber : Numbers<Int> { fun put(n: Number): Int = 0 }
 
+interface Wide { fun find(ids: List<Int>): Any = "wide" }
+interface Narrow : Wide { override fun find(ids: List<Int>): String = "narrow" }
+open class HasNarrow : Narrow { fun find(ids: List<String>): Int = ids.size }
+class ListsWide : HasNarrow(), Wide
+fun type(x: Any) = "any $x"
+fun type(x: String) = "string $x"
+
 fun main() {
+    println(type(ListsWide().find(listOf(1))))
     println(Names().find(listOf(1)))
     println(Names().find(listOf("a", "b")))
     println(Names().own(listOf(1)))

@@ -264,12 +264,13 @@ class Cases(unittest.TestCase):
                         compare_cases._WorkerPool(["java"], 1)
                     self.assertEqual(
                         compare_cases._kotlinc_command(kotlin),
-                        ["java", "-ea", "-cp", compiler_jar, "org.jetbrains.kotlin.cli.jvm.K2JVMCompiler"],
+                        ["java", "-cp", compiler_jar, "org.jetbrains.kotlin.cli.jvm.K2JVMCompiler"],
                     )
                     self.assertEqual(
                         compare_cases._kotlinc_command(root / "no-jar"),
-                        [root / "no-jar/bin/kotlinc.bat", "-J-ea"],
+                        [root / "no-jar/bin/kotlinc.bat"],
                     )
+                    self.assertEqual(compare_cases._kotlinc_command(root / "no-jar", assertions=True)[1:], ["-J-ea"])
 
                     def fake_run(*args):
                         if "-d" in args:
@@ -292,8 +293,8 @@ class Cases(unittest.TestCase):
                             run_mock.assert_called_once()
                             cmd = run_mock.call_args[0]
                             self.assertEqual(
-                                cmd[:5],
-                                ("java", "-ea", "-cp", compiler_jar, "org.jetbrains.kotlin.cli.jvm.K2JVMCompiler"),
+                                cmd[:4],
+                                ("java", "-cp", compiler_jar, "org.jetbrains.kotlin.cli.jvm.K2JVMCompiler"),
                             )
                             self.assertNotIn(kotlin / "bin/kotlinc", cmd)
                             # Second compile is served from cases-v2 cache without invoking subprocess.

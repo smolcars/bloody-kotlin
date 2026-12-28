@@ -349,7 +349,7 @@ def main():
     if binary is None:
         binary = workspace() / "bin/bloody-kotlin"
         verified_origin(workspace())
-    with CaseRuntime(args.jobs, not args.no_cache, binary) as runtime, tempfile.TemporaryDirectory(dir=os.environ["TMPDIR"]) as scratch:
+    with CaseRuntime(args.jobs, not args.no_cache, binary, assertions=True) as runtime, tempfile.TemporaryDirectory(dir=os.environ["TMPDIR"]) as scratch:
         checker = Checker(runtime)
         tests = {f"{kind}/{name}": test for kind in KINDS for name, test in getattr(checker, f"{kind}_tests")(PROGRAMS / kind)
                  if not args.names or f"{kind}/{name}".startswith(tuple(args.names))}

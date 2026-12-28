@@ -412,7 +412,10 @@ that returns one. None has a fix planned yet.
   `context(_: String) val message` is accepted, and so is a plain `x` in an
   interface that inherits both. JetBrains' refuses both.
 - `run { if (c) { s = null; error("") } }` ends the smart cast of `s`, though no way
-  past it assigns `s`. kotlinc keeps it.
+  past it assigns `s`. So does `p?.let { if (c) return@let; s = null; return }`.
+  kotlinc keeps it.
+- After `later { s = "a" }`, whose lambda may run at any time, `if (s != null)` smart
+  casts `s`. JetBrains' doesn't, though every value that `s` gets there is a `String`.
 - The setter of a property of an object expression isn't searched for the variables
   that it assigns, so a loop around the object may keep their smart casts.
 - kotlinc keeps the smart casts of `n` at a `break` that runs

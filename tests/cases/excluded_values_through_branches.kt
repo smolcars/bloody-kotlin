@@ -145,6 +145,25 @@ fun assignedInFinally(start: E): String {
     try { print("$e ") } finally { e = E.Y }
     return when (e) { E.Y -> "y at last" }
 }
+class Held(val e: E, val text: String?)
+fun propertiesInFinally(next: Held): String {
+    var held = Held(E.X, null)
+    try { print(held.e) } finally {
+        held = next
+        if (held.e == E.X || held.text == null) return " none"
+    }
+    return " " + held.text.length + when (held.e) { E.Y -> "y"; E.Z -> "z" }
+}
+fun propertiesInFinallyOfLoop(next: Held): String {
+    var held = Held(E.X, null)
+    while (true) {
+        try { if (held.text != null) break } finally {
+            held = next
+            if (held.e == E.X || held.text == null) return " none"
+        }
+    }
+    return " " + held.text.length + when (held.e) { E.Y -> "y"; E.Z -> "z" }
+}
 fun onBothWays(start: Boolean, c: Boolean): String {
     var b = start
     if (c) {
@@ -167,6 +186,7 @@ fun uncalledInObject(start: String?): Int {
 fun main() {
     for (s in listOf(A(), B(), C())) println(inFinally(A(), s))
     println(assignedInFinally(E.X))
+    for (e in E.entries) for (text in listOf("abc", null)) println(propertiesInFinally(Held(e, text)) + propertiesInFinallyOfLoop(Held(e, text)))
     for (b in listOf(true, false)) println(onBothWays(b, true) + " " + onBothWays(b, false))
     println(uncalledInObject("abc"))
     for (e in E.entries) println(held(e) + " " + subjectAssigned(e, true) + " " + subjectAssigned(e, false))

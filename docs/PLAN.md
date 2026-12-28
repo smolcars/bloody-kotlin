@@ -332,7 +332,7 @@ for the new one.
 | 1 | `csr`, `refshape`, `refgiveway`, `plugin` | yes |
 | 2 | `toplevel`, `typedqual`, with the rest of `imports` and `starimports` | yes |
 | 3 | `warn_staticlhs`, `warn_lhsargs` | yes |
-| 4 | `intersect`, `warn_emptyinter` | |
+| 4 | `intersect`, `warn_emptyinter` | yes, but for what the inference uses |
 | 5 | `delegatewant`, `resolvemisc` | |
 | 6 | `argmap`, `errorrecv`, `samecapt`, `javaclass` | |
 | 7 | `pipeline`, `readiness`, `bodies`, `api` | |

@@ -1,5 +1,7 @@
 // MESSAGES: -Xreturn-value-checker=check
-// The clone of an array may stay unused, as opposed to an array itself.
+// The clone of an array may stay unused, as opposed to an array itself and its other members.
+fun <T> call(block: () -> T): T = block()
+
 fun main() {
     val names = arrayOf("a")
     names.clone()
@@ -8,4 +10,11 @@ fun main() {
     intArrayOf(1)
     arrayOf("b").clone()
     arrayOf("b")
+    val maybe: Array<String>? = names
+    maybe?.clone()
+    maybe?.copyOf()
+    names.let { it.clone() }
+    names.let { it.copyOf() }
+    names[0]
+    names.size
 }

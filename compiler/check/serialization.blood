@@ -1,3454 +1,579 @@
+/// Connects kotlinc's serialization plugin to the checker: finds the serializable
+/// classes and declares the members that the plugin gives them. It runs before names
+/// are resolved. See serial_bodies.blood for their bodies.
 namespace check
 
-// serialNames resolves names in the declaring file after registration,
-// before any subclass or serializer in another file copies them. Plain
-// enums also need their entry names when used by a serializable class.
-@overflow(wrap)
-pub fn CheckerPtr.serialNames(c: check.CheckerPtr) needs { rt.Go } {
-    if !c.u().serialization() {
-        return
-    }
-    let items = c.classes()
-    for index in 0i64..items.len() {
-        let cd = items.at(index)
-        if cd.Enum() {
-            cd.set_SerialEnumNames(c.enumEntryNames(cd))
-        }
-    }
-    let items = c.serials()
-    for index in 0i64..items.len() {
-        let r#in = items.at(index)
-        if !r#in.local() {
-            c.resolveSerialNames(r#in)
-        }
-    }
-}
-
-// serialBodies writes what the plugin's members of the file's classes need
-// the properties' types for: the synthetic constructors' parameters, and
-// the bodies that write and read the properties. It runs once the types
-// are inferred, and before bodies are checked.
-@overflow(wrap)
-pub fn CheckerPtr.serialBodies(c: check.CheckerPtr) needs { rt.Go } {
-    c.serialImpls(c.file().Decls())
-    if c.serials().len() > 0 && (!c.serialFileAnnotations()) {
-        return
-    }
-    let items = c.serials()
-    for index in 0i64..items.len() {
-        let r#in = items.at(index)
-        if !r#in.local() {
-            c.serialFill(r#in)
-        }
-    }
-}
-
-// serialLocalBodies writes the plugin's members of local class d that
-// need types, as serialBodies does the file's classes', once its
-// members' types are known and before its code is checked, which may be
-// again.
-@overflow(wrap)
-pub fn CheckerPtr.serialLocalBodies(c: check.CheckerPtr, d: syntax.ClassDeclPtr) needs { rt.Go } {
-    let items = c.serials()
-    for index in 0i64..items.len() {
-        let r#in = items.at(index)
-        if r#in.cd() != d || (!r#in.local()) {
-            continue
-        }
-        if !c.serialFileAnnotations() {
-            return
-        }
-        let sym = d.Sym()
-        if !sym.is_nil() && sym.OuterParams() > 0 {
-            // kotlinc 2.5.0 fails on such a class too, with an internal
-            // error of its backend, even where its serializer isn't used.
-            c.unsupported(d.P(), rt.text("serialization"), rt.text("local @Serializable classes in generic code are not supported, nor does kotlinc compile them"), rt.Slice<rt.Iface> {})
-            return
-        }
-        c.resolveSerialNames(r#in)
-        c.serialFill(r#in)
-    }
-}
-
-// serialLocalCaptures reports local class d, annotated @Serializable, if
-// it captures what the code it is in has, or that code's this, which the
-// plugin's code can't pass, as its synthetic constructor and its
-// $serializer don't have them. kotlinc 2.5.0 fails on such a class too,
-// with an internal error of its backend's LocalDeclarationsLowering, even
-// where its serializer isn't used.
-@overflow(wrap)
-pub fn CheckerPtr.serialLocalCaptures(c: check.CheckerPtr, d: syntax.ClassDeclPtr) needs { rt.Go } {
-    if !d.Serial().is_nil() && d.Local() && (d.Captures().len() > 0 || !d.OuterThis().is_nil()) {
-        c.unsupported(d.P(), rt.text("serialization"), rt.text("local @Serializable classes that capture values are not supported, nor does kotlinc compile them"), rt.Slice<rt.Iface> {})
-    }
-}
-
-// pluginAnno reports whether annotation a is the annotation name of
-// package pkg, as the file names it.
-@overflow(wrap)
-pub fn CheckerPtr.pluginAnno(c: check.CheckerPtr, a: syntax.Annotation, pkg: rt.Str, name: rt.Str) -> bool needs { rt.Go } {
-    if rt.Str.eq(a.Name, pkg.concat(rt.text(".")).concat(name)) {
-        return true
-    }
-    if !rt.Str.eq(a.Name, name) {
-        return false
-    }
-    if rt.Str.eq(c.file().Package(), pkg) {
-        return true
-    }
-    let items = c.file().Imports()
-    for index in 0i64..items.len() {
-        let imp = items.at(index)
-        if (imp.Star() && rt.Str.eq(imp.Path(), pkg)) || ((!imp.Star()) && rt.Str.eq(imp.Path(), pkg.concat(rt.text(".")).concat(name)) && rt.Str.eq(imp.Alias(), rt.Str { v: 0 })) {
-            return true
-        }
-    }
-    return false
-}
-
-// serializerCtor returns the constructor of serializer class cls that the
-// plugin's code calls for a type of k type arguments: its primary
-// constructor, which takes no parameters or a serializer of each type
-// argument, or, of a class without one (a Java class's), one that does;
-// or nil.
-@overflow(wrap)
-pub fn serializerCtor(cls: types.ClassSymPtr, k: i64) -> types.FunSymPtr needs { rt.Go } {
-    if !cls.Ctor().is_nil() {
-        return cls.Ctor()
-    }
-    let items = cls.Ctors()
-    for index in 0i64..items.len() {
-        let f = items.at(index)
-        if f.Params().len() == k {
-            return f
-        }
-    }
-    let items = cls.Ctors()
-    for index in 0i64..items.len() {
-        let f = items.at(index)
-        if f.Params().len() == 0 {
-            return f
-        }
-    }
-    return types.FunSymPtr {}
-}
-
-// serialFileAnnotations reads the file's @UseSerializers and
-// @UseContextualSerialization into c.serialFile. It reports false, after
-// reporting it, for one kc can't read.
-@overflow(wrap)
-pub fn CheckerPtr.serialFileAnnotations(c: check.CheckerPtr) -> bool needs { rt.Go } {
-    if c.serialFileRead() {
-        return c.serialFileOK()
-    }
-    c.set_serialFileRead(true)
-    c.set_serialFileOK(c.readSerialFileAnnotations())
-    return c.serialFileOK()
-}
-
-@overflow(wrap)
-pub fn CheckerPtr.resolveSerialNames(c: check.CheckerPtr, r#in: check.SerialInfoPtr) needs { rt.Go } {
-    let cd = r#in.cd()
-    if cd.Sym().is_nil() {
-        return
-    }
-    let t1_ = c.serialClassAnnotations(cd)
-    let t2_ = check.classSite(cd)
-    r#in.set_name(c.serialName(t1_, r#in.name(), cd.Sym(), t2_))
-    if cd.Serial().is_nil() {
-        return
-    }
-    cd.Serial().set_Name(r#in.name())
-    let items = cd.Serial().Props()
-    for index in 0i64..items.len() {
-        let p = items.at(index)
-        let site = check.propSite(cd.Sym())
-        if !p.Param().is_nil() {
-            site = check.ctorParamSite(cd.Sym(), p.Param())
-        }
-        p.set_Name(c.serialName(p.Annotations(), p.Name(), cd.Sym(), site))
-    }
-}
-
-// serialFill writes the plugin's members of one class that need types.
-@overflow(wrap)
-pub fn CheckerPtr.serialFill(c: check.CheckerPtr, r#in: check.SerialInfoPtr) needs { rt.Go } {
-    let frame_ = rt.frame(55)
-    defer { rt.unframe(frame_) }
-    let cd = r#in.cd()
-    let cls = cd.Sym()
-    if cls.is_nil() {
-        return
-    }
-    match r#in.kind() {
-        check.serialInterface => {
-            c.sealedSerializer(r#in)
-            return
-        }
-        check.serialSealed => {
-            c.sealedSerializer(r#in)
-        }
-        check.serialValue => {
-            c.valueSerializerBodies(r#in)
-            return
-        }
-        check.serialEnum => {
-            c.enumSerialInfo(r#in)
-            return
-        }
-        check.serialObject => {
-            let r#as = c.classSerialInfo(cd)
-            if r#as.len() > 0 {
-                let t1_ = check.kotlinString(r#in.name())
-                let t2_ = check.annotationArray(r#as, false)
-                c.setLazy(r#in, display.format(rt.text("kotlinx.serialization.internal.ObjectSerializer(%s, %s, %s)"), rt.slice_at<rt.Iface>(frame_.at + 1, [bridge.text(t1_), bridge.text(r#in.fq()), bridge.text(t2_)])))
-            } else {
-                c.setLazy(r#in, display.format(rt.text("kotlinx.serialization.internal.ObjectSerializer(%s, %s)"), rt.slice_at<rt.Iface>(frame_.at + 7, [bridge.text(check.kotlinString(r#in.name())), bridge.text(r#in.fq())])))
-            }
-            return
-        }
-        check.serialAbstract => {
-            let r#as = c.classSerialInfo(cd)
-            if r#as.len() > 0 {
-                let t3_ = check.annotationArray(r#as, false)
-                let x = display.format(rt.text("kotlinx.serialization.PolymorphicSerializer(%s::class, %s)"), rt.slice_at<rt.Iface>(frame_.at + 11, [bridge.text(r#in.fq()), bridge.text(t3_)]))
-                if !r#in.poly().is_nil() {
-                    let t4_ = r#in.typeArgs()
-                    let f = c.serialParse(cd, display.format(rt.text("fun f() = %s as kotlinx.serialization.KSerializer<%s%s>\n"), rt.slice_at<rt.Iface>(frame_.at + 15, [bridge.text(x), bridge.text(r#in.fq()), bridge.text(t4_)])))
-                    if !f.is_nil() {
-                        let t5_ = r#in.poly()
-                        let t6_ = r#in.poly()
-                        let t7_ = syntax.BlockPtr {}
-                        let t8_ = f.ExprBody()
-                        t5_.set_Body(t7_)
-                        t6_.set_ExprBody(t8_)
-                    }
-                } else {
-                    c.setLazy(r#in, x)
-                }
-            }
-        }
-        _ => {}
-    }
-    let serial = cd.Serial()
-    let marker = c.u().ext().class(rt.text("kotlinx/serialization/internal/SerializationConstructorMarker"))
-    if marker.is_nil() {
-        check.CheckerPtr_serialFill_fail(c, cd, rt.text("kotlinx.serialization is not on the class path"), rt.Slice<rt.Iface> {})
-        return
-    }
-    // The superclass's properties come first, if it is @Serializable.
-    // Otherwise, the constructor calls its constructor without arguments.
-    let r#all: rt.Slice<syntax.SerialPropPtr> = rt.Slice<syntax.SerialPropPtr> {}
-    let s = cls.Super()
-    if !s.is_nil() {
-        s.Ensure()
-        let (sd, _) = syntax.ClassDeclPtr.narrow(s.Decl())
-        if !sd.is_nil() && !sd.Serial().is_nil() {
-            serial.set_Super(sd)
-            r#all = c.serialProps(sd)
-        } else if sd.is_nil() && s.External() && !s.Serial().is_nil() {
-            // A superclass from another module.
-            serial.set_Lib(c.libSerialSuper(s, marker, { s, a => check.CheckerPtr_serialFill_fail(c, cd, s, a) }))
-            if serial.Lib().is_nil() {
-                return
-            }
-            r#all = serial.Lib().Props().duplicate()
-        } else if sd.is_nil() && s.External() && check.hasAnnotationClass(s, rt.text("kotlinx/serialization/Serializable")) && (!c.hasSerializerFun(s)) && (!c.hasGenericSerializerFun(s)) {
-            // Annotated @Serializable, but compiled without the plugin,
-            // which gave it neither a write$Self nor a serializer().
-            check.CheckerPtr_serialFill_fail(c, cd, rt.text("the superclass %s was compiled without the serialization plugin, nor does kotlinc compile its subclass"), rt.slice_at<rt.Iface>(frame_.at + 21, [bridge.text(s.DisplayName())]))
-            return
-        } else if !check.hasNoArgCtor(check.superCands(cls)) {
-            check.CheckerPtr_serialFill_fail(c, cd, rt.text("a @Serializable class's superclass that isn't serializable needs a constructor without parameters"), rt.Slice<rt.Iface> {})
-            return
-        }
-    }
-    r#all = r#all.push_all(serial.Props())
-    let inherited = r#all.len() - serial.Props().len()
-    let r#scope = check.typeSerialScope(cls.TypeParams())
-    // The properties' types as the class sees them: a generic
-    // superclass's with the type arguments the class gives it.
-    let ts = { let t10_ = r#all.len(); rt.Slice.make<types.Type>(t10_, t10_) }
-    let items = r#all
-    for i in 0i64..items.len() {
-        let p = items.at(i)
-        ts.set(i, p.Sym().Type())
-        if i < inherited {
-            ts.set(i, types.Subst_Apply(c.memberSubst(cls.This(), p.Sym().Owner()), ts.at(i)))
-        }
-    }
-    let sers = { let t12_ = r#all.len(); rt.Slice.make<rt.Str>(t12_, t12_) }
-    let custom = { let t13_ = r#all.len(); rt.Slice.make<bool>(t13_, t13_) }
-    let notFound = false
-    {
-        let t14_ = r#all
-        let i: i64 = 0
-        while i < t14_.len() {
-            let p = t14_.at(i)
-            let t = ts.at(i)
-            let report = i >= inherited
-            // the superclass's are reported with it
-            let pos = cd.P()
-            if !report {
-            } else if !p.Param().is_nil() {
-                pos = p.Param().P()
-            } else {
-                pos = p.Prop().P()
-            }
-            c.set_serialMissing(check.SerialMissingPtr {})
-            let t15_ = p.Annotations()
-            let t16_ = p.TypeRef()
-            let (s, ok) = c.propSerializer(t15_, pos, report, t, r#scope, c.serialFile(), t16_)
-            if !ok {
-                if !report {
-                    check.CheckerPtr_serialFill_fail(c, cd, rt.text("serialization can't make the serializer of the superclass's property %s of type %s"), rt.slice_at<rt.Iface>(frame_.at + 23, [bridge.text(p.Sym().Name()), bridge.kotlin_type(t)]))
-                }
-                return
-            }
-            if !rt.Str.eq(s, rt.Str { v: 0 }) {
-                let t17_ = s
-                let t18_ = true
-                sers.set(i, t17_)
-                custom.set(i, t18_)
-                i += 1
-                continue
-            }
-            // The serializer of the type as written, whose annotations and
-            // the file's may name its own: @Contextual, @Polymorphic.
-            let t19_ = t.NonNull()
-            let t20_ = p.TypeRef()
-            let t21_ = p.Annotations()
-            sers.set(i, c.serialSerializerAt(t19_, r#scope, c.serialFile(), t20_, t21_))
-            if !rt.Str.eq(sers.at(i), rt.Str { v: 0 }) {
-                // A primitive's own serializer is called, not the encoder's
-                // method for the primitive.
-                custom.set(i, !rt.Str.eq(check.serial_primitive(t.K), rt.Str { v: 0 }) && { let t22_ = t.NonNull(); let t23_ = c.serialSerializerIn(t22_, r#scope); !rt.Str.eq(sers.at(i), t23_) })
-                i += 1
-                continue
-            }
-            if report {
-                if c.noSerializer(pos, t, p.TypeRef(), { => c.unwritableProperty(pos, t) }) {
-                    // kotlinc's error, which it reports for each property.
-                    notFound = true
-                    i += 1
-                    continue
-                }
-            } else {
-                check.CheckerPtr_serialFill_fail(c, cd, rt.text("serialization can't write the superclass's property %s of type %s"), rt.slice_at<rt.Iface>(frame_.at + 27, [bridge.text(p.Sym().Name()), bridge.kotlin_type(t)]))
-            }
-            return
-        }
-    }
-    if notFound {
-        return
-    }
-    // The synthetic constructor.
-    let sc = serial.Ctor()
-    sc.set_Params(rt.Slice<syntax.ParamPtr> {})
-    // an earlier check's, of a local class
-    let f = types.FunSymPtr.new_(types.FunSym { Name: rt.text("<init>"), Owner: cls, Ret: cls.This(), Resolved: true, Decl: sc.as_node() })
-    let param = rt.Func.of(1, rt.Ptr.at<(syntax.ClassDeclPtr, check.CheckerPtr, syntax.SecondaryCtorPtr, types.FunSymPtr)>(frame_.at + 31, (cd, c, sc, f)).h)
-    {
-        let t24_ = check.serialMasks(r#all.len())
-        let i: i64 = 0
-        while i < t24_ {
-            gen.call_Str_Type(param, display.format(rt.text("seen%d"), rt.slice_at<rt.Iface>(frame_.at + 33, [bridge.integer(i)])), types.IntType)
-            i += 1
-        }
-    }
-    let items = r#all
-    for i in 0i64..items.len() {
-        let p = items.at(i)
-        let t = ts.at(i)
-        if !t.IsPrimitive() {
-            t = t.Nullable()
-            // null where it wasn't read
-        }
-        gen.call_Str_Type(param, p.Sym().Name(), t)
-    }
-    gen.call_Str_Type(param, rt.text("serializationConstructorMarker"), types.ClassType(marker).Nullable())
-    sc.set_Sym(f)
-    cls.set_Ctors(cls.Ctors().push(f))
-    // write$Self writes the superclass's properties, then its own: those
-    // with default values only if they differ, or if the format asks to,
-    // unless their @EncodeDefault says always or never.
-    let b = text.Writer.create()
-    let super: types.ClassSymPtr = types.ClassSymPtr {}
-    if !serial.Super().is_nil() {
-        super = serial.Super().Sym()
-    } else if !serial.Lib().is_nil() {
-        super = serial.Lib().Class()
-    }
-    if !super.is_nil() {
-        // A generic superclass's takes the serializers of the type
-        // arguments the class gives it.
-        let (st, _) = c.asSuper(cls.This(), super)
-        let (typ, ok) = check.kotlinTypeOf(st, true)
-        let args = text.Writer.at(frame_.at + 35)
-        if !st.A.is_nil() {
-            let items = types.ArgsPtr.List(st.A)
-            for index in 0i64..items.len() {
-                let a = items.at(index)
-                let s = rt.Str { v: 0 }
-                if a.V != types.Star {
-                    s = c.serialSerializerIn(types.Type.NonNull(a.T), r#scope)
-                }
-                if rt.Str.eq(s, rt.Str { v: 0 }) {
-                    ok = false
-                    break
-                }
-                if a.T.K == types.Null {
-                    // Nothing?, as kotlinc's plugin passes it: the
-                    // NothingSerializer, not nullable, for a
-                    // KSerializer<Nothing?>.
-                    s = rt.text("(").concat(s).concat(rt.text(" as kotlinx.serialization.KSerializer<kotlin.Nothing?>)"))
-                } else {
-                    s = check.serialNullable(a.T, s)
-                }
-                let _ = args.WriteString(rt.text(", ").concat(s))
-            }
-        }
-        if !ok {
-            check.CheckerPtr_serialFill_fail(c, cd, rt.text("serialization can't write the type arguments of the superclass %s"), rt.slice_at<rt.Iface>(frame_.at + 37, [bridge.kotlin_type(st)]))
-            return
-        }
-        let _ = display.writef(rt.Iface { t: typeid.T_strings_BuilderPtr, d: b.h.to_u64() }, rt.text("(this as %s).`write$$Self`(output, serialDesc%s)\n"), rt.slice_at<rt.Iface>(frame_.at + 39, [bridge.text(typ), bridge.text(args.String())]))
-    }
-    let repl = rt.Map.make<rt.Str, syntax.Node>(0)
-    let items = serial.Props()
-    for i in 0i64..items.len() {
-        let p = items.at(i)
-        let j = inherited + i
-        let v = rt.text("this.`").concat(p.Sym().Name()).concat(rt.text("`"))
-        let enc = check.serialEncode(ts.at(j), j, sers.at(j), v, custom.at(j))
-        if r#in.defaults().at(i).is_nil() {
-            let _ = b.WriteString(enc)
-            continue
-        }
-        let def = display.format(rt.text("$$default%d"), rt.slice_at<rt.Iface>(frame_.at + 43, [bridge.integer(i)]))
-        repl.set(def, r#in.defaults().at(i))
-        match r#in.encode().at(i) {
-            check.encodeAlways => {
-                let _ = b.WriteString(enc)
-            }
-            check.encodeNever => {
-                let _ = display.writef(rt.Iface { t: typeid.T_strings_BuilderPtr, d: b.h.to_u64() }, rt.text("if (%s) {\n%s}\n"), rt.slice_at<rt.Iface>(frame_.at + 45, [bridge.text(check.serialNotDefault(ts.at(j), v, rt.text("`").concat(def).concat(rt.text("`")))), bridge.text(enc)]))
-            }
-            _ => {
-                let _ = display.writef(rt.Iface { t: typeid.T_strings_BuilderPtr, d: b.h.to_u64() }, rt.text("if (output.shouldEncodeElementDefault(serialDesc, %d) || %s) {\n%s}\n"), rt.slice_at<rt.Iface>(frame_.at + 49, [bridge.integer(j), bridge.text(check.serialNotDefault(ts.at(j), v, rt.text("`").concat(def).concat(rt.text("`")))), bridge.text(enc)]))
-            }
-        }
-    }
-    let body = c.serialParse(cd, rt.text("fun f() {\n").concat(b.String()).concat(rt.text("}\n")))
-    if body.is_nil() {
-        return
-    }
-    check.replace_names(body.as_node(), repl)
-    r#in.writeSelf().set_Body(body.Body())
-    if r#in.ser().is_nil() {
-        return
-        // abstract
-    }
-    if !r#in.cached().is_nil() {
-        // As the $serializer's descriptor, without the serializer, which
-        // tells the type arguments' serializers.
-        let f = c.serialParse(cd, rt.text("fun f() {\n").concat(check.serialDescriptorSrc(cd.Serial().Name(), rt.text("null"), r#all, rt.Slice<rt.Slice<rt.Str>> {}, rt.Slice<rt.Str> {})).concat(rt.text("`$$cachedDescriptor` = `$$d`\n}\n")))
-        if !f.is_nil() {
-            r#in.cached().set_Body(f.Body())
-        }
-    }
-    c.serializerBodies(r#in, r#all, ts, sers, custom)
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_serialFill_fail(c: check.CheckerPtr, cd: syntax.ClassDeclPtr, format: rt.Str, args: rt.Slice<rt.Iface>) needs { rt.Go } {
-    c.unsupported(cd.P(), rt.text("serialization"), format, args)
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_serialFill_f2(env: u32, name: rt.Str, t: types.Type) needs { rt.Go } {
-    let (cd, c, sc, f) = (rt.Ptr<(syntax.ClassDeclPtr, check.CheckerPtr, syntax.SecondaryCtorPtr, types.FunSymPtr)> { h: env }).get()
-    let p = syntax.ParamPtr.new_(syntax.Param { P: cd.P(), Name: name })
-    p.set_Sym(c.paramSym(p, t, p.as_node()))
-    sc.set_Params(sc.Params().push(p))
-    f.set_Params(f.Params().push(p.Sym()))
-}
-
-// sealedSerializer writes the serializer of a sealed class or interface:
-// a SealedClassSerializer of its subclasses, the classes and objects that
-// inherit from it, directly or through sealed classes and interfaces, in
-// the order of their names. As the plugin's, it leaves out those it finds
-// no serializer for, as a class that isn't @Serializable, which it then
-// fails to write at run time.
-@overflow(wrap)
-pub fn CheckerPtr.sealedSerializer(c: check.CheckerPtr, r#in: check.SerialInfoPtr) needs { rt.Go } {
-    let frame_ = rt.frame(26)
-    defer { rt.unframe(frame_) }
-    if r#in.lazy().is_nil() && r#in.serializer().is_nil() {
-        return
-    }
-    let classes = rt.Ptr.at<rt.Slice<rt.Str>>(frame_.at, rt.Slice<rt.Str> {})
-    let sers = rt.Ptr.at<rt.Slice<rt.Str>>(frame_.at + 2, rt.Slice<rt.Str> {})
-    // A generic sealed class's serializer takes its type arguments', which
-    // its subclasses' type parameters may stand for.
-    let r#scope = check.typeSerialScope(r#in.cd().Sym().TypeParams())
-    check.CheckerPtr_sealedSerializer_step(c, r#in, r#scope, classes, sers, r#in.cd().Sym())
-    let star = r#in.starType()
-    let annos = rt.Str { v: 0 }
-    let r#as = c.classSerialInfo(r#in.cd())
-    if r#as.len() > 0 {
-        annos = rt.text(", ").concat(check.annotationArray(r#as, false))
-    }
-    let t5_ = check.kotlinString(r#in.name())
-    let t6_ = rt.Str.join(classes.get(), rt.text(", "))
-    let t7_ = rt.Str.join(sers.get(), rt.text(", "))
-    let x = display.format(rt.text("kotlinx.serialization.SealedClassSerializer(%s, %s::class, arrayOf<kotlin.reflect.KClass<out %[3]s>>(%[4]s), arrayOf<kotlinx.serialization.KSerializer<out %[3]s>>(%[5]s)%[6]s)"), rt.slice_at<rt.Iface>(frame_.at + 8, [bridge.text(t5_), bridge.text(r#in.fq()), bridge.text(star), bridge.text(t6_), bridge.text(t7_), bridge.text(annos)]))
-    if r#in.tparams().len() > 0 {
-        let t8_ = r#in.typeArgs()
-        x = x.concat(display.format(rt.text(" as kotlinx.serialization.KSerializer<%s%s>"), rt.slice_at<rt.Iface>(frame_.at + 20, [bridge.text(r#in.fq()), bridge.text(t8_)])))
-    }
-    if !r#in.serializer().is_nil() {
-        let t9_ = display.format(rt.text("fun f() = %s\n"), rt.slice_at<rt.Iface>(frame_.at + 24, [bridge.text(x)]))
-        let f = c.serialParse(r#in.cd(), t9_)
-        if !f.is_nil() {
-            let t10_ = r#in.serializer()
-            let t11_ = r#in.serializer()
-            let t12_ = syntax.BlockPtr {}
-            let t13_ = f.ExprBody()
-            t10_.set_Body(t12_)
-            t11_.set_ExprBody(t13_)
-        }
-        return
-    }
-    c.setLazy(r#in, x)
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_sealedSerializer_f2(env: u32, a: types.ClassSymPtr, b: types.ClassSymPtr) -> i64 needs { rt.Go } {
-    return rt.Str.cmp(check.fqName(a), check.fqName(b))
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_sealedSerializer_step(c: check.CheckerPtr, r#in: check.SerialInfoPtr, r#scope: rt.Map<types.TypeParamSymPtr, rt.Str>, classes: rt.Ptr<rt.Slice<rt.Str>>, sers: rt.Ptr<rt.Slice<rt.Str>>, cls: types.ClassSymPtr) needs { rt.Go } {
-    let subs = cls.Subclasses().duplicate()
-    subs.sort_by({ left, right => check.CheckerPtr_sealedSerializer_f2(0, left, right) < 0 })
-    for index in 0i64..subs.len() {
-        let sub = subs.at(index)
-        sub.Ensure()
-        if sub.Sealed() {
-            check.CheckerPtr_sealedSerializer_step(c, r#in, r#scope, classes, sers, sub)
-            continue
-        }
-        let ser: rt.Str = rt.Str {}
-        let (sd, ok) = syntax.ClassDeclPtr.narrow(sub.Decl())
-        if ok && !sd.Serial().is_nil() && sd.Abstract() {
-            ser = rt.text("kotlinx.serialization.PolymorphicSerializer(").concat(check.fqName(sub)).concat(rt.text("::class)"))
-        } else if sub.TypeParams().len() > 0 {
-            ser = c.genericSubSerializer(sub, r#in.cd().Sym(), r#scope)
-            if rt.Str.eq(ser, rt.Str { v: 0 }) {
-                continue
-            }
-        } else {
-            ser = c.serialSerializer(sub.This())
-            if rt.Str.eq(ser, rt.Str { v: 0 }) {
-                continue
-            }
-        }
-        let t4_ = check.fqName(sub)
-        classes.set(classes.get().push(t4_.concat(rt.text("::class"))))
-        sers.set(sers.get().push(ser))
-    }
-}
-
-// valueSerializerBodies writes the members of a value class's $serializer
-// that depend on the type of its property: they write and read it with
-// the encoder and decoder of the value class's descriptor, which the
-// format returns.
-@overflow(wrap)
-pub fn CheckerPtr.valueSerializerBodies(c: check.CheckerPtr, r#in: check.SerialInfoPtr) needs { rt.Go } {
-    let frame_ = rt.frame(36)
-    defer { rt.unframe(frame_) }
-    let cd = r#in.cd()
-    let p = cd.Serial().Props().at(0)
-    let t = p.Sym().Type()
-    // A generic value class's type parameters' serializers are its
-    // $serializer's, typeSerial0 and on.
-    let r#scope = check.typeSerialScope(cd.Sym().TypeParams())
-    c.set_serialMissing(check.SerialMissingPtr {})
-    let t1_ = p.Annotations()
-    let t2_ = p.TypeRef()
-    let (ser, ok) = c.propSerializer(t1_, p.Param().P(), true, t, r#scope, c.serialFile(), t2_)
-    if !ok {
-        return
-    }
-    let custom = !rt.Str.eq(ser, rt.Str { v: 0 })
-    if !custom {
-        // The serializer of the type as written, which a typealias's
-        // @Serializable(with) may name.
-        let t3_ = t.NonNull()
-        let t4_ = p.TypeRef()
-        ser = c.serialSerializerAt(t3_, r#scope, c.serialFile(), t4_, rt.Slice<syntax.Annotation> {})
-        custom = !rt.Str.eq(check.serial_primitive(t.K), rt.Str { v: 0 }) && !rt.Str.eq(ser, rt.Str { v: 0 }) && !rt.Str.eq(ser, c.serialSerializerIn(t.NonNull(), r#scope))
-    }
-    if rt.Str.eq(ser, rt.Str { v: 0 }) {
-        let t5_ = p.TypeRef()
-        let _ = c.noSerializer(p.Param().P(), t, t5_, { => c.unwritableProperty(p.Param().P(), t) })
-        return
-    }
-    let t6_ = check.kotlinString(cd.Serial().Name())
-    let t7_ = check.kotlinString(p.Name())
-    let t8_ = p.Annotations()
-    let t9_ = c.propSerialInfo(t8_, cd.Sym())
-    let t10_ = c.classSerialInfo(cd)
-    let t11_ = check.serialInfoPushes(t9_, t10_)
-    let initBody = c.serialParse(cd, display.format(rt.text("fun f() {\nval `$$d` = kotlinx.serialization.internal.InlineClassDescriptor(%s, this)\n`$$d`.addElement(%s, %t)\n%sdescriptor = `$$d`\n}\n"), rt.slice_at<rt.Iface>(frame_.at, [bridge.text(t6_), bridge.text(t7_), bridge.boolean(p.Optional()), bridge.text(t11_)])))
-    let children = c.serialParse(cd, display.format(rt.text("fun f() = arrayOf<kotlinx.serialization.KSerializer<*>>(%s)\n"), rt.slice_at<rt.Iface>(frame_.at + 8, [bridge.text(check.serialNullable(t, ser))])))
-    let v = rt.text("value.`").concat(p.Sym().Name()).concat(rt.text("`"))
-    let (typ, _) = check.kotlinTypeOf(t, true)
-    let enc: rt.Str = rt.Str {}
-    let dec: rt.Str = rt.Str {}
-    let m = check.serial_primitive(t.K)
-    if !rt.Str.eq(m, rt.Str { v: 0 }) && (!t.N) && (!custom) {
-        enc = display.format(rt.text("encode%s(%s)"), rt.slice_at<rt.Iface>(frame_.at + 10, [bridge.text(m), bridge.text(v)]))
-        dec = display.format(rt.text("decode%s()"), rt.slice_at<rt.Iface>(frame_.at + 14, [bridge.text(m)]))
-    } else if t.N {
-        enc = display.format(rt.text("encodeNullableSerializableValue(%s, %s)"), rt.slice_at<rt.Iface>(frame_.at + 16, [bridge.text(ser), bridge.text(v)]))
-        dec = display.format(rt.text("decodeNullableSerializableValue(%s) as %s"), rt.slice_at<rt.Iface>(frame_.at + 20, [bridge.text(ser), bridge.text(typ)]))
-    } else {
-        enc = display.format(rt.text("encodeSerializableValue(%s, %s)"), rt.slice_at<rt.Iface>(frame_.at + 24, [bridge.text(ser), bridge.text(v)]))
-        dec = display.format(rt.text("decodeSerializableValue(%s) as %s"), rt.slice_at<rt.Iface>(frame_.at + 28, [bridge.text(ser), bridge.text(typ)]))
-    }
-    let serialize = c.serialParse(cd, rt.text("fun f() {\nencoder.encodeInline(descriptor)?.").concat(enc).concat(rt.text("\n}\n")))
-    let deserialize = c.serialParse(cd, display.format(rt.text("fun f() {\nreturn %s(decoder.decodeInline(descriptor).%s)\n}\n"), rt.slice_at<rt.Iface>(frame_.at + 32, [bridge.text(r#in.fq()), bridge.text(dec)])))
-    if initBody.is_nil() || children.is_nil() || serialize.is_nil() || deserialize.is_nil() {
-        return
-    }
-    let items = r#in.ser().Members()
-    for index in 0i64..items.len() {
-        let m = items.at(index)
-        match syntax.node(m) {
-            .InitBlock(m) => {
-                m.set_Body(initBody.Body())
-            }
-            .FunDecl(m) => {
-                let t15_ = m.Name()
-                if t15_.is("childSerializers") {
-                    m.set_ExprBody(children.ExprBody())
-                } else if t15_.is("serialize") {
-                    m.set_Body(serialize.Body())
-                } else if t15_.is("deserialize") {
-                    m.set_Body(deserialize.Body())
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-// enumSerialInfo makes an enum's serializer the one that takes the
-// annotations that formats read, the entries' and the class's, if it has
-// any, with the entries' serial names.
-@overflow(wrap)
-pub fn CheckerPtr.enumSerialInfo(c: check.CheckerPtr, r#in: check.SerialInfoPtr) needs { rt.Go } {
-    let frame_ = rt.frame(10)
-    defer { rt.unframe(frame_) }
-    let cd = r#in.cd()
-    let entries = { let t1_ = cd.Entries().len(); rt.Slice.make<rt.Str>(t1_, t1_) }
-    let found = false
-    let items = cd.Entries()
-    for i in 0i64..items.len() {
-        let e = items.at(i)
-        let r#as = c.propSerialInfo(e.Annotations(), cd.Sym())
-        entries.set(i, check.annotationArray(r#as, true))
-        found = found || r#as.len() > 0
-    }
-    let classAnnos = c.classSerialInfo(cd)
-    let names = cd.SerialEnumNames()
-    if (!found) && classAnnos.len() == 0 {
-        c.setLazy(r#in, check.enumSerializer(r#in.name(), r#in.fq(), names))
-        return
-    }
-    if names.is_nil() {
-        let items = cd.Entries()
-        for index in 0i64..items.len() {
-            names = names.push(rt.text("null"))
-        }
-    }
-    let t5_ = check.kotlinString(r#in.name())
-    let t6_ = rt.Str.join(names, rt.text(", "))
-    let t7_ = rt.Str.join(entries, rt.text(", "))
-    let t8_ = check.annotationArray(classAnnos, true)
-    c.setLazy(r#in, display.format(rt.text("kotlinx.serialization.internal.createAnnotatedEnumSerializer(%s, %s.values(), arrayOf<kotlin.String?>(%s), arrayOf<Array<kotlin.Annotation>?>(%s), %s)"), rt.slice_at<rt.Iface>(frame_.at, [bridge.text(t5_), bridge.text(r#in.fq()), bridge.text(t6_), bridge.text(t7_), bridge.text(t8_)])))
-}
-
-// setLazy makes the serializer that the class's $cachedSerializer$delegate
-// keeps the one that x makes.
-@overflow(wrap)
-pub fn CheckerPtr.setLazy(c: check.CheckerPtr, r#in: check.SerialInfoPtr, x: rt.Str) needs { rt.Go } {
-    let frame_ = rt.frame(4)
-    defer { rt.unframe(frame_) }
-    if r#in.lazy().is_nil() {
-        return
-    }
-    let src = display.format(rt.text("val x: kotlin.Lazy<kotlinx.serialization.KSerializer<*>> = kotlin.lazy(kotlin.LazyThreadSafetyMode.PUBLICATION) { %s }\n"), rt.slice_at<rt.Iface>(frame_.at, [bridge.text(x)]))
-    let (members, err) = check.parseMembers(c.file().Path(), r#in.cd().P(), src)
-    if !err.is_nil() {
-        c.errorf(r#in.cd().P(), rt.Str { v: 0 }, rt.text("serialization: %v"), rt.slice_at<rt.Iface>(frame_.at + 2, [err]))
-        return
-    }
-    r#in.lazy().set_Init(syntax.PropDeclPtr.expect(members.at(0)).Init())
-}
-
-// serialParse parses a function that kc writes for class cd.
-@overflow(wrap)
-pub fn CheckerPtr.serialParse(c: check.CheckerPtr, cd: syntax.ClassDeclPtr, src: rt.Str) -> syntax.FunDeclPtr needs { rt.Go } {
-    let frame_ = rt.frame(2)
-    defer { rt.unframe(frame_) }
-    let (members, err) = check.parseMembers(c.file().Path(), cd.P(), src)
-    if !err.is_nil() {
-        c.errorf(cd.P(), rt.Str { v: 0 }, rt.text("serialization: %v"), rt.slice_at<rt.Iface>(frame_.at, [err]))
-        return syntax.FunDeclPtr {}
-    }
-    return syntax.FunDeclPtr.expect(members.at(0))
-}
-
-// typeArgs returns the class's type parameters as type arguments, <T, U>,
-// or "" if it has none.
-@overflow(wrap)
-pub fn SerialInfoPtr.typeArgs(r#in: check.SerialInfoPtr) -> rt.Str needs { rt.Go } {
-    if r#in.tparams().len() == 0 {
-        return rt.Str { v: 0 }
-    }
-    return rt.text("<").concat(rt.Str.join(r#in.tparams(), rt.text(", "))).concat(rt.text(">"))
-}
-
-// serialProps returns the properties that the serializer of class cd
-// writes: its superclass's, then its own. It doesn't need the superclasses
-// filled in: a superclass from another module's are read again, and the
-// reasons kc can't serialize it are reported at the superclass's subclass
-// in the program.
-@overflow(wrap)
-pub fn CheckerPtr.serialProps(c: check.CheckerPtr, cd: syntax.ClassDeclPtr) -> rt.Slice<syntax.SerialPropPtr> needs { rt.Go } {
-    let out: rt.Slice<syntax.SerialPropPtr> = rt.Slice<syntax.SerialPropPtr> {}
-    let s = cd.Sym().Super()
-    if !s.is_nil() {
-        s.Ensure()
-        let (sd, ok) = syntax.ClassDeclPtr.narrow(s.Decl())
-        if ok && !sd.Serial().is_nil() {
-            out = c.serialProps(sd)
-        } else if s.External() && !s.Serial().is_nil() {
-            let marker = c.u().ext().class(rt.text("kotlinx/serialization/internal/SerializationConstructorMarker"))
-            if !marker.is_nil() {
-                let lib = c.libSerialSuper(s, marker, { s, a => check.CheckerPtr_serialProps_each(s, a) })
-                if !lib.is_nil() {
-                    out = lib.Props()
-                }
-            }
-        }
-    }
-    return out.push_all(cd.Serial().Props())
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_serialProps_each(p0_: rt.Str, p1_: rt.Slice<rt.Iface>) needs { rt.Go } {
-}
-
-// hasSerializerFun reports whether class cls, an object, or its companion
-// object has a function serializer() without parameters: what the plugin
-// gives classes that its serializers serialize.
-@overflow(wrap)
-pub fn CheckerPtr.hasSerializerFun(c: check.CheckerPtr, cls: types.ClassSymPtr) -> bool needs { rt.Go } {
-    let target = cls
-    if !cls.Object() {
-        target = cls.Companion()
-    }
-    if target.is_nil() {
-        return false
-    }
-    target.Ensure()
-    let items = target.Methods().get(rt.text("serializer"))
-    for index in 0i64..items.len() {
-        let f = items.at(index)
-        if f.Params().len() == 0 && f.TypeParams().len() == 0 && (!f.Ext()) {
-            return true
-        }
-    }
-    return false
-}
-
-// hasGenericSerializerFun reports whether generic class cls's companion
-// object has the serializer() that the plugin gives a generic class,
-// which takes a serializer for each of its type parameters.
-@overflow(wrap)
-pub fn CheckerPtr.hasGenericSerializerFun(c: check.CheckerPtr, cls: types.ClassSymPtr) -> bool needs { rt.Go } {
-    let comp = cls.Companion()
-    if comp.is_nil() {
-        return false
-    }
-    comp.Ensure()
-    let n = cls.TypeParams().len()
-    let items = comp.Methods().get(rt.text("serializer"))
-    for index in 0i64..items.len() {
-        let f = items.at(index)
-        if f.Params().len() == n && f.TypeParams().len() == n && (!f.Ext()) {
-            return true
-        }
-    }
-    return false
-}
-
-// typeSerialScope returns the scope of a generic class's type parameters,
-// tps, in its serializer, its write$Self and its companion's
-// serializer(): typeSerial0 and on.
-@overflow(wrap)
-pub fn typeSerialScope(tps: rt.Slice<types.TypeParamSymPtr>) -> rt.Map<types.TypeParamSymPtr, rt.Str> needs { rt.Go } {
-    let frame_ = rt.frame(2)
-    defer { rt.unframe(frame_) }
-    if tps.len() == 0 {
-        return rt.Map<types.TypeParamSymPtr, rt.Str> {}
-    }
-    let s = rt.Map.make<types.TypeParamSymPtr, rt.Str>(0)
-    for i in 0i64..tps.len() {
-        let tp = tps.at(i)
-        s.set(tp, display.format(rt.text("typeSerial%d"), rt.slice_at<rt.Iface>(frame_.at, [bridge.integer(i)])))
-    }
-    return s
-}
-
-// propSerializer returns the Kotlin of the serializer that a property's
-// @Serializable(with = S::class), among its annotations as, names, for
-// the property's type t, written as ref (or nil): withSerializerOf's. It
-// returns "" if the property names none, and false, after it reports it if
-// report is set, if kc can't make S.
-@overflow(wrap)
-pub fn CheckerPtr.propSerializer(c: check.CheckerPtr, r#as: rt.Slice<syntax.Annotation>, pos: syntax.Pos, report: bool, t: types.Type, r#scope: rt.Map<types.TypeParamSymPtr, rt.Str>, ctx: check.SerialFileContextPtr, ref: syntax.TypeRefPtr) -> (rt.Str, bool) needs { rt.Go } {
-    let frame_ = rt.frame(9)
-    defer { rt.unframe(frame_) }
-    let ref = ref
-    let (a, name) = check.withSerializerAnnotation(r#as)
-    if name.is_empty() {
-        return (rt.Str { v: 0 }, true)
-    }
-    let cls = c.withClass(name, pos)
-    if cls.is_nil() {
-        if report {
-            c.errorf(pos, rt.text("UNRESOLVED_REFERENCE"), rt.text("unresolved reference '%s'"), rt.slice_at<rt.Iface>(frame_.at, [bridge.text(name)]))
-        }
-        return (rt.Str { v: 0 }, false)
-    }
-    if !ref.is_nil() {
-        ref = c.serialTypeOf(ref, 0).ref
-    }
-    if report && c.serializerCtorError(cls, t.NonNull(), a.P()) {
-        return (rt.Str { v: 0 }, false)
-    }
-    let s = c.withSerializerOf(cls, t.NonNull(), r#scope, ctx, ref)
-    if rt.Str.eq(s, rt.Str { v: 0 }) {
-        if report {
-            // A type argument without a serializer, which kotlinc reports
-            // for Any and a star, or a constructor kc can't call.
-            let _ = c.noSerializer(pos, t, ref, { => check.CheckerPtr_propSerializer_unsupported(c, pos, cls, t) })
-        }
-        return (rt.Str { v: 0 }, false)
-    }
-    return (s, true)
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_propSerializer_unsupported(c: check.CheckerPtr, pos: syntax.Pos, cls: types.ClassSymPtr, t: types.Type) needs { rt.Go } {
-    let frame_ = rt.frame(4)
-    defer { rt.unframe(frame_) }
-    c.unsupported(pos, rt.text("serialization"), rt.text("serialization can't make %s for a property of type %s"), rt.slice_at<rt.Iface>(frame_.at, [bridge.text(check.fqName(cls)), bridge.kotlin_type(t)]))
-}
-
-// serialSerializerAt is serialSerializerIn of a type written as ref (or
-// nil), with annotations as, in a file whose annotations are ctx (or nil):
-// @Contextual and @Polymorphic, on the property or the type, name the
-// serializer, as do the file's @UseSerializers and
-// @UseContextualSerialization of a class.
-@overflow(wrap)
-pub fn CheckerPtr.serialSerializerAt(c: check.CheckerPtr, t: types.Type, r#scope: rt.Map<types.TypeParamSymPtr, rt.Str>, ctx: check.SerialFileContextPtr, ref: syntax.TypeRefPtr, r#as: rt.Slice<syntax.Annotation>) -> rt.Str needs { rt.Go } {
-    let ref = ref
-    let ta: check.SerialTypeAnnotations = check.SerialTypeAnnotations {}
-    if !ref.is_nil() && t.K != types.TypeParam {
-        ta = c.serialTypeOf(ref, 0)
-        ref = ta.ref
-    }
-    if t.K == types.TypeParam {
-    } else if ta.contextual || c.findSerialType(r#as, rt.text("Contextual")) {
-        return c.contextualSerializer(t, r#scope, ctx, ref)
-    } else if ta.polymorphic || c.findSerialType(r#as, rt.text("Polymorphic")) {
-        let lit_ = check.serialClassLiteral(t, false)
-        if !rt.Str.eq(lit_, rt.Str { v: 0 }) {
-            return rt.text("kotlinx.serialization.PolymorphicSerializer(").concat(lit_).concat(rt.text(")"))
-        }
-        return rt.Str { v: 0 }
-    } else if ta.withBad {
-        return rt.Str { v: 0 }
-    } else if !ta.with.is_nil() {
-        return c.withSerializerOf(ta.with, t, r#scope, ctx, ref)
-    } else if !ctx.is_nil() && t.K == types.Class {
-        let s = ctx.using().get(t.C)
-        if !s.is_nil() {
-            // No other serializer if kc can't make it, where kotlinc
-            // fails too: one whose constructor takes the serializers of
-            // fewer type arguments than the type has.
-            return c.withSerializerOf(s, t, r#scope, ctx, ref)
-        }
-        if ctx.contextual().get(t.C) {
-            return c.contextualSerializer(t, r#scope, ctx, ref)
-        }
-    } else if !ctx.is_nil() && t.K == types.Any {
-        // Any::class, which the file's annotations name as a class.
-        let t1_ = ctx.using()
-        let t2_ = t1_.first()
-        while t2_ >= 0 {
-            let cls = t1_.key_at(t2_)
-            let s = t1_.value_at(t2_)
-            if check.isAnyClass(cls) {
-                return c.withSerializerOf(s, t, r#scope, ctx, ref)
-            }
-            t2_ = t1_.next(t2_)
-        }
-        let t3_ = ctx.contextual()
-        let t4_ = t3_.first()
-        while t4_ >= 0 {
-            let cls = t3_.key_at(t4_)
-            if check.isAnyClass(cls) {
-                return c.contextualSerializer(t, r#scope, ctx, ref)
-            }
-            t4_ = t3_.next(t4_)
-        }
-    }
-    return c.serialSerializerOf(t, r#scope, ctx, ref)
-}
-
-// serialSerializerIn is serialSerializer in the code of a generic class's
-// serializer, where scope gives the serializers of its type parameters.
-@overflow(wrap)
-pub fn CheckerPtr.serialSerializerIn(c: check.CheckerPtr, t: types.Type, r#scope: rt.Map<types.TypeParamSymPtr, rt.Str>) -> rt.Str needs { rt.Go } {
-    return c.serialSerializerAt(t, r#scope, check.SerialFileContextPtr {}, syntax.TypeRefPtr {}, rt.Slice<syntax.Annotation> {})
-}
-
-/// Reports that a property of type `t` can't be written.
-priv fn CheckerPtr.unwritableProperty(c: check.CheckerPtr, pos: syntax.Pos, t: types.Type) needs { rt.Go } {
-    c.unsupported(pos, rt.text("serialization"), rt.text("serialization can't write a property of type %s"), rt.slice_of<rt.Iface>([bridge.kotlin_type(t)]))
-}
-
-// noSerializer reports that kc found no serializer for a property of type
-// t, written ref, at pos: kotlinc's SERIALIZER_NOT_FOUND for Any, Any?, a
-// class that serialNotFound finds, and a type argument that is one
-// (c.serialMissing). Else other reports that kc doesn't support it. It
-// reports whether it reported kotlinc's error.
-@overflow(wrap)
-pub fn CheckerPtr.noSerializer(c: check.CheckerPtr, pos: syntax.Pos, t: types.Type, ref: syntax.TypeRefPtr, other: () -> ()) -> bool needs { rt.Go } {
-    let frame_ = rt.frame(9)
-    defer { rt.unframe(frame_) }
-    let m = c.serialMissing()
-    c.set_serialMissing(check.SerialMissingPtr {})
-    if m.is_nil() && (t.K == types.Any || c.serialNotFound(t)) && !ref.is_nil() {
-        m = { let t1_ = check.SerialMissingPtr { h: frame_.at }; t1_.set_(check.SerialMissing { p: ref.P(), t: t }); t1_ }
-    }
-    if m.is_nil() {
-        other()
-        return false
-    }
-    c.errorf(m.p(), rt.text("SERIALIZER_NOT_FOUND"), rt.text("serializer was not found for type '%s'. To use a context serializer as the fallback, explicitly annotate type or property with '@Contextual'."), rt.slice_at<rt.Iface>(frame_.at + 7, [bridge.kotlin_type(m.t())]))
-    return true
-}
-
-// serialMasks returns the number of Int masks, seen0 and on, in which the
-// synthetic constructor of a class with n serializable properties, and its
-// deserialize, keep a bit for each property that was read: one for each 32
-// properties, and at least one.
-@overflow(wrap)
-pub fn serialMasks(n: i64) -> i64 needs { rt.Go } {
-    return rt.max_i64(1i64, (n + 31) / 32)
-}
-
-// serialNullable returns the serializer of a nullable type t, from ser,
-// its non-null type's.
-@overflow(wrap)
-pub fn serialNullable(t: types.Type, ser: rt.Str) -> rt.Str needs { rt.Go } {
-    if (!t.N) || t.K == types.Nothing {
-        return ser
-    } else if t.K == types.TypeParam {
-        // A type argument's serializer may be nullable already: the
-        // plugin's code takes it as it is then, as nullable does.
-        return rt.text("(").concat(ser).concat(rt.text(").`kotlinx.serialization.builtins.nullable`"))
-    }
-    return rt.text("kotlinx.serialization.internal.NullableSerializer(").concat(ser).concat(rt.text(")"))
-}
-
-// serialEncode returns the statement of write$Self that writes element i,
-// v, of type t, whose serializer is ser, custom if the property names it.
-@overflow(wrap)
-pub fn serialEncode(t: types.Type, i: i64, ser: rt.Str, v: rt.Str, custom: bool) -> rt.Str needs { rt.Go } {
-    let frame_ = rt.frame(18)
-    defer { rt.unframe(frame_) }
-    let m = check.serial_primitive(t.K)
-    if !rt.Str.eq(m, rt.Str { v: 0 }) && (!t.N) && (!custom) {
-        return display.format(rt.text("output.encode%sElement(serialDesc, %d, %s)\n"), rt.slice_at<rt.Iface>(frame_.at, [bridge.text(m), bridge.integer(i), bridge.text(v)]))
-    }
-    if t.N {
-        return display.format(rt.text("output.encodeNullableSerializableElement(serialDesc, %d, %s, %s)\n"), rt.slice_at<rt.Iface>(frame_.at + 6, [bridge.integer(i), bridge.text(ser), bridge.text(v)]))
-    }
-    return display.format(rt.text("output.encodeSerializableElement(serialDesc, %d, %s, %s)\n"), rt.slice_at<rt.Iface>(frame_.at + 12, [bridge.integer(i), bridge.text(ser), bridge.text(v)]))
-}
-
-// serialNotDefault is the condition under which write$Self encodes the
-// value v of a property of type t whose default is def: v != def, but,
-// as Kotlin 2.5's plugin compares them, by content for an array:
-// contentDeepEquals for an Array, contentEquals for a primitive or
-// unsigned array.
-@overflow(wrap)
-pub fn serialNotDefault(t: types.Type, v: rt.Str, def: rt.Str) -> rt.Str needs { rt.Go } {
-    let frame_ = rt.frame(12)
-    defer { rt.unframe(frame_) }
-    let nn = t.NonNull()
-    if nn.K == types.Class && !nn.C.is_nil() {
-        if nn.C == types.ArrayClass.get() {
-            return display.format(rt.text("!(%s contentDeepEquals %s)"), rt.slice_at<rt.Iface>(frame_.at, [bridge.text(v), bridge.text(def)]))
-        } else if types.ClassSymPtr.Array(nn.C) {
-            return display.format(rt.text("!(%s contentEquals %s)"), rt.slice_at<rt.Iface>(frame_.at + 4, [bridge.text(v), bridge.text(def)]))
-        }
-        let t1_ = types.ClassSymPtr.Name(nn.C)
-        if t1_.is("kotlin/UIntArray") || t1_.is("kotlin/ULongArray") || t1_.is("kotlin/UShortArray") || t1_.is("kotlin/UByteArray") {
-            return display.format(rt.text("!(%s contentEquals %s)"), rt.slice_at<rt.Iface>(frame_.at + 8, [bridge.text(v), bridge.text(def)]))
-        }
-    }
-    return v.concat(rt.text(" != ")).concat(def)
-}
-
-// serialDescriptorSrc returns the statements that make the descriptor
-// `$d` of a class named name whose serializer is ser and whose elements
-// are props, with the annotations that formats read: each element's,
-// annos, and the class's, classAnnos.
-@overflow(wrap)
-pub fn serialDescriptorSrc(name: rt.Str, ser: rt.Str, props: rt.Slice<syntax.SerialPropPtr>, annos: rt.Slice<rt.Slice<rt.Str>>, classAnnos: rt.Slice<rt.Str>) -> rt.Str needs { rt.Go } {
-    let frame_ = rt.frame(14)
-    defer { rt.unframe(frame_) }
-    let b = text.Writer.create()
-    let _ = display.writef(rt.Iface { t: typeid.T_strings_BuilderPtr, d: b.h.to_u64() }, rt.text("val `$$d` = kotlinx.serialization.internal.PluginGeneratedSerialDescriptor(%s, %s, %d)\n"), rt.slice_at<rt.Iface>(frame_.at, [bridge.text(check.kotlinString(name)), bridge.text(ser), bridge.integer(props.len())]))
-    for i in 0i64..props.len() {
-        let p = props.at(i)
-        let _ = display.writef(rt.Iface { t: typeid.T_strings_BuilderPtr, d: b.h.to_u64() }, rt.text("`$$d`.addElement(%s, %t)\n"), rt.slice_at<rt.Iface>(frame_.at + 6, [bridge.text(check.kotlinString(p.Name())), bridge.boolean(p.Optional())]))
-        if i < annos.len() {
-            let items = annos.at(i)
-            for index in 0i64..items.len() {
-                let a = items.at(index)
-                let _ = display.writef(rt.Iface { t: typeid.T_strings_BuilderPtr, d: b.h.to_u64() }, rt.text("`$$d`.pushAnnotation(%s)\n"), rt.slice_at<rt.Iface>(frame_.at + 10, [bridge.text(a)]))
-            }
-        }
-    }
-    for index in 0i64..classAnnos.len() {
-        let a = classAnnos.at(index)
-        let _ = display.writef(rt.Iface { t: typeid.T_strings_BuilderPtr, d: b.h.to_u64() }, rt.text("`$$d`.pushClassAnnotation(%s)\n"), rt.slice_at<rt.Iface>(frame_.at + 12, [bridge.text(a)]))
-    }
-    return b.String()
-}
-
-// serializerBodies writes the members of a class's $serializer that
-// depend on its properties, all, of types ts, whose serializers are sers,
-// custom where the property names its own.
-@overflow(wrap)
-pub fn CheckerPtr.serializerBodies(c: check.CheckerPtr, r#in: check.SerialInfoPtr, r#all: rt.Slice<syntax.SerialPropPtr>, ts: rt.Slice<types.Type>, sers: rt.Slice<rt.Str>, custom: rt.Slice<bool>) needs { rt.Go } {
-    let frame_ = rt.frame(18)
-    defer { rt.unframe(frame_) }
-    let cd = r#in.cd()
-    // The descriptor names the properties.
-    let b = text.Writer.create()
-    let annos = { let t1_ = r#all.len(); rt.Slice.make<rt.Slice<rt.Str>>(t1_, t1_) }
-    let items = r#all
-    for i in 0i64..items.len() {
-        let p = items.at(i)
-        if !p.Lib().is_nil() {
-            annos.set(i, c.libSerialInfo(p.LibAnnotations()))
-        } else {
-            annos.set(i, c.propSerialInfo(p.Annotations(), p.Sym().Owner()))
-        }
-    }
-    let t3_ = c.classSerialInfo(cd)
-    let _ = b.WriteString(check.serialDescriptorSrc(cd.Serial().Name(), rt.text("this"), r#all, annos, t3_))
-    let _ = b.WriteString(rt.text("descriptor = `$$d`\n"))
-    let initBody = c.serialParse(cd, rt.text("fun f() {\n").concat(b.String()).concat(rt.text("}\n")))
-    // childSerializers.
-    b.Reset()
-    let _ = b.WriteString(rt.text("fun f() = arrayOf<kotlinx.serialization.KSerializer<*>>("))
-    let items = r#all
-    for i in 0i64..items.len() {
-        if i > 0 {
-            let _ = b.WriteString(rt.text(", "))
-        }
-        let _ = b.WriteString(check.serialNullable(ts.at(i), sers.at(i)))
-    }
-    let _ = b.WriteString(rt.text(")\n"))
-    let children = c.serialParse(cd, b.String())
-    // deserialize reads the properties in order, if the format can, or
-    // else in the order the format finds them.
-    b.Reset()
-    let _ = b.WriteString(rt.text("fun f() {\nval `$$d` = descriptor\nvar `$$flag` = true\nvar `$$index`: kotlin.Int\n"))
-    {
-        let t5_ = check.serialMasks(r#all.len())
-        let i: i64 = 0
-        while i < t5_ {
-            let _ = display.writef(rt.Iface { t: typeid.T_strings_BuilderPtr, d: b.h.to_u64() }, rt.text("var `$$seen%d` = 0\n"), rt.slice_at<rt.Iface>(frame_.at, [bridge.integer(i)]))
-            i += 1
-        }
-    }
-    let items = r#all
-    for i in 0i64..items.len() {
-        let t = ts.at(i)
-        let (typ, _) = check.kotlinTypeOf(t, true)
-        let zero = rt.text("null")
-        match t.K {
-            types.Int => {
-                zero = rt.text("0")
-            }
-            types.Long => {
-                zero = rt.text("0L")
-            }
-            types.Short => {
-                zero = rt.text("0.toShort()")
-            }
-            types.Byte => {
-                zero = rt.text("0.toByte()")
-            }
-            types.Char => {
-                zero = rt.text("'\\u0000'")
-            }
-            types.Float => {
-                zero = rt.text("0.0f")
-            }
-            types.Double => {
-                zero = rt.text("0.0")
-            }
-            types.Bool => {
-                zero = rt.text("false")
-            }
-            types.Unit => {
-                zero = rt.text("kotlin.Unit")
-            }
-            _ => {}
-        }
-        // which has no nullable type in kc
-        if !t.IsPrimitive() {
-            let (t7_, _) = check.kotlinTypeOf(t.Nullable(), true)
-            typ = t7_
-        }
-        let _ = display.writef(rt.Iface { t: typeid.T_strings_BuilderPtr, d: b.h.to_u64() }, rt.text("var `$$v%d`: %s = %s\n"), rt.slice_at<rt.Iface>(frame_.at + 2, [bridge.integer(i), bridge.text(typ), bridge.text(zero)]))
-    }
-    let _ = b.WriteString(rt.text("val `$$c` = decoder.beginStructure(`$$d`)\nif (`$$c`.decodeSequentially()) {\n"))
-    let items = r#all
-    for i in 0i64..items.len() {
-        let _ = b.WriteString(check.serialDecode(ts.at(i), i, sers.at(i), custom.at(i)))
-    }
-    let _ = b.WriteString(rt.text("} else {\nwhile (`$$flag`) {\n`$$index` = `$$c`.decodeElementIndex(`$$d`)\nwhen (`$$index`) {\n-1 -> `$$flag` = false\n"))
-    let items = r#all
-    for i in 0i64..items.len() {
-        let _ = display.writef(rt.Iface { t: typeid.T_strings_BuilderPtr, d: b.h.to_u64() }, rt.text("%d -> {\n%s}\n"), rt.slice_at<rt.Iface>(frame_.at + 8, [bridge.integer(i), bridge.text(check.serialDecode(ts.at(i), i, sers.at(i), custom.at(i)))]))
-    }
-    let _ = b.WriteString(rt.text("else -> throw kotlinx.serialization.UnknownFieldException(`$$index`)\n}\n}\n}\n`$$c`.endStructure(`$$d`)\n"))
-    let _ = display.writef(rt.Iface { t: typeid.T_strings_BuilderPtr, d: b.h.to_u64() }, rt.text("return %s("), rt.slice_at<rt.Iface>(frame_.at + 12, [bridge.text(r#in.fq())]))
-    {
-        let t10_ = check.serialMasks(r#all.len())
-        let i: i64 = 0
-        while i < t10_ {
-            let _ = display.writef(rt.Iface { t: typeid.T_strings_BuilderPtr, d: b.h.to_u64() }, rt.text("`$$seen%d`, "), rt.slice_at<rt.Iface>(frame_.at + 14, [bridge.integer(i)]))
-            i += 1
-        }
-    }
-    let items = r#all
-    for i in 0i64..items.len() {
-        let _ = display.writef(rt.Iface { t: typeid.T_strings_BuilderPtr, d: b.h.to_u64() }, rt.text("`$$v%d`, "), rt.slice_at<rt.Iface>(frame_.at + 16, [bridge.integer(i)]))
-    }
-    let _ = b.WriteString(rt.text("null)\n}\n"))
-    let deserialize = c.serialParse(cd, b.String())
-    if initBody.is_nil() || children.is_nil() || deserialize.is_nil() {
-        return
-    }
-    let items = r#in.ser().Members()
-    for index in 0i64..items.len() {
-        let m = items.at(index)
-        match syntax.node(m) {
-            .InitBlock(m) => {
-                m.set_Body(initBody.Body())
-            }
-            .FunDecl(m) => {
-                let t15_ = m.Name()
-                if t15_.is("childSerializers") {
-                    m.set_ExprBody(children.ExprBody())
-                } else if t15_.is("deserialize") {
-                    m.set_Body(deserialize.Body())
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-// serialDecode returns the statements of deserialize that read element i,
-// of type t, whose serializer is ser, custom if the property names it,
-// into its local. A collection's serializer reads a List, Set or Map: the
-// value is cast to t, as kotlinc's code does.
-@overflow(wrap)
-pub fn serialDecode(t: types.Type, i: i64, ser: rt.Str, custom: bool) -> rt.Str needs { rt.Go } {
-    let frame_ = rt.frame(28)
-    defer { rt.unframe(frame_) }
-    let x: rt.Str = rt.Str {}
-    let (typ, _) = check.kotlinTypeOf(t, true)
-    let m = check.serial_primitive(t.K)
-    if !rt.Str.eq(m, rt.Str { v: 0 }) && (!t.N) && (!custom) {
-        x = display.format(rt.text("`$$c`.decode%sElement(`$$d`, %d)"), rt.slice_at<rt.Iface>(frame_.at, [bridge.text(m), bridge.integer(i)]))
-    } else if t.N {
-        x = display.format(rt.text("(`$$c`.decodeNullableSerializableElement(`$$d`, %d, %s, `$$v%d`) as %s)"), rt.slice_at<rt.Iface>(frame_.at + 4, [bridge.integer(i), bridge.text(ser), bridge.integer(i), bridge.text(typ)]))
-    } else {
-        x = display.format(rt.text("(`$$c`.decodeSerializableElement(`$$d`, %d, %s, `$$v%d`) as %s)"), rt.slice_at<rt.Iface>(frame_.at + 12, [bridge.integer(i), bridge.text(ser), bridge.integer(i), bridge.text(typ)]))
-    }
-    let bit = rt.Str.from_i64(rt.shl<i64>(1i64, rt.shift_count(i % 32)))
-    if (i % 32) == 31 {
-        bit = rt.text("(1 shl 31)")
-        // not an Int literal
-    }
-    return display.format(rt.text("`$$v%d` = %s\n`$$seen%d` = `$$seen%[3]d` or %s\n"), rt.slice_at<rt.Iface>(frame_.at + 20, [bridge.integer(i), bridge.text(x), bridge.integer((i / 32)), bridge.text(bit)]))
-}
-
-// serialNotFound reports whether type t, of a property or a type
-// argument, for which kc found no serializer, is one that kotlinc's plugin
-// finds none for either: a class that isn't an interface, which is
-// polymorphic, nor an enum, nor serializable, as the JDK's
-// java.util.Date, and Number. It leaves out the classes of kotlin and
-// kotlinx, which kc may not know a serializer of, and those annotated
-// @Serializable or @Polymorphic.
-@overflow(wrap)
-pub fn CheckerPtr.serialNotFound(c: check.CheckerPtr, t: types.Type) -> bool needs { rt.Go } {
-    if t.K != types.Class || t.C.is_nil() || t.IsFunc() {
-        return false
-    }
-    let cls = t.C
-    cls.Ensure()
-    if cls.Interface() || !cls.Entries().is_nil() || cls.Array() || !cls.SerialWith().is_nil() {
-        return false
-    } else if rt.Str.has_prefix(cls.Name(), rt.text("kotlinx/")) || (rt.Str.has_prefix(cls.Name(), rt.text("kotlin/")) && !cls.Name().is("kotlin/Number")) {
-        return false
-    } else if c.hasSerializerFun(cls) || c.hasGenericSerializerFun(cls) || !c.serializerObject(cls).is_nil() {
-        return false
-    }
-    let (cd, ok) = syntax.ClassDeclPtr.narrow(cls.Decl())
-    if ok {
-        let r#as = cd.Annotations()
-        let (las, ok) = c.localSerialAnnos().get2(cd)
-        if ok {
-            r#as = las
-        }
-        let items = r#as
-        for index in 0i64..items.len() {
-            let a = items.at(index)
-            if a.Name.is("Serializable") || a.Name.is("Polymorphic") || rt.Str.has_suffix(a.Name, rt.text(".Serializable")) || rt.Str.has_suffix(a.Name, rt.text(".Polymorphic")) {
-                return false
-            }
-        }
-        return c.metaSerialAnnotation(r#as).is_nil()
-    }
-    return (!check.hasAnnotationClass(cls, rt.text("kotlinx/serialization/Serializable"))) && (!check.hasAnnotationClass(cls, rt.text("kotlinx/serialization/Polymorphic")))
-}
-
-// serializerObject returns the $serializer object that the plugin gave
-// class cls, or nil.
-@overflow(wrap)
-pub fn CheckerPtr.serializerObject(c: check.CheckerPtr, cls: types.ClassSymPtr) -> types.ClassSymPtr needs { rt.Go } {
-    {
-        let (cd, ok) = syntax.ClassDeclPtr.narrow(cls.Decl())
-        if !cls.SerialWith().is_nil() || (ok && !check.customSerializer(cd).is_empty()) {
-            // The class's serializer is the one it names, not the $serializer
-            // that @KeepGeneratedSerializer keeps.
-            return types.ClassSymPtr {}
-        }
-    }
-    let s: types.ClassSymPtr = types.ClassSymPtr {}
-    if cls.External() {
-        s = c.u().ext().class(cls.Name().concat(rt.text("$$$$serializer")))
-        if !s.is_nil() {
-            s.Ensure()
-            s.set_Outer(cls)
-        }
-    } else {
-        if syntax.node(cls.Decl()) is .ClassDecl(cd) && !cd.Serial().is_nil() {
-            s = cls.Nested().get(rt.text("$$serializer"))
-        }
-    }
-    if s.is_nil() || (!s.Object()) {
-        return types.ClassSymPtr {}
-    }
-    return s
-}
-
-// metaSerialAnnotation returns the annotation among as, a class's, whose
-// class is annotated @MetaSerializable, the program's or the class path's,
-// or nil. As the plugin's backend, only an annotation class annotated
-// @MetaSerializable itself counts, not one annotated with such an
-// annotation. Its name resolves through the file's explicit imports, as
-// written, in the file's package or through its star imports.
-@overflow(wrap)
-pub fn CheckerPtr.metaSerialAnnotation(c: check.CheckerPtr, r#as: rt.Slice<syntax.Annotation>) -> syntax.AnnotationPtr needs { rt.Go } {
-    let items = r#as
-    for i in 0i64..items.len() {
-        let a = syntax.AnnotationPtr { h: rt.handle(r#as.addr(i)) }
-        if !rt.Str.eq(a.Target(), rt.Str { v: 0 }) || rt.Str.eq(a.Name(), rt.Str { v: 0 }) {
-            continue
-        }
-        let (first, _, _) = rt.Str.cut(a.Name(), rt.text("."))
-        let names: rt.Slice<rt.Str> = rt.Slice<rt.Str> {}
-        let items = c.file().Imports()
-        for index in 0i64..items.len() {
-            let imp = items.at(index)
-            let alias = imp.Alias()
-            if rt.Str.eq(alias, rt.Str { v: 0 }) {
-                let t4_ = rt.native.last_index_byte_str(imp.Path(), 46)
-                alias = imp.Path().from(t4_ + 1)
-            }
-            if (!imp.Star()) && rt.Str.eq(alias, first) {
-                names = names.push(imp.Path().concat(a.Name().from(first.len())))
-            }
-        }
-        names = names.push(a.Name())
-        if !rt.Str.eq(c.file().Package(), rt.Str { v: 0 }) {
-            names = names.push(c.file().Package().concat(rt.text(".")).concat(a.Name()))
-        }
-        let items = c.file().Imports()
-        for index in 0i64..items.len() {
-            let imp = items.at(index)
-            if imp.Star() {
-                names = names.push(imp.Path().concat(rt.text(".")).concat(a.Name()))
-            }
-        }
-        for index in 0i64..names.len() {
-            let name = names.at(index)
-            if c.isMetaSerializable(name) {
-                return a
-            }
-        }
-    }
-    return syntax.AnnotationPtr {}
-}
-
-// isMetaSerializable reports whether the class of qualified name name is an
-// annotation class annotated @MetaSerializable: one of the program's,
-// metaSerializable's, or of the class path.
-@overflow(wrap)
-pub fn CheckerPtr.isMetaSerializable(c: check.CheckerPtr, name: rt.Str) -> bool needs { rt.Go } {
-    if c.u().metaSerial().get(name) {
-        return true
-    }
-    if rt.Str.has_prefix(name, rt.text("kotlin.")) || rt.Str.has_prefix(name, rt.text("java.")) || rt.Str.has_prefix(name, rt.text("kotlinx.serialization.")) {
-        return false
-    }
-    let t1_ = rt.Str.replace_all(name, rt.text("."), rt.text("/"))
-    let cls = c.u().ext().class(t1_)
-    return !cls.is_nil() && check.hasAnnotationClass(cls, rt.text("kotlinx/serialization/MetaSerializable"))
-}
-
-// serialTypeOf returns the serialTypeAnnotations of ref, a type as
-// written in the file: those of typealias SBox<T> = @Serializable(with =
-// BoxSer::class) Box<T> for SBox<String>, whose ref is then Box<String>.
-// A typealias is read in the file that declares it.
-@overflow(wrap)
-pub fn CheckerPtr.serialTypeOf(c: check.CheckerPtr, ref: syntax.TypeRefPtr, depth: i64) -> check.SerialTypeAnnotations needs { rt.Go } {
-    let frame_ = rt.frame(15)
-    defer { rt.unframe(frame_) }
-    let r = check.SerialTypeAnnotations { ref: ref }
-    let items = ref.Annotations()
-    for index in 0i64..items.len() {
-        let a = items.at(index)
-        if !rt.Str.eq(a.Target, rt.Str { v: 0 }) {
-            continue
-        }
-        if c.serialAnno(a, rt.text("Contextual")) {
-            r.contextual = true
-        } else if c.serialAnno(a, rt.text("Polymorphic")) {
-            r.polymorphic = true
-        } else if r.with.is_nil() && (!r.withBad) && c.serialAnno(a, rt.text("Serializable")) {
-            let name = check.withSerializer(rt.slice_at<syntax.Annotation>(frame_.at, [a]))
-            if !name.is_empty() {
-                r.with = c.withClass(name, a.P)
-                r.withBad = r.with.is_nil()
-            }
-        }
-    }
-    if !ref.Ret().is_nil() || rt.Str.eq(ref.Name(), rt.Str { v: 0 }) || depth > 16 {
-        return r
-    }
-    let al = c.lookupAlias(ref.Name())
-    if al.is_nil() {
-        return r
-    }
-    let (d, ok) = syntax.TypeAliasDeclPtr.narrow(al.Decl())
-    if (!ok) || d.Type().is_nil() || ref.Args().len() != d.TypeParams().len() {
-        return r
-    }
-    let ac = c.u().aliasFile().get(al)
-    if ac.is_nil() {
-        ac = c
-    }
-    let args = rt.Map.make<rt.Str, syntax.TypeRefPtr>(0)
-    let items = d.TypeParams()
-    for i in 0i64..items.len() {
-        let tp = items.at(i)
-        args.set(tp.Name(), ref.Args().at(i).Type())
-    }
-    let r#in = ac.serialTypeOf(check.substTypeRef(d.Type(), args), depth + 1)
-    r.contextual = r.contextual || r#in.contextual
-    r.polymorphic = r.polymorphic || r#in.polymorphic
-    if r.with.is_nil() && (!r.withBad) {
-        let t6_ = r#in.with
-        let t7_ = r#in.withBad
-        r.with = t6_
-        r.withBad = t7_
-    }
-    r.ref = r#in.ref
-    return r
-}
-
-// findSerialType reports whether as, the annotations of a property or of
-// a type, include kotlinx.serialization's annotation name.
-@overflow(wrap)
-pub fn CheckerPtr.findSerialType(c: check.CheckerPtr, r#as: rt.Slice<syntax.Annotation>, name: rt.Str) -> bool needs { rt.Go } {
-    let items = r#as
-    for i in 0i64..items.len() {
-        if (rt.Str.eq(r#as.at(i).Target, rt.Str { v: 0 }) || r#as.at(i).Target.is("property") || r#as.at(i).Target.is("param")) && c.serialAnno(r#as.at(i), name) {
-            return true
-        }
-    }
-    return false
-}
-
-// contextualSerializer returns the ContextualSerializer of type t, which
-// the format's serializers module gives at run time: with the class's own
-// serializer, if it has one, to fall back on, and those of its type
-// arguments. It returns "" for a type without a class.
-@overflow(wrap)
-pub fn CheckerPtr.contextualSerializer(c: check.CheckerPtr, t: types.Type, r#scope: rt.Map<types.TypeParamSymPtr, rt.Str>, ctx: check.SerialFileContextPtr, ref: syntax.TypeRefPtr) -> rt.Str needs { rt.Go } {
-    let frame_ = rt.frame(6)
-    defer { rt.unframe(frame_) }
-    let lit_ = check.serialClassLiteral(t, false)
-    if rt.Str.eq(lit_, rt.Str { v: 0 }) {
-        return rt.Str { v: 0 }
-    }
-    let fallback = c.serialSerializerOf(t, r#scope, ctx, ref)
-    if rt.Str.eq(fallback, rt.Str { v: 0 }) {
-        fallback = rt.text("null")
-    }
-    let args: rt.Slice<rt.Str> = rt.Slice<rt.Str> {}
-    if t.K == types.Class && !t.A.is_nil() && (!types.ClassSymPtr.Array(t.C)) {
-        let items = types.ArgsPtr.List(t.A)
-        for i in 0i64..items.len() {
-            let a = items.at(i)
-            if a.V == types.Star {
-                return rt.Str { v: 0 }
-            }
-            let s = c.serialSerializerAt(types.Type.NonNull(a.T), r#scope, ctx, check.refArg(ref, t, i), rt.Slice<syntax.Annotation> {})
-            if rt.Str.eq(s, rt.Str { v: 0 }) {
-                return rt.Str { v: 0 }
-            }
-            args = args.push(check.serialNullable(a.T, s))
-        }
-    }
-    return display.format(rt.text("kotlinx.serialization.ContextualSerializer(%s, %s, arrayOf<kotlinx.serialization.KSerializer<*>>(%s))"), rt.slice_at<rt.Iface>(frame_.at, [bridge.text(lit_), bridge.text(fallback), bridge.text(rt.Str.join(args, rt.text(", ")))]))
-}
-
-// serialClassLiteral returns the class literal of type t's class, X::class,
-// or "" for a type without one. For a primitive type, it is its box's if
-// boxed is set, as the plugin passes a ReferenceArraySerializer the class
-// of the array's elements.
-@overflow(wrap)
-pub fn serialClassLiteral(t: types.Type, boxed: bool) -> rt.Str needs { rt.Go } {
-    let t = t
-    t = t.NonNull()
-    if t.K == types.Class {
-        if t.IsFunc() {
-            return check.serialFuncClassLiteral(t)
-        }
-        if types.ClassSymPtr.Interface(t.C) && !t.A.is_nil() {
-            // A generic interface's, cast to a KClass of t, as a function
-            // type's: of Array<Crate<Int>>, not Array<Crate<*>>.
-            let (typ, ok) = check.kotlinTypeOf(t, true)
-            if !ok {
-                return rt.Str { v: 0 }
-            }
-            return rt.text("(").concat(check.fqName(t.C)).concat(rt.text("::class as kotlin.reflect.KClass<")).concat(typ).concat(rt.text(">)"))
-        }
-        return check.fqName(t.C).concat(rt.text("::class"))
-    }
-    let b = check.box_name(t.K)
-    if !rt.Str.eq(b, rt.Str { v: 0 }) && boxed {
-        // The boxed class, of which the runtime makes the array:
-        // Integer[] for an Array<Int>, as kotlinc's plugin passes it.
-        return rt.text("java.lang.").concat(b).concat(rt.text("::class"))
-    }
-    if t.K == types.TypeParam || t.K == types.Null || t.K == types.Nothing {
-        return rt.Str { v: 0 }
-    }
-    let (s, ok) = check.kotlinTypeOf(t, false)
-    if !ok {
-        return rt.Str { v: 0 }
-    }
-    return s.concat(rt.text("::class"))
-}
-
-// withSerializerOf returns the Kotlin of serializer class cls, which
-// @Serializable(with = cls::class), or a file's @UseSerializers, names
-// for the values of type t, which isn't nullable, written as ref (or
-// nil): cls, an object, or else a new cls. As with the plugin, the
-// constructor of cls takes no parameters, or the serializers of t's type
-// arguments: BoxSer(String.serializer()) of Box<String>. A generic cls
-// whose constructor takes none is given the type arguments that make it
-// a serializer of t: ListSer<String>() of a ListSer<E> : KSerializer<List<E>>
-// for List<String>. It returns "" if kc can't make it, with c.serialMissing
-// set if a type argument is Any or a star projection.
-@overflow(wrap)
-pub fn CheckerPtr.withSerializerOf(c: check.CheckerPtr, cls: types.ClassSymPtr, t: types.Type, r#scope: rt.Map<types.TypeParamSymPtr, rt.Str>, ctx: check.SerialFileContextPtr, ref: syntax.TypeRefPtr) -> rt.Str needs { rt.Go } {
-    cls.Ensure()
-    if cls.Object() {
-        return check.fqName(cls)
-    }
-    let k = 0i64
-    if t.K == types.Class && !t.A.is_nil() {
-        k = types.ArgsPtr.Len(t.A)
-    }
-    let f = check.serializerCtor(cls, k)
-    if cls.TypeParams().len() == 0 && (f.is_nil() || f.Params().len() == 0) {
-        return check.fqName(cls).concat(rt.text("()"))
-    } else if f.is_nil() {
-        return rt.Str { v: 0 }
-    } else if f.Params().len() == 0 {
-        let targs = c.serializerTypeArgs(cls, t)
-        if rt.Str.eq(targs, rt.Str { v: 0 }) {
-            return rt.Str { v: 0 }
-        }
-        return check.fqName(cls).concat(targs).concat(rt.text("()"))
-    } else if f.Params().len() != k {
-        return rt.Str { v: 0 }
-    }
-    let args = rt.Slice.make<rt.Str>(k, k)
-    let items = args
-    for i in 0i64..items.len() {
-        args.set(i, c.serialTypeArg(t, i, r#scope, ctx, ref))
-        if rt.Str.eq(args.at(i), rt.Str { v: 0 }) {
-            return rt.Str { v: 0 }
-        }
-    }
-    return check.fqName(cls).concat(rt.text("(")).concat(rt.Str.join(args, rt.text(", "))).concat(rt.text(")"))
-}
-
-// isAnyClass reports whether cls is Any's class, java.lang.Object.
-@overflow(wrap)
-pub fn isAnyClass(cls: types.ClassSymPtr) -> bool needs { rt.Go } {
-    return cls.Name().is("java/lang/Object") || cls.KotlinName().is("kotlin/Any")
-}
-
-// serialSerializerOf is serialSerializerAt without the annotations of the
-// type itself and the file's of its class: the type's own serializer.
-@overflow(wrap)
-pub fn CheckerPtr.serialSerializerOf(c: check.CheckerPtr, t: types.Type, r#scope: rt.Map<types.TypeParamSymPtr, rt.Str>, ctx: check.SerialFileContextPtr, ref: syntax.TypeRefPtr) -> rt.Str needs { rt.Go } {
-    match t.K {
-        types.TypeParam => {
-            return check.serialScope_of(r#scope, t.Param())
-        }
-        types.Nothing | types.Null => {
-            return rt.text("kotlinx.serialization.internal.NothingSerializer")
-        }
-        _ => {}
-    }
-    if t.K == types.Bool {
-        return rt.text("kotlinx.serialization.internal.BooleanSerializer")
-    }
-    let m = check.serial_primitive(t.K)
-    if !rt.Str.eq(m, rt.Str { v: 0 }) {
-        return rt.text("kotlinx.serialization.internal.").concat(m).concat(rt.text("Serializer"))
-    }
-    if t.K == types.Unit {
-        return c.serialRuntime(rt.text("UnitSerializer"))
-    }
-    if t.K != types.Class {
-        return rt.Str { v: 0 }
-    }
-    let cls = t.C
-    cls.Ensure()
-    if t.IsFunc() {
-        // A function type's interface, FunctionN, is written
-        // polymorphically, as any interface. kotlinc's plugin checks none
-        // of its parameters' and result's serializers, which the
-        // PolymorphicSerializer doesn't take.
-        let lit_ = check.serialClassLiteral(t, false)
-        if !rt.Str.eq(lit_, rt.Str { v: 0 }) {
-            return rt.text("kotlinx.serialization.PolymorphicSerializer(").concat(lit_).concat(rt.text(")"))
-        }
-        return rt.Str { v: 0 }
-    }
-    if cls.Value() && cls.TypeParams().len() == 0 {
-        // A generic value class's serializer() takes its type arguments'
-        // serializers, as a generic class's (below).
-        let t1_ = cls.Name()
-        if t1_.is("kotlin/UInt") || t1_.is("kotlin/ULong") || t1_.is("kotlin/UShort") || t1_.is("kotlin/UByte") {
-            return rt.text("kotlinx.serialization.internal.").concat(cls.Name().from(7)).concat(rt.text("Serializer"))
-        } else if t1_.is("kotlin/UIntArray") || t1_.is("kotlin/ULongArray") || t1_.is("kotlin/UShortArray") || t1_.is("kotlin/UByteArray") || t1_.is("kotlin/time/Duration") {
-            // The runtime's serializers of the standard library's value
-            // classes, where its version has them.
-            let t2_ = rt.native.last_index_byte_str(cls.Name(), 47)
-            return c.serialRuntime(cls.Name().from(t2_ + 1).concat(rt.text("Serializer")))
-        }
-        let s = c.serializerObject(cls)
-        if !s.is_nil() {
-            return check.fqName(s.Outer()).concat(rt.text(".`$$serializer`"))
-        }
-        if c.hasSerializerFun(cls) {
-            return check.fqName(cls).concat(rt.text(".serializer()"))
-        }
-        return rt.Str { v: 0 }
-    }
-    // The serializers of the type arguments: a projection's type, and
-    // Any? for a star, as the plugin takes them.
-    let name = cls.KotlinName()
-    if rt.Str.eq(name, rt.Str { v: 0 }) {
-        name = cls.Name()
-    }
-    let t4_ = name
-    if t4_.is("kotlin/collections/Collection") || t4_.is("java/util/Collection") {
-        // The plugin's standard serializers, of the classes it names: others,
-        // such as MutableCollection and MutableMap.MutableEntry, are
-        // interfaces, written polymorphically (below).
-        // The plugin uses the list serializer for Collection. Its encoder
-        // accepts any Collection and the decoder returns a List, but the
-        // generated calls need the declared type for type inference.
-        let ser = check.CheckerPtr_serialSerializerOf_of({ i => check.CheckerPtr_serialSerializerOf_arg(c, t, r#scope, ctx, ref, i) }, rt.text("ArrayListSerializer"), 1)
-        let (typ, ok) = check.kotlinTypeOf(t.NonNull(), true)
-        if (!ok) || rt.Str.eq(ser, rt.Str { v: 0 }) {
-            return rt.Str { v: 0 }
-        }
-        return rt.text("(").concat(ser).concat(rt.text(" as kotlinx.serialization.KSerializer<")).concat(typ).concat(rt.text(">)"))
-    } else if t4_.is("kotlin/collections/List") || t4_.is("kotlin/collections/MutableList") || t4_.is("java/util/List") || t4_.is("java/util/ArrayList") {
-        return check.CheckerPtr_serialSerializerOf_of({ i => check.CheckerPtr_serialSerializerOf_arg(c, t, r#scope, ctx, ref, i) }, rt.text("ArrayListSerializer"), 1)
-    } else if t4_.is("kotlin/collections/Set") || t4_.is("kotlin/collections/MutableSet") || t4_.is("java/util/Set") || t4_.is("java/util/LinkedHashSet") {
-        return check.CheckerPtr_serialSerializerOf_of({ i => check.CheckerPtr_serialSerializerOf_arg(c, t, r#scope, ctx, ref, i) }, rt.text("LinkedHashSetSerializer"), 1)
-    } else if t4_.is("java/util/HashSet") {
-        return check.CheckerPtr_serialSerializerOf_of({ i => check.CheckerPtr_serialSerializerOf_arg(c, t, r#scope, ctx, ref, i) }, rt.text("HashSetSerializer"), 1)
-    } else if t4_.is("kotlin/collections/Map") || t4_.is("kotlin/collections/MutableMap") || t4_.is("java/util/Map") || t4_.is("java/util/LinkedHashMap") {
-        return check.CheckerPtr_serialSerializerOf_of({ i => check.CheckerPtr_serialSerializerOf_arg(c, t, r#scope, ctx, ref, i) }, rt.text("LinkedHashMapSerializer"), 2)
-    } else if t4_.is("java/util/HashMap") {
-        return check.CheckerPtr_serialSerializerOf_of({ i => check.CheckerPtr_serialSerializerOf_arg(c, t, r#scope, ctx, ref, i) }, rt.text("HashMapSerializer"), 2)
-    } else if t4_.is("kotlin/collections/Map.Entry") || t4_.is("java/util/Map$$Entry") {
-        return check.CheckerPtr_serialSerializerOf_of({ i => check.CheckerPtr_serialSerializerOf_arg(c, t, r#scope, ctx, ref, i) }, rt.text("MapEntrySerializer"), 2)
-    } else if t4_.is("kotlin/Pair") {
-        return check.CheckerPtr_serialSerializerOf_of({ i => check.CheckerPtr_serialSerializerOf_arg(c, t, r#scope, ctx, ref, i) }, rt.text("PairSerializer"), 2)
-    } else if t4_.is("kotlin/Triple") {
-        return check.CheckerPtr_serialSerializerOf_of({ i => check.CheckerPtr_serialSerializerOf_arg(c, t, r#scope, ctx, ref, i) }, rt.text("TripleSerializer"), 3)
-    } else if t4_.is("kotlin/time/Instant") || t4_.is("kotlin/uuid/Uuid") {
-        return c.serialRuntime(name.from(rt.native.last_index_byte_str(name, 47) + 1).concat(rt.text("Serializer")))
-    }
-    if cls.Array() {
-        if cls != types.ArrayClass.get() {
-            // IntArray and the other primitive arrays.
-            let m = check.serial_primitive(cls.Elem_K())
-            if rt.Str.eq(m, rt.Str { v: 0 }) || m.is("String") {
-                return rt.Str { v: 0 }
-            }
-            return c.serialRuntime(m.concat(rt.text("ArraySerializer")))
-        }
-        // Array<T>, of the elements' class and serializer.
-        if t.A.is_nil() {
-            return rt.Str { v: 0 }
-        }
-        let elem = types.ArgsPtr.Get(t.A, 0).T
-        if types.ArgsPtr.Get(t.A, 0).V == types.Star {
-            elem = types.Type.Nullable(types.AnyType)
-        }
-        let lit_ = check.serialClassLiteral(elem, true)
-        let s = check.CheckerPtr_serialSerializerOf_arg(c, t, r#scope, ctx, ref, 0)
-        if rt.Str.eq(lit_, rt.Str { v: 0 }) || rt.Str.eq(s, rt.Str { v: 0 }) {
-            return rt.Str { v: 0 }
-        }
-        s = rt.text("kotlinx.serialization.internal.ReferenceArraySerializer(").concat(lit_).concat(rt.text(", ")).concat(s).concat(rt.text(")"))
-        if types.ArgsPtr.Get(t.A, 0).V != types.Inv {
-            // A serializer of Array<E> of a projection's type E, as the
-            // plugin's code passes it for Array<*> or Array<in E>.
-            let (typ, ok) = check.kotlinTypeOf(t.NonNull(), true)
-            if !ok {
-                return rt.Str { v: 0 }
-            }
-            s = rt.text("(").concat(s).concat(rt.text(" as kotlinx.serialization.KSerializer<")).concat(typ).concat(rt.text(">)"))
-        }
-        return s
-    }
-    if cls.TypeParams().len() > 0 && c.hasGenericSerializerFun(cls) {
-        // A generic class's companion's serializer() takes its type
-        // arguments' serializers.
-        let args = { let t5_ = cls.TypeParams().len(); rt.Slice.make<rt.Str>(t5_, t5_) }
-        let items = args
-        for i in 0i64..items.len() {
-            args.set(i, check.CheckerPtr_serialSerializerOf_arg(c, t, r#scope, ctx, ref, i))
-            if rt.Str.eq(args.at(i), rt.Str { v: 0 }) {
-                return rt.Str { v: 0 }
-            }
-        }
-        return check.fqName(cls).concat(rt.text(".serializer(")).concat(rt.Str.join(args, rt.text(", "))).concat(rt.text(")"))
-    }
-    if cls.Interface() && (!cls.Sealed()) && cls.TypeParams().len() > 0 {
-        // A generic interface, written polymorphically, as one that isn't
-        // (below), of the serializer of none of its type arguments; but
-        // kotlinc's plugin reports those it finds none for.
-        let lit_ = check.serialClassLiteral(t, false)
-        if rt.Str.eq(lit_, rt.Str { v: 0 }) || (!c.serialPolymorphicArgs(t, r#scope, ctx, ref)) {
-            return rt.Str { v: 0 }
-        }
-        return rt.text("kotlinx.serialization.PolymorphicSerializer(").concat(lit_).concat(rt.text(")"))
-    }
-    if cls.TypeParams().len() > 0 || cls.Array() {
-        return rt.Str { v: 0 }
-    }
-    let s = c.serializerObject(cls)
-    if !s.is_nil() {
-        return check.fqName(s.Outer()).concat(rt.text(".`$$serializer`"))
-    }
-    if c.hasSerializerFun(cls) {
-        return check.fqName(cls).concat(rt.text(".serializer()"))
-    }
-    let s = cls.SerialWith()
-    if !s.is_nil() {
-        s.Ensure()
-        if s.Object() {
-            return check.fqName(s)
-        }
-        return check.fqName(s).concat(rt.text("()"))
-    }
-    if !cls.Entries().is_nil() {
-        let names: rt.Slice<rt.Str> = rt.Slice<rt.Str> {}
-        let (cd, ok) = syntax.ClassDeclPtr.narrow(cls.Decl())
-        if ok {
-            names = cd.SerialEnumNames()
-        } else if cls.External() {
-            let (t8_, t9_) = c.libEnumNames(cls)
-            names = t8_
-            ok = t9_
-            if !ok {
-                return rt.Str { v: 0 }
-            }
-        }
-        return check.enumSerializer(check.fqName(cls), check.fqName(cls), names)
-    }
-    if cls.Interface() && (!cls.Sealed()) {
-        // Any interface, the JDK's and the standard library's too
-        // (Runnable, CharSequence), as kotlinc's plugin writes it.
-        return rt.text("kotlinx.serialization.PolymorphicSerializer(").concat(check.fqName(cls)).concat(rt.text("::class)"))
-    }
-    return rt.Str { v: 0 }
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_serialSerializerOf_arg(c: check.CheckerPtr, t: types.Type, r#scope: rt.Map<types.TypeParamSymPtr, rt.Str>, ctx: check.SerialFileContextPtr, ref: syntax.TypeRefPtr, i: i64) -> rt.Str needs { rt.Go } {
-    return c.serialTypeArg(t, i, r#scope, ctx, ref)
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_serialSerializerOf_of(arg: (i64) -> rt.Str, class: rt.Str, n: i64) -> rt.Str needs { rt.Go } {
-    let args = rt.Slice.make<rt.Str>(n, n)
-    let items = args
-    for i in 0i64..items.len() {
-        args.set(i, arg(i))
-        if rt.Str.eq(args.at(i), rt.Str { v: 0 }) {
-            return rt.Str { v: 0 }
-        }
-    }
-    return rt.text("kotlinx.serialization.internal.").concat(class).concat(rt.text("(")).concat(rt.Str.join(args, rt.text(", "))).concat(rt.text(")"))
-}
-
-// of returns the serializer of type parameter p's values, or "".
-@overflow(wrap)
-pub fn serialScope_of(s: rt.Map<types.TypeParamSymPtr, rt.Str>, p: types.TypeParamSymPtr) -> rt.Str needs { rt.Go } {
-    let p = p
-    while !p.is_nil() {
-        let (v, ok) = s.get2(p)
-        if ok {
-            return v
-        }
-        if p.Origin() == p {
-            break
-        }
-        p = p.Origin()
-    }
-    return rt.Str { v: 0 }
-}
-
-// serialRuntime returns the qualified name of the serializer object name
-// of kotlinx.serialization's runtime, kotlinx.serialization.internal.name,
-// or "" if the runtime on the class path doesn't have it.
-@overflow(wrap)
-pub fn CheckerPtr.serialRuntime(c: check.CheckerPtr, name: rt.Str) -> rt.Str needs { rt.Go } {
-    if c.u().ext().class(rt.text("kotlinx/serialization/internal/").concat(name)).is_nil() {
-        return rt.Str { v: 0 }
-    }
-    return rt.text("kotlinx.serialization.internal.").concat(name)
-}
-
-// serialTypeArg returns the Kotlin of the serializer of type t's type
-// argument i, written in ref (or nil): of a projection's type, and of Any?
-// for a star, as the plugin takes them. It returns "" if kc knows none,
-// with c.serialMissing set for Any and a star, which kotlinc reports.
-@overflow(wrap)
-pub fn CheckerPtr.serialTypeArg(c: check.CheckerPtr, t: types.Type, i: i64, r#scope: rt.Map<types.TypeParamSymPtr, rt.Str>, ctx: check.SerialFileContextPtr, ref: syntax.TypeRefPtr) -> rt.Str needs { rt.Go } {
-    if t.A.is_nil() || i >= types.ArgsPtr.Len(t.A) {
-        return rt.Str { v: 0 }
-    }
-    let at = types.ArgsPtr.Get(t.A, i).T
-    if types.ArgsPtr.Get(t.A, i).V == types.Star {
-        at = types.Type.Nullable(types.AnyType)
-    }
-    let s = c.serialSerializerAt(at.NonNull(), r#scope, ctx, check.refArg(ref, t, i), rt.Slice<syntax.Annotation> {})
-    if rt.Str.eq(s, rt.Str { v: 0 }) {
-        if (at.K == types.Any || c.serialNotFound(at)) && c.serialMissing().is_nil() && !ref.is_nil() && ref.Args().len() == types.ArgsPtr.Len(t.A) {
-            c.set_serialMissing(check.SerialMissingPtr.new_(check.SerialMissing { p: ref.Args().at(i).P(), t: at }))
-        }
-        return rt.Str { v: 0 }
-    }
-    return check.serialNullable(at, s)
-}
-
-// serialPolymorphicArgs reports whether kc knows a serializer of each of
-// the type arguments of t, a generic interface written polymorphically,
-// written in ref (or nil): its PolymorphicSerializer takes none, but
-// kotlinc's plugin reports SERIALIZER_NOT_FOUND for one it finds none
-// for, as c.serialMissing then records. It skips star projections and
-// type parameters, as kotlinc's plugin does.
-@overflow(wrap)
-pub fn CheckerPtr.serialPolymorphicArgs(c: check.CheckerPtr, t: types.Type, r#scope: rt.Map<types.TypeParamSymPtr, rt.Str>, ctx: check.SerialFileContextPtr, ref: syntax.TypeRefPtr) -> bool needs { rt.Go } {
-    if t.A.is_nil() {
-        return true
-    }
-    let items = types.ArgsPtr.List(t.A)
-    for i in 0i64..items.len() {
-        let a = items.at(i)
-        if a.V == types.Star || a.T.K == types.TypeParam {
-            continue
-        }
-        if rt.Str.eq(c.serialTypeArg(t, i, r#scope, ctx, ref), rt.Str { v: 0 }) {
-            return false
-        }
-    }
-    return true
-}
-
-@overflow(wrap)
-pub fn enumSerializer(name: rt.Str, fq: rt.Str, names: rt.Slice<rt.Str>) -> rt.Str needs { rt.Go } {
-    let frame_ = rt.frame(12)
-    defer { rt.unframe(frame_) }
-    if names.is_nil() {
-        return display.format(rt.text("kotlinx.serialization.internal.createSimpleEnumSerializer(%s, %s.values())"), rt.slice_at<rt.Iface>(frame_.at, [bridge.text(check.kotlinString(name)), bridge.text(fq)]))
-    }
-    let nulls = rt.Str.trim_suffix(characters.repeat(rt.text("null, "), names.len()), rt.text(", "))
-    return display.format(rt.text("kotlinx.serialization.internal.createAnnotatedEnumSerializer(%s, %s.values(), arrayOf<kotlin.String?>(%s), arrayOf<Array<kotlin.Annotation>?>(%s), null)"), rt.slice_at<rt.Iface>(frame_.at + 4, [bridge.text(check.kotlinString(name)), bridge.text(fq), bridge.text(rt.Str.join(names, rt.text(", "))), bridge.text(nulls)]))
-}
-
-// refArg returns the i-th type argument as written in ref, a type t, or
-// nil if ref doesn't write t's arguments.
-@overflow(wrap)
-pub fn refArg(ref: syntax.TypeRefPtr, t: types.Type, i: i64) -> syntax.TypeRefPtr needs { rt.Go } {
-    if ref.is_nil() || t.A.is_nil() || ref.Args().len() != types.ArgsPtr.Len(t.A) || i >= ref.Args().len() {
-        return syntax.TypeRefPtr {}
-    }
-    return ref.Args().at(i).Type()
-}
-
-// serializerTypeArgs returns the type arguments, <String>, that make
-// generic serializer class cls a serializer of type t: those that its
-// KSerializer<X>'s X takes to be t. It returns "" if kc can't find them.
-@overflow(wrap)
-pub fn CheckerPtr.serializerTypeArgs(c: check.CheckerPtr, cls: types.ClassSymPtr, t: types.Type) -> rt.Str needs { rt.Go } {
-    let (x, ok) = c.serializedType(cls)
-    if !ok {
-        return rt.Str { v: 0 }
-    }
-    let sol = rt.Map.make<types.TypeParamSymPtr, types.Type>(0)
-    if !check.CheckerPtr_serializerTypeArgs_step(cls, sol, x, t) {
-        return rt.Str { v: 0 }
-    }
-    let args = { let t4_ = cls.TypeParams().len(); rt.Slice.make<rt.Str>(t4_, t4_) }
-    let items = cls.TypeParams()
-    for i in 0i64..items.len() {
-        let tp = items.at(i)
-        let (at, ok) = sol.get2(tp)
-        if !ok {
-            return rt.Str { v: 0 }
-        }
-        let (t6_, t7_) = check.kotlinTypeOf(at, true)
-        args.set(i, t6_)
-        ok = t7_
-        if !ok {
-            return rt.Str { v: 0 }
-        }
-    }
-    return rt.text("<").concat(rt.Str.join(args, rt.text(", "))).concat(rt.text(">"))
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_serializerTypeArgs_step(cls: types.ClassSymPtr, sol: rt.Map<types.TypeParamSymPtr, types.Type>, x: types.Type, t: types.Type) -> bool needs { rt.Go } {
-    let t = t
-    if (x.K == types.TypeParam && { let t2_ = x.Param(); (cls.TypeParams().index_of(t2_, { a, b => a == b }) >= 0) }) {
-        if x.N {
-            t = t.NonNull()
-        }
-        let (prev, ok) = sol.get2(x.Param())
-        if ok {
-            return rt.Str.eq(prev.String(), t.String())
-        }
-        sol.set(x.Param(), t)
-        return true
-    } else if x.K == types.Class {
-        if t.K != types.Class || t.C != x.C || x.A.is_nil() != t.A.is_nil() || (!x.A.is_nil() && types.ArgsPtr.Len(x.A) != types.ArgsPtr.Len(t.A)) {
-            return false
-        }
-        if x.A.is_nil() {
-            return true
-        }
-        let items = types.ArgsPtr.List(x.A)
-        for i in 0i64..items.len() {
-            let a = items.at(i)
-            let b = types.ArgsPtr.Get(t.A, i)
-            if a.V == types.Star || b.V == types.Star || (!check.CheckerPtr_serializerTypeArgs_step(cls, sol, a.T, b.T)) {
-                return false
-            }
-        }
-        return true
-    }
-    return x.K == t.K
-}
-
-// serializedType returns the type that serializer class cls serializes, X
-// of its KSerializer<X>, of cls's own type parameters.
-@overflow(wrap)
-pub fn CheckerPtr.serializedType(c: check.CheckerPtr, cls: types.ClassSymPtr) -> (types.Type, bool) needs { rt.Go } {
-    let ks = c.u().ext().class(rt.text("kotlinx/serialization/KSerializer"))
-    if ks.is_nil() {
-        return (types.Type {}, false)
-    }
-    let (st, ok) = c.asSuper(cls.This(), ks)
-    if (!ok) || st.A.is_nil() || types.ArgsPtr.Len(st.A) != 1 || types.ArgsPtr.Get(st.A, 0).V == types.Star {
-        return (types.Type {}, false)
-    }
-    return (types.ArgsPtr.Get(st.A, 0).T, true)
-}
-
-// serialFuncClassLiteral returns the class literal of the JVM interface
-// of function type t, as kotlinc's plugin's code names it:
-// kotlin.jvm.functions.FunctionN of its N parameters, with its contexts
-// and receiver, and a suspend function's continuation, or FunctionN past
-// types.MaxArity. It is cast to a KClass of t, which the serializers made
-// of it then serialize: to the checker, a suspend function isn't the
-// FunctionN+1 it is on the JVM, nor an Array<() -> Unit> an
-// Array<Function0<*>>. It returns "" for a composable function type,
-// whose interface the Compose plugin gives more parameters.
-@overflow(wrap)
-pub fn serialFuncClassLiteral(t: types.Type) -> rt.Str needs { rt.Go } {
-    if t.IsComposableFunc() {
-        return rt.Str { v: 0 }
-    }
-    let (typ, ok) = check.kotlinTypeOf(t.NonNull(), true)
-    if !ok {
-        return rt.Str { v: 0 }
-    }
-    let n = types.ArgsPtr.Len(t.A) - 1
-    if t.IsSuspendFunc() {
-        n += 1
-    }
-    let cls = rt.text("FunctionN")
-    if n <= 22 {
-        cls = rt.text("Function").concat(rt.Str.from_i64(n))
-    }
-    return rt.text("(kotlin.jvm.functions.").concat(cls).concat(rt.text("::class as kotlin.reflect.KClass<")).concat(typ).concat(rt.text(">)"))
-}
-
-// serialAnno reports whether annotation a is kotlinx.serialization's
-// annotation name, as the file names it.
-@overflow(wrap)
-pub fn CheckerPtr.serialAnno(c: check.CheckerPtr, a: syntax.Annotation, name: rt.Str) -> bool needs { rt.Go } {
-    return c.pluginAnno(a, rt.text("kotlinx.serialization"), name)
-}
-
-// withClass returns the class that name, the S of
-// @Serializable(with = S::class), names in the file, or nil.
-@overflow(wrap)
-pub fn CheckerPtr.withClass(c: check.CheckerPtr, name: rt.Str, pos: syntax.Pos) -> types.ClassSymPtr needs { rt.Go } {
-    let cls = c.classRef(check.qualifiedExpr(name, pos))
-    if !cls.is_nil() {
-        cls.Ensure()
-    }
-    return cls
-}
-
-// substTypeRef returns ref, the right side of a typealias, with the uses
-// of its type parameters replaced with args, their arguments as written,
-// with the annotations of both: nil for a star projection.
-@overflow(wrap)
-pub fn substTypeRef(ref: syntax.TypeRefPtr, args: rt.Map<rt.Str, syntax.TypeRefPtr>) -> syntax.TypeRefPtr needs { rt.Go } {
-    if ref.is_nil() {
-        return syntax.TypeRefPtr {}
-    }
-    let (a, ok) = args.get2(ref.Name())
-    if ok && ref.Args().is_nil() && ref.Ret().is_nil() && ref.Outer().is_nil() {
-        if a.is_nil() {
-            return syntax.TypeRefPtr {}
-        }
-        let cp = syntax.TypeRefPtr.new_(a.get_())
-        cp.set_Annotations(cp.Annotations().sub3(0, cp.Annotations().len(), cp.Annotations().len()).push_all(ref.Annotations()))
-        return cp
-    }
-    if ref.Args().is_nil() {
-        return ref
-    }
-    let cp = syntax.TypeRefPtr.new_(ref.get_())
-    cp.set_Args({ let t1_ = ref.Args().len(); rt.Slice.make<syntax.TypeArgPtr>(t1_, t1_) })
-    let items = ref.Args()
-    for i in 0i64..items.len() {
-        let a = items.at(i)
-        let na = syntax.TypeArgPtr.new_(a.get_())
-        na.set_Type(check.substTypeRef(a.Type(), args))
-        if !a.Type().is_nil() && na.Type().is_nil() {
-            na.set_Variance(types.Star)
-        }
-        cp.Args().set(i, na)
-    }
-    return cp
-}
-
-// serializerCtorError reports serializer class cls, which a property's
-// @Serializable(with = cls::class), at p, names for the values of type t,
-// if the plugin can't call its primary constructor: kotlinc's
-// CUSTOM_SERIALIZER_PARAM_ILLEGAL_COUNT if it takes neither no parameters
-// nor one for each of t's type arguments, and
-// CUSTOM_SERIALIZER_PARAM_ILLEGAL_TYPE if one of those isn't a
-// KSerializer. It reports whether it reported cls.
-@overflow(wrap)
-pub fn CheckerPtr.serializerCtorError(c: check.CheckerPtr, cls: types.ClassSymPtr, t: types.Type, p: syntax.Pos) -> bool needs { rt.Go } {
-    let frame_ = rt.frame(16)
-    defer { rt.unframe(frame_) }
-    cls.Ensure()
-    if cls.Object() || cls.Ctor().is_nil() {
-        return false
-    }
-    let k = 0i64
-    if t.K == types.Class && !t.A.is_nil() {
-        k = types.ArgsPtr.Len(t.A)
-    }
-    let f = cls.Ctor()
-    if f.Params().len() == 0 {
-        return false
-    }
-    // As kotlinc names them: the serializer, BoxSer<*>, and the type it
-    // serializes, of its own type parameters, Box<T (of class BoxSer<T>)>.
-    let name = cls.DisplayName()
-    let n = cls.TypeParams().len()
-    if n > 0 {
-        name = name.concat(rt.text("<").concat(rt.Str.trim_suffix(characters.repeat(rt.text("*, "), n), rt.text(", "))).concat(rt.text(">")))
-    }
-    let of = t.String()
-    let (x, ok) = c.serializedType(cls)
-    if ok {
-        of = check.ownedTypeStringDeep(x)
-    }
-    if f.Params().len() != k {
-        let want = rt.text("no parameters")
-        if k > 0 {
-            want = want.concat(display.format(rt.text(" or %d,"), rt.slice_at<rt.Iface>(frame_.at, [bridge.integer(k)])))
-        }
-        c.errorf(p, rt.text("CUSTOM_SERIALIZER_PARAM_ILLEGAL_COUNT"), rt.text("custom serializer '%s' cannot be used for '%s' since it has an invalid number of parameters in the primary constructor: expected %s but has %d parameters"), rt.slice_at<rt.Iface>(frame_.at + 2, [bridge.text(name), bridge.text(of), bridge.text(want), bridge.integer(f.Params().len())]))
-        return true
-    }
-    let ks = c.u().ext().class(rt.text("kotlinx/serialization/KSerializer"))
-    let items = f.Params()
-    for index in 0i64..items.len() {
-        let prm = items.at(index)
-        if ks.is_nil() {
-            break
-        }
-        let (_, ok) = c.asSuper(prm.Type().NonNull(), ks)
-        if (!ok) || prm.Type_K() != types.Class {
-            c.errorf(p, rt.text("CUSTOM_SERIALIZER_PARAM_ILLEGAL_TYPE"), rt.text("custom serializer '%s' cannot be used for '%s'. The type of parameter '%s' in the serializer's primary constructor must be 'KSerializer'."), rt.slice_at<rt.Iface>(frame_.at + 10, [bridge.text(name), bridge.text(of), bridge.text(prm.Name())]))
-            return true
-        }
-    }
-    return false
-}
-
-// ownedTypeStringDeep is ownedTypeString of t's type arguments too, as
-// kotlinc's diagnostics render them: Map<String, V (of class S<V>)>.
-@overflow(wrap)
-pub fn ownedTypeStringDeep(t: types.Type) -> rt.Str needs { rt.Go } {
-    if t.K != types.Class || t.A.is_nil() || t.IsFunc() {
-        return check.ownedTypeString(t)
-    }
-    let args = { let t1_ = types.ArgsPtr.Len(t.A); rt.Slice.make<rt.Str>(t1_, t1_) }
-    let items = types.ArgsPtr.List(t.A)
-    for i in 0i64..items.len() {
-        let a = items.at(i)
-        match a.V {
-            types.Star => {
-                args.set(i, rt.text("*"))
-                continue
-            }
-            types.Inv => {
-            }
-            _ => {
-                args.set(i, types.Variance_String(a.V).concat(rt.text(" ")))
-            }
-        }
-        let t3_ = check.ownedTypeStringDeep(a.T)
-        args.set(i, args.at(i).concat(t3_))
-    }
-    let s = types.ClassSymPtr.DisplayName(t.C).concat(rt.text("<")).concat(rt.Str.join(args, rt.text(", "))).concat(rt.text(">"))
-    if t.N {
-        s = s.concat(rt.text("?"))
-    }
-    return s
-}
-
-// serialClassAnnotations returns the annotations of class cd: a local
-// class's are those written before it too, which the class doesn't have.
-@overflow(wrap)
-pub fn CheckerPtr.serialClassAnnotations(c: check.CheckerPtr, cd: syntax.ClassDeclPtr) -> rt.Slice<syntax.Annotation> needs { rt.Go } {
-    let (r#as, ok) = c.localSerialAnnos().get2(cd)
-    if ok {
-        return r#as
-    }
-    return cd.Annotations()
-}
-
-// serialInfoPushes returns the statements that add the annotations that
-// formats read to descriptor `$d`: an element's, annos, after the
-// element, and the class's, classAnnos.
-@overflow(wrap)
-pub fn serialInfoPushes(annos: rt.Slice<rt.Str>, classAnnos: rt.Slice<rt.Str>) -> rt.Str needs { rt.Go } {
-    let frame_ = rt.frame(4)
-    defer { rt.unframe(frame_) }
-    let b = text.Writer.create()
-    for index in 0i64..annos.len() {
-        let a = annos.at(index)
-        let _ = display.writef(rt.Iface { t: typeid.T_strings_BuilderPtr, d: b.h.to_u64() }, rt.text("`$$d`.pushAnnotation(%s)\n"), rt.slice_at<rt.Iface>(frame_.at, [bridge.text(a)]))
-    }
-    for index in 0i64..classAnnos.len() {
-        let a = classAnnos.at(index)
-        let _ = display.writef(rt.Iface { t: typeid.T_strings_BuilderPtr, d: b.h.to_u64() }, rt.text("`$$d`.pushClassAnnotation(%s)\n"), rt.slice_at<rt.Iface>(frame_.at + 2, [bridge.text(a)]))
-    }
-    return b.String()
-}
-
-// genericSubSerializer returns the serializer of generic subclass sub of
-// sealed class base, as the plugin writes it in base's serializer: of each
-// of sub's type parameters that base's type argument is, the serializer
-// of that argument, in base's scope, and of others a PolymorphicSerializer
-// of Any. It returns "" if kc knows none.
-@overflow(wrap)
-pub fn CheckerPtr.genericSubSerializer(c: check.CheckerPtr, sub: types.ClassSymPtr, base: types.ClassSymPtr, r#scope: rt.Map<types.TypeParamSymPtr, rt.Str>) -> rt.Str needs { rt.Go } {
-    let (st, _) = c.asSuper(sub.This(), base)
-    let args = { let t1_ = sub.TypeParams().len(); rt.Slice.make<rt.Str>(t1_, t1_) }
-    let items = sub.TypeParams()
-    for i in 0i64..items.len() {
-        let tp = items.at(i)
-        args.set(i, rt.text("kotlinx.serialization.PolymorphicSerializer(Any::class)"))
-        if st.A.is_nil() {
-            continue
-        }
-        let items = types.ArgsPtr.List(st.A)
-        for j in 0i64..items.len() {
-            let a = items.at(j)
-            if a.V != types.Star && a.T.K == types.TypeParam && (!a.T.N) && types.Type.Param(a.T) == tp && j < base.TypeParams().len() {
-                let s = check.serialScope_of(r#scope, base.TypeParams().at(j))
-                if !rt.Str.eq(s, rt.Str { v: 0 }) {
-                    args.set(i, s)
-                }
-                break
-            }
-        }
-    }
-    if syntax.node(sub.Decl()) is .ClassDecl(sd) && !sd.Serial().is_nil() && !sub.Nested().get(rt.text("$$serializer")).is_nil() {
-        return check.fqName(sub).concat(rt.text(".`$$serializer`(")).concat(rt.Str.join(args, rt.text(", "))).concat(rt.text(")"))
-    }
-    if c.hasGenericSerializerFun(sub) {
-        return check.fqName(sub).concat(rt.text(".serializer(")).concat(rt.Str.join(args, rt.text(", "))).concat(rt.text(")"))
-    }
-    return rt.Str { v: 0 }
-}
-
-// serialSerializer returns the Kotlin of a serializer of the values of
-// type t, which isn't nullable, as the plugin finds it, or "" if kc
-// doesn't know it.
-@overflow(wrap)
-pub fn CheckerPtr.serialSerializer(c: check.CheckerPtr, t: types.Type) -> rt.Str needs { rt.Go } {
-    return c.serialSerializerIn(t, rt.Map<types.TypeParamSymPtr, rt.Str> {})
-}
-
-// starType returns the class's type with star projections for its type
-// arguments, C<*, *>, or its name if it has none.
-@overflow(wrap)
-pub fn SerialInfoPtr.starType(r#in: check.SerialInfoPtr) -> rt.Str needs { rt.Go } {
-    if r#in.tparams().len() == 0 {
-        return r#in.fq()
-    }
-    let t1_ = r#in.tparams().len()
-    let t2_ = characters.repeat(rt.text("*, "), t1_)
-    let t3_ = rt.Str.trim_suffix(t2_, rt.text(", "))
-    return r#in.fq().concat(rt.text("<")).concat(t3_).concat(rt.text(">"))
-}
-
-@overflow(wrap)
-pub fn CheckerPtr.serialName(c: check.CheckerPtr, r#as: rt.Slice<syntax.Annotation>, name: rt.Str, owner: types.ClassSymPtr, site: check.AnnotSite) -> rt.Str needs { rt.Go } {
-    let frame_ = rt.frame(2)
-    defer { rt.unframe(frame_) }
-    let a = c.findSerial(r#as, rt.text("SerialName"))
-    if a.is_nil() {
-        return name
-    }
-    let (str, ok) = a.Str(rt.text("value"))
-    if ok {
-        return str
-    }
-    let arg = a.Arg(0, rt.text("value"))
-    if !arg.is_nil() {
-        let (key, ok) = c.serialNameConstant(owner, site, arg)
-        if ok {
-            return key
-        }
-    }
-    c.unsupported(a.P(), rt.text("serialization"), rt.text("cannot resolve the @SerialName constant of %s"), rt.slice_at<rt.Iface>(frame_.at, [bridge.text(name)]))
-    return name
-}
-
-// findSerial returns the annotation of a declaration that is
-// kotlinx.serialization's annotation name, or nil.
-@overflow(wrap)
-pub fn CheckerPtr.findSerial(c: check.CheckerPtr, r#as: rt.Slice<syntax.Annotation>, name: rt.Str) -> syntax.AnnotationPtr needs { rt.Go } {
-    let items = r#as
-    for i in 0i64..items.len() {
-        if rt.Str.eq(r#as.at(i).Target, rt.Str { v: 0 }) && c.serialAnno(r#as.at(i), name) {
-            return syntax.AnnotationPtr { h: rt.handle(r#as.addr(i)) }
-        }
-    }
-    return syntax.AnnotationPtr {}
-}
-
-// serialNameConstant resolves a constant reference in the same scope as
-// the annotation. A companion constant or nested object can hide a
-// top-level declaration. Check a fresh expression, as declAnnotations
-// will check the original annotation and report its diagnostics later.
-@overflow(wrap)
-pub fn CheckerPtr.serialNameConstant(c: check.CheckerPtr, owner: types.ClassSymPtr, site: check.AnnotSite, arg: syntax.AnnotationArgPtr) -> (rt.Str, bool) needs { rt.Go } {
-    let frame_ = rt.frame(16)
-    defer { rt.unframe(frame_) }
-    let mark_ = rt.defer_mark()
-    defer { rt.defer_end(mark_) }
-    let written = arg.X()
-    if owner.is_nil() || syntax.qualified_name(written).is_empty() {
-        return (rt.Str { v: 0 }, false)
-    }
-    let x = check.copy_checked_expression(written)
-    rt.defer_call(rt.Func.of(571, rt.Ptr.new<rt.Func>(c.startTrial()).h))
-    let saved = c.lookupCls()
-    rt.defer_call(rt.Func.of(572, rt.Ptr.at<(check.CheckerPtr, types.ClassSymPtr)>(frame_.at, (c, saved)).h))
-    c.set_lookupCls(check.annotationScope(owner, saved, site))
-    c.set_state(check.State { r#scope: check.ScopePtr.new_(check.Scope {}), staticCls: check.annotationStatics(owner, site) })
-    let this = check.annotationThis(owner, site)
-    if !this.is_nil() {
-        let t2_ = this
-        let t3_ = check.newThis(this)
-        let t4_ = types.ClassSymPtr {}
-        c.set_cls(t2_)
-        c.set_this(t3_)
-        c.set_staticCls(t4_)
-        c.inAnon(this)
-    }
-    let (_, ok) = c.annotationElem(x, types.StringType)
-    if !ok {
-        return (rt.Str { v: 0 }, false)
-    }
-    return check.constString(({ let t5_ = syntax.IdentPtr { h: frame_.at + 1 }; t5_.set_(syntax.Ident { Sym: check.constantRef(x) }); t5_ }).as_node(), 0)
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_serialNameConstant_go1(env: u32) needs { rt.Go } {
-    let t1_ = (rt.Ptr<rt.Func> { h: env }).get()
-    gen.call(t1_)
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_serialNameConstant_f2(env: u32) needs { rt.Go } {
-    let (c, saved) = (rt.Ptr<(check.CheckerPtr, types.ClassSymPtr)> { h: env }).get()
-    c.set_lookupCls(saved)
-}
-
-// readSerialFileAnnotations is serialFileAnnotations, which reads them once.
-@overflow(wrap)
-pub fn CheckerPtr.readSerialFileAnnotations(c: check.CheckerPtr) -> bool needs { rt.Go } {
-    let frame_ = rt.frame(6)
-    defer { rt.unframe(frame_) }
-    c.set_serialFile(check.SerialFileContextPtr {})
-    let items = c.file().Annotations()
-    for index in 0i64..items.len() {
-        let a = items.at(index)
-        let using = c.serialAnno(a, rt.text("UseSerializers"))
-        if (!using) && (!c.serialAnno(a, rt.text("UseContextualSerialization"))) {
-            continue
-        }
-        if c.serialFile().is_nil() {
-            c.set_serialFile(check.SerialFileContextPtr.new_(check.SerialFileContext { using: rt.Map.make<types.ClassSymPtr, types.ClassSymPtr>(0), contextual: rt.Map.make<types.ClassSymPtr, bool>(0) }))
-        }
-        let items = a.Args
-        for index in 0i64..items.len() {
-            let arg = items.at(index)
-            let cls = c.classLitArg(arg, a.P)
-            if cls.is_nil() {
-                c.unsupported(a.P, rt.text("serialization"), rt.text("@%s's arguments must be class literals"), rt.slice_at<rt.Iface>(frame_.at, [bridge.text(a.Name)]))
-                return false
-            }
-            if !using {
-                c.serialFile().contextual().set(cls, true)
-                continue
-            }
-            // The class a serializer serializes: of X of its KSerializer<X>,
-            // Box of a generic BoxSer<T> : KSerializer<Box<T>>, whose
-            // constructor takes the serializers of a Box's type arguments
-            // (withSerializerOf). kotlinc fails on one whose X is a type
-            // parameter.
-            let of: types.ClassSymPtr = types.ClassSymPtr {}
-            let (x, ok) = c.serializedType(cls)
-            if ok {
-                x = x.NonNull()
-                match x.K {
-                    types.Class => {
-                        of = x.C
-                    }
-                    types.Any => {
-                        of = c.u().ext().class(rt.text("java/lang/Object"))
-                    }
-                    _ => {}
-                }
-            }
-            if of.is_nil() {
-                c.unsupported(a.P, rt.text("serialization"), rt.text("@%s of %s is not supported"), rt.slice_at<rt.Iface>(frame_.at + 2, [bridge.text(a.Name), bridge.text(check.fqName(cls))]))
-                return false
-            }
-            c.serialFile().using().set(of, cls)
-        }
-    }
-    return true
-}
-
-// classLitArg returns the class that an annotation's argument, X::class,
-// names, or nil.
-@overflow(wrap)
-pub fn CheckerPtr.classLitArg(c: check.CheckerPtr, arg: syntax.AnnotationArg, p: syntax.Pos) -> types.ClassSymPtr needs { rt.Go } {
-    let name = syntax.class_literal(arg.X)
-    if name.is_empty() {
-        return types.ClassSymPtr {}
-    }
-    let cls = c.classRef(check.qualifiedExpr(name, p))
-    if cls.is_nil() && (name.is("Any") || name.is("kotlin.Any")) {
-        // Any, which isn't a class to the checker, as java.lang.Object.
-        cls = c.u().ext().class(rt.text("java/lang/Object"))
-    }
-    if !cls.is_nil() {
-        cls.Ensure()
-    }
-    return cls
-}
-
-// serializerOf sets the serializer that call x of f is, if f is
-// kotlinx.serialization's serializer<T>() and kc knows the serializer of
-// T: as with the plugin, which replaces the call, it needs no lookup when
-// the program runs, which a Java class's @Serializable(with) needs.
-@overflow(wrap)
-pub fn CheckerPtr.serializerOf(c: check.CheckerPtr, x: syntax.CallPtr, f: types.FunSymPtr) needs { rt.Go } {
-    if !f.Name().is("serializer") || f.Ext() || !f.Owner().is_nil() || f.Params().len() != 0 || x.Reified().len() != 1 || !f.Facade().is("kotlinx/serialization/SerializersKt") {
-        return
-    }
-    x.set_Value(c.knownSerializer(x.P(), x.Reified().at(0)))
-}
-
-// reifiedSerializers sets x.Serializers, if f is an inline function,
-// whose serializer<T>() calls kc replaces when it copies them: those of
-// a library's bytecode, and those of the program's function, also in the
-// inline functions it passes T on to.
-@overflow(wrap)
-pub fn CheckerPtr.reifiedSerializers(c: check.CheckerPtr, x: syntax.CallPtr, f: types.FunSymPtr) needs { rt.Go } {
-    if (!c.u().serialization()) || !x.Value().is_nil() {
-        return
-    }
-    let items = f.TypeParams()
-    for i in 0i64..items.len() {
-        let tp = items.at(i)
-        if (!tp.Reified()) || i >= x.Reified().len() {
-            continue
-        }
-        let v = c.knownSerializer(x.P(), x.Reified().at(i))
-        if !v.is_nil() {
-            if x.Serializers().is_nil() {
-                x.set_Serializers(rt.Map.make<rt.Str, syntax.Node>(0))
-            }
-            x.Serializers().set(tp.Name(), v)
-        }
-    }
-}
-
-// knownSerializer returns the checked expression of the serializer of
-// type t that the plugin finds, or nil.
-@overflow(wrap)
-pub fn CheckerPtr.knownSerializer(c: check.CheckerPtr, p: syntax.Pos, t: types.Type) -> syntax.Node needs { rt.Go } {
-    if t.HasParams() || t.HasVars() {
-        return syntax.Node {}
-    }
-    let s = c.serialSerializer(t.NonNull())
-    if rt.Str.eq(s, rt.Str { v: 0 }) {
-        return syntax.Node {}
-    }
-    let t1_ = check.serialNullable(t, s)
-    let (members, err) = check.parseMembers(c.file().Path(), p, rt.text("val x = ").concat(t1_).concat(rt.text("\n")))
-    if !err.is_nil() {
-        return syntax.Node {}
-    }
-    let v = syntax.PropDeclPtr.expect(members.at(0)).Init()
-    let n = c.errs().len()
-    let _ = c.expr(v, check.noWant)
-    if c.errs().len() > n {
-        c.set_errs(c.errs().sub(0, n))
-        return syntax.Node {}
-    }
-    return v
-}
-
-@overflow(wrap)
-pub fn CheckerPtr.enumEntryNames(c: check.CheckerPtr, cd: syntax.ClassDeclPtr) -> rt.Slice<rt.Str> needs { rt.Go } {
-    let names: rt.Slice<rt.Str> = rt.Slice<rt.Str> {}
-    let items = cd.Entries()
-    for i in 0i64..items.len() {
-        let e = items.at(i)
-        if c.findSerial(e.Annotations(), rt.text("SerialName")).is_nil() {
-            continue
-        }
-        if names.is_nil() {
-            names = { let t2_ = cd.Entries().len(); rt.Slice.make<rt.Str>(t2_, t2_) }
-            let items = names
-            for j in 0i64..items.len() {
-                names.set(j, rt.text("null"))
-            }
-        }
-        names.set(i, check.kotlinString(c.serialName(e.Annotations(), e.Name(), cd.Sym(), check.enumEntrySite())))
-    }
-    return names
-}
-
-// metaSerializable returns the qualified names of the program's annotation
-// classes annotated @MetaSerializable, which stand for @Serializable on the
-// classes they annotate. It reads the syntax, as the files declare their
-// classes before any annotation resolves. As kotlinc, it reports one
-// nested in a class.
-@overflow(wrap)
-pub fn metaSerializable(checkers: rt.Slice<check.CheckerPtr>) -> rt.Map<rt.Str, bool> needs { rt.Go } {
-    let metas = rt.Map.make<rt.Str, bool>(0)
-    for index in 0i64..checkers.len() {
-        let c = checkers.at(index)
-        let prefix = rt.Str { v: 0 }
-        if !rt.Str.eq(c.file().Package(), rt.Str { v: 0 }) {
-            prefix = c.file().Package().concat(rt.text("."))
-        }
-        check.metaSerializable_step(c, metas, c.file().Decls(), prefix, false)
-    }
-    return metas
-}
-
-@overflow(wrap)
-pub fn metaSerializable_step(c: check.CheckerPtr, metas: rt.Map<rt.Str, bool>, decls: rt.Slice<syntax.Node>, outer: rt.Str, nested: bool) needs { rt.Go } {
-    for index in 0i64..decls.len() {
-        let d = decls.at(index)
-        let (cd, ok) = syntax.ClassDeclPtr.narrow(d)
-        if !ok {
-            continue
-        }
-        let a = c.findSerial(cd.Annotations(), rt.text("MetaSerializable"))
-        if !a.is_nil() && cd.Annotation() {
-            if nested {
-                c.errorf(a.P(), rt.text("META_SERIALIZABLE_NOT_APPLICABLE"), rt.text("@MetaSerializable annotation can be used only on top-level annotation classes."), rt.Slice<rt.Iface> {})
-            } else {
-                metas.set(outer.concat(cd.Name()), true)
-            }
-        }
-        check.metaSerializable_step(c, metas, cd.Members(), outer.concat(cd.Name()).concat(rt.text(".")), true)
-    }
-}
-
-// serialization declares the plugin's members of the file's classes
-// annotated @Serializable, if kc compiles with the plugin.
-@overflow(wrap)
+/// A class that the plugin serializes, with the declarations whose bodies follow.
+@derive(Copy)
+struct SerialClass {
+    class: syntax.ClassDeclPtr
+    /// In the code of the plugin.
+    name: rt.Str
+    /// In the format.
+    serial_name: rt.Str
+    shape: plugins.serialization.Shape
+    /// See `plugins.serialization.Target`.
+    keep: bool
+    write_self: syntax.FunDeclPtr = syntax.FunDeclPtr {}
+    /// `$serializer`
+    generated: syntax.ClassDeclPtr = syntax.ClassDeclPtr {}
+    /// What makes the serializer if the plugin has to know the subclasses or the
+    /// annotations for it: a property that keeps it, or the function itself.
+    lazy: syntax.PropDeclPtr = syntax.PropDeclPtr {}
+    function: syntax.FunDeclPtr = syntax.FunDeclPtr {}
+    /// Sets the descriptor that a generic class keeps.
+    descriptor: syntax.InitBlockPtr = syntax.InitBlockPtr {}
+    /// Of each property that is serialized: a copy of its default value, or nil, and
+    /// when it is written then.
+    defaults: rt.Slice<syntax.Node> = rt.Slice<syntax.Node> {}
+    encode: rt.Slice<plugins.serialization.Encode> = rt.Slice<plugins.serialization.Encode> {}
+}
+
+fn SerialClass.target(s: SerialClass) -> plugins.serialization.Target needs { rt.Go } {
+    plugins.serialization.Target { name: s.name.to_str(), type_params: param_names(s.class), shape: s.shape, keep: s.keep }
+}
+
+priv fn param_names(class: syntax.ClassDeclPtr) -> Vec<str> needs { rt.Go } {
+    let names: Vec<str> = []
+    for i in 0i64..class.TypeParams().len() { names.push(class.TypeParams().at(i).Name().to_str()) }
+    names
+}
+
+/// Declares the plugin's members in the file's `@Serializable` classes.
 pub fn CheckerPtr.serialization(c: check.CheckerPtr) needs { rt.Go } {
-    if !c.u().serialization() {
-        return
-    }
-    let prefix = rt.Str { v: 0 }
-    if !rt.Str.eq(c.file().Package(), rt.Str { v: 0 }) {
-        prefix = c.file().Package().concat(rt.text("."))
-    }
-    let seen = rt.Map.make<syntax.ClassDeclPtr, bool>(0)
-    check.CheckerPtr_serialization_step(seen, c, c.file().Decls(), prefix, syntax.ClassDeclPtr {})
-    c.serialLocals(prefix)
+    if !c.u().serialization() { return }
+    let prefix = c.package_prefix()
+    c.serialize_classes(c.file().Decls(), prefix, syntax.ClassDeclPtr {})
+    c.serialize_locals(prefix)
 }
 
-@overflow(wrap)
-pub fn CheckerPtr_serialization_step(seen: rt.Map<syntax.ClassDeclPtr, bool>, c: check.CheckerPtr, decls: rt.Slice<syntax.Node>, outer: rt.Str, parent: syntax.ClassDeclPtr) needs { rt.Go } {
-    let frame_ = rt.frame(2)
-    defer { rt.unframe(frame_) }
-    for index in 0i64..decls.len() {
-        let d = decls.at(index)
-        let (cd, ok) = syntax.ClassDeclPtr.narrow(d)
-        if !ok {
-            continue
-        }
-        seen.set(cd, true)
-        let name = outer.concat(cd.Name())
-        check.CheckerPtr_serialization_step(seen, c, cd.Members(), name.concat(rt.text(".")), cd)
-        let keep = c.findSerial(cd.Annotations(), rt.text("KeepGeneratedSerializer"))
-        if c.serialInner(cd, cd.Annotations()) {
-        } else if !keep.is_nil() && (check.customSerializer(cd).is_empty() || c.serialAnnotated(cd.Annotations())) {
-            c.errorf(keep.P(), rt.text("KEEP_SERIALIZER_ANNOTATION_USELESS"), rt.text("@KeepGeneratedSerializer annotation has no effect, it is only allowed on classes marked with @Serializable(CustomSerializer::class)."), rt.Slice<rt.Iface> {})
-        } else if !keep.is_nil() {
-            if c.keepSerializer(cd, cd.Annotations()) {
-                c.serialClass(cd, name, true)
+/// `outer` is the qualified name of the package or class that declares them, and a dot.
+priv fn CheckerPtr.serialize_classes(c: check.CheckerPtr, decls: rt.Slice<syntax.Node>, outer: str, parent: syntax.ClassDeclPtr) needs { rt.Go } {
+    for i in 0i64..decls.len() {
+        let (class, ok) = syntax.ClassDeclPtr.narrow(decls.at(i))
+        if !ok { continue }
+        let name = "$outer${class.Name().to_str()}"
+        c.serialize_classes(class.Members(), "$name.", class)
+        let annotations = class.Annotations()
+        if c.refuse_inner(class, annotations) { continue }
+        let is_plain = c.is_serializable(annotations)
+        let keep = c.find_serial(annotations, "KeepGeneratedSerializer")
+        if !keep.is_nil() {
+            if is_plain || customSerializer(class).is_empty() {
+                c.refuse_keep(keep)
+            } else if c.keeps_serializer(class, annotations) {
+                c.serialize_class(class, name, true)
             }
-        } else if cd.Companion() && c.serialAnnotated(cd.Annotations()) && (c.serialAnnotated(parent.Annotations()) || !check.customSerializer(parent).is_empty()) {
-            // A companion is serialized as an object, whose
-            // serializer() would be its class's.
-            c.errorf(c.serializableAnnotation(cd.Annotations()).P(), rt.text("COMPANION_OBJECT_IS_SERIALIZABLE_INSIDE_SERIALIZABLE_CLASS"), rt.text("this class is a companion object for a @Serializable class %s. Companion objects of serializable classes cannot be serializable with other serializers, because this may lead to runtime errors and incorrect results. The only case where this is allowed is when both class %[1]s and its companion have the same serializer specified in the @Serializable(with = ...) annotation. See https://youtrack.jetbrains.com/issue/KT-70110 for details."), rt.slice_at<rt.Iface>(frame_.at, [bridge.text(parent.Name())]))
-        } else if c.serialAnnotated(cd.Annotations()) {
-            c.serialClass(cd, name, false)
-        }
-    }
-}
-
-// serialInner reports inner class cd, whose annotations are as, if one of
-// them makes it serializable: @Serializable, with a serializer of its own
-// too, or one that is @MetaSerializable. kotlinc's plugin reports it as
-// INNER_CLASSES_NOT_SUPPORTED, as the serializer couldn't make one
-// without an outer instance. It reports whether it reported cd.
-@overflow(wrap)
-pub fn CheckerPtr.serialInner(c: check.CheckerPtr, cd: syntax.ClassDeclPtr, r#as: rt.Slice<syntax.Annotation>) -> bool needs { rt.Go } {
-    if !cd.Inner() {
-        return false
-    }
-    let a = c.serializableAnnotation(r#as)
-    if a.is_nil() {
-        return false
-    }
-    c.errorf(a.P(), rt.text("INNER_CLASSES_NOT_SUPPORTED"), rt.text("inner serializable classes (with a reference to outer this) are not supported. Remove the @Serializable annotation or the 'inner' keyword."), rt.Slice<rt.Iface> {})
-    return true
-}
-
-// serialAnnotated reports whether annotations as, a class's, have
-// @Serializable, without a serializer of its own (serializableWith
-// declares those), or else an annotation that is @MetaSerializable, which
-// stands for @Serializable.
-@overflow(wrap)
-pub fn CheckerPtr.serialAnnotated(c: check.CheckerPtr, r#as: rt.Slice<syntax.Annotation>) -> bool needs { rt.Go } {
-    let items = r#as
-    for index in 0i64..items.len() {
-        let a = items.at(index)
-        if rt.Str.eq(a.Target, rt.Str { v: 0 }) && c.serialAnno(a, rt.text("Serializable")) {
-            return a.Args.len() == 0
-        }
-    }
-    return !c.metaSerialAnnotation(r#as).is_nil()
-}
-
-// keepSerializer reports whether class cd, whose annotations are as and
-// which is annotated @Serializable(with = S::class), is annotated
-// @KeepGeneratedSerializer too, where the plugin keeps its serializer:
-// kotlinc reports it on an abstract or sealed class.
-@overflow(wrap)
-pub fn CheckerPtr.keepSerializer(c: check.CheckerPtr, cd: syntax.ClassDeclPtr, r#as: rt.Slice<syntax.Annotation>) -> bool needs { rt.Go } {
-    let keep = c.findSerial(r#as, rt.text("KeepGeneratedSerializer"))
-    if keep.is_nil() {
-        return false
-    }
-    if cd.Abstract() || cd.Sealed() || cd.Interface() || !c.findSerial(r#as, rt.text("Polymorphic")).is_nil() {
-        c.errorf(keep.P(), rt.text("KEEP_SERIALIZER_ANNOTATION_ON_POLYMORPHIC"), rt.text("@KeepGeneratedSerializer annotation is not applicable for abstract or sealed classes and interfaces."), rt.Slice<rt.Iface> {})
-        return false
-    }
-    return true
-}
-
-// serialClass declares the plugin's members of class cd annotated
-// @Serializable, whose qualified name is fq. If keep is set, the class is
-// annotated @Serializable(with = S::class) and @KeepGeneratedSerializer:
-// its serializer() returns an S, and its generatedSerializer() the
-// serializer the plugin makes, as it would for the class without S.
-@overflow(wrap)
-pub fn CheckerPtr.serialClass(c: check.CheckerPtr, cd: syntax.ClassDeclPtr, fq: rt.Str, keep: bool) needs { rt.Go } {
-    let frame_ = rt.frame(12)
-    defer { rt.unframe(frame_) }
-    let fq = fq
-    let annos = c.serialClassAnnotations(cd)
-    if cd.Annotation() {
-        c.errorf(cd.P(), rt.Str { v: 0 }, rt.text("annotation classes can't be @Serializable"), rt.Slice<rt.Iface> {})
-        return
-    } else if cd.Interface() && (!cd.Sealed()) {
-        // Polymorphic without it, as kotlinc's plugin reports.
-        let p = cd.P()
-        let a = c.serializableAnnotation(annos)
-        if !a.is_nil() {
-            p = a.P()
-        }
-        c.errorf(p, rt.text("SERIALIZABLE_ANNOTATION_IGNORED"), rt.text("the @Serializable annotation without arguments can be used only on sealed interfaces. Non-sealed interfaces are polymorphically serializable by default."), rt.Slice<rt.Iface> {})
-        return
-    } else if c.serialInner(cd, annos) {
-        return
-    }
-    let name = fq
-    // The plugin's code names the class by its qualified name, a local
-    // class by its name, which only its code and the code after it see.
-    if cd.Local() {
-        fq = cd.Name()
-    }
-    let r#in = check.SerialInfoPtr.new_(check.SerialInfo { cd: cd, fq: fq, name: name, keep: keep, local: cd.Local() })
-    let items = cd.TypeParams()
-    for index in 0i64..items.len() {
-        let tp = items.at(index)
-        r#in.set_tparams(r#in.tparams().push(tp.Name()))
-    }
-    if cd.Interface() {
-        // serialBodies writes the subclasses' serializers.
-        r#in.set_kind(check.serialInterface)
-        let members = c.serialCompanion(cd, r#in.serializerHead().concat(rt.text(" { throw java.lang.IllegalStateException() }\n")))
-        if !members.is_nil() {
-            r#in.set_serializer(syntax.FunDeclPtr.expect(members.at(0)))
-            r#in.serializer().set_Plugin(true)
-            check.copyTypeParams(cd, r#in.serializer().TypeParams())
-            c.u().serialInterfaces().set(cd, true)
-            c.set_serials(c.serials().push(r#in))
-        }
-        return
-    } else if cd.Enum() {
-        r#in.set_kind(check.serialEnum)
-        c.serialLazy(r#in, syntax.ClassDeclPtr {}, rt.text("throw java.lang.IllegalStateException()"))
-        c.set_serials(c.serials().push(r#in))
-        // for the annotations formats read
-        return
-    } else if cd.Object() {
-        r#in.set_kind(check.serialObject)
-        c.serialLazy(r#in, cd, rt.text("throw java.lang.IllegalStateException()"))
-        c.set_serials(c.serials().push(r#in))
-        return
-    } else if cd.Value() {
-        r#in.set_kind(check.serialValue)
-        c.serialValueClass(r#in)
-        return
-    } else if cd.Sealed() {
-        r#in.set_kind(check.serialSealed)
-    } else if cd.Abstract() {
-        r#in.set_kind(check.serialAbstract)
-    }
-    let serial = syntax.SerialPtr.new_(syntax.Serial { Name: name })
-    let items = cd.CtorParams()
-    for index in 0i64..items.len() {
-        let cp = items.at(index)
-        if !cp.IsProp() {
-            c.errorf(cp.P(), rt.text("PRIMARY_CONSTRUCTOR_PARAMETER_IS_NOT_A_PROPERTY"), rt.text("this class is not serializable automatically because it has primary constructor parameters that are not properties"), rt.Slice<rt.Iface> {})
-            return
-        }
-        if !c.findSerial(cp.Modifiers_Annotations(), rt.text("Transient")).is_nil() {
-            if cp.Default().is_nil() {
-                c.errorf(cp.P(), rt.text("TRANSIENT_MISSING_INITIALIZER"), rt.text("this property is marked as @Transient and therefore must have an initializing expression"), rt.Slice<rt.Iface> {})
-                return
-            }
-            continue
-        }
-        let t5_ = !cp.Default().is_nil() && c.findSerial(cp.Modifiers_Annotations(), rt.text("Required")).is_nil()
-        serial.set_Props(serial.Props().push(syntax.SerialPropPtr.new_(syntax.SerialProp { Name: cp.Name(), Param: cp, Optional: t5_ })))
-    }
-    let items = cd.Members()
-    for index in 0i64..items.len() {
-        let m = items.at(index)
-        let (pd, ok) = syntax.PropDeclPtr.narrow(m)
-        if !ok {
-            continue
-        }
-        let transient = !c.findSerial(pd.Annotations(), rt.text("Transient")).is_nil()
-        if !check.serialHasField(pd) {
-        } else if transient {
-            // A delegate's field, set always, and properties without
-            // fields of their own.
-            if pd.Init().is_nil() && (!pd.Lateinit()) {
-                c.errorf(pd.P(), rt.text("TRANSIENT_MISSING_INITIALIZER"), rt.text("this property is marked as @Transient and therefore must have an initializing expression"), rt.Slice<rt.Iface> {})
-                return
-            }
-        } else if pd.Init().is_nil() {
-            // Required, as it has no initializer to fall back on: a
-            // lateinit property, or one an init block or a constructor
-            // sets.
-            serial.set_Props(serial.Props().push(syntax.SerialPropPtr.new_(syntax.SerialProp { Name: pd.Name(), Prop: pd })))
-        } else {
-            // Its accessors, if it has its own, are called as the
-            // plugin's code calls them: write$Self reads it with its
-            // getter, and the synthetic constructor sets its field.
-            let t8_ = c.findSerial(pd.Annotations(), rt.text("Required"))
-            serial.set_Props(serial.Props().push(syntax.SerialPropPtr.new_(syntax.SerialProp { Name: pd.Name(), Prop: pd, Optional: t8_.is_nil() })))
-        }
-    }
-    let items = serial.Props()
-    for index in 0i64..items.len() {
-        let p = items.at(index)
-        let x: syntax.Node = syntax.Node {}
-        if p.Optional() {
-            x = check.copy_expression(p.Default())
-        }
-        r#in.set_defaults(r#in.defaults().push(x))
-        let t11_ = p.Annotations()
-        let t12_ = c.encodeDefault(t11_)
-        r#in.set_encode(r#in.encode().push(t12_))
-    }
-    // write$Self, internal in a final class, and the $serializer.
-    let src = text.Writer.create()
-    let vis = rt.Str { v: 0 }
-    if (!cd.Open()) && (!cd.Abstract()) && (!cd.Sealed()) {
-        vis = rt.text("internal ")
-    }
-    let typeSerials = rt.Str { v: 0 }
-    if r#in.tparams().len() > 0 {
-        typeSerials = rt.text(", ").concat(check.typeSerialParams(r#in.tparams()))
-    }
-    let _ = display.writef(rt.Iface { t: typeid.T_strings_BuilderPtr, d: src.h.to_u64() }, rt.text("%sfun `write$$Self`(output: kotlinx.serialization.encoding.CompositeEncoder, serialDesc: kotlinx.serialization.descriptors.SerialDescriptor%s) {}\n"), rt.slice_at<rt.Iface>(frame_.at, [bridge.text(vis), bridge.text(typeSerials)]))
-    if r#in.kind() == check.serialPlain {
-        let args = rt.Str { v: 0 }
-        if r#in.tparams().len() > 0 {
-            args = rt.text(", ").concat(check.typeSerialArgs(r#in.tparams().len()))
-        }
-        let serialize = rt.text("val `$$d` = descriptor\nval `$$c` = encoder.beginStructure(`$$d`)\nvalue.`write$$Self`(`$$c`, `$$d`").concat(args).concat(rt.text(")\n")).concat(rt.text("`$$c`.endStructure(`$$d`)\n"))
-        if r#in.tparams().len() > 0 {
-            let _ = src.WriteString(check.genericSerializerSrc(fq, r#in.tparams(), serialize))
-        } else {
-            let _ = src.WriteString(check.serializerObjectSrc(fq, serialize))
-        }
-    }
-    let t13_ = src.String()
-    let (members, err) = check.parseMembers(c.file().Path(), cd.P(), t13_)
-    if !err.is_nil() {
-        c.errorf(cd.P(), rt.Str { v: 0 }, rt.text("serialization: %v"), rt.slice_at<rt.Iface>(frame_.at + 4, [err]))
-        return
-    }
-    r#in.set_writeSelf(syntax.FunDeclPtr.expect(members.at(0)))
-    let t14_ = r#in.writeSelf()
-    let t15_ = r#in.writeSelf()
-    let t16_ = true
-    let t17_ = true
-    t14_.set_Plugin(t16_)
-    t15_.set_SelfStatic(t17_)
-    if r#in.kind() == check.serialPlain {
-        r#in.set_ser(syntax.ClassDeclPtr.expect(members.at(1)))
-        r#in.ser().set_Synthetic(true)
-        if r#in.tparams().len() > 0 {
-            check.copyTypeParams(cd, r#in.ser().TypeParams())
-        }
-        let items = r#in.ser().Members()
-        for index in 0i64..items.len() {
-            let m = items.at(index)
-            match syntax.node(m) {
-                .FunDecl(m) => {
-                    m.set_Plugin(true)
-                }
-                .PropDecl(m) => {
-                    // typeSerial0 and on, which metadata doesn't list.
-                    m.set_Plugin(rt.Str.has_prefix(m.Name(), rt.text("typeSerial")))
-                }
-                _ => {}
+        } else if is_plain {
+            if class.Companion() && (c.is_serializable(parent.Annotations()) || !customSerializer(parent).is_empty()) {
+                // A companion is serialized as an object, whose serializer() would be its class's.
+                c.errorf(c.serializable_annotation(annotations).P(), rt.text("COMPANION_OBJECT_IS_SERIALIZABLE_INSIDE_SERIALIZABLE_CLASS"), rt.text("this class is a companion object for a @Serializable class %s. Companion objects of serializable classes cannot be serializable with other serializers, because this may lead to runtime errors and incorrect results. The only case where this is allowed is when both class %[1]s and its companion have the same serializer specified in the @Serializable(with = ...) annotation. See https://youtrack.jetbrains.com/issue/KT-70110 for details."), rt.slice_of<rt.Iface>([bridge.text(parent.Name())]))
+            } else {
+                c.serialize_class(class, name, false)
             }
         }
     }
-    serial.set_Ctor(syntax.SecondaryCtorPtr.new_(syntax.SecondaryCtor { P: cd.P(), Serial: serial }))
-    cd.set_Members(cd.Members().push_all(members))
-    cd.set_Members(cd.Members().push(serial.Ctor().as_node()))
-    cd.set_Serial(serial)
-    c.set_serials(c.serials().push(r#in))
-    if r#in.tparams().len() > 0 {
-        c.genericCompanion(r#in)
+}
+
+fn CheckerPtr.refuse_keep(c: check.CheckerPtr, keep: syntax.AnnotationPtr) needs { rt.Go } {
+    c.serial_error(keep.P(), "KEEP_SERIALIZER_ANNOTATION_USELESS", "@KeepGeneratedSerializer annotation has no effect, it is only allowed on classes marked with @Serializable(CustomSerializer::class).")
+}
+
+fn CheckerPtr.serial_error(c: check.CheckerPtr, at: syntax.Pos, name: str, text: str) needs { rt.Go } {
+    c.errorf(at, rt.Str.of(name), rt.text("%s"), rt.slice_of<rt.Iface>([bridge.text(rt.Str.of(text))]))
+}
+
+/// Reports what this compiler can't do. `parts` are the values of the `%s` in `text`.
+fn CheckerPtr.serial_unsupported(c: check.CheckerPtr, at: syntax.Pos, text: str, parts: [rt.Iface]) needs { rt.Go } {
+    c.unsupported(at, rt.text("serialization"), rt.Str.of(text), rt.slice_of(parts))
+}
+
+/// Reports a serializable inner class, whose serializer couldn't make one without an
+/// outer instance. True if it did.
+fn CheckerPtr.refuse_inner(c: check.CheckerPtr, class: syntax.ClassDeclPtr, annotations: rt.Slice<syntax.Annotation>) -> bool needs { rt.Go } {
+    if !class.Inner() { return false }
+    let a = c.serializable_annotation(annotations)
+    if a.is_nil() { return false }
+    c.serial_error(a.P(), "INNER_CLASSES_NOT_SUPPORTED", "inner serializable classes (with a reference to outer this) are not supported. Remove the @Serializable annotation or the 'inner' keyword.")
+    true
+}
+
+/// Whether the annotations have `@Serializable` without a serializer, or one whose class
+/// is annotated `@MetaSerializable`.
+fn CheckerPtr.is_serializable(c: check.CheckerPtr, annotations: rt.Slice<syntax.Annotation>) -> bool needs { rt.Go } {
+    let a = c.find_serial(annotations, "Serializable")
+    if !a.is_nil() { return a.Args().len() == 0 }
+    !c.meta_annotation(annotations).is_nil()
+}
+
+/// The annotation that makes a class serializable, or nil.
+fn CheckerPtr.serializable_annotation(c: check.CheckerPtr, annotations: rt.Slice<syntax.Annotation>) -> syntax.AnnotationPtr needs { rt.Go } {
+    let a = c.find_serial(annotations, "Serializable")
+    if a.is_nil() { c.meta_annotation(annotations) } else { a }
+}
+
+/// Whether the plugin keeps its serializer of a class whose annotation names another one.
+fn CheckerPtr.keeps_serializer(c: check.CheckerPtr, class: syntax.ClassDeclPtr, annotations: rt.Slice<syntax.Annotation>) -> bool needs { rt.Go } {
+    let keep = c.find_serial(annotations, "KeepGeneratedSerializer")
+    if keep.is_nil() { return false }
+    let is_polymorphic = class.Abstract() || class.Sealed() || class.Interface() || !c.find_serial(annotations, "Polymorphic").is_nil()
+    if is_polymorphic {
+        c.serial_error(keep.P(), "KEEP_SERIALIZER_ANNOTATION_ON_POLYMORPHIC", "@KeepGeneratedSerializer annotation is not applicable for abstract or sealed classes and interfaces.")
+    }
+    !is_polymorphic
+}
+
+/// Declares the plugin's members of a class. `name` is its qualified name.
+fn CheckerPtr.serialize_class(c: check.CheckerPtr, class: syntax.ClassDeclPtr, name: str, keep: bool) needs { rt.Go } {
+    let annotations = c.serial_annotations(class)
+    if class.Annotation() {
+        c.serial_error(class.P(), "", "annotation classes can't be @Serializable")
         return
     }
-    match r#in.kind() {
-        check.serialPlain => {
-            let _ = c.serialCompanion(cd, display.format(rt.text("%s: kotlinx.serialization.KSerializer<%[2]s> = %[2]s.`$$serializer`\n"), rt.slice_at<rt.Iface>(frame_.at + 6, [bridge.text(r#in.serializerFun()), bridge.text(fq)])))
-        }
-        check.serialAbstract => {
-            c.serialLazy(r#in, syntax.ClassDeclPtr {}, display.format(rt.text("kotlinx.serialization.PolymorphicSerializer(%s::class)"), rt.slice_at<rt.Iface>(frame_.at + 10, [bridge.text(fq)])))
-        }
-        check.serialSealed => {
-            // serialBodies writes the subclasses' serializers.
-            c.serialLazy(r#in, syntax.ClassDeclPtr {}, rt.text("throw java.lang.IllegalStateException()"))
-        }
-        _ => {}
-    }
-}
-
-// serializableAnnotation returns the annotation among as, a class's, that
-// makes it serializable: @Serializable, or else one that is
-// @MetaSerializable; or nil.
-@overflow(wrap)
-pub fn CheckerPtr.serializableAnnotation(c: check.CheckerPtr, r#as: rt.Slice<syntax.Annotation>) -> syntax.AnnotationPtr needs { rt.Go } {
-    let a = c.findSerial(r#as, rt.text("Serializable"))
-    if !a.is_nil() {
-        return a
-    }
-    return c.metaSerialAnnotation(r#as)
-}
-
-// serialLocals declares the plugin's members of the file's local classes
-// annotated @Serializable, as of the classes nested in the file's: a local
-// class gets a companion object and a $serializer too. Its serial name is
-// its qualified name as kotlinc's plugin names it: of the declarations it
-// is in, the functions' and properties' names, <init> for a constructor,
-// <get-x> and <set-x> for an accessor and <anonymous> for a lambda, as
-// pkg.f.<anonymous>.L. kotlinc reports a class in an object expression.
-@overflow(wrap)
-pub fn CheckerPtr.serialLocals(c: check.CheckerPtr, prefix: rt.Str) needs { rt.Go } {
-    let frame_ = rt.frame(14)
-    defer { rt.unframe(frame_) }
-    let join = rt.Func.of(1, 0)
-    let code = rt.Ptr.at<rt.Func>(frame_.at, rt.Func {})
-    let class = rt.Ptr.at<rt.Func>(frame_.at + 1, rt.Func {})
-    let fun = rt.Func.of(1, code.h)
-    let r#prop = rt.Func.of(1, rt.Ptr.at<(rt.Ptr<rt.Func>, rt.Func, rt.Func)>(frame_.at + 2, (code, join, fun)).h)
-    code.set(rt.Func.of(1, rt.Ptr.at<(rt.Ptr<rt.Func>, rt.Func, rt.Func, check.CheckerPtr, rt.Ptr<rt.Func>)>(frame_.at + 5, (code, join, fun, c, class)).h))
-    class.set(rt.Func.of(1, rt.Ptr.at<(rt.Ptr<rt.Func>, rt.Func, rt.Ptr<rt.Func>, rt.Func, rt.Func)>(frame_.at + 9, (code, join, class, fun, r#prop)).h))
-    let items = c.file().Decls()
-    for index in 0i64..items.len() {
-        let d = items.at(index)
-        match syntax.node(d) {
-            .FunDecl(d) => {
-                check.CheckerPtr_serialLocals_fun(code, d, prefix.concat(d.Name()), false)
-            }
-            .PropDecl(d) => {
-                check.CheckerPtr_serialLocals_prop(code, { s, s2 => check.CheckerPtr_serialLocals_join(s, s2) }, { fd, path, anon_ => check.CheckerPtr_serialLocals_fun(code, fd, path, anon_) }, d, rt.Str.trim_suffix(prefix, rt.text(".")), false)
-            }
-            .ClassDecl(d) => {
-                gen.call_ClassDeclPtr_Str_bool(class.get(), d, prefix.concat(d.Name()), false)
-            }
-            _ => {}
-        }
-    }
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_serialLocals_join(path: rt.Str, name: rt.Str) -> rt.Str needs { rt.Go } {
-    if rt.Str.eq(path, rt.Str { v: 0 }) {
-        return name
-    }
-    return path.concat(rt.text(".")).concat(name)
-}
-
-pub fn CheckerPtr_serialLocals_f1(env: u32, path: rt.Str, name: rt.Str) -> rt.Str needs { rt.Go } {
-    check.CheckerPtr_serialLocals_join(path, name)
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_serialLocals_fun(code: rt.Ptr<rt.Func>, fd: syntax.FunDeclPtr, path: rt.Str, anon_: bool) needs { rt.Go } {
-    if fd.is_nil() || fd.Generated() {
+    if class.Interface() && !class.Sealed() {
+        let a = c.serializable_annotation(annotations)
+        c.serial_error(if a.is_nil() { class.P() } else { a.P() }, "SERIALIZABLE_ANNOTATION_IGNORED", "the @Serializable annotation without arguments can be used only on sealed interfaces. Non-sealed interfaces are polymorphically serializable by default.")
         return
     }
-    let items = fd.Params()
-    for index in 0i64..items.len() {
-        let p = items.at(index)
-        gen.call_Iface_Str_bool(code.get(), p.Default(), path, anon_)
+    if c.refuse_inner(class, annotations) { return }
+    let serial_name = rt.Str.of(name)
+    let s = SerialClass {
+        class, name: if class.Local() { class.Name() } else { serial_name }, serial_name, keep,
+        shape: if class.Interface() { .Interface }
+            else if class.Enum() { .Enum }
+            else if class.Object() { .Object }
+            else if class.Value() { .Value }
+            else if class.Sealed() { .Sealed }
+            else if class.Abstract() { .Abstract }
+            else { .Plain },
     }
-    gen.call_Iface_Str_bool(code.get(), fd.Body().as_node(), path, anon_)
-    gen.call_Iface_Str_bool(code.get(), fd.ExprBody(), path, anon_)
-}
-
-pub fn CheckerPtr_serialLocals_f2(env: u32, fd: syntax.FunDeclPtr, path: rt.Str, anon_: bool) needs { rt.Go } {
-    let code = rt.Ptr<rt.Func> { h: env }
-    check.CheckerPtr_serialLocals_fun(code, fd, path, anon_)
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_serialLocals_prop(code: rt.Ptr<rt.Func>, join: (rt.Str, rt.Str) -> rt.Str, fun: (syntax.FunDeclPtr, rt.Str, bool) -> (), pd: syntax.PropDeclPtr, path: rt.Str, anon_: bool) needs { rt.Go } {
-    if pd.Generated() {
+    let serial = syntax.SerialPtr {}
+    let has_properties = match s.shape {
+        .Value | .Sealed | .Abstract | .Plain => true
+        .Interface | .Enum | .Object => false
+    }
+    if has_properties {
+        let properties = c.serial_properties(class, s.shape == .Value) ?? { return }
+        serial = syntax.SerialPtr.new_(syntax.Serial { Name: serial_name, Props: properties })
+        for i in 0i64..properties.len() {
+            let p = properties.at(i)
+            s.defaults = s.defaults.push(if p.Optional() { copy_expression(p.Default()) } else { syntax.Node {} })
+            s.encode = s.encode.push(c.encode_default(p.Annotations()))
+        }
+    }
+    let source = plugins.serialization.members(s.target(), class.Open())
+    if has_properties {
+        let members = c.serial_members(class, source.in_class) ?? { return }
+        s.keep_members(members)
+        class.set_Members(class.Members().push_all(members))
+        if s.shape != .Value {
+            serial.set_Ctor(syntax.SecondaryCtorPtr.new_(syntax.SecondaryCtor { P: class.P(), Serial: serial }))
+            class.set_Members(class.Members().push(serial.Ctor().as_node()))
+        }
+        class.set_Serial(serial)
+    }
+    if c.serial_members(class, source.in_companion) is .Some(members) {
+        s.keep_companion_members(members)
+        if s.shape == .Object { class.set_Members(class.Members().push_all(members)) } else { add_to_companion(class, members) }
+    } else if s.shape == .Interface {
         return
     }
-    let name = pd.Name()
-    if !pd.DelegateOf().is_nil() {
-        name = pd.DelegateOf().Name()
-        // x$delegate, x's delegate
-    }
-    let t3_ = join(path, name)
-    gen.call_Iface_Str_bool(code.get(), pd.Init(), t3_, anon_)
-    let t4_ = join(path, rt.text("<get-").concat(name).concat(rt.text(">")))
-    fun(pd.Getter(), t4_, anon_)
-    let t5_ = join(path, rt.text("<set-").concat(name).concat(rt.text(">")))
-    fun(pd.Setter(), t5_, anon_)
+    c.set_serials(c.serials().push(s))
 }
 
-pub fn CheckerPtr_serialLocals_f3(env: u32, pd: syntax.PropDeclPtr, path: rt.Str, anon_: bool) needs { rt.Go } {
-    let (code, join, fun) = (rt.Ptr<(rt.Ptr<rt.Func>, rt.Func, rt.Func)> { h: env }).get()
-    check.CheckerPtr_serialLocals_prop(code, { s, s2 => gen.call_Str_Str__Str(join, s, s2) }, { x, s, on => gen.call_FunDeclPtr_Str_bool(fun, x, s, on) }, pd, path, anon_)
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_serialLocals_visit(code: rt.Ptr<rt.Func>, join: (rt.Str, rt.Str) -> rt.Str, path: rt.Str, anon_: bool, fun: (syntax.FunDeclPtr, rt.Str, bool) -> (), c: check.CheckerPtr, class: rt.Ptr<rt.Func>, m: syntax.Node) -> bool needs { rt.Go } {
-    match syntax.node(m) {
-        .Lambda(m) => {
-            if m.Ref().is_nil() {
-                let t7_ = join(path, rt.text("<anonymous>"))
-                gen.call_Iface_Str_bool(code.get(), m.Body().as_node(), t7_, anon_)
-                return false
+/// Remembers `write$Self` and `$serializer`, and marks them as the plugin's.
+priv fn SerialClass.keep_members(mut s: SerialClass, members: rt.Slice<syntax.Node>) needs { rt.Go } {
+    let is_generic = s.class.TypeParams().len() > 0
+    for i in 0i64..members.len() {
+        match syntax.node(members.at(i)) {
+            .FunDecl(f) => {
+                f.set_Plugin(true)
+                f.set_SelfStatic(true)
+                s.write_self = f
             }
-        }
-        .LocalFun(m) => {
-            let t8_ = join(path, m.Decl().Name())
-            fun(m.Decl(), t8_, anon_)
-            return false
-        }
-        .LocalClass(m) => {
-            c.serialLocal(m, path, anon_)
-            let t9_ = join(path, m.Decl().Name())
-            gen.call_ClassDeclPtr_Str_bool(class.get(), m.Decl(), t9_, anon_)
-            return false
-        }
-        .ObjectExpr(m) => {
-            // syntax.Inspect doesn't enter its members.
-            if !m.Decl().is_nil() {
-                let t10_ = join(path, rt.text("<no name provided>"))
-                gen.call_ClassDeclPtr_Str_bool(class.get(), m.Decl(), t10_, true)
-            }
-        }
-        _ => {}
-    }
-    return true
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_serialLocals_f4(env: u32, n: syntax.Node, path: rt.Str, anon_: bool) needs { rt.Go } {
-    let (code, join, fun, c, class) = (rt.Ptr<(rt.Ptr<rt.Func>, rt.Func, rt.Func, check.CheckerPtr, rt.Ptr<rt.Func>)> { h: env }).get()
-    if n.is_nil() || inspect.of(n.any()).is_nil() {
-        return
-    }
-    syntax.Inspect(n, { n => check.CheckerPtr_serialLocals_visit(code, { s, s2 => gen.call_Str_Str__Str(join, s, s2) }, path, anon_, { x, s, on => gen.call_FunDeclPtr_Str_bool(fun, x, s, on) }, c, class, n) })
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_serialLocals_f6(env: u32, cd: syntax.ClassDeclPtr, path: rt.Str, anon_: bool) needs { rt.Go } {
-    let (code, join, class, fun, r#prop) = (rt.Ptr<(rt.Ptr<rt.Func>, rt.Func, rt.Ptr<rt.Func>, rt.Func, rt.Func)> { h: env }).get()
-    if cd.is_nil() || cd.Generated() || cd.Synthetic() {
-        return
-    }
-    let items = cd.CtorParams()
-    for index in 0i64..items.len() {
-        let p = items.at(index)
-        let t13_ = gen.call_Str_Str__Str(join, path, rt.text("<init>"))
-        gen.call_Iface_Str_bool(code.get(), p.Default(), t13_, anon_)
-    }
-    let items = cd.Supers()
-    for index in 0i64..items.len() {
-        let st = items.at(index)
-        let t16_ = gen.call_Str_Str__Str(join, path, rt.text("<init>"))
-        gen.call_Iface_Str_bool(code.get(), st.Call().as_node(), t16_, anon_)
-        gen.call_Iface_Str_bool(code.get(), st.Delegate(), path, anon_)
-    }
-    let items = cd.Entries()
-    for index in 0i64..items.len() {
-        let e = items.at(index)
-        let t19_ = gen.call_Str_Str__Str(join, path, rt.text("<init>"))
-        gen.call_Iface_Str_bool(code.get(), e.Call().as_node(), t19_, anon_)
-        let t20_ = gen.call_Str_Str__Str(join, path, e.Name())
-        gen.call_ClassDeclPtr_Str_bool(class.get(), e.Body(), t20_, true)
-    }
-    let items = cd.Members()
-    for index in 0i64..items.len() {
-        let m = items.at(index)
-        match syntax.node(m) {
-            .FunDecl(m) => {
-                gen.call_FunDeclPtr_Str_bool(fun, m, gen.call_Str_Str__Str(join, path, m.Name()), anon_)
-            }
-            .PropDecl(m) => {
-                gen.call_PropDeclPtr_Str_bool(r#prop, m, path, anon_)
-            }
-            .InitBlock(m) => {
-                gen.call_Iface_Str_bool(code.get(), m.Body().as_node(), path, anon_)
-            }
-            .SecondaryCtor(m) => {
-                if m.Serial().is_nil() {
-                    let items = m.Params()
-                    for index in 0i64..items.len() {
-                        let p = items.at(index)
-                        let t26_ = gen.call_Str_Str__Str(join, path, rt.text("<init>"))
-                        gen.call_Iface_Str_bool(code.get(), p.Default(), t26_, anon_)
+            .ClassDecl(generated) => {
+                generated.set_Synthetic(true)
+                copy_type_params(s.class, generated.TypeParams())
+                s.generated = generated
+                if s.shape == .Value && !is_generic { continue }
+                for k in 0i64..generated.Members().len() {
+                    match syntax.node(generated.Members().at(k)) {
+                        .FunDecl(f) => f.set_Plugin(true)
+                        // Metadata doesn't list the serializers of the type arguments.
+                        .PropDecl(p) => p.set_Plugin(p.Name().has_prefix(rt.text("typeSerial")))
+                        _ => ()
                     }
-                    let t27_ = gen.call_Str_Str__Str(join, path, rt.text("<init>"))
-                    gen.call_Iface_Str_bool(code.get(), m.Delegation().as_node(), t27_, anon_)
-                    let t28_ = gen.call_Str_Str__Str(join, path, rt.text("<init>"))
-                    gen.call_Iface_Str_bool(code.get(), m.Body().as_node(), t28_, anon_)
                 }
             }
-            .ClassDecl(m) => {
-                let t29_ = gen.call_Str_Str__Str(join, path, m.Name())
-                gen.call_ClassDeclPtr_Str_bool(class.get(), m, t29_, anon_)
+            _ => ()
+        }
+    }
+}
+
+/// The same for the members of the companion object.
+priv fn SerialClass.keep_companion_members(mut s: SerialClass, members: rt.Slice<syntax.Node>) needs { rt.Go } {
+    let is_generic = s.class.TypeParams().len() > 0
+    for i in 0i64..members.len() {
+        match syntax.node(members.at(i)) {
+            .FunDecl(f) => {
+                if !is_generic && s.shape != .Interface { continue }
+                f.set_Plugin(true)
+                copy_type_params(s.class, f.TypeParams())
+                s.function = f
             }
-            _ => {}
+            .PropDecl(p) => {
+                p.set_Plugin(true)
+                if !is_generic { s.lazy = p }
+            }
+            .InitBlock(b) => s.descriptor = b
+            _ => ()
         }
     }
 }
 
-// serialLocal declares the plugin's members of local class lc, declared in
-// the code of declaration path, in an object expression if anon is set, if
-// it is annotated @Serializable. Its inner classes are reported, as
-// kotlinc reports them (serialInner).
-@overflow(wrap)
-pub fn CheckerPtr.serialLocal(c: check.CheckerPtr, lc: syntax.LocalClassPtr, path: rt.Str, anon_: bool) needs { rt.Go } {
-    let frame_ = rt.frame(6)
-    defer { rt.unframe(frame_) }
-    let cd = lc.Decl()
-    let r#as = sequence.join(rt.slice_at<rt.Slice<syntax.Annotation>>(frame_.at, [lc.Annotations(), cd.Annotations()]))
-    check.CheckerPtr_serialLocal_step(c, cd)
-    let with = check.withSerializer(r#as)
-    if (!c.serialAnnotated(r#as)) && with.is_empty() {
-        return
-    }
-    if anon_ {
-        c.errorf(c.serializableAnnotation(r#as).P(), rt.text("ANONYMOUS_OBJECTS_NOT_SUPPORTED"), rt.text("anonymous objects and classes contained in them are not serializable."), rt.Slice<rt.Iface> {})
-        return
-    }
-    if c.localSerialAnnos().is_nil() {
-        c.set_localSerialAnnos(rt.Map.make<syntax.ClassDeclPtr, rt.Slice<syntax.Annotation>>(0))
-    }
-    c.localSerialAnnos().set(cd, r#as)
-    let a = c.findSerial(r#as, rt.text("KeepGeneratedSerializer"))
-    if !a.is_nil() && (with.is_empty() || c.serialAnnotated(r#as)) {
-        c.errorf(a.P(), rt.text("KEEP_SERIALIZER_ANNOTATION_USELESS"), rt.text("@KeepGeneratedSerializer annotation has no effect, it is only allowed on classes marked with @Serializable(CustomSerializer::class)."), rt.Slice<rt.Iface> {})
-        return
-    }
-    let keep = false
-    if !with.is_empty() {
-        // The serializer() that returns S, which the plugin's code names
-        // the class in by its simple name, as a class's of the file
-        // (serializableWith).
-        if cd.Interface() || cd.Annotation() || cd.Inner() {
-            return
-        }
-        c.addSerializerFun(cd, cd.Name(), with)
-        keep = c.keepSerializer(cd, r#as)
-        if !keep {
-            return
-        }
-    }
-    c.serialClass(cd, rt.Str.trim_prefix(path.concat(rt.text(".")).concat(cd.Name()), rt.text(".")), keep)
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_serialLocal_step(c: check.CheckerPtr, cd: syntax.ClassDeclPtr) needs { rt.Go } {
-    let items = cd.Members()
-    for index in 0i64..items.len() {
-        let m = items.at(index)
-        let (m, ok) = syntax.ClassDeclPtr.narrow(m)
-        if (!ok) || m.Generated() || m.Synthetic() {
-            continue
-        }
-        if m.Inner() {
-            // The only classes Kotlin allows in a local class.
-            let _ = c.serialInner(m, m.Annotations())
-            check.CheckerPtr_serialLocal_step(c, m)
-        } else if c.serialAnnotated(m.Annotations()) {
-            c.unsupported(m.P(), rt.text("serialization"), rt.text("@Serializable classes nested in local classes are not supported"), rt.Slice<rt.Iface> {})
-        }
-    }
-}
-
-// serializerHead returns the head of the companion's serializer() of the
-// class, which for a generic class takes its type parameters'
-// serializers, as the plugin's: fun <T> serializer(typeSerial0:
-// KSerializer<T>): KSerializer<C<T>>; for a generic class annotated
-// @KeepGeneratedSerializer, an internal generatedSerializer(typeSerial0).
-@overflow(wrap)
-pub fn SerialInfoPtr.serializerHead(r#in: check.SerialInfoPtr) -> rt.Str needs { rt.Go } {
-    let frame_ = rt.frame(14)
-    defer { rt.unframe(frame_) }
-    if r#in.tparams().len() == 0 {
-        return display.format(rt.text("fun serializer(): kotlinx.serialization.KSerializer<%s>"), rt.slice_at<rt.Iface>(frame_.at, [bridge.text(r#in.fq())]))
-    }
-    let head = rt.text("fun")
-    let name = rt.text("serializer")
-    if r#in.keep() {
-        let t1_ = rt.text("internal fun")
-        let t2_ = rt.text("generatedSerializer")
-        head = t1_
-        name = t2_
-    }
-    let t3_ = r#in.typeArgs()
-    let t4_ = check.typeSerialParams(r#in.tparams())
-    let t5_ = r#in.typeArgs()
-    return display.format(rt.text("%s %s %s(%s): kotlinx.serialization.KSerializer<%s%s>"), rt.slice_at<rt.Iface>(frame_.at + 2, [bridge.text(head), bridge.text(t3_), bridge.text(name), bridge.text(t4_), bridge.text(r#in.fq()), bridge.text(t5_)]))
-}
-
-// copyTypeParams gives a declaration that kc parsed for the plugin, whose
-// type parameters are named as class cd's, cd's type parameters, without
-// their variance and, as the plugin's, their bounds.
-@overflow(wrap)
-pub fn copyTypeParams(cd: syntax.ClassDeclPtr, tps: rt.Slice<syntax.TypeParamPtr>) needs { rt.Go } {
-    let items = check.copy_type_parameters(cd.TypeParams())
-    for i in 0i64..items.len() {
-        let tp = items.at(i)
-        tp.set_Variance(types.Inv)
-        let t2_ = rt.Slice<syntax.TypeRefPtr> {}
-        let t3_ = false
-        let t4_ = false
-        tp.set_Bounds(t2_)
-        tp.set_DeclBound(t3_)
-        tp.set_WhereBound(t4_)
-        tp.set_P(tps.at(i).P())
-        tps.set(i, tp)
-    }
-}
-
-// typeSerialParams returns the parameters of the serializers of type
-// parameters tps: typeSerial0: KSerializer<T>, and on.
-@overflow(wrap)
-pub fn typeSerialParams(tps: rt.Slice<rt.Str>) -> rt.Str needs { rt.Go } {
-    let frame_ = rt.frame(4)
-    defer { rt.unframe(frame_) }
-    let ps = { let t1_ = tps.len(); rt.Slice.make<rt.Str>(t1_, t1_) }
-    for i in 0i64..tps.len() {
-        let tp = tps.at(i)
-        ps.set(i, display.format(rt.text("typeSerial%d: kotlinx.serialization.KSerializer<%s>"), rt.slice_at<rt.Iface>(frame_.at, [bridge.integer(i), bridge.text(tp)])))
-    }
-    return rt.Str.join(ps, rt.text(", "))
-}
-
-// serialCompanion declares members, src, in the companion object of class
-// cd, which it declares if cd has none, and returns them.
-@overflow(wrap)
-pub fn CheckerPtr.serialCompanion(c: check.CheckerPtr, cd: syntax.ClassDeclPtr, src: rt.Str) -> rt.Slice<syntax.Node> needs { rt.Go } {
-    let frame_ = rt.frame(2)
-    defer { rt.unframe(frame_) }
-    let (members, err) = check.parseMembers(c.file().Path(), cd.P(), src)
-    if !err.is_nil() {
-        c.errorf(cd.P(), rt.Str { v: 0 }, rt.text("serialization: %v"), rt.slice_at<rt.Iface>(frame_.at, [err]))
-        return rt.Slice<syntax.Node> {}
-    }
-    let items = cd.Members()
-    for index in 0i64..items.len() {
-        let m = items.at(index)
-        if syntax.node(m) is .ClassDecl(comp) && comp.Companion() {
-            comp.set_Members(comp.Members().push_all(members))
-            return members
-        }
-    }
-    let comp = syntax.ClassDeclPtr.new_(syntax.ClassDecl { P: cd.P(), Name: rt.text("Companion"), Object: true, HasPrimary: true, Members: members, Generated: true })
-    comp.set_Companion(true)
-    cd.set_Members(cd.Members().push(comp.as_node()))
-    return members
-}
-
-// serialLazy declares serializer() in object obj, or else in the class's
-// companion object: it returns the serializer that x makes, made when first
-// asked for and kept in $cachedSerializer$delegate, as the plugin's. A
-// class annotated @KeepGeneratedSerializer gets generatedSerializer()
-// instead, which keeps it in $cachedKeepSerializer$delegate.
-@overflow(wrap)
-pub fn CheckerPtr.serialLazy(c: check.CheckerPtr, r#in: check.SerialInfoPtr, obj: syntax.ClassDeclPtr, x: rt.Str) needs { rt.Go } {
-    let frame_ = rt.frame(10)
-    defer { rt.unframe(frame_) }
-    let cache = rt.text("$$cachedSerializer$$delegate")
-    if r#in.keep() {
-        cache = rt.text("$$cachedKeepSerializer$$delegate")
-    }
-    let t1_ = r#in.serializerFun()
-    let src = display.format(rt.text("private val `%[4]s`: kotlin.Lazy<kotlinx.serialization.KSerializer<*>> = kotlin.lazy(kotlin.LazyThreadSafetyMode.PUBLICATION) { %[1]s }\n%[3]s: kotlinx.serialization.KSerializer<%[2]s> = `%[4]s`.value as kotlinx.serialization.KSerializer<%[2]s>\n"), rt.slice_at<rt.Iface>(frame_.at, [bridge.text(x), bridge.text(r#in.fq()), bridge.text(t1_), bridge.text(cache)]))
-    if !obj.is_nil() {
-        let (members, err) = check.parseMembers(c.file().Path(), obj.P(), src)
-        if !err.is_nil() {
-            c.errorf(obj.P(), rt.Str { v: 0 }, rt.text("serialization: %v"), rt.slice_at<rt.Iface>(frame_.at + 8, [err]))
-            return
-        }
-        r#in.set_lazy(syntax.PropDeclPtr.expect(members.at(0)))
-        r#in.lazy().set_Plugin(true)
-        obj.set_Members(obj.Members().push_all(members))
-        return
-    }
-    let members = c.serialCompanion(r#in.cd(), src)
-    if !members.is_nil() {
-        r#in.set_lazy(syntax.PropDeclPtr.expect(members.at(0)))
-        r#in.lazy().set_Plugin(true)
-    }
-}
-
-// serialValueClass declares the $serializer of a value class, and its
-// companion's serializer(), which returns it. The serializer writes the
-// value class's property inline, as the format writes it alone, unless the
-// format writes the value class otherwise.
-@overflow(wrap)
-pub fn CheckerPtr.serialValueClass(c: check.CheckerPtr, r#in: check.SerialInfoPtr) needs { rt.Go } {
-    let frame_ = rt.frame(8)
-    defer { rt.unframe(frame_) }
-    let cd = r#in.cd()
-    if cd.CtorParams().len() != 1 || (!cd.CtorParams().at(0).IsProp()) {
-        return
-        // an error the checker reports
-    }
-    let cp = cd.CtorParams().at(0)
-    let a = c.findSerial(cp.Modifiers_Annotations(), rt.text("Contextual"))
-    if a.is_nil() {
-        a = c.findSerial(cp.Modifiers_Annotations(), rt.text("Polymorphic"))
-    }
-    if !a.is_nil() {
-        c.unsupported(a.P(), rt.text("serialization"), rt.text("@%s is not supported"), rt.slice_at<rt.Iface>(frame_.at, [bridge.text(a.Name())]))
-        return
-    }
-    // A generic value class's $serializer is a class, as a generic class's,
-    // made of its type arguments' serializers.
-    let src = check.serializerObjectSrc(r#in.fq(), rt.Str { v: 0 })
-    if r#in.tparams().len() > 0 {
-        src = check.genericSerializerSrc(r#in.fq(), r#in.tparams(), rt.Str { v: 0 })
-    }
-    let (members, err) = check.parseMembers(c.file().Path(), cd.P(), src)
-    if !err.is_nil() {
-        c.errorf(cd.P(), rt.Str { v: 0 }, rt.text("serialization: %v"), rt.slice_at<rt.Iface>(frame_.at + 2, [err]))
-        return
-    }
-    r#in.set_ser(syntax.ClassDeclPtr.expect(members.at(0)))
-    r#in.ser().set_Synthetic(true)
-    if r#in.tparams().len() > 0 {
-        check.copyTypeParams(cd, r#in.ser().TypeParams())
-        let items = r#in.ser().Members()
-        for index in 0i64..items.len() {
-            let m = items.at(index)
-            match syntax.node(m) {
-                .FunDecl(m) => {
-                    m.set_Plugin(true)
-                }
-                .PropDecl(m) => {
-                    m.set_Plugin(rt.Str.has_prefix(m.Name(), rt.text("typeSerial")))
-                }
-                _ => {}
+/// The properties of a class that the plugin writes. None if one is wrong, which is reported.
+priv fn CheckerPtr.serial_properties(c: check.CheckerPtr, class: syntax.ClassDeclPtr, is_value: bool) -> Option<rt.Slice<syntax.SerialPropPtr>> needs { rt.Go } {
+    let declared: Vec<plugins.serialization.Declared> = []
+    let places: Vec<syntax.SerialProp> = []
+    for i in 0i64..class.CtorParams().len() {
+        let p = class.CtorParams().at(i)
+        let annotations = p.Modifiers_Annotations()
+        if is_value {
+            // The checker reports other constructors.
+            if class.CtorParams().len() != 1 || !p.IsProp() { return .None }
+            for name in ["Contextual", "Polymorphic"] {
+                let a = c.find_serial(annotations, name)
+                if a.is_nil() { continue }
+                c.serial_unsupported(a.P(), "@%s is not supported", [bridge.text(a.Name())])
+                return .None
             }
         }
+        declared.push(plugins.serialization.Declared {
+            is_parameter: true, is_property: p.IsProp(), has_value: !p.Default().is_nil(),
+            is_transient: !is_value && !c.find_serial(annotations, "Transient").is_nil(),
+            is_required: !c.find_serial(annotations, "Required").is_nil(),
+        })
+        places.push(syntax.SerialProp { Name: p.Name(), Param: p })
     }
-    cd.set_Members(cd.Members().push_all(members))
-    let t4_ = !cp.Default().is_nil() && c.findSerial(cp.Modifiers_Annotations(), rt.text("Required")).is_nil()
-    cd.set_Serial(syntax.SerialPtr.new_(syntax.Serial { Name: r#in.name(), Props: rt.slice_of<syntax.SerialPropPtr>([syntax.SerialPropPtr.new_(syntax.SerialProp { Name: cp.Name(), Param: cp, Optional: t4_ })]) }))
-    c.set_serials(c.serials().push(r#in))
-    if r#in.tparams().len() > 0 {
-        c.genericCompanion(r#in)
-        return
+    if is_value && declared.is_empty() { return .None }
+    for i in 0i64..class.Members().len() {
+        let (p, ok) = syntax.PropDeclPtr.narrow(class.Members().at(i))
+        if !ok || is_value { continue }
+        declared.push(plugins.serialization.Declared {
+            is_parameter: false, has_field: serial_has_field(p), has_value: !p.Init().is_nil(), is_lateinit: p.Lateinit(),
+            is_transient: !c.find_serial(p.Annotations(), "Transient").is_nil(),
+            is_required: !c.find_serial(p.Annotations(), "Required").is_nil(),
+        })
+        places.push(syntax.SerialProp { Name: p.Name(), Prop: p })
     }
-    let _ = c.serialCompanion(cd, display.format(rt.text("%s: kotlinx.serialization.KSerializer<%[2]s> = %[2]s.`$$serializer`\n"), rt.slice_at<rt.Iface>(frame_.at + 4, [bridge.text(r#in.serializerFun()), bridge.text(r#in.fq())])))
-}
-
-// serialHasField reports whether a property declared in a class's body
-// has a backing field, as the plugin serializes those: as
-// types.VarSym.HasField has it, which the checker only knows once bodies
-// are checked, read from the declaration: one of its accessors is a
-// default one, or uses field. A delegated property's field is its
-// delegate's, x$delegate, which isn't serialized.
-@overflow(wrap)
-pub fn serialHasField(pd: syntax.PropDeclPtr) -> bool needs { rt.Go } {
-    let frame_ = rt.frame(2)
-    defer { rt.unframe(frame_) }
-    if pd.Abstract() || !pd.DelegateOf().is_nil() || !pd.Field().is_nil() || !pd.Recv().is_nil() || pd.Const() {
-        return false
-    }
-    if !pd.Init().is_nil() || !pd.BackingField().is_nil() || pd.Getter().is_nil() || (pd.Mutable() && pd.Setter().is_nil()) {
-        return true
-    }
-    let uses = rt.Ptr.at<bool>(frame_.at, false)
-    let items = rt.slice_at<syntax.FunDeclPtr>(frame_.at + 1, [pd.Getter(), pd.Setter()])
-    for index in 0i64..items.len() {
-        let f = items.at(index)
-        if f.is_nil() {
-            continue
-        }
-        if !f.Body().is_nil() {
-            syntax.Inspect(f.Body().as_node(), { n => check.serialHasField_visit(uses, n) })
-        }
-        if !f.ExprBody().is_nil() {
-            syntax.Inspect(f.ExprBody(), { n => check.serialHasField_visit(uses, n) })
+    let serialized = plugins.serialization.serialized(declared) catch {
+        plugins.serialization.Unsuitable { index, why } => {
+            let place = places[index]
+            let at = if place.Param.is_nil() { place.Prop.P() } else { place.Param.P() }
+            match why {
+                .NotAProperty => c.serial_error(at, "PRIMARY_CONSTRUCTOR_PARAMETER_IS_NOT_A_PROPERTY", "this class is not serializable automatically because it has primary constructor parameters that are not properties")
+                .TransientWithoutValue => c.serial_error(at, "TRANSIENT_MISSING_INITIALIZER", "this property is marked as @Transient and therefore must have an initializing expression")
+            }
+            return .None
         }
     }
-    return uses.get()
+    let properties = rt.Slice<syntax.SerialPropPtr> {}
+    for s in serialized {
+        let place = places[s.index]
+        place.Optional = s.optional
+        properties = properties.push(syntax.SerialPropPtr.new_(place))
+    }
+    .Some(properties)
 }
 
-@overflow(wrap)
-pub fn serialHasField_visit(uses: rt.Ptr<bool>, n: syntax.Node) -> bool needs { rt.Go } {
-    if syntax.node(n) is .Ident(id) && id.Name().is("field") {
-        uses.set(true)
-    }
-    return !uses.get()
+/// Whether a property has a field of its own, as `types.VarSym.HasField` says once its
+/// accessors are checked. The field of a delegated property is another one's.
+priv fn serial_has_field(p: syntax.PropDeclPtr) -> bool needs { rt.Go } {
+    if p.Abstract() || !p.DelegateOf().is_nil() || !p.Field().is_nil() || !p.Recv().is_nil() || p.Const() { return false }
+    if !p.Init().is_nil() || !p.BackingField().is_nil() || p.Getter().is_nil() || (p.Mutable() && p.Setter().is_nil()) { return true }
+    uses_field(p.Getter()) || uses_field(p.Setter())
 }
 
-// encodeDefault returns the mode of a property's @EncodeDefault, among
-// its annotations as.
-@overflow(wrap)
-pub fn CheckerPtr.encodeDefault(c: check.CheckerPtr, r#as: rt.Slice<syntax.Annotation>) -> u8 needs { rt.Go } {
-    let a = c.findSerial(r#as, rt.text("EncodeDefault"))
-    if a.is_nil() {
-        return check.encodeIfFormat
+priv fn uses_field(accessor: syntax.FunDeclPtr) -> bool needs { rt.Go } {
+    if accessor.is_nil() { return false }
+    let found = false
+    for code in [accessor.Body().as_node(), accessor.ExprBody()] {
+        if code.is_nil() || inspect.of(code.any()).is_nil() { continue }
+        syntax.Inspect(code, { n =>
+            if syntax.node(n) is .Ident(id) && id.Name().is("field") { found = true }
+            !found
+        })
     }
-    let arg = a.Arg(0, rt.text("mode"))
-    if !arg.is_nil() && syntax.entry_name(arg).is("NEVER") {
-        return check.encodeNever
-    }
-    return check.encodeAlways
+    found
 }
 
-// typeSerialArgs returns the arguments typeSerial0, and on, of n
-// serializers of type parameters.
-@overflow(wrap)
-pub fn typeSerialArgs(n: i64) -> rt.Str needs { rt.Go } {
-    let frame_ = rt.frame(2)
-    defer { rt.unframe(frame_) }
-    let r#as = rt.Slice.make<rt.Str>(n, n)
-    let items = r#as
-    for i in 0i64..items.len() {
-        r#as.set(i, display.format(rt.text("typeSerial%d"), rt.slice_at<rt.Iface>(frame_.at, [bridge.integer(i)])))
-    }
-    return rt.Str.join(r#as, rt.text(", "))
+priv fn CheckerPtr.encode_default(c: check.CheckerPtr, annotations: rt.Slice<syntax.Annotation>) -> plugins.serialization.Encode needs { rt.Go } {
+    let a = c.find_serial(annotations, "EncodeDefault")
+    if a.is_nil() { return .IfAsked }
+    let mode = a.Arg(0, rt.text("mode"))
+    if !mode.is_nil() && syntax.entry_name(mode).is("NEVER") { .Never } else { .Always }
 }
 
-// genericSerializerSrc returns the source of the $serializer class of
-// generic class fq, whose type parameters are tps, as serializerObjectSrc
-// for a class without: it keeps its type parameters' serializers,
-// typeSerial0 and on, which its public constructor takes and sets after
-// it calls its private one, which makes the descriptor, as the plugin's.
-// The checker doesn't require the plugin's properties to be initialized.
-@overflow(wrap)
-pub fn genericSerializerSrc(fq: rt.Str, tps: rt.Slice<rt.Str>, serialize: rt.Str) -> rt.Str needs { rt.Go } {
-    let frame_ = rt.frame(18)
-    defer { rt.unframe(frame_) }
-    let typ = fq.concat(rt.text("<")).concat(rt.Str.join(tps, rt.text(", "))).concat(rt.text(">"))
-    let b = text.Writer.create()
-    let _ = display.writef(rt.Iface { t: typeid.T_strings_BuilderPtr, d: b.h.to_u64() }, rt.text("@kotlin.Deprecated(message = \"This synthesized declaration should not be used directly\", level = kotlin.DeprecationLevel.HIDDEN)\nclass `$$serializer`<%s> : kotlinx.serialization.internal.GeneratedSerializer<%s> {\nfinal override val descriptor: kotlinx.serialization.descriptors.SerialDescriptor\ninit { descriptor = kotlinx.serialization.internal.PluginGeneratedSerialDescriptor(\"\", this, 0) }\nprivate constructor()\n"), rt.slice_at<rt.Iface>(frame_.at, [bridge.text(rt.Str.join(tps, rt.text(", "))), bridge.text(typ)]))
-    for i in 0i64..tps.len() {
-        let tp = tps.at(i)
-        let _ = display.writef(rt.Iface { t: typeid.T_strings_BuilderPtr, d: b.h.to_u64() }, rt.text("private val typeSerial%d: kotlinx.serialization.KSerializer<%s>\n"), rt.slice_at<rt.Iface>(frame_.at + 4, [bridge.integer(i), bridge.text(tp)]))
-    }
-    let _ = display.writef(rt.Iface { t: typeid.T_strings_BuilderPtr, d: b.h.to_u64() }, rt.text("constructor(%s) : this() {\n"), rt.slice_at<rt.Iface>(frame_.at + 8, [bridge.text(check.typeSerialParams(tps))]))
-    for i in 0i64..tps.len() {
-        let _ = display.writef(rt.Iface { t: typeid.T_strings_BuilderPtr, d: b.h.to_u64() }, rt.text("this.typeSerial%[1]d = typeSerial%[1]d\n"), rt.slice_at<rt.Iface>(frame_.at + 10, [bridge.integer(i)]))
-    }
-    let _ = b.WriteString(rt.text("}\n"))
-    let args = check.typeSerialArgs(tps.len())
-    let _ = display.writef(rt.Iface { t: typeid.T_strings_BuilderPtr, d: b.h.to_u64() }, rt.text("final override fun childSerializers(): Array<kotlinx.serialization.KSerializer<*>> = arrayOf<kotlinx.serialization.KSerializer<*>>()\nfinal override fun typeParametersSerializers(): Array<kotlinx.serialization.KSerializer<*>> = arrayOf<kotlinx.serialization.KSerializer<*>>(%[3]s)\nfinal override fun serialize(encoder: kotlinx.serialization.encoding.Encoder, value: %[1]s) {\n%[2]s}\nfinal override fun deserialize(decoder: kotlinx.serialization.encoding.Decoder): %[1]s { throw java.lang.IllegalStateException() }\n}\n"), rt.slice_at<rt.Iface>(frame_.at + 12, [bridge.text(typ), bridge.text(serialize), bridge.text(args)]))
-    return b.String()
+/// Parses members at the position of the class. None if that fails, which is reported.
+fn CheckerPtr.serial_members(c: check.CheckerPtr, class: syntax.ClassDeclPtr, source: str) -> Option<rt.Slice<syntax.Node>> needs { rt.Go } {
+    let (members, err) = check.parseMembers(c.file().Path(), class.P(), rt.Str.of(source))
+    if err.is_nil() { return .Some(members) }
+    c.errorf(class.P(), rt.Str {}, rt.text("serialization: %v"), rt.slice_of<rt.Iface>([err]))
+    .None
 }
 
-// serializerObjectSrc returns the source of the $serializer object of
-// class fq, whose serialize has the statements serialize. serialFill
-// writes its other bodies.
-@overflow(wrap)
-pub fn serializerObjectSrc(fq: rt.Str, serialize: rt.Str) -> rt.Str needs { rt.Go } {
-    let frame_ = rt.frame(4)
-    defer { rt.unframe(frame_) }
-    return display.format(rt.text("@kotlin.Deprecated(message = \"This synthesized declaration should not be used directly\", level = kotlin.DeprecationLevel.HIDDEN)\nobject `$$serializer` : kotlinx.serialization.internal.GeneratedSerializer<%[1]s> {\nfinal override val descriptor: kotlinx.serialization.descriptors.SerialDescriptor\ninit { descriptor = kotlinx.serialization.internal.PluginGeneratedSerialDescriptor(\"\", this, 0) }\nfinal override fun childSerializers(): Array<kotlinx.serialization.KSerializer<*>> = arrayOf<kotlinx.serialization.KSerializer<*>>()\nfinal override fun serialize(encoder: kotlinx.serialization.encoding.Encoder, value: %[1]s) {\n%[2]s}\nfinal override fun deserialize(decoder: kotlinx.serialization.encoding.Decoder): %[1]s { throw java.lang.IllegalStateException() }\n}\n"), rt.slice_at<rt.Iface>(frame_.at, [bridge.text(fq), bridge.text(serialize)]))
-}
-
-// genericCompanion declares the members of a generic class's companion:
-// its serializer(typeSerial0, ...), which makes a new serializer each
-// time, of the type parameters' serializers, and, for a class with a
-// $serializer, $cachedDescriptor, which serialFill gives its elements.
-@overflow(wrap)
-pub fn CheckerPtr.genericCompanion(c: check.CheckerPtr, r#in: check.SerialInfoPtr) needs { rt.Go } {
-    let frame_ = rt.frame(20)
-    defer { rt.unframe(frame_) }
-    let src = text.Writer.create()
-    match r#in.kind() {
-        check.serialValue => {
-            // Without the synthetic constructor, which the descriptor is for.
-            let t1_ = r#in.serializerHead()
-            let t2_ = r#in.tparams().len()
-            let t3_ = check.typeSerialArgs(t2_)
-            let _ = display.writef(rt.Iface { t: typeid.T_strings_BuilderPtr, d: src.h.to_u64() }, rt.text("%s = %s.`$$serializer`(%s)\n"), rt.slice_at<rt.Iface>(frame_.at, [bridge.text(t1_), bridge.text(r#in.fq()), bridge.text(t3_)]))
+/// Adds members to the companion object of a class, which gets one if it has none.
+priv fn add_to_companion(class: syntax.ClassDeclPtr, members: rt.Slice<syntax.Node>) needs { rt.Go } {
+    for i in 0i64..class.Members().len() {
+        if syntax.node(class.Members().at(i)) is .ClassDecl(companion) && companion.Companion() {
+            companion.set_Members(companion.Members().push_all(members))
+            return
         }
-        check.serialPlain => {
-            let t4_ = r#in.serializerHead()
-            let t5_ = r#in.tparams().len()
-            let t6_ = check.typeSerialArgs(t5_)
-            let _ = display.writef(rt.Iface { t: typeid.T_strings_BuilderPtr, d: src.h.to_u64() }, rt.text("%s = %s.`$$serializer`(%s)\n"), rt.slice_at<rt.Iface>(frame_.at + 6, [bridge.text(t4_), bridge.text(r#in.fq()), bridge.text(t6_)]))
-            let _ = src.WriteString(rt.text("private val `$$cachedDescriptor`: kotlinx.serialization.descriptors.SerialDescriptor\ninit { `$$cachedDescriptor` = kotlinx.serialization.internal.PluginGeneratedSerialDescriptor(\"\", null, 0) }\n"))
-        }
-        check.serialAbstract => {
-            let t7_ = r#in.serializerHead()
-            let t8_ = r#in.typeArgs()
-            let _ = display.writef(rt.Iface { t: typeid.T_strings_BuilderPtr, d: src.h.to_u64() }, rt.text("%s = kotlinx.serialization.PolymorphicSerializer(%s::class) as kotlinx.serialization.KSerializer<%[2]s%s>\n"), rt.slice_at<rt.Iface>(frame_.at + 12, [bridge.text(t7_), bridge.text(r#in.fq()), bridge.text(t8_)]))
-        }
-        check.serialSealed => {
-            // sealedSerializer writes the subclasses' serializers.
-            let _ = display.writef(rt.Iface { t: typeid.T_strings_BuilderPtr, d: src.h.to_u64() }, rt.text("%s { throw java.lang.IllegalStateException() }\n"), rt.slice_at<rt.Iface>(frame_.at + 18, [bridge.text(r#in.serializerHead())]))
-        }
-        _ => {}
     }
-    let t9_ = src.String()
-    let members = c.serialCompanion(r#in.cd(), t9_)
-    if members.is_nil() {
-        return
+    let companion = syntax.ClassDeclPtr.new_(syntax.ClassDecl { P: class.P(), Name: rt.text("Companion"), Object: true, HasPrimary: true, Members: members, Generated: true })
+    companion.set_Companion(true)
+    class.set_Members(class.Members().push(companion.as_node()))
+}
+
+/// Gives a declaration of the plugin, whose type parameters are named like those of the
+/// class, copies of these. As the plugin's, they have no variance and no bounds.
+priv fn copy_type_params(class: syntax.ClassDeclPtr, declared: rt.Slice<syntax.TypeParamPtr>) needs { rt.Go } {
+    if declared.len() == 0 { return }
+    let copies = check.copy_type_parameters(class.TypeParams())
+    for i in 0i64..copies.len() {
+        let p = copies.at(i)
+        p.set_Variance(types.Inv)
+        p.set_Bounds(rt.Slice<syntax.TypeRefPtr> {})
+        p.set_DeclBound(false)
+        p.set_WhereBound(false)
+        p.set_P(declared.at(i).P())
+        declared.set(i, p)
     }
-    let f = syntax.FunDeclPtr.expect(members.at(0))
-    check.copyTypeParams(r#in.cd(), f.TypeParams())
+}
+
+/// The class's annotations. Those written before a local class aren't in its declaration.
+fn CheckerPtr.serial_annotations(c: check.CheckerPtr, class: syntax.ClassDeclPtr) -> rt.Slice<syntax.Annotation> needs { rt.Go } {
+    let (annotations, ok) = c.localSerialAnnos().get2(class)
+    if ok { annotations } else { class.Annotations() }
+}
+
+/// The annotation of the library among a declaration's, or nil.
+fn CheckerPtr.find_serial(c: check.CheckerPtr, annotations: rt.Slice<syntax.Annotation>, name: str) -> syntax.AnnotationPtr needs { rt.Go } {
+    for i in 0i64..annotations.len() {
+        if annotations.at(i).Target.is_empty() && c.is_serial(annotations.at(i), name) { return syntax.AnnotationPtr { h: rt.handle(annotations.addr(i)) } }
+    }
+    syntax.AnnotationPtr {}
+}
+
+/// Whether an annotation is the library's of this name.
+fn CheckerPtr.is_serial(c: check.CheckerPtr, a: syntax.Annotation, name: str) -> bool needs { rt.Go } {
+    c.pluginAnno(a, rt.text("kotlinx.serialization"), rt.Str.of(name))
+}
+
+/// Whether an annotation is the one called `name` of a package, as the file names it.
+pub fn CheckerPtr.pluginAnno(c: check.CheckerPtr, a: syntax.Annotation, package: rt.Str, name: rt.Str) -> bool needs { rt.Go } {
+    if !a.Name.has_suffix(name) { return false }
+    let qualified = package.concat(rt.text(".")).concat(name)
+    if a.Name.eq(qualified) { return true }
+    if !a.Name.eq(name) { return false }
+    if c.file().Package().eq(package) { return true }
+    for i in 0i64..c.file().Imports().len() {
+        let import = c.file().Imports().at(i)
+        if if import.Star() { import.Path().eq(package) } else { import.Path().eq(qualified) && import.Alias().is_empty() } { return true }
+    }
+    false
+}
+
+/// The annotation whose class is annotated `@MetaSerializable`, or nil.
+fn CheckerPtr.meta_annotation(c: check.CheckerPtr, annotations: rt.Slice<syntax.Annotation>) -> syntax.AnnotationPtr needs { rt.Go } {
+    for i in 0i64..annotations.len() {
+        let a = annotations.at(i)
+        if !a.Target.is_empty() || a.Name.is_empty() { continue }
+        for name in c.possible_names(a.Name.to_str()) {
+            if c.is_meta(name) { return syntax.AnnotationPtr { h: rt.handle(annotations.addr(i)) } }
+        }
+    }
+    syntax.AnnotationPtr {}
+}
+
+/// The qualified names that a class's name in the file can stand for, the likeliest first.
+priv fn CheckerPtr.possible_names(c: check.CheckerPtr, name: str) -> Vec<str> needs { rt.Go } {
+    let first = name[0..name.find(".") ?? name.len()]
+    let names: Vec<str> = []
+    let stars: Vec<str> = []
+    for i in 0i64..c.file().Imports().len() {
+        let import = c.file().Imports().at(i)
+        let path = import.Path().to_str()
+        let alias = import.Alias().to_str()
+        if import.Star() {
+            stars.push("$path.$name")
+        } else if first == (if alias.is_empty() { last_name(path) } else { move alias }) {
+            names.push("$path${name[first.len()..]}")
+        }
+    }
+    names.push(name.clone())
+    let package = c.file().Package()
+    if !package.is_empty() { names.push("${package.to_str()}.$name") }
+    names.append_move(move stars)
+    names
+}
+
+/// Whether the class of this name is an annotation class annotated `@MetaSerializable`.
+priv fn CheckerPtr.is_meta(c: check.CheckerPtr, name: str) -> bool needs { rt.Go } {
+    if c.u().metaSerial().get(rt.Str.of(name)) { return true }
+    if name.starts_with("kotlin.") || name.starts_with("java.") || name.starts_with("kotlinx.serialization.") { return false }
+    let class = c.u().ext().class(rt.Str.of(name.replace(".", "/")))
+    !class.is_nil() && class_has_annotation(class, "kotlinx/serialization/MetaSerializable")
+}
+
+/// Whether a class has the annotation with this name in class files.
+fn class_has_annotation(class: types.ClassSymPtr, name: str) -> bool needs { rt.Go } {
+    class.Ensure()
+    for i in 0i64..class.Annotations().len() { if class.Annotations().at(i).Name().is(name) { return true } }
+    false
+}
+
+/// The qualified names of the program's annotation classes annotated `@MetaSerializable`.
+/// It goes by the syntax, since no annotation is resolved yet.
+pub fn metaSerializable(checkers: rt.Slice<check.CheckerPtr>) -> rt.Map<rt.Str, bool> needs { rt.Go } {
+    let found = rt.Map.make<rt.Str, bool>(0)
+    for i in 0i64..checkers.len() {
+        let c = checkers.at(i)
+        c.find_meta(found, c.file().Decls(), c.package_prefix(), false)
+    }
+    found
+}
+
+priv fn CheckerPtr.find_meta(c: check.CheckerPtr, found: rt.Map<rt.Str, bool>, decls: rt.Slice<syntax.Node>, outer: str, is_nested: bool) needs { rt.Go } {
+    for i in 0i64..decls.len() {
+        let (class, ok) = syntax.ClassDeclPtr.narrow(decls.at(i))
+        if !ok { continue }
+        let name = "$outer${class.Name().to_str()}"
+        let a = c.find_serial(class.Annotations(), "MetaSerializable")
+        if !a.is_nil() && class.Annotation() {
+            if is_nested {
+                c.serial_error(a.P(), "META_SERIALIZABLE_NOT_APPLICABLE", "@MetaSerializable annotation can be used only on top-level annotation classes.")
+            } else {
+                found.set(rt.Str.of(name), true)
+            }
+        }
+        c.find_meta(found, class.Members(), "$name.", true)
+    }
+}
+
+/// Adds the functions `serializer()` of the file's classes annotated
+/// `@Serializable(with = S::class)`.
+pub fn CheckerPtr.serializableWith(c: check.CheckerPtr) needs { rt.Go } {
+    if c.imports_serializable() { c.name_serializers(c.file().Decls(), "") }
+}
+
+priv fn CheckerPtr.name_serializers(c: check.CheckerPtr, decls: rt.Slice<syntax.Node>, outer: str) needs { rt.Go } {
+    for i in 0i64..decls.len() {
+        let (class, ok) = syntax.ClassDeclPtr.narrow(decls.at(i))
+        if !ok { continue }
+        let name = "$outer${class.Name().to_str()}"
+        c.name_serializers(class.Members(), "$name.")
+        // An inner class, which can't have a companion object, is reported later.
+        let serializer = customSerializer(class)
+        if !serializer.is_empty() && !class.Interface() && !class.Annotation() && !class.Inner() { c.name_serializer(class, name, serializer) }
+    }
+}
+
+/// Whether the file can call `kotlinx.serialization.Serializable` by its simple name.
+priv fn CheckerPtr.imports_serializable(c: check.CheckerPtr) -> bool needs { rt.Go } {
+    if c.file().Package().is("kotlinx.serialization") { return true }
+    for i in 0i64..c.file().Imports().len() {
+        let import = c.file().Imports().at(i)
+        if import.Path().is(if import.Star() { "kotlinx.serialization" } else { "kotlinx.serialization.Serializable" }) { return true }
+    }
+    false
+}
+
+/// Declares `fun serializer(): KSerializer<C> = S` in an object or a companion object.
+/// That of a generic class takes the serializers of its type arguments. `named_serializer`
+/// turns S into a call if it isn't an object.
+fn CheckerPtr.name_serializer(c: check.CheckerPtr, class: syntax.ClassDeclPtr, name: str, serializer: rt.Str) needs { rt.Go } {
+    let at = class.P()
+    let f = syntax.FunDeclPtr {}
+    if class.TypeParams().len() > 0 {
+        let target = plugins.serialization.Target { name: name.clone(), type_params: param_names(class), shape: .Plain, keep: false }
+        let members = c.serial_members(class, plugins.serialization.named_generic_serializer(target)) ?? { return }
+        let (declared, _) = syntax.FunDeclPtr.narrow(members.at(0))
+        f = declared
+        copy_type_params(class, f.TypeParams())
+        f.set_ExprBody(qualifiedExpr(serializer, at))
+    } else {
+        let of = syntax.TypeArgPtr.new_(syntax.TypeArg { P: at, Type: syntax.TypeRefPtr.new_(syntax.TypeRef { P: at, Name: rt.Str.of(name) }) })
+        let result = syntax.TypeRef { P: at, Name: rt.text("kotlinx.serialization.KSerializer"), Args: rt.slice_of<syntax.TypeArgPtr>([of]) }
+        f = syntax.FunDeclPtr.new_(syntax.FunDecl { P: at, Name: rt.text("serializer"), ExprBody: qualifiedExpr(serializer, at), Ret: syntax.TypeRefPtr.new_(result) })
+    }
+    f.set_Final(true)
     f.set_Plugin(true)
-    match r#in.kind() {
-        check.serialSealed => {
-            r#in.set_serializer(f)
+    let members = rt.slice_of<syntax.Node>([f.as_node()])
+    if class.Object() { class.set_Members(class.Members().push_all(members)) } else { add_to_companion(class, members) }
+}
+
+/// Makes the function `serializer()` that `name_serializer` declared give back a new
+/// instance of the serializer, if that is a class. It gets the serializers of the type
+/// arguments if its constructor takes them. The result is cast, since the serializer may
+/// be one of a supertype.
+pub fn CheckerPtr.pluginSerializer(c: check.CheckerPtr, f: syntax.FunDeclPtr) needs { rt.Go } {
+    if !f.Plugin() || f.ExprBody().is_nil() { return }
+    let class = c.classRef(f.ExprBody())
+    // One that ends so is the plugin's own.
+    if class.is_nil() || class.Name().has_suffix(rt.text("$$$$serializer")) { return }
+    let value = f.ExprBody()
+    if !class.Object() {
+        let call = syntax.CallPtr.new_(syntax.Call { Fun: value })
+        call.set_P(f.P())
+        let count = f.Params().len()
+        if constructor_parameters(class, count) == count {
+            for i in 0i64..count { call.set_Args(call.Args().push(qualifiedExpr(f.Params().at(i).Name(), f.P()))) }
         }
-        check.serialAbstract => {
-            r#in.set_poly(f)
-        }
-        _ => {}
+        value = call.as_node()
     }
-    if r#in.kind() == check.serialPlain {
-        syntax.PropDeclPtr.expect(members.at(1)).set_Plugin(true)
-        r#in.set_cached(syntax.InitBlockPtr.expect(members.at(2)))
-    }
+    let cast = syntax.AsPtr.new_(syntax.As { X: value, Ref: check.copy_type(f.Ret()) })
+    cast.set_P(f.P())
+    f.set_ExprBody(cast.as_node())
 }
 
-// serializerFun returns the head of the function of the class's companion,
-// or of the object, that returns the plugin's serializer: serializer(), or,
-// for a class annotated @KeepGeneratedSerializer, whose serializer()
-// returns the one it names, an internal generatedSerializer(), as kotlinc's.
-@overflow(wrap)
-pub fn SerialInfoPtr.serializerFun(r#in: check.SerialInfoPtr) -> rt.Str needs { rt.Go } {
-    if r#in.keep() {
-        return rt.text("internal fun generatedSerializer()")
-    }
-    return rt.text("fun serializer()")
+/// How many parameters the constructor of a serializer takes that the plugin calls for
+/// a type with `count` arguments. 0 if there is no such constructor.
+priv fn constructor_parameters(class: types.ClassSymPtr, count: i64) -> i64 needs { rt.Go } {
+    if !class.Ctor().is_nil() { return class.Ctor().Params().len() }
+    for i in 0i64..class.Ctors().len() { if class.Ctors().at(i).Params().len() == count { return count } }
+    0
 }
 
-// noSerializer reports that kc found no serializer for a property of type
-// t, written ref, at pos: kotlinc's SERIALIZER_NOT_FOUND for Any, Any?, a
-// class that serialNotFound finds, and a type argument that is one
-// (c.serialMissing), and else that kc doesn't
-// support it, which other reports instead if set. It reports whether it
-// reported kotlinc's error.
-priv fn serial_primitive(kind: u8) -> rt.Str needs { rt.Go } {
-    match kind {
-        types.Int => rt.text("Int")
-        types.Long => rt.text("Long")
-        types.Short => rt.text("Short")
-        types.Byte => rt.text("Byte")
-        types.Char => rt.text("Char")
-        types.Float => rt.text("Float")
-        types.Double => rt.text("Double")
-        types.Bool => rt.text("Boolean")
-        types.String => rt.text("String")
-        _ => rt.Str {}
+/// The expression `a.b.C`.
+pub fn qualifiedExpr(name: rt.Str, at: syntax.Pos) -> syntax.Node needs { rt.Go } {
+    let parts = name.split(rt.text("."))
+    let first = syntax.IdentPtr.new_(syntax.Ident { Name: parts.at(0) })
+    first.set_P(at)
+    let x = first.as_node()
+    for i in 1i64..parts.len() {
+        let member = syntax.MemberPtr.new_(syntax.Member { X: x, Name: parts.at(i) })
+        member.set_P(at)
+        x = member.as_node()
     }
+    x
 }
 
-/// Java's class for a primitive type, or "".
-priv fn box_name(kind: u8) -> rt.Str needs { rt.Go } {
-    match kind {
-        types.Int => rt.text("Integer")
-        types.Long => rt.text("Long")
-        types.Short => rt.text("Short")
-        types.Byte => rt.text("Byte")
-        types.Char => rt.text("Character")
-        types.Float => rt.text("Float")
-        types.Double => rt.text("Double")
-        types.Bool => rt.text("Boolean")
-        _ => rt.Str {}
+/// The name of S in a class's `@Serializable(with = S::class)`, or nothing.
+fn customSerializer(class: syntax.ClassDeclPtr) -> rt.Str needs { rt.Go } {
+    let (_, name) = named_serializer(class.Annotations())
+    name
+}
+
+/// The annotation `@Serializable(with = S::class)`, and the name of S.
+fn named_serializer(annotations: rt.Slice<syntax.Annotation>) -> (syntax.AnnotationPtr, rt.Str) needs { rt.Go } {
+    for i in 0i64..annotations.len() {
+        let a = annotations.at(i)
+        if (!a.Name.is("Serializable") && !a.Name.is("kotlinx.serialization.Serializable")) || a.Args.len() != 1 { continue }
+        let arg = a.Args.at(0)
+        if !arg.Name.is_empty() && !arg.Name.is("with") { continue }
+        let name = syntax.class_literal(arg.X)
+        if !name.is_empty() { return (syntax.AnnotationPtr { h: rt.handle(annotations.addr(i)) }, name) }
     }
+    (syntax.AnnotationPtr {}, rt.Str {})
 }

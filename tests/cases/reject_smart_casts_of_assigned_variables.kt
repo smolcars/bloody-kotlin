@@ -198,4 +198,8 @@ fun checkAfterNull(first: String?) { var s = first; s = null; later { s = "a" };
     println(s.length) }
 fun checkInRunAfterNull(first: String?) { var s = first; s = null; later { s = "a" }; run { if (s != null)
     println(s.length) } }
+fun changeInInitializer(first: String?) { var s = orNull(first ?: "a"); val o = object { init { if (s != null) { later { s = "a" }
+    println(s.length) } } }; s = null }
+fun returnAfterNull(first: String?, c: Boolean) { var s = first; s = null; later { s = "a" }; if (c) { s = "x"; return }; if (s != null)
+    println(s.length) }
 fun main() {}

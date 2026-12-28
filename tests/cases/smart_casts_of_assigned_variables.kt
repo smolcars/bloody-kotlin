@@ -92,8 +92,11 @@ fun checkBeforeLaterInLater(first: String?) { var s = first?.trim(); later { if 
 fun checkAfterLaterInTry(first: String?) { var s = first; try { later { s = "try" } } catch (e: Exception) { println("caught") }; if (s != null) println(s.length) }
 fun checkInInitializer(first: String?) { var s = first?.trim(); val o = object { init { if (s != null) println(s.length) } }; s = null; println(s) }
 fun argumentBesideLaterInRun(first: String?) { var s = first; two(s!!, run { later { s = "nested" } }); println(s.length) }
+fun checkInRunInInitializer(first: String?) { var s = first?.trim(); val o = object { init { run { if (s != null) println(s.length) } } }; s = null; println(s) }
+fun assignedInBranchAfterNull(first: String?, c: Boolean) { var s = first; s = null; later { s = "later" }; if (c) s = "branch"; if (s != null) println(s.length) else println("none") }
+fun assignedInRunAfterNull(first: String?) { var s = first; s = null; later { s = "later" }; run { s = "in place" }; if (s != null) println(s.length) }
 fun main() {
-    for (s in listOf(null, " a")) checkInInitializer(s)
+    for (s in listOf(null, " a")) { checkInInitializer(s); checkInRunInInitializer(s); assignedInBranchAfterNull(s, s == null); assignedInRunAfterNull(s) }
     argumentBesideLaterInRun("ab")
     for (s in listOf(null, " a")) { checkBeforeLaterInLater(s); checkAfterLaterInTry(s) }
     for (s in listOf(null, " a")) { assignedByClassInRun(s); checkInSecondLater(s); checkInSecondClass(s) }

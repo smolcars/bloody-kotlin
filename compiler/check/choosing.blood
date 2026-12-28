@@ -1,0 +1,169 @@
+namespace check
+
+// Chooses the function that a call means with `infer`, from the types of the arguments. The
+// rules in call.blood have checked these by then, each once and without an expected type.
+
+/// An argument whose calls could be solved without the call around it.
+@derive(Copy)
+struct EarlyCall {
+    sys: check.SystemPtr
+    i: i64
+}
+
+/// Whether the inference can choose the function of `x`. It can't yet if an argument has a
+/// lambda, a callable reference or a collection literal.
+fn CheckerPtr.can_choose(c: CheckerPtr, x: syntax.CallPtr, want: types.Type) -> bool needs { rt.Go } {
+    let found: Vec<syntax.CallPtr> = []
+    c.stubs().is_nil() && !want.HasVars() && x.TypeArgs().len() == 0 && !c.hinted(x.as_node()) && calls_in(x.as_node(), mut found)
+}
+
+/// The candidate of `cs` that `x` means, with what its arguments, whose types are `ts`, say of
+/// its type variables. None if that isn't clear. The older rules choose or report it then.
+fn CheckerPtr.choose(c: CheckerPtr, x: syntax.CallPtr, cs: rt.Slice<check.CandidatePtr>, ts: rt.Slice<types.Type>, partials: rt.Slice<check.SystemPtr>) -> Option<check.CandidatePtr> needs { rt.Go } {
+    let args = x.Args()
+    for i in 0i64..args.len() {
+        if ts.at(i).K == types.Invalid { return .None }
+    }
+    let .Some(found) = c.choose_overload(x, cs) else { return .None }
+    if found.len() != 1 { return .None }
+    let one = rt.slice_of<check.CandidatePtr>([cs.at(found[0].to_i64())])
+    for long_literals in [false, true] {
+        let fitting = c.applicable(one, x, ts, partials, long_literals)
+        if fitting.len() == 1 { return .Some(chosen_one(fitting.at(0))) }
+    }
+    c.constrain(one.at(0), x, ts, partials, true)
+    .Some(chosen_one(one.at(0)))
+}
+
+priv fn chosen_one(cd: check.CandidatePtr) -> check.CandidatePtr needs { rt.Go } {
+    cd.set_was_chosen(true)
+    cd
+}
+
+/// Which of `cs` the call `x` means: none if no function fits, several if it is ambiguous.
+/// `Option.None` if the call has a part that the inference can't type yet.
+fn CheckerPtr.choose_overload(c: CheckerPtr, x: syntax.CallPtr, cs: rt.Slice<check.CandidatePtr>) -> Option<Vec<u64>> needs { rt.Go } {
+    let v = infer.Solver.new()
+    let read = BranchReading {}
+    c.declare_missing(mut v.system.types, mut read.odd)
+    let receiver = cs.at(0).ext()
+    let is_extension = receiver.K != types.Invalid
+    let operands: Vec<infer.Operand> = []
+    if is_extension {
+        operands.push(.Value { ty: to_infer(mut v.system.types, c.platformRecv(x, receiver), mut read.odd) })
+    }
+    let args = x.Args()
+    for i in 0i64..args.len() {
+        operands.push(c.branch_operand(mut v, BranchValue { x: args.at(i) }, .Dependent, mut read))
+    }
+    let candidates: Vec<infer.Candidate> = []
+    for i in 0i64..cs.len() {
+        let cd = cs.at(i)
+        if (cd.ext_K() != types.Invalid) != is_extension || is_extension && !types.Type.same(cd.ext(), receiver) { return .None }
+        candidates.push(c.candidate(mut v, x, cd, mut read))
+    }
+    c.declare_missing(mut v.system.types, mut read.odd)
+    if read.odd || !v.system.faults().is_empty() { return .None }
+    .Some(v.choose(candidates, [], operands))
+}
+
+/// The function of `cd` as `x` calls it.
+priv fn CheckerPtr.candidate(c: CheckerPtr, mut v: infer.Solver, x: syntax.CallPtr, cd: check.CandidatePtr, mut read: BranchReading) -> infer.Candidate needs { rt.Go } {
+    let f = cd.f()
+    if cd.explicit() || x.TypeArgs().len() > 0 || f.NoInferRecv() || !cd.ctx().is_nil() { read.odd = true }
+    let callee = check.CalleePtr { h: cd.h }
+    let type_params = c.variables_of(mut v.system.types, cd, mut read)
+    let params: Vec<infer.TypeId> = []
+    let is_extension = cd.ext_K() != types.Invalid
+    if is_extension {
+        params.push(to_infer(mut v.system.types, types.Subst_ApplyIn(cd.sub(), f.Recv()), mut read.odd))
+    }
+    let elements: Vec<u64> = []
+    let args = x.Args()
+    for i in 0i64..args.len() {
+        let param = callee.param(i)
+        if param.NoInfer() || c.is_converted(cd, i) { read.odd = true }
+        if param.Vararg() { elements.push(params.len()) }
+        params.push(to_infer(mut v.system.types, cd.params().at(i), mut read.odd))
+    }
+    let owner = f.Owner()
+    infer.Candidate {
+        function: infer.Function { type_params, params, result: v.system.types.any(), is_extension }
+        vararg: if callee.usesVararg() { .Some(elements) } else { .None }
+        defaults: callee.omitted(args.len()).to_u64()
+        is_java: !owner.is_nil() && check.isJavaClass(owner)
+    }
+}
+
+/// The numbers that an operator of a number has an overload for.
+@derive(Copy, Eq)
+enum Operands {
+    /// `plus`, `compareTo` and the like.
+    Numbers
+    /// `rangeTo` and the like.
+    Integers
+    /// Only one type, as `shl`.
+    One
+}
+
+/// What the function `name` of a number takes.
+fn takes_numbers(name: rt.Str) -> Operands needs { rt.Go } {
+    let operators = ["plus", "minus", "times", "div", "rem", "mod", "compareTo"]
+    if operators.any({ known => name.is(known) }) { .Numbers } else { .One }
+}
+
+/// Checks `y`, a call or a branching expression to the right of an operator of a number,
+/// which has an overload for each of `takes`. None if `y` has a part that the inference can't
+/// type yet. It isn't checked then.
+fn CheckerPtr.chosen_operand(c: CheckerPtr, y: syntax.Node, takes: Operands) -> Option<types.Type> needs { rt.Go } {
+    let found: Vec<syntax.CallPtr> = []
+    let node = check.uncheck(y)
+    if takes == .One || !c.stubs().is_nil() || !calls_in(node, mut found) || found.is_empty() && !check.branches(node) { return .None }
+    let outer = c.tree()
+    let sys = check.SystemPtr {}
+    if !found.is_empty() {
+        sys = c.keep_tree_open(node)
+        if sys.is_nil() { return .None }
+        if !check.ownBranches(node) { c.set_sink(sys) }
+    }
+    let errors = c.errs().len()
+    let t = c.value(c.standalone(y), check.noWant)
+    c.set_tree(outer)
+    if !sys.is_nil() && sys.vars().len() == 0 && sys.fixups().len() == 0 && !check.branches(node) { return .Some(t) }
+    if c.errs().len() == errors && !check.never(t) && c.solve_operand(node, sys, takes) is .Some(solved) { return .Some(solved) }
+    if !sys.is_nil() {
+        sys.finish()
+        t = sys.final(t)
+        syntax.node(node).set_Type(t)
+    }
+    .Some(c.number_type(y, t, errors))
+}
+
+/// Solves `y`, whose open calls are those of `sys`, for the operator that takes it.
+priv fn CheckerPtr.solve_operand(c: CheckerPtr, y: syntax.Node, sys: check.SystemPtr, takes: Operands) -> Option<types.Type> needs { rt.Go } {
+    let v = infer.Solver.new()
+    let read = BranchReading {}
+    c.declare_missing(mut v.system.types, mut read.odd)
+    let operand = c.branch_operand(mut v, BranchValue { x: y }, .Dependent, mut read)
+    if read.odd || !v.system.faults().is_empty() { return .None }
+    let functions: Vec<infer.Candidate> = []
+    for number in [types.IntType, types.LongType, types.ShortType, types.ByteType, types.DoubleType, types.FloatType] {
+        if takes == .Integers && functions.len() == 4 { break }
+        let param = to_infer(mut v.system.types, number, mut read.odd)
+        functions.push(infer.Candidate { function: infer.Function { type_params: [], params: [param], result: v.system.types.any() } })
+    }
+    c.declare_missing(mut v.system.types, mut read.odd)
+    let best = v.choose(functions, [], [operand])
+    if read.odd || best.len() != 1 { return .None }
+    let _ = v.invoke(functions[best[0]].function, [], [operand], .Independent)
+    let ty = v.declared_type_of(operand)
+    if !v.system.faults().is_empty() { return .None }
+    let .Some(found) = from_infer(c, mut v.system.types, ty) else { return .None }
+    if !c.take_solutions(mut v, read.calls) || !c.take_types(mut v, read.parts) { return .None }
+    if !sys.is_nil() {
+        sys.settle()
+        let _ = c.take_types(mut v, read.parts)
+    }
+    syntax.node(y).set_Type(found)
+    .Some(found)
+}

@@ -120,7 +120,7 @@ fn CheckerPtr.stays_open(c: CheckerPtr, x: syntax.Node) -> bool needs { rt.Go } 
 
 /// Adds the calls that are typed with `x` to `found`. False if there is a part that isn't
 /// typed at once.
-priv fn calls_in(x: syntax.Node, mut found: Vec<syntax.CallPtr>) -> bool needs { rt.Go } {
+fn calls_in(x: syntax.Node, mut found: Vec<syntax.CallPtr>) -> bool needs { rt.Go } {
     match syntax.node(x) {
         .Call(call) => {
             if call.CL() || call.Literal() { return false }
@@ -166,7 +166,7 @@ priv fn operands_of(x: syntax.Node) -> Vec<syntax.Node> needs { rt.Go } {
 fn CheckerPtr.solve_call(c: CheckerPtr, x: syntax.CallPtr, cd: check.CandidatePtr, sys: check.SystemPtr, want: types.Type) -> Option<types.Type> needs { rt.Go } {
     let waits = sys.lambdas().len() > 0 || sys.clAtoms().len() > 0 || sys.csrAtoms().len() > 0
     let builds = !c.stubs().is_nil() || want.HasVars()
-    if waits || builds || !sys.unfixed() || c.unitLast() == x.as_node() || c.hinted(x.as_node()) {
+    if waits || builds || !sys.unfixed() && !cd.was_chosen() || c.unitLast() == x.as_node() || c.hinted(x.as_node()) {
         return .None
     }
     // shortcut: the older rules compare an argument with a parameter whose type is written as a
@@ -303,10 +303,11 @@ fn SystemPtr.join_tree(s: SystemPtr) needs { rt.Go } {
 
 /// Finishes `s`, whose calls the inference in infer/ has solved. What the older rules found
 /// wrong isn't.
-priv fn SystemPtr.settle(s: SystemPtr) needs { rt.Go } {
+fn SystemPtr.settle(s: SystemPtr) needs { rt.Go } {
     s.set_errs(rt.Slice<check.InferError> {})
     s.set_forks(rt.Slice<check.Fork> {})
     s.set_ok(true)
+    s.set_is_solved(true)
     s.finish()
 }
 
@@ -343,7 +344,7 @@ fn CheckerPtr.open_call(c: CheckerPtr, mut v: infer.Solver, x: syntax.CallPtr, c
     for i in 0i64..args.len() {
         let wanted = cd.params().at(i)
         let arg = args.at(i)
-        if !wanted.HasVars() {
+        if !wanted.HasVars() && !cd.was_chosen() {
             // It was checked with this type expected.
             if !c.subtype(syntax.node(arg).Type(), wanted) {
                 read.odd = true
@@ -383,15 +384,38 @@ priv fn has_exact_receiver(f: types.FunSymPtr) -> bool needs { rt.Go } {
     declared.Recv().Args().any_match({ arg => !arg.Type().is_nil() && arg.Type().Exact() })
 }
 
+/// Solves the call of `getter`, that of an extension property, on a `receiver`. `vars` are the
+/// type variables for its type parameters, which are in `sys`. False if the older rules have to
+/// do it.
+fn CheckerPtr.solve_getter(c: CheckerPtr, getter: types.FunSymPtr, receiver: types.Type, vars: rt.Map<types.TypeParamSymPtr, types.Arg>, sys: check.SystemPtr) -> bool needs { rt.Go } {
+    if !c.stubs().is_nil() || receiver.HasVars() || getter.Contexts().len() > 0 || getter.NoInferRecv() { return false }
+    let callee = check.Callee { f: getter, tparams: getter.TypeParams(), ext: receiver }
+    let cd = check.CandidatePtr.new_(check.Candidate { callee, sub: vars, sys })
+    let v = infer.Solver.new()
+    let read = BranchReading {}
+    c.declare_missing(mut v.system.types, mut read.odd)
+    let type_params = c.variables_of(mut v.system.types, cd, mut read)
+    let wanted = to_infer(mut v.system.types, types.Subst_ApplyIn(vars, getter.Recv()), mut read.odd)
+    let given = to_infer(mut v.system.types, receiver, mut read.odd)
+    let result = to_infer(mut v.system.types, types.Subst_Apply(vars, getter.Ret()), mut read.odd)
+    c.declare_missing(mut v.system.types, mut read.odd)
+    if read.odd { return false }
+    let function = infer.Function { type_params, params: [wanted], result, is_extension: true, reified: c.reified_of(cd) }
+    let call = v.invoke(function, [], [.Value { ty: given }], .Independent)
+    if !v.system.faults().is_empty() || !c.take_solutions(mut v, [OpenCall { cd, call }]) { return false }
+    sys.settle()
+    true
+}
+
 /// Whether argument `i` is turned into a functional interface or a suspend function.
-priv fn CheckerPtr.is_converted(c: CheckerPtr, cd: check.CandidatePtr, i: i64) -> bool needs { rt.Go } {
+fn CheckerPtr.is_converted(c: CheckerPtr, cd: check.CandidatePtr, i: i64) -> bool needs { rt.Go } {
     let (_, is_interface) = cd.sams().get2(i)
     let (_, is_suspend) = cd.susps().get2(i)
     is_interface || is_suspend
 }
 
 /// The type variables that stand for the type parameters of the function of `cd`.
-priv fn CheckerPtr.variables_of(c: CheckerPtr, mut arena: infer.Types, cd: check.CandidatePtr, mut read: BranchReading) -> Vec<infer.ParamId> needs { rt.Go } {
+fn CheckerPtr.variables_of(c: CheckerPtr, mut arena: infer.Types, cd: check.CandidatePtr, mut read: BranchReading) -> Vec<infer.ParamId> needs { rt.Go } {
     let found: Vec<types.Type> = []
     let declared = cd.tparams()
     for i in 0i64..declared.len() {
@@ -427,31 +451,9 @@ priv fn CheckerPtr.reified_of(c: CheckerPtr, cd: check.CandidatePtr) -> Vec<infe
     found
 }
 
-/// Whether the inference in infer/ solved the call of the function of `cd`. It has checked the
-/// arguments then and given them their types.
-fn CheckerPtr.is_solved(c: CheckerPtr, cd: check.CandidatePtr) -> bool needs { rt.Go } {
-    let declared = cd.tparams()
-    for i in 0i64..declared.len() {
-        let given = cd.sub().get(declared.at(i)).T
-        if given.K == types.TypeVar {
-            let (_, is_solved) = c.solvedVars().get2(given.Param())
-            return is_solved
-        }
-    }
-    false
-}
-
-/// Whether the inference in infer/ solved the calls of `s`.
-fn SystemPtr.is_solved(s: SystemPtr) -> bool needs { rt.Go } {
-    let vars = s.vars()
-    if vars.len() == 0 { return false }
-    let (_, is_solved) = s.c().solvedVars().get2(vars.at(0).v())
-    is_solved
-}
-
 /// Keeps what `v` found for the type variables of `calls`, or nothing if the checker has no
 /// type for one.
-priv fn CheckerPtr.take_solutions(c: CheckerPtr, mut v: infer.Solver, calls: [OpenCall]) -> bool needs { rt.Go } {
+fn CheckerPtr.take_solutions(c: CheckerPtr, mut v: infer.Solver, calls: [OpenCall]) -> bool needs { rt.Go } {
     let found: Vec<(types.TypeParamSymPtr, types.Type)> = []
     for open in calls {
         // shortcut: the older rules know the captured types of the checker, until one can stand
@@ -482,6 +484,7 @@ priv fn CheckerPtr.take_solutions(c: CheckerPtr, mut v: infer.Solver, calls: [Op
     for one in found {
         c.solvedVars().set(one.0, one.1)
     }
+    for open in calls { open.cd.set_is_solved(true) }
     true
 }
 

@@ -69,8 +69,8 @@ this order:
    order of its own.
 5. [ ] **Package-by-package rewrite**, from the leaves up.
 6. [ ] **Go's runtime.** The garbage collector is gone: the server restarts
-   instead. Goroutines, channels, panics and deferred calls are next. What is
-   left of the heap becomes a small typed arena.
+   instead. Channels and timers are gone too. Threads, panics and deferred
+   calls are next. What is left of the heap becomes a small typed arena.
 
 All of this is approved. Fixes for plugins and apps, the installer and a first
 release wait until it is done. Phase 6 needs a go-ahead first.
@@ -85,7 +85,7 @@ each part has one owner:
 
 | Part | Lines | Order |
 | --- | ---: | --- |
-| Runtime: `rt`, `parallel`, `schedule`, the server | 12,500 | Now. Its first step also removes 20,000 lines of bookkeeping from the other packages. |
+| Runtime: `rt`, `parallel`, the server | 12,500 | Now. Its first step also removes 20,000 lines of bookkeeping from the other packages. |
 | Tables and type numbers: `gen`, `typeid` | 18,700 | Now |
 | Library packages: the small ones, `kmeta`, `classfile`, `classpath`, `javasrc`, `types`, `driver`, `cmd` | 53,000 | Now, from the leaves up |
 | Plugins: Compose, serialization, Metro | 17,000 | Now, in this order, each into a [package of its own](../compiler/plugins). Parcelize is done. |

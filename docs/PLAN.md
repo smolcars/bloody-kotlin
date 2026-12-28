@@ -410,6 +410,8 @@ that returns one. None has a fix planned yet.
 **Accepted, but refused by JetBrains'**
 
 - Metro: `@ContributesIntoSet` on a class that has no constructor to inject.
+- `q += 1` in an object expression or a local class after `q = Q()` for a `var q: Q?`,
+  which needs the smart cast of a variable that nested code changes. It runs correctly.
 - The code of JetBrains' tests `javaEnumAdditionalCases`,
   `javaConstFieldFromKotlinTopLevel` and `javaClassWithEmptyAnnotationName` passes the
   checks and then stops with an error of another kind.
@@ -656,7 +658,8 @@ that returns one. None has a fix planned yet.
 - `for (s in names) r = s` after `r = ""` for a `var r: String?`: after the loop, `r`
   can be `null` for ours. A `while` loop works.
 - `try { a += 1 } catch (e: Exception) { a.size }` after `a = listOf(1)` for a
-  `var a: List<Int>?`.
+  `var a: List<Int>?`, and `try { r++ } finally { r += 2 }` after `r = 1` for a
+  `var r: Int?`.
 
 **Different class files, seen by reflection or from Java**
 

@@ -56,12 +56,106 @@ priv fn CheckerPtr.is_of_own_class(c: check.CheckerPtr, mut call: NamedCall, r: 
     if !r.outer || c.ownCls().is_nil() { return false }
     let (x, name) = (call.x, call.name)
     let class = c.get().state.cls.This()
+    if !call.is_reference && c.own_property_takes(mut call, class, r) { return true }
     // Or a static method of a superclass in Java
     if !c.hasFun(class, name, x) && !c.ownStaticTakes(name, x) { return false }
     let t = c.get().state.r#scope.narrowed(r.sym)
     if c.ownStaticTakes(name, x) || !c.onlyMembers(class, name, x) || !c.memberFun(t, name, x) { return true }
     let ts = call.argument_types(c)
     c.membersTake(class, name, x, ts) || !c.membersTake(t, name, x, ts)
+}
+
+/// Whether the call surely invokes a property of `class`, the one around the code. As in K2 that comes before the functions of a receiver `outer` further out, but only if the code can see it, its value isn't null and it takes the arguments. The type of some arguments, such as references, isn't known yet. Then the call means the outer function.
+priv fn CheckerPtr.own_property_takes(c: check.CheckerPtr, mut call: NamedCall, class: types.Type, outer: check.ImplicitRecv) -> bool needs { arena.Memory } {
+    let (x, name) = (call.x, call.name)
+    let property = c.userProp(class.class, name)
+    if !property.is_nil() && (inferring(property) || !c.propVisible(property)) || !c.hasFunProp(class, name, x) { return false }
+    let value = if property.is_nil() {
+        c.javaProperty(syntax.MemberPtr.new_(syntax.Member { Name: name }), class).0
+    } else if c.stable(property) {
+        c.get().state.r#scope.narrowed(property)
+    } else {
+        property.get().Type
+    }
+    // One of a superclass has the type parameters of that.
+    if !property.is_nil() && !property.get().Owner.is_nil() { value = types.Subst_Apply(c.memberSubst(class, property.get().Owner), value) }
+    if types.MayBeNull(value) && !value.is_platform { return false }
+    let ts = call.argument_types(c)
+    if x.get().TypeArgs.len() > 0 { return false }
+    if value.Flex().IsFunc() { return value.Flex().contexts == 0 && c.function_takes(value.Flex(), x, ts) }
+    for i in 0..ts.len() { if ts.at(i).kind == .Invalid || ts.at(i).HasVars() { return false } }
+    let invoke = arena.text("invoke")
+    if c.memberFun(value, invoke, x) && c.accessible(c.classOf(value.Flex()), c.javaMethods(c.classOf(value.Flex()), invoke), arena.Row<types.ClassSymPtr> {}).any_match({ f => c.surely_takes(f, value.Flex(), x, ts) }) { return true }
+    // As kotlinc, an extension `invoke` that is declared at the level of the outer function or further out comes after it.
+    c.extCalleesFor(invoke, value, x).any_match({ callee =>
+        c.is_nearer(callee, class.class, outer)
+            && c.surely_takes(callee.f, class, x, ts)
+            && c.subtype(value, types.Subst_Apply(c.memberSubst(class, callee.f.get().Owner), callee.f.get().Recv))
+    })
+}
+
+/// Whether `f`, a function `invoke` that a value of the type `declaring` has as a member or extension, surely takes the arguments of `x`, of the types `ts`. One with type parameters may not, as they are only inferred later.
+priv fn CheckerPtr.surely_takes(c: check.CheckerPtr, f: types.FunSymPtr, declaring: types.Type, x: syntax.CallPtr, ts: arena.Row<types.Type>) -> bool needs { arena.Memory } {
+    let (places, has_places) = check.mapArgs(f, x)
+    if !has_places || !check.conventionOperator(f) || check.deprecatedHidden(f) || f.get().Unsupported || f.get().TypeParams.len() > 0 || !c.mayTake(f, x) { return false }
+    let callee = check.CalleePtr.new_(check.Callee { f: f, amap: places, names: x.get().Names })
+    let arguments = c.memberSubst(declaring, f.get().Owner)
+    for i in 0..ts.len() {
+        let written = callee.argType(i, x.get().Args)
+        if written.HasParams() && !f.get().Owner.is_nil() {
+            // Nothing is sure about a parameter `T` of a `Value<*>` or of a class that isn't known here.
+            let (instance, is_known) = c.asSuper(declaring, f.get().Owner)
+            if !is_known || !instance.args.is_nil() && instance.args.get().List.any_match({ each => each.variance != .Invariant }) { return false }
+        }
+        let p = types.Subst_Apply(arguments, written)
+        if p.kind == .Invalid || !c.passesFor(x.get().Args.at(i), ts.at(i), p) { return false }
+    }
+    true
+}
+
+/// Whether the extension is a local function, or one that `class`, its superclasses or a receiver further in than `outer` declare.
+priv fn CheckerPtr.is_nearer(c: check.CheckerPtr, callee: check.Callee, class: types.ClassSymPtr, outer: check.ImplicitRecv) -> bool needs { arena.Memory } {
+    let f = callee.f.get()
+    if callee.dispatchRecv is .Some(r) {
+        for i in 0..c.get().state.recvs.len() {
+            let each = c.nth_receiver(i)
+            if each.sym == outer.sym { return false }
+            if each.sym == r.sym { return !f.Private }
+        }
+        return false
+    }
+    syntax.node(f.Decl) is .LocalFun(_) || !f.Owner.is_nil() && (f.Owner == class || !f.Private && class.IsSubclassOf(f.Owner))
+}
+
+/// Whether a value of the type `function` surely takes the arguments of `x`, of the types `ts`. Its type parameters are those of the classes around, so nothing infers them.
+priv fn CheckerPtr.function_takes(c: check.CheckerPtr, function: types.Type, x: syntax.CallPtr, ts: arena.Row<types.Type>) -> bool needs { arena.Memory } {
+    let parameters = function.args.get().List
+    let first = parameters.len() - 1 - ts.len()
+    for i in 0..ts.len() {
+        let (argument, t, p) = (x.get().Args.at(i), ts.at(i), parameters.at(first + i))
+        if p.T.kind == .Invalid || p.variance == .Out || p.variance == .Star || check.isSpread(argument) { return false }
+        let fits = if syntax.node(argument) is .Lambda(lambda) {
+            c.takes_inputs(lambda, p.T)
+        } else if t.kind == .Invalid || t.HasVars() { c.passesOpen(argument, p.T) } else { c.passesFor(argument, t, p.T) }
+        if !fits { return false }
+    }
+    true
+}
+
+/// Whether `lambda` is one in braces, and the types that it declares for its parameters accept what a function of the type `p` gets.
+priv fn CheckerPtr.takes_inputs(c: check.CheckerPtr, lambda: syntax.LambdaPtr, p: types.Type) -> bool needs { arena.Memory } {
+    if lambda.get().Anon || !lambda.get().Ref.is_nil() { return false }
+    let declared = lambda.get().Params
+    if !p.Flex().IsFunc() { return !declared.any_match({ each => !each.get().Type.is_nil() }) }
+    let inputs = p.Flex().args.get().List
+    let first = inputs.len() - 1 - declared.len()
+    if first < 0 { return false }
+    for i in 0..declared.len() {
+        if declared.at(i).get().Type.is_nil() { continue }
+        let (input, own) = (inputs.at(first + i).T, c.resolveType(declared.at(i).get().Type))
+        if input.kind == .Invalid || own.kind == .Invalid || !c.subtype(input, own) { return false }
+    }
+    true
 }
 
 /// How the call fits the `i`th receiver, of which `member` is. If `has_fallback`, a receiver further in has functions that don't take the arguments, and then this one needn't take their types.

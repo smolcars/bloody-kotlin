@@ -102,7 +102,7 @@ Before a merge, run everything with one command:
 proof check
 ```
 
-It needs only Blood, [`proof`](#tools-in-blood), Python, a JDK 21 and `BLOODY_KOTLIN_WORK`. It fetches the
+It needs only Blood, a built [`proof`](#tools-in-blood), Python, a JDK 21 and `BLOODY_KOTLIN_WORK`. It fetches the
 inputs, builds the compiler, runs the checks below one at
 a time and keeps their output in `results`. `--apps=all` also builds the nine
 [pinned apps](APPS.md), and `--apps=noah,tasks` only those, which have to be set up

@@ -60,7 +60,8 @@
 //              goes to the server that compiled it last, if it is free, and a new server starts
 //              when every one is busy, so there are as many as the build ran tasks at once. A
 //              server that fails, and the servers of a kc binary that changed, are replaced;
-//              a task whose server fails runs kc as a process of its own.
+//              a task whose server gives no answer runs kc as a process of its own,
+//              after a warning.
 //   KC_SERVE_LIBRARIES  how many modules' class paths a server keeps, its kc -serve -libraries
 //              (default 16)
 //   KC_JOBS    kc's -j, how many goroutines check and generate code (default: one per CPU)
@@ -90,10 +91,12 @@ object KcServe {
   }
   private var binary: String? = null
   private val idle = ArrayList<Server>()
+  private val log = File(System.getProperty("java.io.tmpdir"), "kc-serve-${ProcessHandle.current().pid()}.log")
 
   // compile runs kc's args, the arguments after the binary, for a task on a server, and returns
-  // kc's exit code and output, or null if no server answered.
-  fun compile(kc: String, args: List<String>, task: String): Pair<Int, String>? {
+  // kc's exit code and output, or null if no server answered. died gets where a server that gave
+  // no answer says why.
+  fun compile(kc: String, args: List<String>, task: String, died: (File) -> Unit): Pair<Int, String>? {
     val server = take(kc, task) ?: return null
     try {
       server.input.write(args.joinToString(",", "[", "]") { quote(it) })
@@ -102,6 +105,7 @@ object KcServe {
       val answer = server.output.readLine()
       if (answer == null) {
         server.process.destroy()
+        died(log)
         return null
       }
       val code = Regex("\"code\":(-?\\d+)").find(answer)!!.groupValues[1].toInt()
@@ -110,6 +114,7 @@ object KcServe {
       return code to out
     } catch (e: Exception) {
       server.process.destroy()
+      died(log)
       return null
     }
   }
@@ -133,7 +138,6 @@ object KcServe {
     return runCatching {
       val command = mutableListOf(kc, "-serve")
       System.getenv("KC_SERVE_LIBRARIES")?.let { command += listOf("-libraries", it) }
-      val log = File(System.getProperty("java.io.tmpdir"), "kc-serve-${ProcessHandle.current().pid()}.log")
       Server(stamp, ProcessBuilder(command)
         .redirectError(ProcessBuilder.Redirect.appendTo(log)).start())
     }.getOrNull()
@@ -591,7 +595,9 @@ if (gradle.parent == null) {
       dest.deleteRecursively()
       dest.mkdirs()
       val started = System.nanoTime()
-      val served = if (System.getenv("KC_SERVE") != "1") null else KcServe.compile(kc, args.drop(1), task.path)
+      val served = if (System.getenv("KC_SERVE") != "1") null else KcServe.compile(kc, args.drop(1), task.path) {
+        logger.warn("kc: ${task.path}: the server gave no answer (see $it), so kc compiles it alone")
+      }
       val (exit, output) = served ?: run {
         val process = ProcessBuilder(args).redirectErrorStream(true).start()
         val output = process.inputStream.bufferedReader().readText()

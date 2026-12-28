@@ -1,11 +1,13 @@
 // CASE: an unresolved class literal
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 fun f() {
     Kek::class
     String::class
 }
 // CASE: projections of a typealias's arguments on a class literal's left side
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 class UpperBoundOutIn<out A, in T : A>
 typealias UB<A, T> = UpperBoundOutIn<A, T>
 fun f() {
@@ -88,6 +90,7 @@ fun f(js: JSub, s: Sub) {
 }
 // CASE: published properties, and the components of data classes, in public inline functions
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 data class D(@property:PublishedApi internal val x: Int, val y: Int)
 data class F(@PublishedApi internal val w: Int)
 inline fun use(data: D, f: F) {

@@ -1,5 +1,5 @@
 // The warnings kotlinc 2.5.0 reports with -Wextra of the modality
-// modifiers below, as TestWarningsModality reads them: each line ends with
+// modifiers below: each line ends with
 // a comment naming the warnings it reports, if any.
 interface I {
     open val gav: Int get() = 42 // REDUNDANT_MODALITY_MODIFIER

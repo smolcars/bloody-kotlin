@@ -1,5 +1,5 @@
 // The warnings kotlinc 2.5.0 reports of x.f() that may invoke a property
-// f whose type is omitted, as TestWarningsOrderDependent reads them: the
+// f whose type is omitted: the
 // property is being inferred, or its inference runs into a cycle, so the
 // result depends on the order of inference (KT-76240). Its own
 // initializer, val d = O1.d(), is a loop of one, which isn't reported.

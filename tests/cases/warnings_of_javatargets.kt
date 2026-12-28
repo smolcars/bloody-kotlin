@@ -1,5 +1,5 @@
-// The warnings kotlinc 2.5.0 reports of the annotation classes below, as
-// TestWarningsIncompatibleTargets reads them: each line ends with a comment naming
+// The warnings kotlinc 2.5.0 reports of the annotation classes below:
+// each line ends with a comment naming
 // the warnings it reports, if any.
 import java.lang.annotation.ElementType
 import java.lang.annotation.Target as JT

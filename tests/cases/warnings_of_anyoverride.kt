@@ -1,5 +1,5 @@
 // The POTENTIALLY_NON_REPORTED_ANNOTATION warnings kotlinc 2.5.0
-// reports of the overrides below, as TestWarningsAnyOverride reads them:
+// reports of the overrides below:
 // each line ends with a comment naming the warnings it reports, if any.
 annotation class Other
 

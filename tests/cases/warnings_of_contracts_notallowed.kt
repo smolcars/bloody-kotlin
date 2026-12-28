@@ -66,3 +66,4 @@ fun ops(x: Any, y: Any, v: V, v2: V?, v3: V?, i: Int?, j: Int?) {
     v3.v
 }
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place

@@ -1,5 +1,5 @@
-// The warnings kotlinc 2.5.0 reports of the modifiers below, which mean nothing where they are, as
-// TestWarningsModifierTarget reads them: each line ends with a comment naming
+// The warnings kotlinc 2.5.0 reports of the modifiers below, which mean nothing where they are:
+// each line ends with a comment naming
 // the warnings it reports, if any.
 open interface I1 // REDUNDANT_MODIFIER_FOR_TARGET
 public open interface I2 { open interface N } // REDUNDANT_MODIFIER_FOR_TARGET

@@ -1,5 +1,5 @@
-// The diagnostics kotlinc 2.5.0 reports of the code below, as
-// TestResolutionCases reads them (error for an error), from
+// The diagnostics kotlinc 2.5.0 reports of the code below,
+// from
 // callResolution/eagerLambdaAnalysis/*FeatureDisabled: without
 // EagerLambdaAnalysis, off in 2.5, @OverloadResolutionByLambdaReturnType
 // checks the lambda once, against the first candidate's function type,

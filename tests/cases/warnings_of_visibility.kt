@@ -146,3 +146,4 @@ class ProtectedJava : java.util.AbstractList<String>() {
     protected override fun removeRange(fromIndex: Int, toIndex: Int) {}
 }
 // NAMES: -Wextra
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place

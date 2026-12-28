@@ -1,5 +1,5 @@
-// The warnings kotlinc 2.5.0 reports of the modifiers below, as
-// TestWarningsModifiers reads them: each line ends with a comment naming
+// The warnings kotlinc 2.5.0 reports of the modifiers below:
+// each line ends with a comment naming
 // the warnings it reports, if any.
 open class Base { open fun b() {}; open val v: Int = 0 }
 class F(open val p: Int, val q: Int) : Base() { // NON_FINAL_MEMBER_IN_FINAL_CLASS

@@ -1,6 +1,6 @@
 // The deprecations of JDK 21's List.getFirst() and getLast() and JDK
-// 11's Collection.toArray(IntFunction) below, as TestWarningsJDKList reads
-// them: each line ends with a comment naming the warnings it reports, if
+// 11's Collection.toArray(IntFunction) below:
+// each line ends with a comment naming the warnings it reports, if
 // any, or "error". They follow kotlinc 2.5.0's JvmMappedScope and the
 // tests newListMethods.kt and implementationsForSequencedCollection.kt
 // of its diagnostics tests, for JDK 21.

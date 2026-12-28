@@ -1,6 +1,6 @@
 // The warnings kotlinc 2.5.0 reports of class literals of typealiases
-// written with type arguments it only warns of until Kotlin 2.6, as
-// TestWarningsClassLiteralAliases reads them: each line ends with a
+// written with type arguments it only warns of until Kotlin 2.6:
+// each line ends with a
 // comment naming the warnings it reports, if any.
 class Some
 
@@ -29,3 +29,4 @@ fun literals() = listOf(
     AliasOfAlias<Int, String>::class, // WRONG_NUMBER_OF_TYPE_ARGUMENTS_IN_GET_CLASS_WARNING
 )
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place

@@ -1,4 +1,5 @@
 // NAMES: -Wextra -Xmulti-platform -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt -Xexpect-actual-classes
+// OTHER ORDER: ours reports the common sources first, where kotlinc sorts all files by path
 // FILE: common.kt
 // The redundant visibility modifiers and Unit return types of expect
 // declarations, as kotlinc reports them in a common source set (with

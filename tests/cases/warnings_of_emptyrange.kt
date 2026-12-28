@@ -1,6 +1,6 @@
 // The warnings kotlinc 2.5.0 reports with -Xuse-fir-experimental-checkers
 // (not -Wextra) of the empty ranges of
-// constants below, as TestWarningsEmptyRange reads them: each line ends
+// constants below: each line ends
 // with a comment naming the warnings it reports, if any. They follow its
 // EmptyRangeChecker and the test extraCheckers/emptyRangeChecker of its
 // diagnostics tests.

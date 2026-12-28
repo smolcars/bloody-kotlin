@@ -27,7 +27,7 @@ import lib.Buffer
 fun created(): Buffer = Buffer.create()
 val companion = Buffer
 // FILE: use.kt
-// The warnings kotlinc 2.5.0 reports below, as TestWarningsAliasImport reads them.
+// The warnings kotlinc 2.5.0 reports below.
 // The file imports the class lib.Buffer, which another package's deprecated
 // typealias of the same name expands to: its constructor calls name the class,
 // not the typealias, as in Ktor's ktor-io.

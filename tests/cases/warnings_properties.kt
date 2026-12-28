@@ -42,6 +42,7 @@ fun f(l: MutableList<String>, m: MutableMap<String, Int>) {
 }
 // CASE: local visibility
 // NAMES: -Wextra
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 fun f() {
     public var a = 0
     private var b = 0

@@ -1,5 +1,5 @@
 // The UNNECESSARY_LATEINIT warnings kotlinc 2.5.0 reports of the
-// lateinit properties below, as TestWarningsLateinit reads them: each
+// lateinit properties below: each
 // line ends with a comment naming the warnings it reports, if any.
 class Test {
     lateinit var someRunnable: Runnable // UNNECESSARY_LATEINIT

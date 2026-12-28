@@ -1,6 +1,6 @@
 // The ILLEGAL_TYPE_ARGUMENT_FOR_VARARG_PARAMETER_WARNING warnings
-// kotlinc 2.5.0 reports of the calls below, as
-// TestWarningsVarargNothing reads them: each line ends with a comment
+// kotlinc 2.5.0 reports of the calls below:
+// each line ends with a comment
 // naming the warnings it reports, if any.
 fun <T> f(vararg xs: T): Int = xs.size
 fun <T : CharSequence?> g(vararg xs: T): Int = xs.size

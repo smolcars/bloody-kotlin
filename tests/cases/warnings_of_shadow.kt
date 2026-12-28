@@ -1,5 +1,5 @@
-// The warnings kotlinc 2.5.0 reports of the extensions below, as
-// TestWarningsShadow reads them: each line ends with a comment naming the
+// The warnings kotlinc 2.5.0 reports of the extensions below:
+// each line ends with a comment naming the
 // warnings it reports, if any.
 interface T1 { fun test1() {} }
 fun T1.test1() {} // EXTENSION_SHADOWED_BY_MEMBER

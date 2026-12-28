@@ -1,5 +1,5 @@
-// The warnings kotlinc 2.5.0 reports of the @JvmExposeBoxed annotations below, as
-// TestWarningsUselessExposeBoxed reads them: each line ends with a comment naming
+// The warnings kotlinc 2.5.0 reports of the @JvmExposeBoxed annotations below:
+// each line ends with a comment naming
 // the warnings it reports, if any. One that names a declaration without value
 // classes in its signature only renames it, as @JvmName does.
 @file:OptIn(ExperimentalStdlibApi::class)

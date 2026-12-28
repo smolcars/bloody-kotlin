@@ -1,5 +1,5 @@
-// The warnings kotlinc 2.5.0 reports of the imports below, as
-// TestWarningsOperatorRenamed reads them: each line ends with a comment naming
+// The warnings kotlinc 2.5.0 reports of the imports below:
+// each line ends with a comment naming
 // the warnings it reports, if any.
 package p
 

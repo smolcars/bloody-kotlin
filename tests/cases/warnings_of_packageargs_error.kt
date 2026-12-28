@@ -1,5 +1,5 @@
-// The diagnostics kotlinc 2.5.0 reports of the code below, as
-// TestResolutionCases reads them (error for an error). Type arguments of
+// The diagnostics kotlinc 2.5.0 reports of the code below.
+// Type arguments of
 // the package right before the first class are an error, those of an
 // enclosing package a warning, as in generics/innerClasses/
 // qualifiedTypesResolution.

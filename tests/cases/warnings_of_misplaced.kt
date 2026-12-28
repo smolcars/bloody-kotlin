@@ -1,5 +1,5 @@
 // The warnings of type parameters' bounds declared both with them and in
-// a where clause below, as TestWarningsMisplacedConstraints reads them:
+// a where clause below:
 // each line ends with a comment naming the warnings it reports, if any.
 // They follow the tests misplacedConstraints.kt and kt46483.kt of kotlinc
 // 2.5.0's diagnostics tests.

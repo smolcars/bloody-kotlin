@@ -1,6 +1,6 @@
 // The warnings kotlinc 2.5.0 reports of annotations on the accessors of
-// member properties that get none, as TestWarningsAccessorTargets reads
-// them: each line ends with a comment naming the warnings it reports, if
+// member properties that get none:
+// each line ends with a comment naming the warnings it reports, if
 // any. A private property's default accessors, and a const or @JvmField
 // property's, aren't written; SOURCE-retention annotations aren't either.
 import kotlin.reflect.KProperty

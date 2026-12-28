@@ -1,5 +1,5 @@
-// The warnings kotlinc 2.5.0 reports of the suppressions below, as
-// TestWarningsErrorSuppression reads them: each line ends with a comment
+// The warnings kotlinc 2.5.0 reports of the suppressions below:
+// each line ends with a comment
 // naming the warnings it reports, if any.
 @Suppress("INVISIBLE_MEMBER", "INVISIBLE_REFERENCE") // ERROR_SUPPRESSION
 fun <T> f1(a: T, b: @kotlin.internal.NoInfer T): T = a

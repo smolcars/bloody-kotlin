@@ -1,5 +1,5 @@
-// The warnings kotlinc 2.5.0 reports of the calls of trimMargin below, as
-// TestWarningsTrimMargin reads them: each line ends with a comment naming
+// The warnings kotlinc 2.5.0 reports of the calls of trimMargin below:
+// each line ends with a comment naming
 // the warnings it reports, if any.
 const val blank = " "
 fun use(s: String) {}

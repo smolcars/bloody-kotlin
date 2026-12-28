@@ -1,10 +1,12 @@
 // CASE: deprecated use in a named anonymous function argument
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 @Deprecated(fun box() = foo)
 fun foo()
 // CASE: a reflection call whose lambda's parameter isn't inferred
 // NAMES:
 // ONLY JETBRAINS: Main.kt:3:11: warning: NO_REFLECTION_IN_CLASS_PATH
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 fun foo(action: (Int) -> Unit) {}
 fun f() {
     ::foo.call({ x -> x })

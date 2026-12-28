@@ -1,5 +1,5 @@
-// The warnings kotlinc 2.5.0 reports of the identity comparisons below,
-// as TestWarningsIdentity reads them: each line ends with a comment naming
+// The warnings kotlinc 2.5.0 reports of the identity comparisons below:
+// each line ends with a comment naming
 // the warnings it reports, if any.
 @file:Suppress("FINAL_UPPER_BOUND", "PLATFORM_CLASS_MAPPED_TO_KOTLIN", "SENSELESS_COMPARISON")
 class Box<T>(val t: T)

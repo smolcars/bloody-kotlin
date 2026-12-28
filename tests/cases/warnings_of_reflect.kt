@@ -1,5 +1,5 @@
 // The warnings of uses of kotlin.reflect that need kotlin-reflect, which
-// isn't on the class path, below, as TestWarningsReflection reads them:
+// isn't on the class path, below:
 // each line ends with a comment naming the warnings it reports, if any.
 // They follow kotlinc 2.5.0's AbstractFirReflectionApiCallChecker and
 // the test noReflectionInClassPath.kt of its diagnostics tests.

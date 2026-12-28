@@ -1,8 +1,8 @@
 // The warnings kotlinc 2.5.0 reports of callable references whose left
 // side is an object, a class with a companion, an enum, a class with a
 // nested class or a Java class whose static-like member they name,
-// written with '?' or type arguments, as
-// TestWarningsStaticLHS reads them: each line ends with a comment naming
+// written with '?' or type arguments:
+// each line ends with a comment naming
 // the warnings it reports, if any.
 class C {
     companion object {

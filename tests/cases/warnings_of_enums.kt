@@ -1,5 +1,5 @@
-// The warnings kotlinc 2.5.0 reports of the enum comparisons below, as
-// TestWarningsEnumComparison reads them: each line ends with a comment
+// The warnings kotlinc 2.5.0 reports of the enum comparisons below:
+// each line ends with a comment
 // naming the warnings it reports, if any. kc compiles the comparisons
 // below, which kotlinc only warns of: of two nullable types, a type
 // parameter's value or a smart-cast one.

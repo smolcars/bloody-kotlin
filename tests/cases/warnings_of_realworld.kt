@@ -1,4 +1,4 @@
-// The warnings kotlinc 2.5.0 reports below, as TestWarningsRealWorld reads them: each
+// The warnings kotlinc 2.5.0 reports below: each
 // line ends with a comment naming the warnings it reports, if any. Each case is
 // reduced from a library that kotlinc compiles without these warnings, where kc
 // reported them: kotlinx.coroutines, kotlinpoet and Ktor.

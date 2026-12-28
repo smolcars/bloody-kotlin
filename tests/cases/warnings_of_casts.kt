@@ -1,5 +1,5 @@
-// The warnings kotlinc 2.5.0 reports of the type checks and casts below,
-// as TestWarningsCasts reads them: each line ends with a comment naming
+// The warnings kotlinc 2.5.0 reports of the type checks and casts below:
+// each line ends with a comment naming
 // the warnings it reports, if any.
 open class A
 open class B

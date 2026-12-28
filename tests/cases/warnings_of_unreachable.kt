@@ -1,5 +1,5 @@
 // The warnings kotlinc 2.5.0 reports with -Wextra of the unreachable
-// code below, as TestWarningsUnreachable reads them: each line ends with
+// code below: each line ends with
 // a comment naming the warnings it reports, if any.
 fun todo(): Nothing = throw Exception()
 fun bar(a: Any? = null) {}

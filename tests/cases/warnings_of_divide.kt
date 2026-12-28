@@ -1,5 +1,5 @@
-// The warnings kotlinc 2.5.0 reports of the divisions below, as
-// TestWarningsDivision reads them: each line ends with a comment naming
+// The warnings kotlinc 2.5.0 reports of the divisions below:
+// each line ends with a comment naming
 // the warnings it reports, if any.
 import kotlin.time.Duration
 class Foo { operator fun div(x: Int) = this }

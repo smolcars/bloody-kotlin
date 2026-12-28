@@ -1,5 +1,5 @@
-// The warnings kotlinc 2.5.0 reports of the super qualifiers below, as
-// TestWarningsSuperQualifier reads them: each line ends with a comment naming
+// The warnings kotlinc 2.5.0 reports of the super qualifiers below:
+// each line ends with a comment naming
 // the warnings it reports, if any. In C, the @Suppress of t7 also drops
 // the warnings of the super qualifiers before it in C, as K2's does.
 interface B<T> {

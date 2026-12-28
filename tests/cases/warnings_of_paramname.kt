@@ -1,5 +1,5 @@
-// The PARAMETER_NAME_CHANGED_ON_OVERRIDE warnings below, as
-// TestWarningsParamName reads them: each line ends with a comment naming
+// The PARAMETER_NAME_CHANGED_ON_OVERRIDE warnings below:
+// each line ends with a comment naming
 // the warnings it reports, if any. They follow kotlinc 2.5.0's
 // diagnostics tests changeOnOverrideDiagnostic.kt,
 // namedArgumentsInOverrides.kt and invokeInFunctionClass.kt.

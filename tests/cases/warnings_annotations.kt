@@ -13,6 +13,7 @@ annotation class VarargAnno(vararg val vs: Int)
 fun f() {}
 // CASE: useless jvm expose boxed
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 @file:OptIn(ExperimentalStdlibApi::class)
 @JvmInline value class IC(val i: Int)
 @get:JvmExposeBoxed val IC.p: Int
@@ -141,6 +142,7 @@ inline val prop: Int get() = 1
 inline val <reified T> T.ext: Int get() = 1
 // CASE: opt-in annotation class used as an annotation
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 @RequiresOptIn(level = RequiresOptIn.Level.WARNING)
 annotation class Exp
 @Exp
@@ -195,6 +197,7 @@ annotation class Ann(val a: Double, val b: Double)
 @Ann(1.toDouble(), 1.5.toDouble()) class C
 // CASE: no tail calls found
 // NAMES:
+// OTHER ORDER: kotlinc prints the unused expressions before the rest
 tailrec fun t1(n: Int): Int = if (n == 0) 0 else t1(n - 1)
 tailrec fun t2(n: Int): Int = 1
 tailrec fun t3(n: Int): Int = 1 + t3(n - 1)

@@ -1,5 +1,5 @@
-// The warnings kotlinc 2.5.0 reports of the annotated function types below, as
-// TestWarningsDslMarkerPropagation reads them: each line ends with a comment naming
+// The warnings kotlinc 2.5.0 reports of the annotated function types below:
+// each line ends with a comment naming
 // the warnings it reports, if any.
 @DslMarker @Target(AnnotationTarget.CLASS, AnnotationTarget.TYPE, AnnotationTarget.TYPEALIAS)
 annotation class Marker

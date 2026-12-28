@@ -1,6 +1,6 @@
 // The warnings kotlinc 2.5.0 reports of the copy() of data classes whose
 // primary constructor isn't public, which Kotlin will give the
-// constructor's visibility, as TestWarningsDataCopy reads them: each line
+// constructor's visibility: each line
 // ends with a comment naming the warnings it reports, if any.
 @file:Suppress("NOTHING_TO_INLINE")
 

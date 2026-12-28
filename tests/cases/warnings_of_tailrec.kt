@@ -1,5 +1,5 @@
-// The warnings of the tailrec functions below, as TestWarningsTailrec
-// reads them: each line ends with a comment naming the warnings it
+// The warnings of the tailrec functions below:
+// each line ends with a comment naming the warnings it
 // reports, if any. They follow kotlinc 2.5.0's diagnostics tests
 // tailRec*.kt, and are those it reports of the same code.
 @file:Suppress("UNUSED_EXPRESSION", "UNUSED_VARIABLE", "UNREACHABLE_CODE")

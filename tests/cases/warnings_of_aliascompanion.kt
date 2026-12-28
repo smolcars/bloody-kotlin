@@ -1,5 +1,5 @@
-// The warnings kotlinc 2.5.0 reports of the valid code below, as
-// TestResolutionCases reads them. From crv/ignorabilityOnClassMembers: a
+// The warnings kotlinc 2.5.0 reports of the valid code below.
+// From crv/ignorabilityOnClassMembers: a
 // typealias of a built-in type, used as a value, is its companion.
 typealias S = String
 class A {

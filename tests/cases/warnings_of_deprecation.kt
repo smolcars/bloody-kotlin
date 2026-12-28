@@ -1,4 +1,4 @@
-// The DEPRECATION warnings below, as TestWarningsDeprecation reads them:
+// The DEPRECATION warnings below:
 // each line ends with a comment naming the warnings it reports, if any.
 // They follow kotlinc 2.5.0's FirDeprecationChecker and the tests
 // propertyUsage.kt, deprecatedAll.kt, propertyUseSiteTargetedAnnotations.kt,

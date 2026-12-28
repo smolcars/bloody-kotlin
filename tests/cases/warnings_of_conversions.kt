@@ -1,5 +1,5 @@
 // The warnings of conversions to the type a value has already and of ==
-// of arrays below, as TestWarningsConversions reads them: each line ends
+// of arrays below: each line ends
 // with a comment naming the warnings it reports, if any. They follow
 // kotlinc 2.5.0's RedundantCallOfConversionMethodChecker and
 // ArrayEqualityCanBeReplacedWithContentEquals, and the tests of

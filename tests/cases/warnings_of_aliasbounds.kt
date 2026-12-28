@@ -31,3 +31,4 @@ val inferred2 = Test(1, 2) // error
 val inferred3 = Bas(1, 1) // error
 val inArgument = listOf(Test(1, 2)) // error
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place

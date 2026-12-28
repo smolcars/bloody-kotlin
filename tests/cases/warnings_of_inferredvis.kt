@@ -8,8 +8,8 @@ object O2 : P
 fun makeA(): Any = object {}
 // FILE: b.kt
 // The warnings kotlinc 2.5.0 reports of the types below, inferred to
-// name a private class of a.kt, as TestWarningsInferredInvisible reads
-// them: each line ends with a comment naming the warnings it reports, if
+// name a private class of a.kt:
+// each line ends with a comment naming the warnings it reports, if
 // any. kc doesn't judge an if or when an expected type gives a type,
 // which kotlinc may warn of: val i2: Any = if (c) O1 else O2.
 package a

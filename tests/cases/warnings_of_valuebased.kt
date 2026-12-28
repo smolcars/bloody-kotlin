@@ -1,7 +1,7 @@
 // The warnings kotlinc 2.5.0 reports of operations that rely on the
 // identity of a value type (a primitive, a value class or a Java class
-// annotated @jdk.internal.ValueBased), as TestWarningsValueBased reads
-// them: each line ends with a comment naming the warnings it reports, if
+// annotated @jdk.internal.ValueBased):
+// each line ends with a comment naming the warnings it reports, if
 // any.
 import java.lang.ref.WeakReference
 import java.time.LocalDate

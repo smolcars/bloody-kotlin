@@ -1,6 +1,6 @@
 // The warnings kotlinc 2.5.0 reports of the valid code below, from
 // Kotlin's diagnostics tests on when exhaustiveness, inference and
-// reification, as TestResolutionCases reads them: each line ends with a
+// reification: each line ends with a
 // comment naming the warnings it reports, if any.
 
 // when/ExhaustiveNullableSelfType: an is check of the subject's type

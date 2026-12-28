@@ -1,6 +1,6 @@
 // The warnings kotlinc 2.5.0 reports of RUNTIME-retention annotations on
-// lambdas compiled to invokedynamic, whose objects don't keep them, as
-// TestWarningsIndyLambdas reads them: each line ends with a comment
+// lambdas compiled to invokedynamic, whose objects don't keep them:
+// each line ends with a comment
 // naming the warnings it reports, if any.
 @Target(AnnotationTarget.FUNCTION)
 @Retention(AnnotationRetention.RUNTIME)

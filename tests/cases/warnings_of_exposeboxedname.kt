@@ -1,6 +1,6 @@
 // The warnings kotlinc 2.5.0 reports of @JvmExposeBoxed names that are
-// valid JVM names but not Java identifiers, which Java code can't call,
-// as TestWarningsExposeBoxedNames reads them: each line ends with a
+// valid JVM names but not Java identifiers, which Java code can't call:
+// each line ends with a
 // comment naming the warnings it reports, if any.
 @file:OptIn(ExperimentalStdlibApi::class)
 

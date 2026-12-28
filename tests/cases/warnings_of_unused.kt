@@ -1,5 +1,5 @@
-// The warnings kotlinc 2.5.0 reports of the unused expressions below, as
-// TestWarningsUnused reads them: each line ends with a comment naming the
+// The warnings kotlinc 2.5.0 reports of the unused expressions below:
+// each line ends with a comment naming the
 // warnings it reports, if any.
 object O
 enum class E { A }

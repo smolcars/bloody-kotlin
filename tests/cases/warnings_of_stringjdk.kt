@@ -1,5 +1,5 @@
-// The JDK members of java.lang.String that kotlin.String has, as
-// TestStringJDKMembers reads them: each line ends with a comment naming
+// The JDK members of java.lang.String that kotlin.String has:
+// each line ends with a comment naming
 // the warnings it reports, if any, or "error". kotlinc 2.5.0 with JDK 21
 // lets String have CharSequence's chars() and codePoints() of JDK 8
 // (JvmBuiltInsSignatures' visible signatures), not its other JDK members.

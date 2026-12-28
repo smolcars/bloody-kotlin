@@ -1,5 +1,5 @@
-// The warnings kotlinc 2.5.0 reports of the context parameters' names below, as
-// TestWarningsContextParameterNames reads them: each line ends with a comment naming
+// The warnings kotlinc 2.5.0 reports of the context parameters' names below:
+// each line ends with a comment naming
 // the warnings it reports, if any.
 interface I1 {
     context(x: Int) fun foo()

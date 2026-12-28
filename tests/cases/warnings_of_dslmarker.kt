@@ -1,6 +1,6 @@
 // The DSL_MARKER_APPLIED_TO_WRONG_TARGET warnings kotlinc 2.5.0 reports
-// of the DSL marker annotations below, as TestWarningsDslMarkerTarget
-// reads them: each line ends with a comment naming the warnings it
+// of the DSL marker annotations below:
+// each line ends with a comment naming the warnings it
 // reports, if any.
 @DslMarker
 @Target(AnnotationTarget.CLASS, AnnotationTarget.TYPEALIAS, AnnotationTarget.TYPE, AnnotationTarget.FUNCTION, AnnotationTarget.PROPERTY,

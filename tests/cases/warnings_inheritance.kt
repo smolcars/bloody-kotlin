@@ -43,6 +43,7 @@ fun test() {
 }
 // CASE: abstract tailrec
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 abstract class H {
     abstract tailrec fun f(x: Int)
     open tailrec fun g(x: Int) { g(x) }

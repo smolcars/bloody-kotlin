@@ -1,5 +1,5 @@
-// The warnings kotlinc 2.5.0 reports of the valid code below, as
-// TestResolutionCases reads them. From
+// The warnings kotlinc 2.5.0 reports of the valid code below.
+// From
 // typeArguments/inTypeRefsInPackagesInternalError (KT-84167): type
 // arguments of a package are a warning in 2.5, and left out.
 package part1.part2.part3

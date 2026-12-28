@@ -1,5 +1,5 @@
-// The warnings kotlinc 2.5.0 reports of the uses of typealiases of deprecated classes below, as
-// TestWarningsAliasExpansionDeprecated reads them: each line ends with a comment naming
+// The warnings kotlinc 2.5.0 reports of the uses of typealiases of deprecated classes below:
+// each line ends with a comment naming
 // the warnings it reports, if any.
 @Deprecated("")
 class Foo
@@ -46,4 +46,3 @@ class K<T : Test1> // FINAL_UPPER_BOUND TYPEALIAS_EXPANSION_DEPRECATION
 val r3 = Foo::class // DEPRECATION
 val r4 = Test2::class // TYPEALIAS_EXPANSION_DEPRECATION
 // NAMES:
-// ONLY JETBRAINS: Main.kt:24:27: warning: TYPEALIAS_EXPANSION_DEPRECATION

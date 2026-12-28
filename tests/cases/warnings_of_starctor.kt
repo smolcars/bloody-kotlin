@@ -15,7 +15,7 @@ class Date(val year: Int, val month: Int, val day: Int)
 @kotlin.internal.LowPriorityInOverloadResolution
 fun Date(year: Int, monthNumber: Int, dayOfMonth: Int): Date = Date(year, monthNumber, dayOfMonth)
 // FILE: use.kt
-// The errors kotlinc 2.5.0 reports below, as TestStarImportedCtorAndFun reads them:
+// The errors kotlinc 2.5.0 reports below:
 // none. A star import brings a class and a function of its name, and the call
 // takes the one its arguments' types fit, as in kotlinx.serialization's JSON
 // format: the function, for a companion object of type Json.

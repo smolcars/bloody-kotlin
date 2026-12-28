@@ -1,5 +1,5 @@
-// The warnings of overrides of deprecated members below, as
-// TestWarningsOverrideDeprecation reads them: each line ends with a
+// The warnings of overrides of deprecated members below:
+// each line ends with a
 // comment naming the warnings it reports, if any. They follow kotlinc
 // 2.5.0's FirOverrideChecker and the tests deprecatedInheritance.kt,
 // deprecatedPropertyInheritance.kt and

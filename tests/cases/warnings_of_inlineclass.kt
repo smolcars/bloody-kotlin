@@ -1,5 +1,5 @@
-// The warnings of the deprecated inline classes below, as
-// TestWarningsInlineClass reads them: each line ends with a comment
+// The warnings of the deprecated inline classes below:
+// each line ends with a comment
 // naming the warnings it reports, if any. They follow the tests
 // inlineClassDeprecated.kt and inlineClassDeclaration.kt of kotlinc
 // 2.5.0's diagnostics tests.

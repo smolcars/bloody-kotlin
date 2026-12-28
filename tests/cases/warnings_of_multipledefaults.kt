@@ -1,7 +1,7 @@
 // The MULTIPLE_DEFAULTS_INHERITED_FROM_SUPERTYPES_DEPRECATION_WARNING
 // warnings kotlinc 2.5.0 reports of the overrides below, whose default
-// values come from more than one supertype but at most one direct one,
-// as TestWarningsMultipleDefaults reads them: each line ends with a
+// values come from more than one supertype but at most one direct one:
+// each line ends with a
 // comment naming the warnings it reports, if any.
 interface Base1<K> {
     fun child(props: Int = 20)

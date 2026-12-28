@@ -1,5 +1,5 @@
 // The warnings of compare-and-set calls on atomic references of values
-// without a consistent identity below, as TestWarningsAtomic reads them:
+// without a consistent identity below:
 // each line ends with a comment naming the warnings it reports, if any.
 // They follow kotlinc 2.5.0's FirJvmAtomicReferenceToPrimitiveCallChecker
 // and FirCommonAtomicReferenceToPrimitiveCallChecker, and the tests

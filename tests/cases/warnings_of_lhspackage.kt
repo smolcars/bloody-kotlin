@@ -1,5 +1,5 @@
 // The errors kotlinc 2.5.0 reports of the type arguments of package
-// qualifiers below, as TestWarningsLHSPackage reads them: each line ends
+// qualifiers below: each line ends
 // with a comment naming the diagnostics it reports, if any.
 package org.example.foo
 

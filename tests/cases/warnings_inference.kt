@@ -35,6 +35,7 @@ fun <R> g() {
 }
 // CASE: a conversion of an inferred backing field of another type than its property's
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 val a: Int
     field = 3.14
     get() = field.toInt()
@@ -43,6 +44,7 @@ val b: Int
     get() = field.toInt()
 // CASE: an empty intersection of a call reported as a mismatch
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 fun interface EventHandler<E : Event> { fun handle(event: E) }
 open class Event
 open class WrongMouseEvent
@@ -87,6 +89,7 @@ fun g() = [unresolved] ?: 1
 fun h() = ::unresolved ?: 1
 // CASE: final upper bound
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 class F
 open class O
 enum class E { A }

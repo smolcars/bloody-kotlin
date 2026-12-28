@@ -13,6 +13,7 @@ fun foo(a: Any) {
 }
 // CASE: is Any? of a dynamic subject
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 fun subject(): dynamic = null
 val n = when (subject()) { is Any? -> "" }
 val a = when (subject()) { is Any -> ""; else -> "" }
@@ -37,6 +38,7 @@ fun f(n: String?) {
 }
 // CASE: checks and casts of a type with a placeholder argument
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 class Foo<K>
 fun f() {
     val o = object : Foo<_>() {}
@@ -81,6 +83,7 @@ fun h8(x: Nothing) {
 fun h10(x: Nothing): Boolean = 2 != x
 // CASE: unreachable nothing operands, 2
 // NAMES: -Wextra
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 fun use(a: Any?) {}
 
 fun k1(b: Boolean): Int {

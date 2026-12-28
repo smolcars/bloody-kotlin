@@ -1,5 +1,5 @@
 // The warnings kotlinc 2.5.0 reports of the explicit backing fields
-// below, as TestWarningsBackingField reads them: each line ends with a
+// below: each line ends with a
 // comment naming the warnings it reports, if any.
 class K {
     val a: Int

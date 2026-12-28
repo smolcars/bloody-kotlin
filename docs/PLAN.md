@@ -259,7 +259,7 @@ the declarations, describes each one to the rules and reports what they return.
 | 2 | `modifiers`, `javaredecl` | 788 | yes |
 | 3 | `expectequals`, `expectignore`, `expectdefaults`, `expectannot` | 2,125 | yes |
 | 4 | `jvmclash`, `jvmsig`, `versionoverload` | 2,008 | yes |
-| 5 | `overloads` | 1,222 | |
+| 5 | `overloads` | 1,222 | yes |
 | 6 | `classrules`, `operatorof`, `initorder`, `repeatable`, `annottarget`, `annotambig` | 1,479 | |
 | 7 | `inherited`, `inheritedprop`, `strict_equals`, `delegationself`, `delegationgeneric` | 2,590 | |
 | 8 | `inlinechecks`, `inlinevisible`, `inline` | 2,611 | |

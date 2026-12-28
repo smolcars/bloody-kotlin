@@ -235,6 +235,42 @@ fun main() {
     })
 }
 
+// CASE: overrides in the lambda of a builder whose variable nothing infers
+// NAMES:
+class Target
+class Buildee<TV>
+interface Source { fun produce(): Buildee<Target>; val p: Buildee<Target> }
+fun <PTV> build(f: Buildee<PTV>.() -> Unit): Buildee<PTV> = Buildee<PTV>().apply(f)
+fun f() {
+    val b = build {
+        object : Source {
+            override fun produce() = this@build
+            override val p = this@build
+        }
+    }
+}
+fun main() {}
+
+// CASE: overrides whose types have unknown arguments
+// NAMES:
+interface A<T> {
+    fun f(): List<Int>
+    fun g(): List<Any?>
+    fun h(): List<*>
+    fun j(): Collection<T>
+    fun k(): List<Missing>
+    val p: List<Int>
+}
+class B : A<String> {
+    override fun f(): List<Missing> = null!!
+    override fun g(): List<Missing> = null!!
+    override fun h(): List<Missing> = null!!
+    override fun j(): List<Missing> = null!!
+    override fun k(): List<Missing> = null!!
+    override val p: List<Missing> = null!!
+}
+fun main() {}
+
 // CASE: overrides in the lambda of a builder that don't fit
 // NAMES:
 // OTHER COLUMNS: Main.kt:10:41 Main.kt:15:34 Main.kt:26:37 Main.kt:5:41

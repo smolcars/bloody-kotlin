@@ -51,12 +51,17 @@ priv fn CheckerPtr.outside_header<T>(c: check.CheckerPtr, body: () -> T) -> T ne
     body()
 }
 
-/// The name of the class that the code is in, for the names of local classes. Default values of a constructor are in its class.
-priv fn CheckerPtr.class_around_name(c: check.CheckerPtr) -> arena.Bytes needs { arena.Memory } {
+/// The class that the code is in, for the names of local classes, or nil for that of the file. Default values of a constructor are in its class.
+priv fn CheckerPtr.naming_class(c: check.CheckerPtr) -> types.ClassSymPtr needs { arena.Memory } {
     let f = c.defaultsOf()
-    if !c.cls().is_nil() { return c.cls().Name() }
-    if !f.is_nil() && f.Name().is("<init>") && !f.Owner().is_nil() { return f.Owner().Name() }
-    if c.staticCls().is_nil() || c.inCompanionExt() { c.file().Class() } else { c.staticCls().Name() }
+    if !c.cls().is_nil() { return c.cls() }
+    if !f.is_nil() && f.Name().is("<init>") && !f.Owner().is_nil() { return f.Owner() }
+    if c.inCompanionExt() { types.ClassSymPtr {} } else { c.staticCls() }
+}
+
+priv fn CheckerPtr.class_around_name(c: check.CheckerPtr) -> arena.Bytes needs { arena.Memory } {
+    let class = c.naming_class()
+    if class.is_nil() { c.file().Class() } else { class.Name() }
 }
 
 /// The name of the function that the code is in. A local function's has those of the functions around it, an accessor has its property's, and a default
@@ -80,20 +85,52 @@ priv fn CheckerPtr.local_prefix(c: check.CheckerPtr) -> str needs { arena.Memory
 /// Names the class of an object expression or a lambda as kotlinc does, after the class, the function and the property it's in, with a number.
 pub fn CheckerPtr.anonName(c: check.CheckerPtr) -> arena.Bytes needs { arena.Memory } {
     let base = c.outside_header({ =>
-        let prefix = arena.Bytes.of(c.local_prefix())
-        if c.declName().is_empty() { prefix } else { prefix.concat(arena.text("$")).concat(c.declName()) }
+        let prefix = c.local_prefix()
+        if c.declName().is_empty() { "${prefix}" } else { "${prefix}$$${c.declName().to_str()}" }
     })
-    if c.anonCount().is_nil() { c.set_anonCount(arena.Table.new<arena.Bytes, i64>()) }
-    let number = c.anonCount().get(base) + 1
-    c.anonCount().set(base, number)
-    let name = base.concat(arena.text("$")).concat(arena.Bytes.from_i64(number))
+    let number = c.next_number(arena.Bytes.of(base))
+    let name = arena.Bytes.of("${base}$$${number}")
     if c.file().Named().is_nil() { c.file().set_Named(arena.Table.new<arena.Bytes, bool>()) }
     c.file().Named().set(name, true)
     name
 }
 
-/// Names a local class as kotlinc does, after the class and the function it's in.
-priv fn CheckerPtr.local_name(c: check.CheckerPtr, simple: arena.Bytes) -> arena.Bytes needs { arena.Memory } { c.outside_header({ => arena.Bytes.of(c.local_prefix()) }).concat(arena.text("$")).concat(simple) }
+/// Counts the classes with a name, from 1 on.
+priv fn CheckerPtr.next_number(c: check.CheckerPtr, name: arena.Bytes) -> i64 needs { arena.Memory } {
+    if c.anonCount().is_nil() { c.set_anonCount(arena.Table.new<arena.Bytes, i64>()) }
+    let number = c.anonCount().get(name) + 1
+    c.anonCount().set(name, number)
+    number
+}
+
+/// Whether a lambda is around the code, inside of the class that it's in.
+priv fn CheckerPtr.is_in_lambda(c: check.CheckerPtr) -> bool needs { arena.Memory } {
+    let i = c.lambdas().len()
+    while i > 0 {
+        i -= 1
+        let frame = c.lambdas().at(i)
+        if !c.classFrames().is_nil() && c.classFrames().has(frame) { return false }
+        if c.frameNodes().is_nil() || !c.frameNodes().has(frame) { return true }
+    }
+    false
+}
+
+/// Names a local class after the class and the function it's in. If a class in a lambda and another one would have the same name, the second gets one
+/// with a number, which is `K$a$1$A` as kotlinc's if it's the one in the lambda. Without a lambda both keep the name, and `localClassNames` reports them.
+/// shortcut: kotlinc names each local class and object expression after the lambda around it, also where the name isn't taken, and refuses two classes of
+/// a name in one lambda.
+priv fn CheckerPtr.local_name(c: check.CheckerPtr, simple: arena.Bytes) -> arena.Bytes needs { arena.Memory } {
+    let (name, is_nested, is_in_lambda) = c.outside_header({ =>
+        let class = c.naming_class()
+        let prefix = c.local_prefix()
+        let is_nested = !class.is_nil() && class.Name().is(prefix) && class.Nested().has(simple)
+        (arena.Bytes.of("${prefix}$$${simple.to_str()}"), is_nested, c.is_in_lambda())
+    })
+    // The keys have a space, so that they aren't names of other classes.
+    let is_first = c.next_number(arena.Bytes.of("${name.to_str()} class")) == 1
+    let is_refused = !is_in_lambda && (c.next_number(arena.Bytes.of("${name.to_str()} class outside of lambdas")) > 1 || is_nested)
+    if is_refused || is_first && !is_nested { name } else { arena.Bytes.of("${c.anonName().to_str()}$$${simple.to_str()}") }
+}
 
 /// Checks a class declared in a block. It's in scope after its declaration, and in its own code. That can construct it too: a lambda there that does
 /// captures what the class captures.
@@ -224,7 +261,11 @@ priv fn CheckerPtr.context_of_class(c: check.CheckerPtr, frame: syntax.LambdaPtr
 
 priv fn outer_receivers(receivers: arena.Row<check.ImplicitRecv>) -> arena.Row<check.ImplicitRecv> needs { arena.Memory } {
     let outer = receivers.duplicate()
-    for i in 0..outer.len() { ImplicitRecv_outer.slot(outer, i).set(true) }
+    for i in 0..outer.len() {
+        let r = outer.at(i)
+        r.outer = true
+        outer.set(i, r)
+    }
     outer
 }
 
@@ -243,8 +284,11 @@ priv fn CheckerPtr.add_class_around(c: check.CheckerPtr, context: check.AnonCtxP
     context.set_recvs(arena.Row.insert(context.recvs(), place, arena.Row.of([check.ImplicitRecv { sym: this, label: label, depth: c.lambdas().len(), outer: true, class: true }])))
     let parameters = context.ctxs()
     for i in 0..parameters.len() {
-        let at = parameters.at(i).at
-        if at >= place { ImplicitRecv_at.slot(parameters, i).set(at + 1) }
+        let parameter = parameters.at(i)
+        if parameter.at >= place {
+            parameter.at += 1
+            parameters.set(i, parameter)
+        }
     }
 }
 
@@ -357,13 +401,17 @@ priv fn CheckerPtr.record_enclosing(c: check.CheckerPtr, d: syntax.ClassDeclPtr)
         d.set_EnclosingFun(f)
         // A default value's object is a part of the function that callers copy too.
         let within = if f.is_nil() { c.defaultsOf() } else { f }
-        let is_inline = !within.is_nil() && syntax.node(within.Decl()) is .FunDecl(declared) && (declared.Inline() || check.inlineAccessorDecl(declared))
-        d.set_InlineFun(if is_inline { within } else { types.FunSymPtr {} })
+        let is_copied = !within.is_nil() && syntax.node(within.Decl()) is .FunDecl(declared) && (declared.Inline() || check.inlineAccessorDecl(declared))
+        d.set_InlineFun(if is_copied { within } else { c.inline_owner() })
+        d.set_CreatedInCopies(is_copied)
         let class = c.cls()
         if !class.is_nil() {
             if syntax.node(class.Decl()) is .ClassDecl(around) && f.is_nil() && c.init() && !class.Object() && !around.Ctor().is_nil() { d.set_EnclosingInit(around) }
             while class.Inner() && !class.Anonymous() && !class.Outer().is_nil() { class = class.Outer() }
-            if syntax.node(class.Decl()) is .ClassDecl(around) && class.Anonymous() && d.InlineFun().is_nil() { d.set_InlineFun(around.InlineFun()) }
+            if syntax.node(class.Decl()) is .ClassDecl(around) {
+                if d.InlineFun().is_nil() { d.set_InlineFun(around.InlineFun()) }
+                if class.Anonymous() && around.CreatedInCopies() { d.set_CreatedInCopies(true) }
+            }
         }
     })
 }

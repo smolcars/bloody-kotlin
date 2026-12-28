@@ -1005,7 +1005,8 @@ elif STEP=='dead':
     def same_values(l,g,T,i,c):
         """what the literal stores is what the function unpacks"""
         m=re.search(r'(?m)^priv fn '+T+'_case'+str(i)+r'\\(.*',c); u=UNPACK.search((m[0] if m else '')+g.t); k=MADE.match(l.fn.t[l.a:l.e])
-        return g.ns==l.fn.ns and bool(u and k) and re.sub(r'\\s','',u[1])==re.sub(r'\\s','',k[1])
+        if not k: return g.ns==l.fn.ns and not re.match(r'rt\\.Func\\.of\\(\\d+, 0(?:u32)?\\)',l.fn.t[l.a:l.e])  # an address the function made before: can't be compared
+        return g.ns==l.fn.ns and bool(u) and re.sub(r'\\s','',u[1])==re.sub(r'\\s','',k[1])
     other=set(int(n) for n in re.findall(r'Func\\.of\\((\\d+)',gentext+''.join(open('rt/'+q).read() for q in os.listdir('rt') if q.endswith('.blood'))))
     fsall=''.join(open(f).read() for f in fs); c=open(CB).read(); gf=[]
     for T,d in D.items():

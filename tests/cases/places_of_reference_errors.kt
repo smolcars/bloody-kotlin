@@ -118,3 +118,20 @@ class C { val y: Int @Composable get() = 1 }
 val a1 = ::x
 val a2 = C::y
 val a3 = C()::y
+// CASE: inline functions that name what their callers can't see
+// NAMES:
+private fun hidden() = 1
+internal fun inner() = 1
+private class Hidden
+inline fun f() = ::hidden.name
+inline fun g() = (::hidden).name
+inline fun h() = ::inner.name
+inline fun i() = ::Hidden.name
+internal inline fun j() = ::hidden.name
+inline fun k() = object { val x = ::hidden.name }.x
+open class P { protected fun p() = 1 }
+open class Q : P() {
+    inline fun l() = this::p.name
+    protected inline fun m() = this::p.name
+}
+fun main() {}

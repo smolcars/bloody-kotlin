@@ -381,6 +381,7 @@ that returns one. None has a fix planned yet.
 **Accepted, but refused by JetBrains'**
 
 - Metro: `@ContributesIntoSet` on a class that has no constructor to inject.
+- Compose: a composable call inside `runCatching { }`.
 - The code of JetBrains' tests `javaEnumAdditionalCases`,
   `javaConstFieldFromKotlinTopLevel` and `javaClassWithEmptyAnnotationName` passes the
   checks and then stops with an error of another kind.

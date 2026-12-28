@@ -31,7 +31,7 @@ this order:
 
 1. [x] **Safety net.** CI runs the checks, Kotlin conformance, the small
    programs, the native tests and 3,030 generated programs on every pull
-   request. `tools/check.py` runs the whole check before a merge.
+   request. `proof check` runs the whole check before a merge.
 2. [ ] **Native inference on K2's design.** Rebuild type inference in native
    Blood, following JetBrains' K2: `if`, `when`, `try` and `?:` are ordinary
    calls, number types stay open until the end and a failed attempt is undone
@@ -50,8 +50,8 @@ this order:
      the compiler doesn't use yet. Then delete the old rules.
 3. [x] **One parser.** `psi` and `lower` replaced the old parser in `syntax`,
    which couldn't parse some valid code and accepted some invalid code.
-4. [ ] **Mechanical cleanup.** Trace calls, string tables, numbered callbacks,
-   reflection and deferred calls are gone. The setters of single fields are left.
+4. [x] **Mechanical cleanup.** Trace calls, string tables, numbered callbacks,
+   reflection, deferred calls and the setters of single fields are gone.
 5. [ ] **Package-by-package rewrite**, from the leaves up.
 6. [ ] **Go's runtime.** The garbage collector is gone: the server restarts
    instead. Channels, timers, stack frames, deferred calls and recovery are gone
@@ -62,11 +62,13 @@ release wait until it is done.
 
 ### Until no Go is left
 
-Go is gone when `rt/` holds nothing that imitates it and no record is written
-field by field at offsets (`rt.Field`). Reads take the whole record,
-`p.get().Name`. [`proof go-left`](../tools/proof/go_left.blood) counts what is
-left in each package, most of it field offsets. CI fails when a package gets
-more, unless others lose as many.
+Go is gone when `rt/` holds nothing that imitates it. No code has offsets of
+fields any more: reads take the whole record, `p.get().Name`, changes happen in
+place, `p.update { it => it.Name = name }`, and
+`p.part { it => rt.place(mut it.lock) }` finds a lock or table inside of a record.
+[`proof go-left`](../tools/proof/go_left.blood) counts what is left in each
+package: functions with wrapping arithmetic. CI fails when a package gets more,
+unless others lose as many.
 
 Most functions still need the shared memory of the arena, in `check`, `codegen`
 and `lower` nearly all of them, and say so with `needs { arena.Memory }`. That

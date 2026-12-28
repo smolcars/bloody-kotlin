@@ -77,7 +77,7 @@ go-ahead first.
 
 | Where | What is left |
 | --- | --- |
-| `gen/data.blood`, `gen/text.blood` | 8,200 lines of startup data. About 255 package variables point into it by a fixed address. The type table still has a record for each of its 1,631 types, but only half of them have a use. |
+| `gen/data.blood`, `gen/text.blood` | 7,900 lines of startup data. About 130 package variables point into it by a fixed address. The type table still has a record for each of its 1,631 types, but only half of them have a use. |
 | `gen/call.blood` | 9,500 lines that map numbers to 1,700 functions, some of them in tests |
 | `gen/method.blood` | 41 interface tables with 220 cases. 7 keep `javasrc` independent of the class path. `m_Type` and `m_Pos` have most of the calls. |
 | `typeid/ids.blood` | 225 type numbers, all in use |
@@ -98,7 +98,8 @@ go-ahead first.
 5. [ ] Turn the package variables into Blood constants. That removes the
    startup data. The heap's layout depends on it.
    - [x] The checker's name tables. `pclaRefs` goes with the code that uses it.
-   - [ ] The tables of the other packages
+   - [ ] The tables of the other packages. Those of `syntax` and `inline` are left
+     until others are done with that code.
    - [ ] The verifier's tables, which only tests use
    - [ ] Error values
    - [ ] Objects that the compiler knows by identity, such as `types.IntType`

@@ -19,7 +19,6 @@ FIXTURES = ROOT / "tests/fixtures"
 
 # Heavy driver tests whose subtests invoke kotlinc/JVM.
 _DRIVER_SHARD_WEIGHTS = {
-    "TestJavaInteropResolution": 8,
     "TestRecoveredErrorNames": 7,
 }
 

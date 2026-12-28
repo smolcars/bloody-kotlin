@@ -287,8 +287,7 @@ the declarations, describes each one to the rules and reports what they return.
 
 Another 29,000 lines of `check` follow control flow, compute constants and handle
 classes and names inside expressions. They are rewritten the same way, with one
-or more pull requests for each row. Rows 8 to 10 need the new inference on `main`
-first.
+or more pull requests for each row.
 
 | Row | Files | Lines | Done |
 | --- | --- | --- | --- |
@@ -300,7 +299,7 @@ first.
 | 6 | `companions`, `delegated`, `localfun`, `propfun`, `typeref`, `scope` | 3,092 | yes |
 | 7 | `suppress`, `suppressible`, `inlinefun`, `suspend` | 4,048 | yes |
 | 8 | `flow`, `narrowing`, `funcnarrow`, `always_jumps` | 4,959 | |
-| 9 | `when`, `exceptions`, `equality` | 2,583 | |
+| 9 | `when`, `exceptions`, `equality` | 2,583 | yes |
 | 10 | `stmt` | 4,007 | |
 
 The other 117,000 lines resolve calls, types and expressions or belong to

@@ -200,6 +200,35 @@ Known limits outside both phases:
   not 8, so check the offsets when one replaces a callback inside a struct.
 - Smaller limits are marked `shortcut:` in the source.
 
+### The checks of declarations
+
+`compiler/check` without its tests has 193,000 lines besides the warnings, which
+are done. 47,000 of them check declarations. They are rewritten by hand in this
+order, from the parts that only read to those that others build on. Rows 11 and
+14 take several pull requests, the others one each. The output stays the same
+first. Wrong positions and texts of a part follow in a small pull request.
+
+| Row | Files | Lines | Done |
+| --- | --- | --- | --- |
+| 1 | `exposed`, `explicitapi`, `exposeboxedsealed` | 1,105 | |
+| 2 | `modifiers`, `javaredecl` | 788 | |
+| 3 | `expectequals`, `expectignore`, `expectdefaults`, `expectannot` | 2,125 | |
+| 4 | `jvmclash`, `jvmsig`, `versionoverload` | 2,008 | |
+| 5 | `overloads` | 1,222 | |
+| 6 | `classrules`, `operatorof`, `initorder`, `repeatable`, `annottarget`, `annotambig` | 1,479 | |
+| 7 | `inherited`, `inheritedprop`, `strict_equals`, `delegationself`, `delegationgeneric` | 2,590 | |
+| 8 | `inlinechecks`, `inlinevisible`, `inline` | 2,611 | |
+| 9 | `variance`, `bounds`, `typeparams` | 1,615 | |
+| 10 | `visibility`, which every part uses | 1,530 | |
+| 11 | `annotation`, `annotations`, `annotresolve`, `annottypeargs`, `typeannot`, `jvmannot` and smaller ones | 5,721 | |
+| 12 | `expect`, `expectmatch`, `jsig` | 3,234 | |
+| 13 | `imports`, `starimports`, `platformclass` | 1,345 | |
+| 14 | `ctor`, `defaults`, `assign`, `companion`, `backingfield`, `richerrors`, `optin`, `declare`, `members`, `class`, `delegation`, `tailrec`, `declinfer`, `value` | 19,438 | |
+
+The other 146,000 lines resolve calls, types and expressions or belong to
+plugins. Calls and types are part of the new inference, step 2 above. Nobody has
+taken the plugins (Metro, serialization, Parcelize and Compose) yet.
+
 ## Known gaps
 
 Found while fixing what the apps, ktfmt, KotlinPoet and ktlint showed, and

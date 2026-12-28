@@ -52,6 +52,10 @@ struct Call {
     /// The expected type was made the call's own type, which can hide a more
     /// precise one.
     took_expected: bool = false
+    /// It is in the body of a builder and has to do with the variables around it.
+    uses_outer: bool = false
+    /// The calls in the bodies of its builders that are solved together with it.
+    postponed: Vec<CallId> = []
     precise: Option<TypeId> = Option.None
 }
 
@@ -118,9 +122,9 @@ pub fn Solver.precise_type_of(v: Solver, operand: Operand) -> TypeId {
 pub fn Solver.call(mut v: Solver, form: Form, operands: [Operand], mode: Mode) -> CallId {
     assert v.system.trials == 0
     for operand in operands {
-        assert !(operand is .Value { ty } && v.system.types.has_var(ty))
+        assert !(operand is .Value { ty } && v.system.types.has_var(ty)) || v.in_builder()
     }
-    assert !(mode is .Expected { ty: wanted, .. } && v.system.types.has_var(wanted))
+    assert !(mode is .Expected { ty: wanted, .. } && v.system.types.has_var(wanted)) || v.in_builder()
     let seen = mode.seen_by(form)
     let var = v.system.add_var(VarOptions {})
     let bare = v.system.types.var(var)
@@ -153,7 +157,7 @@ fn Solver.open_call(mut v: Solver, move opened: Call) -> CallId {
 /// Passes `operand` to a parameter of an ordinary call that has no type
 /// variables of its own, which ends the inference of the operand.
 pub fn Solver.pass_to(mut v: Solver, operand: Operand, param: TypeId) -> Operand {
-    assert v.system.trials == 0 && !v.system.types.has_var(param)
+    assert v.system.trials == 0 && (!v.system.types.has_var(param) || v.in_builder())
     let wanted = v.converted(operand, param) ?? param
     match v.as_value(operand) {
         .Value { ty } => {
@@ -303,6 +307,11 @@ priv fn Solver.add_unsolved(v: Solver, operand: Operand, mut into: Unsolved) {
             for part in v.operands(call) {
                 v.add_unsolved(part, mut into)
             }
+            for part in v.calls[call.index()].postponed {
+                if !v.calls[part.index()].nested {
+                    v.add_unsolved(.Call(part), mut into)
+                }
+            }
         }
         .Lambda { lambda } => if v.lambdas[lambda.index()].results is .Some(results) {
             into.vars.append_copy(v.lambdas[lambda.index()].vars)
@@ -328,7 +337,9 @@ fn Solver.solve(mut v: Solver, call: CallId, mode: Mode) {
         .Independent | .Expected { forced: true, .. } => Extent.Full
         .Dependent | .Expected { .. } => v.system.extent_for(ty, v.waiting(call))
     }
-    v.advance(call, extent)
+    v.calls[call.index()].uses_outer = v.in_builder() && v.has_outer(call, mode)
+    let shared = extent == .Full && v.calls[call.index()].uses_outer
+    v.advance(call, if shared { .InBuilder } else { extent })
 }
 
 /// The lambdas and references in an unsolved call that wait for something.
@@ -343,7 +354,7 @@ priv fn Solver.waiting(mut v: Solver, call: CallId) -> Vec<Waiting> {
     found
 }
 
-priv fn Lambda.to_waiting(l: Lambda) -> Waiting {
+fn Lambda.to_waiting(l: Lambda) -> Waiting {
     Waiting { ty: l.ty, inputs: l.inputs.clone(), output: l.output, open: l.open.clone() }
 }
 
@@ -354,23 +365,14 @@ fn Solver.order_of(v: Solver, call: CallId) -> Vec<VarId> {
 
 /// Completes the call, or stops at the next lambda whose body has to be checked.
 fn Solver.advance(mut v: Solver, call: CallId, extent: Extent) {
-    if v.next_stop(call, extent) is .Some(lambda) {
-        v.pause(call, extent, lambda)
+    if v.next_stop(call, extent) is .Some(stop) {
+        v.pause(call, extent, move stop)
         return
     }
-    let ty = v.calls[call.index()].ty
-    if extent == .Full {
-        let solved = v.system.resolve(ty)
-        let around = v.system.final_type(solved)
-        let order = v.order_of(call)
-        v.finish(call, around)
-        let alone = v.calls[call.index()].form.is_some() && !v.calls[call.index()].nested
-        if alone && v.system.found_nothing(order) {
-            v.calls[call.index()].ty = v.join_operands(call)
-        }
-        if v.calls[call.index()].took_expected {
-            v.calls[call.index()].precise = v.precise_type(call)
-        }
+    match extent {
+        .Full => v.conclude(call)
+        .InBuilder => v.leave_to_builder(call)
+        .Partial => {}
     }
     if v.calls[call.index()].new_elvis {
         v.calls[call.index()].new_elvis = false
@@ -378,14 +380,31 @@ fn Solver.advance(mut v: Solver, call: CallId, extent: Extent) {
     }
 }
 
+/// Finishes a call that isn't solved any further.
+fn Solver.conclude(mut v: Solver, call: CallId) {
+    let solved = v.system.resolve(v.calls[call.index()].ty)
+    let around = v.system.final_type(solved)
+    let order = v.order_of(call)
+    v.finish(call, around)
+    let alone = v.calls[call.index()].form.is_some() && !v.calls[call.index()].nested
+    if alone && v.system.found_nothing(order) {
+        v.calls[call.index()].ty = v.join_operands(call)
+    }
+    if v.calls[call.index()].took_expected {
+        v.calls[call.index()].precise = v.precise_type(call)
+    }
+}
+
 /// Completes the call up to the next lambda whose body has to be checked. None at the end.
-fn Solver.next_stop(mut v: Solver, call: CallId, extent: Extent) -> Option<LambdaId> {
+fn Solver.next_stop(mut v: Solver, call: CallId, extent: Extent) -> Option<Stop> {
     let ty = v.calls[call.index()].ty
     loop {
-        match v.system.complete(ty, v.order_of(call), v.waiting(call), extent) {
+        let order = v.order_of(call)
+        let outer = if v.in_builder() { v.system.outside(order) } else { [] }
+        match v.system.complete(ty, order, v.waiting(call), extent, outer) {
             .Done => return .None
             .Body { i } => match v.unsolved(call).late[i] {
-                .Lambda { lambda } => return .Some(lambda)
+                .Lambda { lambda } => return .Some(Stop { lambda })
                 .Reference { reference } => {
                     v.system.resume(v.order_of(call))
                     v.settle_reference(reference, call)
@@ -402,6 +421,7 @@ fn Solver.next_stop(mut v: Solver, call: CallId, extent: Extent) -> Option<Lambd
                     .Reference { reference } => v.settle_reference(reference, call)
                 }
             }
+            .Builders => return .Some(v.stop_for_builders(call))
         }
     }
 }
@@ -431,6 +451,11 @@ priv fn Solver.finish(mut v: Solver, call: CallId, around: TypeId) {
         let interface = v.system.resolve(v.calls[c].conversions[i].interface)
         v.calls[c].conversions[i].interface = v.system.final_type(interface)
     }
+    for part in v.calls[c].postponed.clone() {
+        if !v.calls[part.index()].nested {
+            v.conclude(part)
+        }
+    }
     for i in 0..v.calls[c].operands.len() {
         let wanted = if v.calls[c].form.is_some() { wanted } else { v.system.resolve(v.calls[c].params[i]) }
         v.calls[c].operands[i] = v.finish_operand(v.calls[c].operands[i], wanted)
@@ -440,7 +465,10 @@ priv fn Solver.finish(mut v: Solver, call: CallId, around: TypeId) {
 /// The operand with its final type, which is passed to a `wanted`.
 fn Solver.finish_operand(mut v: Solver, operand: Operand, wanted: TypeId) -> Operand {
     match operand {
-        .Value { ty } => return .Value(v.system.types.settle_literal(ty, .Some(wanted)))
+        .Value { ty } => {
+            let known = v.system.resolve(ty)
+            return .Value(v.system.types.settle_literal(known, .Some(wanted)))
+        }
         .Call { call } => if !v.is_done(call) {
             v.finish(call, wanted)
         }

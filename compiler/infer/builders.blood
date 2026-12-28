@@ -1,0 +1,155 @@
+namespace infer
+
+// Lambdas whose bodies say what their own parameters are, as in `buildList { add(1) }`. K2
+// calls this PCLA. While such a body is checked, types can mention the variables of the
+// call around it, and calls that use one are solved together with that call.
+//
+// shortcut: `Solver.decide` doesn't try functions for the body of a builder, and a delegated
+// property in one has no rules of its own, when a program needs them.
+
+/// The lambda whose body `Solver.next_stop` asks for.
+struct Stop {
+    lambda: LambdaId
+    /// Set for a builder: those that follow it at once.
+    builders: Option<Vec<LambdaId>> = Option.None
+}
+
+/// Whether the body of the lambda that `Solver.next_body` gave says what its parameters are.
+/// Types in it can then mention unsolved variables, see `Solver.receiver_type`. A value whose
+/// type does has to be passed with `Solver.pass_to` where a type is expected of it. Whether
+/// other expressions fit such a type shows when the call is done, with `Solver.replaced`.
+pub fn Solver.is_builder(v: Solver, lambda: LambdaId) -> bool {
+    v.pauses.any({ pause => pause.lambda == lambda && pause.builders.is_some() })
+}
+
+/// Whether the code that is checked now is in the body of a builder.
+fn Solver.in_builder(v: Solver) -> bool {
+    v.pauses.any({ pause => pause.builders.is_some() })
+}
+
+/// The type to look for the members of a value of type `ty` in. If that is an unsolved
+/// variable, the variable has to take a type now. None if nothing is known about it, which
+/// is an error in the code.
+pub fn Solver.receiver_type(mut v: Solver, ty: TypeId) -> Option<TypeId> {
+    let seen = v.system.resolve(ty)
+    let .Some(var) = v.system.types.as_var(seen) else {
+        return .Some(seen)
+    }
+    let known = v.system.settle_early(var)?
+    .Some(v.system.types.edit(seen, [Edit { from: .Var(var), to: known }]))
+}
+
+/// What became of `ty`, a type from the body of a builder, now that its call is done.
+pub fn Solver.replaced(mut v: Solver, ty: TypeId) -> TypeId {
+    let known = v.system.resolve(ty)
+    v.system.final_type(known)
+}
+
+/// `ty` with what is known of its variables, also of those that took a type early.
+fn System.seen(mut s: System, ty: TypeId) -> TypeId {
+    let known = s.resolve(ty)
+    if s.types.has_var(known) && !s.early.is_empty() { s.types.edit(known, s.early) } else { known }
+}
+
+/// The lambdas of `call` that nothing else can say more about.
+fn Solver.stop_for_builders(mut v: Solver, call: CallId) -> Stop {
+    let found: Vec<LambdaId> = []
+    for late in v.unsolved(call).late {
+        if late is .Lambda { lambda } && v.system.is_builder(v.lambdas[lambda.index()].to_waiting()) {
+            found.push(lambda)
+        }
+    }
+    Stop { lambda: found[0], builders: .Some(found[1..].to_vec()) }
+}
+
+/// The receiver of a lambda needs a type before its body is checked, even in a builder.
+fn Solver.settle_receiver(mut v: Solver, lambda: LambdaId) {
+    let l = lambda.index()
+    if !v.lambdas[l].receivers.extension {
+        return
+    }
+    let at = v.lambdas[l].receivers.contexts.to_u64()
+    if at >= v.lambdas[l].inputs.len() || v.system.types.as_var(v.system.resolve(v.lambdas[l].inputs[at])).is_none() {
+        return
+    }
+    let found = if v.in_builder() { v.receiver_type(v.lambdas[l].inputs[at]) } else { Option<TypeId>.None }
+    v.lambdas[l].inputs[at] = found ?? v.system.types.error()
+}
+
+/// Whether a call in the body of a builder has to do with the variables around it. As in K2,
+/// every call with a lambda or a callable reference does.
+fn Solver.has_outer(v: Solver, call: CallId, mode: Mode) -> bool {
+    if mode is .Expected { ty, .. } && v.system.types.has_var(ty) {
+        return true
+    }
+    let c = call.index()
+    for operand in v.calls[c].operands {
+        let has = match operand {
+            .Value { ty } => v.system.types.has_var(ty)
+            .Call { call: inner } => v.calls[inner.index()].uses_outer
+            .Lambda { .. } | .Reference { .. } => true
+        }
+        if has {
+            return true
+        }
+    }
+    let mentioned: Vec<VarId> = []
+    v.system.types.vars_in(v.calls[c].ty, mut mentioned)
+    for param in v.calls[c].params {
+        v.system.types.vars_in(param, mut mentioned)
+    }
+    mentioned.any({ var => !v.calls[c].vars.contains(var) })
+}
+
+/// Ends the completion of a call in the body of a builder. It is done if nothing in it
+/// depends on the builder. Otherwise the call of the builder finishes it.
+fn Solver.leave_to_builder(mut v: Solver, call: CallId) {
+    if v.is_closed_call(call) {
+        v.conclude(call)
+        return
+    }
+    let c = call.index()
+    v.calls[c].ty = v.system.resolve(v.calls[c].ty)
+    for operand in v.calls[c].operands {
+        if operand is .Lambda { lambda } {
+            v.show_open(lambda)
+        }
+    }
+    let i = v.pauses.len()
+    while i > 0 {
+        i -= 1
+        if v.pauses[i].builders.is_some() {
+            v.calls[v.pauses[i].call.index()].postponed.push(call)
+            return
+        }
+    }
+}
+
+/// Whether all types in the call and in what is nested in it are solved.
+priv fn Solver.is_closed_call(mut v: Solver, call: CallId) -> bool {
+    let Unsolved { calls, late, vars } = v.unsolved(call)
+    if !late.is_empty() || vars.any({ var => v.system.solution(var).is_none() }) {
+        return false
+    }
+    let types: Vec<TypeId> = []
+    for part in calls {
+        types.push(v.calls[part.index()].ty)
+        types.append_copy(v.calls[part.index()].params)
+        for operand in v.calls[part.index()].operands {
+            match operand {
+                .Value { ty } => types.push(ty)
+                .Lambda { lambda } => {
+                    types.push(v.lambdas[lambda.index()].output)
+                    types.append_copy(v.lambdas[lambda.index()].inputs)
+                }
+                _ => {}
+            }
+        }
+    }
+    for ty in types {
+        if v.system.types.has_var(v.system.resolve(ty)) {
+            return false
+        }
+    }
+    true
+}

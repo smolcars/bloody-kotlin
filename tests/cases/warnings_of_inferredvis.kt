@@ -6,6 +6,8 @@ private interface P
 object O1 : P
 object O2 : P
 fun makeA(): Any = object {}
+fun first() = O1
+fun second() = O2
 // FILE: b.kt
 // The warnings kotlinc 2.5.0 reports of the types below, inferred to
 // name a private class of a.kt:
@@ -19,6 +21,7 @@ fun <T> lst(x: T, y: T): List<T> = listOf(x, y)
 fun <T> va(vararg xs: T) = xs.size
 inline fun <reified T> re(x: T, y: T) = arrayOf(x, y).size
 fun <T> arr(x: Array<T>) = x.size
+operator fun Int.times(x: Any) = this
 
 fun test(c: Boolean) {
     val s1 = sel(O1, O2) // INFERRED_INVISIBLE_RETURN_TYPE_WARNING
@@ -38,6 +41,7 @@ fun test(c: Boolean) {
     val w1 = when { c -> O1; else -> O2 } // INFERRED_INVISIBLE_WHEN_TYPE_WARNING
     when { c -> lst(O1, O1); else -> listOf(O2) } // INFERRED_INVISIBLE_WHEN_TYPE_WARNING RETURN_VALUE_NOT_USED
     println(sel(O1, O2)) // INFERRED_INVISIBLE_RETURN_TYPE_WARNING
+    println(5 * (if (c) first() else second())) // INFERRED_INVISIBLE_WHEN_TYPE_WARNING
     sel(O1, O2).toString() // INFERRED_INVISIBLE_RETURN_TYPE_WARNING RETURN_VALUE_NOT_USED
     val m = makeA()
     val ok = sel(O1, O1)

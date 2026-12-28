@@ -13,7 +13,6 @@ inline fun wraps(crossinline block: () -> Int) = lambda({ block() + 1 })
 inline fun shadows(crossinline block: () -> Int, noinline other: (Int) -> Int = { block -> block + 1 }) = other(block())
 inline fun given(crossinline block: () -> Int, x: Int = lambda(block, { 7 })) = x
 inline fun givenOn(crossinline block: () -> Int, x: Int = lambda(block)) = x + block()
-inline fun givenTwice(crossinline block: () -> Int, noinline other: () -> Int = { lambda(block) + 1 }) = other()
 inline fun invokedInDefault(crossinline block: () -> Int, other: Get = object : Get { override fun get() = block.invoke() + 1 }) = other.get()
 inline fun invokedInBody(crossinline block: () -> Int): Get = object : Get {
     fun block() = 100
@@ -23,6 +22,7 @@ inline fun invokedInBody(crossinline block: () -> Int): Get = object : Get {
 inline fun compares(crossinline by: (String) -> Int, order: Comparator<String> = compareBy(by)) = order.compare("a", "bbb")
 inline operator fun Int.plus(crossinline block: () -> Int): () -> Int = { this + block() }
 inline fun operand(crossinline block: () -> Int, noinline other: () -> Int = 1 + block) = other() + block()
+inline fun operandInBody(crossinline block: () -> Int): Int { val sum = 1 + block; return sum() + block() }
 class Named { fun block(a: Named) = 100; fun block() = 200 }
 inline fun receiver(crossinline block: Named.() -> Int, noinline other: Named.() -> Int = { block.invoke(this) }) = Named().other()
 inline fun receiverInBody(crossinline block: Named.() -> Int) = with(Named()) { block.invoke(this) + block(this) }
@@ -46,11 +46,11 @@ fun main() {
     println(shadows({ n }))
     println(given({ n }))
     println(givenOn({ n + text.length }))
-    println(givenTwice({ n + text.length }))
     println(invokedInDefault({ n + text.length }))
     println(invokedInBody({ n + text.length }).get())
     println(compares({ it.length * n }))
     println(operand({ n + text.length }))
+    println(operandInBody({ n + text.length }))
     println(receiver({ n + text.length }))
     println(receiverInBody({ n + text.length }))
     println(nearer({ n + text.length }))

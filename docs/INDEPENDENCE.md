@@ -33,7 +33,7 @@ remain in history.
 | Classpath archives | [archive](../compiler/archive) reads JARs and the compressed resources of JDK images. The JARs of the tests come from a [small writer](../compiler/harness/jar.blood). |
 | Server protocol | [protocol](../compiler/protocol) reads and writes JSON lines. |
 | Profiles | [profile](../compiler/profile) writes CPU and memory profiles. |
-| Leftovers of the translation | [typeid](../compiler/typeid) numbers the kinds of errors. [gen](../compiler/gen) starts the packages and maps the numbers of the tests' callbacks to functions. |
+| Leftovers of the translation | [typeid](../compiler/typeid) numbers the kinds of errors. |
 | Memory and host operations | [rt](../rt) implements handles, threads, strings, maps and slices. |
 | Package tests and Kotlin harness | Tests live beside the package they exercise. [cmd/unittest](../compiler/cmd/unittest) selects a package. The [runner](../compiler/harness) executes it. [kotlin_suites.py](../tools/kotlin_suites.py) runs Kotlin's own test data, which [kotlin_tests.py](../tools/kotlin_tests.py) reads. |
 
@@ -132,6 +132,9 @@ python3 tools/compare_cases.py
 python3 tools/compare_programs.py
 python3 tools/compare_generated.py
 python3 tools/compare_kotlin.py "${KOTLIN_SOURCE:?}"
+python3 tools/check_files.py
+python3 tools/check_options.py
+python3 tools/check_same.py
 python3 tools/compare_packages.py
 ```
 

@@ -40,7 +40,7 @@ priv struct ImportResolution {
     repeated: Set<str>
     /// The paths of the star imports.
     stars: Set<str>
-    /// The classes that star imports name, whose members are imported after all other imports.
+    /// The classes that star imports name, also by a library's typealias. Their members are imported after all other imports.
     owners: Vec<(types.ClassSymPtr, syntax.ImportPtr)>
 }
 
@@ -68,10 +68,7 @@ pub fn CheckerPtr.resolveImports(c: CheckerPtr) needs { arena.Memory } {
     }
     c.note_builtin_names()
     resolution.report_conflicts()
-    for (owner, written) in resolution.owners {
-        c.check_import_visible(owner, written)
-        c.importMembers(owner, written)
-    }
+    for (owner, written) in resolution.owners { c.importMembers(owner, written, c.libraryAliasPath(written.Path(), owner)) }
 }
 
 /// Notes the paths that the file imports by other names only.
@@ -113,13 +110,15 @@ priv fn ImportResolution.import_all(mut r: ImportResolution, written: syntax.Imp
     if !package.is_nil() { return }
     let owner = c.importOwner(path)
     // As K2 does, the members of the object are imported all the same. A second import of it is another error.
-    if !owner.is_nil() && owner.Object() && !owner.External() { c.refuse_import(written.P(), .AllOfObject, owner.DisplayName()) }
-    if !is_first { return }
     if !owner.is_nil() {
-        r.owners.push((owner, written))
+        owner.Ensure()
+        if owner.Object() { c.refuse_import(written.P(), .AllOfObject, owner.DisplayName()) }
+        // The class of a typealias isn't in the path.
+        if !c.libraryAliasPath(path, owner) { c.check_classes_of_path(owner, written) }
+        if is_first { r.owners.push((owner, written)) }
         return
     }
-    let alias = c.importedAlias(path)
+    let alias = c.alias_of_path(path)
     if !alias.is_nil() {
         c.set_aliasStars(c.aliasStars().with(AliasStar { alias: alias, imp: written }))
         return
@@ -131,7 +130,7 @@ priv fn ImportResolution.import_all(mut r: ImportResolution, written: syntax.Imp
     }
     // A package that has only packages in it, as java, is one all the same: `import java.*` imports nothing.
     if ext.optionalPackage(path) || c.u().isPackage(path) || ext.hasPackageTree(internal) { return }
-    c.refuse_import(c.place_of_unknown(written), .UnresolvedStar, path)
+    c.refuse_unknown(written, .UnresolvedStar)
 }
 
 priv fn CheckerPtr.refuse_import(c: CheckerPtr, at: syntax.Pos, problem: checks.ImportPathProblem, value: arena.Bytes) needs { arena.Memory } { c.refuse(at, problem.error(), [value.to_str()]) }
@@ -152,7 +151,7 @@ priv fn ImportResolution.import_name(mut r: ImportResolution, i: NamedImport) ne
     if r.import_from_program(i) || r.import_from_library(i) || c.names_companion_extension(i) { return }
     if r.import_member(i) || c.names_builtin(i) || c.import_through_alias(i) { return }
     let path = i.written.Path()
-    if c.is_package_or_above(path) { c.refuse_import(i.written.P(), .Package, path) } else { c.refuse_import(c.place_of_unknown(i.written), .Unresolved, path) }
+    if c.is_package_or_above(path) { c.refuse_import(i.written.P(), .Package, path) } else { c.refuse_unknown(i.written, .Unresolved) }
 }
 
 /// Whether a path names a package, or one that only has packages in it.
@@ -160,15 +159,30 @@ priv fn CheckerPtr.is_package_or_above(c: CheckerPtr, path: arena.Bytes) -> bool
     c.u().isPackage(path) || c.u().ext().hasPackageTree(with_slashes(path))
 }
 
-/// Where the path of an import that names nothing goes wrong: the first name in it that isn't one of a package or class, or else the
-/// last name.
-priv fn CheckerPtr.place_of_unknown(c: CheckerPtr, written: syntax.ImportPtr) -> syntax.Pos needs { arena.Memory } {
-    let names = written.Path().split(arena.text("."))
-    for i in 0..names.len() - 1 {
-        let path = arena.Bytes.join(names.first(i + 1), arena.text("."))
-        if !c.is_package_or_above(path) && c.importOwner(path).is_nil() { return written.Places().at(i) }
+/// Reports an import that names nothing at the first part of its path that isn't a package, class or typealias, or else at the last.
+priv fn CheckerPtr.refuse_unknown(c: CheckerPtr, written: syntax.ImportPtr, problem: checks.ImportPathProblem) needs { arena.Memory } {
+    let parts = written.Path().split(arena.text("."))
+    let i: i64 = 0
+    while i < parts.len() - 1 {
+        let path = arena.Bytes.join(parts.first(i + 1), arena.text("."))
+        if !c.is_package_or_above(path) && !c.names_classifier(path) { break }
+        i += 1
     }
-    written.P()
+    if place_from_last(written, parts.len() - 1 - i) is .Some(at) { c.refuse_import(at, problem, written.Path()) }
+}
+
+/// Whether a path names a class or a typealias, also a built-in type that has no class file.
+priv fn CheckerPtr.names_classifier(c: CheckerPtr, path: arena.Bytes) -> bool needs { arena.Memory } {
+    if !c.importOwner(path).is_nil() || !c.alias_of_path(path).is_nil() { return true }
+    let end = path.last_index(arena.text("."))
+    end > 0 && path.sub(0, end).is("kotlin") && is_kotlin_type(path.from(end + 1))
+}
+
+/// The place of the name that `index` others follow in the path of an import, or none if there is no such name. As in K2, `index` counts
+/// the parts of the path, and a name in backticks with dots in it is several of them. The errors of parts without a place are lost.
+priv fn place_from_last(written: syntax.ImportPtr, index: i64) -> Option<syntax.Pos> needs { arena.Memory } {
+    let i = written.Places().len() - 1 - index
+    if i < 0 { .None } else { .Some(written.Places().at(i)) }
 }
 
 priv fn ImportResolution.add_classifier(mut r: ImportResolution, i: NamedImport, of_library: Classifier) needs { arena.Memory } {
@@ -302,9 +316,13 @@ priv fn ImportResolution.import_member(mut r: ImportResolution, i: NamedImport) 
     let owner = c.importOwner(i.package)
     if owner.is_nil() { return false }
     // As in kotlinc, the classes that the path goes through are checked, not a nested class at its end.
-    c.check_import_visible(owner, i.written)
-    let member = MemberImport { owner: owner, name: i.simple, p: i.written.P(), path: i.written.Path(), imp: i.written }
+    owner.Ensure()
+    c.check_classes_of_path(owner, i.written)
+    let is_alias = c.libraryAliasPath(i.package, owner)
+    let member = i.member_of(owner, is_alias)
     let nested = c.importedNested(c.importedClass(owner, i.package), i.simple)
+    // As `import_through_alias` for the program's typealiases
+    if is_alias && !nested.is_nil() { return true }
     if !nested.is_nil() {
         c.imports().set(i.name, nested)
         r.add_classifier(i, Classifier {})
@@ -319,10 +337,20 @@ priv fn ImportResolution.import_member(mut r: ImportResolution, i: NamedImport) 
         return true
     }
     let is_declared = syntax.node(owner.Decl()) is .ClassDecl(_)
-    let functions = if is_declared || !owner.Object() { functions_in(owner, i.simple) } else { ensured(owner).Methods().get(i.simple) }
+    let functions = if is_declared || !owner.Object() { functions_in(owner, i.simple) } else { declared_methods(owner, i.simple) }
     c.warn_of_renamed_operator(i, functions)
     c.add_member_import(i.name, member)
     true
+}
+
+priv fn NamedImport.member_of(i: NamedImport, class: types.ClassSymPtr, by_alias: bool) -> MemberImport needs { arena.Memory } {
+    MemberImport { owner: class, name: i.simple, p: i.written.P(), path: i.written.Path(), imp: i.written, by_alias: by_alias }
+}
+
+/// The functions of a name that a library's object declares.
+priv fn declared_methods(object: types.ClassSymPtr, name: arena.Bytes) -> arena.Row<types.FunSymPtr> needs { arena.Memory } {
+    object.Ensure()
+    object.Methods().get(name).with_all(object.ExtMethods().get(name))
 }
 
 /// The functions of a name that one of the program's objects declares. Its members have no symbols yet.
@@ -366,15 +394,20 @@ priv fn CheckerPtr.import_through_alias(c: CheckerPtr, i: NamedImport) -> bool n
     if alias.is_nil() || !i.package.contains(arena.text(".")) && c.u().isPackage(i.package) { return false }
     let class = c.aliasClass(alias)
     if class.is_nil() { return false }
-    let place = i.written.Places().at(i.written.Places().len() - 2)
-    c.checkAliasVisible(alias, place)
+    if place_from_last(i.written, 1) is .Some(at) { c.check_importable_alias(alias, at) }
+    c.check_classes_of_path(class, i.written)
     // `import p.Alias.Nested` is accepted, as by kotlinc, but imports nothing: the name is unresolved where it's used.
     if !class.Nested().get(i.simple).is_nil() { return true }
     if class.External() && !c.u().ext().class(class.Name().concat3(arena.text("$"), i.simple)).is_nil() { return true }
-    // An alias is no scope of functions and properties, as kotlinc reports. K2 still imports the member of its class.
-    c.refuse_import(place, .MemberOfAlias, alias.Name())
-    c.add_member_import(i.name, MemberImport { owner: class, name: i.simple, p: i.written.P(), path: i.written.Path() })
+    // This is an error, but K2 imports the member of the class all the same.
+    c.add_member_import(i.name, i.member_of(class, true))
     true
+}
+
+/// Reports the import of a member that its class has, `import p.Alias.name`: a typealias is no scope of functions and properties.
+fn CheckerPtr.refuse_member_of_alias(c: CheckerPtr, i: MemberImport) needs { arena.Memory } {
+    let parts = i.path.split(arena.text("."))
+    c.refuse_import(place_from_last(i.imp, 1) ?? i.p, .MemberOfAlias, parts.at(parts.len() - 2))
 }
 
 /// Reports the names that several imports give to classes or typealiases, even to one class. As in kotlinc, such a name is still the
@@ -398,6 +431,24 @@ priv fn CheckerPtr.is_same_class(c: CheckerPtr, a: Classifier, b: Classifier) ->
 }
 
 // The parts of a path
+
+/// The class that the path of an import has before the imported name or the star, by its own name or a typealias, or nil.
+fn CheckerPtr.class_in_import(c: CheckerPtr, written: syntax.ImportPtr) -> types.ClassSymPtr needs { arena.Memory } {
+    let path = if written.Star() { written.Path() } else { named_import(written).package }
+    let class = c.importOwner(path)
+    if !class.is_nil() { return class }
+    let alias = c.alias_of_path(path)
+    if alias.is_nil() { class } else { c.aliasClass(alias) }
+}
+
+/// The typealias of the program or a library that a path names, or nil. `importOwner` finds a library's that is just another name of a
+/// class.
+priv fn CheckerPtr.alias_of_path(c: CheckerPtr, path: arena.Bytes) -> types.AliasSymPtr needs { arena.Memory } {
+    let alias = c.importedAlias(path)
+    let end = path.last_index(arena.text("."))
+    if !alias.is_nil() || end < 0 || !c.u().ext().tableShared().kotlin() { return alias }
+    c.u().ext().pkgAlias(path.sub(0, end), path.from(end + 1))
+}
 
 /// The class that a qualified name in an import names, `a.b.C` or `a.b.C.Nested`, or nil.
 pub fn CheckerPtr.importOwner(c: CheckerPtr, name: arena.Bytes) -> types.ClassSymPtr needs { arena.Memory } {
@@ -425,6 +476,8 @@ priv fn CheckerPtr.kotlin_owner(c: CheckerPtr, parts: arena.Row<arena.Bytes>) ->
     let i = parts.len() - 1
     while i >= 1 {
         let class = c.u().ext().pkgClass(arena.Bytes.join(parts.sub(0, i), arena.text(".")), parts.at(i))
+        // As in K2, nothing is nested in a typealias.
+        if i + 1 < parts.len() && c.libraryAliasPath(arena.Bytes.join(parts.first(i + 1), arena.text(".")), class) { return types.ClassSymPtr {} }
         for k in i + 1..parts.len() {
             if class.is_nil() { break }
             class = c.nestedOf(class, parts.at(k))
@@ -435,31 +488,45 @@ priv fn CheckerPtr.kotlin_owner(c: CheckerPtr, parts: arena.Row<arena.Bytes>) ->
     types.ClassSymPtr {}
 }
 
-/// Reports an import through a class that the file can't see, or that is nested in one: `import p.Private.Nested`,
-/// `import p.C.Companion.f` of a private companion, `import p.C.PrivateNested.*`.
-priv fn CheckerPtr.check_import_visible(c: CheckerPtr, class: types.ClassSymPtr, written: syntax.ImportPtr) needs { arena.Memory } {
-    if class.External() {
-        if c.file().SuppressInvisible() { return }
-        class.Ensure()
-        let is_hidden = class.Private() && !class.Missing() && !(class.PackagePrivate() && c.samePackage(class))
-        let hidden = if is_hidden { class } else { c.invisibleJavaOuter(class) }
-        if !hidden.is_nil() { c.refuse_import(place_in_path(written, class, hidden), .NotPublic, hidden.DisplayName()) }
+/// Reports the classes in the path of an import that the file can't see: `class`, which comes before the imported name, and those around
+/// it. A star import only names the class before the star. As in K2, a class has the place of its own name also if a typealias stands
+/// for it in the path.
+priv fn CheckerPtr.check_classes_of_path(c: CheckerPtr, class: types.ClassSymPtr, written: syntax.ImportPtr) needs { arena.Memory } {
+    if written.Star() {
+        c.check_importable(class, written.P())
         return
     }
-    let hidden = c.invisibleOuter(class)
-    if hidden.is_nil() { return }
-    let top = hidden
-    while !top.Outer().is_nil() { top = top.Outer() }
-    // As in K2, an import sees the private classes of its own file, and those nested in them.
-    let (visibility, _) = declVisibility(hidden.Decl())
-    if visibility == syntax.Private && !top.File().eq(c.file().Class()) { c.checkClassVisible(class, place_in_path(written, class, hidden)) }
+    let named = class
+    let index: i64 = 1
+    while !named.is_nil() {
+        if place_from_last(written, index) is .Some(at) { c.check_importable(named, at) }
+        named = c.u().outer_class(named)
+        index += 1
+    }
 }
 
-/// Where the path of an import through `class` names `hidden`, that class or one around it.
-priv fn place_in_path(written: syntax.ImportPtr, class: types.ClassSymPtr, hidden: types.ClassSymPtr) -> syntax.Pos needs { arena.Memory } {
-    let names_after = class.Name().from(hidden.Name().len()).count(arena.text("$")) + (if written.Star() { 0 } else { 1 })
-    let places = written.Places()
-    if names_after < places.len() { places.at(places.len() - 1 - names_after) } else { written.P() }
+/// Reports `class` if an import can't name it. As in K2, only its own visibility counts, not that of the classes around it.
+priv fn CheckerPtr.check_importable(c: CheckerPtr, class: types.ClassSymPtr, at: syntax.Pos) needs { arena.Memory } {
+    if class.External() {
+        class.Ensure()
+        if !class.Missing() && !c.sees_everything() && c.is_not_public_here(class) { c.refuse_import(at, .NotPublic, class.DisplayName()) }
+        return
+    }
+    let (visibility, _) = declVisibility(class.Decl())
+    if visibility == syntax.Private && !c.is_of_this_file(class) { c.checkClassVisible(class, at) }
+}
+
+/// Whether the file declares a class of the program. An import sees all that is private in its own file.
+fn CheckerPtr.is_of_this_file(c: CheckerPtr, class: types.ClassSymPtr) -> bool needs { arena.Memory } {
+    let top = class
+    while !top.Outer().is_nil() { top = top.Outer() }
+    top.File().eq(c.file().Class())
+}
+
+/// `check_importable` for a typealias. A library's that the file can't see isn't found.
+fn CheckerPtr.check_importable_alias(c: CheckerPtr, alias: types.AliasSymPtr, at: syntax.Pos) needs { arena.Memory } {
+    let (visibility, _) = declVisibility(alias.Decl())
+    if visibility == syntax.Private && !c.class_of_alias_file(alias).eq(c.file().Class()) { c.checkAliasVisible(alias, at) }
 }
 
 // Operators

@@ -46,3 +46,10 @@ class Index { operator fun get(x: Long) = "Long $x"; operator fun get(x: Any) = 
 
 // Always true, though neither compiler knows it.
 val on: Boolean get() = System.nanoTime() != 0L
+
+// For the trees of branches. What Java returns may be null, as far as the compiler knows.
+val javaInts = java.util.Collections.singletonList(6)
+val javaTexts = java.util.Collections.singletonList("j")
+fun any(x: Any?): Any? = x
+fun comparable(x: Comparable<*>?): Any? = x
+fun unit(f: () -> Unit) = f()

@@ -1,6 +1,6 @@
 // A stub of Vert.x's io.vertx.codegen.annotations.Nullable, with the
 // target and retention of vertx-codegen 4.5's, which kotlinc's test
-// infrastructure takes from Maven (see foreignStubs in bench/conformance/foreign.go).
+// infrastructure takes from Maven (see compile_annotations in tools/kotlin_suites.py).
 package io.vertx.codegen.annotations;
 
 import java.lang.annotation.ElementType;

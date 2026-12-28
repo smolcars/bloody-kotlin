@@ -1821,9 +1821,10 @@ pub fn GenPtr.invokeStatic(g: codegen.GenPtr, owner: rt.Str, f: types.FunSymPtr,
         g.code().Invoke(184, host.Name(), m.accessor(), d)
     } else if iface {
         g.code().InvokeStaticInterface(owner, name, d)
-    } else if !mask.any() {
+    } else if !mask.any() || g.outsidePackage(owner) {
         g.callStatic(f, owner, name, d)
     } else {
+        // Its $default isn't private, but its package's.
         g.invokeHost(owner, name, d, f.InterfaceStatic())
     }
 }
@@ -2176,11 +2177,7 @@ pub fn GenPtr.invokeSuper(g: codegen.GenPtr, s: syntax.SuperPtr, name: rt.Str, d
         g.invokeSpecial(s.Cls(), name, d)
         return
     }
-    let host = s.Outer().Recv().Type_C()
-    let m = codegen.PrivateMethod { class: host.Name(), name: name, desc: d, super: s.Cls().Name(), iface: s.Cls().Interface() }
-    g.shared().methods().set(m, true)
-    let t1_ = m.accessor()
-    g.code().Invoke(184, host.Name(), t1_, rt.text("(L").concat(host.Name()).concat(rt.text(";")).concat(d.from(1)))
+    g.callSuperAccessor(s.Outer().Recv().Type_C(), s.Cls(), name, d)
 }
 
 // invokeSpecial calls a supertype's method directly, as super.f() does.
@@ -2729,17 +2726,19 @@ fn GenPtr.invokeOwnDefault(g: codegen.GenPtr, f: types.FunSymPtr, mask: codegen.
     let t10_ = t9_.from(1)
     let t11_ = types.DefaultBits(f)
     let d = codegen.defaultsDesc(rt.text("(").concat(r#self).concat(t10_), f.Params(), t11_, rt.text("Ljava/lang/Object;"))
-    if f.Owner().HasDefaultImpls() {
-        // A Kotlin interface compiled without default methods: the
-        // method is in its DefaultImpls class.
-        let t12_ = f.JVM()
-        g.code().Invoke(184, f.Owner().Name().concat(rt.text("$$DefaultImpls")), t12_.concat(rt.text("$$default")), d)
-    } else if f.Owner().Interface() {
-        let t13_ = f.JVM()
-        g.code().InvokeStaticInterface(f.Owner().Name(), t13_.concat(rt.text("$$default")), d)
+    // A Kotlin interface compiled without default methods has the method in
+    // its DefaultImpls class.
+    let impls = f.Owner().HasDefaultImpls()
+    let host = if impls { f.Owner().Name().concat(rt.text("$$DefaultImpls")) } else { f.Owner().Name() }
+    let name = f.JVM().concat(rt.text("$$default"))
+    if f.Private() && (g.copiedAway(f.Owner()) || (!f.Owner().Anonymous() && g.outsidePackage(host))) {
+        g.shared().methods().set(codegen.PrivateMethod { class: host, name: name, desc: d, static: true }, true)
+        name = rt.text("access$").concat(name)
+    }
+    if f.Owner().Interface() && !impls {
+        g.code().InvokeStaticInterface(host, name, d)
     } else {
-        let t14_ = f.JVM()
-        g.code().Invoke(184, f.Owner().Name(), t14_.concat(rt.text("$$default")), d)
+        g.code().Invoke(184, host, name, d)
     }
 }
 
@@ -2747,24 +2746,6 @@ fn GenPtr.invokeOwnDefault(g: codegen.GenPtr, f: types.FunSymPtr, mask: codegen.
 pub fn GenPtr_invokeDefault_ret(f: types.FunSymPtr) -> rt.Str needs { rt.Go } {
     let d = codegen.funDesc(f)
     return classfile.RetDesc(d)
-}
-
-// forCopies registers the accessors of private property p, getter (1)
-// and setter (2), that copies of the inline function being generated
-// call in other classes, where they can't use its field: kotlinc's
-// access$getX$p. An object expression's member's copies are in copies of
-// its class, with its fields.
-@overflow(wrap)
-pub fn GenPtr.forCopies(g: codegen.GenPtr, p: types.VarSymPtr, bits: u8) needs { rt.Go } {
-    let bits = bits
-    if (!g.publicInline()) || (!p.Private()) || (!g.owner().is_nil() && g.owner().Anonymous() && p.Owner() == g.owner()) {
-        return
-    }
-    if !p.Mutable() {
-        bits &= 1
-    }
-    let t1_ = g.shared().access()
-    t1_.set(p, t1_.get(p) | bits)
 }
 
 // global reads a top-level property: its field, or its getter.
@@ -2813,19 +2794,14 @@ pub fn GenPtr.global(g: codegen.GenPtr, p: types.VarSymPtr) needs { rt.Go } {
 
 // globalField reports whether code reads and writes top-level property
 // p's field rather than call its accessors: in its file facade, as
-// kotlinc does, but for a public inline function's body, whose copies in
-// other classes call the accessors of a property that isn't private, or
-// a const's or @JvmField property's, which have none.
+// kotlinc does, but for the body of an inline function that other classes
+// copy, or a const's or @JvmField property's, which has no accessors.
 @overflow(wrap)
 pub fn GenPtr.globalField(g: codegen.GenPtr, p: types.VarSymPtr) -> bool needs { rt.Go } {
     if p.Const() || p.JvmField() {
         return true
     }
-    if (!g.inFieldClass(p)) || (g.publicInline() && ((!p.Private()) || (p.InterfaceStatic() && !rt.Str.eq(p.Part(), rt.Str { v: 0 })))) {
-        return false
-    }
-    g.forCopies(p, 3)
-    return true
+    return g.inFieldClass(p) && !g.publicInline()
 }
 
 // uncastErased removes the checkcast and the unboxing of a generic call's
@@ -3156,7 +3132,7 @@ pub fn GenPtr.ungroupedCall(g: codegen.GenPtr, x: syntax.CallPtr) needs { rt.Go 
             return
         }
         let d = x.Sym().Desc()
-        if !rt.Str.eq(d, rt.Str { v: 0 }) {
+        if !d.is_empty() {
             // kotlin.io.println(message): its body calls the PrintStream
             // method with the same parameter.
             g.args(x, x.Sym())
@@ -3292,7 +3268,8 @@ pub fn GenPtr.ungroupedCall(g: codegen.GenPtr, x: syntax.CallPtr) needs { rt.Go 
             // The constructor for omitted arguments takes masks and a marker.
             g.pushMask(mask, x.Sym().Params().len())
             d = codegen.defaultsDesc(d, x.Sym().Params(), x.Sym().Params().len(), rt.text("Lkotlin/jvm/internal/DefaultConstructorMarker;"))
-        } else if g.viaMarker(x.Sym()) {
+            d = g.copiedDefaults(x.Sym(), d)
+        } else if g.viaMarker(x.Sym()) || g.protectedAway(x.Sym()) {
             g.useMarker(x.Sym())
             d = g.marker(d)
         }

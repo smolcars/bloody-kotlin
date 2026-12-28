@@ -1,6 +1,6 @@
 // A stub of jakarta.annotation.Nullable, with the retention of
 // jakarta.annotation-api 2.1's, which kotlinc's test infrastructure takes
-// from Maven (see foreignStubs in bench/conformance/foreign.go).
+// from Maven (see compile_annotations in tools/kotlin_suites.py).
 package jakarta.annotation;
 
 import java.lang.annotation.Documented;

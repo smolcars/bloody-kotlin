@@ -401,12 +401,6 @@ that returns one. None has a fix planned yet.
 
 **Refused, but valid**
 
-- `return` through two `finally` blocks of a library's inline functions that both
-  suspend: "'return' is not allowed here".
-- A `crossinline` and a `noinline` lambda that a library's inline function gives
-  to the same object.
-- A lambda in an inline function's `crossinline` lambda that uses the parameters
-  of both, over two levels: "local 5 is not allocated".
 - `listOf(object : () -> String { ... }, { "b" })` where a `List<() -> String>`
   is expected.
 - `import kotlin.arrayOf as a`, and the same for the other functions that make

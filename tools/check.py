@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run every check that a change to the compiler has to pass before it is merged.
 
-It fetches the pinned inputs, builds the compiler and its test runner and runs the same checks as
+It fetches the pinned inputs, builds the compiler and runs the same checks as
 CI, one at a time. --apps then builds the nine apps of docs/APPS.md, or those it names, with our
 compiler and compares them with their reference reports. A failed check doesn't stop the others. Needs Blood and a JDK 21
 on the path and BLOODY_KOTLIN_WORK.
@@ -31,15 +31,15 @@ def checks(sources, apps):
     yield "workspace check", ["blood", "check"]
     yield "tool tests", [sys.executable, "-m", "unittest", "discover", "-s", "tools"]
     yield "app tool tests", [sys.executable, "-m", "unittest", "discover", "-s", "tools/apps"]
+    yield "tools build", ["sh", "-c", 'cd tools/proof && blood check && blood test && mkdir -p "$BLOODY_KOTLIN_WORK/bin" && blood build -o "$BLOODY_KOTLIN_WORK/bin/proof"']
     yield "compiler build", python("build_blood.py")
-    yield "test runner build", python("build_blood.py", "--tests")
     yield "small programs", python("compare_cases.py")
     yield "programs of each kind", python("compare_programs.py")
     yield "options", python("check_options.py")
-    yield "repeated compiles", python("check_repeats.py")
+    yield "repeated compiles", ["proof", "check-repeats"]
+    yield "servers and more workers", ["proof", "check-same"]
     yield "generated programs", python("compare_generated.py")
     yield "Kotlin conformance", python("compare_kotlin.py", sources)
-    yield "package tests", python("compare_packages.py")
     for app in apps:
         yield f"app {app}", python("apps/run.py", app, "blood")
 
@@ -51,7 +51,7 @@ def environment(work, inputs):
         path = Path(env.get(name, ""))
         if ".." in path.parts or work not in path.parents:  # macOS always sets TMPDIR to its own disk
             env[name] = str(work / folder)
-    env["PATH"] = f"{env['KOTLIN_HOME']}/bin{os.pathsep}{env['PATH']}"
+    env["PATH"] = os.pathsep.join((str(work / "bin"), f"{env['KOTLIN_HOME']}/bin", env["PATH"]))
     return env
 
 

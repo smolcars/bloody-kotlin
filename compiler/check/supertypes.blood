@@ -1,0 +1,432 @@
+/// Resolves the supertypes of classes.
+namespace check
+
+/// What a list of supertypes has had so far.
+priv struct SupertypeList {
+    seen: rt.Map<types.ClassSymPtr, bool>
+    /// Whether one was a class and not an interface.
+    has_class: bool
+}
+
+/// Resolves the supertypes of the file's classes. It runs for all files before anything compares types, which needs the supertypes of
+/// all classes. The bounds of their type arguments are checked by `checkSupers`, for the same reason.
+pub fn CheckerPtr.resolveSupertypes(c: check.CheckerPtr) needs { rt.Go } {
+    c.set_noBoundChecks(true)
+    for i in 0..c.classes().len() { c.resolve_supertypes_of(c.classes().at(i)) }
+    c.set_noBoundChecks(false)
+    c.set_tparams(rt.Slice<types.TypeParamSymPtr> {})
+    c.set_supersOf(types.ClassSymPtr {})
+    c.set_lookupCls(types.ClassSymPtr {})
+}
+
+priv fn CheckerPtr.resolve_supertypes_of(c: check.CheckerPtr, d: syntax.ClassDeclPtr) needs { rt.Go } {
+    let class = d.Sym()
+    c.set_tparams(class.TypeParams())
+    // The supertypes don't see the class's own nested classes: a `data class Reply(val page: Page) : Page` with a nested Page
+    // implements the outer one. An object expression or a local class has none, but gives the type parameters of the function around.
+    c.set_lookupCls(if class.Anonymous() || class.Local() { class } else { class.Outer() })
+    c.set_supersOf(class)
+    class.set_Annotations(c.classAnnotations(d.Annotations()))
+    class.set_RestrictsSuspension(class.Annotations().any_match({ annotation => annotation.Name().is("kotlin/coroutines/RestrictsSuspension") }))
+    class.set_Supers(rt.Slice.make<types.Type>(0, 0))
+    if d.Error() { c.errorClassDecl(d) }
+    let list = SupertypeList { seen: rt.Map.make<types.ClassSymPtr, bool>(0), has_class: false }
+    for i in 0..d.Supers().len() { c.add_supertype(d, d.Supers().at(i), mut list) }
+    c.add_implicit_supertypes(d)
+}
+
+/// Resolves the supertype `supertype` of `d` and adds it to the class.
+priv fn CheckerPtr.add_supertype(c: check.CheckerPtr, d: syntax.ClassDeclPtr, supertype: syntax.SuperTypePtr, mut list: SupertypeList) needs { rt.Go } {
+    let class = d.Sym()
+    let at = supertype.Type().P()
+    let is_delegating = !supertype.Delegate().is_nil()
+    if is_delegating && d.Interface() {
+        c.report(at, "DELEGATION_IN_INTERFACE", "delegation cannot be used in interfaces")
+        // As in K2, the supertypes can't read a property of the object: `interface B : A by a { val a: A }`.
+        if syntax.node(supertype.Delegate()) is .Ident(name) && declares_property(d, name.Name()) {
+            c.report(name.P(), "INSTANCE_ACCESS_BEFORE_SUPER_CALL", "cannot access '<this>' before the instance has been initialized")
+        }
+    }
+    if is_delegating && !d.HasPrimary() {
+        // The primary constructor sets the field for the delegate.
+        c.report(at, "UNSUPPORTED", "delegation without primary constructor is unsupported")
+        supertype.set_Delegate(rt.Iface {})
+    }
+    let t = c.resolve_supertype(d, supertype, mut list)
+    if d.Interface() { supertype.set_Delegate(rt.Iface {}) }
+    if t.E || t.X > 0 { c.report(at, "SUPERTYPE_IS_EXTENSION_OR_CONTEXT_FUNCTION_TYPE", "extension function type or function type with context parameters is not allowed as supertype") }
+    if t.IsComposableFunc() {
+        c.unsupported(at, rt.text("compose"), rt.text("classes that implement composable function types are not supported"), rt.Slice<rt.Iface> {})
+        t = types.InvalidType.get_()
+    }
+    supertype.set_T(t)
+    if t.K != types.Class { return }
+    if supertype.Call().is_nil() { c.check_projections(supertype, t) }
+    list.seen.set(t.C, true)
+    class.set_Supers(class.Supers().push(t))
+    if types.ClassSymPtr.Interface(t.C) {
+        class.set_Interfaces(class.Interfaces().push(t.C))
+    } else if d.Interface() {
+        // This is an error, but K2 finds the class's members.
+        class.set_ErrorSupers(class.ErrorSupers().push(t.C))
+    } else {
+        class.set_Super(t.C)
+        c.noteBuiltinNames(t.C)
+        d.set_SuperCall(supertype.Call())
+    }
+}
+
+/// Adds the supertypes that a class has without naming them.
+priv fn CheckerPtr.add_implicit_supertypes(c: check.CheckerPtr, d: syntax.ClassDeclPtr) needs { rt.Go } {
+    let class = d.Sym()
+    let library = c.u().ext()
+    if d.Annotation() {
+        let annotation = library.class(rt.text("java/lang/annotation/Annotation"))
+        if !annotation.is_nil() {
+            annotation.Ensure()
+            class.set_Interfaces(class.Interfaces().push(annotation))
+            class.set_Supers(class.Supers().push(annotation.This()))
+        }
+    }
+    if d.Enum() {
+        let base = library.class(rt.text("java/lang/Enum"))
+        if !base.is_nil() {
+            base.Ensure()
+            class.set_Super(base)
+            if base.TypeParams().len() == 1 { add_first_supertype(class, types.GenericType(base, rt.slice_of<types.Arg>([types.Arg { T: class.This() }]))) }
+        }
+    }
+    if class.Super().is_nil() && class.ErrorClass() {
+        let base = c.richErrorClass()
+        if !base.is_nil() {
+            class.set_Super(base)
+            add_first_supertype(class, types.ClassType(base))
+        }
+    }
+    if class.Super().is_nil() && c.jvmRecordClass(d) {
+        let base = library.class(rt.text("java/lang/Record"))
+        if !base.is_nil() {
+            base.Ensure()
+            class.set_Super(base)
+            add_first_supertype(class, base.This())
+        }
+    }
+    if class.Super().is_nil() { class.set_Super(library.class(rt.text("java/lang/Object"))) }
+}
+
+priv fn add_first_supertype(class: types.ClassSymPtr, t: types.Type) needs { rt.Go } { class.set_Supers(rt.slice_of<types.Type>([t]).push_all(class.Supers())) }
+
+/// Whether the body of `d` has a property of this name.
+priv fn declares_property(d: syntax.ClassDeclPtr, name: rt.Str) -> bool needs { rt.Go } {
+    d.Members().any_match({ member => if syntax.node(member) is .PropDecl(p) { p.Name().eq(name) } else { false } })
+}
+
+/// Resolves and checks a supertype of `d`. Returns no class if it can't be one. As in K2, each rule is checked on its own: a supertype
+/// can appear twice, be a second class, be a class of an interface and be final at once.
+priv fn CheckerPtr.resolve_supertype(c: check.CheckerPtr, d: syntax.ClassDeclPtr, supertype: syntax.SuperTypePtr, mut list: SupertypeList) -> types.Type needs { rt.Go } {
+    let at = supertype.Type().P()
+    let t = c.resolveType(supertype.Type())
+    if t.K == types.Invalid {
+        if c.errorSupers().is_nil() { c.set_errorSupers(rt.Map.make<syntax.ClassDeclPtr, bool>(0)) }
+        c.errorSupers().set(d, true)
+        // `(c: Unknown) -> Unit` still is a function type to K2, without a constructor and with an `invoke` to implement.
+        let function = c.function_type_with_errors(supertype.Type())
+        if function.K != types.Invalid { t = function }
+    }
+    c.richErrorSuper(d, supertype, t)
+    if d.Interface() && !supertype.Call().is_nil() { c.report(at, "SUPERTYPE_INITIALIZED_IN_INTERFACE", "an interface cannot initialize a supertype") }
+    if t.K == types.Invalid { return t }
+    if t.K == types.Any {
+        c.check_written_any(d, supertype, mut list)
+    } else if t.N && !supertype.Type().Nullable() {
+        c.report(at, "NULLABLE_SUPERTYPE_THROUGH_TYPEALIAS_ERROR", "supertypes through typealias cannot be nullable")
+    } else if t.N {
+        c.report(at, "NULLABLE_SUPERTYPE", "a supertype cannot be nullable")
+    } else if t.K != types.Class {
+        c.report(at, "SUPERTYPE_NOT_A_CLASS_OR_INTERFACE", "this type is final, so it cannot be inherited from")
+    } else if c.check_class_as_supertype(d, supertype, t, mut list) {
+        return t
+    }
+    types.InvalidType.get_()
+}
+
+/// Notes a class among the supertypes, and reports it if there was one before.
+priv fn CheckerPtr.is_second_class(c: check.CheckerPtr, at: syntax.Pos, mut list: SupertypeList) -> bool needs { rt.Go } {
+    let is_second = list.has_class
+    if is_second { c.report(at, "MANY_CLASSES_IN_SUPERTYPE_LIST", "only one class may appear in a supertype list") }
+    list.has_class = true
+    is_second
+}
+
+/// Checks the supertype `Any`. A class has it anyway, but to K2 it's a class like others, with a constructor to call.
+priv fn CheckerPtr.check_written_any(c: check.CheckerPtr, d: syntax.ClassDeclPtr, supertype: syntax.SuperTypePtr, mut list: SupertypeList) needs { rt.Go } {
+    let at = supertype.Type().P()
+    let is_second = c.is_second_class(at, mut list)
+    if c.writtenAny().is_nil() { c.set_writtenAny(rt.Map.make<syntax.SuperTypePtr, bool>(0)) }
+    c.writtenAny().set(supertype, true)
+    if d.Enum() && !is_second {
+        c.report(at, "CLASS_IN_SUPERTYPE_FOR_ENUM", "an enum class cannot inherit from a class")
+        return
+    }
+    if !d.Sym().is_nil() && d.Sym().FullValue() { c.report(at, "VALUE_CLASS_CANNOT_EXTEND_IDENTITY_CLASSES", "value class cannot extend identity classes") }
+    let object = c.u().ext().class(rt.text("java/lang/Object"))
+    if d.Interface() {
+        c.report(at, "INTERFACE_WITH_SUPERCLASS", "an interface cannot inherit from a class")
+        c.add_class_of_interface(d, object)
+    } else if !d.Annotation() {
+        if !supertype.Delegate().is_nil() { c.report(at, "DELEGATION_NOT_TO_INTERFACE", "delegation is supported only for interfaces") }
+        if !object.is_nil() { c.check_initialized(d, supertype, object) }
+    }
+}
+
+/// Checks the class or interface `t` as a supertype of `d`. Returns whether `d` inherits from it, which it also does for some errors.
+priv fn CheckerPtr.check_class_as_supertype(c: check.CheckerPtr, d: syntax.ClassDeclPtr, supertype: syntax.SuperTypePtr, t: types.Type, mut list: SupertypeList) -> bool needs { rt.Go } {
+    let at = supertype.Type().P()
+    let call = supertype.Call()
+    let super = t.C
+    super.Ensure()
+    // javac checks that the subclasses that a class permits extend it, and doesn't see that a Kotlin class does.
+    if super.JavaSealed() { c.report_conflict(at, "CLASS_INHERITS_JAVA_SEALED_CLASS", "a Kotlin class can't inherit from sealed Java class or interface '%s'", super.DisplayName()) }
+    // An annotation class is an interface in its class file, but a final class to K2.
+    let is_annotation = check.isAnnotationClass(super)
+    let is_class = !super.Interface() || is_annotation
+    let is_repeated = list.seen.get(super)
+    if is_repeated { c.report(at, "SUPERTYPE_APPEARS_TWICE", "a supertype appears twice") }
+    let is_second = is_class && c.is_second_class(at, mut list)
+    if is_class { c.check_superclass(d, supertype, super, is_annotation) }
+    if is_repeated {
+        if !is_class && !call.is_nil() { c.report(call.P(), "NO_CONSTRUCTOR", "this type has no constructor, and thus must not be called") }
+        if !is_class && !supertype.Delegate().is_nil() {
+            if c.delegatedTwice().is_nil() { c.set_delegatedTwice(rt.Map.make<syntax.SuperTypePtr, types.Type>(0)) }
+            c.delegatedTwice().set(supertype, t)
+        }
+        return false
+    }
+    if d.Enum() && is_class && !is_second {
+        c.report(at, "CLASS_IN_SUPERTYPE_FOR_ENUM", "an enum class cannot inherit from a class")
+        return false
+    }
+    if super.Name().is("java/lang/Enum") && !d.Interface() {
+        c.report(at, "CLASS_CANNOT_BE_EXTENDED_DIRECTLY", "class 'Enum' cannot be extended directly")
+        return true
+    }
+    if super.Interface() {
+        if !call.is_nil() {
+            // A library's annotation class has a constructor to K2, and the error is that `d` inherits from it.
+            if !is_annotation { c.report(call.P(), "NO_CONSTRUCTOR", "this type has no constructor, and thus must not be called") }
+            supertype.set_Call(syntax.CallPtr {})
+        }
+        return true
+    }
+    if !supertype.Delegate().is_nil() {
+        c.check_delegation_to_class(d, supertype, t)
+        return false
+    }
+    if d.Interface() {
+        c.add_class_of_interface(d, super)
+        return true
+    }
+    if is_second {
+        if !call.is_nil() { c.check_outer_object(d, supertype, super) }
+        return false
+    }
+    if !super.Final() && !d.HasPrimary() && !call.is_nil() {
+        c.refuse_call_without_primary(d, supertype, super)
+    } else if super.Final() && !super.Object() || !super.Final() && call.is_nil() && d.HasPrimary() {
+        c.check_initialized(d, supertype, super)
+    }
+    true
+}
+
+/// Reports what is wrong with `super` as a superclass.
+priv fn CheckerPtr.check_superclass(c: check.CheckerPtr, d: syntax.ClassDeclPtr, supertype: syntax.SuperTypePtr, super: types.ClassSymPtr, is_annotation: bool) needs { rt.Go } {
+    let at = supertype.Type().P()
+    if d.Interface() { c.report(at, "INTERFACE_WITH_SUPERCLASS", "an interface cannot inherit from a class") }
+    if super.Object() {
+        c.report(at, "SINGLETON_IN_SUPERTYPE", "this type is final, so it cannot be inherited from")
+        return
+    }
+    if super.Final() || is_annotation { c.report(at, "FINAL_SUPERTYPE", "this type is final, so it cannot be inherited from") }
+    // The constructor of an enum class is private to it. Kotlin doesn't see a Java enum's.
+    if supertype.Call().is_nil() || !is_enum(super) || is_in_class(d.Sym(), super) { return }
+    if check.isJavaClass(super) {
+        c.report_conflict(at, "UNRESOLVED_REFERENCE", "unresolved reference: %s", super.DisplayName())
+    } else {
+        c.report_conflict(at, "INVISIBLE_REFERENCE", "cannot access 'constructor()': it is private in '%s'", super.DisplayName())
+    }
+}
+
+/// Whether `class` is an enum class, also if it's one of the program whose supertypes aren't resolved yet.
+priv fn is_enum(class: types.ClassSymPtr) -> bool needs { rt.Go } {
+    let (d, is_declared) = syntax.ClassDeclPtr.narrow(class.Decl())
+    if is_declared { d.Enum() } else { !class.Entries().is_nil() || extends_enum(class) }
+}
+
+priv fn extends_enum(class: types.ClassSymPtr) -> bool needs { rt.Go } { !class.Super().is_nil() && class.Super().Name().is("java/lang/Enum") }
+
+/// Whether `class` is `outer` or nested in it.
+priv fn is_in_class(class: types.ClassSymPtr, outer: types.ClassSymPtr) -> bool needs { rt.Go } {
+    let at = class
+    while !at.is_nil() && at != outer { at = at.Outer() }
+    !at.is_nil()
+}
+
+/// Reports the delegation to a class. K2 still delegates its abstract members, and those that only their package in Java sees can't be
+/// overridden in another.
+priv fn CheckerPtr.check_delegation_to_class(c: check.CheckerPtr, d: syntax.ClassDeclPtr, supertype: syntax.SuperTypePtr, t: types.Type) needs { rt.Go } {
+    c.report(supertype.Type().P(), "DELEGATION_NOT_TO_INTERFACE", "delegation is supported only for interfaces")
+    if c.delegatedClasses().is_nil() { c.set_delegatedClasses(rt.Map.make<syntax.SuperTypePtr, types.Type>(0)) }
+    c.delegatedClasses().set(supertype, t)
+    if d.Interface() { return }
+    c.check_initialized(d, supertype, t.C)
+    for f in invisible_abstract_methods(t.C, check.packageOf(d.Sym())) {
+        c.report_about(d.P(), "CANNOT_OVERRIDE_INVISIBLE_MEMBER", "'%s' has no access to '%s', so it cannot override it", [f.Name(), f.Name()])
+    }
+}
+
+/// The abstract methods of a class and its superclasses that only another package than `package` sees and that no class between
+/// overrides.
+priv fn invisible_abstract_methods(class: types.ClassSymPtr, package: rt.Str) -> Vec<types.FunSymPtr> needs { rt.Go } {
+    let found: Vec<types.FunSymPtr> = []
+    let seen = rt.Map.make<rt.Str, bool>(0)
+    let s = class
+    while !s.is_nil() {
+        s.Ensure()
+        let names = s.Methods().sorted_keys()
+        for i in 0..names.len() {
+            let methods = s.Methods().get(names.at(i))
+            for k in 0..methods.len() {
+                let f = methods.at(k)
+                let signature = names.at(i).concat(f.Desc())
+                if f.Static() || f.Owner() != s || seen.get(signature) { continue }
+                seen.set(signature, true)
+                if f.Abstract() && f.PackagePrivate() && !check.packageOf(s).eq(package) { found.push(f) }
+            }
+        }
+        s = s.Super()
+    }
+    found
+}
+
+/// Notes a class that the interface `d` extends, which is an error.
+priv fn CheckerPtr.add_class_of_interface(c: check.CheckerPtr, d: syntax.ClassDeclPtr, class: types.ClassSymPtr) needs { rt.Go } {
+    if class.is_nil() { return }
+    if c.interfaceSupers().is_nil() { c.set_interfaceSupers(rt.Map.make<syntax.ClassDeclPtr, rt.Slice<types.ClassSymPtr>>(0)) }
+    c.interfaceSupers().set(d, c.interfaceSupers().get(d).push(class))
+}
+
+/// Reports the call of a superclass by a class without a primary constructor.
+priv fn CheckerPtr.refuse_call_without_primary(c: check.CheckerPtr, d: syntax.ClassDeclPtr, supertype: syntax.SuperTypePtr, super: types.ClassSymPtr) needs { rt.Go } {
+    c.report(supertype.Type().P(), "SUPERTYPE_INITIALIZED_WITHOUT_PRIMARY_CONSTRUCTOR", "supertype initialization is impossible without a primary constructor")
+    if c.superCallNoPrimary().is_nil() { c.set_superCallNoPrimary(rt.Map.make<syntax.ClassDeclPtr, bool>(0)) }
+    c.superCallNoPrimary().set(d, true)
+    // kotlinc's class still has a primary constructor, which one without parameters conflicts with.
+    let i = d.Secondaries().find_index({ constructor => constructor.Params().len() == 0 })
+    if i >= 0 {
+        c.report_conflict(d.P(), "CONFLICTING_OVERLOADS", "conflicting overloads: constructor %s()", d.Name())
+        c.report_conflict(d.Secondaries().at(i).P(), "CONFLICTING_OVERLOADS", "conflicting overloads: constructor %s()", d.Name())
+    }
+    if !super.Object() {
+        if c.noPrimaryCalls().is_nil() { c.set_noPrimaryCalls(rt.Map.make<syntax.ClassDeclPtr, syntax.CallPtr>(0)) }
+        c.noPrimaryCalls().set(d, supertype.Call())
+    }
+    supertype.set_Call(syntax.CallPtr {})
+}
+
+/// Reports projected type arguments of a supertype without a call. A class can't implement `Inv<*>`, nor by a typealias.
+priv fn CheckerPtr.check_projections(c: check.CheckerPtr, supertype: syntax.SuperTypePtr, t: types.Type) needs { rt.Go } {
+    if t.A.is_nil() || !rt.Slice.any_match(types.ArgsPtr.List(t.A), { argument => argument.V != types.Inv }) { return }
+    let written = supertype.Type()
+    let i = written.Args().find_index({ argument => argument.Variance() != types.Inv })
+    if i >= 0 {
+        c.report(written.Args().at(i).P(), "PROJECTION_IN_IMMEDIATE_ARGUMENT_TO_SUPERTYPE", "projections are not allowed for immediate arguments of a supertype")
+    } else if !c.lookupAlias(written.Name()).is_nil() {
+        c.report_alias_with_projections(written.P(), rt.text("CONSTRUCTOR_OR_SUPERTYPE_ON_TYPEALIAS_WITH_TYPE_PROJECTION_ERROR"), t)
+    }
+}
+
+/// The function type `written` whose types don't all resolve, with `Any?` for those. No class if it's another type or has something
+/// else wrong. The errors have been reported.
+priv fn CheckerPtr.function_type_with_errors(c: check.CheckerPtr, written: syntax.TypeRefPtr) -> types.Type needs { rt.Go } {
+    let is_plain = !written.Ret().is_nil() && !written.Nullable() && !written.Suspend() && !written.Composable() && written.Recv().is_nil() && written.Contexts().len() == 0
+    if !is_plain || written.Params().len() > 22 { return types.InvalidType.get_() }
+    let errors = c.errs().len()
+    let parameters: Vec<types.Type> = []
+    for i in 0..written.Params().len() { parameters.push(c.known_or_any(written.Params().at(i))) }
+    let returned = c.known_or_any(written.Ret())
+    c.set_errs(c.errs().sub(0, errors))
+    c.u().ext().tableShared().funcs().Type(rt.slice_of<types.Type>(parameters), returned)
+}
+
+priv fn CheckerPtr.known_or_any(c: check.CheckerPtr, written: syntax.TypeRefPtr) -> types.Type needs { rt.Go } {
+    let t = c.resolveType(written)
+    if t.K == types.Invalid || check.isPlaceholder(t) { types.AnyType.get_().Nullable() } else { t }
+}
+
+/// Reports the superclass `super` without a call, if `d` has a primary constructor to call it from. Like kotlinc, also for a final
+/// class or one delegated to. If its only constructor needs an argument, that is reported as missing too.
+priv fn CheckerPtr.check_initialized(c: check.CheckerPtr, d: syntax.ClassDeclPtr, supertype: syntax.SuperTypePtr, super: types.ClassSymPtr) needs { rt.Go } {
+    if !supertype.Call().is_nil() || d.ErrorSuperCall() || !d.HasPrimary() || d.Expect() || extends_enum(super) { return }
+    let (declared, is_declared) = syntax.ClassDeclPtr.narrow(super.Decl())
+    // An expect class only has the constructors that it writes.
+    if is_declared && declared.Expect() && !declared.WrittenPrimary() && declared.Secondaries().len() == 0 { return }
+    // Another class is called, or `d` inherits from itself. These are reported on their own.
+    if d.Supers().any_match({ other => other != supertype && !other.Call().is_nil() }) || is_among_superclasses(d.Sym(), super) { return }
+    let at = supertype.Type().P()
+    c.report(at, "SUPERTYPE_NOT_INITIALIZED", "this type has a constructor, and thus must be initialized here")
+    c.check_outer_object(d, supertype, super)
+    let name = first_required_parameter(super) ?? { return }
+    c.report_conflict(at, "NO_VALUE_FOR_PARAMETER", "no value passed for parameter '%s'", name)
+}
+
+/// Whether `class` is `s` or one of its superclasses.
+priv fn is_among_superclasses(class: types.ClassSymPtr, s: types.ClassSymPtr) -> bool needs { rt.Go } {
+    let seen = rt.Map.make<types.ClassSymPtr, bool>(0)
+    let at = s
+    while !at.is_nil() && !seen.get(at) {
+        if at == class { return true }
+        seen.set(at, true)
+        at = at.Super()
+    }
+    false
+}
+
+/// The name of the first parameter without a default value of the only constructor of `class`. The constructors of the program may not
+/// have symbols yet.
+priv fn first_required_parameter(class: types.ClassSymPtr) -> Option<rt.Str> needs { rt.Go } {
+    let (d, is_declared) = syntax.ClassDeclPtr.narrow(class.Decl())
+    if is_declared {
+        if !d.HasPrimary() || d.Secondaries().len() > 0 { return .None }
+        let i = d.CtorParams().find_index({ p => p.Default().is_nil() && !p.Param_Vararg() })
+        return if i < 0 { .None } else { .Some(d.CtorParams().at(i).Name()) }
+    }
+    if class.Ctors().len() != 1 { return .None }
+    let f = class.Ctors().at(0)
+    check.ensureFun(f)
+    let i = f.Params().find_index({ p => !p.Default() && !p.Vararg() })
+    if i < 0 { .None } else { .Some(f.Params().at(i).Name()) }
+}
+
+/// Reports an inner class as a superclass of `d` where there is no object of its outer class. K2 resolves the call even after other
+/// errors. The objects around a local class aren't known here.
+priv fn CheckerPtr.check_outer_object(c: check.CheckerPtr, d: syntax.ClassDeclPtr, supertype: syntax.SuperTypePtr, super: types.ClassSymPtr) needs { rt.Go } {
+    let class = d.Sym()
+    if !super.Inner() || super.Outer().is_nil() || d.Local() || class.is_nil() || class.Local() || class.Anonymous() { return }
+    let inner = class
+    while inner.Inner() && !inner.Outer().is_nil() {
+        inner = inner.Outer()
+        if inner.Local() || inner.Anonymous() || inner.IsSubclassOf(super.Outer()) { return }
+    }
+    let outer = class.Outer()
+    while !outer.is_nil() {
+        if outer.Local() || outer.Anonymous() { return }
+        outer = outer.Outer()
+    }
+    let at = supertype.Type().P()
+    // A class around one that isn't inner has an object, but not one that the class can reach.
+    if rt.Slice.any_match(check.inaccessibleOutersOf(class), { outer => outer.IsSubclassOf(super.Outer()) }) {
+        c.report_conflict(at, "INACCESSIBLE_OUTER_CLASS_RECEIVER", "outer class '%s' of non-inner class cannot be used as receiver", super.Outer().DisplayName())
+    } else {
+        c.report_conflict(at, "INNER_CLASS_CONSTRUCTOR_NO_RECEIVER", "constructor of inner class %s can be called only with receiver of containing class", super.DisplayName())
+    }
+}

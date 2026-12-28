@@ -159,17 +159,9 @@ open class A { companion object { const val N = "UNUSED" } }
 open class H
 // FILE: Other.kt
 private fun pf() = 1
-// CASE: an unsafe call comes before what can't be seen
-// REJECT: nullable
-class M { fun m() = 1 }
-fun String.f() = 1
-fun extension(s: String?) = s.f()
-fun member(m: M?) = m.m()
-fun hidden(s: String?) = s.h()
-@Suppress("INVISIBLE_REFERENCE") fun extensionInside(s: String?) = s.f()
-@Suppress("INVISIBLE_REFERENCE") fun memberInside(m: M?) = m.m()
-@Suppress("INVISIBLE_REFERENCE") fun hiddenInside(s: String?) = s.h()
+// CASE: a function that suppressed code calls
+// REJECT: cannot access
+@Suppress("INVISIBLE_REFERENCE") fun first() = second()
+fun second() = pf()
 // FILE: Other.kt
-private fun String?.f() = 2
-private fun M?.m() = 2
-private fun String?.h() = 2
+private fun pf() = 1

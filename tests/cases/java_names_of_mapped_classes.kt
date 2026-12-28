@@ -113,3 +113,24 @@ fun main() {
     val a: Annotation = Marked::class.java.annotations.first { it is Mark }
     println(a.annotationClass.simpleName); println((a as java.lang.annotation.Annotation).annotationType().simpleName)
 }
+// CASE: properties over the methods of a Java class
+// FILE: JE.java
+public class JE extends RuntimeException { public String getMessage() { return "j"; } public Throwable getCause() { return null; } }
+// FILE: JS.java
+public class JS implements CharSequence {
+    public int length() { return 2; }
+    public char charAt(int i) { return 'a'; }
+    public CharSequence subSequence(int a, int b) { return this; }
+}
+// FILE: JL.java
+public class JL extends java.util.ArrayList<String> { public int size() { return 7; } }
+// FILE: Main.kt
+class E(override val message: String, override val cause: Throwable?) : JE()
+class S : JS() { override val length: Int get() = super.length + 1 }
+class L : JL() { override val size: Int get() = 9 }
+
+fun main() {
+    val e: RuntimeException = E("e", Error("c")); println(e.message + e.cause?.message)
+    val s: CharSequence = S(); println(s.length)
+    val l: List<String> = L(); println(l.size)
+}

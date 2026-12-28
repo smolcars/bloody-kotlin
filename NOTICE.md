@@ -24,8 +24,8 @@ standard library in these locations.
   `rt/paths`, `rt/arena/scan.blood`, `rt/shared`, `rt/text.blood` and
   `rt/utf8.blood`.
 
-The runtime includes project changes. The shared tables in `compiler/gen`
-and `compiler/typeid` include data from all three sources. Each part retains its own terms.
+The runtime includes project changes. The shared table in
+`compiler/typeid` includes data from all three sources. Each part retains its own terms.
 
 The reference compiler, Android apps and their build outputs are separate
 test inputs. This project is independent of JetBrains, Go and Blood.

@@ -257,8 +257,12 @@ that returns one. None has a fix planned yet.
 - `s?.equals(if (c) { s = "a"; "b" } else "d") == true` says for kotlinc that `s` isn't
   null, and `val ok = (if (c) { n = other; true } else b) && n.next != null` that
   `n.next` isn't where `ok` is true. Ours refuses both.
-- The setter of a property of an object expression isn't searched for the variables
-  that it assigns, so a loop around the object may keep their smart casts.
+- After `var s = first; if (c) { s = "x"; return }; later { s = "a" }`, where `later`
+  may run its lambda at any time, a check of `s` is one of `first` for kotlinc, so
+  `if (s != null) s.length` is refused. Ours accepts it.
+- After `val w = s; later { s = "a" }`, a check of `w` tells kotlinc that `s` isn't null.
+  It also lets other code that may run at any time check `s`, as in
+  `later { if (s != null) s.length }`. Ours refuses both.
 - kotlinc keeps the smart casts of `n` at a `break` that runs
   `finally { p?.x = run { n = other; 1 } }`, though `n` is another value then. Ours
   refuses to use them.

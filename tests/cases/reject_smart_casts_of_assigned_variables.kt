@@ -144,4 +144,28 @@ fun whenAfterLater(first: Any?) { var s = first; later { s = "a" }; when (s) { i
 @OptIn(ExperimentalContracts::class) fun needsWithLater(x: Any?, f: () -> Any?) { contract { returns() implies (x != null) }; x!! }
 fun requiredWithLater(first: String?) { var s = first; needsWithLater(s) { s = "a" }
     println(s.length) }
+fun filledInLocalFunction(first: String?) { var s = first; fun fill() { if (s == null) s = "x"
+    println(s.length) }; fill() }
+fun assignedLaterInLocalFunction(first: String?) { var s = orNull(first ?: "a"); fun change() { if (s != null)
+    println(s.length); s = "x" }; change() }
+fun checkBesideChange(first: String?) { var s = first; val o = object { fun change() { s = "a" }; fun read() { if (s != null)
+    println(s.length) } }; o.read() }
+fun checkBeforeChange(first: String?) { var s = orNull(first ?: "a"); val o = object { fun read() { if (s != null)
+    println(s.length) }; fun change() { s = "a" } }; o.read() }
+fun checkBeforeInitializer(first: String?) { var s = orNull(first ?: "a"); class C { init { if (s != null)
+    println(s.length) }; init { s = "a" } }; C() }
+fun checkBeforeSetter(first: String?) { var s = orNull(first ?: "a"); val o = object { fun read() { if (s != null)
+    println(s.length) }
+    var p = 1
+        set(x) { s = "a" } }; o.p = 2 }
+fun checkInObjectOfClass(first: String?) { var s = orNull(first ?: "a"); class C { fun read() { if (s != null)
+    println(s.length) }; fun other() = object { fun change() { s = "a" } } }; C().read() }
+fun loopAroundSetter(first: String?) { var s = first; if (s == null) return; for (i in 1..2) {
+    println(s.length)
+    val o = object {
+        var p = 1
+            set(x) { s = null } }; o.p = 2 } }
+fun loopAroundConstructor(first: String?) { var s = first; if (s == null) return; for (i in 1..2) {
+    println(s.length)
+    class C { constructor() { s = null } }; C() } }
 fun main() {}

@@ -63,7 +63,21 @@ fun checkAfterForEach(first: String?) { var s = first; listOf(1).forEach { s = "
 fun laterAfterCondition(first: String?) { var s = first; if (s == null) { later { s = "left" }; return }; println(s.length) }
 fun laterInCondition(first: String?) { var s = first; if (s != null && later { s = "both" } > 0) println(s.length) }
 fun runInInitializer(first: String?) { var s = first; val o = object { val n = run { s = "object"; 2 } }; if (s != null) println(s.length + o.n) }
+fun assignedInLocalFunction(first: String?) { var s = first; fun change() { s = "in"; println(s.length) }; change(); while (s == null) s = "never"; println(s.length) }
+fun filledInLocalFunction(first: String?) { var s: String? = first?.trim(); fun fill() { if (s == null) s = "filled"; println(s.length) }; fill() }
+fun checkAfterChange(first: String?) { var s = first?.trim(); val o = object { fun change() { s = "changed" }; fun read() { if (s != null) println(s.length) } }; o.read(); o.change(); o.read() }
+fun checkAfterInitializer(first: String?) { var s = first; if (s == null) return; class C { init { s = "class" }; val n = s.length; fun read() { println(s.length + n) } }; C().read() }
+fun checkAfterSetter(first: String?) {
+    var s = first?.trim()
+    val o = object {
+        var p = 1
+            set(x) { s = "set"; field = x }
+        fun read() { if (s != null) println(s.length + p) }
+    }
+    o.read(); o.p = 2; o.read()
+}
 fun main() {
+    for (s in listOf(null, " a")) { assignedInLocalFunction(s); filledInLocalFunction(s); checkAfterChange(s); checkAfterInitializer(s); checkAfterSetter(s) }
     for (s in listOf(null, "a")) { checkInLoopAfterLater(s); checkOfValueAfterLater(s); checkInLater(s); checkedBeforeLater(s); checkAfterForEach(s); jumpBeforeFitting(s, true); jumpBeforeFitting(s, false); jumpAfterFinishedRun(s) }
     for (s in listOf(null, "ab")) { laterAfterCondition(s); laterInCondition(s); runInInitializer(s) }
     bothAfterBranch("a", true); bothAfterBranch("a", false); messageKnows("a")

@@ -1,0 +1,220 @@
+/// What has to be equal in the classes that Compose's plugin changes.
+namespace compose_shapes
+
+priv const VARARGS: u16 = 0x80
+priv const INVOKEINTERFACE: u8 = 185
+priv const KEY: str = "Landroidx/compose/runtime/internal/FunctionKeyMeta;"
+priv const SINGLETONS: str = "ComposableSingletons$$"
+
+/// The members of a class as the plugin leaves them, sorted, and what it says about its stability.
+priv fn shape(data: Vec<u8>) -> Vec<str> fails { work.Refused } {
+    let of = classfile.ClassFile.read(data)?
+    let found: Vec<str> = []
+    let singletons = of.name.contains("/$SINGLETONS")
+    for i in 0..of.fields.len() + of.methods.len() {
+        let is_method = i >= of.fields.len()
+        let member = if is_method { of.methods[i - of.fields.len()].clone() } else { of.fields[i].clone() }
+        // Our compiler inlines $values of an enum.
+        if member.name.contains("$$lambda$$") || member.name is "<clinit>" | "$$values" { continue }
+        // The keys in the names of these lambdas are ours to choose.
+        let words: Vec<str> = [if singletons { without_key(member.name) } else { member.name.clone() }, member.descriptor.clone()]
+        for kind in ["Visible", "Invisible"] {
+            for mark in ["Composable", "internal/FunctionKeyMeta"] {
+                for one in classfile.annotations(member.attributes, of.pool, kind)? { if one.type_ == "Landroidx/compose/runtime/$mark;" { words.push("$kind $mark") } }
+            }
+        }
+        if is_method && member.access & VARARGS != 0 { words.push("varargs") }
+        if singletons { words.push(classfile.signature(member.attributes, of.pool)? ?? "None") }
+        found.push(std.text.join(words, " "))
+    }
+    let stable = of.annotation("Landroidx/compose/runtime/internal/StabilityInferred;")?
+    found.push("stability ${if stable is .Some(one) { one.shown() } else { "None" }}")
+    found.push("$$stable = ${classcode.static_value(of, "$$stable")? ?? "None"}")
+    found.sort()
+    found
+}
+
+/// `ambda$` with a number, and maybe another one after it, as `ambda$K`.
+fn without_key(name: str) -> str {
+    let start = name.find("ambda$$") catch { NotFound => return name.clone() }
+    let first = start + "ambda$$".len()
+    let at = digits(name, if first < name.len() && name.byte(first) == '-' { first + 1 } else { first })
+    if at == first || !is_digit(name.byte(at - 1)) { return name.clone() }
+    if at < name.len() && name.byte(at) == '$' && digits(name, at + 1) > at + 1 { at = digits(name, at + 1) }
+    "${name[..start]}ambda$$K${name[at..]}"
+}
+
+priv fn is_digit(byte: u8) -> bool { byte >= '0' && byte <= '9' }
+
+/// Where the digits from a place on end.
+priv fn digits(text: str, from: u64) -> u64 {
+    let at = from
+    while at < text.len() && is_digit(text.byte(at)) { at += 1 }
+    at
+}
+
+/// Whether a class file is one of a class in another one, apart from DefaultImpls and CREATOR.
+fn is_nested(path: str) -> bool {
+    let rest = path.clone()
+    for name in ["$$Creator", "$$DefaultImpls"] {
+        let at = 0u64
+        loop {
+            let start = rest.find_from(name, at) catch { NotFound => break }
+            let end = start + name.len()
+            // As in the name of another class that starts like this.
+            let goes_on = end < rest.len() && (is_digit(rest.byte(end)) || rest.byte(end) >= 'A' && rest.byte(end) <= 'Z' || rest.byte(end) >= 'a' && rest.byte(end) <= 'z' || rest.byte(end) == '_')
+            if goes_on { at = end } else { rest = "${rest[..start]}${rest[end..]}" }
+        }
+    }
+    rest.contains("$$")
+}
+
+/// Compares all top-level classes and the DefaultImpls and CREATORs in them. We may have a ComposableSingletons class only if kotlinc has it.
+pub fn compare(ours: str, reference: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, work.Refused } {
+    let (mine, theirs) = (trees.read(ours)?, trees.read(reference)?)
+    let problems: Vec<str> = []
+    for file in mine {
+        if file.path.ends_with(".class") && file.path.contains(SINGLETONS) && trees.find(theirs, file.path).is_none() { problems.push("kotlinc has no ${file.path}") }
+    }
+    for file in theirs {
+        if !file.path.ends_with(".class") || is_nested(file.path) && !file.path.contains(SINGLETONS) || file.path.contains("$$$$inlined$$") { continue }
+        let got: Vec<str> = []
+        if trees.find(mine, file.path) is .Some(own) { if own.data is .Some(data) { got = shape(data)? } }
+        if got.is_empty() {
+            problems.push("${file.path} is missing")
+            continue
+        }
+        let want = shape(file.data ?? [])?
+        if got != want { problems.push("${file.path} has ${only_in(got, want)} instead of ${only_in(want, got)}") }
+    }
+    problems
+}
+
+/// The texts that the others lack, each once.
+priv fn only_in(texts: Vec<str>, others: Vec<str>) -> str {
+    let found: Vec<str> = []
+    for text in texts { if !others.contains(text) && !found.contains(text) { found.push(text.clone()) } }
+    shown.list(found)
+}
+
+/// The place of a function in the source, with how many methods have it and how many groups to restart each starts.
+@derive(Eq)
+pub struct Key { name: str, start: u64, end: u64, methods: u64, groups: u64 }
+
+priv fn Key.is_at(key: Key, other: Key) -> bool { key.name == other.name && key.start == other.start && key.end == other.end }
+
+/// The functions with a FunctionKeyMeta. Their key is that of their groups.
+pub fn keys(folder: str) -> Vec<Key> needs { std.sys.Fs } fails { std.sys.IoError, work.Refused } {
+    let found: Vec<Key> = []
+    for file in trees.files(folder, ".class")? {
+        let of = classfile.ClassFile.read(std.sys.Fs.read(file)?)?
+        for method in of.methods {
+            for one in classfile.annotations(method.attributes, of.pool, "Visible")? {
+                if one.type_ != KEY { continue }
+                let name = "${of.name}.${method.name}"
+                let (key, start, end) = (number(one, "key"), number(one, "startOffset"), number(one, "endOffset"))
+                if one.values.len() != 3 || key.len() != 4 || start.len() != 4 || end.len() != 4 || key == [0, 0, 0, 0] { fail work.refuse("$name has ${one.shown()}") }
+                let new = Key { name: without_lambda(name), start: value(start), end: value(end), methods: 1, groups: groups(name, method, of.pool, key)? }
+                let is_new = true
+                for i in 0..found.len() {
+                    if found[i].is_at(new) && found[i].groups == new.groups {
+                        found[i].methods += 1
+                        is_new = false
+                    }
+                }
+                if is_new { found.push(new) }
+            }
+        }
+    }
+    found
+}
+
+priv fn number(one: classfile.Annotation, name: str) -> Vec<u8> {
+    if one.value(name) is .Some(.Constant { tag: _, value: .Number { bytes } }) { bytes.clone() } else { [] }
+}
+
+priv fn value(bytes: Vec<u8>) -> u64 {
+    let n = 0u64
+    for byte in bytes { n = n << 8 | byte.to_u64() }
+    n
+}
+
+/// How many groups to restart a method starts. The instruction before each has to be the constant of its key.
+priv fn groups(name: str, method: classfile.Member, pool: classfile.Pool, key: Vec<u8>) -> u64 fails { work.Refused } {
+    let found = 0u64
+    let Some(code) = method.code(pool)? else { return found }
+    let before: Vec<u8> = []
+    for place in code.places()? {
+        let next: Vec<u8> = []
+        if place.constant is .Some(constant) {
+            if place.op == INVOKEINTERFACE && pool.name_and_type(pool.refers(constant, 2)?[1])?.0 == "startRestartGroup" {
+                found += 1
+                if before != key { fail work.refuse("$name has another key than its group") }
+            }
+            if place.op is 18 | 19 { if pool.get(constant)? is .Number { bytes } { next = bytes } }
+        }
+        before = next
+    }
+    found
+}
+
+/// The key itself is in the name of some lambdas.
+fn without_lambda(name: str) -> str {
+    let (rest, at) = (name.clone(), 0u64)
+    loop {
+        let start = rest.find_from("lambda_", at) catch { NotFound => break }
+        let number = start + "lambda".len()
+        while number < rest.len() && rest.byte(number) == '_' { number += 1 }
+        let end = digits(rest, number)
+        if end == number {
+            at = number
+            continue
+        }
+        if end < rest.len() && rest.byte(end) == '_' { end += 1 }
+        if rest[..start].ends_with("_get_") { start -= "_get_".len() }
+        rest = "${rest[..start]}lambda${rest[end..]}"
+        at = start + "lambda".len()
+    }
+    rest
+}
+
+/// The keys at the same place as one.
+priv fn at_place(keys: Vec<Key>, place: Key) -> Vec<Key> { [k.clone() for k in keys if k.is_at(place)] }
+
+priv fn listed(keys: Vec<Key>) -> str { if keys.is_empty() { "None" } else { "[${std.text.join(["(${k.methods}, ${k.groups})" for k in keys], ", ")}]" } }
+
+priv fn Key.place(key: Key) -> str { "(${shown.quoted(std.bytes.of_str(key.name))}, ${key.start}, ${key.end})" }
+
+/// Where the empty lambdas of a source are, in units of UTF-16.
+fn empty_lambdas(text: str) -> Vec<u64> {
+    let (found, at, units): (Vec<u64>, u64, u64) = ([], 0, 0)
+    while at < text.len() {
+        if text[at..].starts_with("{ }") { found.push(units) }
+        let size = std.text.scalar_len(text.byte(at))
+        units += if size == 4 { 2u64 } else { 1 }
+        at += size
+    }
+    found
+}
+
+/// Ours may start more groups to restart, as in an object of an inline function, but not fewer.
+pub fn compare_keys(ours: Vec<Key>, reference: Vec<Key>, texts: Vec<str>) -> Vec<str> {
+    let (problems, seen): (Vec<str>, Vec<Key>) = ([], [])
+    for place in reference {
+        if seen.any({ other => other.is_at(place) }) { continue }
+        seen.push(place.clone())
+        let (got, want) = (at_place(ours, place), at_place(reference, place))
+        let is_wrong = got.len() != want.len()
+        for i in 0..std.num.min(got.len(), want.len()) { is_wrong = is_wrong || got[i].methods != want[i].methods || got[i].groups < want[i].groups }
+        if is_wrong { problems.push("${place.place()} has ${listed(got)} methods and groups instead of ${listed(want)}") }
+    }
+    // We have more of them, for lambdas in code that kotlinc copies without.
+    let lambdas: Vec<u64> = []
+    for text in texts { lambdas.append_move(empty_lambdas(text)) }
+    for place in ours {
+        if seen.any({ other => other.is_at(place) }) { continue }
+        seen.push(place.clone())
+        if !(place.name.contains("$$lambda$$") && place.end == place.start + 3 && lambdas.contains(place.start)) { problems.push("${place.place()} isn't the place of a lambda") }
+    }
+    problems
+}

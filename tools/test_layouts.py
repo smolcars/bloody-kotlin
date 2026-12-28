@@ -60,10 +60,11 @@ def closing(text, start):
 class Layouts:
     def __init__(self):
         self.structs, self.parameters = {}, {}
-        self.sources = [p.read_text() for top in (REPO / "rt", ROOT) for p in sorted(top.rglob("*.blood"))]
+        self.files = {p.read_text(): p.relative_to(REPO) for top in (REPO / "rt", ROOT) for p in sorted(top.rglob("*.blood"))}
+        self.sources = list(self.files)
         for text in self.sources:
             package = re.search(r"^namespace ([\w.]+)", text, re.M)
-            for name in re.findall(r"^pub enum (\w+) \{ \w+(?:, \w+)* \}$", text, re.M):
+            for name in re.findall(r"^(?:pub |priv )?enum (\w+) \{\s*\w+(?:,\s*\w+)*,?\s*\}$", re.sub(r"//[^\n]*", "", text), re.M):
                 self.structs[f"{package[1].split('.')[-1]}.{name}"] = "tag: u8"
             for name, parameters, line, body in STRUCT.findall(text):
                 name = f"{package[1].split('.')[-1] if package else ''}.{name}"
@@ -129,16 +130,16 @@ class Layouts:
         return size, free
 
     def allocations(self, source):
-        """The type of each typed allocation, the bytes before it, its size if that is a number, its layout string and its code.
+        """The type of each typed allocation, the bytes before it, its size if that is a number, its layout string, and where it is.
 
-        The type is None if this can't tell it. The runtime's own calls, without rt., are left out.
+        The type is None if this can't tell it, and the string is empty if it isn't in the call. The runtime's own calls, without rt., are left out.
         """
         package = re.search(r"^namespace ([\w.]+)", source, re.M)[1].split(".")[-1]
         # Brackets in comments and in other strings don't count.
         code = re.sub(r"""'(?:\\.|[^'\\\n])'|"(?:\\.|[^"\\\n])*"|//[^\n]*""", lambda m: m[0] if re.fullmatch('"[01]+"', m[0]) else '""', source)
-        starts = [m.start() for m in re.finditer(r"^(?:pub |priv )?(?:fn|test|const) ", code, re.M)]
+        starts = [m.start() for m in re.finditer(r"^(?: *(?:pub |priv )?fn|(?:pub |priv )?(?:test|const)) ", code, re.M)]
         for m in re.finditer(r"\brt\.(new_)?typed\b", code):
-            line = f"{package}: {code[m.start():].splitlines()[0]}"
+            line = f"{self.files.get(source, package)}:{code.count(chr(10), 0, m.start()) + 1}: {code[m.start():].splitlines()[0]}"
             before = code[max((s for s in starts if s < m.start()), default=0):m.start()]
             given = re.compile(r"(?:<(.+?)>)? ?\(").match(code, m.end())
             if not given:
@@ -147,7 +148,7 @@ class Layouts:
             first, bits, *_ = [*split(code[given.end():closing(code, given.end())]), "", ""]
             kind, start, size = given[1], 0, None
             if m[1]:
-                parameters = before[before.find("(") + 1:closing(before, before.find("(") + 1)] if re.match(r"(?:pub |priv )?fn ", before) else ""
+                parameters = before[before.find("(") + 1:closing(before, before.find("(") + 1)] if re.match(r" *(?:pub |priv )?fn ", before) else ""
                 kinds = re.findall(r"^([\w.]+) \{", first) or re.findall(rf"\b{re.escape(first)} = ([\w.]+) \{{", before) or [
                     p.split(": ", 1)[1] for p in split(parameters) if p.startswith(f"{first}: ")]
                 kind = kind or (kinds[0] if len(set(kinds)) == 1 else None)
@@ -155,7 +156,7 @@ class Layouts:
                 kind, start = sized[2], 8 if sized[1] else 0
             elif re.fullmatch(r"\d+(?: \* \d+)?", first):
                 size = math.prod(map(int, first.split(" * ")))
-                function = re.match(r"(?:pub |priv )?fn ([\w.]+)", before)
+                function = re.match(r" *(?:pub |priv )?fn ([\w.]+)", before)
                 user = re.search(r"([\w.]+)(?:\(| \{ \w+: )$", before) or function
                 if made := re.match(r"(?:pub |priv )?fn [\w.]+\.new_\(v: ([^\n]+?)\) -> ", before) or re.search(r"rt\.Ptr\.at<((?:(?!rt\.Ptr\.at<)[^\n])+)>\($", before):
                     kind = made[1]
@@ -256,20 +257,28 @@ class LayoutTest(unittest.TestCase):
         layouts = Layouts()
         wrong, checked = [], 0
         for source in layouts.sources:
+            package = re.search(r"^namespace ([\w.]+)", source, re.M)[1].split(".")[-1] if "rt." in source else ""
             for kind, start, size, bits, call in layouts.allocations(source) if re.search(r"\brt\.(?:new_)?typed\b", source) else []:
                 checked += 1
-                if kind is None:
-                    wrong.append(f"{call}: can't tell the type. Name it with std.mem.size_of<T>() or rt.new_typed<T>, or add it to PLAIN")
+                if kind is None or not bits:
+                    wrong.append(f"{call}: write the layout string in the call" if kind else
+                                 f"{call}: can't tell the type. Name it with std.mem.size_of<T>() or rt.new_typed<T>, or add it to PLAIN")
                     continue
                 try:
-                    has, _, refs = layouts.of(kind, call.split(":")[0])
+                    has, _, refs = layouts.of(kind, package)
                 except KeyError as e:
                     wrong.append(f"{call}: {e.args[0]}")
                     continue
                 marked = {(start + r) // 8 for r in refs}
                 want = "".join("1" if word in marked else "0" for word in range(-(-(start + has) // 8)))
-                if bits != want or size not in (None, start + has):
-                    wrong.append(f"{call}: {kind} has {start + has} bytes and needs {want}")
+                if size not in (None, start + has) or len(bits) != len(want):
+                    wrong.append(f"{call}: {kind} needs {start + has} bytes and {len(want)} digits")
+                elif missing := [w for w in range(len(want)) if want[w] > bits[w]]:
+                    wrong.append(f"{call}: {kind} has references in the words {missing}, which need a 1")
+                elif bits != want:
+                    words = [w for w in range(len(want)) if want[w] < bits[w]]
+                    wrong.append(f"{call}: the words {words} of {kind} are marked, but no field there is a known reference. If a number "
+                                 "there holds a handle, keep the 1 and add the field to HANDLES. Only change it to 0 if nothing there does")
         self.assertGreater(checked, 300)
         self.assertEqual(wrong, [])
 

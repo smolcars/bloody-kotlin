@@ -12,6 +12,7 @@ remain in history.
 | Command line and compile requests | [cmd/kc](../compiler/cmd/kc), [options](../compiler/options) and [driver](../compiler/driver) |
 | Syntax, types, checking and lowering | [syntax](../compiler/syntax), [types](../compiler/types), [check](../compiler/check) and [lower](../compiler/lower) |
 | Type inference | [infer](../compiler/infer) is the start of a replacement for the inference in check. Nothing uses it yet. See its [design](INFERENCE.md). |
+| Compiler plugins | [plugins](../compiler/plugins) has a package for each plugin that is rewritten: Parcelize so far. A package gets plain descriptions of the classes and returns Kotlin code and errors. Files with the plugins' names in check and codegen describe the classes and use the result. |
 | JVM output | [codegen](../compiler/codegen), [classfile](../compiler/classfile) and [inline](../compiler/inline), which copies inline function bodies into their callers |
 | Libraries on the class path | [classpath](../compiler/classpath) indexes JARs and the JDK. [jvm](../compiler/jvm) reads the declarations of class files, and [classfile](../compiler/classfile) hands them to the packages that still use the shared heap. [metadata](../compiler/metadata) reads and writes Kotlin metadata, and [kmeta](../compiler/kmeta) hands it to the packages that still use the shared heap. [javasrc](../compiler/javasrc) reads Java source files. |
 | Language settings | [langfeat](../compiler/langfeat) lists language features and their versions. [mavenver](../compiler/mavenver) orders Maven versions. |

@@ -1,0 +1,290 @@
+/// The choice of how each value is written, as kotlinc's
+/// IrParcelSerializerFactory makes it.
+namespace plugins.parcelize
+
+/// How a value is written and read.
+struct Serializer {
+    how: How
+    /// If the type is nullable, 0 stands for null, and 1 comes before any other value.
+    marker: bool = false
+    /// The function that makes an immutable collection from what is read, or nothing.
+    persistent: str = ""
+    /// The type of the value, without its `?`.
+    text: Written
+    is_function: bool = false
+    is_value: bool = false
+}
+
+/// The position of a serializer in `Plan.serializers`.
+@derive(Copy)
+struct SerializerId { index: u32 }
+
+/// A value inside another.
+@derive(Copy)
+struct Part {
+    serializer: SerializerId
+    nullable: bool
+}
+
+enum How {
+    Method {
+        method: Method
+        /// Written as a `Serializable`.
+        boxed: bool
+    }
+    /// Read with a class loader.
+    Bundle { method: Method }
+    CharSequence
+    Primitive { primitive: Primitive }
+    /// By name.
+    Enum { class: str }
+    /// With the class's own `writeToParcel` and `CREATOR`.
+    Direct { value: ValueId }
+    Parcelable
+    /// As a 1.
+    Object { class: str }
+    /// `class` makes an array of a primitive type.
+    Array { class: Option<str>, element: Part }
+    Sparse { class: str, element: Part }
+    Collection { class: str, sized: bool, element: Part }
+    Map { class: str, sized: bool, key: Part, element: Part }
+    /// With `writeValue`.
+    Any { is_any: bool }
+    Custom { parceler: Parceler, cast: bool }
+    /// As the value that it holds.
+    Coerced { inner: SerializerId }
+    /// By its first and last value.
+    Range { bound: SerializerId }
+    /// By its properties.
+    Data { names: Vec<str>, values: Vec<Part> }
+    Uuid
+}
+
+/// The serializers chosen so far, and the first type that has none.
+struct Plan {
+    serializers: Vec<Serializer>
+    failure: Option<Failure>
+}
+
+fn Plan.add(mut p: Plan, move s: Serializer) -> SerializerId {
+    p.serializers.push(move s)
+    SerializerId { index: (p.serializers.len() - 1).to_u32() }
+}
+
+fn Plan.r#fail(mut p: Plan, move why: Failure) {
+    if p.failure is .None { p.failure = .Some(move why) }
+}
+
+/// The type of a value in Kotlin.
+fn Plan.text(mut p: Plan, value: Value) -> str {
+    if value.nullable { nullable_text(p.known_text(value.text), value.kind is .Function) } else { p.known_text(value.text) }
+}
+
+fn Plan.known_text(mut p: Plan, text: Written) -> str {
+    match text {
+        .Kotlin { text } => text.clone()
+        .Unwritable { shown } => {
+            p.r#fail(.Type(shown.clone()))
+            "kotlin.Any"
+        }
+    }
+}
+
+fn nullable_text(text: str, is_function: bool) -> str { if is_function { "($text)?" } else { "$text?" } }
+
+/// A way to write a value, with the fields of its `Serializer` that depend on it.
+priv struct Choice {
+    how: How
+    marker: bool = false
+    persistent: str = ""
+}
+
+/// Chooses how a value is written. `raw` says that a type around it is annotated
+/// `@RawValue`. None if the plugin can't write it, which `failure` explains.
+fn Plan.choose(mut p: Plan, values: [Value], id: ValueId, raw: bool) -> Option<Part> {
+    let value: view Value = values[id.index.to_u64()]
+    let chosen = p.how(values, id, raw || value.raw) ?? { return .None }
+    let serializer = p.add(Serializer {
+        how: move chosen.how, marker: chosen.marker, persistent: move chosen.persistent,
+        text: value.text.clone(), is_function: value.kind is .Function, is_value: value.is_value,
+    })
+    .Some(Part { serializer, nullable: value.nullable })
+}
+
+priv fn Plan.how(mut p: Plan, values: [Value], id: ValueId, raw: bool) -> Option<Choice> {
+    let value: view Value = values[id.index.to_u64()]
+    match value.parceler {
+        .By { parceler, marker, cast } =>
+            return .Some(Choice { how: .Custom { parceler: parceler.clone(), cast }, marker })
+        .Wrong => {
+            p.r#fail(.Value { value: id, whole: true })
+            return .None
+        }
+        .None => ()
+    }
+    match value.kind {
+        .String => .Some(by_method(Method { write: "writeString", read: "readString" }))
+        .Primitive { primitive } => .Some(Choice { how: .Primitive(primitive), marker: true })
+        .Any => p.any(id, raw, true)
+        .Function => .Some(serializable(true))
+        .Class { class } => {
+            if Known.of(class.kotlin_name, class.java_name) is .Some(how) { p.known(values, value, class, how, raw) }
+            else { p.unknown(values, id, class, raw) }
+        }
+        .Other => {
+            p.r#fail(.Value { value: id, whole: false })
+            .None
+        }
+    }
+}
+
+priv fn by_method(move method: Method) -> Choice {
+    let marker = method.marker
+    Choice { how: .Method { method: move method, boxed: false }, marker }
+}
+
+priv fn serializable(boxed: bool) -> Choice {
+    Choice { how: .Method { method: Method { write: "writeSerializable", read: "readSerializable", cast: true }, boxed } }
+}
+
+/// With `writeValue`, which the program has to ask for with `@RawValue`.
+priv fn Plan.any(mut p: Plan, id: ValueId, raw: bool, is_any: bool) -> Option<Choice> {
+    if raw { return .Some(Choice { how: .Any { is_any } }) }
+    p.r#fail(.Value { value: id, whole: false })
+    .None
+}
+
+/// A primitive value of a class that the plugin takes apart.
+priv fn Plan.primitive(mut p: Plan, primitive: Primitive) -> SerializerId {
+    p.add(Serializer { how: .Primitive(primitive), marker: true, text: .Kotlin(primitive.name()) })
+}
+
+priv fn Plan.known(mut p: Plan, values: [Value], value: Value, class: Class, how: Known, raw: bool) -> Option<Choice> {
+    let choice: Choice = match how {
+        .CharSequence => Choice { how: .CharSequence }
+        .Bundle { method } => Choice { how: .Bundle(method.clone()) }
+        .Method { method } => by_method(method.clone())
+        .Array => match in_one_go(values, value) {
+            .Strings => by_method(Method { write: "writeStringArray", read: "createStringArray" })
+            .Binders => by_method(Method { write: "writeBinderArray", read: "createBinderArray" })
+            .No => Choice { how: .Array { class: .None, element: (p.choose(values, value.parts[0], raw) ?? { return .None }) }, marker: true }
+        }
+        .PrimitiveArray { whole, .. } =>
+            if whole is .Some(method) && !is_custom(values, value.parts[0]) { by_method(method.clone()) } else {
+                let element = (p.choose(values, value.parts[0], raw) ?? { return .None })
+                Choice { how: .Array { class: .Some(class.qualified.clone()), element }, marker: true }
+            }
+        .SparseArray => {
+            let class = "android.util.SparseArray<${p.text(values[value.parts[0].index.to_u64()])}>"
+            Choice { how: .Sparse { class, element: (p.choose(values, value.parts[0], raw) ?? { return .None }) }, marker: true }
+        }
+        .PrimitiveSparse { whole, .. } =>
+            if whole is .Some(method) && !is_custom(values, value.parts[0]) { by_method(method.clone()) } else {
+                let element = (p.choose(values, value.parts[0], raw) ?? { return .None })
+                Choice { how: .Sparse { class: class.qualified.clone(), element }, marker: true }
+            }
+        .Collection { collection } => return p.collection(values, value, collection, raw)
+        .Map { collection } => {
+            let key = value.parts[0]
+            let element = value.parts[1]
+            let class = "${collection.class}<${p.text(values[key.index.to_u64()])}, ${p.text(values[element.index.to_u64()])}>"
+            let key = (p.choose(values, key, raw) ?? { return .None })
+            let element = (p.choose(values, element, raw) ?? { return .None })
+            Choice {
+                how: .Map { class, sized: collection.sized, key, element }, marker: true, persistent: collection.persistent.clone(),
+            }
+        }
+        .Coerced { primitive } => Choice { how: .Coerced(p.primitive(primitive)), marker: true }
+        .CoercedArray { element } => {
+            // Parcel has no method for shorts, so they are written one by one.
+            let (inner, marker) = match element {
+                .Int => (by_method(Method { write: "writeIntArray", read: "createIntArray" }), false)
+                .Long => (by_method(Method { write: "writeLongArray", read: "createLongArray" }), false)
+                .Byte => (by_method(Method { write: "writeByteArray", read: "createByteArray" }), false)
+                _ => {
+                    let part = Part { serializer: p.primitive(element), nullable: false }
+                    (Choice { how: .Array { class: .Some("kotlin.ShortArray"), element: part }, marker: true }, true)
+                }
+            }
+            let text = match element {
+                .Int => "kotlin.IntArray"
+                .Long => "kotlin.LongArray"
+                .Byte => "kotlin.ByteArray"
+                _ => "kotlin.ShortArray"
+            }
+            let inner = p.add(Serializer { how: move inner.how, marker: inner.marker, text: .Kotlin(text) })
+            Choice { how: .Coerced(inner), marker }
+        }
+        .Range { bound } => Choice { how: .Range(p.primitive(bound)), marker: true }
+        .Uuid => Choice { how: .Uuid, marker: true }
+    }
+    .Some(move choice)
+}
+
+priv fn Plan.collection(mut p: Plan, values: [Value], value: Value, c: Collection, raw: bool) -> Option<Choice> {
+    let element = value.parts[0]
+    if c.is_list {
+        let method: Option<Method> = match in_one_go(values, value) {
+            .Strings => .Some(Method { write: "writeStringList", read: "createStringArrayList" })
+            .Binders => .Some(Method { write: "writeBinderList", read: "createBinderArrayList" })
+            .No => .None
+        }
+        if method is .Some(method) {
+            // An immutable list can't be made from the null that Parcel returns.
+            return .Some(Choice {
+                how: .Method { method: method.clone(), boxed: false }, marker: !c.persistent.is_empty(), persistent: c.persistent.clone(),
+            })
+        }
+    }
+    let class = "${c.class}<${p.text(values[element.index.to_u64()])}>"
+    let element = (p.choose(values, element, raw) ?? { return .None })
+    .Some(Choice { how: .Collection { class, sized: c.sized, element }, marker: true, persistent: c.persistent.clone() })
+}
+
+/// Which elements `Parcel` has a method for that writes all of them.
+@derive(Copy)
+priv enum OneGo {
+    Strings
+    Binders
+    No
+}
+
+/// A custom `Parceler` writes each element by itself.
+priv fn in_one_go(values: [Value], array: Value) -> OneGo {
+    let element = array.parts[0]
+    if is_custom(values, element) { return .No }
+    match values[element.index.to_u64()].kind {
+        .String => .Strings
+        .Class { class } => if class.java_name == "android/os/IBinder" { .Binders } else { .No }
+        _ => .No
+    }
+}
+
+priv fn is_custom(values: [Value], id: ValueId) -> bool { !(values[id.index.to_u64()].parceler is .None) }
+
+/// A class that the plugin doesn't know by name.
+priv fn Plan.unknown(mut p: Plan, values: [Value], id: ValueId, class: Class, raw: bool) -> Option<Choice> {
+    match class.nature {
+        .Parcelable { has_creator } =>
+            .Some(if has_creator { Choice { how: .Direct(id), marker: true } } else { Choice { how: .Parcelable } })
+        .Binder { is_subclass } =>
+            .Some(by_method(Method { write: "writeStrongBinder", read: "readStrongBinder", cast: is_subclass }))
+        .Object => .Some(Choice { how: .Object(class.qualified.clone()) })
+        .Enum => .Some(Choice { how: .Enum(class.qualified.clone()), marker: true })
+        .Data => {
+            let names: Vec<str> = []
+            let parts: Vec<Part> = []
+            for field in values[id.index.to_u64()].fields {
+                let value = field.value ?? {
+                    p.r#fail(.Value { value: id, whole: false })
+                    return .None
+                }
+                parts.push((p.choose(values, value, false) ?? { return .None }))
+                names.push(field.name.clone())
+            }
+            .Some(Choice { how: .Data { names, values: parts }, marker: true })
+        }
+        .Serializable { is_value } => .Some(serializable(is_value))
+        .Unknown => p.any(id, raw, false)
+    }
+}

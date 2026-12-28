@@ -10,7 +10,7 @@ and evidence are in the [archived docs](https://github.com/smolcars/bloody-kotli
 | Input | Pin |
 | --- | --- |
 | [JetBrains Kotlin](https://github.com/JetBrains/kotlin) | `v2.5.0`, commit `9e595e8c8769c928d75875e38cf9daa27f10105e` |
-| Blood / test JDK | 0.0.25 / 21 |
+| Blood / test JDK | 0.0.26 / 21 |
 | [App copies](apps.tsv) | Each row gives the name, GitHub repository, commit, Gradle root and variant |
 | [kc](https://github.com/barteo/kotlin-compiler-go), the original compiler | `a7c399348f5bd04eb8757572908e6fdac9b75885` |
 | [go2blood and runtime](https://github.com/smolcars/bloody-tsc), used for the translation | `c59089960f0240dcc98a32bc10d7ecee98e83ffc` |
@@ -83,6 +83,24 @@ straight into a function that isn't inlined, as in `f(p.get().Type)`, that
 function gets its address, and the whole record is copied. The compiler has
 about 5,000 such copies, which cost 3 to 5% of its CPU time. Read the field into
 a variable first where it is hot, or inline the function.
+
+What else profiles of `d77d43722` showed, the most worthwhile first. Gains marked
+"about" are estimates:
+
+| Change | Cause | Gain |
+| --- | --- | --- |
+| Give locals back after an inlined call, and share the list of assigned ones between labels | Each label copies the list, and the locals of finished calls stay in it | A function with 500 calls of `map { }` compiles, which we refuse as "method too large". About 60% of the memory for such functions |
+| Build releases with a profile | | 28% of the time on 251 files, 8% on a small program. Needs a profile for each platform |
+| Look a pair of classes up in `is_below_class` without a row for it | Each question allocates | About 2% of the memory. With many extensions of one name, about 60% of it and a third of the time |
+| Collect the extensions of a name once for each call | `callReceiver`, `hasFun` and `hidingExts` search again, up to 8 times | About 5% of the time on generic code |
+| Finish moving calls to `infer`, then keep a variable's readiness until its constraints change | `next_ready` and `complete` go through all variables for each one that is solved | Time no longer grows with the square of the size of `mapOf(...)` and `listOf(listOf(...), ...)`. Today 2,000 entries take 5.0 and 3.0 s, where JetBrains' needs 41 and 16 |
+| Undo a trial of a candidate instead of copying the system | `clone_` in `applicable`, `withinBounds` and `emptyUppers` | About 15 to 30% of the memory. Comes with the row above |
+| Walk through a function once for all warnings | `syntax.Inspect` runs for each kind | About 3% of the time on large modules |
+| No box for `long ?: when { ... }` | It is unboxed at once | Smaller code |
+
+The time also grows with the square of the number of overloads or extensions of one
+name, if all are called: 0.3 s for 500 declarations and calls. Thin LTO is right: full
+LTO saves 5% of the time for 6 more minutes of build.
 
 CI runs on Linux only. The native code for files and processes needs one run on
 macOS and one on Windows before the end.

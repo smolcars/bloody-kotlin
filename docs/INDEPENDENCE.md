@@ -23,10 +23,10 @@ remain in history.
 | Quotes in messages | [display](../compiler/display) puts text in quotes and knows which characters are printable. |
 | Value-class method names | [types](../compiler/types/mangled.blood) hashes the signature and encodes five bytes of the hash. |
 | Unicode and text I/O | [text](../compiler/text) owns writers. [Unicode](../compiler/text/unicode) defines identifier categories, whitespace and case mapping. [Byte operations](../rt/arena/text.blood) work on texts in the arena. |
-| Input | [Scanning](../rt/arena/scan.blood) and [UTF-8](../rt/utf8.blood) operate on borrowed bytes. |
+| Input | [UTF-8](../rt/utf8.blood) is read from borrowed bytes. |
 | Errors | A [Failure](../compiler/failures/failure.blood) has a text, and a kind for what callers ask. |
 | Files | [disk](../compiler/disk) reads, writes and lists files, and works on paths. It gives an error with the operation, the path and the reason. |
-| Time | [Clock values](../rt/clock) keep calendar and elapsed time separate. [Durations](../rt/duration) read and print intervals. |
+| Time | The [clocks](../rt/time.blood) count in nanoseconds: `wall_clock` the time of day, `monotonic` what has passed. [Durations](../rt/duration) read and print intervals. |
 | Shared state | [Locks and atomic cells](../rt/shared) refer to state in the heap. [Worker groups and caches](../compiler/parallel) coordinate publication and reuse. |
 | Host integration | [Paths](../rt/paths) and the [environment](../compiler/host/environment.blood). The compiler never starts a program. |
 | Classpath archives | [archive](../compiler/archive) reads JARs and the compressed resources of JDK images. The JARs of the tests come from a [small writer](../compiler/archive/writer_tests.blood). |
@@ -36,8 +36,8 @@ remain in history.
 | Tests | Native tests live in `*_tests.blood` beside the code. [Programs](../tests/cases) are judged by JetBrains' compiler. [kotlin_suites.py](../tools/kotlin_suites.py) runs Kotlin's own test data, which [kotlin_tests.py](../tools/kotlin_tests.py) reads. |
 
 `proof build`, one of the [tools in Blood](#tools-in-blood), keeps Blood's
-database in the work folder, so the next build only makes what changed
-(`--clean` starts from scratch). It fails if a source changes meanwhile.
+database in the work folder, so the next build of the same checkout
+only makes what changed (`--clean` starts from scratch). It fails if a source changes meanwhile.
 Source paths, file contents, Blood version, build script, entry point, Gradle hook and
 executable are covered by the build records in `bin` under the work folder.
 The checks reject a stale executable. Rebuild it after a compiler edit.
@@ -58,8 +58,8 @@ or code that both must reject or print the same warnings for. A file can also
 hold several small cases, as for the errors of a plugin. The
 [runner](../tools/compare_cases.py) describes the format. A library is built and used with every mix of the two
 compilers. For behavior of the command itself, add a failing check to
-[check_options.py](../tools/check_options.py) or, for files,
-[check_files.py](../tools/check_files.py). Run it again after the fix.
+[check_options.blood](../tools/proof/check_options.blood) or, for files,
+[check_files.blood](../tools/proof/check_files.blood). Run it again after the fix.
 
 ## Verification
 
@@ -119,10 +119,11 @@ python3 tools/compare_kotlin.py "${KOTLIN_SOURCE:?}"
 proof check-files
 proof check-options
 proof check-same
+proof check-gradle
 proof check-repeats
 ```
 
-[CI](../.github/workflows/ci.yml) runs these for every pull request and fails on any difference from the
+[CI](../.github/workflows/ci.yml) runs these for every pull request, except `proof check-gradle`, and fails on any difference from the
 baseline. A change that makes a report better also has to update the report.
 A pull request into a branch `proof/...` gets the job `check`, but not the long one, `programs`, so nothing builds the compiler there.
 `proof lost-programs` finds programs that got lost, but not native tests.
@@ -178,14 +179,16 @@ request that removes a program names it in `tests/baseline/removed.tsv`. See the
 differences](BASELINES.md#compiler-tests) and the [app instructions](APPS.md)
 for the fallback, generator and Android tests.
 
-To compare two builds on your own machine, keep the older executable and pass
-both to [compare_outputs.py](../tools/compare_outputs.py). It runs the Kotlin
-suites and `tests/cases` with a compiler that stands in for the two builds
-and reports every class, message or exit code that differs. It can compile
-the modules that a run of the apps recorded, too.
+To compare two builds on your own machine, record what each writes for all test
+programs and compare the records. The report has every class, message or exit
+code that differs. `--modules FOLDER` records the modules that a run of the
+apps left there instead. JetBrains' suites need `KOTLIN_SOURCE`.
 
 ```sh
-python3 tools/compare_outputs.py OLD NEW --kotlin "${KOTLIN_SOURCE:?}"
+results=${BLOODY_KOTLIN_WORK:?}/results
+"$BLOODY_KOTLIN_WORK/bin/proof" record-outputs "$results/old" --compiler OLD_COMPILER --any-result
+"$BLOODY_KOTLIN_WORK/bin/proof" record-outputs "$results/new" --compiler NEW_COMPILER --any-result
+"$BLOODY_KOTLIN_WORK/bin/proof" compare-records "$results/old" "$results/new"
 ```
 
 ## Tools in Blood

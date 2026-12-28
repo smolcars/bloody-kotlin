@@ -74,7 +74,7 @@ go-ahead first.
 
 | Where | What is left |
 | --- | --- |
-| `gen/data.blood`, `gen/text.blood` | 8,300 lines of startup data. About 280 package variables point into it by a fixed address. The type table still has a record for each of its 1,631 types, but only half of them have a use. |
+| `gen/data.blood`, `gen/text.blood` | 8,300 lines of startup data. About 295 package variables point into it by a fixed address. The type table still has a record for each of its 1,631 types, but only half of them have a use. |
 | `gen/call.blood` | 9,500 lines that map numbers to 1,700 functions, some of them in tests |
 | `gen/method.blood` | 41 interface tables with 220 cases. 7 keep `javasrc` independent of the class path. `m_Type` and `m_Pos` have most of the calls. |
 | `typeid/ids.blood` | 225 type numbers, all in use |

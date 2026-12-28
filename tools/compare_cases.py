@@ -17,7 +17,7 @@ start with values on the stack. Header lines, which may be anywhere, say
   // UNSUPPORTED: text        the same text for ours alone, where JetBrains' compiler accepts Main or breaks
   // MESSAGES: options        with these options, if any, both must print the same errors and
                               warnings for Main, which doesn't run. $SRC is the sources' directory
-  // NAMES: options           the same, but of the messages only the names and places are compared
+  // NAMES: options           the same, but of the messages only the names, the places and their order are compared
   // ONLY OURS: message       with NAMES, a message as `Main.kt:1:2: warning: NAME` that ours has and JetBrains' doesn't
   // ONLY JETBRAINS: message  the other way round
   // OPTIONS: options         Main is compiled with these options. $METRO starts the name of one of Metro's
@@ -893,7 +893,12 @@ def messages(text):
 
 def message_names(text):
     """The place and name of each error and warning in a compiler's output."""
-    return sorted(re.sub(r"^(\S+: (?:warning: )?)\[([A-Z_0-9]+)\].*", r"\1\2", message) for message in messages(text))
+    return [re.sub(r"^(\S+: (?:warning: )?)\[([A-Z_0-9]+)\].*", r"\1\2", message) for message in messages(text)]
+
+
+def places(names, others):
+    """The places of the messages that the others have too, in the order in which they are printed."""
+    return list(dict.fromkeys(name.partition(": ")[0] for name in names if name in others))
 
 
 def known(found, options):
@@ -904,10 +909,13 @@ def known(found, options):
 
 def check(case, text, binary, ours_only, runtime=None):
     """Return a list of differences from JetBrains."""
-    options = read(text)[0]
+    try:
+        options = read(text)[0]
+    except ValueError as error:
+        return [str(error)]
     expected = options.get("REJECT", options.get("UNSUPPORTED"))
     bugs = dict(bug.split(": ", 1) for bug in options.get(BUG, []))
-    problems, reference, accepted, lines = [], None, None, None
+    problems, reference, accepted, lines, printed = [], None, None, None, []
     for who, compiled, text in outcomes(case, text, binary, ours_only, runtime=runtime):
         label = " then ".join(w for w in who if w)
         if len(who) == 1:
@@ -943,11 +951,13 @@ def check(case, text, binary, ours_only, runtime=None):
                 if not (found or compiled and "NAMES" in options):
                     problems.append(f"{label}: printed no message\n{text}")
                 if "NAMES" in options:
-                    reference = known(reference, options)
+                    printed, reference = found, known(found, options)
             elif not ours_only and compiled != accepted:
                 problems.append(f"{label}: {'compiled' if compiled else 'did not compile'}, unlike {JETBRAINS}\n{text}")
-            elif not ours_only and found != reference:
-                problems.append("\n".join([f"{label}: the messages differ", *difflib.unified_diff(reference, found, JETBRAINS, OURS, lineterm="", n=0)]))
+            elif not ours_only and (ours := sorted(found) if "NAMES" in options else found) != reference:
+                problems.append("\n".join([f"{label}: the messages differ", *difflib.unified_diff(reference, ours, JETBRAINS, OURS, lineterm="", n=0)]))
+            elif not ours_only and "NAMES" in options and places(found, printed) != places(printed, found):
+                problems.append(f"{label}: the order is {places(found, printed)}, {JETBRAINS}' is {places(printed, found)}")
         elif not compiled:
             problems.append(f"{label}: did not compile\n{text}")
         elif text.startswith("exit 0\n") is False:

@@ -68,6 +68,8 @@ class PluginProgram:
     shapes: bool = False
     # Whether X.out has what it prints. Otherwise it has to print the same as when kotlinc compiles what ours does.
     recorded: bool = True
+    # Classes that run too, and fail by themselves. Their output isn't recorded.
+    checks: tuple = ()
 
 
 # How a module is compiled that may not need the library that the app uses.
@@ -75,7 +77,7 @@ AGAINST_APP = "jetbrains against the app"
 ANDROID = {"java": JAVAC, "lib": JETBRAINS, "app": OURS, "use": JETBRAINS}
 PLUGIN_PROGRAMS = {
     "parcelize": PluginProgram("parcelize", {**ANDROID, "use": AGAINST_APP}, ("MainKt", "UseKt")),
-    "compose": PluginProgram("compose", ANDROID, ("verify.CacheUseKt", "UseKt"), shapes=True),
+    "compose": PluginProgram("compose", ANDROID, ("UseKt",), shapes=True, checks=("verify.CacheUseKt",)),
     "compose/nodefault": PluginProgram("compose", {"../java": JAVAC, "../lib": JETBRAINS, "lib": JETBRAINS, "app": OURS}, ("NodefaultKt",),
                                        ("-jvm-default=disable",), True, False),
     "serialization": PluginProgram("serialization", {"lib": JETBRAINS, "app": OURS, "use": JETBRAINS}, ("app.MainKt", "UseKt")),
@@ -317,6 +319,8 @@ class Checker:
                 if program.shapes:
                     problems += compare_shapes(out, work / "reference")
             ours.insert(0, out)
+        for main in program.checks:
+            self.printed(main, [*ours, *base])
         got = "".join(self.printed(main, [*ours, *base]) for main in program.main)
         if program.recorded:
             return problems + compare_output(got, expected.read_text())

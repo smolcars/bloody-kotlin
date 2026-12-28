@@ -69,6 +69,7 @@ fun use(i: I, b: B<Int>): String = b
 // ONLY OURS: Main.kt:8:5: TYPE_ARGUMENTS_FOR_OUTER_CLASS_WHEN_NESTED_REFERENCED
 // ONLY JETBRAINS: Main.kt:8:12: NESTED_CLASS_ACCESSED_VIA_INSTANCE_REFERENCE
 // OTHER COLUMNS: Main.kt:6:16
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 class C<T> { companion object }
 class D { val b = D(); val c = 1 }
 fun g(x: Any) {}

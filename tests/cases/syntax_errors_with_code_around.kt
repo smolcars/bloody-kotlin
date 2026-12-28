@@ -132,6 +132,7 @@ fun foo() = "${buf.}"
 // CASE: companion block's dangling annotation
 // NAMES:
 // OTHER COLUMNS: Main.kt:4:9
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 class C {
     companion {
         fun t() {}
@@ -141,6 +142,7 @@ class C {
 // CASE: nameless function with modifiers
 // NAMES:
 // OTHER COLUMNS: Main.kt:2:5
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 class C {
     @Anno companion {
         fun t() {}

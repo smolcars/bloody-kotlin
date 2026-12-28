@@ -118,7 +118,7 @@ before changing the pinned behavior.
 - [x] Fix the code that compiled but then crashed or did something else, and
   the seven causes behind most of the valid code ours rejected. The small
   programs that showed these bugs are in [tests/cases](../tests/cases).
-  [compare_cases.py](../tools/compare_cases.py) runs them with both compilers.
+  [compare_cases.blood](../tools/proof/compare_cases.blood) runs them with both compilers.
 - [x] Build the seven apps again and list what is left. No app builds with
   ours alone yet.
 
@@ -385,10 +385,18 @@ that returns one. None has a fix planned yet.
   throw a `NoWhenBranchMatchedException`.
 - `-language-version` only changes the rules for `return` in a function with an
   expression body. With 2.2, context parameters and `@all:` still compile.
-- `@Suppress("INVISIBLE_REFERENCE")` or `@Suppress("INVISIBLE_MEMBER")` anywhere
-  in a file hides every use of a private, internal or protected declaration in
-  the whole file. With JetBrains', the first one hides only those inside what it
-  annotates, and the second one none.
+- Internal members of a library's classes stay refused in code with
+  `@Suppress("INVISIBLE_REFERENCE")`. JetBrains' compiler lets it use them.
+- In code with `@Suppress("INVISIBLE_REFERENCE")` a visible function comes before one
+  that only the annotation shows, but not everywhere. A private member still wins over
+  an extension, and a private function of another file over a library's. A hidden
+  `String?.f()` is called for a nullable receiver where `String.f()` is visible, which
+  JetBrains' compiler refuses as an unsafe call.
+- A private annotation class nested in a class of the program can be used as an
+  annotation outside it. One at the top level can't be used in other files.
+- A literal that rules out a generic function isn't seen when functions are compared.
+  `"".z(1, 'c')` for a `fun <T : Comparable<T>> String.z(a: T, b: T)` and a
+  `fun String.z(a: Any, b: Any)` is refused. JetBrains' compiler calls the second one.
 - `@Suppress` on a statement or an expression also hides what follows it on its
   last line: the second error in `@Suppress("DSL_SCOPE_VIOLATION") a(); a()`.
   Parameters and declarations without braces are the same. The syntax tree

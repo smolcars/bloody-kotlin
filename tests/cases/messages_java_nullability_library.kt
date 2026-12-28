@@ -20,6 +20,6 @@ fun sure(): String = J.text() ?: ""
 import lib.J
 
 fun use(s: String?) {
-    J.text().length
+    J.take(J.text())
     J.take(s)
 }

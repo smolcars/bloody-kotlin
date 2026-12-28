@@ -1,0 +1,117 @@
+namespace programs
+
+priv fn write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.Fs.write_atomic(path, text)?
+}
+
+priv fn is_refused(folder: str, has_files: bool, has_outputs: bool) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { let _ = entries(folder, has_files, has_outputs)? } catch {
+        work.Refused { .. } => return true
+        _ => ?
+    }
+    false
+}
+
+test "every file belongs to a program" {
+    provide { std.sys.Host } {
+        let folder = std.test.TempDir.new_in(std.path.join(work.folder()?, "tmp"), "programs")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let run = "${folder.path()}/run"
+        for name in ["a.kt", "a.out", "b/main.kt", "b.out", "b.jvm17.out"] { write("$run/$name", "")? }
+        assert entries(run, true, true)? == ["$run/a.kt", "$run/b"]
+        for name in ["c.kt", "c.out", "notes.txt", "b.kt"] {
+            write("$run/$name", "")?
+            assert is_refused(run, true, true)?
+            std.sys.Fs.remove("$run/$name")?
+        }
+        assert is_refused(run, false, false)?
+        std.sys.Fs.make_dir_all("${folder.path()}/empty")?
+        assert is_refused("${folder.path()}/empty", false, false)?
+    }
+}
+
+test "errors are in the marked lines and nowhere else" {
+    provide { std.sys.Host } {
+        let folder = std.test.TempDir.new_in(std.path.join(work.folder()?, "tmp"), "programs")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let file = "${folder.path()}/a.kt"
+        write(file, "val a = b // ERROR unresolved reference\nval c = 1\nval d = e // ERROR unresolved reference: e\n")?
+        let first = Diagnostic { file: file.clone(), line: 1, column: 1, severity: "error", name: "", text: "unresolved reference: b" }
+        let third = Diagnostic { line: 3, text: "unresolved reference: e", ..first.clone() }
+        let right: Vec<Diagnostic> = [first.clone(), third.clone()]
+        for (found, count) in [
+            (right.clone(), 0u64), ([first.clone()], 1), ([first.clone(), first.clone()], 1), ([first.clone(), third.clone(), Diagnostic { line: 2, ..first.clone() }], 1),
+            ([first.clone(), third.clone(), Diagnostic { file: "${folder.path()}/b.kt", ..first.clone() }], 1),
+            ([first.clone(), third.clone(), Diagnostic { line: 2, severity: "warning", ..first.clone() }], 0),
+        ] {
+            assert compare_errors([file.clone()], Compiled { ok: false, text: "", found: found.clone(), other: [] })?.len() == count
+        }
+        assert compare_errors([file.clone()], Compiled { ok: false, text: "", found: right.clone(), other: ["panic"] })? == ["The compiler broke: panic"]
+        assert compare_errors([file.clone()], Compiled { ok: true, text: "", found: right.clone(), other: [] })? == ["It accepts invalid code"]
+    }
+}
+
+test "the first lines that differ" {
+    assert compare_output("one\ntwo\n", "one\ntwo\n").is_empty()
+    assert compare_output("one\n", "one\ntwo\n") == ["line 2 is '' instead of 'two'", "line 3 is None instead of ''"]
+    assert compare_output("one\ntwo", "one\ntwo\n") == ["line 3 is None instead of ''"]
+    assert compare_output("1\n2\n3\n4\n5\n6", "").len() == 5
+}
+
+test "each warning comes once" {
+    let want = [Mark { file: "x/a.kt", line: 1, text: "UNNECESSARY_SAFE_CALL" }, Mark { file: "x/a.kt", line: 2, text: "not a name" }]
+    let right = Diagnostic { file: "x/a.kt", line: 1, column: 3, severity: "warning", name: "UNNECESSARY_SAFE_CALL", text: "the text" }
+    assert compare_warnings(want.clone().to_vec(), [right.clone(), Diagnostic { column: 9, ..right.clone() }, Diagnostic { column: 1, name: "UNUSED", ..right.clone() }]).is_empty()
+    assert compare_warnings(want.clone().to_vec(), [right.clone(), right.clone()]) == ["a.kt:1:3 has UNNECESSARY_SAFE_CALL 2 times"]
+    assert compare_warnings(want.clone().to_vec(), []) == ["a.kt:1 lacks UNNECESSARY_SAFE_CALL"]
+    assert compare_warnings([], [right.clone()]) == ["a.kt:1 has UNNECESSARY_SAFE_CALL"]
+    assert compare_warnings(want.clone().to_vec(), [Diagnostic { line: 10, ..right.clone() }, Diagnostic { line: 2, ..right.clone() }, Diagnostic { line: 2, column: 9, ..right.clone() }])
+        == ["a.kt:1 lacks UNNECESSARY_SAFE_CALL", "a.kt:2 has UNNECESSARY_SAFE_CALL", "a.kt:10 has UNNECESSARY_SAFE_CALL"]
+}
+
+priv fn row(severity: str) -> str { "a.kt\t3:5\t$severity\tNAME\t\tthe text\n" }
+
+test "what our compiler says" {
+    let options = "kc: warning: ATTENTION!\nThis build\n\n-XXLanguage:+A\nUse it at your own risk!\nkc: warning: features: A\n"
+    assert without_options(options).is_empty()
+    assert without_options("kc: warning: ATTENTION!\nAnother line\n") == ["Another line"]
+    let made = compiled(compilers.Ended { code: 1, text: "$options${row("error")}a.kt\t1:1-2:1\tdropped\n" })?
+    assert !made.ok && made.other.is_empty() && made.found.len() == 1
+    let one = made.found[0].clone()
+    assert one.file == "a.kt" && one.line == 3 && one.column == 5 && one.severity == "error" && one.name == "NAME" && one.text == "the text"
+    // Only the last of six parts says that a message was dropped.
+    for line in ["code generation failed", "a.kt\t1:1\tinfo\tNAME\t\tthe text\tdropped", "a.kt\t1\terror\tNAME\t\tdropped"] {
+        assert compiled(compilers.Ended { code: 1, text: line.clone() })?.other == [line.clone()]
+    }
+    assert compiled(compilers.Ended { code: 0, text: row("warning") })?.ok
+    // An exit code has to go with what the compiler says.
+    for (code, text) in [(0i64, row("error")), (1, row("warning")), (1, ""), (2, "panic"), (0, "panic")] {
+        let is_wrong = false
+        try { let _ = compiled(compilers.Ended { code, text: text.clone() })? } catch { work.Refused { .. } => { is_wrong = true } }
+        assert is_wrong
+    }
+}
+
+test "the class of a file's functions" {
+    for (file, text, class) in [
+        ("a.kt", "", "AKt"), ("a.kt", "// x\npackage a.b\n", "a.b.AKt"), ("1-a b.kt", "", "_1_a_bKt"), ("_a.kt", "", "_aKt"), ("a.kt", "@file:JvmName(\"X\")\npackage p", "p.X"),
+        ("a.kt", "@file : JvmName ( \"X\" )", "X"), ("a.kt", "@file:Suppress(\"x\")\n@file:JvmName(\"Y\")", "Y"),
+    ] { assert facade(file, text) == class }
+}
+
+test "options with the paths of common sources" {
+    assert located(["-Xcommon-sources=a.kt,b.kt", "-x"], "/f") == ["-Xcommon-sources=/f/a.kt,/f/b.kt", "-x"]
+}
+
+test "the kinds of facts and the programs of shapes exist" {
+    provide { std.sys.Host } {
+        for shape in program_shapes.all() {
+            let is_kind = false
+            for kind in shapes.KINDS { is_kind = is_kind || kind == shape.facts }
+            assert is_kind
+        }
+        assert !program_shapes.Only.Lambdas.has("l/A$$dflt$$2") && program_shapes.Only.Lambdas.has("l/A$$dflt$$x$$1") && !program_shapes.Only.InNoPackage.has("a/B")
+        assert program_shapes.long_text().len() > 72_000
+    }
+}

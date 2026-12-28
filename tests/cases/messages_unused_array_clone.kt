@@ -1,6 +1,6 @@
 // MESSAGES: -Xreturn-value-checker=check
 // The clone of an array may stay unused, as opposed to an array itself and its other members.
-fun <T> call(block: () -> T): T = block()
+fun call(block: () -> Unit) = block()
 
 fun main() {
     val names = arrayOf("a")
@@ -15,6 +15,10 @@ fun main() {
     maybe?.copyOf()
     names.let { it.clone() }
     names.let { it.copyOf() }
+    call { names.clone() }
+    call { names.copyOf() }
+    call(names::clone)
+    call(names::copyOf)
     names[0]
     names.size
 }

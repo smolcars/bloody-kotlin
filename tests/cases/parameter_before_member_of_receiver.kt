@@ -19,6 +19,9 @@ fun Named.inExtension(): String {
     return block(this) + " " + run { block(this) } + " " + this.block() + with(this) { block() }
 }
 fun outer(block: Named.() -> String) = with(Named(8)) { listOf(1, 2).map { block(this) } }
+fun unsafe(block: (Named.() -> String)?) = with(Named(11)) { block(this) }
+fun <T> generic(t: T, block: T.() -> String) = with(Named(12)) { block(this) } + with(Named(13)) { block(t) }
+fun computed(block: Named.() -> String) = with(Named(14)) { block("a-b".filter { it != '-' }) }
 
 context(s: String) fun ofContext(block: context(String) Named.() -> String) = with(Named(9)) { block(this) }
 
@@ -31,5 +34,8 @@ fun main() {
     println(ofExtension { "lambda $n" })
     println(Named(10).inExtension())
     println(outer { "lambda $n" })
+    println(unsafe { "lambda" })
+    println(generic("t") { "lambda $this" })
+    println(computed { "lambda" })
     println(with("context") { ofContext { "lambda $n ${contextOf<String>()}" } })
 }

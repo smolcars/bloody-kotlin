@@ -40,9 +40,32 @@ fun Named.inside(): String {
 
 inline fun inlined(x: String, block: String.() -> Int): Int = x.let { it + "!" }.block() + (x + x).block()
 
+// What the receiver tells of a variable holds for the arguments and after the call.
+fun narrowing(x: Named?, y: Any, on: Boolean, block: Named.() -> String, of: Named.(Int) -> String) {
+    if (on && x!!.apply { }.block() != "") println(x.n)
+    if ((y as? Named)?.block() != null) println(y.n)
+    if ((y as? Named)?.of(y.n) != null) println(y.n)
+    if ((y as? Named)?.with(y.n) != null) println(y.n)
+    requireNotNull(x) { "null" }.block()
+    println(x.n)
+}
+
+fun narrowingArgument(x: Named?, with: Named.(Int) -> String) = println(requireNotNull(x) { "null" }.with(x.n))
+fun narrowingVariable(x: Named?, of: Named.(Int) -> String) = println(requireNotNull(x) { "null" }.of(x.n))
+
+fun unit(x: String?, show: Any?.() -> String, ran: Any.() -> String) {
+    println(x?.let { println(it) }.show())
+    println(x?.let { println(it) }?.ran())
+}
+
 fun main() {
     member(Named(1), { "local" }, { "local $it" }, listOf(Named(2), null))
     local("ab", { "<$this>" }, { "$this $it" })
     println(Named(4).inside())
     println(inlined("abc") { length })
+    narrowing(Named(5), Named(6), true, { "local" }, { "local $it" })
+    narrowingArgument(Named(7)) { "local $it" }
+    narrowingVariable(Named(8)) { "local $it" }
+    unit(null, { "<$this>" }, { "ran" })
+    unit("text", { "<$this>" }, { "ran" })
 }

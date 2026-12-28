@@ -66,6 +66,11 @@ val ForText.z: String get() = "extension"
 interface HiddenLater { val y: String }
 class ImplementsHidden : HiddenLater { @Deprecated("", level = DeprecationLevel.HIDDEN) override val y = "passed on" }
 class PassesOn(h: ImplementsHidden) : HiddenLater by h
+interface HidesIt : Shown { @Deprecated("", level = DeprecationLevel.HIDDEN) override val x: Int get() = 5 }
+class ShownBeforeHidden : Shown, HidesIt
+open class Inferred { open val top = Overrides().top }
+class Overrides : Inferred() { @Deprecated("", level = DeprecationLevel.HIDDEN) override val top: String = "hidden" }
+val Overrides.top: String get() = "extension"
 
 fun main() {
     println(First().read() + First().a)
@@ -80,4 +85,5 @@ fun main() {
     println(with(Parent()) { top })
     println("${ShownFirst().x} ${OfSuperclass().x} ${(IsNotPrivate() as NotPrivate).x}")
     println((IsSpecific() as Specific).y + with(1) { ForText().z } + PassesOn(ImplementsHidden()).y)
+    println("${ShownBeforeHidden().x} ${Inferred().top}")
 }

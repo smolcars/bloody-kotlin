@@ -345,7 +345,7 @@ or more pull requests for each row.
 | 23 | In `lambda`: when the lambdas of a call are checked, with which types, and what their results say | 1,175 | yes |
 | 24 | In `lambda`: the inference of builders from the bodies of their lambdas | 1,511 | yes |
 
-The other 94,400 lines resolve calls, types and expressions or belong to
+The other 94,200 lines resolve calls, types and expressions or belong to
 plugins. Calls and types are part of the new inference, step 2 above. The plugins
 move into packages of their own.
 
@@ -368,6 +368,7 @@ for the new one.
 | 10 | `actualalias`, `explicitctx`, `warn_inferredbounds`, `unsupported_feature`, `assignable`, `litarith`, `warn_emptyinter`, `invoketower` | yes, but for `retypeArith`, `invokeTakes` and three functions on constraints, which the inference uses |
 | 11 | `java`, which held the calls of constructors, the search for extensions and the choice between a constructor and a function | yes |
 | 25 | in `call`: which candidates take the arguments, and the mismatches that all share | yes |
+| 26 | in `lambda`: lambdas and function values for functional interfaces as parameters | yes |
 
 ## Known gaps
 

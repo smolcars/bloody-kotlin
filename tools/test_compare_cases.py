@@ -87,9 +87,9 @@ class Cases(unittest.TestCase):
         said = lambda who, text: ((None, who), False, text)
         theirs = said("jetbrains", "/tmp/a.kt:1:2: error: [BAD] no x.\n/tmp/a.kt:2:1: warning: [ODD] y.\n")
         case = "// NAMES:\n{}fun main() {{}}\n"
-        same = "/tmp/a.kt:2:1: warning: [ODD] y\n/tmp/a.kt:1:2: [BAD] other\n"
+        same = "/tmp/a.kt:1:2: [BAD] other\n/tmp/a.kt:2:1: warning: [ODD] y\n"
         self.assertEqual(self.problems(case.format(""), [theirs, said("ours", same)]), [])
-        for wrong in ("a.kt:1:2: [BAD] no x\n", same.replace("warning: ", ""), same.replace("1:2", "1:3"), same + "a.kt:1:2: [BAD] again\n"):
+        for wrong in ("a.kt:1:2: [BAD] no x\n", "".join(reversed(same.splitlines(True))), same.replace("warning: ", ""), same.replace("1:2", "1:3"), same + "a.kt:1:2: [BAD] again\n"):
             self.assertEqual(len(self.problems(case.format(""), [theirs, said("ours", wrong)])), 1)
         other = case.format("// ONLY OURS: a.kt:1:3: BAD\n// ONLY JETBRAINS: a.kt:1:2: BAD\n")
         self.assertEqual(self.problems(other, [theirs, said("ours", same.replace("1:2", "1:3"))]), [])

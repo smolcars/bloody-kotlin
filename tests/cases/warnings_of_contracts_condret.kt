@@ -59,3 +59,4 @@ fun nestedCalls(x: String, y: Any, z: Any?) {
 }
 // NAMES:
 // OTHER COLUMNS: Main.kt:19:15 Main.kt:33:22 Main.kt:49:29 Main.kt:52:44 Main.kt:54:31 Main.kt:58:22
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place

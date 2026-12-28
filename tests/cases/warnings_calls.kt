@@ -73,3 +73,19 @@ fun f(x: Int) {
         raw
     """)
 }
+// CASE: experimental warnings without the option
+// NAMES:
+fun f(x: Int) {
+    println($$"plain")
+    println($"x")
+    println($"x$x")
+    println($$"$$x")
+    println($$"a$b")
+    println($$"a${'$'}")
+    println($$"a$`b`")
+    println($$"$%")
+    println("$%")
+    println($$"""
+        raw
+    """)
+}

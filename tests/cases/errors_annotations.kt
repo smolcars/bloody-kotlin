@@ -804,6 +804,7 @@ class A {
 // CASE: the name of another type mismatch in Suppress
 // NAMES:
 // OTHER COLUMNS: Main.kt:6:51
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 @Suppress("ARGUMENT_TYPE_MISMATCH") val a: Int = ""
 @Suppress("INITIALIZER_TYPE_MISMATCH") fun f(n: Int): Int = f("")
 @Suppress("RETURN_TYPE_MISMATCH") val b: Int = ""
@@ -823,6 +824,7 @@ private val <T> List<T>.p get() = T::class
 // CASE: actual typealias right sides
 // NAMES: -Xmulti-platform
 // OTHER COLUMNS: Main.kt:10:8 Main.kt:11:8 Main.kt:12:8 Main.kt:13:8 Main.kt:14:8 Main.kt:15:8 Main.kt:16:8 Main.kt:17:8 Main.kt:18:8 Main.kt:19:8 Main.kt:20:8 Main.kt:21:8 Main.kt:6:8 Main.kt:7:8 Main.kt:8:8 Main.kt:9:8
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 class A<T : A<T>>
 class B<T>
 typealias MyNothing = Nothing

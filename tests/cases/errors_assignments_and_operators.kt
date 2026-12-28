@@ -109,6 +109,7 @@ fun t() {
 // ONLY JETBRAINS: Main.kt:2:5: warning: RETURN_VALUE_NOT_USED
 // ONLY JETBRAINS: Main.kt:3:5: warning: RETURN_VALUE_NOT_USED
 // OTHER COLUMNS: Main.kt:2:17 Main.kt:3:17 Main.kt:6:20
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 fun t(x: Int?, s: String, b: Byte?) {
     with(s) { x.inc() }
     with(s) { x.plus(1) }
@@ -160,6 +161,7 @@ class A {
 // CASE: operators of types without them, and calls on nullable receivers
 // NAMES:
 // OTHER COLUMNS: Main.kt:12:7
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 class A {
     fun f(x: Boolean): Int = 0
     fun f(y: String): Int = 0
@@ -192,6 +194,7 @@ fun test(a: A?, b: B?, n: Int?, s: String?, c: Char, k: Boolean?) {
 // ONLY OURS: Main.kt:17:16: NON_PUBLIC_CALL_FROM_PUBLIC_INLINE
 // ONLY OURS: Main.kt:17:16: NON_PUBLIC_CALL_FROM_PUBLIC_INLINE
 // OTHER COLUMNS: Main.kt:22:19
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 import kotlin.reflect.KProperty
 private operator fun String.getValue(t: Any?, p: KProperty<*>) = "OK"
 object O

@@ -346,6 +346,7 @@ open class Owner<TO> {
 // CASE: a member and extensions that don't take the arguments
 // NAMES:
 // OTHER COLUMNS: Main.kt:6:15
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 fun test(mc: MutableCollection<out CharSequence>, l: List<String>) {
     mc.addAll(mc)
     mc.addAll(listOf(""))
@@ -386,6 +387,7 @@ abstract class CA3 : CA(), IV
 // CASE: static-like members through a generic left side
 // NAMES:
 // OTHER COLUMNS: Main.kt:13:6 Main.kt:14:9 Main.kt:15:10 Main.kt:16:10 Main.kt:16:8 Main.kt:17:16 Main.kt:17:7 Main.kt:18:11 Main.kt:19:6 Main.kt:20:9 Main.kt:21:13 Main.kt:22:10 Main.kt:23:7 Main.kt:24:11 Main.kt:25:14 Main.kt:26:7
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 class G<A> { class Nested; companion object { fun cf() {} } }
 class NG { class Nested; companion object }
 enum class E { X }
@@ -487,6 +489,7 @@ fun test(x: () -> Nothing?, u: F<Nothing?>, v: F<Unit>) {
 // CASE: call fixed to an intersection with a builder's variable
 // NAMES:
 // OTHER COLUMNS: Main.kt:10:12 Main.kt:12:14 Main.kt:15:12 Main.kt:7:14
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 interface B
 fun <T> two(x: T, y: T) {}
 fun <T> one(x: T) {}
@@ -565,6 +568,7 @@ fun test() {
 // CASE: less visible types of inline declarations
 // NAMES:
 // OTHER COLUMNS: Main.kt:3:28
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 private open class P
 private interface I
 inline fun g() { object : P() {} }
@@ -599,6 +603,7 @@ fun t(a: A<out CharSequence>) {
 // CASE: expected type with a conflicting projection
 // NAMES:
 // OTHER COLUMNS: Main.kt:2:38
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 class InInner<in G>
 fun c1(): InInner<out Char> = InInner()
 fun c2(): InInner<in Char> = InInner()

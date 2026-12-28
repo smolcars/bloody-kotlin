@@ -1,5 +1,6 @@
 // CASE: annotations as annotation arguments
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 annotation class X(val value: Y, val y: Y)
 annotation class W(val value: Array<Y>)
 annotation class Y()
@@ -14,6 +15,7 @@ fun f4() {}
 // CASE: infix and operator calls of candidates without the modifier
 // NAMES:
 // OTHER COLUMNS: Main.kt:6:1
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 class Example {
     fun minus(other: Example) = 0
     fun div(other: Example) = 0

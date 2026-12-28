@@ -51,6 +51,7 @@ fun test() {
 // CASE: a lambda passed for a type parameter
 // NAMES:
 // OTHER COLUMNS: Main.kt:3:8 Main.kt:4:8 Main.kt:5:8 Main.kt:6:8 Main.kt:7:7
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 fun <T> id(t: T): T = t
 fun test() {
     id { undefined() }
@@ -403,6 +404,7 @@ fun bar(s: String) {
 // NAMES:
 // ONLY JETBRAINS: Main.kt:6:52: ARGUMENT_TYPE_MISMATCH
 // OTHER COLUMNS: Main.kt:7:55 Main.kt:7:59
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 fun <K> id(x: K): K = x
 fun <T : suspend (Int) -> Unit, K : T> takeSuspend(x: T, y: K) = x
 fun <T : (Int) -> Unit, K : T> takeSimpleFunction(x: T, y: K) = x
@@ -433,6 +435,7 @@ fun test() {
 // NAMES:
 // ONLY JETBRAINS: Main.kt:13:25: warning: RETURN_VALUE_NOT_USED
 // OTHER COLUMNS: Main.kt:10:25 Main.kt:10:7 Main.kt:11:22 Main.kt:11:8 Main.kt:12:32 Main.kt:13:19 Main.kt:13:7 Main.kt:5:8 Main.kt:6:26 Main.kt:6:8 Main.kt:7:19 Main.kt:7:8 Main.kt:8:20 Main.kt:8:8 Main.kt:9:29 Main.kt:9:8
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 class LambdaCollection<T>
 fun <T> id(t: T): T = t
 fun <T> idv(vararg t: T): T = t[0]

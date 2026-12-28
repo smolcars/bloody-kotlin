@@ -55,6 +55,7 @@ fun test() {
 // ONLY JETBRAINS: Main.kt:3:8: warning: RETURN_VALUE_NOT_USED
 // ONLY JETBRAINS: Main.kt:4:7: warning: RETURN_VALUE_NOT_USED
 // OTHER COLUMNS: Main.kt:5:9 Main.kt:6:9 Main.kt:7:10
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 fun t(u: UInt) {
     1 + 1u
     -1 - (1u)
@@ -72,6 +73,7 @@ fun t(u: UInt) {
 // ONLY JETBRAINS: Main.kt:7:7: warning: RETURN_VALUE_NOT_USED
 // ONLY JETBRAINS: Main.kt:8:10: warning: RETURN_VALUE_NOT_USED
 // OTHER COLUMNS: Main.kt:10:24 Main.kt:2:27 Main.kt:4:20 Main.kt:5:17 Main.kt:6:17 Main.kt:7:16 Main.kt:8:19 Main.kt:9:19
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 fun t(x: Int) {
     "abc".substring(zzz = 1)
     "abc".substring(endIndex = 1)

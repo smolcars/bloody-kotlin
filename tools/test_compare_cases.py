@@ -116,6 +116,15 @@ class Cases(unittest.TestCase):
             self.assertEqual(len(judged("// OTHER COLUMNS: a.kt:2:1\n", other)), 1)
         with self.assertRaises(ValueError):
             compare_cases.read("// REJECT: a\n// OTHER COLUMNS: a.kt:2:1\n")
+        with self.assertRaises(ValueError):
+            compare_cases.read("// NAMES:\n// OTHER COLUMNS:\n")
+        # The order of the messages in the same columns counts all the same.
+        theirs += "\na.kt:4:1: error: [BAD] no"
+        ours += "\na.kt:4:1: error: [BAD] no"
+        self.assertEqual(judged("// OTHER COLUMNS: a.kt:2:1\n", ours), [])
+        turned = "\n".join(reversed(ours.splitlines()))
+        self.assertEqual(len(judged("// OTHER COLUMNS: a.kt:2:1\n", turned)), 1)
+        self.assertEqual(judged("// OTHER COLUMNS: a.kt:2:1\n// OTHER ORDER: why\n", turned), [])
 
     def test_known_bug_must_still_be_there(self):
         case = "// KNOWN BUG: ours then jetbrains: VerifyError\n// FILE: lib/a.kt\nval a = 1\n// FILE: Main.kt\nfun main() {}\n"

@@ -101,6 +101,7 @@ fun f(m: Map<Int, Int>) {
 // CASE: returns in expression bodies without a return type
 // NAMES:
 // OTHER COLUMNS: Main.kt:17:1 Main.kt:18:1 Main.kt:19:1
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 fun foo(s: String): String = s
 fun test1() = fun() = return 1
 fun test3() = fun(): Int = return 1

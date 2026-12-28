@@ -116,6 +116,31 @@ data class Public(val x: Int)
 '''
 
 
+# Variables changed after a lambda that captured them has escaped.
+CAPTURES = """import java.util.concurrent.Executor
+
+fun use(a: Any?) {}
+fun loops(e: Executor, n: Int) {
+    var i = 0
+    while (i < n) {
+        e.execute { use(i) }
+        i++
+    }
+    var j = 0
+    for (k in 0..n) {
+        j = k; e.execute { use(j) }
+    }
+}
+
+class Runner { fun run(f: () -> Unit) = f() }
+fun custom(r: Runner) {
+    var x = 0
+    r.run { use(x) }
+    x = 1
+}
+"""
+
+
 class Options:
     """Compiles in a folder of its own for each check, and collects what is different."""
 
@@ -195,6 +220,14 @@ def warnings(o):
     text = "a.kt:3:5: warning: unreachable code"
     for arguments, code, *parts in ((["-Werror"], 0), (["-Wextra"], 0, text), (["-Wextra", "-Werror"], 1, text)):
         o.says(f"extra {arguments}", o.run("-no-jdk", "-d", "out", *arguments, *o.folder("fun f(): Int {\n    return 1\n    println()\n}\n")), code, *parts)
+
+
+def captures(o, library):
+    """The language feature is only for tests in kotlinc, which refuses it here. JetBrains' diagnostics suite has what it finds."""
+    feature, functions = "-XXLanguage:+ReportEscapingCapturedVariable", "-Xescaping-functions=-java.util.concurrent.Executor.execute,+Runner.run"
+    for arguments, want in ((["-Wextra", feature], ["7", "12"]), (["-Wextra"], []), ([feature], []), (["-Wextra", feature, functions], ["19"])):
+        code, got = o.diagnostics([CAPTURES], lambda f: f[3] == "ESCAPING_CAPTURED_VARIABLE" and f[1].split(":")[0], "-cp", library, *arguments)
+        o.same(f"captures {arguments}", (code, list(filter(None, got))), (0, want))
 
 
 def recovered(o, library):
@@ -413,7 +446,7 @@ def main():
     library = str(Path(os.environ["KOTLIN_HOME"]) / "lib/kotlin-stdlib.jar")
     with tempfile.TemporaryDirectory(dir=work / "tmp") as tmp:
         o = Options(str((args.compiler or work / "bin" / COMPILER).resolve()), Path(tmp).resolve())
-        options(o); releases(o); warnings(o); recovered(o, library); copies(o, library); without_libraries(o); parts_of_a_library(o, library); modules(o, library); outside(o, library); order(o); files(o); server(o)
+        options(o); releases(o); warnings(o); captures(o, library); recovered(o, library); copies(o, library); without_libraries(o); parts_of_a_library(o, library); modules(o, library); outside(o, library); order(o); files(o); server(o)
     for difference in o.wrong: print(difference)
     if o.wrong: sys.exit(f"{len(o.wrong)} checks of options failed")
     print(f"{o.checks} compiles did what their options say")

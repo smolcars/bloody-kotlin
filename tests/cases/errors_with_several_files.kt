@@ -296,6 +296,7 @@ fun f() {
 }
 // CASE: DSL markers used by files that are checked at the same time
 // NAMES:
+// OTHER ORDER: kotlinc sorts the files by name, and ours keeps the order in which they are given
 // FILE: f0.kt
 class C0 {
     @M0 val p0 = 1
@@ -608,6 +609,7 @@ class C15 {
 }
 // CASE: opt-in in files that are checked at the same time
 // NAMES:
+// OTHER ORDER: kotlinc sorts the files by name, and ours keeps the order in which they are given
 // FILE: exp.kt
 @RequiresOptIn annotation class Exp
 @Exp fun exp() {}
@@ -823,3 +825,141 @@ fun wrong() {
 }
 // FILE: Main.kt
 fun main() = println(q.use())
+// CASE: overloads and conflicts in another fragment
+// NAMES: -Xmulti-platform -Xfragments=base,jvm -Xfragment-refines=jvm:base -Xfragment-sources=base:$SRC/base.kt,jvm:$SRC/checked.kt,jvm:$SRC/other.kt
+// ONLY OURS: checked.kt:11:1: CONFLICTING_OVERLOADS
+// ONLY OURS: checked.kt:12:1: REDECLARATION
+// ONLY OURS: checked.kt:13:1: CLASSIFIER_REDECLARATION
+// ONLY JETBRAINS: base.kt:20:1: CONFLICTING_OVERLOADS
+// ONLY JETBRAINS: base.kt:21:5: REDECLARATION
+// ONLY JETBRAINS: base.kt:22:7: CLASSIFIER_REDECLARATION
+// ONLY JETBRAINS: base.kt:23:9: CONFLICTING_OVERLOADS
+// OTHER COLUMNS: checked.kt:22:5 checked.kt:23:5 checked.kt:26:6
+// FILE: base.kt
+package p
+
+open class Base {
+    fun <T> some(s: String): T = TODO()
+}
+
+interface A {
+    fun a(arg: Int) {}
+}
+
+interface B {
+    fun <T> a(arg: Int) {}
+}
+
+open class Bad {
+    fun q(x: Int) {}
+    fun q(x: Int) {}
+}
+
+fun dup(x: Int) {}
+val shared = 1
+class Twice
+private fun priv(x: Int) {}
+fun main() {}
+// FILE: checked.kt
+package p
+
+class Derived : Base() {
+    fun some(s: String): Int = 1
+}
+
+interface C : A, B
+
+class FromBad : Bad()
+
+fun dup(x: Int) {}
+val shared = 2
+class Twice
+fun priv(x: Int) {}
+fun main() {}
+
+class Own {
+    fun h(x: Int) {}
+    fun h(x: Int) {}
+    fun f(x: List<String>) {}
+    fun f(x: List<Int>) {}
+    class Inner
+    class Inner
+}
+
+data class Pair2(val a: Int, val b: Int) {
+    fun component1(): Int = 0
+}
+
+fun top(x: Int) {}
+fun top(x: Int) {}
+// FILE: other.kt
+package r
+
+fun z() {}
+fun z() {}
+
+class Y : p.Base() {
+    fun some(s: String): Int = 1
+}
+// CASE: an invoke operator in another fragment
+// NAMES: -Xmulti-platform -Xfragments=base,jvm -Xfragment-refines=jvm:base -Xfragment-sources=base:$SRC/decl.kt,jvm:$SRC/use.kt
+// OTHER COLUMNS: use.kt:10:10
+// FILE: decl.kt
+package p
+
+class W {
+    operator fun plusAssign(x: Int) {}
+    operator fun plus(x: Int) = "s"
+}
+
+class WArr {
+    operator fun get(i: Int) = W()
+    operator fun set(i: Int, w: W) {}
+}
+
+class Getter {
+    operator fun invoke(i: Int) = 1
+}
+
+class A2 {
+    val get = Getter()
+}
+
+interface I {
+    operator fun get(i: Int): Any
+}
+
+open class B {
+    open operator fun get(i: Int) = "s"
+}
+
+open class C : B()
+
+class A3 : C(), I
+
+interface P {
+    operator fun plus(i: Int): Any
+}
+
+interface Q {
+    operator fun plus(i: Int) = "s"
+}
+// FILE: use.kt
+package p
+
+fun f() {
+    var w = W()
+    w += 1
+    val arr = WArr()
+    arr[0] += 1
+}
+
+operator fun A2.get(i: Int) = 0
+
+fun g() {
+    val s: String = A3()[0]
+}
+
+fun <T> h(x: T) where T : P, T : Q {
+    val s: String = x + 1
+}

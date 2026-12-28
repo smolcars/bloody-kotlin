@@ -18,10 +18,12 @@ start with values on the stack. Header lines, which may be anywhere, say
   // UNSUPPORTED: text        the same text for ours alone, where JetBrains' compiler accepts Main or breaks
   // MESSAGES: options        with these options, if any, both must print the same errors and
                               warnings for Main, which doesn't run. $SRC is the sources' directory
-  // NAMES: options           the same, but of the messages only the names, the places and their order are compared
+  // NAMES: options           the same, but of the messages only the names, the places and their order are compared.
+                              Only JetBrains' compiler gets -Xreport-all-warnings, as ours needs no option for them
   // ONLY OURS: message       with NAMES, a message as `Main.kt:1:2: warning: NAME` that ours has and JetBrains' doesn't
   // ONLY JETBRAINS: message  the other way round
-  // OTHER COLUMNS: places    with NAMES, where ours has a message that JetBrains' has in another column of the line
+  // OTHER COLUMNS: places    with NAMES, where ours has a message that JetBrains' has in another column of the line.
+                              The order of all others is still compared
   // OTHER ORDER: reason      with NAMES, why ours are in another order, for now
   // OPTIONS: options         Main is compiled with these options. $METRO starts the name of one of Metro's
   // LIBRARY OPTIONS: options and the library with these
@@ -102,6 +104,8 @@ def read(text):
         raise ValueError("A case expects one kind of result")
     if {*ONLY, "OTHER COLUMNS"} & options.keys() and "NAMES" not in options:
         raise ValueError("Only the names of messages can have known differences")
+    if options.get("OTHER COLUMNS") == "":
+        raise ValueError("OTHER COLUMNS needs the places")
     return options, modules["hidden"], modules["lib"], {k: v for k, v in modules[""].items() if v.strip()}
 
 
@@ -982,11 +986,10 @@ def check(case, text, binary, ours_only, runtime=None):
                     printed, reference = found, known(found, options)
             elif not ours_only and compiled != accepted:
                 problems.append(f"{label}: {'compiled' if compiled else 'did not compile'}, unlike {JETBRAINS}\n{text}")
-            elif not ours_only and "OTHER COLUMNS" in options and other_columns(found, reference) == sorted(options["OTHER COLUMNS"].split()):
-                pass # The order isn't compared then.
             elif not ours_only and "OTHER COLUMNS" in options and sorted(found) == reference:
                 problems.append(f"{label}: all columns are as {JETBRAINS}', so the line OTHER COLUMNS can go")
-            elif not ours_only and (ours := sorted(found) if "NAMES" in options else found) != reference:
+            elif not ours_only and (ours := sorted(found) if "NAMES" in options else found) != reference and not (
+                    "OTHER COLUMNS" in options and other_columns(found, reference) == sorted(options["OTHER COLUMNS"].split())):
                 problems.append("\n".join([f"{label}: the messages differ", *difflib.unified_diff(reference, ours, JETBRAINS, OURS, lineterm="", n=0)]))
             elif not ours_only and "NAMES" in options and (places(found, printed) == places(printed, found)) == ("OTHER ORDER" in options):
                 problems.append(f"{label}: the order is {places(found, printed)}, {JETBRAINS}' is {places(printed, found)}")

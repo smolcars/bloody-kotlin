@@ -76,6 +76,7 @@ fun test36() {
 // CASE: smart casts that lambdas which may run later end
 // NAMES:
 // OTHER COLUMNS: Main.kt:7:11
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 fun foo(x: Int, y: Any?, z: Int) {}
 fun trans(n: Int, f: () -> Boolean) = if (f()) n else null
 fun test1() {
@@ -124,6 +125,7 @@ fun test() {
 // CASE: when condition that suggests a guard
 // NAMES:
 // OTHER COLUMNS: Main.kt:3:14
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 fun f(x: String, y: Boolean, b: Boolean) {
     when (x) {
         "OK" && b -> 1

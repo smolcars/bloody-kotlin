@@ -152,6 +152,7 @@ fun test() {
 // NAMES:
 // ONLY OURS: Main.kt:14:20: warning: UNUSED_EXPRESSION
 // OTHER COLUMNS: Main.kt:11:20 Main.kt:12:6 Main.kt:13:18 Main.kt:13:6
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 package p1.p2.p3
 @Retention(AnnotationRetention.SOURCE)
 @Target(AnnotationTarget.EXPRESSION)
@@ -210,6 +211,7 @@ class G {
 // CASE: wrapped LHS, with -XXLanguage:+ForbidParenthesizedLhsInAssignments
 // NAMES: -XXLanguage:+ForbidParenthesizedLhsInAssignments
 // OTHER COLUMNS: Main.kt:10:6 Main.kt:13:6 Main.kt:13:8 Main.kt:14:18 Main.kt:16:6 Main.kt:19:6 Main.kt:8:6
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 @Target(AnnotationTarget.EXPRESSION) @Retention(AnnotationRetention.SOURCE) annotation class A
 
 class B { var a: Int = 0 }

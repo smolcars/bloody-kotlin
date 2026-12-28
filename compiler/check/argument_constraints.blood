@@ -1,0 +1,233 @@
+namespace check
+
+// Relates the arguments of a call to the parameters of a candidate, whose type parameters are variables.
+
+/// Adds the constraints of the arguments, of the types `given`, to the system of a candidate, after the systems of the calls among them. With `takes_long`, integer literals may be passed as Long.
+pub fn CheckerPtr.constrain(c: check.CheckerPtr, candidate: check.CandidatePtr, x: syntax.CallPtr, given: arena.Row<types.Type>, systems: arena.Row<check.SystemPtr>, takes_long: bool) needs { arena.Memory } {
+    let s = candidate.get().sys
+    let f = candidate.get().callee.f
+    if candidate.get().pre.is_nil() && x.get().Args.any_match({ argument => !check.castParamArg(argument).is_nil() }) { candidate.set_pre(s.clone_()) }
+    if s.get().call.is_nil() { s.set_call(x) }
+    for v in s.get().vars.view() {
+        if !v.get().call.is_nil() { continue }
+        v.set_call(x)
+        v.set_warnBounds(v.get().warnBounds || x == c.get().checking.providing)
+    }
+    for system in systems.view() { s.merge(system.clone_()) }
+    let walk = candidate.get().cl.walk()
+    while walk.next() is .Some((_, literal)) { s.merge(literal.sys.clone_()) }
+    if f.get().Name.is("<init>") && !f.get().Owner.is_nil() {
+        s.markInvRet(types.Subst_Apply(candidate.get().sub, f.get().Owner.This()))
+    } else if s.get().vars.len() > 0 && !f.get().InProgress {
+        // Only a candidate with type variables needs its return type here. Inferring it for the others, which K2 doesn't to find the applicable ones, made a recursive problem of the function being inferred, as kotlinpoet's fun emitCode(s: String) =
+        // emitCode(CodeBlock.of(s)), and of its overloads that call it back.
+        check.ensureFun(f)
+        s.markInvRet(types.Subst_Apply(candidate.get().sub, f.get().Ret))
+    }
+    c.constrain_receiver(candidate, x)
+    for i in 0..given.len() {
+        let t = if candidate.get().cl.find(i) is .Some(literal) { literal.t } else { given.at(i) }
+        c.constrain_argument(candidate, x, i, t, takes_long)
+    }
+    c.inferThrowableBounds(candidate, x.get().Args)
+    c.constrain_contexts(candidate, x)
+}
+
+/// Adds the constraint of the receiver of an extension. A @NoInfer receiver adds none.
+priv fn CheckerPtr.constrain_receiver(c: check.CheckerPtr, candidate: check.CandidatePtr, x: syntax.CallPtr) needs { arena.Memory } {
+    let s = candidate.get().sys
+    let f = candidate.get().callee.f
+    let extended = candidate.get().callee.ext
+    if extended.kind == .Invalid { return }
+    let receiver = c.platformRecv(x, extended)
+    let want = types.Subst_ApplyIn(candidate.get().sub, f.get().Recv)
+    if f.get().NoInferRecv && want.HasVars() { return }
+    s.sub(receiver, want)
+    if check.errorArgRecv(extended, f.get().Recv, f) { s.set_ok(false) }
+    c.exactRecvArgs(candidate, receiver, want)
+    c.recvOutOfBounds(s, want)
+    check.recvNullableCapture(s, receiver, want)
+}
+
+/// Adds the constraint of the argument `i`, of the type `t`.
+priv fn CheckerPtr.constrain_argument(c: check.CheckerPtr, candidate: check.CandidatePtr, x: syntax.CallPtr, i: i64, t: types.Type, takes_long: bool) needs { arena.Memory } {
+    let s = candidate.get().sys
+    let callee = check.CalleePtr { h: candidate.h }
+    let args = x.get().Args
+    let argument = args.at(i)
+    let p = candidate.get().params.at(i)
+    // An argument of a @NoInfer parameter adds none, an integer literal neither: it is checked against the type the others infer.
+    if callee.param(i).get().NoInfer && p.HasVars() { return }
+    s.note_argument_of(p, argument)
+    if s.takes_literal(p, argument, t, takes_long) || c.comparableLit(argument, p) { return }
+    let (suspending, is_suspending) = c.suspendConstraint(candidate, t, p, argument)
+    if is_suspending {
+        if candidate.get().susps.is_nil() { candidate.set_susps(arena.Table.new<i64, bool>()) }
+        candidate.get().susps.set(i, true)
+        c.relate_argument(candidate, i, t, suspending)
+        return
+    }
+    if c.interface_conversion(s, t, p, argument) is .Some((method, function)) && !c.ownParamArg(callee, x, i) {
+        if candidate.get().sams.is_nil() { candidate.set_sams(arena.Table.new<i64, types.FunSymPtr>()) }
+        candidate.get().sams.set(i, method)
+        c.relate_argument(candidate, i, t, function)
+        return
+    }
+    if candidate.typeArgParam(i, args) {
+        let strict = if candidate.strictTypeArgParam(i, args) { 1i64 } else { 0 }
+        s.set_typeArgs(s.get().typeArgs + 1)
+        s.set_strictArgs(s.get().strictArgs + strict)
+        c.relate_argument(candidate, i, t, p)
+        s.set_typeArgs(s.get().typeArgs - 1)
+        s.set_strictArgs(s.get().strictArgs - strict)
+        return
+    }
+    if is_in_projected(t) { s.set_inArgs(s.get().inArgs + 1) }
+    let plain = if c.plainArgs(x) { 1i64 } else { 0 }
+    s.set_argParams(s.get().argParams + plain)
+    c.relate_argument(candidate, i, t, p)
+    s.set_argParams(s.get().argParams - plain)
+    s.set_inArgs(0)
+}
+
+/// Notes the argument at the variable that its parameter's type is, or at those that it mentions.
+priv fn SystemPtr.note_argument_of(s: check.SystemPtr, p: types.Type, argument: syntax.Node) needs { arena.Memory } {
+    if p.kind == .TypeVar {
+        let v = s.get().byVar.get(p.Param())
+        if !v.is_nil() && !v.get().fixed { v.set_args(v.get().args.with(argument)) }
+    } else if p.HasVars() {
+        for v in s.get().vars.view() { if !v.get().fixed && p.Has({ part => part.kind == .TypeVar && part.Param() == v.get().v }) { v.set_argsIn(v.get().argsIn.with(argument)) } }
+    }
+}
+
+/// Whether the argument is a literal, or has them as its values, that the parameter's variable notes or that fits the parameter's type, so that it adds no constraint.
+priv fn SystemPtr.takes_literal(s: check.SystemPtr, p: types.Type, argument: syntax.Node, t: types.Type, takes_long: bool) -> bool needs { arena.Memory } {
+    let is_variable = p.kind == .TypeVar
+    let has_type = t.kind != .Invalid
+    if syntax.node(argument) is .IntLit(literal) && !literal.Long() && has_type && (is_variable && s.addLit(p, literal) || takes_long && check.fitsLit(literal, p)) { return true }
+    let result = check.arithLit(argument)
+    if !result.is_nil() && (is_variable && s.addLit(p, result) || takes_long && types.Type.same(p.NonNull(), types.LongType)) { return true }
+    if takes_long && has_type && check.fitsLitBranches(argument, p) { return true }
+    let value = check.uncheck(argument)
+    is_variable && has_type && check.ownBranches(value) && s.addLitValue(p, value)
+}
+
+/// Whether type `t` has an in projection among its own type arguments, which an argument of type `t` is a capture of.
+priv fn is_in_projected(t: types.Type) -> bool needs { arena.Memory } {
+    let t = t.Flex()
+    t.kind == .Class && has_in_argument(t)
+}
+
+/// Adds the constraint of the argument `i`, of type `t`, for the type `p`.
+///
+/// If the constraint of an isolated candidate's argument doesn't hold, it adds none, as in K2, so that the others, and the type expected of the call, still infer its variables: T of g(inv, 1) for an A<Int> and g(i: A<T?>, b: T) is Int, and of doA(inv) for doA(i: A<T?>) none,
+/// which is CANNOT_INFER_PARAMETER_TYPE with the argument's mismatch, see `failedArgs`. If its parameter's type has no variables, it is only a mismatch, which `argAssignable` reports, and the contexts still infer the variables: bar2(true) for context(_: Box<T>) bar2(e: Int?) under a
+/// Box<String>.
+///
+/// Not an argument whose type has variables, a generic call's, whose constraints K2 adds once its own variables are fixed: generic(select(a, b)) for an Inv<A> a and Inv<B> b. Nor a Java type with projections or raw types, whose captures are approximated here. Nor in a delegate's operator
+/// call, whose failure is the delegate's.
+priv fn CheckerPtr.relate_argument(c: check.CheckerPtr, candidate: check.CandidatePtr, i: i64, t: types.Type, p: types.Type) needs { arena.Memory } {
+    let s = candidate.get().sys
+    let has_variables = p.HasVars()
+    let is_isolated = candidate.get().isolate && s.get().ok && candidate.get().pre.is_nil() && !t.HasVars()
+    if !is_isolated || t.is_platform && (!has_variables || check.projectedArgs(t)) || !has_variables && candidate.get().callee.f.get().Contexts.len() == 0 {
+        s.sub(t, p)
+        return
+    }
+    let before = s.clone_()
+    s.sub(t, p)
+    if s.get().ok { return }
+    s.set_(before.get())
+    if !has_variables { return }
+    if candidate.get().failedArgs.is_nil() { candidate.set_failedArgs(arena.Table.new<i64, bool>()) }
+    candidate.get().failedArgs.set(i, true)
+}
+
+/// The method of the fun interface `p` and its function type, if the argument is a function value that is taken for it only by conversion, see `samValue`.
+priv fn CheckerPtr.interface_conversion(c: check.CheckerPtr, s: check.SystemPtr, t: types.Type, p: types.Type, argument: syntax.Node) -> Option<(types.FunSymPtr, types.Type)> needs { arena.Memory } {
+    let interface = p.NonNull()
+    if !check.samInterface(interface) { return .None }
+    // In K2 (isCallWithGenericReturnTypeAndMatchingLambda), a generic call whose result is the type of its own lambda, id { 1 }, is converted as the lambda would be.
+    let is_of_lambda = syntax.node(argument) is .Call(_) && s.is_of_lambda(t)
+    if !is_of_lambda && (syntax.node(argument) is .Lambda(_) || types.MayBeNull(t) && !types.AcceptsNull(p)) { return .None }
+    let (method, function) = c.samTarget(interface)
+    if method.is_nil() || method.get().Composable || method.get().Ext { return .None }
+    if is_of_lambda { return .Some((method, function)) }
+    let (value, is_function) = c.funcView(t, method.get().Params.len())
+    if !is_function { return .None }
+    // It is converted to the suspend type too, see `samConverted`.
+    if method.get().Suspend && value.NonNull().IsFunc() && !value.NonNull().class.get().Suspend { function = c.unsuspended(function) }
+    let trial = s.clone_()
+    trial.sub(t, p)
+    if trial.get().ok { .None } else { .Some((method, function)) }
+}
+
+/// Whether `t` is an unfixed variable that a lambda not yet checked is passed for.
+priv fn SystemPtr.is_of_lambda(s: check.SystemPtr, t: types.Type) -> bool needs { arena.Memory } {
+    let v = s.unfixedVar(t)
+    !v.is_nil() && s.get().lambdas.any_match({ pending => s.unfixedVar(pending.p) == v })
+}
+
+/// Adds the constraints of the context arguments, after those of the arguments. As in kotlinc, an argument of a generic context parameter is chosen again then: the nearest implicit value that fits with the arguments' constraints, as for context(t: T) f(b: Box<T>), with A and B in scope,
+/// f(Box<A>()) takes the A. Those of @NoInfer types are left to `setContexts`.
+priv fn CheckerPtr.constrain_contexts(c: check.CheckerPtr, candidate: check.CandidatePtr, x: syntax.CallPtr) needs { arena.Memory } {
+    // Other attempts share the callee's.
+    if candidate.get().callee.ctx.len() > 0 { candidate.set_ctx(candidate.get().callee.ctx.duplicate()) }
+    let contexts = candidate.get().callee.ctx
+    let s = candidate.get().sys
+    for i in 0..contexts.len() {
+        if contexts.at(i).noInfer { continue }
+        let want = types.Subst_ApplyIn(candidate.get().sub, candidate.get().callee.f.get().Contexts.at(i).get().Type)
+        if want.HasVars() {
+            let (value, t, is_found, is_ambiguous) = c.contextValue(x.get().exprBase.P, { t => c.can_be_context(s, t, want) })
+            if is_found {
+                contexts.set(i, check.ContextArg { x: value, t: t, ambiguous: is_ambiguous })
+            } else if s.get().ok {
+                candidate.set_noCtx(true)
+            }
+        }
+        s.sub(contexts.at(i).t, want)
+    }
+}
+
+priv fn CheckerPtr.can_be_context(c: check.CheckerPtr, s: check.SystemPtr, t: types.Type, want: types.Type) -> bool needs { arena.Memory } {
+    let trial = s.clone_()
+    c.contextFits(trial, t, want) && trial.litsFitUppers()
+}
+
+/// Adds the constraint a <: b to `s`, and says whether `s` still holds.
+pub fn CheckerPtr.subOK(c: check.CheckerPtr, s: check.SystemPtr, a: types.Type, b: types.Type) -> bool needs { arena.Memory } {
+    s.sub(a, b)
+    s.get().ok
+}
+
+// The constraints that a builder's variables record
+
+/// How many constraints each builder's run has recorded so far (see `stubInference`), or nil outside a builder's lambda.
+pub fn CheckerPtr.markStubCons(c: check.CheckerPtr) -> arena.Table<check.StubRunPtr, i64> needs { arena.Memory } {
+    if c.get().pclaState.stubs.len() == 0 { return arena.Table<check.StubRunPtr, i64> {} }
+    let counts = arena.Table.new<check.StubRunPtr, i64>()
+    let walk = c.get().pclaState.stubs.walk()
+    while walk.next() is .Some((_, run)) { counts.set(run, run.get().cons.len()) }
+    counts
+}
+
+/// Removes the constraints that were recorded since `counts`, and returns them.
+pub fn CheckerPtr.takeStubCons(c: check.CheckerPtr, counts: arena.Table<check.StubRunPtr, i64>) -> arena.Table<check.StubRunPtr, arena.Row<[types.Type; 2]>> needs { arena.Memory } {
+    let taken = arena.Table<check.StubRunPtr, arena.Row<[types.Type; 2]>> {}
+    let walk = counts.walk()
+    while walk.next() is .Some((run, count)) {
+        let all = run.get().cons
+        if all.len() <= count { continue }
+        if taken.is_nil() { taken = arena.Table.new<check.StubRunPtr, arena.Row<[types.Type; 2]>>() }
+        taken.set(run, all.from(count).duplicate())
+        run.set_cons(all.sub(0, count))
+    }
+    taken
+}
+
+/// Records the constraints again that `takeStubCons` took.
+pub fn CheckerPtr.restoreStubCons(c: check.CheckerPtr, taken: arena.Table<check.StubRunPtr, arena.Row<[types.Type; 2]>>) needs { arena.Memory } {
+    let walk = taken.walk()
+    while walk.next() is .Some((run, constraints)) { run.set_cons(run.get().cons.with_all(constraints)) }
+}

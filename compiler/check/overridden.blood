@@ -1,0 +1,131 @@
+/// Finds the members of supertypes that a member overrides.
+namespace check
+
+/// The methods of the supertypes of `class` that its method `f` overrides. Callers must not change the list.
+pub fn CheckerPtr.overridden(c: check.CheckerPtr, class: types.ClassSymPtr, f: types.FunSymPtr) -> rt.Slice<types.FunSymPtr> needs { rt.Go } {
+    // Bodies ask for the same ones again and again. But the members of local classes are still being declared then.
+    let u = c.u()
+    let is_local = class.Local() || class.Anonymous() || !f.Owner().is_nil() && (f.Owner().Local() || f.Owner().Anonymous())
+    if !u.bodies() || !u.late().is_nil() || is_local { return c.find_overridden(class, f) }
+    let known = cmap.Shared<check.MemberOf, rt.Slice<types.FunSymPtr>> { h: Universe_overriddenMemo.embedded(u.h) }
+    let key = check.MemberOf { cls: class, f: f }
+    let (overridden, is_known) = known.Load(key)
+    if is_known { return overridden }
+    let overridden = rt.Slice.clipped(c.find_overridden(class, f))
+    known.Store(key, overridden)
+    overridden
+}
+
+priv fn CheckerPtr.find_overridden(c: check.CheckerPtr, class: types.ClassSymPtr, f: types.FunSymPtr) -> rt.Slice<types.FunSymPtr> needs { rt.Go } {
+    let (declared, is_declared) = syntax.FunDeclPtr.narrow(f.Decl())
+    // The method of a lambda for an interface.
+    if is_declared && !declared.SAMOverride().is_nil() { return rt.slice_of<types.FunSymPtr>([declared.SAMOverride()]) }
+    let is_override = is_declared && declared.Override()
+    // Kotlin only sees the members of Any in Object: an interface's clone() overrides nothing, unless it is Cloneable's.
+    let sees_only_any = !check.is_member_of_any(f.Name()) && !c.isSubclassOfJava(class, rt.text("java/lang/Cloneable")) && !check.seesObject(class)
+    let overridden = rt.Slice<types.FunSymPtr> {}
+    // Those of its name that `f` doesn't override.
+    let others = rt.Slice<types.FunSymPtr> {}
+    for s in proper_supertypes_of(class) {
+        if sees_only_any && s.Name().is("java/lang/Object") { continue }
+        // Kotlin doesn't see Throwable's fillInStackTrace(), so a function of that name needs no `override`. But K2 accepts one,
+        // and it overrides Throwable's then.
+        if !is_override && s.Name().is("java/lang/Throwable") && f.Name().is("fillInStackTrace") { continue }
+        // CharSequence's `get` is charAt() on the JVM.
+        let is_get = s.Name().is("java/lang/CharSequence") && f.Name().is("get") && !f.Ext()
+        let methods = if is_get { s.Methods().get(rt.text("charAt")) } else { check.methodsNamed(s, f) }
+        // A Java method's parameters inherit whether they can be null.
+        let enhanced = c.enhancedOverrides(s, methods)
+        for i in 0..methods.len() {
+            let method = methods.at(i)
+            if method.Static() || method.Private() || check.javaRemoveAt(class, method) { continue }
+            let is_visible = !method.PackagePrivate() || check.packageOf(method.Owner()).eq(check.packageOf(class))
+            // A private member overrides nothing. But K2 lets one with the modifier `override` do so, and reports the visibility.
+            if is_visible && (!f.Private() || is_override) && c.has_same_signature(class.This(), f, enhanced.at(i)) {
+                overridden = overridden.push(method)
+            } else if method.Params().len() == f.Params().len() {
+                others = others.push(method)
+            }
+        }
+    }
+    c.unhidden(class, overridden, others)
+}
+
+/// Whether `f` overrides `g` for a receiver of the type `this`. As kotlinc, this compares the types of a generic method that name its
+/// own type parameters both ways.
+priv fn CheckerPtr.has_same_signature(c: check.CheckerPtr, this: types.Type, f: types.FunSymPtr, g: types.FunSymPtr) -> bool needs { rt.Go } {
+    if c.sameParams(this, f, g) { return true }
+    if g.TypeParams().len() == 0 || f.TypeParams().len() != g.TypeParams().len() { return false }
+    let names_own = f.Params().any_match({ p => names_type_parameter_of(p.Type(), g) }) || f.Ext() && names_type_parameter_of(f.Recv(), g)
+    names_own && c.sameParams(this, g, f)
+}
+
+/// Whether `t` has a type parameter of the function `f`.
+priv fn names_type_parameter_of(t: types.Type, f: types.FunSymPtr) -> bool needs { rt.Go } {
+    t.Has({ u => u.K == types.TypeParam && f.TypeParams().any_match({ p => p == u.Param() }) })
+}
+
+/// The method of another supertype that the call of a raw Java class's method means, whose types aren't erased, if that returns more.
+fn CheckerPtr.unerased(c: check.CheckerPtr, this: types.Type, callee: check.Callee) -> (types.FunSymPtr, bool) needs { rt.Go } {
+    let f = callee.f
+    let found = types.FunSymPtr {}
+    if this.K != types.Class || f.Owner().is_nil() || !check.javaClass(f.Owner()) || f.Static() || !check.rawSubst(callee.recv) { return (found, false) }
+    let returned = types.Subst_Apply(callee.recv, f.Ret())
+    types.ClassSymPtr.Supertypes(this.C, { s =>
+        if s != f.Owner() && f.Owner().IsSubclassOf(s) { found = c.unerased_in(s, this, f, returned) }
+        found.is_nil()
+    })
+    (found, !found.is_nil())
+}
+
+priv fn CheckerPtr.unerased_in(c: check.CheckerPtr, s: types.ClassSymPtr, this: types.Type, f: types.FunSymPtr, returned: types.Type) -> types.FunSymPtr needs { rt.Go } {
+    let methods = check.methodsNamed(s, f)
+    for i in 0..methods.len() {
+        let method = methods.at(i)
+        let arguments = c.memberSubst(this, method.Owner())
+        if method.Static() || method.Private() || check.rawSubst(arguments) || !c.sameParams(this, f, method) { continue }
+        let t = types.Subst_Apply(arguments, method.Ret())
+        if c.subtype(t, returned) && !c.subtype(returned, t) { return method }
+    }
+    types.FunSymPtr {}
+}
+
+/// The callees with, in place of a method that the class of the receiver inherits from several unrelated supertypes, the one that
+/// returns the most specific type: that is what the class's own override of them all would return.
+pub fn CheckerPtr.intersectionOverride(c: check.CheckerPtr, this: types.Type, callees: rt.Slice<check.Callee>) -> rt.Slice<check.Callee> needs { rt.Go } {
+    if this.K != types.Class { return callees }
+    for i in 0..callees.len() {
+        let f = callees.at(i).f
+        if f.Owner().is_nil() || f.Static() || f.Ext() || f.TypeParams().len() > 0 && check.rawSubst(callees.at(i).recv) { continue }
+        callees.set(i, c.most_specific_callee(this, callees.at(i)))
+    }
+    callees
+}
+
+priv fn CheckerPtr.most_specific_callee(c: check.CheckerPtr, this: types.Type, callee: check.Callee) -> check.Callee needs { rt.Go } {
+    let f = callee.f
+    let best = callee
+    // The type that `best` returns, with the type parameters of `f`. It may not be inferred until another method is found.
+    let returned: Option<types.Type> = .None
+    types.ClassSymPtr.Supertypes(this.C, { s =>
+        if s != f.Owner() && !f.Owner().IsSubclassOf(s) && !s.IsSubclassOf(f.Owner()) {
+            let methods = check.methodsNamed(s, f)
+            for i in 0..methods.len() {
+                let method = methods.at(i)
+                if method.Static() || method.Private() || method.Ext() || method.TypeParams().len() != f.TypeParams().len() { continue }
+                if !c.funVisible(method) || !c.sameParams(this, f, method) { continue }
+                let arguments = c.memberSubst(this, method.Owner())
+                if check.rawSubst(arguments) { continue }
+                check.ensureFun(f)
+                check.ensureFun(method)
+                let known = returned ?? types.Subst_Apply(callee.recv, f.Ret())
+                let t = types.Subst_Apply(c.overrideSubst(this, f, method), method.Ret())
+                let is_better = c.subtype(t, known) && !c.subtype(known, t)
+                if is_better { best = check.Callee { f: method, recv: arguments, tparams: method.TypeParams() } }
+                returned = .Some(if is_better { t } else { known })
+            }
+        }
+        true
+    })
+    best
+}

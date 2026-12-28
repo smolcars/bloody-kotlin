@@ -314,7 +314,11 @@ that returns one. None has a fix planned yet.
   compiles.
 - Two library classes that extend each other, `X<T> extends Y<T>` and `Y<T>
   extends X<T>`, and a Java class that extends one of them: the compiler never
-  ends. JetBrains' compiles it. javac can't write such classes in one run.
+  ends. JetBrains' compiles it. javac can't write such classes in one run. The
+  same with a Java source `B` that extends a library's `C`, which extends `B`.
+- `KG<Long>.KIn.Inner` in a Java source, for a Kotlin `inner class KIn :
+  Outer<T>()` in `KG<T>`: ours doesn't find the type, so any use of it is
+  accepted.
 
 **Different messages**
 
@@ -336,6 +340,10 @@ that returns one. None has a fix planned yet.
 **Refused, but valid**
 
 - `J.get()!!` at the end of a branch whose value isn't used.
+- `S().N<Byte>()` for an inner class `N<U>` of a Java class: ours drops the type
+  argument, so `first()` is an `Any!` and not a `String!`.
+- `Mark`, an inner class that a Java class inherits from a Kotlin `inner class
+  KSC : KeyCursor()`: "cannot access class 'Mark'".
 - A `String` from `Inner` in a Java source whose class extends `Outer<String>`,
   where the source names `Inner` in a static class: ours takes it as raw.
 - A Java field of type `T.Inner` for a `T extends Outer<String>`: ours takes it

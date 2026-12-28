@@ -1,0 +1,320 @@
+namespace check
+
+// The type variables of a call and the constraints on them
+
+pub fn newSystem(c: check.CheckerPtr) -> check.SystemPtr needs { arena.Memory } { check.SystemPtr.new_(check.System { c: c, ok: true }) }
+
+// Variables
+
+/// Adds a variable for each of the type parameters `ps`, and returns `base` with these for them.
+pub fn SystemPtr.fresh(s: check.SystemPtr, ps: arena.Row<types.TypeParamSymPtr>, base: arena.Table<types.TypeParamSymPtr, types.Arg>, pos: syntax.Pos) -> arena.Table<types.TypeParamSymPtr, types.Arg> needs { arena.Memory } {
+    // No caller changes what it gets.
+    if ps.len() == 0 { return base }
+    let sub = arena.Table.with_room<types.TypeParamSymPtr, types.Arg>(base.len() + ps.len())
+    sub.set_all(base)
+    if s.byVar().is_nil() { s.set_byVar(arena.Table.new<types.TypeParamSymPtr, check.TvarPtr>()) }
+    let own = arena.Row<types.TypeParamSymPtr> {}
+    for p in ps.view() {
+        let v = types.TypeParamSymPtr.new_(types.TypeParamSym { Name: p.Name(), Var: p.Var(), Index: p.Index(), Owner: p.Owner(), Origin: p })
+        own.push(v)
+        if !ownErased(base, p) { sub.set(p, types.Arg { T: types.VarType(v) }) }
+    }
+    for i in 0..ps.len() {
+        let v = check.TvarPtr.new_(check.Tvar { v: own.at(i), pos: pos })
+        for bound in ps.at(i).Bounds().view() { v.declare(bound, base, sub) }
+        s.set_vars(s.vars().with(v))
+        s.byVar().set(own.at(i), v)
+    }
+    // A bound that mentions another of the variables relates them: that of a `<C : Iterable<T>>` gives T from the argument for C, as in `onEach`. So does one that mentions the variable of a builder, which
+    // `stubInference` infers: the S of a `yieldAll<S : T>(seq: Inv<S>)` on an `Inv<U>` is U's.
+    for v in own.view() {
+        let bounds = v.Bounds()
+        for i in 0..bounds.len() {
+            if !s.names_another(v, bounds.at(i)) { continue }
+            s.set_declaring(s.declaring() + 1)
+            s.addUpper(s.byVar().get(v), bounds.at(i))
+            s.set_declaring(s.declaring() - 1)
+        }
+    }
+    sub
+}
+
+/// Adds the declared bound `bound` to `v`, with the variables of `sub` in it. `base` is what the receiver of the call says.
+priv fn TvarPtr.declare(v: check.TvarPtr, bound: types.Type, base: arena.Table<types.TypeParamSymPtr, types.Arg>, sub: arena.Table<types.TypeParamSymPtr, types.Arg>) needs { arena.Memory } {
+    if bound.IsParam() && !bound.is_nullable && base.get(bound.Param()).variance is .Out | .Star {
+        // Below the capture of an `out X` or a `*`, as the T of a `fun <T : B> bar(t: T)` of a `Foo<*>`, is only Nothing: no argument is.
+        let p = bound.Param()
+        v.set_captBound(true)
+        v.set_captRec(v.captRec() || p.Bounds().any_match({ own => check.mentionsParam(own, p) }))
+    }
+    // A bound with a projection of the receiver holds its capture, which is approximated as K2 does in the type of a parameter: the E of an `<E : Out<T>>` of an `A<out CharSequence>` is an `Out<Nothing>`, the
+    // G of a `<G : In<T>>` an `In<CharSequence>`, see `typeArgBounds`.
+    let has_capture = !bound.IsParam() && bound.Has({ part => part.IsParam() && base.get(part.Param()).variance != .Invariant && base.get(part.Param()).T.kind != .Invalid })
+    let known = if has_capture { types.Subst_ApplyParam(sub, bound) } else { types.Subst_Apply(sub, bound) }
+    v.v().set_Bounds(v.v().Bounds().with(known))
+}
+
+/// Whether `bound`, one of `v`, names another variable of the system or of a builder.
+priv fn SystemPtr.names_another(s: check.SystemPtr, v: types.TypeParamSymPtr, bound: types.Type) -> bool needs { arena.Memory } {
+    bound.Has({ part => part.kind == .TypeVar && part.Param() != v && (!s.byVar().get(part.Param()).is_nil() || !s.c().stubs().get(part.Param()).is_nil()) })
+}
+
+/// Whether `v` is one of a reified type parameter, as that of `arrayOf` is too.
+fn TvarPtr.reified(v: check.TvarPtr) -> bool needs { arena.Memory } { check.reifiedParam(v.v()) }
+
+/// Whether `v` stands for a reified type parameter, as that of `arrayOf` is too.
+fn reifiedParam(v: types.TypeParamSymPtr) -> bool needs { arena.Memory } {
+    let p = v.Origin()
+    !p.is_nil() && (p.Reified() || p.Owner().function() is .Some(f) && check.isArrayFactory(f.Builtin()))
+}
+
+/// Notes which variables are at an invariant or contravariant position of `t`, the result type of a call.
+pub fn SystemPtr.markInvRet(s: check.SystemPtr, t: types.Type) needs { arena.Memory } { s.mark_result(t, false) }
+
+priv fn SystemPtr.mark_result(s: check.SystemPtr, t: types.Type, is_inside: bool) needs { arena.Memory } {
+    if t.kind == .TypeVar {
+        let v = s.byVar().get(t.Param())
+        if !v.is_nil() && is_inside { v.set_invRet(true) }
+    }
+    if t.kind != .Class || t.args.is_nil() { return }
+    for i in 0..types.ArgsPtr.Len(t.args) {
+        let arg = types.ArgsPtr.Get(t.args, i)
+        let variance = if arg.variance == .Invariant { types.declaredVar(t.class, i) } else { arg.variance }
+        if variance != .Star { s.mark_result(arg.T, is_inside || variance != .Out) }
+    }
+}
+
+// Copies
+
+/// A copy to try something with.
+pub fn SystemPtr.clone_(s: check.SystemPtr) -> check.SystemPtr needs { arena.Memory } {
+    if s.vars().len() == 0 && s.fixups().len() == 0 && s.errs().len() == 0 && s.lambdas().len() == 0 && s.csrAtoms().len() == 0 && s.clAtoms().len() == 0 { return check.SystemPtr.new_(check.System { c: s.c(), ok: s.ok(), call: s.call() }) }
+    let copy = check.SystemPtr.new_(check.System { c: s.c(), ok: s.ok(), wholeForks: s.wholeForks(), call: s.call(), argOf: s.argOf(), pcla: s.pcla() })
+    copy.set_fixups(s.fixups().duplicate())
+    copy.set_errs(s.errs().duplicate())
+    copy.set_lambdas(s.lambdas().duplicate())
+    copy.set_csrAtoms(s.csrAtoms().clipped())
+    copy.set_clAtoms(s.clAtoms().clipped())
+    copy.set_forks(s.forks().clipped())
+    // What writes to `vals` and `byVar` makes them first if they are nil.
+    if s.vals().len() > 0 { copy.set_vals(s.vals().duplicate()) }
+    if s.vars().len() == 0 { return copy }
+    let variables = arena.Row.with_room<check.TvarPtr>(s.vars().len())
+    copy.set_byVar(arena.Table.with_room<types.TypeParamSymPtr, check.TvarPtr>(s.vars().len()))
+    for v in s.vars().view() {
+        let own = v.copied()
+        variables.push(own)
+        copy.byVar().set(own.v(), own)
+    }
+    copy.set_vars(variables)
+    copy
+}
+
+/// A copy of `v`. Its lists are as well those that are edited in place: a copy that shared them would change the system it is one of.
+priv fn TvarPtr.copied(v: check.TvarPtr) -> check.TvarPtr needs { arena.Memory } {
+    let copy = check.TvarPtr.new_(v.get_())
+    copy.set_lower(v.lower().duplicate())
+    copy.set_upper(v.upper().duplicate())
+    copy.set_flexLower(v.flexLower().duplicate())
+    copy.set_argUp(v.argUp().duplicate())
+    copy.set_strictArg(v.strictArg().duplicate())
+    copy.set_inCapt(v.inCapt().duplicate())
+    copy.set_declUp(v.declUp().duplicate())
+    copy.set_boundUp(v.boundUp().duplicate())
+    copy.set_lits(v.lits().duplicate())
+    copy.set_wantUp(v.wantUp().clipped())
+    copy.set_noInferUp(v.noInferUp().clipped())
+    copy.set_tailLow(v.tailLow().clipped())
+    copy.set_typeArgUp(v.typeArgUp().clipped())
+    copy.set_inflexUp(v.inflexUp().clipped())
+    copy.set_argTopUp(v.argTopUp().clipped())
+    copy.set_args(v.args().clipped())
+    copy.set_argsIn(v.argsIn().clipped())
+    copy.set_interLow(v.interLow().clipped())
+    copy
+}
+
+/// Takes over the variables and constraints of `other`, and what is left to do for them.
+pub fn SystemPtr.merge(s: check.SystemPtr, other: check.SystemPtr) needs { arena.Memory } {
+    if other.vars().len() > 0 && s.byVar().is_nil() { s.set_byVar(arena.Table.new<types.TypeParamSymPtr, check.TvarPtr>()) }
+    if other.vals().len() > 0 && s.vals().is_nil() { s.set_vals(arena.Table.new<types.TypeParamSymPtr, types.Arg>()) }
+    let variables = other.vars()
+    for i in 0..variables.len() {
+        s.set_vars(s.vars().with(variables.at(i)))
+        s.byVar().set(variables.at(i).v(), variables.at(i))
+    }
+    if other.vals().len() > 0 { s.vals().set_all(other.vals()) }
+    s.set_fixups(s.fixups().with_all(other.fixups()))
+    s.set_errs(s.errs().with_all(other.errs()))
+    s.set_lambdas(s.lambdas().with_all(other.lambdas()))
+    s.set_csrAtoms(s.csrAtoms().with_all(other.csrAtoms()))
+    s.set_clAtoms(s.clAtoms().with_all(other.clAtoms()))
+    s.set_forks(s.forks().with_all(other.forks()))
+    s.set_ok(s.ok() && other.ok())
+    s.c().move_joins(other, s)
+}
+
+/// Takes the first branch of each fork whose constraints fit the others, or else the first (applyTheBestBranchFromForkPoint). The run of a builder resolves those that its variables are in, with all constraints of
+/// its lambda, without recording those of each branch.
+pub fn SystemPtr.resolveForks(s: check.SystemPtr) needs { arena.Memory } {
+    if s.forks().len() == 0 || !s.c().joinRun(s).is_nil() { return }
+    while s.forks().len() > 0 && s.ok() {
+        let fork = s.forks().at(0)
+        s.set_forks(s.forks().from(1))
+        if !s.takes_branch(fork) { s.constrain_args(fork.sups.at(0), fork.b) }
+    }
+}
+
+priv fn SystemPtr.takes_branch(s: check.SystemPtr, fork: check.Fork) -> bool needs { arena.Memory } {
+    for branch in fork.sups.view() {
+        let trial = s.clone_()
+        trial.constrain_args(branch, fork.b)
+        if trial.ok() && (!s.wholeForks() || trial.solves()) {
+            s.set_(trial.get_())
+            return true
+        }
+    }
+    false
+}
+
+/// Whether a copy without the lambdas completes without errors: the `T <: S` of the `yield(w)` of a builder, with `F := Int` and `F = S`, doesn't.
+priv fn SystemPtr.solves(s: check.SystemPtr) -> bool needs { arena.Memory } {
+    let trial = s.clone_()
+    trial.set_lambdas(arena.Row<check.PendingLambda> {})
+    trial.set_fixups(arena.Row<check.Fixup> {})
+    let count = trial.errs().len()
+    trial.complete()
+    trial.ok() && trial.errs().len() == count
+}
+
+/// Whether the system infers every variable of `t` on its own and without errors, as it does for `maxOf(1, 2)` but not for `listOf()`, which needs an expected type.
+pub fn SystemPtr.selfInferable(s: check.SystemPtr, t: types.Type) -> bool needs { arena.Memory } {
+    if !s.ok() { return false }
+    let trial = s.clone_()
+    trial.complete()
+    trial.ok() && trial.errs().len() == 0 && trial.proper(t)
+}
+
+// Results
+
+/// Completes the system, reports what couldn't be inferred and writes the results into the tree.
+pub fn SystemPtr.finish(s: check.SystemPtr) needs { arena.Memory } {
+    s.resolveCLAtoms()
+    s.resolveCSRAtoms()
+    let c = s.c()
+    let run = c.joinRun(s)
+    if run.is_nil() && !s.dep().is_nil() && s.ok() && !c.stubs().is_nil() {
+        // K2's postponed call: the call of the builder fixes the variables without a proper constraint.
+        s.completePostponed()
+        if s.unfixed() { run = s.dep() }
+    }
+    if !run.is_nil() {
+        if !run.joined().any_match({ other => other == s }) { run.joinChecked(s) }
+    } else {
+        s.complete()
+        while s.clAtoms().len() > 0 {
+            // Those of the calls that its lambdas end with
+            s.resolveCLAtoms()
+            s.complete()
+        }
+        s.deferStubIntersections()
+    }
+    s.join_tree()
+    let count = s.report_errors(0)
+    // One may add errors and others of its own, as that which writes the results of the lambda of a builder does, see `pclaSession`.
+    let i = 0
+    while i < s.fixups().len() {
+        s.fixups().at(i).run(s)
+        i += 1
+    }
+    let _ = s.report_errors(count)
+    c.pclaPostpone(s)
+}
+
+/// Reports the errors from the one at `start` on, and returns how many there are.
+priv fn SystemPtr.report_errors(s: check.SystemPtr, start: i64) -> i64 needs { arena.Memory } {
+    let i = start
+    while i < s.errs().len() {
+        let e = s.errs().at(i)
+        i += 1
+        if e.name.is("CANNOT_INFER_PARAMETER_TYPE") && s.vars().any_match({ v => v.recvNullCapt() && !v.v().is_nil() && e.msg.contains(arena.Bytes.of("'${v.v().Name().to_str()}'")) }) { continue }
+        s.c().report(e.pos, e.name.to_str(), e.msg.to_str())
+    }
+    i
+}
+
+/// Has the variables that were fixed to an intersection with a variable of a builder reported as not inferred if that one is, for a call that didn't join the run of the builder: the T of `one(x)` for an x that is a B
+/// by its declaration and an X by a cast. K2 infers the call with the builder's, as it fixes no variable to a type with one that isn't inferred.
+priv fn SystemPtr.deferStubIntersections(s: check.SystemPtr) needs { arena.Memory } {
+    let c = s.c()
+    if c.stubs().len() == 0 || c.pclaRun().is_nil() { return }
+    for v in s.vars().view() {
+        let known = s.vals().get(v.v()).T
+        if !v.fixed() || !known.IsIntersection() { continue }
+        let stubs = arena.Row<types.TypeParamSymPtr> {}
+        for part in known.Param().Bounds().view() { if part.kind == .TypeVar && !c.stubs().get(part.Param()).is_nil() { stubs.push(part.Param()) } }
+        if stubs.len() > 0 { c.pclaDefer(.Uninferred { stubs: stubs, pos: v.pos(), name: v.v().Name() }) }
+    }
+}
+
+/// Whether a variable isn't fixed yet.
+pub fn SystemPtr.unfixed(s: check.SystemPtr) -> bool needs { arena.Memory } { s.vars().any_match({ v => !v.fixed() }) }
+
+/// Whether the variables in `t` are all of the system.
+pub fn SystemPtr.owns(s: check.SystemPtr, t: types.Type) -> bool needs { arena.Memory } { !t.Has({ part => part.kind == .TypeVar && s.byVar().get(part.Param()).is_nil() }) }
+
+/// `t` with the types of its variables, or an error type if one couldn't be inferred. The variables of the parameters of a builder's lambda stay, see `stubInference`.
+pub fn SystemPtr.final(s: check.SystemPtr, t: types.Type) -> types.Type needs { arena.Memory } { s.without_open(s.apply(t)) }
+
+/// That for the type of a parameter that an argument is passed for: a variable fixed to a captured projection takes what can be written to the capture, see `types.Subst.ApplyArg`.
+pub fn SystemPtr.finalArg(s: check.SystemPtr, t: types.Type) -> types.Type needs { arena.Memory } { s.without_open(if t.HasVars() { types.Subst_ApplyArg(s.vals(), t) } else { t }) }
+
+priv fn SystemPtr.without_open(s: check.SystemPtr, t: types.Type) -> types.Type needs { arena.Memory } { if t.HasVars() && !s.c().onlyStubs(t) { types.InvalidType } else { t } }
+
+/// Whether `arg` is a variable that was inferred as the capture of a projection, which K2 doesn't allow as a reified type argument. A star is a variable's own.
+pub fn SystemPtr.captured(s: check.SystemPtr, arg: types.Arg) -> bool needs { arena.Memory } {
+    if arg.T.kind != .TypeVar { return false }
+    let v = s.byVar().get(arg.T.Param())
+    // The capture of the star of a self type in an argument: the B of a `Box<*>` for a `Box<B : Parent<B>>` (starProjectionOfRecursiveTypeParameterAsReifiedTypeArgument.kt)
+    !v.is_nil() && v.selfStarArg() || s.vals().get(arg.T.Param()).variance is .Out | .In
+}
+
+// Arguments of a call without a candidate
+
+/// Completes the systems `partials`, the generic calls passed to an overloaded call that failed, on their own if one of them is uninformed, and returns whether it did: their variables aren't inferred, and the type of
+/// the argument is an error.
+pub fn CheckerPtr.finishUninformedPartials(c: check.CheckerPtr, partials: arena.Row<check.SystemPtr>) -> bool needs { arena.Memory } {
+    if !partials.any_match({ s => s.uninformed() }) { return false }
+    for s in partials.view() { s.finish() }
+    true
+}
+
+/// Completes the systems `partials`, the generic calls passed to the ambiguous call `x`, on their own if one of them has a variable that only other variables constrain, and returns whether one of `ts`, the types of the
+/// arguments, then has a variable that isn't inferred. It leaves them as they are if one has something that the candidate of the call would resolve.
+pub fn CheckerPtr.finishImproperPartials(c: check.CheckerPtr, x: syntax.CallPtr, ts: arena.Row<types.Type>, partials: arena.Row<check.SystemPtr>) -> bool needs { arena.Memory } {
+    if !partials.any_match({ s => s.improper() }) || partials.any_match({ s => s.has_postponed() }) { return false }
+    for s in partials.view() { s.finish() }
+    for i in 0..x.Args().len() {
+        if !check.isCallArg(x.Args().at(i)) { continue }
+        let t = ts.at(i)
+        for s in partials.view() { t = s.apply(t) }
+        if t.HasVars() || t.Has({ part => part.kind == .Invalid }) { return true }
+    }
+    false
+}
+
+/// Whether there are lambdas that aren't checked yet, collection literals or simple names to resolve.
+priv fn SystemPtr.has_postponed(s: check.SystemPtr) -> bool needs { arena.Memory } { s.lambdas().len() > 0 || s.csrAtoms().len() > 0 || s.clAtoms().len() > 0 }
+
+/// Whether nothing else would say what `v` is, either: neither a literal, a star nor a synthetic call.
+priv fn TvarPtr.is_open(v: check.TvarPtr) -> bool needs { arena.Memory } { !v.fixed() && v.lits().len() == 0 && !v.star() && !v.synth() && !v.selectUp() && !v.throwUp() }
+
+/// Whether the system has a variable that no proper type but its declared bounds constrains: the T of `of({ LambdaCollection() })`, whose lambda gives it only the variable of its call.
+priv fn SystemPtr.improper(s: check.SystemPtr) -> bool needs { arena.Memory } {
+    s.vars().any_match({ v => v.is_open() && !v.lower().any_match({ lower => s.proper(lower) }) && !v.upper().any_match({ upper => !is_bound(v.declUp(), upper) && s.proper(upper) }) })
+}
+
+/// Whether the system has a variable that nothing but its declared bounds constrains, and nothing that is resolved later could: the T of an `emptyList()` that is passed to an overloaded call without a candidate yet.
+priv fn SystemPtr.uninformed(s: check.SystemPtr) -> bool needs { arena.Memory } {
+    !s.has_postponed() && s.vars().any_match({ v => v.is_open() && v.lower().len() == 0 && !v.upper().any_match({ upper => !is_bound(v.declUp(), upper) }) })
+}

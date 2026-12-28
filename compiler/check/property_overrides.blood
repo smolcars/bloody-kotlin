@@ -1,0 +1,179 @@
+/// Checks the properties that a class overrides.
+namespace check
+
+/// A property that a class declares, or its constructor. It isn't an extension.
+@derive(Copy)
+struct OwnProperty {
+    p: types.VarSymPtr
+    is_override: bool
+    at: syntax.Pos
+    has_type_parameters: bool
+}
+
+/// The properties of the class `d`, those of its constructor first.
+fn own_properties(d: syntax.ClassDeclPtr) -> Vec<OwnProperty> needs { rt.Go } {
+    let found: Vec<OwnProperty> = []
+    for i in 0..d.CtorParams().len() {
+        let parameter = d.CtorParams().at(i)
+        // An annotation class's parameter has no property here.
+        if !parameter.PropSym().is_nil() { found.push(OwnProperty { p: parameter.PropSym(), is_override: parameter.Override(), at: parameter.P(), has_type_parameters: false }) }
+    }
+    for i in 0..d.Members().len() {
+        if syntax.node(d.Members().at(i)) is .PropDecl(p) && p.Recv().is_nil() {
+            found.push(OwnProperty { p: p.Sym(), is_override: p.Override(), at: p.P(), has_type_parameters: p.TypeParams().len() > 0 })
+        }
+    }
+    found
+}
+
+/// Checks the property `own` of the class `d` and those that it overrides, and notes the bridges it needs.
+fn CheckerPtr.check_property_override(c: check.CheckerPtr, d: syntax.ClassDeclPtr, own: OwnProperty) needs { rt.Go } {
+    let class = d.Sym()
+    let p = own.p
+    c.javaFieldWarnings(class, p, own.at)
+    if p.Private() && !own.is_override { return }
+    let overridden = c.overriddenProps(class, p)
+    if own.has_type_parameters && overridden.len() > 0 {
+        // Such a property overrides none, but clashes with them.
+        if own.is_override { c.report_conflict(own.at, "NOTHING_TO_OVERRIDE", "'%s' overrides nothing", p.Name()) }
+        c.report_about(own.at, "CONFLICTING_OVERLOADS", "conflicting overloads: %s %s", [rt.text(if p.Mutable() { "var" } else { "val" }), p.Name()])
+        return
+    }
+    c.check_property_modifier(d, own, overridden)
+    if !own.is_override { return }
+    let all_deprecated = !overridden.any_match({ o => !o.is_deprecated })
+    if overridden.len() > 0 && all_deprecated && !is_deprecated_property(p) { c.overrideDeprecation(own.at) }
+    // Each of these is reported once, for the nearest property.
+    let composable_at = if c.u().compose() { overridden.find_index({ o => o.composable != p.Composable() }) } else { -1i64 }
+    let lateinit_at = if p.Mutable() || check.lateinitVal(p) { -1i64 } else { overridden.find_index({ o => o.lateinitVal }) }
+    let is_final_reported = false
+    let is_setter_checked = false
+    // Of a value class, the instance methods: the others are static.
+    let getter = types.InstanceGetterJVM(p).concat(check.getterDesc(p))
+    let setter = if p.Mutable() && !p.SetterPrivate() { types.InstanceSetterJVM(p).concat(check.setterDesc(p)) } else { rt.Str.empty() }
+    for i in 0..overridden.len() {
+        let o = overridden.at(i)
+        if i == composable_at { c.report_other_composable(own) }
+        if i == lateinit_at { c.report_about(own.at, "LATEINIT_VAL_OVERRIDDEN_BY_VAL", "'lateinit val' property '%s' defined in '%s' cannot be overridden by 'val' property", [p.Name(), o.owner.DisplayName()]) }
+        if final_owner(class, o) is .Some(owner) {
+            if o.final || !is_final_reported { c.report_about(own.at, "OVERRIDING_FINAL_MEMBER", "'%s' in '%s' is final and cannot be overridden", [p.Name(), owner.DisplayName()]) }
+            // A Java class's accessors are final once.
+            is_final_reported = is_final_reported || !o.final || check.isJavaClass(o.owner)
+            continue
+        }
+        c.check_overridden_type(class, own, o, overridden)
+        c.check_property_visibility(own, o, mut is_setter_checked)
+        add_property_bridges(p, getter, setter, o)
+    }
+    mark_protected(p, overridden)
+}
+
+/// Checks that a property has the modifier `override` if it overrides something, and only then.
+priv fn CheckerPtr.check_property_modifier(c: check.CheckerPtr, d: syntax.ClassDeclPtr, own: OwnProperty, overridden: rt.Slice<check.SuperProp>) needs { rt.Go } {
+    let name = own.p.Name()
+    if overridden.len() > 0 {
+        if !own.is_override { c.report_about(own.at, "VIRTUAL_MEMBER_HIDDEN", "'%s' hides member of supertype '%s' and needs 'override' modifier", [name, overridden.at(0).owner.DisplayName()]) }
+    } else if !own.is_override {
+        // Nothing to check.
+    } else if (d.Enum() || d.EnumEntry()) && (name.is("name") || name.is("ordinal")) {
+        // The compiler doesn't declare Enum's own properties as members.
+        c.report_conflict(own.at, "OVERRIDING_FINAL_MEMBER", "'%s' in 'Enum' is final and cannot be overridden", name)
+    } else if has_invisible_member(d.Sym(), rt.text("prop ").concat(name)) {
+        c.report_about(own.at, "CANNOT_OVERRIDE_INVISIBLE_MEMBER", "'%s' has no access to '%s', so it cannot override it", [name, name])
+    } else if !c.errorSupers().get(d) {
+        c.report_conflict(own.at, "NOTHING_TO_OVERRIDE", "'%s' overrides nothing", name)
+    }
+}
+
+/// Reports a composable property that overrides one that isn't, or the other way round, at its getter.
+priv fn CheckerPtr.report_other_composable(c: check.CheckerPtr, own: OwnProperty) needs { rt.Go } {
+    let at = own.at
+    if syntax.node(own.p.Decl()) is .PropDecl(d) {
+        if !d.Getter().is_nil() { at = d.Getter().P() } else if d.AccessorP_Line() > 0 { at = d.AccessorP() }
+    }
+    let getter = rt.text("get(): ").concat(own.p.Type().String())
+    c.report_about(at, "CONFLICTING_OVERLOADS", "conflicting overloads:\n%s\n%s", [getter, getter])
+}
+
+/// The class in which the overridden property `o` is final: its own, or a Java superclass of `class` with a final accessor.
+priv fn final_owner(class: types.ClassSymPtr, o: check.SuperProp) -> Option<types.ClassSymPtr> needs { rt.Go } {
+    if o.final { return .Some(o.owner) }
+    let s = class.Super()
+    while !s.is_nil() {
+        if check.javaClass(s) && !s.FromKotlin() && s != o.owner && s.IsSubclassOf(o.owner) {
+            s.Ensure()
+            if has_final_method(s, o.getter) || has_final_method(s, o.setter) { return .Some(s) }
+        }
+        s = s.Super()
+    }
+    .None
+}
+
+priv fn has_final_method(class: types.ClassSymPtr, method: rt.Str) -> bool needs { rt.Go } {
+    let (access, is_declared) = class.JVMMethods().get2(method)
+    is_declared && !method.is_empty() && access & JVM_FINAL != 0 && access & JVM_STATIC == 0
+}
+
+/// Checks that a property has a type that fits the overridden one's `o`, and a setter if that has one.
+priv fn CheckerPtr.check_overridden_type(c: check.CheckerPtr, class: types.ClassSymPtr, own: OwnProperty, o: check.SuperProp, overridden: rt.Slice<check.SuperProp>) needs { rt.Go } {
+    let p = own.p
+    if o.mutable && !p.Mutable() {
+        c.report_conflict(own.at, "VAR_OVERRIDDEN_BY_VAL", "val-property cannot override var-property '%s'", p.Name())
+        return
+    }
+    let wanted = types.Subst_Apply(c.memberSubst(class.This(), o.owner), o.t)
+    if p.Type_K() == types.Invalid || wanted.K == types.Invalid { return }
+    // The accessors of a Java class between the two have a type of their own.
+    if overridden.any_match({ between => check.isJavaClass(between.owner) && between.owner != o.owner && between.owner.IsSubclassOf(o.owner) }) { return }
+    let fits = if o.mutable { c.sameType(p.Type(), wanted) } else { c.subtype(p.Type(), wanted) }
+    if fits { return }
+    if p.Mutable() {
+        c.report_conflict(own.at, "VAR_TYPE_MISMATCH_ON_OVERRIDE", "type of '%s' doesn't match the type of the overridden var-property", p.Name())
+    } else {
+        c.report_conflict(own.at, "PROPERTY_TYPE_MISMATCH_ON_OVERRIDE", "type of '%s' is not a subtype of the overridden property", p.Name())
+    }
+    c.keepOverrideError(p.Type(), wanted)
+}
+
+/// Checks the visibility of a property and its setter against that of the overridden property `o`.
+priv fn CheckerPtr.check_property_visibility(c: check.CheckerPtr, own: OwnProperty, o: check.SuperProp, mut is_setter_checked: bool) needs { rt.Go } {
+    let p = own.p
+    let (visibility, is_known) = check.declVisibility(p.Decl())
+    let (d, is_declared) = syntax.PropDeclPtr.narrow(p.Decl())
+    // One that inherits its visibility has it from another of the overridden ones.
+    if !o.inherits && is_known && check.explicitVisibility(p) {
+        c.check_visibility(own.at, p.Name(), o.vis, visibility, o.owner)
+    } else if !o.inherits && is_declared && !d.Explicit() && !is_setter_checked && d.SetterVisP_Line() > 0 {
+        // The setter can be more visible than the visibility that the property inherits.
+        is_setter_checked = true
+        if d.SetterVis() != o.vis && d.SetterVis() != syntax.Private && o.vis != syntax.Public {
+            c.report(d.SetterVisP(), "SETTER_VISIBILITY_INCONSISTENT_WITH_PROPERTY_VISIBILITY", "setter visibility must be the same or less permissive than property visibility")
+        }
+    }
+    if !is_declared || !o.mutable || !p.Mutable() || d.SetterVis() == syntax.Public || o.inheritsSetter { return }
+    let at = if !d.Setter().is_nil() { d.Setter().P() } else if d.Getter().is_nil() && d.AccessorP_Line() > 0 { d.AccessorP() } else { own.at }
+    c.check_visibility(at, p.Name(), o.setterVis, d.SetterVis(), o.owner)
+}
+
+/// Marks the properties without a visibility that override a protected one.
+pub fn CheckerPtr.markInheritedProtected(c: check.CheckerPtr) needs { rt.Go } {
+    for i in 0..c.classes().len() {
+        let d = c.classes().at(i)
+        let class = d.Sym()
+        if class.is_nil() { continue }
+        for own in own_properties(d) {
+            if !own.p.is_nil() && own.is_override && !check.explicitVisibility(own.p) { mark_protected(own.p, c.superProps(class, own.p.Name())) }
+        }
+        for k in 0..d.Members().len() {
+            if syntax.node(d.Members().at(k)) is .PropDecl(p) && !p.Recv().is_nil() && !p.Getter().is_nil() && !p.Getter().Sym().is_nil() {
+                check.markProtectedExt(p, c.overriddenExtProps(class, p.Name(), p.Getter().Sym()))
+            }
+        }
+    }
+}
+
+/// Marks a property without a visibility as protected if it overrides a protected one, and no public one.
+priv fn mark_protected(p: types.VarSymPtr, overridden: rt.Slice<check.SuperProp>) needs { rt.Go } {
+    let is_public = overridden.any_match({ o => o.vis == syntax.Public && !o.protected && !o.inherits })
+    if !is_public && overridden.any_match({ o => o.protected }) && !check.explicitVisibility(p) { p.set_InheritsProtected(true) }
+}

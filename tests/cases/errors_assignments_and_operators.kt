@@ -273,6 +273,7 @@ const val i2 = --1
 // CASE: var after a mismatched assignment
 // NAMES:
 // OTHER COLUMNS: Main.kt:8:7
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 fun f() {
     var x: Int? = 1
     x = "a"
@@ -284,6 +285,7 @@ fun f() {
 }
 // CASE: += on a var known to be null
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 fun f() {
     var x: Int? = 1
     x = null

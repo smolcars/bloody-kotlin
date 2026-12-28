@@ -53,7 +53,7 @@ fun test() {
 }
 // CASE: a generic reference in literals of overloads
 // NAMES: -XXLanguage:+CollectionLiterals
-// OTHER COLUMNS: Main.kt:15:21 Main.kt:15:23
+// OTHER COLUMNS: Main.kt:15:21
 class A {
     fun interface Sam { fun foo(): String }
     companion object { operator fun of(vararg sams: Sam): A = A() }
@@ -259,7 +259,7 @@ fun test() {
 }
 // CASE: a reference in a literal for a variable bounded by a function type
 // NAMES: -XXLanguage:+CollectionLiterals
-// OTHER COLUMNS: Main.kt:14:6 Main.kt:14:9
+// OTHER COLUMNS: Main.kt:14:6
 interface X
 interface Y
 object Z : X, Y
@@ -315,7 +315,6 @@ fun test(l: List<Int>) {
 }
 // CASE: collection literal elements
 // NAMES: -XXLanguage:+CollectionLiterals
-// OTHER COLUMNS: Main.kt:21:10
 interface X
 interface Y
 object Z : X, Y

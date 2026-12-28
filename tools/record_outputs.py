@@ -3,7 +3,7 @@
 
 The programs are tests/cases, those of compare_programs.py and compare_generated.py, and JetBrains' two suites. Each suite
 passes or fails as it does without a record. The record in FOLDER has the exit code, the messages and
-the class files of every compile. Compare two of them with tools/compare_records.py.
+the class files of every compile. Compare two of them with `proof compare-records`.
 
 For a build from another commit, --compiler takes it and --any-result ignores what it gets wrong.
 """
@@ -19,10 +19,9 @@ import sys
 import tempfile
 import time
 
-from apps.artifacts import COMPILER, ROOT, digest, git, verified_origin, workspace
+from apps.artifacts import COMPILER, ROOT, digest, git, test_environment, verified_origin, workspace
 from compare_kotlin import BASELINE, REPORTS, compare_reports, pinned_inputs, run_suite
 from compare_outputs import destination, read_tree, text
-from compare_packages import test_environment
 from compare_programs import CHECKS, PROGRAMS
 
 TOOLS = Path(__file__).resolve().parent

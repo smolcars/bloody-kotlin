@@ -14,7 +14,7 @@ translated from Go are native tests or programs now.
 [removed.tsv](../tests/baseline/removed.tsv) names what covers each.
 
 Keep the test temp directory and kotlinc fixture cache on a case-sensitive
-filesystem. The Compose program in `compare_programs.py` has `DefaultsKt$widened$1` and
+filesystem. The Compose program in `proof compare-programs` has `DefaultsKt$widened$1` and
 `DefaultsKt$Widened$1`, which collide elsewhere.
 
 ### JetBrains test data

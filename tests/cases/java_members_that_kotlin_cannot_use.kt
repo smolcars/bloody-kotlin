@@ -162,7 +162,6 @@ fun top(): Nested? = null
 private fun priv(): Nested? = null
 // CASE: smart cast to an invisible type
 // NAMES:
-// ONLY OURS: bar.kt:7:11: warning: RETURN_VALUE_NOT_USED
 // FILE: foo/PackagePrivateInterface.java
 package foo;
 interface PackagePrivateInterface {
@@ -223,7 +222,6 @@ class K : I
 fun t() { val i = I { it.length > 0 } }
 // CASE: nested class and static method
 // NAMES:
-// ONLY OURS: main.kt:6:13: warning: RETURN_VALUE_NOT_USED
 // FILE: W.java
 public class W {
     public static class E {

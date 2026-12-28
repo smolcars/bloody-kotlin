@@ -254,6 +254,7 @@ fun main() {}
 
 // CASE: objects whose type a file before theirs infers
 // NAMES:
+// OTHER COLUMNS: a.kt:10:18 a.kt:14:22 a.kt:6:18 a.kt:7:18
 // FILE: b.kt
 fun first() = A().f()
 fun second() = A().v.g()
@@ -284,6 +285,7 @@ fun top() = object : I {}
 
 // CASE: objects whose type a file after theirs reads
 // NAMES:
+// OTHER COLUMNS: a.kt:10:18 a.kt:14:22 a.kt:6:18 a.kt:7:18
 // FILE: a.kt
 open class A {
     open val p: Any = 1

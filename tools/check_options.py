@@ -4,9 +4,11 @@ import gzip
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
+import threading
 
 from apps.artifacts import COMPILER, ROOT, verified_origin, workspace
 
@@ -160,7 +162,7 @@ def options(o):
     for name in ("cpu", "memory"):
         o.same(f"{name} profile", gzip.decompress((o.dir / name).read_bytes())[:6].hex(), "0a0408011002")
     code, output = o.run("-version")
-    o.same("version", (code, output.startswith("kc dev Blood "), output.count("\n")), (0, True, 1))
+    o.same("version", (code, bool(re.fullmatch(r"kc dev Blood [\d.]+ (linux|darwin|windows)/(amd64|arm64)\n", output))), (0, True))
 
 
 def releases(o):
@@ -170,6 +172,8 @@ def releases(o):
                                     (["-Xjdk-release=1.8", "-jvm-target", "1.8"], 1, unknown),
                                     (["-Xjdk-release=28"], 1, "'-Xjdk-release=28' option is not supported by used JDK: ")):
         o.says(f"release {arguments}", o.run(*arguments, "-d", "out", *o.folder(source)), code, *parts)
+    code, output = o.run("-Xjdk-release=28", "-d", "out", *o.folder(source))
+    o.same("the JDK in the message", Path(output.strip().partition("used JDK: ")[2] or "missing").is_dir(), True)
     o.says("class files of 17", o.run("-Xjdk-release=17", "-d", "out", *o.folder("fun f() = 1\n")), 0)
     o.same("version of the class files", int.from_bytes((o.dir / "out/AKt.class").read_bytes()[6:8], "big"), 61)
 
@@ -257,6 +261,18 @@ def server(o):
     o.same("codes of the answers", (code, [(a["code"], a.get("exit", False)) for a in answers]), (0, [(0, False), (0, False), (1, False), (2, False), (1, True)]))
     for answer, part in zip(answers, ("", "", "b.kt\t1:12\terror\tINITIALIZER_TYPE_MISMATCH\t\ttype mismatch", "flag provided but not defined: -bogus", "not a directory")):
         o.same(f"answer with {part!r}", part in answer["out"] and bool(part) == bool(answer["out"]), True)
+    o.same("class file after the failure", (o.dir / "out/AKt.class").is_file(), True)
+    # A client waits for each answer before it writes the next request.
+    with subprocess.Popen([o.compiler, "-serve"], cwd=o.dir, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as serve:
+        stop = threading.Timer(60, serve.kill)
+        stop.start()
+        for request in (b'["-bogus"]\n', b'["-module-name", null, "-bogus"]\n', b"null\n"):
+            serve.stdin.write(request)
+            serve.stdin.flush()
+            o.same(f"answer to {request}", json.loads(serve.stdout.readline() or "{}").get("code"), 2)
+        serve.stdin.close()
+        o.same("end of the server", serve.wait(), 0)
+        stop.cancel()
     o.says("server with other arguments", o.run("-serve", "a.kt"), 2, "usage: kc -serve [-libraries N]")
     o.says("server with an unknown option", o.run("-serve", "-x"), 2, "flag provided but not defined: -x\nUsage of kc -serve:\n")
 

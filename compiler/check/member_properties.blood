@@ -1,0 +1,200 @@
+/// The property that a name means as a member of a class, among those that the class declares and inherits.
+namespace check
+
+/// The property `name` of an instance of `cls`. Private properties of its supertypes aren't its own.
+pub fn CheckerPtr.memberProp(c: check.CheckerPtr, cls: types.ClassSymPtr, name: rt.Str) -> types.VarSymPtr needs { rt.Go } { c.userProp1(cls, name, true, false) }
+
+/// `memberProp`, but also finds a property that is deprecated with level HIDDEN: code can't use it, yet it implements an interface's, for
+/// example.
+pub fn CheckerPtr.member_or_hidden_property(c: check.CheckerPtr, cls: types.ClassSymPtr, name: rt.Str) -> types.VarSymPtr needs { rt.Go } { c.userProp1(cls, name, true, true) }
+
+/// The property `name` of one of the program's classes, declared in `cls` or in a supertype, or nil. The one furthest down comes first.
+pub fn CheckerPtr.userProp(c: check.CheckerPtr, cls: types.ClassSymPtr, name: rt.Str) -> types.VarSymPtr needs { rt.Go } { c.userProp1(cls, name, false, false) }
+
+/// `userProp`, without those that `cls` doesn't inherit if `inherited`, and with hidden ones if `with_hidden`.
+pub fn CheckerPtr.userProp1(c: check.CheckerPtr, cls: types.ClassSymPtr, name: rt.Str, inherited: bool, with_hidden: bool) -> types.VarSymPtr needs { rt.Go } {
+    let p = c.declaredProp(cls, name, inherited, with_hidden)
+    // The accessors of a Java class are the property then: see javaProperty.
+    if !c.userPropOverride(cls, p).getter.is_nil() { return types.VarSymPtr {} }
+    // So is the getter beside a Java field that only its package sees.
+    if !p.is_nil() && p.PackagePrivate() && !c.propVisible(p) && c.has_java_getter(cls.This(), name) { return types.VarSymPtr {} }
+    let q = c.propAlt(p, if with_hidden { types.ClassSymPtr {} } else { cls })
+    if q != p || with_hidden || c.propAlt(p, types.ClassSymPtr {}) == p || c.propApplies(p) { return q }
+    // Only one that is hidden has its context arguments here.
+    types.VarSymPtr {}
+}
+
+/// `userProp1` for the property that the program declares, whether or not a Java class between it and `cls` overrides it. As in kotlinc,
+/// the class has one property of a name and its context parameters. If that is deprecated with level HIDDEN, those that it overrides or
+/// implements aren't found instead.
+pub fn CheckerPtr.declaredProp(c: check.CheckerPtr, cls: types.ClassSymPtr, name: rt.Str, inherited: bool, with_hidden: bool) -> types.VarSymPtr needs { rt.Go } {
+    let gone = rt.Slice<types.VarSymPtr> {}
+    let p = c.chosen_property(cls, name, inherited, gone)
+    if with_hidden || p.is_nil() || !c.has_hidden_property(cls, p) { return p }
+    loop {
+        // A Java class's field isn't one of those that stand for each other.
+        if p.is_nil() || p.Owner().is_nil() || p.Owner().External() { return p }
+        // Which may be an interface's, even if a superclass implements it.
+        let first = c.first_property(cls, cls, p, gone)
+        if first.is_nil() { first = p }
+        if !c.gives_way(first, cls) { return if c.gives_way(p, cls) { first } else { p } }
+        // It is hidden and stands for the class path's too: the code that reads it is refused.
+        if c.stands_for_library(cls, first) { return first }
+        gone = gone.push2(p, first)
+        p = c.chosen_property(cls, name, inherited, gone)
+    }
+}
+
+/// The property of `cls` with the name `name` that is read for those of its supertypes, or nil. The properties `gone` don't count, nor what
+/// they stand for.
+priv fn CheckerPtr.chosen_property(c: check.CheckerPtr, cls: types.ClassSymPtr, name: rt.Str, inherited: bool, gone: rt.Slice<types.VarSymPtr>) -> types.VarSymPtr needs { rt.Go } {
+    // The first that the code can see, or else the first: a private one of a superclass gives way to an interface's.
+    let chosen = types.VarSymPtr {}
+    let hidden = types.VarSymPtr {}
+    cls.Supertypes({ s =>
+        let p = if s.External() { s.JavaFields().get(name) } else { c.property_beside(s.Prop(name), gone, cls) }
+        let goes_on = true
+        if p.is_nil() || inherited && check.propNotInherited(p, cls) {
+        } else if !chosen.is_nil() {
+            let choice = c.further_property(cls, name, chosen, p)
+            if !(choice is .Keep) { chosen = p }
+            goes_on = !(choice is .TakeAndStop)
+        } else if c.propVisible(p) {
+            chosen = p
+            goes_on = !is_last_choice(cls, p)
+        } else if hidden.is_nil() {
+            hidden = p
+        }
+        goes_on
+    })
+    if chosen.is_nil() { chosen = hidden }
+    let is_open = !chosen.is_nil() && chosen.Abstract() && !chosen.Owner().is_nil() && chosen.Owner().Interface() && !cls.Interface()
+    if is_open { c.property_of_superclass(cls, name, gone, chosen) } else { chosen }
+}
+
+/// Whether no other supertype of `cls` has to be asked once `p` is found.
+priv fn is_last_choice(cls: types.ClassSymPtr, p: types.VarSymPtr) -> bool needs { rt.Go } {
+    let owner = p.Owner()
+    owner.is_nil() || owner == cls || owner.External() || p.Mutable() && !owner.Interface()
+}
+
+/// What a property of one more supertype does to the one that is chosen already.
+@derive(Copy)
+priv enum FurtherProperty {
+    Keep
+    Take
+    TakeAndStop
+}
+
+/// Whether `p` is read instead of `chosen`, which comes from an earlier supertype of `cls`.
+priv fn CheckerPtr.further_property(c: check.CheckerPtr, cls: types.ClassSymPtr, name: rt.Str, chosen: types.VarSymPtr, p: types.VarSymPtr) -> FurtherProperty needs { rt.Go } {
+    // One that overrides it: B's x in class C : A, B with interface B : A.
+    if c.is_property_below(cls, chosen, p) && !c.has_unchecked_conflict(cls, name, p.Owner()) { return .Take }
+    if p.Owner().is_nil() || chosen.Owner().is_nil() || chosen.Mutable() || !c.propVisible(p) { return .Keep }
+    if chosen.Owner().IsSubclassOf(p.Owner()) || p.Owner().IsSubclassOf(chosen.Owner()) { return .Keep }
+    // A val and a var of unrelated supertypes: C's x of A's abstract val x and B's var x is a var.
+    if p.Mutable() { return if p.Owner().Interface() { .Take } else { .TakeAndStop } }
+    // Of two abstract vals, the one with the more specific type: D's x of A's val x: CharSequence and C's val x: String is a String.
+    let is_comparable = chosen.Abstract() && p.Abstract() && !chosen.Type().HasParams() && !p.Type().HasParams()
+    if is_comparable && c.subtype(p.Type(), chosen.Type()) && !c.subtype(chosen.Type(), p.Type()) { .Take } else { .Keep }
+}
+
+/// Whether `p` belongs to a supertype of `cls` that is below the one of `chosen` and has the same context parameters.
+priv fn CheckerPtr.is_property_below(c: check.CheckerPtr, cls: types.ClassSymPtr, chosen: types.VarSymPtr, p: types.VarSymPtr) -> bool needs { rt.Go } {
+    if p.Owner().is_nil() || p.Owner() == chosen.Owner() || !p.Owner().IsSubclassOf(chosen.Owner()) { return false }
+    if !p.Alt().is_nil() || !chosen.Alt().is_nil() || check.propNotInherited(p, cls) || !c.propVisible(p) { return false }
+    if p.Contexts().len() == 0 && chosen.Contexts().len() == 0 { return true }
+    c.sameContextsIn(p.Contexts(), c.memberSubst(cls.This(), p.Owner()), chosen.Contexts(), c.memberSubst(cls.This(), chosen.Owner()))
+}
+
+/// The property that is read for `abstract_`, one of an interface: a superclass of `cls`, also one of the class path, may implement it. Nil
+/// if a library's does.
+priv fn CheckerPtr.property_of_superclass(c: check.CheckerPtr, cls: types.ClassSymPtr, name: rt.Str, gone: rt.Slice<types.VarSymPtr>, abstract_: types.VarSymPtr) -> types.VarSymPtr needs { rt.Go } {
+    let s = cls.Super()
+    while !s.is_nil() {
+        let p = c.propLike(cls, c.property_beside(s.Prop(name), gone, cls), abstract_.Contexts(), abstract_.Owner())
+        let of_library = c.kpropLike(cls, s.KProps().get(name), abstract_.Contexts(), abstract_.Owner())
+        if !s.External() && !p.is_nil() && !check.propNotInherited(p, cls) && c.propVisible(p) {
+            return if !p.Abstract() && (p.Mutable() || !abstract_.Mutable()) { p } else { abstract_ }
+        }
+        if !of_library.is_nil() { return if c.implementsProp(of_library, abstract_.Mutable()) { types.VarSymPtr {} } else { abstract_ } }
+        s = s.Super()
+    }
+    abstract_
+}
+
+/// Whether `cls` inherits a property `name` that has nothing to do with the one of `owner`, but `inheritedPropGroups` leaves the name
+/// out. Then the property of `owner` doesn't take the place of the one that it overrides, so that an abstract one still is an error.
+/// shortcut: also if the class is valid, as with a library's interface that extends no other. Until the checks of inherited members
+/// look at properties of libraries and tell them apart by their context parameters.
+priv fn CheckerPtr.has_unchecked_conflict(c: check.CheckerPtr, cls: types.ClassSymPtr, name: rt.Str, owner: types.ClassSymPtr) -> bool needs { rt.Go } {
+    let properties = c.superProps(cls, name)
+    let has_other = properties.any_match({ o => o.ctx.len() == 0 && o.vis != syntax.Private && !o.owner.IsSubclassOf(owner) && !owner.IsSubclassOf(o.owner) })
+    has_other && properties.any_match({ o => o.owner.External() && o.java.is_nil() || o.ctx.len() > 0 || o.vis == syntax.Private })
+}
+
+/// Whether `cls` has a property `name` of any kind: one of the program, a Kotlin one of the class path, or a Java getter.
+pub fn CheckerPtr.hasProp(c: check.CheckerPtr, cls: types.ClassSymPtr, name: rt.Str) -> bool needs { rt.Go } {
+    if !c.userProp(cls, name).is_nil() { return true }
+    let found = false
+    cls.Supertypes({ s =>
+        found = !s.KProps().get(name).is_nil()
+        !found
+    })
+    if found || name.is("length") && c.isCharSequence(cls) || name.is("size") && c.hasSize(cls) { return true }
+    if (name.is("name") || name.is("ordinal")) && c.isSubclassOf(cls, rt.text("java/lang/Enum")) { return true }
+    // A capitalized name, as TimeZone, is a class: the property for getTimeZone() is timeZone.
+    let (first, _) = rt.Str.first_rune(name)
+    if unicode.UPPER.contains(first) || c.javaMethods(cls, types.GetterName(name)).len() == 0 { return false }
+    // Only a Java method without parameters is a getter: a Kotlin getString() or a Java getString(int) leaves string to R.string.
+    let errors = c.errs().len()
+    let (_, is_property) = c.javaProperty1(syntax.MemberPtr.new_(syntax.Member { Name: name }), types.ClassType(cls), true)
+    c.set_errs(c.errs().sub(0, errors))
+    is_property
+}
+
+/// Whether `cls` has a Java getter for the property `name` that the code can see. It is read where a field of that name can't be seen.
+pub fn CheckerPtr.hasGetter(c: check.CheckerPtr, cls: types.ClassSymPtr, name: rt.Str) -> bool needs { rt.Go } { c.has_java_getter(types.ClassType(cls), name) }
+
+priv fn CheckerPtr.has_java_getter(c: check.CheckerPtr, of: types.Type, name: rt.Str) -> bool needs { rt.Go } {
+    let errors = c.errs().len()
+    let (_, is_property) = c.javaProperty(syntax.MemberPtr.new_(syntax.Member { Name: name }), of)
+    c.set_errs(c.errs().sub(0, errors))
+    is_property
+}
+
+/// The public instance field `name` of a Java class or its superclasses, which Kotlin sees as a property. Nil if there is none.
+pub fn instanceField(cls: types.ClassSymPtr, name: rt.Str) -> types.VarSymPtr needs { rt.Go } {
+    let s = cls
+    while !s.is_nil() {
+        s.Ensure()
+        let field = s.JavaFields().get(name)
+        if !field.is_nil() { return field }
+        s = s.Super()
+    }
+    types.VarSymPtr {}
+}
+
+/// Whether the code can see `field`, an instance field of a Java class, or nil. Subclasses see a protected one. Others call a getter of that
+/// name, if there is one: Calendar's getTime() for calendar.time.
+pub fn CheckerPtr.visibleField(c: check.CheckerPtr, field: types.VarSymPtr) -> bool needs { rt.Go } {
+    if field.is_nil() { return false }
+    if field.CompanionBlock() { return c.propVisible(field) }
+    let owner = field.Owner()
+    (!field.Protected() || c.seesProtected(owner) || c.javaPackage(owner)) && (!field.PackagePrivate() || c.samePackage(owner))
+}
+
+/// The functions among `functions`, members of the class `on`, that the code can use. `on` is nil for a call with `super`. It doesn't have
+/// the private members of its supertypes, unless one of the classes `also` has them: that of a variable's declared type before a smart cast.
+pub fn CheckerPtr.accessible(c: check.CheckerPtr, on: types.ClassSymPtr, functions: rt.Slice<types.FunSymPtr>, also: rt.Slice<types.ClassSymPtr>) -> rt.Slice<types.FunSymPtr> needs { rt.Go } {
+    if !functions.any_match({ f => !c.is_accessible(on, f, also) }) { return functions }
+    let usable = rt.Slice<types.FunSymPtr> {}
+    for i in 0..functions.len() {
+        if c.is_accessible(on, functions.at(i), also) { usable = usable.push(functions.at(i)) }
+    }
+    usable
+}
+
+priv fn CheckerPtr.is_accessible(c: check.CheckerPtr, on: types.ClassSymPtr, f: types.FunSymPtr, also: rt.Slice<types.ClassSymPtr>) -> bool needs { rt.Go } {
+    c.funVisible(f) && (!check.notInherited(f, on) || also.any_match({ class => !class.is_nil() && !check.notInherited(f, class) }))
+}

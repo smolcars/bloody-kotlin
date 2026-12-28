@@ -1,7 +1,7 @@
 // PLUGIN: compose
 // Composable members of local classes and object expressions run every time,
 // members of all other classes are skipped when nothing they get has changed. So is a lambda
-// that is converted to a fun interface.
+// that is converted to a fun interface, unless a variable that it uses has changed.
 import androidx.compose.runtime.*
 import kotlinx.coroutines.*
 class Nodes : AbstractApplier<Unit>(Unit) {
@@ -40,13 +40,16 @@ fun ordinary(n: Int): Shown = object : Shown { @Composable override fun Show(k: 
 fun interface Convertible { @Composable fun Show(k: Int) }
 @Composable fun converted(n: Int) { val c = Convertible { k -> println("converted $k") }; c.Show(1); Convertible { println("captures $n") }.Show(1) }
 @Composable fun Taking(c: Convertible) { c.Show(2) }
+fun make(n: Int) = Convertible { println("made $n") }
+class Holder(val n: Int) { @Composable fun argument(m: Int) { Convertible { println("argument $m") }.Show(1) }; @Composable fun own() { Convertible { println("own $n") }.Show(1) } }
+@Composable fun passing(n: Int) { Taking { println("passed $n $it") } }
 @Composable fun taken() { Taking { println("taken $it"); val o = object { @Composable fun Show() { println("in taken") } }; o.Show() } }
 enum class Entry : Shown { A { @Composable override fun Show(k: Int) { println("entry") } } }
 object Single : Shown { @Composable override fun Show(k: Int) { println("object") } }
 class Outer { inner class In : Shown { @Composable override fun Show(k: Int) { println("in") } }; companion object { @Composable fun Show(k: Int) { println("companion") } } }
 @Composable fun Screen() {
     val n = on.value
-    remembered(n).Show(1); ordinary(n).Show(1); local(n).Show(1); inner(n).Show(1); defaults(n).Show(); kept(n); early(n); content(n); deeper(n); converted(n); taken()
+    remembered(n).Show(1); ordinary(n).Show(1); local(n).Show(1); inner(n).Show(1); defaults(n).Show(); kept(n); early(n); content(n); deeper(n); converted(n); taken(); passing(n); make(n).Show(1); Holder(n).argument(n); Holder(n).own()
     val o = remember { Outer() }; Entry.A.Show(1); Single.Show(1); o.In().Show(1); Outer.Show(1)
 }
 fun main() { go() }

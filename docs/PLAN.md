@@ -622,12 +622,6 @@ that returns one. None has a fix planned yet.
   erased type (row 14: one definition of "overrides"):
   - `context(xs: List<String>) fun f()` and one with `List<Int>` that an
     interface below adds. Only the second is found.
-  - With `-jvm-default=disable`, `fun f(xs: List<Int>)` in an interface without a
-    body keeps a class from calling the body of `f(xs: List<String>)`. Calls of
-    it fail.
-  - With `-jvm-default=disable`, a plain property that an interface makes abstract
-    again is accepted beside one of the same name with context parameters, and
-    calls of it fail.
 - With `-jvm-default=disable`, the body of an interface's property also counts for
   a library's interface that has nothing to do with it (row 14).
 - `listOf(object : () -> String { ... }, { "b" })` where a `List<() -> String>`

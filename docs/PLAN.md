@@ -182,7 +182,6 @@ package. CI fails when a package gets more of them, unless others lose as many.
    | `types`, `parallel.Answer` | The body of an inline function, or an error | Library packages |
    | `host`, `files`, `disk`, `archive`, `failures`, `syntax`, `psi`, `inline` | Errors, most of them in tests | Library packages |
    | `driver` | Errors in tests | Driver |
-   | `parallel.Pool` | What is used again | Runtime |
 
 7. [x] Deferred calls, together with panics. A panic ends the process, or in
    code generation the compile, without running what was deferred. Nothing

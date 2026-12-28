@@ -231,8 +231,14 @@ that returns one. None has a fix planned yet.
 - `run { if (c) { s = null; error("") } }` ends the smart cast of `s`, though no way
   past it assigns `s`. So does `p?.let { if (c) return@let; s = null; return }`.
   kotlinc keeps it.
-- After `later { s = "a" }`, whose lambda may run at any time, `if (s != null)` smart
-  casts `s`. JetBrains' doesn't, though every value that `s` gets there is a `String`.
+- An assignment in a lambda that runs in place and gives an `if`, `?:` or `try` its
+  value isn't always seen by kotlinc: it keeps the smart cast of `s` after
+  `if (s == null) return else run { s = null; 1 }`, `noInt() ?: run { s = null; 1 }` and
+  `try { run { s = null; 1 } } finally { }`, and that of `n.next` after `run { n = other }`
+  in a loop. Ours refuses to use them, as `s` can be null then.
+- `s?.equals(if (c) { s = "a"; "b" } else "d") == true` says for kotlinc that `s` isn't
+  null, and `val ok = (if (c) { n = other; true } else b) && n.next != null` that
+  `n.next` isn't where `ok` is true. Ours refuses both.
 - The setter of a property of an object expression isn't searched for the variables
   that it assigns, so a loop around the object may keep their smart casts.
 - kotlinc keeps the smart casts of `n` at a `break` that runs

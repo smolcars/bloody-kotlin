@@ -7,6 +7,8 @@ class Node(val value: Int, val next: Node?)
 @OptIn(ExperimentalContracts::class) fun needs(x: Any?, y: Any?): Int { contract { returns() implies (x != null) }; return x!!.hashCode() }
 @OptIn(ExperimentalContracts::class) fun isThere(x: Any?, y: Any?): Boolean { contract { returns(true) implies (x != null) }; return x != null }
 fun two(a: Any?, b: Any?) = 1
+@OptIn(ExperimentalContracts::class) fun both(c: Boolean, d: Boolean) { contract { returns() implies (c && d) }; if (!c || !d) throw IllegalStateException() }
+fun later(f: () -> Any?) = 1
 fun byContract(first: Int?) { var i = first; myRequire(i != null && i++ > 0); println(i + 1) }
 fun readByContract(next: () -> String?) { var line: String? = null; myRequire(next().also { line = it } != null && line != null); println(line.length) }
 fun ifByContract(first: Int?) { var i = first; if (yes(i != null && i++ > 0)) println(i + 1) }
@@ -49,7 +51,18 @@ fun requiredProperty(first: Node, other: Node) { var n = first; requireNotNull(n
 fun requiredWithLaterLambda(first: String?) { var s = first; myRequireLater(s != null) { s = "later" }; println(s.length) }
 fun assignedAfterRun(first: String?, c: Boolean) { var s = first; two(run { s = null; 1 }, if (c) { s = "abc"; 1 } else { s = "x"; 2 }); println(s.length) }
 fun castAfterFinishedRun(first: String?) { var s = first; two(run { s = "abcd"; 1 }.hashCode(), s as String); println(s.length) }
+fun bothAfterBranch(first: String?, c: Boolean) { var s = first; both(if (c) { s = "both"; true } else true, s != null); println(s.length) }
+fun jumpBeforeFitting(first: String?, c: Boolean) { var s = first; two(if (s == null) return else 2, if (c) { s = "fits"; 1 } else 2); println(s.length) }
+fun jumpAfterFinishedRun(first: String?) { var s = first; two(run { s = "run"; 1 }.hashCode(), if (s == null) return else 2); println(s.length) }
+fun messageKnows(first: String?) { var s = first; requireNotNull(s as Any) { s.length }; println(s.length) }
+fun checkInLoopAfterLater(first: String?) { var s = first; for (i in 1..2) { later { s = "loop" }; if (s != null) println(s.length) }; if (s != null) println(s.length) }
+fun checkOfValueAfterLater(first: String?) { var s = first; later { s = "later" }; s = first?.trim(); if (s != null) println(s.length) }
+fun checkInLater(first: String?) { var s = first; later { s = "in"; later { if (s != null) println(s.length) } }; val t = s; if (t != null) println(t.length) }
+fun checkedBeforeLater(first: String?) { var s = first; if (s != null) { later { s = "before" }; s!!; println(s.length) } }
+fun checkAfterForEach(first: String?) { var s = first; listOf(1).forEach { s = "each" }; if (s != null) println(s.length) }
 fun main() {
+    for (s in listOf(null, "a")) { checkInLoopAfterLater(s); checkOfValueAfterLater(s); checkInLater(s); checkedBeforeLater(s); checkAfterForEach(s); jumpBeforeFitting(s, true); jumpBeforeFitting(s, false); jumpAfterFinishedRun(s) }
+    bothAfterBranch("a", true); bothAfterBranch("a", false); messageKnows("a")
     for (c in listOf(true, false)) { neededBefore("a", c); isThereBefore("ab", c); assignedAfterRun("a", c) }
     isThereBefore(null, false); requiredProperty(Node(1, Node(2, null)), Node(3, null)); requiredWithLaterLambda("a"); castAfterFinishedRun(null)
     for (i in listOf(null, -1, 0, 1, 7)) { isTrue(i); trueIs(i); isNotFalse(i); notIsFalse(i); notByName(i); whenOfIt(i) }

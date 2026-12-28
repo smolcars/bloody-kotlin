@@ -10,6 +10,9 @@ class Checker {
 class Node(val value: Int, val next: Node?)
 @OptIn(ExperimentalContracts::class) fun myRequire(c: Boolean, x: Any?) { contract { returns() implies c }; if (!c) throw IllegalStateException() }
 fun two(a: Any?, b: Any?) = 1
+@OptIn(ExperimentalContracts::class) fun needsLast(x: Any?, y: Any?) { contract { returns() implies (y != null) }; y!! }
+@OptIn(ExperimentalContracts::class) fun both(c: Boolean, d: Boolean) { contract { returns() implies (c && d) }; if (!c || !d) throw IllegalStateException() }
+fun later(f: () -> Any?) = 1
 fun nextRequired(first: Node) { var n = first; n = requireNotNull(n.next)
     println(n.next.value) }
 fun nextCast(first: Node) { var n = first; n = n.next as Node
@@ -105,4 +108,32 @@ fun requiredPropertyWithMessage(first: Node) { var n = first; require(n.next != 
     println(n.next.value) }
 fun requiredValueWithMessage(first: String?) { var s = first; requireNotNull(s) { s = null; "none" }
     println(s.length) }
+fun lastAfterRun(first: Node?) { var n = first; needsLast(run { n = null; 1 }, n?.next)
+    println(n.value) }
+fun lastOfPathAfterRun(first: Node) { var n = first; needsLast(run { n = Node(1, null); 1 }, n.next?.next)
+    println(n.next.value) }
+fun bothAfterRun(first: String?, c: Boolean) { var s = first; both(run { s = null; c }, s != null)
+    println(s.length) }
+fun jumpAfterRun(first: String?) { var s = first; two(run { s = null; 1 }, if (s == null) return else 2)
+    println(s.length) }
+fun jumpAfterFittingRun(first: String?) { var s = first; two(run { s = "a"; 1 }, if (s == null) return else 2)
+    println(s.length) }
+fun jumpInNestedCall(first: String?) { var s = first; two(run { s = null; 1 }, two(if (s == null) return else 2, 1))
+    println(s.length) }
+fun jumpBeforeAssignment(first: String?, c: Boolean) { var s = first; two(if (s == null) return else 2, if (c) { s = null; 1 } else 2)
+    println(s.length) }
+fun jumpOfPathAfterRun(first: Node) { var n = first; two(run { n = Node(1, null); 1 }, if (n.next == null) return else 2)
+    println(n.next.value) }
+fun castWithFittingMessage(first: String?) { var s = first; requireNotNull(s as Any) { s = "a"; 2 }
+    println(s.length) }
+fun checkAfterLater(first: String?) { var s = first; later { s = "a" }
+    if (s != null) println(s.length) }
+fun assertedAfterLater(first: String?) { var s = first; two(later { s = "a" }, s!!)
+    println(s.length) }
+fun checkAfterLocalFunction(first: String?) { var s = first; fun change() { s = "a" }; change()
+    if (s != null) println(s.length) }
+fun checkAfterObject(first: Any?) { var s = first; val o = object { fun change() { s = "a" } }; o.change()
+    if (s is String) println(s.length) }
+fun checkAfterLaterInRun(first: String?) { var s = first; run { later { s = "a" } }
+    if (s != null) println(s.length) }
 fun main() {}

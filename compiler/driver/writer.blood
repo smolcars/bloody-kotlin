@@ -1,0 +1,89 @@
+/// Class files on their way to the output folder. Several threads write at the same time.
+namespace driver
+
+@derive(Copy)
+pub struct ClassWriter {
+    /// The version of the class files.
+    major: u16
+    output: rt.Str
+    /// The files that are there already, empty.
+    ahead: Ahead
+    lock: rt.shared.Mutex
+    /// Behind the lock.
+    state: arena.Ref<Written>
+    nanos: rt.shared.Counter
+    count: rt.shared.Counter
+}
+
+@derive(Copy)
+struct Written {
+    /// The classes' internal names, and the paths of their files.
+    names: rt.Slice<rt.Str>
+    paths: rt.Slice<rt.Str>
+    /// The folders that are there.
+    folders: arena.Table<rt.Str, bool>
+    failures: arena.Row<failures.Failure>
+}
+
+fn ClassWriter.new(output: rt.Str, major: u16, ahead: Ahead) -> ClassWriter needs { rt.Go } {
+    ClassWriter {
+        major, output, ahead, lock: rt.shared.Mutex.new(), nanos: rt.shared.Counter.new(), count: rt.shared.Counter.new(),
+        state: arena.Ref.new(Written {
+            names: rt.Slice.nil<rt.Str>(), paths: rt.Slice.nil<rt.Str>(), folders: arena.Table.new<rt.Str, bool>(), failures: arena.Row.of<failures.Failure>([]),
+        }),
+    }
+}
+
+/// Writes the class file of a class with its internal name. A name whose file wouldn't be in the output folder is a
+/// failure, and nothing is written for it. Failures stay with the writer.
+pub fn ClassWriter.write(w: ClassWriter, name: rt.Str, data: rt.Slice<u8>) needs { rt.Go } {
+    let path = class_path(w.output, name) catch { e => return w.failed(e) }
+    let folder = rt.paths.host().dir(path)
+    w.lock.lock()
+    let there = w.state.update({ s =>
+        s.names = s.names.push(name)
+        s.paths = s.paths.push(path)
+        s.folders.get(folder)
+    })
+    w.lock.unlock()
+    let bytes = classfile.with_major(arena.Bytes.lasting(data.raw()), w.major)
+    let start = rt.clock.now()
+    w.store(path, folder, there, bytes.view()) catch { e => w.failed(failures.Failure.joined([e.message()])) }
+    let _ = w.nanos.add(rt.clock.elapsed(start))
+    let _ = w.count.add(1)
+}
+
+priv fn ClassWriter.store(w: ClassWriter, path: rt.Str, folder: rt.Str, there: bool, bytes: [u8]) needs { rt.Go } fails { disk.Error } {
+    if !there {
+        disk.make_folders(folder.raw())?
+        w.lock.lock()
+        w.state.get().folders.set(folder, true)
+        w.lock.unlock()
+    }
+    disk.write(path.raw(), bytes)?
+}
+
+priv fn ClassWriter.failed(w: ClassWriter, failure: failures.Failure) needs { rt.Go } {
+    w.lock.lock()
+    w.state.update({ s => s.failures.push(failure) })
+    w.lock.unlock()
+}
+
+/// Removes the files created ahead that weren't written. All writes must be done. Returns their failures.
+pub fn ClassWriter.finish(w: ClassWriter) -> Vec<failures.Failure> needs { rt.Go } {
+    let written = w.state.get()
+    w.ahead.finish(written.paths)
+    written.failures.view().to_vec()
+}
+
+/// The path of the class file of a class with its internal name (a/b/C) in the output folder. The segments of the name
+/// can't be empty, "." or "..", and it can't have a backslash, a separator on Windows: such a name, of a declaration in
+/// backticks or of a method read from the class path, would put the file outside.
+pub fn class_path(output: rt.Str, name: rt.Str) -> rt.Str needs { rt.Go } fails { failures.Failure } {
+    let host = rt.paths.host()
+    let is_safe = !name.raw().any({ c => c == '\\' }) && !disk.parts(name.raw(), '/').any({ part => part.is_empty() || part == b"." || part == b".." || disk.is_reserved(part) })
+    if !is_safe {
+        fail failures.Failure.joined([b"can't write class ", rt.quoted.text(name).raw(), b": its name would put its file outside ", output.raw()])
+    }
+    host.join([output, host.from_slash(name).concat(rt.text(".class"))])
+}

@@ -1,0 +1,125 @@
+/// What a variable is smart cast to when a value is assigned to it, and values that a projection of the target's receiver keeps out
+namespace check
+
+/// The type of a value `x` of type `t` that is assigned to `v`. As in K2, one that takes its type from what is expected is of v's type.
+fn type_as_expected(v: types.VarSymPtr, x: syntax.Node, t: types.Type) -> types.Type needs { rt.Go } {
+    if !takes_expected_type(x) { return t }
+    // `x = a ?: b` is a call whose result is `@Exact`: x is smart cast only to not null, if b can't be null. A platform type stays, as K2 knows Java constants not to be null.
+    if !(syntax.node(check.unchecked(x)) is .Binary(_)) { return v.Type() }
+    if t.P { t } else if t.K != types.Invalid && !types.MayBeNull(t) { v.Type().NonNull() } else { v.Type() }
+}
+
+/// Whether the value takes the type that is expected instead of its own, as K2 infers it: an elvis `a ?: b`, unless b is of type Nothing, or a call of a generic function whose
+/// result is annotated with `@kotlin.internal.Exact`.
+priv fn takes_expected_type(x: syntax.Node) -> bool needs { rt.Go } {
+    match syntax.node(check.unchecked(x)) {
+        .Binary(elvis) => {
+            if elvis.Op() != syntax.ELVIS || elvis.Y().is_nil() { return false }
+            let right = syntax.node(elvis.Y()).Type()
+            right.K != types.Nothing && right.K != types.Invalid
+        }
+        .Call(call) => {
+            if call.Sym().is_nil() || call.Sym().TypeParams().len() == 0 { return false }
+            syntax.node(call.Sym().Decl()) is .FunDecl(d) && !d.Ret().is_nil() && d.Ret().Exact()
+        }
+        _ => false
+    }
+}
+
+/// What a variable of the function type `t` is smart cast to when a callable reference is assigned to it, or an `if` or `when` whose branches all are one. K2 types a reference by its
+/// callable, not by what is expected: `t` with the result that the callable returns, String for the `::f` of a `f(): String` in a `() -> CharSequence`. Other values keep `t`.
+fn CheckerPtr.type_of_assigned_reference(c: check.CheckerPtr, x: syntax.Node, t: types.Type) -> types.Type needs { rt.Go } {
+    if !t.IsFunc() || t.N { return t }
+    let .Some(returned) = c.result_of_references(x) else { return t }
+    let last = types.ArgsPtr.Len(t.A) - 1
+    let old = types.ArgsPtr.Get(t.A, last)
+    if returned.K == types.Invalid || types.Type.same(returned, old.T) || !c.subtype(returned, old.T) { return t }
+    let arguments = types.ArgsPtr.List(t.A).duplicate()
+    arguments.set(last, types.Arg { T: returned, ..old })
+    types.Type { E: t.E, X: t.X, ..types.GenericType(t.C, arguments) }
+}
+
+/// What the callable of the reference `x` returns, or those of all branches of an `if` or `when` together. None if `x` isn't one.
+priv fn CheckerPtr.result_of_references(c: check.CheckerPtr, x: syntax.Node) -> Option<types.Type> needs { rt.Go } {
+    let blocks = rt.Slice<syntax.BlockPtr> {}
+    match syntax.node(check.unchecked(x)) {
+        .Lambda(reference) => {
+            if reference.Ref().is_nil() || !reference.KProp().is_nil() && !reference.T().IsFunc() || reference.Body().is_nil() { return .None }
+            return .Some(reference.Body().T())
+        }
+        .If(condition) => {
+            if condition.Else().is_nil() { return .None }
+            blocks = rt.slice_of([condition.Then(), condition.Else()])
+        }
+        .When(selection) => { for i in 0..selection.Branches().len() { blocks = blocks.push(selection.Branches().at(i).Body()) } }
+        _ => {}
+    }
+    let all: Option<types.Type> = .None
+    for i in 0..blocks.len() {
+        let block = blocks.at(i)
+        if block.is_nil() || block.Stmts().len() != 1 { return .None }
+        let .ExprStmt(statement) = syntax.node(block.Stmts().at(0)) else { return .None }
+        let .Some(returned) = c.result_of_references(statement.X()) else { return .None }
+        if all is .Some(before) {
+            let (joined, is_joined) = c.join(before, returned)
+            if !is_joined { return .None }
+            all = .Some(joined)
+        } else { all = .Some(returned) }
+    }
+    all
+}
+
+/// What the local `v` is smart cast to after an assignment of a value of type `t` that was reported because it doesn't fit: as in K2 the intersection of both types, if there is one, so
+/// that `x = "a"` of an `x: Int?` may be followed by `x.length` and `x.inc()`.
+fn CheckerPtr.type_after_mismatch(c: check.CheckerPtr, v: types.VarSymPtr, t: types.Type) -> types.Type needs { rt.Go } {
+    if t.K == types.Invalid || t.K == types.Null || t.K == types.Nothing || c.subtype(t, v.Type()) { return t }
+    let (both, is_possible) = c.narrowedIntersection(v.Type(), t)
+    if is_possible { both } else { t }
+}
+
+/// Reports a value of type `t` that a property can't be set to through a star-projected receiver. An invariant argument of the property's type that is the star's capture is one that
+/// only Nothing fits: `t.v = t` for a `var v: Tr<T>` of a `Tr<*>`. That goes for a Java field and for the parameter of a Java setter too.
+fn CheckerPtr.refuse_projected_write(c: check.CheckerPtr, target: syntax.Node, t: types.Type) needs { rt.Go } {
+    let .Member(x) = syntax.node(target) else { return }
+    if x.X().is_nil() || t.K == types.Null { return }
+    let (declared, owner) = if !x.Prop().is_nil() { (x.Prop().Type(), x.Prop().Owner()) } else if !x.Field().is_nil() { (x.Field().Type(), x.Field().Owner()) } else {
+        if x.Getter().is_nil() || x.Setter().is_nil() || x.Setter().Ext() || x.Setter().Params().len() != 1 { return }
+        (x.Setter().Params().at(0).Type(), x.Setter().Owner())
+    }
+    let receiver = syntax.node(x.X()).Type().NonNull()
+    let property = declared.NonNull()
+    if receiver.K != types.Class || receiver.A.is_nil() || property.K != types.Class || property.A.is_nil() || owner.is_nil() { return }
+    if types.ClassSymPtr.External(property.C) { types.ClassSymPtr.Ensure(property.C) }
+    let arguments = c.memberSubst(receiver, owner)
+    let taken = types.Subst_ApplyIn(arguments, declared).NonNull()
+    if taken.K != types.Class || taken.C != property.C || taken.A.is_nil() || types.ArgsPtr.Len(taken.A) != types.ArgsPtr.Len(property.A) { return }
+    let projected = rt.Slice<types.Arg> {}
+    for i in 0..types.ArgsPtr.Len(property.A) {
+        let declared_argument = types.ArgsPtr.Get(property.A, i)
+        projected = projected.push(if is_captured_star(arguments, declared_argument) && types.declaredVar(property.C, i) == types.Inv {
+            types.Arg { V: types.Out, T: types.NothingType }
+        } else { types.ArgsPtr.Get(taken.A, i) })
+    }
+    let want = types.GenericType(taken.C, projected)
+    // A `T[]` takes arrays of T's subtypes, but the `E[][]` of a `J<*>` only Nothing, as K2 approximates the capture.
+    let is_java = declared.P || !check.javaFieldTarget(target).is_nil()
+    if is_java && !declared.Has({ part => is_replaced_by_projection(arguments, part) }) { want = check.javaArray(want) }
+    // Java's List, `@NotNull` or not, is a read-only one too.
+    if !x.Setter().is_nil() { want = want.Platform() }
+    // A type argument that isn't inferred, `Inv<???>`, isn't Nothing either.
+    if c.subtype(t.NonNull(), want) && !t.Has({ part => part.K == types.Invalid }) { return }
+    c.refuse_operator(x.P(), .WrongType, [c.shown(t), c.shown(want)])
+}
+
+/// Whether the argument is a type parameter, or a Java type's `E!` but not a `T?`, which a star replaces.
+priv fn is_captured_star(arguments: arena.Table<types.TypeParamSymPtr, types.Arg>, argument: types.Arg) -> bool needs { rt.Go } {
+    if argument.V != types.Inv || argument.T.K != types.TypeParam || argument.T.N && !argument.T.P { return false }
+    let (replacement, is_replaced) = arguments.read(types.Type.Param(argument.T))
+    is_replaced && replacement.V == types.Star
+}
+
+priv fn is_replaced_by_projection(arguments: arena.Table<types.TypeParamSymPtr, types.Arg>, t: types.Type) -> bool needs { rt.Go } {
+    if t.K != types.TypeParam { return false }
+    let (replacement, is_replaced) = arguments.read(types.Type.Param(t))
+    is_replaced && replacement.V != types.Inv
+}

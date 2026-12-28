@@ -1,0 +1,296 @@
+/// Infers the types that declarations leave out, and reports those that depend on themselves.
+namespace check
+
+/// Finds the type of the property `v` if it isn't known yet.
+pub fn ensureVar(v: types.VarSymPtr) needs { rt.Go } { if !v.Resolved() { infer(v.Infer()) } }
+
+/// Finds the return type of `f` if it isn't known yet.
+pub fn ensureFun(f: types.FunSymPtr) needs { rt.Go } { if !f.Resolved() { infer(f.Infer()) } }
+
+/// The return type of `f`.
+pub fn ensuredRet(f: types.FunSymPtr) -> types.Type needs { rt.Go } {
+    check.ensureFun(f)
+    f.Ret()
+}
+
+/// `ensureFun` for a look at the functions that a reference may name. It leaves out one whose type is being inferred: only a reference to
+/// that is a recursive problem. In `foo` itself, `fold(0, ::foo)` may name another `foo`.
+pub fn peekFun(f: types.FunSymPtr) needs { rt.Go } { if !f.InProgress() { check.ensureFun(f) } }
+
+priv fn infer(how: types.Infer) needs { rt.Go } {
+    match how {
+        .None => {}
+        .Function(c, d) => c.lazily({ => d.Sym().Resolved() }, { => c.inferFun(d) })
+        .Property(c, d) => c.lazily({ => d.Sym().Resolved() }, { => c.inferProp(d) })
+        .BackingField(c, d, owner) => c.lazily({ => d.Sym().Resolved() }, { => c.inferBackingField(d, owner) })
+        .TypeOf(property) => check.ensureVar(property)
+        .ResultOf(f, target) => {
+            check.ensureFun(f)
+            target.set_Ret(f.Ret())
+            target.set_Resolved(true)
+        }
+    }
+}
+
+/// Runs `find` unless `is_known`. If only some files are checked, one of them may need the type of a declaration in another file. The
+/// checker of that file finds it, for one thread at a time.
+priv fn CheckerPtr.lazily(c: check.CheckerPtr, is_known: () -> bool, find: () -> ()) needs { rt.Go } {
+    let late = c.u().late()
+    let is_shared = !late.is_nil() && !c.u().only().get(c.file())
+    let is_locked = is_shared && late.lock()
+    defer { if is_locked { late.unlock() } }
+    if is_shared && is_known() { return }
+    let user = rt.current_file()
+    rt.working_on(c.file().Path())
+    find()
+    rt.working_on(user)
+}
+
+/// Waits until no other thread infers a type. Returns whether this is the call that has to unlock it, as a thread may lock it again.
+priv fn LateInferPtr.lock(late: check.LateInferPtr) -> bool needs { rt.Go } {
+    let owner = rt.shared.Sequence { h: LateInfer_owner.embedded(late.h) }
+    if owner.read() == rt.goroutine_id() { return false }
+    (rt.shared.Mutex { h: late.h }).lock()
+    owner.set(rt.goroutine_id())
+    true
+}
+
+priv fn LateInferPtr.unlock(late: check.LateInferPtr) needs { rt.Go } {
+    (rt.shared.Sequence { h: LateInfer_owner.embedded(late.h) }).set(0)
+    (rt.shared.Mutex { h: late.h }).unlock()
+}
+
+/// How often a declaration has been used while its type was being inferred.
+priv fn CheckerPtr.reentries(c: check.CheckerPtr) -> rt.shared.Counter needs { rt.Go } { rt.shared.Counter { h: Universe_reentries.embedded(c.u().h) } }
+
+/// Checks the function `d`, which has an expression as its body, to find its return type. It can run again inside itself, when one such
+/// function calls another.
+pub fn CheckerPtr.inferFun(c: check.CheckerPtr, d: syntax.FunDeclPtr) needs { rt.Go } {
+    let f = d.Sym()
+    if f.InProgress() {
+        // The reference reports it (recursiveFunRef), or else the declaration at its end.
+        f.set_Reentered(f.Reentered() + 1)
+        f.set_Ret(types.InvalidType)
+        return
+    }
+    f.set_InProgress(true)
+    let is_accessor = !d.Property().is_empty()
+    let inferring_around = c.inferring()
+    // The type of a getter is that of its property.
+    if !is_accessor { c.set_inferring(rt.Iface { t: typeid.T_types_FunSymPtr, d: f.h.to_u64() }) }
+    let before = c.reentries().read()
+    let from_around = c.inferFrom()
+    c.set_inferFrom(before + 1)
+    let state = c.state()
+    c.checkFun(d, f.Owner())
+    c.set_done(.Body, d.h)
+    c.set_state(state)
+    f.set_InProgress(false)
+    f.set_Resolved(true)
+    c.set_types_of_waiting_calls(f)
+    c.checkNotAllowedRets(d)
+    if f.Reentered() > 0 && f.ReentryReported() == 0 { c.report_recursive_type(d.P(), "return type", d.Name()) }
+    f.set_Cyclic(c.reentries().read() > before && f.Ret_K() == types.Invalid)
+    c.markPrivateToThis(d.as_node(), f.Owner())
+    if d.Operator() && d.Ret().is_nil() {
+        if d.Name().is("of") {
+            c.operatorOfReturn(d, f.Owner(), f.CompanionBlock())
+        } else if !c.hasErrorAt(d.P(), rt.text("'operator' modifier")) {
+            c.operatorReturn(d, f.Owner())
+        }
+    }
+    if !is_accessor { c.implicitNothingRet(d) }
+    c.set_inferFrom(from_around)
+    c.set_inferring(inferring_around)
+}
+
+/// Finds the type of the property `d` from its initializer, delegate or getter.
+priv fn CheckerPtr.inferProp(c: check.CheckerPtr, d: syntax.PropDeclPtr) needs { rt.Go } {
+    let p = d.Sym()
+    if p.InProgress() {
+        // As in inferFun. recursiveVarRef reports it.
+        p.set_Reentered(p.Reentered() + 1)
+        p.set_Type(types.InvalidType)
+        return
+    }
+    p.set_InProgress(true)
+    let inferring_around = c.inferring()
+    c.set_inferring(rt.Iface { t: typeid.T_types_VarSymPtr, d: p.h.to_u64() })
+    let before = c.reentries().read()
+    let from_around = c.inferFrom()
+    c.set_inferFrom(before + 1)
+    let state = c.state()
+    if !d.Getter().is_nil() && d.Init().is_nil() {
+        let is_changed = check.getterKeepsAnon(d, p.Owner())
+        c.inferFun(d.Getter())
+        if is_changed { d.Getter().set_Visibility(syntax.Public) }
+        p.set_Type(d.Getter().Sym().Ret())
+        check.unitGetter(d.Getter().Sym())
+    } else {
+        c.checkPropInit(d, p.Owner())
+        if !d.Getter().is_nil() {
+            d.Getter().Sym().set_Ret(p.Type())
+            d.Getter().Sym().set_Resolved(true)
+            check.unitGetter(d.Getter().Sym())
+            c.getterRetType(d)
+        }
+    }
+    if !d.Setter().is_nil() {
+        d.Setter().Sym().Params().at(0).set_Type(p.Type())
+        c.setterParamType(d)
+    }
+    if d.Type().is_nil() && d.DelegateOf().is_nil() && !d.Override() && p.Type_K() == types.Nothing {
+        c.report(d.P(), "IMPLICIT_NOTHING_PROPERTY_TYPE", "property type 'Nothing' needs to be specified explicitly")
+    }
+    c.set_done(.Body, d.h)
+    c.set_state(state)
+    p.set_InProgress(false)
+    p.set_Resolved(true)
+    // The field of a delegate, x$$delegate, that is used again through the getter of x is reported as x.
+    // The field of a refused extension property has none.
+    let delegating = if d.DelegateOf().is_nil() { types.VarSymPtr {} } else { d.DelegateOf().Sym() }
+    let is_reported = p.ReentryReported() > 0 || !delegating.is_nil() && delegating.ReentryReported() > 0
+    if p.Reentered() > 0 && !is_reported { c.report_recursive_type(d.P(), "type", d.Name()) }
+    p.set_RanIntoCycle(c.reentries().read() > before)
+    p.set_Cyclic(p.RanIntoCycle() && p.Type_K() == types.Invalid)
+    c.markPrivateToThis(d.as_node(), p.Owner())
+    c.set_inferFrom(from_around)
+    c.set_inferring(inferring_around)
+}
+
+/// Reports a function whose inferred return type is Nothing. kotlinc wants it to be written, as the function never returns.
+pub fn CheckerPtr.implicitNothingRet(c: check.CheckerPtr, d: syntax.FunDeclPtr) needs { rt.Go } {
+    if !d.Ret().is_nil() || d.ExprBody().is_nil() || d.Override() || d.Sym().Ret_K() != types.Nothing { return }
+    c.report(d.P(), "IMPLICIT_NOTHING_RETURN_TYPE", "return type 'Nothing' needs to be specified explicitly")
+}
+
+/// Reports a use at `at` of the declaration `name`, whose `what` depends on itself.
+priv fn CheckerPtr.report_recursive_type(c: check.CheckerPtr, at: syntax.Pos, what: str, name: rt.Str) needs { rt.Go } {
+    c.report_about(at, "TYPECHECKER_HAS_RUN_INTO_RECURSIVE_PROBLEM", "type checking has run into a recursive problem; specify the %s of '%s'", [rt.Str.of(what), name])
+}
+
+/// Reports a reference at `at` to the function `f` while its return type is being inferred, or if that is an error because of a cycle.
+/// kotlinc reports each reference in a cycle of omitted types.
+pub fn CheckerPtr.recursiveFunRef(c: check.CheckerPtr, f: types.FunSymPtr, at: syntax.Pos) needs { rt.Go } {
+    if !c.reports_recursion(f.InProgress() && !f.Resolved(), f.Cyclic()) { return }
+    f.set_ReentryReported(f.ReentryReported() + 1)
+    if f.InProgress() { let _ = c.reentries().add(1) }
+    if !c.refuse_recursive_reference(at) { c.report_recursive_type(at, "return type", f.Name()) }
+}
+
+/// `recursiveFunRef` for a property.
+pub fn CheckerPtr.recursiveVarRef(c: check.CheckerPtr, v: types.VarSymPtr, at: syntax.Pos) needs { rt.Go } {
+    if syntax.node(v.Decl()) is .PropDecl(d) {
+        // Only the type of its backing field is inferred.
+        if !d.Type().is_nil() { return }
+        if !d.Field().is_nil() && d.Field().DelegateOf() == d {
+            // In its own delegate, `by lazy { x }`, kotlinc reports it here, and not at the delegate.
+            let field = d.Field().Sym()
+            if !field.is_nil() && field.InProgress() && !field.Resolved() {
+                field.set_ReentryReported(field.ReentryReported() + 1)
+                v.set_ReentryReported(v.ReentryReported() + 1)
+                let _ = c.reentries().add(1)
+                if !c.refuse_recursive_reference(at) { c.report_recursive_type(at, "type", v.Name()) }
+                return
+            }
+        }
+    }
+    // Also in the inference of another one, whose type is then the error: `val z = y.a`, for an `a = y` in the object `y`.
+    let is_recursive = c.reports_recursion(v.InProgress() && !v.Resolved(), v.Cyclic()) || v.Cyclic() && c.inferFrom() > 0
+    if !is_recursive || rt.Str.contains(v.Name(), rt.text("$$delegate")) { return }
+    v.set_ReentryReported(v.ReentryReported() + 1)
+    if v.InProgress() { let _ = c.reentries().add(1) }
+    if !c.refuse_recursive_reference(at) { c.report_recursive_type(at, "type", v.Name()) }
+}
+
+/// Whether a reference is reported to a declaration whose type `is_in_progress`, or `is_cyclic`: an error because of a cycle.
+priv fn CheckerPtr.reports_recursion(c: check.CheckerPtr, is_in_progress: bool, is_cyclic: bool) -> bool needs { rt.Go } {
+    is_in_progress || is_cyclic && c.inferFrom() > 0 && c.reentries().read() >= c.inferFrom()
+}
+
+/// Reports a use at `at` if it is the callable reference that a call has as its argument, `map(::f)`, and returns whether it is. To kotlinc,
+/// a function whose type is an error doesn't fit there.
+priv fn CheckerPtr.refuse_recursive_reference(c: check.CheckerPtr, at: syntax.Pos) -> bool needs { rt.Go } {
+    let argument = c.argRef()
+    if argument.is_nil() || argument.Ref().is_nil() || !syntax.Pos.same(at, argument.P()) { return false }
+    c.report_about(argument.Ref().NameP(), "INAPPLICABLE_CANDIDATE", "inapplicable candidate: %s, whose type is being inferred", [check.refString(argument.Ref())])
+    true
+}
+
+/// Reports an expression that has the value of `x`, if `x` names a property whose type is being inferred. As in kotlinc, that is an error
+/// besides the one for the name: for a delegate, `by x`, and for `x++`. `errors` is the number of errors before `x` was checked.
+pub fn CheckerPtr.recursiveRead(c: check.CheckerPtr, x: syntax.Node, errors: i64) needs { rt.Go } {
+    let (name, is_name) = syntax.IdentPtr.narrow(x)
+    if !is_name || name.Sym().is_nil() { return }
+    let (d, is_property) = syntax.PropDeclPtr.narrow(name.Sym().Decl())
+    if !is_property || !d.Type().is_nil() { return }
+    // The type of a delegated property is that of its delegate.
+    let is_delegated = !d.Field().is_nil() && d.Field().DelegateOf() == d && !d.Field().Sym().is_nil()
+    let v = if is_delegated { d.Field().Sym() } else { name.Sym() }
+    if !v.InProgress() || v.Resolved() { return }
+    // x++ in the initializer of x is reported at the declaration of x.
+    let at = syntax.node(x).Pos()
+    let is_named = name.Sym().Reentered() > 0 || c.errs().from(errors).any_match({ e => e.Name().is("TYPECHECKER_HAS_RUN_INTO_RECURSIVE_PROBLEM") && syntax.Pos.same(e.Pos(), at) })
+    if is_named { c.report(at, "RECURSION_IN_IMPLICIT_TYPES", "recursion in implicit types") }
+}
+
+/// The calls of functions whose return type wasn't known when they were checked.
+priv fn CheckerPtr.lock_of_waiting_calls(c: check.CheckerPtr) -> rt.shared.Mutex needs { rt.Go } { rt.shared.Mutex { h: Universe_unitRefCallsMu.embedded(c.u().h) } }
+
+/// `recursiveFunRef` for the call `x` of `f`, unless `x` is the call of a callable reference whose expected type returns Unit. As kotlinc
+/// drops the result then, it doesn't need the type of `f`: `fun f(vararg xs: Int) = xs.forEach(::f)` is valid. It does if the expected result
+/// is a type variable, as in `fun g(x: Int) = listOf(x).map(::g)`.
+pub fn CheckerPtr.recursiveCallOrRef(c: check.CheckerPtr, x: syntax.CallPtr, f: types.FunSymPtr) needs { rt.Go } {
+    let drops_result = x.FromRef() && f.InProgress() && !f.Resolved() && !c.refWant().is_nil() && c.refWant().ret().K == types.Unit && !c.refWant().ret().N
+    if !drops_result || f.TypeParams().len() > 0 {
+        c.recursiveFunRef(f, x.P())
+        return
+    }
+    // The declaration has nothing to report.
+    f.set_ReentryReported(f.ReentryReported() + 1)
+    c.lock_of_waiting_calls().lock()
+    if c.u().unitRefCalls().is_nil() { c.u().set_unitRefCalls(rt.Map.make<types.FunSymPtr, rt.Slice<syntax.CallPtr>>(0)) }
+    c.u().unitRefCalls().set(f, c.u().unitRefCalls().get(f).push(x))
+    c.lock_of_waiting_calls().unlock()
+}
+
+/// Gives the calls of `f` that recursiveCallOrRef let through the type of `f`. They have an error type, for which no value would be
+/// generated, as in the lambda of an inlined forEach.
+priv fn CheckerPtr.set_types_of_waiting_calls(c: check.CheckerPtr, f: types.FunSymPtr) needs { rt.Go } {
+    c.lock_of_waiting_calls().lock()
+    let calls = c.u().unitRefCalls().get(f)
+    c.u().unitRefCalls().delete(f)
+    c.lock_of_waiting_calls().unlock()
+    for i in 0..calls.len() {
+        let x = calls.at(i)
+        if x.T_K() == types.Invalid { (syntax.ExprBasePtr { h: x.h }).SetType(f.Ret()) }
+    }
+}
+
+/// Infers the types that the functions and properties of the file leave out.
+pub fn CheckerPtr.inferAll(c: check.CheckerPtr) needs { rt.Go } { c.inferNamed({ _ => true }) }
+
+/// `inferAll` for those whose name `is_wanted`.
+pub fn CheckerPtr.inferNamed(c: check.CheckerPtr, is_wanted: (rt.Str) -> bool) needs { rt.Go } {
+    infer_wanted(c.file().Decls(), is_wanted)
+    for i in 0..c.classes().len() { infer_wanted(c.classes().at(i).Members(), is_wanted) }
+}
+
+priv fn infer_wanted(declarations: rt.Slice<syntax.Node>, is_wanted: (rt.Str) -> bool) needs { rt.Go } {
+    for i in 0..declarations.len() {
+        match syntax.node(declarations.at(i)) {
+            .FunDecl(d) => { if is_wanted(d.Name()) { check.ensureFun(d.Sym()) } }
+            .PropDecl(d) => { if is_wanted(d.Name()) { check.ensureVar(d.Sym()) } }
+            _ => {}
+        }
+    }
+}
+
+const OPERATOR_NAMES: [str; 31] = [
+    "plus", "minus", "times", "div", "rem", "mod", "rangeTo", "rangeUntil", "contains", "get", "set", "invoke", "compareTo", "equals", "inc", "dec",
+    "unaryPlus", "unaryMinus", "not", "iterator", "next", "hasNext", "getValue", "setValue", "provideDelegate", "plusAssign", "minusAssign",
+    "timesAssign", "divAssign", "remAssign", "modAssign",
+]
+
+/// Whether code may call a function `name` without its name: with an operator, a for loop, a destructuring or a delegation.
+pub fn isOperatorName(name: rt.Str) -> bool needs { rt.Go } { OPERATOR_NAMES.any({ operator => name.is(operator) }) || name.has_prefix(rt.text("component")) }

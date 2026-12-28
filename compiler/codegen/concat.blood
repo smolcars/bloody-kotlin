@@ -1,25 +1,28 @@
+/// String concatenations: templates, `+` and `String.plus`, with a `StringBuilder` or, from
+/// Java 9, with `StringConcatFactory`.
 namespace codegen
 
 /// A part of a string concatenation.
 @derive(Copy)
 pub enum ConcatItem {
-    Text(rt.Str)
+    Text(arena.Bytes)
     /// The value of an expression.
     Value { x: syntax.Node, t: types.Type }
     /// The receiver of a `toString()` call.
     Shown { x: syntax.Node, t: types.Type }
     /// The value on the stack, which only the first item can be.
     OnStack(types.Type)
-    /// A local variable, which instruction `load` loads.
-    Local { load: u8, slot: i64, t: types.Type }
+    Local { slot: i64, t: types.Type }
     /// A field of the object in local 0.
     Field { field: codegen.OwnField, t: types.Type }
     /// The elements of an array in a field of the object in local 0.
     ArrayField { field: codegen.OwnField, t: types.Type }
 }
 
+fn text_item(parts: [[u8]]) -> ConcatItem needs { arena.Memory } { .Text(arena.Bytes.of(joined(parts))) }
+
 /// The type that an item is converted to a String from. A text has none.
-fn ConcatItem.ty(it: ConcatItem) -> types.Type needs { rt.Go } {
+priv fn ConcatItem.typ(it: ConcatItem) -> types.Type needs { arena.Memory } {
     match it {
         .Text(_) => types.Type {}
         .Value { t, .. } | .Shown { t, .. } | .OnStack(t) | .Local { t, .. } | .Field { t, .. } => t
@@ -27,598 +30,491 @@ fn ConcatItem.ty(it: ConcatItem) -> types.Type needs { rt.Go } {
     }
 }
 
-/// The expression that an item is the value of, if any.
-fn ConcatItem.expr(it: ConcatItem) -> syntax.Node {
-    match it {
-        .Value { x, .. } | .Shown { x, .. } => x
-        _ => syntax.Node {}
-    }
-}
-
-/// Joins adjacent constants. This comes after all of them are made, because a text can only
-/// grow in place while nothing else is allocated.
-pub fn foldConcat(items: Vec<codegen.ConcatItem>) -> Vec<codegen.ConcatItem> needs { rt.Go } {
-    let out: Vec<codegen.ConcatItem> = []
-    for it in items {
-        if it is .Text(s) && out.len() > 0 && out[out.len() - 1] is .Text(before) {
-            out[out.len() - 1] = .Text(before.concat(s))
-        } else {
-            out.push(it)
+/// Joins adjacent texts.
+pub fn foldConcat(items: [ConcatItem]) -> Vec<ConcatItem> needs { arena.Memory } {
+    let out: Vec<ConcatItem> = []
+    let i = 0u64
+    while i < items.len() {
+        let texts: Vec<arena.Bytes> = []
+        while i < items.len() && items[i] is .Text(text) {
+            texts.push(text)
+            i += 1
+        }
+        match texts.len() {
+            0 => {
+                out.push(items[i])
+                i += 1
+            }
+            1 => out.push(.Text(texts[0]))
+            _ => out.push(text_item([text.view() for text in texts]))
         }
     }
     out
 }
 
-// concat generates the concatenation of items. With onStack, the first
-// item's value is already on the stack.
-@overflow(wrap)
-pub fn GenPtr.concat(g: codegen.GenPtr, items: Vec<codegen.ConcatItem>, onStack: bool) needs { rt.Go } {
-    if !onStack {
-        match items.len() {
-            0 => {
-                g.code().Sconst(rt.Str { v: 0 })
-                return
-            }
-            1 => {
-                g.concatOne(items[0])
-                return
-            }
-            _ => {}
+/// Pushes the concatenation of items. With `on_stack`, the first item's value is on the stack.
+pub fn GenPtr.concat(g: codegen.GenPtr, items: [ConcatItem], on_stack: bool) needs { arena.Memory } {
+    if !on_stack && items.len() == 0 {
+        g.text("")
+    } else if !on_stack && items.len() == 1 {
+        g.concatOne(items[0])
+    } else {
+        match g.concat_mode() {
+            .Builder => g.concat_with_builder(items, on_stack)
+            .Arguments => g.concat_with_factory(items, on_stack, false)
+            .Recipe => g.concat_with_factory(items, on_stack, true)
         }
     }
-    let t1_ = g.concatMode()
-    if t1_.is("inline") {
-        g.concatPlain(items, onStack)
-    } else {
-        g.concatIndy(items, onStack)
+}
+
+/// Converts a single item to a String: a value class with its `toString-impl`, others with
+/// `String.valueOf`.
+pub fn GenPtr.concatOne(g: codegen.GenPtr, it: ConcatItem) needs { arena.Memory } {
+    if it is .Text(text) {
+        g.text(text.view())
+        return
+    }
+    if types.Unboxed(it.typ()) {
+        g.push_item(it, it.typ())
+        g.show_value(it.typ())
+        return
+    }
+    let t = as_int(shown_type(it.typ()))
+    let parameter = if t.IsPrimitive() { t } else { types.Type.Nullable(types.AnyType) }
+    g.push_item(it, parameter)
+    g.call_static("java/lang/String", "valueOf", joined(["(", desc(parameter).raw(), ")Ljava/lang/String;"]))
+}
+
+/// The modes of kotlinc's `-Xstring-concat`.
+@derive(Copy)
+priv enum ConcatMode {
+    Builder
+    /// `StringConcatFactory`, which takes texts as arguments.
+    Arguments
+    /// `StringConcatFactory` with a recipe, which has the texts.
+    Recipe
+}
+
+/// The mode of the class files: `StringConcatFactory` needs Java 9.
+priv fn GenPtr.concat_mode(g: codegen.GenPtr) -> ConcatMode needs { arena.Memory } {
+    if g.shared().opts_JVMTarget() < 53 { return .Builder }
+    match g.shared().opts_StringConcat().to_str() {
+        "inline" => .Builder
+        "" | "indy-with-constants" => .Recipe
+        _ => .Arguments
     }
 }
 
-// concatOne converts a single item to a String: a value class with its
-// toString-impl, others with String.valueOf.
-@overflow(wrap)
-pub fn GenPtr.concatOne(g: codegen.GenPtr, it: codegen.ConcatItem) needs { rt.Go } {
-    if it is .Text(s) {
-        g.code().Sconst(s)
-        return
-    }
-    if types.Unboxed(it.ty()) {
-        g.pushItem(it, it.ty())
-        g.valueString(it.ty())
-        return
-    }
-    let t = codegen.concatNormal(it.ty(), true)
-    if t.IsPrimitive() {
-        g.pushItem(it, t)
-        let t1_ = codegen.desc(t)
-        g.code().Invoke(184, rt.text("java/lang/String"), rt.text("valueOf"), rt.text("(").concat(t1_).concat(rt.text(")Ljava/lang/String;")))
-        return
-    }
-    g.pushItem(it, types.Type.Nullable(types.AnyType))
-    g.code().Invoke(184, rt.text("java/lang/String"), rt.text("valueOf"), rt.text("(Ljava/lang/Object;)Ljava/lang/String;"))
-}
+/// How many values kotlinc appends before it loads the builder again.
+priv const APPENDS: u64 = 23
 
-// concatMode returns the -Xstring-concat mode of the class files: indy
-// needs Java 9.
-@overflow(wrap)
-pub fn GenPtr.concatMode(g: codegen.GenPtr) -> rt.Str needs { rt.Go } {
-    if g.shared().opts_JVMTarget() < 53 {
-        return rt.text("inline")
-    }
-    let m = g.shared().opts_StringConcat()
-    if !rt.Str.eq(m, rt.Str { v: 0 }) {
-        return m
-    }
-    return rt.text("indy-with-constants")
-}
-
-// concatPlain appends items to a StringBuilder.
-@overflow(wrap)
-pub fn GenPtr.concatPlain(g: codegen.GenPtr, items: Vec<codegen.ConcatItem>, onStack: bool) needs { rt.Go } {
-    let sb = rt.text("java/lang/StringBuilder")
-    g.code().New(sb)
-    g.code().Op(89)
-    g.code().Invoke(183, sb, rt.text("<init>"), rt.text("()V"))
-    let tmp = -1i64
-    if items.len() >= 23 {
-        tmp = g.code().AllocLocal(rt.text("L").concat(sb).concat(rt.text(";")))
-        g.code().Local(58, tmp)
+/// Appends items to a `StringBuilder`.
+priv fn GenPtr.concat_with_builder(g: codegen.GenPtr, items: [ConcatItem], on_stack: bool) needs { arena.Memory } {
+    g.create(BUILDER)
+    g.call_constructor(BUILDER, "()V")
+    let builder: Option<i64> = .None
+    if items.len() >= APPENDS {
+        let slot = g.new_local("Ljava/lang/StringBuilder;")
+        g.local(58, slot)
+        builder = .Some(slot)
     }
     for i in 0..items.len() {
-        let it = items[i]
-        if tmp >= 0 && (i % 23) == 0 {
-            if i > 0 {
-                g.code().Op(87)
-            }
-            g.code().Local(25, tmp)
+        if builder is .Some(slot) && i % APPENDS == 0 {
+            if i > 0 { g.op(87) }
+            g.local(25, slot)
         }
-        if i == 0 && onStack {
-            // The value below the builder: kotlinc's is computed after it.
-            g.code().Op(95)
-            let t2_ = codegen.plainAppend(it.ty())
-            g.code().Invoke(182, sb, rt.text("append"), rt.text("(").concat(t2_).concat(rt.text(")L")).concat(sb).concat(rt.text(";")))
+        if i == 0 && on_stack {
+            // The value is below the builder.
+            g.op(95)
+            g.append(appended_as(items[i].typ()).view())
+        } else {
+            g.append_item(items[i])
+        }
+    }
+    if builder is .Some(slot) {
+        g.op(87)
+        g.local(25, slot)
+        g.code().Retire(slot)
+    }
+    g.call_virtual(BUILDER, "toString", "()Ljava/lang/String;")
+}
+
+priv const BUILDER: str = "java/lang/StringBuilder"
+
+/// Appends the value on the stack to the builder below it, as a parameter with a descriptor.
+priv fn GenPtr.append(g: codegen.GenPtr, parameter: [u8]) needs { arena.Memory } {
+    g.call_virtual(BUILDER, "append", joined(["(", parameter, ")Ljava/lang/StringBuilder;"]))
+}
+
+/// Appends an item to the builder on the stack.
+priv fn GenPtr.append_item(g: codegen.GenPtr, it: ConcatItem) needs { arena.Memory } {
+    if it is .Text(text) {
+        let units = jvmstring.units(text.view())
+        if units.len() == 1 {
+            g.int(units[0].to_i32())
+            g.append("C")
+        } else {
+            g.text(text.view())
+            g.append("Ljava/lang/String;")
+        }
+        return
+    }
+    if types.Unboxed(it.typ()) {
+        g.push_item(it, it.typ())
+        g.show_value(it.typ())
+        g.append("Ljava/lang/Object;")
+        return
+    }
+    // As kotlinc, `append` takes the int of a Java Integer whose `toString()` is written, and
+    // the Integer of another.
+    let t = as_int(shown_type(if it is .Shown { t, .. } { t.NonNull() } else { it.typ() }))
+    let parameter = appended_as(t)
+    g.push_item(it, if parameter.view() == b"Ljava/lang/Object;" {
+        types.Type.Nullable(types.AnyType)
+    } else if t.IsPrimitive() {
+        t
+    } else {
+        types.Type.Nullable(types.StringType)
+    })
+    g.append(parameter.view())
+}
+
+/// The descriptor of the parameter of the `StringBuilder.append` that takes a value of a type.
+/// kotlinc picks it by the Kotlin type: String, a primitive, or `Any?` for others, a
+/// CharSequence or an array too.
+priv fn appended_as(t: types.Type) -> arena.Bytes needs { arena.Memory } {
+    if types.Unboxed(t) {
+        // The String of its `toString-impl`.
+        arena.Bytes.lasting("Ljava/lang/Object;")
+    } else if types.Type.same(t.Flex().NonNull(), types.StringType) {
+        arena.Bytes.lasting("Ljava/lang/String;")
+    } else if t.IsPrimitive() {
+        arena.Bytes.of_text(printDesc(t))
+    } else {
+        arena.Bytes.lasting("Ljava/lang/Object;")
+    }
+}
+
+/// What a recipe of `StringConcatFactory` has for a part.
+@derive(Copy)
+priv enum RecipePart {
+    Argument
+    Text(arena.Bytes)
+    /// A text that the recipe can't have in it.
+    Constant(arena.Bytes)
+}
+
+/// A call of `StringConcatFactory` that takes values on the stack.
+priv struct FactoryCall {
+    parts: Vec<RecipePart> = []
+    /// The descriptors of the values, and how many slots they take.
+    descriptors: Vec<u8> = []
+    slots: u64 = 0
+}
+
+priv fn FactoryCall.take(mut c: FactoryCall, descriptor: [u8]) {
+    c.parts.push(.Argument)
+    c.descriptors.push_bytes(descriptor)
+    c.slots += if descriptor == b"J" || descriptor == b"D" { 2 } else { 1 }
+}
+
+/// Concatenates items with `StringConcatFactory`, in several calls if there are many.
+priv fn GenPtr.concat_with_factory(g: codegen.GenPtr, items: [ConcatItem], on_stack: bool, recipe: bool) needs { arena.Memory } {
+    let call = FactoryCall {}
+    for i in 0..items.len() {
+        if recipe && items[i] is .Text(text) {
+            call.parts.push(recipe_text(text))
             continue
         }
-        g.appendItem(it)
-    }
-    if tmp >= 0 {
-        g.code().Op(87)
-        g.code().Local(25, tmp)
-        g.code().Retire(tmp)
-    }
-    g.code().Invoke(182, sb, rt.text("toString"), rt.text("()Ljava/lang/String;"))
-}
-
-// concatIndy concatenates items with StringConcatFactory.
-@overflow(wrap)
-pub fn GenPtr.concatIndy(g: codegen.GenPtr, items: Vec<codegen.ConcatItem>, onStack: bool) needs { rt.Go } {
-    let withConsts = g.concatMode().is("indy-with-constants")
-    let params = rt.Ptr.new<rt.Slice<codegen.IndyItemPtr>>(rt.Slice<codegen.IndyItemPtr> {})
-    let slots = rt.Ptr.new<i64>(0i64)
-    let flushed = rt.Ptr.new<bool>(false)
-    for i in 0..items.len() {
-        let it = items[i]
-        if i == 0 && onStack {
-            codegen.GenPtr_concatIndy_param(flushed, params, slots, g, withConsts, codegen.desc(it.ty()))
-        } else if it is .Text(s) {
-            if withConsts {
-                flushed.set(false)
-                let kind = 2i64
-                if characters.contains_any(s, rt.text("\u{1}\u{2}")) {
-                    kind = 1
-                    // in the recipe's place, \u0002
-                }
-                params.set(params.get().push(codegen.IndyItemPtr.new_(codegen.IndyItem { kind: kind, s: s })))
-            } else {
-                g.code().Sconst(s)
-                codegen.GenPtr_concatIndy_param(flushed, params, slots, g, withConsts, rt.text("Ljava/lang/String;"))
-            }
-        } else {
-            codegen.GenPtr_concatIndy_param(flushed, params, slots, g, withConsts, g.pushIndy(it))
+        let descriptor = if i == 0 && on_stack { descriptor_of(items[i].typ()) } else { g.push_argument(items[i]) }
+        call.take(descriptor.view())
+        if call.slots >= 199 && i + 1 < items.len() {
+            g.call_factory(call, recipe)
+            call = FactoryCall {}
+            call.take("Ljava/lang/String;")
         }
     }
-    if !flushed.get() {
-        g.indyCall(params.get(), withConsts)
-    }
+    g.call_factory(call, recipe)
 }
 
-@overflow(wrap)
-pub fn GenPtr_concatIndy_param(flushed: rt.Ptr<bool>, params: rt.Ptr<rt.Slice<codegen.IndyItemPtr>>, slots: rt.Ptr<i64>, g: codegen.GenPtr, withConsts: bool, d: rt.Str) needs { rt.Go } {
-    flushed.set(false)
-    params.set(params.get().push(codegen.IndyItemPtr.new_(codegen.IndyItem { kind: 0, desc: d })))
-    let t1_ = codegen.descType(d)
-    let t2_ = codegen.size(t1_)
-    slots.set(slots.get() + t2_)
-    if slots.get() >= 199 {
-        g.indyCall(params.get(), withConsts)
-        params.set(rt.slice_of<codegen.IndyItemPtr>([codegen.IndyItemPtr.new_(codegen.IndyItem { kind: 0, desc: rt.text("Ljava/lang/String;") })]))
-        let t3_ = 1i64
-        let t4_ = true
-        slots.set(t3_)
-        flushed.set(t4_)
-    }
+/// In a recipe, `\u0001` stands for an argument and `\u0002` for a constant.
+priv fn recipe_text(text: arena.Bytes) -> RecipePart needs { arena.Memory } {
+    for byte in text.view() { if byte is 1 | 2 { return .Constant(text) } }
+    .Text(text)
 }
 
-// descType returns a type of descriptor d's size.
-@overflow(wrap)
-pub fn descType(d: rt.Str) -> types.Type needs { rt.Go } {
-    if d.is("J") || d.is("D") {
-        return types.LongType
-    }
-    return types.IntType
-}
-
-// indyCall emits the StringConcatFactory call of params.
-@overflow(wrap)
-pub fn GenPtr.indyCall(g: codegen.GenPtr, params: rt.Slice<codegen.IndyItemPtr>, withConsts: bool) needs { rt.Go } {
-    let p = g.code().Pool()
-    let sb = text.Writer.create()
-    let _ = sb.WriteByte(40)
-    for index in 0i64..params.len() {
-        let it = params.at(index)
-        if it.kind() == 0 {
-            let _ = sb.WriteString(it.desc())
+priv fn GenPtr.call_factory(g: codegen.GenPtr, call: FactoryCall, recipe: bool) needs { arena.Memory } {
+    let descriptor = joined(["(", call.descriptors, ")Ljava/lang/String;"])
+    let factory = "java/lang/invoke/StringConcatFactory"
+    if !recipe {
+        let bootstrap = g.constant { all =>
+            let method = all.method(factory, "makeConcat", "(Ljava/lang/invoke/MethodHandles$$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;")
+            all.bootstrap(all.method_handle(6, method), [])
         }
-    }
-    let _ = sb.WriteString(rt.text(")Ljava/lang/String;"))
-    let site = sb.String()
-    if !withConsts {
-        let bsm = p.Bootstrap(p.MethodHandle(6, p.Method(rt.text("java/lang/invoke/StringConcatFactory"), rt.text("makeConcat"), rt.text("(Ljava/lang/invoke/MethodHandles$$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;"))), rt.Slice<u16> {})
-        g.code().InvokeDynamic(bsm, rt.text("makeConcat"), site)
+        g.call_dynamic(bootstrap, "makeConcat", descriptor)
         return
     }
-    let items = codegen.fitRecipe(params)
-    let recipe = text.Writer.create()
-    for index in 0i64..items.len() {
-        let it = items.at(index)
-        match it.kind() {
-            0 => {
-                let _ = recipe.WriteByte(1)
-            }
-            1 => {
-                let _ = recipe.WriteByte(2)
-            }
-            _ => {
-                let _ = recipe.WriteString(it.s())
-            }
+    let parts = fitting(call.parts)
+    let text: Vec<u8> = []
+    for part in parts {
+        match part {
+            .Argument => text.push(1)
+            .Constant(_) => text.push(2)
+            .Text(part) => text.push_bytes(part.view())
         }
     }
-    let args = rt.slice_of<u16>([p.String(recipe.String())])
-    for index in 0i64..items.len() {
-        let it = items.at(index)
-        if it.kind() == 1 {
-            args = args.push(p.String(it.s()))
-        }
+    let bootstrap = g.constant { all =>
+        let arguments: Vec<u16> = [all.string(text)]
+        for part in parts { if part is .Constant(constant) { arguments.push(all.string(constant.view())) } }
+        let method = all.method(factory, "makeConcatWithConstants", "(Ljava/lang/invoke/MethodHandles$$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite;")
+        all.bootstrap(all.method_handle(6, method), arguments)
     }
-    let bsm = p.Bootstrap(p.MethodHandle(6, p.Method(rt.text("java/lang/invoke/StringConcatFactory"), rt.text("makeConcatWithConstants"), rt.text("(Ljava/lang/invoke/MethodHandles$$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite;"))), args)
-    g.code().InvokeDynamic(bsm, rt.text("makeConcatWithConstants"), site)
+    g.call_dynamic(bootstrap, "makeConcatWithConstants", descriptor)
 }
 
-// pushIndy pushes item it as a StringConcatFactory call takes it, and
-// returns its descriptor: the value's own JVM type, as kotlinc's, with a
-// value class's toString-impl, kotlin.Unit for Unit, and a generic
-// call's value as its function returns it.
-@overflow(wrap)
-pub fn GenPtr.pushIndy(g: codegen.GenPtr, it: codegen.ConcatItem) -> rt.Str needs { rt.Go } {
-    let t = it.ty()
-    let x = it.expr()
+/// How long a text in the constant pool can be.
+priv const LONGEST_TEXT: u64 = 65535
+
+/// The parts of a call whose texts fit in the constant pool, as with kotlinc's `fitRestrictions`:
+/// a longer one becomes constants with its parts, and while the recipe is too long, its longest
+/// text becomes a constant.
+priv fn fitting(parts: [RecipePart]) -> Vec<RecipePart> needs { arena.Memory } {
+    let out: Vec<RecipePart> = []
+    for part in parts {
+        let text = if part is .Text(text) | .Constant(text) { text } else { arena.Bytes {} }
+        if jvmstring.modified_len(text.view()) <= LONGEST_TEXT {
+            out.push(part)
+            continue
+        }
+        let start = 0u64
+        for end in jvmstring.split_ends(text.view()) {
+            out.push(.Constant(text.part(start, end)))
+            start = end
+        }
+    }
+    // How long each part is in the recipe.
+    let lengths = [if part is .Text(text) { jvmstring.modified_len(text.view()) } else { 1 } for part in out]
+    let length = 0u64
+    for one in lengths { length += one }
+    while length > LONGEST_TEXT {
+        let longest: Option<u64> = .None
+        for i in 0..out.len() {
+            if out[i] is .Text(_) && (longest is .None || longest is .Some(k) && lengths[i] > lengths[k]) { longest = .Some(i) }
+        }
+        let k = longest ?? { return out }
+        if out[k] is .Text(text) { out[k] = .Constant(text) }
+        length = length - lengths[k] + 1
+    }
+    out
+}
+
+/// Pushes an item as an argument for `StringConcatFactory`, and gives its descriptor: the
+/// value's own JVM type, as with kotlinc, with a value class's `toString-impl`, `kotlin.Unit` for
+/// Unit, and a generic call's value as its function returns it.
+priv fn GenPtr.push_argument(g: codegen.GenPtr, it: ConcatItem) -> arena.Bytes needs { arena.Memory } {
+    let t = it.typ()
+    if it is .Text(text) {
+        g.text(text.view())
+        return arena.Bytes.lasting("Ljava/lang/String;")
+    }
     if types.Unboxed(t) {
-        g.pushItem(it, t)
-        g.valueString(t)
-        return rt.text("Ljava/lang/String;")
-    } else if t.K == types.Unit && (!t.N) {
-        g.pushItem(it, types.AnyType)
-        return rt.text("Lkotlin/Unit;")
+        g.push_item(it, t)
+        g.show_value(t)
+        return arena.Bytes.lasting("Ljava/lang/String;")
     }
-    let c = codegen.genericCall(x)
-    if !c.is_nil() {
-        // A generic function's value, as it returns it: kotlinc doesn't
-        // cast or unbox it.
-        let ret = types.Erase(types.JVMRet(c.Sym())).Nullable()
-        g.exprAs(x, ret)
-        return codegen.desc(ret)
+    if t.K == types.Unit && !t.N {
+        g.push_item(it, types.AnyType)
+        return arena.Bytes.lasting("Lkotlin/Unit;")
     }
-    let (m, ok) = syntax.MemberPtr.narrow(x)
-    if ok {
-        let ret = codegen.genericGetter(m)
-        if ret.K != types.Invalid {
-            // A generic property's value, as its getter returns it.
-            g.exprAs(m.as_node(), ret)
-            return codegen.desc(ret)
-        }
+    if it is .Value { x, .. } | .Shown { x, .. } && generic_result(x) is .Some(result) {
+        // kotlinc doesn't cast or unbox it.
+        g.exprAs(x, result)
+        return descriptor_of(result)
     }
-    t = codegen.concatNormal(t, false)
-    g.pushItem(it, codegen.unchecked(t))
-    return codegen.desc(types.Erase(t))
+    let shown = shown_type(t)
+    g.push_item(it, unchecked(shown))
+    descriptor_of(types.Erase(shown))
 }
 
-// pushItem pushes item it as type as.
-@overflow(wrap)
-pub fn GenPtr.pushItem(g: codegen.GenPtr, it: codegen.ConcatItem, r#as: types.Type) needs { rt.Go } {
+/// Pushes an item as a type.
+priv fn GenPtr.push_item(g: codegen.GenPtr, it: ConcatItem, to: types.Type) needs { arena.Memory } {
     match it {
         .Value { x, .. } | .Shown { x, .. } => {
-            g.exprAs(x, r#as)
+            g.exprAs(x, to)
             return
         }
-        .Text(_) | .OnStack(_) => { gen.panic_value(bridge.text(rt.text("this item is not pushed"))) }
-        .Local { load, slot, .. } => { g.code().Local(load, slot) }
-        .Field { field, .. } => { g.ownField(field) }
+        // The value on the stack is there already, and texts are pushed as constants.
+        .Text(_) | .OnStack(_) => { assert false }
+        .Local { slot, t } => g.load(t, slot)
+        .Field { field, .. } => g.ownField(field)
         .ArrayField { field, t } => {
             g.ownField(field)
-            g.code().Invoke(184, rt.text("java/util/Arrays"), rt.text("toString"), rt.text("(").concat(codegen.arraysParam(t)).concat(rt.text(")Ljava/lang/String;")))
+            g.call_static("java/util/Arrays", "toString", joined(["(", arraysParam(t).raw(), ")Ljava/lang/String;"]))
         }
     }
-    g.coerce(it.ty(), r#as)
+    g.coerce(it.typ(), to)
 }
 
-// valueString converts the value of value class type t on the stack, its
-// underlying value, to a String with the class's toString-impl: "null"
-// for null.
-@overflow(wrap)
-pub fn GenPtr.valueString(g: codegen.GenPtr, t: types.Type) needs { rt.Go } {
-    let t = t
-    t = types.HeldAs(t)
-    let end = classfile.NewJoin(rt.text("Ljava/lang/String;"))
-    if t.N {
-        let nonNull = classfile.NewLabel()
-        g.code().Op(89)
-        g.code().Jump(199, nonNull)
-        g.code().Op(87)
-        g.code().Sconst(rt.text("null"))
-        g.code().Jump(167, end)
-        g.code().Place(nonNull)
+/// Converts the value of a value class on the stack, its underlying value, to a String with the
+/// class's `toString-impl`: "null" for null.
+priv fn GenPtr.show_value(g: codegen.GenPtr, t: types.Type) needs { arena.Memory } {
+    let held = types.HeldAs(t)
+    let end = joint("Ljava/lang/String;")
+    if held.N {
+        let not_null = classfile.Label.new()
+        g.op(89)
+        g.branch(199, not_null)
+        g.op(87)
+        g.text("null")
+        g.branch(167, end)
+        g.place(not_null)
     }
-    let t1_ = t.NonNull()
-    let t2_ = types.Repr(t1_)
-    let t3_ = codegen.desc(t2_)
-    g.code().Invoke(184, types.ClassSymPtr.Name(t.C), rt.text("toString-impl"), rt.text("(").concat(t3_).concat(rt.text(")Ljava/lang/String;")))
-    g.code().Place(end)
+    let value = desc(types.Repr(held.NonNull()))
+    g.call_static(held.C.Name().raw(), "toString-impl", joined(["(", value.raw(), ")Ljava/lang/String;"]))
+    g.place(end)
 }
 
-// genericCall returns x, or the call of index x, if a call of a function
-// whose result is a type parameter's, which the JVM method returns as a
-// reference.
-@overflow(wrap)
-pub fn genericCall(x: syntax.Node) -> syntax.CallPtr needs { rt.Go } {
-    let x = x
-    if syntax.node(x) is .Index(i) {
-        x = i.Call().as_node()
+/// The type that a generic function or getter returns for an expression, a reference, if the
+/// expression is a call of one.
+fn generic_result(x: syntax.Node) -> Option<types.Type> needs { arena.Memory } {
+    match syntax.node(x) {
+        .Call(c) => generic_call_result(c)
+        .Index(i) => generic_call_result(i.Call())
+        .Member(m) => generic_getter_result(m)
+        _ => .None
     }
-    let (c, ok) = syntax.CallPtr.narrow(x)
-    if (!ok) || c.is_nil() || c.Sym().is_nil() || !c.Ctor().is_nil() || c.Builtin() != types.NotBuiltin || c.SAM() || (!c.Sym().Ret().IsParam()) || types.HeldAs(c.Sym().Ret()).IsPrimitive() {
-        return syntax.CallPtr {}
-    }
-    if syntax.node(c.Fun()) is .Member(m) && m.Safe() {
-        return syntax.CallPtr {}
-    }
-    let d = codegen.desc(types.Erase(types.JVMRet(c.Sym())))
-    if d.at(0) != 76 && d.at(0) != 91 {
-        return syntax.CallPtr {}
-    }
-    return c
 }
 
-// genericGetter returns the erased result type of the getter that x
-// calls, if a type parameter's, which it returns as a reference.
-@overflow(wrap)
-pub fn genericGetter(x: syntax.MemberPtr) -> types.Type needs { rt.Go } {
-    if x.Safe() || !x.Call().is_nil() || !x.Object().is_nil() {
-        return types.Type {}
-    }
-    let (_, ok) = syntax.SuperPtr.narrow(x.X())
-    if ok {
-        return types.Type {}
-    }
-    let t: types.Type = types.Type {}
-    let f = x.Getter()
-    if !f.is_nil() && (!f.Ext()) && (!f.Static()) && (!f.Impl()) && f.Ret().IsParam() {
-        t = types.JVMRet(f)
-    } else if f.is_nil() && !x.Prop().is_nil() && !x.Prop().Owner().is_nil() && types.GetterType(x.Prop()).IsParam() {
-        t = types.GetterType(x.Prop())
-    } else {
-        return types.Type {}
-    }
-    t = types.Erase(t).Nullable()
-    let d = codegen.desc(t)
-    if d.at(0) == 76 || d.at(0) == 91 {
-        return t
-    }
-    return types.Type {}
+/// The result of a function whose result is a type parameter's, which the JVM method returns as
+/// a reference.
+priv fn generic_call_result(c: syntax.CallPtr) -> Option<types.Type> needs { arena.Memory } {
+    if c.is_nil() || c.Sym().is_nil() || !c.Ctor().is_nil() || c.Builtin() != types.NotBuiltin || c.SAM() { return .None }
+    let result = c.Sym().Ret()
+    if !result.IsParam() || types.HeldAs(result).IsPrimitive() { return .None }
+    if syntax.node(c.Fun()) is .Member(m) && m.Safe() { return .None }
+    let erased = types.Erase(types.JVMRet(c.Sym()))
+    if is_reference(desc(erased).raw()) { .Some(erased.Nullable()) } else { .None }
 }
 
-// concatNormal returns the type an argument of type t is concatenated
-// as: a type parameter's bound for a String or primitive bound, as
-// kotlinc's normalizeArgument, and Int for Byte and Short, which no
-// valueOf or append takes, where plain.
-@overflow(wrap)
-pub fn concatNormal(t: types.Type, plain: bool) -> types.Type needs { rt.Go } {
-    let t = t
-    t = types.HeldAs(t)
-    if t.IsParam() {
-        if types.Type.same(t.Param().ErasureBound().NonNull(), types.StringType) {
-            return types.Type.Nullable(types.StringType)
-        }
-        return t
+/// The result of the getter that `x` calls, if it's a type parameter's.
+priv fn generic_getter_result(x: syntax.MemberPtr) -> Option<types.Type> needs { arena.Memory } {
+    if x.Safe() || !x.Call().is_nil() || !x.Object().is_nil() || syntax.node(x.X()) is .Super(_) { return .None }
+    let (getter, property) = (x.Getter(), x.Prop())
+    let result = types.Type {}
+    if !getter.is_nil() {
+        if !getter.Ext() && !getter.Static() && !getter.Impl() && getter.Ret().IsParam() { result = types.JVMRet(getter) }
+    } else if !property.is_nil() && !property.Owner().is_nil() && types.GetterType(property).IsParam() {
+        result = types.GetterType(property)
     }
-    if plain && (t.K == types.Byte || t.K == types.Short) && (!t.N) {
-        return types.IntType
-    }
-    return t
+    if result.K == types.Invalid { return .None }
+    let boxed = types.Erase(result).Nullable()
+    if is_reference(desc(boxed).raw()) { .Some(boxed) } else { .None }
 }
 
-// fitRecipe returns the items of a call whose constants fit in constant
-// pool strings, as kotlinc's fitRestrictions: a longer constant becomes
-// constants of its parts, and while the recipe is too long the longest
-// constant inlined in it becomes a constant.
-@overflow(wrap)
-pub fn fitRecipe(items: rt.Slice<codegen.IndyItemPtr>) -> rt.Slice<codegen.IndyItemPtr> needs { rt.Go } {
-    let out = rt.Ptr.new<rt.Slice<codegen.IndyItemPtr>>(rt.Slice<codegen.IndyItemPtr> {})
-    for index in 0i64..items.len() {
-        let it = items.at(index)
-        if it.kind() == 0 || classfile.ModifiedUTF8Len(it.s()) <= 65535 {
-            out.set(out.get().push(it))
-            continue
-        }
-        let items = classfile.SplitString(it.s())
-        for index in 0i64..items.len() {
-            let part = items.at(index)
-            out.set(out.get().push(codegen.IndyItemPtr.new_(codegen.IndyItem { kind: 1, s: part })))
-        }
-    }
-    while codegen.fitRecipe_recipeLen(out) > 65535 {
-        let longest: codegen.IndyItemPtr = codegen.IndyItemPtr {}
-        for index in 0i64..items.len() {
-            let it = items.at(index)
-            if it.kind() == 2 && (longest.is_nil() || classfile.ModifiedUTF8Len(it.s()) > classfile.ModifiedUTF8Len(longest.s())) {
-                longest = it
-            }
-        }
-        if longest.is_nil() {
-            break
-        }
-        longest.set_kind(1)
-    }
-    return out.get()
+/// The type as which a value is converted to a String: a type parameter's bound if that is
+/// String or a primitive, as with kotlinc's `normalizeArgument`.
+priv fn shown_type(t: types.Type) -> types.Type needs { arena.Memory } {
+    let held = types.HeldAs(t)
+    if held.IsParam() && types.Type.same(held.Param().ErasureBound().NonNull(), types.StringType) { types.Type.Nullable(types.StringType) } else { held }
 }
 
-@overflow(wrap)
-pub fn fitRecipe_recipeLen(out: rt.Ptr<rt.Slice<codegen.IndyItemPtr>>) -> i64 needs { rt.Go } {
-    let n = 0i64
-    let items = out.get()
-    for index in 0i64..items.len() {
-        let it = items.at(index)
-        if it.kind() == 2 {
-            n += classfile.ModifiedUTF8Len(it.s())
-        } else {
-            n += 1
-        }
-    }
-    return n
-}
+/// Int for a Byte or a Short, which no `valueOf` or `append` takes.
+priv fn as_int(t: types.Type) -> types.Type needs { arena.Memory } { if (t.K == types.Byte || t.K == types.Short) && !t.N { types.IntType } else { t } }
 
-// plainAppend returns the descriptor of the parameter of the
-// StringBuilder.append that takes a value of type t, as kotlinc picks it
-// by the Kotlin type: String, a primitive, or Any? for others (a
-// CharSequence or an array too).
-@overflow(wrap)
-pub fn plainAppend(t: types.Type) -> rt.Str needs { rt.Go } {
-    if types.Unboxed(t) {
-        return rt.text("Ljava/lang/Object;")
-    } else if types.Type.same(t.Flex().NonNull(), types.StringType) {
-        // the String of its toString-impl
-        return rt.text("Ljava/lang/String;")
-    } else if t.IsPrimitive() {
-        return codegen.printDesc(t)
+/// Adds the arguments of a concatenation, or the expression itself if it isn't one.
+priv fn add_items(mut items: Vec<ConcatItem>, x: syntax.Node) needs { arena.Memory } {
+    if constant_text(x) is .Some(text) {
+        items.push(.Text(text))
+        return
     }
-    return rt.text("Ljava/lang/Object;")
-}
-
-// appendItem appends item it to the StringBuilder on the stack.
-@overflow(wrap)
-pub fn GenPtr.appendItem(g: codegen.GenPtr, it: codegen.ConcatItem) needs { rt.Go } {
-    let sb = rt.text("java/lang/StringBuilder")
-    if it is .Text(s) {
-        let u = jvmstring.units(s.raw())
-        if u.len() == 1 {
-            g.code().Iconst(u[0].to_i32())
-            // append(C), as kotlinc's
-            g.code().Invoke(182, sb, rt.text("append"), rt.text("(C)L").concat(sb).concat(rt.text(";")))
+    match syntax.node(x) {
+        .StringLit(literal) => {
+            for part in literal.Parts().view() { if part.X.is_nil() { items.push(.Text(arena.Bytes.of_text(part.Lit))) } else { add_items(mut items, part.X) } }
             return
         }
-        g.code().Sconst(s)
-        g.code().Invoke(182, sb, rt.text("append"), rt.text("(Ljava/lang/String;)L").concat(sb).concat(rt.text(";")))
-        return
-    }
-    if types.Unboxed(it.ty()) {
-        g.pushItem(it, it.ty())
-        g.valueString(it.ty())
-        g.code().Invoke(182, sb, rt.text("append"), rt.text("(Ljava/lang/Object;)L").concat(sb).concat(rt.text(";")))
-        return
-    }
-    // As kotlinc, append takes the int of a Java Integer whose toString()
-    // is written, and the Integer of another.
-    let t = codegen.concatNormal(if it is .Shown { t, .. } { t.NonNull() } else { it.ty() }, true)
-    let d = codegen.plainAppend(t)
-    if d.is("Ljava/lang/Object;") {
-        t = types.Type.Nullable(types.AnyType)
-    } else if !t.IsPrimitive() {
-        t = types.Type.Nullable(types.StringType)
-    }
-    g.pushItem(it, t)
-    g.code().Invoke(182, sb, rt.text("append"), rt.text("(").concat(d).concat(rt.text(")L")).concat(sb).concat(rt.text(";")))
-}
-
-// concatItems returns the arguments of concatenation x, flattened and
-// with adjacent constants folded, as kotlinc's.
-@overflow(wrap)
-pub fn concatItems(x: syntax.Node) -> Vec<codegen.ConcatItem> needs { rt.Go } {
-    let items: Vec<codegen.ConcatItem> = []
-    codegen.addConcatItems(mut items, x)
-    codegen.foldConcat(items)
-}
-
-// addConcatItems adds the arguments of concatenation e, or e itself.
-@overflow(wrap)
-pub fn addConcatItems(mut items: Vec<codegen.ConcatItem>, e: syntax.Node) needs { rt.Go } {
-    let (s, ok) = codegen.concatConst(e)
-    if ok {
-        items.push(.Text(s))
-        return
-    }
-    match syntax.node(e) {
-        .StringLit(e) => {
-            let parts = e.Parts()
-            for index in 0i64..parts.len() {
-                let p = parts.at(index)
-                if p.X.is_nil() {
-                    items.push(.Text(p.Lit))
-                } else {
-                    codegen.addConcatItems(mut items, p.X)
-                }
-            }
+        .Binary(sum) => if is_string_plus(sum) {
+            add_items(mut items, sum.X())
+            add_items(mut items, sum.Y())
             return
         }
-        .Binary(e) => {
-            if codegen.stringPlus(e) {
-                codegen.addConcatItems(mut items, e.X())
-                codegen.addConcatItems(mut items, e.Y())
+        .Call(call) => if concat_receiver(call) is .Some(receiver) {
+            if call.Builtin() == types.ToString && type_of(receiver).P {
+                items.push(.Shown { x: receiver, t: type_of(receiver) })
                 return
             }
-        }
-        .Call(e) => {
-            let r = codegen.concatRecv(e)
-            if !r.is_nil() {
-                if e.Builtin() == types.ToString && syntax.node(r).Type().P {
-                    items.push(.Shown { x: r, t: syntax.node(r).Type() })
-                    return
-                }
-                codegen.addConcatItems(mut items, r)
-                if e.Builtin() == types.StrPlus {
-                    codegen.addConcatItems(mut items, e.Args().at(0))
-                }
-                return
-            }
+            add_items(mut items, receiver)
+            if call.Builtin() == types.StrPlus { add_items(mut items, call.Args().at(0)) }
+            return
         }
         _ => {}
     }
-    items.push(.Value { x: e, t: syntax.node(e).Type() })
+    items.push(.Value { x, t: type_of(x) })
 }
 
-// concatConst returns the text of e, if a constant, as a template shows
-// it.
-@overflow(wrap)
-pub fn concatConst(e: syntax.Node) -> (rt.Str, bool) needs { rt.Go } {
-    let (_, ok) = syntax.NullLitPtr.narrow(e)
-    if ok {
-        return (rt.text("null"), true)
-    }
-    let (v, ok) = codegen.constOf(e, 0)
-    if !ok {
-        return (rt.Str { v: 0 }, false)
-    }
-    return codegen.constString(v, syntax.node(e).Type())
+/// Whether it's `String + Any?`, which concatenates.
+priv fn is_string_plus(x: syntax.BinaryPtr) -> bool needs { arena.Memory } {
+    x.Op() == syntax.PLUS && x.Call().is_nil() && types.Type.same(x.OpType(), types.StringType)
 }
 
-// stringPlus reports whether x is String + Any?, which concatenates.
-@overflow(wrap)
-pub fn stringPlus(x: syntax.BinaryPtr) -> bool needs { rt.Go } {
-    return x.Op() == syntax.PLUS && x.Call().is_nil() && types.Type.same(x.OpType(), types.StringType)
+/// The receiver of a call if a concatenation takes it in place of the call: `String.plus`'s, and
+/// that of a `toString()` that isn't a super call (`Any.toString`, an override, or
+/// `Any?.toString`), whose value the concatenation converts.
+fn concat_receiver(x: syntax.CallPtr) -> Option<syntax.Node> needs { arena.Memory } {
+    let .Member(m) = syntax.node(x.Fun()) else { return .None }
+    if m.Safe() || x.Invoke() || syntax.node(m.X()) is .Super(_) { return .None }
+    let taken = match x.Builtin() {
+        types.StrPlus => x.Args().len() == 1
+        types.ToString => x.Args().len() == 0
+        types.NotBuiltin => x.Args().len() == 0 && is_to_string(x.Sym())
+        _ => false
+    }
+    if taken { .Some(m.X()) } else { .None }
 }
 
-// concatRecv returns the receiver of call x if a concatenation takes it
-// in place of x: String.plus's, and that of a toString() that isn't a
-// super call (Any.toString, an override, or Any?.toString), whose value
-// the concatenation converts.
-@overflow(wrap)
-pub fn concatRecv(x: syntax.CallPtr) -> syntax.Node needs { rt.Go } {
-    let (m, ok) = syntax.MemberPtr.narrow(x.Fun())
-    if (!ok) || m.Safe() || x.Invoke() {
-        return syntax.Node {}
-    }
-    let (_, ok) = syntax.SuperPtr.narrow(m.X())
-    if ok {
-        return syntax.Node {}
-    }
-    if x.Builtin() == types.StrPlus && x.Args().len() == 1 {
-        return m.X()
-    } else if x.Builtin() == types.ToString && x.Args().len() == 0 {
-        return m.X()
-    } else if x.Builtin() == types.NotBuiltin && !x.Sym().is_nil() && x.Sym().Name().is("toString") && x.Args().len() == 0 && x.Sym().Params().len() == 0 && (!x.Sym().Ext()) && x.Sym().Contexts().len() == 0 && !x.Sym().Owner().is_nil() && types.Type.same(x.Sym().Ret().NonNull(), types.StringType) {
-        return m.X()
-    }
-    return syntax.Node {}
+/// Whether it's a class's `toString()`.
+priv fn is_to_string(f: types.FunSymPtr) -> bool needs { arena.Memory } {
+    !f.is_nil() && f.Name().is("toString") && f.Params().len() == 0 && !f.Ext() && f.Contexts().len() == 0 && !f.Owner().is_nil() && types.Type.same(f.Ret().NonNull(), types.StringType)
 }
 
-// stringConcat generates a concatenation, x: a string template, String +
-// or String.plus.
-@overflow(wrap)
-pub fn GenPtr.stringConcat(g: codegen.GenPtr, x: syntax.Node) needs { rt.Go } {
-    g.concat(codegen.concatItems(x), false)
+/// Pushes the value of a concatenation: a string template, `String +` or `String.plus`.
+pub fn GenPtr.stringConcat(g: codegen.GenPtr, x: syntax.Node) needs { arena.Memory } {
+    let items: Vec<ConcatItem> = []
+    add_items(mut items, x)
+    g.concat(foldConcat(items), false)
 }
 
 /// Appends `x`, or the arguments of concatenation `x`, to the value of type `t` on the stack.
-pub fn GenPtr.appendString(g: codegen.GenPtr, t: types.Type, x: syntax.Node) needs { rt.Go } {
-    let items: Vec<codegen.ConcatItem> = [.OnStack(t)]
-    codegen.addConcatItems(mut items, x)
-    g.concat(codegen.foldConcat(items), true)
+pub fn GenPtr.appendString(g: codegen.GenPtr, t: types.Type, x: syntax.Node) needs { arena.Memory } {
+    let items: Vec<ConcatItem> = [.OnStack(t)]
+    add_items(mut items, x)
+    g.concat(foldConcat(items), true)
+}
+
+test "a recipe that is too long gives its longest texts away" {
+    provide { std.Unsafe, rt.C } {
+        let t = rt.boot("", 1 << 24)
+        provide { rt.Thread.Live(t) } {
+            let letters: Vec<u8> = Vec.filled(70000, 'a')
+            let texts = [arena.Bytes.of(letters[0..n]) for n in [30000u64, 40000, 70000]]
+            let parts = fitting([.Text(texts[0]), .Argument, .Text(texts[1]), .Text(texts[2])])
+            let shown: Vec<(str, u64)> = [match part {
+                .Argument => ("argument", 0)
+                .Text(text) => ("text", text.len())
+                .Constant(text) => ("constant", text.len())
+            } for part in parts]
+            assert shown == [("text", 30000), ("argument", 0), ("constant", 40000), ("constant", 65535), ("constant", 4465)]
+        }
+    }
+}
+
+test "adjacent texts are one item" {
+    provide { std.Unsafe, rt.C } {
+        let t = rt.boot("", 1 << 20)
+        provide { rt.Thread.Live(t) } {
+            let int = types.Type { K: types.Int }
+            let items = foldConcat([text_item(["a"]), text_item(["b", "c"]), .OnStack(int), text_item([""]), .OnStack(int), .OnStack(int), text_item(["d"]), text_item(["e"])])
+            let texts: Vec<str> = [if item is .Text(text) { str.from_utf8(text.view().to_vec()) ?? "?" } else { "-" } for item in items]
+            assert texts == ["abc", "-", "", "-", "-", "de"]
+        }
+    }
 }

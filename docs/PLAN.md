@@ -302,6 +302,8 @@ that returns one. None has a fix planned yet.
 - A class whose private extension function matches a Java interface's method
   doesn't have to implement it. Calling it throws an `AbstractMethodError`.
 - Two functions that `@JvmExposeBoxed` gives the same signature.
+- `suspend fun listOf(vararg x: Int): List<Int>` of the program, called as
+  `listOf(1)` outside a coroutine, is accepted as a call of Kotlin's.
 - A lambda that returns a lambda, where only another type fits:
   `listOf(g({ 1L }) { }, g({ { 1 } }) { })` for a `<T> g(a: () -> T, b: (T) -> Unit)`.
 - An operator with an operand that never returns: `1 + stop()` with
@@ -377,8 +379,8 @@ that returns one. None has a fix planned yet.
   ours doesn't go on to Kotlin's. The same holds for a `try`.
 - `with("a".boxed) { }` for a `val <T> T.boxed: MutableList<T>` beside that
   function: ours doesn't infer `Any` for the property's type parameter.
-- `suspend fun listOf(vararg x: Int): List<Int>` of the program, called as
-  `listOf(1)` outside a coroutine, is accepted as a call of Kotlin's.
+- `f(if (c) 1 else 2)` for a `fun f(x: Comparable<Long>)`. A literal without the
+  `if` is accepted.
 - `J.get()!!` at the end of a branch whose value isn't used.
 - `S().N<Byte>()` for an inner class `N<U>` of a Java class: ours drops the type
   argument, so `first()` is an `Any!` and not a `String!`.

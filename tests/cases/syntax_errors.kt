@@ -32,15 +32,11 @@ fun f(g: (Int, Int)) {}
 val x: Box<Int = 1
 // CASE: 9 fun f() {}
 // NAMES:
-// ONLY OURS: Main.kt:2:1: UNRESOLVED_IMPORT
-// ONLY JETBRAINS: Main.kt:2:8: UNRESOLVED_IMPORT
 fun f() {}
 import a.B
 // CASE: 10 import a. .b
 // NAMES:
-// ONLY OURS: Main.kt:1:1: UNRESOLVED_IMPORT
 // ONLY JETBRAINS: Main.kt:1:12: SYNTAX
-// ONLY JETBRAINS: Main.kt:1:8: UNRESOLVED_IMPORT
 import a.*.b
 // CASE: 11 import a.B as
 // NAMES:

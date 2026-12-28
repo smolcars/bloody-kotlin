@@ -1,8 +1,9 @@
 # Type inference
 
 [compiler/infer](../compiler/infer) solves types the way JetBrains' K2 does.
-The compiler uses it for literals and branches whose parts have finished
-types. The old code in [compiler/check](../compiler/check) decides the rest.
+The compiler uses it for literals, for branches whose parts have finished
+types and for calls of one generic function. The old code in
+[compiler/check](../compiler/check) decides the rest.
 
 ## Design
 
@@ -113,8 +114,8 @@ are left to them:
 
 - calls with a lambda, a callable reference or a collection literal in an argument, and
   calls inside a builder's lambda
-- calls that are an argument of an overloaded function. A direct operand of a number's
-  operator is solved, first as an `Int` and then as what the old checker expects
+- calls that are an argument of an overloaded function. The right side of a number's operator is
+  solved with the choice of the operator's overload, in [operands.blood](../compiler/check/operands.blood)
 - calls with type arguments, context arguments, `@NoInfer` or an argument that turns into a
   functional interface or a suspend function
 - a reified parameter that would be an intersection, which can be an error
@@ -131,7 +132,7 @@ a supertype that the inference has no word for, such as a raw one, and if `s` is
 the right of `s ?:`, where K2 knows that it is `null`. So does an argument that
 a call still infers its type variables from or chooses an overload by, the
 end of a lambda that gives such a variable its type, the
-right operand of an operator that can be overloaded and the left one of `in`. If every
+right operand of an operator of something else than a number and the left one of `in`. If every
 leaf of such a tree is a number, the inference still says which one it is. The old checker keeps such a call
 half solved in its own system. Its variables and constraints would have to be
 copied in and the solutions copied back, and a lambda is checked while its call
@@ -244,7 +245,7 @@ references, with operators on literals, 2 overloads, 3 callable references, 4 la
 5 overloads that a lambda decides, 6 builder inference, 7 the rest of the old inference goes.
 Each bug belongs to the last step it needs. A step's pull request says what became of its bugs.
 
-**`tests/generated/known.tsv`**, 70 programs. They were 69 when the engine was first compared
+**`tests/generated/known.tsv`**, 63 programs. They were 69 when the engine was first compared
 with them. Of the 68 that could be, 41 stayed wrong until calls are solved in the same
 system. The switch for branches changed the list a little since.
 
@@ -256,7 +257,7 @@ system. The switch for branches changed the list a little since.
 | 6 | 3 | `buildList` |
 
 In a few of them kotlinc's program throws a `ClassCastException`, as in
-`val x = larger(1, 1u)`. Decide in the step whether to follow it.
+`val x = larger(1, 1u)`. The new inference gives it the same types, so that ours throws it too.
 
 **"Still wrong with the old checker's part"** below has 9 causes from the random trees and
 what was found since. Its last column names the step.
@@ -268,9 +269,10 @@ program shows the cause.
 | Step | Program |
 | --- | --- |
 | 1 or 4 | `with(o) { c.with(other) }` for an `o: Over<*>` |
-| 2 | `l + none()!!` for a `Long`: accepted here, but kotlinc can't infer the `T`. `l + (if (c) head(listOf(l, 300)) else 1!!)` is refused here |
+| 2 | `ul + (if (c) 1u!! else ul)` for a `ULong`: refused here. Only the operators of signed numbers are chosen with their operand |
+| 2 | `'b' < cast('c')` for a `fun <T> cast(x: Any?): T`: refused here. A comparison of a `Char` isn't chosen with its operand yet, only a range |
+| 2 | `for (k in 1..id(i))` and `5.plus(id(i))` for an `i: I` with `I : Int`: refused here. The operand stays an `I` |
 | 2 | `return (when (d) { true -> 1u!!; false -> null.orSo(ub) })!!` for an `Any?`, and `typed(same(1u, -(-(127))))` in such a tree: a branch ends in a generic call where a type is expected |
-| 2 | `listOf(long ?: if (yes) 1.5 else id(1))` for a `Long?`: the `1` becomes a `Long` here, but an `Int` with a function that has no overloads |
 | 2 | `two(1u + 1u, 3)` for a `two(a: T, b: T)`: accepted here |
 | 7 | `second(box, if (on) maybe(1) ?: 2 else 3L)` for a `second(Box<T>, V)` and a `Box<*>`: the `1` is an `Int` here and a `Long` in kotlinc. The captured type leaves the call to the older rules |
 | 7 | A warning about `val m: Map<Int, Any> = WeakHashMap()` calls the key an `Int`, and kotlinc an `Int?` |
@@ -331,10 +333,7 @@ written against the rules.
 | `{ if (c) { (if (d) { f() }) } }` as a `() -> Unit` | wants an `else` | accepted | The step for lambdas: a branch in parentheses is used as a value |
 | `{ (if (c) 1u else 1) ?: s }` as a `() -> Unit`, for a `String` | refuses it | accepted | The step for lambdas: the left side of a last `?:` is joined with the right one |
 | `pick(1!!)` for a `pick(Long?)` and a `pick(String?)`, also `maxOf(l, 1!!)` | takes a `Long` | refused, no candidate takes an `Int` | The step for overloads: an argument stays an open literal until the function is chosen |
-| `sum + (if (c) 1!! else l)` for a `plus(Long)` and a `plus(Double)` | takes the `Long` | refused | The same |
-| `i * (try { l!! } catch (e: Exception) { 1!! })` for a `Long?` | gives a `Long` | refused | The step for calls: the operand is inferred with the operator |
 | `ul + (if (c) 1u!! else ul)` for a `ULong`, also `<`, `+=` and `1u!! ?: ul` | gives a `ULong` | refused | The step for calls: an unsigned literal before a `!!` stays open too |
-| `(n ?: 1)!! in l downTo 0` for an `Int?` and a `Long`, also `i in l downTo 0` | refuses it | accepted | The step for calls: the `contains` of any `Iterable` takes only its elements |
 | `() -> Any` as `{ if (c) { if (d) 1 else 2u } else { if (d) 3 } }`, also `{ if (c) 1u else if (d) 300 }` | gives a value or a `Unit` | refused | The step for lambdas: a branch without a value gives a `Unit` |
 | `Callable<Any> { if (c) { if (d) 1u else 300 } }` | refuses it | accepted | The step for lambdas: the type argument that is written doesn't reach the lambda as an expected type |
 | `fun <T> made(v: T): List<() -> String> = listOf(object : () -> String { override fun invoke() = "$v" }, { "b" })` | accepts it | refused, a type mismatch | The step for lambdas |

@@ -1,56 +1,65 @@
 /// Writes the classes that codegen builds.
-/// shortcut: a class and its constants are in the shared heap, until codegen owns a native class.
 namespace classfile
 
 /// What a class file has behind its constants. Writing it adds constants, and their order is
 /// kotlinc's: where a name is asked for, before or after what it's the name of, matters.
-struct Writer { class: ClassPtr, pool: PoolPtr, out: std.bytes.Bytes = std.bytes.Bytes.new() }
+struct Writer { class: ClassDraft, pool: arena.Ref<ConstantPool>, out: std.bytes.Bytes = std.bytes.Bytes.new() }
 
-fn Writer.of(class: ClassPtr) -> Writer needs { rt.Go } { Writer { class: class, pool: class.pool() } }
+fn Writer.of(class: ClassDraft) -> Writer { Writer { class: class, pool: class.constants } }
 
-/// The class file.
-pub fn ClassPtr.Bytes(c: ClassPtr) -> rt.Slice<u8> needs { rt.Go } {
-    c.set_written(true)
+/// The class file. `nested` gives the entry for a class that a constant names, if it's nested in
+/// another one. Fails with what is wrong with a method's code.
+pub fn ClassDraft.file(c: ClassDraft, nested: arena.Bytes -> Option<NestedClass>) -> std.bytes.Bytes needs { arena.Memory } fails { arena.Bytes } {
     let w = Writer.of(c)
     w.names()
-    w.members(c.fields())
-    w.members(c.methods())
-    let (inner_at, inner) = w.class_attributes()
-    let start = w.pool.constants().get().file_start()
-    let file = rt.Slice.make<u8>(0, (start.len() + w.out.len()).to_i64()).append_bytes(start)
-    file.append_bytes(w.out.view_range(0, inner_at)).append_bytes(w.out.view_range(inner, w.out.len())).append_bytes(w.out.view_range(inner_at, inner))
+    w.members(c.fields)?
+    w.members(c.methods)?
+    let (inner_at, inner) = w.class_attributes(nested)
+    let file = std.bytes.Bytes.new()
+    file.push_bytes(c.constants.get().file_start())
+    for (start, end) in [(0u64, inner_at), (inner, w.out.len()), (inner_at, inner)] { file.push_bytes(w.out.view_range(start, end)) }
+    file
 }
 
 /// The class's flags and name, and what it extends.
-priv fn Writer.names(mut w: Writer) needs { rt.Go } {
+priv fn Writer.names(mut w: Writer) needs { arena.Memory } {
     let c = w.class
-    w.out.push_u16_be(c.Access())
-    w.out.push_u16_be(w.pool.Class(c.Name()))
-    w.out.push_u16_be(w.pool.Class(c.Super()))
-    w.classes(c.Interfaces())
+    w.out.push_u16_be(c.access)
+    w.class_name(c.name)
+    w.class_name(c.parent)
+    w.class_names(c.interfaces)
 }
 
-priv fn Writer.classes(mut w: Writer, names: rt.Slice<rt.Str>) needs { rt.Go } {
-    w.number(names.len())
-    for i in 0..names.len() { w.out.push_u16_be(w.pool.Class(names.at(i))) }
+/// The constants that name the parts of a class file, and those for its names.
+fn Writer.utf8(w: Writer, text: [u8]) -> u16 needs { arena.Memory } { w.pool.update { p => p.utf8(text) } }
+
+/// Writes the number of a text's constant.
+fn Writer.name(mut w: Writer, text: arena.Bytes) needs { arena.Memory } { w.out.push_u16_be(w.utf8(text.view())) }
+
+fn Writer.class_name(mut w: Writer, name: arena.Bytes) needs { arena.Memory } { w.out.push_u16_be(w.pool.update { p => p.class(name.view()) }) }
+
+priv fn Writer.class_names(mut w: Writer, names: arena.Row<arena.Bytes>) needs { arena.Memory } {
+    w.size(names.len())
+    for name in names.view() { w.class_name(name) }
 }
 
 /// Class files have the lower 16 bits of a number, such as a line, that needs more.
 @overflow(wrap)
 fn Writer.number(mut w: Writer, n: i64) { w.out.push_u16_be((n & 0xffff).to_u16()) }
 
+/// The same for an offset or a number of things.
+fn Writer.size(mut w: Writer, n: u64) { w.number(n.to_i64()) }
+
 /// Fields or methods.
-priv fn Writer.members(mut w: Writer, members: rt.Slice<Member_Ptr>) needs { rt.Go } {
-    w.number(members.len())
-    for i in 0..members.len() {
-        let m = members.at(i)
-        w.out.push_u16_be(m.access())
-        w.out.push_u16_be(m.name())
-        w.out.push_u16_be(m.desc())
+priv fn Writer.members(mut w: Writer, members: arena.Row<arena.Ref<MemberDraft>>) needs { arena.Memory } fails { arena.Bytes } {
+    w.size(members.len())
+    for member in members.view() {
+        let m = member.get()
+        for n in [m.access, m.name_number, m.descriptor_number] { w.out.push_u16_be(n) }
         let list = w.list()
-        if m.constant() != 0 { w.short(list, w.pool.Utf8(rt.text("ConstantValue")), [m.constant()]) }
-        if !m.code().is_nil() { w.code(list, m) }
-        w.class_list(list, rt.text("Exceptions"), m.excNames())
+        if m.value != 0 { w.short(list, w.utf8(b"ConstantValue"), [m.value]) }
+        if m.code is .Some(code) { w.code(list, m, code)? }
+        w.class_list(list, b"Exceptions", m.exceptions)
         w.member_attributes(list, m)
     }
 }
@@ -99,144 +108,117 @@ priv fn Writer.short(mut w: Writer, list: List, name: u16, numbers: [u16]) {
 }
 
 /// Writes an attribute with names of classes, if there are any.
-priv fn Writer.class_list(mut w: Writer, list: List, name: rt.Str, classes: rt.Slice<rt.Str>) needs { rt.Go } {
+priv fn Writer.class_list(mut w: Writer, list: List, name: [u8], classes: arena.Row<arena.Bytes>) needs { arena.Memory } {
     if classes.len() == 0 { return }
     let start = w.begin()
-    w.classes(classes)
-    w.end(list, start, w.pool.Utf8(name))
+    w.class_names(classes)
+    w.end(list, start, w.utf8(name))
 }
 
 /// What fields, methods and record components can have.
-priv fn Writer.member_attributes(mut w: Writer, list: List, m: Member_Ptr) needs { rt.Go } {
-    if m.deprecated() { w.short(list, w.pool.Utf8(rt.text("Deprecated")), []) }
-    w.signature(list, m.signature())
-    w.all_annotations(list, m.anns())
-    if m.params().len() > 0 {
-        w.parameter_annotations(list, m, true)
-        w.parameter_annotations(list, m, false)
-    }
-    if w.class.ParamNames() { w.parameter_names(list, m) }
-    if !m.deflt().is_nil() {
-        let name = w.pool.Utf8(rt.text("AnnotationDefault"))
+priv fn Writer.member_attributes(mut w: Writer, list: List, m: MemberDraft) needs { arena.Memory } {
+    if m.deprecated { w.short(list, w.utf8(b"Deprecated"), []) }
+    w.text_attribute(list, b"Signature", m.signature)
+    w.all_annotations(list, m.annotations)
+    for visible in [true, false] { w.parameter_annotations(list, m, visible) }
+    if w.class.parameter_names { w.parameter_names(list, m) }
+    if m.default_value is .Some(value) {
+        let name = w.utf8(b"AnnotationDefault")
         let start = w.begin()
-        w.value(m.deflt().get_())
+        w.value(value)
         w.end(list, start, name)
     }
 }
 
-priv fn Writer.signature(mut w: Writer, list: List, signature: rt.Str) needs { rt.Go } {
-    if signature.len() == 0 { return }
-    let name = w.pool.Utf8(rt.text("Signature"))
-    w.short(list, name, [w.pool.Utf8(signature)])
+/// Writes an attribute that is a text, if it isn't empty.
+priv fn Writer.text_attribute(mut w: Writer, list: List, name: [u8], text: arena.Bytes) needs { arena.Memory } {
+    if text.is_empty() { return }
+    let number = w.utf8(name)
+    w.short(list, number, [w.utf8(text.view())])
 }
 
 /// Writes the class's own attributes. InnerClasses comes last, as it lists the nested classes
 /// that the constants of all others name, but kotlinc has it earlier. Gives where it belongs
 /// and where it is.
-priv fn Writer.class_attributes(mut w: Writer) -> (u64, u64) needs { rt.Go } {
+priv fn Writer.class_attributes(mut w: Writer, nested: arena.Bytes -> Option<NestedClass>) -> (u64, u64) needs { arena.Memory } {
     let c = w.class
     let list = w.list()
-    if c.SourceFile().len() > 0 {
-        let name = w.pool.Utf8(rt.text("SourceFile"))
-        w.short(list, name, [w.pool.Utf8(c.SourceFile())])
-    }
-    let annotations = c.anns()
-    if c.SMAP().Inlined() {
-        let map = c.SMAP().String()
-        let name = w.pool.Utf8(rt.text("SourceDebugExtension"))
+    w.text_attribute(list, b"SourceFile", c.source_file)
+    let annotations = c.annotations
+    if c.line_map is .Some(map) && map.get().has_inlined() {
+        let text = map.get().text()
+        let name = w.utf8(b"SourceDebugExtension")
         let start = w.begin()
-        w.out.push_bytes(map.raw())
+        w.out.push_bytes(text.view_of())
         w.end(list, start, name)
-        annotations.invisible = annotations.invisible.clipped().push(source_map_annotation(map))
+        annotations.invisible = arena.Row.of(annotations.invisible.view())
+        annotations.invisible.push(source_map_annotation(text.view_of()))
     }
     let inner_at = w.out.len()
-    w.signature(list, c.Signature())
-    if !c.Enclosing().is_nil() { w.enclosing(list, c.Enclosing()) }
+    w.text_attribute(list, b"Signature", c.signature)
+    if c.enclosing is .Some(e) { w.enclosing(list, e) }
     w.all_annotations(list, annotations)
-    w.class_list(list, rt.text("PermittedSubclasses"), c.Permitted())
-    if c.components().len() > 0 { w.record(list, c.components()) }
+    w.class_list(list, b"PermittedSubclasses", c.permitted)
+    if c.components.len() > 0 { w.record(list, c.components) }
     // The methods' code has added these.
-    let constants = w.pool.constants().get()
+    let constants = w.pool.get()
     if constants.bootstrap_starts.len() > 0 {
         let start = w.begin()
-        w.number(constants.bootstrap_starts.len().to_i64())
+        w.size(constants.bootstrap_starts.len())
         w.out.push_bytes(constants.bootstraps.view())
-        w.end(list, start, w.pool.Utf8(rt.text("BootstrapMethods")))
+        w.end(list, start, w.utf8(b"BootstrapMethods"))
     }
     let inner = w.out.len()
-    w.inner_classes(list)
+    w.nested_classes(list, nested)
     (inner_at, inner)
 }
 
-/// The annotation that has a class's source map in parts, for tools that can't read the attribute.
-priv fn source_map_annotation(map: rt.Str) -> Annotation needs { rt.Go } {
-    let parts = rt.Slice.nil<ElementValue>()
-    let texts = smapChunks(map)
-    for i in 0..texts.len() { parts = parts.push(ElementValue { Tag: 's', Const: bridge.text(texts.at(i)) }) }
-    let value = ElementPair { Name: rt.text("value"), Value: ElementValue { Tag: '[', Elems: parts } }
-    Annotation { Type: rt.text("Lkotlin/jvm/internal/SourceDebugExtension;"), Values: rt.slice_of<ElementPair>([value]) }
+priv fn Writer.enclosing(mut w: Writer, list: List, e: Enclosing) needs { arena.Memory } {
+    let method: u16 = if e.method.is_empty() { 0 } else { w.pool.update { p => p.name_and_type(e.method.view(), e.descriptor.view()) } }
+    let name = w.utf8(b"EnclosingMethod")
+    w.short(list, name, [w.pool.update { p => p.class(e.class.view()) }, method])
 }
 
-priv fn Writer.enclosing(mut w: Writer, list: List, e: EnclosingMethodPtr) needs { rt.Go } {
-    let method: u16 = if e.Name().len() == 0 { 0 } else { w.pool.NameAndType(e.Name(), e.Desc()) }
-    let name = w.pool.Utf8(rt.text("EnclosingMethod"))
-    w.short(list, name, [w.pool.Class(e.Class()), method])
-}
-
-priv fn Writer.record(mut w: Writer, list: List, components: rt.Slice<Member_Ptr>) needs { rt.Go } {
+priv fn Writer.record(mut w: Writer, list: List, components: arena.Row<arena.Ref<MemberDraft>>) needs { arena.Memory } {
     let start = w.begin()
-    w.number(components.len())
-    for i in 0..components.len() {
-        let m = components.at(i)
-        w.out.push_u16_be(m.name())
-        w.out.push_u16_be(m.desc())
+    w.size(components.len())
+    for component in components.view() {
+        let m = component.get()
+        w.out.push_u16_be(m.name_number)
+        w.out.push_u16_be(m.descriptor_number)
         let own = w.list()
         w.member_attributes(own, m)
     }
-    w.end(list, start, w.pool.Utf8(rt.text("Record")))
+    w.end(list, start, w.utf8(b"Record"))
 }
-
-priv fn is_nested(class: rt.Str) -> bool needs { rt.Go } { (std.bytes.find_byte_opt(class.raw(), '$') ?? 0) > 0 }
 
 /// Writes the entries of nested classes that codegen gives, and those of the ones that
 /// constants name. A class is behind the classes that it's nested in.
-priv fn Writer.inner_classes(mut w: Writer, list: List) needs { rt.Go } {
-    let entries = rt.Slice.nil<InnerClassEntry>()
+priv fn Writer.nested_classes(mut w: Writer, list: List, nested: arena.Bytes -> Option<NestedClass>) needs { arena.Memory } {
+    let entries: Vec<NestedClass> = []
     // The JVM allows one entry for a class, but codegen can add it from the class and from its outer class.
-    let seen = rt.Map.make<rt.Str, bool>(0)
-    let given = w.class.InnerClasses()
-    for i in 0..given.len() {
-        let e = given.at(i)
-        if seen.get(e.Inner) { continue }
-        seen.set(e.Inner, true)
-        entries = entries.push(e)
-    }
-    if !w.class.Nested().is_nil() {
-        let named = rt.Slice.nil<InnerClassEntry>()
-        for text in w.pool.constants().get().nested_names() {
-            let name = rt.Str.of(text)
-            while !seen.get(name) && is_nested(name) {
-                seen.set(name, true)
-                let (e, known) = gen.call_Str__InnerClassEntry_bool(w.class.Nested(), name)
-                if !known { break }
-                named = named.push(e)
-                name = e.Outer
-            }
+    let seen: Set<Vec<u8>> = Set.new()
+    for e in w.class.nested.view() { if seen.insert(e.name.view().to_vec()) { entries.push(e) } }
+    let named: Vec<NestedClass> = []
+    for text in w.pool.get().nested_names() {
+        let name = arena.Bytes.of(text)
+        while (std.bytes.find_byte_opt(name.view(), '$') ?? 0) > 0 && seen.insert(name.view().to_vec()) {
+            let e = nested(name) ?? { break }
+            named.push(e)
+            name = e.outer
         }
-        named.sort_by({ a, b => rt.Str.cmp(a.Inner, b.Inner) < 0 })
-        entries = entries.push_all(named)
     }
-    if entries.len() == 0 { return }
+    named.sort_by({ a, b => a.name.view().cmp(b.name.view()) })
+    entries.append_copy(named)
+    if entries.is_empty() { return }
     let start = w.begin()
-    w.number(entries.len())
-    for i in 0..entries.len() {
-        let e = entries.at(i)
-        let outer: u16 = if e.Outer.len() == 0 { 0 } else { w.pool.Class(e.Outer) }
-        let simple: u16 = if e.Simple.len() == 0 { 0 } else { w.pool.Utf8(e.Simple) }
-        w.out.push_u16_be(w.pool.Class(e.Inner))
-        w.out.push_u16_be(outer)
-        w.out.push_u16_be(simple)
-        w.out.push_u16_be(e.Access)
+    w.size(entries.len())
+    for e in entries {
+        // Its own name gets its constant last.
+        let outer: u16 = if e.outer.is_empty() { 0 } else { w.pool.update { p => p.class(e.outer.view()) } }
+        let simple: u16 = if e.simple.is_empty() { 0 } else { w.utf8(e.simple.view()) }
+        w.class_name(e.name)
+        for n in [outer, simple, e.access] { w.out.push_u16_be(n) }
     }
-    w.end(list, start, w.pool.Utf8(rt.text("InnerClasses")))
+    w.end(list, start, w.utf8(b"InnerClasses"))
 }

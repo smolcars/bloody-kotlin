@@ -1,3 +1,4 @@
+// WRONG CLASSES: starts with 3 values on the stack
 // The default value of an omitted argument is a part of an inline function's
 // code: a try, a loop or a lambda's code in it starts with an empty stack, so
 // kotlinc creates the object, and initializes its class, after the arguments.

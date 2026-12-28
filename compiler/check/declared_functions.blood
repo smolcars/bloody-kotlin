@@ -1,0 +1,198 @@
+/// Resolves the signatures of functions.
+namespace check
+
+const STATIC_PLACES: str = "only members in named objects and companion objects can be annotated with '@JvmStatic'"
+const STATIC_OVERRIDE: str = "override member cannot be '@JvmStatic' in an object"
+const NEEDS_INLINE: str = "only type parameters of inline functions can be reified"
+
+/// Resolves the signature of the function `d`, a member of the class `owner` or a top-level one if that is nil.
+pub fn CheckerPtr.resolveFun(c: check.CheckerPtr, d: syntax.FunDeclPtr, owner: types.ClassSymPtr) needs { rt.Go } {
+    if d.Sym().is_nil() { d.set_Sym(c.symbol_of_function(d, owner)) }
+    let f = d.Sym()
+    let modifiers = syntax.ModifiersPtr { h: d.h }
+    // A member of a companion block is static: it doesn't see the type parameters of its class.
+    let is_static = c.inBlock()
+    c.set_inBlock(false)
+    if is_static {
+        f.set_Static(true)
+        f.set_CompanionBlock(true)
+        f.set_Private(d.Visibility() == syntax.Private)
+    }
+    f.set_Throws(c.throws(modifiers))
+    let without_bounds = c.noBoundChecks()
+    // kotlinc's plugins write code past the checks: serialization has a KSerializer<C<T>> of `class C<T : Any>` for a T without the bound.
+    if d.Plugin() { c.set_noBoundChecks(true) }
+    if d.Annotation() {
+        let what = rt.text(if owner.is_nil() { "top level function" } else { "member function" })
+        c.report_about(modifiers.PosOf(rt.text("annotation"), d.P()), "WRONG_MODIFIER_TARGET", "modifier 'annotation' is not applicable to '%s'", [what])
+    }
+    f.set_TypeParams(c.declareTypeParams(d.TypeParams(), .Function(f), false))
+    c.set_tparams(if is_static { f.TypeParams() } else { check.funTypeParams(f, owner) })
+    c.resolveBounds(d.TypeParams())
+    if !d.Recv().is_nil() {
+        c.declareRecv(d)
+        f.set_NoInferRecv(check.noInfer(d.Recv()))
+    }
+    if !d.CompanionRecv().is_nil() { f.set_CompanionRecv(c.resolveCompanionRecv(d.CompanionRecv(), d.RecvAnnotations().len() > 0)) }
+    c.declareContexts(d, f)
+    if !is_static { c.memberModifiers(d.Modifiers(), owner, d.P(), rt.text("function '").concat(d.Name()).concat(rt.text("'"))) }
+    if is_annotated(modifiers, "JvmStatic") { c.check_static_function(d, owner, is_static) }
+    c.set_function_modifiers(d, owner, is_static)
+    c.paramClashes(d.Contexts(), d.Params())
+    for i in 0..d.Params().len() {
+        let p = d.Params().at(i)
+        p.set_Sym(c.paramSym(p, c.resolveType(p.Type()), p.as_node()))
+        f.set_Params(f.Params().push(p.Sym()))
+    }
+    c.checkVarargs(d.Params())
+    c.declareEqualityBound(d, owner)
+    c.composeFun(d, owner)
+    c.set_contract(d)
+    if d.Infix() { c.checkInfix(d, if is_static || !d.CompanionRecv().is_nil() { types.ClassSymPtr {} } else { owner }) }
+    if !d.Ret().is_nil() {
+        f.set_Ret(c.resolveType(d.Ret()))
+        f.set_Resolved(true)
+        f.set_NoInferRet(check.noInfer(d.Ret()))
+    } else if d.ExprBody().is_nil() {
+        f.set_Ret(types.UnitType)
+        f.set_Resolved(true)
+    } else {
+        f.set_Infer(.Function(c, d))
+    }
+    if d.Operator() { c.checkOperatorDecl(d, owner, is_static || !d.CompanionRecv().is_nil()) }
+    if d.Suspend() { c.suspendTest(d) }
+    if d.Inline() {
+        // A static one is copied as a top-level function is.
+        c.inlineFun(d, if is_static { types.ClassSymPtr {} } else { owner })
+        c.nothingToInline(d)
+    }
+    c.inlineDecl(d, false)
+    c.check_reified_parameters(d, owner, is_static)
+    c.set_tparams(rt.Slice<types.TypeParamSymPtr> {})
+    c.set_noBoundChecks(without_bounds)
+}
+
+priv fn CheckerPtr.symbol_of_function(c: check.CheckerPtr, d: syntax.FunDeclPtr, owner: types.ClassSymPtr) -> types.FunSymPtr needs { rt.Go } {
+    let modifiers = syntax.ModifiersPtr { h: d.h }
+    types.FunSymPtr.new_(types.FunSym {
+        Name: d.Name(),
+        JVMName: check.jvmName(modifiers, rt.Str.empty()),
+        Owner: owner,
+        Decl: d.as_node(),
+        Hidden: modifiers.Hidden() || check.companionExt(modifiers, !d.Recv().is_nil()),
+        Module: c.internal(modifiers, owner, rt.Str.empty()),
+        Private: check.privateMethod(modifiers, owner),
+    })
+}
+
+/// Checks the annotation `@JvmStatic` of the function `d`.
+priv fn CheckerPtr.check_static_function(c: check.CheckerPtr, d: syntax.FunDeclPtr, owner: types.ClassSymPtr, is_static: bool) needs { rt.Go } {
+    if is_static || owner.is_nil() || !owner.Object() || owner.Anonymous() {
+        c.report(d.P(), "JVM_STATIC_NOT_IN_OBJECT_OR_COMPANION", STATIC_PLACES)
+        return
+    }
+    // The outer class of a companion object gets a static method that calls the function.
+    if !owner.CompanionOf().is_nil() {
+        if !owner.CompanionOf().Interface() { return }
+        if d.External() {
+            c.report(d.P(), "JVM_STATIC_ON_EXTERNAL_IN_INTERFACE", "'@JvmStatic' annotation cannot be used on 'external' members of interface companions")
+        } else if d.Visibility() != syntax.Public {
+            // Static methods of an interface are public.
+            let annotation = (syntax.ModifiersPtr { h: d.h }).Find(rt.Str.empty(), rt.text("JvmStatic"))
+            c.report(annotation.P(), "JVM_STATIC_ON_NON_PUBLIC_MEMBER", "only public members in interface companion objects can be annotated with '@JvmStatic'")
+        }
+        return
+    }
+    if d.Override() {
+        c.report(d.P(), "OVERRIDE_CANNOT_BE_STATIC", STATIC_OVERRIDE)
+        return
+    }
+    d.Sym().set_Static(true)
+}
+
+/// Sets what the modifiers of the function `d` say, and checks them against its body.
+priv fn CheckerPtr.set_function_modifiers(c: check.CheckerPtr, d: syntax.FunDeclPtr, owner: types.ClassSymPtr, is_static: bool) needs { rt.Go } {
+    let f = d.Sym()
+    let modifiers = syntax.ModifiersPtr { h: d.h }
+    let has_body = !d.Body().is_nil() || !d.ExprBody().is_nil()
+    let is_in_interface = !owner.is_nil() && owner.Interface()
+    f.set_Abstract(d.Abstract() || !is_static && is_in_interface && !has_body)
+    f.set_Final(owner.is_nil() || is_static || check.isFinal(d.Modifiers(), owner))
+    f.set_Operator(d.Operator())
+    f.set_Infix(d.Infix())
+    // kotlinx.coroutines writes only the name, after `import kotlin.internal.*`.
+    f.set_LowPriority(is_annotated(modifiers, "internal.LowPriorityInOverloadResolution") || is_annotated(modifiers, "LowPriorityInOverloadResolution"))
+    f.set_Suspend(d.Suspend() && c.coroutines(d.P()))
+    if d.External() {
+        f.set_External(c.external(d, owner, d.Abstract(), d.P()) && !has_body)
+    } else if f.Abstract() && has_body {
+        c.report(d.P(), "ABSTRACT_FUNCTION_WITH_BODY", "an abstract function cannot have a body")
+    } else if !f.Abstract() && !has_body && (!d.Expect() || is_static && !check.expectClass(owner)) {
+        c.report_about(d.P(), if owner.is_nil() { "NON_MEMBER_FUNCTION_NO_BODY" } else { "NON_ABSTRACT_FUNCTION_WITH_NO_BODY" }, "function '%s' must have a body", [d.Name()])
+    } else if is_in_interface && !has_body && !d.Abstract() && d.Visibility() == syntax.Private {
+        // It's abstract, but no class can implement it.
+        c.report_about(check.modPos(d.Written(), rt.text("private"), d.P()), "PRIVATE_FUNCTION_WITH_NO_BODY", "private function '%s' in an interface must have a body", [d.Name()])
+    }
+}
+
+/// Sets what the contract of the function `d` says about its parameters and its result.
+priv fn CheckerPtr.set_contract(c: check.CheckerPtr, d: syntax.FunDeclPtr) needs { rt.Go } {
+    let f = d.Sym()
+    if !d.Once().is_nil() { f.set_Once(named_parameters(d, d.Once())) }
+    let of_result = c.u().rvContracts().get(d.Body())
+    if !of_result.is_nil() {
+        f.set_ResultOf(check.rvContractParams(of_result.resultOf(), d.Params()))
+        f.set_Returned(check.rvContractParams(of_result.returned(), d.Params()))
+    }
+    if !d.InPlace().is_nil() { f.set_InPlace(named_parameters(d, d.InPlace())) }
+    if !d.AtLeastOnce().is_nil() { f.set_AtLeastOnce(named_parameters(d, d.AtLeastOnce())) }
+    if d.Calls().len() > 0 {
+        let at_most_once = rt.Map.make<rt.Str, bool>(0)
+        for i in 0..d.Calls().len() { if d.Calls().at(i).Kind.is("AT_MOST_ONCE") { at_most_once.set(d.Calls().at(i).Param, true) } }
+        let flags = named_parameters(d, at_most_once)
+        if flags.any_match({ flag => flag }) { f.set_AtMostOnce(flags) }
+    }
+    c.contractEffects(d, f)
+}
+
+/// For each parameter of the function `d`, whether its name is in `names`.
+priv fn named_parameters(d: syntax.FunDeclPtr, names: rt.Map<rt.Str, bool>) -> rt.Slice<bool> needs { rt.Go } {
+    let flags = rt.Slice.make<bool>(d.Params().len(), d.Params().len())
+    for i in 0..flags.len() { flags.set(i, names.get(d.Params().at(i).Name())) }
+    flags
+}
+
+/// Checks that only inline functions that nothing overrides have reified type parameters.
+priv fn CheckerPtr.check_reified_parameters(c: check.CheckerPtr, d: syntax.FunDeclPtr, owner: types.ClassSymPtr, is_static: bool) needs { rt.Go } {
+    for i in 0..d.TypeParams().len() {
+        let p = d.TypeParams().at(i)
+        if !p.Reified() { continue }
+        if !d.Inline() {
+            c.report(p.P(), "REIFIED_TYPE_PARAMETER_NO_INLINE", NEEDS_INLINE)
+        } else if d.Override() {
+            // A call of the overridden function couldn't pass the type.
+            c.report(p.P(), "REIFIED_TYPE_PARAMETER_IN_OVERRIDE", "override by a function with reified type parameter")
+        } else if !is_static && !owner.is_nil() && !check.virtualMember(d.Modifiers(), owner) && !check.copiedMember(d.Modifiers(), owner) {
+            // An open one has an error of its own.
+            c.report(p.P(), "REIFIED_TYPE_PARAMETER_NO_INLINE", NEEDS_INLINE)
+        }
+    }
+}
+
+/// Reports the errors of the external function or accessor `d` of the class `owner`, or of the top level if that is nil, and returns whether
+/// there are none. `is_abstract` says that it or its property, declared at `at`, is abstract.
+pub fn CheckerPtr.external(c: check.CheckerPtr, d: syntax.FunDeclPtr, owner: types.ClassSymPtr, is_abstract: bool, at: syntax.Pos) -> bool needs { rt.Go } {
+    let is_valid = false
+    if is_abstract {
+        c.report(at, "EXTERNAL_DECLARATION_CANNOT_BE_ABSTRACT", "external declaration cannot be abstract")
+    } else if !owner.is_nil() && owner.Interface() {
+        c.report(d.ExternalP(), "EXTERNAL_DECLARATION_IN_INTERFACE", "members of interfaces cannot be external")
+    } else if d.Inline() {
+        c.report(d.ExternalP(), "EXTERNAL_DECLARATION_CANNOT_BE_INLINED", "inline functions cannot be external")
+    } else {
+        is_valid = true
+    }
+    if !check.hasBody(d) { return is_valid }
+    c.report(d.ExternalP(), "EXTERNAL_DECLARATION_CANNOT_HAVE_BODY", "external declaration cannot have a body")
+    false
+}

@@ -1,0 +1,169 @@
+/// The members in Kotlin metadata that a class implements by delegation, `by`.
+namespace codegen
+
+/// Adds the members that a class delegates.
+fn GenPtr.add_delegated(g: codegen.GenPtr, s: TypeScope, mut d: metadata.Declarations, mut out: Members, decl: syntax.ClassDeclPtr) needs { arena.Memory } {
+    // Its methods have the interfaces' annotations.
+    let file = g.class_file(decl.Sym().Name().raw())
+    for member in decl.Delegated().view() {
+        let f = member.Sym()
+        let name = f.Name().raw()
+        // One that calls a body in DefaultImpls is a fake override.
+        if name.is_empty() || name.starts_with("<") || member.Impls().len() > 0 { continue }
+        let is_getter = f.Params().len() == 0
+        if member.ExtProp().len() > 0 {
+            if is_getter { out.properties.push(s.delegated_extension(mut d, file, member.ExtProp().raw(), f, member.Target())) }
+        } else if property_of(member.Target()) is .Some(property) {
+            if is_getter { out.properties.push(s.delegated_property(mut d, file, decl, property, f, member.Target())) }
+        } else {
+            out.functions.push(s.delegated_function(mut d, file, f))
+        }
+    }
+}
+
+priv fn TypeScope.delegated_function(outer: TypeScope, mut d: metadata.Declarations, file: classfile.ClassPtr, f: types.FunSymPtr) -> metadata.Function needs { arena.Memory } {
+    let declared = f.TypeParams().view()
+    let s = outer.inside(declared)
+    let type_params = s.type_params(mut d, declared)
+    any_bounds(mut d, mut type_params)
+    let flags = annotated_method(file, f) | metadata.Visibility.Public.flags() | metadata.Modality.Open.flags() | metadata.Origin.Delegated.flags() |
+        metadata.function_result(f.ReturnValue())
+    if f.Operator() { flags |= metadata.FUNCTION_OPERATOR }
+    if f.Infix() { flags |= metadata.FUNCTION_INFIX }
+    if f.Suspend() { flags |= metadata.FUNCTION_SUSPEND }
+    let params = s.value_params(mut d, f.Params().view(), [])
+    // The method may have others before them, such as a receiver.
+    let first = codegen.bridgeParams(f).view().len() - params.len()
+    // The defaults are the interface's, not its own.
+    for i in 0..params.len() { params[i].flags = annotated_param(file, f, first + i) }
+    let result = s.typ(mut d, f.Ret())
+    metadata.Function {
+        flags: flags, name: d.texts.add(f.Name().raw()), type_params: arena.place(mut d.type_params, type_params), params: arena.place(mut d.params, params),
+        receiver: if f.Ext() { .Some(s.typ(mut d, f.Recv())) } else { .None }, result: .Some(result),
+        signature: signature(mut d, f.JVM().raw(), member_descriptor(f)),
+    }
+}
+
+/// `ANNOTATED` if the method in the class file has annotations.
+priv fn annotated_method(file: classfile.ClassPtr, f: types.FunSymPtr) -> i32 needs { arena.Memory } { annotated_place(file, f, -1) }
+
+/// The same for a parameter. Before them, the method of a value class takes
+/// the value.
+priv fn annotated_param(file: classfile.ClassPtr, f: types.FunSymPtr, i: u64) -> i32 needs { arena.Memory } {
+    let takes_value = !f.Owner().is_nil() && f.Owner().Value()
+    annotated_place(file, f, i.to_i64() + (if takes_value { 1 } else { 0 }))
+}
+
+/// The accessor flags of an implemented property. An accessor is a default one
+/// unless the interface's has a body.
+priv fn delegated_accessor(has_body: bool) -> i32 {
+    metadata.Visibility.Public.flags() | metadata.Modality.Open.flags() | (if has_body { metadata.ACCESSOR_NOT_DEFAULT } else { 0 })
+}
+
+priv fn delegated_property_flags(status: u8) -> i32 {
+    metadata.Visibility.Public.flags() | metadata.Modality.Open.flags() | metadata.Origin.Delegated.flags() | metadata.PROPERTY_GETTER |
+        metadata.property_result(status)
+}
+
+/// An implemented extension property.
+priv fn TypeScope.delegated_extension(
+    outer: TypeScope, mut d: metadata.Declarations, file: classfile.ClassPtr, name: [u8], getter: types.FunSymPtr, target: types.FunSymPtr,
+) -> metadata.Property needs { arena.Memory } {
+    let declared = getter.TypeParams().view()
+    let s = outer.inside(declared)
+    let type_params = s.type_params(mut d, declared)
+    any_bounds(mut d, mut type_params)
+    let receiver = s.typ(mut d, getter.Recv())
+    let typ = s.typ(mut d, getter.Ret())
+    let out = metadata.Property {
+        flags: delegated_property_flags(target.ReturnValue()), getter_flags: delegated_accessor(has_body(target)) | annotated_method(file, getter),
+        name: d.texts.add(name), type_params: arena.place(mut d.type_params, type_params), receiver: .Some(receiver), typ: .Some(typ),
+        getter: .Some(signature(mut d, getter.JVM().raw(), member_descriptor(getter))),
+    }
+    out.setter_flags = out.flags & metadata.ACCESSOR_FLAGS
+    let setter = getter.ExtSetter()
+    if setter.is_nil() { return out }
+    out.flags |= metadata.PROPERTY_VAR
+    out.setter_flags = delegated_accessor(has_body(target.ExtSetter())) | annotated_method(file, setter)
+    out.setter = .Some(signature(mut d, setter.JVM().raw(), member_descriptor(setter)))
+    if out.setter_flags & metadata.ACCESSOR_NOT_DEFAULT != 0 {
+        let param = setter.Params().view()[0]
+        let param_type = s.typ(mut d, param.Type())
+        out.setter_param = .Some(metadata.Param { name: d.texts.add(param.Name().raw()), typ: .Some(param_type) })
+    }
+    out
+}
+
+priv fn has_body(f: types.FunSymPtr) -> bool needs { arena.Memory } {
+    syntax.node(f.Decl()) is .FunDecl(decl) && (!decl.Body().is_nil() || !decl.ExprBody().is_nil())
+}
+
+/// An implemented property, with a setter if the class has one.
+priv fn TypeScope.delegated_property(
+    s: TypeScope, mut d: metadata.Declarations, file: classfile.ClassPtr, decl: syntax.ClassDeclPtr, name: [u8], getter: types.FunSymPtr, target: types.FunSymPtr,
+) -> metadata.Property needs { arena.Memory } {
+    let is_annotated = false
+    let getter_has_body = false
+    let status = target.ReturnValue()
+    let has_source = false
+    for p in target.Owner().Props().view() {
+        if p.Name().raw() != name { continue }
+        if syntax.node(p.Decl()) is .PropDecl(source) {
+            // The annotations of the interface's property are its too.
+            is_annotated = annotated(source.Annotations(), codegen.Placement { site: rt.text("property"), untargeted: .Property })
+            if !source.Getter().is_nil() { getter_has_body = true }
+        }
+        if !p.Decl().is_nil() && !has_source {
+            has_source = true
+            status = p.ReturnValue()
+        }
+    }
+    let accessor = delegated_accessor(getter_has_body)
+    let typ = s.typ(mut d, getter.Ret())
+    let contexts: Vec<metadata.Param> = []
+    for p in getter.Contexts().view() {
+        let context_type = s.typ(mut d, p.Type())
+        contexts.push(metadata.Param { name: d.texts.add(p.Name().raw()), typ: .Some(context_type) })
+    }
+    let out = metadata.Property {
+        flags: metadata.annotated_flag(is_annotated) | delegated_property_flags(status), getter_flags: accessor | annotated_method(file, getter),
+        name: d.texts.add(name), typ: .Some(typ), context_params: arena.place(mut d.params, contexts),
+        getter: .Some(signature(mut d, getter.JVM().raw(), member_descriptor(getter))),
+    }
+    out.setter_flags = out.flags & metadata.ACCESSOR_FLAGS
+    let setter_name = setter_name_of(name)
+    for member in decl.Delegated().view() {
+        let f = member.Sym()
+        // MutableEntry.setValue is a function.
+        if f == getter || f.Params().len() != 1 || f.Name().raw() != setter_name || property_of(member.Target()).is_none() { continue }
+        out.flags |= metadata.PROPERTY_VAR
+        out.setter_flags = accessor | annotated_method(file, f)
+        out.setter = .Some(signature(mut d, f.JVM().raw(), member_descriptor(f)))
+    }
+    out
+}
+
+/// The name of the interface's property that a function is an accessor of.
+priv fn property_of(f: types.FunSymPtr) -> Option<[u8]> needs { arena.Memory } {
+    if f.is_nil() || f.Owner().is_nil() { return .None }
+    let owner = f.Owner()
+    if owner.Name().is("java/lang/CharSequence") && f.Name().is("length") { return .Some("length") }
+    // In place, as a list of them for each accessor would take much memory.
+    let library = owner.KProps()
+    let at = library.first()
+    while at >= 0 {
+        let p = library.value_at(at)
+        if p.Getter() == f || p.Setter() == f { return .Some(library.key_at(at).raw()) }
+        at = library.next(at)
+    }
+    let name = f.Name().raw()
+    for p in owner.Props().view() {
+        if p.Getter() == f || p.Setter() == f { return .Some(p.Name().raw()) }
+        if syntax.node(p.Decl()) is .PropDecl(decl) {
+            if !decl.Getter().is_nil() && decl.Getter().Sym() == f || !decl.Setter().is_nil() && decl.Setter().Sym() == f { return .Some(p.Name().raw()) }
+        }
+        let count = f.Params().len()
+        if count == 0 && name == types.GetterJVM(p).raw() || count == 1 && name == types.SetterJVM(p).raw() { return .Some(p.Name().raw()) }
+    }
+    .None
+}

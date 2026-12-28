@@ -193,7 +193,7 @@ def main():
                 parser.error(f"{folder} has {suite} already")
             start = time.monotonic()
             # The suites' runner finds the compiler here.
-            pair = Path(scratch) / suite
+            pair = Path(scratch) / f"{suite}-pair"
             (pair / "bin").mkdir(parents=True)
             proxy = pair / "bin" / COMPILER
             command = [sys.executable, Path(__file__).resolve(), "--stand-in", binary, folder, suite, env["TMPDIR"]]

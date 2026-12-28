@@ -1,0 +1,160 @@
+/// The copies of the classes that a library's inline function creates with a caller's lambdas. [template_copies](template_copies.blood) says when there
+/// are any.
+///
+/// A copy has the fields of the library's class except those for the lambdas, and fields for what the lambdas capture. Its methods are copies in which
+/// the code of a lambda stands where the method called it.
+namespace codegen
+
+/// Writes the copy of a class.
+fn InlinerPtr.write_template_copy(r: codegen.InlinerPtr, g: codegen.GenPtr, copy: codegen.RegenUsePtr) needs { arena.Memory } {
+    let (template, class) = (copy.r(), copy.r().class())
+    copy.set_name(r.next_copy_name(g))
+    copy.set_made(true)
+    let super = if class.super.is_empty() { arena.text("java/lang/Object") } else { class.super }
+    let file = g.newClass(jvm.ACC_PUBLIC | jvm.ACC_FINAL | jvm.ACC_SUPER, copy.name(), super)
+    // As in the classes that kotlinc copies.
+    file.set_ParamNames(false)
+    file.set_Interfaces(arena.Row.of<arena.Bytes>([name for name in class.interfaces.view()]))
+    file.set_Signature(class.signature)
+    for f in class.fields.view() {
+        if template.LambdaField(f.name) { continue }
+        file.AddField(f.access, f.name, f.descriptor)
+        if !f.signature.is_empty() { file.LastField().SetSignature(f.signature) }
+    }
+    let own = g.generator_for(file)
+    let outer: Option<arena.Bytes> = if copy.this() { .Some(g.this_descriptor()) } else { .None }
+    if outer is .Some(descriptor) { own.add_field(jvm.ACC_FINAL | jvm.ACC_SYNTHETIC, "this$0", descriptor.view()) }
+    for f in capture_fields(copy) { own.add_field(jvm.ACC_FINAL | jvm.ACC_SYNTHETIC, f.name.view(), f.descriptor.view()) }
+    own.write_template_constructor(copy, outer)
+    file.set_SourceFile(g.source_name())
+    for method in template.Methods().view() { g.write_template_method(file, copy, method, outer) }
+    let line = if r.x().is_nil() { 0i64 } else { (syntax.ExprBasePtr { h: r.x().h }).Pos().Line }
+    g.localClass(file, g.cls(), g.code().Name(), g.code().Desc(), line, 0, synthetic_class(PLAIN_CLASS))
+}
+
+priv fn InlinerPtr.next_copy_name(r: codegen.InlinerPtr, g: codegen.GenPtr) -> arena.Bytes needs { arena.Memory } {
+    let prefix = r.copied_class_prefix(g).view()
+    loop {
+        let name = lasting([prefix, "$$", "${g.next_number(prefix)}"])
+        if !g.file().Named().get(name) { return name }
+    }
+}
+
+/// The fields for what the lambdas capture, named as with kotlinc: `$x$inlined`. The class can have fields with such names itself, if the library
+/// compiled a copy into it.
+priv fn capture_fields(copy: codegen.RegenUsePtr) -> Vec<CapturedField> needs { arena.Memory } {
+    let taken = arena.Table.new<arena.Bytes, bool>()
+    for f in copy.r().class().fields.view() {
+        if !copy.r().LambdaField(f.name) { taken.set(f.name, true) }
+    }
+    [CapturedField {
+        variable: v, descriptor: storageDesc(v), name: distinctField(copy.caps(), v, taken, { o => lasting([lambdaField(o).view(), "$$inlined"]) }),
+    } for v in copy.caps().view()]
+}
+
+/// Writes the constructor. It stores the parameters that the class of the library has too and the captures, then calls the constructor of the superclass
+/// with the instructions from the library's class.
+priv fn GenPtr.write_template_constructor(own: codegen.GenPtr, copy: codegen.RegenUsePtr, outer: Option<arena.Bytes>) needs { arena.Memory } {
+    let (template, name) = (copy.r(), copy.name().view())
+    let _ = own.begin_in(own.cls(), jvm.ACC_PUBLIC, "<init>", copy.ctor().view())
+    let this = own.this_local()
+    // The new locals of the library's parameters, by their number and by the local that they had.
+    let (by_number, by_local) = (arena.Table.new<i64, i64>(), arena.Table.new<i64, i64>())
+    let old = 1i64
+    let params = classfile.DescParams(template.Ctor())
+    for k in 0i64..params.len() {
+        if !template.Args().has(k) {
+            let slot = own.new_local(params.at(k).view())
+            by_number.set(k, slot)
+            by_local.set(old, slot)
+        }
+        old += classfile.KindOf(params.at(k)).Size()
+    }
+    let outer_slot = if outer is .Some(descriptor) { own.new_local(descriptor.view()) } else { -1i64 }
+    let fields = capture_fields(copy)
+    let slots = [own.new_local(f.descriptor.view()) for f in fields]
+    for s in template.Stores().view() { own.store_in_copy(name, this, s.Field.view(), s.Desc.view(), by_number.get(s.Param)) }
+    if outer is .Some(descriptor) { own.store_in_copy(name, this, "this$0", descriptor.view(), outer_slot) }
+    for k in 0..fields.len() { own.store_in_copy(name, this, fields[k].name.view(), fields[k].descriptor.view(), slots[k]) }
+    own.local(jvm.ALOAD, this)
+    for part in [template.Super(), template.After()] {
+        for i in part.view() { own.copy_constructor_instruction(name, i, by_local) }
+    }
+    own.op(jvm.RETURN)
+    own.check()
+}
+
+priv fn GenPtr.store_in_copy(own: codegen.GenPtr, class: [u8], this: i64, field: [u8], descriptor: [u8], slot: i64) needs { arena.Memory } {
+    own.local(jvm.ALOAD, this)
+    own.load_as(descriptor, slot)
+    own.put_field(class, field, descriptor)
+}
+
+/// Copies an instruction of the constructor from the library's class. `locals` has the new local of each parameter's old one.
+priv fn GenPtr.copy_constructor_instruction(own: codegen.GenPtr, class: [u8], i: classfile.Insn, locals: arena.Table<i64, i64>) needs { arena.Memory } {
+    let op = i.Op
+    if op == jvm.INVOKESPECIAL {
+        own.call_constructor(i.Owner.view(), i.Desc.view())
+    } else if op == jvm.PUTFIELD {
+        own.put_field(class, i.Name.view(), i.Desc.view())
+    } else if jvm.ILOAD <= op && op <= jvm.ALOAD {
+        own.local(op, if op == jvm.ALOAD && i.Local == 0 { 0 } else { locals.get(i.Local) })
+    } else if op == jvm.ACONST_NULL {
+        own.op(op)
+    } else {
+        own.int(i.Int.to_i32())
+    }
+}
+
+/// Writes a method of the copy: the library's, copied like the body of an inline function whose parameters are the fields with the lambdas. The lambdas
+/// find their captures in locals.
+priv fn GenPtr.write_template_method(g: codegen.GenPtr, file: classfile.ClassPtr, copy: codegen.RegenUsePtr, method: inline.RegenMethod, outer: Option<arena.Bytes>) needs { arena.Memory } {
+    let (member, class) = (method.member, copy.name().view())
+    let frame = codegen.LambdaCtxPtr.new_(codegen.LambdaCtx { slots: arena.Table.new<types.VarSymPtr, i64>(), class: true })
+    let own = codegen.GenPtr.new_(codegen.Gen {
+        file: g.file(), cls: file, owner: g.thisClass(), shared: g.shared(), copied: g.copyStack(), prefix: lasting([member.name.view(), "$$lambda"]), lam: frame,
+        noLines: g.noLines(), lines: g.lines().inLambda(), lambdaReified: g.reifiedSubst(), libLine: g.libLine(), libFn: g.libFn(),
+    })
+    let written = own.begin_in(file, member.access, member.name.view(), member.descriptor.view())
+    if !member.signature.is_empty() { written.SetSignature(member.signature) }
+    let is_static = (member.access & jvm.ACC_STATIC) != 0
+    if !is_static { let _ = own.this_local() }
+    let params = classfile.DescParams(member.descriptor)
+    let slots = [own.new_local(param.view()) for param in params.view()]
+    if outer is .Some(descriptor) {
+        frame.set_this(own.new_local(descriptor.view()))
+        own.local(jvm.ALOAD, 0)
+        own.get_field(class, "this$0", descriptor.view())
+        own.local(jvm.ASTORE, frame.this())
+    }
+    for f in capture_fields(copy) {
+        let slot = own.new_local(f.descriptor.view())
+        own.local(jvm.ALOAD, 0)
+        own.get_field(class, f.name.view(), f.descriptor.view())
+        own.local(storeOpOf(f.descriptor), slot)
+        frame.slots().set(f.variable, slot)
+    }
+    // What the body takes. Fields with lambdas have no place among it.
+    if !is_static { own.local(jvm.ALOAD, 0) }
+    for k in 0..slots.len() { own.load_as(params.view()[k].view(), slots[k]) }
+    own.inlineWith(method.Body, syntax.CallPtr {}, { r => r.take_field_lambdas(copy, method.Body) })
+    let result = classfile.RetDesc(member.descriptor)
+    if result.is("V") { own.op(jvm.RETURN) } else { own.return_as(result.view()) }
+    own.check()
+}
+
+/// Gives the copy of a method's body the lambdas that the method takes from fields.
+priv fn InlinerPtr.take_field_lambdas(r: codegen.InlinerPtr, copy: codegen.RegenUsePtr, body: inline.BodyPtr) needs { arena.Memory } {
+    let renamed = arena.Table.with_room<arena.Bytes, arena.Bytes>(1)
+    renamed.set(copy.r().Template().Name(), copy.name())
+    r.set_renamed(renamed)
+    for i in 0i64..body.Params().len() {
+        let param = body.Params().at(i)
+        if param.Field().is_empty() { continue }
+        let lambda = copy.lambdas().get(param.Field())
+        r.lambdas().set(i, lambda)
+        for at in param.Loads().view() { r.skip().set(at, true) }
+        for at in param.Swaps().view() { r.skip().set(at, true) }
+        for at in param.Invokes().view() { r.invokes().set(at, lambda) }
+    }
+}

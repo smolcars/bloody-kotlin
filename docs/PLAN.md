@@ -160,7 +160,7 @@ package. CI fails when a package gets more of them, unless others lose as many.
 5. [ ] Turn the package variables into Blood constants. That removes the
    startup data. The heap's layout depends on it.
    - [x] The name tables of the checker and the other packages
-   - [x] Error values. They are numbers now, no objects ([known.blood](../compiler/failures/known.blood)).
+   - [x] Error values. Nothing compares errors any more: a [Failure](../compiler/failures/failure.blood) has a kind for what callers ask.
    - [x] Small objects and lists: annotation sites, number tables, system messages, the names a `@Suppress` may give
    - [x] The constants of `types.Type`, such as `types.IntType`
    - [ ] The lists of types that can be compared and hashed
@@ -316,7 +316,7 @@ or more pull requests for each row.
 | 7 | `suppress`, `suppressible`, `inlinefun`, `suspend` | 4,048 | yes |
 | 8 | `flow`, `narrowing`, `funcnarrow`, `always_jumps` | 4,959 | |
 | 9 | `when`, `exceptions`, `equality` | 2,583 | yes |
-| 10 | `stmt` | 4,007 | |
+| 10 | `stmt` | 4,007 | yes |
 
 The other 117,000 lines resolve calls, types and expressions or belong to
 plugins. Calls and types are part of the new inference, step 2 above. The plugins

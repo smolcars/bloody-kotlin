@@ -250,13 +250,23 @@ priv fn class_end(d: syntax.ClassDeclPtr) -> syntax.Pos needs { rt.Go } {
     end
 }
 
-/// Calls `see`, as `walk_code` does, for the code of the file, and for that in `companion { }` blocks, which `walk_code` leaves
-/// out.
-priv fn CheckerPtr.walk_all_code(c: check.CheckerPtr, see: (rt.Iface) -> bool) needs { rt.Go } {
-    check.walk_code(c.file().Decls(), see)
-    for i in 0i64..c.classes().len() {
-        let blocks = check.companionBlocks(c.classes().at(i))
-        for j in 0i64..blocks.len() { check.walk_code(blocks.at(j).Members(), see) }
+/// Calls `see`, as `walk_code` does, for the code of declarations, and for that in the `companion { }` blocks of their classes
+/// and of local ones, which `walk_code` leaves out.
+priv fn walk_all_code(declarations: rt.Slice<rt.Iface>, see: (rt.Iface) -> bool) needs { rt.Go } {
+    check.walk_code(declarations, { n =>
+        if syntax.node(n) is .LocalClass(n) { walk_companion_blocks(n.Decl().Members(), see) }
+        see(n)
+    })
+    walk_companion_blocks(declarations, see)
+}
+
+priv fn walk_companion_blocks(declarations: rt.Slice<rt.Iface>, see: (rt.Iface) -> bool) needs { rt.Go } {
+    for i in 0i64..declarations.len() {
+        match syntax.node(declarations.at(i)) {
+            .CompanionBlock(block) => { walk_all_code(block.Members(), see) }
+            .ClassDecl(class) => { walk_companion_blocks(class.Members(), see) }
+            _ => {}
+        }
     }
 }
 
@@ -270,7 +280,7 @@ pub fn CheckerPtr.codeSuppressRanges(c: check.CheckerPtr, rs: rt.Slice<check.Sup
     defer { rt.unframe(frame_) }
     let rs = rt.Ptr.at<rt.Slice<check.SuppressRange>>(frame_.at, rs)
     let see = rt.Func.of(34, rt.Ptr.at<(rt.Ptr<rt.Slice<check.SuppressRange>>, check.CheckerPtr)>(frame_.at + 2, (rs, c)).h)
-    c.walk_all_code({ n => gen.call_Iface__bool(see, n) })
+    walk_all_code(c.file().Decls(), { n => gen.call_Iface__bool(see, n) })
     return rs.get()
 }
 
@@ -429,14 +439,12 @@ pub fn suppressedBy(e: syntax.ErrorPtr, rs: rt.Slice<check.SuppressRange>) -> (c
 /// or superclass's companion around it that has one, or else of a file. Otherwise "".
 pub fn CheckerPtr.const_string(c: check.CheckerPtr, name: rt.Str, at: syntax.Pos) -> rt.Str needs { rt.Go } {
     let around = rt.Slice<syntax.ClassDeclPtr> {}
-    for i in 0i64..c.classes().len() {
-        let class = c.classes().at(i)
-        if is_in(at, class) { around = around.push(class) }
-    }
-    c.walk_all_code({ n =>
+    c.note_classes(mut around, c.file().Decls(), at, line_end(at.Line))
+    c.note_classes(mut around, c.file().Expects(), at, line_end(at.Line))
+    walk_all_code(c.file().Decls(), { n =>
         match syntax.node(n) {
-            .LocalClass(n) => { if is_in(at, n.Decl()) { around = around.push(n.Decl()) } }
-            .ObjectExpr(n) => { if is_in(at, n.Decl()) { around = around.push(n.Decl()) } }
+            .Block(block) => { c.note_classes(mut around, block.Stmts(), at, if block.End().Line == 0 { line_end(at.Line) } else { block.End() }) }
+            .ObjectExpr(n) => { c.note_class(mut around, n.Decl(), at, line_end(at.Line)) }
             _ => {}
         }
         true
@@ -456,8 +464,52 @@ pub fn CheckerPtr.const_string(c: check.CheckerPtr, name: rt.Str, at: syntax.Pos
     if variable.is_nil() { rt.Str {} } else { const_string_of(variable) }
 }
 
-priv fn is_in(at: syntax.Pos, class: syntax.ClassDeclPtr) -> bool needs { rt.Go } {
-    !class.is_nil() && !check.before(at, class.P()) && !check.before(class_end(class), at)
+/// Adds to `around` the classes of a list of declarations or statements that a position is in, and those nested in them. The
+/// list ends at `end`.
+priv fn CheckerPtr.note_classes(c: check.CheckerPtr, mut around: rt.Slice<syntax.ClassDeclPtr>, list: rt.Slice<rt.Iface>, at: syntax.Pos, end: syntax.Pos) needs { rt.Go } {
+    for i in 0i64..list.len() {
+        match syntax.node(list.at(i)) {
+            .ClassDecl(class) => { c.note_class(mut around, class, at, c.start_after(list, i, class.P(), end)) }
+            .LocalClass(local) => { c.note_class(mut around, local.Decl(), at, c.start_after(list, i, local.Decl().P(), end)) }
+            .CompanionBlock(block) => { c.note_classes(mut around, block.Members(), at, c.start_after(list, i, block.P(), end)) }
+            _ => {}
+        }
+    }
+}
+
+/// Adds a class to `around`, and those nested in it, if a position is in it. What follows it starts at `next`: a class without
+/// a body only knows the line where it ends.
+priv fn CheckerPtr.note_class(c: check.CheckerPtr, mut around: rt.Slice<syntax.ClassDeclPtr>, class: syntax.ClassDeclPtr, at: syntax.Pos, next: syntax.Pos) needs { rt.Go } {
+    if class.is_nil() || check.before(at, class.P()) { return }
+    let has_body = class.End().Line != 0
+    if check.before(if has_body { class.End() } else { class_end(class) }, at) || (!has_body && !check.before(at, next)) { return }
+    around = around.push(class)
+    c.note_classes(mut around, class.Members(), at, line_end(at.Line))
+}
+
+/// Where the first declaration or statement after one at `p` in a list starts, with its annotations, or else `end`. What the
+/// compiler or a plugin adds isn't after it.
+priv fn CheckerPtr.start_after(c: check.CheckerPtr, list: rt.Slice<rt.Iface>, index: i64, p: syntax.Pos, end: syntax.Pos) -> syntax.Pos needs { rt.Go } {
+    for i in index + 1..list.len() {
+        let node = list.at(i)
+        let (place, annotations) = match syntax.node(node) {
+            .FunDecl(d) => (d.P(), d.Annotations())
+            .PropDecl(d) => (d.P(), d.Annotations())
+            .ClassDecl(d) => (d.P(), d.Annotations())
+            .TypeAliasDecl(d) => (d.P(), d.Annotations())
+            .SecondaryCtor(d) => (d.P(), d.Annotations())
+            .InitBlock(d) => (d.P(), rt.Slice<syntax.Annotation> {})
+            .CompanionBlock(d) => (d.P(), rt.Slice<syntax.Annotation> {})
+            .LocalFun(d) => (d.Decl().P(), d.Decl().Annotations())
+            .LocalClass(d) => (d.Decl().P(), d.Annotations())
+            _ => (check.nodePos(node), c.file().Annotated().get(node))
+        }
+        if check.before(p, place) {
+            for j in 0i64..annotations.len() { if check.before(annotations.at(j).P, place) { place = annotations.at(j).P } }
+            return place
+        }
+    }
+    end
 }
 
 /// The value of the property with a name that a class sees in its superclasses' companions, or in a static field of them, if
@@ -467,14 +519,12 @@ priv fn CheckerPtr.inherited_const_string(c: check.CheckerPtr, class: types.Clas
     let above = class.Super()
     while !above.is_nil() {
         above.Ensure()
+        let companion = above.Companion()
         // A library's constants are static fields.
         let variable = above.Fields().get(name)
-        let is_private = false
-        if variable.is_nil() && !above.Companion().is_nil() {
-            variable = above.Companion().Prop(name)
-            is_private = above.Companion().Private() || check.declVisibility(above.Companion().Decl()).0 == syntax.Private
-        }
+        if variable.is_nil() && !companion.is_nil() { variable = companion.Prop(name) }
         if !variable.is_nil() {
+            let is_private = !companion.is_nil() && (companion.Private() || check.declVisibility(companion.Decl()).0 == syntax.Private)
             is_private = is_private || variable.Private() || check.propVisibility(variable).0 == syntax.Private || (variable.PackagePrivate() && !c.samePackage(above))
             if !is_private || around.any_match({ d => d.Sym() == above }) { return .Some(const_string_of(variable)) }
         }

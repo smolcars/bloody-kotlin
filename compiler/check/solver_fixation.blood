@@ -1,0 +1,258 @@
+namespace check
+
+// The type that a variable gets once the constraints on it are complete, as K2's ResultTypeResolver and its fixation have it
+
+/// What a variable is inferred from. Bounds with other unsolved variables aren't here.
+@derive(Copy)
+struct Evidence {
+    lowers: arena.Row<types.Type> = arena.Row<types.Type> {}
+    uppers: arena.Row<types.Type> = arena.Row<types.Type> {}
+    /// Its declared bounds that are self types, with a star for it, where nothing else says what it is
+    own_star: arena.Row<types.Type> = arena.Row<types.Type> {}
+    /// Whether only declared bounds name another variable, as for the R of a `<T : A, R : T>` in a call that gives neither
+    has_only_declared: bool = false
+}
+
+/// Fixes `v` to its type, and reports what is wrong with that.
+pub fn SystemPtr.fix(s: check.SystemPtr, v: check.TvarPtr) needs { arena.Memory } {
+    let v = v
+    if s.forks().len() > 0 {
+        s.resolveForks()
+        // The variable of a copy, if a branch was taken
+        v = s.byVar().get(v.v())
+    }
+    if s.take_solution(v) { return }
+    s.drop_results_beside_unit(v)
+    s.take_literals_below(v)
+    s.report_mixed_signs(v)
+    let found = s.evidence_of(v)
+    let has_literals = v.lits().len() > 0
+    let is_star = !found.has_only_declared && found.lowers.len() == 0 && !has_literals && found.uppers.len() == 0 && (v.star() || found.own_star.len() > 0)
+    let t = s.type_from(v, found)
+    if v.lits().len() > 0 && s.is_nullable_literal(v) { t = if s.refuses_null(v, t) { t.NonNull() } else { t.Nullable() } }
+    let is_from_above = found.lowers.len() == 0 && v.lits().len() == 0 && found.uppers.len() > 0
+    let is_suspend = false
+    if s.suspend_lambda_type(v, found.lowers, found.uppers) is .Some(suspended) {
+        // It is out of the declared bound, which is reported below.
+        t = suspended
+        is_suspend = true
+    }
+    let settled_bounds: Vec<i64> = Vec.new()
+    if is_from_above { t = s.within_declared(v, t, mut settled_bounds) }
+    // As K2 approximates the input types of a lambda: the T of `it.checkType { }` for a lambda that takes a capture
+    if found.lowers.len() > 0 && s.is_lambda_input(v) { t = check.approxCaptures(t) }
+    t = s.without_failed(v, t, found.lowers)
+    if !s.onlyInputOK(v, t) { s.report_not_in_inputs(v) }
+    v.set_fixed(true)
+    v.set_approx(is_star)
+    if s.vals().is_nil() { s.set_vals(arena.Table.new<types.TypeParamSymPtr, types.Arg>()) }
+    if v.uninferred() && t.kind == .Invalid && !t.is_not_null { t = check.uninferredType }
+    s.vals().set(v.v(), types.Arg { T: t })
+    if t.kind == .Invalid { return }
+    s.forget_declared(v)
+    s.constrain_with(v, t)
+    if v.captBound() && (found.lowers.len() > 0 || v.lits().len() > 0) && !is_star && !v.proj() && t.kind != .Nothing { s.report_captured_bound(v, t) }
+    // A captured star and a projection's captured type are within the bounds, as of Kotlin 2.5 (KT-79864) also where an argument's type is a capture that K2 keeps: `valueOf(d::class.myJava, s)` for a
+    // `<T : Enum<T>> valueOf(Class<T>, String)`. The code of a plugin isn't checked, as kotlinc's plugins write IR: that of serialization passes the T of a class to an
+    // `encodeNullableSerializableElement<T : Any>`.
+    if !is_star && !v.proj() && !s.c().plugin() { s.check_declared_bounds(v, t, settled_bounds, is_from_above || is_suspend) }
+    if v.capt_variance() != .Invariant {
+        s.vals().set(v.v(), v.capt())
+    } else if found.own_star.len() == 1 && v.v().Bounds().len() == 1 {
+        // The captured star itself: a `Klass<T>` is a `Klass<*>` for it, not a `Klass<Klass<*>>`. T alone is still a `Klass<*>`.
+        s.vals().set(v.v(), types.Arg { variance: .Star })
+    }
+}
+
+// What is known
+
+/// Drops the lower bounds of the result variable `v` of a lambda that the last expression of its body gave, where the type expected of the call makes the lambda one coerced to Unit, and the declared bounds of
+/// the variable of the expression exclude a Unit. K2 adds the type of the last expression as a constraint of such a lambda only if it is compatible, so the expression is a statement and its variable isn't
+/// inferred: the T of a `materializeNumber<T : Number>()` in `run { run { materializeNumber() } }` where a Unit is expected.
+priv fn SystemPtr.drop_results_beside_unit(s: check.SystemPtr, v: check.TvarPtr) needs { arena.Memory } {
+    let results = v.tailLow()
+    if results.len() == 0 { return }
+    let is_unit = v.upper().any_match({ upper =>
+        let bound = s.apply(upper)
+        bound.kind == .Unit && !bound.is_nullable
+    })
+    if !is_unit { return }
+    for i in 0..results.len() {
+        let other = s.unfixedVar(results.at(i))
+        if other.is_nil() || other == v || !s.boundExcludes(results.at(i), types.UnitType) { continue }
+        v.set_lower(v.lower().remove_matching({ lower => s.unfixedVar(lower) == other }))
+        // With the Unit that the bound through `v` gave it, which its bounds exclude
+        other.set_upper(other.upper().remove_matching({ upper => s.unfixedVar(upper) == v || types.Type.same(s.apply(upper), types.UnitType) }))
+    }
+    v.set_tailLow(arena.Row<types.Type> {})
+}
+
+/// Gives `v` the literals of the unsolved variables below it, as K2 incorporates `ILT <: T1` and `T1 <: T`: the T of `both(id(1), id(""))` has a 1 and a "" below.
+priv fn SystemPtr.take_literals_below(s: check.SystemPtr, v: check.TvarPtr) needs { arena.Memory } {
+    let lowers = v.lower()
+    for i in 0..lowers.len() {
+        let lower = lowers.at(i)
+        let other = s.unfixedVar(if s.is_given_below(v, lower) { lower.NonNull() } else { lower })
+        if other.is_nil() || other == v { continue }
+        for literal in other.lits().view() { if !v.lits().any_match({ own => own == literal }) { v.set_lits(v.lits().with(literal)) } }
+    }
+}
+
+/// Leaves `v` only its signed literals if it has both kinds, and returns the types of the unsigned ones: no type is both an integer literal's and an unsigned one's, so a `1u` is a UInt beside a `1`.
+priv fn SystemPtr.take_unsigned(s: check.SystemPtr, v: check.TvarPtr) -> arena.Row<types.Type> needs { arena.Memory } {
+    let found = arena.Row<types.Type> {}
+    let literals = v.lits()
+    let signed = arena.Row<syntax.IntLitPtr> {}
+    for literal in literals.view() { if !literal.Unsigned() { signed.push(literal) } }
+    if signed.len() == 0 || signed.len() == literals.len() { return found }
+    for literal in literals.view() { if literal.Unsigned() { found.push(s.c().unsignedLit(literal, check.noWant)) } }
+    v.set_lits(signed)
+    found
+}
+
+/// Whether `t` is another variable that couldn't be inferred, which is reported already. As in K2 it is no bound: the others it bounds can't be inferred either and are reported too, as each of
+/// `id(id(materialize()))`.
+priv fn SystemPtr.is_failed_other(s: check.SystemPtr, v: check.TvarPtr, t: types.Type) -> bool needs { arena.Memory } {
+    let other = s.own_variable(t)
+    !other.is_nil() && other != v && other.uninferred()
+}
+
+/// What `v` is inferred from.
+priv fn SystemPtr.evidence_of(s: check.SystemPtr, v: check.TvarPtr) -> Evidence needs { arena.Memory } {
+    let c = s.c()
+    let lowers = s.take_unsigned(v)
+    let stubs = arena.Row<types.Type> {}
+    for lower in v.lower().view() {
+        if s.is_failed_other(v, lower) || s.is_given_below(v, lower) { continue }
+        let t = s.apply(lower)
+        // `listOf(set(key, null))` is a `List<Nothing?>`.
+        if !t.HasVars() { lowers.push(types.ApproxFlexNothing(t)) } else if c.onlyStubs(t) { stubs.push(t) }
+    }
+    let has_literals = v.lits().len() > 0
+    // Only the variable of a builder: see `stubInference`.
+    if lowers.len() == 0 && !has_literals && stubs.len() == 1 { lowers = stubs }
+    let uppers = arena.Row<types.Type> {}
+    let stubs_above = arena.Row<types.Type> {}
+    for upper in v.upper().view() {
+        if s.is_failed_other(v, upper) { continue }
+        let t = s.apply(upper)
+        if !t.HasVars() { uppers.push(t) } else if c.onlyStubs(t) { stubs_above.push(t) }
+    }
+    // Or one it is below: `cont.resumeWith(failure(e))` for a `Continuation<T>` gives the R of failure's `Result<R>` a T above.
+    if lowers.len() == 0 && !has_literals && uppers.len() == 0 && stubs_above.len() == 1 { uppers = stubs_above }
+    // As in K2, the `Nothing?` of a null alone yields to an upper bound: `bar(null, r) ?: x` with a T `String?` for an expected `String?`.
+    if uppers.len() > 0 && !has_literals && lowers.len() == 1 && lowers.at(0).kind == .Null { lowers = arena.Row<types.Type> {} }
+    if lowers.len() > 0 && !has_literals && v.reified() && !lowers.any_match({ t => t.kind != .Nothing && t.kind != .Null }) {
+        // Nothing is no reified type argument: as in K2, one yields to an upper bound, a declared one too. The T of `takeReified<T : Bound>(null)` is a Bound.
+        let above = if uppers.len() == 0 { s.known_declared(v) } else { uppers }
+        if above.len() > 0 {
+            lowers = arena.Row<types.Type> {}
+            uppers = above
+        }
+    }
+    let found = Evidence { lowers: lowers, uppers: uppers }
+    if lowers.len() == 0 && !has_literals && !v.star() && !v.synth() { found = s.with_self_bounds(v, uppers) }
+    let has_only_declared = v.lower().len() == 0 && !has_literals && v.upper().len() > 0 && !v.star() && !v.synth() && !v.selectUp() && !v.throwUp() && !v.upper().any_match({ upper => !is_bound(v.declUp(), upper) })
+    // The variable of a builder is inferred from the stubs of its lambda.
+    found.has_only_declared = has_only_declared && c.stubs().len() == 0 && stubs.len() == 0 && stubs_above.len() == 0 && s.lambdas().len() == 0
+    found
+}
+
+/// The declared bounds of `v` without variables, but for an `Any?`.
+priv fn SystemPtr.known_declared(s: check.SystemPtr, v: check.TvarPtr) -> arena.Row<types.Type> needs { arena.Memory } {
+    let found = arena.Row<types.Type> {}
+    for bound in v.v().Bounds().view() {
+        let t = s.apply(bound)
+        if !t.HasVars() && !(t.kind == .Class && t.class.is_nil() && t.is_nullable) { found.push(t) }
+    }
+    found
+}
+
+/// What `v` is inferred from if it has at most the upper bounds `uppers`: a declared bound that is a self type counts as one where there is no other, see `self_bounds`.
+priv fn SystemPtr.with_self_bounds(s: check.SystemPtr, v: check.TvarPtr, uppers: arena.Row<types.Type>) -> Evidence needs { arena.Memory } {
+    if s.self_bounds(v) is .Some(own) {
+        if uppers.len() == 0 { return if own.bounds.len() > 0 { Evidence { uppers: own.bounds } } else { Evidence { own_star: own.starred } } }
+        // Only upper constraints, all supertypes of the star of a self type and none of its class: K2 2.5 infers `U & Captured(*)`, which is the captured star, within the bound. That is the E of an
+        // `<E : Enum<E>>` for an `L<out E>` that is expected as an `L<Any>`.
+        if own.bounds.len() == 0 && own.starred.len() == 1 && s.is_starred_bound_below(own.starred.at(0), uppers) { return Evidence { own_star: own.starred } }
+    }
+    Evidence { uppers: uppers }
+}
+
+// After the choice
+
+/// `t`, the type that the constraints above `v` give it, within its declared bounds: K2 infers the intersection of all. There are few intersection types here, so a bound below the constraints is taken, and
+/// otherwise the constraints are kept, empty or not: the S of a `fun <S : Out<B>>` for a `Foo<in S>` and a `Foo<K>` with a `K : Out<L>` is a `K & Out<B>`. `settled` gets the places of the bounds that aren't
+/// checked again.
+priv fn SystemPtr.within_declared(s: check.SystemPtr, v: check.TvarPtr, t: types.Type, mut settled: Vec<i64>) -> types.Type needs { arena.Memory } {
+    let c = s.c()
+    let t = t
+    let bounds = v.v().Bounds()
+    for i in 0..bounds.len() {
+        let bound = s.apply(bounds.at(i))
+        if bound.HasVars() || c.subtype(t, bound) { continue }
+        if c.subtype(bound, t) {
+            t = bound
+        } else if !types.MayBeNull(t) && c.subtype(bound.NonNull(), t) {
+            t = bound.NonNull()
+        } else if v.reified() {
+            let parts = "['${check.ownedTypeString(bound).to_str()}' & '${check.ownedTypeString(t).to_str()}']"
+            let message = arena.Bytes.of("type argument for reified type parameter '${v.v().Name().to_str()}' was inferred to the intersection of ${parts}. Reification of an intersection type results in the common supertype being used. This may lead to subtle issues and an explicit type argument is encouraged")
+            s.report(check.InferError { pos: v.pos(), name: arena.text("TYPE_INTERSECTION_AS_REIFIED_ERROR"), msg: message })
+        } else if is_suspend_of_bound(v, t, bound) {
+            // Reported as out of the bound
+            continue
+        }
+        // For the others, kotlinc only warns if the intersection is empty: the T of a `fun <T : Foo> foo(): T?` for a `Bar?` is a `Foo & Bar`.
+        settled.push(i)
+    }
+    t
+}
+
+/// `t`, or an error type if something that is an error leaves `v` uninferred.
+priv fn SystemPtr.without_failed(s: check.SystemPtr, v: check.TvarPtr, t: types.Type, lowers: arena.Row<types.Type>) -> types.Type needs { arena.Memory } {
+    let t = t
+    if !v.uninferred() && s.has_failed_lambda(v, t) {
+        // A lambda passed for it whose result is an error, `id { undefined() }` or `id { [] }` without a `listOf`, is K2's lambda of an unknown return type (kt85842NoStdlib.kt).
+        s.report_unknown(v)
+        t = types.InvalidType
+    }
+    let open = s.lambdas_without_result(v)
+    // A lambda passed for it whose result has a variable that isn't inferred, `id { emptyList() }`: K2's variable of the return type of the lambda isn't inferred either and is reported at the lambda as an
+    // implicit parameter. It leaves `v` uninferred where nothing else bounds it (collectionLiterals/multipleOverloads/lambdaInCL.kt).
+    for lambda in open {
+        s.report(check.InferError { pos: syntax.StartPos(lambda.as_node()), name: arena.text("CANNOT_INFER_IT_PARAMETER_TYPE"), msg: arena.text("cannot infer type for implicit value parameter 'it'. Specify it explicitly.") })
+    }
+    if !open.is_empty() && !v.uninferred() && s.is_bounded_by_lambda(v) {
+        s.report_unknown(v)
+        t = types.InvalidType
+    }
+    if v.uninferred() || t.kind == .Invalid || v.lits().len() > 0 || lowers.len() == 0 || lowers.any_match({ lower => !has_unknown(lower) }) || !s.c().inUninferredRecv() { return t }
+    // Bounded only by the type of a parameter of a lambda whose receiver's variable couldn't be inferred, the `it` of `b { }` for a `fun <R> b(lambda: R.(List<R>) -> Unit)`: K2's types of the uninferred R
+    // leave it uninferred too, as the T of `it.extension()` (stubTypeReceiverRestriction.kt).
+    s.report_unknown(v)
+    types.InvalidType
+}
+
+/// Whether `t` has an error type that isn't reported.
+priv fn has_unknown(t: types.Type) -> bool needs { arena.Memory } { t.Has({ part => part.kind == .Invalid && !check.reportedError(part) }) }
+
+/// Drops the declared bounds that mention `v` from those that the variables have only by declaration: they are constraints of the fixation now, which K2 counts, as the `T <: G` of a `<G : Enum<G>, T : G>` once
+/// the receiver tells G.
+priv fn SystemPtr.forget_declared(s: check.SystemPtr, v: check.TvarPtr) needs { arena.Memory } {
+    let own = v.v()
+    for other in s.vars().view() {
+        if other.declUp().len() > 0 { other.set_declUp(other.declUp().remove_matching({ bound => bound.Has({ part => part.kind == .TypeVar && part.Param() == own }) })) }
+    }
+}
+
+/// Tells the bounds of `v` that it is `t`.
+priv fn SystemPtr.constrain_with(s: check.SystemPtr, v: check.TvarPtr, t: types.Type) needs { arena.Memory } {
+    let outer = s.fixing()
+    s.set_fixing(v)
+    let lowers = v.lower()
+    for i in 0..lowers.len() { s.sub(lowers.at(i), t) }
+    let uppers = v.upper()
+    for i in 0..uppers.len() { s.sub(t, uppers.at(i)) }
+    s.set_fixing(outer)
+}

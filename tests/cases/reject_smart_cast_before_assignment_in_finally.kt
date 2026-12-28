@@ -10,4 +10,8 @@ fun afterBreak(first: Node, other: Node) { var n = first; while (true) { try { n
 fun afterContinue(first: Node, other: Node, c: Boolean) { var n = first; do { try { n.next!!; continue } finally { n = other } } while (n.next.value > 5) }
 fun deeper(first: Node, other: Node) { var n = first; if (n.next?.next == null) return; try { println("d") } finally { n = other }
     println(n.next.next) }
+fun someTimes(first: Node, other: Node, c: Boolean) { var n = first; try { n.next!! } finally { if (c) { n = other } }
+    println(n.next.value) }
+fun inOuterBlock(first: Node, a: Node, b: Node) { var n = first; while (true) { try { try { break } finally { n = a; n.next!! } } finally { n = b } }
+    println(n.next.value) }
 fun main() {}

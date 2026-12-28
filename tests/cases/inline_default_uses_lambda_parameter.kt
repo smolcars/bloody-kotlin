@@ -20,6 +20,13 @@ inline fun invokedInBody(crossinline block: () -> Int): Get = object : Get {
     val first = block.invoke()
     override fun get() = first + block.invoke() + listOf(1).map { it + block.invoke() }[0]
 }
+inline fun compares(crossinline by: (String) -> Int, order: Comparator<String> = compareBy(by)) = order.compare("a", "bbb")
+inline operator fun Int.plus(crossinline block: () -> Int): () -> Int = { this + block() }
+inline fun operand(crossinline block: () -> Int, noinline other: () -> Int = 1 + block) = other() + block()
+class Named { fun block(a: Named) = 100; fun block() = 200 }
+inline fun receiver(crossinline block: Named.() -> Int, noinline other: Named.() -> Int = { block.invoke(this) }) = Named().other()
+inline fun receiverInBody(crossinline block: Named.() -> Int) = with(Named()) { block.invoke(this) + block(this) }
+inline fun nearer(crossinline block: () -> Int) = with(Named()) { block.invoke() }
 
 class Member(val base: Int) {
     inline fun lambda(crossinline block: () -> Int, noinline other: () -> Int = { base + block() }) = other() + block()
@@ -42,5 +49,10 @@ fun main() {
     println(givenTwice({ n + text.length }))
     println(invokedInDefault({ n + text.length }))
     println(invokedInBody({ n + text.length }).get())
+    println(compares({ it.length * n }))
+    println(operand({ n + text.length }))
+    println(receiver({ n + text.length }))
+    println(receiverInBody({ n + text.length }))
+    println(nearer({ n + text.length }))
     println(Member(5).use())
 }

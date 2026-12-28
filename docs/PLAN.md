@@ -118,7 +118,7 @@ before changing the pinned behavior.
 - [x] Fix the code that compiled but then crashed or did something else, and
   the seven causes behind most of the valid code ours rejected. The small
   programs that showed these bugs are in [tests/cases](../tests/cases).
-  [compare_cases.py](../tools/compare_cases.py) runs them with both compilers.
+  [compare_cases.blood](../tools/proof/compare_cases.blood) runs them with both compilers.
 - [x] Build the seven apps again and list what is left. No app builds with
   ours alone yet.
 

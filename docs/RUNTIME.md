@@ -97,4 +97,4 @@ another executable. `proof` has the [tools in Blood](INDEPENDENCE.md#tools-in-bl
 
 To compare the speed of two versions, keep the older executable outside the
 checkout and pass it to `proof check-server` with `--baseline`. The order
-alternates, and the medians leave out three warm-up requests.
+alternates, and the median times leave out three warm-up requests.

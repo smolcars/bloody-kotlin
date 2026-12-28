@@ -34,6 +34,7 @@ fun countedOnOneWay(first: Int?, c: Boolean) { var i = first; val isSmall = i !=
 fun assignedOnTheRight(first: String?, c: Boolean) { var s = first; if (s != null && (if (c) { s = "right"; true } else false) && c) println(s.length) }
 fun assignedOnBothWays(first: String?, c: Boolean) { var s = first; if (s == null && (if (c) { s = "a"; true } else { s = "bc"; true })) println(s.length) }
 fun assignedInElse(first: String?, c: Boolean) { var s = first; if (s == null) return else if (c) { s = "else" }; println(s.length) }
+fun assignedInRunOfElse(first: String?) { var s = first; if (s == null) return else run { s = "in run" }; println(s.length) }
 fun assignedAfterCast(first: String?, b: Boolean, c: Boolean) { var s = first; if (b && two(s!!, if (c) { s = "after"; 1 } else 2)) println(s.length) }
 fun castAfterAssignment(first: String?, b: Boolean, c: Boolean) { var s = first; if (b && two(if (c) { s = "before"; "a" } else "b", s!!.length)) println(s.length) }
 fun checkedAfterRun(first: String?, b: Boolean) { var s = first; if (s == null) return; if (b && (run { s = next(); true } && s != null)) println(s.length) }
@@ -50,7 +51,7 @@ fun main() {
         propertyAfterInlineLambda(Node(1, null), Node(2, Node(3, null)), b)
     }
     checkedInGuard(1, null); checkedInGuard("", "a")
-    assignedByLambda("a"); assignedByObject("a"); lambdaInGuard(1, "a"); lambdaInGuard("", "a")
+    assignedInRunOfElse(null); assignedInRunOfElse("a"); assignedByLambda("a"); assignedByObject("a"); lambdaInGuard(1, "a"); lambdaInGuard("", "a")
     for (p in listOf(Box(0), null)) for (b in listOf(true, false)) { jumpOfLambda("a", p); onTheRight("a", p, b, b); inElvis(1, p, null); inElvis(1, p, 2) }
     checkedAfterLambda(true, "abcd"); checkedAfterLambda(true, null)
     guardThatChecks(1, "abc"); guardThatChecks(1, null); guardThatChecks("", "abc"); guardThatCounts(1, 1); guardThatCounts(1, 0); guardThatCounts("", 5)

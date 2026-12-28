@@ -1,4 +1,4 @@
-// MESSAGES: -Xmulti-platform -Xexpect-actual-classes -opt-in=kotlin.ExperimentalMultiplatform -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/Common.kt,jvm:$SRC/Main.kt
+// MESSAGES: -Xmulti-platform -Xexpect-actual-classes -opt-in=kotlin.ExperimentalMultiplatform -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/Common.kt,jvm:$SRC/Main.kt,jvm:$SRC/Same.kt
 // Annotation classes that other platforms may have can only be used in common code, and there only as annotations.
 // FILE: Common.kt
 import kotlin.js.JsName
@@ -20,3 +20,11 @@ actual annotation class Here
 @kotlin.js.JsName("c") fun f() {}
 fun g(a: Elsewhere) {}
 @OptionalExpectation annotation class Own
+typealias Marked = OptionalExpectation
+@Marked annotation class OwnByAlias
+@kotlin.OptionalExpectation annotation class OwnByFullName
+// FILE: Same.kt
+package same
+
+annotation class OptionalExpectation
+@OptionalExpectation annotation class Fine

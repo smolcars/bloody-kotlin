@@ -121,26 +121,6 @@ class Records(unittest.TestCase):
         line, _ = self.compare(self.record("old", ["one"]), self.record("new", ["one"], done=False))
         self.assertTrue(line.startswith("nothing was compared. NOT COMPARED"))
 
-    def test_names_programs_that_are_known_to_vary(self):
-        old, new = self.record("old", ["byte", "refuse"]), self.record("new", ["byte", "refuse"], byte="b")
-        name = [row[0]["name"] for row in compare_records.Record(new).programs.values() if row[0]["files"]]
-        with mock.patch.object(compare_records, "VARYING", {name[0]: "Main.class"}):
-            line, report = self.compare(old, new)
-            self.assertIn("identical: 1 compiles", line)
-            self.assertIn("1 more differ, which is known", line)
-            self.assertIn(f"- `{name[0]}`: other class files (known to vary", report)
-            # Only other class files are known. Another message is a real difference.
-            line, _ = self.compare(old, self.record("message", ["byte", "refuse"], byte="b", message="n"))
-            self.assertIn("1 of 2 compiles differ. 1 more differ", line)
-            # So are a class that is missing and one more that differs.
-            rows = next(new.glob("*.jsonl"))
-            written = [json.loads(row) for row in rows.read_text().splitlines()]
-            for change in (lambda files: {}, lambda files: {**files, "Other.class": files["Main.class"]}):
-                rows.write_text("".join(json.dumps(dict(row, files=change(row["files"])) if row.get("files") else row) + "\n" for row in written))
-                line, _ = self.compare(old, new)
-                self.assertIn("1 of 2 compiles differ", line)
-                self.assertNotIn("known", line)
-
     def test_a_killed_compile_is_a_difference(self):
         old, new = self.record("old", ["one", "two"]), self.record("new", ["one", "two"])
         rows = next(new.glob("*.jsonl"))

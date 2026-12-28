@@ -1,0 +1,180 @@
+/// The type arguments of `reified` type parameters. What kotlinc refuses about them is in `checks/reified.blood`.
+namespace check
+
+/// Whether a function has reified type parameters.
+pub fn hasReified(f: types.FunSymPtr) -> bool needs { rt.Go } { f.TypeParams().any_match({ p => p.Reified() }) }
+
+/// Records the type arguments of a call `x` of `f`, which has reified type parameters.
+pub fn CheckerPtr.reifiedArgs(c: check.CheckerPtr, x: syntax.CallPtr, f: types.FunSymPtr, sub: rt.Map<types.TypeParamSymPtr, types.Arg>, s: check.SystemPtr) needs { rt.Go } {
+    x.set_Reified(c.reifiedTypes(place_of_type_arguments(x), f, sub, s, x.TypeArgs()))
+    c.note_suspend_types(x.as_node(), x.Reified())
+    c.serializerOf(x, f)
+    c.reifiedSerializers(x, f)
+}
+
+/// The same for a read of an extension property whose getter `g` has reified type parameters.
+pub fn CheckerPtr.reifiedProp(c: check.CheckerPtr, x: syntax.MemberPtr, g: types.FunSymPtr, sub: rt.Map<types.TypeParamSymPtr, types.Arg>, s: check.SystemPtr) needs { rt.Go } {
+    x.set_Reified(c.reifiedTypes(x.P(), g, sub, s, rt.Slice<syntax.TypeArgPtr> {}))
+    c.note_suspend_types(x.as_node(), x.Reified())
+}
+
+/// Remembers a call or a read for `typeOfSuspend`.
+priv fn CheckerPtr.note_suspend_types(c: check.CheckerPtr, x: syntax.Node, arguments: rt.Slice<types.Type>) needs { rt.Go } { if arguments.any_match({ t => check.hasSuspendFunc(t) }) { c.set_suspendReified(c.suspendReified().push(x)) } }
+
+/// Where K2 reports the inferred type arguments of a call. Those of `tp()` or `h.p()`, which call an `invoke`, are at the value's name.
+priv fn place_of_type_arguments(x: syntax.CallPtr) -> syntax.Pos needs { rt.Go } {
+    let .Member(function) = syntax.node(x.Fun()) else { return x.P() }
+    if !x.Operator() || !function.Name().is("invoke") { return x.P() }
+    let .Checked(value) = syntax.node(function.X()) else { return x.P() }
+    if syntax.node(value.X()) is .Member(property) && !property.Paren() { property.P() } else { syntax.StartPos(value.X()) }
+}
+
+/// The type arguments of a call or read of `f` at `pos`, of which `written` are written. Reports those that reified type parameters can't have: they must
+/// be known when the program runs.
+pub fn CheckerPtr.reifiedTypes(c: check.CheckerPtr, pos: syntax.Pos, f: types.FunSymPtr, sub: rt.Map<types.TypeParamSymPtr, types.Arg>, s: check.SystemPtr, written: rt.Slice<syntax.TypeArgPtr>) -> rt.Slice<types.Type> needs { rt.Go } {
+    let all_written = written.len() == f.TypeParams().len()
+    let found = rt.Slice<types.Type> {}
+    for i in 0..f.TypeParams().len() {
+        let parameter = f.TypeParams().at(i)
+        let t = s.final(types.Subst_Apply(sub, types.ParamType(parameter)))
+        if parameter.Reified() {
+            let own = if all_written { written.at(i) } else { syntax.TypeArgPtr {} }
+            let is_captured = !s.is_nil() && s.captured(sub.get(parameter))
+            t = c.check_reified(pos, parameter, t, s, own, is_captured)
+        }
+        found = found.push(t)
+    }
+    if f.Builtin() == types.TypeOf && check.hasSuspendFunc(found.at(0)) { c.refuse(pos, checks.ReifiedProblem.SuspendInTypeOf.error(), []) }
+    // Kotlin 2.5 also makes the `KTypeParameter`s of type parameters with recursive bounds, `T : Comparable<T>` (JvmSupportRecursiveTypeOf). So there is no
+    // TYPEOF_NON_REIFIED_TYPE_PARAMETER_WITH_RECURSIVE_BOUND.
+    found
+}
+
+/// Checks the type argument `t` of a reified type parameter, which is written as `written` or nil, and returns the type that the program gets for it.
+priv fn CheckerPtr.check_reified(c: check.CheckerPtr, pos: syntax.Pos, parameter: types.TypeParamSymPtr, t: types.Type, s: check.SystemPtr, written: syntax.TypeArgPtr, is_captured: bool) -> types.Type needs { rt.Go } {
+    let leaf = check.arrayLeaf(t)
+    let erased = check.erasedArrayElem(t)
+    if !written.is_nil() && !written.Type().is_nil() && !written.Type().And().is_nil() {
+        c.refuse(written.P(), checks.ReifiedProblem.NonNullType.error(), [])
+    } else if t.IsUnion() || t.K == types.Class && !t.C.is_nil() && t.C == c.u().nonError() {
+        c.refuse(pos, checks.ReifiedProblem.WithoutClass.error(), [bridge.kotlin_type(t)])
+    } else if t.K == types.TypeVar && !s.unfixedVar(t).is_nil() && !c.pclaRun().is_nil() {
+        // A builder is yet to infer it. The call is checked again then.
+    } else if leaf.IsIntersection() {
+        if c.reifiedDeprecated(pos, parameter.Name(), leaf) { return c.approxIntersections(t) }
+        c.reifiedIntersection(pos, parameter.Name(), leaf)
+    } else if t.IsParam() && !t.Param().Reified() {
+        if !c.reifiedDeprecated(pos, parameter.Name(), t) { c.refuse(pos, checks.ReifiedProblem.Parameter.error(), [bridge.text(t.Param().Name())]) }
+    } else if !erased.is_nil() {
+        c.refuse(if written.is_nil() { pos } else { written.P() }, checks.ReifiedProblem.ArrayOfParameter.error(), [bridge.text(erased.Name())])
+    } else if is_captured {
+        c.refuse(pos, checks.ReifiedProblem.Captured.error(), [])
+    } else if t.K == types.Nothing && !t.N {
+        // `Nothing?` has the class `Void`.
+        c.refuse(pos, checks.ReifiedProblem.Nothing.error(), [])
+    }
+    t
+}
+
+/// Warns of a type parameter or an intersection that is inferred for a reified type parameter `tp`, if it's flexible or definitely not null. Returns
+/// whether it did.
+pub fn CheckerPtr.reifiedDeprecated(c: check.CheckerPtr, pos: syntax.Pos, tp: rt.Str, t: types.Type) -> bool needs { rt.Go } {
+    if !t.D && !t.P { return false }
+    let (name, text) = checks.reified_warning(t.IsIntersection())
+    if t.IsIntersection() {
+        let parts = rt.Slice<rt.Str> {}
+        for i in 0..t.Param().Bounds().len() { parts = parts.push(rt.text("'").concat(t.Param().Bounds().at(i).String()).concat(rt.text("'"))) }
+        c.warning(pos, name, text, [bridge.text(tp), bridge.text(rt.Str.join(parts, rt.text(" & ")))])
+    } else {
+        c.warning(pos, name, text, [bridge.text(t.Param().Name())])
+    }
+    true
+}
+
+/// Whether a type is a `suspend` function type or has one as a type argument.
+pub fn hasSuspendFunc(t: types.Type) -> bool needs { rt.Go } {
+    if t.IsSuspendFunc() { return true }
+    t.K == types.Class && !t.A.is_nil() && types.ArgsPtr.List(t.A).any_match({ a => a.V != types.Star && has_suspend_part(a.T) })
+}
+
+/// A closure can't call the function that it is in.
+priv fn has_suspend_part(t: types.Type) -> bool needs { rt.Go } { check.hasSuspendFunc(t) }
+
+/// Reports the uses of inline functions and properties that pass a `suspend` function type for a type parameter that reaches `typeOf`, there or through
+/// other inline functions: `f<suspend () -> Unit>()` for `inline fun <reified X> f() = typeOf<List<X>>()`. All bodies must be checked before.
+pub fn CheckerPtr.typeOfSuspend(c: check.CheckerPtr) needs { rt.Go } {
+    for i in 0..c.suspendReified().len() {
+        let use = check.reifiedUse(c.suspendReified().at(i))
+        for j in 0..use.types.len() {
+            let path: Vec<types.TypeParamSymPtr> = []
+            if j < use.f.TypeParams().len() && check.hasSuspendFunc(use.types.at(j)) && reaches_type_of(use, j, mut path) {
+                c.refuse(use.pos, checks.ReifiedProblem.SuspendInTypeOf.error(), [])
+                break
+            }
+        }
+    }
+}
+
+/// A call of a function with reified type parameters, or a read of a property whose getter has them.
+@derive(Copy)
+pub struct ReifiedUse {
+    f: types.FunSymPtr = types.FunSymPtr {},
+    types: rt.Slice<types.Type> = rt.Slice<types.Type> {},
+    /// The indexes of the parameters whose default values it uses
+    omitted: rt.Slice<i64> = rt.Slice<i64> {},
+    pos: syntax.Pos = syntax.Pos {},
+}
+
+/// What a call or a member uses. Nothing for other nodes.
+pub fn reifiedUse(n: syntax.Node) -> check.ReifiedUse needs { rt.Go } {
+    match syntax.node(n) {
+        .Member(m) => check.ReifiedUse { f: m.Getter(), types: m.Reified(), pos: m.P() }
+        .Call(x) => {
+            if x.Sym().is_nil() { return check.ReifiedUse {} }
+            let omitted = rt.Slice<i64> {}
+            if !x.ArgMap().is_nil() {
+                for i in 0..x.Sym().Params().len() {
+                    if x.Sym().Params().at(i).Default() && !x.ArgMap().any_match({ passed => passed == i }) { omitted = omitted.push(i) }
+                }
+            }
+            check.ReifiedUse { f: x.Sym(), types: x.Reified(), omitted: omitted, pos: x.P() }
+        }
+        _ => check.ReifiedUse {}
+    }
+}
+
+/// Whether the inline function that is used passes its type parameter `i` to `typeOf`, in its body or in a default value that the use needs, or to the
+/// type parameter of another one that does. `path` has the type parameters that are being looked at.
+priv fn reaches_type_of(use: check.ReifiedUse, i: i64, mut path: Vec<types.TypeParamSymPtr>) -> bool needs { rt.Go } {
+    let parameter = use.f.TypeParams().at(i)
+    if !parameter.Reified() || path.any({ other => other == parameter }) { return false }
+    let .FunDecl(d) = syntax.node(use.f.Decl()) else { return library_reaches_type_of(use, parameter) }
+    path.push(parameter)
+    let is_found = false
+    if !d.Body().is_nil() { syntax.Inspect(d.Body().as_node(), { n => look_for_type_of(n, parameter, mut path, mut is_found) }) }
+    if !d.ExprBody().is_nil() { syntax.Inspect(d.ExprBody(), { n => look_for_type_of(n, parameter, mut path, mut is_found) }) }
+    for j in 0..use.omitted.len() { syntax.Inspect(d.Params().at(use.omitted.at(j)).Default(), { n => look_for_type_of(n, parameter, mut path, mut is_found) }) }
+    path.truncate(path.len() - 1)
+    is_found
+}
+
+/// Returns whether to go on.
+priv fn look_for_type_of(n: syntax.Node, parameter: types.TypeParamSymPtr, mut path: Vec<types.TypeParamSymPtr>, mut is_found: bool) -> bool needs { rt.Go } {
+    if is_found { return false }
+    let use = check.reifiedUse(n)
+    for i in 0..use.types.len() {
+        if i < use.f.TypeParams().len() && check.mentionsParam(use.types.at(i), parameter) && (use.f.Builtin() == types.TypeOf || reaches_type_of(use, i, mut path)) {
+            is_found = true
+            return false
+        }
+    }
+    true
+}
+
+priv fn library_reaches_type_of(use: check.ReifiedUse, parameter: types.TypeParamSymPtr) -> bool needs { rt.Go } {
+    let (body, _) = check.inlineBody(use.f, use.omitted.len() > 0)
+    if body.is_nil() { return false }
+    let omitted = rt.Slice<i64> {}
+    for i in 0..use.omitted.len() { omitted = omitted.push(use.f.Contexts().len() + use.omitted.at(i)) }
+    body.typeOf(parameter.Name(), types.MaskInts(types.DefaultBits(use.f)), omitted)
+}

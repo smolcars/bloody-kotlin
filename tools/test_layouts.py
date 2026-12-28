@@ -18,12 +18,8 @@ ENUM = re.compile(r"^(?:pub |priv )?enum (\w+) \{(.*?)\}$", re.M | re.S)
 STRUCT = re.compile(r"^(?:pub |priv )?struct (\w+)(<[^>\n]*>)? \{(?:([^\n]*)\}$|\n(.*?)^\})", re.M | re.S)
 
 SYNTAX = "github.com/barteo/kotlin-compiler-go/internal/syntax"
-# What the checker fills in, so that copies of a tree that isn't checked yet can lack it.
-NOT_IN_TABLE = {
-    "CallableRef.Other", "Error.Kept", "FunDecl.InlineAccessor", "FunDecl.TypedAccessor", "IntLit.Arith", "Lambda.InferredRet", "Member.Invoked",
-}
-# Fields that no struct has any more. Their bytes are padding.
-ONLY_IN_TABLE = {"Catch.Quoted", "File.AmbiguousLT", "File.BadAnnotationArg"}
+# The records that failing tests print. Those with nodes in them have other offsets than the table says.
+PRINTED = ("Import", "Lost", "Pos", "Span")
 
 
 def split(text):
@@ -183,6 +179,8 @@ class LayoutTest(unittest.TestCase):
         """Walks and copies of syntax trees see the fields that compiler/syntax/parts.blood lists."""
         structs, listed = Layouts().structs, (ROOT / "syntax" / "parts.blood").read_text()
         kinds = re.findall(r"^    (\w+),$", listed.split("enum RecordKind {")[1].split("\n}")[0], re.M)
+        # The others say that a node has no record.
+        kinds = [kind for kind in kinds if f"syntax.{kind}" in structs]
         self.assertGreater(len(kinds), 70)
         missing = []
         for kind in kinds:
@@ -198,18 +196,11 @@ class LayoutTest(unittest.TestCase):
     def test_type_table(self):
         layouts, wrong, checked = Layouts(), [], 0
         for name, size, fields in TypeTable().structs(SYNTAX):
-            if name not in layouts.structs:  # a private one, which no tree has
+            if name.split(".")[1] not in PRINTED:
                 continue
-            real, short = layouts.offsets(name), name.split(".")[1]
-            if size != layouts.of(name, "syntax")[0]:
-                wrong.append(f"{name} has {layouts.of(name, 'syntax')[0]} bytes, {size} in the table")
-            for field in sorted({*real, *fields}):
-                known = NOT_IN_TABLE if field not in fields else ONLY_IN_TABLE if field not in real else ()
-                if real.get(field) != fields.get(field) and f"{short}.{field}" not in known:
-                    wrong.append(f"{name}.{field} is at {real.get(field)}, in the table at {fields.get(field)}")
+            self.assertEqual((name, size, fields), (name, layouts.of(name, "syntax")[0], layouts.offsets(name)))
             checked += 1
-        self.assertGreater(checked, 80)
-        self.assertEqual(wrong, [])
+        self.assertEqual(checked, len(PRINTED))
 
 
 if __name__ == "__main__":

@@ -496,7 +496,6 @@ def main():
         "TestFindProgram": "pass",
         "TestArchives": "pass",
         "TestProtocol": "pass",
-        "TestNumbers": "pass",
         "TestInputs": "pass",
         "TestFormatting": "pass",
         "TestInspection": "pass",

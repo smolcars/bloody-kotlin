@@ -1,0 +1,385 @@
+/// The types of Kotlin metadata, made from the checker's types and from how
+/// the source writes them.
+namespace codegen
+
+/// The type parameters that a declaration sees, with their numbers.
+struct TypeScope {
+    params: Vec<(types.TypeParamSymPtr, i32)> = []
+    next: i32 = 0
+}
+
+/// The number of a type parameter, whose innermost declaration counts.
+priv fn TypeScope.number(s: TypeScope, p: types.TypeParamSymPtr) -> Option<i32> {
+    let i = s.params.len()
+    while i > 0 {
+        i -= 1
+        let (param, number) = s.params[i]
+        if param == p { return .Some(number) }
+    }
+    .None
+}
+
+/// The scope in a declaration with type parameters of its own.
+fn TypeScope.inside(s: TypeScope, params: [types.TypeParamSymPtr]) -> TypeScope {
+    let inner = TypeScope { params: s.params.clone(), next: s.next }
+    for p in params {
+        inner.params.push((p, inner.next))
+        inner.next += 1
+    }
+    inner
+}
+
+/// The scope in the classes around an inner class, whose type parameters count
+/// from the outermost class: `X` is 0 and `Y` 1 for inner class `E<Z>` of
+/// inner class `D<Y>` of `C<X>`, whose own `Z` is 2.
+fn outer_scope(class: types.ClassSymPtr) -> TypeScope needs { arena.Memory } {
+    let all = class.TypeParams().view()
+    let from_outside = class.OuterParams().to_u64()
+    if from_outside == 0 { return TypeScope {} }
+    let outer = class.Outer()
+    if !class.Inner() || outer.is_nil() || outer.TypeParams().view().len() != from_outside {
+        return (TypeScope {}).inside(all[all.len() - from_outside..all.len()])
+    }
+    outer_scope(outer).inside(own_params(outer))
+}
+
+/// The type parameters that a class declares itself, which come first.
+fn own_params(class: types.ClassSymPtr) -> Vec<types.TypeParamSymPtr> needs { arena.Memory } {
+    let all = class.TypeParams().view()
+    all[0..all.len() - class.OuterParams().to_u64()].to_vec()
+}
+
+/// The metadata of type parameters that the scope has.
+fn TypeScope.type_params(s: TypeScope, mut d: metadata.Declarations, params: [types.TypeParamSymPtr]) -> Vec<metadata.TypeParam> needs { arena.Memory } {
+    [
+        metadata.TypeParam {
+            id: s.number(p) ?? 0, name: d.texts.add(p.Name().raw()), reified: p.Reified(), variance: projection(p.Var()),
+            // Any? too, the default, if it's declared.
+            bounds: arena.place(mut d.type_ids, [s.typ(mut d, bound) for bound in p.Bounds().view()]),
+        }
+        for p in params
+    ]
+}
+
+/// The wire's number of a variance or projection.
+priv fn projection(variance: u8) -> i32 {
+    match variance {
+        types.In => metadata.IN
+        types.Out => metadata.OUT
+        types.Star => metadata.STAR
+        _ => metadata.INVARIANT
+    }
+}
+
+/// The type of a class without arguments.
+fn plain_type(mut d: metadata.Declarations, class: [u8], nullable: bool) -> arena.Id<metadata.Type> {
+    let typ = metadata.Type { class: d.texts.add(class), nullable: nullable }
+    arena.add(mut d.types, typ)
+}
+
+/// A type as metadata has it, in nodes of its own.
+fn TypeScope.typ(s: TypeScope, mut d: metadata.Declarations, any: types.Type) -> arena.Id<metadata.Type> needs { arena.Memory } {
+    // Metadata has no intersection types.
+    let t = types.Approx(any)
+    if t.K != types.Class || t.A.is_nil() { return s.applied(mut d, t, []) }
+    s.applied(mut d, t, t.A.List().view())
+}
+
+/// A type with these arguments instead of its own.
+priv fn TypeScope.applied(s: TypeScope, mut d: metadata.Declarations, t: types.Type, args: [types.Arg]) -> arena.Id<metadata.Type> needs { arena.Memory } {
+    if t.K == types.Class && args.is_empty() && types.ClassSymPtr.Raw(t.C) {
+        // A raw Java type goes from the class with the erasures of its
+        // parameters to its star projection.
+        let count = types.ClassSymPtr.TypeParams(t.C).view().len()
+        let erased = Vec.filled(count, types.Arg { T: types.Type.Nullable(types.AnyType) })
+        let lower = s.applied(mut d, lower_bound(t), erased)
+        let upper = s.applied(mut d, upper_bound(t), Vec.filled(count, types.Arg { V: types.Star }))
+        d.types[upper.index.to_u64()].raw = true
+        d.types[lower.index.to_u64()].raw = true
+        d.types[lower.index.to_u64()].upper = .Some(upper)
+        return lower
+    }
+    if t.P {
+        // `T!` goes from `T` to `T?`.
+        let lower = s.applied(mut d, lower_bound(t), args)
+        let upper = s.applied(mut d, upper_bound(t), args)
+        d.types[lower.index.to_u64()].upper = .Some(upper)
+        return lower
+    }
+    let out = metadata.Type { nullable: t.N, flags: if t.D { metadata.TYPE_NOT_NULL } else { 0 } }
+    if t.K == types.Null {
+        out.class = d.texts.add("kotlin/Nothing")
+        out.nullable = true
+    } else if t.IsParam() {
+        let param = t.Param()
+        match s.number(param) {
+            .Some(number) => out.param = number
+            // An enclosing function's, in an object expression's class.
+            .None => out.param_name = d.texts.add(param.Name().raw())
+        }
+    } else if t.K == types.Class {
+        s.apply_class(mut d, mut out, t, args)
+    } else {
+        let class = types.Kind_ClassID(t.K).raw()
+        if class.is_empty() { no_metadata_for(t) }
+        out.class = d.texts.add(class)
+    }
+    arena.add(mut d.types, out)
+}
+
+/// The bounds of a type that comes from Java.
+priv fn lower_bound(t: types.Type) -> types.Type { types.Type { P: false, N: false, ..t } }
+
+/// It has the read-only class of a collection.
+priv fn upper_bound(t: types.Type) -> types.Type needs { arena.Memory } {
+    let out = types.Type { P: false, N: true, ..t }
+    if t.K == types.Class && !types.ClassSymPtr.ReadOnly(t.C).is_nil() { out.C = types.ClassSymPtr.ReadOnly(t.C) }
+    out
+}
+
+priv fn TypeScope.argument(s: TypeScope, mut d: metadata.Declarations, a: types.Arg) -> metadata.TypeArg needs { arena.Memory } {
+    if a.V == types.Star { return metadata.TypeArg { projection: metadata.STAR } }
+    metadata.TypeArg { projection: projection(a.V), typ: .Some(s.typ(mut d, a.T)) }
+}
+
+priv const COMPOSABLE_REFERENCE: str = "kotlin/reflect/KComposable"
+
+/// Sets what a class type has.
+priv fn TypeScope.apply_class(s: TypeScope, mut d: metadata.Declarations, mut out: metadata.Type, t: types.Type, args: [types.Arg]) needs { arena.Memory } {
+    let class = t.C
+    if class.Suspend() {
+        // `suspend (A) -> R` is `Function2<A, Continuation<R>, Any?>`, the
+        // function type of its JVM interface.
+        let count = args.len() - 1
+        out.class = d.texts.add("kotlin/Function${count + 1}")
+        out.flags |= metadata.TYPE_SUSPEND
+        out.extension_function = t.E
+        out.contexts = t.X.to_i64()
+        let list = [s.argument(mut d, a) for a in args[0..count]]
+        // `*` is that of `GivenLambda<*, *>`.
+        let result = s.argument(mut d, types.Arg { V: if args[count].V == types.Star { types.Star } else { 0 }, ..args[count] })
+        let continuation = metadata.Type {
+            class: d.texts.add("kotlin/coroutines/Continuation"), args: arena.place(mut d.type_args, [result]),
+        }
+        list.push(metadata.TypeArg { typ: .Some(arena.add(mut d.types, continuation)) })
+        list.push(metadata.TypeArg { typ: .Some(plain_type(mut d, "kotlin/Any", true)) })
+        out.args = arena.place(mut d.type_args, list)
+        return
+    }
+    let own = args
+    if class.Composable() {
+        // It's the function type of its parameters, annotated `@Composable`.
+        out.class = d.texts.add("kotlin/Function${args.len() - 1}")
+        out.composable = true
+        out.extension_function = t.E
+        out.contexts = t.X.to_i64()
+    } else {
+        let id = class_id(class)
+        if id.view_of().starts_with(COMPOSABLE_REFERENCE) {
+            // The type of a reference to a composable function, which Compose's
+            // plugin writes as `KFunctionN` annotated `@Composable`.
+            id = joined(["kotlin/reflect/K", id[COMPOSABLE_REFERENCE.len()..id.len()]])
+            out.composable = true
+        }
+        out.class = d.texts.add(id)
+        if class.Func() {
+            out.extension_function = t.E
+            out.contexts = t.X.to_i64()
+        }
+        if !args.is_empty() && class.OuterParams() > 0 { own = args[0..own_params(class).len()] }
+        // kotlinc writes no outer type for an inner class of a local class.
+        if class.Inner() && !in_local_class(class) {
+            let outer = types.Type { K: types.Class, C: class.Outer() }
+            out.outer = .Some(s.applied(mut d, outer, args[own.len()..args.len()]))
+        }
+    }
+    out.args = arena.place(mut d.type_args, [s.argument(mut d, a) for a in own])
+}
+
+/// Whether a class is nested, at any depth, in a local class or in an object
+/// expression's class.
+fn in_local_class(class: types.ClassSymPtr) -> bool needs { arena.Memory } {
+    let outer = class.Outer()
+    while !outer.is_nil() {
+        if outer.Local() || outer.Anonymous() { return true }
+        outer = outer.Outer()
+    }
+    false
+}
+
+/// A use of a type alias whose declaration is being followed. The names of
+/// the alias's type parameters stand for its arguments.
+@derive(Copy)
+priv struct AliasUse {
+    decl: syntax.TypeAliasDeclPtr
+    /// The alias with its arguments, as written.
+    ref: syntax.TypeRefPtr
+    /// The alias's type arguments, with those of the uses around it.
+    args: Substitution
+    /// The use that is followed around this one.
+    around: Option<arena.Ref<AliasUse>>
+}
+
+/// The type argument that a type stands for, if it's the name of a type
+/// parameter of the alias.
+priv fn AliasUse.argument(use: AliasUse, name: syntax.TypeRefPtr) -> Option<syntax.TypeRefPtr> needs { arena.Memory } {
+    if !name.Args().is_nil() || !name.Ret().is_nil() || !name.Outer().is_nil() || !name.And().is_nil() || !name.Alias().is_nil() {
+        return .None
+    }
+    let args = use.ref.Args().view()
+    let params = use.decl.TypeParams().view()
+    for i in 0..std.num.min(args.len(), params.len()) {
+        if !args[i].Type().is_nil() && params[i].Name().raw() == name.Name().raw() { return .Some(args[i].Type()) }
+    }
+    .None
+}
+
+/// A use of an alias, in the declaration of the alias that is used around it.
+priv fn AliasUse.new(decl: syntax.TypeAliasDeclPtr, ref: syntax.TypeRefPtr, around: Option<arena.Ref<AliasUse>>) -> AliasUse needs { arena.Memory } {
+    let params: Vec<types.TypeParamSymPtr> = []
+    let args: Vec<types.Arg> = []
+    let declared = decl.TypeParams().view()
+    for i in 0..declared.len() {
+        if declared[i].Sym().is_nil() { continue }
+        params.push(declared[i].Sym())
+        args.push(in_alias(around, ref.Alias().Args().view()[i]))
+    }
+    AliasUse { decl: decl, ref: ref, args: Substitution.of(params, args), around: around }
+}
+
+/// A type argument in the declaration of an alias, with the alias's arguments.
+priv fn in_alias(use: Option<arena.Ref<AliasUse>>, arg: types.Arg) -> types.Arg needs { arena.Memory } {
+    let .Some(place) = use else { return arg }
+    if arg.V == types.Star { arg } else { types.Arg { T: place.get().args.exactly(arg.T), ..arg } }
+}
+
+/// A type with the abbreviations and annotations it's written with. There is
+/// no `ref` if it isn't written.
+fn TypeScope.written(s: TypeScope, mut d: metadata.Declarations, t: types.Type, ref: syntax.TypeRefPtr) -> arena.Id<metadata.Type> needs { arena.Memory } {
+    let typ = s.typ(mut d, t)
+    s.decorate(mut d, typ, ref, .None, false)
+    typ
+}
+
+/// Adds the type aliases that a type and its parts are written as, as their
+/// abbreviations, and their annotations. Where the type's shape isn't that of
+/// `ref`, as if it's substituted on an override, the parts are left out. In
+/// `alias_form`, for the right side of a type alias, a part written as an
+/// alias is the alias's type itself and not its expansion.
+fn TypeScope.decorate(
+    s: TypeScope, mut d: metadata.Declarations, typ: arena.Id<metadata.Type>, ref: syntax.TypeRefPtr, use: Option<arena.Ref<AliasUse>>, alias_form: bool,
+) needs { arena.Memory } {
+    let found: Vec<metadata.Annotation> = []
+    s.decorate_type(mut d, typ, ref, use, alias_form, mut found)
+    if found.is_empty() { return }
+    let all = typ.of(d.types).annotations.of(d.annotations).to_vec()
+    all.append_copy(found)
+    d.types[typ.index.to_u64()].annotations = arena.place(mut d.annotations, all)
+}
+
+/// Finds the type's own annotations, those in the declaration of an alias
+/// before those of its use.
+priv fn TypeScope.decorate_type(
+    s: TypeScope, mut d: metadata.Declarations, typ: arena.Id<metadata.Type>, ref: syntax.TypeRefPtr, use: Option<arena.Ref<AliasUse>>, alias_form: bool,
+    mut found: Vec<metadata.Annotation>,
+) needs { arena.Memory } {
+    if ref.is_nil() || typ.of(d.types).upper is .Some(_) { return }
+    if use is .Some(place) {
+        let outer = place.get()
+        if outer.argument(ref) is .Some(argument) { return s.decorate_type(mut d, typ, argument, outer.around, alias_form, mut found) }
+    }
+    let annotations = type_annotations(mut d, ref.Annotations())
+    if ref.Alias().is_nil() {
+        s.decorate_parts(mut d, typ, ref, use, alias_form)
+    } else if alias_form {
+        let alias = s.abbreviation(mut d, ref, use, true)
+        d.types[typ.index.to_u64()] = alias
+    } else {
+        s.decorate_expansion(mut d, typ, ref, use, mut found)
+        let abbreviation = s.abbreviation(mut d, ref, use, false)
+        abbreviation.annotations = arena.place(mut d.annotations, annotations)
+        d.types[typ.index.to_u64()].abbreviation = .Some(arena.add(mut d.types, abbreviation))
+    }
+    found.append_copy(annotations)
+}
+
+/// Decorates the type that an alias stands for.
+priv fn TypeScope.decorate_expansion(
+    s: TypeScope, mut d: metadata.Declarations, typ: arena.Id<metadata.Type>, ref: syntax.TypeRefPtr, use: Option<arena.Ref<AliasUse>>,
+    mut found: Vec<metadata.Annotation>,
+) needs { arena.Memory } {
+    let alias = ref.Alias()
+    let args = typ.of(d.types).args
+    if syntax.node(alias.Sym().Decl()) is .TypeAliasDecl(decl) && !decl.Type().is_nil() && decl.TypeParams().len() == alias.Args().len() {
+        s.decorate_type(mut d, typ, decl.Type(), .Some(arena.Ref.new(AliasUse.new(decl, ref, use))), false, mut found)
+    } else if alias.Sym().Decl().is_nil() && alias.Sym().TypeParams().is_nil() && ref.Args().view().len() == args.len.to_u64() {
+        // A library's alias of a class with the class's own type parameters,
+        // such as `ArrayList<E>`: the arguments are the class's.
+        s.decorate_args(mut d, args, written_args(ref), use, false)
+    }
+}
+
+priv fn written_args(ref: syntax.TypeRefPtr) -> Vec<syntax.TypeRefPtr> needs { arena.Memory } { [a.Type() for a in ref.Args().view()] }
+
+priv fn TypeScope.decorate_parts(
+    s: TypeScope, mut d: metadata.Declarations, typ: arena.Id<metadata.Type>, ref: syntax.TypeRefPtr, use: Option<arena.Ref<AliasUse>>, alias_form: bool,
+) needs { arena.Memory } {
+    let node = typ.of(d.types)
+    if !ref.Ret().is_nil() {
+        let refs = ref.Contexts().view().to_vec()
+        if !ref.Recv().is_nil() { refs.push(ref.Recv()) }
+        for param in ref.Params().view() { refs.push(param) }
+        let count = refs.len().to_u32()
+        if node.flags & metadata.TYPE_SUSPEND == 0 {
+            refs.push(ref.Ret())
+            if node.args.len == count + 1 { s.decorate_args(mut d, node.args, refs, use, alias_form) }
+            return
+        }
+        // `suspend (A) -> R` is `Function2<A, Continuation<R>, Any?>`, whose
+        // arguments kotlinc expands on the right side of an alias too.
+        if node.args.len != count + 2 { return }
+        s.decorate_args(mut d, arena.List { start: node.args.start, len: count }, refs, use, false)
+        if node.args.at(d.type_args, count).typ is .Some(continuation) {
+            let results = continuation.of(d.types).args
+            if results.len == 1 && results.at(d.type_args, 0).typ is .Some(result) { s.decorate(mut d, result, ref.Ret(), use, false) }
+        }
+    } else if ref.And().is_nil() && ref.Union().is_nil() {
+        if node.outer is .Some(outer) { s.decorate(mut d, outer, ref.Outer(), use, alias_form) }
+        if ref.Args().view().len() == node.args.len.to_u64() { s.decorate_args(mut d, node.args, written_args(ref), use, alias_form) }
+    }
+}
+
+priv fn TypeScope.decorate_args(
+    s: TypeScope, mut d: metadata.Declarations, args: arena.List<metadata.TypeArg>, refs: [syntax.TypeRefPtr], use: Option<arena.Ref<AliasUse>>, alias_form: bool,
+) needs { arena.Memory } {
+    for i in 0..args.len {
+        if args.at(d.type_args, i).typ is .Some(typ) { s.decorate(mut d, typ, refs[i.to_u64()], use, alias_form) }
+    }
+}
+
+/// The type alias that a type is written as, with its arguments.
+priv fn TypeScope.abbreviation(
+    s: TypeScope, mut d: metadata.Declarations, ref: syntax.TypeRefPtr, use: Option<arena.Ref<AliasUse>>, alias_form: bool,
+) -> metadata.Type needs { arena.Memory } {
+    let list: Vec<metadata.TypeArg> = []
+    let refs = written_args(ref)
+    let args = ref.Alias().Args().view()
+    for i in 0..args.len() {
+        let argument = s.argument(mut d, in_alias(use, args[i]))
+        if argument.typ is .Some(typ) && i < refs.len() { s.decorate(mut d, typ, refs[i], use, alias_form) }
+        list.push(argument)
+    }
+    metadata.Type { alias: d.texts.add(alias_id(ref.Alias().Sym())), args: arena.place(mut d.type_args, list), nullable: ref.Nullable() }
+}
+
+/// Adds the annotations of type parameters and what their bounds are written
+/// as.
+fn TypeScope.decorate_type_params(s: TypeScope, mut d: metadata.Declarations, mut params: Vec<metadata.TypeParam>, decls: [syntax.TypeParamPtr]) needs { arena.Memory } {
+    for i in 0..std.num.min(params.len(), decls.len()) {
+        params[i].annotations = arena.place(mut d.annotations, type_annotations(mut d, decls[i].Annotations()))
+        let written = decls[i].Bounds().view()
+        let bounds = params[i].bounds
+        if written.len() != bounds.len.to_u64() { continue }
+        for j in 0..bounds.len { s.decorate(mut d, bounds.at(d.type_ids, j), written[j.to_u64()], .None, false) }
+    }
+}

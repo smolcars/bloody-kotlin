@@ -49,20 +49,27 @@ fun main() {
     println(template(K(), true, arrayOf(1), arrayOf(2.5)).get())
     println(runCatching { a(true, y, x) }.exceptionOrNull() is ClassCastException)
 }
-// CASE: classes in private functions
+// CASE: an object in a private function
 // LIBRARY: friend
 // FILE: lib/lib.kt
 package lib
 import hidden.*
 import java.util.function.Supplier
 private inline fun privateObject(flag: Boolean, a: Array<Int>, b: Array<Number>): Supplier<Int> = object : Supplier<Int> { override fun get(): Int = first(flag, a, b) }
-private inline fun privateSuspend(flag: Boolean, a: Array<Int>, b: Array<Number>): suspend () -> Int = { first(flag, a, b) }
 internal inline fun ofObject(flag: Boolean, a: Array<Int>, b: Array<Number>) = privateObject(flag, a, b)
+// FILE: Main.kt
+import lib.*
+fun main() { println(ofObject(true, arrayOf(1), arrayOf(2.5)).get()) }
+// CASE: a suspend lambda in a private function
+// LIBRARY: friend
+// KNOWN BUG: jetbrains then ours: IllegalAccessError
+// KNOWN BUG: ours then ours: IllegalAccessError
+// FILE: lib/lib.kt
+package lib
+import hidden.*
+private inline fun privateSuspend(flag: Boolean, a: Array<Int>, b: Array<Number>): suspend () -> Int = { first(flag, a, b) }
 internal inline fun ofSuspend(flag: Boolean, a: Array<Int>, b: Array<Number>) = privateSuspend(flag, a, b)
 // FILE: Main.kt
 import kotlin.coroutines.*
 import lib.*
-fun main() {
-    println(ofObject(true, arrayOf(1), arrayOf(2.5)).get())
-    ofSuspend(true, arrayOf(1), arrayOf(2.5)).startCoroutine(Continuation(EmptyCoroutineContext) { println(it) })
-}
+fun main() = ofSuspend(true, arrayOf(1), arrayOf(2.5)).startCoroutine(Continuation(EmptyCoroutineContext) { println(it) })

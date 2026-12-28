@@ -23,8 +23,8 @@ class JavaUses {
         }
         var system = FileSystems.getFileSystem(URI.create("jrt:/"));
         for (var module : List.of("java.base", "java.desktop", "java.sql", "java.xml", "java.net.http", "java.logging"))
-            try (var files = Files.walk(system.getPath("modules", module))) {
-                files.map(p -> p.toString().substring(("/modules/" + module + "/").length() > p.toString().length() ? p.toString().length() : ("/modules/" + module + "/").length()))
+            try (var files = Files.walk(system.getPath("/modules", module))) {
+                files.map(p -> p.toString().replaceFirst("^/modules/[^/]*/?", ""))
                      .filter(n -> (n.startsWith("java/") || n.startsWith("javax/")) && n.endsWith(".class"))
                      .forEach(n -> names.add(n.substring(0, n.length() - 6).replace('/', '.')));
             }

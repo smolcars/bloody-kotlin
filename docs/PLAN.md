@@ -114,7 +114,8 @@ when its callers are written without the Go runtime:
 | Walks over syntax trees by reflection, and what described each type for them | Tables and type numbers | done |
 | Callbacks (`rt.Func`) of the checks, inference, `types`, `classpath`, `classfile`, `codegen`, `parallel`, threads and tests | Tables and type numbers | done |
 | Callbacks in tests of the driver, which small programs replace | Driver | open |
-| Streams, files, errors and formatted text | Library packages | open |
+| Streams and formatted text | Library packages | done |
+| Files and errors | Library packages | open |
 | [Variables of the process](../compiler/process/variables.blood) | Tables and type numbers | done |
 | The type numbers of errors, the only ones left | Library packages | open |
 
@@ -126,7 +127,7 @@ package. CI fails when a package gets more of them, unless others lose as many.
 | Where | What is left |
 | --- | --- |
 | `gen/call.blood` | 520 lines that map numbers to about 80 functions of the driver's tests |
-| `gen/method.blood`, `typeid/ids.blood` | The text of an error, by which of three kinds it is |
+| `typeid/ids.blood` | Which of three kinds an error is. `failures.text_of` gives its text. |
 
 1. [x] Name the `anon` structs after what they hold.
 2. [x] Call the function directly where an interface table has one case or one

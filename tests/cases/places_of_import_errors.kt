@@ -1,5 +1,10 @@
 // CASE: names that mean nothing, are hidden or can't be imported
 // NAMES:
+// ONLY OURS: Main.kt:21:27: UNRESOLVED_IMPORT
+// ONLY OURS: Main.kt:22:25: INVISIBLE_REFERENCE
+// ONLY JETBRAINS: Main.kt:21:27: INVISIBLE_REFERENCE
+// ONLY JETBRAINS: Main.kt:23:15: CANNOT_ALL_UNDER_IMPORT_FROM_SINGLETON
+// ONLY JETBRAINS: Main.kt:24:12: CANNOT_ALL_UNDER_IMPORT_FROM_SINGLETON
 import lib.Missing
 import lib.missing.Foo
 import lib.missing.Foo.bar
@@ -59,6 +64,8 @@ class Other
 
 // CASE: Java classes with a Kotlin one, and operators with another name
 // NAMES:
+// ONLY JETBRAINS: Main.kt:4:8: warning: PLATFORM_CLASS_MAPPED_TO_KOTLIN
+// ONLY JETBRAINS: Main.kt:6:15: warning: OPERATOR_RENAMED_ON_IMPORT
 import java.util.List
 import java.lang.Integer as Boxed
 import kotlin.jvm.functions.Function0
@@ -73,6 +80,9 @@ operator fun Int.plus(s: String) = 1
 
 // CASE: deprecated classes and markers of an opt-in
 // NAMES:
+// ONLY OURS: Main.kt:2:8: warning: DEPRECATION
+// ONLY JETBRAINS: Main.kt:6:1: OPT_IN_MARKER_CAN_ONLY_BE_USED_AS_ANNOTATION_OR_ARGUMENT_IN_OPT_IN
+// ONLY JETBRAINS: Main.kt:7:1: OPT_IN_MARKER_CAN_ONLY_BE_USED_AS_ANNOTATION_OR_ARGUMENT_IN_OPT_IN
 import lib.Old
 import lib.Old.Nested
 import lib.Old.Nested.*

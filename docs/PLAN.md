@@ -321,7 +321,7 @@ or more pull requests for each row.
 | 9 | `when`, `exceptions`, `equality` | 2,583 | yes |
 | 10 | `stmt` | 4,007 | yes |
 | 11 | `context`, `dsl`, `subtype` | 3,749 | yes |
-| 12 | `receiver` | 2,796 | |
+| 12 | `receiver` | 2,796 | yes, but for `takeTypes` and which member comes before a value, which #233 changes |
 
 The other 110,500 lines resolve calls, types and expressions or belong to
 plugins. Calls and types are part of the new inference, step 2 above. The plugins

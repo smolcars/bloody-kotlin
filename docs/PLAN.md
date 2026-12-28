@@ -468,6 +468,9 @@ that returns one. None has a fix planned yet.
   the same value doesn't have to be exhaustive:
   `when (s) { A -> 1; else -> when (s) { A -> 2 } }`. A value that no branch takes
   throws a `NoWhenBranchMatchedException`. Enums and `if` are right.
+- What a Java class or function gives for a type parameter that can be null, where no
+  null fits: `fun <U> f(b: Box<U>): Any = b.get()` for a Java `class Box<T>`. The `U!`
+  can be null for kotlinc, so it refuses this. For a `Box<String?>` ours does too.
 - Metro: `@ContributesIntoSet` on a class that has no constructor to inject.
 - Compose: a composable call inside `runCatching { }`.
 - Compose: a `@Composable operator fun setValue`.

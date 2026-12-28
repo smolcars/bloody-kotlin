@@ -1,31 +1,21 @@
 namespace driver
 
-// syntaxErrors returns the errors to report for a file that failed to
-// parse with errs, kc's own: every syntax error kotlinc reports, from
-// the recovering parser in psi (s, parsed if nil), as kotlinc reports one
-// for each error element, and those of lower.TreeErrors. kc's errors that psi has no counterpart for are
-// kept: those about features kc doesn't support, and, on lines psi
-// reports nothing on, the errors parsing went on after (which kotlinc
-// reports in later phases) and the error kc's parser stopped at if it is
-// before psi's first.
-//
-// lerrs are the errors of lowering s to recover the file, each at a
-// declaration or statement left out of it, which are kept on lines with
-// no other error. kc's own errors on lines psi reports nothing on, where
-// its parser is stricter than kotlinc's, are returned apart, in soft:
-// kotlinc reports most such code in later phases, so a checker's error on
-// the same line replaces one (see checkRecovered).
-//
-// reported are the errors recovery left to the checker. If there are no
-// others, one of them is in soft, as a file without any is compiled.
+/// The errors to report for a file with syntax errors: one for each error element of its tree `s`, as kotlinc reports them,
+/// and those of `lower.TreeErrors`. Errors of lowering count only on lines without any of these. Illegal escapes count
+/// beside those of `lower.TreeErrors` too: nothing else reports them.
+///
+/// `lerrs` are those of lowering `s` to recover the file, each at a declaration or statement left out of it. The checker
+/// never sees these, so they stay beside its errors.
+///
+/// `errs` are those of lowering the whole file. The second list has those that aren't in `lerrs`: kotlinc reports most
+/// such code in later phases, so a checker's error on the same line replaces one (see `checkRecovered`).
+///
+/// `reported` are the errors recovery left to the checker. If there are no others, one of them is in the second list, as a
+/// file without any is compiled.
 @overflow(wrap)
 pub fn syntaxErrors(path: rt.Str, src: rt.Str, s: psi.SnapshotPtr, errs: rt.Slice<syntax.ErrorPtr>, lerrs: rt.Slice<syntax.ErrorPtr>, reported: rt.Slice<syntax.ErrorPtr>) -> (rt.Slice<syntax.ErrorPtr>, rt.Slice<syntax.ErrorPtr>) needs { rt.Go } {
-    let s = s
     let out: rt.Slice<syntax.ErrorPtr> = rt.Slice<syntax.ErrorPtr> {}
     let soft: rt.Slice<syntax.ErrorPtr> = rt.Slice<syntax.ErrorPtr> {}
-    if s.is_nil() {
-        s = psi.Parse(path, src)
-    }
     let items = s.Diagnostics()
     for index in 0i64..items.len() {
         let d = items.at(index)
@@ -41,110 +31,51 @@ pub fn syntaxErrors(path: rt.Str, src: rt.Str, s: psi.SnapshotPtr, errs: rt.Slic
         }
         out = out.push(syntax.ErrorPtr.new_(syntax.Error { File: path, Pos: syntax.Pos { Line: line, Col: col }, Msg: d.Message, Name: rt.text("SYNTAX") }))
     }
-    // What kotlinc's grammar accepts and its raw FIR builder doesn't:
-    // kc's parser stops at the first.
+    // What kotlinc's grammar accepts and its raw FIR builder doesn't.
     out = out.push_all(lower.TreeErrors(s))
     let lines = rt.Map.make<i64, bool>(0)
+    let syntax_lines = rt.Map.make<i64, bool>(0)
     let first: syntax.ErrorPtr = syntax.ErrorPtr {}
-    // psi's first error
+    // the tree's first error
     for index in 0i64..out.len() {
         let e = out.at(index)
         lines.set(e.Pos_Line(), true)
+        if e.Name().is("SYNTAX") { syntax_lines.set(e.Pos_Line(), true) }
         if first.is_nil() || driver.before(e.Pos(), first.Pos()) {
             first = e
         }
     }
-    let softLines = rt.Map.make<i64, bool>(0)
     let left_out = rt.Map.make<i64, bool>(0)
-    let items = errs
-    for i in 0i64..items.len() {
-        let e = items.at(i)
-        if (!first.is_nil() || lerrs.len() > 0 || reported.len() > 0) && is_checked_later(s, e) {
-            left_out.set(e.Pos_Line(), true)
-            continue
-        }
-        // errs[0] is the error kc's parser stopped at. After psi's first
-        // error it is most likely a consequence of that one; before it,
-        // kc's parser is stricter than kotlinc's, which reports most such
-        // code in later phases.
-        let stop = i == 0 && !first.is_nil() && ((!driver.before(e.Pos(), first.Pos())) || driver.onlySpaceBetween(src, e.Pos(), first.Pos()))
-        if !rt.Str.eq(e.Feature(), rt.Str { v: 0 }) {
-            out = out.push(e)
-        } else if (!stop) && (!lines.get(e.Pos_Line())) {
-            soft = soft.push(e)
-            softLines.set(e.Pos_Line(), true)
-        }
+    let has_syntax_error = out.len() > 0
+    let (last_line, last_column, _) = s.Position(src.len())
+    let end = syntax.Pos { Line: last_line, Col: last_column }
+    for i in 0i64..lerrs.len() {
+        let e = lerrs.at(i)
+        left_out.set(e.Pos().key(), true)
+        // An error of the tree says already that something is missing, and where.
+        if has_syntax_error && e.Pos().key() == end.key() && lower.MISSING.any({ message => e.Msg().is(message) }) { continue }
+        let hiding = if e.Name().is("ILLEGAL_ESCAPE") { syntax_lines } else { lines }
+        if !hiding.get(e.Pos_Line()) { out = out.push(e) }
     }
-    for index in 0i64..lerrs.len() {
-        let e = lerrs.at(index)
-        if (!lines.get(e.Pos_Line())) && (!softLines.get(e.Pos_Line())) {
-            if left_out.get(e.Pos_Line()) {
-                soft = soft.push(e)
-                softLines.set(e.Pos_Line(), true)
-            } else {
-                out = out.push(e)
-                lines.set(e.Pos_Line(), true)
-            }
-        }
+    // Lowering reports at the end of the file that something is missing.
+    if lerrs.len() > 0 { left_out.set(end.key(), true) }
+    for i in 0i64..errs.len() {
+        let e = errs.at(i)
+        // The first one after the tree's first error is most likely a
+        // consequence of it.
+        let is_escape = e.Name().is("ILLEGAL_ESCAPE")
+        let is_consequence = i == 0 && !is_escape && !first.is_nil() && !driver.before(e.Pos(), first.Pos())
+        let hiding = if is_escape { syntax_lines } else { lines }
+        if !is_consequence && !hiding.get(e.Pos_Line()) && !left_out.get(e.Pos().key()) { soft = soft.push(e) }
     }
     if out.len() == 0 && soft.len() == 0 && reported.len() > 0 { soft = soft.push(reported.at(0)) }
     return (driver.sortErrors(out), driver.sortErrors(soft))
-}
-
-/// Whether an error of the old parser is in an annotation's argument that psi parses, or about a name of only underscores in
-/// one. The checker decides about these.
-priv fn is_checked_later(s: psi.SnapshotPtr, e: syntax.ErrorPtr) -> bool needs { rt.Go } {
-    let is_name = e.Name().is("UNDERSCORE_USAGE_WITHOUT_BACKTICKS")
-    if !is_name && !(e.Name().is("SYNTAX") && e.Feature().is_empty()) { return false }
-    let argument = psi.NodeRef {}
-    let node = s.NodeAt(s.offset_at(e.Pos_Line(), e.Pos_Col()))
-    while node.Valid() && !(node.kind() == .AnnotationEntry && argument.Valid()) {
-        if node.kind() == .ValueArgument { argument = node }
-        node = node.Parent()
-    }
-    node.Valid() && (is_name || !lower.has_error(argument))
 }
 
 // before reports whether a is before b.
 @overflow(wrap)
 pub fn before(a: syntax.Pos, b: syntax.Pos) -> bool needs { rt.Go } {
     return a.Line < b.Line || (a.Line == b.Line && a.Col < b.Col)
-}
-
-// onlySpaceBetween reports whether only whitespace is between a and b, a
-// before b, in src: kc's parser stops at the end of the line where an
-// annotation's name is missing, @ and a newline, which kotlinc's finds
-// at the next token, after it.
-@overflow(wrap)
-pub fn onlySpaceBetween(src: rt.Str, a: syntax.Pos, b: syntax.Pos) -> bool needs { rt.Go } {
-    let lines = rt.Str.split(src, rt.text("\n"))
-    if a.Line < 1 || b.Line > lines.len() || a.Line > b.Line {
-        return false
-    }
-    let between: rt.Str = rt.Str {}
-    if a.Line == b.Line {
-        between = driver.onlySpaceBetween_to(driver.onlySpaceBetween_from(lines.at(a.Line - 1), a.Col), (b.Col - a.Col) + 1)
-    } else {
-        between = driver.onlySpaceBetween_from(lines.at(a.Line - 1), a.Col).concat(rt.Str.join(lines.sub(a.Line, b.Line - 1), rt.Str { v: 0 })).concat(driver.onlySpaceBetween_to(lines.at(b.Line - 1), b.Col))
-    }
-    return rt.Str.eq(characters.trim_space(between), rt.Str { v: 0 })
-}
-
-/// The part of a line from a column on.
-priv fn onlySpaceBetween_from(line: rt.Str, column: i64) -> rt.Str needs { rt.Go } { line.from(byte_at(line, column)) }
-
-/// The part of a line before a column.
-priv fn onlySpaceBetween_to(line: rt.Str, column: i64) -> rt.Str needs { rt.Go } { line.sub(0, byte_at(line, column)) }
-
-/// Where the character at a column is, or the end of the line. Columns are in UTF-16 units.
-priv fn byte_at(line: rt.Str, column: i64) -> i64 needs { rt.Go } {
-    let (at, before) = (0i64, column - 1)
-    while before > 0 && at < line.len() {
-        let (character, size) = line.rune_at(at)
-        at += size
-        before -= if character >= 0x10000 { 2 } else { 1 }
-    }
-    at
 }
 
 // sortErrors sorts errs by position, and drops repeats of a message on a

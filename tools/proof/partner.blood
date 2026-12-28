@@ -1,0 +1,77 @@
+/// A program that answers a line with a line, as our compile server and the JVM that runs tests do.
+namespace partner
+
+/// What it says about errors goes to a file, so that it never waits for a reader.
+pub linear struct Partner { child: std.sys.IoChild, errors: str }
+
+/// How long it may take to end by itself, in nanoseconds.
+priv const END: u64 = 10_000_000_000
+/// How long it takes at most to notice that everything has to stop.
+priv const NOTICE: u64 = 200_000_000
+priv const MOMENT: std.time.Duration = std.time.Duration { ns: 1_000_000 }
+
+/// No answer means that it ended or that time ran out.
+pub struct Answer { line: Option<str>, late: bool }
+
+/// How it ended, with the number of a signal below zero, and what it said about errors.
+pub struct End { code: i64, said: str }
+
+pub fn Partner.start(command: std.sys.Command, errors: str) -> Partner needs { std.sys.Process } fails { std.sys.IoError } {
+    let options = std.sys.SpawnOptions { stderr: .File { path: errors.clone() }, own_group: true, ..std.sys.SpawnOptions.piped() }
+    Partner { child: std.sys.spawn_io(command, options)?, errors: errors.clone() }
+}
+
+/// Fails when `stop` is set, which another thread does.
+pub fn Partner.ask(mut partner: Partner, line: str, seconds: u64, stop: std.sync.Atomic<bool>) -> Answer needs { std.sys.Clock } fails { std.sys.IoError, work.Refused } {
+    let limit = std.sys.Clock.now() + seconds * 1_000_000_000
+    let question = "$line\n"
+    let sent: u64 = 0
+    while sent < question.len() {
+        if stop.load(.Relaxed) { fail work.refuse("Interrupted") }
+        if std.sys.Clock.now() > limit { return Answer { line: .None, late: true } }
+        let bytes: [u8] = question
+        sent += try { partner.child.write_some(bytes[sent..])? } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                std.sys.Clock.sleep(MOMENT)
+                0
+            }
+            // It has ended, or at least it doesn't listen.
+            std.sys.IoError { kind: .BrokenPipe, .. } => { return Answer { line: .None, late: false } }
+            _ => ?
+        }
+    }
+    let answer = std.bytes.Bytes.new()
+    while !answer.view_of().ends_with("\n") {
+        if stop.load(.Relaxed) { fail work.refuse("Interrupted") }
+        let now = std.sys.Clock.now()
+        if now > limit { return Answer { line: .None, late: true } }
+        let count = try { partner.child.read_stdout_within(mut answer, std.num.min(limit - now, NOTICE))? } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => { continue }
+            _ => ?
+        }
+        if count == 0 { return Answer { line: .None, late: false } }
+    }
+    let text = try { answer.to_str()? } catch { std.Malformed { .. } => { fail work.refuse("An answer isn't UTF-8") } }
+    Answer { line: .Some(scan.without_end(text, "\n")), late: false }
+}
+
+/// Lets it end by itself for a while, unless it is late already, and ends it then with all programs that it started. One of those could keep the output open.
+pub fn Partner.stop(move partner: Partner, late: bool) -> End needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    match move partner {
+        Partner { child, errors } => {
+            child.close_stdin()
+            let ended: Option<std.sys.Exit> = if late { .None } else { (try child.wait_within(END)).ok() ?? .None }
+            std.sys.IoChild.abort(move child)
+            let code = match ended {
+                .Some(.Code(code)) => code.to_i64()
+                .Some(.Signal(number)) => -number.to_i64()
+                .Some(.Unknown) | .None => -9
+            }
+            End { code, said: std.text.from_utf8_lossy(std.sys.Fs.read(errors)?) }
+        }
+    }
+}
+
+pub fn Partner.abort(move partner: Partner) needs { std.sys.Process } {
+    match move partner { Partner { child, .. } => std.sys.IoChild.abort(move child) }
+}

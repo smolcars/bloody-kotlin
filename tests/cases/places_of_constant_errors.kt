@@ -24,3 +24,57 @@ const val B6 = "a".length + -num()
 @An(1 - -num()) fun k() {}
 @An(-(num() + 1)) fun l() {}
 fun main() {}
+// CASE: operands that kotlinc's evaluator doesn't take
+// NAMES:
+annotation class An(val b: Boolean)
+annotation class As(val s: String)
+annotation class Ai(val i: Int)
+@An(1 == null) fun a() {}
+@An(null == 1) fun b() {}
+@An(null == null) fun c() {}
+@An("" != null) fun d() {}
+@As("a" + null) fun e() {}
+@As("a" + 1 + null) fun f() {}
+@As("a${null}") fun g() {}
+@An(1 === 1) fun h() {}
+@An(1 === null) fun i() {}
+@Ai(1 / 0) fun j() {}
+@Ai(null ?: 1) fun k() {}
+@An(listOf(1) == null) fun l() {}
+@An(1 == null as Int?) fun m() {}
+const val n = 1 == null
+const val o = "a" + null
+@An(1.equals(null)) fun p() {}
+@An(true && null == 1) fun q() {}
+@An(true and (1 == null)) fun r() {}
+@An("a" > null!!) fun s() {}
+@An(Unit in listOf(Unit)) fun t() {}
+@An(1 !in 1 until 2) fun u() {}
+@An("a" in "abc") fun v() {}
+@An('a' in "abc") fun w() {}
+class P(val x: Int) { operator fun contains(y: Int) = true; operator fun compareTo(y: Int) = 1; operator fun plus(y: Int) = 1 }
+const val p0 = P(1)
+@An(1 in P(1)) fun x() {}
+@An(P(1) > 1) fun y() {}
+@Ai(P(1) + 1) fun z() {}
+operator fun Int.compareTo(y: P) = 1
+operator fun Int.plus(y: P) = 1
+@An(1 > P(1)) fun a1() {}
+@Ai(1 + P(1)) fun a2() {}
+@An(1 is Int) fun a3() {}
+@An(!(1 in 1..2)) fun a4() {}
+@An(!(1 > P(1))) fun a5() {}
+
+// CASE: ranges and comparisons with a variable
+// NAMES:
+var nc = 1
+const val a = nc in 1..2
+const val b = 1 !in 1..2
+annotation class An(val b: Boolean)
+@An(nc in 1..2) fun f() {}
+@An(1 in 1..2) fun g() {}
+@An(1 < nc) fun h() {}
+@An(1 == null) fun i() {}
+const val c = 1 < nc
+const val d = "a" in "abc"
+const val e = true && nc == 1

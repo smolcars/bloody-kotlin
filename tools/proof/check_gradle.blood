@@ -1,0 +1,203 @@
+/// Builds small Gradle projects with JetBrains' compiler and with ours, and checks that the audit of an app's build notices what would hide a mistake.
+namespace check_gradle
+
+/// The Gradle that builds them. It works with the Kotlin plugins from 2.1.20 to 2.4.10.
+priv const GRADLE: str = "gradle-9.3.1"
+priv const GRADLE_HASH: str = "b266d5ff6b90eada6dc3b20cb090e3731302e553a27c5d3e4df1f0d76beaff06"
+priv const HOOK: str = "use-kc.init.gradle.kts"
+/// How long a build may take, in nanoseconds.
+priv const LIMIT: u64 = 900_000_000_000
+/// What a broken compiler still has to answer.
+priv const VERSION: str = "if [ \"$$1\" = -kotlin-version ]; then echo 2.5.0; exit; fi\n"
+
+/// Check with small projects that the Gradle hook gives our compiler what it needs, and that the audit of an app's build notices Gradle's own compiler, old classes and missing tasks. The projects are in tools/apps/projects.
+@derive(cli.Command)
+@cli.Command(name: "check-gradle")
+priv struct Options {
+    @cli.Command(help: "Only fetch JetBrains' compiler and check it, as before the first reference build of an app. This needs no build of ours")
+    reference: bool
+}
+
+/// A copy of one of the projects. `variables` are for all its builds, and the records of each build get a folder below `records`.
+priv struct Project { root: str, records: str, gradle: str, tools: str, variables: Vec<str> }
+
+/// A finished build, with the folder of its records.
+priv struct Built { records: str, exit: std.sys.Exit, printed: str }
+
+pub fn main_(args: Vec<str>) -> u8 needs { work.System, std.sys.Clock } fails { std.sys.IoError, work.Refused, cli.Usage } {
+    let options = cli.parse<Options>(args)?
+    let (folder, tools) = (work.folder()?, std.path.join(git.root()?, "tools/apps"))
+    let downloads = std.path.join(folder, "inputs/downloads")
+    for name in [downloads.clone(), "$folder/home", "$folder/tmp", "$folder/cache"] { std.sys.Fs.make_dir_all(name)? }
+    let compiler = if options.reference { "" } else { work.compiler(.None)? }
+    let scratch = work.scratch("gradle")?
+    defer std.test.TempDir.close_quiet(move scratch)
+    let zip = fetch_inputs.Input { variable: "", file: "$GRADLE-bin.zip", sha256: GRADLE_HASH.clone(), url: "https://services.gradle.org/distributions/$GRADLE-bin.zip" }
+    fetch_inputs.download([zip.clone()], downloads)?
+    let _ = work.run(scratch.path(), "unzip", ["-q", std.path.join(downloads, zip.file)])?
+    let variables = gradle.environment(folder)
+    variables.append_move([
+        "JAVA_TOOL_OPTIONS=-Duser.home=$folder/home -Djava.io.tmpdir=$folder/tmp -XX:-UsePerfData", "BK_JARS=$tools/reference.sha256", "BK_APP=project", "BK_VARIANT=debug",
+    ])
+    if !options.reference { variables.append_move(gradle.hook(compile_app.stand_in(scratch.path())?, compiler)) }
+    let none = Project { root: scratch.path().clone(), records: scratch.path().clone(), gradle: std.path.join(scratch.path(), "$GRADLE/bin/gradle"), tools, variables }
+    let audit = none.copied("audit")?
+    let reference = audit.reference()?
+    if options.reference { return 0 }
+    let sha256 = work.digest(compiler)?
+    audit.check_audit(reference, sha256)?
+    none.copied("ksp")?.check_ksp(sha256)?
+    none.copied("redacted")?.check_redacted(sha256)?
+    0
+}
+
+/// The same with another project.
+priv fn Project.copied(none: Project, name: str) -> Project needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    let (root, records) = (std.path.join(none.root, name), std.path.join(none.records, "$name-records"))
+    std.sys.Fs.make_dir_all(records)?
+    let _ = work.run(none.tools, "cp", ["-R", "projects/$name", root.clone()])?
+    Project { root, records, ..none.clone() }
+}
+
+/// Runs a build. `changes` replace variables of the project.
+priv fn Project.build(project: Project, name: str, args: Vec<str>, changes: Vec<str>) -> Built needs { work.System } fails { std.sys.IoError, work.Refused } {
+    let records = std.path.join(project.records, name)
+    std.sys.Fs.make_dir_all(records)?
+    let variables = project.variables.filter { variable => !changes.any({ change => change.split("=")[0] == variable.split("=")[0] }) }
+    variables.append_cloned(changes)
+    variables.push("BK_EVIDENCE=$records/events.jsonl")
+    let command = std.sys.command(project.gradle)
+    std.sys.in_dir(mut command, project.root)
+    command.args = [
+        "--no-daemon", "--no-build-cache", "--no-configuration-cache", "--max-workers=1", "--console=plain", "-Dorg.gradle.jvmargs=-Xmx1200m",
+        "-Pkotlin.compiler.execution.strategy=in-process",
+    ]
+    command.args.append_cloned(args)
+    command.env = .Some(variables)
+    command.stderr = .MergeStdout
+    command.timeout_ns = LIMIT
+    let done = std.sys.run_bytes(command, 0)?
+    if done.timed_out { fail work.refuse("The build $name took too long") }
+    Built { records, exit: done.status, printed: std.text.from_utf8_lossy(done.stdout) }
+}
+
+/// Fails with the end of what a build printed.
+priv fn Built.wrong(built: Built, why: str) -> work.Refused {
+    let lines = built.printed.lines()
+    work.refuse("$why:\n${std.text.join(lines.slice(lines.len() - std.num.min(lines.len(), 40), lines.len()), "\n")}")
+}
+
+/// Builds and tests with the audit's Gradle script and one of the compilers' scripts.
+priv fn Project.passing(project: Project, name: str, script: str, args: Vec<str>, changes: Vec<str>) -> Built needs { work.System } fails { std.sys.IoError, work.Refused } {
+    let all: Vec<str> = ["-I", "${project.tools}/$script", "-I", "${project.tools}/audit.init.gradle", ":bkTest"]
+    all.append_cloned(args)
+    let built = project.build(name, all, changes)?
+    if !(built.exit is .Code(0)) { fail built.wrong("The build $name failed") }
+    built
+}
+
+priv fn Project.audited(project: Project, built: Built, sha256: str, is_reference: bool) -> app_report.Report needs { std.sys.Fs } fails { std.sys.IoError, work.Refused } {
+    app_report.audit(app_report.read(built.records)?, app_report.Build { app: "", sources: project.root.clone(), sha256: sha256.clone(), is_reference, exit: built.exit })?
+}
+
+/// Fetches JetBrains' compiler and builds with it.
+priv fn Project.reference(project: Project) -> app_report.Report needs { work.System } fails { std.sys.IoError, work.Refused } {
+    let jars = std.path.join(project.records, "jars")
+    std.sys.Fs.make_dir_all(jars)?
+    std.sys.write_text("$jars/settings.gradle", "rootProject.name = 'jars'\n")?
+    std.sys.write_text("$jars/build.gradle", work.read("${project.tools}/reference-jars.gradle")?)?
+    let fetched = Project { root: jars, ..project.clone() }.build("fetch", [":resolveReference"], [])?
+    if !(fetched.exit is .Code(0)) { fail fetched.wrong("Can't fetch JetBrains' compiler") }
+    let built = project.passing("reference", "reference.init.gradle", [], [])?
+    let report = project.audited(built, gradle.REFERENCE, true)?
+    if report.modules.len() != 2 || report.tests != [[":test", "AnswerTest", "answerIs42", "SUCCESS"]] { fail built.wrong("Expected both Kotlin compilations and one passing test") }
+    say("JetBrains' compiler built both modules and the test passed")?
+    report
+}
+
+priv fn say(what: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$what\n")? }
+
+priv fn Project.check_audit(project: Project, reference: app_report.Report, sha256: str) needs { work.System } fails { std.sys.IoError, work.Refused } {
+    let built = project.passing("ours", HOOK, [], [])?
+    app_report.compare(reference, project.audited(built, sha256, false)?)?
+    say("Our compiler built the same")?
+    project.refuses(reference, sha256, "reuse", ["-Preuse"], [], "did not run :compileKotlin")?
+    // The tests still find the classes of the last build.
+    project.refuses(reference, sha256, "missing", ["-x", ":compileTestKotlin"], [], "Kotlin modules or sources changed")?
+    project.refuses(reference, sha256, "hidden", ["-Phide"], [], "unaccounted test task :otherTest")?
+    let fails: Vec<str> = ["BK_COMPILER=${project.broken("fallback", "exit 1\n")?}", "KC_STRICT=0"]
+    let kept = project.refuses(reference, sha256, "fallback", [], fails, "Gradle compiler fallback for :compileKotlin")?
+    if std.sys.Fs.list(kept.records)?.filter({ entry => entry.name.starts_with("failed-") }).len() != 2 { fail kept.wrong("Expected the arguments of two failed compiles") }
+    // A server that dies without an answer must not hide why, nor keep the build waiting.
+    let dying = "if [ \"$$1\" = -serve ]; then read -r line; fi\necho \"kc: internal compiler error: on purpose\" >&2\nexit 2\n"
+    let died = project.build("died", ["-I", "${project.tools}/$HOOK", ":compileKotlin"], ["KC=${project.broken("died", dying)?}", "KC_SERVE=1"])?
+    for text in ["the server gave no answer", "kc failed on :compileKotlin:", "  kc: internal compiler error: on purpose"] {
+        if died.exit is .Code(0) || !died.printed.contains(text) { fail died.wrong("Expected a failed build that says $text") }
+    }
+    say("A build failed whose compile server died")?
+}
+
+/// A build that Gradle finds good and the audit doesn't, for the reason `why`.
+priv fn Project.refuses(project: Project, reference: app_report.Report, sha256: str, name: str, args: Vec<str>, changes: Vec<str>, why: str) -> Built needs { work.System } fails { std.sys.IoError, work.Refused } {
+    let built = project.passing(name, HOOK, args, changes)?
+    let said = try { app_report.compare(reference, project.audited(built, sha256, false)?)?; "nothing" } catch {
+        work.Refused { why: said } => said
+        _ => ?
+    }
+    if said != why { fail built.wrong("The audit of the build $name said $said and not $why") }
+    say("The audit refused a build that passed: $why")?
+    built
+}
+
+/// A compiler that only knows its version.
+priv fn Project.broken(project: Project, name: str, commands: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    let file = std.path.join(project.records, "$name-compiler")
+    compile_app.write_program(file, "$VERSION$commands")?
+    file
+}
+
+/// An older KSP plugin on the class path is fine if KSP ran before, as then its sources are there.
+priv fn Project.check_ksp(project: Project, sha256: str) needs { work.System } fails { std.sys.IoError, work.Refused } {
+    let made = std.path.join(project.root, "build/generated/ksp/main/kotlin")
+    std.sys.Fs.make_dir_all(made)?
+    std.sys.write_text("$made/Generated.kt", "fun generated() = \"generated result\"\n")?
+    let built = project.probe("separate", ["--rerun-tasks", "-Pmode=separate"])?
+    built.check_compiled("generated result", ["$made/Generated.kt", "${project.root}/src/main/kotlin/Example.kt"], sha256)?
+    for mode in ["active", "missing"] {
+        project.probe(mode, ["--rerun-tasks", "-Pmode=$mode"])?.check_plugin("com.google.devtools.ksp:symbol-processing")?
+    }
+    say("The hook took the sources of KSP, and refused KSP in the compiler and without its sources")?
+}
+
+/// The plugin that hides values in `toString` is on the class path also when it is off.
+priv fn Project.check_redacted(project: Project, sha256: str) needs { work.System } fails { std.sys.IoError, work.Refused } {
+    let built = project.probe("off", [":clean", "-Pmask=false"])?
+    built.check_compiled("Example(id=3, note=test)", ["${project.root}/src/main/kotlin/Example.kt"], sha256)?
+    project.probe("on", [":clean", "-Pmask=true"])?.check_plugin("dev.zacsweers.redacted:redacted-compiler-plugin")?
+    say("The hook left out the Redacted plugin that was off, and refused it when it was on")?
+}
+
+/// Compiles and runs the program of a project.
+priv fn Project.probe(project: Project, name: str, args: Vec<str>) -> Built needs { work.System } fails { std.sys.IoError, work.Refused } {
+    let all: Vec<str> = ["-I", "${project.tools}/$HOOK"]
+    all.append_cloned(args)
+    all.push(":probe")
+    project.build(name, all, [])?
+}
+
+/// The program printed this line, and our compiler got these sources.
+priv fn Built.check_compiled(built: Built, line: str, sources: Vec<str>, sha256: str) needs { std.sys.Fs } fails { std.sys.IoError, work.Refused } {
+    if !(built.exit is .Code(0)) || !built.printed.lines().contains(line) { fail built.wrong("Expected a program that prints $line") }
+    let records = app_report.compiled(built.records)?
+    let is_right = records.len() == 1 && (match records[0] {
+        .Compiled { files, sha256: by, .. } => files == sources && by == sha256
+        _ => false
+    })
+    if !is_right { fail built.wrong("Expected one compile of ${std.text.join(sources, " and ")} by our compiler") }
+}
+
+/// The hook refused the plugin before anything was compiled.
+priv fn Built.check_plugin(built: Built, plugin: str) needs { std.sys.Fs } fails { std.sys.IoError, work.Refused } {
+    let is_right = !(built.exit is .Code(0)) && built.printed.contains(plugin) && built.printed.contains("uses compiler plugins kc does not apply")
+    if !is_right || !app_report.compiled(built.records)?.is_empty() { fail built.wrong("Expected a failed build because of $plugin") }
+}

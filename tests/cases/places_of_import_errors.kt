@@ -61,22 +61,51 @@ class Other
 
 // CASE: Java classes with a Kotlin one, and operators with another name
 // NAMES:
-// ONLY JETBRAINS: Main.kt:4:8: warning: PLATFORM_CLASS_MAPPED_TO_KOTLIN
+import f
 import java.util.List
 import java.lang.Integer as Boxed
 import kotlin.jvm.functions.Function0
 import java.util.Map.*
+import java.util.Map.Entry.*
+import java.util.concurrent.TimeUnit.*
 import lib.plus as minus
 import lib.Ob.times as div
+import java.util.Map.Entry
+import java.util.Set
 val a = 1
+// FILE: own/F.kt
+fun f() = 1
 // FILE: lib/Lib.kt
 package lib
 object Ob { operator fun Int.times(s: String) = 1 }
 operator fun Int.plus(s: String) = 1
 
+// CASE: a deprecated class
+// NAMES:
+import lib.Old
+import lib.Old.Nested
+import lib.Old.Nested.*
+import lib.Old.Nested.Inner
+import lib.Old.*
+val a = 1
+// FILE: lib/Lib.kt
+package lib
+@Deprecated("") class Old { class Nested { class Inner } }
+
+// CASE: a class whose deprecation is an error
+// NAMES:
+import lib.Gone
+import lib.Gone.Nested
+import lib.Gone.Nested.*
+import lib.Gone.Nested.Inner
+import lib.Gone.*
+val a = 1
+// FILE: lib/Lib.kt
+package lib
+@Deprecated("", level = DeprecationLevel.ERROR) class Gone { class Nested { class Inner } }
+
 // CASE: deprecated classes and markers of an opt-in
 // NAMES:
-// ONLY JETBRAINS: Main.kt:3:8: warning: DEPRECATION
 import lib.Old
 import lib.Old.Nested
 import lib.Old.Nested.*
@@ -260,6 +289,13 @@ val a = f() + v
 // FILE: lib/Lib.kt
 package lib
 object Ob { val v = 1; fun f() = v }
+
+// CASE: a star import through a typealias whose name in backticks starts with a dot
+// NAMES:
+import `.Own`.*
+typealias Own = More
+enum class More { GREEN }
+val a = GREEN
 
 // CASE: private typealiases of the same file
 // NAMES:

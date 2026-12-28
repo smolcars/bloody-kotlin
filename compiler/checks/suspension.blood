@@ -1,0 +1,120 @@
+/// Where kotlinc allows calls of `suspend` functions, and reads of the `suspend` property `coroutineContext`.
+namespace checks
+
+@derive(Copy, Eq)
+pub enum SuspensionProblem {
+    /// A reference to `coroutineContext`
+    PropertyReference
+    /// A reference to a `suspend` function, as `f(x::id)`, for a function type that isn't `suspend`. (the reference)
+    FunctionReference
+    /// It's in a default value of a `suspend` function, or in a lambda inlined there.
+    DefaultValue
+    /// A `suspend` function or lambda is around it, but a lambda that isn't inlined, or a local function or class, is between them.
+    OtherCode
+    /// (the property's name)
+    Property
+    /// (the function's name)
+    Function
+    /// It's in a lambda passed to `synchronized` or `withLock`. (the function's name)
+    CriticalSection
+    /// The code holds a monitor while it runs an inlined lambda with the call.
+    Monitor
+    /// It isn't on the scope of a class with `@RestrictsSuspension` that the code belongs to.
+    Restricted
+    /// `kotlin.suspend` is called in another form than `suspend { }`.
+    NotAsModifier
+    /// Another function named `suspend` is called in that form.
+    AsModifier
+    /// It's called with an anonymous function, `suspend fun() { }`.
+    AsModifierOfFunction
+}
+
+/// What kotlinc calls the error, and its message. The cases above say what the `%s` stands for.
+pub fn SuspensionProblem.error(p: SuspensionProblem) -> (str, str) {
+    match p {
+        .PropertyReference => ("UNSUPPORTED", "callable reference to suspend property is unsupported")
+        .FunctionReference => ("INAPPLICABLE_CANDIDATE", "inapplicable candidate: %s is a suspend function, which a function type that isn't suspend doesn't take")
+        .DefaultValue => ("UNSUPPORTED", "unsupported [suspend function call in default parameter value is unsupported]")
+        .OtherCode => ("NON_LOCAL_SUSPENSION_POINT", "suspension functions can only be called within coroutine body")
+        .Property => ("ILLEGAL_SUSPEND_PROPERTY_ACCESS", "suspend property '%s' can only be accessed from a coroutine or another suspend function")
+        .Function => ("ILLEGAL_SUSPEND_FUNCTION_CALL", "suspend function '%s' can only be called from a coroutine or another suspend function")
+        .CriticalSection => ("SUSPENSION_POINT_INSIDE_CRITICAL_SECTION", "the '%s' suspension point is inside a critical section")
+        .Monitor => ("SUSPENSION_POINT_INSIDE_MONITOR", "a suspension point is inside a monitor")
+        .Restricted => ("ILLEGAL_RESTRICTED_SUSPENDING_FUNCTION_CALL", "restricted suspending functions can invoke member or extension suspending functions only on their restricted coroutine scope")
+        .NotAsModifier => ("NON_MODIFIER_FORM_FOR_BUILT_IN_SUSPEND", "'suspend' function can only be called in the form of a modifier of a lambda: suspend { ... }")
+        .AsModifier => ("MODIFIER_FORM_FOR_NON_BUILT_IN_SUSPEND", "calls in the form of 'suspend {}' are deprecated because 'suspend' in this context will have the meaning of a modifier; surround the lambda with parentheses: 'suspend({ ... })'")
+        .AsModifierOfFunction => ("MODIFIER_FORM_FOR_NON_BUILT_IN_SUSPEND_FUN_ERROR", "calls in the form of 'suspend fun' are deprecated because 'suspend' in the context will have the meaning of a modifier; surround the argument of the call with parentheses: 'suspend(fun() { ... })'")
+    }
+}
+
+/// The code around a use of something that suspends, out to the innermost function or lambda that has code of its own
+@derive(Copy)
+pub struct SuspensionPlace {
+    pub can_suspend: bool
+    /// That code is made for a callable reference.
+    pub is_reference: bool = false
+    /// It's in the default values of a `suspend` function, and no lambda with code of its own is around it.
+    pub is_default_value: bool = false
+    /// A `suspend` function or lambda is somewhere around it.
+    pub is_in_coroutine: bool = false
+    pub is_critical: bool = false
+    pub has_monitor: bool = false
+}
+
+/// What is wrong with a call of a `suspend` function there, or with a read of a `suspend` property.
+pub fn SuspensionPlace.problem(p: SuspensionPlace, is_property: bool) -> Option<SuspensionProblem> {
+    if p.can_suspend {
+        // Reading `coroutineContext` doesn't suspend.
+        if is_property { .None } else if p.is_critical { .Some(.CriticalSection) } else if p.has_monitor { .Some(.Monitor) } else { .None }
+    } else if p.is_reference && !is_property {
+        .Some(.FunctionReference)
+    } else if p.is_default_value {
+        .Some(.DefaultValue)
+    } else if p.is_in_coroutine {
+        .Some(.OtherCode)
+    } else {
+        .Some(if is_property { .Property } else { .Function })
+    }
+}
+
+/// What is wrong with a call `x` of `kotlin.suspend`, or of another function if it isn't `is_builtin`. The parser reads `suspend { }` as a lambda with a modifier.
+/// `is_modifier_form` is set for calls that look like it, `is_named_suspend` for those that write the name `suspend`, not another one that it's imported as.
+pub fn suspend_form_problem(is_builtin: bool, is_named_suspend: bool, is_modifier_form: bool, has_receiver: bool, is_anonymous_function: bool) -> Option<SuspensionProblem> {
+    let is_as_modifier = is_named_suspend && is_modifier_form
+    if is_builtin { return if is_as_modifier && !has_receiver { .None } else { .Some(.NotAsModifier) } }
+    if !is_as_modifier { return .None }
+    .Some(if is_anonymous_function { .AsModifierOfFunction } else { .AsModifier })
+}
+
+/// A value that a call passes as a receiver or a context argument
+@derive(Copy)
+pub struct PassedReceiver {
+    /// Its type, or the one that the function declares for it, has `@RestrictsSuspension`.
+    pub is_restricted: bool = false
+    /// The declared one has it.
+    pub is_declared_restricted: bool = false
+    /// It's the `this` of the class whose member the code is.
+    pub is_own_class: bool = false
+    /// It's this receiver or context parameter of the code.
+    pub own: Option<u64> = .None
+}
+
+/// Whether a `suspend` function can be called with these receivers, `dispatch` for the class that it's a member of and `others` for the rest. `own` says for the
+/// receiver and the context parameters of the code whether they are of a class with `@RestrictsSuspension`.
+pub fn can_call_restricted(own: [bool], dispatch: PassedReceiver, others: [PassedReceiver]) -> bool {
+    if !dispatch.is_own_scope() || others.any({ r => !r.is_own_scope() }) { return false }
+    let scope: Option<u64> = .None
+    for i in 0..own.len() {
+        if !own[i] { continue }
+        // One scope must be the only one.
+        if scope is .Some(_) { return false }
+        scope = .Some(i)
+    }
+    let .Some(scope) = scope else { return true }
+    dispatch.is_own(scope) || others.any({ r => r.is_own(scope) && r.is_declared_restricted })
+}
+
+/// A restricted receiver must belong to the code.
+priv fn PassedReceiver.is_own_scope(r: PassedReceiver) -> bool { !r.is_restricted || r.is_own_class || r.own is .Some(_) }
+
+priv fn PassedReceiver.is_own(r: PassedReceiver, i: u64) -> bool { if r.own is .Some(own) { own == i } else { false } }

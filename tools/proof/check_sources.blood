@@ -1,0 +1,393 @@
+/// Finds mistakes in the compiler's sources that Blood doesn't report: results that nobody uses, and fields of syntax trees that walks and copies don't know.
+namespace check_sources
+
+/// Functions that return a new value and leave the old one as it is. `with` in particular looks like `push`, which changes its list.
+/// `blood lint` finds only those that need no memory.
+priv const PURE: [str; 13] = [
+    "with", "with_all", "with_values", "with_rune", "clipped", "clipped_part", "duplicate", "concat", "concat3", "erase", "compact", "remove_matching", "replace_all",
+]
+/// What holds a part of a tree, or a type that a copy may have to change.
+priv const PARTS: [str; 5] = ["arena.Table", "types.Type", "types.TypePtr", "types.VarSymPtr", "types.FunSymPtr"]
+/// Tables that a declaration gets complete and that nothing changes, so copies share them.
+priv const SHARED: [str; 4] = ["ClassDecl.PluginData", "FunDecl.Once", "FunDecl.InPlace", "FunDecl.AtLeastOnce"]
+
+/// A source with blanks for its comments and `_` for its texts, at the same places, and the partner of each bracket.
+struct Code { text: Vec<u8>, partner: Vec<u64> }
+
+/// The place after a text that starts here. It can have code with more texts in it.
+priv fn after_text(source: [u8], start: u64) -> u64 {
+    let before = start
+    while before > 0 && source[before - 1] == '#' { before -= 1 }
+    let is_raw = before > 0 && source[before - 1] == 'r'
+    // r#"..."# has quotes in it.
+    let marks = source[before..start]
+    if is_raw && !marks.is_empty() {
+        for at in start + 1..source.len() - marks.len() { if source[at] == '"' && source[at + 1..at + 1 + marks.len()] == marks { return at + 1 } }
+        return source.len()
+    }
+    let is_long = start + 2 < source.len() && source[start + 1] == '"' && source[start + 2] == '"'
+    let at = start + if is_long { 3 } else { 1 }
+    while at < source.len() {
+        let c = source[at]
+        let next = if at + 1 < source.len() { source[at + 1] } else { 0 }
+        if c == '"' && (!is_long || (next == '"' && at + 2 < source.len() && source[at + 2] == '"')) { return at + if is_long { 3 } else { 1 } }
+        if !is_raw && (c == '\\' || (c == '$' && next == '$')) { at += 2; continue }
+        if !is_raw && c == '$' && next == '{' {
+            let depth = 1u64
+            at += 2
+            while at < source.len() && depth > 0 {
+                if source[at] == '"' { at = after_text(source, at); continue }
+                if source[at] == '{' { depth += 1 }
+                if source[at] == '}' { depth -= 1 }
+                at += 1
+            }
+            continue
+        }
+        at += 1
+    }
+    source.len()
+}
+
+/// The place after a character in quotes, or none if this is no such thing.
+priv fn after_character(source: [u8], start: u64) -> Option<u64> {
+    let at = start + 1
+    if at < source.len() && source[at] == '\\' { at += 1 }
+    // A character can have several bytes, and \u{..} has more than one after it.
+    for end in at + 1..std.num.min(at + 12, source.len()) {
+        if source[end] == '\'' { return .Some(end + 1) }
+        if source[end] == '\n' { return .None }
+    }
+    .None
+}
+
+fn Code.read(source: [u8]) -> Code fails { work.Refused } {
+    let text = source.to_vec()
+    let at = 0u64
+    while at < source.len() {
+        let end = if source[at] == '"' {
+            after_text(source, at)
+        } else if source[at] == '\'' {
+            after_character(source, at) ?? at + 1
+        } else if source[at] == '/' && at + 1 < source.len() && source[at + 1] == '/' {
+            let last = at
+            while last < source.len() && source[last] != '\n' { last += 1 }
+            last
+        } else {
+            at += 1
+            continue
+        }
+        let blank: u8 = if source[at] == '/' { ' ' } else { '_' }
+        for i in at..std.num.min(end, text.len()) { if text[i] != '\n' { text[i] = blank } }
+        at = end
+    }
+    let partner = [0u64 for _ in 0..text.len()]
+    let open: Vec<u64> = []
+    for i in 0..text.len() {
+        if text[i] is '(' | '[' | '{' { open.push(i) }
+        if text[i] is ')' | ']' | '}' {
+            let first = open.pop() catch { NotFound => fail work.refuse("a bracket has no start") }
+            let is_pair = match text[first] {
+                '(' => text[i] == ')'
+                '[' => text[i] == ']'
+                _ => text[i] == '}'
+            }
+            if !is_pair { fail work.refuse("brackets don't match") }
+            partner[first] = i
+            partner[i] = first
+        }
+    }
+    if !open.is_empty() { fail work.refuse("a bracket has no end") }
+    Code { text, partner }
+}
+
+priv fn is_word(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' }
+
+/// Whether a word stands at a place, and nothing longer.
+priv fn Code.has(code: Code, at: u64, word: str) -> bool {
+    let end = at + word.len()
+    end <= code.text.len() && code.text[at..end] == std.bytes.of_str(word) && (end == code.text.len() || !is_word(code.text[end])) && (at == 0 || !is_word(code.text[at - 1]))
+}
+
+/// The first place from `at` on with one of these characters that isn't in brackets, or `end`.
+priv fn Code.find(code: Code, at: u64, end: u64, wanted: str) -> u64 {
+    let (i, characters) = (at, std.bytes.of_str(wanted))
+    while i < end {
+        let c = code.text[i]
+        if characters.contains(c) { return i }
+        i = if c is '(' | '[' | '{' { code.partner[i] + 1 } else if c == '<' && i > at && is_word(code.text[i - 1]) { code.after_types(i) } else { i + 1 }
+    }
+    end
+}
+
+/// The place after the arguments of a type or function, as in `f<A, B>`, or after the `<` if it compares.
+priv fn Code.after_types(code: Code, start: u64) -> u64 {
+    let (at, depth) = (start, 0u64)
+    while at < code.text.len() {
+        let c = code.text[at]
+        if c == '<' { depth += 1 } else if c == '>' {
+            depth -= 1
+            if depth == 0 { return at + 1 }
+        } else if !is_word(c) && !(c is '.' | ',' | ' ' | ';' | '?' | '(' | ')' | '[' | ']') { break }
+        at += 1
+    }
+    start + 1
+}
+
+/// The place after `=>` if one is there before the end of the line.
+priv fn Code.after_arrow(code: Code, at: u64, end: u64) -> Option<u64> {
+    let equals = code.find(at, end, "=\n")
+    while equals + 1 < end && code.text[equals] == '=' {
+        if code.text[equals + 1] == '>' { return .Some(equals + 2) }
+        equals = code.find(equals + 2, end, "=\n")
+    }
+    .None
+}
+
+/// Whether an arm of a match starts here. Its pattern can go on with `|` in the next line.
+priv fn Code.is_arm(code: Code, start: u64, end: u64) -> bool {
+    let at = start
+    loop {
+        if code.after_arrow(at, end) is .Some(_) { return true }
+        at = code.find(at, end, "\n")
+        while at < end && code.text[at] is ' ' | '\n' { at += 1 }
+        if at >= end || code.text[at] != '|' { return false }
+    }
+}
+
+/// Looks through the statements of a block. `is_used` tells whether anything uses the value of the last one.
+priv fn Code.check_block(code: Code, start: u64, end: u64, is_match: bool, is_used: bool, mut lost: Vec<u64>) {
+    let at = start
+    // The parameters of a callback.
+    if !is_match && code.after_arrow(start, end) is .Some(after) { at = after }
+    loop {
+        while at < end && code.text[at] is ' ' | '\n' | ';' | ',' { at += 1 }
+        if at >= end { return }
+        let stop = code.end_of_statement(at, end, is_match)
+        let next = stop
+        while next < end && code.text[next] is ' ' | '\n' | ';' | ',' { next += 1 }
+        if is_match {
+            code.check_statement(code.after_arrow(at, stop) ?? at, stop, is_used, mut lost)
+        } else {
+            code.check_statement(at, stop, is_used && next >= end, mut lost)
+        }
+        at = stop
+    }
+}
+
+/// A statement ends with its line, unless the next one goes on with `.` or `?`.
+priv fn Code.end_of_statement(code: Code, start: u64, end: u64, is_match: bool) -> u64 {
+    let stop = code.find(start, end, if is_match { "\n," } else { "\n;" })
+    while stop < end && code.text[stop] == '\n' {
+        let next = stop
+        while next < end && code.text[next] is ' ' | '\n' { next += 1 }
+        if next >= end || !(code.text[next] is '.' | '?') { return stop }
+        // An arm of a match starts with `.`, too.
+        if is_match && code.is_arm(next, end) { return stop }
+        stop = code.find(next, end, "\n;")
+    }
+    stop
+}
+
+priv fn Code.check_statement(code: Code, from: u64, end: u64, is_used: bool, mut lost: Vec<u64>) {
+    let start = from
+    while start < end && code.text[start] == ' ' { start += 1 }
+    if start >= end { return }
+    if !is_used && code.is_pure_call(start, end) { lost.push(start) }
+    let word = start
+    for visibility in ["pub ", "priv "] { if end - word > visibility.len() && code.text[word..word + visibility.len()] == std.bytes.of_str(visibility) { word += visibility.len() } }
+    let is_loop = ["for", "while", "loop", "test"].any({ name => code.has(word, name) })
+    let is_match = code.has(word, "match")
+    let is_choice = is_match || code.has(word, "if") || code.has(word, "provide") || code.text[word] == '{'
+    let is_function = code.has(word, "fn")
+    // The last block is an `else` if there is one, or the only one.
+    let has_value = if code.has(word, "if") { code.has_else(word, end) } else { true }
+    let at = start
+    while at < end {
+        if code.text[at] == '{' {
+            let used = if is_loop { false } else if is_function { code.returns(word, at) } else if is_choice { is_used && has_value } else { true }
+            code.check_block(at + 1, code.partner[at], is_match, used, mut lost)
+            at = code.partner[at] + 1
+        } else if code.text[at] is '(' | '[' {
+            code.check_nested(at + 1, code.partner[at], mut lost)
+            at = code.partner[at] + 1
+        } else {
+            at += 1
+        }
+    }
+}
+
+/// Values and callbacks in brackets are used.
+priv fn Code.check_nested(code: Code, start: u64, end: u64, mut lost: Vec<u64>) {
+    let at = start
+    while at < end {
+        if code.text[at] == '{' {
+            code.check_block(at + 1, code.partner[at], false, true, mut lost)
+            at = code.partner[at]
+        }
+        at += 1
+    }
+}
+
+priv fn Code.has_else(code: Code, start: u64, end: u64) -> bool {
+    let at = code.find(start, end, "e")
+    while at < end {
+        if code.has(at, "else") { return true }
+        at = code.find(at + 1, end, "e")
+    }
+    false
+}
+
+/// Whether a function's header says that it has a result.
+priv fn Code.returns(code: Code, start: u64, end: u64) -> bool {
+    let at = code.find(start, end, "-")
+    at + 1 < end && code.text[at + 1] == '>'
+}
+
+/// Whether this is nothing but a call such as `list.with(value)`, which has one value.
+priv fn Code.is_pure_call(code: Code, start: u64, end: u64) -> bool {
+    let last = end
+    while last > start && code.text[last - 1] is ' ' | '\n' { last -= 1 }
+    if last <= start || code.text[last - 1] != ')' { return false }
+    // Only names, dots and brackets, and lines that go on with a dot.
+    let (at, types) = (start, start)
+    while at < last {
+        let c = code.text[at]
+        if c is '(' | '[' { at = code.partner[at] + 1; continue }
+        if c == '<' { types = at; at = code.after_types(at); continue }
+        if !(is_word(c) || c is '.' | '#' | '?' | '\n') && !(c == ' ' && (at == start || code.text[at - 1] is '\n' | ' ')) { return false }
+        at += 1
+    }
+    let arguments = code.partner[last - 1]
+    let name = if arguments > start && code.text[arguments - 1] == '>' { types } else { arguments }
+    let first = name
+    while first > start && is_word(code.text[first - 1]) { first -= 1 }
+    // A method with two values is another one, like that of a stack.
+    first > start && code.text[first - 1] == '.' && PURE.any({ pure => pure.len() == name - first && code.has(first, pure) })
+        && code.find(arguments + 1, last - 1, ",") == last - 1
+}
+
+/// The lines of a source with a result that nobody uses.
+fn lost(source: str) -> Vec<u64> fails { work.Refused } {
+    let code = Code.read(std.bytes.of_str(source))?
+    let places: Vec<u64> = []
+    code.check_block(0, code.text.len(), false, true, mut places)
+    let found: Vec<u64> = []
+    for place in places {
+        let line = 1u64
+        for c in code.text[..place] { if c == '\n' { line += 1 } }
+        found.push(line)
+    }
+    found
+}
+
+/// Fields that hold a part of a syntax tree and that the function `parts` in `listed` doesn't use. `sources` are the files of the package.
+fn unlisted(sources: Vec<str>, listed: str) -> Vec<str> fails { work.Refused } {
+    let parts = Code.read(std.bytes.of_str(listed))?
+    let (.Some(kinds), .Some(walk)) = (parts.place(0, "enum RecordKind {"), parts.place(0, "pub fn parts(")) else { fail work.refuse("parts.blood has no list of parts") }
+    let codes: Vec<Code> = []
+    for source in sources { codes.push(Code.read(std.bytes.of_str(source))?) }
+    let (missing, records): (Vec<str>, u64) = ([], 0)
+    let at = parts.block(kinds)
+    let last = parts.partner[at]
+    while at < last {
+        at += 1
+        while at < last && !is_word(parts.text[at]) { at += 1 }
+        let start = at
+        while at < last && is_word(parts.text[at]) { at += 1 }
+        let kind = std.text.from_utf8_lossy(parts.text[start..at])
+        if kind.is_empty() { break }
+        for code in codes {
+            // The others say that a node has no record.
+            let .Some(record) = code.place(0, "struct $kind {") else { continue }
+            records += 1
+            let .Some(arm) = parts.place(walk, ".$kind => ") else { fail work.refuse("parts.blood has no $kind") }
+            let used = parts.block(arm)
+            for field in code.parts_in(code.block(record)) {
+                let name = "$kind.$field"
+                if !parts.mentions(used, "it.$field") { missing.push(name) }
+            }
+        }
+    }
+    // Otherwise this doesn't read them as it should.
+    if records <= 70 { fail work.refuse("Expected more than 70 kinds of records and not $records") }
+    missing
+}
+
+/// Where a text stands, from a place on.
+priv fn Code.place(code: Code, from: u64, text: str) -> Option<u64> {
+    let wanted = std.bytes.of_str(text)
+    let at = from
+    while at + wanted.len() <= code.text.len() {
+        if code.text[at] == wanted[0] && code.text[at..at + wanted.len()] == wanted && (at == 0 || !is_word(code.text[at - 1])) { return .Some(at) }
+        at += 1
+    }
+    .None
+}
+
+/// Where the next block starts. There is one after each text that `place` looks for.
+priv fn Code.block(code: Code, at: u64) -> u64 {
+    let open = at
+    while code.text[open] != '{' { open += 1 }
+    open
+}
+
+priv fn Code.mentions(code: Code, open: u64, text: str) -> bool {
+    for at in open..code.partner[open] { if code.has(at, text) { return true } }
+    false
+}
+
+/// The fields of a struct whose types have to do with trees.
+priv fn Code.parts_in(code: Code, open: u64) -> Vec<str> {
+    let (fields, name, is_type, is_part): (Vec<str>, str, bool, bool) = ([], "", false, false)
+    let end = code.partner[open]
+    let at = open + 1
+    while at < end {
+        let c = code.text[at]
+        // The type goes on until a default value, and a comma can also be inside of it.
+        if c == '=' { is_type = false }
+        if !is_word(c) || is_word(code.text[at - 1]) { at += 1; continue }
+        let word = at
+        while at < end && is_word(code.text[at]) { at += 1 }
+        if code.text[at] == ':' {
+            if is_part { fields.push(name.clone()) }
+            name = std.text.from_utf8_lossy(code.text[word..at])
+            is_type = true
+            is_part = false
+        } else if is_type && code.is_part(word) {
+            is_part = true
+        }
+    }
+    if is_part { fields.push(name) }
+    fields
+}
+
+/// Whether the name of a type that holds a part of a tree stands here.
+priv fn Code.is_part(code: Code, at: u64) -> bool {
+    // What a list of the library holds isn't a part.
+    if code.has(at, "arena.Row") { return !code.has(at, "arena.Row<library") }
+    code.has(at, "syntax") || PARTS.any({ part => code.has(at, part) })
+}
+
+/// Find mistakes in the compiler's sources that Blood doesn't report: results that nobody uses, such as that of list.with(value), and fields of syntax trees that compiler/syntax/parts.blood doesn't list.
+@derive(cli.Command)
+@cli.Command(name: "check-sources")
+priv struct Options {}
+
+pub fn main_(args: Vec<str>) -> u8 needs { work.System } fails { std.sys.IoError, work.Refused, cli.Usage } {
+    let _ = cli.parse<Options>(args)?
+    let root = git.root()?
+    let (problems, files, syntax): (Vec<str>, u64, Vec<str>) = ([], 0, [])
+    for path in git.lines(root, ["ls-files", "--cached", "--others", "--exclude-standard", "compiler/*.blood", "rt/*.blood"])? {
+        let source = work.read(std.path.join(root, path))?
+        let lines = lost(source) catch { work.Refused { why } => fail work.refuse("$path: $why") }
+        for line in lines { problems.push("$path:$line: nobody uses this result") }
+        if path.starts_with("compiler/syntax/") { syntax.push(source) }
+        files += 1
+    }
+    if files <= 500 { fail work.refuse("Expected more than 500 sources and not $files") }
+    let missing = unlisted(syntax, work.read(std.path.join(root, "compiler/syntax/parts.blood"))?)?
+    for field in missing { if !SHARED.any({ shared => shared == field }) { problems.push("compiler/syntax/parts.blood: $field is missing") } }
+    for shared in SHARED { if !missing.contains(shared) { problems.push("check_sources.blood: $shared isn't missing any more, so SHARED must not have it") } }
+    for problem in problems { std.sys.Stdio.write_out("$problem\n")? }
+    if problems.is_empty() { 0 } else { 1 }
+}

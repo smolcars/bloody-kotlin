@@ -1,0 +1,220 @@
+/// The apps of docs/apps.tsv, their checkouts in the work folder, and what a build needs to change in them.
+namespace apps
+
+/// The files of Element X that its unit tests read from Git LFS.
+priv const MEDIA: str = "libraries/mediaupload/impl/src/test/assets"
+priv const MEDIA_COUNT: u64 = 7
+
+/// A line of docs/apps.tsv: the commit to build, the folder with its Gradle build and the variant.
+pub struct App { name: str, repository: str, revision: str, project: str, variant: str }
+
+pub fn pinned(table: str) -> Vec<App> fails { work.Refused } {
+    let apps: Vec<App> = []
+    for line in table.lines() {
+        let f = line.split("\t")
+        if f.len() != 5 { fail work.refuse("apps.tsv: $line") }
+        apps.push(App { name: f[0].clone(), repository: f[1].clone(), revision: f[2].clone(), project: f[3].clone(), variant: f[4].clone() })
+    }
+    apps
+}
+
+pub fn all() -> Vec<App> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    pinned(work.read(std.path.join(git.root()?, "docs/apps.tsv"))?)?
+}
+
+pub fn named(name: str) -> App needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    let known: Vec<str> = []
+    for app in all()? {
+        if app.name == name { return app.clone() }
+        known.push(app.name.clone())
+    }
+    fail work.refuse("Expected one of the apps ${std.text.join(known, ", ")}")
+}
+
+pub fn App.checkout(app: App, folder: str) -> str { "$folder/apps/${app.name}" }
+
+/// The folder with the app's Gradle build.
+pub fn App.root(app: App, folder: str) -> str { if app.project == "." { app.checkout(folder) } else { "${app.checkout(folder)}/${app.project}" } }
+
+/// Fails unless the checkout in the work folder is a repository of its own, made from the app's.
+priv fn App.check_repository(app: App, folder: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    let checkout = app.checkout(folder)
+    if !std.sys.Fs.exists("$checkout/.git")? || std.sys.Fs.lstat("$checkout/.git")?.kind != .Dir || std.sys.Fs.resolve(checkout)? != checkout {
+        fail work.refuse("Expected an independent checkout of ${app.name}")
+    }
+    if git.lines(checkout, ["remote", "get-url", "origin"])? != ["https://github.com/${app.repository}.git"] { fail work.refuse("Wrong origin for ${app.name}") }
+}
+
+/// Fails unless that checkout is at the pinned commit.
+pub fn App.check_checkout(app: App, folder: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    app.check_repository(folder)?
+    let checkout = app.checkout(folder)
+    if git.lines(checkout, ["rev-parse", "HEAD"])? != [app.revision.clone()] { fail work.refuse("The checkout of ${app.name} differs from its pin") }
+}
+
+/// Makes the checkout, unless there is one, and fetches the media of Element X.
+pub fn App.fetch(app: App, folder: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    let checkout = app.checkout(folder)
+    if !std.sys.Fs.exists(checkout)? {
+        std.sys.Fs.make_dir_all(checkout)?
+        let _ = git.output(checkout, ["init", "-q"])?
+        let _ = git.output(checkout, ["remote", "add", "origin", "https://github.com/${app.repository}.git"])?
+    }
+    app.check_repository(folder)?
+    // One that was left without a commit goes on here.
+    let has_commit = try { git.output(checkout, ["rev-parse", "-q", "--verify", "HEAD"])?; true } catch {
+        work.Refused { .. } => false
+        _ => ?
+    }
+    if !has_commit {
+        let _ = git.output(checkout, ["fetch", "-q", "--depth=1", "--no-tags", "origin", app.revision.clone()])?
+        // Without the user's settings, the files of Git LFS stay pointers.
+        let _ = git.output(checkout, ["checkout", "-q", "--detach", app.revision.clone()])?
+    }
+    app.check_checkout(folder)?
+    if app.name == "element" {
+        let _ = git.output(checkout, ["lfs", "install", "--local", "--skip-repo", "--skip-smudge"])?
+        let _ = git.output(checkout, ["lfs", "pull", "--include", "$MEDIA/*", "--exclude=", "origin"])?
+        check_media(checkout)?
+    }
+    if !std.sys.Fs.exists("${app.root(folder)}/gradlew")? { fail work.refuse("Missing Gradle wrapper for ${app.name}") }
+}
+
+/// Fails unless the files from Git LFS are what the commit says.
+priv fn check_media(checkout: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    let paths = git.lines(checkout, ["ls-tree", "-r", "--name-only", "HEAD", "--", MEDIA])?
+    if paths.len() != MEDIA_COUNT { fail work.refuse("Unexpected Element X media") }
+    for path in paths {
+        let pointer = git.lines(checkout, ["show", "HEAD:$path"])?
+        let data = std.sys.Fs.read("$checkout/$path")?
+        if !pointer.contains("size ${data.len()}") || !pointer.contains("oid sha256:${std.enc.hex_str(std.crypto.sha256(data))}") {
+            fail work.refuse("Missing or incorrect Git LFS file $path. Run proof fetch-apps again")
+        }
+    }
+}
+
+/// Changes what the app needs with Kotlin 2.5.0, for every compiler the same, and fails if anything else is different from the commit.
+pub fn App.prepare(app: App, folder: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    let checkout = app.checkout(folder)
+    match app.name {
+        // Nonlocal returns in expression bodies need explicit types since 2.5. All of these inferred Unit before.
+        "libretube" => {
+            let edit = Edit { line: 75, before: ") = synchronized(", after: "): Unit = synchronized(" }
+            app.edit(checkout, "app/src/main/java/com/github/libretube/util/PlayingQueue.kt", [edit.clone(), Edit { line: 155, ..edit.clone() }])?
+        }
+        "nia" => app.edit(checkout, "core/notifications/src/main/kotlin/com/google/samples/apps/nowinandroid/core/notifications/SystemTrayNotifier.kt", [
+            Edit { line: 62, before: ") = with(context)", after: "): Unit = with(context)" },
+        ])?
+        "blixt" => {
+            prepare_camera(checkout)?
+            // With its JavaScript inside, the debug APK starts without a Metro server.
+            app.edit(checkout, "android/app/build.gradle", [Edit { line: 35, before: "        \"chainregtestNormalDebug\",\n", after: "" }])?
+        }
+        "tasks" if std.os.macos() => {
+            // The app names Intel's protoc. The published gRPC plugin for ARM has an Intel executable, too, so this uses a build of its tag.
+            if !std.sys.Fs.exists("$folder/tools/protoc-gen-grpc-java")? { fail work.refuse("Build the native gRPC Java 1.73.0 plugin as described in docs/APPS.md") }
+            app.edit(checkout, "wear-datalayer/build.gradle.kts", [
+                Edit { line: 45, before: "+ archSuffix", after: "+ \":osx-aarch_64\"" },
+                Edit { line: 52, before: "artifact = libs.protobuf.protoc.gen.grpc.java.get().toString()", after: "path = rootProject.file(\"../../tools/protoc-gen-grpc-java\").absolutePath" },
+            ])?
+        }
+        _ => {
+            if app.name == "element" { check_media(checkout)? }
+            if !status(checkout)?.is_empty() { fail work.refuse("The copy of ${app.name} has local changes") }
+        }
+    }
+}
+
+/// A line of a file, from 1 on, and the one place in it to change.
+pub struct Edit { line: u64, before: str, after: str }
+
+/// Changes a file of the commit, or sees that it has these changes already.
+fn App.edit(app: App, checkout: str, path: str, edits: [Edit]) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    let original = std.text.from_utf8(git.output(checkout, ["show", "HEAD:$path"])?) catch {
+        std.Malformed => fail work.refuse("$path isn't UTF-8")
+        _ => ?
+    }
+    let lines = original.split("\n").map { line => "$line\n" }
+    for edit in edits {
+        let index = edit.line - 1
+        if index >= lines.len() || lines[index].split(edit.before).len() != 2 { fail work.refuse("The pin of ${app.name} no longer matches the change at $path:${edit.line}") }
+        lines[index] = lines[index].replace(edit.before, edit.after)
+    }
+    let revised = std.text.join(lines, "")
+    // The last line had no end.
+    revised = revised[..revised.len() - 1].clone()
+    let file = "$checkout/$path"
+    if status(checkout)?.is_empty() && work.read(file)? == original { std.sys.write_text(file, revised)? }
+    if status(checkout)? != [" M $path"] || work.read(file)? != revised { fail work.refuse("Unexpected changes in the copy of ${app.name}") }
+}
+
+priv fn status(checkout: str) -> Vec<str> needs { std.sys.Process } fails { std.sys.IoError, work.Refused } { git.lines(checkout, ["status", "--porcelain"])? }
+
+/// The packaged view managers of Vision Camera test a final class for an interface that it can't implement. This tests the same object through its abstract type.
+priv fn prepare_camera(checkout: str) needs { std.sys.Fs } fails { std.sys.IoError, work.Refused } {
+    let folder = "$checkout/node_modules/react-native-vision-camera/nitrogen/generated/android/kotlin/com/margelo/nitro/camera/views"
+    for (view, sha256) in [
+        ("HybridFrameRendererView", "55fb3bc70627fa3672cea93952bf6713fc2482ad3cdcc796c37b8bbfbb921ebd"),
+        ("HybridPreviewView", "bd24ad3b94fc06f72e8f5097961865436b3a7520f25e385b8a6027d45ecb367b"),
+    ] {
+        let file = "$folder/${view}Manager.kt"
+        if !std.sys.Fs.exists(file)? || std.sys.Fs.lstat(file)?.kind != .File || std.sys.Fs.resolve(file)? != file { fail work.refuse("Install the locked Blixt dependencies first") }
+        let before = "val hybridView = holder.hybridView\n    holder.lastState = null"
+        let after = before.replace("hybridView =", "hybridView: ${view}Spec =")
+        let now = work.read(file)?
+        let original = now.replace(after, before)
+        if std.enc.hex_str(std.crypto.sha256(original)) != sha256 || original.split(before).len() != 2 { fail work.refuse("Unexpected Blixt camera dependency") }
+        if original == now {
+            // This makes a new file, as the old one may be a hard link to the package manager's cache.
+            std.sys.write_text(file, original.replace(before, after))?
+        }
+    }
+}
+
+/// Removes what Gradle built before, so that nothing old gets into a build: ignored folders called `build` beside a Gradle script.
+/// It never follows a link, and never removes a file of the commit, a source folder with this name or another repository.
+pub fn clean(root: str, has_linked: bool) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    let ignored = std.text.from_utf8(git.output(root, ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory", "--no-empty-directory"])?) catch {
+        std.Malformed => fail work.refuse("A file's name isn't UTF-8")
+        _ => ?
+    }
+    for path in ignored.split("\0") {
+        if path == "build/" || path.ends_with("/build/") { remove(root, path[..path.len() - 1].clone(), false)? }
+    }
+    if !has_linked { return }
+    // git shows node_modules as one ignored folder. Only the Android modules of its packages are built.
+    let checkout = std.path.parent(root) ?? "/"
+    let modules = "node_modules"
+    for package in folders(checkout, modules)? {
+        let owned: Vec<str> = if package.starts_with("$modules/@") { folders(checkout, package)? } else { [package.clone()] }
+        for name in owned { if std.sys.Fs.exists("$checkout/$name/android/build")? { remove(checkout, "$name/android/build", true)? } }
+    }
+}
+
+/// The folders in a folder, also through links, by their paths from `base`.
+priv fn folders(base: str, path: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists("$base/$path")? { return [] }
+    let found: Vec<str> = []
+    for entry in std.sys.Fs.list("$base/$path")? { if entry.kind is .Dir | .Symlink { found.push("$path/${entry.name}") } }
+    found
+}
+
+priv fn remove(base: str, path: str, is_linked: bool) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    let folder = "$base/$path"
+    let refused = work.refuse("Expected disposable Gradle outputs in $path")
+    if std.sys.Fs.lstat(folder)?.kind != .Dir || std.sys.Fs.resolve(folder)? != folder { fail refused }
+    let inside = folder.clone()
+    while inside.len() > base.len() {
+        if std.sys.Fs.exists("$inside/.git")? { fail refused }
+        // Only packages can be repositories of their own.
+        if !is_linked { break }
+        inside = std.path.parent(inside) ?? "/"
+    }
+    let module = std.path.parent(folder) ?? "/"
+    let has_script = false
+    for script in ["settings.gradle", "settings.gradle.kts", "build.gradle", "build.gradle.kts"] { if std.sys.Fs.exists("$module/$script")? && std.sys.Fs.lstat("$module/$script")?.kind == .File { has_script = true } }
+    if !has_script { return }
+    if !git.lines(base, ["ls-files", "--", path.clone()])?.is_empty() { fail refused }
+    if is_linked { let _ = git.output(base, ["check-ignore", "-q", "--", path.clone()])? }
+    std.sys.Fs.remove_tree(folder)?
+}

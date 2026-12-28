@@ -1,4 +1,8 @@
 // NAMES: -Xjsr305=strict
+// ONLY OURS: NotNull.kt:8:12: CLASSIFIER_REDECLARATION
+// ONLY OURS: main.kt:2:12: UNSAFE_CALL
+// ONLY JETBRAINS: NotNull.kt:8:18: CLASSIFIER_REDECLARATION
+// ONLY JETBRAINS: main.kt:2:11: UNSAFE_CALL
 // FILE: javax/annotation/meta/When.java
 package javax.annotation.meta;
 public enum When { ALWAYS, UNKNOWN, MAYBE, NEVER }

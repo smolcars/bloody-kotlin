@@ -101,12 +101,13 @@ class Cases(unittest.TestCase):
         self.assertEqual(len(self.problems(gone, [theirs, said("ours", same)])), 1)
 
     def test_known_bug_must_still_be_there(self):
-        case = "// KNOWN BUG: VerifyError\n// FILE: lib/a.kt\nval a = 1\n// FILE: Main.kt\nfun main() {}\n"
+        case = "// KNOWN BUG: ours then jetbrains: VerifyError\n// FILE: lib/a.kt\nval a = 1\n// FILE: Main.kt\nfun main() {}\n"
         fine, broken = (True, "exit 0\n"), (True, "exit 1\nVerifyError")
         other, refused = (True, "exit 1\nNoSuchMethodError"), (False, "VerifyError")
         for ours, theirs, wrong in ((fine, broken, 0), (fine, fine, 1), (broken, broken, 1), (fine, other, 1), (fine, refused, 1)):
             found = [(("jetbrains", "jetbrains"), *fine), (("ours", "jetbrains"), *theirs), (("ours", "ours"), *ours)]
             self.assertEqual(len(self.problems(case, found)), wrong)
+            self.assertEqual(len(self.problems(case.replace("ours then", "our"), found)), 1 + (ours == broken) + (theirs[1] != fine[1]))
 
     def test_module_of_java_alone_needs_no_kotlin_compiler(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(compare_cases, "run", return_value=(0, "")) as run:

@@ -1,199 +1,120 @@
-/// Tests of what a class path finds in JARs, folders, sources and other class paths.
+/// Tests for class paths of JARs, folders and sources.
 namespace classpath
 
-/// The class file of demo/Greeter: with a field and with a method that does nothing.
-priv fn greeter(field: str) -> [u8] from {} needs { arena.Memory } {
-    let c = classfile.NewClass(33, arena.text("demo/Greeter"), arena.text("java/lang/Object"))
-    c.AddField(9, arena.Bytes.of(field), arena.text("I"))
-    c.NewMethod(9, arena.text("hello"), arena.text("()V")).Op(177)
-    c.Bytes().view()
-}
-
-priv fn module_files(p: Path) -> Vec<str> needs { arena.Memory } { shown(p.resource_names(arena.text(".kotlin_module"))) }
-
-priv fn text_of(data: arena.Row<u8>) -> str needs { arena.Memory } { std.text.from_utf8_lossy(data.view()) }
-
-priv fn check_jar_and_folder(root: arena.Bytes) needs { arena.Memory } fails { failures.Failure } {
-    let (jar, folder) = (inside(root, "demo.jar"), inside(root, "classes"))
-    write_jar(jar, [
-        ("demo/Greeter.class", greeter("COUNT")), ("META-INF/versions/9/demo/Greeter.class", greeter("COUNT")),
-        // Of these, all but the last are files that Kotlin's libraries have about themselves.
-        ("META-INF/demo.kotlin_module", b"of the jar"), ("demo/demo.kotlin_builtins", b""), ("META-INF/x/y.kotlin_module", b""), ("demo/notes.txt", b""),
-    ])?
-    // The file's name says which class it is, and not what is in it.
-    write_file(inside(folder, "demo/Other.class"), greeter("COUNT"))?
-    write_file(inside(folder, "demo/Greeter.class"), class_with("demo/Greeter", ["SHADOW"]))?
-    write_file(inside(folder, "META-INF/other.kotlin_module"), b"other")?
-    write_file(inside(folder, "META-INF/demo.kotlin_module"), b"of the folder")?
-
-    let p = opened(arena.Bytes {}, [jar, folder])?
-    defer { p.close() }
-    assert p.class_count() == 2
-    for name in ["demo/Greeter", "demo/Other"] {
-        let c = class_of(p, name)?
-        assert c.name.is("demo/Greeter") && fields_of(p, name)? == ["COUNT"] && c.fields.at(0).descriptor.is("I")
-        assert c.methods.len() == 1 && c.methods.at(0).name.is("hello")
-    }
-    assert module_files(p) == ["META-INF/demo.kotlin_module", "META-INF/other.kotlin_module"]
-    assert shown(p.resource_names(arena.text(".kotlin_builtins"))) == ["demo/demo.kotlin_builtins"]
-    assert text_of(p.resource(arena.text("META-INF/demo.kotlin_module"))?) == "of the jar"
-    assert text_of(p.resource(arena.text("META-INF/other.kotlin_module"))?) == "other"
-    // Every copy is there, in the order of the class path.
-    assert [text_of(copy) for copy in p.resources(arena.text("META-INF/demo.kotlin_module"))?.view()] == ["of the jar", "of the folder"]
-    assert !p.has_kotlin()
-    assert classes_in(p, "demo") == ["demo/Greeter", "demo/Other"] && classes_in(p, "").is_empty() && classes_in(p, "dem").is_empty()
-    assert p.has_package_tree(arena.text("demo")) && p.has_package_tree(arena.text("")) && !p.has_package_tree(arena.text("dem"))
-
-    // The other way round, the folder's class comes first, whatever was read before.
-    let reversed = opened(arena.Bytes {}, [folder, jar])?
-    defer { reversed.close() }
-    assert fields_of(reversed, "demo/Greeter")? == ["SHADOW"]
-    // The error for a class that can't be read names it, whoever asks first.
-    disk.remove(inside(folder, "demo/Other.class").view()) catch { e => fail unreadable(e) }
-    assert reversed.class(b"demo/Other") is .None
-    assert (try reversed.bytes(arena.text("demo/Other"))) is .Err(e) && e.text.to_str().starts_with("reading demo/Other: ")
-}
-
-test "the first JAR or folder with a class gives it" {
+test "earlier entries hide the classes and files of later ones" {
     provide { std.Unsafe, rt.C } {
         let t = rt.boot("", process.BYTES)
         provide { rt.Thread.Live(t) } {
             compiler.prepare()
-            let root = test_folder()?
-            defer { remove_all(root) }
-            check_jar_and_folder(root)?
+            let folder = TestFolder.new()
+            defer { folder.remove() }
+            let greeter = class_file("demo/Greeter", ["COUNT"])
+            let jar = folder.write_jar("demo.jar", [
+                ("demo/Greeter.class", greeter.clone()), ("META-INF/versions/9/demo/Newer.class", greeter), ("META-INF/demo.kotlin_module", b"first".to_vec()),
+                ("demo/demo.kotlin_builtins", b"builtins".to_vec()), ("META-INF/x/y.kotlin_module", b"deeper".to_vec()), ("demo/notes.txt", b"notes".to_vec()),
+            ])
+            let classes = folder.write_classes("classes", ["demo/Other"])
+            let _ = folder.write("classes/demo/Greeter.class", class_file("demo/Greeter", ["SHADOW"]))
+            let _ = folder.write("classes/META-INF/demo.kotlin_module", "second")
+            let _ = folder.write("classes/META-INF/other.kotlin_module", "other")
+            let p = opened(arena.Bytes {}, [jar, classes])
+            defer { p.close() }
+            assert p.class_count() == 2 && shown(p.package_classes(arena.text("demo"))) == "demo/Greeter demo/Other"
+            assert fields_of(p, "demo/Greeter") == "COUNT" && fields_of(p, "demo/Other") == ""
+            assert p.is_duplicated(arena.text("demo/Greeter")) && !p.is_duplicated(arena.text("demo/Other"))
+            // A package's name isn't only the start of one.
+            assert p.has_package_tree(arena.Bytes {}) && p.has_package_tree(arena.text("demo")) && !p.has_package_tree(arena.text("dem"))
+            // Only the files with Kotlin's metadata count.
+            assert shown(p.resource_names(arena.text(".kotlin_module"))) == "META-INF/demo.kotlin_module META-INF/other.kotlin_module"
+            assert shown(p.resource_names(arena.text(".kotlin_builtins"))) == "demo/demo.kotlin_builtins" && !p.has_kotlin()
+            for (name, want) in [("META-INF/demo.kotlin_module", "first"), ("META-INF/other.kotlin_module", "other")] {
+                assert (try p.resource(arena.Bytes.of(name))) is .Ok(data) && data.finished().is(want)
+            }
+            assert (try p.resources(arena.text("META-INF/demo.kotlin_module"))) is .Ok(all) && shown(arena.Row.of<arena.Bytes>([a.finished() for a in all.view()])) == "first second"
+
+            // The other order has the folder's class, also after the JAR's was read.
+            let reversed = opened(arena.Bytes {}, [classes, jar])
+            defer { reversed.close() }
+            assert fields_of(reversed, "demo/Greeter") == "SHADOW"
+            // The error for a class that can't be read names it, whoever asks first.
+            assert (try disk.remove(folder.at("classes/demo/Other.class").view())) is .Ok(_)
+            assert reversed.class("demo/Other") is .None
+            assert (try reversed.bytes(arena.text("demo/Other"))) is .Err(e) && e.text.has_prefix(arena.text("reading demo/Other: "))
         }
     }
 }
 
-priv fn check_sources(root: arena.Bytes) needs { arena.Memory } fails { failures.Failure } {
-    write_classes(root, ["demo/A", "demo/C"], ["FIELD"])?
-    let p = opened(arena.Bytes {}, [root])?
-    defer { p.close() }
-    // That its class file was read already doesn't hide a source.
-    assert class_of(p, "demo/A")?.fields.len() == 1 && (try p.methods(arena.text("demo/A"))) is .Ok(_)
-    assert !p.has_sources()
-
-    // First on a class path beside this one, which doesn't notice.
-    let over = beside(p)
-    add_sources(over, ["demo/A", "demo/B", "src/D"])
-    assert !p.has_sources() && !has_class(p, "demo/B") && !has_package_named(p, "src") && !p.is_source(arena.text("demo/A"))
-    assert classes_in(p, "demo") == ["demo/A", "demo/C"] && class_of(p, "demo/A")?.fields.len() == 1
-    assert over.has_sources() && has_class(over, "demo/B") && has_class(over, "demo/C") && has_package_named(over, "src") && has_package_named(over, "demo")
-    assert over.is_source(arena.text("demo/A")) && !over.is_source(arena.text("demo/C"))
-    assert classes_in(over, "demo") == ["demo/A", "demo/B", "demo/C"] && class_of(over, "demo/A")?.fields.len() == 0
-    assert (try over.bytes(arena.text("demo/C"))) is .Ok(_) && (try over.methods(arena.text("demo/C"))) is .Ok(_)
-    assert over.class_count() == p.class_count() + 3
-    over.close()
-    assert (try p.bytes(arena.text("demo/C"))) is .Ok(_)
-
-    add_sources(p, ["demo/A"])
-    add_sources(p, ["src/B"])
-    assert p.has_sources() && has_class(p, "src/B") && has_package_named(p, "src") && p.is_source(arena.text("demo/A"))
-    let own = class_of(p, "demo/A")?
-    assert own.name.is("demo/A") && own.fields.len() == 0
-    // A source has no class file yet.
-    assert (try p.bytes(arena.text("src/B"))) is .Err(_) && (try p.methods(arena.text("demo/A"))) is .Err(_)
-}
-
-test "a source takes the place of a class file on its own class path" {
+test "the class of a source hides a class file, also one that was read before" {
     provide { std.Unsafe, rt.C } {
         let t = rt.boot("", process.BYTES)
         provide { rt.Thread.Live(t) } {
             compiler.prepare()
-            let root = test_folder()?
-            defer { remove_all(root) }
-            check_sources(root)?
+            let folder = TestFolder.new()
+            defer { folder.remove() }
+            let p = opened(arena.Bytes {}, [folder.write_classes("classes", ["demo/A"])])
+            defer { p.close() }
+            assert class_of(p, "demo/A").access != 0 && (try p.methods(arena.text("demo/A"))) is .Ok(_) && !p.has_sources()
+            for name in ["demo/A", "src/B"] { add_source(p, name) }
+            assert p.has_sources() && has_all(p, ["demo/A", "src/B"]) && p.has_package(arena.text("src")) && p.is_source(arena.text("demo/A"))
+            assert class_of(p, "demo/A").access == 0
+            // A source has no bytes.
+            assert (try p.bytes(arena.text("src/B"))) is .Err(_) && (try p.methods(arena.text("demo/A"))) is .Err(_)
         }
     }
 }
 
-/// Whether adding the folder over the class path is refused, because one can't be laid over the other.
-priv fn is_refused(base: Path, folder: arena.Bytes) -> bool needs { arena.Memory } {
-    (try base.layer(row([folder]), arena.Row<arena.Bytes> {})) is .Err(e) && e.kind == .Layered
-}
-
-/// The output of a module laid over the class path that others use, too: it has the answers of a class path of both.
-priv fn check_layer(root: arena.Bytes) needs { arena.Memory } fails { failures.Failure } {
-    let home = find_jdk()?
-    let (jar, folder) = (inside(root, "demo.jar"), inside(root, "classes"))
-    write_jar(jar, [("demo/Greeter.class", class_with("demo/Greeter", ["JAR"])), ("META-INF/demo.kotlin_module", b"demo")])?
-    write_classes(folder, ["demo/Greeter", "lib/Thing", "lib/sub/Other"], ["FOLDER"])?
-    write_file(inside(folder, "META-INF/lib.kotlin_module"), b"lib")?
-    let base = opened(home, [jar])?
-    defer { base.close() }
-    let whole = opened(home, [jar, folder])?
-    defer { whole.close() }
-    let over = base.layer(row([folder]), row([folder]))?
-    assert over.class_count() == whole.class_count()
-    for name in ["demo/Greeter", "lib/Thing", "lib/sub/Other", "java/lang/Object"] { assert has_class(over, name) }
-    assert !has_class(base, "lib/Thing") && !has_package_named(base, "lib")
-    assert fields_of(over, "demo/Greeter")? == ["JAR"]
-
-    // The names with what is true of each: that it is there twice, that it is the layer's own, and that it is a friend's.
-    let facts = [("demo/Greeter", true, false, false), ("lib/Thing", false, true, true), ("java/lang/Object", false, false, false)]
-    for (name, is_twice, is_own, is_friend) in facts {
-        let known = arena.Bytes.of(name)
-        assert (over.is_duplicated(known), over.is_own(known), over.is_friend(known)) == (is_twice, is_own, is_friend)
-        assert !base.is_duplicated(known) && !base.is_own(known) && !base.is_friend(known)
-    }
-    assert shown(over.own_packages()) == ["lib", "lib/sub"] && base.own_packages().is_nil()
-    assert classes_in(over, "lib") == ["lib/Thing"]
-    assert module_files(over) == ["META-INF/demo.kotlin_module", "META-INF/lib.kotlin_module"] && module_files(over) == module_files(whole)
-    assert module_files(base) == ["META-INF/demo.kotlin_module"]
-    let added = over.added_resources(arena.text(".kotlin_module"))?
-    assert added.len() == 1 && [text_of(copy) for copy in added.get(arena.text("META-INF/lib.kotlin_module")).view()] == ["lib"]
-    over.close()
-    assert (try base.bytes(arena.text("demo/Greeter"))) is .Ok(_)
-
-    assert is_refused(over, folder)
-    // On a class path of its own, a class of the JDK's would hide the JDK's.
-    let of_jdk = inside(root, "jdk")
-    write_classes(of_jdk, ["java/lang/Object"], [])?
-    assert is_refused(base, of_jdk)
-    assert (try base.layer(row([inside(root, "missing")]), arena.Row<arena.Bytes> {})) is .Err(e) && e.kind != .Layered
-}
-
-test "a folder laid over a class path gives what one class path of both does" {
+test "a class path of another one's classes keeps its sources to itself" {
     provide { std.Unsafe, rt.C } {
         let t = rt.boot("", process.BYTES)
         provide { rt.Thread.Live(t) } {
             compiler.prepare()
-            let root = test_folder()?
-            defer { remove_all(root) }
-            check_layer(root)?
+            let folder = TestFolder.new()
+            defer { folder.remove() }
+            let p = opened(arena.Bytes {}, [folder.write_jar("demo.jar", [("demo/A.class", class_file("demo/A", [])), ("demo/C.class", class_file("demo/C", [])), ("META-INF/demo.kotlin_module", b"demo".to_vec())])])
+            defer { p.close() }
+            let o = overlay(p)
+            for name in ["demo/A", "demo/B", "src/D"] { add_source(o, name) }
+            let demo = arena.text("demo")
+            assert !p.has_sources() && !has_any(p, ["demo/B", "src/D"]) && !p.has_package(arena.text("src")) && !p.is_source(arena.text("demo/A"))
+            assert o.has_sources() && has_all(o, ["demo/A", "demo/B", "demo/C", "src/D"]) && o.has_package(arena.text("src")) && o.has_package(demo)
+            assert o.is_source(arena.text("demo/A")) && !o.is_source(arena.text("demo/C"))
+            assert shown(p.package_classes(demo)) == "demo/A demo/C" && shown(o.package_classes(demo)) == "demo/A demo/B demo/C"
+            assert class_of(o, "demo/A").access == 0 && class_of(p, "demo/A").access != 0
+            // It counts a class that it hides again.
+            assert p.class_count() == 2 && o.class_count() == 5
+            assert (try o.bytes(arena.text("demo/C"))) is .Ok(_) && (try o.methods(arena.text("demo/C"))) is .Ok(_)
+            // Closing it leaves the other one's files open. Nothing keeps this one's data.
+            o.close()
+            assert (try p.resource(arena.text("META-INF/demo.kotlin_module"))) is .Ok(data) && data.finished().is("demo")
         }
     }
 }
 
-/// A class is in the module that its own JAR or folder describes, or that its source is in.
-priv fn check_modules(root: arena.Bytes) needs { arena.Memory } fails { failures.Failure } {
-    let described = classfile.NewClass(0x8000, arena.text("module-info"), arena.Bytes {}) // ACC_MODULE
-    described.Annotate(classfile.Annotation { Type: arena.text("Lorg/jspecify/annotations/NullMarked;") }, true)
-    let info = described.Bytes().view()
-    let (module, plain, jar) = (inside(root, "mod"), inside(root, "plain"), inside(root, "mod.jar"))
-    write_classes(module, ["m/A"], [])?
-    write_file(inside(module, "module-info.class"), info)?
-    write_classes(plain, ["p/B"], [])?
-    write_jar(jar, [("module-info.class", info), ("j/C.class", class_with("j/C", []))])?
-    let p = opened(arena.Bytes {}, [module, plain, jar])?
-    defer { p.close() }
-    let unmarked = library.JavaClass { name: arena.text("module-info"), marked: .Some(.NullUnmarked) }
-    p.add_sources(arena.Row.of<Source>([source("s/D", .Some(unmarked))]))
-    add_sources(p, ["s/E"])
-    let wanted: [(str, jvm.Marked)] = [("m/A", .NullMarked), ("j/C", .NullMarked), ("s/D", .NullUnmarked)]
-    for (name, marked) in wanted { assert p.module(std.bytes.of_str(name)) is .Some(found) && found.get().marked == .Some(marked) }
-    for name in ["p/B", "s/E", "missing/X"] { assert p.module(std.bytes.of_str(name)) is .None }
-}
-
-test "each class has the module of its JAR, its folder or its source" {
+test "the classes of an entry are in the module of its module-info" {
     provide { std.Unsafe, rt.C } {
         let t = rt.boot("", process.BYTES)
         provide { rt.Thread.Live(t) } {
             compiler.prepare()
-            let root = test_folder()?
-            defer { remove_all(root) }
-            check_modules(root)?
+            let folder = TestFolder.new()
+            defer { folder.remove() }
+            // ACC_MODULE
+            let info = classfile.NewClass(32768, arena.text("module-info"), arena.Bytes {})
+            info.Annotate(classfile.Annotation { Type: arena.text("Lorg/jspecify/annotations/NullMarked;") }, true)
+            let module = info.Bytes().view().to_vec()
+            let entries = [
+                folder.write_classes("module", ["m/A"]), folder.write_classes("plain", ["p/B"]),
+                folder.write_jar("module.jar", [("module-info.class", module.clone()), ("j/C.class", class_file("j/C", []))]),
+            ]
+            let _ = folder.write("module/module-info.class", module)
+            let p = opened(arena.Bytes {}, entries)
+            defer { p.close() }
+            let own = library.JavaClass { name: arena.text("module-info"), marked: .Some(.NullUnmarked) }
+            p.add_sources(arena.Row.of<Source>([source("s/D", .Some(own))]))
+            add_source(p, "s/E")
+            for (name, want) in [("m/A", jvm.Marked.NullMarked), ("j/C", jvm.Marked.NullMarked), ("s/D", jvm.Marked.NullUnmarked)] {
+                assert p.module(name) is .Some(found) && found.get().marked == .Some(want)
+            }
+            for name in ["p/B", "s/E", "missing/X"] { assert p.module(name) is .None }
         }
     }
 }

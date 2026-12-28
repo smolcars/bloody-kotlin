@@ -293,6 +293,14 @@ that returns one. None has a fix planned yet.
   `expect fun <T> over(a: T): T` with `actual fun <U> over(a: U): U`. JetBrains'
   says "the 'expect' and the 'actual' declarations are incompatible", because
   "the names of type parameters are different".
+- `expect` declarations and their `actual` ones in the same module, with
+  `-Xmulti-platform` but without `-Xfragments`. There, the names in the function
+  types of `expect` declarations aren't checked either:
+  ``expect fun h(k: (`n>`: Int) -> Unit)`` with
+  `actual fun h(k: (Int) -> Unit) {}`.
+- In Gradle builds, common code that uses something of the platform. The hook in
+  `tools/apps/` doesn't pass the fragments of a multiplatform module on, so the
+  common code isn't checked on its own.
 - An inner class of a generic class, where Java names it after a Kotlin class
   (`KSub.Inner`) or names an inner class of a Kotlin one with a dot (`Mid.Deep`).
   Ours takes it as raw, so `put(1)` is accepted where only a `String` is.
@@ -310,6 +318,9 @@ that returns one. None has a fix planned yet.
 
 **Different messages**
 
+- A lambda with the wrong number of parameters, for a `fun interface Shown {
+  @Composable fun show(a: Pair<Int, Int>) }`: in ``Shown { (`a>`, b), c -> }``
+  JetBrains' also refuses the name `a>`.
 - A Java class in package `p` whose superclass `N` doesn't exist: ours can't
   access `p.N`, JetBrains' `N`.
 - 25% of the errors (6,175 of 24,903) and 9% of the warnings (367 of 4,163)

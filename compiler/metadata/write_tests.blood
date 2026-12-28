@@ -1,0 +1,199 @@
+/// Tests that write metadata and read it again.
+namespace metadata
+
+/// A type without arguments.
+fn Declarations.simple_type(mut d: Declarations, class: str, nullable: bool) -> arena.Id<Type> {
+    let class = d.texts.add(class)
+    arena.add(mut d.types, Type { class: class, nullable: nullable })
+}
+
+/// A package from the bytes of its message, and the strings it names.
+priv fn package_of(bytes: Vec<u8>, strings: [str]) -> Package fails { DecodeError } {
+    let data = encode_bits(bytes)
+    let names = [std.bytes.of_str(s) for s in strings]
+    read_package(views(data), views(names))?
+}
+
+test "long metadata is split into strings that a class file can hold" {
+    // Zeros and bytes above 0x7f take two bytes each.
+    let bytes = [(i * 7).to_u8() for i in 0u64..100000]
+    let texts = in_class_file(encode_bits(bytes))
+    assert texts.len() > 1 && !texts.any({ t => t.len() > LONGEST_STRING })
+    assert decode_bits(views(texts)) == bytes
+}
+
+test "the annotations of type aliases and type parameters are kept" {
+    let d = Declarations.new()
+    let (marker, deprecated, level) = (d.texts.add("a/Marker"), d.texts.add("kotlin/Deprecated"), d.texts.add("kotlin/DeprecationLevel"))
+    let args = arena.place(mut d.annotation_args, [
+        AnnotationArg { name: d.texts.add("message"), value: .Text(d.texts.add("old")) },
+        AnnotationArg { name: d.texts.add("level"), value: .Entry { class: level, name: d.texts.add("HIDDEN") } },
+    ])
+    let annotations = arena.place(mut d.annotations, [Annotation { class: marker }, Annotation { class: deprecated, args: args }])
+    let string = d.simple_type("kotlin/String", false)
+    let alias = TypeAlias { flags: DEFAULT_FLAGS | ANNOTATED, name: d.texts.add("S"), underlying: .Some(string), expanded: .Some(string), annotations: annotations }
+    let marked = arena.place(mut d.annotations, [Annotation { class: marker }])
+    // @OnlyInputTypes is a flag instead of an annotation.
+    let params = arena.place(mut d.type_params, [TypeParam { name: d.texts.add("T"), only_input: true, annotations: marked }])
+    let unit = d.simple_type("kotlin/Unit", false)
+    let f = Function { name: d.texts.add("f"), type_params: params, result: .Some(unit) }
+
+    let out = Declarations.new()
+    let read = read_again(Facade { functions: [f], aliases: [alias] }, d, mut out)?
+    assert read.aliases.len() == 1 && read.functions.len() == 1
+    let got = read.aliases[0].annotations.of(out.annotations)
+    assert [out.shown(a.class) for a in got] == ["a/Marker", "kotlin/Deprecated"] && got[0].args.is_empty()
+    let got = got[1].args.of(out.annotation_args)
+    assert [out.shown(a.name) for a in got] == ["message", "level"]
+    assert got[0].value is .Text(message) && out.shown(message) == "old"
+    assert got[1].value is .Entry { class, name } && out.shown(class) == "kotlin/DeprecationLevel" && out.shown(name) == "HIDDEN"
+    let got = read.functions[0].type_params.of(out.type_params)
+    assert got.len() == 1 && got[0].only_input
+    assert [out.shown(a.class) for a in got[0].annotations.of(out.annotations)] == ["a/Marker"]
+}
+
+test "a Double can be in the field of a Float" {
+    // `@A(1.0) typealias A = A`
+    let bytes: Vec<u8> = [
+        4, 10, 2, 8, 1, 42, 27, 16, 0, 34, 2, 48, 0, 50, 2, 48, 0, 66, 15, 8, 0, 18, 11, 8, 0, 18, 7, 8, 6, 29, 0, 0, 128, 63,
+    ]
+    let package = package_of(bytes, ["A"])?
+    let (found, out): (Vec<TypeAlias>, Declarations) = ([], Declarations.new())
+    package.view().read_aliases(b"A", mut found, mut out)?
+    assert found.len() == 1
+    let annotation = found[0].annotations.at(out.annotations, 0)
+    assert annotation.args.at(out.annotation_args, 0).value is .Double(value) && value == 1.0
+}
+
+test "a function without a result type is an error, but not for the one before it" {
+    // Two records, `fun f(): Unit` and `fun f()`.
+    let package = package_of([4, 10, 2, 8, 2, 26, 6, 16, 0, 26, 2, 48, 1, 26, 2, 16, 0], ["f", "kotlin/Unit"])?
+    let (found, out): (Vec<Function>, Declarations) = ([], Declarations.new())
+    let result = try package.view().read_functions(b"f", mut found, mut out)
+    assert result is .Err(.NoResultType { .. })
+    assert found.len() == 1 && out.class_name(found[0].result) == "kotlin/Unit"
+}
+
+test "the serialization plugin's properties keep their order" {
+    let d = Declarations.new()
+    let names = arena.place(mut d.names, [d.texts.add(name) for name in ["z", "a", "m"]])
+    let out = Declarations.new()
+    let read = read_class_again(Class { name: d.texts.add("a/B"), serial_properties: names }, d, mut out)?
+    assert [out.shown(name) for name in read.serial_properties.of(out.names)] == ["z", "a", "m"]
+}
+
+test "the bound of a parameter's equality is kept" {
+    let d = Declarations.new()
+    let args = arena.place(mut d.type_args, [TypeArg { projection: STAR }])
+    let bound = arena.add(mut d.types, Type { class: d.texts.add("p/Box"), args: args })
+    let any = d.simple_type("kotlin/Any", true)
+    let params = arena.place(mut d.params, [Param { name: d.texts.add("other"), typ: .Some(any), equality_bound: .Some(bound) }])
+    let f = Function { name: d.texts.add("f"), params: params, result: .Some(d.simple_type("kotlin/Boolean", false)) }
+    let out = Declarations.new()
+    let read = read_again(Facade { functions: [f] }, d, mut out)?
+    let params = read.functions[0].params.of(out.params)
+    assert params.len() == 1
+    let .Some(got) = params[0].equality_bound else { assert false; return }
+    let got = got.of(out.types)
+    assert out.shown(got.class) == "p/Box" && got.args.len == 1 && got.args.at(out.type_args, 0) == TypeArg { projection: STAR }
+}
+
+/// A requirement of a language version, whose level is an error.
+priv fn of_language(major: i64, minor: i64) -> Requirement { Requirement { major: major, minor: minor } }
+
+test "version requirements are kept by all that have them" {
+    let d = Declarations.new()
+    // Some versions fit the packed field, others don't.
+    let warning = Requirement { level: 0, ..of_language(2, 6) }
+    let error = Requirement { patch: 200, kind: REQUIRES_COMPILER, message: d.texts.add("needs new things"), ..of_language(2, 5) }
+    let hidden = Requirement { level: 2, kind: REQUIRES_API, error_code: 7, ..of_language(9, 1) }
+    let all = arena.place(mut d.requirements, [warning, error, hidden])
+    let shared = arena.place(mut d.requirements, [warning])
+    let (only_error, only_hidden) = (arena.place(mut d.requirements, [error]), arena.place(mut d.requirements, [hidden]))
+    let unit = d.simple_type("kotlin/Unit", false)
+    let f = Function { name: d.texts.add("f"), result: .Some(unit), requirements: all }
+    let p = Property { name: d.texts.add("p"), typ: .Some(unit), requirements: shared }
+    let a = TypeAlias { name: d.texts.add("A"), underlying: .Some(unit), expanded: .Some(unit), requirements: shared }
+
+    let out = Declarations.new()
+    let read = read_again(Facade { functions: [f], properties: [p], aliases: [a] }, d, mut out)?
+    let message = out.texts.add("needs new things")
+    let read_error = Requirement { message: message, ..error }
+    assert read.functions[0].requirements.of(out.requirements) == [warning, read_error, hidden]
+    assert read.properties[0].requirements.of(out.requirements) == [warning]
+    assert read.aliases[0].requirements.of(out.requirements) == [warning]
+
+    let constructors = arena.place(mut d.constructors, [Constructor { requirements: shared }])
+    let functions = arena.place(mut d.functions, [Function { name: d.texts.add("m"), result: .Some(unit), requirements: only_hidden }])
+    let c = Class { name: d.texts.add("p/C"), requirements: only_error, constructors: constructors, functions: functions }
+    let out = Declarations.new()
+    let read = read_class_again(c, d, mut out)?
+    let message = out.texts.add("needs new things")
+    assert read.requirements.of(out.requirements) == [Requirement { message: message, ..error }]
+    assert read.constructors.len == 1 && read.functions.len == 1
+    assert read.constructors.at(out.constructors, 0).requirements.of(out.requirements) == [warning]
+    assert read.functions.at(out.functions, 0).requirements.of(out.requirements) == [hidden]
+}
+
+/// The encoded requirements of a function that has these.
+priv fn written_requirements(requirements: Vec<Requirement>) -> (Vec<Requirement>, Vec<u8>) fails { DecodeError } {
+    let d = Declarations.new()
+    let requirements = arena.place(mut d.requirements, requirements)
+    let f = Function { name: d.texts.add("f"), result: .Some(d.simple_type("kotlin/Unit", false)), requirements: requirements }
+    let out = Declarations.new()
+    let read = read_again(Facade { functions: [f] }, d, mut out)?
+    let bytes = decode_bits(views(write_package(Facade { functions: [f] }, d).data))
+    let c = Range.whole(bytes).cursor(bytes)
+    let _ = c.message()?
+    let table = last_message(c.rest(), bytes, 32)? ?? Range {}
+    (read.functions[0].requirements.of(out.requirements).to_vec(), table.of(bytes).to_vec())
+}
+
+test "numbers of a requirement that are too large lose their upper bits" {
+    let (read, _) = written_requirements([of_language(2, 2147483664)])?
+    assert read == [of_language(2, 16)]
+    // An error code whose lower bits are all 0 is written as 0, where no error code writes nothing. So the two
+    // requirements stay apart.
+    let large = Requirement { error_code: 4294967296, ..of_language(2, 6) }
+    let (_, table) = written_requirements([large, of_language(2, 6)])?
+    assert table == [10, 4, 8, 50, 32, 0, 10, 2, 8, 50]
+}
+
+priv fn part(name: str, facade: str) -> ModulePart { ModulePart { name: std.bytes.of_str(name), facade: std.bytes.of_str(facade) } }
+
+test "a module file lists its packages' classes" {
+    let packages: Vec<ModulePackage> = [
+        ModulePackage { name: b"a.b".to_vec(), parts: [part("FKt", ""), part("EKt", ""), part("G__HKt", "G")] },
+        ModulePackage { name: [], parts: [part("MainKt", "")] },
+    ]
+    let file = write_module(move packages, [], Declarations.new())
+    let out = Declarations.new()
+    let module = read_module(file, mut out)?
+    assert module.optional.is_empty()
+    assert shown_parts(module) == [": MainKt ", "a.b: a/b/G__HKt a/b/G", "a.b: a/b/EKt ", "a.b: a/b/FKt "]
+}
+
+test "a module file has its optional annotation classes" {
+    let d = Declarations.new()
+    let flags = DEFAULT_FLAGS | ClassKind.Annotation.flags() | CLASS_EXPECT
+    let (annotation, string) = (d.simple_type("kotlin/Annotation", false), d.simple_type("kotlin/String", false))
+    let supers = arena.place(mut d.type_ids, [annotation])
+    let params = arena.place(mut d.params, [Param { name: d.texts.add("s"), typ: .Some(string) }])
+    let constructors = arena.place(mut d.constructors, [Constructor { params: params }])
+    let nested = arena.place(mut d.names, [d.texts.add("C")])
+    let outer = Class { flags: flags, name: d.texts.add("a/b/B"), nested: nested, supers: supers, constructors: constructors }
+    let inner = Class { flags: flags, name: d.texts.add("a/b/B.C"), supers: supers }
+    let file = write_module([ModulePackage { name: b"a.b".to_vec(), parts: [part("FKt", "")] }], [outer, inner], d)
+
+    let out = Declarations.new()
+    let module = read_module(file, mut out)?
+    assert shown_parts(module) == ["a.b: a/b/FKt "]
+    assert [out.shown(c.name) for c in module.optional] == ["a/b/B", "a/b/B.C"]
+    let got = module.optional[0]
+    assert got.flags == flags && [out.shown(name) for name in got.nested.of(out.names)] == ["C"]
+    assert [out.shown(id.of(out.types).class) for id in got.supers.of(out.type_ids)] == ["kotlin/Annotation"]
+    let k = got.constructors.of(out.constructors)
+    assert k.len() == 1 && k[0].params.len == 1
+    let p = k[0].params.at(out.params, 0)
+    assert out.shown(p.name) == "s" && out.class_name(p.typ) == "kotlin/String"
+}

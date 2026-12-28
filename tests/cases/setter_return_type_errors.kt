@@ -102,7 +102,7 @@ class D<T> {
 }
 // CASE: 9 with a type argument
 // NAMES:
-// ONLY JETBRAINS: Main.kt:8:17: WRONG_NUMBER_OF_TYPE_ARGUMENTS
+// ONLY JETBRAINS: Main.kt:7:17: WRONG_NUMBER_OF_TYPE_ARGUMENTS
 class D {
     operator fun getValue(a: Any?, b: Any?) = 1
     operator fun setValue(a: Any?, b: Any?, c: Int) {}

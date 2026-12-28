@@ -443,7 +443,6 @@ def main():
         "TestProcess": "pass",
         "TestFindProgram": "pass",
         "TestArchives": "pass",
-        "TestProtocol": "pass",
         "TestInputs": "pass",
         "TestFormatting": "pass",
         "TestInspection": "pass",

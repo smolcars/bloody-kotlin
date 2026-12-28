@@ -202,8 +202,10 @@ def _run_shard(binary, directory, env, name, shard):
     result = subprocess.run([binary, name], cwd=directory, env=dict(env, TEST_SHARD=shard),
                             stdout=subprocess.PIPE, text=True, errors="replace")
     if result.returncode:
-        failures = "\n".join(line for line in result.stdout.splitlines()
-                             if not line.lstrip().startswith(("=== ", "--- PASS")))
+        lines = result.stdout.splitlines()
+        started = [line for line in lines if line.startswith("=== RUN")][-1:]
+        failures = "\n".join([line for line in lines if not line.lstrip().startswith(("=== ", "--- PASS"))]
+                             + started)
         raise SystemExit(f"{env['TEST_PACKAGE']} {name} {shard} exited with {result.returncode}\n{failures[-4000:]}")
     return result.stdout.splitlines()
 

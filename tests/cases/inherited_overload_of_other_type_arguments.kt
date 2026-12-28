@@ -1,4 +1,5 @@
-// A function doesn't hide an inherited one of its name whose parameters differ only by their type arguments.
+// A function doesn't hide an inherited one of its name whose parameters differ only by their type arguments, or have the
+// type that a type argument gives them.
 interface Repo<K> {
     fun find(ids: List<K>): Any? = "inherited $ids"
     fun own(ids: List<K>): Any? = "inherited $ids"
@@ -14,6 +15,11 @@ class Picks : Base<Int>() { fun <T> pick(a: Map<String, T>): Int = -a.size }
 open class Middle : Repo<Int> { fun find(ids: List<String>): Int = ids.size }
 class Low : Middle() { override fun find(ids: List<Int>): Any? = "low $ids" }
 
+interface Sink<K> { fun put(k: K): Any? = "inherited $k" }
+class OfAny : Sink<Int> { fun put(k: Any): Int = 0 }
+interface Numbers<N : Number> { fun put(n: N): Any? = "inherited $n" }
+class OfNumber : Numbers<Int> { fun put(n: Number): Int = 0 }
+
 fun main() {
     println(Names().find(listOf(1)))
     println(Names().find(listOf("a", "b")))
@@ -24,4 +30,5 @@ fun main() {
     println(Low().find(listOf(1)))
     println(Low().find(listOf("a")))
     println(with(Names()) { find(listOf(3)) })
+    println("${OfAny().put(1)} ${OfAny().put("s")} ${OfNumber().put(1)} ${OfNumber().put(1.5)}")
 }

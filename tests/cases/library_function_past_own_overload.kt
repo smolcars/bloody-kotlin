@@ -11,6 +11,7 @@ fun <T> require(predicate: (T) -> Boolean): String = "matcher"
 fun arrayOf(vararg x: Int): String = "own"
 fun intArrayOf(x: String): String = "own"
 fun <T> maxOf(f: (T) -> Int, b: Int): String = "own"
+fun <T> Regex(f: (T) -> Boolean): String = "own"
 // FILE: Main.kt
 import matchers.*
 
@@ -32,4 +33,6 @@ fun main() {
     println(intArrayOf("1"))
     println(listOf(maxOf(1, 2), maxOf(maxOf(3, 4), 1)))
     println(maxOf({ x: Int -> x }, 1))
+    println(Regex("a").pattern)
+    println(Regex("a"))
 }

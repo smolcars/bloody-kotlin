@@ -48,8 +48,9 @@ file contents, Blood version, build script, entry point, Gradle hook and
 executable are covered by the build records in `bin` under the work folder.
 The checks reject a stale executable. Rebuild both after a compiler edit.
 
-An internal error lists the functions it happened in. Their names come from the
-executable's symbols, so the build keeps those. Callback
+An internal compiler error names the file that the compiler worked on. With
+`KC_PANIC` set, one in the code generator also lists the functions it happened
+in. Their names come from the executable's symbols, so the build keeps those. Callback
 numbers restart for each signature, so the same number means different functions
 in different dispatchers. Removing a type or callback leaves a gap and the
 numbers and offsets of the rest stay the same. The

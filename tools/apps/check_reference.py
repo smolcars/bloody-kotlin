@@ -91,6 +91,19 @@ class AnswerTest {
         else:
             raise ValueError("Fallback accepted")
 
+        # A server that dies without an answer must not hide why, nor keep the build waiting.
+        broken.write_text('#!/bin/sh\nif [ "$1" = -kotlin-version ]; then echo 2.5.0; exit; fi\n'
+                          'if [ "$1" = -serve ]; then read -r line; fi\n'
+                          'echo "kc: internal compiler error: on purpose" >&2\nexit 2\n')
+        env.update(KC=str(broken), KC_SERVE="1", KC_STRICT="1")
+        died = subprocess.run([*gradle, "-I", script, ":compileKotlin"], cwd=root, env=env, timeout=600,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+        for text in ("the server gave no answer", "kc failed on :compileKotlin:",
+                     "  kc: internal compiler error: on purpose"):
+            if not died.returncode or text not in died.stdout:
+                raise ValueError(f"Expected a failed build that says {text!r}:\n{died.stdout[-4000:]}")
+        print("Rejected a build whose compile server died")
+
 
 if __name__ == "__main__":
     main()

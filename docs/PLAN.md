@@ -315,6 +315,8 @@ that returns one. None has a fix planned yet.
 - Two functions that `@JvmExposeBoxed` gives the same signature.
 - `suspend fun listOf(vararg x: Int): List<Int>` of the program, called as
   `listOf(1)` outside a coroutine, is accepted as a call of Kotlin's.
+- `class D : J() { override var e = "" }`, where the Java class J overrides both
+  accessors of `open var e = ""`.
 - A lambda that returns a lambda, where only another type fits:
   `listOf(g({ 1L }) { }, g({ { 1 } }) { })` for a `<T> g(a: () -> T, b: (T) -> Unit)`.
 - An operator with an operand that never returns: `1 + stop()` with
@@ -411,6 +413,11 @@ that returns one. None has a fix planned yet.
 - `h.a` in the `else` branch of `when (h?.a) { is Int? -> 0; else -> h.a }`.
 - `with(C()) { f() }` if C has `f` from an interface and a superclass has a
   private one.
+- `class Both : A, B()`, where the interface A has `val foo: Int? get() = 1` and
+  the class B has `fun getFoo(): Int?`, also in Java. JetBrains' gives `Both` a
+  `getFoo` that calls A's; ours reports a clash.
+- `class D : J(), I`, where the Java class J implements a Kotlin interface's `foo`
+  with `getFoo()` and the Kotlin interface I has a `fun getFoo()` with a body.
 - `listOf(g({ listOf(1L to 1) }) { }, g({ listOf(any) }) { })` for the `g` above
   and an `any: Any`.
 - `a.toString()` and the other methods of `Any` on a Java class whose superclass

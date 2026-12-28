@@ -431,6 +431,8 @@ that returns one. None has a fix planned yet.
   `when (s) { A -> 1; else -> when (s) { A -> 2 } }`. A value that no branch takes
   throws a `NoWhenBranchMatchedException`. Enums and `if` are right.
 - Metro: `@ContributesIntoSet` on a class that has no constructor to inject.
+- Compose: a composable call inside `runCatching { }`.
+- Compose: a `@Composable operator fun setValue`.
 - The code of JetBrains' tests `javaEnumAdditionalCases`,
   `javaConstFieldFromKotlinTopLevel` and `javaClassWithEmptyAnnotationName` passes the
   checks and then stops with an error of another kind.
@@ -559,6 +561,8 @@ that returns one. None has a fix planned yet.
 
 **Refused, but valid**
 
+- Compose: a `try` around an object whose initializer declares a local `val m by D()` with
+  a composable `getValue` and never reads `m`.
 - A contract's `callsInPlace(f, EXACTLY_ONCE)` with
   `import kotlin.contracts.InvocationKind.EXACTLY_ONCE` isn't noticed, so
   `val x: Int; once { x = 1 }; println(x)` is refused. With

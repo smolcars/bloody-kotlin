@@ -8,16 +8,15 @@ with ZIP SHA-256 `eed3e0c994d7588d27f74e80c5623a97118006d78ed2c5bb756af97903815a
 
 ## Compiler tests
 
-The [frozen results](../tests/baseline) come from the Go compiler with our
-fixes, just before the move to Blood. All 23 packages together have 5,730
-passes and 489 skips, counting tests and subtests separately. Our compiler
-last matched all of them, and the eight Kotlin reports, after the update to
-Blood 0.0.25.
+The [recorded results](../tests/baseline) came from the Go compiler with our
+fixes, just before the move to Blood. Since then they change with each test
+that is added or removed. [test_compare_packages.py](../tools/test_compare_packages.py)
+has the current totals, counting tests and subtests separately. All 18
+packages together have 452 skips:
 
 - 450 skips are the half of a case that runs without the standard library.
   The other half runs with it.
-- 31 are inputs excluded from the lowering comparison.
-- Eight are optional dumps and experiments.
+- Two are optional dumps.
 
 Keep the test temp directory and kotlinc fixture cache on a case-sensitive
 filesystem. `TestCompose` writes `DefaultsKt$widened$1` and

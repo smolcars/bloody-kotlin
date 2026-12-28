@@ -44,9 +44,9 @@ this order:
    - [ ] Switch literals and branches over and delete their old code.
    - [ ] Solve calls in the core as well: generic calls, overloads, lambdas
      and functional interfaces are done; the compiler doesn't use them yet.
-3. [ ] **One parser.** `psi` and `lower` replace the old parser in `syntax`,
-   which can't parse some valid code and accepts some invalid code. The switch
-   is approved if all of this is true:
+3. [x] **One parser.** `psi` and `lower` replaced the old parser in `syntax`,
+   which couldn't parse some valid code and accepted some invalid code. The
+   switch was approved on these conditions:
    - The valid code that only the new parser refuses compiles.
    - No class file changes, exit codes change only for code that kotlinc
      refuses, and every changed message agrees with kotlinc.
@@ -61,8 +61,8 @@ this order:
    - [x] The tests make their trees with the new parser. Those about invalid
      code compare the errors users get, and say where kotlinc 2.5.0 reports
      others.
-   - [ ] Switch, and delete the old parser, the fallback to the new one and
-     the `KC_FRONTEND` setting.
+   - [x] Switch, and delete the old parser, the fallback to the new one and
+     the setting that chose between them.
 4. [ ] **Mechanical cleanup.** Remove trace calls, string tables, numbered
    callbacks and generated accessors, one kind per commit. The class files
    stay the same byte for byte. [What is left](#mechanical-leftovers) has an
@@ -88,7 +88,7 @@ each part has one owner:
 | Runtime: `rt`, `parallel`, `schedule`, the server | 12,500 | Now. Its first step also removes 20,000 lines of bookkeeping from the other packages. |
 | Tables and type numbers: `gen`, `typeid` | 18,700 | Now |
 | Library packages: the small ones, `kmeta`, `classfile`, `classpath`, `javasrc`, `types`, `driver`, `cmd` | 53,000 | Now, from the leaves up |
-| Plugins: Parcelize, serialization, Compose, Metro | 19,000 | Now, each into a package of its own |
+| Plugins: Compose, serialization, Metro | 17,000 | Now, in this order, each into a [package of its own](../compiler/plugins). Parcelize is done. |
 | Test tools: `bench`, `harness`, `inspect`, `metadump`, `classfile_test` | 14,000 | Now, after a shared proof in CI |
 | Syntax tree: `syntax`, `psi`, `lower` | 28,000 | After the switch to one parser |
 | Checks of declarations in `check` | 47,000 | After the open fixes |
@@ -256,8 +256,8 @@ the declarations, describes each one to the rules and reports what they return.
 | --- | --- | --- | --- |
 | 1 | `exposed`, `explicitapi`, `exposeboxedsealed` | 1,105 | yes |
 | 2 | `modifiers`, `javaredecl` | 788 | yes |
-| 3 | `expectequals`, `expectignore`, `expectdefaults`, `expectannot` | 2,125 | |
-| 4 | `jvmclash`, `jvmsig`, `versionoverload` | 2,008 | |
+| 3 | `expectequals`, `expectignore`, `expectdefaults`, `expectannot` | 2,125 | yes |
+| 4 | `jvmclash`, `jvmsig`, `versionoverload` | 2,008 | yes |
 | 5 | `overloads` | 1,222 | |
 | 6 | `classrules`, `operatorof`, `initorder`, `repeatable`, `annottarget`, `annotambig` | 1,479 | |
 | 7 | `inherited`, `inheritedprop`, `strict_equals`, `delegationself`, `delegationgeneric` | 2,590 | |
@@ -270,8 +270,8 @@ the declarations, describes each one to the rules and reports what they return.
 | 14 | `ctor`, `defaults`, `assign`, `companion`, `backingfield`, `richerrors`, `optin`, `declare`, `members`, `class`, `delegation`, `tailrec`, `declinfer`, `value` | 19,438 | |
 
 The other 146,000 lines resolve calls, types and expressions or belong to
-plugins. Calls and types are part of the new inference, step 2 above. Nobody has
-taken the plugins (Metro, serialization, Parcelize and Compose) yet.
+plugins. Calls and types are part of the new inference, step 2 above. The plugins
+move into packages of their own.
 
 ## Known gaps
 
@@ -342,8 +342,7 @@ that returns one. None has a fix planned yet.
 - `@Suppress` on a statement or an expression also hides what follows it on its
   last line: the second error in `@Suppress("DSL_SCOPE_VIOLATION") a(); a()`.
   Parameters and declarations without braces are the same. The syntax tree
-  doesn't say where a node ends. `lower` can, once it is the only way to make
-  one.
+  doesn't say where a node ends. `lower` knows it and could keep it there.
 - An annotation class marked with the program's own `@Repeatable`, not
   Kotlin's, can be repeated. Reading the annotations then fails.
 - A class whose private extension function matches a Java interface's method

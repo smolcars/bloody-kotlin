@@ -1,4 +1,4 @@
-// The type arguments of `Unit` make the compiler read this file with its second parser.
+// The old parser couldn't read the type arguments of `Unit`.
 // REJECT: no type arguments expected
 fun f(): Int.() -> Unit = { println(Unit<Int>) }
 

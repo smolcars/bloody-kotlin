@@ -1,0 +1,392 @@
+/// The bodies of `writeToParcel` and `createFromParcel`.
+namespace plugins.parcelize
+
+priv struct Writer {
+    source: str = ""
+    /// How many local variables it has named.
+    locals: u32 = 0
+    symbols: Vec<Symbol> = []
+    /// The class loader's class.
+    class: str
+    failure: Option<Reason> = .None
+}
+
+/// The body of `writeToParcel(dest, flags)`.
+pub fn write_to_parcel(t: Target) -> Body fails { Failure, Missing } {
+    let w = Writer { class: t.name.clone() }
+    let plan = Plan { serializers: [], failure: t.type_failure() }
+    if (t.parceler is .Some(_) || t.kind is .Enum) && plan.failure is .Some(why) { fail Failure { why: why.clone() } }
+    if t.parceler is .Some(companion) {
+        let v = w.fresh("v")
+        w.line("val $v = this")
+        w.line("kotlin.with($companion) { $v.write(dest, flags) }")
+        return w.body()
+    }
+    if t.kind is .Enum {
+        w.line("dest.writeString(this.name)")
+        return w.body()
+    }
+    // A class without properties is written as an object.
+    if t.properties.is_empty() { w.line("dest.writeInt(1)") }
+    for i in 0..t.properties.len() {
+        let value = match t.properties[i].ty {
+            .As { value } => value
+            .NotYet => fail Missing { what: .Property(i) }
+            .Wrong => fail Failure { why: .Reported }
+        }
+        let v = w.fresh("v")
+        w.line("val $v = this.`${t.properties[i].name}`")
+        if plan.choose(t.values, value, false)? is .Some(part) { w.write(plan.serializers, part, v) }
+    }
+    if plan.failure is .Some(why) { fail Failure { why: why.clone() } }
+    w.body()
+}
+
+/// The body of `createFromParcel(parcel)`. It fails for the classes that `write_to_parcel` does.
+pub fn create_from_parcel(t: Target) -> Body fails { Failure, Missing } {
+    let w = Writer { class: t.name.clone() }
+    let plan = Plan { serializers: [], failure: t.type_failure() }
+    if (t.parceler is .Some(_) || t.kind is .Enum) && plan.failure is .Some(why) { fail Failure { why: why.clone() } }
+    if t.parceler is .Some(companion) {
+        w.line("return $companion.create(parcel)")
+        return w.body()
+    }
+    if t.kind is .Enum {
+        w.line("return ${t.name}.valueOf(parcel.readString()!!)")
+        return w.body()
+    }
+    if t.properties.is_empty() { w.line("parcel.readInt()") }
+    if t.kind is .Object {
+        w.line("return ${t.name}")
+        return w.body()
+    }
+    let parts: Vec<Chosen> = []
+    let wrong = false
+    for i in 0..t.properties.len() {
+        // Errors in the types of the other properties are reported too.
+        match t.properties[i].ty {
+            .As { value } => if plan.choose(t.values, value, false)? is .Some(part) { parts.push(part) }
+            .NotYet => fail Missing { what: .Property(i) }
+            .Wrong => wrong = true
+        }
+    }
+    if wrong { fail Failure { why: .Reported } }
+    if plan.failure is .Some(why) { fail Failure { why: why.clone() } }
+    let args = w.read_all(plan.serializers, parts)
+    if t.has_ignored {
+        for i in 0..args.len() { args[i] = "`${t.properties[i].name}` = ${args[i]}" }
+    }
+    let types: Vec<str> = []
+    for arg in t.type_args { if arg is .Kotlin(text) { types.push(text.clone()) } }
+    let types = if types.is_empty() { "" } else { "<${std.text.join(types, ", ")}>" }
+    w.line("return ${t.name}$types(${std.text.join(args, ", ")})")
+    if w.failure is .Some(why) { fail Failure { why: why.clone() } }
+    w.body()
+}
+
+priv fn Target.type_failure(t: Target) -> Option<Reason> {
+    for arg in t.type_args {
+        if arg is .Unwritable(shown) { return .Some(.Type(shown.clone())) }
+    }
+    .None
+}
+
+priv fn Writer.body(w: Writer) -> Body { Body { source: w.source.clone(), symbols: w.symbols.clone() } }
+
+/// A new local variable's name, which no name in the program can hide.
+priv fn Writer.fresh(mut w: Writer, prefix: str) -> str {
+    w.locals += 1
+    "`$$$prefix${w.locals}`"
+}
+
+priv fn Writer.line(mut w: Writer, text: str) {
+    w.source.push(text)
+    w.source.push("\n")
+}
+
+/// A name in the body for a symbol that Kotlin has no name for.
+priv fn Writer.symbol(mut w: Writer, symbol: Symbol) -> str {
+    w.symbols.push(symbol)
+    "`$$c${w.symbols.len() - 1}`"
+}
+
+priv fn Writer.parceler(mut w: Writer, p: Parceler) -> str {
+    match p {
+        .Object { name } => name.clone()
+        .Class { class } => w.symbol(.Instance(class))
+    }
+}
+
+/// Writes the statements that write the value of the local `v`.
+priv fn Writer.write(mut w: Writer, plan: [Serializer], part: Chosen, v: str) {
+    let s: view Serializer = plan[part.serializer.index.to_u64()]
+    if part.nullable && s.marker {
+        w.line("if ($v == null) dest.writeInt(0) else {")
+        w.line("dest.writeInt(1)")
+        w.write(plan, Chosen { serializer: part.serializer, nullable: false }, v)
+        w.line("}")
+        return
+    }
+    match s.how {
+        .Method { method, boxed } => {
+            let mark = if part.nullable { "?" } else { "" }
+            if boxed { w.line("dest.${method.write}(($v as java.io.Serializable$mark))") } else { w.line("dest.${method.write}($v)") }
+        }
+        .Bundle { method } => w.line("dest.${method.write}($v)")
+        .Any { .. } => w.line("dest.writeValue($v)")
+        // Parceler's write is a member extension, which only an object
+        // in scope as a receiver can call.
+        .Custom { parceler, .. } => {
+            let object = w.parceler(parceler)
+            w.line("kotlin.with($object) { $v.write(dest, flags) }")
+        }
+        .CharSequence => w.line("android.text.TextUtils.writeToParcel($v, dest, flags)")
+        .Primitive { primitive } => match primitive {
+            .Int => w.line("dest.writeInt($v)")
+            .Long => w.line("dest.writeLong($v)")
+            .Float => w.line("dest.writeFloat($v)")
+            .Double => w.line("dest.writeDouble($v)")
+            .Byte => w.line("dest.writeByte($v)")
+            .Short => w.line("dest.writeInt($v.toInt())")
+            .Char => w.line("dest.writeInt($v.code)")
+            .Boolean => w.line("dest.writeInt(if ($v) 1 else 0)")
+        }
+        .Enum { .. } => w.line("dest.writeString($v.name)")
+        .Direct { .. } => w.line("$v.writeToParcel(dest, flags)")
+        .Parcelable => w.line("dest.writeParcelable($v, flags)")
+        .Object { .. } => w.line("dest.writeInt(1)")
+        .Array { element, .. } | .Collection { element, .. } => {
+            w.line("dest.writeInt($v.size)")
+            let e = w.fresh("e")
+            w.line("for ($e in $v) {")
+            w.write(plan, element, e)
+            w.line("}")
+        }
+        .Sparse { element, .. } => {
+            let n = w.fresh("n")
+            let i = w.fresh("i")
+            let x = w.fresh("x")
+            w.line("val $n = $v.size()")
+            w.line("dest.writeInt($n)")
+            w.line("var $i = 0")
+            w.line("while ($i != $n) {")
+            w.line("dest.writeInt($v.keyAt($i))")
+            w.line("val $x = $v.valueAt($i)")
+            w.write(plan, element, x)
+            w.line("$i++")
+            w.line("}")
+        }
+        .Map { key, element, .. } => {
+            w.line("dest.writeInt($v.size)")
+            let e = w.fresh("e")
+            let k = w.fresh("k")
+            let x = w.fresh("w")
+            w.line("for ($e in $v.entries) {")
+            w.line("val $k = $e.key")
+            w.write(plan, key, k)
+            w.line("val $x = $e.value")
+            w.write(plan, element, x)
+            w.line("}")
+        }
+        .Coerced { inner } => {
+            let u = w.fresh("u")
+            let text = w.text(plan[inner.index.to_u64()], part.nullable)
+            w.line("val $u = `kc$$coerce`<$text>($v)")
+            w.write(plan, Chosen { serializer: inner, nullable: part.nullable }, u)
+        }
+        .Range { bound } => {
+            let bound = Chosen { serializer: bound, nullable: false }
+            w.write(plan, bound, "$v.first")
+            w.write(plan, bound, "$v.endInclusive")
+        }
+        .Data { names, values } => {
+            for i in 0..names.len() {
+                let m = w.fresh("m")
+                w.line("val $m = $v.`${names[i]}`")
+                w.write(plan, values[i], m)
+            }
+        }
+        .Uuid => {
+            let a = w.fresh("a")
+            let b = w.fresh("b")
+            w.line("$v.toLongs { $a, $b ->")
+            w.line("dest.writeLong($a)")
+            w.line("dest.writeLong($b)")
+            w.line("}")
+        }
+    }
+}
+
+/// The type of a serializer's values in Kotlin.
+priv fn Writer.text(mut w: Writer, s: Serializer, nullable: bool) -> str {
+    match s.text {
+        .Kotlin { text } => if nullable { nullable_text(text, s.is_function) } else { text.clone() }
+        .Unwritable { shown } => {
+            if w.failure is .None { w.failure = .Some(.Type(shown.clone())) }
+            "kotlin.Any"
+        }
+    }
+}
+
+/// Writes the statements that read a value, and returns the expression that is the value then.
+priv fn Writer.read(mut w: Writer, plan: [Serializer], part: Chosen) -> str {
+    let s: view Serializer = plan[part.serializer.index.to_u64()]
+    if part.nullable && s.marker {
+        // A value that takes statements to read is read into a local.
+        let before = std.mem.take(mut w.source)
+        let x = w.read(plan, Chosen { serializer: part.serializer, nullable: false })
+        let statements = std.mem.replace(mut w.source, move before)
+        if statements.is_empty() { return "(if (parcel.readInt() == 0) null else $x)" }
+        let v = w.fresh("n")
+        let text = w.text(s, true)
+        w.line("var $v: $text = null")
+        w.line("if (parcel.readInt() != 0) {")
+        w.source.push(statements)
+        w.line("$v = $x")
+        w.line("}")
+        return v
+    }
+    let x = w.read_value(plan, s, part.nullable)
+    if s.persistent.is_empty() { x } else { "$x.`${s.persistent}`()" }
+}
+
+/// Reads a value after its null marker, if it has one.
+priv fn Writer.read_value(mut w: Writer, plan: [Serializer], s: Serializer, nullable: bool) -> str {
+    // Android may declare that a method of Parcel returns null.
+    let sure = if nullable { "" } else { "!!" }
+    match s.how {
+        .Method { method, .. } =>
+            if method.cast { "(parcel.${method.read}() as ${w.text(s, nullable)})" } else { "parcel.${method.read}()$sure" }
+        .Bundle { method } => "parcel.${method.read}(${w.class}::class.java.classLoader)$sure"
+        .Custom { parceler, cast } => {
+            let x = "${w.parceler(parceler)}.create(parcel)"
+            if cast { "($x as ${w.text(s, nullable)})" } else { x }
+        }
+        .Any { is_any } => {
+            let x = "parcel.readValue(${w.class}::class.java.classLoader)"
+            if !is_any { return "($x as ${w.text(s, nullable)})" }
+            // Android declares readValue nullable even for a non-null
+            // element. The plugin uses the returned Object directly.
+            if nullable { x } else { "`kc$$coerce`<kotlin.Any>($x)" }
+        }
+        .CharSequence => "android.text.TextUtils.CHAR_SEQUENCE_CREATOR.createFromParcel(parcel)"
+        .Primitive { primitive } => match primitive {
+            .Int => "parcel.readInt()"
+            .Long => "parcel.readLong()"
+            .Float => "parcel.readFloat()"
+            .Double => "parcel.readDouble()"
+            .Byte => "parcel.readByte()"
+            .Short => "parcel.readInt().toShort()"
+            .Char => "parcel.readInt().toChar()"
+            .Boolean => "(parcel.readInt() != 0)"
+        }
+        .Enum { class } => "$class.valueOf(parcel.readString()!!)"
+        .Direct { value } => "${w.symbol(.Creator(value))}.createFromParcel(parcel)"
+        .Parcelable => "parcel.readParcelable<${w.text(s, false)}>(${w.class}::class.java.classLoader)$sure"
+        .Object { class } => {
+            w.line("parcel.readInt()")
+            class.clone()
+        }
+        .Array { class, element } => w.read_array(plan, class, element)
+        .Sparse { class, element } => {
+            let r = w.fresh("r")
+            let a = w.fresh("a")
+            let k = w.fresh("k")
+            w.line("var $r = parcel.readInt()")
+            w.line("val $a = $class($r)")
+            w.line("while ($r != 0) {")
+            w.line("val $k = parcel.readInt()")
+            let x = w.read(plan, element)
+            w.line("$a.put($k, $x)")
+            w.line("$r--")
+            w.line("}")
+            a
+        }
+        .Coerced { inner } => {
+            let text = w.text(s, nullable)
+            "`kc$$coerce`<$text>(${w.read(plan, Chosen { serializer: inner, nullable })})"
+        }
+        .Range { bound } => {
+            let bound = Chosen { serializer: bound, nullable: false }
+            let first = w.read(plan, bound)
+            let last = w.read(plan, bound)
+            "${w.text(s, false)}($first, $last)"
+        }
+        .Uuid => "kotlin.uuid.Uuid.fromLongs(parcel.readLong(), parcel.readLong())"
+        .Data { values, .. } => {
+            let args = w.read_all(plan, values)
+            "${w.text(s, false)}(${std.text.join(args, ", ")})"
+        }
+        .Collection { class, sized, element } => w.read_elements(plan, class, sized, .None, element)
+        .Map { class, sized, key, element } => w.read_elements(plan, class, sized, .Some(key), element)
+    }
+}
+
+priv fn Writer.read_array(mut w: Writer, plan: [Serializer], class: Option<str>, element: Chosen) -> str {
+    let n = w.fresh("n")
+    let a = w.fresh("a")
+    let i = w.fresh("i")
+    w.line("val $n = parcel.readInt()")
+    if class is .Some(class) { w.line("val $a = $class($n)") } else {
+        let text = w.text(plan[element.serializer.index.to_u64()], false)
+        // The array is filled before anything can read it.
+        let filled = if element.nullable { "" } else { " as kotlin.Array<$text>" }
+        w.line("val $a = arrayOfNulls<$text>($n)$filled")
+    }
+    w.line("var $i = 0")
+    w.line("while ($i != $n) {")
+    let x = w.read(plan, element)
+    w.line("$a[$i] = $x")
+    w.line("$i++")
+    w.line("}")
+    a
+}
+
+/// Reads the elements of a collection, or the entries of a map.
+priv fn Writer.read_elements(mut w: Writer, plan: [Serializer], class: str, sized: bool, key: Option<Chosen>, element: Chosen) -> str {
+    let n = w.fresh("n")
+    let l = w.fresh("l")
+    let i = w.fresh("i")
+    w.line("val $n = parcel.readInt()")
+    let size = if sized { n.clone() } else { "" }
+    w.line("val $l = $class($size)")
+    w.line("var $i = 0")
+    w.line("while ($i != $n) {")
+    if key is .Some(key) {
+        let k = w.fresh("k")
+        let x = w.read(plan, key)
+        w.line("val $k = $x")
+        let x = w.read(plan, element)
+        w.line("$l.put($k, $x)")
+    } else {
+        let x = w.read(plan, element)
+        w.line("$l.add($x)")
+    }
+    w.line("$i++")
+    w.line("}")
+    l
+}
+
+/// Reads the arguments of a call. If one takes statements to read, all are read
+/// into locals, so that each is read before the next, as kotlinc's code does.
+priv fn Writer.read_all(mut w: Writer, plan: [Serializer], parts: [Chosen]) -> Vec<str> {
+    let before = std.mem.take(mut w.source)
+    let locals: Vec<str> = []
+    let values: Vec<str> = []
+    let plain = true
+    for part in parts {
+        let local = w.fresh("a")
+        let start = w.source.len()
+        let x = w.read(plan, part)
+        plain = plain && w.source.len() == start
+        let s: view Serializer = plan[part.serializer.index.to_u64()]
+        let ty = if s.is_value { ": ${w.text(s, part.nullable)}" } else { "" }
+        w.line("val $local$ty = $x")
+        locals.push(move local)
+        values.push(move x)
+    }
+    let statements = std.mem.replace(mut w.source, move before)
+    if plain { return values }
+    w.source.push(statements)
+    locals
+}

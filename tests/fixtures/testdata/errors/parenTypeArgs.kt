@@ -1,5 +1,5 @@
 // Type arguments without a call after a parenthesized expression, (x)<Int>,
-// which kc's parser doesn't take and kotlinc's grammar does: FIR calls
+// which kotlinc's grammar takes: FIR calls
 // the value's invoke with them, which doesn't resolve. And a nullable
 // type with type arguments before ::, Unit<Int>?::foo, which K2 reads as
 // a type.

@@ -54,7 +54,7 @@ pub fn CheckerPtr.composeCall(c: check.CheckerPtr, p: syntax.Pos, name: rt.Str, 
                     }
                     i -= 1
                 }
-                c.errorf(p, rt.text("COMPOSABLE_PROPERTY_REFERENCE"), rt.text("@Composable property references are not currently supported."), rt.Slice<rt.Iface> {})
+                c.error(p, "COMPOSABLE_PROPERTY_REFERENCE", "@Composable property references are not currently supported.")
                 return
             }
             // A reference of a function type that isn't composable, as
@@ -80,7 +80,7 @@ pub fn CheckerPtr.composeCall(c: check.CheckerPtr, p: syntax.Pos, name: rt.Str, 
             c.errorf(p, rt.text("INAPPLICABLE_CANDIDATE"), rt.text("inapplicable candidate(s): %s"), rt.slice_at<rt.Iface>(frame_.at + 6, [bridge.text(check.defaultsSignature(f))]))
         }
         0 => {
-            c.errorf(p, rt.text("COMPOSABLE_INVOCATION"), rt.text("@Composable invocations can only happen from the context of a @Composable function"), rt.Slice<rt.Iface> {})
+            c.error(p, "COMPOSABLE_INVOCATION", "@Composable invocations can only happen from the context of a @Composable function")
         }
         _ => {}
     }
@@ -109,13 +109,13 @@ pub fn CheckerPtr.composeScope(c: check.CheckerPtr) -> (i64, syntax.LambdaPtr) n
     if (!f.is_nil() && f.Composable()) || (f.is_nil() && !c.defaultsOf().is_nil() && c.defaultsOf().Composable()) {
         return (1i64, syntax.LambdaPtr {})
     }
-    let outside = c.outsideInits()
-    if !outside.is_nil() {
+    let object = c.objectInits()
+    if !object.is_nil() {
         let saved = c.state()
-        c.set_state(outside.get_())
+        c.set_state(c.anon().get(object).around().get_())
         let (around, _) = c.composeScope()
         c.set_state(saved)
-        if around == 1 && syntax.node(c.cls().Decl()) is .ClassDecl(d) {
+        if around == 1 && syntax.node(object.Decl()) is .ClassDecl(d) {
             d.set_ComposesInit(true)
         }
         return (around, syntax.LambdaPtr {})
@@ -136,15 +136,14 @@ fn CheckerPtr.innermostCode(c: check.CheckerPtr) -> i64 needs { rt.Go } {
     i
 }
 
-/// The state around an object expression whose initializers are being checked: they run in the code there.
-fn CheckerPtr.outsideInits(c: check.CheckerPtr) -> check.StatePtr needs { rt.Go } {
-    if c.r#fn().is_nil() && c.defaultsOf().is_nil() && c.init() && !c.cls().is_nil() && c.cls().Anonymous() {
-        let ctx = c.anon().get(c.cls())
-        if !ctx.is_nil() {
-            return ctx.around()
-        }
+/// The object expression whose initializers are being checked, or what it delegates to: they run in the code around it.
+fn CheckerPtr.objectInits(c: check.CheckerPtr) -> types.ClassSymPtr needs { rt.Go } {
+    let cls = if c.delegating() { c.staticCls() } else { c.cls() }
+    let runs = c.delegating() || c.init() && !c.fieldInit()
+    if !runs || !c.r#fn().is_nil() || !c.defaultsOf().is_nil() || cls.is_nil() || !cls.Anonymous() || c.anon().get(cls).is_nil() || c.anon().get(cls).around().is_nil() {
+        return types.ClassSymPtr {}
     }
-    check.StatePtr {}
+    cls
 }
 
 /// Reports each try whose body has the composable call that is being checked, as kotlinc does. A
@@ -155,14 +154,14 @@ fn CheckerPtr.composedTries(c: check.CheckerPtr) needs { rt.Go } {
     while !t.is_nil() {
         let found = t.get()
         if found.lambdas > code && !c.errs().any_match({ e => syntax.Pos.same(e.Pos(), found.x.P()) && e.Name().is("ILLEGAL_TRY_CATCH_AROUND_COMPOSABLE") }) {
-            c.errorf(found.x.P(), rt.text("ILLEGAL_TRY_CATCH_AROUND_COMPOSABLE"), rt.text("try catch is not supported around composable function invocations."), rt.Slice<rt.Iface> {})
+            c.error(found.x.P(), "ILLEGAL_TRY_CATCH_AROUND_COMPOSABLE", "try catch is not supported around composable function invocations.")
         }
         t = found.outer
     }
-    let outside = c.outsideInits()
-    if code < c.base() && !outside.is_nil() {
+    let object = c.objectInits()
+    if code < c.base() && !object.is_nil() {
         let saved = c.state()
-        c.set_state(outside.get_())
+        c.set_state(c.anon().get(object).around().get_())
         c.composedTries()
         c.set_state(saved)
     }
@@ -259,8 +258,11 @@ pub fn ComposeWalkPtr_calls_visit(w: check.ComposeWalkPtr, found: rt.Ptr<bool>, 
             found.set(w.lambda(n) || found.get())
             return false
         }
-        // As with kotlinc, calls in an object's initializers need no group here.
-        .LocalFun(_) | .LocalClass(_) | .ObjectExpr(_) => {
+        .ObjectExpr(n) => {
+            w.c().composedInits(n.Decl())
+            return false
+        }
+        .LocalFun(_) | .LocalClass(_) => {
             return false
         }
         .If(n) => {
@@ -352,6 +354,52 @@ pub fn ComposeWalkPtr_calls_visit(w: check.ComposeWalkPtr, found: rt.Ptr<bool>, 
         found.set(true)
     }
     return false
+}
+
+/// Marks the groups of the composable lambdas that are inlined in object expression `d`'s initializers. As with
+/// kotlinc, the code around them there has none.
+fn CheckerPtr.composedInits(c: check.CheckerPtr, d: syntax.ClassDeclPtr) needs { rt.Go } {
+    if !d.ComposesInit() {
+        return
+    }
+    let frame_ = rt.frame(5)
+    defer { rt.unframe(frame_) }
+    let w = check.ComposeWalkPtr { h: frame_.at }
+    w.set_(check.ComposeWalk { c: c, returns: rt.Map.make<syntax.JumpPtr, bool>(0) })
+    let supers = d.Supers()
+    for index in 0i64..supers.len() {
+        w.initializer(supers.at(index).Delegate())
+    }
+    let members = d.Members()
+    for index in 0i64..members.len() {
+        match syntax.node(members.at(index)) {
+            .PropDecl(p) => {
+                w.initializer(p.Init())
+                w.initializer(p.Delegate())
+            }
+            .InitBlock(b) => w.initializer(b.Body().as_node()),
+            _ => {}
+        }
+    }
+}
+
+fn ComposeWalkPtr.initializer(w: check.ComposeWalkPtr, x: rt.Iface) needs { rt.Go } {
+    syntax.Inspect(x, { m =>
+        match syntax.node(m) {
+            .ObjectExpr(o) => {
+                w.c().composedInits(o.Decl())
+                false
+            }
+            .Lambda(l) => {
+                if l.Inline() && l.Composable() {
+                    let _ = w.calls(l.as_node())
+                }
+                l.Inline() && !l.Composable()
+            }
+            .LocalFun(_) | .LocalClass(_) => false,
+            _ => true,
+        }
+    })
 }
 
 // event records composable code, which realizes the groups pending.
@@ -639,7 +687,7 @@ pub fn CheckerPtr.composeAnno(c: check.CheckerPtr, r#as: rt.Slice<syntax.Annotat
     let items = r#as
     for index in 0i64..items.len() {
         let a = items.at(index)
-        if rt.Str.eq(a.Target, target) && c.pluginAnno(a, rt.text("androidx.compose.runtime"), name) {
+        if a.Target.eq(target) && c.pluginAnno(a, rt.text("androidx.compose.runtime"), name) {
             return true
         }
     }
@@ -677,7 +725,7 @@ pub fn CheckerPtr.composeFun(c: check.CheckerPtr, d: syntax.FunDeclPtr, owner: t
         sym.set_Defaults(types.DefaultInts(d.Params().len()))
     }
     if d.Suspend() {
-        c.errorf(check.namePos(d.NameP(), d.P()), rt.text("COMPOSABLE_SUSPEND_FUN"), rt.text("composable function cannot be annotated as suspend"), rt.Slice<rt.Iface> {})
+        c.error(check.namePos(d.NameP(), d.P()), "COMPOSABLE_SUSPEND_FUN", "composable function cannot be annotated as suspend")
         return
     }
 }
@@ -694,10 +742,10 @@ pub fn CheckerPtr.composeGetter(c: check.CheckerPtr, d: syntax.PropDeclPtr, p: t
         return
     }
     if d.Mutable() {
-        c.errorf(check.namePos(d.NameP(), d.P()), rt.text("COMPOSABLE_VAR"), rt.text("composable properties are not able to have backing fields"), rt.Slice<rt.Iface> {})
+        c.error(check.namePos(d.NameP(), d.P()), "COMPOSABLE_VAR", "composable properties are not able to have backing fields")
         return
     } else if hasField {
-        c.errorf(check.namePos(d.NameP(), d.P()), rt.text("COMPOSABLE_PROPERTY_BACKING_FIELD"), rt.text("composable properties are not able to have backing fields"), rt.Slice<rt.Iface> {})
+        c.error(check.namePos(d.NameP(), d.P()), "COMPOSABLE_PROPERTY_BACKING_FIELD", "composable properties are not able to have backing fields")
         return
     }
     let getter = d.Getter()
@@ -751,7 +799,7 @@ pub fn CheckerPtr.composeKey(c: check.CheckerPtr, x: syntax.CallPtr, cl: check.C
         // the checker reports the missing lambda
     }
     if n == 0 {
-        c.errorf(check.calleePos(x), rt.text("KEY_CALL_WITH_NO_ARGUMENTS"), rt.text("key requires at least one argument."), rt.Slice<rt.Iface> {})
+        c.error(check.calleePos(x), "KEY_CALL_WITH_NO_ARGUMENTS", "key requires at least one argument.")
     }
     let (l, ok) = syntax.LambdaPtr.narrow(x.Args().at(n))
     if (!ok) || !l.Ref().is_nil() || cl.paramIndex(n) != 1 {
@@ -769,7 +817,7 @@ pub fn CheckerPtr.composeKey(c: check.CheckerPtr, x: syntax.CallPtr, cl: check.C
     j.callee = t2_
     j.composable = t3_
     c.jumps().set(l, j)
-    if n > 0 && (!rt.Str.eq(x.Name(0), rt.Str { v: 0 }) || (!rt.Slice.any_match(x.Args().sub(0, n), { item => check.CheckerPtr_composeKey_f1(item) }))) {
+    if n > 0 && (!x.Name(0).is_empty() || (!rt.Slice.any_match(x.Args().sub(0, n), { item => check.CheckerPtr_composeKey_f1(item) }))) {
         c.unsupported(x.P(), rt.text("compose"), rt.text("key() with only spread arrays of keys is not supported: kotlinc's Compose plugin fails to compile it"), rt.Slice<rt.Iface> {})
     }
 }

@@ -11,6 +11,9 @@ inline fun <T> beside(block: () -> T): T? { val r = try { try { block() } finall
 inline fun <T> own(block: () -> T): T = try { try { block() } finally { try { close("own") } finally { close("last") } } } catch (e: IllegalStateException) { println("own caught ${e.message}"); throw IllegalArgumentException(e) }
 inline fun <T> twice(block: () -> T): T? = nested { nested(block) }
 inline fun <reified E : Throwable> cleanup(block: () -> Unit, end: () -> Unit) { try { block() } finally { try { try { end() } finally { close("end") } } catch (e: E) { println("cleanup caught ${e.message}") } } }
+class Resource(val name: String) { var closed = false; fun close() { check(!closed) { "twice $name" }; println("close $name"); closed = true } }
+inline fun closing(block: () -> Unit, end: () -> Unit) { val r = Resource("r"); val q = Resource("q"); try { try { try { try { block() } finally { end() } } finally { r.close() } } finally { q.close() } } catch (e: IllegalStateException) { println("closing caught ${e.message}") } }
+inline fun again(block: () -> Unit, end: () -> Unit, last: () -> Unit) { val r = Resource("again"); try { try { block() } finally { try { end() } finally { last() } } } finally { r.close() } }
 // FILE: Main.kt
 package app
 
@@ -29,7 +32,13 @@ fun mixed(x: Int): String { try { val r = nested { three { if (x == 1) return "m
 fun ends(x: Int): String { cleanup<IllegalStateException>({ if (x > 0) return "block" }) { if (x > 1) return "end" }; return "ends" }
 fun others(x: Int): String { cleanup<IllegalArgumentException>({ if (x > 0) return "block" }) { if (x > 1) return "end" }; return "others" }
 
+fun closes(x: Int): String { closing({ if (x > 0) return "block" }) { if (x > 1) return "end" }; return "closes" }
+fun jumps(x: Int): String { var s = ""; for (i in 0..2) { closing({ if (i < x) continue }) { if (i == 1) break; s += i }; s += "-" }; return s }
+fun agains(x: Int): String { again({ if (x > 0) return "block" }, { if (x > 1) return "end" }) { if (x > 2) return "last" }; return "agains" }
+fun inside(x: Int): String { closing({ closing({ if (x > 0) return "inner" }) { if (x > 1) return "inner end" } }) { if (x > 2) return "outer end" }; return "inside" }
+
 fun main() {
+    for (x in 0..3) { println(closes(x)); println(jumps(x)); println(agains(x)); println(inside(x)) }
     for (count in 0..4) {
         attempt(count) { early() }
         for (x in 1L..3L) attempt(count) { wide(x) }

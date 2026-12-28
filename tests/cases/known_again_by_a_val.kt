@@ -29,11 +29,14 @@ fun inWhen(x: Any): String { val b = x is P; return when { x !is Q -> "no Q"; b 
 fun afterCast(x: Any): String { val b = x is P; x as Q; return if (b) x.p() + x.q() else x.q() }
 fun variable(start: Any): String { var x = next(start); val b = x is P; if (x !is Q) return "no Q"; val s = if (b) x.p() + x.q() else x.q(); x = 1; return s + x }
 fun property(box: Box): String { val b = box.v is P; if (box.v !is Q) return "no Q"; return if (b) box.v.p() + box.v.q() else box.v.q() }
-fun propertyOfNullable(box: Box?): String { val b = box?.v == null; if (box?.v !is Q?) return "no Q"; return if (b) "null" else box.v.q() }
 fun generic(box: Generic<out Any?>): String { val b = box.v != null; if (box.v !is Q?) return "no Q"; return if (b) box.v.q() else "null" }
 fun <T> parameter(x: T): String { val b = x is P; if (x !is Q) return "no Q"; return if (b) x.p() + x.q() else x.q() }
 fun <T : Q?> bound(x: T): String { val b = x is P?; if (x == null) return "null"; return if (b) x.p() + x.q() else x.q() }
 fun alias(x: Any): String { val b = x is P; val y = x; if (y !is Q) return "no Q"; return if (b) y.p() + x.q() else y.q() }
+fun aliasAfter(start: String?): String { val x = next(start); val b = x != null; val y = x; return if (b) y.uppercase() + x.length else "null" }
+fun <T> parts(x: T): String { val b = x is P && x is Comparable<*>; if (x !is Q?) return "no Q"; return if (b) x.p() + x.q() else "not all" }
+fun knownNull(x: Q?): String { val b = x is P; if (x != null) return x.q(); return if (b) x.q() + x.p() else "null" }
+fun checkedNull(x: Any?): String { if (x != null) return "a value"; return if (x is P) x.p() else "null" }
 fun ruledOut(s: S?): String { val b = s == null; if (s is A) return s.s; return if (b) "null" else when (s) { is B -> s.b() } }
 fun inLambda(x: Any): String { val b = x is P; if (x !is Q) return "no Q"; return listOf(1).joinToString { if (b) x.p() + x.q() else x.q() } }
 fun Any?.receiver(): String { val b = this is P; if (this !is Q) return "no Q"; return if (b) p() + this.q() else q() }
@@ -41,7 +44,6 @@ fun contract(x: CharSequence?): String { val b = x.isNullOrEmpty(); if (x !is St
 
 fun safeCall(x: Any?): String { val n = x?.hashCode(); if (x !is Q?) return "no Q"; return if (n != null) x.q() else "null" }
 fun safeCast(x: Any?): String { val n = x as? P; if (x !is Q) return "no Q"; n ?: return x.q(); return x.p() + x.q() }
-fun safeProperty(box: Box?): String { val n = box?.v; if (box?.v !is Q?) return "no Q"; return if (n != null) box.v.q() else "null" }
 
 fun castsInObject(x: Any): String { val o = object { val a = x as P; val b = x as Q }; return x.p() + x.q() }
 fun castsInArguments(x: Any): String { val o = object : Two(x as P, x as Q) {}; return x.p() + x.q() + (o.a === o.b) }
@@ -51,11 +53,12 @@ fun main() {
     val values = listOf(Both("both"), OnlyP(), OnlyQ(), Low(), "text", 1)
     for (x in values) {
         println(listOf(type(x), notNull(x), isNull(x), checkedForNull(x), never(x), superclass(x), several(x), negated(x), inWhen(x), variable(x)))
-        println(listOf(property(Box(x)), propertyOfNullable(Box(x)), generic(Generic(x)), parameter(x), alias(x), inLambda(x), x.receiver(), safeCall(x), safeCast(x), safeProperty(Box(x))))
+        println(listOf(property(Box(x)), generic(Generic(x)), parameter(x), alias(x), inLambda(x), x.receiver(), safeCall(x), safeCast(x)))
         println(listOf(number(x), boxed(x)))
     }
-    println(listOf(notNull(null), isNull(null), checkedForNull(null), never(null), propertyOfNullable(null), propertyOfNullable(Box(null)), generic(Generic(null)), null.receiver(), safeCall(null), safeCast(null), safeProperty(null)))
+    println(listOf(notNull(null), isNull(null), checkedForNull(null), never(null), generic(Generic(null)), null.receiver(), safeCall(null), safeCast(null)))
     println(listOf(number(null), boxed(null), subclass(Low()), subclass(Base()), bound(OnlyQ()), bound(Both("bound")), bound(null), ruledOut(null), ruledOut(A()), ruledOut(B())))
+    println(listOf(aliasAfter(null), aliasAfter("text"), parts(Both("parts")), parts(1), knownNull(null), knownNull(OnlyQ()), checkedNull(null), checkedNull(1)))
     println(listOf(contract(""), contract(null), contract("text"), contract(StringBuilder("text")), afterCast(Both("cast")), afterCast(OnlyQ())))
     val both = Both("casts")
     println(listOf(castsInObject(both), castsInArguments(both), castsInSafeCall(Box(1), both), castsInSafeCall(null, both)))

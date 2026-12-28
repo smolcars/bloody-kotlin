@@ -1,6 +1,7 @@
 // PLUGIN: compose
 // Composable members of local classes and object expressions run every time,
-// members of all other classes are skipped when nothing they get has changed.
+// members of all other classes are skipped when nothing they get has changed. So is a lambda
+// that is converted to a fun interface.
 import androidx.compose.runtime.*
 import kotlinx.coroutines.*
 class Nodes : AbstractApplier<Unit>(Unit) {
@@ -36,12 +37,16 @@ fun ordinary(n: Int): Shown = object : Shown { @Composable override fun Show(k: 
 @Composable fun early(n: Int) { val o = object { @Composable fun Show(k: Int) { if (k == 0) return; println("early $k"); println(remember { "once" }) } }; o.Show(n); println(remember { "after" }) }
 @Composable fun content(n: Int) { val o = object { @Composable fun Show(c: @Composable () -> Unit) { c() } }; o.Show { println("content $n") }; o.Show { println("same") } }
 @Composable fun deeper(n: Int) { val o = object { @Composable fun Show() { val p = object { @Composable fun Deep() { println("deep $n") } }; p.Deep(); @Composable fun f() { println("f $n") }; f() } }; o.Show() }
+fun interface Convertible { @Composable fun Show(k: Int) }
+@Composable fun converted(n: Int) { val c = Convertible { k -> println("converted $k") }; c.Show(1); Convertible { println("captures $n") }.Show(1) }
+@Composable fun Taking(c: Convertible) { c.Show(2) }
+@Composable fun taken() { Taking { println("taken $it"); val o = object { @Composable fun Show() { println("in taken") } }; o.Show() } }
 enum class Entry : Shown { A { @Composable override fun Show(k: Int) { println("entry") } } }
 object Single : Shown { @Composable override fun Show(k: Int) { println("object") } }
 class Outer { inner class In : Shown { @Composable override fun Show(k: Int) { println("in") } }; companion object { @Composable fun Show(k: Int) { println("companion") } } }
 @Composable fun Screen() {
     val n = on.value
-    remembered(n).Show(1); ordinary(n).Show(1); local(n).Show(1); inner(n).Show(1); defaults(n).Show(); kept(n); early(n); content(n); deeper(n)
+    remembered(n).Show(1); ordinary(n).Show(1); local(n).Show(1); inner(n).Show(1); defaults(n).Show(); kept(n); early(n); content(n); deeper(n); converted(n); taken()
     val o = remember { Outer() }; Entry.A.Show(1); Single.Show(1); o.In().Show(1); Outer.Show(1)
 }
 fun main() { go() }

@@ -122,10 +122,8 @@ when its callers are written without the Go runtime:
 | [Variables of the process](../compiler/process/variables.blood) | Tables and type numbers | done |
 | Type numbers | Tables and type numbers | done |
 
-[go_left.py](../tools/go_left.py) counts what is left of Go in each package: the
-fields of records at offsets, interfaces, callbacks, `gen`, `typeid`, and
-`@overflow(wrap)`, which marks most translated functions. It doesn't count the
-need for memory. CI fails when a package gets more of them, unless others lose as many.
+[go_left.py](../tools/go_left.py) counts the uses of the Go runtime in each
+package. CI fails when a package gets more of them, unless others lose as many.
 
 ### Mechanical leftovers
 
@@ -263,7 +261,7 @@ Known limits outside both phases:
   takes 9.3 GB.
 - The code still uses the translated [memory model](RUNTIME.md), and the
   tests a few numbered callbacks. Blood 0.0.25 can't store a function
-  that reads this heap: a stored `fn(...)` can't use `arena.Memory` from around it
+  that reads this heap: a stored `fn(...)` can't use `rt.Go` from around it
   or open `std.Unsafe` or `rt.C` itself, and a C export can't be one. An enum
   with a case for each callback can, as in
   [Reread](../compiler/check/operator.blood). It takes the same 8 bytes, and
@@ -302,7 +300,7 @@ the declarations, describes each one to the rules and reports what they return.
 
 ### The checks that follow control flow
 
-Another 35,500 lines of `check` follow control flow, compute constants and handle
+Another 37,200 lines of `check` follow control flow, compute constants and handle
 classes and names inside expressions. They are rewritten the same way, with one
 or more pull requests for each row.
 
@@ -320,8 +318,9 @@ or more pull requests for each row.
 | 10 | `stmt` | 4,007 | yes |
 | 11 | `context`, `dsl`, `subtype` | 3,749 | yes |
 | 12 | `receiver` | 2,796 | yes, but for `takeTypes` and which member comes before a value, which #233 changes |
+| 13 | `expr` | 1,690 | yes |
 
-The other 110,500 lines resolve calls, types and expressions or belong to
+The other 108,800 lines resolve calls, types and expressions or belong to
 plugins. Calls and types are part of the new inference, step 2 above. The plugins
 move into packages of their own.
 
@@ -338,8 +337,8 @@ for the new one.
 | 4 | `intersect`, `warn_emptyinter` | yes, but for what the inference uses |
 | 5 | `delegatewant`, `resolvemisc` | yes |
 | 6 | `argmap`, `errorrecv`, `samecapt` | yes |
-| 7 | `pipeline`, `readiness`, `bodies`, `api` | |
-| 8 | `branches` | |
+| 7 | `pipeline`, `bodies`, `api`; `readiness` goes with the old inference | yes |
+| 8 | `branches` | yes, but for what the inference uses |
 
 ## Known gaps
 

@@ -909,7 +909,10 @@ def known(found, options):
 
 def check(case, text, binary, ours_only, runtime=None):
     """Return a list of differences from JetBrains."""
-    options = read(text)[0]
+    try:
+        options = read(text)[0]
+    except ValueError as error:
+        return [str(error)]
     expected = options.get("REJECT", options.get("UNSUPPORTED"))
     bugs = dict(bug.split(": ", 1) for bug in options.get(BUG, []))
     problems, reference, accepted, lines, printed = [], None, None, None, []

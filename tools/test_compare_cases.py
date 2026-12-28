@@ -58,6 +58,7 @@ class Cases(unittest.TestCase):
         for wrong in ("// OPTINOS: -x\n", "// REJECT: a\n// PRINTS: b\n", "// REJECT: a\n// ONLY OURS: b\n"):
             with self.assertRaises(ValueError):
                 compare_cases.read(wrong)
+            self.assertEqual(len(self.problems(wrong, [])), 1)
         self.assertEqual(compare_cases.read("// LIBRARY OPTIONS: -x\n// FILE: hidden/a.kt\na\n// FILE: lib/b.kt\nb\n// Note: c\n"),
                          ({"LIBRARY OPTIONS": "-x"}, {"hidden/a.kt": "a\n"}, {"lib/b.kt": "b\n// Note: c\n"}, {}))
 

@@ -285,6 +285,12 @@ program shows the cause.
 | 4 | `item?.let { with(it) { session.onClick() } }` for an `onClick: Session.() -> Unit` |
 | 5 | `debounce { if (it.isEmpty()) 0 else 300 }`, which has `@OverloadResolutionByLambdaReturnType` |
 
+**Parked: operators of numbers.** The branch `infer/operands` lets the engine choose the overload of
+`+`, `<`, `..` and the like for the calls and branches on their right, in `compiler/check/operands.blood`.
+Open there: its last fixes haven't run against kotlinc on random programs yet, and the choice of ordinary overloads,
+which was to follow, is only a sketch from before #214 (`3d5b0ad19` on `infer/calls-2`). What a part of step 2 hands
+back to the older rules has to have no type variable left, and what has been checked must not be opened again.
+
 ## Has to work before calls are connected
 
 These valid programs are refused. The old checker accepts those marked "main".

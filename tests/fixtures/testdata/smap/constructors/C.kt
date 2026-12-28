@@ -28,6 +28,8 @@ class Whole(val start: String = 1.let { "a$it" }) : Base(2.let { "b$it" }), Name
     constructor(n: Int) : this(7.let { "g$it$n" })
 }
 
+class DelegateFirst : Named by Made(2.let { "b$it" }), Base(1.let { "a$it" })
+
 enum class Entries(val text: String = 1.let { "a$it" }) {
     First(2.let { "b$it" }) {
         val own = 3.let { "c$it" }

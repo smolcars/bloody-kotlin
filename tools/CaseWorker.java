@@ -26,7 +26,7 @@ import javax.tools.JavaCompiler;
 import javax.tools.ToolProvider;
 
 /**
- * Persistent JVM worker for tools/proof/compilers.blood.
+ * Persistent JVM worker for the checks that compare programs.
  *
  * Modes:
  *   compile <kotlin-compiler.jar>

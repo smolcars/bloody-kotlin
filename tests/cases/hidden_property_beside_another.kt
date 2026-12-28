@@ -45,6 +45,28 @@ open class Child : Parent() {
 
 class Grandchild : Child()
 
+// Of several supertypes' properties, one stands for all: the first, a superclass's or the one of the most specific type.
+interface Hidden { @Deprecated("", level = DeprecationLevel.HIDDEN) val x: Int }
+interface Shown { val x: Int }
+open class Has(open val x: Int)
+class ShownFirst : Shown, Hidden { override val x = 1 }
+class OfSuperclass : Hidden, Has(2)
+interface HiddenText { @Deprecated("", level = DeprecationLevel.HIDDEN) val y: CharSequence }
+interface ShownText { val y: String }
+abstract class Specific : HiddenText, ShownText
+class IsSpecific : Specific() { override val y = "specific" }
+open class HasPrivate { @Deprecated("", level = DeprecationLevel.HIDDEN) private val x: Int = 3 }
+abstract class NotPrivate : HasPrivate(), Shown
+class IsNotPrivate : NotPrivate() { override val x = 4 }
+open class ForInt { context(_: Int) val z: String get() = "for Int" }
+class ForText : ForInt() {
+    @Deprecated("", level = DeprecationLevel.HIDDEN) context(_: String) val z: String get() = "for String"
+}
+val ForText.z: String get() = "extension"
+interface HiddenLater { val y: String }
+class ImplementsHidden : HiddenLater { @Deprecated("", level = DeprecationLevel.HIDDEN) override val y = "passed on" }
+class PassesOn(h: ImplementsHidden) : HiddenLater by h
+
 fun main() {
     println(First().read() + First().a)
     println(Second().read() + Second().a)
@@ -56,4 +78,6 @@ fun main() {
     println(Child().read() + with(Child()) { top } + with(Grandchild()) { top })
     println((Child() as Parent).top)
     println(with(Parent()) { top })
+    println("${ShownFirst().x} ${OfSuperclass().x} ${(IsNotPrivate() as NotPrivate).x}")
+    println((IsSpecific() as Specific).y + with(1) { ForText().z } + PassesOn(ImplementsHidden()).y)
 }

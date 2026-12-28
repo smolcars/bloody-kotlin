@@ -124,17 +124,32 @@ public class JS implements CharSequence {
 }
 // FILE: JL.java
 public class JL extends java.util.ArrayList<String> { public int size() { return 7; } }
+// FILE: JX.java
+public class JX extends N { }
 // FILE: Main.kt
 class E(override val message: String, override val cause: Throwable?) : JE()
 class S : JS() { override val length: Int get() = super.length + 1 }
 class L : JL() { override val size: Int get() = 9 }
-class N : Exception("n") { fun getMessage() = 5 }
+open class N : Exception("n") { open fun getMessage() = 5 }
+class M : N() { override fun getMessage() = 6 }
+class Q : JX()
+interface I { fun getMessage(): Int; fun getCause(): String }
+class X : Exception("x"), I { override fun getMessage() = 7; override fun getCause() = "c" }
+open class V : JE() { override var message: String? = "1" }
+class W : V()
+class Y : V() { override var message: String? = "2" }
+interface H { var message: String? }
+class Z : JE(), H { override var message: String? = null }
+open class P(m: MutableMap<String, Int>) : MutableMap<String, Int> by m { open fun values() = listOf(8) }
+class R : P(HashMap()) { override fun values() = listOf(9) }
 
 fun main() {
     val e: RuntimeException = E("e", Error("c")); println(e.message + e.cause?.message)
     val s: CharSequence = S(); println(s.length)
     val l: List<String> = L(); println(l.size)
-    println(N().getMessage()); println(N().message)
+    println(N().getMessage()); println(N().message); println(M().getMessage()); println(M().message)
+    println(JX().message); println(Q().message); val x = X(); println(x.message + x.getMessage() + x.getCause() + x.cause)
+    println(W().message + Y().message + Z().message); println(R().values()); println(R().values)
 }
 // CASE: accidental overrides of getters
 // NAMES:
@@ -151,3 +166,9 @@ val a4 = object : Exception() { fun getMessage() = "x" }
 open class KVar : Exception() { override var message: String? = "1" }
 class B1 : JVar()
 class B2 : JVar() { override var message: String? = "x" }
+class C1 : Exception() { val Message = "x" }
+// CASE: overrides of an exception's own function
+// NAMES:
+open class N : Exception() { open fun getMessage() = 5 }
+class M1 : N() { fun getMessage() = 6 }
+class M2 : N() { override fun getMessage() = "x" }

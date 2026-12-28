@@ -113,8 +113,8 @@ are left to them:
 
 - calls with a lambda, a callable reference or a collection literal in an argument, and
   calls inside a builder's lambda
-- calls that are an argument of an overloaded function. A direct operand of a number's
-  operator is solved, first as an `Int` and then as what the old checker expects
+- calls that are an argument of an overloaded function. The right side of a number's operator is
+  solved with the choice of the operator's overload, in [operands.blood](../compiler/check/operands.blood)
 - calls with type arguments, context arguments, `@NoInfer` or an argument that turns into a
   functional interface or a suspend function
 - a reified parameter that would be an intersection, which can be an error
@@ -131,7 +131,7 @@ a supertype that the inference has no word for, such as a raw one, and if `s` is
 the right of `s ?:`, where K2 knows that it is `null`. So does an argument that
 a call still infers its type variables from or chooses an overload by, the
 end of a lambda that gives such a variable its type, the
-right operand of an operator that can be overloaded and the left one of `in`. If every
+right operand of an operator of something else than a number and the left one of `in`. If every
 leaf of such a tree is a number, the inference still says which one it is. The old checker keeps such a call
 half solved in its own system. Its variables and constraints would have to be
 copied in and the solutions copied back, and a lambda is checked while its call
@@ -244,7 +244,7 @@ references, with operators on literals, 2 overloads, 3 callable references, 4 la
 5 overloads that a lambda decides, 6 builder inference, 7 the rest of the old inference goes.
 Each bug belongs to the last step it needs. A step's pull request says what became of its bugs.
 
-**`tests/generated/known.tsv`**, 70 programs. They were 69 when the engine was first compared
+**`tests/generated/known.tsv`**, 66 programs. They were 69 when the engine was first compared
 with them. Of the 68 that could be, 41 stayed wrong until calls are solved in the same
 system. The switch for branches changed the list a little since.
 
@@ -268,7 +268,7 @@ program shows the cause.
 | Step | Program |
 | --- | --- |
 | 1 or 4 | `with(o) { c.with(other) }` for an `o: Over<*>` |
-| 2 | `l + none()!!` for a `Long`: accepted here, but kotlinc can't infer the `T`. `l + (if (c) head(listOf(l, 300)) else 1!!)` is refused here |
+| 2 | `ul + (if (c) 1u!! else ul)` for a `ULong`: refused here. Only the operators of signed numbers are chosen with their operand |
 | 2 | `return (when (d) { true -> 1u!!; false -> null.orSo(ub) })!!` for an `Any?`, and `typed(same(1u, -(-(127))))` in such a tree: a branch ends in a generic call where a type is expected |
 | 2 | `listOf(long ?: if (yes) 1.5 else id(1))` for a `Long?`: the `1` becomes a `Long` here, but an `Int` with a function that has no overloads |
 | 2 | `two(1u + 1u, 3)` for a `two(a: T, b: T)`: accepted here |

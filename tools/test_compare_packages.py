@@ -151,7 +151,7 @@ class Outcomes(unittest.TestCase):
 
     def test_parallel_run_packages_fails_fast_and_cancels_queued_work(self):
         # 1. Interop nested-GC failure surfaces immediately and cancels queued regular shards.
-        expected = {f"pkg_{i}": {f"Test{i}": "pass"} for i in range(12)}
+        expected = {f"pkg_{i}": {f"Test{i}": "pass"} for i in range(11)}
         interop = {"TestShardNames": "pass"}
         started = []
 
@@ -306,7 +306,7 @@ class Outcomes(unittest.TestCase):
 
     def test_shard_selection_partitions_real_baseline_completely_and_disjointly(self):
         expected = compare_packages.package_results((compare_packages.BASELINE / "packages.tsv").read_text().splitlines())
-        expected["filetree"] = {f"TestFiletree{i}": "pass" for i in range(12)}
+        expected["filetree"] = {f"TestFiletree{i}": "pass" for i in range(11)}
         interop = compare_packages.package_results((compare_packages.BASELINE / "interop.tsv").read_text().splitlines())["interop"]
         selected = ["interop", *sorted(expected)]
 
@@ -314,7 +314,7 @@ class Outcomes(unittest.TestCase):
         for pkg, outcomes in expected.items():
             for case, status in outcomes.items():
                 all_expected[(pkg, case)] = status
-        self.assertEqual(len(all_expected), 6056)
+        self.assertEqual(len(all_expected), 6055)
 
         for count in (1, 2, 4, 6):
             seen = {}

@@ -97,6 +97,10 @@ data class E(val x: Int) : Copied<Int>
 data class F(val x: Int) : Copied<Any>
 data class G(val x: String) : WithBody
 data class H(val x: Int) : Final()
+interface FinalToo { final fun component1(): Int = 1; final fun f() {}; private fun g() {} }
+abstract class BesideIt : FinalToo
+data class H2(val x: Int) : FinalToo
+data class H3(val x: Int) : BesideIt() { override fun f() {}; fun g() {} }
 data class I(val x: String, val to: Of<Int>) : Of<Int> by to
 data class Fine<T : CharSequence>(val x: T) : Of<T>
 fun main() {

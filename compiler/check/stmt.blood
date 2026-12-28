@@ -454,7 +454,7 @@ pub fn CheckerPtr.stmt(c: check.CheckerPtr, s: rt.Iface, valueUsed: bool, want: 
             }
             let elem = types.IntType.get_()
             // A builder's variable is fixed on demand (see fixedStub).
-            let t = c.fixedStub(c.rangeExpr(s.Range()))
+            let t = c.unstableRange(s.Range(), c.fixedStub(c.rangeExpr(s.Range())))
             if t.K != types.Range {
                 elem = c.forIterator(s, t)
                 let t13_ = c.iteratorNarrows(s)
@@ -503,6 +503,37 @@ pub fn CheckerPtr.stmt(c: check.CheckerPtr, s: rt.Iface, valueUsed: bool, want: 
         _ => {}
     }
     return types.UnitType.get_()
+}
+
+/// The type a for loop takes its range `x` of type `t` as: not null if a smart cast says so, also
+/// one of a property or a captured var that may change. K2 reports such a smart cast elsewhere, but
+/// not here, where the loop reads the range once. One to another type breaks K2's own code
+/// generation, so it stays an error here.
+fn CheckerPtr.unstableRange(c: check.CheckerPtr, x: rt.Iface, t: types.Type) -> types.Type needs { rt.Go } {
+    rt.gc_enter()
+    defer { rt.gc_leave() }
+    let (id, isID) = syntax.IdentPtr.narrow(x)
+    let (m, isMember) = syntax.MemberPtr.narrow(x)
+    if (!isID && !isMember) || t.K == types.Invalid || !types.MayBeNull(t) {
+        return t
+    }
+    let (w, ok) = if isID { c.unstableCasts().get2(id) } else { (types.Type {}, false) }
+    if !ok {
+        let (k, found) = c.shadowKeyOf(x)
+        if !found {
+            return t
+        }
+        w = k.t
+    }
+    if !types.Type.same(w, t.NonNull()) {
+        return t
+    }
+    let read = if isID { id.Member() } else { m }
+    if !read.is_nil() {
+        read.set_T(w)
+    }
+    gen.m_SetType(x, w)
+    return w
 }
 
 // stmtJumps reports whether a statement always jumps, though its type
@@ -1492,6 +1523,13 @@ pub fn CheckerPtr.assign(c: check.CheckerPtr, s: syntax.AssignPtr) needs { rt.Go
                 vt = c.mismatchAssignedType(v, vt)
             }
             c.assignedVar(v, vt, true)
+            let (kt, kept) = c.loopKept().get2(v)
+            let nt = c.r#scope().narrowed(v)
+            if kept && c.errs().len() == n && !c.subtype(nt, kt) {
+                // The x = x op v of an x op= v or x++ in a loop that keeps
+                // v smart cast to kt for its whole body (see loopVars).
+                c.errorf(s.P(), rt.text("UNRESOLVED_REFERENCE"), rt.text("smart cast to '%s' is impossible, because '%s' is a local variable that the loop changes to %s"), rt.slice_at<rt.Iface>(frame_.at + 7, [bridge.kotlin_type(kt), bridge.text(v.Name()), bridge.kotlin_type(nt)]))
+            }
             c.assignedNested(v, vt)
             c.assignChecked(s, vt)
             if (c.r#scope().vars().index_of(v, { a, b => a == b }) >= 0) {
@@ -1528,14 +1566,6 @@ pub fn CheckerPtr.assign(c: check.CheckerPtr, s: syntax.AssignPtr) needs { rt.Go
         if !v.is_nil() {
             c.assignChecked(s, c.r#scope().narrowed(v))
         }
-        let (kt, ok) = c.loopKept().get2(v)
-        if !v.is_nil() && ok && c.errs().len() == n {
-            // A loop around kept v smart cast to kt for its whole body.
-            let t = c.r#scope().narrowed(v)
-            if !types.Type.same(t, kt) {
-                c.errorf(s.P(), rt.text("UNRESOLVED_REFERENCE"), rt.text("smart cast to '%s' is impossible, because '%s' is a local variable that the loop changes to %s"), rt.slice_at<rt.Iface>(frame_.at + 7, [bridge.kotlin_type(kt), bridge.text(v.Name()), bridge.kotlin_type(t)]))
-            }
-        }
         return
     }
     // A smart cast also applies to a val: x.plusAssign(v) mutates
@@ -1546,10 +1576,6 @@ pub fn CheckerPtr.assign(c: check.CheckerPtr, s: syntax.AssignPtr) needs { rt.Go
         id.set_P(gen.m_Pos(s.Target()))
         recv = rt.Iface { t: typeid.T_syntax_CheckedPtr, d: check.checked(id.as_node(), c.expr(id.as_node(), check.noWant.get_())).h.to_u64() }
         rt_ = gen.m_Type(recv)
-    }
-    if !v.is_nil() {
-        c.assignedNested(v, v.Type())
-        c.assignChecked(s, v.Type())
     }
     if (!check.builtinOperand(tt)) || check.classBound(tt) || c.assignExt(tt, s) {
         // x += v may call x.plusAssign(v), also on a val or a var whose
@@ -1567,12 +1593,20 @@ pub fn CheckerPtr.assign(c: check.CheckerPtr, s: syntax.AssignPtr) needs { rt.Go
         if !v.is_nil() {
             want = v.Type()
         }
-        if (!c.compoundOp(s, tt, want, mutable, recv, rt_, dropped)) && !v.is_nil() {
+        let known = c.compoundOp(s, tt, want, mutable, recv, rt_, dropped)
+        if v.is_nil() {
+        } else if known {
+            c.assignChecked(s, c.r#scope().narrowed(v))
+        } else {
+            c.assignedNested(v, v.Type())
+            c.assignChecked(s, v.Type())
             c.reset(rt.slice_at<types.VarSymPtr>(frame_.at + 13, [v]))
         }
         return
     }
     if !v.is_nil() {
+        c.assignedNested(v, v.Type())
+        c.assignChecked(s, v.Type())
         rt.defer_call(rt.Func.of(490, rt.Ptr.new<(check.CheckerPtr, rt.Slice<types.VarSymPtr>)>((c, rt.slice_at<types.VarSymPtr>(frame_.at + 14, [v]))).h))
     }
     if c.opProperty(s.Target(), tt, check.operator_function(s.Op()), rt.slice_of<rt.Iface>([s.Value()])) {
@@ -1847,7 +1881,8 @@ pub fn CheckerPtr.forIterator(c: check.CheckerPtr, s: syntax.ForPtr, t: types.Ty
     if iter.is_nil() && c.isMap(t) {
         // A map is iterated through its entries: Map.iterator() is an
         // inline-only extension.
-        let m = syntax.MemberPtr.new_(syntax.Member { X: s.Range(), Name: rt.text("entries") })
+        // Checked, so that a smart cast that only the loop may use isn't reported (see unstableRange).
+        let m = syntax.MemberPtr.new_(syntax.Member { X: check.checked(s.Range(), t).as_node(), Name: rt.text("entries") })
         m.set_P(gen.m_Pos(s.Range()))
         let et = c.expr(m.as_node(), check.noWant.get_())
         if et.K != types.Invalid {
@@ -3830,7 +3865,11 @@ pub fn CheckerPtr_condVal_stable(c: check.CheckerPtr, ns: rt.Slice<check.Narrow>
     let out: rt.Slice<check.Narrow> = rt.Slice<check.Narrow> {}
     for index in 0i64..ns.len() {
         let k = ns.at(index)
-        if ((!k.sym.Mutable()) && (k.recv.is_nil() || (!k.recv.Mutable()))) || (k.recv.is_nil() && check.isVar(k.sym) && c.aliasable(k)) {
+        let own = k.recv.is_nil() && check.isVar(k.sym)
+        // Of a var that the lambda it is in assigns too, that it isn't null
+        // or is of a type: a read says whether the smart cast is stable.
+        let positive = own && (!k.onlyNot) && k.not.is_nil() && k.t.K != types.Invalid && !types.MayBeNull(k.t)
+        if ((!k.sym.Mutable()) && (k.recv.is_nil() || (!k.recv.Mutable()))) || (own && c.aliasable(k)) || (positive && c.varStable(k.sym, types.Type {})) {
             out = out.push(k)
         }
     }

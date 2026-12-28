@@ -39,6 +39,24 @@ fun ranges(c: Boolean) {
     println((if (c) bound(1) else bound(2)) in 1L..3L)
 }
 
+// Only another Char ends a range of them, so that the call is one.
+@Suppress("UNCHECKED_CAST")
+fun <T> read(x: Any): T? = x as T?
+
+fun characters(last: Char) {
+    for (each in 'a'..read(last)!!) print(each)
+    for (each in 'e' downTo read(last)!!) print(each)
+    for (each in 'a' until read(last)!!) print(each)
+    for (each in 'a'.rangeTo(read(last)!!)) print(each)
+    println('b' in 'a'..(read(last) ?: 'b'))
+}
+
+fun branchesAsBounds(c: Boolean) {
+    for (each in 1..(if (c) read(3)!! else 4)) print(each)
+    for (each in 3 downTo (read(1) ?: read(2)!!)) print(each)
+    println(5 in 1..(read(4) ?: 6))
+}
+
 fun main() {
     val c = "".isEmpty()
     val int = 3
@@ -49,4 +67,6 @@ fun main() {
     println(long in (if (c) longs.getOrNull(9) ?: -3 else 1)..9L)
     several(c, long, 3)
     ranges(c)
+    characters('c')
+    branchesAsBounds(c)
 }

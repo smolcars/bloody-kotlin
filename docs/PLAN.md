@@ -309,6 +309,8 @@ that returns one. None has a fix planned yet.
 - What a Java class or function gives for a type parameter that can be null, where no
   null fits: `fun <U> f(b: Box<U>): Any = b.get()` for a Java `class Box<T>`. The `U!`
   can be null for kotlinc, so it refuses this. For a `Box<String?>` ours does too.
+- `wait()`, `notify()`, `notifyAll()`, `getClass()`, `clone()` and `finalize()` on an `Any`.
+  `Any` and Java's `Object` are one class for ours, so it takes Java's members for both.
 - Metro: `@ContributesIntoSet` on a class that has no constructor to inject.
 - Compose: a composable call inside `runCatching { }`.
 - Compose: a `@Composable operator fun setValue`.

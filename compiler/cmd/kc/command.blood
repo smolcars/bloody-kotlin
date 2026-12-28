@@ -1,0 +1,222 @@
+namespace cmd.kc
+
+/// What the arguments ask for.
+priv struct Command {
+    options: driver.Options
+    sources: rt.Slice<rt.Str>
+    style: Style
+    warnings_fail: bool
+    /// Files to write, if the paths are not empty.
+    cpu_profile: Vec<u8>
+    memory_profile: Vec<u8>
+}
+
+/// Why there is nothing to compile: the exit code and the messages.
+priv struct Refusal { code: i64, message: Vec<u8> }
+
+priv fn refusal(message: str) -> Refusal { Refusal { code: 2, message: std.bytes.of_str("kc: $message\n") } }
+
+/// For several errors, or for none.
+priv fn refuse(errors: [str]) fails { Refusal } {
+    if errors.is_empty() { return }
+    fail Refusal { code: 2, message: std.bytes.of_str(std.text.join(["kc: error: $error\n" for error in errors], "")) }
+}
+
+/// Reads the arguments, and says what kc warns of.
+priv fn read(all: [Vec<u8>], libraries: driver.LibrariesPtr, mut said: Vec<u8>) -> Command needs { rt.Go } fails { Refusal } {
+    let expanded = with_files(all)?
+    // The parser would take these for options with a value.
+    let internal = [argument.clone() for argument in expanded if is_internal(argument)]
+    let arguments = [argument.clone() for argument in expanded if !is_internal(argument)]
+    let fragments = driver.FragmentArgsPtr.new_(driver.FragmentArgs {})
+    let flags = flags()
+    let given = match flags.parse(texts(arguments), { name, value => problem(name, value, fragments) }) {
+        .Parsed(given) => given
+        .Help(text) | .Invalid(text) => fail Refusal { code: 2, message: std.bytes.of_str(text) }
+    }
+    if given.taken == arguments.len() { fail Refusal { code: 2, message: std.bytes.of_str(flags.usage()) } }
+    let sources = sources(arguments[given.taken..])?
+    let options = driver.Options {
+        Jobs: given.number("j")
+        Timing: given.on("time")
+        OutDir: rt.Str.copy_bytes(given.path(["d"], arguments))
+        ClassPath: folders(given.path(["cp", "classpath"], arguments))
+        FriendPaths: folders(given.path(["friend-paths"], arguments))
+        BuildClassPath: folders(given.path(["build-cp"], arguments))
+        JavaTypes: true
+        JDKHome: rt.Str.copy_bytes(given.path(["jdk-home"], arguments))
+        NoJDK: given.on("no-jdk")
+        ModuleName: rt.Str.of(given.text("module-name"))
+        JavaParameters: given.on("java-parameters")
+        Parcelize: given.on("parcelize")
+        Serialization: given.on("serialization")
+        Compose: given.on("compose")
+        Metro: given.on("metro")
+        MetroOptions: rt.Map.make<rt.Str, rt.Str>(0)
+        Debug: given.on("Xdebug")
+        InlineScopes: given.on("Xuse-inline-scopes-numbers")
+        OptIns: shared(given.all("opt-in"))
+        ExtraWarnings: given.on("Wextra")
+        ExperimentalWarnings: given.on("Xuse-fir-experimental-checkers")
+        ConsistentCopyVisibility: given.on("Xconsistent-data-class-copy-visibility")
+        NoWarn: given.on("nowarn")
+        Lenient: given.on("XXlenient-mode")
+        SeparateKmp: given.on("Xseparate-kmp-compilation")
+        ExpectActualClasses: given.on("Xexpect-actual-classes")
+        JvmExposeBoxed: given.on("Xjvm-expose-boxed")
+        AllowKotlinPackage: given.on("Xallow-kotlin-package")
+        Libraries: libraries
+    }
+    let roots = given.path(["Xjava-source-roots"], arguments)
+    if !roots.is_empty() { options.JavaSourceRoots = rt.Str.split(rt.Str.copy_bytes(roots), rt.Str.of(",")) }
+    for value in given.all("Xescaping-functions") { options.EscapingFunctions = options.EscapingFunctions.push_all(shared(functions(value))) }
+    for option in given.all("P") {
+        match plugin_option(option) {
+            .ParcelAnnotation(name) => { options.ParcelAnnotations = options.ParcelAnnotations.push(rt.Str.of(name)) }
+            .FunctionKeys(on) => { options.FunctionKeyMeta = on }
+            .Metro(key, value) => options.MetroOptions.set(rt.Str.of(key), rt.Str.of(value))
+            .Wrong(_) => {}
+        }
+    }
+
+    match given.text("jvm-default") {
+        "enable" => { options.JVMDefaultCompat = true }
+        "disable" => { options.NoJVMDefault = true }
+        "no-compatibility" => {}
+        mode => fail refusal("unsupported -jvm-default=$mode: no-compatibility, enable or disable")
+    }
+    options.ExplicitAPI = api_mode(given, "Xexplicit-api")?
+    options.ExplicitReturnTypes = api_mode(given, "XXexplicit-return-types")?
+    let checker = given.text("Xreturn-value-checker")
+    let (return_values, known) = check.ParseReturnValueMode(rt.Str.of(checker))
+    if !known { fail refusal("unsupported -Xreturn-value-checker=$checker: check, full, disable or default") }
+    options.ReturnValues = return_values
+
+    let quiet = options.NoWarn
+    let features = language(given)
+    for argument in texts(internal) { features.add_internal(argument[INTERNAL.len()..argument.len()].clone()) }
+    let language = given.text("language-version")
+    if !language.is_empty() && !features.language_version(language) { refuse(["unsupported -language-version $language (2.2 to 2.5)"])? }
+    options.Features = features.finish()
+    options.MultiPlatform = langfeat.Set_On(options.Features, langfeat.MultiPlatformProjects)
+    refuse(features.errors)?
+    if !quiet { warn(features.warnings, mut said) }
+
+    read_nullness(given, mut options, mut said)?
+    options.APIVersion = rt.Str.of(api_version(given, language, quiet, mut said)?)
+    read_target(given, mut options, mut said)?
+
+    if options.ParcelAnnotations.len() > 0 && !options.Parcelize { fail refusal("additionalAnnotation requires -parcelize") }
+    if options.FunctionKeyMeta && !options.Compose { fail refusal("generateFunctionKeyMetaAnnotations requires -compose") }
+    let (parts, failure) = fragments.Fragments()
+    if !failure.is_nil() { refuse([gen.m_Error(failure).to_str()])? }
+    options.Fragments = parts
+    options.ListLost = given.on("features")
+
+    Command {
+        options: options
+        sources: sources
+        style: if options.ListLost { .Fields } else if given.on("Xrender-internal-diagnostic-names") { .Named } else { .Plain }
+        warnings_fail: given.on("Werror")
+        cpu_profile: given.path(["cpuprofile"], arguments)
+        memory_profile: given.path(["memprofile"], arguments)
+    }
+}
+
+priv const INTERNAL: str = "-XXLanguage:"
+
+priv fn is_internal(argument: [u8]) -> bool { argument.starts_with(INTERNAL) }
+
+priv fn texts(all: [Vec<u8>]) -> Vec<str> { [std.text.from_utf8_lossy(bytes) for bytes in all] }
+
+/// shortcut: texts as the driver and the checker take them, until those are native.
+priv fn shared(texts: [str]) -> rt.Slice<rt.Str> needs { rt.Go } { rt.slice_of<rt.Str>([rt.Str.of(text) for text in texts]) }
+
+priv fn folders(list: [u8]) -> rt.Slice<rt.Str> needs { rt.Go } {
+    if list.is_empty() { rt.Slice<rt.Str> {} } else { rt.paths.host().split_list(rt.Str.copy_bytes(list)) }
+}
+
+priv fn warn(warnings: [str], mut said: Vec<u8>) {
+    for warning in warnings { say(mut said, std.bytes.of_str("kc: warning: $warning")) }
+}
+
+/// The files that the arguments name, and the Kotlin files in the folders.
+priv fn sources(arguments: [Vec<u8>]) -> rt.Slice<rt.Str> needs { rt.Go } fails { Refusal } {
+    let found = rt.Slice<rt.Str> {}
+    for argument in arguments {
+        let files = disk.files(argument) catch { e => fail Refusal { code: 1, message: joined(e.message(), "\n") } }
+        for file in files {
+            if file == argument || file.view_of().ends_with(".kt") { found = found.push(rt.Str.copy_bytes(file)) }
+        }
+    }
+    if found.len() > 0 { return found }
+    let message = std.bytes.of_str("kc: no .kt files in")
+    for argument in arguments {
+        message.push(' ')
+        message.push_bytes(argument)
+    }
+    fail Refusal { code: 1, message: joined(message, "\n") }
+}
+
+priv fn joined(a: [u8], b: [u8]) -> Vec<u8> {
+    let whole = a.to_vec()
+    whole.push_bytes(b)
+    whole
+}
+
+priv fn api_mode(given: options.Given, name: str) -> u8 needs { rt.Go } fails { Refusal } {
+    let text = given.text(name)
+    let (mode, known) = check.ParseAPIMode(rt.Str.of(text))
+    if !known { fail refusal("unsupported -$name=$text: strict, warning or disable") }
+    mode
+}
+
+/// What to make of the annotations that say if a value of Java can be null.
+priv fn read_nullness(given: options.Given, mut settings: driver.Options, mut said: Vec<u8>) needs { rt.Go } fails { Refusal } {
+    let (jsr305, warnings, errors) = check.ParseJSR305(shared(given.all("Xjsr305")))
+    refuse(options.texts(errors))?
+    if !settings.NoWarn { warn(options.texts(warnings), mut said) }
+    settings.JSR305 = jsr305
+    let (level, errors) = check.ParseJSpecify(shared(given.all("Xjspecify-annotations")))
+    refuse(options.texts(errors))?
+    let (levels, errors) = check.ParseNullabilityAnnotations(shared(given.all("Xnullability-annotations")))
+    refuse(options.texts(errors))?
+    settings.NullabilityAnnotations = levels
+    // As kotlinc, which without an option for jSpecify finds its level in the one for all annotations.
+    settings.JSpecify = if given.has("Xjspecify-annotations") { level } else { check.NullabilityAnnotations_JSpecifyLevel(levels) }
+}
+
+/// The version of the library's API that the program may use: no later than the language.
+priv fn api_version(given: options.Given, language: str, quiet: bool, mut said: Vec<u8>) -> str needs { rt.Go } fails { Refusal } {
+    let version = given.text("api-version")
+    if version.is_empty() { version = language.clone() }
+    if version.is_empty() { return version }
+    let (warning, failure) = classfile.ParseAPIVersion(rt.Str.of(version))
+    if !failure.is_nil() { refuse([gen.m_Error(failure).to_str()])? }
+    if !language.is_empty() && classfile.LaterThan(rt.Str.of(version), rt.Str.of(language)) {
+        refuse(["-api-version ($version) cannot be greater than -language-version ($language)."])?
+    }
+    if !warning.is_empty() && !quiet { warn([warning.to_str()], mut said) }
+    version
+}
+
+/// The JVM that the class files are for, and what depends on it.
+priv fn read_target(given: options.Given, mut settings: driver.Options, mut said: Vec<u8>) needs { rt.Go } fails { Refusal } {
+    let target = given.text("jvm-target")
+    let release = read_release(given.text("Xjdk-release"), if given.has("jvm-target") { .Some(target.clone()) } else { .None })
+    refuse(release.errors)?
+    if release.target is .Some(own) { target = own.clone() }
+    let (major, known) = classfile.TargetMajor(rt.Str.of(target))
+    if !known { fail refusal("unsupported -jvm-target $target: 1.8, or 9 to 28") }
+    let concat = given.text("Xstring-concat")
+    let is_dynamic = match concat {
+        "indy-with-constants" | "indy" => true
+        "" | "inline" => false
+        _ => fail refusal("unsupported -Xstring-concat $concat: indy-with-constants, indy or inline")
+    }
+    // 53 is Java 9.
+    if major < 53 && is_dynamic && !settings.NoWarn { warn(["`-Xstring-concat=$concat` does nothing with JVM target `$target`."], mut said) }
+    settings.JDKRelease = release.number
+    settings.JVMTarget = rt.Str.of(target)
+    settings.StringConcat = rt.Str.of(concat)
+}

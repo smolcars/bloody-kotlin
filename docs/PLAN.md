@@ -336,7 +336,8 @@ that returns one. None has a fix planned yet.
   `actual fun h(k: (Int) -> Unit) {}`.
 - In Gradle builds, common code that uses something of the platform. The hook in
   `tools/apps/` doesn't pass the fragments of a multiplatform module on, so the
-  common code isn't checked on its own.
+  common code isn't checked on its own. For the same reason, platform code may
+  use annotations that only common code can, such as `@ThreadLocal`.
 - `Inner` in a Java class that extends a Kotlin `KBase`, where the superclass of
   `KBase` is an alias of `Outer<String>`. Inside a class that extends
   `Outer<Integer>`, ours takes it as `Outer<Integer>.Inner`, so `val n: Int =

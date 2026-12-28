@@ -13,7 +13,7 @@ abstract class Q : kotlinx.parcelize.Parceler<Int>
 
 @Parcelize
 // CASE: ignored constructor property
-// REJECT: an ignored parcel property needs a default value
+// UNSUPPORTED: an ignored parcel property needs a default value
 class A(@kotlinx.parcelize.IgnoredOnParcel val number: Int) : Parcelable
 // CASE: value class
 // REJECT: parcelize can't write a property of type V
@@ -42,10 +42,10 @@ class A(val x: List<@kotlinx.parcelize.DataClass Pair<Int, Int>>) : Parcelable
 // REJECT: parcelize can't write a property of type Any
 class A<T>(val x: T) : Parcelable
 // CASE: list as a bound
-// REJECT: parcelize can't write a property of type L
+// UNSUPPORTED: parcelize can't write a property of type L
 class A<L : List<String>>(val x: L) : Parcelable
 // CASE: raw map as a bound
-// REJECT: parcelize can't write a property of type L
+// UNSUPPORTED: parcelize can't write a property of type L
 class A<T, L : Map<String, T>>(val x: @kotlinx.parcelize.RawValue L) : Parcelable
 // CASE: companion Parceler of another class
 // UNSUPPORTED: a Parceler companion object of String, not A, is not supported
@@ -65,3 +65,7 @@ class A(val x: @kotlinx.parcelize.WriteWith<Q> Int) : Parcelable
 // CASE: parameter that is no property
 // REJECT: 'Parcelable' constructor parameter should be 'val' or 'var'
 class A(val x: Int, y: Int) : Parcelable
+// CASE: two Parcelers of one type
+// REJECT: @TypeParceler for Int twice
+@kotlinx.parcelize.TypeParceler<Int, P>() @kotlinx.parcelize.TypeParceler<Int, P>()
+class A(val x: Int) : Parcelable

@@ -33,16 +33,17 @@ JAVA = """class A {
 COMPOSE = {"androidx/compose/runtime/Composable.java": "package androidx.compose.runtime; public @interface Composable {}",
            "androidx/compose/runtime/internal/StabilityInferred.java": "package androidx.compose.runtime.internal; public @interface StabilityInferred { int parameters(); }",
            "androidx/compose/runtime/internal/FunctionKeyMeta.java":
-               "package androidx.compose.runtime.internal; public @interface FunctionKeyMeta { int key(); int startOffset(); int endOffset(); }",
+               "package androidx.compose.runtime.internal; import java.lang.annotation.*; @Retention(RetentionPolicy.RUNTIME) public @interface FunctionKeyMeta { int key(); int startOffset(); int endOffset(); }",
            "b/B.java": "package b; public class B { public static int $stable = 0; }",
+           "androidx/compose/runtime/Composer.java": "package androidx.compose.runtime; public interface Composer { void startRestartGroup(int key); }",
            "a/A.java": """package a;
 import androidx.compose.runtime.*;
 import androidx.compose.runtime.internal.*;
 @StabilityInferred(parameters = 1) class A {
     static final int $stable = b.B.$stable | 8;
     static final int one = 1;
-    @Composable @FunctionKeyMeta(key = 123456, startOffset = 7, endOffset = 9) void f(int... n) { startRestartGroup(123456); }
-    void startRestartGroup(int key) {}
+    @Composable @FunctionKeyMeta(key = 123456, startOffset = 7, endOffset = 9) void f(int... n) { composer.startRestartGroup(123456); }
+    static Composer composer;
 }
 """}
 SMAP = """SMAP
@@ -193,8 +194,8 @@ class ComposeClasses(unittest.TestCase):
         self.assertEqual(ClassFile((reference / "a/A.class").read_bytes()).value("$stable"), [(178, "b/B", "$stable"), b"\x10\x08", b"\x80"])
         self.assertEqual(compare_shapes(self.compiled(), reference), [])
         for old, new, got, want in (("| 8", "| 4", "$stable = ", "$stable = "), ("b.B.$stable | 8", "8", "$stable = ", "$stable = "), ("parameters = 1", "parameters = 2", "stability", "stability"),
-                                    ("@Composable ", "", "f ([I)V internal/FunctionKeyMeta varargs", "f ([I)V Composable internal/FunctionKeyMeta varargs"),
-                                    ("int... n", "int[] n", "f ([I)V Composable internal/FunctionKeyMeta", "f ([I)V Composable internal/FunctionKeyMeta varargs")):
+                                    ("@Composable ", "", "f ([I)V Visible internal/FunctionKeyMeta varargs", "f ([I)V Visible internal/FunctionKeyMeta Invisible Composable varargs"),
+                                    ("int... n", "int[] n", "f ([I)V Visible internal/FunctionKeyMeta Invisible Composable", "f ([I)V Visible internal/FunctionKeyMeta Invisible Composable varargs")):
             with self.subTest(new):
                 problem, = compare_shapes(self.compiled(old, new), reference)
                 self.assertIn(got, problem.partition(" instead of ")[0])
@@ -204,14 +205,15 @@ class ComposeClasses(unittest.TestCase):
 
     def test_function_keys(self):
         want = function_keys(self.compiled())
-        self.assertEqual(want, {("a/A.f", 7): 9})
+        self.assertEqual(want, {("a/A.f", 7, 9, 1): 1})
         self.assertEqual(compare_function_keys(want, want, []), [])
-        self.assertEqual(compare_function_keys({("a/A.f", 7): 8}, want, []), ["a/A.f at 7 has 8 instead of 9"])
+        for got, wrong in (({}, 1), ({("a/A.f", 7, 8, 1): 1}, 2), ({("a/A.f", 7, 9, 1): 2}, 1), ({("a/A.f", 7, 9, 0): 1}, 1), ({("a/A.f", 7, 9, 2): 1}, 0)):
+            self.assertEqual(len(compare_function_keys(got, want, [])), wrong)
         with self.assertRaises(ValueError):
             function_keys(self.compiled("Group(123456)", "Group(123457)"))
         # Two units of UTF-16 are before the lambda.
         for start, end, name, wrong in ((2, 5, "a/A.g$lambda$0", 0), (1, 4, "a/A.g$lambda$0", 1), (2, 5, "a/A.g", 1)):
-            self.assertEqual(len(compare_function_keys({**want, (name, start): end}, want, ["\U0001f600{ }"])), wrong)
+            self.assertEqual(len(compare_function_keys({**want, (name, start, end, 0): 1}, want, ["\U0001f600{ }"])), wrong)
 
 
 class Programs(unittest.TestCase):

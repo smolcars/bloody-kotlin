@@ -174,8 +174,8 @@ def attributes(r, pool):
     return found
 
 
-def annotations(found, pool):
-    """The type of each annotation, whether or not it is there at run time, with its values by name. A constant is what the pool has."""
+def annotations(found, pool, kinds=("Visible", "Invisible")):
+    """The type of each annotation, visible at run time or not, with its values by name. A constant is what the pool has."""
     r = None
 
     def value():
@@ -192,7 +192,7 @@ def annotations(found, pool):
         return pool[r.u2()], {pool[r.u2()]: value() for _ in range(r.u2())}
 
     every = []
-    for name in ("RuntimeVisibleAnnotations", "RuntimeInvisibleAnnotations"):
+    for name in (f"Runtime{kind}Annotations" for kind in kinds):
         if name in found:
             r = Reader(found[name])
             every += [annotation() for _ in range(r.u2())]

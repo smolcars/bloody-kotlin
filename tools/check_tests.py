@@ -14,7 +14,7 @@ from apps.artifacts import ROOT, git
 from compare_packages import package_results
 
 LISTS = ("tests/baseline/packages.tsv", "tests/baseline/interop.tsv")
-# Each file or folder in one of these is a program, or belongs to the one that has its name.
+# Each file in one of these, or in a folder there, is a program or part of one, or belongs to the one that has its name.
 FOLDERS = ("tests/cases", "tests/fixtures/checks", "tests/fixtures/testdata/*")
 REMOVED = ROOT / "tests/baseline/removed.tsv"
 
@@ -25,12 +25,12 @@ def expected(texts):
 
 
 def programs(files):
-    """The programs that files belong to, as tests that pass."""
+    """The programs and their parts that files are or belong to, as tests that pass."""
     found = {}
     for file in map(PurePosixPath, files):
         for path in (file, *file.parents):
             if any(path.parent.match(folder) and len(path.parts) == folder.count("/") + 2 for folder in FOLDERS):
-                found[str(path.parent), path.stem] = "pass"
+                found[str(path.parent), str(file.relative_to(path.parent).with_suffix(""))] = "pass"
     return found
 
 

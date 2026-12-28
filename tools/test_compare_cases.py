@@ -23,11 +23,18 @@ class Cases(unittest.TestCase):
         self.assertEqual(len(self.problems("fun main() {}\n", broken)), 1)
 
     def test_rejection_needs_the_message(self):
-        both = [((None, "jetbrains"), False, "other words"), ((None, "ours"), False, "bad: no x")]
+        both = [((None, "jetbrains"), False, "a.kt:3:1: error: other words"), ((None, "ours"), False, "a.kt:3:7: bad: no x")]
         self.assertEqual(self.problems("// REJECT: no x\nfun main() {}\n", both), [])
         self.assertEqual(len(self.problems("// REJECT: no y\nfun main() {}\n", both)), 1)
         self.assertEqual(self.problems("// REJECT: no x\n// REJECT: bad\nfun main() {}\n", both), [])
         self.assertEqual(len(self.problems("// REJECT: no x\n// REJECT: no y\nfun main() {}\n", both)), 1)
+        reasons = "// REJECT: no x\n// OTHER LINES: why\nfun main() {}\n"
+        self.assertEqual(len(self.problems(reasons, both)), 1)
+        for said, wrong in (("a.kt:4:1: bad: no x", 1), ("a.kt:3:1: bad: no x\na.kt:4:1: worse", 1), ("a.kt:2:1: warning: x\na.kt:3:1: no x", 0), ("a.kt:3:1: kc can't do no x", 1)):
+            self.assertEqual(len(self.problems("// REJECT: no x\nfun main() {}\n", [both[0], ((None, "ours"), False, said)])), wrong)
+        self.assertEqual(self.problems(reasons, [both[0], ((None, "ours"), False, "a.kt:4:1: no x")]), [])
+        for compiled, said in ((True, "exit 0\n"), (False, "exception: a crash")):
+            self.assertEqual(len(self.problems("// REJECT: no x\nfun main() {}\n", [((None, "jetbrains"), compiled, said)])), 1)
 
     def test_several_cases_in_a_file(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -35,9 +42,11 @@ class Cases(unittest.TestCase):
             path.write_text("// PLUGIN: metro\nimport x\n// CASE: one two\n// REJECT: bad\nval a = b\n// CASE: three\nval c = 1\n")
             found = compare_cases.cases(path)
             self.assertEqual(found, {"a/one two": "// PLUGIN: metro\nimport x\n// REJECT: bad\nval a = b\n", "a/three": "// PLUGIN: metro\nimport x\nval c = 1\n"})
-            self.assertEqual(compare_cases.read(found["a/one two"]), ({"PLUGIN": "metro", "REJECT": ["bad"]}, {}, {"Main.kt": "import x\nval a = b\n"}))
+            self.assertEqual(compare_cases.read(found["a/one two"]), ({"PLUGIN": "metro", "REJECT": ["bad"]}, {}, {}, {"Main.kt": "import x\nval a = b\n"}))
             path.write_text("val a = 1\n")
             self.assertEqual(compare_cases.cases(path), {"a": "val a = 1\n"})
+            path.write_text("// CASE: b\nval a = 1\n// CASE: c")
+            self.assertEqual(list(compare_cases.cases(path)), ["a/b", "a/c"])
             path.write_text("// CASE: b\nval a = 1\n// CASE: b\n")
             with self.assertRaises(ValueError):
                 compare_cases.cases(path)
@@ -45,8 +54,19 @@ class Cases(unittest.TestCase):
         for text, wrong in ((error, 0), ("/tmp/Main.kt:1:1: warning: unused\n" + error, 0), (error + error.replace("bad", "worse"), 1), (error + ":0:0: worse", 1)):
             self.assertEqual(len(self.problems(found["a/one two"], [((None, "ours"), False, text)], "a/one two")), wrong)
 
+    def test_headers(self):
+        for wrong in ("// OPTINOS: -x\n", "// REJECT: a\n// PRINTS: b\n"):
+            with self.assertRaises(ValueError):
+                compare_cases.read(wrong)
+        self.assertEqual(compare_cases.read("// LIBRARY OPTIONS: -x\n// FILE: hidden/a.kt\na\n// FILE: lib/b.kt\nb\n// Note: c\n"),
+                         ({"LIBRARY OPTIONS": "-x"}, {"hidden/a.kt": "a\n"}, {"lib/b.kt": "b\n// Note: c\n"}, {}))
+
     def test_only_ours_refuses_what_it_cannot_do(self):
         text = "// UNSUPPORTED: kc can't\nfun main() {}\n"
+        for said, wrong in (("exception: a crash", 0), ("a.kt:1:1: error: bad", 1)):
+            self.assertEqual(len(self.problems(text, [((None, "jetbrains"), False, said)])), wrong)
+        for said, wrong in (("exit 0\nb\n", 0), ("exit 0\na\n", 1)):
+            self.assertEqual(len(self.problems("// PRINTS: a\nfun main() {}\n", [((None, "jetbrains"), True, said)])), wrong)
         self.assertEqual(self.problems(text, [((None, "ours"), False, "kc can't do it")]), [])
         for refused, said in ((True, "kc can't do it"), (False, "no")):
             self.assertEqual(len(self.problems(text, [((None, "ours"), refused, said)])), 1)

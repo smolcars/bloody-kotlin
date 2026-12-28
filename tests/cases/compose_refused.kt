@@ -176,7 +176,7 @@ import androidx.compose.runtime.Composable
 
 abstract class C : @Composable () -> Unit
 // CASE: unrelated SAM param
-// UNSUPPORTED: lambdas converted to fun interfaces with composable functions that declare parameter types other than the function's or their supertypes are not supported
+// REJECT: lambdas converted to fun interfaces with composable functions that declare parameter types other than the function's or their supertypes are not supported
 import androidx.compose.runtime.Composable
 
 fun interface P { @Composable fun p(x: Pair<Int, Int>): Int }

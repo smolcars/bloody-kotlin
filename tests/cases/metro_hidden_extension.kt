@@ -1,13 +1,13 @@
 // PLUGIN: metro
 // LIBRARY: metro
-// FILE: lib/Engine.kt
-package hidden
+// FILE: hidden/Engine.kt
+package engine
 interface Marker
 class Engine(val size: Int)
 class Handle(val id: Int)
 // FILE: lib/Session.kt
 package feature
-import hidden.*
+import engine.*
 import dev.zacsweers.metro.*
 abstract class SessionScope private constructor()
 interface PublicApi { fun size(): Int }
@@ -46,7 +46,7 @@ fun main() {
     check(extra(session) == 9)
 }
 // CASE: use
-// REJECT: cannot access 'hidden.Marker'
+// REJECT: cannot access 'engine.Marker'
 import feature.*
 import dev.zacsweers.metro.*
 @DependencyGraph(AppScope::class) interface AnotherRoot

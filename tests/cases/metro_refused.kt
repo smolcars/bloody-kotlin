@@ -65,6 +65,7 @@ fun g() = createDynamicGraph<G>(C())
 @DependencyGraph interface G { val s: S }
 // CASE: provides in an abstract container
 // REJECT: abstract binding containers cannot contain @Provides callables ('C' is an interface)
+// OTHER LINES: ours reports the graph that uses the container
 @BindingContainer interface C { @Provides fun s(): String = "" }
 @DependencyGraph(bindingContainers = [C::class]) interface G { val s: String }
 // CASE: callbacks of a graph that isn't closeable
@@ -159,6 +160,7 @@ interface Svc<T>
 @Inject class A
 // CASE: map key on a function
 // REJECT: not applicable to target
+// OTHER LINES: JetBrains' also refuses the targets of the map key
 @MapKey
 @Target(AnnotationTarget.CLASS)
 annotation class Label(val value: String)

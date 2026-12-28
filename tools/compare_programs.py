@@ -33,7 +33,7 @@ import tempfile
 import traceback
 
 from apps.artifacts import ROOT, verified_origin, workspace
-from classfile import BRIDGE, SYNTHETIC, VARARGS, ClassFile
+from classfile import BRIDGE, SYNTHETIC, VARARGS, ClassFile, annotations
 from compare_cases import PLUGINS, CaseRuntime
 from kotlin_tests import File, facade
 
@@ -66,14 +66,18 @@ class PluginProgram:
     options: tuple = ()
     # Whether its classes need the members that kotlinc's have.
     shapes: bool = False
+    # Whether X.out has what it prints. Otherwise it has to print the same as when kotlinc compiles what ours does.
+    recorded: bool = True
 
 
+# How a module is compiled that may not need the library that the app uses.
+AGAINST_APP = "jetbrains against the app"
 ANDROID = {"java": JAVAC, "lib": JETBRAINS, "app": OURS, "use": JETBRAINS}
 PLUGIN_PROGRAMS = {
-    "parcelize": PluginProgram("parcelize", ANDROID, ("MainKt", "UseKt")),
+    "parcelize": PluginProgram("parcelize", {**ANDROID, "use": AGAINST_APP}, ("MainKt", "UseKt")),
     "compose": PluginProgram("compose", ANDROID, ("verify.CacheUseKt", "UseKt"), shapes=True),
     "compose/nodefault": PluginProgram("compose", {"../java": JAVAC, "../lib": JETBRAINS, "lib": JETBRAINS, "app": OURS}, ("NodefaultKt",),
-                                       ("-jvm-default=disable",), True),
+                                       ("-jvm-default=disable",), True, False),
     "serialization": PluginProgram("serialization", {"lib": JETBRAINS, "app": OURS, "use": JETBRAINS}, ("app.MainKt", "UseKt")),
     "metro": PluginProgram("metro", {"lib": JETBRAINS, "mid": OURS, "app": OURS}, ("app.MainKt",), ("-jvm-target", "17")),
     "metro-interop": PluginProgram("metro", {"lib": JETBRAINS, "app": OURS}, ("iapp.MainKt",),
@@ -325,21 +329,21 @@ class Checker:
                 # Before the jars: a server reads those without the folders after them, as jars don't need a project's classes.
                 base.insert(0, out)
                 continue
-            if who == JETBRAINS:
-                self.build_with_jetbrains([*files, *java], out, [*base, *ours], ["-module-name", module.strip("./"), *program.options], program.plugin)
+            if who != OURS:
+                self.build_with_jetbrains([*files, *java], out, [*base, *(ours[:1] if who == AGAINST_APP else ours)], ["-module-name", module.strip("./"), *program.options], program.plugin)
             else:
                 flags = ["-module-name", f"{program.plugin}-{module}", *program.options]
                 self.build([*files, *java], out, [*base, *ours], [f"-{program.plugin}", *flags])
                 if java:
                     self.javac(java, out, [*base, *ours])
-                if program.shapes or not expected.exists():
+                if program.shapes or not program.recorded:
                     self.build_with_jetbrains([*files, *java], work / "reference", [*base, *ours], flags, program.plugin)
                     reference = [work / "reference", *ours]
                 if program.shapes:
                     problems += compare_shapes(out, work / "reference")
             ours.insert(0, out)
         got = "".join(self.printed(main, [*ours, *base]) for main in program.main)
-        if expected.exists():
+        if program.recorded:
             return problems + compare_output(got, expected.read_text())
         return problems + compare_output(got, "".join(self.printed(main, [*reference, *base]) for main in program.main))
 
@@ -392,20 +396,20 @@ def compose_shape(data):
         if "$lambda$" in member.name or member.name in ("<clinit>", "$values"):
             continue
         name = re.sub(r"ambda\$-?\d+(\$\d+)?", "ambda$K", member.name) if singletons else member.name
-        shape.append(" ".join([name, member.descriptor, *(mark for mark in ("Composable", "internal/FunctionKeyMeta")
-                                                          if f"Landroidx/compose/runtime/{mark};" in dict(member.annotations)),
+        shape.append(" ".join([name, member.descriptor, *(f"{kind} {mark}" for kind in ("Visible", "Invisible") for mark in ("Composable", "internal/FunctionKeyMeta")
+                                                          for name, _ in annotations(member.attributes, member.pool, (kind,)) if name == f"Landroidx/compose/runtime/{mark};"),
                                *(["varargs"] if member in of.methods and member.access & VARARGS else []), *([str(member.signature)] if singletons else [])]))
     stable = dict(of.annotations).get("Landroidx/compose/runtime/internal/StabilityInferred;")
     return sorted([*shape, f"stability {stable}", f"$stable = {of.value('$stable')}"])
 
 
 def compare_shapes(ours, reference):
-    """Compare all classes but those of lambdas and local ones. We may have a ComposableSingletons class only if kotlinc has it."""
+    """Compare all top-level classes and the DefaultImpls and CREATORs in them. We may have a ComposableSingletons class only if kotlinc has it."""
     names = [{str(file.relative_to(root)) for file in sources(root, ".class")} for root in (ours, reference)]
     singletons = {name for name in names[0] if "ComposableSingletons$" in name}
     problems = [f"kotlinc has no {name}" for name in sorted(singletons - names[1])]
     for name in sorted(names[1]):
-        if ("$" in name.replace("$Creator", "") and "ComposableSingletons$" not in name) or "$$inlined$" in name:
+        if ("$" in re.sub(r"\$(Creator|DefaultImpls)\b", "", name) and "ComposableSingletons$" not in name) or "$$inlined$" in name:
             continue
         if name not in names[0]:
             problems.append(f"{name} is missing")
@@ -417,29 +421,41 @@ def compare_shapes(ours, reference):
 
 
 def function_keys(root):
-    """Where in the source each method with a FunctionKeyMeta is. If its code starts a group to restart, it has to use the key."""
-    found = {}
+    """How many methods with a FunctionKeyMeta have a name, a place in the source and the number of groups to restart. Their key is that of these groups."""
+    found = Counter()
     for of in (ClassFile(file.read_bytes()) for file in sources(root, ".class")):
         for method in of.methods:
-            if meta := dict(method.annotations).get("Landroidx/compose/runtime/internal/FunctionKeyMeta;"):
-                start, end = (int.from_bytes(meta[name][0], "big") for name in ("startOffset", "endOffset"))
-                used = [method.pool[index] for index in method.code.constants()] if method.code else []
-                called = {method.pool[method.pool[value[1]][0]] for value in used if len(value) == 2 and len(method.pool[value[1]]) == 2}
-                if "startRestartGroup" in called and meta["key"] not in used:
-                    raise ValueError(f"{of.name}.{method.name} has another key than its group")
+            for kind, meta in annotations(method.attributes, method.pool, ("Visible",)):
+                if kind != "Landroidx/compose/runtime/internal/FunctionKeyMeta;":
+                    continue
+                name = f"{of.name}.{method.name}"
+                if meta.keys() != {"key", "startOffset", "endOffset"} or meta["key"] == (bytes(4),):
+                    raise ValueError(f"{name} has {meta}")
+                # The instruction before each invokeinterface of it is an ldc or ldc_w of the key.
+                groups, before = 0, None
+                for at, op, _ in method.code.instructions() if method.code else ():
+                    constant = method.code.constant(at, op)
+                    if op == 185 and method.pool[method.pool[method.pool[constant][1]][0]] == "startRestartGroup":
+                        groups += 1
+                        if before != meta["key"]:
+                            raise ValueError(f"{name} has another key than its group")
+                    before = method.pool[constant] if op in (18, 19) else None
                 # The key itself is in the name of some lambdas.
-                found[f"{of.name}.{re.sub(r'(_get_)?lambda_+[0-9]+_?', 'lambda', method.name)}", start] = end
+                found[(re.sub(r"(_get_)?lambda_+[0-9]+_?", "lambda", name),
+                       *(int.from_bytes(meta[end][0], "big") for end in ("startOffset", "endOffset")), groups)] += 1
     return found
 
 
 def compare_function_keys(ours, reference, texts):
-    problems = [f"{name} at {start} has {ours.get((name, start))} instead of {want}" for (name, start), want in reference.items()
-                if ours.get((name, start)) != want]
+    """Ours may start more groups to restart, as in an object of an inline function, but not fewer."""
+    places = lambda keys: {key[:3]: [(many, groups) for (*place, groups), many in keys.items() if tuple(place) == key[:3]] for key in keys}
+    ours, reference = places(ours), places(reference)
+    problems = [f"{place} has {ours.get(place)} methods and groups instead of {want}" for place, want in reference.items()
+                if place not in ours or any(a[0] != b[0] or a[1] < b[1] for a, b in zip_longest(ours[place], want, fillvalue=(0, 0)))]
     # We have more of them, for lambdas in code that kotlinc copies without. Offsets are in units of UTF-16.
     empty = "{ }".encode("utf-16-le")
     lambdas = {(i // 2, i // 2 + 3) for text in texts for data in [text.encode("utf-16-le")] for i in range(0, len(data), 2) if data.startswith(empty, i)}
-    return problems + [f"{name} is at {start}, where no lambda is" for (name, start), end in ours.items()
-                       if (name, start) not in reference and not ("$lambda$" in name and (start, end) in lambdas)]
+    return problems + [f"{place} isn't the place of a lambda" for place in ours if place not in reference and not ("$lambda$" in place[0] and place[1:] in lambdas)]
 
 
 def compare_output(got, want):

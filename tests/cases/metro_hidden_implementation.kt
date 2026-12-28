@@ -1,11 +1,11 @@
 // PLUGIN: metro
 // LIBRARY: metro
-// FILE: lib/Backend.kt
-package hidden
+// FILE: hidden/Backend.kt
+package db
 class Backend(val id: Int)
 // FILE: lib/Store.kt
 package store
-import hidden.Backend
+import db.Backend
 import dev.zacsweers.metro.*
 @ContributesTo(AppScope::class)
 interface Store {
@@ -18,6 +18,6 @@ import dev.zacsweers.metro.*
 @DependencyGraph(AppScope::class) interface StoreGraph { val size: Int }
 fun main() { check(createGraph<StoreGraph>().size == 6) }
 // CASE: use
-// REJECT: cannot access class 'hidden.Backend'
+// REJECT: cannot access class 'db.Backend'
 import store.Store
 fun consume(store: Store) = store.backend()

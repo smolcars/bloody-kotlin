@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 """Compile each case in tests/cases with both compilers and compare what the programs do.
 
-A case is one file. `// FILE: name` starts each source; text before the first one is Main.kt.
-Sources under `lib/` form a library that Main uses. Every mix of compilers has to work then.
-The library's classes of package `hidden` aren't there when Main compiles, only when it runs.
-The program is the `main` in Main.kt. Header lines before any code can say
+A file is one case, or several if lines `// CASE: name` divide it. Each starts with what is before the first of them.
+`// FILE: name` starts each source; text before the first one is Main.kt. Sources under `lib/` form a library that
+Main uses. Every mix of compilers has to work then. Those under `hidden/` form one that only the library uses, and
+its classes aren't there when Main compiles, only when it runs. The same goes for the library's own package `hidden`.
+The program is the `main` in Main.kt. Header lines, which may be anywhere, say
   // PLUGIN: serialization    also compose, metro or parcelize, on both sides
   // LIBRARY: friend          Main is the library's test module, which sees its internals
-  // REJECT: text             both must refuse Main, and our output must contain the text, or each of several
-  // UNSUPPORTED: text        the same for ours alone, as where it can't do what JetBrains' plugin does
+  // REJECT: text             both must refuse Main with errors on the same lines, and our output must contain the text,
+                              or each of several
+  // OTHER LINES: reason      with REJECT, why ours are on other lines
+  // UNSUPPORTED: text        the same text for ours alone, where JetBrains' compiler accepts Main or breaks
   // MESSAGES: options        with these options, if any, both must print the same errors and
                               warnings for Main, which doesn't run. $SRC is the sources' directory
   // OPTIONS: options         Main is compiled with these options. $METRO starts the name of one of Metro's
@@ -16,14 +19,13 @@ The program is the `main` in Main.kt. Header lines before any code can say
   // LIBRARY PLUGIN: name     only the library is compiled with this plugin
   // WITH: variables          more jars for every compile and run, in environment variables such as KC_ANVIL_JAR
   // JAVA: folder             Java classes for both, as Android's, from this folder of tests/fixtures/testdata
-  // PRINTS: text             JetBrains' plugin fails on this program, so only ours compiles it, and it has to print
-                              these lines, one after each PRINTS
+  // PRINTS: text             ours has to print these lines, one after each PRINTS, and JetBrains' plugin fails on this
+                              program or prints something else
   // LIBRARY: metro           it has Metro's declarations, which JetBrains' plugin reads only from
                               its own classes: don't try ours with it
   // LIBRARY: factories       the same, but ours writes what the plugin reads
 
-A file has several cases if lines `// CASE: name` divide it. Each starts with what is before the first of them.
-In a refused one of these, each of our errors must have one of the texts.
+In a refused case of a file with several, each of our errors must have one of the texts.
 """
 import argparse
 import base64
@@ -52,12 +54,14 @@ PLUGINS = {"serialization": ("KC_SERIALIZATION_CP", "kotlinx-serialization-compi
            "compose": ("KC_COMPOSE_CP", "compose-compiler-plugin.jar"),
            "metro": ("KC_METRO_CP", None),
            "parcelize": (None, "parcelize-compiler.jar")}
+HEADERS = ("PLUGIN", "MESSAGES", "OPTIONS", "LIBRARY", "LIBRARY OPTIONS", "LIBRARY PLUGIN", "WITH", "JAVA", "OTHER LINES")
+SEVERAL = ("REJECT", "UNSUPPORTED", "PRINTS")
 FACTORIES = ["-P", "plugin:dev.zacsweers.metro.compiler:generate-factories=true"]
 
 
 def cases(path):
     """The text of each case in a file by its name."""
-    start, *parts = re.split(r"^// CASE: (.+)\n", path.read_text(), flags=re.M)
+    start, *parts = re.split(r"^// CASE: (.+)(?:\n|\Z)", path.read_text(), flags=re.M)
     found = {f"{path.stem}/{name}": start + text for name, text in zip(parts[::2], parts[1::2])}
     if len(found) * 2 != len(parts):
         raise ValueError(f"Two cases in {path} have the same name")
@@ -65,19 +69,24 @@ def cases(path):
 
 
 def read(text):
-    """Split a case into its header options and its library and program sources."""
-    options, lib, main, name = {}, {}, {}, "Main.kt"
+    """Split a case into its header options and the sources of the hidden module, the library and the program."""
+    options, name = {}, "Main.kt"
+    modules = {"hidden": {}, "lib": {}, "": {}}
     for line in text.splitlines(keepends=True):
-        if match := re.match(r"// (PLUGIN|MESSAGES|OPTIONS|LIBRARY|LIBRARY OPTIONS|LIBRARY PLUGIN|WITH|JAVA):(.*)", line):
-            options[match[1]] = match[2].strip()
-        elif match := re.match(r"// (REJECT|UNSUPPORTED|PRINTS): (.*)", line):
-            options.setdefault(match[1], []).append(match[2])
-        elif match := re.match(r"// FILE: (\S+)", line):
+        if match := re.match(r"// FILE: (\S+)", line):
             name = match[1]
+        elif (match := re.match(r"// ([A-Z]{2,}(?: [A-Z]+)*):(.*)", line)) and match[1] in HEADERS:
+            options[match[1]] = match[2].strip()
+        elif match and match[1] in SEVERAL:
+            options.setdefault(match[1], []).append(match[2][1:])
+        elif match:
+            raise ValueError(f"No case has a header {match[1]}")
         else:
-            files = lib if name.startswith("lib/") else main
+            files = modules.get(name.partition("/")[0], modules[""])
             files[name] = files.get(name, "") + line
-    return options, lib, {k: v for k, v in main.items() if v.strip()}
+    if len({*SEVERAL, "MESSAGES"} & options.keys()) > 1:
+        raise ValueError("A case expects one kind of result")
+    return options, modules["hidden"], modules["lib"], {k: v for k, v in modules[""].items() if v.strip()}
 
 
 def clean_output(text):
@@ -770,14 +779,14 @@ def compile_module(who, binary, plugin, sources, classpath, out, runtime=None, s
 
 def outcomes(case, text, binary, ours_only, runtime=None):
     """Yield the compilers used, whether Main compiled, and the compiler's or the program's output."""
-    options, lib, main = read(text)
+    options, hidden, lib, main = read(text)
     plugin = options.get("PLUGIN")
     base = str(Path(os.environ["KOTLIN_HOME"]) / "lib/kotlin-stdlib.jar")
     if plugin:
         libraries = PLUGINS[plugin][0]
         base += os.pathsep + (os.environ[libraries] if libraries else str(Path(os.environ["KOTLIN_HOME"]) / "lib/parcelize-runtime.jar"))
     base = os.pathsep.join([base, *(os.environ[name] for name in options.get("WITH", "").split())])
-    who = [OURS] if ours_only or {"PRINTS", "UNSUPPORTED"} & options.keys() else [JETBRAINS, OURS]
+    who = [OURS] if ours_only else [JETBRAINS, OURS]
     with tempfile.TemporaryDirectory(prefix=f"case-{re.sub(r'[^A-Za-z0-9]+', '_', case)}-", dir=os.environ["TMPDIR"]) as scratch:
         root = Path(scratch)
         src_root = root / "src"
@@ -785,7 +794,7 @@ def outcomes(case, text, binary, ours_only, runtime=None):
         def flags(*names):
             return [flag.replace("$SRC", str(src_root)).replace("$METRO", "plugin:dev.zacsweers.metro.compiler")
                     for name in names for flag in options.get(name, "").split()]
-        for name, text in {**lib, **main}.items():
+        for name, text in {**hidden, **lib, **main}.items():
             (src_root / name).parent.mkdir(parents=True, exist_ok=True)
             (src_root / name).write_text(text)
         if "JAVA" in options:
@@ -800,14 +809,23 @@ def outcomes(case, text, binary, ours_only, runtime=None):
         libs = {}
         for a in who if lib else []:
             out = root / f"lib-{a}"
+            (root / f"hidden-{a}").mkdir()
+            if hidden:
+                code, text = compile_module(
+                    a, binary, plugin, [src_root / n for n in hidden], base, root / f"hidden-{a}",
+                    runtime=runtime, src_root=src_root, extra=["-module-name", "hidden"],
+                )
+                if code:
+                    yield (a,), False, text
+                    continue
             code, text = compile_module(
-                a, binary, options.get("LIBRARY PLUGIN", plugin), [src_root / n for n in lib], base, out,
+                a, binary, options.get("LIBRARY PLUGIN", plugin), [src_root / n for n in lib],
+                f"{base}{os.pathsep}{root / f'hidden-{a}'}" if hidden else base, out,
                 runtime=runtime, src_root=src_root, extra=[*flags("LIBRARY OPTIONS"), *(FACTORIES if (a, options.get("LIBRARY")) == (OURS, "factories") else [])],
             )
             if code:
                 yield (a,), False, text
             else:
-                (root / f"hidden-{a}").mkdir()
                 if (out / "hidden").exists():
                     (out / "hidden").rename(root / f"hidden-{a}/hidden")
                 libs[a] = f"{base}{os.pathsep}{out}"
@@ -834,6 +852,12 @@ def outcomes(case, text, binary, ours_only, runtime=None):
                 yield (a, b), code == 0, text
 
 
+def error_lines(who, text):
+    """The file and line of each error in a compiler's output. Ours doesn't write the word error."""
+    return {(file, int(line)) for file, line in re.findall(
+        r"^(?:.*[/\\])?([^/\\:]+\.(?:kt|java)):(\d+):\d+: " + ("error: " if who == JETBRAINS else "(?!warning: )"), text, re.M)}
+
+
 def messages(text):
     """The errors and warnings in a compiler's output, without the sources' directory.
 
@@ -847,17 +871,31 @@ def check(case, text, binary, ours_only, runtime=None):
     """Return a list of differences from JetBrains."""
     options = read(text)[0]
     expected = options.get("REJECT", options.get("UNSUPPORTED"))
-    problems, reference = [], None
+    problems, reference, lines = [], None, None
     for who, compiled, text in outcomes(case, text, binary, ours_only, runtime=runtime):
         label = " then ".join(w for w in who if w)
         if len(who) == 1:
             problems.append(f"{label}: the library did not compile\n{text}")
+        elif "UNSUPPORTED" in options and who[-1] == JETBRAINS:
+            if error_lines(JETBRAINS, text):
+                problems.append(f"{label}: refuses this too, so the case needs REJECT\n{text}")
+        elif "PRINTS" in options and who[-1] == JETBRAINS:
+            if compiled and text == "\n".join(["exit 0", *options["PRINTS"], ""]):
+                problems.append(f"{label}: prints this too, so the case needs no PRINTS")
+        elif "REJECT" in options and who[-1] == JETBRAINS:
+            lines = error_lines(JETBRAINS, text)
+            if compiled or not re.search(r"^(?:.*: )?error: ", text, re.M):
+                problems.append(f"{label}: {'accepted invalid code' if compiled else 'broke'}\n{text}")
         elif expected is not None:
             if compiled:
                 problems.append(f"{label}: accepted invalid code")
-            elif who[-1] == OURS and not all(part in text for part in expected):
+            elif not all(part in text for part in expected):
                 problems.append(f"{label}: expected {expected}\n{text}")
-            elif who[-1] == OURS and "/" in case and not all(any(part in line for part in expected) for line in re.findall(r"^.*:\d+:\d+: (?!warning: ).*", text, re.M)):
+            elif "REJECT" in options and "kc can't" in text:
+                problems.append(f"{label}: says that it lacks something instead of what is wrong\n{text}")
+            elif lines is not None and (lines == error_lines(OURS, text)) == ("OTHER LINES" in options):
+                problems.append(f"{label}: has errors on the lines {sorted(error_lines(OURS, text))}, {JETBRAINS} on {sorted(lines)}\n{text}")
+            elif "/" in case and not all(any(part in line for part in expected) for line in re.findall(r"^.*:\d+:\d+: (?!warning: ).*", text, re.M)):
                 problems.append(f"{label}: has other errors than {expected}\n{text}")
         elif "MESSAGES" in options:
             found = messages(text)
@@ -899,8 +937,8 @@ def main():
     paths = [CASES / f"{name.partition('/')[0]}.kt" for name in args.names] or sorted(CASES.glob("*.kt"))
     chosen = {name: text for path in paths for name, text in cases(path).items()
               if not args.names or {name, path.stem} & set(args.names)}
-    if not chosen:
-        raise ValueError("No cases")
+    if missing := set(args.names) - {part for name in chosen for part in (name, name.partition("/")[0])}:
+        raise ValueError(f"No cases {sorted(missing)}")
     failed = 0
     jobs = min(args.jobs, len(chosen))
     with CaseRuntime(jobs=jobs, use_cache=not args.no_cache, compiler=binary) as runtime:

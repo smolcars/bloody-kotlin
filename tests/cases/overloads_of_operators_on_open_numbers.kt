@@ -19,7 +19,7 @@ fun several(c: Boolean, long: Long, short: Short) {
     println(short * bound(1))
     println(long.compareTo(bound(1)))
     println(long + (if (!c) head(listOf(long, 300)) else 1!!))
-    println(long + (if (c) none()!! else 1))
+    println(long + (if (!c) none()!! else 1))
     println(long + (none() ?: 1))
     val sum: Number = 5 + bound(1)
     println(sum::class.simpleName)
@@ -51,6 +51,14 @@ fun characters(last: Char) {
     println('b' in 'a'..(read(last) ?: 'b'))
 }
 
+// An `x` that is a Char and a T.
+fun <T : Comparable<T>> smartCast(x: T) {
+    if (x !is Char) return
+    for (each in 'e' downTo id(x)) print(each)
+    for (each in 'a' until maybe(x)!!) print(each)
+    println('b' in 'e' downTo maybe(x)!!)
+}
+
 fun branchesAsBounds(c: Boolean) {
     for (each in 1..(if (c) read(3)!! else 4)) print(each)
     for (each in 3 downTo (read(1) ?: read(2)!!)) print(each)
@@ -68,5 +76,6 @@ fun main() {
     several(c, long, 3)
     ranges(c)
     characters('c')
+    smartCast('c')
     branchesAsBounds(c)
 }

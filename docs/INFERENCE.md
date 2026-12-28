@@ -269,6 +269,8 @@ program shows the cause.
 | --- | --- |
 | 1 or 4 | `with(o) { c.with(other) }` for an `o: Over<*>` |
 | 2 | `ul + (if (c) 1u!! else ul)` for a `ULong`: refused here. Only the operators of signed numbers are chosen with their operand |
+| 2 | `'b' < cast('c')` for a `fun <T> cast(x: Any?): T`: refused here. A comparison of a `Char` isn't chosen with its operand yet, only a range |
+| 2 | `for (k in 1..id(i))` and `5.plus(id(i))` for an `i: I` with `I : Int`: refused here. The operand stays an `I` |
 | 2 | `return (when (d) { true -> 1u!!; false -> null.orSo(ub) })!!` for an `Any?`, and `typed(same(1u, -(-(127))))` in such a tree: a branch ends in a generic call where a type is expected |
 | 2 | `listOf(long ?: if (yes) 1.5 else id(1))` for a `Long?`: the `1` becomes a `Long` here, but an `Int` with a function that has no overloads |
 | 2 | `two(1u + 1u, 3)` for a `two(a: T, b: T)`: accepted here |

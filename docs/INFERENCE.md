@@ -292,6 +292,7 @@ program shows the cause.
 | 3 | `for (f in listOf(::a, ::b)) f.name`: the `name` is unknown here |
 | 3 | `Comparator.comparing(Ep::published).thenComparing(Ep::added)` |
 | 3 | `listOf(Color::red, Color::green)` where Java overloads `red` |
+| 4 | `on(run { f })` and `on(b.let { f })` for a function `f`, an `on(Handler)` and an `on(Any)`: the `Handler` one is called here, as with a `suspend` parameter. kotlinc calls the `Any` one, as it doesn't know yet that the lambda gives a function |
 | 4 | `.then(comparator(names(), { it.size }, { it.time }))` |
 | 4 | `item?.let { with(it) { session.onClick() } }` for an `onClick: Session.() -> Unit` |
 | 5 | `debounce { if (it.isEmpty()) 0 else 300 }`, which has `@OverloadResolutionByLambdaReturnType` |

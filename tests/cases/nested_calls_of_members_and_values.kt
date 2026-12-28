@@ -14,24 +14,21 @@ fun test(a: A, f: A.(String) -> Int) = a.f(a.f(a.f(a.f(a.f(a.f(a.f(a.f(a.f(a.f(a
 class A { fun f(a: Int) = a }
 fun test(a: A, f: A.(String) -> Int) = a.f(a.f(a.f(a.f(a.f(a.f(a.f(a.f(a.f(a.f(a.f(a.f(a.f(a.f(a.f(a.f(a.f(a.f(a.f(a.f(a.f(a.f(a.f(a.f(1L))))))))))))))))))))))))
 // CASE: a.f(1), a value that fits
-// Valid, and ours takes it with one call but not with two.
-// UNSUPPORTED: type mismatch: inferred type is Int but String was expected
+// NAMES:
 class A {
     fun f(a: String) = 1
     fun g(a: String, b: () -> Int) = 1
 }
 fun test(a: A, f: A.(Int) -> Int, g: A.(Int, () -> Int) -> Int) = a.f(a.f(a.f(a.f(a.f(a.f(a.f(a.f(a.f(a.f(a.f(a.f(a.f(a.f(a.f(a.f(a.f(a.f(a.f(a.f(a.f(a.f(a.f(a.f(1))))))))))))))))))))))))
 // CASE: a.g(1) { 1 }, a value that fits
-// Valid, and ours takes it with one call but not with two.
-// UNSUPPORTED: type mismatch: inferred type is Int but String was expected
+// NAMES:
 class A {
     fun f(a: String) = 1
     fun g(a: String, b: () -> Int) = 1
 }
 fun test(a: A, f: A.(Int) -> Int, g: A.(Int, () -> Int) -> Int) = a.g(a.g(a.g(a.g(a.g(a.g(a.g(a.g(a.g(a.g(a.g(a.g(a.g(a.g(a.g(a.g(a.g(a.g(a.g(a.g(a.g(a.g(a.g(a.g(1) { 1 }) { 1 }) { 1 }) { 1 }) { 1 }) { 1 }) { 1 }) { 1 }) { 1 }) { 1 }) { 1 }) { 1 }) { 1 }) { 1 }) { 1 }) { 1 }) { 1 }) { 1 }) { 1 }) { 1 }) { 1 }) { 1 }) { 1 }) { 1 }
 // CASE: a.f(a.g(1)), a member and a value by turns
-// Valid, and ours takes it with one call but not with two.
-// UNSUPPORTED: type mismatch: inferred type is Int but String was expected
+// NAMES:
 class A {
     fun f(a: String) = 1
     fun g(a: Int) = a

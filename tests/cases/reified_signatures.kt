@@ -33,8 +33,8 @@ inline fun <reified T> captured(value: T): (String) -> String = { object : Token
 interface Factory { fun <T> create(value: T): Token<T> }
 inline fun <reified T> hiddenByMember() = object : Factory { override fun <T> create(value: T): Token<T> = object : Token<T>() { val field: List<T>? = null } }
 interface Maker { fun make(): Any }
-inline fun <reified T, reified S> hiddenByInner() = object : Maker {
-    inner class In<T>(val x: T) { fun list(): Map<T, S>? = null }
+inline fun <reified T> hiddenByInner() = object : Maker {
+    inner class In<T>(val x: T) { fun list(): Map<T, Int>? = null }
     override fun make(): Any = In(1)
 }
 class Holder<T> { inline fun held(crossinline text: () -> String): Token<T> = object : Token<T>() { override fun toString() = text() + type() } }
@@ -60,7 +60,7 @@ fun main() {
     println(listOf(Screen().first, Screen().second, Screen().third)); val local by injected<Set<Byte>>(); val other by libraryInjected<Short>(); println("$local $other")
     println(returned<String>()()); println(captured(5)("a"))
     val made = hiddenByMember<String>().create(1); println("${made.type()} ${made.javaClass.declaredFields.map { it.genericType }}")
-    val inner = hiddenByInner<String, Long>().make(); println(shown(inner)); println("${inner.javaClass.declaredFields.map { it.genericType }.filter { "$it" == "T" }} ${inner.javaClass.declaredConstructors.map { it.toGenericString().substringAfter("(") }}")
+    val inner = hiddenByInner<String>().make().javaClass; println("${inner.declaredFields.map { it.genericType }.filter { "$it" == "T" }} ${inner.declaredMethods.map { "${it.genericReturnType}" }.sorted()} ${inner.declaredConstructors.map { it.toGenericString().substringAfter("(") }}")
     println(hiddenByClass<String>(Holder<Int>())); println(hiddenByClassLater<String>(Holder<Int>())())
 }
 // FILE: lib/l.kt

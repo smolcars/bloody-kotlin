@@ -183,12 +183,106 @@ pub fn CheckerPtr.defaultImpls(c: check.CheckerPtr) needs { rt.Go } {
         let this = cls.This()
         let abstract = rt.Map.make<rt.Str, bool>(0)
         // overridden without a body
-        cls.Supertypes({ s => check.CheckerPtr_defaultImpls_super(abstract, c, this, cls, d, s) })
+        let supertypes = overriding_first(cls)
+        for i in 0i64..supertypes.len() { check.CheckerPtr_defaultImpls_super(abstract, c, this, cls, d, supertypes.at(i)) }
     }
 }
 
+/// Whether the bodies in the interface `s` are methods of its `DefaultImpls` that classes must call, or `s` is a class, which can
+/// take a body away. The bodies of an interface with JVM default methods are inherited, also if it has a `DefaultImpls` class
+/// (`-jvm-default=enable`).
+priv fn has_default_impls(s: types.ClassSymPtr) -> bool needs { rt.Go } {
+    if !s.External() { return !s.Interface() || s.HasDefaultImpls() }
+    s.Interface() && s.KotlinName().len() > 0 && s.Java().is_nil() && !s.JVMDefault()
+}
+
+/// `cls` and its supertypes that `defaultImpls` looks at, each after those that are below it: in `class C : A, B` with
+/// `interface B : A`, what `B` overrides comes before `A`'s member. The superclasses already are in this order.
+priv fn overriding_first(cls: types.ClassSymPtr) -> rt.Slice<types.ClassSymPtr> needs { rt.Go } {
+    let left: rt.Slice<types.ClassSymPtr> = rt.Slice<types.ClassSymPtr> {}
+    cls.Supertypes({ s =>
+        if has_default_impls(s) { left = left.push(s) }
+        true
+    })
+    if !left.any_match({ s => s.Interface() }) { return left }
+    let ordered = rt.Slice.make<types.ClassSymPtr>(0, left.len())
+    while left.len() > 0 {
+        // Classes in a circle of supertypes, an error, have no first.
+        let next = left.find_index({ s => !s.Interface() || !left.any_match({ t => t != s && t.IsSubclassOf(s) }) })
+        let s = left.at(if next < 0 { 0 } else { next })
+        ordered = ordered.push(s)
+        left = left.duplicate().remove_matching({ t => t == s })
+    }
+    ordered
+}
+
+/// Whether a supertype of `cls` that has nothing to do with its supertype `s` `declares` a member too. The class must then declare
+/// it itself, and with a method that calls the body in `s` it would seem to. A superclass's generated call of a body that `s`
+/// overrides isn't a declaration.
+/// shortcut: not if one of the two is a library's, where the class calls one of the bodies although kotlinc refuses it. Until the
+/// checks of inherited members look at those of libraries.
+priv fn declared_beside(cls: types.ClassSymPtr, s: types.ClassSymPtr, declares: (types.ClassSymPtr) -> bool) -> bool needs { rt.Go } {
+    if s.External() { return false }
+    let found = false
+    cls.Supertypes({ t =>
+        if t != cls && !t.External() && !t.IsSubclassOf(s) && !s.IsSubclassOf(t) && declares(t) { found = true }
+        !found
+    })
+    found
+}
+
+priv fn CheckerPtr.has_function_beside(c: check.CheckerPtr, cls: types.ClassSymPtr, s: types.ClassSymPtr, g: types.FunSymPtr) -> bool needs { rt.Go } {
+    let this = cls.This()
+    declared_beside(cls, s, { t =>
+        let named = if g.Ext() { t.ExtMethods().get(g.Name()) } else { t.Methods().get(g.Name()) }
+        named.any_match({ f => !check.notInherited(f, cls) && !check.overriddenBody(f.Decl(), s) && c.sameParams(this, f, g) })
+    })
+}
+
+/// The context parameters of the property `name` that `s` declares, or none if it has several of that name.
+priv fn contexts_of_property(s: types.ClassSymPtr, name: rt.Str) -> rt.Slice<types.VarSymPtr> needs { rt.Go } {
+    let own = s.Prop(name)
+    if !own.is_nil() { return if own.Alt().is_nil() { own.Contexts() } else { rt.Slice<types.VarSymPtr> {} } }
+    let library = s.KProps().get(name)
+    if library.is_nil() || !library.Alt().is_nil() { rt.Slice<types.VarSymPtr> {} } else { library.Getter().Contexts() }
+}
+
+priv fn CheckerPtr.has_property_beside(c: check.CheckerPtr, cls: types.ClassSymPtr, s: types.ClassSymPtr, name: rt.Str) -> bool needs { rt.Go } {
+    let contexts = contexts_of_property(s, name)
+    declared_beside(cls, s, { t =>
+        let p = c.propLike(cls, t.Prop(name), contexts, s)
+        !p.is_nil() && !check.propNotInherited(p, cls) && !check.overriddenBody(p.Decl(), s) && !check.isJavaClass(t)
+    })
+}
+
+/// `getter` is the one of the extension property `name` in `s`.
+priv fn CheckerPtr.has_extension_property_beside(c: check.CheckerPtr, cls: types.ClassSymPtr, s: types.ClassSymPtr, name: rt.Str, getter: types.FunSymPtr) -> bool needs { rt.Go } {
+    let this = cls.This()
+    declared_beside(cls, s, { t =>
+        let theirs = c.memberSubst(this, t)
+        t.ExtProps().get(name).any_match({ g =>
+            // The type parameters of the two correspond by position.
+            let ours = c.overrideSubst(this, g, getter)
+            !check.notInherited(g, cls) && !check.overriddenBody(g.Decl(), s) && g.TypeParams().len() == getter.TypeParams().len() && c.sameType(types.Subst_Apply(theirs, g.Recv()), types.Subst_Apply(ours, getter.Recv())) && c.sameContextsIn(g.Contexts(), theirs, getter.Contexts(), ours)
+        })
+    })
+}
+
+/// What `defaultImpls` calls the function `f`: an override has the same key.
+priv fn function_key(f: types.FunSymPtr) -> rt.Str needs { rt.Go } {
+    let key = f.Name().concat(check.paramKey(f))
+    if f.TypeParams().len() == 0 { key } else { key.concat(rt.text("<")).concat(rt.Str.from_i64(f.TypeParams().len())) }
+}
+
+/// Whether the interface `s` declares the property `name` without a body. One with context parameters is another property.
+priv fn CheckerPtr.declares_abstract_property(c: check.CheckerPtr, cls: types.ClassSymPtr, s: types.ClassSymPtr, name: rt.Str) -> bool needs { rt.Go } {
+    let ours = c.propLike(cls, s.Prop(name), rt.Slice<types.VarSymPtr> {}, s)
+    let library = c.kpropLike(cls, s.KProps().get(name), rt.Slice<types.VarSymPtr> {}, s)
+    !ours.is_nil() && ours.Abstract() || !library.is_nil() && library.Getter().Abstract()
+}
+
 @overflow(wrap)
-pub fn CheckerPtr_defaultImpls_super(abstract: rt.Map<rt.Str, bool>, c: check.CheckerPtr, this: types.Type, cls: types.ClassSymPtr, d: syntax.ClassDeclPtr, s: types.ClassSymPtr) -> bool needs { rt.Go } {
+pub fn CheckerPtr_defaultImpls_super(abstract: rt.Map<rt.Str, bool>, c: check.CheckerPtr, this: types.Type, cls: types.ClassSymPtr, d: syntax.ClassDeclPtr, s: types.ClassSymPtr) needs { rt.Go } {
     let frame_ = rt.frame(1)
     defer { rt.unframe(frame_) }
     let program = (!s.External()) && s.HasDefaultImpls()
@@ -197,20 +291,13 @@ pub fn CheckerPtr_defaultImpls_super(abstract: rt.Map<rt.Str, bool>, c: check.Ch
         // member has no body to call: abstract class C : I {
         // abstract override fun f() }.
         check.declaredAbstract(s, abstract)
-        return true
-    }
-    if (!program) && ((!s.External()) || (!s.Interface()) || rt.Str.eq(s.KotlinName(), rt.Str { v: 0 }) || !s.Java().is_nil() || s.JVMDefault()) {
-        // A JVMDefault interface's bodies are default methods,
-        // which classes inherit, also if it has a DefaultImpls
-        // class (-jvm-default=enable).
-        return true
+        return
     }
     let impls = rt.Ptr.at<types.ClassSymPtr>(frame_.at, types.ClassSymPtr {})
     let items = check.delegable(s).push_all(check.delegableExts(s))
     for index in 0i64..items.len() {
         let g = items.at(index)
-        let t6_ = check.paramKey(g)
-        let key = g.Name().concat(t6_)
+        let key = function_key(g)
         if g.Ext() {
             key = rt.text("ext ").concat(key).concat(rt.text(" ")).concat(types.Subst_Apply(c.memberSubst(this, s), g.Recv()).String())
         }
@@ -218,7 +305,7 @@ pub fn CheckerPtr_defaultImpls_super(abstract: rt.Map<rt.Str, bool>, c: check.Ch
             abstract.set(key, true)
             continue
         }
-        if abstract.get(key) || c.implemented(cls, this, g) || check.forwardedAbove(cls, s) {
+        if abstract.get(key) || c.implemented(cls, this, g) || check.forwardedAbove(cls, s) || c.has_function_beside(cls, s, g) {
             continue
         }
         let name = s.Name().concat(rt.text("$$DefaultImpls"))
@@ -226,7 +313,7 @@ pub fn CheckerPtr_defaultImpls_super(abstract: rt.Map<rt.Str, bool>, c: check.Ch
             if impls.get().is_nil() {
                 impls.set(c.u().ext().class(name))
                 if impls.get().is_nil() {
-                    return true
+                    return
                 }
                 impls.get().Ensure()
             }
@@ -253,10 +340,10 @@ pub fn CheckerPtr_defaultImpls_super(abstract: rt.Map<rt.Str, bool>, c: check.Ch
         let p = items.at(index)
         let key = rt.text("prop ").concat(p.name)
         if p.getter.Abstract() {
-            abstract.set(key, true)
+            if c.declares_abstract_property(cls, s, p.name) { abstract.set(key, true) }
             continue
         }
-        if abstract.get(key) || c.propImplemented(cls, s, p.name) || check.forwardedAbove(cls, s) {
+        if abstract.get(key) || c.propImplemented(cls, s, p.name) || check.forwardedAbove(cls, s) || c.has_property_beside(cls, s, p.name) {
             continue
         }
         if (!program) && (!c.inImpls(s, impls, p.getter)) {
@@ -275,7 +362,7 @@ pub fn CheckerPtr_defaultImpls_super(abstract: rt.Map<rt.Str, bool>, c: check.Ch
             abstract.set(key, true)
             continue
         }
-        if abstract.get(key) || c.extPropImplemented(cls, this, s, p.name, recv) || check.forwardedAbove(cls, s) {
+        if abstract.get(key) || c.extPropImplemented(cls, this, s, p.name, recv) || check.forwardedAbove(cls, s) || c.has_extension_property_beside(cls, s, p.name, p.getter) {
             continue
         }
         if (!program) && (!c.inImpls(s, impls, p.getter)) {
@@ -283,7 +370,6 @@ pub fn CheckerPtr_defaultImpls_super(abstract: rt.Map<rt.Str, bool>, c: check.Ch
         }
         c.delegateExtProp(d, syntax.SuperTypePtr {}, s.Name().concat(rt.text("$$DefaultImpls")), p)
     }
-    return true
 }
 
 // settleDelegated completes the members that delegations, defaultImpls and
@@ -324,7 +410,7 @@ pub fn CheckerPtr.settleDelegated(c: check.CheckerPtr) needs { rt.Go } {
             let dl = items.at(index)
             let f = dl.Sym()
             if accessors.get(f) {
-            } else if rt.Str.eq(dl.ExtProp(), rt.Str { v: 0 }) {
+            } else if dl.ExtProp().is_empty() {
                 c.boxedRet(cls, f)
                 c.delegatedBridges(cls, f)
             } else if (rt.Slice.index_of(cls.ExtProps().get(dl.ExtProp()), f, { a, b => a == b }) >= 0) {
@@ -383,7 +469,7 @@ pub fn CheckerPtr_checkDelegates_f1(env: u32) needs { rt.Go } {
 @overflow(wrap)
 pub fn overriddenBody(decl: rt.Iface, s: types.ClassSymPtr) -> bool needs { rt.Go } {
     let (dl, ok) = syntax.DelegatedPtr.narrow(decl)
-    return ok && !rt.Str.eq(dl.Impls(), rt.Str { v: 0 }) && dl.Target().Owner() != s && s.IsSubclassOf(dl.Target().Owner())
+    return ok && !dl.Impls().is_empty() && dl.Target().Owner() != s && s.IsSubclassOf(dl.Target().Owner())
 }
 
 // ownMethod reports whether class d declares a method that overrides g.
@@ -424,9 +510,9 @@ pub fn settleGetter(f: types.FunSymPtr) needs { rt.Go } {
 // accessor whose descriptor differs.
 @overflow(wrap)
 pub fn CheckerPtr.delegatedPropBridges(c: check.CheckerPtr, cls: types.ClassSymPtr, v: types.VarSymPtr, dl: syntax.DelegatedPtr) needs { rt.Go } {
-    let own = types.InstanceJVM(v.Getter()).concat(types.FunDesc(v.Getter()))
+    let own = types.InstanceJVM(v.Getter()).concat(check.memberDesc(v.Getter()))
     if dl.Target().Owner().Java().is_nil() {
-        check.addBridge(v.Getter(), own, dl.Target(), dl.Target().JVM().concat(types.FunDesc(dl.Target())))
+        check.addBridge(v.Getter(), own, dl.Target(), dl.Target().JVM().concat(check.memberDesc(dl.Target())))
     }
     let items = c.overriddenProps(cls, v)
     for index in 0i64..items.len() {
@@ -436,8 +522,8 @@ pub fn CheckerPtr.delegatedPropBridges(c: check.CheckerPtr, cls: types.ClassSymP
             // a collection type's size() is a bridge that codegen adds
         }
         check.addBridge(v.Getter(), own, check.superGetter(o.t), o.getter)
-        if !v.Setter().is_nil() && !rt.Str.eq(o.setter, rt.Str { v: 0 }) {
-            let set = types.InstanceJVM(v.Setter()).concat(types.FunDesc(v.Setter()))
+        if !v.Setter().is_nil() && !o.setter.is_empty() {
+            let set = types.InstanceJVM(v.Setter()).concat(check.memberDesc(v.Setter()))
             check.addBridge(v.Setter(), set, check.superSetter(o.t), o.setter)
             if rt.Str.eq(o.setter, set) {
                 check.boxSetter(v, o.t)
@@ -451,7 +537,7 @@ pub fn CheckerPtr.delegatedPropBridges(c: check.CheckerPtr, cls: types.ClassSymP
     // memberProps makes the target of a property of the program, whose own
     // overrides may not have been checked yet.
     let target = sdl.Target()
-    let set = target.JVM().concat(types.FunDesc(target))
+    let set = target.JVM().concat(check.memberDesc(target))
     let items = c.overriddenProps(target.Owner(), v)
     for i in 0i64..items.len() {
         if rt.Str.eq(items.at(i).setter, set) {
@@ -692,12 +778,11 @@ pub fn declaredAbstract(s: types.ClassSymPtr, abstract: rt.Map<rt.Str, bool>) ne
         match syntax.node(m) {
             .FunDecl(m) => {
                 if m.Recv().is_nil() && !m.Sym().is_nil() && m.Visibility() != syntax.Private && m.Sym().Abstract() {
-                    let t5_ = check.paramKey(m.Sym())
-                    abstract.set(m.Name().concat(t5_), true)
+                    abstract.set(function_key(m.Sym()), true)
                 }
             }
             .PropDecl(m) => {
-                if m.Recv().is_nil() && !m.Sym().is_nil() && m.Sym().Abstract() {
+                if m.Recv().is_nil() && !m.Sym().is_nil() && m.Sym().Abstract() && m.Contexts().len() == 0 {
                     abstract.set(rt.text("prop ").concat(m.Name()), true)
                 }
             }
@@ -746,7 +831,7 @@ pub fn delegable(s: types.ClassSymPtr) -> rt.Slice<types.FunSymPtr> needs { rt.G
                 out = out.push(check.charSequenceGet(s))
             } else if s.Name().is("java/lang/CharSequence") && name.is("length") {
                 // a property to Kotlin: see memberProps
-            } else if rt.Str.eq(s.KotlinName(), rt.Str { v: 0 }) && (!g.Abstract()) {
+            } else if s.KotlinName().is_empty() && (!g.Abstract()) {
             } else {
                 // a Java default method
                 out = out.push(g)
@@ -805,7 +890,7 @@ pub fn delegableExts(s: types.ClassSymPtr) -> rt.Slice<types.FunSymPtr> needs { 
 pub fn forwardedAbove(cls: types.ClassSymPtr, s: types.ClassSymPtr) -> bool needs { rt.Go } {
     let sc = cls.Super()
     while !sc.is_nil() {
-        if ((!sc.External()) || !rt.Str.eq(sc.KotlinName(), rt.Str { v: 0 })) && sc.IsSubclassOf(s) {
+        if ((!sc.External()) || !sc.KotlinName().is_empty()) && sc.IsSubclassOf(s) {
             return true
         }
         sc = sc.Super()
@@ -957,7 +1042,7 @@ pub fn CheckerPtr.delegatedFun(c: check.CheckerPtr, d: syntax.ClassDeclPtr, st: 
         if g.Ext() {
             let t13_ = c.delegateRead(d, st)
             body = check.delegatedExtCall(d.P(), t13_, g.Name(), r#prop, args)
-            f.set_ComposableGetter(!rt.Str.eq(r#prop, rt.Str { v: 0 }))
+            f.set_ComposableGetter(!r#prop.is_empty())
         } else {
             let m = syntax.MemberPtr.new_(syntax.Member { X: c.delegateRead(d, st), Name: g.Name() })
             let call = syntax.CallPtr.new_(syntax.Call { Fun: m.as_node(), Args: args })
@@ -1007,6 +1092,8 @@ pub fn memberProps(s: types.ClassSymPtr) -> rt.Slice<check.MemberProp> needs { r
             if p.Mutable() {
                 set = types.FunSymPtr.new_(types.FunSym { Name: types.SetterName(p.Name()), Owner: s, Ret: types.UnitType.get_(), Resolved: true, Abstract: p.Abstract(), Params: rt.slice_of<types.VarSymPtr>([types.VarSymPtr.new_(types.VarSym { Name: rt.text("value"), Type: p.Type(), Kind: types.Param, Resolved: true })]) })
             }
+            get.set_Contexts(p.Contexts())
+            if !set.is_nil() { set.set_Contexts(p.Contexts()) }
             props = props.push(check.MemberProp { name: p.Name(), t: p.Type(), getter: get, setter: set })
         }
         return props
@@ -1042,21 +1129,23 @@ pub fn CheckerPtr.propImplemented(c: check.CheckerPtr, cls: types.ClassSymPtr, s
     let frame_ = rt.frame(4)
     defer { rt.unframe(frame_) }
     let found = rt.Ptr.at<bool>(frame_.at, false)
-    cls.Supertypes({ o => check.CheckerPtr_propImplemented_super(s, name, found, o) })
+    // A property with other context parameters is another one.
+    let contexts = contexts_of_property(s, name)
+    cls.Supertypes({ o => c.propImplemented_super(cls, s, name, contexts, found, o) })
     return found.get()
 }
 
 @overflow(wrap)
-pub fn CheckerPtr_propImplemented_super(s: types.ClassSymPtr, name: rt.Str, found: rt.Ptr<bool>, o: types.ClassSymPtr) -> bool needs { rt.Go } {
+priv fn CheckerPtr.propImplemented_super(c: check.CheckerPtr, cls: types.ClassSymPtr, s: types.ClassSymPtr, name: rt.Str, contexts: rt.Slice<types.VarSymPtr>, found: rt.Ptr<bool>, o: types.ClassSymPtr) -> bool needs { rt.Go } {
     if o == s || (o.Interface() && (!o.IsSubclassOf(s))) {
         return true
     }
-    let p = o.Prop(name)
+    let p = c.propLike(cls, o.Prop(name), contexts, s)
     if !p.is_nil() {
         found.set((!p.Abstract()) && (!check.overriddenBody(p.Decl(), s)))
     } else if o.External() {
         o.Ensure()
-        let kp = o.KProps().get(name)
+        let kp = c.kpropLike(cls, o.KProps().get(name), contexts, s)
         if !kp.is_nil() {
             found.set(!kp.Getter().Abstract())
         }
@@ -1078,6 +1167,19 @@ pub fn CheckerPtr.inImpls(c: check.CheckerPtr, s: types.ClassSymPtr, impls: rt.P
     return check.hasImpl(impls.get(), g)
 }
 
+/// The context parameters of `f`, a member of a supertype of `cls`, as `cls` sees them.
+priv fn CheckerPtr.contexts_in(c: check.CheckerPtr, cls: types.ClassSymPtr, f: types.FunSymPtr) -> rt.Slice<types.VarSymPtr> needs { rt.Go } {
+    let written = f.Contexts()
+    let seen: rt.Slice<types.VarSymPtr> = rt.Slice<types.VarSymPtr> {}
+    if written.len() == 0 { return seen }
+    let arguments = c.memberSubst(cls.This(), f.Owner())
+    for i in 0..written.len() {
+        let p = written.at(i)
+        seen = seen.push(types.VarSymPtr.new_(types.VarSym { Name: p.Name(), Type: types.Subst_Apply(arguments, p.Type()), Kind: types.Param, Resolved: true }))
+    }
+    seen
+}
+
 // delegateProp declares property p of interface s in class d, of type t
 // there: its getter, and a var's setter, call the delegate's of st, or
 // the bodies in DefaultImpls class impls.
@@ -1095,10 +1197,12 @@ pub fn CheckerPtr.delegateProp(c: check.CheckerPtr, d: syntax.ClassDeclPtr, s: t
     } else {
         check.nameDelegated(get, p.getter)
     }
+    let contexts = c.contexts_in(cls, p.getter)
+    get.set_Contexts(contexts)
     let dl = syntax.DelegatedPtr.new_(syntax.Delegated { Sym: get, Target: p.getter, Super: st, Impls: impls })
     get.set_Decl(dl.as_node())
     d.set_Delegated(d.Delegated().push(dl))
-    let composable = !rt.Str.eq(impls, rt.Str { v: 0 }) && check.composableProp(s, p) && c.u().compose()
+    let composable = !impls.is_empty() && check.composableProp(s, p) && c.u().compose()
     if composable {
         // A forwarder that passes the Composer and the change flags on,
         // as kotlinc's: see delegatedFun.
@@ -1111,11 +1215,14 @@ pub fn CheckerPtr.delegateProp(c: check.CheckerPtr, d: syntax.ClassDeclPtr, s: t
         dl.set_Target(check.propGetter(s, p))
         // which takes the Composer
     }
-    let v = types.VarSymPtr.new_(types.VarSym { Name: p.name, Type: t, Kind: types.Prop, Mutable: !p.setter.is_nil(), Owner: cls, Decl: dl.as_node(), Resolved: true, Getter: get, Composable: composable })
+    let v = types.VarSymPtr.new_(types.VarSym { Name: p.name, Type: t, Kind: types.Prop, Mutable: !p.setter.is_nil(), Owner: cls, Decl: dl.as_node(), Resolved: true, Getter: get, Composable: composable, Contexts: contexts })
+    let same_name = cls.Prop(p.name)
+    if !same_name.is_nil() && c.propLike(cls, same_name, contexts, cls).is_nil() { check.addAlt(same_name, v) }
     cls.set_Props(cls.Props().push(v))
     if !p.setter.is_nil() {
         let set = types.FunSymPtr.new_(types.FunSym { Name: p.setter.Name(), JVMName: p.setter.JVMName(), Owner: cls, Ret: types.UnitType.get_(), Resolved: true, Params: rt.slice_of<types.VarSymPtr>([types.VarSymPtr.new_(types.VarSym { Name: rt.text("value"), Type: t, Kind: types.Param, Resolved: true })]) })
         check.nameDelegated(set, p.setter)
+        set.set_Contexts(contexts)
         let sdl = syntax.DelegatedPtr.new_(syntax.Delegated { Sym: set, Target: p.setter, Super: st, Impls: impls })
         set.set_Decl(sdl.as_node())
         v.set_Setter(set)
@@ -1261,7 +1368,7 @@ pub fn delegatedExtCall(p: syntax.Pos, delegate: rt.Iface, name: rt.Str, r#prop:
     let recv = syntax.ThisPtr.new_(syntax.This { Label: name })
     let m = syntax.MemberPtr.new_(syntax.Member { X: recv.as_node(), Name: name })
     let call: rt.Iface = rt.Iface { t: typeid.T_syntax_CallPtr, d: syntax.CallPtr.new_(syntax.Call { Fun: m.as_node(), Args: args }).h.to_u64() }
-    if !rt.Str.eq(r#prop, rt.Str { v: 0 }) {
+    if !r#prop.is_empty() {
         let t1_ = r#prop
         let t2_ = m.as_node()
         m.set_Name(t1_)
@@ -1433,6 +1540,18 @@ pub fn slicesContainsSame(c: check.CheckerPtr, this: types.Type, ms: rt.Slice<ty
     return false
 }
 
+/// What tells the property `p` of the supertype `s` from the others that a class of type `this` delegates: its name and the types of
+/// its context parameters.
+priv fn CheckerPtr.key_of_property(c: check.CheckerPtr, this: types.Type, s: types.ClassSymPtr, p: check.MemberProp) -> rt.Str needs { rt.Go } {
+    let key = rt.text("prop ").concat(p.name)
+    for i in 0i64..p.getter.Contexts().len() {
+        let t = types.Subst_Apply(c.memberSubst(this, s), p.getter.Contexts().at(i).Type())
+        let (desc, _) = types.Desc(t)
+        key = key.concat(rt.text(" ")).concat(desc).concat(rt.text(" ")).concat(t.String())
+    }
+    key
+}
+
 // delegatedProps declares the properties of the interface delegated by
 // st that class d doesn't declare: each gets a getter, and a var a
 // setter, that call the delegate's.
@@ -1454,12 +1573,14 @@ pub fn CheckerPtr_delegatedProps_super(seen: rt.Map<rt.Str, bool>, cls: types.Cl
     let items = check.memberProps(s)
     for index in 0i64..items.len() {
         let p = items.at(index)
-        if seen.get(p.name) {
+        // Properties with other context parameters are others.
+        let key = c.key_of_property(this, s, p)
+        if seen.get(key) {
             continue
             // overridden in a subinterface
         }
-        seen.set(p.name, true)
-        let own = cls.Prop(p.name)
+        seen.set(key, true)
+        let own = c.propLike(cls, cls.Prop(p.name), p.getter.Contexts(), s)
         if !own.is_nil() {
             let (_, ok) = syntax.DelegatedPtr.narrow(own.Decl())
             if !ok {
@@ -1467,7 +1588,6 @@ pub fn CheckerPtr_delegatedProps_super(seen: rt.Map<rt.Str, bool>, cls: types.Cl
                 // declared by the class
             }
         }
-        let key = rt.text("prop ").concat(p.name)
         let other = r#from.get(key)
         if !other.is_nil() && other != st {
             let t5_ = cls.DisplayName()

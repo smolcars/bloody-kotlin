@@ -164,7 +164,7 @@ package. CI fails when a package gets more of them, unless others lose as many.
 
    | Where | What they hold | Owner |
    | --- | --- | --- |
-   | `types`, `classpath`, `javasrc`, `classfile`, `parallel.Answer` | A class that is read, or an error | Library classes |
+   | `types`, `parallel.Answer` | The body of an inline function, or an error | Library packages |
    | `host`, `files`, `disk`, `archive`, `failures`, `syntax`, `psi`, `inline`, `metadump` | Errors, most of them in tests | Library packages |
    | `driver` | Errors in tests | Driver |
    | `parallel.Pool` | What is used again | Runtime |

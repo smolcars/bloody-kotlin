@@ -1,0 +1,553 @@
+/// Writes value classes as kotlinc does. An object of one, its box, has the underlying value in a field. The members are static methods
+/// that take the underlying value first, as `this`. Those that override a member of an interface or of `Any` have an instance method,
+/// too, which calls them with the box's value.
+namespace codegen
+
+/// The value class that codegen writes.
+@derive(Copy)
+priv struct ValueClass {
+    class: types.ClassSymPtr
+    name: arena.Bytes
+    /// The underlying property, its type, and its descriptor.
+    property: types.VarSymPtr
+    value: types.Type
+    descriptor: arena.Bytes
+}
+
+priv fn ValueClass.of(class: types.ClassSymPtr) -> ValueClass needs { arena.Memory } {
+    let property = class.Underlying()
+    ValueClass { class, name: class.Name(), property, value: property.Type(), descriptor: descriptor_of(property.Type()) }
+}
+
+/// The descriptor of a static method that takes the value and what follows.
+priv fn ValueClass.taking(v: ValueClass, rest: [u8]) -> arena.Bytes needs { arena.Memory } { lasting(["(", v.descriptor.view(), rest]) }
+
+/// That of a member with a descriptor of its own.
+priv fn ValueClass.member(v: ValueClass, descriptor: [u8]) -> arena.Bytes needs { arena.Memory } { v.taking(descriptor[1..descriptor.len()]) }
+
+/// That of the method that computes the value.
+priv fn ValueClass.constructor(v: ValueClass) -> arena.Bytes needs { arena.Memory } { v.taking(joined([")", v.descriptor.view()])) }
+
+/// That of the method that returns it.
+priv fn ValueClass.getter(v: ValueClass) -> arena.Bytes needs { arena.Memory } { lasting(["()", v.descriptor.view()]) }
+
+/// The value's type with the first bounds of the class's type parameters in their place.
+priv fn ValueClass.bounded(v: ValueClass) -> SignaturePart needs { arena.Memory } {
+    let params = v.class.TypeParams().view()
+    let bounds = [types.Arg { T: if p.Bounds().len() > 0 { p.Bounds().at(0) } else { types.Type.Nullable(types.AnyType) } } for p in params]
+    SignaturePart { t: Substitution.of(params, bounds).apply(v.value) }
+}
+
+priv fn ValueClass.written(v: ValueClass) -> SignaturePart needs { arena.Memory } { SignaturePart { t: v.value, written: property_type_ref(v.property) } }
+
+/// Gives the method that codegen has begun its generic signature. Only `constructor-impl` declares the type parameters of the class.
+priv fn GenPtr.sign_value_method(
+    g: codegen.GenPtr, v: ValueClass, declared: [types.TypeParamSymPtr], params: [SignaturePart], result: SignaturePart, descriptor: [u8],
+) needs { arena.Memory } {
+    if v.class.TypeParams().len() == 0 { return }
+    sign(g.cls().LastMethod(), method_signature(declared, params, result, descriptor, 0, g.wildcards_in([], v.class)))
+}
+
+/// The same for a method that takes the value and `more`.
+priv fn GenPtr.sign_any_method(g: codegen.GenPtr, v: ValueClass, more: [types.Type], result: types.Type, descriptor: [u8]) needs { arena.Memory } {
+    let params: Vec<SignaturePart> = [if v.value.kind == .TypeParam { v.bounded() } else { v.written() }]
+    for t in more { params.push(SignaturePart { t }) }
+    g.sign_value_method(v, [], params, SignaturePart { t: result }, descriptor)
+}
+
+pub fn GenPtr.valueClass(g: codegen.GenPtr, d: syntax.ClassDeclPtr) -> classfile.ClassPtr needs { arena.Memory } {
+    let v = ValueClass.of(d.Sym())
+    let c = g.new_class(jvm.ACC_PUBLIC | jvm.ACC_FINAL | jvm.ACC_SUPER, v.name.view())
+    add_interfaces(c, v.class)
+    sign_class(c, v.class, c.Super().view())
+    g.set_cls(c)
+    g.set_owner(v.class)
+    g.write_underlying_property(v)
+    let functions = g.value_functions(d)
+    let declared: Vec<arena.Bytes> = []
+    for f in functions {
+        g.value_member(v, f, member_of(f.Sym()))
+        // A composable function computes its default values itself.
+        if hasDefaults(f.Params()) && !f.Sym().Composable() { g.defaults(f, v.class) }
+        g.composeCompat(f, 25)
+        if f.Override() {
+            add_instance_methods(mut declared, f.Sym())
+            g.value_override(f.Sym(), f.Plugin(), f)
+        }
+    }
+    for m in d.Members().view() {
+        if syntax.node(m) is .PropDecl(p) && p.Recv().is_nil() && !p.Getter().is_nil() { g.propBridges(p.Sym()) }
+    }
+    g.write_delegated_members(v, d, mut declared)
+    // What it inherits from interfaces: an instance method that calls the interface's, and a static one, for callers with the value.
+    for m in g.default_bridges(d, c) { g.value_inherited(v, m.name.view(), m.descriptor.view(), types.FunSymPtr {}) }
+    g.write_collection_methods(v.class)
+    // The boxed forms of `@JvmExposeBoxed` members come last: an override's instance method or a collection's bridge already is one.
+    for f in functions { g.expose_value_member(f) }
+    g.static_stubs(d)
+    let has_equals = declares(declared, "equals(Ljava/lang/Object;)Z")
+    if !declares(declared, "toString()Ljava/lang/String;") { g.write_to_string(v, d) }
+    if !declares(declared, "hashCode()I") { g.write_hash_code(v) }
+    if !has_equals { g.write_equals(v) }
+    g.write_box_constructor(v, d)
+    g.write_box_method(v)
+    g.write_value_equality(v, has_equals)
+    g.write_value_constructor(v, d)
+    for s in d.Secondaries().view() { g.value_secondary(v, s) }
+    g.expose_value_constructors(d)
+    for p in companionFields(d).view() { g.propField(c, p, false) }
+    g.constFields(c, d)
+    g.write_blocks(d, c)
+    g.staticInit(d)
+    c
+}
+
+/// Gives a class its interfaces. As with kotlinc, the Java interfaces of Kotlin's collection types come first, then their marker, then
+/// the others.
+priv fn add_interfaces(c: classfile.ClassPtr, class: types.ClassSymPtr) needs { arena.Memory } {
+    let interfaces = class.Interfaces().view()
+    for i in interfaces { if !i.Java().is_nil() { c.AddInterface(i.Name()) } }
+    for marker in collection_markers(class) { c.AddInterface(marker) }
+    for i in interfaces { if i.Java().is_nil() { c.AddInterface(i.Name()) } }
+}
+
+/// Writes the field with the value, the property's getter and `unbox-impl`. As with kotlinc, a property that isn't public has no getter.
+priv fn GenPtr.write_underlying_property(g: codegen.GenPtr, v: ValueClass) needs { arena.Memory } {
+    let (c, p) = (g.cls(), v.property)
+    let getter = types.GetterJVM(p)
+    let annotations = property_annotations(p)
+    g.add_field(jvm.ACC_PRIVATE | jvm.ACC_FINAL | field_flags(annotations), p.Name().view(), v.descriptor.view())
+    annotate_field(c.LastField(), annotations, v.value)
+    g.sign_field(c.LastField(), v.written(), v.descriptor.view(), false, [], v.class)
+    g.write_property_annotations(c, p, getter.view(), .None, annotations, ON_PROPERTY, propAnnotationsAccess(p))
+    let is_public = underlyingGetter(v.class)
+    if is_public {
+        g.begin(if p.Final() { jvm.ACC_PUBLIC | jvm.ACC_FINAL } else { jvm.ACC_PUBLIC }, getter.view(), v.getter().view())
+        let m = c.LastMethod()
+        m.AddAccess(accessorSynthetic(annotations, .Get))
+        annotate_default_accessor(m, annotations, .Get, [], v.value)
+        g.sign_accessor(m, v.written(), v.getter().view(), [], v.class, [])
+        g.return_field(v)
+    }
+    g.begin(jvm.ACC_PUBLIC | jvm.ACC_FINAL | jvm.ACC_SYNTHETIC, "unbox-impl", v.getter().view())
+    g.return_field(v)
+    for b in p.Bridges().view() { g.bridge(b, getter, arena.Row<types.VarSymPtr> {}, v.value, false, types.FunSymPtr {}, types.FunSymPtr {}) }
+    if is_public { g.expose_accessor(p, true, 1, types.ClassSymPtr {}) }
+}
+
+priv fn GenPtr.return_field(g: codegen.GenPtr, v: ValueClass) needs { arena.Memory } {
+    g.local(jvm.ALOAD, g.this_local())
+    g.get_field(v.name.view(), v.property.Name().view(), v.descriptor.view())
+    g.op(returnOp(v.value))
+    g.check()
+}
+
+/// The functions of a value class and the accessors of its properties, whose annotations this writes.
+priv fn GenPtr.value_functions(g: codegen.GenPtr, d: syntax.ClassDeclPtr) -> Vec<syntax.FunDeclPtr> needs { arena.Memory } {
+    let found: Vec<syntax.FunDeclPtr> = []
+    for m in d.Members().view() {
+        match syntax.node(m) {
+            .FunDecl(f) => found.push(f)
+            .PropDecl(p) => {
+                let (getter, setter) = (p.Getter(), p.Setter())
+                g.annotate_property(g.cls(), p, if p.Recv().is_nil() || getter.is_nil() { .None } else { .Some(getter.Sym().Recv()) })
+                if getter.is_nil() { continue }
+                getter.set_Override(getter.Override() || p.Override())
+                found.push(getter)
+                if !setter.is_nil() && !setter.Sym().is_nil() {
+                    setter.set_Override(setter.Override() || p.Override())
+                    found.push(setter)
+                }
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
+/// Writes the members of an interface that the class implements by delegation to its value: as kotlinc does, static methods that call
+/// them on the value, and the instance methods that call those.
+priv fn GenPtr.write_delegated_members(g: codegen.GenPtr, v: ValueClass, d: syntax.ClassDeclPtr, mut declared: Vec<arena.Bytes>) needs { arena.Memory } {
+    for m in d.Delegated().view() {
+        let (f, composable) = (m.Sym(), m.Fun())
+        if composable.is_nil() {
+            g.delegated(m)
+        } else {
+            // A composable one is a member of the class, with the annotations of the interface's.
+            composable.set_Annotations(arena.Row<syntax.Annotation> {})
+            g.value_member(v, composable, member_of(m.Target()))
+            g.value_override(f, false, composable)
+        }
+        add_instance_methods(mut declared, f)
+        if m.Super().is_nil() { g.value_inherited(v, types.InstanceJVM(f).view(), funDesc(f).view(), f) }
+    }
+}
+
+/// Adds the instance methods that a member has: its own and its bridges, which a default method of a generic interface would be again.
+priv fn add_instance_methods(mut declared: Vec<arena.Bytes>, f: types.FunSymPtr) needs { arena.Memory } {
+    declared.push(lasting([types.InstanceJVM(f).view(), funDesc(f).view()]))
+    for b in f.Bridges().view() { declared.push(b) }
+}
+
+priv fn declares(declared: [arena.Bytes], method: [u8]) -> bool needs { arena.Memory } { declared.any({ m => m.view() == method }) }
+
+/// Begins a static method that takes the value first, in local 0.
+priv fn GenPtr.begin_static(g: codegen.GenPtr, v: ValueClass, access: u16, name: str, descriptor: arena.Bytes, params: [classfile.ParamName]) needs { arena.Memory } {
+    g.begin(jvm.ACC_STATIC | access, name, descriptor.view())
+    name_params(g.cls().LastMethod(), params)
+    let _ = g.new_local(v.descriptor.view())
+}
+
+/// Returns false here, and true at `yes`.
+priv fn GenPtr.return_whether(g: codegen.GenPtr, yes: classfile.Label) needs { arena.Memory } {
+    g.int(0)
+    g.op(jvm.IRETURN)
+    g.place(yes)
+    g.int(1)
+    g.op(jvm.IRETURN)
+}
+
+/// Writes the instance method of a member that `Any` has, for a class that doesn't declare it.
+priv fn GenPtr.bridge_any_member(g: codegen.GenPtr, name: str, descriptor: str, params: [types.VarSymPtr], result: types.Type) needs { arena.Memory } {
+    let written = types.FunSym { JVMName: lasting([name, "-impl"]), Ret: result, Params: arena.Row.of<types.VarSymPtr>(params) }
+    g.value_bridge(name, descriptor, types.FunSymPtr.new_(written))
+}
+
+priv fn GenPtr.write_to_string(g: codegen.GenPtr, v: ValueClass, d: syntax.ClassDeclPtr) needs { arena.Memory } {
+    let descriptor = v.taking(")Ljava/lang/String;")
+    g.begin_static(v, jvm.ACC_PUBLIC, "toString-impl", descriptor, [value_parameter()])
+    g.sign_any_method(v, [], types.StringType, descriptor.view())
+    // Without the names of the classes around.
+    g.concat([text_item([d.Name().view(), "(", v.property.Name().view(), "="]), .Local { slot: 0, t: v.value }, text_item([")"])], false)
+    g.op(jvm.ARETURN)
+    g.check()
+    g.bridge_any_member("toString", "()Ljava/lang/String;", [], types.StringType)
+}
+
+priv fn GenPtr.write_hash_code(g: codegen.GenPtr, v: ValueClass) needs { arena.Memory } {
+    let descriptor = v.taking(")I")
+    g.begin_static(v, jvm.ACC_PUBLIC, "hashCode-impl", descriptor, [value_parameter()])
+    g.sign_any_method(v, [], types.IntType, descriptor.view())
+    let held = types.HeldAs(v.value)
+    if types.Unboxed(held) {
+        g.load(v.value, 0)
+        g.call_static(held.class.Name().view(), "hashCode-impl", descriptor.view())
+    } else {
+        g.hash_of(v.value, { => g.load(v.value, 0) })
+    }
+    g.op(jvm.IRETURN)
+    g.check()
+    g.bridge_any_member("hashCode", "()I", [], types.IntType)
+}
+
+priv fn GenPtr.write_equals(g: codegen.GenPtr, v: ValueClass) needs { arena.Memory } {
+    let descriptor = v.taking("Ljava/lang/Object;)Z")
+    let any = types.Type.Nullable(types.AnyType)
+    g.begin_static(v, jvm.ACC_PUBLIC, "equals-impl", descriptor, [value_parameter(), named("other")])
+    let other = g.new_local("Ljava/lang/Object;")
+    g.sign_any_method(v, [any], types.BoolType, descriptor.view())
+    let (no, yes) = (classfile.Label.new(), classfile.Label.new())
+    g.local(jvm.ALOAD, other)
+    g.test_class(v.name.view())
+    g.branch(jvm.IFEQ, no)
+    g.load(v.value, 0)
+    g.local(jvm.ALOAD, other)
+    g.cast(v.name.view())
+    g.call_virtual(v.name.view(), "unbox-impl", v.getter().view())
+    g.jump_if_equal(v.value, yes)
+    g.place(no)
+    g.return_whether(yes)
+    g.check()
+    let param = types.VarSymPtr.new_(types.VarSym { Name: lasting_text("other"), Type: any, Kind: .Param })
+    g.bridge_any_member("equals", "(Ljava/lang/Object;)Z", [param], types.BoolType)
+}
+
+/// Writes `equals-impl0`, which compares two values.
+priv fn GenPtr.write_value_equality(g: codegen.GenPtr, v: ValueClass, has_equals: bool) needs { arena.Memory } {
+    let descriptor = v.taking(joined([v.descriptor.view(), ")Z"]))
+    g.begin_static(v, jvm.ACC_PUBLIC | jvm.ACC_FINAL, "equals-impl0", descriptor, named_all(["p1", "p2"]))
+    let other = g.new_local(v.descriptor.view())
+    g.sign_value_method(v, [], [v.bounded(), v.bounded()], SignaturePart { t: types.BoolType }, descriptor.view())
+    g.load(v.value, 0)
+    g.load(v.value, other)
+    let held = types.HeldAs(v.value)
+    if has_equals {
+        // The class's own `equals`, as with kotlinc, with the box of the other value.
+        g.call_static(v.name.view(), "box-impl", v.taking(joined([")", class_descriptor(v.name.view()).view()])).view())
+        g.call_static(v.name.view(), "equals-impl", v.taking("Ljava/lang/Object;)Z").view())
+        g.op(jvm.IRETURN)
+    } else if types.Unboxed(held) && !held.is_nullable {
+        // Values of a value class, which may have its own `equals`.
+        let value = descriptor_of(held.class.Underlying().Type())
+        g.call_static(held.class.Name().view(), "equals-impl0", joined(["(", value.view(), value.view(), ")Z"]))
+        g.op(jvm.IRETURN)
+    } else {
+        let yes = classfile.Label.new()
+        g.jump_if_equal(v.value, yes)
+        g.return_whether(yes)
+    }
+    g.check()
+}
+
+/// Writes the constructor of the box. The methods that box and unbox are synthetic.
+priv fn GenPtr.write_box_constructor(g: codegen.GenPtr, v: ValueClass, d: syntax.ClassDeclPtr) needs { arena.Memory } {
+    let constructor = v.class.Ctor()
+    g.begin(jvm.ACC_PRIVATE | jvm.ACC_SYNTHETIC, "<init>", box_constructor(v.class, v.descriptor.view()))
+    annotate_constructor(g.cls().LastMethod(), constructor_modifiers(d), constructor.Params().view(), [], d.CtorParams().view(), 0, true)
+    let this = g.this_local()
+    let value = g.new_local(v.descriptor.view())
+    if !constructor.Exposed().is_nil() { let _ = g.new_local("Lkotlin/jvm/internal/BoxingConstructorMarker;") }
+    g.local(jvm.ALOAD, this)
+    g.call_constructor("java/lang/Object", "()V")
+    g.local(jvm.ALOAD, this)
+    g.load(v.value, value)
+    g.put_field(v.name.view(), v.property.Name().view(), v.descriptor.view())
+    g.op(jvm.RETURN)
+    g.check()
+}
+
+priv fn GenPtr.write_box_method(g: codegen.GenPtr, v: ValueClass) needs { arena.Memory } {
+    let descriptor = v.taking(joined([")", class_descriptor(v.name.view()).view()]))
+    g.begin_static(v, jvm.ACC_PUBLIC | jvm.ACC_FINAL | jvm.ACC_SYNTHETIC, "box-impl", descriptor, [value_parameter()])
+    g.create(v.name.view())
+    g.load(v.value, 0)
+    g.call_box_constructor(v.class, v.descriptor.view())
+    g.op(jvm.ARETURN)
+    g.check()
+}
+
+/// Writes `constructor-impl`, which runs the `init` blocks on the value and returns it. It is private if the constructor is: other
+/// classes call it with its accessor.
+priv fn GenPtr.write_value_constructor(g: codegen.GenPtr, v: ValueClass, d: syntax.ClassDeclPtr) needs { arena.Memory } {
+    let (c, constructor) = (g.cls(), v.class.Ctor())
+    let (params, is_private) = (constructor.Params(), constructor.Private())
+    let declared = d.CtorParams().at(0)
+    let param = declared.Sym()
+    let descriptor = v.constructor()
+    let modifiers = constructor_modifiers(d)
+    let exceptions = thrown(modifiers.Annotations().view(), .None)
+    g.begin(jvm.ACC_STATIC | (if is_private { jvm.ACC_PRIVATE } else { jvm.ACC_PUBLIC }), "constructor-impl", descriptor.view())
+    annotate_constructor(c.LastMethod(), modifiers, params.view(), [], d.CtorParams().view(), 0, is_private)
+    if !is_private { write_nullness(.Member(c.LastMethod()), v.value) }
+    let result = if v.value.kind == .TypeParam { v.bounded() } else { SignaturePart { t: v.value } }
+    g.sign_value_method(v, v.class.TypeParams().view(), [v.written()], result, descriptor.view())
+    g.leave_blocks("_init_$$lambda")
+    g.set_retType(types.UnitType)
+    let slot = g.new_local(v.descriptor.view())
+    g.setSlot(param, slot)
+    g.named(param)
+    if !is_private { g.checkParam(slot, v.value, declared.Name().view()) }
+    g.set_valueThis(true)
+    for m in d.Members().view() { if syntax.node(m) is .InitBlock(b) { g.block(b.Body(), types.UnitType, false) } }
+    g.set_valueThis(false)
+    g.load(v.value, 0)
+    g.op(returnOp(v.value))
+    g.check()
+    if !declared.Default().is_nil() {
+        let access = jvm.ACC_PUBLIC | jvm.ACC_STATIC | jvm.ACC_SYNTHETIC
+        let own = arena.Row.of<syntax.ParamPtr>([syntax.ParamPtr { h: syntax.CtorParam_Param.embedded(declared.h) }])
+        g.write_omitting_constructor(v, access, descriptor, exceptions, own, params)
+    }
+}
+
+/// Writes `constructor-impl$default`, for calls that omit arguments: it computes the default values.
+priv fn GenPtr.write_omitting_constructor(
+    g: codegen.GenPtr, v: ValueClass, access: u16, descriptor: arena.Bytes, exceptions: [arena.Bytes], declared: arena.Row<syntax.ParamPtr>,
+    params: arena.Row<types.VarSymPtr>,
+) needs { arena.Memory } {
+    g.begin(access, "constructor-impl$$default", defaults_descriptor(descriptor.view(), params.view(), DEFAULT_MARKER).view())
+    g.cls().LastMethod().throw(exceptions)
+    g.set_prefix(lasting_text("constructor_impl$$default$$lambda"))
+    g.fillDefaults(declared, params)
+    for p in params.view() { g.load(p.Type(), g.slot(p)) }
+    g.call_static(v.name.view(), "constructor-impl", descriptor.view())
+    g.op(returnOp(v.value))
+    g.check()
+}
+
+/// Writes a secondary constructor, as kotlinc does: a static `constructor-impl` that takes its parameters, calls the constructor that it
+/// delegates to for the value, runs its body with the value as `this`, and returns the value.
+priv fn GenPtr.value_secondary(g: codegen.GenPtr, v: ValueClass, d: syntax.SecondaryCtorPtr) needs { arena.Memory } {
+    let f = d.Sym()
+    let (params, is_private) = (f.Params().view(), f.Private())
+    let descriptor = method_descriptor(params, v.class.This())
+    let annotations = d.Annotations().view()
+    let exceptions = thrown(annotations, .None)
+    g.begin(jvm.ACC_STATIC | varargs_flag(params) | (if is_private { jvm.ACC_PRIVATE } else { jvm.ACC_PUBLIC }), "constructor-impl", descriptor.view())
+    let m = g.cls().LastMethod()
+    m.throw(exceptions)
+    write_annotations(.Member(m), annotations, UNTARGETED)
+    if !is_private { write_nullness(.Member(m), v.value) }
+    for i in 0..params.len() {
+        write_annotations(.Parameter(m, i), d.Params().at(i.to_i64()).Annotations().view(), UNTARGETED)
+        if !is_private { write_nullness(.Parameter(m, i), params[i].Type()) }
+    }
+    g.leave_blocks("_init_$$lambda")
+    g.set_retType(types.UnitType)
+    for p in params {
+        g.setSlot(p, g.new_local(paramDesc(p.Type()).view()))
+        g.named(p)
+    }
+    g.line(d.P())
+    if !is_private { g.checkParams([], types.VarSymPtr {}, params) }
+    g.valueCtorCall(d.Delegation())
+    let value = g.new_local(v.descriptor.view())
+    g.local(storeOp(v.value), value)
+    let body = d.Body()
+    if !body.is_nil() {
+        g.set_valueThis(true)
+        g.set_valueSelf(value)
+        g.set_valueCtor(true)
+        g.block(body, types.UnitType, false)
+        g.set_valueThis(false)
+        g.set_valueSelf(0)
+        g.set_valueCtor(false)
+    }
+    if g.code().Reachable() {
+        if !body.is_nil() { g.line(body.End()) }
+        g.load(v.value, value)
+        g.op(returnOp(v.value))
+    }
+    g.check()
+    if hasDefaults(d.Params()) {
+        let access = jvm.ACC_STATIC | jvm.ACC_SYNTHETIC | (if is_private { 0u16 } else { jvm.ACC_PUBLIC })
+        g.write_omitting_constructor(v, access, descriptor, exceptions, d.Params(), f.Params())
+    }
+}
+
+/// Writes the static method of a function or an accessor, with the annotations of `member`.
+priv fn GenPtr.value_member(g: codegen.GenPtr, v: ValueClass, d: syntax.FunDeclPtr, member: Member) needs { arena.Memory } {
+    let f = d.Sym()
+    let (name, descriptor) = (f.JVM(), v.member(funDesc(f).view()))
+    let access = jvm.ACC_PUBLIC | jvm.ACC_STATIC | varargsFlag(f) | member.synthetic()
+    // Members that a plugin adds are final, as with kotlinc.
+    if !d.Override() || d.Plugin() { access |= jvm.ACC_FINAL }
+    g.begin(access, name.view(), descriptor.view())
+    let m = g.cls().LastMethod()
+    write_method_flags(m, d.Annotations().view(), .None)
+    g.name_function(m, f, d, f.Params().view(), [], [value_parameter()])
+    let _ = g.new_local(v.descriptor.view())
+    if f.Suspend() {
+        g.name_local(0, "arg0")
+        // The continuation calls it with the value that it saved.
+        let callee = CalleePtr.new_(Callee { owner: v.name, name: name, desc: descriptor })
+        g.set_resume(ResumeCallPtr.new_(ResumeCall { callee: callee }))
+    }
+    g.set_valueThis(true)
+    defer { g.set_valueThis(false) }
+    let outer = g.publicInline()
+    // Copies in other files rename the classes of its object expressions.
+    let is_copied = d.Inline() || inlineAccessor(d)
+    g.set_publicInline(outer || is_copied && !f.Private())
+    if is_copied { g.shared().lockInline() }
+    defer { if is_copied { g.shared().unlockInline() } }
+    g.functionBody(d)
+    g.set_publicInline(outer)
+    g.copy_member_annotations(m, member, 1)
+    composableMark(m, f)
+    // Synthetic methods have no annotations for nullness.
+    if member.is_hidden { return }
+    write_nullness(.Member(m), if f.Suspend() { types.Type.Nullable(types.AnyType) } else { f.Ret() })
+    let params = bridgeParams(f).view()
+    for i in 0..params.len() { write_nullness(.Parameter(m, i + 1), params[i].Type()) }
+    if f.Suspend() { write_nullness(.Parameter(m, params.len() + 1), types.AnyType) }
+}
+
+/// Writes the instance method of a member that overrides an interface's, and its bridges: they call the static method with the box's
+/// value. If `@JvmExposeBoxed` exposes the member, which `d` declares, the instance method is its boxed form, as with kotlinc.
+fn GenPtr.value_override(g: codegen.GenPtr, f: types.FunSymPtr, is_final: bool, d: syntax.FunDeclPtr) needs { arena.Memory } {
+    let (name, target) = (types.InstanceJVM(f), f)
+    let exposure = value_exposure(d)
+    if exposure.is_nil() {
+        let descriptor = funDesc(f).view()
+        g.value_bridge(name.view(), descriptor, f)
+        let m = g.cls().LastMethod()
+        let own = g.cls().Method(f.JVM(), ValueClass.of(g.owner()).member(descriptor))
+        m.AddAccess(varargsFlag(f) | own.Access() & (jvm.ACC_SYNCHRONIZED | jvm.ACC_STRICT | jvm.ACC_SYNTHETIC))
+        // A delegated member has no exceptions, as with kotlinc.
+        if !d.is_nil() { m.Throws(own.Thrown()) }
+        if is_final { m.AddAccess(jvm.ACC_FINAL) }
+        composableMark(m, f)
+    } else {
+        name = exposure.Name()
+        target = boxed_form(f, name.view())
+        g.expose_value_member(d)
+        if !is_final { g.cls().LastMethod().RemoveAccess(jvm.ACC_FINAL) }
+    }
+    let descriptor = funDesc(target)
+    let own = lasting([name.view(), descriptor.view()])
+    let params = bridgeParams(target)
+    let boxing = f.BoxingBridges().view()
+    for b in f.Bridges().view() {
+        // The boxed form can be the bridge itself, and a collection has bridges of its own, such as `remove(int)`.
+        if b.view() == own.view() || g.cache().collection_bridge(g.owner(), b) { continue }
+        g.bridge(b, name, params, types.JVMRet(target), boxing.any({ other => other.view() == b.view() }), f.BridgeOf().get(b), f)
+        g.cls().LastMethod().CopyDeclared(g.cls().Method(name, descriptor))
+    }
+}
+
+/// Writes an instance method that calls the static one of a member with the box's value, and has its annotations.
+priv fn GenPtr.value_bridge(g: codegen.GenPtr, name: [u8], descriptor: [u8], f: types.FunSymPtr) needs { arena.Memory } {
+    let v = ValueClass.of(g.owner())
+    let own = funDesc(f).view()
+    let (params, method) = (f.Params().view(), v.member(own))
+    g.begin(jvm.ACC_PUBLIC, name, descriptor)
+    let m = g.cls().LastMethod()
+    g.name_function(m, f, syntax.FunDeclPtr {}, params, [], [])
+    let this = g.this_local()
+    let (given, taken) = (jvm_parameters(descriptor), jvm_parameters(own))
+    let slots = [g.new_local(p.view()) for p in given]
+    // It checks its parameters before the static method does, as with kotlinc.
+    if params.len() == given.len() { for i in 0..params.len() { g.checkParam(slots[i], params[i].Type(), params[i].Name().view()) } }
+    g.local(jvm.ALOAD, this)
+    g.get_field(v.name.view(), v.property.Name().view(), v.descriptor.view())
+    let all = bridgeParams(f).view()
+    // `BoxedParams` counts from the first parameter, with -1 for the receiver of a member extension.
+    let first = (all.len() - params.len()).to_i64()
+    let boxed = f.BoxedParams().view()
+    for i in 0..given.len() {
+        g.load_as(given[i].view(), slots[i])
+        if boxed.any({ b => b == i.to_i64() - first }) {
+            g.castBox(types.Type.Nullable(types.AnyType), all[i].Type())
+            g.unboxValue(all[i].Type())
+        } else {
+            g.convert_to(given[i].view(), taken[i].view())
+        }
+    }
+    g.call_static(v.name.view(), f.JVM().view(), method.view())
+    let result = jvm_result(descriptor)
+    g.convert_to(jvm_result(own), result)
+    g.return_as(result)
+    g.check()
+    m.CopyAnnotations(g.cls().Method(f.JVM(), method), 1)
+    m.OwnDeprecation()
+}
+
+/// Writes the static method for a member that the class inherits. It calls the instance method on the box and has its annotations.
+priv fn GenPtr.value_inherited(g: codegen.GenPtr, v: ValueClass, name: [u8], descriptor: [u8], f: types.FunSymPtr) needs { arena.Memory } {
+    let own = g.cls().Method(lasting_text(name), lasting_text(descriptor))
+    let static_name = if is_mangled(name) { joined([name]) } else { joined([name, "-impl"]) }
+    g.begin(jvm.ACC_PUBLIC | jvm.ACC_STATIC | own.Access() & jvm.ACC_SYNTHETIC, static_name, v.member(descriptor).view())
+    let m = g.cls().LastMethod()
+    if !f.is_nil() { g.name_function(m, f, syntax.FunDeclPtr {}, f.Params().view(), [], [value_parameter()]) }
+    m.CopyAnnotations(own, -1)
+    own.OwnDeprecation()
+    m.Throws(own.Thrown())
+    let _ = g.new_local(v.descriptor.view())
+    g.load(v.value, 0)
+    g.boxValue(v.class.This())
+    for p in jvm_parameters(descriptor) { g.load_as(p.view(), g.new_local(p.view())) }
+    g.call_virtual(v.name.view(), name, descriptor)
+    g.return_as(jvm_result(descriptor))
+    g.check()
+}
+
+/// Whether a member's JVM name ends with the hash of its value class types, before a module's name if it is internal.
+/// shortcut: so does `a-1234567`, when a value class inherits a default method with such a name.
+priv fn is_mangled(name: [u8]) -> bool {
+    let end = name.len()
+    while end > 0 && name[end - 1] != '$' { end -= 1 }
+    ends_with_hash(name) || end > 0 && ends_with_hash(name[0..end - 1])
+}
+
+priv fn ends_with_hash(name: [u8]) -> bool { name.len() > 8 && name[name.len() - 8] == '-' }

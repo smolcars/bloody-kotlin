@@ -61,32 +61,21 @@ pub fn CheckerPtr.ifExpr(c: check.CheckerPtr, x: syntax.IfPtr, want: types.Type,
     t
 }
 
-/// The type expected of the branch `body`
-priv fn CheckerPtr.want_of_branch(c: check.CheckerPtr, i: CheckedIf, body: syntax.BlockPtr) -> types.Type needs { rt.Go } {
-    check.litBranchWant(body, if i.can_contradict && c.contradictingBranch(body, i.expected) { types.InvalidType } else { i.expected }, i.is_dependent)
-}
-
-priv fn CheckerPtr.check_if_body(c: check.CheckerPtr, i: CheckedIf, body: syntax.BlockPtr, want: types.Type) -> types.Type needs { rt.Go } {
-    c.ifBranch(body, want, i.is_value, i.sink.is_nil(), i.pending, i.is_dependent, i.sink)
-}
-
 // Without `else`
 
 priv fn CheckerPtr.check_if_alone(c: check.CheckerPtr, mut i: CheckedIf, when_true: arena.Row<check.Narrow>, when_false: arena.Row<check.Narrow>) -> types.Type needs { rt.Go } {
     let x = i.x
     let needs_else = i.is_value && !c.tailIfs().get(x)
+    // The branch isn't there because of a syntax error, as in an `if (c)` at the end of a block. K2 doesn't report that `if`.
+    let is_missing = x.Then().Stmts().len() == 1 && syntax.node(x.Then().Stmts().at(0)) is .ExprStmt(s) && syntax.IsInvalid(s.X())
     // K2 types it by its branch, which then mismatches an expected type as a whole: also for `val u: Unit = if (c) 42`.
-    let has_type_of_branch = needs_else && !is_missing_branch(x.Then()) && !c.unitReturned(x.as_node(), i.want)
-    check.CheckerPtr.push(c)
-    c.r#scope().set_narrows(when_true)
-    i.exits.push(c.watchExit())
-    let t = c.check_if_body(i, x.Then(), if has_type_of_branch { types.InvalidType } else { c.want_of_branch(i, x.Then()) })
-    c.set_clOuter(arena.Row<types.Type> {})
-    check.CheckerPtr.pop(c)
-    i.exits.push(c.startExit(when_false))
+    let has_type_of_branch = needs_else && !is_missing && !c.unitReturned(x.as_node(), i.want)
+    if has_type_of_branch { i.expected = types.InvalidType }
+    let (t, exit) = c.check_if_branch(i, IfBranch { body: x.Then(), narrows: when_true }, .None, false)
+    i.exits = arena.Row.of<check.BranchExitPtr>([exit, c.startExit(when_false)])
     c.note_failed_builders(i, arena.Row.of<syntax.BlockPtr>([x.Then()]))
     if needs_else { c.markElseless(x.as_node()) }
-    if !needs_else || is_missing_branch(x.Then()) {
+    if !needs_else || is_missing {
         let _ = c.completeBranches(i.pending.get(), types.NothingType, check.noWant, false, false)
         return types.UnitType
     }
@@ -115,22 +104,17 @@ priv fn CheckerPtr.check_if_else(c: check.CheckerPtr, mut i: CheckedIf, first: I
     let first_type = types.NothingType
     let second_type = types.NothingType
     if c.is_first_checked_last(i, first, second) {
-        let (t, exit) = c.check_if_branch(i, second, first, first_type, true)
+        let (t, second_exit) = c.check_if_branch(i, second, .Some((first, first_type)), true)
         second_type = t
-        let (t, first_exit) = c.check_if_branch(i, first, second, second_type, false)
+        let (t, first_exit) = c.check_if_branch(i, first, .Some((second, second_type)), false)
         first_type = t
-        i.exits = arena.Row.of<check.BranchExitPtr>([first_exit, exit])
+        i.exits = arena.Row.of<check.BranchExitPtr>([first_exit, second_exit])
     } else {
-        check.CheckerPtr.push(c)
-        c.r#scope().set_narrows(first.narrows)
-        i.exits.push(c.watchExit())
-        if first.has_literal { c.clBranchFor(first.body, i.outer) }
-        first_type = c.check_if_body(i, first.body, c.want_of_branch(i, first.body))
-        c.set_clOuter(arena.Row<types.Type> {})
-        check.CheckerPtr.pop(c)
-        let (t, exit) = c.check_if_branch(i, second, first, first_type, true)
+        let (t, first_exit) = c.check_if_branch(i, first, .None, false)
+        first_type = t
+        let (t, second_exit) = c.check_if_branch(i, second, .Some((first, first_type)), true)
         second_type = t
-        i.exits.push(exit)
+        i.exits = arena.Row.of<check.BranchExitPtr>([first_exit, second_exit])
     }
     c.note_failed_builders(i, bodies)
     if i.is_value { c.value_of_branches(i, bodies, first_type, second_type) } else { c.finish_if_statement(i, bodies, first_type, second_type) }
@@ -148,22 +132,25 @@ priv fn CheckerPtr.is_first_checked_last(c: check.CheckerPtr, i: CheckedIf, firs
     i.expected.kind == .Invalid && c.refsIn(check.lastExpr(first.body)).len() > 0 && c.refsIn(check.lastExpr(second.body)).len() == 0
 }
 
-/// Checks a branch after the `other`, whose type is `other_type`, and returns its type and what the variables are at its end.
-priv fn CheckerPtr.check_if_branch(c: check.CheckerPtr, i: CheckedIf, branch: IfBranch, other: IfBranch, other_type: types.Type, is_else: bool) -> (types.Type, check.BranchExitPtr) needs { rt.Go } {
+/// Checks a branch, after the `other` one if there is one, which comes with its type. Returns its type and what the variables are at its end.
+priv fn CheckerPtr.check_if_branch(c: check.CheckerPtr, i: CheckedIf, branch: IfBranch, other: Option<(IfBranch, types.Type)>, is_else: bool) -> (types.Type, check.BranchExitPtr) needs { rt.Go } {
     let body = branch.body
-    let other_types = arena.Row.of<types.Type>([other_type])
     check.CheckerPtr.push(c)
     c.r#scope().set_narrows(branch.narrows)
     let exit = c.watchExit()
-    let named: Option<syntax.IdentPtr> = if is_else { c.csrBranch(body, i.is_value, other_types) } else { .None }
+    let named: Option<syntax.IdentPtr> = if is_else && other is .Some((_, t)) { c.csrBranch(body, i.is_value, arena.Row.of<types.Type>([t])) } else { .None }
     if branch.has_literal {
+        let around = i.outer
         // A literal in the first branch says nothing of one in the `else`.
-        let says_type = !is_else || !other.has_literal
-        c.clBranchFor(body, if says_type { arena.Row.of<types.Type>([check.pendingType(i.pending.get(), other.body, other_type)]).with_all(i.outer) } else { i.outer })
+        if other is .Some((o, t)) && !(is_else && o.has_literal) { around = arena.Row.of<types.Type>([check.pendingType(i.pending.get(), o.body, t)]).with_all(i.outer) }
+        c.clBranchFor(body, around)
     }
-    let want = c.lambdaBranchWant(body, other_type, c.want_of_branch(i, body), i.is_value)
-    c.otherBranches(check.lastExpr(body), arena.Row.of<syntax.BlockPtr>([other.body]), other_types)
-    let t = c.check_if_body(i, body, want)
+    let want = check.litBranchWant(body, if i.can_contradict && c.contradictingBranch(body, i.expected) { types.InvalidType } else { i.expected }, i.is_dependent)
+    if other is .Some((o, t)) {
+        want = c.lambdaBranchWant(body, t, want, i.is_value)
+        c.otherBranches(check.lastExpr(body), arena.Row.of<syntax.BlockPtr>([o.body]), arena.Row.of<types.Type>([t]))
+    }
+    let t = c.ifBranch(body, want, i.is_value, i.sink.is_nil(), i.pending, i.is_dependent, i.sink)
     c.set_clOuter(arena.Row<types.Type> {})
     c.end_csr_branch(named)
     check.CheckerPtr.pop(c)
@@ -210,6 +197,3 @@ priv fn CheckerPtr.value_of_branches(c: check.CheckerPtr, i: CheckedIf, bodies: 
 
 /// Whether `b` is an empty branch without braces.
 fn is_bare_empty(b: syntax.BlockPtr) -> bool needs { rt.Go } { b.Stmts().len() == 0 && syntax.Pos.same(b.End(), syntax.Pos {}) }
-
-/// Whether the branch isn't there because of a syntax error, as in an `if (c)` at the end of a block. K2 doesn't report that `if`.
-priv fn is_missing_branch(b: syntax.BlockPtr) -> bool needs { rt.Go } { b.Stmts().len() == 1 && syntax.node(b.Stmts().at(0)) is .ExprStmt(s) && syntax.IsInvalid(s.X()) }

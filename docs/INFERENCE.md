@@ -279,6 +279,8 @@ program shows the cause.
 | 2 | `return (when (d) { true -> 1u!!; false -> null.orSo(ub) })!!` for an `Any?`, and `typed(same(1u, -(-(127))))` in such a tree: a branch ends in a generic call where a type is expected |
 | 2 | `l == (maybe(1) ?: 2)` for a `Long` and a `fun <T> maybe(x: T): T?`: refused here, as the right side is an `Int` |
 | 2 | `"s" % 3`, `true + id(3)` and `'c' * id(3)` with extension operators that take a `Long` and an `Any`: the `Any` one is called here. kotlinc calls the `Long` one |
+| 2 | `on(id(p), "s")` for a function `p`, a `fun <T> on(p: Predicate<T>, x: T)` and one of an `Any?`: the `Any?` one is called here, and the other in kotlinc |
+| 2 | `on(f, maybe(3) ?: 0)` for a function `f` with an `on(Any, Long?)`, an `on(Any, Any?)` and an `on(Handler, String)`: the `Any?` one is called here. kotlinc calls the `Long?` one |
 | 2 | `append(null)` on a `StringBuilder`, and `m.xy(3)` for a `Base.xy(Long)` and a `Derived.xy(Any)`: accepted here, ambiguous in kotlinc |
 | 2 | `pick(mapOf(1L to "s"), if (c) listOf(1) else emptyList())` with a `pick(Map<K, String>, K)` and one of a `List<K>`: ambiguous in kotlinc. The code generation refuses it here, without that error |
 | 2 | `two(1u + 1u, 3)` for a `two(a: T, b: T)`: accepted here |

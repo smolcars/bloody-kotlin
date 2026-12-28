@@ -1,4 +1,4 @@
-// FILE: Lib.kt
+// FILE: lib/Lib.kt
 package l
 
 class Out(val j: Int) {

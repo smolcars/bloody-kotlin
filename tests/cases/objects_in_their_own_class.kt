@@ -48,3 +48,18 @@ fun <T> any(t: T) = 1
 fun <T> any(t: () -> T) = 2
 val r = any { object : A() { val x = 1 } }
 fun main() {}
+
+// CASE: object expressions that inherit what they can't
+// NAMES:
+interface I { fun f(): Int = 1; val p: Int get() = 1; fun d() = 1 }
+abstract class A {
+    abstract fun a(): Int
+    fun f() = object : A() {}
+    val p = object : A() { override fun a() = "" }
+    fun g() = object : A(), I { override fun a() = 1 }
+    fun h() = object : A() { override fun a() = 1; fun h() = 2; inner class In : A(), I }
+    fun k() = run { object : A() { override fun a() = 1; val p = 1 } }
+    fun l() = { class L : A(), I; L() }
+    open fun o() = object : A() { override fun a() = 1; override fun o() = 1 }
+}
+fun main() {}

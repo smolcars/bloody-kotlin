@@ -311,6 +311,10 @@ that returns one. None has a fix planned yet.
   can be null for kotlinc, so it refuses this. For a `Box<String?>` ours does too.
 - `wait()`, `notify()`, `notifyAll()`, `getClass()`, `clone()` and `finalize()` on an `Any`.
   `Any` and Java's `Object` are one class for ours, so it takes Java's members for both.
+- `override fun annotationType()` in a class that extends `Annotation`, for the same
+  reason: Kotlin's has no such member. Ours even asks for it.
+- `class K : Exception(), J` for a Java `interface J { Throwable getCause(); }`. Kotlin's
+  `Throwable` has only the property `cause`, so kotlinc misses the method.
 - Metro: `@ContributesIntoSet` on a class that has no constructor to inject.
 - Compose: a composable call inside `runCatching { }`.
 - Compose: a `@Composable operator fun setValue`.

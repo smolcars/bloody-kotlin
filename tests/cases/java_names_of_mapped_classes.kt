@@ -128,9 +128,25 @@ public class JL extends java.util.ArrayList<String> { public int size() { return
 class E(override val message: String, override val cause: Throwable?) : JE()
 class S : JS() { override val length: Int get() = super.length + 1 }
 class L : JL() { override val size: Int get() = 9 }
+class N : Exception("n") { fun getMessage() = 5 }
 
 fun main() {
     val e: RuntimeException = E("e", Error("c")); println(e.message + e.cause?.message)
     val s: CharSequence = S(); println(s.length)
     val l: List<String> = L(); println(l.size)
+    println(N().getMessage()); println(N().message)
 }
+// CASE: accidental overrides of getters
+// NAMES:
+// FILE: JM.java
+public interface JM { String getMessage(); }
+// FILE: JVar.java
+public class JVar extends KVar { @Override public String getMessage() { return "2"; } }
+// FILE: Main.kt
+class A1 : Exception(), JM { override fun getMessage() = "x" }
+class A2 : Exception() { fun getMessage() = "x" }
+class A3 : Exception() { fun getCause(): Throwable? = null }
+val a4 = object : Exception() { fun getMessage() = "x" }
+open class KVar : Exception() { override var message: String? = "1" }
+class B1 : JVar()
+class B2 : JVar() { override var message: String? = "x" }

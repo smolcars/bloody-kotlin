@@ -1,0 +1,141 @@
+/// Fetches JetBrains' compiler, the libraries and the test data that the checks need.
+/// All of it goes to `inputs` in the work folder and is checked again each time, so a cached copy is as good as a new one.
+namespace fetch_inputs
+
+/// JetBrains' commit with the test data and the good results.
+pub const KOTLIN: str = "9e595e8c8769c928d75875e38cf9daa27f10105e"
+/// What the box and diagnostics suites read from JetBrains' repository.
+priv const SOURCES: [str; 5] = [
+    "/compiler/testData/codegen/box/", "/compiler/testData/diagnostics/", "/compiler/**/*Errors.kt", "/core/language.version-settings/", "/third-party/",
+]
+
+/// A line of tools/inputs.tsv. Several can have the same variable, which is a class path then.
+pub struct Input { variable: str, file: str, sha256: str, url: str }
+
+pub fn pinned(table: str) -> Vec<Input> fails { work.Refused } {
+    let rows = table.lines()
+    if rows.is_empty() || !rows[0].starts_with("variable\t") { fail work.refuse("inputs.tsv needs its header") }
+    let inputs: Vec<Input> = []
+    for line in rows[1..] {
+        let f = line.split("\t")
+        if f.len() != 4 { fail work.refuse("inputs.tsv: $line") }
+        inputs.push(Input { variable: f[0].clone(), file: f[1].clone(), sha256: f[2].clone(), url: f[3].clone() })
+    }
+    inputs
+}
+
+/// Fetches what is missing or not as it was, and returns the variables that the checks read.
+pub fn fetch(with_sources: bool) -> Map<str, str> needs { work.System } fails { std.sys.IoError, work.Refused } {
+    let folder = std.path.join(work.folder()?, "inputs")
+    let (downloads, unpacked) = (std.path.join(folder, "downloads"), std.path.join(folder, "unpacked"))
+    std.sys.Fs.make_dir_all(downloads)?
+    std.sys.Fs.make_dir_all(unpacked)?
+    let inputs = pinned(work.read(std.path.join(git.root()?, "tools/inputs.tsv"))?)?
+    download(inputs, downloads)?
+    let variables: Map<str, str> = Map.new()
+    for input in inputs {
+        let path = unpack(std.path.join(downloads, input.file), input.sha256, unpacked)?
+        let value = if variables.lookup(input.variable) is .Some(before) { "$before:$path" } else { path }
+        variables.insert(input.variable.clone(), value)
+    }
+    if with_sources { variables.insert("KOTLIN_SOURCE", fetch_sources(std.path.join(folder, "kotlin"))?) }
+    variables
+}
+
+/// Downloads the files that aren't there with the right content, four at a time.
+pub fn download(inputs: [Input], folder: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    let missing: Vec<Input> = []
+    for i in inputs { if !is_good(std.path.join(folder, i.file), i.sha256)? { missing.push(i.clone()) } }
+    if missing.is_empty() { return }
+    let args: Vec<str> = ["-fsSL", "--retry", "3", "--connect-timeout", "60", "-Z", "--parallel-max", "4"]
+    for input in missing { args.append_move(["-o", "${std.path.join(folder, input.file)}.part", input.url.clone()]) }
+    let _ = work.run(folder, "curl", args)?
+    for input in missing {
+        let file = std.path.join(folder, input.file)
+        if !is_good("$file.part", input.sha256)? { fail work.refuse("${input.file} does not have the pinned hash") }
+        std.sys.Fs.rename("$file.part", file)?
+    }
+}
+
+priv fn is_good(file: str, sha256: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.exists(file)? && work.digest(file)? == sha256 }
+
+/// What the checks use of a download: a JAR, the classes of an Android library or the folder of the compiler.
+/// An earlier copy stays if it is the same as a new one, as another check may be reading it.
+pub fn unpack(file: str, sha256: str, folder: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    let name = std.path.file_name(file) ?? ""
+    if name.ends_with(".jar") { return file.clone() }
+    let out = std.path.join(folder, sha256)
+    let new = std.test.TempDir.new_in(folder, "new")?
+    defer std.test.TempDir.close_quiet(move new)
+    let part = std.path.join(new.path(), "part")
+    let content = if name.ends_with(".aar") { "${name[..name.len() - 4]}.jar" } else { "kotlinc" }
+    if name.ends_with(".aar") {
+        let _ = work.run(folder, "unzip", ["-q", file.clone(), "classes.jar", "-d", part.clone()])?
+        std.sys.Fs.rename(std.path.join(part, "classes.jar"), std.path.join(part, content))?
+    } else {
+        let _ = work.run(folder, "unzip", ["-q", file.clone(), "-d", part.clone()])?
+        let tools = std.path.join(part, "kotlinc/bin")
+        let args: Vec<str> = ["755"]
+        for tool in std.sys.Fs.list(tools)? { args.push(tool.name.clone()) }
+        let _ = work.run(tools, "chmod", args)?
+    }
+    if !std.sys.Fs.exists(out)? || !same(part, out)? {
+        let _ = work.run(folder, "rm", ["-rf", out.clone()])?
+        std.sys.Fs.rename(part, out)?
+    }
+    std.path.join(out, content)
+}
+
+priv fn same(one: str, other: str) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.command("diff")
+    command.args = ["-rq", one.clone(), other.clone()]
+    std.sys.run_bytes(command, 0)?.status is .Code(0)
+}
+
+/// A sparse checkout of the pinned commit.
+priv fn fetch_sources(folder: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    if std.sys.Fs.exists(std.path.join(folder, ".git"))? && is_checked_out(folder)? { return folder.clone() }
+    let _ = work.run(".", "rm", ["-rf", folder.clone()])?
+    std.sys.Fs.make_dir_all(folder)?
+    let patterns: Vec<str> = ["sparse-checkout", "set", "--no-cone"]
+    patterns.append_cloned(SOURCES.to_vec())
+    let commands: Vec<Vec<str>> = [
+        ["init", "-q"], ["remote", "add", "origin", "https://github.com/JetBrains/kotlin"],
+        ["config", "remote.origin.promisor", "true"], ["config", "remote.origin.partialclonefilter", "blob:none"],
+        patterns, ["fetch", "-q", "--depth", "1", "--filter=blob:none", "origin", KOTLIN.clone()], ["checkout", "-q", KOTLIN.clone()],
+    ]
+    for command in commands { let _ = git.output(folder, command)? }
+    folder.clone()
+}
+
+/// Whether the folder is at the pinned commit, with all that the checks read. The suites check that no file changed.
+priv fn is_checked_out(folder: str) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    let state = try { [git.lines(folder, ["rev-parse", "HEAD"])?, git.lines(folder, ["sparse-checkout", "list"])?] } catch {
+        work.Refused { .. } => { return false }
+        _ => ?
+    }
+    state[0] == [KOTLIN.clone()] && state[1] == SOURCES.to_vec()
+}
+
+/// A value as a shell reads it, without quotes where it needs none.
+pub fn quoted(value: str) -> str {
+    let plain = !value.is_empty() && std.bytes.of_str(value).all({ b =>
+        (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || std.bytes.of_str("_@%+=:,./-").contains(b)
+    })
+    if plain { value.clone() } else { "'${value.replace("'", "'\"'\"'")}'" }
+}
+
+/// Fetch JetBrains' compiler and the libraries that the checks need. It prints the variables that they read, for `vars=$(proof fetch-inputs) && eval "$vars"`.
+@derive(cli.Command)
+@cli.Command(name: "fetch-inputs")
+priv struct Options {
+    @cli.Command(help: "Also fetch JetBrains' test data")
+    sources: bool
+}
+
+pub fn main_(args: Vec<str>) -> u8 needs { work.System } fails { std.sys.IoError, work.Refused, cli.Usage } {
+    let options = cli.parse<Options>(args)?
+    let variables = fetch(options.sources)?
+    for name in variables.keys_view() { std.sys.Stdio.write_out("export $name=${quoted(variables.lookup(name) ?? "")}\n")? }
+    0
+}

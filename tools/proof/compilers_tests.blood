@@ -1,0 +1,136 @@
+namespace compilers
+
+/// A folder of the test with a stand-in for Kotlin, whose compiler writes a class and counts its calls.
+priv fn setup(root: str, code: u8) -> Setup needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    for folder in ["kotlin/lib", "kotlin/bin", "cache", "worker", "src", "library"] { std.sys.Fs.make_dir_all("$root/$folder")? }
+    std.sys.Fs.write_atomic("$root/kotlin/lib/kotlin-compiler.jar", "no jar")?
+    std.sys.Fs.write_atomic("$root/kotlin/lib/kotlin-stdlib.jar", "library")?
+    std.sys.Fs.write_atomic("$root/kotlin/bin/kotlinc", "#!/bin/sh\necho call >> '$root/calls'\n[ ! -e '$root/out' ] || echo old >> '$root/calls'\nmkdir -p '$root/out'\nprintf class > '$root/out/MainKt.class'\necho said\nexit $code\n")?
+    let _ = work.run(root, "chmod", ["755", "$root/kotlin/bin/kotlinc"])?
+    std.sys.Fs.write_atomic("$root/src/Main.kt", MAIN)?
+    std.sys.Fs.write_atomic("$root/library/A.class", "one")?
+    Setup { compiler: "$root/none", kotlin: "$root/kotlin", jars: Map.new(), java: "java", worker: "$root/worker", cache: .Some("$root/cache"), assertions: false, tmp: root.clone() }
+}
+
+priv const MAIN: str = "fun main() {}\n"
+
+priv fn module(root: str) -> Module { Module { sources: ["$root/src/Main.kt"], root: "$root/src", classpath: "$root/kotlin/lib/kotlin-stdlib.jar:$root/library", out: "$root/out" } }
+
+test "a compile has another key if something that it reads is different" {
+    provide { std.sys.Host } {
+        let folder = std.test.TempDir.new_in(std.path.join(work.folder()?, "tmp"), "compilers")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let root = folder.path().clone()
+        let setup = setup(root, 0)?
+        let worker = Worker.new(setup)
+        defer Worker.abort(move worker)
+        let m = module(root)
+        let first = worker.key(setup, m)?
+        assert worker.key(setup, m)? == first
+        assert worker.key(setup, Module { options: ["-Werror"], ..m.clone() })? != first
+        assert worker.key(setup, Module { friend: .Some("$root/library"), ..m.clone() })? != first
+        assert worker.key(setup, Module { classpath: "$root/library", ..m.clone() })? != first
+        std.sys.Fs.write_atomic("$root/src/Main.kt", "fun main() = println()\n")?
+        assert worker.key(setup, m)? != first
+        std.sys.Fs.write_atomic("$root/src/Main.kt", MAIN)?
+        assert worker.key(setup, m)? == first
+        std.sys.Fs.write_atomic("$root/library/A.class", "two")?
+        assert worker.key(setup, m)? != first
+        // The same files somewhere else have the same key.
+        std.sys.Fs.write_atomic("$root/library/A.class", "one")?
+        std.sys.Fs.rename("$root/src", "$root/other")?
+        std.sys.Fs.rename("$root/library", "$root/moved")?
+        assert worker.key(setup, Module { sources: ["$root/other/Main.kt"], root: "$root/other", classpath: "$root/kotlin/lib/kotlin-stdlib.jar:$root/moved", out: "$root/out" })? == first
+    }
+}
+
+test "a compiler of its own does what the JVM can't, and a result is kept" {
+    provide { std.sys.Host } {
+        let folder = std.test.TempDir.new_in(std.path.join(work.folder()?, "tmp"), "compilers")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let root = folder.path().clone()
+        let setup = setup(root, 0)?
+        let worker = Worker.new(setup)
+        defer Worker.abort(move worker)
+        // What the JVM left.
+        std.sys.Fs.make_dir_all("$root/out")?
+        std.sys.Fs.write_atomic("$root/out/Partial.class", "partial")?
+        let done = worker.compile(setup, .JetBrains, module(root))?
+        assert done.code == 0 && done.text == "said\n"
+        assert !std.sys.Fs.exists("$root/out/Partial.class")?
+        let again = worker.compile(setup, .JetBrains, Module { out: "$root/again", ..module(root) })?
+        assert again.code == 0 && again.text == "said\n"
+        assert work.read("$root/again/MainKt.class")? == "class"
+        assert work.read("$root/calls")? == "call\n"
+    }
+}
+
+test "a compiler that breaks isn't kept" {
+    provide { std.sys.Host } {
+        let folder = std.test.TempDir.new_in(std.path.join(work.folder()?, "tmp"), "compilers")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let root = folder.path().clone()
+        let setup = setup(root, 2)?
+        let worker = Worker.new(setup)
+        defer Worker.abort(move worker)
+        assert worker.compile(setup, .JetBrains, module(root))?.code == 2
+        assert std.sys.Fs.list("$root/cache")?.is_empty()
+    }
+}
+
+test "a kept result without an exit code is none" {
+    provide { std.sys.Host } {
+        let folder = std.test.TempDir.new_in(std.path.join(work.folder()?, "tmp"), "compilers")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let root = folder.path().clone()
+        assert recall("$root/none", "$root/out")?.is_none()
+        std.sys.Fs.write_atomic("$root/said", "2 broke")?
+        assert recall(root, "$root/out")?.is_none()
+        std.sys.Fs.write_atomic("$root/said", "1 refused")?
+        assert recall(root, "$root/out")? is .Some(done) && done.text == "refused"
+    }
+}
+
+test "an answer that can't be right is none" {
+    provide { std.sys.Host } {
+        for (script, code) in [("read x; printf '0\\tb2s=\\n'", 0i64), ("read x; printf '0\\tb2s='", -1), ("read x; printf '0\\t!!!\\n'", -1), ("read x; printf 'x\\tb2s=\\n'", -1), ("read x; printf '%s\\n' -1", -1), ("exit 0", -1)] {
+            let jvm = Jvm { program: "sh", args: ["-c", script.clone()], running: .None }
+            defer Jvm.end(move jvm)
+            assert (if jvm.ask("R", ["cp", "Main"])? is .Some(done) { done.code } else { -1 }) == code
+        }
+    }
+}
+
+/// Programs that leave something behind, or that Java doesn't start.
+priv const PROGRAMS: [(str, str, i64, str); 7] = [
+    ("Good", "public static void main(String[] a) { System.out.println(\"ok\"); }", 0, "ok\n"),
+    ("PrivateMain", "private static void main(String[] a) { System.out.println(\"nope\"); }", 1, ""),
+    ("IntMain", "static { System.out.println(\"clinit\"); } public static int main(String[] a) { return 0; }", 1, ""),
+    ("ReadsInput", "public static void main(String[] a) throws Exception { System.out.println(System.in.read()); }", 0, "-1\n"),
+    ("SetsProperty", "public static void main(String[] a) { System.out.println(System.getProperty(\"case.marker\")); System.setProperty(\"case.marker\", \"leaked\"); }", 0, "null\n"),
+    ("Daemon", "public static void main(String[] a) { Thread t = new Thread(() -> { try { Thread.sleep(60000); } catch (InterruptedException e) {} }); t.setDaemon(true); t.start(); System.out.println(\"daemon\"); }", 0, "daemon\n"),
+    ("GoesOn", "public static void main(String[] a) { new Thread(() -> { try { Thread.sleep(50); } catch (InterruptedException e) {} System.out.println(\"late\"); }).start(); System.out.println(\"main\"); }", 0, "main\nlate\n"),
+]
+
+test "programs on one JVM don't see each other" {
+    provide { std.sys.Host } {
+        let folder = std.test.TempDir.new_in(std.path.join(work.folder()?, "tmp"), "compilers")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let root = folder.path().clone()
+        let setup = setup(root, 0)?
+        let sources: Vec<str> = ["-d", setup.worker.clone(), "${git.root()?}/tools/CaseWorker.java"]
+        for (name, body, _, _) in PROGRAMS {
+            std.sys.Fs.write_atomic("$root/$name.java", "public class $name { $body }\n")?
+            sources.push("$root/$name.java")
+        }
+        let _ = work.run(root, "javac", sources)?
+        let worker = Worker.new(setup)
+        defer Worker.abort(move worker)
+        for _ in 0..2 {
+            for (name, _, code, text) in PROGRAMS {
+                let done = worker.run_java(setup.worker, name)?
+                assert done.code == code && (code != 0 || done.text == text) && !done.text.contains("clinit")
+            }
+        }
+    }
+}

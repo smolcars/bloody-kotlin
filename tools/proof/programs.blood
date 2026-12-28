@@ -1,0 +1,649 @@
+/// Compiles the programs in tests/fixtures/testdata with our compiler and sees that they do what they do with kotlinc.
+namespace programs
+
+/// Options that change which classes kotlinc writes, and not what they do. Ours has no such choice.
+priv const ONLY_JETBRAINS: [str; 2] = ["-Xlambdas=class", "-Xsam-conversions=class"]
+/// shortcut: in these programs a type of the missing JDK gets past the checker, and code generation refuses it. Let the checker
+/// report it when `-no-jdk` is used for more than tests.
+priv const LACK_TYPES: [str; 7] = [
+    "stdlibArrays", "stdlibBuilderInferenceObjectExpr", "stdlibBuilderResultLambda", "stdlibEnumEntriesPriority", "stdlibInnerClasses", "stdlibValueDelegation",
+    "stdlibVarargRefNoExpected",
+]
+/// Each kind of lenient compile, with the folder of its programs and its option.
+pub const LENIENT: [(str, str, str); 4] = [("errors-library", "errors", ""), ("errors-no-jdk", "errors", "-no-jdk"), ("run-no-jdk", "run", "-no-jdk"), ("run-extra", "run", "-Wextra")]
+pub const KINDS: [str; 10] = ["run", "errors", "liberrors", "lib", "klib", "javawarnings", "javasrc", "plugins", "shapes", "lenient"]
+
+/// How a module of a program with a plugin is compiled. The last one doesn't see the library that the app uses.
+@derive(Eq, Copy)
+priv enum How { Javac, Ours, JetBrains, JetBrainsAgainstApp }
+
+/// The modules of a program, each compiled against those before it, and the classes that run.
+priv struct PluginProgram {
+    name: str,
+    plugin: str,
+    modules: Vec<(str, How)>,
+    main: Vec<str>,
+    options: Vec<str> = [],
+    /// Whether its classes need the members that kotlinc's have.
+    shapes: bool = false,
+    /// Whether X.out has what it prints. Otherwise it has to print the same as when kotlinc compiles what ours does.
+    recorded: bool = true,
+    /// A class that runs too, and fails by itself. Its output isn't recorded.
+    check: str = "",
+}
+
+priv fn plugin_programs() -> Vec<PluginProgram> {
+    [
+        PluginProgram { name: "parcelize", plugin: "parcelize", modules: [("java", .Javac), ("lib", .JetBrains), ("app", .Ours), ("use", .JetBrainsAgainstApp)], main: ["MainKt", "UseKt"] },
+        PluginProgram { name: "compose", plugin: "compose", modules: [("java", .Javac), ("lib", .JetBrains), ("app", .Ours), ("use", .JetBrains)], main: ["UseKt"], shapes: true, check: "verify.CacheUseKt" },
+        PluginProgram {
+            name: "compose/nodefault", plugin: "compose", modules: [("../java", .Javac), ("../lib", .JetBrains), ("lib", .JetBrains), ("app", .Ours)], main: ["NodefaultKt"],
+            options: ["-jvm-default=disable"], shapes: true, recorded: false,
+        },
+        PluginProgram { name: "serialization", plugin: "serialization", modules: [("lib", .JetBrains), ("app", .Ours), ("use", .JetBrains)], main: ["app.MainKt", "UseKt"] },
+        PluginProgram { name: "metro", plugin: "metro", modules: [("lib", .JetBrains), ("mid", .Ours), ("app", .Ours)], main: ["app.MainKt"], options: ["-jvm-target", "17"] },
+        PluginProgram {
+            name: "metro-interop", plugin: "metro", modules: [("lib", .JetBrains), ("app", .Ours)], main: ["iapp.MainKt"],
+            options: ["-jvm-target", "17", "-P", "plugin:dev.zacsweers.metro.compiler:interop-include-dagger-annotations=true"],
+        },
+    ]
+}
+
+/// What one program is, with its path.
+pub enum Kind {
+    Run { path: str, out: str, with_library: bool, more: Vec<str> },
+    Errors { path: str },
+    LibraryErrors { path: str },
+    Library { path: str, by: compilers.Who },
+    LibraryWithoutSupertype,
+    JetBrainsLibrary { path: str },
+    JavaWarnings { path: str, java: Vec<str>, compiled: bool },
+    JavaSources { path: str },
+    Plugin { program: PluginProgram },
+    ParcelizeBesideCompose,
+    ComposeKeys,
+    Lenient { kind: str, path: str, options: Vec<str> },
+    Shape { shape: program_shapes.Shape, path: str },
+    /// So it is when an older compiler is recorded with the programs of its time.
+    NoProgram { programs: str },
+}
+
+pub struct Program { name: str, kind: Kind }
+
+/// What a program showed.
+pub struct Found {
+    problems: Vec<str>,
+    /// The kind of a lenient compile, and what came out of it.
+    lenient: str = "",
+    came_out: Vec<str> = [],
+    /// The name of a list of differences between classes, and those that were found.
+    known: str = "",
+    differences: Vec<str> = [],
+}
+
+/// Where everything is.
+pub struct Checks { root: str, setup: compilers.Setup }
+
+priv fn Checks.testdata(c: Checks) -> str { "${c.root}/tests/fixtures/testdata" }
+pub fn Checks.checks(c: Checks) -> str { "${c.root}/tests/fixtures/checks" }
+priv fn Checks.library(c: Checks, name: str) -> str { "${c.setup.kotlin}/lib/$name.jar" }
+priv fn Checks.stdlib(c: Checks) -> str { c.library("kotlin-stdlib") }
+
+priv fn leaf(path: str) -> str { std.path.file_name(path) ?? path.clone() }
+
+/// The name of a program, which its folder or its file has.
+priv fn stem(path: str) -> str {
+    let name = leaf(path)
+    if name.ends_with(".kt") { name[..name.len() - 3].clone() } else { name }
+}
+
+priv fn is_file(path: str) -> bool { path.ends_with(".kt") }
+
+/// The files right in a folder whose names end so.
+priv fn files_in(folder: str, end: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found = ["$folder/${e.name}" for e in std.sys.Fs.list(folder)? if e.kind != .Dir && e.name.ends_with(end)]
+    found.sort()
+    found
+}
+
+/// The programs in a folder: its folders and, if asked for, its .kt files. Nothing else may be there but the outputs, if they are needed.
+fn entries(folder: str, has_files: bool, has_outputs: bool) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, work.Refused } {
+    let (found, names, outputs): (Vec<str>, Set<str>, Set<str>) = ([], Set.new(), Set.new())
+    for entry in std.sys.Fs.list(folder)? {
+        let name = entry.name.clone()
+        if entry.kind == .Dir || has_files && name.ends_with(".kt") {
+            found.push("$folder/$name")
+            let _ = names.insert(stem(name))
+        } else if has_outputs && name.ends_with(".out") {
+            let output = name[..name.len() - 4].clone()
+            let _ = outputs.insert(if output.ends_with(".jvm17") { output[..output.len() - 6].clone() } else { output })
+        } else {
+            fail work.refuse("No test uses $folder/$name")
+        }
+    }
+    let fits = !found.is_empty() && names.len() == found.len() && (!has_outputs || outputs.len() == names.len())
+    if has_outputs { for name in names.items_view() { fits = fits && outputs.contains(name) } }
+    if !fits { fail work.refuse("The programs in $folder need names and outputs of their own") }
+    found.sort()
+    found
+}
+
+/// The programs of one kind.
+pub fn Checks.of_kind(c: Checks, kind: str) -> Vec<Program> needs { std.sys.Fs } fails { std.sys.IoError, work.Refused } {
+    let folder = "${c.testdata()}/$kind"
+    let found: Vec<Program> = []
+    match kind {
+        "run" => {
+            for path in entries(folder, true, true)? {
+                let name = stem(path)
+                let out = "$folder/$name"
+                found.push(Program { name: "run/$name/stdlib", kind: .Run { path: path.clone(), out: "$out.out", with_library: true, more: [] } })
+                if !name.starts_with("stdlib") { found.push(Program { name: "run/$name", kind: .Run { path: path.clone(), out: "$out.out", with_library: false, more: [] } }) }
+                if std.sys.Fs.exists("$out.jvm17.out")? {
+                    found.push(Program { name: "run/$name/jvm17", kind: .Run { path: path.clone(), out: "$out.jvm17.out", with_library: true, more: ["-jvm-target", "17"] } })
+                }
+            }
+        }
+        "errors" => { for path in entries(folder, true, false)? { found.push(Program { name: "errors/${stem(path)}", kind: .Errors { path: path.clone() } }) } }
+        "liberrors" => { for path in entries(folder, false, false)? { found.push(Program { name: "liberrors/${leaf(path)}", kind: .LibraryErrors { path: path.clone() } }) } }
+        "lib" => {
+            for path in entries(folder, false, true)? {
+                for who in [compilers.Who.Ours, compilers.Who.JetBrains] { found.push(Program { name: "lib/${leaf(path)}/${who.name()}", kind: .Library { path: path.clone(), by: who } }) }
+            }
+            found.push(Program { name: "lib/without_a_supertype", kind: .LibraryWithoutSupertype })
+        }
+        "klib" => { for path in entries(folder, false, true)? { found.push(Program { name: "klib/${leaf(path)}", kind: .JetBrainsLibrary { path: path.clone() } }) } }
+        "javawarnings" => {
+            let paths = entries(folder, false, false)?
+            paths.push("${c.checks()}/shadowed")
+            for path in paths {
+                if leaf(path) == "jsr305" { continue }
+                let java = trees.files(path, ".java")?
+                java.append_move(trees.files("$folder/jsr305", ".java")?)
+                for compiled in [false, true] {
+                    let name = "javawarnings/${leaf(path)}/${if compiled { "classes" } else { "sources" }}"
+                    found.push(Program { name, kind: .JavaWarnings { path: path.clone(), java: java.clone(), compiled } })
+                }
+            }
+        }
+        "javasrc" => { found.push(Program { name: "javasrc/sources", kind: .JavaSources { path: folder.clone() } }) }
+        "plugins" => {
+            for program in plugin_programs() { found.push(Program { name: "plugins/${program.name}", kind: .Plugin { program: program.clone() } }) }
+            found.push(Program { name: "plugins/parcelize/compose", kind: .ParcelizeBesideCompose })
+            found.push(Program { name: "plugins/compose/keys", kind: .ComposeKeys })
+        }
+        "shapes" => { for shape in program_shapes.all() { found.append_move(c.of_shape(shape)?) } }
+        "lenient" => {
+            for (name, programs, option) in LENIENT {
+                let options: Vec<str> = if option.is_empty() { [] } else { [option.clone()] }
+                for path in files_in("${c.testdata()}/$programs", ".kt")? { found.push(Program { name: "lenient/$name/${stem(path)}", kind: .Lenient { kind: name.clone(), path: path.clone(), options: options.clone() } }) }
+            }
+        }
+        _ => fail work.refuse("There are no programs of the kind $kind")
+    }
+    found
+}
+
+priv fn Checks.of_shape(c: Checks, shape: program_shapes.Shape) -> Vec<Program> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (path, name) = ("${c.root}/tests/fixtures/${shape.programs}", "shapes/${shape.name}")
+    let star = path.find("*") catch { NotFound => path.len() }
+    if star == path.len() {
+        return [Program { name, kind: if std.sys.Fs.exists(path)? { .Shape { shape: shape.clone(), path } } else { .NoProgram { programs: shape.programs.clone() } } }]
+    }
+    let (folder, end) = (std.path.parent(path) ?? "", path[star + 1..].clone())
+    let start = path[folder.len() + 1..star].clone()
+    let found: Vec<Program> = []
+    for entry in std.sys.Fs.list(folder)? {
+        if !entry.name.starts_with(start) || !entry.name.ends_with(end) { continue }
+        found.push(Program { name: "$name/${stem(entry.name)}", kind: .Shape { shape: shape.clone(), path: "$folder/${entry.name}" } })
+    }
+    found.sort_by { a, b => a.name.cmp(b.name) }
+    if found.is_empty() { [Program { name, kind: .NoProgram { programs: shape.programs.clone() } }] } else { found }
+}
+
+/// An error or a warning that ours reports.
+struct Diagnostic { file: str, line: u64, column: u64, severity: str, name: str, text: str }
+
+/// `other` is what the compiler printed apart from errors and warnings in a file.
+struct Compiled { ok: bool, text: str, found: Vec<Diagnostic>, other: Vec<str> }
+
+/// The lines without those about options such as -XXLanguage, which some programs need.
+fn without_options(text: str) -> Vec<str> {
+    let (all, found, i): (Vec<str>, Vec<str>, u64) = (text.split("\n"), [], 0)
+    while i < all.len() {
+        if all[i] == "kc: warning: ATTENTION!" {
+            for end in i + 1..all.len() {
+                if all[end].ends_with("at your own risk!") {
+                    i = end
+                    break
+                }
+            }
+        } else if !all[i].starts_with("kc: warning: ") && !all[i].is_empty() {
+            found.push(all[i].clone())
+        }
+        i += 1
+    }
+    found
+}
+
+/// Reads a line as `-features` prints it: the file, the line and column, the severity, the name, the feature and the text.
+fn diagnostic(line: str) -> Option<Diagnostic> {
+    let (parts, start): (Vec<str>, u64) = ([], 0)
+    for _ in 0..5 {
+        let tab = line.find_from("\t", start) catch { NotFound => return .None }
+        parts.push(line[start..tab].clone())
+        start = tab + 1
+    }
+    if !(parts[2] is "error" | "warning") { return .None }
+    let place = parts[1].split(":")
+    if place.len() != 2 { return .None }
+    let (at, column) = (std.num.parse_u64(place[0]) catch { _ => return .None }, std.num.parse_u64(place[1]) catch { _ => return .None })
+    .Some(Diagnostic { file: parts[0].clone(), line: at, column, severity: parts[2].clone(), name: parts[3].clone(), text: line[start..].clone() })
+}
+
+/// What ours said about a compile, which has to fit its exit code.
+fn compiled(done: compilers.Ended) -> Compiled fails { work.Refused } {
+    let (found, other): (Vec<Diagnostic>, Vec<str>) = ([], [])
+    for line in without_options(done.text) {
+        if diagnostic(line) is .Some(one) { found.push(one) } else if line != "dropped" && !line.ends_with("\tdropped") { other.push(line.clone()) }
+    }
+    let is_fine = other.is_empty() && found.all { d => d.severity == "warning" }
+    if !(done.code == 0 && is_fine || done.code == 1 && !is_fine) { fail work.refuse("Our compiler ended with ${done.code} after\n${done.text}") }
+    Compiled { ok: done.code == 0, text: done.text.clone(), found, other }
+}
+
+/// The words after a mark at the start of a file, if it starts so.
+fn first_line(file: str, mark: str) -> Option<Vec<str>> needs { std.sys.Fs } fails { std.sys.IoError, work.Refused } {
+    let line = work.read(file)?.split("\n")[0].clone()
+    if line.starts_with(mark) { .Some(case_files.words(line[mark.len()..].clone())) } else { .None }
+}
+
+priv fn options(file: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, work.Refused } { first_line(file, "// kotlinc: ")? ?? [] }
+
+/// The options, in which the paths of common sources start at a folder.
+fn located(options: Vec<str>, folder: str) -> Vec<str> {
+    let start = "-Xcommon-sources="
+    [if o.starts_with(start) { "$start${std.text.join(["$folder/$name" for name in o[start.len()..].clone().split(",")], ",")}" } else { o.clone() } for o in options]
+}
+
+priv fn joined(first: Vec<str>, second: Vec<str>) -> Vec<str> {
+    let all = first.clone()
+    all.append_cloned(second)
+    all
+}
+
+fn Checks.compile(c: Checks, mut w: compilers.Worker, files: Vec<str>, out: str, classpath: Vec<str>, flags: Vec<str>) -> Compiled needs { std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    let args: Vec<str> = ["-features"]
+    for flag in flags { if !ONLY_JETBRAINS.any({ other => other == flag }) { args.push(flag.clone()) } }
+    if !classpath.is_empty() { args.append_move(["-cp", std.text.join(classpath, ":")]) }
+    args.append_move(["-d", out.clone()])
+    args.append_cloned(files)
+    compiled(w.compile_with_ours(args)?)?
+}
+
+/// Compiles a module that has no errors.
+fn Checks.build(c: Checks, mut w: compilers.Worker, by: compilers.Who, files: Vec<str>, out: str, classpath: Vec<str>, flags: Vec<str>, plugin: Option<str>) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    if files.is_empty() { fail work.refuse("There are no sources for $out") }
+    if by == .Ours {
+        let made = c.compile(mut w, files, out, classpath, flags)?
+        if !made.ok { fail work.refuse("Our compiler refused ${files[0]}\n${made.text}") }
+        return
+    }
+    let options: Vec<str> = ["-nowarn"]
+    // Its default, where the cases have Java 17.
+    if !flags.contains("-jvm-target") { options.append_move(["-jvm-target", "1.8"]) }
+    options.append_cloned(flags)
+    let root = if files[0].starts_with("${c.root}/") { c.root.clone() } else { std.path.parent(files[0]) ?? "/" }
+    let done = w.compile(c.setup, .JetBrains, compilers.Module { plugin: plugin.clone(), sources: files.clone(), root, classpath: std.text.join(classpath, ":"), out: out.clone(), options })?
+    if done.code != 0 { fail work.refuse("kotlinc or javac refused ${files[0]}\n${done.text}") }
+}
+
+priv fn javac(mut w: compilers.Worker, files: Vec<str>, out: str, classpath: Vec<str>) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    std.sys.Fs.make_dir_all(out)?
+    let done = w.compile_java(files, std.text.join(classpath, ":"), out)?
+    if done.code != 0 { fail work.refuse("javac refused ${files[0]}\n${done.text}") }
+}
+
+priv fn printed(mut w: compilers.Worker, main: str, classpath: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    let done = w.run_java(std.text.join(classpath, ":"), main)?
+    if done.code != 0 { fail work.refuse("$main ended with ${done.code}\n${done.text}") }
+    done.text.clone()
+}
+
+/// Compiles and checks a program, in an empty folder.
+pub fn Checks.check(c: Checks, mut w: compilers.Worker, program: Program, tmp: str) -> Found needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    let problems: Vec<str> = match program.kind {
+        .Run { path, out, with_library, more } => c.run(mut w, path, out, with_library, more, tmp)?
+        .Errors { path } => c.errors(mut w, path, tmp)?
+        .LibraryErrors { path } => c.library_errors(mut w, path, tmp)?
+        .Library { path, by } => c.of_library(mut w, path, by, tmp)?
+        .LibraryWithoutSupertype => c.library_without_supertype(mut w, tmp)?
+        .JetBrainsLibrary { path } => c.jetbrains_library(mut w, path, tmp)?
+        .JavaWarnings { path, java, compiled } => c.java_warnings(mut w, path, java, compiled, tmp)?
+        .JavaSources { path } => c.java_sources(mut w, path, tmp)?
+        .Plugin { program } => c.plugin_program(mut w, program, tmp)?
+        .ParcelizeBesideCompose => c.parcelize_beside_compose(mut w, tmp)?
+        .ComposeKeys => c.compose_keys(mut w, tmp)?
+        .NoProgram { programs } => ["$programs names no program"]
+        .Lenient { kind, path, options } => return c.lenient(mut w, kind, path, options, tmp)?
+        .Shape { shape, path } => return c.shape(mut w, shape, path, tmp)?
+    }
+    Found { problems }
+}
+
+priv fn Checks.run(c: Checks, mut w: compilers.Worker, path: str, out: str, with_library: bool, more: Vec<str>, tmp: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    let (files, main): (Vec<str>, str) = if is_file(path) { ([path.clone()], path.clone()) } else { (trees.files(path, ".kt")?, "$path/main.kt") }
+    let classpath: Vec<str> = if with_library { [c.stdlib()] } else { [] }
+    if leaf(path).starts_with("stdlibReflect") { classpath.push(c.library("kotlin-reflect")) }
+    if leaf(path).starts_with("stdlibCoroutines") { classpath.push(c.library("kotlinx-coroutines-core-jvm")) }
+    c.build(mut w, .Ours, files, "$tmp/classes", classpath, joined(located(options(main)?, std.path.parent(path) ?? ""), more), .None)?
+    let problems: Vec<str> = []
+    for file in trees.files(tmp, ".class")? { problems.append_move(class_problems.problems(classfile.ClassFile.read(std.sys.Fs.read(file)?)?)?) }
+    let got = printed(mut w, facade(leaf(main), work.read(main)?), joined(["$tmp/classes"], classpath))?
+    problems.append_move(compare_output(got, work.read(out)?))
+    problems
+}
+
+priv fn Checks.errors(c: Checks, mut w: compilers.Worker, path: str, tmp: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    let files: Vec<str> = if is_file(path) { [path.clone()] } else { joined(files_in(path, ".kt")?, files_in(path, ".java")?) }
+    let classpath: Vec<str> = if leaf(path).starts_with("stdlib") { [c.stdlib()] } else { [] }
+    compare_errors(files, c.compile(mut w, files, tmp, classpath, options(files[0])?)?)?
+}
+
+priv fn Checks.library_errors(c: Checks, mut w: compilers.Worker, path: str, tmp: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    let libraries: Vec<str> = ["lib"]
+    if std.sys.Fs.exists("$path/lib2")? { libraries.push("lib2") }
+    for name in joined(libraries, ["use"]) {
+        let (files, java) = (files_in("$path/$name", ".kt")?, files_in("$path/$name", ".java")?)
+        let needs_ = first_line(files[0], "// deps: ")? ?? (if name == "use" { libraries.clone() } else { [] })
+        let (classpath, flags) = (joined([c.stdlib()], ["$tmp/$other" for other in needs_]), options(files[0])?)
+        let out = "$tmp/$name"
+        if name == "use" { return compare_errors(files, c.compile(mut w, files, out, classpath, flags)?)? }
+        c.build(mut w, .Ours, joined(files, java), out, classpath, joined(["-module-name", name.clone()], flags), .None)?
+        if !java.is_empty() { javac(mut w, java, out, classpath)? }
+    }
+    []
+}
+
+/// The program runs with another version of the library, in which some classes don't have the supertype that it knows.
+priv fn Checks.library_without_supertype(c: Checks, mut w: compilers.Worker, tmp: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    let folder = "${c.checks()}/classes/supertypes"
+    for name in ["lib", "other"] { c.build(mut w, .JetBrains, trees.files("$folder/$name", ".kt")?, "$tmp/$name", [c.stdlib()], ["-module-name", "lib"], .None)? }
+    c.build(mut w, .Ours, trees.files("$folder/app", ".kt")?, "$tmp/app", [c.stdlib(), "$tmp/lib"], [], .None)?
+    let got = ""
+    for name in ["lib", "other"] { got.push(printed(mut w, "AppKt", ["$tmp/app", "$tmp/$name", c.stdlib()])?) }
+    compare_output(got, "false\ntrue\n")
+}
+
+priv fn Checks.of_library(c: Checks, mut w: compilers.Worker, path: str, by: compilers.Who, tmp: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    let (files, base): (Vec<str>, Vec<str>) = (trees.files("$path/lib", ".kt")?, [c.stdlib()])
+    if leaf(path) == "coroutines" { base.push(c.library("kotlinx-coroutines-core-jvm")) }
+    c.build(mut w, .Ours, files, "$tmp/lib", base, joined(["-module-name", "lib"], options(files[0])?), .None)?
+    c.build(mut w, by, trees.files("$path/app", ".kt")?, "$tmp/app", joined(base, ["$tmp/lib"]), options("$path/app/main.kt")?, .None)?
+    compare_output(printed(mut w, "MainKt", joined(["$tmp/app", "$tmp/lib"], base))?, work.read("$path.out")?)
+}
+
+priv fn Checks.jetbrains_library(c: Checks, mut w: compilers.Worker, path: str, tmp: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    let (files, app) = (trees.files("$path/lib", ".kt")?, trees.files("$path/app", ".kt")?)
+    let (flags, base): (Vec<str>, Vec<str>) = (options(files[0])?, [c.stdlib(), "$tmp/lib"])
+    c.build(mut w, .JetBrains, joined(files, trees.files("$path/lib", ".java")?), "$tmp/lib", [c.stdlib()], joined(["-module-name", "lib"], flags), .None)?
+    let friend: Vec<str> = if work.read(app[0])?.starts_with("// friend\n") { ["-friend-paths", "$tmp/lib"] } else { [] }
+    c.build(mut w, .Ours, app, "$tmp/app", base, joined(flags, friend), .None)?
+    let got = printed(mut w, "MainKt", joined(["$tmp/app"], base))?
+    if std.sys.Fs.exists("$path/use")? {
+        c.build(mut w, .JetBrains, trees.files("$path/use", ".kt")?, "$tmp/use", [c.stdlib(), "$tmp/app"], [], .None)?
+        got.push(printed(mut w, "UseKt", joined(["$tmp/use", "$tmp/app"], base))?)
+    }
+    compare_output(got, work.read("$path.out")?)
+}
+
+/// The warnings that the comments in javawarnings are complete for.
+fn is_of_java(name: str) -> bool {
+    name.ends_with("_BASED_ON_JAVA_ANNOTATIONS") || name.starts_with("UNNECESSARY_")
+        || name is "WRONG_TYPE_FOR_JAVA_OVERRIDE" | "WHEN_SUBJECT_CAN_BE_NULL_IN_JAVA" | "REDUNDANT_ELSE_IN_WHEN" | "EXTENSION_SHADOWED_BY_MEMBER"
+}
+
+/// What a comment in a source says about its line.
+struct Mark { file: str, line: u64, text: str }
+
+/// What follows a comment's start to the end of the line, in all files.
+fn marks(files: Vec<str>, start: str) -> Vec<Mark> needs { std.sys.Fs } fails { std.sys.IoError, work.Refused } {
+    let found: Vec<Mark> = []
+    for file in files {
+        let all = work.read(file)?.split("\n")
+        for i in 0..all.len() {
+            let at = all[i].find(start) catch { NotFound => continue }
+            let text = all[i][at + start.len()..].clone()
+            if !text.is_empty() { found.push(Mark { file: file.clone(), line: i + 1, text }) }
+        }
+    }
+    found
+}
+
+priv fn Checks.java_warnings(c: Checks, mut w: compilers.Worker, path: str, java: Vec<str>, compiled: bool, tmp: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    let (files, classpath): (Vec<str>, Vec<str>) = (trees.files(path, ".kt")?, [c.stdlib()])
+    if compiled {
+        javac(mut w, java, "$tmp/java", [])?
+        classpath.push("$tmp/java")
+    }
+    let made = c.compile(mut w, if compiled { files.clone() } else { joined(files, java) }, "$tmp/classes", classpath, options(files[0])?)?
+    let problems = compare_warnings(marks(files, "// WARNING ")?, made.found)
+    if !marks(files, "// ERROR ")?.is_empty() {
+        problems.append_move(compare_errors(files, made)?)
+    } else if !made.ok {
+        problems.push("It has errors\n${made.text}")
+    }
+    problems
+}
+
+/// Each warning has to be there once, in the line of its comment.
+fn compare_warnings(want: Vec<Mark>, all: Vec<Diagnostic>) -> Vec<str> {
+    let found = [d.clone() for d in all if d.severity == "warning" && is_of_java(d.name)]
+    let problems: Vec<str> = []
+    for mark in want {
+        let is_name = std.bytes.of_str(mark.text).all { b => b >= 'A' && b <= 'Z' || b == '_' }
+        if is_name && !found.any({ d => d.file == mark.file && d.line == mark.line && d.name == mark.text }) { problems.push("${leaf(mark.file)}:${mark.line} lacks ${mark.text}") }
+    }
+    for i in 0..found.len() {
+        let d = found[i].clone()
+        let is_known = want.any { mark => d.file == mark.file && d.line == mark.line && d.name == mark.text }
+        let text = if is_known { "" } else { "${leaf(d.file)}:${d.line} has ${d.name}" }
+        if !is_known && !problems.contains(text) { problems.push(text) }
+        let same = found.count { other => other.file == d.file && other.line == d.line && other.column == d.column && other.name == d.name }
+        let again = "${leaf(d.file)}:${d.line}:${d.column} has ${d.name} $same times"
+        if same > 1 && !problems.contains(again) { problems.push(again) }
+    }
+    problems
+}
+
+priv fn Checks.java_sources(c: Checks, mut w: compilers.Worker, path: str, tmp: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    let java = trees.files(path, ".java")?
+    c.build(mut w, .Ours, joined(trees.files(path, ".kt")?, java), "$tmp/classes", [c.stdlib()], [], .None)?
+    javac(mut w, java, "$tmp/classes", [c.stdlib()])?
+    compare_output(printed(mut w, "MainKt", ["$tmp/classes", c.stdlib()])?, work.read("$path.out")?)
+}
+
+priv fn Checks.plugin_program(c: Checks, mut w: compilers.Worker, program: PluginProgram, tmp: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    let (base, plugin): (Vec<str>, Option<str>) = ([c.stdlib(), c.setup.plugin_library(program.plugin)?], .Some(program.plugin.clone()))
+    if program.name == "metro-interop" { base.push(c.setup.jars_of("KC_METRO_INTEROP_CP")?) }
+    // For those that our compiler makes, what kotlinc makes, if something is compared with that.
+    let (ours, reference, problems): (Vec<str>, Vec<str>, Vec<str>) = ([], [], [])
+    for (module, how) in program.modules {
+        // More sources may be among the checks.
+        let (folder, more) = ("${c.testdata()}/${program.name}/$module", "${c.checks()}/${program.name}/$module")
+        let files = joined(trees.files(folder, ".kt")?, trees.files(more, ".kt")?)
+        let java = joined(trees.files(folder, ".java")?, trees.files(more, ".java")?)
+        let all = joined(files, java)
+        let out = "$tmp/${module.replace("../", "other-")}"
+        if how == .Javac {
+            javac(mut w, java, out, base)?
+            // Before the JARs: a server reads those without the folders after them, as JARs don't need a project's classes.
+            base = joined([out], base)
+            continue
+        }
+        let seen: Vec<str> = if how == .JetBrainsAgainstApp { [ours[0].clone()] } else { ours.clone() }
+        let classpath = joined(base, seen)
+        if how != .Ours {
+            c.build(mut w, .JetBrains, all, out, classpath, joined(["-module-name", module.replace("../", "")], program.options), plugin)?
+        } else {
+            let flags = joined(["-module-name", "${program.plugin}-$module"], program.options)
+            c.build(mut w, .Ours, all, out, classpath, joined(["-${program.plugin}"], flags), .None)?
+            if !java.is_empty() { javac(mut w, java, out, classpath)? }
+            if program.shapes || !program.recorded {
+                c.build(mut w, .JetBrains, all, "$tmp/reference", classpath, flags, plugin)?
+                reference = joined(["$tmp/reference"], ours)
+            }
+            if program.shapes { problems.append_move(compose_shapes.compare(out, "$tmp/reference")?) }
+        }
+        ours = joined([out], ours)
+    }
+    if !program.check.is_empty() { let _ = printed(mut w, program.check, joined(ours, base))? }
+    let (got, want) = ("", if program.recorded { work.read("${c.testdata()}/${program.name}.out")? } else { "" })
+    for main in program.main {
+        got.push(printed(mut w, main, joined(ours, base))?)
+        if !program.recorded { want.push(printed(mut w, main, joined(reference, base))?) }
+    }
+    problems.append_move(compare_output(got, want))
+    problems
+}
+
+/// Parcelize's plugin runs after Compose's, so a CREATOR has no $$stable field.
+priv fn Checks.parcelize_beside_compose(c: Checks, mut w: compilers.Worker, tmp: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    let file = "${c.checks()}/parcelize_beside_compose.kt"
+    javac(mut w, trees.files("${c.testdata()}/parcelize/java", ".java")?, "$tmp/java", [])?
+    let classpath: Vec<str> = [c.stdlib(), c.library("parcelize-runtime"), "$tmp/java", c.setup.plugin_library("compose")?]
+    c.build(mut w, .JetBrains, [file.clone()], "$tmp/reference", classpath, ["-Xplugin=${c.library("parcelize-compiler")}"], .Some("compose"))?
+    c.build(mut w, .Ours, [file.clone()], "$tmp/ours", classpath, ["-compose", "-parcelize"], .None)?
+    compose_shapes.compare("$tmp/ours", "$tmp/reference")?
+}
+
+/// With an option, Compose's plugin says where each composable function is and which key its group has.
+priv fn Checks.compose_keys(c: Checks, mut w: compilers.Worker, tmp: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    let (files, classpath): (Vec<str>, Vec<str>) = (trees.files("${c.checks()}/compose_keys", ".kt")?, [c.stdlib(), c.setup.plugin_library("compose")?])
+    let flags: Vec<str> = ["-P", "plugin:androidx.compose.compiler.plugins.kotlin:generateFunctionKeyMetaAnnotations=true"]
+    c.build(mut w, .JetBrains, files, "$tmp/reference", classpath, flags, .Some("compose"))?
+    c.build(mut w, .Ours, files, "$tmp/ours", classpath, joined(["-compose"], flags), .None)?
+    compose_shapes.compare_keys(compose_shapes.keys("$tmp/ours")?, compose_shapes.keys("$tmp/reference")?, [work.read(f)? for f in files])
+}
+
+/// Most errors follow from another one here, and nothing says which are right, but the compiler may not break.
+priv fn Checks.lenient(c: Checks, mut w: compilers.Worker, kind: str, path: str, options: Vec<str>, tmp: str) -> Found needs { std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    let made = c.compile(mut w, [path.clone()], tmp, [c.stdlib()], options)?
+    let came_out: Vec<str> = [if made.ok { "compiled" } else { "refused" }]
+    if made.found.any({ d => d.severity == "warning" && d.name == "UNREACHABLE_CODE" }) { came_out.push("has unreachable code") }
+    let is_known = options.contains("-no-jdk") && LACK_TYPES.any({ name => name == stem(path) })
+    let problems = ["The compiler broke: $line" for line in made.other if !(is_known && line.contains("code generation failed: no descriptor for type <error>"))]
+    Found { problems, lenient: kind.clone(), came_out }
+}
+
+priv fn Checks.shape(c: Checks, mut w: compilers.Worker, shape: program_shapes.Shape, path: str, tmp: str) -> Found needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    let files: Vec<str> = if is_file(path) { [path.clone()] } else { joined(trees.files(path, ".kt")?, trees.files(path, ".java")?) }
+    if files.is_empty() { fail work.refuse("${shape.programs} has no sources") }
+    let (flags, base): (Vec<str>, Vec<str>) = (located(joined(options(files[0])?, shape.options), path), [c.stdlib(), c.library("kotlinx-coroutines-core-jvm")])
+    if shape.has_long_text {
+        std.sys.Fs.make_dir_all("$tmp/sources")?
+        let copies: Vec<str> = []
+        for file in files {
+            let copy = "$tmp/sources/${leaf(file)}"
+            std.sys.Fs.write_atomic(copy, work.read(file)?)?
+            copies.push(copy)
+        }
+        std.sys.Fs.write_atomic("$tmp/sources/big.kt", program_shapes.long_text())?
+        copies.push("$tmp/sources/big.kt")
+        files = copies
+    }
+    for who in [compilers.Who.Ours, compilers.Who.JetBrains] {
+        let classpath = base.clone()
+        if !shape.library.is_empty() {
+            let out = "$tmp/library-${who.name()}"
+            let by = if shape.own_library { who } else { compilers.Who.JetBrains }
+            c.build(mut w, by, trees.files("${c.root}/tests/fixtures/${shape.library}", ".kt")?, out, base, joined(["-module-name", "library"], shape.library_options), .None)?
+            classpath = joined([out], base)
+        }
+        c.build(mut w, who, files, "$tmp/${who.name()}", classpath, flags, .None)?
+    }
+    let (differences, count) = shape.compare("$tmp/ours", "$tmp/jetbrains")?
+    let known = if shape.known.is_empty() { shape.name.clone() } else { shape.known.clone() }
+    let expected = c.known_differences(known)?
+    let problems = [d.clone() for d in differences if !expected.contains(d)]
+    if count < shape.least { problems.push("only $count facts") }
+    Found { problems, known, differences }
+}
+
+/// The differences that a list in tests/fixtures/checks/shapes has.
+pub fn Checks.known_differences(c: Checks, name: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, work.Refused } {
+    let path = "${c.checks()}/shapes/$name.txt"
+    if !std.sys.Fs.exists(path)? { return [] }
+    [line.clone() for line in work.read(path)?.split("\n") if !line.is_empty() && !line.starts_with("#")]
+}
+
+/// The first five lines that differ.
+pub fn compare_output(got: str, want: str) -> Vec<str> {
+    if got == want { return [] }
+    let (mine, theirs, found): (Vec<str>, Vec<str>, Vec<str>) = (got.split("\n"), want.split("\n"), [])
+    for i in 0..std.num.max(mine.len(), theirs.len()) {
+        let (g, t) = (line_at(mine, i), line_at(theirs, i))
+        if g != t && found.len() < 5 { found.push("line ${i + 1} is $g instead of $t") }
+    }
+    found
+}
+
+priv fn line_at(lines: Vec<str>, i: u64) -> str { if i < lines.len() { quoted(lines[i]) } else { "None" } }
+
+priv fn quoted(text: str) -> str { shown.quoted(std.bytes.of_str(text)) }
+
+/// The errors have to be in the lines whose comments name them, and in no others.
+fn compare_errors(files: Vec<str>, made: Compiled) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, work.Refused } {
+    let (want, errors) = (marks(files, "// ERROR ")?, [d.clone() for d in made.found if d.severity == "error"])
+    let problems = ["The compiler broke: $line" for line in made.other]
+    if made.ok { problems.push("It accepts invalid code") }
+    for mark in want {
+        let here = [d.text.clone() for d in errors if d.file == mark.file && d.line == mark.line]
+        if !here.any({ text => text.contains(mark.text) }) { problems.push("${leaf(mark.file)}:${mark.line} should have the error ${quoted(mark.text)} and has ${shown.list(here)}") }
+    }
+    for d in errors { if !want.any({ mark => d.file == mark.file && d.line == mark.line }) { problems.push("${leaf(d.file)}:${d.line} has the error ${quoted(d.text)}") } }
+    problems
+}
+
+/// Where the text goes on after white space and a word, if that is there.
+priv fn after(text: str, at: u64, word: str) -> Option<u64> {
+    let i = at
+    while i < text.len() && text.byte(i) is ' ' | '\t' | '\n' | '\r' { i += 1 }
+    if text[i..].starts_with(word) { .Some(i + word.len()) } else { .None }
+}
+
+/// The name in `@file:JvmName("name")`.
+priv fn jvm_name(text: str) -> Option<str> {
+    let at = 0u64
+    loop {
+        let start = text.find_from("@file", at) catch { NotFound => return .None }
+        at = start + "@file".len()
+        let end: Option<u64> = .Some(at)
+        for word in [":", "JvmName", "(", "\""] { if end is .Some(i) { end = after(text, i, word) } }
+        if end is .Some(first) {
+            let last = text.find_from("\"", first) catch { NotFound => return .None }
+            if last > first { return .Some(text[first..last].clone()) }
+        }
+    }
+}
+
+priv fn is_name(byte: u8) -> bool { byte >= 'a' && byte <= 'z' || byte >= 'A' && byte <= 'Z' || byte >= '0' && byte <= '9' || byte == '_' }
+
+/// The class of the top-level functions in a file, whose own name is all ASCII.
+pub fn facade(file: str, text: str) -> str {
+    let name = if jvm_name(text) is .Some(given) { given } else {
+        let base = stem(file)
+        let made = ""
+        for byte in std.bytes.of_str(base) { made.push(if is_name(byte) || byte == '$' { std.text.from_scalar(byte.to_u32()) } else { "_" }) }
+        if base.byte(0) >= '0' && base.byte(0) <= '9' { "_${made}Kt" } else { "${made[..1].upper()}${made[1..]}Kt" }
+    }
+    for line in text.split("\n") {
+        let words = line.trim()
+        if !words.starts_with("package ") && !words.starts_with("package\t") { continue }
+        let rest = words["package ".len()..].trim()
+        let end = 0u64
+        while end < rest.len() && (is_name(rest.byte(end)) || rest.byte(end) == '.') { end += 1 }
+        if end > 0 { return "${rest[..end]}.$name" }
+    }
+    name
+}

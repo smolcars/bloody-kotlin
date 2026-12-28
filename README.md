@@ -121,18 +121,17 @@ not support.
 ## Build the compiler
 
 Put [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25),
-Clang and Python 3.9 or later on `PATH`. Set `BLOODY_KOTLIN_WORK` to an
+and Clang on `PATH`. Set `BLOODY_KOTLIN_WORK` to an
 existing absolute directory on a mounted external volume. Then run this
 from the checkout.
 
 ```sh
 set -eu
 work=${BLOODY_KOTLIN_WORK:?}
-export PYTHONDONTWRITEBYTECODE=1
-PYTHONPATH=tools/apps python3 -c 'from artifacts import workspace; workspace()'
 export TMPDIR="$work/tmp"
-mkdir -p "$TMPDIR"
-python3 tools/build_blood.py
+mkdir -p "$TMPDIR" "$work/bin"
+(cd tools/proof && blood build -o "$work/bin/proof")
+"$work/bin/proof" build
 "$work/bin/bloody-kotlin" -kotlin-version
 ```
 

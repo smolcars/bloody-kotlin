@@ -22,9 +22,9 @@ import time
 from apps.artifacts import COMPILER, ROOT, digest, git, test_environment, verified_origin, workspace
 from compare_kotlin import BASELINE, REPORTS, compare_reports, pinned_inputs, run_suite
 from compare_outputs import destination, read_tree, text
-from compare_programs import CHECKS, PROGRAMS
 
 TOOLS = Path(__file__).resolve().parent
+PROGRAMS, CHECKS = ROOT / "tests/fixtures/testdata", ROOT / "tests/fixtures/checks"
 # What each tool prints at its end, also when results are wrong. Without it the suite broke.
 ENDS = {"cases": r"\d+ of \d+ cases match$", "programs": r"\d+ of \d+ programs are right$",
         "generated": r"\d+ programs in .* known ones changed\.$"}
@@ -36,7 +36,8 @@ JOBS = int(os.environ.get("BLOODY_KOTLIN_JOBS", 4))
 def format_key(commit):
     """Names, together with the compiler's sources, the programs of a commit's tests and everything in this checkout that decides how they run and are recorded."""
     h = hashlib.sha256()
-    files = [TOOLS / name for name in ("record_outputs.py", "compare_cases.py", "compare_programs.py", "compare_generated.py", "compare_kotlin.py", "kotlin_suites.py",
+    files = [TOOLS / name for name in ("record_outputs.py", *(f"proof/{name}.blood" for name in ("case_files", "compare_cases", "compare_programs", "compilers", "program_shapes", "programs", "server")),
+                                       "compare_cases.py", "compare_generated.py", "compare_kotlin.py", "kotlin_suites.py",
                                        "kotlin_tests.py", "compare_outputs.py",
                                        "CaseWorker.java", "inputs.tsv")]
     for file in files:
@@ -49,6 +50,7 @@ def format_key(commit):
 
 def without_temporary_names(value, tmp):
     """Leave out the random part of a temporary folder's name, which differs in each run."""
+    value = re.sub(re.escape(str(tmp)) + r"/\.(\w+)\.blood-tmp-[a-z0-9]+-[a-z0-9]+", r"$TMP/\1", value)
     return re.sub(re.escape(str(tmp)) + r"/([\w.-]*?)[a-z0-9_]{8}(?![\w.-])", r"$TMP/\1", value)
 
 
@@ -181,8 +183,9 @@ def stand_in(binary, folder, suite, tmp, *args):
 def run_tool(suite, proxy, env):
     """Run one of our comparisons. Return whether it passed."""
     end = ""
-    command = [sys.executable, TOOLS / f"compare_{suite}.py", "--compiler", proxy, "-j", str(JOBS)]
-    with subprocess.Popen(command, env=env, stdout=subprocess.PIPE, text=True) as tool:
+    tool = [sys.executable, TOOLS / "compare_generated.py"] if suite == "generated" else ["proof", f"compare-{suite}"]
+    command = [*tool, "--compiler", proxy, "--jobs", str(JOBS)]
+    with subprocess.Popen(command, cwd=ROOT, env=env, stdout=subprocess.PIPE, text=True) as tool:
         for line in tool.stdout:
             end = line.rstrip("\n")
             print(end, flush=True)

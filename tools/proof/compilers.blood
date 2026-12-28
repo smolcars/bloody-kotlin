@@ -1,0 +1,340 @@
+/// Compiles with our compiler and with JetBrains', and runs programs. Each worker keeps its processes, and what JetBrains'
+/// compiler made is kept in the work folder by the content of all that it read.
+namespace compilers
+
+@derive(Eq, Copy)
+pub enum Who { Ours, JetBrains }
+
+pub fn Who.name(who: Who) -> str { if who == .Ours { "ours" } else { "jetbrains" } }
+
+/// What all workers read.
+pub struct Setup {
+    compiler: str,
+    kotlin: str,
+    /// The variables of the environment that name JARs.
+    jars: Map<str, str>,
+    /// What `java -version` says.
+    java: str,
+    /// The folder with CaseWorker.class.
+    worker: str,
+    /// Where the results of JetBrains' compiler are kept, if they are.
+    cache: Option<str>,
+    /// Whether kotlinc also checks the classes that it inlines from. It breaks on some of its own then.
+    assertions: bool,
+    tmp: str,
+}
+
+/// An exit code, below 0 for a signal, and all that was printed.
+pub struct Ended { code: i64, text: str }
+
+/// What to compile. The sources are whole paths, which start with the root.
+pub struct Module { plugin: Option<str> = .None, sources: Vec<str>, root: str, classpath: str, out: str, friend: Option<str> = .None, options: Vec<str> = [] }
+
+/// How long one answer may take.
+priv const ANSWER: u64 = 120_000_000_000
+priv const FORMAT: str = "proof 1"
+
+/// The library of a plugin, and its JAR in Kotlin's lib folder. Metro's is one of JetBrains' variables.
+priv fn plugin_parts(plugin: str) -> (str, str) fails { work.Refused } {
+    match plugin {
+        "serialization" => ("KC_SERIALIZATION_CP", "kotlinx-serialization-compiler-plugin.jar")
+        "compose" => ("KC_COMPOSE_CP", "compose-compiler-plugin.jar")
+        "metro" => ("KC_METRO_CP", "")
+        "parcelize" => ("", "parcelize-compiler.jar")
+        _ => fail work.refuse("No plugin $plugin")
+    }
+}
+
+/// `tmp` is a folder that nobody else uses while the workers run.
+pub fn Setup.new(repository: str, compiler: str, tmp: str, use_cache: bool, assertions: bool) -> Setup needs { work.System } fails { std.sys.IoError, work.Refused } {
+    let jars: Map<str, str> = Map.new()
+    for variable in std.sys.Env.vars_bytes() {
+        let key = std.text.from_utf8_lossy(variable.key.view_of())
+        if key.starts_with("KC_") { jars.insert(key, std.text.from_utf8_lossy(variable.value.view_of())) }
+    }
+    let cache = cache_folder(use_cache)?
+    if cache is .Some(folder) { std.sys.Fs.make_dir_all(folder)? }
+    let worker = std.path.join(tmp, "worker")
+    std.sys.Fs.make_dir_all(worker)?
+    let _ = work.run(tmp, "javac", ["-d", worker.clone(), "$repository/tools/CaseWorker.java"])?
+    Setup { compiler: compiler.clone(), kotlin: work.variable("KOTLIN_HOME")?, jars, java: run("java", ["-version"])?.text, worker, cache, assertions, tmp: tmp.clone() }
+}
+
+priv fn cache_folder(use_cache: bool) -> Option<str> needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, work.Refused } {
+    if !use_cache { return .None }
+    let given = std.sys.Env.var("KC_KOTLINC_CACHE") ?? ""
+    if given is "off" | "0" | "false" { return .None }
+    if given.is_empty() { return .Some(std.path.join(work.folder()?, "cache/cases-v3")) }
+    if !std.path.is_abs(given) { fail work.refuse("KC_KOTLINC_CACHE must be an absolute path, or off/0/false: $given") }
+    .Some(std.path.join(given, "cases-v3"))
+}
+
+/// The JARs that a variable names.
+pub fn Setup.jars_of(setup: Setup, variable: str) -> str fails { work.Refused } {
+    let .Some(jars) = setup.jars.lookup(variable) else { fail work.refuse("Set $variable") }
+    jars
+}
+
+pub fn Setup.library(setup: Setup) -> str { "${setup.kotlin}/lib/kotlin-stdlib.jar" }
+
+/// What programs of a plugin have on the class path beside Kotlin's library.
+pub fn Setup.plugin_library(setup: Setup, plugin: str) -> str fails { work.Refused } {
+    let variable = plugin_parts(plugin)?.0
+    if variable.is_empty() { "${setup.kotlin}/lib/parcelize-runtime.jar" } else { setup.jars_of(variable)? }
+}
+
+priv fn Setup.plugin_jar(setup: Setup, plugin: str) -> str fails { work.Refused } {
+    let jar = plugin_parts(plugin)?.1
+    if jar.is_empty() { setup.jars_of("KC_METRO_PLUGIN")? } else { "${setup.kotlin}/lib/$jar" }
+}
+
+/// An empty folder for a program. A record of the compiles has its name, so that depends on nothing but the program's.
+pub fn Setup.folder_for(setup: Setup, program: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let hash = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(program)))
+    let folder = "${setup.tmp}/${hash[..16]}"
+    std.sys.Fs.make_dir_all(folder)?
+    folder
+}
+
+/// Removes such a folder. What stays goes with the whole temporary folder.
+pub fn remove(folder: str) needs { std.sys.Fs } { std.sys.Fs.remove_tree(folder) catch { std.sys.IoError { .. } => {} } }
+
+/// Leaves out what a JVM says about its environment, and nothing else.
+fn clean(text: str) -> str {
+    if !text.contains("JAVA_TOOL_OPTIONS") { return text.clone() }
+    let kept = ""
+    let at = 0u64
+    while at < text.len() {
+        let end = (text.find_from("\n", at) catch { NotFound => text.len() - 1 }) + 1
+        if !text[at..end].contains("JAVA_TOOL_OPTIONS") { kept.push(text[at..end]) }
+        at = end
+    }
+    kept
+}
+
+/// Runs a program to its end.
+pub fn run(program: str, args: Vec<str>) -> Ended needs { std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    let command = std.sys.command(program)
+    command.args = args.clone()
+    command.stderr = .MergeStdout
+    let done = std.sys.run_bytes(command, 0)?
+    let code = match done.status {
+        .Code(n) => n.to_i64()
+        .Signal(n) => 0 - n.to_i64()
+        .Unknown => fail work.refuse("$program: no exit code")
+    }
+    Ended { code, text: clean(std.text.from_utf8_lossy(done.stdout)) }
+}
+
+/// A JVM that stays running and does one thing after another.
+linear struct Jvm { program: str = "java", args: Vec<str>, running: Option<std.sys.IoChild> }
+
+/// The answer, or nothing if the JVM can't do this one. Then a process of its own has to.
+fn Jvm.ask(mut jvm: Jvm, kind: str, args: Vec<str>) -> Option<Ended> needs { std.sys.Process } fails { std.sys.IoError } {
+    let child = match move std.mem.replace(mut jvm.running, .None) {
+        .Some(child) => child
+        .None => {
+            let command = std.sys.command(jvm.program)
+            command.args = jvm.args.clone()
+            std.sys.spawn_io(command, std.sys.SpawnOptions { stderr: .Null, ..std.sys.SpawnOptions.piped() })?
+        }
+    }
+    let answer = exchange(mut child, kind, args)
+    if answer.is_none() {
+        std.sys.IoChild.abort(move child)
+    } else {
+        match move std.mem.replace(mut jvm.running, .Some(move child)) {
+            .Some(other) => std.sys.IoChild.abort(move other)
+            .None => {}
+        }
+    }
+    answer
+}
+
+priv fn exchange(mut child: std.sys.IoChild, kind: str, args: Vec<str>) -> Option<Ended> needs { std.sys.Process } {
+    let request = kind.clone()
+    for arg in args { request.push("\t${std.enc.base64_str(arg, .Standard)}") }
+    let line = std.bytes.Bytes.new()
+    try {
+        child.write_all("$request\n")?
+        while !line.view_of().ends_with("\n") { if child.read_stdout_within(mut line, ANSWER)? == 0 { return .None } }
+    } catch { std.sys.IoError { .. } => { return .None } }
+    let parts = std.text.from_utf8_lossy(line.view_of()).trim().split("\t")
+    let code = std.num.parse_i64(parts[0]) catch { _ => return .None }
+    // It says -1 for what needs a process of its own, such as a program with threads that go on.
+    if code < 0 { return .None }
+    let printed = if parts.len() > 1 { std.enc.base64_decode_vec(parts[1], .Standard) catch { _ => return .None } } else { [] }
+    .Some(Ended { code, text: clean(std.text.from_utf8_lossy(printed)) })
+}
+
+fn Jvm.end(move jvm: Jvm) needs { std.sys.Process } {
+    match move jvm {
+        Jvm { running: .Some(child), .. } => std.sys.IoChild.abort(move child)
+        Jvm { running: .None, .. } => {}
+    }
+}
+
+/// The processes of one thread.
+pub linear struct Worker { compiling: Jvm, running: Jvm, ours: server.Server, digests: Map<str, str> }
+
+pub fn Worker.new(setup: Setup) -> Worker {
+    let compiling: Vec<str> = if setup.assertions { ["-ea"] } else { [] }
+    compiling.append_move(["-XX:-UsePerfData", "-cp", setup.worker.clone(), "CaseWorker", "compile", "${setup.kotlin}/lib/kotlin-compiler.jar"])
+    Worker {
+        compiling: Jvm { args: compiling, running: .None },
+        running: Jvm { args: ["-Xverify:all", "-XX:TieredStopAtLevel=1", "-XX:-UsePerfData", "-cp", setup.worker.clone(), "CaseWorker", "run"], running: .None },
+        ours: server.Server.new(setup.compiler, setup.tmp),
+        digests: Map.new(),
+    }
+}
+
+/// Ends the processes. A server of ours has to end by itself.
+pub fn Worker.close(move worker: Worker) needs { std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    let Worker { compiling, running, ours, digests: _ } = move worker
+    Jvm.end(move compiling)
+    Jvm.end(move running)
+    server.Server.close(move ours)?
+}
+
+/// Stops them after something else went wrong.
+pub fn Worker.abort(move worker: Worker) needs { std.sys.Process } {
+    let Worker { compiling, running, ours, digests: _ } = move worker
+    Jvm.end(move compiling)
+    Jvm.end(move running)
+    server.Server.abort(move ours)
+}
+
+/// The options, with a JVM target if they have none.
+priv fn with_target(options: Vec<str>) -> Vec<str> {
+    let all = options.clone()
+    if !all.contains("-jvm-target") { all.append_move(["-jvm-target", "17"]) }
+    all
+}
+
+/// The compile's own arguments, with the class path, the output and the sources, for both compilers.
+priv fn Module.args(m: Module, move start: Vec<str>) -> Vec<str> {
+    start.append_move(with_target(m.options))
+    start.append_move(["-cp", m.classpath.clone(), "-d", m.out.clone()])
+    start.append_cloned(m.sources)
+    start
+}
+
+priv fn Module.java(m: Module) -> Vec<str> { [s.clone() for s in m.sources if s.ends_with(".java")] }
+
+/// Compiles Java sources to `out`, which can have classes that they use.
+pub fn Worker.compile_java(mut w: Worker, sources: Vec<str>, classpath: str, out: str) -> Ended needs { std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    let args: Vec<str> = ["-proc:none", "-cp", "$out:$classpath", "-d", out.clone()]
+    args.append_cloned(sources)
+    if w.compiling.ask("J", args)? is .Some(done) { done } else { run("javac", args)? }
+}
+
+/// Compiles with our compiler.
+pub fn Worker.compile_with_ours(mut w: Worker, args: Vec<str>) -> Ended needs { std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    let reply = w.ours.compile(args)?
+    Ended { code: reply.code, text: clean(reply.out) }
+}
+
+/// Compiles Kotlin and then Java with one of the compilers.
+pub fn Worker.compile(mut w: Worker, setup: Setup, who: Who, m: Module) -> Ended needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    let java = m.java()
+    if java.len() == m.sources.len() {
+        std.sys.Fs.make_dir_all(m.out)?
+        return w.compile_java(java, m.classpath, m.out)?
+    }
+    if who == .JetBrains { return w.compile_with_theirs(setup, m)? }
+    let start: Vec<str> = []
+    if m.plugin is .Some(plugin) { start.push("-$plugin") }
+    if m.friend is .Some(friend) { start.append_move(["-friend-paths", friend.clone()]) }
+    let done = w.compile_with_ours(m.args(move start))?
+    w.and_java(done, m)?
+}
+
+priv fn Worker.and_java(mut w: Worker, kotlin: Ended, m: Module) -> Ended needs { std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    let java = m.java()
+    if kotlin.code != 0 || java.is_empty() { return kotlin.clone() }
+    let done = w.compile_java(java, m.classpath, m.out)?
+    Ended { code: done.code, text: kotlin.text.concat(done.text) }
+}
+
+priv fn Worker.compile_with_theirs(mut w: Worker, setup: Setup, m: Module) -> Ended needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    let kept: Option<str> = if setup.cache is .Some(cache) { .Some(std.path.join(cache, w.key(setup, m)?)) } else { .None }
+    if kept is .Some(entry) { if recall(entry, m.out)? is .Some(done) { return done } }
+    let start: Vec<str> = ["-no-stdlib"]
+    if m.plugin is .Some(plugin) { start.push("-Xplugin=${setup.plugin_jar(plugin)?}") }
+    if m.friend is .Some(friend) { start.push("-Xfriend-paths=$friend") }
+    let args = m.args(move start)
+    let done = if w.compiling.ask("K", args)? is .Some(done) { done } else {
+        // Nothing of a compiler that broke stays.
+        let _ = work.run(setup.tmp, "rm", ["-rf", m.out.clone()])?
+        let own: Vec<str> = if setup.assertions { ["-J-ea"] } else { [] }
+        own.append_cloned(args)
+        run("${setup.kotlin}/bin/kotlinc", own)?
+    }
+    done = w.and_java(done, m)?
+    if kept is .Some(entry) { if done.code == 0 || done.code == 1 { keep(entry, m.out, done, setup.tmp)? } }
+    done
+}
+
+/// Runs a program on a JVM that verifies all classes.
+pub fn Worker.run_java(mut w: Worker, classpath: str, class: str) -> Ended needs { std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    if w.running.ask("R", [classpath.clone(), class.clone()])? is .Some(done) { done } else { run("java", ["-Xverify:all", "-cp", classpath.clone(), class.clone()])? }
+}
+
+/// The hash of a JAR, which doesn't change while the workers run.
+priv fn Worker.digest(mut w: Worker, file: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if w.digests.lookup(file) is .Some(known) { return known }
+    let found = work.digest(file)?
+    w.digests.insert(file.clone(), found.clone())
+    found
+}
+
+/// The hash of all that a compile with JetBrains' compiler depends on.
+fn Worker.key(mut w: Worker, setup: Setup, m: Module) -> str needs { std.sys.Fs } fails { std.sys.IoError, work.Refused } {
+    // Each part has its length, so that two different lists never look the same.
+    let parts: Vec<str> = [FORMAT.clone(), "${setup.assertions}", w.digest("${setup.kotlin}/lib/kotlin-compiler.jar")?, setup.java.clone()]
+    if m.plugin is .Some(plugin) { parts.append_move([plugin.clone(), w.digest(setup.plugin_jar(plugin)?)?]) }
+    parts.push(if m.friend.is_some() { "friend" } else { "" })
+    for entry in m.classpath.split(":") {
+        if entry.is_empty() { continue }
+        if !std.sys.Fs.exists(entry)? {
+            parts.push("missing $entry")
+        } else if std.sys.Fs.stat(entry)?.kind == .Dir {
+            parts.push("folder")
+            for file in trees.read(entry)? { if file.data is .Some(data) { parts.append_move([file.path.clone(), std.enc.hex_str(std.crypto.sha256(data))]) } }
+        } else {
+            parts.append_move(["file", w.digest(entry)?])
+        }
+    }
+    parts.push("options")
+    for option in m.options { parts.push(option.replace(m.root, "$$SRC")) }
+    parts.push("sources")
+    let sources = m.sources.clone()
+    sources.sort()
+    for source in sources { parts.append_move([source.replace("${m.root}/", ""), work.digest(source)?]) }
+    let hash = std.crypto.Sha256.new()
+    for part in parts { hash.update("${part.len()} $part") }
+    std.enc.hex_str(hash.finish())[..40].clone()
+}
+
+/// What the compiler said and made another time.
+priv fn recall(entry: str, out: str) -> Option<Ended> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.path.join(entry, "said")
+    if !std.sys.Fs.exists(file)? { return .None }
+    let said = std.text.from_utf8_lossy(std.sys.Fs.read(file)?)
+    if !(said.starts_with("0 ") || said.starts_with("1 ")) { return .None }
+    if said.starts_with("0 ") { trees.write(out, trees.read(std.path.join(entry, "out"))?)? }
+    .Some(Ended { code: if said.starts_with("0 ") { 0 } else { 1 }, text: said[2..].clone() })
+}
+
+/// The entry appears in one step, as other workers and runs may look for it.
+priv fn keep(entry: str, out: str, done: Ended, tmp: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(entry)? { return }
+    let folder = std.test.TempDir.new_in(std.path.parent(entry) ?? tmp, "new")?
+    defer std.test.TempDir.close_quiet(move folder)
+    let new = std.path.join(folder.path(), "entry")
+    std.sys.Fs.make_dir_all(new)?
+    if done.code == 0 { trees.write(std.path.join(new, "out"), trees.read(out)?)? }
+    std.sys.Fs.write_atomic(std.path.join(new, "said"), "${done.code} ${done.text}")?
+    // Another one may have been faster.
+    std.sys.Fs.rename(new, entry) catch { std.sys.IoError { .. } => {} }
+}

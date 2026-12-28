@@ -1,0 +1,482 @@
+/// Compiles each case in tests/cases with both compilers and compares what the programs do.
+///
+/// A file is one case, or several if lines `// CASE: name` divide it. Each starts with what is before the first of them.
+/// `// FILE: name` starts each source; text before the first one is Main.kt. Sources under `lib/` form a library that
+/// Main uses. Every mix of compilers has to work then. Those under `hidden/` form one that only the library uses, and
+/// its classes aren't there when Main compiles, only when it runs. The same goes for the library's own package `hidden`.
+/// Those under `root/` are only there for options that name $$SRC/root.
+/// The program is the `main` in Main.kt. The classes that ours writes have to have line numbers, and no loop in them may
+/// start with values on the stack. Header lines, which may be anywhere, say
+///   // PLUGIN: serialization    also compose, metro or parcelize, on both sides
+///   // LIBRARY: friend          Main is the library's test module, which sees its internals
+///   // REJECT: text             both must refuse Main with errors on the same lines, and our output must contain the text,
+///                               or each of several
+///   // OTHER LINES: reason      with REJECT, why ours are on other lines
+///   // KNOWN BUG: mix: text     with this mix, as `ours then jetbrains`, Main compiles and then fails with the text, for now
+///   // WRONG CLASSES: text      a part of what is wrong with the lines or loops of our classes, for now
+///   // UNSUPPORTED: text        the same text for ours alone, where JetBrains' compiler accepts Main or breaks
+///   // MESSAGES: options        with these options, if any, both must print the same errors and
+///                               warnings for Main, which doesn't run. $$SRC is the sources' directory
+///   // NAMES: options           the same, but of the messages only the names, the places and their order are compared.
+///                               Only JetBrains' compiler gets -Xreport-all-warnings, as ours needs no option for them
+///   // ONLY OURS: message       with NAMES, a message as `Main.kt:1:2: warning: NAME` that ours has and JetBrains' doesn't
+///   // ONLY JETBRAINS: message  the other way round
+///   // OTHER COLUMNS: places    with NAMES, where ours has a message that JetBrains' has in another column of the line.
+///                               The order of all others is still compared
+///   // OTHER ORDER: reason      with NAMES, why ours are in another order, for now
+///   // OPTIONS: options         Main is compiled with these options. $$METRO starts the name of one of Metro's
+///   // LIBRARY OPTIONS: options and the library with these
+///   // LIBRARY PLUGIN: name     only the library is compiled with this plugin
+///   // WITH: variables          more jars for every compile and run, in environment variables such as KC_ANVIL_JAR
+///   // JAVA: folder             Java classes for both, as Android's, from this folder of tests/fixtures/testdata
+///   // PRINTS: text             ours has to print these lines, one after each PRINTS, and JetBrains' plugin fails on this
+///                               program or prints something else
+///   // LIBRARY: metro           it has Metro's declarations, which JetBrains' plugin reads only from
+///                               its own classes: don't try ours with it
+///   // LIBRARY: factories       the same, but ours writes what the plugin reads
+///
+/// In a refused case of a file with several, each of our errors must have one of the texts.
+namespace compare_cases
+
+priv const CASES: str = "tests/cases"
+/// How much of a difference is shown, in characters.
+priv const SHOWN: u64 = 8000
+
+/// What came of one mix of compilers: the exit code and the output of the program, or what the last compiler said.
+/// Without `main` the library didn't compile, and without both `text` is about the case itself.
+struct Outcome { library: Option<compilers.Who>, main: Option<compilers.Who>, compiled: bool, text: str }
+
+fn Outcome.label(o: Outcome) -> str {
+    let names: Vec<str> = []
+    for who in [o.library, o.main] { if who is .Some(w) { names.push(w.name()) } }
+    std.text.join(names, " then ")
+}
+
+/// A case while it runs, in a folder of its own.
+struct Running { case: case_files.Case, repository: str, root: str, ours_only: bool, known: Map<str, bool> = Map.new(), outcomes: Vec<Outcome> = [] }
+
+fn Running.sources(r: Running) -> str { "${r.root}/src" }
+
+/// The options that a header gives, with the names of folders and of Metro's options in full.
+fn Running.flags(r: Running, header: str) -> Vec<str> {
+    [w.replace("$$SRC", r.sources()).replace("$$METRO", "plugin:dev.zacsweers.metro.compiler") for w in r.case.words(header)]
+}
+
+fn Running.paths(r: Running, sources: [case_files.Source]) -> Vec<str> { ["${r.sources()}/${s.name}" for s in sources] }
+
+/// Compiles a module, and refuses classes of ours with wrong lines or loops, but for those that the case knows.
+fn Running.compile(mut r: Running, mut worker: compilers.Worker, setup: compilers.Setup, who: compilers.Who, m: compilers.Module) -> compilers.Ended needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    let done = worker.compile(setup, who, m)?
+    if done.code != 0 || who != .Ours { return done }
+    let wrong: Vec<str> = []
+    for file in trees.read(m.out)? {
+        if !file.path.ends_with(".class") { continue }
+        let .Some(data) = file.data else { continue }
+        for problem in class_problems.problems(classfile.ClassFile.read(data)?)? {
+            let is_known = false
+            for part in r.case.all("WRONG CLASSES") {
+                if problem.contains(part) {
+                    r.known.insert(part.clone(), true)
+                    is_known = true
+                }
+            }
+            if !is_known { wrong.push(problem.clone()) }
+        }
+    }
+    if wrong.is_empty() { return done }
+    compilers.Ended { code: 1, text: "wrong classes\n${std.text.join(wrong, "\n")}" }
+}
+
+/// Compiles and runs every mix of the compilers.
+fn Running.run(mut r: Running, mut worker: compilers.Worker, setup: compilers.Setup) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    let plugin: Option<str> = if r.case.has("PLUGIN") { .Some(r.case.value("PLUGIN")) } else { .None }
+    let base = setup.library()
+    if plugin is .Some(name) { base.push(":${setup.plugin_library(name)?}") }
+    for variable in r.case.words("WITH") { base.push(":${setup.jars_of(variable)?}") }
+    for sources in [r.case.hidden.clone(), r.case.library.clone(), r.case.main.clone()] {
+        for s in sources {
+            let path = "${r.sources()}/${s.name}"
+            std.sys.Fs.make_dir_all(std.path.parent(path) ?? r.root)?
+            std.sys.Fs.write_atomic(path, s.text)?
+        }
+    }
+    if r.case.has("JAVA") {
+        let (folder, out) = ("${r.repository}/tests/fixtures/testdata/${r.case.value("JAVA")}", "${r.root}/java")
+        std.sys.Fs.make_dir_all(out)?
+        let done = worker.compile_java(["$folder/${f.path}" for f in trees.read(folder)? if f.path.ends_with(".java")], "", out)?
+        if done.code != 0 { fail work.refuse("javac refused ${r.case.value("JAVA")}\n${done.text}") }
+        // Before the JARs, which a server reads without the folders after them.
+        base = "$out:$base"
+    }
+    let whos: Vec<compilers.Who> = if r.ours_only { [.Ours] } else { [.JetBrains, .Ours] }
+    if r.case.library.is_empty() {
+        for who in whos { r.compile_main(mut worker, setup, .None, who, plugin, base)? }
+    } else {
+        let libraries: Vec<compilers.Who> = []
+        for who in whos { if r.compile_library(mut worker, setup, who, plugin, base)? { libraries.push(who) } }
+        for library in libraries {
+            for who in whos {
+                if library == .Ours && who == .JetBrains && r.case.value("LIBRARY") == "metro" { continue }
+                r.compile_main(mut worker, setup, .Some(library), who, plugin, "$base:${r.root}/lib-${library.name()}")?
+            }
+        }
+    }
+    for part in r.case.all("WRONG CLASSES") {
+        if !r.known.contains(part) { r.outcomes.push(Outcome { library: .None, main: .None, compiled: true, text: "No class of ours has the known problem `$part`" }) }
+    }
+}
+
+/// Compiles the library, and what it hides from the program. Returns whether that worked.
+priv fn Running.compile_library(mut r: Running, mut worker: compilers.Worker, setup: compilers.Setup, who: compilers.Who, plugin: Option<str>, base: str) -> bool needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    let (out, hidden) = ("${r.root}/lib-${who.name()}", "${r.root}/hidden-${who.name()}")
+    std.sys.Fs.make_dir_all(hidden)?
+    let classpath = base.clone()
+    if !r.case.hidden.is_empty() {
+        let m = compilers.Module { plugin: plugin.clone(), sources: r.paths(r.case.hidden), root: r.sources(), classpath: base.clone(), out: hidden.clone(), options: ["-module-name", "hidden"] }
+        let done = r.compile(mut worker, setup, who, m)?
+        if done.code != 0 {
+            r.outcomes.push(Outcome { library: .Some(who), main: .None, compiled: false, text: done.text.clone() })
+            return false
+        }
+        classpath.push(":$hidden")
+    }
+    let options = r.flags("LIBRARY OPTIONS")
+    if who == .Ours && r.case.value("LIBRARY") == "factories" { options.append_move(["-P", "plugin:dev.zacsweers.metro.compiler:generate-factories=true"]) }
+    let its_plugin: Option<str> = if r.case.has("LIBRARY PLUGIN") { .Some(r.case.value("LIBRARY PLUGIN")) } else { plugin.clone() }
+    let m = compilers.Module { plugin: its_plugin, sources: r.paths(r.case.library), root: r.sources(), classpath, out: out.clone(), options }
+    let done = r.compile(mut worker, setup, who, m)?
+    if done.code != 0 {
+        r.outcomes.push(Outcome { library: .Some(who), main: .None, compiled: false, text: done.text.clone() })
+        return false
+    }
+    if std.sys.Fs.exists("$out/hidden")? { std.sys.Fs.rename("$out/hidden", "$hidden/hidden")? }
+    true
+}
+
+/// Compiles the program and runs it, unless the case is about messages or has to be refused.
+priv fn Running.compile_main(mut r: Running, mut worker: compilers.Worker, setup: compilers.Setup, library: Option<compilers.Who>, who: compilers.Who, plugin: Option<str>, classpath: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    let its_name = if library is .Some(w) { w.name() } else { "None" }
+    let out = "${r.root}/main-$its_name-${who.name()}"
+    let options = r.flags("MESSAGES")
+    options.append_move(r.flags("NAMES"))
+    options.append_move(r.flags("OPTIONS"))
+    if r.case.has("NAMES") {
+        options.push("-Xrender-internal-diagnostic-names")
+        if who == .JetBrains { options.push("-Xreport-all-warnings") }
+    }
+    let sources = [s.clone() for s in r.case.main if !s.name.starts_with("root/")]
+    let friend: Option<str> = if r.case.value("LIBRARY") == "friend" { .Some("${r.root}/lib-$its_name") } else { .None }
+    let m = compilers.Module { plugin: plugin.clone(), sources: r.paths(sources), root: r.sources(), classpath: classpath.clone(), out: out.clone(), friend, options }
+    let done = r.compile(mut worker, setup, who, m)?
+    let runs = !(r.case.has("REJECT") || r.case.has("UNSUPPORTED") || r.case.has("MESSAGES") || r.case.has("NAMES"))
+    if done.code != 0 || !runs {
+        r.outcomes.push(Outcome { library, main: .Some(who), compiled: done.code == 0, text: done.text.clone() })
+        return
+    }
+    let class = ""
+    for file in trees.read(out)? {
+        if class.is_empty() && (file.path == "MainKt.class" || file.path.ends_with("/MainKt.class")) { class = file.path[..file.path.len() - ".class".len()].clone().replace("/", ".") }
+    }
+    if class.is_empty() { fail work.refuse("There is no main in Main.kt") }
+    let ran = worker.run_java("$out:$classpath:${r.root}/hidden-$its_name", class)?
+    r.outcomes.push(Outcome { library, main: .Some(who), compiled: true, text: "exit ${ran.code}\n${ran.text}" })
+}
+
+/// Lines of files, as the reports show them.
+priv fn listed_lines(lines: Vec<(str, u64)>) -> str { "[${std.text.join(["('${l.0}', ${l.1})" for l in lines], ", ")}]" }
+
+/// What is left of some texts without others, each as often as it is there, and which of the others weren't there.
+fn without(texts: Vec<str>, others: Vec<str>) -> (Vec<str>, Vec<str>) {
+    let (left, missing): (Vec<str>, Vec<str>) = (texts.clone(), [])
+    for other in others {
+        let kept: Vec<str> = []
+        let is_found = false
+        for text in left { if !is_found && text == other { is_found = true } else { kept.push(text.clone()) } }
+        if !is_found { missing.push(other.clone()) }
+        left = kept
+    }
+    (left, missing)
+}
+
+/// A message as the case files write it.
+priv fn text_of(m: messages.Message) -> str { "${m.place()}: ${m.says}" }
+
+/// The places of the messages that the others have too, in the order in which they are printed.
+fn places(found: Vec<messages.Message>, others: Vec<messages.Message>) -> Vec<str> {
+    let known = [text_of(m) for m in others]
+    let all: Vec<str> = []
+    for m in found { if known.contains(text_of(m)) && !all.contains(m.place()) { all.push(m.place()) } }
+    all
+}
+
+/// The places of our messages that the others have in another column, or nothing if something else differs.
+fn other_columns(ours: Vec<messages.Message>, theirs: Vec<str>) -> Option<Vec<str>> {
+    let lines = ["${m.file}:${m.line}: ${m.says}" for m in ours]
+    let their_lines: Vec<str> = []
+    for text in theirs {
+        let .Some(m) = messages.read(text) else { return .None }
+        their_lines.push("${m.file}:${m.line}: ${m.says}")
+    }
+    let (left, missing) = without(lines, their_lines)
+    if !left.is_empty() || !missing.is_empty() { return .None }
+    let texts = [text_of(m) for m in ours]
+    let (moved, _) = without(texts, theirs)
+    let found: Vec<str> = []
+    for m in ours { if moved.contains(text_of(m)) && !found.contains(m.place()) { found.push(m.place()) } }
+    found.sort()
+    .Some(found)
+}
+
+/// What ours has to report where JetBrains' compiler reports what was found.
+fn expected_of_ours(found: Vec<str>, case: case_files.Case) -> Vec<str> {
+    let (left, missing) = without(found, case.all("ONLY JETBRAINS"))
+    if !missing.is_empty() {
+        missing.sort()
+        return ["without ${shown.list(missing)}"]
+    }
+    left.append_move(case.all("ONLY OURS"))
+    left.sort()
+    left
+}
+
+/// Whether a line has a place with something else than a warning after it.
+priv fn is_error_line(line: str) -> bool {
+    for i in 0..line.len() {
+        if line.byte(i) != ':' || !line[i..].starts_with(": ") || line[i + 2..].starts_with("warning: ") { continue }
+        let parts = line[..i].clone().split(":")
+        let n = parts.len()
+        if n > 2 && is_number(parts[n - 1]) && is_number(parts[n - 2]) { return true }
+    }
+    false
+}
+
+priv fn is_number(text: str) -> bool { !text.is_empty() && std.bytes.of_str(text).all({ b => b >= '0' && b <= '9' }) }
+
+/// What the checks of a case remember from one outcome to the next: the lines of JetBrains' errors, its messages and its output.
+struct Judge {
+    name: str, case: case_files.Case, ours_only: bool, problems: Vec<str> = [],
+    lines: Option<Vec<(str, u64)>> = .None, printed: Vec<messages.Message> = [], reference: Vec<str> = [], accepted: bool = false, their_success: bool = false, their_texts: Vec<str> = [], output: str = "",
+}
+
+fn Judge.wrong(mut j: Judge, o: Outcome, what: str) { j.problems.push("${o.label()}: $what") }
+
+fn Judge.judge(mut j: Judge, o: Outcome) {
+    let of_theirs = o.main == .Some(.JetBrains)
+    let printed_lines = "exit 0\n${std.text.join(["$line\n" for line in j.case.all("PRINTS")], "")}"
+    if o.library.is_none() && o.main.is_none() {
+        j.problems.push(o.text.clone())
+    } else if o.main.is_none() {
+        j.wrong(o, "the library did not compile\n${o.text}")
+    } else if j.case.has("UNSUPPORTED") && of_theirs {
+        if !messages.error_lines(o.text, true).is_empty() { j.wrong(o, "refuses this too, so the case needs REJECT\n${o.text}") }
+    } else if j.case.has("PRINTS") && of_theirs {
+        if o.compiled && o.text == printed_lines { j.wrong(o, "prints this too, so the case needs no PRINTS") }
+    } else if j.case.has("REJECT") && of_theirs {
+        j.lines = .Some(messages.error_lines(o.text, true))
+        if o.compiled { j.wrong(o, "accepted invalid code\n${o.text}") } else if !(o.text.starts_with("error: ") || o.text.contains("\nerror: ") || o.text.contains(": error: ")) { j.wrong(o, "broke\n${o.text}") }
+    } else if j.case.has("REJECT") || j.case.has("UNSUPPORTED") {
+        j.judge_refusal(o)
+    } else if j.case.has("MESSAGES") || j.case.has("NAMES") {
+        if of_theirs { j.judge_their_messages(o) } else if !j.ours_only { j.judge_our_messages(o) }
+    } else if !o.compiled {
+        j.wrong(o, "did not compile\n${o.text}")
+    } else if !o.text.starts_with("exit 0\n") {
+        j.wrong(o, "the program failed\n${o.text}")
+    } else if j.case.has("PRINTS") {
+        if o.text != printed_lines { j.wrong(o, "printed\n${o.text}\ninstead of\n$printed_lines") }
+    } else if of_theirs && o.library != .Some(.Ours) {
+        j.output = o.text.clone()
+    } else if !j.ours_only && o.text != j.output {
+        j.wrong(o, "printed\n${o.text}\ninstead of\n${j.output}")
+    }
+}
+
+/// Ours has to refuse the program, with the texts of the case.
+priv fn Judge.judge_refusal(mut j: Judge, o: Outcome) {
+    let expected = if j.case.has("REJECT") { j.case.all("REJECT") } else { j.case.all("UNSUPPORTED") }
+    let ours = messages.error_lines(o.text, false)
+    if o.compiled {
+        j.wrong(o, "accepted invalid code")
+    } else if expected.any({ part => !o.text.contains(part) }) {
+        j.wrong(o, "expected ${shown.list(expected)}\n${o.text}")
+    } else if j.case.has("REJECT") && o.text.contains("kc can't") {
+        j.wrong(o, "says that it lacks something instead of what is wrong\n${o.text}")
+    } else if j.lines is .Some(theirs) && (theirs == ours) == j.case.has("OTHER LINES") {
+        j.wrong(o, "has errors on the lines ${listed_lines(ours)}, jetbrains on ${listed_lines(theirs)}\n${o.text}")
+    } else if j.name.contains("/") && o.text.split("\n").any({ line => is_error_line(line) && !expected.any({ part => line.contains(part) }) }) {
+        j.wrong(o, "has other errors than ${shown.list(expected)}\n${o.text}")
+    }
+}
+
+priv fn Judge.found(j: Judge, o: Outcome) -> Vec<messages.Message> {
+    let found = messages.all(o.text)
+    if j.case.has("NAMES") { [m.named() for m in found] } else { found }
+}
+
+priv fn Judge.judge_their_messages(mut j: Judge, o: Outcome) {
+    let found = j.found(o)
+    let texts = [text_of(m) for m in found]
+    if o.library == .Some(.JetBrains) {
+        j.their_success = o.compiled
+        j.their_texts = texts.clone()
+    } else if o.library == .Some(.Ours) && (j.their_success != o.compiled || j.their_texts != texts) {
+        j.wrong(o, "has other messages than with jetbrains' library\n${o.text}")
+    }
+    j.accepted = o.compiled
+    if found.is_empty() && !(o.compiled && j.case.has("NAMES")) { j.wrong(o, "printed no message\n${o.text}") }
+    j.printed = found
+    j.reference = if j.case.has("NAMES") { expected_of_ours(texts, j.case) } else { texts }
+}
+
+priv fn Judge.judge_our_messages(mut j: Judge, o: Outcome) {
+    let found = j.found(o)
+    let texts = [text_of(m) for m in found]
+    if j.case.has("NAMES") { texts.sort() }
+    let columns = j.case.words("OTHER COLUMNS")
+    columns.sort()
+    if o.compiled != j.accepted {
+        j.wrong(o, "${if o.compiled { "compiled" } else { "did not compile" }}, unlike jetbrains\n${o.text}")
+    } else if !columns.is_empty() && texts == j.reference {
+        j.wrong(o, "all columns are as jetbrains', so the line OTHER COLUMNS can go")
+    } else if texts != j.reference && (columns.is_empty() || other_columns(found, j.reference) != .Some(columns)) {
+        j.wrong(o, "the messages differ\n${std.text.join(differences.unified(j.reference, texts, "jetbrains", "ours", 0), "\n")}")
+    } else if j.case.has("NAMES") {
+        let (ours, theirs) = (places(found, j.printed), places(j.printed, found))
+        if (ours == theirs) == j.case.has("OTHER ORDER") { j.wrong(o, "the order is ${shown.list(ours)}, jetbrains' is ${shown.list(theirs)}") }
+    }
+}
+
+/// The differences from JetBrains' compiler that a case doesn't name.
+fn problems(name: str, case: case_files.Case, outcomes: Vec<Outcome>, ours_only: bool) -> Vec<str> {
+    let bugs: Vec<(str, str)> = []
+    for bug in case.all("KNOWN BUG") {
+        let at = bug.find(": ") catch { NotFound => return ["KNOWN BUG needs the mix and the text: $bug"] }
+        bugs.push((bug[..at].clone(), bug[at + 2..].clone()))
+    }
+    let j = Judge { name: name.clone(), case: case.clone(), ours_only }
+    for o in outcomes {
+        let label = o.label()
+        let text = ""
+        for (mix, its_text) in bugs { if o.main.is_some() && mix == label { text = its_text.clone() } }
+        if text.is_empty() {
+            j.judge(o)
+            continue
+        }
+        bugs = [b.clone() for b in bugs if b.0 != label]
+        if !o.compiled || o.text.starts_with("exit 0\n") || !o.text.contains(text) { j.wrong(o, "doesn't fail with $text\n${o.text}") }
+    }
+    if !ours_only { for (mix, _) in bugs { j.problems.push("$mix didn't run") } }
+    j.problems
+}
+
+/// Runs one case and returns what is wrong with it.
+priv fn check(name: str, text: str, options: Checked, mut worker: compilers.Worker) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    let case = case_files.read(text) catch { work.Refused { why } => return [why] }
+    let folder = options.setup.folder_for(name)?
+    defer compilers.remove(folder)
+    let running = Running { case: case.clone(), repository: options.repository.clone(), root: folder.clone(), ours_only: options.ours_only }
+    running.run(mut worker, options.setup)?
+    problems(name, case, running.outcomes, options.ours_only)
+}
+
+/// What all threads read.
+struct Checked { setup: compilers.Setup, repository: str, ours_only: bool }
+
+/// The results of one thread, and why it stopped if it did.
+struct Part { results: Vec<(u64, Vec<str>)>, failure: str }
+
+/// Takes the next case until none is left.
+priv fn work_through(cases: Vec<(str, str)>, options: Checked, next: std.sync.Atomic<u64>) -> Part needs { std.sys.Fs, std.sys.Process } {
+    let part = Part { results: [], failure: "" }
+    let worker = compilers.Worker.new(options.setup)
+    loop {
+        let i = next.fetch_add(1, .SeqCst)
+        if i >= cases.len() { break }
+        let found = check(cases[i].0, cases[i].1, options, mut worker) catch {
+            work.Refused { why } => {
+                compilers.Worker.abort(move worker)
+                return Part { results: [], failure: "${cases[i].0}: $why" }
+            }
+            std.sys.IoError { path, kind } => {
+                compilers.Worker.abort(move worker)
+                return Part { results: [], failure: "${cases[i].0}: $path: ${kind.message()}" }
+            }
+        }
+        part.results.push((i, found))
+    }
+    compilers.Worker.close(move worker) catch {
+        work.Refused { why } => { part.failure = why }
+        std.sys.IoError { path, kind } => { part.failure = "$path: ${kind.message()}" }
+    }
+    part
+}
+
+/// The chosen cases: a file has all of its own, and `file/case` is one.
+priv fn choose(repository: str, names: Vec<str>) -> Vec<(str, str)> needs { std.sys.Fs } fails { std.sys.IoError, work.Refused } {
+    let files: Vec<str> = []
+    if names.is_empty() {
+        for entry in std.sys.Fs.list("$repository/$CASES")? { if entry.name.ends_with(".kt") { files.push(entry.name[..entry.name.len() - 3].clone()) } }
+        files.sort()
+    } else {
+        for name in names {
+            let file = name.split("/")[0].clone()
+            if !files.contains(file) { files.push(file) }
+        }
+    }
+    let (found, seen): (Vec<(str, str)>, Set<str>) = ([], Set.new())
+    for file in files {
+        for (name, text) in case_files.split(file, work.read("$repository/$CASES/$file.kt")?)? {
+            if !names.is_empty() && !names.contains(name) && !names.contains(file) { continue }
+            let _ = seen.insert(name.clone())
+            let _ = seen.insert(file.clone())
+            found.push((name.clone(), text.clone()))
+        }
+    }
+    let missing = [n.clone() for n in names if !seen.contains(n)]
+    if !missing.is_empty() { fail work.refuse("No cases ${shown.list(missing)}") }
+    found
+}
+
+/// Compile each case in tests/cases with both compilers and compare what the programs do. The start of tools/proof/compare_cases.blood describes the format of a case.
+@derive(cli.Command)
+@cli.Command(name: "compare-cases")
+priv struct Options {
+    @cli.Command(positional, value_name: "NAME", help: "Files or single cases to run instead of all, as metro_refused or metro_refused/cycle")
+    names: Vec<str>
+    @cli.Command(value_name: "FILE", help: "Another build of our compiler")
+    compiler: Option<str>
+    @cli.Command(help: "Only check that ours works, for a quick look")
+    ours_only: bool
+    @cli.Command(help: "Run JetBrains' compiler again and keep nothing of it")
+    no_cache: bool
+    @cli.Command(value_name: "COUNT", help: "How many cases to run at a time, 4 by default")
+    jobs: Option<u64>
+}
+
+pub fn main_(args: Vec<str>) -> u8 needs { work.System, std.tasks.Tasks } fails { std.sys.IoError, work.Refused, cli.Usage } {
+    let options = cli.parse<Options>(args)?
+    let jobs = options.jobs ?? 4
+    if jobs == 0 { fail work.refuse("--jobs must be at least 1") }
+    let (compiler, repository) = (work.compiler(options.compiler)?, git.root()?)
+    let cases = choose(repository, options.names)?
+    let tmp = work.scratch("cases")?
+    defer std.test.TempDir.close_quiet(move tmp)
+    let checked = Checked { setup: compilers.Setup.new(repository, compiler, tmp.path(), !options.no_cache, false)?, repository, ours_only: options.ours_only }
+    let next = std.sync.Atomic.new(0u64)
+    let threads = [i for i in 0..std.num.min(jobs, cases.len())]
+    let parts = std.tasks.par_map(threads, { _ => work_through(cases, checked, next) })
+    let results: Vec<(u64, Vec<str>)> = []
+    for part in parts {
+        if !part.failure.is_empty() { fail work.refuse(part.failure) }
+        results.append_cloned(part.results)
+    }
+    results.sort_by { a, b => a.0.cmp(b.0) }
+    let failed = 0u64
+    for (i, found) in results {
+        if !found.is_empty() { failed += 1 }
+        std.sys.Stdio.write_out("${if found.is_empty() { "ok" } else { "FAIL" }} ${cases[i].0}\n")?
+        for problem in found { std.sys.Stdio.write_out("  ${lines.start(problem, SHOWN)}\n")? }
+    }
+    std.sys.Stdio.write_out("${results.len() - failed} of ${cases.len()} cases match\n")?
+    if failed == 0 { 0 } else { 1 }
+}

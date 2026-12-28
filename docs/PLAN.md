@@ -31,7 +31,7 @@ this order:
 
 1. [x] **Safety net.** CI runs the checks, Kotlin conformance, the small
    programs, the native tests and 3,030 generated programs on every pull
-   request. `tools/check.py` runs the whole check before a merge.
+   request. `proof check` runs the whole check before a merge.
 2. [ ] **Native inference on K2's design.** Rebuild type inference in native
    Blood, following JetBrains' K2: `if`, `when`, `try` and `?:` are ordinary
    calls, number types stay open until the end and a failed attempt is undone
@@ -132,7 +132,7 @@ when its callers are written without the Go runtime:
 | [Variables of the process](../compiler/process/variables.blood) | Tables and type numbers | done |
 | Type numbers | Tables and type numbers | done |
 
-[go_left.py](../tools/go_left.py) counts the uses of the Go runtime in each
+[`proof go-left`](../tools/proof/go_left.blood) counts the uses of the Go runtime in each
 package. CI fails when a package gets more of them, unless others lose as many.
 
 ### Mechanical leftovers

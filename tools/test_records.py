@@ -130,6 +130,7 @@ class Records(unittest.TestCase):
         clean = lambda text: record_outputs.without_temporary_names(text, "/w/tmp")
         self.assertEqual(clean("/w/tmp/case-anObject-ab_12xyz/src/Main.kt:1"), "$TMP/case-anObject-/src/Main.kt:1")
         self.assertEqual(clean("a:/w/tmp/tmpab_12xyz/box/12/m0"), "a:$TMP/tmp/box/12/m0")
+        self.assertEqual(clean("a:/w/tmp/.cases.blood-tmp-1x9-a/0123456789abcdef/src"), "a:$TMP/cases/0123456789abcdef/src")
 
     def test_only_this_repository_and_this_run_are_trusted(self):
         def artifact(created, head=1, run=5, expired=False):

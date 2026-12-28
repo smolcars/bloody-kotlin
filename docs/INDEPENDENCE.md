@@ -35,9 +35,9 @@ remain in history.
 | Memory and host operations | [rt](../rt) implements handles, threads, strings, maps and slices. |
 | Tests | Native tests live in `*_tests.blood` beside the code. [Programs](../tests/cases) are judged by JetBrains' compiler. [kotlin_suites.py](../tools/kotlin_suites.py) runs Kotlin's own test data, which [kotlin_tests.py](../tools/kotlin_tests.py) reads. |
 
-The [builder](../tools/build_blood.py) syncs the workspace into a locked
-per-target stage under the work folder so incremental builds reuse Blood's
-cache (`--clean` rebuilds from a fresh stage).
+`proof build`, one of the [tools in Blood](#tools-in-blood), keeps Blood's
+database in the work folder, so the next build only makes what changed
+(`--clean` starts from scratch). It fails if a source changes meanwhile.
 Source paths, file contents, Blood version, build script, entry point, Gradle hook and
 executable are covered by the build records in `bin` under the work folder.
 The checks reject a stale executable. Rebuild it after a compiler edit.
@@ -79,7 +79,7 @@ temporary path short, because Blood creates a socket there and Linux limits
 its length. Kotlin fixture classes with names differing only in
 case must remain distinct.
 
-`vars=$(python3 tools/fetch_inputs.py --sources) && eval "$vars"` downloads all of that
+`vars=$(proof fetch-inputs --sources) && eval "$vars"` downloads all of that
 except the JDK to `inputs` in the work folder, checks each file against its
 [pinned hash](../tools/inputs.tsv) and sets `KOTLIN_HOME`, `KOTLIN_SOURCE`
 and the variables below. Then put `$KOTLIN_HOME/bin` first on `PATH`. A
@@ -99,30 +99,31 @@ path separator. The tests also look in the private home's Gradle cache.
 Before a merge, run everything with one command:
 
 ```sh
-python3 tools/check.py
+proof check
 ```
 
-It needs only Blood, a JDK 21 and `BLOODY_KOTLIN_WORK`. It fetches the
+It needs only Blood, [`proof`](#tools-in-blood), Python, a JDK 21 and `BLOODY_KOTLIN_WORK`. It fetches the
 inputs, builds the compiler, runs the checks below one at
-a time and keeps their output in `results`. `--apps` also builds the nine
-[pinned apps](APPS.md), or those named after it, which have to be set up
+a time and keeps their output in `results`. `--apps=all` also builds the nine
+[pinned apps](APPS.md), and `--apps=noah,tasks` only those, which have to be set up
 with their reference reports first. A single check runs from the repository root like this, with the
 variables above set:
 
 ```sh
-blood test
+blood test --skip-tag optimized
+blood test --release --tag optimized
 blood check
 python3 -m unittest discover -s tools
 python3 -m unittest discover -s tools/apps
 (cd tools/proof && blood check && blood test && blood build -o "$BLOODY_KOTLIN_WORK/bin/proof")
 export PATH="$BLOODY_KOTLIN_WORK/bin:$PATH"
-python3 tools/build_blood.py
+proof build
 python3 tools/compare_cases.py
 python3 tools/compare_programs.py
 python3 tools/compare_generated.py
-python3 tools/compare_kotlin.py "${KOTLIN_SOURCE:?}"
-python3 tools/check_files.py
-python3 tools/check_options.py
+proof compare-kotlin "${KOTLIN_SOURCE:?}"
+proof check-files
+proof check-options
 proof check-same
 proof check-repeats
 ```
@@ -130,7 +131,7 @@ proof check-repeats
 [CI](../.github/workflows/ci.yml) runs these for every pull request and fails on any difference from the
 baseline. A change that makes a report better also has to update the report.
 A pull request into a branch `proof/...` gets the job `check`, but not the long one, `programs`, so nothing builds the compiler there.
-`check_tests.py` finds programs that got lost, but not native tests.
+`proof lost-programs` finds programs that got lost, but not native tests.
 Such a branch collects several pull requests, and the one that tests it against `main` runs everything.
 A draft runs nothing until it's marked as ready, and marking a pull request as a draft stops its run.
 Skipped checks aren't passed ones: a push seconds before the mark can leave the newest commit without a run.
@@ -207,11 +208,16 @@ Build it and list its tools with
 
 CI tests and builds it once for each version of its sources, with the action
 [tools](../.github/actions/tools/action.yml), which puts `proof` on the path.
+The tools check the repository that the current folder is in.
 
 - Each tool is a file and namespace of its own with `pub fn main_(args: Vec<str>) -> u8`
   and a line in [main.blood](../tools/proof/main.blood). It reads its arguments with `cli.parse`.
 - Its tests are in a file `..._tests.blood` beside it. What several tools need goes into a
   namespace beside them, as [lines](../tools/proof/lines.blood) and [differences](../tools/proof/differences.blood).
+- A check of class files reads them with [classfile](../tools/proof/classfile.blood) and
+  [classcode](../tools/proof/classcode.blood). [class_problems](../tools/proof/class_problems.blood) finds what is wrong
+  in any class, and [shapes](../tools/proof/shapes.blood) describes what two compilers should do alike.
+  `proof describe-classes FILES` prints both.
 - It uses `std` where it can. Another of Blood's packages has to be downloaded for each build, so add one
   only for something that is worth it.
 - It replaces a tool in Python only when both gave the same results for the same real inputs, also

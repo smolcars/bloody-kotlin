@@ -1,0 +1,103 @@
+/// Runs every check that a change to the compiler has to pass before it is merged, one at a time, as CI does.
+namespace check
+
+/// The apps of docs/APPS.md. Home Assistant and StreetComplete were held out and tried once.
+pub const APPS: [str; 9] = ["noah", "mihon", "wikipedia", "libretube", "gallery", "tasks", "nia", "element", "blixt"]
+
+/// A program with its arguments, separated by spaces, in a folder of the repository.
+pub struct Check { name: str, command: str, folder: str = "." }
+
+/// The builds come before what uses them.
+pub fn checks(sources: str, apps: [str]) -> Vec<Check> {
+    let all = [
+        Check { name: "native tests", command: "blood test --skip-tag optimized" },
+        Check { name: "native tests of the optimized code", command: "blood test --release --tag optimized" },
+        Check { name: "workspace check", command: "blood check" },
+        Check { name: "tool tests", command: "python3 -m unittest discover -s tools" },
+        Check { name: "app tool tests", command: "python3 -m unittest discover -s tools/apps" },
+        Check { name: "check of the tools in Blood", command: "blood check", folder: "tools/proof" },
+        Check { name: "tests of the tools in Blood", command: "blood test", folder: "tools/proof" },
+        Check { name: "compiler build", command: "proof build" },
+        Check { name: "small programs", command: "python3 tools/compare_cases.py" },
+        Check { name: "programs of each kind", command: "python3 tools/compare_programs.py" },
+        Check { name: "options", command: "proof check-options" },
+        Check { name: "repeated compiles", command: "proof check-repeats" },
+        Check { name: "servers and more workers", command: "proof check-same" },
+        Check { name: "generated programs", command: "python3 tools/compare_generated.py" },
+        Check { name: "Kotlin conformance", command: "python3 tools/compare_kotlin.py $sources" },
+    ].to_vec()
+    for app in apps { all.push(Check { name: "app $app", command: "python3 tools/apps/run.py $app blood" }) }
+    all
+}
+
+/// What the checks get beside the caller's environment: the inputs, and a work folder for every temporary file and cache.
+pub fn environment(folder: str, inputs: Map<str, str>) -> Vec<str> needs { std.sys.Env } {
+    let variables = ["$name=${inputs.lookup(name) ?? ""}" for name in inputs.keys_view()]
+    for (name, inner) in [("TMPDIR", "tmp"), ("BLOOD_CACHE_DIR", "cache/blood"), ("KC_KOTLINC_CACHE", "cache")] {
+        // macOS always sets TMPDIR to its own disk.
+        let given = std.sys.Env.var(name) ?? ""
+        if !given.starts_with("$folder/") || given.split("/").contains("..") { variables.push("$name=$folder/$inner") }
+    }
+    variables.push("PYTHONDONTWRITEBYTECODE=1")
+    variables.push("PATH=${inputs.lookup("KOTLIN_HOME") ?? ""}/bin:${std.sys.Env.var("PATH") ?? ""}")
+    variables
+}
+
+/// Runs the checks and prints each result, with the end of its output if it fails. Returns the names of those that failed.
+pub fn run_all(checks: [Check], root: str, variables: [str], logs: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let failed: Vec<str> = []
+    for check in checks {
+        let start = std.sys.Clock.now()
+        let log = std.path.join(logs, "${check.name.replace(" ", "-")}.log")
+        let command = std.sys.command("env")
+        command.args = variables.to_vec()
+        for word in check.command.split(" ") { command.args.push(word.clone()) }
+        std.sys.in_dir(mut command, std.path.join(root, check.folder))
+        command.stdout = .File { path: log.clone() }
+        command.stderr = .MergeStdout
+        let passed = std.sys.Process.run_status(command)?.status is .Code(0)
+        let printed = std.text.from_utf8_lossy(std.sys.Fs.read(log)?).lines()
+        let shown = std.num.min(printed.len(), if passed { 1 } else { 30 })
+        std.sys.Stdio.write_out("${if passed { "ok  " } else { "FAIL" }} ${check.name}, ${(std.sys.Clock.now() - start) / 1_000_000_000} s\n")?
+        for line in printed[printed.len() - shown..] { std.sys.Stdio.write_out("       $line\n")? }
+        if passed { continue }
+        failed.push(check.name.clone())
+        // Nothing after a failed build would test the change.
+        if check.name.ends_with("build") {
+            std.sys.Stdio.write_out("The checks after it did not run\n")?
+            break
+        }
+    }
+    failed
+}
+
+/// Run every check that a change to the compiler has to pass before it is merged. It fetches the pinned inputs, builds the compiler and goes on after a failure. Needs Blood, `proof` and a JDK 21 on the path and BLOODY_KOTLIN_WORK.
+@derive(cli.Command)
+@cli.Command(name: "check")
+priv struct Options {
+    @cli.Command(value_name: "APPS", help: "Also build these apps and compare them with their reference reports: names with commas between them, or all")
+    apps: Option<str>
+}
+
+pub fn main_(args: Vec<str>) -> u8 needs { work.System, std.sys.Clock } fails { std.sys.IoError, work.Refused, cli.Usage } {
+    let options = cli.parse<Options>(args)?
+    let apps: Vec<str> = match options.apps {
+        .None => []
+        .Some(named) => if named == "all" { APPS.to_vec() } else { named.split(",") }
+    }
+    let folder = work.folder()?
+    for app in apps {
+        if !APPS.to_vec().contains(app) { fail work.refuse("Expected apps among ${std.text.join(APPS.to_vec(), ", ")}") }
+        if !std.sys.Fs.exists("$folder/results/$app-reference.json")? { fail work.refuse("Build $app with JetBrains first, as docs/APPS.md describes") }
+    }
+    for name in ["home", "results", "tmp"] { std.sys.Fs.make_dir_all(std.path.join(folder, name))? }
+    let start = std.sys.Clock.now()
+    let inputs = fetch_inputs.fetch(true)?
+    let logs = "$folder/results/check-${std.sys.Process.pid()}"
+    std.sys.Fs.make_dir_all(logs)?
+    std.sys.Stdio.write_out("Logs in $logs\n")?
+    let failed = run_all(checks(inputs.lookup("KOTLIN_SOURCE") ?? "", apps), git.root()?, environment(folder, inputs), logs)?
+    let result = if failed.is_empty() { "Everything passed" } else { "Failed: ${std.text.join(failed, ", ")}" }
+    std.sys.Stdio.write_out("$result after ${(std.sys.Clock.now() - start) / 60_000_000_000} minutes\n")?
+    if failed.is_empty() { 0 } else { 1 }
+}

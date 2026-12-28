@@ -26,6 +26,7 @@ start with values on the stack. Header lines, which may be anywhere, say
                               The order of all others is still compared
   // OTHER ORDER: reason      with NAMES, why ours are in another order, for now
   // OPTIONS: options         Main is compiled with these options. $METRO starts the name of one of Metro's
+  // HIDDEN: jetbrains        JetBrains' compiler compiles hidden/ in every mix
   // LIBRARY OPTIONS: options and the library with these
   // LIBRARY PLUGIN: name     only the library is compiled with this plugin
   // WITH: variables          more jars for every compile and run, in environment variables such as KC_ANVIL_JAR
@@ -67,7 +68,7 @@ PLUGINS = {"serialization": ("KC_SERIALIZATION_CP", "kotlinx-serialization-compi
            "compose": ("KC_COMPOSE_CP", "compose-compiler-plugin.jar"),
            "metro": ("KC_METRO_CP", None),
            "parcelize": (None, "parcelize-compiler.jar")}
-HEADERS = ("PLUGIN", "MESSAGES", "NAMES", "OPTIONS", "LIBRARY", "LIBRARY OPTIONS", "LIBRARY PLUGIN", "WITH", "JAVA", "OTHER LINES", "OTHER COLUMNS", "OTHER ORDER")
+HEADERS = ("PLUGIN", "MESSAGES", "NAMES", "OPTIONS", "LIBRARY", "HIDDEN", "LIBRARY OPTIONS", "LIBRARY PLUGIN", "WITH", "JAVA", "OTHER LINES", "OTHER COLUMNS", "OTHER ORDER")
 SEVERAL = ("REJECT", "UNSUPPORTED", "PRINTS")
 ONLY = ("ONLY OURS", "ONLY JETBRAINS")
 BUG = "KNOWN BUG"
@@ -851,7 +852,7 @@ def outcomes(case, text, binary, ours_only, runtime=None):
             (root / f"hidden-{a}").mkdir()
             if hidden:
                 code, text = compile_module(
-                    a, binary, plugin, [src_root / n for n in hidden], base, root / f"hidden-{a}",
+                    options.get("HIDDEN", a), binary, plugin, [src_root / n for n in hidden], base, root / f"hidden-{a}",
                     known=known, runtime=runtime, src_root=src_root, extra=["-module-name", "hidden"],
                 )
                 if code:

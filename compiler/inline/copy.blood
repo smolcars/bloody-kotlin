@@ -1,0 +1,408 @@
+/// Copies of the classes of lambdas and objects for one caller: they have the caller's type
+/// arguments in place of the reified type parameters.
+namespace inline
+
+/// What a caller gives for a reified type parameter.
+@derive(Copy)
+struct Argument {
+    parameter: [u8]
+    /// The name of the class, or the descriptor of an array. Or a type parameter of the caller.
+    class: [u8]
+    /// Whether it's `C?`.
+    nullable: bool
+    /// Whether it's a reified type parameter of the caller, for which that has copies made
+    /// again: the operations keep their markers, with its name.
+    stays: bool
+    /// Whether it's a type with such a parameter in it, as `List<S>`.
+    open: bool
+    /// Whether `TypeIntrinsics` checks its values, and not an instanceof.
+    checked: bool
+    /// Its name in Kotlin, for the message of a cast. None if the type can be null.
+    name: Option<[u8]>
+}
+
+struct Arguments {
+    list: Vec<Argument>
+    /// The generic signatures of the type arguments, by the names of the type parameters.
+    signatures: Vec<([u8], [u8])>
+    /// The names of all classes that the caller has copied so far, and those of the copies.
+    renamed: Vec<(Vec<u8>, Vec<u8>)>
+}
+
+/// A copy that the caller can write out once it has the helpers.
+struct Copied { bytes: Vec<u8>, behind_constants: u64, methods: jvm.Span, helpers: Vec<CopyHelper> }
+
+/// A method that the copy calls for an operation, and the number of the constant for the call.
+struct CopyHelper { name: str, kind: Kind, parameter: jvm.Text, nullable: bool, call: u64 }
+
+@derive(Copy)
+enum CopyRefusal {
+    NoArgument(jvm.Text)
+    NoShortConstant(u64)
+    TooManyConstants
+    NullableCheck
+    Cast
+}
+
+/// The number of an argument, by the name of the type parameter that an operation is for.
+fn Arguments.of(a: Arguments, pool: jvm.Pool, op: ClassOperation) -> Option<u64> {
+    std.slice.find_index(a.list, { x => op.is_for(pool, x.parameter) })
+}
+
+/// Whether the operation is for this type parameter. The class has the name with a `?` for `T?`.
+fn ClassOperation.is_for(op: ClassOperation, pool: jvm.Pool, parameter: [u8]) -> bool {
+    let text = pool.decoded(op.parameter)
+    let name = std.bytes.of_str(text)
+    if op.nullable { name[0..name.len() - 1] == parameter } else { name == parameter }
+}
+
+/// Whether the operation is one of a type parameter of the caller, or has one in it.
+fn Arguments.keep_marker(a: Arguments, pool: jvm.Pool, op: ClassOperation) -> bool {
+    let i = a.of(pool, op) ?? { return false }
+    a.list[i].stays || a.list[i].open
+}
+
+/// Whether the copy calls a method for the operation.
+priv fn ClassOperation.calls_helper(op: ClassOperation, given: Argument) -> bool { op.helped || (op.kind is .Cast | .Check && given.checked) }
+
+/// The new constants of a copy, and what they are for.
+priv struct NewConstants {
+    added: Added
+    /// The messages of casts to non-null types, by argument. The first ones have the small
+    /// numbers that a short load can take.
+    messages: Vec<(u64, u64)> = []
+    /// The Strings that only markers load, and their new texts.
+    changed: Vec<(u16, u64)> = []
+    /// The new Strings that markers load, by operation.
+    names: Vec<(u64, u64)> = []
+    texts: Vec<(Vec<u8>, u64)> = []
+    /// The classes of the arguments, and their methods `values`.
+    classes: Vec<([u8], u64)> = []
+    values: Vec<([u8], u64)> = []
+    helpers: Vec<CopyHelper> = []
+    is_null: u64 = 0
+    check_message: u64 = 0
+    check: u64 = 0
+}
+
+/// Copies a class under a new name. `unmarked` are the calls of `needClassReification` that
+/// the copy doesn't need.
+fn Original.make_copy(o: Original, class: [u8], name: [u8], a: Arguments, unmarked: [u64]) -> Copied fails { CopyRefusal } {
+    let pool = jvm.Pool { bytes: class, starts: o.starts }
+    let given = [a.of(pool, op) for op in o.operations]
+    let n = NewConstants { added: Added { next: pool.len() } }
+    n.add_messages(o, pool, a, given)
+    n.add_names(o, class, a, given)?
+    let edits = Edits {}
+    a.rename(pool, n.changed, mut edits)
+    n.add_classes(o, class, name, a, given)?
+    if n.added.next > 65535 { fail .TooManyConstants }
+    edits.set_u16(8, n.added.next)
+    edits.insert(o.behind_constants, n.added.bytes.clone())
+    let behind = edits.moved(o.behind_constants)
+
+    for i in 0..o.operations.len() {
+        let op = o.operations[i]
+        if o.is_in_twin(op.at) { continue }
+        let k = given[i] ?? { fail .NoArgument(op.parameter) }
+        if a.list[k].stays {
+            if find_number(n.names, i) is .Some(number) { edits.replace_constant(class, op.name_at, number) }
+            continue
+        }
+        let code = n.code_of(class, op, k, a.list[k])?
+        edits.replace(op.marker, op.marker + code.len(), code.clone())
+        for place in op.catches.of(o.catches) { edits.set_u16(place, find_class(n.classes, a.list[k].class)) }
+    }
+    for call in unmarked { if !o.is_in_twin(call) { edits.replace(call, call + 3, Vec.filled(3, 0u8)) } }
+    let start = o.methods.start.to_u64()
+    if o.twins.len() > 0 { edits.set_u16(start, u16_at(class, start) - o.twins.len()) }
+    for twin in o.twins { edits.replace(twin.start.to_u64(), twin.end.to_u64(), []) }
+    let methods = jvm.Span { start: (start + behind - o.behind_constants).to_u32(), end: edits.moved(o.methods.end.to_u64()).to_u32() }
+    Copied { bytes: edits.apply(class), behind_constants: behind, methods: methods, helpers: move n.helpers }
+}
+
+priv fn Original.is_in_twin(o: Original, at: u64) -> bool { std.slice.any(o.twins, { t => t.start.to_u64() <= at && at < t.end.to_u64() }) }
+
+priv fn find_number(numbers: [(u64, u64)], key: u64) -> Option<u64> {
+    for n in numbers { if n.0 == key { return .Some(n.1) } }
+    .None
+}
+
+priv fn find_class(classes: [([u8], u64)], name: [u8]) -> u64 {
+    for c in classes { if c.0 == name { return c.1 } }
+    0
+}
+
+/// Adds the messages of the casts to non-null types, `null cannot be cast to ...`.
+priv fn NewConstants.add_messages(mut n: NewConstants, o: Original, pool: jvm.Pool, a: Arguments, given: [Option<u64>]) {
+    for i in 0..given.len() {
+        let op = o.operations[i]
+        let k = given[i] ?? { continue }
+        let name = a.list[k].name ?? { continue }
+        if op.kind != .Cast || op.calls_helper(a.list[k]) || op.nullable || a.list[k].stays || find_number(n.messages, k) is .Some(_) { continue }
+        n.messages.push((k, n.added.string(n.added.next + 1)))
+        let message = b"null cannot be cast to non-null type ".to_vec()
+        message.push_bytes(name)
+        let _ = n.added.text(message)
+    }
+}
+
+/// Adds the names of the caller's type parameters for the markers that stay. A String that
+/// other code loads too keeps its text, and the marker loads a new one.
+priv fn NewConstants.add_names(mut n: NewConstants, o: Original, class: [u8], a: Arguments, given: [Option<u64>]) fails { CopyRefusal } {
+    for i in 0..given.len() {
+        let op = o.operations[i]
+        let k = given[i] ?? { continue }
+        if !a.list[k].stays { continue }
+        let name = a.list[k].class.to_vec()
+        if op.nullable || a.list[k].nullable { name.push('?') }
+        let text = n.text_once(name)
+        let string = constant_at(class, op.name_at)
+        if !o.strings[string.to_u64()] {
+            n.changed.push((string, text))
+            continue
+        }
+        let number = n.added.string(text)
+        if number > 255 && class[op.name_at] == LOAD_CONSTANT { fail .NoShortConstant(k) }
+        n.names.push((i, number))
+    }
+}
+
+priv fn NewConstants.text_once(mut n: NewConstants, text: [u8]) -> u64 {
+    for known in n.texts { if known.0 == text { return known.1 } }
+    let number = n.added.text(text)
+    n.texts.push((text.to_vec(), number))
+    number
+}
+
+/// Adds what the code calls or names in place of the type parameters.
+priv fn NewConstants.add_classes(mut n: NewConstants, o: Original, class: [u8], name: [u8], a: Arguments, given: [Option<u64>]) fails { CopyRefusal } {
+    for i in 0..given.len() {
+        let op = o.operations[i]
+        let k = given[i] ?? { fail .NoArgument(op.parameter) }
+        let (argument, nullable) = (a.list[k].class, a.list[k].nullable || op.nullable)
+        if a.list[k].stays { continue }
+        if op.calls_helper(a.list[k]) {
+            n.add_helper(op, name, o.starts.len())
+            // A cast also has the class.
+            if !(op.kind is .Cast | .SafeCast) { continue }
+        }
+        if op.kind == .Enum && class[op.at] == ZERO && find_class(n.values, argument) == 0 {
+            let result = b"()[L".to_vec()
+            result.push_bytes(argument)
+            result.push(';')
+            n.values.push((argument, n.added.method(argument, b"values", result)))
+        }
+        if op.kind == .Check && nullable && n.is_null == 0 { n.is_null = n.added.method(b"java/util/Objects", b"isNull", b"(Ljava/lang/Object;)Z") }
+        if op.kind == .Cast && !op.nullable && find_number(n.messages, k) is .Some(message) {
+            if message <= 255 && n.check_message == 0 {
+                n.check_message = n.added.method(b"kotlin/jvm/internal/Intrinsics", b"checkNotNull", b"(Ljava/lang/Object;Ljava/lang/String;)V")
+            } else if message > 255 && n.check == 0 {
+                n.check = n.added.method(b"kotlin/jvm/internal/Intrinsics", b"checkNotNull", b"(Ljava/lang/Object;)V")
+            }
+        }
+        if find_class(n.classes, argument) == 0 { n.classes.push((argument, n.added.class(argument))) }
+    }
+}
+
+/// Adds the helper for an operation. Those of one kind for the same type share it. A copy of
+/// the copy has more constants, so its helpers get other names.
+priv fn NewConstants.add_helper(mut n: NewConstants, op: ClassOperation, class: [u8], constants: u64) {
+    if std.slice.any(n.helpers, { h => h.is_for(op) }) { return }
+    let name = "reified$$${constants + n.helpers.len()}"
+    let call = n.added.method(class, std.bytes.of_str(name), op.kind.helper_descriptor())
+    n.helpers.push(CopyHelper { name: name, kind: op.kind, parameter: op.parameter, nullable: op.nullable, call: call })
+}
+
+priv fn CopyHelper.is_for(h: CopyHelper, op: ClassOperation) -> bool { h.kind == op.kind && h.parameter == op.parameter }
+
+fn Kind.helper_descriptor(k: Kind) -> [u8] {
+    match k {
+        .Type => b"()Lkotlin/reflect/KType;"
+        .Enum => b"()Lkotlin/enums/EnumEntries;"
+        .Check => b"(Ljava/lang/Object;)Z"
+        .Array | .Cast | .SafeCast | .Class | .Catch => b"(Ljava/lang/Object;)Ljava/lang/Object;"
+    }
+}
+
+const DUP: u8 = 89
+const SWAP: u8 = 95
+const OR: u8 = 128
+const LOAD_CONSTANT_WIDE: u8 = 19
+
+/// The code of an operation in the copy, with its marker's place. It has as many bytes as
+/// before, so that the frames and jumps stay right.
+priv fn NewConstants.code_of(n: NewConstants, class: [u8], op: ClassOperation, argument: u64, given: Argument) -> Vec<u8> fails { CopyRefusal } {
+    let room = op.at - op.marker
+    let length = match op.kind {
+        .Array | .Cast | .SafeCast | .Check => 3u64
+        .Class => if class[op.at] == LOAD_CONSTANT { 2 } else { 3 }
+        // An array of no enums, or a null.
+        .Enum => if class[op.at] == ZERO { 4 } else { 1 }
+        .Type => 1
+        .Catch => 0
+    }
+    let code = Vec.filled(room, 0u8)
+    code.push_bytes(class[op.at..op.at + length])
+    let end = code.len()
+    let number = find_class(n.classes, given.class)
+    if op.calls_helper(given) {
+        // The call ends where the operation starts, or behind the null in its place.
+        let call = match op.kind {
+            .Check | .Type | .Enum => end - 3
+            .Array | .Cast | .SafeCast | .Class | .Catch => room - 3
+        }
+        let helper = std.slice.find_index(n.helpers, { h => h.is_for(op) }) ?? 0
+        put(mut code, call, INVOKE_STATIC, n.helpers[helper].call)
+        if op.kind is .Cast | .SafeCast { put(mut code, room, CHECK_CAST, number) }
+        return code
+    }
+    match op.kind {
+        .Check if given.nullable || op.nullable => {
+            // x == null || x is C, without a jump.
+            if room < 6 { fail .NullableCheck }
+            code[end - 9] = DUP
+            put(mut code, end - 8, INVOKE_STATIC, n.is_null)
+            code[end - 5] = SWAP
+            put(mut code, end - 4, INSTANCE_OF, number)
+            code[end - 1] = OR
+        }
+        .Array | .Check | .SafeCast => put(mut code, room, class[op.at], number)
+        .Cast => {
+            put(mut code, room, CHECK_CAST, number)
+            if op.nullable { return code }
+            let message = find_number(n.messages, argument) ?? { return code }
+            // A cast to a non-null type checks that first.
+            if room < 6 { fail .Cast }
+            code[room - 6] = DUP
+            if message <= 255 {
+                code[room - 5] = LOAD_CONSTANT
+                code[room - 4] = message.to_u8()
+                put(mut code, room - 3, INVOKE_STATIC, n.check_message)
+            } else {
+                // The message has no short number: the check without it.
+                put(mut code, room - 5, INVOKE_STATIC, n.check)
+            }
+        }
+        // A wide load, which also fits in the place of a short one with the end of the marker.
+        .Class => put(mut code, end - 3, LOAD_CONSTANT_WIDE, number)
+        .Enum => {
+            if class[op.at] == ZERO {
+                code[room] = 0
+                put(mut code, room + 1, INVOKE_STATIC, find_class(n.values, given.class))
+            } else { put(mut code, end - 3, LOAD_CONSTANT_WIDE, number) }
+        }
+        .Type | .Catch => ()
+    }
+    code
+}
+
+/// Writes an instruction with the number of a constant.
+priv fn put(mut code: Vec<u8>, at: u64, opcode: u8, constant: u64) {
+    code[at] = opcode
+    let number = two_bytes(constant)
+    code[at + 1] = number[0]
+    code[at + 2] = number[1]
+}
+
+/// Changes the texts that name other classes or type parameters in the copy, and the Strings
+/// with a new text.
+priv fn Arguments.rename(a: Arguments, pool: jvm.Pool, changed: [(u16, u64)], mut edits: Edits) {
+    let names = [Renamed.of(old, new) for (old, new) in a.renamed]
+    for i in 1..pool.len() {
+        let start = pool.starts[i].to_u64()
+        if start == 0 { continue }
+        if pool.bytes[start] == jvm.UTF8 {
+            let text = pool.raw(jvm.Text { number: i.to_u16() })
+            let made = a.renamed_text(names, text) ?? { continue }
+            let constant = Added { next: 0 }
+            let _ = constant.text(made)
+            edits.replace(start, start + 3 + text.len(), move constant.bytes)
+        } else if find_changed(changed, i) is .Some(number) { edits.set_u16(start + 1, number) }
+    }
+}
+
+priv fn find_changed(changed: [(u16, u64)], i: u64) -> Option<u64> {
+    for c in changed { if c.0.to_u64() == i { return .Some(c.1) } }
+    .None
+}
+
+/// A class with another name in the copies, in the forms that texts have.
+priv struct Renamed { name: (Vec<u8>, Vec<u8>), dotted: (Vec<u8>, Vec<u8>), descriptors: [(Vec<u8>, Vec<u8>); 2] }
+
+priv fn Renamed.of(old: [u8], new: [u8]) -> Renamed {
+    Renamed { name: (old.to_vec(), new.to_vec()), dotted: (dotted(old), dotted(new)), descriptors: [(named(old, ';'), named(new, ';')), (named(old, '<'), named(new, '<'))] }
+}
+
+priv fn dotted(name: [u8]) -> Vec<u8> { [if c == '/' { '.' } else { c } for c in name] }
+
+priv fn named(name: [u8], end: u8) -> Vec<u8> {
+    let made = b"L".to_vec()
+    made.push_bytes(name)
+    made.push(end)
+    made
+}
+
+/// What a text is in the copy, or none if it stays.
+priv fn Arguments.renamed_text(a: Arguments, names: [Renamed], text: [u8]) -> Option<Vec<u8>> {
+    for n in names { if n.name.0 == text { return .Some(n.name.1.clone()) } }
+    // As in the @DebugMetadata of a suspending lambda.
+    for n in names { if n.dotted.0 == text { return .Some(n.dotted.1.clone()) } }
+    let made = text.to_vec()
+    for n in names { for (old, new) in n.descriptors { if replaced(made, old, new) is .Some(other) { made = move other } } }
+    if with_arguments(made, a.signatures) is .Some(other) { made = move other }
+    if made == text { .None } else { .Some(made) }
+}
+
+/// The text with each `old` replaced, or none if it has none.
+priv fn replaced(text: [u8], old: [u8], new: [u8]) -> Option<Vec<u8>> {
+    let at = std.bytes.find(text, 0, text.len(), old)
+    if at >= text.len() { return .None }
+    let made: Vec<u8> = []
+    let copied = 0u64
+    while at < text.len() {
+        made.push_bytes(text[copied..at])
+        made.push_bytes(new)
+        copied = at + old.len()
+        at = std.bytes.find(text, copied, text.len(), old)
+    }
+    made.push_bytes(text[copied..])
+    .Some(made)
+}
+
+/// A signature with the type arguments of `signatures`, by the names of their type parameters, in
+/// place of the type variables, or none if it stays. A T that a method declares itself stays too.
+/// bug: a string that reads like a signature is changed. Only the constants of Signature
+/// attributes should change, with the type parameters that are in scope there.
+pub fn with_arguments(text: [u8], signatures: [([u8], [u8])]) -> Option<Vec<u8>> {
+    if signatures.is_empty() || std.bytes.find_byte_opt(text, ';') is .None { return .None }
+    let made: Vec<u8> = []
+    let copied = 0u64
+    for v in jvm.type_variables(text) ?? { return .None } {
+        let (start, end) = (v.start.to_u64(), v.end.to_u64())
+        let name = text[start + 1..end - 1]
+        for (parameter, signature) in signatures {
+            if parameter != name || jvm.declares_type_parameter(text, name) { continue }
+            made.push_bytes(text[copied..start])
+            made.push_bytes(signature)
+            copied = end
+        }
+    }
+    if copied == 0 { return .None }
+    made.push_bytes(text[copied..])
+    .Some(made)
+}
+
+/// Notes the name of a class's copy.
+fn Arguments.set_name(mut a: Arguments, class: [u8], name: [u8]) {
+    let i = std.slice.find_index(a.renamed, { r => r.0 == class }) ?? {
+        a.renamed.push((class.to_vec(), name.to_vec()))
+        return
+    }
+    a.renamed[i].1 = name.to_vec()
+}
+
+fn Arguments.new_name(a: Arguments, class: [u8]) -> Vec<u8> {
+    for (old, new) in a.renamed { if old == class { return new.clone() } }
+    []
+}

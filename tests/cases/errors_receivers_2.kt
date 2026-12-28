@@ -45,6 +45,7 @@ fun test(a: A, b: B) {
 }
 // CASE: extensions of other receivers
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 class C<A> { companion object }
 class G<A> { companion object }
 class NG { companion object }

@@ -11,7 +11,7 @@ The [heap](../rt/heap.blood) reserves 32 GiB of addresses. A pointer is a
 a table of addresses that don't fall on such a unit, for example inside a
 string. The table never drops an entry, and the runtime stops if it fills up.
 [String literals](../rt/literal.blood) are copied once, to a range between the
-program's variables and the heap that is never freed and never scanned.
+program's variables and the heap.
 
 The compiler only allocates and never collects. Each thread takes
 memory from its own chunk, and the process returns everything on exit.

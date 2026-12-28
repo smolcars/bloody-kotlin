@@ -633,7 +633,7 @@ class Cases(unittest.TestCase):
 
             with patch.dict(os.environ, {"KOTLIN_HOME": str(kotlin), "KC_KOTLINC_CACHE": "off"}, clear=False):
                 with patch.object(compare_cases.CaseRuntime, "_prepare_worker_classes", return_value=None):
-                    # Without compiler=, CaseRuntime leaves _kc_pool unset (used by compare_generated.py).
+                    # Without compiler=, CaseRuntime leaves _kc_pool unset.
                     with compare_cases.CaseRuntime(jobs=1, use_cache=False) as rt_plain:
                         self.assertIsNone(rt_plain._kc_pool)
                     # With compiler=, compile_module sends ours through _kc_pool and runs compile_java.

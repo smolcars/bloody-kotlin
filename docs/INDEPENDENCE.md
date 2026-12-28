@@ -33,7 +33,7 @@ remain in history.
 | Server protocol | [protocol](../compiler/protocol) reads and writes JSON lines. |
 | Profiles | [profile](../compiler/profile) writes CPU and memory profiles. |
 | Memory and host operations | [rt](../rt) implements handles, threads, strings, maps and slices. |
-| Tests | Native tests live in `*_tests.blood` beside the code. [Programs](../tests/cases) are judged by JetBrains' compiler. [kotlin_suites](../tools/proof/kotlin_suites.blood) runs Kotlin's own test data, which [kotlin_tests.py](../tools/kotlin_tests.py) reads. |
+| Tests | Native tests live in `*_tests.blood` beside the code. [Programs](../tests/cases) are judged by JetBrains' compiler. [kotlin_suites](../tools/proof/kotlin_suites.blood) runs Kotlin's own test data, which [kotlin_tests](../tools/proof/kotlin_tests.blood) reads. |
 
 `proof build`, one of the [tools in Blood](#tools-in-blood), keeps Blood's
 database in the work folder, so the next build only makes what changed

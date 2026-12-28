@@ -7,6 +7,7 @@ which compiler/inspect copies and compares syntax trees. Nothing else notices
 that either is wrong.
 """
 import ast
+import math
 import re
 import unittest
 from pathlib import Path
@@ -17,14 +18,13 @@ SCALARS = {"bool": 1, "u8": 1, "i8": 1, "u16": 2, "i16": 2, "u32": 4, "i32": 4, 
 # Size, alignment and references.
 REFERENCES = {"rt.Str": (8, 8, [0]), "rt.Func": (8, 8, [4]), "rt.Iface": (16, 8, [8]), "rt.Slice": (16, 8, [0]), "handle": (4, 4, [0])}
 # Fields that are numbers in the source but hold a handle.
-HANDLES = {"shared.Target.handle", "cmap.Table.entries", "classpath.Path.totals", "display.MethodCall.gate"}
-# What the allocations hold whose size is a number, by package and size.
+HANDLES = {"shared.Target.handle", "schedule.Token.h", "cmap.Table.entries", "classpath.Path.totals", "display.MethodCall.gate"}
+# What the allocations hold that only give a number of bytes, by what they are passed to or else the function they are in.
 PLAIN = {
-    ("shared", "8"): "u64",  # a counter or a lock
-    ("parallel", "8"): "u64",  # a counter
-    ("parallel", "24"): "(u32, handle, u64, rt.Func)",  # done, the panic, a lock and the work
-    ("classpath", "6 * 8"): "[u64; 6]",
-    ("text", "16"): "rt.Slice<u8>",
+    **dict.fromkeys(["shared.Counter", "shared.Count", "shared.Sequence", "shared.Flag", "shared.Mutex", "shared.RWLock", "parallel.Group"], "u64"),
+    "parallel.single": "(u32, handle, u64, rt.Func)",  # done, the panic, a lock and the work
+    "classpath.Path": "[u64; 6]",
+    "text.Writer.at": "rt.Slice<u8>",
 }
 STRUCT = re.compile(r"^(?:pub |priv )?struct (\w+)(<[^>\n]*>)? \{(?:([^\n]*)\}$|\n(.*?)^\})", re.M | re.S)
 
@@ -51,10 +51,16 @@ def split(text):
     return [p.strip() for p in [*parts, text[start:]] if p.strip()]
 
 
+def closing(text, start):
+    """Where the bracket ends that opens before start."""
+    depth = 1
+    return next((i for i in range(start, len(text)) if (depth := depth + (text[i] in "([{") - (text[i] in ")]}")) == 0), len(text))
+
+
 class Layouts:
     def __init__(self):
         self.structs, self.parameters = {}, {}
-        self.sources = [p.read_text() for top in (REPO / "rt", ROOT) for p in sorted(top.rglob("*.blood")) if p.name != "text.blood"]
+        self.sources = [p.read_text() for top in (REPO / "rt", ROOT) for p in sorted(top.rglob("*.blood"))]
         for text in self.sources:
             package = re.search(r"^namespace ([\w.]+)", text, re.M)
             for name in re.findall(r"^pub enum (\w+) \{ \w+(?:, \w+)* \}$", text, re.M):
@@ -79,6 +85,8 @@ class Layouts:
         if kind.startswith("("):
             return self.struct(split(kind[1:-1]), package)
         name = ".".join(f"{package}.{base}".split(".")[-2:])
+        if name not in self.structs:
+            raise KeyError(f"{name}: this test can only read structs and enums without values")
         if (kind, package) not in self.layouts:
             if re.fullmatch(r"\s*(?:pub )?h: u32(?: = 0)?,?\s*", self.structs[name]):  # a handle
                 self.layouts[kind, package] = (4, 4, [0])
@@ -120,27 +128,40 @@ class Layouts:
             at += length
         return size, free
 
-    def direct(self, source):
-        """The type, the bytes before it and the layout string of each typed allocation that isn't in a new_ function."""
+    def allocations(self, source):
+        """The type of each typed allocation, the bytes before it, its size if that is a number, its layout string and its code.
+
+        The type is None if this can't tell it. The runtime's own calls, without rt., are left out.
+        """
         package = re.search(r"^namespace ([\w.]+)", source, re.M)[1].split(".")[-1]
-        code = re.sub(r"//[^\n]*", "", source)
-        # The brackets in other strings don't count.
-        code = re.sub(r'"(?:\\.|[^"\\\n])*"', lambda m: m[0] if re.fullmatch('"[01]+"', m[0]) else '""', code)
-        for m in re.finditer(r"\brt\.(new_)?typed\(", code):
-            before = code[:m.start()]
-            if re.search(r"\.new_\(v: [^\n]+\) -> [^\n]*\n?[^\n]*$", before):  # test_typed_allocations has these
+        # Brackets in comments and in other strings don't count.
+        code = re.sub(r"""'(?:\\.|[^'\\\n])'|"(?:\\.|[^"\\\n])*"|//[^\n]*""", lambda m: m[0] if re.fullmatch('"[01]+"', m[0]) else '""', source)
+        starts = [m.start() for m in re.finditer(r"^(?:pub |priv )?(?:fn|test|const) ", code, re.M)]
+        for m in re.finditer(r"\brt\.(new_)?typed\b", code):
+            line = f"{package}: {code[m.start():].splitlines()[0]}"
+            before = code[max((s for s in starts if s < m.start()), default=0):m.start()]
+            given = re.compile(r"(?:<(.+?)>)? ?\(").match(code, m.end())
+            if not given:
+                yield None, 0, None, "", line
                 continue
-            depth = 1
-            end = next(i for i in range(m.end(), len(code)) if (depth := depth + (code[i] in "([{") - (code[i] in ")]}")) == 0)
-            first, bits = split(code[m.end():end])
-            start = 0
-            if m[1]:  # a value, or a variable with one
-                kinds = re.findall(r"^([\w.]+) \{", first) or re.findall(rf"\b{first} = ([\w.]+) \{{", before)[-1:]
-            elif size := re.fullmatch(r"(8 \+ )?std\.mem\.size_of<(.+)>\(\)", first):
-                kinds, start = [size[2]], 8 if size[1] else 0
-            else:
-                kinds = re.findall(r"rt\.Ptr\.at<((?:(?!rt\.Ptr\.at<)[^\n])+)>\($", before) or [PLAIN.get((package, first))]
-            yield kinds[0] if kinds else None, start, bits.strip('"'), f"{package}: {code[m.start():end + 1]}"
+            first, bits, *_ = [*split(code[given.end():closing(code, given.end())]), "", ""]
+            kind, start, size = given[1], 0, None
+            if m[1]:
+                parameters = before[before.find("(") + 1:closing(before, before.find("(") + 1)] if re.match(r"(?:pub |priv )?fn ", before) else ""
+                kinds = re.findall(r"^([\w.]+) \{", first) or re.findall(rf"\b{re.escape(first)} = ([\w.]+) \{{", before) or [
+                    p.split(": ", 1)[1] for p in split(parameters) if p.startswith(f"{first}: ")]
+                kind = kind or (kinds[0] if len(set(kinds)) == 1 else None)
+            elif sized := re.fullmatch(r"(8 \+ )?std\.mem\.size_of<(.+)>\(\)", first):
+                kind, start = sized[2], 8 if sized[1] else 0
+            elif re.fullmatch(r"\d+(?: \* \d+)?", first):
+                size = math.prod(map(int, first.split(" * ")))
+                function = re.match(r"(?:pub |priv )?fn ([\w.]+)", before)
+                user = re.search(r"([\w.]+)(?:\(| \{ \w+: )$", before) or function
+                if made := re.match(r"(?:pub |priv )?fn [\w.]+\.new_\(v: ([^\n]+?)\) -> ", before) or re.search(r"rt\.Ptr\.at<((?:(?!rt\.Ptr\.at<)[^\n])+)>\($", before):
+                    kind = made[1]
+                else:
+                    kind = PLAIN.get(f"{package}.{user[1]}") if user else None
+            yield kind, start, size, bits.strip('"') if re.fullmatch('"[01]+"', bits) else "", line
 
     def struct(self, fields, package):
         at, most, refs = 0, 1, []
@@ -212,9 +233,7 @@ class LayoutTest(unittest.TestCase):
             package = re.search(r"^namespace ([\w.]+)", source, re.M)
             code = re.sub(r"//[^\n]*", "", source)
             # The collector reads all of a value without a layout.
-            kinds = re.findall(r'\.new_\(v: ([^\n]+?)\) -> [^\n]*(?:\n[^\n]*)?rt\.(?:new_)?typed\([^\n]*, "([01]+)"\)', code)
-            if re.search(r"\brt\.(new_)?typed\(", source):
-                kinds += [(kind, bits[start // 8:]) for kind, start, bits, _ in layouts.direct(source) if kind]
+            kinds = [(kind, bits[start // 8:]) for kind, start, _, bits, _ in layouts.allocations(source) if kind and bits] if "rt." in source else []
             for m in re.finditer(r"(?:\bparallel\.Lazy(?:\.new|\.at)?|\.once|\bmemo)<", code):
                 depth = 1
                 end = next(i for i in range(m.end(), len(code)) if (depth := depth + (code[i] in "<(") - (code[i] in ">)")) == 0)
@@ -230,39 +249,28 @@ class LayoutTest(unittest.TestCase):
         self.assertEqual(sorted(found), [])
 
     def test_typed_allocations(self):
-        layouts = Layouts()
-        wrong, checked = [], 0
-        for source in layouts.sources:
-            package = re.search(r"^namespace ([\w.]+)", source, re.M)
-            sized = re.findall(r'\.new_\(v: ([^\n]+?)\) -> [^\n]*\n[^\n]*rt\.typed\((\d+), "([01]+)"\)', source)
-            # rt.new_typed takes the size from the type.
-            by_type = [(kind, None, bits) for kind, bits in re.findall(r'\.new_\(v: ([^\n]+?)\) -> [^\n]*rt\.new_typed\(v, "([01]+)"\)', source)]
-            for kind, size, bits in sized + by_type:
-                want, _, refs = layouts.of(kind, package[1].split(".")[-1])
-                size = want if size is None else size
-                needed = {r // 8 for r in refs}
-                if int(size) != want or len(bits) != -(-want // 8) or not all(bits[w] == "1" for w in needed):
-                    wrong.append(f"{kind} is allocated with {size} bytes and {bits}, its struct has {want} and references in {sorted(needed)}")
-                checked += 1
-        self.assertGreater(checked, 250)
-        self.assertEqual(wrong, [])
+        """Each word with a reference is marked 1, and no other word.
 
-    def test_direct_allocations(self):
+        A type that the call names itself, as in size_of<T>, is taken as given.
+        """
         layouts = Layouts()
         wrong, checked = [], 0
         for source in layouts.sources:
-            if not re.search(r"\brt\.(new_)?typed\(", source):
-                continue
-            for kind, start, bits, call in layouts.direct(source):
+            for kind, start, size, bits, call in layouts.allocations(source) if re.search(r"\brt\.(?:new_)?typed\b", source) else []:
                 checked += 1
                 if kind is None:
-                    wrong.append(f"{call} has no known type")
+                    wrong.append(f"{call}: can't tell the type. Name it with std.mem.size_of<T>() or rt.new_typed<T>, or add it to PLAIN")
                     continue
-                size, _, refs = layouts.of(kind, call.split(":")[0])
-                want = "".join("1" if word in {(start + r) // 8 for r in refs} else "0" for word in range(-(-(start + size) // 8)))
-                if bits != want:
-                    wrong.append(f"{call} should have {want} for {kind}")
-        self.assertGreater(checked, 40)
+                try:
+                    has, _, refs = layouts.of(kind, call.split(":")[0])
+                except KeyError as e:
+                    wrong.append(f"{call}: {e.args[0]}")
+                    continue
+                marked = {(start + r) // 8 for r in refs}
+                want = "".join("1" if word in marked else "0" for word in range(-(-(start + has) // 8)))
+                if bits != want or size not in (None, start + has):
+                    wrong.append(f"{call}: {kind} has {start + has} bytes and needs {want}")
+        self.assertGreater(checked, 300)
         self.assertEqual(wrong, [])
 
     def test_fields_used_as_handles(self):

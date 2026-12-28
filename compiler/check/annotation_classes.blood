@@ -1,0 +1,231 @@
+/// Describes annotation classes to `checks`, and reads what `@Retention`, `@Target` and `@Throws` say.
+namespace check
+
+priv fn CheckerPtr.report_annotation_class(c: check.CheckerPtr, at: syntax.Pos, problem: checks.AnnotationClassProblem) needs { rt.Go } { c.report_text(at, problem.report()) }
+
+/// What a value of the type `t` is to an annotation.
+priv fn annotation_value(t: types.Type) -> checks.AnnotationValue needs { rt.Go } {
+    if t.N { return .Nothing }
+    if t.K == types.String { return .Object }
+    if t.IsPrimitive() { return .Primitive }
+    if t.K != types.Class || t.C.Array() || types.IsUnsignedArray(t.C) { return .Nothing }
+    if check.isUnsigned(t) { return .Unsigned }
+    if t.C.Annotation() || !t.C.Entries().is_nil() || t.C.KotlinName().is("kotlin/reflect/KClass") { return .Object }
+    // A Java annotation has a retention once it is loaded.
+    t.C.Ensure()
+    if t.C.Retention() != types.NoRetention || !t.C.Super().is_nil() && t.C.Super().Name().is("java/lang/Enum") { .Object } else { .Nothing }
+}
+
+/// Whether an annotation can have a value of the type `t` that isn't an array.
+fn is_annotation_value(t: types.Type) -> bool needs { rt.Go } { annotation_value(t) != .Nothing }
+
+priv fn annotation_parameter_type(t: types.Type) -> checks.AnnotationParameterType needs { rt.Go } {
+    if t.K == types.Invalid { return .Unresolved }
+    if t.N { return .Nullable }
+    if t.K == types.Class && t.C.Array() { return .Array { element: annotation_value(types.ArrayElem(t)), is_generic: t.C == types.ArrayClass.get() } }
+    if t.K == types.Class && types.IsUnsignedArray(t.C) { .UnsignedArray } else { .Value(annotation_value(t)) }
+}
+
+/// Reports the parameters of the annotation class `d` whose types lead back to it. The parameters of all classes are resolved by then.
+pub fn CheckerPtr.annotationCycles(c: check.CheckerPtr, d: syntax.ClassDeclPtr) needs { rt.Go } {
+    for i in 0..d.CtorParams().len() {
+        let p = d.CtorParams().at(i)
+        let class = class_of_parameter(p.Sym())
+        if class != checks.ClassId.NONE && checks.leads_to(class, class_id(d.Sym()), { k => parameter_classes(k) }) { c.report_annotation_class(p.P(), .Cycle) }
+    }
+}
+
+priv fn class_of_parameter(p: types.VarSymPtr) -> checks.ClassId needs { rt.Go } {
+    let t = p.Type()
+    if t.K == types.Class && !t.N { class_id(t.C) } else { checks.ClassId.NONE }
+}
+
+priv fn parameter_classes(class: checks.ClassId) -> Vec<checks.ClassId> needs { rt.Go } {
+    let found: Vec<checks.ClassId> = []
+    let symbol = types.ClassSymPtr { h: class.raw }
+    if !symbol.Annotation() { return found }
+    for i in 0..symbol.AnnotationParams().len() {
+        let next = class_of_parameter(symbol.AnnotationParams().at(i))
+        if next != checks.ClassId.NONE { found.push(next) }
+    }
+    found
+}
+
+/// Reports a local annotation class.
+pub fn CheckerPtr.localAnnotationClass(c: check.CheckerPtr, d: syntax.ClassDeclPtr) needs { rt.Go } {
+    if d.Annotation() { c.report_annotation_class(d.P(), .Local) }
+}
+
+/// Checks a parameter of the annotation class `class`, and adds it to the class.
+pub fn CheckerPtr.annotationParam(c: check.CheckerPtr, class: types.ClassSymPtr, p: syntax.CtorParamPtr) needs { rt.Go } {
+    if !p.IsProp() { c.report_annotation_class(p.P(), .ParameterWithoutVal) } else if p.Mutable() { c.report_annotation_class(p.P(), .MutableParameter) }
+    let t = annotation_parameter_type(p.Sym().Type())
+    // `val x = 1`, without a type: kotlinc's error type isn't one that an annotation can have.
+    let has_no_type = t == .Unresolved && !p.Type().is_nil() && !p.Type().Known().is_nil()
+    let problem: Option<checks.AnnotationClassProblem> = if has_no_type { .Some(.ParameterType) } else { t.problem() }
+    if problem is .Some(found) { c.report_annotation_class(p.Type().P(), found) }
+    class.set_AnnotationParams(class.AnnotationParams().push(p.Sym()))
+}
+
+/// Checks the declaration of an annotation class.
+pub fn CheckerPtr.annotationClass(c: check.CheckerPtr, d: syntax.ClassDeclPtr) needs { rt.Go } {
+    if d.Interface() { c.report_annotation_class(d.P(), .NotAClass("interface")) } else if d.Object() { c.report_annotation_class(d.P(), .NotAClass("object")) }
+    for (name, is_set) in [("open", d.Open()), ("abstract", d.Abstract()), ("sealed", d.Sealed()), ("data", d.Data()), ("enum", d.Enum())] {
+        if is_set { c.report_annotation_class(d.P(), .Modifier(name.clone())) }
+    }
+    if d.Supers().len() > 0 { c.report_annotation_class(d.Supers().at(0).Type().P(), .Supertypes) }
+    let modifiers = syntax.ModifiersPtr { h: d.h }
+    let (retention, targets) = check.declaredAnnotation(modifiers)
+    if retention != types.RetentionSource && (targets & types.TargetExpression) != 0 {
+        let marks = [modifiers.Find(rt.Str.empty(), rt.text("Retention")), modifiers.Find(rt.Str.empty(), rt.text("Target"))]
+        let at = if !marks[0].is_nil() { marks[0].P() } else if !marks[1].is_nil() { marks[1].P() } else { d.P() }
+        c.report_annotation_class(at, .KeptOnExpressions)
+    }
+    for i in 0..d.Members().len() { c.check_annotation_member(d.Members().at(i)) }
+}
+
+/// Reports a member of an annotation class. Only classes can be in one.
+priv fn CheckerPtr.check_annotation_member(c: check.CheckerPtr, member: rt.Iface) needs { rt.Go } {
+    let at = match syntax.node(member) {
+        .ClassDecl(_) => { return }
+        .InitBlock(block) => block.P()
+        .SecondaryCtor(s) => s.P()
+        .CompanionBlock(block) => {
+            check.blockMembers(block, { m => if function_or_property_place(m) is .Some(at) { c.report_annotation_class(at, .Member) } })
+            return
+        }
+        _ => function_or_property_place(member) ?? syntax.Pos {}
+    }
+    c.report_annotation_class(at, .Member)
+}
+
+priv fn function_or_property_place(member: rt.Iface) -> Option<syntax.Pos> needs { rt.Go } {
+    match syntax.node(member) {
+        .FunDecl(f) => .Some(f.P())
+        .PropDecl(p) => .Some(p.P())
+        _ => .None
+    }
+}
+
+/// The retention and the targets that an annotation class of the program declares, or the defaults. Java's `@Retention` counts if
+/// there is none of Kotlin's.
+pub fn declaredAnnotation(m: syntax.ModifiersPtr) -> (u8, u32) needs { rt.Go } {
+    let has_kotlin_retention = false
+    let of_kotlin = types.NoRetention
+    let of_java = types.NoRetention
+    let targets = types.DefaultTargets
+    for i in 0..m.Annotations().len() {
+        let a = syntax.AnnotationPtr { h: rt.handle(m.Annotations().addr(i)) }
+        if !a.Target().is_empty() { continue }
+        match a.Name().to_str() {
+            "Retention" | "kotlin.annotation.Retention" => {
+                has_kotlin_retention = true
+                of_kotlin = declared_retention(a, of_kotlin)
+            }
+            "java.lang.annotation.Retention" => of_java = declared_retention(a, of_java)
+            "Target" | "kotlin.annotation.Target" => targets = types.KotlinTargets(names_in_arguments(a))
+            _ => {}
+        }
+    }
+    let retention = if has_kotlin_retention { of_kotlin } else { of_java }
+    (if retention == types.NoRetention { types.RetentionRuntime } else { retention }, targets)
+}
+
+/// The retention that the argument of `a` names, or `otherwise`.
+priv fn declared_retention(a: syntax.AnnotationPtr, otherwise: u8) -> u8 needs { rt.Go } {
+    let argument = a.Arg(0, rt.text("value"))
+    if argument.is_nil() { return otherwise }
+    let named = types.RetentionOf(syntax.entry_name(argument))
+    if named == types.NoRetention { otherwise } else { named }
+}
+
+priv fn names_in_arguments(a: syntax.AnnotationPtr) -> rt.Slice<rt.Str> needs { rt.Go } {
+    let names = rt.Slice<rt.Str> {}
+    for i in 0..a.Args().len() { names = names.push_all(syntax.names_in(a.Args().at(i).X)) }
+    names
+}
+
+/// Whether Java applies the annotation class with the modifiers `m` to components of records: if its own `@Target` has them, or if it
+/// has none and Kotlin's, from which kotlinc writes one without them, isn't there either.
+pub fn recordComponentAnnotation(m: syntax.ModifiersPtr) -> bool needs { rt.Go } {
+    let has_target = false
+    for i in 0..m.Annotations().len() {
+        let a = syntax.AnnotationPtr { h: rt.handle(m.Annotations().addr(i)) }
+        if !a.Target().is_empty() { continue }
+        match a.Name().to_str() {
+            "java.lang.annotation.Target" => { return names_in_arguments(a).any_match({ name => name.is("RECORD_COMPONENT") }) }
+            "Target" | "kotlin.annotation.Target" => has_target = true
+            _ => {}
+        }
+    }
+    !has_target
+}
+
+/// Takes the targets from the program's annotation classes whose `@Target` names something else than an `AnnotationTarget`, as kotlinc
+/// does, which reports that argument: the class around may have a nested enum of that name. `declaredAnnotation` only read names. A name
+/// without a qualifier isn't resolved.
+pub fn CheckerPtr.resolveAnnotationTargets(c: check.CheckerPtr) needs { rt.Go } {
+    let around = c.lookupCls()
+    for i in 0..c.classes().len() {
+        let d = c.classes().at(i)
+        if !d.Annotation() || d.Sym().is_nil() { continue }
+        c.set_lookupCls(d.Sym().Outer())
+        for k in 0..d.Annotations().len() {
+            let a = syntax.AnnotationPtr { h: rt.handle(d.Annotations().addr(k)) }
+            if a.Target().is_empty() && (a.Name().is("Target") || a.Name().is("kotlin.annotation.Target")) && c.names_other_targets(a) { d.Sym().set_Targets(0) }
+        }
+    }
+    c.set_lookupCls(around)
+}
+
+priv fn CheckerPtr.names_other_targets(c: check.CheckerPtr, a: syntax.AnnotationPtr) -> bool needs { rt.Go } {
+    // Before kotlinc resolves types it reads such a one as Kotlin's, and the names of its arguments are the targets.
+    if c.requiredTargetAmbiguous(a, c.lookupClass(a.Name())) { return false }
+    for i in 0..a.Args().len() {
+        let qualifier = syntax.qualifier(a.Args().at(i).X)
+        if qualifier.is_empty() { continue }
+        let class = c.lookupClass(qualifier)
+        if !class.is_nil() && !class.Name().is("kotlin/annotation/AnnotationTarget") { return true }
+    }
+    false
+}
+
+/// The internal names of the classes that `@Throws(A::class, ...)` in `m` names, for the class file. One that isn't found is left out.
+/// `@Throws()` gives an empty list, which isn't nil: see `FunSym.Throws`.
+pub fn CheckerPtr.throws(c: check.CheckerPtr, m: syntax.ModifiersPtr) -> rt.Slice<rt.Str> needs { rt.Go } {
+    let a = c.throws_annotation(m)
+    if a.is_nil() { return rt.Slice<rt.Str> {} }
+    let names = rt.Slice.make<rt.Str>(0, 0)
+    for i in 0..a.Args().len() {
+        let classes = syntax.classes_in(a.Args().at(i).X)
+        for k in 0..classes.len() {
+            let class = c.lookupClass(classes.at(k))
+            if !class.is_nil() { names = names.push(class.Name()) }
+        }
+    }
+    names
+}
+
+priv fn CheckerPtr.throws_annotation(c: check.CheckerPtr, m: syntax.ModifiersPtr) -> syntax.AnnotationPtr needs { rt.Go } {
+    for i in 0..m.Annotations().len() {
+        let a = syntax.AnnotationPtr { h: rt.handle(m.Annotations().addr(i)) }
+        if !a.Target().is_empty() || !a.Is(rt.text("Throws")) { continue }
+        // Not another annotation class of that name.
+        let class = c.lookupClass(a.Name())
+        if class.is_nil() || class.Name().is("kotlin/jvm/Throws") { return a }
+    }
+    syntax.AnnotationPtr {}
+}
+
+/// The checked exceptions that the methods of a Kotlin class of the class path declare, by name and descriptor. `@Throws` isn't in a
+/// class file, so kotlinc 2.5 (KT-89698) takes a function for annotated with it if its method declares some. It doesn't for Java's.
+pub fn throwingMethods(info: classfile.InfoPtr) -> rt.Map<rt.Str, rt.Slice<rt.Str>> needs { rt.Go } {
+    let found = rt.Map<rt.Str, rt.Slice<rt.Str>> {}
+    for i in 0..info.Methods().len() {
+        let method = info.Methods().at(i)
+        if method.Throws.len() == 0 { continue }
+        if found.is_nil() { found = rt.Map.make<rt.Str, rt.Slice<rt.Str>>(0) }
+        found.set(method.Name.concat(method.Desc), method.Throws)
+    }
+    found
+}

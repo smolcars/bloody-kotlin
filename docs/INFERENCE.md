@@ -1,8 +1,9 @@
 # Type inference
 
 [compiler/infer](../compiler/infer) solves types the way JetBrains' K2 does.
-The compiler uses it for literals and branches whose parts have finished
-types. The old code in [compiler/check](../compiler/check) decides the rest.
+The compiler uses it for literals, for branches whose parts have finished
+types and for calls of one generic function. The old code in
+[compiler/check](../compiler/check) decides the rest.
 
 ## Design
 

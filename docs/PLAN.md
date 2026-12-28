@@ -332,9 +332,6 @@ that returns one. None has a fix planned yet.
   matched wrongly where a kind of message occurs twice on neighboring lines.
 - `@A(Nope::name)` for a class `Nope` that doesn't exist: JetBrains' also says
   "annotation argument must be a compile-time constant".
-- `@A(arrayOf(@B(p) 1, "\q"))`: JetBrains' reports the illegal escape, the `@B`
-  that doesn't belong there and the unknown `p`. Ours reports only the escape
-  until it is fixed.
 
 **Refused, but valid**
 

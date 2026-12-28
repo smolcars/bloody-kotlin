@@ -49,7 +49,7 @@ Only needed if `git merge origin/main` has conflicts, or if your branch adds an 
 
 ```
 git fetch origin
-git merge 330b7d456                                     # main just before, with #163; resolve conflicts as usual
+git merge dbde462fd                                     # main just before, with #184; resolve conflicts as usual
 git show origin/scripts/defers:defers.py > "$TMPDIR/defers.py"
 python3 "$TMPDIR/defers.py"                             # a few seconds
 git add -A && git commit -m "Use Blood's defer"
@@ -60,7 +60,7 @@ git merge -s ours $DEFERS -m "Merge the defer blocks"
 git diff $DEFERS --stat                                 # must show only your own changes
 ```
 
-The last line is only right if #188 came directly after `330b7d456`. If another PR is between them, merge that one instead of `330b7d456`.
+The last line is only right if #188 came directly after `dbde462fd`. If another PR is between them, merge that one instead of `dbde462fd`.
 By hand: what the script prints after its counts and that is in one of your own files.
 
 ## At the end

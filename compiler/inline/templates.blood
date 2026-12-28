@@ -5,9 +5,12 @@ namespace inline
 /// Reads the classes that a body, or a private method that is copied with it, creates. It
 /// fails as `Refused` if one can't be copied.
 pub fn BodyPtr.load_templates(b: BodyPtr, classes: classpath.Path) needs { arena.Memory } fails { failures.Failure } {
+    let created: Vec<(i64, TemplatePtr)> = []
     let walk = b.reify().walk()
     while walk.next() is .Some((key, value)) {
-        b.add_template(key, load(value, classes, [])?)
+        let t = load(value, classes, [])?
+        b.add_template(key, t)
+        created.push((key, t))
     }
     for unmarked in [b.copy_(), b.anon()] {
         let walk = unmarked.walk()
@@ -17,17 +20,23 @@ pub fn BodyPtr.load_templates(b: BodyPtr, classes: classpath.Path) needs { arena
                 // One that isn't found keeps its name.
                 continue
             } }
-            if t.uses_parameters() {
-                // An object whose lambda uses a reified type parameter: kotlinc marks only the
-                // class that does so itself, as its inliner copies all those of other modules.
-                b.add_template(at, t)
-            } else if unmarked == b.copy_() {
+            created.push((at, t))
+            let reified = t.uses_parameters()
+            // An object whose lambda uses a reified type parameter: kotlinc marks only the
+            // class that does so itself, as its inliner copies all those of other modules.
+            // Or one whose signatures name a type parameter: they get the type argument.
+            // shortcut: not a lambda in an omitted argument, whose class stays the library's. kotlinc
+            // inlines such a lambda without a class. Until codegen does so too.
+            if reified || (t.names_type_variable() && !(t.is_function_value() && b.is_in_default_value(at))) { b.add_template(at, t) }
+            // Also one with a template: `regens` finds those that take a lambda here.
+            if !reified && unmarked == b.copy_() {
                 if b.Copies().is_nil() { b.set_Copies(arena.Table.new<i64, TemplatePtr>()) }
                 b.Copies().set(at, t)
             }
         }
     }
-    b.regens(classes)
+    b.add_users_of_templates(created)
+    b.regens(classes, created)
     let walk = b.Calls().walk()
     while walk.next() is .Some((_, value)) {
         value.load_templates(classes)?
@@ -37,6 +46,39 @@ pub fn BodyPtr.load_templates(b: BodyPtr, classes: classpath.Path) needs { arena
 priv fn BodyPtr.add_template(b: BodyPtr, at: i64, t: TemplatePtr) needs { arena.Memory } {
     if b.Templates().is_nil() { b.set_Templates(arena.Table.new<i64, TemplatePtr>()) }
     b.Templates().set(at, t)
+}
+
+/// Adds a template for each class in `created` that names the class of one, or one that it creates, as an object does that captures it: the copy has another name.
+priv fn BodyPtr.add_users_of_templates(b: BodyPtr, created: [(i64, TemplatePtr)]) needs { arena.Memory } {
+    loop {
+        let users = [c for c in created if !b.Templates().has(c.0) && b.names_template(c.1)]
+        if users.is_empty() { return }
+        for (at, t) in users { b.add_template(at, t) }
+    }
+}
+
+/// Whether `user` names the class of another template, or one that it creates.
+fn BodyPtr.names_template(b: BodyPtr, user: TemplatePtr) -> bool needs { arena.Memory } {
+    let walk = b.Templates().walk()
+    while walk.next() is .Some((_, t)) { if !t.Name().eq(user.Name()) && user.names_class_of(t) { return true } }
+    false
+}
+
+priv fn TemplatePtr.names_class_of(user: TemplatePtr, t: TemplatePtr) -> bool needs { arena.Memory } {
+    user.names_class(t.Name()) || t.nested().any_match({ n => user.names_class_of(n.t) })
+}
+
+/// Whether the constants of the class, or of one that it creates, name `class`.
+fn TemplatePtr.names_class(t: TemplatePtr, class: arena.Bytes) -> bool needs { arena.Memory } {
+    let constants = t.data().view()[..t.original().behind_constants]
+    let name = encoded(class)
+    let next = std.bytes.find(constants, 0, constants.len(), name) + name.len()
+    while next < constants.len() {
+        // Behind a whole name there is a `;`, or the tag of the next constant.
+        if constants[next] == ';' || constants[next] < 32 { return true }
+        next = std.bytes.find(constants, next, constants.len(), name) + name.len()
+    }
+    t.nested().any_match({ n => n.t.names_class(class) })
 }
 
 /// Reads a class and those that it creates. `outer` are the ones that create it.
@@ -132,9 +174,9 @@ priv fn class_refusal(name: arena.Bytes, e: ClassRefusal) -> failures.Failure ne
 }
 
 /// What a copy needs to know about the class.
-priv fn TemplatePtr.original(t: TemplatePtr) -> Original needs { arena.Memory } { rt.frozen_root<Original>(t.blocks()) }
+fn TemplatePtr.original(t: TemplatePtr) -> Original needs { arena.Memory } { rt.frozen_root<Original>(t.blocks()) }
 
-priv fn TemplatePtr.constants(t: TemplatePtr) -> jvm.Pool needs { arena.Memory } { jvm.Pool { bytes: t.data().view(), starts: t.original().starts } }
+fn TemplatePtr.constants(t: TemplatePtr) -> jvm.Pool needs { arena.Memory } { jvm.Pool { bytes: t.data().view(), starts: t.original().starts } }
 
 /// The reified type parameters that the class uses, and those that it creates.
 pub fn TemplatePtr.Params(t: TemplatePtr) -> arena.Row<arena.Bytes> needs { arena.Memory } {
@@ -163,7 +205,7 @@ fn TemplatePtr.is_simple(t: TemplatePtr) -> bool needs { arena.Memory } {
 /// Whether a copy keeps a marker, or one of the classes that it creates.
 pub fn TemplatePtr.Reifiable(t: TemplatePtr, classes: arena.Table<arena.Bytes, arena.Bytes>, open: arena.Table<arena.Bytes, bool>) -> bool needs { arena.Memory } {
     let none = arena.Table<arena.Bytes, arena.Bytes> {}
-    t.keeps_markers(arguments(classes, open, none, none, arena.Table<arena.Bytes, bool> {}, none))
+    t.keeps_markers(arguments(classes, open, [], none, arena.Table<arena.Bytes, bool> {}, none))
 }
 
 priv fn TemplatePtr.keeps_markers(t: TemplatePtr, a: Arguments) -> bool needs { arena.Memory } {
@@ -179,20 +221,20 @@ priv fn TemplatePtr.keeps_markers(t: TemplatePtr, a: Arguments) -> bool needs { 
 /// Kotlin names of those that can't be null, and `special` those that `TypeIntrinsics` checks.
 /// `renames` are the classes that the caller has copied before: an object can take another.
 pub fn TemplatePtr.instantiate(
-    t: TemplatePtr, name: arena.Bytes, classes: arena.Table<arena.Bytes, arena.Bytes>, open: arena.Table<arena.Bytes, bool>, sigs: arena.Table<arena.Bytes, arena.Bytes>, names: arena.Table<arena.Bytes, arena.Bytes>,
+    t: TemplatePtr, name: arena.Bytes, classes: arena.Table<arena.Bytes, arena.Bytes>, open: arena.Table<arena.Bytes, bool>, sigs: [NamedSignature], names: arena.Table<arena.Bytes, arena.Bytes>,
     special: arena.Table<arena.Bytes, bool>, renames: arena.Table<arena.Bytes, arena.Bytes>,
 ) -> arena.Row<Instance> needs { arena.Memory } fails { failures.Failure } {
-    let a = arguments(classes, open, sigs, names, special, renames)
+    let a = arguments(encoded_values(classes), open, sigs, encoded_values(names), special, renames)
     let copies: Vec<Instance> = []
-    t.add_copies(name.view(), a, mut copies)?
+    t.add_copies(encoded(name), a, mut copies)?
     arena.Row.of<Instance>(copies)
 }
 
 priv fn arguments(
-    classes: arena.Table<arena.Bytes, arena.Bytes>, open: arena.Table<arena.Bytes, bool>, sigs: arena.Table<arena.Bytes, arena.Bytes>, names: arena.Table<arena.Bytes, arena.Bytes>, special: arena.Table<arena.Bytes, bool>,
+    classes: arena.Table<arena.Bytes, arena.Bytes>, open: arena.Table<arena.Bytes, bool>, sigs: [NamedSignature], names: arena.Table<arena.Bytes, arena.Bytes>, special: arena.Table<arena.Bytes, bool>,
     renames: arena.Table<arena.Bytes, arena.Bytes>,
 ) -> Arguments needs { arena.Memory } {
-    let a = Arguments { list: [], signatures: [(k.view(), v.view()) for (k, v) in pairs(sigs)], renamed: [(k.view().to_vec(), v.view().to_vec()) for (k, v) in pairs(renames)] }
+    let a = Arguments { list: [], signatures: [(encoded(s.name), encoded(s.signature)) for s in sigs], renamed: [(encoded(k), encoded(v)) for (k, v) in pairs(renames)] }
     for (parameter, text) in pairs(classes) {
         let (class, stays) = text.cut_prefix(arena.text("?"))
         let (class, nullable) = class.cut_suffix(arena.text("?"))
@@ -203,6 +245,15 @@ priv fn arguments(
         })
     }
     a
+}
+
+/// The bytes that a class file has for a text.
+priv fn encoded(text: arena.Bytes) -> Vec<u8> needs { arena.Memory } { jvmstring.encode_modified(text.view()).view_of().to_vec() }
+
+priv fn encoded_values(m: arena.Table<arena.Bytes, arena.Bytes>) -> arena.Table<arena.Bytes, arena.Bytes> needs { arena.Memory } {
+    let all = arena.Table.new<arena.Bytes, arena.Bytes>()
+    for (k, v) in pairs(m) { all.set(k, arena.Bytes.of(encoded(v))) }
+    all
 }
 
 pub fn pairs(m: arena.Table<arena.Bytes, arena.Bytes>) -> Vec<(arena.Bytes, arena.Bytes)> needs { arena.Memory } {
@@ -217,7 +268,7 @@ pub fn pairs(m: arena.Table<arena.Bytes, arena.Bytes>) -> Vec<(arena.Bytes, aren
 /// Adds the copy of the class, and behind it those of the classes that it creates. Two classes
 /// can create the same one: each has its own copy, so `outer` keeps its names.
 priv fn TemplatePtr.add_copies(t: TemplatePtr, name: [u8], outer: Arguments, mut copies: Vec<Instance>) needs { arena.Memory } fails { failures.Failure } {
-    let a = Arguments { list: outer.list.clone(), signatures: outer.signatures.clone(), renamed: outer.renamed.clone() }
+    let a = Arguments { list: outer.list.clone(), signatures: seen(outer.signatures, t), renamed: outer.renamed.clone() }
     t.rename(name, mut a)
     let unmarked: Vec<u64> = []
     // The caller's callers copy the classes with the other marks again.
@@ -227,7 +278,7 @@ priv fn TemplatePtr.add_copies(t: TemplatePtr, name: [u8], outer: Arguments, mut
     let inner: Vec<Instance> = []
     for i in 0i64..nested.len() {
         let n = nested.at(i).t
-        n.add_copies(a.new_name(n.Name().view()), a, mut inner)?
+        n.add_copies(a.new_name(encoded(n.Name())), a, mut inner)?
     }
     let made = t.original().make_copy(t.data().view(), name, a, unmarked) catch { e => fail copy_refusal(t.constants(), name, a, e) }
     copies.push(instance(t.constants(), name, made))
@@ -237,7 +288,7 @@ priv fn TemplatePtr.add_copies(t: TemplatePtr, name: [u8], outer: Arguments, mut
 /// Notes the names of the copies of the class and of those it creates, at any depth: a class
 /// can name one that a lambda in it creates, as the type of the lambda's result.
 priv fn TemplatePtr.rename(t: TemplatePtr, name: [u8], mut a: Arguments) needs { arena.Memory } {
-    a.set_name(t.Name().view(), name)
+    a.set_name(encoded(t.Name()), name)
     let nested = t.nested()
     for i in 0i64..nested.len() {
         let inner = name.to_vec()
@@ -246,13 +297,20 @@ priv fn TemplatePtr.rename(t: TemplatePtr, name: [u8], mut a: Arguments) needs {
     }
 }
 
+/// The class and those that it creates, each with the name of its copy if that of the class is called `name`.
+pub fn TemplatePtr.names_of_copies(t: TemplatePtr, name: arena.Bytes) -> Vec<(arena.Bytes, arena.Bytes)> needs { arena.Memory } {
+    let a = Arguments { list: [], signatures: [], renamed: [] }
+    t.rename(encoded(name), mut a)
+    [(arena.Bytes.of(jvmstring.decode_modified(old)), arena.Bytes.of(jvmstring.decode_modified(new))) for (old, new) in a.renamed]
+}
+
 priv fn instance(pool: jvm.Pool, name: [u8], c: Copied) -> Instance needs { arena.Memory } {
     let helpers = [Helper {
         Name: arena.Bytes.of(h.name), Desc: arena.Bytes.of(arena.Row.of<u8>(h.kind.helper_descriptor()).view()), Kind: h.kind.number(),
         Param: arena.Bytes.of(pool.decoded(h.parameter)).trim_suffix(arena.text("?")), Nullable: h.nullable,
     } for h in c.helpers]
     Instance {
-        Name: arena.Bytes.of(arena.Row.of<u8>(name).view()), Data: arena.Row.of<u8>(c.bytes), Helpers: listed<Helper>(helpers),
+        Name: arena.Bytes.of(jvmstring.decode_modified(name)), Data: arena.Row.of<u8>(c.bytes), Helpers: listed<Helper>(helpers),
         poolEnd: c.behind_constants.to_i64(), methodsAt: c.methods.start.to_i64(), methodsEnd: c.methods.end.to_i64(),
     }
 }

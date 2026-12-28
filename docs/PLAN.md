@@ -384,13 +384,25 @@ that returns one. None has a fix planned yet.
   an object, and calls that function: `ClassFormatError`.
 - `null as T` with a `Comparable` for a reified `T` says "non-null type
   java.lang.Comparable" where JetBrains' says "kotlin.Comparable".
-- An object in an inline function keeps a `T` that isn't `reified` in its generic
-  superclass, `Base<T>`, where JetBrains' has the caller's type. So does a
-  `reified` one that is passed on through three modules, or in a lambda with a
-  class of its own. Only reflection sees it.
-- The other way around, an object has the caller's type for a `reified` `T` that
-  only its members' signatures name, or that is really the `T` of the class
-  around the inline function, where JetBrains' keeps `T`.
+- An object in an inline function keeps `T` in its generic superclass, `Base<T>`,
+  where JetBrains' has the caller's type, if the function has no `reified` type
+  parameter and the object takes a lambda of the call and has another class in its code,
+  or takes only a lambda that is an omitted argument. So does a `reified` one that is passed on
+  through three modules, and an object of a library's inline function that is called in
+  another object or lambda of the inline function. In an inline function of a value
+  class, the class's own `T` stays. Only reflection sees it.
+- The other way around, it has the caller's type where JetBrains' keeps `T` if the
+  inline function is one of a value class or an interface.
+- Some class files for copied code differ from JetBrains' where only reflection
+  and debuggers look. An omitted lambda argument of a library's inline function
+  uses the library's class, where JetBrains' inlines it. `itemsIndexed` without a
+  key makes four classes instead of three. The copy of `map`'s collector has a
+  `Signature` on `emit`. A copy in a property's initializer is named
+  `X$prop$$inlined$map$1` and not `X$special$$inlined$map$1`. Copies
+  of suspend lambdas have no `v = 2` in `@DebugMetadata`. The class made of `Test { ... }`,
+  for a `fun interface Test<T>`, has no generic signatures.
+- The copy of an object also keeps `T` if it comes from an `inline` getter of a
+  library's property, which is called and not copied.
 - A branch whose value isn't used can miss a check. With `null` or a value of
   the wrong class, JetBrains' throws and ours goes on. It happens when the call
   ends an `if`, `when` or `try` inside another branch, when it is a generic

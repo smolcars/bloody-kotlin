@@ -18,10 +18,10 @@ standard library in these locations.
 - `compiler/archive`, `compiler/display`, `compiler/failures`,
   `compiler/host`,
   `compiler/numeric`, `compiler/options`, `compiler/parallel`, `compiler/protocol`,
-  `compiler/schedule` and `compiler/text`, including
+  and `compiler/text`, including
   the Unicode range and case tables.
 - `rt/clock`, `rt/duration`, `rt/numbers`, `rt/arena/order.blood`,
-  `rt/paths`, `rt/arena/scan.blood`, `rt/shared`, `rt/arena/text.blood` and
+  `rt/paths`, `rt/shared`, `rt/arena/text.blood` and
   `rt/utf8.blood`.
 
 The runtime includes project changes. Each part retains its own terms.

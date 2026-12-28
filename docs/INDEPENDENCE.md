@@ -23,7 +23,7 @@ remain in history.
 | Quotes in messages | [display](../compiler/display) puts text in quotes and knows which characters are printable. |
 | Value-class method names | [types](../compiler/types/mangled.blood) hashes the signature and encodes five bytes of the hash. |
 | Unicode and text I/O | [text](../compiler/text) owns writers. [Unicode](../compiler/text/unicode) defines identifier categories, whitespace and case mapping. [Byte operations](../rt/arena/text.blood) work on texts in the arena. |
-| Input | [Scanning](../rt/arena/scan.blood) and [UTF-8](../rt/utf8.blood) operate on borrowed bytes. |
+| Input | [UTF-8](../rt/utf8.blood) is read from borrowed bytes. |
 | Errors | A [Failure](../compiler/failures/failure.blood) has a text, and a kind for what callers ask. |
 | Files | [disk](../compiler/disk) reads, writes and lists files, and works on paths. It gives an error with the operation, the path and the reason. |
 | Time | [Clock values](../rt/clock) keep calendar and elapsed time separate. [Durations](../rt/duration) read and print intervals. |

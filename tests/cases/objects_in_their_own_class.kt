@@ -237,6 +237,7 @@ fun main() {
 
 // CASE: overrides in the lambda of a builder whose variable nothing infers
 // NAMES:
+// OTHER COLUMNS: Main.kt:6:19 Main.kt:8:22 Main.kt:9:22
 class Target
 class Buildee<TV>
 interface Source { fun produce(): Buildee<Target>; val p: Buildee<Target> }
@@ -251,8 +252,69 @@ fun f() {
 }
 fun main() {}
 
+// CASE: objects whose type a file before theirs infers
+// NAMES:
+// FILE: b.kt
+fun first() = A().f()
+fun second() = A().v.g()
+fun third() = A().l().g()
+fun fourth() = top()
+fun main() {}
+// FILE: a.kt
+open class A {
+    open val p: Any = 1
+    open fun g(): Int = 1
+    fun f() = object : A() {
+        override val p: String get() = "x"
+        override fun g(): String = "x"
+        override fun missing() {}
+    }
+    val v get() = object : A() {
+        override fun g(): Long = 1
+    }
+    fun l() = run {
+        class L : A() {
+            override fun g(): String = ""
+        }
+        L()
+    }
+}
+interface I { fun a() }
+fun top() = object : I {}
+
+// CASE: objects whose type a file after theirs reads
+// NAMES:
+// FILE: a.kt
+open class A {
+    open val p: Any = 1
+    open fun g(): Int = 1
+    fun f() = object : A() {
+        override val p: String get() = "x"
+        override fun g(): String = "x"
+        override fun missing() {}
+    }
+    val v get() = object : A() {
+        override fun g(): Long = 1
+    }
+    fun l() = run {
+        class L : A() {
+            override fun g(): String = ""
+        }
+        L()
+    }
+}
+interface I { fun a() }
+fun top() = object : I {}
+// FILE: b.kt
+fun first() = A().f()
+fun second() = A().v.g()
+fun third() = A().l().g()
+fun fourth() = top()
+fun main() {}
+
 // CASE: overrides whose types have unknown arguments
 // NAMES:
+// OTHER COLUMNS: Main.kt:10:14 Main.kt:11:14 Main.kt:13:14 Main.kt:14:14 Main.kt:15:14
 interface A<T> {
     fun f(): List<Int>
     fun g(): List<Any?>

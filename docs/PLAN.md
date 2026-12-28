@@ -519,6 +519,9 @@ that returns one. None has a fix planned yet.
 
 **Refused, but valid**
 
+- A function that is close to the JVM's limit of 64 KB: 500 times `x += a.map { it + 1 }.size`.
+  Each takes 136 bytes with ours and 120 with JetBrains', since the copy of an inline
+  function casts most objects that it loads.
 - `java.lang.Throwable::getMessage` and `java.lang.Throwable("x").getMessage()`. For ours both
   names stand for Kotlin's `Throwable`. `(e as java.lang.Throwable).getMessage()` works.
 - `override fun getMessage(): Int` for a Kotlin interface, in an exception below a Java class

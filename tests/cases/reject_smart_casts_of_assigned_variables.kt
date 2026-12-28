@@ -168,4 +168,16 @@ fun loopAroundSetter(first: String?) { var s = first; if (s == null) return; for
 fun loopAroundConstructor(first: String?) { var s = first; if (s == null) return; for (i in 1..2) {
     println(s.length)
     class C { constructor() { s = null } }; C() } }
+fun checkBeforeInferred(first: String?) { var s = orNull(first ?: "a"); val o = object { fun read() { if (s != null)
+    println(s.length) }; val n = run { s = "a"; 2 } }; o.read() }
+fun checkBeforeConstructor(first: String?) { var s = orNull(first ?: "a"); class C { fun read() { if (s != null)
+    println(s.length) }; constructor(); constructor(x: Int) { s = "a" } }; C(1).read() }
+fun checkInInnerClass(first: String?) { var s = orNull(first ?: "a"); class C { inner class D { fun read() { if (s != null)
+    println(s.length) } }; fun change() { s = "a" } }; C().D().read() }
+fun checkAfterMisfit(first: String?) { var s = orNull(first ?: "a"); val o = object { fun change() { s = null }; fun read() = if (s != null)
+    s.length else 0 }; o.change(); o.read() }
+fun assignedBeforeReturn(first: String?, c: Boolean) { var s = first; if (c) { s = "x"; return }; later { s = "a" }; if (s != null)
+    println(s.length) }
+fun requiredBesideNull(first: String?) { var s = first; myRequire(s != null, later { s = null })
+    println(s.length) }
 fun main() {}

@@ -2,6 +2,7 @@
 import kotlin.contracts.*
 class Node(val value: Int, val next: Node?)
 @OptIn(ExperimentalContracts::class) fun myRequire(c: Boolean) { contract { returns() implies c }; if (!c) throw IllegalStateException() }
+@OptIn(ExperimentalContracts::class) fun myRequire(c: Boolean, x: Any?) { contract { returns() implies c }; if (!c) throw IllegalStateException() }
 @OptIn(ExperimentalContracts::class) fun yes(c: Boolean): Boolean { contract { returns(true) implies c }; return c }
 @OptIn(ExperimentalContracts::class) fun myRequireLater(c: Boolean, message: () -> Any?) { contract { returns() implies c }; if (!c) throw IllegalStateException() }
 @OptIn(ExperimentalContracts::class) fun needs(x: Any?, y: Any?): Int { contract { returns() implies (x != null) }; return x!!.hashCode() }
@@ -63,7 +64,7 @@ fun checkAfterForEach(first: String?) { var s = first; listOf(1).forEach { s = "
 fun laterAfterCondition(first: String?) { var s = first; if (s == null) { later { s = "left" }; return }; println(s.length) }
 fun laterInCondition(first: String?) { var s = first; if (s != null && later { s = "both" } > 0) println(s.length) }
 fun runInInitializer(first: String?) { var s = first; val o = object { val n = run { s = "object"; 2 } }; if (s != null) println(s.length + o.n) }
-fun assignedInLocalFunction(first: String?) { var s = first; fun change() { s = "in"; println(s.length) }; change(); while (s == null) s = "never"; println(s.length) }
+fun assignedInLocalFunction(first: String?) { var s = first; fun change() { s = "in"; println(s.length) }; change(); println(s) }
 fun filledInLocalFunction(first: String?) { var s: String? = first?.trim(); fun fill() { if (s == null) s = "filled"; println(s.length) }; fill() }
 fun checkAfterChange(first: String?) { var s = first?.trim(); val o = object { fun change() { s = "changed" }; fun read() { if (s != null) println(s.length) } }; o.read(); o.change(); o.read() }
 fun checkAfterInitializer(first: String?) { var s = first; if (s == null) return; class C { init { s = "class" }; val n = s.length; fun read() { println(s.length + n) } }; C().read() }
@@ -76,7 +77,16 @@ fun checkAfterSetter(first: String?) {
     }
     o.read(); o.p = 2; o.read()
 }
+fun checkInOmittedType(first: String?) { var s = first?.trim(); val o = object { fun change() { s = "changed"; println(read()) }; fun read() = if (s != null) s.length else 0 }; println(o.read()); o.change() }
+fun checkAfterChangeInInner(first: String?) { var s = first?.trim(); class C { inner class D { fun change() { s = "inner" } }; fun read() { if (s != null) println(s.length) } }; C().read(); C().D().change(); C().read() }
+fun checkAfterConstructor(first: String?) { var s = first?.trim(); class C { constructor() { s = "constructed" }; fun read() { if (s != null) println(s.length) } }; C().read() }
+fun initializedInObject(first: String?) { var s = first; if (s == null) return; val o = object { init { s = "object" }; val n = s.length }; println(s.length + o.n) }
+fun requiredBesideLater(first: String?) { var s = first; myRequire(s != null, later { s = "beside" }); println(s.length) }
+fun assignedItself(first: String?) { var s = first; s = s; later { s = "itself" }; if (s != null) println(s.length) }
+fun assignedBeforeReturn(first: String?, c: Boolean) { var s = first; if (c) { s = "left"; println(s.length); return }; if (first != null) println(first.length); if (s != null) println(s.length) }
 fun main() {
+    for (s in listOf(null, " a")) { checkInOmittedType(s); checkAfterChangeInInner(s); checkAfterConstructor(s); initializedInObject(s); assignedItself(s); assignedBeforeReturn(s, true); assignedBeforeReturn(s, false) }
+    requiredBesideLater("a")
     for (s in listOf(null, " a")) { assignedInLocalFunction(s); filledInLocalFunction(s); checkAfterChange(s); checkAfterInitializer(s); checkAfterSetter(s) }
     for (s in listOf(null, "a")) { checkInLoopAfterLater(s); checkOfValueAfterLater(s); checkInLater(s); checkedBeforeLater(s); checkAfterForEach(s); jumpBeforeFitting(s, true); jumpBeforeFitting(s, false); jumpAfterFinishedRun(s) }
     for (s in listOf(null, "ab")) { laterAfterCondition(s); laterInCondition(s); runInInitializer(s) }

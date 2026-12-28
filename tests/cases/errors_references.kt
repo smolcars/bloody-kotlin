@@ -1,6 +1,5 @@
 // CASE: a reference to a member extension in its own body
 // NAMES:
-// OTHER COLUMNS: Main.kt:4:24
 abstract class Foo
 object A {
     fun Foo.contains(vararg xs: Int) =
@@ -8,7 +7,6 @@ object A {
 }
 // CASE: property reference for a KProperty it isn't
 // NAMES:
-// OTHER COLUMNS: Main.kt:11:16 Main.kt:12:16 Main.kt:13:16 Main.kt:14:20 Main.kt:15:15 Main.kt:16:15 Main.kt:17:30
 import kotlin.reflect.*
 class B { val one: Int = 1; val three: Int = 3; fun four() = 1; val four: Int = 4 }
 val String.one: Int get() = 1
@@ -28,7 +26,7 @@ fun t6() = s0(::top2)
 fun t7(): KProperty0<Int> = B::three
 // CASE: property reference for a generic KProperty it isn't
 // NAMES:
-// OTHER COLUMNS: Main.kt:10:21 Main.kt:10:23 Main.kt:11:23 Main.kt:12:21 Main.kt:12:23 Main.kt:5:36 Main.kt:5:52 Main.kt:9:21 Main.kt:9:23
+// OTHER COLUMNS: Main.kt:10:21 Main.kt:12:21 Main.kt:5:36 Main.kt:9:21
 import kotlin.reflect.*
 object A
 class B { val one: Int = 1; val three: Int = 3 }
@@ -44,7 +42,6 @@ fun t4() = property1(B::one)
 fun t5() = property1(String::length)
 // CASE: reference whose receiver the expected type's isn't
 // NAMES:
-// OTHER COLUMNS: Main.kt:17:12 Main.kt:19:8 Main.kt:22:13
 open class Base { open fun bar(x: CharSequence): Int = 1 }
 class KotlinClass
 class K1 : Base() { override fun bar(x: CharSequence): Int = 1 }
@@ -70,7 +67,7 @@ fun t() {
 }
 // CASE: overloaded reference and untyped lambda as branches
 // NAMES:
-// OTHER COLUMNS: Main.kt:11:31 Main.kt:12:31 Main.kt:13:35 Main.kt:14:1 Main.kt:18:31 Main.kt:6:1 Main.kt:7:11
+// OTHER COLUMNS: Main.kt:14:1 Main.kt:6:1
 class R {
     fun get(i: Int): String = ""
     fun get(s: String): String = ""
@@ -91,7 +88,6 @@ fun m5(t: Int) = when (t) {
 fun m6(t: Int) = if (t == 1) R::get else if (t == 2) { a, b -> "" } else { x, y -> 1 }
 // CASE: reference to a function taking a fun interface
 // NAMES:
-// OTHER COLUMNS: Main.kt:10:11 Main.kt:12:54 Main.kt:6:51 Main.kt:7:52 Main.kt:8:51 Main.kt:9:10
 fun interface KSam { fun apply(s: String): String }
 class Inv<T>
 class K { fun <R> kmap(f: KSam): Inv<R> = TODO(); fun kmapS(f: KSam): Inv<String> = TODO() }
@@ -106,7 +102,7 @@ fun test(k: K) {
 fun r1(k: K): ((String) -> String) -> Inv<String> = k::kmap
 // CASE: block member references with type arguments
 // NAMES: -XXLanguage:+CompanionBlocks -XXLanguage:+CompanionExtensions
-// OTHER COLUMNS: Main.kt:15:6 Main.kt:16:9 Main.kt:17:7 Main.kt:18:7 Main.kt:19:8 Main.kt:20:11 Main.kt:21:16 Main.kt:21:7 Main.kt:7:14 Main.kt:8:21
+// OTHER COLUMNS: Main.kt:21:7
 class G<A> {
     companion { fun foo() { } }
     inner class Inner {
@@ -142,7 +138,6 @@ fun test(foo: Foo<Float>, f: (Foo<Float>, Int) -> Unit) {
 }
 // CASE: callable references of functions that don't fit
 // NAMES:
-// OTHER COLUMNS: Main.kt:10:11 Main.kt:11:11 Main.kt:12:24 Main.kt:13:9 Main.kt:14:31 Main.kt:15:23
 fun callable(): String = ""
 fun skip() {}
 fun takeS(s: String) {}
@@ -161,7 +156,6 @@ fun test() {
 }
 // CASE: callable references of several functions none of which fits
 // NAMES:
-// OTHER COLUMNS: Main.kt:10:27 Main.kt:11:9 Main.kt:7:11 Main.kt:8:12 Main.kt:9:21
 fun over(): String = ""
 fun over(x: Int): String = ""
 fun takeS(s: String) {}
@@ -176,7 +170,6 @@ fun test() {
 }
 // CASE: callable reference that takes no expected parameters
 // NAMES:
-// OTHER COLUMNS: Main.kt:6:9
 fun foo(b: (Any, Any) -> Unit) {}
 fun of(vararg args: Any) {}
 fun ofString(vararg args: String) {}
@@ -205,14 +198,14 @@ fun test() {
 }
 // CASE: callable reference on a type parameter or a nullable value
 // NAMES:
-// OTHER COLUMNS: Main.kt:3:14
 fun <T> f(s: String?) {
     val r = T::toString
     val b = s::length
 }
 // CASE: callable reference on an object named with type arguments
 // NAMES:
-// OTHER COLUMNS: Main.kt:10:16 Main.kt:11:11 Main.kt:11:15 Main.kt:12:12 Main.kt:12:17 Main.kt:7:14 Main.kt:8:16 Main.kt:9:18
+// OTHER COLUMNS: Main.kt:10:9 Main.kt:11:11 Main.kt:12:12 Main.kt:9:6
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 object MyUnit
 fun <T> T.foo() { }
 fun MyUnit.myUnitFoo() { }
@@ -228,13 +221,12 @@ fun test() {
 }
 // CASE: callable reference on an object named by a nullable type
 // NAMES:
-// OTHER COLUMNS: Main.kt:3:18
 object Obj { fun f1() = Unit }
 typealias GTObj<K> = Obj
 val p = GTObj<*>?::f1
 // CASE: misplaced type arguments on a callable reference's left side, left out
 // NAMES:
-// OTHER COLUMNS: Main.kt:10:47 Main.kt:11:42 Main.kt:12:31 Main.kt:13:36 Main.kt:14:11 Main.kt:14:31 Main.kt:15:31
+// OTHER COLUMNS: Main.kt:11:11 Main.kt:14:11 Main.kt:15:14
 class Z<T> { fun foo() {} }
 class Outer<T> {
     class Middle<B, A> { inner class Inner<C> { fun foo() {} } }
@@ -253,7 +245,6 @@ fun f() {
 }
 // CASE: a less visible class on the left of a reference in an inline function
 // NAMES:
-// OTHER COLUMNS: Main.kt:14:11 Main.kt:6:7 Main.kt:7:7
 // OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 private class PC {
     fun f() {}
@@ -273,7 +264,8 @@ class C {
 }
 // CASE: references to a class's extensions of other receivers
 // NAMES:
-// OTHER COLUMNS: Main.kt:18:20 Main.kt:19:22 Main.kt:20:13 Main.kt:20:17 Main.kt:21:22 Main.kt:22:22 Main.kt:23:13 Main.kt:23:17 Main.kt:27:8
+// OTHER COLUMNS: Main.kt:20:13 Main.kt:23:13
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 import kotlin.reflect.*
 fun <K> bar8(f: KProperty2<K, Int, String>) {}
 fun <K> bar9(f: KMutableProperty2<K, Int, String>) {}
@@ -304,7 +296,7 @@ fun outside() {
 }
 // CASE: properties on the left of :: with type arguments or a ?
 // NAMES:
-// OTHER COLUMNS: Main.kt:11:30 Main.kt:9:42
+// OTHER COLUMNS: Main.kt:11:30
 class a<T> { fun foo() {} }
 class b<T1, T2> { fun foo() {} }
 fun Int.foo() {}
@@ -340,13 +332,12 @@ fun t() {
 }
 // CASE: references after an operator of an unresolved receiver
 // NAMES:
-// OTHER COLUMNS: Main.kt:1:22 Main.kt:2:22 Main.kt:3:25
 val q = undefinedX > ::unwrap
 val r = undefinedX + ::unwrap
 val s = undefinedX cabc ::unwrap
 // CASE: static LHS arity at
 // NAMES:
-// OTHER COLUMNS: Main.kt:5:6 Main.kt:6:10 Main.kt:7:11
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 package a.b
 class G<A> { class Nested }
 typealias GtoNG<C> = G<Int>
@@ -357,7 +348,6 @@ fun test() {
 }
 // CASE: one inapplicable callable reference
 // NAMES:
-// OTHER COLUMNS: Main.kt:11:16 Main.kt:3:27 Main.kt:7:9
 class One
 fun two(x: Int) = Unit
 val t1: (String) -> One = ::One
@@ -371,32 +361,27 @@ fun take(f: (String) -> Unit) {}
 fun b() { take(::two) }
 // CASE: reference to an interface's constructor
 // NAMES:
-// OTHER COLUMNS: Main.kt:3:13
 interface A
 fun main() {
     val a = ::A
 }
 // CASE: reference to a parameter in its default value
 // NAMES:
-// OTHER COLUMNS: Main.kt:3:31
 fun test1(test2: () -> Unit = ::test2) {}
 private fun test2() {}
 fun test3(test4: () -> Unit = ::test4) {}
 // CASE: builtin overloaded operator reference
 // NAMES:
-// OTHER COLUMNS: Main.kt:2:23 Main.kt:3:10
 fun consume(x: Any?) {}
 fun a() = consume((Int::plus))
 val b = 1::plus
 val h: (Int, Int) -> Int = Int::plus
 // CASE: reference to an enum entry
 // NAMES:
-// OTHER COLUMNS: Main.kt:2:11
 enum class My { V }
 val r = My::V
 // CASE: reference for a parameter of a type it isn't
 // NAMES:
-// OTHER COLUMNS: Main.kt:7:12 Main.kt:9:14
 abstract class SubFunction : kotlin.Function0<Unit>
 fun takeIt(f: SubFunction) {}
 fun <T> takeG(x: T, f: SubFunction) {}
@@ -417,7 +402,7 @@ val a = listOf(1).map(::b)
 fun b(x: Int) = a.size + x
 // CASE: reference ruled out by the call's receiver
 // NAMES:
-// OTHER COLUMNS: Main.kt:8:10 Main.kt:8:8 Main.kt:9:10 Main.kt:9:8
+// OTHER COLUMNS: Main.kt:8:8 Main.kt:9:8
 import kotlin.reflect.KProperty1
 interface A { val bla: CharSequence get() = "" }
 class B<T>(val x: T)
@@ -430,7 +415,7 @@ fun <R : A> B<R>.test() {
 }
 // CASE: property reference that doesn't fit a generic KProperty parameter
 // NAMES:
-// OTHER COLUMNS: Main.kt:11:10 Main.kt:11:17 Main.kt:12:10 Main.kt:12:14 Main.kt:13:10 Main.kt:13:11 Main.kt:14:10 Main.kt:14:17 Main.kt:9:10 Main.kt:9:11
+// OTHER COLUMNS: Main.kt:11:10 Main.kt:12:10 Main.kt:13:10 Main.kt:14:10 Main.kt:9:10
 import kotlin.reflect.*
 val Int.x1 get() = ""
 val top = 1
@@ -455,7 +440,6 @@ fun <T : RichError> g() {}
 fun h() = RichError::class
 // CASE: reference of a narrower receiver
 // NAMES:
-// OTHER COLUMNS: Main.kt:11:10
 interface A
 interface B : A { fun mem() {} }
 fun A.foo() {}
@@ -473,7 +457,7 @@ fun t() {
 }
 // CASE: reference that fits no candidate
 // NAMES:
-// OTHER COLUMNS: Main.kt:11:7 Main.kt:12:7 Main.kt:13:7 Main.kt:14:10 Main.kt:15:6 Main.kt:15:7
+// OTHER COLUMNS: Main.kt:15:6
 fun two(a: Int, b: Int) {}
 fun n(f: () -> Unit) {}
 fun n(f: (Int) -> Unit) {}
@@ -492,7 +476,6 @@ fun t() {
 }
 // CASE: reference of a projected-out member
 // NAMES:
-// OTHER COLUMNS: Main.kt:4:81 Main.kt:5:31
 class Box<T>(var t: T) { fun put(x: T) {} }
 fun take(f: (Box<out CharSequence>, CharSequence) -> Unit) {}
 fun t() {
@@ -509,7 +492,6 @@ fun rain() {
 }
 // CASE: object reference through a generic call
 // NAMES:
-// OTHER COLUMNS: Main.kt:6:10
 object O { fun compute() {} }
 typealias TO = O
 fun <I> id(x: I): I = x
@@ -521,7 +503,6 @@ fun main() {
 }
 // CASE: suspend reference for a function type that isn't suspend
 // NAMES:
-// OTHER COLUMNS: Main.kt:6:10 Main.kt:7:27 Main.kt:9:20
 inline fun go1(f: () -> String) = f()
 fun builder(c: suspend () -> Unit) {}
 suspend fun String.id(): String = this
@@ -534,7 +515,6 @@ fun plain(x: String) {
 }
 // CASE: reference to a primitive type's name
 // NAMES:
-// OTHER COLUMNS: Main.kt:1:14
 val f: Int = ::Char
 const val c = ::Char.invoke(42)
 val g = ::Int
@@ -560,7 +540,7 @@ fun test() {
 }
 // CASE: reference of uninferred type arguments as an only-input argument
 // NAMES:
-// OTHER COLUMNS: Main.kt:4:13 Main.kt:5:35 Main.kt:5:36
+// OTHER COLUMNS: Main.kt:5:35
 class Foo7<T>
 fun foo7() = null as Foo7<Int>
 fun f() {
@@ -569,7 +549,7 @@ fun f() {
 }
 // CASE: nested groups
 // NAMES:
-// OTHER COLUMNS: Main.kt:10:6 Main.kt:11:21 Main.kt:12:6 Main.kt:6:7 Main.kt:7:7 Main.kt:8:7 Main.kt:9:11
+// OTHER COLUMNS: Main.kt:10:6 Main.kt:11:6 Main.kt:12:6 Main.kt:6:7 Main.kt:7:7 Main.kt:8:7 Main.kt:9:11
 package p1.p2.p3
 class Outer {
     object Nested
@@ -599,7 +579,6 @@ val c = sdf()()<out Any>::unwrap
 val d = sdf<out Any>::unwrap
 // CASE: expected type
 // NAMES:
-// OTHER COLUMNS: Main.kt:11:28
 interface X
 interface Y
 object Z : X, Y
@@ -614,7 +593,6 @@ fun test() {
 }
 // CASE: references to contextual declarations
 // NAMES: -XXLanguage:+CallableReferencesToContextual
-// OTHER COLUMNS: Main.kt:18:14
 // OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 class Logger
 class Other
@@ -639,7 +617,7 @@ fun withLogger() {
 }
 // CASE: a named reference that names nothing
 // NAMES:
-// OTHER COLUMNS: Main.kt:10:18 Main.kt:11:20 Main.kt:12:11 Main.kt:7:18 Main.kt:8:21 Main.kt:9:21
+// OTHER COLUMNS: Main.kt:9:21
 fun th(vararg args: Int, func: () -> Unit) {}
 fun th(args: String, func: () -> Unit) {}
 fun fo(args: Int, func: () -> Unit) {}
@@ -669,7 +647,6 @@ val r: (B) -> String = B::bar
 val s: (B) -> Int = B::bar
 // CASE: references of String's constructor and the written receiver's extension
 // NAMES:
-// OTHER COLUMNS: Main.kt:8:28
 interface IA
 interface IB : IA
 fun IA.extFun(x: IB) {}
@@ -707,7 +684,6 @@ fun test() {
 }
 // CASE: suspend property reference
 // NAMES:
-// OTHER COLUMNS: Main.kt:2:9 Main.kt:4:13
 import kotlin.coroutines.coroutineContext
 val c = ::coroutineContext
 suspend fun s() {

@@ -70,7 +70,7 @@ pub fn GenPtr.r#try(g: codegen.GenPtr, x: syntax.TryPtr, t: types.Type, value: b
     g.set_tries(g.tries().sub(0, g.tries().len() - 1))
     if !x.Finally().is_nil() {
         let h = classfile.NewLabel()
-        g.code().Catch(snap, r#all, h, rt.Str { v: 0 })
+        g.code().Catch(snap, r#all, h, rt.text(""))
         g.code().Place(h)
         let hstart = g.code().Pos()
         let exc = g.code().AllocLocal(rt.text("Ljava/lang/Throwable;"))
@@ -79,7 +79,7 @@ pub fn GenPtr.r#try(g: codegen.GenPtr, x: syntax.TryPtr, t: types.Type, value: b
             // kotlinc's inliner tells a handler of a finally block by the
             // store that it protects itself.
             let t9_ = g.code().Pos()
-            g.code().Catch(snap, rt.slice_at<[i64; 2]>(frame_.at + 5, [[hstart, t9_]]), h, rt.Str { v: 0 })
+            g.code().Catch(snap, rt.slice_at<[i64; 2]>(frame_.at + 5, [[hstart, t9_]]), h, rt.text(""))
         }
         g.finallyBlock({ => codegen.GenPtr_try_body(g, x) })
         g.code().Local(25, exc)
@@ -306,7 +306,7 @@ pub fn TryCtxPtr.ranges(t: codegen.TryCtxPtr, start: i64, end: i64) -> rt.Slice<
     let items = t.gaps()
     for index in 0i64..items.len() {
         let gap: [i64; 2] = items.at(index)
-        let next: rt.Slice<[i64; 2]> = rt.Slice<[i64; 2]> {}
+        let next = rt.Slice<[i64; 2]> {}
         for index in 0i64..out.len() {
             let r: [i64; 2] = out.at(index)
             if gap[1] <= r[0] || gap[0] >= r[1] {
@@ -367,22 +367,29 @@ pub fn GenPtr.assertion(g: codegen.GenPtr, x: syntax.CallPtr) needs { rt.Go } {
             g.coerce(at, x.T())
         }
         types.ErrorCall => {
-            // In suspend code the message comes first, as it can suspend: an object without its
-            // constructor's call can't be saved.
-            let text = -1i64
-            if !g.sm().is_nil() {
-                g.errorText(args.at(0))
-                if !g.code().Reachable() { return }
-                text = g.code().AllocLocal(rt.text("Ljava/lang/String;"))
-                g.code().Local(58, text)
-            }
-            g.code().New(exc)
-            g.code().Op(89)
-            if text < 0 {
-                g.errorText(args.at(0))
+            let message = args.at(0)
+            // In suspend code a message with calls comes first, as it can suspend.
+            let suspends = !g.sm().is_nil() && !callsNothing(message)
+            if !suspends && !g.emptiesStack(args) && !comesFirst(message) {
+                g.code().New(exc)
+                g.code().Op(89)
+                g.exprAs(message, types.AnyType.get_())
+                g.textOf()
             } else {
-                g.code().Local(25, text)
-                g.code().Retire(text)
+                // In a local, as kotlinc's: an object without its constructor's call can't be saved
+                // while the message suspends or has a try.
+                g.exprAs(message, types.AnyType.get_())
+                if !g.code().Reachable() { return }
+                if suspends { g.textOf() }
+                let d = if suspends { rt.text("Ljava/lang/String;") } else { rt.text("Ljava/lang/Object;") }
+                let held = g.code().AllocLocal(d)
+                g.code().Local(58, held)
+                g.line((syntax.ExprBasePtr { h: x.h }).Pos())
+                g.code().New(exc)
+                g.code().Op(89)
+                g.code().Local(25, held)
+                g.code().Retire(held)
+                if !suspends { g.textOf() }
             }
             g.code().Invoke(183, exc, rt.text("<init>"), rt.text("(Ljava/lang/String;)V"))
             g.code().Op(191)
@@ -415,10 +422,117 @@ pub fn GenPtr.assertion(g: codegen.GenPtr, x: syntax.CallPtr) needs { rt.Go } {
     }
 }
 
-/// Pushes the message of error() as a text.
-fn GenPtr.errorText(g: codegen.GenPtr, message: syntax.Node) needs { rt.Go } {
-    g.exprAs(message, types.AnyType.get_().Nullable())
+/// Turns the message of error() that was pushed into a text.
+fn GenPtr.textOf(g: GenPtr) needs { rt.Go } {
     g.code().Invoke(184, rt.text("java/lang/String"), rt.text("valueOf"), rt.text("(Ljava/lang/Object;)Ljava/lang/String;"))
+}
+
+/// Whether `message` has a `break`, a `continue`, a `when` with a subject or a call of one of the
+/// program's own inline functions, which kotlinc evaluates before it creates the exception of error().
+fn comesFirst(message: syntax.Node) -> bool needs { rt.Go } {
+    let found = false
+    let rest = rt.slice_of([message])
+    while !found && rest.len() > 0 {
+        let next = rest.at(rest.len() - 1)
+        rest = rest.sub(0, rest.len() - 1)
+        syntax.Inspect(next, { n =>
+            if found { return false }
+            if syntax.node(n) is .Assign(a) && a.Stmts().is_nil() { found = writesOwn(a.Target()) }
+            if runs(n) is .Some(parts) {
+                rest = rest.push_all(parts)
+                return false
+            }
+            found = match syntax.node(n) {
+                .Jump(j) => j.Kind() == syntax.BREAK || j.Kind() == syntax.CONTINUE
+                .When(w) => !w.Subject().is_nil()
+                .Call(c) => callsOwn(c)
+                .Binary(b) => callsOwn(b.Call())
+                .Unary(u) => callsOwn(u.Call()) || (u.Op() == syntax.INC || u.Op() == syntax.DEC) && writesOwn(u.X())
+                .Index(i) => callsOwn(i.Call())
+                .Ident(i) => readsOwn(i.Sym()) || !i.Member().is_nil() && memberReadsOwn(i.Member())
+                .Member(m) => memberReadsOwn(m)
+                _ => false
+            }
+            !found && match syntax.node(n) {
+                .Lambda(l) => l.Inline()
+                .LocalFun(_) => false
+                _ => true
+            }
+        })
+    }
+    found
+}
+
+/// The parts of `n` that run, if a constant condition leaves some out or `n` is an assignment.
+fn runs(n: syntax.Node) -> Option<rt.Slice<syntax.Node>> needs { rt.Go } {
+    match syntax.node(n) {
+        .Assign(a) => .Some(assignmentParts(a))
+        .If(i) => match constant(i.Cond()) {
+            .Some(yes) => .Some(rt.slice_of([(if yes { i.Then() } else { i.Else() }).as_node()]))
+            .None => .None
+        }
+        .When(w) => {
+            if !w.Subject().is_nil() { return .None }
+            let parts = rt.Slice<syntax.Node> {}
+            for b in w.Branches().view() {
+                let single = b.Conds().len() == 1 && b.Guard().is_nil()
+                let known = if b.Else() { Option<bool>.Some(true) } else if single { constant(b.Conds().at(0).X) } else { Option<bool>.None }
+                if known is .None { for c in b.Conds().view() { parts = parts.push(c.X) } }
+                if known is .Some(yes) && !yes { continue }
+                parts = parts.push(b.Guard()).push(b.Body().as_node())
+                if known is .Some(_) { break }
+            }
+            .Some(parts)
+        }
+        _ => .None
+    }
+}
+
+/// What an assignment evaluates, except for its call of a setter.
+pub fn assignmentParts(a: syntax.AssignPtr) -> rt.Slice<syntax.Node> needs { rt.Go } {
+    if !a.Stmts().is_nil() { return a.Stmts() }
+    let read = a.Op() != syntax.ASSIGN || !codegen.accessCall(a.Target()).is_nil()
+    let target = match syntax.node(a.Target()) {
+        .Ident(_) if !read => syntax.Node {}
+        .Member(m) if !read => m.X()
+        _ => a.Target()
+    }
+    rt.slice_of([target, a.Value()])
+}
+
+fn constant(condition: syntax.Node) -> Option<bool> needs { rt.Go } {
+    let (value, ok) = codegen.constOf(condition, 0)
+    if ok { .Some(value.d != 0) } else { .None }
+}
+
+fn callsOwn(c: syntax.CallPtr) -> bool needs { rt.Go } { !c.is_nil() && inlinesOwn(c.Sym()) }
+fn readsOwn(p: types.VarSymPtr) -> bool needs { rt.Go } { !p.is_nil() && inlinesOwn(p.Getter()) }
+fn memberReadsOwn(m: syntax.MemberPtr) -> bool needs { rt.Go } { inlinesOwn(m.Getter()) || readsOwn(m.Prop()) }
+fn writesOwn(target: syntax.Node) -> bool needs { rt.Go } {
+    match syntax.node(target) {
+        .Ident(i) => if i.Member().is_nil() { !i.Sym().is_nil() && inlinesOwn(i.Sym().Setter()) } else { writesOwn(i.Member().as_node()) }
+        .Member(m) => inlinesOwn(m.Setter()) || !m.Prop().is_nil() && inlinesOwn(m.Prop().Setter())
+        _ => false
+    }
+}
+fn inlinesOwn(f: types.FunSymPtr) -> bool needs { rt.Go } {
+    if f.is_nil() { return false }
+    let (d, own) = syntax.FunDeclPtr.narrow(f.Decl())
+    own && (inlineAccessor(d) || !syntax.SourceInline(f).is_nil())
+}
+
+/// Whether `message` only has literals, variables, properties and operators of the JVM.
+fn callsNothing(message: syntax.Node) -> bool needs { rt.Go } {
+    let calls = false
+    syntax.Inspect(message, { n =>
+        match syntax.node(n) {
+            .Missing | .BoolLit(_) | .CharLit(_) | .IntLit(_) | .DoubleLit(_) | .FloatLit(_) | .NullLit(_) | .StringLit(_) | .Ident(_) | .This(_) | .Member(_) => ()
+            .Binary(b) => { calls = calls || !b.Call().is_nil() }
+            _ => { calls = true }
+        }
+        !calls
+    })
+    !calls
 }
 
 /// Throws exception `exc` with the message that `msg` gives, or without one with `message`.
@@ -428,7 +542,7 @@ fn GenPtr.throwAssertion(g: codegen.GenPtr, exc: rt.Str, msg: syntax.Node, messa
         // An inlined lazy message, before the exception, as kotlinc
         // does: it may suspend.
         g.inlineLambda(l)
-        g.code().Invoke(184, rt.text("java/lang/String"), rt.text("valueOf"), rt.text("(Ljava/lang/Object;)Ljava/lang/String;"))
+        g.textOf()
         let s = g.code().AllocLocal(rt.text("Ljava/lang/String;"))
         g.code().Local(58, s)
         g.code().New(exc)
@@ -445,7 +559,7 @@ fn GenPtr.throwAssertion(g: codegen.GenPtr, exc: rt.Str, msg: syntax.Node, messa
         g.expr(msg)
         let t1_ = syntax.node(msg).Type()
         g.code().InvokeInterface(types.ClassSymPtr.Name(t1_.C), rt.text("invoke"), rt.text("()Ljava/lang/Object;"))
-        g.code().Invoke(184, rt.text("java/lang/String"), rt.text("valueOf"), rt.text("(Ljava/lang/Object;)Ljava/lang/String;"))
+        g.textOf()
     } else {
         g.code().Sconst(message)
     }

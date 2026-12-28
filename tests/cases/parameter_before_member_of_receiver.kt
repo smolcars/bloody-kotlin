@@ -41,6 +41,13 @@ fun otherReference(block: Taking.((Int) -> Int) -> String) = with(Taking()) { bl
 fun reference(block: Taking.((Int) -> Int) -> String) = with(Taking()) { block(this, ::half) }
 fun otherLambda(block: Taking.((Int) -> Int) -> String) = with(Taking()) { block(this) { s: String -> s.length } }
 fun lambda(block: Taking.((Int) -> Int) -> String) = with(Taking()) { block(this) { i: Int -> i } + block(this) { it } }
+class TakingAny {
+    fun block(a: TakingAny, f: (Int) -> String) = "member ${f(1)}"
+    fun block(a: TakingAny, f: () -> Int) = "member ${f()}"
+}
+fun otherResult(block: TakingAny.((Int) -> Int) -> String) = with(TakingAny()) { block(this, fun(i: Int): String = "$i") }
+fun noReceiver(block: TakingAny.(Int.() -> Int) -> String) = with(TakingAny()) { block(this, fun() = 1) }
+fun withoutContext(block: context(Taking) Named.() -> String) = with(Named(19)) { block(this) }
 fun ofJava(): String {
     val block = AtomicReference<Named.() -> String>({ "platform $n" }).get()
     return with(Named(15)) { block(this) }
@@ -65,6 +72,7 @@ fun main() {
     println(typed { "lambda" })
     println(otherReference { "lambda ${it(8)}" } + reference { "lambda ${it(8)}" })
     println(otherLambda { "lambda ${it(8)}" } + lambda { "lambda ${it(8)}" })
+    println(otherResult { "lambda" } + noReceiver { "lambda" } + withoutContext { "lambda" })
     println(ofJava())
     println(with("context") { ofContext { "lambda $n ${contextOf<String>()}" } })
 }

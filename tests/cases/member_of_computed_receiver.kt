@@ -88,6 +88,24 @@ fun generic(xs: List<Generic<String>>, block: Generic<String>.(Int) -> String) =
 fun builtin(xs: List<Int>, plus: Int.(String) -> String) = xs[0].plus("a") + xs[0].plus(1)
 fun ofLambda(xs: List<OfText>, block: OfText.(Int) -> String) = xs[0].block(listOf(1).map { it }.size)
 
+class OfFunction { fun block(f: (String) -> Int) = "member ${f("abc")}" }
+fun half(i: Int) = i / 2
+fun functions(xs: List<OfFunction>, block: OfFunction.((Int) -> Int) -> String) =
+    xs[0].block { i: Int -> i + 1 } + xs[0].block(::half) + xs[0].block { it.length } + xs[0].block(fun(s: String): Int = s.length)
+
+// The variable doesn't take these calls either: an extension does.
+class OfTexts {
+    fun <T> typed(a: String) = "member $a"
+    infix fun mix(a: String) = "member $a"
+    fun inContext(a: String) = "member $a"
+}
+fun <T> OfTexts.typed(a: Int) = "extension $a"
+infix fun OfTexts.mix(a: Int) = "extension $a"
+fun OfTexts.inContext(a: Int) = "extension $a"
+fun typed(a: OfTexts, typed: OfTexts.(Int) -> String) = a.typed<String>(1 + 2)
+fun infixed(a: OfTexts, mix: OfTexts.(Int) -> String) = a mix (1 + 2)
+fun withoutContext(a: OfTexts, inContext: context(Plain) OfTexts.(Int) -> String) = a.inContext(1 + 2)
+
 // Both calls see what the first receiver tells.
 class Plain(val n: Int)
 fun chained(x: Named?, block: Named.() -> String, twice: String.(Int) -> String) = x!!.block().twice(x.n)
@@ -113,6 +131,8 @@ fun main() {
     otherLambda(listOf(OfText(3))) { i, f -> "local ${f(i)}" }
     println(hidden(listOf(Hidden())) { "local" } + generic(listOf(Generic("a"))) { "local $it" })
     println(builtin(listOf(1)) { "local $it" } + ofLambda(listOf(OfText(4))) { "local $it" })
+    println(functions(listOf(OfFunction())) { "local ${it(4)}" })
+    println(typed(OfTexts()) { "local" } + infixed(OfTexts()) { "local" } + withoutContext(OfTexts()) { "local" })
     println(chained(Named(12), { "local" }, { "$this $it" }))
     println(chainedValue(Plain(13), { "local" }, { "$this $it" }) + chainedLambda(Plain(14), { "local" }, { "$this $it" }))
     unit("text", { "<$this>" }, { "ran" })

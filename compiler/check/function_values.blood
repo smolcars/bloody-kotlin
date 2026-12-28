@@ -1,0 +1,398 @@
+/// Checks calls of values: of a function that a variable, a property or an expression has as its value, and of an object with an `invoke`
+namespace check
+
+priv fn CheckerPtr.refuse_invoke(c: check.CheckerPtr, at: syntax.Pos, problem: checks.InvokeProblem, values: [str]) needs { arena.Memory } { c.refuse(at, problem.error(), values) }
+
+/// Checks the arguments of a call that is an error already.
+priv fn CheckerPtr.unknown_call(c: check.CheckerPtr, x: syntax.CallPtr) -> types.Type needs { arena.Memory } {
+    let _ = c.args(x, check.CalleePtr {})
+    types.InvalidType
+}
+
+/// Checks the call `x` of a value that isn't checked yet, `f(a)`.
+pub fn CheckerPtr.invoke(c: check.CheckerPtr, x: syntax.CallPtr, want: types.Type, sink: check.SystemPtr) -> types.Type needs { arena.Memory } {
+    if syntax.IsInvalid(x.Fun()) && x.Args().len() == 0 && !x.TypeArgs().is_nil() {
+        // `$x<out Any>` for a broken name. K2 checks the type arguments, and reports the members of the whole.
+        c.unresolvedTypeArgs(x.TypeArgs())
+        return check.errorNotNull
+    }
+    let start = c.errs().len()
+    let t = c.value(x.Fun(), check.noWant)
+    if syntax.node(x.Fun()) is .Ident(name) { t = c.type_of_called_name(x, name, t, start) }
+    c.invokeValue(x, t, want, sink)
+}
+
+/// The type of the value that the call `x` of `name` calls. `t` is that of the name, whose check began with `start` errors.
+priv fn CheckerPtr.type_of_called_name(c: check.CheckerPtr, x: syntax.CallPtr, name: syntax.IdentPtr, t: types.Type, start: i64) -> types.Type needs { arena.Memory } {
+    let t = t
+    if t.kind == .Invalid && c.errs().len() == start + 1 && syntax.Pos.same(c.errs().at(start).Pos(), name.P()) {
+        let error = c.errs().at(start)
+        if error.Name().is("TYPECHECKER_HAS_RUN_INTO_RECURSIVE_PROBLEM") && check.inProgressVar(name) {
+            // `i()` in the initializer of `i`: in K2 the property has an error type, which has no `invoke`.
+            restate(error, checks.NameProblem.Unresolved.error(), [name.Name().to_str()])
+        } else if error.Name().is("UNRESOLVED_REFERENCE_WRONG_RECEIVER") && c.function_on_implicit_receiver() is .Some(function) {
+            t = function
+            // The `a` of `a.(foo)()` is the first argument.
+            x.set_Recv(false)
+        }
+    }
+    if types.MayBeNull(t) && !t.is_platform { c.value_outside_receiver(name, start) ?? t } else { t }
+}
+
+/// The type of the value of the property that was last reported for its receiver, as K2 calls it: `(foo)()` for a `val A.foo: B.() -> Unit` without an `A` calls a `() -> Unit` if one of the implicit receivers is a `B`.
+priv fn CheckerPtr.function_on_implicit_receiver(c: check.CheckerPtr) -> Option<types.Type> needs { arena.Memory } {
+    let function = c.wrongRecvRet().Flex()
+    let last = types.ArgsPtr.Len(function.args) - 1
+    if !function.IsExtFunc() || function.is_nullable || function.Contexts() > 0 || function.IsSuspendFunc() || function.IsComposableFunc() || last < 1 { return .None }
+    let receiver = types.ArgsPtr.Get(function.args, 0).T
+    if !c.implicitRecvTypes().any_match({ t => c.subtype(t, receiver) }) { return .None }
+    let parameters = arena.Row<types.Type> {}
+    for i in 1i64..last { parameters.push(types.ArgsPtr.Get(function.args, i).T) }
+    .Some(c.u().ext().tableShared().funcs().Type(parameters, types.ArgsPtr.Get(function.args, last).T))
+}
+
+/// The type of `name`, a property of a lambda's receiver whose value may be null, outside that receiver, if it can't be null there. As in K2, a value that can't be called gives way to that of the next scope: `f()` in `run { }`, whose receiver is `this`, is the `f` of the class with its smart cast. The errors after the first `start` are those of the name in the lambda.
+priv fn CheckerPtr.value_outside_receiver(c: check.CheckerPtr, name: syntax.IdentPtr, start: i64) -> Option<types.Type> needs { arena.Memory } {
+    if name.Member().is_nil() { return .None }
+    let .This(this) = syntax.node(name.Member().X()) else { return .None }
+    if !this.Implicit() || this.Recv().is_nil() || this.Recv().Kind() != .Param { return .None }
+    let receivers = c.recvs()
+    let i = receivers.find_index({ receiver => receiver.sym == this.Recv() })
+    if i < 0 { return .None }
+    let inside = name.get_()
+    let errors = c.errs().len()
+    name.set_Member(syntax.MemberPtr {})
+    c.set_recvs(receivers.clipped_part(0, i))
+    let t = c.value(name.as_node(), check.noWant)
+    c.set_recvs(receivers)
+    if c.errs().len() > errors || t.kind == .Invalid || types.MayBeNull(t) {
+        c.set_errs(c.errs().sub(0, errors))
+        name.set_(inside)
+        return .None
+    }
+    c.set_errs(c.errs().sub(0, start))
+    .Some(t)
+}
+
+/// Checks the call `x` of a value of type `t`, which is checked already.
+pub fn CheckerPtr.invokeValue(c: check.CheckerPtr, x: syntax.CallPtr, t: types.Type, want: types.Type, sink: check.SystemPtr) -> types.Type needs { arena.Memory } {
+    // A call fixes the type that a builder still infers.
+    let t = c.fixedStub(t)
+    if c.check_call_of_unknown(x, t) is .Some(result) { return result }
+    if t.IsUnion() {
+        // As in kotlinc, a union is called as a nullable value of its first type.
+        let (first, _) = types.UnionParts(t)
+        t = first.Nullable()
+    }
+    if x.Operator() && syntax.node(x.Fun()) is .Member(property) { return c.check_property_as_operator(x, property, t, sink) }
+    if x.Recv() && t.kind == .Class {
+        // `r.(f)()` for a reference: that to an extension function takes `r` as its first argument, as in `r.(Int::e)()`, and the others take no receiver.
+        let is_function = check.isKFunction(t.class)
+        if is_function && c.extRefValue(x.Fun()) { x.set_Recv(false) } else if is_function || check.isKProperty(t.class) {
+            c.refuse_invoke(x.P(), .NoReceiver, [c.shown(t)])
+            return c.unknown_call(x)
+        }
+    }
+    if t.IsFunc() { c.check_function_call(x, t, want, sink) } else { c.check_object_call(x, t, want, sink) }
+}
+
+/// The type of the call `x` if K2 doesn't look at what the value is because it has no type, or it's the value of a property with type parameters of its own that are given
+priv fn CheckerPtr.check_call_of_unknown(c: check.CheckerPtr, x: syntax.CallPtr, t: types.Type) -> Option<types.Type> needs { arena.Memory } {
+    if x.TypeArgs().len() > 0 && is_generic_property(x.Fun()) {
+        c.refuse_invoke(place_of_called(x.Fun()), .TypeArgumentsForProperty, [])
+        return .Some(c.unknown_call(x))
+    }
+    if syntax.node(x.Fun()) is .Ident(name) {
+        // In a lambda, a builder may still infer the values.
+        let is_failed = c.lambdas().len() == 0 && has_failed_value(name.Sym())
+        // A function with the name of the parameter comes before it in K2, which isn't looked for here.
+        if is_failed || t.kind == .Invalid && is_uninferred_parameter(name.Sym()) && !c.may_name_function(name.Name()) {
+            c.refuse_name(name.P(), .Unresolved, [name.Name().to_str()])
+            return .Some(c.unknown_call(x))
+        }
+    }
+    if syntax.node(x.Fun()) is .Lambda(function) && function.AnonNamed() {
+        // `(fun f() {})()`
+        c.refuse_invoke(function.P(), .UnknownInvoke, [])
+        return .Some(c.unknown_call(x))
+    }
+    if t.kind != .Invalid { return .None }
+    if c.unknownRecvInvoke(x) { return .Some(types.InvalidType) }
+    if syntax.node(x.Fun()) is .This(this) && this.Label().is_empty() && check.isOnlyTypeArguments(x) && !c.hasInvokeExtension(x) { c.refuse_invoke(this.P(), .UnknownInvoke, []) }
+    // K2 checks the type arguments all the same: `sdf()()<out Any>`.
+    let _ = c.typeArgs(x)
+    let _ = c.unknown_call(x)
+    .Some(t)
+}
+
+/// Where kotlinc reports what is wrong with the call of `x`: at its name, if it's a member
+priv fn place_of_called(x: syntax.Node) -> syntax.Pos needs { arena.Memory } { if syntax.node(x) is .Member(m) { m.P() } else { syntax.node(x).Pos() } }
+
+/// Whether `x` names a property with type parameters of its own, `val <T> R<T>.p`
+priv fn is_generic_property(x: syntax.Node) -> bool needs { arena.Memory } {
+    let (getter, variable) = match syntax.node(x) {
+        .Ident(x) => (x.Getter(), x.Sym())
+        .Member(x) => (x.Getter(), x.Prop())
+        _ => (types.FunSymPtr {}, types.VarSymPtr {})
+    }
+    if !getter.is_nil() { return getter.TypeParams().len() > 0 }
+    if variable.is_nil() { return false }
+    let .PropDecl(d) = syntax.node(variable.Decl()) else { return false }
+    d.TypeParams().len() > 0
+}
+
+/// Whether `v` is a local variable without a written type whose value is an `if`, a `when`, a `try` or a `!!` without any value that has a type. kotlinc makes a call of these, and gives the variable an error type then.
+priv fn has_failed_value(v: types.VarSymPtr) -> bool needs { arena.Memory } {
+    if v.is_nil() || v.Kind() != .Local { return false }
+    let .VarStmt(s) = syntax.node(v.Decl()) else { return false }
+    if !s.Type().is_nil() || s.Init().is_nil() { return false }
+    match syntax.node(s.Init()) {
+        .If(x) => !x.Else().is_nil() && is_failed_block(x.Then()) && is_failed_block(x.Else())
+        .When(x) => x.Branches().len() > 0 && !x.Branches().any_match({ branch => !is_failed_block(branch.Body()) })
+        .Try(x) => is_failed_block(x.Body()) && !x.Catches().any_match({ handler => !is_failed_block(handler.Body()) })
+        .NotNull(x) => is_failed_type(syntax.node(x.X()).Type())
+        _ => false
+    }
+}
+
+priv fn is_failed_block(b: syntax.BlockPtr) -> bool needs { arena.Memory } { !b.is_nil() && b.Stmts().len() > 0 && is_failed_type(b.T()) }
+
+/// Whether a value of type `t` wasn't resolved or inferred. A callable reference that isn't resolved is a function that returns an error type.
+priv fn is_failed_type(t: types.Type) -> bool needs { arena.Memory } { t.kind == .Invalid || t.IsFunc() && types.ArgsPtr.Get(t.args, types.ArgsPtr.Len(t.args) - 1).T.kind == .Invalid }
+
+/// Whether `v` is the parameter of a lambda that has neither a written nor an inferred type
+priv fn is_uninferred_parameter(v: types.VarSymPtr) -> bool needs { arena.Memory } {
+    if v.is_nil() || v.Kind() != .Param || v.Type_kind() != .Invalid { return false }
+    let (p, is_lambda) = syntax.LambdaParamPtr.narrow(v.Decl())
+    is_lambda && p.Type().is_nil()
+}
+
+/// Whether `name` may call a function: a local one, or one of the file, its package or a library
+priv fn CheckerPtr.may_name_function(c: check.CheckerPtr, name: arena.Bytes) -> bool needs { arena.Memory } {
+    let (local, _) = c.r#scope().findFuns(name)
+    local.len() > 0 || c.topFuns(name).len() > 0 || c.libraryCallable(name)
+}
+
+/// Checks `a + b` or another operator for which `a` has a property of the operator's name, not a function. That's an error.
+priv fn CheckerPtr.check_property_as_operator(c: check.CheckerPtr, x: syntax.CallPtr, property: syntax.MemberPtr, t: types.Type, sink: check.SystemPtr) -> types.Type needs { arena.Memory } {
+    c.refuse_invoke(x.P(), .PropertyAsOperator, [property.Name().to_str()])
+    if (property.Name().is("inc") || property.Name().is("dec")) && x.Args().len() == 0 && !t.IsFunc() {
+        // For a `val A.inc: I` with an `I.invoke(): E`, `a++` still is an `E`, which K2 assigns to `a`.
+        let start = c.errs().len()
+        let call = syntax.CallPtr.new_(syntax.Call { Fun: check.checked(property.as_node(), t).as_node() })
+        call.set_P(x.P())
+        let (result, is_called) = c.invokeOp(call, t, check.noWant, sink)
+        if is_called && c.errs().len() == start { return result }
+        c.set_errs(c.errs().sub(0, start))
+    }
+    c.unknown_call(x)
+}
+
+/// Checks the call `x` of a value that isn't a function, which calls its `invoke`.
+priv fn CheckerPtr.check_object_call(c: check.CheckerPtr, x: syntax.CallPtr, t: types.Type, want: types.Type, sink: check.SystemPtr) -> types.Type needs { arena.Memory } {
+    let is_nullable = types.MayBeNull(t) && !t.is_platform
+    if is_nullable {
+        // An extension for nullable values takes it: `(a?.b)(v)`, or `tp()` for an `operator fun <T> T.invoke()`.
+        let is_parenthesized = syntax.node(x.Fun()) is .Member(m) && m.Paren()
+        if is_parenthesized || c.opExtension(t, arena.text("invoke"), x.Args()) {
+            let (result, is_called) = c.invokeOp(x, t, want, sink)
+            if is_called { return result }
+        }
+    } else {
+        let (result, is_called) = c.invokeOp(x, t.NonNull(), want, sink)
+        if is_called { return result }
+        // A `Test1 : context(A) () -> Unit` takes the context's arguments as the function does: `with(A()) { Test1()() }`.
+        let (function, is_function) = c.contextFuncSuper(t.NonNull())
+        if is_function { return c.invokeValue(x, function, want, sink) }
+    }
+    c.refuse_object_call(x, t, is_nullable)
+    let _ = c.typeArgs(x)
+    c.unknown_call(x)
+}
+
+/// Reports the call `x` of a value of type `t`, which has no `invoke` that takes the arguments, or only one for a value that isn't null.
+priv fn CheckerPtr.refuse_object_call(c: check.CheckerPtr, x: syntax.CallPtr, t: types.Type, is_nullable: bool) needs { arena.Memory } {
+    // `s(1)` for a `String?` and a `String.invoke(i: Int)`
+    if is_nullable && c.invokeTakes(t.NonNull(), x) {
+        c.unsafeInvoke(x.Fun(), t)
+        return
+    }
+    let at = syntax.node(x.Fun()).Pos()
+    let without_context = c.contextlessFun(t.NonNull(), arena.text("invoke"), x)
+    if !without_context.is_nil() {
+        c.noContextArg(at, without_context)
+        return
+    }
+    if c.has_invoke_in_header(t) {
+        c.refuse_name(at, .BeforeSuperCall, [])
+        return
+    }
+    let is_name = syntax.node(x.Fun()) is .Ident(_)
+    // K2 resolves the call of a constant, `1(1)`, as that of a name.
+    if (is_name || check.constLit(x.Fun())) && c.wrongInvokeReceiver(x, at, t) { return }
+    match syntax.node(x.Fun()) {
+        .Ident(name) => c.refuse_invoke(name.P(), .NoInvokeForName, [name.Name().to_str(), c.shown(t)])
+        // `(b.foo)()` where K2 takes `b.foo` for the call `b.foo()`
+        .Member(member) => if member == c.propCall() { c.refuse_invoke(syntax.StartPos(member.as_node()), .NoInvoke, [c.shown(t)]) } else { c.refuse_member(member.P(), .NotInvokable, [member.Name().to_str(), c.shown(t)]) }
+        _ => if place_of_invoke(x.Fun()) is .Some(place) { c.refuse_invoke(place, .NoInvoke, [c.shown(t)]) } else { c.refuse_invoke(at, .NotInvokable, [c.shown(t)]) }
+    }
+}
+
+/// Where K2 reports an `invoke` of `x` as unresolved, if it doesn't say that `x` is no function: `String::class(x)`, `f()(x)`, `a[i](x)`, `this(x)`, `s!!(x)`, `"$s"(x)`
+priv fn place_of_invoke(x: syntax.Node) -> Option<syntax.Pos> needs { arena.Memory } {
+    match syntax.node(x) {
+        .ClassLit(class) => if !class.Ref().is_nil() { .Some(class.Ref().P()) } else if !class.X().is_nil() { .Some(syntax.StartPos(class.X())) } else { .Some(class.P()) }
+        .Call(_) | .Index(_) | .This(_) | .NotNull(_) => .Some(syntax.StartPos(x))
+        .StringLit(literal) => if literal.Parts().any_match({ part => !part.X.is_nil() }) { .Some(literal.P()) } else { .None }
+        _ => .None
+    }
+}
+
+/// Whether the class whose header the code is in has an `operator fun` that extends `t` with `invoke`. There is no instance yet to call it on: `constructor() : super({ s() })` with an `operator fun String.invoke()`.
+priv fn CheckerPtr.has_invoke_in_header(c: check.CheckerPtr, t: types.Type) -> bool needs { arena.Memory } {
+    let class = c.headerCls()
+    if class.is_nil() || class.Object() || class.Interface() || t.kind == .Invalid { return false }
+    class.Ensure()
+    class.ExtMethods().get(arena.text("invoke")).any_match({ f => f.Operator() && c.subtype(t, f.Recv()) })
+}
+
+/// The function type with context parameters that `t`, the type of an object, is a subtype of, if there's one
+pub fn CheckerPtr.contextFuncSuper(c: check.CheckerPtr, t: types.Type) -> (types.Type, bool) needs { arena.Memory } {
+    if t.kind != .Class || t.class.Func() { return (types.InvalidType, false) }
+    let seen = arena.Table.with_room<types.Type, bool>(1)
+    seen.set(t, true)
+    let level = arena.Row.of<types.Type>([t])
+    // shortcut: supertypes are looked for 50 levels up, so that types which grow at each level end. More would need a rule for such types.
+    for _ in 0..50 {
+        let next = arena.Row<types.Type> {}
+        for each in level.view() {
+            for super in c.directSupers(each).view() {
+                if super.IsFunc() {
+                    if super.contexts > 0 { return (super, true) }
+                } else if super.kind == .Class && !seen.get(super) {
+                    seen.set(super, true)
+                    next.push(super)
+                }
+            }
+        }
+        if next.len() == 0 { break }
+        level = next
+    }
+    (types.InvalidType, false)
+}
+
+/// Checks the call `x` of a function of type `t`.
+priv fn CheckerPtr.check_function_call(c: check.CheckerPtr, x: syntax.CallPtr, t: types.Type, want: types.Type, sink: check.SystemPtr) -> types.Type needs { arena.Memory } {
+    let t = t
+    if types.MayBeNull(t) && !t.is_platform {
+        if c.opExtension(t, arena.text("invoke"), x.Args()) {
+            // `f()` calls a `(() -> Unit)?.invoke()`.
+            let invoke = syntax.MemberPtr.new_(syntax.Member { X: check.checked(x.Fun(), t).as_node(), Name: arena.text("invoke") })
+            invoke.set_P(syntax.node(x.Fun()).Pos())
+            x.set_Fun(invoke.as_node())
+            x.set_Operator(true)
+            return c.call(x, want, sink)
+        }
+        c.unsafeInvoke(x.Fun(), t)
+        t = t.NonNull()
+        if !t.IsFunc() { return c.unknown_call(x) }
+        // K2 still resolves the call, with the errors of its arguments.
+        if x.TypeArgs().len() > 0 {
+            c.refuse_invoke(x.TypeArgs().at(0).P(), .TypeArguments, [])
+            let _ = c.typeArgs(x)
+            x.set_TypeArgs(arena.Row<syntax.TypeArgPtr> {})
+        }
+    }
+    if x.Infix() { c.refuse_invoke(place_of_called(x.Fun()), .NotInfix, []) }
+    let function = t.NonNull()
+    let count = types.ArgsPtr.Len(function.args) - 1
+    if x.Recv() && !function.IsExtFunc() {
+        c.refuse_invoke(x.P(), .NoReceiver, [c.shown(t)])
+        // K2 passes the receiver as the first argument all the same, so that the 2 of `2.(f)(2)` is one too many for an `(Int) -> Int`.
+        if function.Contexts() == 0 && x.Names().is_nil() { for i in count..x.Args().len() { c.refuse_invoke(syntax.node(x.Args().at(i)).Pos(), .TooManyArguments, []) } }
+        return c.unknown_call(x)
+    }
+    if x.Recv() && c.wrongFunRecv(x, function, syntax.node(x.Fun()).Pos()) { return types.InvalidType }
+    let result = types.ArgsPtr.Get(function.args, count).T
+    // K2 resolves the call all the same.
+    if c.contextInvokeErr(x, function.Flex()) { return result }
+    let known_result = if result.HasParams() || result.HasVars() { types.InvalidType } else { result }
+    if !check.is_explicit_invoke(x) {
+        // `a.foo()` for a `foo: B.() -> Unit` needs the `B` as an argument, `a.foo(b)`, where `(a.foo)()` takes an implicit one.
+        let is_member = syntax.node(x.Fun()) is .Member(m) && m.Written() && !x.Recv()
+        if is_member { c.implicitContexts(x, function.Flex()) } else {
+            if c.lambdaRecvArg(x, function.Flex()) { return known_result }
+            if c.implicitArg(x, function.Flex()) {
+                let _ = c.unknown_call(x)
+                return known_result
+            }
+        }
+    }
+    x.set_Invoke(true)
+    c.useArity(count)
+    if x.TypeArgs().len() > 0 {
+        c.refuse_invoke(x.TypeArgs().at(0).P(), .TypeArguments, [])
+        x.set_TypeArgs(arena.Row<syntax.TypeArgPtr> {})
+    }
+    if !x.Names().is_nil() {
+        // The context parameters and the receiver come first, and have no names.
+        let unnamed = function.Contexts() + if function.IsExtFunc() { 1 } else { 0 }
+        if c.funTypeNamedArgs(x, arena.Row.zeros<arena.Bytes>(unnamed).with_all(check.funTypeNames(x.Fun())), count) {
+            let _ = c.unknown_call(x)
+            return known_result
+        }
+        x.set_Names(arena.Row<arena.Bytes> {})
+    }
+    c.resolve(x, check.methodCalleesOf(function.class.Methods().get(arena.text("invoke")), { _ => check.classSubst(function) }), want, sink)
+}
+
+/// Reports at `at` the call `x` of a value of type `function` if the receiver, its first argument, isn't of the type that the function extends: `r.(f)(b)` for an `f: String.(Int) -> Unit` and an `Int`. The other arguments don't matter to K2 then.
+pub fn CheckerPtr.wrongFunRecv(c: check.CheckerPtr, x: syntax.CallPtr, function: types.Type, at: syntax.Pos) -> bool needs { arena.Memory } {
+    if !function.IsExtFunc() || x.Args().len() == 0 { return false }
+    let needed = types.ArgsPtr.Get(function.args, function.Contexts()).T
+    if needed.HasParams() || needed.HasVars() { return false }
+    let given = c.argTypes(x).at(0)
+    if given.kind == .Invalid || c.subtype(given, needed) { return false }
+    if types.MayBeNull(given) && c.subtype(given.NonNull(), needed) {
+        c.refuse(at, checks.SmartCastProblem.UnsafeInvoke.error(), [c.shown(given)])
+    } else {
+        c.refuse_invoke(at, .WrongReceiver, [c.shown(needed), c.shown(given)])
+    }
+    let _ = c.unknown_call(x)
+    true
+}
+
+/// The names of the parameters in the written function type of the variable or property `x`, or none
+pub fn funTypeNames(x: syntax.Node) -> arena.Row<arena.Bytes> needs { arena.Memory } {
+    let variable = match syntax.node(x) {
+        .Ident(name) => name.Sym()
+        .Member(member) => member.Prop()
+        _ => types.VarSymPtr {}
+    }
+    if variable.is_nil() { return arena.Row<arena.Bytes> {} }
+    let t = match syntax.node(variable.Decl()) {
+        .Param(d) => d.Type()
+        .PropDecl(d) => d.Type()
+        .VarStmt(d) => d.Type()
+        _ => syntax.TypeRefPtr {}
+    }
+    if t.is_nil() || t.Ret().is_nil() { arena.Row<arena.Bytes> {} } else { t.Names() }
+}
+
+/// Reports the arguments of `x` with names, for a function type with `count` parameters whose names are `names`. Returns whether a parameter has no argument because of a wrong name. The call can't be resolved then.
+pub fn CheckerPtr.funTypeNamedArgs(c: check.CheckerPtr, x: syntax.CallPtr, names: arena.Row<arena.Bytes>, count: i64) -> bool needs { arena.Memory } {
+    let parameters: Vec<str> = []
+    // As in K2, one without a name has that of `FunctionN.invoke`, `p1` for the first, which may be the receiver.
+    for i in 0i64..count { parameters.push(if i < names.len() && !names.at(i).is_empty() { names.at(i).to_str() } else { "p${i + 1}" }) }
+    let arguments: Vec<str> = []
+    for i in 0i64..x.Args().len() { arguments.push(x.Name(i).to_str()) }
+    let mapped = checks.map_to_function_type(parameters, arguments, x.Trailing())
+    for i in 0..arguments.len() {
+        if arguments[i].is_empty() || x.Trailing() && i == arguments.len() - 1 { continue }
+        let at = syntax.node(x.Args().at(i.to_i64())).Pos()
+        c.refuse_invoke(at, .NamedArgument, [])
+        if mapped.problems[i] is .Some(problem) { c.refuse_invoke(at, problem, [arguments[i].clone()]) }
+    }
+    for p in 0..mapped.missing.len() { c.refuse_invoke(check.calleePos(x), .MissingArgument, [parameters[mapped.missing[p]].clone()]) }
+    !mapped.missing.is_empty()
+}

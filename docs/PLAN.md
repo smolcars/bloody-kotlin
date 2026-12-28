@@ -222,8 +222,13 @@ that returns one. None has a fix planned yet.
   crashes.
 - An inline `suspend` member that keeps a crossinline `suspend` lambda in one of
   its own: `ClassFormatError`.
-- With `@Suppress("NOT_YET_SUPPORTED_IN_INLINE")`, an inline override can inherit
-  default values. We refuse a call in its own module that uses them.
+- An inline `suspend` member of a value class has no `$$forInline` method. A caller
+  that kotlinc compiles then fails with a `VerifyError`, or never ends if the member
+  has a local `suspend` function.
+- A copy of a library's inline `suspend` function that calls its lambda among the
+  arguments of another call, as in `listOf(f(a()), b())`: if the lambda suspends, its
+  result is `COROUTINE_SUSPENDED`, or the program fails.
+- `super.f()` where `f` is an inline member: code generation fails.
 - `@Suppress("NOT_YET_SUPPORTED_LOCAL_INLINE_FUNCTION")` has an effect only on the
   local function itself and on those in it, not on a function or file around it.
 - An object in a member of a value class: `enclosingMethod` of its class throws an

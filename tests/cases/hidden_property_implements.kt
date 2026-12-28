@@ -1,5 +1,11 @@
 // A hidden property still implements an interface's, and is still delegated, copied and destructured. Only code that
-// names it doesn't find it.
+// names it doesn't find it. It can be imported, too.
+import O.imported
+
+object O {
+    @Deprecated("", level = DeprecationLevel.HIDDEN) val imported = 1
+}
+
 interface I { val x: Int }
 
 open class Base {

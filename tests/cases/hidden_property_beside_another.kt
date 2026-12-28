@@ -21,6 +21,16 @@ class OfConstructor(@Deprecated("", level = DeprecationLevel.HIDDEN) val top: In
     fun read() = top
 }
 
+class ForAll {
+    @all:Deprecated("", level = DeprecationLevel.HIDDEN) val top: Int = 1
+    fun read() = top
+}
+
+class InContext {
+    @Deprecated("", level = DeprecationLevel.HIDDEN) context(_: String) val x: Int get() = 1
+    context(_: Int) val x: Int get() = 2
+}
+
 class WithTarget {
     @property:Deprecated("", level = DeprecationLevel.HIDDEN) val top: Int = 1
     fun read() = top
@@ -41,6 +51,8 @@ fun main() {
     println(OfConstructor(5).read() + OfConstructor(5).initial)
     println(with(OfConstructor(5)) { top })
     println(WithTarget().read() + with(WithTarget()) { top })
+    println(ForAll().read() + with(ForAll()) { top })
+    println(with(1) { InContext().x })
     println(Child().read() + with(Child()) { top } + with(Grandchild()) { top })
     println((Child() as Parent).top)
     println(with(Parent()) { top })

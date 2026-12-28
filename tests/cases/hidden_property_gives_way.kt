@@ -9,7 +9,6 @@ open class A {
     @Deprecated("", level = DeprecationLevel.HIDDEN) var changed: Int = 2
     @Deprecated("", level = DeprecationLevel.HIDDEN) val ext: Int = 3
     @Deprecated("", level = DeprecationLevel.HIDDEN) val outer: Int = 4
-    @get:Deprecated("", level = DeprecationLevel.HIDDEN) val shown: Int = 5
     fun own() = "$top ${ext.length} ${this.ext.length}"
 }
 

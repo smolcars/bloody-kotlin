@@ -138,7 +138,7 @@ copied in and the solutions copied back, and a lambda is checked while its call
 is being solved.
 
 These trees keep the old rules alive, such as `ownLits` and `unhintLits` in
-`literals.blood`. `tests/cases/literals_beside_a_generic_call.kt` fails without
+`literal_retyping.blood`. `tests/cases/literals_beside_a_generic_call.kt` fails without
 them. They can go when calls and lambdas move over.
 
 ## Plan for builder inference
@@ -273,6 +273,7 @@ program shows the cause.
 | 2 | `listOf(long ?: if (yes) 1.5 else id(1))` for a `Long?`: the `1` becomes a `Long` here, but an `Int` with a function that has no overloads |
 | 2 | `two(1u + 1u, 3)` for a `two(a: T, b: T)`: accepted here |
 | 7 | `second(box, if (on) maybe(1) ?: 2 else 3L)` for a `second(Box<T>, V)` and a `Box<*>`: the `1` is an `Int` here and a `Long` in kotlinc. The captured type leaves the call to the older rules |
+| 7 | A warning about `val m: Map<Int, Any> = WeakHashMap()` calls the key an `Int`, and kotlinc an `Int?` |
 | 2 | `langID ?: deviceLanguageCode` with a right side from Java: right, but checked for null in the branch, as kotlinc does, and again after both |
 | 2 | `row[column] = 5` with a `set(Column<S>, S)` and a `set(Column<T>, E)` for an `E : Expression<S>`: ambiguous here |
 | 2 | `tag(type.kotlin)` for a `type: Class<out T>` and a `tag(KClass<T>)` |
@@ -284,6 +285,7 @@ program shows the cause.
 | 4 | `.then(comparator(names(), { it.size }, { it.time }))` |
 | 4 | `item?.let { with(it) { session.onClick() } }` for an `onClick: Session.() -> Unit` |
 | 5 | `debounce { if (it.isEmpty()) 0 else 300 }`, which has `@OverloadResolutionByLambdaReturnType` |
+| 6 | `buildList { add(2L); val y = if (size == 1) put(1) else 3L }` for a `put(E): E` of a `MutableList<E>`: the `1` is a `Long` in kotlinc |
 
 ## Has to work before calls are connected
 

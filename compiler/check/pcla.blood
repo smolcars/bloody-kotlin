@@ -1,587 +1,85 @@
+/// Keeps the check of a builder's lambda that was made while the builder's variables were unfixed, and finishes it once they are inferred: K2's partially constrained lambda analysis (PCLA).
 namespace check
+
+// Logs
 
 /// Logs for `$KC_PCLA_DEBUG`.
 pub fn pcla_log(message: str) needs { arena.Memory } {
     if check.pclaDebug.get() { disk.print(.Errors, std.bytes.of_str(message)) }
 }
 
-// pclaDump logs the variables of s, for $KC_PCLA_DEBUG.
-@overflow(wrap)
+/// Logs the variables of the system.
 pub fn SystemPtr.pclaDump(s: check.SystemPtr) needs { arena.Memory } {
-    if !s.get().ok {
-        check.pcla_log("  contradictory\n")
-    }
-    let items = s.get().errs
-    for index in 0i64..items.len() {
-        let e = items.at(index)
-        check.pcla_log("  error: ${e.msg.to_str()}\n")
-    }
-    let items = s.get().vars
-    for index in 0i64..items.len() {
-        let tv = items.at(index)
-        if tv.get().fixed {
-            let t5_ = types.VarType(tv.get().v)
-            let t6_ = s.apply(t5_)
-            check.pcla_log("  ${tv.get().v.get().Name.to_str()} := ${t6_.String().to_str()}\n")
-        } else {
-            check.pcla_log("  ${shown_types(tv.get().lower)} <: ${tv.get().v.get().Name.to_str()} <: ${shown_types(tv.get().upper)}\n")
-        }
+    if !s.get().ok { check.pcla_log("  contradictory\n") }
+    for e in s.get().errs.view() { check.pcla_log("  error: ${e.msg.to_str()}\n") }
+    for v in s.get().vars.view() {
+        let name = v.get().v.get().Name.to_str()
+        check.pcla_log(if v.get().fixed { "  $name := ${s.apply(types.VarType(v.get().v)).String().to_str()}\n" } else { "  ${shown_types(v.get().lower)} <: $name <: ${shown_types(v.get().upper)}\n" })
     }
 }
 
 priv fn shown_types(list: arena.Row<types.Type>) -> str needs { arena.Memory } { "[${std.text.join([t.String().to_str() for t in list.view()], " ")}]" }
 
-// buildShared returns the system that r shares with the calls in its
-// lambda (see build) and with the builders around and in it whose
-// variables its bounds relate to: K2's one system for them all, nothing of
-// it fixed, and the constraints of r that say something in it. A bound of
-// an outer builder's variable is one of r's that is below it too.
-@overflow(wrap)
-pub fn StubRunPtr.buildShared(r: check.StubRunPtr, saved: arena.Table<types.TypeParamSymPtr, check.StubRunPtr>) -> (check.SystemPtr, arena.Row<[types.Type; 2]>) needs { arena.Memory } {
-    let r#all: arena.Row<check.StubRunPtr> = arena.Row<check.StubRunPtr> {}
-    let walk = saved.walk()
-    while walk.next() is .Some((_, q)) {
-        if !(r#all.index_of(q, { a, b => a == b }) >= 0) {
-            r#all.push(q)
-        }
-    }
-    r#all.sort_by({ left, right => check.StubRunPtr_buildShared_f1(0, left, right) < 0 })
-    // The runs related to r: one whose variable a bound or a constraint
-    // of another has.
-    let seen = rt.Ptr.new<arena.Row<check.StubRunPtr>>(arena.Row.of<check.StubRunPtr>([r]))
-    let again = true
-    while again {
-        again = false
-        let items = r#all
-        for index in 0i64..items.len() {
-            let q = items.at(index)
-            if (!(seen.get().index_of(q, { a, b => a == b }) >= 0)) && check.StubRunPtr_buildShared_related(saved, seen, { q => check.StubRunPtr_buildShared_systems(q) }, q) {
-                let t17_ = seen.get().with(q)
-                let t18_ = true
-                seen.set(t17_)
-                again = t18_
+/// Adds a line to `$KC_PCLA_STATS`, for a position in the file being checked.
+pub fn CheckerPtr.pclaStat(c: check.CheckerPtr, kind: arena.Bytes, p: syntax.Pos, fields: arena.Row<arena.Bytes>) needs { arena.Memory } {
+    if check.pclaStats.get().is_empty() { return }
+    let lock = check.pclaStatsMu
+    lock.lock()
+    defer { lock.unlock() }
+    let line = "${kind.to_str()}\t${c.get().file.get().Path.to_str()}:${p.Line}:${p.Col}\t${arena.Bytes.join(fields, arena.text("\t")).to_str()}\n"
+    let _ = try disk.append(check.pclaStats.get().view(), line)
+}
+
+/// What the lambda `l`, one of `n` that the run checks, has that builder inference treats specially, for `$KC_PCLA_STATS`.
+pub fn CheckerPtr.pclaFeatures(c: check.CheckerPtr, l: syntax.LambdaPtr, r: check.StubRunPtr, n: i64) -> arena.Bytes needs { arena.Memory } {
+    let features = rt.Ptr.new<arena.Row<arena.Bytes>>(arena.Row<arena.Bytes> {})
+    add_feature(features, r.get().depth > 0, "nested")
+    add_feature(features, n > 1, "group")
+    add_feature(features, l.get().Anon, "anon-fun")
+    add_feature(features, !l.get().Ref.is_nil(), "ref")
+    add_feature(features, c.get().lambdaNotes.checked.has(l), "prechecked")
+    if !l.get().Body.is_nil() {
+        add_feature(features, check.endsWithCall(l.get().Body), "tail-call")
+        add_feature(features, check.endsWithBranches(l.get().Body), "tail-branches")
+        add_feature(features, check.returnsCall(l), "return-call")
+        syntax.Inspect(l.get().Body.as_node(), { n =>
+            match syntax.node(n) {
+                .LocalClass(_) => add_feature(features, true, "local-class")
+                .ObjectExpr(_) => add_feature(features, true, "object-expr")
+                .LocalFun(_) => add_feature(features, true, "local-fun")
+                .Lambda(_) => add_feature(features, true, "lambda")
+                .When(_) => add_feature(features, true, "when")
+                .For(_) => add_feature(features, true, "for")
+                .Jump(jump) => add_feature(features, jump.get().Kind == syntax.RETURN, "return")
+                .VarStmt(local) => add_feature(features, !local.get().Delegate.is_nil(), "delegate")
+                _ => {}
             }
-        }
+            true
+        })
     }
-    if seen.get().len() == 1 {
-        return r.build(saved)
-    }
-    seen.get().sort_by({ left, right => check.StubRunPtr_buildShared_f10(0, left, right) < 0 })
-    let trial = check.SystemPtr.clone_(r.get().s)
-    let items = seen.get()
-    for index in 0i64..items.len() {
-        let q = items.at(index)
-        let items = check.StubRunPtr_buildShared_systems(q)
-        for index in 0i64..items.len() {
-            let j = items.at(index)
-            if j == r.get().s || !trial.get().byVar.get(j.get().vars.at(0).get().v).is_nil() {
-                continue
-            }
-            j = check.SystemPtr.clone_(j)
-            let t23_ = arena.Row<check.Fixup> {}
-            let t24_ = arena.Row<check.InferError> {}
-            let t25_ = arena.Row<check.PendingLambda> {}
-            j.set_fixups(t23_)
-            j.set_errs(t24_)
-            j.set_lambdas(t25_)
-            trial.merge(j)
-        }
-    }
-    // A bound that is another variable of the system bounds that one
-    // too, as sub relates two variables.
-    let items = trial.get().vars.duplicate()
-    for index in 0i64..items.len() {
-        let tv = items.at(index)
-        if tv.get().fixed {
-            continue
-        }
-        let t = types.VarType(tv.get().v)
-        let items = tv.get().lower.duplicate()
-        for index in 0i64..items.len() {
-            let l = items.at(index)
-            let w = trial.unfixedVar(l)
-            if !w.is_nil() && w != tv && (!l.is_nullable) {
-                if trial.apply(l).is_not_null {
-                    trial.addUpper(w, t.Nullable())
-                    // V & Any <: tv, of V <: tv?
-                } else {
-                    trial.addUpper(w, t)
-                }
-            }
-        }
-        let items = tv.get().upper.duplicate()
-        for index in 0i64..items.len() {
-            let u = items.at(index)
-            let w = trial.unfixedVar(u)
-            if !w.is_nil() && w != tv {
-                trial.addLower(w, t)
-            }
-        }
-    }
-    let useful: arena.Row<[types.Type; 2]> = arena.Row<[types.Type; 2]> {}
-    let items = seen.get()
-    for index in 0i64..items.len() {
-        let q = items.at(index)
-        let ks = q.useful(trial)
-        if q == r {
-            useful = ks
-        }
-        for index in 0i64..ks.len() {
-            let k: [types.Type; 2] = ks.at(index)
-            trial.sub(k[0], k[1])
-        }
-    }
-    return (trial, useful)
+    add_feature(features, r.get().joined.len() > 0, "joined")
+    add_feature(features, r.get().forks.len() > 0, "forks")
+    add_feature(features, r.get().demanded, "demanded")
+    arena.Bytes.join(features.get(), arena.text(","))
 }
 
-@overflow(wrap)
-pub fn StubRunPtr_buildShared_f1(env: u32, a: check.StubRunPtr, b: check.StubRunPtr) -> i64 needs { arena.Memory } {
-    return a.get().depth - b.get().depth
+priv fn add_feature(features: rt.Ptr<arena.Row<arena.Bytes>>, is_present: bool, name: str) needs { arena.Memory } {
+    if is_present && !features.get().any_match({ known => known.is(name) }) { features.set(features.get().with(arena.Bytes.of(name))) }
 }
 
-@overflow(wrap)
-pub fn StubRunPtr_buildShared_systems(q: check.StubRunPtr) -> arena.Row<check.SystemPtr> needs { arena.Memory } {
-    let ss = arena.Row.of<check.SystemPtr>([q.get().s])
-    let items = q.get().joined
-    for index in 0i64..items.len() {
-        let j = items.at(index)
-        if j.get().ok && (!j.get().apart) && j.get().vars.len() > 0 {
-            ss.push(j)
-        }
-    }
-    return ss
-}
+// What a check leaves for later
 
-@overflow(wrap)
-pub fn StubRunPtr_buildShared_has(saved: arena.Table<types.TypeParamSymPtr, check.StubRunPtr>, q: check.StubRunPtr, seen: rt.Ptr<arena.Row<check.StubRunPtr>>, u: types.Type) -> bool needs { arena.Memory } {
-    if u.kind != .TypeVar {
-        return false
-    }
-    let o = saved.get(u.Param())
-    return !o.is_nil() && o != q && (seen.get().index_of(o, { a, b => a == b }) >= 0)
-}
-
-@overflow(wrap)
-pub fn StubRunPtr_buildShared_theirs(saved: arena.Table<types.TypeParamSymPtr, check.StubRunPtr>, q: check.StubRunPtr, seen: rt.Ptr<arena.Row<check.StubRunPtr>>, t: types.Type) -> bool needs { arena.Memory } {
-    return t.Has({ u => check.StubRunPtr_buildShared_has(saved, q, seen, u) })
-}
-
-pub fn StubRunPtr_buildShared_f4(saved: arena.Table<types.TypeParamSymPtr, check.StubRunPtr>, q: check.StubRunPtr, seen: rt.Ptr<arena.Row<check.StubRunPtr>>, t: types.Type) -> bool needs { arena.Memory } {
-    check.StubRunPtr_buildShared_theirs(saved, q, seen, t)
-}
-
-@overflow(wrap)
-pub fn StubRunPtr_buildShared_f7(saved: arena.Table<types.TypeParamSymPtr, check.StubRunPtr>, q: check.StubRunPtr, u: types.Type) -> bool needs { arena.Memory } {
-    return u.kind == .TypeVar && saved.get(u.Param()) == q
-}
-
-@overflow(wrap)
-pub fn StubRunPtr_buildShared_ours(saved: arena.Table<types.TypeParamSymPtr, check.StubRunPtr>, q: check.StubRunPtr, t: types.Type) -> bool needs { arena.Memory } {
-    return t.Has({ u => check.StubRunPtr_buildShared_f7(saved, q, u) })
-}
-
-pub fn StubRunPtr_buildShared_f6(saved: arena.Table<types.TypeParamSymPtr, check.StubRunPtr>, q: check.StubRunPtr, t: types.Type) -> bool needs { arena.Memory } {
-    check.StubRunPtr_buildShared_ours(saved, q, t)
-}
-
-@overflow(wrap)
-pub fn StubRunPtr_buildShared_f8(saved: arena.Table<types.TypeParamSymPtr, check.StubRunPtr>, q: check.StubRunPtr, seen: rt.Ptr<arena.Row<check.StubRunPtr>>, k: [types.Type; 2]) -> bool needs { arena.Memory } {
-    return check.StubRunPtr_buildShared_f4(saved, q, seen, k[0]) || check.StubRunPtr_buildShared_f4(saved, q, seen, k[1])
-}
-
-@overflow(wrap)
-pub fn StubRunPtr_buildShared_f9(saved: arena.Table<types.TypeParamSymPtr, check.StubRunPtr>, q: check.StubRunPtr, k: [types.Type; 2]) -> bool needs { arena.Memory } {
-    return check.StubRunPtr_buildShared_f6(saved, q, k[0]) || check.StubRunPtr_buildShared_f6(saved, q, k[1])
-}
-
-@overflow(wrap)
-pub fn StubRunPtr_buildShared_related(saved: arena.Table<types.TypeParamSymPtr, check.StubRunPtr>, seen: rt.Ptr<arena.Row<check.StubRunPtr>>, systems: (check.StubRunPtr) -> arena.Row<check.SystemPtr>, q: check.StubRunPtr) -> bool needs { arena.Memory } {
-    let items = systems(q)
-    for index in 0i64..items.len() {
-        let j = items.at(index)
-        let items = j.get().vars
-        for index in 0i64..items.len() {
-            let tv = items.at(index)
-            if (!tv.get().fixed) && (tv.get().lower.any_match({ item => check.StubRunPtr_buildShared_theirs(saved, q, seen, item) }) || tv.get().upper.any_match({ item => check.StubRunPtr_buildShared_theirs(saved, q, seen, item) })) {
-                return true
-            }
-        }
-    }
-    if q.get().cons.any_match({ item => check.StubRunPtr_buildShared_f8(saved, q, seen, item) }) {
-        return true
-    }
-    let items = seen.get()
-    for index in 0i64..items.len() {
-        let o = items.at(index)
-        let items = systems(o)
-        for index in 0i64..items.len() {
-            let j = items.at(index)
-            let items = j.get().vars
-            for index in 0i64..items.len() {
-                let tv = items.at(index)
-                if (!tv.get().fixed) && (tv.get().lower.any_match({ item => check.StubRunPtr_buildShared_ours(saved, q, item) }) || tv.get().upper.any_match({ item => check.StubRunPtr_buildShared_ours(saved, q, item) })) {
-                    return true
-                }
-            }
-        }
-        if o.get().cons.any_match({ item => check.StubRunPtr_buildShared_f9(saved, q, item) }) {
-            return true
-        }
-    }
-    return false
-}
-
-@overflow(wrap)
-pub fn StubRunPtr_buildShared_f10(env: u32, a: check.StubRunPtr, b: check.StubRunPtr) -> i64 needs { arena.Memory } {
-    return a.get().depth - b.get().depth
-}
-
-// inUninferredRecv reports whether a lambda being checked is one whose
-// receiver's variable its call couldn't infer (see uninferredRecv).
-@overflow(wrap)
-pub fn CheckerPtr.inUninferredRecv(c: check.CheckerPtr) -> bool needs { arena.Memory } {
-    let items = c.get().state.recvs
-    for index in 0i64..items.len() {
-        let r = items.at(index)
-        let (l, ok) = syntax.LambdaPtr.narrow(r.owner)
-        if ok {
-            if c.get().pclaState.uninferredRecv.has(l) {
-                return true
-            }
-        }
-    }
-    return false
-}
-
-
-
-// semiFix returns the type that the constraints of r so far give its
-// variable v, as K2 fixes a variable on demand
-// (semiFixCurrentResultIfTypeVariableAndReturnBinding): only one with a
-// proper constraint of its own, from those constraints alone. A variable
-// that only other variables bound isn't fixed, though fixing them would
-// give it a type. A constraint with other variables in its type
-// arguments is a proper one there, and they stay in the result: OTv of
-// constrain(ScopeOwner(Value)) is a ScopeOwner<SOT>.
-@overflow(wrap)
-pub fn StubRunPtr.semiFix(r: check.StubRunPtr, v: types.TypeParamSymPtr) -> (types.Type, bool) needs { arena.Memory } {
-    let c = r.get().s.get().c
-    let saved = c.get().pclaState.stubs
-    c.set_stubs(arena.Table<types.TypeParamSymPtr, check.StubRunPtr> {})
-    defer { c.set_stubs(saved) }
-    let (trial, _) = r.buildShared(saved)
-    let tv = trial.get().byVar.get(v)
-    if check.pclaDebug.get() {
-        check.pcla_log("PCLA ${v.get().Name.to_str()} fixed on demand in:\n")
-        trial.pclaDump()
-    }
-    if tv.is_nil() || (!trial.get().ok) || tv.get().fixed {
-        return (types.InvalidType, false)
-    }
-    let ret_: (types.Type, bool) = r.semiFixIn(trial, saved, tv, arena.Table.new<check.TvarPtr, bool>())
-    return ret_
-}
-
-// semiFixIn is semiFix for variable tv of trial, the shared system: busy
-// are the variables whose types are being found.
-@overflow(wrap)
-pub fn StubRunPtr.semiFixIn(r: check.StubRunPtr, trial: check.SystemPtr, saved: arena.Table<types.TypeParamSymPtr, check.StubRunPtr>, tv: check.TvarPtr, busy: arena.Table<check.TvarPtr, bool>) -> (types.Type, bool) needs { arena.Memory } {
-    if busy.get(tv) {
-        return (types.InvalidType, false)
-    }
-    busy.set(tv, true)
-    defer { StubRunPtr_semiFixIn_f1(0, busy, tv) }
-    // The other variables are types of their own here: placeholders,
-    // which the result has the variables for again.
-    let hide = arena.Table.new<types.TypeParamSymPtr, types.Arg>()
-    let show = arena.Table.new<types.TypeParamSymPtr, types.Arg>()
-    let back = arena.Table.new<types.TypeParamSymPtr, check.TvarPtr>()
-    let items = trial.get().vars
-    for index in 0i64..items.len() {
-        let o = items.at(index)
-        if o != tv && (!o.get().fixed) {
-            let p = types.TypeParamSymPtr.new_(types.TypeParamSym { Name: o.get().v.get().Name })
-            let t8_ = types.ParamType(p)
-            hide.set(o.get().v, types.Arg { T: t8_ })
-            show.set(p, types.Arg { T: types.VarType(o.get().v) })
-            back.set(p, o)
-        }
-    }
-    let m = check.newSystem(r.get().s.get().c)
-    let mv = check.TvarPtr.new_(check.Tvar { v: tv.get().v, pos: tv.get().pos, flexNull: tv.get().flexNull })
-    let t9_ = arena.Row.of<check.TvarPtr>([mv])
-    let t10_ = { let t11_ = arena.Table.with_room<types.TypeParamSymPtr, check.TvarPtr>(1)
-t11_.set(tv.get().v, mv)
-t11_ }
-    m.set_vars(t9_)
-    m.set_byVar(t10_)
-    // What bounds a variable that bounds v bounds v too, as K2's
-    // incorporation has it: the literal of F, for A(1)'s A<T, F> that is
-    // an A<X, Y>, is Y's.
-    let seen = arena.Table.new<check.TvarPtr, bool>()
-    check.StubRunPtr_semiFixIn_step(seen, mv, trial, { t => check.StubRunPtr_semiFixIn_other(trial, t) }, hide, tv, { t => check.StubRunPtr_semiFixIn_plain(t) })
-    seen.clear()
-    check.StubRunPtr_semiFixIn_step2(seen, trial, { t => check.StubRunPtr_semiFixIn_other(trial, t) }, hide, mv, tv, { t => check.StubRunPtr_semiFixIn_plain(t) })
-    if mv.get().lower.len() == 0 && mv.get().upper.len() == 0 && mv.get().lits.len() == 0 {
-        return (types.InvalidType, false)
-    }
-    let (val, ok) = r.properFix(mv, back)
-    if ok {
-        m.set_vals({ let t18_ = arena.Table.with_room<types.TypeParamSymPtr, types.Arg>(1)
-t18_.set(tv.get().v, types.Arg { T: val })
-t18_ })
-    } else {
-        m.fix(mv)
-    }
-    let val = m.get().vals.get(tv.get().v).T
-    if (!m.get().ok) || m.get().errs.len() > 0 || val.kind == .Invalid || val.HasVars() {
-        return (types.InvalidType, false)
-    }
-    // A variable in the result that isn't a builder's, as K of Data(1)
-    // for T's Data<K>, which nothing fixes on demand later, is fixed
-    // here, the same way.
-    let ok = rt.Ptr.new<bool>(true)
-    let _ = val.Has({ u => check.StubRunPtr_semiFixIn_has(back, saved, r, trial, busy, show, ok, u) })
-    if !ok.get() {
-        return (types.InvalidType, false)
-    }
-    return (types.Subst_Apply(show, val), true)
-}
-
-@overflow(wrap)
-pub fn StubRunPtr_semiFixIn_f1(env: u32, a0: arena.Table<check.TvarPtr, bool>, a1: check.TvarPtr) needs { arena.Memory } {
-    a0.remove(a1)
-}
-
-/// `t` as of a variable's type `v` says of the variable: nullable, of a platform type, or not null.
-@overflow(wrap)
-pub fn nullable_like(v: types.Type, t: types.Type) -> types.Type needs { arena.Memory } {
-    let t = t
-    if v.is_platform {
-        if !t.is_nullable {
-            t = t.Platform()
-        }
-    } else if v.is_nullable {
-        t = t.Nullable()
-    } else if v.is_not_null {
-        t = t.NonNull()
-    }
-    return t
-}
-
-@overflow(wrap)
-pub fn StubRunPtr_semiFixIn_plain(t: types.Type) -> types.Type {
-    return t
-}
-
-@overflow(wrap)
-pub fn StubRunPtr_semiFixIn_other(trial: check.SystemPtr, t: types.Type) -> check.TvarPtr needs { arena.Memory } {
-    if t.kind != .TypeVar {
-        return check.TvarPtr {}
-    }
-    let t12_ = t.Param()
-    let w = trial.get().byVar.get(t12_)
-    if !w.is_nil() && (!w.get().fixed) {
-        return w
-    }
-    return check.TvarPtr {}
-}
-
-@overflow(wrap)
-pub fn StubRunPtr_semiFixIn_as(r#as: (types.Type) -> types.Type, l: types.TypePtr, t: types.Type) -> types.Type needs { arena.Memory } {
-    return r#as(check.nullable_like(l.get(), t))
-}
-
-@overflow(wrap)
-pub fn StubRunPtr_semiFixIn_step(seen: arena.Table<check.TvarPtr, bool>, mv: check.TvarPtr, trial: check.SystemPtr, other: (types.Type) -> check.TvarPtr, hide: arena.Table<types.TypeParamSymPtr, types.Arg>, o: check.TvarPtr, r#as: (types.Type) -> types.Type) needs { arena.Memory } {
-    if seen.get(o) {
-        return
-    }
-    seen.set(o, true)
-    mv.set_lits(mv.get().lits.with_all(o.get().lits))
-    let items = o.get().lower
-    for index in 0i64..items.len() {
-        let l = types.TypePtr.new_(items.at(index))
-        l.set_(trial.apply(l.get()))
-        let w = other(l.get())
-        if !w.is_nil() {
-            check.StubRunPtr_semiFixIn_step(seen, mv, trial, other, hide, w, { t => check.StubRunPtr_semiFixIn_as(r#as, l, t) })
-        } else {
-            l.set_(r#as(types.Subst_Apply(hide, l.get())))
-            if l.get().kind != .TypeVar && (!(mv.get().lower.index_of(l.get(), { a, b => types.Type.same(a, b) }) >= 0)) {
-                mv.set_lower(mv.get().lower.with(l.get()))
-            }
-        }
-    }
-}
-
-@overflow(wrap)
-pub fn StubRunPtr_semiFixIn_as2(r#as: (types.Type) -> types.Type, u: types.TypePtr, t: types.Type) -> types.Type needs { arena.Memory } {
-    return r#as(check.nullable_like(u.get(), t))
-}
-
-@overflow(wrap)
-pub fn StubRunPtr_semiFixIn_step2(seen: arena.Table<check.TvarPtr, bool>, trial: check.SystemPtr, other: (types.Type) -> check.TvarPtr, hide: arena.Table<types.TypeParamSymPtr, types.Arg>, mv: check.TvarPtr, o: check.TvarPtr, r#as: (types.Type) -> types.Type) needs { arena.Memory } {
-    if seen.get(o) {
-        return
-    }
-    seen.set(o, true)
-    let items = o.get().upper
-    for index in 0i64..items.len() {
-        let u = types.TypePtr.new_(items.at(index))
-        if (o.get().declUp.index_of(u.get(), { a, b => types.Type.same(a, b) }) >= 0) {
-            continue
-        }
-        u.set_(trial.apply(u.get()))
-        let w = other(u.get())
-        if !w.is_nil() {
-            check.StubRunPtr_semiFixIn_step2(seen, trial, other, hide, mv, w, { t => check.StubRunPtr_semiFixIn_as2(r#as, u, t) })
-        } else {
-            u.set_(r#as(types.Subst_Apply(hide, u.get())))
-            if u.get().kind != .TypeVar && (!(mv.get().upper.index_of(u.get(), { a, b => types.Type.same(a, b) }) >= 0)) {
-                mv.set_upper(mv.get().upper.with(u.get()))
-            }
-        }
-    }
-}
-
-@overflow(wrap)
-pub fn StubRunPtr_semiFixIn_has(back: arena.Table<types.TypeParamSymPtr, check.TvarPtr>, saved: arena.Table<types.TypeParamSymPtr, check.StubRunPtr>, r: check.StubRunPtr, trial: check.SystemPtr, busy: arena.Table<check.TvarPtr, bool>, show: arena.Table<types.TypeParamSymPtr, types.Arg>, ok: rt.Ptr<bool>, u: types.Type) -> bool needs { arena.Memory } {
-    if u.kind != .TypeParam {
-        return false
-    }
-    let o = back.get(u.Param())
-    if !o.is_nil() && saved.get(o.get().v).is_nil() {
-        let (t, fixed) = r.semiFixIn(trial, saved, o, busy)
-        if fixed {
-            show.set(u.Param(), types.Arg { T: t })
-        } else {
-            ok.set(false)
-        }
-    }
-    return false
-}
-
-// properFix returns the type that the proper lower bounds of mv, those
-// without the placeholders of back for the other variables, fix it to,
-// if it has others and each may be a subtype of that type whatever the
-// variables are. That is K2's, whose common supertype takes such a
-// variable for any type: V of getOrPut(42) { mutableSetOf() } after
-// put(0, set) in buildMap { } is set's MutableSet<String>, not a
-// MutableSet<out Any?> of it and mutableSetOf's MutableSet<T>.
-@overflow(wrap)
-pub fn StubRunPtr.properFix(r: check.StubRunPtr, mv: check.TvarPtr, back: arena.Table<types.TypeParamSymPtr, check.TvarPtr>) -> (types.Type, bool) needs { arena.Memory } {
-    let proper: arena.Row<types.Type> = arena.Row<types.Type> {}
-    let others: arena.Row<types.Type> = arena.Row<types.Type> {}
-    let items = mv.get().lower
-    for index in 0i64..items.len() {
-        let l = items.at(index)
-        if check.StubRunPtr_properFix_held(back, l) {
-            others.push(l)
-        } else {
-            proper.push(l)
-        }
-    }
-    if proper.len() == 0 || others.len() == 0 || mv.get().lits.len() > 0 {
-        return (types.InvalidType, false)
-    }
-    let c = r.get().s.get().c
-    let m = check.newSystem(c)
-    let pv = check.TvarPtr.new_(check.Tvar { v: mv.get().v, pos: mv.get().pos, flexNull: mv.get().flexNull, lower: proper, upper: mv.get().upper })
-    let t3_ = arena.Row.of<check.TvarPtr>([pv])
-    let t4_ = { let t5_ = arena.Table.with_room<types.TypeParamSymPtr, check.TvarPtr>(1)
-t5_.set(mv.get().v, pv)
-t5_ }
-    m.set_vars(t3_)
-    m.set_byVar(t4_)
-    m.fix(pv)
-    let val = m.get().vals.get(mv.get().v).T
-    if (!m.get().ok) || m.get().errs.len() > 0 || val.kind == .Invalid || val.HasVars() || check.StubRunPtr_properFix_held(back, val) {
-        return (types.InvalidType, false)
-    }
-    for index in 0i64..others.len() {
-        let l = others.at(index)
-        let ps = rt.Ptr.new<arena.Row<types.TypeParamSymPtr>>(arena.Row<types.TypeParamSymPtr> {})
-        let _ = l.Has({ u => check.StubRunPtr_properFix_has(back, ps, u) })
-        let q = check.newSystem(c)
-        q.sub(types.Subst_Apply(q.fresh(ps.get(), arena.Table<types.TypeParamSymPtr, types.Arg> {}, mv.get().pos), l), val)
-        if !q.get().ok {
-            return (types.InvalidType, false)
-        }
-    }
-    return (val, true)
-}
-
-@overflow(wrap)
-pub fn StubRunPtr_properFix_f2(back: arena.Table<types.TypeParamSymPtr, check.TvarPtr>, u: types.Type) -> bool needs { arena.Memory } {
-    return u.kind == .TypeParam && !back.get(u.Param()).is_nil()
-}
-
-@overflow(wrap)
-pub fn StubRunPtr_properFix_held(back: arena.Table<types.TypeParamSymPtr, check.TvarPtr>, t: types.Type) -> bool needs { arena.Memory } {
-    return t.Has({ u => check.StubRunPtr_properFix_f2(back, u) })
-}
-
-@overflow(wrap)
-pub fn StubRunPtr_properFix_has(back: arena.Table<types.TypeParamSymPtr, check.TvarPtr>, ps: rt.Ptr<arena.Row<types.TypeParamSymPtr>>, u: types.Type) -> bool needs { arena.Memory } {
-    if (u.kind == .TypeParam && !back.get(u.Param()).is_nil() && { let t8_ = u.Param(); (!(ps.get().index_of(t8_, { a, b => a == b }) >= 0)) }) {
-        let t9_ = u.Param()
-        ps.set(ps.get().with(t9_))
-    }
-    return false
-}
-
-// pclaRun returns the innermost run whose lambda is being checked, if
-// any.
-@overflow(wrap)
+/// The innermost run whose lambda is being checked, if any.
 pub fn CheckerPtr.pclaRun(c: check.CheckerPtr) -> check.StubRunPtr needs { arena.Memory } {
-    let n = c.get().pclaState.pclaRuns.len()
-    if n > 0 {
-        return c.get().pclaState.pclaRuns.at(n - 1)
-    }
-    return check.StubRunPtr {}
+    let runs = c.get().pclaState.pclaRuns
+    if runs.len() > 0 { runs.at(runs.len() - 1) } else { check.StubRunPtr {} }
 }
 
-// completePostponed fixes the variables of s that have a proper
-// constraint, as K2 completes a postponed call (PCLA_POSTPONED_CALL): the
-// others are left to the builder's call, without an error.
-@overflow(wrap)
-pub fn SystemPtr.completePostponed(s: check.SystemPtr) needs { arena.Memory } {
-    loop {
-        let pick: check.TvarPtr = check.TvarPtr {}
-        let best = -1i64
-        let items = s.get().vars
-        for index in 0i64..items.len() {
-            let tv = items.at(index)
-            if tv.get().fixed {
-                continue
-            }
-            let r = s.readiness(tv)
-            if (r & 4096) != 0 && r > best {
-                let t3_ = tv
-                let t4_ = r
-                pick = t3_
-                best = t4_
-            }
-        }
-        if pick.is_nil() {
-            return
-        }
-        s.fix(pick)
-    }
-}
-
-// pclaPostpone records s, the system of a call or another expression
-// that finished in a builder's lambda being checked: its fixups, which
-// ran with the builder's variables unfixed, run again once they are
-// inferred (see pclaCommit), as K2 completes a postponed call with the
-// builder's.
-@overflow(wrap)
+/// Records the system of a call or another expression that finished in a builder's lambda being checked. Its fixups ran with the builder's variables unfixed, and run again once they are inferred (see `pclaCommit`),
+/// as K2 completes a postponed call with the builder's.
 pub fn CheckerPtr.pclaPostpone(c: check.CheckerPtr, s: check.SystemPtr) needs { arena.Memory } {
-    let r = c.pclaRun()
-    if !r.is_nil() && s.get().fixups.len() > 0 {
-        r.set_postponed(r.get().postponed.with(s))
-    }
+    let run = c.pclaRun()
+    if !run.is_nil() && s.get().fixups.len() > 0 { run.set_postponed(run.get().postponed.with(s)) }
 }
 
 /// What is checked again once the variables of the builder's lambda being checked are inferred, if
@@ -597,6 +95,11 @@ pub enum Recheck {
     Uninferred { stubs: arena.Row<types.TypeParamSymPtr>, pos: syntax.Pos, name: arena.Bytes }
 }
 
+pub fn CheckerPtr.pclaDefer(c: check.CheckerPtr, what: Recheck) needs { arena.Memory } {
+    let run = c.pclaRun()
+    if !run.is_nil() { run.set_defers(run.get().defers.with(what)) }
+}
+
 /// `sub` has the types that the variables were inferred as.
 priv fn CheckerPtr.check_again(c: check.CheckerPtr, what: Recheck, sub: arena.Table<types.TypeParamSymPtr, types.Arg>) needs { arena.Memory } {
     match what {
@@ -604,7 +107,7 @@ priv fn CheckerPtr.check_again(c: check.CheckerPtr, what: Recheck, sub: arena.Ta
             // The errors were reported with the types as they are written.
             let n = c.get().diagnostics.errs.len()
             let saved = c.get().state
-            check.pclaResetBridges(d)
+            forget_bridges(d)
             c.inClass(d.get().Sym)
             c.checkInheritance(d)
             c.set_state(saved)
@@ -617,687 +120,79 @@ priv fn CheckerPtr.check_again(c: check.CheckerPtr, what: Recheck, sub: arena.Ta
             c.impossibleIs(x.get().exprBase.P, types.Subst_Apply(sub, declared), types.Subst_Apply(sub, known), x.get().Target, x.get().Not)
         }
         .Uninferred { stubs, pos, name } => {
-            if stubs.any_match({ stub => { let (inferred, ok) = sub.read(stub); ok && inferred.T.kind == .Invalid } }) {
-                c.report(pos, "CANNOT_INFER_PARAMETER_TYPE", "cannot infer type for type parameter '${name.to_str()}'. Specify it explicitly.")
-            }
+            if stubs.any_match({ stub => is_left_uninferred(stub, sub) }) { c.refuse(pos, checks.UNINFERRED_TYPE_PARAMETER, [name.to_str()]) }
         }
     }
 }
 
-pub fn CheckerPtr.pclaDefer(c: check.CheckerPtr, what: Recheck) needs { arena.Memory } {
-    let r = c.pclaRun()
-    if !r.is_nil() {
-        r.set_defers(r.get().defers.with(what))
-    }
-}
+/// Whether the inference ended without a type for the variable.
+priv fn is_left_uninferred(v: types.TypeParamSymPtr, inferred: arena.Table<types.TypeParamSymPtr, types.Arg>) -> bool needs { arena.Memory } { inferred.find(v) is .Some(a) && a.T.kind == .Invalid }
 
-// standalone returns x, an expression whose type is inferred from it
-// alone: the initializer of a property or local declared without a type,
-// an inferred function's body, a receiver, an operator's too, a when's
-// subject, a statement, a lambda's last expression or a part of a string
-// template, but not an argument, whose inference K2 completes with its
-// call's. If it is an elvis, elvisHint applies to it.
-@overflow(wrap)
-pub fn CheckerPtr.standalone(c: check.CheckerPtr, x: syntax.Node) -> syntax.Node needs { arena.Memory } {
-    let (t1_, _) = syntax.BinaryPtr.narrow(x)
-    c.set_elvisFull(t1_)
-    return x
-}
-
-// pclaOpenClass reports whether a type of class d's symbol has a
-// variable of a builder whose lambda is being checked.
-@overflow(wrap)
+/// Whether a type of the class's symbol has a variable of a builder whose lambda is being checked.
 pub fn pclaOpenClass(d: syntax.ClassDeclPtr) -> bool needs { arena.Memory } {
-    if d.get().Sym.is_nil() {
-        return false
-    }
+    if d.get().Sym.is_nil() { return false }
     let writer = TypeWriter.new(arena.Table<types.TypeParamSymPtr, types.Arg> {})
     writer.class(d.get().Sym)
-    return writer.open.get().len() > 0
+    writer.open.get().len() > 0
 }
 
-// pclaResetBridges forgets the bridges that checkInheritance recorded
-// for class d's members, for it to record them again.
-@overflow(wrap)
-pub fn pclaResetBridges(d: syntax.ClassDeclPtr) needs { arena.Memory } {
-    let items = d.get().Members
-    for index in 0i64..items.len() {
-        let m = items.at(index)
-        match syntax.node(m) {
-            .FunDecl(m) => {
-                check.pclaResetBridges_f1(m.get().Sym)
-            }
-            .PropDecl(m) => {
-                if !m.get().Getter.is_nil() {
-                    check.pclaResetBridges_f1(m.get().Getter.get().Sym)
-                }
-                if !m.get().Setter.is_nil() {
-                    check.pclaResetBridges_f1(m.get().Setter.get().Sym)
-                }
-                if !m.get().Sym.is_nil() && m.get().Recv.is_nil() {
-                    let t7_ = m.get().Sym
-                    let t8_ = m.get().Sym
-                    let t9_ = arena.Row<arena.Bytes> {}
-                    let t10_ = arena.Row<arena.Bytes> {}
-                    t7_.set_Bridges(t9_)
-                    t8_.set_SetterBridges(t10_)
-                    t8_.set_BridgeOf(arena.Table<arena.Bytes, types.FunSymPtr> {})
-                }
+/// Forgets the bridges that `checkInheritance` recorded for the members of the class, for it to record them again.
+priv fn forget_bridges(d: syntax.ClassDeclPtr) needs { arena.Memory } {
+    for member in d.get().Members.view() {
+        match syntax.node(member) {
+            .FunDecl(f) => forget_function_bridges(f.get().Sym)
+            .PropDecl(p) => {
+                if !p.get().Getter.is_nil() { forget_function_bridges(p.get().Getter.get().Sym) }
+                if !p.get().Setter.is_nil() { forget_function_bridges(p.get().Setter.get().Sym) }
+                if p.get().Recv.is_nil() { forget_property_bridges(p.get().Sym) }
             }
             _ => {}
         }
     }
-    let items = d.get().CtorParams
-    for index in 0i64..items.len() {
-        let p = items.at(index)
-        if !p.get().PropSym.is_nil() {
-            let t13_ = p.get().PropSym
-            let t14_ = p.get().PropSym
-            let t15_ = arena.Row<arena.Bytes> {}
-            let t16_ = arena.Row<arena.Bytes> {}
-            t13_.set_Bridges(t15_)
-            t14_.set_SetterBridges(t16_)
-            t14_.set_BridgeOf(arena.Table<arena.Bytes, types.FunSymPtr> {})
-        }
-    }
+    for p in d.get().CtorParams.view() { forget_property_bridges(p.get().PropSym) }
     d.set_InheritedBridges(arena.Row<syntax.InheritedBridge> {})
 }
 
-@overflow(wrap)
-pub fn pclaResetBridges_f1(f: types.FunSymPtr) needs { arena.Memory } {
-    if !f.is_nil() {
-        let t1_ = arena.Row<arena.Bytes> {}
-        let t2_ = arena.Table<arena.Bytes, types.FunSymPtr> {}
-        let t3_ = arena.Row<arena.Bytes> {}
-        f.set_Bridges(t1_)
-        f.set_BridgeOf(t2_)
-        f.set_BoxingBridges(t3_)
-    }
+priv fn forget_function_bridges(f: types.FunSymPtr) needs { arena.Memory } {
+    if f.is_nil() { return }
+    f.set_Bridges(arena.Row<arena.Bytes> {})
+    f.set_BridgeOf(arena.Table<arena.Bytes, types.FunSymPtr> {})
+    f.set_BoxingBridges(arena.Row<arena.Bytes> {})
 }
 
-// elvisHint gives the variables of params, the parameter types of a
-// lambda of the call with system s, that nothing bounds the type that the
-// right side of the elvis the call is on the left of gives its result:
-// K2's elvis(x: K?, y: K) fixes K from the right side first, and the
-// call's variables from it, before the lambda is analyzed, with its
-// parameter types known. T of val x = foo { it.length } ?: "" for
-// fun <T : Any> foo(f: (T) -> Unit): T? is String. Only where the elvis
-// is completed on its own: as an argument, println(foo { it.length } ?:
-// ""), K2 analyzes the lambda before K is fixed, with T its bound, Any.
-@overflow(wrap)
-pub fn CheckerPtr.elvisHint(c: check.CheckerPtr, s: check.SystemPtr, params: arena.Row<types.Type>) needs { arena.Memory } {
-    if s.get().elvisWant.is_nil() {
-        return
-    }
-    let ret = s.get().elvisRet
-    let want = s.get().elvisWant
-    s.set_elvisWant(arena.Row<syntax.Node> {})
-    if c.stubVars(s, params, arena.Row<types.TypeParamSymPtr> {}).len() == 0 {
-        return
-    }
-    let (yt, ok) = c.elvisRightType(want)
-    if !ok {
-        return
-    }
-    yt = check.starsBounded(yt).Nullable()
-    let trial = check.SystemPtr.clone_(s)
-    trial.sub(ret, yt)
-    if trial.get().ok {
-        s.sub(ret, yt)
-    }
+priv fn forget_property_bridges(p: types.VarSymPtr) needs { arena.Memory } {
+    if p.is_nil() { return }
+    p.set_Bridges(arena.Row<arena.Bytes> {})
+    p.set_SetterBridges(arena.Row<arena.Bytes> {})
+    p.set_BridgeOf(arena.Table<arena.Bytes, types.FunSymPtr> {})
 }
 
-// hasLower reports whether the constraints of r so far give its variable
-// v a lower bound, a proper one or not.
-@overflow(wrap)
-pub fn StubRunPtr.hasLower(r: check.StubRunPtr, v: types.TypeParamSymPtr) -> bool needs { arena.Memory } {
-    let c = r.get().s.get().c
-    let saved = c.get().pclaState.stubs
-    c.set_stubs(arena.Table<types.TypeParamSymPtr, check.StubRunPtr> {})
-    defer { c.set_stubs(saved) }
-    let (trial, _) = r.buildShared(saved)
-    let tv = trial.get().byVar.get(v)
-    return !tv.is_nil() && (tv.get().lower.len() > 0 || tv.get().lits.len() > 0)
-}
+// Whether a check can be kept
 
-// pclaCommit keeps the check of lambda l that run r kept, if it can: l,
-// an argument of the call with system s, whose variables in l's
-// parameter types are fixed, isn't checked again. w is what a check now
-// would check l against, params its parameter types and ret its result
-// type. The types the check gave the tree are written with what the
-// variables were inferred as (see pclaWrite), and the fixups of the
-// systems that finished in l run again, with them. It returns the type
-// of l's body, or false if r kept no check of l.
-@overflow(wrap)
-pub fn CheckerPtr.pclaCommit(c: check.CheckerPtr, s: check.SystemPtr, r: check.StubRunPtr, l: syntax.LambdaPtr, w: check.LambdaWant, ret: types.Type, params: arena.Row<types.Type>) -> (types.Type, bool) needs { arena.Memory } {
-    let ki = r.get().checks.find_index({ item => check.CheckerPtr_pclaCommit_f1(l, item) })
-    if ki < 0 {
-        return (types.InvalidType, false)
-    }
-    let k = r.get().checks.at(ki)
-    // The check is the lambda's only one: what the commit can't finish
-    // is reported, not checked again.
-    if k.w.params.len() != params.len() {
-        return check.CheckerPtr_pclaCommit_fail(c, l, k, r, arena.text("params"))
-    }
-    let why = check.pclaScan(l)
-    if !why.is_empty() {
-        return check.CheckerPtr_pclaCommit_fail(c, l, k, r, why)
-    }
-    // What the variables were inferred as: the builder's in the call's
-    // system, and those of the calls in the lambda in the shared one.
-    let sub = arena.Table.new<types.TypeParamSymPtr, types.Arg>()
-    let items = r.get().vars
-    for index in 0i64..items.len() {
-        let v = items.at(index)
-        let tv = s.get().byVar.get(v)
-        if !tv.is_nil() && tv.get().fixed {
-            let a = s.get().vals.get(v)
-            if (!types.Type.HasVars(a.T)) && (a.T.kind != .Invalid || r.get().solved.is_nil()) {
-                sub.set(v, a)
-            }
-        }
-    }
-    let items = r.get().extra
-    for index in 0i64..items.len() {
-        let v = items.at(index)
-        if r.get().solved.is_nil() {
-            // The constraints disagree: the calls' own bounds give
-            // their variables (see pclaComplete).
-            break
-        }
-        let tv = r.get().solved.get().byVar.get(v)
-        if !tv.is_nil() && tv.get().fixed {
-            let a = r.get().solved.get().vals.get(v)
-            if (!types.Type.HasVars(a.T)) && a.T.kind != .Invalid {
-                sub.set(v, a)
-            }
-        }
-    }
-    // A variable that the call's system gave a type with a variable of
-    // a builder around, which was since fixed on demand (see
-    // demandStubs), or is the builder's to infer, is what the parameter
-    // type now has in its place.
-    let items = k.w.params
-    for i in 0i64..items.len() {
-        let p = items.at(i)
-        let t13_ = types.Subst_Apply(sub, p)
-        check.CheckerPtr_pclaCommit_step(sub, r, t13_, params.at(i))
-    }
-    // And those of the lambdas in l that left theirs to this one.
-    {
-        let i = r.get().subs.len() - 1
-        while i >= 0 {
-            let walk = r.get().subs.at(i).walk()
-            while walk.next() is .Some((v, a)) {
-                let a = a
-                if !sub.has(v) {
-                    a.T = types.Subst_Apply(sub, a.T)
-                    sub.set(v, a)
-                }
-            }
-            i -= 1
-        }
-    }
-    let items = k.w.params
-    for i in 0i64..items.len() {
-        let p = items.at(i)
-        if !types.Type.same(types.Subst_Apply(sub, p), params.at(i)) {
-            let t17_ = p.String()
-            let t18_ = types.Subst_Apply(sub, p)
-            let t19_ = t18_.String()
-            let t20_ = params.at(i).String()
-            c.pclaStat(arena.text("params-differ"), l.get().exprBase.P, arena.Row.of<arena.Bytes>([t17_, t19_, t20_]))
-            return check.CheckerPtr_pclaCommit_fail(c, l, k, r, arena.text("params"))
-        }
-    }
-    if arena.Row.any_match(sub.values(), { item => check.CheckerPtr_pclaCommit_f8(item) }) {
-        // A variable of a builder around isn't inferred yet: its commit
-        // completes this check with its own.
-        let o = c.pclaRun()
-        let walk = sub.walk()
-        while walk.next() is .Some((_, a)) {
-            if o.is_nil() || types.Type.Has(a.T, { u => check.CheckerPtr_pclaCommit_has(c, u) }) {
-                return check.CheckerPtr_pclaCommit_fail(c, l, k, r, arena.text("open"))
-            }
-        }
-        let _ = check.pclaWrite(l.as_node(), sub)
-        o.set_subs(o.get().subs.with_all(r.get().subs).with(sub))
-        o.set_handed(o.get().handed.with_all(r.get().handed).with_all(r.get().vars).with_all(r.get().extra))
-        c.pclaStat(arena.text("commit"), l.get().exprBase.P, arena.Row.of<arena.Bytes>([arena.text("handed")]))
-        check.CheckerPtr_pclaCommit_keep(c, k, r, l)
-        return (types.Subst_Apply(sub, k.bt), true)
-    }
-    let n = c.get().diagnostics.errs.len()
-    // The types first: a fixup reads those of the nodes it checks.
-    let live = check.pclaWrite(l.as_node(), sub)
-    let savedSub = c.get().pclaState.pclaSub
-    let savedLive = c.get().pclaState.pclaLive
-    let t27_ = sub
-    let t28_ = live
-    c.set_pclaSub(t27_)
-    c.set_pclaLive(t28_)
-    // A call whose variable is bounded by one of another's, as flatMap's
-    // R by the L of the listOf(it) in its lambda, completes after it,
-    // with what its completion inferred.
-    let pending = rt.Ptr.new<arena.Row<check.SystemPtr>>(k.postponed.duplicate())
-    let completed = c.get().diagnostics.errs.len()
-    while pending.get().len() > 0 {
-        let i = pending.get().find_index({ item => check.CheckerPtr_pclaCommit_f16(sub, pending, item) })
-        if i < 0 {
-            i = 0
-        }
-        let q = pending.get().at(i)
-        pending.set(arena.Row.erase(pending.get(), i, i + 1))
-        q.pclaComplete(sub)
-        let items = q.get().vars
-        for index in 0i64..items.len() {
-            let tv = items.at(index)
-            if sub.has(tv.get().v) || (!tv.get().fixed) {
-                continue
-            }
-            if q.get().vals.find(tv.get().v) is .Some(a) && (!types.Subst_Apply(sub, a.T).HasVars()) {
-                let a = a
-                a.T = types.Subst_Apply(sub, a.T)
-                sub.set(tv.get().v, a)
-            }
-        }
-    }
-    if r.get().recvEq.len() > 0 {
-        // The calls whose constraints the receiver's contradicts keep
-        // what they gave, as in K2, which reports the contradiction at
-        // the receiver's call only.
-        c.set_errs(c.get().diagnostics.errs.sub(0, completed))
-    }
-    let t35_ = savedSub
-    let t36_ = savedLive
-    c.set_pclaSub(t35_)
-    c.set_pclaLive(t36_)
-    let _ = check.pclaWrite(l.as_node(), sub)
-    let items = k.defers
-    for index in 0i64..items.len() {
-        let f = items.at(index)
-        c.check_again(f, sub)
-    }
-    // What the checks of type checks and casts knew of their operands,
-    // for the warnings about them.
-    let walk = live.walk()
-    while walk.next() is .Some((n, _)) {
-        if c.get().warnNotes.typeFacts.find(n) is .Some(f) {
-            let f = f
-            f.orig = types.Subst_Apply(sub, f.orig)
-            f.casts = f.casts.duplicate()
-            let items = f.casts
-            for i in 0i64..items.len() {
-                let t = items.at(i)
-                f.casts.set(i, types.Subst_Apply(sub, t))
-            }
-            c.get().warnNotes.typeFacts.set(n, f)
-        }
-    }
-    // A variable that nothing inferred: as in K2, where the builder's
-    // own variables weren't either, the calls in the lambda reported
-    // theirs, and the synthetic ones, as an elvis's K, are left
-    // uninferred; else the check can't be kept.
-    let uninferred = r.get().vars.any_match({ item => check.CheckerPtr_pclaCommit_f17(sub, item) })
-    let rewrite = rt.Ptr.new<bool>(false)
-    let items = check.pclaLeft(l.as_node())
-    for index in 0i64..items.len() {
-        let t = items.at(index)
-        if !t.Has({ u => r.infers_or_passes(u) }) {
-            continue
-        }
-        if (!uninferred) || c.get().diagnostics.errs.len() == n {
-            c.set_errs(c.get().diagnostics.errs.sub(0, n))
-            return check.CheckerPtr_pclaCommit_fail(c, l, k, r, arena.text("open"))
-        }
-        let _ = t.Has({ u => check.CheckerPtr_pclaCommit_f18(sub, r, rewrite, u) })
-    }
-    if rewrite.get() {
-        let _ = check.pclaWrite(l.as_node(), sub)
-    }
-    // As in K2, the calls of extensions on the receiver after an
-    // call that failed the shared system (see pclaFailedCall) are
-    // inapplicable.
-    let at = r.get().failed
-    if at.Line > 0 {
-        let items = c.get().pclaState.pclaPoisoned.get(l)
-        for index in 0i64..items.len() {
-            let x = items.at(index)
-            if (x.p.Line > at.Line || (x.p.Line == at.Line && x.p.Col > at.Col)) && types.Subst_Apply(sub, x.t).Has({ u => check.CheckerPtr_pclaCommit_f19(u) }) {
-                c.report(x.p, "UNRESOLVED_REFERENCE_WRONG_RECEIVER", "unresolved reference: ${x.name.to_str()}: no candidate takes the receiver, whose builder's type arguments can't be inferred")
-            }
-        }
-    }
-    c.get().pclaState.pclaPoisoned.remove(l)
-    // An error that a value of a variable that nothing inferred caused
-    // isn't reported: that the variable isn't inferred is.
-    k.errs = k.errs.remove_matching({ item => check.CheckerPtr_pclaCommit_f20(c, sub, item) })
-    // An error that the fixups find again is the check's own.
-    let late = c.get().diagnostics.errs.from(n)
-    c.set_errs(c.get().diagnostics.errs.clipped_part(0, n))
-    for index in 0i64..late.len() {
-        let e = late.at(index)
-        if (!k.errs.any_match({ item => check.CheckerPtr_pclaCommit_f23(e, item) })) && (!arena.Row.any_match(c.get().diagnostics.errs.from(n), { item => check.CheckerPtr_pclaCommit_f22(e, item) })) {
-            c.set_errs(c.get().diagnostics.errs.with(e))
-        }
-    }
-    if c.get().diagnostics.errs.len() > n {
-        c.pclaStat(arena.text("commit-errors"), l.get().exprBase.P, arena.Row.of<arena.Bytes>([c.get().diagnostics.errs.at(n).get().Msg]))
-    }
-    c.pclaReword(k.errs, sub)
-    c.pclaStat(arena.text("commit"), l.get().exprBase.P, arena.Row<arena.Bytes> {})
-    check.CheckerPtr_pclaCommit_keep(c, k, r, l)
-    return (types.Subst_Apply(sub, k.bt), true)
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_pclaCommit_f1(l: syntax.LambdaPtr, k: check.PclaCheck) -> bool {
-    return k.l == l
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_pclaCommit_f3(l: syntax.LambdaPtr, k: check.PclaCheck) -> bool {
-    return k.l == l
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_pclaCommit_fail(c: check.CheckerPtr, l: syntax.LambdaPtr, k: check.PclaCheck, r: check.StubRunPtr, why: arena.Bytes) -> (types.Type, bool) needs { arena.Memory } {
-    c.pclaStat(arena.text("unfinished"), l.get().exprBase.P, arena.Row.of<arena.Bytes>([why]))
-    c.set_errs(c.get().diagnostics.errs.with_all(k.errs))
-    c.report(l.get().exprBase.P, "", "internal error: builder inference left the lambda's check unfinished (${why.to_str()})")
-    r.set_checks(r.get().checks.remove_matching({ item => check.CheckerPtr_pclaCommit_f3(l, item) }))
-    return (types.InvalidType, true)
-}
-
-/// Whether `u` is a variable that the builder of `r` infers.
-@overflow(wrap)
-pub fn StubRunPtr.infers(r: check.StubRunPtr, u: types.Type) -> bool needs { arena.Memory } {
-    if u.kind != .TypeVar { return false }
-    let v = u.Param()
-    r.get().vars.index_of(v, { a, b => a == b }) >= 0 || r.get().extra.index_of(v, { a, b => a == b }) >= 0
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_pclaCommit_step(sub: arena.Table<types.TypeParamSymPtr, types.Arg>, r: check.StubRunPtr, p: types.Type, q: types.Type) needs { arena.Memory } {
-    if types.Type.same(p, q) {
-        return
-    }
-    let known = sub.has(p.Param())
-    if r.infers(p) && (!p.is_nullable) && (!p.is_platform) && (!p.is_not_null) && (!known) {
-        if (!q.Has({ u => r.infers(u) })) && q.kind != .Invalid {
-            sub.set(p.Param(), types.Arg { T: q })
-        }
-        return
-    }
-    if p.kind == .Class && q.kind == .Class && p.class == q.class && types.ArgsPtr.Len(p.args) == types.ArgsPtr.Len(q.args) {
-        let t9_ = types.ArgsPtr.Len(p.args)
-        let i: i64 = 0
-        while i < t9_ {
-            let t10_ = types.ArgsPtr.Get(p.args, i)
-            let t11_ = types.ArgsPtr.Get(q.args, i)
-            check.CheckerPtr_pclaCommit_step(sub, r, t10_.T, t11_.T)
-            i += 1
-        }
-    }
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_pclaCommit_f7(l: syntax.LambdaPtr, k: check.PclaCheck) -> bool {
-    return k.l == l
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_pclaCommit_keep(c: check.CheckerPtr, k: check.PclaCheck, r: check.StubRunPtr, l: syntax.LambdaPtr) needs { arena.Memory } {
-    c.set_errs(c.get().diagnostics.errs.with_all(k.errs))
-    let o = c.pclaRun()
-    if !o.is_nil() {
-        // What still has a variable of the builder around is its to
-        // complete.
-        o.set_postponed(o.get().postponed.with_all(k.postponed))
-        o.set_defers(o.get().defers.with_all(k.defers))
-    }
-    r.set_checks(r.get().checks.remove_matching({ item => check.CheckerPtr_pclaCommit_f7(l, item) }))
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_pclaCommit_f8(a: types.Arg) -> bool needs { arena.Memory } {
-    return types.Type.HasVars(a.T)
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_pclaCommit_has(c: check.CheckerPtr, u: types.Type) -> bool needs { arena.Memory } {
-    return u.kind == .TypeVar && { let t23_ = u.Param(); c.get().pclaState.stubs.get(t23_).is_nil() }
-}
-
-/// Whether the builder of `r` infers the variable `u`, or got it from the builder of a lambda within.
-@overflow(wrap)
-pub fn StubRunPtr.infers_or_passes(r: check.StubRunPtr, u: types.Type) -> bool needs { arena.Memory } {
-    r.infers(u) || (u.kind == .TypeVar && r.get().handed.index_of(u.Param(), { a, b => a == b }) >= 0)
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_pclaCommit_f13(q: check.SystemPtr, u: types.Type, o: check.SystemPtr) -> bool needs { arena.Memory } {
-    return o != q && { let t30_ = u.Param(); !o.get().byVar.get(t30_).is_nil() }
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_pclaCommit_f12(q: check.SystemPtr, sub: arena.Table<types.TypeParamSymPtr, types.Arg>, pending: rt.Ptr<arena.Row<check.SystemPtr>>, u: types.Type) -> bool needs { arena.Memory } {
-    if (u.kind != .TypeVar || { let t29_ = u.Param(); !q.get().byVar.get(t29_).is_nil() }) {
-        return false
-    }
-    if sub.has(u.Param()) {
-        return false
-    }
-    return pending.get().any_match({ item => check.CheckerPtr_pclaCommit_f13(q, u, item) })
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_pclaCommit_f14(q: check.SystemPtr, sub: arena.Table<types.TypeParamSymPtr, types.Arg>, pending: rt.Ptr<arena.Row<check.SystemPtr>>, t: types.Type) -> bool needs { arena.Memory } {
-    return t.Has({ u => check.CheckerPtr_pclaCommit_f12(q, sub, pending, u) })
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_pclaCommit_f15(q: check.SystemPtr, sub: arena.Table<types.TypeParamSymPtr, types.Arg>, pending: rt.Ptr<arena.Row<check.SystemPtr>>, t: types.Type) -> bool needs { arena.Memory } {
-    return t.Has({ u => check.CheckerPtr_pclaCommit_f12(q, sub, pending, u) })
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_pclaCommit_f11(sub: arena.Table<types.TypeParamSymPtr, types.Arg>, pending: rt.Ptr<arena.Row<check.SystemPtr>>, q: check.SystemPtr) -> bool needs { arena.Memory } {
-    let items = q.get().vars
-    for index in 0i64..items.len() {
-        let tv = items.at(index)
-        if (!tv.get().fixed) && (tv.get().lower.any_match({ item => check.CheckerPtr_pclaCommit_f15(q, sub, pending, item) }) || tv.get().upper.any_match({ item => check.CheckerPtr_pclaCommit_f14(q, sub, pending, item) })) {
-            return true
-        }
-    }
-    return false
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_pclaCommit_f16(sub: arena.Table<types.TypeParamSymPtr, types.Arg>, pending: rt.Ptr<arena.Row<check.SystemPtr>>, q: check.SystemPtr) -> bool needs { arena.Memory } {
-    return !check.CheckerPtr_pclaCommit_f11(sub, pending, q)
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_pclaCommit_f17(sub: arena.Table<types.TypeParamSymPtr, types.Arg>, v: types.TypeParamSymPtr) -> bool needs { arena.Memory } {
-    let (a, ok) = sub.read(v)
-    return (!ok) || a.T.kind == .Invalid
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_pclaCommit_f18(sub: arena.Table<types.TypeParamSymPtr, types.Arg>, r: check.StubRunPtr, rewrite: rt.Ptr<bool>, u: types.Type) -> bool needs { arena.Memory } {
-    let known = sub.has(u.Param())
-    if r.infers_or_passes(u) && (!known) {
-        sub.set(u.Param(), types.Arg { T: types.InvalidType })
-        rewrite.set(true)
-    }
-    return false
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_pclaCommit_f19(u: types.Type) -> bool {
-    return u.kind == .Invalid
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_pclaCommit_f21(sub: arena.Table<types.TypeParamSymPtr, types.Arg>, v: types.TypeParamSymPtr) -> bool needs { arena.Memory } {
-    return sub.find(v) is .Some(a) && a.T.kind == .Invalid
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_pclaCommit_f20(c: check.CheckerPtr, sub: arena.Table<types.TypeParamSymPtr, types.Arg>, e: syntax.ErrorPtr) -> bool needs { arena.Memory } {
-    return arena.Row.any_match(c.get().pclaState.pclaVarErrs.get(e), { item => check.CheckerPtr_pclaCommit_f21(sub, item) })
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_pclaCommit_f22(e: syntax.ErrorPtr, o: syntax.ErrorPtr) -> bool needs { arena.Memory } {
-    return syntax.Pos.same(o.get().Pos, e.get().Pos) && o.get().Msg.eq(e.get().Msg)
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_pclaCommit_f23(e: syntax.ErrorPtr, o: syntax.ErrorPtr) -> bool needs { arena.Memory } {
-    return syntax.Pos.same(o.get().Pos, e.get().Pos)
-}
-
-// pclaStat adds a line to $KC_PCLA_STATS, for position p of the file
-// being checked.
-@overflow(wrap)
-pub fn CheckerPtr.pclaStat(c: check.CheckerPtr, kind: arena.Bytes, p: syntax.Pos, fields: arena.Row<arena.Bytes>) needs { arena.Memory } {
-    if check.pclaStats.get().is_empty() {
-        return
-    }
-    check.pclaStatsMu.lock()
-    let t1_at1_ = check.pclaStatsMu
-    defer { t1_at1_.unlock() }
-    let line = "${kind.to_str()}\t${c.get().file.get().Path.to_str()}:${p.Line}:${p.Col}\t${arena.Bytes.join(fields, arena.text("\t")).to_str()}\n"
-    let _ = try disk.append(check.pclaStats.get().view(), line)
-}
-
-// pclaScan returns why the check of builder lambda l with the builder's
-// variables unfixed can't be kept, if it can't: the first node in it
-// whose types mention a variable for which the checker decides
-// something from them that the writer of the inferred types (see
-// pclaWrite) doesn't decide again. The others only have types, which it
-// writes.
-@overflow(wrap)
-pub fn pclaScan(l: syntax.LambdaPtr) -> arena.Bytes needs { arena.Memory } {
+/// Why the check of a builder's lambda with the builder's variables unfixed can't be kept, if it can't: the first node in it whose types mention a variable and for which the checker decides something from them
+/// that the writer of the inferred types (see `pclaWrite`) doesn't decide again. The others only have types, which it writes.
+priv fn undecided_node(l: syntax.LambdaPtr) -> arena.Bytes needs { arena.Memory } {
     let why = rt.Ptr.new<arena.Bytes>(arena.Bytes {})
-    syntax.Inspect(l.get().Body.as_node(), { n => check.pclaScan_visit(why, n) })
-    return why.get()
+    syntax.Inspect(l.get().Body.as_node(), { n =>
+        if why.get().is_empty() { why.set(if n.kind == .LocalClass || n.kind == .ObjectExpr { undecided_in_class(n) } else { undecided_kind(n.kind, n.h) }) }
+        why.get().is_empty()
+    })
+    why.get()
 }
 
-@overflow(wrap)
-pub fn pclaScan_visit(why: rt.Ptr<arena.Bytes>, n: syntax.Node) -> bool needs { arena.Memory } {
-    if !why.get().is_empty() {
-        return false
+/// The first by name in a class, whatever the order of the table. `Inspect` doesn't see a class's members, but the writer does.
+priv fn undecided_in_class(class: syntax.Node) -> arena.Bytes needs { arena.Memory } {
+    let first = arena.Bytes {}
+    let walk = pclaWrite(class, arena.Table<types.TypeParamSymPtr, types.Arg> {}).walk()
+    while walk.next() is .Some((h, kind)) {
+        let name = undecided_kind(kind, h)
+        if !name.is_empty() && (first.is_empty() || name.cmp(first) < 0) { first = name }
     }
-    match syntax.node(n) {
-        .LocalClass(_) | .ObjectExpr(_) => {
-            // The walk doesn't see a class's members: the writer does.
-            let walk = pclaWrite(n, arena.Table<types.TypeParamSymPtr, types.Arg> {}).walk()
-            while walk.next() is .Some((key, value)) {
-                // The first by name, whatever the map's order.
-                let y = pclaNode(value, key)
-                if !y.is_empty() && (why.get().is_empty() || y.cmp(why.get()) < 0) {
-                    why.set(y)
-                }
-            }
-        }
-        _ => {
-            why.set(pclaNode(n.kind, n.h))
-        }
-    }
-    return why.get().is_empty()
+    first
 }
-
-// pclaComplete runs the fixups of s, a system that finished in a
-// builder's lambda while the builder's variables were unfixed, again,
-// with sub, what they and the variables of s that joined the builder's
-// run were inferred as.
-@overflow(wrap)
-pub fn SystemPtr.pclaComplete(s: check.SystemPtr, sub: arena.Table<types.TypeParamSymPtr, types.Arg>) needs { arena.Memory } {
-    if s.get().vals.is_nil() {
-        s.set_vals(arena.Table.new<types.TypeParamSymPtr, types.Arg>())
-    }
-    let walk = sub.walk()
-    while walk.next() is .Some((v, a)) {
-        let tv = s.get().byVar.get(v)
-        if !tv.is_nil() {
-            if tv.get().fixed {
-                continue
-            }
-            tv.set_fixed(true)
-        }
-        s.get().vals.set(v, a)
-    }
-    let n = s.get().errs.len()
-    // A bound that mentions one: List<R> as well as R. As K2, the
-    // variable that a type of it bounds, T of it.extension() for an
-    // it: List<R>, can't be inferred either.
-    let items = s.get().vars
-    for index in 0i64..items.len() {
-        let tv = items.at(index)
-        // A variable that only a builder's variable that nothing
-        // inferred bounds isn't inferred either.
-        if (!tv.get().fixed) && tv.get().lits.len() == 0 && (tv.get().lower.any_match({ item => check.SystemPtr_pclaComplete_mentions({ t => check.SystemPtr_pclaComplete_uninferred(s, sub, t) }, item) }) || tv.get().upper.any_match({ item => check.SystemPtr_pclaComplete_mentions({ t => check.SystemPtr_pclaComplete_uninferred(s, sub, t) }, item) })) && (!tv.get().lower.any_match({ item => check.SystemPtr_pclaComplete_f3({ t_ => check.SystemPtr_pclaComplete_mentions({ t => check.SystemPtr_pclaComplete_uninferred(s, sub, t) }, t_) }, s, item) })) {
-            tv.set_fixed(true)
-            s.get().vals.set(tv.get().v, types.Arg { T: types.InvalidType })
-            let msg = arena.text("cannot infer type for type parameter '").concat(tv.get().v.get().Name).concat(arena.text("'. Specify it explicitly."))
-            if !(s.get().errs.index_of(check.InferError { pos: tv.get().pos, name: arena.text("CANNOT_INFER_PARAMETER_TYPE"), msg: msg }, { a, b => check.InferError.same(a, b) }) >= 0) {
-                s.set_errs(s.get().errs.with(check.InferError { pos: tv.get().pos, name: arena.text("CANNOT_INFER_PARAMETER_TYPE"), msg: msg }))
-            }
-        }
-    }
-    if s.unfixed() {
-        // A variable that the shared system didn't infer, as one of a
-        // call that didn't check, which said nothing in it: the call's
-        // own bounds give it, with the builder's variables inferred.
-        if check.pclaDebug.get() {
-            check.pcla_log("PCLA completes:\n")
-            s.pclaDump()
-        }
-        s.complete()
-    }
-    let i = 0i64
-    while i < s.get().fixups.len() {
-        s.get().fixups.at(i).run(s)
-        i += 1
-    }
-    while n < s.get().errs.len() {
-        s.get().c.report(s.get().errs.at(n).pos, s.get().errs.at(n).name.to_str(), "${s.get().errs.at(n).msg.to_str()}")
-        n += 1
-    }
-}
-
-@overflow(wrap)
-pub fn SystemPtr_pclaComplete_uninferred(s: check.SystemPtr, sub: arena.Table<types.TypeParamSymPtr, types.Arg>, t: types.Type) -> bool needs { arena.Memory } {
-    if (t.kind != .TypeVar || { let t4_ = t.Param(); !s.get().byVar.get(t4_).is_nil() }) {
-        return false
-    }
-    return sub.find(t.Param()) is .Some(a) && a.T.kind == .Invalid
-}
-
-@overflow(wrap)
-pub fn SystemPtr_pclaComplete_mentions(uninferred: (types.Type) -> bool, t: types.Type) -> bool needs { arena.Memory } {
-    return t.Has({ u => uninferred(u) })
-}
-
-@overflow(wrap)
-pub fn SystemPtr_pclaComplete_f3(mentions: (types.Type) -> bool, s: check.SystemPtr, l: types.Type) -> bool needs { arena.Memory } {
-    return (!mentions(l)) && s.proper(l)
-}
-
-/// Words the errors that `word_later` keeps again, with what `inferred` says.
-pub fn CheckerPtr.pclaReword(c: check.CheckerPtr, errors: arena.Row<syntax.ErrorPtr>, inferred: arena.Table<types.TypeParamSymPtr, types.Arg>) needs { arena.Memory } {
-    for i in 0i64..errors.len() {
-        if c.get().pclaState.pclaMsgs.find(errors.at(i)) is .Some(message) { c.word_again(errors.at(i), message.to_str(), inferred) }
-    }
-}
-
 
 /// The name of a kind of record that keeps a type with a variable after the check, if this one does.
-pub fn pclaNode(kind: syntax.RecordKind, h: u32) -> arena.Bytes needs { arena.Memory } {
+priv fn undecided_kind(kind: syntax.RecordKind, h: u32) -> arena.Bytes needs { arena.Memory } {
     match kind {
         // What the check decides for them from a type with a variable, it decides once the variable is fixed on demand (see
         // fixedStub), or in a fixup, which runs again.
@@ -1310,551 +205,305 @@ pub fn pclaNode(kind: syntax.RecordKind, h: u32) -> arena.Bytes needs { arena.Me
     }
 }
 
-// pclaFeatures lists what lambda l of run r, one of n that the run
-// checks, has that builder inference treats specially, for $KC_PCLA_STATS.
-@overflow(wrap)
-pub fn CheckerPtr.pclaFeatures(c: check.CheckerPtr, l: syntax.LambdaPtr, r: check.StubRunPtr, n: i64) -> arena.Bytes needs { arena.Memory } {
-    let fs = rt.Ptr.new<arena.Row<arena.Bytes>>(arena.Row<arena.Bytes> {})
-    check.CheckerPtr_pclaFeatures_add(fs, r.get().depth > 0, arena.text("nested"))
-    check.CheckerPtr_pclaFeatures_add(fs, n > 1, arena.text("group"))
-    check.CheckerPtr_pclaFeatures_add(fs, l.get().Anon, arena.text("anon-fun"))
-    check.CheckerPtr_pclaFeatures_add(fs, !l.get().Ref.is_nil(), arena.text("ref"))
-    let pre = c.get().lambdaNotes.checked.has(l)
-    check.CheckerPtr_pclaFeatures_add(fs, pre, arena.text("prechecked"))
-    if !l.get().Body.is_nil() {
-        check.CheckerPtr_pclaFeatures_add(fs, check.endsWithCall(l.get().Body), arena.text("tail-call"))
-        check.CheckerPtr_pclaFeatures_add(fs, check.endsWithBranches(l.get().Body), arena.text("tail-branches"))
-        check.CheckerPtr_pclaFeatures_add(fs, check.returnsCall(l), arena.text("return-call"))
-        syntax.Inspect(l.get().Body.as_node(), { n => check.CheckerPtr_pclaFeatures_visit({ on, name => check.CheckerPtr_pclaFeatures_add(fs, on, name) }, n) })
-    }
-    check.CheckerPtr_pclaFeatures_add(fs, r.get().joined.len() > 0, arena.text("joined"))
-    check.CheckerPtr_pclaFeatures_add(fs, r.get().forks.len() > 0, arena.text("forks"))
-    check.CheckerPtr_pclaFeatures_add(fs, r.get().demanded, arena.text("demanded"))
-    return arena.Bytes.join(fs.get(), arena.text(","))
+/// Whether `u` is a variable that the builder of `r` infers.
+priv fn StubRunPtr.infers(r: check.StubRunPtr, u: types.Type) -> bool needs { arena.Memory } {
+    if u.kind != .TypeVar { return false }
+    let v = u.Param()
+    r.get().vars.any_match({ own => own == v }) || r.get().extra.any_match({ own => own == v })
 }
 
-@overflow(wrap)
-pub fn CheckerPtr_pclaFeatures_add(fs: rt.Ptr<arena.Row<arena.Bytes>>, on: bool, name: arena.Bytes) needs { arena.Memory } {
-    if on && (!(fs.get().index_of(name, { a, b => a.eq(b) }) >= 0)) {
-        fs.set(fs.get().with(name))
-    }
+/// Whether the builder of `r` infers the variable `u`, or got it from the builder of a lambda within.
+priv fn StubRunPtr.infers_or_passes(r: check.StubRunPtr, u: types.Type) -> bool needs { arena.Memory } {
+    r.infers(u) || u.kind == .TypeVar && r.get().handed.any_match({ passed => passed == u.Param() })
 }
 
-@overflow(wrap)
-pub fn CheckerPtr_pclaFeatures_visit(add: (bool, arena.Bytes) -> (), n: syntax.Node) -> bool needs { arena.Memory } {
-    match syntax.node(n) {
-        .LocalClass(_) => {
-            add(true, arena.text("local-class"))
+// Finishing a check
+
+/// Keeps the check of the lambda `l` that the run `r` kept, if it can: `l`, an argument of the call with the system `s`, isn't checked again, and the variables of `s` in its parameter types are fixed. `params`
+/// are the parameter types that a check now would have. What else it would have, `w` and `ret`, isn't needed. The types that the check gave the tree are written with what the variables were inferred as (see
+/// `pclaWrite`), and the fixups of the systems that finished in `l` run again with them. Returns the type of the body of `l`, or false if `r` kept no check of `l`.
+pub fn CheckerPtr.pclaCommit(c: check.CheckerPtr, s: check.SystemPtr, r: check.StubRunPtr, l: syntax.LambdaPtr, w: check.LambdaWant, ret: types.Type, params: arena.Row<types.Type>) -> (types.Type, bool) needs { arena.Memory } {
+    let place = r.get().checks.find_index({ k => k.l == l })
+    if place < 0 { return (types.InvalidType, false) }
+    let kept = r.get().checks.at(place)
+    // The check is the lambda's only one: what the commit can't finish is reported, not checked again.
+    if kept.w.params.len() != params.len() { return c.leave_unfinished(kept, r, "params") }
+    let why = undecided_node(l)
+    if !why.is_empty() { return c.leave_unfinished(kept, r, why.to_str()) }
+    let sub = r.inferred_types(s, kept.w.params, params)
+    for i in 0..params.len() {
+        let declared = kept.w.params.at(i)
+        let inferred = types.Subst_Apply(sub, declared)
+        if !types.Type.same(inferred, params.at(i)) {
+            c.pclaStat(arena.text("params-differ"), l.get().exprBase.P, arena.Row.of<arena.Bytes>([declared.String(), inferred.String(), params.at(i).String()]))
+            return c.leave_unfinished(kept, r, "params")
         }
-        .ObjectExpr(_) => {
-            add(true, arena.text("object-expr"))
-        }
-        .LocalFun(_) => {
-            add(true, arena.text("local-fun"))
-        }
-        .Lambda(_) => {
-            add(true, arena.text("lambda"))
-        }
-        .When(_) => {
-            add(true, arena.text("when"))
-        }
-        .For(_) => {
-            add(true, arena.text("for"))
-        }
-        .Jump(n) => {
-            add(n.get().Kind == syntax.RETURN, arena.text("return"))
-        }
-        .VarStmt(n) => {
-            add(!n.get().Delegate.is_nil(), arena.text("delegate"))
-        }
-        _ => {}
     }
-    return true
+    if sub.values().any_match({ a => a.T.HasVars() }) { return c.hand_on(kept, r, sub) }
+
+    let before = c.get().diagnostics.errs.len()
+    // The types first: a fixup reads those of the nodes it checks.
+    let records = check.pclaWrite(l.as_node(), sub)
+    c.complete_calls(kept, sub, records)
+    // The calls whose constraints the receiver's contradicts keep what they gave, as in K2, which reports the contradiction at the receiver's call only.
+    if r.get().recvEq.len() > 0 { c.set_errs(c.get().diagnostics.errs.sub(0, before)) }
+    let _ = check.pclaWrite(l.as_node(), sub)
+    for what in kept.defers.view() { c.check_again(what, sub) }
+    c.write_facts(records, sub)
+    if !r.settle_uninferred(l, sub, c.get().diagnostics.errs.len() > before) {
+        c.set_errs(c.get().diagnostics.errs.sub(0, before))
+        return c.leave_unfinished(kept, r, "open")
+    }
+    c.refuse_poisoned_calls(l, r.get().failed, sub)
+
+    // An error that a value of a variable that nothing inferred caused isn't reported: that the variable isn't inferred is.
+    kept.errs = kept.errs.remove_matching({ e => c.get().pclaState.pclaVarErrs.get(e).any_match({ v => is_left_uninferred(v, sub) }) })
+    c.drop_repeated_errors(before, kept.errs)
+    if c.get().diagnostics.errs.len() > before { c.pclaStat(arena.text("commit-errors"), l.get().exprBase.P, arena.Row.of<arena.Bytes>([c.get().diagnostics.errs.at(before).get().Msg])) }
+    c.pclaReword(kept.errs, sub)
+    c.pclaStat(arena.text("commit"), l.get().exprBase.P, arena.Row<arena.Bytes> {})
+    c.keep_check(kept, r)
+    (types.Subst_Apply(sub, kept.bt), true)
 }
 
-// elvisRightType returns the type of the first of ys, the right sides of
-// the elvises that a call is on the left of, that has one of its own: T
-// of nullable() ?: nullable() ?: "" is String.
-@overflow(wrap)
-pub fn CheckerPtr.elvisRightType(c: check.CheckerPtr, ys: arena.Row<syntax.Node>) -> (types.Type, bool) needs { arena.Memory } {
-    for index in 0i64..ys.len() {
-        let y = ys.at(index)
-        let (t, ok) = c.elvisRightOwn(y)
-        if ok {
-            return (t, true)
-        }
-    }
-    return (types.InvalidType, false)
+/// Reports a check that can't be finished.
+priv fn CheckerPtr.leave_unfinished(c: check.CheckerPtr, kept: check.PclaCheck, r: check.StubRunPtr, why: str) -> (types.Type, bool) needs { arena.Memory } {
+    c.pclaStat(arena.text("unfinished"), kept.l.get().exprBase.P, arena.Row.of<arena.Bytes>([arena.Bytes.of(why)]))
+    c.set_errs(c.get().diagnostics.errs.with_all(kept.errs))
+    c.report(kept.l.get().exprBase.P, "", "internal error: builder inference left the lambda's check unfinished ($why)")
+    r.forget_check(kept.l)
+    (types.InvalidType, true)
 }
 
-// elvisRightOwn is elvisRightFirst for any right side: the type of a
-// string template or of "a" + b is known too, an elvis in parentheses has
-// its right side's if its left is a call with a lambda, which takes its
-// own from it, and a copy of what can't be checked twice, as an if, a
-// when, a try or a call with a lambda, is checked on trial.
-@overflow(wrap)
-pub fn CheckerPtr.elvisRightOwn(c: check.CheckerPtr, y: syntax.Node) -> (types.Type, bool) needs { arena.Memory } {
-    match syntax.node(y) {
-        .StringLit(_) => {
-            return (types.StringType, true)
-        }
-        .BoolLit(_) => {
-            return (types.BoolType, true)
-        }
-        .CharLit(_) => {
-            return (types.CharType, true)
-        }
-        .Binary(y) => {
-            let (call, ok) = syntax.CallPtr.narrow(y.get().X)
-            if y.get().Op != syntax.ELVIS {
-                let (_, str) = syntax.StringLitPtr.narrow(y.get().X)
-                if str && y.get().Op == syntax.PLUS {
-                    return (types.StringType, true)
-                }
-            } else if ok && check.hasLambda(call.get().Args) {
-                return c.elvisRightOwn(y.get().Y)
-            } else if check.simpleExpr(y.get().X) && (check.simpleExpr(y.get().Y) || check.isLiteral(y.get().Y)) {
-                return c.trialType(y.as_node())
-            }
-        }
-        _ => {}
+/// Adds the errors of a check that is finished, and leaves what still has a variable of the builder around to that one.
+priv fn CheckerPtr.keep_check(c: check.CheckerPtr, kept: check.PclaCheck, r: check.StubRunPtr) needs { arena.Memory } {
+    c.set_errs(c.get().diagnostics.errs.with_all(kept.errs))
+    let outer = c.pclaRun()
+    if !outer.is_nil() {
+        outer.set_postponed(outer.get().postponed.with_all(kept.postponed))
+        outer.set_defers(outer.get().defers.with_all(kept.defers))
     }
-    let (call, ok) = syntax.CallPtr.narrow(y)
-    if check.simpleExpr(y) || check.isLiteral(y) || (ok && !c.clArg(call.as_node()).is_nil()) {
-        return c.elvisRightFirst(y)
-    }
-    match syntax.node(y) {
-        .Jump(_) | .NullLit(_) => {
-            return c.elvisRightFirst(y)
-        }
-        _ => {}
-    }
-    return c.trialTypeOf(y)
+    r.forget_check(kept.l)
 }
 
-// unfixedReceiver reports whether t, the type of x, the receiver of
-// member name at p, after fixedStub, is still a builder's variable, and
-// the error if so: as K2's type variable, it has no members, and what
-// takes it, a member of Any or an extension, is not called on it
-// (TypeVariablesInExplicitReceivers).
-@overflow(wrap)
-pub fn CheckerPtr.unfixedReceiver(c: check.CheckerPtr, x: syntax.Node, t: types.Type, name: arena.Bytes, p: syntax.Pos) -> bool needs { arena.Memory } {
-    if c.stub(t.Flex()).is_nil() {
-        return false
-    }
-    if name.is("hashCode") || name.is("toString") || name.is("equals") || !c.extCallees(name, t).is_nil() || c.extCalleesFor(name, types.NothingType, syntax.CallPtr {}).len() > 0 {
-        // So is one where only extensions of other receivers have the
-        // name, TargetType.ext(), which K2 tries with the variable
-        // unfixed (see stubRecvTypeParam).
-        c.report(syntax.StartPos(x), "BUILDER_INFERENCE_STUB_RECEIVER", "the type of a receiver hasn't been inferred yet. Specify type argument for generic parameter '${t.Flex().Param().get().Name.to_str()}' explicitly.")
-    } else {
-        c.report(p, "UNRESOLVED_REFERENCE", "unresolved reference: ${name.to_str()}")
-    }
-    return true
+priv fn StubRunPtr.forget_check(r: check.StubRunPtr, l: syntax.LambdaPtr) needs { arena.Memory } { r.set_checks(r.get().checks.remove_matching({ k => k.l == l })) }
+
+/// Leaves a check to the builder around, one of whose variables isn't inferred yet, to complete with its own. `sub` has types with that variable.
+priv fn CheckerPtr.hand_on(c: check.CheckerPtr, kept: check.PclaCheck, r: check.StubRunPtr, sub: arena.Table<types.TypeParamSymPtr, types.Arg>) -> (types.Type, bool) needs { arena.Memory } {
+    let outer = c.pclaRun()
+    if outer.is_nil() || sub.values().any_match({ a => a.T.Has({ part => part.kind == .TypeVar && c.get().pclaState.stubs.get(part.Param()).is_nil() }) }) { return c.leave_unfinished(kept, r, "open") }
+    let _ = check.pclaWrite(kept.l.as_node(), sub)
+    outer.set_subs(outer.get().subs.with_all(r.get().subs).with(sub))
+    outer.set_handed(outer.get().handed.with_all(r.get().handed).with_all(r.get().vars).with_all(r.get().extra))
+    c.pclaStat(arena.text("commit"), kept.l.get().exprBase.P, arena.Row.of<arena.Bytes>([arena.text("handed")]))
+    c.keep_check(kept, r)
+    (types.Subst_Apply(sub, kept.bt), true)
 }
 
-// unknownRecvInvoke reports call x, this() written in a lambda whose
-// receiver's type its call couldn't infer and K2 reports (see
-// nestedRecvVar), as K2 resolves it, if it does: this.invoke() on K2's
-// type variable of the receiver, which has no members and which an
-// extension whose receiver is a type parameter, operator fun <T>
-// T.invoke(), can't take (BUILDER_INFERENCE_STUB_RECEIVER's
-// restriction), so that the one invoke operator left, the standard
-// library's DeepRecursiveFunction<T, R>.invoke(value: T), is called:
-// its missing argument is NO_VALUE_FOR_PARAMETER at this, and its type
-// parameters aren't inferred (pcla/stubTypes/stubTypeReceiverRestriction.kt).
-@overflow(wrap)
-pub fn CheckerPtr.unknownRecvInvoke(c: check.CheckerPtr, x: syntax.CallPtr) -> bool needs { arena.Memory } {
-    let (th, ok) = syntax.ThisPtr.narrow(check.unchecked(x.get().Fun))
-    if (!ok) || !th.get().Label.is_empty() || th.get().Implicit || th.get().Recv.is_nil() || x.get().Args.len() > 0 || x.get().TypeArgs.len() > 0 {
-        return false
+/// What the variables of the run were inferred as: the builder's in the system `s` of its call, and those of the calls in the lambda in the shared one. `declared` are the parameter types that the lambda was
+/// checked with, and `params` what they are now.
+priv fn StubRunPtr.inferred_types(r: check.StubRunPtr, s: check.SystemPtr, declared: arena.Row<types.Type>, params: arena.Row<types.Type>) -> arena.Table<types.TypeParamSymPtr, types.Arg> needs { arena.Memory } {
+    let sub = arena.Table.new<types.TypeParamSymPtr, types.Arg>()
+    let shared = r.get().solved
+    for v in r.get().vars.view() {
+        if s.fixed_type(v) is .Some(a) && (a.T.kind != .Invalid || shared.is_nil()) { sub.set(v, a) }
     }
-    let i = c.get().state.lambdas.find_index({ item => check.CheckerPtr_unknownRecvInvoke_f1(th, item) })
-    if i < 0 || (!c.get().pclaState.uninferredRecv.get(c.get().state.lambdas.at(i)).nested) {
-        return false
+    // If the constraints disagree, the calls' own bounds give their variables (see `pclaComplete`).
+    if !shared.is_nil() {
+        for v in r.get().extra.view() {
+            if shared.fixed_type(v) is .Some(a) && a.T.kind != .Invalid { sub.set(v, a) }
+        }
     }
-    let fs = c.wrongRecvFuns(arena.text("invoke"))
-    if c.get().u.get().ext.get().tableShared.get().kotlin {
-        let items = c.get().u.get().ext.defaultRefs()
-        for index in 0i64..items.len() {
-            let r = items.at(index)
-            if c.renamedAway(r.get().name, arena.text("invoke")) {
-                continue
-            }
-            let items = c.get().u.get().ext.pkgFunsWhereIn(r, arena.text("invoke"), false, check.extFuns, .Any)
-            for index in 0i64..items.len() {
-                let f = items.at(index)
-                if f.get().Ext && (!(fs.index_of(f, { a, b => a == b }) >= 0)) && (!c.hiddenFun(f)) && (!check.deprecatedHidden(f)) {
-                    fs.push(f)
-                }
+    // The call's system can have given a variable a type with one of a builder around, which was since fixed on demand (see `demandStubs`), or is the builder's to infer. Then it is what the parameter type now
+    // has in its place.
+    for i in 0..params.len() { r.infer_from_parameter(types.Subst_Apply(sub, declared.at(i)), params.at(i), sub) }
+    // And those of the lambdas in this one that left theirs to it, the last first.
+    let inner = r.get().subs
+    for i in 0..inner.len() {
+        let walk = inner.at(inner.len() - 1 - i).walk()
+        while walk.next() is .Some((v, a)) {
+            if sub.has(v) { continue }
+            let a = a
+            a.T = types.Subst_Apply(sub, a.T)
+            sub.set(v, a)
+        }
+    }
+    sub
+}
+
+/// The type that the system fixed the variable to, if it has no variables.
+priv fn SystemPtr.fixed_type(s: check.SystemPtr, v: types.TypeParamSymPtr) -> Option<types.Arg> needs { arena.Memory } {
+    let variable = s.get().byVar.get(v)
+    if variable.is_nil() || !variable.get().fixed { return .None }
+    let a = s.get().vals.get(v)
+    if a.T.HasVars() { .None } else { .Some(a) }
+}
+
+/// Adds to `sub` what `now`, the type of a parameter, has in the places of the run's variables in `before`.
+priv fn StubRunPtr.infer_from_parameter(r: check.StubRunPtr, before: types.Type, now: types.Type, sub: arena.Table<types.TypeParamSymPtr, types.Arg>) needs { arena.Memory } {
+    if types.Type.same(before, now) { return }
+    if r.infers(before) && !before.is_nullable && !before.is_platform && !before.is_not_null && !sub.has(before.Param()) {
+        if now.kind != .Invalid && !now.Has({ part => r.infers(part) }) { sub.set(before.Param(), types.Arg { T: now }) }
+        return
+    }
+    if before.kind != .Class || now.kind != .Class || before.class != now.class || before.args.Len() != now.args.Len() { return }
+    for i in 0..before.args.Len() { r.infer_from_parameter(before.args.Get(i).T, now.args.Get(i).T, sub) }
+}
+
+/// Completes the calls that finished in the lambda, and adds what that infers to `sub`. A call whose variable is bounded by one of another's, as R of `flatMap` by the L of the `listOf(it)` in its lambda, completes
+/// after it, with what its completion inferred.
+priv fn CheckerPtr.complete_calls(c: check.CheckerPtr, kept: check.PclaCheck, sub: arena.Table<types.TypeParamSymPtr, types.Arg>, records: arena.Table<u32, syntax.RecordKind>) needs { arena.Memory } {
+    let saved_types = c.get().pclaState.pclaSub
+    let saved_records = c.get().pclaState.pclaLive
+    c.set_pclaSub(sub)
+    c.set_pclaLive(records)
+    let pending = kept.postponed.duplicate()
+    while pending.len() > 0 {
+        let free = pending.find_index({ system => !system.waits_for_another(pending, sub) })
+        let next = if free < 0 { 0 } else { free }
+        let system = pending.at(next)
+        pending = pending.erase(next, next + 1)
+        system.pclaComplete(sub)
+        for v in system.get().vars.view() {
+            if sub.has(v.get().v) || !v.get().fixed { continue }
+            if system.get().vals.find(v.get().v) is .Some(a) {
+                let a = a
+                a.T = types.Subst_Apply(sub, a.T)
+                if !a.T.HasVars() { sub.set(v.get().v, a) }
             }
         }
     }
-    fs = fs.clipped().remove_matching({ item => check.CheckerPtr_unknownRecvInvoke_f2(item) })
-    if fs.len() != 1 {
-        return false
+    c.set_pclaSub(saved_types)
+    c.set_pclaLive(saved_records)
+}
+
+/// Whether a bound of an unfixed variable of the system has a variable of another one that is pending.
+priv fn SystemPtr.waits_for_another(s: check.SystemPtr, pending: arena.Row<check.SystemPtr>, sub: arena.Table<types.TypeParamSymPtr, types.Arg>) -> bool needs { arena.Memory } {
+    s.get().vars.any_match({ v => !v.get().fixed && (v.get().lower.any_match({ bound => s.is_of_another(bound, pending, sub) }) || v.get().upper.any_match({ bound => s.is_of_another(bound, pending, sub) })) })
+}
+
+/// Whether the type has a variable, not known yet, of another one of the systems.
+priv fn SystemPtr.is_of_another(s: check.SystemPtr, t: types.Type, pending: arena.Row<check.SystemPtr>, sub: arena.Table<types.TypeParamSymPtr, types.Arg>) -> bool needs { arena.Memory } {
+    t.Has({ part => part.kind == .TypeVar && s.get().byVar.get(part.Param()).is_nil() && !sub.has(part.Param()) && pending.any_match({ other => other != s && !other.get().byVar.get(part.Param()).is_nil() }) })
+}
+
+/// Runs the fixups of a system again that finished in a builder's lambda while the builder's variables were unfixed. `sub` has what they, and the variables of the system that joined the builder's run, were inferred as.
+priv fn SystemPtr.pclaComplete(s: check.SystemPtr, sub: arena.Table<types.TypeParamSymPtr, types.Arg>) needs { arena.Memory } {
+    if s.get().vals.is_nil() { s.set_vals(arena.Table.new<types.TypeParamSymPtr, types.Arg>()) }
+    let walk = sub.walk()
+    while walk.next() is .Some((v, a)) {
+        let variable = s.get().byVar.get(v)
+        if !variable.is_nil() {
+            if variable.get().fixed { continue }
+            variable.set_fixed(true)
+        }
+        s.get().vals.set(v, a)
     }
-    let f = fs.at(0)
-    let mapping = check.map_arguments(f, x)
-    if !mapping.problems.is_empty() || mapping.missing.is_empty() {
-        return false
+    let reported = s.get().errs.len()
+    for v in s.get().vars.view() { if s.is_bounded_by_uninferred(v, sub) { s.leave_uninferred(v) } }
+    if s.unfixed() {
+        // A variable that the shared system didn't infer, as one of a call that didn't check, which said nothing in it: the call's own bounds give it, with the builder's variables inferred.
+        if check.pclaDebug.get() {
+            check.pcla_log("PCLA completes:\n")
+            s.pclaDump()
+        }
+        s.complete()
     }
-    c.refuse_missing(th.get().exprBase.P, f, mapping)
-    // The type parameters of the missing arguments' types aren't
-    // inferred, T; the others, R, K2 reports only where the call's value
-    // is used, as this().extension(), whose own error kc reports there.
-    let items = f.get().TypeParams
-    for index in 0i64..items.len() {
-        let tp = items.at(index)
-        if mapping.missing.any({ i => check.CheckerPtr_unknownRecvInvoke_f3(tp, f.get().Params.at(i.to_i64())) }) {
-            c.report(syntax.StartPos(x.as_node()), "CANNOT_INFER_PARAMETER_TYPE", "cannot infer type for type parameter '${tp.get().Name.to_str()}'. Specify it explicitly.")
+    // A fixup can add others and errors.
+    let i = 0i64
+    while i < s.get().fixups.len() {
+        s.get().fixups.at(i).run(s)
+        i += 1
+    }
+    while reported < s.get().errs.len() {
+        let e = s.get().errs.at(reported)
+        s.get().c.report(e.pos, e.name.to_str(), e.msg.to_str())
+        reported += 1
+    }
+}
+
+/// Whether only a builder's variable that nothing inferred bounds `v`, which isn't inferred either then. A bound that mentions one is such a bound too, `List<R>` as well as R: as in K2, T of `it.extension()` for an
+/// `it: List<R>` can't be inferred.
+priv fn SystemPtr.is_bounded_by_uninferred(s: check.SystemPtr, v: check.TvarPtr, sub: arena.Table<types.TypeParamSymPtr, types.Arg>) -> bool needs { arena.Memory } {
+    if v.get().fixed || v.get().lits.len() > 0 { return false }
+    (v.get().lower.any_match({ bound => s.mentions_uninferred(bound, sub) }) || v.get().upper.any_match({ bound => s.mentions_uninferred(bound, sub) }))
+        && !v.get().lower.any_match({ bound => !s.mentions_uninferred(bound, sub) && s.proper(bound) })
+}
+
+/// Whether the type has a variable of another system that nothing inferred.
+priv fn SystemPtr.mentions_uninferred(s: check.SystemPtr, t: types.Type, sub: arena.Table<types.TypeParamSymPtr, types.Arg>) -> bool needs { arena.Memory } {
+    t.Has({ part => part.kind == .TypeVar && s.get().byVar.get(part.Param()).is_nil() && is_left_uninferred(part.Param(), sub) })
+}
+
+/// Fixes the variable to the error type, and adds the error that nothing infers it, once.
+priv fn SystemPtr.leave_uninferred(s: check.SystemPtr, v: check.TvarPtr) needs { arena.Memory } {
+    v.set_fixed(true)
+    s.get().vals.set(v.get().v, types.Arg { T: types.InvalidType })
+    let (name, message) = checks.UNINFERRED_TYPE_PARAMETER
+    let error = check.InferError { pos: v.get().pos, name: arena.text(name), msg: arena.Bytes.of(check.filled(message, [v.get().v.get().Name.to_str()])) }
+    if !s.get().errs.any_match({ known => check.InferError.same(known, error) }) { s.set_errs(s.get().errs.with(error)) }
+}
+
+/// Writes the inferred types into what the checks of the casts and type checks among the records knew of their operands, for the warnings about them.
+priv fn CheckerPtr.write_facts(c: check.CheckerPtr, records: arena.Table<u32, syntax.RecordKind>, sub: arena.Table<types.TypeParamSymPtr, types.Arg>) needs { arena.Memory } {
+    let walk = records.walk()
+    while walk.next() is .Some((h, _)) {
+        if c.get().warnNotes.typeFacts.find(h) is .Some(facts) {
+            let facts = facts
+            facts.orig = types.Subst_Apply(sub, facts.orig)
+            facts.casts = facts.casts.duplicate()
+            for i in 0..facts.casts.len() { facts.casts.set(i, types.Subst_Apply(sub, facts.casts.at(i))) }
+            c.get().warnNotes.typeFacts.set(h, facts)
         }
     }
-    return true
 }
 
-@overflow(wrap)
-pub fn CheckerPtr_unknownRecvInvoke_f1(th: syntax.ThisPtr, l: syntax.LambdaPtr) -> bool needs { arena.Memory } {
-    return l.get().Recv == th.get().Recv
+/// Writes the error type for each variable of the run that is left in the types of the lambda. As in K2, that's where the builder's own variables weren't inferred either: the calls in the lambda reported theirs
+/// (`has_errors`), and the synthetic ones, as the K of an elvis, are left uninferred. Returns false if a variable is left without that: then the check can't be kept.
+priv fn StubRunPtr.settle_uninferred(r: check.StubRunPtr, l: syntax.LambdaPtr, sub: arena.Table<types.TypeParamSymPtr, types.Arg>, has_errors: bool) -> bool needs { arena.Memory } {
+    let is_expected = has_errors && r.get().vars.any_match({ v => !sub.has(v) || is_left_uninferred(v, sub) })
+    let known = sub.len()
+    for t in check.pclaLeft(l.as_node()).view() {
+        if !t.Has({ part => r.infers_or_passes(part) }) { continue }
+        if !is_expected { return false }
+        let _ = t.Has({ part =>
+            if r.infers_or_passes(part) && !sub.has(part.Param()) { sub.set(part.Param(), types.Arg { T: types.InvalidType }) }
+            false
+        })
+    }
+    if sub.len() > known { let _ = check.pclaWrite(l.as_node(), sub) }
+    true
 }
 
-@overflow(wrap)
-pub fn CheckerPtr_unknownRecvInvoke_f2(f: types.FunSymPtr) -> bool needs { arena.Memory } {
-    return (!f.get().Operator) || (f.get().Recv.kind == .TypeParam && { let t6_ = f.get().Recv.Param(); (f.get().TypeParams.index_of(t6_, { a, b => a == b }) >= 0) })
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_unknownRecvInvoke_has(tp: types.TypeParamSymPtr, u: types.Type) -> bool needs { arena.Memory } {
-    return u.IsParam() && u.Param() == tp
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_unknownRecvInvoke_f3(tp: types.TypeParamSymPtr, p: types.VarSymPtr) -> bool needs { arena.Memory } {
-    return p.get().Type.Has({ u => check.CheckerPtr_unknownRecvInvoke_has(tp, u) })
-}
-
-// stubRecvTypeParam reports, of the call of fn on a builder's variable t
-// that unfixedReceiver reported, the type parameter of a generic
-// extension whose receiver is that parameter, as K2 does: T of
-// this.get(0).extension() for fun <T> T.extension().
-@overflow(wrap)
-pub fn CheckerPtr.stubRecvTypeParam(c: check.CheckerPtr, r#fn: syntax.MemberPtr, t: types.Type) needs { arena.Memory } {
-    let cs = c.extCallees(r#fn.get().Name, t)
-    if cs.len() == 0 && (!check.is_member_of_any(r#fn.get().Name)) && c.extCalleesFor(r#fn.get().Name, types.NothingType, syntax.CallPtr {}).len() > 1 {
-        // Several extensions of the name, none of whose receivers
-        // takes the variable: as K2, none applies.
-        c.report(r#fn.get().exprBase.P, "NONE_APPLICABLE", "none of the extensions '${r#fn.get().Name.to_str()}' takes a receiver whose type isn't inferred yet")
-    }
-    if cs.len() != 1 {
-        return
-    }
-    let f = cs.at(0).f
-    if (f.get().Recv.kind == .TypeParam && { let t1_ = f.get().Recv.Param(); (f.get().TypeParams.index_of(t1_, { a, b => a == b }) >= 0) }) {
-        let t2_ = f.get().Recv.Param()
-        c.report(r#fn.get().exprBase.P, "CANNOT_INFER_PARAMETER_TYPE", "cannot infer type for type parameter '${t2_.get().Name.to_str()}'. Specify it explicitly.")
-    }
-}
-
-// unknownRecvCall reports call x of a generic extension, or of an
-// extension property's value, whose receiver is its type parameter, on
-// the implicit receiver of a lambda whose type its call couldn't infer
-// and K2 reports (see nestedRecvVar): the receiver is K2's unknown type,
-// which no candidate takes, UNRESOLVED_REFERENCE_WRONG_RECEIVER, and an
-// extension function's type parameter isn't inferred. Not where an
-// invoke operator is in scope, which K2 calls on the unknown type's
-// member of the name instead.
-@overflow(wrap)
-pub fn CheckerPtr.unknownRecvCall(c: check.CheckerPtr, x: syntax.CallPtr, id: syntax.IdentPtr) -> bool needs { arena.Memory } {
-    if c.get().state.recvs.len() == 0 {
-        return false
-    }
-    let r = c.get().state.recvs.at(c.get().state.recvs.len() - 1)
-    let (l, ok) = syntax.LambdaPtr.narrow(r.owner)
-    if (!ok) || (!c.get().pclaState.uninferredRecv.get(l).nested) || r.sym.get().Type.kind != .Invalid {
-        return false
-    }
-    let fs = c.wrongRecvFuns(id.get().Name).remove_matching({ item => check.CheckerPtr_unknownRecvCall_f2({ f => check.CheckerPtr_unknownRecvCall_generic(f) }, c, x, item) })
-    let props = arena.Row.remove_matching(arena.Row.joined<types.FunSymPtr>([c.get().fileImports.userExtProps.get(id.get().Name), c.get().pkg.get().ExtProps.get(id.get().Name)]), { item => check.CheckerPtr_unknownRecvCall_f3(item) })
-    if (fs.len() + props.len()) != 1 || c.wrongRecvFuns(arena.text("invoke")).len() > 0 {
-        return false
-    }
-    let (v, _) = c.get().state.r#scope.find(arena.text("invoke"))
-    if !v.is_nil() {
-        return false
-    }
-    {
-        let (fs, _) = c.get().state.r#scope.findFunsFor(arena.text("invoke"), { p0_ => check.CheckerPtr_unknownRecvCall_fits(p0_) })
-        if fs.len() > 0 {
-            return false
-        }
-    }
-    if fs.len() == 1 {
-        let t2_ = fs.at(0).get().Recv.Param()
-        c.report(id.get().exprBase.P, "CANNOT_INFER_PARAMETER_TYPE", "cannot infer type for type parameter '${t2_.get().Name.to_str()}'. Specify it explicitly.")
-    }
-    c.report(id.get().exprBase.P, "UNRESOLVED_REFERENCE_WRONG_RECEIVER", "unresolved reference: ${id.get().Name.to_str()}, which needs a receiver of a type that its lambda's call couldn't infer")
-    let _ = c.args(x, check.CalleePtr {})
-    return true
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_unknownRecvCall_generic(f: types.FunSymPtr) -> bool needs { arena.Memory } {
-    return f.get().Ext && f.get().Recv.kind == .TypeParam && { let t1_ = f.get().Recv.Param(); (f.get().TypeParams.index_of(t1_, { a, b => a == b }) >= 0) }
-}
-
-pub fn CheckerPtr_unknownRecvCall_f1(f: types.FunSymPtr) -> bool needs { arena.Memory } {
-    check.CheckerPtr_unknownRecvCall_generic(f)
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_unknownRecvCall_f2(generic: (types.FunSymPtr) -> bool, c: check.CheckerPtr, x: syntax.CallPtr, f: types.FunSymPtr) -> bool needs { arena.Memory } {
-    return (!generic(f)) || (!c.mayTake(f, x))
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_unknownRecvCall_f3(f: types.FunSymPtr) -> bool needs { arena.Memory } {
-    return !check.CheckerPtr_unknownRecvCall_f1(f)
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_unknownRecvCall_fits(p0_: arena.Row<types.FunSymPtr>) -> bool {
-    return true
-}
-
-// pclaRefVars gives the type parameters of generic function f, which
-// reference r without an expected type names and whose receiver of type
-// recvType doesn't give them, variables at p of the shared system of the
-// builder's lambda being checked, as K2 does: the calls of the reference
-// after infer them, as callable(TypeArgument) of val callable =
-// owner::memberFunction for a fun <A> memberFunction(arg: A), and the
-// lambda's commit reports one that nothing infers (see pclaPostpone).
-// It reports false outside a builder's lambda.
-@overflow(wrap)
-pub fn CheckerPtr.pclaRefVars(c: check.CheckerPtr, p: syntax.Pos, r: syntax.CallableRefPtr, f: types.FunSymPtr, recvType: types.Type, bound: bool) -> bool needs { arena.Memory } {
-    let recvType = recvType
-    let run = c.pclaRun()
-    if run.is_nil() {
-        return false
-    }
-    if bound {
-        recvType = r.get().Bound.get().Type
-    }
-    let s = check.newSystem(c)
-    let sub: arena.Table<types.TypeParamSymPtr, types.Arg> = arena.Table<types.TypeParamSymPtr, types.Arg> {}
-    if f.get().Name.is("<init>") {
-        // An inner class's constructor: its class's own type parameters,
-        // InnerKlass's C of owner::InnerKlass.
-        if f.get().Owner.is_nil() || (!f.get().Owner.get().Inner) {
-            return false
-        }
-        let t1_ = f.get().Owner.get().TypeParams.len()
-        let t2_ = check.outerParams(f.get().Owner)
-        let own = f.get().Owner.get().TypeParams.sub(0, t1_ - t2_)
-        sub = s.fresh(own, arena.Table<types.TypeParamSymPtr, types.Arg> {}, p)
-    } else {
-        let t3_ = c.memberSubst(recvType, f.get().Owner)
-        sub = s.fresh(f.get().TypeParams, t3_, p)
-        if f.get().Ext && f.get().Recv.kind != .Invalid && recvType.kind != .Invalid {
-            s.sub(recvType, types.Subst_Apply(sub, f.get().Recv))
-        }
-    }
-    if !s.get().ok {
-        return false
-    }
-    s.later(.Nothing)
-    run.join(s)
-    c.pclaPostpone(s)
-    if c.get().pclaState.pclaRefSubs.is_nil() {
-        c.set_pclaRefSubs(arena.Table.new<syntax.CallableRefPtr, arena.Table<types.TypeParamSymPtr, types.Arg>>())
-    }
-    c.get().pclaState.pclaRefSubs.set(r, sub)
-    return true
-}
-
-// pclaAmbiguous records that the error just reported, of an ambiguous
-// call with arguments of types ts, is of a builder's variable if one of
-// them is one: as in K2, it isn't reported if the variable isn't
-// inferred, which is the error.
-@overflow(wrap)
-pub fn CheckerPtr.pclaAmbiguous(c: check.CheckerPtr, ts: arena.Row<types.Type>) needs { arena.Memory } {
-    if c.pclaRun().is_nil() || c.get().diagnostics.errs.len() == 0 {
-        return
-    }
-    let vars: arena.Row<types.TypeParamSymPtr> = arena.Row<types.TypeParamSymPtr> {}
-    for index in 0i64..ts.len() {
-        let t = ts.at(index)
-        let u = t.Flex()
-        if (u.kind == .TypeVar && { let t3_ = u.Param(); !c.get().pclaState.stubs.get(t3_).is_nil() }) {
-            vars.push(u.Param())
-        }
-    }
-    if vars.len() > 0 {
-        if c.get().pclaState.pclaVarErrs.is_nil() {
-            c.set_pclaVarErrs(arena.Table.new<syntax.ErrorPtr, arena.Row<types.TypeParamSymPtr>>())
-        }
-        c.get().pclaState.pclaVarErrs.set(c.get().diagnostics.errs.at(c.get().diagnostics.errs.len() - 1), vars)
-    }
-}
-
-// pclaRecvMismatch reports, after the receiver check at n of call x of
-// an extension in a builder's lambda, the mismatch of a type argument of
-// the receiver, ext, that is a variable of the builder (a stub), with
-// want's: as in K2, where the receiver's constraint on the variable
-// contradicts the other calls', the call is inapplicable
-// (UNRESOLVED_REFERENCE_WRONG_RECEIVER), and the variable's argument
-// doesn't fit (ARGUMENT_TYPE_MISMATCH), on the receiver, or the call if
-// it has none: setTypeVariable(DifferentType()) and then
-// consumeBuildeeReceiver(), of a Buildee<TargetType>.
-@overflow(wrap)
-pub fn CheckerPtr.pclaRecvMismatch(c: check.CheckerPtr, x: syntax.CallPtr, ext: types.Type, want: types.Type, n: i64) needs { arena.Memory } {
-    if c.pclaRun().is_nil() || c.get().diagnostics.errs.len() != (n + 1) || !c.get().diagnostics.errs.at(n).get().Name.is("UNRESOLVED_REFERENCE_WRONG_RECEIVER") {
-        return
-    }
-    let e = ext.NonNull()
-    let w = want.NonNull()
-    if e.kind != .Class || w.kind != .Class || e.class != w.class || types.ArgsPtr.Len(e.args) != types.ArgsPtr.Len(w.args) {
-        return
-    }
-    let t1_ = types.ArgsPtr.Len(e.args)
-    let i: i64 = 0
-    while i < t1_ {
-        let a = types.ArgsPtr.Get(e.args, i).T
-        let b = types.ArgsPtr.Get(w.args, i).T
-        if (a.kind != .TypeVar || { let t2_ = a.Param(); c.get().pclaState.stubs.get(t2_).is_nil() } || b.HasVars() || b.kind == .Invalid) {
-            i += 1
-            continue
-        }
-        let p = syntax.StartPos(x.as_node())
-        if syntax.node(x.get().Fun) is .Member(m) {
-            p = syntax.StartPos(m.get().X)
-        }
-        let actual = a
-        if check.thisRecv(x) && types.ArgsPtr.Get(e.args, i).variance == .Invariant && types.ArgsPtr.Get(w.args, i).variance == .Invariant {
-            // The invariant argument of the lambda's receiver, this or
-            // an implicit one, ties the variable to b, which K2 infers
-            // the builder's call with, reporting the contradiction here
-            // only (KT-59426): Buildee<TargetType> of build { }. The
-            // lambda keeps what the other calls give it.
-            let r = c.pclaRun()
-            let (trial, _) = r.fixAll()
-            if trial.get().ok {
-                let t4_ = a.Param()
-                let v = trial.get().vals.get(t4_).T
-                if (!v.HasVars()) && v.kind != .Invalid {
-                    actual = v
-                    // The wrong receiver's type, as the other calls
-                    // give it: Buildee<DifferentType>.
-                    c.pclaReword(c.get().diagnostics.errs.sub(n, n + 1), { let t5_ = arena.Table.with_room<types.TypeParamSymPtr, types.Arg>(1)
-t5_.set(a.Param(), types.Arg { T: v })
-t5_ })
-                }
+/// Reports the calls of extensions on the lambda's receiver after the call at `failed`, if there's one, which failed the shared system (see `pclaFailedCall`). As in K2, they are inapplicable.
+priv fn CheckerPtr.refuse_poisoned_calls(c: check.CheckerPtr, l: syntax.LambdaPtr, failed: syntax.Pos, sub: arena.Table<types.TypeParamSymPtr, types.Arg>) needs { arena.Memory } {
+    if failed.Line > 0 {
+        for x in c.get().pclaState.pclaPoisoned.get(l).view() {
+            if check.posBefore(failed, x.p) && types.Subst_Apply(sub, x.t).Has({ part => part.kind == .Invalid }) {
+                c.refuse(x.p, checks.POISONED_RECEIVER, [x.name.to_str()])
             }
-            r.set_recvEq(r.get().recvEq.with([a, b]))
-        }
-        c.report(p, "ARGUMENT_TYPE_MISMATCH", "argument type mismatch: actual type is '${c.shown(actual)}', but '${c.shown(b)}' was expected.")
-        return
-    }
-}
-
-// openRecvMismatch reports, after the receiver check at n of call x of
-// an extension, a receiver, of type ext, that is a parameter of a lambda
-// being checked whose type has a variable K2 keeps open there (see
-// Checker.openLambdas): K2 checks the lambda in the call's system, where
-// the receiver's constraint contradicts the variable's others, so the
-// receiver doesn't fit, ARGUMENT_TYPE_MISMATCH, besides the call's
-// UNRESOLVED_REFERENCE_WRONG_RECEIVER: it.myExt() for a List<Int>.myExt()
-// in second = { } of b(first = { buildList { add("") } }, second = { })
-// for a fun <R> b(first: () -> List<R>, second: (List<R>) -> Unit)
-// (pcla/multiLambdaRestriction.kt).
-@overflow(wrap)
-pub fn CheckerPtr.openRecvMismatch(c: check.CheckerPtr, x: syntax.CallPtr, ext: types.Type, want: types.Type, n: i64) needs { arena.Memory } {
-    if c.get().pclaState.openLambdas.len() == 0 || c.get().diagnostics.errs.len() != (n + 1) || !c.get().diagnostics.errs.at(n).get().Name.is("UNRESOLVED_REFERENCE_WRONG_RECEIVER") {
-        return
-    }
-    let (m, ok) = syntax.MemberPtr.narrow(x.get().Fun)
-    if (!ok) || m.get().Safe {
-        return
-    }
-    let (t3_, t4_) = syntax.IdentPtr.narrow(check.unchecked(m.get().X))
-    let id = t3_
-    ok = t4_
-    if (!ok) || id.get().Sym.is_nil() {
-        return
-    }
-    let items = c.get().state.lambdas
-    for index in 0i64..items.len() {
-        let l = items.at(index)
-        if !c.get().pclaState.openLambdas.get(l) {
-            continue
-        }
-        if id.get().Sym == l.get().It || l.get().Params.any_match({ item => check.CheckerPtr_openRecvMismatch_f1(id, item) }) {
-            c.report(syntax.StartPos(m.get().X), "ARGUMENT_TYPE_MISMATCH", "argument type mismatch: actual type is '${c.shown(ext)}', but '${c.shown(want)}' was expected.")
-            return
         }
     }
+    c.get().pclaState.pclaPoisoned.remove(l)
 }
 
-@overflow(wrap)
-pub fn CheckerPtr_openRecvMismatch_f1(id: syntax.IdentPtr, p: syntax.LambdaParamPtr) -> bool needs { arena.Memory } {
-    return p.get().Sym == id.get().Sym
-}
-
-// pclaStale reports whether a fixup of a resolution of call x to f,
-// run again by pclaCommit, is of a resolution that the check dropped:
-// the call was resolved again, to another function, or isn't in the
-// lambda's tree, as the call of an operator that another replaced.
-@overflow(wrap)
-pub fn CheckerPtr.pclaStale(c: check.CheckerPtr, x: syntax.CallPtr, f: types.FunSymPtr) -> bool needs { arena.Memory } {
-    return !c.get().pclaState.pclaLive.is_nil() && ((!c.get().pclaState.pclaLive.has(x.h)) || x.get().Sym != f)
-}
-
-// dependentRun returns the innermost builder's run whose variables the
-// receiver, the arguments or the expected type of a call of candidate cd
-// mention, if any: as K2's postponed call, it isn't completed on its own.
-@overflow(wrap)
-pub fn CheckerPtr.dependentRun(c: check.CheckerPtr, cd: check.CandidatePtr, ts: arena.Row<types.Type>, want: types.Type) -> check.StubRunPtr needs { arena.Memory } {
-    if c.get().pclaState.stubs.len() == 0 {
-        return check.StubRunPtr {}
+/// Removes the errors from `from` on that the fixups found again: those where the check itself, with the errors `own`, has one, and those that are there twice.
+priv fn CheckerPtr.drop_repeated_errors(c: check.CheckerPtr, from: i64, own: arena.Row<syntax.ErrorPtr>) needs { arena.Memory } {
+    let late = c.get().diagnostics.errs.from(from)
+    c.set_errs(c.get().diagnostics.errs.clipped_part(0, from))
+    for e in late.view() {
+        let is_known = own.any_match({ known => syntax.Pos.same(known.get().Pos, e.get().Pos) }) || c.get().diagnostics.errs.from(from).any_match({ known => syntax.Pos.same(known.get().Pos, e.get().Pos) && known.get().Msg.eq(e.get().Msg) })
+        if !is_known { c.set_errs(c.get().diagnostics.errs.with(e)) }
     }
-    let r = rt.Ptr.new<check.StubRunPtr>(check.StubRunPtr {})
-    let walk = cd.get().callee.recv.walk()
-    while walk.next() is .Some((_, a)) {
-        check.CheckerPtr_dependentRun_see(c, r, a.T)
-    }
-    check.CheckerPtr_dependentRun_see(c, r, cd.get().callee.ext)
-    for index in 0i64..ts.len() {
-        let t = ts.at(index)
-        check.CheckerPtr_dependentRun_see(c, r, t)
-    }
-    check.CheckerPtr_dependentRun_see(c, r, want)
-    return r.get()
 }
 
-@overflow(wrap)
-pub fn CheckerPtr_dependentRun_has(c: check.CheckerPtr, r: rt.Ptr<check.StubRunPtr>, u: types.Type) -> bool needs { arena.Memory } {
-    if u.kind == .TypeVar {
-        let t1_ = u.Param()
-        let q = c.get().pclaState.stubs.get(t1_)
-        if !q.is_nil() && (r.get().is_nil() || q.get().depth > r.get().get().depth) {
-            r.set(q)
-        }
+/// Words the errors that `word_later` keeps again, with what `inferred` says.
+fn CheckerPtr.pclaReword(c: check.CheckerPtr, errors: arena.Row<syntax.ErrorPtr>, inferred: arena.Table<types.TypeParamSymPtr, types.Arg>) needs { arena.Memory } {
+    for e in errors.view() {
+        if c.get().pclaState.pclaMsgs.find(e) is .Some(message) { c.word_again(e, message.to_str(), inferred) }
     }
-    return false
 }
 
-@overflow(wrap)
-pub fn CheckerPtr_dependentRun_see(c: check.CheckerPtr, r: rt.Ptr<check.StubRunPtr>, t: types.Type) needs { arena.Memory } {
-    let _ = t.Has({ u => check.CheckerPtr_dependentRun_has(c, r, u) })
-}
-
-// thisRecv reports whether call x is on this, written or implicit.
-@overflow(wrap)
-pub fn thisRecv(x: syntax.CallPtr) -> bool needs { arena.Memory } {
-    let (m, ok) = syntax.MemberPtr.narrow(x.get().Fun)
-    if !ok {
-        return true
-    }
-    let (_, t3_) = syntax.ThisPtr.narrow(check.unchecked(m.get().X))
-    ok = t3_
-    return ok
-}
+/// Whether a fixup of a resolution of the call `x` to `f`, which `pclaCommit` runs again, is of a resolution that the check dropped: the call was resolved again, to another function, or isn't in the lambda's tree,
+/// as the call of an operator that another replaced.
+pub fn CheckerPtr.pclaStale(c: check.CheckerPtr, x: syntax.CallPtr, f: types.FunSymPtr) -> bool needs { arena.Memory } { !c.get().pclaState.pclaLive.is_nil() && (!c.get().pclaState.pclaLive.has(x.h) || x.get().Sym != f) }

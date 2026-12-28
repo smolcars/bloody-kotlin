@@ -13,7 +13,8 @@ in the private work folder.
    and set `PYTHONDONTWRITEBYTECODE=1`. Run `python3 tools/apps/checkout.py`
    from the repository root to fetch or check the source pins.
 2. Place a separate Android SDK in `tools/sdk` under the work folder. Provide
-   JDK 21 through `JAVA_HOME` and `JAVA21_HOME`. List additional toolchain
+   JDK 21 through `JAVA_HOME` and `JAVA21_HOME`, and for Tasks a JDK 25 through
+   `JAVA25_HOME`. List additional toolchain
    paths in the private `cache/gradle/gradle.properties` if needed. Match the
    exact Gradle JVM version in the baseline. Both held-out builds ran Gradle
    on 25.0.5.1. StreetComplete needs JDK 25 as `JAVA_HOME` to load build logic.
@@ -130,6 +131,10 @@ them. A broken test runner or unrelated Gradle error always blocks the run.
   APK split set and checks each APK for a manifest and DEX.
   The audit compares test identities with multiplicities, including repeated
   names. A newly skipped or failing test blocks the run.
+- After a candidate run, the JVM verifies every class that our compiler wrote,
+  also those that no test uses. A class that it refuses, or that needs a class
+  missing from the module's class paths, fails the run. `classes.log` in the
+  run's directory names it. Only Element X has a known exception.
 
 ## Adjustments applied equally
 

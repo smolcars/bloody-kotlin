@@ -14,19 +14,22 @@ import java.lang.reflect.Modifier;
 import java.net.URL;
 import java.net.URLClassLoader;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Base64;
 import java.util.Collections;
 import java.util.IdentityHashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Properties;
 import java.util.Set;
 import java.util.TimeZone;
+import java.util.stream.Stream;
 import javax.tools.JavaCompiler;
 import javax.tools.ToolProvider;
 
 /**
- * Persistent JVM worker for tools/compare_cases.py.
+ * Persistent JVM worker for tools/compare_cases.py. tools/apps/run.py uses its verify mode.
  *
  * Modes:
  *   compile <kotlin-compiler.jar>
@@ -38,7 +41,13 @@ import javax.tools.ToolProvider;
  *   run
  *     Reads tab-separated commands:
  *       R<TAB><base64-classpath><TAB><base64-main-class>
+ *       V<TAB><base64-classpath>   verify every class in the first entry, a folder
  *     Replies: <exitCode><TAB><base64-output>  (exitCode < 0 signals subprocess fallback)
+ *
+ *   verify <file>
+ *     Does the same as V for the class path on each line of the file.
+ *
+ * Verifying prints the classes that the JVM refuses and exits with 1 if there are any.
  */
 public class CaseWorker {
     private static final Base64.Decoder DEC = Base64.getDecoder();
@@ -46,9 +55,12 @@ public class CaseWorker {
     private static final PrintStream SINK = new PrintStream(OutputStream.nullOutputStream());
 
     public static void main(String[] args) throws Exception {
-        if (args.length < 1 || ("compile".equals(args[0]) && args.length < 2)) {
-            System.err.println("usage: CaseWorker compile <kotlin-compiler.jar> | run");
+        if (args.length < 1 || (!"run".equals(args[0]) && args.length < 2)) {
+            System.err.println("usage: CaseWorker compile <kotlin-compiler.jar> | run | verify <file>");
             System.exit(2);
+        }
+        if ("verify".equals(args[0])) {
+            System.exit(verify(Files.readAllLines(Path.of(args[1])), System.out));
         }
         PrintStream proto = new PrintStream(
                 new FileOutputStream(FileDescriptor.out), true, StandardCharsets.UTF_8);
@@ -66,6 +78,32 @@ public class CaseWorker {
             System.exit(2);
         }
         System.exit(0);
+    }
+
+    /**
+     * Make the JVM verify every class in the first entry of each class path, also those that no code uses.
+     * Asking for a class's methods links it, which verifies it without running its initializer.
+     */
+    private static int verify(List<String> classPaths, PrintStream out) throws Exception {
+        int classes = 0, refused = 0;
+        for (String cp : classPaths) {
+            Path folder = Path.of(cp.split(File.pathSeparator)[0]);
+            try (URLClassLoader loader = new URLClassLoader(toUrls(cp), ClassLoader.getPlatformClassLoader());
+                    Stream<Path> files = Files.walk(folder)) {
+                for (String file : files.map(f -> folder.relativize(f).toString()).filter(f -> f.endsWith(".class")).sorted().toList()) {
+                    String name = file.substring(0, file.length() - ".class".length()).replace(File.separatorChar, '.');
+                    classes++;
+                    try {
+                        Class.forName(name, false, loader).getDeclaredMethods();
+                    } catch (LinkageError | ClassNotFoundException e) {
+                        refused++;
+                        out.println(name + ": " + e);
+                    }
+                }
+            }
+        }
+        out.println(classes + " classes verified, " + refused + " of them refused");
+        return refused == 0 ? 0 : 1;
     }
 
     private static void runCompiler(String compilerJar, BufferedReader in, PrintStream proto) throws Exception {
@@ -147,6 +185,12 @@ public class CaseWorker {
         while ((line = in.readLine()) != null) {
             if (line.isEmpty()) continue;
             String[] parts = line.split("\t", -1);
+            if (parts.length == 2 && "V".equals(parts[0])) {
+                ByteArrayOutputStream buf = new ByteArrayOutputStream();
+                int code = verify(List.of(decode(parts[1])), new PrintStream(buf, true, StandardCharsets.UTF_8));
+                proto.println(code + "\t" + ENC.encodeToString(buf.toByteArray()));
+                continue;
+            }
             if (parts.length != 3 || !"R".equals(parts[0])) {
                 proto.println("-1\t" + encode("Bad request"));
                 break;

@@ -707,6 +707,18 @@ class CaseRuntime:
         return run("java", "-Xverify:all", "-cp", full_cp, main_class)
 
 
+def refusals(folder, classpath, runtime=None):
+    """Return why the JVM refuses classes in the folder, also those that no program uses, or an empty text."""
+    classpath = f"{folder}{os.pathsep}{classpath}"
+    res = runtime._run_pool.call("V", classpath) if runtime is not None and runtime._run_pool is not None else None
+    if res is None:
+        listing = folder.with_name(f"{folder.name}-classpath.txt")
+        listing.write_text(classpath + "\n", encoding="utf-8")
+        res = run("java", WORKER_SOURCE, "verify", listing)
+    code, text = res
+    return text or f"java exited with {code}" if code else ""
+
+
 def compile_module(who, binary, plugin, sources, classpath, out, runtime=None, src_root=None, friend=None, extra=()):
     if who == JETBRAINS and runtime is not None:
         inferred_root = src_root or Path(os.path.commonpath([s.parent for s in sources]))
@@ -734,7 +746,10 @@ def compile_module(who, binary, plugin, sources, classpath, out, runtime=None, s
 
 
 def outcomes(path, binary, ours_only, runtime=None):
-    """Yield the compilers used, whether Main compiled, and the compiler's or the program's output."""
+    """Yield the compilers used, whether Main compiled, and the compiler's or the program's output.
+
+    None in place of whether it compiled means that the JVM refuses a class.
+    """
     options, lib, main = read(path)
     plugin = options.get("PLUGIN")
     base = str(Path(os.environ["KOTLIN_HOME"]) / "lib/kotlin-stdlib.jar")
@@ -755,8 +770,9 @@ def outcomes(path, binary, ours_only, runtime=None):
                 a, binary, plugin, [src_root / n for n in lib], base, out,
                 runtime=runtime, src_root=src_root,
             )
-            if code:
-                yield (a,), False, text
+            refused = refusals(out, base, runtime) if code == 0 else ""
+            if code or refused:
+                yield (a,), None if refused else False, refused or text
             else:
                 (root / f"hidden-{a}").mkdir()
                 if (out / "hidden").exists():
@@ -772,10 +788,14 @@ def outcomes(path, binary, ours_only, runtime=None):
                 runtime=runtime, src_root=src_root, friend=friend,
                 extra=[a.replace("$SRC", str(src_root)) for a in options.get("MESSAGES", "").split()],
             )
-            if code == 0 and not {"REJECT", "MESSAGES"} & options.keys():
+            runtime_cp = f"{classpath}{os.pathsep}{root / f'hidden-{a}'}"
+            refused = refusals(out, runtime_cp, runtime) if code == 0 else ""
+            if refused:
+                yield (a, b), None, refused
+            elif code == 0 and not {"REJECT", "MESSAGES"} & options.keys():
                 start = next(out.rglob("MainKt.class")).relative_to(out).with_suffix("")
                 main_class = ".".join(start.parts)
-                full_cp = f"{out}{os.pathsep}{classpath}{os.pathsep}{root / f'hidden-{a}'}"
+                full_cp = f"{out}{os.pathsep}{runtime_cp}"
                 if runtime is not None:
                     code, text = runtime.run_java(full_cp, main_class)
                 else:
@@ -801,7 +821,9 @@ def check(path, binary, ours_only, runtime=None):
     problems, reference = [], None
     for who, compiled, text in outcomes(path, binary, ours_only, runtime=runtime):
         label = " then ".join(w for w in who if w)
-        if len(who) == 1:
+        if compiled is None:
+            problems.append(f"{label}: the JVM refuses a class\n{text}")
+        elif len(who) == 1:
             problems.append(f"{label}: the library did not compile\n{text}")
         elif expected is not None:
             if compiled:

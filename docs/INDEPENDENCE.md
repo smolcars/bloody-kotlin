@@ -64,7 +64,8 @@ separately with the [server checks](RUNTIME.md#server-checks).
 For a new Kotlin bug, reduce it to a small program and add it to
 [tests/cases](../tests/cases) before the fix. `python3 tools/compare_cases.py NAME`
 compiles it with JetBrains 2.5.0 and with ours and compares what both
-programs print. A case can hold several files, a library, a compiler plugin
+programs print. The JVM verifies every class that either compiler writes, also
+those that no program uses. A case can hold several files, a library, a compiler plugin
 or code that both must reject or print the same warnings for. The
 [runner](../tools/compare_cases.py) describes the format. A library is built and used with every mix of the two
 compilers. For behavior of the command itself, write a failing test in

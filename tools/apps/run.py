@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -146,6 +147,35 @@ def audit(evidence, root, app, digest, reference, exit_code):
     return report
 
 
+# The class extends one of Robolectric's that needs a hidden Android class, which only a device and
+# Robolectric's own runtime have.
+UNVERIFIED = {"element": {"io.element.android.features.call.impl.ui.RecordingShadowWebView: "
+                          "java.lang.NoClassDefFoundError: android/view/ViewRootImpl$CalledFromWrongThreadException"}}
+
+
+def verify_classes(run, app):
+    """Make the JVM verify every class that our compiler wrote, also those that no test uses."""
+    events = [json.loads(line) for line in (run / "events.jsonl").read_text().splitlines()]
+    projects = {e["output"]: e["task"].rpartition(":")[0] or ":" for e in events if e["kind"] == "sources"}
+    paths = []
+    for file in sorted(run.glob("compiled-*.json")):
+        row = json.loads(file.read_text())
+        others = [f for e in events if e["kind"] == "classpath" and e["project"] == projects[row["output"]] for f in e["files"]]
+        paths.append(os.pathsep.join(filter(None, [row["output"], row["classpath"], *others])))
+    (run / "classpaths.txt").write_text("\n".join(paths) + "\n")
+    # Tasks has tests for Java 25, and an older JVM refuses their classes.
+    java = Path(os.environ.get("JAVA25_HOME") or os.environ["JAVA_HOME"]) / "bin/java"
+    with (run / "classes.log").open("w") as stream:
+        subprocess.run([java, "-XX:-UsePerfData", HERE.parent / "CaseWorker.java", "verify", run / "classpaths.txt"],
+                       stdout=stream, stderr=subprocess.STDOUT)
+    log = (run / "classes.log").read_text()
+    refused = re.findall(r"^.*: java\.lang\.\w+Error.*", log, re.M)
+    # The last line is missing if the JVM died.
+    if set(refused) - UNVERIFIED.get(app, set()) or not log.endswith(f" classes verified, {len(refused)} of them refused\n"):
+        raise ValueError(f"The JVM refuses classes. See classes.log in {run.name}")
+    print(log.splitlines()[-1])
+
+
 def record_reference(baseline, report):
     if baseline.exists():
         compare(json.loads(baseline.read_text()), report)
@@ -235,6 +265,7 @@ def build(work, app, compiler, held_out=False):
     else:
         expected = json.loads(baseline.read_text())
         compare(expected, report)
+        verify_classes(run, app)
 
 
 if __name__ == "__main__":

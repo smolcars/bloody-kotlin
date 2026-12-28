@@ -298,7 +298,8 @@ that returns one. None has a fix planned yet.
   `Signature` on `emit`. A copy in a property's initializer is named
   `X$prop$$inlined$map$1` and not `X$special$$inlined$map$1`. In a lambda,
   `EnclosingMethod` names the lambda's method and not the one around it. Copies
-  of suspend lambdas have no `v = 2` in `@DebugMetadata`.
+  of suspend lambdas have no `v = 2` in `@DebugMetadata`. The class made of `Test { ... }`,
+  for a `fun interface Test<T>`, has no generic signatures.
 - The other way around, an object has the caller's type for a `reified` `T` that
   only its members' signatures name, or that is really the `T` of the class
   around the inline function, where JetBrains' keeps `T`.

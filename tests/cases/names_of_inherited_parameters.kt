@@ -20,11 +20,10 @@ val o = object : Outer.Inner { override fun g(b: Int) {} }
 // CASE: names that supertypes don't agree on
 // NAMES:
 // ONLY OURS: Main.kt:18:11: NAME_FOR_AMBIGUOUS_PARAMETER
-// ONLY OURS: Main.kt:22:15: NAME_FOR_AMBIGUOUS_PARAMETER
+// ONLY OURS: Main.kt:22:11: NAME_FOR_AMBIGUOUS_PARAMETER
 // ONLY JETBRAINS: Main.kt:18:11: NAMED_PARAMETER_NOT_FOUND
 // ONLY JETBRAINS: Main.kt:18:7: NO_VALUE_FOR_PARAMETER
 // ONLY JETBRAINS: Main.kt:22:7: NONE_APPLICABLE
-// OTHER COLUMNS: Main.kt:14:15 Main.kt:19:15 Main.kt:20:15 Main.kt:25:23
 interface A { fun foo(x: Int, z: Int) }
 interface B { fun foo(y: Int, z: Int) }
 interface C : A, B

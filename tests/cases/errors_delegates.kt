@@ -38,7 +38,6 @@ abstract class K : I, J {
 }
 // CASE: same erasure
 // NAMES:
-// OTHER COLUMNS: Main.kt:7:1
 interface Foo<T> {
     fun foo(l: List<T>)
 }
@@ -48,7 +47,6 @@ interface Bar<T> {
 class Baz(f: Foo<String>, b: Bar<Int>) : Foo<String> by f, Bar<Int> by b
 // CASE: bridges
 // NAMES:
-// OTHER COLUMNS: Main.kt:3:1
 interface B1<T> { fun foo(t: T): T }
 interface B2<K> { fun foo(t: K): K }
 class T3(val a: B1<Int>, val b: B2<Number>): B1<Int> by a, B2<Number> by b

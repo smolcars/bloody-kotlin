@@ -20,7 +20,7 @@ fun bar2(m: TMap<*>, x: MutableList<out Number>) {
 }
 // CASE: an error type left of an intersection
 // NAMES:
-// OTHER COLUMNS: Main.kt:4:12 Main.kt:4:14
+// OTHER COLUMNS: Main.kt:4:12
 fun <T> f() {
     val w: List & Any = null!!
     val u: Unr & Any = null!!

@@ -713,7 +713,7 @@ fun g() {
 // NAMES:
 // ONLY OURS: Main.kt:3:5: warning: RETURN_VALUE_NOT_USED
 // ONLY OURS: Main.kt:4:51: CANNOT_INFER_PARAMETER_TYPE
-// OTHER COLUMNS: Main.kt:10:13 Main.kt:1:43 Main.kt:9:35
+// OTHER COLUMNS: Main.kt:1:43 Main.kt:9:35
 fun <R> g(r: R, k: Int) { for (t in r - 1 .. k) {} }
 fun f(k: Int) {
     sequence {

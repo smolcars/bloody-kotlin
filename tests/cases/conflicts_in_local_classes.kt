@@ -120,7 +120,6 @@ fun main() {}
 
 // CASE: a local data class's own component1 and copy with the signature of the generated ones
 // NAMES:
-// OTHER COLUMNS: Main.kt:2:10 Main.kt:3:10 Main.kt:4:10 Main.kt:6:6 Main.kt:7:6
 fun main() {
     data class D(val a: Int) { fun copy(a: Int) = this }
     data class E(val a: Int) { operator fun component1() = 5 }
@@ -131,7 +130,6 @@ data class U(val a: Int) { @JvmName("copy") fun f(a: Int) = this }
 
 // CASE: calls of a local data class's own component1 and copy beside the generated ones
 // NAMES:
-// OTHER COLUMNS: Main.kt:3:16 Main.kt:4:20 Main.kt:5:14
 fun main() {
     data class D(val a: Int) { operator fun component1(): String = "x"; fun copy(a: Int): String = "y" }
     val (x) = D(1)

@@ -33,7 +33,6 @@ class B : A() {
 }
 // CASE: accidental override
 // NAMES:
-// OTHER COLUMNS: Main.kt:3:1
 interface B1<T> { fun foo(t: T): T }
 interface B2<K> { fun foo(t: K): K }
 class T4(val a: B1<Int>, val b: B2<Any>): B1<Int> by a, B2<Any> by b
@@ -218,7 +217,6 @@ private fun h(): IndexingSequence<Int>? = null
 internal fun i(): IndexingSequence<Int>? = null
 // CASE: override setter visibility
 // NAMES:
-// OTHER COLUMNS: Main.kt:9:18
 abstract class A {
     protected open var p: Int
         get() = 1

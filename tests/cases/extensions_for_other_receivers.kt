@@ -57,7 +57,6 @@ private fun a(x: Int) {
 // CASE: implicit receivers
 // NAMES:
 // ONLY OURS: Main.kt:12:11: UNRESOLVED_REFERENCE
-// ONLY OURS: Main.kt:23:5: CANNOT_INFER_PARAMETER_TYPE
 // ONLY JETBRAINS: Main.kt:12:11: UNRESOLVED_REFERENCE_WRONG_RECEIVER
 fun String.f() = 1
 val String.p get() = 1

@@ -169,7 +169,7 @@ fun test() {
 }
 // CASE: ambiguous @Target
 // NAMES:
-// OTHER COLUMNS: Main.kt:6:30 Main.kt:6:5
+// OTHER COLUMNS: Main.kt:6:5
 abstract class Base {
     annotation class Target(val target: AnnotationTarget)
     enum class AnnotationTarget { TYPE }

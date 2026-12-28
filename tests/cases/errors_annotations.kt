@@ -395,7 +395,6 @@ enum class E { @field:Suppress("x") A }
 // NAMES:
 // ONLY OURS: Main.kt:10:19: WRONG_MODIFIER_CONTAINING_DECLARATION
 // ONLY OURS: Main.kt:9:19: WRONG_MODIFIER_CONTAINING_DECLARATION
-// OTHER COLUMNS: Main.kt:10:19
 fun f() {
     class L {
         annotation class A
@@ -490,7 +489,6 @@ fun f(xs: List<Int>) {
 }
 // CASE: several labels on a for loop with other errors
 // NAMES:
-// OTHER COLUMNS: Main.kt:2:45
 fun f(xs: List<Int>) {
     l1@ l2@ for (x in xs) { if (x > 0) break@l1 }
 }

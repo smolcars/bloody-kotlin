@@ -1,6 +1,5 @@
 // CASE: the receiver of a companion block's extension
 // NAMES:
-// OTHER COLUMNS: Main.kt:3:13
 class MyColor(val name: String) {
     companion {
         val MyColor.Companion.EXT: MyColor get() = MyColor("x")

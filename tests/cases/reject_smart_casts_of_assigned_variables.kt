@@ -32,6 +32,11 @@ fun castInReceiver(first: String?) { var s = first; (s as String).let { s = null
     println(s.length) }
 fun castBeforeBranch(first: String?) { var s = first; if ((s as String).length > 1) { s = null }
     println(s.length) }
+fun orNull(s: String): String? = null
+fun castOfTarget(first: String?) { var s = first; s = orNull(s as String)
+    println(s.length) }
+fun requiredTarget(first: String?) { var s = first; s = orNull(requireNotNull(s))
+    println(s.length) }
 fun secondCondition(x: Int, first: String?) { when (x) { 1, first!!.length
     -> println(first.length); else -> {} } }
 fun secondConditionOfVar(x: Int, first: String?) { var s = first; when (x) { 1, s!!.length

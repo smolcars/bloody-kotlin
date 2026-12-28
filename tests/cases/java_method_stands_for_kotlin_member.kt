@@ -23,7 +23,18 @@ public class Impl implements G<Integer> {
     public void setFoo(Integer x) { f = x; }
     public Integer getBar() { return 7; }
 }
+// FILE: Base.java
+public class Base { public void setPart(Integer x) {} }
+// FILE: Mid.java
+public class Mid extends Base { public Integer getPart() { return 1; } }
+// FILE: Parts.java
+public class Parts extends Mid implements HasPart {}
 // FILE: Main.kt
+interface HasPart { var part: Int? }
+interface MorePart : HasPart { override var part: Int? }
+class OwnPart : Parts() { override var part: Int? = 3 }
+class BothParts : MorePart, Parts()
+
 open class K {
     open fun any(a: Any?) = "any$a"
     open fun two(a: Any?, b: Any?) = "two$a$b"
@@ -64,5 +75,9 @@ fun main() {
     for (c in listOf<C>(Both(), Swapped(), Further())) {
         c.foo += 5
         println("${c.foo} ${c.bar} ${(c as G<Int>).foo} ${(c as Impl).foo}")
+    }
+    for (p in listOf<HasPart>(OwnPart(), BothParts())) {
+        p.part = 4
+        println(p.part)
     }
 }

@@ -295,8 +295,8 @@ first.
 | 3 | `arrays`, `arrayfuns`, `arrayliteral`, `destructuring`, `returnvalue`, `const` | 1,754 | yes |
 | 4 | `inner`, `alias` | 2,862 | yes |
 | 5 | `object`, `anon` | 1,945 | yes |
-| 6 | `companions`, `delegated`, `localfun`, `propfun`, `typeref`, `scope` | 3,092 | |
-| 7 | `suppress`, `suppressible`, `inlinefun`, `suspend` | 4,048 | |
+| 6 | `companions`, `delegated`, `localfun`, `propfun`, `typeref`, `scope` | 3,092 | yes |
+| 7 | `suppress`, `suppressible`, `inlinefun`, `suspend` | 4,048 | yes |
 | 8 | `flow`, `narrowing`, `funcnarrow`, `always_jumps` | 4,959 | |
 | 9 | `when`, `exceptions`, `equality` | 2,583 | |
 | 10 | `stmt` | 4,007 | |

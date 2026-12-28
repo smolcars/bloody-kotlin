@@ -311,7 +311,7 @@ the declarations, describes each one to the rules and reports what they return.
 
 ### The checks that follow control flow
 
-Another 38,800 lines of `check` follow control flow, compute constants and handle
+Another 39,900 lines of `check` follow control flow, compute constants and handle
 classes and names inside expressions. They are rewritten the same way, with one
 or more pull requests for each row.
 
@@ -330,8 +330,9 @@ or more pull requests for each row.
 | 11 | `context`, `dsl`, `subtype` | 3,749 | yes |
 | 12 | `receiver` | 2,796 | yes, but for `takeTypes` and which member comes before a value, which #233 changes |
 | 13 | `expr`, `memberexpr` | 3,288 | yes |
+| 14 | In `lambda`: calls of function values, returns with a label | 1,082 | yes |
 
-The other 107,200 lines resolve calls, types and expressions or belong to
+The other 106,100 lines resolve calls, types and expressions or belong to
 plugins. Calls and types are part of the new inference, step 2 above. The plugins
 move into packages of their own.
 

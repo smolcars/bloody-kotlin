@@ -71,7 +71,7 @@ class Layouts:
         name = ".".join(f"{package}.{base}".split(".")[-2:])
         if name in self.enums:  # a byte that says which, and then room for the values of each
             size, align = map(max, zip((0, 1), *(self.struct(values, name.split(".")[0]) for values in self.enums[name])))
-            return self.struct(["u8", f"[u{8 * align}; {size // align}]"], package)
+            return self.struct(["u8", f"[u{8 * align}; {-(-size // align)}]"], package)
         if name not in self.structs:
             raise KeyError(f"{name}: this test can only read structs and enums")
         if (kind, package) not in self.layouts:
@@ -150,6 +150,12 @@ class TypeTable:
 
 
 class LayoutTest(unittest.TestCase):
+    def test_enum_with_values(self):
+        """The most bytes and the strictest alignment can be those of different values."""
+        layouts = Layouts()
+        layouts.enums = {"a.Mixed": [[], ["u32", "u32", "u32"], ["u64"]], "a.Even": [["u32"], ["u32", "u32"]], "a.Bare": [[], []]}
+        self.assertEqual([layouts.of(name, "a") for name in ("Mixed", "Even", "Bare")], [(24, 8), (12, 4), (1, 1)])
+
     def test_fields_used_as_handles(self):
         """A handle counts in steps of 8 bytes, so a field that code makes one of has to start at a multiple of 8."""
         layouts = Layouts()

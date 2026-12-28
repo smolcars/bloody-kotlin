@@ -1,0 +1,244 @@
+/// The classes of lambdas and objects that a body creates, for the callers that need copies of
+/// their own: with other classes in place of the reified type parameters.
+namespace inline
+
+/// What a copy needs to know about a class. All places are offsets in its class file.
+@derive(Copy)
+struct Original {
+    /// Its constants, and where they end.
+    starts: [u32]
+    behind_constants: u64
+    operations: [ClassOperation]
+    /// Where the exception tables have the classes that a reified type parameter stands for.
+    catches: [u64]
+    /// Which constants are Strings that its code loads, but for the names in markers.
+    strings: [bool]
+    /// Where the number of its methods is, and where they end.
+    methods: jvm.Span
+    /// The methods that a copy doesn't have. For a suspending `m`, kotlinc also writes `m$$forInline`.
+    twins: [jvm.Span]
+}
+
+/// An operation with a reified type parameter, behind its marker.
+@derive(Copy)
+struct ClassOperation {
+    kind: Kind
+    parameter: jvm.Text
+    /// Whether it's for `T?`.
+    nullable: bool
+    /// The first instruction of the marker, and the operation.
+    marker: u64
+    at: u64
+    /// The load of the parameter's name in the marker.
+    name_at: u64
+    /// Whether it calls a method that the copy gets: its value takes more code than there is room for.
+    helped: bool
+    catches: arena.List<u64>
+}
+
+/// A class that the code creates, and where it calls `needClassReification` for it.
+@derive(Copy)
+struct CreatedClass { name: jvm.Text, call: Option<u64> }
+
+/// Why a class can't be copied.
+@derive(Copy)
+enum ClassRefusal {
+    Truncated
+    ConstantKind(u8)
+    NothingCreated
+    Marker
+    NoHandler
+    EnumValues
+    EnumValueOf
+    EnumOperation
+    Operation(i64)
+}
+
+/// What is found while a class is read.
+struct Reading {
+    operations: Vec<ClassOperation> = []
+    /// The names of their type parameters, each once: a class can have the same name in two constants.
+    parameters: Vec<jvm.Text> = []
+    catches: Vec<u64> = []
+    strings: Vec<bool>
+    created: Vec<CreatedClass> = []
+}
+
+/// Reads a method whose code is at `base`, and whose exception table is at `table`.
+fn Reading.add(mut r: Reading, c: Code, base: u64, table: u64) fails { ClassRefusal } {
+    for i in 0..c.len() {
+        if c.string(i) is .Some(_) && !c.is_intrinsic(i + 1, b"reifiedOperationMarker") {
+            r.strings[constant_at(c.pool.bytes, base + c.offset(i)).to_u64()] = true
+        }
+        if c.is_intrinsic(i, b"reifiedOperationMarker") {
+            r.add_operation(c, base, table, i)?
+        } else if c.is_intrinsic(i, b"needClassReification") {
+            r.created.push(CreatedClass { name: c.created_class(i + 1) ?? { fail .NothingCreated }, call: .Some(base + c.offset(i)) })
+        } else if c.created_class(i) is .Some(name) && is_inside(c.class, c.pool.raw(name)) && !std.slice.any(r.created, { x => c.pool.raw(x.name) == c.pool.raw(name) }) {
+            r.created.push(CreatedClass { name: name, call: .None })
+        }
+    }
+}
+
+/// Whether an instruction calls one of the functions that mark reified type parameters.
+priv fn Code.is_intrinsic(c: Code, i: u64, name: [u8]) -> bool {
+    let m = c.static_call(i, b"kotlin/jvm/internal/Intrinsics") ?? { return false }
+    c.pool.is(m.name, name) && (name != b"needClassReification" || c.pool.is(m.descriptor, b"()V"))
+}
+
+/// The number of the constant that the instruction at a place loads, with `ldc` or `ldc_w`.
+fn constant_at(class: [u8], place: u64) -> u16 {
+    (if class[place] == LOAD_CONSTANT { class[place + 1].to_u64() } else { u16_at(class, place + 1) }).to_u16()
+}
+
+/// Whether a class is one that kotlinc's inliner copies with the outer one that creates it:
+/// `Outer$1`, `Outer$emit$1`.
+fn is_inside(outer: [u8], class: [u8]) -> bool {
+    if !class.starts_with(outer) || !class[outer.len()..].starts_with(b"$") { return false }
+    let rest = class[outer.len() + 1..]
+    let last = if std.bytes.rfind_byte(rest, '$') is .Some(at) { rest[at + 1..] } else { rest }
+    let negative = last.starts_with(b"-")
+    let digits = if negative || last.starts_with(b"+") { last[1..] } else { last }
+    // The program's own class can have a longer number in its name.
+    is_number(digits) && (try std.num.parse_i64_bytes(if negative { last } else { digits })).ok() is .Some(_)
+}
+
+/// Reads an operation and its marker, `reifiedOperationMarker(kind, "T")`.
+priv fn Reading.add_operation(mut r: Reading, c: Code, base: u64, table: u64, marker: u64) fails { ClassRefusal } {
+    let i = marker + 1
+    if marker < 2 || i >= c.len() || c.opcode(marker - 1) != LOAD_CONSTANT { fail .Marker }
+    let number = c.number(marker - 2) ?? { fail .Marker }
+    let name = c.string(marker - 1) ?? { fail .Marker }
+    let kind = Kind.of(number) ?? { fail .Operation(number) }
+    if !(kind == .Enum || kind.is_done_by(c.opcode(i))) { fail .Operation(number) }
+    if kind == .Enum { c.check_enum(i)? }
+    if std.slice.find_index(r.parameters, { p => c.pool.raw(p) == c.pool.raw(name) }) is .Some(known) {
+        name = r.parameters[known]
+    } else {
+        r.parameters.push(name)
+    }
+    let first = r.catches.len()
+    if kind == .Catch {
+        // Each handler has its class at the end.
+        for k in 0..c.handlers.len() { if c.handlers[k].target == c.offset(marker - 2) { r.catches.push(table + 8 * k + 6) } }
+        if r.catches.len() == first { fail .NoHandler }
+    }
+    r.operations.push(ClassOperation {
+        kind: kind, parameter: name, nullable: c.pool.raw(name).ends_with(b"?"), marker: base + c.offset(marker - 2), at: base + c.offset(i),
+        name_at: base + c.offset(marker - 1), helped: kind is .Type | .SafeCast || c.gets_entries(i),
+        catches: arena.List { start: first.to_u32(), len: (r.catches.len() - first).to_u32() },
+    })
+}
+
+/// Fails if an operation with an enum isn't `enumValues`, `enumValueOf` or `enumEntries`.
+priv fn Code.check_enum(c: Code, i: u64) fails { ClassRefusal } {
+    match c.opcode(i) {
+        ZERO => if c.opcode(i + 1) != NEW_ARRAY || !c.has_class(i + 1, b"java/lang/Enum") { fail .EnumValues }
+        NULL => if !c.gets_entries(i) && !c.gets_enum_value(i) { fail .EnumValueOf }
+        _ => fail .EnumOperation
+    }
+}
+
+/// Whether kotlinc's stand-in for `enumEntries<T>()` starts here: a null that is cast.
+priv fn Code.gets_entries(c: Code, i: u64) -> bool { c.opcode(i) == NULL && c.opcode(i + 1) == CHECK_CAST && c.has_class(i + 1, b"kotlin/enums/EnumEntries") }
+
+/// The same for `enumValueOf<T>(name)`: a call with a null in place of the class.
+priv fn Code.gets_enum_value(c: Code, i: u64) -> bool {
+    let m = c.static_call(i + 2, b"java/lang/Enum") ?? { return false }
+    c.opcode(i + 1) == LOAD_REFERENCE && c.pool.is(m.name, b"valueOf") && c.pool.is(m.descriptor, b"(Ljava/lang/Class;Ljava/lang/String;)Ljava/lang/Enum;")
+}
+
+priv fn Code.has_class(c: Code, i: u64, class: [u8]) -> bool { i < c.len() && c.instructions.list[i].operand is .Class(name) && c.pool.is(name, class) }
+
+/// The methods `m$$forInline` of a class that also has `m`.
+fn twins(pool: jvm.Pool, methods: [jvm.MethodPlace]) -> Vec<jvm.Span> {
+    let found: Vec<jvm.Span> = []
+    for m in methods {
+        let name = pool.raw(m.name)
+        if !name.ends_with(FOR_INLINE) { continue }
+        let member = name[0..name.len() - FOR_INLINE.len()]
+        if std.slice.any(methods, { o => pool.raw(o.name) == member && pool.raw(o.descriptor) == pool.raw(m.descriptor) }) { found.push(m.place) }
+    }
+    found
+}
+
+/// How the names of the methods end that are for kotlinc's inliner.
+const FOR_INLINE: [u8] = b"$$forInline"
+
+/// The class file with the types of the values of `typeOf` in the stack map frames of these
+/// methods, which it writes in full.
+fn with_frames(class: [u8], pool: jvm.Pool, behind_constants: u64, methods: [classfile.MethodPtr]) -> Vec<u8> needs { rt.Go } {
+    let edits = Edits {}
+    let numbers = ClassNumbers { known: Map.new<str, u64>(), added: Added { next: pool.len() } }
+    for i in 1..pool.len() {
+        let start = pool.starts[i].to_u64()
+        if start > 0 && class[start] == jvm.CLASS { numbers.known.insert(pool.decoded(jvm.Text { number: u16_at(class, start + 1).to_u16() }), i) }
+    }
+    for m in methods {
+        let base = m.CodeOff().to_u64()
+        // Behind the code are the handlers and the attributes.
+        let at = base + m.Code().len().to_u64()
+        at += 2 + 8 * u16_at(class, at) + 2
+        while pool.raw(jvm.Text { number: u16_at(class, at).to_u16() }) != b"StackMapTable" { at += 6 + u32_at(class, at + 2) }
+        let size = u32_at(class, at + 2)
+        let table = numbers.frames(m)
+        // The length of the method's Code is in front of its two sizes and the length of the code.
+        edits.replace(base - 12, base - 8, four_bytes(u32_at(class, base - 12) - size + table.len()))
+        edits.replace(at + 2, at + 6, four_bytes(table.len()))
+        edits.replace(at + 6, at + 6 + size, move table)
+    }
+    edits.set_u16(8, numbers.added.next)
+    edits.insert(behind_constants, move numbers.added.bytes)
+    edits.apply(class)
+}
+
+@overflow(wrap)
+priv fn four_bytes(n: u64) -> Vec<u8> { [(n >> 24).to_u8(), (n >> 16).to_u8(), (n >> 8).to_u8(), n.to_u8()] }
+
+/// The numbers of the classes that frames name.
+priv struct ClassNumbers { known: Map<str, u64>, added: Added }
+
+/// The frames of a method.
+priv fn ClassNumbers.frames(mut n: ClassNumbers, m: classfile.MethodPtr) -> Vec<u8> needs { rt.Go } {
+    let frames = m.Frames()
+    let table = two_bytes(frames.len().to_u64())
+    let next = 0i64
+    let entry = frames.first()
+    while entry >= 0 {
+        let at = frames.key_at(entry)
+        let f = frames.value_at(entry)
+        table.push(255)
+        table.push_bytes(two_bytes((at - next).to_u64()))
+        n.add_types(mut table, f.Locals())
+        n.add_types(mut table, f.Stack())
+        next = at + 1
+        entry = frames.next(entry)
+    }
+    table
+}
+
+priv fn ClassNumbers.add_types(mut n: ClassNumbers, mut table: Vec<u8>, types: rt.Slice<classfile.Vtype>) needs { rt.Go } {
+    let entries: Vec<u8> = []
+    let count = 0u64
+    let i = 0i64
+    while i < types.len() {
+        let t = types.at(i)
+        entries.push(t.Tag())
+        if t.Tag() == 7 { entries.push_bytes(two_bytes(n.of(t.Class()))) }
+        if t.Tag() == 8 { entries.push_bytes(two_bytes(t.Off().to_u64())) }
+        count += 1
+        i += 1
+        // The second place of a long or double local.
+        if t.size() == 2 && i < types.len() && types.at(i).Tag() == 0 { i += 1 }
+    }
+    table.push_bytes(two_bytes(count))
+    table.push_bytes(entries)
+}
+
+priv fn ClassNumbers.of(mut n: ClassNumbers, class: rt.Str) -> u64 needs { rt.Go } {
+    let name = class.to_str()
+    if (try n.known.get(name)).ok() is .Some(number) { return number }
+    let number = n.added.class(jvmstring.encode_modified(class.raw()))
+    n.known.insert(name, number)
+    number
+}

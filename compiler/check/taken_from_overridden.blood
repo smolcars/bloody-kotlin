@@ -1,0 +1,189 @@
+/// What functions and properties take from those that they override: default values, `operator` and `infix`, and a visibility that they
+/// aren't declared with.
+namespace check
+
+fn CheckerPtr.take_from_overridden(c: check.CheckerPtr) needs { rt.Go } {
+    let classes = c.classes()
+    for i in 0..classes.len() {
+        let d = classes.at(i)
+        take_modules(d)
+        for k in 0..d.Members().len() {
+            let .FunDecl(f) = syntax.node(d.Members().at(k)) else { continue }
+            if f.Override() {
+                c.take_from_functions(d, f)
+            } else if !f.Sym().is_nil() && c.overridden(d.Sym(), f.Sym()).len() > 0 {
+                // As in K2, a function that hides those of its supertypes without `override`, an error, takes their default values too.
+                c.report_several_inherited(f)
+            }
+        }
+    }
+}
+
+/// Gives the properties of a class that override internal ones the module that is in the JVM names of their accessors.
+priv fn take_modules(d: syntax.ClassDeclPtr) needs { rt.Go } {
+    for i in 0..d.CtorParams().len() {
+        let p = d.CtorParams().at(i)
+        if !p.PropSym().is_nil() && p.Override() { take_module(d.Sym(), p.PropSym(), (syntax.ModifiersPtr { h: p.h }).Explicit()) }
+    }
+    for i in 0..d.Members().len() {
+        if syntax.node(d.Members().at(i)) is .PropDecl(p) && p.Override() && p.Recv().is_nil() && !p.Sym().is_nil() { take_module(d.Sym(), p.Sym(), (syntax.ModifiersPtr { h: p.h }).Explicit()) }
+    }
+}
+
+/// An override declared without a visibility has the overridden property's.
+priv fn take_module(class: types.ClassSymPtr, p: types.VarSymPtr, has_visibility: bool) needs { rt.Go } {
+    if has_visibility || !p.Module().is_empty() { return }
+    class.Supertypes({ s =>
+        let overridden = if s == class || s.External() { types.VarSymPtr {} } else { s.Prop(p.Name()) }
+        if !overridden.is_nil() && !overridden.Module().is_empty() {
+            p.set_Module(overridden.Module())
+            if !p.Getter().is_nil() { p.Getter().set_Module(overridden.Module()) }
+            if !p.Setter().is_nil() { p.Setter().set_Module(overridden.Module()) }
+        }
+        p.Module().is_empty()
+    })
+}
+
+priv fn CheckerPtr.take_from_functions(c: check.CheckerPtr, d: syntax.ClassDeclPtr, f: syntax.FunDeclPtr) needs { rt.Go } {
+    for i in 0..f.Params().len() {
+        let value = f.Params().at(i).Default()
+        if value.is_nil() || c.u().expectDefaults().get(value) { continue }
+        c.report(syntax.node(value).Pos(), "DEFAULT_VALUE_NOT_ALLOWED_IN_OVERRIDE", "an overriding function is not allowed to specify default values for its parameters")
+    }
+    c.report_several_inherited(f)
+    let overridden = c.overridden(d.Sym(), f.Sym())
+    // An override declared without a visibility has the widest of the overridden functions': public if one of them is, as for the `clone()` of
+    // a Java interface that extends `Cloneable`.
+    let is_public = f.Explicit() || overridden.any_match({ o => is_declared_public(o) })
+    for i in 0..overridden.len() {
+        let o = overridden.at(i)
+        take_operator(f.Sym(), o)
+        if !is_public && f.Sym().Inherited() == 0 { take_visibility(f.Sym(), o) }
+        // The JVM name of an internal function has its module.
+        if !f.Explicit() && f.Sym().JVMName().is_empty() && !o.Module().is_empty() { f.Sym().set_Module(o.Module()) }
+        c.take_default_values(f, o)
+    }
+}
+
+/// As in Kotlin, an override of an operator or infix function is one too.
+priv fn take_operator(f: types.FunSymPtr, o: types.FunSymPtr) needs { rt.Go } {
+    let is_char_at = !o.Owner().is_nil() && o.Owner().Name().is("java/lang/CharSequence") && o.Name().is("charAt")
+    f.set_Operator(f.Operator() || o.Operator() || is_char_at)
+    f.set_Infix(f.Infix() || o.Infix())
+    let is_comparison = (o.Name().is("equals") || o.Name().is("compareTo")) && o.Params().len() == 1
+    if is_comparison || is_kotlin_operator(o) { f.set_KotlinOperator(true) }
+}
+
+/// Whether the metadata has `o` as an operator: one declared in Kotlin, a function type's `invoke`, or a Java method that is an operator in
+/// Kotlin's own classes.
+priv fn is_kotlin_operator(o: types.FunSymPtr) -> bool needs { rt.Go } {
+    if syntax.node(o.Decl()) is .FunDecl(d) { return d.Operator() || o.KotlinOperator() }
+    let owner = o.Owner()
+    if owner.is_nil() { return false }
+    if !owner.Java().is_nil() || owner.Name().is("java/lang/CharSequence") {
+        // `MutableList` has `set(index, element)`, but the `set(element)` of `MutableListIterator` isn't an operator.
+        return is_operator_of_builtin(o.Name()) && (!o.Name().is("set") || o.Params().len() == 2)
+    }
+    o.Operator() && (owner.External() && !owner.KotlinName().is_empty() || owner.Func())
+}
+
+priv const OPERATORS_OF_BUILTINS: [str; 7] = ["get", "set", "contains", "iterator", "next", "hasNext", "charAt"]
+
+/// Whether the functions of this name are operators in Kotlin's built-in classes.
+priv fn is_operator_of_builtin(name: rt.Str) -> bool needs { rt.Go } { OPERATORS_OF_BUILTINS.any({ known => name.is(known) }) }
+
+/// Whether an overridden function is public by its own declaration, and isn't an override with the visibility of those that it overrides.
+priv fn is_declared_public(o: types.FunSymPtr) -> bool needs { rt.Go } {
+    if o.Protected() || !o.Module().is_empty() || o.PackagePrivate() { return false }
+    let .FunDecl(d) = syntax.node(o.Decl()) else { return o.Decl().is_nil() }
+    d.Visibility() == syntax.Public && (d.Explicit() || !d.Override())
+}
+
+priv const INHERITS_PROTECTED: u8 = 1
+priv const INHERITS_INTERNAL: u8 = 2
+
+priv fn take_visibility(f: types.FunSymPtr, o: types.FunSymPtr) needs { rt.Go } {
+    let declared = if syntax.node(o.Decl()) is .FunDecl(d) { d.Visibility() } else { syntax.Public }
+    if o.Protected() || o.PackagePrivate() || declared == syntax.Protected {
+        // As in K2, an override of a package-private Java method is protected, on the JVM too.
+        f.set_Inherited(INHERITS_PROTECTED)
+        let owner = o.Owner()
+        if !owner.is_nil() && owner.External() && owner.JVMMethods().get(o.JVM().concat(types.FunDesc(o))) & 1 != 0 { f.set_PublicOnJVM(true) }
+    } else if !o.Module().is_empty() || declared == syntax.Internal {
+        f.set_Inherited(INHERITS_INTERNAL)
+    }
+}
+
+/// Notes the default values that a function of the program or of a library gives the override `f`.
+priv fn CheckerPtr.take_default_values(c: check.CheckerPtr, f: syntax.FunDeclPtr, o: types.FunSymPtr) needs { rt.Go } {
+    c.inheritExtDefaults(o)
+    let has_values = if syntax.node(o.Decl()) is .FunDecl(d) { check.funDeclaresDefaults(d) } else { o.Decl().is_nil() && check.declaresDefaults(o) }
+    if !has_values { return }
+    let parameters = f.Sym().Params()
+    for i in 0..parameters.len() {
+        if !o.Params().at(i).Default() || parameters.at(i).Default() { continue }
+        if f.Inline() { c.report(f.Params().at(i).P(), "NOT_YET_SUPPORTED_IN_INLINE", "functional parameters with inherited default values are not yet supported in inline functions") }
+        parameters.at(i).set_Default(true)
+    }
+    f.Sym().set_DefaultsOf(o)
+}
+
+/// Reports the parameters that get a default value from more than one of the functions that `f` overrides.
+priv fn CheckerPtr.report_several_inherited(c: check.CheckerPtr, f: syntax.FunDeclPtr) needs { rt.Go } {
+    let class = f.Sym().Owner()
+    let overridden = c.overridden(class, f.Sym())
+    for i in 0..overridden.len() { c.inheritExtDefaults(overridden.at(i)) }
+    for i in 0..f.Params().len() {
+        let p = f.Params().at(i)
+        let declaring: Vec<types.FunSymPtr> = []
+        let direct: i64 = 0
+        for k in 0..overridden.len() {
+            let o = overridden.at(k)
+            if i >= o.Params().len() || !declares_default(o, i) { continue }
+            if is_direct_supertype(class, o.Owner()) { direct += 1 }
+            if !declaring.contains(o) { declaring.push(o) }
+        }
+        if direct > 1 {
+            c.report_about(p.P(), "MULTIPLE_DEFAULTS_INHERITED_FROM_SUPERTYPES", "more than one overridden descriptor declares a default value for '%s'", [p.Name()])
+        } else if declaring.len() > 1 && i < f.Sym().Params().len() {
+            // kotlinc counts those of all supertypes, and warns of what it will report as the error for those that it misses this way.
+            c.warn_of_several_defaults(f, i, declaring)
+        }
+    }
+}
+
+priv fn CheckerPtr.warn_of_several_defaults(c: check.CheckerPtr, f: syntax.FunDeclPtr, parameter: i64, declaring: [types.FunSymPtr]) needs { rt.Go } {
+    let listed = ""
+    for o in declaring { listed = "$listed\n    ${signature_with_defaults(o).to_str()}, defined in ${check.simpleName(o.Owner()).to_str()}" }
+    let p = f.Params().at(parameter)
+    let text = "more than one function overridden by '%s' declares a default value for '%s: %s': %s\nAs the compiler can not make sure these values agree, this will be prohibited in the future. See: https://youtrack.jetbrains.com/issue/KT-36188. This will become an error in a future release."
+    c.warning(p.P(), "MULTIPLE_DEFAULTS_INHERITED_FROM_SUPERTYPES_DEPRECATION_WARNING", text, [bridge.text(f.Name()), bridge.text(p.Name()), bridge.kotlin_type(f.Sym().Params().at(parameter).Type()), bridge.text(rt.Str.of(listed))])
+}
+
+/// Whether `f` declares a default value for its parameter `i`, and doesn't inherit one.
+fn declares_default(f: types.FunSymPtr, i: i64) -> bool needs { rt.Go } {
+    if syntax.node(f.Decl()) is .FunDecl(d) { return i < d.Params().len() && !d.Params().at(i).Default().is_nil() }
+    f.Decl().is_nil() && f.DefaultsOf().is_nil() && f.Params().at(i).Default()
+}
+
+fn funDeclaresDefaults(d: syntax.FunDeclPtr) -> bool needs { rt.Go } { d.Params().any_match({ p => !p.Default().is_nil() }) }
+
+/// The function as in kotlinc's messages about default values: `fun f(x: Int = ...): Unit`.
+fn signature_with_defaults(f: types.FunSymPtr) -> rt.Str needs { rt.Go } {
+    let parameters = ""
+    for i in 0..f.Params().len() {
+        let p = f.Params().at(i)
+        let separator = if i > 0 { ", " } else { "" }
+        let value = if declares_default(f, i) { " = ..." } else { "" }
+        parameters = "$parameters$separator${p.Name().to_str()}: ${p.Type().String().to_str()}$value"
+    }
+    rt.Str.of("fun ${f.Name().to_str()}($parameters): ${f.Ret().String().to_str()}")
+}
+
+/// Whether `x` is a callable reference, `::f`.
+fn isRef(x: syntax.Node) -> bool needs { rt.Go } { syntax.node(x) is .Lambda(l) && !l.Ref().is_nil() }
+
+/// Whether `class` names `supertype` among its supertypes.
+fn is_direct_supertype(class: types.ClassSymPtr, supertype: types.ClassSymPtr) -> bool needs { rt.Go } {
+    !class.is_nil() && !supertype.is_nil() && (class.Super() == supertype || class.Interfaces().any_match({ i => i == supertype }))
+}

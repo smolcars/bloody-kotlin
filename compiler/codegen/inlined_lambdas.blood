@@ -1,0 +1,91 @@
+/// The code of a lambda in place of the call that a library's inline function makes of it.
+namespace codegen
+
+/// Writes the code of a lambda where the body calls it. The arguments of `invoke` are on the stack as objects, and the result stays there as one.
+pub fn GenPtr.inlineLambda(g: codegen.GenPtr, l: syntax.LambdaPtr) needs { arena.Memory } {
+    let code = g.code()
+    if !code.Reachable() { return }
+    let block = code.Scope()
+    defer { code.EndScope(block) }
+    let (composer, flags) = if l.Composable() { g.composeInvoke(l) } else { (-1i64, arena.Row<i64> {}) }
+    g.take_lambda_arguments(l)
+    // The lambda is the caller's code: calls of inline functions in it are mapped for their own lines.
+    let (name, line) = (g.libFn(), g.libLine())
+    g.set_libLine(0)
+    defer { g.set_libLine(line) }
+    let mark = g.mark_lambda(name.view(), l)
+    defer { if mark is .Some(m) { m.end() } }
+    // The function's values on the stack, such as `sum` in `sum += f(x)`.
+    let spilled = g.spillStack()
+    let end = classfile.NewJoin(arena.text("Ljava/lang/Object;"))
+    let context = codegen.InlineLambdaPtr.new_(codegen.InlineLambda { l, end, depth: code.Depth(), tries: g.tries().len() })
+    g.set_inl(g.inl().with(context))
+    let compose = g.compose()
+    g.composeInlineStart(context, composer, flags, g.flag_scope())
+    let has_value = l.Ret_kind() != .Unit
+    g.block(l.Body(), if has_value { lambdaRet(l) } else { types.UnitType }, has_value)
+    g.closeGroups(context.groups())
+    g.push_lambda_result(context)
+    g.set_compose(compose)
+    g.set_inl(g.inl().sub(0, g.inl().len() - 1))
+    code.Place(end)
+    g.unspill(spilled, "Ljava/lang/Object;")
+}
+
+/// Stores the arguments in the locals of the lambda's parameters.
+priv fn GenPtr.take_lambda_arguments(g: codegen.GenPtr, l: syntax.LambdaPtr) needs { arena.Memory } {
+    let params = l.ParamSyms().view()
+    // The last one is on top.
+    let arguments: Vec<i64> = []
+    for _ in params {
+        let argument = g.new_local("Ljava/lang/Object;")
+        g.local(jvm.ASTORE, argument)
+        arguments.push(argument)
+    }
+    for p in params {
+        let argument = arguments.pop() ?? 0
+        if size(p.Type()) == 0 { continue }
+        g.local(jvm.ALOAD, argument)
+        if p.Type_kind() == .Null { g.cast("java/lang/Void") } else { g.castErased(types.Type.Nullable(types.AnyType), p.Type()) }
+        g.setSlot(p, g.new_local(desc(p.Type()).view()))
+        g.named(p)
+        g.local(storeOp(p.Type()), g.slot(p))
+    }
+}
+
+/// Turns the result of an inlined lambda into the object that `invoke` returns.
+priv fn GenPtr.push_lambda_result(g: codegen.GenPtr, context: codegen.InlineLambdaPtr) needs { arena.Memory } {
+    if !g.code().Reachable() || context.direct() { return }
+    let result = context.l().Ret()
+    if result.kind == .Unit { return g.get_static("kotlin/Unit", "INSTANCE", "Lkotlin/Unit;") }
+    g.keepCast()
+    g.coerce(result, types.Type.Nullable(types.AnyType))
+}
+
+/// Writes `return@label` from an inlined lambda, which can also be in lambdas inside of that one. The `finally` blocks that it leaves run once the result
+/// is there, and what the lambda left on the stack is dropped.
+fn GenPtr.inlineReturn(g: codegen.GenPtr, x: syntax.JumpPtr) needs { arena.Memory } {
+    let code = g.code()
+    let context = codegen.InlineLambdaPtr {}
+    for inlined in g.inl().view() {
+        if inlined.l() == x.Lambda() { context = inlined }
+    }
+    if context.is_nil() { rt.panic(arena.Bytes.of("return@${x.Label().to_str()} leaves a lambda that isn't being generated")) }
+    let result = context.l().Ret()
+    g.resultAs(x.X(), lambdaRet(context.l()))
+    if !code.Reachable() { return }
+    let held = -1i64
+    if size(result) > 0 {
+        held = g.new_local(desc(result).view())
+        g.local(storeOp(result), held)
+    }
+    let groups = g.open_groups()
+    defer { g.set_open_groups(groups) }
+    if x.ToMarker() { g.toMarker(context.marker()) }
+    let has_ended = g.leaveGrouped(context.tries(), context.groups(), false)
+    code.PopTo(context.depth())
+    if held >= 0 { g.load(result, held) }
+    if !has_ended { g.endGroups(context.groups()) }
+    g.push_lambda_result(context)
+    code.Jump(jvm.GOTO, context.end())
+}

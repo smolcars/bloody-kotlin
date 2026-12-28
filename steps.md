@@ -32,14 +32,15 @@ way round: `git checkout 0945a397 -- FILE`, then commit.
 ## 3. The basic types are constants (#181)
 
 ```
+git merge b1419c26f2866217c8ecdc73c0854e6a6326bf85      # main just before, with #175; resolve conflicts as usual
 git show origin/scripts/constants:constants.py > "$TMPDIR/constants.py"
 python3 "$TMPDIR/constants.py"                          # a few seconds
 git add -A && git commit -m "Turn the basic types into constants"
-git merge -s ours S -m "Merge the constants"            # S: not on main yet, it comes here when #181 is merged
-git diff S --stat                                       # must show only your own changes
+git merge -s ours a86d79a96f0ad0cdb4845304bb675a69f022d7fe -m "Merge the constants"
+git diff a86d79a9 --stat                                # must show only your own changes
 ```
 
-Everything before the last two lines can be done now. By hand: nothing in the known forms. `blood check` refuses
+Never use `-s ours` without the merge in the first line, or your branch undoes #175. By hand: nothing in the known forms. `blood check` refuses
 what is left: a field or a method on such a constant.
 
 ## At the end

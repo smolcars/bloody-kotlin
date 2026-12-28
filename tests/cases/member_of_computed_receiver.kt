@@ -17,6 +17,8 @@ fun member(x: Named, block: Named.() -> String, with: Named.(Int) -> String, nam
     println((named[1] ?: x).with(2))
     println(named.map { it ?: x }.first().apply { }.block())
     println((x as Any as Named).block())
+    val first = named[0]
+    println(first?.block() + ", " + first?.with(3) + ", " + named[1]?.with(4))
 }
 
 fun local(x: String, block: String.() -> String, other: String?.(Int) -> String?) {

@@ -68,10 +68,33 @@ this order:
    stay the same byte for byte. [What is left](#mechanical-leftovers) has an
    order of its own.
 5. [ ] **Package-by-package rewrite**, from the leaves up.
-6. [ ] **The Go-style heap**, last.
+6. [ ] **Go's runtime.** Remove the garbage collector first: a normal compile
+   never collects, and the server can restart instead. Then goroutines,
+   channels, panics and deferred calls. What is left of the heap becomes a
+   small typed arena.
 
-Fixes for plugins and apps are paused during the trial. Phase 6 needs a
-go-ahead first.
+All of this is approved. Fixes for plugins and apps, the installer and a first
+release wait until it is done. Phase 6 needs a go-ahead first.
+
+### Until no Go is left
+
+Go is gone when `compiler/gen` and `compiler/typeid` are deleted, `rt/` holds
+nothing that imitates Go, and no code uses `rt.Go`, `rt.Iface`, `rt.Func`,
+`rt.Str`, `rt.Slice` or `rt.Map`. On 2026-12-28, 18,600 of 413,000 lines were in
+packages without any of these. Several people work on it at the same time, so
+each part has one owner:
+
+| Part | Lines | Order |
+| --- | ---: | --- |
+| Runtime: `rt`, `parallel`, `schedule`, the server | 12,500 | Now. Its first step also removes 20,000 lines of bookkeeping from the other packages. |
+| Tables and type numbers: `gen`, `typeid` | 18,700 | Now |
+| Library packages: the small ones, `kmeta`, `classfile`, `classpath`, `javasrc`, `types`, `driver`, `cmd` | 50,000 | Now, from the leaves up |
+| Plugins: Parcelize, serialization, Compose, Metro | 19,000 | Now, each into a package of its own |
+| Test tools: `bench`, `harness`, `inspect`, `metadump`, `classfile_test` | 14,000 | Now, after a shared proof in CI |
+| Syntax tree: `syntax`, `psi`, `lower` | 28,000 | After the switch to one parser |
+| Checks of declarations in `check` | 47,000 | After the open fixes |
+| Inference and calls in `check` | most of the rest | After the switch of literals and branches |
+| Code generation: `inline`, `codegen` | 55,000 | After the open fixes |
 
 ### Mechanical leftovers
 
@@ -93,8 +116,8 @@ go-ahead first.
    - [x] `Placement`
    - [x] `TryCtx`, with a named struct because it had one callback
    - [x] `ResumeCall` and `StateMachine`
-4. [ ] Replace `m_Type` and `m_Pos` with a match on the kind of node, after the
-   new parser and inference, because both change the nodes.
+4. [ ] Replace `m_Type` and `m_Pos` with a match on the kind of node, as part of
+   native nodes in `syntax`, after the switch to one parser.
 5. [ ] Turn the package variables into Blood constants. That removes the
    startup data. The heap's layout depends on it.
    - [x] The checker's name tables. `pclaRefs` goes with the code that uses it.
@@ -107,10 +130,8 @@ go-ahead first.
    - [ ] The lists of types that can be compared and hashed
    - [ ] Reflection over trees, and the type table
 6. [ ] Remove the type numbers that then have no use.
-7. [ ] Deferred calls last, if at all. They also run when the runtime recovers
-   from a panic, and a Blood `defer {}` doesn't.
-
-Steps 4, 6 and 7 need a go-ahead first.
+7. [ ] Deferred calls, together with panics. They also run when the runtime
+   recovers from a panic, and a Blood `defer {}` doesn't.
 
 **Phase 5 · Kotlin compatibility.** Compare language behavior, diagnostics
 and plugin support directly with JetBrains. Define new acceptance cases
@@ -520,8 +541,10 @@ Use at most **two sub-agents** at once, including reviewers. Allow one heavy
 build or suite at a time on the 24 GiB host. Use four Blood build workers.
 Give editing agents separate worktrees on the external drive.
 
-Work goes through small pull requests, merged with the full-send skill. Its
-review loop runs Astra and Gemini on high, for at most four rounds.
+Work goes through small pull requests, merged with the full-send skill. A
+change of behavior gets reviews by Opus and Gemini on high, for at most four
+rounds. If CI proves that the output stays the same, one round by Gemini is
+enough.
 
 The [Linux workflow](../.github/workflows/ci.yml) runs the native tests, the
 workspace check and the Python tests on every pull request and on `main`. It

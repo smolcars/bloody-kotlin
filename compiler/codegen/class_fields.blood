@@ -1,0 +1,119 @@
+/// The fields of a class: those of its properties and constants, and of its companion object's.
+namespace codegen
+
+/// Adds the field of a class's property. As with kotlinc it is private, but for that of a `@JvmField` or a `lateinit` property, and static for that of an
+/// object. With `is_set_outside`, the static initializer of the class around a companion object sets it.
+fn GenPtr.write_property_field(g: codegen.GenPtr, p: types.VarSymPtr, is_set_outside: bool) needs { arena.Memory } {
+    let declaration = property_declaration(p)
+    let visibility = declared_visibility(p)
+    let access = jvm.ACC_PRIVATE
+    if p.JvmField() {
+        access = if visibility == syntax.Protected { jvm.ACC_PROTECTED } else { jvm.ACC_PUBLIC }
+    } else if p.Lateinit() && !p.Private() {
+        // Its setter's visibility, as with kotlinc.
+        access = lateinit_access(declaration)
+    }
+    if is_set_outside && !p.StaticField() && access == jvm.ACC_PRIVATE {
+        access = 0
+    } else if !p.Mutable() {
+        access |= jvm.ACC_FINAL
+    }
+    if p.StaticField() { access |= jvm.ACC_STATIC }
+    let (c, name) = (g.cls(), p.Name().view())
+    if !declaration.is_nil() && declaration.Plugin() && g.write_serializer_field(name, descriptor_of(p.Type()).view()) { return }
+    let annotations = property_annotations(p)
+    let t = types.FieldType(p)
+    let descriptor = descriptor_of(t)
+    g.add_field(access | field_flags(annotations), name, descriptor.view())
+    // As with kotlinc, the field of a delegate has a signature only if it is a companion object's.
+    if declaration.is_nil() || declaration.DelegateOf().is_nil() || !p.Owner().is_nil() && !p.Owner().CompanionOf().is_nil() {
+        g.sign_field(c.LastField(), SignaturePart { t, written: property_type_ref(p) }, descriptor.view(), p.Mutable(), annotations, p.Owner())
+    }
+    annotate_field(c.LastField(), annotations, p.Type())
+}
+
+/// Adds a field that the serialization plugin declares otherwise than the class's own, if it is one: those of a generic class's `$serializer` with the
+/// serializers of its type arguments, and the descriptor that an object keeps.
+priv fn GenPtr.write_serializer_field(g: codegen.GenPtr, name: [u8], descriptor: [u8]) -> bool needs { arena.Memory } {
+    if name == b"$cachedDescriptor" {
+        g.add_field(jvm.ACC_PRIVATE | jvm.ACC_STATIC | jvm.ACC_FINAL, name, descriptor)
+        return true
+    }
+    if !name.starts_with("typeSerial") { return false }
+    let c = g.cls()
+    let access = jvm.ACC_PRIVATE | jvm.ACC_FINAL | jvm.ACC_SYNTHETIC
+    g.add_field(access, name, descriptor)
+    c.LastField().SetSignature(arena.text("Lkotlinx/serialization/KSerializer<*>;"))
+    // The plugin's code doesn't call this getter.
+    let code = g.code()
+    g.begin(access, types.GetterName(lasting_text(name)).view(), joined(["()", descriptor]))
+    g.local(jvm.ALOAD, g.this_local())
+    g.get_field(c.Name().view(), name, descriptor)
+    g.op(jvm.ARETURN)
+    g.check()
+    g.set_code(code)
+    true
+}
+
+/// The declaration of a property that isn't a parameter of a constructor, or nil.
+fn property_declaration(p: types.VarSymPtr) -> syntax.PropDeclPtr needs { arena.Memory } {
+    if syntax.node(p.Decl()) is .PropDecl(d) { d } else { syntax.PropDeclPtr {} }
+}
+
+priv fn declared_visibility(p: types.VarSymPtr) -> u8 needs { arena.Memory } {
+    match syntax.node(p.Decl()) {
+        .PropDecl(d) => d.Visibility()
+        .CtorParam(d) => d.Visibility()
+        _ => syntax.Public
+    }
+}
+
+/// The access flag of the `$annotations` method of a class's property. An override without a modifier has the visibility of the property it overrides.
+fn property_annotations_access(p: types.VarSymPtr) -> u16 needs { arena.Memory } {
+    if declared_visibility(p) == syntax.Private || p.Private() { return jvm.ACC_PRIVATE }
+    if is_getter_protected(p) { jvm.ACC_PROTECTED } else { jvm.ACC_PUBLIC }
+}
+
+/// Adds the fields that a class has for the `@JvmField` properties of its companion object.
+fn GenPtr.write_companion_fields(g: codegen.GenPtr, d: syntax.ClassDeclPtr) needs { arena.Memory } {
+    let companion = companion_of(d)
+    if companion.is_nil() { return }
+    for p in companion.Sym().Props().view() {
+        if p.StaticField() && p.HasField() && p.ConstOwner() != p.Owner() { g.write_property_field(p, false) }
+    }
+}
+
+/// Adds the static fields for the constants of an object or of a class's companion object. They have the values that are known here, and the static
+/// initializer sets the others.
+fn GenPtr.write_constant_fields(g: codegen.GenPtr, d: syntax.ClassDeclPtr) needs { arena.Memory } {
+    let c = g.cls()
+    for p in constant_fields(d) {
+        let (v, annotations) = (p.Sym(), p.Annotations().view())
+        let descriptor = descriptor_of(v.Type())
+        let visibility = if p.Visibility() == syntax.Protected { jvm.ACC_PROTECTED } else { jvm.ACC_PUBLIC }
+        let value = field_constant(c, v)
+        if value != 0 {
+            if p.Visibility() == syntax.Private { visibility = jvm.ACC_PRIVATE }
+            c.AddConstField(visibility | jvm.ACC_STATIC | jvm.ACC_FINAL | field_flags(annotations), p.Name(), descriptor, value)
+        } else {
+            g.add_field(visibility | jvm.ACC_STATIC | jvm.ACC_FINAL, p.Name().view(), descriptor.view())
+        }
+        annotate_field(c.LastField(), annotations, v.Type())
+    }
+}
+
+/// Lists the components of a record, a `@JvmRecord` data class: the properties of its constructor. They have the signatures of the fields, and those of
+/// their annotations that Java applies to components.
+fn write_record_components(c: classfile.ClassPtr, d: syntax.ClassDeclPtr) needs { arena.Memory } {
+    let super = d.Sym().Super()
+    if super.is_nil() || !super.Name().is("java/lang/Record") { return }
+    for declared in d.CtorParams().view() {
+        let p = declared.PropSym()
+        if p.is_nil() { continue }
+        let component = c.AddRecordComponent(p.Name(), descriptor_of(types.FieldType(p)))
+        let signature = c.FieldSignature(p.Name())
+        if !signature.is_empty() { component.SetSignature(signature) }
+        let annotations = [a for a in property_annotations(p) if !a.Class.is_nil() && a.Class.RecordComponent()]
+        write_annotations(.Member(component), annotations, ON_FIELD)
+    }
+}

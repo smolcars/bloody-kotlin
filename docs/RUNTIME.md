@@ -34,6 +34,13 @@ runs inside a scope.
   objects alive. Untyped storage is scanned for anything that looks like
   a handle. Put raw data such as filters in a byte slice, and large numbers
   such as file times that outlive a compile in text.
+- The collector also reads the unused bytes between two fields, and Blood may
+  leave anything there. In whatever outlives a compile, give them a field of
+  their own that is zero. `tools/test_layouts.py` checks this for typed records
+  and values made once. It doesn't see other values made with `rt.Ptr.new`,
+  such as the variables of a closure, or the elements of slices and maps. About
+  60 kinds of those still have such bytes. From reading the code, each belongs
+  to a single compile or to a tool.
 - Objects boxed under a type tag must match the size and fields in the
   [shared type table](../compiler/gen/data.blood).
 - After a recovered panic, a helper thread in a scope releases its memory
@@ -60,7 +67,7 @@ run `blood build --self-profile` and read the line `access`.
 
 ## Closures
 
-Blood 0.0.23 can pass a closure on but not store one. Replace a callback in a
+Blood 0.0.25 can pass a closure on but not store one. Replace a callback in a
 struct by an enum with a case for each, as `Lvalue` in
 [codegen](../compiler/codegen/lvalue.blood) does. Some structs still hold an
 `rt.Func`, a number that a table turns into a function.

@@ -10,7 +10,7 @@ and evidence are in the [archived docs](https://github.com/smolcars/bloody-kotli
 | Input | Pin |
 | --- | --- |
 | [JetBrains Kotlin](https://github.com/JetBrains/kotlin) | `v2.5.0`, commit `9e595e8c8769c928d75875e38cf9daa27f10105e` |
-| Blood / test JDK | 0.0.23 / 21 |
+| Blood / test JDK | 0.0.25 / 21 |
 | [App copies](apps.tsv) | Each row gives the name, GitHub repository, commit, Gradle root and variant |
 | [kc](https://github.com/barteo/kotlin-compiler-go), the original compiler | `a7c399348f5bd04eb8757572908e6fdac9b75885` |
 | [go2blood and runtime](https://github.com/smolcars/bloody-tsc), used for the translation | `c59089960f0240dcc98a32bc10d7ecee98e83ffc` |
@@ -57,7 +57,10 @@ this order:
 
    The steps:
    - [x] The checker reads annotation arguments as expressions, not as tokens.
-   - [ ] Both parsers build those expressions directly, without the tokens.
+   - [x] Both parsers build those expressions directly, without the tokens.
+   - [x] The tests make their trees with the new parser. Those about invalid
+     code compare the errors users get, and say where kotlinc 2.5.0 reports
+     others.
    - [ ] Switch, and delete the old parser, the fallback to the new one and
      the `KC_FRONTEND` setting.
 4. [ ] **Mechanical cleanup.** Remove trace calls, string tables, numbered
@@ -74,7 +77,7 @@ go-ahead first.
 
 | Where | What is left |
 | --- | --- |
-| `gen/data.blood`, `gen/text.blood` | 8,800 lines of startup data. About 370 package variables point into it by a fixed address. The type table still has a record for each of its 1,631 types, but only half of them have a use. |
+| `gen/data.blood`, `gen/text.blood` | 7,900 lines of startup data. About 130 package variables point into it by a fixed address. The type table still has a record for each of its 1,631 types, but only half of them have a use. |
 | `gen/call.blood` | 9,500 lines that map numbers to 1,700 functions, some of them in tests |
 | `gen/method.blood` | 41 interface tables with 220 cases. 7 keep `javasrc` independent of the class path. `m_Type` and `m_Pos` have most of the calls. |
 | `typeid/ids.blood` | 225 type numbers, all in use |
@@ -94,6 +97,15 @@ go-ahead first.
    new parser and inference, because both change the nodes.
 5. [ ] Turn the package variables into Blood constants. That removes the
    startup data. The heap's layout depends on it.
+   - [x] The checker's name tables. `pclaRefs` goes with the code that uses it.
+   - [ ] The tables of the other packages. Those of `syntax` and `inline` are left
+     until others are done with that code.
+   - [x] The verifier's tables, which only tests use. `defaultOn` stays a variable, because the verifier sets it at
+     its start.
+   - [ ] Error values
+   - [ ] Objects that the compiler knows by identity, such as `types.IntType`
+   - [ ] The lists of types that can be compared and hashed
+   - [ ] Reflection over trees, and the type table
 6. [ ] Remove the type numbers that then have no use.
 7. [ ] Deferred calls last, if at all. They also run when the runtime recovers
    from a panic, and a Blood `defer {}` doesn't.
@@ -191,7 +203,7 @@ Known limits outside both phases:
 - Large modules take a lot of memory: DuckDuckGo's app module, 1,656 files,
   takes 9.3 GB.
 - The code still uses the translated [memory model](RUNTIME.md), shared
-  type tables and numbered callbacks. Blood 0.0.23 can't store a function
+  type tables and numbered callbacks. Blood 0.0.25 can't store a function
   that reads this heap: a stored `fn(...)` can't use `rt.Go` from around it
   or open `std.Unsafe` or `rt.C` itself, and a C export can't be one. An enum
   with a case for each callback can, as in
@@ -199,6 +211,35 @@ Known limits outside both phases:
   the checker knows what each case captured. It is aligned to 4 bytes though,
   not 8, so check the offsets when one replaces a callback inside a struct.
 - Smaller limits are marked `shortcut:` in the source.
+
+### The checks of declarations
+
+`compiler/check` without its tests has 193,000 lines besides the warnings, which
+are done. 47,000 of them check declarations. They are rewritten by hand in this
+order, from the parts that only read to those that others build on. Rows 11 and
+14 take several pull requests, the others one each. The output stays the same
+first. Wrong positions and texts of a part follow in a small pull request.
+
+| Row | Files | Lines | Done |
+| --- | --- | --- | --- |
+| 1 | `exposed`, `explicitapi`, `exposeboxedsealed` | 1,105 | |
+| 2 | `modifiers`, `javaredecl` | 788 | |
+| 3 | `expectequals`, `expectignore`, `expectdefaults`, `expectannot` | 2,125 | |
+| 4 | `jvmclash`, `jvmsig`, `versionoverload` | 2,008 | |
+| 5 | `overloads` | 1,222 | |
+| 6 | `classrules`, `operatorof`, `initorder`, `repeatable`, `annottarget`, `annotambig` | 1,479 | |
+| 7 | `inherited`, `inheritedprop`, `strict_equals`, `delegationself`, `delegationgeneric` | 2,590 | |
+| 8 | `inlinechecks`, `inlinevisible`, `inline` | 2,611 | |
+| 9 | `variance`, `bounds`, `typeparams` | 1,615 | |
+| 10 | `visibility`, which every part uses | 1,530 | |
+| 11 | `annotation`, `annotations`, `annotresolve`, `annottypeargs`, `typeannot`, `jvmannot` and smaller ones | 5,721 | |
+| 12 | `expect`, `expectmatch`, `jsig` | 3,234 | |
+| 13 | `imports`, `starimports`, `platformclass` | 1,345 | |
+| 14 | `ctor`, `defaults`, `assign`, `companion`, `backingfield`, `richerrors`, `optin`, `declare`, `members`, `class`, `delegation`, `tailrec`, `declinfer`, `value` | 19,438 | |
+
+The other 146,000 lines resolve calls, types and expressions or belong to
+plugins. Calls and types are part of the new inference, step 2 above. Nobody has
+taken the plugins (Metro, serialization, Parcelize and Compose) yet.
 
 ## Known gaps
 
@@ -209,6 +250,14 @@ that returns one. None has a fix planned yet.
 
 **Different results at run time**
 
+- A library's `inline fun <T> f(b: () -> T) = try { try { b() } finally { close() } }
+  catch (e: IOException) { null }`: if the lambda returns from its caller and
+  `close()` throws, the library's own `catch` and outer `finally` are skipped.
+- `null as T` with a `Comparable` for a reified `T` says "non-null type
+  java.lang.Comparable" where JetBrains' says "kotlin.Comparable".
+- An object in an inline function keeps the function's `T` in its generic
+  superclass, `Base<T>`, where JetBrains' has the caller's type. Only reflection
+  sees it.
 - A branch whose value isn't used can miss a check. With `null` or a value of
   the wrong class, JetBrains' throws and ours goes on. It happens when the call
   ends an `if`, `when` or `try` inside another branch, when it is a generic
@@ -223,6 +272,9 @@ that returns one. None has a fix planned yet.
 - A private extension property of a superclass is chosen over a visible one, and
   can be used where JetBrains' refuses it. A subclass can't declare its own.
 - `d(h.s)` in `if (h?.s is A?)` calls `d(Any?)`, not `d(A?)`.
+- `print(try { mutableListOf("a") } catch ...)` beside a function of the program
+  `<T : MutableList<Any>> print(x: T)` calls Kotlin's. The type of a `try` isn't
+  inferred together with a type parameter's bound.
 - A suspend `fun interface` made of a lambda, `F<V> { ... }`, returns a value
   class without its box.
 - `J.nn()` isn't checked where a generic Kotlin function passes it on, as in
@@ -247,11 +299,24 @@ that returns one. None has a fix planned yet.
 
 - `-language-version` only changes the rules for `return` in a function with an
   expression body. With 2.2, context parameters and `@all:` still compile.
+- `@Suppress("INVISIBLE_REFERENCE")` or `@Suppress("INVISIBLE_MEMBER")` anywhere
+  in a file hides every use of a private, internal or protected declaration in
+  the whole file. With JetBrains', the first one hides only those inside what it
+  annotates, and the second one none.
+- `@Suppress` on a statement or an expression also hides what follows it on its
+  last line: the second error in `@Suppress("DSL_SCOPE_VIOLATION") a(); a()`.
+  Parameters and declarations without braces are the same. The syntax tree
+  doesn't say where a node ends. `lower` can, once it is the only way to make
+  one.
 - An annotation class marked with the program's own `@Repeatable`, not
   Kotlin's, can be repeated. Reading the annotations then fails.
 - A class whose private extension function matches a Java interface's method
   doesn't have to implement it. Calling it throws an `AbstractMethodError`.
 - Two functions that `@JvmExposeBoxed` gives the same signature.
+- `suspend fun listOf(vararg x: Int): List<Int>` of the program, called as
+  `listOf(1)` outside a coroutine, is accepted as a call of Kotlin's.
+- `class D : J() { override var e = "" }`, where the Java class J overrides both
+  accessors of `open var e = ""`.
 - A lambda that returns a lambda, where only another type fits:
   `listOf(g({ 1L }) { }, g({ { 1 } }) { })` for a `<T> g(a: () -> T, b: (T) -> Unit)`.
 - An operator with an operand that never returns: `1 + stop()` with
@@ -264,9 +329,14 @@ that returns one. None has a fix planned yet.
   `expect fun <T> over(a: T): T` with `actual fun <U> over(a: U): U`. JetBrains'
   says "the 'expect' and the 'actual' declarations are incompatible", because
   "the names of type parameters are different".
-- An inner class of a generic class, where Java names it after a Kotlin class
-  (`KSub.Inner`) or names an inner class of a Kotlin one with a dot (`Mid.Deep`).
-  Ours takes it as raw, so `put(1)` is accepted where only a `String` is.
+- `expect` declarations and their `actual` ones in the same module, with
+  `-Xmulti-platform` but without `-Xfragments`. There, the names in the function
+  types of `expect` declarations aren't checked either:
+  ``expect fun h(k: (`n>`: Int) -> Unit)`` with
+  `actual fun h(k: (Int) -> Unit) {}`.
+- In Gradle builds, common code that uses something of the platform. The hook in
+  `tools/apps/` doesn't pass the fragments of a multiplatform module on, so the
+  common code isn't checked on its own.
 - `Inner` in a Java class that extends a Kotlin `KBase`, where the superclass of
   `KBase` is an alias of `Outer<String>`. Inside a class that extends
   `Outer<Integer>`, ours takes it as `Outer<Integer>.Inner`, so `val n: Int =
@@ -278,9 +348,21 @@ that returns one. None has a fix planned yet.
   classes, makes the compiler run out of memory when Kotlin calls one of its
   methods. JetBrains' crashes as well, but only on the call: a type `A` or `A()`
   compiles.
+- Two library classes that extend each other, `X<T> extends Y<T>` and `Y<T>
+  extends X<T>`, and a Java class that extends one of them: the compiler never
+  ends. JetBrains' compiles it. javac can't write such classes in one run. The
+  same with a Java source `B` that extends a library's `C`, which extends `B`.
+- `KG<Long>.KIn.Inner` in a Java source, for a Kotlin `inner class KIn :
+  Outer<T>()` in `KG<T>`: ours doesn't find the type, so any use of it is
+  accepted.
 
 **Different messages**
 
+- A lambda with the wrong number of parameters, for a `fun interface Shown {
+  @Composable fun show(a: Pair<Int, Int>) }`: in ``Shown { (`a>`, b), c -> }``
+  JetBrains' also refuses the name `a>`.
+- After `f(x ?: null!!)`, with the elvis as an argument, JetBrains' still takes
+  `x` for one that may be null. Ours warns of the safe call in `x?.length` there.
 - A Java class in package `p` whose superclass `N` doesn't exist: ours can't
   access `p.N`, JetBrains' `N`.
 - 25% of the errors (6,175 of 24,903) and 9% of the warnings (367 of 4,163)
@@ -288,13 +370,37 @@ that returns one. None has a fix planned yet.
   Measured on December 27, 2026 on the tests with a single file of JetBrains'
   diagnostics suite. It doesn't count missing or extra messages, and pairs can be
   matched wrongly where a kind of message occurs twice on neighboring lines.
+- `@A(Nope::name)` for a class `Nope` that doesn't exist: JetBrains' also says
+  "annotation argument must be a compile-time constant".
 
 **Refused, but valid**
 
+- `return` through two `finally` blocks of a library's inline functions that both
+  suspend: "'return' is not allowed here".
+- A `crossinline` and a `noinline` lambda that a library's inline function gives
+  to the same object.
+- A lambda in an inline function's `crossinline` lambda that uses the parameters
+  of both, over two levels: "local 5 is not allocated".
+- `listOf(object : () -> String { ... }, { "b" })` where a `List<() -> String>`
+  is expected.
+- `import kotlin.arrayOf as a`, and the same for the other functions that make
+  arrays.
+- `if (c) requireNotNull(Box()) else ...` beside a function of the program
+  `<T> requireNotNull(p: (T) -> Boolean)`: ours doesn't go on to Kotlin's.
+- `with(cached ?: mutableListOf("a")) { }` for a `cached: MutableList<String>?`
+  beside a function of the program `with(x: MutableList<Any>, f: () -> Unit)`:
+  ours doesn't go on to Kotlin's. The same holds for a `try`.
+- `with("a".boxed) { }` for a `val <T> T.boxed: MutableList<T>` beside that
+  function: ours doesn't infer `Any` for the property's type parameter.
+- `f(if (c) 1 else 2)` for a `fun f(x: Comparable<Long>)`. A literal without the
+  `if` is accepted.
 - `J.get()!!` at the end of a branch whose value isn't used.
+- `S().N<Byte>()` for an inner class `N<U>` of a Java class: ours drops the type
+  argument, so `first()` is an `Any!` and not a `String!`.
+- `Mark`, an inner class that a Java class inherits from a Kotlin `inner class
+  KSC : KeyCursor()`: "cannot access class 'Mark'".
 - A `String` from `Inner` in a Java source whose class extends `Outer<String>`,
-  where `Outer` is a library's class or the source names `Inner` in a static
-  class: ours takes it as raw.
+  where the source names `Inner` in a static class: ours takes it as raw.
 - A Java field of type `T.Inner` for a `T extends Outer<String>`: ours takes it
   as `T`.
 - `run { if (c) J.get() else throw e }`, also with a generic Kotlin function.
@@ -307,10 +413,23 @@ that returns one. None has a fix planned yet.
 - `h.a` in the `else` branch of `when (h?.a) { is Int? -> 0; else -> h.a }`.
 - `with(C()) { f() }` if C has `f` from an interface and a superclass has a
   private one.
+- `class Both : A, B()`, where the interface A has `val foo: Int? get() = 1` and
+  the class B has `fun getFoo(): Int?`, also in Java. JetBrains' gives `Both` a
+  `getFoo` that calls A's; ours reports a clash.
+- `class D : J(), I`, where the Java class J implements a Kotlin interface's `foo`
+  with `getFoo()` and the Kotlin interface I has a `fun getFoo()` with a body.
 - `listOf(g({ listOf(1L to 1) }) { }, g({ listOf(any) }) { })` for the `g` above
   and an `any: Any`.
 - `a.toString()` and the other methods of `Any` on a Java class whose superclass
   doesn't exist.
+- An error that a `@Suppress` in a string template hides, as in
+  `"${@Suppress("DSL_SCOPE_VIOLATION") a()}"`.
+- The file's `const val A`, used in a class whose superclass has a private `A`
+  in a `companion { }` block: "cannot access 'A'".
+- `@Suppress("CONDITION_TYPE_MISMATCH")` and
+  `@Suppress("FIELD_INITIALIZER_TYPE_MISMATCH")` hide nothing. The code with a
+  `String` as a condition, or as an `Int` field, would fail verification. With
+  JetBrains', it throws a `ClassCastException`.
 - `@A l@ val (a, b) = p` for an annotation that expressions can have. JetBrains'
   accepts it, but then nothing can use `a` and `b`.
 
@@ -321,6 +440,8 @@ that returns one. None has a fix planned yet.
   on a setter's own parameter, as `set(@P v)`. Value classes place these
   correctly. Annotations on a context parameter itself are lost everywhere.
 - A `typealias` of `@Throws` does nothing on a function.
+- An annotated `object {}` loses its annotations in a string template, and where
+  a plugin copies the default value that it is in.
 - With `-jvm-default=disable`, a property's annotations and `@Throws` aren't on
   its `DefaultImpls` methods.
 - `@JvmOverloads` makes public overloads of a private or sealed class's
@@ -346,6 +467,8 @@ that returns one. None has a fix planned yet.
 
 - A `null` from `J.get()` after `?:`, or used as a number, throws a
   `NullPointerException` with another message.
+- The message of a failed cast to a type parameter, `x as T`, doesn't name the
+  function or class that declares `T`.
 - `!!` on a value that an unchecked cast made a `Nothing?` throws a
   `ClassCastException`, not a `KotlinNothingValueException`.
 

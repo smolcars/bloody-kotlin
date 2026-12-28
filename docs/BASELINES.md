@@ -12,7 +12,7 @@ The [frozen results](../tests/baseline) come from the Go compiler with our
 fixes, just before the move to Blood. All 23 packages together have 5,730
 passes and 489 skips, counting tests and subtests separately. Our compiler
 last matched all of them, and the eight Kotlin reports, after the update to
-Blood 0.0.23.
+Blood 0.0.25.
 
 - 450 skips are the half of a case that runs without the standard library.
   The other half runs with it.

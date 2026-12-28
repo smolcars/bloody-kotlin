@@ -152,15 +152,50 @@ fn GenPtr.inlinedLambda(g: codegen.GenPtr, v: types.VarSymPtr) -> (syntax.Lambda
     if v.is_nil() {
         return (syntax.LambdaPtr {}, codegen.SrcInlinePtr {})
     }
-    let ctx: codegen.SrcInlinePtr = codegen.SrcInlinePtr {}
-    if g.srcInl().len() > 0 {
-        ctx = g.srcInl().at(g.srcInl().len() - 1)
-    } else if g.copied().len() > 0 {
-        ctx = g.copied().at(g.copied().len() - 1)
-    } else {
-        return (syntax.LambdaPtr {}, codegen.SrcInlinePtr {})
-    }
+    let ctx = g.innermostCopy()
+    if ctx.is_nil() { return (syntax.LambdaPtr {}, codegen.SrcInlinePtr {}) }
     return (ctx.lambdas().get(v), ctx)
+}
+
+/// The copy of an inline function whose code is being generated, also in the method of a lambda or
+/// object in it. Nil outside of copies.
+fn GenPtr.innermostCopy(g: codegen.GenPtr) -> codegen.SrcInlinePtr needs { rt.Go } {
+    let copies = if g.srcInl().len() > 0 { g.srcInl() } else { g.copied() }
+    if copies.len() == 0 { codegen.SrcInlinePtr {} } else { copies.at(copies.len() - 1) }
+}
+
+/// The copies around ctx, a copy that the method being generated is in. Ctx itself only knows
+/// those of the method that it was copied into.
+fn GenPtr.copiesAround(g: codegen.GenPtr, ctx: codegen.SrcInlinePtr) -> rt.Slice<codegen.SrcInlinePtr> needs { rt.Go } {
+    let i = g.copied().index_of(ctx, { a, b => a == b })
+    if i < 0 { ctx.outer() } else { g.copied().sub(0, i) }
+}
+
+/// Generates code of the caller of the copy ctx, of which l is a lambda, while the code of that
+/// copy or of others in it is being generated. In the method of a lambda or object of theirs, it
+/// reads its variables from what copyLambdas made the method capture.
+fn GenPtr.asCaller(g: codegen.GenPtr, ctx: codegen.SrcInlinePtr, l: syntax.LambdaPtr, run: () -> ()) needs { rt.Go } {
+    rt.gc_enter()
+    defer { rt.gc_leave() }
+    let (copies, copied, standIns, reified, noLines, lines) = (g.srcInl(), g.copied(), g.standIns(), g.lambdaReified(), g.noLines(), g.lines())
+    if copies.index_of(ctx, { a, b => a == b }) >= 0 {
+        g.set_srcInl(ctx.outer())
+        g.set_noLines(ctx.noLines())
+        g.set_lines(ctx.lines())
+    } else {
+        g.set_copied(g.copiesAround(ctx))
+        g.set_srcInl(rt.Slice<codegen.SrcInlinePtr> {})
+        g.set_standIns(g.standInsOf(l))
+        g.set_lambdaReified(ctx.callerReified())
+        g.set_noLines(noLines + 1)
+    }
+    run()
+    g.set_srcInl(copies)
+    g.set_copied(copied)
+    g.set_standIns(standIns)
+    g.set_lambdaReified(reified)
+    g.set_noLines(noLines)
+    g.set_lines(lines)
 }
 
 // inlinedArg returns the lambda that call x passes for parameter i if it
@@ -299,6 +334,15 @@ pub fn GenPtr.inlineBody(g: codegen.GenPtr, x: syntax.CallPtr, d: syntax.FunDecl
     rt.defer_call(rt.Func.of(224, g.h))
     rt.defer_call(rt.Func.of(225, rt.Ptr.new<(codegen.GenPtr, i64)>((g, g.shared().renamed().len())).h))
     let f = d.Sym()
+    // Inside of another copy of d, this one starts from what the checker recorded: see recapture.
+    if g.shared().captured().len() > 0 {
+        let outerCaptures = codegen.recapture(g.shared(), d, rt.Map<types.VarSymPtr, rt.Slice<types.VarSymPtr>> {})
+        rt.defer_call(rt.Func.of(250, rt.Ptr.new<rt.Slice<rt.Func>>(outerCaptures).h))
+    }
+    if g.shared().standIns().len() > 0 {
+        rt.defer_call(rt.Func.of(250, rt.Ptr.new<rt.Slice<rt.Func>>(g.ownStandIns(d)).h))
+    }
+    g.ownNames(d)
     let lambdaParams = g.lambdaArgParams(x, d)
     if g.reifiedArgs(x, f).len() > 0 {
         g.nameObjects(d, { a => codegen.GenPtr_inlineBody_test(a) })
@@ -308,7 +352,8 @@ pub fn GenPtr.inlineBody(g: codegen.GenPtr, x: syntax.CallPtr, d: syntax.FunDecl
     rt.defer_call(rt.Func.of(226, rt.Ptr.new<rt.Func>(g.copySerializers(x, f)).h))
     let c = g.code()
     let saved = g.saveSlots(d)
-    rt.defer_call(rt.Func.of(227, rt.Ptr.new<(codegen.GenPtr, rt.Map<types.VarSymPtr, i64>)>((g, saved)).h))
+    let hidden = g.hideCaptured(saved)
+    rt.defer_call(rt.Func.of(227, rt.Ptr.new<(codegen.GenPtr, rt.Map<types.VarSymPtr, i64>, rt.Map<types.VarSymPtr, i64>)>((g, saved, hidden)).h))
     // The copy's lines are mapped to the function's file, for the
     // outermost call's line, and its locals named with one more $iv.
     let callerLines = g.lines()
@@ -360,25 +405,7 @@ pub fn GenPtr.inlineBody(g: codegen.GenPtr, x: syntax.CallPtr, d: syntax.FunDecl
     }
     // The body of a member of an inner, local or anonymous class reads
     // what the class captures, its outer instance among them, from self.
-    let o = f.Owner()
-    if r#self >= 0 && (o.Anonymous() || o.Inner() || o.Local()) {
-        if syntax.node(o.Decl()) is .ClassDecl(cd) {
-            let items = cd.Captures()
-            for index in 0i64..items.len() {
-                let v = items.at(index)
-                saved.set(v, g.slot(v))
-            }
-            let (_, od) = codegen.outerLocal(cd)
-            if !od.is_nil() {
-                let items = od.Captures()
-                for index in 0i64..items.len() {
-                    let v = items.at(index)
-                    saved.set(v, g.slot(v))
-                }
-            }
-            g.loadCaptures(cd, r#self)
-        }
-    }
+    let captures = if r#self >= 0 { g.memberCaptures(f.Owner(), r#self) } else { rt.Map<types.VarSymPtr, i64> {} }
     // A function value converted to a suspend one is inlined as the
     // conversion's lambda, as kotlinc's: see convertedArg.
     let convs = rt.Map.make<i64, syntax.LambdaPtr>(0)
@@ -466,7 +493,7 @@ pub fn GenPtr.inlineBody(g: codegen.GenPtr, x: syntax.CallPtr, d: syntax.FunDecl
         }
     }
     // The lambdas that nested code invokes are copied there.
-    rt.defer_call(rt.Func.of(230, rt.Ptr.new<rt.Func>(g.copyLambdas(d, lambdas, owners)).h))
+    rt.defer_call(rt.Func.of(230, rt.Ptr.new<rt.Func>(g.copyLambdas(d, lambdas, owners, captures)).h))
     // A composable's copy is a flag scope of its own.
     let r#scope = g.r#scope()
     if f.Composable() && !r#scope.is_nil() {
@@ -485,7 +512,7 @@ pub fn GenPtr.inlineBody(g: codegen.GenPtr, x: syntax.CallPtr, d: syntax.FunDecl
     // is suspended. Nested calls must not append over those copies,
     // including when the lambda is forwarded through a library.
     let outer = g.srcInl().clipped()
-    let defaults = codegen.SrcInlinePtr.new_(codegen.SrcInline { d: d, end: codegen.join(f.Ret()), depth: c.Depth(), tries: g.tries().len(), lambdas: lambdas, owners: owners, outer: outer, reified: g.reifiedArgs(x, f), callerReified: callerReified, noLines: g.noLines(), lines: callerLines, r#fn: r#fn, r#self: r#self, defaults: true, inl: g.inl().len(), r#scope: r#scope })
+    let defaults = codegen.SrcInlinePtr.new_(codegen.SrcInline { d: d, end: codegen.join(f.Ret()), depth: c.Depth(), tries: g.tries().len(), lambdas: lambdas, owners: owners, outer: outer, reified: g.reifiedArgs(x, f), callerReified: callerReified, noLines: g.noLines(), lines: callerLines, r#fn: r#fn, r#self: r#self, captures: captures, defaults: true, inl: g.inl().len(), r#scope: r#scope })
     g.set_srcInl(g.srcInl().push(defaults))
     if mapped.get() {
         g.set_lines(lines.get())
@@ -519,7 +546,7 @@ pub fn GenPtr.inlineBody(g: codegen.GenPtr, x: syntax.CallPtr, d: syntax.FunDecl
     let t37_ = g.tries().len()
     let t38_ = g.reifiedArgs(x, f)
     let t39_ = g.groupDepth()
-    let ctx = codegen.SrcInlinePtr.new_(codegen.SrcInline { d: d, end: t35_, depth: t36_, tries: t37_, lambdas: lambdas, owners: owners, outer: outer, reified: t38_, callerReified: callerReified, noLines: g.noLines(), lines: callerLines, r#fn: r#fn, r#self: r#self, groups: t39_, inl: g.inl().len(), r#scope: r#scope, lambdaParams: lambdaParams })
+    let ctx = codegen.SrcInlinePtr.new_(codegen.SrcInline { d: d, end: t35_, depth: t36_, tries: t37_, lambdas: lambdas, owners: owners, outer: outer, reified: t38_, callerReified: callerReified, noLines: g.noLines(), lines: callerLines, r#fn: r#fn, r#self: r#self, captures: captures, groups: t39_, inl: g.inl().len(), r#scope: r#scope, lambdaParams: lambdaParams })
     g.set_srcInl(g.srcInl().push(ctx))
     let endMark = rt.Func.of(232, 0)
     if mapped.get() {
@@ -601,8 +628,13 @@ pub fn GenPtr_inlineBody_go6(env: u32) needs { rt.Go } {
 
 @overflow(wrap)
 pub fn GenPtr_inlineBody_go7(env: u32) needs { rt.Go } {
-    let (t5_, t6_) = (rt.Ptr<(codegen.GenPtr, rt.Map<types.VarSymPtr, i64>)> { h: env }).get()
+    let (t5_, t6_, hidden) = (rt.Ptr<(codegen.GenPtr, rt.Map<types.VarSymPtr, i64>, rt.Map<types.VarSymPtr, i64>)> { h: env }).get()
     t5_.restoreSlots(t6_)
+    let entry = hidden.first()
+    while entry >= 0 {
+        t5_.lam().slots().set(hidden.key_at(entry), hidden.value_at(entry))
+        entry = hidden.next(entry)
+    }
 }
 
 @overflow(wrap)
@@ -810,10 +842,10 @@ pub fn GenPtr.forwarded(g: codegen.GenPtr, x: rt.Iface) -> (syntax.LambdaPtr, co
     rt.gc_enter()
     defer { rt.gc_leave() }
     let (id, ok) = syntax.IdentPtr.narrow(codegen.unconverted(x))
-    if (!ok) || id.Sym().is_nil() || g.srcInl().len() == 0 {
+    let ctx = g.innermostCopy()
+    if (!ok) || id.Sym().is_nil() || ctx.is_nil() {
         return (syntax.LambdaPtr {}, codegen.SrcInlinePtr {})
     }
-    let ctx = g.srcInl().at(g.srcInl().len() - 1)
     let l = ctx.lambdas().get(id.Sym())
     if l.is_nil() {
         return (syntax.LambdaPtr {}, codegen.SrcInlinePtr {})
@@ -851,6 +883,13 @@ pub fn GenPtr.reify(g: codegen.GenPtr, t: types.Type) -> types.Type needs { rt.G
         return types.Subst_Apply(s, t)
     }
     return t
+}
+
+/// The type argument `t` for a reified type parameter, with the arguments of the copy that the call is in. As in kotlinc's
+/// copies, `S & Any` is `Int?` there if `S` is.
+pub fn GenPtr.reify_argument(g: codegen.GenPtr, t: types.Type) -> types.Type needs { rt.Go } {
+    let argument = g.reify(types.Type { D: false, ..t })
+    if t.D && t.IsParam() && !argument.IsParam() { argument } else { g.reify(t) }
 }
 
 // lambdaArgParams returns the crossinline parameters of inline function d
@@ -909,7 +948,7 @@ pub fn GenPtr.reifiedArgs(g: codegen.GenPtr, x: syntax.CallPtr, f: types.FunSymP
     for i in 0i64..items.len() {
         let tp = items.at(i)
         if tp.Reified() && i < x.Reified().len() {
-            s.set(tp, types.Arg { T: g.reify(x.Reified().at(i)) })
+            s.set(tp, types.Arg { T: g.reify_argument(x.Reified().at(i)) })
         }
     }
     return s
@@ -1069,10 +1108,7 @@ pub fn GenPtr.saveSlots(g: codegen.GenPtr, d: syntax.FunDeclPtr) -> rt.Map<types
         let p = items.at(index)
         gen.call_VarSymPtr(add, p)
     }
-    syntax.Inspect(d.Body().as_node(), { n => codegen.GenPtr_saveSlots_visit({ p => gen.call_VarSymPtr(add, p) }, n) })
-    if !d.ExprBody().is_nil() {
-        syntax.Inspect(d.ExprBody(), { n => codegen.GenPtr_saveSlots_visit({ p => gen.call_VarSymPtr(add, p) }, n) })
-    }
+    codegen.inspectFun(d, { n => codegen.GenPtr_saveSlots_visit({ p => gen.call_VarSymPtr(add, p) }, n) })
     return saved
 }
 
@@ -1121,6 +1157,25 @@ pub fn GenPtr_saveSlots_visit(add: (types.VarSymPtr) -> (), n: rt.Iface) -> bool
         _ => {}
     }
     return true
+}
+
+/// Hides variables of a function that the lambda being generated captures, and returns their
+/// locals: the lambda is in one copy of the function, and calls the function again. The new
+/// copy has variables of its own.
+fn GenPtr.hideCaptured(g: codegen.GenPtr, own: rt.Map<types.VarSymPtr, i64>) -> rt.Map<types.VarSymPtr, i64> needs { rt.Go } {
+    let hidden = rt.Map.make<types.VarSymPtr, i64>(0)
+    if g.lam().is_nil() { return hidden }
+    let entry = own.first()
+    while entry >= 0 {
+        let v = own.key_at(entry)
+        let (slot, captured) = g.lam().slots().get2(v)
+        if captured {
+            hidden.set(v, slot)
+            g.lam().slots().delete(v)
+        }
+        entry = own.next(entry)
+    }
+    hidden
 }
 
 // storeSelf stores the receiver of a copy of an inline member of class
@@ -1557,7 +1612,7 @@ pub fn GenPtr.inlinableValue(g: codegen.GenPtr, x: rt.Iface) -> bool needs { rt.
             if x.Sym().is_nil() {
                 return false
             }
-            let items = g.srcInl()
+            let items = g.copyStack()
             for index in 0i64..items.len() {
                 let s = items.at(index)
                 if s.lambdaParams().get(x.Sym()) || !s.lambdas().get(x.Sym()).is_nil() {
@@ -1708,26 +1763,30 @@ pub fn GenPtr.invokeInlined(g: codegen.GenPtr, x: syntax.CallPtr, l: syntax.Lamb
         }
     }
     let params = l.ParamSyms()
+    let slots = rt.Slice<i64> {}
     let items = x.Args()
     for i in 0i64..items.len() {
         let a = items.at(i)
         let p = params.at(i)
         g.ownExprAs(a, p.Type())
-        g.setSlot(p, c.AllocLocal(codegen.desc(p.Type())))
+        let slot = c.AllocLocal(codegen.desc(p.Type()))
         if codegen.size(p.Type()) > 0 {
-            c.Local(codegen.storeOp(p.Type()), g.slot(p))
+            c.Local(codegen.storeOp(p.Type()), slot)
         }
+        slots = slots.push(slot)
     }
+    // Only now: another argument can invoke the same lambda, as in f(1, f(2, 3)).
+    for i in 0i64..items.len() { g.setSlot(params.at(i), slots.at(i)) }
     let r#fn = ctx.r#fn()
     // In a nested lambda's or object's code, the lambda's body reads what
     // it uses of the code around it from the captures that copyLambdas
     // gave them, and its this from its own.
-    let remote = !(g.srcInl().index_of(ctx, { a, b => a == b }) >= 0)
     let owner = ctx.owners().get(l)
     if !owner.is_nil() {
         ctx = owner
         // a forwarded lambda: the code of that copy's caller
     }
+    let remote = !(g.srcInl().index_of(ctx, { a, b => a == b }) >= 0)
     let t4_ = c.LastLine()
     let savedNoLines = g.noLines()
     let savedLines = g.lines()
@@ -1736,15 +1795,15 @@ pub fn GenPtr.invokeInlined(g: codegen.GenPtr, x: syntax.CallPtr, l: syntax.Lamb
         // The lines of the caller's code are another class's.
         g.set_noLines(g.noLines() + 1)
         let savedCopied = g.copied()
-        let savedThis = g.copyThis()
+        let savedThis = g.standIns()
         let savedReified = g.lambdaReified()
-        let t5_ = ctx.outer()
-        let t6_ = g.shared().copyThis().get(l)
+        let t5_ = g.copiesAround(ctx)
+        let t6_ = g.standInsOf(l)
         let t7_ = ctx.callerReified()
         g.set_copied(t5_)
-        g.set_copyThis(t6_)
+        g.set_standIns(t6_)
         g.set_lambdaReified(t7_)
-        rt.defer_call(rt.Func.of(280, rt.Ptr.at<(codegen.GenPtr, rt.Slice<codegen.SrcInlinePtr>, types.VarSymPtr, rt.Map<types.TypeParamSymPtr, types.Arg>)>(frame_.at, (g, savedCopied, savedThis, savedReified)).h))
+        rt.defer_call(rt.Func.of(280, rt.Ptr.at<(codegen.GenPtr, rt.Slice<codegen.SrcInlinePtr>, rt.Map<types.VarSymPtr, types.VarSymPtr>, rt.Map<types.TypeParamSymPtr, types.Arg>)>(frame_.at, (g, savedCopied, savedThis, savedReified)).h))
     } else {
         let t11_ = ctx.noLines()
         let t12_ = ctx.lines()
@@ -1803,12 +1862,12 @@ pub fn GenPtr_invokeInlined_go1(env: u32) needs { rt.Go } {
 pub fn GenPtr_invokeInlined_f2(env: u32) needs { rt.Go } {
     rt.gc_enter()
     defer { rt.gc_leave() }
-    let (g, savedCopied, savedThis, savedReified) = (rt.Ptr<(codegen.GenPtr, rt.Slice<codegen.SrcInlinePtr>, types.VarSymPtr, rt.Map<types.TypeParamSymPtr, types.Arg>)> { h: env }).get()
+    let (g, savedCopied, savedThis, savedReified) = (rt.Ptr<(codegen.GenPtr, rt.Slice<codegen.SrcInlinePtr>, rt.Map<types.VarSymPtr, types.VarSymPtr>, rt.Map<types.TypeParamSymPtr, types.Arg>)> { h: env }).get()
     let t8_ = savedCopied
     let t9_ = savedThis
     let t10_ = savedReified
     g.set_copied(t8_)
-    g.set_copyThis(t9_)
+    g.set_standIns(t9_)
     g.set_lambdaReified(t10_)
 }
 
@@ -1853,20 +1912,25 @@ pub fn GenPtr.copyDeclaring(g: codegen.GenPtr, x: syntax.LambdaPtr) -> codegen.S
     let i = stack.len() - 1
     while i >= 0 {
         let s = stack.at(i)
-        let m = g.shared().lambdasIn().get(s.d())
-        if m.is_nil() {
-            m = codegen.lambdasIn(s.d())
-            if g.shared().lambdasIn().is_nil() {
-                g.shared().set_lambdasIn(rt.Map.make<syntax.FunDeclPtr, rt.Map<syntax.LambdaPtr, bool>>(0))
-            }
-            g.shared().lambdasIn().set(s.d(), m)
-        }
-        if m.get(x) {
+        if g.lambdasOf(s.d()).get(x) {
             return s
         }
         i -= 1
     }
     return codegen.SrcInlinePtr {}
+}
+
+/// Returns the lambdas in the declaration of `d`, as `lambdasIn`, which it calls once for each
+/// function.
+fn GenPtr.lambdasOf(g: codegen.GenPtr, d: syntax.FunDeclPtr) -> rt.Map<syntax.LambdaPtr, bool> needs { rt.Go } {
+    let known = g.shared().lambdasIn().get(d)
+    if !known.is_nil() { return known }
+    let found = codegen.lambdasIn(d)
+    if g.shared().lambdasIn().is_nil() {
+        g.shared().set_lambdasIn(rt.Map.make<syntax.FunDeclPtr, rt.Map<syntax.LambdaPtr, bool>>(0))
+    }
+    g.shared().lambdasIn().set(d, found)
+    found
 }
 
 // lambdasIn returns the lambdas in the declaration of function d, those

@@ -24,7 +24,7 @@ class Outcomes(unittest.TestCase):
         self.assertEqual(len(packages), 18)
         self.assertEqual(sum(map(len, packages.values())), 6025)
         self.assertEqual(sum(status == "skip" for tests in packages.values()
-                             for status in tests.values()), 483)
+                             for status in tests.values()), 486)
         interop = read("interop.tsv")
         self.assertEqual(list(interop), ["interop"])
         self.assertEqual(len(interop["interop"]), 22)

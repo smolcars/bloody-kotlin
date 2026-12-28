@@ -49,8 +49,8 @@ def fingerprint(files):
 
 def inputs(target, lto=None):
     version = subprocess.check_output(["blood", "--version"], text=True).strip()
-    if not version.startswith("blood 0.0.23 "):
-        raise ValueError("Use Blood 0.0.23")
+    if not version.startswith("blood 0.0.25 "):
+        raise ValueError("Use Blood 0.0.25")
     return dict(target=target, blood=version, sources=fingerprint(sources(ROOT, target)),
                 builder=digest(ROOT / "tools/build_blood.py"), hook=digest(HOOK), lto=lto_mode(lto))
 

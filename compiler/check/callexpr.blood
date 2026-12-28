@@ -373,12 +373,12 @@ pub fn CheckerPtr.callIdent(c: check.CheckerPtr, x: syntax.CallPtr, r#fn: syntax
         return check.dynamicType.get_()
     }
     let (_, depth) = c.r#scope().find(name)
-    if isVar && c.invokable(t) && (t.NonNull().E || (!c.invokesMember(t, x))) && c.innerMemberTakes(name, x, depth) && c.recvCall(x, r#fn) {
+    if isVar && c.invokable(t) && (t.NonNull().E || (!c.invokesMember(t, x))) && c.innerMemberTakes(name, x, depth) && !(t.NonNull().E && c.takes_with_receiver(t, x)) && c.recvCall(x, r#fn) {
         // A member of an implicit receiver nearer than the variable
         // comes before a variable that takes that receiver: foo() in
         // with(A()) { } is A's foo, not an outer foo: A.() -> Int.
         // Other local variables come before every receiver, as in K2:
-        // it is an outer foo: () -> Int.
+        // it is an outer foo: () -> Int. So does foo itself in foo(this).
         return c.call(x, want, sink)
     }
     if isVar && c.invokable(t) {
@@ -501,7 +501,7 @@ pub fn CheckerPtr.callIdent(c: check.CheckerPtr, x: syntax.CallPtr, r#fn: syntax
         // the class path's, as in Kotlin, where each level of scope is
         // tried in turn: okio's minOf(Long, Int) to the standard
         // library's minOf(Long, Long).
-        if !c.libraryCallable(name) {
+        if !c.libraryCallable(name) && (c.array_function(name).is_nil() || !c.only_library_takes(name, fs, x, want)) {
             // Or to a library class of the same name, imported with
             // them: Items() next to a program's Items(range).
             let cls = c.findClass(name)
@@ -510,7 +510,8 @@ pub fn CheckerPtr.callIdent(c: check.CheckerPtr, x: syntax.CallPtr, r#fn: syntax
             }
             return c.resolve(x, check.methodCallees(fs, rt.Func {}), want, sink)
         }
-        let fit = c.anyMayTake(fs, x)
+        // The errors of a call without a sink or lambdas tell below that they don't fit.
+        let fit = c.anyMayTake(fs, x) && !((!sink.is_nil() || check.hasLambda(x.Args())) && c.only_library_takes(name, fs, x, want))
         if fit && check.hasLambda(x.Args()) {
             return c.resolve(x, check.methodCallees(fs, rt.Func {}), want, sink)
         }
@@ -559,7 +560,7 @@ pub fn CheckerPtr.callIdent(c: check.CheckerPtr, x: syntax.CallPtr, r#fn: syntax
         // String(): a new empty string
         return types.StringType.get_()
     }
-    let f = check.arrayFuns.get().get(name)
+    let f = c.array_function(name)
     if !f.is_nil() && (!c.callsNamesake(name, x)) && (!c.primitiveCtorFirst(name, rt.slice_at<types.FunSymPtr>(frame_.at + 4, [f]), x)) && (!c.minimalStdlibChar(name)) && (!c.importedOver(name, x)) && ((!name.is("String") && !name.is("Char")) || c.kotlinFuns(name, false).len() == 0 || (c.mayTake(f, x) && c.takeTypes(rt.slice_at<types.FunSymPtr>(frame_.at + 3, [f]), x, c.argTypes(x)))) {
         // String(chars); the standard library has String(bytes),
         // String(bytes, charset) and others. mayTake can't see the
@@ -567,8 +568,7 @@ pub fn CheckerPtr.callIdent(c: check.CheckerPtr, x: syntax.CallPtr, r#fn: syntax
         // String(s.toByteArray()), so the arguments are checked first.
         return c.arrayCall(x, f, want, sink)
     }
-    let (b, ok) = check.assertions.get().get2(name)
-    if ok && c.funImports().get(name).len() == 0 && c.assertionBuiltin(name) && !c.importedOver(name, x) {
+    if check.assertion(name) is .Some(b) && c.funImports().get(name).len() == 0 && c.assertionBuiltin(name) && !c.importedOver(name, x) {
         return c.assertCall(x, b, name, want, sink)
     }
     if name.is("kc$$coerce") && c.plugin() {
@@ -725,6 +725,82 @@ pub fn CheckerPtr.callIdent(c: check.CheckerPtr, x: syntax.CallPtr, r#fn: syntax
         return types.UnitType.get_()
     }
     return c.unresolvedCall(x, r#fn, name, isVar, want, sink)
+}
+
+/// Whether a library's function or class `name` takes the arguments of the call `x`, and none of the program's functions
+/// `fs` can. It is for a call that is an argument itself, whose errors come with the outer call, or that has lambdas, which
+/// are checked once. The types of the arguments can't always tell that a function doesn't take them, so it is tried too.
+priv fn CheckerPtr.only_library_takes(c: check.CheckerPtr, name: rt.Str, fs: rt.Slice<types.FunSymPtr>, x: syntax.CallPtr, want: types.Type) -> bool needs { rt.Go } {
+    c.library_takes_types(name, fs, x) && !c.resolves_on_trial(fs, x, want)
+}
+
+/// `only_library_takes` as far as the types of the arguments tell.
+priv fn CheckerPtr.library_takes_types(c: check.CheckerPtr, name: rt.Str, fs: rt.Slice<types.FunSymPtr>, x: syntax.CallPtr) -> bool needs { rt.Go } {
+    let ts = c.argTypes(x)
+    let settled = ts.duplicate()
+    for i in 0..ts.len() {
+        if !has_settled_type(x.Args().at(i)) { settled.set(i, types.InvalidType.get_()) }
+    }
+    if fs.any_match({ f => c.takes(f, x, settled) }) { return false }
+    if c.kotlinFunsFor(name, x).any_match({ f => c.takes(f, x, ts) }) { return true }
+    let array = c.array_function(name)
+    if !array.is_nil() && c.takes(array, x, ts) { return true }
+    let class = c.findClass(name)
+    if class.is_nil() || !class.External() || !check.constructible(class) { return false }
+    class.Ensure()
+    class.Ctors().any_match({ f => c.funVisible(f) && !f.Hidden() && c.takes(f, x, ts) })
+}
+
+/// Whether the type that the argument `a` has on its own tells which parameters take it. That of a `try`, for example, can
+/// be another one with an expected type, which `passesOpen` only finds out for some expressions.
+priv fn has_settled_type(a: rt.Iface) -> bool needs { rt.Go } {
+    let e = check.uncheck(a)
+    if !check.checksAlone(e) || check.ownBranches(e) && !check.branchValue(e) { return false }
+    match syntax.node(e) {
+        .If(x) => ends_settled(x.Then()) && ends_settled(x.Else())
+        .When(x) => {
+            let branches = x.Branches()
+            for i in 0..branches.len() {
+                if !ends_settled(branches.at(i).Body()) { return false }
+            }
+            true
+        }
+        .NotNull(x) => settled_operand(x.X())
+        .Spread(x) => settled_operand(x.X())
+        // passesOpen doesn't look at these, or not everywhere.
+        .Binary(x) => !calls_generic(x.Call())
+        .Index(x) => !calls_generic(x.Call())
+        .Unary(x) => !calls_generic(x.Call())
+        .Member(x) => !is_generic(x.Getter())
+        .Ident(x) => !is_generic(x.Getter())
+        _ => true
+    }
+}
+
+/// `has_settled_type` for the operand of a `!!` or a spread, in which `passesOpen` looks only at a call.
+priv fn settled_operand(a: rt.Iface) -> bool needs { rt.Go } {
+    let e = check.uncheck(a)
+    !check.ownBranches(e) && !(syntax.node(e) is .NotNull(_)) && has_settled_type(e)
+}
+
+/// Whether the checked call `x`, nil for an operator without one, calls a generic function.
+priv fn calls_generic(x: syntax.CallPtr) -> bool needs { rt.Go } { !x.is_nil() && is_generic(x.Sym()) }
+
+priv fn is_generic(f: types.FunSymPtr) -> bool needs { rt.Go } { !f.is_nil() && f.TypeParams().len() > 0 }
+
+/// `has_settled_type` for the value of the branch `b`.
+priv fn ends_settled(b: syntax.BlockPtr) -> bool needs { rt.Go } {
+    if b.is_nil() || b.Stmts().len() == 0 { return true }
+    match syntax.node(b.Stmts().at(b.Stmts().len() - 1)) {
+        .ExprStmt(s) => !(syntax.node(check.uncheck(s.X())) is .NotNull(_)) && has_settled_type(s.X())
+        _ => true
+    }
+}
+
+/// Whether the function `f` takes the arguments of the call `x`, which have the types `ts`. An invalid type fits any
+/// parameter.
+priv fn CheckerPtr.takes(c: check.CheckerPtr, f: types.FunSymPtr, x: syntax.CallPtr, ts: rt.Slice<types.Type>) -> bool needs { rt.Go } {
+    c.mayTake(f, x) && c.takeTypes(rt.slice_of<types.FunSymPtr>([f]), x, ts)
 }
 
 @overflow(wrap)
@@ -897,7 +973,7 @@ pub fn CheckerPtr.callMember(c: check.CheckerPtr, x: syntax.CallPtr, r#fn: synta
     }
     let (ft, ok) = c.extFuncVar(r#fn, x)
     ok = ok && !c.valueGivesWay(r#fn, x, ft)
-    if ok && r#fn.Safe() && (!c.memberExtFirst(r#fn, x)) {
+    if ok && r#fn.Safe() && (!c.memberExtFirst(r#fn, x, ft)) {
         // x?.f() calls a function value with a receiver if x isn't
         // null: x?.let { r -> f(r) }, which evaluates the arguments
         // only then. ktor's reinterpret?.block(subject).
@@ -928,7 +1004,7 @@ pub fn CheckerPtr.callMember(c: check.CheckerPtr, x: syntax.CallPtr, r#fn: synta
         c.warnf(r#fn.P(), rt.text("IMPLICIT_PROPERTY_TYPE_MAKES_BEHAVIOR_ORDER_DEPENDANT"), rt.text("the resolution result depends on the declaration order. This can lead to false-positive errors in the IDE. Specify the type of '%s' defined in '%s' explicitly"), rt.slice_at<rt.Iface>(frame_.at + 3, [bridge.text(p.Name()), bridge.text(t12_)]))
     }
     let (_, lt, found) = c.r#scope().lookup(r#fn.Name())
-    if (!ok) && found && lt.K == types.Invalid && (!c.memberExtFirst(r#fn, x)) {
+    if (!ok) && found && lt.K == types.Invalid && (!c.memberExtFirst(r#fn, x, ft)) {
         // x.f() of a local whose type is an error, as a function type
         // with an unresolved receiver, reported where it is written:
         // K2 invokes it with x, without more errors.
@@ -936,7 +1012,7 @@ pub fn CheckerPtr.callMember(c: check.CheckerPtr, x: syntax.CallPtr, r#fn: synta
         let _ = c.args(x, check.CalleePtr {})
         return types.InvalidType.get_()
     }
-    if (ok || c.extRefLocal(r#fn.Name())) && (!r#fn.Safe()) && (!c.memberExtFirst(r#fn, x)) {
+    if (ok || c.extRefLocal(r#fn.Name())) && (!r#fn.Safe()) && (!c.memberExtFirst(r#fn, x, ft)) {
         // x.f() calls a function value with a receiver: f(x).
         let rt_ = ft.Flex().NonNull()
         if ok && rt_.Contexts() > 0 && (x.Args().len() + 1) == (types.ArgsPtr.Len(rt_.A) - 1) {
@@ -961,7 +1037,7 @@ pub fn CheckerPtr.callMember(c: check.CheckerPtr, x: syntax.CallPtr, r#fn: synta
         return c.invoke(x, want, sink)
     }
     let rw = check.noWant.get_()
-    if check.intLiteralOps.get().get(r#fn.Name()) && types.Type.same(want.Flex().NonNull(), types.LongType.get_()) && check.literalArith(r#fn.X()) && (!x.Args().any_match({ item => check.CheckerPtr_callMember_f2(item) })) {
+    if types.Type.same(want.Flex().NonNull(), types.LongType.get_()) && check.is_literal_operator(r#fn.Name()) && check.literalArith(r#fn.X()) && (!x.Args().any_match({ item => check.CheckerPtr_callMember_f2(item) })) {
         // As 1 + 2, 1 shl 31, 1.plus(2) and (2 + 2 * 3).inv() where
         // a Long is expected are a Long's. Not 1.inc().
         rw = types.LongType.get_()
@@ -976,7 +1052,7 @@ pub fn CheckerPtr.callMember(c: check.CheckerPtr, x: syntax.CallPtr, r#fn: synta
         c.unresolvedArgs(x)
         return types.InvalidType.get_()
     }
-    if (!ok) && (!x.Infix()) && ((x.Operator() && check.resolvedUnsafeOp.get().get(r#fn.Name())) || ((!x.Operator()) && !r#fn.Name().is("get") && !r#fn.Name().is("set"))) && c.errs().len() == (nerr + 1) && c.errs().at(nerr).Name().is("UNSAFE_CALL") && types.MayBeNull(rt_) && rt_.K != types.Null && c.hasNamedFun(rt_.NonNull(), r#fn.Name()) {
+    if (!ok) && (!x.Infix()) && ((x.Operator() && check.is_resolved_on_nullable(r#fn.Name())) || ((!x.Operator()) && !r#fn.Name().is("get") && !r#fn.Name().is("set"))) && c.errs().len() == (nerr + 1) && c.errs().at(nerr).Name().is("UNSAFE_CALL") && types.MayBeNull(rt_) && rt_.K != types.Null && c.hasNamedFun(rt_.NonNull(), r#fn.Name()) {
         // As K2, the call resolves on the non-null receiver, whose
         // errors it reports too: a.f() for an A? a of f(x: Boolean)
         // is UNSAFE_CALL and NO_VALUE_FOR_PARAMETER.
@@ -992,7 +1068,7 @@ pub fn CheckerPtr.callMember(c: check.CheckerPtr, x: syntax.CallPtr, r#fn: synta
             // function isn't infix either; the call is unsafe, an unsafe
             // infix call of an operator it resolves on the non-null type.
             c.errorf(r#fn.P(), rt.text("INFIX_MODIFIER_REQUIRED"), rt.text("'infix' modifier is required on '%s'"), rt.slice_at<rt.Iface>(frame_.at + 11, [bridge.text(r#fn.Name())]))
-            if !check.resolvedUnsafeOp.get().get(r#fn.Name()) {
+            if !check.is_resolved_on_nullable(r#fn.Name()) {
                 named = c.errs().len()
                 // a plain UNSAFE_CALL
             }
@@ -1019,7 +1095,7 @@ pub fn CheckerPtr.callMember(c: check.CheckerPtr, x: syntax.CallPtr, r#fn: synta
         }
         if rt_.K == types.Invalid && c.errs().len() == nerr {
             c.errorRecvCall(x, r#fn)
-        } else if rt_.K == types.Invalid && (!check.anyMemberNames.get().get(r#fn.Name())) && check.uninferredCallRecv(r#fn.X(), c.errs().from(nerr)) {
+        } else if rt_.K == types.Invalid && (!check.is_member_of_any(r#fn.Name())) && check.uninferredCallRecv(r#fn.X(), c.errs().from(nerr)) {
             // As K2, whose receiver of a type it couldn't infer has the
             // variable's bound's members, Any?'s: foo().fooA() of fun
             // <T> foo(): T, but not foo().toString(). The extensions
@@ -2785,4 +2861,26 @@ pub fn CheckerPtr.importTakes(c: check.CheckerPtr, name: rt.Str, x: syntax.CallP
     rt.gc_enter()
     defer { rt.gc_leave() }
     return c.memberImportTakes(name, x) || c.anyMayTake(c.topFuns(name), x) || c.anyMayTake(c.kotlinFuns(name, false), x)
+}
+
+priv const RESOLVED_ON_NULLABLE: [str; 10] = [
+    "plus", "minus", "times", "div", "rem", "rangeTo", "rangeUntil", "unaryPlus", "unaryMinus", "not",
+]
+
+/// Whether K2 resolves an operator of this name on a nullable receiver, and says that the call is unsafe.
+priv fn is_resolved_on_nullable(name: rt.Str) -> bool needs { rt.Go } {
+    RESOLVED_ON_NULLABLE.any({ known => name.is(known) })
+}
+
+/// The standard library's function that checks something or throws.
+priv fn assertion(name: rt.Str) -> Option<u8> needs { rt.Go } {
+    match name.to_str() {
+        "require" => .Some(types.Require)
+        "check" => .Some(types.Check)
+        "error" => .Some(types.ErrorCall)
+        "TODO" => .Some(types.Todo)
+        "requireNotNull" => .Some(types.RequireNotNull)
+        "checkNotNull" => .Some(types.CheckNotNull)
+        _ => .None
+    }
 }

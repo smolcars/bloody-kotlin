@@ -48,7 +48,7 @@ when the user approves each one.
   `blood check`, `blood lint` and a build of affected binaries.
 - Use `proof build`, `tools/compare_cases.py`,
   `tools/compare_kotlin.py`, `proof record-outputs`, `proof compare-records` and
-  `tools/check_server.py` directly instead of raw `blood build` or ad-hoc
+  `proof check-server` directly instead of raw `blood build` or ad-hoc
   wrappers: they already build incrementally, cache JetBrains outputs, run
   in parallel and reuse `-serve` where supported.
 - On fresh app outputs, account for every production, generated and unit-test

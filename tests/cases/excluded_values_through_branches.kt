@@ -23,8 +23,13 @@ fun cast(start: E?): String {
 }
 fun branch(s: S, c: Boolean): String {
     if (s is A) return "a"
-    if (c) { if (s is Loud) print("${s.name}! ") }
+    if (c) print("${s.name}! ")
     return when (s) { is B -> "b"; is C -> "c" }
+}
+fun subclass(s: S): String {
+    if (s is Loud) return "loud"
+    if (s is B) print("never ")
+    return when (s) { is A -> "a"; is C -> "c" }
 }
 fun skipped(start: E, other: E?, c: Boolean): String {
     var e = start
@@ -34,10 +39,14 @@ fun skipped(start: E, other: E?, c: Boolean): String {
     other ?: print("none ")
     return when (e) { E.Y -> "y"; E.Z -> "z" }
 }
-fun several(s: S): String {
-    if (s is B) return "b"
-    when (s) { is A, is B -> print("a or b: "); else -> print("c: ") }
-    return when (s) { is A -> "a"; is C -> "c" }
+fun several(e: E): String {
+    if (e == E.Y) return "y"
+    when (e) { E.X, E.Y -> print("x or y: "); else -> print("z: ") }
+    return when (e) { E.X -> "x"; E.Z -> "z" }
+}
+fun both(e: E, c: Boolean): String {
+    if (c) { if (e == E.X) return "x" } else if (e == E.X) return "not c"
+    return when (e) { E.Y -> "y"; E.Z -> "z" }
 }
 sealed interface I
 enum class One : I { X }
@@ -66,7 +75,8 @@ fun main() {
     for (e in E.entries) for (c in listOf(true, false)) println(again(e, c) + " " + skipped(e, if (c) e else null, c))
     for (e in E.entries) println(cast(e))
     for (s in listOf(A(), B(), C())) println(branch(s, true) + branch(s, false))
-    for (s in listOf(A(), B(), C())) println(several(s))
+    for (s in listOf(A(), B(), C())) println(subclass(s))
+    for (e in E.entries) println(several(e) + " " + both(e, true) + " " + both(e, false))
     for (c in listOf(true, false)) println(two(One.X, c) + " " + two(Two.X, c) + " " + assigned("a", c) + " " + assigned(null, c))
     for (e in E.entries) println(other(e))
     for (n in listOf(null, 1, 7)) println(count(n))

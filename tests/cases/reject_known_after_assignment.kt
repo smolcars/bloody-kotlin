@@ -557,3 +557,70 @@ fun f(start: String?, end: String?): Int {
     return x.length
 }
 fun main() { println(f("a", null)) }
+// CASE: a finally after a try that asked first
+// REJECT: exhaustive
+fun g(): Boolean = true
+fun f(): String {
+    var b = !g()
+    try {
+        if (b == true) return "yes"
+        println(b)
+    } finally { b = g() }
+    return when (b) { false -> "no" }
+}
+fun main() { println(f()) }
+// CASE: a finally on the way out of a loop whose try asked first
+// REJECT: exhaustive
+fun g(): Boolean = true
+fun f(): String {
+    var b = !g()
+    while (true) {
+        try {
+            if (b == true) return "yes"
+            break
+        } finally { b = g() }
+    }
+    return when (b) { false -> "no" }
+}
+fun main() { println(f()) }
+// CASE: an enum entry in a finally after a try that asked first
+// REJECT: exhaustive
+enum class E { X, Y, Z }
+fun next(e: E): E = E.entries[(e.ordinal + 1) % 3]
+fun f(): String {
+    var e = next(E.X)
+    try { if (e == E.X) return "x" } finally { e = next(E.Z) }
+    return when (e) { E.Y -> "y"; E.Z -> "z" }
+}
+fun main() { println(f()) }
+// CASE: a smart cast of a property in a finally after a try that asked first
+// REJECT: nullable
+class O(val s: String?)
+fun make(s: String?): O = O(s)
+fun f(): Int {
+    var o = make("a")
+    try { if (o.s == null) return 0 } finally { o = make(null) }
+    return o.s.length
+}
+fun main() { println(f()) }
+// CASE: an argument of an object's superclass
+// REJECT: exhaustive
+enum class E { X, Y, Z }
+open class P(val n: Int)
+fun f(start: E, end: E, c: Boolean): String {
+    var e = start
+    if (e == E.X) return "x"
+    println(object : P(if (c) { e = end; 1 } else 2) {}.n)
+    return when (e) { E.Y -> "y"; E.Z -> "z" }
+}
+fun main() { println(f(E.Y, E.X, true)) }
+// CASE: a smart cast in an argument of an object's superclass
+// REJECT: nullable
+open class P(val n: Int)
+fun f(start: String?, end: String?, c: Boolean): Int {
+    var x = start
+    if (x == null) return 0
+    println(object : P(if (c) { x = end; 1 } else 2) {}.n)
+    return x.length
+}
+fun main() { println(f("a", null, true)) }

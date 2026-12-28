@@ -1,4 +1,4 @@
-/// Runs programs for the tests and the conformance runner. The compiler itself never starts one.
+/// Runs programs for the tests. The compiler itself never starts one.
 namespace subprocess
 
 /// Stops a program that takes too long. Only the verifier dispatches this callback.
@@ -78,84 +78,44 @@ priv fn finish(limit: i64, program: rt.Str, args: rt.Slice<rt.Str>, env: rt.Slic
     let (child, problem) = start(program, args, env, [nothing, output, errors])
     let _ = nothing.Close()
     if !problem.is_nil() { return (problem, false) }
-    let watch = rt.Ptr.new<Watch>(Watch { child })
-    let timer = if limit > 0 { schedule.after_call(limit, rt.Func.of(EXPIRE, watch.h)) } else { schedule.Timer {} }
+    if limit <= 0 { return (child.wait(), false) }
+    let watch = Watch {
+        child, end: rt.native.nano() + limit, over: parallel.Queue.new<bool>(), watcher: parallel.Group.new(),
+        guard: rt.shared.Mutex.new(), ended: rt.Ptr.new(false), expired: rt.Ptr.new(false),
+    }
+    watch.watcher.reserve()
+    // Only the verifier can start this one, and only it sets a limit.
+    rt.go(rt.Func.of(EXPIRE, rt.Ptr.new<Watch>(watch).h))
     let result = child.wait()
-    if timer.is_nil() || timer.stop() { return (result, false) }
-    // The time ran out, perhaps only after the program ended. Then nothing may be killed any more.
-    let guard = rt.shared.Mutex { h: watch.h + 1 }
-    guard.lock()
-    let expired = (rt.shared.Flag { h: watch.h + 2 }).read()
-    (rt.shared.Flag { h: watch.h + 3 }).raise()
-    guard.unlock()
-    // It can also have ended by itself just before.
-    (result, expired && !result.is_nil())
+    // Nothing may be killed any more: another program can have its number.
+    watch.guard.lock()
+    watch.ended.set(true)
+    watch.guard.unlock()
+    watch.over.close()
+    watch.watcher.join()
+    // It can also have ended by itself just before its time ran out.
+    (result, watch.expired.get() && !result.is_nil())
 }
 
-/// Every field after the first has a handle for itself.
-@repr(C)
+/// A program that has time until `end`. `over` closes when it has ended. `guard` is for the last two.
 @derive(Copy)
-priv struct Watch { child: Child, _pad: u32 = 0, guard: rt.shared.Word = rt.shared.Word {}, expired: u64 = 0, ended: u64 = 0 }
-
-/// Reading the whole record would also read the guard, which another thread can change.
-priv const CHILD: rt.Field<Watch, Child> = rt.first_field()
+priv struct Watch {
+    child: Child, end: i64, over: parallel.Queue<bool>, watcher: parallel.Group,
+    guard: rt.shared.Mutex, ended: rt.Ptr<bool>, expired: rt.Ptr<bool>,
+}
 
 pub fn expire(env: u32) needs { rt.Go } {
-    let guard = rt.shared.Mutex { h: env + 1 }
-    guard.lock()
-    if !(rt.shared.Flag { h: env + 3 }).read() {
-        (rt.shared.Flag { h: env + 2 }).raise()
-        CHILD.read(env).kill()
+    let watch = (rt.Ptr<Watch> { h: env }).get()
+    // This thread may start late. 0 would be no limit.
+    if watch.over.take_within(rt.max_i64(1, watch.end - rt.native.nano())) is .Late {
+        watch.guard.lock()
+        if !watch.ended.get() {
+            watch.expired.set(true)
+            watch.child.kill()
+        }
+        watch.guard.unlock()
     }
-    guard.unlock()
-}
-
-/// A program that answers what this process sends it.
-@derive(Copy, Eq)
-pub struct Partner { h: u32 = 0 }
-
-@derive(Copy)
-priv struct Talk { child: Child, input: hostio.File, output: hostio.File, errors: Output }
-
-priv fn Partner.talk(partner: Partner) -> Talk needs { rt.Go } { (rt.Ptr<Talk> { h: partner.h }).get() }
-pub fn Partner.input(partner: Partner) -> rt.Iface needs { rt.Go } { partner.talk().input.stream() }
-pub fn Partner.output(partner: Partner) -> rt.Iface needs { rt.Go } { partner.talk().output.stream() }
-/// What it wrote to its standard error since the last call.
-pub fn Partner.errors(partner: Partner) -> rt.Slice<u8> needs { rt.Go } {
-    let (text, _) = partner.talk().errors.take()
-    text
-}
-
-pub fn Partner.start(program: rt.Str, args: rt.Slice<rt.Str>) -> (Partner, rt.Iface) needs { rt.Go } {
-    let (errors, err) = Output.create()
-    if !err.is_nil() { return (Partner {}, err) }
-    let (theirs, input, no_input) = hostio.Pipe()
-    let (output, mine, no_output) = hostio.Pipe()
-    let problem = if !no_input.is_nil() { no_input } else { no_output }
-    let child = Child {}
-    if problem.is_nil() {
-        let (started, failed) = start(program, args, rt.Slice<rt.Str> {}, [theirs, mine, errors.writer])
-        child = started
-        problem = failed
-    }
-    let _ = theirs.Close()
-    let _ = mine.Close()
-    if problem.is_nil() { return (Partner { h: rt.Ptr.new<Talk>(Talk { child, input, output, errors }).h }, problem) }
-    let _ = input.Close()
-    let _ = output.Close()
-    let _ = errors.finish()
-    (Partner {}, problem)
-}
-
-/// Ends it, once. Returns the rest of its standard error, and how it ended.
-pub fn Partner.stop(partner: Partner) -> (rt.Slice<u8>, rt.Iface) needs { rt.Go } {
-    let talk = partner.talk()
-    let _ = talk.input.Close()
-    talk.child.kill()
-    let err = talk.child.wait()
-    let _ = talk.output.Close()
-    let (rest, _) = talk.errors.finish()
-    (rest, err)
+    watch.watcher.finish()
 }
 
 /// Where a program writes: a temporary file that this process reads. Unlike a pipe it never makes the
@@ -174,19 +134,13 @@ priv fn Output.create() -> (Output, rt.Iface) needs { rt.Go } {
     (Output { writer, reader }, problem)
 }
 
-/// What was written since the last call.
-priv fn Output.take(output: Output) -> (rt.Slice<u8>, rt.Iface) needs { rt.Go } {
+priv fn Output.finish(output: Output) -> (rt.Slice<u8>, rt.Iface) needs { rt.Go } {
     let text = byteio.Buffer.create()
     let (_, err) = text.ReadFrom(output.reader.stream())
-    (text.Bytes(), err)
-}
-
-priv fn Output.finish(output: Output) -> (rt.Slice<u8>, rt.Iface) needs { rt.Go } {
-    let (text, err) = output.take()
     let _ = output.writer.Close()
     let _ = output.reader.Close()
     let _ = hostio.Remove(output.writer.Name())
-    (text, err)
+    (text.Bytes(), err)
 }
 
 /// The last value of each variable, which is how the tests change one.

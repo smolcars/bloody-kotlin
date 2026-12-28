@@ -31,7 +31,7 @@ this order:
 
 1. [x] **Safety net.** CI runs the checks, Kotlin conformance, the small
    programs, the native tests and 3,030 generated programs on every pull
-   request. `tools/check.py` runs the whole check before a merge.
+   request. `proof check` runs the whole check before a merge.
 2. [ ] **Native inference on K2's design.** Rebuild type inference in native
    Blood, following JetBrains' K2: `if`, `when`, `try` and `?:` are ordinary
    calls, number types stay open until the end and a failed attempt is undone
@@ -79,11 +79,12 @@ release wait until it is done.
 
 ### Until no Go is left
 
-Go is gone when `rt/` holds nothing that imitates Go, no code uses `rt.Iface`,
-and no record is read and written field by field at offsets (`rt.Field`).
-Reads take the whole record now, `p.get().Name`, and only writes still go to an
-offset. `rt.Map`, `rt.Slice`, `rt.Str`, `rt.Func`, `compiler/gen` and
-`compiler/typeid` are gone.
+Go is gone when `rt/` holds nothing that imitates Go. `rt.Map`, `rt.Slice`,
+`rt.Str`, `rt.Func`, `rt.Iface`, `rt.Field`, `compiler/gen` and
+`compiler/typeid` are gone. No code has offsets of fields any more: reads take
+the whole record, `p.get().Name`, changes happen in place,
+`p.update { it => it.Name = name }`, and `p.part { it => rt.place(mut it.lock) }`
+finds a lock or table inside of a record.
 
 The name `rt.Go` is gone too, but not what it stood for: nearly every function
 still needs the shared memory of the arena, and says so with
@@ -160,8 +161,7 @@ package. CI fails when a package gets more of them, unless others lose as many.
      Tables that also know symbols go by where the record or the symbol is.
    - [x] Copy and walk trees by the kind of node, without reflection. [parts.blood](../compiler/syntax/parts.blood) lists
      what each kind of record holds.
-   - [x] The functions of `compiler/syntax`, in native Blood. The writes of single fields in
-     [types.blood](../compiler/syntax/types.blood) follow package by package.
+   - [x] The functions of `compiler/syntax`, in native Blood. Fields change in place.
 5. [x] Turn the package variables into Blood constants. That removes the
    startup data. The heap's layout depends on it.
    - [x] The name tables of the checker and the other packages
@@ -170,9 +170,7 @@ package. CI fails when a package gets more of them, unless others lose as many.
    - [x] The constants of `types.Type`, such as `types.IntType`
    - [x] The lists of types that can be compared and hashed
    - [x] Reflection over trees, and the type table
-6. [ ] Remove the type numbers that then have no use. They are gone. What is left is `rt.Iface`, an error or none,
-   in translated tests of `classpath` and `javasrc` and in the file helpers of tests in `host`. No code of the compiler uses it.
-
+6. [x] Remove the type numbers that then have no use, and `rt.Iface` with them.
 7. [x] Deferred calls, together with panics. A panic ends the process, or in
    code generation the compile, without running what was deferred. Nothing
    recovers from one.

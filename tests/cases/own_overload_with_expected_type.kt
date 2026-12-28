@@ -8,7 +8,7 @@ fun listOf(x: MutableList<Any>) = "own $x"
 
 class Box { operator fun <T> get(v: T): MutableList<T> = mutableListOf(v) }
 
-fun lambdas(yes: Boolean, cached: MutableList<String>?) {
+fun lambdas(yes: Boolean, cached: MutableList<Any>?) {
     with(if (yes) try { mutableListOf("try") } catch (e: Exception) { mutableListOf("catch") } else mutableListOf("no")) { kotlin.io.println("library") }
     with(if (yes) cached ?: mutableListOf("elvis") else mutableListOf("no")) { kotlin.io.println("library") }
     with(when { yes -> if (cached == null) mutableListOf("nested") else mutableListOf("no"); else -> mutableListOf("no") }) { kotlin.io.println("library") }

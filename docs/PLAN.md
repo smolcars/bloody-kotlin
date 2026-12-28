@@ -372,6 +372,9 @@ that returns one. None has a fix planned yet.
   arrays.
 - `if (c) requireNotNull(Box()) else ...` beside a function of the program
   `<T> requireNotNull(p: (T) -> Boolean)`: ours doesn't go on to Kotlin's.
+- `with(cached ?: mutableListOf("a")) { }` for a `cached: MutableList<String>?`
+  beside a function of the program `with(x: MutableList<Any>, f: () -> Unit)`:
+  ours doesn't go on to Kotlin's. The same holds for a `try`.
 - `J.get()!!` at the end of a branch whose value isn't used.
 - `S().N<Byte>()` for an inner class `N<U>` of a Java class: ours drops the type
   argument, so `first()` is an `Any!` and not a `String!`.

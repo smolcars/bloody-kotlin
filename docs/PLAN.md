@@ -336,8 +336,9 @@ or more pull requests for each row.
 | 13 | `expr`, `memberexpr` | 3,288 | yes |
 | 14 | `typecheck`: checks for a type, casts, smart casts | 1,585 | yes |
 | 15 | `operator`, `binary`: operators, ranges, elvis, compound assignments | 2,945 | yes |
+| 23 | In `lambda`: when the lambdas of a call are checked, with which types, and what their results say | 1,175 | yes |
 
-The other 102,700 lines resolve calls, types and expressions or belong to
+The other 101,500 lines resolve calls, types and expressions or belong to
 plugins. Calls and types are part of the new inference, step 2 above. The plugins
 move into packages of their own.
 

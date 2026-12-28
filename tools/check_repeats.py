@@ -1,4 +1,8 @@
-"""Compile a program many times and check that the classes are always the same: files are generated at the same time."""
+"""Check that the classes of a program are always the same.
+
+Files are generated at the same time, so it compiles programs many times. Classes of libraries are loaded when something asks for them,
+so it also compiles one where only the code generator does, alone and with another file that loads the class before.
+"""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
@@ -36,6 +40,13 @@ MEMBERS = {
     "lambda passed on": (["suspend inline fun f(): suspend () -> Int = made { pause() + n }"], "f()"),
 }
 
+# The class of `c`, KClass, is one that only the class file of the annotation names.
+ANNOTATION = """package p;
+@java.lang.annotation.Retention(java.lang.annotation.RetentionPolicy.RUNTIME) public @interface Marked { Class<?> c() default String.class; }
+"""
+CREATES = "fun main() = println(p.Marked().hashCode())\n"
+NAMES = "fun other(c: kotlin.reflect.KClass<*>) = c\n"
+
 
 def program(head, members, call):
     """The two files of a program: classes with the members, and functions that call each a few times."""
@@ -56,6 +67,19 @@ def compile_once(name, compiler, library, sources, out):
 def varying(results):
     """The files that not all of the compiles wrote with the same content."""
     return sorted(name for name in set().union(*results) if any(result.get(name) != results[0].get(name) for result in results))
+
+
+def check_loading(compiler, library, folder):
+    """Whether the class of a new annotation is the same where nothing has loaded KClass before the code generator."""
+    java, creates, names = folder / "Marked.java", folder / "Main.kt", folder / "Names.kt"
+    for path, text in ((java, ANNOTATION), (creates, CREATES), (names, NAMES)): path.write_text(text)
+    subprocess.run(["javac", "-d", str(folder / "lib"), str(java)], check=True, timeout=120)
+    path = os.pathsep.join([library, str(folder / "lib")])
+    name = "a new annotation of a library"
+    alone, loaded = (compile_once(name, compiler, path, map(str, sources), folder / "out") for sources in ([creates], [creates, names]))
+    different = [file for file in alone if file.startswith("MainKt") and alone[file] != loaded.get(file)]
+    if different: print(f"{name}: another file changes {different[0]}")
+    return not different
 
 
 def main():
@@ -81,8 +105,11 @@ def main():
                 different = varying(results)
                 if different: print(f"{name}: {len(different)} files vary, as {different[0]}")
                 wrong += bool(different)
+        folder = Path(tmp) / "loading"
+        folder.mkdir()
+        wrong += not check_loading(compiler, library, folder)
     if wrong: sys.exit(f"{wrong} programs do not always give the same classes")
-    print(f"{len(CLASSES) * len(MEMBERS)} programs give the same classes in {args.runs} compiles")
+    print(f"{len(CLASSES) * len(MEMBERS)} programs give the same classes in {args.runs} compiles, and one with and without another file")
 
 
 if __name__ == "__main__":

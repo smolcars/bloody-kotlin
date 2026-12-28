@@ -1,0 +1,250 @@
+/// Finds the members that a class inherits from several supertypes and doesn't override, for the checks in `inherited.blood`.
+namespace check
+
+/// The superclass and interfaces of a class.
+pub fn directSupers(class: types.ClassSymPtr) -> rt.Slice<types.ClassSymPtr> needs { rt.Go } {
+    let interfaces = class.Interfaces().duplicate()
+    if class.Super().is_nil() { interfaces } else { interfaces.push(class.Super()) }
+}
+
+/// The interfaces that the class `d` delegates to with `by`.
+fn delegatedIfaces(d: syntax.ClassDeclPtr) -> Vec<types.ClassSymPtr> needs { rt.Go } {
+    let interfaces: Vec<types.ClassSymPtr> = []
+    for i in 0..d.Supers().len() {
+        let supertype = d.Supers().at(i)
+        if !supertype.Delegate().is_nil() && supertype.T_K() == types.Class { interfaces.push(supertype.T_C()) }
+    }
+    interfaces
+}
+
+/// All supertypes of `class`, near ones first.
+priv fn proper_supertypes_of(class: types.ClassSymPtr) -> Vec<types.ClassSymPtr> needs { rt.Go } {
+    let supertypes: Vec<types.ClassSymPtr> = []
+    class.Supertypes({ s =>
+        if s != class { supertypes.push(s) }
+        true
+    })
+    supertypes
+}
+
+/// Which groups of methods are wanted, by where their members come from. A member that delegation with `by` implements counts as a
+/// library's.
+@derive(Copy, Eq)
+enum MethodGroups {
+    /// Only Kotlin and Java sources.
+    OfProgram
+    /// At least one member of a library.
+    WithLibrary
+    /// An implementation of the program, and members of the JDK's Java classes.
+    WithJdk
+}
+
+/// Methods of supertypes that have the same signature for a class.
+priv struct MethodGroup {
+    methods: Vec<types.FunSymPtr>
+    has_library_member: bool = false
+    /// Whether one is a library's, but not of a Java class.
+    has_kotlin_library_member: bool = false
+}
+
+/// The groups of methods that the class of `d` inherits from several supertypes and doesn't override, without the methods that
+/// others of the group override.
+fn CheckerPtr.method_groups(c: check.CheckerPtr, d: syntax.ClassDeclPtr, wanted: MethodGroups) -> Vec<Vec<types.FunSymPtr>> needs { rt.Go } {
+    let class = d.Sym()
+    let found: Vec<Vec<types.FunSymPtr>> = []
+    for group in c.methods_by_signature(d) {
+        let is_wanted = match wanted {
+            .OfProgram => !group.has_library_member
+            .WithLibrary => group.has_library_member
+            .WithJdk => group.has_library_member && !group.has_kotlin_library_member && has_program_implementation(group.methods)
+        }
+        if !is_wanted || group.methods.len() < 2 || !have_same_jvm_parameters(group.methods, wanted == .WithJdk) { continue }
+        let own = class.Methods().get(group.methods[0].Name())
+        if own.any_match({ f => !f.Static() && c.sameParams(class.This(), f, group.methods[0]) }) { continue }
+        let methods = [method for method in group.methods if !c.is_overridden_by_property(class, method)]
+        let left = [method for method in methods if !methods.any({ other => is_below(other.Owner(), method.Owner()) })]
+        if left.len() < 2 || is_checked_in_supertype(class, methods, left) { continue }
+        found.push(left)
+    }
+    found
+}
+
+/// Whether the group has a body of the program, and no method of the JDK that has another name in Kotlin.
+priv fn has_program_implementation(methods: [types.FunSymPtr]) -> bool needs { rt.Go } {
+    methods.any({ method => !method.Abstract() && !method.Owner().External() }) && !methods.any({ method => method.Owner().External() && check.renamedJDK(method) })
+}
+
+/// Whether a property of `class` itself overrides `method`, an accessor in a Java class. A private one overrides nothing.
+priv fn CheckerPtr.is_overridden_by_property(c: check.CheckerPtr, class: types.ClassSymPtr, method: types.FunSymPtr) -> bool needs { rt.Go } {
+    class.Props().any_match({ property =>
+        let is_setter = types.SetterName(property.Name()).eq(method.Name())
+        !property.Private() && (is_setter || types.GetterName(property.Name()).eq(method.Name())) && c.has_java_accessor(class, property, is_setter, method, method.JVM().concat(types.FunDesc(method)))
+    })
+}
+
+/// Whether a supertype of `class` inherits all of the methods in `left`, so that the check of that one reports them. `methods` has the
+/// overridden ones too.
+///
+/// It doesn't count if another supertype has one of the methods through two of its own supertypes. As in K2, that makes one more
+/// member: in `Child : Parent(), IChild` for `Parent : GrandParent(), ISecondary` and `IChild : ISecondary, ITop`, but not in
+/// `Child : Parent(), ISecondary`.
+priv fn is_checked_in_supertype(class: types.ClassSymPtr, methods: [types.FunSymPtr], left: [types.FunSymPtr]) -> bool needs { rt.Go } {
+    let supers = check.directSupers(class)
+    supers.any_match({ s =>
+        !left.any({ method => !s.IsSubclassOf(method.Owner()) }) && !supers.any_match({ other =>
+            other != s && !s.IsSubclassOf(other) && !methods.any({ method => method.Owner() == other }) && inherits_twice(other, methods)
+        })
+    })
+}
+
+priv fn inherits_twice(class: types.ClassSymPtr, methods: [types.FunSymPtr]) -> bool needs { rt.Go } {
+    let supers = check.directSupers(class)
+    let count: u64 = 0
+    for i in 0..supers.len() {
+        if methods.any({ method => supers.at(i).IsSubclassOf(method.Owner()) }) { count += 1 }
+    }
+    count >= 2
+}
+
+/// The methods of all supertypes of the class of `d`, by their signature in it.
+priv fn CheckerPtr.methods_by_signature(c: check.CheckerPtr, d: syntax.ClassDeclPtr) -> Vec<MethodGroup> needs { rt.Go } {
+    let this = d.Sym().This()
+    let delegated = delegatedIfaces(d)
+    let groups: Vec<MethodGroup> = []
+    for s in proper_supertypes_of(d.Sym()) {
+        if s.Name().is("java/lang/Object") { continue }
+        let is_java_source = s.External() && check.isJavaClass(s) && c.u().ext().javaSource(s)
+        let is_delegated = delegated.any({ interface => interface.IsSubclassOf(s) })
+        // The members of a built-in collection type are its Java class's.
+        let is_java = (check.isJavaClass(s) || !s.Java().is_nil()) && !is_java_source && !is_delegated
+        // By name, so that the order of the errors doesn't depend on the map.
+        let names = s.Methods().sorted_keys()
+        for i in 0..names.len() {
+            if check.is_member_of_any(names.at(i)) { continue }
+            let methods = s.Methods().get(names.at(i))
+            for k in 0..methods.len() {
+                let method = methods.at(k)
+                if method.Static() || method.Private() || method.Ext() { continue }
+                let is_declared = syntax.node(method.Decl()) is .FunDecl(_)
+                let is_of_library = is_delegated || !is_java_source && (!is_declared || s.External())
+                let place = c.group_of(groups, this, method) ?? {
+                    groups.push(MethodGroup { methods: [] })
+                    groups.len() - 1
+                }
+                if !groups[place].methods.any({ known => known == method }) { groups[place].methods.push(method) }
+                if is_of_library {
+                    groups[place].has_library_member = true
+                    if !is_java { groups[place].has_kotlin_library_member = true }
+                }
+            }
+        }
+    }
+    groups
+}
+
+priv fn CheckerPtr.group_of(c: check.CheckerPtr, groups: [MethodGroup], this: types.Type, method: types.FunSymPtr) -> Option<u64> needs { rt.Go } {
+    for i in 0..groups.len() {
+        let first = groups[i].methods[0]
+        if first.Name().eq(method.Name()) && c.sameParams(this, first, method) { return .Some(i) }
+    }
+    .None
+}
+
+/// Whether the JDK's method `f` is a property in Kotlin or has another name there, as in kotlinc's `BuiltinSpecialProperties` and
+/// `BuiltinMethodsWithDifferentJvmName`. A function `size()` of an interface isn't one member with that of a collection.
+priv fn renamedJDK(f: types.FunSymPtr) -> bool needs { rt.Go } {
+    match f.Name().to_str() {
+        "size" | "keySet" | "values" | "entrySet" | "length" | "charAt" | "name" | "ordinal" => true
+        "intValue" | "longValue" | "shortValue" | "byteValue" | "floatValue" | "doubleValue" | "charValue" | "booleanValue" => true
+        "getMessage" | "getCause" | "getLocalizedMessage" | "getStackTrace" => true
+        // `removeAt` of a list.
+        "remove" => jvm_shape(check.jvmDesc(f)).is("I")
+        _ => false
+    }
+}
+
+/// Whether the methods of a group take the same parameters on the JVM, if one is of a Java class. As in K2, a Java method that takes an
+/// `Integer` and a function that takes an `Int` are overloads. The JDK's generic methods take erased types, so `with_jdk` only tells
+/// primitive types from others, and a built-in collection type counts as a Java class.
+priv fn have_same_jvm_parameters(methods: [types.FunSymPtr], with_jdk: bool) -> bool needs { rt.Go } {
+    if !methods.any({ method => check.isJavaClass(method.Owner()) || with_jdk && !method.Owner().Java().is_nil() }) { return true }
+    let first = jvm_parameters(methods[0], with_jdk) ?? { return false }
+    for method in methods {
+        let parameters = jvm_parameters(method, with_jdk) ?? { return false }
+        if !parameters.eq(first) { return false }
+    }
+    true
+}
+
+priv fn jvm_parameters(f: types.FunSymPtr, only_shape: bool) -> Option<rt.Str> needs { rt.Go } {
+    let descriptor = check.jvmDesc(f)
+    if descriptor.is_empty() { return .None }
+    .Some(if only_shape { jvm_shape(descriptor) } else { descriptor.sub(0, classfile.ParamsEnd(descriptor) + 1) })
+}
+
+/// The parameters of a method's descriptor, with `L` for each reference: `ILL` for `(ILjava/lang/Object;[I)V`.
+priv fn jvm_shape(descriptor: rt.Str) -> rt.Str needs { rt.Go } {
+    let shape = rt.Str.empty()
+    let i = 1i64
+    while i < descriptor.len() && descriptor.at(i) != ')' {
+        let start = i
+        while descriptor.at(i) == '[' { i += 1 }
+        let is_array = i > start
+        let is_class = descriptor.at(i) == 'L'
+        shape = shape.concat(if is_array || is_class { rt.text("L") } else { descriptor.sub(i, i + 1) })
+        if is_class { while descriptor.at(i) != ';' { i += 1 } }
+        i += 1
+    }
+    shape
+}
+
+/// The properties that the class of `d` inherits from several supertypes and doesn't override, by name, without those that others of the
+/// group override. Only the program's without context parameters are here.
+fn CheckerPtr.property_groups(c: check.CheckerPtr, d: syntax.ClassDeclPtr) -> rt.Map<rt.Str, rt.Slice<check.SuperProp>> needs { rt.Go } {
+    let class = d.Sym()
+    let delegated = delegatedIfaces(d)
+    let names = rt.Map.make<rt.Str, bool>(0)
+    for s in proper_supertypes_of(class) {
+        if s.External() { continue }
+        for i in 0..s.Props().len() { names.set(s.Props().at(i).Name(), true) }
+    }
+    let groups = rt.Map.make<rt.Str, rt.Slice<check.SuperProp>>(0)
+    let at = names.first()
+    while at >= 0 {
+        let name = names.key_at(at)
+        at = names.next(at)
+        if !class.Prop(name).is_nil() { continue }
+        let properties = c.superProps(class, name)
+        if properties.len() < 2 || properties.any_match({ property => is_left_out(property, delegated) }) { continue }
+        let properties = c.with_java_overrides(class, name, properties)
+        let left = properties.duplicate().remove_matching({ property => properties.any_match({ other => is_below(other.owner, property.owner) }) })
+        // One that a supertype inherits too is checked there.
+        if left.len() < 2 || check.directSupers(class).any_match({ s => !left.any_match({ property => !s.IsSubclassOf(property.owner) }) }) { continue }
+        groups.set(name, left)
+    }
+    groups
+}
+
+/// Whether there is no check of the properties with this one among them. One that the accessors of a Java class make counts.
+priv fn is_left_out(property: check.SuperProp, delegated: [types.ClassSymPtr]) -> bool needs { rt.Go } {
+    property.owner.External() && property.java.is_nil() || property.ctx.len() > 0 || property.vis == syntax.Private || delegated.any({ interface => interface.IsSubclassOf(property.owner) })
+}
+
+/// Puts what the Java classes among `cls`'s supertypes make of the `properties` called `name` before each of them. Such a property
+/// is the Java class's own, although a superclass of it may declare the getter.
+priv fn CheckerPtr.with_java_overrides(c: check.CheckerPtr, cls: types.ClassSymPtr, name: rt.Str, properties: rt.Slice<check.SuperProp>) -> rt.Slice<check.SuperProp> needs { rt.Go } {
+    let out = rt.Slice.make<check.SuperProp>(0, properties.len() + 1)
+    for i in 0i64..properties.len() {
+        let p = properties.at(i)
+        if !p.java.is_nil() { continue }
+        let o = c.javaOverride(cls, check.javaBelow(cls, p.owner), name, p.owner, p.t, p.mutable)
+        if !o.getter.is_nil() && !out.any_match({ above => !above.java.is_nil() && above.owner == o.owner }) {
+            let above = check.java_property(p, o)
+            above.t = types.Subst_Apply(c.memberSubst(cls.This(), above.owner), above.t)
+            above.owner = o.owner
+            out = out.push(above)
+        }
+        out = out.push(p)
+    }
+    out
+}

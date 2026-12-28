@@ -59,7 +59,8 @@ def read(path):
 
 
 def clean_output(text):
-    return "\n".join(line for line in text.splitlines() if "JAVA_TOOL_OPTIONS" not in line)
+    """Leave out what a JVM says about its environment, and nothing else."""
+    return re.sub(r".*JAVA_TOOL_OPTIONS.*\n?", "", text)
 
 
 def run(*args):
@@ -67,15 +68,17 @@ def run(*args):
     return result.returncode, clean_output(result.stdout)
 
 
-def _kotlinc_command(kotlin):
+def _kotlinc_command(kotlin, assertions=False):
     if os.name == "nt":
         compiler_jar = kotlin / "lib/kotlin-compiler.jar"
         if compiler_jar.is_file():
             # Invoke java.exe directly on Windows so cmd.exe batch parsing
             # does not split -Xplugin=... or semicolon-delimited -cp entries.
-            return ["java", "-cp", compiler_jar, "org.jetbrains.kotlin.cli.jvm.K2JVMCompiler"]
-        return [kotlin / "bin/kotlinc.bat"]
-    return [kotlin / "bin/kotlinc"]
+            return ["java", *(["-ea"] if assertions else []), "-cp", compiler_jar, "org.jetbrains.kotlin.cli.jvm.K2JVMCompiler"]
+        command = [kotlin / "bin/kotlinc.bat"]
+    else:
+        command = [kotlin / "bin/kotlinc"]
+    return [*command, *(["-J-ea"] if assertions else [])]
 
 
 def _encode(text):
@@ -431,11 +434,15 @@ def _cache_root(use_cache):
 
 
 class CaseRuntime:
-    """Shared worker JVMs, optional kc -serve pool, and content-addressed JetBrains cache."""
+    """Shared worker JVMs, optional kc -serve pool, and content-addressed JetBrains cache.
 
-    def __init__(self, jobs=4, use_cache=True, compiler=None):
+    With `assertions`, kotlinc also checks the classes that it inlines from. It breaks on some of its own then.
+    """
+
+    def __init__(self, jobs=4, use_cache=True, compiler=None, assertions=False):
         self.jobs = max(1, jobs)
         self.hashes = _HashMemo()
+        self._compiler, self.assertions = compiler, assertions
         self.cache_dir = _cache_root(use_cache)
         if self.cache_dir is not None:
             self.cache_dir.mkdir(parents=True, exist_ok=True)
@@ -453,7 +460,7 @@ class CaseRuntime:
             compiler_jar = kotlin / "lib/kotlin-compiler.jar" if kotlin else None
             if compiler_jar and compiler_jar.is_file():
                 self._compile_pool = _WorkerPool(
-                    ["java", "-XX:-UsePerfData", "-cp", self._worker_dir,
+                    ["java", *(["-ea"] if assertions else []), "-XX:-UsePerfData", "-cp", self._worker_dir,
                      "CaseWorker", "compile", compiler_jar],
                     self.jobs,
                 )
@@ -535,7 +542,7 @@ class CaseRuntime:
 
     def _cache_key(self, plugin, sources, src_root, classpath, friend=None, extra=()):
         kotlin = Path(os.environ["KOTLIN_HOME"])
-        h = hashlib.sha256(b"compare_cases_v2\0")
+        h = hashlib.sha256(b"compare_cases_v3\0" + (b"ea\0" if self.assertions else b""))
         build_txt = kotlin / "build.txt"
         h.update(build_txt.read_bytes() if build_txt.is_file() else str(kotlin).encode("utf-8"))
         h.update(b"\0")
@@ -669,12 +676,13 @@ class CaseRuntime:
             kt_args.append(f"-Xplugin={kotlin / 'lib' / jar if jar else os.environ['KC_METRO_PLUGIN']}")
         if friend:
             kt_args.append(f"-Xfriend-paths={friend}")
-        kt_args.extend([*extra, "-jvm-target", "17", "-cp", classpath, "-d", str(out), *(str(s) for s in sources)])
+        target = [] if "-jvm-target" in extra else ["-jvm-target", "17"]
+        kt_args.extend([*extra, *target, "-cp", classpath, "-d", str(out), *(str(s) for s in sources)])
 
         res = self._compile_pool.call("K", *kt_args) if self._compile_pool is not None else None
         if res is None:
             shutil.rmtree(out, ignore_errors=True)
-            code, text = run(*_kotlinc_command(kotlin), *kt_args)
+            code, text = run(*_kotlinc_command(kotlin, self.assertions), *kt_args)
         else:
             code, text = res
 
@@ -687,6 +695,9 @@ class CaseRuntime:
             self.cache_put(key, out, code, text)
         return code, text
 
+    def compile_with_ours(self, args):
+        return self._kc_pool.compile(args) if self._kc_pool is not None else run(self._compiler, *args)
+
     def compile_ours(self, plugin, sources, classpath, out, friend=None, extra=()):
         kc_args = []
         if plugin:
@@ -694,7 +705,7 @@ class CaseRuntime:
         if friend:
             kc_args.extend(["-friend-paths", str(friend)])
         kc_args.extend([*extra, "-jvm-target", "17", "-cp", str(classpath), "-d", str(out), *(str(s) for s in sources)])
-        code, text = self._kc_pool.compile(kc_args)
+        code, text = self.compile_with_ours(kc_args)
         java = [s for s in sources if s.suffix == ".java"]
         if code == 0 and java:
             code, more = self.compile_java(java, classpath, out)

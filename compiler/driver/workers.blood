@@ -37,7 +37,19 @@ priv enum FileJob {
 }
 
 @derive(Copy)
-priv struct Batch { count: i64, next: rt.shared.Counter, job: FileJob }
+priv struct Batch {
+    count: i64, next: rt.shared.Counter, job: FileJob,
+    /// Gets the number of each file that is done.
+    done: parallel.Queue<i64>,
+    failures: rt.shared.Counter,
+}
+
+/// A worker that fails gives back its mutexes. Should another one still wait for something that only the failed one
+/// would do, the compiler ends.
+/// shortcut: it ends when no file is done for a minute after a failure, raise that if one file ever takes longer.
+priv const STUCK: i64 = 60_000_000_000
+
+pub const FAILED: u32 = 37
 
 priv fn worker_count(count: i64, jobs: i64) -> i64 {
     if count < 1 { return 0 }
@@ -56,25 +68,43 @@ test "only start workers for existing files" {
 priv fn parallel(count: i64, jobs: i64, job: FileJob) needs { rt.Go } {
     let workers = worker_count(count, jobs)
     if workers == 0 { return }
-    let group = parallel.Group.new()
-    let batch = rt.Ptr.new<Batch>(Batch { count: count, next: rt.shared.Counter.new(), job: job })
+    let done = parallel.Queue.new<i64>()
+    let failed = rt.shared.Counter.new()
+    let batch = rt.Ptr.new<Batch>(Batch { count, next: rt.shared.Counter.new(), job, done, failures: failed })
     for _ in 0i64..workers {
         // The scheduler's zero-argument dispatcher owns this one entry.
-        group.submit(rt.Func.of(31, batch.h))
+        rt.go(rt.Func.of(31, batch.h))
     }
-    group.join()
+    // The errors of the files that are done: workers may still write the others.
+    let known = rt.Slice.make<rt.Iface>(count, count)
+    for _ in 0i64..count {
+        match done.take_within(if failed.read() == 0 { 0 } else { STUCK }) {
+            .Item(index) => { if job is .Emit { errors, .. } { known.set(index, errors.at(index)) } }
+            _ => rt.give_up(display.format(rt.text("%v\nthe other files take too long after that"), rt.slice_of<rt.Iface>([failures.join(known)]))),
+        }
+    }
 }
 
 pub fn run_worker(env: u32) needs { rt.Go } {
     let batch = (rt.Ptr<Batch> { h: env }).get()
     loop {
         let index = batch.next.add(1) - 1
-        if index >= batch.count { return }
-        batch.job.run(index)
+        if index >= batch.count { break }
+        batch.job.run(index, rt.Func.of(FAILED, rt.Ptr.new<(u32, i64)>((env, index)).h))
+        batch.done.put(index)
     }
 }
 
-priv fn FileJob.run(job: FileJob, i: i64) needs { rt.Go } {
+/// The last call of a worker that failed on a file. Another one goes on with the next files.
+pub fn worker_failed(env: u32) needs { rt.Go } {
+    let (work, index) = (rt.Ptr<(u32, i64)> { h: env }).get()
+    let batch = (rt.Ptr<Batch> { h: work }).get()
+    let _ = batch.failures.add(1)
+    batch.done.put(index)
+    rt.go(rt.Func.of(31, work))
+}
+
+priv fn FileJob.run(job: FileJob, i: i64, failed: rt.Func) needs { rt.Go } {
     match job {
         .Parse { paths, io_errors, sources, files, errors, warnings } => {
             let path = paths.at(i)
@@ -109,11 +139,7 @@ priv fn FileJob.run(job: FileJob, i: i64) needs { rt.Go } {
             let settings = options.get_()
             // Metro can generate additional files without source offsets.
             if i >= sources.len() { settings.FunctionOffsets = rt.Map<syntax.FilePtr, rt.Func> {} }
-            let (classes, err) = codegen.GenerateFile(file, settings)
-            if !err.is_nil() {
-                errors.set(i, err)
-                return
-            }
+            let classes = codegen.GenerateFile(file, settings, codegen.Crash { error: errors.sub(i, i + 1), after: failed })
             for index in 0i64..classes.len() {
                 let c = classes.at(index)
                 if !c.Part.is_nil() { parts.set(i, c.Part) }

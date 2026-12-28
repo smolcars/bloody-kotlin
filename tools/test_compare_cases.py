@@ -270,6 +270,7 @@ class Cases(unittest.TestCase):
                         compare_cases._kotlinc_command(root / "no-jar"),
                         [root / "no-jar/bin/kotlinc.bat"],
                     )
+                    self.assertEqual(compare_cases._kotlinc_command(root / "no-jar", assertions=True)[1:], ["-J-ea"])
 
                     def fake_run(*args):
                         if "-d" in args:
@@ -332,14 +333,14 @@ class Cases(unittest.TestCase):
                 with compare_cases.CaseRuntime(jobs=1, use_cache=False) as rt:
                     self.assertIsNotNone(rt._run_pool)
                     # Entry-point checks match java launcher without triggering <clinit> on invalid main.
-                    self.assertEqual(rt.run_java(str(root / "Good"), "Good"), (0, "ok"))
+                    self.assertEqual(rt.run_java(str(root / "Good"), "Good"), (0, "ok\n"))
                     code, _ = rt.run_java(str(root / "PrivMain"), "PrivMain")
                     self.assertEqual(code, 1)
                     code, out_int = rt.run_java(str(root / "IntMain"), "IntMain")
                     self.assertEqual(code, 1)
                     self.assertNotIn("clinit", out_int)
                     # Reading stdin returns EOF (-1) instead of deadlocking protocol.
-                    self.assertEqual(rt.run_java(str(root / "ReadIn"), "ReadIn"), (0, "-1"))
+                    self.assertEqual(rt.run_java(str(root / "ReadIn"), "ReadIn"), (0, "-1\n"))
                     # System properties and thread name do not leak across executions in the same worker.
                     first = rt.run_java(str(root / "MutateState"), "MutateState")
                     second = rt.run_java(str(root / "MutateState"), "MutateState")
@@ -347,8 +348,8 @@ class Cases(unittest.TestCase):
                     self.assertTrue(first[1].startswith("null|"))
                     # A case leaving a live daemon thread recycles the worker cleanly.
                     before_daemon_pid = rt._run_pool._procs[0].pid
-                    self.assertEqual(rt.run_java(str(root / "SpawnDaemon"), "SpawnDaemon"), (0, "daemon-ok"))
-                    self.assertEqual(rt.run_java(str(root / "Good"), "Good"), (0, "ok"))
+                    self.assertEqual(rt.run_java(str(root / "SpawnDaemon"), "SpawnDaemon"), (0, "daemon-ok\n"))
+                    self.assertEqual(rt.run_java(str(root / "Good"), "Good"), (0, "ok\n"))
                     self.assertNotEqual(rt._run_pool._procs[0].pid, before_daemon_pid)
                     # A case leaving a live non-daemon thread reruns via standalone java and captures its output.
                     before_pid = rt._run_pool._procs[0].pid
@@ -356,7 +357,7 @@ class Cases(unittest.TestCase):
                     self.assertEqual(code, 0)
                     self.assertEqual(out_async.splitlines(), ["main-ok", "async-ok"])
                     # Next run uses a freshly spawned worker.
-                    self.assertEqual(rt.run_java(str(root / "Good"), "Good"), (0, "ok"))
+                    self.assertEqual(rt.run_java(str(root / "Good"), "Good"), (0, "ok\n"))
                     self.assertNotEqual(rt._run_pool._procs[0].pid, before_pid)
 
     def test_kc_pool_reuses_server_recycles_on_exit_and_fails_loudly_on_crash(self):

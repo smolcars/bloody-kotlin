@@ -19,7 +19,7 @@ We started with [kotlin-compiler-go](https://github.com/barteo/kotlin-compiler-g
 > - **Expect new projects to fail.** It builds the nine apps we fixed it
 >   against. The two apps we held back as a surprise test both failed.
 > - **Tested on Apple Silicon.** Linux x86-64 passed the native tests and some
->   of the compiler tests. It has never run on Windows.
+>   of the compiler tests. On Windows it has only compiled a few small programs.
 > - **Kotlin 2.5.0 for the JVM and Android only.** No Kotlin/Native, JS or Wasm.
 > - **[Server mode](docs/RUNTIME.md#server-mode) is experimental.** Use a fresh
 >   process per compile for Android.

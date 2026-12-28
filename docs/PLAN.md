@@ -102,8 +102,8 @@ The time also grows with the square of the number of overloads or extensions of 
 name, if all are called: 0.3 s for 500 declarations and calls. Thin LTO is right: full
 LTO saves 5% of the time for 6 more minutes of build.
 
-CI runs on Linux only. The native code for files and processes needs one run on
-macOS and one on Windows before the end.
+CI runs on Linux only. After a change to files, streams or threads, run their tests
+and compile a few programs on macOS and Windows too.
 
 The test tools are in [Blood](INDEPENDENCE.md#tools-in-blood).
 
@@ -194,7 +194,7 @@ parallel compilation and Android builder integration.
 
 Known limits outside both phases:
 
-- The compiler has never run on Windows.
+- On Windows the compiler has only compiled a few small programs.
 - Large modules take a lot of memory: DuckDuckGo's app module, 1,656 files,
   takes 9.3 GB.
 - Most of the code keeps its data in one [heap](RUNTIME.md#heap) that is never freed.

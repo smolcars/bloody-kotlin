@@ -1,5 +1,5 @@
-// Annotations in brackets on the receiver of an extension. The type arguments of `Unit` make the compiler read the file
-// with its second parser.
+// Annotations in brackets on the receiver of an extension.
+// The old parser couldn't read the type arguments of `Unit`.
 @Target(AnnotationTarget.VALUE_PARAMETER)
 annotation class Mark(val n: Int = 0)
 

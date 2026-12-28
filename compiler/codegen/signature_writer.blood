@@ -1,0 +1,349 @@
+/// Writes types as the JVM's generic signatures have them, with the wildcards
+/// that kotlinc gives their arguments.
+namespace codegen
+
+/// Which wildcards the arguments of a type get where the source has none.
+@derive(Copy, Eq)
+pub enum Wildcards {
+    /// Those of the variances that the parameters are declared with.
+    Declared
+    /// None: only the projections that the source has.
+    UseSite
+    /// A parameter's: none where one says nothing, as for `List<String>`.
+    Parameter
+    /// A result's: none, but in the arguments of a contravariant one.
+    Result
+    /// None, as `@JvmSuppressWildcards` says.
+    Suppressed
+}
+
+/// The wildcards in an argument of an effective variance: an invariant
+/// argument's are a result's, a contravariant one's a parameter's.
+priv fn Wildcards.inside(w: Wildcards, variance: u8) -> Wildcards {
+    match w {
+        .UseSite => .Declared
+        .Parameter => if variance == types.Inv { .Result } else { w }
+        .Result => if variance == types.In { .Parameter } else { w }
+        _ => w
+    }
+}
+
+/// What a method has in the place of a type.
+@derive(Copy, Eq)
+pub enum PartRole {
+    Itself
+    /// Java's method that it implements takes any object.
+    AnyObject
+    /// Java's method that it implements takes a `Collection<?>`.
+    AnyCollection
+    /// The continuation that takes a result of the type.
+    Continuation
+}
+
+/// The type of a parameter, result or field, for a signature. One of an
+/// invalid type is only its descriptor.
+@derive(Copy)
+pub struct SignaturePart {
+    t: types.Type
+    /// How the source writes it, if it does.
+    written: syntax.TypeRefPtr = syntax.TypeRefPtr {}
+    role: PartRole = .Itself
+}
+
+/// A part that is only its descriptor.
+fn plain_part() -> SignaturePart needs { arena.Memory } { SignaturePart { t: types.InvalidType.get_() } }
+
+/// The result of a method without one.
+fn no_result() -> SignaturePart needs { arena.Memory } { SignaturePart { t: types.UnitType.get_() } }
+
+struct SignatureWriter { out: Vec<u8> = [] }
+
+/// Writes type parameters with their bounds: a class bound, which is empty if
+/// no bound is a class, then interface bounds. As in kotlinc, a class bound
+/// comes first, wherever the source has it.
+fn SignatureWriter.type_params(mut w: SignatureWriter, params: [types.TypeParamSymPtr]) needs { arena.Memory } {
+    if params.is_empty() { return }
+    w.out.push('<')
+    for p in params {
+        w.out.push_bytes(p.Name().raw())
+        let bounds = p.Bounds().view()
+        if bounds.is_empty() { w.out.push_bytes(":Ljava/lang/Object;") }
+        let class_at = bounds.len()
+        for i in 0..bounds.len() { if class_at == bounds.len() && is_class_bound(bounds[i]) { class_at = i } }
+        if class_at < bounds.len() {
+            w.out.push(':')
+            w.typ(bounds[class_at], syntax.TypeRefPtr {}, .Declared)
+        } else if !bounds.is_empty() {
+            w.out.push(':')
+        }
+        for i in 0..bounds.len() {
+            if i == class_at { continue }
+            w.out.push(':')
+            // Another class, after an error.
+            w.typ(bounds[i], syntax.TypeRefPtr {}, .Declared)
+        }
+    }
+    w.out.push('>')
+}
+
+/// Whether kotlinc writes a bound as a class bound: one that isn't an
+/// interface or a type parameter.
+priv fn is_class_bound(bound: types.Type) -> bool needs { arena.Memory } {
+    match bound.K {
+        types.TypeParam | types.TypeVar => false
+        types.Class => {
+            types.ClassSymPtr.Ensure(bound.C)
+            !types.ClassSymPtr.Interface(bound.C)
+        }
+        _ => true
+    }
+}
+
+/// Writes the type of a parameter, result or field with a descriptor: the
+/// descriptor itself for a primitive, but not for a `T : Int`, and if the
+/// part's type isn't known or doesn't erase to it.
+fn SignatureWriter.part(mut w: SignatureWriter, p: SignaturePart, descriptor: [u8], wildcards: Wildcards) needs { arena.Memory } {
+    if p.role == .AnyObject && descriptor.eq("Ljava/lang/Object;") { return w.out.push_bytes(descriptor) }
+    if p.role == .AnyCollection && descriptor.eq("Ljava/util/Collection;") { return w.out.push_bytes("Ljava/util/Collection<*>;") }
+    if p.role == .Continuation && descriptor.eq("Lkotlin/coroutines/Continuation;") {
+        w.out.push_bytes("Lkotlin/coroutines/Continuation<")
+        w.argument(types.Arg { T: p.t }, types.In, p.written, wildcards)
+        return w.out.push_bytes(">;")
+    }
+    let (t, written) = (p.t, p.written)
+    let boxed = (types.Unboxed(t) || t.IsParam()) && descriptor == types.BoxedDesc(t).raw()
+    if types.Unboxed(t) && !t.IsParam() && !boxed {
+        t = unboxed_type(t) ?? { return w.out.push_bytes(descriptor) }
+        written = syntax.TypeRefPtr {}
+    }
+    if (descriptor.len() == 1 && !t.IsParam()) || t.K == types.Invalid || t.K == types.Unit { return w.out.push_bytes(descriptor) }
+    let (erased, known) = types.ParamDesc(t)
+    if !boxed && !(known && erased.raw() == descriptor) { return w.out.push_bytes(descriptor) }
+    let own = wildcards
+    if !written.is_nil() {
+        match written.Wildcards() {
+            syntax.SuppressWildcards => own = .Suppressed
+            syntax.ForceWildcards => own = .Declared
+            _ => {}
+        }
+    }
+    w.typ(t, written, own)
+}
+
+/// The type of the value in an unboxed value class, with the type arguments
+/// that it's given. None if it's the class's type parameter, which kotlinc
+/// erases.
+priv fn unboxed_type(value: types.Type) -> Option<types.Type> needs { arena.Memory } {
+    let t = value
+    while types.Unboxed(t) && !t.IsParam() {
+        let inner = types.ClassSymPtr.Underlying(t.C).Type()
+        if inner.K == types.TypeParam && owner_of(inner.Param()) == ParamOwner.Class(t.C) { return .None }
+        let params = types.ClassSymPtr.TypeParams(t.C).view()
+        let args = arguments(t)
+        if !params.is_empty() && params.len() == args.len() { inner = Substitution.of(params, args).apply(inner) }
+        t = if t.N { inner.Nullable() } else { inner }
+    }
+    .Some(t)
+}
+
+fn arguments(t: types.Type) -> [types.Arg] needs { arena.Memory } { if t.A.is_nil() { [] } else { t.A.List().view() } }
+
+/// Writes a type argument for a parameter of a variance: its own projection,
+/// or the wildcard that it gets, or `*`.
+fn SignatureWriter.argument(mut w: SignatureWriter, a: types.Arg, variance: u8, written: syntax.TypeRefPtr, wildcards: Wildcards) needs { arena.Memory } {
+    if a.V == types.Star { return w.out.push('*') }
+    let own = wildcards
+    let forced = false
+    if !written.is_nil() {
+        match written.Wildcards() {
+            syntax.SuppressWildcards => own = .Suppressed
+            syntax.ForceWildcards => forced = true
+            _ => {}
+        }
+    }
+    let wildcard = wildcard_of(a, variance, own, forced)
+    // `In<out T>` and `Out<in T>`
+    if wildcard == types.Star { return w.out.push('*') }
+    w.wildcard(wildcard)
+    w.typ(a.T, written, own.inside(if a.V == types.Inv { variance } else { a.V }))
+}
+
+priv fn SignatureWriter.wildcard(mut w: SignatureWriter, variance: u8) {
+    match variance {
+        types.Out => w.out.push('+')
+        types.In => w.out.push('-')
+        _ => {}
+    }
+}
+
+/// The wildcard of an argument for a parameter of a variance, or `Inv` for
+/// none. A projection stays, and a declared variance is written if it's
+/// forced or where the wildcards say so.
+priv fn wildcard_of(a: types.Arg, variance: u8, wildcards: Wildcards, forced: bool) -> u8 needs { arena.Memory } {
+    if variance == types.Inv || wildcards == .UseSite || (wildcards == .Declared && a.V != types.Inv) { return a.V }
+    if a.V != types.Inv && a.V != variance { return types.Star }
+    if forced || wildcards == .Declared { return variance }
+    if wildcards != .Parameter { return types.Inv }
+    // `List<String>` and `Comparable<Any>` are as precise without one.
+    let says_nothing = (variance == types.Out && !has_subtypes(a.T)) || (variance == types.In && a.T.K == types.Any)
+    if says_nothing { types.Inv } else { variance }
+}
+
+/// Whether a type may have subtypes, nullability aside, as kotlinc's
+/// `canHaveSubtypes`. A final class's type has none, unless an argument of it
+/// can vary: an `out` one that has subtypes, an `in` one that isn't `Any`, or
+/// `*`.
+priv fn has_subtypes(t: types.Type) -> bool needs { arena.Memory } {
+    match t.K {
+        types.Class => {}
+        types.TypeParam | types.TypeVar | types.Any => return true
+        // `String`, `Unit` and the primitives' boxes are final.
+        _ => return false
+    }
+    let class = t.C
+    if class != types.ArrayClass.get() && !class.Array() {
+        class.Ensure()
+        // An enum class's entries are its subclasses.
+        if !class.Final() || class.Interface() || class.Abstract() || class.Sealed() || !class.Entries().is_nil() { return true }
+    }
+    let params = class.TypeParams().view()
+    let args = arguments(t)
+    for i in 0..args.len() {
+        let a = args[i]
+        let variance = if a.V == types.Inv && i < params.len() { params[i].Var() } else { a.V }
+        if variance == types.Star || (variance == types.Out && has_subtypes(a.T)) || (variance == types.In && a.T.K != types.Any) { return true }
+    }
+    false
+}
+
+/// Writes a reference type. Its annotations `@JvmSuppressWildcards` and
+/// `@JvmWildcard` change the wildcards of its arguments.
+fn SignatureWriter.typ(mut w: SignatureWriter, t: types.Type, written: syntax.TypeRefPtr, wildcards: Wildcards) needs { arena.Memory } {
+    let box = codegen.boxClass(t.K).raw()
+    if !box.is_empty() { return w.class_named(box) }
+    match t.K {
+        types.TypeParam | types.TypeVar => {
+            // The JVM has no intersection types.
+            if t.IsIntersection() { return w.typ(types.Approx(t), syntax.TypeRefPtr {}, wildcards) }
+            w.out.push('T')
+            w.out.push_bytes(t.Param().Name().raw())
+            w.out.push(';')
+        }
+        types.Any => w.out.push_bytes("Ljava/lang/Object;")
+        types.String => w.out.push_bytes("Ljava/lang/String;")
+        types.Unit => w.out.push_bytes("Lkotlin/Unit;")
+        types.Class => {
+            if t.C == types.ArrayClass.get() {
+                // Java allows no wildcard for an array's element, but for the
+                // element's arguments.
+                let element = types.Arg { T: types.AnyType.get_() }
+                let args = arguments(t)
+                if !args.is_empty() && (args[0].V == types.Inv || args[0].V == types.Out) { element = args[0] }
+                w.out.push('[')
+                w.typ(element.T, written_argument(written_arguments(written, t), 0), wildcards.inside(element.V))
+            } else if types.ClassSymPtr.Array(t.C) {
+                // of primitives
+                w.out.push_bytes(types.ClassSymPtr.Name(t.C).raw())
+            } else {
+                w.out.push('L')
+                w.class(t, written, wildcards)
+                w.out.push(';')
+            }
+        }
+        // `Nothing`, which only an argument of a raw type can be.
+        _ => w.out.push_bytes("Ljava/lang/Void;")
+    }
+}
+
+fn SignatureWriter.class_named(mut w: SignatureWriter, name: [u8]) {
+    w.out.push('L')
+    w.out.push_bytes(name)
+    w.out.push(';')
+}
+
+/// How the source writes the arguments of a type: those of a function type
+/// are its receiver, parameters and result. Empty if it isn't written, or if
+/// the source has an alias, whose arguments may be others.
+priv fn written_arguments(written: syntax.TypeRefPtr, t: types.Type) -> Vec<syntax.TypeRefPtr> needs { arena.Memory } {
+    if written.is_nil() { return [] }
+    let refs: Vec<syntax.TypeRefPtr> = []
+    if written.Ret().is_nil() {
+        for a in written.Args().view() { refs.push(a.Type()) }
+    } else {
+        if t.K != types.Class || !types.ClassSymPtr.Func(t.C) { return [] }
+        refs.append_copy(written.Contexts().view().to_vec())
+        if !written.Recv().is_nil() { refs.push(written.Recv()) }
+        refs.append_copy(written.Params().view().to_vec())
+        refs.push(written.Ret())
+    }
+    if refs.len() == arguments(t).len() { refs } else { [] }
+}
+
+priv fn written_argument(all: [syntax.TypeRefPtr], i: u64) -> syntax.TypeRefPtr { if i < all.len() { all[i] } else { syntax.TypeRefPtr {} } }
+
+/// Writes a class type without its `L` and `;`. An inner class's type is its
+/// outer class's type, then its simple name and its own arguments. As in
+/// kotlinc, a type with a `Nothing` argument is raw.
+priv fn SignatureWriter.class(mut w: SignatureWriter, t: types.Type, written: syntax.TypeRefPtr, wildcards: Wildcards) needs { arena.Memory } {
+    let class = t.C
+    let args = arguments(t)
+    for a in args { if a.V != types.Star && a.T.K is types.Nothing | types.Null { args = [] } }
+    let count = args.len()
+    if class.OuterParams() > 0 && count.to_i64() == class.TypeParams().len() {
+        // The rest are those of the code around it.
+        count -= class.OuterParams().to_u64()
+        let outer = class.Outer()
+        if class.Inner() && !outer.is_nil() {
+            w.class(types.GenericType(outer, t.A.List().from(count.to_i64())), syntax.TypeRefPtr {}, wildcards)
+            w.out.push('.')
+            let name = class.Name().raw()
+            w.out.push_bytes(name[outer.Name().raw().len() + 1..name.len()])
+        } else {
+            w.out.push_bytes(class.Name().raw())
+        }
+    } else {
+        w.out.push_bytes(class.Name().raw())
+    }
+    if count == 0 { return }
+    let refs = written_arguments(written, t)
+    let last = count - 1
+    w.out.push('<')
+    if class.Func() && class.Suspend() {
+        // `suspend (A) -> R` is `Function2<A, Continuation<in R>, Any?>`.
+        for i in 0..last { w.argument(args[i], types.In, written_argument(refs, i), wildcards) }
+        // A continuation isn't `Any`.
+        if wildcards is .Declared | .Parameter { w.out.push('-') }
+        w.out.push_bytes("Lkotlin/coroutines/Continuation<")
+        w.argument(types.Arg { T: args[last].T }, types.In, written_argument(refs, last), wildcards.inside(types.In))
+        w.out.push_bytes(">;")
+        w.wildcard(wildcard_of(types.Arg { T: types.AnyType.get_().Nullable() }, types.Out, wildcards, false))
+        w.out.push_bytes("Ljava/lang/Object;")
+    } else if class.Func() && class.Composable() {
+        // `@Composable (A) -> R` is `Function3<A, Composer, Integer, R>`, with
+        // as many integers as it takes for the flags of what has changed.
+        for i in 0..last { w.argument(args[i], types.In, written_argument(refs, i), wildcards) }
+        let contravariant = wildcards is .Declared | .Parameter
+        if contravariant { w.out.push('-') }
+        w.out.push_bytes("Landroidx/compose/runtime/Composer;")
+        for _ in 0i64..class.Methods().get(rt.text("invoke")).at(0).Changed() {
+            if contravariant { w.out.push('-') }
+            w.out.push_bytes("Ljava/lang/Integer;")
+        }
+        w.argument(args[last], types.Out, written_argument(refs, last), wildcards)
+    } else if class.VarArity() || class.KFunctionN() {
+        // `FunctionN<R>` and `KFunction<R>`
+        w.argument(args[last], types.Out, written_argument(refs, last), wildcards)
+    } else {
+        class.Ensure()
+        let params = class.TypeParams().view()
+        for i in 0..count { w.argument(args[i], if i < params.len() { params[i].Var() } else { types.Inv }, written_argument(refs, i), wildcards) }
+    }
+    w.out.push('>')
+}
+
+test "wildcards of nested arguments" {
+    assert Wildcards.UseSite.inside(types.Out) == .Declared
+    assert Wildcards.Parameter.inside(types.Inv) == .Result && Wildcards.Parameter.inside(types.Out) == .Parameter
+    assert Wildcards.Result.inside(types.In) == .Parameter && Wildcards.Result.inside(types.Out) == .Result
+    assert Wildcards.Suppressed.inside(types.In) == .Suppressed
+}

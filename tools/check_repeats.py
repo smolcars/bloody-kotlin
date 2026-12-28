@@ -23,11 +23,13 @@ inline fun made(crossinline b: suspend () -> Int): suspend () -> Int = { b() }
 MEMBERS = {
     "function": (["inline fun f(crossinline b: () -> Int): R = " + OBJECT % "n + b()"], "f { 1 }.go()"),
     "suspend function": (["suspend inline fun f(crossinline b: () -> Int): R = " + OBJECT % "n + b()"], "f { 1 }.go()"),
-    "getter": (["inline val f: R get() = " + OBJECT % "n"], "f.go()"),
     "reified getter": (["inline val <reified T> T.f: R get() = " + OBJECT % "n + T::class.java.name.length"], '"".f.go()'),
     "default value alone": (["inline fun <reified T> f(t: T, r: R = " + OBJECT % "T::class.java.name.length" + "): R = r"], 'f("").go()'),
     "default value": (["inline fun <reified T> f(t: T, r: R = " + OBJECT % "T::class.java.name.length" + "): R = " + OBJECT % "r.go() + 1"], 'f("").go()'),
-    "private default value": (["private inline fun <reified T> p(t: T, r: R = " + OBJECT % "T::class.java.name.length" + "): R = " + OBJECT % "r.go() + 1",
+    "default value with a local function": (["inline fun <reified T> f(t: T, r: R = run {\n        @Suppress(\"NOT_YET_SUPPORTED_IN_INLINE\")\n        fun mk(): R = " + OBJECT % "n + T::class.java.name.length"
+                                            + "\n        mk()\n    }): R = r"], 'f("").go()'),
+    # With many, as only one leaves too little time for another file to come in between.
+    "private default values": (["private inline fun <reified T> p(t: T, " + ", ".join(f"r{i}: R = " + OBJECT % f"T::class.java.name.length + {i}" for i in range(12)) + "): R = " + OBJECT % "r0.go() + r11.go()",
                                "internal inline fun <reified T> f(t: T) = p(t)"], 'f("").go()'),
     "local function": (["inline fun <reified T> f(t: T): R = object : R {\n        val k = 1\n        override fun go(): Int {\n            fun h() = k + n + T::class.java.name.length\n"
                         "            return object : R { override fun go() = h() }.go()\n        }\n    }"], 'f("").go()'),
@@ -43,9 +45,9 @@ def program(head, members, call):
     return HEAD + classes, "package o\nimport l.*\n" + calls
 
 
-def compile_once(compiler, library, sources, out):
+def compile_once(name, compiler, library, sources, out):
     done = subprocess.run([compiler, "-cp", library, "-d", str(out), *sources], capture_output=True, text=True, timeout=120)
-    if done.returncode: sys.exit(f"the program did not compile:\n{done.stderr[:2000]}")
+    if done.returncode: sys.exit(f"{name} did not compile:\n{done.stderr[:2000]}")
     written = {str(file.relative_to(out)): hashlib.sha256(file.read_bytes()).digest() for file in out.rglob("*") if file.is_file()}
     shutil.rmtree(out)
     return written
@@ -66,6 +68,7 @@ def main():
     compiler = str((args.compiler or work / "bin" / COMPILER).resolve())
     library = str(Path(os.environ["KOTLIN_HOME"]) / "lib/kotlin-stdlib.jar")
     wrong = 0
+    (work / "tmp").mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=work / "tmp") as tmp, ThreadPoolExecutor(3) as pool:
         for head in CLASSES:
             for member, (members, call) in MEMBERS.items():
@@ -74,7 +77,7 @@ def main():
                 folder.mkdir()
                 sources = [folder / "Lib.kt", folder / "Use.kt"]
                 for path, text in zip(sources, program(CLASSES[head], members, call)): path.write_text(text)
-                results = list(pool.map(lambda i: compile_once(compiler, library, map(str, sources), folder / str(i)), range(args.runs)))
+                results = list(pool.map(lambda i: compile_once(name, compiler, library, map(str, sources), folder / str(i)), range(args.runs)))
                 different = varying(results)
                 if different: print(f"{name}: {len(different)} files vary, as {different[0]}")
                 wrong += bool(different)

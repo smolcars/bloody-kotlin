@@ -24,6 +24,9 @@ public class Box<T> {}
 // FILE: lib/l/Boxes.java
 package l;
 public class Boxes<T> extends Wide<T> { @Override public Box<T> getX() { return null; } }
+// FILE: lib/l/ListsAbove.java
+package l;
+public class ListsAbove<T> extends Wide<T> { @Override public java.util.List<? super T> getX() { return null; } }
 // FILE: lib/Lib.kt
 package lib
 class Lib
@@ -67,3 +70,7 @@ fun main() { set(Boxes<Any>()) }
 // REJECT: type mismatch
 fun set(n: Boxes<out Number>) { n.x = Box<Int>() }
 fun main() { set(Boxes<Int>()) }
+// CASE: list of what is above an in projection
+// REJECT: type mismatch
+fun set(n: ListsAbove<in Number>) { n.x = listOf<Any>(1) }
+fun main() { set(ListsAbove<Any>()) }

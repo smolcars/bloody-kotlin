@@ -7,11 +7,16 @@ class Nullables : Arrays() { fun setAll(v: Array<String?>) { println("Nullables 
 fun set(n: Narrow<out Number>) { n.x = null }
 fun setIn(n: Narrow<in Number>) { n.x = 2.5 }
 fun setLists(n: Lists<in Number>) { n.x = listOf(1); n.x = mutableListOf<Number>(2); n.x = null }
+fun setNullable(n: NullableLists<in Number>) { n.x = mutableListOf<Number>(3); n.x = listOf(4); n.x = null }
+fun setAbove(n: ListsAbove<in Number>) { n.x = mutableListOf<Any>(5) }
+fun setBelow(n: ListsBelow<in Number>) { n.x = listOf(6) }
+fun setNested(n: Nested<in Number>) { n.x = listOf(mutableListOf<Number>(7)) }
 fun copy(a: Array<out String>) { Strings().all = a }
 fun main() {
     Q().x = 2.0; Sub().set(); Beside().x = 3.0
     RawBoth().x = listOf("a"); RawAny().x = listOf("b"); RawStar().x = listOf("c"); RawArguments().x = mapOf("d" to listOf(1))
     Narrow<Number>().x = 1; set(Narrow<Int>()); setIn(Narrow<Any>()); setLists(Lists<Any>())
+    setNullable(NullableLists<Any>()); setAbove(ListsAbove<Any>()); setBelow(ListsBelow<Any>()); setNested(Nested<Any>())
     Strings().all = arrayOf("e"); Nullables().all = arrayOf("f", "g"); copy(arrayOf("h"))
 }
 // FILE: lib/l/P.java
@@ -48,6 +53,18 @@ public class Narrow<T> extends Wide<T> { @Override public T getX() { return null
 // FILE: lib/l/Lists.java
 package l;
 public class Lists<T> extends Wide<T> { @Override public java.util.List<T> getX() { return null; } }
+// FILE: lib/l/NullableLists.java
+package l;
+public class NullableLists<T> extends Wide<T> { @Override @org.jetbrains.annotations.Nullable public java.util.List<T> getX() { return null; } }
+// FILE: lib/l/ListsAbove.java
+package l;
+public class ListsAbove<T> extends Wide<T> { @Override public java.util.List<? super T> getX() { return null; } }
+// FILE: lib/l/ListsBelow.java
+package l;
+public class ListsBelow<T> extends Wide<T> { @Override public java.util.List<? extends T> getX() { return null; } }
+// FILE: lib/l/Nested.java
+package l;
+public class Nested<T> extends Wide<T> { @Override public java.util.List<java.util.List<T>> getX() { return null; } }
 // FILE: lib/Lib.kt
 package lib
 class Lib

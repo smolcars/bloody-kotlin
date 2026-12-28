@@ -10,12 +10,20 @@ class D : Primitive(), Generic<Double>
 class E : JavaBox(), Plain
 class F : Nullable(), Plain
 class G : Text(), Of<String>
+open class Bounded<T : Double> { open fun setX(v: T) { println("Bounded $v") } }
+class H : Bounded<Double>(), Box
+class I : Java(), BoxOverAbstract
+class J : Primitive(), BoxOverAbstract
+class K : Java(), GenericOverAbstract<Double>
+class L : Java(), BoxOverGeneric
 fun <T> call(g: Generic<T>, v: T) = g.setX(v)
 fun main() {
     Use.box(A()); Use.box(B()); call(C(), 1.0); call(D(), 1.0); Use.plain(E()); Use.plain(F())
     A().setX(2.0); B().setX(2.0)
     val of: Of<String> = G()
     of.setX("a")
+    Use.box(H()); Use.abstractBox(I()); Use.abstractBox(J()); I().setX(6.0)
+    Use.of(K(), 5.0); Use.of(L(), 5.0)
 }
 // FILE: lib/l/Java.java
 package l;
@@ -35,9 +43,21 @@ public interface Generic<T> { default void setX(T v) { System.out.println("Gener
 // FILE: lib/l/Of.java
 package l;
 public interface Of<T> { void setX(T v); }
+// FILE: lib/l/AbstractBox.java
+package l;
+public interface AbstractBox { void setX(Double v); }
+// FILE: lib/l/BoxOverAbstract.java
+package l;
+public interface BoxOverAbstract extends AbstractBox { @Override default void setX(Double v) { System.out.println("BoxOverAbstract " + v); } }
+// FILE: lib/l/GenericOverAbstract.java
+package l;
+public interface GenericOverAbstract<T> extends Of<T> { @Override default void setX(T v) { System.out.println("GenericOverAbstract " + v); } }
+// FILE: lib/l/BoxOverGeneric.java
+package l;
+public interface BoxOverGeneric extends Of<Double> { @Override default void setX(Double v) { System.out.println("BoxOverGeneric " + v); } }
 // FILE: lib/l/Use.java
 package l;
-public class Use { public static void box(Box b) { b.setX(3.0); } public static void plain(Plain p) { p.setX(4.0); } }
+public class Use { public static void box(Box b) { b.setX(3.0); } public static void abstractBox(AbstractBox b) { b.setX(5.0); } public static <T> void of(Of<T> o, T v) { o.setX(v); } public static void plain(Plain p) { p.setX(4.0); } }
 // FILE: lib/Lib.kt
 package lib
 class Lib

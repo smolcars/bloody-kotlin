@@ -295,7 +295,7 @@ the declarations, describes each one to the rules and reports what they return.
 | 9 | `variance`, `bounds`, `typeparams` | 1,615 | yes |
 | 10 | `visibility`, which every part uses | 1,530 | yes |
 | 11 | `annotation`, `annotations`, `annotresolve`, `annottypeargs`, `typeannot`, `jvmannot` and smaller ones | 5,721 | yes |
-| 12 | `expect`, `expectmatch` | 2,308 | yes. `jsig` moves with the reading of library classes |
+| 12 | `expect`, `expectmatch` | 2,308 | yes. `jsig` is gone: `javasignature` replaces it |
 | 13 | `imports`, `starimports`, `platformclass` | 1,345 | yes, but for the lookup of imported names, which is part of the inference |
 | 14 | `ctor`, `defaults`, `assign`, `companion`, `backingfield`, `richerrors`, `optin`, `declare`, `members`, `class`, `delegation`, `tailrec`, `declinfer`, `value` | 19,438 | in part: `ctor`, overriding, `defaults`, `assign`, `class`, `declare`, `members`, `declinfer`, `companion`, `backingfield`, `richerrors`, `tailrec`, `optin`, `value`, `delegation` |
 
@@ -314,7 +314,7 @@ or more pull requests for each row.
 | 5 | `object`, `anon` | 1,945 | yes |
 | 6 | `companions`, `delegated`, `localfun`, `propfun`, `typeref`, `scope` | 3,092 | yes |
 | 7 | `suppress`, `suppressible`, `inlinefun`, `suspend` | 4,048 | yes |
-| 8 | `flow`, `narrowing`, `funcnarrow`, `always_jumps` | 4,959 | |
+| 8 | `flow`, `narrowing`, `funcnarrow`, `always_jumps` | 4,959 | yes |
 | 9 | `when`, `exceptions`, `equality` | 2,583 | yes |
 | 10 | `stmt` | 4,007 | yes |
 

@@ -13,46 +13,8 @@ string. The table never drops an entry, and the runtime stops if it fills up.
 [String literals](../rt/literal.blood) are copied once, to a range between the
 program's variables and the heap that is never freed and never scanned.
 
-A normal compile only allocates and never collects. Each thread takes
+The compiler only allocates and never collects. Each thread takes
 memory from its own chunk, and the process returns everything on exit.
-
-## Collection
-
-Server mode and a few tests open a traced scope with `gc_begin`. New
-objects then go to a separate range that the [collector](../rt/gc.blood)
-can sweep. Objects never move. Keep these rules when changing code that
-runs inside a scope.
-
-- Only one goroutine collects, while all other workers are idle or at a
-  known safe wait. Workers must finish their output before they join the
-  idle list.
-- A value that must survive a collection needs a root. Temporary roots
-  form a list. `gc_mark` saves its head and `gc_drop` restores it.
-- Collection stops the process if a calling function holds references
-  without roots.
-- Typed objects carry a layout, so their numeric fields can't keep other
-  objects alive. Untyped storage is scanned for anything that looks like
-  a handle. Put raw data such as filters in a byte slice, and large numbers
-  such as file times that outlive a compile in text.
-- The collector also reads the unused bytes between two fields, and Blood may
-  leave anything there. In whatever outlives a compile, give them a field of
-  their own that is zero. `tools/test_layouts.py` checks this for typed records
-  and values made once. It doesn't see other values made with `rt.Ptr.new`,
-  such as the variables of a closure, or the elements of slices and maps. About
-  60 kinds of those still have such bytes. From reading the code, each belongs
-  to a single compile or to a tool.
-- Objects boxed under a type tag must match the size and fields in the
-  [shared type table](../compiler/gen/data.blood).
-- After a recovered panic, a helper thread in a scope releases its memory
-  and exits. Outside a scope it waits until the process ends.
-
-A scope holds up to 9 GiB of objects and one object up to 1 GiB. A compile
-that needs more fails.
-
-After changing the layout, run the
-[library](../compiler/check/retained_test_.blood) and
-[weak reference](../compiler/interop/retention_test_.blood) tests.
-They have caught false references that the other tests missed.
 
 ## Services and build time
 
@@ -80,16 +42,15 @@ change to closures. `blood check` alone doesn't prove that they compile.
 ## Server mode
 
 With `-serve` the compiler reads one JSON array of arguments per line and
-answers each with a JSON object. It keeps the libraries it has read and
-collects once traced allocations grow past its headroom, after a recovered
-panic, or on a blank line. The [source](../compiler/cmd/kc/serve.blood)
+answers each with a JSON object. It keeps the libraries it has read. Nothing
+is freed, so once its heap reaches 512 MiB the server sets `exit` in the answer
+and ends, as it does after a failure that isn't a diagnostic. The client then
+starts another for its next compile, and must not send a request before it has
+the answer to the one before. The [source](../compiler/cmd/kc/serve.blood)
 describes the protocol.
 
-Memory stays level across requests, but can stay at the size of the
-largest one. Collecting also takes time. In our
-[measurements](../README.md#speed-and-memory) a new process was faster and
-used less memory on multi-file builds. The Gradle hook starts a new process
-for each compile; conformance checks reuse `-serve`.
+A single compile can take far more than that. The Gradle hook starts a new
+process for each compile; conformance checks reuse `-serve`.
 
 The server has no timeout for a stuck worker. That is up to the client.
 
@@ -102,10 +63,10 @@ run this on macOS or Linux from the repository root.
 python3 tools/check_server.py
 ```
 
-It sends 24 compiles of a generated 31-file program to one process, runs
-each result on the JVM and fails if memory keeps growing after the warm-up.
+It sends 24 compiles of a generated 31-file program to a server, runs
+each result on the JVM and fails if a server takes more than 1 GiB.
 It also covers a 301-file program, changing class paths, diagnostics,
-broken input and the number of threads after syntax errors.
+broken input, syntax errors and hundreds of small compiles.
 
 ```sh
 python3 tools/check_files.py

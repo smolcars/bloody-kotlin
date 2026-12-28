@@ -22,12 +22,12 @@ class Outcomes(unittest.TestCase):
 
         packages = read("packages.tsv")
         self.assertEqual(len(packages), 16)
-        self.assertEqual(sum(map(len, packages.values())), 6022)
+        self.assertEqual(sum(map(len, packages.values())), 6021)
         self.assertEqual(sum(status == "skip" for tests in packages.values()
                              for status in tests.values()), 486)
         interop = read("interop.tsv")
         self.assertEqual(list(interop), ["interop"])
-        self.assertEqual(len(interop["interop"]), 22)
+        self.assertEqual(len(interop["interop"]), 14)
 
     def test_package_inputs(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -130,15 +130,9 @@ class Outcomes(unittest.TestCase):
             return ["=== RUN   TestA", "=== RUN   TestA/1", "--- PASS: TestA/1",
                     "--- PASS: TestA", "PASS"]
 
-        class FakeCompleted:
-            returncode = 1
-            stderr = "rt: collection across an unrooted caller"
-            stdout = ""
-
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             with patch.object(compare_packages, "_run_shard", side_effect=fake_shard), patch.object(
-                    compare_packages.subprocess, "run", return_value=FakeCompleted()), patch.object(
                     compare_packages, "compare", side_effect=lambda p, e, a: printed.append((p, e == a))):
                 # Empty selection is a no-op.
                 compare_packages.run_packages(Path("verify"), root, {}, [], expected, interop, jobs=3)
@@ -150,40 +144,9 @@ class Outcomes(unittest.TestCase):
         self.assertEqual(printed, [("sharded", True), ("interop", True), ("pkg_a", True), ("pkg_b", True)])
 
     def test_parallel_run_packages_fails_fast_and_cancels_queued_work(self):
-        # 1. Interop nested-GC failure surfaces immediately and cancels queued regular shards.
         expected = {f"pkg_{i}": {f"Test{i}": "pass"} for i in range(12)}
-        interop = {"TestShardNames": "pass"}
-        started = []
 
-        def fake_shard(binary, directory, env, name, shard):
-            pkg = env["TEST_PACKAGE"]
-            if name == "list":
-                return ["TestShardNames"] if pkg == "interop" else [f"Test{pkg.split('_')[1]}"]
-            started.append((pkg, name, shard))
-            if shard in ("0/2", "1/2"):
-                return ["=== RUN   TestShardNames", "--- PASS: TestShardNames", "PASS"]
-            time.sleep(0.05)
-            return [f"=== RUN   {name}", f"--- PASS: {name}", "PASS"]
-
-        class BadGC:
-            returncode = 0
-            stderr = ""
-            stdout = ""
-
-        def fake_gc(*args, **kwargs):
-            return BadGC()
-
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            with patch.object(compare_packages, "_run_shard", side_effect=fake_shard), patch.object(
-                    compare_packages.subprocess, "run", side_effect=fake_gc):
-                with self.assertRaisesRegex(ValueError, "unrooted caller"):
-                    compare_packages.run_packages(
-                        Path("verify"), root, {}, ["interop", *sorted(expected)], expected, interop, jobs=2
-                    )
-        self.assertLess(len(started), len(expected))
-
-        # 2. A later package's baseline mismatch fails fast while an earlier package is slow.
+        # 1. A later package's baseline mismatch fails fast while an earlier package is slow.
         expected2 = {
             "pkg_a": {"TestA": "pass", "TestA/1": "pass", "TestA/2": "pass"},
             "pkg_b": {"TestB": "pass", "TestB/1": "pass"},
@@ -218,7 +181,7 @@ class Outcomes(unittest.TestCase):
                     )
         self.assertLess(len(tail_ran), 10)
 
-        # 3. Inventory failure in listing cancels queued listing futures.
+        # 2. Inventory failure in listing cancels queued listing futures.
         list_calls = []
 
         def fake_list(binary, directory, env, name, shard):
@@ -264,14 +227,8 @@ class Outcomes(unittest.TestCase):
                 return ["=== RUN   WrongParent", "--- PASS: WrongParent", "PASS"]
             raise SystemExit("should not run second shard")
 
-        class GoodGC:
-            returncode = 1
-            stderr = "rt: collection across an unrooted caller"
-            stdout = ""
-
         with tempfile.TemporaryDirectory() as tmp:
-            with patch.object(compare_packages.subprocess, "run", return_value=GoodGC()), patch.object(
-                    compare_packages, "_run_shard", side_effect=fake_shard):
+            with patch.object(compare_packages, "_run_shard", side_effect=fake_shard):
                 with self.assertRaisesRegex(ValueError, "Inconsistent or missing parent"):
                     compare_packages.check_interop(Path("verify"), Path(tmp), {}, interop, jobs=1)
         self.assertEqual(shards, ["0/2"])
@@ -314,7 +271,7 @@ class Outcomes(unittest.TestCase):
         for pkg, outcomes in expected.items():
             for case, status in outcomes.items():
                 all_expected[(pkg, case)] = status
-        self.assertEqual(len(all_expected), 6056)
+        self.assertEqual(len(all_expected), 6047)
 
         for count in (1, 2, 4, 6):
             seen = {}
@@ -451,11 +408,6 @@ class Outcomes(unittest.TestCase):
             "TestShardNames/b": "pass",
         }
 
-        class GoodGC:
-            returncode = 1
-            stderr = "rt: collection across an unrooted caller"
-            stdout = ""
-
         def fake_broken_interop(binary, directory, env, name, shard):
             if shard == "0/2":
                 return [
@@ -467,8 +419,7 @@ class Outcomes(unittest.TestCase):
             return ["=== RUN   TestShardNames", "--- PASS: TestShardNames", "PASS"]
 
         with tempfile.TemporaryDirectory() as tmp:
-            with patch.object(compare_packages.subprocess, "run", return_value=GoodGC()), patch.object(
-                    compare_packages, "_run_shard", side_effect=fake_broken_interop):
+            with patch.object(compare_packages, "_run_shard", side_effect=fake_broken_interop):
                 with self.assertRaisesRegex(ValueError, "Empty subtest shard"):
                     compare_packages.check_interop(Path("verify"), Path(tmp), {}, interop, jobs=1)
 

@@ -1,0 +1,149 @@
+/// Tests with the inline functions of Kotlin's standard library in KOTLIN_HOME.
+namespace inline
+
+priv fn open_stdlib() -> classpath.Path needs { arena.Memory } fails { failures.Failure } {
+    classpath.open(arena.Bytes {}, 0, arena.Row.of<arena.Bytes>([classpath.find_stdlib()?]), arena.Row<arena.Bytes> {})?
+}
+
+@derive(Copy)
+priv struct StdlibFunction { class: arena.Bytes, method: arena.Bytes, descriptor: arena.Bytes }
+
+priv fn StdlibFunction.read(f: StdlibFunction, path: classpath.Path) -> BodyPtr needs { arena.Memory } fails { failures.Failure } {
+    read_body(classfile.read_method(path.methods(f.class)?, f.method.view(), f.descriptor.view())?)?
+}
+
+/// The public inline functions of the default imports.
+priv fn inline_functions(path: classpath.Path) -> Vec<StdlibFunction> needs { arena.Memory } fails { failures.Failure } {
+    let functions: Vec<StdlibFunction> = []
+    let packages: [[u8]] = [
+        "kotlin", "kotlin.annotation", "kotlin.collections", "kotlin.comparisons", "kotlin.io", "kotlin.ranges", "kotlin.sequences", "kotlin.text", "kotlin.jvm",
+    ]
+    for file in path.resource_names(arena.text(".kotlin_module")).view() {
+        let out = metadata.Declarations.new()
+        let module = metadata.read_module(path.resource(file)?.view(), mut out) catch { _ => fail failures.Failure.joined([file.view(), " can't be read"]) }
+        for p in module.packages {
+            if !packages.any({ name => name == p.name.view_of() }) { continue }
+            for part in p.parts { add_inline_functions(path, part.class, mut functions)? }
+        }
+    }
+    functions
+}
+
+priv fn add_inline_functions(path: classpath.Path, name: [u8], mut functions: Vec<StdlibFunction>) needs { arena.Memory } fails { failures.Failure } {
+    let class = path.class(name)
+    let part: Option<library.KotlinPart> = if class is .Some(found) && found.get().kotlin is .Some(data) { data.get().part() } else { .None }
+    let .Some(part) = part else { fail failures.Failure.joined([name, " has no metadata"]) }
+    let seen: std.Set<Vec<u8>> = std.Set.new()
+    for f in part.names() {
+        if !seen.insert(f.view().to_vec()) { continue }
+        let (declared, found) = part.functions_named(f.view())
+        for f in found {
+            if !f.has(metadata.FUNCTION_INLINE) || metadata.Visibility.of(f.flags) != .Public { continue }
+            functions.push(StdlibFunction {
+                class: arena.Bytes.of(name), method: declared.text(f.signature.name), descriptor: declared.text(f.signature.descriptor),
+            })
+        }
+    }
+}
+
+/// Some bodies are refused, but none may fail in another way.
+priv fn check_all_bodies() needs { arena.Memory } fails { failures.Failure } {
+    let path = open_stdlib()?
+    defer { path.close() }
+    let functions = inline_functions(path)?
+    let readable = 0u64
+    for f in functions {
+        match try f.read(path) {
+            .Ok(body) => {
+                readable += 1
+                body.load_templates(path) catch { e => fail e.within([f.class.view(), ".", f.method.view(), f.descriptor.view()]) }
+            }
+            .Err(e) => { if e.kind != .Refused { fail e.within([f.class.view(), ".", f.method.view(), f.descriptor.view()]) } }
+        }
+    }
+    assert functions.len() > 2000 && readable * 10 >= functions.len() * 9
+}
+
+test "nearly all inline functions of the standard library can be copied" {
+    provide { std.Unsafe, rt.C } {
+        let t = rt.boot("", process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            check_all_bodies()?
+        }
+    }
+}
+
+priv fn body_of(path: classpath.Path, class: str, name: str, descriptor: str) -> BodyPtr needs { arena.Memory } fails { failures.Failure } {
+    (StdlibFunction { class: arena.Bytes.of(class), method: arena.Bytes.of(name), descriptor: arena.Bytes.of(descriptor) }).read(path)?
+}
+
+/// Where a body calls its lambda: not in its try block or in a monitor, unless it says so.
+priv fn check_calls_of_lambdas() needs { arena.Memory } fails { failures.Failure } {
+    let path = open_stdlib()?
+    defer { path.close() }
+    let scope = body_of(path, "kotlin/StandardKt__StandardKt", "let", "(Ljava/lang/Object;Lkotlin/jvm/functions/Function1;)Ljava/lang/Object;")?
+    let (receiver, block) = (scope.Params().at(0), scope.Params().at(1))
+    assert !receiver.Inlinable() && receiver.Arity() == -1
+    assert block.Inlinable() && block.Arity() == 1 && block.Loads().len() == 1 && block.Invokes().len() == 1
+    assert !block.InTry().at(0) && !block.InMonitor()
+    // The facade, not the part that has the code.
+    assert scope.Owner(scope.Method().Class()).is("kotlin/StandardKt")
+
+    let locked = body_of(path, "kotlin/StandardKt__SynchronizedKt", "synchronized", "(Ljava/lang/Object;Lkotlin/jvm/functions/Function0;)Ljava/lang/Object;")?
+    let block = locked.Params().at(1)
+    assert block.Inlinable() && block.Invokes().len() == 1 && block.InMonitor()
+
+    let closing = body_of(path, "kotlin/io/CloseableKt", "use", "(Ljava/io/Closeable;Lkotlin/jvm/functions/Function1;)Ljava/lang/Object;")?
+    let block = closing.Params().at(1)
+    assert block.Inlinable() && block.Invokes().len() == 1 && !block.InTry().at(0)
+    // A jump out of the block runs the finally block.
+    let (blocks, is_known) = closing.Finallies(closing.Insns().at(block.Invokes().at(0)).Off)
+    assert is_known && blocks.len() == 1
+    assert closing.Insns().sub(blocks.at(0).Start, blocks.at(0).End).any_match({ i => i.Name.is("closeFinally") })
+    // Four markers with their constants, and a check for null.
+    assert [d for d in closing.Drop().view() if d].len() == 11
+}
+
+test "a body says where it calls its lambda, and what runs if the lambda jumps out" {
+    provide { std.Unsafe, rt.C } {
+        let t = rt.boot("", process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            check_calls_of_lambdas()?
+        }
+    }
+}
+
+/// thenBy keeps its selector in an object, whose class a copy of thenBy makes anew with the lambda in it.
+priv fn check_lambda_in_object() needs { arena.Memory } fails { failures.Failure } {
+    let path = open_stdlib()?
+    defer { path.close() }
+    let class = "kotlin/comparisons/ComparisonsKt__ComparisonsKt"
+    let body = body_of(path, class, "thenBy", "(Ljava/util/Comparator;Lkotlin/jvm/functions/Function1;)Ljava/util/Comparator;")?
+    let selector = body.Params().at(1)
+    assert !selector.Inlinable() && !selector.Why().is_empty() && selector.into().len() == 1
+    body.load_templates(path)?
+    let selector = body.Params().at(1)
+    assert selector.IntoTemplate() && selector.Loads().len() == 1 && body.Regens().len() == 1
+    let walk = body.Regens().walk()
+    while walk.next() is .Some((_, object)) {
+        assert object.Template().Name().is("$class$$thenBy$$1") && object.Fields().get(1).is("$$selector")
+        assert object.Stores().len() == 1 && object.Stores().at(0).Field.is("$$this_thenBy") && object.Methods().len() == 1
+        // `compare` keeps the field in a local, which it calls twice.
+        let compare = object.Methods().at(0).Body
+        let field = compare.Params().at(compare.Params().len() - 1)
+        assert compare.Method().Name().is("compare") && compare.Aliases().len() == 1
+        assert field.Field().is("$$selector") && field.Inlinable() && field.Invokes().len() == 2
+    }
+}
+
+test "a lambda in an object of an inline function goes into a new class" {
+    provide { std.Unsafe, rt.C } {
+        let t = rt.boot("", process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            check_lambda_in_object()?
+        }
+    }
+}

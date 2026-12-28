@@ -286,6 +286,10 @@ that returns one. None has a fix planned yet.
 
 - `-language-version` only changes the rules for `return` in a function with an
   expression body. With 2.2, context parameters and `@all:` still compile.
+- `@Suppress("INVISIBLE_REFERENCE")` or `@Suppress("INVISIBLE_MEMBER")` anywhere
+  in a file hides every use of a private, internal or protected declaration in
+  the whole file. With JetBrains', the first one hides only those inside what it
+  annotates, and the second one none.
 - An annotation class marked with the program's own `@Repeatable`, not
   Kotlin's, can be repeated. Reading the annotations then fails.
 - A class whose private extension function matches a Java interface's method

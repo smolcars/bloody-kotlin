@@ -12,11 +12,24 @@ struct CalledImplementation {
     extension_property: arena.Bytes = arena.Bytes {}
 }
 
-/// A member of a class that a delegate implements.
+/// A member of a class that a delegate implements: a function, or the getter of a property.
 @derive(Copy)
-struct SuppliedMember {
-    by: syntax.SuperTypePtr
-    function: types.FunSymPtr = types.FunSymPtr {}
+struct SuppliedMember { by: syntax.SuperTypePtr, function: types.FunSymPtr }
+
+/// Such members by their names.
+struct SuppliedMembers { functions: Map<str, Vec<SuppliedMember>>, properties: Map<str, Vec<SuppliedMember>> }
+
+priv fn add_supplied(mut members: Map<str, Vec<SuppliedMember>>, name: arena.Bytes, member: SuppliedMember) needs { arena.Memory } {
+    let of_name: Vec<SuppliedMember> = if members.lookup(name.to_str()) is .Some(found) { found.clone() } else { [] }
+    of_name.push(member)
+    members.insert(name.to_str().clone(), of_name)
+}
+
+/// Whether one of `members` that isn't by the supertype `by` is the member `f` with this name, as `this` sees them.
+priv fn CheckerPtr.is_supplied(c: check.CheckerPtr, this: types.Type, members: Map<str, Vec<SuppliedMember>>, name: arena.Bytes, f: types.FunSymPtr, by: syntax.SuperTypePtr) -> bool needs { arena.Memory } {
+    let .Some(of_name) = members.lookup(name.to_str()) else { return false }
+    for other in of_name { if other.by != by && c.sameParams(this, other.function, f) { return true } }
+    false
 }
 
 /// Declares the members of the delegated interfaces in the file's classes. All members of a Kotlin interface are delegated, also
@@ -24,13 +37,13 @@ struct SuppliedMember {
 /// are inferred, whose expressions may call these members.
 pub fn CheckerPtr.delegations(c: check.CheckerPtr) needs { arena.Memory } {
     for d in c.classes().view() {
-        let supplied = Map.new<str, SuppliedMember>()
+        let supplied = SuppliedMembers { functions: Map.new<str, Vec<SuppliedMember>>(), properties: Map.new<str, Vec<SuppliedMember>>() }
         let count = 0i64
         for supertype in d.Supers().view() {
             if supertype.Delegate().is_nil() { continue }
             if c.delegatedTwice().find(supertype) is .Some(repeated) {
                 // `I by a, I by b`: kotlinc has the members of both.
-                c.report_supplied_twice(d, repeated.class, supplied)
+                c.report_supplied_twice(d, repeated.class, supplied.functions)
                 continue
             }
             if supertype.T_kind() != .Class || !supertype.T_class().Interface() { continue }
@@ -38,9 +51,9 @@ pub fn CheckerPtr.delegations(c: check.CheckerPtr) needs { arena.Memory } {
             let property = delegated_property(d, supertype.Delegate())
             supertype.set_Field(if property.is_nil() { arena.text("$$$$delegate_").concat(arena.Bytes.from_i64(count)) } else { property.Name() })
             count += 1
-            c.delegate_functions(d, supertype, mut supplied)
-            c.delegate_properties(d, supertype, mut supplied)
-            c.delegate_extension_properties(d, supertype, mut supplied)
+            c.delegate_functions(d, supertype, mut supplied.functions)
+            c.delegate_properties(d, supertype, mut supplied.properties)
+            c.delegate_extension_properties(d, supertype, mut supplied.properties)
         }
     }
 }
@@ -60,9 +73,10 @@ priv fn CheckerPtr.report_repeated_delegation(c: check.CheckerPtr, d: syntax.Cla
 }
 
 /// Reports the functions of `interface`, which `d` delegates again, that an earlier delegate supplies.
-priv fn CheckerPtr.report_supplied_twice(c: check.CheckerPtr, d: syntax.ClassDeclPtr, interface: types.ClassSymPtr, supplied: Map<str, SuppliedMember>) needs { arena.Memory } {
+priv fn CheckerPtr.report_supplied_twice(c: check.CheckerPtr, d: syntax.ClassDeclPtr, interface: types.ClassSymPtr, supplied: Map<str, Vec<SuppliedMember>>) needs { arena.Memory } {
+    let this = d.Sym().This()
     for f in c.functions_seen_by(d.Sym(), interface, false) {
-        if supplied.contains(delegated_key(f)) && !c.ownMethod(d, d.Sym().This(), f) { c.report_repeated_delegation(d, f.Name()) }
+        if c.is_supplied(this, supplied, f.Name(), f, syntax.SuperTypePtr {}) && !c.ownMethod(d, this, f) { c.report_repeated_delegation(d, f.Name()) }
     }
 }
 
@@ -87,13 +101,7 @@ priv fn CheckerPtr.functions_seen_by(c: check.CheckerPtr, class: types.ClassSymP
     found
 }
 
-/// Tells functions apart that are different to Kotlin: `fun a(x: Int)` and `fun <T> a(x: Int)` clash only on the JVM.
-priv fn delegated_key(f: types.FunSymPtr) -> str needs { arena.Memory } {
-    let key = "${f.Name().to_str()}/${f.TypeParams().len()}${paramKey(f).to_str()}"
-    if f.Ext() { "ext ${key} ${f.Recv().String().to_str()}" } else { key }
-}
-
-priv fn CheckerPtr.delegate_functions(c: check.CheckerPtr, d: syntax.ClassDeclPtr, supertype: syntax.SuperTypePtr, mut supplied: Map<str, SuppliedMember>) needs { arena.Memory } {
+priv fn CheckerPtr.delegate_functions(c: check.CheckerPtr, d: syntax.ClassDeclPtr, supertype: syntax.SuperTypePtr, mut supplied: Map<str, Vec<SuppliedMember>>) needs { arena.Memory } {
     let class = d.Sym()
     let this = class.This()
     for declared in c.functions_seen_by(class, supertype.T_class(), true) {
@@ -101,16 +109,12 @@ priv fn CheckerPtr.delegate_functions(c: check.CheckerPtr, d: syntax.ClassDeclPt
         let callee = check.Callee { f: declared, recv: c.memberSubst(supertype.T(), declared.Owner()) }
         let f = c.intersectionOverride(supertype.T(), arena.Row.of<check.Callee>([callee])).at(0).f
         if c.ownMethod(d, this, f) { continue }
-        let key = delegated_key(f)
-        let member = SuppliedMember { by: supertype, function: f }
-        let earlier = supplied.get(key) ?? member
-        if earlier.by == supertype {
-            supplied.insert(key, member)
-        } else if c.sameParams(this, f, earlier.function) {
+        if c.is_supplied(this, supplied, f.Name(), f, supertype) {
             c.report_repeated_delegation(d, f.Name())
             continue
         }
-        // Otherwise the class sees other types, `foo(List<String>)` of `Foo<String> by a` and `foo(List<Int>)` of `Bar<Int> by b`:
+        add_supplied(mut supplied, f.Name(), SuppliedMember { by: supertype, function: f })
+        // It can have an overload that differs only in what the class sees other types, `foo(List<String>)` of `Foo<String> by a` and `foo(List<Int>)` of `Bar<Int> by b`:
         // two members to kotlinc, which delegates both, and they clash on the JVM.
         c.enter_function(class, c.add_implementation(d, CalledImplementation { supertype: supertype }, f))
     }
@@ -126,17 +130,6 @@ fn CheckerPtr.enter_function(c: check.CheckerPtr, class: types.ClassSymPtr, f: t
     class.ExtMethods().set(f.Name(), class.ExtMethods().get(f.Name()).with(f))
 }
 
-/// Tells the property `p` of the supertype `s` from others: by its name, and the types of its context parameters in the class.
-priv fn CheckerPtr.property_key(c: check.CheckerPtr, this: types.Type, s: types.ClassSymPtr, p: InterfaceProperty) -> str needs { arena.Memory } {
-    let key = "prop ${p.name.to_str()}"
-    for context in p.getter.Contexts().view() {
-        let t = types.Subst_Apply(c.memberSubst(this, s), context.Type())
-        let (descriptor, _) = types.Desc(t)
-        key = "${key} ${descriptor.to_str()} ${t.String().to_str()}"
-    }
-    key
-}
-
 /// Whether `declaration` is of a member that isn't in the source.
 priv fn is_added(declaration: syntax.Node) -> bool { syntax.node(declaration) is .Delegated(_) }
 
@@ -145,24 +138,24 @@ fn CheckerPtr.report_undelegated(c: check.CheckerPtr, d: syntax.ClassDeclPtr, me
 }
 
 /// Declares the properties of a delegated interface that `d` doesn't declare.
-priv fn CheckerPtr.delegate_properties(c: check.CheckerPtr, d: syntax.ClassDeclPtr, supertype: syntax.SuperTypePtr, mut supplied: Map<str, SuppliedMember>) needs { arena.Memory } {
+priv fn CheckerPtr.delegate_properties(c: check.CheckerPtr, d: syntax.ClassDeclPtr, supertype: syntax.SuperTypePtr, mut supplied: Map<str, Vec<SuppliedMember>>) needs { arena.Memory } {
     let class = d.Sym()
     let this = class.This()
-    let seen = Map.new<str, bool>()
+    let seen = Map.new<str, Vec<SuppliedMember>>()
     for s in supertypes_of(supertype.T_class()) {
         if !s.Interface() { continue }
         for p in properties_of(s) {
-            let key = c.property_key(this, s, p)
             // Overridden in a more derived interface.
-            if seen.contains(key) { continue }
-            seen.insert(key.clone(), true)
+            if c.is_supplied(this, seen, p.name, p.getter, syntax.SuperTypePtr {}) { continue }
+            let member = SuppliedMember { by: supertype, function: p.getter }
+            add_supplied(mut seen, p.name, member)
             let own = c.propLike(class, class.Prop(p.name), p.getter.Contexts(), s)
             if !own.is_nil() && !is_added(own.Decl()) { continue }
-            if (supplied.get(key) ?? SuppliedMember { by: supertype }).by != supertype {
+            if c.is_supplied(this, supplied, p.name, p.getter, supertype) {
                 c.report_repeated_delegation(d, p.name)
                 continue
             }
-            supplied.insert(key, SuppliedMember { by: supertype })
+            add_supplied(mut supplied, p.name, member)
             c.delegate_property(d, supertype, s, p)
         }
     }
@@ -201,45 +194,26 @@ priv fn CheckerPtr.delegate_property(c: check.CheckerPtr, d: syntax.ClassDeclPtr
     }
 }
 
-/// The type that the receiver of the extension `f` of a supertype has in a class of type `this`.
-fn CheckerPtr.receiver_in(c: check.CheckerPtr, this: types.Type, f: types.FunSymPtr) -> types.Type needs { arena.Memory } { types.Subst_Apply(c.memberSubst(this, f.Owner()), f.Recv()) }
-
-/// Whether one of the extension properties with these getters has the receiver of `getter`.
-priv fn CheckerPtr.has_receiver(c: check.CheckerPtr, this: types.Type, getters: [types.FunSymPtr], getter: types.FunSymPtr) -> bool needs { arena.Memory } {
-    let receiver = c.receiver_in(this, getter)
-    for other in getters { if c.sameType(c.receiver_in(this, other), receiver) { return true } }
-    false
-}
-
 /// Declares the extension properties of a delegated interface that `d` doesn't declare.
-priv fn CheckerPtr.delegate_extension_properties(c: check.CheckerPtr, d: syntax.ClassDeclPtr, supertype: syntax.SuperTypePtr, mut supplied: Map<str, SuppliedMember>) needs { arena.Memory } {
+priv fn CheckerPtr.delegate_extension_properties(c: check.CheckerPtr, d: syntax.ClassDeclPtr, supertype: syntax.SuperTypePtr, mut supplied: Map<str, Vec<SuppliedMember>>) needs { arena.Memory } {
     let class = d.Sym()
     let this = class.This()
-    // Without those that a more derived interface overrides.
-    let properties: Vec<InterfaceExtensionProperty> = []
-    let getters = Map.new<str, Vec<types.FunSymPtr>>()
+    let seen = Map.new<str, Vec<SuppliedMember>>()
     for s in supertypes_of(supertype.T_class()) {
         if !s.Interface() { continue }
         for p in extension_properties_of(s) {
-            let name = p.name.to_str()
-            let same_name: Vec<types.FunSymPtr> = if getters.lookup(name) is .Some(found) { found.clone() } else { [] }
-            if c.has_receiver(this, same_name, p.getter) { continue }
-            same_name.push(p.getter)
-            getters.insert(name, same_name)
-            properties.push(p)
+            // Overridden in a more derived interface.
+            if c.is_supplied(this, seen, p.name, p.getter, syntax.SuperTypePtr {}) { continue }
+            let member = SuppliedMember { by: supertype, function: p.getter }
+            add_supplied(mut seen, p.name, member)
+            if class.ExtProps().get(p.name).any_match({ own => !is_added(own.Decl()) && c.sameParams(this, own, p.getter) }) { continue }
+            if c.is_supplied(this, supplied, p.name, p.getter, supertype) {
+                c.report_repeated_delegation(d, p.name)
+                continue
+            }
+            add_supplied(mut supplied, p.name, member)
+            c.add_extension_property(d, CalledImplementation { supertype: supertype }, p)
         }
-    }
-    for p in properties {
-        let own: Vec<types.FunSymPtr> = []
-        for getter in class.ExtProps().get(p.name).view() { if !is_added(getter.Decl()) { own.push(getter) } }
-        if c.has_receiver(this, own, p.getter) { continue }
-        let key = "ext prop ${p.name.to_str()} ${c.receiver_in(this, p.getter).String().to_str()}"
-        if (supplied.get(key) ?? SuppliedMember { by: supertype }).by != supertype {
-            c.report_repeated_delegation(d, p.name)
-            continue
-        }
-        supplied.insert(key, SuppliedMember { by: supertype })
-        c.add_extension_property(d, CalledImplementation { supertype: supertype }, p)
     }
 }
 

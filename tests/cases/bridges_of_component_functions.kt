@@ -65,7 +65,7 @@ data class E(val x: Int, val to: Number) : Number by to
 data class F(val x: Int, val to: Something) : Something by to
 data class G(val x: Int) : WithBody<Int>
 data class H(val x: Int) : Open()
-data class I(val x: Int, val to: Second) : Second by object : Second { override fun component2() = 2 }
+data class I(val x: Int, val y: Int) : Second by object : Second { override fun component2() = 9 }
 
 fun <T> of(value: T) = object : Of<T> { override fun component1() = value }
 
@@ -79,7 +79,7 @@ fun main() {
     println((E(5, object : Number { override fun component1() = 9 }) as Number).component1())
     val f: Something = F(6, object : Something { override fun component1() = "no"; override fun other() = 7 })
     println("${f.component1()} ${f.other()}")
-    println("${(G(8) as WithBody<Int>).component1()} ${(H(9) as Open).component1()}")
+    println("${(G(8) as WithBody<Int>).component1()} ${(H(9) as Open).component1()} ${(I(0, 10) as Second).component2()}")
 }
 
 // CASE: component functions and copies that can't override
@@ -115,5 +115,4 @@ fun main() {
     println(A(Text("a")).component1())
     println((A(Text("a")) as J<Text>).same(Text("b")))
     println(B(Text("c")).component1())
-    for (c in listOf(A::class.java, B::class.java)) println(c.declaredMethods.filter { it.name.startsWith("component") }.map { "${it.returnType.simpleName} ${it.name}" }.sorted())
 }

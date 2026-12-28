@@ -197,13 +197,11 @@ class LayoutTest(unittest.TestCase):
         self.assertEqual(missing, ["ClassDecl.PluginData", "FunDecl.Once", "FunDecl.InPlace", "FunDecl.AtLeastOnce"])
 
     def test_numbered_callbacks(self):
-        """A callback that code makes by its number has a case in compiler/gen/call.blood. A merge can lose one, and
-        then the first call of it ends the compiler."""
-        cases = set(re.findall(r"^ +(\d+) =>", (ROOT / "gen" / "call.blood").read_text(), re.M))
-        made = {(number, p.name) for p in ROOT.rglob("*.blood") if "_test" not in str(p) and p.parent.name != "harness"
-                for number in re.findall(r"\brt\.Func\.of\((\d+),", p.read_text())}
-        self.assertGreater(len(made), 0)
-        self.assertEqual([m for m in sorted(made) if m[0] not in cases], [])
+        """Only tests still make callbacks by number. In the compiler, a merge could lose the case of one in
+        compiler/gen/call.blood, and then the first call of it would end the compiler."""
+        made = [(number, p.name) for p in sorted(ROOT.rglob("*.blood")) if "_test" not in str(p) and p.parent.name != "harness"
+                for number in re.findall(r"\brt\.Func\.of\((\d+),", p.read_text())]
+        self.assertEqual(made, [])
 
     def test_type_table(self):
         layouts, wrong, checked = Layouts(), [], 0

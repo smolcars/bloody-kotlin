@@ -2,6 +2,11 @@
 class Box(var x: Int) { fun f(i: Int) = i; fun g(b: () -> Unit) { b() } }
 open class A(i: Int)
 class Node(val value: Int, val next: Node?)
+interface B { fun b(): Boolean }
+fun two(a: String, b: Int) = b >= 0
+fun next(): String? = "next"
+fun later(f: () -> Unit): Boolean { f(); return true }
+inline fun now(f: () -> Unit): Boolean { f(); return true }
 fun call(first: String?, p: Box?, c: Boolean) { var s = first; if (s == null) return; p?.f(if (c) { s = "xy"; 1 } else 2); println(s.length) }
 fun assignment(first: String?, p: Box?, c: Boolean) { var s = first; if (s == null) return; p?.x = if (c) { s = "xyz"; 1 } else 2; println(s.length) }
 fun lambda(first: String?, p: Box?) { var s = first; if (s == null) return; p?.g { s = "wxyz" }; println(s.length) }
@@ -19,7 +24,32 @@ fun guardThatChecks(x: Any, next: String?) { var line: String? = null; when (x) 
 fun checkedAfterLambda(b: Boolean, next: String?) { var line: String? = null; if (b && run { line = next; true } && line != null) println(line.length) }
 fun guardThatCounts(x: Any, first: Int?) { var i = first; if (i == null) return; when (x) { is Int if i++ > 0 -> println(i + 1); else -> println(i + 2) }; println(i) }
 fun guardThatKeeps(x: Any, first: String?, c: Boolean) { var s = first; if (s == null) return; when (x) { is Int if (if (c) { s = "xy"; true } else false) -> println(s.length); else -> println(s.length) }; println(s.length) }
+fun jumpAfterReturn(first: String?, p: Box?) { var s = first; if (s == null) return; p?.let { if (it.x > 0) return@let; s = null; return }; println(s.length) }
+fun counted(first: Int?) { var i = first; if (i != null && i++ > 0) println(i + 1) }
+fun countedInOr(first: Int?) { var i = first; if (i == null || i++ > 5) return; println(i + 1) }
+fun countedInLoop(first: Int?) { var i = first; while (i != null && --i >= 0) println(i + 1) }
+fun countedUntil(first: Int?) { var i = first; while (i == null || i++ < 5) { if (i == null) i = 3 }; println(i + 1) }
+fun countedInGuard(x: Any, first: Int?) { var i = first; when (x) { is Int if i != null && i++ > 0 -> println(i + 1); else -> println(i) } }
+fun countedInArgument(first: Int?) { var i = first; if (!(i != null && two("a", i++) && i < 10)) return; println(i + 1) }
+fun countedOnOneWay(first: Int?, c: Boolean) { var i = first; val isSmall = i != null && (c || i++ > 0); if (isSmall) println(i + 1) }
+fun assignedOnTheRight(first: String?, c: Boolean) { var s = first; if (s != null && (if (c) { s = "right"; true } else false) && c) println(s.length) }
+fun assignedOnBothWays(first: String?, c: Boolean) { var s = first; if (s == null && (if (c) { s = "a"; true } else { s = "bc"; true })) println(s.length) }
+fun assignedAfterCast(first: String?, b: Boolean, c: Boolean) { var s = first; if (b && two(s!!, if (c) { s = "after"; 1 } else 2)) println(s.length) }
+fun castAfterAssignment(first: String?, b: Boolean, c: Boolean) { var s = first; if (b && two(if (c) { s = "before"; "a" } else "b", s!!.length)) println(s.length) }
+fun checkedAfterRun(first: String?, b: Boolean) { var s = first; if (s == null) return; if (b && (run { s = next(); true } && s != null)) println(s.length) }
+fun checkedInGuard(x: Any, first: String?) { var s = first; when (x) { is Int if run { s = next(); true } && s != null -> println(s.length); else -> println(s?.length) } }
+fun propertyAfterInlineLambda(first: Node, other: Node, b: Boolean) { var n = first; if (b && (now { n = other } && n.next != null)) println(n.next.value) }
+fun assignedByLambda(first: String?) { var s = first; if (s != null && later { s = "lambda" }) println(s.length) }
+fun assignedByObject(first: String?) { var s = first; if (s != null && object : B { override fun b(): Boolean { s = "object"; return true } }.b()) println(s.length) }
+fun lambdaInGuard(x: Any, first: String?) { var s = first; if (s == null) return; when (x) { is Int if later { s = "guard" } -> println(s.length); else -> println(s.length) }; println(s.length) }
 fun main() {
+    for (i in listOf(null, 0, 1, 7)) { counted(i); countedInOr(i); countedInLoop(i); countedUntil(i); countedInGuard(1, i); countedInGuard("", i); countedInArgument(i); countedOnOneWay(i, true); countedOnOneWay(i, false) }
+    for (b in listOf(true, false)) {
+        assignedOnTheRight("a", b); assignedOnBothWays(null, b); assignedAfterCast("a", true, b); castAfterAssignment("a", true, b); checkedAfterRun("a", b)
+        propertyAfterInlineLambda(Node(1, null), Node(2, Node(3, null)), b)
+    }
+    jumpAfterReturn("ab", null); jumpAfterReturn("ab", Box(0)); jumpAfterReturn("ab", Box(1)); checkedInGuard(1, null); checkedInGuard("", "a")
+    assignedByLambda("a"); assignedByObject("a"); lambdaInGuard(1, "a"); lambdaInGuard("", "a")
     for (p in listOf(Box(0), null)) for (b in listOf(true, false)) { jumpOfLambda("a", p); onTheRight("a", p, b, b); inElvis(1, p, null); inElvis(1, p, 2) }
     checkedAfterLambda(true, "abcd"); checkedAfterLambda(true, null)
     guardThatChecks(1, "abc"); guardThatChecks(1, null); guardThatChecks("", "abc"); guardThatCounts(1, 1); guardThatCounts(1, 0); guardThatCounts("", 5)

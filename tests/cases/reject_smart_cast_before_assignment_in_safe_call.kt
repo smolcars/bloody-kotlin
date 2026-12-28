@@ -2,6 +2,10 @@
 // REJECT: nullable receiver of type Node?
 class Node(val value: Int, val next: Node?)
 class Box(var x: Int, var any: Any? = null) { fun f(i: Int) {}; fun g(a: Any) {} }
+interface B { fun b(): Boolean }
+fun two(a: String, b: Int) = true
+fun later(f: () -> Unit): Boolean { f(); return true }
+inline fun now(f: () -> Unit): Boolean { f(); return true }
 class Counted(val value: Int, val next: Node?) { operator fun inc() = Counted(value + 1, null) }
 open class A(i: Int)
 interface I { fun i() {} }
@@ -60,7 +64,7 @@ fun objectInFinally(first: Node, other: Node, p: Box?) { var n = first; try { n.
     println(n.next.value) }
 fun increment(first: Counted, p: Box?) { var n = first; if (n.next == null) return; p?.g(n++)
     println(n.next.value) }
-// Nor does what the right side of `&&` or `||` says after a lambda that assigns.
+// What the right side of `&&` or `||` says of a variable is lost if a lambda in it makes that an alias of another value, even if it's checked after that.
 fun lambdaOnTheRight(b: Boolean, next: String?) { var line: String? = null; if (b && (run { line = next; true } && line != null))
     println(line.length) }
 fun lambdaOnTheRightOfOr(b: Boolean, next: String?) { var line: String? = null; if (b || (run { line = next; false } || line == null)) return
@@ -73,4 +77,57 @@ fun lambdaInGuard(x: Any, next: String?) { var line: String? = null; when (x) { 
 fun propertyInGuard(x: Any, first: Node, other: Node) { var n = first; when (x) { is Int if run { n = other; true } && n.next != null ->
     println(n.next.value)
     else -> {} } }
+fun propertyOnTheRight(first: Node, other: Node, c: Boolean) { var n = first; if (c && (run { n = other; true } && n.next != null))
+    println(n.next.value) }
+// `return@let` and the `return` of an anonymous function go on after the call.
+fun returnFromLambda(first: String?, p: Box?) { var s = first; if (s == null) return; p?.let { s = null; if (it.x > 0) return@let; return }
+    println(s.length) }
+fun returnFromLambdaOfCall(first: String?, p: Box?) { var s = first; if (s == null) return; requireNotNull(p).let { s = null; if (it.x > 0) return@let; return }
+    println(s.length) }
+fun returnFromFunction(first: String?, p: Box?) { var s = first; if (s == null) return; p?.let(fun(b: Box) { s = null; return })
+    println(s.length) }
+// The conditions and the guard of a branch run before the later branches, and before the code after the `when`.
+fun variableAfterGuard(x: Any, first: String?) { var s = first; if (s == null) return; when (x) { is Int if run { s = null; false } -> {}
+    else -> println(s.length) } }
+fun variableAfterBranchOfGuard(x: Any, first: String?, c: Boolean) { var s = first; if (s == null) return; when (x) { is Int if (if (c) { s = null; true } else false) -> {}
+    else -> println(s.length) } }
+fun variableAfterCondition(x: Int, first: String?) { var s = first; if (s == null) return; when (x) { run { s = null; 1 }, 2 -> {}
+    else -> println(s.length) } }
+fun variableAfterLaterCondition(x: Int, first: String?, c: Boolean) { var s = first; if (s == null) return; when (x) { 1 -> {}; if (c) { s = null; 1 } else 2 -> {}
+    3 -> println(s.length) } }
+fun variableAfterWhen(x: Any, first: String?) { var s = first; if (s == null) return; when (x) { is Int if run { s = null; false } -> return; else -> {} }
+    println(s.length) }
+fun otherTypeAfterGuard(x: Any, first: Any?) { var s = first; if (s !is String) return; when (x) { is Int if run { s = 1; false } -> {}
+    else -> println(s.length) } }
+fun stringAfterGuard(x: Any, first: String?) { var s = first; if (s == null) return; when (x) { is Int if run { s = "b"; false } -> {}
+    else -> println(s.length) } }
+// The right side of `&&` and `||` runs before what follows, so what it assigns counts, and not what was said before.
+fun nullOnTheRight(first: String?, c: Boolean) { var s = first; if (s != null && (if (c) { s = null; true } else false))
+    println(s.length) }
+fun valueOnOneWay(first: String?, c: Boolean) { var s = first; if (c && (if (c) { s = "b"; true } else false))
+    println(s.length) }
+fun otherTypeOnTheRight(first: Any?, c: Boolean) { var s = first; if (s is String && (if (c) { s = 1; true } else { s = 2; true }))
+    println(s.length) }
+fun castThenNull(first: String?, b: Boolean, c: Boolean) { var s = first; if (b && two(s!!, if (c) { s = null; 1 } else 2))
+    println(s.length) }
+fun castThenNullInOr(first: String?, b: Boolean, c: Boolean) { var s = first; if (!b || two(s as String, if (c) { s = null; 1 } else 2)) return
+    println(s.length) }
+fun nullInGuard(x: Any, first: String?, c: Boolean) { var s = first; when (x) { is Int if s != null && (if (c) { s = null; true } else false) ->
+    println(s.length)
+    else -> {} } }
+fun castThenNullInGuard(x: Any, first: String?, c: Boolean) { var s = first; when (x) { is Int if two(s!!, if (c) { s = null; 1 } else 2) ->
+    println(s.length)
+    else -> {} } }
+fun valueInRun(first: String?) { var s = first; if (s != null && run { s = "abc"; true })
+    println(s.length) }
+fun valueInInlineLambda(first: String?) { var s = first; if (s != null && now { s = "abc" })
+    println(s.length) }
+fun countedInRun(first: Int?) { var i = first; if (i != null && run { i++; true })
+    println(i + 1) }
+fun nullInLambda(first: String?) { var s = first; if (s != null && later { s = null })
+    println(s.length) }
+fun nullInObject(first: String?) { var s = first; if (s != null && object : B { override fun b(): Boolean { s = null; return true } }.b())
+    println(s.length) }
+fun propertyInLambda(first: Node, other: Node) { var n = first; if (n.next != null && later { n = other })
+    println(n.next.value) }
 fun main() {}

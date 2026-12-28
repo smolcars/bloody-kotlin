@@ -1,0 +1,323 @@
+/// Reads JVM class files, to check what a compiler wrote.
+namespace classfile
+
+pub const SYNTHETIC: u16 = 0x1000
+pub const VARARGS: u16 = 0x80
+pub const BRIDGE: u16 = 0x40
+pub const STATIC: u16 = 0x8
+
+pub struct Reader { data: Vec<u8>, at: u64 }
+
+pub fn Reader.new(data: Vec<u8>) -> Reader { Reader { data: data.clone(), at: 0 } }
+
+pub fn Reader.is_done(r: Reader) -> bool { r.at == r.data.len() }
+
+/// Moves on by so many bytes and returns where they start.
+priv fn Reader.next(mut r: Reader, count: u64) -> u64 fails { work.Refused } {
+    if count > r.data.len() - r.at { fail work.refuse("The class file ends too early") }
+    r.at += count
+    r.at - count
+}
+
+pub fn Reader.u1(mut r: Reader) -> u8 fails { work.Refused } {
+    let at = r.next(1)?
+    r.data[at]
+}
+
+pub fn Reader.u2(mut r: Reader) -> u16 fails { work.Refused } {
+    let at = r.next(2)?
+    std.bytes.load_u16_be(r.data, at)
+}
+
+pub fn Reader.u4(mut r: Reader) -> u32 fails { work.Refused } {
+    let at = r.next(4)?
+    std.bytes.load_u32_be(r.data, at)
+}
+
+/// Numbers with a sign.
+pub fn Reader.i1(mut r: Reader) -> i64 fails { work.Refused } { signed(r.u1()?.to_u64(), 8) }
+pub fn Reader.i2(mut r: Reader) -> i64 fails { work.Refused } { signed(r.u2()?.to_u64(), 16) }
+pub fn Reader.i4(mut r: Reader) -> i64 fails { work.Refused } { signed(r.u4()?.to_u64(), 32) }
+
+priv fn signed(number: u64, bits: u64) -> i64 {
+    if number >> (bits - 1) == 0 { number.to_i64() } else { number.to_i64() - (1u64 << bits).to_i64() }
+}
+
+pub fn Reader.bytes(mut r: Reader, count: u64) -> Vec<u8> fails { work.Refused } {
+    let at = r.next(count)?
+    r.data.slice(at, at + count)
+}
+
+/// A constant: a text, the bytes of a number, or the numbers of the constants that it refers to.
+pub enum Constant { Text { bytes: Vec<u8> }, Number { bytes: Vec<u8> }, Refers { to: Vec<u16> } }
+
+/// The constants by their number. The first one, and the one after a long, isn't there.
+pub struct Pool { constants: Vec<Option<Constant>> }
+
+priv fn Pool.read(mut r: Reader) -> Pool fails { work.Refused } {
+    let pool = Pool { constants: [.None] }
+    let count = r.u2()?.to_u64()
+    while pool.constants.len() < count {
+        let tag = r.u1()?
+        let constant: Constant = match tag {
+            1 => {
+                let length = r.u2()?.to_u64()
+                .Text(r.bytes(length)?)
+            }
+            3 | 4 => .Number(r.bytes(4)?)
+            5 | 6 => .Number(r.bytes(8)?)
+            7 | 8 | 16 | 19 | 20 => .Refers([r.u2()?])
+            9 | 10 | 11 | 12 | 17 | 18 => {
+                let first = r.u2()?
+                .Refers([first, r.u2()?])
+            }
+            15 => {
+                let kind = r.u1()?.to_u16()
+                .Refers([kind, r.u2()?])
+            }
+            _ => { fail work.refuse("Constant ${pool.constants.len()} has the unknown tag $tag") }
+        }
+        pool.constants.push(.Some(move constant))
+        if tag == 5 || tag == 6 { pool.constants.push(.None) }
+    }
+    pool
+}
+
+pub fn Pool.has(pool: Pool, index: u16) -> bool { index.to_u64() < pool.constants.len() && pool.constants[index.to_u64()].is_some() }
+
+pub fn Pool.get(pool: Pool, index: u16) -> Constant fails { work.Refused } {
+    if index.to_u64() < pool.constants.len() && pool.constants[index.to_u64()] is .Some(constant) { return constant.clone() }
+    fail work.refuse("The constant $index isn't there")
+}
+
+pub fn Pool.raw_text(pool: Pool, index: u16) -> Vec<u8> fails { work.Refused } {
+    match pool.get(index)? {
+        .Text(bytes) => bytes
+        _ => { fail work.refuse("The constant $index isn't a text") }
+    }
+}
+
+pub fn Pool.text(pool: Pool, index: u16) -> str fails { work.Refused } { shown.text(pool.raw_text(index)?) }
+
+/// The numbers of the constants that one refers to, which have to be so many.
+pub fn Pool.refers(pool: Pool, index: u16, count: u64) -> Vec<u16> fails { work.Refused } {
+    match pool.get(index)? {
+        .Refers(to) if to.len() == count => to
+        _ => { fail work.refuse("The constant $index is of another kind") }
+    }
+}
+
+pub fn Pool.class_name(pool: Pool, index: u16) -> str fails { work.Refused } { pool.text(pool.refers(index, 1)?[0])? }
+
+/// The same where there may be none.
+pub fn Pool.class_name_or(pool: Pool, index: u16) -> Option<str> fails { work.Refused } {
+    if index == 0 { .None } else { .Some(pool.class_name(index)?) }
+}
+
+/// The name and descriptor in a constant that has both.
+pub fn Pool.name_and_type(pool: Pool, index: u16) -> (str, str) fails { work.Refused } {
+    let both = pool.refers(index, 2)?
+    (pool.text(both[0])?, pool.text(both[1])?)
+}
+
+/// The value of a constant: a number as its bytes in hexadecimal, and what others refer to first.
+pub fn Pool.value(pool: Pool, index: u16) -> Vec<u8> fails { work.Refused } {
+    match pool.get(index)? {
+        .Text(bytes) => bytes
+        .Number(bytes) => std.bytes.of_str("0x${std.enc.hex_str(bytes)}")
+        .Refers(to) => pool.raw_text(to[0])?
+    }
+}
+
+pub fn attributes(mut r: Reader, pool: Pool) -> Map<str, Vec<u8>> fails { work.Refused } {
+    let found: Map<str, Vec<u8>> = Map.new()
+    for _ in 0..r.u2()? {
+        let name = pool.text(r.u2()?)?
+        let length = r.u4()?.to_u64()
+        let content = r.bytes(length)?
+        if name == "LineNumberTable" {
+            let lines = Reader.new(content)
+            if content.len() != 2 + 4 * lines.u2()?.to_u64() { fail work.refuse("The line numbers have another length than they say") }
+            // These may come in several parts.
+            let all = found.lookup(name) ?? []
+            all.append_move(content.slice(2, content.len()))
+            found.insert(name, all)
+        } else if found.contains(name) {
+            fail work.refuse("There are two attributes $name")
+        } else {
+            found.insert(name, content)
+        }
+    }
+    found
+}
+
+/// The content of an attribute, or nothing but the number 0 if it isn't there.
+pub fn attribute(found: Map<str, Vec<u8>>, name: str) -> Reader { Reader.new(found.lookup(name) ?? [0, 0]) }
+
+/// With generic types, if it has any.
+pub fn signature(found: Map<str, Vec<u8>>, pool: Pool) -> Option<str> fails { work.Refused } {
+    if found.lookup("Signature") is .Some(data) {
+        let r = Reader.new(data)
+        return .Some(pool.text(r.u2()?)?)
+    }
+    .None
+}
+
+pub struct Member { access: u16, name: str, descriptor: str, attributes: Map<str, Vec<u8>> }
+
+/// The instructions of a method, if it has any.
+pub fn Member.code(method: Member, pool: Pool) -> Option<classcode.Code> fails { work.Refused } {
+    let .Some(data) = method.attributes.lookup("Code") else { return .None }
+    // The locals that have a value at the start, a long counted once.
+    let before = parameters(method.descriptor)
+    if method.access & STATIC == 0 { before += 1 }
+    .Some(classcode.Code.read(data, pool, before)?)
+}
+
+/// How many parameters a method's descriptor has.
+priv fn parameters(descriptor: str) -> u64 {
+    let (count, at) = (0u64, 0u64)
+    while at < descriptor.len() && descriptor.byte(at) != ')' {
+        let byte = descriptor.byte(at)
+        at += 1
+        if byte == 'L' {
+            while at < descriptor.len() && descriptor.byte(at) != ';' { at += 1 }
+            count += 1
+        } else if std.text.is_ascii_upper(byte) {
+            count += 1
+        }
+    }
+    count
+}
+
+pub struct ClassFile {
+    major: u16
+    pool: Pool
+    access: u16
+    name: str
+    super_name: Option<str>
+    interfaces: Vec<str>
+    fields: Vec<Member>
+    methods: Vec<Member>
+    attributes: Map<str, Vec<u8>>
+}
+
+pub fn ClassFile.read(data: Vec<u8>) -> ClassFile fails { work.Refused } {
+    let r = Reader.new(data)
+    if r.u4()? != 0xCAFE_BABE { fail work.refuse("No class file") }
+    let _ = r.u2()?
+    let major = r.u2()?
+    let pool = Pool.read(mut r)?
+    let access = r.u2()?
+    let name = pool.class_name(r.u2()?)?
+    let super_name = pool.class_name_or(r.u2()?)?
+    let interfaces: Vec<str> = []
+    for _ in 0..r.u2()? { interfaces.push(pool.class_name(r.u2()?)?) }
+    let fields = members(mut r, pool)?
+    let methods = members(mut r, pool)?
+    let attributes = attributes(mut r, pool)?
+    if !r.is_done() { fail work.refuse("The class file has more after its end") }
+    ClassFile { major, pool, access, name, super_name, interfaces, fields, methods, attributes }
+}
+
+priv fn members(mut r: Reader, pool: Pool) -> Vec<Member> fails { work.Refused } {
+    let found: Vec<Member> = []
+    for _ in 0..r.u2()? {
+        let access = r.u2()?
+        let name = pool.text(r.u2()?)?
+        let descriptor = pool.text(r.u2()?)?
+        found.push(Member { access, name, descriptor, attributes: attributes(mut r, pool)? })
+    }
+    found
+}
+
+/// The class's own annotations.
+pub fn ClassFile.annotations(of: ClassFile) -> Vec<Annotation> fails { work.Refused } {
+    let found = annotations(of.attributes, of.pool, "Visible")?
+    found.append_move(annotations(of.attributes, of.pool, "Invisible")?)
+    found
+}
+
+/// The class's own annotation of a type.
+pub fn ClassFile.annotation(of: ClassFile, type_: str) -> Option<Annotation> fails { work.Refused } {
+    let found: Option<Annotation> = .None
+    for one in of.annotations()? {
+        if one.type_ == type_ { found = .Some(one.clone()) }
+    }
+    found
+}
+
+pub struct Annotation { type_: str, values: Vec<(str, Value)> }
+
+pub enum Value {
+    /// With the letter for its type.
+    Constant { tag: u8, value: Constant },
+    /// An entry of an enum, with the class.
+    Entry { type_: str, name: str },
+    Annotated { annotation: Annotation },
+    Several { values: Vec<Value> },
+}
+
+pub fn Annotation.value(annotation: Annotation, name: str) -> Option<Value> {
+    let found: Option<Value> = .None
+    for (known, value) in annotation.values {
+        if known == name { found = .Some(value.clone()) }
+    }
+    found
+}
+
+/// The annotations that are visible at run time, or the others.
+pub fn annotations(found: Map<str, Vec<u8>>, pool: Pool, kind: str) -> Vec<Annotation> fails { work.Refused } {
+    let r = attribute(found, "Runtime${kind}Annotations")
+    let every: Vec<Annotation> = []
+    for _ in 0..r.u2()? { every.push(annotation(mut r, pool)?) }
+    every
+}
+
+priv fn annotation(mut r: Reader, pool: Pool) -> Annotation fails { work.Refused } {
+    let type_ = pool.text(r.u2()?)?
+    let values: Vec<(str, Value)> = []
+    for _ in 0..r.u2()? {
+        let name = pool.text(r.u2()?)?
+        values.push((name, value(mut r, pool)?))
+    }
+    Annotation { type_, values }
+}
+
+priv fn value(mut r: Reader, pool: Pool) -> Value fails { work.Refused } {
+    let tag = r.u1()?
+    if tag == 'e' {
+        let type_ = pool.text(r.u2()?)?
+        return .Entry { type_, name: pool.text(r.u2()?)? }
+    }
+    if tag == '@' { return .Annotated(annotation(mut r, pool)?) }
+    if tag == '[' {
+        let values: Vec<Value> = []
+        for _ in 0..r.u2()? { values.push(value(mut r, pool)?) }
+        return .Several(values)
+    }
+    .Constant { tag, value: pool.get(r.u2()?)? }
+}
+
+/// An annotation as text, with the names and values that it has.
+pub fn Annotation.shown(annotation: Annotation) -> str {
+    let values = annotation.values.map { one => "${shown.quoted(std.bytes.of_str(one.0))}: ${one.1.shown()}" }
+    "(${shown.quoted(std.bytes.of_str(annotation.type_))}, {${std.text.join(values, ", ")}})"
+}
+
+pub fn Value.shown(value: Value) -> str {
+    match value {
+        .Constant { tag, value } => "('${std.text.from_scalar(tag.to_u32())}', ${value.shown()})"
+        .Entry { type_, name } => "(${shown.quoted(std.bytes.of_str(type_))}, ${shown.quoted(std.bytes.of_str(name))})"
+        .Annotated(annotation) => annotation.shown()
+        .Several(values) => "[${std.text.join(values.map { one => one.shown() }, ", ")}]"
+    }
+}
+
+pub fn Constant.shown(constant: Constant) -> str {
+    match constant {
+        .Text(bytes) => shown.quoted(bytes)
+        .Number(bytes) => "(${shown.quoted_bytes(bytes)},)"
+        .Refers(to) => std.text.join(to.map { index => "#$index" }, " ")
+    }
+}

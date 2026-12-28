@@ -122,3 +122,78 @@ open class Shape(val n: String) {
     open fun bigger() = object : Shape("big $n") { override fun bigger(): Shape = this }
     fun both() = object : Shape(name() + bigger().n) {}
 }
+
+// CASE: inherited properties of different types with one implementation or none
+// NAMES:
+open class A { val p = "" }
+interface I { val p: Int get() = 1 }
+interface J { val p: Int }
+class C : A(), I, J
+interface K { val p: Any get() = 1 }
+class D : K, J
+interface L { val p: String get() = "" }
+enum class E : I, L { X }
+interface V { var p: Any get() = 1; set(v) {} }
+class F : I, L, V
+class G : V, I, L
+interface M : K, J
+interface W { var p: Any }
+class N : K, W
+class O : I, W
+class Q : A(), J
+class R : A(), W
+interface S { val p: String }
+class T : J, S
+class U : A(), J, W
+class X : A(), W, J
+fun main() {}
+
+// CASE: a getter in Java between a protected property and its override in an object
+fun main() { println(K().x()) }
+class K : J() { fun x() = object : J() { override val x = 1; fun more() = x + 1 }.x + object : J() { override val x = 1; fun more() = x + 1 }.more() }
+// FILE: B.kt
+abstract class B { protected abstract val x: Int; fun o() = object : J() { override val x = 3 }.x }
+// FILE: J.java
+public class J extends B { @Override public int getX() { return 5; } }
+
+// CASE: numbers that the properties of an object return
+open class C(val n: Int) {
+    open val next get() = object : C(n + 1) { override val next = n * 2 }.next
+    open val s: Int? get() = object : C(n + 1) { override val s = n * 2 }.s
+    open val Int.e: Any get() = object : C(n + 1) { override val Int.e get() = n * 2; fun g() = 1.e }.g()
+    fun e() = 1.e
+}
+abstract class Holder<T> {
+    abstract val value: T
+    fun twice() = object : Holder<Int>() { override val value = 4 }
+    val first get() = object : Holder<Int>() { override val value = 5 }.value
+}
+fun main() {
+    println(C(1).next)
+    println(C(1).s)
+    println(C(1).e())
+    val h: Holder<String> = object : Holder<String>() { override val value = "x" }
+    val t: Holder<Int> = h.twice()
+    println(t.value)
+    println(h.first)
+}
+
+// CASE: objects in the lambda of a builder
+interface Src { fun get(): List<Int> }
+fun f() = buildList {
+    val o = object : Src { override fun get() = listOf(first()) }
+    add(1)
+    addAll(o.get())
+}
+fun g() {
+    val l = buildList {
+        val o = object : Src { override fun get() = listOf(first()) }
+        add(1)
+        addAll(o.get())
+    }
+    println(l)
+}
+fun main() {
+    println(f())
+    g()
+}

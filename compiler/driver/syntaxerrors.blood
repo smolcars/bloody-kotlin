@@ -1,79 +1,64 @@
 namespace driver
 
-/// The errors to report for a file with syntax errors: one for each error element of its tree `s`, as kotlinc reports them,
-/// and those of `lower.TreeErrors`. Errors of lowering count only on lines without any of these. Illegal escapes count
-/// beside those of `lower.TreeErrors` too: nothing else reports them.
+/// The errors to report for a file with syntax errors: one for each error element of its tree, as kotlinc reports them, and those
+/// of `lower.TreeErrors`. Errors of lowering count only on lines without any of these. Illegal escapes count beside those of
+/// `lower.TreeErrors` too: nothing else reports them.
 ///
-/// `lerrs` are those of lowering `s` to recover the file, each at a declaration or statement left out of it. The checker
+/// `left_out` are those of lowering the tree to recover the file, each at a declaration or statement left out of it. The checker
 /// never sees these, so they stay beside its errors.
 ///
-/// `errs` are those of lowering the whole file. The second list has those that aren't in `lerrs`: kotlinc reports most
-/// such code in later phases, so a checker's error on the same line replaces one (see `checkRecovered`).
+/// `errors` are those of lowering the whole file. The second list has those that aren't in `left_out`: kotlinc reports most
+/// such code in later phases, so a checker's error on the same line replaces one (see `Module.check_recovered`).
 ///
 /// `reported` are the errors recovery left to the checker. If there are no others, one of them is in the second list, as a
 /// file without any is compiled.
-@overflow(wrap)
-pub fn syntaxErrors(path: arena.Bytes, src: arena.Bytes, s: psi.SnapshotPtr, errs: arena.Row<syntax.ErrorPtr>, lerrs: arena.Row<syntax.ErrorPtr>, reported: arena.Row<syntax.ErrorPtr>) -> (arena.Row<syntax.ErrorPtr>, arena.Row<syntax.ErrorPtr>) needs { arena.Memory } {
-    let out = arena.Row<syntax.ErrorPtr> {}
-    let soft = arena.Row<syntax.ErrorPtr> {}
-    let items = s.Diagnostics()
-    for index in 0i64..items.len() {
-        let d = items.at(index)
-        let off = d.Range.Start
-        if off == src.len() {
-            // kotlinc reports an error at the end of the file before the
-            // whitespace that ends it.
-            off = characters.trim_right(src, arena.text(" \t\r\n")).len()
-        }
-        let .Some((line, col)) = s.Position(off) else { continue }
-        out.push(syntax.ErrorPtr.new_(syntax.Error { File: path, Pos: syntax.Pos { Line: line, Col: col }, Msg: d.Message, Name: arena.text("SYNTAX") }))
+fn syntax_errors(path: arena.Bytes, text: arena.Bytes, tree: psi.SnapshotPtr, errors: [syntax.ErrorPtr], left_out: [syntax.ErrorPtr], reported: [syntax.ErrorPtr]) -> (arena.Row<syntax.ErrorPtr>, arena.Row<syntax.ErrorPtr>) needs { arena.Memory } {
+    let (hard, soft) = (arena.Row<syntax.ErrorPtr> {}, arena.Row<syntax.ErrorPtr> {})
+    for d in tree.Diagnostics().view() {
+        // kotlinc reports an error at the end of the file before the whitespace that ends it.
+        let at = if d.Range.Start == text.len() { characters.trim_right(text, arena.text(" \t\r\n")).len() } else { d.Range.Start }
+        let .Some((line, column)) = tree.Position(at) else { continue }
+        hard.push(syntax.ErrorPtr.new_(syntax.Error { File: path, Pos: syntax.Pos { Line: line, Col: column }, Msg: d.Message, Name: arena.text("SYNTAX") }))
     }
     // What kotlinc's grammar accepts and its raw FIR builder doesn't.
-    out.push_all(lower.TreeErrors(s))
-    let lines = arena.Table.new<i64, bool>()
-    let syntax_lines = arena.Table.new<i64, bool>()
-    let first: syntax.ErrorPtr = syntax.ErrorPtr {}
-    // the tree's first error
-    for index in 0i64..out.len() {
-        let e = out.at(index)
-        lines.set(e.Pos_Line(), true)
-        if e.Name().is("SYNTAX") { syntax_lines.set(e.Pos_Line(), true) }
-        if first.is_nil() || before(e.Pos(), first.Pos()) {
-            first = e
-        }
+    hard.push_all(lower.TreeErrors(tree))
+    let (lines, syntax_lines) = (Set.new<i64>(), Set.new<i64>())
+    let first: Option<syntax.Pos> = .None
+    for e in hard.view() {
+        let _ = lines.insert(e.Pos_Line())
+        if e.Name().is("SYNTAX") { let _ = syntax_lines.insert(e.Pos_Line()) }
+        if first is .Some(p) && !before(e.Pos(), p) { continue }
+        first = .Some(e.Pos())
     }
-    let left_out = Set.new<i64>()
-    let has_syntax_error = out.len() > 0
-    let (last_line, last_column) = s.line_and_column(src.len(), 1)
+    let known = Set.new<i64>()
+    let (last_line, last_column) = tree.line_and_column(text.len(), 1)
     let end = syntax.Pos { Line: last_line, Col: last_column }
-    for i in 0i64..lerrs.len() {
-        let e = lerrs.at(i)
-        let _ = left_out.insert(e.Pos().key())
+    for e in left_out {
+        let _ = known.insert(e.Pos().key())
         // An error of the tree says already that something is missing, and where.
-        if has_syntax_error && e.Pos().key() == end.key() && lower.MISSING.any({ message => e.Msg().is(message) }) { continue }
-        let hiding = if e.Name().is("ILLEGAL_ESCAPE") { syntax_lines } else { lines }
-        if !hiding.get(e.Pos_Line()) { out.push(e) }
+        if first is .Some(_) && e.Pos().key() == end.key() && lower.MISSING.any({ message => e.Msg().is(message) }) { continue }
+        let is_hidden = if e.Name().is("ILLEGAL_ESCAPE") { syntax_lines.contains(e.Pos_Line()) } else { lines.contains(e.Pos_Line()) }
+        if !is_hidden { hard.push(e) }
     }
     // Lowering reports at the end of the file that something is missing.
-    if lerrs.len() > 0 { let _ = left_out.insert(end.key()) }
-    for i in 0i64..errs.len() {
-        let e = errs.at(i)
-        // The first one after the tree's first error is most likely a
-        // consequence of it.
+    if left_out.len() > 0 { let _ = known.insert(end.key()) }
+    for i in 0..errors.len() {
+        let e = errors[i]
         let is_escape = e.Name().is("ILLEGAL_ESCAPE")
-        let is_consequence = i == 0 && !is_escape && !first.is_nil() && !before(e.Pos(), first.Pos())
-        let hiding = if is_escape { syntax_lines } else { lines }
-        if !is_consequence && !hiding.get(e.Pos_Line()) && !left_out.contains(e.Pos().key()) { soft.push(e) }
+        // The first one after the tree's first error is most likely a consequence of it.
+        if i == 0 && !is_escape && first is .Some(p) && !before(e.Pos(), p) { continue }
+        let is_hidden = if is_escape { syntax_lines.contains(e.Pos_Line()) } else { lines.contains(e.Pos_Line()) }
+        if !is_hidden && !known.contains(e.Pos().key()) { soft.push(e) }
     }
-    if out.len() == 0 && soft.len() == 0 && reported.len() > 0 { soft.push(reported.at(0)) }
-    return (sortErrors(out), sortErrors(soft))
+    if hard.len() == 0 && soft.len() == 0 && reported.len() > 0 { soft.push(reported[0]) }
+    (by_position(hard), by_position(soft))
 }
 
 /// Whether a position is before another one.
 pub fn before(a: syntax.Pos, b: syntax.Pos) -> bool { a.Line < b.Line || (a.Line == b.Line && a.Col < b.Col) }
 
 /// The errors of a file by position, without repeats of a message on a line.
-priv fn sortErrors(errors: arena.Row<syntax.ErrorPtr>) -> arena.Row<syntax.ErrorPtr> needs { arena.Memory } {
+priv fn by_position(errors: arena.Row<syntax.ErrorPtr>) -> arena.Row<syntax.ErrorPtr> needs { arena.Memory } {
     errors.stable_sort_by({ a, b => before(a.Pos(), b.Pos()) })
-    arena.Row.compact(errors, { a, b => a.Pos_Line() == b.Pos_Line() && a.Msg().eq(b.Msg()) })
+    errors.compact({ a, b => a.Pos_Line() == b.Pos_Line() && a.Msg().eq(b.Msg()) })
 }

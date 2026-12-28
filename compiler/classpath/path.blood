@@ -1,35 +1,29 @@
 /// The class paths of compilations.
-/// shortcut: they and what they return are in the shared heap, as check and driver use
-/// them, until those are native.
 namespace classpath
 
-/// A list of JARs, directories and a JDK, whose classes can be used.
-@repr(transparent)
+/// A list of JARs, directories and a JDK, whose classes can be used. Copies name the same one. `Path {}` is none, which
+/// has no classes.
 @derive(Copy, Eq)
-pub struct PathPtr { h: u32 = 0 }
-impl rt.Key for PathPtr {
-    @inline(always) fn parts(_k: Self) -> u64 { 1 }
-    @inline(always) fn part(k: Self, _i: u64) -> rt.Part { rt.Part.of_bits(k.h.to_u64()) }
-}
+pub struct Path { at: Option<arena.Ref<Parts>> = .None }
 
-@repr(C)
 @derive(Copy)
-priv struct Path {
+priv struct Parts {
     /// The files to give back to the store.
-    files: arena.Row<rt.Ptr<StoredFile>> = arena.Row<rt.Ptr<StoredFile>> {}
+    files: arena.Row<arena.Ref<StoredFile>> = arena.Row<arena.Ref<StoredFile>> {}
     /// The entries but the JDK in their order, and where they have a class.
-    list: arena.Row<rt.Ptr<OpenEntry>> = arena.Row<rt.Ptr<OpenEntry>> {}
-    entries: arena.Row<u32> = arena.Row<u32> {}
+    list: arena.Row<arena.Ref<OpenEntry>> = arena.Row<arena.Ref<OpenEntry>> {}
+    entries: Option<arena.Ref<Entries>> = .None
     sources: arena.Row<Source> = arena.Row<Source> {}
     /// Finds the sources, as an entry of their own.
-    source_index: arena.Row<u32> = arena.Row<u32> {}
+    source_index: Option<arena.Ref<Entries>> = .None
     /// The class path that this one adds something to.
-    base: PathPtr = PathPtr {}
+    base: Option<arena.Ref<Parts>> = .None
     /// It comes after the entries.
-    jdk: rt.Ptr<OpenEntry> = rt.Ptr<OpenEntry> { h: 0 }
-    /// The counters, one after another.
-    totals: u32 = 0
-    pad: u32 = 0
+    jdk: Option<arena.Ref<OpenEntry>> = .None
+    /// What was read through this class path: classes, Kotlin declarations and bodies of inline functions.
+    loaded: Tally = Tally {}
+    kotlin: Tally = Tally {}
+    inline_bodies: Tally = Tally {}
     /// It adds entries to its base, whose classes hide theirs, not only sources.
     adds_entries: bool = false
     hides_base: bool = false
@@ -37,40 +31,38 @@ priv struct Path {
 }
 
 /// A Java class that a source file of the module declares.
-@repr(C)
 @derive(Copy)
 pub struct Source {
     name: arena.Bytes
     /// The sources that it's one of, and what they say about it and its module, once somebody asks.
-    set: javasrc.SetPtr
+    set: javasrc.SourceSet
     class: parallel.Lazy<Option<arena.Ref<library.JavaClass>>>
     module_class: parallel.Lazy<Option<arena.Ref<library.JavaClass>>>
-    pad: u32 = 0
 }
 
-pub fn Source.of(name: arena.Bytes, set: javasrc.SetPtr) -> Source needs { arena.Memory } {
+/// Copies values into memory that stays.
+priv fn kept<T: std.Copy>(values: [T]) -> [T] from {} needs { arena.Memory } { arena.Row.of<T>(values).view() }
+
+pub fn Source.of(name: arena.Bytes, set: javasrc.SourceSet) -> Source needs { arena.Memory } {
     let (class, module) = (parallel.Lazy.new<Option<arena.Ref<library.JavaClass>>>(), parallel.Lazy.new<Option<arena.Ref<library.JavaClass>>>())
     Source { name: name, set: set, class: class, module_class: module }
 }
 
-pub fn PathPtr.is_nil(p: PathPtr) -> bool { p.h == 0 }
+pub fn Path.is_none(p: Path) -> bool { p.at is .None }
 
-pub fn PathPtr.get(p: PathPtr) -> Path needs { arena.Memory } { (rt.Ptr<Path> { h: p.h }).get() }
+pub fn Path.parts(p: Path) -> Parts needs { arena.Memory } { if p.at is .Some(there) { there.get() } else { Parts {} } }
 
-pub fn PathPtr.set(p: PathPtr, value: Path) needs { arena.Memory } { (rt.Ptr<Path> { h: p.h }).set(value) }
+fn Path.base(p: Path) -> Path needs { arena.Memory } { Path { at: p.parts().base } }
 
-priv fn new_path(path: Path) -> PathPtr needs { arena.Memory } {
-    // The handles of the five slices, of the base and the JDK, and of the counters.
-    let p = PathPtr { h: rt.alloc(std.mem.size_of<Path>()) }
-    p.set(Path { totals: rt.alloc(6 * 8), ..path })
-    p
+priv fn new_path(parts: Parts) -> Path needs { arena.Memory } {
+    Path { at: .Some(arena.Ref.new(Parts { loaded: Tally.new(), kotlin: Tally.new(), inline_bodies: Tally.new(), ..parts })) }
 }
 
 /// Opens a class path of JARs and directories, then the JDK in `home`, if any. Earlier
 /// entries hide the classes of later ones. The entries that are also in `friends` are
 /// friend paths (-Xfriend-paths). A `release` other than 0 takes the JDK's classes of an
 /// earlier Java release, as for -Xjdk-release.
-pub fn open(home: arena.Bytes, release: i64, entries: arena.Row<arena.Bytes>, friends: arena.Row<arena.Bytes>) -> PathPtr needs { arena.Memory } fails { failures.Failure } {
+pub fn open(home: arena.Bytes, release: i64, entries: arena.Row<arena.Bytes>, friends: arena.Row<arena.Bytes>) -> Path needs { arena.Memory } fails { failures.Failure } {
     let start = rt.clock.now()
     // The JDK is opened while the other entries are.
     let jdk = parallel.Lazy.new<Result<UsedFile, failures.Failure>>()
@@ -78,13 +70,13 @@ pub fn open(home: arena.Bytes, release: i64, entries: arena.Row<arena.Bytes>, fr
     if !home.is_empty() { opening.start(.OpenJdk(JdkTask { home: home, release: release, opened: jdk })) }
     let opened = Opened {}
     let problem = try opened.add_all(entries, friends)
-    let image = rt.Ptr.nil<OpenEntry>()
+    let image: Option<arena.Ref<OpenEntry>> = .None
     if !home.is_empty() {
         opening.join()
         // An error of the entries comes first.
         match jdk.get({ => try open_jdk(home, release) }) {
             .Ok(used) => {
-                if !used.file.is_nil() { opened.files.push(used.file) }
+                if used.file is .Some(file) { opened.files.push(file) }
                 image = used.entry
             }
             .Err(e) => { if problem is .Ok(_) { problem = .Err(e) } }
@@ -93,7 +85,7 @@ pub fn open(home: arena.Bytes, release: i64, entries: arena.Row<arena.Bytes>, fr
     errdefer opened.release()
     problem?
     let merged = opened.merge()?
-    new_path(Path { files: opened.files, list: opened.list, entries: merged, jdk: image, index_time: rt.clock.elapsed(start) })
+    new_path(Parts { files: opened.files, list: opened.list, entries: .Some(merged), jdk: image, index_time: rt.clock.elapsed(start) })
 }
 
 @derive(Copy)
@@ -105,21 +97,21 @@ pub fn open_jdk_ahead(task: JdkTask) needs { arena.Memory } {
 
 /// Entries that are open, until a class path has them.
 priv struct Opened {
-    files: arena.Row<rt.Ptr<StoredFile>> = arena.Row<rt.Ptr<StoredFile>> {}
-    list: arena.Row<rt.Ptr<OpenEntry>> = arena.Row<rt.Ptr<OpenEntry>> {}
+    files: arena.Row<arena.Ref<StoredFile>> = arena.Row<arena.Ref<StoredFile>> {}
+    list: arena.Row<arena.Ref<OpenEntry>> = arena.Row<arena.Ref<OpenEntry>> {}
     friends: Vec<bool> = []
 }
 
-pub fn Opened.add(mut o: Opened, file: rt.Ptr<StoredFile>, entry: rt.Ptr<OpenEntry>, friend: bool) needs { arena.Memory } {
-    if !file.is_nil() { o.files.push(file) }
+pub fn Opened.add(mut o: Opened, file: Option<arena.Ref<StoredFile>>, entry: arena.Ref<OpenEntry>, friend: bool) needs { arena.Memory } {
+    if file is .Some(f) { o.files.push(f) }
     o.list.push(entry)
     o.friends.push(friend)
 }
 
 priv fn Opened.release(o: Opened) needs { arena.Memory } { release_all(o.files) }
 
-priv fn release_all(files: arena.Row<rt.Ptr<StoredFile>>) needs { arena.Memory } {
-    for i in 0i64..files.len() { give_back(files.at(i), true) }
+priv fn release_all(files: arena.Row<arena.Ref<StoredFile>>) needs { arena.Memory } {
+    for file in files.view() { give_back(file, true) }
 }
 
 /// The most classes, packages or resources of a class path, however many entries have
@@ -130,45 +122,42 @@ priv const MAX_ENTRIES: i64 = 0x10_0000
 
 priv fn too_many() -> failures.Failure needs { arena.Memory } { message_of(.TooManyFiles).within(["class path"]) }
 
-/// The entries with their classes and resources by name, in heap blocks.
-priv fn Opened.merge(o: Opened) -> arena.Row<u32> needs { arena.Memory } fails { failures.Failure } {
+/// The entries with their classes and resources by name.
+priv fn Opened.merge(o: Opened) -> arena.Ref<Entries> needs { arena.Memory } fails { failures.Failure } {
     let list: Vec<Entry> = []
     for i in 0..o.friends.len() {
         let e = o.list.at(i.to_i64()).get()
         list.push(Entry { index: e.files(), friend: o.friends[i] })
     }
     if [Kind.Class, Kind.Package, Kind.Resource].any({ kind => count_all(list, kind) > MAX_NAMES }) { fail too_many() }
-    keep_entries(list, rt.Frozen.new())
+    keep_entries(list)
 }
 
-pub fn Index.keep(x: Index, f: rt.Frozen) -> Index from {} needs { arena.Memory } {
+pub fn Index.keep(x: Index) -> Index from {} needs { arena.Memory } {
     Index {
-        text: f.keep(x.text), classes: f.keep(x.classes), packages: f.keep(x.packages), resources: f.keep(x.resources),
-        archived: f.keep(x.archived), module: x.module, modules: f.keep(x.modules),
+        text: kept(x.text), classes: kept(x.classes), packages: kept(x.packages), resources: kept(x.resources),
+        archived: kept(x.archived), module: x.module, modules: kept(x.modules),
     }
 }
 
-priv fn keep_entries(list: [Entry], f: rt.Frozen) -> arena.Row<u32> needs { arena.Memory } {
-    let classes = merge(list, .Class).keep(f)
-    let packages = merge(list, .Package).keep(f)
-    let resources = merge(list, .Resource).keep(f)
-    f.finish(Entries { list: f.keep(list), classes: classes, packages: packages, resources: resources })
+priv fn keep_entries(list: [Entry]) -> arena.Ref<Entries> needs { arena.Memory } {
+    let (classes, packages, resources) = (merge(list, .Class).keep(), merge(list, .Package).keep(), merge(list, .Resource).keep())
+    arena.Ref.new(Entries { list: kept(list), classes: classes, packages: packages, resources: resources })
 }
 
-pub fn OwnedNames.keep(n: OwnedNames, f: rt.Frozen) -> Names from {} needs { arena.Memory } {
-    Names { all: f.keep(n.all), table: Table { slots: f.keep(n.slots) } }
+pub fn OwnedNames.keep(n: OwnedNames) -> Names from {} needs { arena.Memory } {
+    Names { all: kept(n.all), table: Table { slots: kept(n.slots) } }
 }
 
 /// Opens JARs and directories, up to the first with an error.
 priv fn Opened.add_all(mut o: Opened, entries: arena.Row<arena.Bytes>, friends: arena.Row<arena.Bytes>) needs { arena.Memory } fails { failures.Failure } {
     if entries.len() > MAX_ENTRIES { fail too_many() }
-    for i in 0i64..entries.len() {
-        let path = entries.at(i)
+    for path in entries.view() {
         let info = disk.info(path.view()) catch { e => fail unreadable(e).within(["class path"]) }
-        let friend = false
-        for f in 0i64..friends.len() { friend = friend || rt.paths.host().clean(friends.at(f)).eq(rt.paths.host().clean(path)) }
+        let friend = friends.view().any({ f => rt.paths.host().clean(f).eq(rt.paths.host().clean(path)) })
         let used = open_entry(path, info) catch { e => fail e.within(["class path: ", path.view()]) }
-        o.add(used.file, used.entry, friend)
+        // Only the release that is the JDK's own has no entry.
+        if used.entry is .Some(entry) { o.add(used.file, entry, friend) }
     }
 }
 
@@ -176,23 +165,23 @@ priv fn Opened.add_all(mut o: Opened, entries: arena.Row<arena.Bytes>, friends: 
 priv fn open_entry(path: arena.Bytes, info: disk.Info) -> UsedFile needs { arena.Memory } fails { failures.Failure } {
     if info.is_folder() {
         let entry = open_directory(path) catch { e => fail message_of(e) }
-        return UsedFile { file: rt.Ptr.nil<StoredFile>(), entry: entry }
+        return UsedFile { file: .None, entry: .Some(entry) }
     }
-    acquire(key_of(path, info), { => try { open_jar(path) catch { e => fail message_of(e) } } })?
+    acquire(key_of(path, info), { => try { .Some(open_jar(path) catch { e => fail message_of(e) }) } })?
 }
 
-/// A class path of this one's entries and then others, as `Open` would open them all,
+/// A class path of this one's entries and then others, as `open` would open them all,
 /// but that shares the classes read from this one. Closing it doesn't close this one.
 /// It fails as `Layered` if an entry has a class of the JDK's, which would hide the
 /// JDK's on a class path of its own, or if this class path already adds to another.
-pub fn PathPtr.layer(p: PathPtr, entries: arena.Row<arena.Bytes>, friends: arena.Row<arena.Bytes>) -> PathPtr needs { arena.Memory } fails { failures.Failure } {
-    if !p.get().base.is_nil() { fail not_layered() }
+pub fn Path.layer(p: Path, entries: arena.Row<arena.Bytes>, friends: arena.Row<arena.Bytes>) -> Path needs { arena.Memory } fails { failures.Failure } {
+    if !p.base().is_none() { fail not_layered() }
     let start = rt.clock.now()
     let opened = Opened {}
     errdefer opened.release()
     opened.add_all(entries, friends)?
     let merged = opened.merge()?
-    let own = rt.frozen_root<Entries>(merged)
+    let own = merged.get()
     let hides_base = false
     for found in own.classes.all {
         let class = own.class(found)
@@ -200,8 +189,8 @@ pub fn PathPtr.layer(p: PathPtr, entries: arena.Row<arena.Bytes>, friends: arena
         if hiding.in_jdk { fail not_layered() }
         hides_base = true
     }
-    new_path(Path {
-        files: opened.files, list: opened.list, entries: merged, base: p, adds_entries: true, hides_base: hides_base,
+    new_path(Parts {
+        files: opened.files, list: opened.list, entries: .Some(merged), base: p.at, adds_entries: true, hides_base: hides_base,
         index_time: rt.clock.elapsed(start),
     })
 }
@@ -210,15 +199,11 @@ pub fn not_layered() -> failures.Failure needs { arena.Memory } {
     failures.Failure { kind: .Layered, ..failures.Failure.of("class path entries can't be layered") }
 }
 
-/// A class path of this one's classes, to add sources to that this one doesn't see.
-/// Closing it doesn't close this one, and it counts only what it reads itself.
-pub fn PathPtr.Overlay(p: PathPtr) -> PathPtr needs { arena.Memory } { new_path(Path { base: p }) }
-
 /// Adds classes of source files, which hide those of the same names. The last one of
 /// several with a name counts. Call it before others use the class path.
-pub fn PathPtr.AddSources(p: PathPtr, added: arena.Row<Source>) needs { arena.Memory } {
-    let path = p.get()
-    let sources = path.sources.clipped().with_all(added)
+pub fn Path.add_sources(p: Path, added: arena.Row<Source>) needs { arena.Memory } {
+    let .Some(at) = p.at else { return }
+    let sources = at.get().sources.clipped().with_all(added)
     let c = Collector.new()
     for i in 0i64..sources.len() {
         // The names of a module's sources are never that long.
@@ -228,18 +213,18 @@ pub fn PathPtr.AddSources(p: PathPtr, added: arena.Row<Source>) needs { arena.Me
         }
         let _ = c.class(name, .Source { number: i.to_u32() })
     }
-    let f = rt.Frozen.new()
-    let entry = Entry { index: c.index().keep(f), last_counts: true }
-    p.set(Path { sources: sources, source_index: keep_entries([entry], f), ..path })
+    let index = keep_entries([Entry { index: c.index().keep(), last_counts: true }])
+    at.set(Parts { sources: sources, source_index: .Some(index), ..at.get() })
 }
 
 /// Gives the files of this class path's own entries back, not its base's. The store
 /// keeps those that others use, and some more. Closing it again does nothing.
-pub fn PathPtr.Close(p: PathPtr) needs { arena.Memory } {
-    let path = p.get()
-    p.set(Path { files: arena.Row<rt.Ptr<StoredFile>> {}, ..path })
-    release_all(path.files)
+pub fn Path.close(p: Path) needs { arena.Memory } {
+    let .Some(at) = p.at else { return }
+    let parts = at.get()
+    at.set(Parts { files: arena.Row<arena.Ref<StoredFile>> {}, ..parts })
+    release_all(parts.files)
 }
 
 /// How long opening it took, in nanoseconds.
-pub fn PathPtr.IndexTime(p: PathPtr) -> i64 needs { arena.Memory } { p.get().index_time }
+pub fn Path.index_time(p: Path) -> i64 needs { arena.Memory } { p.parts().index_time }

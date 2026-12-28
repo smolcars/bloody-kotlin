@@ -1,0 +1,112 @@
+// CASE: values and accessors
+// NAMES:
+val String.a = 1
+val String.b: Int = 1
+var String.c = 1
+val String.d: Int
+var String.e: Int get() = 1
+var String.f: Int set(value) {}
+val String.g: Int = 1
+    get() = 2
+var String.h: Int = 1
+    get() = 2
+    set(value) {}
+lateinit var String.i: String
+lateinit val String.j: String
+lateinit var String.k: String get() = ""
+val String.l get() { return 1 }
+val Missing.m = 1
+fun use() = "".a + "".b + "".c + "".d + "".e + "".f + "".g + "".h
+
+// CASE: type parameters
+// NAMES:
+val <T> String.a: Int get() = 1
+val <T, R : T> R.b: Int get() = 1
+val <T, R : List<T>> R.c: Int get() = 1
+val <T, R> Map<T, String>.d: Int get() = 1
+val <T, T> T.e: Int get() = 1
+val <T> Missing<T>.f: Int get() = 1
+val <reified T> T.g: Int get() = 1
+inline val <reified T> T.h: Boolean get() = "" is T
+val <reified T> T.i: Boolean inline get() = "" is T
+var <reified T> T.j: Int
+    inline get() = 1
+    set(value) {}
+open class A {
+    open inline val <reified T> T.k: Int get() = 1
+    inline val <reified T, reified R> Map<T, R>.l: Boolean get() = "" is T
+}
+
+// CASE: modifiers of functions
+// NAMES:
+infix fun a(x: Int) = x
+infix fun String.b() = 1
+infix fun String.c(vararg x: Int) = 1
+infix fun String.d(x: Int = 1) = x
+infix fun String.e(x: Int, y: Int) = x
+infix val String.f: Int get() = 1
+operator val String.g: Int get() = 1
+external val String.h: Int
+annotation val String.i: Int get() = 1
+infix val j: Int = 1
+class A {
+    infix fun a(x: Int) = x
+    infix fun b() = 1
+    operator infix val String.c: Int get() = 1
+}
+
+// CASE: members
+// NAMES:
+interface I {
+    val String.a: Int
+    val String.b: Int get() = 1
+    var String.c: Int
+    val String.d: Int = 1
+    private val String.e: Int get() = 1
+}
+open class A {
+    open val String.a: Int get() = 1
+    val String.b: Int get() = 1
+    protected open var String.c: Int
+        get() = 1
+        set(value) {}
+    val String.d: Int
+}
+class B : A() {
+    override val String.a: Int get() = 1
+    override val String.b: Int get() = 1
+    val String.c: Int get() = 1
+    override val String.missing: Int get() = 1
+    override val Int.a: Int get() = 1
+}
+class C : A() {
+    val String.a: Int get() = 1
+    override var String.c: Int
+        get() = 1
+        set(value) {}
+}
+abstract class D {
+    abstract val String.a: Int
+    abstract var String.b: Int
+    abstract val String.c: Int get() = 1
+    abstract val String.d: Int = 1
+}
+fun use(c: C) = with(c) { "".c }
+
+// CASE: static accessors
+// NAMES:
+open class A { open val String.a: Int get() = 1 }
+class B {
+    @JvmStatic val String.b: Int get() = 1
+    companion object : A() {
+        @JvmStatic val String.c: Int get() = 1
+        @JvmStatic override val String.a: Int get() = 1
+    }
+}
+object C : A() {
+    @JvmStatic var String.b: Int
+        get() = 1
+        set(value) {}
+    @JvmStatic override val String.a: Int get() = 1
+}
+val o = object { @JvmStatic val String.b: Int get() = 1 }

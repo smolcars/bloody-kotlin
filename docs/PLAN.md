@@ -548,6 +548,8 @@ that returns one. None has a fix planned yet.
   from a friend module. `this.value` works.
 - `if (x.items != null) for (i in x.items)` for a `var items: List<Int>?`. A loop
   reads its range once, so JetBrains' takes the smart cast.
+- `for (s in names) r = s` after `r = ""` for a `var r: String?`: after the loop, `r`
+  can be `null` for ours. A `while` loop works.
 - `try { a += 1 } catch (e: Exception) { a.size }` after `a = listOf(1)` for a
   `var a: List<Int>?`.
 

@@ -160,3 +160,52 @@ fun main() {}
 // FILE: own/P.kt
 private var Int.q get() = 1; private set(v) {}
 private var Int.top get() = 1; set(v) {}
+
+// CASE: private extension functions of the class around a subclass
+open class A(val n: String) {
+    private fun Int.f() = n
+    private fun Int.g(l: List<Int>) = n
+    private fun String.g(l: List<Int>) = "String of $n"
+    inner class In : A("inner") {
+        fun a() = 1.f() + " " + with(1) { f() }
+        fun b() = 1.g(listOf()) + " " + "".g(listOf())
+    }
+    fun o(): Any = object : A("object") { override fun toString() = 1.f() }
+    fun p(b: B) = with(b) { 1.f() }
+}
+class B : A("B")
+interface I { fun Int.h() = "I" }
+open class H { private fun Int.h() = "H" }
+class J : H(), I { fun a() = 1.h() }
+fun main() {
+    println(A("outer").In().a())
+    println(A("outer").In().b())
+    println(A("outer").o())
+    println(A("outer").p(B()))
+    println(J().a())
+}
+
+// CASE: private extensions of superclasses
+// NAMES:
+open class A(val n: String) {
+    private fun Int.f() = n
+    private val Int.p get() = n
+    class Nested : A("nested") {
+        fun a() = 1.f()
+        fun b() = with(1) { f() }
+        fun c(o: A) = with(o) { 1.f() + 1.p }
+        fun d(o: Nested) = with(o) { 1.f() + 1.p }
+        fun e() = 1.p
+        fun g() = Int::p
+        fun h() = with(1) { p }
+        fun i() { 1.p = "" }
+    }
+}
+class Sub : A("sub") {
+    fun a() = 1.f()
+    fun b() = with(1) { f() }
+    fun e() = 1.p
+    fun g() = Int::p
+    fun h() = with(1) { p }
+}
+fun main() {}

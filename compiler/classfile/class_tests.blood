@@ -1,0 +1,178 @@
+/// Tests for a class's constants, its source map and its version.
+namespace classfile
+
+/// The constants as a class file has them, without a table to find them in.
+priv struct Model { bytes: Vec<u8> = [], numbers: Map<Vec<u8>, u16> = Map.new<Vec<u8>, u16>(), next: u16 = 1 }
+
+priv fn Model.add(mut m: Model, move entry: Vec<u8>, count: u16) -> u16 {
+    if m.numbers.get(entry) is .Some(known) { return known }
+    let number = m.next
+    m.bytes.push_bytes(entry)
+    m.numbers.insert(entry, number)
+    m.next += count
+    number
+}
+
+/// A constant with this tag and these pairs of bytes.
+priv fn Model.numbers(mut m: Model, tag: u8, parts: [u16]) -> u16 {
+    let entry: Vec<u8> = [tag]
+    for part in parts { entry.push_u16_be(part) }
+    m.add(move entry, if tag is 5 | 6 { 2 } else { 1 })
+}
+
+priv fn Model.utf8(mut m: Model, word: [u8]) -> u16 {
+    let bytes = jvmstring.encode_modified(word)
+    let entry: Vec<u8> = [1]
+    entry.push_u16_be(bytes.len().to_u16())
+    entry.push_bytes(bytes.view_of())
+    m.add(move entry, 1)
+}
+
+priv fn Model.wide(mut m: Model, tag: u8, bits: u64) -> u16 {
+    m.numbers(tag, [(bits >> 48 & 0xffff).to_u16(), (bits >> 32 & 0xffff).to_u16(), (bits >> 16 & 0xffff).to_u16(), (bits & 0xffff).to_u16()])
+}
+
+priv fn Model.narrow(mut m: Model, tag: u8, bits: u32) -> u16 { m.numbers(tag, [(bits >> 16).to_u16(), (bits & 0xffff).to_u16()]) }
+
+priv fn Model.pair(mut m: Model, name: [u8], descriptor: [u8]) -> u16 {
+    let first = m.utf8(name)
+    m.numbers(12, [first, m.utf8(descriptor)])
+}
+
+/// Numbers that look random, the same ones each time.
+priv struct Chance { state: u64 }
+
+@overflow(wrap)
+priv fn Chance.below(mut c: Chance, count: u64) -> u64 {
+    c.state = c.state * 6364136223846793005 + 1442695040888963407
+    (c.state >> 33) % count
+}
+
+/// Asks a class and its model for the same constant.
+priv fn add_same(mut c: Chance, words: [Vec<u8>], mut p: ConstantPool, mut m: Model) -> bool needs { arena.Memory } {
+    let (a, b, d) = (c.below(words.len()), c.below(words.len()), c.below(words.len()))
+    let small = c.below(40)
+    match c.below(11) {
+        0 | 1 => p.utf8(words[a]) == m.utf8(words[a])
+        2 => { let name = m.utf8(words[a]); p.class(words[a]) == m.numbers(7, [name]) }
+        3 => { let value = m.utf8(words[a]); p.string(words[a]) == m.numbers(8, [value]) }
+        4 => p.int(small.to_i32() - 20) == m.narrow(3, (small.to_i32() - 20).to_u32())
+        5 => p.float(small.to_f32() / 4.0) == m.narrow(4, std.f32.to_bits(small.to_f32() / 4.0))
+        6 => p.long(small.to_i64() << 30) == m.wide(5, small << 30)
+        7 => p.double(small.to_f64() / 8.0) == m.wide(6, std.f64.to_bits(small.to_f64() / 8.0))
+        8 => p.name_and_type(words[a], words[b]) == m.pair(words[a], words[b])
+        _ => {
+            let tag = 9 + c.below(3).to_u8()
+            let name = m.utf8(words[a])
+            let owner = m.numbers(7, [name])
+            let wanted = m.pair(words[b], words[d])
+            let number = match tag {
+                9 => p.field(words[a], words[b], words[d])
+                10 => p.method(words[a], words[b], words[d])
+                _ => p.interface_method(words[a], words[b], words[d])
+            }
+            number == m.numbers(tag, [owner, wanted])
+        }
+    }
+}
+
+/// A class has each constant once, in the order in which they were asked for, and also when its file has been written before.
+priv fn check_all_constants() needs { arena.Memory } {
+    let chance = Chance { state: 1 }
+    for size in [20u64, 3000, 40, 700] {
+        let words: Vec<Vec<u8>> = [std.bytes.of_str(word).to_vec() for word in ["", "a", "java/lang/Object", "<init>", "()V", "p/A$$B", "Lp/A<TT;>.B;", "nul\u{0}", "żółw", "😀"]]
+        words.push(b"\xed\xa0\xbd".to_vec())
+        while words.len() < size { words.push(std.bytes.of_str("w${words.len() % 7}/${words.len()}").to_vec()) }
+        let class = ClassDraft.new(1, bytes_of("p/C"), bytes_of("java/lang/Object"))
+        let m = Model {}
+        for count in [6 * size, 2 * size] {
+            for _ in 0..count {
+                let is_same = false
+                let _ = class.constants.update { p => is_same = add_same(mut chance, words, mut p, mut m); 0u16 }
+                assert is_same
+            }
+            // What the class file names itself.
+            for name in [class.name, class.parent] {
+                let number = m.utf8(name.view())
+                let _ = m.numbers(7, [number])
+            }
+            let file = class.file({ _ => .None }) catch { _ => { assert false; return } }
+            assert file.view_range(10, 10 + m.bytes.len()) == m.bytes && std.bytes.load_u16_be(file.view_of(), 8) == m.next
+            let again = class.file({ _ => .None }) catch { _ => { assert false; return } }
+            assert again.view_of() == file.view_of()
+        }
+    }
+    // Texts that start in the same place are different ones, and the same text in another place is the same one.
+    let p = ConstantPool {}
+    let whole = b"kotlinx/coroutines/channels/BufferedChannel"
+    for _ in 0..2 { for end in 0..whole.len() + 1 { assert p.utf8(whole[0..end]).to_u64() == end + 1 && p.utf8(whole[0..end].to_vec()).to_u64() == end + 1 } }
+}
+
+/// The constants of a multi-file class's part are copied to its facade.
+priv fn check_copied_constants() needs { arena.Memory } {
+    let longest = "x".repeat(65535)
+    let (part, wanted, copied) = (ConstantPool {}, ConstantPool {}, ConstantPool {})
+    let _ = part.utf8(b"another constant")
+    for p in [0u8, 1] {
+        let add: |mut ConstantPool| -> Vec<u16> = { pool => [
+            pool.int(-7), pool.float(1.5), pool.long(1 << 40), pool.double(-2.25), pool.string(b"plain"), pool.string(std.bytes.of_str("żółw \u{0} 😀")), pool.int(0),
+            pool.string(b""), pool.string(std.bytes.of_str(longest))
+        ] }
+        if p == 0 { let _ = add(mut wanted) } else { for number in add(mut part) { assert copied.copy_constant(part, number).is_some() } }
+    }
+    assert copied.bytes.view() == wanted.bytes.view()
+}
+
+/// The lines of functions from other files get lines behind the class's own.
+priv fn check_source_map() needs { arena.Memory } {
+    let main = MappedFile { name: bytes_of("Main.kt"), path: bytes_of("p/MainKt") }
+    let other = MappedFile { name: bytes_of("Other.kt"), path: bytes_of("p/OtherKt") }
+    let class = ClassDraft.new(1, bytes_of("p/MainKt"), bytes_of("java/lang/Object"))
+    let map = LineMap.new(main, 19)
+    assert !map.has_inlined()
+    // The same line for another call is another one, and one of the class's own file too.
+    for (file, line, call, wanted) in [(other, 2203i64, 10i64, 20i64), (other, 2204, 10, 21), (main, 4, 13, 22), (other, 2203, 10, 20), (other, 2203, 11, 23), (other, 0, 10, 0)] {
+        assert map.line_for(file, line, call) == wanted
+    }
+    let written = map.text()
+    assert written.view_of() == b"SMAP\nMain.kt\nKotlin\n*S Kotlin\n*F\n+ 1 Main.kt\np/MainKt\n+ 2 Other.kt\np/OtherKt\n*L\n1#1,19:1\n4#1:22\n2203#2,2:20\n2203#2:23\n*S KotlinDebug\n*F\n+ 1 Main.kt\np/MainKt\n*L\n10#1:20,2\n13#1:22\n11#1:23\n*E\n"
+    let read = LineMap.read(written.view_of()) ?? { assert false; return }
+    assert read.lines() == 19 && read.files.len() == 2 && read.text().view_of() == written.view_of()
+    for (line, name, wanted) in [(3i64, main.name, 3i64), (21, other.name, 2204), (22, main.name, 4), (23, other.name, 2203), (99, main.name, 99)] {
+        let (file, source) = read.resolve(line)
+        assert file.name.same(name) && source == wanted
+    }
+    assert LineMap.read(b"SMAP") is .None
+    // The class file has it as an attribute, which the reader of methods finds, and in an annotation.
+    class.source_file = main.name
+    class.line_map = .Some(arena.Ref.new(map))
+    let file = class.file({ _ => .None }) catch { _ => { assert false; return } }
+    let .Ok(reader) = try method_reader(arena.Bytes.of(file.view_of()).view()) else { assert false; return }
+    let r = reader.get()
+    assert r.source.view() == b"Main.kt" && r.source_debug is .Some(found) && found.view() == written.view_of()
+    assert std.text.from_utf8_lossy(file.view_of()).contains("Lkotlin/jvm/internal/SourceDebugExtension;")
+}
+
+priv fn check_versions() needs { arena.Memory } {
+    for (target, wanted) in [("", 52u16), ("1.8", 52), ("9", 53), ("11", 55), ("17", 61), ("25", 69), ("28", 72)] { assert target_major(std.bytes.of_str(target)) == .Some(wanted) }
+    for target in ["8", "1.7", "29", "011", "+9", "17.0", "x"] { assert target_major(std.bytes.of_str(target)) is .None }
+    assert target_name(52) == "1.8" && target_name(55) == "11" && target_name(65) == "21"
+    let class = ClassDraft.new(33, bytes_of("C"), bytes_of("java/lang/Object"))
+    let file = arena.Bytes.of((class.file({ _ => .None }) catch { _ => { assert false; return } }).view_of())
+    let changed = with_major(file, 61)
+    assert major_of(file.view()) == 52 && major_of(changed.view()) == 61 && major_of(b"\x01\x02") == 0
+    // A class file of another version, such as a library's copied one, keeps it.
+    assert major_of(with_major(changed, 55).view()) == 61
+}
+
+test "a class's constants, source map and version" {
+    provide { std.Unsafe, rt.C } {
+        let t = rt.boot([], 0)
+        provide { rt.Thread.Live(t) } {
+            check_all_constants()
+            check_copied_constants()
+            check_source_map()
+            check_versions()
+        }
+    }
+}

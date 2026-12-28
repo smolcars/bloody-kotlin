@@ -162,6 +162,7 @@ fun top(): Nested? = null
 private fun priv(): Nested? = null
 // CASE: smart cast to an invisible type
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 // FILE: foo/PackagePrivateInterface.java
 package foo;
 interface PackagePrivateInterface {
@@ -222,6 +223,7 @@ class K : I
 fun t() { val i = I { it.length > 0 } }
 // CASE: nested class and static method
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 // FILE: W.java
 public class W {
     public static class E {

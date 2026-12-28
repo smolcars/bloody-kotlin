@@ -792,6 +792,12 @@ that returns one. None has a fix planned yet.
 - A type that needs an opt-in isn't reported where it is an inferred type
   argument, as for `l.forEach { }` on a list of that type.
 
+**Other order of messages**
+
+- Ours prints all warnings before the errors, and the common sources first.
+  JetBrains' sorts all messages by place, and the files by path. The cases with
+  `OTHER ORDER` name the reason.
+
 **Repeated warnings**
 
 - In a loop over the program's own map class whose `entries` has a type that

@@ -413,6 +413,8 @@ that returns one. None has a fix planned yet.
   local function itself and on those in it, not on a function or file around it.
 - An object in a member of a value class: `enclosingMethod` of its class throws an
   `InternalError`, as it names the member without `-impl`.
+- The same goes for an object or a class in a local function of a lambda that is
+  copied into an object: it names a method of the class around the lambda.
 - Objects in default values and `this(...)` have no enclosing constructor or
   function in reflection, and one in a companion's initializer has the companion
   as its enclosing class where JetBrains' has the class around it.

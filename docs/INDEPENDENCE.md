@@ -22,7 +22,7 @@ remain in history.
 | Numeric literals and diagnostics | [numeric](../compiler/numeric) spells floats as Java and kotlinc's plugins do and reads Java's hexadecimal ones. The rest is in std. [numbers](../rt/numbers) has the JVM's NaN and remainder. |
 | Quotes in messages | [display](../compiler/display) puts text in quotes and knows which characters are printable. |
 | Value-class method names | [types](../compiler/types/mangled.blood) hashes the signature and encodes five bytes of the hash. |
-| Unicode and text I/O | [text](../compiler/text) owns writers. [Unicode](../compiler/text/unicode) defines identifier categories, whitespace, case mapping and simple folding. [Byte operations](../rt/arena/text.blood) work on texts in the arena. |
+| Unicode and text I/O | [text](../compiler/text) owns writers. [Unicode](../compiler/text/unicode) defines identifier categories, whitespace and case mapping. [Byte operations](../rt/arena/text.blood) work on texts in the arena. |
 | Test selection | The [runner](../compiler/harness/runner.blood) checks literal name filters separately. |
 | Input | [Scanning](../rt/arena/scan.blood) and [UTF-8](../rt/utf8.blood) operate on borrowed bytes. |
 | Errors | [failures](../compiler/failures) owns messages, joined errors and typed lookup. |

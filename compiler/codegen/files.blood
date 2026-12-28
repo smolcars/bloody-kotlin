@@ -1,0 +1,192 @@
+/// Writes all the classes of a source file: this is where the driver starts codegen.
+namespace codegen
+
+/// The classes that files declare, also those in others, by name.
+pub fn ProgramClasses(files: arena.Row<syntax.FilePtr>) -> arena.Table<arena.Bytes, syntax.ClassDeclPtr> needs { arena.Memory } {
+    let found = arena.Table.new<arena.Bytes, syntax.ClassDeclPtr>()
+    for file in files.view() { add_classes(found, file.Decls().view()) }
+    found
+}
+
+priv fn add_classes(found: arena.Table<arena.Bytes, syntax.ClassDeclPtr>, declarations: [syntax.Node]) needs { arena.Memory } {
+    for d in declarations {
+        let .ClassDecl(class) = syntax.node(d) else { continue }
+        if class.Sym().is_nil() { continue }
+        found.set(class.Sym().Name(), class)
+        add_classes(found, class.Members().view())
+    }
+}
+
+/// Where the error goes if the compiler itself fails on a file, and what the worker does then instead of returning.
+@derive(Copy)
+pub struct Crash { failure: arena.Ref<Option<failures.Failure>>, after: parallel.Work }
+
+@derive(Copy)
+pub struct Attempt { gen: codegen.GenPtr, crash: codegen.Crash }
+
+/// A worker's last call, after a panic: it reports the file and gives back the locks that others wait for.
+pub fn failed(work: rt.Ptr<Attempt>) needs { arena.Memory } {
+    let attempt = work.get()
+    let g = attempt.gen
+    g.shared().releaseInline()
+    rt.release_locks()
+    let text = Vec.new<u8>()
+    text.push_bytes(std.bytes.of_str("${g.file().Path().to_str()}: code generation failed: "))
+    text.push_bytes(rt.panic_text().view())
+    if !environment.get(arena.text("KC_PANIC")).is_empty() {
+        text.push('\n')
+        text.push_bytes(rt.stack_bytes().view())
+    }
+    attempt.crash.failure.set(.Some(failures.Failure.joined([text])))
+    attempt.crash.after.run()
+}
+
+/// Writes the classes of a file: one for its functions and properties outside of classes, and those that it declares or needs.
+pub fn GenerateFile(f: syntax.FilePtr, options: codegen.Options, crash: codegen.Crash) -> arena.Row<codegen.Output> needs { arena.Memory } {
+    let opts = options
+    if opts.Module.is_empty() { opts.Module = arena.text("main") }
+    if opts.Cache.is_nil() { opts.Cache = CachePtr.new_(Cache {}) }
+    let g = newGen(f, opts)
+    parallel.on_panic(.GenerationFailed(rt.Ptr.new<Attempt>(Attempt { gen: g, crash })))
+    let out: Vec<Output> = []
+    let facade = g.write_facade()
+    if !facade.is_nil() {
+        g.shared().classes().set(facade.Name(), facade)
+        // That of a multi-file class needs its parts.
+        out.push(Output { Name: facade.Name(), Part: if f.Part().is_empty() { classfile.ClassPtr {} } else { facade } })
+    }
+    for d in f.Decls().view() { if syntax.node(d) is .ClassDecl(class) { g.write_classes(class, mut out) } }
+    // Copies of inline functions in other files rename the classes of their object expressions.
+    let is_shared = f.Anon().view().any({ d => !d.InlineFun().is_nil() })
+    if is_shared { g.shared().lockInline() }
+    g.anonClasses(mut out)
+    for name in g.shared().later().view() { out.push(Output { Name: name }) }
+    g.finishSingletons(mut out)
+    for name in g.write_when_mappings() { out.push(Output { Name: name }) }
+    g.write_accessors()
+    g.write_nesting()
+    g.nest_when_mappings()
+    g.write_metadata()
+    let all = arena.Row.of<Output>(g.with_files(out)).with_all(g.shared().extra())
+    if is_shared { g.shared().unlockInline() }
+    rt.on_panic(0)
+    all
+}
+
+/// The classes with their class files. One can be there twice, as those of object expressions in inline functions.
+priv fn GenPtr.with_files(g: codegen.GenPtr, classes: [Output]) -> Vec<Output> needs { arena.Memory } {
+    let written = arena.Table.new<arena.Bytes, arena.Row<u8>>()
+    let all: Vec<Output> = []
+    for class in classes {
+        let c = g.shared().classes().get(class.Name)
+        if !c.is_nil() && !written.has(class.Name) { written.set(class.Name, c.BytesWith({ name => g.shared().nested_entry(name) })) }
+        all.push(Output { Bytes: written.get(class.Name), ..class })
+    }
+    all
+}
+
+/// A generator for a file.
+pub fn newGen(f: syntax.FilePtr, opts: codegen.Options) -> codegen.GenPtr needs { arena.Memory } {
+    GenPtr.new_(Gen {
+        file: f,
+        shared: FileStatePtr.new_(FileState {
+            opts,
+            file: f,
+            slots: arena.Table.new<types.VarSymPtr, i64>(),
+            localMethods: arena.Table.new<syntax.LocalFunPtr, codegen.LocalMethod>(),
+            inlinedAs: arena.Table.new<syntax.LambdaPtr, bool>(),
+            count: arena.Table.new<arena.Bytes, i64>(),
+            classes: arena.Table.new<arena.Bytes, classfile.ClassPtr>(),
+            access: arena.Table.new<types.VarSymPtr, u8>(),
+            cp: arena.Table.new<types.VarSymPtr, u8>(),
+            annotated: arena.Table.new<types.VarSymPtr, [arena.Bytes; 2]>(),
+            markers: arena.Table.new<types.FunSymPtr, u8>(),
+            impls: arena.Table.new<types.ClassSymPtr, classfile.ClassPtr>(),
+            begun: arena.Table.new<types.ClassSymPtr, classfile.ClassPtr>(),
+            accessors: arena.Table.new<arena.Bytes, codegen.Accessor>(),
+            companions: arena.Table.new<types.ClassSymPtr, bool>(),
+            outers: arena.Table.new<types.ClassSymPtr, bool>(),
+            stabilities: arena.Table.new<types.Type, codegen.Stability>(),
+            stableInits: arena.Table.new<syntax.ClassDeclPtr, bool>(),
+        }),
+    })
+}
+
+/// Writes the class for a file's functions and properties outside of classes, if it has one. A file with only type aliases has it for its metadata.
+priv fn GenPtr.write_facade(g: codegen.GenPtr) -> classfile.ClassPtr needs { arena.Memory } {
+    let file = g.file()
+    if !file.HasFacade() { return classfile.ClassPtr {} }
+    // The facade of a multi-file class calls the parts.
+    let visibility = if file.Part().is_empty() { jvm.ACC_PUBLIC } else { jvm.ACC_SYNTHETIC }
+    let c = g.new_class(visibility | jvm.ACC_FINAL | jvm.ACC_SUPER, file.Class().view())
+    g.set_cls(c)
+    g.set_owner(types.ClassSymPtr {})
+    write_annotations(.Class(c), file.Annotations().view(), Placement { site: .File })
+    let functions: Vec<syntax.FunDeclPtr> = []
+    let properties: Vec<syntax.PropDeclPtr> = []
+    for d in file.Decls().view() {
+        match syntax.node(d) {
+            .FunDecl(f) => functions.push(f)
+            .PropDecl(p) => properties.push(p)
+            .TypeAliasDecl(a) => g.write_property_annotations(
+                c, types.VarSymPtr {}, a.Name().view(), .None, a.Annotations().view(), UNTARGETED, annotations_access(a.Visibility()),
+            )
+            _ => {}
+        }
+    }
+    let access = jvm.ACC_PUBLIC | jvm.ACC_STATIC | jvm.ACC_FINAL
+    let initialized = g.write_static_properties(c, properties, access) { _ => c }
+    if !initialized.is_empty() || file.KProps().len() > 0 { g.write_facade_initializer(initialized) }
+    for f in functions {
+        g.write_static_function(f, access)
+        if !f.Entry().is_empty() { g.suspendMain(f) } else if is_main_without_arguments(f) { g.write_main() }
+    }
+    c
+}
+
+/// Writes the static initializer of the file's class.
+priv fn GenPtr.write_facade_initializer(g: codegen.GenPtr, properties: [syntax.PropDeclPtr]) needs { arena.Memory } {
+    g.begin(jvm.ACC_STATIC, "<clinit>", "()V")
+    g.set_prefix(arena.text("_clinit_$$lambda"))
+    g.set_retType(types.UnitType)
+    g.write_property_references(g.file().KProps().view())
+    for p in properties {
+        // As with kotlinc, which keeps the empty initializer.
+        if is_default_value(p.Sym(), p.Init()) { continue }
+        let t = types.FieldType(p.Sym())
+        g.line(p.P())
+        g.inferredAs(p.Init(), t, p.Type().is_nil())
+        g.put_static(g.file().Class().view(), p.Name().view(), desc(t).view())
+    }
+    g.op(jvm.RETURN)
+    g.check()
+}
+
+/// Whether a function is `fun main()`, for which the JVM needs a `main(String[])`.
+priv fn is_main_without_arguments(d: syntax.FunDeclPtr) -> bool needs { arena.Memory } {
+    let f = d.Sym()
+    d.Name().is("main") && d.Recv().is_nil() && d.Params().len() == 0 && f.Ret_kind() == .Unit && !f.Suspend()
+}
+
+priv fn GenPtr.write_main(g: codegen.GenPtr) needs { arena.Memory } {
+    g.begin(jvm.ACC_PUBLIC | jvm.ACC_STATIC | jvm.ACC_SYNTHETIC, "main", "([Ljava/lang/String;)V")
+    g.name_local(g.new_local("[Ljava/lang/String;"), "args")
+    g.call_static(g.file().Class().view(), "main", "()V")
+    g.op(jvm.RETURN)
+    g.check()
+}
+
+/// A class of the file with this superclass.
+pub fn GenPtr.newClass(g: codegen.GenPtr, access: u16, name: arena.Bytes, super: arena.Bytes) -> classfile.ClassPtr needs { arena.Memory } {
+    let c = classfile.NewClass(access, name, super)
+    c.set_file(g.shared())
+    c.set_InlineScopes(g.shared().opts_InlineScopes())
+    c.set_ParamNames(g.shared().opts_JavaParameters())
+    c
+}
+
+/// The name of the source file, as class files have it.
+fn GenPtr.source_name(g: codegen.GenPtr) -> arena.Bytes needs { arena.Memory } { rt.paths.host().base(g.file().Path()) }
+
+/// What the files of a compile share.
+pub fn GenPtr.cache(g: codegen.GenPtr) -> codegen.CachePtr needs { arena.Memory } { g.shared().opts_Cache() }

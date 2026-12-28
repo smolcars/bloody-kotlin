@@ -222,6 +222,13 @@ that returns one. None has a fix planned yet.
 
 **Different results at run time**
 
+- A public inline function's object with a private property that holds another
+  object, and a lambda that reads it and is called in place: `object { private val
+  o = object {}; fun f() = { "$o${b()}" }() }` for a `crossinline b`. If we compiled
+  the library, a caller that JetBrains' compiled ends in a `NoSuchMethodError`.
+- `f()` in an inner class calls the outer class's `f` where JetBrains' calls a
+  property `f` of a superclass's companion, or one that is smart cast to a function
+  type from another: `if (f is Function0<*>) f()` for an `Any`.
 - Two classes whose names differ only in case overwrite each other on a disk that
   ignores case, as on macOS.
 - A public inline function that calls an inline member of its own object, which
@@ -463,6 +470,9 @@ that returns one. None has a fix planned yet.
 
 **Refused, but valid**
 
+- `when (x) { !is Int, !in 1..9 -> ... }`: the later conditions of a branch don't know
+  the smart cast of those before.
+- `run(::f)` with a member `f` of the class around it, as `T.run` is chosen.
 - Compose: a `try` around an object whose initializer declares a local `val m by D()` with
   a composable `getValue` and never reads `m`.
 - A contract's `callsInPlace(f, EXACTLY_ONCE)` with

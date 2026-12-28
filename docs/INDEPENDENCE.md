@@ -111,6 +111,7 @@ python3 -m unittest discover -s tools
 python3 -m unittest discover -s tools/apps
 (cd tools/proof && blood check && blood test && blood build -o "$BLOODY_KOTLIN_WORK/bin/proof")
 export PATH="$BLOODY_KOTLIN_WORK/bin:$PATH"
+proof check-sources
 proof build
 python3 tools/compare_cases.py
 python3 tools/compare_programs.py

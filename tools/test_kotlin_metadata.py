@@ -46,6 +46,17 @@ class Metadata(unittest.TestCase):
         generic = field(4, field(1, 0) + field(2, 6)) + field(2, 2) + field(3, field(7, 0))
         self.assertEqual(parts(names, field(3, generic)), [("function", "(name f, result (parameter T), signature ()?, type parameter (id 0, name T))")])
 
+    def test_the_order_of_arguments_and_supertypes_matters(self):
+        def map_of(*classes):
+            return field(6, 4) + b"".join(field(2, field(2, field(6, name))) for name in classes)
+        names = ["kotlin/Int", "kotlin/String", "f", "()V", "kotlin/collections/Map"]
+        one, other = (parts(names, field(3, field(2, 2) + field(3, map_of(*classes)))) for classes in ((0, 1), (1, 0)))
+        self.assertEqual(one, [("function", "(name f, result (argument (type (class kotlin/Int)), argument (type (class kotlin/String)), class kotlin/collections/Map), signature ()Ljava/util/Map;)")])
+        self.assertNotEqual(one, other)
+        of_class = {**package(names, field(3, 2), field(6, self.STRING), field(6, self.INT)), "k": (b"\0\0\0\1",)}
+        self.assertEqual([part for part in kotlin_metadata.read(of_class) if part[0] != "metadata"],
+                         [("name", "f"), ("supertype 1", "(class kotlin/String)"), ("supertype 2", "(class kotlin/Int)")])
+
     def test_what_has_no_name_is_shown(self):
         self.assertEqual(parts(["f"], field(9, b"\1\2"), field(3, field(2, 0) + field(29, 5)))[0], ("field 9", "0102"))
         self.assertIn(("function", "(field 29 5, name f, signature ()V)"), parts(["f"], field(3, field(2, 0) + field(29, 5))))

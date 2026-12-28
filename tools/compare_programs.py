@@ -261,10 +261,7 @@ class Checker:
         for start, jar in (("stdlibReflect", self.reflect), ("stdlibCoroutines", self.coroutines)):
             if path.name.startswith(start):
                 classpath.append(jar)
-        # The paths of common sources start at the folder of all programs.
-        flags = ["-Xcommon-sources=" + ",".join(str(path.parent / name) for name in flag.partition("=")[2].split(","))
-                 if flag.startswith("-Xcommon-sources=") else flag for flag in options(main)]
-        self.build(files, work / "classes", classpath, [*flags, *more])
+        self.build(files, work / "classes", classpath, [*located(options(main), path.parent), *more])
         problems = [p for file in sources(work, ".class") for p in class_problems(file.read_bytes())]
         return problems + compare_output(self.printed(facade(File(main.name, main.read_text())), [work / "classes", *classpath]), out.read_text())
 
@@ -442,7 +439,7 @@ class Checker:
 
     def shape(self, shape, path, known, work):
         files = [path] if path.suffix else [file for end in (".kt", ".java") for file in sources(path, end)]
-        flags, base, compilers = [*options(files[0]), *shape.options], [self.stdlib, self.coroutines], {OURS: self.build, JETBRAINS: self.build_with_jetbrains}
+        flags, base, compilers = located([*options(files[0]), *shape.options], path), [self.stdlib, self.coroutines], {OURS: self.build, JETBRAINS: self.build_with_jetbrains}
         if shape.more:
             (work / "sources").mkdir()
             files = [Path(shutil.copy(file, work / "sources")) for file in files] + [work / "sources" / shape.more[0]]
@@ -475,6 +472,12 @@ class Checker:
         return [f"lenient/{kind}: no program {what}" for kind, seen in self.seen.items()
                 if not names or any(f"lenient/{kind}/".startswith(name) for name in names)
                 for what in ("compiled", "refused", *(["has unreachable code"] if "-Wextra" in LENIENT[kind] else [])) if not seen[what]]
+
+
+def located(flags, folder):
+    """The options, in which the paths of common sources start at a folder."""
+    return ["-Xcommon-sources=" + ",".join(str(folder / name) for name in flag.partition("=")[2].split(",")) if flag.startswith("-Xcommon-sources=") else flag
+            for flag in flags]
 
 
 def known_differences(name):

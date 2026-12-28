@@ -2,6 +2,8 @@
 
 What the tables below don't name is shown by its number, so that nothing is left out.
 """
+from collections import Counter
+
 from classfile import Reader
 
 # A field's name and what it holds: a number, the number of a string or class, or another message. A type can also be
@@ -60,6 +62,8 @@ TYPES, REQUIREMENTS = 30, 32
 TABLES = {"Class": (TYPES, REQUIREMENTS), "Package": (TYPES, REQUIREMENTS), "Function": (TYPES,)}
 # The fields with the type parameters that a declaration adds.
 TYPE_PARAMETERS = {"Class": 5, "Function": 4, "Property": 4, "TypeAlias": 3}
+# The parts of a class that have an order. That of its members doesn't matter.
+ORDERED = {"supertype", "type parameter", "nested", "entry", "sealed subclass", "context receiver"}
 PREDEFINED = [f"kotlin/{name}" for name in """Any Nothing Unit Throwable Number Byte Double Float Int Long Short Boolean Char CharSequence String
     Comparable Enum Array ByteArray DoubleArray FloatArray IntArray LongArray ShortArray BooleanArray CharArray Cloneable Annotation""".split()] + [
     f"kotlin/collections/{name}" for name in """Iterable MutableIterable Collection MutableCollection List MutableList Set MutableSet Map MutableMap
@@ -228,7 +232,9 @@ class Message:
         return str(number)
 
     def text(self, kind, data, more=()):
-        return "(" + ", ".join(sorted([*(f"{name} {text}" for name, text in self.parts(kind, data)), *more])) + ")"
+        """The parts by their names. Those with the same name stay in their order, which matters for arguments and parameters."""
+        named = [*self.parts(kind, data), *(tuple(part.split(" ", 1)) for part in more)]
+        return "(" + ", ".join(f"{name} {text}" for name, text in sorted(named, key=lambda part: part[0])) + ")"
 
 
 def content(texts):
@@ -251,4 +257,7 @@ def read(annotation):
     data = content(annotation["d1"])
     r = Reader(data)
     names = strings(r.bytes(varint(r)), annotation.get("d2", []))
-    yield from Message(names).parts(KINDS[kind], data[r.at:])
+    count = Counter()
+    for name, text in Message(names).parts(KINDS[kind], data[r.at:]):
+        count[name] += 1
+        yield f"{name} {count[name]}" if kind == 1 and name in ORDERED else name, text

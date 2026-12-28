@@ -109,6 +109,9 @@ def content(folder):
 class Same:
     def __init__(self, compiler, root, library):
         self.compiler, self.root, self.library, self.count, self.wrong = compiler, root, library, 0, []
+        # A file system that ignores case keeps the name that a file had first.
+        (root / "case").touch()
+        self.ignores_case = (root / "CASE").exists()
         self.many = str(max(8, os.cpu_count() or 1))
 
     def folder(self):
@@ -136,6 +139,8 @@ class Same:
             self.wrong.append(name)
 
     def same(self, name, got, want):
+        if self.ignores_case:
+            got, want = ((*result[:2], {name.casefold(): data for name, data in result[2].items()}) for result in (got, want))
         for index, what in ((0, "code"), (1, "output")):
             self.check(f"{name}: the {what} is {got[index]!r}, not {want[index]!r}", got[index] == want[index])
         self.check(f"{name}: other files: {sorted(got[2].keys() ^ want[2].keys())}", got[2].keys() == want[2].keys())

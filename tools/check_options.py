@@ -267,13 +267,15 @@ def modules(o, library):
     libraries = []
     for package, word in (("a", "hello"), ("b", "world")):
         names = o.folder(f'package {package}\n\nfun {word}() = "{word}"\n')
-        o.says(f"library {package}", o.run("-module-name", "common", "-cp", library, "-d", "out", *names), 0)
+        # Both have this one, which is one function to call and not two.
+        (o.dir / "same.kt").write_text("package l\n\nfun same() = 1\n")
+        o.says(f"library {package}", o.run("-module-name", "common", "-cp", library, "-d", "out", *names, "same.kt"), 0)
         libraries.append(str(o.dir / "out"))
     path = os.pathsep.join((library, *libraries))
-    names = o.folder('import a.hello\nimport b.world\n\nfun main() {\n    println(hello() + " " + world())\n}\n')
+    names = o.folder('import a.hello\nimport b.world\n\nfun main() {\n    println(hello() + " " + world() + l.same())\n}\n')
     o.says("program", o.run("-cp", path, "-d", "out", *names), 0)
     done = subprocess.run(["java", "-cp", os.pathsep.join(("out", path)), "AKt"], cwd=o.dir, capture_output=True, text=True)
-    o.same("what the program prints", (done.returncode, done.stdout), (0, "hello world\n"))
+    o.same("what the program prints", (done.returncode, done.stdout), (0, "hello world1\n"))
 
 
 def outside(o, library):
@@ -284,7 +286,7 @@ def outside(o, library):
         o.same(f"files outside the folder: {name}", [str(path) for path in found], [])
     for source in ("class `x/../../../evil` {}", "class A { class `/../../../evil` }", "object `x/../../../evil`", "interface `x/../../../evil`",
                    "fun f() { class `x/../../../evil` }", 'enum class E { `x/../../../evil` { override fun toString() = "" } }',
-                   "val x = object { fun `a/../../../../evil`() = { 1 } }", "class `..`", "class `.`", "class `/A`", "class `a//A`", "class `A/`", "class `a/../A`", "class `a\\b`", '@file:JvmName("..")\nfun f() {}',
+                   "val x = object { fun `a/../../../../evil`() = { 1 } }", "class `..`", "class `.`", "class `/A`", "class `a//A`", "class `A/`", "class `a/../A`", "class `a\\b`", *(f'@file:JvmName("{name}")\nfun f() {{}}' for name in ("..", "/A", "a//A", "A/", "a/../A")),
                    '@file:JvmName("a\\\\b")\n@file:JvmMultifileClass\nfun f() {}'):
         # Without the library the compiler doesn't check @JvmName. Then the class writer refuses it.
         for path in ([], ["-cp", library]):

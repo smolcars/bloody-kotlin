@@ -20,6 +20,9 @@ class OfAny : Sink<Int> { fun put(k: Any): Int = 0 }
 interface Numbers<N : Number> { fun put(n: N): Any? = "inherited $n" }
 class OfNumber : Numbers<Int> { fun put(n: Number): Int = 0 }
 
+interface Texts { fun put(s: String): Any? = "inherited $s" }
+class OfNullable : Texts { fun put(s: String?): Int = s?.length ?: -1 }
+
 interface Wide { fun find(ids: List<Int>): Any = "wide" }
 interface Narrow : Wide { override fun find(ids: List<Int>): String = "narrow" }
 open class HasNarrow : Narrow { fun find(ids: List<String>): Int = ids.size }
@@ -39,4 +42,5 @@ fun main() {
     println(Low().find(listOf("a")))
     println(with(Names()) { find(listOf(3)) })
     println("${OfAny().put(1)} ${OfAny().put("s")} ${OfNumber().put(1)} ${OfNumber().put(1.5)}")
+    println("${OfNullable().put("text")} ${OfNullable().put(null)}")
 }

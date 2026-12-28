@@ -6,6 +6,8 @@ fun with(x: MutableList<Any>, f: () -> Unit) { kotlin.io.println("own $x") }
 fun <T> shown(x: T): T = x
 fun listOf(x: MutableList<Any>) = "own $x"
 
+class Box { operator fun <T> get(v: T): MutableList<T> = mutableListOf(v) }
+
 fun lambdas(yes: Boolean, cached: MutableList<String>?) {
     with(if (yes) try { mutableListOf("try") } catch (e: Exception) { mutableListOf("catch") } else mutableListOf("no")) { kotlin.io.println("library") }
     with(if (yes) cached ?: mutableListOf("elvis") else mutableListOf("no")) { kotlin.io.println("library") }
@@ -13,6 +15,10 @@ fun lambdas(yes: Boolean, cached: MutableList<String>?) {
     with(mutableListOf("call")) { kotlin.io.println("library") }
     with(if (yes) mutableListOf("if") else mutableListOf("no")) { kotlin.io.println("library") }
     kotlin.io.println(shown(listOf(if (yes) mutableListOf("argument") else mutableListOf("no"))))
+    with((if (yes) mutableListOf("not null") else mutableListOf("no"))!!) { kotlin.io.println("library") }
+    with(Box()["index"]) { kotlin.io.println("library") }
+    with(Box()["index not null"]!!) { kotlin.io.println("library") }
+    kotlin.io.println(shown(listOf(Box()["index"])))
     with("text") { kotlin.io.println("library $length") }
 }
 

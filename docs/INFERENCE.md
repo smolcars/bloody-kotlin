@@ -1,8 +1,8 @@
 # Type inference
 
 [compiler/infer](../compiler/infer) solves types the way JetBrains' K2 does.
-It is a trial on literals and branches. The compiler doesn't use it yet: the
-old code in [compiler/check](../compiler/check) still decides every type.
+The compiler uses it for literals and branches whose parts have finished
+types. The old code in [compiler/check](../compiler/check) decides the rest.
 
 ## Design
 
@@ -80,27 +80,40 @@ Types live in one arena and equal types have equal IDs. Nothing is on the
 
 ## Boundary with the old checker
 
-The old checker walks the code. For a branching expression it asks
-`Types.operand_mode` what to pass down, checks each operand once and gives
-the results to `Solver.call`. An operand is either a finished type or a call
-that is still open. When the outermost call is done, `declared_type_of` and
-`operands` give the final type of every part.
+The old checker still walks the code and checks each branch once. When it
+finishes the outermost branching expression,
+[branchtypes.blood](../compiler/check/branchtypes.blood) solves the whole tree
+again from the types of its leaves. The answer replaces the types of the tree
+and of its literals. A mismatch that only the new inference sees is an error.
+The value of a statement is dropped, so its tree is only checked for errors.
+A lambda that returns `Unit` passes the `Unit` on to an `if` or `when` that ends it and
+to those that end their branches. One that returns `Any` passes that on, so nothing at
+its end can be wrong.
+An integer literal that is the value of such a branch is an `Int` or a `UInt` already.
 
 | Needed from the old checker | How |
 | --- | --- |
 | Supertypes, variance and bounds | Declared before anything is inferred, as `Types.next_missing` asks for them. Inference never calls the checker back. |
-| Types | Converted on the way in and out. The old checker's own handle is kept beside each ID, so a type that didn't change comes back as the same one. |
+| Types | Converted on the way in and out in [infertypes.blood](../compiler/check/infertypes.blood). A type that didn't change stays the old checker's own. |
 | Lambdas | A lambda that is an argument goes to `Solver.invoke` or `Solver.choose`. Anywhere else it goes to `Solver.lambda_alone`, which gives the call that solves it. In a branch it is then passed on as an operand, and `Solver.uses_unlisted` has to be called before if its body uses `it`, `this` or a context parameter. The same goes for a lambda whose body decides, before `Solver.decide`. What a lambda inside that body uses can be told later, before the body of the inner one is handed over. The body isn't checked again. Before checking a body, `Solver.receivers` says which of its parameters are `this`. If `Solver.choose` finds several functions, `Solver.contest` can ask for the body first, and `Solver.decide` chooses by its values. |
 | Callable references | It lists everything that the name can mean, inner scopes first, as `Target`s, and gives them to `Solver.reference`. That is an operand like a lambda. Where no call takes it, `Solver.reference_alone` solves it. |
-| Smart casts, `when` that isn't exhaustive, `if` without `else` | The old checker decides them, as K2 does outside its solver. |
+| Smart casts, `when` that isn't exhaustive, `if` without `else`, conditions, `return` | The old checker decides them, as K2 does outside its solver. |
 
-The hard part is an operand that is itself a generic call, such as
-`if (c) listOf() else x`. The old checker keeps such a call half solved in
-its own system and finishes it later. Its variables and constraints would
-have to be copied in and the solutions copied back. A lambda inside it can't
-be: it is checked while the call is being solved. Until calls move over, such
-an operand is solved by the old checker first and joined with the finished
-type it gets.
+A tree stays with the old checker when a leaf isn't finished: a generic call, a
+lambda, a callable reference or a collection literal. It also does if a class in it has
+a supertype that the inference has no word for, such as a raw one, and if `s` is a value to
+the right of `s ?:`, where K2 knows that it is `null`. So does an argument that
+a call still infers its type variables from or chooses an overload by, the
+end of a lambda that gives such a variable its type, the
+right operand of an operator that can be overloaded and the left one of `in`. If every
+leaf of such a tree is a number, the inference still says which one it is. The old checker keeps such a call
+half solved in its own system. Its variables and constraints would have to be
+copied in and the solutions copied back, and a lambda is checked while its call
+is being solved.
+
+These trees keep the old rules alive, such as `ownLits` and `unhintLits` in
+`literals.blood`. `tests/cases/literals_beside_a_generic_call.kt` fails without
+them. They can go when calls and lambdas move over.
 
 ## Left out for now
 
@@ -109,62 +122,6 @@ They are refused. Also `@NoInfer`, raw and dynamic types,
 solving a variable by a bound that names it (`T : Comparable<T>`) and warnings
 about empty intersections. Comments marked `shortcut:` name the places in the
 code.
-
-## Compared with the old checker and kotlinc
-
-The test runner can stand in for the compiler. With `INFER_COMPARE` set to an
-existing file it solves every branching expression again from the types of its
-leaves, in [bench/inference](../compiler/bench/inference), and writes both
-answers there. In the compiler itself that call is empty. kotlinc's answers
-come from a plugin that prints the type of every expression.
-
-The sources are 100 generated programs, the 198 small programs with branches,
-68 of the 69 known differences in `tests/generated/known.tsv` and the 7,351
-JetBrains box and diagnostics cases with branches or literals. The counts are
-for outermost expressions, and types only where kotlinc accepts the code.
-
-When every leaf has a finished type of its own:
-
-| | Accepted by kotlinc: new / old accept | Refused by kotlinc: new / old refuse | Types: new / old right |
-| --- | --- | --- | --- |
-| literals | - | - | 5,250 / 5,237 of 5,273 |
-| `if` | 3,484 / 3,484 of 3,484 | 1,650 / 1,651 of 1,656 | 3,450 / 3,205 of 3,455 |
-| `when` | 1,588 / 1,588 of 1,588 | 695 / 708 of 711 | 1,566 / 1,496 of 1,568 |
-| `try` | 837 / 837 of 837 | 613 / 614 of 616 | 826 / 717 of 826 |
-| `?:` | 2,247 / 2,247 of 2,248 | 1,482 / 1,474 of 1,482 | 2,003 / 1,750 of 2,009 |
-| `!!` | 2,681 / 2,681 of 2,681 | 660 / 657 of 660 | 2,645 / 1,806 of 2,665 |
-
-With a generic call, a lambda, a collection literal or an error in a leaf, or
-as a generic call's argument:
-
-| | Accepted by kotlinc: new / old accept | Refused by kotlinc: new / old refuse | Types: new / old right |
-| --- | --- | --- | --- |
-| literals | - | - | 549 / 549 of 707 |
-| `if` | 962 / 975 of 978 | 18 / 29 of 32 | 853 / 839 of 978 |
-| `when` | 287 / 287 of 288 | 11 / 23 of 23 | 257 / 249 of 288 |
-| `try` | 207 / 208 of 208 | 12 / 16 of 16 | 189 / 167 of 208 |
-| `?:` | 585 / 598 of 598 | 10 / 23 of 23 | 511 / 487 of 598 |
-| `!!` | 979 / 995 of 995 | 9 / 12 of 12 | 974 / 966 of 995 |
-
-Every case in the first table that only the old checker gets right was read:
-
-- **Refused code.** None is about the type of a branch. The old checker
-  refuses a `when` condition, a missing `else`, another `return` or the call
-  around the expression, and it goes on doing so.
-- **`*(args ?: null)`** for a Java vararg is accepted by the caller.
-- **Types.** The old checker hands over the wrong type of `p` in `p ?: p`,
-  whose right side only runs when `p` is null (3). It says a lambda's result
-  has an expected type where the call still infers it (4). In the other 4 the
-  declared type is invalid or kotlinc reads `x += null!!` as an operator first.
-
-The old checker accepts 21 generated expressions that mix signed and unsigned
-literals, such as `if (c) 1 else 300u`. kotlinc and the new engine refuse them.
-For `val x: String = null!!` and others the old checker gives `Nothing`, or
-another type than the expected one that kotlinc keeps.
-
-All 68 known differences have a generic call. In 3 of them only the new engine
-gets every branch right, in 24 both do and the bug is in the call, and 41 stay
-wrong until calls, overloads and lambdas are solved in the same system.
 
 ## Known differences from K2
 
@@ -230,6 +187,36 @@ The old checker refuses these as well, so they don't stop working:
   the comparison that kotlinc accepts and that don't use an input, the engine refuses 4
   for that reason.
 - The 141 calls in it that read an `Int` where a `Long` arrives.
+
+## Still wrong with the old checker's part
+
+Programs where kotlinc disagrees with this compiler, with and without the new
+inference for branches. They come from random trees and from small programs
+written against the rules.
+
+| Program | kotlinc | Here | What it needs |
+| --- | --- | --- | --- |
+| `run { try { when { d -> 1 } } finally { } }` | accepts it | refused, the `when` isn't exhaustive | The step for lambdas: a lambda whose last statement has no value returns `Unit` |
+| `run { if (c) 1u else 300 }` | refuses it | accepted | The step for lambdas: the last expression of a lambda is joined with the call |
+| `if (c) 1u + 2u else 1`, also `1u.plus(2u)` and `1u shl 2` | refuses it | accepted | The step for calls: an operator on unsigned literals keeps an open type |
+| `if (c) 1u * 2u else l` for a `ULong`, also `l ?: (1u + 2u)` | throws a `ClassCastException` | gives a number | The same. Decide then whether to follow kotlinc |
+| `g(if (c) 1u + 2u else 3u)` for a `g(ULong)` | throws a `ClassCastException` | refused | The same |
+| `if (c) l else (if (d) s else (if (e) 1u else 300))` for a `Long` and a `String` | refuses it | accepted | K2's rule for an intersection that isn't below the upper bound, `specialResultForIntersectionType`. Not certain yet |
+| `{ if (c) { (if (d) { f() }) } }` as a `() -> Unit` | wants an `else` | accepted | The step for lambdas: a branch in parentheses is used as a value |
+| `{ (if (c) 1u else 1) ?: s }` as a `() -> Unit`, for a `String` | refuses it | accepted | The step for lambdas: the left side of a last `?:` is joined with the right one |
+| `pick(1!!)` for a `pick(Long?)` and a `pick(String?)`, also `maxOf(l, 1!!)` | takes a `Long` | refused, no candidate takes an `Int` | The step for overloads: an argument stays an open literal until the function is chosen |
+| `sum + (if (c) 1!! else l)` for a `plus(Long)` and a `plus(Double)` | takes the `Long` | refused | The same |
+| `i * (try { l!! } catch (e: Exception) { 1!! })` for a `Long?` | gives a `Long` | refused | The step for calls: the operand is inferred with the operator |
+| `val v = id((if (c) null else 1!!) ?: l)` for a `Long` | gives a `Long` | gives an `Int` | The step for calls. With an `Any?` expected it is an `Int`, and the place that types the argument doesn't know |
+| `ul + (if (c) 1u!! else ul)` for a `ULong`, also `<`, `+=` and `1u!! ?: ul` | gives a `ULong` | refused | The step for calls: an unsigned literal before a `!!` stays open too |
+| `(n ?: 1)!! in l downTo 0` for an `Int?` and a `Long`, also `i in l downTo 0` | refuses it | accepted | The step for calls: the `contains` of any `Iterable` takes only its elements |
+| `a ?: ((if (c) l else -(-2147483648)) ?: emptyList())` where the branches of `a` are lists of two types | refuses it | accepted. The old checker refused it for another reason, as its literal was an `Int` | The step for calls: `emptyList` is inferred with both `?:` |
+| `i < (id(4) ?: -(-2147483648))!!`, a generic call beside this literal before a `!!` | compares with a `Long` | refused. The old checker read the literal as the `Int` -2147483648 | The step for calls: the call is inferred with the literal |
+| `() -> Any` as `{ if (c) { if (d) 1 else 2u } else { if (d) 3 } }`, also `{ if (c) 1u else if (d) 300 }` | gives a value or a `Unit` | refused | The step for lambdas: a branch without a value gives a `Unit` |
+| `Callable<Any> { if (c) { if (d) 1u else 300 } }` | refuses it | accepted | The step for lambdas: the type argument that is written doesn't reach the lambda as an expected type |
+| `fun <T> made(v: T): List<() -> String> = listOf(object : () -> String { override fun invoke() = "$v" }, { "b" })` | accepts it | refused, a type mismatch | The step for lambdas |
+| `fun f(): Nothing = error(null)` | refuses it | accepted | The step for calls: `null` for an `Any`. May be fixed in the old checker before |
+| `interface A : List<@Composable () -> String>` | refuses the annotation | accepted | Nothing here, a check of annotation targets |
 
 ## Tests
 

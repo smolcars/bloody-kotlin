@@ -308,7 +308,7 @@ the declarations, describes each one to the rules and reports what they return.
 
 ### The checks that follow control flow
 
-Another 47,400 lines of `check` follow control flow, compute constants and handle
+Another 47,700 lines of `check` follow control flow, compute constants and handle
 classes and names inside expressions. They are rewritten the same way, with one
 or more pull requests for each row.
 
@@ -333,8 +333,9 @@ or more pull requests for each row.
 | 17 | In `lambda`: what the last statement gives | 996 | yes |
 | 18 | In `lambda`: the lambda itself, its parameters, anonymous functions and references | 1,213 | yes |
 | 19 | In `lambda`: the check of the inputs, the body and the result type | 785 | yes |
+| 20 | In `lambda`: captures and function types | 252 | yes |
 
-The other 98,600 lines resolve calls, types and expressions or belong to
+The other 98,300 lines resolve calls, types and expressions or belong to
 plugins. Calls and types are part of the new inference, step 2 above. The plugins
 move into packages of their own.
 

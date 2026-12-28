@@ -24,7 +24,7 @@ def compiler_key(checkout):
 
 def newest(artifacts, run):
     """The newest one that this repository made. A fork's could claim anything, except to its own run."""
-    usable = [a for a in artifacts if not a["expired"]
+    usable = [a for a in artifacts if not a["expired"] and a["workflow_run"]
               and (a["workflow_run"]["id"] == run or a["workflow_run"]["head_repository_id"] == a["workflow_run"]["repository_id"])]
     return max(usable, key=lambda a: a["created_at"], default=None)
 

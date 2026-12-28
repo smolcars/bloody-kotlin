@@ -17,7 +17,22 @@ import tempfile
 from record_outputs import SUITES
 
 LISTED, SHOWN, LINES = 300, 40, 40
+KEPT, CLASSES = 100, 10  # Each javap takes a fifth of a second.
+UNFINISHED = "didn't finish"
 SLOW, SECONDS, MEMORY = 1.8, 5, 200
+
+
+def finished(rows):
+    """One row per compile. The first of its two only counts if the process was killed before the second."""
+    begun = None
+    for row in rows:
+        if begun and ("code" not in row or row["id"] != begun["id"]):
+            yield dict(begun, code=UNFINISHED, out="", err="", files={}, cpu=0, peak=0)
+        begun = None if "code" in row else row
+        if begun is None:
+            yield row
+    if begun:
+        yield dict(begun, code=UNFINISHED, out="", err="", files={}, cpu=0, peak=0)
 
 
 class Record:
@@ -25,10 +40,8 @@ class Record:
         self.folder = folder
         self.suites = [suite for suite in SUITES if (folder / f"{suite}.done").exists()]
         self.programs = defaultdict(list)
-        self.cost = {suite: [0, 0] for suite in SUITES}
         for file in sorted(folder.glob("*.jsonl")):
-            for line in file.read_text().splitlines():
-                row = json.loads(line)
+            for row in finished(map(json.loads, file.read_text().splitlines())):
                 if row["suite"] in self.suites:
                     row["data"] = file.with_suffix(".bin")
                     self.programs[row["suite"], row["id"]].append(row)
@@ -60,9 +73,9 @@ def kind(old, new):
     a, b = old["code"], new["code"]
     if a != b:
         if b not in (0, 1):
-            return "crashes now"
+            return "crashes or takes too long now"
         if a not in (0, 1):
-            return "crashed before"
+            return "crashed or took too long before"
         return "accepted now" if b == 0 else "refused now"
     parts = []
     if (old["out"], old["err"]) != (new["out"], new["err"]):
@@ -84,7 +97,10 @@ def disassemble(data, name, scratch):
         return [f"{len(data)} bytes"]
     file = scratch / "A.class"
     file.write_bytes(data)
-    printed = subprocess.run(["javap", "-p", "-c", "-v", file], capture_output=True, text=True, errors="replace").stdout
+    done = subprocess.run(["javap", "-p", "-c", "-v", file], capture_output=True, text=True, errors="replace")
+    if done.returncode:
+        return [f"{len(data)} bytes that javap can't read: {done.stderr.strip()}"]
+    printed = done.stdout
     body = re.split(r"^Constant pool:\n(?:[ ]+#\d+ = .*\n)*", printed, maxsplit=1, flags=re.M)
     lines = [re.sub(r"#\d+(:\d+)?", "#", line).rstrip() for line in "".join(body).splitlines()]
     return [line for line in lines if not re.match(r"Classfile |  Last modified|  SHA-256|  Compiled from", line)]
@@ -95,11 +111,14 @@ def explain(old_record, new_record, old, new, folder, scratch):
     lines = list(difflib.unified_diff(messages(old), messages(new), "old messages", "new messages", lineterm="", n=0))
     if old["code"] != new["code"]:
         lines.insert(0, f"exit code {old['code']} -> {new['code']}")
-    for name in changed_files(old, new):
+    for i, name in enumerate(changed_files(old, new)):
         sides = [record.read(row, name) for record, row in ((old_record, old), (new_record, new))]
-        texts = [disassemble(data, name, scratch) for data in sides]
-        found = list(difflib.unified_diff(*texts, f"old {name}", f"new {name}", lineterm="", n=2))
-        lines += found or [f"{name}: only the order or the numbers of its constants differ"]
+        if i < CLASSES:
+            texts = [disassemble(data, name, scratch) for data in sides]
+            found = list(difflib.unified_diff(*texts, f"old {name}", f"new {name}", lineterm="", n=2))
+            lines += found or [f"{name}: only the order or the numbers of its constants differ"]
+        else:
+            lines.append(f"{name}: differs too, not disassembled")
         for side, data in zip(("old", "new"), sides):
             if folder and data is not None:
                 target = folder / side / name
@@ -126,7 +145,6 @@ def compare(old, new, names, details=None):
     broken = [suite for suite in SUITES if suite not in suites]
     keys = [{key for key in record.programs if key[0] in suites} for record in (old, new)]
     shared = keys[0] & keys[1]
-    # A program can be compiled more often on one side when the compiler decides how often. Compare it anyway.
     different = [(a, b) for key in sorted(shared) for a, b in zip(old.programs[key], new.programs[key]) if result(a) != result(b)]
     uneven = sum(len(old.programs[key]) != len(new.programs[key]) for key in shared)
     count = sum(min(len(old.programs[key]), len(new.programs[key])) for key in shared)
@@ -137,6 +155,10 @@ def compare(old, new, names, details=None):
         line = "nothing was compared"
     elif not different:
         line += f": {count:,} compiles gave the same class files, messages and exit codes"
+    if uneven:
+        line += f". {uneven} programs were compiled more often on one side"
+    if any(only):
+        line += f". Not compared, because the program is new or changed: {len(only[0])} only in {names[0]}, {len(only[1])} only in {names[1]}"
     if broken:
         line += f". NOT COMPARED, because a side broke or is missing: {', '.join(broken)}"
     report = [f"Compiler output, {names[0]} -> {names[1]}: {line}", ""]
@@ -146,8 +168,6 @@ def compare(old, new, names, details=None):
             report.append(f"**Warning:** {suite} took {cpu:.0f} s of processor time instead of {before[0]:.0f} s.")
         if before and peak > MEMORY and peak > SLOW * before[1]:
             report.append(f"**Warning:** {suite} took up to {peak} MB of memory instead of {before[1]} MB.")
-    if uneven:
-        report.append(f"{uneven} programs were compiled more often on one side.")
     for side, extra in zip(names, only):
         if extra:
             report += [f"Compiled only with {side}, because the program is new or changed: {len(extra)}", "",
@@ -158,12 +178,12 @@ def compare(old, new, names, details=None):
         report += [f"- `{b['name']}`: {kind(a, b)}" + (f", {', '.join(f'`{f}`' for f in changed_files(a, b)[:4])}" if changed_files(a, b) else "")
                    for a, b in different[:LISTED]]
         if len(different) > LISTED:
-            report.append(f"- and {len(different) - LISTED} more, all in the details")
+            report.append(f"- and {len(different) - LISTED} more")
         report.append("")
         with tempfile.TemporaryDirectory() as scratch:
             for i, (a, b) in enumerate(different):
                 folder = details / f"{i:04}-{re.sub(r'[^A-Za-z0-9_.-]+', '-', b['name'])[-100:]}" if details else None
-                if not folder and i >= SHOWN:
+                if i >= (KEPT if folder else SHOWN):
                     break
                 lines = explain(old, new, a, b, folder, Path(scratch))
                 if i < SHOWN:

@@ -19,7 +19,7 @@ import sys
 import tempfile
 import time
 
-from apps.artifacts import COMPILER, ROOT, VERIFIER, verified_origin, workspace
+from apps.artifacts import COMPILER, ROOT, VERIFIER, git, verified_origin, workspace
 from compare_kotlin import BASELINE, REPORTS, compare_reports, pinned_inputs, run_suite
 from compare_outputs import destination, read_tree, text
 from compare_packages import test_environment
@@ -30,13 +30,16 @@ ENDS = {"cases": r"\d+ of \d+ cases match$", "generated": r"\d+ programs in .* k
 SUITES = (*ENDS, "box", "diagnostics")
 
 
-def format_key():
-    """Names what decides which programs run and how they are recorded, apart from the programs themselves."""
+def format_key(commit):
+    """Names the programs of a commit's tests and everything in this checkout that decides how they run and are recorded."""
     h = hashlib.sha256()
-    files = [TOOLS / name for name in ("record_outputs.py", "compare_cases.py", "compare_generated.py", "compare_kotlin.py", "inputs.tsv")]
+    files = [TOOLS / name for name in ("record_outputs.py", "compare_cases.py", "compare_generated.py", "compare_kotlin.py", "compare_outputs.py",
+                                       "CaseWorker.java", "inputs.tsv")]
     for file in [*files, *sorted((ROOT / "compiler/bench/conformance").glob("*.blood"))]:
         h.update(file.name.encode() + b"\0" + hashlib.sha256(file.read_bytes()).digest())
-    return h.hexdigest()[:12]
+    for tests in ("tests/cases", "tests/generated/Prelude.kt"):
+        h.update(git(ROOT, "rev-parse", f"{commit}:{tests}").encode())
+    return h.hexdigest()[:16]
 
 
 def without_temporary_names(value, tmp):
@@ -53,10 +56,25 @@ class Writer:
         self.rows = (folder / f"{name}.jsonl").open("ab", buffering=0)
         self.data = (folder / f"{name}.bin").open("ab")
 
-    def add(self, args, answer, cpu, peak):
-        clean = lambda value: without_temporary_names(value, self.tmp)
+    def clean(self, value):
+        return without_temporary_names(value, self.tmp)
+
+    def write(self, row):
+        self.rows.write(json.dumps(row).encode() + b"\n")
+
+    def begin(self, args):
+        """Write down which program is compiled, which stays the last word if this process gets killed."""
         sources = [Path(arg) for arg in args if arg.endswith((".kt", ".kts", ".java"))]
-        content = [hashlib.sha256(s.read_bytes()).hexdigest() if s.is_file() else None for s in sources]
+        # Everything beside a program's sources belongs to it too, as the library of one of tests/cases.
+        roots = {next((p for p in s.parents if p.name == "src"), s) for s in sources}
+        content = [(self.clean(str(file)), hashlib.sha256(file.read_bytes()).hexdigest())
+                   for root in sorted(roots) for file in (sorted(root.rglob("*")) if root.is_dir() else [root]) if file.is_file()]
+        program = dict(suite=self.suite, name=self.clean(next(map(str, sources), " ".join(args))).removeprefix("$TMP/").removeprefix("tmp/"),
+                       id=hashlib.sha256(json.dumps([[self.clean(arg) for arg in args], content]).encode()).hexdigest())
+        self.write(program)
+        return program
+
+    def end(self, program, args, answer, cpu, peak):
         files = {}
         for name, data in read_tree(destination(args)).items():
             if data is not None:
@@ -65,12 +83,9 @@ class Writer:
                     self.known[sha] = self.data.tell()
                     self.data.write(data)
                 files[name] = [sha, self.known[sha], len(data)]
-        row = dict(suite=self.suite, name=clean(next(map(str, sources), " ".join(args))).removeprefix("$TMP/").removeprefix("tmp/"),
-                   id=hashlib.sha256(json.dumps([[clean(arg) for arg in args], content]).encode()).hexdigest(),
-                   **{key: clean(value) if isinstance(value, str) else value for key, value in answer.items()},
-                   files=files, cpu=round(cpu, 4), peak=peak)
         self.data.flush()
-        self.rows.write(json.dumps(row).encode() + b"\n")
+        self.write(dict(program, **{key: self.clean(value) if isinstance(value, str) else value for key, value in answer.items()},
+                        files=files, cpu=round(cpu, 4), peak=peak))
 
 
 def usage(pid):
@@ -86,20 +101,26 @@ def usage(pid):
 def serve(binary, writer):
     """Pass compiles on to a server and write down each before its answer, after which the caller may end this process."""
     with tempfile.TemporaryFile() as stderr:
-        server = subprocess.Popen([binary, "-serve"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr)
+        server = subprocess.Popen([binary, "-serve"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr,
+                                  preexec_fn=end_with_parent)
         read, used = 0, 0
         for line in sys.stdin.buffer:
             code, reply = None, b""
+            program = writer.begin(json.loads(line)) if line.strip() else None
             try:
                 server.stdin.write(line)
                 server.stdin.flush()
-                if not line.strip():
+                if program is None:
                     continue
                 reply = server.stdout.readline()
             except BrokenPipeError:
                 pass
             cpu, peak = usage(server.pid)
-            answer = json.loads(reply) if reply else {}
+            try:
+                answer = json.loads(reply) if reply else {}
+                seen = dict(code=answer["code"], out=answer["out"]) if reply else None
+            except (ValueError, KeyError, TypeError):
+                answer, seen = {}, dict(code="no valid answer", out=text(reply))
             if not reply or answer.get("exit"):
                 try:
                     server.stdin.close()
@@ -109,8 +130,8 @@ def serve(binary, writer):
             err = os.pread(stderr.fileno(), os.fstat(stderr.fileno()).st_size - read, read)
             read += len(err)
             # Whether the server goes on isn't a result: it may leave to give its memory back.
-            seen = dict(code=answer["code"], out=answer["out"]) if reply else dict(code=f"server ended with {code}", out="")
-            writer.add(json.loads(line), dict(seen, err=text(err)), max(0, cpu - used), peak)
+            seen = seen or dict(code=f"server ended with {code}", out="")
+            writer.end(program, json.loads(line), dict(seen, err=text(err)), max(0, cpu - used), peak)
             used = cpu
             sys.stderr.buffer.write(err)
             sys.stderr.flush()
@@ -123,6 +144,7 @@ def serve(binary, writer):
 
 
 def once(binary, args, writer):
+    program = writer.begin(args)
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
         process = subprocess.Popen([binary, *args], stdout=out, stderr=err, preexec_fn=end_with_parent)
         _, status, use = os.wait4(process.pid, 0)
@@ -131,7 +153,7 @@ def once(binary, args, writer):
         err.seek(0)
         printed, errors = out.read(), err.read()
     peak = use.ru_maxrss // (1024 if sys.platform == "linux" else 1 << 20)
-    writer.add(args, dict(code=code, out=text(printed), err=text(errors)), use.ru_utime + use.ru_stime, peak)
+    writer.end(program, args, dict(code=code, out=text(printed), err=text(errors)), use.ru_utime + use.ru_stime, peak)
     sys.stdout.buffer.write(printed)
     sys.stderr.buffer.write(errors)
     return code if code >= 0 else 128 - code
@@ -170,10 +192,10 @@ def main():
     parser.add_argument("suites", nargs="*", help=f"Among {', '.join(SUITES)} (default: all)")
     parser.add_argument("--compiler", type=Path, help="Another build of our compiler")
     parser.add_argument("--any-result", action="store_true", help="Succeed also when a suite's results are wrong")
-    parser.add_argument("--format", action="store_true", help="Only print the name of the record's format")
+    parser.add_argument("--format", metavar="COMMIT", help="Only print a name for this commit's programs and the way they are recorded")
     args = parser.parse_args()
     if args.format:
-        return print(format_key())
+        return print(format_key(args.format))
     suites = args.suites or SUITES
     if args.folder is None or set(suites) - set(SUITES):
         parser.error(f"Expected a folder and suites among {', '.join(SUITES)}")
@@ -181,8 +203,8 @@ def main():
     binary = args.compiler.resolve(strict=True) if args.compiler else work / "bin" / COMPILER
     if not args.compiler:
         verified_origin(work)
-    if {"box", "diagnostics"} & set(suites):
-        verified_origin(work, VERIFIER)
+        if {"box", "diagnostics"} & set(suites):
+            verified_origin(work, VERIFIER)
     env = test_environment(work)
     folder = args.folder.absolute()
     folder.mkdir(parents=True, exist_ok=True)

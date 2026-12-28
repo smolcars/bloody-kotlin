@@ -96,7 +96,7 @@ class Records(unittest.TestCase):
             record = self.record("left", ["byte", "byte"])
         self.assertEqual(self.answers[0].returncode, 0)
         self.assertEqual(json.loads(self.answers[0].stdout), dict(code=0, out="", exit=True))
-        self.assertEqual(len(next(record.glob("*.jsonl")).read_text().splitlines()), 1)
+        self.assertEqual(len(next(record.glob("*.jsonl")).read_text().splitlines()), 2)
 
     def test_shows_each_kind_of_difference(self):
         programs = ["byte", "refuse", "crash byte", "same"]
@@ -113,6 +113,7 @@ class Records(unittest.TestCase):
     def test_a_changed_program_is_no_difference_but_named(self):
         line, report = self.compare(self.record("old", ["one", "two"]), self.record("new", ["one", "three", "four"]))
         self.assertIn("identical: 1 compiles", line)
+        self.assertIn("1 only in main, 2 only in this", line)
         self.assertIn("Compiled only with main, because the program is new or changed: 1", report)
         self.assertIn("Compiled only with this, because the program is new or changed: 2", report)
 
@@ -120,11 +121,31 @@ class Records(unittest.TestCase):
         line, _ = self.compare(self.record("old", ["one"]), self.record("new", ["one"], done=False))
         self.assertTrue(line.startswith("nothing was compared. NOT COMPARED"))
 
+    def test_a_killed_compile_is_a_difference(self):
+        old, new = self.record("old", ["one", "two"]), self.record("new", ["one", "two"])
+        rows = next(new.glob("*.jsonl"))
+        rows.write_text("".join(rows.read_text().splitlines(keepends=True)[:3]))
+        line, report = self.compare(old, new)
+        self.assertIn("1 of 2 compiles differ", line)
+        self.assertIn("exit code 0 -> didn't finish", report)
+
+    def test_an_invalid_answer_is_recorded(self):
+        record = self.record("old", ["byte"], byte="b")
+        broken = self.root / "broken-compiler"
+        broken.write_text("#!/bin/sh\nread -r line; echo nonsense\n")
+        broken.chmod(0o700)
+        args = json.dumps(["-d", str(self.root / "out"), str(self.root / "A.kt")]) + "\n"
+        done = subprocess.run([sys.executable, record_outputs.__file__, "--stand-in", broken, record, "box", self.tmp, "-serve"],
+                              input=args, capture_output=True, text=True)
+        self.assertEqual(done.stdout, "nonsense\n")
+        codes = [row[0]["code"] for row in compare_records.Record(record).programs.values()]
+        self.assertEqual(codes, [0, "no valid answer"])
+
     def test_warns_when_a_suite_gets_twice_as_slow_or_big(self):
         folders = [self.record(name, ["one"]) for name in ("old", "new", "alike")]
         for folder, cpu, peak in zip(folders, (10, 21, 14), (300, 700, 400)):
             file = next(folder.glob("*.jsonl"))
-            file.write_text(json.dumps(dict(json.loads(file.read_text()), cpu=cpu, peak=peak)) + "\n")
+            file.write_text(json.dumps(dict(json.loads(file.read_text().splitlines()[1]), cpu=cpu, peak=peak)) + "\n")
         report = self.compare(folders[0], folders[1])[1]
         self.assertIn("box took 21 s of processor time instead of 10 s", report)
         self.assertIn("box took up to 700 MB of memory instead of 300 MB", report)

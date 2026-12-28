@@ -248,6 +248,14 @@ that returns one. None has a fix planned yet.
 
 **Different results at run time**
 
+- A library's `inline fun <T> f(b: () -> T) = try { try { b() } finally { close() } }
+  catch (e: IOException) { null }`: if the lambda returns from its caller and
+  `close()` throws, the library's own `catch` and outer `finally` are skipped.
+- `null as T` with a `Comparable` for a reified `T` says "non-null type
+  java.lang.Comparable" where JetBrains' says "kotlin.Comparable".
+- An object in an inline function keeps the function's `T` in its generic
+  superclass, `Base<T>`, where JetBrains' has the caller's type. Only reflection
+  sees it.
 - A branch whose value isn't used can miss a check. With `null` or a value of
   the wrong class, JetBrains' throws and ours goes on. It happens when the call
   ends an `if`, `when` or `try` inside another branch, when it is a generic
@@ -349,6 +357,14 @@ that returns one. None has a fix planned yet.
 
 **Refused, but valid**
 
+- `return` through two `finally` blocks of a library's inline functions that both
+  suspend: "'return' is not allowed here".
+- A `crossinline` and a `noinline` lambda that a library's inline function gives
+  to the same object.
+- A lambda in an inline function's `crossinline` lambda that uses the parameters
+  of both, over two levels: "local 5 is not allocated".
+- `listOf(object : () -> String { ... }, { "b" })` where a `List<() -> String>`
+  is expected.
 - `J.get()!!` at the end of a branch whose value isn't used.
 - `S().N<Byte>()` for an inner class `N<U>` of a Java class: ours drops the type
   argument, so `first()` is an `Any!` and not a `String!`.

@@ -24,15 +24,93 @@ pub fn CodePtr.LiveAt(c: CodePtr, pos: i64, slot: i64) -> bool needs { rt.Go } {
     step < c.live().len() && bitset_has(c.live().at(step), slot)
 }
 
+/// The locals whose values are used later, before each step of the code.
+pub struct Uses {
+    at: Vec<u64>
+    live: jvm.LiveLocals
+}
+
+/// Finds the locals whose values are used later. Unlike for LiveAt, a load that saves a local at
+/// a suspension point isn't a use of its own: what counts is whether the value is used after the
+/// point has resumed. `saves` has the offset of each such load, in order, and that where its
+/// point goes on. Handlers only get exceptions from instructions that can throw: a return behind
+/// a finally block's copy is in the ranges of the handlers around it again.
+pub fn CodePtr.uses(c: CodePtr, saves: [(i64, i64)]) -> Uses needs { rt.Go } {
+    let all = c.guards()
+    let marks: Vec<u64> = [s.1.to_u64() for s in saves]
+    for g in all { for m in [g.start, g.end, g.handler][0..] { marks.push(m) } }
+    for i in 0..c.traces().len() { for t in as_step(c.traces().at(i)).targets { marks.push(t) } }
+    std.slice.sort(mut marks)
+    let steps = Vec.with_capacity<jvm.Step>(c.traces().len().to_u64() + marks.len())
+    // A step for each place that code can come to, so that what can throw there counts.
+    let mark = 0u64
+    for i in 0..c.traces().len() {
+        let t = c.traces().at(i)
+        let at = t.pos.to_u64()
+        while mark < marks.len() && marks[mark] <= at {
+            if marks[mark] < at && (steps.len() == 0 || steps[steps.len() - 1].at < marks[mark]) { steps.push(jvm.Step { at: marks[mark], action: .Branch }) }
+            mark += 1
+        }
+        let k = std.slice.partition_point(saves, { s => s.0 < t.pos })
+        if k < saves.len() && saves[k].0 == t.pos {
+            steps.push(jvm.Step { at: at, action: .Branch, targets: [saves[k].1.to_u64()] })
+        } else { steps.push(as_step(t)) }
+    }
+    let guards: Vec<jvm.Guard> = []
+    for k in 0..steps.len() {
+        let at = steps[k].at
+        let end = if k + 1 < steps.len() { steps[k + 1].at } else { c.r#buf().len().to_u64() }
+        // Nothing comes to the code between a jump and the next step.
+        let throws = if steps[k].action is .Goto | .End { c.r#buf().at(at.to_i64()) == 191 } else { c.can_throw(at.to_i64(), end.to_i64()) }
+        if !throws { continue }
+        for g in all { if g.start <= at && at < g.end { guards.push(jvm.Guard { start: at, end: at + 1, handler: g.handler }) } }
+    }
+    let live = jvm.live_locals(steps, guards)
+    Uses { at: [s.at for s in steps], live: move live }
+}
+
+/// Whether an instruction from one offset to another one can throw.
+priv fn CodePtr.can_throw(c: CodePtr, start: i64, end: i64) -> bool needs { rt.Go } {
+    let at = start
+    while at < end {
+        let size = c.quiet_size(at) ?? { return true }
+        at += size
+    }
+    false
+}
+
+/// The size of the instruction at an offset if it's one that never throws in code of the
+/// compiler: a constant, a load or store, a jump, a return, or the load of an object like Unit.
+priv fn CodePtr.quiet_size(c: CodePtr, at: i64) -> Option<i64> needs { rt.Go } {
+    match c.r#buf().at(at) {
+        op if op <= 15 || op >= 26 && op <= 45 || op >= 59 && op <= 78 || op >= 87 && op <= 95 || op >= 172 && op <= 177 => .Some(1)
+        16 | 18 => .Some(2)
+        op if op >= 21 && op <= 25 || op >= 54 && op <= 58 => .Some(2)
+        17 | 19 | 20 | 132 | 167 | 178 => .Some(3)
+        196 => .Some(if c.r#buf().at(at + 1) == 132 { 6 } else { 4 })
+        _ => .None
+    }
+}
+
+/// Whether the value that a local has at an offset is used later.
+pub fn Uses.after(u: Uses, pos: i64, slot: i64) -> bool {
+    let step = std.slice.partition_point(u.at, { at => at < pos.to_u64() })
+    let (word, bit) = (slot.to_u64() / 64, slot.to_u64() % 64)
+    word < u.live.words && u.live.sets[step * u.live.words + word] >> bit & 1 == 1
+}
+
 /// Finds the locals that are live before each step.
 priv fn CodePtr.find_live(c: CodePtr) needs { rt.Go } {
-    let steps = [as_step(c.traces().at(i)) for i in 0..c.traces().len()]
-    let guards = [as_guard(c.handlers().at(i)) for i in 0..c.handlers().len()]
-    let found = jvm.live_locals(steps, guards)
+    let steps = c.steps()
+    let found = jvm.live_locals(steps, c.guards())
     let words = found.words.to_i64()
     let all = rt.slice_of<u64>(found.sets)
     c.set_live(rt.slice_of<rt.Slice<u64>>([all.sub(i * words, (i + 1) * words) for i in 0..steps.len().to_i64() + 1]))
 }
+
+priv fn CodePtr.steps(c: CodePtr) -> Vec<jvm.Step> needs { rt.Go } { [as_step(c.traces().at(i)) for i in 0..c.traces().len()] }
+
+priv fn CodePtr.guards(c: CodePtr) -> Vec<jvm.Guard> needs { rt.Go } { [as_guard(c.handlers().at(i)) for i in 0..c.handlers().len()] }
 
 priv fn as_step(t: TraceEntry) -> jvm.Step needs { rt.Go } {
     let slot = t.slot.to_u64()

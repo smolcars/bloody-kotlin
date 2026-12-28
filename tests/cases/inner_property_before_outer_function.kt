@@ -57,7 +57,49 @@ class OfLibrary {
     inner class C : OfLib() { fun a() = listOf(s(), t(), u(), n(), g("x"), g(1)) }
     fun obj() = object : OfLib() { fun a() = listOf(s(), t(), u(), n(), g("x"), g(1)) }.a()
 }
+// An extension `invoke` from outside the class comes after the outer function. One of the class or a local one comes before it.
+class V
+class V2
+class V3
+operator fun V.invoke() = "top"
+operator fun String.invoke() = "top"
+open class Base { operator fun V2.invoke() = "base" }
+class Extended {
+    fun f() = "outer"
+    operator fun V3.invoke() = "in outer"
+    inner class A(val f: V) { fun a() = f() }
+    inner class B(val f: V2) : Base() { fun a() = f() }
+    inner class C(val f: V3) { fun a() = f() }
+    inner class D(val f: V3) { operator fun V3.invoke() = "own"; fun a() = f() }
+    inner class E(val f: V) { fun a(): String { operator fun V.invoke(): String { return "local" }; return f() } }
+    inner class F(val f: String) { fun a() = f() + "".run { f() } }
+    fun obj() = object { val f = V(); fun a() = f() }.a()
+}
+// Arguments that don't fit: a spread, one for a type parameter of the class, one whose type arguments are open, and a lambda with declared parameters
+class Fits {
+    fun f(a: Int, vararg b: String) = "outer $a ${b.size}"
+    fun g(b: String) = "outer $b"
+    fun h(t: List<Int>) = "outer $t"
+    fun p(t: Pair<Int, List<Int>>) = "outer $t"
+    fun k(b: (String) -> Int) = "outer ${b("")}"
+    inner class A(val f: (Int, Array<String>) -> String) { fun a() = f(1, *arrayOf("a", "b")); fun b() = f(1, arrayOf("a")) }
+    inner class B<T>(val g: (T) -> String, val t: T) { fun a() = g("s"); fun b() = g(t) }
+    inner class B2<T : Number>(val g: (List<T>) -> String, val t: T) { fun a() = g("s"); fun b() = g(listOf(t)); fun c() = g(listOf()) }
+    inner class C(val h: (String) -> String) { fun a() = h(listOf()); fun b() = h(emptyList()); fun c() = h("s") }
+    inner class C2(val h: (List<String>) -> String) { fun a() = h(listOf()); fun b() = h(mutableListOf("x")) }
+    inner class D(val p: (String) -> String) { fun a() = p(1 to emptyList()) }
+    inner class E(val k: ((Int) -> Int) -> String) { fun a() = k { s: String -> s.length }; fun b() = k { i: Int -> i }; fun c() = k { it }; fun d() = k { a: Any -> 1 } }
+}
+fun fits() {
+    val e = Extended()
+    println(listOf(e.A(V()).a(), e.B(V2()).a(), e.C(V3()).a(), e.D(V3()).a(), e.E(V()).a(), e.F("").a(), e.obj()))
+    val o = Fits()
+    println(listOf(o.A { a, b -> "prop" }.a(), o.A { a, b -> "prop" }.b(), o.B({ "prop" }, 1).a(), o.B({ "prop" }, 1).b()))
+    println(listOf(o.B2({ "prop" }, 1).a(), o.B2({ "prop" }, 1).b(), o.B2({ "prop" }, 1).c(), o.C { "prop" }.a(), o.C { "prop" }.b(), o.C { "prop" }.c()))
+    println(listOf(o.C2 { "prop" }.a(), o.C2 { "prop" }.b(), o.D { "prop" }.a(), o.E { "prop" }.a(), o.E { "prop" }.b(), o.E { "prop" }.c(), o.E { "prop" }.d()))
+}
 fun main() {
+    fits()
     val o = Outer(); val i = o.I({ 4 }, { it * 2 })
   println(listOf(i.a(), i.b(), i.c(), i.d(), i.e(), o.loc(), o.obj(), o.lam { 3 }, o.ext(Outer2()), o.ext3(Outer3())))
   println(listOf(K { 1 }.a(), D { 2 }.a(), R { 3 }.t(), S { 4 }.a(), T().U(Inv()).a(), T().W(1).a()))

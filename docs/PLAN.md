@@ -227,8 +227,13 @@ that returns one. None has a fix planned yet.
   o = object {}; fun f() = { "$o${b()}" }() }` for a `crossinline b`. If we compiled
   the library, a caller that JetBrains' compiled ends in a `NoSuchMethodError`.
 - `f()` in an inner class calls the outer class's `f` where JetBrains' calls a
-  property `f` of a superclass's companion, or one that is smart cast to a function
-  type from another: `if (f is Function0<*>) f()` for an `Any`.
+  property `f` of its own companion, a property or function of a superclass's
+  companion, an extension property `f` of a receiver, or a property that is smart
+  cast to a function type from another: `if (f is Function0<*>) f()` for an `Any`.
+- A copied object of a library that JetBrains' compiled, whose private function or
+  setter writes a field and is inlined there: `VerifyError`.
+- A protected `@JvmStatic` property of a superclass's companion, read in a copied
+  object: `IllegalAccessError`.
 - Two classes whose names differ only in case overwrite each other on a disk that
   ignores case, as on macOS.
 - A public inline function that calls an inline member of its own object, which
@@ -472,6 +477,11 @@ that returns one. None has a fix planned yet.
 
 - `when (x) { !is Int, !in 1..9 -> ... }`: the later conditions of a branch don't know
   the smart cast of those before.
+- `when (x) { is String, !is Int -> 0; else -> x + 1 }`: the later branches don't know
+  that `x` is an `Int`.
+- `in 1..3` in a `when` if a generic `contains` of the program takes the subject.
+- `o?.A<Int>(3)` for an inner class `A`: `unresolved reference`.
+- `::f` where the class has a property `f` and the class around it a function `f`.
 - `run(::f)` with a member `f` of the class around it, as `T.run` is chosen.
 - Compose: a `try` around an object whose initializer declares a local `val m by D()` with
   a composable `getValue` and never reads `m`.

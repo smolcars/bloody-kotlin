@@ -25,7 +25,8 @@ Reject unsupported work explicitly. Never substitute another compiler.
 | Problem | Change here |
 | --- | --- |
 | Kotlin semantics, diagnostics or JVM output | The relevant package under `compiler/` and a regression test |
-| File handles, environment snapshots or child processes | The [host package](compiler/host) |
+| Files and paths | The [disk package](compiler/disk) |
+| Standard streams, environment snapshots or child processes | The [host package](compiler/host) |
 | Text, files, hashing, formatting or other library functions | The owning package in the [source guide](docs/INDEPENDENCE.md) |
 | Memory, strings, maps, slices, threads or host operations | The Blood runtime under `rt/` |
 | Gradle integration and proof of compilation | The hook and audit under `tools/apps/` |

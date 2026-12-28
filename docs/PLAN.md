@@ -96,6 +96,13 @@ each part has one owner:
 | Inference and calls in `check` | most of the rest | After the switch of literals and branches |
 | Code generation: `inline`, `codegen` | 55,000 | After the open fixes |
 
+Speed and memory have no limits per change until then, except that nothing may
+get about twice as slow, run out of memory or get slow with the size of the
+input. A speed pass comes at the end.
+
+[go_left.py](../tools/go_left.py) counts the uses of the Go runtime in each
+package. CI fails when a package gets more of them, unless others lose as many.
+
 ### Mechanical leftovers
 
 | Where | What is left |
@@ -241,9 +248,13 @@ order, from the parts that only read to those that others build on. Rows 11 and
 14 take several pull requests, the others one each. The output stays the same
 first. Wrong positions and texts of a part follow in a small pull request.
 
+The rules themselves go to [compiler/checks](../compiler/checks), which works on
+plain values and can't reach the shared heap. `check` keeps a thin edge: it walks
+the declarations, describes each one to the rules and reports what they return.
+
 | Row | Files | Lines | Done |
 | --- | --- | --- | --- |
-| 1 | `exposed`, `explicitapi`, `exposeboxedsealed` | 1,105 | |
+| 1 | `exposed`, `explicitapi`, `exposeboxedsealed` | 1,105 | yes |
 | 2 | `modifiers`, `javaredecl` | 788 | |
 | 3 | `expectequals`, `expectignore`, `expectdefaults`, `expectannot` | 2,125 | |
 | 4 | `jvmclash`, `jvmsig`, `versionoverload` | 2,008 | |

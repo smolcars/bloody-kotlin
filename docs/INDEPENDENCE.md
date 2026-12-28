@@ -11,6 +11,7 @@ remain in history.
 | --- | --- |
 | Command line and compile requests | [cmd/kc](../compiler/cmd/kc), [options](../compiler/options) and [driver](../compiler/driver) |
 | Syntax, types, checking and lowering | [syntax](../compiler/syntax), [types](../compiler/types), [check](../compiler/check) and [lower](../compiler/lower) |
+| Rules about declarations | [checks](../compiler/checks) has the rules that don't need the shared heap. [check](../compiler/check) describes the declarations to them and reports what they find. |
 | Type inference | [infer](../compiler/infer) is the start of a replacement for the inference in check. Nothing uses it yet. See its [design](INFERENCE.md). |
 | JVM output | [codegen](../compiler/codegen), [classfile](../compiler/classfile) and [inline](../compiler/inline), which copies inline function bodies into their callers |
 | Libraries on the class path | [classpath](../compiler/classpath) indexes JARs and the JDK. [jvm](../compiler/jvm) reads the declarations of class files, and [classfile](../compiler/classfile) hands them to the packages that still use the shared heap. [metadata](../compiler/metadata) reads and writes Kotlin metadata, and [kmeta](../compiler/kmeta) hands it to the packages that still use the shared heap. [javasrc](../compiler/javasrc) reads Java source files. |
@@ -133,9 +134,23 @@ python3 tools/compare_kotlin.py "${KOTLIN_SOURCE:?}"
 python3 tools/compare_packages.py
 ```
 
-[CI](../.github/workflows/ci.yml) runs these for every pull request, the last
-four as jobs of their own, and fails on any difference from the baseline. A
-change that makes a report better also has to update the report.
+[CI](../.github/workflows/ci.yml) runs these for every pull request and fails on any difference from the
+baseline. A change that makes a report better also has to update the report.
+
+CI also answers whether a change alters the output. The job `programs` records
+the exit code, messages and class files of all 19,900 compiles in the three
+program suites and compares them with those of the commit of main that the pull
+request is merged into. Its summary says `identical` or lists what differs, and
+the artifact `output-differences` has the messages and disassembled classes in
+full. A difference doesn't fail the check, because some changes are meant to
+make one. The same works for any two commits that are on GitHub:
+
+```sh
+gh workflow run outputs.yml -f old=main -f new=BRANCH
+```
+
+A record is kept for 14 days under the name of the compiler's sources, so a
+commit is only built and run once.
 
 [compare_generated.py](../tools/compare_generated.py) writes 3,000 random
 statements from a fixed seed, about number literals, branches, overloads and
@@ -157,14 +172,13 @@ Run `python3 tools/compare_packages.py filetree` to check directory
 traversal, wildcard expansion, links, copies, file handles, environment
 snapshots, JVM child processes, ZIP and zlib streams and JSON messages.
 The full run includes these tests in addition to the 23 original packages.
-It also tests interop, sharding and rejection of collection through an
-unrooted caller. A missing dependency that causes another skip fails the
+It also tests interop and sharding. A missing dependency that causes another skip fails the
 comparison. The [frozen results](../tests/baseline) hold each package
 outcome and all eight Kotlin reports. See the [expected skips and known
 differences](BASELINES.md#compiler-tests) and the [app instructions](APPS.md)
 for the fallback, generator and Android tests.
 
-To show that a cleanup changes nothing, keep the older executable and pass
+To compare two builds on your own machine, keep the older executable and pass
 both to [compare_outputs.py](../tools/compare_outputs.py). It runs the Kotlin
 suites and `tests/cases` with a compiler that stands in for the two builds
 and reports every class, message or exit code that differs. It can compile

@@ -1,0 +1,205 @@
+/// The operators `is`, `as` and `as?`.
+namespace codegen
+
+/// What a marker of `reifiedOperationMarker` says about the instruction behind it, in code that copies complete with a type argument.
+priv const MARKS_CAST: i64 = 1
+priv const MARKS_SAFE_CAST: i64 = 2
+priv const MARKS_TEST: i64 = 3
+
+/// The class that values of a type are instances of on the JVM, for a primitive that of its boxes.
+pub fn instanceClass(t: types.Type) -> arena.Bytes needs { arena.Memory } {
+    if types.IsPrimitiveKind(t.kind) { return boxClass(t.kind) }
+    if types.IsValue(types.HeldAs(t)) || t.kind == .Unit { types.ClassName(t) } else { className(desc(t.Nullable())) }
+}
+
+/// Replaces the value on the stack with whether it is an instance of a type. Null is one of a nullable type.
+pub fn GenPtr.instanceOf(g: codegen.GenPtr, value: types.Type, t: types.Type) needs { arena.Memory } {
+    let held = types.HeldAs(value)
+    let (operand, is_marked) = g.typeOperand(t)
+    if g.uncastErased() is .None {
+        if held.IsPrimitive() { g.box(held) } else if types.Unboxed(held) { g.boxValue(held) } else if held.kind == .Unit { g.coerce(held, types.AnyType) }
+    }
+    let class = instanceClass(operand)
+    if is_marked {
+        // The copies test the type argument, with null.
+        g.reifiedMarker(operand, MARKS_TEST)
+        return g.test_class(class.view())
+    }
+    if !types.MayBeNull(operand) { return g.isInstance(operand, class) }
+    let (present, end) = (classfile.Label.new(), classfile.Label.new())
+    g.op(jvm.DUP)
+    g.branch(jvm.IFNONNULL, present)
+    g.op(jvm.POP)
+    g.int(1)
+    g.branch(jvm.GOTO, end)
+    g.place(present)
+    g.isInstance(operand, class)
+    g.place(end)
+}
+
+/// Writes `x as T` or `x as? T`. As with kotlinc a cast to a non-null type throws a NullPointerException for null, and one to a type parameter only casts to
+/// its erased type.
+pub fn GenPtr.r#as(g: codegen.GenPtr, x: syntax.AsPtr) needs { arena.Memory } {
+    g.write_cast(x)
+    // To `T : Int`, whose box is unboxed after the cast.
+    let held = types.HeldAs(x.Target())
+    if x.Target().IsParam() && !x.Safe() && (held.IsPrimitive() || types.Unboxed(held)) { g.unboxHeld(held) }
+}
+
+priv fn GenPtr.write_cast(g: codegen.GenPtr, x: syntax.AsPtr) needs { arena.Memory } {
+    let (target, result, is_safe) = (x.Target(), x.T(), x.Safe())
+    let (operand, is_marked) = g.typeOperand(target)
+    // In a copy of an inline function, values of type `T` are boxed. But null is still no `Int`.
+    let (to, tested) = if !target.IsParam() || operand.IsParam() {
+        (operand, operand)
+    } else if operand.IsPrimitive() {
+        (operand.Nullable(), operand)
+    } else if types.Unboxed(operand) {
+        (types.Boxed(operand), types.Boxed(operand))
+    } else {
+        (operand, operand)
+    }
+    // kotlinc's copies know `T & Any` by `T`, and let null pass if that is an `Int?`.
+    let takes_null = target.is_not_null && target.IsParam() && !operand.IsParam() && types.MayBeNull(g.reify(types.Type { is_not_null: false, ..target }))
+    g.expr(x.X())
+    let from = types.HeldAs(type_of(x.X()))
+    if from.kind == .Unit {
+        g.coerce(from, types.AnyType)
+        from = types.AnyType
+    } else if !(types.IsValue(from) && valueSubtype(from, to)) && g.uncastErased() is .Some(erased) {
+        // As with kotlinc, a generic call's result has only this cast.
+        from = erased
+    }
+    if !is_marked && !takes_null && g.castChecks(x, from, tested) {
+        g.checkCastNotNull(tested)
+        let present = from.NonNull()
+        // Another one is still a box: a Java generic's `Boolean!`, or a `UInt?`.
+        if from.IsPrimitive() || !present.IsPrimitive() && !types.Unboxed(present) { from = present }
+    }
+    if from.IsPrimitive() || types.Unboxed(from) {
+        if types.Type.same(from, to) { return g.coerce(from, result) }
+        if from.IsPrimitive() {
+            g.box(from)
+            from = from.Nullable()
+        } else {
+            g.boxValue(from)
+            from = types.AnyType
+            if types.MayBeNull(type_of(x.X())) { from = from.Nullable() }
+        }
+    }
+    let class = instanceClass(to)
+    if is_marked && is_safe && !g.lam().is_nil() && g.lam().class() {
+        // Those who copy a lambda's class put the type argument in for marked instructions: a test and a cast, as `as?` is for a class.
+        let marked = to
+        marked.is_nullable = false
+        g.cast_or_null(result) { tests =>
+            g.reifiedMarker(marked, if tests { MARKS_TEST } else { MARKS_CAST })
+            if tests { g.test_class(class.view()) } else { g.cast(class.view()) }
+        }
+    } else if is_marked {
+        g.reifiedMarker(to, if is_safe { MARKS_SAFE_CAST } else { MARKS_CAST })
+        g.cast(class.view())
+        if is_safe && types.Unboxed(result) { g.unboxValue(result) }
+    } else if to.IsParam() && (!is_safe || desc(to).is("Ljava/lang/Object;")) {
+        let descriptor = types.BoxedDesc(to)
+        if descriptor.view() != desc(from).view() { g.cast(class_in(descriptor.view())) }
+    } else if is_safe {
+        // As with kotlinc, it tests the erased type of a type parameter.
+        g.cast_or_null(result) { tests => if tests { g.isInstance(to, class) } else { g.cast(class.view()) } }
+    } else {
+        if !g.intrinsicCast(to, class) && to.kind != .Any && class.view() != class_in(desc(from).view()) { g.cast(class.view()) }
+        // `x as Unit` has no value.
+        if to.IsPrimitive() || types.Unboxed(to) { g.unboxLate(to) } else if result.kind == .Unit { g.op(jvm.POP) }
+    }
+}
+
+/// Casts the object on the stack, or replaces it with null if it isn't an instance. `write` writes the test if its argument is true, and otherwise the cast.
+priv fn GenPtr.cast_or_null(g: codegen.GenPtr, result: types.Type, write: bool -> ()) needs { arena.Memory } {
+    let (is_instance, end) = (classfile.Label.new(), joint_of(boxed_type(result)))
+    g.op(jvm.DUP)
+    write(true)
+    g.branch(jvm.IFNE, is_instance)
+    g.op(jvm.POP)
+    g.op(jvm.ACONST_NULL)
+    g.branch(jvm.GOTO, end)
+    g.place(is_instance)
+    write(false)
+    g.place(end)
+    if types.Unboxed(result) { g.unboxValue(result) }
+}
+
+/// Whether a value class is or extends the class of a type: kotlinc doesn't check such a cast.
+pub fn valueSubtype(value: types.Type, t: types.Type) -> bool needs { arena.Memory } {
+    let erased = types.Erase(types.HeldAs(t))
+    erased.kind == .Any || erased.kind == .Class && types.HeldAs(value).class.IsSubclassOf(erased.class)
+}
+
+const TYPE_INTRINSICS: str = "kotlin/jvm/internal/TypeIntrinsics"
+
+/// Replaces the object on the stack with whether it is an instance of a type, whose class on the JVM is `class`.
+pub fn GenPtr.isInstance(g: codegen.GenPtr, t: types.Type, class: arena.Bytes) needs { arena.Memory } {
+    if mutable_collection(t) is .Some(name) {
+        g.call_static(TYPE_INTRINSICS, joined(["is", name]), "(Ljava/lang/Object;)Z")
+    } else if function_arity(t) is .Some(arity) {
+        g.test_arity(arity)
+    } else if t.IsSuspendFunc() {
+        // As with kotlinc, a `SuspendFunction` whose arity counts the continuation.
+        let (other, end) = (classfile.Label.new(), classfile.Label.new())
+        g.op(jvm.DUP)
+        g.test_class("kotlin/coroutines/jvm/internal/SuspendFunction")
+        g.branch(jvm.IFEQ, other)
+        g.test_arity(types.ArgsPtr.Len(t.args))
+        g.branch(jvm.GOTO, end)
+        g.place(other)
+        g.op(jvm.POP)
+        g.int(0)
+        g.place(end)
+    } else {
+        g.test_class(class.view())
+    }
+}
+
+priv fn GenPtr.test_arity(g: codegen.GenPtr, arity: i64) needs { arena.Memory } {
+    g.int(arity.to_i32())
+    g.call_static(TYPE_INTRINSICS, "isFunctionOfArity", "(Ljava/lang/Object;I)Z")
+}
+
+/// Casts the object on the stack if `TypeIntrinsics` has a method for the type, as with kotlinc. Gives whether it did.
+pub fn GenPtr.intrinsicCast(g: codegen.GenPtr, t: types.Type, class: arena.Bytes) -> bool needs { arena.Memory } {
+    if mutable_collection(t) is .Some(name) {
+        g.call_static(TYPE_INTRINSICS, joined(["as", name]), joined(["(Ljava/lang/Object;)L", class.view(), ";"]))
+        return true
+    }
+    let arity = function_arity(t) ?? { return false }
+    g.int(arity.to_i32())
+    g.call_static(TYPE_INTRINSICS, "beforeCheckcastToFunctionOfArity", "(Ljava/lang/Object;I)Ljava/lang/Object;")
+    g.cast(class.view())
+    true
+}
+
+/// Whether `TypeIntrinsics` tests a type.
+pub fn intrinsicType(t: types.Type) -> bool needs { arena.Memory } { t.IsSuspendFunc() || function_arity(t) is .Some(_) || mutable_collection(t) is .Some(_) }
+
+/// What the names of `TypeIntrinsics`' methods for a mutable collection type end with.
+priv fn mutable_collection(t: types.Type) -> Option<str> needs { arena.Memory } {
+    if t.kind != .Class || t.class.ReadOnly().is_nil() { return .None }
+    match t.class.KotlinName().to_str() {
+        "kotlin/collections/MutableIterable" => .Some("MutableIterable")
+        "kotlin/collections/MutableCollection" => .Some("MutableCollection")
+        "kotlin/collections/MutableList" => .Some("MutableList")
+        "kotlin/collections/MutableSet" => .Some("MutableSet")
+        "kotlin/collections/MutableMap" => .Some("MutableMap")
+        "kotlin/collections/MutableMap.MutableEntry" => .Some("MutableMapEntry")
+        "kotlin/collections/MutableIterator" => .Some("MutableIterator")
+        "kotlin/collections/MutableListIterator" => .Some("MutableListIterator")
+        _ => .None
+    }
+}
+
+/// The number of parameters of a function type, for a composable one that of its type on the JVM, with the `Composer` and the ints. As with kotlinc,
+/// `TypeIntrinsics` compares it with that of a `FunctionBase`, too.
+priv fn function_arity(t: types.Type) -> Option<i64> needs { arena.Memory } {
+    if t.kind != .Class || !t.class.Func() || t.class.Suspend() || !t.class.Name().view().starts_with("kotlin/jvm/functions/") { return .None }
+    let count = t.class.TypeParams().len() - 1
+    .Some(if t.class.Composable() { count + 1 + types.ChangedInts(count + 1) } else { count })
+}

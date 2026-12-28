@@ -1,0 +1,370 @@
+/// Whether values of a type are stable, as kotlinc's plugin infers it: whether
+/// `equals` always gives the same answer for two of them, and whether the
+/// composer hears of each change to one.
+namespace plugins.compose
+
+/// A class. The code generator chooses the numbers.
+@derive(Copy, Eq, Hash)
+pub struct ClassId { pub raw: u32 }
+
+/// A type parameter. The code generator chooses the numbers.
+@derive(Copy, Eq, Hash)
+pub struct ParamId { pub raw: u32 }
+
+pub enum Type {
+    /// A primitive type, `String` or `Unit`.
+    Primitive
+    /// A function type that doesn't suspend, or a composable one.
+    Function
+    Param { param: ParamId }
+    Class { class: ClassId, args: Vec<Arg> }
+    /// `Any`, `Nothing`, or a range, whose classes the plugin can't look into.
+    Other
+}
+
+pub enum Arg {
+    Star
+    Of { ty: Type }
+}
+
+pub struct Class {
+    /// As in class files.
+    pub name: str
+    pub annotations: Vec<Annotation>
+    /// None for `Any`.
+    pub super: Option<ClassId>
+    pub interfaces: Vec<ClassId>
+    pub params: Vec<ParamId>
+    pub is_final: bool
+    pub nature: Nature
+    pub origin: Origin
+}
+
+pub struct Annotation {
+    pub class: ClassId
+    /// As in class files.
+    pub name: str
+}
+
+pub enum Nature {
+    /// An enum class or an entry of one, or an object.
+    Constant
+    /// A value class that holds a value of this type.
+    Value { of: Type }
+    Interface
+    Array
+    Plain
+}
+
+/// The classes that decide with this one whether its values are stable.
+pub fn Class.refers_to(c: Class) -> Vec<ClassId> {
+    let classes = c.interfaces.clone()
+    for annotation in c.annotations { classes.push(annotation.class) }
+    if c.super is .Some(super) { classes.push(super) }
+    if c.nature is .Value { of } { of.add_classes(mut classes) }
+    if c.origin is .Here { fields } { for field in fields { field.ty.add_classes(mut classes) } }
+    classes
+}
+
+priv fn Type.add_classes(ty: Type, mut classes: Vec<ClassId>) {
+    if ty is .Class { class, args } {
+        classes.push(class)
+        for arg in args { if arg is .Of { ty } { ty.add_classes(mut classes) } }
+    }
+}
+
+/// Where a class comes from, and what is known of it.
+pub enum Origin {
+    /// This file declares it, or it can't be seen from other files.
+    Here { fields: Vec<Field> }
+    /// Another file of the module declares it.
+    Module
+    /// A library's Kotlin class. The annotation `@StabilityInferred` lists the
+    /// type parameters that its stability depends on, one bit each, if it has one.
+    Library { depends_on: Option<i64>, private: bool }
+    /// A Java class.
+    Java
+    /// A class that the compiler made up.
+    Unknown
+}
+
+pub struct Field {
+    pub ty: Type
+    pub mutable: bool
+}
+
+/// It is stable if every part is.
+pub struct Stability {
+    pub parts: Vec<Part> = []
+    /// It was put together from others. The plugin then doesn't look whether its
+    /// parts make the whole unstable.
+    pub combined: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum Part {
+    Unstable
+    /// Nobody knows, for example for an interface.
+    Unknown
+    /// The field `$stable` of the class says it at run time.
+    Runtime { class: ClassId }
+    /// As stable as the type argument.
+    Param { param: ParamId }
+}
+
+fn Stability.of(part: Part) -> Stability { Stability { parts: [part] } }
+
+pub fn Stability.known_stable(s: Stability) -> bool { s.parts.is_empty() }
+
+pub fn Stability.known_unstable(s: Stability) -> bool { s.parts.contains(.Unstable) }
+
+/// Only the program that runs can tell, or nothing can.
+pub fn Stability.uncertain(s: Stability) -> bool { s.parts.any({ part => part != .Unstable }) }
+
+/// As kotlinc's plugin adds up the parts of a class.
+priv fn Stability.plus(s: Stability, other: Stability) -> Stability {
+    if other.is_plainly_stable() { return s.clone() }
+    if other.is_plainly(.Unstable) || s.is_plainly_stable() { return other.clone() }
+    if s.is_plainly(.Unstable) { return s.clone() }
+    let parts = s.parts.clone()
+    parts.append_copy(other.parts)
+    Stability { parts, combined: true }
+}
+
+priv fn Stability.is_plainly_stable(s: Stability) -> bool { !s.combined && s.parts.is_empty() }
+
+priv fn Stability.is_plainly(s: Stability, part: Part) -> bool { !s.combined && s.parts.len() == 1 && s.parts[0] == part }
+
+/// What a class of its own stability publishes for others.
+pub struct Published {
+    /// The type parameters that its stability depends on, one bit each. The bit
+    /// after them says that it is stable otherwise.
+    pub mask: i64
+    /// The value of its field `$stable`: the values of these classes' fields
+    /// together, or 8 for an unstable class.
+    pub field: Option<Vec<ClassId>>
+}
+
+/// What a class publishes. None if it is annotated as stable, which says it all.
+pub fn Classes.published(c: Classes, class: ClassId) -> Option<Published> fails { Missing } {
+    if c.is_marked(class)? { return .None }
+    let params: Vec<ParamId> = c.get(class)?.params.clone()
+    let own: Vec<Arg> = [.Of(.Param(param)) for param in params]
+    let stability = c.stability(.Class { class, args: own })?
+    let parts = stability.parts
+    if stability.combined {
+        // The plugin takes the parts from the last to the first, and each parameter once.
+        let once: Vec<Part> = []
+        for i in 0..parts.len() {
+            let part = parts[parts.len() - 1 - i]
+            if part != .Unknown && !(part is .Param(_) && once.contains(part)) { once.push(part) }
+        }
+        parts = if once.contains(.Unstable) { [.Unstable] } else { move once }
+    }
+    let mask = 0i64
+    let field: Vec<ClassId> = []
+    let unstable = false
+    for part in parts {
+        match part {
+            .Param { param } => {
+                // It may belong to another class. The plugin only looks in a generic class.
+                if !params.is_empty() && !params.contains(param) { unstable = true }
+                for i in 0..params.len() { if params[i] == param { mask |= bit(i) } }
+            }
+            .Runtime { class } => field.push(class)
+            .Unstable | .Unknown => unstable = true
+        }
+    }
+    if parts.is_empty() && params.len() < 32 { mask |= if params.is_empty() { 1 } else { bit(params.len()) } }
+    .Some(Published { mask, field: if unstable { .None } else { .Some(move field) } })
+}
+
+priv fn bit(i: u64) -> i64 { if i < 64 { 1i64 << i.to_i64() } else { 0 } }
+
+/// A class that has to be described before the plugin can go on.
+pub struct Missing { pub class: ClassId }
+
+/// The classes that are described so far.
+pub struct Classes {
+    priv list: Vec<Class> = []
+    priv places: Map<ClassId, u64> = Map.new()
+}
+
+pub fn Classes.new() -> Classes { Classes {} }
+
+pub fn Classes.add(mut c: Classes, id: ClassId, move class: Class) {
+    c.places.insert(id, c.list.len())
+    c.list.push(move class)
+}
+
+pub fn Classes.has(c: Classes, id: ClassId) -> bool { c.places.contains(id) }
+
+priv fn Classes.get(c: Classes, id: ClassId) -> view Class from { c } fails { Missing } {
+    let place = c.places.get(id) ?? { fail Missing { class: id } }
+    c.list[place]
+}
+
+/// What replaces type parameters. A star replaces them by a type that nobody knows.
+priv struct Replaced { args: Map<ParamId, Arg> = Map.new() }
+
+/// The stability of the values of a type.
+pub fn Classes.stability(c: Classes, ty: Type) -> Stability fails { Missing } {
+    let open: Set<ClassId> = Set.new()
+    c.of_type(ty, Replaced {}, mut open)?
+}
+
+/// `open` are the classes that are being looked into.
+priv fn Classes.of_type(c: Classes, ty: Type, replaced: Replaced, mut open: Set<ClassId>) -> Stability fails { Missing } {
+    match ty {
+        .Primitive | .Function => Stability {}
+        .Other => Stability.of(.Unstable)
+        .Param { param } => {
+            let arg = replaced.args.get(param) ?? { return Stability.of(.Param(param)) }
+            match arg {
+                .Star => Stability.of(.Unstable)
+                .Of { ty } => {
+                    // The plugin replaces each only once.
+                    let others = replaced.clone()
+                    let _ = others.args.remove(param)
+                    c.of_type(ty, others, mut open)?
+                }
+            }
+        }
+        .Class { class, args } => {
+            let found = c.get(class)?
+            if found.nature is .Value { of } {
+                if c.is_marked(class)? { return Stability {} }
+                return c.of_type(of, replaced, mut open)?
+            }
+            if args.is_empty() || args.len() != found.params.len() { return c.of_class(class, replaced, mut open)? }
+            let inner = replaced.clone()
+            for i in 0..args.len() {
+                let param = found.params[i]
+                if args[i] is .Of(.Param(same)) && same == param { continue }
+                inner.args.insert(param, args[i].clone())
+            }
+            c.of_class(class, inner, mut open)?
+        }
+    }
+}
+
+priv fn Classes.of_class(c: Classes, id: ClassId, replaced: Replaced, mut open: Set<ClassId>) -> Stability fails { Missing } {
+    let class = c.get(id)?
+    if open.contains(id) { return Stability.of(.Unstable) }
+    if c.is_marked_above(id)? || class.nature is .Constant || c.is_protobuf(class)? { return Stability {} }
+    let _ = open.insert(id)
+    defer { let _ = open.remove(id) }
+    if known_type(class.name) is .Some(mask) { return c.with_params(Stability {}, mask, class, replaced, mut open)? }
+    let runtime = Stability.of(.Runtime(id))
+    if class.nature is .Array || class.origin is .Unknown || class.origin is .Java { return Stability.of(.Unstable) }
+    if class.nature is .Interface { return Stability.of(.Unknown) }
+    match class.origin {
+        .Module => c.with_params(runtime, -1, class, replaced, mut open)?
+        .Library { depends_on, private } => {
+            let mask = depends_on ?? { return Stability.of(.Unstable) }
+            if class.name.starts_with("java/") { return Stability.of(.Unstable) }
+            c.with_params(runtime, if private { mask } else { -1 }, class, replaced, mut open)?
+        }
+        .Here { fields } => {
+            let sum = if class.is_final { Stability {} } else { Stability.of(.Unknown) }
+            for field in fields {
+                if field.mutable { return Stability.of(.Unstable) }
+                sum = sum.plus(c.of_type(field.ty, replaced, mut open)?)
+            }
+            if class.super is .Some(super) {
+                let above = c.of_class(super, replaced, mut open)?
+                if !above.is_plainly(.Unknown) { sum = sum.plus(above) }
+            }
+            sum
+        }
+        .Java | .Unknown => Stability.of(.Unstable)
+    }
+}
+
+/// Adds the stability of the type arguments whose bits are in `mask`.
+priv fn Classes.with_params(c: Classes, base: Stability, mask: i64, class: Class, replaced: Replaced, mut open: Set<ClassId>) -> Stability fails { Missing } {
+    if mask == 0 || class.params.is_empty() { return base.clone() }
+    let sum = Stability { combined: true }
+    for i in 0..std.num.min(class.params.len(), 32) {
+        if mask & bit(i) == 0 { continue }
+        let param = class.params[i]
+        let arg = replaced.args.get(param) ?? {
+            sum.parts.push(.Param(param))
+            continue
+        }
+        match arg {
+            .Star => sum.parts.push(.Unstable)
+            .Of { ty } => sum.parts.append_copy(c.of_type(ty, replaced, mut open)?.parts)
+        }
+    }
+    base.plus(sum)
+}
+
+/// Whether the class has an annotation that is itself annotated `@StableMarker`,
+/// as `@Stable` and `@Immutable` are, or Error Prone's `@Immutable`.
+priv fn Classes.is_marked(c: Classes, id: ClassId) -> bool fails { Missing } {
+    for annotation in c.get(id)?.annotations {
+        if annotation.name == "com/google/errorprone/annotations/Immutable" { return true }
+        for marker in c.get(annotation.class)?.annotations {
+            if marker.name == "androidx/compose/runtime/StableMarker" { return true }
+        }
+    }
+    false
+}
+
+/// Whether the class or one of its supertypes is marked.
+priv fn Classes.is_marked_above(c: Classes, id: ClassId) -> bool fails { Missing } {
+    let next: Vec<ClassId> = [id]
+    let i = 0
+    while i < next.len() {
+        if c.is_marked(next[i])? { return true }
+        let class = c.get(next[i])?
+        if class.super is .Some(super) && !next.contains(super) { next.push(super) }
+        for above in class.interfaces { if !next.contains(above) { next.push(above) } }
+        i += 1
+    }
+    false
+}
+
+/// A message class of Protocol Buffers.
+priv fn Classes.is_protobuf(c: Classes, class: Class) -> bool fails { Missing } {
+    if !class.is_final { return false }
+    let super = class.super ?? { return false }
+    let name = c.get(super)?.name
+    name == "com/google/protobuf/GeneratedMessageLite" || name == "com/google/protobuf/GeneratedMessage"
+}
+
+/// The type parameters that decide whether a class that the plugin knows is stable, one bit each.
+priv fn known_type(name: str) -> Option<i64> {
+    match name {
+        "kotlin/Pair" | "com/google/common/collect/ImmutableEnumMap"
+        | "com/google/common/collect/ImmutableMap" | "kotlinx/collections/immutable/ImmutableMap"
+        | "kotlinx/collections/immutable/PersistentMap" => .Some(3)
+        "kotlin/Triple" => .Some(7)
+        "kotlin/Comparator" | "java/util/Comparator" | "kotlin/Result" | "kotlin/ranges/ClosedRange"
+        | "kotlin/ranges/ClosedFloatingPointRange" | "com/google/common/collect/ImmutableList"
+        | "com/google/common/collect/ImmutableEnumSet" | "com/google/common/collect/ImmutableSet"
+        | "kotlinx/collections/immutable/ImmutableCollection"
+        | "kotlinx/collections/immutable/ImmutableList" | "kotlinx/collections/immutable/ImmutableSet"
+        | "kotlinx/collections/immutable/PersistentCollection"
+        | "kotlinx/collections/immutable/PersistentList" | "kotlinx/collections/immutable/PersistentSet"
+        | "dagger/Lazy" => .Some(1)
+        "kotlin/coroutines/EmptyCoroutineContext" | "java/math/BigInteger" | "java/math/BigDecimal"
+        | "java/util/Locale" => .Some(0)
+        _ => .None
+    }
+}
+
+/// The same for the result of a function that the plugin knows. Its value is also
+/// always the same for the same arguments.
+pub fn known_function(name: str) -> Option<i64> {
+    match name {
+        "kotlin.collections.emptyList" | "kotlin.collections.emptyMap" | "kotlin.collections.emptySet" => .Some(0)
+        "kotlin.collections.listOf" | "kotlin.collections.listOfNotNull" | "kotlin.collections.setOf"
+        | "kotlinx.collections.immutable.immutableListOf" | "kotlinx.collections.immutable.immutableSetOf"
+        | "kotlinx.collections.immutable.persistentListOf" | "kotlinx.collections.immutable.persistentSetOf" => .Some(1)
+        "kotlin.collections.mapOf" | "kotlin.to" | "kotlinx.collections.immutable.immutableMapOf"
+        | "kotlinx.collections.immutable.persistentMapOf" => .Some(3)
+        _ => .None
+    }
+}

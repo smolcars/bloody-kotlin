@@ -704,6 +704,9 @@ that returns one. None has a fix planned yet.
   the start of its name.
 - An unresolved name after `::` is reported at the `::`, where JetBrains' has the
   name.
+- A missing argument of an annotation is reported at its `@`, or at the `(` of one in
+  another annotation, where JetBrains' has the start of its name. An argument with a
+  name that is wrong or used twice is reported at its value, where JetBrains' has the name.
 - An unresolved label is reported at the `return` or `this` before it.
 - An operator on an element whose type needs an opt-in, as in `a[0]++`, is
   reported at the `[`, where JetBrains' has the start of `a`.

@@ -55,7 +55,7 @@ class Cases(unittest.TestCase):
             self.assertEqual(len(self.problems(found["a/one two"], [((None, "ours"), False, text)], "a/one two")), wrong)
 
     def test_headers(self):
-        for wrong in ("// OPTINOS: -x\n", "// REJECT: a\n// PRINTS: b\n"):
+        for wrong in ("// OPTINOS: -x\n", "// REJECT: a\n// PRINTS: b\n", "// REJECT: a\n// ONLY OURS: b\n"):
             with self.assertRaises(ValueError):
                 compare_cases.read(wrong)
         self.assertEqual(compare_cases.read("// LIBRARY OPTIONS: -x\n// FILE: hidden/a.kt\na\n// FILE: lib/b.kt\nb\n// Note: c\n"),
@@ -82,13 +82,19 @@ class Cases(unittest.TestCase):
         silent = [((None, who), True, "") for who in ("jetbrains", "ours")]
         self.assertEqual(len(self.problems(case, silent)), 1)
 
-    def test_names_are_compared_without_columns_and_words(self):
+    def test_names_and_places_are_compared(self):
         said = lambda who, text: ((None, who), False, text)
         theirs = said("jetbrains", "/tmp/a.kt:1:2: error: [BAD] no x.\n/tmp/a.kt:2:1: warning: [ODD] y.\n")
-        case = "// NAMES:\nfun main() {}\n"
-        self.assertEqual(self.problems(case, [theirs, said("ours", "/tmp/a.kt:1:9: [BAD] other\n/tmp/a.kt:2:1: warning: [ODD] y\n")]), [])
-        for wrong in ("a.kt:1:2: [BAD] no x\n", "a.kt:1:2: [BAD] x\na.kt:2:1: [ODD] y\n", "a.kt:2:2: [BAD] x\na.kt:2:1: warning: [ODD] y\n"):
-            self.assertEqual(len(self.problems(case, [theirs, said("ours", wrong)])), 1)
+        case = "// NAMES:\n{}fun main() {{}}\n"
+        same = "/tmp/a.kt:2:1: warning: [ODD] y\n/tmp/a.kt:1:2: [BAD] other\n"
+        self.assertEqual(self.problems(case.format(""), [theirs, said("ours", same)]), [])
+        for wrong in ("a.kt:1:2: [BAD] no x\n", same.replace("warning: ", ""), same.replace("1:2", "1:3"), same + "a.kt:1:2: [BAD] again\n"):
+            self.assertEqual(len(self.problems(case.format(""), [theirs, said("ours", wrong)])), 1)
+        other = case.format("// ONLY OURS: a.kt:1:3: BAD\n// ONLY JETBRAINS: a.kt:1:2: BAD\n")
+        self.assertEqual(self.problems(other, [theirs, said("ours", same.replace("1:2", "1:3"))]), [])
+        self.assertEqual(len(self.problems(other, [theirs, said("ours", same)])), 1)
+        gone = case.format("// ONLY JETBRAINS: a.kt:3:1: BAD\n")
+        self.assertEqual(len(self.problems(gone, [theirs, said("ours", same)])), 1)
 
     def test_known_bug_must_still_be_there(self):
         case = "// KNOWN BUG: why\n// FILE: lib/a.kt\nval a = 1\n// FILE: Main.kt\nfun main() {}\n"

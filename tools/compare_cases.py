@@ -16,7 +16,9 @@ values on the stack. Header lines, which may be anywhere, say
   // UNSUPPORTED: text        the same text for ours alone, where JetBrains' compiler accepts Main or breaks
   // MESSAGES: options        with these options, if any, both must print the same errors and
                               warnings for Main, which doesn't run. $SRC is the sources' directory
-  // NAMES: options           the same, but only the messages' names, files and lines are compared
+  // NAMES: options           the same, but of the messages only the names and places are compared
+  // ONLY OURS: message       with NAMES, a message as `Main.kt:1:2: warning: NAME` that ours has and JetBrains' doesn't
+  // ONLY JETBRAINS: message  the other way round
   // OPTIONS: options         Main is compiled with these options. $METRO starts the name of one of Metro's
   // LIBRARY OPTIONS: options and the library with these
   // LIBRARY PLUGIN: name     only the library is compiled with this plugin
@@ -33,6 +35,7 @@ In a refused case of a file with several, each of our errors must have one of th
 import argparse
 import base64
 import binascii
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import difflib
 import hashlib
@@ -60,6 +63,7 @@ PLUGINS = {"serialization": ("KC_SERIALIZATION_CP", "kotlinx-serialization-compi
            "parcelize": (None, "parcelize-compiler.jar")}
 HEADERS = ("PLUGIN", "MESSAGES", "NAMES", "OPTIONS", "LIBRARY", "LIBRARY OPTIONS", "LIBRARY PLUGIN", "WITH", "JAVA", "OTHER LINES", "KNOWN BUG")
 SEVERAL = ("REJECT", "UNSUPPORTED", "PRINTS")
+ONLY = ("ONLY OURS", "ONLY JETBRAINS")
 FACTORIES = ["-P", "plugin:dev.zacsweers.metro.compiler:generate-factories=true"]
 
 
@@ -81,7 +85,7 @@ def read(text):
             name = match[1]
         elif (match := re.match(r"// ([A-Z]{2,}(?: [A-Z]+)*):(.*)", line)) and match[1] in HEADERS:
             options[match[1]] = match[2].strip()
-        elif match and match[1] in SEVERAL:
+        elif match and match[1] in SEVERAL + ONLY:
             options.setdefault(match[1], []).append(match[2][1:])
         elif match:
             raise ValueError(f"No case has a header {match[1]}")
@@ -90,6 +94,8 @@ def read(text):
             files[name] = files.get(name, "") + line
     if len({*SEVERAL, "MESSAGES", "NAMES"} & options.keys()) > 1:
         raise ValueError("A case expects one kind of result")
+    if set(ONLY) & options.keys() and "NAMES" not in options:
+        raise ValueError("Only the names of messages can have known differences")
     return options, modules["hidden"], modules["lib"], {k: v for k, v in modules[""].items() if v.strip()}
 
 
@@ -878,8 +884,14 @@ def messages(text):
 
 
 def message_names(text):
-    """The file, line and name of each error and warning in a compiler's output, once each."""
-    return sorted({re.sub(r"^(\S+:\d+):\d+: (warning: )?\[([A-Z_]+)\].*", r"\1: \2\3", message) for message in messages(text)})
+    """The place and name of each error and warning in a compiler's output."""
+    return sorted(re.sub(r"^(\S+: (?:warning: )?)\[([A-Z_0-9]+)\].*", r"\1\2", message) for message in messages(text))
+
+
+def known(found, options):
+    """What ours has to report where JetBrains' compiler reports what was found."""
+    ours, only = Counter(found), Counter(options.get("ONLY JETBRAINS", []))
+    return sorted((ours - only + Counter(options.get("ONLY OURS", []))).elements()) if only <= ours else [f"without {sorted((only - ours).elements())}"]
 
 
 def check(case, text, binary, ours_only, runtime=None):
@@ -921,6 +933,8 @@ def check(case, text, binary, ours_only, runtime=None):
                 reference = found
                 if not found:
                     problems.append(f"{label}: printed no message\n{text}")
+                if "NAMES" in options:
+                    reference = known(reference, options)
             elif not ours_only and found != reference:
                 problems.append("\n".join([f"{label}: the messages differ", *difflib.unified_diff(reference, found, JETBRAINS, OURS, lineterm="", n=0)]))
         elif not compiled:

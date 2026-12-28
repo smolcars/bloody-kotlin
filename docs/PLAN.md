@@ -158,12 +158,8 @@ package. CI fails when a package gets more of them, unless others lose as many.
    - [x] The constants of `types.Type`, such as `types.IntType`
    - [x] The lists of types that can be compared and hashed
    - [x] Reflection over trees, and the type table
-6. [ ] Remove the type numbers that then have no use. They are gone. What is left is `rt.Iface`, an error or none:
-
-   | Where | What they hold | Owner |
-   | --- | --- | --- |
-   | `classpath`, `javasrc`, `classfile`, `parallel.Answer` | A class that is read, or an error | Library classes |
-   | `failures`, `host`, `harness` | What these and their tests need of it | Library classes |
+6. [ ] Remove the type numbers that then have no use. They are gone. What is left is `rt.Iface`, an error or none,
+   in translated tests of `classpath`, `classfile`, `javasrc` and `host`. No code of the compiler uses it.
 
 7. [x] Deferred calls, together with panics. A panic ends the process, or in
    code generation the compile, without running what was deferred. Nothing

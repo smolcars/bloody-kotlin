@@ -281,6 +281,7 @@ program shows the cause.
 | 2 | `"s" % 3`, `true + id(3)` and `'c' * id(3)` with extension operators that take a `Long` and an `Any`: the `Any` one is called here. kotlinc calls the `Long` one |
 | 2 | `on(id(p), "s")` for a function `p`, a `fun <T> on(p: Predicate<T>, x: T)` and one of an `Any?`: the `Any?` one is called here, and the other in kotlinc |
 | 2 | `on(f, maybe(3) ?: 0)` for a function `f` with an `on(Any, Long?)`, an `on(Any, Any?)` and an `on(Handler, String)`: the `Any?` one is called here. kotlinc calls the `Long?` one |
+| 2 | `on(p?.v("a"))` for a value `v` with a `fun <T> invoke(x: T): Cell<T>`, an `on(Cell<Any>?)` and an `on(Any?)`: the `Any?` one is called here, and the other in kotlinc |
 | 2 | `append(null)` on a `StringBuilder`, and `m.xy(3)` for a `Base.xy(Long)` and a `Derived.xy(Any)`: accepted here, ambiguous in kotlinc |
 | 2 | `pick(mapOf(1L to "s"), if (c) listOf(1) else emptyList())` with a `pick(Map<K, String>, K)` and one of a `List<K>`: ambiguous in kotlinc. The code generation refuses it here, without that error |
 | 2 | `two(1u + 1u, 3)` for a `two(a: T, b: T)`: accepted here |

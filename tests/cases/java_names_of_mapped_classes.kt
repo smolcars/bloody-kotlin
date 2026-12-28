@@ -138,6 +138,7 @@ fun main() {
 }
 // CASE: accidental overrides of getters
 // NAMES:
+// OTHER COLUMNS: Main.kt:7:1
 // FILE: JM.java
 public interface JM { String getMessage(); }
 // FILE: JVar.java

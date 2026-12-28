@@ -458,6 +458,8 @@ that returns one. None has a fix planned yet.
 
 **Refused, but valid**
 
+- `java.lang.Throwable::getMessage` and `java.lang.Throwable("x").getMessage()`. For ours both
+  names stand for Kotlin's `Throwable`. `(e as java.lang.Throwable).getMessage()` works.
 - Compose: a `try` around an object whose initializer declares a local `val m by D()` with
   a composable `getValue` and never reads `m`.
 - A contract's `callsInPlace(f, EXACTLY_ONCE)` with

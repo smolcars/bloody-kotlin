@@ -88,7 +88,7 @@ each part has one owner:
 | Runtime: `rt`, `parallel`, `schedule`, the server | 12,500 | Now. Its first step also removes 20,000 lines of bookkeeping from the other packages. |
 | Tables and type numbers: `gen`, `typeid` | 18,700 | Now |
 | Library packages: the small ones, `kmeta`, `classfile`, `classpath`, `javasrc`, `types`, `driver`, `cmd` | 53,000 | Now, from the leaves up |
-| Plugins: Parcelize, serialization, Compose, Metro | 19,000 | Now, each into a package of its own |
+| Plugins: Compose, serialization, Metro | 17,000 | Now, in this order, each into a [package of its own](../compiler/plugins). Parcelize is done. |
 | Test tools: `bench`, `harness`, `inspect`, `metadump`, `classfile_test` | 14,000 | Now, after a shared proof in CI |
 | Syntax tree: `syntax`, `psi`, `lower` | 28,000 | After the switch to one parser |
 | Checks of declarations in `check` | 47,000 | After the open fixes |
@@ -270,8 +270,8 @@ the declarations, describes each one to the rules and reports what they return.
 | 14 | `ctor`, `defaults`, `assign`, `companion`, `backingfield`, `richerrors`, `optin`, `declare`, `members`, `class`, `delegation`, `tailrec`, `declinfer`, `value` | 19,438 | |
 
 The other 146,000 lines resolve calls, types and expressions or belong to
-plugins. Calls and types are part of the new inference, step 2 above. Nobody has
-taken the plugins (Metro, serialization, Parcelize and Compose) yet.
+plugins. Calls and types are part of the new inference, step 2 above. The plugins
+move into packages of their own.
 
 ## Known gaps
 

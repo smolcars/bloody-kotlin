@@ -11,7 +11,7 @@ remain in history.
 | --- | --- |
 | Command line and compile requests | [cmd/kc](../compiler/cmd/kc), [options](../compiler/options) and [driver](../compiler/driver) |
 | Syntax, types, checking and lowering | [syntax](../compiler/syntax), [types](../compiler/types), [check](../compiler/check) and [lower](../compiler/lower) |
-| Rules about declarations | [checks](../compiler/checks) has the rules that don't need the shared heap. [check](../compiler/check) describes the declarations to them and reports what they find. |
+| Rules about declarations and constants | [checks](../compiler/checks) has the rules that don't need the shared heap. [check](../compiler/check) describes the program to them and reports what they find. |
 | Type inference | [infer](../compiler/infer) replaces the inference in check step by step. Literals and branches use it. See its [design](INFERENCE.md). |
 | Compiler plugins | [plugins](../compiler/plugins) has a package for each plugin that is rewritten: Parcelize so far. A package gets plain descriptions of the classes and returns Kotlin code and errors. Files with the plugins' names in check and codegen describe the classes and use the result. |
 | JVM output | [codegen](../compiler/codegen), [classfile](../compiler/classfile) and [inline](../compiler/inline), which copies inline function bodies into their callers |
@@ -25,10 +25,10 @@ remain in history.
 | Compiler patterns | [Pattern matching](../rt/pattern) handles fixed compiler expressions. [Test selection](../compiler/harness/runner.blood) checks literal name filters separately. |
 | Byte buffers and input | [byteio](../compiler/byteio) owns buffers and cursors. [Scanning](../rt/scan.blood) and [UTF-8](../rt/utf8.blood) operate on borrowed bytes. |
 | Errors and streams | [failures](../compiler/failures) owns messages, joined errors and typed lookup. [streams](../compiler/streams) owns buffered I/O and line scanning. |
-| Files | [Directory walks](../compiler/files/walk.blood) take borrowed visitors. A callback receives the path, entry and error directly. [Directory copies](../compiler/files/copy.blood) and [file information](../compiler/files/info.blood) share the same entry and errors. |
+| Files | [disk](../compiler/disk) reads, writes and lists files, and works on paths. It gives an error with the operation, the path and the reason. The translated tests still use [files](../compiler/files). |
 | Time | [Clock values](../rt/clock) keep calendar and elapsed time separate. [Durations](../rt/duration) read and print intervals. |
 | Shared state | [Locks and atomic cells](../rt/shared) refer to state in the heap. [Worker groups and caches](../compiler/parallel) coordinate publication, reuse and cleanup on panic. |
-| Host integration | [Paths](../rt/paths), [open files](../compiler/host/file.blood), [folders](../compiler/host/folders.blood), [environment snapshots](../compiler/host/environment.blood) and [finding programs](../compiler/host/find.blood). The compiler never starts a program. The tests do, with a [small helper](../compiler/host/run.blood). |
+| Host integration | [Paths](../rt/paths), [open files](../compiler/host/file.blood) and [environment snapshots](../compiler/host/environment.blood). The compiler never starts a program. The tests do, with a [small helper](../compiler/host/run.blood). |
 | Classpath archives | [archive](../compiler/archive) reads JARs and the compressed resources of JDK images. The JARs of the tests come from a [small writer](../compiler/harness/jar.blood). |
 | Server protocol | [protocol](../compiler/protocol) reads and writes JSON lines. |
 | Values of a type known only while running | [inspect](../compiler/inspect) reads the shared type tables. Tree copies, printing and the tests use it. |
@@ -144,7 +144,7 @@ Skipped checks aren't passed ones: a push seconds before the mark can leave the 
 Then mark it as a draft and as ready again.
 
 CI also answers whether a change alters the output. The job `programs` records
-the exit code, messages and class files of all COMPILES compiles in the
+the exit code, messages and class files of about 24,000 compiles in the
 program suites and compares them with those of the commit of main that the pull
 request is merged into. Its summary says `identical` or lists what differs, and
 the artifact `output-differences` has the messages and disassembled classes in

@@ -109,8 +109,8 @@ package. CI fails when a package gets more of them, unless others lose as many.
 | Where | What is left |
 | --- | --- |
 | `gen/data.blood`, `gen/text.blood` | 7,900 lines of startup data. About 130 package variables point into it by a fixed address. The type table still has a record for each of its 1,631 types, but only half of them have a use. |
-| `gen/call.blood` | 9,500 lines that map numbers to 1,700 functions, some of them in tests |
-| `gen/method.blood` | 41 interface tables with 220 cases. 7 keep `javasrc` independent of the class path. `m_Type` and `m_Pos` have most of the calls. |
+| `gen/call.blood` | 5,400 lines that map numbers to about 1,100 functions: deferred calls, callbacks in structs and slots, and those of the plugins and the libraries |
+| `gen/method.blood` | 24 interface tables with 83 cases. 7 keep `javasrc` independent of the class path. |
 | `typeid/ids.blood` | 225 type numbers, all in use |
 
 1. [x] Name the `anon` structs after what they hold.
@@ -124,8 +124,19 @@ package. CI fails when a package gets more of them, unless others lose as many.
    - [x] `Placement`
    - [x] `TryCtx`, with a named struct because it had one callback
    - [x] `ResumeCall` and `StateMachine`
-4. [ ] Replace `m_Type` and `m_Pos` with a match on the kind of node, as part of
-   native nodes in `syntax`, after the switch to one parser.
+   - [x] Callbacks that are only passed on. They are Blood closures now. A local
+     function that called itself through a slot is a plain function that takes
+     what it uses.
+   - [ ] The callbacks that a struct or a slot keeps
+4. [ ] Native nodes: a tree holds `syntax.Node` values, not `rt.Iface` with a type number.
+   - [x] `node(x).Type()`, `.Pos()` and `.set_Type(t)` match on the kind of node, in
+     [expression.blood](../compiler/syntax/expression.blood). `m_Type`, `m_Pos` and `m_SetType` are gone.
+   - [x] `as_node()`, `narrow()`, `expect()` and `syntax.node(x)` are all that reads or writes a node's type number,
+     except where trees are copied by reflection.
+   - [x] `syntax.Node`, a type for nodes, in the trees, the tables and all packages. It is still laid out as `rt.Iface`,
+     because reflection copies and walks trees. `Node.of(x)` and `.any()` go from one to the other.
+   - [ ] Copy and walk trees by the kind of node, without reflection.
+   - [ ] The enum itself, 8 bytes, replaces it. The type numbers of nodes go.
 5. [ ] Turn the package variables into Blood constants. That removes the
    startup data. The heap's layout depends on it.
    - [x] The checker's name tables. `pclaRefs` goes with the code that uses it.
@@ -269,7 +280,27 @@ the declarations, describes each one to the rules and reports what they return.
 | 13 | `imports`, `starimports`, `platformclass` | 1,345 | yes, but for the lookup of imported names, which is part of the inference |
 | 14 | `ctor`, `defaults`, `assign`, `companion`, `backingfield`, `richerrors`, `optin`, `declare`, `members`, `class`, `delegation`, `tailrec`, `declinfer`, `value` | 19,438 | |
 
-The other 146,000 lines resolve calls, types and expressions or belong to
+### The checks that follow control flow
+
+Another 29,000 lines of `check` follow control flow, compute constants and handle
+classes and names inside expressions. They are rewritten the same way, with one
+or more pull requests for each row. Rows 8 to 10 need the new inference on `main`
+first.
+
+| Row | Files | Lines | Done |
+| --- | --- | --- | --- |
+| 1 | `constexpr` | 1,338 | yes |
+| 2 | `contracts`, `contractargs` | 2,376 | |
+| 3 | `arrays`, `arrayfuns`, `arrayliteral`, `destructuring`, `returnvalue`, `const` | 1,754 | |
+| 4 | `inner`, `alias` | 2,862 | |
+| 5 | `object`, `anon`, `anontype` | 1,945 | |
+| 6 | `companions`, `delegated`, `localfun`, `propfun`, `typeref`, `scope` | 3,092 | |
+| 7 | `suppress`, `suppressible`, `inlinefun`, `suspend` | 4,048 | |
+| 8 | `flow`, `narrowing`, `funcnarrow`, `always_jumps` | 4,959 | |
+| 9 | `when`, `exceptions`, `equality` | 2,583 | |
+| 10 | `stmt` | 4,007 | |
+
+The other 117,000 lines resolve calls, types and expressions or belong to
 plugins. Calls and types are part of the new inference, step 2 above. The plugins
 move into packages of their own.
 

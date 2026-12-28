@@ -203,3 +203,52 @@ fun a(x: Any) {
     1 in x
     x.v++
 }
+
+// CASE: renamed, private and imported members
+// NAMES:
+import lib.star.*
+import lib.star.starred as s
+import lib.star.starredValue as v
+import lib.Obj.ofObject
+import lib.Obj.valueOfObject
+fun a(x: Int) {
+    x.starred()
+    x.starredValue
+    x.s()
+    x.v
+    x.ofObject()
+    x.valueOfObject
+    x.hidden()
+    x.hiddenValue
+}
+// FILE: own/Other.kt
+private fun String.hidden() = 1
+private val String.hiddenValue get() = 1
+// FILE: lib/Obj.kt
+package lib
+object Obj {
+    fun String.ofObject() = 1
+    val String.valueOfObject get() = 1
+}
+// FILE: lib/star/Star.kt
+package lib.star
+fun String.starred() = 1
+val String.starredValue get() = 1
+
+// CASE: values of projected types and of builders
+// NAMES:
+class Box<T>(val x: T)
+fun String.own() = 1
+fun <K, V : K, R> Map<K, V>.other(f: (V) -> R) = 1
+fun a(p: Pair<*, *>, r: Any, m: Map<Int, String>) {
+    p.first.own()
+    if (r is Box<*>) r.x.own()
+    m.other { it }
+    m.other { it.length }
+    buildList {
+        add(1)
+        own()
+        use { }
+        first().own()
+    }
+}

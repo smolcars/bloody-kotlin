@@ -1,0 +1,123 @@
+/// Parsed files and sets of them, in memory that stays: a class path keeps them and its threads read them.
+namespace javasrc
+
+/// A parsed Java source file.
+@derive(Copy)
+pub struct SourceFile { path: arena.Bytes, declared: arena.Ref<FileView> }
+
+/// The classes of a module's Java sources, which name each other, the class path's classes and the module's Kotlin classes.
+@derive(Copy)
+pub struct SourceSet {
+    sources: arena.Ref<Sources>
+    /// The number of each file's module-info.java. Empty if no file is one.
+    modules: arena.Row<Option<u32>>
+}
+
+/// Parses a Java source file's declarations. If it leaves members out, it returns the first error with the file.
+pub fn read(path: arena.Bytes, src: arena.Bytes) -> (SourceFile, Option<failures.Failure>) needs { arena.Memory } fails { failures.Failure } {
+    let parsed = parse_source(src.view()) catch { e => fail syntax_failure(path, e) }
+    let file = SourceFile { path: path, declared: keep_file(parsed.file) }
+    (file, if parsed.skipped is .Some(e) { Option.Some(syntax_failure(path, e)) } else { .None })
+}
+
+priv fn syntax_failure(path: arena.Bytes, e: SyntaxError) -> failures.Failure needs { arena.Memory } {
+    let text = std.bytes.of_str(":${e.line}:${e.column}: ${e.message}")
+    match e.found {
+        .Unsaid => {}
+        .End => text.push_bytes(", found end of file")
+        .Token(token) => {
+            text.push_bytes(", found ")
+            text.push_bytes(display.quote_bytes(token))
+        }
+    }
+    failures.Failure.joined([path.view(), text])
+}
+
+priv fn keep_file(file: File) -> arena.Ref<FileView> needs { arena.Memory } {
+    let kept = rt.Frozen.new()
+    arena.Ref.new(FileView {
+        text: kept.keep_text(file.text), package: file.package, module: file.module, imports: kept.keep(file.imports),
+        roots: kept.keep(file.roots), classes: kept.keep(file.classes), class_ids: kept.keep(file.class_ids),
+        types: kept.keep(file.types), segments: kept.keep(file.segments), type_args: kept.keep(file.type_args),
+        dimensions: kept.keep(file.dimensions), annotations: kept.keep(file.annotations), tokens: kept.keep(file.tokens),
+        type_params: kept.keep(file.type_params), params: kept.keep(file.params), fields: kept.keep(file.fields),
+        methods: kept.keep(file.methods), constants: kept.keep(file.constants),
+    })
+}
+
+/// The file's declarations.
+pub fn SourceFile.view(f: SourceFile) -> FileView from {} needs { arena.Memory } { f.declared.get() }
+
+pub fn SourceFile.package(f: SourceFile) -> arena.Bytes needs { arena.Memory } { arena.Bytes.of(f.view().str(f.view().package)) }
+
+/// The file without its top-level classes of other names, or without a name none of them and not the package's annotations.
+pub fn SourceFile.with_only(f: SourceFile, name: Option<arena.Bytes>) -> SourceFile needs { arena.Memory } {
+    let view = f.view()
+    let roots: Vec<Id<Class>> = []
+    if name is .Some(wanted) {
+        for root in view.roots {
+            let class = view.str(view.class(root).name)
+            if wanted.view().eq(class) || class == PACKAGE_INFO { roots.push(root) }
+        }
+    }
+    SourceFile { declared: arena.Ref.new(FileView { roots: arena.Row.of<Id<Class>>(roots).view(), ..view }), ..f }
+}
+
+/// Indexes the classes of files, nested ones too. `outside` knows the classes that the sources name but don't have.
+/// It may be filled in later, but before the first question to the set: a class path keeps the first answer.
+pub fn SourceSet.of(files: [SourceFile], outside: Outside) -> SourceSet needs { arena.Memory } {
+    let views = [file.view() for file in files]
+    let names = ClassNames.of(views)
+    let kept = rt.Frozen.new()
+    let sources = Sources {
+        files: kept.keep(views), names: kept.keep_text(names.text), spans: kept.keep(names.spans), starts: kept.keep(names.starts),
+        sorted: kept.keep(names.sorted), slots: kept.keep(names.slots), outside: outside,
+    }
+    SourceSet { sources: arena.Ref.new(sources), modules: modules_of(files) }
+}
+
+/// Each file's module-info.java: the nearest in its directory or one that is
+/// in, as a source root with a module-info.java is the module's, as kotlinc
+/// reads -Xjava-source-roots.
+priv fn modules_of(files: [SourceFile]) -> arena.Row<Option<u32>> needs { arena.Memory } {
+    let declared = [(i.to_u32(), files[i]) for i in 0..files.len() if files[i].view().module is .Some(_)]
+    if declared.is_empty() { return arena.Row<Option<u32>> {} }
+    arena.Row.of<Option<u32>>([module_of(file, declared) for file in files])
+}
+
+priv fn module_of(file: SourceFile, declared: [(u32, SourceFile)]) -> Option<u32> needs { arena.Memory } {
+    let style = rt.paths.host()
+    let folder = style.dir(file.path)
+    let best: Option<u32> = .None
+    let longest: i64 = -1
+    for (number, module) in declared {
+        let dir = style.dir(module.path)
+        if disk.inside(dir.view(), folder.view()) is .Some(_) && dir.len() > longest {
+            best = .Some(number)
+            longest = dir.len()
+        }
+    }
+    best
+}
+
+/// The internal names of the classes, sorted.
+pub fn SourceSet.names(s: SourceSet) -> arena.Row<arena.Bytes> needs { arena.Memory } {
+    let sources = s.sources.get()
+    arena.Row.of<arena.Bytes>([arena.Bytes.of(sources.name(c)) for c in sources.sorted])
+}
+
+/// What the source of a class says about it.
+pub fn SourceSet.class(s: SourceSet, name: [u8]) -> Option<arena.Ref<library.JavaClass>> needs { arena.Memory } {
+    let sources = s.sources.get()
+    let c = sources.find(std.text.from_utf8_lossy(name))?
+    .Some(arena.Ref.new(library.JavaClass.of_source(sources.class_info(c))))
+}
+
+/// The same for the module-info.java of the named module that it's in.
+pub fn SourceSet.module_class(s: SourceSet, name: [u8]) -> Option<arena.Ref<library.JavaClass>> needs { arena.Memory } {
+    if s.modules.len() == 0 { return .None }
+    let sources = s.sources.get()
+    let c = sources.find(std.text.from_utf8_lossy(name))?
+    let module = s.modules.at(c.file.to_i64())?
+    .Some(arena.Ref.new(library.JavaClass.of_source(sources.module_info(module))))
+}

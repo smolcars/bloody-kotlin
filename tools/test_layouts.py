@@ -170,7 +170,7 @@ class LayoutTest(unittest.TestCase):
                 used += 1
                 if at % 8:
                     wrong.append(f"{inner} starts at {at}")
-        self.assertGreater(used, 200)
+        self.assertEqual(used, sum(source.count(".embedded(") for source in layouts.sources))
         self.assertEqual(sorted(set(wrong)), [])
 
     def test_parts_of_trees(self):

@@ -102,7 +102,7 @@ go-ahead first.
      until others are done with that code.
    - [x] The verifier's tables, which only tests use. `defaultOn` stays a variable, because the verifier sets it at
      its start.
-   - [ ] Error values
+   - [x] Error values. They are numbers now, no objects ([known.blood](../compiler/failures/known.blood)).
    - [ ] Objects that the compiler knows by identity, such as `types.IntType`
    - [ ] The lists of types that can be compared and hashed
    - [ ] Reflection over trees, and the type table

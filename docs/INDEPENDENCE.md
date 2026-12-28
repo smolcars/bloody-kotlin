@@ -137,6 +137,7 @@ python3 tools/compare_packages.py
 
 [CI](../.github/workflows/ci.yml) runs these for every pull request and fails on any difference from the
 baseline. A change that makes a report better also has to update the report.
+A draft runs nothing until it's marked as ready, and marking a pull request as a draft stops its run.
 
 CI also answers whether a change alters the output. The job `programs` records
 the exit code, messages and class files of all 19,900 compiles in the three

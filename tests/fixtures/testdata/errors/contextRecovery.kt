@@ -1,5 +1,5 @@
 // Context parameters where kotlinc's grammar takes them but its checkers
-// don't: kc's parser rejects them, and the code is recovered from psi's
+// don't: the lowering refuses them, and the code is recovered from psi's
 // tree and kept, as FIR keeps it, with the context parameters reported.
 
 class Box(val first: Int, val second: Int) {

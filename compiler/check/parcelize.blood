@@ -1,2032 +1,720 @@
+/// Describes the program's classes to the Parcelize plugin and adds the members that it
+/// writes. What it does and why is in plugins/parcelize.
 namespace check
 
-// fqName returns the qualified name of a class, as Kotlin writes it:
-// a.b.Outer.Nested, and kotlin.CharSequence for the class Kotlin code
-// sees as that built-in type, whose Java name is the Java class itself
-// (see keptJavaClass).
-@overflow(wrap)
-pub fn fqName(cls: types.ClassSymPtr) -> rt.Str needs { rt.Go } {
-    if syntax.node(cls.Decl()) is .ClassDecl(cd) && cls.Local() && (!cls.Anonymous()) {
-        // A local class has no qualified name: its name, which the code
-        // after its declaration sees.
-        return cd.Name()
-    }
-    if !rt.Str.eq(cls.KotlinName(), rt.Str { v: 0 }) {
-        return rt.Str.replace_all(cls.KotlinName(), rt.text("/"), rt.text("."))
-    }
-    if check.kotlin_class(cls.Name()) is .Some(k) && (!cls.JavaItself()) {
-        return rt.Str.replace_all(k, rt.text("/"), rt.text("."))
-    }
-    if !cls.Outer().is_nil() {
-        let t2_ = check.fqName(cls.Outer())
-        let t3_ = rt.native.last_index_byte_str(cls.Name(), 36)
-        return t2_.concat(rt.text(".")).concat(cls.Name().from(t3_ + 1))
-    }
-    return rt.Str.replace_all(rt.Str.replace_all(cls.Name(), rt.text("/"), rt.text(".")), rt.text("$"), rt.text("."))
+/// An error in the class was reported, so that the plugin leaves it alone.
+@derive(Copy)
+priv struct Reported {}
+
+/// Adds the members of the file's @Parcelize classes, if the plugin is on.
+pub fn CheckerPtr.parcelize(c: check.CheckerPtr) needs { rt.Go } {
+    if c.u().parcelize() { c.parcelize_all(c.file().Decls(), c.parcelize_file(), c.package_prefix()) }
 }
 
-// parcelBody writes the body of a parcelize function, d, of class cls:
-// writeToParcel, which writes the class's properties, Creator's
-// createFromParcel, which reads them, or describeContents.
-@overflow(wrap)
-pub fn CheckerPtr.parcelBody(c: check.CheckerPtr, d: syntax.FunDeclPtr, cls: types.ClassSymPtr) needs { rt.Go } {
-    let frame_ = rt.frame(39)
-    defer { rt.unframe(frame_) }
-    if (!d.Plugin()) || cls.is_nil() {
-        return
+/// `outer` is the qualified name of the package or class that declares them, and a dot.
+priv fn CheckerPtr.parcelize_all(c: check.CheckerPtr, decls: rt.Slice<rt.Iface>, file: plugins.parcelize.File, outer: str) needs { rt.Go } {
+    for i in 0i64..decls.len() {
+        if syntax.node(decls.at(i)) is .ClassDecl(class) {
+            let name = "$outer${class.Name().to_str()}"
+            c.parcelize_all(class.Members(), file, "$name.")
+            if c.is_parcelize(file, class) || c.extends_parcelize(file, class, outer) { c.add_parcel_members(class, name) }
+        }
     }
-    let target: types.ClassSymPtr = types.ClassSymPtr {}
-    if d.Name().is("describeContents") {
-        c.parcelDescribe(d, cls)
-        return
-    } else if d.Name().is("writeToParcel") {
-        target = cls
-    } else if d.Name().is("createFromParcel") && !cls.Outer().is_nil() {
-        target = cls.Outer()
-    } else if d.Name().is("newArray") && !cls.Outer().is_nil() {
-        c.parcelNewArray(d, cls.Outer())
-        return
-    } else {
-        return
+}
+
+/// The qualified names of the sealed classes and interfaces annotated @Parcelize, whose
+/// direct subclasses the plugin makes Parcelable. No supertype is resolved yet.
+pub fn sealed_parcelables(checkers: rt.Slice<check.CheckerPtr>) -> rt.Map<rt.Str, bool> needs { rt.Go } {
+    let sealed = rt.Map.make<rt.Str, bool>(0)
+    for i in 0i64..checkers.len() {
+        let c = checkers.at(i)
+        c.find_sealed_parcelables(c.file().Decls(), c.parcelize_file(), c.package_prefix(), sealed)
     }
-    let cd = syntax.ClassDeclPtr { h: gen.expect(target.Decl(), typeid.T_syntax_ClassDeclPtr).d.to_u32() }
-    let g = check.ParcelGenPtr.new_(check.ParcelGen { c: c, fq: check.fqName(target) })
-    let (t1_, t2_) = c.parcelParceler(cd, target, d.Name().is("writeToParcel"))
-    let comp = t1_
-    let ok = rt.Ptr.at<bool>(frame_.at, t2_)
-    if !ok.get() {
-        return
+    sealed
+}
+
+priv fn CheckerPtr.find_sealed_parcelables(c: check.CheckerPtr, decls: rt.Slice<rt.Iface>, file: plugins.parcelize.File, outer: str, sealed: rt.Map<rt.Str, bool>) needs { rt.Go } {
+    for i in 0i64..decls.len() {
+        if syntax.node(decls.at(i)) is .ClassDecl(class) {
+            let name = "$outer${class.Name().to_str()}"
+            if class.Sealed() && c.is_parcelize(file, class) { sealed.set(rt.Str.of(name), true) }
+            c.find_sealed_parcelables(class.Members(), file, "$name.", sealed)
+        }
     }
-    if comp.is_nil() {
-        let (t3_, t4_) = c.parcelScope(syntax.ModifiersPtr { h: cd.h })
-        g.set_classScope(t3_)
-        ok.set(t4_)
-        if !ok.get() {
+}
+
+/// The file's package and a dot, or nothing.
+priv fn CheckerPtr.package_prefix(c: check.CheckerPtr) -> str needs { rt.Go } {
+    let package = c.file().Package().to_str()
+    if package.is_empty() { package } else { "$package." }
+}
+
+priv fn last_name(path: str) -> str {
+    let start = path.len()
+    while start > 0 && path.byte(start - 1) != '.' { start -= 1 }
+    let name: view str = path[start..]
+    name.to_owned()
+}
+
+priv fn CheckerPtr.parcelize_file(c: check.CheckerPtr) -> plugins.parcelize.File needs { rt.Go } {
+    let imports: Vec<plugins.parcelize.Import> = []
+    let items = c.file().Imports()
+    for i in 0i64..items.len() {
+        let item = items.at(i)
+        let path = item.Path().to_str()
+        let alias = item.Alias()
+        let name = if alias.len() == 0 { check.last_name(path) } else { alias.to_str() }
+        imports.push(plugins.parcelize.Import { path, star: item.Star(), name })
+    }
+    plugins.parcelize.File { package: c.file().Package().to_str(), imports }
+}
+
+priv fn parcelize_annotations(annotations: rt.Slice<syntax.Annotation>) -> Vec<plugins.parcelize.Annotation> needs { rt.Go } {
+    let list: Vec<plugins.parcelize.Annotation> = []
+    for i in 0i64..annotations.len() {
+        let a = annotations.at(i)
+        list.push(plugins.parcelize.Annotation { name: a.Name.to_str(), target: a.Target.to_str() })
+    }
+    list
+}
+
+priv fn CheckerPtr.is_parcelize(c: check.CheckerPtr, file: plugins.parcelize.File, class: syntax.ClassDeclPtr) -> bool needs { rt.Go } {
+    let annotations = class.Annotations()
+    if annotations.len() == 0 { return false }
+    let additional: Vec<str> = []
+    let names = c.u().parcelAnnotations()
+    for i in 0i64..names.len() { additional.push(names.at(i).to_str()) }
+    file.is_parcelize(parcelize_annotations(annotations), additional)
+}
+
+/// Whether a direct supertype is one of `sealed_parcelables`.
+priv fn CheckerPtr.extends_parcelize(c: check.CheckerPtr, file: plugins.parcelize.File, class: syntax.ClassDeclPtr, outer: str) -> bool needs { rt.Go } {
+    let sealed = c.u().parcelSealed()
+    if sealed.len() == 0 { return false }
+    let supers = class.Supers()
+    for i in 0i64..supers.len() {
+        for name in file.supertype_names(supers.at(i).Type().Name().to_str(), outer) {
+            if sealed.get(rt.Str.of(name)) { return true }
+        }
+    }
+    false
+}
+
+/// Declares the members that the plugin gives a class. `parcelize_body` writes their bodies.
+priv fn CheckerPtr.add_parcel_members(c: check.CheckerPtr, class: syntax.ClassDeclPtr, name: str) needs { rt.Go } {
+    let describes = false
+    let own = class.Members()
+    for i in 0i64..own.len() {
+        if syntax.node(own.at(i)) is .FunDecl(f) && f.Name().is("describeContents") && f.Params().len() == 0 { describes = true }
+    }
+    let shape: plugins.parcelize.Shape =
+        if class.Sealed() { .Sealed }
+        else if class.Interface() || class.Annotation() { .Interface }
+        else if class.Abstract() { .Abstract }
+        else if class.Inner() { .Inner }
+        else if !class.Object() && !class.Enum() && !class.HasPrimary() { .WithoutPrimaryConstructor }
+        else { .Complete }
+    let type_params = class.TypeParams().len().to_u64()
+    let source = plugins.parcelize.members(plugins.parcelize.Declaration { name: name.clone(), shape, is_open: class.Open(), type_params, describes }) catch {
+        plugins.parcelize.Refusal { name, text } => {
+            c.errorf(class.P(), rt.Str.of(name), rt.Str.of(text), rt.Slice<rt.Iface> {})
             return
         }
     }
-    // A generic class's properties are written as their types erased,
-    // each type parameter as its bound, and read into a call of its
-    // constructor with the bounds as type arguments.
-    let targs = rt.Str { v: 0 }
-    if cd.TypeParams().len() > 0 {
-        let bounds = { let t5_ = cd.TypeParams().len(); rt.Slice.make<rt.Str>(t5_, t5_) }
-        let items = cd.TypeParams()
-        for i in 0i64..items.len() {
-            let tp = items.at(i)
-            bounds.set(i, g.typeText(check.parcelBound(tp.Sym())))
-        }
-        targs = rt.text("<").concat(rt.Str.join(bounds, rt.text(", "))).concat(rt.text(">"))
+    if source.is_empty() { return }
+    let (members, err) = check.parseMembers(c.file().Path(), class.P(), rt.Str.of(source))
+    if !err.is_nil() {
+        c.errorf(class.P(), rt.Str {}, rt.text("parcelize: %v"), rt.slice_of<rt.Iface>([err]))
+        return
     }
-    if !comp.is_nil() && d.Name().is("writeToParcel") {
-        // The companion object, a Parceler, writes the class.
-        let v = g.fresh(rt.text("v"))
-        g.stmt(rt.text("val %s = this"), rt.slice_at<rt.Iface>(frame_.at + 1, [bridge.text(v)]))
-        g.stmt(rt.text("kotlin.with(%s) { %s.write(dest, flags) }"), rt.slice_at<rt.Iface>(frame_.at + 3, [bridge.text(check.fqName(comp)), bridge.text(v)]))
-    } else if !comp.is_nil() {
-        g.stmt(rt.text("return %s.create(parcel)"), rt.slice_at<rt.Iface>(frame_.at + 7, [bridge.text(check.fqName(comp))]))
-    } else if cd.Enum() && d.Name().is("writeToParcel") {
-        g.stmt(rt.text("dest.writeString(this.name)"), rt.Slice<rt.Iface> {})
-    } else if cd.Enum() {
-        g.stmt(rt.text("return %s.valueOf(parcel.readString()!!)"), rt.slice_at<rt.Iface>(frame_.at + 9, [bridge.text(g.fq())]))
-    } else if d.Name().is("writeToParcel") {
-        let stored = c.parcelParams(cd)
-        if stored.len() == 0 {
-            // An empty payload is represented by an Int, as for objects.
-            g.stmt(rt.text("dest.writeInt(1)"), rt.Slice<rt.Iface> {})
-        }
-        for index in 0i64..stored.len() {
-            let p = stored.at(index)
-            let (t9_, t10_) = c.parcelScope(syntax.ModifiersPtr { h: p.h })
-            g.set_scope(t9_)
-            ok.set(t10_)
-            if !ok.get() {
-                return
-            }
-            let v = g.fresh(rt.text("v"))
-            g.stmt(rt.text("val %s = this.`%s`"), rt.slice_at<rt.Iface>(frame_.at + 11, [bridge.text(v), bridge.text(p.Name())]))
-            let t = check.parcelErase(p.Sym().Type())
-            let ser = g.serializer(t, p.Type(), false)
-            if !ser.is_nil() {
-                check.ParcelGenPtr.write(g, ser, t, v)
-            }
-        }
-    } else {
-        let stored = c.parcelParams(cd)
-        if stored.len() == 0 {
-            g.stmt(rt.text("parcel.readInt()"), rt.Slice<rt.Iface> {})
-        }
-        if target.Object() {
-            g.stmt(rt.text("return %s"), rt.slice_at<rt.Iface>(frame_.at + 15, [bridge.text(g.fq())]))
-        } else {
-            let failed = rt.Ptr.at<bool>(frame_.at + 17, false)
-            let args = g.readAll(stored.len(), { i => check.CheckerPtr_parcelBody_read(stored, g, c, ok, failed, i) })
-            if failed.get() {
-                return
-            }
-            if stored.len() != cd.CtorParams().len() {
-                for i in 0i64..stored.len() {
-                    let p = stored.at(i)
-                    args.set(i, rt.text("`").concat(p.Name()).concat(rt.text("` = ")).concat(args.at(i)))
+    for i in 0i64..members.len() {
+        match syntax.node(members.at(i)) {
+            .FunDecl(f) => f.set_Plugin(true)
+            .ClassDecl(creator) => {
+                let functions = creator.Members()
+                for k in 0i64..functions.len() {
+                    if syntax.node(functions.at(k)) is .FunDecl(f) { f.set_Plugin(true) }
                 }
             }
-            let t14_ = rt.Str.join(args, rt.text(", "))
-            g.stmt(rt.text("return %s%s(%s)"), rt.slice_at<rt.Iface>(frame_.at + 22, [bridge.text(g.fq()), bridge.text(targs), bridge.text(t14_)]))
+            _ => ()
         }
     }
-    if !rt.Str.eq(g.err(), rt.Str { v: 0 }) {
-        if d.Name().is("writeToParcel") {
-            c.unsupported(cd.P(), rt.text("parcelize"), rt.text("%s"), rt.slice_at<rt.Iface>(frame_.at + 28, [bridge.text(g.err())]))
-        }
-        return
-        // createFromParcel fails too, and its body throws
-    }
-    let t15_ = (byteio.Buffer { h: ParcelGen_body.embedded(g.h) }).String()
-    let (members, err) = check.parseMembers(c.file().Path(), cd.P(), rt.text("fun f() {\n").concat(t15_).concat(rt.text("}\n")))
-    if !err.is_nil() {
-        c.errorf(cd.P(), rt.Str { v: 0 }, rt.text("parcelize: %v"), rt.slice_at<rt.Iface>(frame_.at + 30, [err]))
-        return
-    }
-    let body = (syntax.FunDeclPtr { h: gen.expect(members.at(0), typeid.T_syntax_FunDeclPtr).d.to_u32() }).Body()
-    // The CREATOR fields that the body reads, as `$c0` and so on, which
-    // Kotlin can't name: a class's own, which the plugin adds. Or a class's
-    // INSTANCE (see parceler).
-    let creator = c.u().ext().class(rt.text("android/os/Parcelable$$Creator"))
-    let repl = rt.Map.make<rt.Str, rt.Iface>(0)
-    let items = g.creators()
-    for i in 0i64..items.len() {
-        let cr = items.at(i)
-        if cr.N {
-            let id = check.objectIdent(cr.C, cd.P())
-            repl.set(display.format(rt.text("$$c%d"), rt.slice_at<rt.Iface>(frame_.at + 37, [bridge.integer(i)])), rt.Iface { t: typeid.T_syntax_CheckedPtr, d: check.checked(id.as_node(), id.T()).h.to_u64() })
-            continue
-        }
-        let t = types.GenericType(creator, rt.slice_at<types.Arg>(frame_.at + 32, [types.Arg { T: cr }]))
-        let id = syntax.IdentPtr.new_(syntax.Ident { Name: rt.text("CREATOR"), Sym: types.VarSymPtr.new_(types.VarSym { Name: rt.text("CREATOR"), Kind: types.Static, Owner: cr.C, Type: t, Resolved: true }) })
-        let t18_ = cd.P()
-        let t19_ = t
-        id.set_P(t18_)
-        id.set_T(t19_)
-        repl.set(display.format(rt.text("$$c%d"), rt.slice_at<rt.Iface>(frame_.at + 37, [bridge.integer(i)])), rt.Iface { t: typeid.T_syntax_CheckedPtr, d: check.checked(id.as_node(), t).h.to_u64() })
-    }
-    check.replace_names(body.as_node(), repl)
-    d.set_Body(body)
+    class.set_Members(own.push_all(members))
+    class.set_Parcelize(true)
 }
 
-@overflow(wrap)
-pub fn CheckerPtr_parcelBody_read(stored: rt.Slice<syntax.CtorParamPtr>, g: check.ParcelGenPtr, c: check.CheckerPtr, ok: rt.Ptr<bool>, failed: rt.Ptr<bool>, i: i64) -> (rt.Str, types.Type) needs { rt.Go } {
-    let p = stored.at(i)
-    let t = check.parcelErase(p.Sym().Type())
-    let (t11_, t12_) = c.parcelScope(syntax.ModifiersPtr { h: p.h })
-    g.set_scope(t11_)
-    ok.set(t12_)
-    if !ok.get() {
-        failed.set(true)
-        return (rt.text("null!!"), t)
-    }
-    let ser = g.serializer(t, p.Type(), false)
-    if !ser.is_nil() {
-        return (check.ParcelGenPtr.read(g, ser, t), t)
-    }
-    return (rt.text("null!!"), t)
+/// Writes the body of a function that the plugin declared in `cls`, or in its `Creator`.
+pub fn CheckerPtr.parcelize_body(c: check.CheckerPtr, f: syntax.FunDeclPtr, cls: types.ClassSymPtr) needs { rt.Go } {
+    if !f.Plugin() || cls.is_nil() { return }
+    let name = f.Name()
+    if name.is("describeContents") { c.describe_parcel(f, cls) }
+    else if name.is("writeToParcel") { c.parcel_body(f, cls, true) ?? () }
+    else if cls.Outer().is_nil() { return }
+    else if name.is("createFromParcel") { c.parcel_body(f, cls.Outer(), false) ?? () }
+    else if name.is("newArray") { c.parcel_array(f, cls.Outer()) }
 }
 
-// parcelDescribe writes the body of describeContents, d, of class cls:
-// CONTENTS_FILE_DESCRIPTOR, 1, if one of its properties holds a
-// java.io.FileDescriptor, as kotlinc's, and otherwise 0, which the body
-// that addParcelMembers declares returns.
-@overflow(wrap)
-pub fn CheckerPtr.parcelDescribe(c: check.CheckerPtr, d: syntax.FunDeclPtr, cls: types.ClassSymPtr) needs { rt.Go } {
-    let frame_ = rt.frame(2)
-    defer { rt.unframe(frame_) }
-    let cd = syntax.ClassDeclPtr { h: gen.expect(cls.Decl(), typeid.T_syntax_ClassDeclPtr).d.to_u32() }
-    if cd.Enum() {
-        return
-    }
-    let items = c.parcelParams(cd)
-    for index in 0i64..items.len() {
-        let p = items.at(index)
-        if !p.Sym().is_nil() && check.parcelFileDescriptors(check.parcelErase(p.Sym().Type())) {
-            let (members, err) = check.parseMembers(c.file().Path(), cd.P(), rt.text("fun f(): kotlin.Int {\nreturn 1\n}\n"))
-            if !err.is_nil() {
-                c.errorf(cd.P(), rt.Str { v: 0 }, rt.text("parcelize: %v"), rt.slice_at<rt.Iface>(frame_.at, [err]))
+priv fn CheckerPtr.parcel_body(c: check.CheckerPtr, f: syntax.FunDeclPtr, cls: types.ClassSymPtr, write: bool) needs { rt.Go } fails { Reported } {
+    let class = parcel_class(cls)
+    let companion = c.parceler_companion(class, cls, write)?
+    let for_class = if companion.is_nil() { c.type_parcelers(class.Annotations())? } else { [] }
+    let type_args: Vec<plugins.parcelize.Written> = []
+    let params = class.TypeParams()
+    for i in 0i64..params.len() { type_args.push(parcel_type(erased_bound(params.at(i).Sym()))) }
+    let stored = c.parcel_properties(class)
+    let properties: Vec<plugins.parcelize.Property> = []
+    for i in 0i64..stored.len() { properties.push(plugins.parcelize.Property { name: stored.at(i).Name().to_str() }) }
+    let reader = ParcelReader { c, for_class, for_property: [], stored, sources: [], parcelers: [], target: plugins.parcelize.Target {
+        name: check.fqName(cls).to_str(), kind: if class.Enum() { .Enum } else if class.Object() { .Object } else { .Class }, type_args,
+        parceler: if companion.is_nil() { .None } else { .Some(check.fqName(companion).to_str()) },
+        properties, has_ignored: stored.len() != class.CtorParams().len(),
+    } }
+    let body = loop {
+        break try {
+            if write { plugins.parcelize.write_to_parcel(reader.target)? } else { plugins.parcelize.create_from_parcel(reader.target)? }
+        } catch {
+            plugins.parcelize.Missing { what } => {
+                reader.describe(what)
+                continue
+            }
+            plugins.parcelize.Failure { why } => {
+                if write { c.cannot_parcel(class.P(), reader, why) }
                 return
             }
-            let t3_ = (syntax.FunDeclPtr { h: gen.expect(members.at(0), typeid.T_syntax_FunDeclPtr).d.to_u32() }).Body()
-            let t4_ = rt.Iface {}
-            d.set_Body(t3_)
-            d.set_ExprBody(t4_)
+        }
+    }
+    let block = c.parcel_block(class, body.source) ?? { return }
+    if !body.symbols.is_empty() { check.replace_names(block.as_node(), reader.symbols(body.symbols, class.P())) }
+    f.set_Body(block)
+}
+
+priv fn CheckerPtr.cannot_parcel(c: check.CheckerPtr, at: syntax.Pos, r: ParcelReader, why: plugins.parcelize.Reason) needs { rt.Go } {
+    let shown = match why {
+        .Reported => return
+        .Value { value, whole } => {
+            let t = r.sources[value.index.to_u64()].ty
+            (if whole { t } else { t.NonNull() }).String()
+        }
+        .Type { shown } => rt.Str.of(shown)
+    }
+    c.unsupported(at, rt.text("parcelize"), rt.text("parcelize can't write a property of type %s"), rt.slice_of<rt.Iface>([bridge.text(shown)]))
+}
+
+priv fn parcel_class(cls: types.ClassSymPtr) -> syntax.ClassDeclPtr needs { rt.Go } {
+    let (class, _) = syntax.ClassDeclPtr.narrow(cls.Decl())
+    class
+}
+
+/// The statements of a function, at the position of the class.
+priv fn CheckerPtr.parcel_block(c: check.CheckerPtr, class: syntax.ClassDeclPtr, statements: str) -> Option<syntax.BlockPtr> needs { rt.Go } {
+    let (members, err) = check.parseMembers(c.file().Path(), class.P(), rt.Str.of("fun f() {\n$statements}\n"))
+    if err.is_nil() && syntax.node(members.at(0)) is .FunDecl(f) { return .Some(f.Body()) }
+    c.errorf(class.P(), rt.Str {}, rt.text("parcelize: %v"), rt.slice_of<rt.Iface>([err]))
+    .None
+}
+
+/// Changes `describeContents`, declared to return 0, for a class that holds a file descriptor.
+priv fn CheckerPtr.describe_parcel(c: check.CheckerPtr, f: syntax.FunDeclPtr, cls: types.ClassSymPtr) needs { rt.Go } {
+    let class = parcel_class(cls)
+    if class.Enum() { return }
+    let stored = c.parcel_properties(class)
+    for i in 0i64..stored.len() {
+        let sym = stored.at(i).Sym()
+        if !sym.is_nil() && has_file_descriptor(erased(sym.Type())) {
+            f.set_Body(c.parcel_block(class, plugins.parcelize.describe_file_descriptor()) ?? { return })
+            f.set_ExprBody(rt.Iface {})
             return
         }
     }
 }
 
-// parcelNewArray writes the body of Creator's newArray, d, of class cls:
-// its companion object's newArray, if the companion is a Parceler that
-// declares one, as kotlinc's. The body that addParcelMembers declares
-// makes an array of nulls.
-@overflow(wrap)
-pub fn CheckerPtr.parcelNewArray(c: check.CheckerPtr, d: syntax.FunDeclPtr, cls: types.ClassSymPtr) needs { rt.Go } {
-    let frame_ = rt.frame(6)
-    defer { rt.unframe(frame_) }
-    let cd = syntax.ClassDeclPtr { h: gen.expect(cls.Decl(), typeid.T_syntax_ClassDeclPtr).d.to_u32() }
-    let (comp, ok) = c.parcelParceler(cd, cls, false)
-    if (!ok) || comp.is_nil() {
-        return
+priv fn has_file_descriptor(t: types.Type) -> bool needs { rt.Go } {
+    if t.K != types.Class { return false }
+    if t.C.Name().is("java/io/FileDescriptor") { return true }
+    if t.A.is_nil() { return false }
+    let args = types.ArgsPtr.List(t.A)
+    for i in 0i64..args.len() {
+        if args.at(i).V != types.Star && has_file_descriptor(args.at(i).T) { return true }
     }
-    let declared = false
-    let (ccd, ok) = syntax.ClassDeclPtr.narrow(comp.Decl())
-    if ok {
-        let items = ccd.Members()
-        for index in 0i64..items.len() {
-            let m = items.at(index)
-            if syntax.node(m) is .FunDecl(f) && f.Name().is("newArray") && f.Params().len() == 1 && f.Recv().is_nil() {
-                declared = true
-            }
-        }
-    }
-    if !declared {
-        return
-    }
-    // Parceler's newArray makes an Array<C>, which Creator's is of C?;
-    // of C<*> for a generic class.
-    let name = check.fqName(cls)
-    let n = cls.TypeParams().len()
-    if n > 0 {
-        name = name.concat(rt.text("<").concat(characters.repeat(rt.text("*, "), n - 1)).concat(rt.text("*>")))
-    }
-    let t4_ = check.fqName(comp)
-    let t5_ = display.format(rt.text("fun f(): kotlin.Array<%[2]s?> {\nreturn %[1]s.newArray(size) as kotlin.Array<%[2]s?>\n}\n"), rt.slice_at<rt.Iface>(frame_.at, [bridge.text(t4_), bridge.text(name)]))
-    let (members, err) = check.parseMembers(c.file().Path(), cd.P(), t5_)
-    if !err.is_nil() {
-        c.errorf(cd.P(), rt.Str { v: 0 }, rt.text("parcelize: %v"), rt.slice_at<rt.Iface>(frame_.at + 4, [err]))
-        return
-    }
-    let t6_ = (syntax.FunDeclPtr { h: gen.expect(members.at(0), typeid.T_syntax_FunDeclPtr).d.to_u32() }).Body()
-    let t7_ = rt.Iface {}
-    d.set_Body(t6_)
-    d.set_ExprBody(t7_)
+    false
 }
 
-// parcelParceler returns class cls's companion object if it is a
-// kotlinx.parcelize.Parceler, which writes and reads the class, or nil.
-// Without one, the constructor's parameters must be properties, which
-// the class is written as: it reports, and returns false, if one isn't,
-// in writeToParcel (write). It also returns false, reporting that kc
-// can't, if the class star-projected isn't of the Parceler's type.
-@overflow(wrap)
-pub fn CheckerPtr.parcelParceler(c: check.CheckerPtr, cd: syntax.ClassDeclPtr, cls: types.ClassSymPtr, write: bool) -> (types.ClassSymPtr, bool) needs { rt.Go } {
-    let frame_ = rt.frame(4)
-    defer { rt.unframe(frame_) }
-    let pc = c.u().ext().class(rt.text("kotlinx/parcelize/Parceler"))
-    if cls.Companion().is_nil() || pc.is_nil() || (!cls.Companion().IsSubclassOf(pc)) {
-        let items = cd.CtorParams()
-        for index in 0i64..items.len() {
-            let p = items.at(index)
-            if p.Default().is_nil() && c.parcelMarker(p.Modifiers_Annotations(), rt.text("IgnoredOnParcel")) {
-                if write {
-                    c.unsupported(p.P(), rt.text("parcelize"), rt.text("an ignored parcel property needs a default value"), rt.Slice<rt.Iface> {})
-                }
-                return (types.ClassSymPtr {}, false)
-            }
-            if (!p.IsProp()) && (!cd.Enum()) {
-                if write {
-                    c.errorf(p.P(), rt.text("PARCELABLE_CONSTRUCTOR_PARAMETER_SHOULD_BE_VAL_OR_VAR"), rt.text("'Parcelable' constructor parameter should be 'val' or 'var'"), rt.Slice<rt.Iface> {})
-                }
-                return (types.ClassSymPtr {}, false)
-            }
-        }
-        return (types.ClassSymPtr {}, true)
+/// Changes `newArray`, declared to make an array of nulls, for a class whose companion
+/// object is a `Parceler` with a `newArray` of its own.
+priv fn CheckerPtr.parcel_array(c: check.CheckerPtr, f: syntax.FunDeclPtr, cls: types.ClassSymPtr) needs { rt.Go } {
+    let class = parcel_class(cls)
+    let companion = c.parceler_companion(class, cls, false) catch { Reported {} => return }
+    if companion.is_nil() { return }
+    let (declared, ok) = syntax.ClassDeclPtr.narrow(companion.Decl())
+    if !ok { return }
+    let own = false
+    let members = declared.Members()
+    for i in 0i64..members.len() {
+        if syntax.node(members.at(i)) is .FunDecl(m) && m.Name().is("newArray") && m.Params().len() == 1 && m.Recv().is_nil() { own = true }
     }
-    let (pt, ok) = c.asSuper(types.ClassType(cls.Companion()), pc)
-    if ok {
-        let r#self = types.ClassType(cls)
-        if cls.TypeParams().len() > 0 {
-            let args = { let t3_ = cls.TypeParams().len(); rt.Slice.make<types.Arg>(t3_, t3_) }
-            let items = args
-            for i in 0i64..items.len() {
-                args.set(i, types.Arg { V: types.Star })
-            }
-            r#self = types.GenericType(cls, args)
-        }
-        if !c.subtype(r#self, check.parcelArg(pt, 0)) {
-            if write {
-                let t5_ = check.parcelArg(pt, 0)
-                c.unsupported(cd.P(), rt.text("parcelize"), rt.text("a Parceler companion object of %s, not %s, is not supported"), rt.slice_at<rt.Iface>(frame_.at, [bridge.kotlin_type(t5_), bridge.kotlin_type(r#self)]))
-            }
-            return (types.ClassSymPtr {}, false)
-        }
-    }
-    return (cls.Companion(), true)
+    if !own { return }
+    let source = plugins.parcelize.new_array(check.fqName(companion).to_str(), check.fqName(cls).to_str(), cls.TypeParams().len().to_u64())
+    f.set_Body(c.parcel_block(class, source) ?? { return })
+    f.set_ExprBody(rt.Iface {})
 }
 
-// parcelScope returns the @TypeParceler annotations among annotations
-// m, of a class or a constructor property. It reports, and returns false,
-// what kotlinc reports as an error, which it leaves to kotlinc: a
-// Parceler of another type, or one type twice.
-@overflow(wrap)
-pub fn CheckerPtr.parcelScope(c: check.CheckerPtr, m: syntax.ModifiersPtr) -> (rt.Slice<check.ParcelEntry>, bool) needs { rt.Go } {
-    let frame_ = rt.frame(2)
-    defer { rt.unframe(frame_) }
-    let r#scope: rt.Slice<check.ParcelEntry> = rt.Slice<check.ParcelEntry> {}
-    let items = m.Annotations()
-    for i in 0i64..items.len() {
-        let a = syntax.AnnotationPtr { h: rt.handle(m.Annotations().addr(i)) }
-        if !a.Name().is("TypeParceler") && !a.Name().is("kotlinx.parcelize.TypeParceler") {
-            continue
+/// The constructor's properties without the ignored ones, which keep their defaults.
+priv fn CheckerPtr.parcel_properties(c: check.CheckerPtr, class: syntax.ClassDeclPtr) -> rt.Slice<syntax.CtorParamPtr> needs { rt.Go } {
+    let file = c.parcelize_file()
+    let stored = rt.Slice<syntax.CtorParamPtr> {}
+    let params = class.CtorParams()
+    for i in 0i64..params.len() {
+        if !file.is_ignored(parcelize_annotations(params.at(i).Modifiers_Annotations())) { stored = stored.push(params.at(i)) }
+    }
+    stored
+}
+
+priv fn CheckerPtr.parceler_interface(c: check.CheckerPtr) -> types.ClassSymPtr needs { rt.Go } {
+    c.u().ext().class(rt.text("kotlinx/parcelize/Parceler"))
+}
+
+/// The companion object if it is a `Parceler`, which writes and reads the class. Without
+/// one, the constructor may only take properties. `report` is for one of the class's
+/// functions, so that an error isn't repeated.
+priv fn CheckerPtr.parceler_companion(c: check.CheckerPtr, class: syntax.ClassDeclPtr, cls: types.ClassSymPtr, report: bool) -> types.ClassSymPtr needs { rt.Go } fails { Reported } {
+    let parceler = c.parceler_interface()
+    let companion = cls.Companion()
+    if companion.is_nil() || parceler.is_nil() || !companion.IsSubclassOf(parceler) {
+        let file = c.parcelize_file()
+        let params = class.CtorParams()
+        for i in 0i64..params.len() {
+            let p = params.at(i)
+            if p.Default().is_nil() && file.is_ignored(parcelize_annotations(p.Modifiers_Annotations())) {
+                if report { c.unsupported(p.P(), rt.text("parcelize"), rt.text("an ignored parcel property needs a default value"), rt.Slice<rt.Iface> {}) }
+                fail Reported {}
+            }
+            if !p.IsProp() && !class.Enum() {
+                if report { c.errorf(p.P(), rt.text("PARCELABLE_CONSTRUCTOR_PARAMETER_SHOULD_BE_VAL_OR_VAR"), rt.text("'Parcelable' constructor parameter should be 'val' or 'var'"), rt.Slice<rt.Iface> {}) }
+                fail Reported {}
+            }
         }
-        if a.TypeArgs().len() != 2 || a.TypeArgs().at(0).Type().is_nil() || a.TypeArgs().at(1).Type().is_nil() {
+        return types.ClassSymPtr {}
+    }
+    let (found, ok) = c.asSuper(types.ClassType(companion), parceler)
+    if ok {
+        let own = types.ClassType(cls)
+        let count = cls.TypeParams().len()
+        if count > 0 {
+            let stars = rt.Slice.make<types.Arg>(count, count)
+            for i in 0i64..count { stars.set(i, types.Arg { V: types.Star }) }
+            own = types.GenericType(cls, stars)
+        }
+        let written = readable_arg(found, 0)
+        if !c.subtype(own, written) {
+            if report { c.unsupported(class.P(), rt.text("parcelize"), rt.text("a Parceler companion object of %s, not %s, is not supported"), rt.slice_of<rt.Iface>([bridge.kotlin_type(written), bridge.kotlin_type(own)])) }
+            fail Reported {}
+        }
+    }
+    companion
+}
+
+/// A `@TypeParceler`: the `Parceler` that writes the values of a type.
+@derive(Copy)
+priv struct TypeParceler {
+    of: types.Type
+    parceler: types.ClassSymPtr
+}
+
+/// The `@TypeParceler`s among the annotations of a class or property.
+priv fn CheckerPtr.type_parcelers(c: check.CheckerPtr, annotations: rt.Slice<syntax.Annotation>) -> Vec<TypeParceler> needs { rt.Go } fails { Reported } {
+    let found: Vec<TypeParceler> = []
+    for i in 0i64..annotations.len() {
+        let a = syntax.AnnotationPtr { h: rt.handle(annotations.addr(i)) }
+        if !a.Name().is("TypeParceler") && !a.Name().is("kotlinx.parcelize.TypeParceler") { continue }
+        let args = a.TypeArgs()
+        if args.len() != 2 || args.at(0).Type().is_nil() || args.at(1).Type().is_nil() {
             c.unsupported(a.P(), rt.text("parcelize"), rt.text("@TypeParceler needs a type and a Parceler"), rt.Slice<rt.Iface> {})
-            return (rt.Slice<check.ParcelEntry> {}, false)
+            fail Reported {}
         }
-        let t = c.resolveType(a.TypeArgs().at(0).Type())
-        let (obj, ok) = c.parcelerObject(a, c.resolveType(a.TypeArgs().at(1).Type()), true)
-        if !ok {
-            return (rt.Slice<check.ParcelEntry> {}, false)
+        let of = c.resolveType(args.at(0).Type())
+        let parceler = c.parceler_named(a, c.resolveType(args.at(1).Type()), true)?
+        let own = types.ClassType(parceler)
+        let bound = types.GenericType(c.parceler_interface(), rt.slice_of<types.Arg>([types.Arg { T: of, V: types.In }]))
+        if of.K != types.Invalid && !c.subtype(own, bound) {
+            c.errorf(args.at(1).P(), rt.text("UPPER_BOUND_VIOLATED"), rt.text("type argument is not within its bounds: type parameter '%s' must be subtype of '%s', but actual: '%s'"), rt.slice_of<rt.Iface>([bridge.text(rt.text("P")), bridge.kotlin_type(bound), bridge.kotlin_type(own)]))
+            fail Reported {}
         }
-        let p = types.ClassType(obj)
-        let bound = types.GenericType(c.u().ext().class(rt.text("kotlinx/parcelize/Parceler")), rt.slice_of<types.Arg>([types.Arg { T: t, V: types.In }]))
-        if t.K != types.Invalid && !c.subtype(p, bound) {
-            c.errorf(a.TypeArgs().at(1).P(), rt.text("UPPER_BOUND_VIOLATED"), rt.text("type argument is not within its bounds: type parameter '%s' must be subtype of '%s', but actual: '%s'"), rt.slice_of<rt.Iface>([bridge.text(rt.text("P")), bridge.kotlin_type(bound), bridge.kotlin_type(p)]))
-            return (rt.Slice<check.ParcelEntry> {}, false)
-        }
-        let items = r#scope
-        for index in 0i64..items.len() {
-            let e = items.at(index)
-            if c.sameType(e.t, t) {
-                c.unsupported(a.P(), rt.text("parcelize"), rt.text("@TypeParceler for %s twice"), rt.slice_at<rt.Iface>(frame_.at, [bridge.kotlin_type(t)]))
-                return (rt.Slice<check.ParcelEntry> {}, false)
+        for other in found {
+            if c.sameType(other.of, of) {
+                c.unsupported(a.P(), rt.text("parcelize"), rt.text("@TypeParceler for %s twice"), rt.slice_of<rt.Iface>([bridge.kotlin_type(of)]))
+                fail Reported {}
             }
         }
-        r#scope = r#scope.push(check.ParcelEntry { t: t, obj: obj })
+        found.push(TypeParceler { of, parceler })
     }
-    return (r#scope, true)
+    found
 }
 
-// typeText writes type t as Kotlin, as kotlinType does, and a function
-// type too.
-@overflow(wrap)
-pub fn ParcelGenPtr.typeText(g: check.ParcelGenPtr, t: types.Type) -> rt.Str needs { rt.Go } {
-    if t.IsFunc() && (!t.IsSuspendFunc()) && (!t.IsComposableFunc()) && t.Contexts() == 0 {
-        let args = { let t1_ = types.ArgsPtr.Len(t.A); rt.Slice.make<rt.Str>(t1_, t1_) }
-        let items = types.ArgsPtr.List(t.A)
-        for i in 0i64..items.len() {
-            let a = items.at(i)
-            if a.V != types.Inv {
-                g.r#fail(t)
-                return rt.text("kotlin.Any")
+/// The class that an annotation names as a `Parceler`. As with kotlinc, `@WriteWith` takes
+/// only an object and `@TypeParceler` any class.
+/// shortcut: no generic class, when code has one.
+priv fn CheckerPtr.parceler_named(c: check.CheckerPtr, a: syntax.AnnotationPtr, t: types.Type, any_class: bool) -> types.ClassSymPtr needs { rt.Go } fails { Reported } {
+    let parceler = c.parceler_interface()
+    if t.K == types.Class && !parceler.is_nil() && (t.C.Object() || (any_class && t.C.TypeParams().len() == 0)) && t.C.IsSubclassOf(parceler) { return t.C }
+    c.unsupported(a.P(), rt.text("parcelize"), rt.text("the Parceler of @%s must be an object"), rt.slice_of<rt.Iface>([bridge.text(a.Name())]))
+    fail Reported {}
+}
+
+/// Describes the types of a class's properties.
+priv struct ParcelReader {
+    c: check.CheckerPtr
+    /// The `@TypeParceler`s of the class and of the property.
+    for_class: Vec<TypeParceler>
+    for_property: Vec<TypeParceler>
+    stored: rt.Slice<syntax.CtorParamPtr>
+    /// What each value of `target` describes.
+    sources: Vec<ParcelType>
+    /// The classes that `Parceler.Class` numbers.
+    parcelers: Vec<types.ClassSymPtr>
+    target: plugins.parcelize.Target
+}
+
+/// A type and how it is written, or nil. `in_data` says that it is in a class annotated
+/// `@DataClass`.
+@derive(Copy)
+priv struct ParcelType {
+    ty: types.Type
+    ref: syntax.TypeRefPtr
+    in_data: bool
+}
+
+/// Describes what the plugin asks for.
+priv fn ParcelReader.describe(mut r: ParcelReader, needed: plugins.parcelize.Needed) needs { rt.Go } {
+    match needed {
+        .Property { index } => {
+            let p = r.stored.at(index.to_i64())
+            let ty: plugins.parcelize.Described = .Wrong
+            if (try r.c.type_parcelers(p.Modifiers_Annotations())) is .Ok(found) {
+                r.for_property = found.clone()
+                ty = .As(r.add(ParcelType { ty: erased(p.Sym().Type()), ref: p.Type(), in_data: false }))
             }
-            args.set(i, g.typeText(a.T))
+            r.target.properties[index].ty = ty
         }
-        let s = rt.text("(").concat(rt.Str.join(args.sub(0, args.len() - 1), rt.text(", "))).concat(rt.text(") -> ")).concat(args.at(args.len() - 1))
-        if t.N {
-            s = rt.text("(").concat(s).concat(rt.text(")?"))
+        .Part { of, index } => {
+            let source = r.sources[of.index.to_u64()]
+            let t = source.ty.NonNull()
+            let i = index.to_i64()
+            let part = ParcelType { ty: parcel_part(t, i), ref: written_arg(source.ref, t, i), in_data: source.in_data }
+            if !has_written_args(t) { part.ref = syntax.TypeRefPtr {} }
+            let value = r.add(part)
+            r.target.values[of.index.to_u64()].parts[index].ty = .As(value)
         }
-        return s
+        .Field { of, index } => {
+            let t = r.sources[of.index.to_u64()].ty.NonNull()
+            let p = data_properties(t.C)[index]
+            let value = r.add(ParcelType { ty: types.Subst_Apply(r.c.memberSubst(t, t.C), p.PropSym().Type()), ref: p.Type(), in_data: true })
+            r.target.values[of.index.to_u64()].fields[index].ty = .As(value)
+        }
     }
-    let (s, ok) = check.kotlinType(t)
-    if !ok {
-        g.r#fail(t)
-        return rt.text("kotlin.Any")
-    }
-    return s
 }
 
-// parcelBound returns the type that type parameter p erases to, as the
-// plugin dispatches on it: its erased upper bound, the first bound that
-// is a class rather than an interface, or else the first, with the type
-// arguments that name type parameters star-projected (Comparable<*> for
-// T : Comparable<T>). The reads of p's values are of that type, and the
-// class's constructor is called with it as p's type argument, which
-// needn't be within p's bounds in a plugin's code (state.plugin).
-@overflow(wrap)
-pub fn parcelBound(p: types.TypeParamSymPtr) -> types.Type needs { rt.Go } {
-    let b = p.ErasureBound()
-    if b.IsParam() {
-        return check.parcelErase(b)
-        // T : U
-    }
-    if b.K != types.Class || b.A.is_nil() {
-        return b
-    }
-    let args = { let t1_ = types.ArgsPtr.Len(b.A); rt.Slice.make<types.Arg>(t1_, t1_) }
-    let items = types.ArgsPtr.List(b.A)
-    for i in 0i64..items.len() {
-        let a = items.at(i)
-        args.set(i, a)
-        if a.V != types.Star && check.parcelHasParam(a.T) {
-            args.set(i, types.Arg { V: types.Star })
-        }
-    }
-    b.A = types.MakeArgs(args)
-    return b
+priv fn ParcelReader.add(mut r: ParcelReader, source: ParcelType) -> plugins.parcelize.ValueId needs { rt.Go } {
+    let t = source.ty
+    let parceler = r.custom(t, source.ref)
+    let raw = parceler is .None && r.c.is_raw(source.ref)
+    let parts: Vec<plugins.parcelize.Part> = []
+    let fields: Vec<plugins.parcelize.Property> = []
+    let kind: plugins.parcelize.Kind = if parceler is .None { r.kind(mut parts, mut fields, source) } else { .Other }
+    r.target.values.push(plugins.parcelize.Value { kind, ty: type_text(t), is_value: types.IsValue(t), parceler, raw, parts, fields })
+    r.sources.push(source)
+    plugins.parcelize.ValueId { index: (r.sources.len() - 1).to_u32() }
 }
 
-// fresh returns a new local's name, which no name in the program can hide.
-@overflow(wrap)
-pub fn ParcelGenPtr.fresh(g: check.ParcelGenPtr, prefix: rt.Str) -> rt.Str needs { rt.Go } {
-    let frame_ = rt.frame(4)
-    defer { rt.unframe(frame_) }
-    g.set_n(g.n() + 1)
-    return display.format(rt.text("`$%s%d`"), rt.slice_at<rt.Iface>(frame_.at, [bridge.text(prefix), bridge.integer(g.n())]))
+priv fn type_text(t: types.Type) -> plugins.parcelize.TypeText needs { rt.Go } {
+    let text = parcel_type(t)
+    if t.N && text is .Kotlin(_) { text = parcel_type(t.NonNull()) }
+    plugins.parcelize.TypeText { text, nullable: t.N, is_function: t.IsFunc() }
 }
 
-@overflow(wrap)
-pub fn ParcelGenPtr.stmt(g: check.ParcelGenPtr, format: rt.Str, args: rt.Slice<rt.Iface>) needs { rt.Go } {
-    let _ = display.writef(rt.Iface { t: typeid.T_bytes_BufferPtr, d: (byteio.Buffer { h: ParcelGen_body.embedded(g.h) }).h.to_u64() }, format, args)
-    let _ = (byteio.Buffer { h: ParcelGen_body.embedded(g.h) }).WriteByte(10)
-}
-
-// An ignored property keeps the constructor default. The creator must
-// omit its argument even if it sits between two stored properties.
-@overflow(wrap)
-pub fn CheckerPtr.parcelParams(c: check.CheckerPtr, cd: syntax.ClassDeclPtr) -> rt.Slice<syntax.CtorParamPtr> needs { rt.Go } {
-    let stored: rt.Slice<syntax.CtorParamPtr> = rt.Slice<syntax.CtorParamPtr> {}
-    let items = cd.CtorParams()
-    for index in 0i64..items.len() {
-        let p = items.at(index)
-        if !c.parcelMarker(p.Modifiers_Annotations(), rt.text("IgnoredOnParcel")) {
-            stored = stored.push(p)
-        }
-    }
-    return stored
-}
-
-// parcelErase returns type t with each type parameter in it replaced by
-// its bound, nullable if the parameter's value can be null, as the
-// plugin dispatches on a type parameter's erased upper bound. A type
-// parameter whose bound the plugin writes by its type arguments, which
-// it fails to (parcelNeedsArgs), is left as it is, which kc can't write.
-@overflow(wrap)
-pub fn parcelErase(t: types.Type) -> types.Type needs { rt.Go } {
-    let t = t
-    if t.K == types.TypeParam {
-        let b = check.parcelBound(t.Param())
-        if check.parcelNeedsArgs(b) {
-            return t
-        }
-        if t.N || (t.Param().NullableBound() && (!t.D)) {
-            return b.Nullable()
-        }
-        return b.NonNull()
-    }
-    if t.K != types.Class || t.A.is_nil() {
-        return t
-    }
-    let args = { let t1_ = types.ArgsPtr.Len(t.A); rt.Slice.make<types.Arg>(t1_, t1_) }
-    let changed = false
-    let items = types.ArgsPtr.List(t.A)
-    for i in 0i64..items.len() {
-        let a = items.at(i)
-        args.set(i, a)
-        if a.V != types.Star {
-            types.Arg_T.slot(args, i).set(check.parcelErase(a.T))
-            changed = changed || !types.Type.same(args.at(i).T, a.T)
-        }
-    }
-    if changed {
-        t.A = types.MakeArgs(args)
-    }
-    return t
-}
-
-// serializer returns how the plugin writes a value of type t, as its
-// IrParcelSerializerFactory picks it: by the exact class for the types
-// it knows, then Parcelables, binders, objects, enums, functions and
-// Serializables, and else with writeValue. It returns nil for a type kc
-// can't write.
-//
-// ref is the type as written, if it is known, whose type arguments are
-// t's. kc writes a type with writeValue only if it, or a type it is an
-// argument of, is annotated @RawValue (raw), as kotlinc reports an error
-// for one that isn't, which it leaves to kotlinc.
-@overflow(wrap)
-pub fn ParcelGenPtr.serializer(g: check.ParcelGenPtr, t: types.Type, ref: syntax.TypeRefPtr, raw: bool) -> check.ParcelSerPtr needs { rt.Go } {
-    let t = t
-    let raw = raw
-    let (s, ok) = g.custom(t, ref)
-    if !s.is_nil() || (!ok) {
-        return s
-    }
-    if !ref.is_nil() {
-        let items = ref.Annotations()
-        for index in 0i64..items.len() {
-            let a = items.at(index)
-            // A platform typealias can expose the marker under a common name.
-            let cls = g.c().lookupClass(a.Name)
-            if !cls.is_nil() && (cls.Name().is("kotlinx/parcelize/RawValue") || cls.Name().is("kotlinx/android/parcel/RawValue")) {
-                raw = true
-            }
-        }
-    }
-    t = t.NonNull()
+/// The kind of a type, with the types in it that matter.
+priv fn ParcelReader.kind(r: ParcelReader, mut parts: Vec<plugins.parcelize.Part>, mut fields: Vec<plugins.parcelize.Property>, source: ParcelType) -> plugins.parcelize.Kind needs { rt.Go } {
+    let t = source.ty.NonNull()
     match t.K {
-        types.String => {
-            return check.ParcelSerPtr.new_(check.ParcelSer { kind: check.parcelSimple, write: rt.text("writeString"), read: rt.text("readString") })
-        }
-        types.Int | types.Long | types.Float | types.Double | types.Byte | types.Short | types.Char | types.Bool => {
-            return check.ParcelSerPtr.new_(check.ParcelSer { kind: check.parcelPrimitive, nullAware: true })
-        }
-        types.Class => {
-        }
-        types.Any => {
-            return g.value(t, raw)
-        }
-        _ => {
-            g.r#fail(t)
-            return check.ParcelSerPtr {}
-        }
+        types.String => return .String
+        types.Int => return .Primitive(.Int)
+        types.Long => return .Primitive(.Long)
+        types.Float => return .Primitive(.Float)
+        types.Double => return .Primitive(.Double)
+        types.Byte => return .Primitive(.Byte)
+        types.Short => return .Primitive(.Short)
+        types.Char => return .Primitive(.Char)
+        types.Bool => return .Primitive(.Boolean)
+        types.Any => return .Any
+        types.Class => ()
+        _ => return .Other
     }
-    if t.IsFunc() {
-        if t.IsSuspendFunc() || t.IsComposableFunc() || t.Contexts() > 0 {
-            g.r#fail(t)
-            return check.ParcelSerPtr {}
-        }
-        return check.ParcelSerPtr.new_(check.ParcelSer { kind: check.parcelSimple, write: rt.text("writeSerializable"), read: rt.text("readSerializable"), cast: true, wcast: rt.text("java.io.Serializable") })
-    }
+    if t.IsFunc() { return if t.IsSuspendFunc() || t.IsComposableFunc() || t.Contexts() > 0 { .Other } else { .Function } }
     let cls = t.C
     cls.Ensure()
-    let name = cls.KotlinName()
-    if rt.Str.eq(name, rt.Str { v: 0 }) {
-        name = cls.Name()
-    }
-    let s = g.special(t, name)
-    if !s.is_nil() {
-        return s
-    }
-    let key = check.ParcelGenPtr_serializer_lookup(name)
-    if rt.Str.eq(key, rt.Str { v: 0 }) {
-        key = check.ParcelGenPtr_serializer_lookup(cls.Name())
-    }
-    if rt.Str.eq(key, rt.Str { v: 0 }) {
-        key = name
-    }
-    let t3_ = key
-    if t3_.is("kotlin/CharSequence") || t3_.is("java/lang/CharSequence") {
-        return check.ParcelSerPtr.new_(check.ParcelSer { kind: check.parcelCharSequence })
-    } else if t3_.is("android/os/Bundle") {
-        return check.ParcelSerPtr.new_(check.ParcelSer { kind: check.parcelLoader, write: rt.text("writeBundle"), read: rt.text("readBundle") })
-    } else if t3_.is("android/os/PersistableBundle") {
-        return check.ParcelSerPtr.new_(check.ParcelSer { kind: check.parcelLoader, write: rt.text("writePersistableBundle"), read: rt.text("readPersistableBundle") })
-    } else if t3_.is("kotlin/Array") || t3_.is("kotlin/ShortArray") {
-        let e = types.ArrayElem(t)
-        let eref = check.parcelArgRef(ref, t, 0)
-        if key.is("kotlin/ShortArray") {
-            eref = syntax.TypeRefPtr {}
-        }
-        if key.is("kotlin/Array") && (!g.hasCustom(e, eref)) {
-            let en = e.NonNull()
-            if en.K == types.String {
-                return check.ParcelSerPtr.new_(check.ParcelSer { kind: check.parcelSimple, write: rt.text("writeStringArray"), read: rt.text("createStringArray") })
-            } else if check.isClass(en, rt.text("android/os/IBinder")) {
-                return check.ParcelSerPtr.new_(check.ParcelSer { kind: check.parcelSimple, write: rt.text("writeBinderArray"), read: rt.text("createBinderArray") })
-            }
-        }
-        return g.withElem(check.ParcelSerPtr.new_(check.ParcelSer { kind: check.parcelArray, nullAware: true }), e, eref, raw)
-    } else if t3_.is("android/util/SparseIntArray") {
-        return g.withElem(check.ParcelSerPtr.new_(check.ParcelSer { kind: check.parcelSparse, nullAware: true, coll: rt.text("android.util.SparseIntArray") }), types.IntType.get_(), syntax.TypeRefPtr {}, raw)
-    } else if t3_.is("android/util/SparseLongArray") {
-        return g.withElem(check.ParcelSerPtr.new_(check.ParcelSer { kind: check.parcelSparse, nullAware: true, coll: rt.text("android.util.SparseLongArray") }), types.LongType.get_(), syntax.TypeRefPtr {}, raw)
-    } else if t3_.is("android/util/SparseArray") {
-        let e = check.parcelArg(t, 0)
-        return g.withElem(check.ParcelSerPtr.new_(check.ParcelSer { kind: check.parcelSparse, nullAware: true, coll: rt.text("android.util.SparseArray<").concat(g.typeText(e)).concat(rt.text(">")) }), e, check.parcelArgRef(ref, t, 0), raw)
-    }
-    if check.parcel_simple(key) is .Some(simple) {
-        // A primitive array, or SparseBooleanArray, whose elements a
-        // custom Parceler writes is written as any array, or sparse array.
-        if cls.Elem_K() != types.Invalid && cls.Array() && g.hasCustom(cls.Elem(), syntax.TypeRefPtr {}) {
-            return g.withElem(check.ParcelSerPtr.new_(check.ParcelSer { kind: check.parcelArray, nullAware: true }), cls.Elem(), syntax.TypeRefPtr {}, raw)
-        } else if key.is("android/util/SparseBooleanArray") && g.hasCustom(types.BoolType.get_(), syntax.TypeRefPtr {}) {
-            return g.withElem(check.ParcelSerPtr.new_(check.ParcelSer { kind: check.parcelSparse, nullAware: true, coll: rt.text("android.util.SparseBooleanArray") }), types.BoolType.get_(), syntax.TypeRefPtr {}, raw)
-        }
-        return check.ParcelSerPtr.new_(simple)
-    }
-    if check.parcel_collection(key) is .Some(c) {
-        if c.kind == check.parcelMap {
-            let k = check.parcelArg(t, 0)
-            let v = check.parcelArg(t, 1)
-            let s = check.ParcelSerPtr.new_(check.ParcelSer { kind: check.parcelMap, nullAware: true, coll: c.coll.concat(rt.text("<")).concat(g.typeText(k)).concat(rt.text(", ")).concat(g.typeText(v)).concat(rt.text(">")), capacity: c.capacity, persistent: c.persistent })
-            s.set_key(g.serializer(k, check.parcelArgRef(ref, t, 0), raw))
-            if s.key().is_nil() {
-                return check.ParcelSerPtr {}
-            }
-            return g.withElem(s, v, check.parcelArgRef(ref, t, 1), raw)
-        }
-        let e = check.parcelArg(t, 0)
-        if c.fast && (!g.hasCustom(e, check.parcelArgRef(ref, t, 0))) {
-            // An immutable list's is converted, after a null marker.
-            let marker = !rt.Str.eq(c.persistent, rt.Str { v: 0 })
-            let en = e.NonNull()
-            if en.K == types.String {
-                return check.ParcelSerPtr.new_(check.ParcelSer { kind: check.parcelSimple, write: rt.text("writeStringList"), read: rt.text("createStringArrayList"), nullAware: marker, persistent: c.persistent })
-            } else if check.isClass(en, rt.text("android/os/IBinder")) {
-                return check.ParcelSerPtr.new_(check.ParcelSer { kind: check.parcelSimple, write: rt.text("writeBinderList"), read: rt.text("createBinderArrayList"), nullAware: marker, persistent: c.persistent })
-            }
-        }
-        return g.withElem(check.ParcelSerPtr.new_(check.ParcelSer { kind: check.parcelCollection, nullAware: true, coll: c.coll.concat(rt.text("<")).concat(g.typeText(e)).concat(rt.text(">")), capacity: c.capacity, persistent: c.persistent }), e, check.parcelArgRef(ref, t, 0), raw)
-    }
-    let p = g.c().u().ext().class(rt.text("android/os/Parcelable"))
-    if !p.is_nil() && cls.IsSubclassOf(p) {
-        if g.efficient(cls) {
-            return check.ParcelSerPtr.new_(check.ParcelSer { kind: check.parcelEfficient, nullAware: true })
-        }
-        return check.ParcelSerPtr.new_(check.ParcelSer { kind: check.parcelGeneric })
-    }
-    let b = g.c().u().ext().class(rt.text("android/os/IBinder"))
-    if !b.is_nil() && cls.IsSubclassOf(b) {
-        return check.ParcelSerPtr.new_(check.ParcelSer { kind: check.parcelSimple, write: rt.text("writeStrongBinder"), read: rt.text("readStrongBinder"), cast: cls != b })
-    }
-    if cls.Object() {
-        return check.ParcelSerPtr.new_(check.ParcelSer { kind: check.parcelObject })
-    }
-    if !cls.Entries().is_nil() {
-        return check.ParcelSerPtr.new_(check.ParcelSer { kind: check.parcelEnum, nullAware: true })
-    }
-    if cls.Data() && (g.inData() || (!ref.is_nil() && !check.parcelAnnotation(ref, rt.text("DataClass")).is_nil())) {
-        return g.data(t)
-    }
-    let s = g.c().u().ext().class(rt.text("java/io/Serializable"))
-    if !s.is_nil() && cls.IsSubclassOf(s) {
-        let ser = check.ParcelSerPtr.new_(check.ParcelSer { kind: check.parcelSimple, write: rt.text("writeSerializable"), read: rt.text("readSerializable"), cast: true })
-        if cls.Value() {
-            ser.set_wcast(rt.text("java.io.Serializable"))
-            // the box, which kotlinc casts
-        }
-        return ser
-    }
-    return g.value(t, raw)
-}
-
-@overflow(wrap)
-pub fn ParcelGenPtr_serializer_lookup(name: rt.Str) -> rt.Str needs { rt.Go } {
-    let known = check.parcel_collection(name) is .Some(_) || check.parcel_simple(name) is .Some(_)
-    return if known { name } else { rt.Str {} }
-}
-
-// write writes the statements that write value v, a local, of type t
-// with serializer s.
-@overflow(wrap)
-pub fn ParcelGenPtr.write(g: check.ParcelGenPtr, s: check.ParcelSerPtr, t: types.Type, v: rt.Str) needs { rt.Go } {
-    let frame_ = rt.frame(112)
-    defer { rt.unframe(frame_) }
-    let v = v
-    if t.N && s.nullAware() {
-        // A null marker, 0 or 1, and then the value.
-        g.stmt(rt.text("if (%s == null) dest.writeInt(0) else {"), rt.slice_at<rt.Iface>(frame_.at, [bridge.text(v)]))
-        g.stmt(rt.text("dest.writeInt(1)"), rt.Slice<rt.Iface> {})
-        check.ParcelGenPtr.write(g, s, t.NonNull(), v)
-        g.stmt(rt.text("}"), rt.Slice<rt.Iface> {})
-        return
-    }
-    match s.kind() {
-        check.parcelSimple => {
-            if !rt.Str.eq(s.wcast(), rt.Str { v: 0 }) {
-                let q = rt.Str { v: 0 }
-                if t.N {
-                    q = rt.text("?")
-                }
-                v = display.format(rt.text("(%s as %s%s)"), rt.slice_at<rt.Iface>(frame_.at + 2, [bridge.text(v), bridge.text(s.wcast()), bridge.text(q)]))
-            }
-            g.stmt(rt.text("dest.%s(%s)"), rt.slice_at<rt.Iface>(frame_.at + 8, [bridge.text(check.ParcelSerPtr.write(s)), bridge.text(v)]))
-        }
-        check.parcelLoader => {
-            g.stmt(rt.text("dest.%s(%s)"), rt.slice_at<rt.Iface>(frame_.at + 12, [bridge.text(check.ParcelSerPtr.write(s)), bridge.text(v)]))
-        }
-        check.parcelValue => {
-            g.stmt(rt.text("dest.writeValue(%s)"), rt.slice_at<rt.Iface>(frame_.at + 16, [bridge.text(v)]))
-        }
-        check.parcelCustom => {
-            // Parceler's write is a member extension, which only an object
-            // in scope as a receiver can call.
-            g.stmt(rt.text("kotlin.with(%s) { %s.write(dest, flags) }"), rt.slice_at<rt.Iface>(frame_.at + 18, [bridge.text(g.parceler(s.obj())), bridge.text(v)]))
-        }
-        check.parcelCharSequence => {
-            g.stmt(rt.text("android.text.TextUtils.writeToParcel(%s, dest, flags)"), rt.slice_at<rt.Iface>(frame_.at + 22, [bridge.text(v)]))
-        }
-        check.parcelPrimitive => {
-            match t.K {
-                types.Int => {
-                    g.stmt(rt.text("dest.writeInt(%s)"), rt.slice_at<rt.Iface>(frame_.at + 24, [bridge.text(v)]))
-                }
-                types.Long => {
-                    g.stmt(rt.text("dest.writeLong(%s)"), rt.slice_at<rt.Iface>(frame_.at + 26, [bridge.text(v)]))
-                }
-                types.Float => {
-                    g.stmt(rt.text("dest.writeFloat(%s)"), rt.slice_at<rt.Iface>(frame_.at + 28, [bridge.text(v)]))
-                }
-                types.Double => {
-                    g.stmt(rt.text("dest.writeDouble(%s)"), rt.slice_at<rt.Iface>(frame_.at + 30, [bridge.text(v)]))
-                }
-                types.Byte => {
-                    g.stmt(rt.text("dest.writeByte(%s)"), rt.slice_at<rt.Iface>(frame_.at + 32, [bridge.text(v)]))
-                }
-                types.Short => {
-                    g.stmt(rt.text("dest.writeInt(%s.toInt())"), rt.slice_at<rt.Iface>(frame_.at + 34, [bridge.text(v)]))
-                }
-                types.Char => {
-                    g.stmt(rt.text("dest.writeInt(%s.code)"), rt.slice_at<rt.Iface>(frame_.at + 36, [bridge.text(v)]))
-                }
-                types.Bool => {
-                    g.stmt(rt.text("dest.writeInt(if (%s) 1 else 0)"), rt.slice_at<rt.Iface>(frame_.at + 38, [bridge.text(v)]))
-                }
-                _ => {}
-            }
-        }
-        check.parcelEnum => {
-            g.stmt(rt.text("dest.writeString(%s.name)"), rt.slice_at<rt.Iface>(frame_.at + 40, [bridge.text(v)]))
-        }
-        check.parcelEfficient => {
-            g.stmt(rt.text("%s.writeToParcel(dest, flags)"), rt.slice_at<rt.Iface>(frame_.at + 42, [bridge.text(v)]))
-        }
-        check.parcelGeneric => {
-            g.stmt(rt.text("dest.writeParcelable(%s, flags)"), rt.slice_at<rt.Iface>(frame_.at + 44, [bridge.text(v)]))
-        }
-        check.parcelObject => {
-            g.stmt(rt.text("dest.writeInt(1)"), rt.Slice<rt.Iface> {})
-        }
-        check.parcelArray | check.parcelCollection => {
-            g.stmt(rt.text("dest.writeInt(%s.size)"), rt.slice_at<rt.Iface>(frame_.at + 46, [bridge.text(v)]))
-            let e = g.fresh(rt.text("e"))
-            g.stmt(rt.text("for (%s in %s) {"), rt.slice_at<rt.Iface>(frame_.at + 48, [bridge.text(e), bridge.text(v)]))
-            if s.kind() == check.parcelArray {
-                let t1_ = types.ArrayElem(t)
-                check.ParcelGenPtr.write(g, s.elem(), t1_, e)
-            } else {
-                let t2_ = check.parcelArg(t, 0)
-                check.ParcelGenPtr.write(g, s.elem(), t2_, e)
-            }
-            g.stmt(rt.text("}"), rt.Slice<rt.Iface> {})
-        }
-        check.parcelSparse => {
-            let n = g.fresh(rt.text("n"))
-            let i = g.fresh(rt.text("i"))
-            let x = g.fresh(rt.text("x"))
-            g.stmt(rt.text("val %s = %s.size()"), rt.slice_at<rt.Iface>(frame_.at + 52, [bridge.text(n), bridge.text(v)]))
-            g.stmt(rt.text("dest.writeInt(%s)"), rt.slice_at<rt.Iface>(frame_.at + 56, [bridge.text(n)]))
-            g.stmt(rt.text("var %s = 0"), rt.slice_at<rt.Iface>(frame_.at + 58, [bridge.text(i)]))
-            g.stmt(rt.text("while (%s != %s) {"), rt.slice_at<rt.Iface>(frame_.at + 60, [bridge.text(i), bridge.text(n)]))
-            g.stmt(rt.text("dest.writeInt(%s.keyAt(%s))"), rt.slice_at<rt.Iface>(frame_.at + 64, [bridge.text(v), bridge.text(i)]))
-            g.stmt(rt.text("val %s = %s.valueAt(%s)"), rt.slice_at<rt.Iface>(frame_.at + 68, [bridge.text(x), bridge.text(v), bridge.text(i)]))
-            let t3_ = g.sparseElem(t)
-            check.ParcelGenPtr.write(g, s.elem(), t3_, x)
-            g.stmt(rt.text("%s++"), rt.slice_at<rt.Iface>(frame_.at + 74, [bridge.text(i)]))
-            g.stmt(rt.text("}"), rt.Slice<rt.Iface> {})
-        }
-        check.parcelCoerce => {
-            let u = g.fresh(rt.text("u"))
-            let repr = s.repr()
-            if t.N {
-                repr = repr.Nullable()
-                // an unsigned array without a marker
-            }
-            g.stmt(rt.text("val %s = `kc$$coerce`<%s>(%s)"), rt.slice_at<rt.Iface>(frame_.at + 76, [bridge.text(u), bridge.text(g.typeText(repr)), bridge.text(v)]))
-            check.ParcelGenPtr.write(g, s.under(), repr, u)
-        }
-        check.parcelRange => {
-            check.ParcelGenPtr.write(g, s.under(), s.repr(), v.concat(rt.text(".first")))
-            check.ParcelGenPtr.write(g, s.under(), s.repr(), v.concat(rt.text(".endInclusive")))
-        }
-        check.parcelData => {
-            let items = s.props()
-            for i in 0i64..items.len() {
-                let p = items.at(i)
-                let m = g.fresh(rt.text("m"))
-                g.stmt(rt.text("val %s = %s.`%s`"), rt.slice_at<rt.Iface>(frame_.at + 82, [bridge.text(m), bridge.text(v), bridge.text(p)]))
-                check.ParcelGenPtr.write(g, s.members().at(i), s.fields().at(i), m)
-            }
-        }
-        check.parcelUuid => {
-            let a = g.fresh(rt.text("a"))
-            let b = g.fresh(rt.text("b"))
-            g.stmt(rt.text("%s.toLongs { %s, %s ->"), rt.slice_at<rt.Iface>(frame_.at + 88, [bridge.text(v), bridge.text(a), bridge.text(b)]))
-            g.stmt(rt.text("dest.writeLong(%s)"), rt.slice_at<rt.Iface>(frame_.at + 94, [bridge.text(a)]))
-            g.stmt(rt.text("dest.writeLong(%s)"), rt.slice_at<rt.Iface>(frame_.at + 96, [bridge.text(b)]))
-            g.stmt(rt.text("}"), rt.Slice<rt.Iface> {})
-        }
-        check.parcelMap => {
-            g.stmt(rt.text("dest.writeInt(%s.size)"), rt.slice_at<rt.Iface>(frame_.at + 98, [bridge.text(v)]))
-            let e = g.fresh(rt.text("e"))
-            let key = g.fresh(rt.text("k"))
-            let val = g.fresh(rt.text("w"))
-            g.stmt(rt.text("for (%s in %s.entries) {"), rt.slice_at<rt.Iface>(frame_.at + 100, [bridge.text(e), bridge.text(v)]))
-            g.stmt(rt.text("val %s = %s.key"), rt.slice_at<rt.Iface>(frame_.at + 104, [bridge.text(key), bridge.text(e)]))
-            let t5_ = check.parcelArg(t, 0)
-            check.ParcelGenPtr.write(g, s.key(), t5_, key)
-            g.stmt(rt.text("val %s = %s.value"), rt.slice_at<rt.Iface>(frame_.at + 108, [bridge.text(val), bridge.text(e)]))
-            let t6_ = check.parcelArg(t, 1)
-            check.ParcelGenPtr.write(g, s.elem(), t6_, val)
-            g.stmt(rt.text("}"), rt.Slice<rt.Iface> {})
-        }
-        _ => {}
-    }
-}
-
-// read writes the statements that read a value of type t with serializer
-// s, and returns the expression that is the value then.
-@overflow(wrap)
-pub fn ParcelGenPtr.read(g: check.ParcelGenPtr, s: check.ParcelSerPtr, t: types.Type) -> rt.Str needs { rt.Go } {
-    let frame_ = rt.frame(179)
-    defer { rt.unframe(frame_) }
-    if !rt.Str.eq(s.persistent(), rt.Str { v: 0 }) && (!(t.N && s.nullAware())) {
-        // Converted, as kotlinc's ConvertPersistent serializer does.
-        let c = { let t1_ = check.ParcelSerPtr { h: frame_.at }; t1_.set_(s.get_()); t1_ }
-        c.set_persistent(rt.Str { v: 0 })
-        return display.format(rt.text("%s.`%s`()"), rt.slice_at<rt.Iface>(frame_.at + 24, [bridge.text(check.ParcelGenPtr.read(g, c, t)), bridge.text(s.persistent())]))
-    }
-    if t.N && s.nullAware() {
-        // After a null marker. A value that takes statements to read is
-        // read into a local.
-        let mark = (byteio.Buffer { h: ParcelGen_body.embedded(g.h) }).Len()
-        let x = check.ParcelGenPtr.read(g, s, t.NonNull())
-        if (byteio.Buffer { h: ParcelGen_body.embedded(g.h) }).Len() == mark {
-            return display.format(rt.text("(if (parcel.readInt() == 0) null else %s)"), rt.slice_at<rt.Iface>(frame_.at + 28, [bridge.text(x)]))
-        }
-        let stmts = (byteio.Buffer { h: ParcelGen_body.embedded(g.h) }).String().from(mark)
-        (byteio.Buffer { h: ParcelGen_body.embedded(g.h) }).Truncate(mark)
-        let v = g.fresh(rt.text("n"))
-        g.stmt(rt.text("var %s: %s = null"), rt.slice_at<rt.Iface>(frame_.at + 30, [bridge.text(v), bridge.text(g.typeText(t))]))
-        g.stmt(rt.text("if (parcel.readInt() != 0) {"), rt.Slice<rt.Iface> {})
-        let _ = (byteio.Buffer { h: ParcelGen_body.embedded(g.h) }).WriteString(stmts)
-        g.stmt(rt.text("%s = %s"), rt.slice_at<rt.Iface>(frame_.at + 34, [bridge.text(v), bridge.text(x)]))
-        g.stmt(rt.text("}"), rt.Slice<rt.Iface> {})
-        return v
-    }
-    match s.kind() {
-        check.parcelSimple => {
-            if s.cast() {
-                let t2_ = g.typeText(t)
-                return display.format(rt.text("(parcel.%s() as %s)"), rt.slice_at<rt.Iface>(frame_.at + 38, [bridge.text(check.ParcelSerPtr.read(s)), bridge.text(t2_)]))
-            }
-            let t3_ = check.notNull(t)
-            return display.format(rt.text("parcel.%s()%s"), rt.slice_at<rt.Iface>(frame_.at + 42, [bridge.text(check.ParcelSerPtr.read(s)), bridge.text(t3_)]))
-        }
-        check.parcelLoader => {
-            let t4_ = check.notNull(t)
-            return display.format(rt.text("parcel.%s(%s::class.java.classLoader)%s"), rt.slice_at<rt.Iface>(frame_.at + 46, [bridge.text(check.ParcelSerPtr.read(s)), bridge.text(g.fq()), bridge.text(t4_)]))
-        }
-        check.parcelCustom => {
-            let x = display.format(rt.text("%s.create(parcel)"), rt.slice_at<rt.Iface>(frame_.at + 52, [bridge.text(g.parceler(s.obj()))]))
-            if !g.c().subtype(s.x(), t) {
-                return display.format(rt.text("(%s as %s)"), rt.slice_at<rt.Iface>(frame_.at + 54, [bridge.text(x), bridge.text(g.typeText(t))]))
-            }
-            return x
-        }
-        check.parcelValue => {
-            let x = display.format(rt.text("parcel.readValue(%s::class.java.classLoader)"), rt.slice_at<rt.Iface>(frame_.at + 58, [bridge.text(g.fq())]))
-            if t.K == types.Any {
-                // Android declares readValue nullable even for a non-null
-                // element. The plugin uses the returned Object directly.
-                if !t.N {
-                    return display.format(rt.text("`kc$$coerce`<kotlin.Any>(%s)"), rt.slice_at<rt.Iface>(frame_.at + 60, [bridge.text(x)]))
-                }
-                return x
-            }
-            return display.format(rt.text("(%s as %s)"), rt.slice_at<rt.Iface>(frame_.at + 62, [bridge.text(x), bridge.text(g.typeText(t))]))
-        }
-        check.parcelCharSequence => {
-            return rt.text("android.text.TextUtils.CHAR_SEQUENCE_CREATOR.createFromParcel(parcel)")
-        }
-        check.parcelPrimitive => {
-            match t.K {
-                types.Int => {
-                    return rt.text("parcel.readInt()")
-                }
-                types.Long => {
-                    return rt.text("parcel.readLong()")
-                }
-                types.Float => {
-                    return rt.text("parcel.readFloat()")
-                }
-                types.Double => {
-                    return rt.text("parcel.readDouble()")
-                }
-                types.Byte => {
-                    return rt.text("parcel.readByte()")
-                }
-                types.Short => {
-                    return rt.text("parcel.readInt().toShort()")
-                }
-                types.Char => {
-                    return rt.text("parcel.readInt().toChar()")
-                }
-                _ => {
-                    return rt.text("(parcel.readInt() != 0)")
-                }
-            }
-        }
-        check.parcelEnum => {
-            return display.format(rt.text("%s.valueOf(parcel.readString()!!)"), rt.slice_at<rt.Iface>(frame_.at + 66, [bridge.text(check.fqName(t.C))]))
-        }
-        check.parcelEfficient => {
-            return display.format(rt.text("`$$c%d`.createFromParcel(parcel)"), rt.slice_at<rt.Iface>(frame_.at + 68, [bridge.integer(g.creator(t))]))
-        }
-        check.parcelGeneric => {
-            let t5_ = t.NonNull()
-            let t6_ = g.typeText(t5_)
-            let t7_ = check.notNull(t)
-            return display.format(rt.text("parcel.readParcelable<%s>(%s::class.java.classLoader)%s"), rt.slice_at<rt.Iface>(frame_.at + 70, [bridge.text(t6_), bridge.text(g.fq()), bridge.text(t7_)]))
-        }
-        check.parcelObject => {
-            g.stmt(rt.text("parcel.readInt()"), rt.Slice<rt.Iface> {})
-            return check.fqName(t.C)
-        }
-        check.parcelArray => {
-            let e = types.ArrayElem(t)
-            let n = g.fresh(rt.text("n"))
-            let a = g.fresh(rt.text("a"))
-            let i = g.fresh(rt.text("i"))
-            g.stmt(rt.text("val %s = parcel.readInt()"), rt.slice_at<rt.Iface>(frame_.at + 76, [bridge.text(n)]))
-            if t.C != types.ArrayClass.get() {
-                g.stmt(rt.text("val %s = %s(%s)"), rt.slice_at<rt.Iface>(frame_.at + 78, [bridge.text(a), bridge.text(check.fqName(t.C)), bridge.text(n)]))
-            } else if e.N {
-                // a primitive array
-                g.stmt(rt.text("val %s = arrayOfNulls<%s>(%s)"), rt.slice_at<rt.Iface>(frame_.at + 84, [bridge.text(a), bridge.text(g.typeText(e.NonNull())), bridge.text(n)]))
-            } else {
-                g.stmt(rt.text("val %s = arrayOfNulls<%s>(%s) as kotlin.Array<%[2]s>"), rt.slice_at<rt.Iface>(frame_.at + 90, [bridge.text(a), bridge.text(g.typeText(e)), bridge.text(n)]))
-            }
-            g.stmt(rt.text("var %s = 0"), rt.slice_at<rt.Iface>(frame_.at + 96, [bridge.text(i)]))
-            g.stmt(rt.text("while (%s != %s) {"), rt.slice_at<rt.Iface>(frame_.at + 98, [bridge.text(i), bridge.text(n)]))
-            g.stmt(rt.text("%s[%s] = %s"), rt.slice_at<rt.Iface>(frame_.at + 102, [bridge.text(a), bridge.text(i), bridge.text(check.ParcelGenPtr.read(g, s.elem(), e))]))
-            g.stmt(rt.text("%s++"), rt.slice_at<rt.Iface>(frame_.at + 108, [bridge.text(i)]))
-            g.stmt(rt.text("}"), rt.Slice<rt.Iface> {})
-            return a
-        }
-        check.parcelSparse => {
-            let r = g.fresh(rt.text("r"))
-            let a = g.fresh(rt.text("a"))
-            let k = g.fresh(rt.text("k"))
-            g.stmt(rt.text("var %s = parcel.readInt()"), rt.slice_at<rt.Iface>(frame_.at + 110, [bridge.text(r)]))
-            g.stmt(rt.text("val %s = %s(%s)"), rt.slice_at<rt.Iface>(frame_.at + 112, [bridge.text(a), bridge.text(s.coll()), bridge.text(r)]))
-            g.stmt(rt.text("while (%s != 0) {"), rt.slice_at<rt.Iface>(frame_.at + 118, [bridge.text(r)]))
-            g.stmt(rt.text("val %s = parcel.readInt()"), rt.slice_at<rt.Iface>(frame_.at + 120, [bridge.text(k)]))
-            let t8_ = g.sparseElem(t)
-            g.stmt(rt.text("%s.put(%s, %s)"), rt.slice_at<rt.Iface>(frame_.at + 122, [bridge.text(a), bridge.text(k), bridge.text(check.ParcelGenPtr.read(g, s.elem(), t8_))]))
-            g.stmt(rt.text("%s--"), rt.slice_at<rt.Iface>(frame_.at + 128, [bridge.text(r)]))
-            g.stmt(rt.text("}"), rt.Slice<rt.Iface> {})
-            return a
-        }
-        check.parcelCoerce => {
-            let repr = s.repr()
-            if t.N {
-                repr = repr.Nullable()
-            }
-            return display.format(rt.text("`kc$$coerce`<%s>(%s)"), rt.slice_at<rt.Iface>(frame_.at + 130, [bridge.text(g.typeText(t)), bridge.text(check.ParcelGenPtr.read(g, s.under(), repr))]))
-        }
-        check.parcelRange => {
-            let t9_ = check.ParcelGenPtr.read(g, s.under(), s.repr())
-            let t10_ = check.ParcelGenPtr.read(g, s.under(), s.repr())
-            return display.format(rt.text("%s(%s, %s)"), rt.slice_at<rt.Iface>(frame_.at + 134, [bridge.text(s.ctor()), bridge.text(t9_), bridge.text(t10_)]))
-        }
-        check.parcelUuid => {
-            return rt.text("kotlin.uuid.Uuid.fromLongs(parcel.readLong(), parcel.readLong())")
-        }
-        check.parcelData => {
-            let xs = g.readAll(s.props().len(), { i => check.ParcelGenPtr_read_read(g, s, i) })
-            return display.format(rt.text("%s(%s)"), rt.slice_at<rt.Iface>(frame_.at + 141, [bridge.text(g.typeText(t.NonNull())), bridge.text(rt.Str.join(xs, rt.text(", ")))]))
-        }
-        check.parcelCollection | check.parcelMap => {
-            let n = g.fresh(rt.text("n"))
-            let v = g.fresh(rt.text("l"))
-            let i = g.fresh(rt.text("i"))
-            g.stmt(rt.text("val %s = parcel.readInt()"), rt.slice_at<rt.Iface>(frame_.at + 145, [bridge.text(n)]))
-            if s.capacity() {
-                g.stmt(rt.text("val %s = %s(%s)"), rt.slice_at<rt.Iface>(frame_.at + 147, [bridge.text(v), bridge.text(s.coll()), bridge.text(n)]))
-            } else {
-                g.stmt(rt.text("val %s = %s()"), rt.slice_at<rt.Iface>(frame_.at + 153, [bridge.text(v), bridge.text(s.coll())]))
-            }
-            g.stmt(rt.text("var %s = 0"), rt.slice_at<rt.Iface>(frame_.at + 157, [bridge.text(i)]))
-            g.stmt(rt.text("while (%s != %s) {"), rt.slice_at<rt.Iface>(frame_.at + 159, [bridge.text(i), bridge.text(n)]))
-            if s.kind() == check.parcelMap {
-                let key = g.fresh(rt.text("k"))
-                let t11_ = check.parcelArg(t, 0)
-                g.stmt(rt.text("val %s = %s"), rt.slice_at<rt.Iface>(frame_.at + 163, [bridge.text(key), bridge.text(check.ParcelGenPtr.read(g, s.key(), t11_))]))
-                let t12_ = check.parcelArg(t, 1)
-                g.stmt(rt.text("%s.put(%s, %s)"), rt.slice_at<rt.Iface>(frame_.at + 167, [bridge.text(v), bridge.text(key), bridge.text(check.ParcelGenPtr.read(g, s.elem(), t12_))]))
-            } else {
-                let t13_ = check.parcelArg(t, 0)
-                g.stmt(rt.text("%s.add(%s)"), rt.slice_at<rt.Iface>(frame_.at + 173, [bridge.text(v), bridge.text(check.ParcelGenPtr.read(g, s.elem(), t13_))]))
-            }
-            g.stmt(rt.text("%s++"), rt.slice_at<rt.Iface>(frame_.at + 177, [bridge.text(i)]))
-            g.stmt(rt.text("}"), rt.Slice<rt.Iface> {})
-            return v
-        }
-        _ => {}
-    }
-    return rt.text("null!!")
-}
-
-@overflow(wrap)
-pub fn ParcelGenPtr_read_read(g: check.ParcelGenPtr, s: check.ParcelSerPtr, i: i64) -> (rt.Str, types.Type) needs { rt.Go } {
-    return (check.ParcelGenPtr.read(g, s.members().at(i), s.fields().at(i)), s.fields().at(i))
-}
-
-// parseMembers parses the members of a class, written in Kotlin, as if
-// they were all at position p of a file: the code kc writes for a
-// compiler plugin, which is at the class's position, as kotlinc's.
-@overflow(wrap)
-pub fn parseMembers(path: rt.Str, p: syntax.Pos, src: rt.Str) -> (rt.Slice<rt.Iface>, rt.Iface) needs { rt.Go } {
-    let (members, _, err) = check.parseMembersAnnotated(path, p, src)
-    return (members, err)
-}
-
-// parseMembersAnnotated is parseMembers, which also returns the
-// annotations of the members' statements and expressions, as
-// syntax.File.Annotated.
-@overflow(wrap)
-pub fn parseMembersAnnotated(path: rt.Str, p: syntax.Pos, src: rt.Str) -> (rt.Slice<rt.Iface>, rt.Map<rt.Iface, rt.Slice<syntax.Annotation>>, rt.Iface) needs { rt.Go } {
-    let frame_ = rt.frame(1)
-    defer { rt.unframe(frame_) }
-    let (f, errs) = syntax.Parse(path, rt.text("class X {\n").concat(src).concat(rt.text("}\n")))
-    if errs.len() > 0 {
-        return (rt.Slice<rt.Iface> {}, rt.Map<rt.Iface, rt.Slice<syntax.Annotation>> {}, syntax.ErrorPtr.as_node(errs.at(0)))
-    }
-    let members = (syntax.ClassDeclPtr { h: gen.expect(f.Decls().at(0), typeid.T_syntax_ClassDeclPtr).d.to_u32() }).Members()
-    check.set_positions(rt.Iface { t: typeid.T___syntax_Decl, k: 3, d: rt.Ptr.new<rt.Slice<rt.Iface>>(members).h.to_u64() }, p)
-    let generated = rt.Ptr.at<rt.Func>(frame_.at, rt.Func {})
-    generated.set(rt.Func.of(8, generated.h))
-    gen.call_Slice_Decl(generated.get(), members)
-    return (members, f.Annotated(), rt.Iface {})
-}
-
-@overflow(wrap)
-pub fn parseMembersAnnotated_f1(env: u32, members: rt.Slice<rt.Iface>) needs { rt.Go } {
-    let generated = rt.Ptr<rt.Func> { h: env }
-    for index in 0i64..members.len() {
-        let m = members.at(index)
-        match syntax.node(m) {
-            .FunDecl(m) => {
-                m.set_Generated(true)
-            }
-            .PropDecl(m) => {
-                m.set_Generated(true)
-            }
-            .ClassDecl(m) => {
-                m.set_Generated(true)
-            }
-            .CompanionBlock(m) => {
-                gen.call_Slice_Decl(generated.get(), m.Members())
-            }
-            _ => {}
-        }
-    }
-}
-
-// notNull returns the assertion that a value read for type t isn't null,
-// which Parcel's methods may declare their results to be.
-@overflow(wrap)
-pub fn notNull(t: types.Type) -> rt.Str needs { rt.Go } {
-    if t.N {
-        return rt.Str { v: 0 }
-    }
-    return rt.text("!!")
-}
-
-// creator returns the number of the local that holds the CREATOR of type
-// t's class, as a Creator of t.
-@overflow(wrap)
-pub fn ParcelGenPtr.creator(g: check.ParcelGenPtr, t: types.Type) -> i64 needs { rt.Go } {
-    return g.fieldOf(t.NonNull())
-}
-
-// parceler returns the expression for custom Parceler cls. As kotlinc, it
-// reads the INSTANCE of one that isn't an object too: such a class has none,
-// and writing or reading a value that needs it is a NoSuchFieldError.
-fn ParcelGenPtr.parceler(g: check.ParcelGenPtr, cls: types.ClassSymPtr) -> rt.Str needs { rt.Go } {
-    if cls.Object() {
-        return check.fqName(cls)
-    }
-    let name = display.format(rt.text("$$c%d"), rt.slice_of<rt.Iface>([bridge.integer(g.fieldOf(types.ClassType(cls).Nullable()))]))
-    return rt.text("`").concat(name).concat(rt.text("`"))
-}
-
-// fieldOf returns the number of the local that holds t's class's CREATOR,
-// or its INSTANCE if t is nullable.
-fn ParcelGenPtr.fieldOf(g: check.ParcelGenPtr, t: types.Type) -> i64 needs { rt.Go } {
-    let items = g.creators()
-    for i in 0i64..items.len() {
-        let c = items.at(i)
-        if types.Type.same(c, t) {
-            return i
-        }
-    }
-    g.set_creators(g.creators().push(t))
-    return g.creators().len() - 1
-}
-
-// sparseElem returns the type of the values of a sparse array of type t.
-@overflow(wrap)
-pub fn ParcelGenPtr.sparseElem(g: check.ParcelGenPtr, t: types.Type) -> types.Type needs { rt.Go } {
-    let t1_ = types.ClassSymPtr.Name(t.C)
-    if t1_.is("android/util/SparseIntArray") {
-        return types.IntType.get_()
-    } else if t1_.is("android/util/SparseLongArray") {
-        return types.LongType.get_()
-    } else if t1_.is("android/util/SparseBooleanArray") {
-        return types.BoolType.get_()
-    }
-    return check.parcelArg(t, 0)
-}
-
-// parcelArg returns the type of type t's argument i as the plugin sees
-// it: its upper bound, Any? for a star or an in projection.
-@overflow(wrap)
-pub fn parcelArg(t: types.Type, i: i64) -> types.Type needs { rt.Go } {
-    if t.A.is_nil() || i >= types.ArgsPtr.Len(t.A) {
-        return types.AnyType.get_().Nullable()
-    }
-    let a = types.ArgsPtr.Get(t.A, i)
-    if a.V == types.Star || a.V == types.In {
-        return types.AnyType.get_().Nullable()
-    }
-    return a.T
-}
-
-// custom returns the serializer of type t, written as ref, if a custom
-// Parceler writes it, as kotlinc's getCustomSerializer finds one: one that
-// @WriteWith names on the type; or else the class's or the property's
-// @TypeParceler for the type, the class's first; or else, for a nullable
-// type, one for the type non-null, after a null marker. It returns false
-// if it reported that kc can't write t.
-@overflow(wrap)
-pub fn ParcelGenPtr.custom(g: check.ParcelGenPtr, t: types.Type, ref: syntax.TypeRefPtr) -> (check.ParcelSerPtr, bool) needs { rt.Go } {
-    let obj: types.ClassSymPtr = types.ClassSymPtr {}
-    let wrap = false
-    let a = check.parcelAnnotationOf(ref, rt.text("WriteWith"))
-    if !a.is_nil() {
-        if a.TypeArgs().len() != 1 || a.TypeArgs().at(0).Type().is_nil() {
-            g.r#fail(t)
-            return (check.ParcelSerPtr {}, false)
-        }
-        let ok: bool = false
-        let t1_ = g.c().resolveType(a.TypeArgs().at(0).Type())
-        let (t2_, t3_) = g.c().parcelerObject(a, t1_, false)
-        obj = t2_
-        ok = t3_
-        if !ok {
-            g.r#fail(t)
-            return (check.ParcelSerPtr {}, false)
-        }
-        wrap = t.N && (!types.MayBeNull(g.parcelerType(obj)))
-    } else {
-        obj = g.lookup(t)
-        if obj.is_nil() && t.N {
-            let t4_ = g.lookup(t.NonNull())
-            let t5_ = true
-            obj = t4_
-            wrap = t5_
-        }
-    }
-    if obj.is_nil() {
-        return (check.ParcelSerPtr {}, true)
-    }
-    let x = g.parcelerType(obj)
-    let v = t
-    if wrap {
-        v = t.NonNull()
-    }
-    if !g.c().subtype(v, x) {
-        // kotlinc reports that the Parceler's type is incompatible.
-        g.r#fail(t)
-        return (check.ParcelSerPtr {}, false)
-    }
-    return (check.ParcelSerPtr.new_(check.ParcelSer { kind: check.parcelCustom, nullAware: wrap, obj: obj, x: x }), true)
-}
-
-// value returns the serializer of a type t that the plugin writes with
-// writeValue, if it is annotated @RawValue (raw), or else reports that kc
-// can't write it.
-@overflow(wrap)
-pub fn ParcelGenPtr.value(g: check.ParcelGenPtr, t: types.Type, raw: bool) -> check.ParcelSerPtr needs { rt.Go } {
-    if !raw {
-        g.r#fail(t)
-        return check.ParcelSerPtr {}
-    }
-    return check.ParcelSerPtr.new_(check.ParcelSer { kind: check.parcelValue })
-}
-
-@overflow(wrap)
-pub fn ParcelGenPtr.r#fail(g: check.ParcelGenPtr, t: types.Type) needs { rt.Go } {
-    let frame_ = rt.frame(2)
-    defer { rt.unframe(frame_) }
-    if rt.Str.eq(g.err(), rt.Str { v: 0 }) {
-        g.set_err(display.format(rt.text("parcelize can't write a property of type %s"), rt.slice_at<rt.Iface>(frame_.at, [bridge.kotlin_type(t)])))
-    }
-}
-
-// special returns the serializer of a type of the standard library that
-// the plugin writes in a way of its own, of class name, or nil: an
-// unsigned integer, or an array of them, and Duration, as the underlying
-// value, which it unsafely coerces to; a range, as its bounds; a Uuid, as
-// its halves.
-@overflow(wrap)
-pub fn ParcelGenPtr.special(g: check.ParcelGenPtr, t: types.Type, name: rt.Str) -> check.ParcelSerPtr needs { rt.Go } {
-    let prim = check.ParcelSerPtr.new_(check.ParcelSer { kind: check.parcelPrimitive, nullAware: true })
-    let array = rt.Func.of(10, 0)
-    let t1_ = name
-    if t1_.is("kotlin/UInt") {
-        return check.ParcelGenPtr_special_coerce(prim, types.IntType.get_(), true)
-    } else if t1_.is("kotlin/ULong") || t1_.is("kotlin/time/Duration") {
-        return check.ParcelGenPtr_special_coerce(prim, types.LongType.get_(), true)
-    } else if t1_.is("kotlin/UByte") {
-        return check.ParcelGenPtr_special_coerce(prim, types.ByteType.get_(), true)
-    } else if t1_.is("kotlin/UShort") {
-        return check.ParcelGenPtr_special_coerce(prim, types.ShortType.get_(), true)
-    } else if t1_.is("kotlin/UIntArray") {
-        return check.ParcelGenPtr_special_coerce(check.ParcelGenPtr_special_simple(rt.text("writeIntArray"), rt.text("createIntArray")), gen.call_Type__Type(array, types.IntType.get_()), false)
-    } else if t1_.is("kotlin/ULongArray") {
-        return check.ParcelGenPtr_special_coerce(check.ParcelGenPtr_special_simple(rt.text("writeLongArray"), rt.text("createLongArray")), gen.call_Type__Type(array, types.LongType.get_()), false)
-    } else if t1_.is("kotlin/UByteArray") {
-        return check.ParcelGenPtr_special_coerce(check.ParcelGenPtr_special_simple(rt.text("writeByteArray"), rt.text("createByteArray")), gen.call_Type__Type(array, types.ByteType.get_()), false)
-    } else if t1_.is("kotlin/UShortArray") {
-        return check.ParcelGenPtr_special_coerce(check.ParcelSerPtr.new_(check.ParcelSer { kind: check.parcelArray, nullAware: true, elem: prim }), gen.call_Type__Type(array, types.ShortType.get_()), true)
-    } else if t1_.is("kotlin/ranges/IntRange") {
-        return check.ParcelSerPtr.new_(check.ParcelSer { kind: check.parcelRange, nullAware: true, under: prim, repr: types.IntType.get_(), ctor: rt.text("kotlin.ranges.IntRange") })
-    } else if t1_.is("kotlin/ranges/LongRange") {
-        return check.ParcelSerPtr.new_(check.ParcelSer { kind: check.parcelRange, nullAware: true, under: prim, repr: types.LongType.get_(), ctor: rt.text("kotlin.ranges.LongRange") })
-    } else if t1_.is("kotlin/ranges/CharRange") {
-        return check.ParcelSerPtr.new_(check.ParcelSer { kind: check.parcelRange, nullAware: true, under: prim, repr: types.CharType.get_(), ctor: rt.text("kotlin.ranges.CharRange") })
-    } else if t1_.is("kotlin/uuid/Uuid") {
-        return check.ParcelSerPtr.new_(check.ParcelSer { kind: check.parcelUuid, nullAware: true })
-    }
-    return check.ParcelSerPtr {}
-}
-
-@overflow(wrap)
-pub fn ParcelGenPtr_special_coerce(under: check.ParcelSerPtr, repr: types.Type, marker: bool) -> check.ParcelSerPtr needs { rt.Go } {
-    return check.ParcelSerPtr.new_(check.ParcelSer { kind: check.parcelCoerce, nullAware: marker, under: under, repr: repr })
-}
-
-@overflow(wrap)
-pub fn ParcelGenPtr_special_simple(write: rt.Str, read: rt.Str) -> check.ParcelSerPtr needs { rt.Go } {
-    return check.ParcelSerPtr.new_(check.ParcelSer { kind: check.parcelSimple, write: write, read: read })
-}
-
-// parcelArgRef returns type argument i of type ref, written, if it is
-// type t's: ref is of t's class and has as many arguments. A type alias
-// may have others.
-@overflow(wrap)
-pub fn parcelArgRef(ref: syntax.TypeRefPtr, t: types.Type, i: i64) -> syntax.TypeRefPtr needs { rt.Go } {
-    if ref.is_nil() || rt.Str.eq(ref.Name(), rt.Str { v: 0 }) || t.A.is_nil() || ref.Args().len() != types.ArgsPtr.Len(t.A) {
-        return syntax.TypeRefPtr {}
-    }
-    return ref.Args().at(i).Type()
-}
-
-// hasCustom reports whether a custom Parceler writes elements of type e,
-// written as ref, which keeps the plugin from writing their array or list
-// with a Parcel method of its own.
-@overflow(wrap)
-pub fn ParcelGenPtr.hasCustom(g: check.ParcelGenPtr, e: types.Type, ref: syntax.TypeRefPtr) -> bool needs { rt.Go } {
-    return !check.parcelAnnotationOf(ref, rt.text("WriteWith")).is_nil() || !g.lookup(e).is_nil() || (e.N && !g.lookup(e.NonNull()).is_nil())
-}
-
-// isClass reports whether type t is of the class with JVM name name.
-@overflow(wrap)
-pub fn isClass(t: types.Type, name: rt.Str) -> bool needs { rt.Go } {
-    return t.K == types.Class && rt.Str.eq(types.ClassSymPtr.Name(t.C), name)
-}
-
-// withElem returns s with the serializer of its elements, of type e,
-// written as ref, or nil if kc can't write them.
-@overflow(wrap)
-pub fn ParcelGenPtr.withElem(g: check.ParcelGenPtr, s: check.ParcelSerPtr, e: types.Type, ref: syntax.TypeRefPtr, raw: bool) -> check.ParcelSerPtr needs { rt.Go } {
-    s.set_elem(g.serializer(e, ref, raw))
-    if s.elem().is_nil() {
-        return check.ParcelSerPtr {}
-    }
-    return s
-}
-
-// efficient reports whether the plugin writes a Parcelable of class cls
-// with its writeToParcel, and reads it with its CREATOR, rather than with
-// writeParcelable: a final class, or object, of the module's that the
-// plugin makes Parcelable, or that has a CREATOR in its companion object.
-// Other modules' classes, even such ones, it writes with writeParcelable.
-@overflow(wrap)
-pub fn ParcelGenPtr.efficient(g: check.ParcelGenPtr, cls: types.ClassSymPtr) -> bool needs { rt.Go } {
-    let (cd, ok) = syntax.ClassDeclPtr.narrow(cls.Decl())
-    if (!ok) || (!cls.Final()) {
-        return false
-    }
-    return cd.Parcelize() || (!cls.Companion().is_nil() && !cls.Companion().Prop(rt.text("CREATOR")).is_nil())
-}
-
-// parcelAnnotation returns the annotation of kotlinx.parcelize's named
-// name on type ref itself, or nil.
-@overflow(wrap)
-pub fn parcelAnnotation(ref: syntax.TypeRefPtr, name: rt.Str) -> syntax.AnnotationPtr needs { rt.Go } {
-    let items = ref.Annotations()
-    for i in 0i64..items.len() {
-        let a = syntax.AnnotationPtr { h: rt.handle(ref.Annotations().addr(i)) }
-        if rt.Str.eq(a.Name(), name) || rt.Str.eq(a.Name(), rt.text("kotlinx.parcelize.").concat(name)) {
-            return a
-        }
-    }
-    return syntax.AnnotationPtr {}
-}
-
-// data returns the serializer of data class type t, which the plugin
-// writes by the properties of its primary constructor, in order, and reads
-// with it: their serializers are those of a data class's properties too.
-// kc writes only the program's data classes, whose constructor and
-// properties the class can see: kotlinc reports an error for others of
-// the program, and crashes on another module's, whose properties its
-// plugin doesn't find.
-@overflow(wrap)
-pub fn ParcelGenPtr.data(g: check.ParcelGenPtr, t: types.Type) -> check.ParcelSerPtr needs { rt.Go } {
-    let frame_ = rt.frame(1)
-    defer { rt.unframe(frame_) }
-    let mark_ = rt.defer_mark()
-    defer { rt.defer_end(mark_) }
-    let (cd, ok) = syntax.ClassDeclPtr.narrow(types.ClassSymPtr.Decl(t.C))
-    if (!ok) || cd.CtorMods_Visibility() == syntax.Private || cd.CtorMods_Visibility() == syntax.Protected {
-        g.r#fail(t)
-        return check.ParcelSerPtr {}
-    }
-    let s = check.ParcelSerPtr.new_(check.ParcelSer { kind: check.parcelData, nullAware: true })
-    let sub = g.c().memberSubst(t, t.C)
-    let r#in = g.inData()
-    g.set_inData(true)
-    rt.defer_call(rt.Func.of(567, rt.Ptr.at<(check.ParcelGenPtr, bool)>(frame_.at, (g, r#in)).h))
-    let items = cd.CtorParams()
-    for index in 0i64..items.len() {
-        let p = items.at(index)
-        if !p.IsProp() {
-            continue
-        }
-        if p.Visibility() == syntax.Private || p.Visibility() == syntax.Protected || p.PropSym().is_nil() {
-            g.r#fail(t)
-            return check.ParcelSerPtr {}
-        }
-        let ft = types.Subst_Apply(sub, p.PropSym().Type())
-        let m = g.serializer(ft, p.Type(), false)
-        if m.is_nil() {
-            return check.ParcelSerPtr {}
-        }
-        s.set_props(s.props().push(p.Name()))
-        s.set_fields(s.fields().push(ft))
-        s.set_members(s.members().push(m))
-    }
-    return s
-}
-
-@overflow(wrap)
-pub fn ParcelGenPtr_data_f1(env: u32) needs { rt.Go } {
-    let (g, r#in) = (rt.Ptr<(check.ParcelGenPtr, bool)> { h: env }).get()
-    g.set_inData(r#in)
-}
-
-// parcelAnnotationOf is parcelAnnotation for a type ref that may be nil.
-@overflow(wrap)
-pub fn parcelAnnotationOf(ref: syntax.TypeRefPtr, name: rt.Str) -> syntax.AnnotationPtr needs { rt.Go } {
-    if ref.is_nil() {
-        return syntax.AnnotationPtr {}
-    }
-    return check.parcelAnnotation(ref, name)
-}
-
-// lookup returns the Parceler object of the @TypeParceler for type t, of
-// the class's or else the property's, or nil.
-@overflow(wrap)
-pub fn ParcelGenPtr.lookup(g: check.ParcelGenPtr, t: types.Type) -> types.ClassSymPtr needs { rt.Go } {
-    let frame_ = rt.frame(4)
-    defer { rt.unframe(frame_) }
-    let items = rt.slice_at<rt.Slice<check.ParcelEntry>>(frame_.at, [g.classScope(), g.r#scope()])
-    for index in 0i64..items.len() {
-        let r#scope = items.at(index)
-        let items = r#scope
-        for index in 0i64..items.len() {
-            let e = items.at(index)
-            if g.c().sameType(e.t, t) {
-                return e.obj
-            }
-        }
-    }
-    return types.ClassSymPtr {}
-}
-
-// parcelerObject returns the class of type p, named by annotation a, if
-// it is an object that is a kotlinx.parcelize.Parceler, or for a
-// @TypeParceler, as with kotlinc, any class that is one, or reports that
-// it isn't, and returns false.
-// shortcut: no generic class, when code has one.
-@overflow(wrap)
-pub fn CheckerPtr.parcelerObject(c: check.CheckerPtr, a: syntax.AnnotationPtr, p: types.Type, typed: bool) -> (types.ClassSymPtr, bool) needs { rt.Go } {
-    let frame_ = rt.frame(2)
-    defer { rt.unframe(frame_) }
-    let pc = c.u().ext().class(rt.text("kotlinx/parcelize/Parceler"))
-    if p.K != types.Class || pc.is_nil() || !(types.ClassSymPtr.Object(p.C) || (typed && types.ClassSymPtr.TypeParams(p.C).len() == 0)) || (!types.ClassSymPtr.IsSubclassOf(p.C, pc)) {
-        c.unsupported(a.P(), rt.text("parcelize"), rt.text("the Parceler of @%s must be an object"), rt.slice_at<rt.Iface>(frame_.at, [bridge.text(a.Name())]))
-        return (types.ClassSymPtr {}, false)
-    }
-    return (p.C, true)
-}
-
-// parcelerType returns the type that Parceler object obj writes: its
-// Parceler's type argument.
-@overflow(wrap)
-pub fn ParcelGenPtr.parcelerType(g: check.ParcelGenPtr, obj: types.ClassSymPtr) -> types.Type needs { rt.Go } {
-    let t1_ = types.ClassType(obj)
-    let t2_ = g.c().u().ext().class(rt.text("kotlinx/parcelize/Parceler"))
-    let (pt, ok) = g.c().asSuper(t1_, t2_)
-    if ok {
-        return check.parcelArg(pt, 0)
-    }
-    return types.AnyType.get_().Nullable()
-}
-
-// parcelNeedsArgs reports whether the plugin writes a value of type t
-// by its type arguments: an array's, a sparse array's or a collection's.
-// It fails to write a type parameter that erases to one, which has none.
-@overflow(wrap)
-pub fn parcelNeedsArgs(t: types.Type) -> bool needs { rt.Go } {
-    let frame_ = rt.frame(2)
-    defer { rt.unframe(frame_) }
-    if t.K != types.Class {
-        return false
-    }
-    let items = rt.slice_at<rt.Str>(frame_.at, [types.ClassSymPtr.KotlinName(t.C), types.ClassSymPtr.Name(t.C)])
-    for index in 0i64..items.len() {
-        let name = items.at(index)
-        if check.parcel_collection(name) is .Some(_) || name.is("kotlin/Array") || name.is("android/util/SparseArray") {
-            return true
-        }
-    }
-    return false
-}
-
-// Parcelize runs before ordinary annotation resolution. Recognize the
-// legacy package as well as the standalone plugin's annotations.
-@overflow(wrap)
-pub fn CheckerPtr.parcelMarker(c: check.CheckerPtr, annotations: rt.Slice<syntax.Annotation>, name: rt.Str) -> bool needs { rt.Go } {
-    for index in 0i64..annotations.len() {
-        let a = annotations.at(index)
-        if !rt.Str.eq(a.Target, rt.Str { v: 0 }) && (!(name.is("IgnoredOnParcel") && a.Target.is("property"))) {
-            continue
-        }
-        if c.parcelMarkerName(a.Name, rt.text("kotlinx.parcelize.").concat(name)) || c.parcelMarkerName(a.Name, rt.text("kotlinx.android.parcel.").concat(name)) {
-            return true
-        }
-        if name.is("Parcelize") {
-            let items = c.u().parcelAnnotations()
-            for index in 0i64..items.len() {
-                let marker = items.at(index)
-                if c.parcelMarkerName(a.Name, marker) {
-                    return true
-                }
-            }
-        }
-    }
-    return false
-}
-
-@overflow(wrap)
-pub fn CheckerPtr.parcelMarkerName(c: check.CheckerPtr, written: rt.Str, fq: rt.Str) -> bool needs { rt.Go } {
-    let i = rt.native.last_index_byte_str(fq, 46)
-    let pkg = fq.sub(0, rt.max_i64(0i64, i))
-    let name = fq.from(i + 1)
-    if rt.Str.eq(written, fq) && i >= 0 {
-        return true
-    }
-    let star = false
-    let items = c.file().Imports()
-    for index in 0i64..items.len() {
-        let imp = items.at(index)
-        if imp.Star() {
-            star = star || rt.Str.eq(imp.Path(), pkg)
-            continue
-        }
-        let alias = imp.Alias()
-        if rt.Str.eq(alias, rt.Str { v: 0 }) {
-            let t3_ = rt.native.last_index_byte_str(imp.Path(), 46)
-            alias = imp.Path().from(t3_ + 1)
-        }
-        if rt.Str.eq(alias, written) {
-            return rt.Str.eq(imp.Path(), fq)
-        }
-    }
-    return rt.Str.eq(written, name) && (rt.Str.eq(c.file().Package(), pkg) || star)
-}
-
-// parcelHasParam reports whether type t names a type parameter.
-@overflow(wrap)
-pub fn parcelHasParam(t: types.Type) -> bool needs { rt.Go } {
-    if t.IsParam() {
-        return true
-    }
-    if t.K == types.Class && !t.A.is_nil() {
-        let items = types.ArgsPtr.List(t.A)
-        for index in 0i64..items.len() {
-            let a = items.at(index)
-            if a.V != types.Star && check.parcelHasParam(a.T) {
-                return true
-            }
-        }
-    }
-    return false
-}
-
-// kotlinType writes type t as Kotlin, with qualified names, which mean the
-// same anywhere, or reports that it can't: function types and type
-// parameters.
-@overflow(wrap)
-pub fn kotlinType(t: types.Type) -> (rt.Str, bool) needs { rt.Go } {
-    return check.kotlinTypeOf(t, false)
-}
-
-// kotlinTypeOf is kotlinType, which writes type parameters by their names
-// if params is set: in the declarations of the class or function that
-// declares them.
-@overflow(wrap)
-pub fn kotlinTypeOf(t: types.Type, params: bool) -> (rt.Str, bool) needs { rt.Go } {
-    let s: rt.Str = rt.Str {}
-    match t.K {
-        types.TypeParam => {
-            if !params {
-                return (rt.Str { v: 0 }, false)
-            }
-            s = t.Param().Name()
-        }
-        types.Null => {
-            if !params {
-                return (rt.Str { v: 0 }, false)
-            }
-            s = rt.text("kotlin.Nothing")
-        }
-        types.Int | types.Long | types.Float | types.Double | types.Byte | types.Short | types.Char | types.String | types.Any | types.Unit | types.Nothing => {
-            s = rt.text("kotlin.").concat(t.NonNull().String())
-        }
-        types.Bool => {
-            s = rt.text("kotlin.Boolean")
-        }
-        types.Class => {
-            if t.IsFunc() {
-                return check.kotlinFuncTypeOf(t, params)
-            }
-            s = check.fqName(t.C)
-            if !t.A.is_nil() {
-                let args = { let t1_ = types.ArgsPtr.Len(t.A); rt.Slice.make<rt.Str>(t1_, t1_) }
-                let items = types.ArgsPtr.List(t.A)
-                for i in 0i64..items.len() {
-                    let a = items.at(i)
-                    let arg: rt.Str = rt.Str {}
-                    let ok = true
-                    if a.V != types.Star {
-                        let (t3_, t4_) = check.kotlinTypeOf(a.T, params)
-                        arg = t3_
-                        ok = t4_
-                    }
-                    if !ok {
-                        return (rt.Str { v: 0 }, false)
-                    } else if a.V == types.Star {
-                        args.set(i, rt.text("*"))
-                    } else if a.V == types.Out {
-                        args.set(i, rt.text("out ").concat(arg))
-                    } else if a.V == types.In {
-                        args.set(i, rt.text("in ").concat(arg))
-                    } else {
-                        args.set(i, arg)
-                    }
-                }
-                s = s.concat(rt.text("<").concat(rt.Str.join(args, rt.text(", "))).concat(rt.text(">")))
-            }
-        }
-        _ => {
-            return (rt.Str { v: 0 }, false)
-        }
-    }
-    if t.N && (!t.P) {
-        s = s.concat(rt.text("?"))
-    }
-    return (s, true)
-}
-
-// kotlinFuncTypeOf is kotlinTypeOf of function type t: context(C) R.(P)
-// -> T, suspend too. It reports false for a composable one, and one whose
-// arguments are projected.
-@overflow(wrap)
-pub fn kotlinFuncTypeOf(t: types.Type, params: bool) -> (rt.Str, bool) needs { rt.Go } {
-    let frame_ = rt.frame(2)
-    defer { rt.unframe(frame_) }
-    if t.IsComposableFunc() {
-        return (rt.Str { v: 0 }, false)
-    }
-    let args = { let t1_ = types.ArgsPtr.Len(t.A); rt.Slice.make<rt.Str>(t1_, t1_) }
-    let items = types.ArgsPtr.List(t.A)
-    for i in 0i64..items.len() {
-        let a = items.at(i)
-        if a.V != types.Inv {
-            return (rt.Str { v: 0 }, false)
-        }
-        let ok: bool = false
-        let (t3_, t4_) = check.kotlinTypeOf(a.T, params)
-        args.set(i, t3_)
-        ok = t4_
-        if !ok {
-            return (rt.Str { v: 0 }, false)
-        }
-        if types.Type.IsFunc(a.T) && i < (args.len() - 1) {
-            args.set(i, rt.text("(").concat(args.at(i)).concat(rt.text(")")))
-            // a parameter or receiver of a function type
-        }
-    }
-    let s = text.Writer.at(frame_.at)
-    if t.IsSuspendFunc() {
-        let _ = s.WriteString(rt.text("suspend "))
-    }
-    let ps = args.sub(0, args.len() - 1)
-    let n = t.Contexts()
-    if n > 0 && n <= ps.len() {
-        let _ = s.WriteString(rt.text("context(").concat(rt.Str.join(ps.sub(0, n), rt.text(", "))).concat(rt.text(") ")))
-        ps = ps.from(n)
-    }
-    if t.IsExtFunc() && ps.len() > 0 {
-        let _ = s.WriteString(ps.at(0).concat(rt.text(".")))
-        ps = ps.from(1)
-    }
-    let _ = s.WriteString(rt.text("(").concat(rt.Str.join(ps, rt.text(", "))).concat(rt.text(") -> ")).concat(args.at(args.len() - 1)))
-    if t.N && (!t.P) {
-        return (rt.text("(").concat(s.String()).concat(rt.text(")?")), true)
-    }
-    return (s.String(), true)
-}
-
-// parcelFileDescriptors reports whether type t, or one of its type
-// arguments, is java.io.FileDescriptor, for which describeContents
-// returns CONTENTS_FILE_DESCRIPTOR, 1.
-@overflow(wrap)
-pub fn parcelFileDescriptors(t: types.Type) -> bool needs { rt.Go } {
-    if t.K != types.Class {
-        return false
-    }
-    if types.ClassSymPtr.Name(t.C).is("java/io/FileDescriptor") {
-        return true
-    }
-    if !t.A.is_nil() {
-        let items = types.ArgsPtr.List(t.A)
-        for index in 0i64..items.len() {
-            let a = items.at(index)
-            if a.V != types.Star && check.parcelFileDescriptors(a.T) {
-                return true
-            }
-        }
-    }
-    return false
-}
-
-// parcelizeSealed returns the qualified names of the program's sealed
-// classes and interfaces annotated @Parcelize, whose direct subclasses
-// the plugin makes Parcelable. It reads the syntax, as the files declare
-// their classes before any supertype resolves.
-@overflow(wrap)
-pub fn parcelizeSealed(checkers: rt.Slice<check.CheckerPtr>) -> rt.Map<rt.Str, bool> needs { rt.Go } {
-    let frame_ = rt.frame(3)
-    defer { rt.unframe(frame_) }
-    let sealed = rt.Map.make<rt.Str, bool>(0)
-    for index in 0i64..checkers.len() {
-        let c = checkers.at(index)
-        let visit = rt.Ptr.at<rt.Func>(frame_.at, rt.Func {})
-        visit.set(rt.Func.of(1, rt.Ptr.at<(check.CheckerPtr, rt.Map<rt.Str, bool>, rt.Ptr<rt.Func>)>(frame_.at + 1, (c, sealed, visit)).h))
-        let prefix = rt.Str { v: 0 }
-        if !rt.Str.eq(c.file().Package(), rt.Str { v: 0 }) {
-            prefix = c.file().Package().concat(rt.text("."))
-        }
-        gen.call_Slice_Decl_Str(visit.get(), c.file().Decls(), prefix)
-    }
-    return sealed
-}
-
-@overflow(wrap)
-pub fn parcelizeSealed_f1(env: u32, decls: rt.Slice<rt.Iface>, outer: rt.Str) needs { rt.Go } {
-    let (c, sealed, visit) = (rt.Ptr<(check.CheckerPtr, rt.Map<rt.Str, bool>, rt.Ptr<rt.Func>)> { h: env }).get()
-    for index in 0i64..decls.len() {
-        let d = decls.at(index)
-        if syntax.node(d) is .ClassDecl(cd) {
-            if cd.Sealed() && c.parcelizeAnnotated(cd) {
-                sealed.set(outer.concat(cd.Name()), true)
-            }
-            gen.call_Slice_Decl_Str(visit.get(), cd.Members(), outer.concat(cd.Name()).concat(rt.text(".")))
-        }
-    }
-}
-
-// parcelize adds the members of the file's classes annotated @Parcelize,
-// if kc compiles with the plugin.
-@overflow(wrap)
-pub fn CheckerPtr.parcelize(c: check.CheckerPtr) needs { rt.Go } {
-    let frame_ = rt.frame(2)
-    defer { rt.unframe(frame_) }
-    if !c.u().parcelize() {
-        return
-    }
-    let prefix = rt.Str { v: 0 }
-    if !rt.Str.eq(c.file().Package(), rt.Str { v: 0 }) {
-        prefix = c.file().Package().concat(rt.text("."))
-    }
-    let visit = rt.Ptr.at<rt.Func>(frame_.at, rt.Func {})
-    visit.set(rt.Func.of(5, rt.Ptr.at<(rt.Ptr<rt.Func>, check.CheckerPtr)>(frame_.at + 1, (visit, c)).h))
-    gen.call_Slice_Decl_Str(visit.get(), c.file().Decls(), prefix)
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_parcelize_f1(env: u32, decls: rt.Slice<rt.Iface>, outer: rt.Str) needs { rt.Go } {
-    let (visit, c) = (rt.Ptr<(rt.Ptr<rt.Func>, check.CheckerPtr)> { h: env }).get()
-    for index in 0i64..decls.len() {
-        let d = decls.at(index)
-        let (cd, ok) = syntax.ClassDeclPtr.narrow(d)
-        if !ok {
-            continue
-        }
-        let name = outer.concat(cd.Name())
-        gen.call_Slice_Decl_Str(visit.get(), cd.Members(), name.concat(rt.text(".")))
-        if c.parcelizeAnnotated(cd) || c.parcelizeInherited(cd, outer) {
-            c.addParcelMembers(cd, name)
-        }
-    }
-}
-
-@overflow(wrap)
-pub fn CheckerPtr.parcelizeAnnotated(c: check.CheckerPtr, cd: syntax.ClassDeclPtr) -> bool needs { rt.Go } {
-    return c.parcelMarker(cd.Annotations(), rt.text("Parcelize"))
-}
-
-// parcelizeInherited reports whether a direct supertype of class cd,
-// declared in scope outer (the qualified name of the package or class
-// that declares it, and a dot), is one of parcelizeSealed. A sealed
-// class's subclasses are in its package, where the name resolves in one
-// of the scopes around cd, or through an explicit import, or is
-// qualified.
-@overflow(wrap)
-pub fn CheckerPtr.parcelizeInherited(c: check.CheckerPtr, cd: syntax.ClassDeclPtr, outer: rt.Str) -> bool needs { rt.Go } {
-    if c.u().parcelSealed().len() == 0 {
-        return false
-    }
-    let items = cd.Supers()
-    for index in 0i64..items.len() {
-        let s = items.at(index)
-        let name = s.Type().Name()
-        if rt.Str.eq(name, rt.Str { v: 0 }) {
-            continue
-        }
-        let (first, _, _) = rt.Str.cut(name, rt.text("."))
-        let items = c.file().Imports()
-        for index in 0i64..items.len() {
-            let imp = items.at(index)
-            let alias = imp.Alias()
-            if rt.Str.eq(alias, rt.Str { v: 0 }) {
-                let t5_ = rt.native.last_index_byte_str(imp.Path(), 46)
-                alias = imp.Path().from(t5_ + 1)
-            }
-            if (!imp.Star()) && rt.Str.eq(alias, first) && c.u().parcelSealed().get(imp.Path().concat(name.from(first.len()))) {
-                return true
-            }
-        }
-        let r#scope = outer
-        loop {
-            if c.u().parcelSealed().get(r#scope.concat(name)) {
-                return true
-            }
-            if rt.Str.eq(r#scope, rt.Str { v: 0 }) {
+    let class = plugins.parcelize.Class {
+        kotlin_name: cls.KotlinName().to_str(), java_name: cls.Name().to_str(), qualified: check.fqName(cls).to_str(),
+    }
+    if plugins.parcelize.parts_of(class.kotlin_name, class.java_name) is .Some(known) {
+        let count = match known {
+            .None => 0u32
+            .Element | .Primitive(_) => 1
+            .Arguments { count } => count
+        }
+        for i in 0..count.to_i64() { parts.push(plugins.parcelize.Part { text: type_text(parcel_part(t, i)) }) }
+        return .Class(move class)
+    }
+    class.nature = r.c.parcel_nature(cls, source.in_data || !parcel_annotation(source.ref, "DataClass").is_nil())
+    if class.nature == .Data {
+        for p in data_properties(cls) {
+            if p.is_nil() || is_hidden(p.Visibility()) || p.PropSym().is_nil() {
+                fields.push(plugins.parcelize.Property { name: "", ty: .Wrong })
                 break
             }
-            r#scope = r#scope.sub(0, rt.native.last_index_byte_str(r#scope.sub(0, r#scope.len() - 1), 46) + 1)
+            fields.push(plugins.parcelize.Property { name: p.Name().to_str() })
         }
     }
-    return false
+    .Class(move class)
 }
 
-// addParcelMembers declares the members that the plugin gives class cd,
-// whose qualified name is name: describeContents, unless the class
-// declares it, writeToParcel and the class Creator, whose bodies
-// parcelBody writes.
-@overflow(wrap)
-pub fn CheckerPtr.addParcelMembers(c: check.CheckerPtr, cd: syntax.ClassDeclPtr, name: rt.Str) needs { rt.Go } {
-    let frame_ = rt.frame(8)
-    defer { rt.unframe(frame_) }
-    let name = name
-    if cd.Sealed() {
-        return
-    } else if cd.Interface() || cd.Annotation() {
-        // its subclasses are Parcelable
-        c.errorf(cd.P(), rt.text("PARCELABLE_SHOULD_BE_CLASS"), rt.text("'Parcelable' must be a class"), rt.Slice<rt.Iface> {})
-        return
-    } else if cd.Abstract() {
-        c.errorf(cd.P(), rt.text("PARCELABLE_SHOULD_BE_INSTANTIABLE"), rt.text("'Parcelable' cannot be an abstract class"), rt.Slice<rt.Iface> {})
-        return
-    } else if cd.Inner() {
-        c.errorf(cd.P(), rt.text("PARCELABLE_CANT_BE_INNER_CLASS"), rt.text("'Parcelable' can't be an inner class"), rt.Slice<rt.Iface> {})
-        return
-    } else if (!cd.Object()) && (!cd.Enum()) && (!cd.HasPrimary()) {
-        c.errorf(cd.P(), rt.text("PARCELABLE_SHOULD_HAVE_PRIMARY_CONSTRUCTOR"), rt.text("'Parcelable' should have a primary constructor"), rt.Slice<rt.Iface> {})
-        return
+/// One of the types in a type that the plugin's `parts_of` lists.
+priv fn parcel_part(t: types.Type, i: i64) -> types.Type needs { rt.Go } {
+    match plugins.parcelize.parts_of(t.C.KotlinName().to_str(), t.C.Name().to_str()) ?? .None {
+        .Element => types.ArrayElem(t)
+        .Primitive { primitive } => primitive_type(primitive)
+        .Arguments { .. } | .None => readable_arg(t, i)
     }
-    let describe = true
-    let items = cd.Members()
-    for index in 0i64..items.len() {
-        let m = items.at(index)
-        match syntax.node(m) {
-            .FunDecl(m) => {
-                if m.Name().is("describeContents") && m.Params().len() == 0 {
-                    describe = false
-                }
+}
+
+/// What a class is that the plugin doesn't know by name. `by_properties` says that a data
+/// class is written by its properties.
+priv fn CheckerPtr.parcel_nature(c: check.CheckerPtr, cls: types.ClassSymPtr, by_properties: bool) -> plugins.parcelize.Nature needs { rt.Go } {
+    let parcelable = c.u().ext().class(rt.text("android/os/Parcelable"))
+    if !parcelable.is_nil() && cls.IsSubclassOf(parcelable) { return .Parcelable(has_creator(cls)) }
+    let binder = c.u().ext().class(rt.text("android/os/IBinder"))
+    if !binder.is_nil() && cls.IsSubclassOf(binder) { return .Binder(cls != binder) }
+    if cls.Object() { return .Object }
+    if !cls.Entries().is_nil() { return .Enum }
+    if cls.Data() && by_properties { return .Data }
+    let serializable = c.u().ext().class(rt.text("java/io/Serializable"))
+    if !serializable.is_nil() && cls.IsSubclassOf(serializable) { return .Serializable(cls.Value()) }
+    .Unknown
+}
+
+/// Whether the plugin reads a Parcelable class with its `CREATOR`: a final class of the
+/// module that the plugin made Parcelable, or whose companion object has one.
+priv fn has_creator(cls: types.ClassSymPtr) -> bool needs { rt.Go } {
+    let (class, ok) = syntax.ClassDeclPtr.narrow(cls.Decl())
+    ok && cls.Final() && (class.Parcelize() || (!cls.Companion().is_nil() && !cls.Companion().Prop(rt.text("CREATOR")).is_nil()))
+}
+
+/// The properties of a data class's constructor. kotlinc reports an error for one that the
+/// class can't see, and crashes on a data class of another module. For such a class, or one
+/// whose constructor is hidden, this is a nil.
+priv fn data_properties(cls: types.ClassSymPtr) -> Vec<syntax.CtorParamPtr> needs { rt.Go } {
+    let (class, ok) = syntax.ClassDeclPtr.narrow(cls.Decl())
+    if !ok || is_hidden(class.CtorMods_Visibility()) { return [syntax.CtorParamPtr {}] }
+    let found: Vec<syntax.CtorParamPtr> = []
+    let params = class.CtorParams()
+    for i in 0i64..params.len() { if params.at(i).IsProp() { found.push(params.at(i)) } }
+    found
+}
+
+priv fn is_hidden(visibility: u8) -> bool { visibility == syntax.Private || visibility == syntax.Protected }
+
+/// The custom `Parceler` of a type, as kotlinc's getCustomSerializer finds it: the one that
+/// `@WriteWith` names on the type, or the class's or else the property's `@TypeParceler` for
+/// it, or for a nullable type one for the type without null.
+priv fn ParcelReader.custom(mut r: ParcelReader, t: types.Type, ref: syntax.TypeRefPtr) -> plugins.parcelize.Custom needs { rt.Go } {
+    let c = r.c
+    let parceler = types.ClassSymPtr {}
+    let marker = false
+    let a = parcel_annotation(ref, "WriteWith")
+    if !a.is_nil() {
+        if a.TypeArgs().len() != 1 || a.TypeArgs().at(0).Type().is_nil() { return .Wrong }
+        parceler = c.parceler_named(a, c.resolveType(a.TypeArgs().at(0).Type()), false) catch { Reported {} => return .Wrong }
+        marker = t.N && !types.MayBeNull(c.type_of_parceler(parceler))
+    } else {
+        parceler = r.type_parceler(t)
+        if parceler.is_nil() && t.N {
+            parceler = r.type_parceler(t.NonNull())
+            marker = true
+        }
+    }
+    if parceler.is_nil() { return .None }
+    let writes = c.type_of_parceler(parceler)
+    let value = if marker { t.NonNull() } else { t }
+    if !c.subtype(value, writes) { return .Wrong }
+    let named: plugins.parcelize.Parceler = if parceler.Object() { .Object(check.fqName(parceler).to_str()) } else {
+        r.parcelers.push(parceler)
+        .Class((r.parcelers.len() - 1).to_u32())
+    }
+    .By { parceler: named, marker, cast: !c.subtype(writes, value) }
+}
+
+priv fn ParcelReader.type_parceler(r: ParcelReader, t: types.Type) -> types.ClassSymPtr needs { rt.Go } {
+    for p in r.for_class { if r.c.sameType(p.of, t) { return p.parceler } }
+    for p in r.for_property { if r.c.sameType(p.of, t) { return p.parceler } }
+    types.ClassSymPtr {}
+}
+
+/// The type that a `Parceler` writes.
+priv fn CheckerPtr.type_of_parceler(c: check.CheckerPtr, parceler: types.ClassSymPtr) -> types.Type needs { rt.Go } {
+    let (found, ok) = c.asSuper(types.ClassType(parceler), c.parceler_interface())
+    if ok { readable_arg(found, 0) } else { types.AnyType.get_().Nullable() }
+}
+
+/// The expressions for the names in a body that Kotlin has none for.
+priv fn ParcelReader.symbols(r: ParcelReader, symbols: [plugins.parcelize.Symbol], at: syntax.Pos) -> rt.Map<rt.Str, rt.Iface> needs { rt.Go } {
+    let creator = r.c.u().ext().class(rt.text("android/os/Parcelable$$Creator"))
+    let names = rt.Map.make<rt.Str, rt.Iface>(0)
+    for i in 0..symbols.len() {
+        let (id, t) = match symbols[i] {
+            .Instance { class } => {
+                let id = check.objectIdent(r.parcelers[class.to_u64()], at)
+                (id, id.T())
             }
-            _ => {}
-        }
-    }
-    // A generic class's Creator is of the class star-projected, C<*>, as
-    // kotlinc's.
-    let n = cd.TypeParams().len()
-    if n > 0 {
-        name = name.concat(rt.text("<").concat(characters.repeat(rt.text("*, "), n - 1)).concat(rt.text("*>")))
-    }
-    // As kotlinc's, the members are final in a final class.
-    let final = rt.Str { v: 0 }
-    if !cd.Open() {
-        final = rt.text("final ")
-    }
-    let src = text.Writer.create()
-    if describe {
-        let _ = display.writef(rt.Iface { t: typeid.T_strings_BuilderPtr, d: src.h.to_u64() }, rt.text("%soverride fun describeContents(): kotlin.Int = 0\n"), rt.slice_at<rt.Iface>(frame_.at, [bridge.text(final)]))
-    }
-    let _ = display.writef(rt.Iface { t: typeid.T_strings_BuilderPtr, d: src.h.to_u64() }, rt.text("%soverride fun writeToParcel(dest: android.os.Parcel, flags: kotlin.Int) {}\n"), rt.slice_at<rt.Iface>(frame_.at + 2, [bridge.text(final)]))
-    let _ = display.writef(rt.Iface { t: typeid.T_strings_BuilderPtr, d: src.h.to_u64() }, rt.text("class Creator : android.os.Parcelable.Creator<%[1]s> {\nfinal override fun createFromParcel(parcel: android.os.Parcel): %[1]s { throw java.lang.IllegalStateException() }\nfinal override fun newArray(size: kotlin.Int): kotlin.Array<%[1]s?> = arrayOfNulls<%[1]s>(size)\n}\n"), rt.slice_at<rt.Iface>(frame_.at + 4, [bridge.text(name)]))
-    let t4_ = src.String()
-    let (members, err) = check.parseMembers(c.file().Path(), cd.P(), t4_)
-    if !err.is_nil() {
-        c.errorf(cd.P(), rt.Str { v: 0 }, rt.text("parcelize: %v"), rt.slice_at<rt.Iface>(frame_.at + 6, [err]))
-        return
-    }
-    for index in 0i64..members.len() {
-        let m = members.at(index)
-        match syntax.node(m) {
-            .FunDecl(m) => {
-                m.set_Plugin(true)
+            .Creator { value } => {
+                let of = r.sources[value.index.to_u64()].ty.NonNull()
+                let t = types.GenericType(creator, rt.slice_of<types.Arg>([types.Arg { T: of }]))
+                let id = syntax.IdentPtr.new_(syntax.Ident { Name: rt.text("CREATOR"), Sym: types.VarSymPtr.new_(types.VarSym { Name: rt.text("CREATOR"), Kind: types.Static, Owner: of.C, Type: t, Resolved: true }) })
+                id.set_P(at)
+                id.set_T(t)
+                (id, t)
             }
-            .ClassDecl(m) => {
-                let items = m.Members()
-                for index in 0i64..items.len() {
-                    let cm = items.at(index)
-                    (syntax.FunDeclPtr { h: gen.expect(cm, typeid.T_syntax_FunDeclPtr).d.to_u32() }).set_Plugin(true)
-                }
-            }
-            _ => {}
+        }
+        names.set(rt.Str.of("$$c$i"), rt.Iface { t: typeid.T_syntax_CheckedPtr, d: check.checked(id.as_node(), t).h.to_u64() })
+    }
+    names
+}
+
+/// Whether a type is annotated `@RawValue`. A type alias can give that another name.
+priv fn CheckerPtr.is_raw(c: check.CheckerPtr, ref: syntax.TypeRefPtr) -> bool needs { rt.Go } {
+    if ref.is_nil() { return false }
+    let raw = false
+    let annotations = ref.Annotations()
+    for i in 0i64..annotations.len() {
+        let cls = c.lookupClass(annotations.at(i).Name)
+        if !cls.is_nil() && (cls.Name().is("kotlinx/parcelize/RawValue") || cls.Name().is("kotlinx/android/parcel/RawValue")) { raw = true }
+    }
+    raw
+}
+
+/// The plugin's annotation of a name on a type itself, or nil.
+priv fn parcel_annotation(ref: syntax.TypeRefPtr, name: str) -> syntax.AnnotationPtr needs { rt.Go } {
+    if ref.is_nil() { return syntax.AnnotationPtr {} }
+    let annotations = ref.Annotations()
+    for i in 0i64..annotations.len() {
+        let a = syntax.AnnotationPtr { h: rt.handle(annotations.addr(i)) }
+        if a.Name().is(name) || a.Name().is("kotlinx.parcelize.$name") { return a }
+    }
+    syntax.AnnotationPtr {}
+}
+
+priv fn primitive_type(p: plugins.parcelize.Primitive) -> types.Type needs { rt.Go } {
+    match p {
+        .Int => types.IntType.get_()
+        .Long => types.LongType.get_()
+        .Float => types.FloatType.get_()
+        .Double => types.DoubleType.get_()
+        .Byte => types.ByteType.get_()
+        .Short => types.ShortType.get_()
+        .Char => types.CharType.get_()
+        .Boolean => types.BoolType.get_()
+    }
+}
+
+/// A type argument as what can be read from it: `Any?` for a star or an `in`.
+priv fn readable_arg(t: types.Type, i: i64) -> types.Type needs { rt.Go } {
+    if !t.A.is_nil() && i < types.ArgsPtr.Len(t.A) {
+        let arg = types.ArgsPtr.Get(t.A, i)
+        if arg.V != types.Star && arg.V != types.In { return arg.T }
+    }
+    types.AnyType.get_().Nullable()
+}
+
+/// A type argument as it is written, or nil if `ref` is an alias with other arguments.
+priv fn written_arg(ref: syntax.TypeRefPtr, t: types.Type, i: i64) -> syntax.TypeRefPtr needs { rt.Go } {
+    if ref.is_nil() || ref.Name().len() == 0 || t.A.is_nil() || ref.Args().len() != types.ArgsPtr.Len(t.A) { return syntax.TypeRefPtr {} }
+    ref.Args().at(i).Type()
+}
+
+/// A type with its type parameters replaced by what they erase to, as the plugin writes
+/// it. One that erases to a collection stays, which the plugin can't write.
+priv fn erased(t: types.Type) -> types.Type needs { rt.Go } {
+    if t.K == types.TypeParam {
+        let bound = erased_bound(t.Param())
+        if has_written_args(bound) { return t }
+        return if t.N || (t.Param().NullableBound() && !t.D) { bound.Nullable() } else { bound.NonNull() }
+    }
+    if t.K != types.Class || t.A.is_nil() { return t }
+    let count = types.ArgsPtr.Len(t.A)
+    let args = rt.Slice.make<types.Arg>(count, count)
+    let changed = false
+    for i in 0i64..count {
+        let arg = types.ArgsPtr.Get(t.A, i)
+        if arg.V != types.Star {
+            let inner = erased(arg.T)
+            changed = changed || !types.Type.same(inner, arg.T)
+            arg.T = inner
+        }
+        args.set(i, arg)
+    }
+    let t = t
+    if changed { t.A = types.MakeArgs(args) }
+    t
+}
+
+/// The type that a type parameter erases to: the first bound that is a class, or else the
+/// first, with a star for each argument that names a type parameter.
+priv fn erased_bound(p: types.TypeParamSymPtr) -> types.Type needs { rt.Go } {
+    let bound = p.ErasureBound()
+    if bound.IsParam() { return erased(bound) }
+    if bound.K != types.Class || bound.A.is_nil() { return bound }
+    let count = types.ArgsPtr.Len(bound.A)
+    let args = rt.Slice.make<types.Arg>(count, count)
+    for i in 0i64..count {
+        let arg = types.ArgsPtr.Get(bound.A, i)
+        args.set(i, if arg.V != types.Star && names_type_param(arg.T) { types.Arg { V: types.Star } } else { arg })
+    }
+    bound.A = types.MakeArgs(args)
+    bound
+}
+
+priv fn names_type_param(t: types.Type) -> bool needs { rt.Go } {
+    if t.IsParam() { return true }
+    if t.K != types.Class || t.A.is_nil() { return false }
+    let args = types.ArgsPtr.List(t.A)
+    for i in 0i64..args.len() {
+        if args.at(i).V != types.Star && names_type_param(args.at(i).T) { return true }
+    }
+    false
+}
+
+/// Whether the plugin writes values of a type by its type arguments.
+priv fn has_written_args(t: types.Type) -> bool needs { rt.Go } {
+    if t.K != types.Class { return false }
+    match plugins.parcelize.parts_of(t.C.KotlinName().to_str(), t.C.Name().to_str()) ?? .None {
+        .Arguments { .. } | .Element => true
+        _ => false
+    }
+}
+
+/// A type in Kotlin source, also a function type that takes and returns such types.
+priv fn parcel_type(t: types.Type) -> plugins.parcelize.Written needs { rt.Go } {
+    if !t.IsFunc() || t.IsSuspendFunc() || t.IsComposableFunc() || t.Contexts() > 0 {
+        let (text, ok) = check.kotlinType(t)
+        return if ok { .Kotlin(text.to_str()) } else { .Unwritable(t.String().to_str()) }
+    }
+    let parts: Vec<str> = []
+    let args = types.ArgsPtr.List(t.A)
+    for i in 0i64..args.len() {
+        if args.at(i).V != types.Inv { return .Unwritable(t.String().to_str()) }
+        match parcel_type(args.at(i).T) {
+            .Kotlin { text } => parts.push(text.clone())
+            .Unwritable { shown } => return .Unwritable(shown.clone())
         }
     }
-    cd.set_Members(cd.Members().push_all(members))
-    cd.set_Parcelize(true)
-}
-
-// readAll reads n values, value i, of type t, as read(i) returns, and
-// returns the expressions that are them, which a call takes as its
-// arguments: locals that hold them if one takes statements to read, as
-// kotlinc's code then reads each before the next, and else the
-// expressions read. A value class's value is held unboxed.
-@overflow(wrap)
-pub fn ParcelGenPtr.readAll(g: check.ParcelGenPtr, n: i64, read: (i64) -> (rt.Str, types.Type)) -> rt.Slice<rt.Str> needs { rt.Go } {
-    let frame_ = rt.frame(10)
-    defer { rt.unframe(frame_) }
-    let locals = rt.Slice.make<rt.Str>(n, n)
-    let xs = rt.Slice.make<rt.Str>(n, n)
-    let mark = (byteio.Buffer { h: ParcelGen_body.embedded(g.h) }).Len()
-    let plain = true
-    let t1_ = n
-    let i: i64 = 0
-    while i < t1_ {
-        locals.set(i, g.fresh(rt.text("a")))
-        let before = (byteio.Buffer { h: ParcelGen_body.embedded(g.h) }).Len()
-        let (x, t) = read(i)
-        plain = plain && (byteio.Buffer { h: ParcelGen_body.embedded(g.h) }).Len() == before
-        xs.set(i, x)
-        if types.IsValue(t) {
-            let t2_ = g.typeText(t)
-            g.stmt(rt.text("val %s: %s = %s"), rt.slice_at<rt.Iface>(frame_.at, [bridge.text(locals.at(i)), bridge.text(t2_), bridge.text(x)]))
-        } else {
-            g.stmt(rt.text("val %s = %s"), rt.slice_at<rt.Iface>(frame_.at + 6, [bridge.text(locals.at(i)), bridge.text(x)]))
-        }
-        i += 1
-    }
-    if plain {
-        (byteio.Buffer { h: ParcelGen_body.embedded(g.h) }).Truncate(mark)
-        return xs
-    }
-    return locals
-}
-
-/// A collection that Parcelize can write, by its class.
-priv fn parcel_collection(class: rt.Str) -> Option<check.ParcelCollection> needs { rt.Go } {
-    match class.to_str() {
-        "kotlin/collections/List" | "kotlin/collections/MutableList" | "java/util/List"
-        | "java/util/ArrayList" => .Some(check.ParcelCollection {
-            kind: check.parcelCollection, coll: rt.text("java.util.ArrayList"), capacity: true,
-            fast: true,
-        })
-        "kotlin/collections/ArrayDeque" => .Some(check.ParcelCollection {
-            kind: check.parcelCollection, coll: rt.text("kotlin.collections.ArrayDeque"),
-            capacity: true,
-        })
-        "java/util/ArrayDeque" => .Some(check.ParcelCollection {
-            kind: check.parcelCollection, coll: rt.text("java.util.ArrayDeque"),
-            capacity: true,
-        })
-        "kotlin/collections/Set" | "kotlin/collections/MutableSet" | "java/util/Set"
-        | "java/util/LinkedHashSet" => .Some(check.ParcelCollection {
-            kind: check.parcelCollection, coll: rt.text("java.util.LinkedHashSet"),
-            capacity: true,
-        })
-        "java/util/HashSet" => .Some(check.ParcelCollection {
-            kind: check.parcelCollection, coll: rt.text("java.util.HashSet"),
-            capacity: true,
-        })
-        "java/util/NavigableSet"
-        | "java/util/SortedSet" => .Some(check.ParcelCollection {
-            kind: check.parcelCollection,
-            coll: rt.text("java.util.TreeSet"),
-        })
-        "kotlin/collections/Map" | "kotlin/collections/MutableMap" | "java/util/Map"
-        | "java/util/LinkedHashMap" => .Some(check.ParcelCollection {
-            kind: check.parcelMap, coll: rt.text("java.util.LinkedHashMap"),
-            capacity: true,
-        })
-        "java/util/HashMap" => .Some(check.ParcelCollection {
-            kind: check.parcelMap, coll: rt.text("java.util.HashMap"),
-            capacity: true,
-        })
-        "java/util/SortedMap" | "java/util/NavigableMap"
-        | "java/util/TreeMap" => .Some(check.ParcelCollection {
-            kind: check.parcelMap,
-            coll: rt.text("java.util.TreeMap"),
-        })
-        "java/util/concurrent/ConcurrentHashMap" => .Some(check.ParcelCollection {
-            kind: check.parcelMap, coll: rt.text("java.util.concurrent.ConcurrentHashMap"),
-            capacity: true,
-        })
-        "kotlinx/collections/immutable/ImmutableList"
-        | "kotlinx/collections/immutable/PersistentList" => .Some(check.ParcelCollection {
-            kind: check.parcelCollection, coll: rt.text("java.util.ArrayList"), capacity: true, fast: true,
-            persistent: rt.text("kotlinx.collections.immutable.toPersistentList"),
-        })
-        "kotlinx/collections/immutable/ImmutableSet"
-        | "kotlinx/collections/immutable/PersistentSet" => .Some(check.ParcelCollection {
-            kind: check.parcelCollection, coll: rt.text("java.util.LinkedHashSet"), capacity: true,
-            persistent: rt.text("kotlinx.collections.immutable.toPersistentSet"),
-        })
-        "kotlinx/collections/immutable/ImmutableMap"
-        | "kotlinx/collections/immutable/PersistentMap" => .Some(check.ParcelCollection {
-            kind: check.parcelMap, coll: rt.text("java.util.LinkedHashMap"), capacity: true,
-            persistent: rt.text("kotlinx.collections.immutable.toPersistentMap"),
-        })
-        _ => .None
-    }
-}
-
-/// How Parcelize writes and reads a class that `Parcel` has methods for.
-priv fn parcel_simple(class: rt.Str) -> Option<check.ParcelSer> needs { rt.Go } {
-    match class.to_str() {
-        "java/io/FileDescriptor" => .Some(check.ParcelSer {
-            nullAware: true,
-            write: rt.text("writeFileDescriptor"),
-            read: rt.text("readFileDescriptor"),
-            cast: true,
-        })
-        "android/util/Size" => .Some(check.ParcelSer {
-            nullAware: true,
-            write: rt.text("writeSize"),
-            read: rt.text("readSize"),
-        })
-        "android/util/SizeF" => .Some(check.ParcelSer {
-            nullAware: true,
-            write: rt.text("writeSizeF"),
-            read: rt.text("readSizeF"),
-        })
-        "kotlin/IntArray" => .Some(check.ParcelSer { write: rt.text("writeIntArray"), read: rt.text("createIntArray") })
-        "kotlin/LongArray" => .Some(check.ParcelSer {
-            write: rt.text("writeLongArray"),
-            read: rt.text("createLongArray"),
-        })
-        "kotlin/FloatArray" => .Some(check.ParcelSer {
-            write: rt.text("writeFloatArray"),
-            read: rt.text("createFloatArray"),
-        })
-        "kotlin/DoubleArray" => .Some(check.ParcelSer {
-            write: rt.text("writeDoubleArray"),
-            read: rt.text("createDoubleArray"),
-        })
-        "kotlin/BooleanArray" => .Some(check.ParcelSer {
-            write: rt.text("writeBooleanArray"),
-            read: rt.text("createBooleanArray"),
-        })
-        "kotlin/ByteArray" => .Some(check.ParcelSer {
-            write: rt.text("writeByteArray"),
-            read: rt.text("createByteArray"),
-        })
-        "kotlin/CharArray" => .Some(check.ParcelSer {
-            write: rt.text("writeCharArray"),
-            read: rt.text("createCharArray"),
-        })
-        "android/util/SparseBooleanArray" => .Some(check.ParcelSer {
-            write: rt.text("writeSparseBooleanArray"),
-            read: rt.text("readSparseBooleanArray"),
-        })
-        _ => .None
-    }
+    let result = parts.pop() ?? ""
+    let text = "(${std.text.join(parts, ", ")}) -> $result"
+    .Kotlin(if t.N { "($text)?" } else { text })
 }

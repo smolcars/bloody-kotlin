@@ -661,7 +661,7 @@ pub fn GenPtr.privateAccessors(g: codegen.GenPtr) needs { rt.Go } {
             code.Local(codegen.loadOpOf(pd), code.AllocLocal(pd))
         }
         if m.field != 0 {
-            code.FieldInsn(m.field, m.super, m.name, m.desc)
+            code.FieldInsn(m.field, if rt.Str.eq(m.super, rt.Str { v: 0 }) { m.class } else { m.super }, m.name, m.desc)
         } else if m.virtual {
             code.Invoke(182, m.class, m.name, m.desc)
         } else if m.iface && rt.Str.eq(m.super, rt.Str { v: 0 }) {
@@ -782,6 +782,19 @@ pub fn GenPtr.companionAccessors(g: codegen.GenPtr) needs { rt.Go } {
         if !err.is_nil() {
             gen.panic_value({ let v_ = err; if v_.t == 0 { rt.Iface { t: typeid.T_runtime_PanicNilErrorPtr, d: rt.Ptr.new<u64>(0).h.to_u64() } } else { v_ } })
         }
+    }
+}
+
+/// Reads the outer instance of inner class `cls` from the instance on the stack: through an
+/// accessor in code that is in other packages too, as `this$0` isn't public. A copied class of an
+/// object expression or a local class has its own.
+fn GenPtr.outerOf(g: codegen.GenPtr, cls: types.ClassSymPtr) needs { rt.Go } {
+    let d = codegen.desc(cls.Outer().This())
+    if cls.Inner() && !cls.Local() && !cls.Anonymous() && g.outsidePackage(cls.Name()) {
+        g.shared().outers().set(cls, true)
+        g.code().Invoke(184, cls.Name(), rt.text("access$$getThis$0$$p"), rt.text("(L").concat(cls.Name()).concat(rt.text(";)")).concat(d))
+    } else {
+        g.code().FieldInsn(180, cls.Name(), rt.text("this$0"), d)
     }
 }
 
@@ -1253,7 +1266,8 @@ pub fn PrivateMethod.accessor(m: codegen.PrivateMethod) -> rt.Str needs { rt.Go 
     rt.gc_enter()
     defer { rt.gc_leave() }
     if rt.Str.eq(m.super, rt.Str { v: 0 }) {
-        return rt.text("access$").concat(m.name)
+        // Of a field, only $$delegatedProperties has one (see propRef).
+        return if m.field == 0 { rt.text("access$").concat(m.name) } else { rt.text("access$$get").concat(m.name).concat(rt.text("$$p")) }
     }
     let n = m.super.from(characters.last_index_any(m.super, rt.text("/$")) + 1)
     let h = jvmstring.name_hash(n.raw())
@@ -1961,7 +1975,7 @@ pub fn GenPtr.objectRef(g: codegen.GenPtr, obj: types.ClassSymPtr) needs { rt.Go
     rt.gc_enter()
     defer { rt.gc_leave() }
     let (owner, name) = obj.ObjectField()
-    if codegen.interfaceCompanion(obj) && rt.Str.eq(g.cls().Name(), obj.Name()) {
+    if codegen.interfaceCompanion(obj) && rt.Str.eq(g.cls().Name(), obj.Name()) && !g.publicInline() {
         g.code().FieldInsn(178, obj.Name(), rt.text("$$$$INSTANCE"), rt.text("L").concat(obj.Name()).concat(rt.text(";")))
         return
     }
@@ -2035,6 +2049,13 @@ pub fn reifiedInline(fd: syntax.FunDeclPtr) -> bool needs { rt.Go } {
 /// an object expression's member is in a copy of its class, with its own private members.
 fn GenPtr.copiedAway(g: codegen.GenPtr, owner: types.ClassSymPtr) -> bool needs { rt.Go } {
     g.publicInline() && !(owner == g.owner() && owner.Anonymous())
+}
+
+/// Whether the code can't use what class `owner` shows its package only, as a function's
+/// `f$default`: it is an inline function's that other classes copy, or such a copy in another
+/// package.
+fn GenPtr.outsidePackage(g: codegen.GenPtr, owner: rt.Str) -> bool needs { rt.Go } {
+    g.publicInline() || !rt.Str.eq(codegen.pkgPath(owner), codegen.pkgPath(g.cls().Name()))
 }
 
 // callMethod calls method f of the program, by its JVM name and
@@ -2548,13 +2569,14 @@ pub fn GenPtr.superAccess(g: codegen.GenPtr, sup: types.ClassSymPtr, name: rt.St
 
 // subclassHost returns the class the code is in, or encloses it, that is
 // a subclass of cls, if it isn't the class being generated: the code is
-// then in a lambda's class, an object's or a nested class's, and the
-// subclass, of the same file, has the accessors of cls's members it uses.
+// then in a lambda's class, an object's or a nested class's, or in a copy of
+// a member of the subclass, which has the accessors of cls's members it
+// uses.
 @overflow(wrap)
 pub fn GenPtr.subclassHost(g: codegen.GenPtr, cls: types.ClassSymPtr) -> types.ClassSymPtr needs { rt.Go } {
     rt.gc_enter()
     defer { rt.gc_leave() }
-    let k = codegen.subclassOf(g.owner(), cls)
+    let k = codegen.subclassOf(g.thisClass(), cls)
     if !k.is_nil() && (g.copiedAway(k) || !rt.Str.eq(k.Name(), g.cls().Name())) {
         return k
     }
@@ -2886,8 +2908,8 @@ pub fn GenPtr.outerArg(g: codegen.GenPtr, x: syntax.CallPtr) needs { rt.Go } {
 
 // viaMarker reports whether code of the class being generated calls
 // constructor f through the constructor that takes an unused marker last:
-// f, of the program, is private, and of another class or called by code
-// that other classes copy (see copiedAway), or takes a value class, or f is
+// f, of the program, is private, and of another class or called by an
+// inline function's code that other classes copy, or takes a value class, or f is
 // one of the class path's that does (types.FunSym.Marker).
 @overflow(wrap)
 pub fn GenPtr.viaMarker(g: codegen.GenPtr, f: types.FunSymPtr) -> bool needs { rt.Go } {
@@ -2898,22 +2920,34 @@ pub fn GenPtr.viaMarker(g: codegen.GenPtr, f: types.FunSymPtr) -> bool needs { r
 
 // useMarker records a call of private constructor f through its marker
 // constructor, which markerConstructors then adds to its class: kotlinc
-// writes one only for a private constructor that another class calls.
+// writes one only for a private constructor that another class calls, or a
+// protected one (see protectedAway).
 @overflow(wrap)
 pub fn GenPtr.useMarker(g: codegen.GenPtr, f: types.FunSymPtr) needs { rt.Go } {
     rt.gc_enter()
     defer { rt.gc_leave() }
-    if !codegen.eagerMarker(f) {
+    if !codegen.eagerMarker(f) || !(f.Private() || codegen.hasValueParam(f)) {
         let markers = g.shared().markers()
         markers.set(f, markers.get(f) | 1)
     }
 }
 
+/// Whether the code calls constructor `f` of the program through its marker constructor as `f` is
+/// protected, which only its package may call.
+fn GenPtr.protectedAway(g: codegen.GenPtr, f: types.FunSymPtr) -> bool needs { rt.Go } {
+    let visibility = match syntax.node(f.Decl()) {
+        .ClassDecl(d) => d.CtorMods_Visibility(),
+        .SecondaryCtor(d) => d.Visibility(),
+        _ => syntax.Public,
+    }
+    visibility == syntax.Protected && rt.Str.eq(f.Desc(), rt.Str { v: 0 }) && g.outsidePackage(f.Owner().Name())
+}
+
 /// The descriptor of the constructor that a call of `f` with omitted arguments uses, whose own is
-/// `d`: code that other classes copy calls a private one's through a public one, which takes
-/// another unused marker, pushed here.
+/// `d`: code that other classes copy, also as a class of an object expression, calls a private
+/// one's through a public one, which takes another unused marker, pushed here.
 fn GenPtr.copiedDefaults(g: codegen.GenPtr, f: types.FunSymPtr, d: rt.Str) -> rt.Str needs { rt.Go } {
-    if !f.Private() || !g.publicInline() {
+    if !f.Private() || !rt.Str.eq(f.Desc(), rt.Str { v: 0 }) || !(g.copiedByOthers() || g.outsidePackage(f.Owner().Name())) {
         return d
     }
     let markers = g.shared().markers()

@@ -29,13 +29,13 @@ fun main() {
     step("default constructor") { Few.make { 1 }.let { "$it ${Few.inner { 2 }}" } }
     step("default functions") { "${topDefaults { 1 }} ${Defaults.use { 2 }} ${Defaults.static { 3 }} ${Few.static { 4 }}" }
     step("default value") { Amount.make { 1 } }
-    step("default interface") { object : Has {}.use { 1 } }
+    step("default interface") { object : Has {}.let { h -> "${h.use { 1 }} ${Has.default(h) { 1 }}" } }
     step("topLazy") { topLazily { "!" } }
     step("custom") { custom { 4 } }
     step("enum") { E.B.use { 1 } }
-    step("face") { Face.use { "!" } }
+    step("face") { Face.use { "!" } + Face.member(object : Face {}) { "!" } }
     step("inner") { Outer("o").Inner("i").use { "!" } }
-    step("value") { V(1).use { 1 } }
+    step("value") { "${V(1).use { 1 }} ${V(1).default { 1 }} ${V(1).count { 1 }} ${V(1).next}" }
     step("two") { Two.make { "t" }.s }
     step("suspend") { var r: Any? = null; suspend { Lazy2().use { "!" } }.startCoroutine(Continuation(EmptyCoroutineContext) { r = it.getOrThrow() }); r }
 }
@@ -52,7 +52,6 @@ class Reader private constructor(private var peeked: Int, val name: String) {
         set(v) { peeked = v + this }
     private fun secret(n: Int) = n + peeked
     private fun <T> generic(t: T, vararg more: T) = "$t ${more.size}"
-    private class Hidden(val x: Int)
 
     internal inline fun <T> field(block: (Int) -> T): T { val n = peeked; peeked = 0; peeked += 5; peeked++; return block(n + peeked) }
     internal inline fun setter(block: () -> Unit) { limit = 3; block(); limit += 1 }
@@ -86,7 +85,6 @@ class Child : Parent() {
     override val p get() = 2
     internal inline fun up(block: () -> String) = super.name() + block()
     internal inline fun upProp(block: () -> String) = "" + super.p + block()
-    private lateinit var late: String
     private val lazyOne by lazy { "lazy" }
     internal inline fun lazily(block: () -> String) = lazyOne + block()
     private fun deflt(a: Int = 1, b: String = "b") = "$a$b"
@@ -94,7 +92,6 @@ class Child : Parent() {
 }
 class Few private constructor(val a: Int, val b: String = "b$a", val c: Long = 3) {
     override fun toString() = "$a $b $c"
-    private inner class In(val n: Int, val m: Int = n + a) { override fun toString() = "$n $m" }
     companion object {
         internal inline fun make(block: () -> Int) = Few(block())
         internal inline fun inner(block: () -> Int) = Few(block(), c = 5)
@@ -116,7 +113,11 @@ object Defaults {
     private constructor(a: Int, b: Int = 9, c: Int = 1) : this(a + b + c)
     companion object { internal inline fun make(block: () -> Int) = Amount(block(), c = 2) }
 }
-interface Has { private fun deflt(a: Int, b: Int = 10) = a + b; fun f() = deflt(1) }
+interface Has {
+    private fun deflt(a: Int, b: Int = 10) = a + b
+    fun f() = deflt(1)
+    companion object { internal inline fun default(has: Has, block: () -> Int) = has.deflt(block()) }
+}
 internal inline fun Has.use(block: () -> Int) = f() + block()
 private val topLazy by lazy { "toplazy" }
 internal inline fun topLazily(block: () -> String) = topLazy + block()
@@ -126,8 +127,22 @@ private var topCustom: Int
 private var last = 0
 internal inline fun custom(block: () -> Int): Int { topCustom = block(); topCustom += 2; return last }
 enum class E(private val code: Int) { A(1), B(2); internal inline fun use(block: () -> Int) = code + block() }
-interface Face { private fun hidden() = "hidden"; companion object { private val c = "c"; internal inline fun use(block: () -> String) = c + block() } }
+interface Face {
+    private fun hidden() = "hidden"
+    companion object {
+        private val c = "c"
+        fun open() = "open"
+        internal inline fun use(block: () -> String) = c + block() + Face.Companion.open()
+        internal inline fun member(face: Face, block: () -> String) = face.hidden() + block()
+    }
+}
 class Outer(private val o: String) { inner class Inner(private val i: String) { internal inline fun use(block: () -> String) = o + i + block() } }
-@JvmInline value class V(private val v: Int) { private fun plus() = v + 1; internal inline fun use(block: () -> Int) = v + plus() + block() }
+@JvmInline value class V(private val v: Int) { private fun plus() = v + 1; internal inline fun use(block: () -> Int) = v + plus() + block()
+    private fun deflt(a: Int = 1) = v + a
+    internal inline fun default(block: () -> Int) = deflt() + block()
+    internal inline fun count(block: () -> Int): Int { count += block(); return count }
+    internal inline val next: V get() = V(v + 1)
+    companion object { private var count = 7 }
+}
 class Two private constructor(val s: String) { internal companion object { internal inline fun make(block: () -> String) = Two(block()) } }
 class Lazy2 { private suspend fun s() = "s"; internal suspend inline fun use(block: () -> String) = s() + block() }

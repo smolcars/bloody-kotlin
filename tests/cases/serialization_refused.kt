@@ -109,6 +109,30 @@ class A(val x: Int)
 fun f(n: Int) {
 @Serializable class L(val y: Int = n)
 }
+// CASE: local capture for a later call
+// UNSUPPORTED: local @Serializable classes that capture values are not supported, nor does kotlinc compile them
+fun f(k: Int): Any? {
+var w = "w"
+fun h(k: Int): Any? {
+@Serializable class L(val n: Int) { fun p() = if (n > 0) h(n - 1) else null }
+val r = L(k).p()
+w += "x"
+return r
+}
+return h(k)
+}
+// CASE: local this for a later call
+// UNSUPPORTED: local @Serializable classes that capture values are not supported, nor does kotlinc compile them
+class A(val q: Int) {
+fun f(k: Int): Any? {
+fun h(k: Int): Any? {
+@Serializable class L(val n: Int) { fun p() = if (n > 0) h(n - 1) else null }
+val r = L(k).p()
+return listOf(r, q)
+}
+return h(k)
+}
+}
 // CASE: local generic
 // UNSUPPORTED: local @Serializable classes in generic code are not supported, nor does kotlinc compile them
 @Serializable

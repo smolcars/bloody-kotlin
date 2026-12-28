@@ -308,6 +308,9 @@ that returns one. None has a fix planned yet.
 - A class whose private extension function matches a Java interface's method
   doesn't have to implement it. Calling it throws an `AbstractMethodError`.
 - Two functions that `@JvmExposeBoxed` gives the same signature.
+- `class D : J() { override var e = "" }`, where the Java class J overrides both
+  accessors of `open var e = ""`. So is `class D : J2(), I`, where I has a `var`,
+  J overrides its accessors and the Java class J2 below it only the getter.
 - A lambda that returns a lambda, where only another type fits:
   `listOf(g({ 1L }) { }, g({ { 1 } }) { })` for a `<T> g(a: () -> T, b: (T) -> Unit)`.
 - An operator with an operand that never returns: `1 + stop()` with
@@ -396,6 +399,8 @@ that returns one. None has a fix planned yet.
 - `class Both : A, B()`, where the interface A has `val foo: Int? get() = 1` and
   the class B has `fun getFoo(): Int?`, also in Java. JetBrains' gives `Both` a
   `getFoo` that calls A's; ours reports a clash.
+- `class D : J(), I`, where the Java class J implements a Kotlin interface's `foo`
+  with `getFoo()` and the Kotlin interface I has a `fun getFoo()` with a body.
 - `listOf(g({ listOf(1L to 1) }) { }, g({ listOf(any) }) { })` for the `g` above
   and an `any: Any`.
 - `a.toString()` and the other methods of `Any` on a Java class whose superclass

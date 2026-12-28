@@ -26,6 +26,7 @@ const val B6 = "a".length + -num()
 fun main() {}
 // CASE: operands that kotlinc's evaluator doesn't take
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 // ONLY JETBRAINS: Main.kt:11:5: warning: DEPRECATED_IDENTITY_EQUALS
 // ONLY JETBRAINS: Main.kt:12:5: warning: SENSELESS_COMPARISON
 // ONLY JETBRAINS: Main.kt:14:5: warning: USELESS_ELVIS_LEFT_IS_NULL

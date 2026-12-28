@@ -25,6 +25,7 @@ val u = A("").q
 
 // CASE: interfaces that are called
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 interface Foo
 class A : Foo, Foo()
 class B : Foo()
@@ -54,15 +55,15 @@ fun z5(b: B?) { b.length }
 // CASE: calls of functions in parentheses
 // NAMES:
 fun h() { (fun(x: Int) = x)(); ({ x: Int -> x })() }
-fun i(f: (Int) -> Int) { (f)(); ((f))(); (((fun(x: Int) = x)))(); ({ x: Int -> x })(1, 2); { x: Int -> x }() }
+fun i(f: (Int) -> Int, h: H) { (f)(); ((f))(); (h.f)(1); (((fun(x: Int) = x)))(); ({ x: Int -> x })(1, 2); { x: Int -> x }() }
 fun j() { val s: String = ({ x: Int -> x })(1); ({ x: Int -> x })(""); (({ x: Int -> x }))() }
 fun k(): String { return ({ x: Int -> x })(1) }
+class H(val f: (Int) -> Int)
 fun t(f: Int.(Int) -> Int) { 1.f(p = 2) }
 fun t2(f: Int.(Int, Int) -> Int) { 1.f(2, p = 2) }
 
 // CASE: type parameters of objects and labels of super
 // NAMES:
-// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 object `a b`<T>
 object Ü<T>
 object   S  <T>

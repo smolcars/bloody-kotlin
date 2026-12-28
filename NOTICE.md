@@ -17,11 +17,11 @@ standard library in these locations.
 
 - `compiler/archive`, `compiler/display`, `compiler/failures`,
   `compiler/files`, `compiler/harness/inputs.blood`, `compiler/host`,
-  `compiler/inspect`, `compiler/numeric`, `compiler/options`, `compiler/parallel`, `compiler/protocol`,
+  `compiler/numeric`, `compiler/options`, `compiler/parallel`, `compiler/protocol`,
   `compiler/schedule` and `compiler/text`, including
   the Unicode range and case tables.
-- `rt/clock`, `rt/duration`, `rt/numbers`, `rt/order.blood`,
-  `rt/paths`, `rt/quoted`, `rt/scan.blood`, `rt/shared`, `rt/text.blood` and
+- `rt/clock`, `rt/duration`, `rt/numbers`, `rt/arena/order.blood`,
+  `rt/paths`, `rt/arena/scan.blood`, `rt/shared`, `rt/text.blood` and
   `rt/utf8.blood`.
 
 The runtime includes project changes. The shared tables in `compiler/gen`

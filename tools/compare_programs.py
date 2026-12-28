@@ -464,10 +464,11 @@ class Checker:
         return [*sorted(differences - known_differences(known)), *([f"only {len(reference)} facts"] if len(reference) < shape.least else [])]
 
     def shape_problems(self, names):
-        """Differences that are gone. Only looks at the lists of which all programs ran."""
-        return [f"shapes/{known} doesn't have the known difference {line}" for known, found in self.differences.items()
+        """Differences that are gone, and lists that nothing uses. Only looks at the lists of which all programs ran."""
+        lists = [] if names else [path.relative_to(CHECKS / "shapes").as_posix().removesuffix(".txt") for path in sources(CHECKS / "shapes", ".txt")]
+        return [*(f"No shape uses the list shapes/{name}.txt" for name in lists if name not in self.differences), *(f"shapes/{known} doesn't have the known difference {line}" for known, found in self.differences.items()
                 if not names or any(f"shapes/{known}/".startswith(name) for name in names)
-                for line in sorted(known_differences(known) - found)]
+                for line in sorted(known_differences(known) - found))]
 
     def lenient_problems(self, names):
         """The options have to make a difference, or these compiles are no test. Only looks at those of which all ran."""

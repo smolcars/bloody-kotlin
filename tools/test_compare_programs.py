@@ -8,7 +8,8 @@ import unittest
 from unittest.mock import patch
 
 from classfile import ClassFile, SourceMap
-from compare_programs import ABOUT_OPTIONS, Checker, Compiled, Diagnostic, class_problems, compare_errors, compare_output, entries, marks
+from compare_programs import (ABOUT_OPTIONS, Checker, Compiled, Diagnostic, class_problems, compare_errors, compare_function_keys, compare_output, compare_shapes,
+                              entries, function_keys, marks)
 
 JAVA = """class A {
     int loop(int n) {
@@ -29,6 +30,21 @@ JAVA = """class A {
     static native void outside();
 }
 """
+COMPOSE = {"androidx/compose/runtime/Composable.java": "package androidx.compose.runtime; public @interface Composable {}",
+           "androidx/compose/runtime/internal/StabilityInferred.java": "package androidx.compose.runtime.internal; public @interface StabilityInferred { int parameters(); }",
+           "androidx/compose/runtime/internal/FunctionKeyMeta.java":
+               "package androidx.compose.runtime.internal; public @interface FunctionKeyMeta { int key(); int startOffset(); int endOffset(); }",
+           "b/B.java": "package b; public class B { public static int $stable = 0; }",
+           "a/A.java": """package a;
+import androidx.compose.runtime.*;
+import androidx.compose.runtime.internal.*;
+@StabilityInferred(parameters = 1) class A {
+    static final int $stable = b.B.$stable | 8;
+    static final int one = 1;
+    @Composable @FunctionKeyMeta(key = 123456, startOffset = 7, endOffset = 9) void f(int... n) { startRestartGroup(123456); }
+    void startRestartGroup(int key) {}
+}
+"""}
 SMAP = """SMAP
 A.kt
 Kotlin
@@ -159,6 +175,45 @@ class Classes(unittest.TestCase):
         self.assertEqual(class_problems(class_with(b"\0\0\xb1", one, frames(2, b"\xfc\0\1\1\xfa\0\0"))), [])
 
 
+@unittest.skipUnless(shutil.which("javac"), "javac isn't there")
+class ComposeClasses(unittest.TestCase):
+    def compiled(self, old="", new=""):
+        """The classes of COMPOSE after a change to A."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        for name, text in COMPOSE.items():
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            (root / name).write_text(text.replace(old, new) if name == "a/A.java" else text)
+        subprocess.run(["javac", *COMPOSE], cwd=root, check=True)
+        return root
+
+    def test_shapes(self):
+        reference = self.compiled()
+        self.assertEqual(ClassFile((reference / "a/A.class").read_bytes()).value("$stable"), [(178, "b/B", "$stable"), b"\x10\x08", b"\x80"])
+        self.assertEqual(compare_shapes(self.compiled(), reference), [])
+        for old, new, got, want in (("| 8", "| 4", "$stable = ", "$stable = "), ("b.B.$stable | 8", "8", "$stable = ", "$stable = "), ("parameters = 1", "parameters = 2", "stability", "stability"),
+                                    ("@Composable ", "", "f ([I)V internal/FunctionKeyMeta varargs", "f ([I)V Composable internal/FunctionKeyMeta varargs"),
+                                    ("int... n", "int[] n", "f ([I)V Composable internal/FunctionKeyMeta", "f ([I)V Composable internal/FunctionKeyMeta varargs")):
+            with self.subTest(new):
+                problem, = compare_shapes(self.compiled(old, new), reference)
+                self.assertIn(got, problem.partition(" instead of ")[0])
+                self.assertIn(want, problem.partition(" instead of ")[2])
+        (reference / "a/A.class").rename(reference / "a/C.class")
+        self.assertEqual(compare_shapes(self.compiled(), reference), ["a/C.class is missing"])
+
+    def test_function_keys(self):
+        want = function_keys(self.compiled())
+        self.assertEqual(want, {("a/A.f", 7): 9})
+        self.assertEqual(compare_function_keys(want, want, []), [])
+        self.assertEqual(compare_function_keys({("a/A.f", 7): 8}, want, []), ["a/A.f at 7 has 8 instead of 9"])
+        with self.assertRaises(ValueError):
+            function_keys(self.compiled("Group(123456)", "Group(123457)"))
+        # Two units of UTF-16 are before the lambda.
+        for start, end, name, wrong in ((2, 5, "a/A.g$lambda$0", 0), (1, 4, "a/A.g$lambda$0", 1), (2, 5, "a/A.g", 1)):
+            self.assertEqual(len(compare_function_keys({**want, (name, start): end}, want, ["\U0001f600{ }"])), wrong)
+
+
 class Programs(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -202,10 +257,9 @@ class Programs(unittest.TestCase):
         self.assertEqual(problems(first, third, ok=True), ["It accepts invalid code"])
 
     def test_output(self):
-        file = self.file("a.out", "one\ntwo\n")
-        self.assertEqual(compare_output("one\ntwo\n", file), [])
-        self.assertEqual(compare_output("one\n", file), ["line 2 is '' instead of 'two'", "line 3 is None instead of ''"])
-        self.assertEqual(compare_output("one\ntwo", file), ["line 3 is None instead of ''"])
+        self.assertEqual(compare_output("one\ntwo\n", "one\ntwo\n"), [])
+        self.assertEqual(compare_output("one\n", "one\ntwo\n"), ["line 2 is '' instead of 'two'", "line 3 is None instead of ''"])
+        self.assertEqual(compare_output("one\ntwo", "one\ntwo\n"), ["line 3 is None instead of ''"])
 
     def checker(self, code, text):
         with patch.dict(os.environ, KOTLIN_HOME="/kotlin"):

@@ -13,12 +13,9 @@ import compare_cases
 
 
 class Cases(unittest.TestCase):
-    def problems(self, text, outcomes):
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "case.kt"
-            path.write_text(text)
-            with patch.object(compare_cases, "outcomes", return_value=outcomes):
-                return compare_cases.check(path, Path("compiler"), False)
+    def problems(self, text, outcomes, name="case"):
+        with patch.object(compare_cases, "outcomes", return_value=outcomes):
+            return compare_cases.check(name, text, Path("compiler"), False)
 
     def test_broken_library_is_no_expected_rejection(self):
         broken = [(("jetbrains",), False, "error")]
@@ -29,6 +26,30 @@ class Cases(unittest.TestCase):
         both = [((None, "jetbrains"), False, "other words"), ((None, "ours"), False, "bad: no x")]
         self.assertEqual(self.problems("// REJECT: no x\nfun main() {}\n", both), [])
         self.assertEqual(len(self.problems("// REJECT: no y\nfun main() {}\n", both)), 1)
+        self.assertEqual(self.problems("// REJECT: no x\n// REJECT: bad\nfun main() {}\n", both), [])
+        self.assertEqual(len(self.problems("// REJECT: no x\n// REJECT: no y\nfun main() {}\n", both)), 1)
+
+    def test_several_cases_in_a_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "a.kt"
+            path.write_text("// PLUGIN: metro\nimport x\n// CASE: one two\n// REJECT: bad\nval a = b\n// CASE: three\nval c = 1\n")
+            found = compare_cases.cases(path)
+            self.assertEqual(found, {"a/one two": "// PLUGIN: metro\nimport x\n// REJECT: bad\nval a = b\n", "a/three": "// PLUGIN: metro\nimport x\nval c = 1\n"})
+            self.assertEqual(compare_cases.read(found["a/one two"]), ({"PLUGIN": "metro", "REJECT": ["bad"]}, {}, {"Main.kt": "import x\nval a = b\n"}))
+            path.write_text("val a = 1\n")
+            self.assertEqual(compare_cases.cases(path), {"a": "val a = 1\n"})
+            path.write_text("// CASE: b\nval a = 1\n// CASE: b\n")
+            with self.assertRaises(ValueError):
+                compare_cases.cases(path)
+        error = "/tmp/Main.kt:2:9: bad\n"
+        for text, wrong in ((error, 0), ("/tmp/Main.kt:1:1: warning: unused\n" + error, 0), (error + error.replace("bad", "worse"), 1), (error + ":0:0: worse", 1)):
+            self.assertEqual(len(self.problems(found["a/one two"], [((None, "ours"), False, text)], "a/one two")), wrong)
+
+    def test_only_ours_refuses_what_it_cannot_do(self):
+        text = "// UNSUPPORTED: kc can't\nfun main() {}\n"
+        self.assertEqual(self.problems(text, [((None, "ours"), False, "kc can't do it")]), [])
+        for refused, said in ((True, "kc can't do it"), (False, "no")):
+            self.assertEqual(len(self.problems(text, [((None, "ours"), refused, said)])), 1)
 
     def test_messages_are_compared_by_place_and_text(self):
         case = "// MESSAGES: -Werror\nfun main() {}\n"

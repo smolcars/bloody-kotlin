@@ -11,10 +11,9 @@ Each folder there has programs of one kind, and what kotlinc made of them (see g
   klib          the other way round: kotlinc makes X/lib. It also makes X/use, which only sees our X/app
   javawarnings  X has `// WARNING NAME` where its Java classes, or those of the library, lead to a warning. They are
                 given as sources and then compiled. tests/fixtures/checks/shadowed is one more of them
-  plugins       programs that need a compiler plugin print what they do with JetBrains' plugin. See PLUGIN_PROGRAMS
-  refused       X.kt has programs with an error in each, after the lines that all of them start with. A program follows
-                `// REFUSED name` and `// ERROR text`. Our compiler has one error with all the texts, and kotlinc refuses
-                it too. One after `// UNSUPPORTED name` is ours to refuse alone, because it can't do what the plugin does
+  javasrc       one program whose Java and Kotlin classes use each other prints javasrc.out
+  plugins       the programs in PLUGIN_PROGRAMS need a compiler plugin and print X.out, or what they do when kotlinc
+                compiles all of them. More sources of X may be in tests/fixtures/checks
 A first line `// kotlinc: options` has options for the module, and `// friend` lets it see internal names.
 
 The kind `lenient` compiles the files of errors and run once more, with other options than theirs. Most errors then follow
@@ -34,8 +33,8 @@ import tempfile
 import traceback
 
 from apps.artifacts import ROOT, verified_origin, workspace
-from classfile import BRIDGE, SYNTHETIC, ClassFile
-from compare_cases import CaseRuntime
+from classfile import BRIDGE, SYNTHETIC, VARARGS, ClassFile
+from compare_cases import PLUGINS, CaseRuntime
 from kotlin_tests import File, facade
 
 PROGRAMS = ROOT / "tests/fixtures/testdata"
@@ -54,25 +53,27 @@ LACK_TYPES = frozenset("""
     stdlibVarargRefNoExpected""".split())
 # The folder and the options of each kind of lenient compile.
 LENIENT = {"errors-library": ("errors",), "errors-no-jdk": ("errors", "-no-jdk"), "run-no-jdk": ("run", "-no-jdk"), "run-extra": ("run", "-Wextra")}
-KINDS = ("run", "errors", "liberrors", "lib", "klib", "javawarnings", "plugins", "refused", "lenient")
+KINDS = ("run", "errors", "liberrors", "lib", "klib", "javawarnings", "javasrc", "plugins", "lenient")
 JAVAC, OURS, JETBRAINS = "javac", "ours", "jetbrains"
 
 
 @dataclass(frozen=True)
 class PluginProgram:
-    """The modules of a program, each in a folder of its name and compiled against those before it, and what runs."""
+    """The modules of a program, each compiled against those before it, and the classes that run."""
     plugin: str
     modules: dict
     main: tuple
-    # More of the plugin's options, and other files of a module.
     options: tuple = ()
-    also: dict = field(default_factory=dict)
+    # Whether its classes need the members that kotlinc's have.
+    shapes: bool = False
 
 
 ANDROID = {"java": JAVAC, "lib": JETBRAINS, "app": OURS, "use": JETBRAINS}
 PLUGIN_PROGRAMS = {
     "parcelize": PluginProgram("parcelize", ANDROID, ("MainKt", "UseKt")),
-    "compose": PluginProgram("compose", ANDROID, ("UseKt",)),
+    "compose": PluginProgram("compose", ANDROID, ("verify.CacheUseKt", "UseKt"), shapes=True),
+    "compose/nodefault": PluginProgram("compose", {"../java": JAVAC, "../lib": JETBRAINS, "lib": JETBRAINS, "app": OURS}, ("NodefaultKt",),
+                                       ("-jvm-default=disable",), True),
     "serialization": PluginProgram("serialization", {"lib": JETBRAINS, "app": OURS, "use": JETBRAINS}, ("app.MainKt", "UseKt")),
     "metro": PluginProgram("metro", {"lib": JETBRAINS, "mid": OURS, "app": OURS}, ("app.MainKt",), ("-jvm-target", "17")),
     "metro-interop": PluginProgram("metro", {"lib": JETBRAINS, "app": OURS}, ("iapp.MainKt",),
@@ -87,8 +88,6 @@ class Diagnostic:
     column: int
     severity: str
     name: str
-    # What our compiler can't do, if that is the reason.
-    unsupported: str
     text: str
 
 
@@ -164,7 +163,7 @@ class Checker:
         for line in filter(None, ABOUT_OPTIONS.sub("", text).split("\n")):
             parts = line.split("\t", 5)
             if len(parts) == 6 and parts[2] in ("error", "warning"):
-                found.append(Diagnostic(parts[0], *map(int, parts[1].split(":")), *parts[2:]))
+                found.append(Diagnostic(parts[0], *map(int, parts[1].split(":")), parts[2], parts[3], parts[5]))
             elif parts[-1] != "dropped":
                 other.append(line)
         if code not in (0, 1) or (code == 0) != (not other and all(d.severity == "warning" for d in found)):
@@ -177,10 +176,10 @@ class Checker:
         if not made.ok:
             raise ValueError(f"Our compiler refused {files[0]}\n{made.text}")
 
-    def build_with_jetbrains(self, files, out, classpath, flags=()):
+    def build_with_jetbrains(self, files, out, classpath, flags=(), plugin=None):
         # Its default, where the cases have Java 17.
         target = [] if "-jvm-target" in flags else ["-jvm-target", "1.8"]
-        code, text = self.runtime.compile_jetbrains(None, files, PROGRAMS, joined(classpath), out, extra=["-nowarn", *target, *flags])
+        code, text = self.runtime.compile_jetbrains(plugin, files, ROOT, joined(classpath), out, extra=["-nowarn", *target, *flags])
         if code:
             raise ValueError(f"kotlinc or javac refused {files[0]}\n{text}")
 
@@ -217,7 +216,7 @@ class Checker:
                  if flag.startswith("-Xcommon-sources=") else flag for flag in options(main)]
         self.build(files, work / "classes", classpath, [*flags, *more])
         problems = [p for file in sources(work, ".class") for p in class_problems(file.read_bytes())]
-        return problems + compare_output(self.printed(facade(File(main.name, main.read_text())), [work / "classes", *classpath]), out)
+        return problems + compare_output(self.printed(facade(File(main.name, main.read_text())), [work / "classes", *classpath]), out.read_text())
 
     def errors_tests(self, root):
         for path in entries(root, ".kt"):
@@ -254,7 +253,7 @@ class Checker:
         files, base = sources(path / "lib"), [self.stdlib, *([self.coroutines] if path.name == "coroutines" else [])]
         self.build(files, work / "lib", base, ["-module-name", "lib", *options(files[0])])
         build(sources(path / "app"), work / "app", [*base, work / "lib"], options(path / "app/main.kt"))
-        return compare_output(self.printed("MainKt", [work / "app", work / "lib", *base]), path.with_name(path.name + ".out"))
+        return compare_output(self.printed("MainKt", [work / "app", work / "lib", *base]), path.with_name(path.name + ".out").read_text())
 
     def klib_tests(self, root):
         for path in entries(root, ".out"):
@@ -271,7 +270,7 @@ class Checker:
         if (path / "use").exists():
             self.build_with_jetbrains(sources(path / "use"), work / "use", [self.stdlib, work / "app"])
             got += self.printed("UseKt", [work / "use", work / "app", *base])
-        return compare_output(got, path.with_name(path.name + ".out"))
+        return compare_output(got, path.with_name(path.name + ".out").read_text())
 
     def javawarnings_tests(self, root):
         for path in [*entries(root), CHECKS / "shadowed"]:
@@ -295,6 +294,72 @@ class Checker:
             return problems + compare_errors(files, made)
         return problems + ([] if made.ok else [f"It has errors\n{made.text}"])
 
+    def javasrc_tests(self, root):
+        yield "sources", partial(self.java_sources, root)
+
+    def java_sources(self, root, work):
+        java = sources(root, ".java")
+        self.build([*sources(root), *java], work / "classes", [self.stdlib])
+        self.javac(java, work / "classes", [self.stdlib])
+        return compare_output(self.printed("MainKt", [work / "classes", self.stdlib]), root.with_name("javasrc.out").read_text())
+
+    def plugins_tests(self, root):
+        for name, program in PLUGIN_PROGRAMS.items():
+            yield name, partial(self.plugin_program, name, program)
+        yield "parcelize/compose", self.parcelize_beside_compose
+        yield "compose/keys", self.compose_keys
+
+    def plugin_program(self, name, program, work):
+        libraries = PLUGINS[program.plugin][0]
+        jars = os.environ[libraries].split(os.pathsep) if libraries else [self.stdlib.parent / "parcelize-runtime.jar"]
+        jars += os.environ["KC_METRO_INTEROP_CP"].split(os.pathsep) if name == "metro-interop" else []
+        base, problems, expected = [self.stdlib, *jars], [], (PROGRAMS / name).with_name(Path(name).name + ".out")
+        # For those that our compiler makes, what kotlinc makes, if something is compared with that.
+        ours, reference = [], []
+        for module, who in program.modules.items():
+            folder = PROGRAMS / name / module
+            files, java = ([file for root in (folder, CHECKS / name / module) for file in sources(root, end)] for end in (".kt", ".java"))
+            out = work / f"{folder.resolve().parent.name}-{folder.name}"
+            if who == JAVAC:
+                self.javac(java, out, base)
+                # Before the jars: a server reads those without the folders after them, as jars don't need a project's classes.
+                base.insert(0, out)
+                continue
+            if who == JETBRAINS:
+                self.build_with_jetbrains([*files, *java], out, [*base, *ours], ["-module-name", module.strip("./"), *program.options], program.plugin)
+            else:
+                flags = ["-module-name", f"{program.plugin}-{module}", *program.options]
+                self.build([*files, *java], out, [*base, *ours], [f"-{program.plugin}", *flags])
+                if java:
+                    self.javac(java, out, [*base, *ours])
+                if program.shapes or not expected.exists():
+                    self.build_with_jetbrains([*files, *java], work / "reference", [*base, *ours], flags, program.plugin)
+                    reference = [work / "reference", *ours]
+                if program.shapes:
+                    problems += compare_shapes(out, work / "reference")
+            ours.insert(0, out)
+        got = "".join(self.printed(main, [*ours, *base]) for main in program.main)
+        if expected.exists():
+            return problems + compare_output(got, expected.read_text())
+        return problems + compare_output(got, "".join(self.printed(main, [*reference, *base]) for main in program.main))
+
+    def parcelize_beside_compose(self, work):
+        """Parcelize's plugin runs after Compose's, so a CREATOR has no $stable field."""
+        lib, file = self.stdlib.parent, CHECKS / "parcelize_beside_compose.kt"
+        self.javac(sources(PROGRAMS / "parcelize/java", ".java"), work / "java", [])
+        classpath = [self.stdlib, lib / "parcelize-runtime.jar", work / "java", *os.environ["KC_COMPOSE_CP"].split(os.pathsep)]
+        self.build_with_jetbrains([file], work / "reference", classpath, [f"-Xplugin={lib / 'parcelize-compiler.jar'}"], "compose")
+        self.build([file], work / "ours", classpath, ["-compose", "-parcelize"])
+        return compare_shapes(work / "ours", work / "reference")
+
+    def compose_keys(self, work):
+        """With an option, Compose's plugin says where each composable function is and which key its group has."""
+        files, classpath = sources(CHECKS / "compose_keys"), [self.stdlib, *os.environ["KC_COMPOSE_CP"].split(os.pathsep)]
+        flags = ["-P", "plugin:androidx.compose.compiler.plugins.kotlin:generateFunctionKeyMetaAnnotations=true"]
+        self.build_with_jetbrains(files, work / "reference", classpath, flags, "compose")
+        self.build(files, work / "ours", classpath, ["-compose", *flags])
+        return compare_function_keys(function_keys(work / "ours"), function_keys(work / "reference"), [file.read_text() for file in files])
+
     def lenient_tests(self, root):
         for kind, (folder, *flags) in LENIENT.items():
             for file in sorted((root.parent / folder).glob("*.kt")):
@@ -317,8 +382,67 @@ def joined(classpath):
     return os.pathsep.join(map(str, classpath))
 
 
-def compare_output(got, file):
-    want = file.read_text()
+def compose_shape(data):
+    """The members of a class as Compose's plugin leaves them, sorted, and what it says about its stability."""
+    of, shape = ClassFile(data), []
+    # The keys in the names of these lambdas are ours to choose.
+    singletons = of.name.partition("/ComposableSingletons$")[1]
+    for member in (*of.fields, *of.methods):
+        # Our compiler inlines $values of an enum.
+        if "$lambda$" in member.name or member.name in ("<clinit>", "$values"):
+            continue
+        name = re.sub(r"ambda\$-?\d+(\$\d+)?", "ambda$K", member.name) if singletons else member.name
+        shape.append(" ".join([name, member.descriptor, *(mark for mark in ("Composable", "internal/FunctionKeyMeta")
+                                                          if f"Landroidx/compose/runtime/{mark};" in dict(member.annotations)),
+                               *(["varargs"] if member in of.methods and member.access & VARARGS else []), *([str(member.signature)] if singletons else [])]))
+    stable = dict(of.annotations).get("Landroidx/compose/runtime/internal/StabilityInferred;")
+    return sorted([*shape, f"stability {stable}", f"$stable = {of.value('$stable')}"])
+
+
+def compare_shapes(ours, reference):
+    """Compare all classes but those of lambdas and local ones. We may have a ComposableSingletons class only if kotlinc has it."""
+    names = [{str(file.relative_to(root)) for file in sources(root, ".class")} for root in (ours, reference)]
+    singletons = {name for name in names[0] if "ComposableSingletons$" in name}
+    problems = [f"kotlinc has no {name}" for name in sorted(singletons - names[1])]
+    for name in sorted(names[1]):
+        if ("$" in name.replace("$Creator", "") and "ComposableSingletons$" not in name) or "$$inlined$" in name:
+            continue
+        if name not in names[0]:
+            problems.append(f"{name} is missing")
+            continue
+        got, want = (compose_shape((root / name).read_bytes()) for root in (ours, reference))
+        if got != want:
+            problems.append(f"{name} has {sorted(set(got) - set(want))} instead of {sorted(set(want) - set(got))}")
+    return problems
+
+
+def function_keys(root):
+    """Where in the source each method with a FunctionKeyMeta is. If its code starts a group to restart, it has to use the key."""
+    found = {}
+    for of in (ClassFile(file.read_bytes()) for file in sources(root, ".class")):
+        for method in of.methods:
+            if meta := dict(method.annotations).get("Landroidx/compose/runtime/internal/FunctionKeyMeta;"):
+                start, end = (int.from_bytes(meta[name][0], "big") for name in ("startOffset", "endOffset"))
+                used = [method.pool[index] for index in method.code.constants()] if method.code else []
+                called = {method.pool[method.pool[value[1]][0]] for value in used if len(value) == 2 and len(method.pool[value[1]]) == 2}
+                if "startRestartGroup" in called and meta["key"] not in used:
+                    raise ValueError(f"{of.name}.{method.name} has another key than its group")
+                # The key itself is in the name of some lambdas.
+                found[f"{of.name}.{re.sub(r'(_get_)?lambda_+[0-9]+_?', 'lambda', method.name)}", start] = end
+    return found
+
+
+def compare_function_keys(ours, reference, texts):
+    problems = [f"{name} at {start} has {ours.get((name, start))} instead of {want}" for (name, start), want in reference.items()
+                if ours.get((name, start)) != want]
+    # We have more of them, for lambdas in code that kotlinc copies without. Offsets are in units of UTF-16.
+    empty = "{ }".encode("utf-16-le")
+    lambdas = {(i // 2, i // 2 + 3) for text in texts for data in [text.encode("utf-16-le")] for i in range(0, len(data), 2) if data.startswith(empty, i)}
+    return problems + [f"{name} is at {start}, where no lambda is" for (name, start), end in ours.items()
+                       if (name, start) not in reference and not ("$lambda$" in name and (start, end) in lambdas)]
+
+
+def compare_output(got, want):
     if got == want:
         return []
     lines = [(i, w, g) for i, (w, g) in enumerate(zip_longest(want.split("\n"), got.split("\n")), 1) if w != g]

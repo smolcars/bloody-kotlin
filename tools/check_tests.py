@@ -3,9 +3,10 @@
 
 compare_packages.py sees that the tests and their list agree. This sees that a test doesn't leave both
 without notice, as in a merge that went wrong. A line `package<TAB>test` in tests/baseline/removed.tsv
-stands for the test and its subtests. The programs in FOLDERS are tests too, as `tests/cases<TAB>name`.
+stands for the test and its subtests, and a third column says what tests the same now. The programs in FOLDERS are tests too, as `tests/cases<TAB>name`.
 """
 from pathlib import PurePosixPath
+import re
 import subprocess
 import sys
 
@@ -33,6 +34,12 @@ def programs(files):
     return found
 
 
+def several(*commit):
+    """The cases of files that have several, as tests/cases<TAB>file/case."""
+    lines = subprocess.run(["git", "grep", "-E", "^// CASE: ", *commit, "--", "tests/cases"], cwd=ROOT, stdout=subprocess.PIPE, text=True).stdout.splitlines()
+    return {("tests/cases", re.sub(r"^(?:.*:)?tests/cases/(.*)\.kt:// CASE: ", r"\1/", line)): "pass" for line in lines}
+
+
 def lost(before, now, removed):
     """The tests that are gone or don't pass any more, without those whose removal is named."""
     parts = lambda case: case.split("/")
@@ -43,10 +50,10 @@ def lost(before, now, removed):
 
 def main(commit):
     before = expected(subprocess.check_output(["git", "show", f"{commit}:{name}"], cwd=ROOT, text=True) for name in LISTS)
-    before.update(programs(git(ROOT, "ls-tree", "-r", "--name-only", commit, "tests").splitlines()))
+    before.update({**programs(git(ROOT, "ls-tree", "-r", "--name-only", commit, "tests").splitlines()), **several(commit)})
     now = expected((ROOT / name).read_text() for name in LISTS)
-    now.update(programs(git(ROOT, "ls-files", "tests").splitlines()))
-    removed = {tuple(line.split("\t")) for line in REMOVED.read_text().splitlines()}
+    now.update({**programs(git(ROOT, "ls-files", "tests").splitlines()), **several()})
+    removed = {tuple(line.split("\t")[:2]) for line in REMOVED.read_text().splitlines()}
     missing = lost(before, now, removed)
     print(f"{len(now)} tests, {len(now.keys() - before.keys())} of them new. {len(lost(before, now, set()))} are gone or skipped now, {len(missing)} without notice.")
     for package, case in missing:

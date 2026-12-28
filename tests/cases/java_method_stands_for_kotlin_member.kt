@@ -46,7 +46,18 @@ public class Opens extends Protected {
 public class Left implements LeftSide<Integer> { public Integer getSide() { return 1; } }
 // FILE: Right.java
 public interface Right extends RightSide<Integer> { default Integer getSide() { return 2; } }
+// FILE: Near.java
+public class Near implements HasDefault { public Integer getFar() { return 1; } }
+// FILE: Nearer.java
+public class Nearer extends Near {}
+// FILE: Asks.java
+public interface Asks extends HasFar { Integer getFar(); }
 // FILE: Main.kt
+interface HasDefault { val far: Int? get() = 0 }
+interface HasFar { val far: Int? }
+class ClassAnswers : Near(), Asks
+class SuperclassAnswers : Nearer(), Asks
+
 interface LeftSide<T> { val side: T }
 interface RightSide<T> { val side: T }
 class BothSides : Left(), Right { override val side: Int? = 3 }
@@ -117,6 +128,7 @@ fun main() {
     println("${OneOnly().one} ${(OneOnly() as GenericOne<*>).one} ${(OneOnly() as HasOne).one}")
     println("${(BothSides() as LeftSide<*>).side} ${(BothSides() as Right).side}")
     println("${IsPublic().number} ${(IsPublic() as Public).other}")
+    println("${ClassAnswers().far} ${(SuperclassAnswers() as HasFar).far} ${(SuperclassAnswers() as HasDefault).far}")
     for (p in listOf<HasPart>(OwnPart(), BothParts())) {
         p.part = 4
         println(p.part)

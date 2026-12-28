@@ -1,3 +1,4 @@
+// WRONG CLASSES: has no line numbers
 // PLUGIN: compose
 import androidx.compose.runtime.*
 import kotlinx.coroutines.*

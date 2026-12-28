@@ -1,0 +1,525 @@
+/// Finds what a graph gives for a request.
+namespace plugins.metro.graph
+
+/// How deep derived bindings can need each other.
+priv const DEEPEST: u64 = 64
+
+/// The binding for a request. None if there is none, and nothing was reported.
+fn Planner.resolve(mut p: Planner, g: GraphId, r: Request) -> Option<BindingId> fails { Stop } {
+    let key = r.key.clone() ?? ""
+    let bound = p.graphs[g.at].bindings.lookup(key) ?? []
+    if !bound.is_empty() { return .Some(p.preferred(g, key, bound)?) }
+    if p.facts.collection(r.ty).is_some() && p.merged_multi(g, p.facts.multi_key(r.ty, r.qualifier))? is .Some(multi) { return .Some(p.multi_binding(g, multi)) }
+    if p.graphs[g.at].found.lookup(key) is .Some(known) { return .Some(known) }
+    if p.derive(g, r)? is .Some(derived) { return .Some(p.remember(g, key, derived)) }
+    if p.graphs[g.at].has_failed { return .None }
+    let above = p.parent(g)
+    while above is .Some(from) {
+        if p.graphs[from.at].bindings.contains(key) {
+            // The other graph reports what is wrong with its bindings.
+            let .Ok(.Some(found)) = try p.resolve(from, r) else { return .None }
+            let b = p.bindings[found.at].clone()
+            if b.scope is .Some(_) || b.multi is .Some(_) || !p.needs_below(g, b.needs, from)? { return .Some(found) }
+            // Only this graph, or one between them, has what the binding needs. As with Metro, this
+            // graph makes the value itself.
+            return .Some(p.adopt(g, key, b))
+        }
+        above = p.parent(from)
+    }
+    let .Some(id) = p.facts.class_of(r.ty) else { return .None }
+    if r.qualifier != "" || p.facts.ty(r.ty).is_nullable { return .None }
+    let class = p.facts.class(id)?
+    let annotations = class.outline.annotations
+    if plugins.metro.has_role(annotations, .AssistedFactory) {
+        let b = p.assisted_factory(g, r, class)?
+        return .Some(p.remember(g, key, b))
+    }
+    if p.extension_binding(g, r, id, class)? is .Some(b) { return .Some(p.remember(g, key, b)) }
+    if p.graphs[g.at].has_failed { return .None }
+    if p.members_injector(g, r, class)? is .Some(b) { return .Some(p.remember(g, key, b)) }
+    let scopes = plugins.metro.scope_keys(annotations)
+    if !scopes.is_empty() && !p.graphs[g.at].scopes.contains(scopes[0]) {
+        let above = p.parent(g)
+        while above is .Some(from) {
+            if p.graphs[from.at].scopes.contains(scopes[0]) { return p.resolve(from, r) catch { Stop { .. } => .None } }
+            above = p.parent(from)
+        }
+    }
+    if class.is_object {
+        return .Some(p.remember(g, key, Binding { key: key.clone(), ty: r.ty, what: class.outline.shown.clone(), make: .Value { source: class.outline.source.clone() }, owner: g }))
+    }
+    let .Some(constructor) = p.facts.constructor(r.ty)? else { return .None }
+    if constructor.is_assisted {
+        fail p.error(g, "${class.outline.shown} is injected with assisted parameters: request its @AssistedFactory instead")
+    }
+    if !class.type_params.is_empty() && (!p.has_arguments(r.ty) || p.facts.ty(r.ty).has_params) { fail p.unsupported(g, "kc can't inject generic class ${class.outline.shown}") }
+    let none: Map<str, str> = Map.new()
+    let b = p.creation(g, r, class, constructor, none)?
+    .Some(p.remember(g, key, b))
+}
+
+priv fn Planner.has_arguments(p: Planner, ty: plugins.metro.TypeId) -> bool { if p.facts.class_type(ty) is .Some((_, _, args)) { !args.is_empty() } else { false } }
+
+priv fn Planner.remember(mut p: Planner, g: GraphId, key: str, move b: Binding) -> BindingId {
+    let id = p.keep(b)
+    p.graphs[g.at].found.insert(key.clone(), id)
+    id
+}
+
+/// Gives the graph a binding of another one for itself.
+priv fn Planner.adopt(mut p: Planner, g: GraphId, key: str, move b: Binding) -> BindingId {
+    b.owner = g
+    b.function = .None
+    p.remember(g, key, b)
+}
+
+/// The binding of the highest priority. More than one is an error, unless classes contribute them all.
+priv fn Planner.preferred(mut p: Planner, g: GraphId, key: str, bound: [BindingId]) -> BindingId fails { Stop } {
+    let best = bound[0]
+    if bound.len() == 1 { return best }
+    let is_tie = false
+    for id in bound[1..] {
+        let priority = p.bindings[id.at].priority
+        let highest = p.bindings[best.at].priority
+        if priority > highest {
+            best = id
+            is_tie = false
+        } else if priority == highest {
+            is_tie = true
+        }
+    }
+    if !is_tie && !bound.any({ id => p.bindings[id.at].contributor == "" }) { return best }
+    let whats = [p.bindings[id.at].what.clone() for id in bound]
+    fail p.error(g, "[Metro/DuplicateBinding] multiple bindings for $key: ${std.text.join(whats, ", ")}")
+}
+
+/// A set or a map with the elements that the graphs add to it that this one extends.
+priv fn Planner.merged_multi(mut p: Planner, g: GraphId, key: str) -> Option<MultiId> fails { Stop } {
+    if p.parent(g) is .None { return p.graphs[g.at].multis.lookup(key) }
+    if p.graphs[g.at].merged.lookup(key) is .Some(known) { return .Some(known) }
+    let merged: Option<Multi> = .None
+    let graph: Option<GraphId> = .Some(g)
+    while graph is .Some(from) {
+        graph = p.parent(from)
+        let .Some(id) = p.graphs[from.at].multis.lookup(key) else { continue }
+        let multi = p.multis[id.at].clone()
+        let elements: Vec<Element> = []
+        for element in multi.elements {
+            let own = element.clone()
+            let b = p.bindings[element.binding.at].clone()
+            if from != g && b.scope is .None && p.needs_below(g, b.needs, from)? {
+                // As `resolve` does.
+                b.owner = g
+                b.function = .None
+                own.binding = p.keep(b)
+            }
+            elements.push(own)
+        }
+        let below = merged ?? Multi { key: key.clone(), ty: multi.ty, is_map: multi.is_map }
+        for element in below.elements { elements.push(element.clone()) }
+        below.elements = elements
+        below.is_declared = below.is_declared || multi.is_declared
+        merged = .Some(below)
+    }
+    let .Some(multi) = merged else { return .None }
+    p.multis.push(multi.clone())
+    let id = MultiId { at: p.multis.len() - 1 }
+    p.graphs[g.at].merged.insert(key.clone(), id)
+    .Some(id)
+}
+
+priv fn Planner.multi_binding(mut p: Planner, g: GraphId, multi: MultiId) -> BindingId {
+    if p.multis[multi.at].binding is .Some(known) { return known }
+    let key = p.multis[multi.at].key.clone()
+    let id = p.keep(Binding { key: key.clone(), ty: p.multis[multi.at].ty, what: "multibinding $key", make: .Alias, multi: .Some(multi), owner: g })
+    p.multis[multi.at].binding = .Some(id)
+    id
+}
+
+/// A template that matches a request, with the types for its parameters.
+priv struct Match {
+    template: Template
+    args: Map<ParamId, plugins.metro.TypeId>
+}
+
+/// Makes the binding from the template of the graph, or of one that it extends, that fits best.
+/// None if none matches.
+priv fn Planner.derive(mut p: Planner, g: GraphId, r: Request) -> Option<Binding> fails { Stop } {
+    let matches: Vec<Match> = []
+    let graph: Option<GraphId> = .Some(g)
+    while graph is .Some(from) && matches.is_empty() {
+        for template in p.graphs[from.at].templates.clone() {
+            if plugins.metro.qualifier_key(template.member.annotations) != r.qualifier { continue }
+            let args: Map<ParamId, plugins.metro.TypeId> = Map.new()
+            if p.facts.matches(template.member, r.ty, mut args) && p.fits(template.member, args)? { matches.push(Match { template: template.clone(), args }) }
+        }
+        graph = p.parent(from)
+    }
+    if matches.is_empty() { return .None }
+    let picked = matches[0]
+    if matches.len() > 1 {
+        let best = [i for i in 0..matches.len() if !p.is_more_general(matches, i)]
+        if best.len() != 1 { fail p.ambiguous(g, r, matches) }
+        picked = matches[best[0]]
+    }
+    if r.depth >= DEEPEST { fail p.error(g, "derived bindings for ${r.key.clone() ?? ""} nest deeper than $DEEPEST") }
+    let template = picked.template
+    let params = [param.param for param in template.member.type_params]
+    let args: Vec<plugins.metro.TypeId> = []
+    let sources: Vec<str> = []
+    for param in params { args.push(picked.args.lookup(param) ?? NO_TYPE) }
+    let member = p.applied_member(template.member, params, args)?
+    for arg in args {
+        let .Some(source) = p.facts.source(arg) else { fail p.unsupported(g, "kc can't name the type argument ${p.facts.shown(arg)} of ${member.name}") }
+        sources.push(source)
+    }
+    let owner = template.owner
+    let made = if template.is_alias { try p.alias(owner, member) } else { try p.provider(owner, member, "<${std.text.join(sources, ", ")}>", template.on) }
+    // The graph that has the template reports what is wrong with it.
+    let .Ok(b) = made else { return .None }
+    for i in 0..b.needs.len() { b.needs[i].depth = r.depth + 1 }
+    b.key = r.key.clone() ?? ""
+    p.set_scope(owner, mut b, plugins.metro.scope_keys(member.annotations))
+    if owner != g && b.scope is .None && p.needs_below(g, b.needs, owner)? { b.owner = g }
+    .Some(b)
+}
+
+/// The template with types for its parameters.
+priv fn Planner.applied_member(mut p: Planner, member: Member, params: Vec<ParamId>, args: Vec<plugins.metro.TypeId>) -> Member fails { Stop } {
+    let made = member.clone()
+    made.type_params = []
+    made.ty = p.replaced(member.ty, params, args)?
+    for i in 0..made.params.len() {
+        made.params[i].ty = p.replaced(member.params[i].ty, params, args)?
+        made.params[i].shown = p.facts.shown(made.params[i].ty)
+    }
+    if member.receiver is .Some(receiver) {
+        let own = receiver.clone()
+        own.ty = p.replaced(receiver.ty, params, args)?
+        made.receiver = .Some(own)
+    }
+    made
+}
+
+priv fn Planner.replaced(mut p: Planner, ty: plugins.metro.TypeId, params: Vec<ParamId>, args: Vec<plugins.metro.TypeId>) -> plugins.metro.TypeId fails { Stop } {
+    if p.facts.ty(ty).has_params { p.facts.replaced(ty, params, args)? } else { ty }
+}
+
+/// Whether each parameter has a type, within its bounds.
+priv fn Planner.fits(mut p: Planner, member: Member, args: Map<ParamId, plugins.metro.TypeId>) -> bool fails { Stop } {
+    let types: Vec<plugins.metro.TypeId> = []
+    for param in member.type_params {
+        let .Some(ty) = args.lookup(param.param) else { return false }
+        types.push(ty)
+    }
+    p.facts.fits([param.param for param in member.type_params], types)?
+}
+
+/// Whether another template matches all that this one does, and not the other way round.
+priv fn Planner.is_more_general(p: Planner, matches: [Match], i: u64) -> bool {
+    for j in 0..matches.len() {
+        if i == j { continue }
+        let one: Map<ParamId, plugins.metro.TypeId> = Map.new()
+        let other: Map<ParamId, plugins.metro.TypeId> = Map.new()
+        if p.facts.matches(matches[i].template.member, matches[j].template.member.ty, mut one) && !p.facts.matches(matches[j].template.member, matches[i].template.member.ty, mut other) { return true }
+    }
+    false
+}
+
+priv fn Planner.ambiguous(mut p: Planner, g: GraphId, r: Request, matches: [Match]) -> Stop {
+    let names = ["`${m.template.member.owner_shown}.${m.template.member.name}`" for m in matches]
+    let last = names[names.len() - 1].clone()
+    let list = "${std.text.join(names.slice(0, names.len() - 1), ", ")} and $last"
+    let shown = p.facts.shown(r.ty)
+    p.graphs[g.at].has_failed = true
+    p.errors.push(Complaint {
+        text: "[Metro/AmbiguousDerivedBinding] `$shown` matches the generic providers $list. None of them is more specific than all the others. Add an exact binding for `$shown`, or make one provider's return type more specific."
+        at: .Some(p.graphs[g.at].class)
+    })
+    Stop {}
+}
+
+/// Whether a type is one that the member can return, and for which types of its parameters.
+priv fn Facts.matches(f: Facts, member: Member, ty: plugins.metro.TypeId, mut args: Map<ParamId, plugins.metro.TypeId>) -> bool { f.matches_type(member.ty, ty, member.type_params, mut args) }
+
+priv fn Facts.matches_type(f: Facts, declared: plugins.metro.TypeId, ty: plugins.metro.TypeId, params: [TypeParam], mut args: Map<ParamId, plugins.metro.TypeId>) -> bool {
+    let d = f.ty(declared)
+    let t = f.ty(ty)
+    if d.shape is .Param { param } {
+        for own in params {
+            if own.param != param { continue }
+            // `T?` matches only a nullable type.
+            if if d.is_nullable { !t.is_nullable } else { t.is_nullable && (d.is_definite || own.is_never_null) } { return false }
+            let value = if d.is_nullable { t.not_null } else { ty }
+            if args.lookup(param) is .Some(known) { return f.is_same(known, value) }
+            args.insert(param, value)
+            return true
+        }
+    }
+    if d.is_nullable != t.is_nullable { return false }
+    let .Class { class, args: wanted, .. } = d.shape else {
+        let is_same_kind = match d.shape {
+            .Param { .. } => t.shape is .Param { .. }
+            .Unit => t.shape is .Unit
+            .Basic { number } => if t.shape is .Basic { number: other } { number == other } else { false }
+            .Class { .. } => false
+        }
+        return is_same_kind && f.is_same(declared, ty)
+    }
+    let .Class { class: other, args: given, .. } = t.shape else { return false }
+    if class != other || wanted.len() != given.len() { return false }
+    for i in 0..wanted.len() {
+        // Stars don't match, not even each other.
+        let .Of { variance, ty: inner } = wanted[i] else { return false }
+        let .Of { variance: own, ty: argument } = given[i] else { return false }
+        if variance != own || !f.matches_type(inner, argument, params, mut args) { return false }
+    }
+    true
+}
+
+/// Whether requests of a binding of the graph `from` need a binding that this graph, or one
+/// between them, has and `from` doesn't. Many bindings need the same ones, so the graph
+/// remembers the answers.
+fn Planner.needs_below(mut p: Planner, g: GraphId, needs: [Request], from: GraphId) -> bool fails { Stop } {
+    let known = p.graphs[g.at].below.lookup(from) ?? Map.new()
+    let todo = [need.clone() for need in needs]
+    let users: Map<str, Vec<str>> = Map.new()
+    let found: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let next = 0u64
+    while next < todo.len() {
+        let request = todo[next].clone()
+        next += 1
+        let key = request.key.clone() ?? ""
+        if known.contains(key) || !seen.insert(key.clone()) { continue }
+        let .Some(more) = p.needed_above(g, request, from)? else {
+            found.push(key)
+            continue
+        }
+        for other in more {
+            let its = other.key.clone() ?? ""
+            if known.lookup(its) == .Some(true) { found.push(key.clone()) }
+            let using = users.lookup(its) ?? []
+            using.push(key.clone())
+            users.insert(its, using)
+            todo.push(other.clone())
+        }
+    }
+    // Also those that need one that does.
+    while (try found.pop()) is .Ok(key) {
+        if known.lookup(key) == .Some(true) { continue }
+        known.insert(key.clone(), true)
+        for user in users.lookup(key) ?? [] { found.push(user.clone()) }
+    }
+    for key in seen.items_view() { if !known.contains(key) { known.insert(key.clone(), false) } }
+    p.graphs[g.at].below.insert(from, known.clone())
+    needs.any({ need => known.lookup(need.key.clone() ?? "") == .Some(true) })
+}
+
+/// What `from` would need for a request. None if this graph, or one between them, has it itself.
+priv fn Planner.needed_above(mut p: Planner, g: GraphId, r: Request, from: GraphId) -> Option<Vec<Request>> fails { Stop } {
+    let key = r.key.clone() ?? ""
+    let below: Vec<GraphId> = []
+    let graph = g
+    while graph != from {
+        below.push(graph)
+        if p.graphs[graph.at].bindings.contains(key) { return .None }
+        graph = p.parent(graph) ?? from
+    }
+    let above: Vec<GraphId> = [from]
+    while p.parent(above[above.len() - 1]) is .Some(next) { above.push(next) }
+    let needed: Vec<Request> = []
+    if p.facts.collection(r.ty).is_some() {
+        let multi = p.facts.multi_key(r.ty, r.qualifier)
+        if below.any({ b => p.graphs[b.at].multis.contains(multi) }) { return .None }
+        for a in above {
+            let .Some(id) = p.graphs[a.at].multis.lookup(multi) else { continue }
+            for element in p.multis[id.at].elements { p.bindings[element.binding.at].add_needs(mut needed) }
+        }
+    }
+    let has_templates = false
+    for a in above {
+        let bound = p.graphs[a.at].bindings.lookup(key) ?? []
+        for id in bound { p.bindings[id.at].add_needs(mut needed) }
+        if !bound.is_empty() { return .Some(needed) }
+        has_templates = has_templates || !p.graphs[a.at].templates.is_empty()
+    }
+    // A template may bind it. An instance of the graph's own is right too.
+    if has_templates && p.has_arguments(r.ty) { return .None }
+    let .Some(class) = p.facts.class_of(r.ty) else { return .Some(needed) }
+    if r.qualifier != "" || p.facts.ty(r.ty).is_nullable { return .Some(needed) }
+    let scopes = plugins.metro.scope_keys(p.facts.outline(class)?.annotations)
+    if !scopes.is_empty() {
+        return if below.any({ b => p.graphs[b.at].scopes.contains(scopes[0]) }) { .None } else { .Some(needed) }
+    }
+    let .Some(own) = p.needs_of_class(r.ty, class)? else { return .None }
+    for need in own { needed.push(need.clone()) }
+    .Some(needed)
+}
+
+priv fn Binding.add_needs(b: Binding, mut needed: Vec<Request>) {
+    if b.scope is .None { for need in b.needs { needed.push(need.clone()) } }
+}
+
+/// What the constructor needs of a class, or of the class that an assisted factory creates. None if
+/// it isn't followed: an instance of the graph's own is right in any case.
+priv fn Planner.needs_of_class(mut p: Planner, ty: plugins.metro.TypeId, class: ClassId) -> Option<Vec<Request>> fails { Stop } {
+    let is_factory = plugins.metro.has_role(p.facts.outline(class)?.annotations, .AssistedFactory)
+    let created = ty
+    if is_factory {
+        for member in p.facts.members(ty)? { if member.is_abstract && p.facts.class_of(member.ty).is_some() { created = member.ty } }
+    }
+    let needed: Vec<Request> = []
+    let .Some(constructor) = p.facts.constructor(created)? else { return .Some(needed) }
+    if constructor.is_assisted != is_factory { return .Some(needed) }
+    let of = p.facts.class_of(created) ?? class
+    if !p.facts.class(of)?.type_params.is_empty() || p.facts.has_injected(of)? { return .None }
+    for param in constructor.params {
+        if plugins.metro.has_role(param.annotations, .Assisted) { continue }
+        if p.request_param(param)? is .Some(need) { needed.push(need) }
+    }
+    .Some(needed)
+}
+
+/// The binding that calls a constructor. `given` has the arguments that aren't from the graph,
+/// by the parameters' names.
+priv fn Planner.creation(mut p: Planner, g: GraphId, r: Request, class: Class, constructor: Constructor, given: Map<str, str>) -> Binding fails { Stop } {
+    let shown = class.outline.shown.clone()
+    let params: Vec<Slot> = []
+    let needs: Vec<Request> = []
+    for param in constructor.params {
+        let argument: Option<str> = if plugins.metro.has_role(param.annotations, .Assisted) { given.lookup(param.name) } else { .None }
+        if argument is .None {
+            let .Some(need) = p.request_param(param)? else { fail p.unsupported(g, "kc can't name the type ${param.shown} of $shown's parameter ${param.name}") }
+            needs.push(need)
+        }
+        params.push(Slot { name: param.name.clone(), given: argument })
+    }
+    let .Some(source) = p.facts.source(r.ty) else { fail p.unsupported(g, "kc can't name ${p.facts.shown(r.ty)}") }
+    let creation = Creation { ty: r.ty, source, shown: shown.clone(), params, is_kotlin: constructor.is_kotlin, graph: g }
+    let b = Binding { key: r.key.clone() ?? "", ty: r.ty, what: shown, needs, make: .New { creation }, contributor: class.outline.name.clone(), owner: g }
+    p.set_scope(g, mut b, plugins.metro.scope_keys(class.outline.annotations))
+    b
+}
+
+/// The binding of an interface with a function that creates a class with some parameters.
+priv fn Planner.assisted_factory(mut p: Planner, g: GraphId, r: Request, factory: Class) -> Binding fails { Stop } {
+    let name = factory.outline.shown.clone()
+    let function: Option<Member> = .None
+    for member in p.facts.members(r.ty)? { if member.is_abstract { function = .Some(member.clone()) } }
+    let .Some(create) = function else { fail p.error(g, "@AssistedFactory $name needs one abstract function") }
+    let created = p.facts.class_of(create.ty)
+    if create.is_property || created is .None { fail p.error(g, "@AssistedFactory $name needs one abstract function") }
+    let class = p.facts.class(created ?? create.owner)?
+    let shown = class.outline.shown.clone()
+    let found = p.facts.constructor(create.ty)?
+    let .Some(constructor) = found else { fail p.error(g, "$shown, which @AssistedFactory $name creates, has no @AssistedInject constructor") }
+    if !constructor.is_assisted && !constructor.params.any({ param => plugins.metro.has_role(param.annotations, .Assisted) }) {
+        fail p.error(g, "$shown, which @AssistedFactory $name creates, has no @AssistedInject constructor")
+    }
+    let params: Vec<str> = []
+    let given: Map<str, str> = Map.new()
+    for i in 0..create.params.len() {
+        let param = create.params[i]
+        p.plan.named.push(param.ty)
+        let .Some(source) = p.facts.source(param.ty) else { fail p.unsupported(g, "kc can't name ${p.facts.shown(param.ty)}") }
+        let argument = "`$$a$i`"
+        params.push("$argument: $source")
+        given.insert(param.name.clone(), argument)
+    }
+    for param in constructor.params {
+        if plugins.metro.has_role(param.annotations, .Assisted) && !given.contains(param.name) {
+            fail p.error(g, "@AssistedFactory $name has no parameter named ${param.name} for $shown's assisted parameter")
+        }
+    }
+    let request = p.request(create.ty, "")?
+    let inner = p.creation(g, request, class, constructor, given)?
+    if inner.scope is .Some(_) { fail p.error(g, "assisted-injected $shown can't be scoped") }
+    let .New { creation } = inner.make else { fail Stop {} }
+    let make: Make = .Factory { ty: p.facts.written(r.ty), function: quoted(create.name), params: std.text.join(params, ", "), returns: p.facts.written(create.ty), creation: creation.clone() }
+    Binding { key: r.key.clone() ?? "", ty: r.ty, what: name, needs: inner.needs.clone(), make, owner: g }
+}
+
+/// The binding of a `MembersInjector<T>`, which injects the members of a T. None for any other request.
+priv fn Planner.members_injector(mut p: Planner, g: GraphId, r: Request, class: Class) -> Option<Binding> fails { Stop } {
+    let .Some((_, _, args)) = p.facts.class_type(r.ty) else { return .None }
+    if class.outline.name != "dev/zacsweers/metro/MembersInjector" || args.len() != 1 { return .None }
+    let of = p.facts.argument(r.ty, 0)
+    let .Some(id) = p.facts.class_of(of) else { return .None }
+    let .Some(ty) = p.facts.source(r.ty) else { fail p.unsupported(g, "kc can't name ${p.facts.shown(r.ty)}") }
+    let make: Make = .MembersInjector { ty: ty.clone(), of, source: p.facts.written(of), shown: p.facts.outline(id)?.shown, graph: g }
+    .Some(Binding { key: r.key.clone() ?? "", ty: r.ty, what: ty, make, owner: g })
+}
+
+/// The binding of a graph that extends this one, or of its factory. None for any other class.
+priv fn Planner.extension_binding(mut p: Planner, g: GraphId, r: Request, id: ClassId, class: Class) -> Option<Binding> fails { Stop } {
+    let b = Binding { key: r.key.clone() ?? "", ty: r.ty, what: class.outline.shown.clone(), make: .Alias, owner: g }
+    if plugins.metro.has_role(class.outline.annotations, .GraphExtension) {
+        let .Some(child) = p.extension(g, id)? else { return .None }
+        if p.graphs[child.at].create is .Some(create) && !create.params.is_empty() {
+            fail p.error(g, "graph extension ${b.what} takes parameters: request its @GraphExtension.Factory")
+        }
+        b.make = .Value { source: "${p.graphs[child.at].written}()" }
+        return .Some(b)
+    }
+    let .Some(outer) = class.outer else { return .None }
+    let of = p.facts.outline(outer)?
+    if !plugins.metro.has_role(of.annotations, .GraphExtension) { return .None }
+    let .Some(child) = p.extension(g, outer)? else { return .None }
+    if p.graphs[child.at].factory != .Some(id) { fail p.error(g, "${b.what} is not the factory of graph extension ${of.shown}") }
+    let .Some(create) = p.graphs[child.at].create.clone() else { return .None }
+    let (params, arguments) = p.passed_on(create)
+    let base = if class.is_interface { "" } else { "()" }
+    b.make = .Value { source: "object : ${p.facts.written(r.ty)}$base {\noverride fun ${quoted(create.name)}($params): ${p.facts.written(create.ty)} = ${p.graphs[child.at].written}($arguments)\n}" }
+    .Some(b)
+}
+
+/// The graph of a class that extends this one, whose class is written into this one's. None if
+/// it has errors.
+fn Planner.extension(mut p: Planner, g: GraphId, class: ClassId) -> Option<GraphId> fails { Stop } {
+    for (known, child) in p.graphs[g.at].extensions { if known == class { return child } }
+    let outline = p.facts.outline(class)?
+    if !plugins.metro.has_role(outline.annotations, .GraphExtension) { return .None }
+    let place = p.graphs[g.at].extensions.len()
+    let written = p.free_name(g, "${outline.shown.replace(".", "")}Impl")
+    p.graphs[g.at].extensions.push((class, .None))
+    let above: Option<GraphId> = .Some(g)
+    while above is .Some(from) {
+        if p.graphs[from.at].class == class {
+            let _ = p.error(g, "graph extension ${outline.shown} extends itself")
+            return .None
+        }
+        above = p.parent(from)
+    }
+    let child = p.add_graph(class, .Some(g))?
+    p.graphs[child.at].prefix = "${p.graphs[g.at].prefix}e${place}_"
+    p.graphs[child.at].written = written.clone()
+    p.graphs[g.at].extensions[place] = (class, .Some(child))
+    let is_set_up = (try p.set_up(child, .GraphExtension, .GraphExtensionFactory, "@GraphExtension.Factory", [])).is_ok()
+    if !is_set_up || (try p.implement(child)).is_err() {
+        p.graphs[g.at].has_failed = true
+        p.graphs[g.at].extensions[place] = (class, .None)
+        return .None
+    }
+    let source = p.class_source(child, "inner class $written")
+    p.graphs[g.at].fields.push(source)
+    .Some(child)
+}
+
+/// The name, with a number if a graph around it or beside it has the name.
+priv fn Planner.free_name(p: Planner, g: GraphId, name: str) -> str {
+    let taken: Set<str> = Set.new()
+    let graph: Option<GraphId> = .Some(g)
+    while graph is .Some(from) {
+        let _ = taken.insert(p.graphs[from.at].written.clone())
+        graph = p.parent(from)
+    }
+    for (_, child) in p.graphs[g.at].extensions { if child is .Some(other) { let _ = taken.insert(p.graphs[other.at].written.clone()) } }
+    let free = name.clone()
+    let next = 2u64
+    while taken.contains(free) {
+        free = "$name$next"
+        next += 1
+    }
+    free
+}

@@ -214,6 +214,8 @@ priv struct AliasUse {
     decl: syntax.TypeAliasDeclPtr
     /// The alias with its arguments, as written.
     ref: syntax.TypeRefPtr
+    /// The alias's type arguments, with those of the uses around it.
+    args: Substitution
     /// The use that is followed around this one.
     around: Option<arena.Ref<AliasUse>>
 }
@@ -232,21 +234,23 @@ priv fn AliasUse.argument(use: AliasUse, name: syntax.TypeRefPtr) -> Option<synt
     .None
 }
 
-/// A type in the declaration of an alias, with the alias's arguments.
-priv fn in_alias(use: Option<arena.Ref<AliasUse>>, t: types.Type) -> types.Type needs { arena.Memory } {
-    let .Some(place) = use else { return t }
-    let outer = place.get()
+/// A use of an alias, in the declaration of the alias that is used around it.
+priv fn AliasUse.new(decl: syntax.TypeAliasDeclPtr, ref: syntax.TypeRefPtr, around: Option<arena.Ref<AliasUse>>) -> AliasUse needs { arena.Memory } {
     let params: Vec<types.TypeParamSymPtr> = []
     let args: Vec<types.Arg> = []
-    let declared = outer.decl.TypeParams().view()
+    let declared = decl.TypeParams().view()
     for i in 0..declared.len() {
         if declared[i].Sym().is_nil() { continue }
-        let arg = outer.ref.Alias().Args().view()[i]
-        if arg.V != types.Star { arg.T = in_alias(outer.around, arg.T) }
         params.push(declared[i].Sym())
-        args.push(arg)
+        args.push(in_alias(around, ref.Alias().Args().view()[i]))
     }
-    if params.is_empty() { t } else { substituted_exactly(t, params, args) }
+    AliasUse { decl: decl, ref: ref, args: Substitution.of(params, args), around: around }
+}
+
+/// A type argument in the declaration of an alias, with the alias's arguments.
+priv fn in_alias(use: Option<arena.Ref<AliasUse>>, arg: types.Arg) -> types.Arg needs { arena.Memory } {
+    let .Some(place) = use else { return arg }
+    if arg.V == types.Star { arg } else { types.Arg { T: place.get().args.exactly(arg.T), ..arg } }
 }
 
 /// A type with the abbreviations and annotations it's written with. There is
@@ -265,10 +269,24 @@ fn TypeScope.written(s: TypeScope, mut d: metadata.Declarations, t: types.Type, 
 fn TypeScope.decorate(
     s: TypeScope, mut d: metadata.Declarations, typ: arena.Id<metadata.Type>, ref: syntax.TypeRefPtr, use: Option<arena.Ref<AliasUse>>, alias_form: bool,
 ) needs { arena.Memory } {
+    let found: Vec<metadata.Annotation> = []
+    s.decorate_type(mut d, typ, ref, use, alias_form, mut found)
+    if found.is_empty() { return }
+    let all = typ.of(d.types).annotations.of(d.annotations).to_vec()
+    all.append_copy(found)
+    d.types[typ.index.to_u64()].annotations = arena.place(mut d.annotations, all)
+}
+
+/// Finds the type's own annotations, those in the declaration of an alias
+/// before those of its use.
+priv fn TypeScope.decorate_type(
+    s: TypeScope, mut d: metadata.Declarations, typ: arena.Id<metadata.Type>, ref: syntax.TypeRefPtr, use: Option<arena.Ref<AliasUse>>, alias_form: bool,
+    mut found: Vec<metadata.Annotation>,
+) needs { arena.Memory } {
     if ref.is_nil() || typ.of(d.types).upper is .Some(_) { return }
     if use is .Some(place) {
         let outer = place.get()
-        if outer.argument(ref) is .Some(argument) { return s.decorate(mut d, typ, argument, outer.around, alias_form) }
+        if outer.argument(ref) is .Some(argument) { return s.decorate_type(mut d, typ, argument, outer.around, alias_form, mut found) }
     }
     let annotations = type_annotations(mut d, ref.Annotations())
     if ref.Alias().is_nil() {
@@ -277,25 +295,23 @@ fn TypeScope.decorate(
         let alias = s.abbreviation(mut d, ref, use, true)
         d.types[typ.index.to_u64()] = alias
     } else {
-        s.decorate_expansion(mut d, typ, ref, use)
+        s.decorate_expansion(mut d, typ, ref, use, mut found)
         let abbreviation = s.abbreviation(mut d, ref, use, false)
         abbreviation.annotations = arena.place(mut d.annotations, annotations)
         d.types[typ.index.to_u64()].abbreviation = .Some(arena.add(mut d.types, abbreviation))
     }
-    if annotations.is_empty() { return }
-    let all = typ.of(d.types).annotations.of(d.annotations).to_vec()
-    all.append_copy(annotations)
-    d.types[typ.index.to_u64()].annotations = arena.place(mut d.annotations, all)
+    found.append_copy(annotations)
 }
 
 /// Decorates the type that an alias stands for.
 priv fn TypeScope.decorate_expansion(
     s: TypeScope, mut d: metadata.Declarations, typ: arena.Id<metadata.Type>, ref: syntax.TypeRefPtr, use: Option<arena.Ref<AliasUse>>,
+    mut found: Vec<metadata.Annotation>,
 ) needs { arena.Memory } {
     let alias = ref.Alias()
     let args = typ.of(d.types).args
     if syntax.node(alias.Sym().Decl()) is .TypeAliasDecl(decl) && !decl.Type().is_nil() && decl.TypeParams().len() == alias.Args().len() {
-        s.decorate(mut d, typ, decl.Type(), .Some(arena.Ref.new(AliasUse { decl: decl, ref: ref, around: use })), false)
+        s.decorate_type(mut d, typ, decl.Type(), .Some(arena.Ref.new(AliasUse.new(decl, ref, use))), false, mut found)
     } else if alias.Sym().Decl().is_nil() && alias.Sym().TypeParams().is_nil() && ref.Args().view().len() == args.len.to_u64() {
         // A library's alias of a class with the class's own type parameters,
         // such as `ArrayList<E>`: the arguments are the class's.
@@ -349,9 +365,7 @@ priv fn TypeScope.abbreviation(
     let refs = written_args(ref)
     let args = ref.Alias().Args().view()
     for i in 0..args.len() {
-        let arg = args[i]
-        if arg.V != types.Star { arg.T = in_alias(use, arg.T) }
-        let argument = s.argument(mut d, arg)
+        let argument = s.argument(mut d, in_alias(use, args[i]))
         if argument.typ is .Some(typ) && i < refs.len() { s.decorate(mut d, typ, refs[i], use, alias_form) }
         list.push(argument)
     }

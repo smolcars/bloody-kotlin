@@ -1,0 +1,217 @@
+/// Operators that call a function: `a + b` is `a.plus(b)`.
+namespace check
+
+/// The function that an arithmetic operator, an assignment with one, `++` or `--` calls, or "".
+fn operator_function(token: u8) -> arena.Bytes needs { arena.Memory } {
+    match token {
+        syntax.PLUS => arena.text("plus")
+        syntax.MINUS => arena.text("minus")
+        syntax.STAR => arena.text("times")
+        syntax.SLASH => arena.text("div")
+        syntax.PERCENT => arena.text("rem")
+        syntax.PLUS_EQ => arena.text("plusAssign")
+        syntax.MINUS_EQ => arena.text("minusAssign")
+        syntax.STAR_EQ => arena.text("timesAssign")
+        syntax.SLASH_EQ => arena.text("divAssign")
+        syntax.PERCENT_EQ => arena.text("remAssign")
+        syntax.INC => arena.text("inc")
+        syntax.DEC => arena.text("dec")
+        _ => arena.Bytes {}
+    }
+}
+
+/// `x`, which is checked already and has the type `t`.
+pub fn checked(x: syntax.Node, t: types.Type) -> syntax.CheckedPtr needs { arena.Memory } {
+    let checked = syntax.CheckedPtr.new_(syntax.Checked { X: x })
+    checked.set_P(syntax.node(x).Pos())
+    checked.set_T(t)
+    checked
+}
+
+/// A call with these arguments, to ask which functions take them.
+fn probe_call(arguments: arena.Row<syntax.Node>) -> syntax.CallPtr needs { arena.Memory } { syntax.CallPtr.new_(syntax.Call { Args: arguments }) }
+
+/// Checks the operator call `recv.name(args)` at `p`, where `recv` is checked already.
+pub fn CheckerPtr.opCall(c: check.CheckerPtr, p: syntax.Pos, recv: syntax.Node, name: arena.Bytes, args: arena.Row<syntax.Node>, want: types.Type) -> (syntax.CallPtr, types.Type) needs { arena.Memory } {
+    let base = syntax.ExprBase { P: p }
+    let function = syntax.MemberPtr.new_(syntax.Member { exprBase: base, X: recv, Name: name })
+    let call = syntax.CallPtr.new_(syntax.Call { exprBase: base, Fun: function.as_node(), Args: args, Operator: true })
+    let before = c.errs().len()
+    let t = c.expr(call.as_node(), want)
+    if syntax.node(recv) is .Checked(receiver) && c.classValues().get(receiver.X()) { c.report_operator_of_class(receiver.X(), p, name, before) }
+    (call, t)
+}
+
+/// Changes the errors after the first `before` ones, of an operator call of `name` at `at`, whose receiver `class` names a class without a companion object.
+/// To kotlinc extensions aren't candidates for it: `X..""` has an unresolved `rangeTo`, and no error about the class itself.
+priv fn CheckerPtr.report_operator_of_class(c: check.CheckerPtr, class: syntax.Node, at: syntax.Pos, name: arena.Bytes, before: i64) needs { arena.Memory } {
+    let is_unresolved = false
+    for e in c.errs().from(before).view() {
+        if !syntax.Pos.same(e.Pos(), at) || !["UNRESOLVED_REFERENCE_WRONG_RECEIVER", "NONE_APPLICABLE", "UNRESOLVED_REFERENCE"].any({ error => e.Name().is(error) }) { continue }
+        e.set_Name(arena.text("UNRESOLVED_REFERENCE"))
+        e.set_Msg(arena.text("unresolved reference: ").concat(name))
+        is_unresolved = true
+    }
+    if !is_unresolved { return }
+    let start = syntax.StartPos(class)
+    c.set_errs(c.errs().remove_matching({ e => syntax.Pos.same(e.Pos(), start) && e.Name().is("NO_COMPANION_OBJECT") }))
+}
+
+// Which functions there are
+
+/// Whether there is an operator extension `name` for a `t` that takes `args`: for a nullable receiver, as `Int?.inc()`, or for a built-in type whose own
+/// operator doesn't take them, as `Int.compareTo(Char)`.
+pub fn CheckerPtr.opExtension(c: check.CheckerPtr, t: types.Type, name: arena.Bytes, args: arena.Row<syntax.Node>) -> bool needs { arena.Memory } {
+    let own = t.Flex()
+    let probe = probe_call(args)
+    let taken = arena.Row<types.Type> {}
+    for callee in c.extCalleesFor(name, own, probe).view() {
+        let f = callee.f
+        if !f.Operator() || !c.recvTakes(own, f.Recv()) || !c.mayTake(f, probe) { continue }
+        if taken.is_nil() { taken = c.argTypes(probe) }
+        if c.takeTypes(arena.Row.of<types.FunSymPtr>([f]), probe, taken) { return true }
+    }
+    false
+}
+
+/// Whether an `rt_` has a property `name`, a member or an extension, whose value can be invoked with `args`.
+pub fn CheckerPtr.propOperator(c: check.CheckerPtr, rt_: types.Type, name: arena.Bytes, args: arena.Row<syntax.Node>) -> bool needs { arena.Memory } {
+    if rt_.kind == .Invalid { return false }
+    let errors = c.errs().len()
+    let (t, is_found) = c.propOn(rt_, name)
+    c.set_errs(c.errs().sub(0, errors))
+    is_found && c.invokableWith(t, probe_call(args))
+}
+
+/// Whether `recv` of the type `rt_` has no property `name` of its own, but an extension property whose value can be invoked with `args`. It is found
+/// instead of the operator's function, but can't be an operator.
+pub fn CheckerPtr.opProperty(c: check.CheckerPtr, recv: syntax.Node, rt_: types.Type, name: arena.Bytes, args: arena.Row<syntax.Node>) -> bool needs { arena.Memory } {
+    if rt_.kind == .Invalid { return false }
+    let class = c.classOf(rt_.NonNull())
+    if !class.is_nil() && c.hasProp(class, name) { return false }
+    let property = syntax.MemberPtr.new_(syntax.Member { exprBase: syntax.ExprBase { P: syntax.node(recv).Pos() }, X: check.checked(recv, rt_).as_node(), Name: name })
+    let errors = c.errs().len()
+    let (t, is_found) = c.extProp(property, rt_)
+    c.set_errs(c.errs().sub(0, errors))
+    is_found && c.invokableWith(t, probe_call(args))
+}
+
+/// Whether `recv` names the object `cls`, and an operator call of `name` on it finds another object in it with an `invoke`: `A + 1` for
+/// `object A { object plus { operator fun invoke(x: Int) } }`. It can't be an operator. A function `name` comes first.
+pub fn CheckerPtr.objectOperator(c: check.CheckerPtr, recv: syntax.Node, cls: types.ClassSymPtr, name: arena.Bytes) -> bool needs { arena.Memory } {
+    let receiver = recv
+    while syntax.node(receiver) is .Checked(value) { receiver = value.X() }
+    if cls.is_nil() || !cls.Object() || c.classRef(receiver) != cls || c.javaMethods(cls, name).len() > 0 { return false }
+    let nested = c.nestedOf(cls, name)
+    !nested.is_nil() && nested.Object() && c.hasOperatorNamed(types.ClassType(nested), arena.text("invoke"))
+}
+
+/// The functions `name` of `class` that can be called here.
+fn CheckerPtr.callable_members(c: check.CheckerPtr, class: types.ClassSymPtr, name: arena.Bytes) -> arena.Row<types.FunSymPtr> needs { arena.Memory } {
+    class.Ensure()
+    c.accessible(class, c.javaMethods(class, name), arena.Row<types.ClassSymPtr> {})
+}
+
+/// Whether a `t` has an operator function `name`, a member or an extension.
+pub fn CheckerPtr.hasOperatorNamed(c: check.CheckerPtr, t: types.Type, name: arena.Bytes) -> bool needs { arena.Memory } {
+    let class = c.classOf(t)
+    !class.is_nil() && c.callable_members(class, name).any_match({ f => f.Operator() }) || c.extCallees(name, t).any_match({ callee => callee.f.Operator() })
+}
+
+// Operators
+
+/// Checks the arithmetic operator or comparison `x`, whose left operand has the type `xt`, as a call.
+pub fn CheckerPtr.binaryOp(c: check.CheckerPtr, x: syntax.BinaryPtr, xt: types.Type, want: types.Type) -> types.Type needs { arena.Memory } {
+    let receiver = check.checked(x.X(), xt).as_node()
+    let arguments = arena.Row.of<syntax.Node>([x.Y()])
+    if is_comparison(x.Op()) {
+        let (call, t) = c.opCall(x.P(), receiver, arena.text("compareTo"), arguments, check.noWant)
+        x.set_Call(call)
+        if t.kind != .Invalid && !types.Type.same(t.Flex(), types.IntType) { c.report(x.P(), "COMPARE_TO_TYPE_MISMATCH", "'compareTo' must return Int, not ${c.shown(t)}") }
+        return types.BoolType
+    }
+    let sink = check.SystemPtr {}
+    if c.opSink_x() == x {
+        sink = c.opSink_s()
+        c.set_sink(sink)
+        c.set_opSink_x(syntax.BinaryPtr {})
+    }
+    let variables = if sink.is_nil() { 0 } else { sink.vars().len() }
+    let (call, t) = c.opCall(x.P(), receiver, check.operator_function(x.Op()), arguments, want)
+    x.set_Call(call)
+    if !sink.is_nil() && sink.vars().len() > variables {
+        // Its type is known when the call around it is inferred.
+        sink.later(.TypeOf(x.as_node(), t))
+    }
+    t
+}
+
+/// Checks `-x`, `+x` or `!x`, whose operand has the type `xt`, as a call.
+fn CheckerPtr.unaryOp(c: check.CheckerPtr, x: syntax.UnaryPtr, xt: types.Type, want: types.Type) -> types.Type needs { arena.Memory } {
+    let (call, t) = c.opCall(x.P(), check.checked(x.X(), xt).as_node(), prefix_function(x.Op()), arena.Row<syntax.Node> {}, want)
+    x.set_Call(call)
+    t
+}
+
+/// Checks `x in y` or `x !in y` as `y.contains(x)`.
+pub fn CheckerPtr.containsOp(c: check.CheckerPtr, x: syntax.BinaryPtr) -> types.Type needs { arena.Memory } {
+    let container = c.value(c.standalone(x.Y()), check.noWant)
+    if container.kind == .Invalid {
+        let _ = c.value(x.X(), check.noWant)
+        return types.BoolType
+    }
+    let name = arena.text("contains")
+    let (call, t) = c.opCall(x.P(), check.checked(x.Y(), container).as_node(), name, arena.Row.of<syntax.Node>([x.X()]), types.BoolType)
+    x.set_Call(call)
+    let class = c.classOf(container)
+    if t.kind == .Invalid && x.Op() == syntax.NOT_IN && c.objectOperator(x.Y(), class, name) {
+        // It is invoked in spite of the error, and what it returns has no `not` if it isn't a `Boolean`.
+        let returns_boolean = c.javaMethods(c.nestedOf(class, name), arena.text("invoke")).any_match({ f => f.Operator() && types.Type.same(check.ensuredRet(f).Flex().NonNull(), types.BoolType) })
+        if !returns_boolean { c.report(x.P(), "UNRESOLVED_REFERENCE", "unresolved reference: not") }
+    }
+    if t.kind != .Invalid && !types.Type.same(t.Flex(), types.BoolType) { c.report(x.P(), "RESULT_TYPE_MISMATCH", "'contains' must return Boolean, not ${c.shown(t)}") }
+    if is_contains_of_any(call.Sym()) {
+        let map = c.classOf(container.Flex().NonNull())
+        if !map.is_nil() && c.isSubclassOf(map, arena.text("java/util/concurrent/ConcurrentHashMap")) {
+            c.report(x.P(), "CONCURRENT_HASH_MAP_CONTAINS_OPERATOR_ERROR", "method 'contains' from ConcurrentHashMap may have unexpected semantics: it calls 'containsValue' instead of 'containsKey'; use the explicit call or cast the value to kotlin.collections.Map")
+        }
+    }
+    types.BoolType
+}
+
+/// Whether `f` is a `contains(Any?)`. That of a `ConcurrentHashMap` looks for a value and not for a key.
+priv fn is_contains_of_any(f: types.FunSymPtr) -> bool needs { arena.Memory } {
+    if f.is_nil() || !f.Name().is("contains") || f.Params().len() != 1 { return false }
+    let t = f.Params().at(0).Type()
+    types.MayBeNull(t) && types.Type.same(t.Flex().NonNull(), types.AnyType)
+}
+
+/// Checks `x(args)` as `x.invoke(args)`, for a value of the type `ft`, which isn't a function. Returns false if there is no `invoke`.
+pub fn CheckerPtr.invokeOp(c: check.CheckerPtr, x: syntax.CallPtr, ft: types.Type, want: types.Type, sink: check.SystemPtr) -> (types.Type, bool) needs { arena.Memory } {
+    let invoke = arena.text("invoke")
+    if ft.kind == .Class && types.ClassSymPtr.Func(ft.class) || !c.hasFun(ft, invoke, x) && !c.has_member_invoke(ft) { return (types.InvalidType, false) }
+    let class = c.classOf(ft.Flex())
+    let at = syntax.node(x.Fun()).Pos()
+    if !class.is_nil() && c.invisibleLibraryClass(class) && c.extCalleesFor(invoke, ft, x).is_nil() {
+        // The `invoke` of a library's internal class is no candidate.
+        let name = if syntax.node(x.Fun()) is .Ident(name) { name.Name() } else { invoke }
+        c.report(at, "UNRESOLVED_REFERENCE", "unresolved reference: ${name.to_str()}")
+        let _ = c.args(x, check.CalleePtr {})
+        return (types.InvalidType, true)
+    }
+    let function = syntax.MemberPtr.new_(syntax.Member { exprBase: syntax.ExprBase { P: at }, X: check.checked(x.Fun(), ft).as_node(), Name: invoke })
+    // `x.invoke()` needs no `operator`.
+    x.set_Operator(!check.is_explicit_invoke(x))
+    x.set_Fun(function.as_node())
+    (c.call(x, want, sink), true)
+}
+
+/// Whether the class `t` has a member `invoke`, whose errors are reported if the call doesn't fit.
+priv fn CheckerPtr.has_member_invoke(c: check.CheckerPtr, t: types.Type) -> bool needs { arena.Memory } {
+    let class = c.classOf(t.Flex())
+    if class.is_nil() || types.MayBeNull(t.Flex()) { return false }
+    // The `invoke` of a function with context parameters takes these, too.
+    if c.contextFuncSuper(t).1 { return false }
+    class.Ensure()
+    !class.Missing() && c.callable_members(class, arena.text("invoke")).len() > 0
+}

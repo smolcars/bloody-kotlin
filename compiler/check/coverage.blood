@@ -1,0 +1,123 @@
+/// Which values of its subject the branches of a `when` cover.
+namespace check
+
+/// Whether it covers nothing.
+pub fn CoveragePtr.empty(covered: check.CoveragePtr) -> bool needs { arena.Memory } {
+    !covered.null() && !covered.isTrue() && !covered.isFalse() && covered.entries().len() == 0 && covered.classes().len() == 0 && covered.types().len() == 0 && covered.not().len() == 0
+}
+
+/// Adds what `other` covers.
+pub fn CoveragePtr.merge(covered: check.CoveragePtr, other: check.CoveragePtr) needs { arena.Memory } {
+    covered.set_null(covered.null() || other.null())
+    covered.set_isTrue(covered.isTrue() || other.isTrue())
+    covered.set_isFalse(covered.isFalse() || other.isFalse())
+    let entries = other.entries().walk()
+    while entries.next() is .Some((name, _)) { covered.entry(name) }
+    let owned = other.owned().walk()
+    while owned.next() is .Some((class, names)) {
+        let own = names.walk()
+        while own.next() is .Some((name, _)) { covered.ownedEntry(class, name) }
+    }
+    covered.set_classes(arena.Row.joined<types.ClassSymPtr>([covered.classes(), other.classes()]))
+    covered.set_types(arena.Row.joined<types.Type>([covered.types(), other.types()]))
+    covered.set_not(arena.Row.joined<types.ClassSymPtr>([covered.not(), other.not()]))
+}
+
+/// Adds the enum entry `name`.
+pub fn CoveragePtr.entry(covered: check.CoveragePtr, name: arena.Bytes) needs { arena.Memory } {
+    if covered.entries().is_nil() { covered.set_entries(arena.Table.new<arena.Bytes, bool>()) }
+    covered.entries().set(name, true)
+}
+
+/// Adds the entry `name` of the enum class `class`.
+pub fn CoveragePtr.ownedEntry(covered: check.CoveragePtr, class: types.ClassSymPtr, name: arena.Bytes) needs { arena.Memory } {
+    if class.is_nil() { return }
+    if covered.owned().is_nil() { covered.set_owned(arena.Table.new<types.ClassSymPtr, arena.Table<arena.Bytes, bool>>()) }
+    if covered.owned().get(class).is_nil() { covered.owned().set(class, arena.Table.new<arena.Bytes, bool>()) }
+    covered.owned().get(class).set(name, true)
+}
+
+/// Adds the value of `x`, which a branch compares the subject with.
+pub fn CoveragePtr.add(covered: check.CoveragePtr, x: syntax.Node) needs { arena.Memory } {
+    let t = syntax.node(x).Type()
+    if t.kind == .Null || t.kind == .Nothing && t.is_nullable {
+        covered.set_null(true)
+        return
+    }
+    match syntax.node(x) {
+        .NullLit(_) => covered.set_null(true)
+        .BoolLit(value) => if value.Val() { covered.set_isTrue(true) } else { covered.set_isFalse(true) }
+        .Ident(name) => {
+            // An imported entry
+            if !name.Member().is_nil() { return covered.add(name.Member().as_node()) }
+            if name.Sym().is_nil() && t.kind == .Unit { covered.set_types(covered.types().with(types.UnitType)) }
+            if !name.Object().is_nil() { covered.set_classes(covered.classes().with(name.Object())) }
+            if !name.Sym().is_nil() && name.Sym().Kind() == .Static { covered.add_entry(name.Sym()) }
+        }
+        .Member(member) => {
+            if !member.Object().is_nil() { covered.set_classes(covered.classes().with(member.Object())) }
+            if !member.Field().is_nil() { covered.add_entry(member.Field()) }
+        }
+        _ => {}
+    }
+}
+
+priv fn CoveragePtr.add_entry(covered: check.CoveragePtr, entry: types.VarSymPtr) needs { arena.Memory } {
+    covered.entry(entry.Name())
+    covered.ownedEntry(entry.Owner(), entry.Name())
+}
+
+/// Whether the branches cover every value of the type `t`.
+pub fn CheckerPtr.covers(c: check.CheckerPtr, t: types.Type, covered: check.CoveragePtr) -> bool needs { arena.Memory } {
+    if t.kind == .Nothing { return true }
+    // To this check `dynamic` is `Any?`.
+    let t = if check.isDynamic(t) { types.Type.Nullable(types.AnyType) } else { t }
+    if types.MayBeNull(t) && !t.is_platform && !covered.null() && !covered.types().any_match({ checked => types.AcceptsNull(checked) }) { return false }
+    if t.kind == .Null { return true }
+    let value = t.NonNull()
+    if covered.types().any_match({ checked => c.subtype(value, checked) }) { return true }
+    if value.kind == .Bool { return covered.isTrue() && covered.isFalse() }
+    if value.IsIntersection() || value.kind == .TypeParam {
+        // It is a value of each of these types. `T & Any` of a `T : A?` is an `A`.
+        for part in value.Param().Bounds().view() { if c.covers(if value.is_not_null && !value.IsIntersection() { part.NonNull() } else { part }, covered) { return true } }
+        return false
+    }
+    if value.kind != .Class { return false }
+    let class = value.class
+    class.Ensure()
+    if class.Entries().is_nil() || covered.classes().any_match({ checked => class.IsSubclassOf(checked) }) { return is_class_covered(class, covered, false) }
+    !class.Entries().any_match({ entry => !covered.entries().get(entry) })
+}
+
+/// Whether the branches cover every instance of `class`. `is_subclass` says that it is one of a sealed class whose instances have to be
+/// covered.
+priv fn is_class_covered(class: types.ClassSymPtr, covered: check.CoveragePtr, is_subclass: bool) -> bool needs { arena.Memory } {
+    if covered.classes().any_match({ checked => class.IsSubclassOf(checked) }) { return true }
+    // `!is` of an unrelated class
+    if is_subclass && covered.not().any_match({ excluded => !class.IsSubclassOf(excluded) && !excluded.IsSubclassOf(class) }) { return true }
+    class.Ensure()
+    if is_subclass && !class.Entries().is_nil() {
+        let entries = covered.owned().get(class)
+        return !class.Entries().any_match({ entry => !entries.get(entry) })
+    }
+    if !class.Sealed() || check.javaOpenSealed(class) { return false }
+    for subclass in class.Subclasses().view() { if !is_class_covered(subclass, covered, true) { return false } }
+    true
+}
+
+/// Whether a `when` with a subject of the type `t` has to be exhaustive as a statement, too: `Boolean`, enum and sealed classes, and type
+/// parameters with such a bound.
+pub fn enumerable(t: types.Type) -> bool needs { arena.Memory } { is_enumerable(t, 0) }
+
+priv fn is_enumerable(t: types.Type, depth: i64) -> bool needs { arena.Memory } {
+    let value = t.NonNull()
+    if value.kind == .Bool { return true }
+    // Bounds can go round in invalid code. shortcut: 20 bounds that lead to each other, remember those seen if valid code has more.
+    if value.IsParam() && depth < 20 {
+        for bound in value.Param().Bounds().view() { if is_enumerable(bound, depth + 1) { return true } }
+        return false
+    }
+    if value.kind != .Class { return false }
+    types.ClassSymPtr.Ensure(value.class)
+    !types.ClassSymPtr.Entries(value.class).is_nil() || types.ClassSymPtr.Sealed(value.class)
+}

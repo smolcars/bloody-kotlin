@@ -180,3 +180,57 @@ fun g() {
     l[0] += 1
 }
 fun main() {}
+
+// CASE: members of values that may be null, and assignment operators, that don't fit
+// NAMES:
+class A(val b: Int, val n: A?) { fun f() = 1 }
+class V { operator fun plus(i: Int) = i; operator fun inc() = 1 }
+fun f(a: A, b: A?, x: Byte) {
+    val p: String = b?.b
+    val q: String = b?.n?.b
+    val r: String = (b?.b)
+    var s = ""
+    s = b?.n?.b
+    s = (b?.b)
+    var t: Byte = 1
+    t += x
+    t -= 1
+    t += (x)
+    t += x.toInt()
+    var i = 1
+    i += i * 2L
+    i *= 1.5
+    var c = 'a'
+    c += 1
+    var v = V()
+    val one = 1
+    v += one
+    v += 1
+    v += a.b
+    v++
+}
+class B { var m: Byte = 1; fun g(b: B?, x: Byte) { m += 1; this.m += x; b?.m += 1; b!!.m += x } }
+fun main() {}
+
+// CASE: references to extension functions of other receivers
+// NAMES:
+fun String.ext() = 1
+val String.ext get() = 1
+fun String.one() = 1
+val String.p get() = 1
+fun <T : CharSequence> T.gen() = 1
+val a = Int::ext
+val b = 1::ext
+val d = Int::p
+val e = 1::p
+val f = Int::gen
+val g: (Int) -> Int = Int::one
+val h: String = Int::one
+val i = Int?::one
+val j = List<Int>::one
+val k = Int::first
+val m = ::one
+class C { val x = ::one; val y = this::one; fun String.mem() = 1; val z = Int::mem; val w = ::mem }
+fun use(f: (Int) -> Int) {}
+fun use2(f: Any) {}
+fun main() { use(Int::one); use2(Int::one); use(Int::p) }

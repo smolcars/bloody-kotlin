@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import zipfile
 
 from apps.artifacts import COMPILER, ROOT, verified_origin, workspace
 
@@ -115,6 +116,31 @@ data class Public(val x: Int)
 '''
 
 
+# Variables changed after a lambda that captured them has escaped.
+CAPTURES = """import java.util.concurrent.Executor
+
+fun use(a: Any?) {}
+fun loops(e: Executor, n: Int) {
+    var i = 0
+    while (i < n) {
+        e.execute { use(i) }
+        i++
+    }
+    var j = 0
+    for (k in 0..n) {
+        j = k; e.execute { use(j) }
+    }
+}
+
+class Runner { fun run(f: () -> Unit) = f() }
+fun custom(r: Runner) {
+    var x = 0
+    r.run { use(x) }
+    x = 1
+}
+"""
+
+
 class Options:
     """Compiles in a folder of its own for each check, and collects what is different."""
 
@@ -196,6 +222,14 @@ def warnings(o):
         o.says(f"extra {arguments}", o.run("-no-jdk", "-d", "out", *arguments, *o.folder("fun f(): Int {\n    return 1\n    println()\n}\n")), code, *parts)
 
 
+def captures(o, library):
+    """The language feature is only for tests in kotlinc, which refuses it here. JetBrains' diagnostics suite has what it finds."""
+    feature, functions = "-XXLanguage:+ReportEscapingCapturedVariable", "-Xescaping-functions=-java.util.concurrent.Executor.execute,+Runner.run"
+    for arguments, want in ((["-Wextra", feature], ["7", "12"]), (["-Wextra"], []), ([feature], []), (["-Wextra", feature, functions], ["19"])):
+        code, got = o.diagnostics([CAPTURES], lambda f: f[3] == "ESCAPING_CAPTURED_VARIABLE" and f[1].split(":")[0], "-cp", library, *arguments)
+        o.same(f"captures {arguments}", (code, list(filter(None, got))), (0, want))
+
+
 def recovered(o, library):
     line = lambda f: f"{f[1].split(':')[0]} {f[3]}"
     place = lambda f: f"{f[1]} {f[3]}"
@@ -260,6 +294,39 @@ def without_libraries(o):
     for path, lines in (([], ["3:12", "3:18"]), (["-cp", str(library)], ["2:5", "3:12"])):
         code, output = o.run(*path, "-d", "out", *o.folder(source))
         o.same(f"assertions {path[:1]}", (code, re.findall(r"^a\.kt:(\d+:\d+): ", output, re.M), "unresolved" in output), (1, lines, bool(path)))
+
+
+REFLECTION = """import kotlin.reflect.*
+fun <R> Any.call(vararg args: Any?): R = TODO()
+fun foo(action: (Int) -> Unit) {}
+class C(val p: Int) { fun m() {} }
+val q = 1
+fun t1() { ::foo.call<Unit>(1) }
+fun t2() = ::foo.name
+fun t3(k: KClass<*>) = k.simpleName
+fun t4() = C::p.get(C(1))
+fun t5() = ::q.get()
+fun t6(x: Any) = x::class
+fun t7(k: KCallable<Int>) = k.call<Int>()
+fun t8(k: KProperty1<C, Int>) = k.getter
+fun t9(t: KType) = t.arguments
+fun t10() = C::m.parameters
+fun t11(v: KVariance) = v == KVariance.IN
+fun t12(f: KFunction<Int>) = f.isSuspend
+fun t13() { ::foo.call(1) }
+"""
+
+
+def parts_of_a_library(o, library):
+    """A library without the classes of kotlin.reflect, whose types have the members that kotlinc has built in, and what is read only once."""
+    small = o.root / "without_reflection.jar"
+    with zipfile.ZipFile(library) as whole, zipfile.ZipFile(small, "w") as rest:
+        for entry in whole.infolist():
+            if not re.fullmatch(r"kotlin/reflect/[^/]*\.class", entry.filename): rest.writestr(entry, whole.read(entry))
+    o.same("a library without reflection", o.diagnostics([REFLECTION], lambda f: f"{f[1].split(':')[0]} {f[3]}", "-cp", str(small)),
+           (1, ["13 UNRESOLVED_REFERENCE", "15 UNRESOLVED_REFERENCE", "17 UNRESOLVED_REFERENCE", "18 CANNOT_INFER_PARAMETER_TYPE"]))
+    names = o.folder(*(f"fun f{i}(s: String) = s.let {{ it.length }}\n" for i in range(16)))
+    o.says("an inline function that all files call", o.run("-time", "-j", "8", "-cp", library, "-d", "out", *names), 0, "(1 bodies of inline functions read")
 
 
 def modules(o, library):
@@ -379,7 +446,7 @@ def main():
     library = str(Path(os.environ["KOTLIN_HOME"]) / "lib/kotlin-stdlib.jar")
     with tempfile.TemporaryDirectory(dir=work / "tmp") as tmp:
         o = Options(str((args.compiler or work / "bin" / COMPILER).resolve()), Path(tmp).resolve())
-        options(o); releases(o); warnings(o); recovered(o, library); copies(o, library); without_libraries(o); modules(o, library); outside(o, library); order(o); files(o); server(o)
+        options(o); releases(o); warnings(o); captures(o, library); recovered(o, library); copies(o, library); without_libraries(o); parts_of_a_library(o, library); modules(o, library); outside(o, library); order(o); files(o); server(o)
     for difference in o.wrong: print(difference)
     if o.wrong: sys.exit(f"{len(o.wrong)} checks of options failed")
     print(f"{o.checks} compiles did what their options say")

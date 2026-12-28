@@ -61,6 +61,15 @@ fun unit(x: String?, show: Any?.() -> String, ran: Any.() -> String) {
 fun <T : Any> none(f: (T) -> Unit): T? = null
 fun elvis(block: Named.() -> String) = (none { it.n } ?: Named(9)).block()
 
+fun jumping(x: Named, block: Named.() -> String): String {
+    x.apply { return "early" }.block()
+}
+
+fun jumpingIfNull(x: String?, y: Named, block: Named.() -> String) {
+    if (x == null) { y.apply { return }.block() }
+    println(x.length)
+}
+
 fun long(inv: Int.() -> Int): Long = (2 + 2 * 3).inv()
 fun sum(plus: Int.(Int) -> Int): Long = (1 + 2).plus(3)
 
@@ -74,5 +83,7 @@ fun main() {
     narrowingVariable(Named(8)) { "local $it" }
     unit(null, { "<$this>" }, { "ran" })
     println(elvis { "local" } + long { 1 } + sum { it })
+    println(jumping(Named(10)) { "local" })
+    jumpingIfNull("abc", Named(11)) { "local" }
     unit("text", { "<$this>" }, { "ran" })
 }

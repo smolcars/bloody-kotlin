@@ -1,4 +1,6 @@
 // A local variable comes before a function of a nearer receiver, unless the call leaves out the receiver that it takes.
+import java.util.concurrent.atomic.AtomicReference
+
 class Named(val n: Int) {
     fun block(a: Named) = "member ${a.n}"
     fun block(a: Named, b: Int) = "member ${a.n} $b"
@@ -28,6 +30,19 @@ class Many {
 }
 fun spread(block: Any.() -> String) = with(Many()) { block(*intArrayOf(1, 2)) }
 fun typed(block: Any.() -> String) = with(Many()) { block<Int>(3) }
+class Taking {
+    fun block(a: Taking, f: (String) -> Int) = "member ${f("abc")}"
+}
+fun length(s: String) = s.length
+fun half(i: Int) = i / 2
+fun otherReference(block: Taking.((Int) -> Int) -> String) = with(Taking()) { block(this, ::length) }
+fun reference(block: Taking.((Int) -> Int) -> String) = with(Taking()) { block(this, ::half) }
+fun otherLambda(block: Taking.((Int) -> Int) -> String) = with(Taking()) { block(this) { s: String -> s.length } }
+fun lambda(block: Taking.((Int) -> Int) -> String) = with(Taking()) { block(this) { i: Int -> i } + block(this) { it } }
+fun ofJava(): String {
+    val block = AtomicReference<Named.() -> String>({ "platform $n" }).get()
+    return with(Named(15)) { block(this) }
+}
 
 context(s: String) fun ofContext(block: context(String) Named.() -> String) = with(Named(9)) { block(this) }
 
@@ -45,5 +60,8 @@ fun main() {
     println(computed { "lambda" })
     println(spread { "lambda" })
     println(typed { "lambda" })
+    println(otherReference { "lambda ${it(8)}" } + reference { "lambda ${it(8)}" })
+    println(otherLambda { "lambda ${it(8)}" } + lambda { "lambda ${it(8)}" })
+    println(ofJava())
     println(with("context") { ofContext { "lambda $n ${contextOf<String>()}" } })
 }

@@ -1,0 +1,183 @@
+/// What annotations say about the types of Java's declarations.
+namespace library
+
+/// The type of a method's result, of a parameter or of a field, with the annotations that can say something about it.
+pub struct DeclaredType {
+    use: Use
+    place: Place
+    /// Those on the declaration. A `@Nonnull` that doesn't always hold is a `@CheckForNull`, as kotlinc reads it.
+    own: Vec<arena.Bytes>
+    /// Those on the type itself. A class file has only annotations here that can't be on a declaration, such as jSpecify's.
+    top: Vec<arena.Bytes>
+    nonnull: Nonnull
+    nulls: arena.Row<TypeNull>
+}
+
+priv fn DeclaredType.new(use: Use, place: Place, annotations: Names, nonnull: Nonnull, nulls: arena.Row<TypeNull>) -> DeclaredType needs { arena.Memory } {
+    let own: Vec<arena.Bytes> = []
+    for a in annotations.view() {
+        if nonnull == .Always || a.view() != NONNULL {
+            own.push(a)
+        } else if nonnull == .NotAlways {
+            own.push(arena.Bytes.lasting(CHECK_FOR_NULL))
+        }
+    }
+    let top = [n.annotation for n in nulls.view() if n.place == place && n.path.len() == 0]
+    DeclaredType { use: use, place: place, own: own, top: top, nonnull: nonnull, nulls: nulls }
+}
+
+pub fn JavaMember.result(m: JavaMember, d: MemberDetails) -> DeclaredType needs { arena.Memory } {
+    DeclaredType.new(.Result, .Result, m.annotations, d.nonnull, d.type_nulls)
+}
+
+pub fn JavaMember.field(m: JavaMember, d: MemberDetails) -> DeclaredType needs { arena.Memory } {
+    DeclaredType.new(.Field, .Field, m.annotations, d.nonnull, d.type_nulls)
+}
+
+/// One of `count` parameters. javac leaves out the annotations of those that it adds in front.
+pub fn MemberDetails.parameter(d: MemberDetails, number: u64, count: u64) -> DeclaredType needs { arena.Memory } {
+    let nonnull = match d.annotated(number, count) {
+        .Some(i) => if i < d.parameters_nonnull.len() { d.parameters_nonnull.at(i) } else { Nonnull.Always }
+        .None => .Always
+    }
+    DeclaredType.new(.Parameter, .Parameter(number.to_u16()), d.parameter_annotations(number, count), nonnull, d.type_nulls)
+}
+
+pub fn MemberDetails.parameter_annotations(d: MemberDetails, number: u64, count: u64) -> Names needs { arena.Memory } {
+    match d.annotated(number, count) {
+        .Some(i) => d.parameters.at(i)
+        .None => Names {}
+    }
+}
+
+/// Where a parameter's annotations are.
+priv fn MemberDetails.annotated(d: MemberDetails, number: u64, count: u64) -> Option<u64> {
+    let annotated = d.parameters.len()
+    if number + annotated >= count && number < count { .Some(number + annotated - count) } else { .None }
+}
+
+/// The annotations that kotlinc makes the type by. Those of `own` that are on an array's elements, as javac writes the
+/// ones for types, aren't on the array.
+pub fn DeclaredType.for_type(t: DeclaredType, is_array: bool, is_for_types: ([u8]) -> bool) -> Vec<arena.Bytes> needs { arena.Memory } {
+    let all = [a for a in t.own if !is_array || says_not_null(a.view()) is .None || !is_for_types(a.view())]
+    all.append_copy(t.top)
+    all
+}
+
+/// The annotations that kotlinc warns by.
+pub fn DeclaredType.for_warnings(t: DeclaredType, is_array: bool) -> Vec<arena.Bytes> needs { arena.Memory } {
+    // Chromium's are for types, so they are on an array's elements.
+    let all = [a for a in t.own if !is_array || a.view() != CHROMIUM_NOT_NULL && a.view() != CHROMIUM_NULLABLE]
+    // Of the others only qualifiers for types, such as Spring's `@NullableApi`, are on the type alone.
+    for a in t.top {
+        if says_not_null(a.view()) is .None && !is_unspecified(a.view()) && !all.any({ known => known.same(a) }) { all.push(a) }
+    }
+    if t.nonnull == .Unknown { all.push(arena.Bytes.lasting(UNKNOWN)) }
+    all
+}
+
+/// The scopes of the type: a default on the type itself comes first.
+pub fn DeclaredType.within(t: DeclaredType, l: Library, scopes: Scopes) -> Scopes needs { arena.Memory } {
+    if t.top.is_empty() { scopes } else { l.within(scopes, Names.of(t.top)) }
+}
+
+/// The annotations of a type with what the defaults and other qualifiers with the level strict add to them, and whether
+/// they force the type to stay Java's.
+pub fn Library.with_strict(l: Library, move annotations: Vec<arena.Bytes>, warnings: [arena.Bytes], scopes: Scopes, use: Use, is_type_parameter: bool) -> (Vec<arena.Bytes>, bool) needs { arena.Memory } {
+    if scopes.is_empty() && warnings.is_empty() || nullity_of(annotations) != .Unsaid { return (move annotations, false) }
+    let (says, forced) = l.strict_nullity(warnings, scopes, use, is_type_parameter)
+    if says == .NotNull { annotations.push(arena.Bytes.lasting(b"L!jsr305/NotNull;")) }
+    if says == .Nullable { annotations.push(arena.Bytes.lasting(b"L!jsr305/Nullable;")) }
+    (move annotations, forced)
+}
+
+/// What the annotations make a collection: read-only or mutable. Nothing if they conflict.
+pub fn read_only_of(annotations: [arena.Bytes]) -> Option<bool> needs { arena.Memory } {
+    one_of([is_read_only(a.view()) for a in annotations])
+}
+
+/// The same for the ones that kotlinc only warns by.
+pub fn read_only_for_warnings(annotations: [arena.Bytes]) -> Option<bool> needs { arena.Memory } {
+    one_of([if a.view() == b"L!warn/ReadOnly;" { Option.Some(true) } else if a.view() == b"L!warn/Mutable;" { .Some(false) } else { .None } for a in annotations])
+}
+
+priv fn one_of(answers: [Option<bool>]) -> Option<bool> {
+    let (yes, no) = (answers.any({ a => a == .Some(true) }), answers.any({ a => a == .Some(false) }))
+    if yes == no { .None } else { .Some(yes) }
+}
+
+/// What a type's annotations make the types inside of it.
+pub struct TypeUse {
+    /// Whether it's in jSpecify's null-marked code.
+    pub marked: bool = false
+    /// What the annotations on the whole type make it.
+    pub top: Nullity = .Unsaid
+    /// What a default makes the types inside that no annotation says something about.
+    pub default: Nullity = .Unsaid
+    /// Set if JSR-305's qualifiers count inside.
+    priv library: Option<Library> = .None
+    priv inside: Vec<Inside> = []
+}
+
+/// An annotation and which type it's on.
+priv struct Inside { path: Vec<jvm.PathStep>, annotation: arena.Bytes }
+
+pub fn TypeUse.is_active(u: TypeUse) -> bool { u.marked || !u.inside.is_empty() || u.default != .Unsaid }
+
+pub fn TypeUse.add(mut u: TypeUse, path: [jvm.PathStep], annotation: arena.Bytes) { u.inside.push(Inside { path: path.to_vec(), annotation: annotation }) }
+
+/// The type of a parameter `T...` is that of an element, so the step to it is left out. What is on the array is left out.
+priv fn TypeUse.add_to_element(mut u: TypeUse, path: [jvm.PathStep], annotation: arena.Bytes) {
+    if !path.is_empty() && path[0].kind == 0 { u.add(path[1..], annotation) }
+}
+
+/// The annotations on the type at a path.
+pub fn TypeUse.at(u: TypeUse, path: [jvm.PathStep]) -> Vec<arena.Bytes> { [i.annotation for i in u.inside if is_same(i.path, path)] }
+
+priv fn is_same(path: [jvm.PathStep], other: [jvm.PathStep]) -> bool {
+    if path.len() != other.len() { return false }
+    for i in 0..path.len() { if path[i].kind != other[i].kind || path[i].argument != other[i].argument { return false } }
+    true
+}
+
+/// What annotations make a type inside, and then the types inside of that without any: `default`, unless a strict
+/// default for types is among them.
+pub fn TypeUse.kind(u: TypeUse, annotations: [arena.Bytes], default: Nullity) -> (Nullity, Nullity) needs { arena.Memory } {
+    let says = nullity_of(annotations)
+    if says != .Unsaid { return (says, default) }
+    let l = u.library ?? { return (says, default) }
+    let (kind, inside) = l.strict_kind(annotations)
+    (kind, inside ?? default)
+}
+
+/// What the annotations of a declaration make the types inside of its type. `arrays` counts the arrays around the
+/// element, also the one of `T...`, whose type is then the element's.
+pub fn Library.type_use(l: Library, t: DeclaredType, arrays: u64, is_vararg: bool, marked: bool, scopes: Scopes, is_for_types: ([u8]) -> bool) -> TypeUse needs { arena.Memory } {
+    let u = TypeUse { marked: marked }
+    for n in t.nulls.view() {
+        if n.place != t.place || n.path.len() == 0 { continue }
+        if is_vararg { u.add_to_element(n.path.view(), n.annotation) } else { u.add(n.path.view(), n.annotation) }
+    }
+    if !l.settings.jsr305.is_default() {
+        u.library = .Some(l)
+        let all = t.own.clone()
+        all.append_copy(t.top)
+        u.default = l.strict_default(all, scopes)
+    }
+    if arrays > 0 {
+        // javac writes a declaration's annotation that is also one for types on the element of an array, and K2 reads it there.
+        let element = [jvm.PathStep { kind: 0, argument: 0 } for _ in 0..arrays]
+        for a in t.own {
+            if says_not_null(a.view()) is .None && !is_unspecified(a.view()) || !is_for_types(a.view()) { continue }
+            if is_vararg { u.add_to_element(element, a) } else { u.add(element, a) }
+        }
+    }
+    u
+}
+
+/// The same for a supertype or a bound, where only annotations inside count.
+pub fn type_use_at(nulls: arena.Row<TypeNull>, place: Place, marked: bool) -> TypeUse needs { arena.Memory } {
+    let u = TypeUse { marked: marked }
+    for n in nulls.view() { if n.place == place && n.path.len() > 0 { u.add(n.path.view(), n.annotation) } }
+    u
+}

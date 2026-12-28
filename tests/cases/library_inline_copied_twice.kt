@@ -1,5 +1,5 @@
-// A library's inline function casts to its reified type parameter. Our module's inline function copies that, and Main copies the result. In kotlinc's
-// copies, values of two classes meet as an Object, so the class of the library's own cast has to stay.
+// Our module's inline functions copy those of a library by kotlinc, and Main copies the result. In kotlinc's copies, values of two classes meet as an
+// Object, so casts of the library have to stay, also behind one to a reified type parameter.
 // HIDDEN: jetbrains
 // FILE: hidden/hidden.kt
 package hidden
@@ -11,6 +11,9 @@ inline fun <reified T : Reader> argument(flag: Boolean, x: Reader, other: Reader
 inline fun <reified T : Reader> switch(i: Int, x: Reader, other: Reader): Int { val y: Reader = when (i) { 1 -> x as T; 2 -> other; 3 -> other; 4 -> other; else -> other }; return y.read() }
 inline fun <reified T : Reader> switchWithoutLocal(i: Int, x: Reader, other: Reader): Int = when (i) { 1 -> x as T; 2 -> other; 3 -> other; 4 -> other; else -> other }.read()
 inline fun <reified T : Reader> variable(x: Reader, other: Reader, flag: Boolean): Int { var y: Reader = x as T; if (flag) y = other; return y.read() }
+open class Base { fun name() = "base"; inline fun orOther(flag: Boolean, other: Base): String { val y: Base = if (flag) this else other; return y.name() } }
+class Sub : Base()
+inline fun first(flag: Boolean, a: Array<out Number>, b: Array<out Number>): Int { val y: Array<out Number> = if (flag) a else b; return y[0].toInt() }
 // FILE: lib/lib.kt
 package lib
 import hidden.*
@@ -21,6 +24,8 @@ inline fun c(flag: Boolean, x: Reader, other: Reader) = argument<StringReader>(f
 inline fun d(i: Int, x: Reader, other: Reader) = switch<StringReader>(i, x, other)
 inline fun e(i: Int, x: Reader, other: Reader) = switchWithoutLocal<StringReader>(i, x, other)
 inline fun f(x: Reader, other: Reader, flag: Boolean) = variable<StringReader>(x, other, flag)
+inline fun array(flag: Boolean, a: Array<Int>, b: Array<Number>) = first(flag, a, b)
+inline fun receiver(flag: Boolean) = Sub().orOther(flag, Base())
 // FILE: Main.kt
 import lib.*
 import java.io.*
@@ -28,5 +33,6 @@ fun main() {
     val (x, y) = StringReader("a".repeat(20)) to CharArrayReader(CharArray(20) { 'b' })
     println(listOf(a(true, x, y), a(false, x, y), b(x, y), b(y, y), b("", y), c(true, x, y), c(false, x, y)))
     println(listOf(d(1, x, y), d(3, x, y), d(9, x, y), e(1, x, y), e(3, x, y), f(x, y, true), f(x, y, false)))
+    println(listOf(array(true, arrayOf(1), arrayOf(2.5)), array(false, arrayOf(1), arrayOf(2.5)), receiver(true), receiver(false)))
     println(runCatching { a(true, y, x) }.exceptionOrNull() is ClassCastException)
 }

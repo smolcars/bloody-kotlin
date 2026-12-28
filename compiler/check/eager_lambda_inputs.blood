@@ -1,0 +1,108 @@
+/// What a lambda gets from a function that takes it, before it is known whether that function is called: its parameters, and whether it is inlined
+namespace check
+
+/// How a candidate takes a lambda
+@derive(Copy)
+struct LambdaFit {
+    /// The candidate's system, in which the variables of the parameters have types
+    sys: check.SystemPtr
+    params: arena.Row<types.Type>
+    /// The function type. If the candidate takes a functional interface, it is that of its method.
+    t: types.Type
+}
+
+/// How the `candidate` takes the lambda that is its argument `i`. As K2, this gives the variables in the types of the lambda's parameters their types, in `sys`. None if such a type isn't known before the lambda is checked.
+/// `is_argument` says that the call is an argument of another. K2 with `CallCompletionRefinementsFor25` leaves the variables of its result open then: `foo1(x.debounce { 6 })` is ambiguous for the `Inv<T>` of `debounce`.
+fn CheckerPtr.lambda_inputs(c: check.CheckerPtr, candidate: check.CandidatePtr, i: i64, sys: check.SystemPtr, is_argument: bool) -> Option<LambdaFit> needs { arena.Memory } {
+    let t = sys.apply(candidate.get().params.at(i))
+    if is_argument && depends_on_result(candidate, sys, t) { return .None }
+    if !t.NonNull().IsFunc() && check.samInterface(t.NonNull()) {
+        let (method, function) = c.samTarget(t)
+        if method.is_nil() { return .None }
+        t = sys.apply(function)
+    }
+    let (params, _, is_function) = check.funcParts(t)
+    if !is_function { return .None }
+    let errors = sys.get().errs.len()
+    let are_bounds: Vec<bool> = [false for _ in params.view()]
+    for k in 0..params.len() {
+        let p = params.at(k)
+        let v = c.varLowersOnly(sys, p)
+        if v.is_nil() {
+            sys.fixVarsIn(p)
+            continue
+        }
+        // Below it are only variables without a type. As in K2, it is then taken for a variable above it, if there is one.
+        let above = v.get().upper.find_index({ bound => sys.isVar(bound) || !c.stub(bound.Flex()).is_nil() })
+        if above < 0 || !types.Type.same(sys.apply(p), types.VarType(v.get().v)) { return .None }
+        params.set(k, v.get().upper.at(above))
+        are_bounds[k.to_u64()] = true
+    }
+    if sys.get().errs.len() > errors { return .None }
+    for k in 0..params.len() {
+        if are_bounds[k.to_u64()] { continue }
+        params.set(k, sys.final(params.at(k)))
+        if params.at(k).kind == .Invalid { return .None }
+    }
+    .Some(LambdaFit { sys, params, t })
+}
+
+/// Whether a parameter of the function type `t` has a variable that is also in the result of the `candidate`
+priv fn depends_on_result(candidate: check.CandidatePtr, sys: check.SystemPtr, t: types.Type) -> bool needs { arena.Memory } {
+    let f = candidate.get().callee.f
+    let declared = if f.get().Name.is("<init>") && !f.get().Owner.is_nil() { f.get().Owner.This() } else { f.get().Ret }
+    let result = sys.apply(types.Subst_Apply(candidate.get().sub, declared))
+    let (params, _, _) = check.funcParts(t)
+    params.any_match({ p => sys.apply(p).Has({ v =>
+        v.kind == .TypeVar && !sys.get().byVar.get(v.Param()).is_nil() && result.Has({ part => types.Type.same(part, v) })
+    }) })
+}
+
+/// A copy of the system of the `candidate` in which the callable references in `x` have their types. K2 resolves them before the lambdas whose parameters they say: the `K` in `i.debounce(::foo) { value -> 0 }` for an `(L) -> K`.
+fn CheckerPtr.with_references(c: check.CheckerPtr, x: syntax.CallPtr, candidate: check.CandidatePtr) -> check.SystemPtr needs { arena.Memory } {
+    let sys = check.SystemPtr.clone_(candidate.get().sys)
+    // First those of a name that only one function has, as their types are known. They can say what the others are: a `::bar` for a `() -> L` gives the `L` by which the `::foo` for an `(L) -> K` is found.
+    let others: Vec<i64> = []
+    for i in 0..x.get().Args.len() {
+        if i >= candidate.get().params.len() || !is_reference(x.get().Args.at(i)) { continue }
+        let (t, is_known) = c.eagerRefType(syntax.LambdaPtr.expect(x.get().Args.at(i)))
+        if !is_known {
+            others.push(i)
+            continue
+        }
+        let attempt = check.SystemPtr.clone_(sys)
+        attempt.sub(t, candidate.get().params.at(i))
+        if attempt.get().ok { sys = attempt }
+    }
+    for i in others {
+        let (l, p) = (syntax.LambdaPtr.expect(x.get().Args.at(i)), candidate.get().params.at(i))
+        let fit = c.onlyRefFit(sys, l, p)
+        if fit.is_nil() { fit = c.refArgFit(sys, l, p) }
+        if fit.is_nil() { fit = c.thisRefFit(sys, l, p) }
+        if !fit.is_nil() { sys = fit }
+    }
+    sys
+}
+
+/// Whether `callee` inlines the lambda that is the argument `i` of its call
+fn inlines_lambda(callee: check.CalleePtr, i: i64) -> bool needs { arena.Memory } {
+    let f = callee.get().f
+    let source = syntax.SourceInline(f)
+    if !source.is_nil() { return check.is_marked(source.get().Inlinable, callee.paramIndex(i)) }
+    let body = copied_body(callee)
+    !body.is_nil() && check.inlinable(f, body, callee.paramIndex(i))
+}
+
+/// Marks the lambda that is the argument `i` of `x` as one that `callee` inlines, which `inlines_lambda` says, as `inlineCall` does once a function is chosen.
+fn CheckerPtr.mark_lambda_inlined(c: check.CheckerPtr, x: syntax.CallPtr, callee: check.CalleePtr, i: i64) needs { arena.Memory } {
+    let (l, f) = (syntax.LambdaPtr.expect(x.get().Args.at(i)), callee.get().f)
+    let source = syntax.SourceInline(f)
+    if source.is_nil() {
+        c.markInline(l, f, copied_body(callee), callee.paramIndex(i), arena.Table<i64, bool> {})
+    } else { c.markSourceInline(l, f, source, callee.paramIndex(i)) }
+}
+
+/// The body of the library function `callee` that a call copies, or none. If the call can't do without it, `inlineCall` reports that.
+priv fn copied_body(callee: check.CalleePtr) -> inline.BodyPtr needs { arena.Memory } {
+    check.inlineBody(callee.get().f, callee.omitted() > 0 && !callee.get().f.get().Composable) ?? inline.BodyPtr {}
+}

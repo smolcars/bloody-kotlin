@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Share results between CI runs as artifacts, which any run can read, unlike the caches of a pull request.
 
-  key TARGET FOLDER  print the name of everything that this checkout's bloody-kotlin or verify-kotlin is built from
+  key TARGET FOLDER  print the name of everything that this checkout's bloody-kotlin is built from
   get NAME FOLDER    unpack the newest artifact with this name there, or fail if there is none
   passed NAME        print the number of a run with this artifact in which every job passed, if there is one
 """

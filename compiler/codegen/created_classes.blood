@@ -1,0 +1,113 @@
+/// Copies of the classes that the code of a library's inline function creates, as kotlinc makes them: with the type arguments of the call, and named
+/// `Caller$method$$inlined$name$1`.
+///
+/// A copy can still have operations on `reified` type parameters, those of the inline function that the caller is. It keeps their markers, and a call of
+/// `needClassReification()` comes before the object's creation. So those who copy that function copy the class again, also in other modules.
+namespace codegen
+
+/// Copies the class that instruction `i` of the body creates an object of, if a copy needs one of its own.
+fn InlinerPtr.copy_created_class(r: codegen.InlinerPtr, g: codegen.GenPtr, i: i64) needs { arena.Memory } {
+    if r.get().b.get().Templates.find(i) is .Some(template) && r.copy_class(g, template) {
+        g.get().code.call_method(jvm.INVOKESTATIC, "kotlin/jvm/internal/Intrinsics", "needClassReification", "()V")
+    }
+    // kotlinc copies a public inline function into other modules with the classes that it creates, so they must be of this module.
+    if r.get().b.get().Copies.find(i) is .Some(template) && g.get().publicInline && !r.get().renamed.has(template.get().Name) { let _ = r.copy_class(g, template) }
+}
+
+/// Writes the copy of a class. Gives whether it still has operations on `reified` type parameters.
+priv fn InlinerPtr.copy_class(r: codegen.InlinerPtr, g: codegen.GenPtr, template: inline.TemplatePtr) -> bool needs { arena.Memory } {
+    let prefix = r.copied_class_prefix(g).view()
+    let name = lasting([prefix, "$$", "${g.next_number(prefix)}"])
+    for param in template.Params().view() { g.add_array_argument(param) }
+    let used = r.calls_of_template(g, template, r.get().reified)
+    let a = g.template_arguments(r.get().reified, used)
+    let keeps_markers = template.Reifiable(a.classes, a.open)
+    let made = try template.instantiate(name, a.classes, a.open, a.signatures, a.names, a.checked, r.get().renamed)
+    if made is .Err(_) && keeps_markers {
+        // We can't keep the markers of this class. So it has the erased types, and further copies don't get their own.
+        keeps_markers = false
+        let no_open = arena.Table<arena.Bytes, bool> {}
+        made = try template.instantiate(name, without_parameters(a.classes), no_open, a.signatures, a.names, a.checked, r.get().renamed)
+    }
+    match made {
+        .Ok(copies) => {
+            let place = CopiedClass { calls: used, ..g.copied_class([]) }.place(g)
+            for i in 0..copies.len() {
+                let copy = if i == 0 { template.created_in(copies.at(i), place.class, place.method, place.descriptor) } else { copies.at(i) }
+                g.get().shared.set_extra(g.get().shared.get().extra.with(codegen.Output { Name: copy.Name, Bytes: g.with_helpers(copy) }))
+            }
+        }
+        .Err(problem) => rt.panic(problem.text)
+    }
+    if r.get().renamed.is_nil() { r.set_renamed(arena.Table.new<arena.Bytes, arena.Bytes>()) }
+    for (old, new) in template.names_of_copies(name) { r.get().renamed.set(old, new) }
+    // Copies of the class around create copies of this one.
+    if keeps_markers && !g.get().reifiedUse.is_nil() { g.get().reifiedUse.set(true) }
+    keeps_markers
+}
+
+/// What the copy of a class knows about the type arguments of the call, by the names of the type parameters.
+priv struct TemplateArguments {
+    /// The classes, or `?S`. For a nullable type argument a `?` follows: a test for it is true for null.
+    classes: arena.Table<arena.Bytes, arena.Bytes>
+    /// The names of those that can't be null, for the messages of casts to them.
+    names: arena.Table<arena.Bytes, arena.Bytes>
+    /// The generic signatures. A `reified` type parameter that stays one has none.
+    signatures: Vec<inline.NamedSignature>
+    /// Those that have a `reified` type parameter in them.
+    open: arena.Table<arena.Bytes, bool>
+    /// Those whose values `TypeIntrinsics` tests.
+    checked: arena.Table<arena.Bytes, bool>
+}
+
+/// `used` are the calls around that the copy is made for too (see `calls_of_template`).
+priv fn GenPtr.template_arguments(g: codegen.GenPtr, known: arena.Table<arena.Bytes, arena.Bytes>, used: arena.Table<codegen.SrcInlinePtr, bool>) -> TemplateArguments needs { arena.Memory } {
+    let a = TemplateArguments {
+        classes: arena.Table.new<arena.Bytes, arena.Bytes>(), names: arena.Table.new<arena.Bytes, arena.Bytes>(),
+        signatures: g.template_signatures(known, used), open: arena.Table.new<arena.Bytes, bool>(), checked: arena.Table.new<arena.Bytes, bool>(),
+    }
+    a.classes.set_all(known)
+    let walk = g.get().reifiedTypes.walk()
+    while walk.next() is .Some((param, argument)) {
+        if known.find(param) is .Some(class) && !class.view().starts_with("?") {
+            if argument.is_nullable && !class.view().ends_with("?") { a.classes.set(param, lasting([class.view(), "?"])) }
+            if !types.MayBeNull(argument) { a.names.set(param, kotlinName(argument)) }
+        }
+        if g.reifiedIn(argument) { a.open.set(param, true) }
+        if intrinsicType(argument) { a.checked.set(param, true) }
+    }
+    a
+}
+
+/// The classes with `Object` for the type parameters among them.
+priv fn without_parameters(classes: arena.Table<arena.Bytes, arena.Bytes>) -> arena.Table<arena.Bytes, arena.Bytes> needs { arena.Memory } {
+    let erased = arena.Table.new<arena.Bytes, arena.Bytes>()
+    let walk = classes.walk()
+    while walk.next() is .Some((param, class)) { erased.set(param, if class.view().starts_with("?") { arena.text("java/lang/Object") } else { class }) }
+    erased
+}
+
+/// The class file of a copy with the methods that its code calls for operations that don't fit in place of the marked instructions. Their constants come
+/// behind the copy's.
+priv fn GenPtr.with_helpers(g: codegen.GenPtr, copy: inline.Instance) -> arena.Row<u8> needs { arena.Memory } {
+    if copy.Helpers.len() == 0 { return copy.Data }
+    let file = g.newClass(jvm.ACC_PUBLIC | jvm.ACC_FINAL | jvm.ACC_SUPER, copy.Name, arena.text("java/lang/Object"))
+    file.Pool().StartAt(copy.Constants())
+    let own = codegen.GenPtr.new_(codegen.Gen { file: g.get().file, cls: file, owner: g.thisClass(), shared: g.get().shared, noLines: 1 })
+    for h in copy.Helpers.view() {
+        let argument = g.get().reifiedTypes.get(h.Param)
+        if h.Nullable { argument = argument.Nullable() }
+        let _ = own.begin_in(file, jvm.ACC_PRIVATE | jvm.ACC_STATIC | jvm.ACC_SYNTHETIC, h.Name.view(), h.Desc.view())
+        if h.Kind == MARKS_ENUM {
+            own.enum_entries(argument)
+        } else if h.Kind == MARKS_TYPE {
+            own.type_of_type(argument)
+        } else {
+            own.local(jvm.ALOAD, own.new_local("Ljava/lang/Object;"))
+            own.write_operation(h.Kind, argument, g.get().reified.get(h.Param))
+        }
+        own.op(if h.Kind == MARKS_TEST { jvm.IRETURN } else { jvm.ARETURN })
+        own.check()
+    }
+    copy.AddHelpers(file.Bytes(), file.Pool().Size())
+}

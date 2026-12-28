@@ -1,3 +1,4 @@
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -7,7 +8,6 @@ import unittest
 from unittest import mock
 
 import ci_store
-import compare_records
 import record_outputs
 
 # Copies each source to a class, as the compiler or its server. It names the sources, as messages do.
@@ -47,7 +47,7 @@ class Records(unittest.TestCase):
         self.tmp = self.root / "tmp"
         self.tmp.mkdir()
 
-    def record(self, name, programs, serve=True, byte="a", message="m", done=True):
+    def record(self, name, programs, serve=True, byte="a", message="m"):
         """Compile the programs with a fake compiler and return their record."""
         compiler = self.root / f"{name}-compiler"
         compiler.write_text(FAKE.format(python=sys.executable, byte=byte, message=message))
@@ -66,19 +66,36 @@ class Records(unittest.TestCase):
             runs = [(["-serve"], "".join(json.dumps(line) + "\n" for line in lines))] if serve else [(line, None) for line in lines]
             for args, given in runs:
                 self.answers.append(subprocess.run([*command, *args], input=given, capture_output=True, text=True))
-        if done:
-            (folder / "box.done").touch()
         return folder
 
-    def compare(self, old, new):
-        return compare_records.compare(compare_records.Record(old), compare_records.Record(new), ("main", "this"), self.root / "details")
+    def results(self, folder):
+        """What the compiles gave, with the content of their files and without what they cost."""
+        found = []
+        for file in folder.glob("*.jsonl"):
+            data = file.with_suffix(".bin").read_text()
+            for row in map(json.loads, file.read_text().splitlines()):
+                if "code" in row:
+                    files = {name: data[start:start + size] for name, (_, start, size) in row["files"].items()}
+                    # Only these decide whether two files are the same.
+                    self.assertEqual({name: sha for name, (sha, *_) in row["files"].items()},
+                                     {name: hashlib.sha256(text.encode()).hexdigest() for name, text in files.items()})
+                    found.append((str(row["code"]), row["out"], row["err"], files, row["id"]))
+        return sorted(found, key=str)
 
-    def test_equal_builds_are_identical_in_other_folders(self):
+    def test_equal_builds_give_the_same_in_other_folders(self):
         for serve in (True, False):
             with self.subTest(serve=serve):
                 programs = ["byte", "refuse", "byte"]
-                line, _ = self.compare(self.record(f"old{serve}", programs, serve), self.record(f"new{serve}", programs, serve))
-                self.assertIn("identical: 3 compiles", line)
+                old, new = (self.results(self.record(f"{name}{serve}", programs, serve)) for name in ("old", "new"))
+                self.assertEqual(len(old), 3)
+                self.assertEqual(old, new)
+
+    def test_records_each_kind_of_result(self):
+        # A server ends at the crash, so compile each on its own.
+        accepted, refused, crashed = self.results(self.record("each", ["byte", "refuse", "crash"], False, byte="b", message="n"))
+        self.assertEqual(accepted[:4], ("0", "", "\n", {"Main.class": "b"}))
+        self.assertRegex(refused[2], r"^\$TMP/\S+/Main\.kt:1:1: n\n$")
+        self.assertEqual(crashed[:4], ("1", "", "panic: b\n", {}))
 
     def test_passes_on_what_the_compiler_answers(self):
         self.record("one", ["refuse"], serve=False)
@@ -98,40 +115,6 @@ class Records(unittest.TestCase):
         self.assertEqual(json.loads(self.answers[0].stdout), dict(code=0, out="", exit=True))
         self.assertEqual(len(next(record.glob("*.jsonl")).read_text().splitlines()), 2)
 
-    def test_shows_each_kind_of_difference(self):
-        programs = ["byte", "refuse", "crash byte", "same"]
-        # A server ends at the crash, so compile each on its own.
-        line, report = self.compare(self.record("old", programs, False), self.record("new", programs, False, byte="refuse", message="n"))
-        self.assertIn("3 of 4 compiles differ", line)
-        for text in ("refused now | 1", "other messages | 2", "+$TMP/", ":1:1: n", "+panic: refuse"):
-            self.assertIn(text, report)
-        line, report = self.compare(self.root / "old", self.record("newer", programs, False, byte="b"))
-        self.assertIn("other class files | 1", report)
-        kept = [p for p in (self.root / "details").rglob("Main.class") if p.read_text() == "b"]
-        self.assertEqual(len(kept), 1)
-
-    def test_a_changed_program_is_no_difference_but_named(self):
-        line, report = self.compare(self.record("old", ["one", "two"]), self.record("new", ["one", "three", "four"]))
-        self.assertIn("identical: 1 compiles", line)
-        self.assertIn("1 only in main, 2 only in this", line)
-        self.assertIn("Compiled only with main, because the program is new or changed: 1", report)
-        self.assertIn("Compiled only with this, because the program is new or changed: 2", report)
-
-    def test_an_unfinished_suite_is_never_identical(self):
-        line, _ = self.compare(self.record("old", ["one"]), self.record("new", ["one"], done=False))
-        self.assertTrue(line.startswith("nothing was compared. NOT COMPARED"))
-
-    def test_a_killed_compile_is_a_difference(self):
-        old, new = self.record("old", ["one", "two"]), self.record("new", ["one", "two"])
-        rows = next(new.glob("*.jsonl"))
-        rows.write_text("".join(rows.read_text().splitlines(keepends=True)[:3]))
-        line, report = self.compare(old, new)
-        self.assertIn("1 of 2 compiles differ", line)
-        self.assertIn("exit code 0 -> didn't finish", report)
-        line, _ = self.compare(new, new)
-        self.assertIn("identical: 1 compiles", line)
-        self.assertIn("1 took too long on both sides", line)
-
     def test_an_invalid_answer_is_recorded(self):
         record = self.record("old", ["byte"], byte="b")
         broken = self.root / "broken-compiler"
@@ -141,18 +124,7 @@ class Records(unittest.TestCase):
         done = subprocess.run([sys.executable, record_outputs.__file__, "--stand-in", broken, record, "box", self.tmp, "-serve"],
                               input=args, capture_output=True, text=True)
         self.assertEqual(done.stdout, "nonsense\n")
-        codes = [row[0]["code"] for row in compare_records.Record(record).programs.values()]
-        self.assertEqual(codes, [0, "no valid answer"])
-
-    def test_warns_when_a_suite_gets_twice_as_slow_or_big(self):
-        folders = [self.record(name, ["one"]) for name in ("old", "new", "alike")]
-        for folder, cpu, peak in zip(folders, (10, 21, 14), (300, 700, 400)):
-            file = next(folder.glob("*.jsonl"))
-            file.write_text(json.dumps(dict(json.loads(file.read_text().splitlines()[1]), cpu=cpu, peak=peak)) + "\n")
-        report = self.compare(folders[0], folders[1])[1]
-        self.assertIn("box took 21 s of processor time instead of 10 s", report)
-        self.assertIn("box took up to 700 MB of memory instead of 300 MB", report)
-        self.assertNotIn("Warning", self.compare(folders[0], folders[2])[1])
+        self.assertEqual([code for code, *_ in self.results(record)], ["0", "no valid answer"])
 
     def test_leaves_out_only_the_random_part_of_a_name(self):
         clean = lambda text: record_outputs.without_temporary_names(text, "/w/tmp")

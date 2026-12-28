@@ -3,7 +3,7 @@
 
 The programs are tests/cases, those of compare_programs.py and compare_generated.py, and JetBrains' two suites. Each suite
 passes or fails as it does without a record. The record in FOLDER has the exit code, the messages and
-the class files of every compile. Compare two of them with tools/compare_records.py.
+the class files of every compile. Compare two of them with `proof compare-records`.
 
 For a build from another commit, --compiler takes it and --any-result ignores what it gets wrong.
 """
@@ -19,10 +19,9 @@ import sys
 import tempfile
 import time
 
-from apps.artifacts import COMPILER, ROOT, digest, git, verified_origin, workspace
+from apps.artifacts import COMPILER, ROOT, digest, git, test_environment, verified_origin, workspace
 from compare_kotlin import BASELINE, REPORTS, compare_reports, pinned_inputs, run_suite
 from compare_outputs import destination, read_tree, text
-from compare_packages import test_environment
 from compare_programs import CHECKS, PROGRAMS
 
 TOOLS = Path(__file__).resolve().parent
@@ -30,6 +29,8 @@ TOOLS = Path(__file__).resolve().parent
 ENDS = {"cases": r"\d+ of \d+ cases match$", "programs": r"\d+ of \d+ programs are right$",
         "generated": r"\d+ programs in .* known ones changed\.$"}
 SUITES = (*ENDS, "box", "diagnostics")
+# How many programs run at a time. CI sets it to the number of processors.
+JOBS = int(os.environ.get("BLOODY_KOTLIN_JOBS", 4))
 
 
 def format_key(commit):
@@ -180,7 +181,7 @@ def stand_in(binary, folder, suite, tmp, *args):
 def run_tool(suite, proxy, env):
     """Run one of our comparisons. Return whether it passed."""
     end = ""
-    command = [sys.executable, TOOLS / f"compare_{suite}.py", "--compiler", proxy]
+    command = [sys.executable, TOOLS / f"compare_{suite}.py", "--compiler", proxy, "-j", str(JOBS)]
     with subprocess.Popen(command, env=env, stdout=subprocess.PIPE, text=True) as tool:
         for line in tool.stdout:
             end = line.rstrip("\n")
@@ -229,7 +230,7 @@ def main():
                 out = folder / "reports"
                 out.mkdir(exist_ok=True)
                 kotlin, lib = pinned_inputs(Path(os.environ["KOTLIN_SOURCE"]), env)
-                run_suite(suite, proxy, env, lib, kotlin, Path(scratch), out)
+                run_suite(suite, proxy, env, lib, kotlin, Path(scratch), out, JOBS)
                 try:
                     compare_reports(BASELINE, out, [name for name in REPORTS if name.startswith(suite)])
                     passed = True

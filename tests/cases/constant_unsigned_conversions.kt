@@ -1,0 +1,30 @@
+// The compiler computes these constants. The function hides the values from it.
+const val C0 = 18446744073709551615u.toDouble()
+const val C1 = 18446744073709551615u.toFloat()
+const val C2 = 4294967295u.toFloat()
+const val C3 = 9223372586610589697u.toFloat()
+const val C4 = 10000000000.0.toUInt()
+const val C5 = (-5.0).toULong()
+const val C6 = 15000000000000000000.0.toULong()
+const val C7 = (0.0 / 0.0).toUInt()
+const val C8 = 2.5f.toUInt()
+const val C9 = 200u.toUByte().toInt()
+const val C10 = (-1).toUShort()
+const val C11 = 300.toUByte()
+
+fun <T> of(value: T): T = listOf(value).first()
+
+fun main() {
+    println("$C0 ${of(18446744073709551615u).toDouble() == C0}")
+    println("$C1 ${of(18446744073709551615u).toFloat() == C1}")
+    println("$C2 ${of(4294967295u).toFloat() == C2}")
+    println("$C3 ${of(9223372586610589697u).toFloat() == C3}")
+    println("$C4 ${of(10000000000.0).toUInt() == C4}")
+    println("$C5 ${of(-5.0).toULong() == C5}")
+    println("$C6 ${of(15000000000000000000.0).toULong() == C6}")
+    println("$C7 ${of(0.0 / 0.0).toUInt() == C7}")
+    println("$C8 ${of(2.5f).toUInt() == C8}")
+    println("$C9 ${of(200u.toUByte()).toInt() == C9}")
+    println("$C10 ${of(-1).toUShort() == C10}")
+    println("$C11 ${of(300).toUByte() == C11}")
+}

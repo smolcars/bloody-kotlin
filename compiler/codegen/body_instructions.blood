@@ -1,0 +1,209 @@
+/// The instructions of a library's inline function in its copy. They use locals of the caller's method and jump to labels of the copy.
+namespace codegen
+
+/// Copies instruction `i` of the body.
+fn InlinerPtr.copy_instruction(r: codegen.InlinerPtr, g: codegen.GenPtr, i: i64) needs { arena.Memory } {
+    // After a lambda that doesn't complete normally.
+    if !g.get().code.Reachable() { return }
+    if r.get().b.get().Fakes.get(i) {
+        if g.in_suspend_code() { return g.currentContinuation() }
+        // It stays a placeholder in a copy that is copied in turn.
+        g.mark(3)
+    }
+    if r.creates_copy(g, i) { return }
+    r.copy_created_class(g, i)
+    if r.copy_reified(g, i) { return }
+    r.copy_plain(g, i, r.get().b.get().Insns.at(i))
+}
+
+/// Copies an instruction that doesn't depend on the call's lambdas and type arguments, except for a method call.
+priv fn InlinerPtr.copy_plain(r: codegen.InlinerPtr, g: codegen.GenPtr, i: i64, ins: classfile.Insn) needs { arena.Memory } {
+    let (code, op) = (g.get().code, ins.Op)
+    if op == jvm.BIPUSH || op == jvm.SIPUSH {
+        g.int(ins.Int.to_i32())
+    } else if op == jvm.LDC {
+        g.copy_constant(ins)
+    } else if op == jvm.ALOAD {
+        r.copy_load(g, i, ins.Local)
+    } else if jvm.ILOAD <= op && op <= jvm.DLOAD {
+        g.local(op, r.local(ins.Local, NUMBER_KINDS[(op - jvm.ILOAD).to_u64()]))
+    } else if op == jvm.ASTORE {
+        let value = code.StackTop()
+        if value.Tag() == UNINITIALIZED { rt.panic(arena.text("inlined code stores an object under construction")) }
+        r.get().refs.set(ins.Local, value)
+        g.local(op, r.local(ins.Local, 'A'))
+    } else if jvm.ISTORE <= op && op <= jvm.DSTORE {
+        g.local(op, r.local(ins.Local, NUMBER_KINDS[(op - jvm.ISTORE).to_u64()]))
+    } else if op == jvm.IINC {
+        code.Iinc(r.local(ins.Local, 'I'), ins.Int)
+    } else if jvm.IFEQ <= op && op <= jvm.IF_ACMPNE || op == jvm.GOTO || op == jvm.IFNULL || op == jvm.IFNONNULL {
+        code.Jump(op, r.label(ins.Target))
+    } else if op == jvm.TABLESWITCH || op == jvm.LOOKUPSWITCH {
+        let targets = arena.Row.of<classfile.LabelPtr>([r.label(target) for target in ins.Targets.view()])
+        let otherwise = r.label(ins.Target)
+        if op == jvm.TABLESWITCH { code.TableSwitch(ins.Keys.at(0), otherwise, targets) } else { code.LookupSwitch(otherwise, ins.Keys, targets) }
+    } else if jvm.IRETURN <= op && op <= jvm.RETURN {
+        r.copy_return(g, i, op)
+    } else if jvm.GETSTATIC <= op && op <= jvm.PUTFIELD {
+        code.use_field(op, r.copied_class(r.get().b.Owner(ins.Owner)).view(), ins.Name.view(), r.copied_descriptor(ins.Desc).view())
+    } else if jvm.INVOKEVIRTUAL <= op && op <= jvm.INVOKEINTERFACE {
+        r.copy_call(g, i, ins)
+    } else if op == jvm.INVOKEDYNAMIC {
+        r.copy_dynamic_call(g, ins)
+    } else if op == jvm.NEW {
+        code.New(r.copied_class(ins.Class))
+    } else if op == jvm.NEWARRAY {
+        code.NewArray(ins.Int.to_u8())
+    } else if op == jvm.ANEWARRAY {
+        code.ANewArray(r.copied_class(ins.Class))
+    } else if op == jvm.CHECKCAST {
+        code.Checkcast(r.copied_class(ins.Class))
+    } else if op == jvm.INSTANCEOF {
+        code.InstanceOf(r.copied_class(ins.Class))
+    } else if op == jvm.MULTIANEWARRAY {
+        code.MultiANewArray(r.copied_class(ins.Class), ins.Int)
+    } else {
+        g.op(op)
+    }
+}
+
+/// The kinds of locals that `iload` to `dload` and `istore` to `dstore` use, in that order.
+priv const NUMBER_KINDS: [u8; 4] = ['I', 'J', 'F', 'D']
+
+priv fn GenPtr.copy_constant(g: codegen.GenPtr, ins: classfile.Insn) needs { arena.Memory } {
+    match ins.Const {
+        classfile.ConstInt => g.int(ins.Int.to_i32())
+        classfile.ConstFloat => g.get().code.Fconst(ins.Float.to_f32())
+        classfile.ConstLong => g.get().code.Lconst(ins.Int)
+        classfile.ConstDouble => g.get().code.Dconst(ins.Float)
+        classfile.ConstString => g.text(ins.Str.view())
+        classfile.ConstClass => g.get().code.push_class(ins.Class.view())
+        _ => {}
+    }
+}
+
+/// Loads an object from the copy's local for `slot`. The verifier knows only that the local has an object, so a cast to the class follows that the body's
+/// frames have.
+priv fn InlinerPtr.copy_load(r: codegen.InlinerPtr, g: codegen.GenPtr, i: i64, slot: i64) needs { arena.Memory } {
+    let held = r.get().refs.get(slot)
+    if held.Tag() == NULL { return g.op(jvm.ACONST_NULL) }
+    g.local(jvm.ALOAD, r.local(slot, 'A'))
+    if held.Tag() != OBJECT || held.Class().is("java/lang/Object") || r.get().typed.get(slot) { return }
+    if !is_checked_parameter(r.get().b.get().Insns, i) && !is_serializers_module(r.get().b.get().Insns, i) { g.cast(r.copied_class(held.Class()).view()) }
+}
+
+/// Whether load `i` is of a parameter that `Intrinsics.checkNotNullParameter` checks next. kotlinc's inliner wants the load right in front of the
+/// parameter's name, where it removes the checks of lambdas.
+priv fn is_checked_parameter(insns: arena.Row<classfile.Insn>, i: i64) -> bool needs { arena.Memory } {
+    if i + 2 >= insns.len() { return false }
+    let (name, call) = (insns.at(i + 1), insns.at(i + 2))
+    if name.Op != jvm.LDC || name.Const != classfile.ConstString || call.Op != jvm.INVOKESTATIC || !call.Owner.is("kotlin/jvm/internal/Intrinsics") { return false }
+    call.Name.is("checkNotNullParameter") || call.Name.is("checkParameterIsNotNull")
+}
+
+/// Whether load `i` is of the module that kotlinc's serialization plugin loads behind the marker of `serializer<T>()` on a module. The plugin finds the
+/// instructions behind the marker by their places, so no cast can follow. The module was stored just before.
+priv fn is_serializers_module(insns: arena.Row<classfile.Insn>, i: i64) -> bool needs { arena.Memory } {
+    if i == 0 { return false }
+    let before = insns.at(i - 1)
+    before.Op == jvm.INVOKESTATIC && before.Owner.is("kotlin/jvm/internal/MagicApiIntrinsics") && before.Name.is("voidMagicApiCall")
+}
+
+/// Copies a return: it leaves only the result on the stack, and jumps to the end of the copy unless that comes next.
+priv fn InlinerPtr.copy_return(r: codegen.InlinerPtr, g: codegen.GenPtr, i: i64, op: u8) needs { arena.Memory } {
+    let (code, depth) = (g.get().code, r.get().prefix.len())
+    if op == jvm.RETURN {
+        code.PopTo(depth)
+    } else if code.Depth() > depth + 1 {
+        let descriptor = descriptor_on_stack(code.StackTop())
+        let result = g.new_local(descriptor.view())
+        g.local(storeOpOf(descriptor), result)
+        code.PopTo(depth)
+        g.load_as(descriptor.view(), result)
+    }
+    if i < r.get().b.get().Insns.len() - 1 { code.Jump(jvm.GOTO, r.get().end) }
+}
+
+/// Copies a string concatenation: the body has no other calls of this kind. The class gets the same bootstrap method.
+priv fn InlinerPtr.copy_dynamic_call(r: codegen.InlinerPtr, g: codegen.GenPtr, ins: classfile.Insn) needs { arena.Memory } {
+    let (method, pool) = (ins.Bootstrap, g.get().cls.Pool())
+    let owned = if method.get().Iface {
+        pool.InterfaceMethod(method.get().Owner, method.get().Name, method.get().Desc)
+    } else {
+        pool.Method(method.get().Owner, method.get().Name, method.get().Desc)
+    }
+    let args = arena.Row<u16> {}
+    for a in method.get().Args.view() {
+        args.push(match a.Kind {
+            classfile.ConstInt => pool.Int(a.Int.to_i32())
+            classfile.ConstFloat => pool.Float(a.Float.to_f32())
+            classfile.ConstLong => pool.Long(a.Int)
+            classfile.ConstDouble => pool.Double(a.Float)
+            classfile.ConstString => pool.String(a.Str)
+            classfile.ConstClass => pool.Class(r.copied_class(a.Str))
+            _ => {
+                rt.panic(arena.text("invokedynamic with a method handle or method type argument"))
+                0
+            }
+        })
+    }
+    g.get().code.InvokeDynamic(pool.Bootstrap(pool.MethodHandle(method.get().Kind, owned), args), ins.Name, r.copied_descriptor(ins.Desc))
+}
+
+/// Copies a method call. In place of a call of a lambda that the copy inlines comes the lambda's code, and in place of one of a private method the
+/// method's.
+priv fn InlinerPtr.copy_call(r: codegen.InlinerPtr, g: codegen.GenPtr, i: i64, ins: classfile.Insn) needs { arena.Memory } {
+    let code = g.get().code
+    if r.get().late.find(i) is .Some(created_at) {
+        let (args, _) = code.SpillAbove(code.Depth() - classfile.DescParams(ins.Desc).len())
+        r.copy_instruction(g, created_at)
+        r.copy_instruction(g, created_at + 1)
+        code.Unspill(args)
+    }
+    if r.get().b.get().Calls.find(i) is .Some(method) {
+        let kept = r.keep(g, i)
+        g.inline(method, syntax.CallPtr {})
+        return r.restore(g, kept)
+    }
+    if r.get().invokes.find(i) is .Some(lambda) { return r.copy_lambda(g, i, ins.Off, lambda) }
+    let (owner, descriptor) = (r.copied_class(r.get().b.Owner(ins.Owner)), r.copied_descriptor(ins.Desc))
+    if ins.Op == jvm.INVOKEINTERFACE || ins.Iface && ins.Op != jvm.INVOKEVIRTUAL {
+        code.call_interface(ins.Op, owner.view(), ins.Name.view(), descriptor.view())
+    } else {
+        code.call_method(ins.Op, owner.view(), ins.Name.view(), descriptor.view())
+    }
+}
+
+/// Puts the code of a lambda in place of its call, which is instruction `i` at offset `at`.
+priv fn InlinerPtr.copy_lambda(r: codegen.InlinerPtr, g: codegen.GenPtr, i: i64, at: i64, lambda: syntax.LambdaPtr) needs { arena.Memory } {
+    // The call passes a continuation behind the arguments. The lambda uses the caller's state machine.
+    if lambda.get().Suspend { g.op(jvm.POP) }
+    let tries = g.get().tries.len()
+    r.enter_finally_blocks(g, at)
+    let line = g.get().code.LastLine()
+    let kept = r.keep(g, i)
+    let owner = r.get().owners.get(lambda)
+    if owner.is_nil() {
+        g.inlineLambda(lambda)
+    } else {
+        // It was passed on: it is code of that copy's caller.
+        g.as_caller(owner, lambda, r.get().passedBy.get(lambda), { => g.inlineLambda(lambda) })
+    }
+    r.restore(g, kept)
+    if g.get().libLine > 0 { g.get().code.Line(line) }
+    g.set_tries(g.get().tries.sub(0, tries))
+}
+
+/// The class that the copy uses for the class `name` in the body.
+fn InlinerPtr.copied_class(r: codegen.InlinerPtr, name: arena.Bytes) -> arena.Bytes needs { arena.Memory } {
+    if name.view().starts_with("[") { r.copied_descriptor(name) } else { r.get().renamed.find(name) ?? name }
+}
+
+/// The descriptor that the copy uses.
+priv fn InlinerPtr.copied_descriptor(r: codegen.InlinerPtr, descriptor: arena.Bytes) -> arena.Bytes needs { arena.Memory } {
+    let copied = descriptor
+    for name in r.get().renamed.keys().view() {
+        copied = copied.replace_all(lasting(["L", name.view(), ";"]), lasting(["L", r.get().renamed.get(name).view(), ";"]))
+    }
+    copied
+}

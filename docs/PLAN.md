@@ -134,11 +134,11 @@ package. CI fails when a package gets more of them, unless others lose as many.
 4. [ ] Native nodes: a tree holds `syntax.Node` values, not `rt.Iface` with a type number.
    - [x] `node(x).Type()`, `.Pos()` and `.set_Type(t)` match on the kind of node, in
      [expression.blood](../compiler/syntax/expression.blood). `m_Type`, `m_Pos` and `m_SetType` are gone.
-   - [x] `as_node()`, `narrow()`, `expect()` and `syntax.node(x)` are all that reads or writes a node's type number,
-     except where trees are copied by reflection.
+   - [x] `as_node()`, `narrow()`, `expect()` and `syntax.node(x)` are all that reads or writes a node's type number.
    - [x] `syntax.Node`, a type for nodes, in the trees, the tables and all packages. It is still laid out as `rt.Iface`,
-     because reflection copies and walks trees. `Node.of(x)` and `.any()` go from one to the other.
-   - [ ] Copy and walk trees by the kind of node, without reflection.
+     because symbols, tables and messages hold nodes as one. `Node.of(x)` and `.any()` go from one to the other.
+   - [x] Copy and walk trees by the kind of node, without reflection. [parts.blood](../compiler/syntax/parts.blood) lists
+     what each kind of record holds.
    - [ ] The enum itself, 8 bytes, replaces it. The type numbers of nodes go.
 5. [ ] Turn the package variables into Blood constants. That removes the
    startup data. The heap's layout depends on it.

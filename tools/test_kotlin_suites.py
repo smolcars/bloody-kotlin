@@ -197,15 +197,15 @@ class Running(unittest.TestCase):
     def test_verdicts(self):
         bad, good = "val a = <!TYPE_MISMATCH!>1<!>", "val a = 1"
         results = self.run_all(f"{bad} // say error TYPE_MISMATCH m\n", f"{good} // say error TYPE_MISMATCH m\n", good, bad, f"{bad}\n// say error X m\n",
-                               "val a = 1 // print panic: index\n", "val a = 1 // die\n", f"{bad} // say error - x is not supported\n", "val a = 1 // print no space left\n", "// IGNORE_FIR_DIAGNOSTICS\n")
+                               "val a = 1 // print kc: internal compiler error: index\n", "val a = 1 // print code generation failed: runtime error: index\n", "val a = 1 // die\n", f"{bad} // say error - x is not supported\n", "val a = 1 // print no space left\n", "// IGNORE_FIR_DIAGNOSTICS\n")
         self.assertEqual([(r.category, r.key) for r in results],
                          [("rejects invalid", "on an expected line"), ("rejects valid", "TYPE_MISMATCH"), ("accepts valid", ""), ("accepts invalid", "TYPE_MISMATCH"),
-                          ("rejects invalid", "elsewhere"), ("crash", "panic: index"), ("crash", "out of memory\n"), ("parse/unsupported", "checker"),
+                          ("rejects invalid", "elsewhere"), ("crash", "kc: internal compiler error: index"), ("crash", "code generation failed: runtime error: index"), ("crash", "out of memory\n"), ("parse/unsupported", "checker"),
                           ("accepts valid", ""), ("skip", "IGNORE_FIR_DIAGNOSTICS")])
         # Each server left after its answer.
         pids = [pid for pid, _ in self.args()]
         self.assertEqual(len(set(pids)), len(pids))
-        self.assertEqual(results[8].detail, "no space left")
+        self.assertEqual(results[9].detail, "no space left")
 
     def test_time_limit(self):
         with patch.object(kotlin_suites, "COMPILE_SECONDS", 0.5):

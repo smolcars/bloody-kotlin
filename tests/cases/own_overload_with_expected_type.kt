@@ -21,6 +21,7 @@ fun lambdas(yes: Boolean, cached: MutableList<Any>?) {
     kotlin.io.println(shown(listOf(if (yes) mutableListOf("argument") else mutableListOf("no"))))
     with((if (yes) mutableListOf("not null") else mutableListOf("no"))!!) { kotlin.io.println("library") }
     with(Box()["index"]) { kotlin.io.println("library") }
+    with(mutableListOf("not null twice")!!!!) { kotlin.io.println("library") }
     with(Box().."range") { kotlin.io.println("library") }
     with(if (yes) Box() + "plus" else mutableListOf("no")) { kotlin.io.println("library") }
     with((Box() + "plus not null")!!) { kotlin.io.println("library") }

@@ -1,5 +1,5 @@
 // FILE: a.kt
-// The declarations that testdata/inferredvis/b.kt infers the types of.
+// The declarations that b.kt infers the types of.
 package a
 
 private interface P

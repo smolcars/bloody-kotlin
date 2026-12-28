@@ -25,6 +25,7 @@ fun test() {
 // CASE: object type param bounds
 // NAMES:
 // OTHER COLUMNS: Main.kt:6:24
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 class F
 class Box<X : Number>
 fun <R> g() {
@@ -57,6 +58,7 @@ fun test() {
 // CASE: an empty intersection of a call whose other type argument isn't inferred
 // NAMES:
 // OTHER COLUMNS: Main.kt:4:26
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 class In<in K>()
 fun <T, R : Comparable<R>, K> Iterable<T>.maxOf(selector: (T) -> R, vararg x: In<K>) {}
 fun bar() {
@@ -83,6 +85,7 @@ fun <E> foo(y: Any) {
 // CASE: useless elvis on error type arguments
 // NAMES:
 // OTHER COLUMNS: Main.kt:2:12 Main.kt:4:11
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 class P<A>(val a: A)
 fun f() = P(unresolved)!!
 fun g() = [unresolved] ?: 1

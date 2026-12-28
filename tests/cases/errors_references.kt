@@ -254,6 +254,7 @@ fun f() {
 // CASE: a less visible class on the left of a reference in an inline function
 // NAMES:
 // OTHER COLUMNS: Main.kt:14:11 Main.kt:6:7 Main.kt:7:7
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 private class PC {
     fun f() {}
     val p = 1
@@ -614,6 +615,7 @@ fun test() {
 // CASE: references to contextual declarations
 // NAMES: -XXLanguage:+CallableReferencesToContextual
 // OTHER COLUMNS: Main.kt:18:14
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 class Logger
 class Other
 context(logger: Logger) fun info(s: String) { }

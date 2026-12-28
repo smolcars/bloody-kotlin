@@ -1,6 +1,7 @@
 // CASE: builder out capture arg
 // NAMES:
 // OTHER COLUMNS: Main.kt:7:30 Main.kt:8:30
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 class Inv<T>
 interface TI<R> { fun emit(r: R); fun getOut(): Inv<out R> }
 fun <R> build(block: TI<R>.() -> Unit): R = TODO()

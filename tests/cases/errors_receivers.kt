@@ -202,6 +202,7 @@ fun f(x: Any, y: Boolean) {
 // ONLY OURS: Main.kt:8:15: CANNOT_INFER_PARAMETER_TYPE
 // ONLY JETBRAINS: Main.kt:13:18: UNRESOLVED_REFERENCE
 // OTHER COLUMNS: Main.kt:9:7
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 class Controller<K>
 fun <T1> generate1(lambda: T1.(Controller<T1>) -> Unit): T1 = TODO()
 fun consume(f: Controller<String>) {}
@@ -610,6 +611,7 @@ fun <T : String?> T.foo() {
 // CASE: nullable receiver of a primitive without the property
 // NAMES:
 // OTHER COLUMNS: Main.kt:3:7
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 fun v(x: Int?, c: Char?) {
     x.length
     c.code
@@ -756,4 +758,23 @@ fun test(c: Boolean, v: Unresolved) {
     t.foo
     val f = { when (c) { true -> zz; false -> zz } }
     f().foo
+}
+// CASE: the wording of a scope violation
+// REJECT: cannot be called in this context with an implicit receiver: use an explicit receiver if necessary
+@DslMarker annotation class Scoped
+
+@Scoped class Outer { fun a() = 1; val p = 1 }
+@Scoped class Inner { fun b() = 2 }
+fun outer(f: Outer.() -> Unit) {}
+fun inner(f: Inner.() -> Unit) {}
+
+fun use() {
+    outer {
+        inner {
+            b()
+            a()
+            p
+            this@outer.a()
+        }
+    }
 }

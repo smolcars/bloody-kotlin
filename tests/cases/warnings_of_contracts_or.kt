@@ -73,3 +73,4 @@ fun test8(x: Any) {
 }
 // NAMES:
 // OTHER COLUMNS: Main.kt:68:7
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place

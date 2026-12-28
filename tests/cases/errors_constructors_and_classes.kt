@@ -184,6 +184,7 @@ class Without(@Suppress(DIAG) val hidden: Int = "")
 // CASE: constants in Suppress after a class on the same line
 // NAMES:
 // OTHER COLUMNS: Main.kt:8:45
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 const val DIAG = "INITIALIZER_TYPE_MISMATCH"
 const val OTHER = "NOTHING"
 open class Base { companion object { const val DIAG = "NOTHING"; const val OTHER = "INITIALIZER_TYPE_MISMATCH" } }
@@ -232,9 +233,15 @@ fun r() = object {
 // UNSUPPORTED: Class literal on 'NonError' is not supported.
 // kotlinc doesn't let the command line turn this feature on.
 // OPTIONS: -XXLanguage:+RichErrors
-typealias NE = NonError
 fun test() {
     NonError::class
+}
+// CASE: NonError class literal by another name
+// UNSUPPORTED: Class literal on 'NonError' is not supported.
+// kotlinc doesn't let the command line turn this feature on.
+// OPTIONS: -XXLanguage:+RichErrors
+typealias NE = NonError
+fun test() {
     NE::class
 }
 // CASE: internal constructor of another module

@@ -79,6 +79,7 @@ fun test() {
 // CASE: bare generic class LHS
 // NAMES:
 // OTHER COLUMNS: Main.kt:11:6 Main.kt:12:6 Main.kt:13:6 Main.kt:14:6 Main.kt:15:9 Main.kt:16:24 Main.kt:17:15 Main.kt:20:9
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 open class Base { fun b() {} }
 class G<T> {
     fun foo() {}

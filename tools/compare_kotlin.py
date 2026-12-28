@@ -66,6 +66,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("kotlin", type=Path, help="Pinned JetBrains source checkout")
     parser.add_argument("--suite", choices=CASES, help="Run only this suite")
+    parser.add_argument("--compiler", type=Path, help="Another build of our compiler, or a stand-in for one")
+    parser.add_argument("--reports", type=Path, help="Folder for the reports (default: a new one)")
+    parser.add_argument("-j", "--jobs", type=int, default=4, help="Programs at a time (default: 4)")
     args = parser.parse_args()
     work = workspace()
     env = test_environment(work)
@@ -73,19 +76,31 @@ def main():
     for mode, count in CASES.items():
         inventory((BASELINE / f"{mode}.tsv").read_text().splitlines(), count)
     suites = [args.suite] if args.suite else list(CASES)
-    compiler, origin = work / "bin" / COMPILER, verified_origin(work)
+    compiler = args.compiler.resolve(strict=True) if args.compiler else work / "bin" / COMPILER
+
+    def identity():
+        return dict(sha256=digest(compiler)) if args.compiler else verified_origin(work)
+    origin = identity()
     baseline = {name: digest(BASELINE / name) for name in REPORTS}
-    (work / "results").mkdir(exist_ok=True)
-    out = Path(tempfile.mkdtemp(prefix="kotlin-", dir=work / "results"))
+    if args.reports:
+        out = args.reports
+        out.mkdir(exist_ok=True)
+    else:
+        (work / "results").mkdir(exist_ok=True)
+        out = Path(tempfile.mkdtemp(prefix="kotlin-", dir=work / "results"))
     print(out, flush=True)
     (out / "compiler.json").write_text(json.dumps(origin, sort_keys=True) + "\n")
     with tempfile.TemporaryDirectory(dir=env["TMPDIR"]) as scratch:
         for mode in suites:
-            run_suite(mode, compiler, env, lib, kotlin, Path(scratch), out)
-    if verified_origin(work) != origin or baseline != {name: digest(BASELINE / name) for name in REPORTS}:
+            run_suite(mode, compiler, env, lib, kotlin, Path(scratch), out, args.jobs)
+    if identity() != origin or baseline != {name: digest(BASELINE / name) for name in REPORTS}:
         raise ValueError("Compiler or baseline changed during conformance tests")
     names = [name for name in REPORTS if name.startswith(tuple(suites))]
-    compare_reports(BASELINE, out, names)
+    try:
+        compare_reports(BASELINE, out, names)
+    except ValueError as error:
+        print(error)
+        raise SystemExit(1)
     print(f"All {len(names)} reports matched with {origin['sha256']}")
 
 

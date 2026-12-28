@@ -1,0 +1,354 @@
+/// Stands in for the compiler in a test runner, and writes down everything that it compiles and what comes out.
+namespace stand_in
+
+/// The longest wait for a server that is about to end, in nanoseconds.
+priv const END: u64 = 600_000_000_000
+
+/// The folders whose names differ between runs.
+pub struct Places { root: str, tmp: str }
+
+/// Leaves out the checkout's path and the random part of a temporary folder's name.
+pub fn Places.clean(places: Places, text: str) -> str {
+    let short = text.replace("${places.root}/", "")
+    let start = "${places.tmp}/"
+    let (out, at) = ("", 0u64)
+    while std.text.find_sub_in(short, at, short.len(), start) is .Some(found) {
+        let name = found + start.len()
+        let end = name
+        while end < short.len() && is_in_name(short.byte(end)) { end += 1 }
+        let ours = short[name..end].find(".blood-tmp-") catch { NotFound => 0 }
+        if ours > 0 && short.byte(name) == '.' {
+            // A folder of the tools in Blood is called .cases.blood-tmp-12-ab34.
+            out.push(short[at..found])
+            out.push("$$TMP/")
+            out.push(short[name + 1..name + ours])
+        } else if end - name >= 8 && is_random(short[end - 8..end]) {
+            out.push(short[at..found])
+            out.push("$$TMP/")
+            out.push(short[name..end - 8])
+        } else {
+            out.push(short[at..end])
+        }
+        at = end
+    }
+    out.push(short[at..])
+    out
+}
+
+priv fn is_in_name(byte: u8) -> bool { std.text.is_ascii_alnum(byte) || byte is '_' | '.' | '-' || byte >= 128 }
+
+priv fn is_random(name: str) -> bool {
+    for i in 0..name.len() {
+        let byte = name.byte(i)
+        if !(std.text.is_ascii_lower(byte) || std.text.is_ascii_digit(byte) || byte == '_') { return false }
+    }
+    true
+}
+
+/// What one process sees goes to files of its own, because several run at a time.
+pub struct Writer { places: Places, suite: str, rows: str, data: str, written: u64, known: Map<str, u64> = Map.new() }
+
+pub fn Writer.new(folder: str, suite: str, places: Places) -> Writer needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let name = std.path.join(folder, "$suite-${std.sys.Process.pid()}")
+    let data = "$name.bin"
+    // An earlier process may have had the same number.
+    let written = if std.sys.Fs.exists(data)? { std.sys.Fs.stat(data)?.len } else { 0 }
+    append(data, [])?
+    Writer { places: places.clone(), suite: suite.clone(), rows: "$name.jsonl", data, written }
+}
+
+priv fn append(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.write_all(file, bytes)?
+}
+
+/// A text as JSON.
+priv fn Writer.quoted(writer: Writer, text: str) -> str { std.json.encode(writer.places.clean(text)) }
+
+/// Output as JSON. A byte that isn't UTF-8 becomes half of a surrogate pair, which no text has.
+priv fn Writer.output(writer: Writer, bytes: [u8]) -> str {
+    let (out, at, valid) = ("", 0u64, 0u64)
+    while at < bytes.len() {
+        let width = try { std.bytes.utf8_step(bytes, at)? } catch { std.Malformed { .. } => 0 }
+        if width == 0 {
+            out.push(inner(writer.quoted(std.text.from_utf8_lossy(bytes[valid..at]))))
+            out.push("\\udc${std.enc.hex_str([bytes[at]])}")
+            valid = at + 1
+        }
+        at += std.num.max(width, 1)
+    }
+    out.push(inner(writer.quoted(std.text.from_utf8_lossy(bytes[valid..]))))
+    "\"$out\""
+}
+
+/// A JSON string without its quotes.
+priv fn inner(quoted: str) -> str { quoted[1..quoted.len() - 1].clone() }
+
+/// Writes down which program is compiled, which stays the last word if this process gets killed. Returns the start of the row.
+pub fn Writer.begin(writer: Writer, args: Vec<str>) -> str needs { std.sys.Fs } fails { std.sys.IoError, work.Refused } {
+    let (roots, first): (Vec<str>, Option<str>) = ([], .None)
+    for arg in args {
+        if !(arg.ends_with(".kt") || arg.ends_with(".kts") || arg.ends_with(".java")) { continue }
+        if first is .None { first = .Some(arg.clone()) }
+        let root = writer.places.program_of(arg)
+        if !roots.contains(root) { roots.push(root) }
+    }
+    by_folder(mut roots)
+    let contents: Vec<str> = []
+    for root in roots {
+        for file in files_in(root)? { contents.push("[${writer.quoted(file)}, \"${work.digest(file)?}\"]") }
+    }
+    let asked = args.map { arg => writer.quoted(arg) }
+    let id = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str("[[${std.text.join(asked, ", ")}], [${std.text.join(contents, ", ")}]]")))
+    let name = writer.places.clean(first ?? std.text.join(args, " "))
+    for prefix in ["$$TMP/", "tmp/"] {
+        if name.starts_with(prefix) { name = name[prefix.len()..].clone() }
+    }
+    let row = "{\"suite\": \"${writer.suite}\", \"name\": ${std.json.encode(name)}, \"id\": \"$id\""
+    append(writer.rows, std.bytes.of_str("$row}\n"))?
+    row
+}
+
+/// The folder with everything that belongs to a source's program, as the library of one of tests/cases, or the source itself.
+pub fn Places.program_of(places: Places, source: str) -> str {
+    let fixtures = std.path.join(places.root, "tests/fixtures")
+    let (checks, programs) = (std.path.join(fixtures, "checks"), std.path.join(fixtures, "testdata"))
+    let at = source.clone()
+    loop {
+        let folder = std.path.parent(at) ?? ""
+        if folder.is_empty() || folder == at { return source.clone() }
+        let above = std.path.parent(folder) ?? ""
+        if folder == "src" || folder.ends_with("/src") || above == checks || (std.path.parent(above) ?? "") == programs { return folder }
+        at = folder
+    }
+}
+
+/// Sorts paths by their folders: a/b comes before a.b.
+priv fn by_folder(mut paths: Vec<str>) { paths.sort_by { a, b => a.replace("/", "\0").cmp(b.replace("/", "\0")) } }
+
+priv fn files_in(path: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, work.Refused } {
+    let kind = work.kind(path)?
+    if kind != .Some(.Dir) { return if kind == .Some(.File) { [path.clone()] } else { [] } }
+    let found = std.fs_ops.walk_dir_report(path)?
+    if !found.skipped.is_empty() { fail work.refuse("Can't read ${found.skipped[0]}") }
+    let files: Vec<str> = []
+    for entry in found.entries {
+        // A link may lead to a folder, or to nothing.
+        if work.kind(entry.path)? == .Some(.File) { files.push(entry.path.clone()) }
+    }
+    by_folder(mut files)
+    files
+}
+
+/// What a compile gave. The code and the output are JSON.
+pub struct Answer { code: str, out: str, err: str, cpu: f64, peak: u64 }
+
+pub fn Writer.end(mut writer: Writer, row: str, args: Vec<str>, answer: Answer) needs { std.sys.Fs } fails { std.sys.IoError, work.Refused } {
+    let files: Vec<str> = []
+    for entry in trees.read(destination(args)?)? {
+        let .Some(data) = entry.data else { continue }
+        let sha = std.enc.hex_str(std.crypto.sha256(data))
+        let start = writer.known.lookup(sha) ?? writer.written
+        if start == writer.written {
+            append(writer.data, data)?
+            writer.known.insert(sha.clone(), start)
+            writer.written += data.len()
+        }
+        files.push("${std.json.encode(entry.path)}: [\"$sha\", $start, ${data.len()}]")
+    }
+    let cost = "\"cpu\": ${std.text.fmt_f64_fixed(answer.cpu, 4)}, \"peak\": ${answer.peak}"
+    append(writer.rows, std.bytes.of_str("$row, \"code\": ${answer.code}, \"out\": ${answer.out}, \"err\": ${answer.err}, \"files\": {${std.text.join(files, ", ")}}, $cost}\n"))?
+}
+
+/// The folder that a compile writes to. Nothing else may be written, because that would be missing in the record.
+pub fn destination(args: Vec<str>) -> str fails { work.Refused } {
+    let found: Vec<str> = []
+    for i in 0..args.len() {
+        let arg = args[i]
+        if arg == "-d" && i + 1 < args.len() { found.push(args[i + 1].clone()) }
+        let other = arg.starts_with("@") || arg == "--d"
+        for start in ["-d=", "-cpuprofile", "-memprofile"] { other = other || arg.starts_with(start) || arg.starts_with("-$start") }
+        if other { found = []; break }
+    }
+    if found.len() != 1 { fail work.refuse("Expected one -d FOLDER, no profile and no argument file") }
+    found[0].clone()
+}
+
+/// Acts as the compiler: `proof stand-in COMPILER FOLDER SUITE ROOT TMP ARGUMENTS...`.
+pub fn main_(args: Vec<str>) -> u8 needs { work.System } fails { std.sys.IoError, work.Refused } {
+    if args.len() < 5 { fail work.refuse("Only record-outputs starts this") }
+    let writer = Writer.new(args[1], args[2], Places { root: args[3].clone(), tmp: args[4].clone() })?
+    let rest = args.slice(5, args.len())
+    if rest == ["-serve"] { serve(args[0], mut writer)? } else { once(args[0], rest, mut writer)? }
+}
+
+/// A runner kills this process when a compile takes too long, most with its group, which the compiler belongs to. It shouldn't
+/// go on where only this process gets killed either.
+priv fn command(compiler: str, args: Vec<str>) -> std.sys.Command {
+    // shortcut: without setpriv, as on macOS, only the group ends together. Upgrade when a runner there kills one process.
+    if !std.os.linux() {
+        let command = std.sys.command(compiler)
+        command.args = args.clone()
+        return command
+    }
+    let command = std.sys.command("setpriv")
+    command.args = ["--pdeathsig", "KILL", "--", compiler.clone()]
+    command.args.append_cloned(args)
+    command
+}
+
+/// A new file for the output of the compiler, which is gone once both have closed it.
+priv fn Writer.temporary(writer: Writer, name: str) -> str needs { std.sys.Process } { std.path.join(writer.places.tmp, "stand-in-${std.sys.Process.pid()}.$name") }
+
+priv fn once(compiler: str, args: Vec<str>, mut writer: Writer) -> u8 needs { work.System } fails { std.sys.IoError, work.Refused } {
+    let row = writer.begin(args)?
+    let (out, err) = (writer.temporary("out"), writer.temporary("err"))
+    let printed = std.sys.Fs.open(out, .ReadWriteCreateTrunc)?
+    defer std.sys.Fs.close_quiet(move printed)
+    let errors = std.sys.Fs.open(err, .ReadWriteCreateTrunc)?
+    defer std.sys.Fs.close_quiet(move errors)
+    let options = std.sys.SpawnOptions { stdin: .Inherit, stdout: .File { path: out.clone(), append: true }, stderr: .File { path: err.clone(), append: true }, own_group: false, ..std.sys.SpawnOptions.piped() }
+    let child = std.sys.spawn_io(command(compiler, args), options)?
+    let pid = match move std.sys.IoChild.detach(move child) {
+        .Ok(pid) => pid
+        .Err(std.sys.IoDetachError { child: kept, .. }) => {
+            std.sys.IoChild.abort(move kept)
+            fail work.refuse("The compiler can't be waited for")
+        }
+    }
+    std.sys.Fs.remove(out)?
+    std.sys.Fs.remove(err)?
+    let (status, used) = try { std.perf.wait4_rusage(pid.to_i32())? } catch {
+        std.os.Errno { code } => { fail work.refuse("Waiting for the compiler gave error $code") }
+    }
+    let code = code_of(status)?
+    let (said, complained) = (from(printed, 0)?, from(errors, 0)?)
+    let seconds = (used.user_ns + used.sys_ns).to_f64() / 1e9
+    writer.end(row, args, Answer { code: "$code", out: writer.output(said), err: writer.output(complained), cpu: seconds, peak: (used.peak_rss_bytes ?? 0) / 1_048_576 })?
+    std.sys.Stdio.write_out(said)?
+    std.sys.Stdio.write_err_bytes(complained)?
+    exit_code(code)
+}
+
+/// The exit code, or the number of the signal that ended it below 0.
+priv fn code_of(status: std.sys.Exit) -> i64 fails { work.Refused } {
+    match status {
+        .Code(code) => code.to_i64()
+        .Signal(number) => -number.to_i64()
+        .Unknown => { fail work.refuse("The compiler ended in an unknown way") }
+    }
+}
+
+priv fn exit_code(code: i64) -> u8 { if code < 0 { (128 - code).to_u8() } else { code.to_u8() } }
+
+/// What a file has from a place on.
+priv fn from(file: std.os.Fd, start: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read_exact_at(file, start, std.sys.Fs.stat_fd(file)?.len - start)?
+}
+
+/// Passes compiles on to a server and writes down each before its answer, after which the runner may end this process.
+priv fn serve(compiler: str, mut writer: Writer) -> u8 needs { work.System } fails { std.sys.IoError, work.Refused } {
+    let err = writer.temporary("err")
+    let errors = std.sys.Fs.open(err, .ReadWriteCreateTrunc)?
+    defer std.sys.Fs.close_quiet(move errors)
+    let options = std.sys.SpawnOptions { stderr: .File { path: err.clone(), append: true }, own_group: false, ..std.sys.SpawnOptions.piped() }
+    let child = std.sys.spawn_io(command(compiler, ["-serve"]), options)?
+    let code = {
+        errdefer std.sys.IoChild.abort(move child)
+        std.sys.Fs.remove(err)?
+        let read = relay(mut child, errors, mut writer)?
+        let code = ended(mut child)?
+        let late = from(errors, read)?
+        if !late.is_empty() { fail work.refuse("The server ended with $code and ${std.text.fmt_quoted(std.text.from_utf8_lossy(late))}") }
+        code
+    }
+    let _ = std.sys.IoChild.close_exit(move child)?
+    exit_code(code)
+}
+
+/// Waits for the end of a server that gets no more requests.
+priv fn ended(mut child: std.sys.IoChild) -> i64 needs { std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    child.close_stdin()
+    let .Some(status) = child.wait_within(END)? else { fail work.refuse("The server doesn't end") }
+    code_of(status)?
+}
+
+/// Answers requests until there are no more, or the server has ended. Returns how much of its errors belongs to them.
+priv fn relay(mut child: std.sys.IoChild, errors: std.os.Fd, mut writer: Writer) -> u64 needs { work.System } fails { std.sys.IoError, work.Refused } {
+    let input = std.bytes.Bytes.new()
+    let (read, used) = (0u64, 0.0f64)
+    while next_line(mut input)? is .Some(line) {
+        let request = std.text.from_utf8_lossy(line)
+        if request.trim().is_empty() {
+            child.write_all(line)?
+            continue
+        }
+        let args = try { std.json.decode<Vec<str>>(request)? } catch { bad => { fail work.refuse("The request: ${bad.format()}") } }
+        let row = writer.begin(args)?
+        let reply = std.bytes.Bytes.new()
+        // It may have ended before it reads.
+        let sent = try {
+            child.write_all(line)?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        while sent && !reply.view_of().ends_with("\n") {
+            if child.read_stdout_some(mut reply)? == 0 { break }
+        }
+        let (cpu, peak) = usage(child.pid())
+        let answer = Answer { code: "\"no valid answer\"", out: writer.output(reply), err: "", cpu: std.f64.max(0.0, cpu - used), peak }
+        let leaves = reply.len() == 0
+        try {
+            let given = std.json.decode_bytes<server.Reply>(reply)?
+            answer.code = "${given.code}"
+            answer.out = writer.quoted(given.out)
+            leaves = given.exit ?? false
+        } catch { std.json.Bad { .. } => { if leaves { answer.out = "\"\"" } } }
+        if leaves {
+            let code = ended(mut child)?
+            if reply.len() == 0 { answer.code = "\"server ended with $code\"" }
+        }
+        let complained = from(errors, read)?
+        read += complained.len()
+        answer.err = writer.output(complained)
+        // Whether the server goes on isn't a result: it may leave to give its memory back.
+        writer.end(row, args, answer)?
+        used = cpu
+        std.sys.Stdio.write_err_bytes(complained)?
+        std.sys.Stdio.write_out(reply)?
+        if leaves { return read }
+    }
+    read
+}
+
+/// The next line with its end, which the last one may lack.
+priv fn next_line(mut input: std.bytes.Bytes) -> Option<Vec<u8>> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    loop {
+        let size = std.bytes.find_byte_opt(input.view_of(), '\n')
+        if size is .None && std.sys.Stdio.read_in(mut input)? > 0 { continue }
+        let end = if size is .Some(at) { at + 1 } else { input.len() }
+        if end == 0 { return .None }
+        let line = std.slice.to_vec(input.view_of()[0..end])
+        input.consume(end)
+        return .Some(line)
+    }
+}
+
+/// The processor seconds and the highest memory in MB so far of a running process, on Linux.
+priv fn usage(pid: u32) -> (f64, u64) needs { std.sys.Fs } {
+    let (stat, status) = try { (std.sys.Fs.read_text("/proc/$pid/stat")?, std.sys.Fs.read_text("/proc/$pid/status")?) } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => { return (0.0, 0) }
+    }
+    // The fields after the program's name, which may have spaces and brackets.
+    let after = std.text.rfind(stat, ")") ?? 0
+    let fields = std.text.split_whitespace(stat[after..])
+    // Hundredths of a second, on every Linux.
+    let ticks = if fields.len() > 13 { number(fields[12]) + number(fields[13]) } else { 0 }
+    let peak: u64 = 0
+    for line in lines.split(status) {
+        if line.starts_with("VmHWM:") { peak = number(std.text.split_whitespace(line)[1]) / 1024 }
+    }
+    (ticks.to_f64() / 100.0, peak)
+}
+
+priv fn number(text: str) -> u64 { std.num.parse_u64(text) ?? 0 }

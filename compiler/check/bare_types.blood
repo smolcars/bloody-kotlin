@@ -1,0 +1,268 @@
+/// The type `T` of `x is T` and `x as T`: the type arguments that follow from the type of `x`, and those that the JVM can't check.
+namespace check
+
+pub fn hasStar(t: types.Type) -> bool needs { rt.Go } { !t.args.is_nil() && types.ArgsPtr.List(t.args).any_match({ argument => argument.variance == .Star }) }
+
+/// Whether the class type `t` has only stars.
+pub fn allStar(t: types.Type) -> bool needs { rt.Go } { !types.ArgsPtr.List(t.args).any_match({ argument => argument.variance != .Star }) }
+
+/// Whether the type arguments of `t` say no more than stars would: `out Any?` and `in Nothing`, written or by the class's own variance.
+pub fn starImplied(t: types.Type) -> bool needs { rt.Go } {
+    if t.args.is_nil() || t.class.is_nil() { return false }
+    let (parameters, arguments) = (types.ClassSymPtr.TypeParams(t.class), types.ArgsPtr.List(t.args))
+    if parameters.len() != arguments.len() { return false }
+    for i in 0..arguments.len() {
+        let argument = arguments.at(i)
+        let variance = if argument.variance == .Inv { parameters.at(i).Var() } else { argument.variance }
+        let is_implied = argument.variance == .Star
+            || variance == .Out && parameters.at(i).Bounds().len() == 0 && argument.T.kind == .Any && argument.T.is_nullable
+            || variance == .In && argument.T.kind == .Nothing && !argument.T.is_nullable
+        if !is_implied { return false }
+    }
+    true
+}
+
+/// Whether the type arguments of `t` are within the bounds of its class's type parameters.
+pub fn CheckerPtr.argsInBounds(c: check.CheckerPtr, t: types.Type) -> bool needs { rt.Go } {
+    if t.kind != .Class || t.args.is_nil() { return true }
+    let (parameters, arguments) = (types.ClassSymPtr.TypeParams(t.class), types.ArgsPtr.List(t.args))
+    let given = check.classSubst(t)
+    for i in 0..arguments.len() {
+        let argument = arguments.at(i)
+        if argument.variance == .Star || i >= parameters.len() { continue }
+        if parameters.at(i).Bounds().any_match({ bound => !c.subtype(argument.T, types.Subst_Apply(given, bound)) }) { return false }
+    }
+    true
+}
+
+/// The class type `t` with the projected type arguments as plain ones: `C<out A>` as `C<A>`.
+pub fn unprojected(t: types.Type) -> types.Type needs { rt.Go } {
+    if t.kind != .Class || t.args.is_nil() || !types.ArgsPtr.List(t.args).any_match({ argument => argument.variance == .Out || argument.variance == .In }) { return t }
+    let arguments = types.ArgsPtr.List(t.args).duplicate()
+    for i in 0..arguments.len() {
+        let argument = arguments.at(i)
+        if argument.variance == .Star { continue }
+        argument.variance = .Inv
+        arguments.set(i, argument)
+    }
+    let plain = types.GenericType(t.class, arguments)
+    if t.is_nullable { plain.Nullable() } else { plain }
+}
+
+// Types without their arguments
+
+/// The type of the class `class`, which `ref` names without type arguments, in a check or cast of a value of the type `subject`: `x is List`
+/// is a check for `List<String>` if `x` is a `Collection<String>`. Arguments that don't follow are stars, which is an error.
+pub fn CheckerPtr.bareType(c: check.CheckerPtr, class: types.ClassSymPtr, ref: syntax.TypeRefPtr, subject: types.Type) -> types.Type needs { rt.Go } {
+    let is_target = !ref.is_nil() && ref == c.bareRef()
+    let subject = subject
+    if is_target {
+        // It is what a builder's type variable is inferred as so far.
+        subject = c.fixedStub(subject)
+        c.set_bareSubject(subject)
+    }
+    let (t, are_known, _) = c.bareArgs(class, ref, subject)
+    if !is_target { return t }
+    let before = c.errs().len()
+    let (own, captured) = check.localOwnParams(class)
+    if are_known {
+        // Not if it is a local class that uses type parameters of the function around it.
+        if !captured.is_nil() && own.len() > 0 {
+            let suggested = types.GenericType(class, arena.Row.filled<types.Arg>(own.len(), types.Arg { variance: .Star }).with_all(captured))
+            c.report_missing_arguments(ref, class, own.len(), suggested)
+        }
+    } else if subject.IsParam() {
+    } else if subject.kind == .Invalid {
+        c.report_missing_arguments(ref, class, class.TypeParams().len(), t.NonNull())
+    } else {
+        let count = check.countArgs(class.TypeParams().len()).to_str()
+        c.report(ref.P(), "NO_TYPE_ARGUMENTS_ON_RHS", "${count} expected for ${c.shown(types.ClassType(class))}: its type arguments don't follow from ${c.shown(subject)}; use ${c.shown(t.NonNull())}")
+    }
+    if c.errs().len() > before {
+        if c.bareErrs().is_nil() { c.set_bareErrs(arena.Table.new<syntax.TypeRefPtr, bool>()) }
+        c.bareErrs().set(ref, true)
+    }
+    t
+}
+
+priv fn CheckerPtr.report_missing_arguments(c: check.CheckerPtr, ref: syntax.TypeRefPtr, class: types.ClassSymPtr, count: i64, suggested: types.Type) needs { rt.Go } {
+    c.report(ref.P(), "NO_TYPE_ARGUMENTS_ON_RHS", "${check.countArgs(count).to_str()} expected for ${c.shown(types.ClassType(class))}; use ${c.shown(suggested)} if you don't want to pass type arguments")
+}
+
+/// The type arguments of a class that a supertype of it with known arguments gives.
+priv struct GivenArguments {
+    c: check.CheckerPtr
+    class: types.ClassSymPtr
+    /// Stars where none is given.
+    arguments: arena.Row<types.Arg>
+    are_given: Vec<bool>
+    /// Whether one is given two different ones: by a `Base<A, B>` for `Derived<S> : Base<S, S>`.
+    has_conflict: bool
+}
+
+/// The type of `class` for a value of the type `subject`, whether the subject gives each of its type arguments, and whether it gives one
+/// two different ones.
+pub fn CheckerPtr.bareArgs(c: check.CheckerPtr, class: types.ClassSymPtr, ref: syntax.TypeRefPtr, subject: types.Type) -> (types.Type, bool, bool) needs { rt.Go } {
+    let count = class.TypeParams().len()
+    let given = GivenArguments { c: c, class: class, arguments: arena.Row.filled<types.Arg>(count, types.Arg { variance: .Star }), are_given: [false for _ in 0..count], has_conflict: false }
+    let value = subject.NonNull()
+    if value.kind == .Class {
+        // A cast up
+        let (above, is_above) = c.asSuper(value, class)
+        if is_above { return (c.nullable(above, ref), true, false) }
+        let (own, is_below) = c.asSuper(class.This(), value.class)
+        if is_below { given.compare(own, value, 0) }
+    }
+    (c.nullable(types.GenericType(class, given.arguments), ref), given.are_given.all({ is_given => is_given }), given.has_conflict)
+}
+
+/// Compares `written`, a type with the type parameters of the class in it, with the `actual` one: `Base<D, String>` and `Base<T, U>` give
+/// `T` for `D`.
+priv fn GivenArguments.compare(mut given: GivenArguments, written: types.Type, actual: types.Type, depth: i64) needs { rt.Go } {
+    if depth > 10 || written.kind != .Class || actual.kind != .Class || written.class != actual.class || written.args.is_nil() || actual.args.is_nil() { return }
+    for i in 0..types.ArgsPtr.Len(written.args) {
+        let own = types.ArgsPtr.Get(written.args, i)
+        if i >= types.ArgsPtr.Len(actual.args) || own.variance == .Star { continue }
+        let argument = types.ArgsPtr.Get(actual.args, i)
+        if own.variance == .Inv && own.T.IsParam() { given.give(own.T, argument) } else if argument.variance != .Star { given.compare(own.T.NonNull(), argument.T.NonNull(), depth + 1) }
+    }
+}
+
+priv fn GivenArguments.give(mut given: GivenArguments, parameter: types.Type, argument: types.Arg) needs { rt.Go } {
+    let place = given.class.TypeParams().index_of(parameter.Param(), { a, b => a == b })
+    if place < 0 { return }
+    let argument = argument
+    // `T?` and `String?` give `String`, but `T!` of a Java class gives `String?`.
+    if parameter.is_nullable && !parameter.is_platform && argument.variance != .Star { argument.T = argument.T.NonNull() }
+    let before = given.arguments.at(place)
+    if given.are_given[place.to_u64()] && (before.variance != argument.variance || argument.variance != .Star && !given.c.sameType(before.T, argument.T)) { given.has_conflict = true }
+    given.arguments.set(place, argument)
+    given.are_given[place.to_u64()] = true
+}
+
+// Targets of checks and casts
+
+priv fn CheckerPtr.report_erased(c: check.CheckerPtr, ref: syntax.TypeRefPtr, t: types.Type) needs { rt.Go } {
+    c.report(ref.P(), "CANNOT_CHECK_FOR_ERASED", "cannot check for instance of erased type: ${c.shown(t)}")
+}
+
+/// Resolves the type `ref` of a check, if `is_check` is set, or a cast. The value has the type `subject`, and by its declaration and
+/// earlier smart casts those of `known`. A check needs type arguments that one of them implies, because the JVM can't check any.
+pub fn CheckerPtr.checkTarget(c: check.CheckerPtr, ref: syntax.TypeRefPtr, subject: types.Type, known: arena.Row<types.Type>, is_check: bool) -> types.Type needs { rt.Go } {
+    let .Some(t) = c.resolve_target(ref, subject, known, is_check) else { return types.InvalidType }
+    let subject = c.bareSubject()
+    match t.kind {
+        .Unit | .Range => {
+            let unit = if t.kind == .Unit { c.u().ext().class(arena.text("kotlin/Unit")) } else { types.ClassSymPtr {} }
+            if !unit.is_nil() { return types.ClassType(unit) }
+            c.report(ref.P(), "", "cannot check for an instance of ${c.shown(t)}")
+            types.InvalidType
+        }
+        .Class => if is_check { c.class_to_check(ref, t, subject, known) } else { t }
+        _ => if is_check && t.IsParam() { c.parameter_to_check(ref, t, subject, known) } else { t }
+    }
+}
+
+/// Resolves `ref`, or returns none if type arguments are missing. Afterwards `bareSubject` is the type of the value, without a type
+/// variable of a builder.
+priv fn CheckerPtr.resolve_target(c: check.CheckerPtr, ref: syntax.TypeRefPtr, subject: types.Type, known: arena.Row<types.Type>, is_check: bool) -> Option<types.Type> needs { rt.Go } {
+    let known_before = c.csrKnown()
+    c.set_bareRef(ref)
+    c.set_bareSubject(subject)
+    if is_check { c.set_isRef(ref) }
+    c.set_csrKnown(known)
+    let t = c.resolveType(ref)
+    c.set_bareRef(syntax.TypeRefPtr {})
+    c.set_isRef(syntax.TypeRefPtr {})
+    // Then it is an error type to kotlinc, which has no smart cast.
+    let is_missing = c.bareErrs().get(ref)
+    if !is_missing { c.csrTypeAmbiguity(ref, t, subject) }
+    c.set_csrKnown(known_before)
+    if is_missing { .None } else { .Some(t) }
+}
+
+priv fn CheckerPtr.parameter_to_check(c: check.CheckerPtr, ref: syntax.TypeRefPtr, t: types.Type, subject: types.Type, known: arena.Row<types.Type>) -> types.Type needs { rt.Go } {
+    if !t.Param().Reified() {
+        if c.is_parameter_known(t, subject) || known.any_match({ k => c.is_parameter_known(t, k) }) { return t }
+        c.report_erased(ref, t)
+        return types.InvalidType
+    }
+    // `T & Any` of a reified `T` is erased too, but still a smart cast.
+    if t.is_not_null && !c.subtype(subject, t) && !known.any_match({ k => c.subtype(k, t) }) { c.report_erased(ref, t) }
+    t
+}
+
+/// Whether a value of the type `subject` can be checked for `t`, a type parameter that isn't reified: it is one already, but for null.
+priv fn CheckerPtr.is_parameter_known(c: check.CheckerPtr, t: types.Type, subject: types.Type) -> bool needs { rt.Go } {
+    subject.kind != .Invalid && (c.subtype(subject, t) || !types.MayBeNull(t) && types.Type.same(subject.NonNull(), t.NonNull()))
+}
+
+/// Whether `ref` is the simple name of an inner class, in the code of its outer class, whose type arguments it has.
+priv fn is_simple_inner(ref: syntax.TypeRefPtr, t: types.Type) -> bool needs { rt.Go } {
+    types.ClassSymPtr.Inner(t.class) && ref.Args().is_nil() && ref.Outer().is_nil() && !ref.Name().to_str().contains(".")
+}
+
+priv fn CheckerPtr.class_to_check(c: check.CheckerPtr, ref: syntax.TypeRefPtr, t: types.Type, subject: types.Type, known: arena.Row<types.Type>) -> types.Type needs { rt.Go } {
+    let has_only_stars = !t.args.is_nil() && check.allStar(t)
+    if !t.args.is_nil() && !has_only_stars && !c.are_arguments_known(ref, t, subject) && !known.any_match({ k => c.are_arguments_known(ref, t, k) }) {
+        if !is_simple_inner(ref, t) {
+            // It is still a smart cast to `t`.
+            c.report_erased(ref, t)
+            return t
+        }
+        // `x is B` for an `x: A<String>.B`
+        let (of_subject, is_given, _) = c.bareArgs(t.class, ref, subject)
+        if is_given { return c.nullable(of_subject, ref) }
+        let count = types.ArgsPtr.Len(t.args)
+        c.report_missing_arguments(ref, t.class, count, types.GenericType(t.class, arena.Row.filled<types.Arg>(count, types.Arg { variance: .Star })))
+        return t
+    }
+    if is_inner_of_erased(t.class) && !(subject.kind == .Class && types.ClassSymPtr.IsSubclassOf(subject.class, t.class)) {
+        c.report_erased(ref, t)
+        return types.InvalidType
+    }
+    if !has_only_stars { return t }
+    // A `Flow<T>` that is a `CancellableFlow<*>` is a `CancellableFlow<T>`, unless `T` is out of the bounds.
+    let (of_subject, _, _) = c.bareArgs(t.class, ref, subject)
+    if c.argsInBounds(of_subject) { of_subject } else { t }
+}
+
+/// Whether the type arguments of `t`, written as `ref`, follow from the type `subject` of the value: a `Collection<String>` that is a
+/// `List` is a `List<String>`.
+priv fn CheckerPtr.are_arguments_known(c: check.CheckerPtr, ref: syntax.TypeRefPtr, t: types.Type, subject: types.Type) -> bool needs { rt.Go } {
+    let value = subject.NonNull()
+    if c.subtype(value, t) || check.starImplied(t) { return true }
+    if !is_simple_inner(ref, t) {
+        let is_related = false
+        if value.kind == .Class {
+            let (_, is_below) = c.asSuper(types.ClassSymPtr.This(t.class), value.class)
+            is_related = is_below
+        }
+        if !is_related {
+            // kotlinc leaves the class's own type parameters then. So in `C<T>` any `C` is a `C<T>`, even if its `T` is another.
+            let (_, captured) = check.localOwnParams(t.class)
+            return captured.len() == 0 && c.subtype(types.ClassSymPtr.This(t.class), t)
+        }
+    }
+    if value.kind != .Class { return false }
+    let (above, is_below) = c.asSuper(t, value.class)
+    if is_below && c.sameType(above, value) { return true }
+    let (of_subject, _, has_conflict) = c.bareArgs(t.class, ref, subject)
+    if has_conflict || check.hasStar(of_subject) { return false }
+    // A `Sub<T> : Base<T>` of a `Base<out A>` is a `Sub<A>`. But a `MutableList<out Any?>` is no `MutableList<Any?>`.
+    c.subtype(if t.class == value.class { of_subject } else { check.unprojected(of_subject) }, t)
+}
+
+/// Whether `class` is an inner class of a local class that uses a type parameter of a function which isn't reified.
+priv fn is_inner_of_erased(class: types.ClassSymPtr) -> bool needs { rt.Go } {
+    let inner = class
+    while inner.Inner() {
+        inner = inner.Outer()
+        if inner.is_nil() { return false }
+        let (_, captured) = check.localOwnParams(inner)
+        if captured.any_match({ argument => is_erased_of_function(argument.T.Param()) }) { return true }
+    }
+    false
+}
+
+priv fn is_erased_of_function(parameter: types.TypeParamSymPtr) -> bool needs { rt.Go } { !parameter.is_nil() && !parameter.Reified() && parameter.Owner().function().is_some() }

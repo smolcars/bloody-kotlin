@@ -1,0 +1,126 @@
+/// The types of a value and of a cast as kotlinc compares them: without type arguments, and a type parameter as its bounds.
+namespace check
+
+/// The types whose intersection a type is, and what matters of them.
+@derive(Copy)
+pub struct CastTypeInfo {
+    parts: arena.Row<types.Type> = arena.Row<types.Type> {}
+    final: bool = false
+    class: bool = false
+    concrete: bool = false
+}
+
+priv fn single_type(t: types.Type, is_final: bool, is_class: bool) -> (check.CastTypeInfo, bool) needs { arena.Memory } {
+    (check.CastTypeInfo { parts: arena.Row.of<types.Type>([t]), final: is_final, class: is_class, concrete: true }, true)
+}
+
+priv fn CastTypeInfo.side(info: check.CastTypeInfo) -> checks.CastSide { checks.CastSide { is_final: info.final, is_class: info.class, is_single: info.concrete } }
+
+/// Adds what `other` says of a type to `info`, but not its parts.
+priv fn CastTypeInfo.with(info: check.CastTypeInfo, other: check.CastTypeInfo) -> check.CastTypeInfo {
+    check.CastTypeInfo { parts: info.parts, final: info.final || other.final, class: info.class || other.class }
+}
+
+/// What `t` is to a cast, and whether that is known.
+pub fn CheckerPtr.castInfo(c: check.CheckerPtr, t: types.Type, depth: i64) -> (check.CastTypeInfo, bool) needs { rt.Go } {
+    let t = t.NonNull()
+    t.is_platform = false
+    match t.kind {
+        .Bool | .Int | .Long | .Double | .Char | .Float | .Byte | .Short | .String | .Unit => single_type(t, true, true)
+        .Any => single_type(t, false, true)
+        .Class => c.class_cast_info(t, depth)
+        .TypeParam => c.parameter_cast_info(t.Param(), depth)
+        _ => (check.CastTypeInfo {}, false)
+    }
+}
+
+/// `class` with `count` stars.
+priv fn with_stars(class: types.ClassSymPtr, count: i64) -> types.Type needs { arena.Memory } { types.GenericType(class, arena.Row.filled<types.Arg>(count, types.Arg { variance: .Star })) }
+
+priv fn CheckerPtr.class_cast_info(c: check.CheckerPtr, t: types.Type, depth: i64) -> (check.CastTypeInfo, bool) needs { rt.Go } {
+    let class = t.class
+    class.Ensure()
+    // A Java class that stands for a Kotlin one is that: `java.lang.Integer` is `Int`.
+    let kind = kind_of_java_class(class.Name())
+    if kind != .Invalid { return c.castInfo(types.Type { kind: kind }, depth + 1) }
+    if class.Name().is("kotlin/Unit") { return c.castInfo(types.UnitType, depth + 1) }
+    let kotlin = c.kotlinView(class)
+    if kotlin != class { return c.castInfo(if t.args.is_nil() { types.ClassType(kotlin) } else { with_stars(kotlin, kotlin.TypeParams().len()) }, depth + 1) }
+    if class.Missing() || checks.is_class_of_kotlin_type(class.Name().to_str()) { return (check.CastTypeInfo {}, false) }
+    single_type(if t.args.is_nil() { t } else { with_stars(class, types.ArgsPtr.Len(t.args)) }, class.Final() && !class.Interface(), !class.Interface())
+}
+
+/// The kind of the Kotlin type that the Java class `name` stands for, or `Invalid`.
+priv fn kind_of_java_class(name: arena.Bytes) -> types.Kind needs { arena.Memory } {
+    if name.is("java/lang/Object") { return .Any }
+    if name.is("java/lang/String") { .String } else { types.BoxKind(name) }
+}
+
+priv fn CheckerPtr.parameter_cast_info(c: check.CheckerPtr, parameter: types.TypeParamSymPtr, depth: i64) -> (check.CastTypeInfo, bool) needs { rt.Go } {
+    let none = (check.CastTypeInfo {}, false)
+    // Bounds can go round in invalid code.
+    if depth > 10 { return none }
+    if parameter.Bounds().len() == 0 { return c.castInfo(types.AnyType, depth + 1) }
+    let info = check.CastTypeInfo {}
+    for bound in parameter.Bounds().view() {
+        let (found, is_known) = c.castInfo(bound, depth + 1)
+        if !is_known { return none }
+        info = info.with(found)
+        info.parts.push_all(found.parts)
+    }
+    info.concrete = info.parts.len() == 1
+    (info, true)
+}
+
+/// What the intersection of `known`, the types of a smart cast value, is to a cast, and whether that is known.
+pub fn CheckerPtr.intersectionInfo(c: check.CheckerPtr, known: arena.Row<types.Type>) -> (check.CastTypeInfo, bool) needs { rt.Go } {
+    let parts = arena.Row<types.Type> {}
+    for t in known.view() {
+        let (found, is_known) = c.castInfo(t, 0)
+        if is_known { parts.push_all(found.parts) } else {
+            // It only matters if no other type implies it, as `Int` does for `Number`.
+            let own = t.NonNull()
+            own.is_platform = false
+            parts.push(own)
+        }
+    }
+    let info = check.CastTypeInfo {}
+    for i in 0..parts.len() {
+        let part = parts.at(i)
+        // Of two equal ones the first stays.
+        let is_implied = parts.sub(0, i).any_match({ other => c.subtype(other, part) }) || parts.from(i + 1).any_match({ other => c.subtype(other, part) && !c.subtype(part, other) })
+        if is_implied { continue }
+        let (found, is_known) = c.castInfo(part, 0)
+        if !is_known { return (check.CastTypeInfo {}, false) }
+        info = info.with(found)
+        info.parts.push(part)
+    }
+    info.concrete = info.parts.len() == 1
+    (info, info.parts.len() > 0)
+}
+
+/// Whether no value can be of both types.
+pub fn CheckerPtr.rules1(c: check.CheckerPtr, a: check.CastTypeInfo, b: check.CastTypeInfo) -> bool needs { rt.Go } {
+    checks.are_exclusive(a.side(), b.side()) && !c.erasedSub(a.parts, b.parts) && !c.erasedSub(b.parts, a.parts)
+}
+
+/// Whether the intersection of `parts` is a subtype of that of `others`.
+pub fn CheckerPtr.erasedSub(c: check.CheckerPtr, parts: arena.Row<types.Type>, others: arena.Row<types.Type>) -> bool needs { rt.Go } {
+    for other in others.view() { if !parts.any_match({ part => c.subtype(part, other) || c.extends_java_view(part, other) }) { return false } }
+    true
+}
+
+/// Whether the class `t` extends a Java class for which Kotlin has `other` or a subclass of it: `class S : java.lang.CharSequence` is a
+/// `CharSequence` to a cast.
+priv fn CheckerPtr.extends_java_view(c: check.CheckerPtr, t: types.Type, other: types.Type) -> bool needs { rt.Go } {
+    if t.kind != .Class || other.kind != .Class || t.class.is_nil() || other.class.is_nil() { return false }
+    let is_found = false
+    types.ClassSymPtr.Supertypes(t.class, { s =>
+        if s.JavaItself() {
+            let kotlin = c.kotlinView(s)
+            is_found = kotlin != s && (kotlin == other.class || c.isSubclassOfJava(kotlin, types.ClassSymPtr.Name(other.class)))
+        }
+        !is_found
+    })
+    is_found
+}

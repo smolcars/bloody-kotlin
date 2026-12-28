@@ -36,8 +36,8 @@ remain in history.
 | Tests | Native tests live in `*_tests.blood` beside the code. [Programs](../tests/cases) are judged by JetBrains' compiler. [kotlin_suites.py](../tools/kotlin_suites.py) runs Kotlin's own test data, which [kotlin_tests.py](../tools/kotlin_tests.py) reads. |
 
 `proof build`, one of the [tools in Blood](#tools-in-blood), keeps Blood's
-database in the work folder, so the next build only makes what changed
-(`--clean` starts from scratch). It fails if a source changes meanwhile.
+database in the work folder, so the next build of the same checkout
+only makes what changed (`--clean` starts from scratch). It fails if a source changes meanwhile.
 Source paths, file contents, Blood version, build script, entry point, Gradle hook and
 executable are covered by the build records in `bin` under the work folder.
 The checks reject a stale executable. Rebuild it after a compiler edit.

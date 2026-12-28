@@ -270,12 +270,12 @@ the declarations, describes each one to the rules and reports what they return.
 | 2 | `modifiers`, `javaredecl` | 788 | yes |
 | 3 | `expectequals`, `expectignore`, `expectdefaults`, `expectannot` | 2,125 | yes |
 | 4 | `jvmclash`, `jvmsig`, `versionoverload` | 2,008 | yes |
-| 5 | `overloads` | 1,222 | |
-| 6 | `classrules`, `operatorof`, `initorder`, `repeatable`, `annottarget`, `annotambig` | 1,479 | |
-| 7 | `inherited`, `inheritedprop`, `strict_equals`, `delegationself`, `delegationgeneric` | 2,590 | |
-| 8 | `inlinechecks`, `inlinevisible`, `inline` | 2,611 | |
-| 9 | `variance`, `bounds`, `typeparams` | 1,615 | |
-| 10 | `visibility`, which every part uses | 1,530 | |
+| 5 | `overloads` | 1,222 | yes |
+| 6 | `classrules`, `operatorof`, `initorder`, `repeatable`, `annottarget`, `annotambig` | 1,479 | yes |
+| 7 | `inherited`, `inheritedprop`, `strict_equals`, `delegationself`, `delegationgeneric` | 2,590 | yes |
+| 8 | `inlinechecks`, `inlinevisible`, `inline` | 2,611 | yes |
+| 9 | `variance`, `bounds`, `typeparams` | 1,615 | but `variance` |
+| 10 | `visibility`, which every part uses | 1,530 | yes |
 | 11 | `annotation`, `annotations`, `annotresolve`, `annottypeargs`, `typeannot`, `jvmannot` and smaller ones | 5,721 | |
 | 12 | `expect`, `expectmatch` | 2,308 | yes. `jsig` moves with the reading of library classes |
 | 13 | `imports`, `starimports`, `platformclass` | 1,345 | yes, but for the lookup of imported names, which is part of the inference |
@@ -582,6 +582,7 @@ that returns one. None has a fix planned yet.
 - An unresolved label is reported at the `return` or `this` before it.
 - An operator on an element whose type needs an opt-in, as in `a[0]++`, is
   reported at the `[`, where JetBrains' has the start of `a`.
+- `@JvmRecord data class R(var y: Int)`: the error is at `y`, not at `var`.
 
 **Missing warnings**
 

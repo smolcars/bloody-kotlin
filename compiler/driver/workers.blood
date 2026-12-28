@@ -7,7 +7,7 @@ namespace driver
 priv enum FileJob {
     Parse {
         paths: rt.Slice<rt.Str>,
-        io_errors: rt.Slice<rt.Iface>,
+        failed: arena.Row<arena.Ref<Option<failures.Failure>>>,
         sources: rt.Slice<rt.Str>,
         files: rt.Slice<syntax.FilePtr>,
         errors: rt.Slice<rt.Slice<syntax.ErrorPtr>>,
@@ -17,15 +17,14 @@ priv enum FileJob {
         options: codegen.OptionsPtr,
         sources: rt.Slice<rt.Str>,
         files: rt.Slice<syntax.FilePtr>,
-        errors: rt.Slice<rt.Iface>,
+        failed: arena.Row<arena.Ref<Option<failures.Failure>>>,
         parts: rt.Slice<classfile.ClassPtr>,
         facades: rt.Slice<bool>,
-        writer: ClassWriterPtr,
-        output: rt.Str,
+        writer: ClassWriter,
     },
     Java {
         paths: rt.Slice<rt.Str>,
-        errors: rt.Slice<rt.Iface>,
+        failed: arena.Row<arena.Ref<Option<failures.Failure>>>,
         files: rt.Slice<javasrc.FilePtr>,
         roots: arena.Table<rt.Str, rt.Str>,
     },
@@ -72,12 +71,22 @@ priv fn parallel(count: i64, jobs: i64, job: FileJob) needs { rt.Go } {
     let failed = rt.shared.Counter.new()
     let batch = rt.Ptr.new<Batch>(Batch { count, next: rt.shared.Counter.new(), job, done, failures: failed })
     rt.go_up_to(workers, rt.Func.of(31, batch.h))
-    // The errors of the files that are done: workers may still write the others.
-    let known = rt.Slice.make<rt.Iface>(count, count)
+    // The failures of the files that are done: workers may still write the others.
+    let known = [Option<failures.Failure>.None for _ in 0i64..count]
     for _ in 0i64..count {
         match done.take_within(if failed.read() == 0 { 0 } else { STUCK }) {
-            .Item(index) => { if job is .Emit { errors, .. } { known.set(index, errors.at(index)) } }
-            _ => rt.give_up(gen.m_Error(failures.join(known)).concat(rt.text("\nthe other files take too long after that"))),
+            .Item(index) => { if job is .Emit { failed, .. } { known[index.to_u64()] = failed.at(index.to_u64()).get() } }
+            _ => {
+                let text: Vec<u8> = []
+                for one in known {
+                    if one is .Some(failure) {
+                        text.push_bytes(failure.text.view())
+                        text.push('\n')
+                    }
+                }
+                text.push_bytes("the other files take too long after that")
+                rt.give_up(rt.Str.copy_bytes(text))
+            }
         }
     }
 }
@@ -102,12 +111,12 @@ pub fn worker_failed(env: u32) needs { rt.Go } {
     let _ = rt.try_go(rt.Func.of(31, work))
 }
 
-priv fn FileJob.run(job: FileJob, i: i64, failed: rt.Func) needs { rt.Go } {
+priv fn FileJob.run(job: FileJob, i: i64, after: rt.Func) needs { rt.Go } {
     match job {
-        .Parse { paths, io_errors, sources, files, errors, warnings } => {
+        .Parse { paths, failed, sources, files, errors, warnings } => {
             let path = paths.at(i)
             rt.working_on(path)
-            let data = disk.read(path.raw()) catch { e => return io_errors.set(i, disk.failure(e)) }
+            let data = disk.read(path.raw()) catch { e => return failed.at(i.to_u64()).set(.Some(failures.Failure.joined([e.message()]))) }
             let src = psi.SourceText(rt.slice_of<u8>(data))
             sources.set(i, src)
             let (file, hard, soft) = parse(path, src)
@@ -115,18 +124,13 @@ priv fn FileJob.run(job: FileJob, i: i64, failed: rt.Func) needs { rt.Go } {
             errors.set(i, hard)
             warnings.set(i, soft)
         }
-        .Java { paths, errors, files, roots } => {
+        .Java { paths, failed, files, roots } => {
             let path = paths.at(i)
             rt.working_on(path)
-            let data = disk.read(path.raw()) catch { e => return errors.set(i, disk.failure(e)) }
-            let (file, parse_error) = javasrc.Parse(path, rt.Str.copy_bytes(data))
-            files.set(i, file)
+            let data = disk.read(path.raw()) catch { e => return failed.at(i.to_u64()).set(.Some(failures.Failure.joined([e.message()]))) }
             // A recovered Java file is usable. javac owns its syntax errors.
-            if file.is_nil() {
-                errors.set(i, parse_error)
-                return
-            }
-            errors.set(i, rt.Iface {})
+            let (file, _) = javasrc.read(path, rt.Str.copy_bytes(data)) catch { e => return failed.at(i.to_u64()).set(.Some(e)) }
+            files.set(i, file)
             if roots.find(path) is .Some(root) { javaRootClasses(file, root) }
         }
         .Reparse { output, files, sources } => {
@@ -134,18 +138,18 @@ priv fn FileJob.run(job: FileJob, i: i64, failed: rt.Func) needs { rt.Go } {
             let (file, _, _) = parse(files.at(i).Path(), sources.at(i))
             output.set(i, file)
         }
-        .Emit { options, sources, files, errors, parts, facades, writer, output } => {
+        .Emit { options, sources, files, failed, parts, facades, writer } => {
             let file = files.at(i)
             rt.working_on(file.Path())
             let settings = options.get_()
             // Metro can generate additional files without source offsets.
-            if i >= sources.len() { settings.FunctionOffsets = arena.Table<syntax.FilePtr, rt.Ptr<driver.FunctionSpans>> {} }
-            let classes = codegen.GenerateFile(file, settings, codegen.Crash { error: errors.sub(i, i + 1), after: failed })
+            if i >= sources.len() { settings.FunctionOffsets = arena.Table<syntax.FilePtr, rt.Ptr<FunctionSpans>> {} }
+            let classes = codegen.GenerateFile(file, settings, codegen.Crash { failure: failed.at(i.to_u64()), after })
             for index in 0i64..classes.len() {
                 let c = classes.at(index)
                 if !c.Part.is_nil() { parts.set(i, c.Part) }
                 if !facades.at(i) && rt.Str.eq(c.Name, file.Class()) { facades.set(i, true) }
-                writer.write(output, c.Name, c.Bytes)
+                writer.write(c.Name, c.Bytes)
             }
         }
     }

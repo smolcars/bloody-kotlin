@@ -2,6 +2,7 @@
 
 Each function yields facts about one class, as what it is about and what is so.
 """
+from collections import Counter
 import re
 
 import kotlin_metadata
@@ -118,6 +119,13 @@ def inlined(of):
 def local_names(of):
     for method in of.methods:
         yield f"{of.name}.{method.name}{method.descriptor}", sorted(method.code.local_names) if method.code else []
+
+
+def inlined_functions(of):
+    """How often the body of each inline function is in a method."""
+    for method in of.methods:
+        for name, count in Counter(name for name in method.code.local_names if name.startswith("$i$f$")).items() if method.code else ():
+            yield f"{of.name}.{method.name} {name}", count
 
 
 def tails(of):

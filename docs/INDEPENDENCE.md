@@ -12,7 +12,7 @@ remain in history.
 | Command line and compile requests | [cmd/kc](../compiler/cmd/kc), [options](../compiler/options) and [driver](../compiler/driver) |
 | Syntax, types, checking and lowering | [syntax](../compiler/syntax), [types](../compiler/types), [check](../compiler/check) and [lower](../compiler/lower) |
 | Rules about declarations | [checks](../compiler/checks) has the rules that don't need the shared heap. [check](../compiler/check) describes the declarations to them and reports what they find. |
-| Type inference | [infer](../compiler/infer) is the start of a replacement for the inference in check. Nothing uses it yet. See its [design](INFERENCE.md). |
+| Type inference | [infer](../compiler/infer) replaces the inference in check step by step. Literals and branches use it. See its [design](INFERENCE.md). |
 | Compiler plugins | [plugins](../compiler/plugins) has a package for each plugin that is rewritten: Parcelize so far. A package gets plain descriptions of the classes and returns Kotlin code and errors. Files with the plugins' names in check and codegen describe the classes and use the result. |
 | JVM output | [codegen](../compiler/codegen), [classfile](../compiler/classfile) and [inline](../compiler/inline), which copies inline function bodies into their callers |
 | Libraries on the class path | [classpath](../compiler/classpath) indexes JARs and the JDK. [jvm](../compiler/jvm) reads the declarations of class files, and [classfile](../compiler/classfile) hands them to the packages that still use the shared heap. [metadata](../compiler/metadata) reads and writes Kotlin metadata, and [kmeta](../compiler/kmeta) hands it to the packages that still use the shared heap. [javasrc](../compiler/javasrc) reads Java source files. |
@@ -26,7 +26,7 @@ remain in history.
 | Byte buffers and input | [byteio](../compiler/byteio) owns buffers and cursors. [Scanning](../rt/scan.blood) and [UTF-8](../rt/utf8.blood) operate on borrowed bytes. |
 | Errors and streams | [failures](../compiler/failures) owns messages, joined errors and typed lookup. [streams](../compiler/streams) owns buffered I/O and line scanning. |
 | Files | [Directory walks](../compiler/files/walk.blood) take borrowed visitors. A callback receives the path, entry and error directly. [Directory copies](../compiler/files/copy.blood) and [file information](../compiler/files/info.blood) share the same entry and errors. |
-| Time and cancellation | [Clock values](../rt/clock) keep calendar and elapsed time separate. [Durations](../rt/duration) read and print intervals. [Timers](../compiler/schedule/timers.blood) govern deadlines. [Tokens](../compiler/schedule/cancellation.blood) cancel work. |
+| Time | [Clock values](../rt/clock) keep calendar and elapsed time separate. [Durations](../rt/duration) read and print intervals. |
 | Shared state | [Locks and atomic cells](../rt/shared) refer to state in the heap. [Worker groups and caches](../compiler/parallel) coordinate publication, reuse and cleanup on panic. |
 | Host integration | [Paths](../rt/paths), [open files](../compiler/host/file.blood), [folders](../compiler/host/folders.blood), [environment snapshots](../compiler/host/environment.blood) and [finding programs](../compiler/host/find.blood). The compiler never starts a program. The tests do, with a [small helper](../compiler/host/run.blood). |
 | Classpath archives | [archive](../compiler/archive) reads JARs and the compressed resources of JDK images. The JARs of the tests come from a [small writer](../compiler/harness/jar.blood). |
@@ -158,8 +158,8 @@ commit is only built and run once.
 
 [compare_generated.py](../tools/compare_generated.py) writes 3,000 random
 statements from a fixed seed, about number literals, branches, overloads and
-lambdas, and nests thirty kinds of call 22 deep to find calls that take
-exponential time. Both compilers must accept the same statements and the
+lambdas, and 400 trees of branches alone. It also nests thirty kinds of call
+22 deep to find calls that take exponential time. Both compilers must accept the same statements and the
 programs must print the same. The [known differences](../tests/generated/known.tsv)
 are bugs to fix. When a change fixes some, run it with `--update-known` and
 check that no new ones came in. Before a change to the checker is merged,
@@ -167,7 +167,7 @@ search further than CI does, against a build from before the change. This
 takes about seven minutes:
 
 ```sh
-python3 tools/compare_generated.py --seed 2 --count 20000 --base OLD_COMPILER
+python3 tools/compare_generated.py --seed 2 --count 20000 --trees 4000 --base OLD_COMPILER
 ```
 
 Run `blood lint` separately and inspect all warnings. To focus on a

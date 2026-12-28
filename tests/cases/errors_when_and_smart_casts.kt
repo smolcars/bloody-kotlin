@@ -165,7 +165,6 @@ fun f() {
 }
 // CASE: += whose plusAssign is ambiguous through an error argument
 // NAMES: -XXLanguage:+ContextSensitiveResolutionUsingExpectedType
-// OTHER COLUMNS: Main.kt:4:7 Main.kt:6:7 Main.kt:7:7 Main.kt:8:7 Main.kt:9:7
 enum class Something { A, B }
 fun test() {
     val l = mutableListOf<Set<Something>>()

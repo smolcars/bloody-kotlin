@@ -22,9 +22,9 @@ remain in history.
 | Numeric literals and diagnostics | [numeric](../compiler/numeric) spells floats as Java and kotlinc's plugins do and reads Java's hexadecimal ones. The rest is in std. [numbers](../rt/numbers) has the JVM's NaN and remainder. |
 | Quotes in messages | [display](../compiler/display) puts text in quotes and knows which characters are printable. |
 | Value-class method names | [types](../compiler/types/mangled.blood) hashes the signature and encodes five bytes of the hash. |
-| Unicode and text I/O | [text](../compiler/text) owns writers. [Unicode](../compiler/text/unicode) defines identifier categories, whitespace, case mapping and simple folding. [Byte operations](../rt/arena/text.blood) work on texts in the arena. |
+| Unicode and text I/O | [text](../compiler/text) owns writers. [Unicode](../compiler/text/unicode) defines identifier categories, whitespace and case mapping. [Byte operations](../rt/arena/text.blood) work on texts in the arena. |
 | Input | [Scanning](../rt/arena/scan.blood) and [UTF-8](../rt/utf8.blood) operate on borrowed bytes. |
-| Errors | [failures](../compiler/failures) owns messages, joined errors and typed lookup. |
+| Errors | A [Failure](../compiler/failures/failure.blood) has a text, and a kind for what callers ask. |
 | Files | [disk](../compiler/disk) reads, writes and lists files, and works on paths. It gives an error with the operation, the path and the reason. |
 | Time | [Clock values](../rt/clock) keep calendar and elapsed time separate. [Durations](../rt/duration) read and print intervals. |
 | Shared state | [Locks and atomic cells](../rt/shared) refer to state in the heap. [Worker groups and caches](../compiler/parallel) coordinate publication and reuse. |
@@ -32,7 +32,6 @@ remain in history.
 | Classpath archives | [archive](../compiler/archive) reads JARs and the compressed resources of JDK images. The JARs of the tests come from a [small writer](../compiler/archive/writer_tests.blood). |
 | Server protocol | [protocol](../compiler/protocol) reads and writes JSON lines. |
 | Profiles | [profile](../compiler/profile) writes CPU and memory profiles. |
-| Leftovers of the translation | [typeid](../compiler/typeid) numbers the kinds of errors. |
 | Memory and host operations | [rt](../rt) implements handles, threads, strings, maps and slices. |
 | Tests | Native tests live in `*_tests.blood` beside the code. [Programs](../tests/cases) are judged by JetBrains' compiler. [kotlin_suites.py](../tools/kotlin_suites.py) runs Kotlin's own test data, which [kotlin_tests.py](../tools/kotlin_tests.py) reads. |
 
@@ -115,6 +114,7 @@ blood test
 blood check
 python3 -m unittest discover -s tools
 python3 -m unittest discover -s tools/apps
+(cd tools/proof && blood check && blood test)
 python3 tools/build_blood.py
 python3 tools/compare_cases.py
 python3 tools/compare_programs.py
@@ -146,6 +146,7 @@ make one. The same works for any two commits that are on GitHub:
 gh workflow run outputs.yml -f old=main -f new=BRANCH
 ```
 
+The report comes from `proof compare-records OLD NEW`, one of the [tools in Blood](#tools-in-blood).
 A record is kept for 14 days under the name of the compiler's sources, so a
 commit is only built and run once.
 
@@ -189,3 +190,27 @@ the modules that a run of the apps recorded, too.
 ```sh
 python3 tools/compare_outputs.py OLD NEW --kotlin "${KOTLIN_SOURCE:?}"
 ```
+
+## Tools in Blood
+
+The tools that check the compiler move from Python to one Blood program,
+[tools/proof](../tools/proof). It's a package of its own, outside the
+workspace, so a changed tool doesn't rebuild the compiler or end up in its CLI.
+Build it and list its tools with
+
+```sh
+(cd tools/proof && blood build -o "${BLOODY_KOTLIN_WORK:?}/bin/proof")
+"$BLOODY_KOTLIN_WORK/bin/proof"
+```
+
+CI tests and builds it once for each version of its sources, with the action
+[tools](../.github/actions/tools/action.yml), which puts `proof` on the path.
+
+- Each tool is a file and namespace of its own with `pub fn main_(args: Vec<str>) -> u8`
+  and a line in [main.blood](../tools/proof/main.blood). It reads its arguments with `cli.parse`.
+- Its tests are in a file `..._tests.blood` beside it. What several tools need goes into a
+  namespace beside them, as [lines](../tools/proof/lines.blood) and [differences](../tools/proof/differences.blood).
+- It uses `std` where it can. Another of Blood's packages has to be downloaded for each build, so add one
+  only for something that is worth it.
+- It replaces a tool in Python only when both gave the same results for the same real inputs, also
+  for those that have to fail. The pull request that adds it removes the Python file and its tests.

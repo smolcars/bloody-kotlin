@@ -105,7 +105,6 @@ fun String.ext() {
 // CASE: enum and sealed class constructors called from outside
 // NAMES:
 // ONLY JETBRAINS: Main.kt:5:27: PROTECTED_CONSTRUCTOR_NOT_IN_SUPER_CALL
-// OTHER COLUMNS: Main.kt:7:9
 enum class E { A, B; fun f() = E() }
 sealed class S {
     companion object { fun s() = S() }

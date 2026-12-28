@@ -314,9 +314,9 @@ or more pull requests for each row.
 | 5 | `object`, `anon` | 1,945 | yes |
 | 6 | `companions`, `delegated`, `localfun`, `propfun`, `typeref`, `scope` | 3,092 | yes |
 | 7 | `suppress`, `suppressible`, `inlinefun`, `suspend` | 4,048 | yes |
-| 8 | `flow`, `narrowing`, `funcnarrow`, `always_jumps` | 4,959 | |
+| 8 | `flow`, `narrowing`, `funcnarrow`, `always_jumps` | 4,959 | yes |
 | 9 | `when`, `exceptions`, `equality` | 2,583 | yes |
-| 10 | `stmt` | 4,007 | |
+| 10 | `stmt` | 4,007 | yes |
 
 The other 117,000 lines resolve calls, types and expressions or belong to
 plugins. Calls and types are part of the new inference, step 2 above. The plugins

@@ -10,8 +10,17 @@ inline fun <reified T> sum(values: List<Any?>): Any? { var last: T = values[0] a
 inline fun <reified T> notNull(value: Any?): Any? = value as (T & Any)
 inline fun <reified T> ofUInt(value: UInt?): Any? = value as T
 inline fun <reified T> ofId(value: Id?): Any? = value as T
+inline fun <reified T> ofName(value: Name?): Any? = value as T
+inline fun <reified T> like(value: Any?, sample: T): Any? = value as T
+inline fun <reified S> notNullLike(value: Any?, sample: S): Any? = like(value, sample!!)
+fun plain(value: UInt?): Any = value as Any
+fun plain(value: Id?): Shown = value as Shown
+fun plain(value: Name?): Any = value as Any
+@Suppress("CAST_NEVER_SUCCEEDS") fun other(value: Name?): Comparable<*> = value as Comparable<*>
+interface Shown
 class Outer { class Nested }
-@JvmInline value class Id(val n: Int)
+@JvmInline value class Id(val n: Int) : Shown
+@JvmInline value class Name(val s: String)
 fun attempt(block: () -> Any?): String = try { "${block()}" } catch (e: RuntimeException) { "${e.javaClass.simpleName}: ${(e as? NullPointerException)?.message}" }
 
 fun main() {
@@ -28,5 +37,15 @@ fun main() {
     for (v in listOf(null, Id(3))) {
         println(attempt { ofId<Int>(v) } + ", " + attempt { ofId<Id>(v) } + ", " + attempt { ofId<String>(v) } + ", " + attempt { (v as Any?) as Id } + ", " + attempt { v?.n as Any })
     }
+    for (v in listOf(null, Name("n"))) {
+        println(attempt { ofName<Int>(v) } + ", " + attempt { ofName<Int?>(v) } + ", " + attempt { ofName<Name>(v) } + ", " + attempt { ofName<Any>(v) })
+        println(attempt { plain(v) } + ", " + attempt { other(v) })
+    }
+    println(attempt { plain(null as UInt?) } + ", " + attempt { plain(1u) } + ", " + attempt { plain(null as Id?) } + ", " + attempt { plain(Id(4)) })
+    for (v in listOf(null, 1)) {
+        println(attempt { notNullLike<Int?>(v, 1) } + ", " + attempt { notNullLike<Int>(v, 1) } + ", " + attempt { notNullLike<String?>(v, "s") } + ", " + attempt { notNullLike<String>(v, "s") })
+    }
+    class Local
+    println(attempt { (null as Any?) as Local })
     println(attempt { (null as Any?) as Outer } + ", " + attempt { (null as Any?) as Outer.Nested } + ", " + attempt { (null as Any?) as Map<String, Outer> })
 }

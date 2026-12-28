@@ -12,6 +12,19 @@ suspend fun both(k: Kind) { show(when (k) { Kind.A -> a(); Kind.B -> b() }) }
 suspend fun first(k: Kind) { show(when (k) { Kind.A -> a(); Kind.B -> 3 }) }
 suspend fun last(k: Kind): Int = show(when (k) { Kind.A -> 4; else -> b() }) + show(when (k) { Kind.A -> a(); Kind.B -> 5 })
 
+// Suspending calls that are never reached.
+suspend fun stops(k: Kind, stop: Boolean): Int {
+    val text = "text $k"
+    val n = show(when (k) { Kind.A -> a(); Kind.B -> if (!stop) b() else { return 0; a() } })
+    println(text)
+    return n
+}
+suspend fun throws(k: Kind): Int {
+    val text = "text $k"; val long = 7L
+    try { show(if (k == Kind.A) throw IllegalStateException(text) else b()); show(throw IllegalStateException("$text $long")) } catch (e: IllegalStateException) { println(e.message) }
+    while (true) { return a(); val more = 1.5; show(b()); println(more) }
+}
+
 suspend fun again(k: Kind) {
     var n = 0
     while (n < 3) {
@@ -29,6 +42,7 @@ suspend fun main() {
         first(k)
         println(last(k))
         again(k)
+        println("${stops(k, false)} ${stops(k, true)} ${throws(k)}")
         lambda(k)(Sink { println("emit $it") })
     }
 }

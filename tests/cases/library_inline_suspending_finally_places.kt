@@ -17,6 +17,8 @@ suspend inline fun <T> guarded(block: () -> T): T = try { block() } finally { tr
 suspend inline fun <T> escaping(block: () -> T): T = try { block() } finally { if (next() > 0) throw IllegalArgumentException("escaped ${next()}") }
 suspend inline fun <T> withLast(crossinline last: suspend () -> Unit, block: () -> T): T = try { block() } finally { last(); println("l") }
 suspend inline fun <reified T : Any> typed(block: () -> Any): T { try { return block() as T } finally { println("${T::class.simpleName} ${next()} ${T::class == String::class}") } }
+suspend inline fun <T> nested(end: () -> Unit, block: () -> T): T = try { block() } finally { try { end() } finally { val got = next(); println("nested $got"); if (failing) throw IllegalStateException("n$got") } }
+inline fun <T> nestedPlain(end: () -> Unit, block: () -> T): T = try { block() } finally { try { end() } finally { println("plain"); if (failing) throw IllegalStateException("p") } }
 class Lock { var n = 0; suspend fun lock() { n += next() }; suspend fun unlock() { n -= next() } }
 suspend inline fun <T> Lock.with(block: () -> T): T { lock(); try { return block() } finally { unlock(); println("n $n") } }
 fun start(block: suspend () -> Unit) {
@@ -40,11 +42,13 @@ suspend fun m(x: Int): String = "a" + x + listOf(1L, 2.0, direct { if (x == 1) r
 suspend fun tail(x: Int) = direct { if (x == 1) return@direct 5; x }
 suspend fun unit(x: Int) { direct { if (x == 1) return; println("u") } }
 suspend fun ones(x: Int): Boolean { val q = raw { if (x > 1) return true; if (x == 1) return false; false }; return !q }
+suspend fun twice(x: Int): String = try { nested({ println("end ${next()}"); if (x == 1) return "end" }) { if (x < 3) return "block"; "last" } } catch (e: IllegalStateException) { "twice ${e.message} ${next()}" }
+fun twicePlain(x: Int): String = try { nestedPlain({ println("end"); if (x == 1) return "end" }) { if (x < 3) return "block"; "last" } } catch (e: IllegalStateException) { "twice ${e.message}" }
 class C(val name: String) { var p = 0; suspend fun run(x: Int): C { direct { p++; if (x == 1) return this; if (x == 2) return C("n$p") }; return C(name + p) } }
 fun main() {
     for (x in 0..3) {
         start { println(a(x)); println(b(x)); println(c(x)); println(d(x)) }
-        for (fail in listOf(false, true)) { failing = fail; start { println(e(x)) } }
+        for (fail in listOf(false, true)) { failing = fail; start { println(e(x)); println(twice(x)); println(twicePlain(x)) } }
         start { println(f(x)); println(g(x)); println(h(x)) }
         start { println(k(Lock(), x)); println(k(Lock(), null)); println(m(x)) }
         start { println(tail(x)); unit(x); println(ones(x)); println(C("c").run(x).name) }

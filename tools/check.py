@@ -31,13 +31,14 @@ def checks(sources, apps):
     yield "workspace check", ["blood", "check"]
     yield "tool tests", [sys.executable, "-m", "unittest", "discover", "-s", "tools"]
     yield "app tool tests", [sys.executable, "-m", "unittest", "discover", "-s", "tools/apps"]
-    yield "tests of the tools in Blood", ["sh", "-c", "cd tools/proof && blood check && blood test"]
+    yield "tools build", ["sh", "-c", 'cd tools/proof && blood check && blood test && mkdir -p "$BLOODY_KOTLIN_WORK/bin" && blood build -o "$BLOODY_KOTLIN_WORK/bin/proof"']
     yield "compiler build", python("build_blood.py")
     yield "test runner build", python("build_blood.py", "--tests")
     yield "small programs", python("compare_cases.py")
     yield "programs of each kind", python("compare_programs.py")
     yield "options", python("check_options.py")
-    yield "repeated compiles", python("check_repeats.py")
+    yield "repeated compiles", ["proof", "check-repeats"]
+    yield "servers and more workers", ["proof", "check-same"]
     yield "generated programs", python("compare_generated.py")
     yield "Kotlin conformance", python("compare_kotlin.py", sources)
     yield "package tests", python("compare_packages.py")
@@ -52,7 +53,7 @@ def environment(work, inputs):
         path = Path(env.get(name, ""))
         if ".." in path.parts or work not in path.parents:  # macOS always sets TMPDIR to its own disk
             env[name] = str(work / folder)
-    env["PATH"] = f"{env['KOTLIN_HOME']}/bin{os.pathsep}{env['PATH']}"
+    env["PATH"] = os.pathsep.join((str(work / "bin"), f"{env['KOTLIN_HOME']}/bin", env["PATH"]))
     return env
 
 

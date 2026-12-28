@@ -1,0 +1,317 @@
+/// Checks that a program gives the same class files however it is compiled: with one worker or many, alone or in a
+/// server that has compiled other programs before, into an empty folder or one that has files.
+namespace check_same
+
+/// Check that programs give the same class files with one worker or many, alone or in a server, in empty or used folders.
+@derive(cli.Command)
+@cli.Command(name: "check-same")
+priv struct Options {
+    @cli.Command(help: "Check this one instead of the one that was built")
+    compiler: Option<str>
+}
+
+/// The differences that the report shows.
+priv const SHOWN: u64 = 50
+
+/// What a compile gave.
+pub struct Outcome { code: i64, output: str, files: Vec<trees.Entry> }
+
+pub struct Check { compiler: str, root: str, library: str, many: str, ignores_case: bool, count: u64 = 0, wrong: Vec<str> = [] }
+
+pub fn main_(args: Vec<str>) -> u8 needs { work.System } fails { cli.Usage, std.sys.IoError, work.Refused } {
+    let options = cli.parse<Options>(args)?
+    let compiler = work.compiler(options.compiler)?
+    let scratch = std.test.TempDir.new_in(std.path.join(work.folder()?, "tmp"), "same")?
+    defer std.test.TempDir.close_quiet(move scratch)
+    // A file system that ignores case keeps the name that a file had first.
+    std.sys.write_text(scratch.join("case")?, "")?
+    let many = std.num.max(8, processors()?)
+    let check = Check { compiler, root: scratch.path(), library: work.library()?, many: "$many", ignores_case: std.sys.Fs.exists(scratch.join("CASE")?)? }
+    check.workers()?
+    check.markers()?
+    check.failures()?
+    check.served()?
+    check.modules()?
+    check.emptied()?
+    check.kept()?
+    for i in 0..std.num.min(check.wrong.len(), SHOWN) { std.sys.Stdio.write_out("${lines.start(check.wrong[i], 2000)}\n")? }
+    if !check.wrong.is_empty() { fail work.refuse("${check.wrong.len()} checks failed") }
+    std.sys.Stdio.write_out("Every program gave the same class files\n")?
+    0
+}
+
+/// How many processors this machine has.
+priv fn processors() -> u64 needs { std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    let command = std.sys.command("getconf")
+    command.args = ["_NPROCESSORS_ONLN"]
+    try { std.num.parse_u64(std.sys.Process.run_status(command)?.stdout.trim())? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => { fail work.refuse("getconf doesn't say how many processors there are") }
+        _ => ?
+    }
+}
+
+/// A new empty folder.
+priv fn Check.folder(mut check: Check) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    check.count += 1
+    let folder = std.path.join(check.root, "${check.count}")
+    std.sys.Fs.make_dir_all(folder)?
+    folder
+}
+
+/// Writes files to a new folder and returns their paths.
+priv fn Check.write(mut check: Check, files: Vec<(str, str)>) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folder = check.folder()?
+    let paths: Vec<str> = []
+    for (name, text) in files {
+        let path = std.path.join(folder, name)
+        std.sys.write_text(path, text)?
+        paths.push(path)
+    }
+    paths
+}
+
+/// Compiles in a process of its own.
+priv fn Check.alone(check: Check, args: Vec<str>, out: str, seconds: u64) -> Outcome needs { work.System } fails { std.sys.IoError, work.Refused } {
+    let command = std.sys.command(check.compiler)
+    command.args = with(["-d", out.clone()], args)
+    command.cwd = check.root.clone()
+    command.timeout_ns = seconds * 1_000_000_000
+    let done = std.sys.Process.run_status(command)?
+    let code = match done.status {
+        .Code(code) => code.to_i64()
+        .Signal(number) => -number.to_i64()
+        .Unknown => { fail work.refuse("A compile ended in an unknown way") }
+    }
+    Outcome { code, output: "${done.stdout}${done.stderr}", files: check.files(out)? }
+}
+
+priv fn Check.in_server(check: Check, mut running: server.Server, args: Vec<str>, out: str) -> Outcome needs { work.System } fails { std.sys.IoError, work.Refused } {
+    let reply = running.compile(with(["-d", out.clone()], args))?
+    Outcome { code: reply.code, output: reply.out, files: check.files(out)? }
+}
+
+priv fn Check.files(check: Check, folder: str) -> Vec<trees.Entry> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found = trees.read(folder)?
+    if check.ignores_case {
+        for entry in mut found { entry.path = entry.path.lower() }
+        found.sort_by { a, b => a.path.cmp(b.path) }
+    }
+    found
+}
+
+priv fn with(move first: Vec<str>, more: Vec<str>) -> Vec<str> {
+    first.append_cloned(more)
+    first
+}
+
+/// Writes down what is wrong unless it's right.
+priv fn Check.expect(mut check: Check, right: bool, wrong: str) {
+    if !right { check.wrong.push(wrong.clone()) }
+}
+
+pub fn Check.same(mut check: Check, name: str, got: Outcome, want: Outcome) {
+    check.expect(got.code == want.code, "$name: the code is ${got.code}, not ${want.code}")
+    check.expect(got.output == want.output, "$name: the output is ${std.text.fmt_quoted(got.output)}, not ${std.text.fmt_quoted(want.output)}")
+    let changes = trees.compare(got.files, want.files)
+    check.expect(changes.only_one.is_empty(), "$name: other files: ${std.text.join(changes.only_one, ", ")}")
+    for file in changes.different { check.expect(false, "$name: $file is different") }
+}
+
+/// A program is right if it compiles without a word, or, if it has a mistake, says that.
+pub fn Check.answer(mut check: Check, name: str, got: Outcome, mistake: str) {
+    let right = if mistake.is_empty() { got.code == 0 && got.output.is_empty() } else { got.code == 1 && got.output.contains(mistake) }
+    check.expect(right, "$name: exit ${got.code}, ${std.text.fmt_quoted(got.output)} doesn't have ${std.text.fmt_quoted(mistake)}")
+}
+
+/// Whether a file is there and has a text somewhere.
+priv fn has(files: Vec<trees.Entry>, path: str, text: str) -> bool {
+    if trees.find(files, path) is .Some(entry) && entry.data is .Some(data) { std.text.from_utf8_lossy(data).contains(text) } else { false }
+}
+
+priv fn Check.workers(mut check: Check) needs { work.System } fails { std.sys.IoError, work.Refused } {
+    let library: Vec<str> = ["-cp", check.library.clone()]
+    let _ = check.many_workers("objects", same_programs.objects(), ["-no-jdk"], 10)?
+    let lambdas = check.many_workers("lambdas", same_programs.lambdas(), library, 5)?
+    for name in ["trans", "isA"] {
+        let class = "repro/LibKt$$$name$$1.class"
+        check.expect(has(lambdas.files, class, "Lib.kt") && !has(lambdas.files, class, "Use"), "lambdas: $name's class isn't that of the function's file")
+    }
+    for n in 0u64..32 {
+        check.expect(has(lambdas.files, "repro/Use${n}Kt$$is$n$$$$inlined$$isA$$1.class", "repro/C$n"), "lambdas: no class checks for C$n")
+    }
+    let _ = check.many_workers("library", same_programs.library_users(), library, 2)?
+}
+
+/// Compiles with one worker, which has to work, and some rounds with many. Returns what the one gave.
+priv fn Check.many_workers(mut check: Check, name: str, files: Vec<(str, str)>, options: Vec<str>, rounds: u64) -> Outcome
+needs { work.System } fails { std.sys.IoError, work.Refused } {
+    let args = with(options.clone(), check.write(files)?)
+    let want = check.alone(with(["-j", "1"], args), check.folder()?, 120)?
+    check.answer(name, want, "")
+    check.repeat(name, args, want, rounds)?
+    want
+}
+
+priv fn Check.repeat(mut check: Check, name: str, args: Vec<str>, want: Outcome, rounds: u64) needs { work.System } fails { std.sys.IoError, work.Refused } {
+    for _ in 0..rounds {
+        let got = check.alone(with(["-j", check.many.clone()], args), check.folder()?, 120)?
+        check.same("$name with ${check.many} workers", got, want)
+    }
+}
+
+/// Every file is told the same about markers that the workers read at the same time.
+priv fn Check.markers(mut check: Check) needs { work.System } fails { std.sys.IoError, work.Refused } {
+    check.marked("markers", same_programs.markers(), 0, [("DSL_MARKER_APPLIED_TO_WRONG_TARGET", 32 * 16), ("OPT_IN_WITHOUT_ARGUMENTS", 32)])?
+    check.marked("misused markers", same_programs.misused(), 1, [("OPT_IN_USAGE_ERROR", 32), ("DSL_SCOPE_VIOLATION", 32)])?
+}
+
+priv fn Check.marked(mut check: Check, name: str, files: Vec<(str, str)>, code: i64, wanted: Vec<(str, u64)>)
+needs { work.System } fails { std.sys.IoError, work.Refused } {
+    let args = with(["-Xrender-internal-diagnostic-names", "-cp", check.library.clone()], check.write(files)?)
+    let want = check.alone(with(["-j", "1"], args), check.folder()?, 120)?
+    let found = diagnostics(want.output)
+    let right = want.code == code && found.len() == wanted.len()
+    for (diagnostic, count) in wanted { right = right && found.lookup(diagnostic) == .Some(count) }
+    check.expect(right, "$name: exit ${want.code} with $found")
+    check.repeat(name, args, want, 5)?
+}
+
+/// How often each diagnostic is named, as in `[UNUSED_VARIABLE]`.
+pub fn diagnostics(output: str) -> Map<str, u64> {
+    let found: Map<str, u64> = Map.new()
+    for part in output.split("[") {
+        let end = std.text.skip_bytes(part, 0) { c => std.text.is_ascii_upper(c) || c == '_' }
+        if end == 0 || end == part.len() || part.byte(end) != ']' { continue }
+        let name = part[0..end].clone()
+        let count = found.lookup(name) ?? 0
+        found.insert(name, count + 1)
+    }
+    found
+}
+
+/// Files that the code generator fails on are all reported, in the order of the sources, and the others are written.
+priv fn Check.failures(mut check: Check) needs { work.System } fails { std.sys.IoError, work.Refused } {
+    let paths = check.write(same_programs.failing())?
+    let (sound, errors): (Vec<str>, Vec<str>) = ([], [])
+    for n in 0..paths.len() {
+        if n > 0 && n % 3 == 0 { sound.push(paths[n].clone()) } else { errors.push("${paths[n]}: code generation failed: no descriptor for type <error>") }
+    }
+    let options: Vec<str> = ["-no-jdk", "-cp", check.library.clone(), "-j"]
+    let want = check.alone(with(with(options.clone(), ["1"]), sound), check.folder()?, 120)?
+    check.answer("the sound files", want, "")
+    for jobs in 1u64..9 {
+        let got = check.alone(with(with(options.clone(), ["$jobs"]), paths), check.folder()?, 20)?
+        check.expect(got.code == 1 && lines.split(got.output) == errors, "with $jobs workers the errors are ${std.text.fmt_quoted(got.output)}")
+        for entry in want.files {
+            if !entry.path.ends_with(".class") { continue }
+            let same = if trees.find(got.files, entry.path) is .Some(other) { other.data == entry.data } else { false }
+            check.expect(same, "with $jobs workers ${entry.path} is different")
+        }
+    }
+    // A method that is too large, of an inline function: its file fails with the lock, too, and the others don't wait for it.
+    let large = check.write(same_programs.too_large())?
+    let got = check.alone(with(["-cp", check.library.clone(), "-j", "4"], large), check.folder()?, 20)?
+    check.expect(got.code == 1 && got.output.count("\n") == 1 && got.output.contains("LargeKt.large: method too large"),
+        "a method that is too large gives ${std.text.fmt_quoted(lines.start(got.output, 200))}")
+}
+
+/// Programs that use the same names for other things, one after another in one server.
+priv fn Check.served(mut check: Check) needs { work.System } fails { std.sys.IoError, work.Refused } {
+    let running = server.Server.new(check.compiler, check.root)
+    {
+        errdefer server.Server.abort(move running)
+        for round in 0u64..2 {
+            for n in 0..same_programs.PROGRAMS.len() {
+                let (text, mistake) = same_programs.PROGRAMS[n]
+                let args = with(["-cp", check.library.clone()], check.write([("a.kt", text.clone())])?)
+                check.compare("program $n, round $round", mut running, args, mistake)?
+            }
+        }
+    }
+    server.Server.close(move running)?
+}
+
+/// The server has to answer as a process of its own.
+priv fn Check.compare(mut check: Check, name: str, mut running: server.Server, args: Vec<str>, mistake: str) needs { work.System } fails { std.sys.IoError, work.Refused } {
+    let got = check.in_server(mut running, args, check.folder()?)?
+    // Some programs only have to give the same as alone.
+    if mistake != same_programs.ANYTHING { check.answer(name, got, mistake) }
+    let want = check.alone(args, check.folder()?, 120)?
+    check.same(name, got, want)
+}
+
+/// A build writes each module to the same place, a folder after the library or a jar before it.
+priv fn Check.modules(mut check: Check) needs { work.System } fails { std.sys.IoError, work.Refused } {
+    for kind in ["folder", "jar"] {
+        let module = check.folder()?
+        let packed = "$module.jar"
+        let running = server.Server.new(check.compiler, check.root)
+        {
+            errdefer server.Server.abort(move running)
+            for round in 0u64..2 {
+                for n in 0..same_programs.MODULES.len() {
+                    let (text, user, mistake) = same_programs.MODULES[n]
+                    let name = "module $n in a $kind, round $round"
+                    std.sys.Fs.remove_tree(module)?
+                    let made = with(["-Xallow-kotlin-package", "-module-name", "a", "-cp", check.library.clone()], check.write([("a.kt", text.clone())])?)
+                    let got = check.alone(made, module, 120)?
+                    check.answer(name, got, "")
+                    let args: Vec<str> = ["-j", "2", "-module-name", "b", "-cp", "${check.library}:$module"]
+                    if kind == "jar" {
+                        std.sys.Fs.write(packed, jar.pack(trees.read(module)?))?
+                        args = ["-j", "2", "-module-name", "b", "-build-cp", packed.clone(), "-cp", "$packed:${check.library}"]
+                    }
+                    check.compare(name, mut running, with(args, check.write([("b.kt", user.clone())])?), mistake)?
+                }
+            }
+        }
+        server.Server.close(move running)?
+    }
+}
+
+priv fn Check.emptied(mut check: Check) needs { work.System } fails { std.sys.IoError, work.Refused } {
+    let running = server.Server.new(check.compiler, check.root)
+    {
+        errdefer server.Server.abort(move running)
+        let build = std.path.join(check.folder()?, "build")
+        for n in 0..same_programs.EMPTIED.len() {
+            let (text, mistake) = same_programs.EMPTIED[n]
+            let name = "program $n in an emptied folder"
+            if std.sys.Fs.exists(build)? { std.sys.Fs.remove_tree(build)? }
+            let args = with(["-no-jdk", "-j", "2"], check.write([("a.kt", text.clone())])?)
+            let got = check.in_server(mut running, args, std.path.join(build, "classes"))?
+            check.answer(name, got, mistake)
+            let want = check.alone(args, std.path.join(check.folder()?, "classes"), 120)?
+            check.same(name, got, want)
+            let there = std.sys.Fs.exists(build)?
+            check.expect(there == mistake.is_empty(), "$name: the folder is ${if there { "there" } else { "missing" }}")
+        }
+    }
+    server.Server.close(move running)?
+}
+
+/// What was in the folder stays, even an empty file with the name that the last program's class had.
+priv fn Check.kept(mut check: Check) needs { work.System } fails { std.sys.IoError, work.Refused } {
+    let running = server.Server.new(check.compiler, check.root)
+    {
+        errdefer server.Server.abort(move running)
+        let out = check.folder()?
+        let first = check.in_server(mut running, with(["-no-jdk"], check.write([("a.kt", "package p\nclass A\nclass Old\n")])?), out)?
+        check.answer("first program", first, "")
+        let package = std.path.join(out, "p")
+        std.sys.write_text(std.path.join(package, "Old.class"), "")?
+        std.sys.write_text(std.path.join(package, "notes.txt"), "kept")?
+        std.sys.Fs.remove(std.path.join(package, "A.class"))?
+        let got = check.in_server(mut running, with(["-no-jdk"], check.write([("a.kt", "package p\nclass A\n")])?), out)?
+        check.answer("second program", got, "")
+        let right = check.content(got, "p/Old.class") == .Some("") && check.content(got, "p/notes.txt") == .Some("kept")
+        check.expect(right && (check.content(got, "p/A.class") ?? "") != "", "files that were there: ${std.text.join(got.files.map { file => file.path.clone() }, ", ")}")
+    }
+    server.Server.close(move running)?
+}
+
+/// A file's content as text.
+priv fn Check.content(check: Check, got: Outcome, path: str) -> Option<str> {
+    let name = if check.ignores_case { path.lower() } else { path.clone() }
+    if trees.find(got.files, name) is .Some(entry) && entry.data is .Some(data) { .Some(std.text.from_utf8_lossy(data)) } else { .None }
+}

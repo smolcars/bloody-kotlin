@@ -1,0 +1,354 @@
+/// Which calls of a suspend function are in tail form: the function returns their result as it is, so that it needs no state machine if all of its suspension points are.
+///
+/// kotlinc looks at the code after inlining. So this looks into the copies of the program's inline functions whose results the function returns: a suspension point that ends a copy's body is in tail form, and so is one that ends an inlined lambda which the copy calls at its end, as in `receiveImpl { ... receiveOnNoWaiterSuspend() }`.
+namespace codegen
+
+/// A lambda that is inlined, and where its own code is
+@derive(Copy)
+priv struct InlinedLambda { lambda: syntax.LambdaPtr, around: codegen.TailPlace }
+
+/// Where code is that is looked through
+@derive(Copy)
+priv struct TailPlace {
+    /// The inlined lambdas, by the parameters of the copy that calls them.
+    lambdas: arena.Table<types.VarSymPtr, codegen.InlinedLambda> = arena.Table<types.VarSymPtr, codegen.InlinedLambda> {}
+    /// Whether a `return` there returns from the function: not in a `try`, nor in a lambda whose value is used.
+    returns: bool = true
+    /// The lambda whose `return@` returns from the function too, or nil.
+    lambda: syntax.LambdaPtr = syntax.LambdaPtr {}
+}
+
+@derive(Copy)
+priv struct TailScan {
+    /// The type of the function's result.
+    result: types.Type
+    /// The suspension points in tail form, and the calls of inline functions whose copies are.
+    tails: arena.Table<syntax.CallPtr, bool>
+    /// The calls of inlined lambdas in tail position.
+    invokes: arena.Table<syntax.CallPtr, bool>
+    walked: arena.Table<syntax.LambdaPtr, bool>
+    is_tail: bool = true
+}
+
+priv fn TailScan.new(result: types.Type, walked: arena.Table<syntax.LambdaPtr, bool>) -> TailScan needs { arena.Memory } {
+    TailScan { result, tails: arena.Table.new<syntax.CallPtr, bool>(), invokes: arena.Table.new<syntax.CallPtr, bool>(), walked }
+}
+
+/// Whether the suspend function `d` is in tail form, and the calls that are. Its body is that of `lambda` if it is the method of a `fun interface` that a lambda implements: then the lambda's value and returns are the function's.
+pub fn scanTail(d: syntax.FunDeclPtr, lambda: syntax.LambdaPtr) -> (bool, arena.Table<syntax.CallPtr, bool>) needs { arena.Memory } {
+    let s = TailScan.new(d.Sym().Ret(), arena.Table.new<syntax.LambdaPtr, bool>())
+    let place = TailPlace { lambda }
+    if lambda.is_nil() {
+        s.scan_body(d, place)
+    } else {
+        s.take_block(d.Body(), place, s.result)
+        s.walk(d.Body().as_node(), place)
+    }
+    (s.is_tail, s.tails)
+}
+
+/// Looks through the body of `d`, the function or a copy whose result the function returns.
+priv fn TailScan.scan_body(mut s: TailScan, d: syntax.FunDeclPtr, place: TailPlace) needs { arena.Memory } {
+    if !d.ExprBody().is_nil() {
+        s.take_result(d.ExprBody(), place, s.result)
+        s.walk(d.ExprBody(), place)
+        return
+    }
+    // A function of type Unit can end with the call of another one.
+    if d.Sym().Ret_kind() == .Unit && s.result.kind == .Unit { s.take_block(d.Body(), place, s.result) }
+    s.walk(d.Body().as_node(), place)
+}
+
+// Calls whose results are returned
+
+/// The expression that ends a block.
+priv fn last_expression(b: syntax.BlockPtr) -> Option<syntax.Node> needs { arena.Memory } {
+    if b.is_nil() || b.Stmts().len() == 0 { return .None }
+    if syntax.node(b.Stmts().at(b.Stmts().len() - 1)) is .ExprStmt(s) { .Some(s.X()) } else { .None }
+}
+
+priv fn TailScan.take_block(s: TailScan, b: syntax.BlockPtr, place: TailPlace, result: types.Type) needs { arena.Memory } { if last_expression(b) is .Some(x) { s.take_result(x, place, result) } }
+
+/// Records the calls whose result the function returns as that of `n`, as a result of type `result`: suspension points, copies and calls of inlined lambdas.
+priv fn TailScan.take_result(s: TailScan, n: syntax.Node, place: TailPlace, result: types.Type) needs { arena.Memory } {
+    match syntax.node(n) {
+        .Call(x) => s.take_call(x, place, result)
+        .If(x) => {
+            s.take_block(x.Then(), place, result)
+            s.take_block(x.Else(), place, result)
+        }
+        .When(x) => { for b in x.Branches().view() { s.take_block(b.Body(), place, result) } }
+        // `await() as T`
+        .As(x) => { if is_free_cast(x) { s.take_result(x.X(), place, result) } }
+        _ => {}
+    }
+}
+
+priv fn TailScan.take_call(s: TailScan, x: syntax.CallPtr, place: TailPlace, result: types.Type) needs { arena.Memory } {
+    if place.called(x) is .Some(_) { return s.invokes.set(x, true) }
+    if x.Sym().is_nil() || !can_return(x, result) { return }
+    let d = syntax.SourceInline(x.Sym())
+    if d.is_nil() {
+        if suspensionPoint(x) && is_tail_copy(x) { s.tails.set(x, true) }
+    } else if suspensionPoint(x) || inlined_lambdas(x, d, place).len() > 0 {
+        s.take_copy(x, d, place)
+    }
+}
+
+/// Looks through the copy of the inline function `d` for the call `x`, which is in tail form if the copy is.
+priv fn TailScan.take_copy(s: TailScan, x: syntax.CallPtr, d: syntax.FunDeclPtr, place: TailPlace) needs { arena.Memory } {
+    let lambdas = inlined_lambdas(x, d, place)
+    // `return` in the copy gives the result of `x`.
+    let copy = TailScan.new(d.Sym().Ret(), s.walked)
+    copy.scan_body(d, TailPlace { lambdas })
+    // A lambda that the copy doesn't call but passes on to other code wasn't looked through: that happens with the call.
+    let knows_all = lambdas.values().view().all({ each => s.walked.get(each.lambda) })
+    if !copy.is_tail || !knows_all || copy.tails.len() == 0 { return }
+    s.tails.set(x, true)
+    s.tails.set_all(copy.tails)
+}
+
+/// The inlined lambda that `x` calls, if it calls one of the copy's parameters.
+priv fn TailPlace.called(place: TailPlace, x: syntax.CallPtr) -> Option<codegen.InlinedLambda> needs { arena.Memory } {
+    let .Ident(name) = syntax.node(x.Fun()) else { return .None }
+    if x.Invoke() && !name.Sym().is_nil() { place.lambdas.find(name.Sym()) } else { .None }
+}
+
+/// Whether a suspend function can return the result of `x` unchanged as its own of type `result`.
+priv fn can_return(x: syntax.CallPtr, result: types.Type) -> bool needs { arena.Memory } {
+    let f = x.Sym()
+    // kotlinc throws after a call of type Nothing. In an object of an inline function, the copy of a crossinline lambda can suspend anywhere, so that kotlinc's method is a state machine.
+    if x.T_kind() == .Nothing && !x.T_is_nullable() || invokes_crossinline(x) { return false }
+    if result.kind == .Unit {
+        if f.Ret_kind() == .Unit && !f.Ret_is_nullable() { return true }
+        // A generic function whose T is Unit returns Unit itself, as `coroutineScope { ... }`. But the copy of an inline one, as `suspendCancellableCoroutine`, gets a state machine in kotlinc.
+        return x.T_kind() == .Unit && !x.T_is_nullable() && f.Inline().is_nil() && syntax.SourceInline(f).is_nil()
+    }
+    !types.Unboxed(result) && !types.Unboxed(f.Ret()) && !types.Unboxed(x.T())
+}
+
+/// Whether the copy of an inline suspend function of a library returns the results of its suspension points. A call of another function always does.
+priv fn is_tail_copy(x: syntax.CallPtr) -> bool needs { arena.Memory } {
+    if x.Sym().Inline().is_nil() { return true }
+    let places = x.ArgMap()
+    for i in 0..places.len() { if places.at(i) != i { return false } }
+    let body = inlineBody(x.Sym(), codegen.ArgMask {})
+    !body.is_nil() && x.Args().len() == x.Sym().Params().len() && body.ReturnsSuspended()
+}
+
+/// Whether a cast writes no code: one of a reference to a type parameter that is an Object in the class file.
+priv fn is_free_cast(x: syntax.AsPtr) -> bool needs { arena.Memory } {
+    let t = x.Target()
+    if x.Safe() || !t.IsParam() || t.Param().Reified() || !types.Type.same(types.Erase(t), types.Erase(types.Type.Nullable(types.AnyType))) { return false }
+    let of = type_of(x.X())
+    !of.IsPrimitive() && of.kind != .Unit && !types.IsValue(types.HeldAs(of))
+}
+
+fn is_crossinline(v: types.VarSymPtr) -> bool needs { arena.Memory } { if syntax.node(v.Decl()) is .Param(p) { p.Crossinline() } else { false } }
+
+/// Whether `x` calls a crossinline parameter of an inline function.
+priv fn invokes_crossinline(x: syntax.CallPtr) -> bool needs { arena.Memory } {
+    let .Ident(name) = syntax.node(x.Fun()) else { return false }
+    x.Invoke() && !name.Sym().is_nil() && is_crossinline(name.Sym())
+}
+
+/// The inlined lambdas that the call `x` passes to the inline function `d`, by its parameters: lambda arguments, and lambdas that the code around passes on.
+priv fn inlined_lambdas(x: syntax.CallPtr, d: syntax.FunDeclPtr, place: TailPlace) -> arena.Table<types.VarSymPtr, codegen.InlinedLambda> needs { arena.Memory } {
+    let lambdas = arena.Table.new<types.VarSymPtr, codegen.InlinedLambda>()
+    let params = d.Sym().Params()
+    for i in 0..params.len() {
+        for lambda in [inlinedArg(x, i, { l => l.Inline() }), convertedArg(x, d, i).1] {
+            if !lambda.is_nil() { lambdas.set(params.at(i), InlinedLambda { lambda, around: place }) }
+        }
+    }
+    let arguments = x.Args()
+    for i in 0..arguments.len() {
+        let .Ident(name) = syntax.node(unconverted(arguments.at(i))) else { continue }
+        if name.Sym().is_nil() { continue }
+        if place.lambdas.find(name.Sym()) is .Some(known) { lambdas.set(params.at(if x.ArgMap().is_nil() { i } else { x.ArgMap().at(i) }), known) }
+    }
+    lambdas
+}
+
+// Suspension points that aren't in tail form
+
+/// The same place in code whose `return` doesn't return from the function.
+priv fn TailPlace.inside(place: TailPlace) -> TailPlace { TailPlace { lambdas: place.lambdas, returns: false } }
+
+/// Looks for suspension points in `n` that aren't in tail form.
+priv fn TailScan.walk(mut s: TailScan, n: syntax.Node, place: TailPlace) needs { arena.Memory } { if !n.is_nil() { syntax.Inspect(n, { inner => tail_scan_visit(mut s, inner, place) }) } }
+
+priv fn tail_scan_visit(mut s: TailScan, n: syntax.Node, place: TailPlace) -> bool needs { arena.Memory } {
+    match syntax.node(n) {
+        .Lambda(x) => {
+            // `f()::g` calls `f()` where it is.
+            if !x.Ref().is_nil() { s.walk(x.Ref().BoundExpr(), place.inside()) }
+            if x.Inline() { s.walk(x.Body().as_node(), place.inside()) }
+            return false
+        }
+        .LocalFun(_) => { return false }
+        .Try(x) => {
+            s.walk(x.Body().as_node(), place.inside())
+            for c in x.Catches().view() { s.walk(c.Body().as_node(), place.inside()) }
+            s.walk(x.Finally().as_node(), place.inside())
+            return false
+        }
+        .Jump(x) => {
+            let from = x.Lambda()
+            if place.returns && x.Kind() == syntax.RETURN && (from.is_nil() || from == place.lambda) && !x.X().is_nil() {
+                s.take_result(x.X(), place, if !from.is_nil() && from.Ret_kind() == .Unit { types.UnitType } else { s.result })
+            }
+        }
+        .Call(x) => { return s.visit_call(x, place) }
+        .For(x) => { if loop_suspends(x) { s.is_tail = false } }
+        .When(x) => { for call in containsCalls(x).view() { s.walk(call.as_node(), place) } }
+        _ => { if operator_call(n) is .Some(call) { s.walk(call.as_node(), place) } }
+    }
+    true
+}
+
+/// Gives whether the parts of the call are still to be looked through.
+priv fn TailScan.visit_call(mut s: TailScan, x: syntax.CallPtr, place: TailPlace) -> bool needs { arena.Memory } {
+    if place.called(x) is .Some(known) {
+        for a in x.Args().view() { s.walk(a, place) }
+        s.walk_lambda(known, place.returns && s.invokes.get(x))
+        return false
+    }
+    let is_tail = place.returns && s.tails.get(x)
+    if !is_tail {
+        if suspends(x) { s.is_tail = false }
+        return true
+    }
+    if syntax.SourceInline(x.Sym()).is_nil() { return true }
+    // The lambdas that are inlined into the copy were looked through with it.
+    if syntax.node(x.Fun()) is .Member(m) { s.walk(m.X(), place) }
+    for a in x.Args().view() {
+        let is_inlined = syntax.node(a) is .Lambda(l) && l.Inline()
+        if !is_inlined { s.walk(a, place) }
+    }
+    false
+}
+
+/// Looks through an inlined lambda where a copy calls it. If `is_tail`, the function returns what it gives.
+priv fn TailScan.walk_lambda(mut s: TailScan, known: codegen.InlinedLambda, is_tail: bool) needs { arena.Memory } {
+    let x = known.lambda
+    s.walked.set(x, true)
+    let place = TailPlace { lambdas: known.around.lambdas, returns: is_tail, lambda: x }
+    // A lambda of type Unit gives the copy its Unit.
+    if is_tail { s.take_block(x.Body(), place, if x.Ret_kind() == .Unit { types.UnitType } else { s.result }) }
+    s.walk(x.Body().as_node(), place)
+}
+
+// What suspends
+
+/// Whether `x` calls a suspend function, but for the tail call of a `tailrec` function, which jumps to its start.
+pub fn suspensionPoint(x: syntax.CallPtr) -> bool needs { arena.Memory } { !x.Sym().is_nil() && x.Sym().Suspend() && !x.Tail() }
+
+/// The call of an operator function that the checker found for an operator or an index. syntax.Inspect doesn't visit it.
+priv fn operator_call(n: syntax.Node) -> Option<syntax.CallPtr> needs { arena.Memory } {
+    let call = match syntax.node(n) {
+        .Binary(x) => x.Call()
+        .Index(x) => x.Call()
+        .Unary(x) => x.Call()
+        _ => syntax.CallPtr {}
+    }
+    if call.is_nil() { .None } else { .Some(call) }
+}
+
+/// The calls of `contains` in the conditions of a `when`, as `in y`. syntax.Inspect doesn't visit them either.
+pub fn containsCalls(x: syntax.WhenPtr) -> arena.Row<syntax.CallPtr> needs { arena.Memory } {
+    let calls = arena.Row<syntax.CallPtr> {}
+    for b in x.Branches().view() { for condition in b.Conds().view() { if !condition.Call.is_nil() { calls.push(condition.Call) } } }
+    calls
+}
+
+priv fn loop_suspends(s: syntax.ForPtr) -> bool needs { arena.Memory } { [s.Iter(), s.HasNext(), s.Next()].any({ f => !f.is_nil() && f.Suspend() }) }
+
+/// Whether `x` calls `suspendCoroutineUninterceptedOrReturn` with a lambda that never returns.
+pub fn neverSuspends(x: syntax.CallPtr) -> bool needs { arena.Memory } {
+    if x.Builtin() != .SuspendIntrinsic || x.Args().len() != 1 { return false }
+    let .Lambda(l) = syntax.node(x.Args().at(0)) else { return false }
+    let .Some(last) = last_expression(l.Body()) else { return false }
+    type_of(last).kind == .Nothing && !type_of(last).is_nullable
+}
+
+/// Whether the call `x` suspends after inlining, as kotlinc sees it. If the lambda of `suspendCoroutineUninterceptedOrReturn` never returns, then the suspension can't be reached. The copy of an inline function of the program has to suspend itself.
+priv fn suspends(x: syntax.CallPtr) -> bool needs { arena.Memory } {
+    if !suspensionPoint(x) || neverSuspends(x) { return false }
+    let d = syntax.SourceInline(x.Sym())
+    if d.is_nil() { return true }
+    // The call of a function value that is converted to a suspend one is inlined and suspends nothing (see convertedArg).
+    let converted = arena.Table.new<types.VarSymPtr, bool>()
+    let params = x.Sym().Params()
+    for i in 0..params.len() { if !convertedArg(x, d, i).1.is_nil() { converted.set(params.at(i), true) } }
+    body_suspends(d.Body().as_node(), converted) || body_suspends(d.ExprBody(), converted)
+}
+
+/// Whether the body `n` of an inline function suspends, not counting the calls of its parameters in `converted`.
+priv fn body_suspends(n: syntax.Node, converted: arena.Table<types.VarSymPtr, bool>) -> bool needs { arena.Memory } {
+    let found = false
+    syntax.inspectExpr(n, { inner => body_suspends_visit(inner, converted, mut found) })
+    found
+}
+
+priv fn body_suspends_visit(n: syntax.Node, converted: arena.Table<types.VarSymPtr, bool>, mut found: bool) -> bool needs { arena.Memory } {
+    if found { return false }
+    match syntax.node(n) {
+        .Lambda(x) => {
+            found = !x.Ref().is_nil() && body_suspends(x.Ref().BoundExpr(), converted)
+            return x.Inline() && !found
+        }
+        .LocalFun(_) => { return false }
+        .Call(x) => {
+            let is_converted = if syntax.node(x.Fun()) is .Ident(name) { x.Invoke() && converted.get(name.Sym()) } else { false }
+            found = !is_converted && suspends(x)
+        }
+        .For(x) => { found = loop_suspends(x) }
+        .When(x) => { for call in containsCalls(x).view() { found = found || suspends(call) } }
+        _ => { if operator_call(n) is .Some(call) { found = suspends(call) } }
+    }
+    !found
+}
+
+/// Whether the arguments of a call have a suspension point. In the copy of an inline function, the call of a parameter is the code of its inlined lambda.
+pub fn GenPtr.argsSuspend(g: codegen.GenPtr, arguments: arena.Row<syntax.Node>) -> bool needs { arena.Memory } {
+    if g.sm().is_nil() { return false }
+    let found = false
+    for x in arguments.view() { found = found || has_suspension(x) }
+    if found { return true }
+    for x in arguments.view() { syntax.Inspect(x, { inner => g.invoked_suspension_visit(mut found, inner) }) }
+    found
+}
+
+priv fn GenPtr.invoked_suspension_visit(g: codegen.GenPtr, mut found: bool, n: syntax.Node) -> bool needs { arena.Memory } {
+    match syntax.node(n) {
+        .Lambda(x) => { return g.inlines(x) }
+        .LocalFun(_) => { return false }
+        .Call(x) => {
+            if x.Invoke() {
+                let (lambda, _) = g.inlinedInvoke(x)
+                found = found || !lambda.is_nil() && has_suspension(lambda.as_node())
+            }
+        }
+        _ => {}
+    }
+    !found
+}
+
+/// Whether an expression has a suspension point outside of lambdas that aren't inlined.
+priv fn has_suspension(n: syntax.Node) -> bool needs { arena.Memory } {
+    let found = false
+    syntax.Inspect(n, { inner => has_suspension_visit(mut found, inner) })
+    found
+}
+
+priv fn has_suspension_visit(mut found: bool, n: syntax.Node) -> bool needs { arena.Memory } {
+    match syntax.node(n) {
+        .Lambda(x) => { return x.Inline() }
+        .LocalFun(_) => { return false }
+        .Call(x) => { found = found || suspensionPoint(x) }
+        .For(x) => { found = found || loop_suspends(x) }
+        _ => { if operator_call(n) is .Some(call) { found = found || has_suspension(call.as_node()) } }
+    }
+    !found
+}

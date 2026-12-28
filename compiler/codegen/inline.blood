@@ -451,16 +451,16 @@ pub fn InlinerPtr.copy_(r#in: codegen.InlinerPtr) needs { rt.Go } {
     let items = b.Method().Handlers()
     for index in 0i64..items.len() {
         let h = items.at(index)
-        let class = h.Catch
-        let (r, ok) = b.CatchReified(h)
-        if ok && (!rt.Str.has_prefix(r#in.reified().get(r.Param), rt.text("?"))) {
-            class = r#in.reified().get(r.Param)
-            // catch (e: E) catches E's type argument
-        }
-        let t15_ = r#in.gaps().ranges(r#in.pos().get(h.Start), r#in.pos().get(h.End))
+        let t15_ = r#in.ranges(h, r#in.pos().get(h.Start), r#in.pos().get(h.End))
         let t16_ = r#in.label(h.Handler)
-        c.Catch(r#in.snap(), t15_, t16_, class)
+        c.Catch(r#in.snap(), t15_, t16_, r#in.caught(h))
     }
+}
+
+/// Whether a jump out of this `try` runs `block` of the body that `in` copies.
+fn TryCtxPtr.runs(t: codegen.TryCtxPtr, r#in: codegen.InlinerPtr, block: inline.Finally) -> bool needs { rt.Go } {
+    let own = t.inlined()
+    !own.is_nil() && own.get_().r#in == r#in && own.get_().block.Start == block.Start
 }
 
 /// Keeps the locals that the body reads again from instruction i on, for the suspension points
@@ -481,6 +481,28 @@ fn InlinerPtr.keep(r#in: codegen.InlinerPtr, i: i64) -> rt.Slice<i64> needs { rt
 }
 
 fn InlinerPtr.restore(r#in: codegen.InlinerPtr, kept: rt.Slice<i64>) needs { rt.Go } { if !r#in.g().sm().is_nil() { r#in.g().sm().set_kept(kept) } }
+
+/// The class that a handler of the body catches: for `catch (e: E)`, the type argument of `E`.
+fn InlinerPtr.caught(r#in: codegen.InlinerPtr, h: classfile.Handler) -> rt.Str needs { rt.Go } {
+    let (use, reified) = r#in.b().CatchReified(h)
+    let class = r#in.reified().get(use.Param)
+    if reified && !rt.Str.has_prefix(class, rt.text("?")) { class } else { h.Catch }
+}
+
+/// The offsets in the caller from `start` to `end` that a handler of the body protects: without the
+/// code that restores locals, and without the copies of finally blocks that the handler doesn't
+/// protect in the body.
+fn InlinerPtr.ranges(r#in: codegen.InlinerPtr, h: classfile.Handler, start: i64, end: i64) -> rt.Slice<[i64; 2]> needs { rt.Go } {
+    let handlers = r#in.b().Method().Handlers()
+    let gaps = r#in.gaps().gaps()
+    for i in 0..r#in.copies().len() {
+        let copy = r#in.copies().at(i)
+        // A handler can have several ranges in the body, with the block in another one than the jump.
+        let around = handlers.any_match({ o => o.Handler == h.Handler && rt.Str.eq(o.Catch, h.Catch) && o.Start <= copy.block && copy.block < o.End })
+        if !around { gaps = gaps.push([copy.start, copy.end]) }
+    }
+    codegen.TryCtxPtr.new_(codegen.TryCtx { gaps: gaps }).ranges(start, end)
+}
 
 /// Saves the caller's locals at the marker in front of a suspending call, and goes on behind it
 /// at the other one. True if the caller's continuation, which the instruction loads, is already
@@ -971,6 +993,19 @@ pub fn InlinerPtr.insn(r#in: codegen.InlinerPtr, i: i64) needs { rt.Go } {
     }
 }
 
+/// What the body's frame at `off` has on the stack, without what the copy doesn't put there: inlined
+/// lambdas, and objects that are created after the arguments (see lateNews).
+fn InlinerPtr.stack_at(r#in: codegen.InlinerPtr, off: i64) -> rt.Slice<classfile.Vtype> needs { rt.Go } {
+    let (body, out) = (r#in.b(), rt.Slice<classfile.Vtype> {})
+    let stack = body.Method().Frames().get(off).Stack()
+    for k in 0..stack.len() {
+        let (t, param) = (stack.at(k), body.FrameParams().get(off).at(k))
+        let lambda = param >= 0 && !r#in.lambdas().get(param).is_nil()
+        if !lambda && !(t.Tag() == 8 && r#in.skip().get(body.Index().get(t.Off()))) { out = out.push(t) }
+    }
+    out
+}
+
 // label returns the label of the frame at an offset of the body. It is
 // created when first needed: an object under construction on the frame's
 // stack refers to the copy of its new instruction, which comes first.
@@ -985,18 +1020,9 @@ pub fn InlinerPtr.label(r#in: codegen.InlinerPtr, off: i64) -> classfile.LabelPt
         gen.panic_value(bridge.text(rt.text("inlined code jumps to an offset without a frame")))
     }
     let stack = r#in.prefix().duplicate()
-    let items = f.Stack()
+    let items = r#in.stack_at(off)
     for k in 0i64..items.len() {
         let t = items.at(k)
-        let p = r#in.b().FrameParams().get(off).at(k)
-        if p >= 0 && !r#in.lambdas().get(p).is_nil() {
-            continue
-            // an inlined lambda, which is never on the stack
-        }
-        if t.Tag() == 8 && r#in.skip().get({ let t1_ = t.Off(); r#in.b().Index().get(t1_) }) {
-            continue
-            // created after the arguments: see lateNews
-        }
         if t.Tag() == 8 {
             let t2_ = t.Off()
             let (pos, ok) = r#in.pos().get2(t2_)
@@ -1459,7 +1485,11 @@ pub fn InlinerPtr.invoke(r#in: codegen.InlinerPtr, i: i64) needs { rt.Go } {
         let home = if fs.len() == 0 { codegen.TryHomePtr {} } else { codegen.TryHomePtr.new_(g.home()) }
         let k = fs.len() - 1
         while k >= 0 {
-            g.set_tries(g.tries().push(codegen.TryCtxPtr.new_(codegen.TryCtx { loops: g.loops().len(), home: home, inlined: codegen.InlinedFinallyPtr.new_(codegen.InlinedFinally { r#in: r#in, block: fs.at(k) }) })))
+            // In the copy of a finally block, the jump that it is for is already in those around it.
+            let (block, entered) = (fs.at(k), g.tries().sub(0, n))
+            if !entered.any_match({ t => t.runs(r#in, block) }) {
+                g.set_tries(g.tries().push(codegen.TryCtxPtr.new_(codegen.TryCtx { loops: g.loops().len(), home: home, inlined: codegen.InlinedFinallyPtr.new_(codegen.InlinedFinally { r#in: r#in, block: block }) })))
+            }
             k -= 1
         }
         let line = c.LastLine()
@@ -1510,8 +1540,9 @@ fn InlinerPtr.empties_stack(r#in: codegen.InlinerPtr, f: inline.Finally) -> bool
 }
 
 // copyFinally copies the finally block f of the body, for a jump out of
-// its try in an inlined lambda. The copy isn't in the range of the body's
-// handlers, and the locals' references have their types at the handler.
+// its try in an inlined lambda. Of the body's handlers, only those around
+// the block protect the copy (see ranges), and the locals' references have
+// their types at the handler.
 // Its jump targets have labels of their own, whose frames the copy's
 // edges give: the handler's frames have its exception in a local. The
 // block's own handlers protect their copied ranges.
@@ -1522,7 +1553,6 @@ pub fn InlinerPtr.copyFinally(r#in: codegen.InlinerPtr, f: inline.Finally) needs
         return
         // after a finally block inside it that throws
     }
-    let start = c.Pos()
     // A call resumes with an empty stack. The jump doesn't need the values above the base.
     let below = rt.Slice<i64> {}
     let suspends = r#in.suspends_in(f)
@@ -1553,19 +1583,15 @@ pub fn InlinerPtr.copyFinally(r#in: codegen.InlinerPtr, f: inline.Finally) needs
             k += 1
             continue
         }
-        let t3_ = classfile.NewLabel()
-        r#in.labels().set(off, t3_)
-        let n = fr.Stack().len()
-        if n > 0 && (!f.Handlers.any_match({ item => codegen.InlinerPtr_copyFinally_f1(off, item) })) {
-            let t4_ = codegen.typeDesc(fr.Stack().at(n - 1))
-            let t5_ = classfile.NewJoin(t4_)
-            r#in.labels().set(off, t5_)
-            // of x in println(if (b) x else y)
-        }
+        // Paths can have references of different types on top, as in println(if (b) x else y).
+        let (stack, label) = (r#in.stack_at(off), classfile.NewLabel())
+        let handler = f.Handlers.any_match({ h => h.Handler == off })
+        if !handler && stack.len() > 0 && stack.at(stack.len() - 1).Tag() == 7 { label = classfile.NewJoin(codegen.typeDesc(stack.at(stack.len() - 1))) }
+        r#in.labels().set(off, label)
         k += 1
     }
     // The block's handlers don't protect the code that restores the locals at its suspension
-    // points, nor copies of other blocks in it. The body's handlers protect nothing of it.
+    // points. The gaps for those are the copy's own.
     let g = r#in.g()
     let own = codegen.TryCtxPtr.new_(codegen.TryCtx { loops: g.loops().len() })
     let (body, protects) = (r#in.gaps(), r#in.gaps().protects())
@@ -1584,7 +1610,7 @@ pub fn InlinerPtr.copyFinally(r#in: codegen.InlinerPtr, f: inline.Finally) needs
             let h = items.at(i)
             let (s, ok) = starts.get2(i)
             if ok && h.End == off {
-                c.Catch(s.snap, own.ranges(s.pos, c.Pos()), r#in.labels().get(h.Handler), h.Catch)
+                c.Catch(s.snap, r#in.ranges(h, s.pos, c.Pos()), r#in.labels().get(h.Handler), r#in.caught(h))
                 starts.delete(i)
             }
         }
@@ -1598,7 +1624,7 @@ pub fn InlinerPtr.copyFinally(r#in: codegen.InlinerPtr, f: inline.Finally) needs
                 starts.set(i, codegen.TryStart { snap: c.Snapshot(), pos: c.Pos() })
             }
         }
-        own.set_protects(f.Handlers.any_match({ h => h.Start <= off && off < h.End }))
+        r#in.gaps().set_protects(r#in.b().Covered(off))
         let (m, ok) = r#in.b().Finals().get2(k)
         if ok {
             r#in.finallyMark(m)
@@ -1618,15 +1644,6 @@ pub fn InlinerPtr.copyFinally(r#in: codegen.InlinerPtr, f: inline.Finally) needs
     r#in.set_refs(t9_)
     r#in.set_labels(t10_)
     r#in.set_finals(t11_)
-    let t12_ = c.Pos()
-    let t13_ = r#in.gaps().gaps().push([start, t12_])
-    r#in.gaps().set_gaps(t13_)
-}
-
-@overflow(wrap)
-pub fn InlinerPtr_copyFinally_f1(captured: i64, h: classfile.Handler) -> bool needs { rt.Go } {
-    let off = captured
-    return h.Handler == off
 }
 
 // inlineLambda generates the body of an inlined lambda where the function

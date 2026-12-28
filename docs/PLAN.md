@@ -313,9 +313,6 @@ that returns one. None has a fix planned yet.
 
 **Different results at run time**
 
-- A library's `inline fun <T> f(b: () -> T) = try { try { b() } finally { close() } }
-  catch (e: IOException) { null }`: if the lambda returns from its caller and
-  `close()` throws, the library's own `catch` and outer `finally` are skipped.
 - A public inline function that calls an inline member of its own object, which
   calls the function's lambda: from another package, the call of a library that
   ours compiled ends in an `IllegalAccessError`.

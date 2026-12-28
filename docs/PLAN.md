@@ -497,15 +497,11 @@ that returns one. None has a fix planned yet.
   is one.
 - `D().u(1u, 2u)` for a Kotlin class that overrides a Java method with a boxed
   value class as parameter, `u(kotlin.UInt a, kotlin.UInt b)`: "ambiguous call".
-- `return` from a lambda through the `finally` of a value class's own
-  `inline fun`, called from another module.
 - `::late.isInitialized` in an `init` block, for a `private lateinit var late` in a
   `companion { }` block of the class, with `-Xcompanion-blocks`: the compiler ends
   with an internal error.
 - Metro: a graph `G` in the default package beside a library's class `Impl`. Ours takes
   the generated `G.Impl` for it.
-- A lambda that returns from its caller, passed to a library's value class whose
-  `inline fun` calls it in a `try` with a `finally`.
 - An inline member of a library's value class whose object or lambda uses the
   member's lambda, if ours compiled the library: JetBrains' can't inline it.
 - In a library's `inline fun`, a `finally` block that passes its lambda on after

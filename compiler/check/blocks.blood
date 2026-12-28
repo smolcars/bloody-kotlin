@@ -1,0 +1,133 @@
+/// The statements of blocks
+namespace check
+
+pub fn CheckerPtr.push(c: check.CheckerPtr) needs { rt.Go } { c.set_scope(check.ScopePtr.new_(check.Scope { parent: c.r#scope(), depth: c.r#scope().depth() })) }
+
+pub fn CheckerPtr.pop(c: check.CheckerPtr) needs { rt.Go } {
+    let aliased = c.r#scope().aliased()
+    for i in 0..aliased.len() { c.unalias(aliased.at(i)) }
+    c.set_scope(c.r#scope().parent())
+}
+
+/// Checks a block. If `is_value_used`, its last statement is its value and is checked against `want`.
+pub fn CheckerPtr.block(c: check.CheckerPtr, block: syntax.BlockPtr, want: types.Type, is_value_used: bool) -> types.Type needs { rt.Go } {
+    if !c.file().Annotated().is_nil() { c.blockAnnotations(block) }
+    let exit = c.exitWatch()
+    c.set_exitWatch(check.BranchExitPtr {})
+    // `for (x in xs) fun f() {}`: a body without braces is an expression, which a named function can't be.
+    if syntax.node(check.braceless(block)) is .LocalFun(f) {
+        c.refuse(f.Decl().P(), checks.StatementProblem.NamedFunctionAsBody.error(), [])
+    }
+    check.CheckerPtr.push(c)
+    let t = c.stmts(block, want, is_value_used)
+    // A statement that was left out may jump, as kotlinc, which keeps it, may find: `return a +` is the return of a function's body.
+    if block.LostJump() { t = types.NothingType }
+    if !exit.is_nil() { exit.record(c, t) }
+    c.set_blockScope(c.r#scope())
+    check.CheckerPtr.pop(c)
+    t
+}
+
+/// The statement of a body without braces, as of `if (c) f()`, or nil.
+pub fn braceless(block: syntax.BlockPtr) -> syntax.Node needs { rt.Go } { if block.End_Line() == 0 && block.Stmts().len() == 1 { block.Stmts().at(0) } else { syntax.Node {} } }
+
+/// Checks the statements of a block in the current scope.
+pub fn CheckerPtr.stmts(c: check.CheckerPtr, block: syntax.BlockPtr, want: types.Type, is_value_used: bool) -> types.Type needs { rt.Go } {
+    let t = types.UnitType
+    // The first statement that always jumps
+    let jump = -1i64
+    let statements = block.Stmts()
+    for i in 0..statements.len() {
+        let s = statements.at(i)
+        let is_last = i == block.Stmts().len() - 1
+        c.set_site(check.VarSite { b: block, i: i })
+        let (branches, sink) = if is_last && block == c.tailBlock() { c.enter_tail(s, is_value_used) } else { (syntax.Node {}, check.SystemPtr {}) }
+        let found = c.stmt(s, is_value_used && is_last, want)
+        c.placeSAMObjects(inspect.at<syntax.Node>(rt.Ptr<syntax.Node> { h: rt.handle(block.Stmts().addr(i)) }, inspect.type_at(typeid.T_syntax_Stmt)))
+        if !branches.is_nil() { c.leave_tail(branches, sink, found) }
+        if jump < 0 && (found.K == types.Nothing || check.stmtJumps(s)) { jump = i }
+        if is_last { t = found }
+        c.narrowAfter(s)
+    }
+    if jump >= 0 { t = types.NothingType }
+    // The warnings about unreachable code and `tailrec` read it.
+    c.noteJump(block, jump)
+    block.set_T(t)
+    t
+}
+
+/// Lets the last statement `s` of a lambda's block be inferred with the call that the lambda is passed to. Returns the `if` or `when` whose branches are, and in what.
+priv fn CheckerPtr.enter_tail(c: check.CheckerPtr, s: syntax.Node, is_value_used: bool) -> (syntax.Node, check.SystemPtr) needs { rt.Go } {
+    let sink = c.tailSink()
+    c.set_tailBlock(syntax.BlockPtr {})
+    if syntax.node(s) is .ExprStmt(expression) && is_value_used && check.branchValue(expression.X()) {
+        c.set_branchSink(sink)
+        return (expression.X(), sink)
+    }
+    c.set_sink(sink)
+    (syntax.Node {}, check.SystemPtr {})
+}
+
+priv fn CheckerPtr.leave_tail(c: check.CheckerPtr, branches: syntax.Node, sink: check.SystemPtr, t: types.Type) needs { rt.Go } {
+    c.set_branchSink(check.SystemPtr {})
+    if t.HasVars() && sink.owns(t) { sink.set_fixups(sink.fixups().push(rt.Func.of(16, rt.Ptr.new<(rt.Ptr<syntax.Node>, u32, types.Type)>((rt.Ptr.new<syntax.Node>(branches), 0, t)).h))) }
+}
+
+pub fn CheckerPtr_stmts_f1(env: u32, sink: check.SystemPtr) needs { rt.Go } {
+    let (branches, _, t) = (rt.Ptr<(rt.Ptr<syntax.Node>, u32, types.Type)> { h: env }).get()
+    syntax.node(branches.get()).set_Type(sink.final(t))
+}
+
+priv fn CheckerPtr.stmt(c: check.CheckerPtr, s: syntax.Node, is_value_used: bool, want: types.Type) -> types.Type needs { rt.Go } {
+    if !c.file().Annotated().is_nil() { c.check_statement_annotations(s) }
+    match syntax.node(s) {
+        .ExprStmt(s) => { return if is_value_used { c.value(c.standalone(s.X()), want) } else { c.check_unused_value(s.X()) } }
+        .VarStmt(s) => c.varStmt(s)
+        .Destructure(s) => {
+            for i in 0..s.Annotations().len() { c.localAnnotations(s.Annotations().at(i), check.localVarSite()) }
+            c.destructure(s)
+        }
+        .Assign(s) => c.assign(s)
+        .LocalFun(s) => c.localFun(s)
+        .LocalClass(s) => c.localClass(s)
+        .LocalTypeAlias(s) => c.localTypeAlias(s)
+        .While(s) => { return c.check_while(s) }
+        .For(s) => c.check_for(s)
+        .Block(s) => { return c.block(s, want, is_value_used) }
+        _ => {}
+    }
+    types.UnitType
+}
+
+priv fn CheckerPtr.check_statement_annotations(c: check.CheckerPtr, s: syntax.Node) needs { rt.Go } {
+    match syntax.node(s) {
+        .ExprStmt(expression) => c.annotatedExpr(expression.X())
+        .VarStmt(_) | .Destructure(_) => c.annotatedNode(s, check.localVarSite())
+        .Assign(_) | .While(_) | .For(_) => c.annotatedNode(s, check.exprSite())
+        _ => {}
+    }
+}
+
+/// Checks an expression whose value isn't used.
+priv fn CheckerPtr.check_unused_value(c: check.CheckerPtr, x: syntax.Node) -> types.Type needs { rt.Go } {
+    let errors = c.errs().len()
+    // The last statement of a branch is typed with the statement that branches.
+    let operands = c.note_operands(x)
+    let t = match syntax.node(x) {
+        .If(branches) => c.ifExpr(branches, check.noWant, false)
+        .When(branches) => {
+            let t = c.whenExpr(branches, check.noWant, false)
+            c.lambdaBranchInters(branches)
+            t
+        }
+        .Try(attempt) => c.tryExpr(attempt, check.noWant, false)
+        .Unary(unary) => if (unary.Op() is syntax.INC | syntax.DEC) { c.incDec(unary, false) } else { c.expr(x, check.noWant) }
+        _ => c.expr(c.standalone(x), check.noWant)
+    }
+    c.set_branchOperands(operands)
+    let returns = c.lrets().len()
+    if returns > 0 && c.lrets().at(returns - 1).tail() == x { c.lrets().at(returns - 1).set_tailType(t) }
+    c.check_discarded(x, operands.get(x), errors)
+    if t.K == types.Range { c.refuse(syntax.node(x).Pos(), checks.StatementProblem.UnusedRange.error(), []) }
+    if t.K == types.Nothing { t } else { types.UnitType }
+}

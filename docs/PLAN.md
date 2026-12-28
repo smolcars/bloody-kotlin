@@ -80,8 +80,8 @@ release wait until it is done.
 ### Until no Go is left
 
 Go is gone when `compiler/gen` and `compiler/typeid` are deleted, `rt/` holds
-nothing that imitates Go, and no code uses `rt.Go`, `rt.Iface`, `rt.Func`
-or `rt.Str`. `rt.Map` and `rt.Slice` are gone already. On 2026-12-28, 18,600 of 413,000 lines were in
+nothing that imitates Go, and no code uses `rt.Go`, `rt.Iface` or
+`rt.Func`. `rt.Map`, `rt.Slice` and `rt.Str` are gone already. On 2026-12-28, 18,600 of 413,000 lines were in
 packages without any of these. Several people work on it at the same time, so
 each part has one owner:
 
@@ -299,7 +299,7 @@ the declarations, describes each one to the rules and reports what they return.
 | 10 | `visibility`, which every part uses | 1,530 | yes |
 | 11 | `annotation`, `annotations`, `annotresolve`, `annottypeargs`, `typeannot`, `jvmannot` and smaller ones | 5,721 | yes |
 | 12 | `expect`, `expectmatch` | 2,308 | yes. `jsig` is gone: `javasignature` replaces it |
-| 13 | `imports`, `starimports`, `platformclass` | 1,345 | yes, but for the lookup of imported names, which is part of the inference |
+| 13 | `imports`, `starimports`, `platformclass` | 1,345 | yes |
 | 14 | `ctor`, `defaults`, `assign`, `companion`, `backingfield`, `richerrors`, `optin`, `declare`, `members`, `class`, `delegation`, `tailrec`, `declinfer`, `value` | 19,438 | in part: `ctor`, overriding, `defaults`, `assign`, `class`, `declare`, `members`, `declinfer`, `companion`, `backingfield`, `richerrors`, `tailrec`, `optin`, `value`, `delegation` |
 
 ### The checks that follow control flow
@@ -321,11 +321,27 @@ or more pull requests for each row.
 | 9 | `when`, `exceptions`, `equality` | 2,583 | yes |
 | 10 | `stmt` | 4,007 | yes |
 | 11 | `context`, `dsl`, `subtype` | 3,749 | yes |
-| 12 | `receiver` | 2,796 | |
+| 12 | `receiver` | 2,796 | yes, but for `takeTypes` and which member comes before a value, which #233 changes |
 
 The other 110,500 lines resolve calls, types and expressions or belong to
 plugins. Calls and types are part of the new inference, step 2 above. The plugins
 move into packages of their own.
+
+### Names, references and the order of checking
+
+These are beside the inference. Functions that only the old inference uses wait
+for the new one.
+
+| Row | Files | Done |
+| --- | --- | --- |
+| 1 | `csr`, `refshape`, `refgiveway`, `plugin` | yes |
+| 2 | `toplevel`, `typedqual`, with the rest of `imports` and `starimports` | yes |
+| 3 | `warn_staticlhs`, `warn_lhsargs` | yes |
+| 4 | `intersect`, `warn_emptyinter` | yes, but for what the inference uses |
+| 5 | `delegatewant`, `resolvemisc` | yes |
+| 6 | `argmap`, `errorrecv`, `samecapt`, `javaclass` | |
+| 7 | `pipeline`, `readiness`, `bodies`, `api` | |
+| 8 | `branches` | |
 
 ## Known gaps
 
@@ -410,7 +426,13 @@ that returns one. None has a fix planned yet.
 
 **Accepted, but refused by JetBrains'**
 
+- A `when` on a value of a sealed type in the `else` branch of another `when` on
+  the same value doesn't have to be exhaustive:
+  `when (s) { A -> 1; else -> when (s) { A -> 2 } }`. A value that no branch takes
+  throws a `NoWhenBranchMatchedException`. Enums and `if` are right.
 - Metro: `@ContributesIntoSet` on a class that has no constructor to inject.
+- Compose: a composable call inside `runCatching { }`.
+- Compose: a `@Composable operator fun setValue`.
 - The code of JetBrains' tests `javaEnumAdditionalCases`,
   `javaConstFieldFromKotlinTopLevel` and `javaClassWithEmptyAnnotationName` passes the
   checks and then stops with an error of another kind.
@@ -539,6 +561,8 @@ that returns one. None has a fix planned yet.
 
 **Refused, but valid**
 
+- Compose: a `try` around an object whose initializer declares a local `val m by D()` with
+  a composable `getValue` and never reads `m`.
 - A contract's `callsInPlace(f, EXACTLY_ONCE)` with
   `import kotlin.contracts.InvocationKind.EXACTLY_ONCE` isn't noticed, so
   `val x: Int; once { x = 1 }; println(x)` is refused. With

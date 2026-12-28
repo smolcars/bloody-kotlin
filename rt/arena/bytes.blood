@@ -1,0 +1,209 @@
+/// Bytes that never change and live until the compile ends, such as a name.
+namespace arena
+
+/// One word: the address in the high 36 bits and the length in the low 28. So one shift gives the address, one mask the
+/// length, and LLVM can prove that the address is in range. It isn't a borrow for Blood, so a record can hold it.
+///
+/// These bytes can be broken UTF-8, contain zero bytes or halves of surrogate pairs.
+@repr(transparent)
+@derive(Copy)
+pub struct Bytes { v: u64 = 0 }
+
+/// The most bytes: 256 MiB - 1.
+pub const MAX_BYTES: u64 = 0xfff_ffff
+
+/// Whether an address, the end of the text and its length fit into their bits.
+@inline(always)
+@overflow(wrap)
+priv fn fits(at: u64, count: u64) -> bool { (at | (at + count)) >> 36 | count >> 28 == 0 }
+
+/// The bytes at an address, which nobody may change anymore.
+@inline(always)
+@overflow(wrap)
+pub fn Bytes.lit(at: u64, count: u64) -> Bytes needs { Memory } {
+    if !fits(at, count) { too_large() }
+    Bytes { v: at << 28 | count }
+}
+
+@cold
+priv fn too_large() needs { Memory } { rt.panic(text("a text is longer than 256 MiB or outside the memory for texts")) }
+
+/// A literal or a constant. Each is copied once.
+@inline(always)
+pub fn text(literal: str) -> Bytes needs { Memory } { rt.text_of(literal) }
+
+/// A copy of any bytes.
+pub fn Bytes.of(bytes: [u8]) -> Bytes needs { Memory } {
+    if bytes.is_empty() { return Bytes {} }
+    if bytes.len() > MAX_BYTES { too_large() }
+    let at = rt.alloc(bytes.len()).to_u64() * 8
+    rt.copy_in(at, bytes)
+    Bytes.lit(at, bytes.len())
+}
+
+/// Bytes that live that long already are used where they are. Others, such as those of a literal, are copied.
+@overflow(wrap)
+pub fn Bytes.lasting(bytes: [u8]) -> Bytes needs { Memory } {
+    if bytes.is_empty() { return Bytes {} }
+    let at = rt.address_of(bytes) - rt.base()
+    if at < rt.HEAP_BYTES { Bytes.lit(at, bytes.len()) } else { Bytes.of(bytes) }
+}
+
+/// The bytes of a list, which nobody may change anymore.
+@inline(always)
+pub fn Row.finished(list: Row<u8>) -> Bytes needs { Memory } { Bytes.lit(list.at, list.count.to_u64()) }
+
+/// The bytes themselves.
+@inline(always)
+pub fn Bytes.view(s: Bytes) -> [u8] needs { Memory } { rt.bytes(s.addr(), s.v & MAX_BYTES) }
+
+@inline(always)
+pub fn Bytes.len(s: Bytes) -> i64 { (s.v & MAX_BYTES).to_i64() }
+@inline(always)
+pub fn Bytes.is_empty(s: Bytes) -> bool { s.v & MAX_BYTES == 0 }
+/// The address of the first byte.
+@inline(always)
+pub fn Bytes.addr(s: Bytes) -> u64 { s.v >> 28 }
+
+@inline(always)
+@overflow(wrap)
+pub fn Bytes.at(s: Bytes, i: i64) -> u8 needs { Memory } {
+    if rt.CHECK && i.to_u64() >= s.v & MAX_BYTES { rt.panic_index(i, s.len()) }
+    rt.load<u8>((s.v >> 28) + i.to_u32().to_u64())
+}
+
+/// The bytes from one place to another one, in the same memory.
+@inline(always)
+@overflow(wrap)
+pub fn Bytes.sub(s: Bytes, from: i64, to: i64) -> Bytes needs { Memory } {
+    if rt.CHECK && (to.to_u64() > s.v & MAX_BYTES || from.to_u64() > to.to_u64()) { rt.panic_slice_len(from, to, s.len()) }
+    Bytes { v: ((s.v & ~MAX_BYTES) + (from.to_u64() << 28)) | (to - from).to_u64() }
+}
+
+@inline(always)
+pub fn Bytes.from(s: Bytes, i: i64) -> Bytes needs { Memory } { s.sub(i, s.len()) }
+
+/// Whether the bytes are the same. Blood's own `==` would compare the addresses.
+@inline(always)
+pub fn Bytes.eq(a: Bytes, b: Bytes) -> bool needs { std.Unsafe } {
+    let x = a.v ^ b.v
+    if x == 0 { return true }
+    if x & MAX_BYTES != 0 { return false }
+    rt.mem_eq(a.v >> 28, b.v >> 28, a.v & MAX_BYTES)
+}
+
+/// The same for a Blood text.
+@inline(always)
+pub fn Bytes.is(s: Bytes, text: str) -> bool needs { Memory } {
+    s.v & MAX_BYTES == text.len() && rt.C.memcmp_with(rt.at_ptr(s.addr()), text, text.len()) == 0
+}
+
+/// The order of the bytes: -1, 0 or 1.
+pub fn Bytes.cmp(a: Bytes, b: Bytes) -> i64 needs { std.Unsafe } {
+    if a.v == b.v { return 0 }
+    rt.mem_cmp(a.v >> 28, a.v & MAX_BYTES, b.v >> 28, b.v & MAX_BYTES)
+}
+
+/// The bytes of both. When `s` was built last, `t` is added behind it, so growing a text piece by piece copies each
+/// piece once.
+@overflow(wrap)
+pub fn Bytes.concat(s: Bytes, t: Bytes) -> Bytes needs { Memory } {
+    let n = s.v & MAX_BYTES
+    let m = t.v & MAX_BYTES
+    if m == 0 { return s }
+    if n == 0 { return t }
+    let total = n + m
+    let end = (s.v >> 28) + n
+    if end == rt.load<u64>(rt.tb(rt.TB_TAIL)) {
+        // The eight bytes that hold the last one are ours, up to the next multiple of 8.
+        let limit = (end + 7) & ~7u64
+        let more = if end + m > limit { end + m - limit } else { 0 }
+        if more == 0 || rt.extend(limit, more) {
+            rt.copy_mem(end, t.v >> 28, m)
+            rt.store<u64>(rt.tb(rt.TB_TAIL), end + m)
+            return Bytes.lit(s.v >> 28, total)
+        }
+    }
+    let at = rt.alloc(total).to_u64() * 8
+    rt.copy_mem(at, s.v >> 28, n)
+    rt.copy_mem(at + n, t.v >> 28, m)
+    rt.store<u64>(rt.tb(rt.TB_TAIL), at + total)
+    Bytes.lit(at, total)
+}
+
+/// The bytes of all three.
+@overflow(wrap)
+pub fn Bytes.concat3(a: Bytes, b: Bytes, c: Bytes) -> Bytes needs { Memory } {
+    let an = a.v & MAX_BYTES
+    let bn = b.v & MAX_BYTES
+    let cn = c.v & MAX_BYTES
+    let at = rt.alloc(an + bn + cn).to_u64() * 8
+    rt.copy_mem(at, a.v >> 28, an)
+    rt.copy_mem(at + an, b.v >> 28, bn)
+    rt.copy_mem(at + an + bn, c.v >> 28, cn)
+    rt.store<u64>(rt.tb(rt.TB_TAIL), at + an + bn + cn)
+    Bytes.lit(at, an + bn + cn)
+}
+
+/// A list of its own with these bytes.
+pub fn Bytes.bytes(s: Bytes) -> Row<u8> needs { Memory } {
+    let n = s.v & MAX_BYTES
+    let at = rt.alloc(n).to_u64() * 8
+    rt.copy_mem(at, s.v >> 28, n)
+    Row<u8> { at: at, count: n.to_u32(), room: n.to_u32() }
+}
+
+/// The same bytes as a list, without a copy. Nobody may change them.
+@inline(always)
+pub fn Bytes.shared(s: Bytes) -> Row<u8> { Row.lit<u8>(s.addr(), (s.v & MAX_BYTES).to_u32()) }
+
+/// A character as UTF-8.
+@overflow(wrap)
+pub fn Bytes.from_rune(r: i32) -> Bytes needs { Memory } {
+    let at = rt.alloc(4).to_u64() * 8
+    Bytes { v: (at << 28) | rt.put_rune(at, r) }
+}
+
+/// The character that starts at a byte, and its length. A byte that isn't UTF-8 gives `RUNE_ERROR` and 1, and the end
+/// `RUNE_ERROR` and 0.
+@inline(always)
+@overflow(wrap)
+pub fn Bytes.rune_at(s: Bytes, i: i64) -> (i32, i64) needs { Memory } {
+    if i.to_u64() < s.v & MAX_BYTES {
+        let c = rt.load<u8>((s.v >> 28) + i.to_u64())
+        if c < 0x80 { return (c.to_i32(), 1) }
+    }
+    decode_rune(s, i)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn decode_rune(s: Bytes, i: i64) -> (i32, i64) needs { Memory } {
+    if i < 0 { rt.panic_slice_len(i, s.len(), s.len()) }
+    if i >= s.len() { return (rt.RUNE_ERROR, 0) }
+    rt.decode_utf8(s.view()[i.to_u64()..s.len().to_u64()])
+}
+
+/// A number in decimal digits.
+@overflow(wrap)
+pub fn Bytes.from_i64(n: i64) -> Bytes needs { Memory } {
+    let at = rt.alloc(24).to_u64() * 8
+    let end = at + 24
+    let to = end
+    let x = if n < 0 { (0 - n).to_u64() } else { n.to_u64() }
+    loop {
+        to -= 1
+        rt.store<u8>(to, (x % 10).to_u8() + '0')
+        x = x / 10
+        if x == 0 { break }
+    }
+    if n < 0 {
+        to -= 1
+        rt.store<u8>(to, '-')
+    }
+    Bytes { v: (to << 28) | (end - to) }
+}
+
+/// A copy as Blood text, to match on or to call the standard library with.
+@inline(never)
+pub fn Bytes.to_str(s: Bytes) -> str needs { Memory } { std.text.from_utf8_lossy(rt.bytes(s.addr(), s.v & MAX_BYTES)) }

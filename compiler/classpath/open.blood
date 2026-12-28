@@ -17,7 +17,7 @@ pub struct OpenEntry {
     jdk: rt.Slice<u32> = rt.Slice<u32> {}
     /// For each class its bytes, its contents and its methods, once they are read.
     read: rt.Slice<u32> = rt.Slice<u32> {}
-    module: parallel.Lazy<parallel.Answer<classfile.InfoPtr>> = parallel.Lazy<parallel.Answer<classfile.InfoPtr>> {}
+    module: parallel.Lazy<Result<classfile.InfoPtr, failures.Failure>> = parallel.Lazy<Result<classfile.InfoPtr, failures.Failure>> {}
 }
 
 priv const BYTES: i64 = 0
@@ -35,7 +35,7 @@ priv fn OpenEntry.with(e: OpenEntry, mut found: Collector) -> rt.Ptr<OpenEntry> 
     let index = found.index().keep(f)
     let count = index.classes.len().to_i64() * READ_KINDS
     let complete = OpenEntry {
-        index: f.finish(index), read: rt.Slice.make<u32>(count, count), module: parallel.Lazy.new<parallel.Answer<classfile.InfoPtr>>(),
+        index: f.finish(index), read: rt.Slice.make<u32>(count, count), module: parallel.Lazy.new<Result<classfile.InfoPtr, failures.Failure>>(),
         jdk: if e.is_jdk() { keep_entries([Entry { index: index, last_counts: true }], rt.Frozen.new()) } else { rt.Slice<u32> {} }, ..e
     }
     // The handles of files, of lazy values, and of the three slices.
@@ -97,51 +97,44 @@ priv fn OpenEntry.data(e: OpenEntry, place: Place) -> rt.Slice<u8> needs { rt.Go
 }
 
 /// The data of a file, or an error with its name.
-pub fn OpenEntry.data_of(e: OpenEntry, place: Place, name: rt.Str) -> (rt.Slice<u8>, rt.Iface) needs { rt.Go } {
-    let data = e.data(place) catch { problem => return (rt.Slice<u8> {}, unread(name, message_of(problem))) }
-    (data, rt.Iface {})
+pub fn OpenEntry.data_of(e: OpenEntry, place: Place, name: rt.Str) -> rt.Slice<u8> needs { rt.Go } fails { failures.Failure } {
+    e.data(place) catch { problem => fail unread(name, message_of(problem)) }
 }
 
-priv fn unread(name: rt.Str, cause: rt.Iface) -> rt.Iface needs { rt.Go } {
-    display.failure(rt.text("reading %s: %w"), rt.slice_of<rt.Iface>([bridge.text(name), cause]))
-}
+priv fn unread(name: rt.Str, cause: failures.Failure) -> failures.Failure needs { rt.Go } { cause.within(["reading ", name.raw()]) }
 
 /// What is read once of a class, for all who ask.
 pub fn OpenEntry.once<T: std.Copy>(e: OpenEntry, class: u32, kind: i64) -> parallel.Lazy<T> needs { rt.Go } {
     parallel.Lazy.at<T>(e.read.addr(class.to_i64() * READ_KINDS + kind))
 }
 
-pub fn OpenEntry.bytes(e: OpenEntry, class: u32, name: rt.Str) -> (rt.Slice<u8>, rt.Iface) needs { rt.Go } {
-    e.once<(rt.Slice<u8>, rt.Iface)>(class, BYTES).get({ => e.data_of(e.files().classes[class.to_u64()].place, name) })
+pub fn OpenEntry.bytes(e: OpenEntry, class: u32, name: rt.Str) -> rt.Slice<u8> needs { rt.Go } fails { failures.Failure } {
+    e.once<Result<rt.Slice<u8>, failures.Failure>>(class, BYTES).get({ => try e.data_of(e.files().classes[class.to_u64()].place, name) })?
 }
 
-pub fn OpenEntry.info(e: OpenEntry, class: u32, name: rt.Str, loaded: CounterPtr) -> (classfile.InfoPtr, rt.Iface) needs { rt.Go } {
-    e.once<parallel.Answer<classfile.InfoPtr>>(class, INFO).answer({ =>
-        let start = rt.clock.now()
-        let (data, unreadable) = e.bytes(class, name)
-        if !unreadable.is_nil() { return (classfile.InfoPtr {}, unreadable) }
-        let (info, wrong) = classfile.Parse(data)
-        if !wrong.is_nil() { return (classfile.InfoPtr {}, unread(name, wrong)) }
-        loaded.Add(1, rt.clock.elapsed(start))
-        (info, rt.Iface {})
-    })
+pub fn OpenEntry.info(e: OpenEntry, class: u32, name: rt.Str, loaded: CounterPtr) -> classfile.InfoPtr needs { rt.Go } fails { failures.Failure } {
+    e.once<Result<classfile.InfoPtr, failures.Failure>>(class, INFO).get({ => try e.read_info(class, name, loaded) })?
 }
 
-pub fn OpenEntry.methods(e: OpenEntry, class: u32, name: rt.Str) -> (classfile.MethodReaderPtr, rt.Iface) needs { rt.Go } {
-    e.once<parallel.Answer<classfile.MethodReaderPtr>>(class, METHODS).answer({ =>
-        let (data, unreadable) = e.bytes(class, name)
-        if !unreadable.is_nil() { return (classfile.MethodReaderPtr {}, unreadable) }
-        classfile.NewMethodReader(data)
-    })
+priv fn OpenEntry.read_info(e: OpenEntry, class: u32, name: rt.Str, loaded: CounterPtr) -> classfile.InfoPtr needs { rt.Go } fails { failures.Failure } {
+    let start = rt.clock.now()
+    let info = classfile.parse(e.bytes(class, name)?) catch { wrong => fail unread(name, wrong) }
+    loaded.Add(1, rt.clock.elapsed(start))
+    info
+}
+
+pub fn OpenEntry.methods(e: OpenEntry, class: u32, name: rt.Str) -> classfile.MethodReaderPtr needs { rt.Go } fails { failures.Failure } {
+    e.once<Result<classfile.MethodReaderPtr, failures.Failure>>(class, METHODS).get({ => try { classfile.method_reader(e.bytes(class, name)?)? } })?
 }
 
 /// The module-info of a JAR or a directory, or none.
-pub fn OpenEntry.module_info(e: OpenEntry) -> (classfile.InfoPtr, rt.Iface) needs { rt.Go } {
-    let place = e.files().module ?? { return (classfile.InfoPtr {}, rt.Iface {}) }
-    e.module.answer({ =>
-        let data = e.data(place) catch { problem => return (classfile.InfoPtr {}, message_of(problem)) }
-        classfile.Parse(data)
-    })
+pub fn OpenEntry.module_info(e: OpenEntry) -> classfile.InfoPtr needs { rt.Go } fails { failures.Failure } {
+    let place = e.files().module ?? { return classfile.InfoPtr {} }
+    e.module.get({ => try e.read_module(place) })?
+}
+
+priv fn OpenEntry.read_module(e: OpenEntry, place: Place) -> classfile.InfoPtr needs { rt.Go } fails { failures.Failure } {
+    classfile.parse(e.data(place) catch { problem => fail message_of(problem) })?
 }
 
 /// The module of a JDK that has a class, and whether it doesn't export the class's
@@ -160,8 +153,8 @@ priv fn OpenEntry.hidden_packages(e: OpenEntry) -> rt.Slice<bool> needs { rt.Go 
     let hidden = rt.Slice.make<bool>(count, count)
     for m in files.modules {
         let .Ok(data) = try e.data(m.place) else { continue }
-        let (name, exported, wrong) = classfile.ModuleExports(data)
-        if !wrong.is_nil() || name.raw() != files.str(m.module) { continue }
+        let .Ok((name, exported)) = try classfile.module_exports(data) else { continue }
+        if name.raw() != files.str(m.module) { continue }
         let known = rt.Map.make<rt.Str, bool>(exported.len())
         for i in 0i64..exported.len() { known.set(exported.at(i), true) }
         for i in 0i64..count {

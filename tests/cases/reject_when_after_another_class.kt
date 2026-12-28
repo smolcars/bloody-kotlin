@@ -47,11 +47,3 @@ fun f(s: S): String {
     return when (s) { is A, is B -> when (s) { is A -> "a" }; is C -> "c" }
 }
 fun main() { println(f(A())) }
-// CASE: a Boolean that is null on one path
-// REJECT: exhaustive
-fun f(b: Boolean?): String {
-    if (b == true) return "true"
-    if (b != null) print("not null ")
-    return when (b) { false -> "false"; null -> "null" }
-}
-fun main() { println(f(false)) }

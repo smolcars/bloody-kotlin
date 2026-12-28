@@ -48,6 +48,11 @@ fun both(e: E, c: Boolean): String {
     if (c) { if (e == E.X) return "x" } else if (e == E.X) return "not c"
     return when (e) { E.Y -> "y"; E.Z -> "z" }
 }
+fun nullable(b: Boolean?): String {
+    if (b == true) return "true"
+    if (b != null) print("not null ")
+    return when (b) { false -> "false"; null -> "null" }
+}
 sealed interface I
 enum class One : I { X }
 enum class Two : I { X }
@@ -79,5 +84,6 @@ fun main() {
     for (e in E.entries) println(several(e) + " " + both(e, true) + " " + both(e, false))
     for (c in listOf(true, false)) println(two(One.X, c) + " " + two(Two.X, c) + " " + assigned("a", c) + " " + assigned(null, c))
     for (e in E.entries) println(other(e))
+    for (b in listOf(true, false, null)) println(nullable(b))
     for (n in listOf(null, 1, 7)) println(count(n))
 }

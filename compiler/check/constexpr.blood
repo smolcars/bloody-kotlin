@@ -1,1333 +1,581 @@
+/// Describes expressions to `checks`, which knows the ones that kotlinc computes while it compiles.
 namespace check
 
-// constString returns the value of a String literal without templates,
-// or of a const val initialized with one.
-@overflow(wrap)
+priv const MAX_CONST_DEPTH: i64 = 64
+
+/// The text of a string literal without templates, or of a `const val` with one, and whether `x` is one.
 pub fn constString(x: rt.Iface, depth: i64) -> (rt.Str, bool) needs { rt.Go } {
-    let frame_ = rt.frame(2)
-    defer { rt.unframe(frame_) }
-    if depth > 64 {
-        return (rt.Str { v: 0 }, false)
-    }
-    let t1_ = x
-    loop {
-        match syntax.node(t1_) {
-            .StringLit(x) => {
-                let b = text.Writer.at(frame_.at)
-                let items = x.Parts()
-                for index in 0i64..items.len() {
-                    let p = items.at(index)
-                    if !p.X.is_nil() {
-                        return (rt.Str { v: 0 }, false)
-                    }
-                    let _ = b.WriteString(p.Lit)
-                }
-                return (b.String(), true)
-            }
-            .Binary(x) => {
-                if x.Op() == syntax.PLUS {
-                    let (l, ok1) = check.constString(x.X(), depth + 1)
-                    let (r, ok2) = check.constString(x.Y(), depth + 1)
-                    if ok1 && ok2 {
-                        return (l.concat(r), true)
-                    }
-                }
-            }
-            .Ident(x) => {
-                let v = x.Sym()
-                if !v.is_nil() {
-                    let (s, ok) = { let t5_ = v.Constant(); if t5_.t == typeid.T_string { (rt.Str { v: t5_.d }, true) } else { (rt.Str {}, false) } }
-                    if ok {
-                        return (s, true)
-                    }
-                    if syntax.node(v.Decl()) is .PropDecl(pd) && v.Const() {
-                        return check.constString(pd.Init(), depth + 1)
-                    }
-                }
-            }
-            .Call(x) => {
-                // blank.trim(), which kotlinc evaluates (is_const_intrinsic).
-                let (m, ok) = syntax.MemberPtr.narrow(x.Fun())
-                let f = x.Sym()
-                if (!ok) || m.X().is_nil() || m.Safe() || f.is_nil() || !f.Owner().is_nil() || rt.Str.eq(f.Facade(), rt.Str { v: 0 }) || (!rt.Str.has_prefix(f.Facade(), rt.text("kotlin/text/"))) || x.Invoke() || x.Args().len() != 0 {
-                    break
-                }
-                let both = f.Name().is("trim")
-                let left = both || f.Name().is("trimStart")
-                let right = both || f.Name().is("trimEnd")
-                if !left && !right {
-                    break
-                }
-                let (s, ok) = check.constString(check.uncheck(m.X()), depth + 1)
-                if ok {
-                    return (characters.trim_by(s, left, right, { r => unicode.kotlin_space(r) }), true)
-                }
-            }
-            _ => {}
-        }
-        break
-    }
-    return (rt.Str { v: 0 }, false)
-}
-
-// rules returns the rules of the module's constant expressions.
-@overflow(wrap)
-pub fn CheckerPtr.rules(c: check.CheckerPtr) -> check.ConstRules needs { rt.Go } {
-    return check.ConstRules { refs: c.refNames() }
-}
-
-// nonConst returns the part of x, checked, that isn't a compile-time
-// constant: x, or an element of an array, or nil if x may be constant.
-@overflow(wrap)
-pub fn CheckerPtr.nonConst(c: check.CheckerPtr, x: rt.Iface) -> rt.Iface needs { rt.Go } {
-    return c.rules().nonConst(x, 0)
-}
-
-// constInit reports the initializer of const property d if it isn't a
-// compile-time constant, as kotlinc's CONST_VAL_WITH_NON_CONST_INITIALIZER
-// and NON_CONST_VAL_USED_IN_CONSTANT_EXPRESSION.
-@overflow(wrap)
-pub fn CheckerPtr.constInit(c: check.CheckerPtr, d: syntax.PropDeclPtr) needs { rt.Go } {
-    let frame_ = rt.frame(4)
-    defer { rt.unframe(frame_) }
-    if (!d.Const()) || d.Sym().is_nil() || !d.DelegateOf().is_nil() || d.Mutable() || !d.BackingField().is_nil() {
-        // One with an explicit backing field is reported as such.
-        return
-    }
-    let t = d.Sym().Type()
-    if t.K != types.Invalid && ((!check.constType(t)) || t.N || t.K == types.Null || t.K == types.Nothing) {
-        c.errorf(check.modPos(d.Written(), rt.text("const"), d.P()), rt.text("TYPE_CANT_BE_USED_FOR_CONST_VAL"), rt.text("const 'val' has type '%s'. Only primitive types and String are allowed"), rt.slice_at<rt.Iface>(frame_.at, [bridge.kotlin_type(t)]))
-        d.Sym().set_ConstBad(true)
-        return
-    }
-    if d.Init().is_nil() {
-        if d.Field().is_nil() && d.Getter().is_nil() && d.AccessorP_Line() == 0 && (!d.Expect()) && (!d.External()) {
-            c.errorf(check.modPos(d.Written(), rt.text("const"), d.P()), rt.text("CONST_VAL_WITHOUT_INITIALIZER"), rt.text("const 'val' should have an initializer"), rt.Slice<rt.Iface> {})
-        }
-        return
-    }
-    if gen.m_Type(d.Init()).K == types.Invalid {
-        let (u, ok) = syntax.UnaryPtr.narrow(d.Init())
-        if ok && (u.Op() == syntax.INC || u.Op() == syntax.DEC) {
-            // 1++, which isn't a variable: as K2, not a constant either.
-            c.errorf(gen.m_Pos(d.Init()), rt.text("CONST_VAL_WITH_NON_CONST_INITIALIZER"), rt.text("const 'val' initializer must be a constant value"), rt.Slice<rt.Iface> {})
-        } else if check.callInit(d.Init()) {
-            // A call with errors, "".foo() or 60 * x of an unresolved x,
-            // is no constant to K2, which ignores only an unresolved
-            // property read.
-            c.errorf(syntax.StartPos(d.Init()), rt.text("CONST_VAL_WITH_NON_CONST_INITIALIZER"), rt.text("const 'val' initializer must be a constant value"), rt.Slice<rt.Iface> {})
-        }
-        return
-    }
-    let k = c.rules()
-    c.constTrimMargins(d.Init())
-    let bad = k.nonConst(d.Init(), 0)
-    if bad.is_nil() {
-        let path = rt.Ptr.at<rt.Slice<types.VarSymPtr>>(frame_.at + 2, rt.Slice<types.VarSymPtr> {})
-        if c.constCycle(d.Sym(), d.Init(), { let t2_ = rt.Map.make<types.VarSymPtr, bool>(1)
-t2_.set(d.Sym(), true)
-t2_ }, 0, path) {
-            bad = d.Init()
-            // const val a = b + 1 with const val b = a + 1
-            // The other const vals of the cycle, checked before this
-            // one, are reported too, if they are in this file.
-            let items = path.get()
-            for index in 0i64..items.len() {
-                let v = items.at(index)
-                if syntax.node(v.Decl()) is .PropDecl(pd) && pd != d && (!v.ConstBad()) && !pd.Init().is_nil() && check.propIn(c.file().Decls(), pd) {
-                    v.set_ConstBad(true)
-                    c.errorf(gen.m_Pos(pd.Init()), rt.text("CONST_VAL_WITH_NON_CONST_INITIALIZER"), rt.text("const 'val' initializer must be a constant value"), rt.Slice<rt.Iface> {})
-                }
-            }
-        }
-    }
-    if !bad.is_nil() {
-        d.Sym().set_ConstBad(true)
-    }
-    if bad.is_nil() {
-    } else if k.blankTrimMargin(bad) {
-        // "".trimMargin(" "), which throws: as kotlinc's evaluator, with
-        // a warning too.
-        c.warnf(syntax.StartPos(bad), rt.text("TRIM_MARGIN_BLANK_PREFIX"), rt.text("'trimMargin' call with a blank margin prefix throws an exception"), rt.Slice<rt.Iface> {})
-        c.errorf(syntax.StartPos(d.Init()), rt.text("CONST_VAL_WITH_NON_CONST_INITIALIZER"), rt.text("const 'val' initializer must be a constant value"), rt.Slice<rt.Iface> {})
-    } else if k.nonConstRef(bad) {
-        c.errorf(gen.m_Pos(bad), rt.text("NON_CONST_VAL_USED_IN_CONSTANT_EXPRESSION"), rt.text("only 'const val' can be used in constant expressions"), rt.Slice<rt.Iface> {})
-    } else if check.controlFlow(bad) {
-        // kotlinc's evaluator doesn't evaluate an if or a when, wherever
-        // in the initializer: at it.
-        c.errorf(syntax.StartPos(bad), rt.text("CONST_VAL_WITH_CONTROL_FLOW_IN_INITIALIZER"), rt.text("const 'val' initializer cannot contain controlflow"), rt.Slice<rt.Iface> {})
-    } else if k.inRefReceiver(d.Init(), bad) {
-        // K(1)::p.name: at the receiver's part that isn't a constant.
-        c.errorf(syntax.StartPos(bad), rt.text("CONST_VAL_WITH_NON_CONST_INITIALIZER"), rt.text("const 'val' initializer must be a constant value"), rt.Slice<rt.Iface> {})
-    } else {
-        // At the initializer's start, as kotlinc: """...""".trimIndent()'s first line.
-        c.errorf(syntax.StartPos(d.Init()), rt.text("CONST_VAL_WITH_NON_CONST_INITIALIZER"), rt.text("const 'val' initializer must be a constant value"), rt.Slice<rt.Iface> {})
-    }
-}
-
-// constType reports whether values of type t can be constants: those of
-// the primitive types, unsigned integer types and String.
-@overflow(wrap)
-pub fn constType(t: types.Type) -> bool needs { rt.Go } {
-    match t.K {
-        types.Bool | types.Int | types.Long | types.Double | types.Char | types.Float | types.Byte | types.Short | types.String => {
-            return true
-        }
-        types.Null => {
-            return true
-        }
-        types.Nothing => {
-            return t.N
-        }
-        // null
-        types.Class => {
-            return check.isUnsigned(t)
-        }
-        _ => {}
-    }
-    return false
-}
-
-// callInit reports whether x is a function call, an operator's too, which
-// a const val's initializer with errors is reported as.
-@overflow(wrap)
-pub fn callInit(x: rt.Iface) -> bool needs { rt.Go } {
+    let none = (rt.Str {}, false)
+    if depth > MAX_CONST_DEPTH { return none }
     match syntax.node(x) {
-        .Call(_) => {
-            return true
-        }
-        .Unary(x) => {
-            return x.Op() == syntax.MINUS || x.Op() == syntax.PLUS || x.Op() == syntax.NOT
+        .StringLit(x) => {
+            let whole = rt.Str {}
+            for i in 0..x.Parts().len() {
+                let part = x.Parts().at(i)
+                if !part.X.is_nil() { return none }
+                whole = whole.concat(part.Lit)
+            }
+            (whole, true)
         }
         .Binary(x) => {
-            match x.Op() {
-                syntax.PLUS | syntax.MINUS | syntax.STAR | syntax.SLASH | syntax.PERCENT | syntax.RANGE | syntax.RANGE_LT => {
-                    return true
+            if x.Op() != syntax.PLUS { return none }
+            let (left, is_known) = check.constString(x.X(), depth + 1)
+            let (right, is_known_too) = check.constString(x.Y(), depth + 1)
+            if is_known && is_known_too { (left.concat(right), true) } else { none }
+        }
+        .Ident(x) => {
+            let v = x.Sym()
+            if v.is_nil() { return none }
+            if v.Constant().t == typeid.T_string { return (rt.Str { v: v.Constant().d }, true) }
+            if v.Const() && syntax.node(v.Decl()) is .PropDecl(d) { check.constString(d.Init(), depth + 1) } else { none }
+        }
+        .Call(x) => {
+            // `blank.trim()`
+            let f = x.Sym()
+            let (m, is_member) = syntax.MemberPtr.narrow(x.Fun())
+            if !is_member || m.X().is_nil() || m.Safe() || f.is_nil() || !f.Owner().is_nil() || !f.Facade().has_prefix(rt.text("kotlin/text/")) || x.Invoke() || x.Args().len() != 0 { return none }
+            let left = f.Name().is("trim") || f.Name().is("trimStart")
+            let right = f.Name().is("trim") || f.Name().is("trimEnd")
+            if !left && !right { return none }
+            let (text, is_known) = check.constString(check.uncheck(m.X()), depth + 1)
+            if is_known { (trimmed(text, left, right), true) } else { none }
+        }
+        _ => none
+    }
+}
+
+priv fn trimmed(s: rt.Str, left: bool, right: bool) -> rt.Str needs { rt.Go } { characters.trim_by(s, left, right, { r => unicode.kotlin_space(r) }) }
+
+/// What decides about the constants of the module.
+pub fn CheckerPtr.rules(c: check.CheckerPtr) -> check.ConstRules needs { rt.Go } { check.ConstRules { refs: c.refNames() } }
+
+/// The part of `x` that isn't constant, or nil.
+pub fn CheckerPtr.nonConst(c: check.CheckerPtr, x: rt.Iface) -> rt.Iface needs { rt.Go } { c.rules().nonConst(x) }
+
+priv fn ConstRules.nonConst(k: check.ConstRules, x: rt.Iface) -> rt.Iface needs { rt.Go } {
+    if x.is_nil() { return x }
+    checks.not_constant(x, 0, { part => k.describe(part) }, { part, is_divisor => known_value(part, is_divisor) }) ?? rt.Iface {}
+}
+
+/// Whether `x`, which isn't constant, reads a variable that should be a `const val`.
+pub fn ConstRules.nonConstRef(k: check.ConstRules, x: rt.Iface) -> bool needs { rt.Go } {
+    checks.should_be_const(x, { part => k.describe(part) }, { part, is_divisor => known_value(part, is_divisor) })
+}
+
+/// Reports the initializer of a `const val` if it isn't constant.
+pub fn CheckerPtr.constInit(c: check.CheckerPtr, d: syntax.PropDeclPtr) needs { rt.Go } {
+    // One with a backing field of its own has an error for that.
+    if !d.Const() || d.Sym().is_nil() || !d.DelegateOf().is_nil() || d.Mutable() || !d.BackingField().is_nil() { return }
+    let t = d.Sym().Type()
+    let at_modifier = check.modPos(d.Written(), rt.text("const"), d.P())
+    if t.K != types.Invalid && !(const_type(t) is .Of(_)) {
+        c.report_const(at_modifier, .Type, [bridge.kotlin_type(t)])
+        d.Sym().set_ConstBad(true)
+        return
+    }
+    let x = d.Init()
+    if x.is_nil() {
+        if d.Field().is_nil() && d.Getter().is_nil() && d.AccessorP_Line() == 0 && !d.Expect() && !d.External() { c.report_const(at_modifier, .NoInitializer, []) }
+        return
+    }
+    if gen.m_Type(x).K == types.Invalid {
+        c.report_wrong_initializer(x)
+        return
+    }
+    c.constTrimMargins(x)
+    let k = c.rules()
+    let bad = k.nonConst(x)
+    if bad.is_nil() && c.is_in_const_circle(d) { bad = x }
+    if bad.is_nil() { return }
+    d.Sym().set_ConstBad(true)
+    if k.blankTrimMargin(bad) {
+        // kotlinc also warns of what its evaluator throws.
+        c.warnf(syntax.StartPos(bad), rt.text("TRIM_MARGIN_BLANK_PREFIX"), rt.text("'trimMargin' call with a blank margin prefix throws an exception"), rt.Slice<rt.Iface> {})
+        c.report_const(syntax.StartPos(x), .NotConstant, [])
+    } else if k.nonConstRef(bad) {
+        c.report_const(gen.m_Pos(bad), .NotConstRead, [])
+    } else if check.controlFlow(bad) {
+        c.report_const(syntax.StartPos(bad), .ControlFlow, [])
+    } else {
+        // In `K(1)::p.name` at the part that isn't constant, otherwise at the first line of the initializer.
+        c.report_const(syntax.StartPos(if k.is_in_reference(x, bad) { bad } else { x }), .NotConstant, [])
+    }
+}
+
+priv fn CheckerPtr.report_const(c: check.CheckerPtr, at: syntax.Pos, problem: checks.ConstProblem, parts: [rt.Iface]) needs { rt.Go } {
+    let (error, text) = problem.error()
+    c.errorf(at, rt.Str.of(error), rt.Str.of(text), rt.slice_of(parts))
+}
+
+/// Reports an initializer that has other errors as not constant too, if it is a call. K2 leaves only names out that don't exist.
+priv fn CheckerPtr.report_wrong_initializer(c: check.CheckerPtr, x: rt.Iface) needs { rt.Go } {
+    match syntax.node(x) {
+        .Call(_) => {}
+        .Unary(u) => {
+            match u.Op() {
+                syntax.MINUS | syntax.PLUS | syntax.NOT => {}
+                // `1++`
+                syntax.INC | syntax.DEC => {
+                    c.report_const(gen.m_Pos(x), .NotConstant, [])
+                    return
                 }
-                _ => {}
+                _ => { return }
             }
         }
-        _ => {}
-    }
-    return false
-}
-
-// constTrimMargins marks the calls of trimMargin in x, a constant
-// expression, which kotlinc evaluates: a
-// blank prefix is reported as the evaluation fails (blankTrimMargin),
-// not by trimMarginWarning.
-@overflow(wrap)
-pub fn CheckerPtr.constTrimMargins(c: check.CheckerPtr, x: rt.Iface) needs { rt.Go } {
-    syntax.Inspect(x, { n => check.CheckerPtr_constTrimMargins_visit(c, n) })
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_constTrimMargins_visit(c: check.CheckerPtr, n: rt.Iface) -> bool needs { rt.Go } {
-    match syntax.node(n) {
-        .Lambda(_) | .ObjectExpr(_) => {
-            return false
+        .Binary(b) => {
+            match b.Op() {
+                syntax.PLUS | syntax.MINUS | syntax.STAR | syntax.SLASH | syntax.PERCENT | syntax.RANGE | syntax.RANGE_LT => {}
+                _ => { return }
+            }
         }
+        _ => { return }
+    }
+    c.report_const(syntax.StartPos(x), .NotConstant, [])
+}
+
+/// Whether the initializer of `d` reads `d` through other `const val`s. Reports those of them in this file that were checked before.
+priv fn CheckerPtr.is_in_const_circle(c: check.CheckerPtr, d: syntax.PropDeclPtr) -> bool needs { rt.Go } {
+    let .Some(others) = checks.const_circle(d.Sym().h, { v => c.constants_read_by(types.VarSymPtr { h: v }) }) else { return false }
+    for other in others {
+        let v = types.VarSymPtr { h: other }
+        if syntax.node(v.Decl()) is .PropDecl(o) && o != d && !v.ConstBad() && !o.Init().is_nil() && is_declared_in(c.file().Decls(), o) {
+            v.set_ConstBad(true)
+            c.report_const(gen.m_Pos(o.Init()), .NotConstant, [])
+        }
+    }
+    true
+}
+
+/// The `const val`s that the initializer of `v` reads, with the Java fields that may read others.
+priv fn CheckerPtr.constants_read_by(c: check.CheckerPtr, v: types.VarSymPtr) -> Vec<u32> needs { rt.Go } {
+    let found: Vec<u32> = []
+    if v.MaybeConst() {
+        for i in 0..v.ConstReads().len() {
+            let field = c.kotlin_constant(v.ConstReads().at(i))
+            if !field.is_nil() { found.push(field.h) }
+        }
+        return found
+    }
+    if syntax.node(v.Decl()) is .PropDecl(d) && !d.Init().is_nil() && gen.m_Type(d.Init()).K != types.Invalid {
+        syntax.Inspect(d.Init(), { n => add_constant_read(n, mut found) })
+    }
+    found
+}
+
+priv fn add_constant_read(n: rt.Iface, mut found: Vec<u32>) -> bool needs { rt.Go } {
+    let v = match syntax.node(n) {
+        .Ident(n) => n.Sym()
+        .Member(n) => if n.Prop().is_nil() { n.Field() } else { n.Prop() }
+        .Lambda(_) | .ObjectExpr(_) => { return false }
+        _ => types.VarSymPtr {}
+    }
+    if !v.is_nil() && (v.MaybeConst() || v.Const()) { found.push(v.h) }
+    true
+}
+
+/// The program's `const val` behind a static field, `Class.field` with the class's internal name: of the class, its companion
+/// object or a file.
+priv fn CheckerPtr.kotlin_constant(c: check.CheckerPtr, field: rt.Str) -> types.VarSymPtr needs { rt.Go } {
+    let (class, name, has_class) = rt.Str.cut(field, rt.text("."))
+    if !has_class { return types.VarSymPtr {} }
+    let declared = c.u().sourceClass(class)
+    if !declared.is_nil() {
+        let own = constant_named(declared.Props(), name)
+        return if !own.is_nil() || declared.Companion().is_nil() { own } else { constant_named(declared.Companion().Props(), name) }
+    }
+    let end = rt.native.last_index_byte_str(class, '/')
+    let package = c.u().Pkgs().get(if end < 0 { rt.Str {} } else { rt.Str.replace_all(class.sub(0, end), rt.text("/"), rt.text(".")) })
+    if package.is_nil() { return types.VarSymPtr {} }
+    let v = package.Vars().get(name)
+    if !v.is_nil() && v.Const() && rt.Str.eq(v.Facade(), class) { v } else { types.VarSymPtr {} }
+}
+
+priv fn constant_named(properties: rt.Slice<types.VarSymPtr>, name: rt.Str) -> types.VarSymPtr needs { rt.Go } {
+    let i = properties.find_index({ p => rt.Str.eq(p.Name(), name) && p.Const() })
+    if i < 0 { types.VarSymPtr {} } else { properties.at(i) }
+}
+
+/// Whether the property is one of these declarations or in one of their classes.
+priv fn is_declared_in(declarations: rt.Slice<rt.Iface>, d: syntax.PropDeclPtr) -> bool needs { rt.Go } {
+    for i in 0..declarations.len() {
+        let is_here = match syntax.node(declarations.at(i)) {
+            .PropDecl(x) => x == d
+            .ClassDecl(x) => is_declared_in(x.Members(), d)
+            _ => false
+        }
+        if is_here { return true }
+    }
+    false
+}
+
+/// Notes the calls of `trimMargin` in a constant. If their prefix is blank, the warning about that comes with the error about the constant.
+priv fn CheckerPtr.constTrimMargins(c: check.CheckerPtr, x: rt.Iface) needs { rt.Go } {
+    syntax.Inspect(x, { n => c.note_trim_margin(syntax.node(n)) })
+}
+
+priv fn CheckerPtr.note_trim_margin(c: check.CheckerPtr, n: syntax.Node) -> bool needs { rt.Go } {
+    match n {
+        .Lambda(_) | .ObjectExpr(_) => { return false }
         .Call(n) => {
             if !n.Sym().is_nil() && n.Sym().Name().is("trimMargin") {
-                if c.constTrims().is_nil() {
-                    c.set_constTrims(rt.Map.make<syntax.CallPtr, bool>(0))
-                }
+                if c.constTrims().is_nil() { c.set_constTrims(rt.Map.make<syntax.CallPtr, bool>(0)) }
                 c.constTrims().set(n, true)
             }
         }
         _ => {}
     }
-    return true
+    true
 }
 
-@overflow(wrap)
-pub fn ConstRules.nonConst(k: check.ConstRules, x: rt.Iface, depth: i64) -> rt.Iface needs { rt.Go } {
-    if x.is_nil() || depth > 64 {
-        return rt.Iface {}
+/// Whether values of the type can be constants, also if it takes `null`.
+pub fn constType(t: types.Type) -> bool needs { rt.Go } { const_type(t).is_constant() }
+
+/// Whether the type is `Int`, `Long`, `Short` or `Byte`.
+pub fn integralConst(t: types.Type) -> bool needs { rt.Go } { const_type(t).is_integral() }
+
+priv fn const_type(t: types.Type) -> checks.ConstType needs { rt.Go } {
+    let class: checks.ConstClass = match t.K {
+        types.Bool => .Boolean
+        types.Int => .Int
+        types.Long => .Long
+        types.Double => .Double
+        types.Char => .Char
+        types.Float => .Float
+        types.Byte => .Byte
+        types.Short => .Short
+        types.String => .String
+        types.Null => { return .Null }
+        types.Nothing => { return if t.N { .Null } else { .Other } }
+        types.Any => { return .Any }
+        types.Invalid => { return .Unresolved }
+        types.Class => {
+            if !check.isUnsigned(t) { return .Other }
+            let name = types.ClassSymPtr.Name(t.C)
+            if name.is("kotlin/UInt") { .UInt } else if name.is("kotlin/ULong") { .ULong } else if name.is("kotlin/UByte") { .UByte } else { .UShort }
+        }
+        _ => { return .Other }
     }
-    let t1_ = x
-    match syntax.node(t1_) {
-        .IntLit(_) | .DoubleLit(_) | .FloatLit(_) | .CharLit(_) | .BoolLit(_) | .NullLit(_) => {
-            return rt.Iface {}
-        }
+    if t.N { .OrNull(class) } else { .Of(class) }
+}
+
+priv fn const_operand(x: rt.Iface) -> checks.ConstOperand<rt.Iface> needs { rt.Go } { checks.ConstOperand<rt.Iface> { expression: x, type: const_type(gen.m_Type(x)) } }
+
+priv fn ConstRules.describe(k: check.ConstRules, x: rt.Iface) -> checks.ConstExpr<rt.Iface> needs { rt.Go } {
+    match syntax.node(x) {
         .StringLit(x) => {
-            let items = x.Parts()
-            for index in 0i64..items.len() {
-                let p = items.at(index)
-                if p.X.is_nil() {
-                    continue
-                }
-                if !check.constType(gen.m_Type(p.X)) {
-                    return x.as_node()
-                    // "${A::class}"
-                }
-                let r = k.nonConst(p.X, depth + 1)
-                if !r.is_nil() {
-                    if k.nonConstRef(r) {
-                        return r
-                        // "$local": as kotlinc reports it, at local
-                    }
-                    return x.as_node()
-                }
+            let values: Vec<checks.ConstOperand<rt.Iface>> = []
+            for i in 0..x.Parts().len() {
+                if !x.Parts().at(i).X.is_nil() { values.push(const_operand(x.Parts().at(i).X)) }
             }
-            return rt.Iface {}
+            .Template(move values)
         }
-        .Ident(x) => {
-            if !x.Sym().is_nil() {
-                if (!check.constVar(x.Sym())) || x.Sym().ConstBad() {
-                    return x.as_node()
-                    // const val copy = bad, with bad's initializer not constant
-                }
-            } else if !x.Member().is_nil() {
-                // an imported member, or this.X
-                if !k.nonConst(x.Member().as_node(), depth + 1).is_nil() {
-                    return x.as_node()
-                }
-            }
-            return rt.Iface {}
-        }
-        .Member(x) => {
-            if !x.Prop().is_nil() {
-                if (!check.constVar(x.Prop())) || x.Prop().ConstBad() {
-                    return x.as_node()
-                }
-                if syntax.node(x.X()) is .Ident(id) && !id.Sym().is_nil() {
-                    return x.as_node()
-                    // a const read through a variable: v.CONST
-                }
-            } else if !x.Field().is_nil() {
-                if (!check.constVar(x.Field())) || x.Field().ConstBad() {
-                    return x.as_node()
-                }
-            } else if !x.Static().is_nil() || !x.Object().is_nil() {
-            } else if x.Builtin() == types.RefName {
-                // ::f.name, whose X is the name, or the reference if its
-                // receiver is evaluated.
-                // x::m.name: kotlinc 2.5 evaluates the receiver of a member,
-                // an object or a constant, and doesn't of an extension.
-                let (l, ok) = syntax.LambdaPtr.narrow(x.X())
-                if !ok {
-                    let (t6_, t7_) = k.refs.get2(x)
-                    l = t6_
-                    ok = t7_
-                }
-                if ok {
-                    if l.Ref().is_nil() {
-                        return x.as_node()
-                    }
-                    let r = l.Ref().BoundExpr()
-                    if !r.is_nil() && (!check.objectRef(r)) && (!check.refExtension(l)) {
-                        let bad = k.nonConst(r, depth + 1)
-                        if !bad.is_nil() {
-                            return bad
-                            // (i++)::toString.name
-                        }
-                    }
-                }
-            } else if x.Builtin() != 0 {
-                // "abc".length, 'a'.code
-                if x.Safe() || (!check.constType(gen.m_Type(x.X()))) {
-                    return x.as_node()
-                }
-                let r = k.nonConst(x.X(), depth + 1)
-                if !r.is_nil() {
-                    return r
-                    // o.length: as kotlinc reports it, at o
-                }
-            } else if !x.Getter().is_nil() {
-                if (!x.Safe()) && x.Getter().Name().is("name") && x.Getter().Params().len() == 0 && !rt.Str.eq(check.enumEntryName(x.X()), rt.Str { v: 0 }) {
-                    return rt.Iface {}
-                    // E.A.name, Enum's name()
-                }
-                return x.as_node()
-            }
-            // a Java getter
-            return rt.Iface {}
-        }
-        .Index(x) => {
-            return k.nonConstIndex(x, depth)
-        }
-        .Unary(x) => {
-            match x.Op() {
-                syntax.INC | syntax.DEC => {
-                    return x.as_node()
-                }
-                _ => {}
-            }
-            if (!check.constType(gen.m_Type(x.X()))) || !k.nonConst(x.X(), depth + 1).is_nil() {
-                return x.as_node()
-            }
-            return rt.Iface {}
-        }
+        .Ident(x) => if !x.Sym().is_nil() { .Variable(const_variable(x.Sym(), false)) } else if !x.Member().is_nil() { .ImplicitMember(x.Member().as_node()) } else { .Constant }
+        .Member(x) => k.describe_member(x)
+        .Index(x) => describe_index(x)
+        .Unary(x) => if x.Op() == syntax.INC || x.Op() == syntax.DEC || !check.constType(gen.m_Type(x.X())) { .NotConstant } else { .With(x.X()) }
         .Binary(x) => {
-            match x.Op() {
-                syntax.RANGE | syntax.RANGE_LT | syntax.ELVIS | syntax.EQ_EQ_EQ | syntax.NOT_EQ_EQ => {
-                    return x.as_node()
-                }
-                _ => {}
+            let operator: checks.ConstOperator = match x.Op() {
+                syntax.PLUS => .Plus
+                syntax.SLASH | syntax.PERCENT => .Divide
+                syntax.EQ | syntax.NE => .Equality
+                syntax.EQ_EQ_EQ | syntax.NOT_EQ_EQ => .Identity
+                syntax.RANGE | syntax.RANGE_LT => .Range
+                syntax.ELVIS => .Elvis
+                _ => .Other
             }
-            // 1 === 2 isn't evaluated either
-            // "1" + MyEnum.A, A::class == B::class
-            if (!check.constType(gen.m_Type(x.X()))) || (!check.constType(gen.m_Type(x.Y()))) {
-                return x.as_node()
-            }
-            let r = k.nonConst(x.X(), depth + 1)
-            if !r.is_nil() {
-                return r
-            }
-            let r = k.nonConst(x.Y(), depth + 1)
-            if !r.is_nil() {
-                return r
-            }
-            let xt = gen.m_Type(x.X())
-            let yt = gen.m_Type(x.Y())
-            if x.Op() == syntax.PLUS && xt.K == types.String && (!xt.N) {
-                if yt.K == types.Null || yt.K == types.Nothing {
-                    return x.as_node()
-                    // "1" + null
-                }
-                return rt.Iface {}
-                // "1" + 2u
-            }
-            if xt.K == types.Null || yt.K == types.Null || xt.K == types.Nothing || yt.K == types.Nothing {
-                return x.as_node()
-            }
-            if !x.Call().is_nil() && !x.Call().Sym().is_nil() && !x.Call().Sym().Decl().is_nil() {
-                return x.as_node()
-                // an operator function of the program's
-            }
-            if check.isUnsigned(xt) || check.isUnsigned(yt) {
-                match x.Op() {
-                    syntax.EQ | syntax.NE => {
-                    }
-                    _ => {
-                        if !check.is_const_operator(x) {
-                            return x.as_node()
-                        }
-                        if (x.Op() == syntax.SLASH || x.Op() == syntax.PERCENT) && check.unsignedZero(x.Y(), 0) {
-                            return x.as_node()
-                            // 1u / 0u, which throws
-                        }
-                    }
-                }
-                return rt.Iface {}
-            }
-            if (x.Op() == syntax.SLASH || x.Op() == syntax.PERCENT) && check.integralConst(xt) && check.integralConst(yt) && check.zeroDivisor(x.Y()) {
-                return x.as_node()
-                // 1 / 0, which kotlinc can't evaluate
-            }
-            return rt.Iface {}
+            let f = if x.Call().is_nil() { types.FunSymPtr {} } else { x.Call().Sym() }
+            let member: Option<(str, checks.ConstType)> = if f.is_nil() || f.Params().len() != 1 { .None } else { .Some((f.Name().to_str(), const_type(f.Params().at(0).Type()))) }
+            .Binary(checks.ConstBinary<rt.Iface> { operator: operator, left: const_operand(x.X()), right: const_operand(x.Y()), is_of_program: !f.is_nil() && !f.Decl().is_nil(), member: member })
         }
-        .Call(x) => {
-            return k.nonConstCall(x, depth)
-        }
+        .Call(x) => describe_call(x)
         .ClassLit(x) => {
-            if x.Bound() || x.Class().IsParam() {
-                return x.as_node()
-                // v::class, T::class
-            }
+            // `T::class` and `Array<T>::class` aren't constant, also for a reified `T`.
             let t = x.Class()
-            while t.K == types.Class && t.C == types.ArrayClass.get() {
-                t = types.ArrayElem(t)
-                if t.IsParam() {
-                    return x.as_node()
-                    // Array<T>::class, also of a reified T
-                }
-            }
-            return rt.Iface {}
+            while t.K == types.Class && t.C == types.ArrayClass.get() { t = types.ArrayElem(t) }
+            if x.Bound() || t.IsParam() { .NotConstant } else { .Constant }
         }
-        .Spread(x) => {
-            return k.nonConst(x.X(), depth + 1)
-        }
-        .Checked(x) => {
-            return k.nonConst(x.X(), depth + 1)
-        }
-        .If(_) | .When(_) | .Lambda(_) | .ObjectExpr(_) | .This(_) | .Try(_) | .PropRef(_) | .Is(_) | .As(_) | .NotNull(_) => {
-            let x = t1_
-            return x
-        }
-        _ => {}
+        .Spread(x) => .As(x.X())
+        .Checked(x) => .Converted(x.X())
+        .If(_) | .When(_) | .Lambda(_) | .ObjectExpr(_) | .This(_) | .Try(_) | .PropRef(_) | .Is(_) | .As(_) | .NotNull(_) => .NotConstant
+        _ => .Constant
     }
-    return rt.Iface {}
 }
 
-// constCycle reports whether the const vals that x reads, and those
-// their initializers read, read the one being checked, in seen.
-@overflow(wrap)
-pub fn CheckerPtr.constCycle(c: check.CheckerPtr, r#self: types.VarSymPtr, x: rt.Iface, seen: rt.Map<types.VarSymPtr, bool>, depth: i64, path: rt.Ptr<rt.Slice<types.VarSymPtr>>) -> bool needs { rt.Go } {
-    let frame_ = rt.frame(5)
-    defer { rt.unframe(frame_) }
-    let found = rt.Ptr.at<bool>(frame_.at, false)
-    syntax.Inspect(x, { n => check.CheckerPtr_constCycle_visit(found, depth, seen, c, r#self, path, n) })
-    return found.get()
+priv fn const_variable(v: types.VarSymPtr, is_of_value: bool) -> checks.ConstVariable needs { rt.Go } {
+    let is_const = v.Const() || !v.Constant().is_nil()
+    let is_property = v.Kind() == types.Global || v.Kind() == types.Prop
+    checks.ConstVariable {
+        is_const: is_const,
+        is_local: v.Kind() == types.Local,
+        is_property: is_property,
+        is_static: v.Kind() == types.Static,
+        is_mutable: v.Mutable(),
+        is_enum: v.Type_K() == types.Class && !v.Type_C().Entries().is_nil(),
+        is_java_computed: v.Kind() == types.Static && !is_const && check.javaNonConst(v),
+        is_literal: is_property && !is_const && has_literal(v),
+        is_wrong: v.ConstBad(),
+        is_of_value: is_of_value,
+    }
 }
 
-@overflow(wrap)
-pub fn CheckerPtr_constCycle_visit(found: rt.Ptr<bool>, depth: i64, seen: rt.Map<types.VarSymPtr, bool>, c: check.CheckerPtr, r#self: types.VarSymPtr, path: rt.Ptr<rt.Slice<types.VarSymPtr>>, n: rt.Iface) -> bool needs { rt.Go } {
-    if found.get() || depth > 64 {
-        return false
+/// Whether the property is a `val` whose initializer is one literal to kotlinc's parser.
+priv fn has_literal(v: types.VarSymPtr) -> bool needs { rt.Go } {
+    let (d, is_property) = syntax.PropDeclPtr.narrow(v.Decl())
+    if !is_property || !d.DelegateOf().is_nil() || d.Mutable() { return false }
+    match syntax.node(d.Init()) {
+        .IntLit(_) | .DoubleLit(_) | .FloatLit(_) | .CharLit(_) | .BoolLit(_) | .NullLit(_) => true
+        .StringLit(x) => !x.Parts().any_match({ part => !part.X.is_nil() })
+        _ => false
     }
-    let v: types.VarSymPtr = types.VarSymPtr {}
-    match syntax.node(n) {
-        .Ident(n) => {
-            v = n.Sym()
-        }
-        .Member(n) => {
-            v = rt.seq.choose<types.VarSymPtr>([n.Prop(), n.Field()], types.VarSymPtr {}, { item => !item.is_nil() })
-        }
-        .Lambda(_) | .ObjectExpr(_) => {
-            return false
-        }
-        _ => {}
-    }
-    if !v.is_nil() && v.MaybeConst() && (!seen.get(v)) {
-        // A Java source's static final field that reads Kotlin
-        // const vals, which may read it back.
-        seen.set(v, true)
-        found.set(c.javaConstCycle(r#self, v, seen, depth + 1, path))
-        if found.get() {
-            path.set(path.get().push(v))
-        }
-        return !found.get()
-    }
-    if v.is_nil() || (!v.Const()) {
-        return true
-    }
-    if v == r#self {
-        found.set(true)
-        return false
-    }
-    if seen.get(v) {
-        return true
-    }
-    seen.set(v, true)
-    if syntax.node(v.Decl()) is .PropDecl(pd) && !pd.Init().is_nil() && gen.m_Type(pd.Init()).K != types.Invalid {
-        found.set(c.constCycle(r#self, pd.Init(), seen, depth + 1, path))
-        if found.get() {
-            path.set(path.get().push(v))
-        }
-    }
-    return !found.get()
 }
 
-// propIn reports whether property d is declared among ds, or in their
-// classes.
-@overflow(wrap)
-pub fn propIn(ds: rt.Slice<rt.Iface>, d: syntax.PropDeclPtr) -> bool needs { rt.Go } {
-    for index in 0i64..ds.len() {
-        let x = ds.at(index)
-        match syntax.node(x) {
-            .PropDecl(x) => {
-                if x == d {
-                    return true
-                }
-            }
-            .ClassDecl(x) => {
-                if check.propIn(x.Members(), d) {
-                    return true
-                }
-            }
-            _ => {}
+priv fn ConstRules.describe_member(k: check.ConstRules, x: syntax.MemberPtr) -> checks.ConstExpr<rt.Iface> needs { rt.Go } {
+    if !x.Prop().is_nil() {
+        let is_of_value = match syntax.node(x.X()) {
+            .Ident(owner) => !owner.Sym().is_nil()
+            _ => false
         }
+        return .Variable(const_variable(x.Prop(), is_of_value))
     }
-    return false
+    if !x.Field().is_nil() {
+        let v = const_variable(x.Field(), false)
+        // kotlinc doesn't ask for a `const val` if it's a companion extension.
+        v.is_property = v.is_property && x.Field().CompanionBlock()
+        return .Variable(v)
+    }
+    if !x.Static().is_nil() || !x.Object().is_nil() { return .Constant }
+    if x.Builtin() == types.RefName {
+        // `::f.name` is constant. So is `x::m.name` if `x` is, but not the receiver of an extension or an object, which has to be
+        // initialized.
+        let reference = k.reference_of(x)
+        if reference.is_nil() { return .Constant }
+        if reference.Ref().is_nil() { return .NotConstant }
+        let receiver = reference.Ref().BoundExpr()
+        return if receiver.is_nil() || check.objectRef(receiver) || is_extension_reference(reference) { .Constant } else { .As(receiver) }
+    }
+    // Such as `"abc".length`
+    if x.Builtin() != 0 { return if x.Safe() || !check.constType(gen.m_Type(x.X())) { .NotConstant } else { .As(x.X()) } }
+    if x.Getter().is_nil() { return .Constant }
+    // `E.A.name`
+    let is_name = !x.Safe() && x.Getter().Name().is("name") && x.Getter().Params().len() == 0 && !check.enumEntryName(x.X()).is_empty()
+    if is_name { .Constant } else { .NotConstant }
 }
 
-// blankTrimMargin reports whether x is a call of the standard library's
-// trimMargin with a blank constant prefix, which throws.
-@overflow(wrap)
-pub fn ConstRules.blankTrimMargin(k: check.ConstRules, x: rt.Iface) -> bool needs { rt.Go } {
-    let (call, ok) = syntax.CallPtr.narrow(x)
-    if (!ok) || call.Sym().is_nil() || !call.Sym().Name().is("trimMargin") || !call.Sym().Decl().is_nil() || call.Args().len() != 1 {
-        return false
-    }
-    let (t1_, t2_) = check.constString(check.uncheck(call.Args().at(0)), 0)
-    let s = t1_
-    ok = t2_
-    return ok && rt.Str.eq(characters.trim_by(s, true, true, { r => unicode.kotlin_space(r) }), rt.Str { v: 0 })
+/// The reference whose name `x` reads, or nil.
+priv fn ConstRules.reference_of(k: check.ConstRules, x: syntax.MemberPtr) -> syntax.LambdaPtr needs { rt.Go } {
+    let (reference, is_here) = syntax.LambdaPtr.narrow(x.X())
+    if is_here { reference } else { k.refs.get(x) }
 }
 
-// nonConstRef reports whether x, not a constant as nonConst found it,
-// reads a variable or property that isn't a const val, also in a string
-// template: "a$i". kotlinc reports those as NON_CONST_VAL_USED_IN_CONSTANT_EXPRESSION.
-@overflow(wrap)
-pub fn ConstRules.nonConstRef(k: check.ConstRules, x: rt.Iface) -> bool needs { rt.Go } {
-    match syntax.node(x) {
-        .Ident(x) => {
-            if x.Sym().is_nil() && !x.Member().is_nil() {
-                return k.nonConstRef(x.Member().as_node())
-                // a property of this
-            }
-            return !x.Sym().is_nil() && k.couldBeConst(x.Sym())
-        }
-        .Member(x) => {
-            if !x.Field().is_nil() && x.Field().CompanionBlock() {
-                return k.couldBeConst(x.Field())
-                // a companion block's property
-            }
-            return !x.Prop().is_nil() && k.couldBeConst(x.Prop())
-        }
-        .Checked(x) => {
-            return k.nonConstRef(x.X())
-        }
-        .StringLit(x) => {
-            let items = x.Parts()
-            for index in 0i64..items.len() {
-                let p = items.at(index)
-                if p.X.is_nil() {
-                    continue
-                }
-                if !check.constType(gen.m_Type(p.X)) {
-                    // But a val that can't be read there, as "$prop" before
-                    // the instance exists, which has no type.
-                    return gen.m_Type(p.X).K == types.Invalid && k.nonConstRef(p.X)
-                }
-                let r = k.nonConst(p.X, 1)
-                if !r.is_nil() {
-                    return k.nonConstRef(r)
-                }
-            }
-        }
-        _ => {}
-    }
-    return false
+/// `s[i]`, which is `s.get(i)` for a `String`.
+priv fn describe_index(x: syntax.IndexPtr) -> checks.ConstExpr<rt.Iface> needs { rt.Go } {
+    if !x.Call().is_nil() && !x.Call().Sym().is_nil() && !x.Call().Sym().Decl().is_nil() || x.Args().len() != 1 { return .NotConstant }
+    let text = const_operand(x.X())
+    if text.type != .Of(.String) || gen.m_Type(x.Args().at(0)).K != types.Int { return .NotConstant }
+    // Also an `Int?` that is known not to be null
+    let i = checks.ConstOperand<rt.Iface> { expression: x.Args().at(0), type: .Of(.Int) }
+    .Call(checks.ConstCall<rt.Iface> { function: .Some(.Member("get")), receiver: .Some(text), arguments: [i], parameter: .Some(.Of(.Int)) })
 }
 
-// controlFlow reports whether x, not a constant as nonConst found it, is
-// an if or a when, which kotlinc's evaluator reports as control flow it
-// doesn't support (ControlFlowNotSupportedError).
-@overflow(wrap)
-pub fn controlFlow(x: rt.Iface) -> bool needs { rt.Go } {
-    match syntax.node(x) {
-        .If(_) | .When(_) => {
-            return true
-        }
-        _ => {}
+priv fn describe_call(x: syntax.CallPtr) -> checks.ConstExpr<rt.Iface> needs { rt.Go } {
+    if x.Invoke() || x.SAM() || x.Recv() { return .NotConstant }
+    let class = x.Ctor()
+    if syntax.IsArrayOf(x) || !class.is_nil() {
+        // Also `UInt(1)`.
+        let is_known = syntax.IsArrayOf(x) || class.Retention() != types.NoRetention || check.isUnsigned(types.ClassType(class)) && x.Args().len() == 1
+        if !is_known { return .NotConstant }
+        let elements: Vec<rt.Iface> = []
+        for i in 0..x.Args().len() { elements.push(x.Args().at(i)) }
+        return .Elements(move elements)
     }
-    return false
+    let (m, is_member) = syntax.MemberPtr.narrow(x.Fun())
+    if !x.Sym().is_nil() && !x.Sym().Decl().is_nil() || is_member && (!m.Static().is_nil() || m.Safe()) { return .NotConstant }
+    let arguments: Vec<checks.ConstOperand<rt.Iface>> = []
+    for i in 0..x.Args().len() { arguments.push(const_operand(x.Args().at(i))) }
+    .Call(checks.ConstCall<rt.Iface> {
+        function: if is_member { const_member(x, m) } else { const_function(x) },
+        receiver: if is_member { .Some(const_operand(m.X())) } else { .None },
+        arguments: arguments,
+        parameter: const_parameter(x),
+    })
 }
 
-// inRefReceiver reports whether x, not a constant as nonConst found it, is
-// a part of the receiver of a bound reference x::m.name in root.
-@overflow(wrap)
-pub fn ConstRules.inRefReceiver(k: check.ConstRules, root: rt.Iface, x: rt.Iface) -> bool needs { rt.Go } {
-    let frame_ = rt.frame(4)
-    defer { rt.unframe(frame_) }
-    let found = rt.Ptr.at<bool>(frame_.at, false)
-    syntax.Inspect(root, { n => check.ConstRules_inRefReceiver_visit(found, k, x, n) })
-    return found.get()
+/// The type of the first parameter, if there is an argument for it.
+priv fn const_parameter(x: syntax.CallPtr) -> Option<checks.ConstType> needs { rt.Go } {
+    if x.Args().len() == 0 { return .None }
+    let f = x.Sym()
+    if !f.is_nil() && f.Params().len() > 0 {
+        // The `T` of `Comparable<T>.compareTo` is what the argument is.
+        if !f.Params().at(0).Type().IsParam() { return .Some(const_type(f.Params().at(0).Type())) }
+    } else if x.Builtin() == types.StrPlus {
+        return .Some(.Any)
+    }
+    .Some(const_type(gen.m_Type(x.Args().at(0))))
 }
 
-@overflow(wrap)
-pub fn ConstRules_inRefReceiver_f2(found: rt.Ptr<bool>, x: rt.Iface, n: rt.Iface) -> bool needs { rt.Go } {
-    found.set(found.get() || rt.iface_eq(n, x))
-    return !found.get()
+/// `Char(code)` is the only function without a receiver that kotlinc computes.
+priv fn const_function(x: syntax.CallPtr) -> Option<checks.ConstFunction> needs { rt.Go } {
+    let f = x.Sym()
+    if !f.is_nil() && f.Name().is("Char") && f.Owner().is_nil() && x.Builtin() == types.ToChar { .Some(.Char) } else { .None }
 }
 
-@overflow(wrap)
-pub fn ConstRules_inRefReceiver_visit(found: rt.Ptr<bool>, k: check.ConstRules, x: rt.Iface, n: rt.Iface) -> bool needs { rt.Go } {
-    let (m, ok) = syntax.MemberPtr.narrow(n)
-    if found.get() || (!ok) || m.Builtin() != types.RefName {
-        return !found.get()
-    }
-    let (t2_, t3_) = syntax.LambdaPtr.narrow(m.X())
-    let l = t2_
-    ok = t3_
-    if !ok {
-        l = k.refs.get(m)
-    }
-    if !l.is_nil() && !l.Ref().is_nil() && !l.Ref().BoundExpr().is_nil() {
-        syntax.Inspect(l.Ref().BoundExpr(), { n => check.ConstRules_inRefReceiver_f2(found, x, n) })
-    }
-    return !found.get()
-}
-
-// couldBeConst reports whether reading v, not a const val, is what
-// kotlinc's evaluator reports as NON_CONST_VAL_USED_IN_CONSTANT_EXPRESSION
-// (FirExpressionEvaluator's validate): a local variable, val or var, of
-// any type but an enum, or a val of a class or file initialized with a
-// literal. Other properties are only not constant.
-@overflow(wrap)
-pub fn ConstRules.couldBeConst(k: check.ConstRules, v: types.VarSymPtr) -> bool needs { rt.Go } {
-    if check.constVar(v) || (v.Type_K() == types.Class && !v.Type_C().Entries().is_nil()) {
-        return false
-        // an enum's value is ANNOTATION_ARGUMENT_MUST_BE_ENUM_CONST
-    }
-    if v.Kind() == types.Local {
-        return true
-    }
-    if v.Mutable() || (v.Kind() != types.Global && v.Kind() != types.Prop) {
-        return false
-    }
-    let (d, ok) = syntax.PropDeclPtr.narrow(v.Decl())
-    return ok && d.DelegateOf().is_nil() && (!d.Mutable()) && check.literalExpr(d.Init())
-}
-
-// constVar reports whether reading v may be a constant: a const val, a
-// static final field, or an enum entry, but not a local, a parameter or
-// another property.
-@overflow(wrap)
-pub fn constVar(v: types.VarSymPtr) -> bool needs { rt.Go } {
-    if v.Const() || !v.Constant().is_nil() {
-        return true
-    } else if v.Kind() == types.Static {
-        return (!v.Mutable()) && (!check.javaNonConst(v))
-    }
-    return false
-}
-
-// literalExpr reports whether x is a literal to kotlinc's raw FIR: a
-// number, character, Boolean or null, a string without templates, or an
-// integer literal with a sign, which it folds.
-@overflow(wrap)
-pub fn literalExpr(x: rt.Iface) -> bool needs { rt.Go } {
-    match syntax.node(x) {
-        .IntLit(_) | .DoubleLit(_) | .FloatLit(_) | .CharLit(_) | .BoolLit(_) | .NullLit(_) => {
-            return true
-        }
-        .StringLit(x) => {
-            let items = x.Parts()
-            for index in 0i64..items.len() {
-                let p = items.at(index)
-                if !p.X.is_nil() {
-                    return false
-                }
-            }
-            return true
-        }
-        _ => {}
-    }
-    return false
-}
-
-// javaConstCycle reports whether the Kotlin const vals that Java field v
-// reads (see types.VarSym.ConstReads) read the one being checked, as
-// constCycle: const val FOO = Bar.BAR + 1 with a Java
-// static final int BAR = Foo.FOO + 1.
-@overflow(wrap)
-pub fn CheckerPtr.javaConstCycle(c: check.CheckerPtr, r#self: types.VarSymPtr, v: types.VarSymPtr, seen: rt.Map<types.VarSymPtr, bool>, depth: i64, path: rt.Ptr<rt.Slice<types.VarSymPtr>>) -> bool needs { rt.Go } {
-    if depth > 64 {
-        return false
-    }
-    let items = v.ConstReads()
-    for index in 0i64..items.len() {
-        let r = items.at(index)
-        let k = c.kotlinConstField(r)
-        if k.is_nil() {
-            continue
-        }
-        if k == r#self {
-            return true
-        }
-        if seen.get(k) {
-            continue
-        }
-        seen.set(k, true)
-        if syntax.node(k.Decl()) is .PropDecl(pd) && !pd.Init().is_nil() && gen.m_Type(pd.Init()).K != types.Invalid && c.constCycle(r#self, pd.Init(), seen, depth + 1, path) {
-            path.set(path.get().push(k))
-            return true
-        }
-    }
-    return false
-}
-
-// kotlinConstField returns the program's const val whose static field is
-// r, Class.field of the class's internal name: of the class, an object,
-// a class's companion, or a file facade.
-@overflow(wrap)
-pub fn CheckerPtr.kotlinConstField(c: check.CheckerPtr, r: rt.Str) -> types.VarSymPtr needs { rt.Go } {
-    let (class, name, ok) = rt.Str.cut(r, rt.text("."))
-    if !ok {
-        return types.VarSymPtr {}
-    }
-    let cls = c.u().sourceClass(class)
-    if !cls.is_nil() {
-        let p = check.CheckerPtr_kotlinConstField_find(name, cls.Props())
-        if !p.is_nil() {
-            return p
-        }
-        if !cls.Companion().is_nil() {
-            return check.CheckerPtr_kotlinConstField_find(name, cls.Companion().Props())
-        }
-        return types.VarSymPtr {}
-    }
-    let pkg = rt.Str { v: 0 }
-    let i = rt.native.last_index_byte_str(class, 47)
-    if i >= 0 {
-        pkg = rt.Str.replace_all(class.sub(0, i), rt.text("/"), rt.text("."))
-    }
-    let p = c.u().Pkgs().get(pkg)
-    if !p.is_nil() {
-        let v = p.Vars().get(name)
-        if !v.is_nil() && v.Const() && rt.Str.eq(v.Facade(), class) {
-            return v
-        }
-    }
-    return types.VarSymPtr {}
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_kotlinConstField_find(name: rt.Str, ps: rt.Slice<types.VarSymPtr>) -> types.VarSymPtr needs { rt.Go } {
-    for index in 0i64..ps.len() {
-        let p = ps.at(index)
-        if rt.Str.eq(p.Name(), name) && p.Const() {
-            return p
-        }
-    }
-    return types.VarSymPtr {}
-}
-
-// objectRef reports whether x names an object, which a reference's name
-// reads, O::f.name, as kotlinc evaluates it: the object's initializer
-// runs.
-@overflow(wrap)
-pub fn objectRef(x: rt.Iface) -> bool needs { rt.Go } {
-    match syntax.node(check.uncheck(x)) {
-        .Ident(x) => {
-            return !x.Object().is_nil() && x.Sym().is_nil()
-        }
-        .Member(x) => {
-            return !x.Object().is_nil()
-        }
-        _ => {}
-    }
-    return false
-}
-
-// refExtension reports whether reference l names an extension function
-// or property.
-@overflow(wrap)
-pub fn refExtension(l: syntax.LambdaPtr) -> bool needs { rt.Go } {
-    if !l.KProp().is_nil() {
-        return !l.KProp().Getter().is_nil() && l.KProp().Getter().Ext()
-    }
-    let n = l.Body().Stmts().len()
-    if n > 0 {
-        let (s, ok) = syntax.ExprStmtPtr.narrow(l.Body().Stmts().at(n - 1))
-        if ok {
-            if syntax.node(check.uncheck(s.X())) is .Call(c) && !c.Sym().is_nil() {
-                return c.Sym().Ext()
-            }
-        }
-    }
-    return false
-}
-
-// enumEntryName returns the name of the enum entry x reads, E.A or A
-// imported, maybe under another name, or "" if x isn't one.
-@overflow(wrap)
-pub fn enumEntryName(x: rt.Iface) -> rt.Str needs { rt.Go } {
-    let v = check.constantRef(x)
-    if v.is_nil() || v.Kind() != types.Static || v.Owner().is_nil() || (v.Owner().Entries().is_nil() && (!check.isEnumEntry(v.Owner(), v.Name()))) {
-        return rt.Str { v: 0 }
-    }
-    if !(v.Owner().Entries().index_of(v.Name(), { a, b => rt.Str.eq(a, b) }) >= 0) {
-        return rt.Str { v: 0 }
-    }
-    return v.Name()
-}
-
-// nonConstIndex is nonConst of an index: a String's char at a constant
-// index, which kotlinc evaluates as String.get.
-@overflow(wrap)
-pub fn ConstRules.nonConstIndex(k: check.ConstRules, x: syntax.IndexPtr, depth: i64) -> rt.Iface needs { rt.Go } {
-    if !x.Call().is_nil() && !x.Call().Sym().is_nil() && !x.Call().Sym().Decl().is_nil() {
-        return x.as_node()
-        // an operator function of the program
-    }
-    let t = gen.m_Type(x.X())
-    if t.K != types.String || t.N || x.Args().len() != 1 || gen.m_Type(x.Args().at(0)).K != types.Int {
-        return x.as_node()
-    }
-    let r = k.nonConst(x.X(), depth + 1)
-    if !r.is_nil() {
-        return r
-    }
-    let r = k.nonConst(x.Args().at(0), depth + 1)
-    if !r.is_nil() {
-        return r
-    }
-    if check.outOfBounds(x.X(), x.Args().at(0)) {
-        return x.as_node()
-        // "abc"[3], which throws
-    }
-    return rt.Iface {}
-}
-
-// is_const_operator reports whether kotlinc's evaluator computes the
-// function that operator x calls, UInt.plus for 1u + 2u.
-@overflow(wrap)
-fn is_const_operator(x: syntax.BinaryPtr) -> bool needs { rt.Go } {
-    if x.Call().is_nil() || x.Call().Sym().is_nil() || x.Call().Sym().Params().len() != 1 {
-        return false
-    }
-    let f = x.Call().Sym()
-    let cls = check.constClass(gen.m_Type(x.X()))
-    let a = check.compileTimeType(gen.m_Type(x.X()))
-    let b = check.compileTimeType(f.Params().at(0).Type())
-    if rt.Str.eq(cls, rt.Str { v: 0 }) || rt.Str.eq(b, rt.Str { v: 0 }) {
-        return false
-    }
-    return check.is_const_intrinsic(rt.text("kotlin/").concat(cls).concat(rt.text(".")).concat(f.Name()), a, b)
-}
-
-// unsignedZero reports whether x, an unsigned divisor, is the literal 0u
-// or a const val of it.
-@overflow(wrap)
-pub fn unsignedZero(x: rt.Iface, depth: i64) -> bool needs { rt.Go } {
-    if depth > 64 {
-        return false
-    }
-    let sym: types.VarSymPtr = types.VarSymPtr {}
-    match syntax.node(check.uncheck(x)) {
-        .IntLit(x) => {
-            return x.Unsigned() && x.Val() == 0
-        }
-        .Ident(x) => {
-            sym = x.Sym()
-        }
-        .Member(x) => {
-            sym = rt.seq.choose<types.VarSymPtr>([x.Prop(), x.Field()], types.VarSymPtr {}, { item => !item.is_nil() })
-        }
-        _ => {}
-    }
-    if sym.is_nil() || (!sym.Const()) {
-        return false
-    }
-    let (v, ok) = { let t2_ = sym.Constant(); if t2_.t == typeid.T_int64 { (t2_.d.to_i64(), true) } else { (0i64, false) } }
-    if ok {
-        return v == 0
-    }
-    let (pd, ok) = syntax.PropDeclPtr.narrow(sym.Decl())
-    return ok && !pd.Init().is_nil() && check.unsignedZero(pd.Init(), depth + 1)
-}
-
-// integralConst reports whether t is an integer type whose constants
-// kotlinc evaluates: Int, Long, Short or Byte.
-@overflow(wrap)
-pub fn integralConst(t: types.Type) -> bool needs { rt.Go } {
-    match t.K {
-        types.Int | types.Long | types.Short | types.Byte => {
-            return !t.N
-        }
-        _ => {}
-    }
-    return false
-}
-
-// zeroDivisor reports whether x, an integer divisor, is literal
-// arithmetic whose value is 0, or a const val of 0.
-@overflow(wrap)
-pub fn zeroDivisor(x: rt.Iface) -> bool needs { rt.Go } {
-    let x = x
-    x = check.uncheck(x)
-    let (v, ok) = check.arithValue(x)
-    if ok {
-        return v == 0
-    }
-    let sym: types.VarSymPtr = types.VarSymPtr {}
-    match syntax.node(x) {
-        .Ident(x) => {
-            sym = x.Sym()
-        }
-        .Member(x) => {
-            sym = rt.seq.choose<types.VarSymPtr>([x.Prop(), x.Field()], types.VarSymPtr {}, { item => !item.is_nil() })
-        }
-        _ => {}
-    }
-    if sym.is_nil() || (!sym.Const()) {
-        return false
-    }
-    let (pd, ok) = syntax.PropDeclPtr.narrow(sym.Decl())
-    if ok && !pd.Init().is_nil() {
-        let (v, ok) = check.arithValue(check.uncheck(pd.Init()))
-        if ok {
-            return v == 0
-        }
-    }
-    let t3_ = sym.Constant()
-    match t3_.t {
-        // int32
-        32 => {
-            let v = t3_.d.to_i32()
-            return v == 0
-        }
-        // int64
-        4 => {
-            let v = t3_.d.to_i64()
-            return v == 0
-        }
-        _ => {}
-    }
-    return false
-}
-
-// nonConstCall is nonConst of a call: an array of constants, an
-// annotation, or a call of the standard library that kotlinc evaluates
-// (constCall) on constants, such as 1.toLong() or "a".uppercase().
-@overflow(wrap)
-pub fn ConstRules.nonConstCall(k: check.ConstRules, x: syntax.CallPtr, depth: i64) -> rt.Iface needs { rt.Go } {
-    if x.Invoke() || x.SAM() || x.Recv() {
-        return x.as_node()
-    } else if syntax.IsArrayOf(x) {
-        return k.nonConstArg(x, depth)
-    } else if !x.Ctor().is_nil() {
-        // each element: arrayOf(a, *b, elements = c)
-        if check.isUnsigned(types.ClassType(x.Ctor())) && x.Args().len() == 1 {
-            return k.nonConstArg(x, depth)
-            // UInt(1), as kotlinc evaluates it
-        }
-        if x.Ctor().Retention() == types.NoRetention {
-            return x.as_node()
-        }
-        return k.nonConstArg(x, depth)
-    }
-    // an annotation, A(1)
-    let (m, member) = syntax.MemberPtr.narrow(x.Fun())
-    if member && (!m.Static().is_nil() || m.Safe() || (!check.constType(gen.m_Type(m.X())))) {
-        return x.as_node()
-        // B::class.toString()
-    }
-    if !k.constCall(x) {
-        return x.as_node()
-        // f(), a function's result, or one kotlinc doesn't evaluate
-    }
-    if member {
-        let r = k.nonConst(m.X(), depth + 1)
-        if !r.is_nil() {
-            return r
-            // as kotlinc reports it: ui and ui
-        }
-    }
-    let r = k.nonConstArg(x, depth)
-    if !r.is_nil() {
-        return r
-    }
-    let items = x.Args()
-    for index in 0i64..items.len() {
-        let a = items.at(index)
-        let t = gen.m_Type(a)
-        if (!check.constType(t)) || t.N || t.K == types.Null || t.K == types.Nothing {
-            return x.as_node()
-            // "a".plus(null)
-        }
-    }
-    let name = rt.Str { v: 0 }
-    if !x.Sym().is_nil() {
-        name = x.Sym().Name()
-    } else if member {
-        name = m.Name()
-    }
-    let t6_ = name
-    if t6_.is("div") || t6_.is("rem") || t6_.is("floorDiv") || t6_.is("mod") {
-        if member && x.Args().len() == 1 {
-            let at = gen.m_Type(x.Args().at(0))
-            if (check.integralConst(gen.m_Type(m.X())) && check.integralConst(at) && check.zeroDivisor(x.Args().at(0))) || (check.isUnsigned(at) && check.unsignedZero(x.Args().at(0), 0)) {
-                return x.as_node()
-                // 0.div(0)
-            }
-        }
-    } else if t6_.is("trimMargin") {
-        if k.blankTrimMargin(x.as_node()) {
-            return x.as_node()
-            // which throws
-        }
-    } else if t6_.is("get") {
-        if member && x.Args().len() == 1 && check.outOfBounds(m.X(), x.Args().at(0)) {
-            return x.as_node()
-            // "abc".get(3), which throws
-        }
-    } else if t6_.is("Char") {
-        if x.Args().len() == 1 {
-            let (v, ok) = check.arithValue(check.uncheck(x.Args().at(0)))
-            if ok && (v < 0 || v > 65535) {
-                return x.as_node()
-                // Char(-1), which throws
-            }
-        }
-    }
-    return rt.Iface {}
-}
-
-/// nonConst of the first argument of `x` that isn't a constant.
-@overflow(wrap)
-priv fn ConstRules.nonConstArg(k: check.ConstRules, x: syntax.CallPtr, depth: i64) -> rt.Iface needs { rt.Go } {
-    let items = x.Args()
-    for index in 0i64..items.len() {
-        let a = items.at(index)
-        let r = k.nonConst(a, depth + 1)
-        if !r.is_nil() {
-            return r
-        }
-    }
-    return rt.Iface {}
-}
-
-// constCall reports whether x is a call of the standard library that
-// kotlinc's evaluator computes: one of its table of intrinsics.
-@overflow(wrap)
-pub fn ConstRules.constCall(k: check.ConstRules, x: syntax.CallPtr) -> bool needs { rt.Go } {
-    if !x.Sym().is_nil() && !x.Sym().Decl().is_nil() {
-        return false
-        // a function of the program
-    }
-    let (id, a, b, ok) = check.constCallee(x)
-    return ok && check.is_const_intrinsic(id, a, b)
-}
-
-// outOfBounds reports whether index i of string s, both constants, is
-// known to be out of its bounds.
-@overflow(wrap)
-pub fn outOfBounds(s: rt.Iface, i: rt.Iface) -> bool needs { rt.Go } {
-    let (str, ok1) = check.constString(check.uncheck(s), 0)
-    let (v, ok2) = check.arithValue(check.uncheck(i))
-    if !ok2 {
-        if syntax.node(check.uncheck(i)) is .IntLit(lit_) {
-            let t2_ = lit_.Val()
-            let t3_ = true
-            v = t2_
-            ok2 = t3_
-        }
-    }
-    return ok1 && ok2 && (v < 0 || v.to_u64() >= jvmstring.utf16_len(str.raw()))
-}
-
-// constCallee returns the callable id of the function x calls, as
-// kotlinc's evaluator names it, "kotlin/Int.plus" or "kotlin/text/trim",
-// and the compile-time types of its receiver and its first parameter
-// (compileTimeType), if it is one of the standard library that kotlinc
-// may evaluate: a member of a constant type, or a function of a kotlin
-// package on one, or Char(code).
-@overflow(wrap)
-pub fn constCallee(x: syntax.CallPtr) -> (rt.Str, rt.Str, rt.Str, bool) needs { rt.Go } {
-    let id: rt.Str = rt.Str {}
-    let a: rt.Str = rt.Str {}
-    let b: rt.Str = rt.Str {}
-    let ok: bool = false
-    if x.Args().len() > 1 {
-        return (rt.Str { v: 0 }, rt.Str { v: 0 }, rt.Str { v: 0 }, false)
-    }
-    if x.Args().len() == 1 {
-        let pt = gen.m_Type(x.Args().at(0))
-        if !x.Sym().is_nil() && x.Sym().Params().len() > 0 && (!x.Sym().Params().at(0).Type().IsParam()) {
-            // not Boolean.compareTo(T)
-            pt = x.Sym().Params().at(0).Type()
-            // Any, of String.plus and equals
-        } else if x.Builtin() == types.StrPlus {
-            pt = types.AnyType.get_().Nullable()
-        }
-        b = check.compileTimeType(pt)
-        if rt.Str.eq(b, rt.Str { v: 0 }) {
-            return (rt.Str { v: 0 }, rt.Str { v: 0 }, rt.Str { v: 0 }, false)
-        }
-    }
-    let (m, member) = syntax.MemberPtr.narrow(x.Fun())
-    if !member {
-        // Char(65), the only function without a receiver kotlinc
-        // evaluates.
-        let f = x.Sym()
-        if !f.is_nil() && f.Name().is("Char") && f.Owner().is_nil() && x.Builtin() == types.ToChar && b.is("INT") {
-            return (rt.text("kotlin/Char"), rt.Str { v: 0 }, b, true)
-        }
-        return (rt.Str { v: 0 }, rt.Str { v: 0 }, rt.Str { v: 0 }, false)
-    }
-    let rt_ = gen.m_Type(m.X())
-    let cls = check.constClass(rt_)
-    if rt.Str.eq(cls, rt.Str { v: 0 }) {
-        return (rt.Str { v: 0 }, rt.Str { v: 0 }, rt.Str { v: 0 }, false)
-    }
-    a = check.compileTimeType(rt_)
-    let name = m.Name()
+priv fn const_member(x: syntax.CallPtr, m: syntax.MemberPtr) -> Option<checks.ConstFunction> needs { rt.Go } {
     let f = x.Sym()
     if f.is_nil() {
-        match x.Builtin() {
-            types.StrUppercase | types.StrLowercase => {
-                return (rt.text("kotlin/text/").concat(name), a, b, true)
-            }
-            types.CharMethod | types.StrSubstring | types.StrIsEmpty | types.StrToCharArray | types.ThenToString | types.NotBuiltin => {
-                return (rt.Str { v: 0 }, rt.Str { v: 0 }, rt.Str { v: 0 }, false)
-            }
-            _ => {}
-        }
-        return (rt.text("kotlin/").concat(cls).concat(rt.text(".")).concat(name), a, b, true)
-    } else if f.Ext() {
-        let pkg = f.Pkg()
-        if rt.Str.eq(pkg, rt.Str { v: 0 }) {
-            let i = rt.native.last_index_byte_str(f.Facade(), 47)
-            if i >= 0 {
-                pkg = f.Facade().sub(0, i)
-            }
-        } else {
-            pkg = rt.Str.replace_all(pkg, rt.text("."), rt.text("/"))
-        }
-        if !pkg.is("kotlin") && (!rt.Str.has_prefix(pkg, rt.text("kotlin/"))) {
-            return (rt.Str { v: 0 }, rt.Str { v: 0 }, rt.Str { v: 0 }, false)
-        }
-        let r = check.compileTimeType(f.Recv())
-        if rt.Str.eq(r, rt.Str { v: 0 }) && f.Facade().is("kotlin/CompareToKt") {
-            // Comparable<T>.compareTo, which kc resolves a Boolean's
-            // compareTo to, which kotlinc resolves to its member.
-            return (rt.text("kotlin/").concat(cls).concat(rt.text(".")).concat(f.Name()), a, b, true)
-        }
-        if !rt.Str.eq(r, rt.Str { v: 0 }) {
-            a = r
-        }
-        return (pkg.concat(rt.text("/")).concat(f.Name()), a, b, true)
-    } else if !f.Owner().is_nil() {
-        let o = f.Owner().Name()
-        if rt.Str.eq(o, rt.text("kotlin/").concat(cls)) || o.is("java/lang/String") || o.is("java/lang/Object") || o.is("java/lang/Comparable") {
-            return (rt.text("kotlin/").concat(cls).concat(rt.text(".")).concat(f.Name()), a, b, true)
+        return match x.Builtin() {
+            types.StrUppercase | types.StrLowercase => .Some(.Extension { package: "text", name: m.Name().to_str(), receiver: .Of(.String) })
+            types.CharMethod | types.StrSubstring | types.StrIsEmpty | types.StrToCharArray | types.ThenToString | types.NotBuiltin => .None
+            _ => .Some(.Member(m.Name().to_str()))
         }
     }
-    return (rt.Str { v: 0 }, rt.Str { v: 0 }, rt.Str { v: 0 }, false)
+    if f.Ext() {
+        // Ours finds `Comparable<T>.compareTo` for a `Boolean`, where kotlinc has its member.
+        let receiver = const_type(f.Recv())
+        let package = const_package(f)
+        if package.is_none() { return .None }
+        if f.Facade().is("kotlin/CompareToKt") && !(receiver is .Of(_) | .OrNull(_) | .Any) { return .Some(.Member(f.Name().to_str())) }
+        return .Some(.Extension { package: package ?? "", name: f.Name().to_str(), receiver: receiver })
+    }
+    if f.Owner().is_nil() { return .None }
+    let owner = f.Owner().Name()
+    let is_own = const_type(gen.m_Type(m.X())) is .Of(class) && owner.is("kotlin/${class.name()}")
+    if is_own || owner.is("java/lang/String") || owner.is("java/lang/Object") || owner.is("java/lang/Comparable") { .Some(.Member(f.Name().to_str())) } else { .None }
 }
 
-// compileTimeType returns kotlinc's CompileTimeType of t, as its table
-// of intrinsics keys them: "INT", "UINT", "STRING", or "ANY" for Any,
-// or "" for other types.
-@overflow(wrap)
-pub fn compileTimeType(t: types.Type) -> rt.Str needs { rt.Go } {
-    let t = t
-    if t.K == types.Any {
-        return rt.text("ANY")
+/// The package of an extension below `kotlin`, if it is there.
+priv fn const_package(f: types.FunSymPtr) -> Option<str> needs { rt.Go } {
+    let path = rt.Str.replace_all(f.Pkg(), rt.text("."), rt.text("/"))
+    if path.is_empty() {
+        let end = rt.native.last_index_byte_str(f.Facade(), '/')
+        if end >= 0 { path = f.Facade().sub(0, end) }
     }
-    t.N = false
-    let c = check.constClass(t)
-    if !rt.Str.eq(c, rt.Str { v: 0 }) {
-        return characters.upper(c)
-    }
-    return rt.Str { v: 0 }
+    if path.is("kotlin") { return .Some("") }
+    let (below, is_below) = path.cut_prefix(rt.text("kotlin/"))
+    if is_below { .Some(below.to_str()) } else { .None }
 }
 
-// constClass returns the name of the class of constant type t in the
-// kotlin package, "Int" or "UInt", or "" if t isn't one or may be null.
-@overflow(wrap)
-pub fn constClass(t: types.Type) -> rt.Str needs { rt.Go } {
-    if t.N {
-        return rt.Str { v: 0 }
+/// The value of a string or a whole number, if it is known.
+priv fn known_value(x: rt.Iface, is_divisor: bool) -> checks.ConstValue needs { rt.Go } {
+    let x = check.uncheck(x)
+    if gen.m_Type(x).K == types.String {
+        let (text, is_known) = check.constString(x, 0)
+        return if is_known { .Text { utf16_length: jvmstring.utf16_len(text.raw()), is_blank: trimmed(text, true, true).is_empty() } } else { .Unknown }
     }
-    match t.K {
-        types.Bool => {
-            return rt.text("Boolean")
-        }
-        types.Int => {
-            return rt.text("Int")
-        }
-        types.Long => {
-            return rt.text("Long")
-        }
-        types.Double => {
-            return rt.text("Double")
-        }
-        types.Char => {
-            return rt.text("Char")
-        }
-        types.Float => {
-            return rt.text("Float")
-        }
-        types.Byte => {
-            return rt.text("Byte")
-        }
-        types.Short => {
-            return rt.text("Short")
-        }
-        types.String => {
-            return rt.text("String")
-        }
-        _ => {}
-    }
-    if check.isUnsigned(t) {
-        return rt.Str.trim_prefix(types.ClassSymPtr.Name(t.C), rt.text("kotlin/"))
-    }
-    return rt.Str { v: 0 }
+    if !is_divisor { return integer_value(x) }
+    let is_zero = if check.isUnsigned(gen.m_Type(x)) { is_unsigned_zero(x, 0) } else { check.zeroDivisor(x) }
+    if is_zero { .Integer(0) } else { .Unknown }
 }
 
-// constantRef returns the variable read by a possibly qualified name.
-@overflow(wrap)
+priv fn integer_value(x: rt.Iface) -> checks.ConstValue needs { rt.Go } {
+    let (value, is_known) = check.arithValue(x)
+    if is_known { .Integer(value) } else { .Unknown }
+}
+
+/// Whether a divisor is `0u` or a `const val` of it.
+priv fn is_unsigned_zero(x: rt.Iface, depth: i64) -> bool needs { rt.Go } {
+    if depth > MAX_CONST_DEPTH { return false }
+    if syntax.node(check.uncheck(x)) is .IntLit(x) { return x.Unsigned() && x.Val() == 0 }
+    let v = constant_read(x)
+    if v.is_nil() { return false }
+    if v.Constant().t == typeid.T_int64 { return v.Constant().d == 0 }
+    match syntax.node(v.Decl()) {
+        .PropDecl(d) => !d.Init().is_nil() && is_unsigned_zero(d.Init(), depth + 1)
+        _ => false
+    }
+}
+
+/// Whether a divisor is arithmetic with the value 0 or a `const val` of it.
+pub fn zeroDivisor(x: rt.Iface) -> bool needs { rt.Go } {
+    let x = check.uncheck(x)
+    if integer_value(x) is .Integer(value) { return value == 0 }
+    let v = constant_read(x)
+    if v.is_nil() { return false }
+    if syntax.node(v.Decl()) is .PropDecl(d) && !d.Init().is_nil() && integer_value(check.uncheck(d.Init())) is .Integer(value) { return value == 0 }
+    (v.Constant().t == typeid.T_int32 || v.Constant().t == typeid.T_int64) && v.Constant().d == 0
+}
+
+/// The `const val` that `x` reads, or nil.
+priv fn constant_read(x: rt.Iface) -> types.VarSymPtr needs { rt.Go } {
+    let v = match syntax.node(check.uncheck(x)) {
+        .Ident(x) => x.Sym()
+        .Member(x) => if x.Prop().is_nil() { x.Field() } else { x.Prop() }
+        _ => types.VarSymPtr {}
+    }
+    if v.is_nil() || v.Const() { v } else { types.VarSymPtr {} }
+}
+
+/// Whether `x` is a call of Kotlin's `trimMargin` that throws because its prefix is blank.
+pub fn ConstRules.blankTrimMargin(k: check.ConstRules, x: rt.Iface) -> bool needs { rt.Go } {
+    match syntax.node(x) {
+        .Call(x) => {
+            if x.Sym().is_nil() || !x.Sym().Name().is("trimMargin") || !x.Sym().Decl().is_nil() || x.Args().len() != 1 { return false }
+            let (prefix, is_known) = check.constString(check.uncheck(x.Args().at(0)), 0)
+            is_known && trimmed(prefix, true, true).is_empty()
+        }
+        _ => false
+    }
+}
+
+/// Whether `x`, which isn't constant, is an `if` or a `when`.
+pub fn controlFlow(x: rt.Iface) -> bool needs { rt.Go } { syntax.node(x) is .If(_) | .When(_) }
+
+/// Whether `x` is a part of the receiver in a `receiver::m.name` in `root`.
+priv fn ConstRules.is_in_reference(k: check.ConstRules, root: rt.Iface, x: rt.Iface) -> bool needs { rt.Go } {
+    let is_found = false
+    syntax.Inspect(root, { n => k.look_in_receiver(n, x, mut is_found) })
+    is_found
+}
+
+/// Looks for `x` in the receiver of the reference whose name `n` reads. Returns whether to go on.
+priv fn ConstRules.look_in_receiver(k: check.ConstRules, n: rt.Iface, x: rt.Iface, mut is_found: bool) -> bool needs { rt.Go } {
+    if syntax.node(n) is .Member(m) && m.Builtin() == types.RefName {
+        let reference = k.reference_of(m)
+        if !reference.is_nil() && !reference.Ref().is_nil() && !reference.Ref().BoundExpr().is_nil() {
+            syntax.Inspect(reference.Ref().BoundExpr(), { part => look_for(part, x, mut is_found) })
+        }
+    }
+    !is_found
+}
+
+priv fn look_for(n: rt.Iface, x: rt.Iface, mut is_found: bool) -> bool needs { rt.Go } {
+    if rt.iface_eq(n, x) { is_found = true }
+    !is_found
+}
+
+/// Whether `x` names an object.
+pub fn objectRef(x: rt.Iface) -> bool needs { rt.Go } {
+    match syntax.node(check.uncheck(x)) {
+        .Ident(x) => !x.Object().is_nil() && x.Sym().is_nil()
+        .Member(x) => !x.Object().is_nil()
+        _ => false
+    }
+}
+
+priv fn is_extension_reference(reference: syntax.LambdaPtr) -> bool needs { rt.Go } {
+    let property = reference.KProp()
+    if !property.is_nil() { return !property.Getter().is_nil() && property.Getter().Ext() }
+    let statements = reference.Body().Stmts()
+    if statements.len() == 0 { return false }
+    match syntax.node(statements.at(statements.len() - 1)) {
+        .ExprStmt(last) => match syntax.node(check.uncheck(last.X())) {
+            .Call(call) => !call.Sym().is_nil() && call.Sym().Ext()
+            _ => false
+        }
+        _ => false
+    }
+}
+
+/// The name of the enum entry that `x` reads, also if it is imported under another name, or "".
+pub fn enumEntryName(x: rt.Iface) -> rt.Str needs { rt.Go } {
+    let v = check.constantRef(x)
+    if v.is_nil() || v.Kind() != types.Static || v.Owner().is_nil() || !check.isEnumEntry(v.Owner(), v.Name()) { rt.Str {} } else { v.Name() }
+}
+
+/// The variable that a name reads, which can be qualified, or nil.
 pub fn constantRef(x: rt.Iface) -> types.VarSymPtr needs { rt.Go } {
     match syntax.node(check.uncheck(x)) {
-        .Ident(x) => {
-            if x.Sym().is_nil() && !x.Member().is_nil() {
-                return check.constantRef(x.Member().as_node())
-            }
-            return x.Sym()
-        }
-        .Member(x) => {
-            return rt.seq.choose<types.VarSymPtr>([x.Field(), x.Prop()], types.VarSymPtr {}, { item => !item.is_nil() })
-        }
-        _ => {}
+        .Ident(x) => if x.Sym().is_nil() && !x.Member().is_nil() { check.constantRef(x.Member().as_node()) } else { x.Sym() }
+        .Member(x) => if x.Field().is_nil() { x.Prop() } else { x.Field() }
+        _ => types.VarSymPtr {}
     }
-    return types.VarSymPtr {}
 }
-
-/// The functions of the standard library that kotlinc's evaluator computes: the type of the receiver or, without one,
-/// of the parameter, the functions in `kotlin/`, with a dot for that type's members, and the type of the parameter.
-priv const CONST_INTRINSICS: [(str, str, str); 35] = [
-    ("BOOLEAN", ".not .toString", ""),
-    ("BOOLEAN", ".and .or .xor .compareTo", "BOOLEAN"),
-    (
-        "CHAR BYTE SHORT INT LONG FLOAT DOUBLE",
-        ".inc .dec .toByte .toChar .toShort .toInt .toLong .toFloat .toDouble .toString",
-        "",
-    ),
-    ("BYTE SHORT INT LONG FLOAT DOUBLE", ".unaryMinus .unaryPlus", ""),
-    (
-        "BYTE SHORT INT LONG FLOAT DOUBLE",
-        ".plus .minus .times .div .rem .compareTo",
-        "BYTE SHORT INT LONG FLOAT DOUBLE",
-    ),
-    ("INT LONG", ".inv", ""),
-    ("INT", ".and .or .xor", "INT"),
-    ("LONG", ".and .or .xor", "LONG"),
-    ("INT LONG", ".shl .shr .ushr", "INT"),
-    ("CHAR", ".plus", "INT"),
-    ("CHAR", ".minus", "CHAR INT"),
-    ("CHAR", ".compareTo", "CHAR"),
-    (
-        "UBYTE USHORT UINT ULONG",
-        ".inc .dec .inv .toByte .toShort .toInt .toLong .toFloat .toDouble .toString .toUByte .toUShort .toUInt .toULong",
-        "",
-    ),
-    ("UBYTE USHORT UINT ULONG", ".plus .minus .times .div .rem .mod .floorDiv .compareTo", "UBYTE USHORT UINT ULONG"),
-    ("UBYTE", ".and .or .xor", "UBYTE"),
-    ("USHORT", ".and .or .xor", "USHORT"),
-    ("UINT", ".and .or .xor", "UINT"),
-    ("ULONG", ".and .or .xor", "ULONG"),
-    ("UINT ULONG", ".shl .shr", "INT"),
-    ("STRING", ".length .toString", ""),
-    ("STRING", ".plus", "ANY"),
-    ("STRING", ".compareTo", "STRING"),
-    ("STRING", ".get", "INT"),
-    ("BOOLEAN CHAR STRING BYTE SHORT INT LONG FLOAT DOUBLE UBYTE USHORT UINT ULONG", ".equals", "ANY"),
-    ("INT", "Char", ""),
-    ("CHAR", "code", ""),
-    ("BYTE SHORT INT LONG FLOAT DOUBLE", "toUInt toULong", ""),
-    ("BYTE SHORT INT LONG", "toUByte toUShort", ""),
-    ("BYTE SHORT INT LONG", "mod floorDiv", "BYTE SHORT INT LONG"),
-    ("FLOAT DOUBLE", "mod", "FLOAT DOUBLE"),
-    ("BYTE SHORT", "experimental/inv", ""),
-    ("BYTE", "experimental/and experimental/or experimental/xor", "BYTE"),
-    ("SHORT", "experimental/and experimental/or experimental/xor", "SHORT"),
-    (
-        "STRING",
-        "text/lowercase text/uppercase text/trim text/trimStart text/trimEnd text/trimIndent text/trimMargin",
-        "",
-    ),
-    ("STRING", "text/trimMargin", "STRING"),
-]
-
-/// Whether kotlinc's evaluator computes calls of a function, such as `kotlin/Int.plus`, by its receiver's and its first
-/// parameter's type, `INT`, either of which may be "".
-priv fn is_const_intrinsic(function: rt.Str, receiver: rt.Str, parameter: rt.Str) -> bool needs { rt.Go } {
-    let first = if receiver.is_empty() { parameter.to_str() } else { receiver.to_str() }
-    let second = if receiver.is_empty() { "" } else { parameter.to_str() }
-    let (path, is_builtin) = rt.Str.cut_prefix(function, rt.text("kotlin/"))
-    if !is_builtin { return false }
-    let name = path.to_str()
-    let dot = std.bytes.find_byte(name, 0, name.len(), '.')
-    if dot < name.len() && !characters.upper(path.sub(0, dot.to_i64())).is(first) { return false }
-    let called = if dot < name.len() { name[dot..name.len()].clone() } else { name }
-    CONST_INTRINSICS.any({ row => has_word(row.0, first) && has_word(row.1, called) && (row.2 == second || has_word(row.2, second)) })
-}
-
-priv fn has_word(words: str, word: str) -> bool { words.split(" ").any({ w => w == word }) }

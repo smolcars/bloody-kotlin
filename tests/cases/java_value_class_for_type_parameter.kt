@@ -1,6 +1,7 @@
 import l.*
 
 // A value of a value class from Java, for a type parameter with a bound or without: checked for null, and then the box or what it holds.
+class Own<T : Int> { fun take(value: T): Any? = value }
 fun step(name: String, f: () -> Any?) = println(name + " " + try { f() } catch (e: NullPointerException) { "refused" })
 fun main() {
     val j = J()
@@ -63,6 +64,12 @@ fun main() {
         step("run sureHolder") { Any1<Holder>().take(run { j.sureHolder(n) }) }
     }
     step("getter") { Any1<Name>().take(j.sure) }
+    step("same") { OfNamedNull<Name>().take(J.same(Name("a"))) }
+    for (n in listOf(false, true)) {
+        step("OfInt sureInt") { OfInt<Int>().take(j.sureInt(n)) }
+        step("Any1 sureInt") { Any1<Int>().take(j.sureInt(n)) }
+        step("OfInt own") { Own<Int>().take(j.sureInt(n)) }
+    }
 }
 // FILE: lib/l/Lib.kt
 package l
@@ -75,6 +82,7 @@ class Any1<T> { fun take(value: T): Any? = value }
 class Any2<T : Any> { fun take(value: T): Any? = value }
 class OfName<T : Name> { fun take(value: T): Any? = value }
 class OfNull<T : Name?> { fun take(value: T): Any? = value }
+class OfInt<T : Int> { fun take(value: T): Any? = value }
 class OfNamed<T : Named> { fun take(value: T): Any? = value.hi() }
 class OfNamedNull<T : Named?> { fun take(value: T): Any? = value?.hi() }
 class Both<T, U : T> { fun take(value: U): Any? = value }
@@ -88,6 +96,8 @@ public class J {
     public Size size(boolean n) { return (Size) new Values().size(n); }
     public @NotNull Holder sureHolder(boolean n) { return (Holder) new Values().holder(n); }
     public Holder holder(boolean n) { return (Holder) new Values().holder(n); }
+    public @NotNull Integer sureInt(boolean n) { return n ? null : 1; }
+    public static <T> T same(T t) { return t; }
     public @NotNull Name getSure() { return sureName(true); }
 }
 // FILE: lib/org/jetbrains/annotations/NotNull.java

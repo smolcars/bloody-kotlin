@@ -539,6 +539,7 @@ fun f() {
 // CASE: nested groups
 // NAMES:
 // OTHER COLUMNS: Main.kt:11:6
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 package p1.p2.p3
 class Outer {
     object Nested

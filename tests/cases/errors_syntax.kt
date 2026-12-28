@@ -46,6 +46,7 @@ override const package p
 // CASE: candidates without the convention's modifier
 // NAMES:
 // OTHER COLUMNS: Main.kt:35:5
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 import kotlin.reflect.KProperty
 class A
 infix operator fun A.plus(a: Any) {}

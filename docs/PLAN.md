@@ -467,6 +467,13 @@ that returns one. None has a fix planned yet.
   arrays.
 - `if (c) requireNotNull(Box()) else ...` beside a function of the program
   `<T> requireNotNull(p: (T) -> Boolean)`: ours doesn't go on to Kotlin's.
+- `u[Col<Long>()] = 0` where `Col<S>, S` and `Col<Id<S>>, S` both have a `set`:
+  "ambiguous call". Tables of the Exposed library have such overloads.
+- `type.kotlin` as an argument for a `KClass<T>`, where `type` is a
+  `Class<out T>` or a `Class<in T>` and the called function has a `T : Any`.
+- `with(o) { isDefault(c.value()) }` for an `o: Over<*>` whose interface
+  `Over<T>` has a `fun C.value(): T` and a `fun isDefault(v: T)`.
+- `for (c in codePoints())` in an extension of `String`. `s.codePoints()` works.
 - `with(cached ?: mutableListOf("a")) { }` for a `cached: MutableList<String>?`
   beside a function of the program `with(x: MutableList<Any>, f: () -> Unit)`:
   ours doesn't go on to Kotlin's. The same holds for a `try`.

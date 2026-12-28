@@ -393,6 +393,9 @@ that returns one. None has a fix planned yet.
 - `h.a` in the `else` branch of `when (h?.a) { is Int? -> 0; else -> h.a }`.
 - `with(C()) { f() }` if C has `f` from an interface and a superclass has a
   private one.
+- `class Both : A, B()`, where the interface A has `val foo: Int? get() = 1` and
+  the class B has `fun getFoo(): Int?`, also in Java. JetBrains' gives `Both` a
+  `getFoo` that calls A's; ours reports a clash.
 - `listOf(g({ listOf(1L to 1) }) { }, g({ listOf(any) }) { })` for the `g` above
   and an `any: Any`.
 - `a.toString()` and the other methods of `Any` on a Java class whose superclass

@@ -15,6 +15,9 @@ class Names : Pairs<Name> {
     override fun Name.same(n: Int) = Name(text + n)
     context(t: Name) override fun inContext(n: Int) = "$t$n"
 }
+// An empty vararg isn't a default value: the call is the override's own.
+interface Listed<T> { fun list(t: T, name: String = "b", vararg n: Int): String }
+class Ints : Listed<Int> { override fun list(t: Int, name: String, vararg n: Int) = "$t$name${n.size}" }
 interface Shown { fun show(n: Int = 1): String; fun String.show(n: Int = 1): String }
 @JvmInline value class Name(val text: String) : Shown {
     override fun show(n: Int) = text + n
@@ -27,5 +30,6 @@ fun main() {
     with(Names()) { println(Name("a").pair() + Name("a").pair("x") + Name("a").same() + Name("b").same(5).text) }
     with(Names()) { println(with(Name("c")) { inContext() + inContext(3) }) }
     println(Name("d").show() + Name("e").show(2) + Name("f").all())
+    println(Ints().list(1, "x") + Ints().list(1) + Ints().list(1, "x", 2) + Ints().list(1, n = intArrayOf(3, 4)))
     println(with(Name("g")) { "x".show() + "y".show(2) + show() })
 }

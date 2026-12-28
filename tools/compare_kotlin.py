@@ -8,8 +8,7 @@ from pathlib import Path
 import re
 import tempfile
 
-from apps.artifacts import COMPILER, digest, git, verified_origin, workspace
-from compare_packages import BASELINE, FIXTURES, test_environment
+from apps.artifacts import BASELINE, COMPILER, FIXTURES, digest, git, test_environment, verified_origin, workspace
 from kotlin_suites import run, write_reports
 
 KOTLIN = "9e595e8c8769c928d75875e38cf9daa27f10105e"

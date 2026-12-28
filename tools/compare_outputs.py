@@ -19,9 +19,8 @@ import tempfile
 import threading
 import traceback
 
-from apps.artifacts import digest, workspace
+from apps.artifacts import digest, test_environment, workspace
 from compare_kotlin import BASELINE, CASES, compare_reports, pinned_inputs, run_suite
-from compare_packages import test_environment
 
 KEPT = 100
 # Shorter than the suites' limit for a compile, which covers both builds.

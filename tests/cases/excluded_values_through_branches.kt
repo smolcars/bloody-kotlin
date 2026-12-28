@@ -56,6 +56,7 @@ fun nullable(b: Boolean?): String {
 fun checked(b: Boolean, c: Boolean): String {
     if (b == true) return "true"
     if (c && b == false) print("checked ")
+    if (c && b == true || !c && b == true) print("never ")
     return when (b) { false -> "false" }
 }
 sealed interface I

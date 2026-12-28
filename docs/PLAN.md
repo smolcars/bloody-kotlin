@@ -481,8 +481,10 @@ that returns one. None has a fix planned yet.
   `when (s) { A -> 1; else -> when (s) { A -> 2 } }`. A value that no branch takes
   throws a `NoWhenBranchMatchedException`. Enums and `if` are right.
 - After `if (s is A) return`, a `when` on `s` without `is A` if a condition with `&&` or
-  `||`, or a single branch of another `when`, has checked `s` for a second class in between.
-  JetBrains' forgets there that `s` isn't an A. It runs correctly.
+  `||`, a `try`, or a single branch of another `when`, has checked `s` for a second class in
+  between. JetBrains' forgets there that `s` isn't an A. So it does with a Boolean `b` after
+  `if (b == true) return` and `if (c && (b == false || d)) f()`, or a `try` or a loop that
+  compares `b` again. It runs correctly.
 - Metro: `@ContributesIntoSet` on a class that has no constructor to inject.
 - Compose: a composable call inside `runCatching { }`.
 - Compose: a `@Composable operator fun setValue`.

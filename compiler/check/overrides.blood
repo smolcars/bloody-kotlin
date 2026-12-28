@@ -1,0 +1,301 @@
+/// Checks what a class overrides.
+namespace check
+
+/// Checks the overrides of the class `d`, and that it implements the abstract members it inherits unless it's abstract. Notes the
+/// bridges that they need.
+pub fn CheckerPtr.checkInheritance(c: check.CheckerPtr, d: syntax.ClassDeclPtr) needs { rt.Go } {
+    let class = d.Sym()
+    c.checkExtPropOverrides(d)
+    // A class with suspending and other function types as supertypes is reported once, at these, and not for its invoke() too.
+    let is_mixed = check.mixesSuspendSupertypes(d)
+    if d.Value() && !d.Interface() && !d.Object() && !d.Local() && !class.FullValue() { c.reservedValueMembers(d) }
+    for i in 0..d.Members().len() {
+        // The write$Self() of a serializable class is static on the JVM and overrides nothing.
+        if syntax.node(d.Members().at(i)) is .FunDecl(f) && !f.SelfStatic() { c.check_function_override(d, f, is_mixed) }
+    }
+    for p in own_properties(d) { c.check_property_override(d, p) }
+    c.inheritedBridges(d)
+    let _ = c.checkMixedSuspendSupertypes(d)
+    let reported = if d.Annotation() { rt.Map.make<rt.Str, bool>(0) } else { c.checkInheritedFuns(d, is_mixed) }
+    if !d.Annotation() {
+        c.checkInheritedProps(d, reported)
+        c.checkWeakened(d, reported)
+    }
+    if d.Data() && !d.Object() { c.checkDataOverrides(d) }
+    if d.Delegated().len() > 0 || d.Supers().any_match({ s => !s.Delegate().is_nil() }) { c.checkDelegatedMembers(d) }
+    if !class.Abstract() || d.Enum() { c.checkImplemented(d, reported) }
+    if !class.Interface() && c.inheritsJavaFunctionN(class) {
+        c.report(d.P(), "UNSUPPORTED_INHERITANCE_FROM_JAVA_MEMBER_REFERENCING_KOTLIN_FUNCTION", "a Kotlin class can't inherit a Java member that references 'kotlin.jvm.functions.FunctionN'")
+    }
+}
+
+/// Reports an error whose text has these parts in it.
+fn CheckerPtr.report_about(c: check.CheckerPtr, at: syntax.Pos, error: str, text: str, parts: [rt.Str]) needs { rt.Go } {
+    c.errorf(at, rt.Str.of(error), rt.Str.of(text), rt.slice_of([bridge.text(part) for part in parts]))
+}
+
+/// Checks the function `d` of the class `class_`, which has `is_mixed` supertypes.
+priv fn CheckerPtr.check_function_override(c: check.CheckerPtr, owner: syntax.ClassDeclPtr, d: syntax.FunDeclPtr, is_mixed: bool) needs { rt.Go } {
+    let class = owner.Sym()
+    let f = d.Sym()
+    // With -Xallow-kotlin-package, the program's own kotlin.Any overrides nothing of java.lang.Object.
+    let overridden = if class.Name().is("kotlin/Any") { rt.Slice<types.FunSymPtr> {} } else { c.overridden(class, f) }
+    // The members of an object expression can be asked for before the types they return are inferred.
+    check.ensureFun(f)
+    for i in 0..overridden.len() { check.ensureFun(overridden.at(i)) }
+    c.check_override_modifier(owner, d, overridden)
+    if !d.Override() { return }
+    if !owner.SAM() { c.paramNameWarnings(d, overridden) }
+    c.javaOverrideWarning(d, overridden)
+    let is_deprecated = check.deprecated(check.deprecation(d.Annotations(), rt.Slice<rt.Str> {}))
+    let all_deprecated = !overridden.any_match({ o => !check.deprecated(check.funDepr(o)) })
+    if !is_deprecated && overridden.len() > 0 && (all_deprecated || !c.deprecatedOverrideOfHidden(f).is_empty()) { c.overrideDeprecation(d.P()) }
+    check.box_result(f, overridden)
+    if !d.Explicit() { c.check_inferred_visibility(d, overridden) }
+    // K2 reports an override of both kinds once.
+    let is_conflict = overridden.any_match({ o => o.Suspend() && !o.Owner().Func() }) && overridden.any_match({ o => !o.Suspend() && !o.Owner().Func() })
+    if is_conflict { c.report_conflict(d.P(), "CONFLICTING_INHERITED_MEMBERS", "'%s' inherits conflicting members: a suspend function and a function that isn't", f.Name()) }
+    for i in 0..overridden.len() {
+        let o = overridden.at(i)
+        if o.Infix() { f.set_Infix(true) }
+        if o.Final() {
+            c.report_about(d.P(), "OVERRIDING_FINAL_MEMBER", "'%s' in '%s' is final and cannot be overridden", [f.Name(), o.Owner().DisplayName()])
+            continue
+        }
+        if d.Explicit() && !o.PackagePrivate() && !check.inheritsVisibility(o.Decl()) { c.check_visibility(d.P(), f.Name(), check.memberVisibility(o), d.Visibility(), o.Owner()) }
+        let is_reported = f.Suspend() != o.Suspend() && (is_conflict || is_mixed && o.Owner().Func())
+        if is_reported || c.report_other_kind(d, o) { continue }
+        c.check_returned_type(class, d, o, overridden)
+        check.addBridge(f, types.InstanceJVM(f).concat(check.memberDesc(f)), o, o.JVM().concat(check.memberDesc(o)))
+    }
+}
+
+/// Checks that the function `d` has the modifier `override` if it overrides something, and only then.
+priv fn CheckerPtr.check_override_modifier(c: check.CheckerPtr, owner: syntax.ClassDeclPtr, d: syntax.FunDeclPtr, overridden: rt.Slice<types.FunSymPtr>) needs { rt.Go } {
+    let class = owner.Sym()
+    let f = d.Sym()
+    if overridden.len() > 0 {
+        if d.Override() && check.javaHidden(class, overridden) {
+            c.report_conflict(d.P(), "NOTHING_TO_OVERRIDE", "'%s' overrides nothing", f.Name())
+        } else if !d.Override() && !check.platformOnly(overridden) {
+            c.report_about(d.P(), "VIRTUAL_MEMBER_HIDDEN", "'%s' hides member of supertype '%s' and needs 'override' modifier", [f.Name(), overridden.at(0).Owner().DisplayName()])
+        }
+        return
+    }
+    if !d.Override() { return }
+    // The class can be a Java interface's subclass by an interface that isn't a superclass's.
+    let hidden = c.method_of_interface_super(owner, f.Name(), f.Params().len())
+    if !hidden.is_nil() {
+        if hidden.Final() { c.report_about(d.P(), "OVERRIDING_FINAL_MEMBER", "'%s' in '%s' is final and cannot be overridden", [f.Name(), hidden.Owner().DisplayName()]) }
+        return
+    }
+    if has_invisible_member(class, f.Name().concat(rt.text("/")).concat(rt.Str.from_i64(f.Params().len()))) || c.has_package_private_method(class, f) {
+        c.report_about(d.P(), "CANNOT_OVERRIDE_INVISIBLE_MEMBER", "'%s' has no access to '%s', so it cannot override it", [f.Name(), f.Name()])
+        return
+    }
+    // Without a JDK the members of Any aren't known.
+    let has_jdk = !c.u().ext().class(rt.text("java/lang/Object")).is_nil()
+    if !c.errorSupers().get(owner) && (has_jdk || !check.is_member_of_any(f.Name())) { c.report_conflict(d.P(), "NOTHING_TO_OVERRIDE", "'%s' overrides nothing", f.Name()) }
+}
+
+/// The method `name` with so many parameters of a class that the interface `d` extends, which is an error, or nil.
+priv fn CheckerPtr.method_of_interface_super(c: check.CheckerPtr, d: syntax.ClassDeclPtr, name: rt.Str, parameters: i64) -> types.FunSymPtr needs { rt.Go } {
+    let classes = c.interfaceSupers().get(d)
+    for i in 0..classes.len() {
+        let methods = c.javaMethods(classes.at(i), name)
+        let k = methods.find_index({ m => !m.Static() && m.Params().len() == parameters })
+        if k >= 0 { return methods.at(k) }
+    }
+    types.FunSymPtr {}
+}
+
+/// Whether a superclass has a member that only its own module sees. `member` is the name and the number of parameters of a function, or
+/// "prop " and the name of a property.
+priv fn has_invisible_member(class: types.ClassSymPtr, member: rt.Str) -> bool needs { rt.Go } {
+    let s = class.Super()
+    while !s.is_nil() {
+        s.Ensure()
+        if s.InvisibleMembers().get2(member).1 { return true }
+        s = s.Super()
+    }
+    false
+}
+
+/// Whether a superclass in another package has a package-private method that `f` would override.
+priv fn CheckerPtr.has_package_private_method(c: check.CheckerPtr, class: types.ClassSymPtr, f: types.FunSymPtr) -> bool needs { rt.Go } {
+    let s = class.Super()
+    while !s.is_nil() {
+        s.Ensure()
+        let is_other_package = !check.packageOf(s).eq(check.packageOf(class))
+        if is_other_package && s.Methods().get(f.Name()).any_match({ g => !g.Static() && g.Owner() == s && g.PackagePrivate() && c.sameParams(class.This(), f, g) }) { return true }
+        s = s.Super()
+    }
+    false
+}
+
+/// The JVM package of a class.
+pub fn packageOf(class: types.ClassSymPtr) -> rt.Str needs { rt.Go } {
+    let end = rt.native.last_index_byte_str(class.Name(), '/')
+    if end >= 0 { class.Name().sub(0, end) } else { rt.Str.empty() }
+}
+
+/// Whether Kotlin doesn't see any of the methods as the platform's: a function with this signature needs no `override`.
+pub fn platformOnly(overridden: rt.Slice<types.FunSymPtr>) -> bool needs { rt.Go } {
+    !overridden.any_match({ f =>
+        let is_empty = f.Name().is("isEmpty") && f.Owner().Name().is("java/lang/CharSequence")
+        !f.Platform() && !is_empty && !is_declared_platform_dependent(f)
+    })
+}
+
+priv fn is_declared_platform_dependent(f: types.FunSymPtr) -> bool needs { rt.Go } {
+    let (d, is_declared) = syntax.FunDeclPtr.narrow(f.Decl())
+    is_declared && d.Annotations().any_match({ a => a.Name.is("PlatformDependent") || a.Name.is("kotlin.internal.PlatformDependent") })
+}
+
+/// Reports the function `d` if it suspends or is composable and the overridden `o` is not, or the other way round.
+priv fn CheckerPtr.report_other_kind(c: check.CheckerPtr, d: syntax.FunDeclPtr, o: types.FunSymPtr) -> bool needs { rt.Go } {
+    let f = d.Sym()
+    let owner = o.Owner().DisplayName()
+    if f.Suspend() && !o.Suspend() {
+        c.report_about(d.P(), "NON_SUSPEND_OVERRIDDEN_BY_SUSPEND", "suspend function '%s' cannot override non-suspend function '%s' defined in '%s'", [f.Name(), f.Name(), owner])
+    } else if !f.Suspend() && o.Suspend() {
+        c.report_about(d.P(), "SUSPEND_OVERRIDDEN_BY_NON_SUSPEND", "non-suspend function '%s' cannot override suspend function '%s' defined in '%s'", [f.Name(), f.Name(), owner])
+    } else if f.Composable() != o.Composable() && !c.u().compose() {
+        c.unsupported(d.P(), rt.text("compose"), rt.text("'%s' overrides a @Composable function: compile with -compose"), rt.slice_of([bridge.text(f.Name())]))
+    } else if f.Composable() != o.Composable() {
+        c.report_about(d.P(), "CONFLICTING_OVERLOADS", "@Composable annotation mismatch with overridden function: '%s' defined in '%s'", [f.Name(), owner])
+    } else if f.Composable() && (f.Changed() != o.Changed() || f.Defaults() != o.Defaults()) {
+        c.unsupported(d.P(), rt.text("compose"), rt.text("'%s' overrides a composable function whose parameters differ"), rt.slice_of([bridge.text(f.Name())]))
+    } else {
+        return false
+    }
+    true
+}
+
+/// Checks that the function `d` returns a subtype of what the overridden `o` returns.
+priv fn CheckerPtr.check_returned_type(c: check.CheckerPtr, class: types.ClassSymPtr, d: syntax.FunDeclPtr, o: types.FunSymPtr, overridden: rt.Slice<types.FunSymPtr>) needs { rt.Go } {
+    let f = d.Sym()
+    let wanted = types.Subst_Apply(c.overrideSubst(class.This(), f, o), o.Ret())
+    if f.Ret_K() == types.Invalid || wanted.K == types.Invalid || c.fits_as_returned(f.Ret(), wanted) || is_behind_delegated(class, overridden, o) { return }
+    c.report_about(d.P(), "RETURN_TYPE_MISMATCH_ON_OVERRIDE", "return type of '%s' is not a subtype of the return type of the overridden member '%s' defined in '%s'", [f.Name(), f.Name(), o.Owner().DisplayName()])
+    c.keepOverrideError(f.Ret(), wanted)
+}
+
+/// Whether `t` is a subtype of `wanted`. A type that a builder's lambda still has to infer fits, and doesn't get inferred by this.
+priv fn CheckerPtr.fits_as_returned(c: check.CheckerPtr, t: types.Type, wanted: types.Type) -> bool needs { rt.Go } {
+    if !c.hasStub(t) { return c.subtype(t, wanted) }
+    if !c.stub(t.Flex()).is_nil() { return true }
+    let stubs = c.stubs()
+    c.set_stubs(rt.Map<types.TypeParamSymPtr, check.StubRunPtr> {})
+    let fits = c.subtype(t, wanted)
+    c.set_stubs(stubs)
+    fits
+}
+
+/// Whether a member that delegation implements comes between `class` and the overridden `o`.
+priv fn is_behind_delegated(class: types.ClassSymPtr, overridden: rt.Slice<types.FunSymPtr>, o: types.FunSymPtr) -> bool needs { rt.Go } {
+    !check.directSupertype(class, o.Owner()) && overridden.any_match({ d =>
+        let (_, is_delegated) = syntax.DelegatedPtr.narrow(d.Decl())
+        is_delegated && d != o && d.Owner() != o.Owner() && d.Owner().IsSubclassOf(o.Owner())
+    })
+}
+
+/// Keeps a `@Suppress` from hiding the last error, about an override of the type `t` where the type `wanted` is overridden, unless
+/// the JVM sees one type in both, as in `String?` and `String`. It doesn't in a value class and the type that it holds: the class is
+/// boxed there.
+/// shortcut: kotlinc suppresses any, and its bridges convert or cast, when code that relies on it turns up.
+fn CheckerPtr.keepOverrideError(c: check.CheckerPtr, t: types.Type, wanted: types.Type) needs { rt.Go } {
+    let is_boxed = (types.IsValue(t) || types.IsValue(wanted)) && t.C != wanted.C
+    if is_boxed || !check.descOf(t).eq(check.descOf(wanted)) { c.errs().at(c.errs().len() - 1).set_Kept(true) }
+}
+
+/// Reports the function `d` without a visibility if it overrides both an internal and a protected one, and no public one.
+priv fn CheckerPtr.check_inferred_visibility(c: check.CheckerPtr, d: syntax.FunDeclPtr, overridden: rt.Slice<types.FunSymPtr>) needs { rt.Go } {
+    let internal = types.FunSymPtr {}
+    let has_protected = false
+    for i in 0..overridden.len() {
+        let o = overridden.at(i)
+        if o.PackagePrivate() || check.inheritsVisibility(o.Decl()) { continue }
+        let visibility = check.memberVisibility(o)
+        if visibility == syntax.Public { return }
+        if visibility == syntax.Internal { internal = o }
+        has_protected = has_protected || visibility == syntax.Protected
+    }
+    if !internal.is_nil() && has_protected { c.check_visibility(d.P(), d.Name(), syntax.Protected, syntax.Internal, internal.Owner()) }
+}
+
+/// Reports the member `name` with the visibility `declared` if it overrides one of `owner` that is more visible, or if one of them is
+/// protected and the other internal.
+fn CheckerPtr.check_visibility(c: check.CheckerPtr, at: syntax.Pos, name: rt.Str, overridden: u8, declared: u8, owner: types.ClassSymPtr) needs { rt.Go } {
+    let parts = [check.visibilityName(overridden), name, owner.DisplayName()]
+    match visibility_from(declared).instead_of(visibility_from(overridden)) {
+        .Different => c.report_about(at, "CANNOT_CHANGE_ACCESS_PRIVILEGE", "cannot change access privilege '%s' for '%s' in '%s'", parts)
+        .Weaker => c.report_about(at, "CANNOT_WEAKEN_ACCESS_PRIVILEGE", "cannot weaken access privilege '%s' for '%s' in '%s'", parts)
+        .Allowed => {}
+    }
+}
+
+/// The word for a visibility.
+pub fn visibilityName(visibility: u8) -> rt.Str needs { rt.Go } {
+    match visibility {
+        syntax.Private => rt.text("private")
+        syntax.Protected => rt.text("protected")
+        syntax.Internal => rt.text("internal")
+        _ => rt.text("public")
+    }
+}
+
+/// Whether a declaration is an override without a visibility, which has that of the member it overrides.
+pub fn inheritsVisibility(d: rt.Iface) -> bool needs { rt.Go } {
+    match syntax.node(d) {
+        .FunDecl(f) => if f.AccessorOf().is_nil() { f.Override() && !f.Explicit() } else { check.inheritsVisibility(f.AccessorOf().Decl()) }
+        .PropDecl(p) => p.Override() && !p.Explicit()
+        .CtorParam(p) => p.Override() && !p.Explicit()
+        _ => false
+    }
+}
+
+/// Whether a property is declared with a visibility, or not in the program.
+pub fn explicitVisibility(p: types.VarSymPtr) -> bool needs { rt.Go } {
+    match syntax.node(p.Decl()) {
+        .PropDecl(d) => d.Explicit()
+        .CtorParam(d) => d.Explicit()
+        _ => true
+    }
+}
+
+/// Reports the class `d` if some of its supertypes are types of suspending functions and others of functions that don't suspend.
+pub fn CheckerPtr.checkMixedSuspendSupertypes(c: check.CheckerPtr, d: syntax.ClassDeclPtr) -> bool needs { rt.Go } {
+    if !check.mixesSuspendSupertypes(d) { return false }
+    c.report(d.Supers().at(0).Type().P(), "MIXING_SUSPEND_AND_NON_SUSPEND_SUPERTYPES", "mixing suspend and non-suspend supertypes is not allowed")
+    true
+}
+
+fn mixesSuspendSupertypes(d: syntax.ClassDeclPtr) -> bool needs { rt.Go } {
+    let class = d.Sym()
+    if d.Supers().len() == 0 || class.is_nil() { return false }
+    let has_suspending = false
+    let has_plain = false
+    class.Supertypes({ s =>
+        if s != class && s.Func() { if s.Suspend() { has_suspending = true } else { has_plain = true } }
+        !(has_suspending && has_plain)
+    })
+    has_suspending && has_plain
+}
+
+/// Reports the members of the interface `d` that implement a method of Any.
+pub fn CheckerPtr.methodsOfAny(c: check.CheckerPtr, d: syntax.ClassDeclPtr) needs { rt.Go } {
+    for i in 0..d.Members().len() {
+        let (f, is_function) = syntax.FunDeclPtr.narrow(d.Members().at(i))
+        if !is_function || f.Sym().is_nil() || f.Body().is_nil() && f.ExprBody().is_nil() || !f.Recv().is_nil() || f.Contexts().len() > 0 { continue }
+        if is_method_of_any(f.Sym()) && !check.suppresses(f.Annotations(), rt.text("METHOD_OF_ANY_IMPLEMENTED_IN_INTERFACE")) {
+            c.report(f.P(), "METHOD_OF_ANY_IMPLEMENTED_IN_INTERFACE", "an interface may not implement a method of 'Any'")
+        }
+    }
+}
+
+priv fn is_method_of_any(f: types.FunSymPtr) -> bool needs { rt.Go } {
+    let parameters = f.Params()
+    if f.Name().is("equals") { return parameters.len() == 1 && parameters.at(0).Type_K() == types.Any && parameters.at(0).Type_N() }
+    parameters.len() == 0 && (f.Name().is("hashCode") || f.Name().is("toString"))
+}

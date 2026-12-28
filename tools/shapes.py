@@ -21,6 +21,7 @@ def constant(pool, index):
 
 def members(of):
     """The fields and methods, but not what a lambda's code is in, and an enum's $values, which our compiler inlines."""
+    yield of.name, "is there"
     for field in of.fields:
         value = field.attributes.get("ConstantValue")
         yield f"{of.name} {field.name} {field.descriptor}", f"{field.access:#x}" + (f" = {constant(of.pool, Reader(value).u2())!r}" if value else "")
@@ -42,15 +43,14 @@ def permitted(of):
 
 
 def inner_classes(of):
-    """The entry for each nested class whose name is somewhere in the class, but for local ones."""
+    """The entry for each nested class whose name is somewhere in the class."""
     r, found = Reader(of.attributes.get("InnerClasses", b"\0\0")), {}
     for _ in range(r.u2()):
         name, outer, simple, access = of.pool.class_name(r.u2()), of.pool.class_name(r.u2()), r.u2(), r.u2()
         found[name] = f"{of.pool[simple]} in {outer}, {access:#x}" if outer else "local"
     texts = [text for text in of.pool.values() if isinstance(text, str)]
     for name in sorted({*found, *(name for text in texts for name in (text, *re.findall(r"L([^;<>()]+)[;<]", text)) if "$" in name)}):
-        if found.get(name) != "local":
-            yield f"{of.name} names {name}", found.get(name, "without an entry")
+        yield f"{of.name} names {name}", found.get(name, "without an entry")
 
 
 def coroutines(of):
@@ -178,9 +178,9 @@ def switch(of, at):
 def switches(of):
     yield from instructions(switch)(of)
     if of.name.endswith("$WhenMappings"):
-        yield from members(of)
-        yield from inner_classes(of)
-        yield f"{of.name} access", f"{of.access:#x}"
+        # One that only one of the compilers writes is a difference too, unlike such a method.
+        for about, fact in (*members(of), *inner_classes(of), (of.name, f"{of.access:#x}")):
+            yield "mappings", f"{about} {fact}"
 
 
 def concatenation(of, at):

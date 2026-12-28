@@ -124,13 +124,16 @@ val a3 = C()::y
 private fun hidden() = 1
 internal fun inner() = 1
 private class Hidden
+private val String.prop get() = this
 inline fun f() = ::hidden.name
 inline fun g() = (::hidden).name
 inline fun h() = ::inner.name
 inline fun i() = ::Hidden.name
 internal inline fun j() = ::hidden.name
 inline fun k() = object { val x = ::hidden.name }.x
-open class P { protected fun p() = 1 }
+inline fun n() = String::prop
+internal inline fun o() = String::prop.name
+open class P { protected fun p() = 1; protected val String.q get() = this }
 open class Q : P() {
     inline fun l() = this::p.name
     protected inline fun m() = this::p.name
@@ -150,6 +153,42 @@ val d: String = Int::ext.name
 val e = Int::two.name
 val f = 1::ext.name
 val g = 1::two.name
+fun main() {}
+
+// CASE: references that find nothing as values of other expressions
+// NAMES:
+fun over(x: String) {}
+fun over(x: Int) {}
+fun <T> single(x: T): T = x
+fun <T> setOf(vararg x: T): Set<T> = null!!
+val a = ::missing in setOf(::absent)
+fun f() {
+    over(::missing)
+    single(::missing)
+    single(::missing).foo()
+    val x = ::missing
+    x.foo()
+    x()
+}
+class C<U> {
+    fun <T> g() {
+        class L
+        val z = L<Int, Long>::toString
+        z(L())
+    }
+}
+fun main() {}
+
+// CASE: calls of references that aren't known
+// NAMES:
+fun <T> T.b(): Int = 10
+fun <T> Int.a(it: T): Int = this
+val <T> T.x get(): Int = 10
+fun f() {
+    5.(::b)().inv()
+    5.(::a)('=').inv()
+    5.(::x)().inv()
+}
 fun main() {}
 
 // CASE: assigned values that don't fit

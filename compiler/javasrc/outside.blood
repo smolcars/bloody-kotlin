@@ -1,0 +1,311 @@
+/// The classes that a module's Java sources name but don't have: those of its Kotlin sources and of the class path.
+namespace javasrc
+
+/// It's a value, not a service: the class path asks the sources for classes too, and a service in such a circle makes builds
+/// slow. See docs/RUNTIME.md.
+@derive(Copy)
+pub struct Outside { priv around: Option<arena.Ref<Around>> = .None }
+
+@derive(Copy)
+priv struct Around {
+    path: classpath.PathPtr = classpath.PathPtr {},
+    /// By name. Of several with the same name the last one counts.
+    kotlin: arena.Row<KotlinClass> = arena.Row {},
+}
+
+/// A class of the Kotlin sources, or the one that holds a file's functions, which has no declaration.
+@derive(Copy)
+priv struct KotlinClass {
+    name: arena.Bytes,
+    declaration: Option<syntax.ClassDeclPtr>,
+    file: syntax.FilePtr,
+    /// The class it is nested in, or nothing.
+    outer: arena.Bytes,
+}
+
+/// A class's type parameters and the generic signatures of its supertypes, `Lp/A<Ljava/lang/String;>;`.
+pub struct GenericSupers { pub type_params: Vec<str>, pub signatures: Vec<str> }
+
+/// Nothing yet: the class path opens and the Kotlin sources are parsed while the Java ones are.
+pub fn Outside.new() -> Outside needs { rt.Go } { Outside { around: .Some(arena.Ref.new(Around {})) } }
+
+pub fn Outside.set_path(o: Outside, path: classpath.PathPtr) needs { rt.Go } {
+    if o.around is .Some(at) { at.set(Around { path: path, ..at.get() }) }
+}
+
+pub fn Outside.set_kotlin(o: Outside, files: [syntax.FilePtr]) needs { rt.Go } {
+    let classes: Vec<KotlinClass> = []
+    for file in files {
+        for node in file.Decls().view() {
+            if syntax.node(node) is .ClassDecl(d) { add_class(file, "", folder(file), d, mut classes) }
+        }
+        if file.HasFacade() {
+            classes.push(KotlinClass { name: arena.Bytes.of_text(file.Class()), declaration: .None, file: file, outer: arena.Bytes {} })
+        }
+    }
+    std.slice.sort_by(mut classes[..], { a, b => std.slice.cmp(a.name.view(), b.name.view()) })
+    if o.around is .Some(at) { at.set(Around { kotlin: arena.Row.of(classes), ..at.get() }) }
+}
+
+priv fn add_class(file: syntax.FilePtr, outer: str, prefix: str, d: syntax.ClassDeclPtr, mut classes: Vec<KotlinClass>) needs { rt.Go } {
+    let name = "$prefix${d.Name().to_str()}"
+    classes.push(KotlinClass { name: arena.Bytes.of(std.bytes.of_str(name)), declaration: .Some(d), file: file, outer: arena.Bytes.of(std.bytes.of_str(outer)) })
+    for member in d.Members().view() {
+        if syntax.node(member) is .ClassDecl(inner) { add_class(file, name, "$name$$", inner, mut classes) }
+    }
+}
+
+/// The start of the internal names of a file's classes.
+priv fn folder(file: syntax.FilePtr) -> str needs { rt.Go } {
+    let package = file.Package().to_str()
+    if package.is_empty() { "" } else { "${package.replace(".", "/")}/" }
+}
+
+priv fn Around.class(a: Around, name: str) -> Option<KotlinClass> needs { rt.Go } {
+    let classes = a.kotlin.view()
+    let end = std.slice.partition_point(classes, { class => std.slice.cmp(class.name.view(), name) is .Less | .Equal })
+    if end == 0 || !std.slice.eq(classes[end - 1].name.view(), name) { return .None }
+    .Some(classes[end - 1])
+}
+
+/// Whether there is such a class, also one of the Java sources.
+priv fn Around.exists(a: Around, name: str) -> bool needs { rt.Go } { a.class(name) is .Some(_) || a.path.Has(rt.Str.of(name)) }
+
+priv fn Around.library(a: Around, name: str) -> Option<classfile.InfoPtr> needs { rt.Go } {
+    let (info, problem) = a.path.Load(rt.Str.of(name))
+    if problem.is_nil() { .Some(info) } else { .None }
+}
+
+/// Whether there are any classes to ask for.
+fn Outside.present(o: Outside) -> bool { o.around is .Some(_) }
+
+fn Outside.has(o: Outside, name: str) -> bool needs { rt.Go } {
+    let .Some(at) = o.around else { return false }
+    let around = at.get()
+    around.class(name) is .Some(_) || (around.path.Has(rt.Str.of(name)) && !around.path.IsSource(rt.Str.of(name)))
+}
+
+/// A class's superclass and interfaces, and whether it is an interface. A class nobody knows has none.
+fn Outside.supers(o: Outside, name: str) -> (Vec<str>, bool) needs { rt.Go } {
+    let .Some(at) = o.around else { return ([], false) }
+    let around = at.get()
+    if around.class(name) is .Some(class) {
+        let .Some(d) = class.declaration else { return ([], false) }
+        // Java sources need them for the member types that the class inherits. One with type arguments counts only where
+        // `generic_supers` gives its signature: the inner classes inherited through it take the arguments of their outer
+        // class from there. Else they stay unresolved.
+        let supers: Vec<str> = []
+        for written in d.Supers().view() {
+            let type = written.Type()
+            if type.is_nil() || type.Name().is_empty() { continue }
+            if type.Args().len() > 0 && around.signature(class, type) is .None { continue }
+            if around.kotlin_type(class, type.Name().to_str()) is .Some(name) { supers.push(name.clone()) }
+        }
+        return (supers, d.Interface())
+    }
+    let .Some(info) = around.library(name) else { return ([], false) }
+    let supers: Vec<str> = if info.Super().is_empty() { [] } else { [info.Super().to_str()] }
+    for name in info.Interfaces().view() { supers.push(name.to_str()) }
+    (supers, (info.Access() & 0x200) != 0)
+}
+
+fn Outside.constant(o: Outside, class: str, field: str) -> FieldValue needs { rt.Go } {
+    let .Some(at) = o.around else { return .Missing }
+    let around = at.get()
+    if around.class(class) is .Some(_) { return .Missing }
+    let .Some(info) = around.library(class) else { return .Missing }
+    for f in info.Fields().view() {
+        if f.Name.to_str() != field { continue }
+        return match constant_from(f.Constant, f.Desc.to_str()) {
+            .Some(constant) => .Value(constant)
+            .None => .NotConstant
+        }
+    }
+    .Missing
+}
+
+/// Whether a class is compiled from the module's Kotlin sources, so that the values of its const vals aren't known yet.
+fn Outside.is_kotlin(o: Outside, name: str) -> bool needs { rt.Go } { o.around is .Some(at) && at.get().class(name) is .Some(_) }
+
+/// The descriptor of the type of an annotation class's element. None for a Kotlin class of the module.
+fn Outside.element(o: Outside, class: str, name: str) -> Option<str> needs { rt.Go } {
+    let .Some(at) = o.around else { return .None }
+    let around = at.get()
+    if around.class(class) is .Some(_) { return .None }
+    let .Some(info) = around.library(class) else { return .None }
+    for m in info.Methods().view() {
+        let descriptor = m.Desc.to_str()
+        if m.Name.to_str() == name && descriptor.starts_with("()") { return .Some(descriptor[2..descriptor.len()].clone()) }
+    }
+    .None
+}
+
+/// The class an inner class is in.
+fn Outside.inner_of(o: Outside, name: str) -> Option<str> needs { rt.Go } {
+    let .Some(at) = o.around else { return .None }
+    let around = at.get()
+    if around.class(name) is .Some(class) {
+        // A Kotlin class outside of others can have the modifier too, though that is an error.
+        if class.outer.is_empty() || !(class.declaration is .Some(d) && d.Inner()) { return .None }
+        return .Some(std.text.from_utf8_lossy(class.outer.view()))
+    }
+    // Without a `$` in its name it can't be one, and needn't be read.
+    if !name.contains("$$") || around.path.IsSource(rt.Str.of(name)) { return .None }
+    let .Some(info) = around.library(name) else { return .None }
+    // 8 is `static`.
+    if info.Inner().is_nil() || (info.Inner().Access() & 8) != 0 { return .None }
+    let outer = info.Inner().Outer().to_str()
+    if !outer.is_empty() && name.starts_with("$outer$$") { .Some(outer) } else { .None }
+}
+
+/// None for a class of a Java source: it may be waiting for this answer.
+fn Outside.generic_supers(o: Outside, name: str) -> Option<GenericSupers> needs { rt.Go } {
+    let .Some(at) = o.around else { return .None }
+    let around = at.get()
+    let .Some(class) = around.class(name) else {
+        if around.path.IsSource(rt.Str.of(name)) { return .None }
+        return match around.library(name) { .Some(info) => library_supers(info), .None => .None }
+    }
+    let known = GenericSupers { type_params: [], signatures: [] }
+    let .Some(d) = class.declaration else { return .Some(known) }
+    for parameter in d.TypeParams().view() { known.type_params.push(parameter.Name().to_str()) }
+    for written in d.Supers().view() {
+        let type = written.Type()
+        if type.is_nil() { continue }
+        if around.signature(class, type) is .Some(signature) { known.signatures.push(signature.clone()) }
+        // As without type arguments, if it's a class that Java sources can name.
+        else if around.kotlin_type(class, type.Name().to_str()) is .Some(name) { known.signatures.push("L$name;") }
+    }
+    .Some(known)
+}
+
+/// Those of a library's class, or None if its own signature is malformed.
+priv fn library_supers(info: classfile.InfoPtr) -> Option<GenericSupers> needs { rt.Go } {
+    if !info.Sig().is_empty() {
+        let .Some(known) = class_signature(info.Sig().to_str()) else { return .None }
+        return .Some(GenericSupers { type_params: known.type_params.clone(), signatures: known.signatures.clone() })
+    }
+    let supers: Vec<str> = if info.Super().is_empty() { [] } else { ["L${info.Super().to_str()};"] }
+    for name in info.Interfaces().view() { supers.push("L${name.to_str()};") }
+    .Some(GenericSupers { type_params: [], signatures: supers })
+}
+
+/// The generic signature of a type in the supertypes of a Kotlin class, as Java sees it: a class of the program or the class
+/// path, a built-in type named by its simple name, or a type parameter of the class. None for a function type, a nested
+/// class's type with arguments of its outer class, or a name that means nothing.
+priv fn Around.signature(a: Around, class: KotlinClass, type: syntax.TypeRefPtr) -> Option<str> needs { rt.Go } {
+    if type.is_nil() || type.Name().is_empty() { return .None }
+    let written = type.Name().to_str()
+    if type.Args().len() == 0 && !written.contains(".") && class.declaration is .Some(d) {
+        for parameter in d.TypeParams().view() { if parameter.Name().to_str() == written { return .Some("T$written;") } }
+    }
+    let name = a.kotlin_type(class, written) ?? { class_of_java(written) ?? { return .None } }
+    // Java sees a type of Kotlin's own by another name.
+    if name.starts_with("kotlin/") { return .None }
+    let arguments: Vec<str> = []
+    for argument in type.Args().view() {
+        if argument.Variance() == types.Star {
+            arguments.push("*")
+            continue
+        }
+        let .Some(signature) = a.signature(class, argument.Type()) else { return .None }
+        let variance = match argument.Variance() { types.Out => "+", types.In => "-", _ => "" }
+        arguments.push("$variance$signature")
+    }
+    .Some(if arguments.is_empty() { "L$name;" } else { "L$name<${std.text.join(arguments, "")}>;" })
+}
+
+/// The internal name of a type written in the supertypes of a Kotlin class, without type arguments. It can be in the classes
+/// around, in the file's explicit imports, in its package, in its star imports or in java.lang, or have its whole name.
+/// shortcut: it doesn't know type aliases, resolve them here once a program needs it.
+priv fn Around.kotlin_type(a: Around, class: KotlinClass, written: str) -> Option<str> needs { rt.Go } {
+    let end = (try written.find(".")).ok() ?? written.len()
+    let first = written[0..end].clone()
+    let rest = written[end..written.len()].clone().replace(".", "$$")
+    let around = class.outer
+    while !around.is_empty() {
+        let outer = std.text.from_utf8_lossy(around.view())
+        if a.exists("$outer$$$first") { return a.nested("$outer$$$first", rest) }
+        around = match a.class(outer) { .Some(found) => found.outer, .None => arena.Bytes {} }
+    }
+    let imports = class.file.Imports()
+    for i in imports.view() {
+        if i.Star() { continue }
+        let path = i.Path().to_str()
+        let start = match (try path.rfind(".")).ok() { .Some(at) => at + 1, .None => 0 }
+        let name = if i.Alias().is_empty() { path[start..path.len()].clone() } else { i.Alias().to_str() }
+        if name == first { return match a.qualified(path) { .Some(found) => a.nested(found, rest), .None => .None } }
+    }
+    let beside = "${folder(class.file)}$first"
+    if a.exists(beside) { return a.nested(beside, rest) }
+    for i in imports.view() {
+        if i.Star() && a.qualified("${i.Path().to_str()}.$first") is .Some(found) { return a.nested(found, rest) }
+    }
+    if a.exists("java/lang/$first") { return a.nested("java/lang/$first", rest) }
+    a.qualified(written)
+}
+
+/// `rest` is empty or starts with a `$`.
+priv fn Around.nested(a: Around, name: str, rest: str) -> Option<str> needs { rt.Go } {
+    if rest.is_empty() || a.exists("$name$rest") { .Some("$name$rest") } else { .None }
+}
+
+/// The internal name of a class by its dotted name, with the longest package that has it.
+priv fn Around.qualified(a: Around, dotted: str) -> Option<str> needs { rt.Go } {
+    let dots = std.text.count(dotted, ".")
+    for nested in 0..dots + 1 {
+        // The first dots separate packages, the others classes.
+        let left = dots - nested
+        let name: Vec<u8> = []
+        for c in std.bytes.of_str(dotted) {
+            if c != '.' { name.push(c) }
+            else if left > 0 {
+                name.push('/')
+                left -= 1
+            } else { name.push('$') }
+        }
+        let name = std.text.from_utf8_lossy(name)
+        if a.exists(name) { return .Some(name) }
+    }
+    .None
+}
+
+/// The class of Java's that a type of Kotlin's own is, by its simple name.
+priv fn class_of_java(kotlin: str) -> Option<str> {
+    .Some(match kotlin {
+        "Any" => "java/lang/Object"
+        "String" => "java/lang/String"
+        "CharSequence" => "java/lang/CharSequence"
+        "Number" => "java/lang/Number"
+        "Comparable" => "java/lang/Comparable"
+        "Throwable" => "java/lang/Throwable"
+        "Int" => "java/lang/Integer"
+        "Long" => "java/lang/Long"
+        "Short" => "java/lang/Short"
+        "Byte" => "java/lang/Byte"
+        "Char" => "java/lang/Character"
+        "Boolean" => "java/lang/Boolean"
+        "Float" => "java/lang/Float"
+        "Double" => "java/lang/Double"
+        "Iterable" | "MutableIterable" => "java/lang/Iterable"
+        "Collection" | "MutableCollection" => "java/util/Collection"
+        "List" | "MutableList" => "java/util/List"
+        "Set" | "MutableSet" => "java/util/Set"
+        "Map" | "MutableMap" => "java/util/Map"
+        _ => return .None
+    })
+}
+
+test "an inner class is in another one" {
+    provide { std.Unsafe, rt.C } {
+        let thread = rt.boot("", 4096)
+        provide { rt.Thread.Live(thread) } {
+            let nested = syntax.ClassDeclPtr.new_(syntax.ClassDecl { Name: rt.Str.of("Nested"), Modifiers: syntax.Modifiers { Inner: true } }).as_node()
+            let alone = syntax.ClassDeclPtr.new_(syntax.ClassDecl { Name: rt.Str.of("É"), Modifiers: syntax.Modifiers { Inner: true }, Members: rt.slice_of<syntax.Node>([nested]) }).as_node()
+            let outside = Outside.new()
+            outside.set_kotlin([syntax.FilePtr.new_(syntax.File { Decls: rt.slice_of<syntax.Node>([alone]) })])
+            assert outside.inner_of("É") is .None
+            assert outside.inner_of("É$$Nested") is .Some(outer) && outer == "É"
+        }
+    }
+}

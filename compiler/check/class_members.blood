@@ -1,0 +1,243 @@
+/// Resolves the types of the members of classes.
+namespace check
+
+/// Resolves the signatures of the file's top-level declarations, and then of the members of its classes.
+pub fn CheckerPtr.resolveSignatures(c: check.CheckerPtr) needs { rt.Go } {
+    let declarations = c.file().Decls()
+    for i in 0..declarations.len() {
+        match syntax.node(declarations.at(i)) {
+            .FunDecl(function) => c.resolveFun(function, types.ClassSymPtr {})
+            .PropDecl(property) => c.resolveProp(property, types.ClassSymPtr {})
+            _ => {}
+        }
+    }
+    let classes = c.classes()
+    for i in 0..classes.len() {
+        c.set_lookupCls(classes.at(i).Sym())
+        c.resolveClass(classes.at(i))
+    }
+    c.set_lookupCls(types.ClassSymPtr {})
+}
+
+/// Resolves the constructors and members of the class `d`.
+pub fn CheckerPtr.resolveClass(c: check.CheckerPtr, d: syntax.ClassDeclPtr) needs { rt.Go } {
+    let class = d.Sym()
+    // Secondary constructors of an interface or an object are errors. An enum class with secondary constructors has only those.
+    if d.Interface() || d.Object() || d.Enum() && d.Secondaries().len() == 0 { d.set_HasPrimary(true) }
+    if d.Enum() && d.CtorMods_Explicit() && d.CtorMods_Visibility() != syntax.Private { c.report(d.P(), "NON_PRIVATE_CONSTRUCTOR_IN_ENUM", "constructor must be private in enum class") }
+    if d.CtorMods_External() { c.report(d.CtorMods_ExternalP(), "WRONG_MODIFIER_TARGET", "modifier 'external' is not applicable to 'constructor'") }
+    let modifiers = syntax.ModifiersPtr { h: syntax.ClassDecl_CtorMods.embedded(d.h) }
+    let constructor = types.FunSymPtr.new_(types.FunSym { Name: rt.text("<init>"), Owner: class, Ret: class.This(), Resolved: true, Decl: d.as_node(), Hidden: modifiers.Hidden(), Private: check.privateCtor(d, modifiers) })
+    if d.HasPrimary() {
+        d.set_Ctor(constructor)
+        class.set_Ctor(constructor)
+    }
+    let has_primary = d.CtorParams().len() > 0 || d.WrittenPrimary()
+    if d.Interface() && has_primary { c.report(d.P(), "CONSTRUCTOR_IN_INTERFACE", "an interface may not have a constructor") }
+    if d.Object() && has_primary { c.report(d.P(), "CONSTRUCTOR_IN_OBJECT", "constructors are not allowed for objects") }
+    let parameters = rt.Slice.make<syntax.ParamPtr>(0, 0)
+    for i in 0..d.CtorParams().len() {
+        c.resolve_constructor_parameter(d, constructor, d.CtorParams().at(i))
+        parameters = parameters.push(parameter_of(d.CtorParams().at(i)))
+    }
+    if class.Value() { c.valueParam(d) } else if class.FullValue() { c.fullValueParams(d) }
+    c.checkVarargs(parameters)
+    c.resolveSecondaries(d)
+    for i in 0..d.Members().len() {
+        match syntax.node(d.Members().at(i)) {
+            .PropDecl(member) => {
+                if member.Recv().is_nil() {
+                    c.resolveProp(member, class)
+                    c.add_property(d, member.Sym(), member.P())
+                } else {
+                    c.declareMemberExtProp(member, class)
+                }
+            }
+            .FunDecl(member) => {
+                c.resolveFun(member, class)
+                c.add_function(class, member)
+            }
+            _ => {}
+        }
+    }
+    c.resolveCompanionBlocks(d)
+    if d.Data() && !d.Object() { c.dataMembers(d) }
+    if d.Enum() { c.add_enum_members(d) }
+    c.checkClassVariance(d)
+    c.checkClassTypeParams(d)
+}
+
+priv fn parameter_of(p: syntax.CtorParamPtr) -> syntax.ParamPtr { syntax.ParamPtr { h: syntax.CtorParam_Param.embedded(p.h) } }
+
+/// Resolves the parameter `p` of the primary constructor of the class `d`, and the property that it declares.
+priv fn CheckerPtr.resolve_constructor_parameter(c: check.CheckerPtr, d: syntax.ClassDeclPtr, constructor: types.FunSymPtr, p: syntax.CtorParamPtr) needs { rt.Go } {
+    let class = d.Sym()
+    if p.Const() && p.IsProp() { c.report(check.modPos(p.Written(), rt.text("const"), p.P()), "CONST_VAL_NOT_TOP_LEVEL_OR_OBJECT", CONST_PLACES) }
+    if p.Lateinit() && p.IsProp() {
+        c.report(check.modPos(p.Written(), rt.text("lateinit"), p.P()), "INAPPLICABLE_LATEINIT_MODIFIER", "'lateinit' modifier is not allowed on primary constructor parameters")
+    }
+    c.set_tparams(class.TypeParams())
+    p.set_Sym(c.paramSym(parameter_of(p), c.resolveType(p.Type()), p.as_node()))
+    c.set_tparams(rt.Slice<types.TypeParamSymPtr> {})
+    if class.Annotation() {
+        c.annotationParam(class, p)
+        // Its value is what the method of that name of the annotation returns: a java.lang.Class for a KClass.
+        p.set_PropSym(types.VarSymPtr.new_(types.VarSym { Name: p.Name(), Type: p.Sym().Type(), Kind: types.Prop, Owner: class, Decl: p.as_node(), Resolved: true, Abstract: true, JVMGetter: p.Name() }))
+        c.add_property(d, p.PropSym(), p.P())
+        return
+    }
+    if p.Param_Vararg() && d.Data() { c.report(p.P(), "DATA_CLASS_VARARG_PARAMETER", "primary constructor vararg parameters are forbidden for data classes") }
+    constructor.set_Params(constructor.Params().push(p.Sym()))
+    class.set_CtorParams(class.CtorParams().push(p.Sym()))
+    if !p.IsProp() {
+        if p.Open() || p.Abstract() || p.Override() { c.report(p.P(), "WRONG_MODIFIER_TARGET", "modifiers open, abstract and override are only allowed on properties") }
+        return
+    }
+    let modifiers = syntax.ModifiersPtr { h: p.h }
+    let property = types.VarSymPtr.new_(types.VarSym {
+        Name: p.Name(),
+        Type: p.Sym().Type(),
+        Kind: types.Prop,
+        Mutable: p.Mutable(),
+        Owner: class,
+        Decl: p.as_node(),
+        Resolved: true,
+        Final: check.isFinal(p.Modifiers(), class),
+        Private: p.Visibility() == syntax.Private && check.privateField(class),
+        Module: c.internal(modifiers, class, rt.Str.empty()),
+        JVMGetter: check.accessorName(modifiers, rt.text("get"), p.Name(), class),
+        JVMSetter: check.accessorName(modifiers, rt.text("set"), p.Name(), class),
+    })
+    p.set_PropSym(property)
+    property.set_JvmField(!property.Private() && has_annotation(modifiers, "JvmField"))
+    c.memberModifiers(p.Modifiers(), class, p.P(), rt.text("property '").concat(p.Name()).concat(rt.text("'")))
+    if p.Abstract() { c.report(p.P(), "ABSTRACT_PROPERTY_IN_PRIMARY_CONSTRUCTOR_PARAMETERS", "a constructor property cannot be abstract") }
+    c.add_property(d, property, p.P())
+}
+
+/// Adds the property `p`, declared at `at`, to the class `d`.
+priv fn CheckerPtr.add_property(c: check.CheckerPtr, d: syntax.ClassDeclPtr, p: types.VarSymPtr, at: syntax.Pos) needs { rt.Go } {
+    let class = d.Sym()
+    let before = class.Prop(p.Name())
+    if !before.is_nil() {
+        let (written, is_written) = syntax.PropDeclPtr.narrow(p.Decl())
+        if is_written && (check.altProp(before, written) || check.hiddenFinalProp(before, written)) {
+            check.addAlt(before, p)
+        } else {
+            c.report_about(at, "REDECLARATION", "conflicting declarations: %s", [p.Name()])
+            // The check of conflicting declarations reports the first one of the other classes.
+            if (d.Local() || d.Anonymous()) && syntax.node(before.Decl()) is .PropDecl(first) && !c.hasErrorAt(first.P(), rt.text("conflicting declarations")) {
+                c.report_about(first.P(), "REDECLARATION", "conflicting declarations: %s", [p.Name()])
+            }
+        }
+    }
+    class.set_Props(class.Props().push(p))
+}
+
+/// Adds the function `d` to its class.
+priv fn CheckerPtr.add_function(c: check.CheckerPtr, class: types.ClassSymPtr, d: syntax.FunDeclPtr) needs { rt.Go } {
+    if !d.Recv().is_nil() && class.ExtMethods().is_nil() {
+        class.set_ExtMethods(rt.Map.make<rt.Str, rt.Slice<types.FunSymPtr>>(0))
+        c.u().set_memberExts(true)
+    }
+    let functions = if d.Recv().is_nil() { class.Methods() } else { class.ExtMethods() }
+    functions.set(d.Name(), functions.get(d.Name()).push(d.Sym()))
+}
+
+/// Creates the symbol of a parameter of a function or constructor with the declared type `t`. A vararg parameter is an array of `t`.
+pub fn CheckerPtr.paramSym(c: check.CheckerPtr, p: syntax.ParamPtr, t: types.Type, declaration: rt.Iface) -> types.VarSymPtr needs { rt.Go } {
+    let written = p.Type()
+    let sym = types.VarSymPtr.new_(types.VarSym {
+        Name: p.Name(),
+        Type: t,
+        Kind: types.Param,
+        Decl: declaration,
+        Default: !p.Default().is_nil(),
+        UnsafeVariance: !written.is_nil() && written.UnsafeVariance(),
+        NoInfer: check.noInfer(written),
+        Exact: !written.is_nil() && written.Exact(),
+    })
+    if c.u().compose() && !written.is_nil() { sym.set_DisallowComposableCalls(c.composeAnno(written.Annotations(), rt.Str.empty(), rt.text("DisallowComposableCalls"))) }
+    if p.External() { c.report(p.ExternalP(), "WRONG_MODIFIER_TARGET", "modifier 'external' is not applicable to 'value parameter'") }
+    if !p.Vararg() { return sym }
+    c.valueVararg(p.P(), t)
+    if check.nothingLike(t) { c.errorf(check.varargPos(p), rt.text("FORBIDDEN_VARARG_PARAMETER_TYPE"), rt.text("forbidden vararg parameter type: %s"), rt.slice_of([bridge.kotlin_type(t)])) }
+    sym.set_Vararg(true)
+    sym.set_Type(types.VarargArray(t))
+    if check.isUnsigned(t) && !t.N {
+        // UIntArray for UInt.
+        let array = c.u().ext().class(t.C.Name().concat(rt.text("Array")))
+        sym.set_Type(if array.is_nil() { types.InvalidType.get_() } else { types.ClassType(array) })
+    }
+    sym
+}
+
+/// Reports a vararg parameter at `at` with the type `t` if that is a value class, which has no array class. The unsigned types have one.
+pub fn CheckerPtr.valueVararg(c: check.CheckerPtr, at: syntax.Pos, t: types.Type) needs { rt.Go } {
+    if t.K != types.Class || !t.C.Value() || check.isUnsigned(t) { return }
+    c.errorf(at, rt.text("FORBIDDEN_VARARG_PARAMETER_TYPE"), rt.text("prohibited vararg parameter type '%s'"), rt.slice_of([bridge.kotlin_type(t)]))
+}
+
+/// Reports each vararg parameter if there is more than one.
+pub fn CheckerPtr.checkVarargs(c: check.CheckerPtr, parameters: rt.Slice<syntax.ParamPtr>) needs { rt.Go } {
+    let varargs: Vec<syntax.ParamPtr> = []
+    for i in 0..parameters.len() { if parameters.at(i).Vararg() { varargs.push(parameters.at(i)) } }
+    if varargs.len() < 2 { return }
+    for p in varargs { c.report(p.P(), "MULTIPLE_VARARG_PARAMETERS", "multiple vararg-parameters are prohibited") }
+}
+
+/// Checks the modifiers of a member of the class `owner`, or of a top-level declaration if that is nil. `what` is the declaration in messages.
+pub fn CheckerPtr.memberModifiers(c: check.CheckerPtr, modifiers: syntax.Modifiers, owner: types.ClassSymPtr, at: syntax.Pos, what: rt.Str) needs { rt.Go } {
+    if owner.is_nil() {
+        if modifiers.Open || modifiers.Abstract || modifiers.Override { c.report(at, "WRONG_MODIFIER_TARGET", "modifiers open, abstract and override are only allowed on members of classes") }
+    } else if modifiers.Abstract && !owner.Abstract() {
+        let error = if what.has_prefix(rt.text("function ")) { "ABSTRACT_FUNCTION_IN_NON_ABSTRACT_CLASS" } else { "ABSTRACT_PROPERTY_IN_NON_ABSTRACT_CLASS" }
+        c.report_about(at, error, "abstract %s in non-abstract class '%s'", [what, owner.DisplayName()])
+    }
+}
+
+/// Whether a member with these modifiers can't be overridden. Members of an interface always can.
+pub fn isFinal(modifiers: syntax.Modifiers, owner: types.ClassSymPtr) -> bool needs { rt.Go } {
+    !owner.Interface() && !modifiers.Open && !modifiers.Abstract && (!modifiers.Override || modifiers.Final)
+}
+
+/// Whether a constructor of the class `d` with these modifiers is private on the JVM: as with kotlinc, also that of a sealed class. Those of
+/// objects and enum classes are too, but only they call them.
+pub fn privateCtor(d: syntax.ClassDeclPtr, modifiers: syntax.ModifiersPtr) -> bool needs { rt.Go } {
+    !d.Object() && !d.Enum() && !d.Interface() && (modifiers.Visibility() == syntax.Private || d.Sealed())
+}
+
+/// Whether the private properties of the class are only fields. In an interface they have no field, and in a value class they are static
+/// methods.
+pub fn privateField(class: types.ClassSymPtr) -> bool needs { rt.Go } { !class.Interface() && !class.Value() }
+
+/// Whether a function or accessor with these modifiers in the class `owner`, or at the top level if that is nil, is private on the JVM. One
+/// of an interface is if its body is in a default method, and not in the class DefaultImpls. We keep those of value classes public.
+pub fn privateMethod(modifiers: syntax.ModifiersPtr, owner: types.ClassSymPtr) -> bool needs { rt.Go } {
+    modifiers.Visibility() == syntax.Private && (owner.is_nil() || !owner.Value() && (!owner.Interface() || owner.JVMDefault()))
+}
+
+/// Whether calls of an inline member with these modifiers copy its body, because nothing can override it.
+pub fn copiedMember(modifiers: syntax.Modifiers, owner: types.ClassSymPtr) -> bool needs { rt.Go } {
+    if owner.Interface() { return modifiers.Visibility == syntax.Private }
+    // An override that isn't marked as final can't be overridden in a final class.
+    check.isFinal(modifiers, owner) || modifiers.Override && !modifiers.Open && !modifiers.Abstract && owner.Final()
+}
+
+/// Whether the declaration has the annotation `name`.
+fn has_annotation(modifiers: syntax.ModifiersPtr, name: str) -> bool needs { rt.Go } { !modifiers.Find(rt.Str.empty(), rt.Str.of(name)).is_nil() }
+
+/// The name that `@JvmName` with the use-site target `target` gives a declaration, or "".
+pub fn jvmName(modifiers: syntax.ModifiersPtr, target: rt.Str) -> rt.Str needs { rt.Go } {
+    let annotation = modifiers.Find(target, rt.text("JvmName"))
+    if annotation.is_nil() { return rt.Str.empty() }
+    let (name, is_known) = annotation.Str(rt.text("name"))
+    if is_known { name } else { rt.Str.empty() }
+}
+
+/// The name on the JVM of the accessor `target`, `get` or `set`, of the property `name` of the class `owner`. "" for the usual one: an
+/// accessor of a record has the name of the property.
+pub fn accessorName(modifiers: syntax.ModifiersPtr, target: rt.Str, name: rt.Str, owner: types.ClassSymPtr) -> rt.Str needs { rt.Go } {
+    let written = check.jvmName(modifiers, target)
+    if written.is_empty() && check.isRecord(owner) { name } else { written }
+}

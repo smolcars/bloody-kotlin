@@ -1,4 +1,5 @@
 // REJECT: unresolved reference: V
+// OTHER LINES: JetBrains' reports more that follows from the first errors
 // Every kind of operator on values whose types are missing: refused, not a crash.
 fun use(): String {
     val a = V(1)

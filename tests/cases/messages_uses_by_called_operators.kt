@@ -31,3 +31,11 @@ val g by Provides()
 class C { val a by A.make(); var b by A.m; val f by make() }
 fun local() { val a by A.make(); var b by A.m; val f by make(); b = 2; println("$a $b $f") }
 fun loops() { for (i in A.make()) {}; for (i in m + m) {}; for (i in A.m) {}; for (i in (m)) {}; for (i in m or m) {} }
+@Fresh class Many<T>(val v: T)
+@OptIn(Fresh::class) operator fun <T> Many<T>.iterator(): Iterator<T> = listOf(v).iterator()
+@OptIn(Fresh::class) fun many(): Many<Int> = Many(1)
+@OptIn(Fresh::class) fun enumeration(): java.util.Enumeration<New> = java.util.Collections.enumeration(listOf(New()))
+class Plain<T>(val v: T)
+@Fresh operator fun <T> Plain<T>.iterator(): Iterator<T> = listOf(v).iterator()
+fun plain() = Plain(1)
+fun genericLoops() { for (i in many()) {}; for (i in enumeration()) {}; for (i in plain()) {}; for (i in (plain())) { many() } }

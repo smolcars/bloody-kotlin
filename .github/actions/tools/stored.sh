@@ -9,20 +9,20 @@ set -euo pipefail
 find_stored() {
   gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=$1&per_page=100" --jq ".artifacts
     | map(select((.expired | not) and .workflow_run and (.workflow_run.id == $GITHUB_RUN_ID or .workflow_run.head_repository_id == .workflow_run.repository_id)))
-    | sort_by(.created_at) | reverse | .[] | \"\(.id) \(.workflow_run.id)\""
+    | sort_by(.created_at, .id) | reverse | .[] | \"\(.id) \(.workflow_run.id)\""
 }
 
 case ${1:-} in
   key)
-    # A commit from before the builder in Blood has the Python one.
-    { blood --version; echo "${BLOODY_KOTLIN_LTO:-thin}"
-      git -C "$2" ls-files -s workspace.blood compiler rt tools/proof/build.blood tools/build_blood.py tools/apps/artifacts.py tools/apps/use-kc.init.gradle.kts
+    # The folder says which Blood it needs.
+    { cd "$2"; blood --version; echo "${BLOODY_KOTLIN_LTO:-thin}"
+      git ls-files -s workspace.blood compiler rt tools/proof/build.blood tools/apps/use-kc.init.gradle.kts
     } | sha256sum | sed "s/^/$RUNNER_ARCH-/; s/ .*//" ;;
   get)
     found=$(find_stored "$2")
     [ -n "$found" ] || { echo "No artifact $2" >&2; exit 1; }
     read -r id run <<< "$found"
-    zip=$(mktemp)
+    zip=$(mktemp "${TMPDIR:-/tmp}/stored.XXXXXX")
     trap 'rm "$zip"' EXIT
     gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$zip"
     unzip -qo "$zip" -d "$3"

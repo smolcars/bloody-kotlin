@@ -4,7 +4,9 @@ import gzip
 import json
 import os
 from pathlib import Path
+import platform
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -162,7 +164,9 @@ def options(o):
     for name in ("cpu", "memory"):
         o.same(f"{name} profile", gzip.decompress((o.dir / name).read_bytes())[:6].hex(), "0a0408011002")
     code, output = o.run("-version")
-    o.same("version", (code, bool(re.fullmatch(r"kc dev Blood [\d.]+ (linux|darwin|windows)/(amd64|arm64)\n", output))), (0, True))
+    processor = {"x86_64": "amd64", "AMD64": "amd64", "aarch64": "arm64"}.get(platform.machine(), platform.machine())
+    system = {"win32": "windows"}.get(sys.platform, sys.platform)
+    o.same("version", (code, re.sub(r"[\d.]+", "N", output, count=1)), (0, f"kc dev Blood N {system}/{processor}\n"))
 
 
 def releases(o):
@@ -172,8 +176,9 @@ def releases(o):
                                     (["-Xjdk-release=1.8", "-jvm-target", "1.8"], 1, unknown),
                                     (["-Xjdk-release=28"], 1, "'-Xjdk-release=28' option is not supported by used JDK: ")):
         o.says(f"release {arguments}", o.run(*arguments, "-d", "out", *o.folder(source)), code, *parts)
-    code, output = o.run("-Xjdk-release=28", "-d", "out", *o.folder(source))
-    o.same("the JDK in the message", Path(output.strip().partition("used JDK: ")[2] or "missing").is_dir(), True)
+    jdk = str(Path(shutil.which("java")).resolve().parents[1])
+    code, output = o.run("-jdk-home", jdk, "-Xjdk-release=28", "-d", "out", *o.folder(source))
+    o.same("the JDK in the message", output.partition("used JDK: ")[2].strip(), jdk)
     o.says("class files of 17", o.run("-Xjdk-release=17", "-d", "out", *o.folder("fun f() = 1\n")), 0)
     o.same("version of the class files", int.from_bytes((o.dir / "out/AKt.class").read_bytes()[6:8], "big"), 61)
 

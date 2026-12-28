@@ -26,7 +26,7 @@ import javax.tools.JavaCompiler;
 import javax.tools.ToolProvider;
 
 /**
- * Persistent JVM worker for tools/compare_cases.py.
+ * Persistent JVM worker for tools/proof/compilers.blood.
  *
  * Modes:
  *   compile <kotlin-compiler.jar>

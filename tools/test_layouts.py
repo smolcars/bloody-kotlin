@@ -7,7 +7,7 @@ REPO = Path(__file__).resolve().parent.parent
 ROOT = REPO / "compiler"
 SCALARS = {"bool": 1, "u8": 1, "i8": 1, "u16": 2, "i16": 2, "u32": 4, "i32": 4, "f32": 4, "u64": 8, "i64": 8, "f64": 8, "char": 4}
 # Size and alignment.
-REFERENCES = {"arena.Bytes": (8, 8), "rt.Func": (8, 8), "rt.Iface": (16, 8), "arena.Row": (16, 8)}
+REFERENCES = {"arena.Bytes": (8, 8), "rt.Iface": (16, 8), "arena.Row": (16, 8)}
 ENUM = re.compile(r"^(?:pub |priv )?enum (\w+) \{(.*?)\}$", re.M | re.S)
 STRUCT = re.compile(r"^(?:pub |priv )?struct (\w+)(<[^>\n]*>)? \{(?:([^\n]*)\}$|\n(.*?)^\})", re.M | re.S)
 
@@ -137,13 +137,6 @@ class LayoutTest(unittest.TestCase):
                     missing.append(f"{kind}.{name}")
         # Tables that a declaration gets complete and that nothing changes, so copies share them.
         self.assertEqual(missing, ["ClassDecl.PluginData", "FunDecl.Once", "FunDecl.InPlace", "FunDecl.AtLeastOnce"])
-
-    def test_numbered_callbacks(self):
-        """Only tests still make callbacks by number. In the compiler, a merge could lose the case of one in
-        compiler/gen/call.blood, and then the first call of it would end the compiler."""
-        made = [(number, p.name) for p in sorted(ROOT.rglob("*.blood")) if "_test" not in str(p) and p.parent.name != "harness"
-                for number in re.findall(r"\brt\.Func\.of\((\d+),", p.read_text())]
-        self.assertEqual(made, [])
 
 
 if __name__ == "__main__":

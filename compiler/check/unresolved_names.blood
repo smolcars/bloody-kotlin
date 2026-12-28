@@ -1,0 +1,119 @@
+/// Checks names that no variable in scope has: a property of a receiver, an object, a value that the expected type has under the name, or an error
+namespace check
+
+fn CheckerPtr.is_before_dot(c: check.CheckerPtr, x: syntax.Node) -> bool needs { arena.Memory } { !c.dotRecv().is_nil() && c.dotRecv().X() == x }
+
+/// Checks a name for which `lookupVar` finds nothing, and returns the type of its value.
+fn CheckerPtr.check_other_name(c: check.CheckerPtr, x: syntax.IdentPtr, want: types.Type) -> types.Type needs { arena.Memory } {
+    if c.check_receiver_property(x) is .Some(t) { return t }
+    let (t, is_static) = c.inheritedStatic(x)
+    if is_static { return t }
+    if c.importedMember(x) is .Some(t) { return c.csrInstead(x, want) ?? t }
+    let around = c.enumInScope()
+    if x.Name().is("entries") && !around.is_nil() && c.u().ext().tableShared().kotlin() { return c.entries_of(around, x) }
+    if x.Name().is("Unit") && !c.hidesBuiltinValue(x) || c.unitAlias(x.Name()) {
+        x.set_Unit(true)
+        return types.UnitType
+    }
+    // `Int` in `Int.MAX_VALUE`
+    let companion = c.builtinCompanion(x.Name())
+    if !companion.is_nil() && !c.hidesBuiltinValue(x) { return check.objectValue(x.as_node(), companion) }
+    // `S` for `typealias S = String`
+    let companion = c.aliasCompanion(x.as_node())
+    if !companion.is_nil() { return check.objectValue(x.as_node(), companion) }
+    let class = c.findClass(x.Name())
+    if !class.is_nil() && c.check_object_name(x, class, want) is .Some(t) { return t }
+    // `RED` in `val c: Color = RED`
+    if !c.is_before_dot(x.as_node()) && c.csrValue(x, want) is .Some(t) { return t }
+    let functions = c.topFuns(x.Name())
+    if functions.len() > 0 { return c.refuse_function_name(x, functions) }
+    if !class.is_nil() || x.Name().is("Nothing") && c.lookupTypeParam(x.Name()).is_nil() { return c.refuse_class_name(x, class) }
+    c.refuse_unknown_name(x)
+}
+
+/// Checks `x`, which names `class`, as the value of an object. An object has the name of a function too if that is what it is called.
+priv fn CheckerPtr.check_object_name(c: check.CheckerPtr, x: syntax.IdentPtr, class: types.ClassSymPtr, want: types.Type) -> Option<types.Type> needs { arena.Memory } {
+    let object = check.objectOf(class)
+    if !object.is_nil() { return .Some(c.check_visible_object(x, class, object, want)) }
+    let object = c.starObject(x.Name(), class)
+    if !object.is_nil() { return .Some(check.objectValue(x.as_node(), object)) }
+    // A delegate that isn't a value itself can be an object further out.
+    if c.delegateExpr() != x.as_node() { return .None }
+    let object = c.valueObjectPast(x.Name())
+    if object.is_nil() || !c.usable(object, x.P()) { return .None }
+    c.checkClassVisible(object, x.P())
+    .Some(check.objectValue(x.as_node(), object))
+}
+
+/// Checks `x` as the value of `object`, which is `class` or its companion.
+priv fn CheckerPtr.check_visible_object(c: check.CheckerPtr, x: syntax.IdentPtr, class: types.ClassSymPtr, object: types.ClassSymPtr, want: types.Type) -> types.Type needs { arena.Memory } {
+    let object = object
+    // Before a dot, a class is a qualifier. If only its companion is hidden, it stays one, without the companion's members.
+    let is_before_dot = c.is_before_dot(x.as_node())
+    if !is_before_dot && (!c.classVisible(object) || c.hiddenObject(class) || c.hiddenObject(object)) && c.csrValue(x, want) is .Some(t) { return t }
+    if c.hiddenObject(class) || c.hiddenObject(object) && !is_before_dot {
+        // Another object further out has the name, or else the use of this one is an error.
+        let other = c.valueObjectPast(x.Name())
+        if !other.is_nil() { object = other }
+    }
+    c.checkClassVisible(object, x.P())
+    if c.usable(object, x.P()) { check.objectValue(x.as_node(), object) } else { types.InvalidType }
+}
+
+/// Reports a name that only functions have. kotlinc takes it for a call, so that `foo < 1` for a `foo` that returns a `Pair` finds no `compareTo`.
+priv fn CheckerPtr.refuse_function_name(c: check.CheckerPtr, x: syntax.IdentPtr, functions: arena.Row<types.FunSymPtr>) -> types.Type needs { arena.Memory } {
+    let name = x.Name().to_str()
+    c.refuse_name(x.P(), .Function, [name.clone(), name])
+    if functions.len() > 1 { return types.InvalidType }
+    if c.callExpected().is_nil() { c.set_callExpected(arena.Table.new<syntax.IdentPtr, types.FunSymPtr>()) }
+    c.callExpected().set(x, functions.at(0))
+    c.callWithoutArgsErrors(x)
+}
+
+/// Reports the name of `class`, or of `Nothing` if that is nil, which isn't a value. For kotlinc it has the type `Unit`, from which `id(A)` infers its `T`.
+priv fn CheckerPtr.refuse_class_name(c: check.CheckerPtr, x: syntax.IdentPtr, class: types.ClassSymPtr) -> types.Type needs { arena.Memory } {
+    if !class.is_nil() { c.checkClassVisible(class, x.P()) }
+    c.refuse_name(x.P(), .Class, [x.Name().to_str()])
+    c.qualifierAsValue(x.as_node())
+}
+
+/// Reports a name that is no value and names neither a function nor a class.
+priv fn CheckerPtr.refuse_unknown_name(c: check.CheckerPtr, x: syntax.IdentPtr) -> types.Type needs { arena.Memory } {
+    let name = x.Name()
+    let (receiver, is_on_nullable) = c.nullableImplicit(name, syntax.CallPtr {})
+    if is_on_nullable { return c.unsafeImplicitProp(x, receiver) }
+    let (t, is_of_outer) = c.inaccessibleOuterProp(x)
+    if is_of_outer { return t }
+    if c.headerInstance(name, false) {
+        c.refuse_name(x.P(), .BeforeSuperCall, [])
+        // In the argument of an annotation, the property isn't constant either.
+        x.set_Sym(c.memberProp(c.headerCls(), name))
+        return types.InvalidType
+    }
+    if c.parameter_without_value(x) is .Some(t) { return t }
+    if !c.lookupTypeParam(name).is_nil() {
+        c.refuse_type_parameter(x)
+        return types.InvalidType
+    }
+    if !c.is_before_dot(x.as_node()) && c.packageName(name) {
+        c.refuse_name(x.P(), .Package, [])
+        return c.qualifierAsValue(x.as_node())
+    }
+    let is_reported = c.invisibleThisProp(x) || c.invisibleStarStatic(x) || c.unseenTop(x.P(), name, false) || c.wrongMemberExt(x.P(), name, false) || c.staticScope() && c.companionWrongRecv(x.P(), name, false) || c.wrongReceiverProp(x.P(), name, true)
+    if !is_reported { c.refuse_name(x.P(), .Unresolved, [name.to_str()]) }
+    types.InvalidType
+}
+
+/// Reports the name of a type parameter. If a function has one of the name and its class too, kotlinc has two candidates, none of which is an expression.
+priv fn CheckerPtr.refuse_type_parameter(c: check.CheckerPtr, x: syntax.IdentPtr) needs { arena.Memory } {
+    let name = x.Name().to_str()
+    if c.is_before_dot(x.as_node()) {
+        let member = c.dotRecv()
+        c.refuse_name(x.P(), .TypeParameterBeforeDot, [name])
+        c.refuse_name(member.P(), .Unresolved, [member.Name().to_str()])
+        return
+    }
+    let count = 0i64
+    for i in 0..c.tparams().len() { if c.tparams().at(i).Name().eq(x.Name()) { count += 1 } }
+    if count > 1 { c.refuse_name(x.P(), .TypeParameters, ["$count", name.clone(), name]) } else { c.refuse_name(x.P(), .TypeParameter, [name]) }
+}

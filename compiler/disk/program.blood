@@ -15,9 +15,8 @@ pub fn program(name: str) -> Option<Vec<u8>> needs { arena.Memory } {
 
 /// Windows looks in the current folder first, unless a variable says otherwise.
 priv fn windows_program(name: str, list: [u8]) -> Option<Vec<u8>> needs { arena.Memory } {
-    let near: Option<Vec<u8>> = if variable("NoDefaultCurrentDirectoryInExePath").is_empty() { with_ending(std.bytes.of_str(name)) } else { .None }
-    for folder in parts(list, ';') {
-        let entry = [c for c in folder if c != '"']
+    let near: Option<Vec<u8>> = if is_set("NoDefaultCurrentDirectoryInExePath") { .None } else { with_ending(std.bytes.of_str(name)) }
+    for entry in unquoted(list) {
         if entry.is_empty() { continue }
         let path = with_ending(within(entry, name)) ?? { continue }
         if near is .Some(other) && !same(other, path) { return .None }
@@ -33,7 +32,8 @@ priv fn with_ending(path: [u8]) -> Option<Vec<u8>> needs { arena.Memory } {
     if endings.is_empty() { endings = std.bytes.of_str(".com;.exe;.bat;.cmd") }
     for ending in parts(endings, ';') {
         if ending.is_empty() { continue }
-        let file = joined(path, [std.text.ascii_lower(c) for c in ending])
+        let start = if ending[0] == '.' { path.to_vec() } else { joined(path, b".") }
+        let file = joined(start, [std.text.ascii_lower(c) for c in ending])
         if can_run(file) { return .Some(file) }
     }
     .None
@@ -47,34 +47,51 @@ priv fn can_run(path: [u8]) -> bool needs { arena.Memory } {
 
 priv const MOST_LINKS: u64 = 255
 
-/// A path from the root, without the links in it.
+/// A path from the root, without the links in it. ".." leaves the folder that a link leads to, not the one
+/// that the link is in.
 priv fn resolved(path: [u8]) -> Option<Vec<u8>> needs { arena.Memory } {
-    let rest = clean(path)
-    let start = volume(rest) + 1
-    let known = rest[..start].to_vec()
-    let at = start
-    for _ in 0..MOST_LINKS {
-        // Goes on to the next link.
-        let link: Option<Vec<u8>> = .None
-        while at < rest.len() && link is .None {
-            let end = at
-            while end < rest.len() && !is_separator(rest[end]) { end += 1 }
-            let next = within(known, rest[at..end])
-            let .Ok(found) = try own_info(next) else { return .None }
-            if found.kind is .Link {
-                link = match target_of(next) { .Ok(target) => .Some(target), .Err(_) => return .None }
-            } else {
-                known = next
-            }
-            at = std.num.min(end + 1, rest.len())
+    let rest = path.to_vec()
+    let at = volume(rest) + 1
+    let known = rest[..at].to_vec()
+    let links: u64 = 0
+    while at < rest.len() {
+        let end = at
+        while end < rest.len() && !is_separator(rest[end]) { end += 1 }
+        let next = within(known, rest[at..end])
+        let .Ok(found) = try own_info(next) else { return .None }
+        at = std.num.min(end + 1, rest.len())
+        if !(found.kind is .Link) {
+            known = next
+            continue
         }
-        let target = link ?? { return .Some(known) }
+        links += 1
+        if links > MOST_LINKS { return .None }
+        let .Ok(target) = target_of(next) else { return .None }
         // It is relative to the folder it is in.
-        rest = within(if is_absolute(target) { target.clone() } else { within(known, target) }, rest[at..])
-        known = rest[..start].to_vec()
-        at = start
+        rest = joined(joined(target, [SEPARATOR]), rest[at..])
+        at = 0
+        if is_absolute(target) {
+            at = volume(rest) + 1
+            known = rest[..at].to_vec()
+        }
     }
-    .None
+    .Some(known)
+}
+
+/// The folders in a list of Windows. A semicolon in quotes is part of a name.
+priv fn unquoted(list: [u8]) -> Vec<Vec<u8>> {
+    let found: Vec<Vec<u8>> = [Vec.new<u8>()]
+    let quoted = false
+    for c in list {
+        if c == '"' { quoted = !quoted }
+        else if c == ';' && !quoted { found.push(Vec.new<u8>()) }
+        else { found[found.len() - 1].push(c) }
+    }
+    found
+}
+
+test "folders in quotes" {
+    assert unquoted(b"C:\\a;\"C:\\b;c\"\\d;") == [b"C:\\a".to_vec(), b"C:\\b;c\\d".to_vec(), Vec.new<u8>()]
 }
 
 priv fn parts(list: [u8], separator: u8) -> Vec<[u8]> from { list } {
@@ -87,4 +104,30 @@ priv fn parts(list: [u8], separator: u8) -> Vec<[u8]> from { list } {
     }
     found.push(move list[start..])
     found
+}
+
+test "a link's target leaves the folder that another link leads to" {
+    if std.os.target() is .Windows { return }
+    provide { std.Unsafe, rt.C } {
+        let thread = rt.boot("", 4096)
+        provide { rt.Thread.Live(thread) } {
+            let given = variable("TMPDIR")
+            let folder = if given.is_empty() { b"/tmp".to_vec() } else { given }
+            let top = within(folder, "disk-links-${rt.native.random() & 0xffff_ffff}")
+            defer {
+                for name in ["opt/loop", "opt/java", "opt/current", "opt", "jdks/21/java", "jdks/21/lib", "jdks/21", "jdks", ""] {
+                    let _ = try remove(within(top, name))
+                }
+            }
+            for name in ["jdks/21/lib", "opt"] { assert (try make_folders(within(top, name))) is .Ok(_) }
+            assert (try create(within(top, "jdks/21/java"))) is .Ok(_)
+            for (name, target) in [("current", "../jdks/21/lib"), ("java", "current/../java"), ("loop", "loop")] {
+                assert rt.native.make_link(rt.Str.of(target), text(within(within(top, "opt"), name)), false) == 0
+            }
+            // The folder for temporary files can itself be behind a link.
+            assert resolved(within(top, "opt/java")) == resolved(within(top, "jdks/21/java"))
+            assert resolved(within(top, "opt/java")) is .Some(_)
+            assert resolved(within(top, "opt/loop")) is .None
+        }
+    }
 }

@@ -114,7 +114,8 @@ blood test
 blood check
 python3 -m unittest discover -s tools
 python3 -m unittest discover -s tools/apps
-(cd tools/proof && blood check && blood test)
+(cd tools/proof && blood check && blood test && blood build -o "$BLOODY_KOTLIN_WORK/bin/proof")
+export PATH="$BLOODY_KOTLIN_WORK/bin:$PATH"
 python3 tools/build_blood.py
 python3 tools/compare_cases.py
 python3 tools/compare_programs.py
@@ -122,7 +123,8 @@ python3 tools/compare_generated.py
 python3 tools/compare_kotlin.py "${KOTLIN_SOURCE:?}"
 python3 tools/check_files.py
 python3 tools/check_options.py
-python3 tools/check_same.py
+proof check-same
+proof check-repeats
 ```
 
 [CI](../.github/workflows/ci.yml) runs these for every pull request and fails on any difference from the

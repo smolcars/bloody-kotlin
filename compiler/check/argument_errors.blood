@@ -1,0 +1,98 @@
+/// The arguments of a call that don't fit the parameters of the function: too many of them, wrong names, missing values.
+namespace check
+
+/// Finds the parameters of `f` that the arguments of the call `x` are for.
+pub fn map_arguments(f: types.FunSymPtr, x: syntax.CallPtr) -> checks.ArgumentMapping needs { rt.Go } {
+    let parameters = f.Params()
+    let arguments = x.Args()
+    let mapped = [mapped_argument(f, x.Name(i), arguments.at(i)) for i in 0..arguments.len()]
+    checks.map_arguments([checks.MappedParameter { is_vararg: p.Vararg(), needs_value: !p.Vararg() && !p.Default() } for p in parameters.view()], check.positional(f).to_u64(), mapped, x.Trailing())
+}
+
+priv fn mapped_argument(f: types.FunSymPtr, name: rt.Str, argument: syntax.Node) -> checks.MappedArgument needs { rt.Go } {
+    if name.is_empty() { return checks.MappedArgument { is_empty: syntax.IsInvalid(argument) } }
+    let i = check.paramIndex(f.Params(), name)
+    checks.MappedArgument { name: if i >= 0 { .Parameter(i.to_u64()) } else if check.contextIndex(f.Contexts(), name) >= 0 { .ContextParameter } else { .Unknown }, is_empty: syntax.IsInvalid(argument) }
+}
+
+/// Reports the arguments of `x` that are for no parameter of the function `name`.
+pub fn CheckerPtr.refuse_unmapped(c: check.CheckerPtr, x: syntax.CallPtr, name: rt.Str, mapping: checks.ArgumentMapping) needs { rt.Go } {
+    for (i, problem) in mapping.problems {
+        let shown = if problem == .TooMany { name } else { x.Name(i.to_i64()) }
+        c.refuse(syntax.node(x.Args().at(i.to_i64())).Pos(), problem.error(), [shown.to_str()])
+    }
+}
+
+/// Reports the parameters of `f` that need a value and have none.
+pub fn CheckerPtr.refuse_missing(c: check.CheckerPtr, at: syntax.Pos, f: types.FunSymPtr, mapping: checks.ArgumentMapping) needs { rt.Go } {
+    for i in mapping.missing { c.refuse(at, checks.NO_VALUE_FOR_PARAMETER, [f.Params().at(i.to_i64()).Name().to_str()]) }
+}
+
+/// Reports the call `x` of the function `name` with names of arguments that no candidate takes, and checks its arguments. K2 does so if there is one candidate. Returns false, and reports
+/// nothing, if there are more, or if the arguments fit.
+pub fn CheckerPtr.mappedArgErrors(c: check.CheckerPtr, x: syntax.CallPtr, name: rt.Str, candidates: rt.Slice<check.Callee>) -> bool needs { rt.Go } {
+    let visible = [candidate.f for candidate in candidates.view() if !candidate.f.Hidden()]
+    if visible.len() != 1 { return false }
+    let f = visible[0]
+    // The `invoke` of a function type and Java's functions have no names for their parameters.
+    if f.Name().is("invoke") && !f.Owner().is_nil() && f.Owner().Func() || check.javaNamed(f) || x.Args().any_match({ a => check.isSpread(a) }) { return false }
+    for i in 0i64..x.Args().len() {
+        let written = x.Name(i)
+        if !written.is_empty() && check.paramIndex(f.Params(), written) < 0 && c.ambiguousParamName(x, candidates, written) { return false }
+    }
+    f = c.ctxView(f, x)
+    let mapping = map_arguments(f, x)
+    if !mapping.has_errors() { return false }
+    c.refuse_unmapped(x, name, mapping)
+    c.refuse_missing(check.calleePos(x), f, mapping)
+    c.refuse_missing_contexts(x, f, mapping)
+    for i in 0..mapping.parameters.len() { c.check_mapped_argument(x, i.to_i64(), f, mapping.parameters[i]) }
+    true
+}
+
+/// Reports the context parameters of `f` that nothing in scope is a value for. If they can't be passed by name yet, but only that is wrong with the call, those are searched that it does pass.
+priv fn CheckerPtr.refuse_missing_contexts(c: check.CheckerPtr, x: syntax.CallPtr, f: types.FunSymPtr, mapping: checks.ArgumentMapping) needs { rt.Go } {
+    let can_be_named = langfeat.Set_On(c.u().features(), langfeat.ExplicitContextArguments)
+    if !can_be_named && !mapping.has_only(.ContextParameter) { return }
+    for context in f.Contexts().view() {
+        let t = context.Type()
+        let is_searched = if can_be_named { !t.HasParams() } else { mapping.problems.any({ found => x.Name(found.0.to_i64()) == context.Name() }) }
+        if !is_searched || c.contextValue(x.P(), { found => c.subtype(found, t) }).2 { continue }
+        c.refuse(syntax.node(x.Fun()).Pos(), checks.NO_CONTEXT_ARGUMENT, [check.contextName(context).to_str(), c.shown(t)])
+    }
+}
+
+/// Checks argument `i` of `x`, which is for a parameter of `f` or for none.
+priv fn CheckerPtr.check_mapped_argument(c: check.CheckerPtr, x: syntax.CallPtr, i: i64, f: types.FunSymPtr, parameter: Option<u64>) needs { rt.Go } {
+    let .Some(place) = parameter else {
+        c.mappedArg(x, i, check.noWant)
+        return
+    }
+    let p = f.Params().at(place.to_i64())
+    let is_named = !x.Name(i).is_empty()
+    let t = if p.Vararg() && !is_named { types.VarargElem(p.Type()) } else { p.Type() }
+    let errors = c.errs().len()
+    c.mappedArg(x, i, if t.HasParams() || t.K == types.Invalid { check.noWant } else { t })
+    if c.errs().len() > errors && p.Vararg() && is_named { c.refuse(syntax.StartPos(x.Args().at(i)), checks.SINGLE_ELEMENT_FOR_VARARG, []) }
+}
+
+/// Checks argument `i` of `x` against `want`, the type of its parameter, or `noWant`.
+pub fn CheckerPtr.mappedArg(c: check.CheckerPtr, x: syntax.CallPtr, i: i64, want: types.Type) needs { rt.Go } {
+    let argument = x.Args().at(i)
+    let place = rt.Ptr<syntax.Node> { h: rt.handle(x.Args().addr(i)) }
+    let is_known = !types.Type.same(want, check.noWant)
+    let is_lambda = syntax.node(argument) is .Lambda(_)
+    if is_lambda && is_known && !may_be_function(want) {
+        let _ = c.argValue(place, check.noWant, types.FunSymPtr {})
+        c.refuse(syntax.node(argument).Pos(), checks.LAMBDA_MISMATCH, [c.shown(want)])
+        return
+    }
+    let t = c.argValue(place, if is_lambda && !want.Flex().NonNull().IsFunc() { check.noWant } else { want }, types.FunSymPtr {})
+    if is_known && t.K != types.Invalid && !c.subtype(t, want) { c.refuse(syntax.node(argument).Pos(), checks.NAME_TYPE_MISMATCH, [c.shown(t), c.shown(want)]) }
+}
+
+/// Whether a lambda can be a value of the type: that isn't so for an Int.
+priv fn may_be_function(t: types.Type) -> bool needs { rt.Go } {
+    let t = t.Flex().NonNull()
+    t.K == types.Any || t.K == types.Invalid || t.IsParam() || t.K == types.Class && (t.IsFunc() || t.C.Interface() || t.C.Func())
+}

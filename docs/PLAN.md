@@ -321,6 +321,8 @@ that returns one. None has a fix planned yet.
 - A lambda with the wrong number of parameters, for a `fun interface Shown {
   @Composable fun show(a: Pair<Int, Int>) }`: in ``Shown { (`a>`, b), c -> }``
   JetBrains' also refuses the name `a>`.
+- After `f(x ?: null!!)`, with the elvis as an argument, JetBrains' still takes
+  `x` for one that may be null. Ours warns of the safe call in `x?.length` there.
 - A Java class in package `p` whose superclass `N` doesn't exist: ours can't
   access `p.N`, JetBrains' `N`.
 - 25% of the errors (6,175 of 24,903) and 9% of the warnings (367 of 4,163)

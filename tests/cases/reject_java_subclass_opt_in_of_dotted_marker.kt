@@ -1,4 +1,5 @@
-// REJECT: a Java class asks for the opt-in to a marker with a dotted name
+// REJECT: this class needs opt-in to inherit from 'Open'
+// A Java class asks for the opt-in to a marker with a dotted name.
 // FILE: Markers.kt
 class Markers {
     @RequiresOptIn

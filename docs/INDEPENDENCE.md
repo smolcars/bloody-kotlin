@@ -11,6 +11,7 @@ remain in history.
 | --- | --- |
 | Command line and compile requests | [cmd/kc](../compiler/cmd/kc), [options](../compiler/options) and [driver](../compiler/driver) |
 | Syntax, types, checking and lowering | [syntax](../compiler/syntax), [types](../compiler/types), [check](../compiler/check) and [lower](../compiler/lower) |
+| Rules about declarations | [checks](../compiler/checks) has the rules that don't need the shared heap. [check](../compiler/check) describes the declarations to them and reports what they find. |
 | Type inference | [infer](../compiler/infer) is the start of a replacement for the inference in check. Nothing uses it yet. See its [design](INFERENCE.md). |
 | Compiler plugins | [plugins](../compiler/plugins) has a package for each plugin that is rewritten: Parcelize so far. A package gets plain descriptions of the classes and returns Kotlin code and errors. Files with the plugins' names in check and codegen describe the classes and use the result. |
 | JVM output | [codegen](../compiler/codegen), [classfile](../compiler/classfile) and [inline](../compiler/inline), which copies inline function bodies into their callers |
@@ -172,8 +173,7 @@ Run `python3 tools/compare_packages.py filetree` to check directory
 traversal, wildcard expansion, links, copies, file handles, environment
 snapshots, JVM child processes, ZIP and zlib streams and JSON messages.
 The full run includes these tests in addition to the 23 original packages.
-It also tests interop, sharding and rejection of collection through an
-unrooted caller. A missing dependency that causes another skip fails the
+It also tests interop and sharding. A missing dependency that causes another skip fails the
 comparison. The [frozen results](../tests/baseline) hold each package
 outcome and all eight Kotlin reports. See the [expected skips and known
 differences](BASELINES.md#compiler-tests) and the [app instructions](APPS.md)

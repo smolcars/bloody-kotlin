@@ -23,7 +23,7 @@ data class L(val x: Int) : Base<Int>(), MaybeNumber
 data class M<T>(val x: T) : Of<T>
 data class N<T : CharSequence>(val x: T) : Of<T>
 data class O(val x: Unit) : Of<Unit>
-data class P(val x: Int) { operator fun component1(unused: String) = unused }
+data class P(val x: Int) { fun component1(unused: String) = unused }
 
 fun components(c: Class<*>) = c.declaredMethods.filter { it.name.startsWith("component") }
     .map { "${it.modifiers} ${it.returnType.simpleName} ${it.name}(${it.parameterCount}) ${it.genericReturnType}" }.sorted()

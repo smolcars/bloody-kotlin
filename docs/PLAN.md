@@ -89,7 +89,7 @@ each part has one owner:
 | --- | ---: | --- |
 | Runtime: `rt`, `parallel`, the server | 12,500 | Now. Its first step also removes 20,000 lines of bookkeeping from the other packages. |
 | Tables and type numbers: `gen`, `typeid` | 18,700 | Now |
-| Library packages: the small ones, `kmeta`, `classfile`, `classpath`, `javasrc`, `types`, `driver`, `cmd` | 53,000 | Now, from the leaves up |
+| Library packages: the small ones, `classfile`, `classpath`, `javasrc`, `types`, `driver`, `cmd` | 53,000 | Now, from the leaves up |
 | Test tools: `bench/inference`, `harness`, `inspect`, `classfile_test` | 5,000 | Now, after a shared proof in CI |
 | Syntax tree: `syntax`, `psi`, `lower` | 28,000 | After the switch to one parser |
 | Checks of declarations in `check` | 47,000 | After the open fixes |
@@ -295,7 +295,7 @@ the declarations, describes each one to the rules and reports what they return.
 | 9 | `variance`, `bounds`, `typeparams` | 1,615 | yes |
 | 10 | `visibility`, which every part uses | 1,530 | yes |
 | 11 | `annotation`, `annotations`, `annotresolve`, `annottypeargs`, `typeannot`, `jvmannot` and smaller ones | 5,721 | yes |
-| 12 | `expect`, `expectmatch` | 2,308 | yes. `jsig` moves with the reading of library classes |
+| 12 | `expect`, `expectmatch` | 2,308 | yes. `jsig` is gone: `javasignature` replaces it |
 | 13 | `imports`, `starimports`, `platformclass` | 1,345 | yes, but for the lookup of imported names, which is part of the inference |
 | 14 | `ctor`, `defaults`, `assign`, `companion`, `backingfield`, `richerrors`, `optin`, `declare`, `members`, `class`, `delegation`, `tailrec`, `declinfer`, `value` | 19,438 | in part: `ctor`, overriding, `defaults`, `assign`, `class`, `declare`, `members`, `declinfer`, `companion`, `backingfield`, `richerrors`, `tailrec`, `optin`, `value`, `delegation` |
 

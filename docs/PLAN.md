@@ -283,8 +283,8 @@ first.
 | Row | Files | Lines | Done |
 | --- | --- | --- | --- |
 | 1 | `constexpr` | 1,338 | yes |
-| 2 | `contracts`, `contractargs` | 2,376 | |
-| 3 | `arrays`, `arrayfuns`, `arrayliteral`, `destructuring`, `returnvalue`, `const` | 1,754 | |
+| 2 | `contracts`, `contract_calls` | 2,376 | yes |
+| 3 | `arrays`, `arrayfuns`, `arrayliteral`, `destructuring`, `returnvalue`, `const` | 1,754 | yes |
 | 4 | `inner`, `alias` | 2,862 | |
 | 5 | `object`, `anon`, `anontype` | 1,945 | |
 | 6 | `companions`, `delegated`, `localfun`, `propfun`, `typeref`, `scope` | 3,092 | |

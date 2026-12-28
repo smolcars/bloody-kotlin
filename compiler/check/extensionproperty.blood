@@ -1,0 +1,290 @@
+/// Uses of extension properties: which one `x.name` is of, and its type.
+namespace check
+
+/// Checks `x.name` as an extension property of a receiver of a type. The program's extension properties come first, in the order of
+/// extCallees, then the class path's.
+pub fn CheckerPtr.extProp(c: CheckerPtr, x: syntax.MemberPtr, receiver: types.Type) -> (types.Type, bool) needs { rt.Go } { c.extPropCalled(x, receiver, syntax.CallPtr {}) }
+
+/// extProp for the function of a call, if one is given, which chooses the property whose value it invokes.
+pub fn CheckerPtr.extPropCalled(c: CheckerPtr, x: syntax.MemberPtr, receiver: types.Type, call: syntax.CallPtr) -> (types.Type, bool) needs { rt.Go } {
+    let search = PropertySearch { c: c, receiver: receiver }
+    search.look_everywhere(x.Name())
+    let best = search.best ?? { return (types.InvalidType, false) }
+    let chosen: Option<ExtensionProperty> = .None
+    if !call.is_nil() {
+        chosen = c.invoked_property(x, receiver, call, search.applying)
+        x.set_Invoked(if chosen is .Some(property) { property.getter } else { types.FunSymPtr {} })
+    } else if !x.Invoked().is_nil() {
+        for property in search.applying {
+            if property.getter == x.Invoked() {
+                chosen = .Some(property)
+                break
+            }
+        }
+    }
+    let used = chosen ?? best
+    x.set_Getter(used.getter)
+    x.set_Dispatch(search.dispatch)
+    if !search.dispatch_receiver.is_nil() {
+        let this = recvThis(search.dispatch_receiver, x.P())
+        let _ = c.value(this.as_node(), noWant)
+        x.set_DispatchThis(this)
+    }
+    // An ambiguous one infers no type for a lambda's result either.
+    if chosen is .None && call.is_nil() && best.applies && receiver.K != types.Invalid && !receiver.HasVars() && c.is_ambiguous_property(x, best, search.applying) {
+        return (types.InvalidType, true)
+    }
+    (c.type_of_property(x, receiver, used), true)
+}
+
+/// An extension property that a receiver fits.
+@derive(Copy)
+priv struct ExtensionProperty {
+    getter: types.FunSymPtr
+    // The type arguments of its class.
+    args: arena.Table<types.TypeParamSymPtr, types.Arg>
+    // One that doesn't is taken only where no other fits, for the error: another file's private one, or one whose context arguments aren't
+    // found.
+    applies: bool
+}
+
+/// The type of its receiver.
+priv fn ExtensionProperty.receiver(property: ExtensionProperty) -> types.Type needs { rt.Go } { types.Subst_Apply(property.args, property.getter.Recv()) }
+
+/// The search for the extension property of a name.
+priv struct PropertySearch {
+    c: CheckerPtr
+    // The type of the value that it's read of.
+    receiver: types.Type
+    best: Option<ExtensionProperty> = .None
+    // Those that apply where the first is found.
+    applying: Vec<ExtensionProperty> = []
+    // The object or the implicit receiver that has the one found as a member.
+    dispatch: types.ClassSymPtr = types.ClassSymPtr {}
+    dispatch_receiver: ImplicitRecvPtr = ImplicitRecvPtr {}
+}
+
+/// Looks through the scopes, the innermost first, until one has a property that the receiver fits.
+priv fn PropertySearch.look_everywhere(mut s: PropertySearch, name: rt.Str) needs { rt.Go } {
+    let c = s.c
+    let ext = c.u().ext()
+    // A plugin's code reads one by its qualified name.
+    if c.qualified_extension(name) is .Some((package, simple_name)) { s.add(ext.pkgExtProps(package, simple_name), .None) }
+    // Those declared in the classes of the implicit receivers, the innermost first, with that receiver as their dispatch receiver: vico's
+    // MeasuringContext's Dp.pixels in `with(context) { }`. Those of the code in the class come before the class's, those around an object
+    // expression after.
+    s.look_in_receivers(name, false)
+    // Then those declared in the class the code is in, then those of the objects in scope, and imported ones of objects.
+    if !c.cls().is_nil() && s.best is .None {
+        s.add(memberExtProps(c.cls(), name), .Some(c.cls().This()))
+        if s.best is .Some(_) { c.captureThis() }
+        let objects = c.scopeObjects()
+        for i in 0..objects.len() { s.look_in_object(objects.at(i), name) }
+    }
+    s.look_in_receivers(name, true)
+    let members = c.memberImportsOf(name)
+    for i in 0..members.len() {
+        if members.at(i).owner.Object() { s.look_in_object(members.at(i).owner, members.at(i).name) }
+    }
+    if s.best is .None { s.add(c.userExtProps().get(name), .None) }
+    if s.best is .None { s.add(c.pkg().ExtProps().get(name), .None) }
+    if s.best is .None {
+        let packages = c.userStars()
+        for i in 0..packages.len() { s.add(packages.at(i).ExtProps().get(name), .None) }
+    }
+    if !ext.tableShared().kotlin() { return }
+    if s.best is .None { s.look_in_library(c.starPkgs(), name) }
+    if s.best is .None { s.look_in_library(ext.defaultRefs(), name) }
+}
+
+priv fn PropertySearch.look_in_library(mut s: PropertySearch, packages: rt.Slice<PkgRefPtr>, name: rt.Str) needs { rt.Go } {
+    for i in 0..packages.len() { s.add(s.c.u().ext().pkgExtPropsIn(packages.at(i), name), .None) }
+}
+
+priv fn PropertySearch.look_in_object(mut s: PropertySearch, object: types.ClassSymPtr, name: rt.Str) needs { rt.Go } {
+    if s.best is .Some(_) { return }
+    s.add(memberExtProps(object, name), .Some(object.This()))
+    if s.best is .Some(_) { s.dispatch = object }
+}
+
+/// Looks in the classes of the implicit receivers, of those around an object expression or of the others.
+priv fn PropertySearch.look_in_receivers(mut s: PropertySearch, name: rt.Str, is_outer: bool) needs { rt.Go } {
+    let c = s.c
+    let i = c.recvs().len() - 1
+    while i >= 0 && s.best is .None {
+        let receiver = ImplicitRecvPtr { h: rt.handle(c.recvs().addr(i)) }
+        i -= 1
+        if receiver.outer() != is_outer { continue }
+        let typ = c.r#scope().narrowed(receiver.sym()).NonNull()
+        let class = c.classOf(typ)
+        if class.is_nil() || !c.mayHaveMemberExts(class) { continue }
+        s.add(memberExtProps(class, name), .Some(typ))
+        if s.best is .Some(_) { s.dispatch_receiver = receiver }
+    }
+}
+
+/// Adds the properties with these getters that the receiver fits. `within` is the type that has them as members, whose arguments replace its
+/// class's type parameters.
+priv fn PropertySearch.add(mut s: PropertySearch, getters: rt.Slice<types.FunSymPtr>, within: Option<types.Type>) needs { rt.Go } {
+    let c = s.c
+    for i in 0..getters.len() {
+        let getter = getters.at(i)
+        // One deprecated with level HIDDEN is unresolved.
+        if deprecatedHidden(getter) { continue }
+        let args = if within is .Some(typ) { c.memberSubst(typ, getter.Owner()) } else { arena.Table<types.TypeParamSymPtr, types.Arg> {} }
+        let property = ExtensionProperty { getter: getter, args: args, applies: false }
+        // Nor is the type of one that doesn't fit inferred, which may be in progress. `{ 8 }.p` of `(() -> String).p`: none applicable.
+        if !c.recvFits(s.receiver, property.receiver()) || !c.recvTakes(s.receiver, property.receiver()) { continue }
+        ensureFun(getter)
+        let is_member = !getter.Owner().is_nil()
+        property.applies = (is_member || !getter.Private() || c.canSee(syntax.Private, types.ClassSymPtr {}, getter.Facade())) && c.contextsFound(getter)
+            && (getter.TypeParams().len() == 0 || s.receiver.HasVars() || c.recvMoreSpecific(s.receiver.Flex(), rt.Slice<types.TypeParamSymPtr> {}, property.receiver(), getter.TypeParams()))
+        if property.applies {
+            if is_member && c.is_same_as_one(property, s.applying) { continue }
+            s.applying.push(property)
+        }
+        let is_better = match s.best {
+            .None => true
+            .Some(best) => if property.applies == best.applies { c.is_more_specific_property(property, best) } else { property.applies }
+        }
+        if is_better { s.best = .Some(property) }
+    }
+}
+
+/// Whether one of the properties found before is the same as a member of another class: a class's own overrides an inherited one, and those of
+/// two supertypes are one.
+priv fn CheckerPtr.is_same_as_one(c: CheckerPtr, property: ExtensionProperty, others: [ExtensionProperty]) -> bool needs { rt.Go } {
+    for other in others {
+        let (f, g) = (other.getter, property.getter)
+        if f.Owner() == g.Owner() || f.Contexts().len() != g.Contexts().len() || f.TypeParams().len() != g.TypeParams().len() { continue }
+        if c.has_same_contexts(f, g) && c.takes_receiver_of(other, property) && c.takes_receiver_of(property, other) { return true }
+    }
+    false
+}
+
+/// Whether the context parameters of two getters have the same types. They aren't told apart by type parameters, of the class or their own.
+priv fn CheckerPtr.has_same_contexts(c: CheckerPtr, f: types.FunSymPtr, g: types.FunSymPtr) -> bool needs { rt.Go } {
+    for i in 0..g.Contexts().len() {
+        let (first, second) = (f.Contexts().at(i).Type(), g.Contexts().at(i).Type())
+        if !first.HasParams() && !second.HasParams() && !c.sameType(first, second) { return false }
+    }
+    true
+}
+
+/// Whether a property takes any receiver that another one takes.
+priv fn CheckerPtr.takes_receiver_of(c: CheckerPtr, other: ExtensionProperty, property: ExtensionProperty) -> bool needs { rt.Go } {
+    c.recvMoreSpecific(other.receiver(), other.getter.TypeParams(), property.receiver(), property.getter.TypeParams())
+}
+
+/// Whether a use that two extension properties apply to takes the first: as mostSpecificAccessor, by the receivers alone, then the one without
+/// type parameters.
+priv fn CheckerPtr.is_more_specific_property(c: CheckerPtr, property: ExtensionProperty, other: ExtensionProperty) -> bool needs { rt.Go } {
+    let is_taken = c.takes_receiver_of(property, other)
+    if is_taken != c.takes_receiver_of(other, property) { return is_taken }
+    property.getter.TypeParams().len() == 0 && other.getter.TypeParams().len() > 0
+}
+
+/// Whether an extension with a receiver type `other` and type parameters `other_params` takes what one of `typ` and `params` takes.
+pub fn CheckerPtr.recvMoreSpecific(c: CheckerPtr, typ: types.Type, params: rt.Slice<types.TypeParamSymPtr>, other: types.Type, other_params: rt.Slice<types.TypeParamSymPtr>) -> bool needs { rt.Go } {
+    let first = rt.Ptr.new<Overload>(Overload { c: c, recv: types.TypePtr.new_(typ), tparams: params })
+    let second = rt.Ptr.new<Overload>(Overload { c: c, recv: types.TypePtr.new_(other), tparams: other_params })
+    c.overloadMoreSpecific(OverloadPtr { h: first.h }, OverloadPtr { h: second.h })
+}
+
+/// Reports a use as ambiguous where the property that it takes is no more specific than another that applies: `{ TODO() }.p` of
+/// `(() -> String).p` and `(() -> Unit).p`, or two that differ only in their context parameters.
+priv fn CheckerPtr.is_ambiguous_property(c: CheckerPtr, x: syntax.MemberPtr, best: ExtensionProperty, applying: [ExtensionProperty]) -> bool needs { rt.Go } {
+    for other in applying {
+        if other.getter == best.getter || c.is_more_specific_property(best, other) { continue }
+        c.report(x.P(), "OVERLOAD_RESOLUTION_AMBIGUITY", "overload resolution ambiguity: ${x.Name().to_str()}")
+        return true
+    }
+    false
+}
+
+/// The type of an extension property of a receiver of a type.
+priv fn CheckerPtr.type_of_property(c: CheckerPtr, x: syntax.MemberPtr, receiver: types.Type, property: ExtensionProperty) -> types.Type needs { rt.Go } {
+    let getter = property.getter
+    if getter.TypeParams().len() == 0 {
+        // A builder's receiver, whose variables the receiver type constrains: see stubInference.
+        if receiver.HasVars() { let _ = c.subtype(receiver, property.receiver()) }
+        return types.Subst_Apply(property.args, getter.Ret())
+    }
+    let system = newSystem(c)
+    let inferred = system.fresh(getter.TypeParams(), property.args, x.P())
+    system.sub(receiver, types.Subst_ApplyIn(inferred, getter.Recv()))
+    for i in 0..getter.Contexts().len() {
+        // As a call's (see constrainContexts), the context arguments' types constrain the type parameters too: `context(_: C<B>) val <A, B>
+        // R<A>.p`.
+        let want = types.Subst_ApplyIn(inferred, getter.Contexts().at(i).Type())
+        if !want.HasVars() || getter.Contexts().at(i).NoInfer() { continue }
+        let (_, found, is_found, _) = c.contextValue(x.P(), { typ => c.contextFits(SystemPtr.clone_(system), typ, want) })
+        if is_found { system.sub(found, want) }
+    }
+    system.finish()
+    if hasReified(getter) { c.reifiedProp(x, getter, inferred, system) }
+    c.notePlatformArgs(x.as_node(), getter.TypeParams(), inferred, system)
+    system.final(types.Subst_Apply(inferred, getter.Ret()))
+}
+
+// Properties whose values are called
+
+/// The one of the extension properties, which all apply to a receiver, whose value a call invokes: the one with the most specific receiver of
+/// those whose values take the arguments, if there is one.
+///
+/// shortcut: of several with values of one type K2 invokes the one that its queue of tasks yields first, which these are reported for, follow
+/// TowerResolveManager when code needs it.
+priv fn CheckerPtr.invoked_property(c: CheckerPtr, x: syntax.MemberPtr, receiver: types.Type, call: syntax.CallPtr, applying: [ExtensionProperty]) -> Option<ExtensionProperty> needs { rt.Go } {
+    if applying.len() < 2 { return .None }
+    let args = c.argTypes(call)
+    // Those whose values take the arguments.
+    let invokable: Vec<ExtensionProperty> = []
+    for property in applying {
+        let typ = c.type_of_property(x, receiver, property)
+        if !c.invokableWith(typ, call) || !c.invokable_takes(typ, call, args) { continue }
+        let value = types.Subst_Apply(property.args, property.getter.Ret())
+        for other in invokable {
+            if c.sameType(value, types.Subst_Apply(other.args, other.getter.Ret())) {
+                c.unsupported(x.P(), "invoked extension property", "invoking one of several extension properties with values of one type is not supported")
+                return .Some(property)
+            }
+        }
+        invokable.push(property)
+    }
+    for i in 0..invokable.len() {
+        let is_best = true
+        for j in 0..invokable.len() {
+            if is_best && j != i { is_best = c.takes_receiver_of(invokable[i], invokable[j]) && !c.takes_receiver_of(invokable[j], invokable[i]) }
+        }
+        if is_best { return .Some(invokable[i]) }
+    }
+    .None
+}
+
+/// Whether a value of a type that a call may invoke (see invokableWith) takes its arguments of the types that argTypes gives them, if it's of a
+/// function type.
+priv fn CheckerPtr.invokable_takes(c: CheckerPtr, typ: types.Type, call: syntax.CallPtr, args: rt.Slice<types.Type>) -> bool needs { rt.Go } {
+    if !typ.Flex().IsFunc() { return true }
+    let params = types.ArgsPtr.List(typ.Flex().A)
+    let first = params.len() - 1 - args.len()
+    for i in 0..args.len() {
+        let (arg, param) = (args.at(i), params.at(first + i).T)
+        if arg.K == types.Invalid || param.K == types.Invalid || arg.HasVars() || param.HasVars() || param.HasParams() { continue }
+        if !c.passesFor(call.Args().at(i), arg, param) { return false }
+    }
+    true
+}
+
+/// Whether an extension takes a receiver of a type that fits its receiver type (see recvFits).
+///
+/// A receiver type with type arguments but no type parameters must be a supertype, so a List<T> has no `List<Module>.plus`, and a type
+/// parameter's bound must be one, so ktor's `T.use` for `T : Closeable?` gives way to the standard library's for a kotlinx.io Source, which is
+/// only AutoCloseable.
+pub fn CheckerPtr.recvTakes(c: CheckerPtr, typ: types.Type, receiver: types.Type) -> bool needs { rt.Go } {
+    if receiver.IsParam() {
+        let bound = receiver.Param().Bound()
+        return bound.K != types.Class || bound.HasParams() || bound.HasVars() || typ.HasVars() || c.subtype(typ.NonNull(), bound.NonNull())
+    }
+    let plain = receiver.NonNull()
+    plain.K != types.Class || plain.A.is_nil() || plain.HasParams() || typ.HasVars() || c.subtype(typ.NonNull(), plain)
+}

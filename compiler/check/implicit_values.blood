@@ -1,0 +1,194 @@
+/// The receivers and context parameters that expressions use without naming them
+namespace check
+
+/// A use of a name, and what it means where its receiver is checked. A use can still get another meaning
+/// after that. Then its error isn't reported.
+@derive(Copy)
+pub enum ResolvedUse {
+    /// The name of a property of the class itself.
+    OwnProperty(syntax.IdentPtr, types.VarSymPtr)
+    /// The name of a member.
+    Read(syntax.IdentPtr, syntax.MemberPtr)
+    /// The target of an assignment, with its property and getter.
+    Write(syntax.MemberPtr, types.VarSymPtr, types.FunSymPtr)
+    /// A property that is read with a getter and then called.
+    Getter(syntax.MemberPtr, types.FunSymPtr)
+    Call(syntax.CallPtr, types.FunSymPtr)
+    /// An argument of a call by its position.
+    Argument(syntax.CallPtr, i64, syntax.Node)
+    /// A context argument of a call by its position.
+    Context(syntax.CallPtr, i64, syntax.Node)
+}
+
+/// Whether the use has the same meaning now.
+fn ResolvedUse.is_unchanged(meaning: ResolvedUse) -> bool needs { rt.Go } {
+    match meaning {
+        .OwnProperty(x, property) => x.Member().is_nil() && x.Sym() == property
+        .Read(x, member) => x.Member() == member
+        .Write(x, property, getter) => x.Prop() == property && x.Getter() == getter
+        .Getter(x, getter) => x.Getter() == getter
+        .Call(x, function) => x.Sym() == function
+        .Argument(x, i, value) => x.Args().len() > i && x.Args().at(i) == value
+        .Context(x, i, value) => x.Ctx().len() > i && x.Ctx().at(i) == value
+    }
+}
+
+/// The implicit receivers and context parameters in scope, the nearest first.
+priv fn CheckerPtr.values_in_scope(c: check.CheckerPtr) -> Vec<checks.PlacedValue> needs { rt.Go } {
+    let lambdas = [r.depth for r in c.recvs().view()]
+    let parameters = [checks.Surroundings { lambdas: p.depth, receivers: p.at } for p in c.ctxs().view()]
+    checks.nearest_first(lambdas, parameters)
+}
+
+priv fn CheckerPtr.value_at_place(c: check.CheckerPtr, value: checks.ImplicitValue) -> check.ImplicitRecvPtr needs { rt.Go } {
+    match value {
+        .Receiver(i) => check.ImplicitRecvPtr { h: rt.handle(c.recvs().addr(i.to_i64())) }
+        .ContextParameter(i) => check.ImplicitRecvPtr { h: rt.handle(c.ctxs().addr(i.to_i64())) }
+    }
+}
+
+/// The implicit values in scope with their declared types, the nearest first. The last is the `this` of the class, which has no symbol.
+pub fn CheckerPtr.implicitVals(c: check.CheckerPtr) -> rt.Slice<check.ImplicitVal> needs { rt.Go } {
+    let values = rt.Slice<check.ImplicitVal> {}
+    let next_level = 0i64
+    for placed in c.values_in_scope() {
+        let symbol = c.value_at_place(placed.value).sym()
+        values = values.push(check.ImplicitVal { sym: symbol, t: symbol.Type(), level: placed.level })
+        next_level = placed.level + 1
+    }
+    if c.cls().is_nil() { values } else { values.push(check.ImplicitVal { t: c.cls().This(), level: next_level }) }
+}
+
+priv fn implicit_this(this: syntax.This, at: syntax.Pos) -> syntax.Node needs { rt.Go } {
+    let read = syntax.ThisPtr.new_(this)
+    read.set_P(at)
+    read.as_node()
+}
+
+/// The nearest implicit value with a type that fits, as an expression at `at`, its type and whether there is one: a context parameter, a receiver, the `this` of the class or
+/// an object around the code. The last result says that another one of the same level fits too, which kotlinc calls ambiguous.
+pub fn CheckerPtr.contextValue(c: check.CheckerPtr, at: syntax.Pos, fits: (types.Type) -> bool) -> (syntax.Node, types.Type, bool, bool) needs { rt.Go } {
+    let found: Option<(checks.PlacedValue, types.Type)> = .None
+    let is_ambiguous = false
+    for placed in c.values_in_scope() {
+        if found is .Some((first, _)) && first.level != placed.level { break }
+        let t = c.r#scope().narrowed(c.value_at_place(placed.value).sym())
+        if !fits(t) { continue }
+        if found.is_some() {
+            is_ambiguous = true
+            break
+        }
+        found = .Some((placed, t))
+    }
+    if found is .Some((placed, t)) { return (check.recvThis(c.value_at_place(placed.value), at).as_node(), t, true, is_ambiguous) }
+    if !c.cls().is_nil() {
+        let (narrowed, is_narrowed) = c.narrowedThis()
+        let t = if is_narrowed { narrowed } else { c.cls().This() }
+        if fits(t) { return (implicit_this(syntax.This { Class: true, Implicit: true }, at), t, true, false) }
+    }
+    // An enclosing object or companion is an implicit receiver past the class's own, in a nested class too.
+    let objects = c.scopeObjects()
+    for i in 0..objects.len() {
+        let t = objects.at(i).This()
+        if fits(t) { return (implicit_this(syntax.This { Obj: objects.at(i), Implicit: true }, at), t, true, false) }
+    }
+    (syntax.Node {}, types.InvalidType, false, false)
+}
+
+/// The place among the receivers in scope of the one that `value` holds.
+priv fn CheckerPtr.place_of_receiver(c: check.CheckerPtr, value: types.VarSymPtr) -> Option<i64> needs { rt.Go } {
+    let i = c.recvs().find_index({ r => r.sym == value })
+    if i < 0 { .None } else { .Some(i) }
+}
+
+/// Whether a context parameter as near as the implicit receiver at this place or nearer has a type that fits. Without a place it is the `this` of the class.
+priv fn CheckerPtr.has_context_parameter_near(c: check.CheckerPtr, receiver: Option<i64>, fits: (types.Type) -> bool) -> bool needs { rt.Go } {
+    let parameters = c.ctxs()
+    for i in 0..parameters.len() {
+        let p = parameters.at(i)
+        let is_near = if receiver is .Some(place) { p.at > place || p.at == place && !p.owner.is_nil() && p.owner == c.recvs().at(place).owner } else { !p.outer }
+        if is_near && fits(c.r#scope().narrowed(p.sym)) { return true }
+    }
+    false
+}
+
+/// Whether a value of type `t` is an instance of `class`.
+priv fn CheckerPtr.is_instance(c: check.CheckerPtr, t: types.Type, class: types.ClassSymPtr) -> bool needs { rt.Go } {
+    let own = c.classOf(t)
+    !own.is_nil() && own.IsSubclassOf(class)
+}
+
+/// Whether a value of type `t` could be the receiver of an extension of `receiver`. With type parameters in that, only the classes count.
+priv fn CheckerPtr.could_be_receiver(c: check.CheckerPtr, t: types.Type, receiver: types.Type) -> bool needs { rt.Go } {
+    if !receiver.HasParams() { return c.subtype(t, receiver) }
+    let class = c.classOf(receiver)
+    !class.is_nil() && c.is_instance(t, class)
+}
+
+/// Whether a context parameter shadows an implicit receiver that `member` is used on: its receiver, or the dispatch receiver of a member extension. `member` is an extension of
+/// `extended` or a member of `owner`.
+priv fn CheckerPtr.is_receiver_shadowed(c: check.CheckerPtr, member: syntax.MemberPtr, extended: Option<types.Type>, owner: types.ClassSymPtr) -> bool needs { rt.Go } {
+    let (this, _) = syntax.ThisPtr.narrow(member.X())
+    if !this.is_nil() && this.Implicit() && c.place_of_receiver(this.Recv()) is .Some(place) {
+        let is_shadowed = if extended is .Some(t) {
+            c.has_context_parameter_near(.Some(place), { u => c.could_be_receiver(u, t) })
+        } else {
+            !owner.is_nil() && c.has_context_parameter_near(.Some(place), { u => c.is_instance(u, owner) })
+        }
+        if is_shadowed { return true }
+    }
+    if extended.is_none() || owner.is_nil() || !member.Dispatch().is_nil() { return false }
+    if member.DispatchThis().is_nil() { return c.is_inside_subclass(owner) && c.has_context_parameter_near(.None, { u => c.is_instance(u, owner) }) }
+    let place = c.place_of_receiver(member.DispatchThis().Recv())
+    place.is_some() && c.has_context_parameter_near(place, { u => c.is_instance(u, owner) })
+}
+
+/// Whether the code is that of a class that has the members of `class`.
+fn CheckerPtr.is_inside_subclass(c: check.CheckerPtr, class: types.ClassSymPtr) -> bool needs { rt.Go } { !class.is_nil() && !c.cls().is_nil() && c.cls().IsSubclassOf(class) }
+
+/// Remembers a use of a shadowed receiver for `shadowedErrors`. An error now would make the calls that try candidates take another one, and `node` may be checked again and mean
+/// something else.
+priv fn CheckerPtr.record_shadowed(c: check.CheckerPtr, node: syntax.Node, name: rt.Str, at: syntax.Pos, meaning: ResolvedUse) needs { rt.Go } {
+    if c.shadowed().is_nil() { c.set_shadowed(arena.Table.new<syntax.Node, check.ShadowedUse>()) }
+    c.shadowed().set(node, check.ShadowedUse { name: name, p: at, meaning: meaning })
+}
+
+/// Checks whether a context parameter shadows the implicit receiver of the property `x`. As context parameters aren't implicit receivers, kotlinc asks for an explicit one if the
+/// parameter could have been it.
+pub fn CheckerPtr.propShadowed(c: check.CheckerPtr, x: syntax.IdentPtr) needs { rt.Go } {
+    c.shadowed().remove(x.as_node())
+    let member = x.Member()
+    if c.ctxs().len() == 0 || member.is_nil() { return }
+    let (p, getter) = (member.Prop(), member.Getter())
+    let is_shadowed = if !p.is_nil() && !p.Owner().is_nil() {
+        c.is_receiver_shadowed(member, .None, p.Owner())
+    } else {
+        !getter.is_nil() && (!getter.Static() || getter.Ext()) && c.is_receiver_shadowed(member, extended_by(getter), getter.Owner())
+    }
+    if is_shadowed { c.record_shadowed(x.as_node(), x.Name(), x.P(), .Read(x, member)) }
+}
+
+priv fn extended_by(f: types.FunSymPtr) -> Option<types.Type> needs { rt.Go } { if f.Ext() { .Some(f.Recv()) } else { .None } }
+
+/// The same for the implicit receivers of the call `x` of `callee`.
+pub fn CheckerPtr.receiverShadowed(c: check.CheckerPtr, x: syntax.CallPtr, callee: check.CalleePtr) needs { rt.Go } {
+    c.shadowed().remove(x.as_node())
+    let f = callee.f()
+    if c.ctxs().len() == 0 || f.Static() || f.Name().is("<init>") { return }
+    match syntax.node(x.Fun()) {
+        .Member(called) => if c.is_receiver_shadowed(called, extended_by(f), f.Owner()) { c.record_shadowed(x.as_node(), f.Name(), called.P(), .Call(x, f)) }
+        .Ident(called) => {
+            let is_shadowed = !f.Ext() && c.is_inside_subclass(f.Owner()) && c.has_context_parameter_near(.None, { u => c.is_instance(u, f.Owner()) })
+            if is_shadowed { c.record_shadowed(x.as_node(), f.Name(), called.P(), .Call(x, f)) }
+        }
+        _ => {}
+    }
+}
+
+/// Reports the uses of shadowed receivers that are still what they were.
+pub fn CheckerPtr.shadowedErrors(c: check.CheckerPtr) needs { rt.Go } {
+    let walk = c.shadowed().walk()
+    while walk.next() is .Some((_, u)) {
+        if u.meaning.is_unchanged() { c.refuse(u.p, checks.ImplicitValueProblem.ShadowedReceiver.error(), [u.name.to_str()]) }
+    }
+}

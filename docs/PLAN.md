@@ -133,7 +133,7 @@ when its callers are written without the Go runtime:
 | [Variables of the process](../compiler/process/variables.blood) | Tables and type numbers | done |
 | The type numbers of errors, the only ones left | Library packages | open |
 
-[go_left.py](../tools/go_left.py) counts the uses of the Go runtime in each
+[`proof go-left`](../tools/proof/go_left.blood) counts the uses of the Go runtime in each
 package. CI fails when a package gets more of them, unless others lose as many.
 
 ### Mechanical leftovers

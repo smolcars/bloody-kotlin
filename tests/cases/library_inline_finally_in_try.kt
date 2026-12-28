@@ -10,6 +10,7 @@ inline fun <reified E : Throwable, T> typed(other: T, block: () -> T): T { try {
 inline fun <T> beside(block: () -> T): T? { val r = try { try { block() } finally { close("beside") } } catch (e: IllegalArgumentException) { null }; try { close("after") } catch (e: IllegalStateException) { println(e.message) }; return r }
 inline fun <T> own(block: () -> T): T = try { try { block() } finally { try { close("own") } finally { close("last") } } } catch (e: IllegalStateException) { println("own caught ${e.message}"); throw IllegalArgumentException(e) }
 inline fun <T> twice(block: () -> T): T? = nested { nested(block) }
+inline fun <reified E : Throwable> cleanup(block: () -> Unit, end: () -> Unit) { try { block() } finally { try { try { end() } finally { close("end") } } catch (e: E) { println("cleanup caught ${e.message}") } } }
 // FILE: Main.kt
 package app
 
@@ -25,6 +26,8 @@ fun besides(x: Int): String = "a" + x + beside { if (x == 1) return "b"; x }
 fun owns(x: Int): Int { own { if (x == 1) return 1 }; return 2 }
 fun both(x: Int): String { val r = twice { if (x == 1) return "both"; "$x" }; return "r $r" }
 fun mixed(x: Int): String { try { val r = nested { three { if (x == 1) return "mixed"; x } }; return "m $r" } catch (e: IllegalStateException) { return "m caught" } finally { println("m finally") } }
+fun ends(x: Int): String { cleanup<IllegalStateException>({ if (x > 0) return "block" }) { if (x > 1) return "end" }; return "ends" }
+fun others(x: Int): String { cleanup<IllegalArgumentException>({ if (x > 0) return "block" }) { if (x > 1) return "end" }; return "others" }
 
 fun main() {
     for (count in 0..4) {
@@ -34,5 +37,6 @@ fun main() {
         attempt(count) { state() }
         attempt(count) { argument() }
         for (x in 1..2) { attempt(count) { besides(x) }; attempt(count) { owns(x) }; attempt(count) { both(x) }; attempt(count) { mixed(x) } }
+        for (x in 0..2) { attempt(count) { ends(x) }; attempt(count) { others(x) } }
     }
 }

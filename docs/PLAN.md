@@ -296,7 +296,7 @@ the declarations, describes each one to the rules and reports what they return.
 | 10 | `visibility`, which every part uses | 1,530 | yes |
 | 11 | `annotation`, `annotations`, `annotresolve`, `annottypeargs`, `typeannot`, `jvmannot` and smaller ones | 5,721 | yes |
 | 12 | `expect`, `expectmatch` | 2,308 | yes. `jsig` is gone: `javasignature` replaces it |
-| 13 | `imports`, `starimports`, `platformclass` | 1,345 | yes, but for the lookup of imported names, which is part of the inference |
+| 13 | `imports`, `starimports`, `platformclass` | 1,345 | yes |
 | 14 | `ctor`, `defaults`, `assign`, `companion`, `backingfield`, `richerrors`, `optin`, `declare`, `members`, `class`, `delegation`, `tailrec`, `declinfer`, `value` | 19,438 | in part: `ctor`, overriding, `defaults`, `assign`, `class`, `declare`, `members`, `declinfer`, `companion`, `backingfield`, `richerrors`, `tailrec`, `optin`, `value`, `delegation` |
 
 ### The checks that follow control flow
@@ -321,6 +321,22 @@ or more pull requests for each row.
 The other 117,000 lines resolve calls, types and expressions or belong to
 plugins. Calls and types are part of the new inference, step 2 above. The plugins
 move into packages of their own.
+
+### Names, references and the order of checking
+
+These are beside the inference. Functions that only the old inference uses wait
+for the new one.
+
+| Row | Files | Done |
+| --- | --- | --- |
+| 1 | `csr`, `refshape`, `refgiveway`, `plugin` | yes |
+| 2 | `toplevel`, `typedqual`, with the rest of `imports` and `starimports` | yes |
+| 3 | `warn_staticlhs`, `warn_lhsargs` | |
+| 4 | `intersect`, `warn_emptyinter` | |
+| 5 | `delegatewant`, `resolvemisc` | |
+| 6 | `argmap`, `errorrecv`, `samecapt`, `javaclass` | |
+| 7 | `pipeline`, `readiness`, `bodies`, `api` | |
+| 8 | `branches` | |
 
 ## Known gaps
 

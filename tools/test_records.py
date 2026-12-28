@@ -1,3 +1,4 @@
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -75,6 +76,9 @@ class Records(unittest.TestCase):
             for row in map(json.loads, file.read_text().splitlines()):
                 if "code" in row:
                     files = {name: data[start:start + size] for name, (_, start, size) in row["files"].items()}
+                    # Only these decide whether two files are the same.
+                    self.assertEqual({name: sha for name, (sha, *_) in row["files"].items()},
+                                     {name: hashlib.sha256(text.encode()).hexdigest() for name, text in files.items()})
                     found.append((str(row["code"]), row["out"], row["err"], files, row["id"]))
         return sorted(found, key=str)
 

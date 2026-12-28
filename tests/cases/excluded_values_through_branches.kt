@@ -53,6 +53,11 @@ fun nullable(b: Boolean?): String {
     if (b != null) print("not null ")
     return when (b) { false -> "false"; null -> "null" }
 }
+fun checked(b: Boolean, c: Boolean): String {
+    if (b == true) return "true"
+    if (c && b == false) print("checked ")
+    return when (b) { false -> "false" }
+}
 sealed interface I
 enum class One : I { X }
 enum class Two : I { X }
@@ -85,5 +90,6 @@ fun main() {
     for (c in listOf(true, false)) println(two(One.X, c) + " " + two(Two.X, c) + " " + assigned("a", c) + " " + assigned(null, c))
     for (e in E.entries) println(other(e))
     for (b in listOf(true, false, null)) println(nullable(b))
+    for (b in listOf(true, false)) println(checked(b, true) + " " + checked(b, false))
     for (n in listOf(null, 1, 7)) println(count(n))
 }

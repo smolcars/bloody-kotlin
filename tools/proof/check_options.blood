@@ -1,0 +1,597 @@
+/// Checks what the compiler's options do: messages, exit codes, warnings, profiles and paths.
+namespace check_options
+
+/// Options, the exit code and a part of the output. Without one there is no output.
+priv const OPTIONS: str = "tests/options.tsv"
+/// The longer programs.
+priv const PROGRAMS: str = "tests/fixtures/options"
+priv const LOST: str = "fun h(s: String) {\n    s?.length\n}\n"
+priv const TIMEOUT: u64 = 60_000_000_000
+
+/// Compiles in a folder of its own for each check, and collects what is different.
+struct Checks { compiler: str, root: str, library: str, repository: str, count: u64 = 0, folder: str = "", wrong: Vec<str> = [] }
+
+/// How a process ended, below 0 for a signal, and all that it printed.
+struct Ended { code: i64, output: str }
+
+/// A line of -features.
+struct Finding { file: str, place: str, severity: str, name: str }
+
+fn Finding.line(f: Finding) -> str { "${f.place.split(":")[0]} ${f.name}" }
+
+/// Makes the folder of the next check, with the sources in a.kt, b.kt and so on. Returns their names.
+fn Checks.sources(mut c: Checks, sources: [str]) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    c.count += 1
+    c.folder = std.path.join(c.root, "${c.count}")
+    std.sys.Fs.make_dir_all(c.folder)?
+    let names: Vec<str> = []
+    for i in 0..sources.len() {
+        let name = "${std.text.from_utf8_lossy([('a' + i).to_u8()])}.kt"
+        c.put(name, sources[i])?
+        names.push(name)
+    }
+    names
+}
+
+fn Checks.put(c: Checks, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.write_text(std.path.join(c.folder, name), text)? }
+
+fn Checks.has(c: Checks, name: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.path.join(c.folder, name)
+    std.sys.Fs.exists(file)? && std.sys.Fs.stat(file)?.kind == .File
+}
+
+fn Checks.program(c: Checks, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, work.Refused } { work.read("${c.repository}/$PROGRAMS/$name.kt")? }
+
+priv fn finished(command: std.sys.Command) -> Ended needs { std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    let limited = command.clone()
+    limited.timeout_ns = TIMEOUT
+    let done = std.sys.run_bytes(limited, 0)?
+    let code = match done.status {
+        .Code(n) => n.to_i64()
+        .Signal(n) => 0 - n.to_i64()
+        .Unknown => fail work.refuse("${command.program}: no exit code")
+    }
+    Ended { code: code, output: check_files.readable(done.stdout).concat(check_files.readable(done.stderr)) }
+}
+
+fn Checks.command(c: Checks, program: str, args: Vec<str>) -> Ended needs { std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    let command = std.sys.command(program)
+    std.sys.in_dir(mut command, c.folder)
+    command.args = args.clone()
+    finished(command)?
+}
+
+fn Checks.run(c: Checks, args: Vec<str>) -> Ended needs { std.sys.Process } fails { std.sys.IoError, work.Refused } { c.command(c.compiler, args)? }
+
+/// The same with one list of arguments behind the other.
+fn Checks.compile(c: Checks, options: Vec<str>, names: Vec<str>) -> Ended needs { std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    let args = options.clone()
+    args.append_cloned(["-d", "out"])
+    args.append_cloned(names)
+    c.run(args)?
+}
+
+/// A few lines of sh, for what Blood's child processes don't have. "$K" is the compiler.
+fn Checks.script(c: Checks, script: str) -> Ended needs { std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    c.command("/bin/sh", ["-c", "K='${c.compiler}'\n$script"])?
+}
+
+fn Checks.same(mut c: Checks, name: str, got: str, want: str) { if got != want { c.wrong.push("$name\n  got  $got\n  want $want\n") } }
+
+/// Whether the output has the parts in this order. Without any there has to be no output.
+fn Checks.says(mut c: Checks, name: str, ended: Ended, code: i64, parts: [str]) {
+    if ended.code == code && (if parts.is_empty() { ended.output.is_empty() } else { has_in_order(ended.output, parts) }) { return }
+    c.wrong.push("$name: exit ${ended.code}, output ${check_files.quoted(ended.output)}\n  want $code, ${check_files.quoted(std.text.join(parts.to_vec(), " ... "))}\n")
+}
+
+fn has_in_order(text: str, parts: [str]) -> bool {
+    let at = 0u64
+    for part in parts { at = (text.find_from(part, at) catch { NotFound => return false }) + part.len() }
+    true
+}
+
+/// What -features prints, without the mistakes in the syntax.
+fn findings(output: str) -> Vec<Finding> {
+    let found: Vec<Finding> = []
+    for line in lines.split(output) {
+        let f = line.split("\t")
+        if f.len() > 3 && f[3] != "SYNTAX" { found.push(Finding { file: f[0].clone(), place: f[1].clone(), severity: f[2].clone(), name: f[3].clone() }) }
+    }
+    found
+}
+
+/// Compares the exit code and what a program's findings show, in the order of the output.
+fn Checks.finds(mut c: Checks, name: str, sources: [str], options: Vec<str>, code: i64, want: [str], show: (Finding) -> Option<str>) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    let ended = c.features(sources, options)?
+    let shown: Vec<str> = []
+    for f in findings(ended.output) { if show(f) is .Some(text) { shown.push(text.clone()) } }
+    c.same(name, "${ended.code}: ${std.text.join(shown, ", ")}", "$code: ${std.text.join(want.to_vec(), ", ")}")
+}
+
+priv fn Checks.features(mut c: Checks, sources: [str], options: Vec<str>) -> Ended needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    let all: Vec<str> = ["-features"]
+    all.append_cloned(options)
+    let names = c.sources(sources)?
+    c.compile(all, names)?
+}
+
+priv fn class_path(entries: [str]) -> str { std.text.join(entries.to_vec(), if std.os.target() is .Windows { ";" } else { ":" }) }
+
+priv fn check_table(mut c: Checks) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    let one = ["fun f() = 1\n"]
+    for line in work.read("${c.repository}/$OPTIONS")?.lines() {
+        let columns = line.split("\t")
+        let args: Vec<str> = ["-no-jdk"]
+        for word in columns[0].split(" ") { if !word.is_empty() { args.push(word.clone()) } }
+        let code = std.num.parse_i64(columns[1]) catch { _ => fail work.refuse("$OPTIONS: $line") }
+        let names = c.sources(one)?
+        let ended = c.compile(args, names)?
+        let parts: Vec<str> = if columns[2].is_empty() { [] } else { [columns[2].replace("\\n", "\n")] }
+        c.says(columns[0], ended, code, parts)
+    }
+    let names = c.sources(one)?
+    let ended = c.compile(["-no-jdk", "-cpuprofile", "cpu", "-memprofile", "memory"], names)?
+    c.says("profiles", ended, 0, [])
+    for name in ["cpu", "memory"] {
+        let profile = std.compress.gzip.decompress(std.sys.Fs.read(std.path.join(c.folder, name))?, 1 << 30) catch { _ => fail work.refuse("the $name profile isn't compressed") }
+        c.same("$name profile", std.enc.hex_str(profile[0..6]), "0a0408011002")
+    }
+    let ended = c.run(["-version"])?
+    let words = ended.output.split(" ")
+    // Any version of Blood is right.
+    if words.len() > 3 && !words[3].is_empty() && std.bytes.of_str(words[3]).all({ b => b == '.' || (b >= '0' && b <= '9') }) { words[3] = "N" }
+    let system = match std.os.target() { .MacOs => "darwin", .Windows => "windows", _ => "linux" }
+    let machine = c.command("uname", ["-m"])?.output.trim()
+    let processor = match machine { "x86_64" => "amd64", "aarch64" => "arm64", _ => machine.clone() }
+    c.same("version", "${ended.code}: ${std.text.join(words, " ")}", "0: kc dev Blood N $system/$processor\n")
+}
+
+priv fn check_releases(mut c: Checks) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    let source = "fun f(c: java.util.SequencedCollection<Int>) = c.size\nfun g(l: java.util.ArrayList<Int>) = l.removeIf { it > 0 }\n"
+    let unknown = "unresolved or unsupported type: java.util.SequencedCollection"
+    let cases: Vec<(Vec<str>, i64, Vec<str>)> = [
+        ([], 0, []), (["-Xjdk-release=21"], 0, []), (["-Xjdk-release=17"], 1, ["a.kt:1:10: $unknown"]),
+        (["-Xjdk-release=1.8", "-jvm-target", "1.8"], 1, [unknown.clone()]),
+        (["-Xjdk-release=28"], 1, ["'-Xjdk-release=28' option is not supported by used JDK: "]),
+    ]
+    for (options, code, parts) in cases {
+        let names = c.sources([source.clone()])?
+        let ended = c.compile(options, names)?
+        c.says("release ${std.text.join(options, " ")}", ended, code, parts)
+    }
+    let java = std.sys.Fs.resolve(c.command("/bin/sh", ["-c", "command -v java"])?.output.trim())?
+    let jdk = std.path.parent(std.path.parent(java) ?? "") ?? ""
+    let names = c.sources([source])?
+    let ended = c.compile(["-jdk-home", jdk.clone(), "-Xjdk-release=28"], names)?
+    let after = ended.output.split("used JDK: ")
+    c.same("the JDK in the message", if after.len() > 1 { after[1].trim() } else { "" }, jdk)
+    let names = c.sources(["fun f() = 1\n"])?
+    let ended = c.compile(["-Xjdk-release=17"], names)?
+    c.says("class files of 17", ended, 0, [])
+    c.same("version of the class files", std.enc.hex_str(std.sys.Fs.read(std.path.join(c.folder, "out/AKt.class"))?[6..8]), "003d")
+}
+
+priv fn check_warnings(mut c: Checks) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    let text = "a.kt:1:21: warning: unnecessary non-null assertion"
+    let cases: Vec<(Vec<str>, i64, Vec<str>)> = [
+        ([], 0, [text.clone()]), (["-Werror"], 1, [text.clone(), "kc: warnings found and -Werror specified"]), (["-nowarn"], 0, []), (["-nowarn", "-Werror"], 0, []),
+        (["-Xrender-internal-diagnostic-names"], 0, ["a.kt:1:21: warning: [UNNECESSARY_NOT_NULL_ASSERTION] unnecessary non-null assertion"]),
+        (["-features"], 0, ["a.kt\t1:21\twarning\tUNNECESSARY_NOT_NULL_ASSERTION\t\tunnecessary"]),
+    ]
+    c.check_messages("warnings", "fun f(s: String) = s!!.length\n", cases)?
+    // kotlinc finds unreachable code only with its extra checks.
+    let text = "a.kt:3:5: warning: unreachable code"
+    let cases: Vec<(Vec<str>, i64, Vec<str>)> = [(["-Werror"], 0, []), (["-Wextra"], 0, [text.clone()]), (["-Wextra", "-Werror"], 1, [text.clone()])]
+    c.check_messages("extra", "fun f(): Int {\n    return 1\n    println()\n}\n", cases)?
+}
+
+/// Compiles a program with some options at a time.
+priv fn Checks.check_messages(mut c: Checks, what: str, source: str, cases: Vec<(Vec<str>, i64, Vec<str>)>) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    for (options, code, parts) in cases {
+        let all: Vec<str> = ["-no-jdk"]
+        all.append_cloned(options)
+        let names = c.sources([source.clone()])?
+        let ended = c.compile(all, names)?
+        c.says("$what ${std.text.join(options, " ")}", ended, code, parts)
+    }
+}
+
+/// The language feature is only for tests in kotlinc, which refuses it here. JetBrains' diagnostics suite has what it finds.
+priv fn check_captures(mut c: Checks) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    let feature = "-XXLanguage:+ReportEscapingCapturedVariable"
+    let functions = "-Xescaping-functions=-java.util.concurrent.Executor.execute,+Runner.run"
+    let source = c.program("captures")?
+    let cases: Vec<(Vec<str>, Vec<str>)> = [
+        (["-Wextra", feature.clone()], ["7", "12"]), (["-Wextra"], []), ([feature.clone()], []), (["-Wextra", feature.clone(), functions], ["19"]),
+    ]
+    for (options, want) in cases {
+        let all: Vec<str> = ["-cp", c.library.clone()]
+        all.append_cloned(options)
+        c.finds("captures ${std.text.join(options, " ")}", [source.clone()], all, 0, want, { f =>
+            if f.name == "ESCAPING_CAPTURED_VARIABLE" { .Some(f.place.split(":")[0].clone()) } else { .None }
+        })?
+    }
+}
+
+/// Programs with mistakes in their syntax. The parser goes on behind these, and the checks see what it could keep.
+priv fn check_recovery(mut c: Checks) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    let library: Vec<str> = ["-cp", c.library.clone()]
+    // The errors besides those of the syntax, by line, as kotlinc reports them.
+    let errors: Vec<(str, str, Vec<str>)> = [
+        ("type parameter list without '>'", "open class R<'T1> {\n    open fun f(p0: Int): T1 =\n        R<T1>().f(1)\n}\n",
+            ["2 UNRESOLVED_REFERENCE", "3 UNRESOLVED_REFERENCE", "3 UNRESOLVED_REFERENCE"]),
+        ("error after what is left out", "class B() {\n    private inner class C: super.@Q() {\n    }\n}\n", ["2 FUNCTION_DECLARATION_WITH_NO_NAME", "2 UNRESOLVED_REFERENCE"]),
+        ("selector missing after names",
+            "enum class E { A }\nfun g(s: String) {\n    val e = E.\n    val k = kotlin.collections.\n    val u = Unknown.\n    val l = s.\n}\n",
+            ["3 NO_COMPANION_OBJECT", "4 EXPRESSION_EXPECTED_PACKAGE_FOUND", "5 UNRESOLVED_REFERENCE"]),
+        ("accessor expected", "interface I { fun foo() }\nval o = data object : I {\n    override fun foo() {}\n}\n", ["2 UNRESOLVED_REFERENCE"]),
+        ("type after an argument", "fun h(x: Int) = x\nval t = h(c: Int)\n", ["2 UNRESOLVED_REFERENCE"]),
+        ("type arguments at the end of the file", "class W<V\n{\n    val n = N()\n    class N : W<", ["4 FINAL_SUPERTYPE", "4 SUPERTYPE_NOT_INITIALIZED"]),
+    ]
+    for (name, source, want) in errors {
+        c.finds_sorted(name, source, library, want, { f => f.severity == "error" })?
+    }
+    // Only the warnings, with their places.
+    let warnings: Vec<(str, Vec<str>, Vec<str>)> = [
+        ("lost statement",
+            ["fun g(x: Any, s: String) {\n    s?.length\n    x is Any\n    1 is Int\n    val y = if\n}\nfun h(x: Any, s: String) {\n    s?.length\n    x is Any\n}\n"],
+            ["a.kt:4:5 USELESS_IS_CHECK", "a.kt:8:8 RETURN_VALUE_NOT_USED", "a.kt:8:8 UNNECESSARY_SAFE_CALL", "a.kt:9:5 USELESS_IS_CHECK"]),
+        ("lost declaration", ["fun g(s: String) {\n    s?.length\n    1 is Int\n}\nval = 1\n"], ["a.kt:3:5 USELESS_IS_CHECK"]),
+        ("lost statement in another file", ["fun g() {\n    val y = 1 +\n}\n", LOST.clone()], ["b.kt:2:8 RETURN_VALUE_NOT_USED", "b.kt:2:8 UNNECESSARY_SAFE_CALL"]),
+        ("lost declaration in another file", ["val = 1\n", LOST.clone()], []),
+    ]
+    for (name, sources, want) in warnings {
+        c.finds(name, sources, [], 1, want, { f => if f.severity == "warning" { .Some("${f.file}:${f.place} ${f.name}") } else { .None } })?
+    }
+    let source = c.program("prefixes")?
+    c.finds("prefixes", [source], ["-Wextra", "-Xuse-fir-experimental-checkers"], 1, [
+        "3:4 REDUNDANT_INTERPOLATION_PREFIX", "5:5 NON_FINAL_MEMBER_IN_FINAL_CLASS", "8:5 REDUNDANT_INTERPOLATION_PREFIX", "9:5 REDUNDANT_INTERPOLATION_PREFIX",
+        "11:5 REDUNDANT_INTERPOLATION_PREFIX", "18:10 FINAL_UPPER_BOUND", "18:29 REDUNDANT_INTERPOLATION_PREFIX",
+    ], { f => if f.severity == "warning" { .Some("${f.place} ${f.name}") } else { .None } })?
+    // Kotlin 2.6 makes these type arguments errors.
+    let source = c.program("type_arguments")?
+    c.finds("type arguments", [source], library, 1, [
+        "16:3 TYPE_ARGUMENTS_NOT_ALLOWED_WARNING", "19:45 TYPE_ARGUMENTS_NOT_ALLOWED_WARNING", "19:60 WRONG_NUMBER_OF_TYPE_ARGUMENTS_IN_GET_CLASS_WARNING",
+        "22:6 TYPE_ARGUMENTS_NOT_ALLOWED_WARNING", "23:7 TYPE_ARGUMENTS_NOT_ALLOWED_WARNING", "24:6 TYPE_ARGUMENTS_NOT_ALLOWED_WARNING", "25:6 TYPE_ARGUMENTS_NOT_ALLOWED_WARNING",
+        "29:9 EXPLICIT_TYPE_ARGUMENTS_IN_PROPERTY_ACCESS_WARNING", "30:10 EXPLICIT_TYPE_ARGUMENTS_IN_PROPERTY_ACCESS_WARNING",
+        "31:7 EXPLICIT_TYPE_ARGUMENTS_IN_PROPERTY_ACCESS_WARNING", "32:6 EXPLICIT_TYPE_ARGUMENTS_IN_PROPERTY_ACCESS",
+    ], { f => .Some("${f.place} ${f.name}") })?
+    // What the raw tree keeps: a declaration in a destructuring, empty parentheses, a label without a name, `+=` without a value.
+    let source = c.program("kept")?
+    c.finds_sorted("kept", source, [], [
+        "10 UNRESOLVED_REFERENCE", "3 VARIABLE_WITH_NO_TYPE_NO_INITIALIZER", "6 UNRESOLVED_REFERENCE", "6 UNRESOLVED_REFERENCE", "8 REDUNDANT_RETURN",
+    ], { _ => true })?
+}
+
+/// Compares some of a program's findings by line, in the order of their texts.
+priv fn Checks.finds_sorted(mut c: Checks, name: str, source: str, options: Vec<str>, want: [str], counts: (Finding) -> bool) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    let ended = c.features([source.clone()], options)?
+    let shown: Vec<str> = []
+    for f in findings(ended.output) { if counts(f) { shown.push(f.line()) } }
+    shown.sort()
+    c.same(name, "${ended.code}: ${std.text.join(shown, ", ")}", "1: ${std.text.join(want.to_vec(), ", ")}")
+}
+
+/// -Xconsistent-data-class-copy-visibility, whose names, flags and errors are those of kotlinc.
+priv fn check_copies(mut c: Checks) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    let option = "-Xconsistent-data-class-copy-visibility"
+    let source = c.program("copies")?
+    let names = c.sources([source])?
+    let ended = c.compile([option.clone(), "-module-name", "catalog", "-cp", c.library.clone()], names)?
+    let said = [ended.output.contains(word) for word in ["ConsistentCopyVisibility", "redundant", "is exposed"]]
+    c.same("copies", "${ended.code} ${said[0]} ${said[1]} ${said[2]}", "0 true true false")
+    for (name, want) in [
+        ("Local", "public copy$$catalog"), ("Hidden", "private copy"), ("Exposed", "public copy"), ("Named", "public copy$$catalog"), ("Public", "public copy"),
+    ] {
+        let shown = c.command("javap", ["-p", "-cp", "out", "fields.$name"])?
+        if shown.code != 0 { fail work.refuse("javap: ${shown.output}") }
+        let methods: Vec<str> = []
+        for line in shown.output.lines() {
+            if !line.contains(" copy") || line.contains("$$default") { continue }
+            let words = line.split("(")[0].trim().split(" ")
+            methods.push("${words[0]} ${words[words.len() - 1]}")
+        }
+        c.same("copy method of $name", std.text.join(methods, ", "), want)
+    }
+    let path = class_path([c.library.clone(), std.path.join(c.folder, "out")])
+    let names = c.sources(["import fields.*\nfun use(a: Exposed, b: Public) = a.copy(x = b.copy().x)\n"])?
+    let ended = c.compile([option.clone(), "-cp", path.clone()], names)?
+    c.says("copies in another module", ended, 0, ["exposes the non-public primary constructor"])
+    for name in ["Local", "Hidden"] {
+        let names = c.sources(["import fields.*\nfun use(x: $name) = x.copy()\n"])?
+        let ended = c.compile([option.clone(), "-cp", path.clone()], names)?
+        c.same("copy of $name", "${ended.code} ${ended.output.contains("copy")} ${ended.output.contains("access")}", "1 true true")
+    }
+}
+
+/// The class files in the output folder, by their paths.
+priv fn Checks.classes(c: Checks) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } { class_files(std.path.join(c.folder, "out"))? }
+
+priv fn class_files(folder: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found: Vec<str> = []
+    if !std.sys.Fs.exists(folder)? { return found }
+    for e in std.fs_ops.walk_dir(folder)? { if !e.is_dir && e.path.ends_with(".class") { found.push(e.path[folder.len() + 1..].clone()) } }
+    found.sort()
+    found
+}
+
+/// What the compiler has of its own, which a library takes the place of.
+priv fn check_without_libraries(mut c: Checks) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    let names = c.sources(["class A {\n    constructor(x: Int)\n    constructor() : super()\n    constructor(s: String) : this(1)\n}\n"])?
+    let ended = c.compile(["-no-jdk"], names)?
+    c.says("constructors without a superclass or JDK", ended, 0, [])
+    // A lambda is a method of the class around it. Only the interfaces of functions are written, if no library has them.
+    let lambdas = "${c.repository}/tests/fixtures/testdata/run/lambdas.kt"
+    let own = "Button.class, Counter.class, Holder.class, LambdasKt.class"
+    let interfaces = std.text.join(["kc/jvm/functions/Function$n.class" for n in 0..4], ", ")
+    let cases: Vec<(Vec<str>, str)> = [([], "$own, $interfaces"), (["-cp", c.library.clone()], own)]
+    for (path, want) in cases {
+        let _ = c.sources([])?
+        let options: Vec<str> = ["-nowarn"]
+        options.append_cloned(path)
+        let ended = c.compile(options, [lambdas.clone()])?
+        let what = if path.is_empty() { "without a library" } else { "with the library" }
+        c.says("lambdas $what", ended, 0, [])
+        let found = std.text.join(c.classes()?, ", ")
+        c.same("classes of lambdas $what", found, want)
+    }
+    // As kotlinc, `require` and `TODO` are the library's if it has the file Standard.kt, even without Preconditions.kt.
+    let _ = c.sources([])?
+    c.put("Standard.kt", "package kotlin\n\npublic fun <R> runIt(block: () -> R): R = block()\n")?
+    let small = std.path.join(c.folder, "library")
+    let ended = c.run(["-Xallow-kotlin-package", "-module-name", "lib", "-d", small.clone(), "Standard.kt"])?
+    c.says("a small library", ended, 0, [])
+    let cases: Vec<(Vec<str>, str)> = [([], "1: 3:12 3:18 false"), (["-cp", small], "1: 2:5 3:12 true")]
+    for (path, want) in cases {
+        let names = c.sources(["fun f(x: Int): Int {\n    require(x > 0)\n    return check(x)\n}\nfun g(): Int = TODO()\n"])?
+        let ended = c.compile(path, names)?
+        let places: Vec<str> = []
+        for line in ended.output.lines() {
+            let parts = line.split(":")
+            if parts.len() > 3 && parts[0] == "a.kt" { places.push("${parts[1]}:${parts[2]}") }
+        }
+        c.same("assertions ${if path.is_empty() { "without a library" } else { "with a small library" }}",
+            "${ended.code}: ${std.text.join(places, " ")} ${ended.output.contains("unresolved")}", want)
+    }
+}
+
+/// A library without the classes of kotlin.reflect, whose types have the members that kotlinc has built in, and what is read only once.
+priv fn check_parts_of_a_library(mut c: Checks) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    let made = c.script("mkdir ../all && cd ../all && jar --extract --file '${c.library}' && rm kotlin/reflect/*.class && jar --create --no-manifest --no-compress --file ../small.jar .")?
+    if made.code != 0 { fail work.refuse("jar: ${made.output}") }
+    let small = std.path.join(c.root, "small.jar")
+    let source = c.program("reflection")?
+    c.finds("a library without reflection", [source], ["-cp", small], 1, [
+        "13 UNRESOLVED_REFERENCE", "15 UNRESOLVED_REFERENCE", "17 UNRESOLVED_REFERENCE", "18 CANNOT_INFER_PARAMETER_TYPE",
+    ], { f => .Some(f.line()) })?
+    let sources = ["fun f$i(s: String) = s.let { it.length }\n" for i in 0..16]
+    let names = c.sources(sources)?
+    let ended = c.compile(["-time", "-j", "8", "-cp", c.library.clone()], names)?
+    c.says("an inline function that all files call", ended, 0, ["(1 bodies of inline functions read"])
+}
+
+/// Two libraries with the same module name, as Gradle names modules after their folders, have one file each with the same path.
+priv fn check_modules(mut c: Checks) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    let entries: Vec<str> = [c.library.clone()]
+    for (package, word) in [("a", "hello"), ("b", "world")] {
+        let _ = c.sources(["package $package\n\nfun $word() = \"$word\"\n"])?
+        // Both have this one, which is one function to call and not two.
+        c.put("same.kt", "package l\n\nfun same() = 1\n")?
+        let ended = c.compile(["-module-name", "common", "-cp", c.library.clone()], ["a.kt", "same.kt"])?
+        c.says("library $package", ended, 0, [])
+        entries.push(std.path.join(c.folder, "out"))
+    }
+    let path = class_path(entries)
+    let names = c.sources(["import a.hello\nimport b.world\n\nfun main() {\n    println(hello() + \" \" + world() + l.same())\n}\n"])?
+    let ended = c.compile(["-cp", path.clone()], names)?
+    c.says("program", ended, 0, [])
+    let ran = c.command("java", ["-cp", class_path(["out", path]), "AKt"])?
+    c.same("what the program prints", "${ran.code}: ${ran.output}", "0: hello world1\n")
+}
+
+/// Names in backticks or in a class file that would put a class outside the output folder.
+priv fn check_outside(mut c: Checks) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    let sources: Vec<str> = [
+        "class `x/../../../evil` {}", "class A { class `/../../../evil` }", "object `x/../../../evil`", "interface `x/../../../evil`",
+        "fun f() { class `x/../../../evil` }", "enum class E { `x/../../../evil` { override fun toString() = \"\" } }",
+        "val x = object { fun `a/../../../../evil`() = { 1 } }", "class `..`", "class `.`", "class `/A`", "class `a//A`", "class `A/`", "class `a/../A`", "class `a\\b`",
+    ]
+    for name in ["..", "/A", "a//A", "A/", "a/../A"] { sources.push("@file:JvmName(\"$name\")\nfun f() {}") }
+    sources.push("@file:JvmName(\"a\\\\b\")\n@file:JvmMultifileClass\nfun f() {}")
+    for source in sources {
+        // Without the library the compiler doesn't check @JvmName. Then the class writer refuses it.
+        let paths: Vec<Vec<str>> = [[], ["-cp", c.library.clone()]]
+        for path in paths {
+            let args = path.clone()
+            args.append_cloned(["-d", "a/b/out"])
+            args.append_move(c.sources(["$source\n"])?)
+            let ended = c.run(args)?
+            c.same("exit code for $source", "${ended.code}", "1")
+            c.check_strays(source, "a/b/out")?
+        }
+        // A server creates the files of the classes that it expects before it has checked them.
+        let _ = c.sources(["$source\n"])?
+        let request = "[\"-d\", \"a/b/out\", \"a.kt\"]\n"
+        c.put("requests", "$request$request")?
+        let ended = c.script("\"$$K\" -serve < requests")?
+        // It ends after a class that it can't write.
+        let answers = ended.output.lines()
+        if answers.is_empty() { c.same("server's answers for $source", "none", "one or two") }
+        for answer in answers { c.same("server's code for $source", code_of(answer), "1") }
+        c.check_strays(source, "a/b/out")?
+    }
+    // A class copied from an inline function has the function's name in its own.
+    let (name, bad) = ("xQQQQQQQQQQQQQevilinl", "x/../../../../evilinl")
+    let names = c.sources(["package lib\n\n@JvmName(\"$name\")\ninline fun <reified T> make(): Any = object { override fun toString() = T::class.java.name }\n"])?
+    let ended = c.compile(["-module-name", "lib", "-cp", c.library.clone()], names)?
+    c.says("library", ended, 0, [])
+    let file = std.path.join(c.folder, "out/lib/AKt.class")
+    let data = std.sys.Fs.read(file)?
+    let places = replace_all(mut data, std.bytes.of_str(name), std.bytes.of_str(bad))
+    c.same("name in the library", "${places > 0}", "true")
+    std.sys.Fs.write(file, data)?
+    let path = class_path([std.path.join(c.folder, "out"), c.library.clone()])
+    let args: Vec<str> = ["-cp", path, "-d", "x/y/out"]
+    args.append_move(c.sources(["fun main() { println(lib.make<String>()) }\n"])?)
+    let ended = c.run(args)?
+    c.says("inline function with a bad name", ended, 1, ["isn't a valid JVM method name"])
+    c.check_strays("the inline function's", "x/y/out")?
+}
+
+/// Puts bytes in place of as many others, and returns how often.
+fn replace_all(mut data: Vec<u8>, old: [u8], new: [u8]) -> u64 {
+    let (at, count) = (0u64, 0u64)
+    while at + old.len() <= data.len() {
+        if data[at..at + old.len()] != old {
+            at += 1
+            continue
+        }
+        for i in 0..old.len() { data[at + i] = new[i] }
+        at += old.len()
+        count += 1
+    }
+    count
+}
+
+/// Such a class is in this check's folder, or in the one of all checks if its name goes up far enough.
+priv fn Checks.check_strays(mut c: Checks, name: str, out: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found = [f.clone() for f in class_files(c.folder)? if !f.starts_with("$out/")]
+    for f in class_files(c.root)? { if (std.path.file_name(f) ?? "").contains("evil") && !f.starts_with("${c.count}/") { found.push(f.clone()) } }
+    c.same("files outside the folder: $name", std.text.join(found, ", "), "")
+}
+
+/// Errors are in the order of the absolute paths, compared as UTF-16, also if some paths are relative and the shell came through a link.
+priv fn check_order(mut c: Checks) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    let names = ["a.kt", "b.kt", "x\\a.kt", "xZ.kt", "\u{1f600}.kt", "\u{ff21}.kt"]
+    let _ = c.sources([])?
+    for name in names { c.put(name, "private val wrong: Int = \"s\"\n")? }
+    let above = std.path.join(c.folder, "1/2/3/4/5/6/7/8/9")
+    std.sys.Fs.make_dir_all(above)?
+    std.sys.Fs.symlink(c.root, std.path.join(above, "link"))?
+    let given = ""
+    for i in 0..names.len() {
+        let at = names.len() - 1 - i
+        given.push(" '${if at % 2 == 1 { std.path.join("${c.count}", names[at]) } else { std.path.join(c.folder, names[at]) }}'")
+    }
+    let ended = c.script("cd -P '${c.root}'; exec env PWD='$above/link' \"$$K\" -no-jdk -d '${c.folder}/out'$given")?
+    let found: Vec<str> = []
+    for line in ended.output.lines() {
+        for name in names { if line.contains("/$name:1:") { found.push(name.clone()) } }
+    }
+    c.same("order of the errors in ${ended.output}", "${ended.code}: ${std.text.join(found, " ")}", "1: ${std.text.join(names.to_vec(), " ")}")
+}
+
+priv fn check_names(mut c: Checks) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    let _ = c.sources([])?
+    c.put("a b.kt", "fun main() {}\n")?
+    c.put("arguments", "-no-jdk\n-d \"the out\"\n\"a b.kt\"\n")?
+    let ended = c.run(["@arguments"])?
+    c.says("arguments in a file", ended, 0, [])
+    let is_there = c.has("the out/A_bKt.class")?
+    c.same("class of a name with a space", "$is_there", "true")
+    if !(std.os.target() is .Linux) { return }
+    // A name can have bytes that are not text.
+    let _ = c.sources(["class A\n", "val a = A()\n"])?
+    let odd = "O=$$(printf '\\377\\376 out')\n"
+    let ended = c.script("$odd\"$$K\" -no-jdk -d \"$$O\" a.kt && test -f \"$$O/A.class\"")?
+    c.says("odd output folder", ended, 0, [])
+    for path in ["-cp \"$$O\"", "--classpath \"$$O\"", "\"-cp=$$O\""] {
+        let ended = c.script("$odd\"$$K\" -no-jdk $path -d out b.kt")?
+        c.says("odd class path $path", ended, 0, [])
+    }
+}
+
+/// A field of a server's answer, as JSON.
+fn field(answer: str, name: str) -> str {
+    let value = std.json.decode<std.json.Value>(answer) catch { _ => return "no JSON" }
+    if value is .Object { keys, values } {
+        for i in 0..keys.len() { if keys[i] == name { return std.json.encode(values[i]) } }
+    }
+    ""
+}
+
+fn code_of(answer: str) -> str { field(answer, "code") }
+
+/// The answer to a mistake in the options, and the last one after a failure that isn't one of the program.
+priv fn check_server(mut c: Checks) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    let _ = c.sources(["fun f(): Int = 1\n", "val x: Int = \"s\"\n"])?
+    c.put("file", "")?
+    let start = "\"-no-jdk\", \"-features\", \"-d\""
+    let good = "[$start, \"out\", \"a.kt\"]"
+    c.put("requests", "$good\n$good\n[$start, \"out\", \"b.kt\"]\n[\"-bogus\"]\n[$start, \"file/out\", \"a.kt\"]\n$good\n")?
+    let ended = c.script("\"$$K\" -serve -libraries 0 < requests")?
+    let answers = ended.output.lines()
+    let codes = ["${code_of(a)}${if field(a, "exit") == "true" { " and the end" } else { "" }}" for a in answers]
+    c.same("codes of the answers", "${ended.code}: ${std.text.join(codes, ", ")}", "0: 0, 0, 1, 2, 1 and the end")
+    let parts = ["", "", "b.kt\\t1:12\\terror\\tINITIALIZER_TYPE_MISMATCH\\t\\ttype mismatch", "flag provided but not defined: -bogus", "not a directory"]
+    for i in 0..std.num.min(answers.len(), parts.len()) {
+        let out = field(answers[i], "out")
+        c.same("answer with \"${parts[i]}\"", "${if parts[i].is_empty() { out == "\"\"" } else { out.contains(parts[i]) }}", "true")
+    }
+    let is_there = c.has("out/AKt.class")?
+    c.same("class file after the failure", "$is_there", "true")
+    c.check_conversation()?
+    let ended = c.run(["-serve", "a.kt"])?
+    c.says("server with other arguments", ended, 2, ["usage: kc -serve [-libraries N]"])
+    let ended = c.run(["-serve", "-x"])?
+    c.says("server with an unknown option", ended, 2, ["flag provided but not defined: -x\nUsage of kc -serve:\n"])
+}
+
+/// A client waits for each answer before it writes the next request.
+priv fn Checks.check_conversation(mut c: Checks) needs { std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    let command = std.sys.command(c.compiler)
+    std.sys.arg(mut command, "-serve")
+    std.sys.in_dir(mut command, c.folder)
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions { stderr: .Inherit, ..std.sys.SpawnOptions.piped() })?
+    let codes: Vec<str> = []
+    let ended = {
+        errdefer std.sys.IoChild.abort(move child)
+        for request in ["[\"-bogus\"]\n", "[\"-module-name\", null, \"-bogus\"]\n", "null\n"] {
+            child.write_all(request)?
+            let line = std.bytes.Bytes.new()
+            while !line.view_of().ends_with("\n") { if child.read_stdout_within(mut line, TIMEOUT)? == 0 { break } }
+            codes.push(code_of(std.text.from_utf8_lossy(line.view_of())))
+        }
+        child.close_stdin()
+        child.wait_within(TIMEOUT)?
+    }
+    std.sys.IoChild.abort(move child)
+    c.same("answers one by one", std.text.join(codes, ", "), "2, 2, 2")
+    c.same("end of the server", "${ended is .Some(.Code(0))}", "true")
+}
+
+/// Check what the compiler's options do: messages, exit codes, warnings, profiles and paths.
+@derive(cli.Command)
+@cli.Command(name: "check-options")
+priv struct Options {
+    @cli.Command(value_name: "FILE", help: "Check this compiler instead of the one that was built")
+    compiler: Option<str>
+}
+
+pub fn main_(args: Vec<str>) -> u8 needs { work.System } fails { std.sys.IoError, work.Refused, cli.Usage } {
+    let options = cli.parse<Options>(args)?
+    let compiler = work.compiler(options.compiler)?
+    let folder = std.test.TempDir.new_in(std.path.join(work.folder()?, "tmp"), "options")?
+    defer std.test.TempDir.close_quiet(move folder)
+    let checks = Checks { compiler: compiler, root: std.sys.Fs.resolve(folder.path())?, library: work.library()?, repository: git.root()? }
+    check_table(mut checks)?
+    check_releases(mut checks)?
+    check_warnings(mut checks)?
+    check_captures(mut checks)?
+    check_recovery(mut checks)?
+    check_copies(mut checks)?
+    check_without_libraries(mut checks)?
+    check_parts_of_a_library(mut checks)?
+    check_modules(mut checks)?
+    check_outside(mut checks)?
+    check_order(mut checks)?
+    check_names(mut checks)?
+    check_server(mut checks)?
+    for difference in checks.wrong { std.sys.Stdio.write_out(difference)? }
+    if checks.wrong.is_empty() {
+        std.sys.Stdio.write_out("${checks.count} compiles did what their options say\n")?
+        return 0
+    }
+    std.sys.Stdio.eprintln("${checks.wrong.len()} checks of options failed")
+    1
+}

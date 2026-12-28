@@ -269,6 +269,17 @@ class B : A<String> {
     override fun k(): List<Missing> = null!!
     override val p: List<Missing> = null!!
 }
+abstract class C {
+    fun f(): List<Missing> = null!!
+    fun g(): Missing = null!!
+    val p: List<Missing> get() = null!!
+}
+interface D {
+    fun f(): List<Int>
+    fun g(): Int
+    val p: List<Int>
+}
+class E : C(), D
 fun main() {}
 
 // CASE: overrides in the lambda of a builder that don't fit

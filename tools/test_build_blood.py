@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 import build_blood
 
-from apps.artifacts import COMPILER, VERIFIER, fingerprint, lto_mode, sources, verified_origin
+from apps.artifacts import COMPILER, fingerprint, lto_mode, sources, verified_origin
 
 
 class BuildInputs(unittest.TestCase):
@@ -31,7 +31,7 @@ class BuildInputs(unittest.TestCase):
         return work
 
     @staticmethod
-    def _write_exec(path, text="built-binary"):
+    def _write_exec(path, text="built-binary with rt.stack_bytes"):
         path.write_text(text)
         path.chmod(0o755)
 
@@ -278,28 +278,29 @@ class BuildInputs(unittest.TestCase):
             build_blood.build(work, COMPILER)
         self.assertEqual(len(observed_pass_fds), 1)
 
-    def test_one_implementation(self):
-        compiler = sources(self.root, COMPILER)
-        verifier = sources(self.root, VERIFIER)
-        self.assertEqual(compiler.keys(), verifier.keys())
-        self.assertEqual([path.as_posix() for path in verifier if compiler[path] != verifier[path]],
-                         ["compiler/entry.blood"])
-        for name in ("workspace.blood", "compiler/check/resolve.blood", "rt/heap.blood"):
-            a, b = fingerprint(compiler), fingerprint(verifier)
+    def test_every_source_counts(self):
+        for name in ("workspace.blood", "compiler/entry.blood", "rt/heap.blood"):
+            before = fingerprint(sources(self.root))
             (self.root / name).write_text("changed")
-            self.assertNotEqual(a, fingerprint(compiler))
-            self.assertNotEqual(b, fingerprint(verifier))
+            self.assertNotEqual(before, fingerprint(sources(self.root)))
+
+    def test_names_of_functions_have_to_be_there(self):
+        def compile_(command, cwd, check, **kwargs):
+            self._write_exec(Path(command[command.index("-o") + 1]), "stripped")
+
+        with patch("subprocess.check_output", return_value="2.5.0\n"), self.assertRaisesRegex(ValueError, "no names"):
+            self.run_build(compile_)
 
     def test_rename_removal_and_links(self):
-        before = fingerprint(sources(self.root, COMPILER))
+        before = fingerprint(sources(self.root))
         file = self.root / "compiler/check/resolve.blood"
         renamed = file.rename(file.with_name("other.blood"))
-        self.assertNotEqual(before, fingerprint(sources(self.root, COMPILER)))
+        self.assertNotEqual(before, fingerprint(sources(self.root)))
         renamed.unlink()
-        self.assertNotEqual(before, fingerprint(sources(self.root, COMPILER)))
+        self.assertNotEqual(before, fingerprint(sources(self.root)))
         file.symlink_to(self.root / "workspace.blood")
         with self.assertRaises(ValueError):
-            sources(self.root, COMPILER)
+            sources(self.root)
 
     def test_lto_mode_controls_build_receipt_stamp_and_blood_cache_isolation(self):
         work = self._prepare_work()

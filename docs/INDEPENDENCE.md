@@ -33,7 +33,7 @@ remain in history.
 | Server protocol | [protocol](../compiler/protocol) reads and writes JSON lines. |
 | Profiles | [profile](../compiler/profile) writes CPU and memory profiles. |
 | Memory and host operations | [rt](../rt) implements handles, threads, and the texts, tables and rows of the arena. |
-| Tests | Native tests live in `*_tests.blood` beside the code. [Programs](../tests/cases) are judged by JetBrains' compiler. [kotlin_suites.py](../tools/kotlin_suites.py) runs Kotlin's own test data, which [kotlin_tests.py](../tools/kotlin_tests.py) reads. |
+| Tests | Native tests live in `*_tests.blood` beside the code. [Programs](../tests/cases) are judged by JetBrains' compiler. [kotlin_suites](../tools/proof/kotlin_suites.blood) runs Kotlin's own test data, which [kotlin_cases](../tools/proof/kotlin_cases.blood) reads. |
 
 `proof build`, one of the [tools in Blood](#tools-in-blood), keeps Blood's
 database in the work folder, so the next build of the same checkout
@@ -51,12 +51,12 @@ compiler process for each compile; conformance checks use `-serve`. Test the
 long-running server separately with the [server checks](RUNTIME.md#server-checks).
 
 For a new Kotlin bug, reduce it to a small program and add it to
-[tests/cases](../tests/cases) before the fix. `python3 tools/compare_cases.py NAME`
+[tests/cases](../tests/cases) before the fix. `proof compare-cases NAME`
 compiles it with JetBrains 2.5.0 and with ours and compares what both
 programs print. A case can hold several files, a library, a compiler plugin
 or code that both must reject or print the same warnings for. A file can also
 hold several small cases, as for the errors of a plugin. The
-[runner](../tools/compare_cases.py) describes the format. A library is built and used with every mix of the two
+[runner](../tools/proof/compare_cases.blood) describes the format. A library is built and used with every mix of the two
 compilers. For behavior of the command itself, add a failing check to
 [check_options.blood](../tools/proof/check_options.blood) or, for files,
 [check_files.blood](../tools/proof/check_files.blood). Run it again after the fix.
@@ -107,16 +107,15 @@ variables above set:
 blood test --skip-tag optimized
 blood test --release --tag optimized
 blood check
-python3 -m unittest discover -s tools
 python3 -m unittest discover -s tools/apps
 (cd tools/proof && blood check && blood test && blood build -o "$BLOODY_KOTLIN_WORK/bin/proof")
 export PATH="$BLOODY_KOTLIN_WORK/bin:$PATH"
 proof check-sources
 proof build
-python3 tools/compare_cases.py
-python3 tools/compare_programs.py
-python3 tools/compare_generated.py
-python3 tools/compare_kotlin.py "${KOTLIN_SOURCE:?}"
+proof compare-cases
+proof compare-programs
+proof compare-generated
+proof compare-kotlin "${KOTLIN_SOURCE:?}"
 proof check-files
 proof check-options
 proof check-same
@@ -149,16 +148,16 @@ The report comes from `proof compare-records OLD NEW`, one of the [tools in Bloo
 A record is kept for 14 days under the name of the compiler's sources, so a
 commit is only built and run once.
 
-[compare_programs.py](../tools/compare_programs.py) compiles the programs in
+[proof compare-programs](../tools/proof/compare_programs.blood) compiles the programs in
 [testdata](../tests/fixtures/testdata), of which kotlinc made the outputs once:
 those that print something, those with errors, libraries that either compiler
 made for a program of the other, and warnings about Java's annotations. Others
 use the plugins, and for Compose the members of our classes have to be those
 of kotlinc's. Name a
 kind or the start of a program's name to run only those, as in
-`python3 tools/compare_programs.py klib errors/smart`.
+`proof compare-programs klib errors/smart`.
 
-[compare_generated.py](../tools/compare_generated.py) writes 3,000 random
+[compare_generated](../tools/proof/compare_generated.blood) writes 3,000 random
 statements from a fixed seed, about number literals, branches, overloads and
 lambdas, and 400 trees of branches alone. It also nests thirty kinds of call
 22 deep to find calls that take exponential time. Both compilers must accept the same statements and the
@@ -169,7 +168,7 @@ search further than CI does, against a build from before the change. This
 takes about seven minutes:
 
 ```sh
-python3 tools/compare_generated.py --seed 2 --count 20000 --trees 4000 --base OLD_COMPILER
+proof compare-generated --seed 2 --count 20000 --trees 4000 --base OLD_COMPILER
 ```
 
 Run `blood lint` separately and inspect all warnings. `blood test -k TEXT` runs

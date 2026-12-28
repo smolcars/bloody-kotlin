@@ -80,7 +80,7 @@ class PassesOn(h: ImplementsHidden) : HiddenLater by h
 interface HidesIt : Shown { @Deprecated("", level = DeprecationLevel.HIDDEN) override val x: Int }
 abstract class ShownBeforeHidden : Shown, HidesIt
 class IsShown : ShownBeforeHidden() { override val x = 8 }
-open class Inferred { open val top = Overrides().top }
+open class Inferred { open val top get() = Overrides().top }
 class Overrides : Inferred() { @Deprecated("", level = DeprecationLevel.HIDDEN) override val top: String = "hidden" }
 val Overrides.top: String get() = "extension"
 

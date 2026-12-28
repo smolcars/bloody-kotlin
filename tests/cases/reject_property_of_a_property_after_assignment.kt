@@ -1,4 +1,4 @@
-// REJECT: unsafe call on a receiver of nullable type
+// REJECT: only safe (?.) or non-null asserted (!!.) calls are allowed on a nullable receiver of type L?
 // The assignment to `n` ends the smart cast of `n.next.next` too, also where it is one of several paths.
 class L(val next: L?, val v: Any)
 fun afterIf(a: L, c: Boolean): Any {

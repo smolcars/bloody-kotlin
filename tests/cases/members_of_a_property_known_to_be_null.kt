@@ -13,4 +13,7 @@ fun t(b: Box?): String = if (b?.v == null) b?.v.toString() else ""
 fun u(b: Box?): A = if (b?.v == null) b?.v ?: A() else A()
 fun v(b: Box): Any? { if (b.v == null) { var x = b.v; x = A(); return x.name() }; return 0 }
 fun w(b: Box): String { if (b.v == null) return (b.v ?: A()).name(); return "z" }
-fun main() { val b = Box(null, null, null); println(listOf(g(b), i(b), k(b), l(b), o(b), q(b), r(b), s(b), t(b), u(b).name(), v(b), w(b))) }
+class Generic<T>(val v: T?)
+fun ofGeneric(b: Generic<String>): Int? = if (b.v == null) b.v?.length else 1
+fun ofPath(b: Generic<Box>): Int? = if (b.v != null && b.v.s == null) b.v.s?.length else 1
+fun main() { val b = Box(null, null, null); println(listOf(g(b), i(b), k(b), l(b), o(b), q(b), r(b), s(b), t(b), u(b).name(), v(b), w(b), ofGeneric(Generic(null)), ofPath(Generic(b)))) }

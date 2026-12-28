@@ -5,6 +5,11 @@ open class A(val n: String) {
     val p get() = object : A("p of $n") { fun more() = n }
     fun h() = object : A("h of $n") { fun more() = "more: $n" }.more()
 }
+open class Copied(val n: Int) {
+    open fun copy() = object : Copied(n + 1) { override fun copy(): Copied = this }
+    open val next get() = object : Copied(n + 1) { override val next: Copied = this }
+    open infix fun plus(o: Int) = object : Copied(n + o) { override fun plus(o: Int) = n * o; val sum = this plus 3 }.sum
+}
 interface I {
     fun other() = object : I { override fun name() = "other of " + this@I.name() }
     fun twice() = other().other().name()
@@ -24,6 +29,9 @@ fun main() {
     println(object : Node<Int>(1) { override fun next(): Node<Int>? = null }.with(2).with(3).all())
     open class L(val n: Int) { fun f() = object : L(n + 1) {}; fun g() = f().f().n }
     println(L(1).g())
+    println(Copied(1).copy().copy().n)
+    println(Copied(1).next.next.n)
+    println(Copied(1) plus 4)
 }
 
 // CASE: clashes in object expressions and local classes
@@ -63,3 +71,34 @@ abstract class A {
     open fun o() = object : A() { override fun a() = 1; override fun o() = 1 }
 }
 fun main() {}
+
+// CASE: inherited properties of different types with several implementations
+// NAMES:
+interface I { val p: Int get() = 1 }
+interface J { val p: String get() = "" }
+interface K { val p: Any get() = 1 }
+interface V { var p: Any get() = 1; set(v) {} }
+abstract class A { val p = "" }
+class C1 : A(), I
+class C2 : A(), K
+class C3 : I, J
+class C4 : I, K
+class C5 : K, V
+class C6 : I, V
+abstract class C7 : A(), I
+interface C8 : I, J
+val o = object : A(), I {}
+fun main() {}
+
+// CASE: an object expression of a class in another file
+// FILE: Main.kt
+fun name() = Shape("a").bigger().n
+fun main() {
+    println(name())
+    println(Shape("b").both().n)
+}
+// FILE: Shape.kt
+open class Shape(val n: String) {
+    open fun bigger() = object : Shape("big $n") { override fun bigger(): Shape = this }
+    fun both() = object : Shape(name() + bigger().n) {}
+}

@@ -90,7 +90,7 @@ each part has one owner:
 | Runtime: `rt`, `parallel`, the server | 12,500 | Now. Its first step also removes 20,000 lines of bookkeeping from the other packages. |
 | Tables and type numbers: `gen`, `typeid` | 18,700 | Now |
 | Library packages: the small ones, `kmeta`, `classfile`, `classpath`, `javasrc`, `types`, `driver`, `cmd` | 53,000 | Now, from the leaves up |
-| Plugins: Compose, serialization, Metro | 17,000 | Now, in this order, each into a [package of its own](../compiler/plugins). Parcelize is done. |
+| Plugins: serialization, Metro | 13,800 | Now, in this order, each into a [package of its own](../compiler/plugins). Parcelize and Compose are done. |
 | Test tools: `bench/inference`, `harness`, `inspect`, `classfile_test` | 5,000 | Now, after a shared proof in CI |
 | Syntax tree: `syntax`, `psi`, `lower` | 28,000 | After the switch to one parser |
 | Checks of declarations in `check` | 47,000 | After the open fixes |
@@ -142,12 +142,10 @@ package. CI fails when a package gets more of them, unless others lose as many.
    - [ ] The enum itself, 8 bytes, replaces it. The type numbers of nodes go.
 5. [ ] Turn the package variables into Blood constants. That removes the
    startup data. The heap's layout depends on it.
-   - [x] The checker's name tables. `pclaRefs` goes with the code that uses it.
-   - [ ] The tables of the other packages. Those of `syntax` and `inline` are left
-     until others are done with that code.
+   - [x] The name tables of the checker and the other packages
    - [x] Error values. They are numbers now, no objects ([known.blood](../compiler/failures/known.blood)).
    - [x] Small objects and lists: annotation sites, number tables, system messages, the names a `@Suppress` may give
-   - [ ] The constants of `types.Type`, such as `types.IntType`
+   - [x] The constants of `types.Type`, such as `types.IntType`
    - [ ] The lists of types that can be compared and hashed
    - [ ] Reflection over trees, and the type table
 6. [ ] Remove the type numbers that then have no use.
@@ -272,12 +270,12 @@ the declarations, describes each one to the rules and reports what they return.
 | 2 | `modifiers`, `javaredecl` | 788 | yes |
 | 3 | `expectequals`, `expectignore`, `expectdefaults`, `expectannot` | 2,125 | yes |
 | 4 | `jvmclash`, `jvmsig`, `versionoverload` | 2,008 | yes |
-| 5 | `overloads` | 1,222 | |
-| 6 | `classrules`, `operatorof`, `initorder`, `repeatable`, `annottarget`, `annotambig` | 1,479 | |
-| 7 | `inherited`, `inheritedprop`, `strict_equals`, `delegationself`, `delegationgeneric` | 2,590 | |
-| 8 | `inlinechecks`, `inlinevisible`, `inline` | 2,611 | |
-| 9 | `variance`, `bounds`, `typeparams` | 1,615 | |
-| 10 | `visibility`, which every part uses | 1,530 | |
+| 5 | `overloads` | 1,222 | yes |
+| 6 | `classrules`, `operatorof`, `initorder`, `repeatable`, `annottarget`, `annotambig` | 1,479 | yes |
+| 7 | `inherited`, `inheritedprop`, `strict_equals`, `delegationself`, `delegationgeneric` | 2,590 | yes |
+| 8 | `inlinechecks`, `inlinevisible`, `inline` | 2,611 | yes |
+| 9 | `variance`, `bounds`, `typeparams` | 1,615 | but `variance` |
+| 10 | `visibility`, which every part uses | 1,530 | yes |
 | 11 | `annotation`, `annotations`, `annotresolve`, `annottypeargs`, `typeannot`, `jvmannot` and smaller ones | 5,721 | |
 | 12 | `expect`, `expectmatch` | 2,308 | yes. `jsig` moves with the reading of library classes |
 | 13 | `imports`, `starimports`, `platformclass` | 1,345 | yes, but for the lookup of imported names, which is part of the inference |
@@ -584,6 +582,7 @@ that returns one. None has a fix planned yet.
 - An unresolved label is reported at the `return` or `this` before it.
 - An operator on an element whose type needs an opt-in, as in `a[0]++`, is
   reported at the `[`, where JetBrains' has the start of `a`.
+- `@JvmRecord data class R(var y: Int)`: the error is at `y`, not at `var`.
 
 **Missing warnings**
 

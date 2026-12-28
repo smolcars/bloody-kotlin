@@ -227,6 +227,10 @@ that returns one. None has a fix planned yet.
   `object { private val n = 2; fun go(): Int { val f = { n }; return f() + b() } }`
   for a `crossinline b: () -> Int`. The copy of the object has no accessor for
   `n`, so the call fails with a `NoSuchMethodError`.
+- A friend module's call of an `internal inline` function that returns a lambda of a
+  `private inline` one: `private inline fun f(n: Int): () -> Int = { n + 1 }` and
+  `internal inline fun g(n: Int) = f(n)`. Ours uses the library's class for the lambda,
+  which only its package sees, so `g(1)` ends in an `IllegalAccessError`.
 - A library's inner class with a `vararg` of unsigned numbers in its constructor
   ends in a `ClassFormatError`.
 - Two classes whose names differ only in case overwrite each other on a disk that

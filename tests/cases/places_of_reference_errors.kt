@@ -184,8 +184,8 @@ fun main() {}
 
 // CASE: references that find nothing as values of other expressions
 // NAMES:
-// ONLY JETBRAINS: Main.kt:16:5: UNRESOLVED_REFERENCE
-// OTHER COLUMNS: Main.kt:11:9
+// ONLY JETBRAINS: Main.kt:14:5: UNRESOLVED_REFERENCE
+// OTHER COLUMNS: Main.kt:9:9
 fun over(x: String) {}
 fun over(x: Int) {}
 fun <T> single(x: T): T = x
@@ -210,9 +210,9 @@ fun main() {}
 
 // CASE: calls of references that aren't known
 // NAMES:
-// ONLY OURS: Main.kt:8:5: TOO_MANY_ARGUMENTS
-// ONLY JETBRAINS: Main.kt:8:7: CANNOT_INFER_PARAMETER_TYPE
-// OTHER COLUMNS: Main.kt:8:12
+// ONLY OURS: Main.kt:5:5: TOO_MANY_ARGUMENTS
+// ONLY JETBRAINS: Main.kt:5:7: CANNOT_INFER_PARAMETER_TYPE
+// OTHER COLUMNS: Main.kt:5:12
 fun <T> T.b(): Int = 10
 fun f() {
     5.(::b)().inv()

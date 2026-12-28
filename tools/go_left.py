@@ -14,8 +14,10 @@ import sys
 import tarfile
 
 ROOT = Path(__file__).resolve().parent.parent
-PATTERNS = {"rt.Go": r"rt\.Go\b", "rt.Iface": r"rt\.Iface\b", "rt.Func": r"rt\.Func\b", "rt.Str": r"rt\.Str\b",
-            "rt.Slice": r"rt\.Slice\b", "rt.Map": r"rt\.Map\b", "gc_*": r"(?:rt\.)?gc_\w+", "gen.*": r"gen\.\w+", "typeid.*": r"typeid\.\w+"}
+# A field is one of a record whose fields are read and written one by one, at their offsets. Wrapping
+# arithmetic marks a function as translated: Go's integers wrap, and Blood's stop the program.
+PATTERNS = {"Fields": r"(?:rt\.)?(?:first|after)_field\b", "Wrapping": r"@overflow\(wrap\)", "rt.Iface": r"rt\.Iface\b",
+            "rt.Func": r"rt\.Func\b", "gen.*": r"gen\.\w+", "typeid.*": r"typeid\.\w+"}
 USE = re.compile("|".join(rf"(?<![\w.])({pattern})" for pattern in PATTERNS.values()))
 FOLDERS = ("compiler", "rt")
 

@@ -115,6 +115,57 @@ These trees keep the old rules alive, such as `ownLits` and `unhintLits` in
 `literals.blood`. `tests/cases/literals_beside_a_generic_call.kt` fails without
 them. They can go when calls and lambdas move over.
 
+## Plan for builder inference
+
+A lambda such as the one of `buildList { add(1) }` is checked while a type variable in its
+parameters or receiver isn't solved yet. K2 calls this PCLA. It is not in the engine yet.
+This is how it should fit in. The K2 names are in `ConstraintSystemCompleter.kt` and
+`FirPCLAInferenceSession.kt`.
+
+**In `completion.blood`**
+
+- `Step` gets a case for it, say `Builder { i }`. `System.complete` returns it where its loop
+  now breaks because no variable is ready (K2's stage 7, `tryToCompleteWithPCLA`): for the
+  first waiting lambda, not a reference, whose `inputs` still mention an unsolved variable.
+  That is after `next_known`, `revise`, `next_input`, `next_open` and `next_ready` and before
+  `fail_unknown`. A partial completion never returns it.
+- `Extent` gets a third case for a call in such a body that uses a variable from outside
+  (`PCLA_POSTPONED_CALL`). Like `Full` it asks for the body of every lambda. Unlike `Full` it
+  settles no fork and reports no variable as unknown. `extent == .Full` is compared in several
+  places, so each needs a decision. A `match` finds them.
+
+**In `lambdas.blood`**
+
+- `Solver.next_stop` in `calls.blood` hands the lambda to `Solver.pause`, as it does for a
+  `Body`. `settle_inputs` must then leave the unsolved variables in place, and
+  `check_unwritten` must not refuse them. The comment of `Solver.inputs` promises final types,
+  which no longer holds.
+- `Solver.next_body` stays the only way to ask for a body. The caller has to know that the
+  types are open, so it needs a question such as `Solver.is_builder(lambda)`.
+- A call in the body that uses an outer variable stays unsolved. The paused call keeps a list
+  of them, and `Solver.add_unsolved` has to visit it, so that their variables and lambdas take
+  part when `Solver.answer` goes on. `Solver.finish_lambda` finishes them.
+- A call that uses no outer variable is solved on its own as today
+  (`mightBeAnalyzedAndCompletedIndependently`).
+- `System.set_aside` hides the faults and forks of the outer call from the body. Check whether
+  that is still right for forks when the body adds to the outer variables.
+- Member access on a value whose type is a variable needs a type at once. K2 solves the
+  variable then with what it knows and adds that as an equality
+  (`getAndSemiFixCurrentResultIfTypeVariable`). This needs a function of its own that can also
+  answer that nothing is known.
+
+**What doesn't change**
+
+- A body is checked once. Its types may mention variables until the outer call is done, and
+  are then replaced, not inferred again.
+- A trial undoes everything, also what a body added to the outer variables.
+- Until the checker asks for it, the engine alone uses this. The checker keeps its own builder
+  inference (`stubInference` in `compiler/check`) and never sees an open type. The step that
+  connects it converts such types in `infertypes.blood`.
+
+The tests belong in `lambdas_tests.blood`, in the notation used there. kotlinc 2.5.0 decides
+what is right, not its source, which can be of another version.
+
 ## Left out for now
 
 Lambdas whose parameters only the body determines, as in `buildList { add(1) }`.
@@ -159,6 +210,48 @@ code.
   the body doesn't use `x` and could run.
 - `f { if (c) return@f; return@f first(empty()) }` can choose between a `() -> Int` and
   a `() -> Unit?`. The engine refuses it, see the list below.
+
+## Known bugs by step
+
+Calls move to the new inference in this order: 1 generic calls without lambdas or
+references, with operators on literals, 2 overloads, 3 callable references, 4 lambdas,
+5 overloads that a lambda decides, 6 builder inference, 7 the rest of the old inference goes.
+Each bug belongs to the last step it needs. A step's pull request says what became of its bugs.
+
+**`tests/generated/known.tsv`**, 70 programs. They were 69 when the engine was first compared
+with them. Of the 68 that could be, 41 stayed wrong until calls are solved in the same
+system. The switch for branches changed the list a little since.
+
+| Step | Programs | Which |
+| --- | --- | --- |
+| 1 | 6 | Only calls of functions with one candidate: `listOf`, `log`, `id`, `larger` |
+| 2 | 15 | An overload, `in`, an index or `+=` takes the call, as in `a(id(idn(-3) ?: 0))` or `it += id(-3)`. Also the slow one, "extension with a branch" |
+| 4 | 46 | A lambda is in the argument: `run`, `both`, `keyed`, `either`, `getOrElse` and the like |
+| 6 | 3 | `buildList` |
+
+In a few of them kotlinc's program throws a `ClassCastException`, as in
+`val x = larger(1, 1u)`. Decide in the step whether to follow it.
+
+**"Still wrong with the old checker's part"** below has 9 causes from the random trees and
+what was found since. Its last column names the step.
+
+**From programs written without knowing the compiler.** Both this compiler and the one before
+the new inference refuse them, and kotlinc accepts them. The steps are guesses until a small
+program shows the cause.
+
+| Step | Program |
+| --- | --- |
+| 1 | `e.wrap(t)` for a `fun <T, S : T?> Expr<in S>.wrap(v: T)` and an `e: Expr<Id<T>>` |
+| 1 or 4 | `with(o) { c.with(other) }` for an `o: Over<*>` |
+| 2 | `row[column] = 5` with a `set(Column<S>, S)` and a `set(Column<T>, E)` for an `E : Expression<S>`: ambiguous here |
+| 2 | `tag(type.kotlin)` for a `type: Class<out T>` and a `tag(KClass<T>)` |
+| 2 | `compare(a, b)` with a `compare(String, String)` in the companion and a member that takes a `T` |
+| 2 | `if (this is String) run(n) as V` with extensions `run` of `String`, `List` and `Map` |
+| 3 | `Comparator.comparing(Ep::published).thenComparing(Ep::added)` |
+| 3 | `listOf(Color::red, Color::green)` where Java overloads `red` |
+| 4 | `.then(comparator(names(), { it.size }, { it.time }))` |
+| 4 | `item?.let { with(it) { session.onClick() } }` for an `onClick: Session.() -> Unit` |
+| 5 | `debounce { if (it.isEmpty()) 0 else 300 }`, which has `@OverloadResolutionByLambdaReturnType` |
 
 ## Has to work before calls are connected
 

@@ -1,0 +1,124 @@
+/// Annotations in Kotlin metadata, and what some of them say of a declaration.
+namespace codegen
+
+/// Whether a declaration has annotations at a place that class files keep.
+fn annotated(all: rt.Slice<syntax.Annotation>, place: codegen.Placement) -> bool needs { arena.Memory } {
+    for a in annotation_ptrs(all) {
+        if !a.Class().is_nil() && !a.Implicit() && place.places(a, a.Class()) { return true }
+    }
+    false
+}
+
+/// Annotations of a type or type parameter that its metadata says in other
+/// ways.
+priv const TYPE_MARKERS: [str; 5] = [
+    "kotlin/ExtensionFunctionType", "androidx/compose/runtime/Composable", "kotlin/ContextFunctionTypeParams", "kotlin/internal/NoInfer",
+    "kotlin/internal/OnlyInputTypes",
+]
+
+/// The annotations written on a type, `@A T`, that class files keep.
+fn type_annotations(mut d: metadata.Declarations, all: rt.Slice<syntax.Annotation>) -> Vec<metadata.Annotation> needs { arena.Memory } {
+    let out: Vec<metadata.Annotation> = []
+    for a in annotation_ptrs(all) {
+        if a.Class().is_nil() || a.Target().len() > 0 || a.Class().Retention() == types.RetentionSource { continue }
+        let class = a.Class().Name().raw()
+        if TYPE_MARKERS.any({ marker => class.eq(marker) }) { continue }
+        out.push(annotation(mut d, codegen.annotationOf(a)))
+    }
+    out
+}
+
+/// An annotation as metadata has it.
+fn annotation(mut d: metadata.Declarations, a: classfile.Annotation) -> metadata.Annotation needs { arena.Memory } {
+    let args = [metadata.AnnotationArg { name: d.texts.add(arg.Name.raw()), value: annotation_value(mut d, arg.Value) } for arg in a.Values.view()]
+    metadata.Annotation { class: d.texts.add(descriptor_id(a.Type.raw())), args: arena.place(mut d.annotation_args, args) }
+}
+
+priv fn annotation_value(mut d: metadata.Declarations, v: classfile.ElementValue) -> metadata.Value needs { arena.Memory } {
+    match v.Tag {
+        'B' => .Whole(.Byte, whole_value(v))
+        'C' => .Whole(.Char, whole_value(v))
+        'S' => .Whole(.Short, whole_value(v))
+        'I' => .Whole(.Int, whole_value(v))
+        'J' => .Whole(.Long, whole_value(v))
+        'Z' => .Whole(.Boolean, whole_value(v))
+        'F' => .Float(float_value(v))
+        'D' => .Double(float_value(v))
+        's' => .Text(d.texts.add(text_value(v)))
+        'c' => .Class(d.texts.add(descriptor_id(v.Class.raw())))
+        'e' => .Entry { class: d.texts.add(descriptor_id(v.Enum[0].raw())), name: d.texts.add(v.Enum[1].raw()) }
+        '@' => {
+            let nested = annotation(mut d, v.Ann.get_())
+            .Annotation(.Some(arena.add(mut d.annotations, nested)))
+        }
+        _ => {
+            let elements = [annotation_value(mut d, e) for e in v.Elems.view()]
+            .Array(arena.place(mut d.values, elements))
+        }
+    }
+}
+
+/// The versions that a declaration needs by its
+/// `@kotlin.internal.RequireKotlin`s. kotlinc leaves out one whose version
+/// isn't `major.minor` or `major.minor.patch`.
+fn requirements(mut d: metadata.Declarations, all: rt.Slice<syntax.Annotation>) -> arena.List<metadata.Requirement> needs { arena.Memory } {
+    let out: Vec<metadata.Requirement> = []
+    for a in annotation_ptrs(all) {
+        if a.Source().is_nil() || !a.Source().Name().is("kotlin/internal/RequireKotlin") || a.Target().len() > 0 { continue }
+        if requirement(mut d, a) is .Some(needed) { out.push(needed) }
+    }
+    arena.place(mut d.requirements, out)
+}
+
+priv fn requirement(mut d: metadata.Declarations, a: syntax.AnnotationPtr) -> Option<metadata.Requirement> needs { arena.Memory } {
+    let out: Option<metadata.Requirement> = .None
+    let rest = metadata.Requirement {}
+    for arg in a.Values().view() {
+        let elements = arg.Elems.view()
+        if arg.Array || elements.len() != 1 { continue }
+        let value = codegen.elementOf(arg.Type, elements[0])
+        match arg.Name.to_str() {
+            "version" => out = required_version(text_value(value))
+            "message" => rest.message = d.texts.add(text_value(value))
+            "level" => match value.Enum[1].to_str() {
+                "WARNING" => rest.level = 0
+                "HIDDEN" => rest.level = 2
+                _ => {}
+            }
+            "versionKind" => match value.Enum[1].to_str() {
+                "COMPILER_VERSION" => rest.kind = 1
+                "API_VERSION" => rest.kind = 2
+                _ => {}
+            }
+            "errorCode" => if whole_value(value) != -1 { rest.error_code = whole_value(value) }
+            _ => {}
+        }
+    }
+    let .Some(version) = out else { return .None }
+    .Some(metadata.Requirement { major: version.major, minor: version.minor, patch: version.patch, ..rest })
+}
+
+/// A version of two or three decimal numbers without leading zeros.
+priv fn required_version(text: [u8]) -> Option<metadata.Requirement> {
+    let numbers = [0i64; 3]
+    let count: u64 = 0
+    let start: u64 = 0
+    for i in 0..=text.len() {
+        if i < text.len() && text[i] != '.' { continue }
+        let part = text[start..i]
+        if count == 3 || part.is_empty() || part.len() > 1 && part[0] == '0' || !part.all({ byte => byte >= '0' && byte <= '9' }) { return .None }
+        let .Some(number) = (try std.num.parse_i64_bytes(part)).ok() else { return .None }
+        numbers[count] = number
+        count += 1
+        start = i + 1
+    }
+    if count < 2 { return .None }
+    .Some(metadata.Requirement { major: numbers[0], minor: numbers[1], patch: numbers[2] })
+}
+
+test "the versions of @RequireKotlin" {
+    let version = required_version("1.20.3") ?? metadata.Requirement {}
+    assert version.major == 1 && version.minor == 20 && version.patch == 3
+    assert (required_version("2.0") ?? metadata.Requirement {}).major == 2
+    for wrong in ["", "1", "1.", ".1", "1.02", "1.2.3.4", "1.x", "-1.2", "1.99999999999999999999"] { assert required_version(wrong).is_none() }
+}

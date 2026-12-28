@@ -154,7 +154,6 @@ class A {
 }
 // CASE: operators of types without them, and calls on nullable receivers
 // NAMES:
-// OTHER COLUMNS: Main.kt:11:6
 // OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 class A {
     fun f(x: Boolean): Int = 0

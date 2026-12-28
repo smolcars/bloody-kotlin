@@ -163,7 +163,6 @@ fun explicit() {
 // ONLY OURS: Main.kt:14:5: warning: RETURN_VALUE_NOT_USED
 // ONLY OURS: Main.kt:15:51: CANNOT_INFER_PARAMETER_TYPE
 // ONLY JETBRAINS: Main.kt:11:22: warning: RETURN_VALUE_NOT_USED
-// OTHER COLUMNS: Main.kt:17:35 Main.kt:4:14 Main.kt:8:14
 fun String.foo(): Int = 1
 fun <T> g1(r: T) { r.foo() }
 fun <T> g2(r: T): Int {

@@ -26,6 +26,17 @@ const val B6 = "a".length + -num()
 fun main() {}
 // CASE: operands that kotlinc's evaluator doesn't take
 // NAMES:
+// ONLY JETBRAINS: Main.kt:11:5: warning: DEPRECATED_IDENTITY_EQUALS
+// ONLY JETBRAINS: Main.kt:12:5: warning: SENSELESS_COMPARISON
+// ONLY JETBRAINS: Main.kt:14:5: warning: USELESS_ELVIS_LEFT_IS_NULL
+// ONLY JETBRAINS: Main.kt:15:5: warning: SENSELESS_COMPARISON
+// ONLY JETBRAINS: Main.kt:20:13: warning: SENSELESS_COMPARISON
+// ONLY JETBRAINS: Main.kt:21:15: warning: SENSELESS_COMPARISON
+// ONLY JETBRAINS: Main.kt:36:5: warning: USELESS_IS_CHECK
+// ONLY JETBRAINS: Main.kt:4:5: warning: SENSELESS_COMPARISON
+// ONLY JETBRAINS: Main.kt:5:5: warning: SENSELESS_COMPARISON
+// ONLY JETBRAINS: Main.kt:6:5: warning: SENSELESS_COMPARISON
+// ONLY JETBRAINS: Main.kt:7:5: warning: SENSELESS_COMPARISON
 annotation class An(val b: Boolean)
 annotation class As(val s: String)
 annotation class Ai(val i: Int)
@@ -67,6 +78,7 @@ operator fun Int.plus(y: P) = 1
 
 // CASE: ranges and comparisons with a variable
 // NAMES:
+// ONLY JETBRAINS: Main.kt:8:5: warning: SENSELESS_COMPARISON
 var nc = 1
 const val a = nc in 1..2
 const val b = 1 !in 1..2

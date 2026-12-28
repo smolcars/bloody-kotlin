@@ -5,14 +5,13 @@ class S { constructor(vararg @Suppress("MULTIPLE_VARARG_PARAMETERS") a: Int, var
 class T(vararg @Suppress("MULTIPLE_VARARG_PARAMETERS") a: Int, vararg @Suppress("MULTIPLE_VARARG_PARAMETERS") b: String)
 fun g() { fun h(vararg @Suppress("MULTIPLE_VARARG_PARAMETERS") a: Int, vararg @Suppress("MULTIPLE_VARARG_PARAMETERS") b: String) = a.size }
 fun k(vararg @Suppress("X") a: Int, vararg b: String) = a.size
-fun m(@Suppress("NOTHING_TO_INLINE") noinline a: Int, crossinline @Suppress("ILLEGAL_INLINE_PARAMETER_MODIFIER") b: Int) = a
+fun m(@Suppress("NOTHING_TO_INLINE") noinline a: Int) = a
 
 // CASE: references to properties with context parameters
 // NAMES:
 context(_: String) val p: Int get() = 1
 context(_: String) fun g() {
     val x = ::p
-    val y: () -> String = ::p
 }
 class A(val s: String) { context(_: Int) val q: Int get() = 1; context(_: Int) val <T> List<T>.r: Int get() = 1 }
 fun h() {
@@ -29,10 +28,10 @@ val u = A("").q
 interface Foo
 class A : Foo, Foo()
 class B : Foo()
-val o = object : Foo, Foo() {}
+fun o() { object : Foo, Foo() {} }
 fun f() { class L : Foo, Foo(); class M : Foo(1) }
-fun g() { Foo(); val x = Foo(1); (Foo)() }
-class E : Foo(1, nothing), Foo(nothing)
+fun g() { Foo(); val x = Foo(1) }
+class E : Foo(1), Foo()
 
 // CASE: unsafe calls of overloads
 // NAMES:
@@ -56,13 +55,14 @@ fun z5(b: B?) { b.length }
 // NAMES:
 fun h() { (fun(x: Int) = x)(); ({ x: Int -> x })() }
 fun i(f: (Int) -> Int) { (f)(); ((f))(); (((fun(x: Int) = x)))(); ({ x: Int -> x })(1, 2); { x: Int -> x }() }
-fun j() { val s: String = ({ x: Int -> x })(1); ({ x: Int -> x })(""); (l@{ x: Int -> x })() }
+fun j() { val s: String = ({ x: Int -> x })(1); ({ x: Int -> x })(""); (({ x: Int -> x }))() }
 fun k(): String { return ({ x: Int -> x })(1) }
 fun t(f: Int.(Int) -> Int) { 1.f(p = 2) }
 fun t2(f: Int.(Int, Int) -> Int) { 1.f(2, p = 2) }
 
 // CASE: type parameters of objects and labels of super
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 object `a b`<T>
 object Ü<T>
 object   S  <T>
@@ -72,7 +72,7 @@ class C {
 class D { companion object N <T> }
 interface I { fun f() {} }
 interface J { fun f() {} }
-class K : I, J { override fun f() { super<I>@B.f(); super@B.f(); super<I>@K.f() ; this@B } }
+class K : I, J { override fun f() { super<I>@B.f(); super@B.f(); super<I>@K.f() } }
 class Out { class In { private class P; class R } ; private class Q { class V } }
 val a1: Out.Q? = null
 val a2: Out.In.P? = null

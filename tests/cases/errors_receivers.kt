@@ -505,7 +505,6 @@ fun B.f(e: E) { 1.ext(); e.ext() }
 fun g(b: B) { b.run { 1.ext() } }
 // CASE: context-sensitive name of a member that doesn't fit, for the extension
 // NAMES: -XXLanguage:+ContextSensitiveResolutionUsingExpectedType
-// OTHER COLUMNS: Main.kt:10:15
 open class MyClass {
     companion object {
         val myClassProp: MyClass = MyClass()

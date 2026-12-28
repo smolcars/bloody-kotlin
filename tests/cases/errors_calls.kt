@@ -106,7 +106,6 @@ fun f(i: Int, j: Int) {
 // CASE: toString with an argument on null
 // NAMES:
 // ONLY OURS: Main.kt:3:11: warning: RETURN_VALUE_NOT_USED
-// OTHER COLUMNS: Main.kt:3:10
 fun f(x: Int?) {
     if (x == null) {
         x.toString("")

@@ -521,7 +521,6 @@ fun usage(y: Int) {
 }
 // CASE: each rule of a supertype list on its own
 // NAMES:
-// OTHER COLUMNS: Main.kt:7:15
 open class C2
 open class C3
 interface T1

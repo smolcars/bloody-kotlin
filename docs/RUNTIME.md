@@ -77,6 +77,14 @@ and full disks. On Linux it compares messages, exit codes and outputs with
 [tests/files.tsv](../tests/files.tsv), which `--print` makes. `--base` compares
 with an older executable instead, also on macOS.
 
+```sh
+python3 tools/check_options.py
+```
+
+This checks what the options do, with the messages and exit codes in
+[tests/options.tsv](../tests/options.tsv), and what the compiler still finds in
+programs with syntax errors. `--compiler` checks another executable.
+
 To compare the speed of two versions, keep the older executable outside the
 checkout and pass it to `check_server.py` with `--baseline`. The order
 alternates, and the medians leave out three warm-up requests.

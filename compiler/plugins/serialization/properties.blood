@@ -1,0 +1,353 @@
+/// How a class writes its properties and reads them again.
+namespace plugins.serialization
+
+/// A property that is serialized. Those of the superclasses come first.
+pub struct Property {
+    pub name: str
+    /// A literal of its name in the format.
+    pub serial_name: str
+    pub ty: TypeId
+    /// What `@Serializable(with = S::class)` on the property says.
+    pub own: Own = .None
+    pub optional: bool
+    /// It belongs to a superclass, which reports what is wrong with it.
+    pub is_inherited: bool = false
+    /// Its value if it is missing, which `default_name` stands for in the source.
+    pub has_default: bool = false
+    pub encode: Encode = .IfAsked
+}
+
+pub enum Own {
+    None
+    With { serializer: Custom }
+    Unresolved { name: str }
+}
+
+/// When a property is written that has its default value.
+@derive(Copy, Eq)
+pub enum Encode {
+    /// If the format asks for it.
+    IfAsked
+    Always
+    Never
+}
+
+/// The name that stands for the default value of the class's own property at `index`.
+pub fn default_name(index: u64) -> str { "$$default$index" }
+
+/// The serializer of a property.
+pub struct Chosen {
+    pub source: str
+    /// The property has a serializer other than its type's own. An encoder's method
+    /// for a primitive doesn't do then.
+    pub is_custom: bool
+}
+
+pub struct Unserializable { pub problems: Vec<Problem> }
+
+pub struct Problem { pub index: u64, pub why: Why }
+
+/// Why a property has no serializer.
+pub enum Why {
+    UnresolvedSerializer { name: str }
+    /// The constructor of the serializer takes a wrong number of parameters.
+    /// `arguments` is how many type arguments the property's type has.
+    WrongCount { serializer: str, serializes: str, arguments: u32, parameters: u64 }
+    /// One of these parameters isn't a serializer.
+    WrongParameter { serializer: str, serializes: str, parameter: str }
+    /// kotlinc finds none for this type, which is the property's or in it.
+    NotFound { of: TypeId }
+    /// This compiler can't call the constructor of the serializer.
+    CannotMake { serializer: str }
+    /// This compiler doesn't know the serializer.
+    Unknown
+}
+
+/// The serializers of the properties. Fails with all the types that kotlinc finds no
+/// serializer for, up to the first other problem.
+pub fn Types.serializers(t: Types, properties: [Property]) -> Vec<Chosen> fails { Unserializable } {
+    let found: Vec<Chosen> = []
+    let problems: Vec<Problem> = []
+    for index in 0..properties.len() {
+        let p = properties[index]
+        if !(p.own is .None) {
+            let source = t.own_serializer(p) catch {
+                Problem { why, .. } => {
+                    problems.push(Problem { index, why })
+                    break
+                }
+            }
+            found.push(Chosen { source, is_custom: true })
+            continue
+        }
+        let missing: Option<TypeId> = .None
+        let source = t.choose(p.ty, true, mut missing) catch {
+            NoSerializer {} => {
+                let reported = t.reported(p.ty, missing)
+                let why: Why = if reported is .Some(of) && !p.is_inherited { .NotFound(of) } else { .Unknown }
+                let goes_on = why is .NotFound { .. }
+                problems.push(Problem { index, why })
+                if goes_on { continue }
+                break
+            }
+        }
+        let is_custom = false
+        if !(t.of(p.ty).primitive() is .None) {
+            // Whether it is another one than the type has without its annotations, if it has one then.
+            is_custom = match try t.choose(p.ty, false, mut missing) {
+                .Ok(known) => known != source
+                .Err(_) => true
+            }
+        }
+        found.push(Chosen { source, is_custom })
+    }
+    if !problems.is_empty() { fail Unserializable { problems } }
+    found
+}
+
+/// The type that kotlinc reports if there is no serializer for one.
+priv fn Types.reported(t: Types, id: TypeId, missing: Option<TypeId>) -> Option<TypeId> {
+    if missing is .Some(_) { return missing }
+    if t.of(id).is_written && t.has_none(id) { .Some(id) } else { .None }
+}
+
+priv fn Types.own_serializer(t: Types, p: Property) -> str fails { Problem } {
+    let custom = match p.own {
+        .With { serializer } => serializer
+        .Unresolved { name } => fail Problem { index: 0, why: .UnresolvedSerializer(name.clone()) }
+        .None => fail Problem { index: 0, why: .Unknown }
+    }
+    if !p.is_inherited && t.wrong_constructor(p.ty, custom) is .Some(why) { fail Problem { index: 0, why } }
+    let missing: Option<TypeId> = .None
+    t.custom(p.ty, custom, mut missing) catch {
+        NoSerializer {} => {
+            let reported = t.reported(p.ty, missing)
+            fail Problem { index: 0, why: if reported is .Some(of) && !p.is_inherited { .NotFound(of) } else { .CannotMake(custom.name.clone()) } }
+        }
+    }
+}
+
+/// What kotlinc reports about the constructor of a serializer.
+priv fn Types.wrong_constructor(t: Types, id: TypeId, c: Custom) -> Option<Why> {
+    if c.is_object { return .None }
+    let parameters = c.primary ?? { return .None }
+    if parameters.is_empty() { return .None }
+    let stars = if c.type_params == 0 { "" } else { "<${std.text.join(["*" for _ in 0..c.type_params], ", ")}>" }
+    let serializer = "${c.shown}$stars"
+    let arguments = t.of(id).args().len()
+    if parameters.len() != arguments {
+        return .Some(.WrongCount { serializer, serializes: c.shown_type.clone(), arguments: arguments.to_u32(), parameters: parameters.len() })
+    }
+    for p in parameters {
+        if !p.is_serializer { return .Some(.WrongParameter { serializer, serializes: c.shown_type.clone(), parameter: p.name.clone() }) }
+    }
+    .None
+}
+
+/// How many numbers say which of `count` properties were read, a bit for each.
+pub fn mask_count(count: u64) -> u64 { std.num.max(1u64, (count + 31) / 32) }
+
+/// The call that writes the properties of the superclass, which has this type.
+pub fn Types.write_superclass(t: Types, superclass: TypeId) -> Option<str> {
+    let ty = t.of(superclass)
+    let text = ty.text ?? { return .None }
+    let args = ""
+    let missing: Option<TypeId> = .None
+    for arg in ty.args() {
+        if arg.projection == .Star { return .None }
+        let found = t.choose(arg.ty, false, mut missing) catch { NoSerializer {} => return .None }
+        let of = t.of(arg.ty)
+        // For `Nothing?` the plugin passes the serializer of `Nothing`.
+        let serializer = if of.kind is .Nothing && of.nullable {
+            "($found as kotlinx.serialization.KSerializer<kotlin.Nothing?>)"
+        } else {
+            of.nullable_serializer(found)
+        }
+        args = "$args, $serializer"
+    }
+    .Some("(this as $text).`write$$Self`(output, serialDesc$args)\n")
+}
+
+/// The statements of `write$Self` that write the class's own properties. One that has
+/// a default value is only written if it has another one or if the format asks for it,
+/// unless `@EncodeDefault` says always or never.
+pub fn Types.write_properties(t: Types, properties: [Property], serializers: [Chosen]) -> str {
+    let source = ""
+    let own = 0u64
+    for i in 0..properties.len() {
+        let p = properties[i]
+        if p.is_inherited { continue }
+        let ty = t.of(p.ty)
+        let value = "this.`${p.name}`"
+        let write = ty.encode(i, serializers[i], value)
+        let default = default_name(own)
+        own += 1
+        if !p.has_default || p.encode == .Always {
+            source.push(write)
+            continue
+        }
+        let differs = t.differs(ty, value, "`$default`")
+        let condition = if p.encode == .Never { differs } else { "output.shouldEncodeElementDefault(serialDesc, $i) || $differs" }
+        source = "${source}if ($condition) {\n$write}\n"
+    }
+    source
+}
+
+/// The primitive that an encoder and a decoder have a method for.
+priv fn Type.by_method(ty: Type, serializer: Chosen) -> Option<Primitive> {
+    if ty.nullable || serializer.is_custom { .None } else { ty.primitive() }
+}
+
+priv fn Type.encode(ty: Type, i: u64, serializer: Chosen, value: str) -> str {
+    if ty.by_method(serializer) is .Some(p) { return "output.encode${p.name()}Element(serialDesc, $i, $value)\n" }
+    let nullable = if ty.nullable { "Nullable" } else { "" }
+    "output.encode${nullable}SerializableElement(serialDesc, $i, ${serializer.source}, $value)\n"
+}
+
+/// Whether a value isn't the default one. Kotlin 2.5's plugin compares arrays by what
+/// is in them.
+priv fn Types.differs(t: Types, ty: Type, value: str, default: str) -> str {
+    if ty.kind is .Class { class, .. } {
+        let c = t.class(class)
+        if c.kind is .Array { return "!($value contentDeepEquals $default)" }
+        let is_unsigned = c.jvm_name == "kotlin/UIntArray" || c.jvm_name == "kotlin/ULongArray"
+            || c.jvm_name == "kotlin/UShortArray" || c.jvm_name == "kotlin/UByteArray"
+        if c.kind is .PrimitiveArray { .. } || is_unsigned { return "!($value contentEquals $default)" }
+    }
+    "$value != $default"
+}
+
+/// The statements of `deserialize` that read a property into its variable. The library
+/// reads a List, a Set or a Map, so the value is cast, as kotlinc's code does.
+priv fn Type.decode(ty: Type, i: u64, serializer: Chosen) -> str {
+    let nullable = if ty.nullable { "Nullable" } else { "" }
+    let value = if ty.by_method(serializer) is .Some(p) {
+        "`$$c`.decode${p.name()}Element(`$$d`, $i)"
+    } else {
+        "(`$$c`.decode${nullable}SerializableElement(`$$d`, $i, ${serializer.source}, `$$v$i`) as ${ty.source()})"
+    }
+    let mask = i / 32
+    // The last bit is no Int literal.
+    let bit = if i % 32 == 31 { "(1 shl 31)" } else { "${1u64 << (i % 32)}" }
+    "`$$v$i` = $value\n`$$seen$mask` = `$$seen$mask` or $bit\n"
+}
+
+/// The value of a property's variable before it is read. It is 0 for `Int?` too.
+priv fn Type.zero(ty: Type) -> str {
+    match ty.kind {
+        .Unit => "kotlin.Unit"
+        .Primitive { of } => match of {
+            .Int => "0"
+            .Long => "0L"
+            .Short => "0.toShort()"
+            .Byte => "0.toByte()"
+            .Char => "'\\u0000'"
+            .Float => "0.0f"
+            .Double => "0.0"
+            .Boolean => "false"
+            .String => "null"
+        }
+        _ => "null"
+    }
+}
+
+/// The statements that make the descriptor `$d`. `name` is a literal, and `annotations`
+/// are those that formats read: of each property, and of the class.
+priv fn descriptor(name: str, serializer: str, properties: [Property], annotations: Annotations) -> str {
+    let source = "val `$$d` = kotlinx.serialization.internal.PluginGeneratedSerialDescriptor($name, $serializer, ${properties.len()})\n"
+    for i in 0..properties.len() {
+        source = "${source}`$$d`.addElement(${properties[i].serial_name}, ${properties[i].optional})\n"
+        if i < annotations.of_properties.len() { source.push(push_annotations("pushAnnotation", annotations.of_properties[i])) }
+    }
+    "$source${push_annotations("pushClassAnnotation", annotations.of_class)}"
+}
+
+/// The annotations that formats read, as calls of their constructors.
+pub struct Annotations {
+    pub of_properties: Vec<Vec<str>> = []
+    pub of_class: Vec<str> = []
+}
+
+fn push_annotations(function: str, annotations: [str]) -> str {
+    let source = ""
+    for a in annotations { source = "${source}`$$d`.$function($a)\n" }
+    source
+}
+
+/// The statements that make the descriptor which a generic class keeps for errors. It
+/// has no serializer, since that would tell the type arguments.
+pub fn cached_descriptor(name: str, properties: [Property]) -> str {
+    "${descriptor(name, "null", properties, Annotations {})}`$$cachedDescriptor` = `$$d`\n"
+}
+
+/// The bodies of the functions in `$serializer`.
+pub struct Bodies {
+    pub init: str
+    /// An expression.
+    pub children: str
+    /// None if it was declared with its body.
+    pub serialize: Option<str>
+    pub deserialize: str
+}
+
+/// `name` is the class's in the source, and `serial_name` a literal of its name in the format.
+pub fn Types.bodies(t: Types, name: str, serial_name: str, properties: [Property], serializers: [Chosen], annotations: Annotations) -> Bodies {
+    let children: Vec<str> = []
+    for i in 0..properties.len() { children.push(t.of(properties[i].ty).nullable_serializer(serializers[i].source)) }
+    Bodies {
+        init: "${descriptor(serial_name, "this", properties, annotations)}descriptor = `$$d`\n",
+        children: children_of(children), serialize: .None, deserialize: t.read(name, properties, serializers),
+    }
+}
+
+fn children_of(serializers: [str]) -> str { "arrayOf<kotlinx.serialization.KSerializer<*>>(${std.text.join(serializers.to_vec(), ", ")})" }
+
+/// Reads the properties in order, if the format can, or in the order in which it finds them.
+priv fn Types.read(t: Types, name: str, properties: [Property], serializers: [Chosen]) -> str {
+    let masks = ""
+    let args = ""
+    for i in 0..mask_count(properties.len()) {
+        masks = "${masks}var `$$seen$i` = 0\n"
+        args = "$args`$$seen$i`, "
+    }
+    let variables = ""
+    let in_order = ""
+    let found = ""
+    for i in 0..properties.len() {
+        let ty = t.of(properties[i].ty)
+        let source = if ty.is_jvm_primitive() { ty.source() } else { ty.nullable_source() }
+        variables = "${variables}var `$$v$i`: $source = ${ty.zero()}\n"
+        let read = ty.decode(i, serializers[i])
+        in_order.push(read)
+        found = "$found$i -> {\n$read}\n"
+        args = "$args`$$v$i`, "
+    }
+    "val `$$d` = descriptor\nvar `$$flag` = true\nvar `$$index`: kotlin.Int\n$masks${variables}val `$$c` = decoder.beginStructure(`$$d`)\nif (`$$c`.decodeSequentially()) {\n$in_order} else {\nwhile (`$$flag`) {\n`$$index` = `$$c`.decodeElementIndex(`$$d`)\nwhen (`$$index`) {\n-1 -> `$$flag` = false\n${found}else -> throw kotlinx.serialization.UnknownFieldException(`$$index`)\n}\n}\n}\n`$$c`.endStructure(`$$d`)\nreturn $name(${args}null)\n"
+}
+
+priv fn Type.is_jvm_primitive(ty: Type) -> bool { !ty.nullable && ty.primitive() is .Some(p) && p != .String }
+
+/// The bodies for a value class, which is written like the value in it, unless the
+/// format wants something else.
+pub fn Types.value_bodies(t: Types, name: str, serial_name: str, p: Property, serializer: Chosen, annotations: Annotations) -> Bodies {
+    let ty = t.of(p.ty)
+    let value = "value.`${p.name}`"
+    let source = serializer.source
+    let write = "encodeSerializableValue($source, $value)"
+    let read = "decodeSerializableValue($source) as ${ty.source()}"
+    if ty.by_method(serializer) is .Some(p) {
+        write = "encode${p.name()}($value)"
+        read = "decode${p.name()}()"
+    } else if ty.nullable {
+        write = "encodeNullableSerializableValue($source, $value)"
+        read = "decodeNullableSerializableValue($source) as ${ty.source()}"
+    }
+    let own: [str] = if annotations.of_properties.is_empty() { [] } else { annotations.of_properties[0][0..] }
+    let pushes = "${push_annotations("pushAnnotation", own)}${push_annotations("pushClassAnnotation", annotations.of_class)}"
+    Bodies {
+        init: "val `$$d` = kotlinx.serialization.internal.InlineClassDescriptor($serial_name, this)\n`$$d`.addElement(${p.serial_name}, ${p.optional})\n${pushes}descriptor = `$$d`\n",
+        children: children_of([ty.nullable_serializer(source)]),
+        serialize: .Some("encoder.encodeInline(descriptor)?.$write\n"),
+        deserialize: "return $name(decoder.decodeInline(descriptor).$read)\n",
+    }
+}

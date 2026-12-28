@@ -39,6 +39,7 @@ priv fn CheckerPtr.check_inherited_method(c: check.CheckerPtr, d: syntax.ClassDe
             }
         }
     }
+    if d.get().Modifiers.Enum { return }
     // The class returns what the only implementation returns, or else the most specific type.
     let this = d.get().Sym.This()
     let returned: Vec<types.Type> = []
@@ -46,12 +47,16 @@ priv fn CheckerPtr.check_inherited_method(c: check.CheckerPtr, d: syntax.ClassDe
         check.ensureFun(method)
         returned.push(types.Subst_Apply(c.overrideSubst(this, methods[0], method), c.inheritedRetNullability(method)))
     }
+    if returned.any({ t => t.kind == .Invalid }) { return }
+    c.update { it => it.checking.strictErrors = true }
     let fits = if inheritance.implementation() is .Some(chosen) { c.is_subtype_of_all(returned[chosen], returned) } else { c.most_specific(returned) is .Some(_) }
+    c.update { it => it.checking.strictErrors = false }
     if !fits { c.report(d.get().P, "RETURN_TYPE_MISMATCH_ON_INHERITANCE", "return types of inherited members '${name.to_str()}' are incompatible") }
 }
 
-/// Reports a member that the class of `d` has to override, and returns whether it did.
+/// Reports a member that the class of `d` has to override, and returns whether it did. K2 doesn't ask it of enum classes.
 priv fn CheckerPtr.report_not_overridden(c: check.CheckerPtr, d: syntax.ClassDeclPtr, name: arena.Bytes, inheritance: checks.Inheritance, members: [checks.InheritedMember]) -> bool needs { arena.Memory } {
+    if d.get().Modifiers.Enum { return false }
     let class = check.classKind(d.get().Sym)
     match inheritance {
         .SeveralImplementations => {
@@ -103,7 +108,7 @@ fn CheckerPtr.report_access(c: check.CheckerPtr, d: syntax.ClassDeclPtr, error: 
 priv fn CheckerPtr.check_jdk_implementations(c: check.CheckerPtr, d: syntax.ClassDeclPtr, methods: [types.FunSymPtr], reported: arena.Table<arena.Bytes, bool>) needs { arena.Memory } {
     let name = methods[0].get().Name
     let implementations = [method for method in methods if !method.get().Abstract]
-    if reported.get(name) || implementations.len() < 2 { return }
+    if d.get().Modifiers.Enum || reported.get(name) || implementations.len() < 2 { return }
     // A default method that the superclass inherits is the superclass's implementation.
     let superclass = d.get().Sym.get().Super
     if implementations.any({ method => !method.get().Owner.get().Interface || !superclass.is_nil() && superclass.IsSubclassOf(method.get().Owner) }) {
@@ -149,8 +154,8 @@ fn CheckerPtr.most_specific(c: check.CheckerPtr, candidates: [types.Type]) -> Op
 }
 
 /// Checks the properties that the class of `d` inherits from several supertypes, as `checkInheritedFuns` does its methods, and adds the
-/// names of those it reports to `reported`.
-pub fn CheckerPtr.checkInheritedProps(c: check.CheckerPtr, d: syntax.ClassDeclPtr, reported: arena.Table<arena.Bytes, bool>) needs { arena.Memory } {
+/// names of those it reports to `reported`. Gives them by name.
+pub fn CheckerPtr.checkInheritedProps(c: check.CheckerPtr, d: syntax.ClassDeclPtr, reported: arena.Table<arena.Bytes, bool>) -> arena.Table<arena.Bytes, arena.Row<check.SuperProp>> needs { arena.Memory } {
     let groups = c.property_groups(d)
     let names = groups.sorted_keys()
     for i in 0..names.len() {
@@ -158,6 +163,7 @@ pub fn CheckerPtr.checkInheritedProps(c: check.CheckerPtr, d: syntax.ClassDeclPt
         let group = groups.get(name)
         c.check_inherited_property(d, name, [group.at(k) for k in 0..group.len()], reported)
     }
+    groups
 }
 
 priv fn CheckerPtr.check_inherited_property(c: check.CheckerPtr, d: syntax.ClassDeclPtr, name: arena.Bytes, properties: [check.SuperProp], reported: arena.Table<arena.Bytes, bool>) needs { arena.Memory } {
@@ -165,6 +171,7 @@ priv fn CheckerPtr.check_inherited_property(c: check.CheckerPtr, d: syntax.Class
     let inheritance = checks.inheritance(members)
     if c.report_not_overridden(d, name, inheritance, members) {
         reported.set(name, true)
+        c.check_inherited_types(d, name, properties, inheritance.implementation())
         return
     }
     if inheritance is .Implementation(chosen) {
@@ -182,8 +189,11 @@ priv fn CheckerPtr.check_inherited_property(c: check.CheckerPtr, d: syntax.Class
             c.warning(d.get().P, "CANNOT_INFER_VISIBILITY_WARNING", "cannot infer visibility for '${name.to_str()}'. Specify it explicitly. This will be prohibited in the future.")
         }
     }
-    // Of other classes `inheritedPropImpl` checks the types.
-    if d.get().Sym.get().Abstract && !d.get().Modifiers.Enum { c.check_inherited_types(d, name, properties, inheritance.implementation()) }
+    if inheritance is .Implementation(i) && d.get().Sym.get().Abstract && !properties[i].mutable && properties.any({ property => property.mutable }) {
+        // Of other classes `inheritedPropImpl` reports it.
+        c.report(d.get().P, "VAR_IMPLEMENTED_BY_INHERITED_VAL_ERROR", "var '${name.to_str()}' is implemented by an inherited val of ${properties[i].owner.DisplayName().to_str()}")
+    }
+    c.check_inherited_types(d, name, properties, inheritance.implementation())
 }
 
 /// Checks the visibility of `implementation`, which the class of `d` inherits for the abstract `property` of another supertype. For
@@ -211,9 +221,9 @@ priv fn weakened(written: u8, name: arena.Bytes, owner: types.ClassSymPtr) -> st
     "cannot weaken access privilege '${check.visibilityName(written).to_str()}' for '${name.to_str()}' in '${owner.DisplayName().to_str()}'"
 }
 
-/// Checks that the types of the inherited `properties` go together: one of them, which has to be the `implementation`'s if there is
-/// one, is a subtype of all others, and the same as that of each `var`.
+/// Checks that the types of the inherited `properties` go together, as JetBrains' `FirImplementationMismatchChecker` does for all but enum classes: one of them can override all others, and if there is only one `implementation`, that can.
 priv fn CheckerPtr.check_inherited_types(c: check.CheckerPtr, d: syntax.ClassDeclPtr, name: arena.Bytes, properties: [check.SuperProp], implementation: Option<u64>) needs { arena.Memory } {
+    if d.get().Modifiers.Enum { return }
     let this = d.get().Sym.This()
     let declared: Vec<types.Type> = []
     for property in properties {
@@ -221,37 +231,43 @@ priv fn CheckerPtr.check_inherited_types(c: check.CheckerPtr, d: syntax.ClassDec
         if t.kind == .Invalid { return }
         declared.push(t)
     }
-    let has_var = properties.any({ property => property.mutable })
-    if has_var && implementation is .Some(i) && !properties[i].mutable {
-        c.report(d.get().P, "VAR_IMPLEMENTED_BY_INHERITED_VAL_ERROR", "var '${name.to_str()}' is implemented by an inherited val of ${properties[i].owner.DisplayName().to_str()}")
-        return
-    }
-    let chosen: Option<u64> = match implementation {
-        .Some(i) => if c.is_subtype_of_all(declared[i], declared) { .Some(i) } else { .None }
-        .None => c.most_specific(declared)
-    }
-    let .Some(k) = chosen else {
-        if has_var {
-            c.report_var_types(d, name)
-        } else {
-            c.report_property_types(d, name)
-        }
-        return
-    }
+    // Two of which neither can override the other.
+    let clash: Option<(u64, u64)> = .None
+    let is_one_below_all = false
     for i in 0..properties.len() {
-        if properties[i].mutable && !c.sameType(declared[i], declared[k]) {
-            c.report_var_types(d, name)
-            return
+        let .Some(j) = c.first_not_overridden(properties, declared, i) else {
+            is_one_below_all = true
+            break
         }
+        if clash is .None && !c.can_override(properties, declared, j, i) { clash = .Some((i, j)) }
     }
+    if is_one_below_all { clash = .None }
+    if clash is .None && implementation is .Some(i) && c.first_not_overridden(properties, declared, i) is .Some(j) { clash = .Some((i, j)) }
+    let .Some((first, second)) = clash else { return }
+    // The implementation is the one that would override the other.
+    let (i, j) = if implementation is .Some(k) && k == second { (second, first) } else { (first, second) }
+    c.report_property_types(d, name, properties[j].owner, properties[i].owner, declared[j], declared[i], properties[i].mutable || properties[j].mutable)
 }
 
-priv fn CheckerPtr.report_var_types(c: check.CheckerPtr, d: syntax.ClassDeclPtr, name: arena.Bytes) needs { arena.Memory } {
-    c.report(d.get().P, "VAR_TYPE_MISMATCH_ON_INHERITANCE", "the types of the inherited var '${name.to_str()}' don't match")
+/// The first of the inherited `properties` with the types `declared` that the `i`th can't override.
+priv fn CheckerPtr.first_not_overridden(c: check.CheckerPtr, properties: [check.SuperProp], declared: [types.Type], i: u64) -> Option<u64> needs { arena.Memory } {
+    for j in 0..properties.len() { if !c.can_override(properties, declared, i, j) { return .Some(j) } }
+    .None
 }
 
-fn CheckerPtr.report_property_types(c: check.CheckerPtr, d: syntax.ClassDeclPtr, name: arena.Bytes) needs { arena.Memory } {
-    c.report(d.get().P, "PROPERTY_TYPE_MISMATCH_ON_INHERITANCE", "the types of the inherited property '${name.to_str()}' don't match")
+/// Whether the type of the `i`th property lets it override the `j`th: a `var` has to have the same.
+priv fn CheckerPtr.can_override(c: check.CheckerPtr, properties: [check.SuperProp], declared: [types.Type], i: u64, j: u64) -> bool needs { arena.Memory } {
+    c.fits_overridden(declared[i], declared[j], properties[j].mutable)
+}
+
+/// Reports that the property of the type `inherited` of the class `other` can't implement that of the type `t` of `owner`, which are of the same name.
+fn CheckerPtr.report_property_types(c: check.CheckerPtr, d: syntax.ClassDeclPtr, name: arena.Bytes, owner: types.ClassSymPtr, other: types.ClassSymPtr, t: types.Type, inherited: types.Type, is_var: bool) needs { arena.Memory } {
+    let (wanted, found) = ("${c.shown(t)} in ${owner.DisplayName().to_str()}", "${c.shown(inherited)} in ${other.DisplayName().to_str()}")
+    if is_var {
+        c.report(d.get().P, "VAR_TYPE_MISMATCH_ON_INHERITANCE", "the types of the inherited var '${name.to_str()}' don't match: $wanted and $found")
+    } else {
+        c.report(d.get().P, "PROPERTY_TYPE_MISMATCH_ON_INHERITANCE", "the types of the inherited property '${name.to_str()}' don't match: $found isn't a subtype of $wanted")
+    }
 }
 
 /// The class in a message: `class 'A'`, `interface 'I'`, `object 'O'` or `object`.

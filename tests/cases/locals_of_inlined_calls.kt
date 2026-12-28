@@ -103,3 +103,38 @@ fun main() {
     ::waits.startCoroutine(listOf(1, 2, 3), Continuation(EmptyCoroutineContext) { println(it) })
     while (waiting.isNotEmpty()) waiting.removeFirst()()
 }
+// CASE: inline members of a library's value class
+// FILE: lib/Library.kt
+package lib
+@JvmInline value class Ids(val all: List<Int>) {
+    inline fun visit(f: (Int) -> Unit): Int { all.forEach(f); return all.count { it > 1 } }
+    inline fun both(f: (Int) -> Unit, g: (Int) -> Unit): Int { all.forEach(f); all.forEach(g); return all.map { it * 2L }.size }
+    inline val large: List<Int> get() { val a = all.map { "$it" }; return all.filter { it > a.size - 2 } }
+}
+// FILE: Main.kt
+import kotlin.coroutines.*
+import lib.*
+fun first(i: Ids): String { i.visit { if (it == 2) return "two" }; return "none" }
+fun second(i: Ids): String { var s = ""; val n = i.both({ s += it }) { if (it == 3) return "$s three" else s += "-" }; return s + n }
+suspend fun pause(n: Int): Int = suspendCoroutine { waiting.add { it.resume(n) } }
+val waiting = ArrayDeque<() -> Unit>()
+suspend fun waits(i: Ids): String { var s = ""; val n = i.visit { s += pause(it) }; val m = i.both({ s += pause(it) }) { s += pause(it + 5) }; return "$s $n $m" }
+fun main() {
+    println(first(Ids(listOf(1, 2, 3)))); println(first(Ids(listOf(1))))
+    println(second(Ids(listOf(1, 2, 3)))); println(second(Ids(listOf(1, 2)))); println(Ids(listOf(1, 2, 3)).large)
+    ::waits.startCoroutine(Ids(listOf(1, 2)), Continuation(EmptyCoroutineContext) { println(it) })
+    while (waiting.isNotEmpty()) waiting.removeFirst()()
+}
+// CASE: a jump through the finally block of a library's value class
+// FILE: lib/Library.kt
+package lib
+@JvmInline value class Log(val name: String) {
+    inline fun <T> hold(f: (String) -> T): T { try { return f(name) } finally { println("end $name") } }
+    inline fun <T> twice(f: (String) -> T): T = hold { a -> try { f(a) } finally { println(name.map { it + 1 }) } }
+}
+// FILE: Main.kt
+import lib.*
+fun one(l: Log): Int { l.hold { if (it == "a") return 1 }; return 2 }
+fun two(l: Log): Int { l.twice { if (it == "a") return 3 }; return 4 }
+fun loop(l: Log): Int { var n = 0; for (i in 0..3) l.twice { if (i == 1) continue; if (i == 3) break; n += i + it.length }; return n }
+fun main() { println(one(Log("a"))); println(one(Log("b"))); println(two(Log("a"))); println(two(Log("b"))); println(loop(Log("c"))) }

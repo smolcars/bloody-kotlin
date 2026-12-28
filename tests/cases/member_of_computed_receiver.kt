@@ -58,6 +58,12 @@ fun unit(x: String?, show: Any?.() -> String, ran: Any.() -> String) {
     println(x?.let { println(it) }?.ran())
 }
 
+fun <T : Any> none(f: (T) -> Unit): T? = null
+fun elvis(block: Named.() -> String) = (none { it.n } ?: Named(9)).block()
+
+fun long(inv: Int.() -> Int): Long = (2 + 2 * 3).inv()
+fun sum(plus: Int.(Int) -> Int): Long = (1 + 2).plus(3)
+
 fun main() {
     member(Named(1), { "local" }, { "local $it" }, listOf(Named(2), null))
     local("ab", { "<$this>" }, { "$this $it" })
@@ -67,5 +73,6 @@ fun main() {
     narrowingArgument(Named(7)) { "local $it" }
     narrowingVariable(Named(8)) { "local $it" }
     unit(null, { "<$this>" }, { "ran" })
+    println(elvis { "local" } + long { 1 } + sum { it })
     unit("text", { "<$this>" }, { "ran" })
 }

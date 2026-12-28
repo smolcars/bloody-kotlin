@@ -7,7 +7,7 @@ REPO = Path(__file__).resolve().parent.parent
 ROOT = REPO / "compiler"
 SCALARS = {"bool": 1, "u8": 1, "i8": 1, "u16": 2, "i16": 2, "u32": 4, "i32": 4, "f32": 4, "u64": 8, "i64": 8, "f64": 8, "char": 4}
 # Size and alignment.
-REFERENCES = {"arena.Bytes": (8, 8), "rt.Iface": (16, 8), "arena.Row": (16, 8)}
+REFERENCES = {"arena.Bytes": (8, 8), "arena.Row": (16, 8)}
 ENUM = re.compile(r"^(?:pub |priv )?enum (\w+) \{(.*?)\}$", re.M | re.S)
 STRUCT = re.compile(r"^(?:pub |priv )?struct (\w+)(<[^>\n]*>)? \{(?:([^\n]*)\}$|\n(.*?)^\})", re.M | re.S)
 
@@ -81,6 +81,32 @@ class Layouts:
             kinds.append(kind.split("=")[0].strip())
         return [re.sub(r"(?<![\w.])\w+\b", lambda m: stands.get(m[0], m[0]), k) for k in kinds]
 
+    def place(self, name, path):
+        """Where a field is in a struct and its type, given as the names that lead to it. None if the struct has no such field."""
+        package, at = name.split(".")[0], 0
+        for step in path:
+            if name not in self.structs:
+                return None
+            before = []
+            for field, kind in zip(split(self.structs[name]), self.fields(name, package)):
+                if re.match(rf"(?:pub |priv )?{re.escape(step)}:", field):
+                    align = self.of(kind, package)[1]
+                    at += -(-self.end(before, package) // align) * align
+                    name = ".".join(f"{package}.{kind.split('<')[0]}".split(".")[-2:])
+                    package = name.split(".")[0]
+                    break
+                before.append(kind)
+            else:
+                return None
+        return at, kind
+
+    def end(self, fields, package):
+        at = 0
+        for field in fields:
+            size, align = self.of(field, package)
+            at = -(-at // align) * align + size
+        return at
+
     def struct(self, fields, package):
         at, most = 0, 1
         for field in fields:
@@ -99,26 +125,25 @@ class LayoutTest(unittest.TestCase):
     def test_fields_used_as_handles(self):
         """A handle counts in steps of 8 bytes, so a field that code makes one of has to start at a multiple of 8."""
         layouts = Layouts()
-        offsets, wrong, used = {}, [], 0
+        # `parallel.cache` makes a handle of the field that it gets. The code doesn't say which record `it` is, so this
+        # looks at all records that lend a part and have the field.
+        records = set()
         for source in layouts.sources:
             package = re.search(r"^namespace ([\w.]+)", source, re.M)
-            for name, kind, before in re.findall(r"^(?:pub |priv )?const (\w+): rt\.Field<[\w.]+, (.+)> = rt\.(?:first_field\(\)|after_field\((\w+)\))$", source, re.M):
-                size, align = layouts.of(kind, package[1].split(".")[-1])
-                at = offsets[package[1], before][1] if before else 0
-                at = -(-at // align) * align
-                offsets[package[1], name] = (at, at + size)
-        for source in layouts.sources:
-            package = re.search(r"^namespace ([\w.]+)", source, re.M)
-            # `parallel.cache` makes a handle of the field that it gets.
-            fields = re.findall(r"\b(?:(\w+)\.)?(?:(\w+)\.child\()?(\w+_\w+)\)?\.embedded\(", source) + re.findall(r"\bparallel\.cache\((?:(\w+)\.)?(?:(\w+)\.child\()?(\w+_\w+)\)?,", source)
-            for where, outer, inner in fields:
-                at = sum(offsets[where or package[1], name][0] for name in (outer, inner) if name)
-                used += 1
-                if at % 8:
-                    wrong.append(f"{inner} starts at {at}")
-        uses = sum(len(re.findall(r"(?<!\bfield)\.embedded\(|\bparallel\.cache\(", source)) for source in layouts.sources)
-        self.assertEqual(used, uses)
-        self.assertEqual(sorted(set(wrong)), [])
+            for name in re.findall(r"\bfn (\w+)Ptr\.part<|\brt\.Ptr<([\w.]+)> \{[^{}]*\}\)\.part\b", source):
+                records.add(".".join(f"{package[1]}.{name[0] or name[1]}".split(".")[-2:]))
+        self.assertGreater(len(records), 20)
+        paths = {path for source in layouts.sources for path in re.findall(r"\b(rt\.place|parallel\.cache)\(mut it\.([\w.#]+)\)", re.sub(r"//[^\n]*", "", source))}
+        self.assertGreater(len(paths), 20)
+        wrong, unknown = [], []
+        for use, path in sorted(paths):
+            found = {name: layouts.place(name, path.split(".")) for name in sorted(records)}
+            places = {name: field[0] for name, field in found.items() if field and (use == "rt.place" or "Storage<" in field[1])}
+            if not places:
+                unknown.append(path)
+            wrong += [f"{name}.{path} starts at {at}" for name, at in places.items() if at % 8]
+        self.assertEqual(unknown, [])
+        self.assertEqual(wrong, [])
 
     def test_parts_of_trees(self):
         """Walks and copies of syntax trees see the fields that compiler/syntax/parts.blood lists."""
@@ -129,11 +154,11 @@ class LayoutTest(unittest.TestCase):
         self.assertGreater(len(kinds), 70)
         missing = []
         for kind in kinds:
-            body = re.search(rf"^        \.{kind} => \{{(.*?)(?: \}}|^        \}})$", listed[listed.index("pub fn parts("):], re.M | re.S)[1]
+            body = re.search(rf"^        \.{kind} => (?:rt\.lend<{kind}, \(\)>\(at\) )?\{{(.*?)(?: \}}|^        \}})$", listed[listed.index("pub fn parts("):], re.M | re.S)[1]
             for field in split(structs[f"syntax.{kind}"]):
                 name, value = (p.strip() for p in field.split("=")[0].split(":", 1))
                 names = set(re.findall(r"arena\.(?:Row<(?!library\.)|Table)|types\.(?:Type|TypePtr|VarSymPtr|FunSymPtr)\b|syntax\.\w+", value))
-                if names and not re.search(rf"\b{kind}_{name}\b", body):
+                if names and not re.search(rf"\bit\.{name}\b", body):
                     missing.append(f"{kind}.{name}")
         # Tables that a declaration gets complete and that nothing changes, so copies share them.
         self.assertEqual(missing, ["ClassDecl.PluginData", "FunDecl.Once", "FunDecl.InPlace", "FunDecl.AtLeastOnce"])

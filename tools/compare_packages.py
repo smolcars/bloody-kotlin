@@ -447,8 +447,7 @@ def main():
         "TestInspection": "pass",
         "TestWalkAndCopy": "pass",
     }
-    for name in ("TestBracketedAnnotationErrorNames", "TestWarningsBesideSyntaxErrors", "TestJavaMembersOfMissingTypes"):
-        expected["internal/driver"][name] = "pass"
+    expected["internal/driver"]["TestJavaMembersOfMissingTypes"] = "pass"
     interop = package_results((BASELINE / "interop.tsv").read_text().splitlines())["interop"]
     selected = args.packages or ["interop", *sorted(expected)]
     for package in selected:

@@ -20,6 +20,21 @@ inline fun <reified T> nested() = object : Token<T>() {
     inline fun <reified S> further() = object : Token<Map<T, S>>() {}.type()
     override fun toString() = listOf(type(), deeper(), further<Long>(), further<T>()).toString()
 }
+inline fun <reified T> sameName() = token<List<T>>()
+inline fun <reified T> sameNameAgain() = sameName<Map<String, T>>()
+interface Reads<in T> { fun read(a: @UnsafeVariance T) {} }
+interface Makes<out T> { fun make(): T? = null }
+inline fun <reified A, reified B> both() = object : Reads<A>, Makes<List<B?>> {}
+inline fun <reified T : Any> made(): Any = object : Token<T>() {}.type()
+inline fun <reified T : Any> injected(): Lazy<Any> = lazy { made<T>() }
+inline fun <reified T : Any> injectedOnce(): Lazy<Any> = lazy(LazyThreadSafetyMode.NONE) { made<List<T>>() }
+inline fun <reified T> returned(): () -> String = { token<Array<T>>().type() }
+inline fun <reified T> captured(value: T): (String) -> String = { object : Token<Pair<T, String>>() { override fun toString() = "$value $it ${type()}" }.toString() }
+class Screen {
+    val first by injected<String>()
+    val second by injected<Map<String, Int>>()
+    val third by injectedOnce<Long>()
+}
 fun shown(a: Any) = "${a.javaClass.genericInterfaces.toList()} ${a.javaClass.declaredFields.filter { it.name == "field" }.map { it.genericType }} ${a.javaClass.declaredMethods.map { it.toGenericString().substringAfter("public ") }.sorted()}"
 
 fun main() {
@@ -29,6 +44,11 @@ fun main() {
     println(shown(members("s"))); println(shown(members(1)))
     println(nested<Byte>()); println(nested<List<String>>())
     println({ token<Set<String>>().type() }()); println(shown(libraryMembers("s"))); println(libraryForward<String>()); println(libraryList<Int>())
+    println(sameName<Int>().type()); println(sameNameAgain<Char>().type()); println(librarySameName<Int>()); println(librarySameNameAgain<Char>())
+    println(token<String?>().type()); println(token<Int?>().type()); println(token<Class<out Number>>().type()); println(token<Comparable<in Int>>().type())
+    println(shown(both<Int, String>())); println(shown(both<List<*>, Int>())); println(shown(libraryBoth<Int, String>()))
+    println(listOf(Screen().first, Screen().second, Screen().third)); val local by injected<Set<Byte>>(); val other by libraryInjected<Short>(); println("$local $other")
+    println(returned<String>()()); println(captured(5)("a"))
 }
 // FILE: lib/l.kt
 package l
@@ -44,3 +64,8 @@ inline fun <reified T> libraryMembers(first: T): Any = object : Two<T, Int> {
     fun plain(count: Int, value: T, size: Long, other: T): List<T>? = null
     fun <T> own(count: Int, value: T): List<T>? = null
 }
+inline fun <reified T> librarySameName() = libraryToken<List<T>>().type()
+inline fun <reified T> librarySameNameAgain() = librarySameName<Map<String, T>>()
+interface LibraryMakes<out T> { fun make(): T? = null }
+inline fun <reified A, reified B> libraryBoth(): Any = object : Two<A, B>, LibraryMakes<List<B?>> {}
+inline fun <reified T : Any> libraryInjected(): Lazy<Any> = lazy { libraryToken<T>().type() }

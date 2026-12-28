@@ -24,6 +24,8 @@ fun outer(block: Named.() -> String) = with(Named(8)) { listOf(1, 2).map { block
 fun unsafe(block: (Named.() -> String)?) = with(Named(11)) { block(this) }
 fun <T> generic(t: T, block: T.() -> String) = with(Named(12)) { block(this) } + with(Named(13)) { block(t) }
 fun computed(block: Named.() -> String) = with(Named(14)) { block("a-b".filter { it != '-' }) }
+fun once(block: Named.() -> String) = with(Named(16)) { block(apply { }) }
+fun mayJump(x: Named?, block: Named.() -> String) = with(Named(17)) { block(x ?: return "early") }
 class Many {
     fun block(vararg a: Int) = "member of ${a.size}"
     fun <T> block(a: T, b: Int = 1) = "generic member $a"
@@ -58,6 +60,7 @@ fun main() {
     println(unsafe { "lambda" })
     println(generic("t") { "lambda $this" })
     println(computed { "lambda" })
+    println(once { "lambda $n" } + mayJump(Named(18)) { "lambda $n" } + mayJump(null) { "lambda $n" })
     println(spread { "lambda" })
     println(typed { "lambda" })
     println(otherReference { "lambda ${it(8)}" } + reference { "lambda ${it(8)}" })

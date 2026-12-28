@@ -81,6 +81,19 @@ fun otherLambda(xs: List<OfText>, block: OfText.(Int, (Int) -> Int) -> String) {
     println(xs[0].block(1) { it + 1 } + xs[0].block("a") { it.length })
 }
 
+class Hidden { private fun block() = "member" }
+fun hidden(xs: List<Hidden>, block: Hidden.() -> String) = xs[0].block() + xs.first().block()
+class Generic<T>(val v: T) { fun block(a: T) = "member $a" }
+fun generic(xs: List<Generic<String>>, block: Generic<String>.(Int) -> String) = xs[0].block(1) + xs[0].block("a")
+fun builtin(xs: List<Int>, plus: Int.(String) -> String) = xs[0].plus("a") + xs[0].plus(1)
+fun ofLambda(xs: List<OfText>, block: OfText.(Int) -> String) = xs[0].block(listOf(1).map { it }.size)
+
+// Both calls see what the first receiver tells.
+class Plain(val n: Int)
+fun chained(x: Named?, block: Named.() -> String, twice: String.(Int) -> String) = x!!.block().twice(x.n)
+fun chainedValue(x: Plain?, block: Plain.() -> String, twice: String.(Int) -> String) = x!!.block().twice(x.n)
+fun chainedLambda(x: Plain?, block: Plain.() -> String, twice: String.(Int) -> String) = x!!.apply { }.block().twice(x.n)
+
 fun long(inv: Int.() -> Int): Long = (2 + 2 * 3).inv()
 fun sum(plus: Int.(Int) -> Int): Long = (1 + 2).plus(3)
 
@@ -98,5 +111,9 @@ fun main() {
     jumpingIfNull("abc", Named(11)) { "local" }
     otherArgument(OfText(1), listOf(OfText(2))) { "local $n $it" }
     otherLambda(listOf(OfText(3))) { i, f -> "local ${f(i)}" }
+    println(hidden(listOf(Hidden())) { "local" } + generic(listOf(Generic("a"))) { "local $it" })
+    println(builtin(listOf(1)) { "local $it" } + ofLambda(listOf(OfText(4))) { "local $it" })
+    println(chained(Named(12), { "local" }, { "$this $it" }))
+    println(chainedValue(Plain(13), { "local" }, { "$this $it" }) + chainedLambda(Plain(14), { "local" }, { "$this $it" }))
     unit("text", { "<$this>" }, { "ran" })
 }

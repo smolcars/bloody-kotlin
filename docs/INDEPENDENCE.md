@@ -119,6 +119,7 @@ python3 tools/compare_kotlin.py "${KOTLIN_SOURCE:?}"
 proof check-files
 proof check-options
 proof check-same
+proof check-gradle
 proof check-repeats
 ```
 

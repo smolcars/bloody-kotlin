@@ -18,7 +18,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
 /**
- * Runs the box tests that tools/kotlin_suites.py compiled. Each line of stdin is a
+ * Runs the box tests that tools/proof/kotlin_suites.blood compiled. Each line of stdin is a
  * test: an id, 1 if it uses kotlin-reflect, the class with box() and its
  * class path, separated by tabs. For each, it prints the id, a status and
  * a detail, separated by tabs: OK; FAIL and what box() returned; VERIFY,

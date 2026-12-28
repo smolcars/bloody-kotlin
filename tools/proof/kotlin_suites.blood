@@ -1,0 +1,815 @@
+/// Runs JetBrains' box and diagnostics tests with our compiler and writes what came out as reports.
+///
+/// A box test is compiled and its box() has to return "OK". A diagnostics test marks where Kotlin reports which error or
+/// warning, and the reports tell whether we do as well. The namespace compare_kotlin compares them with the baseline.
+namespace kotlin_suites
+
+/// What a suite uses of the host. Several threads do.
+pub bundle Host = { std.sys.Fs, std.sys.Process, std.sys.Clock }
+
+/// How long a compile and a test may take.
+@derive(Copy)
+pub struct Limits { compile: u64 = 120, box: u64 = 10 }
+
+/// Java annotations in the Kotlin repository, each after the tests that compile against them.
+priv const FOREIGN: [(str, str); 3] = [
+    ("foreignAnnotationsTests/tests/", "third-party/annotations"), (JAVA8, "third-party/java8-annotations"),
+    ("foreignAnnotationsTests/java11Tests/", "third-party/java9-annotations"),
+]
+priv const JAVA8: str = "foreignAnnotationsTests/java8Tests/"
+/// The JDK has these packages, but the small one doesn't that Kotlin's tests get without FULL_JDK.
+priv const NOT_IN_MOCK_JDK: [str; 3] = ["java.util.function", "java.util.stream", "java.time"]
+
+/// How the messages of the backend's errors start, each after the error's name if a test may switch it off.
+priv const BACKEND: [(str, str); 7] = [
+    ("CONFLICTING_JVM_DECLARATIONS", "platform declaration clash"), ("CONFLICTING_INHERITED_JVM_DECLARATIONS", "inherited platform declarations clash"),
+    ("ACCIDENTAL_OVERRIDE", "accidental override"), ("DUPLICATE_CLASS_NAMES", "duplicate JVM class name"),
+    ("PRIVATE_TYPE_USED_IN_NON_PRIVATE_INLINE_FUNCTION_ERROR", "private type '"), ("", "the JVM back end can't "),
+    ("", "this annotation argument is not supported in a serializer's descriptor"),
+]
+
+/// Tests that the frozen reports call accepted although our compiler fails after its checks. In any other test the report shows that.
+priv const FAILS_LATE: [str; 3] = [
+    "tests/enum/entries/javaEnumAdditionalCases.kt", "tests/jvm/casesFromMT/javaConstFieldFromKotlinTopLevel.kt",
+    "tests/problems/javaClassWithEmptyAnnotationName.kt",
+]
+/// Errors of a declaration that ends in a syntax error. kotlinc reports them too, but JetBrains' tests don't, so no mark says so.
+priv const BEFORE_SYNTAX_ERRORS: [(str, str, str); 4] = [
+    ("tests/incompleteCode/incompleteAssignment.kt", "incompleteAssignment.kt:12", "NO_RETURN_IN_FUNCTION_WITH_BLOCK_BODY"),
+    ("tests/invalidAnnotation.kt", "invalidAnnotation.kt:8", "ABSTRACT_MEMBER_NOT_IMPLEMENTED"),
+    ("tests/problems/invalidCode.kt", "e.kt:9", "FINAL_SUPERTYPE"),
+    ("tests/problems/invalidCode.kt", "e.kt:9", "SUPERTYPE_NOT_INITIALIZED"),
+]
+
+/// The compiler of Java refused the sources, or broke.
+pub struct JavacFailed { said: str }
+
+// The programs that a worker talks to.
+
+/// The compile server and the JVM of one worker. Each is started again when it has ended.
+pub linear struct Pool { folder: str, compiler: Option<partner.Partner>, java: Option<partner.Partner> }
+
+@derive(Eq, Copy)
+priv enum Program { Compiler, Java }
+
+pub fn Pool.new(folder: str) -> Pool { Pool { folder: folder.clone(), compiler: .None, java: .None } }
+
+priv fn Pool.take(mut pool: Pool, program: Program) -> Option<partner.Partner> {
+    if program == .Compiler { std.mem.replace(mut pool.compiler, .None) } else { std.mem.replace(mut pool.java, .None) }
+}
+
+priv fn Pool.keep(mut pool: Pool, program: Program, move running: partner.Partner) needs { std.sys.Process } {
+    let before = if program == .Compiler { std.mem.replace(mut pool.compiler, .Some(move running)) } else { std.mem.replace(mut pool.java, .Some(move running)) }
+    match move before {
+        .Some(other) => partner.Partner.abort(move other)
+        .None => {}
+    }
+}
+
+/// An answer, or what the program said about errors when it gave none.
+priv struct Said { line: Option<str>, late: bool, errors: str }
+
+priv fn Pool.ask(mut pool: Pool, program: Program, command: std.sys.Command, line: str, seconds: u64, stop: Atomic<bool>) -> Said needs { Host } fails { std.sys.IoError, work.Refused } {
+    let running = match move pool.take(program) {
+        .Some(running) => running
+        .None => partner.Partner.start(command, std.path.join(pool.folder, if program == .Compiler { "compiler" } else { "java" }))?
+    }
+    let answer = {
+        errdefer partner.Partner.abort(move running)
+        running.ask(line, seconds, stop)?
+    }
+    if answer.line is .None { return Said { line: .None, late: answer.late, errors: partner.Partner.stop(move running, answer.late)?.said } }
+    pool.keep(program, move running)
+    Said { line: answer.line, late: answer.late, errors: "" }
+}
+
+/// Ends a program if it runs.
+priv fn Pool.stop(mut pool: Pool, program: Program) -> Option<partner.End> needs { Host } fails { std.sys.IoError } {
+    match move pool.take(program) {
+        .Some(running) => .Some(partner.Partner.stop(move running, false)?)
+        .None => .None
+    }
+}
+
+pub fn Pool.abort(move pool: Pool) needs { std.sys.Process } {
+    match move pool {
+        Pool { compiler, java, .. } => {
+            match move compiler { .Some(running) => partner.Partner.abort(move running), .None => {} }
+            match move java { .Some(running) => partner.Partner.abort(move running), .None => {} }
+        }
+    }
+}
+
+/// Ends both. The server has to end well.
+pub fn Pool.close(move pool: Pool) needs { Host } fails { std.sys.IoError, work.Refused } {
+    let ended = {
+        errdefer Pool.abort(move pool)
+        let _ = pool.stop(.Java)?
+        pool.stop(.Compiler)?
+    }
+    Pool.abort(move pool)
+    if ended is .Some(end) && end.code != 0 { fail work.refuse("A compile server ended with ${end.code}: ${end.said}") }
+}
+
+// What came out.
+
+/// A diagnostic of our compiler.
+pub struct Found { file: str, line: u64, severity: str, name: str, feature: str, text: str }
+
+/// The rows of one test in the reports about single diagnostics.
+pub struct Rows {
+    marks: Vec<Vec<str>> = [], missed: Vec<Vec<str>> = [], misnamed: Vec<Vec<str>> = [], missed_warnings: Vec<Vec<str>> = []
+    errors: Vec<Vec<str>> = [], warnings: Vec<Vec<str>> = []
+}
+
+pub struct Outcome { path: str, category: str, key: str = "", detail: str = "", rows: Rows = Rows {} }
+
+/// A category and its text, if a compile failed other than with a diagnostic.
+priv struct Problem { category: str, text: str }
+
+priv struct Compiled { ok: bool, folders: Vec<str>, found: Vec<Found>, problem: Option<Problem> }
+
+priv fn failed(move found: Vec<Found>, category: str, text: str) -> Compiled {
+    Compiled { ok: false, folders: [], found, problem: .Some(Problem { category: category.clone(), text: text.clone() }) }
+}
+
+/// A text for one column of a report, without addresses that are different each time.
+pub fn one_line(text: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let end = at + std.text.scalar_len(text.byte(at))
+        if text.matches_at(at, "/0x") {
+            let stop = hexadecimal(text, at + 3)
+            if stop > at + 3 { end = stop; at = stop }
+        } else if text.byte(at) == '@' {
+            let stop = hexadecimal(text, at + 1)
+            if stop > at + 1 && !(stop < text.len() && continues_word(text, stop)) { end = stop; at = stop }
+        }
+        if at < end { out.push(if text[at..end] is "\t" | "\r" | "\n" { " " } else { text[at..end] }) }
+        at = end
+    }
+    out
+}
+
+priv fn hexadecimal(text: str, at: u64) -> u64 { text.skip_bytes(at) { c => std.text.is_ascii_digit(c) || (c >= 'a' && c <= 'f') } }
+
+priv fn continues_word(text: str, at: u64) -> bool {
+    let c = std.text.decode_char(text, at).c
+    c == '_' || std.text.is_alphanumeric(std.text.Char(c))
+}
+
+/// One of the two suites with what all its tests need.
+pub struct Suite {
+    mode: kotlin_cases.Mode, compiler: str, kotlin: str, library: str, folder: str, environment: Vec<str>, limits: Limits
+    features: Map<str, bool> = Map.new(), severity: Map<str, str> = Map.new(), tests: Vec<kotlin_cases.Test> = []
+    /// The annotations for the tests of each folder in FOREIGN.
+    foreign: Vec<Vec<str>> = []
+    javac_program: str = "javac"
+    /// Set when one worker can't go on or a signal came. Then none goes on.
+    stop: Atomic<bool> = Atomic.new(false)
+}
+
+pub fn Suite.data(suite: Suite) -> str { std.path.join(suite.kotlin, "compiler/testData") }
+priv fn Suite.jar(suite: Suite, name: str) -> str { std.path.join(suite.library, name) }
+priv fn Suite.own(suite: Suite, name: str) -> str { std.path.join(suite.folder, name) }
+
+/// Writes the libraries that aren't published and finds the tests.
+pub fn Suite.prepare(mut suite: Suite) needs { Host } fails { std.sys.IoError, work.Refused, JavacFailed } {
+    suite.features = kotlin_cases.language_features(suite.kotlin)?
+    if suite.mode == .Box {
+        suite.javac(suite.own("runner"), [], ["tests/fixtures/bench/conformance/BoxRunner.java"])?
+    } else {
+        suite.severity = kotlin_cases.severities(suite.kotlin)?
+        minimal_library.write(suite.jar("kotlin-stdlib.jar"), suite.own("minimal-stdlib.jar"))?
+        suite.write_mock_jdk()?
+        suite.compile_annotations()?
+    }
+    suite.tests = kotlin_cases.find_tests(suite.kotlin, suite.mode, suite.features)?
+}
+
+priv fn Suite.write_mock_jdk(suite: Suite) needs { std.sys.Fs } fails { std.sys.IoError, work.Refused } {
+    let name = "java/lang/Deprecated.class"
+    let bytes = std.sys.Fs.read(std.path.join(suite.kotlin, "third-party/mockJDKs/mockJDK/jre/lib/rt.jar"))?
+    for member in jar.members(bytes)? {
+        if member.name != name { continue }
+        let files: Vec<trees.Entry> = [trees.Entry { path: name.clone(), data: .Some(jar.content(bytes, member)?) }]
+        std.sys.Fs.write_atomic(suite.own("mock-jdk.jar"), jar.pack(files))?
+        return
+    }
+    fail work.refuse("Kotlin's small JDK has no $name")
+}
+
+priv fn Suite.compile_annotations(mut suite: Suite) needs { Host } fails { std.sys.IoError, work.Refused, JavacFailed } {
+    let path: Vec<str> = []
+    path.push(suite.javac_folder("jsr305", std.path.join(suite.kotlin, "third-party/jsr305"), path)?)
+    path.push(suite.javac_folder("stubs", "tests/fixtures/bench/conformance/stubs", path)?)
+    path.push(suite.jar("kotlin-annotations-jvm.jar"))
+    path.push(suite.javac_folder("jsr305-test", std.path.join(suite.data(), "diagnostics/helpers/jsr305_test_annotations"), path)?)
+    for (_, source) in FOREIGN {
+        let all: Vec<str> = [suite.javac_folder(scan.base(source), std.path.join(suite.kotlin, source), path)?]
+        all.append_cloned(path)
+        suite.foreign.push(all)
+    }
+}
+
+priv fn Suite.javac_folder(suite: Suite, name: str, source: str, path: Vec<str>) -> str needs { Host } fails { std.sys.IoError, work.Refused, JavacFailed } {
+    let out = suite.own("foreign/$name")
+    suite.javac(out, path, work.files(source, ".java")?)?
+    out
+}
+
+// Java.
+
+priv fn Suite.javac(suite: Suite, out: str, path: Vec<str>, sources: Vec<str>) needs { Host } fails { std.sys.IoError, JavacFailed, work.Refused } {
+    std.sys.Fs.make_dir_all(out)?
+    let args: Vec<str> = ["-d", out.clone(), "-nowarn", "-proc:none"]
+    let (modules, others): (Vec<str>, Vec<str>) = ([], [])
+    let is_module = sources.any { source => scan.base(source) == "module-info.java" }
+    for entry in path {
+        if is_module && std.sys.Fs.exists(std.path.join(entry, "module-info.class"))? { modules.push(entry.clone()) } else { others.push(entry.clone()) }
+    }
+    if !modules.is_empty() { args.append_move(["--module-path", std.text.join(modules, ":")]) }
+    if !others.is_empty() { args.append_move(["-cp", std.text.join(others, ":")]) }
+    let refused = suite.run_javac(args, sources)?
+    if refused is .Some(said) && module_of_package(said) is .Some(module) {
+        let root = source_root(sources)?
+        if !root.is_empty() {
+            // A class of one of the JDK's packages, as java.util.Date, compiles only as a patch of its module.
+            args.append_move(["--patch-module", "$module=$root"])
+            refused = suite.run_javac(args, sources)?
+        }
+    }
+    if refused is .Some(said) { fail JavacFailed { said } }
+}
+
+/// What javac says if it refuses the sources.
+priv fn Suite.run_javac(suite: Suite, args: Vec<str>, sources: Vec<str>) -> Option<str> needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.command(suite.javac_program)
+    command.args = args.clone()
+    command.args.append_cloned(sources)
+    command.env = .Some(suite.environment.clone())
+    command.stderr = .MergeStdout
+    command.timeout_ns = suite.limits.compile * 1_000_000_000
+    let done = std.sys.Process.run_status(command)?
+    if done.status is .Code(0) { .None } else { .Some(done.stdout) }
+}
+
+/// The module that javac names if a class belongs to a package of the JDK.
+priv fn module_of_package(said: str) -> Option<str> {
+    let start = "package exists in another module: "
+    let .Some(found) = (try said.find(start)).ok() else { return .None }
+    let end = said.skip_bytes(found + start.len()) { c => scan.is_word(c) || c == '.' }
+    if end == found + start.len() { .None } else { .Some(said[found + start.len()..end].clone()) }
+}
+
+/// The folder that the packages of all sources start from, or an empty text.
+priv fn source_root(sources: Vec<str>) -> str needs { std.sys.Fs } fails { std.sys.IoError, work.Refused } {
+    let root: Option<str> = .None
+    for source in sources {
+        let folder = std.path.parent(source) ?? ""
+        if scan.package_of(work.read(source)?, ";") is .Some(package) {
+            let end = "/${package.replace(".", "/")}"
+            if !folder.ends_with(end) { return "" }
+            folder = scan.without_end(folder, end)
+        }
+        if root is .Some(other) && other != folder { return "" }
+        root = .Some(folder)
+    }
+    root ?? ""
+}
+
+/// Kotlin finds the small JDK's classes before those of a library. Ours finds a library's first, so they have to go.
+priv fn without_jdk_classes(out: str) needs { std.sys.Fs } fails { std.sys.IoError, work.Refused } {
+    for top in ["java", "javax"] {
+        let folder = std.path.join(out, top)
+        if !std.sys.Fs.exists(folder)? { continue }
+        for file in work.files(folder, ".class")? {
+            let package = std.path.relative(out, std.path.parent(file) ?? "").replace("/", ".")
+            if !NOT_IN_MOCK_JDK.to_vec().contains(package) { std.sys.Fs.remove(file)? }
+        }
+    }
+}
+
+// Kotlin.
+
+/// A file to compile, with the module that it belongs to.
+priv struct Source { module: u64, path: str }
+
+/// The files of a module on disk.
+priv struct Sources { folder: str, names: Map<str, str>, java: Vec<str>, kotlin: Vec<Source> }
+
+/// Writes the files of some fragments. The most common one has the helpers.
+priv fn write_sources(case: kotlin_cases.Test, fragments: Vec<u64>, helpers: Vec<kotlin_cases.File>, folder: str) -> Sources needs { std.sys.Fs } fails { std.sys.IoError } {
+    let sources = Sources { folder: folder.clone(), names: Map.new(), java: [], kotlin: [] }
+    for i in 0..fragments.len() {
+        let module: view kotlin_cases.Module = case.modules[fragments[i]]
+        let below = if i == 0 { "" } else { "/_${module.name}" }
+        let base = "$folder$below"
+        for file in module.files { sources.write(fragments[i], base, file)? }
+        if i + 1 == fragments.len() {
+            for file in helpers { sources.write(fragments[i], base, file)? }
+        }
+    }
+    sources
+}
+
+priv fn Sources.write(mut sources: Sources, module: u64, folder: str, file: kotlin_cases.File) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.normalize("$folder/${file.name}")
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? folder)?
+    std.sys.Fs.write_atomic(path, file.text)?
+    sources.names.insert(path.clone(), file.name.clone())
+    if file.name.ends_with(".java") { sources.java.push(path) } else { sources.kotlin.push(Source { module, path }) }
+}
+
+/// Compiles the modules of a test one after the other, each against those before that it names.
+priv fn Suite.compile(suite: Suite, case: kotlin_cases.Test, folder: str, mut pool: Pool) -> Compiled needs { Host } fails { std.sys.IoError, work.Refused, JavacFailed } {
+    let box = suite.mode == .Box
+    let helpers: Vec<kotlin_cases.File> = []
+    for name in case.helpers() {
+        helpers.push(kotlin_cases.File { name: "helpers/$name", text: work.read(std.path.join(suite.data(), "diagnostics/helpers/$name"))? })
+    }
+    let outs: Map<str, str> = Map.new()
+    let (found, folders): (Vec<Found>, Vec<str>) = ([], [])
+    let last: u64 = 0
+    for i in 0..case.modules.len() { if !case.is_refined(case.modules[i].name) { last = i } }
+    for i in 0..case.modules.len() {
+        let module: view kotlin_cases.Module = case.modules[i]
+        // Those that refine it compile it, too.
+        if case.is_refined(module.name) { continue }
+        let out = "$folder/m$i/out"
+        std.sys.Fs.make_dir_all(out)?
+        let fragments = case.fragments(i)
+        let sources = write_sources(case, fragments, helpers, "$folder/m$i/src")?
+        let (path, friends): (Vec<str>, Vec<str>) = (suite.libraries_of(case), [])
+        let deps: Set<str> = Set.new()
+        for fragment in fragments {
+            let one: view kotlin_cases.Module = case.modules[fragment]
+            for name in one.deps { if outs.lookup(name) is .Some(dep) { if deps.insert(dep.clone()) { path.push(dep) } } }
+            for name in one.friends {
+                let .Some(dep) = outs.lookup(name) else { continue }
+                friends.push(dep.clone())
+                if deps.insert(dep.clone()) { path.push(dep) }
+            }
+        }
+        if !outs.contains(module.name) { outs.insert(module.name.clone(), out.clone()) }
+        if !sources.kotlin.is_empty() {
+            let args = suite.arguments(case, fragments, sources, out, path, friends)
+            if suite.compile_kotlin(args, sources.names, mut found, mut pool)? is .Some(problem) {
+                return Compiled { ok: false, folders: [], found, problem: if problem.category.is_empty() { .None } else { .Some(problem) } }
+            }
+        }
+        if !sources.java.is_empty() && (i < last || box) {
+            if !sources.kotlin.is_empty() { path.push(out.clone()) }
+            try { suite.javac(out, path, sources.java)? } catch {
+                JavacFailed { said } => {
+                    if i < last || !said.contains(".java:") { fail JavacFailed { said } }
+                    // The test's own Java code calls something that isn't there.
+                    return failed(found, "linkage error", said)
+                }
+                _ => ?
+            }
+            if sources.kotlin.is_empty() && i < last && !case.full_jdk() { without_jdk_classes(out)? }
+        }
+        folders.push(out)
+    }
+    Compiled { ok: true, folders, found, problem: .None }
+}
+
+/// Compiles one module. Returns what is wrong, with an empty category if the diagnostics say it.
+priv fn Suite.compile_kotlin(suite: Suite, args: Vec<str>, names: Map<str, str>, mut found: Vec<Found>, mut pool: Pool) -> Option<Problem> needs { Host } fails { std.sys.IoError, work.Refused } {
+    let command = std.sys.command(suite.compiler)
+    command.args = ["-serve"]
+    command.env = .Some(suite.environment.clone())
+    let said = pool.ask(.Compiler, command, std.json.encode(args), suite.limits.compile, suite.stop)?
+    let .Some(line) = said.line else { return .Some(Problem { category: "crash", text: if said.late { "timed out" } else { said.errors } }) }
+    let reply = server.Reply.read(line)?
+    let ended: Option<partner.End> = if reply.exit ?? false { pool.stop(.Compiler)? } else { .None }
+    let now = diagnostics(reply.out, names)?
+    let has_error = now.any { d => d.severity == "error" }
+    found.append_move(now)
+    if ended is .Some(end) && end.code != 0 { return .Some(Problem { category: "crash", text: "the server ended with ${end.code}: ${end.said}" }) }
+    if reply.code == 0 { return if has_error { .Some(Problem { category: "crash", text: "an error, but no exit code" }) } else { .None } }
+    if crash(reply.out) is .Some(text) { return .Some(Problem { category: "crash", text }) }
+    if has_error { return .Some(Problem { category: "", text: "" }) }
+    let lines = reply.out.trim().split("\n")
+    let text = lines[lines.len() - 1].clone()
+    .Some(Problem { category: "codegen error", text: if text.is_empty() { "exit code ${reply.code} without a message" } else { text } })
+}
+
+/// What the code generator says when it asks for something that isn't there or for a list of an impossible length.
+priv const BROKEN: [str; 3] = ["there is no element ", "there is no part ", "a list can't have "]
+
+/// The first line that says that the compiler itself broke.
+priv fn crash(said: str) -> Option<str> {
+    for line in said.split("\n") {
+        if line.starts_with("kc: internal compiler error: ") || line.starts_with("fatal error: ") { return .Some(line.clone()) }
+        for what in BROKEN { if line.contains(": code generation failed: $what") { return .Some(line.clone()) } }
+    }
+    .None
+}
+
+/// Reads the lines that -features makes the compiler print.
+priv fn diagnostics(said: str, names: Map<str, str>) -> Vec<Found> fails { work.Refused } {
+    let found: Vec<Found> = []
+    for line in said.split("\n") {
+        let parts = line.splitn("\t", 6)
+        if parts.len() != 6 || !(parts[2] is "error" | "warning") { continue }
+        let number = parts[1].split(":")[0].clone()
+        let at = if number.is_empty() { 0 } else {
+            try { std.num.parse_u64(number)? } catch { _ => { fail work.refuse("The compiler gives no line: $line") } }
+        }
+        found.push(Found {
+            file: names.lookup(parts[0]) ?? scan.base(parts[0]), line: at, severity: parts[2].clone(), name: parts[3].clone(), feature: parts[4].clone(), text: parts[5].clone(),
+        })
+    }
+    found
+}
+
+priv fn Suite.libraries_of(suite: Suite, case: kotlin_cases.Test) -> Vec<str> {
+    let path: Vec<str> = []
+    if suite.mode == .Diagnostics {
+        // Some of these have @NotNull of org.jetbrains.annotations as a type annotation. They have to come before the usual one.
+        let folder = if FOREIGN.any({ entry => case.path.starts_with(entry.0) }) { case.path.clone() } else if case.has("ENABLE_FOREIGN_ANNOTATIONS") { JAVA8.clone() } else { "" }
+        for i in 0..suite.foreign.len() { if folder.starts_with(FOREIGN[i].0) { path.append_cloned(suite.foreign[i]) } }
+        if !case.full_jdk() { path.push(suite.own("mock-jdk.jar")) }
+    }
+    path.push(suite.jar("annotations-13.0.jar"))
+    if suite.mode == .Box || case.with_stdlib() {
+        path.append_move([suite.jar("kotlin-stdlib.jar"), suite.jar("kotlin-test.jar")])
+    } else {
+        path.push(suite.own("minimal-stdlib.jar"))
+    }
+    if suite.mode == .Diagnostics && case.has("WITH_KOTLIN_JVM_ANNOTATIONS") { path.push(suite.jar("kotlin-annotations-jvm.jar")) }
+    if case.has("WITH_REFLECT") { path.push(suite.jar("kotlin-reflect.jar")) }
+    path
+}
+
+priv fn Suite.arguments(suite: Suite, case: kotlin_cases.Test, fragments: Vec<u64>, sources: Sources, out: str, path: Vec<str>, friends: Vec<str>) -> Vec<str> {
+    let module: view kotlin_cases.Module = case.modules[fragments[0]]
+    let (names, refines, owners): (Vec<str>, Vec<str>, Vec<str>) = ([], [], [])
+    for fragment in fragments {
+        let one: view kotlin_cases.Module = case.modules[fragment]
+        names.push(one.name.clone())
+        for name in one.refines { refines.push("${one.name}:$name") }
+    }
+    for source in sources.kotlin { owners.push("${case.modules[source.module].name}:${source.path}") }
+    let args: Vec<str> = ["-d", out.clone(), "-module-name", module.name.clone()]
+    if fragments.len() > 1 {
+        args.append_move(["-Xmulti-platform", "-Xfragments=${std.text.join(names, ",")}", "-Xfragment-refines=${std.text.join(refines, ",")}"])
+        if case.has("LENIENT_MODE") { args.push("-XXlenient-mode") }
+        args.push("-Xfragment-sources=${std.text.join(owners, ",")}")
+    }
+    args.append_move(["-cp", std.text.join(path, ":"), "-features", "-j", "1"])
+    if suite.mode == .Diagnostics { args.append_move(case.checker_flags(module)) }
+    if !friends.is_empty() { args.push("-friend-paths=${std.text.join(friends, ",")}") }
+    args.append_move(case.language_and_api_flags(module, suite.features))
+    if !case.has("ENABLE_EXPECT_ACTUAL_CLASSES_WARNING") { args.push("-Xexpect-actual-classes") }
+    let multiplatform = args.contains("-XXLanguage:+MultiPlatformProjects")
+    if fragments.len() == 1 && multiplatform {
+        // No other fragment refines it, so its expect declarations need no actual ones.
+        args.append_move(["-Xfragments=${module.name}", "-Xfragment-sources=${std.text.join(owners, ",")}"])
+    }
+    if case.has("SEPARATE_KMP_COMPILATION") && (multiplatform || fragments.len() > 1) { args.push("-Xseparate-kmp-compilation") }
+    args.append_move(case.other_flags(module))
+    if !sources.java.is_empty() {
+        // Kotlin finds a class of these folders only in the file that has its name. A folder with a module-info.java is a module.
+        let roots: Vec<str> = []
+        for file in sources.java { if scan.base(file) == "module-info.java" { roots.push(std.path.parent(file) ?? "") } }
+        if roots.is_empty() { roots.push(sources.folder.clone()) }
+        args.push("-Xjava-source-roots=${std.text.join(roots, ",")}")
+    }
+    for source in sources.kotlin { args.push(source.path.clone()) }
+    args
+}
+
+// The verdict.
+
+/// Runs the test with a number.
+pub fn Suite.run_one(suite: Suite, number: u64, mut pool: Pool) -> Outcome needs { Host } fails { std.sys.IoError, work.Refused } {
+    let case = suite.tests[number].clone()
+    let reason = if suite.mode == .Box { case.skipped_by_box(suite.features) } else { case.skipped_by_diagnostics(suite.features) }
+    if !reason.is_empty() { return Outcome { path: case.path, category: "skip", key: reason } }
+    let folder = suite.own("$number")
+    let outcome = try {
+        if suite.mode == .Box { suite.run_box(mut case, folder, mut pool)? } else { suite.run_diagnostics(mut case, folder, mut pool)? }
+    } catch {
+        JavacFailed { said } => Outcome { path: case.path.clone(), category: "codegen error", key: "harness error", detail: said }
+        _ => ?
+    }
+    std.sys.Fs.remove_tree(folder)?
+    outcome
+}
+
+/// The first error that says that our compiler lacks something.
+priv fn unsupported(errors: Vec<Found>) -> Option<Found> {
+    for d in errors { if is_unsupported(d) { return .Some(d.clone()) } }
+    .None
+}
+
+priv fn is_unsupported(d: Found) -> bool { !d.feature.is_empty() || (d.name.is_empty() && d.text.contains("not supported")) }
+
+priv fn Found.shown(d: Found) -> str { "${d.file}:${d.line}: ${d.text}" }
+
+/// The diagnostics with a severity.
+priv fn those(found: Vec<Found>, severity: str) -> Vec<Found> {
+    let some: Vec<Found> = []
+    for d in found { if d.severity == severity { some.push(d.clone()) } }
+    some
+}
+
+priv fn Suite.run_box(suite: Suite, mut case: kotlin_cases.Test, folder: str, mut pool: Pool) -> Outcome needs { Host } fails { std.sys.IoError, work.Refused, JavacFailed } {
+    for module in mut case.modules {
+        for file in mut module.files {
+            // Some are templates for each backend, and some have marks.
+            let source = file.text.replace("OPTIONAL_JVM_INLINE_ANNOTATION", "@JvmInline").replace("BACKEND_UNDER_TEST", "\"JVM\"")
+            file.text = kotlin_cases.without_markup(source, "").0
+        }
+    }
+    let done = suite.compile(case, folder, mut pool)?
+    if !done.ok {
+        if done.problem is .Some(problem) { return Outcome { path: case.path.clone(), category: problem.category, detail: problem.text } }
+        let errors = those(done.found, "error")
+        let lacking = unsupported(errors)
+        let category = if lacking.is_some() { "parse/unsupported" } else { "check error" }
+        return Outcome { path: case.path.clone(), category, detail: (lacking ?? errors[0].clone()).shown() }
+    }
+    let .Some(file) = case.box_file() else { fail work.refuse("${case.path} has no box()") }
+    let command = std.sys.command("java")
+    command.args = [
+        "-XX:+UseSerialGC", "-XX:TieredStopAtLevel=1", "-cp", suite.own("runner"), "BoxRunner",
+        "${suite.jar("kotlin-stdlib.jar")}:${suite.jar("kotlin-test.jar")}", suite.jar("kotlin-reflect.jar"), "${suite.limits.box}",
+    ]
+    command.env = .Some(suite.environment.clone())
+    done.folders.reverse()
+    let line = "x\t${if case.has("WITH_REFLECT") { "1" } else { "0" }}\t${programs.facade(file.name, file.text)}\t${std.text.join(done.folders, ":")}"
+    let said = pool.ask(.Java, command, line, suite.limits.box + 30, suite.stop)?
+    let (status, detail) = match said.line {
+        .Some(answer) => {
+            let parts = answer.splitn("\t", 3)
+            if parts.len() != 3 { fail work.refuse("The answer of the JVM that runs the tests: $answer") }
+            (parts[1].clone(), parts[2].clone())
+        }
+        .None => (if said.late { "TIMEOUT" } else { "DIED" }, said.errors)
+    }
+    // It leaves after that.
+    if status == "TIMEOUT" { let _ = pool.stop(.Java)? }
+    let category = match status {
+        "OK" => "pass"
+        "FAIL" => "wrong result"
+        "NOBOX" | "LINKAGE" => "linkage error"
+        "VERIFY" => "VerifyError"
+        "EXCEPTION" => "exception"
+        _ => "timeout"
+    }
+    let key = if category == "pass" { "" } else { status }
+    Outcome { path: case.path.clone(), category, key, detail }
+}
+
+/// What a diagnostics test expects and what it got.
+priv struct Verdict {
+    marks: Vec<kotlin_cases.Mark>, texts: Map<str, str>, invalid: bool
+    errors: Vec<Found>, warnings: Vec<Found>
+}
+
+priv fn is_at(d: Found, mark: kotlin_cases.Mark) -> bool { d.file == mark.file && d.line == mark.line }
+
+/// The names that a test's own setup allows, which the helpers have.
+priv fn is_reserved_name(case: kotlin_cases.Test, d: Found) -> bool {
+    (d.text.starts_with("names _, __, ___") && d.file.starts_with("helpers/"))
+        || (d.text.starts_with("names _, __, ___, ..., can be used only in back-ticks") && case.has("CHECK_TYPE"))
+}
+
+priv fn Suite.is_error(suite: Suite, name: str) -> bool { suite.severity.lookup(name) == .Some("error") }
+
+priv fn Suite.run_diagnostics(suite: Suite, mut case: kotlin_cases.Test, folder: str, mut pool: Pool) -> Outcome needs { Host } fails { std.sys.IoError, work.Refused, JavacFailed } {
+    let verdict = Verdict { marks: [], texts: Map.new(), invalid: false, errors: [], warnings: [] }
+    let with_stdlib = case.with_stdlib()
+    for module in mut case.modules {
+        for file in mut module.files {
+            let source = if !with_stdlib && file.name.ends_with(".kt") { kotlin_cases.with_calls_of_members(file.text) } else { file.text.clone() }
+            let (text, marks) = kotlin_cases.without_markup(source, file.name)
+            verdict.texts.insert(file.name.clone(), text.clone())
+            verdict.marks.append_move(marks)
+            file.text = text
+        }
+    }
+    let expected: Vec<str> = []
+    for mark in verdict.marks { if suite.is_error(mark.name) && !expected.contains(mark.name) { expected.push(mark.name.clone()) } }
+    verdict.invalid = !expected.is_empty() || case.stops_early(suite.severity)
+    let done = suite.compile(case, folder, mut pool)?
+    if done.problem is .Some(problem) && problem.category == "crash" { return Outcome { path: case.path.clone(), category: "crash", key: problem.text.clone() } }
+    let errors = those(done.found, "error")
+    if unsupported(errors) is .Some(d) {
+        return Outcome { path: case.path.clone(), category: "parse/unsupported", key: if d.feature.is_empty() { "checker" } else { d.feature.clone() }, detail: d.shown() }
+    }
+    errors.retain { d => !is_reserved_name(case, d) }
+    // Kotlin refuses the test for an error too that the test switches off.
+    let any_error = !errors.is_empty()
+    let switched = case.values("DIAGNOSTICS")
+    errors.retain { d => !BACKEND.any({ entry => !entry.0.is_empty() && d.text.starts_with(entry.1) && switched.contains("-${entry.0}") }) }
+    let rejected = !errors.is_empty() || (verdict.invalid && any_error)
+    verdict.errors = errors
+    verdict.warnings = those(done.found, "warning")
+    let outcome = Outcome { path: case.path.clone(), category: "accepts valid" }
+    if verdict.invalid && rejected {
+        outcome.category = "rejects invalid"
+        outcome.key = if suite.hits(verdict, expected.is_empty()) { "on an expected line" } else { "elsewhere" }
+    } else if rejected {
+        outcome.category = "rejects valid"
+        outcome.key = verdict.errors[0].name.clone()
+        outcome.detail = verdict.errors[0].shown()
+    } else if verdict.invalid {
+        outcome.category = "accepts invalid"
+        outcome.key = if expected.is_empty() { "(no error marked)" } else { std.text.join(expected, "; ") }
+    }
+    if done.problem is .Some(problem) && !FAILS_LATE.to_vec().contains(case.path) { outcome.detail = problem.text.clone() }
+    outcome.rows = suite.rows(case, verdict, outcome.category, expected.is_empty())
+    outcome
+}
+
+/// Whether an error is on the line of a mark. Only those of errors count if there are any.
+priv fn Suite.hits(suite: Suite, verdict: Verdict, of_any: bool) -> bool {
+    verdict.marks.any { mark => (of_any || suite.is_error(mark.name)) && verdict.errors.any({ d => is_at(d, mark) }) }
+}
+
+/// A text in a report about single diagnostics.
+priv fn plain(text: str) -> str { text.replace("\t", " ").replace("\n", " ") }
+
+/// The rows of a test in the reports about single diagnostics.
+priv fn Suite.rows(suite: Suite, case: kotlin_cases.Test, verdict: Verdict, category: str, no_error_marked: bool) -> Rows {
+    let rows = Rows {}
+    for mark in verdict.marks {
+        let severity = suite.severity.lookup(mark.name) ?? "-"
+        let at = "${mark.file}:${mark.line}"
+        let found = if severity == "warning" { verdict.warnings.any { d => is_at(d, mark) && d.name == mark.name } } else { verdict.errors.any { d => is_at(d, mark) } }
+        let row: Vec<str> = [case.path.clone(), category.clone(), at.clone(), mark.name.clone(), severity.clone(), if found { "hit" } else { "miss" }]
+        if !found && severity is "error" | "warning" {
+            let cause = if severity == "error" && category == "accepts invalid" { "accepted" } else if severity == "error" && is_only_ours(case, mark, verdict.texts) { "environment" } else { "missing-check" }
+            row.push(cause.clone())
+            let missed: Vec<str> = [case.path.clone(), at.clone(), mark.name.clone(), cause]
+            if severity == "error" { rows.missed.push(missed) } else { rows.missed_warnings.push(missed) }
+        }
+        rows.marks.push(row)
+        if severity == "error" && !verdict.errors.any({ d => is_at(d, mark) && d.name == mark.name }) {
+            let names: Vec<str> = []
+            for d in verdict.errors { if is_at(d, mark) { names.push(if d.name.is_empty() { "-" } else { d.name.clone() }) } }
+            names.sort()
+            names.dedup()
+            rows.misnamed.push([case.path.clone(), at, mark.name.clone(), if names.is_empty() { "missed" } else { std.text.join(names, ",") }])
+        }
+    }
+    let off = case.switched_off(verdict.marks)
+    // Where Kotlin's frontend finds nothing, its backend may refuse the test, and no mark can say so.
+    let phase = case.values("RUN_PIPELINE_TILL").get_cloned(0) ?? ""
+    let backend = no_error_marked && (verdict.invalid || phase is "FIR2IR" | "LOWERINGS")
+    for d in verdict.errors {
+        let at = "${d.file}:${d.line}"
+        let known = BEFORE_SYNTAX_ERRORS.any { entry => entry.0 == case.path && entry.1 == at && entry.2 == d.name }
+        let by_backend = backend && (d.name.is_empty() || BACKEND.any({ entry => d.text.starts_with(entry.1) }))
+        if known || by_backend || off.contains(d.name) || verdict.marks.any({ mark => is_at(d, mark) }) { continue }
+        rows.errors.push([case.path.clone(), category.clone(), at, if d.name.is_empty() { "-" } else { d.name.clone() }, plain(d.text)])
+    }
+    for d in verdict.warnings {
+        if off.contains(d.name) || off.contains("warnings") || d.file.starts_with("helpers/") || verdict.marks.any({ mark => is_at(d, mark) && mark.name == d.name }) { continue }
+        rows.warnings.push([case.path.clone(), category.clone(), "${d.file}:${d.line}", d.name.clone(), plain(d.text)])
+    }
+    rows
+}
+
+/// Whether we find a name only because we compile against the whole JDK.
+priv fn is_only_ours(case: kotlin_cases.Test, mark: kotlin_cases.Mark, texts: Map<str, str>) -> bool {
+    if case.full_jdk() { return false }
+    if mark.name != "UNRESOLVED_IMPORT" { return mark.name == "UNRESOLVED_REFERENCE" && mark.text == "parameters" }
+    let lines = (texts.lookup(mark.file) ?? "").split("\n")
+    let line = lines[mark.line - 1].trim()
+    let imported = if line.starts_with("import ") { line["import ".len()..].trim() } else { line }
+    let end = imported.skip_bytes(0) { c => !scan.is_space(c) }
+    let package = ""
+    let name = imported[0..end].clone()
+    let words = name.split(".")
+    for word in words {
+        package.push(if package.is_empty() { word } else { ".$word" })
+        if word == mark.text { return NOT_IN_MOCK_JDK.to_vec().contains(package) }
+    }
+    false
+}
+
+// The workers.
+
+/// What a worker did until no test was left or something broke.
+pub struct Share { done: Vec<(u64, Outcome)>, broken: str }
+
+/// Takes one test after the other until none is left.
+pub fn Suite.work(suite: Suite, worker: u64, next: Atomic<u64>) -> Share needs { Host } {
+    let share = Share { done: [], broken: "" }
+    // The test that runs, to say where it broke.
+    let at = ""
+    let broken = ""
+    try {
+        let folder = suite.own("worker$worker")
+        std.sys.Fs.make_dir_all(folder)?
+        let pool = Pool.new(folder)
+        {
+            errdefer Pool.abort(move pool)
+            loop {
+                if suite.stop.load(.Relaxed) { fail work.refuse("Interrupted") }
+                let number = next.fetch_add(1, .Relaxed)
+                if number >= suite.tests.len() { break }
+                at = "${suite.tests[number].path}: "
+                share.done.push((number, suite.run_one(number, mut pool)?))
+                at = ""
+            }
+        }
+        Pool.close(move pool)?
+    } catch {
+        std.sys.IoError { path, kind } => { broken = "$at$path: ${kind.message()}" }
+        work.Refused { why } => { broken = "$at$why" }
+    }
+    // The others only stop because of the first.
+    if !broken.is_empty() && !suite.stop.swap(true, .SeqCst) { share.broken = broken }
+    share
+}
+
+/// Stops the workers when someone wants this program to end. Their compilers wouldn't notice, as they are in groups of their own.
+priv fn Suite.watch(suite: Suite, signals: std.sys.SignalWatcher, working: Atomic<bool>) needs { std.sys.Signals } fails { std.sys.IoError } {
+    while working.load(.SeqCst) {
+        if std.sys.Signals.wait(signals, .Some(100_000_000))? is .Some(_) { suite.stop.store(true, .SeqCst) }
+    }
+}
+
+/// Runs all tests of a suite that is prepared, until one of the signals comes. The outcomes are in the order of its folders.
+pub fn Suite.run(suite: Suite, jobs: u64, signals: std.sys.SignalWatcher) -> Vec<Outcome> needs { Host, std.sys.Signals, std.tasks.Tasks } fails { work.Refused } {
+    let (next, working): (Atomic<u64>, Atomic<bool>) = (Atomic.new(0), Atomic.new(true))
+    let all: Vec<(u64, Outcome)> = []
+    let shares = scope {
+        let workers = fork {
+            let shares = std.tasks.for_n_bounded(jobs, jobs, { worker => suite.work(worker, next) })
+            working.store(false, .SeqCst)
+            shares
+        }
+        let deaf = try {
+            suite.watch(signals, working)?
+            ""
+        } catch { std.sys.IoError { kind, .. } => "Can't wait for signals: ${kind.message()}" }
+        if !deaf.is_empty() { suite.stop.store(true, .SeqCst) }
+        let shares = std.tasks.Task.join_ok(move workers)
+        if !deaf.is_empty() { shares.push(Share { done: [], broken: deaf }) }
+        shares
+    }
+    for share in shares {
+        if !share.broken.is_empty() { fail work.refuse(share.broken) }
+        all.append_cloned(share.done)
+    }
+    if suite.stop.load(.SeqCst) { fail work.refuse("Interrupted") }
+    if all.len() != suite.tests.len() { fail work.refuse("${suite.tests.len()} tests, but ${all.len()} results") }
+    all.sort_by { a, b => a.0.cmp(b.0) }
+    let outcomes: Vec<Outcome> = []
+    for (_, outcome) in move all { outcomes.push(outcome) }
+    outcomes
+}
+
+// The reports.
+
+/// A report's name and text.
+pub struct Report { name: str, text: str }
+
+priv fn table(name: str, rows: Vec<Vec<str>>) -> Report {
+    let text = ""
+    for row in rows { text.push("${std.text.join(row, "\t")}\n") }
+    Report { name: name.clone(), text }
+}
+
+/// All rows of one kind.
+priv fn gathered(outcomes: Vec<Outcome>, pick: Rows -> view Vec<Vec<str>>) -> Vec<Vec<str>> {
+    let rows: Vec<Vec<str>> = []
+    for outcome in outcomes { rows.append_cloned(pick(outcome.rows)) }
+    rows
+}
+
+/// A report with a header. Its rows are in order, or there is an empty one.
+priv fn sorted(name: str, last: str, move rows: Vec<Vec<str>>) -> Report {
+    rows.sort_by { a, b => std.text.join(a, "\t").cmp(std.text.join(b, "\t")) }
+    if rows.is_empty() { rows.push([""]) }
+    let all: Vec<Vec<str>> = [["path", "file:line", "name", last.clone()]]
+    all.append_move(rows)
+    table(name, all)
+}
+
+pub fn reports(outcomes: Vec<Outcome>, mode: kotlin_cases.Mode) -> Vec<Report> {
+    let rows: Vec<Vec<str>> = []
+    for outcome in outcomes { rows.push([outcome.path.clone(), outcome.category.clone(), one_line(outcome.key), one_line(outcome.detail)]) }
+    rows.sort_by { a, b => a[0].cmp(b[0]) }
+    let all: Vec<Vec<str>> = [["path", "category", "key", "detail"]]
+    all.append_move(rows)
+    if mode == .Box { return [table("box.tsv", all)] }
+    [
+        table("diagnostics.tsv", all),
+        sorted("diagnostics-missed.tsv", "cause", gathered(outcomes) { rows => rows.missed }),
+        sorted("diagnostics-missed-warnings.tsv", "cause", gathered(outcomes) { rows => rows.missed_warnings }),
+        sorted("diagnostics-misnamed.tsv", "kc", gathered(outcomes) { rows => rows.misnamed }),
+        table("diagnostics-stray.tsv", gathered(outcomes) { rows => rows.errors }),
+        table("diagnostics-warnings.tsv", gathered(outcomes) { rows => rows.warnings }),
+        table("diagnostics-marks.tsv", gathered(outcomes) { rows => rows.marks }),
+    ]
+}

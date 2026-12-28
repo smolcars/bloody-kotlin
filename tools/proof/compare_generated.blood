@@ -1,0 +1,437 @@
+/// Generates Kotlin from a seed and compares what both compilers accept and what the programs print.
+///
+/// It writes random statements about number literals, branches, `?:`, generic calls, overloads and lambdas, which call the
+/// functions of tests/generated/Prelude.kt. It also writes trees of `if`, `when`, `try`, `?:` and `!!` alone, for each way to
+/// use a value, and nests thirty kinds of call deeply, since a compiler that checks an argument twice takes twice as long
+/// for each level.
+///
+/// The default run is the one that CI makes. tests/generated/known.tsv lists its differences. A new one fails, and so does
+/// one that is gone, until --update-known records it.
+///
+/// For a longer search raise --count and --trees or change --seed. About one statement in fifty differs already, so give the
+/// compiler from before a change as --base: then a difference that it has too doesn't count. Statements given as arguments
+/// run instead of generated ones.
+namespace compare_generated
+
+priv const PRELUDE: str = "tests/generated/Prelude.kt"
+priv const KNOWN: str = "tests/generated/known.tsv"
+priv const HEADER: str = "program\tjetbrains\tours"
+/// How many statements a program has.
+priv const BATCH: u64 = 50
+priv const COUNT: u64 = 3000
+priv const TREES: u64 = 400
+/// How long our compiler may take, in nanoseconds. A call that is checked twice at each level takes minutes.
+priv const LIMIT: u64 = 10_000_000_000
+/// How many characters of an error are shown.
+priv const SHOWN: u64 = 300
+
+/// Generate Kotlin from a seed and compare what both compilers accept and what the programs print. A difference that tests/generated/known.tsv doesn't list fails, and so does one that is gone.
+@derive(cli.Command)
+@cli.Command(name: "compare-generated")
+priv struct Options {
+    @cli.Command(positional, value_name: "STATEMENT", help: "Statements to run instead of generated ones")
+    statements: Vec<str>
+    @cli.Command(help: "Where the random numbers start")
+    seed: i64 = 1
+    @cli.Command(help: "Statements to generate")
+    count: u64 = COUNT
+    @cli.Command(help: "Trees of branches to generate")
+    trees: u64 = TREES
+    @cli.Command(value_name: "FILE", help: "Another build of our compiler")
+    compiler: Option<str>
+    @cli.Command(value_name: "FILE", help: "An older build. A difference that it has too doesn't count")
+    base: Option<str>
+    @cli.Command(help: "Run JetBrains' compiler again and keep nothing of it")
+    no_cache: bool
+    @cli.Command(help: "Record the differences of this run as known")
+    update_known: bool
+    @cli.Command(short: "j", help: "How many run at a time")
+    jobs: u64 = 4
+}
+
+priv fn Options.is_default(options: Options) -> bool {
+    options.statements.is_empty() && options.base is .None && options.seed == 1 && options.count == COUNT && options.trees == TREES
+}
+
+/// What came of a statement or a program: what it printed, or why there is nothing to run.
+@derive(Eq, Show)
+pub enum Outcome { Printed(str), Refused(str), Crashed(str), Slow }
+
+/// The compilers word their errors differently, and a crash names temporary files, so only the kind counts.
+pub fn Outcome.short(outcome: Outcome) -> str {
+    match outcome {
+        .Printed(text) => text.clone()
+        .Refused(_) => "refused"
+        .Crashed(_) => "crashed"
+        .Slow => "slow"
+    }
+}
+
+pub fn Outcome.shown(outcome: Outcome) -> str {
+    match outcome {
+        .Refused(why) | .Crashed(why) => "${outcome.short()}:\t${lines.start(why, SHOWN)}"
+        _ => outcome.short()
+    }
+}
+
+// The statements.
+
+/// A text with its breaks and tabs written out, for one column of a table.
+priv fn one_line(text: str) -> str { text.replace("\\", "\\\\").replace("\n", "\\n").replace("\t", "\\t") }
+
+/// The errors in what a compiler said, each with its line in Main.kt. The last one of a line counts.
+priv fn errors_in(said: str) -> Map<u64, str> {
+    let found: Map<u64, str> = Map.new()
+    for line in said.split("\n") {
+        let at: u64 = 0
+        while (try line.find_from("Main.kt:", at)).ok() is .Some(start) {
+            at = start + "Main.kt:".len()
+            let end = scan.digits(line, at)
+            if end == at || !line.matches_at(end, ":") { continue }
+            let column = scan.digits(line, end + 1)
+            if column == end + 1 || !line.matches_at(column, ": ") || line.matches_at(column + 2, "warning") { continue }
+            if (try std.num.parse_u64(line[at..end])).ok() is .Some(number) { found.insert(number, line[column + 2..].clone()) }
+            break
+        }
+    }
+    found
+}
+
+/// What each statement printed, or why it didn't compile. `attempt` compiles a program and runs it.
+pub fn outcomes(prelude: str, statements: Vec<generated.Statement>, attempt: str -> Result<Outcome, work.Refused>) -> Map<u64, Outcome> fails { work.Refused } {
+    let found: Map<u64, Outcome> = Map.new()
+    let groups: Vec<Vec<generated.Statement>> = [statements.clone()]
+    // Groups that were slow or crashed. Neither names a line, so each half of them runs as a group too.
+    let failed: Vec<(Vec<generated.Statement>, Outcome)> = []
+    let next: u64 = 0
+    while next < groups.len() {
+        let left = groups[next].clone()
+        next += 1
+        while !left.is_empty() {
+            let (text, places) = generated.program(prelude, left)
+            let whole = attempt(text)?
+            if whole is .Printed(printed) {
+                let all = printed_by(printed, left)?
+                for (key, outcome) in all.entries() { found.insert(key, outcome.clone()) }
+                break
+            }
+            if whole is .Refused(said) {
+                let errors = errors_in(said)
+                if !errors.is_empty() {
+                    let refused: Set<u64> = Set.new()
+                    for (line, why) in errors.entries() {
+                        let .Some(key) = places.lookup(line) else { fail work.refuse("A compiler refused the prelude: $why") }
+                        let _ = refused.insert(key)
+                        found.insert(key, .Refused(why.clone()))
+                    }
+                    left.retain { one => !refused.contains(one.key) }
+                    continue
+                }
+                whole = .Crashed(said.clone())
+            }
+            if left.len() > 1 {
+                let half = left.len() / 2
+                groups.push(left.slice(0, half))
+                groups.push(left.slice(half, left.len()))
+            }
+            failed.push((left.clone(), whole.clone()))
+            break
+        }
+    }
+    // The halves come behind their group, so this knows what they did.
+    failed.reverse()
+    for (left, whole) in failed {
+        if left.any({ one => is_like(found.lookup(one.key), whole) }) { continue }
+        // Only the statements together do it. Tell it at the first that doesn't fail in another way.
+        let culprit = left[0].key
+        for one in left {
+            if !(found.lookup(one.key) is .Some(.Refused(_)) | .Some(.Crashed(_)) | .Some(.Slow)) {
+                culprit = one.key
+                break
+            }
+        }
+        found.insert(culprit, whole.clone())
+    }
+    found
+}
+
+priv fn is_like(one: Option<Outcome>, other: Outcome) -> bool {
+    if one is .Some(outcome) { outcome.short() == other.short() } else { false }
+}
+
+/// What each statement printed. Each runs twice, after a line with # and its number.
+priv fn printed_by(printed: str, statements: Vec<generated.Statement>) -> Map<u64, Outcome> fails { work.Refused } {
+    let all: Map<u64, Vec<str>> = Map.new()
+    for one in statements { all.insert(one.key, []) }
+    let parts = without_end(printed).split("\n#")
+    for i in 1..parts.len() {
+        let space = parts[i].find(" ") ?? parts[i].len()
+        let key = (try std.num.parse_u64(parts[i][0..space])).ok()
+        if key is .Some(number) && all.contains(number) {
+            all.push_entry(number, one_line(if space < parts[i].len() { parts[i][space + 1..].clone() } else { "" }))
+        } else {
+            fail work.refuse("A program printed something else than its statements: ${parts[i]}")
+        }
+    }
+    let found: Map<u64, Outcome> = Map.new()
+    for (key, texts) in all.entries() { found.insert(key, .Printed(if texts.len() == 2 { std.text.join(texts, " | ") } else { "died: ${shown.list(texts)}" })) }
+    found
+}
+
+/// What a program printed without its last line, which says that it got there.
+priv fn without_end(printed: str) -> str { scan.without_end(printed, "\n#end ") }
+
+/// A printed text without the numbers of objects, which are different each time.
+fn without_numbers(text: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while (try text.find_from("@", at)).ok() is .Some(found) {
+        out.push(text[at..found + 1])
+        at = text.skip_bytes(found + 1) { c => std.text.is_ascii_digit(c) || (c >= 'a' && c <= 'f') }
+    }
+    "$out${text[at..]}"
+}
+
+// The compilers.
+
+/// What all threads read. JetBrains' compiler is no build of ours.
+priv struct Task { setup: compilers.Setup, builds: Vec<Option<str>>, prelude: str, batches: Vec<Vec<generated.Statement>>, nests: Vec<generated.Nest> }
+
+/// Compiles a program with one of the builds and runs it.
+priv fn attempt(setup: compilers.Setup, mut worker: compilers.Worker, build: Option<str>, folder: str, text: str) -> Outcome needs { std.sys.Fs, std.sys.Process } fails { work.Refused } {
+    try { compile_and_run(setup, mut worker, build, folder, text)? } catch {
+        std.sys.IoError { path, kind } => { fail work.refuse("$path: ${kind.message()}") }
+        _ => ?
+    }
+}
+
+priv fn compile_and_run(setup: compilers.Setup, mut worker: compilers.Worker, build: Option<str>, folder: str, text: str) -> Outcome needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    let (source, out, library) = ("$folder/src/Main.kt", "$folder/out", setup.library())
+    std.sys.Fs.make_dir_all("$folder/src")?
+    std.sys.Fs.write_atomic(source, text)?
+    if std.sys.Fs.exists(out)? { std.sys.Fs.remove_tree(out)? }
+    let done = if build is .Some(compiler) {
+        let command = std.sys.command(compiler)
+        command.args = ["-nowarn", "-jvm-target", "17", "-cp", library.clone(), "-d", out.clone(), source.clone()]
+        command.stderr = .MergeStdout
+        command.timeout_ns = LIMIT
+        match compilers.ended(command)? {
+            .Some(done) => done
+            .None => { return .Slow }
+        }
+    } else {
+        worker.compile(setup, .JetBrains, compilers.Module { sources: [source.clone()], root: "$folder/src", classpath: library.clone(), out: out.clone(), options: ["-nowarn"] })?
+    }
+    if failure(done) is .Some(why) { return why }
+    .Printed(scan.without_end(worker.run_java("$out:$library", "MainKt")?.text, "\n"))
+}
+
+/// Why there are no classes to run, if there are none.
+pub fn failure(done: compilers.Ended) -> Option<Outcome> {
+    let said = scan.without_end(done.text, "\n")
+    match done.code {
+        0 => .None
+        1 => .Some(.Refused(said))
+        _ => .Some(.Crashed(said))
+    }
+}
+
+/// What a thread found, by the number of the job, and why it stopped if it did.
+priv struct Part { found: Vec<(u64, Map<u64, Outcome>)>, failure: str }
+
+/// Takes the next job until none is left. For each batch and then each nest there is one with each build.
+priv fn work_through(task: Task, next: std.sync.Atomic<u64>) -> Part needs { std.sys.Fs, std.sys.Process } {
+    let part = Part { found: [], failure: "" }
+    let worker = compilers.Worker.new(task.setup)
+    loop {
+        let i = next.fetch_add(1, .SeqCst)
+        if i >= (task.batches.len() + task.nests.len()) * task.builds.len() { break }
+        try { part.found.push((i, do_job(task, i, mut worker)?)) } catch {
+            work.Refused { why } => { part.failure = "With ${task.builds[i % task.builds.len()] ?? "JetBrains' compiler"}: $why" }
+            std.sys.IoError { path, kind } => { part.failure = "$path: ${kind.message()}" }
+        }
+        if !part.failure.is_empty() {
+            compilers.Worker.abort(move worker)
+            return part
+        }
+    }
+    compilers.Worker.close(move worker) catch {
+        work.Refused { why } => { part.failure = why }
+        std.sys.IoError { path, kind } => { part.failure = "$path: ${kind.message()}" }
+    }
+    part
+}
+
+priv fn do_job(task: Task, i: u64, mut worker: compilers.Worker) -> Map<u64, Outcome> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    let build = task.builds[i % task.builds.len()].clone()
+    let folder = task.setup.folder_for("$i")?
+    defer compilers.remove(folder)
+    let number = i / task.builds.len()
+    if number < task.batches.len() {
+        return outcomes(task.prelude, task.batches[number]) { text => try attempt(task.setup, mut worker, build, folder, text) }?
+    }
+    let outcome = attempt(task.setup, mut worker, build, folder, generated.nested(task.nests[number - task.batches.len()]))?
+    let found: Map<u64, Outcome> = Map.new()
+    found.insert(0, outcome.of_nest())
+    found
+}
+
+/// What a program of nested calls prints in one line, without what is different in each run.
+pub fn Outcome.of_nest(outcome: Outcome) -> Outcome {
+    if outcome is .Printed(text) { .Printed(without_numbers(one_line(without_end(text)))) } else { outcome.clone() }
+}
+
+// The comparison.
+
+/// What came of a program with JetBrains' compiler, with ours, and with the older build if there is one.
+pub struct Compared { name: str, theirs: Outcome, ours: Outcome, base: Option<Outcome> = .None }
+
+/// How two compilers differ, or nothing.
+priv fn difference(one: Outcome, other: Outcome) -> Option<(str, str)> {
+    let both = (one.short(), other.short())
+    if both.0 == both.1 { .None } else { .Some(both) }
+}
+
+pub fn read_known(text: str) -> Map<str, (str, str)> fails { work.Refused } {
+    let rows = lines.split(text)
+    let known: Map<str, (str, str)> = Map.new()
+    let wrong = work.refuse("Invalid list of known differences")
+    if rows.is_empty() || rows[0] != HEADER { fail wrong }
+    for i in 1..rows.len() {
+        let parts = rows[i].split("\t")
+        if parts.len() != 3 || known.contains(parts[0]) { fail wrong }
+        known.insert(parts[0].clone(), (parts[1].clone(), parts[2].clone()))
+    }
+    known
+}
+
+@derive(Eq, Copy, Show)
+pub enum Verdict { Same, Known, New, Changed, Gone }
+
+pub fn Compared.judge(result: Compared, known: Map<str, (str, str)>) -> Verdict {
+    match (difference(result.theirs, result.ours), known.lookup(result.name)) {
+        (.None, .None) => .Same
+        (.None, .Some(_)) => .Gone
+        (.Some(_), .None) => .New
+        (.Some(now), .Some(before)) => if now == before { .Known } else { .Changed }
+    }
+}
+
+priv fn Verdict.name(verdict: Verdict) -> str {
+    match verdict { .Same => "same", .Known => "known", .New => "new", .Changed => "changed", .Gone => "gone" }
+}
+
+/// Whether it fails the run. With an older build, a difference that is gone is what the change was for.
+pub fn Verdict.counts(verdict: Verdict, with_base: bool) -> bool { verdict == .New || verdict == .Changed || (verdict == .Gone && !with_base) }
+
+pub fn main_(args: Vec<str>) -> u8 needs { work.System, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, work.Refused, cli.Usage } {
+    let options = cli.parse<Options>(args)?
+    if options.jobs == 0 { fail cli.refuse("--jobs has to be at least 1") }
+    if options.update_known && (options.compiler is .Some(_) || !options.is_default()) { fail cli.refuse("--update-known records the default run") }
+    let root = git.root()?
+    let compiler = work.compiler(options.compiler)?
+    let builds: Vec<Option<str>> = [.None, .Some(compiler.clone())]
+    if options.base is .Some(older) { builds.push(.Some(std.sys.Fs.resolve(older)?)) }
+    let (names, statements) = programs_of(options)
+    let nests: Vec<generated.Nest> = if options.statements.is_empty() { generated.NESTED.to_vec() } else { [] }
+    let known = if options.base is .None { read_known(work.read(std.path.join(root, KNOWN))?)? } else { Map.new() }
+    if options.is_default() && !options.update_known { all_ran(known, names, nests)? }
+    let start = std.sys.Clock.now()
+    let results = {
+        let tmp = work.scratch("generated")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let setup = compilers.Setup.new(root, compiler, tmp.path(), !options.no_cache, false)?
+        run_all(Task { setup, builds, prelude: work.read(std.path.join(root, PRELUDE))?, batches: batches(statements), nests }, names, options.jobs)?
+    }
+    if options.base.is_some() {
+        for result in results { if result.base is .Some(base) && difference(result.theirs, base) is .Some(both) { known.insert(result.name.clone(), both) } }
+    }
+    report(results, known, options, (std.sys.Clock.now() - start + 500_000_000) / 1_000_000_000)?
+}
+
+/// The names of the programs and what they run.
+priv fn programs_of(options: Options) -> (Vec<str>, Vec<generated.Statement>) {
+    let (names, statements): (Vec<str>, Vec<generated.Statement>) = ([], [])
+    let texts = if options.statements.is_empty() { generated.statements(options.seed, options.count) } else { options.statements.clone() }
+    for text in texts {
+        if names.contains(text) { continue }
+        statements.push(generated.Statement { key: names.len(), text: text.clone() })
+        names.push(text.clone())
+    }
+    if options.statements.is_empty() {
+        for text in generated.trees(options.seed, options.trees) {
+            statements.push(generated.Statement { key: names.len(), text: generated.tree_statement(text) })
+            names.push("tree: $text")
+        }
+    }
+    (names, statements)
+}
+
+priv fn batches(statements: Vec<generated.Statement>) -> Vec<Vec<generated.Statement>> {
+    let all: Vec<Vec<generated.Statement>> = []
+    let at: u64 = 0
+    while at < statements.len() {
+        let end = std.num.min(at + BATCH, statements.len())
+        all.push(statements.slice(at, end))
+        at = end
+    }
+    all
+}
+
+/// A known difference of a program that the default run doesn't have would never be missed.
+fn all_ran(known: Map<str, (str, str)>, names: Vec<str>, nests: Vec<generated.Nest>) fails { work.Refused } {
+    for name in known.keys_view() {
+        if !names.contains(name) && !nests.any({ nest => name == "nested: ${nest.name}" }) { fail work.refuse("$KNOWN has a program that the default run doesn't have: $name") }
+    }
+}
+
+/// Runs everything with each compiler.
+priv fn run_all(task: Task, names: Vec<str>, jobs: u64) -> Vec<Compared> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { work.Refused } {
+    let next = std.sync.Atomic.new(0u64)
+    let found: Map<u64, Map<u64, Outcome>> = Map.new()
+    for part in std.tasks.for_n_bounded(jobs, jobs, { _ => work_through(task, next) }) {
+        if !part.failure.is_empty() { fail work.refuse(part.failure) }
+        for (i, some) in part.found { found.insert(i, some.clone()) }
+    }
+    let results: Vec<Compared> = []
+    let count = task.builds.len()
+    for number in 0..task.batches.len() + task.nests.len() {
+        let keys: Vec<u64> = if number < task.batches.len() { [one.key for one in task.batches[number]] } else { [0] }
+        for key in keys {
+            let all: Vec<Outcome> = []
+            for build in 0..count {
+                let .Some(some) = found.get_view(number * count + build) else { fail work.refuse("A program has no result") }
+                let .Some(outcome) = some.lookup(key) else { fail work.refuse("A statement has no result") }
+                all.push(outcome)
+            }
+            let name = if number < task.batches.len() { names[key].clone() } else { "nested: ${task.nests[number - task.batches.len()].name}" }
+            results.push(Compared { name, theirs: all[0].clone(), ours: all[1].clone(), base: all.get_cloned(2) })
+        }
+    }
+    results
+}
+
+/// Shows what isn't as it is known, or everything if the statements were given, and records it if asked.
+priv fn report(results: Vec<Compared>, known: Map<str, (str, str)>, options: Options, seconds: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    let (refused, different, new, changed): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    let rows: Vec<str> = []
+    for result in results {
+        let verdict = result.judge(known)
+        if result.theirs is .Refused(_) { refused += 1 }
+        if difference(result.theirs, result.ours) is .Some((theirs, ours)) {
+            different += 1
+            rows.push("${result.name}\t$theirs\t$ours")
+        }
+        if verdict == .New { new += 1 } else if verdict.counts(options.base.is_some()) { changed += 1 }
+        if verdict.counts(options.base.is_some()) || !options.statements.is_empty() {
+            std.sys.Stdio.write_out("${verdict.name()}: ${result.name}\n  jetbrains ${result.theirs.shown()}\n  ours      ${result.ours.shown()}\n")?
+        }
+    }
+    std.sys.Stdio.write_out("${results.len()} programs in $seconds s, $refused refused by JetBrains. $different differ, $new of them new. $changed known ones changed.\n")?
+    if options.update_known {
+        rows.sort()
+        std.sys.Fs.write_atomic(std.path.join(git.root()?, KNOWN), "$HEADER\n${std.text.join([ "$row\n" for row in rows ], "")}")?
+        return 0
+    }
+    if new + changed > 0 { 1 } else { 0 }
+}

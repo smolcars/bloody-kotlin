@@ -47,6 +47,36 @@ inline fun deeper(): R {
     }
     return make()
 }
+// Nobody copies the code that creates these objects, so nobody fills in the type arguments there.
+inline fun <reified T> reifiedLocalClass(): R = object : R {
+    override fun go(): Int {
+        class Local : R { override fun go() = object : R { override fun go() = 47 }.go() }
+        return Local().go()
+    }
+}
+inline fun <reified T> reifiedLocalFunction(): R {
+    fun make(): R = object : R { override fun go() = 48 }
+    return make()
+}
+inline fun <reified T> reifiedInDefault(r: R = run {
+    fun make(): R = object : R { override fun go() = 49 }
+    make()
+}): R = r
+inline fun <reified T> reifiedInitializer(): R {
+    class Local { val made = object : R { override fun go() = 51 } }
+    return Local().made
+}
+// But they do copy these.
+inline fun <reified T> named(): R = object : R {
+    override fun go(): Int {
+        fun make(): R = object : R { override fun go() = T::class.simpleName!!.length }
+        return make().go()
+    }
+}
+inline fun <reified T> inInitializer(): R = object : R {
+    val made = object : R { override fun go() = T::class.simpleName!!.length + 50 }
+    override fun go() = made.go()
+}
 // FILE: Main.kt
 package app
 
@@ -57,4 +87,6 @@ fun main() {
     "abc".written = 4
     println("$last ${"abc".written} ${localClass().go()} ${innerClass().go()}")
     println("${inDefault().go()} ${inBody().go()} ${deeper().go()}")
+    println("${reifiedLocalClass<String>().go()} ${reifiedLocalFunction<String>().go()} ${reifiedInDefault<String>().go()} ${reifiedInitializer<String>().go()}")
+    println("${named<String>().go()} ${inInitializer<String>().go()}")
 }

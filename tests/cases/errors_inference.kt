@@ -147,7 +147,6 @@ fun test() {
 }
 // CASE: declaration check names
 // NAMES:
-// OTHER COLUMNS: Main.kt:6:12 Main.kt:6:15 Main.kt:6:18
 import kotlin.contracts.*
 abstract class A {
     abstract val e3: Int = 0; get() = 1

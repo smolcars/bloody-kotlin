@@ -98,7 +98,6 @@ fun wrong() {
 }
 // CASE: overloads and conflicts in another file
 // NAMES:
-// OTHER COLUMNS: checked.kt:26:6
 // FILE: base.kt
 package p
 
@@ -833,7 +832,6 @@ fun main() = println(q.use())
 // ONLY JETBRAINS: base.kt:21:5: REDECLARATION
 // ONLY JETBRAINS: base.kt:22:7: CLASSIFIER_REDECLARATION
 // ONLY JETBRAINS: base.kt:23:9: CONFLICTING_OVERLOADS
-// OTHER COLUMNS: checked.kt:26:6
 // FILE: base.kt
 package p
 

@@ -625,19 +625,13 @@ that returns one. None has a fix planned yet.
 
 **Another column in a message**
 
-- An argument whose name doesn't exist, is ambiguous or isn't allowed is reported at its
-  value, where JetBrains' has the name.
-- An annotation that doesn't exist is reported at its `@`, where JetBrains' has
-  the start of its name.
-- An unresolved name after `::` is reported at the `::`, where JetBrains' has the
-  name.
-- A missing argument of an annotation is reported at its `@`, or at the `(` of one in
-  another annotation, where JetBrains' has the start of its name. An argument with a
-  name that is wrong or used twice is reported at its value, where JetBrains' has the name.
-- An unresolved label is reported at the `return` or `this` before it.
-- An operator on an element whose type needs an opt-in, as in `a[0]++`, is
-  reported at the `[`, where JetBrains' has the start of `a`.
-- `@JvmRecord data class R(var y: Int)`: the error is at `y`, not at `var`.
+- A string with a part that isn't constant, `"$x"` in a `const val` or an annotation, is
+  reported at its start, where JetBrains' has the part.
+- An error about one name of a type, `A.B<Int>` with `B` private or without type
+  parameters, is reported at the start of the type, where JetBrains' has the name or the
+  `<`.
+- An error in an entry of a destructuring declaration is reported at the entry's name,
+  where JetBrains' has the type or the start of the entry.
 
 **Missing warnings**
 

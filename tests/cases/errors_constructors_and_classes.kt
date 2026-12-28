@@ -385,7 +385,6 @@ class M(a: () -> Unit) {
 }
 // CASE: function named as a class with a private constructor
 // NAMES:
-// OTHER COLUMNS: Main.kt:2:6 Main.kt:8:1
 fun En() = 239
 enum class En {
     ENTRY,

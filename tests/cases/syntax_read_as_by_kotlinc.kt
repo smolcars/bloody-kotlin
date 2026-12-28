@@ -530,7 +530,6 @@ fun f(c: Boolean) {
 }
 // CASE: reserved names of annotations
 // NAMES:
-// OTHER COLUMNS: Main.kt:3:1
 annotation class __(val x: String)
 @__("") class C
 @`__` class D

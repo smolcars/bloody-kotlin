@@ -124,8 +124,6 @@ fun f() { take(suspend fun() {}) }
 val t = tailrec fun() {}
 // CASE: 35 val a = 1l
 // NAMES:
-// ONLY OURS: Main.kt:1:9: WRONG_LONG_SUFFIX
-// ONLY JETBRAINS: Main.kt:1:10: WRONG_LONG_SUFFIX
 val a = 1l
 fun f() { 1 + }
 // CASE: 36 package a

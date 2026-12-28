@@ -45,11 +45,16 @@ open class Shape {
 open class Square : Shape() { override fun kind(): String = "square"; override val k: String = "2" }
 
 interface Outer {
+    private fun secret() = "s"
+    private val hidden get() = "h"
     open class In {
         protected open fun kind(): Any = "in"
         protected open val k: Any = 1
         private val p = "p"
         fun <T> several(t: T): Any where T : Outer, T : In = if (t is Lower) listOf(t.kind(), t.k, t.p) else 0
+        fun <T> around(t: T): Any where T : Outer, T : In = if (t is Lower) t.secret() + t.hidden + t.p else 0
+        fun <T> aroundLast(t: T): Any where T : In, T : Outer = if (t is Lower) t.secret() + t.hidden + t.p else 0
+        fun <T> aroundWithoutCast(t: T): Any where T : In, T : Outer = t.secret() + t.hidden + t.p
     }
 }
 open class Lower : Outer.In() { override fun kind(): Any = "lower"; override val k: Any = 2 }
@@ -59,5 +64,6 @@ fun main() {
     println(listOf(A().nullable(B()), A().nullable(null), A().platform(), A().box(Box(B())), A().param(B()), A().several(C())))
     println(listOf(A().ofExt(), B().own(), B().implicit(), A().iface(C())))
     println(listOf(A().twoCasts(D()), A().twoCastsBack(D()), Outer.In().several(LowerOuter())))
+    println(listOf(Outer.In().around(LowerOuter()), Outer.In().aroundLast(LowerOuter()), Outer.In().aroundWithoutCast(LowerOuter())))
     println(listOf(Shape.In(Square()).g(), Shape().ofExt(), Shape().ofJava(), Square().own(), Square().implicit()))
 }

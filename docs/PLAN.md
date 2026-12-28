@@ -387,7 +387,8 @@ that returns one. None has a fix planned yet.
   program's `with`, and is refused if that doesn't take an `Implicit`.
 - In `fun read(t: A) = if (t is B) t.x else 0`, where `A` and `B` each have an `x`
   that can be read and only one has context parameters, JetBrains' reads that of the
-  smart cast. Ours refuses it as ambiguous.
+  smart cast, also if `A` is one of the bounds of a type parameter. Ours refuses it as
+  ambiguous.
 - Whether `t.x` is ambiguous between a property with context parameters and one
   without isn't checked everywhere. `t.message` of a `T : Throwable` that also has a
   `context(_: String) val message` is accepted, and so is a plain `x` in an

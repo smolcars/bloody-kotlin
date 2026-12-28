@@ -14,6 +14,7 @@ fun readPrivateOfJava(): Any { val t = J.make(); return if (t is OwnPrivate) t.x
 fun readPrivateOfNullable(t: J?): Any = if (t is OwnPrivate) t.x else 0
 fun <T : J?> readPrivateOfNullableBound(t: T): Any = if (t is OwnPrivate) t.x else 0
 fun <T : J> readPrivateOfNullableParam(t: T?): Any = if (t is OwnPrivate) t.x else 0
+fun readPrivateInSafeCall(t: J): Any? = if (t is OwnPrivate) t?.x else 0
 fun readPrivateOfSeveral(t: Any): Any = if (t is OwnPrivate && t is Runnable) t.x else 0
 
 interface Plain { val x: Int }

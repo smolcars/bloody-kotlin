@@ -122,6 +122,8 @@ fun f() = u {
 
 // CASE: an abstract one with an external getter
 // NAMES:
+// ONLY OURS: Main.kt:2:14: EXTERNAL_DECLARATION_CANNOT_BE_ABSTRACT
+// ONLY JETBRAINS: Main.kt:2:5: EXTERNAL_DECLARATION_CANNOT_BE_ABSTRACT
 abstract class A {
     abstract val String.a: Int
         external get
@@ -129,6 +131,12 @@ abstract class A {
 
 // CASE: an abstract one with a delegate
 // NAMES:
+// ONLY OURS: Main.kt:5:14: ABSTRACT_DELEGATED_PROPERTY
+// ONLY OURS: Main.kt:4:5: DELEGATED_PROPERTY_IN_INTERFACE
+// ONLY OURS: Main.kt:2:29: ABSTRACT_DELEGATED_PROPERTY
+// ONLY JETBRAINS: Main.kt:5:35: ABSTRACT_DELEGATED_PROPERTY
+// ONLY JETBRAINS: Main.kt:4:26: DELEGATED_PROPERTY_IN_INTERFACE
+// ONLY JETBRAINS: Main.kt:2:50: ABSTRACT_DELEGATED_PROPERTY
 class D { operator fun getValue(x: Any?, p: Any?) = 1 }
 abstract class A { abstract val String.a: Int by D() }
 interface I {
@@ -138,6 +146,12 @@ interface I {
 
 // CASE: abstract properties and those of interfaces with a delegate
 // NAMES:
+// ONLY OURS: Main.kt:5:14: ABSTRACT_DELEGATED_PROPERTY
+// ONLY OURS: Main.kt:4:5: DELEGATED_PROPERTY_IN_INTERFACE
+// ONLY OURS: Main.kt:2:29: ABSTRACT_DELEGATED_PROPERTY
+// ONLY JETBRAINS: Main.kt:5:28: ABSTRACT_DELEGATED_PROPERTY
+// ONLY JETBRAINS: Main.kt:4:19: DELEGATED_PROPERTY_IN_INTERFACE
+// ONLY JETBRAINS: Main.kt:2:43: ABSTRACT_DELEGATED_PROPERTY
 class D { operator fun getValue(x: Any?, p: Any?) = 1 }
 abstract class A { abstract val a: Int by D() }
 interface I {

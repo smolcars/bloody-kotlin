@@ -74,7 +74,7 @@ go-ahead first.
 
 | Where | What is left |
 | --- | --- |
-| `gen/data.blood`, `gen/text.blood` | 8,800 lines of startup data. About 370 package variables point into it by a fixed address. The type table still has a record for each of its 1,631 types, but only half of them have a use. |
+| `gen/data.blood`, `gen/text.blood` | 8,300 lines of startup data. About 295 package variables point into it by a fixed address. The type table still has a record for each of its 1,631 types, but only half of them have a use. |
 | `gen/call.blood` | 9,500 lines that map numbers to 1,700 functions, some of them in tests |
 | `gen/method.blood` | 41 interface tables with 220 cases. 7 keep `javasrc` independent of the class path. `m_Type` and `m_Pos` have most of the calls. |
 | `typeid/ids.blood` | 225 type numbers, all in use |
@@ -94,6 +94,15 @@ go-ahead first.
    new parser and inference, because both change the nodes.
 5. [ ] Turn the package variables into Blood constants. That removes the
    startup data. The heap's layout depends on it.
+   - [ ] The checker's name tables. 77 are done. Left are those of mapped
+     types, nullability annotations and JDK members, and those that the
+     warnings use.
+   - [ ] The tables of the other packages
+   - [ ] The verifier's tables, which only tests use
+   - [ ] Error values
+   - [ ] Objects that the compiler knows by identity, such as `types.IntType`
+   - [ ] The lists of types that can be compared and hashed
+   - [ ] Reflection over trees, and the type table
 6. [ ] Remove the type numbers that then have no use.
 7. [ ] Deferred calls last, if at all. They also run when the runtime recovers
    from a panic, and a Blood `defer {}` doesn't.

@@ -14,6 +14,7 @@ start with values on the stack. Header lines, which may be anywhere, say
                               or each of several
   // OTHER LINES: reason      with REJECT, why ours are on other lines
   // KNOWN BUG: mix: text     with this mix, as `ours then jetbrains`, Main compiles and then fails with the text, for now
+  // WRONG CLASSES: text      a part of what is wrong with the lines or loops of our classes, for now
   // UNSUPPORTED: text        the same text for ours alone, where JetBrains' compiler accepts Main or breaks
   // MESSAGES: options        with these options, if any, both must print the same errors and
                               warnings for Main, which doesn't run. $SRC is the sources' directory
@@ -66,6 +67,7 @@ HEADERS = ("PLUGIN", "MESSAGES", "NAMES", "OPTIONS", "LIBRARY", "LIBRARY OPTIONS
 SEVERAL = ("REJECT", "UNSUPPORTED", "PRINTS")
 ONLY = ("ONLY OURS", "ONLY JETBRAINS")
 BUG = "KNOWN BUG"
+WRONG = "WRONG CLASSES"
 FACTORIES = ["-P", "plugin:dev.zacsweers.metro.compiler:generate-factories=true"]
 
 
@@ -87,7 +89,7 @@ def read(text):
             name = match[1]
         elif (match := re.match(r"// ([A-Z]{2,}(?: [A-Z]+)*):(.*)", line)) and match[1] in HEADERS:
             options[match[1]] = match[2].strip()
-        elif match and match[1] in (*SEVERAL, *ONLY, BUG):
+        elif match and match[1] in (*SEVERAL, *ONLY, BUG, WRONG):
             options.setdefault(match[1], []).append(match[2][1:])
         elif match:
             raise ValueError(f"No case has a header {match[1]}")
@@ -763,11 +765,14 @@ class CaseRuntime:
         return run("java", "-Xverify:all", "-cp", full_cp, main_class)
 
 
-def compile_module(who, binary, plugin, sources, classpath, out, **options):
-    """Compile a module, and refuse classes of ours with wrong lines or loops."""
+def compile_module(who, binary, plugin, sources, classpath, out, known=None, **options):
+    """Compile a module, and refuse classes of ours with wrong lines or loops, but for what is known. Sets what it finds of that."""
     code, text = _compile_module(who, binary, plugin, sources, classpath, out, **options)
     if code == 0 and who == OURS:
-        if wrong := [p for file in sorted(Path(out).rglob("*.class")) for p in class_problems(file.read_bytes())]:
+        wrong = [p for file in sorted(Path(out).rglob("*.class")) for p in class_problems(file.read_bytes())]
+        for part in known or {}:
+            known[part] |= any(part in p for p in wrong)
+        if wrong := [p for p in wrong if not any(part in p for part in known or {})]:
             return 1, "\n".join(["wrong classes", *wrong])
     return code, text
 
@@ -810,7 +815,7 @@ def outcomes(case, text, binary, ours_only, runtime=None):
         libraries = PLUGINS[plugin][0]
         base += os.pathsep + (os.environ[libraries] if libraries else str(Path(os.environ["KOTLIN_HOME"]) / "lib/parcelize-runtime.jar"))
     base = os.pathsep.join([base, *(os.environ[name] for name in options.get("WITH", "").split())])
-    who = [OURS] if ours_only else [JETBRAINS, OURS]
+    who, known = [OURS] if ours_only else [JETBRAINS, OURS], dict.fromkeys(options.get(WRONG, []), False)
     with tempfile.TemporaryDirectory(prefix=f"case-{re.sub(r'[^A-Za-z0-9]+', '_', case)}-", dir=os.environ["TMPDIR"]) as scratch:
         root = Path(scratch)
         src_root = root / "src"
@@ -837,7 +842,7 @@ def outcomes(case, text, binary, ours_only, runtime=None):
             if hidden:
                 code, text = compile_module(
                     a, binary, plugin, [src_root / n for n in hidden], base, root / f"hidden-{a}",
-                    runtime=runtime, src_root=src_root, extra=["-module-name", "hidden"],
+                    known=known, runtime=runtime, src_root=src_root, extra=["-module-name", "hidden"],
                 )
                 if code:
                     yield (a,), False, text
@@ -845,7 +850,8 @@ def outcomes(case, text, binary, ours_only, runtime=None):
             code, text = compile_module(
                 a, binary, options.get("LIBRARY PLUGIN", plugin), [src_root / n for n in lib],
                 f"{base}{os.pathsep}{root / f'hidden-{a}'}" if hidden else base, out,
-                runtime=runtime, src_root=src_root, extra=[*flags("LIBRARY OPTIONS"), *(FACTORIES if (a, options.get("LIBRARY")) == (OURS, "factories") else [])],
+                known=known, runtime=runtime, src_root=src_root,
+                extra=[*flags("LIBRARY OPTIONS"), *(FACTORIES if (a, options.get("LIBRARY")) == (OURS, "factories") else [])],
             )
             if code:
                 yield (a,), False, text
@@ -860,7 +866,7 @@ def outcomes(case, text, binary, ours_only, runtime=None):
             friend = root / f"lib-{a}" if options.get("LIBRARY") == "friend" else None
             code, text = compile_module(
                 b, binary, plugin, [src_root / n for n in main if not n.startswith("root/")], classpath, out,
-                runtime=runtime, src_root=src_root, friend=friend,
+                known=known, runtime=runtime, src_root=src_root, friend=friend,
                 extra=[*flags("MESSAGES", "NAMES", "OPTIONS"), *(["-Xrender-internal-diagnostic-names"] if "NAMES" in options else [])],
             )
             if code == 0 and not {"REJECT", "UNSUPPORTED", "MESSAGES", "NAMES"} & options.keys():
@@ -874,6 +880,9 @@ def outcomes(case, text, binary, ours_only, runtime=None):
                 yield (a, b), True, f"exit {code}\n{text}"
             else:
                 yield (a, b), code == 0, text
+        for part, found in known.items():
+            if not found:
+                yield (), True, f"No class of ours has the known problem `{part}`"
 
 
 def error_lines(who, text):
@@ -918,7 +927,9 @@ def check(case, text, binary, ours_only, runtime=None):
     problems, reference, accepted, lines, printed = [], None, None, None, []
     for who, compiled, text in outcomes(case, text, binary, ours_only, runtime=runtime):
         label = " then ".join(w for w in who if w)
-        if len(who) == 1:
+        if not who:
+            problems.append(text)
+        elif len(who) == 1:
             problems.append(f"{label}: the library did not compile\n{text}")
         elif bug := bugs.pop(label, None):
             if not compiled or text.startswith("exit 0\n") or bug not in text:

@@ -110,6 +110,17 @@ class Cases(unittest.TestCase):
             self.assertEqual(len(self.problems(case, found)), wrong)
             self.assertEqual(len(self.problems(case.replace("ours then", "our"), found)), 1 + (ours == broken) + (theirs[1] != fine[1]))
 
+    def test_known_wrong_classes_must_still_be_there(self):
+        found = ["A.f()V has no line numbers", "A.g()V: line 9 isn't in the source map"]
+        with tempfile.TemporaryDirectory() as tmp, patch.object(compare_cases, "_compile_module", return_value=(0, "")), \
+                patch.object(compare_cases, "class_problems", return_value=found):
+            (Path(tmp) / "A.class").touch()
+            for known, code in (([], 1), (["f()V has no line"], 1), (["f()V has no line", "isn't in the source map"], 0), (["()V", "other"], 0)):
+                known = dict.fromkeys(known, False)
+                self.assertEqual(compare_cases.compile_module("ours", None, None, [], "", tmp, known=known)[0], code)
+                self.assertEqual([part for part, seen in known.items() if not seen], ["other"] if "other" in known else [])
+        self.assertEqual(len(self.problems("fun main() {}\n", [((), True, "No class of ours has it")])), 1)
+
     def test_module_of_java_alone_needs_no_kotlin_compiler(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(compare_cases, "run", return_value=(0, "")) as run:
             compare_cases.compile_module("ours", Path("kc"), None, [Path("A.java")], "", Path(tmp) / "out")

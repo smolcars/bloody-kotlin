@@ -120,7 +120,6 @@ fun main() {
 fun g(x: Any): Any? = x
 fun f(x: Any) {
     val a = x is String && x !is Int
-    val b = if (x is Int) -x as Int * 2 else 0
     val c = x
         as? String ?: ""
     val d = when (val y = g(x)) {
@@ -128,7 +127,7 @@ fun f(x: Any) {
         null -> 2
         else -> 3
     }
-    println("$a $b $c $d")
+    println("$a $c $d")
 }
 fun main() {
     f("s")
@@ -244,14 +243,11 @@ enum class Color(val rgb: Int) {
 }
 enum class Dir { UP, DOWN }
 enum class Empty { ; val x = 1 }
-sealed interface Shape
 fun main() {
     println(Color.entries.map { it.hex() })
     println("${Dir.entries} ${Empty.entries}")
     println(Color::class.java.getField("RED").annotations.map { it.annotationClass.simpleName })
-    println(Shape::class.isSealedLike())
 }
-fun kotlin.reflect.KClass<*>.isSealedLike() = java.isInterface
 // CASE: types of functions with receivers
 class A(val n: Int)
 fun f(g: List<Int>?.(Int) -> String, h: (A.() -> Int)?) = null.g(1) + listOf(1).g(2) + (h?.invoke(A(3)) ?: "none")
@@ -422,6 +418,8 @@ fun main() {
 }
 // CASE: context parameters where they can't be
 // NAMES:
+// OTHER COLUMNS: Main.kt:20:18
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 class A
 class B
 val b0 = B()
@@ -441,7 +439,8 @@ val p: Int
   get() = 1
 context(vararg a: A, b: B = b0) fun f() {}
 context(private _: A) fun h() {}
-context(noinline @Ann a: () -> Unit) fun g() {}
+context(noinline @Missing a: () -> Unit) fun g() {}
+context(noinline a: () -> Unit) inline fun i() { val x = a }
 // CASE: accessors without bodies
 import java.lang.reflect.Modifier
 annotation class Ann
@@ -538,7 +537,6 @@ annotation class __(val x: String)
 @`__` class D
 // CASE: code around a string with a brace
 // NAMES:
-// OTHER COLUMNS: Main.kt:4:1
 @file:JvmName("X")
 package a.b
 
@@ -566,4 +564,23 @@ interface I {
 
 fun ok2() {
   println("${ "}" }")
+}
+
+fun uses(k: K, i: I) {
+  val a: String = ok()
+  val b: String = k.g()
+  val c: String = K.h()
+  val d: String = i.f()
+  val e: String = ok2()
+}
+// CASE: a cast binds stronger than a product, and weaker than a sign
+// NAMES:
+fun f(x: Any) = -x as Int * 2
+// CASE: an annotation of a setter without a body
+// NAMES:
+// OTHER COLUMNS: Main.kt:3:9
+class A {
+    var size: Int = 3
+        @Missing
+        private set
 }

@@ -1,6 +1,6 @@
 // CASE: an object without its name
 // NAMES:
-annotation class Anno
+// OTHER COLUMNS: Main.kt:2:5
 class Outer {
     @Anno
     object : Any() {
@@ -10,7 +10,6 @@ class Outer {
 fun use(o: Outer) = o.f()
 // CASE: a type whose arguments aren't closed
 // NAMES:
-// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 class Bar<T>
 class Foo<P> {
     val a: Bar<out P!!> = TODO()
@@ -32,7 +31,12 @@ val b = 1e-400
 val c = 1e40f
 val d = 1_0.5F
 // CASE: prefixes of strings that aren't needed, beside syntax errors
-// NAMES:
+// NAMES: -Xuse-fir-experimental-checkers
+// ONLY OURS: Main.kt:10:34: warning: REDUNDANT_INTERPOLATION_PREFIX
+// ONLY OURS: Main.kt:13:9: warning: REDUNDANT_INTERPOLATION_PREFIX
+// ONLY OURS: Main.kt:2:5: warning: REDUNDANT_INTERPOLATION_PREFIX
+// ONLY OURS: Main.kt:3:5: warning: REDUNDANT_INTERPOLATION_PREFIX
+// ONLY OURS: Main.kt:5:5: warning: REDUNDANT_INTERPOLATION_PREFIX
 // ONLY JETBRAINS: Main.kt:10:34: warning: UNUSED_EXPRESSION
 // ONLY JETBRAINS: Main.kt:2:5: warning: RETURN_VALUE_NOT_USED
 // ONLY JETBRAINS: Main.kt:3:5: warning: UNUSED_EXPRESSION
@@ -42,7 +46,6 @@ val d = 1_0.5F
 // ONLY JETBRAINS: Main.kt:7:5: warning: UNUSED_EXPRESSION
 // ONLY JETBRAINS: Main.kt:8:5: warning: UNUSED_EXPRESSION
 // ONLY JETBRAINS: Main.kt:9:49: warning: UNUSED_EXPRESSION
-// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 fun f() {
     $"${}"
     $"a"
@@ -54,7 +57,8 @@ fun f() {
     @Suppress("REDUNDANT_INTERPOLATION_PREFIX") $"a"
     @Suppress("UNUSED_VARIABLE") $"a"
 }
-val x = f($"a"
+@Suppress("warnings") fun g() { $"a" }
+val x = $"a" +
 // CASE: a type alias without its type
 // NAMES:
 // ONLY JETBRAINS: Main.kt:3:1: SYNTAX
@@ -63,7 +67,7 @@ interface I {
     typealias A
 }
 typealias B<T>
-fun use(i: I, b: B<Int>): String = b
+fun use(i: I.A, b: B<Int>): String = b
 // CASE: type arguments without a call
 // NAMES:
 // ONLY OURS: Main.kt:8:5: TYPE_ARGUMENTS_FOR_OUTER_CLASS_WHEN_NESTED_REFERENCED

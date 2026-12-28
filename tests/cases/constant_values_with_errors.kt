@@ -1,10 +1,5 @@
 // NAMES:
-// ONLY OURS: Main.kt:10:15: warning: DIVISION_BY_ZERO
 // ONLY OURS: Main.kt:11:15: warning: DIVISION_BY_ZERO
-// ONLY OURS: Main.kt:14:15: warning: TRIM_MARGIN_BLANK_PREFIX
-// ONLY OURS: Main.kt:16:15: warning: DIVISION_BY_ZERO
-// ONLY OURS: Main.kt:20:15: warning: DIVISION_BY_ZERO
-// ONLY OURS: Main.kt:27:24: warning: TRIM_MARGIN_BLANK_PREFIX
 package e
 
 // With IntrinsicConstEvaluation, as kotlinc 2.5 reports them: what the

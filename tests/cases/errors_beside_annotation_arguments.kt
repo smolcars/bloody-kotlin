@@ -1,6 +1,5 @@
 // CASE: 1 enum class E { X }
 // NAMES:
-// ONLY OURS: Main.kt:3:5: warning: TYPE_ARGUMENTS_NOT_ALLOWED_WARNING
 // ONLY JETBRAINS: Main.kt:4:15: VARIABLE_WITH_NO_TYPE_NO_INITIALIZER
 enum class E { X }
 annotation class A(val e: E)
@@ -8,14 +7,12 @@ annotation class A(val e: E)
 fun g() { val y = }
 // CASE: 2 enum class E { X }
 // NAMES:
-// ONLY OURS: Main.kt:3:5: warning: TYPE_ARGUMENTS_NOT_ALLOWED_WARNING
 enum class E { X }
 annotation class A(val e: E)
 @A(E<Int>.X) fun f() {}
 fun g(s: String) = s.(length)
 // CASE: 3 enum class E { X }
 // NAMES:
-// ONLY OURS: Main.kt:4:5: warning: TYPE_ARGUMENTS_NOT_ALLOWED_WARNING
 enum class E { X }
 annotation class A(val e: E)
 annotation class B(val s: String)

@@ -455,6 +455,9 @@ that returns one. None has a fix planned yet.
 - A Java field of type `T.Inner` for a `T extends Outer<String>`: ours takes it
   as `T`.
 - `run { if (c) J.get() else throw e }`, also with a generic Kotlin function.
+- A `@JvmSerializableLambda` lambda in an inline function's object has a class of
+  its own in each copy, if the function has `reified` type parameters. JetBrains'
+  copies it only if the lambda uses one of them.
 - `return` without a label in an inline function's lambda, inside an anonymous
   function.
 - `import kotlin.Int.Companion`. Importing its members works.

@@ -93,8 +93,31 @@ inline fun member(crossinline b: (Int) -> Int): R {
         override fun go(n: Int) = plain() * 1000 + passed(double)
     }
 }
+// A member's default values are the copy's too.
+inline fun defaults(flag: Boolean, crossinline b: () -> Int): S {
+    val o = object : S { override fun go() = b() }
+    if (flag) return object : S {
+        fun value() = 10
+        fun read(v: () -> Int = this::value, w: S = object : S { override fun go() = o.go() + value() }): Int = v() * w.go()
+        fun own(v: () -> Int = @kotlin.jvm.JvmSerializableLambda { value() }) = if (v.javaClass.enclosingClass == this.javaClass) v() else -1
+        override fun go() = read() + own() + o.go()
+    }
+    return o
+}
+// But a reference that needs nothing of the copy is the original's object.
+interface References { fun direct(): Any; fun local(): Any; fun default(): Any }
+inline fun <reified T> references() = object : References {
+    fun type() = T::class
+    override fun direct(): Any = ::hold
+    override fun local(): Any { fun read(v: () -> Int = ::answer): Any = listOf(v, ::answer)
+        return read() }
+    override fun default(): Any { fun read(v: () -> Int = ::answer): Any = v
+        return read() }
+}
+fun answer() = 42
+fun same() { val (x, y) = listOf(references<Int>(), references<String>()); println("${x.direct() === y.direct()} ${x.local() == y.local()} ${x.default() === y.default()}") }
 val double: (Int) -> Int = { it * 2 }
-fun original(b: () -> Int) = "${reference(true, b).go()} ${serializable(true, b).go()} ${resuming(true, b).go()}"
+fun original(b: () -> Int) = "${reference(true, b).go()} ${serializable(true, b).go()} ${resuming(true, b).go()} ${defaults(true, b).go()}"
 // Each call has classes of its own.
 fun show(x: S, y: S) = println("${x.javaClass == y.javaClass} ${x.go()} ${y.go()}")
 fun main() {
@@ -104,8 +127,10 @@ fun main() {
         show(suspending(flag) { 1 }, suspending(flag) { 2 })
         show(reference(flag) { 1 }, reference(flag) { 2 })
         show(resuming(flag) { 1 }, resuming(flag) { 2 })
+        show(defaults(flag) { 1 }, defaults(flag) { 2 })
     }
     println(original { 123 })
+    same()
     println(member { it + 100 }.go(7)); println(member { it + 200 }.go(7))
     println(chain { it + 100 }.go(7)); println(chain { it + 200 }.go(7))
     println(fromObject { it + 100 }.go(7)); println(nests { it + 100 }.go(7))

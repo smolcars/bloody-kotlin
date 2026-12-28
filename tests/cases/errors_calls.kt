@@ -53,7 +53,6 @@ fun test() {
 // ONLY JETBRAINS: Main.kt:2:7: warning: RETURN_VALUE_NOT_USED
 // ONLY JETBRAINS: Main.kt:3:8: warning: RETURN_VALUE_NOT_USED
 // ONLY JETBRAINS: Main.kt:4:7: warning: RETURN_VALUE_NOT_USED
-// OTHER COLUMNS: Main.kt:5:9 Main.kt:6:9 Main.kt:7:10
 // OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 fun t(u: UInt) {
     1 + 1u

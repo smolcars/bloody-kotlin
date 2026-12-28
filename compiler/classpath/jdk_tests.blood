@@ -1,0 +1,161 @@
+/// Tests with the classes of the JDK that JAVA_HOME or the java command has.
+namespace classpath
+
+test "a JDK has its classes, those of an entry come before them, and the indexes know all" {
+    provide { std.Unsafe, rt.C } {
+        let t = rt.boot("", process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let folder = TestFolder.new()
+            defer { folder.remove() }
+            let home = jdk_home()
+            let jdk = opened(home, [])
+            defer { jdk.close() }
+            assert jdk.class_count() >= 20000 && jdk.has_package(arena.text("java/util")) && !has_any(jdk, ["java/lang/Nope", "java/lang/Mine"])
+            let builder = class_of(jdk, "java/lang/StringBuilder")
+            assert builder.super.is("java/lang/AbstractStringBuilder")
+            assert library.Methods.of(builder).find("append", "(Ljava/lang/String;)Ljava/lang/StringBuilder;") is .Some(append) && append.access & 1 != 0
+            assert class_of(jdk, "java/util/ArrayList").signature.has_prefix(arena.text("<E:"))
+            // ACC_INTERFACE
+            assert class_of(jdk, "java/lang/CharSequence").access & 512 != 0
+
+            let own = ["java/lang/Runnable", "java/lang/Mine", "java/lang/Mine$$Inner", "demo/A", "demo/A$$B", "demo/package-info", "demo/sub/C", "Root"]
+            let p = opened(home, [folder.write_classes("classes", own)])
+            defer { p.close() }
+            // Both have the JDK's image.
+            assert p.parts().jdk == jdk.parts().jdk
+            let runnable = arena.text("java/lang/Runnable")
+            assert p.is_duplicated(runnable) && !p.is_duplicated(arena.text("java/lang/Mine")) && !p.is_duplicated(arena.text("java/lang/String"))
+            assert class_of(p, "java/lang/Runnable").methods.len() == 0 && class_of(jdk, "java/lang/Runnable").methods.len() == 1
+            assert has_all(p, ["java/lang/String", "java/lang/management/ManagementFactory"])
+
+            let names = class_names(jdk)
+            for name in own { let _ = names.insert(std.bytes.of_str(name)) }
+            assert p.class_count() == names.len().to_i64()
+            let packages = Set.new<Vec<u8>>()
+            for name in names.items_view() {
+                assert p.may_have(hash_of(name))
+                let _ = packages.insert(package_of(name).to_vec())
+            }
+            // Each package has its own classes, sorted and each once. As many as there are, so that none is missing.
+            let total: u64 = 0
+            for package in packages.items_view() {
+                let classes = p.package_classes(arena.Bytes.of(package))
+                for i in 0i64..classes.len() {
+                    assert names.contains(classes.at(i).view().to_vec()) && package_of(classes.at(i).view()) == package
+                    assert i == 0 || classes.at(i - 1).cmp(classes.at(i)) < 0
+                }
+                total += classes.len().to_u64()
+                let outer = package.clone()
+                loop {
+                    assert p.has_package_tree(arena.Bytes.of(outer)) && p.has_package(arena.Bytes.of(outer)) == packages.contains(outer)
+                    if outer.is_empty() { break }
+                    outer = package_of(outer).to_vec()
+                }
+            }
+            assert total == names.len() && !p.has_package(arena.text("nope")) && !p.has_package_tree(arena.text("nope"))
+        }
+    }
+}
+
+test "sources hide classes of the JDK, and a layer may have a class that its base hides" {
+    provide { std.Unsafe, rt.C } {
+        let t = rt.boot("", process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let folder = TestFolder.new()
+            defer { folder.remove() }
+            let home = jdk_home()
+            let (jdk, hiding) = (opened(home, []), opened(home, [folder.write_classes("classes", ["java/lang/Runnable"])]))
+            defer {
+                jdk.close()
+                hiding.close()
+            }
+            assert hiding.class_count() == jdk.class_count()
+            for name in ["java/lang/Thread", "src/New"] { add_source(hiding, name) }
+            assert hiding.class_count() == jdk.class_count() + 1
+            for name in ["java/lang/Runnable", "java/lang/Thread"] {
+                assert class_of(hiding, name).methods.len() == 0 && class_of(jdk, name).methods.len() > 0
+                assert hiding.package_classes(arena.text("java/lang")).any_match({ class => class.is(name) })
+            }
+            // Overlays find the classes of all levels by their hashes.
+            let o = overlay(hiding)
+            for name in ["src/C", "src/D"] {
+                add_source(o, name)
+                assert o.may_have(hash_of(std.bytes.of_str(name)))
+            }
+            for name in ["src/New", "java/lang/Runnable", "java/util/Map$$Entry"] { assert o.may_have(hash_of(std.bytes.of_str(name))) }
+            let l = hiding.layer(arena.Row.of<arena.Bytes>([folder.write_classes("layer", ["java/lang/Runnable"])]), arena.Row<arena.Bytes> {})?
+            l.close()
+        }
+    }
+}
+
+test "a JDK's modules hide the packages that they don't export to all" {
+    provide { std.Unsafe, rt.C } {
+        let t = rt.boot("", process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let p = opened(jdk_home(), [])
+            defer { p.close() }
+            for (class, module, hidden) in [
+                ("java/util/List", "java.base", false), ("sun/misc/Unsafe", "jdk.unsupported", false), ("java/awt/Image", "java.desktop", false),
+                ("sun/awt/image/ImageDecoder", "java.desktop", true), ("jdk/internal/misc/Unsafe", "java.base", true),
+            ] {
+                let found = p.module_of(arena.Bytes.of(class))
+                assert found.0.is(module) && found.1 == hidden
+            }
+        }
+    }
+}
+
+priv fn released(home: arena.Bytes, release: i64) -> Path needs { arena.Memory } fails { failures.Failure } {
+    open(home, release, arena.Row<arena.Bytes> {}, arena.Row<arena.Bytes> {})?
+}
+
+priv fn has_method(p: Path, class: str, name: str) -> bool needs { arena.Memory } { class_of(p, class).methods.view().any({ m => m.name.is(name) }) }
+
+test "an earlier Java release has the classes, members and modules of its time" {
+    provide { std.Unsafe, rt.C } {
+        let t = rt.boot("", process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let folder = TestFolder.new()
+            defer { folder.remove() }
+            let home = jdk_home()
+            let described = archive.Archive.open(rt.paths.host().join([home, arena.text("lib"), arena.text("ct.sym")]).view())?
+            let own = newest_release(described.directory)
+            described.close()
+            // The JDK must be 21 or later: these are classes that 21 added.
+            assert own >= 21
+
+            let p = released(home, 17)?
+            defer { p.close() }
+            assert has_all(p, ["java/util/ArrayList", "java/lang/Record"]) && p.has_package(arena.text("java/util/function"))
+            assert !p.has(arena.text("java/util/SequencedCollection"))
+            assert has_method(p, "java/util/ArrayList", "removeIf") && !has_method(p, "java/util/ArrayList", "getFirst")
+            // Only the exported packages are described.
+            assert p.class_count() >= 4000
+            for (class, module) in [("java/util/List", "java.base"), ("sun/misc/Unsafe", "jdk.unsupported"), ("java/awt/Image", "java.desktop")] {
+                let found = p.module_of(arena.Bytes.of(class))
+                assert found.0.is(module) && !found.1
+            }
+
+            let without_modules = released(home, 8)?
+            defer { without_modules.close() }
+            assert has_all(without_modules, ["java/util/ArrayList"]) && !has_any(without_modules, ["java/lang/Module", "java/lang/Record"])
+            let found = without_modules.module_of(arena.text("java/util/List"))
+            assert found.0.is_empty() && !found.1
+
+            // The JDK's own release is its image, with its internals. A described one has no layout.
+            let image = released(home, own)?
+            defer { image.close() }
+            assert image.parts().jdk is .Some(jdk) && jdk.get().layout.resources > 0 && image.has(arena.text("java/util/SequencedCollection"))
+
+            for release in [own + 1, 7] {
+                assert (try released(home, release)) is .Err(e) && e.text.contains(arena.text("option is not supported by used JDK"))
+            }
+            assert (try released(folder.path, 17)) is .Err(e) && e.text.contains(arena.text("does not have the 'ct.sym' file"))
+        }
+    }
+}

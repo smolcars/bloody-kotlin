@@ -1,24 +1,21 @@
 # Reproducing an app run
 
 The [matrix](apps.tsv) pins one debug variant per checkout. Run this harness
-locally. It needs Python 3, Git, Git LFS, Bash, the app's normal build dependencies
-and JDKs. The Android builds and tests can execute arbitrary code. Use an
+locally. It needs [`proof`](INDEPENDENCE.md#tools-in-blood), Git, Git LFS, Bash, zip and unzip, the app's
+normal build dependencies and JDKs. The Android builds and tests can execute arbitrary code. Use an
 isolated environment without credentials. Raw reports, logs and APKs stay
 in the private work folder.
 
 ## Setup
 
 1. Set `BLOODY_KOTLIN_WORK` to an existing absolute directory on the
-   external volume. Verify the mount. Set `TMPDIR` to its `tmp` subdirectory
-   and set `PYTHONDONTWRITEBYTECODE=1`. Run `python3 tools/apps/checkout.py`
-   from the repository root to fetch or check the source pins.
+   external volume. Verify the mount. Set `TMPDIR` to its `tmp` subdirectory.
+   Run `proof fetch-apps` from the repository root to fetch or check the
+   source pins.
 2. Place a separate Android SDK in `tools/sdk` under the work folder. Provide
    JDK 21 through `JAVA_HOME` and `JAVA21_HOME`. List additional toolchain
    paths in the private `cache/gradle/gradle.properties` if needed. Match the
-   exact Gradle JVM version in the baseline. Both held-out builds ran Gradle
-   on 25.0.5.1. StreetComplete needs JDK 25 as `JAVA_HOME` to load build logic.
-   Home Assistant selects JDK 25 through its Gradle daemon settings and needs
-   NDK 29.0.14206865 and CMake 4.1.2 in the private SDK. Use the
+   exact Gradle JVM version in the baseline. Use the
    SDK and build tools requested by each pinned app. SDK downloads by the
    Android plugin are disabled.
 3. The runner uses `cache/gradle` as its Gradle home. Run
@@ -58,10 +55,9 @@ node node_modules/react-native-turbo-lnd/fetch-lnd.js --targets=android
 ## Run
 
 ```sh
-python3 -m unittest discover -s tools/apps
 proof check-gradle
-python3 tools/apps/run.py noah reference
-python3 tools/apps/run.py noah blood
+proof build-app noah reference
+proof build-app noah blood
 ```
 
 `proof check-gradle` builds [small projects](../tools/apps/projects) with a
@@ -74,7 +70,9 @@ nobody asked for and with Gradle's own compiler. The other projects check what
 the hook does with KSP and the Redacted plugin.
 
 Home Assistant and StreetComplete were [tried once](BASELINES.md#held-out-apps).
-Leave them out of subsequent runs.
+`proof` refuses to build them. The runner that built them, with what it had to
+change and to except, is `tools/apps/run.py` in
+[an older commit](https://github.com/smolcars/bloody-kotlin/tree/07e889239/tools/apps).
 
 Each invocation records its own directory in `results`. It contains the
 private Gradle log and task events. Successful runs also save an inventory of
@@ -107,13 +105,8 @@ them. A broken test runner or unrelated Gradle error always blocks the run.
 - The runner sets `America/New_York` for the build and tests. It records
   the Gradle JVM version, zone, available test tasks and included builds.
   A change blocks comparison. Every unselected task must be an alternate
-  flavor of a covered module, a listed desktop task or a standalone Home
-  Assistant screenshot task. Tasks uses F-Droid debug in `composeApp` and
-  generic debug in `app`.
-- StreetComplete's Android host task includes its shared tests. Its separate
-  desktop executable and the desktop variant of the shared library are
-  outside the Android build. The desktop test task had no test sources on
-  the pinned revision.
+  flavor of a covered module or a listed desktop task. Tasks uses F-Droid
+  debug in `composeApp` and generic debug in `app`.
 - The reference hook invokes JetBrains' 2.5.0 compiler in an isolated class
   loader after source generation. It uses Gradle's arguments, libraries,
   Java sources and plugins, with matching 2.5.0 Kotlin compiler plugins.
@@ -149,12 +142,6 @@ them. A broken test runner or unrelated Gradle error always blocks the run.
   annotation processors in Tasks and Now in Android use Kotlin's 2.5.0
   metadata reader. The older reader rejected 2.5.0 class files in Tasks.
   This override is confined to the Hilt processor configuration.
-- Home Assistant uses its own [debug setup](https://github.com/home-assistant/android/blob/f90307c61e8ec6316155ca01911018d12d203817/.github/actions/setup-build-env/action.yml#L18-L24).
-  The runner copies the public mock Google Services configuration to the
-  app, wear and automotive modules. A different local file blocks the run.
-  The [wake-word module](https://github.com/home-assistant/android/blob/f90307c61e8ec6316155ca01911018d12d203817/microwakeword/build.gradle.kts#L47-L50)
-  has only instrumented tests. Require its local test compilation to report
-  `NO-SOURCE` and its unit-test task to execute successfully with zero tests.
 
 ### Tasks on Apple Silicon
 
@@ -185,7 +172,7 @@ with the module's `generateDebugProto` task.
 
 ### Element X
 
-The checkout script fetches seven media fixtures with Git LFS. Keep
+`proof fetch-apps` fetches seven media fixtures with Git LFS. Keep
 `git-lfs` on `PATH` for subsequent builds. The runner verifies every size
 and SHA-256 against the corresponding pointer stored in the pinned commit.
 Leaving the pointer files in place caused eight media test failures.

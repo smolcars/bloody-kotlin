@@ -1,0 +1,156 @@
+/// Builds an app and runs its JVM tests with JetBrains' compiler or with ours, and compares the two.
+namespace build_app
+
+/// Build a pinned app and run its JVM unit tests with one of the compilers. The report of JetBrains' compiler has to come first, and ours has to match it. docs/APPS.md says what this needs.
+@derive(cli.Command)
+@cli.Command(name: "build-app")
+priv struct Options {
+    @cli.Command(positional: true, help: "One of docs/apps.tsv")
+    app: str
+    @cli.Command(positional: true, help: "reference for JetBrains' compiler, or blood for ours")
+    compiler: str
+}
+
+pub fn main_(args: Vec<str>) -> u8 needs { work.System } fails { std.sys.IoError, work.Refused, cli.Usage } {
+    let options = cli.parse<Options>(args)?
+    let folder = work.folder()?
+    if gradle.isolated("build-app", args, folder)? is .Some(code) { return code }
+    if !(options.compiler is "reference" | "blood") { fail work.refuse("Expected the JetBrains reference or blood") }
+    let app = apps.named(options.app)?
+    app.check_checkout(folder)?
+    app.prepare(folder)?
+    apps.clean(app.root(folder), app.name == "blixt")?
+    // Only the user can read it, as logs may have private code.
+    let run = work.run(folder, "mktemp", ["-d", "$folder/results/${app.name}-${options.compiler}-XXXXXX"])?.trim()
+    std.sys.Stdio.write_out("Recording ${app.name} in ${std.path.file_name(run) ?? ""}\n")?
+    let report = if options.compiler == "reference" {
+        build(app, folder, run, gradle.REFERENCE, .None)?
+    } else {
+        let compiler = work.compiler(.None)?
+        let origin = work.read("$compiler.json")?
+        let report = build(app, folder, run, work.digest(compiler)?, .Some(compiler.clone()))?
+        // The compiler is still the same.
+        if work.compiler(.None)? != compiler || work.read("$compiler.json")? != origin { fail work.refuse("Compiler changed while building the app") }
+        report.provenance = .Some(std.json.decode<Map<str, str>>(origin) catch { _ => fail work.refuse("The compiler has no record") })
+        report
+    }
+    save("$run/report.json", report)?
+    let (files, results): (u64, Map<str, u64>) = (0, Map.new())
+    for sources in report.modules.values_view() { files += sources.len() }
+    for row in report.tests { results.insert(row[3].clone(), (results.lookup(row[3]) ?? 0) + 1) }
+    let counts = [", $name ${results.lookup(name) ?? 0}" for name in results.keys_view()]
+    std.sys.Stdio.write_out("${report.modules.len()} Kotlin tasks, $files files, ${report.tests.len()} tests${std.text.join(counts, "")}\n")?
+    let baseline = "$folder/results/${app.name}-reference.json"
+    if options.compiler == "reference" { keep(baseline, report)? } else { app_report.compare(load(baseline)?, report)? }
+    0
+}
+
+/// Runs Gradle and audits what it did. `compiler` is ours, or none for JetBrains' one.
+priv fn build(app: apps.App, folder: str, run: str, sha256: str, compiler: Option<str>) -> app_report.Report needs { work.System } fails { std.sys.IoError, work.Refused } {
+    let (root, tools) = (app.root(folder), "${git.root()?}/tools/apps")
+    let java = "-Djava.io.tmpdir=$folder/tmp -Duser.home=$folder/home -Duser.timezone=America/New_York -XX:-UsePerfData -XX:ActiveProcessorCount=4"
+    let variables = gradle.environment(folder)
+    variables.append_move([
+        "BK_APP=${app.name}", "BK_VARIANT=${app.variant}", "BK_EVIDENCE=$run/events.jsonl", "BK_JARS=$tools/reference.sha256", "JAVA_TOOL_OPTIONS=$java",
+        "ANDROID_HOME=$folder/tools/sdk", "ANDROID_SDK_ROOT=$folder/tools/sdk", "ANDROID_USER_HOME=$folder/home/.android",
+    ])
+    if app.name == "blixt" {
+        variables.append_move([
+            "BUN_INSTALL_CACHE_DIR=$folder/cache/bun", "BUN_RUNTIME_TRANSPILER_CACHE_PATH=$folder/cache/bun-transpiler", "npm_config_cache=$folder/cache/npm", "CI=1", "CMAKE_BUILD_PARALLEL_LEVEL=3",
+        ])
+    }
+    let script = "reference.init.gradle"
+    if compiler is .Some(ours) {
+        if work.run(folder, ours, ["-kotlin-version"])? != "2.5.0\n" { fail work.refuse("Wrong Kotlin compiler version") }
+        script = "use-kc.init.gradle.kts"
+        variables.append_move(gradle.hook(compile_app.stand_in(run)?, ours))
+        variables.push("KC_JOBS=4")
+    }
+    let command = std.sys.command("bash")
+    std.sys.in_dir(mut command, root)
+    command.args = [
+        "gradlew", "--no-daemon", "--max-workers=3", "--no-parallel", "--no-build-cache", "--no-configuration-cache", "--no-configure-on-demand", "--console=plain", "--continue",
+        "-Dorg.gradle.isolated-projects=false", "-Dorg.gradle.unsafe.isolated-projects=false", "-Pandroid.builder.sdkDownload=false", "-Pkotlin.compiler.execution.strategy=in-process",
+        "-PnoahTestForks=2", "-Dorg.gradle.jvmargs=-Xmx4g -Dfile.encoding=UTF-8 -XX:+UseParallelGC $java", "--init-script", "$tools/$script", "--init-script", "$tools/audit.init.gradle",
+        ":app:assemble${std.text.ascii_upper_str(app.variant[..1].clone())}${app.variant[1..].clone()}", ":bkTest",
+    ]
+    command.env = .Some(variables)
+    command.stdout = .File { path: "$run/build.log" }
+    command.stderr = .MergeStdout
+    let exit = std.sys.Process.run_status(command)?.status
+    // Blixt links Android libraries from node_modules beside its Gradle build.
+    let sources = if app.name == "blixt" { app.checkout(folder) } else { root.clone() }
+    let report = app_report.audit(app_report.read(run)?, app_report.Build { app: app.name.clone(), sources, sha256: sha256.clone(), is_reference: compiler is .None, exit })?
+    app_report.Report {
+        app: app.name.clone(), revision: app.revision.clone(), variant: app.variant.clone(), compiler: if compiler is .None { "reference" } else { "blood" }, sha256: sha256.clone(),
+        apks: apks("$root/app", app.variant)?, ..report
+    }
+}
+
+/// What the Android plugin says of the APKs that it wrote.
+@derive(std.Json)
+priv struct Metadata {
+    @std.Json(rename: "variantName")
+    variant: str
+    elements: Vec<Element>
+}
+
+@derive(std.Json)
+priv struct Element {
+    @std.Json(rename: "outputFile")
+    file: str
+}
+
+/// The hashes of a variant's APKs, each of which needs a manifest and bytecode.
+fn apks(module: str, variant: str) -> Map<str, str> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    let found: Map<str, str> = Map.new()
+    let outputs = "$module/build/outputs/apk"
+    let none = work.refuse("No APK for $variant")
+    if !std.sys.Fs.exists(outputs)? { fail none }
+    let report = std.fs_ops.walk_dir_report(outputs)?
+    if !report.skipped.is_empty() { fail work.refuse("Can't read ${report.skipped[0]}") }
+    for entry in report.entries {
+        if (std.path.file_name(entry.path) ?? "") != "output-metadata.json" { continue }
+        let text = work.read(entry.path)?
+        let metadata = std.json.decode<Metadata>(text) catch { std.json.Bad { .. } => fail work.refuse("Can't read ${entry.path}") }
+        if metadata.variant != variant { continue }
+        for element in metadata.elements {
+            let apk = std.sys.Fs.resolve(std.path.join(std.path.parent(entry.path) ?? "/", element.file))?
+            if !apk.starts_with("$module/") { fail work.refuse("Unexpected APK path") }
+            let names = work.run(module, "unzip", ["-Z1", apk.clone()])?.lines()
+            if !names.contains("AndroidManifest.xml") || !names.contains("classes.dex") { fail work.refuse("Missing app manifest or bytecode") }
+            found.insert(apk[module.len() + 1..].clone(), work.digest(apk)?)
+        }
+    }
+    if found.is_empty() { fail none }
+    found
+}
+
+priv fn save(file: str, report: app_report.Report) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = std.json.encode(report)
+    std.sys.write_text(file, "${std.json.format_pretty(text) ?? text}\n")?
+}
+
+priv fn load(file: str) -> app_report.Report needs { std.sys.Fs } fails { std.sys.IoError, work.Refused } {
+    let text = work.read(file)?
+    std.json.decode<app_report.Report>(text) catch { bad => fail work.refuse("Can't read $file: ${bad.format()}") }
+}
+
+/// The first good report of JetBrains' compiler is what later ones have to match. If tests fail in it, a second build has to fail the same way.
+fn keep(baseline: str, report: app_report.Report) needs { std.sys.Fs } fails { std.sys.IoError, work.Refused } {
+    if std.sys.Fs.exists(baseline)? {
+        app_report.compare(load(baseline)?, report)?
+        return
+    }
+    if !report.assertions.is_empty() {
+        let pending = "${baseline[..baseline.len() - ".json".len()]}.pending.json"
+        if !std.sys.Fs.exists(pending)? {
+            save(pending, report)?
+            fail work.refuse("Repeat the reference to confirm failing assertions")
+        }
+        let earlier = load(pending)?
+        app_report.compare(earlier, report)?
+        app_report.compare(report, earlier)?
+    }
+    save(baseline, report)?
+}

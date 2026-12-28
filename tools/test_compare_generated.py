@@ -1,12 +1,13 @@
 import os
 from pathlib import Path
+import re
 import tempfile
 import unittest
 from unittest.mock import patch
 
 import compare_generated
-from compare_generated import (HEADER, LEVELS, NESTED, REFUSED, SLOW, Compilers, generate, judge, nested,
-                               program, read_known)
+from compare_generated import (HEADER, LEVELS, NESTED, REFUSED, SLOW, Compilers, generate, generate_trees, judge,
+                               nested, program, read_known, tree_statement)
 
 
 class Generated(unittest.TestCase):
@@ -18,6 +19,13 @@ class Generated(unittest.TestCase):
         self.assertEqual(len(set(first)), 200)
         self.assertFalse([text for text in first if "%" in text or "\n" in text])
 
+    def test_a_seed_always_gives_the_same_trees(self):
+        first = generate_trees(1, 200)
+        self.assertEqual(first, generate_trees(1, 300)[:200])
+        self.assertNotEqual(first, generate_trees(2, 200))
+        self.assertEqual(len(set(first)), 200)
+        self.assertFalse([text for text in first if re.search(r"%|\n| & ", tree_statement(text).replace("m and", ""))])
+
     def test_nesting(self):
         for name in NESTED:
             text = nested(name)
@@ -25,7 +33,8 @@ class Generated(unittest.TestCase):
             self.assertGreaterEqual(max(text.count("("), text.count("{")), LEVELS)
 
     def test_known_differences_belong_to_the_default_run(self):
-        ran = {*generate(1, compare_generated.COUNT), *(f"nested: {name}" for name in NESTED)}
+        ran = {*generate(1, compare_generated.COUNT), *(f"tree: {text}" for text in generate_trees(1, compare_generated.TREES)),
+               *(f"nested: {name}" for name in NESTED)}
         self.assertEqual([name for name in read_known() if name not in ran], [])
 
     def test_judge(self):

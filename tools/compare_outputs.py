@@ -19,7 +19,7 @@ import tempfile
 import threading
 import traceback
 
-from apps.artifacts import COMPILER, VERIFIER, digest, workspace
+from apps.artifacts import digest, workspace
 from compare_kotlin import BASELINE, CASES, compare_reports, pinned_inputs, run_suite
 from compare_packages import test_environment
 
@@ -249,10 +249,7 @@ def main():
     if args.kotlin:
         kotlin, lib = pinned_inputs(args.kotlin, env)
     with tempfile.TemporaryDirectory(dir=env["TMPDIR"]) as scratch:
-        # The runners find the compiler and the verifier here.
-        pair = Path(scratch) / "pair"
-        (pair / "bin").mkdir(parents=True)
-        proxy = pair / "bin" / COMPILER
+        proxy = Path(scratch) / "compilers"
         command = [sys.executable, Path(__file__).resolve(), "--stand-in", old, new, results]
         proxy.write_text(f'#!/bin/sh\nexec {shlex.join(map(str, command))} "$@"\n')
         proxy.chmod(0o700)
@@ -262,10 +259,8 @@ def main():
         if args.modules:
             modules(args.modules, [Compiler(old), Compiler(new)], results, scratch, args.jobs)
         if args.kotlin:
-            (pair / "bin" / VERIFIER).symlink_to(work / "bin" / VERIFIER)
-            jobs = max(1, args.jobs // len(CASES))
-            with ThreadPoolExecutor(min(args.jobs, len(CASES))) as pool:
-                list(pool.map(lambda mode: run_suite(mode, pair, env, lib, kotlin, Path(scratch), results, jobs), CASES))
+            for mode in CASES:
+                run_suite(mode, proxy, env, lib, kotlin, Path(scratch), results, args.jobs)
         different = summary(results)
         servers_end(proxy, Path(scratch), Path(env["KOTLIN_HOME"]) / "lib/kotlin-stdlib.jar")
     if digests != (digest(old), digest(new)):

@@ -16,7 +16,7 @@ The Go license still applies to code and tables adapted from its
 standard library in these locations.
 
 - `compiler/archive`, `compiler/display`, `compiler/failures`,
-  `compiler/files`, `compiler/harness/inputs.blood`, `compiler/host`,
+  `compiler/host`,
   `compiler/numeric`, `compiler/options`, `compiler/parallel`, `compiler/protocol`,
   `compiler/schedule` and `compiler/text`, including
   the Unicode range and case tables.
@@ -24,8 +24,7 @@ standard library in these locations.
   `rt/paths`, `rt/arena/scan.blood`, `rt/shared`, `rt/arena/text.blood` and
   `rt/utf8.blood`.
 
-The runtime includes project changes. The shared table in
-`compiler/typeid` includes data from all three sources. Each part retains its own terms.
+The runtime includes project changes. Each part retains its own terms.
 
 The reference compiler, Android apps and their build outputs are separate
 test inputs. This project is independent of JetBrains, Go and Blood.

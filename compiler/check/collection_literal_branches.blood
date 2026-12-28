@@ -1,0 +1,191 @@
+/// Collection literals as the branches of `if`, `when`, `try` and `?:`. kotlinc infers the branches as the arguments of one call, `fun <K> select(vararg branches: K): K`, so that a literal is of the class that the other branches are: `[1]` in `if (c) setOf(2) else [1]` is a Set.
+namespace check
+
+/// The literal that is all of the branch `b`, or nil
+pub fn CheckerPtr.clBranch(c: check.CheckerPtr, b: syntax.BlockPtr) -> syntax.CallPtr needs { arena.Memory } { if b.is_nil() || b.Stmts().len() != 1 { syntax.CallPtr {} } else { c.clArg(check.lastExpr(b)) } }
+
+/// Whether the branch `b` is a literal, or an `if` or a `when` with such a branch. It is checked after the other branches, which say of which class the literal is.
+pub fn CheckerPtr.clDeep(c: check.CheckerPtr, b: syntax.BlockPtr) -> bool needs { arena.Memory } {
+    !c.clBranch(b).is_nil() || !b.is_nil() && b.Stmts().len() == 1 && c.clOn() && c.has_literal_branch(check.lastExpr(b))
+}
+
+priv fn CheckerPtr.has_literal_branch(c: check.CheckerPtr, x: syntax.Node) -> bool needs { arena.Memory } {
+    match syntax.node(x) {
+        .If(x) => !x.Else().is_nil() && (c.clDeep(x.Then()) || c.clDeep(x.Else()))
+        .When(x) => check.whenBodies(x).any_match({ b => c.clDeep(b) })
+        _ => false
+    }
+}
+
+/// Whether nothing in the literal that the branch `b` is says what its elements are, as in `[]` and `[[]]`
+pub fn CheckerPtr.clVacant(c: check.CheckerPtr, b: syntax.BlockPtr) -> bool needs { arena.Memory } {
+    let literal = c.clBranch(b)
+    !literal.is_nil() && is_vacant(literal)
+}
+
+priv fn is_vacant(x: syntax.CallPtr) -> bool needs { arena.Memory } { !x.Args().any_match({ a => !(syntax.node(a) is .Call(element) && is_collection_literal(element) && is_vacant(element)) }) }
+
+// The class from the other branches
+
+/// Has the branch `b`, for which `clDeep` is true, take the class of its literals from `ts`, the types of the other branches and of those of the expressions around.
+pub fn CheckerPtr.clBranchFor(c: check.CheckerPtr, b: syntax.BlockPtr, ts: arena.Row<types.Type>) needs { arena.Memory } {
+    let literal = c.clBranch(b)
+    if literal.is_nil() { c.set_clOuter(ts) } else { c.clBranchPlan(literal, ts) }
+}
+
+/// The types that the `if` or `when` which is checked now was given by `clBranchFor`
+pub fn CheckerPtr.takeCLOuter(c: check.CheckerPtr) -> arena.Row<types.Type> needs { arena.Memory } {
+    let ts = c.clOuter()
+    c.set_clOuter(arena.Row<types.Type> {})
+    ts
+}
+
+/// Has the literal `x`, a branch without an expected type, take its class from `ts`, the types of the other branches. If they can't have literals, it is a List.
+pub fn CheckerPtr.clBranchPlan(c: check.CheckerPtr, x: syntax.CallPtr, ts: arena.Row<types.Type>) needs { arena.Memory } {
+    if x.is_nil() { return }
+    let classes = c.literal_classes(ts.view())
+    if classes.len() > 0 { c.plan_literal(check.LiteralPlan { literal: x, by: check.noWant, class: class_among(classes) }) }
+}
+
+/// The same for a block of a `try` where a `want` is expected. K2 only looks at `want` as a bound of the blocks' variable, so that the class can come from both: the literal in `try { mutableSetOf() } catch (e: E) { [] }` for a `MutableCollection<Int>` is a MutableSet, and for a `Set<Int>` it is ambiguous.
+pub fn CheckerPtr.clTryPlan(c: check.CheckerPtr, x: syntax.CallPtr, want: types.Type, ts: arena.Row<types.Type>) needs { arena.Memory } {
+    c.clBranchPlan(x, ts)
+    if want.kind == .Invalid { return }
+    let .Some(plan) = c.take_plan(x) else { return }
+    plan.want = want
+    let class = c.clClass(want.NonNull())
+    if !class.is_nil() && c.clDeclaresOf(class) {
+        let classes = match plan.class {
+            .One(only) => arena.Row.of<types.ClassSymPtr>([only])
+            .Several(several) => several
+            _ => arena.Row<types.ClassSymPtr> {}
+        }
+        if !has_class(classes, class) { plan.class = class_among(classes.with(class)) }
+    }
+    c.plan_literal(plan)
+}
+
+/// The type of the branch `b`, whose value has the type `t`. If a call in it isn't inferred yet, it has the variables of the call.
+pub fn pendingType(pending: arena.Row<check.PendingBranch>, b: syntax.BlockPtr, t: types.Type) -> types.Type needs { arena.Memory } {
+    for p in pending.view() { if p.body == b && !p.sys.is_nil() { return p.t } }
+    // The block of a statement's branch is a Unit, but not the expression in it.
+    let x = if !b.is_nil() && b.Stmts().len() == 1 { check.lastExpr(b) } else { syntax.Node {} }
+    if x.is_nil() || syntax.node(x).Type().kind == .Invalid { t } else { syntax.node(x).Type() }
+}
+
+// Branches in arguments
+
+/// Whether the argument `a` is an `if` or a `when` with a branch that is a literal
+pub fn CheckerPtr.clBranchArg(c: check.CheckerPtr, a: syntax.Node) -> bool needs { arena.Memory } { c.clOn() && c.is_outside_annotation() && check.branchValue(a) && c.has_literal_branch(a) }
+
+/// The type of such an argument without its literals, for a call that could mean several functions. The other branches have to fit the parameter: `f(if (c) [1] else s)` for a `s: Set<Int>` can be an `f(Set<Int>)` but no `f(String)`. What it reports is taken back,
+/// since the argument is checked again for the function that is called (see `clBranchArgFor`) or without one (see `clBranchFallback`).
+pub fn CheckerPtr.clBranchProbe(c: check.CheckerPtr, a: syntax.Node) -> types.Type needs { arena.Memory } {
+    let _ = c.unreported({ => c.value(a, check.noWant) })
+    c.type_without_literals(a)
+}
+
+/// The type that the branches of the checked `x` have together but for the literals. It is Nothing if they all are.
+priv fn CheckerPtr.type_without_literals(c: check.CheckerPtr, x: syntax.Node) -> types.Type needs { arena.Memory } {
+    let bodies = match syntax.node(x) {
+        .If(x) => arena.Row.of<syntax.BlockPtr>([x.Then(), x.Else()])
+        .When(x) => check.whenBodies(x)
+        _ => arena.Row<syntax.BlockPtr> {}
+    }
+    let result = types.NothingType
+    for b in bodies.view() {
+        let t = types.NothingType
+        if c.clBranch(b).is_nil() {
+            let has_literals = c.clDeep(b)
+            t = if has_literals { c.type_without_literals(check.lastExpr(b)) } else { b.T() }
+            if !has_literals && t.kind == .Invalid { return t }
+        }
+        let (joined, is_joined) = c.joinBranches(result, t, check.noWant, syntax.node(x).Pos())
+        if !is_joined { return types.InvalidType }
+        result = joined
+    }
+    result
+}
+
+/// Checks such an argument for a parameter of the type `p` of the function that is called. `s` is the system of the call.
+pub fn CheckerPtr.clBranchArgFor(c: check.CheckerPtr, a: syntax.Node, s: check.SystemPtr, p: types.Type) -> types.Type needs { arena.Memory } {
+    if !p.HasVars() { return c.value(a, p) }
+    if check.untypedLambdaBranch(a) {
+        // The parameters of a lambda need their types first, as the `T` of `items(list, key = if (c) { { it.id } } else null)`.
+        // shortcut: only where the type of the result is then known too, when an app infers one from such a branch.
+        let trial = check.SystemPtr.clone_(s)
+        let (parameters, _, _) = check.funcParts(trial.apply(p))
+        for t in parameters.view() { trial.fixVarsIn(t) }
+        let known = trial.apply(p)
+        if !known.HasVars() && trial.ok() && trial.errs().len() == s.errs().len() {
+            s.set_(trial.get_())
+            return c.value(a, known)
+        }
+    }
+    c.refBranchesFor(a, s, p)
+    let own = check.newSystem(c)
+    c.set_branchSink(own)
+    c.set_branchArg(true)
+    let t = c.value(a, check.noWant)
+    c.set_branchSink(check.SystemPtr {})
+    c.set_branchArg(false)
+    own.later(.TypeOf(a, t))
+    s.merge(own)
+    s.sub(t, p)
+    t
+}
+
+/// Checks such arguments of `x`, which `places` says, if the call means no function or several. Returns whether a type in them can't be inferred.
+pub fn CheckerPtr.clBranchFallback(c: check.CheckerPtr, x: syntax.CallPtr, places: arena.Row<i64>) -> bool needs { arena.Memory } {
+    let errors = c.errs().len()
+    for i in places.view() { let _ = c.value(x.Args().at(i), check.noWant) }
+    c.errs().from(errors).any_match({ e => e.Name().is("CANNOT_INFER_PARAMETER_TYPE") })
+}
+
+// Branches in the result of a lambda
+
+/// The literals that are the values of the lambda `l`, or a nil list if it has other values. kotlinc doesn't choose a function by the result of such a lambda: the literals wait for the type.
+pub fn clOnlyResults(l: syntax.LambdaPtr) -> arena.Row<syntax.CallPtr> needs { arena.Memory } {
+    let found = arena.Row<syntax.CallPtr> {}
+    let are_literals = add_last_literals(l.Body(), mut found)
+    if are_literals {
+        syntax.Inspect(l.Body().as_node(), { n =>
+            match syntax.node(n) {
+                .LocalFun(_) | .LocalClass(_) | .ObjectExpr(_) => false
+                .Lambda(inner) => !inner.Label().eq(l.Label())
+                .Jump(jump) => {
+                    let is_return = jump.Kind() == syntax.RETURN && jump.Label().eq(l.Label())
+                    if is_return && (jump.X().is_nil() || !add_literals(jump.X(), mut found)) { are_literals = false }
+                    are_literals
+                }
+                _ => are_literals
+            }
+        })
+    }
+    if are_literals { found } else { arena.Row<syntax.CallPtr> {} }
+}
+
+/// Adds the literals that `b` ends with to `found`. Returns whether it only ends with literals and jumps.
+priv fn add_last_literals(b: syntax.BlockPtr, mut found: arena.Row<syntax.CallPtr>) -> bool needs { arena.Memory } {
+    let last = check.lastExpr(b)
+    !last.is_nil() && add_literals(last, mut found)
+}
+
+priv fn add_literals(x: syntax.Node, mut found: arena.Row<syntax.CallPtr>) -> bool needs { arena.Memory } {
+    match syntax.node(x) {
+        .Call(call) => {
+            let is_one = is_collection_literal(call)
+            if is_one { found.push(call) }
+            is_one
+        }
+        .If(_) | .When(_) => {
+            // One without an `else` has no branches here.
+            let bodies = check.branchBodies(x)
+            for b in bodies.view() { if !add_last_literals(b, mut found) { return false } }
+            bodies.len() > 0
+        }
+        // The values of the returns come from the code around them.
+        .Jump(_) => true
+        _ => false
+    }
+}

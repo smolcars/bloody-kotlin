@@ -6,37 +6,37 @@ namespace driver
 @derive(Copy)
 priv enum FileJob {
     Parse {
-        paths: rt.Slice<rt.Str>,
+        paths: arena.Row<rt.Str>,
         failed: arena.Row<arena.Ref<Option<failures.Failure>>>,
-        sources: rt.Slice<rt.Str>,
-        files: rt.Slice<syntax.FilePtr>,
-        errors: rt.Slice<rt.Slice<syntax.ErrorPtr>>,
-        warnings: rt.Slice<rt.Slice<syntax.ErrorPtr>>,
+        sources: arena.Row<rt.Str>,
+        files: arena.Row<syntax.FilePtr>,
+        errors: arena.Row<arena.Row<syntax.ErrorPtr>>,
+        warnings: arena.Row<arena.Row<syntax.ErrorPtr>>,
     },
     Emit {
         options: codegen.OptionsPtr,
-        sources: rt.Slice<rt.Str>,
-        files: rt.Slice<syntax.FilePtr>,
+        sources: arena.Row<rt.Str>,
+        files: arena.Row<syntax.FilePtr>,
         failed: arena.Row<arena.Ref<Option<failures.Failure>>>,
-        parts: rt.Slice<classfile.ClassPtr>,
-        facades: rt.Slice<bool>,
+        parts: arena.Row<classfile.ClassPtr>,
+        facades: arena.Row<bool>,
         writer: ClassWriter,
     },
     Java {
-        paths: rt.Slice<rt.Str>,
+        paths: arena.Row<rt.Str>,
         failed: arena.Row<arena.Ref<Option<failures.Failure>>>,
-        files: rt.Slice<javasrc.FilePtr>,
+        files: arena.Row<javasrc.FilePtr>,
         roots: arena.Table<rt.Str, rt.Str>,
     },
     Reparse {
-        output: rt.Slice<syntax.FilePtr>,
-        files: rt.Slice<syntax.FilePtr>,
-        sources: rt.Slice<rt.Str>,
+        output: arena.Row<syntax.FilePtr>,
+        files: arena.Row<syntax.FilePtr>,
+        sources: arena.Row<rt.Str>,
     },
 }
 
 @derive(Copy)
-priv struct Batch {
+pub struct Batch {
     count: i64, next: rt.shared.Counter, job: FileJob,
     /// Gets the number of each file that is done.
     done: parallel.Queue<i64>,
@@ -47,8 +47,6 @@ priv struct Batch {
 /// would do, the compiler ends.
 /// shortcut: it ends when no file is done for a minute after a failure, raise that if one file ever takes longer.
 priv const STUCK: i64 = 60_000_000_000
-
-pub const FAILED: u32 = 37
 
 priv fn worker_count(count: i64, jobs: i64) -> i64 {
     if count < 1 { return 0 }
@@ -70,12 +68,12 @@ priv fn parallel(count: i64, jobs: i64, job: FileJob) needs { rt.Go } {
     let done = parallel.Queue.new<i64>()
     let failed = rt.shared.Counter.new()
     let batch = rt.Ptr.new<Batch>(Batch { count, next: rt.shared.Counter.new(), job, done, failures: failed })
-    rt.go_up_to(workers, rt.Func.of(31, batch.h))
+    parallel.start_up_to(workers, .TakeFiles(batch))
     // The failures of the files that are done: workers may still write the others.
     let known = [Option<failures.Failure>.None for _ in 0i64..count]
     for _ in 0i64..count {
         match done.take_within(if failed.read() == 0 { 0 } else { STUCK }) {
-            .Item(index) => { if job is .Emit { failed, .. } { known[index.to_u64()] = failed.at(index.to_u64()).get() } }
+            .Item(index) => { if job is .Emit { failed, .. } { known[index.to_u64()] = failed.view()[index.to_u64()].get() } }
             _ => {
                 let text: Vec<u8> = []
                 for one in known {
@@ -91,33 +89,32 @@ priv fn parallel(count: i64, jobs: i64, job: FileJob) needs { rt.Go } {
     }
 }
 
-pub fn run_worker(env: u32) needs { rt.Go } {
-    let batch = (rt.Ptr<Batch> { h: env }).get()
+pub fn take_files(work: rt.Ptr<Batch>) needs { rt.Go } {
+    let batch = work.get()
     loop {
         let index = batch.next.add(1) - 1
         if index >= batch.count { break }
-        batch.job.run(index, rt.Func.of(FAILED, rt.Ptr.new<(u32, i64)>((env, index)).h))
+        batch.job.run(index, .FileFailed(work, index))
         batch.done.put(index)
     }
 }
 
 /// The last call of a worker that failed on a file. Another one goes on with the next files.
-pub fn worker_failed(env: u32) needs { rt.Go } {
-    let (work, index) = (rt.Ptr<(u32, i64)> { h: env }).get()
-    let batch = (rt.Ptr<Batch> { h: work }).get()
+pub fn worker_failed(work: rt.Ptr<Batch>, index: i64) needs { rt.Go } {
+    let batch = work.get()
     let _ = batch.failures.add(1)
     batch.done.put(index)
     // If the system refuses it, the other workers take the files. Without any, the compiler ends as STUCK says.
-    let _ = rt.try_go(rt.Func.of(31, work))
+    parallel.try_start(.TakeFiles(work))
 }
 
-priv fn FileJob.run(job: FileJob, i: i64, after: rt.Func) needs { rt.Go } {
+priv fn FileJob.run(job: FileJob, i: i64, after: parallel.Work) needs { rt.Go } {
     match job {
         .Parse { paths, failed, sources, files, errors, warnings } => {
             let path = paths.at(i)
             rt.working_on(path)
-            let data = disk.read(path.raw()) catch { e => return failed.at(i.to_u64()).set(.Some(failures.Failure.joined([e.message()]))) }
-            let src = psi.SourceText(rt.slice_of<u8>(data))
+            let data = disk.read(path.raw()) catch { e => return failed.view()[i.to_u64()].set(.Some(failures.Failure.joined([e.message()]))) }
+            let src = psi.SourceText(arena.Row.of<u8>(data))
             sources.set(i, src)
             let (file, hard, soft) = parse(path, src)
             files.set(i, file)
@@ -127,9 +124,9 @@ priv fn FileJob.run(job: FileJob, i: i64, after: rt.Func) needs { rt.Go } {
         .Java { paths, failed, files, roots } => {
             let path = paths.at(i)
             rt.working_on(path)
-            let data = disk.read(path.raw()) catch { e => return failed.at(i.to_u64()).set(.Some(failures.Failure.joined([e.message()]))) }
+            let data = disk.read(path.raw()) catch { e => return failed.view()[i.to_u64()].set(.Some(failures.Failure.joined([e.message()]))) }
             // A recovered Java file is usable. javac owns its syntax errors.
-            let (file, _) = javasrc.read(path, rt.Str.copy_bytes(data)) catch { e => return failed.at(i.to_u64()).set(.Some(e)) }
+            let (file, _) = javasrc.read(path, rt.Str.copy_bytes(data)) catch { e => return failed.view()[i.to_u64()].set(.Some(e)) }
             files.set(i, file)
             if roots.find(path) is .Some(root) { javaRootClasses(file, root) }
         }
@@ -144,7 +141,7 @@ priv fn FileJob.run(job: FileJob, i: i64, after: rt.Func) needs { rt.Go } {
             let settings = options.get_()
             // Metro can generate additional files without source offsets.
             if i >= sources.len() { settings.FunctionOffsets = arena.Table<syntax.FilePtr, rt.Ptr<FunctionSpans>> {} }
-            let classes = codegen.GenerateFile(file, settings, codegen.Crash { failure: failed.at(i.to_u64()), after })
+            let classes = codegen.GenerateFile(file, settings, codegen.Crash { failure: failed.view()[i.to_u64()], after })
             for index in 0i64..classes.len() {
                 let c = classes.at(index)
                 if !c.Part.is_nil() { parts.set(i, c.Part) }

@@ -72,7 +72,7 @@ this order:
 5. [ ] **Package-by-package rewrite**, from the leaves up.
 6. [ ] **Go's runtime.** The garbage collector is gone: the server restarts
    instead. Channels, timers, stack frames, deferred calls and recovery are gone
-   too. Threads are next. What is left of the heap becomes a small typed arena.
+   too, and each piece of work runs on a thread of its own. What is left of the heap becomes a small typed arena.
 
 All of this is approved. Fixes for plugins and apps, the installer and a first
 release wait until it is done.
@@ -103,6 +103,26 @@ input. A speed pass comes at the end.
 CI runs on Linux only. The native code for files and processes needs one run on
 macOS and one on Windows before the end.
 
+The code that `gen` and `typeid` still hold has these owners. A part is done
+when its callers are written without the Go runtime:
+
+| Part | Owner | State |
+| --- | --- | --- |
+| Tables, and the results of calls | Tables and type numbers | done |
+| Constant values: [computed ones](../compiler/constants/value.blood), and [those of class files and symbols](../compiler/classfile/constant.blood), which become one enum with the Go-style heap gone | Code generation, Tables and type numbers | done |
+| Keys of maps that can hold several types | Tables and type numbers | done |
+| Walks over syntax trees by reflection | Syntax tree | open |
+| The `inspect` tool, once nothing else uses reflection | Tables and type numbers | open |
+| Callbacks (`rt.Func`) in the checks, `types`, `classpath`, `classfile`, `display`, `driver`, `cmd` | Tables and type numbers | open |
+| Callbacks of inference: `infer`, `lambda`, `pcla`, collection literals | Tables and type numbers | after the open changes of inference |
+| Callbacks that read Java and Kotlin classes, and 7 lookups of `javasrc` | Library classes | open |
+| Callbacks of the plugins | Plugins | open |
+| Callbacks of `codegen` | Code generation | open |
+| Callbacks of `parallel`, `cmap`, `host`; the deferred calls | Runtime | open |
+| Streams, files, errors and formatted text | Library packages | open |
+| [Variables of the process](../compiler/process/variables.blood) | Tables and type numbers | done |
+| The type numbers | Tables and type numbers | open |
+
 [go_left.py](../tools/go_left.py) counts the uses of the Go runtime in each
 package. CI fails when a package gets more of them, unless others lose as many.
 
@@ -110,10 +130,10 @@ package. CI fails when a package gets more of them, unless others lose as many.
 
 | Where | What is left |
 | --- | --- |
-| `gen/data.blood`, `gen/text.blood` | 7,900 lines of startup data. About 130 package variables point into it by a fixed address. The type table still has a record for each of its 1,631 types, but only half of them have a use. |
-| `gen/call.blood` | 4,000 lines that map numbers to about 840 functions: callbacks in structs and slots, and those of the plugins and the libraries |
+| `gen/data.blood`, `gen/text.blood` | 6,800 lines of startup data. Only the type table is in use, for `inspect`. All of it goes with that tool. |
+| `gen/call.blood` | 2,200 lines that map numbers to about 300 functions: callbacks in structs and slots, and those of the plugins and the libraries |
 | `gen/method.blood` | 24 interface tables with 83 cases. 7 keep `javasrc` independent of the class path. |
-| `typeid/ids.blood` | 225 type numbers, all in use |
+| `typeid/ids.blood` | 38 type numbers, all in use |
 
 1. [x] Name the `anon` structs after what they hold.
 2. [x] Call the function directly where an interface table has one case or one
@@ -274,7 +294,7 @@ the declarations, describes each one to the rules and reports what they return.
 | 8 | `inlinechecks`, `inlinevisible`, `inline` | 2,611 | yes |
 | 9 | `variance`, `bounds`, `typeparams` | 1,615 | yes |
 | 10 | `visibility`, which every part uses | 1,530 | yes |
-| 11 | `annotation`, `annotations`, `annotresolve`, `annottypeargs`, `typeannot`, `jvmannot` and smaller ones | 5,721 | yes. The values of arguments, in `annotations`, and the calls that create annotations, in `annotation`, are part of the inference |
+| 11 | `annotation`, `annotations`, `annotresolve`, `annottypeargs`, `typeannot`, `jvmannot` and smaller ones | 5,721 | yes |
 | 12 | `expect`, `expectmatch` | 2,308 | yes. `jsig` moves with the reading of library classes |
 | 13 | `imports`, `starimports`, `platformclass` | 1,345 | yes, but for the lookup of imported names, which is part of the inference |
 | 14 | `ctor`, `defaults`, `assign`, `companion`, `backingfield`, `richerrors`, `optin`, `declare`, `members`, `class`, `delegation`, `tailrec`, `declinfer`, `value` | 19,438 | in part: `ctor`, overriding, `defaults`, `assign`, `class`, `declare`, `members`, `declinfer`, `companion`, `backingfield`, `richerrors`, `tailrec`, `optin`, `value`, `delegation` |

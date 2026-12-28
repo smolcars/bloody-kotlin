@@ -1,0 +1,205 @@
+/// The static methods that a class gets for code in other classes, which can't use its private and protected members: `access$f`.
+namespace codegen
+
+/// What such a method does with the member.
+@derive(Copy)
+enum AccessorUse {
+    CallStatic
+    CallSpecial
+    CallSpecialInterface
+    CallVirtual
+    Field(u8)
+}
+
+@derive(Copy)
+pub struct Accessor {
+    /// The class that has it.
+    class: arena.Bytes,
+    /// The member's.
+    name: arena.Bytes,
+    descriptor: arena.Bytes,
+    use: AccessorUse,
+    /// The supertype whose member it uses, if it isn't the class's own.
+    super: Option<arena.Bytes> = .None,
+}
+
+/// Comes between the parts of a key that other keys are compared with: no other byte is before it.
+const BETWEEN: [u8] = [0]
+
+const READS: u8 = 1
+const WRITES: u8 = 2
+
+/// Its name as kotlinc has it: for a supertype's member with the hash of that type's simple name.
+priv fn Accessor.method_name(a: Accessor) -> Vec<u8> needs { arena.Memory } {
+    let name = a.name.view()
+    let super = a.super ?? {
+        // Of the fields, only `$$delegatedProperties` has one.
+        return if a.use is .Field(_) { joined(["access$$get", name, "$$p"]) } else { joined(["access$$", name]) }
+    }
+    let used = match a.use {
+        .Field(jvm.GETSTATIC | jvm.GETFIELD) => joined([types.GetterName(a.name).view(), "$$p"])
+        .Field(_) => joined([types.SetterName(a.name).view(), "$$p"])
+        _ => name.to_vec()
+    }
+    let hash = jvmstring.name_hash(after_last(after_last(super.view(), '/'), '$'))
+    joined(["access$$", used, "$$s", std.bytes.of_str("${hash}")])
+}
+
+/// Its descriptor, with the object first unless the member is static.
+priv fn Accessor.method_descriptor(a: Accessor) -> Vec<u8> needs { arena.Memory } {
+    let object = class_descriptor(a.class.view()).view()
+    let member = a.descriptor.view()
+    match a.use {
+        .CallStatic => member.to_vec()
+        .Field(jvm.GETSTATIC) => joined(["()", member])
+        .Field(jvm.GETFIELD) => joined(["(", object, ")", member])
+        .Field(jvm.PUTSTATIC) => joined(["(", member, ")V"])
+        .Field(_) => joined(["(", object, member, ")V"])
+        _ => with_first_param(member, object)
+    }
+}
+
+/// Calls an accessor, which its class gets.
+fn GenPtr.call_accessor(g: codegen.GenPtr, a: Accessor) needs { arena.Memory } {
+    // The order of the keys is that of the methods in a class.
+    g.shared().accessors().set(lasting([a.class.view(), BETWEEN, a.method_name(), BETWEEN, a.descriptor.view()]), a)
+    g.call_host(a.class, a.method_name(), a.method_descriptor(), false)
+}
+
+/// Asks for the accessor of a property's field that reads or writes it.
+priv fn request(asked: arena.Table<types.VarSymPtr, u8>, p: types.VarSymPtr, use: u8) needs { arena.Memory } { asked.set(p, asked.get(p) | use) }
+
+/// Names an accessor of a property's field. `end` is `$p` in the class with the property, and `$cp` in the one around a companion object.
+priv fn getter_name(p: types.VarSymPtr, end: [u8]) -> Vec<u8> needs { arena.Memory } { joined(["access$$", types.GetterName(p.Name()).view(), end]) }
+priv fn setter_name(p: types.VarSymPtr, end: [u8]) -> Vec<u8> needs { arena.Memory } { joined(["access$$", types.SetterName(p.Name()).view(), end]) }
+
+/// Reads the field of a private property through the accessor in its class. The object is on the stack, unless the field is static.
+fn GenPtr.read_through_accessor(g: codegen.GenPtr, p: types.VarSymPtr) needs { arena.Memory } {
+    request(g.shared().access(), p, READS)
+    g.call_host(property_class(p), getter_name(p, "$$p"), joined(["(", field_receiver(p), ")", field_descriptor(p).view()]), p.InterfaceStatic())
+}
+
+/// Writes it, with the value above the object.
+fn GenPtr.write_through_accessor(g: codegen.GenPtr, p: types.VarSymPtr) needs { arena.Memory } {
+    request(g.shared().access(), p, WRITES)
+    g.call_host(property_class(p), setter_name(p, "$$p"), joined(["(", field_receiver(p), field_descriptor(p).view(), ")V"]), p.InterfaceStatic())
+}
+
+/// Reads the static field that the class around a companion object has for its property.
+fn GenPtr.read_around_companion(g: codegen.GenPtr, p: types.VarSymPtr) needs { arena.Memory } {
+    request(g.shared().cp(), p, READS)
+    g.call_static(field_owner(p).view(), getter_name(p, "$$cp"), joined(["()", field_descriptor(p).view()]))
+}
+
+fn GenPtr.write_around_companion(g: codegen.GenPtr, p: types.VarSymPtr) needs { arena.Memory } {
+    request(g.shared().cp(), p, WRITES)
+    g.call_static(field_owner(p).view(), setter_name(p, "$$cp"), joined(["(", field_descriptor(p).view(), ")V"]))
+}
+
+/// The class with the accessors of a private property.
+priv fn property_class(p: types.VarSymPtr) -> arena.Bytes needs { arena.Memory } { if p.Kind() == .Global { accessor_class(p) } else { p.Owner().Name() } }
+
+priv fn field_receiver(p: types.VarSymPtr) -> Vec<u8> needs { arena.Memory } {
+    if p.Kind() == .Global || p.StaticField() { [] } else { class_descriptor(p.Owner().Name().view()).view().to_vec() }
+}
+
+/// Pushes a private companion object from the class around it, whose field is private too.
+fn GenPtr.get_private_companion(g: codegen.GenPtr, object: types.ClassSymPtr) needs { arena.Memory } {
+    g.shared().companions().set(object, true)
+    let (class, field) = object.ObjectField()
+    g.call_static(class.view(), joined(["access$$get", field.view(), "$$p"]), joined(["()", class_descriptor(object.Name().view()).view()]))
+}
+
+/// Replaces the instance of an inner class on the stack with its outer instance. Code that is in other packages too can't read `this$0`.
+fn GenPtr.outer_of(g: codegen.GenPtr, class: types.ClassSymPtr) needs { arena.Memory } {
+    let name = class.Name().view()
+    let outer = descriptor_of(class.Outer().This()).view()
+    if class.Inner() && !is_in_block(class) && g.is_outside_package(class.Name()) {
+        g.shared().outers().set(class, true)
+        g.call_static(name, "access$$getThis$$0$$p", joined(["(", class_descriptor(name).view(), ")", outer]))
+    } else {
+        g.get_field(name, "this$$0", outer)
+    }
+}
+
+/// Writes the accessors that the file's code calls. Those in the classes of another file are written with that file.
+pub fn GenPtr.write_accessors(g: codegen.GenPtr) needs { arena.Memory } {
+    g.write_property_accessors(g.shared().access(), "$$p", { p => property_class(p) })
+    for key in g.shared().accessors().sorted_keys().view() {
+        let a = g.shared().accessors().get(key)
+        if g.accessor_in(a.class, a.method_name(), a.method_descriptor()) is .Some(own) { own.write_use(a) }
+    }
+    // The ones before use fields of the classes around companion objects.
+    g.write_property_accessors(g.shared().cp(), "$$cp", { p => field_owner(p) })
+    for object in in_order(g.shared().companions().keys().view(), { object => object.Name().view().to_vec() }) {
+        let (class, field) = object.ObjectField()
+        let descriptor = class_descriptor(object.Name().view()).view()
+        if g.accessor_in(class, joined(["access$$get", field.view(), "$$p"]), joined(["()", descriptor])) is .Some(own) {
+            own.get_static(class.view(), field.view(), descriptor)
+            own.finish_accessor(descriptor)
+        }
+    }
+    for class in in_order(g.shared().outers().keys().view(), { class => class.Name().view().to_vec() }) {
+        let name = class.Name()
+        let outer = descriptor_of(class.Outer().This()).view()
+        if g.accessor_in(name, "access$$getThis$$0$$p", joined(["(", class_descriptor(name.view()).view(), ")", outer])) is .Some(own) {
+            own.get_field(name.view(), "this$$0", outer)
+            own.finish_accessor(outer)
+        }
+    }
+    g.write_marked_constructors()
+}
+
+priv fn GenPtr.write_property_accessors(g: codegen.GenPtr, asked: arena.Table<types.VarSymPtr, u8>, end: [u8], class_of: types.VarSymPtr -> arena.Bytes) needs { arena.Memory } {
+    for p in in_order(asked.keys().view(), { p => joined([class_of(p).view(), BETWEEN, p.Name().view()]) }) {
+        let field = field_descriptor(p).view()
+        let object = field_receiver(p)
+        let is_static = object.is_empty()
+        if asked.get(p) & READS != 0 && g.accessor_in(class_of(p), getter_name(p, end), joined(["(", object, ")", field])) is .Some(own) {
+            own.use_field(if is_static { jvm.GETSTATIC } else { jvm.GETFIELD }, p)
+            own.finish_accessor(field)
+        }
+        if asked.get(p) & WRITES != 0 && g.accessor_in(class_of(p), setter_name(p, end), joined(["(", object, field, ")V"])) is .Some(own) {
+            own.use_field(if is_static { jvm.PUTSTATIC } else { jvm.PUTFIELD }, p)
+            own.finish_accessor("V")
+        }
+    }
+}
+
+/// Starts an accessor in a class of the file, with its parameters on the stack.
+priv fn GenPtr.accessor_in(g: codegen.GenPtr, class: arena.Bytes, name: [u8], descriptor: [u8]) -> Option<codegen.GenPtr> needs { arena.Memory } {
+    let c = g.shared().classes().get(class)
+    if c.is_nil() { return .None }
+    let own = g.generator_for(c)
+    // The methods of an interface can't be final.
+    let access = jvm.ACC_PUBLIC | jvm.ACC_STATIC | jvm.ACC_SYNTHETIC
+    own.begin(if c.Access() & jvm.ACC_INTERFACE != 0 { access } else { access | jvm.ACC_FINAL }, name, descriptor)
+    for p in jvm_parameters(descriptor) { own.load_as(p.view(), own.new_local(p.view())) }
+    .Some(own)
+}
+
+priv fn GenPtr.finish_accessor(g: codegen.GenPtr, result: [u8]) needs { arena.Memory } {
+    g.return_as(result)
+    g.check()
+}
+
+priv fn GenPtr.write_use(g: codegen.GenPtr, a: Accessor) needs { arena.Memory } {
+    let owner = (a.super ?? a.class).view()
+    let (name, descriptor) = (a.name.view(), a.descriptor.view())
+    match a.use {
+        .CallStatic => if a.super.is_none() && g.cls().Access() & jvm.ACC_INTERFACE != 0 { g.call_static_interface(owner, name, descriptor) } else { g.call_static(owner, name, descriptor) }
+        .CallSpecial => g.call_special(owner, name, descriptor)
+        .CallSpecialInterface => g.call_special_interface(owner, name, descriptor)
+        .CallVirtual => g.call_virtual(owner, name, descriptor)
+        .Field(op) => g.code().use_field(op, owner, name, descriptor)
+    }
+    g.finish_accessor(jvm_result(a.method_descriptor()))
+}
+
+/// Sorts symbols by a text, so that the order doesn't depend on the code that asked for them.
+fn in_order<T: std.Copy>(items: [T], key: T -> Vec<u8>) -> Vec<T> needs { arena.Memory } {
+    let keyed: Vec<(Vec<u8>, u64)> = []
+    for i in 0..items.len() { keyed.push((key(items[i]), i)) }
+    keyed.sort_by({ a, b => a.0.view_of().cmp(b.0) })
+    [items[i].clone() for (_, i) in keyed]
+}

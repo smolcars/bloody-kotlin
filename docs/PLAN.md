@@ -383,6 +383,8 @@ that returns one. None has a fix planned yet.
   doesn't exist.
 - An error that a `@Suppress` in a string template hides, as in
   `"${@Suppress("DSL_SCOPE_VIOLATION") a()}"`.
+- The file's `const val A`, used in a class whose superclass has a private `A`
+  in a `companion { }` block: "cannot access 'A'".
 - `@Suppress("CONDITION_TYPE_MISMATCH")` and
   `@Suppress("FIELD_INITIALIZER_TYPE_MISMATCH")` hide nothing. The code with a
   `String` as a condition, or as an `Int` field, would fail verification. With

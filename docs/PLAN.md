@@ -327,6 +327,12 @@ that returns one. None has a fix planned yet.
 - What a Java class or function gives for a type parameter that can be null, where no
   null fits: `fun <U> f(b: Box<U>): Any = b.get()` for a Java `class Box<T>`. The `U!`
   can be null for kotlinc, so it refuses this. For a `Box<String?>` ours does too.
+- `wait()`, `notify()`, `notifyAll()`, `getClass()`, `clone()` and `finalize()` on an `Any`.
+  `Any` and Java's `Object` are one class for ours, so it takes Java's members for both.
+- `override fun annotationType()` in a class that extends `Annotation`, for the same
+  reason: Kotlin's has no such member. Ours even asks for it.
+- `class K : Exception(), J` for a Java `interface J { Throwable getCause(); }`. Kotlin's
+  `Throwable` has only the property `cause`, so kotlinc misses the method.
 - Metro: `@ContributesIntoSet` on a class that has no constructor to inject.
 - Compose: a composable call inside `runCatching { }`.
 - Compose: a `@Composable operator fun setValue`.
@@ -478,10 +484,10 @@ that returns one. None has a fix planned yet.
 
 **Refused, but valid**
 
-- A function that is close to the JVM's limit of 64 KB: 500 times `x += a.map { it + 1 }.size`.
-  Each takes 144 bytes with ours and 120 with JetBrains', since the copy of an inline
-  function casts most objects that it loads, and slots 0 to 3 don't use their short
-  instructions.
+- `java.lang.Throwable::getMessage` and `java.lang.Throwable("x").getMessage()`. For ours both
+  names stand for Kotlin's `Throwable`. `(e as java.lang.Throwable).getMessage()` works.
+- `override fun getMessage(): Int` for a Kotlin interface, in an exception below a Java class
+  whose `getMessage()` is final. Ours takes the two for one method.
 - Compose: a `try` around an object whose initializer declares a local `val m by D()` with
   a composable `getValue` and never reads `m`.
 - A contract's `callsInPlace(f, EXACTLY_ONCE)` with

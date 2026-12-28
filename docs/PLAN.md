@@ -320,6 +320,11 @@ that returns one. None has a fix planned yet.
   object in an inline function whose method has a local function that uses the
   object (`VerifyError`), and a `suspend` function that calls another file's
   inline function without suspending in it (a needless continuation class).
+- A lambda that reads a private property of the object expression it is in, when
+  that object is in an inline function that is called with a lambda:
+  `object { private val n = 2; fun go(): Int { val f = { n }; return f() + b() } }`
+  for a `crossinline b: () -> Int`. The copy of the object has no accessor for
+  `n`, so the call fails with a `NoSuchMethodError`.
 - A library's inner class with a `vararg` of unsigned numbers in its constructor
   ends in a `ClassFormatError`.
 - Two classes whose names differ only in case overwrite each other on a disk that
@@ -380,6 +385,12 @@ that returns one. None has a fix planned yet.
   `NullPointerException`, where JetBrains' prints `null`. The variable is stored
   as an `int`. The [new inference](INFERENCE.md) keeps the type `Int!`, so this
   should go once calls and variables take their types from it.
+- `"$t"` for a `t: T` with `T : Size`, a value class over a number, gives
+  `Size(value=1.0)` with `-jvm-target 9` or newer, where JetBrains' gives `1.0`.
+- `Any1<Size>().take(j.size())` for a Java method annotated to return no `null`
+  that returns one, a value class `Size` over a number or `Any?` and a
+  `class Any1<T> { fun take(value: T) }` passes the `null` on, where JetBrains'
+  throws. So do a parameter of `T : Named?` and a list's `add`.
 
 **Accepted, but refused by JetBrains'**
 
@@ -434,6 +445,14 @@ that returns one. None has a fix planned yet.
   `KBase` is an alias of `Outer<String>`. Inside a class that extends
   `Outer<Integer>`, ours takes it as `Outer<Integer>.Inner`, so `val n: Int =
   read().get()` compiles and then throws a `ClassCastException`.
+- `internal inline fun use(b: () -> String) = log(b())` for a `log` that a
+  `private companion object : Logger()` inherits. A call from another file fails
+  with a `NoSuchMethodError`.
+- Two methods made by the compiler with the same signature, where JetBrains'
+  reports a "platform declaration clash". The class then can't be loaded:
+  `super<Aa>.n() + super<BB>.n()` in an `internal inline fun` (the names have the
+  same hash), and `C(n, f())` in one, for a
+  `class C(val n: Int = 0) { private constructor(a: Int, b: Int) : this(a + b) }`.
 
 **Crashes on invalid code**
 
@@ -487,6 +506,18 @@ that returns one. None has a fix planned yet.
   matched wrongly where a kind of message occurs twice on neighboring lines.
 - `@A(Nope::name)` for a class `Nope` that doesn't exist: JetBrains' also says
   "annotation argument must be a compile-time constant".
+- `take(given ?: { f(); Unit })` for a `fun take(f: (() -> Unit)?)`: ours warns
+  that the `Unit` is unused.
+- `add(a) { x = it; if (x != null) value = x!! }` for a `var x: A? = null`, where
+  `value` is a Java setter and a second lambda uses `x` too: ours says that the
+  `!!` is unnecessary.
+
+**More classes than JetBrains'**
+
+- A library's inline function whose lambda has a default value, as mockk's
+  `mockk(block: T.() -> Unit = {})`: a call that leaves it out gets a copy of the
+  lambda's class, where JetBrains' inlines the lambda. The tests of Nextcloud
+  have 250 classes instead of 190. They behave the same.
 
 **Refused, but valid**
 
@@ -494,6 +525,25 @@ that returns one. None has a fix planned yet.
   `import kotlin.contracts.InvocationKind.EXACTLY_ONCE` isn't noticed, so
   `val x: Int; once { x = 1 }; println(x)` is refused. With
   `InvocationKind.EXACTLY_ONCE` it works.
+- A private function with the name of a class that it makes, inside another
+  class: `class T { private fun Reader(s: String) = Reader(s.map { it - '0' }) }`
+  for a `class Reader(n: List<Int>)`.
+- `repeat(3) { }` beside `import m.Util.repeat` for an `object Util` with a
+  `repeat(c: Char, n: Int)`: ours doesn't go on to Kotlin's.
+- `import m.Obj.f` for an `object Obj` with a `f(p: Pair<Long, Any>)`, in a class
+  with a `f(n: Int)` of its own: `f(1L to "x")` is refused. A variable as the
+  argument and a function outside an object work.
+- `a += 1` for a `var a: Collection<Int>` after `if (a is MutableList<Int>)`:
+  "assignment operators ambiguity", where JetBrains' calls `plusAssign`.
+- `run { q += 1 }` after `q = Q()` for a `var q: Q? = null` and a `Q` with a
+  `plusAssign`.
+- `while (p.n > 3) { p -= 2 }` after `p = P(5)` for a `var p: P? = null` whose
+  `minus` returns a `P?`. JetBrains' keeps `p` as not `null`, and throws if it
+  is one.
+- `D().u(1u, 2u)` for a Kotlin class that overrides a Java method with a boxed
+  value class as parameter, `u(kotlin.UInt a, kotlin.UInt b)`: "ambiguous call".
+- `return` from a lambda through the `finally` of a value class's own
+  `inline fun`, called from another module.
 - Metro: a graph `G` in the default package beside a library's class `Impl`. Ours takes
   the generated `G.Impl` for it.
 - A lambda that returns from its caller, passed to a library's value class whose
@@ -527,6 +577,13 @@ that returns one. None has a fix planned yet.
   arrays.
 - `if (c) requireNotNull(Box()) else ...` beside a function of the program
   `<T> requireNotNull(p: (T) -> Boolean)`: ours doesn't go on to Kotlin's.
+- `u[Col<Long>()] = 0` where `Col<S>, S` and `Col<Id<S>>, S` both have a `set`:
+  "ambiguous call". Tables of the Exposed library have such overloads.
+- `type.kotlin` as an argument for a `KClass<T>`, where `type` is a
+  `Class<out T>` or a `Class<in T>` and the called function has a `T : Any`.
+- `with(o) { isDefault(c.value()) }` for an `o: Over<*>` whose interface
+  `Over<T>` has a `fun C.value(): T` and a `fun isDefault(v: T)`.
+- `for (c in codePoints())` in an extension of `String`. `s.codePoints()` works.
 - `with(cached ?: mutableListOf("a")) { }` for a `cached: MutableList<String>?`
   beside a function of the program `with(x: MutableList<Any>, f: () -> Unit)`:
   ours doesn't go on to Kotlin's. The same holds for a `try`.

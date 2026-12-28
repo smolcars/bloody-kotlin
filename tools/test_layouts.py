@@ -20,7 +20,7 @@ STRUCT = re.compile(r"^(?:pub |priv )?struct (\w+)(<[^>\n]*>)? \{(?:([^\n]*)\}$|
 SYNTAX = "github.com/barteo/kotlin-compiler-go/internal/syntax"
 # What the checker fills in, so that copies of a tree that isn't checked yet can lack it.
 NOT_IN_TABLE = {
-    "CallableRef.Other", "Error.Kept", "FunDecl.InlineAccessor", "FunDecl.TypedAccessor", "IntLit.Arith", "Lambda.InferredRet", "Member.Invoked",
+    "CallableRef.Other", "ClassDecl.ComposesInit", "Error.Kept", "FunDecl.InlineAccessor", "FunDecl.TypedAccessor", "IntLit.Arith", "Lambda.InferredRet", "Member.Invoked",
 }
 # Fields that no struct has any more. Their bytes are padding.
 ONLY_IN_TABLE = {"Catch.Quoted", "File.AmbiguousLT", "File.BadAnnotationArg"}

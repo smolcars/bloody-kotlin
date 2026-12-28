@@ -116,6 +116,37 @@ class Unsure {
     fun generic() = object : Shows<String>({ "prop" }, { "prop" }, { "prop" }) { fun a() = listOf(show("s"), show(1), all(mapOf("a" to listOf("b"))), all(1), k { s: String -> 1 }, k { i: Int -> 1 }) }.a()
     fun sum() = object : Shows<Int>({ "prop" }, { "prop" }, { "prop" }) { fun a() = listOf(show(1 + 2), show("s")) }.a()
 }
+// The same goes for an `invoke` that has type parameters, isn't an operator, is hidden or belongs to a projected type, and for a context that is missing.
+class Bounded { operator fun <T : Number> invoke(x: T) = "prop"; operator fun <T> invoke(x: MutableList<T>, y: T) = "prop" }
+class Plain { fun invoke() = "prop" }
+class Hidden { @Deprecated("", level = DeprecationLevel.HIDDEN) operator fun invoke() = "prop" }
+class Of<T> { operator fun invoke(x: T) = "prop"; operator fun invoke() = "prop" }
+class Uncertain<T>(val t: T) {
+    fun f() = "outer"
+    fun f(x: Any?) = "outer"
+    fun f(x: Any?, y: Any?) = "outer"
+    fun <A> g(x: Any?) = "outer"
+    inner class A(val f: Bounded, val g: Bounded) { val l = mutableListOf(1); fun a() = f("s") + f(l, "s") + g<String>("s") }
+    inner class B(val f: Plain) { fun a() = f() }
+    inner class C(val f: Hidden) { fun a() = f() }
+    inner class D(val f: Of<*>) { fun a() = f("s") + f() }
+    inner class E(val f: Of<out Number>) { fun a() = f(1) }
+    inner class F(val f: Of<in Number>) { fun a() = f("s") }
+    inner class G(val f: Of<Long>) { fun a() = f(1) + f("s") }
+    inner class H(val f: Of<T>) { fun a() = f("s") + f(t) }
+    inner class I(val f: V) { operator fun <T : Number> V.invoke(x: List<T>) = "prop"; fun V.invoke() = "prop"; fun a() = f(listOf("s")) + f() }
+    inner class J(val f: List<String>) { operator fun <T : Number> List<T>.invoke() = "prop"; fun a() = f() }
+    inner class K(val f: context(String) () -> String) { fun a() = f() }
+    inner class L(val f: V) : Declares<Int>() { fun a() = f("s") + f(1) }
+    inner class M(val f: Of<String>) { operator fun Of<Int>.invoke(x: Char) = "prop"; fun a() = f('c') }
+    inner class N(val f: String.() -> String) { fun a() = f() + f("s") }
+}
+open class Declares<T> { operator fun V.invoke(x: T) = "prop" }
+fun uncertain() {
+    val o = Uncertain(1)
+    println(listOf(o.A(Bounded(), Bounded()).a(), o.B(Plain()).a(), o.C(Hidden()).a(), o.D(Of<String>()).a(), o.E(Of<Int>()).a(), o.F(Of<Any>()).a(), o.G(Of()).a(), o.H(Of()).a()))
+    println(listOf(o.I(V()).a(), o.J(listOf()).a(), o.K { "prop" }.a(), o.L(V()).a(), o.M(Of()).a(), o.N { "prop" }.a()))
+}
 fun unsure() {
     val o = Unsure(); val a = o.A { "prop" }; val b = o.B { "prop" }; val e = o.E(Both())
     println(listOf(a.a(), a.b(), a.c(1), a.c(null), a.d(), b.a(), b.b(), b.c(), o.C { x: Any? -> "prop" }.a(), o.D(V()).a()))
@@ -132,6 +163,7 @@ fun fits() {
 fun main() {
     fits()
     unsure()
+    uncertain()
     val o = Outer(); val i = o.I({ 4 }, { it * 2 })
   println(listOf(i.a(), i.b(), i.c(), i.d(), i.e(), o.loc(), o.obj(), o.lam { 3 }, o.ext(Outer2()), o.ext3(Outer3())))
   println(listOf(K { 1 }.a(), D { 2 }.a(), R { 3 }.t(), S { 4 }.a(), T().U(Inv()).a(), T().W(1).a()))

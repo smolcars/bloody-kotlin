@@ -231,11 +231,13 @@ that returns one. None has a fix planned yet.
   a receiver, or a property that is smart cast to a function type from another:
   `if (f is Function0<*>) f()` for an `Any`. The same goes for a property `f` of the
   class if an argument is a reference, an anonymous function, an object or a call
-  with a lambda, and for a `V?` property with a `V?.invoke()`.
+  with a lambda, for a `V?` property with a `V?.invoke()`, for an `invoke` with type
+  parameters and for a function type with context parameters.
 - `f()` in an inner class `N` of an inner class `M` invokes a property of `M` with a
   top-level `invoke` where JetBrains' calls the function `f` of the class around `M`.
-- An anonymous function with another result type than the expected one compiles, as
-  `k(fun(i: Int): String = "")` for an `(Int) -> Int`, and ends in a `VerifyError`.
+- An anonymous function with another result type than the expected one compiles if a
+  variable or property `k` is called, as `k(fun(i: Int): String = "")` for a
+  `((Int) -> Int) -> Int`, and ends in a `VerifyError`.
 - A copied object of a library that JetBrains' compiled, whose private function or
   setter writes a field and is inlined there: `VerifyError`. An example is `object {
   private fun s(v: Int) { q = v }; var q = 1; override fun toString(): String { s(8);

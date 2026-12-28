@@ -1,0 +1,160 @@
+/// What code reads from the code around it: captured variables, and `this` in lambdas, in copies of inline functions and in static methods.
+namespace codegen
+
+/// The descriptor of the local that holds a variable: an array, if a lambda or an object captures it and it changes.
+pub fn storageDesc(v: types.VarSymPtr) -> rt.Str needs { arena.Memory } {
+    let held = desc(v.Type())
+    if v.Boxed() { lasting_text(joined(["[", held.raw()])) } else { held }
+}
+
+/// The captures through which code in the copy of an inline member gets `v`: those of the object that the member is called on, not of the
+/// caller's.
+priv fn GenPtr.captures_with(g: codegen.GenPtr, v: types.VarSymPtr) -> Option<arena.Table<types.VarSymPtr, i64>> needs { arena.Memory } {
+    let copies = g.srcInl().view()
+    let left = copies.len()
+    while left > 0 {
+        left -= 1
+        let captures = copies[left].captures()
+        if captureReaches(captures, v) { return .Some(captures) }
+    }
+    .None
+}
+
+/// Whether code that has `captures` gets `v` from them, itself or through the outer instances of one of them.
+fn captureReaches(captures: arena.Table<types.VarSymPtr, i64>, v: types.VarSymPtr) -> bool needs { arena.Memory } {
+    let at = v
+    while captures.len() > 0 && !at.is_nil() {
+        if captures.has(at) { return true }
+        at = at.OuterOf()
+    }
+    false
+}
+
+/// The local in which the method of a lambda has a captured variable.
+priv fn GenPtr.lambda_slot(g: codegen.GenPtr, v: types.VarSymPtr) -> Option<i64> needs { arena.Memory } { if g.lam().is_nil() { .None } else { g.lam().slots().find(v) } }
+
+/// Whether the class whose method codegen is at captures `v`, which `loadCaptures` copied to a local.
+priv fn GenPtr.class_captures(g: codegen.GenPtr, v: types.VarSymPtr) -> bool needs { arena.Memory } {
+    !g.owner().is_nil() && syntax.node(g.owner().Decl()) is .ClassDecl(d) && d.Captures().view().any({ other => other == v })
+}
+
+/// Pushes what holds a variable: its value, or the array with it.
+pub fn GenPtr.loadStorage(g: codegen.GenPtr, v: types.VarSymPtr) needs { arena.Memory } {
+    let captures = g.captures_with(v)
+    if !v.OuterOf().is_nil() {
+        let is_own = if captures is .Some(known) { known.has(v) } else { g.standIns().has(v) || g.lambda_slot(v) is .Some(_) || g.class_captures(v) }
+        if !is_own {
+            // An outer instance, which the instance of the class inside of it has.
+            g.loadStorage(v.OuterOf())
+            g.outerOf(v.OuterCls())
+            return
+        }
+    }
+    if captures is .Some(known) && known.find(v) is .Some(slot) {
+        g.local(storageLoadOp(v), slot)
+        return
+    }
+    let other = g.standIns().get(v)
+    if !other.is_nil() {
+        g.loadStorage(other)
+        return
+    }
+    let property = g.fieldParams().get(v)
+    if !property.is_nil() && g.lam().is_nil() {
+        // A parameter of the primary constructor, in the constructor that the serialization plugin adds: its property has the value.
+        g.local(jvm.ALOAD, 0)
+        g.get_field(property.Owner().Name().raw(), property.Name().raw(), descriptor_of(property.Type()).view())
+        return
+    }
+    g.local(storageLoadOp(v), g.lambda_slot(v) ?? g.slot(v))
+}
+
+/// The copy of an inline member that codegen is at, if its receiver has a local.
+priv fn GenPtr.member_copy(g: codegen.GenPtr) -> Option<codegen.SrcInlinePtr> needs { arena.Memory } {
+    let copies = g.srcInl().view()
+    if copies.is_empty() || copies[copies.len() - 1].r#self() < 0 { .None } else { .Some(copies[copies.len() - 1]) }
+}
+
+/// The variable with the receiver of the code around a copied lambda, in the lambdas and objects in it, or nil.
+priv fn GenPtr.copy_this(g: codegen.GenPtr) -> types.VarSymPtr needs { arena.Memory } { g.standIns().get(types.VarSymPtr {}) }
+
+/// Pushes the object whose member codegen is at: `this`, or the enclosing object in a lambda.
+pub fn GenPtr.loadThis(g: codegen.GenPtr) needs { arena.Memory } {
+    let class = g.owner()
+    if g.member_copy() is .Some(copy) {
+        // That of a value class is its value.
+        g.load(selfType(copy.d().Sym().Owner()), copy.r#self())
+    } else if !g.copy_this().is_nil() {
+        g.loadStorage(g.copy_this())
+    } else if !g.lam().is_nil() {
+        g.local(jvm.ALOAD, g.lam().this())
+        // The lambdas of a value class capture its box.
+        if !class.is_nil() && class.Value() { g.call_virtual(class.Name().raw(), "unbox-impl", joined(["()", descriptor_of(class.Underlying().Type()).view()])) }
+    } else if g.objThis() {
+        g.objectRef(class)
+    } else if g.valueThis() {
+        g.load(class.Underlying().Type(), g.valueSelf())
+    } else {
+        g.local(jvm.ALOAD, g.r#self())
+    }
+}
+
+/// The class of `this`: that of the inline member whose copy codegen is at, or the one that it writes.
+pub fn GenPtr.thisClass(g: codegen.GenPtr) -> types.ClassSymPtr needs { arena.Memory } {
+    if g.member_copy() is .Some(copy) { return copy.d().Sym().Owner() }
+    if g.copy_this().is_nil() { g.owner() } else { g.copy_this().Type_C() }
+}
+
+/// The descriptor of the class of `this`.
+fn GenPtr.this_descriptor(g: codegen.GenPtr) -> arena.Bytes needs { arena.Memory } { lasting(["L", g.thisClass().Name().raw(), ";"]) }
+
+/// The start of the descriptor for the method of a lambda or a local function: it takes the enclosing object if it uses `this`, then the
+/// captured variables.
+pub fn GenPtr.frameDesc(g: codegen.GenPtr, x: syntax.LambdaPtr) -> rt.Str needs { arena.Memory } {
+    let descriptor: Vec<u8> = []
+    if x.This() { descriptor.push_bytes(g.this_descriptor().view()) }
+    for v in x.Captures().view() { descriptor.push_bytes(storageDesc(v).raw()) }
+    lasting_text(descriptor)
+}
+
+/// Gives what `frameDesc` describes locals in the method, which `method` remembers.
+pub fn GenPtr.allocFrame(g: codegen.GenPtr, x: syntax.LambdaPtr, method: codegen.LambdaCtxPtr) needs { arena.Memory } {
+    if x.This() { method.set_this(g.new_local(g.this_descriptor().view())) }
+    for v in x.Captures().view() { method.slots().set(v, g.new_local(storageDesc(v).raw())) }
+}
+
+/// Pushes what `frameDesc` describes.
+pub fn GenPtr.loadFrame(g: codegen.GenPtr, x: syntax.LambdaPtr) needs { arena.Memory } {
+    if x.This() {
+        g.loadThis()
+        if g.thisClass().Value() { g.boxValue(g.thisClass().This()) }
+    }
+    for v in x.Captures().view() { g.loadStorage(v) }
+}
+
+/// The field for a variable in the class of a lambda, as kotlinc names it: `$x` for a local `x`, and `$this_f` for the receiver of an
+/// extension function `f`, whose local is `$this$f`.
+pub fn lambdaField(v: types.VarSymPtr) -> rt.Str needs { arena.Memory } {
+    let name = v.Name().raw()
+    lasting_text(joined(["$$", replaced(if name.starts_with("$") { name[1..name.len()] } else { name }, '$', '_')]))
+}
+
+/// The variables that the class of a lambda has in fields, with the fields' names.
+struct CapturedField { variable: types.VarSymPtr, name: arena.Bytes, descriptor: arena.Bytes }
+
+fn captured_fields(x: syntax.LambdaPtr) -> Vec<CapturedField> needs { arena.Memory } {
+    [CapturedField {
+        variable: v,
+        name: arena.Bytes.of_text(distinctField(x.Captures(), v, arena.Table<rt.Str, bool> {}, codegen.lambdaField)),
+        descriptor: arena.Bytes.of_text(storageDesc(v)),
+    } for v in x.Captures().view()]
+}
+
+/// Creates the array for a captured variable that changes, and reads or writes the variable in it. The array and the index 0 are on the
+/// stack for these, and the value behind them.
+pub fn GenPtr.newBox(g: codegen.GenPtr, t: types.Type) needs { arena.Memory } {
+    g.int(1)
+    g.new_array(descriptor_of(t).view())
+}
+pub fn GenPtr.arrayLoad(g: codegen.GenPtr, t: types.Type) needs { arena.Memory } { g.load_element(descriptor_of(t).view()) }
+pub fn GenPtr.arrayStore(g: codegen.GenPtr, t: types.Type) needs { arena.Memory } { g.store_element(descriptor_of(t).view()) }

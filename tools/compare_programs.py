@@ -14,6 +14,8 @@ Each folder there has programs of one kind, and what kotlinc made of them (see g
   javasrc       one program whose Java and Kotlin classes use each other prints javasrc.out
   plugins       the programs in PLUGIN_PROGRAMS need a compiler plugin and print X.out, or what they do when kotlinc
                 compiles all of them. More sources of X may be in tests/fixtures/checks
+  shapes        the class files of the programs in SHAPES have to be as kotlinc's in some ways. The differences that
+                tests/fixtures/checks/shapes lists have to be there: `-` for what only kotlinc has, `+` for ours
 A first line `// kotlinc: options` has options for the module, and `// friend` lets it see internal names.
 
 The kind `lenient` compiles the files of errors and run once more, with other options than theirs. Most errors then follow
@@ -21,6 +23,7 @@ from another one, such as a missing class, and nothing says which are right, but
 """
 import argparse
 from collections import Counter
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import partial
@@ -36,9 +39,10 @@ from apps.artifacts import ROOT, verified_origin, workspace
 from classfile import VARARGS, ClassFile, annotations, class_problems
 from compare_cases import PLUGINS, CaseRuntime
 from kotlin_tests import File, facade
+import shapes
 
-PROGRAMS = ROOT / "tests/fixtures/testdata"
-CHECKS = ROOT / "tests/fixtures/checks"
+FIXTURES = ROOT / "tests/fixtures"
+PROGRAMS, CHECKS = FIXTURES / "testdata", FIXTURES / "checks"
 # Options that change which classes kotlinc writes, and not what they do. Ours has no such choice.
 ONLY_JETBRAINS = ("-Xlambdas=class", "-Xsam-conversions=class")
 # The warnings that the comments in javawarnings are complete for.
@@ -53,7 +57,7 @@ LACK_TYPES = frozenset("""
     stdlibVarargRefNoExpected""".split())
 # The folder and the options of each kind of lenient compile.
 LENIENT = {"errors-library": ("errors",), "errors-no-jdk": ("errors", "-no-jdk"), "run-no-jdk": ("run", "-no-jdk"), "run-extra": ("run", "-Wextra")}
-KINDS = ("run", "errors", "liberrors", "lib", "klib", "javawarnings", "javasrc", "plugins", "lenient")
+KINDS = ("run", "errors", "liberrors", "lib", "klib", "javawarnings", "javasrc", "plugins", "shapes", "lenient")
 JAVAC, OURS, JETBRAINS = "javac", "ours", "jetbrains"
 
 
@@ -126,6 +130,66 @@ def marks(files, pattern):
             if (match := re.search(pattern, line))}
 
 
+@dataclass(frozen=True)
+class Shape:
+    """Programs in tests/fixtures that are compiled one by one, or a folder's together, and what is compared of their classes."""
+    programs: str
+    facts: Callable
+    options: tuple = ()
+    # Only the classes with such a name.
+    only: str = ""
+    # Whether what only one of the compilers writes doesn't matter.
+    common: bool = False
+    # The least number of facts, to notice when nothing is compared.
+    least: int = 1
+    # The name of the list of differences.
+    known: str = ""
+    # A folder with a library, which kotlinc compiles, or each compiler for itself.
+    library: str = ""
+    library_options: tuple = ()
+    own_library: bool = False
+    # The name and text of another source.
+    more: tuple = ()
+
+
+# A constant that is longer than a constant pool allows.
+LONG_TEXT = 'package cc\n\nfun big(a: Int) = "' + "abcdefgh" * 9000 + "${a}" + "é" * 100 + '${a}"\n'
+MODES = {mode: (f"-jvm-default={mode}",) for mode in ("disable", "enable", "no-compatibility")}
+NUMBERS = ("-Xuse-inline-scopes-numbers",)
+SUSPENDING = ("Suspend", "Sequences", "Coroutines")
+SHAPES = {
+    **{f"members/{mode}": Shape("testdata/members", shapes.members, options, least=200) for mode, options in MODES.items()},
+    "members/boxed": Shape("testdata/exposeboxedflag", shapes.members, ("-Xjvm-expose-boxed",), least=40),
+    "members/constants": Shape("testdata/constintrinsic", shapes.members, least=60),
+    "members/lambdas": Shape("testdata/signatures/locals.kt", shapes.members, only=r"l/.*\$dflt.*\$1", least=20),
+    **{f"signatures/{mode}": Shape("testdata/signatures", shapes.signatures, options, common=True, least=200) for mode, options in MODES.items()},
+    **{f"permitted/{target}": Shape("testdata/permitted", shapes.permitted, ("-jvm-target", target), least=20) for target in ("1.8", "17", "28")},
+    "inner_classes": Shape("testdata/innerclasses", shapes.inner_classes, common=True, least=20),
+    "annotations/constants": Shape("testdata/constintrinsic", shapes.annotated),
+    "annotations/local_classes": Shape("testdata/run/stdlibLocalClassAnnotations.kt", shapes.annotated, least=8),
+    "annotations/java": Shape("testdata/run/stdlibJavaMetaAnnotations.kt", shapes.annotated, least=8),
+    **{f"coroutines/{name}": Shape(f"testdata/run/stdlib{name}*.kt", shapes.coroutines, known="coroutines", least=0) for name in SUSPENDING},
+    **{f"tails/{name}": Shape(f"testdata/run/stdlib{name}*.kt", shapes.tails, known="tails", least=0) for name in ("WrapContinuation", *SUSPENDING)},
+    "bridges/of_sources": Shape("testdata/bridgethrows", shapes.bridges, only="[^/]*", least=20),
+    **{f"bridges/{name}": Shape("testdata/bridgethrows/app", shapes.bridges, only="[^/]*", least=20, library="testdata/bridgethrows/lib", own_library=own)
+       for name, own in (("of_a_library", False), ("of_an_own_library", True))},
+    "inlined": Shape("testdata/smap/*", shapes.inlined),
+    "inlined/numbered": Shape("checks/classes/scopes.kt", shapes.local_names, NUMBERS),
+    **{f"inlined/numbered_{name}": Shape("checks/classes/numbered/app", shapes.local_names, NUMBERS, library="checks/classes/numbered/lib", library_options=options)
+       for name, options in (("from_numbered", NUMBERS), ("from_others", ()))},
+    **{f"switches/{target}": Shape("testdata/switch", shapes.switches, ("-jvm-target", target), common=True, least=20, known="switches") for target in ("1.8", "17")},
+    "switches/run": Shape("testdata/run/stdlibWhenSwitches.kt", shapes.switches, common=True, least=20),
+    **{f"concatenation/{target}": Shape("testdata/concat", shapes.instructions(shapes.concatenation), ("-jvm-target", target), common=True, least=20,
+                                        more=("big.kt", LONG_TEXT), known="concatenation") for target in ("1.8", "11", "17")},
+    "comparisons": Shape("testdata/valueeq", shapes.instructions(shapes.comparison), common=True, least=20),
+    **{f"loops/{name}": Shape(f"testdata/run/stdlib{name}Loops.kt", shapes.instructions(shapes.iteration), common=True, least=10, known="loops")
+       for name in ("Indices", "Reversed", "Progression")},
+    "casts": Shape("checks/classes/casts.kt", shapes.instructions(shapes.cast), least=4),
+    "casts/of_supertypes": Shape("checks/classes/supertypes/app", shapes.instructions(shapes.cast), least=4, library="checks/classes/supertypes/lib"),
+    "companion": Shape("checks/classes/companion.kt", shapes.instructions(shapes.own_use), least=4),
+}
+
+
 class Checker:
     """Each method for a kind yields the names of its tests with what runs them in an empty folder and returns the problems."""
 
@@ -133,6 +197,8 @@ class Checker:
         self.runtime = runtime
         # What came out of each lenient compile, by its kind.
         self.seen = {kind: Counter() for kind in LENIENT}
+        # The differences found between classes, by the name of their list.
+        self.differences = {}
         lib = Path(os.environ["KOTLIN_HOME"]) / "lib"
         self.stdlib, self.reflect, self.coroutines = (lib / name for name in
                                                       ("kotlin-stdlib.jar", "kotlin-reflect.jar", "kotlinx-coroutines-core-jvm.jar"))
@@ -160,7 +226,7 @@ class Checker:
     def build_with_jetbrains(self, files, out, classpath, flags=(), plugin=None):
         # Its default, where the cases have Java 17.
         target = [] if "-jvm-target" in flags else ["-jvm-target", "1.8"]
-        code, text = self.runtime.compile_jetbrains(plugin, files, ROOT, joined(classpath), out, extra=["-nowarn", *target, *flags])
+        code, text = self.runtime.compile_jetbrains(plugin, files, ROOT if files[0].is_relative_to(ROOT) else files[0].parent, joined(classpath), out, extra=["-nowarn", *target, *flags])
         if code:
             raise ValueError(f"kotlinc or javac refused {files[0]}\n{text}")
 
@@ -354,11 +420,54 @@ class Checker:
         return [f"The compiler broke: {line}" for line in made.other
                 if not ("-no-jdk" in flags and file.stem in LACK_TYPES and "code generation failed: no descriptor for type <error>" in line)]
 
+    def shapes_tests(self, root):
+        for name, shape in SHAPES.items():
+            files, several = sorted(FIXTURES.glob(shape.programs)), "*" in shape.programs
+            if not files or not several and len(files) > 1:
+                raise ValueError(f"{shape.programs} names no program")
+            for path in files:
+                yield f"{name}/{path.stem}" if several else name, partial(self.shape, shape, path, shape.known or name)
+
+    def shape(self, shape, path, known, work):
+        files = [path] if path.suffix else [file for end in (".kt", ".java") for file in sources(path, end)]
+        flags, base, compilers = [*options(files[0]), *shape.options], [self.stdlib, self.coroutines], {OURS: self.build, JETBRAINS: self.build_with_jetbrains}
+        if shape.more:
+            (work / "sources").mkdir()
+            files = [Path(shutil.copy(file, work / "sources")) for file in files] + [work / "sources" / shape.more[0]]
+            files[-1].write_text(shape.more[1])
+        for who, build in compilers.items():
+            classpath = base
+            if shape.library:
+                other = compilers[who if shape.own_library else JETBRAINS]
+                other(sources(FIXTURES / shape.library), work / f"library-{who}", base, ["-module-name", "library", *shape.library_options])
+                classpath = [work / f"library-{who}", *base]
+            build(files, work / who, classpath, flags)
+        ours, reference = ([fact for file in sources(work / who, ".class") for of in [ClassFile(file.read_bytes())] if re.fullmatch(shape.only or ".*", of.name)
+                            for fact in shape.facts(of)] for who in (OURS, JETBRAINS))
+        if shape.common:
+            both = {key for key, _ in ours} & {key for key, _ in reference}
+            ours, reference = ([fact for fact in facts if fact[0] in both] for facts in (ours, reference))
+        differences = {*(f"+ {key} {value}" for key, value in ours if (key, value) not in reference),
+                       *(f"- {key} {value}" for key, value in reference if (key, value) not in ours)}
+        self.differences.setdefault(known, set()).update(differences)
+        return [*sorted(differences - known_differences(known)), *([f"only {len(reference)} facts"] if len(reference) < shape.least else [])]
+
+    def shape_problems(self, names):
+        """Differences that are gone. Only looks at the lists of which all programs ran."""
+        return [f"shapes/{known} doesn't have the known difference {line}" for known, found in self.differences.items()
+                if not names or any(f"shapes/{known}/".startswith(name) for name in names)
+                for line in sorted(known_differences(known) - found)]
+
     def lenient_problems(self, names):
         """The options have to make a difference, or these compiles are no test. Only looks at those of which all ran."""
         return [f"lenient/{kind}: no program {what}" for kind, seen in self.seen.items()
                 if not names or any(f"lenient/{kind}/".startswith(name) for name in names)
                 for what in ("compiled", "refused", *(["has unreachable code"] if "-Wextra" in LENIENT[kind] else [])) if not seen[what]]
+
+
+def known_differences(name):
+    path = CHECKS / f"shapes/{name}.txt"
+    return {line for line in path.read_text().split("\n") if line and not line.startswith("#")} if path.exists() else set()
 
 
 def joined(classpath):
@@ -511,7 +620,7 @@ def main():
                     print(f"FAIL {name}", *(p[:1500] for p in problems[:10]), sep="\n  ", flush=True)
                 else:
                     right[name.partition("/")[0]] += 1
-        problems = checker.lenient_problems(args.names)
+        problems = checker.lenient_problems(args.names) + checker.shape_problems(args.names)
         wrong += problems
         print(*problems, sep="\n", end="\n" if problems else "")
     print(", ".join(f"{count} of {kind}" for kind, count in right.items()))

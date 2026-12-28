@@ -79,16 +79,21 @@ release wait until it is done.
 
 ### Until no Go is left
 
-Go is gone when `compiler/gen` and `compiler/typeid` are deleted, `rt/` holds
-nothing that imitates Go, and no code uses `rt.Go`, `rt.Iface` or
-`rt.Func`. `rt.Map`, `rt.Slice` and `rt.Str` are gone already. On 2026-12-28, 18,600 of 413,000 lines were in
-packages without any of these. Several people work on it at the same time, so
+Go is gone when `compiler/typeid` is deleted, `rt/` holds nothing that
+imitates Go, no code uses `rt.Iface`, and no record is read and written
+field by field at offsets (`rt.Field`). `rt.Map`, `rt.Slice`, `rt.Str`,
+`rt.Func` and `compiler/gen` are gone.
+
+The name `rt.Go` is gone too, but not what it stood for: nearly every function
+still needs the shared memory of the arena, and says so with
+`needs { arena.Memory }`. That ends only where code works on values instead of
+places in memory. Several people work on it at the same time, so
 each part has one owner:
 
 | Part | Lines | Order |
 | --- | ---: | --- |
 | Runtime: `rt`, `parallel`, the server | 12,500 | Now. Its first step also removes 20,000 lines of bookkeeping from the other packages. |
-| Tables and type numbers: `gen`, `typeid` | 600 | Now |
+| Type numbers: `typeid` | 10 | Now |
 | Library packages: the small ones, `classfile`, `classpath`, `javasrc`, `types`, `driver`, `cmd` | 53,000 | Now, from the leaves up |
 | Test tools: `bench/inference`, `harness`, `classfile_test` | 5,000 | Now, after a shared proof in CI |
 | Syntax tree: `syntax`, `psi`, `lower` | 28,000 | After the switch to one parser |
@@ -103,7 +108,7 @@ input. A speed pass comes at the end.
 CI runs on Linux only. The native code for files and processes needs one run on
 macOS and one on Windows before the end.
 
-The code that `gen` and `typeid` still hold has these owners. A part is done
+The code that `gen` and `typeid` held has these owners. A part is done
 when its callers are written without the Go runtime:
 
 | Part | Owner | State |
@@ -113,7 +118,7 @@ when its callers are written without the Go runtime:
 | Keys of maps that can hold several types | Tables and type numbers | done |
 | Walks over syntax trees by reflection, and what described each type for them | Tables and type numbers | done |
 | Callbacks (`rt.Func`) of the checks, inference, `types`, `classpath`, `classfile`, `codegen`, `parallel`, threads and tests | Tables and type numbers | done |
-| Callbacks in tests of the driver, which small programs replace | Driver | open |
+| Callbacks in tests of the driver, which small programs replace | Driver | done |
 | Streams and formatted text | Library packages | done |
 | Files and errors | Library packages | open |
 | [Variables of the process](../compiler/process/variables.blood) | Tables and type numbers | done |
@@ -126,7 +131,6 @@ package. CI fails when a package gets more of them, unless others lose as many.
 
 | Where | What is left |
 | --- | --- |
-| `gen/call.blood` | 520 lines that map numbers to about 80 functions of the driver's tests |
 | `typeid/ids.blood` | Which of three kinds an error is. `failures.text_of` gives its text. |
 
 1. [x] Name the `anon` structs after what they hold.
@@ -165,7 +169,7 @@ package. CI fails when a package gets more of them, unless others lose as many.
    | Where | What they hold | Owner |
    | --- | --- | --- |
    | `types`, `parallel.Answer` | The body of an inline function, or an error | Library packages |
-   | `host`, `files`, `disk`, `archive`, `failures`, `syntax`, `psi`, `inline`, `metadump` | Errors, most of them in tests | Library packages |
+   | `host`, `files`, `disk`, `archive`, `failures`, `syntax`, `psi`, `inline` | Errors, most of them in tests | Library packages |
    | `driver` | Errors in tests | Driver |
    | `parallel.Pool` | What is used again | Runtime |
 
@@ -304,7 +308,7 @@ the declarations, describes each one to the rules and reports what they return.
 
 ### The checks that follow control flow
 
-Another 35,500 lines of `check` follow control flow, compute constants and handle
+Another 37,200 lines of `check` follow control flow, compute constants and handle
 classes and names inside expressions. They are rewritten the same way, with one
 or more pull requests for each row.
 
@@ -322,8 +326,9 @@ or more pull requests for each row.
 | 10 | `stmt` | 4,007 | yes |
 | 11 | `context`, `dsl`, `subtype` | 3,749 | yes |
 | 12 | `receiver` | 2,796 | yes, but for `takeTypes` and which member comes before a value, which #233 changes |
+| 13 | `expr` | 1,690 | yes |
 
-The other 110,500 lines resolve calls, types and expressions or belong to
+The other 108,800 lines resolve calls, types and expressions or belong to
 plugins. Calls and types are part of the new inference, step 2 above. The plugins
 move into packages of their own.
 

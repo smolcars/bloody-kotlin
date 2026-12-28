@@ -21,6 +21,7 @@ start with values on the stack. Header lines, which may be anywhere, say
   // NAMES: options           the same, but of the messages only the names, the places and their order are compared
   // ONLY OURS: message       with NAMES, a message as `Main.kt:1:2: warning: NAME` that ours has and JetBrains' doesn't
   // ONLY JETBRAINS: message  the other way round
+  // OTHER ORDER: reason      with NAMES, why ours are in another order, for now
   // OPTIONS: options         Main is compiled with these options. $METRO starts the name of one of Metro's
   // LIBRARY OPTIONS: options and the library with these
   // LIBRARY PLUGIN: name     only the library is compiled with this plugin
@@ -63,7 +64,7 @@ PLUGINS = {"serialization": ("KC_SERIALIZATION_CP", "kotlinx-serialization-compi
            "compose": ("KC_COMPOSE_CP", "compose-compiler-plugin.jar"),
            "metro": ("KC_METRO_CP", None),
            "parcelize": (None, "parcelize-compiler.jar")}
-HEADERS = ("PLUGIN", "MESSAGES", "NAMES", "OPTIONS", "LIBRARY", "LIBRARY OPTIONS", "LIBRARY PLUGIN", "WITH", "JAVA", "OTHER LINES")
+HEADERS = ("PLUGIN", "MESSAGES", "NAMES", "OPTIONS", "LIBRARY", "LIBRARY OPTIONS", "LIBRARY PLUGIN", "WITH", "JAVA", "OTHER LINES", "OTHER ORDER")
 SEVERAL = ("REJECT", "UNSUPPORTED", "PRINTS")
 ONLY = ("ONLY OURS", "ONLY JETBRAINS")
 BUG = "KNOWN BUG"
@@ -721,8 +722,7 @@ class CaseRuntime:
             kt_args.append(f"-Xplugin={kotlin / 'lib' / jar if jar else os.environ['KC_METRO_PLUGIN']}")
         if friend:
             kt_args.append(f"-Xfriend-paths={friend}")
-        target = [] if "-jvm-target" in extra else ["-jvm-target", "17"]
-        kt_args.extend([*extra, *target, "-cp", classpath, "-d", str(out), *(str(s) for s in sources)])
+        kt_args.extend([*_target(extra), "-cp", classpath, "-d", str(out), *(str(s) for s in sources)])
 
         res = self._compile_pool.call("K", *kt_args) if self._compile_pool is not None else None
         if res is None:
@@ -749,7 +749,7 @@ class CaseRuntime:
             kc_args.append(f"-{plugin}")
         if friend:
             kc_args.extend(["-friend-paths", str(friend)])
-        kc_args.extend([*extra, "-jvm-target", "17", "-cp", str(classpath), "-d", str(out), *(str(s) for s in sources)])
+        kc_args.extend([*_target(extra), "-cp", str(classpath), "-d", str(out), *(str(s) for s in sources)])
         code, text = self.compile_with_ours(kc_args)
         java = [s for s in sources if s.suffix == ".java"]
         if code == 0 and java:
@@ -763,6 +763,11 @@ class CaseRuntime:
             if res is not None:
                 return res
         return run("java", "-Xverify:all", "-cp", full_cp, main_class)
+
+
+def _target(options):
+    """The options, with a JVM target if they have none."""
+    return options if "-jvm-target" in options else [*options, "-jvm-target", "17"]
 
 
 def compile_module(who, binary, plugin, sources, classpath, out, known=None, **options):
@@ -795,7 +800,7 @@ def _compile_module(who, binary, plugin, sources, classpath, out, runtime=None, 
         args.append(f"-Xplugin={kotlin / 'lib' / jar if jar else os.environ['KC_METRO_PLUGIN']}")
     if friend:
         args += ["-friend-paths", friend] if who == OURS else [f"-Xfriend-paths={friend}"]
-    code, text = run(*args, *extra, "-jvm-target", "17", "-cp", classpath, "-d", out, *sources)
+    code, text = run(*args, *_target(extra), "-cp", classpath, "-d", out, *sources)
     java = [s for s in sources if s.suffix == ".java"]
     if code == 0 and java:
         if runtime is not None:
@@ -924,7 +929,7 @@ def check(case, text, binary, ours_only, runtime=None):
         return [str(error)]
     expected = options.get("REJECT", options.get("UNSUPPORTED"))
     bugs = dict(bug.split(": ", 1) for bug in options.get(BUG, []))
-    problems, reference, accepted, lines, printed = [], None, None, None, []
+    problems, reference, accepted, lines, printed, with_theirs = [], None, None, None, [], None
     for who, compiled, text in outcomes(case, text, binary, ours_only, runtime=runtime):
         label = " then ".join(w for w in who if w)
         if not who:
@@ -958,6 +963,10 @@ def check(case, text, binary, ours_only, runtime=None):
         elif {"MESSAGES", "NAMES"} & options.keys():
             found = message_names(text) if "NAMES" in options else messages(text)
             if who[-1] == JETBRAINS:
+                if who == (JETBRAINS, JETBRAINS):
+                    with_theirs = (compiled, found)
+                elif who == (OURS, JETBRAINS) and (compiled, found) != with_theirs:
+                    problems.append(f"{label}: has other messages than with {JETBRAINS}' library\n{text}")
                 reference, accepted = found, compiled
                 if not (found or compiled and "NAMES" in options):
                     problems.append(f"{label}: printed no message\n{text}")
@@ -967,7 +976,7 @@ def check(case, text, binary, ours_only, runtime=None):
                 problems.append(f"{label}: {'compiled' if compiled else 'did not compile'}, unlike {JETBRAINS}\n{text}")
             elif not ours_only and (ours := sorted(found) if "NAMES" in options else found) != reference:
                 problems.append("\n".join([f"{label}: the messages differ", *difflib.unified_diff(reference, ours, JETBRAINS, OURS, lineterm="", n=0)]))
-            elif not ours_only and "NAMES" in options and places(found, printed) != places(printed, found):
+            elif not ours_only and "NAMES" in options and (places(found, printed) == places(printed, found)) == ("OTHER ORDER" in options):
                 problems.append(f"{label}: the order is {places(found, printed)}, {JETBRAINS}' is {places(printed, found)}")
         elif not compiled:
             problems.append(f"{label}: did not compile\n{text}")

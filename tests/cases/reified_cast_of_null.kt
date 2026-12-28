@@ -1,4 +1,6 @@
 // Null isn't a value of a reified T that is a primitive type, also where the inline function is in the same module.
+import kotlin.reflect.typeOf
+
 inline fun <reified T> cast(value: Any?): Any? = value as T
 inline fun <reified T : Any> bounded(value: Any?): T = value as T
 inline fun <reified T : Int> number(value: Any?): Any? = value as T
@@ -11,6 +13,10 @@ inline fun <reified T> notNull(value: Any?): Any? = value as (T & Any)
 inline fun <reified T> ofUInt(value: UInt?): Any? = value as T
 inline fun <reified T> ofId(value: Id?): Any? = value as T
 inline fun <reified T> ofName(value: Name?): Any? = value as T
+inline fun <reified T : Int> ofBounded(value: T): Any? = value as T
+fun <T : UInt> ofBounded(value: T): Any? = value as T
+inline fun <reified T> type(sample: T): String = "${T::class.simpleName} ${typeOf<T>()} ${(null as Any?) is T}"
+inline fun <reified S> notNullType(sample: S): String = type(sample!!)
 inline fun <reified T> like(value: Any?, sample: T): Any? = value as T
 inline fun <reified S> notNullLike(value: Any?, sample: S): Any? = like(value, sample!!)
 fun plain(value: UInt?): Any = value as Any
@@ -45,6 +51,8 @@ fun main() {
     for (v in listOf(null, 1)) {
         println(attempt { notNullLike<Int?>(v, 1) } + ", " + attempt { notNullLike<Int>(v, 1) } + ", " + attempt { notNullLike<String?>(v, "s") } + ", " + attempt { notNullLike<String>(v, "s") })
     }
+    println(attempt { ofBounded(3) } + ", " + attempt { ofBounded(4u) })
+    println(notNullType<Int?>(1) + ", " + notNullType<Int>(1) + ", " + notNullType<String?>("s") + ", " + notNullType<String>("s"))
     class Local
     println(attempt { (null as Any?) as Local })
     println(attempt { (null as Any?) as Outer } + ", " + attempt { (null as Any?) as Outer.Nested } + ", " + attempt { (null as Any?) as Map<String, Outer> })

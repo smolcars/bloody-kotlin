@@ -27,7 +27,7 @@ class Outcomes(unittest.TestCase):
                              for status in tests.values()), 486)
         interop = read("interop.tsv")
         self.assertEqual(list(interop), ["interop"])
-        self.assertEqual(len(interop["interop"]), 22)
+        self.assertEqual(len(interop["interop"]), 23)
 
     def test_package_inputs(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -314,7 +314,7 @@ class Outcomes(unittest.TestCase):
         for pkg, outcomes in expected.items():
             for case, status in outcomes.items():
                 all_expected[(pkg, case)] = status
-        self.assertEqual(len(all_expected), 6059)
+        self.assertEqual(len(all_expected), 6060)
 
         for count in (1, 2, 4, 6):
             seen = {}

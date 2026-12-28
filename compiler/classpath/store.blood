@@ -1,5 +1,4 @@
 /// The open files that the class paths of the process share.
-/// shortcut: they are in the shared heap, until driver owns the files it reads.
 namespace classpath
 
 /// Which file it is: one rebuilt since is another one.
@@ -10,13 +9,13 @@ pub struct FileKey {
     stamp: arena.Bytes
 }
 
-pub fn FileKey.new(path: arena.Bytes, size: i64, modified: i64) -> FileKey needs { rt.Go } {
+pub fn FileKey.new(path: arena.Bytes, size: i64, modified: i64) -> FileKey needs { arena.Memory } {
     FileKey { path: path, stamp: arena.Bytes.from_i64(size).concat3(arena.Bytes.of(" "), arena.Bytes.from_i64(modified)) }
 }
 
 /// The key of a part of the file, or of one way to read it. No clean path has "//", so
 /// it isn't the key of another file.
-pub fn FileKey.part(k: FileKey, name: arena.Bytes) -> FileKey needs { rt.Go } { FileKey { path: k.path.concat3(arena.text("//"), name), ..k } }
+pub fn FileKey.part(k: FileKey, name: arena.Bytes) -> FileKey needs { arena.Memory } { FileKey { path: k.path.concat3(arena.text("//"), name), ..k } }
 
 impl rt.Key for FileKey {
     fn parts(_k: Self) -> u64 { 2 }
@@ -24,13 +23,12 @@ impl rt.Key for FileKey {
 }
 
 /// The key of a file with this information.
-priv fn key_of(path: arena.Bytes, info: disk.Info) -> FileKey needs { rt.Go } {
+priv fn key_of(path: arena.Bytes, info: disk.Info) -> FileKey needs { arena.Memory } {
     let full = disk.absolute(path.view()) ?? disk.clean(path.view())
     FileKey.new(arena.Bytes.of(full), info.size.to_i64(), info.changed)
 }
 
 /// How many files stay open that no class path uses.
-@repr(C)
 @derive(Copy)
 pub struct Retention {
     files: i64 = 0
@@ -39,126 +37,119 @@ pub struct Retention {
 priv const DEFAULT_RETENTION: Retention = Retention { files: 1024 }
 
 /// It never changes itself, so that all can read it. The rest needs the lock.
-@repr(C)
 @derive(Copy)
 pub struct Store {
     lock: rt.shared.Mutex
-    files: arena.Table<FileKey, rt.Ptr<StoredFile>>
+    files: arena.Table<FileKey, arena.Ref<StoredFile>>
     /// The newest of each path.
-    newest: arena.Table<arena.Bytes, rt.Ptr<StoredFile>>
+    newest: arena.Table<arena.Bytes, arena.Ref<StoredFile>>
     /// How many files no class path uses.
-    unused: rt.Ptr<i64>
-    keep: rt.Ptr<Retention>
+    unused: arena.Ref<i64>
+    keep: arena.Ref<Retention>
 }
 
 /// A JAR, or a JDK's image or release. Whoever reads or changes it holds the store's
 /// lock, unless the store and the class paths have it no more.
-@repr(C)
 @derive(Copy)
 pub struct StoredFile {
     key: FileKey
     /// No entry and no error for the release that is the JDK's own.
-    opened: parallel.Lazy<Result<rt.Ptr<OpenEntry>, failures.Failure>>
+    opened: parallel.Lazy<Result<Option<arena.Ref<OpenEntry>>, failures.Failure>>
     users: i64 = 0
     /// How many class paths have used it.
     uses: i64 = 0
     unused_since: rt.clock.Stamp = rt.clock.Stamp {}
 }
 
-priv const STORE: rt.Ptr<rt.Ptr<Store>> = rt.Ptr<rt.Ptr<Store>> { h: rt.place_of(process.CLASS_PATHS) }
+priv const STORE: rt.Ptr<arena.Ref<Store>> = rt.Ptr<arena.Ref<Store>> { h: rt.place_of(process.CLASS_PATHS) }
 
 /// Prepares what the class paths of the process share, at its start.
-pub fn start() needs { rt.Go } {
-    let store = rt.Ptr<Store> { h: rt.alloc(std.mem.size_of<Store>()) }
-    store.set(Store {
-        lock: rt.shared.Mutex.new(), files: arena.Table.new<FileKey, rt.Ptr<StoredFile>>(),
-        newest: arena.Table.new<arena.Bytes, rt.Ptr<StoredFile>>(), unused: rt.Ptr.new<i64>(0i64), keep: rt.Ptr.new<Retention>(DEFAULT_RETENTION),
-    })
-    STORE.set(store)
+pub fn start() needs { arena.Memory } {
+    STORE.set(arena.Ref.new(Store {
+        lock: rt.shared.Mutex.new(), files: arena.Table.new<FileKey, arena.Ref<StoredFile>>(),
+        newest: arena.Table.new<arena.Bytes, arena.Ref<StoredFile>>(), unused: arena.Ref.new<i64>(0), keep: arena.Ref.new(DEFAULT_RETENTION),
+    }))
 }
 
-/// A file that a class path uses, and what is in it: nothing for the release that is the
-/// JDK's own.
+priv fn store() -> Store needs { arena.Memory } { STORE.get().get() }
+
+/// What a class path uses, and the file that it is from: none for a directory. The release that is the JDK's own has no
+/// entry.
 @derive(Copy)
-priv struct UsedFile { file: rt.Ptr<StoredFile>, entry: rt.Ptr<OpenEntry> }
+priv struct UsedFile { file: Option<arena.Ref<StoredFile>>, entry: Option<arena.Ref<OpenEntry>> }
 
 /// The shared file of a key, for one more user until `give_back`. The first one opens it.
-priv fn acquire(key: FileKey, open: () -> Result<rt.Ptr<OpenEntry>, failures.Failure>) -> UsedFile needs { rt.Go } fails { failures.Failure } {
-    let s = STORE.get().get()
+priv fn acquire(key: FileKey, open: () -> Result<Option<arena.Ref<OpenEntry>>, failures.Failure>) -> UsedFile needs { arena.Memory } fails { failures.Failure } {
+    let s = store()
     s.lock.lock()
-    let f = s.files.get(key)
-    let replaced = rt.Ptr.nil<StoredFile>()
-    if f.is_nil() {
-        f = rt.Ptr<StoredFile> { h: rt.alloc(std.mem.size_of<StoredFile>()) }
-        f.set(StoredFile { key: key, opened: parallel.Lazy.new<Result<rt.Ptr<OpenEntry>, failures.Failure>>() })
-        replaced = s.newest.get(key.path)
-        s.files.set(key, f)
-        s.newest.set(key.path, f)
+    let replaced: Option<arena.Ref<StoredFile>> = .None
+    let f = s.files.find(key) ?? {
+        let made = arena.Ref.new(StoredFile { key: key, opened: parallel.Lazy.new<Result<Option<arena.Ref<OpenEntry>>, failures.Failure>>() })
+        replaced = s.newest.find(key.path)
+        s.files.set(key, made)
+        s.newest.set(key.path, made)
+        made
     }
     // No class path will list the file that this one replaces again.
-    let unused = !replaced.is_nil() && replaced.get().users == 0 && remove(replaced)
+    let is_unused = replaced is .Some(old) && old.get().users == 0 && remove(old)
     use_again(f)
     let opened = f.get().opened
     s.lock.unlock()
-    if unused { close(replaced) }
+    if is_unused && replaced is .Some(old) { close(old) }
     errdefer give_back(f, false)
     let entry = opened.get(open)
-    UsedFile { file: f, entry: entry? }
+    UsedFile { file: .Some(f), entry: entry? }
 }
 
 /// The functions from here to `trim` need the lock.
-priv fn use_again(p: rt.Ptr<StoredFile>) needs { rt.Go } {
+priv fn use_again(p: arena.Ref<StoredFile>) needs { arena.Memory } {
     let f = p.get()
     if f.users == 0 && f.uses > 0 { count_unused(-1) }
     p.set(StoredFile { users: f.users + 1, uses: f.uses + 1, ..f })
 }
 
-priv fn count_unused(change: i64) needs { rt.Go } {
-    let unused = STORE.get().get().unused
+priv fn count_unused(change: i64) needs { arena.Memory } {
+    let unused = store().unused
     unused.set(unused.get() + change)
 }
 
 /// Takes a file without users out of the store, or returns false if it isn't there.
-priv fn remove(p: rt.Ptr<StoredFile>) -> bool needs { rt.Go } {
-    let s = STORE.get().get()
+priv fn remove(p: arena.Ref<StoredFile>) -> bool needs { arena.Memory } {
+    let s = store()
     let f = p.get()
-    if s.files.get(f.key) != p { return false }
+    if s.files.find(f.key) != .Some(p) { return false }
     s.files.remove(f.key)
-    if s.newest.get(f.key.path) == p { s.newest.remove(f.key.path) }
+    if s.newest.find(f.key.path) == .Some(p) { s.newest.remove(f.key.path) }
     count_unused(-1)
     true
 }
 
 /// Takes the files that are too many out of the store, those unused the longest.
-priv fn trim() -> arena.Row<rt.Ptr<StoredFile>> needs { rt.Go } {
-    let removed = arena.Row<rt.Ptr<StoredFile>> {}
-    let s = STORE.get().get()
+priv fn trim() -> arena.Row<arena.Ref<StoredFile>> needs { arena.Memory } {
+    let removed = arena.Row<arena.Ref<StoredFile>> {}
+    let s = store()
     while s.unused.get() > std.num.max(s.keep.get().files, 0) {
-        let oldest = rt.Ptr.nil<StoredFile>()
-        let unused = unused_files()
-        for i in 0i64..unused.len() {
-            let p = unused.at(i)
-            if oldest.is_nil() || p.get().unused_since.before(oldest.get().unused_since) { oldest = p }
+        let oldest: Option<arena.Ref<StoredFile>> = .None
+        for p in unused_files().view() {
+            let is_older = if oldest is .Some(o) { p.get().unused_since.before(o.get().unused_since) } else { true }
+            if is_older { oldest = .Some(p) }
         }
-        if oldest.is_nil() || !remove(oldest) { break }
-        removed.push(oldest)
+        let .Some(o) = oldest else { break }
+        if !remove(o) { break }
+        removed.push(o)
     }
     removed
 }
 
-priv fn unused_files() -> arena.Row<rt.Ptr<StoredFile>> needs { rt.Go } {
-    let files = STORE.get().get().files
-    let unused = arena.Row<rt.Ptr<StoredFile>> {}
-    let walk = files.walk()
-    while walk.next() is .Some((_, value)) {
-        if value.get().users == 0 { unused.push(value) }
-    }
+priv fn unused_files() -> arena.Row<arena.Ref<StoredFile>> needs { arena.Memory } {
+    let unused = arena.Row<arena.Ref<StoredFile>> {}
+    for file in store().files.values().view() { if file.get().users == 0 { unused.push(file) } }
     unused
 }
 
 /// Counts out a user of a file. It stays open without any, if it is to be kept.
-priv fn give_back(p: rt.Ptr<StoredFile>, keep: bool) needs { rt.Go } {
-    let s = STORE.get().get()
+priv fn give_back(p: arena.Ref<StoredFile>, keep: bool) needs { arena.Memory } {
+    let s = store()
     s.lock.lock()
     let f = p.get()
     p.set(StoredFile { users: f.users - 1, unused_since: rt.clock.now(), ..f })
@@ -167,34 +158,24 @@ priv fn give_back(p: rt.Ptr<StoredFile>, keep: bool) needs { rt.Go } {
         return
     }
     count_unused(1)
-    let closing = if keep && s.keep.get().files > 0 && s.newest.get(f.key.path) == p {
+    let closing = if keep && s.keep.get().files > 0 && s.newest.find(f.key.path) == .Some(p) {
         trim()
     } else {
         let _ = remove(p)
-        arena.Row<rt.Ptr<StoredFile>> {}.with(p)
+        arena.Row<arena.Ref<StoredFile>> {}.with(p)
     }
     s.lock.unlock()
     close_all(closing)
 }
 
-/// Closes the files that no class path uses, and drops the classes read from them.
-pub fn CloseUnused() needs { rt.Go } {
-    let s = STORE.get().get()
-    s.lock.lock()
-    let unused = unused_files()
-    for i in 0i64..unused.len() { let _ = remove(unused.at(i)) }
-    s.lock.unlock()
-    close_all(unused)
-}
-
-priv fn close_all(files: arena.Row<rt.Ptr<StoredFile>>) needs { rt.Go } {
-    for i in 0i64..files.len() { close(files.at(i)) }
+priv fn close_all(files: arena.Row<arena.Ref<StoredFile>>) needs { arena.Memory } {
+    for file in files.view() { close(file) }
 }
 
 /// Closes a file that has been opened, or couldn't be.
-priv fn close(p: rt.Ptr<StoredFile>) needs { rt.Go } {
-    let .Ok(entry) = p.get().opened.get({ => .Ok(rt.Ptr.nil<OpenEntry>()) }) else { return }
-    if !entry.is_nil() && entry.get().file is .Some(file) { file.close() }
+priv fn close(p: arena.Ref<StoredFile>) needs { arena.Memory } {
+    let .Ok(entry) = p.get().opened.get({ => .Ok(.None) }) else { return }
+    if entry is .Some(e) && e.get().file is .Some(file) { file.close() }
 }
 
 test "a file with another size or time is another file" {

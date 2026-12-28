@@ -92,6 +92,9 @@ class Cases(unittest.TestCase):
         self.assertEqual(self.problems(case.format(""), [theirs, said("ours", same)]), [])
         for wrong in ("a.kt:1:2: [BAD] no x\n", "".join(reversed(same.splitlines(True))), same.replace("warning: ", ""), same.replace("1:2", "1:3"), same + "a.kt:1:2: [BAD] again\n"):
             self.assertEqual(len(self.problems(case.format(""), [theirs, said("ours", wrong)])), 1)
+        in_other_order = case.format("// OTHER ORDER: why\n")
+        self.assertEqual(self.problems(in_other_order, [theirs, said("ours", "".join(reversed(same.splitlines(True))))]), [])
+        self.assertEqual(len(self.problems(in_other_order, [theirs, said("ours", same)])), 1)
         other = case.format("// ONLY OURS: a.kt:1:3: BAD\n// ONLY JETBRAINS: a.kt:1:2: BAD\n")
         self.assertEqual(self.problems(other, [theirs, said("ours", same.replace("1:2", "1:3"))]), [])
         self.assertEqual(len(self.problems(other, [theirs, said("ours", same)])), 1)

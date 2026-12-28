@@ -5,7 +5,7 @@ fun f() {
 }
 // CASE: if without a condition
 // NAMES:
-// ONLY OURS: Main.kt:3:24: warning: UNUSED_EXPRESSION
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 fun f(x: Any) {
     when (x) {
         if x == "1" -> 1
@@ -13,7 +13,7 @@ fun f(x: Any) {
 }
 // CASE: @ without a name in an assignment's target
 // NAMES:
-// ONLY OURS: Main.kt:3:8: warning: WRAPPED_LHS_IN_ASSIGNMENT_WARNING
+// OTHER COLUMNS: Main.kt:3:8
 fun f() {
     var b = 1
     (@ b) = 2
@@ -63,9 +63,8 @@ class A : (name: ) {
 }
 // CASE: function type with a keyword for a parameter type
 // NAMES:
-// ONLY OURS: Main.kt:2:22: warning: UNUSED_EXPRESSION
-// ONLY OURS: Main.kt:2:38: warning: UNUSED_LAMBDA_EXPRESSION
 // ONLY JETBRAINS: Main.kt:2:14: SYNTAX
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 fun test(x: Int, y: Int) {
     if (x < (if (y > 115) 1 else 2)) {
         Unit
@@ -139,7 +138,7 @@ package a
 :Suppress(receiver = 1
 // CASE: annotations that the parser looks past first
 // NAMES:
-// ONLY OURS: Main.kt:6:36: warning: RUNTIME_ANNOTATION_ON_LAMBDA_IS_NOT_RETAINED
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 annotation class A(val c: Char)
 annotation class T<X>
 fun f(b: Boolean) = if (b) @A('') 1 else 2
@@ -185,8 +184,8 @@ annotation class A(val s: String)
 @A("${''}") class B
 // CASE: annotations inside an object in an annotation argument
 // NAMES:
-// ONLY OURS: Main.kt:2:23: UNRESOLVED_REFERENCE
-// ONLY JETBRAINS: Main.kt:2:24: UNRESOLVED_REFERENCE
+// ONLY JETBRAINS: Main.kt:2:32: warning: UNUSED_EXPRESSION
+// OTHER COLUMNS: Main.kt:2:23
 annotation class A(val s: String)
 @A(object { fun f() { @Missing 1 } }) class B
 // CASE: annotation arguments that swallow a member

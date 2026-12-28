@@ -115,6 +115,8 @@ a variable first where it is hot, or inline the function.
 CI runs on Linux only. The native code for files and processes needs one run on
 macOS and one on Windows before the end.
 
+At the end the test tools in `tools/` move from Python to Blood.
+
 The code that `gen` and `typeid` held has these owners. A part is done
 when its callers are written without the Go runtime:
 
@@ -779,6 +781,12 @@ that returns one. None has a fix planned yet.
 
 - A type that needs an opt-in isn't reported where it is an inferred type
   argument, as for `l.forEach { }` on a list of that type.
+
+**Other order of messages**
+
+- Ours prints all warnings before the errors, and the common sources first.
+  JetBrains' sorts all messages by place, and the files by path. The cases with
+  `OTHER ORDER` name the reason.
 
 **Repeated warnings**
 

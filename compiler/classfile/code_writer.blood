@@ -1,28 +1,28 @@
 /// Writes the code of methods, with its frames, line numbers and variables.
 namespace classfile
 
+/// The constants that name the parts of a method's code, and those for its types and locals.
+priv fn Writer.utf8(w: Writer, text: [u8]) -> u16 needs { rt.Go } { w.pool.Utf8(arena.Bytes.lasting(text).text()) }
+
 /// Finishes a method's code and writes it.
 fn Writer.code(mut w: Writer, list: List, m: Member_Ptr) needs { rt.Go } {
-    let code = m.code()
-    let name = w.pool.Utf8(rt.text("Code"))
-    let err = code.Err()
+    let name = w.utf8(b"Code")
+    let err = m.code().Err()
     if !err.is_nil() { gen.panic_value(err) }
+    let code = m.code().now()
     let compiler_made = m.access() & 0x1040 != 0
-    if w.class.Line() > 0 && code.lines().len() == 0 && code.r#buf().len() > 0 && !compiler_made {
-        code.set_lines(rt.slice_of<LineEntry>([LineEntry { pc: 0, line: w.class.Line() }]))
-    }
+    if w.class.Line() > 0 && code.lines.len() == 0 && code.position() > 0 && !compiler_made { code.lines.push(LineStart { at: 0, line: w.class.Line() }) }
     let start = w.begin()
-    w.number(code.max())
-    w.number(code.maxLocals())
-    w.out.push_u32_be(code.r#buf().len().to_u32())
-    w.out.push_bytes(code.r#buf().raw())
-    w.number(code.handlers().len())
-    for i in 0..code.handlers().len() {
-        let h = code.handlers().at(i)
-        w.number(h.start)
-        w.number(h.end)
-        w.number(h.handler.pos())
-        w.out.push_u16_be(h.catchType)
+    w.offset(code.max_depth)
+    w.offset(code.slots)
+    w.out.push_u32_be(code.position().to_u32())
+    w.out.push_bytes(code.bytes.view())
+    w.offset(code.handlers.len())
+    for h in code.handlers.view() {
+        w.offset(h.start)
+        w.offset(h.end)
+        w.offset(h.target.known_offset())
+        w.out.push_u16_be(h.class)
     }
     let own = w.list()
     w.frames(own, code)
@@ -30,86 +30,99 @@ fn Writer.code(mut w: Writer, list: List, m: Member_Ptr) needs { rt.Go } {
     w.end(list, start, name)
 }
 
+/// The lower 16 bits, as `number` does it.
+priv fn Writer.offset(mut w: Writer, n: u64) { w.number(n.to_i64()) }
+
 /// Writes the frames, if there are any. Each says what changed since the one before it.
-priv fn Writer.frames(mut w: Writer, list: List, code: CodePtr) needs { rt.Go } {
-    let labels = code.frame_labels()
-    if labels.is_empty() { return }
+priv fn Writer.frames(mut w: Writer, list: List, code: Code) needs { rt.Go } {
+    let frames = code.frames()
+    if frames.is_empty() { return }
     let start = w.begin()
-    w.number(labels.len().to_i64())
-    let last = code.entry().view().to_vec()
-    let next = 0i64
-    for label in labels {
-        let frame = label.frame()
-        let locals = code.locals_of(frame.assigned(), frame.uninitThis())
-        w.frame(label.pos() - next, same_types(locals, last), locals, frame.stack())
-        next = label.pos() + 1
-        last = move locals
+    w.offset(frames.len())
+    let last = code.entry.view().to_vec()
+    let next = 0u64
+    for frame in frames {
+        w.frame(frame.at - next, frame.locals == last, frame.locals, frame.stack)
+        next = frame.at + 1
+        last = frame.locals.clone()
     }
-    w.end(list, start, w.pool.Utf8(rt.text("StackMapTable")))
+    w.end(list, start, w.utf8(b"StackMapTable"))
 }
 
-/// The labels that have a frame, in order: one for each offset that a jump leads to. If
-/// several labels are there, the last one has the state that is merged from all of them.
-fn CodePtr.frame_labels(c: CodePtr) -> Vec<LabelPtr> needs { rt.Go } {
-    let found: Vec<LabelPtr> = []
-    let placed = c.placed()
+struct CodeFrame { at: u64, locals: Vec<Type>, stack: Vec<Type> }
+
+/// The code's frames, in order: one for each offset that a jump leads to. If several labels are
+/// there, the last one has the state that is merged from all of them.
+fn Code.frames(c: Code) -> Vec<CodeFrame> needs { arena.Memory } {
+    let frames: Vec<CodeFrame> = []
+    let placed = c.placed.view()
     let jumped = false
     for i in 0..placed.len() {
-        let label = placed.at(i)
-        jumped = jumped || label.jumped()
-        if i + 1 < placed.len() && placed.at(i + 1).pos() == label.pos() { continue }
-        if jumped { found.push(label) }
+        jumped = jumped || placed[i].at.get().jumped
+        let at = placed[i].known_offset()
+        if i + 1 < placed.len() && placed[i + 1].known_offset() == at { continue }
+        if jumped && placed[i].at.get().frame is .Some(state) {
+            frames.push(CodeFrame { at: at, locals: c.locals_of(state.assigned, state.uninitialized), stack: state.stack.view().to_vec() })
+        }
         jumped = false
     }
-    found
+    frames
 }
 
-priv fn Writer.frame(mut w: Writer, distance: i64, same: bool, locals: [Vtype], stack: rt.Slice<Vtype>) needs { rt.Go } {
+priv fn Writer.frame(mut w: Writer, distance: u64, same: bool, locals: [Type], stack: [Type]) needs { rt.Go } {
     if same && stack.len() < 2 {
-        let (short, long): (u8, u8) = if stack.len() == 0 { (0, 251) } else { (64, 247) }
+        let (short, long): (u8, u8) = if stack.is_empty() { (0, 251) } else { (64, 247) }
         if distance < 64 { w.out.push_byte(short + distance.to_u8()) } else {
             w.out.push_byte(long)
-            w.number(distance)
+            w.offset(distance)
         }
-        if stack.len() == 1 { w.verification_type(stack.at(0)) }
+        for t in stack { w.verification_type(t) }
         return
     }
     w.out.push_byte(255)
-    w.number(distance)
-    w.number(locals.len().to_i64())
-    for t in locals { w.verification_type(t) }
-    w.number(stack.len())
-    for i in 0..stack.len() { w.verification_type(stack.at(i)) }
+    w.offset(distance)
+    for types in [locals, stack] {
+        w.offset(types.len())
+        for t in types { w.verification_type(t) }
+    }
 }
 
-priv fn same_types(a: [Vtype], b: [Vtype]) -> bool needs { rt.Go } {
-    if a.len() != b.len() { return false }
-    for i in 0..a.len() { if !Vtype.same(a[i], b[i]) { return false } }
-    true
-}
-
-priv fn Writer.verification_type(mut w: Writer, t: Vtype) needs { rt.Go } {
-    w.out.push_byte(t.tag)
-    if t.tag == 7 { w.out.push_u16_be(w.pool.Class(t.name)) }
-    if t.tag == 8 { w.number(t.off) }
+priv fn Writer.verification_type(mut w: Writer, t: Type) needs { rt.Go } {
+    match t {
+        .Top => w.out.push_byte(0)
+        .Int => w.out.push_byte(1)
+        .Float => w.out.push_byte(2)
+        .Double => w.out.push_byte(3)
+        .Long => w.out.push_byte(4)
+        .Null => w.out.push_byte(5)
+        .UninitializedThis => w.out.push_byte(6)
+        .Object(name) => {
+            w.out.push_byte(7)
+            w.out.push_u16_be(w.pool.Class(name.text()))
+        }
+        .Uninitialized { at, .. } => {
+            w.out.push_byte(8)
+            w.offset(at)
+        }
+    }
 }
 
 /// The locals of a frame: the declared type of each one that has a value, Top for the
 /// others, and no Tops at the end. Until a constructor has called its superclass's, `this`
 /// and its copies aren't initialized.
-fn CodePtr.locals_of(c: CodePtr, assigned: rt.Slice<u64>, uninitialized: bool) -> Vec<Vtype> needs { rt.Go } {
-    let types: Vec<Vtype> = []
+fn Code.locals_of(c: Code, assigned: Slots, uninitialized: bool) -> Vec<Type> needs { arena.Memory } {
+    let types: Vec<Type> = []
     let used = 0u64
-    let slot = 0i64
-    while slot < c.locals().len() {
-        let t = c.locals().at(slot)
-        if uninitialized && (slot == 0 || c.thisCopies().index_of(slot, { a, b => a == b }) >= 0) { t = Vtype { tag: 6 } }
-        if t.tag != 0 && bitset_has(assigned, slot) {
+    let slot = 0u64
+    while slot < c.locals.len() {
+        let t = c.locals.at(slot)
+        if uninitialized && (slot == 0 || std.slice.contains(c.copies_of_this.view(), slot)) { t = .UninitializedThis }
+        if !(t is .Top) && assigned.has(slot) {
             types.push(t)
             used = types.len()
             slot += t.size()
         } else {
-            types.push(Vtype {})
+            types.push(.Top)
             slot += 1
         }
     }
@@ -119,52 +132,47 @@ fn CodePtr.locals_of(c: CodePtr, assigned: rt.Slice<u64>, uninitialized: bool) -
 
 /// Writes the line numbers and the variables, if there are any. kotlinc asks for the name of
 /// the first table after the second one's constants.
-priv fn Writer.debug_information(mut w: Writer, list: List, code: CodePtr) needs { rt.Go } {
+priv fn Writer.debug_information(mut w: Writer, list: List, code: Code) needs { rt.Go } {
     let lines = w.begin()
     if w.lines(code) == 0 { w.out.truncate(lines) }
     let variables = w.begin()
     let count = w.variables(code)
-    if variables > lines { w.end_at(list, lines, variables, w.pool.Utf8(rt.text("LineNumberTable"))) }
-    if count == 0 { w.out.truncate(variables) } else { w.end(list, variables, w.pool.Utf8(rt.text("LocalVariableTable"))) }
+    if variables > lines { w.end_at(list, lines, variables, w.utf8(b"LineNumberTable")) }
+    if count == 0 { w.out.truncate(variables) } else { w.end(list, variables, w.utf8(b"LocalVariableTable")) }
 }
 
 /// Writes which line the code comes from at which offset, and gives the number of entries.
-priv fn Writer.lines(mut w: Writer, code: CodePtr) -> u64 needs { rt.Go } {
+priv fn Writer.lines(mut w: Writer, code: Code) -> u64 needs { rt.Go } {
     let table = w.list()
-    let lines = code.lines()
-    for i in 0..lines.len() {
-        let e = lines.at(i)
-        if e.pc >= code.r#buf().len() { break }
-        w.number(e.pc)
-        w.number(e.line)
+    for l in code.lines.view() {
+        if l.at >= code.position() { break }
+        w.offset(l.at)
+        w.number(l.line)
         w.count(table)
     }
     w.entries(table, 4)
 }
 
 /// Writes where which local has a value, and gives the number of entries.
-fn Writer.variables(mut w: Writer, code: CodePtr) -> u64 needs { rt.Go } {
+fn Writer.variables(mut w: Writer, code: Code) -> u64 needs { rt.Go } {
     let table = w.list()
-    let size = code.r#buf().len()
-    let locals = if code.inlineScopes() { code.numberScopes() } else { code.vars() }
-    if code.hasThis() && size > 0 && !locals.any_match({ v => v.slot == 0 }) {
-        w.variable(table, code, LocalVar_ { start: 0, end: size, slot: 0, name: rt.text("this") })
-    }
-    for i in 0..locals.len() { w.variable(table, code, locals.at(i)) }
+    let locals = if code.inline_scopes { code.names_with_scopes() } else { code.names.view().to_vec() }
+    if code.names_this() { w.variable(table, code, LocalName { slot: 0, name: arena.Bytes.lasting(b"this"), start: .Some(0) }) }
+    for n in locals { w.variable(table, code, n) }
     w.entries(table, 10)
 }
 
 /// A variable whose range has no end is there until the code ends.
-priv fn Writer.variable(mut w: Writer, table: List, code: CodePtr, v: LocalVar_) needs { rt.Go } {
-    let size = code.r#buf().len()
-    let end = if v.end < 0 || v.end > size { size } else { v.end }
-    if v.start < 0 || v.start >= end { return }
-    let descriptor = if v.slot < code.descs().len() { code.descs().at(v.slot) } else { rt.Str {} }
-    if descriptor.len() == 0 { descriptor = rt.text("L").concat(code.class()).concat(rt.text(";")) }
-    w.number(v.start)
-    w.number(end - v.start)
-    w.out.push_u16_be(w.pool.Utf8(v.name))
-    w.out.push_u16_be(w.pool.Utf8(descriptor))
-    w.number(v.slot)
+priv fn Writer.variable(mut w: Writer, table: List, code: Code, n: LocalName) needs { rt.Go } {
+    let start = n.start ?? { return }
+    let end = std.num.min(n.end ?? code.position(), code.position())
+    if start >= end { return }
+    let descriptor = code.descriptor_of(n.slot)
+    if descriptor.is_empty() { descriptor = class_descriptor(code.class) }
+    w.offset(start)
+    w.offset(end - start)
+    w.out.push_u16_be(w.utf8(n.name.view()))
+    w.out.push_u16_be(w.utf8(descriptor.view()))
+    w.offset(n.slot)
     w.count(table)
 }

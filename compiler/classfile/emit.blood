@@ -1,85 +1,113 @@
 /// Writes instructions, except for jumps.
 namespace classfile
 
-fn CodePtr.emit(c: CodePtr, bytes: [u8]) needs { rt.Go } { c.set_buf(c.r#buf().append_bytes(bytes)) }
+fn Code.emit(mut c: Code, bytes: [u8]) needs { arena.Memory } { c.bytes.append(bytes) }
 
 /// The two bytes of a number.
 fn high(value: i64) -> u8 { (value >> 8 & 255).to_u8() }
 fn low(value: i64) -> u8 { (value & 255).to_u8() }
 
 /// An instruction whose operand is a constant's number or another one with 16 bits.
-priv fn CodePtr.with_number(c: CodePtr, op: u8, number: u16) needs { rt.Go } { c.emit([op, high(number.to_i64()), low(number.to_i64())]) }
+priv fn Code.with_number(mut c: Code, op: u8, number: u16) needs { arena.Memory } { c.emit([op, high(number.to_i64()), low(number.to_i64())]) }
+
+/// Finds a constant of the class or adds it.
+fn Code.constant(c: Code, find: |mut ConstantPool| -> u16) -> u16 needs { arena.Memory } {
+    let pool = c.pool.get()
+    let number = find(mut pool)
+    c.pool.set(pool)
+    number
+}
 
 /// Loads or stores a local.
-pub fn CodePtr.Local(c: CodePtr, op: u8, slot: i64) needs { rt.Go } {
-    if !c.reachable() { return }
-    if slot >= c.locals().len() { return c.problem(rt.Str.of("local $slot is not allocated")) }
+pub fn Code.local(mut c: Code, op: u8, slot: u64) needs { arena.Memory } {
+    if !c.reachable { return }
+    if slot >= c.locals.len() { return c.report(["local $slot is not allocated"]) }
     match op {
         21 | 22 | 23 | 24 | 25 => {
-            c.trace(traceUse, slot, rt.Slice.nil<LabelPtr>())
-            c.push(if op == 25 { c.locals().at(slot) } else { stack_type((jvm.effect_of(op) ?? { return }).pushes[0]) })
+            c.note(.Read(slot), [])
+            c.push(if op == 25 { c.locals.at(slot) } else { stack_type((jvm.effect_of(op) ?? { return }).pushes[0]) })
             c.with_slot(op, slot)
         }
         54 | 55 | 56 | 57 | 58 => {
-            c.trace(traceDef, slot, rt.Slice.nil<LabelPtr>())
+            c.note(.Write(slot), [])
             let _ = c.pop()
-            c.set_assigned(with_bit(c.assigned(), slot))
+            c.assigned.add(slot)
             c.with_slot(op, slot)
-            c.stored(slot)
+            c.start_name(slot)
         }
-        _ => c.wrong_opcode(rt.text("opcode %#x is not a load or store"), op)
+        _ => c.wrong_opcode(op, b" is not a load or store")
     }
 }
 
+/// The problem of an instruction that isn't what a function is for.
+priv fn Code.wrong_opcode(mut c: Code, op: u8, why: [u8]) needs { arena.Memory } {
+    let digits = b"0123456789abcdef"
+    let (first, last) = (digits[(op >> 4).to_u64()], digits[(op & 15).to_u64()])
+    c.report([b"opcode 0x", if op < 16 { [last] } else { [first, last] }, why])
+}
+
 /// Slots from 256 on need the prefix wide.
-priv fn CodePtr.with_slot(c: CodePtr, op: u8, slot: i64) needs { rt.Go } {
+priv fn Code.with_slot(mut c: Code, op: u8, slot: u64) needs { arena.Memory } {
+    let slot = slot.to_i64()
     if slot > 255 { c.emit([196, op, high(slot), low(slot)]) } else { c.emit([op, low(slot)]) }
 }
 
 /// Adds a number to an int in a local.
-pub fn CodePtr.Iinc(c: CodePtr, slot: i64, inc: i64) needs { rt.Go } {
-    if !c.reachable() { return }
-    c.trace(traceUseDef, slot, rt.Slice.nil<LabelPtr>())
-    if slot > 255 || inc < -128 || inc > 127 { c.emit([196, 132, high(slot), low(slot), high(inc), low(inc)]) } else { c.emit([132, low(slot), low(inc)]) }
+pub fn Code.increment(mut c: Code, slot: u64, by: i64) needs { arena.Memory } {
+    if !c.reachable { return }
+    c.note(.Change(slot), [])
+    let slot = slot.to_i64()
+    if slot > 255 || by < -128 || by > 127 { c.emit([196, 132, high(slot), low(slot), high(by), low(by)]) } else { c.emit([132, low(slot), low(by)]) }
 }
 
 /// Writes an instruction without operands.
-pub fn CodePtr.Op(c: CodePtr, op: u8) needs { rt.Go } {
-    if !c.reachable() { return }
-    c.set_buf(c.r#buf().push(op))
+pub fn Code.op(mut c: Code, op: u8) needs { arena.Memory } {
+    if !c.reachable { return }
+    c.bytes.push(op)
     match op {
         // aaload gives an element of the array.
         50 => {
             let _ = c.pop()
             let array = c.pop()
-            c.push(if array.tag == OBJECT && array.name.len() > 1 && array.name.at(0) == '[' { typeOf(array.name.from(1)) } else { Vtype { tag: NULL } })
+            c.push(if array is .Object(name) && name.len() > 1 && name.view()[0] == '[' { Type.of(name.part(1, name.len())) } else { .Null })
         }
         // pop2 takes one value if that has two slots.
         88 => { if c.pop().size() == 1 { let _ = c.pop() } }
         89 | 90 | 91 | 92 | 93 | 94 | 95 => {
-            let (stack, enough) = Permute(op, c.stack(), { t => t.size() })
-            if !enough { return c.underflow() }
+            let stack = permuted(op, c.stack.view()) ?? { return c.underflow() }
             let effect = jvm.effect_of(op) ?? { return }
-            c.set_stack(stack)
-            c.set_depth(c.depth() + jvm.slots_of(effect.pushes) - jvm.slots_of(effect.pops))
-            c.set_max(std.num.max(c.max(), c.depth()))
+            c.stack.truncate(0)
+            c.stack.append(stack)
+            c.deepen(c.depth + jvm.slots_of(effect.pushes).to_u64() - jvm.slots_of(effect.pops).to_u64())
         }
         // The returns with a value, and athrow.
         172 | 173 | 174 | 175 | 176 | 191 => {
-            c.traceEnd()
+            c.note_end()
             let _ = c.pop()
-            c.set_reachable(false)
+            c.reachable = false
         }
         177 => {
-            c.traceEnd()
-            c.set_reachable(false)
+            c.note_end()
+            c.reachable = false
         }
         _ => {
-            let effect = plain_effect(op) ?? { return c.wrong_opcode(rt.text("opcode %#x is not an instruction without operands"), op) }
-            c.popN(effect.pops.len().to_i64())
+            let effect = plain_effect(op) ?? { return c.wrong_opcode(op, b" is not an instruction without operands") }
+            c.pop_values(effect.pops.len())
             for t in effect.pushes { c.push(stack_type(t)) }
         }
     }
+}
+
+/// The stack after dup, one of its other forms or swap. None if it has too few values.
+priv fn permuted(op: u8, stack: [Type]) -> Option<Vec<Type>> {
+    let count = stack.len()
+    let wide = [false; 3]
+    for depth in 0u64..3 { if depth < count { wide[depth] = stack[count - 1 - depth].size() == 2 } }
+    let (taken, depths) = jvm.shuffle(op, wide)
+    if taken > count { return .None }
+    let changed = stack[0..count - taken].to_vec()
+    for depth in depths { changed.push(stack[count - 1 - (depth - '0').to_u64()]) }
+    .Some(changed)
 }
 
 /// The effect of an instruction that has no operand and doesn't use a local.
@@ -89,224 +117,200 @@ priv fn plain_effect(op: u8) -> Option<jvm.StackEffect> {
 }
 
 /// The type for a letter of an instruction's effect.
-priv fn stack_type(letter: u8) -> Vtype {
-    Vtype { tag: match letter {
-        'I' => INT
-        'F' => FLOAT
-        'D' => DOUBLE
-        'J' => LONG
-        _ => NULL
-    } }
+priv fn stack_type(letter: u8) -> Type {
+    match letter {
+        'I' => .Int
+        'F' => .Float
+        'D' => .Double
+        'J' => .Long
+        _ => .Null
+    }
 }
 
 /// Pops values until so many are left.
-pub fn CodePtr.PopTo(c: CodePtr, depth: i64) needs { rt.Go } { while c.reachable() && c.Depth() > depth { c.Op(if c.StackTop().size() == 2 { 88 } else { 87 }) } }
+pub fn Code.pop_to(mut c: Code, count: u64) needs { arena.Memory } { while c.reachable && c.stack.len() > count { c.op(if c.top().size() == 2 { 88 } else { 87 }) } }
 
-pub fn CodePtr.Iconst(c: CodePtr, v: i32) needs { rt.Go } {
-    if !c.reachable() { return }
-    let int = Vtype { tag: INT }
-    if v >= -1 && v <= 5 { c.Op((3 + v).to_u8()) } else if v >= -128 && v <= 127 {
+pub fn Code.int(mut c: Code, v: i32) needs { arena.Memory } {
+    if !c.reachable { return }
+    if v >= -1 && v <= 5 { c.op((3 + v).to_u8()) } else if v >= -128 && v <= 127 {
         c.emit([16, low(v.to_i64())])
-        c.push(int)
+        c.push(.Int)
     } else if v >= -32768 && v <= 32767 {
         c.emit([17, high(v.to_i64()), low(v.to_i64())])
-        c.push(int)
-    } else { c.ldc(c.pool().Int(v), int) }
+        c.push(.Int)
+    } else { c.load_constant(c.constant { p => p.int(v) }, .Int) }
 }
 
-pub fn CodePtr.Lconst(c: CodePtr, v: i64) needs { rt.Go } {
-    if v == 0 || v == 1 { return c.Op((9 + v).to_u8()) }
-    if !c.reachable() { return }
-    c.with_number(20, c.pool().Long(v))
-    c.push(Vtype { tag: LONG })
+pub fn Code.long(mut c: Code, v: i64) needs { arena.Memory } {
+    if v == 0 || v == 1 { return c.op((9 + v).to_u8()) }
+    if !c.reachable { return }
+    c.with_number(20, c.constant { p => p.long(v) })
+    c.push(.Long)
 }
 
 /// -0.0 has no short form.
-pub fn CodePtr.Fconst(c: CodePtr, v: f32) needs { rt.Go } {
-    if std.f32.to_bits(v) == 0 || v == 1.0 || v == 2.0 { return c.Op((11 + v.to_i64()).to_u8()) }
-    if c.reachable() { c.ldc(c.pool().Float(v), Vtype { tag: FLOAT }) }
+pub fn Code.float(mut c: Code, v: f32) needs { arena.Memory } {
+    if std.f32.to_bits(v) == 0 || v == 1.0 || v == 2.0 { return c.op((11 + v.to_i64()).to_u8()) }
+    if c.reachable { c.load_constant(c.constant { p => p.float(v) }, .Float) }
 }
 
-pub fn CodePtr.Dconst(c: CodePtr, v: f64) needs { rt.Go } {
-    if std.f64.to_bits(v) == 0 || v == 1.0 { return c.Op((14 + v.to_i64()).to_u8()) }
-    if !c.reachable() { return }
-    c.with_number(20, c.pool().Double(v))
-    c.push(Vtype { tag: DOUBLE })
+pub fn Code.double(mut c: Code, v: f64) needs { arena.Memory } {
+    if std.f64.to_bits(v) == 0 || v == 1.0 { return c.op((14 + v.to_i64()).to_u8()) }
+    if !c.reachable { return }
+    c.with_number(20, c.constant { p => p.double(v) })
+    c.push(.Double)
 }
 
 /// Pushes a text. One that is too long for a constant is put together from parts, as kotlinc
 /// does it.
-pub fn CodePtr.Sconst(c: CodePtr, s: rt.Str) needs { rt.Go } {
-    if !c.reachable() { return }
-    let text = ObjectType(rt.text("java/lang/String"))
-    if ModifiedUTF8Len(s) <= 65535 { return c.ldc(c.pool().String(s), text) }
-    let builder = rt.text("java/lang/StringBuilder")
-    c.New(builder)
-    c.Op(89)
-    c.Iconst(jvmstring.utf16_len(s.raw()).to_i32())
-    c.Invoke(183, builder, rt.text("<init>"), rt.text("(I)V"))
-    let parts = SplitString(s)
-    for i in 0..parts.len() {
-        c.ldc(c.pool().String(parts.at(i)), text)
-        c.Invoke(182, builder, rt.text("append"), rt.text("(Ljava/lang/String;)Ljava/lang/StringBuilder;"))
+pub fn Code.string(mut c: Code, text: [u8]) needs { arena.Memory } {
+    if !c.reachable { return }
+    let string = Type.known(b"java/lang/String")
+    if jvmstring.modified_len(text) <= 65535 { return c.load_constant(c.constant { p => p.string(text) }, string) }
+    let builder = b"java/lang/StringBuilder"
+    c.create(arena.Bytes.lasting(builder))
+    c.op(89)
+    c.int(jvmstring.utf16_len(text).to_i32())
+    c.invoke(183, builder, b"<init>", arena.Bytes.lasting(b"(I)V"))
+    let start = 0u64
+    for end in jvmstring.split_ends(text) {
+        c.load_constant(c.constant { p => p.string(text[start..end]) }, string)
+        c.invoke(182, builder, b"append", arena.Bytes.lasting(b"(Ljava/lang/String;)Ljava/lang/StringBuilder;"))
+        start = end
     }
-    c.Invoke(182, builder, rt.text("toString"), rt.text("()Ljava/lang/String;"))
+    c.invoke(182, builder, b"toString", arena.Bytes.lasting(b"()Ljava/lang/String;"))
 }
 
 /// Pushes the Class object of a class.
-pub fn CodePtr.LdcClass(c: CodePtr, name: rt.Str) needs { rt.Go } { if c.reachable() { c.ldc(c.pool().Class(name), ObjectType(rt.text("java/lang/Class"))) } }
+pub fn Code.class_object(mut c: Code, name: [u8]) needs { arena.Memory } {
+    if c.reachable { c.load_constant(c.constant { p => p.class(name) }, Type.known(b"java/lang/Class")) }
+}
 
-priv fn CodePtr.ldc(c: CodePtr, number: u16, t: Vtype) needs { rt.Go } {
+priv fn Code.load_constant(mut c: Code, number: u16, t: Type) needs { arena.Memory } {
     if number > 255 { c.with_number(19, number) } else { c.emit([18, low(number.to_i64())]) }
     c.push(t)
 }
 
 /// Reads or writes a field.
-pub fn CodePtr.FieldInsn(c: CodePtr, op: u8, owner: rt.Str, name: rt.Str, desc: rt.Str) needs { rt.Go } {
-    if !c.reachable() { return }
-    c.with_number(op, c.pool().Field(owner, name, desc))
+pub fn Code.field(mut c: Code, op: u8, owner: [u8], name: [u8], descriptor: arena.Bytes) needs { arena.Memory } {
+    if !c.reachable { return }
+    c.with_number(op, c.constant { p => p.field(owner, name, descriptor.view()) })
     match op {
-        178 => c.push(typeOf(desc))
-        179 => c.popN(1)
+        178 => c.push(Type.of(descriptor))
+        179 => c.pop_values(1)
         180 => {
-            c.popN(1)
-            c.push(typeOf(desc))
+            c.pop_values(1)
+            c.push(Type.of(descriptor))
         }
-        181 => c.popN(2)
+        181 => c.pop_values(2)
         _ => {}
     }
 }
 
 /// Calls a method of a class.
-pub fn CodePtr.Invoke(c: CodePtr, op: u8, owner: rt.Str, name: rt.Str, desc: rt.Str) needs { rt.Go } {
-    if !c.reachable() { return }
-    c.with_number(op, c.pool().Method(owner, name, desc))
-    c.call(op, name, desc)
+pub fn Code.invoke(mut c: Code, op: u8, owner: [u8], name: [u8], descriptor: arena.Bytes) needs { arena.Memory } {
+    if !c.reachable { return }
+    c.with_number(op, c.constant { p => p.method(owner, name, descriptor.view()) })
+    c.call(op, name, descriptor)
 }
 
-/// Calls an interface's own method, as super<I>.f() does.
-pub fn CodePtr.InvokeSpecialInterface(c: CodePtr, owner: rt.Str, name: rt.Str, desc: rt.Str) needs { rt.Go } {
-    if !c.reachable() { return }
-    c.with_number(183, c.pool().InterfaceMethod(owner, name, desc))
-    c.call(183, name, desc)
-}
-
-/// Calls a static method of an interface.
-pub fn CodePtr.InvokeStaticInterface(c: CodePtr, owner: rt.Str, name: rt.Str, desc: rt.Str) needs { rt.Go } {
-    if !c.reachable() { return }
-    c.with_number(184, c.pool().InterfaceMethod(owner, name, desc))
-    c.call(184, name, desc)
-}
-
-/// Calls a method of an interface.
-pub fn CodePtr.InvokeInterface(c: CodePtr, owner: rt.Str, name: rt.Str, desc: rt.Str) needs { rt.Go } {
-    if !c.reachable() { return }
-    let (_, slots, _) = scanDesc(desc)
-    c.with_number(185, c.pool().InterfaceMethod(owner, name, desc))
-    c.emit([low(slots + 1), 0])
-    c.call(185, name, desc)
+/// Calls a method of an interface with invokeinterface, invokestatic or, as super<I>.f() does,
+/// with invokespecial.
+pub fn Code.invoke_interface(mut c: Code, op: u8, owner: [u8], name: [u8], descriptor: arena.Bytes) needs { arena.Memory } {
+    if !c.reachable { return }
+    c.with_number(op, c.constant { p => p.interface_method(owner, name, descriptor.view()) })
+    if op == 185 { c.emit([low(CallShape.of(descriptor).slots.to_i64() + 1), 0]) }
+    c.call(op, name, descriptor)
 }
 
 /// Calls what a bootstrap method makes, given the call's descriptor.
-pub fn CodePtr.InvokeDynamic(c: CodePtr, bsm: u16, name: rt.Str, desc: rt.Str) needs { rt.Go } {
-    if !c.reachable() { return }
-    c.with_number(186, c.pool().InvokeDynamic(bsm, name, desc))
+pub fn Code.invoke_dynamic(mut c: Code, bootstrap: u16, name: [u8], descriptor: arena.Bytes) needs { arena.Memory } {
+    if !c.reachable { return }
+    c.with_number(186, c.constant { p => p.invoke_dynamic(bootstrap, name, descriptor.view()) })
     c.emit([0, 0])
-    c.call(186, name, desc)
+    c.call(186, name, descriptor)
 }
 
-/// Runs something once, right behind the next call: a suspend function's result is checked
-/// there. Nil cancels it.
-pub fn CodePtr.OnCall(c: CodePtr, r#fn: rt.Func) needs { rt.Go } { c.set_afterCall(r#fn) }
-
 /// Takes a call's receiver and arguments from the stack, and pushes its result.
-priv fn CodePtr.call(c: CodePtr, op: u8, name: rt.Str, desc: rt.Str) needs { rt.Go } {
-    let (count, _, result) = scanDesc(desc)
-    c.popN(count)
+priv fn Code.call(mut c: Code, op: u8, name: [u8], descriptor: arena.Bytes) needs { arena.Memory } {
+    let shape = CallShape.of(descriptor)
+    c.pop_values(shape.arguments)
     if op != 184 && op != 186 {
         let receiver = c.pop()
-        if op == 183 && name.is("<init>") { c.initialize(receiver) }
+        if op == 183 && name == b"<init>" { c.initialize(receiver) }
     }
-    if !result.is("V") { c.push(typeOf(result)) }
-    let after = c.afterCall()
-    if !after.is_nil() {
-        c.set_afterCall(rt.Func {})
-        gen.call(after)
-    }
+    if shape.result.view() != b"V" { c.push(Type.of(shape.result)) }
 }
 
 /// Gives all copies of an object their class as type, as its constructor was called.
-priv fn CodePtr.initialize(c: CodePtr, object: Vtype) needs { rt.Go } {
-    let now = match object.tag {
-        6 => ObjectType(c.class())
-        8 => ObjectType(object.name)
+priv fn Code.initialize(mut c: Code, object: Type) needs { arena.Memory } {
+    let now: Type = match object {
+        .UninitializedThis => .Object(c.class)
+        .Uninitialized { class, .. } => .Object(class)
         _ => { return }
     }
-    if object.tag == UNINITIALIZED_THIS { c.set_uninitThis(false) }
-    for values in [c.stack(), c.locals()] {
-        for i in 0..values.len() { if Vtype.same(values.at(i), object) { values.set(i, now) } }
+    if object is .UninitializedThis { c.uninitialized = false }
+    for values in [c.stack, c.locals] {
+        for i in 0..values.len() { if values.at(i) == object { values.set(i, now) } }
     }
 }
 
-pub fn CodePtr.New(c: CodePtr, class: rt.Str) needs { rt.Go } {
-    if !c.reachable() { return }
-    let at = c.Pos()
-    c.with_number(187, c.pool().Class(class))
-    c.push(UninitType(class, at))
+/// Makes an object, whose constructor has to be called next.
+pub fn Code.create(mut c: Code, class: arena.Bytes) needs { arena.Memory } {
+    if !c.reachable { return }
+    let at = c.position()
+    c.with_number(187, c.constant { p => p.class(class.view()) })
+    c.push(.Uninitialized { class: class, at: at })
 }
 
 /// Makes an array of a primitive type, given newarray's operand. The length is on the stack.
-pub fn CodePtr.NewArray(c: CodePtr, atype: u8) needs { rt.Go } {
-    if !c.reachable() { return }
-    c.emit([188, atype])
-    c.popN(1)
-    c.push(ObjectType(match atype {
-        4 => rt.text("[Z")
-        5 => rt.text("[C")
-        6 => rt.text("[F")
-        7 => rt.text("[D")
-        8 => rt.text("[B")
-        9 => rt.text("[S")
-        10 => rt.text("[I")
-        11 => rt.text("[J")
-        _ => rt.Str {}
+pub fn Code.primitive_array(mut c: Code, element: u8) needs { arena.Memory } {
+    if !c.reachable { return }
+    c.emit([188, element])
+    c.pop_values(1)
+    c.push(Type.known(match element {
+        4 => b"[Z"
+        5 => b"[C"
+        6 => b"[F"
+        7 => b"[D"
+        8 => b"[B"
+        9 => b"[S"
+        10 => b"[I"
+        11 => b"[J"
+        _ => b""
     }))
 }
 
 /// Makes an array for a class's instances or for arrays. The length is on the stack.
-pub fn CodePtr.ANewArray(c: CodePtr, class: rt.Str) needs { rt.Go } {
-    if !c.reachable() { return }
-    let element = c.visible(class)
-    c.with_number(189, c.pool().Class(element))
-    c.popN(1)
-    c.push(ObjectType(rt.text("[").concat(ObjectType(element).descriptor())))
+pub fn Code.array(mut c: Code, element: arena.Bytes) needs { arena.Memory } {
+    if !c.reachable { return }
+    c.with_number(189, c.constant { p => p.class(element.view()) })
+    c.pop_values(1)
+    c.push(.Object(joined([b"[", Type.Object(element).descriptor().view()])))
 }
 
 /// Makes an array of arrays, given its descriptor. The lengths of so many dimensions are on
 /// the stack.
-pub fn CodePtr.MultiANewArray(c: CodePtr, desc: rt.Str, dims: i64) needs { rt.Go } {
-    if !c.reachable() { return }
-    let array = c.visible(desc)
-    c.with_number(197, c.pool().Class(array))
-    c.emit([low(dims)])
-    c.popN(dims)
-    c.push(ObjectType(array))
+pub fn Code.arrays(mut c: Code, array: arena.Bytes, dimensions: u8) needs { arena.Memory } {
+    if !c.reachable { return }
+    c.with_number(197, c.constant { p => p.class(array.view()) })
+    c.emit([dimensions])
+    c.pop_values(dimensions.to_u64())
+    c.push(.Object(array))
 }
 
-/// Casts to a class or an array. There is no cast to a class that the code can't name.
-pub fn CodePtr.Checkcast(c: CodePtr, class: rt.Str) needs { rt.Go } {
-    if !c.reachable() { return }
-    let target = c.visible(class)
-    if !rt.Str.eq(target, class) && class.at(0) != '[' { return }
-    c.with_number(192, c.pool().Class(target))
-    c.popN(1)
-    c.push(ObjectType(target))
+/// Casts to a class or an array.
+pub fn Code.cast(mut c: Code, class: arena.Bytes) needs { arena.Memory } {
+    if !c.reachable { return }
+    c.with_number(192, c.constant { p => p.class(class.view()) })
+    c.pop_values(1)
+    c.push(.Object(class))
 }
 
 /// Replaces a reference by 1 if it's an instance of a class, or else by 0.
-pub fn CodePtr.InstanceOf(c: CodePtr, class: rt.Str) needs { rt.Go } {
-    if !c.reachable() { return }
-    c.with_number(193, c.pool().Class(class))
-    c.popN(1)
-    c.push(Vtype { tag: INT })
+pub fn Code.instance_of(mut c: Code, class: [u8]) needs { arena.Memory } {
+    if !c.reachable { return }
+    c.with_number(193, c.constant { p => p.class(class) })
+    c.pop_values(1)
+    c.push(.Int)
 }

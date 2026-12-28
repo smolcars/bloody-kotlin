@@ -1,0 +1,182 @@
+/// Local functions. Each is a private static method of the class around it, which takes what the function captures behind its receiver.
+namespace codegen
+
+/// The local function that `f` is, or nil.
+pub fn localOf(f: types.FunSymPtr) -> syntax.LocalFunPtr needs { arena.Memory } {
+    if !f.is_nil() && syntax.node(f.Decl()) is .LocalFun(local) { local } else { syntax.LocalFunPtr {} }
+}
+
+/// The method that this file has for a local function, with an empty name before it has one.
+pub fn GenPtr.localMethod(g: codegen.GenPtr, local: syntax.LocalFunPtr) -> LocalMethod needs { arena.Memory } { g.shared().localMethods().get(local) }
+
+/// The descriptor of that method. Code in another class can ask for it before the method is there.
+pub fn GenPtr.localDesc(g: codegen.GenPtr, local: syntax.LocalFunPtr) -> arena.Bytes needs { arena.Memory } {
+    let descriptor = g.localMethod(local).desc
+    if descriptor.is_empty() { g.local_descriptor(local) } else { descriptor }
+}
+
+/// The descriptor that it gets in the class that codegen writes: context parameters and the receiver come first.
+priv fn GenPtr.local_descriptor(g: codegen.GenPtr, local: syntax.LocalFunPtr) -> arena.Bytes needs { arena.Memory } {
+    let f = local.Decl().Sym()
+    lasting(["(", leadDesc(f).view(), g.frameDesc(local.Frame()).view(), sigDesc(f).view()[1..]])
+}
+
+/// Writes the method of a local function.
+pub fn GenPtr.localFun(g: codegen.GenPtr, local: syntax.LocalFunPtr) needs { arena.Memory } {
+    let (d, c, around) = (local.Decl(), g.cls(), g.prefix().view())
+    let f = d.Sym()
+    if around.ends_with("$$lambda") { around = around[0..around.len() - 7] }
+    let name = joined([around, "$$", d.Name().view()])
+    let number = g.next_number(joined([c.Name().view(), ".fun.", name]))
+    if number > 1 { name = joined([name, "$$", "${number - 2}"]) }
+    // Another copy of the object that it is in has other classes in it, so nothing of the last one stays. The body can call the function.
+    let method = LocalMethod { name: arena.Bytes.of(name), owner: c.Name(), desc: g.local_descriptor(local), within: g.thisClass() }
+    g.shared().localMethods().set(local, method)
+    // The methods of an interface can't be final.
+    let access = jvm.ACC_PRIVATE | jvm.ACC_STATIC | varargsFlag(f) | if g.inInterface() { 0u16 } else { jvm.ACC_FINAL }
+    if f.External() {
+        c.AddAbstractMethod(access | jvm.ACC_NATIVE, method.name, method.desc)
+        g.name_function(c.LastMethod(), f, d, f.Params().view(), frame_names(local.Frame()), [])
+    } else {
+        g.write_local_method(local, method, access)
+    }
+    // A composable function takes the masks itself.
+    if has_defaults(d.Params().view()) && (f.External() || !f.Composable()) { g.write_local_defaults(local, method) }
+}
+
+/// A generator for the code of such a method. Copies of an inline function also copy the lambdas in it.
+priv fn GenPtr.local_generator(g: codegen.GenPtr, lambda_prefix: arena.Bytes) -> codegen.GenPtr needs { arena.Memory } {
+    GenPtr.new_(Gen {
+        file: g.file(), cls: g.cls(), owner: g.owner(), shared: g.shared(), prefix: lambda_prefix, copied: g.copyStack(),
+        lam: LambdaCtxPtr.new_(LambdaCtx { slots: arena.Table.new<types.VarSymPtr, i64>(), fun: true }), noLines: g.noLines(), lines: g.lines().inLambda(),
+        publicInline: g.publicInline(), inCopy: g.inCopy(), lambdaReified: g.reifiedSubst(),
+    })
+}
+
+priv fn GenPtr.write_local_method(g: codegen.GenPtr, local: syntax.LocalFunPtr, method: LocalMethod, access: u16) needs { arena.Memory } {
+    let (d, c) = (local.Decl(), g.cls())
+    let (f, receiver) = (d.Sym(), d.RecvSym())
+    let own = g.local_generator(lasting([method.name.view(), "$$lambda"]))
+    own.begin(access, method.name.view(), method.desc.view())
+    g.sign_local(c.LastMethod(), local, method.desc.view())
+    composableMark(c.LastMethod(), f)
+    own.set_retType(f.Ret())
+    for p in f.Contexts().view() { own.take(p, paramDesc(p.Type())) }
+    if !receiver.is_nil() { own.take(receiver, desc(receiver.Type())) }
+    own.allocFrame(local.Frame(), own.lam())
+    own.allocDefaulted(f, f.Params())
+    if f.Composable() {
+        // As with kotlinc's plugin, it never restarts.
+        own.set_compose(own.composeParams(f, false))
+        if types.TakesMasks(f) { own.unboxDefaults(f.Params()) }
+    }
+    if f.Suspend() {
+        let completion = own.new_local("Lkotlin/coroutines/Continuation;")
+        own.name_local(completion, "$$completion")
+        let callee = Callee { by: if g.inInterface() { .StaticInterface } else { .Accessor }, owner: c.Name(), name: method.name, desc: method.desc }
+        own.suspendFun(d, method.name, method.desc, completion, ResumeCallPtr.new_(ResumeCall { callee: CalleePtr.new_(callee) }))
+    }
+    if d.Tailrec() {
+        // Behind the entry of the state machine, as in other functions. What the function captures stays the same.
+        own.set_tail(TailrecPtr.new_(Tailrec { fd: d, start: classfile.NewLabel() }))
+        own.code().Place(own.tail().start())
+    }
+    if !own.compose().is_nil() { own.composeStart(d) }
+    if d.Body().is_nil() {
+        own.line(syntax.StartPos(d.ExprBody()))
+        own.inferredAs(d.ExprBody(), f.Ret(), inferredRet(d))
+        own.ret(f.Ret())
+    } else {
+        own.block(d.Body(), types.UnitType, false)
+        if own.code().Reachable() {
+            own.line(d.Body().End())
+            own.ret(types.UnitType)
+        }
+    }
+    own.endSuspend()
+    own.check()
+}
+
+/// Writes the method for calls that omit arguments: `name$default` computes the default values and calls the function.
+priv fn GenPtr.write_local_defaults(g: codegen.GenPtr, local: syntax.LocalFunPtr, method: LocalMethod) needs { arena.Memory } {
+    let d = local.Decl()
+    let (f, receiver) = (d.Sym(), d.RecvSym())
+    let own = g.local_generator(lasting([method.name.view(), "$$default$$lambda"]))
+    // The methods of an interface are public or private.
+    let access = jvm.ACC_STATIC | jvm.ACC_SYNTHETIC | if g.inInterface() { jvm.ACC_PRIVATE } else { 0u16 }
+    own.begin(access, joined([method.name.view(), "$$default"]), omitting_descriptor(method.desc.view(), f).view())
+    own.set_retType(f.Ret())
+    for p in f.Contexts().view() { g.setSlot(p, own.new_local(paramDesc(p.Type()).view())) }
+    if !receiver.is_nil() { g.setSlot(receiver, own.new_local(desc(receiver.Type()).view())) }
+    own.allocFrame(local.Frame(), own.lam())
+    let continuation = own.fill_defaults(d.Params().view(), f.Params().view(), f.Contexts().len(), f.Suspend(), { => () })
+    own.load_receivers(f, receiver)
+    own.loadFrame(local.Frame())
+    for p in f.Params().view() { own.load(p.Type(), g.slot(p)) }
+    if continuation is .Some(slot) { own.local(jvm.ALOAD, slot) }
+    own.invokeLocal(method.name, method.desc)
+    // A suspend function returns an object.
+    own.return_as(jvm_result(method.desc.view()))
+    own.check()
+}
+
+/// Calls a static method of the class that codegen writes.
+pub fn GenPtr.invokeLocal(g: codegen.GenPtr, name: arena.Bytes, descriptor: arena.Bytes) needs { arena.Memory } {
+    let class = g.cls().Name().view()
+    if g.inInterface() { g.call_static_interface(class, name.view(), descriptor.view()) } else { g.call_static(class, name.view(), descriptor.view()) }
+}
+
+/// Writes a call of a local function.
+fn GenPtr.call_local(g: codegen.GenPtr, x: syntax.CallPtr, local: syntax.LocalFunPtr) needs { arena.Memory } {
+    let f = x.Sym()
+    if f.Ext() && syntax.node(x.Fun()) is .Member(m) {
+        if m.Safe() {
+            // With a null receiver, nothing of the call runs, not even its arguments.
+            return g.safeCall(m, f.Ret(), x.T(), { =>
+                g.coerceRecv(m.T(), f.Recv())
+                g.contextsUnder(x, f, f.Recv())
+                g.call_local_method(x, local)
+            })
+        }
+        g.contextArgs(x, f)
+        g.exprAs(m.X(), f.Recv())
+    } else {
+        g.contextArgs(x, f)
+    }
+    g.call_local_method(x, local)
+    g.coerce(f.Ret(), x.T())
+}
+
+/// Calls the method of a local function, whose context arguments and receiver are on the stack.
+priv fn GenPtr.call_local_method(g: codegen.GenPtr, x: syntax.CallPtr, local: syntax.LocalFunPtr) needs { arena.Memory } {
+    let (f, method) = (x.Sym(), g.localMethod(local))
+    g.load_local_frame(local, method.within)
+    let (name, descriptor) = (method.name, g.localDesc(local))
+    let mask = g.callArgs(x, f)
+    if mask.any() {
+        g.pushMask(mask, types.DefaultBits(f))
+        name = lasting([name.view(), "$$default"])
+        descriptor = omitting_descriptor(descriptor.view(), f)
+    }
+    // Other classes copy an inline function's code, but not that of the local functions in it. An object's class is copied as a whole.
+    let is_copied = g.publicInline() && (g.owner().is_nil() || !g.owner().Anonymous()) && (g.lam().is_nil() || !g.lam().fun())
+    if (is_copied || !method.owner.eq(g.cls().Name())) && !g.inInterface() {
+        g.call_accessor(Accessor { class: method.owner, name, descriptor, use: .CallStatic })
+    } else {
+        g.invokeLocal(name, descriptor)
+    }
+}
+
+/// Pushes what a local function captures. For code in an object expression, the function's `this`, of the class `within`, is what the object captured.
+priv fn GenPtr.load_local_frame(g: codegen.GenPtr, local: syntax.LocalFunPtr, within: types.ClassSymPtr) needs { arena.Memory } {
+    let frame = local.Frame()
+    if frame.This() && !within.is_nil() && within != g.thisClass() && !g.owner().is_nil() && syntax.node(g.owner().Decl()) is .ClassDecl(d) {
+        let outer = d.OuterThis()
+        if !outer.is_nil() && types.Type.same(outer.Type().NonNull(), within.This()) {
+            g.loadStorage(outer)
+            for v in frame.Captures().view() { g.loadStorage(v) }
+            return
+        }
+    }
+    g.loadFrame(frame)
+}

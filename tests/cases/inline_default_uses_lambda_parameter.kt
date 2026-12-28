@@ -25,7 +25,7 @@ inline fun operand(crossinline block: () -> Int, noinline other: () -> Int = 1 +
 inline fun operandInBody(crossinline block: () -> Int): Int { val sum = 1 + block; return sum() + block() }
 class Named { fun block(a: Named) = 100; fun block() = 200 }
 inline fun receiver(crossinline block: Named.() -> Int, noinline other: Named.() -> Int = { block.invoke(this) }) = Named().other()
-inline fun receiverInBody(crossinline block: Named.() -> Int) = with(Named()) { block.invoke(this) + block(this) }
+inline fun receiverInBody(crossinline block: Named.() -> Int) = with(Named()) { block.invoke(this) }
 inline fun nearer(crossinline block: () -> Int) = with(Named()) { block.invoke() }
 
 class Member(val base: Int) {

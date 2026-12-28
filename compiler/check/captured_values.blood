@@ -1,0 +1,103 @@
+/// Values whose type K2 captures from a projection, as `c.x` of a `C<*>` for a `val x: T`. This compiler approximates that type by its bound.
+namespace check
+
+priv fn without_checks(x: syntax.Node) -> syntax.Node needs { arena.Memory } {
+    let x = x
+    loop {
+        let (checked, is_checked) = syntax.CheckedPtr.narrow(x)
+        if !is_checked { return x }
+        x = checked.X()
+    }
+}
+
+/// Whether `x` reads a property of the program or a getter of a class whose type is a type parameter of the class that the receiver's type projects.
+fn reads_captured(x: syntax.Node) -> bool needs { arena.Memory } {
+    let (m, is_member) = syntax.MemberPtr.narrow(without_checks(x))
+    if !is_member { return false }
+    let (owner, t) = if !m.Prop().is_nil() && m.Prop().Kind() == .Prop {
+        (m.Prop().Owner(), m.Prop().Type())
+    } else if !m.Getter().is_nil() && !m.Getter().Ext() {
+        (m.Getter().Owner(), m.Getter().Ret())
+    } else { return false }
+    if owner.is_nil() || t.kind != .TypeParam { return false }
+    let i = owner.TypeParams().index_of(t.Param(), { a, b => a == b })
+    let receiver = syntax.node(m.X()).Type().NonNull()
+    if i < 0 || receiver.kind != .Class || receiver.class != owner || receiver.args.is_nil() || i >= receiver.args.Len() { return false }
+    let variance = receiver.args.Get(i).variance
+    variance == .Star || variance == .Out
+}
+
+/// Whether the type of `x` is a captured one, which isn't marked nullable even if its bound is, as it is here: `x` reads a property or calls a function whose declared type is a type parameter that a projection in the type of the receiver or
+/// of an argument replaces, `c.x` and `f(c)` of a `C<*>`. K2 approximates the projection of a type parameter declared `out`.
+/// shortcut: an argument whose own type this compiler approximates, the list of a `C<*>` with a `List<T>`, has no projection; give types a captured type if code needs more.
+pub fn CheckerPtr.capturedValue(c: check.CheckerPtr, x: syntax.Node) -> bool needs { arena.Memory } {
+    match syntax.node(without_checks(x)) {
+        .Ident(n) => !n.Member().is_nil() && c.capturedValue(n.Member().as_node())
+        .Member(n) => c.is_captured_member(n)
+        .Call(n) => c.is_captured_result(n)
+        .Unary(n) => c.is_captured_result(n.Call())
+        .Binary(n) => c.is_captured_result(n.Call())
+        .Index(n) => {
+            if !n.Call().is_nil() { return c.is_captured_result(n.Call()) }
+            let t = syntax.node(n.X()).Type().NonNull()
+            t.kind == .Class && t.class == types.ArrayClass.get() && !t.args.is_nil() && t.args.Get(0).variance != .Invariant
+        }
+        _ => false
+    }
+}
+
+priv fn CheckerPtr.is_captured_member(c: check.CheckerPtr, m: syntax.MemberPtr) -> bool needs { arena.Memory } {
+    if m.Safe() { return false }
+    if !m.Call().is_nil() { return c.is_captured_result(m.Call()) }
+    let property = m.Prop()
+    let receiver = syntax.node(m.X()).Type()
+    if !property.is_nil() && property.Kind() == .Prop { return !property.Owner().is_nil() && c.is_captured_from(property.Owner().This(), receiver, property.Type()) }
+    let getter = m.Getter()
+    !getter.is_nil() && c.is_captured_from(declared_receiver(getter), receiver, getter.Ret())
+}
+
+/// Whether the call `x`, which can be nil, has a captured type.
+priv fn CheckerPtr.is_captured_result(c: check.CheckerPtr, x: syntax.CallPtr) -> bool needs { arena.Memory } {
+    if x.is_nil() || x.Sym().is_nil() { return false }
+    let f = x.Sym()
+    let m = check.memberOf(x.Fun())
+    if !m.is_nil() {
+        if m.Safe() { return false }
+        if c.is_captured_from(declared_receiver(f), syntax.node(m.X()).Type(), f.Ret()) { return true }
+    }
+    for k in 0..x.Args().len() {
+        let i = if x.ArgMap().is_nil() { k } else { x.ArgMap().at(k) }
+        let a = x.Args().at(k)
+        if i < f.Params().len() && !a.is_nil() && c.is_captured_from(f.Params().at(i).Type(), syntax.node(a).Type(), f.Ret()) { return true }
+    }
+    false
+}
+
+/// The type that `f` declares its receiver with.
+priv fn declared_receiver(f: types.FunSymPtr) -> types.Type needs { arena.Memory } { if f.Ext() { f.Recv() } else if f.Owner().is_nil() { types.InvalidType } else { f.Owner().This() } }
+
+/// Whether `t` is a type parameter that isn't marked nullable. One of a Java declaration isn't.
+priv fn is_unmarked_parameter(t: types.Type) -> bool { t.kind == .TypeParam && (!t.is_nullable || t.is_platform) }
+
+/// Whether a projection in `given`, the type of a value that is passed for the type `declared`, replaces the type parameter `result`: the `*` of a `Box<*>` that is passed for a `Box<T>`.
+priv fn CheckerPtr.is_captured_from(c: check.CheckerPtr, declared: types.Type, given: types.Type, result: types.Type) -> bool needs { arena.Memory } {
+    let t = given.NonNull()
+    if t.kind == .TypeParam { t = t.Param().Bound().NonNull() }
+    if !is_unmarked_parameter(result) || declared.kind != .Class || declared.args.is_nil() || t.kind != .Class || t.args.is_nil() { return false }
+    // The type parameters of the value's class, as the declared class has them
+    let (own, is_found) = c.asSuper(t.class.This(), declared.class)
+    if !is_found || own.args.is_nil() { return false }
+    for i in 0..declared.args.Len() {
+        let a = declared.args.Get(i)
+        if a.variance != .Invariant || !is_unmarked_parameter(a.T) || a.T.Param() != result.Param() { continue }
+        // A function's `T` of a `List<T>`, which is `out`, only has the projection as a lower bound, and K2 approximates that.
+        let p = declared.class.TypeParams().at(i)
+        if p != result.Param() && p.Var() != .Invariant { continue }
+        let o = own.args.Get(i)
+        if o.variance != .Invariant || !is_unmarked_parameter(o.T) { continue }
+        let parameters = t.class.TypeParams()
+        let j = parameters.index_of(o.T.Param(), { a, b => a == b })
+        if j >= 0 && parameters.at(j).Var() == .Invariant && t.args.Get(j).variance != .Invariant { return true }
+    }
+    false
+}

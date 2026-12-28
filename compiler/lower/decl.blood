@@ -64,16 +64,16 @@ priv fn Lowerer.accessors_of_lost(mut l: Lowerer, n: psi.NodeRef) needs { rt.Go 
         try { l.accessor(property, part)? } catch { refused => l.note(refused) }
     }
     l.unchecked_setter(property)
-    if n.has(.PropertyDelegate) { syntax.CheckDelegated(property, l.reporter()) }
+    if n.has(.PropertyDelegate) { l.no_accessors(property) }
 }
 
 /// Checks the return type of a setter that the checker never sees, because its property is left out or delegated.
-/// shortcut: only the text of the type counts, not an alias of `Unit` or a class `kotlin.Unit` of the program, until the file
-/// keeps such a setter. The property has another error already.
-priv fn Lowerer.unchecked_setter(mut l: Lowerer, property: syntax.PropDeclPtr) needs { rt.Go } {
+/// shortcut: only the text of the type counts, not an alias of `Unit` or a class `kotlin.Unit` of the program, until the file keeps such a setter. The
+/// property has another error already.
+priv fn Lowerer.unchecked_setter(l: Lowerer, property: syntax.PropDeclPtr) needs { rt.Go } {
     if property.Setter().is_nil() || property.Setter().Ret().is_nil() { return }
-    let type_ = property.Setter().Ret()
-    if type_.Nullable() || type_.Args().len() > 0 || !(type_.Name().is("Unit") || type_.Name().is("kotlin.Unit")) {
+    let written = property.Setter().Ret()
+    if written.Nullable() || written.Args().len() > 0 || !(written.Name().is("Unit") || written.Name().is("kotlin.Unit")) {
         l.report(property.Setter().NameP(), "setter return type must be Unit")
     }
 }
@@ -177,7 +177,7 @@ pub fn Lowerer.dotted(l: Lowerer, n: psi.NodeRef) -> rt.Str needs { rt.Go } {
 
 priv fn Lowerer.top_level(mut l: Lowerer, n: psi.NodeRef) needs { rt.Go } fails { Refused } {
     let modifiers = l.modifiers(n.kid(.ModifierList))?
-    syntax.ParamOnly(modifiers, l.reporter())
+    l.only_on_parameters(modifiers)
     let made = match n.kind() {
         .Property => {
             let property = l.property(n, modifiers)?
@@ -314,7 +314,7 @@ pub fn Lowerer.property(mut l: Lowerer, n: psi.NodeRef, modifiers: syntax.Modifi
     }
     if n.has(.PropertyDelegate) {
         l.unchecked_setter(property)
-        syntax.CheckDelegated(property, l.reporter())
+        l.no_accessors(property)
     }
     property
 }
@@ -350,14 +350,77 @@ priv fn Lowerer.backing_field(mut l: Lowerer, property: syntax.PropDeclPtr, n: p
     property.set_BackingField(field)
 }
 
+/// Keeps in a property what is written on one of its accessors. An annotation without a target is one of the property's
+/// with the accessor as its target, like `@get:A`.
+priv fn note_accessor(property: syntax.PropDeclPtr, is_getter: bool, at: syntax.Pos, modifiers: syntax.Modifiers) needs { rt.Go } {
+    if property.AccessorP_Line() == 0 { property.set_AccessorP(at) }
+    if modifiers.Written.len() > 0 {
+        property.set_AccessorMods(property.AccessorMods().push(modifiers.Written))
+        property.set_AccessorSets(property.AccessorSets().push(!is_getter))
+    }
+    for i in 0..modifiers.Annotations.len() {
+        let annotation = modifiers.Annotations.at(i)
+        if annotation.Target.is_empty() {
+            annotation.Target = rt.text(if is_getter { "get" } else { "set" })
+            annotation.Accessor = true
+        } else {
+            annotation.OnAccessor = true
+        }
+        property.set_Annotations(property.Annotations().push(annotation))
+    }
+    if is_getter {
+        property.set_InlineGetter(modifiers.Inline)
+        return
+    }
+    property.set_InlineSetter(modifiers.Inline)
+    property.set_SetterVis(modifiers.Visibility)
+    for i in 0..modifiers.Written.len() {
+        let modifier = modifiers.Written.at(i)
+        let name = modifier.Name
+        if name.is("public") || name.is("private") || name.is("protected") || name.is("internal") { property.set_SetterVisP(modifier.P) }
+    }
+}
+
+/// Reports the accessors of a delegated property and drops them, so that the rest is checked as delegated.
+priv fn Lowerer.no_accessors(l: Lowerer, property: syntax.PropDeclPtr) needs { rt.Go } {
+    for accessor in [property.Getter(), property.Setter()] {
+        if accessor.is_nil() { continue }
+        l.report(accessor.P(), "delegated property cannot have accessors with non-default implementations")
+        l.no_field(accessor)
+    }
+    property.set_Getter(syntax.FunDeclPtr {})
+    property.set_Setter(syntax.FunDeclPtr {})
+}
+
+/// Reports every `field` in an accessor of a delegated property. kotlinc resolves the body, but there is no field.
+priv fn Lowerer.no_field(l: Lowerer, accessor: syntax.FunDeclPtr) needs { rt.Go } {
+    for i in 0..accessor.Params().len() {
+        if accessor.Params().at(i).Name().is("field") { return }
+    }
+    let reports = l.reports
+    for body in [accessor.Body().as_node(), accessor.ExprBody()] {
+        syntax.Inspect(body, { n =>
+            match syntax.node(n) {
+                // These may declare a `field` of their own.
+                .Lambda(_) | .LocalFun(_) | .LocalClass(_) | .ObjectExpr(_) => false
+                .Ident(name) => {
+                    if name.Name().is("field") { reports.add(name.P(), rt.text("unresolved reference: field")) }
+                    true
+                }
+                _ => true
+            }
+        })
+    }
+}
+
 priv fn Lowerer.accessor(mut l: Lowerer, property: syntax.PropDeclPtr, n: psi.NodeRef) needs { rt.Go } fails { Refused } {
-    let modifiers = l.modifiers(n.kid(.ModifierList))?
+    let modifiers = l.without_contexts(l.modifiers(n.kid(.ModifierList))?, "property accessors")
     let is_getter = n.has(.GetKeyword)
     let keyword = if is_getter { n.kid(.GetKeyword) } else { n.kid(.SetKeyword) }
     let name = rt.text(if is_getter { "get" } else { "set" })
     let at = l.position(keyword)
-    let reporter = l.reporter()
-    modifiers = changed(modifiers, { m => syntax.AccessorMods(property, name, at, m, reporter) })
+    if !is_getter && !property.Mutable() { l.report(at, "a 'val'-property cannot have a setter") }
+    note_accessor(property, is_getter, at, modifiers)
     if !n.has(.ValueParameterList) {
         if n.has(.Block) || n.has(.Eq) { fail l.refused_word(keyword.next_kid(), "unexpected %s", keyword.next_kid().Text()) }
         if modifiers.External {
@@ -418,6 +481,21 @@ priv fn Lowerer.setter_parameter(mut l: Lowerer, list: psi.NodeRef) -> syntax.Pa
     parameter
 }
 
+/// The modifiers of `inline class C`, the old way to write a value class. kotlinc annotates both with `@JvmInline`, also
+/// Kotlin 2.5's `inline value class` (ExplicitInlineValueClassesSyntax).
+priv fn of_inline_class(modifiers: syntax.Modifiers, keyword: syntax.Pos) -> syntax.Modifiers needs { rt.Go } {
+    let made = modifiers
+    if !made.JvmInline {
+        made.Annotations = made.Annotations.push(syntax.Annotation { P: keyword, Name: rt.text("kotlin.jvm.JvmInline"), Implicit: true })
+    }
+    // `JvmInline` still says whether a value class has the annotation in the source.
+    if !made.Value {
+        made.Value = true
+        made.JvmInline = true
+    }
+    made
+}
+
 /// A class, an interface or an object.
 pub fn Lowerer.class(mut l: Lowerer, n: psi.NodeRef, modifiers: syntax.Modifiers) -> syntax.ClassDeclPtr needs { rt.Go } fails { Refused } {
     let keyword = n.first_kid()
@@ -431,7 +509,7 @@ pub fn Lowerer.class(mut l: Lowerer, n: psi.NodeRef, modifiers: syntax.Modifiers
         if n.has(.ErrorElement) { l.report_syntax(n.kid(.ErrorElement)) }
     }
     let modifiers = modifiers
-    if is_class && modifiers.Inline { modifiers = changed(modifiers, { place => syntax.InlineClass(place, at) }) }
+    if is_class && modifiers.Inline { modifiers = of_inline_class(modifiers, at) }
     // As in kotlinc, `enum annotation class` is an enum class. The checks of modifiers report `annotation`.
     if modifiers.Enum && (is_class || !keyword.Valid()) { modifiers.Annotation = false }
     let class = syntax.ClassDeclPtr.new_(syntax.ClassDecl { Modifiers: modifiers, P: at, Interface: keyword.kind() == .InterfaceKeyword, Object: is_object })
@@ -618,7 +696,7 @@ priv fn Lowerer.kept_member(mut l: Lowerer, class: syntax.ClassDeclPtr, n: psi.N
 
 priv fn Lowerer.member(mut l: Lowerer, class: syntax.ClassDeclPtr, n: psi.NodeRef) needs { rt.Go } fails { Refused } {
     let modifiers = l.modifiers(n.kid(.ModifierList))?
-    syntax.ParamOnly(modifiers, l.reporter())
+    l.only_on_parameters(modifiers)
     let made = match n.kind() {
         .Property => {
             let property = l.property(n, modifiers)?
@@ -642,7 +720,12 @@ priv fn Lowerer.member(mut l: Lowerer, class: syntax.ClassDeclPtr, n: psi.NodeRe
 
 /// `init { ... }`
 priv fn Lowerer.initializer(mut l: Lowerer, n: psi.NodeRef, modifiers: syntax.Modifiers) -> syntax.InitBlockPtr needs { rt.Go } fails { Refused } {
-    syntax.NoInitModifiers(modifiers, l.reporter())
+    for i in 0..modifiers.Written.len() {
+        let modifier = modifiers.Written.at(i)
+        // `only_on_parameters` reports this one.
+        if modifier.Name.is("vararg") { continue }
+        l.report_word(modifier.P, "modifier '%s' is not applicable to 'initializer'", modifier.Name)
+    }
     if !n.has(.Block) { fail l.refused_at(l.end(n), "expected '{'") }
     let body = l.block(n.kid(.Block))?
     let initializer = syntax.InitBlockPtr.new_(syntax.InitBlock { P: l.position(n.kid(.InitKeyword)), Body: body, Annotations: modifiers.Annotations })
@@ -737,7 +820,7 @@ pub fn Lowerer.parameters(mut l: Lowerer, n: psi.NodeRef, owner: str) -> rt.Slic
         if node.kind() != .ValueParameter { continue }
         let modifiers = l.without_contexts(l.modifiers(node.kid(.ModifierList))?, "value parameters")
         for keyword in node.kids() {
-            if keyword.kind() is .ValKeyword | .VarKeyword { syntax.ValOnParam(keyword.Text(), rt.text(owner), l.position(keyword), l.reporter()) }
+            l.no_val_or_var(keyword, owner)
         }
         let name = node.kid(.Identifier)
         if !name.Valid() && l.recovering && has_nothing(node) {

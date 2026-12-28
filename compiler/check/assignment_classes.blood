@@ -1,0 +1,191 @@
+/// Walks the code of classes: the constructor of the class that is checked, and the objects and local classes in the code around it.
+namespace check
+
+/// Walks the code of an object expression. Its initializers and `init` blocks run where it is, and its functions later.
+fn AssignmentWalk.object(mut w: AssignmentWalk, d: syntax.ClassDeclPtr, mut flow: checks.Flow) needs { rt.Go } {
+    if d.is_nil() { return }
+    w.supertypes(d, mut flow)
+    for i in 0..d.Members().len() {
+        match syntax.node(d.Members().at(i)) {
+            .PropDecl(p) => { if p.Getter().is_nil() { w.expression(p.Init(), mut flow) } }
+            .InitBlock(b) => { w.block(b.Body(), mut flow) }
+            _ => {}
+        }
+    }
+    w.members_of(d, flow, false)
+}
+
+/// Walks the functions and accessors of a local class or an object, which may run at any time, and with `is_all` also the code of its
+/// constructors. What they assign isn't assigned after it.
+fn AssignmentWalk.members_of(mut w: AssignmentWalk, d: syntax.ClassDeclPtr, flow: checks.Flow, is_all: bool) needs { rt.Go } {
+    if d.is_nil() { return }
+    w.lambdas += 1
+    w.classes += 1
+    for i in 0..d.Members().len() {
+        match syntax.node(d.Members().at(i)) {
+            .FunDecl(f) => { w.member_function(f, flow) }
+            .PropDecl(p) => {
+                w.member_function(p.Getter(), flow)
+                w.member_function(p.Setter(), flow)
+                if is_all {
+                    let inner = flow.clone()
+                    w.expression(p.Init(), mut inner)
+                }
+            }
+            .InitBlock(b) => { if is_all { w.member_block(b.Body(), flow) } }
+            .SecondaryCtor(s) => { if is_all { w.member_block(s.Body(), flow) } }
+            _ => {}
+        }
+    }
+    w.classes -= 1
+    w.lambdas -= 1
+}
+
+priv fn AssignmentWalk.member_function(mut w: AssignmentWalk, f: syntax.FunDeclPtr, flow: checks.Flow) needs { rt.Go } {
+    if f.is_nil() { return }
+    let inner = flow.clone()
+    w.body(f, mut inner)
+}
+
+priv fn AssignmentWalk.member_block(mut w: AssignmentWalk, b: syntax.BlockPtr, flow: checks.Flow) needs { rt.Go } {
+    let inner = flow.clone()
+    w.block(b, mut inner)
+}
+
+/// Walks the delegates of a class and then the arguments for its superclass.
+fn AssignmentWalk.supertypes(mut w: AssignmentWalk, d: syntax.ClassDeclPtr, mut flow: checks.Flow) needs { rt.Go } {
+    let call = d.SuperCall()
+    for i in 0..d.Supers().len() {
+        let supertype = d.Supers().at(i)
+        if call.is_nil() { call = supertype.Call() }
+        w.in_delegate = true
+        w.expression(supertype.Delegate(), mut flow)
+        w.in_delegate = false
+    }
+    if call.is_nil() { return }
+    w.in_object_super = d.Object()
+    for i in 0..call.Args().len() { w.expression(call.Args().at(i), mut flow) }
+    w.in_object_super = false
+}
+
+/// Notes what the constructor code of `d` can't use yet of its enum class, and walks the arguments of the entries without a body, which
+/// run first. The code of an entry with a body is walked with its own class.
+fn AssignmentWalk.enter_enum(mut w: AssignmentWalk, d: syntax.ClassDeclPtr) needs { rt.Go } {
+    let class = d.Sym()
+    let entries = d.Entries()
+    if entries.len() == 0 {
+        if !d.EnumEntry() || class.Super().is_nil() { return }
+        w.companion = class.Super().Companion()
+        w.entries = entries_from(class.Super(), d.Name())
+        return
+    }
+    w.companion = class.Companion()
+    let flow = checks.Flow.start()
+    for i in 0..entries.len() {
+        let entry = entries.at(i)
+        if entry.Call().is_nil() || !entry.Body().is_nil() { continue }
+        w.entries = entries_from(class, entry.Name())
+        for k in 0..entry.Call().Args().len() { w.expression(entry.Call().Args().at(k), mut flow) }
+    }
+    w.entries = entries_from(class, rt.Str.empty())
+}
+
+/// The entries of the enum `class` from the one with this name on, or all if it is empty.
+priv fn entries_from(class: types.ClassSymPtr, name: rt.Str) -> rt.Map<types.VarSymPtr, bool> needs { rt.Go } {
+    let names = class.Entries()
+    let start = if name.is_empty() { 0 } else { names.find_index({ entry => entry.eq(name) }) }
+    let found = rt.Map.make<types.VarSymPtr, bool>(0)
+    if start < 0 { return found }
+    for i in start..names.len() {
+        let entry = class.Fields().get(names.at(i))
+        if !entry.is_nil() { found.set(entry, true) }
+    }
+    found
+}
+
+/// What the secondary constructors of a class without a primary one have assigned at their ends.
+priv struct ConstructorEnds {
+    constructors: rt.Slice<syntax.SecondaryCtorPtr>
+    /// Where the initializers of the class end.
+    start: checks.Flow
+    is_known: Vec<bool>
+    /// None for a constructor that never ends, or one whose end isn't known.
+    found: Vec<Option<checks.Flow>>
+}
+
+/// Walks the secondary constructors of a class without a primary one, after its initializers, and notes the properties that they don't
+/// assign.
+fn AssignmentWalk.secondary_constructors(mut w: AssignmentWalk, all: rt.Slice<syntax.SecondaryCtorPtr>, start: checks.Flow) needs { rt.Go } {
+    let ends = ConstructorEnds { constructors: all, start: start.clone(), is_known: [false for _ in 0..all.len()], found: [.None for _ in 0..all.len()] }
+    for i in 0..all.len() {
+        let constructor = all.at(i)
+        let is_circular = !reaches_superclass(all, i)
+        let assigns_nothing = constructor.Body().is_nil() && !constructor.ToThis()
+        // kotlinc doesn't judge constructors whose `this(...)` doesn't resolve.
+        if assigns_nothing || is_circular && (constructor.Body().is_nil() || is_unresolved(constructor)) { w.note_missing(checks.Flow.start(), true) }
+        let .Some(end) = w.end_of(mut ends, i) else { continue }
+        if !constructor.ToThis() && !constructor.Body().is_nil() {
+            w.note_missing(end, false)
+        } else if is_circular {
+            // `lateinit` is unnecessary only if each of the constructors that call each other assigns the property itself.
+            w.note_missing(end, true)
+        }
+    }
+}
+
+/// Notes the properties that aren't assigned at the end of a constructor, or only the `lateinit` ones.
+fn AssignmentWalk.note_missing(mut w: AssignmentWalk, end: checks.Flow, only_lateinit: bool) {
+    for i in 0..w.variables.len() { if !end.is_assigned(i) && (!only_lateinit || w.variables[i].is_lateinit) { w.variables[i].is_missing = true } }
+}
+
+/// What is assigned where constructor `i` ends, or none if it never does. One that calls `this(...)` starts where the called one ends, so a
+/// `val` that both assign is assigned again.
+priv fn AssignmentWalk.end_of(mut w: AssignmentWalk, mut ends: ConstructorEnds, i: i64) -> Option<checks.Flow> needs { rt.Go } {
+    let number = i.to_u64()
+    if ends.is_known[number] { return ends.found[number].clone() }
+    ends.is_known[number] = true
+    let constructor = ends.constructors.at(i)
+    let flow = ends.start.clone()
+    if constructor.ToThis() {
+        let called = called_by(ends.constructors, constructor)
+        if called < 0 { return .None }
+        // As kotlinc judges them, those that call each other start where the initializers end.
+        if reaches_superclass(ends.constructors, i) {
+            let .Some(end) = w.end_of(mut ends, called) else { return .None }
+            flow = end
+        }
+    }
+    if !constructor.Body().is_nil() {
+        w.in_constructor = true
+        w.returns = []
+        w.block(constructor.Body(), mut flow)
+        w.in_constructor = false
+        let paths = w.returns.clone()
+        paths.push(flow.clone())
+        flow = checks.meet(paths)
+    }
+    if flow.is_dead { return .None }
+    ends.found[number] = .Some(flow.clone())
+    .Some(flow)
+}
+
+/// Whether the constructor `start` calls the superclass's, itself or through others.
+priv fn reaches_superclass(all: rt.Slice<syntax.SecondaryCtorPtr>, start: i64) -> bool needs { rt.Go } {
+    let i = start
+    for _ in 0..all.len() {
+        if !all.at(i).ToThis() { return true }
+        i = called_by(all, all.at(i))
+        if i < 0 { return false }
+    }
+    // They call each other.
+    false
+}
+
+/// The number of the constructor that this one calls with `this(...)`, or -1.
+priv fn called_by(all: rt.Slice<syntax.SecondaryCtorPtr>, constructor: syntax.SecondaryCtorPtr) -> i64 needs { rt.Go } {
+    if is_unresolved(constructor) { return -1 }
+    let called = constructor.Delegation().Sym()
+    all.find_index({ other => other.Sym() == called })
+}
+
+priv fn is_unresolved(constructor: syntax.SecondaryCtorPtr) -> bool needs { rt.Go } { constructor.Delegation().is_nil() || constructor.Delegation().Sym().is_nil() }

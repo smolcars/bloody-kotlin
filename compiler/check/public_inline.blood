@@ -1,0 +1,223 @@
+/// What a public API inline function must not use. The errors are in `checks/public_inline.blood`.
+namespace check
+
+/// The checks of an inline function that is public API: public or protected, in a public class. Its copies are compiled into other code, which can't use the
+/// private and internal declarations that the body could. `@PublishedApi internal` ones can be used.
+@derive(Copy)
+struct PublicInline {
+    c: check.CheckerPtr
+    function: syntax.FunDeclPtr
+}
+
+pub fn CheckerPtr.publicInline(c: check.CheckerPtr, d: syntax.FunDeclPtr, cls: types.ClassSymPtr) needs { rt.Go } {
+    // Not a member of a local class or of an object expression either
+    if !check.publicAPIInline(d, cls) { return }
+    let checked = PublicInline { c: c, function: d }
+    let seen: Vec<(syntax.Pos, types.FunSymPtr)> = []
+    check.inspectInline(d, { n => checked.node(n, mut seen) })
+}
+
+/// Checks what a node uses. Returns whether to look at what is in it. `seen` has the calls that were checked: the tree has some twice, as `o[i]` of `o[i] += v`.
+priv fn PublicInline.node(p: PublicInline, n: syntax.Node, mut seen: Vec<(syntax.Pos, types.FunSymPtr)>) -> bool needs { rt.Go } {
+    match syntax.node(n) {
+        .ObjectExpr(object) => {
+            // Its class is copied too.
+            p.object(object.Decl(), mut seen)
+            return false
+        }
+        .Assign(assignment) => p.function(syntax.node(assignment.Target()).Pos(), package_private_setter(assignment.Target()), mut seen)
+        .Destructure(entries) => p.components(entries)
+        .Ident(name) => {
+            // A name that is a member of an implicit receiver
+            if !name.Member().is_nil() { let _ = p.node(name.Member().as_node(), mut seen) } else { p.name(name, mut seen) }
+            if !name.Object().is_nil() { p.companion(name.P(), name.Name(), name.Object()) }
+        }
+        .Member(member) => {
+            if !member.Object().is_nil() { p.companion(member.P(), member.Name(), member.Object()) }
+            p.member(member, mut seen)
+        }
+        .Call(call) => {
+            if !call.Ctor().is_nil() { p.constructor(call, mut seen) } else { p.function(call.P(), call.Sym(), mut seen) }
+        }
+        // The calls of operators, which the tree keeps beside the expressions: at the operator, as kotlinc
+        .Binary(binary) => p.call(binary.P(), binary.Call(), mut seen)
+        .Unary(unary) => {
+            p.call(unary.P(), unary.Call(), mut seen)
+            if unary.Op() == syntax.INC || unary.Op() == syntax.DEC { p.function(unary.P(), package_private_setter(unary.X()), mut seen) }
+        }
+        .Index(index) => p.call(syntax.StartPos(n), index.Call(), mut seen)
+        .For(loop_) => {
+            for f in [loop_.Iter(), loop_.HasNext(), loop_.Next()] { p.function(syntax.node(loop_.Range()).Pos(), f, mut seen) }
+        }
+        .VarStmt(variable) => {
+            if !variable.Delegate().is_nil() {
+                for call in [variable.Get(), variable.Set()] { p.call(syntax.node(variable.Delegate()).Pos(), call, mut seen) }
+            }
+        }
+        .When(choice) => {
+            for i in 0..choice.Branches().len() {
+                let conditions = choice.Branches().at(i).Conds()
+                for j in 0..conditions.len() {
+                    if !conditions.at(j).Call.is_nil() { p.call(syntax.node(conditions.at(j).X).Pos(), conditions.at(j).Call, mut seen) }
+                }
+            }
+        }
+        _ => {}
+    }
+    true
+}
+
+/// A closure can't call the function that it is in.
+priv fn PublicInline.object(p: PublicInline, d: syntax.ClassDeclPtr, mut seen: Vec<(syntax.Pos, types.FunSymPtr)>) needs { rt.Go } {
+    syntax.InspectClass(d, { n => p.node(n, mut seen) })
+}
+
+priv fn PublicInline.name(p: PublicInline, name: syntax.IdentPtr, mut seen: Vec<(syntax.Pos, types.FunSymPtr)>) needs { rt.Go } {
+    if !name.Getter().is_nil() && name.Getter().PackagePrivate() {
+        p.function(name.P(), name.Getter(), mut seen)
+        return
+    }
+    let v = name.Sym()
+    if !v.is_nil() && (is_property(v) || v.PackagePrivate()) { p.property(name.P(), v) }
+}
+
+priv fn PublicInline.member(p: PublicInline, member: syntax.MemberPtr, mut seen: Vec<(syntax.Pos, types.FunSymPtr)>) needs { rt.Go } {
+    let v = member.Prop()
+    let getter = member.Getter()
+    if !v.is_nil() && is_property(v) {
+        p.property(member.P(), v)
+    } else if !member.Field().is_nil() && member.Field().PackagePrivate() {
+        p.property(member.P(), member.Field())
+    } else if v.is_nil() && !getter.is_nil() {
+        if getter.PackagePrivate() { p.function(member.P(), getter, mut seen) }
+        let extension = extension_property(getter, p.c.file().Decls())
+        if !extension.is_nil() && !extension.Sym().is_nil() { p.property(member.P(), extension.Sym()) }
+    }
+}
+
+/// The checks of a call that the tree may have none of
+priv fn PublicInline.call(p: PublicInline, at: syntax.Pos, call: syntax.CallPtr, mut seen: Vec<(syntax.Pos, types.FunSymPtr)>) needs { rt.Go } {
+    if !call.is_nil() { p.function(at, call.Sym(), mut seen) }
+}
+
+priv fn PublicInline.refuse(p: PublicInline, at: syntax.Pos, use: checks.InlinedUse, name: rt.Str, is_inline: bool) needs { rt.Go } {
+    p.c.refuse(at, use.error(is_inline), [bridge.text(name)])
+}
+
+/// Refuses the use of a private or internal declaration with the modifiers `m`, or nil for one of another file. Returns whether it did.
+priv fn PublicInline.refuse_hidden(p: PublicInline, at: syntax.Pos, use: checks.InlinedUse, name: rt.Str, m: syntax.ModifiersPtr, is_inline: bool) -> bool needs { rt.Go } {
+    if m.is_nil() || !m.PublishedAPI().is_nil() || m.Visibility() != syntax.Private && m.Visibility() != syntax.Internal { return false }
+    p.refuse(at, use, name, is_inline)
+    true
+}
+
+/// Checks a call of `f`, or of nothing: it mustn't be private or internal, nor a member of a class that isn't public API.
+priv fn PublicInline.function(p: PublicInline, at: syntax.Pos, f: types.FunSymPtr, mut seen: Vec<(syntax.Pos, types.FunSymPtr)>) needs { rt.Go } {
+    if f.is_nil() { return }
+    if f.PackagePrivate() {
+        // Of a Java class. Also a constructor or a property's accessor.
+        if f.Name().is("<init>") { p.refuse(at, .Constructor, f.Owner().DisplayName(), false) } else { p.refuse(at, .Function, f.Name(), false) }
+        return
+    }
+    let .FunDecl(d) = syntax.node(f.Decl()) else { return }
+    if d == p.function || is_member_of_local_class(f.Owner()) || seen.any({ call => call.1 == f && syntax.Pos.same(call.0, at) }) { return }
+    seen.push((at, f))
+    if p.refuse_hidden(at, .Function, f.Name(), syntax.ModifiersPtr { h: d.h }, d.Inline()) { return }
+    if is_in_hidden_class(f.Owner()) { p.refuse(at, .Function, f.Name(), d.Inline()) }
+}
+
+/// Checks a use of the property or Java field `v` in the same way.
+priv fn PublicInline.property(p: PublicInline, at: syntax.Pos, v: types.VarSymPtr) needs { rt.Go } {
+    if is_member_of_local_class(v.Owner()) { return }
+    if v.PackagePrivate() {
+        p.refuse(at, .Field, v.Name(), false)
+        return
+    }
+    let m = match syntax.node(v.Decl()) {
+        .PropDecl(d) => syntax.ModifiersPtr { h: d.h }
+        .CtorParam(d) => syntax.ModifiersPtr { h: d.h }
+        _ => syntax.ModifiersPtr {}
+    }
+    let is_inline = !m.is_nil() && m.Inline()
+    let has_inline_accessor = if syntax.node(v.Decl()) is .PropDecl(d) { d.InlineGetter() || d.InlineSetter() } else { false }
+    let _ = p.refuse_hidden(at, .Property, v.Name(), m, is_inline || has_inline_accessor)
+    if !v.Owner().is_nil() && !p.c.hasErrorAt(at, rt.text("public-API inline")) && is_in_hidden_class(v.Owner()) { p.refuse(at, .Property, v.Name(), is_inline) }
+}
+
+/// Other modules can't construct a class that isn't public API, nor call a private or internal constructor.
+priv fn PublicInline.constructor(p: PublicInline, call: syntax.CallPtr, mut seen: Vec<(syntax.Pos, types.FunSymPtr)>) needs { rt.Go } {
+    let f = call.Sym()
+    if f.is_nil() { return }
+    if f.PackagePrivate() {
+        p.function(call.P(), f, mut seen)
+        return
+    }
+    let class = call.Ctor()
+    let .ClassDecl(d) = syntax.node(class.Decl()) else { return }
+    if check.localType(types.ClassType(class)) { return }
+    if !check.publicAPIClass(class) {
+        p.refuse(call.P(), .Class, class.DisplayName(), false)
+    } else if !f.Decl().is_nil() && !d.Enum() {
+        let m = match syntax.node(f.Decl()) {
+            .ClassDecl(primary) => syntax.ModifiersPtr { h: syntax.ClassDecl_CtorMods.embedded(primary.h) }
+            .SecondaryCtor(secondary) => syntax.ModifiersPtr { h: secondary.h }
+            _ => syntax.ModifiersPtr {}
+        }
+        let _ = p.refuse_hidden(call.P(), .Constructor, d.Name(), m, false)
+    }
+}
+
+/// Checks the name `name` that stands for the object `class` as a value: a companion object that isn't public API, named as itself or by its class
+/// (`Companion`, `C3`, or `C3TA` with `typealias C3TA = C3`), as kotlinc's FirInlineBodyResolvedQualifierChecker does. A type alias of the companion object itself
+/// isn't checked.
+priv fn PublicInline.companion(p: PublicInline, at: syntax.Pos, name: rt.Str, class: types.ClassSymPtr) needs { rt.Go } {
+    let outer = class.Outer()
+    if outer.is_nil() || outer.Companion() != class || check.publicAPIClass(class) || !(syntax.node(class.Decl()) is .ClassDecl(_)) { return }
+    if !name.eq(check.simpleName(class)) && !name.eq(check.simpleName(outer)) && p.c.findClass(name) != outer { return }
+    p.refuse(at, .Companion, check.simpleName(class), false)
+}
+
+/// Checks the `componentN` of a data class that a destructuring calls, for `_` too: one of a private or internal property, which `@PublishedApi` doesn't publish.
+priv fn PublicInline.components(p: PublicInline, d: syntax.DestructurePtr) needs { rt.Go } {
+    if d.Form().NameBased() || d.Stmts().len() == 0 || d.Stmts().at(0).Sym().is_nil() { return }
+    let class = p.c.classOf(d.Stmts().at(0).Sym().Type())
+    if class.is_nil() || check.localType(types.ClassType(class)) || !(syntax.node(class.Decl()) is .ClassDecl(_)) { return }
+    for i in 0..d.Names().len() {
+        let functions = class.Methods().get(rt.text("component").concat(rt.Str.from_i64(i + 1)))
+        for j in 0..functions.len() {
+            let f = functions.at(j)
+            let is_generated = f.Decl().is_nil() && f.Owner() == class && f.Params().len() == 0
+            if is_generated && (f.Private() || !f.Module().is("")) { p.c.refuse(if i < d.NamesP().len() { d.NamesP().at(i) } else { d.P() }, checks.InlinedUse.Component.error(false), []) }
+        }
+    }
+}
+
+priv fn is_property(v: types.VarSymPtr) -> bool needs { rt.Go } { v.Kind() == types.Prop || v.Kind() == types.Global }
+
+/// `owner` is nil for a declaration that is in no class.
+priv fn is_member_of_local_class(owner: types.ClassSymPtr) -> bool needs { rt.Go } { !owner.is_nil() && check.localType(types.ClassType(owner)) }
+
+priv fn is_in_hidden_class(owner: types.ClassSymPtr) -> bool needs { rt.Go } { !owner.is_nil() && syntax.node(owner.Decl()) is .ClassDecl(_) && !check.publicAPIClass(owner) }
+
+/// The package-private setter of a Java class that a write of `target` calls, or nil.
+priv fn package_private_setter(target: syntax.Node) -> types.FunSymPtr needs { rt.Go } {
+    let m = check.memberOf(target)
+    if m.is_nil() || m.Setter().is_nil() || !m.Setter().PackagePrivate() { types.FunSymPtr {} } else { m.Setter() }
+}
+
+/// The extension property in `declarations` or the classes there whose getter is `getter`, or nil.
+priv fn extension_property(getter: types.FunSymPtr, declarations: rt.Slice<syntax.Node>) -> syntax.PropDeclPtr needs { rt.Go } {
+    let .FunDecl(accessor) = syntax.node(getter.Decl()) else { return syntax.PropDeclPtr {} }
+    if !getter.Ext() || accessor.Property().is("") { return syntax.PropDeclPtr {} }
+    for i in 0..declarations.len() {
+        match syntax.node(declarations.at(i)) {
+            .PropDecl(d) => { if d.Getter() == accessor { return d } }
+            .ClassDecl(d) => {
+                let found = extension_property(getter, d.Members())
+                if !found.is_nil() { return found }
+            }
+            _ => {}
+        }
+    }
+    syntax.PropDeclPtr {}
+}

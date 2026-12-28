@@ -44,9 +44,9 @@ this order:
    - [ ] Switch literals and branches over and delete their old code.
    - [ ] Solve calls in the core as well: generic calls, overloads, lambdas
      and functional interfaces are done; the compiler doesn't use them yet.
-3. [ ] **One parser.** `psi` and `lower` replace the old parser in `syntax`,
-   which can't parse some valid code and accepts some invalid code. The switch
-   is approved if all of this is true:
+3. [x] **One parser.** `psi` and `lower` replaced the old parser in `syntax`,
+   which couldn't parse some valid code and accepted some invalid code. The
+   switch was approved on these conditions:
    - The valid code that only the new parser refuses compiles.
    - No class file changes, exit codes change only for code that kotlinc
      refuses, and every changed message agrees with kotlinc.
@@ -61,8 +61,8 @@ this order:
    - [x] The tests make their trees with the new parser. Those about invalid
      code compare the errors users get, and say where kotlinc 2.5.0 reports
      others.
-   - [ ] Switch, and delete the old parser, the fallback to the new one and
-     the `KC_FRONTEND` setting.
+   - [x] Switch, and delete the old parser, the fallback to the new one and
+     the setting that chose between them.
 4. [ ] **Mechanical cleanup.** Remove trace calls, string tables, numbered
    callbacks and generated accessors, one kind per commit. The class files
    stay the same byte for byte. [What is left](#mechanical-leftovers) has an
@@ -342,8 +342,7 @@ that returns one. None has a fix planned yet.
 - `@Suppress` on a statement or an expression also hides what follows it on its
   last line: the second error in `@Suppress("DSL_SCOPE_VIOLATION") a(); a()`.
   Parameters and declarations without braces are the same. The syntax tree
-  doesn't say where a node ends. `lower` can, once it is the only way to make
-  one.
+  doesn't say where a node ends. `lower` knows it and could keep it there.
 - An annotation class marked with the program's own `@Repeatable`, not
   Kotlin's, can be repeated. Reading the annotations then fails.
 - A class whose private extension function matches a Java interface's method

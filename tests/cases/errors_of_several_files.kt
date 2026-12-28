@@ -1,4 +1,4 @@
-// MESSAGES: -Xrender-internal-diagnostic-names
+// NAMES:
 // FILE: a.kt
 val other: Int = "s"
 val escape = "\q"

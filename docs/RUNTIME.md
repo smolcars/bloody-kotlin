@@ -31,8 +31,10 @@ run `blood build --self-profile` and read the line `access`.
 
 Blood 0.0.25 can pass a closure on but not store one. Replace a callback in a
 struct by an enum with a case for each, as `Lvalue` in
-[codegen](../compiler/codegen/lvalue.blood) does. Some structs still hold an
-`rt.Func`, a number that a table turns into a function.
+[codegen](../compiler/codegen/lvalue.blood) does. What a
+thread does is a value of [Work](../compiler/parallel/work.blood). Only some of
+the driver's tests still have `rt.Func`, a number that a table turns into a
+function. `tools/test_layouts.py` refuses one in the compiler.
 
 `blood check` accepts a closure that directly calls the function it is written
 in, but `blood build` can refuse it with `bad_callback`. Put a small function in

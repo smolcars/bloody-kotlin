@@ -138,3 +138,19 @@ fun one(l: Log): Int { l.hold { if (it == "a") return 1 }; return 2 }
 fun two(l: Log): Int { l.twice { if (it == "a") return 3 }; return 4 }
 fun loop(l: Log): Int { var n = 0; for (i in 0..3) l.twice { if (i == 1) continue; if (i == 3) break; n += i + it.length }; return n }
 fun main() { println(one(Log("a"))); println(one(Log("b"))); println(two(Log("a"))); println(two(Log("b"))); println(loop(Log("c"))) }
+// CASE: a crossinline lambda after another inlined call in an object
+// FILE: lib/Library.kt
+package lib
+inline fun later(l: List<Int>, crossinline f: (Int) -> Unit) = Runnable { println(l.map { it + 1 }); l.forEach { f(it) }; println(l.filter { it > 1 }); f(9) }
+inline fun held(l: List<Int>, crossinline f: (Int) -> Int) = object : Iterator<Int> {
+    var at = 0
+    override fun hasNext() = l.count { it > 0 } > at
+    override fun next(): Int { val m = l.map { it * 2 }; val n = m.sumOf { f(it) }; return l.map { f(it) }[at++] + n }
+}
+// FILE: Main.kt
+import lib.*
+fun main() {
+    var n = 0
+    later(listOf(1, 2, 3)) { n += it; println("$it $n") }.run()
+    for (i in held(listOf(1, 2, 3)) { it + n }) println(i)
+}

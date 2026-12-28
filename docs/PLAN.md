@@ -497,6 +497,10 @@ that returns one. None has a fix planned yet.
   is one.
 - `D().u(1u, 2u)` for a Kotlin class that overrides a Java method with a boxed
   value class as parameter, `u(kotlin.UInt a, kotlin.UInt b)`: "ambiguous call".
+- `return` from a lambda of a `suspend inline fun` of a library's value class. Ours writes
+  no copy of such a member that others can inline.
+- `return` from a lambda that an inline member of a library's value class passes on to an
+  inline function, which passes it on again.
 - `::late.isInitialized` in an `init` block, for a `private lateinit var late` in a
   `companion { }` block of the class, with `-Xcompanion-blocks`: the compiler ends
   with an internal error.

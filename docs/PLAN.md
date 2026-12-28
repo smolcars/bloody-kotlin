@@ -321,10 +321,10 @@ that returns one. None has a fix planned yet.
   throw a `NoWhenBranchMatchedException`.
 - `-language-version` only changes the rules for `return` in a function with an
   expression body. With 2.2, context parameters and `@all:` still compile.
-- `@Suppress("INVISIBLE_REFERENCE")` or `@Suppress("INVISIBLE_MEMBER")` anywhere
-  in a file hides every use of a private, internal or protected declaration in
-  the whole file. With JetBrains', the first one hides only those inside what it
-  annotates, and the second one none.
+- Internal members of a library's classes stay refused in code with
+  `@Suppress("INVISIBLE_REFERENCE")`. JetBrains' compiler lets it use them.
+- A private annotation class nested in a class of the program can be used as an
+  annotation outside it. One at the top level can't be used in other files.
 - `@Suppress` on a statement or an expression also hides what follows it on its
   last line: the second error in `@Suppress("DSL_SCOPE_VIOLATION") a(); a()`.
   Parameters and declarations without braces are the same. The syntax tree

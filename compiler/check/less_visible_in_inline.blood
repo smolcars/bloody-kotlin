@@ -1,0 +1,351 @@
+/// The types and declarations that an inline function uses although they are less visible than the function itself: its copies
+/// couldn't use them. These are kotlinc's `ForbidExposingLessVisibleTypesInInline`, which is on by default.
+namespace check
+
+/// An inline function whose uses are checked.
+@derive(Copy)
+struct InlineUser {
+    function: syntax.FunDeclPtr
+    /// In a local class. Only the uses of members of private classes are checked then.
+    is_local: bool
+    /// As these checks see it: public or protected if it's public API, else internal.
+    visibility: checks.EffectiveVisibility
+    /// The classes that the function declares, which its copies have too.
+    own: rt.Map<types.ClassSymPtr, bool>
+    /// The messages that a place has already.
+    reported: rt.Map<syntax.Pos, rt.Map<rt.Str, bool>>
+    /// The expressions whose members are accessed.
+    receivers: rt.Map<syntax.Node, bool>
+    /// The calls and reads of unbound references, `C::f`, which have no receiver for kotlinc.
+    unbound_calls: rt.Map<syntax.CallPtr, bool>
+    unbound_reads: rt.Map<syntax.MemberPtr, bool>
+}
+
+/// Checks the inline function `d`, a member of `cls` or at the top level, if it isn't private:
+/// - its signature, and the types that its code names or uses as a value;
+/// - the types in the signatures of the declarations that it uses, unless the function is public;
+/// - callable references to declarations that are less visible;
+/// - members of private classes.
+/// `publicInline` checks a function that is public API too, and kotlinc then reports its errors instead of the last two.
+fn CheckerPtr.check_visible_in_inline(c: check.CheckerPtr, d: syntax.FunDeclPtr, cls: types.ClassSymPtr) needs { rt.Go } {
+    if d.Sym().is_nil() { return }
+    let is_local = false
+    let k = cls
+    while !k.is_nil() {
+        if k.Local() || k.Anonymous() { is_local = true }
+        k = k.Outer()
+    }
+    if !is_local && is_effectively_private(d.Visibility(), cls) { return }
+    let declared: Vec<syntax.ClassDeclPtr> = classes_declared_in(d)
+    let own = rt.Map.make<types.ClassSymPtr, bool>(0)
+    for class in declared { own.set(class.Sym(), true) }
+    let user = InlineUser {
+        function: d, is_local: is_local, visibility: if is_local { .Internal } else { visibility_of_inline(d, cls) }, own: own,
+        reported: rt.Map.make<syntax.Pos, rt.Map<rt.Str, bool>>(0), receivers: rt.Map.make<syntax.Node, bool>(0),
+        unbound_calls: rt.Map.make<syntax.CallPtr, bool>(0), unbound_reads: rt.Map.make<syntax.MemberPtr, bool>(0),
+    }
+    c.check_types_in_signature(user, declared)
+    // The default values of `noinline` parameters too, although they aren't inlined.
+    check.inspectInline(d, { n => c.check_visible_at(n, user) })
+}
+
+/// `public` or `protected` if other modules can use the inline function `d`, a member of `cls` or at the top level, else `internal`.
+priv fn visibility_of_inline(d: syntax.FunDeclPtr, cls: types.ClassSymPtr) -> checks.EffectiveVisibility needs { rt.Go } {
+    if !check.publicAPIInline(d, cls) { return .Internal }
+    if d.Visibility() == syntax.Protected { return .Protected(class_id(cls)) }
+    let around = protected_class_around(cls)
+    if around.is_nil() { .Public } else { .Protected(class_id(around.Outer())) }
+}
+
+/// The classes and objects that the code of the inline function `d` declares.
+priv fn classes_declared_in(d: syntax.FunDeclPtr) -> Vec<syntax.ClassDeclPtr> needs { rt.Go } {
+    let found = rt.Slice<syntax.ClassDeclPtr> {}
+    check.inspectInline(d, { n =>
+        let class = match syntax.node(n) {
+            .ObjectExpr(x) => x.Decl()
+            .LocalClass(x) => x.Decl()
+            _ => syntax.ClassDeclPtr {}
+        }
+        if !class.is_nil() && !class.Sym().is_nil() { found = found.push(class) }
+        true
+    })
+    let classes: Vec<syntax.ClassDeclPtr> = []
+    for i in 0..found.len() { classes.push(found.at(i)) }
+    classes
+}
+
+/// Checks the types in the function's signature, and the supertypes of the classes that it declares.
+priv fn CheckerPtr.check_types_in_signature(c: check.CheckerPtr, user: InlineUser, classes: [syntax.ClassDeclPtr]) needs { rt.Go } {
+    let d = user.function
+    for i in 0..d.TypeParams().len() {
+        let p = d.TypeParams().at(i)
+        if p.Sym().is_nil() || p.Sym().Bounds().len() != p.Bounds().len() { continue }
+        for j in 0..p.Bounds().len() { c.check_named_type(user, p.Bounds().at(j).P(), p.Sym().Bounds().at(j)) }
+    }
+    for class in classes {
+        for i in 0..class.Supers().len() {
+            let supertype = class.Supers().at(i)
+            if !supertype.Type().is_nil() { c.check_named_type(user, supertype.Type().P(), supertype.T()) }
+        }
+    }
+    if !d.Recv().is_nil() && d.Sym().Ext() { c.check_named_type(user, d.Recv().P(), d.Sym().Recv()) }
+    for i in 0..d.Params().len() {
+        let p = d.Params().at(i)
+        if !p.Type().is_nil() && i < d.Sym().Params().len() { c.check_named_type(user, p.Type().P(), d.Sym().Params().at(i).Type()) }
+    }
+    if !d.Ret().is_nil() { c.check_named_type(user, d.Ret().P(), d.Sym().Ret()) }
+}
+
+/// Checks what the node `n` itself uses.
+priv fn CheckerPtr.check_visible_at(c: check.CheckerPtr, n: syntax.Node, user: InlineUser) -> bool needs { rt.Go } {
+    match syntax.node(n) {
+        .Member(x) => c.check_visible_member(x, user)
+        .Ident(x) => {
+            if !x.Object().is_nil() {
+                c.check_used_object(user, x.P(), x.Object(), user.receivers.get(n))
+            } else if !x.Member().is_nil() {
+                c.check_visible_member(x.Member(), user)
+            } else if !x.Sym().is_nil() {
+                c.check_used_variable(user, x.P(), x.Sym(), false)
+            }
+        }
+        .Call(x) => c.check_visible_call(x, user)
+        .Is(x) => if !x.Ref().is_nil() { c.check_named_type(user, x.Ref().P(), x.Target()) }
+        .As(x) => if !x.Ref().is_nil() { c.check_named_type(user, x.Ref().P(), x.Target()) }
+        .ClassLit(x) => {
+            if x.Bound() { return true }
+            if !x.Ref().is_nil() {
+                c.check_named_type(user, x.Ref().P(), x.Class())
+            } else if !x.X().is_nil() && x.Class().K == types.Class {
+                c.check_named_type(user, syntax.StartPos(x.X()), types.ClassType(x.Class().C))
+            }
+        }
+        .VarStmt(x) => if !x.Type().is_nil() && !x.Sym().is_nil() { c.check_named_type(user, x.Type().P(), x.Sym().Type()) }
+        .Lambda(x) => {
+            for i in 0..x.Params().len() {
+                let p = x.Params().at(i)
+                if !p.Type().is_nil() && !p.Sym().is_nil() { c.check_named_type(user, p.Type().P(), p.Sym().Type()) }
+            }
+            if !x.Ref().is_nil() { c.check_visible_reference(x, user) }
+        }
+        _ => {}
+    }
+    true
+}
+
+priv fn CheckerPtr.check_visible_member(c: check.CheckerPtr, m: syntax.MemberPtr, user: InlineUser) needs { rt.Go } {
+    user.receivers.set(m.X(), true)
+    if !m.Object().is_nil() {
+        c.check_used_object(user, m.P(), m.Object(), user.receivers.get(m.as_node()))
+    } else if !m.Prop().is_nil() {
+        c.check_used_variable(user, m.P(), m.Prop(), user.unbound_reads.get(m))
+    } else if !m.Field().is_nil() {
+        c.check_used_variable(user, m.P(), m.Field(), false)
+    }
+}
+
+priv fn CheckerPtr.check_visible_call(c: check.CheckerPtr, x: syntax.CallPtr, user: InlineUser) needs { rt.Go } {
+    for i in 0..x.TypeArgs().len() {
+        let argument = x.TypeArgs().at(i)
+        if argument.is_nil() || argument.Type().is_nil() { continue }
+        check.refTypes(argument.Type(), { r =>
+            let class = c.class_of_reference(r)
+            if !class.is_nil() { c.check_named_type(user, r.P(), types.ClassType(class)) }
+        })
+    }
+    let f = x.Sym()
+    if f.is_nil() || x.Invoke() { return }
+    let at = if x.Fun().is_nil() { x.P() } else { syntax.node(x.Fun()).Pos() }
+    if !x.Ctor().is_nil() {
+        c.check_visible_constructor(x, at, user)
+        return
+    }
+    // A library's functions can't use the program's classes.
+    let (d, is_declared) = syntax.FunDeclPtr.narrow(f.Decl())
+    if !is_declared || d == user.function || is_in_local_class(f.Owner()) { return }
+    let used: Vec<types.Type> = [f.Ret()]
+    add_parameter_types(f, mut used)
+    if f.Ext() && f.Recv().K != types.Invalid { used.push(f.Recv()) }
+    for i in 0..f.TypeParams().len() {
+        let bounds = f.TypeParams().at(i).Bounds()
+        for j in 0..bounds.len() { used.push(bounds.at(j)) }
+    }
+    if !user.unbound_calls.get(x) && !f.Owner().is_nil() && !f.Static() { used.push(types.ClassType(f.Owner())) }
+    let text = text_of_function(f)
+    c.check_used_signature(user, at, text, used)
+    c.check_private_member(user, at, f.Owner(), text)
+}
+
+/// Checks the call `x` of a constructor.
+priv fn CheckerPtr.check_visible_constructor(c: check.CheckerPtr, x: syntax.CallPtr, at: syntax.Pos, user: InlineUser) needs { rt.Go } {
+    let class = x.Ctor()
+    if syntax.node(x.Fun()) is .Member(m) {
+        // K2 checks the type of the object around a nested class, `O` of `O.C()`.
+        let object = object_before(m.X(), class)
+        if !object.is_nil() { c.check_named_type(user, syntax.StartPos(m.X()), types.ClassType(object)) }
+    }
+    if is_in_local_class(class) || user.own.get(class) { return }
+    let used: Vec<types.Type> = [types.ClassType(class)]
+    add_parameter_types(x.Sym(), mut used)
+    let text = rt.text("constructor(): ").concat(class.DisplayName())
+    c.check_used_signature(user, at, text, used)
+    c.check_private_member(user, at, class, text)
+}
+
+/// Adds the types of the parameters and context parameters of `f`.
+priv fn add_parameter_types(f: types.FunSymPtr, mut found: Vec<types.Type>) needs { rt.Go } {
+    for i in 0..f.Params().len() { found.push(f.Params().at(i).Type()) }
+    for i in 0..f.Contexts().len() { found.push(f.Contexts().at(i).Type()) }
+}
+
+/// The object that `x`, before the name of a nested class `class` in a call of its constructor, names: the class around it if that is
+/// an object, or nil.
+priv fn object_before(x: syntax.Node, class: types.ClassSymPtr) -> types.ClassSymPtr needs { rt.Go } {
+    let none = types.ClassSymPtr {}
+    let outer = class.Outer()
+    if outer.is_nil() { return none }
+    outer.Ensure()
+    if !outer.Object() { return none }
+    let name = check.simpleName(outer)
+    let is_object = match syntax.node(x) {
+        .Ident(i) => i.Name().eq(name) && i.Sym().is_nil()
+        .Member(m) => m.Name().eq(name) && m.Prop().is_nil() && m.Field().is_nil()
+        _ => false
+    }
+    if is_object { outer } else { none }
+}
+
+/// The class that the resolved type reference `r` names, that of a typealias expanded, or nil.
+priv fn CheckerPtr.class_of_reference(c: check.CheckerPtr, r: syntax.TypeRefPtr) -> types.ClassSymPtr needs { rt.Go } {
+    let (named, is_resolved) = (cmap.Shared<syntax.TypeRefPtr, rt.Iface> { h: Universe_typeUses.embedded(c.u().h) }).Load(r)
+    if !is_resolved { return types.ClassSymPtr {} }
+    match named.t {
+        typeid.T_types_ClassSymPtr => types.ClassSymPtr { h: named.d.to_u32() }
+        typeid.T_types_AliasSymPtr => c.aliasClass(types.AliasSymPtr { h: named.d.to_u32() })
+        _ => types.ClassSymPtr {}
+    }
+}
+
+/// Checks the use of the object `k` as a value. `is_receiver` is set for one whose member is accessed.
+priv fn CheckerPtr.check_used_object(c: check.CheckerPtr, user: InlineUser, at: syntax.Pos, k: types.ClassSymPtr, is_receiver: bool) needs { rt.Go } {
+    if !is_receiver { c.check_named_type(user, at, types.ClassType(k)) }
+    if !k.Outer().is_nil() && k.Outer().Companion() == k {
+        c.check_private_member(user, at, k.Outer(), rt.text("companion object ").concat(check.simpleName(k)).concat(rt.text(" : Any")))
+    }
+}
+
+/// Checks the use of the variable `v`. `is_unbound` is set for the read of an unbound reference, `C::p`.
+priv fn CheckerPtr.check_used_variable(c: check.CheckerPtr, user: InlineUser, at: syntax.Pos, v: types.VarSymPtr, is_unbound: bool) needs { rt.Go } {
+    match v.Kind() {
+        // Those of lambdas are the function's own.
+        types.Param => if is_parameter_of(v, user.function) { c.check_used_signature(user, at, v.Name(), [v.Type()]) }
+        types.Global | types.Prop => {
+            if is_in_local_class(v.Owner()) { return }
+            let used: Vec<types.Type> = [v.Type()]
+            if !v.Owner().is_nil() && !is_unbound { used.push(types.ClassType(v.Owner())) }
+            let text = text_of_variable(v)
+            c.check_used_signature(user, at, text, used)
+            c.check_private_member(user, at, v.Owner(), text)
+        }
+        // A static field of a Java class, whose class kotlinc takes for its receiver.
+        types.Static => if !v.Owner().is_nil() { c.check_used_signature(user, at, text_of_variable(v), [v.Type(), types.ClassType(v.Owner())]) }
+        _ => {}
+    }
+}
+
+priv fn is_parameter_of(v: types.VarSymPtr, d: syntax.FunDeclPtr) -> bool needs { rt.Go } { d.RecvSym() == v || d.Params().any_match({ p => p.Sym() == v }) }
+
+/// Reports the type `t`, which the code or the signature names or uses as a value, if it's less visible than the function.
+fn CheckerPtr.check_named_type(c: check.CheckerPtr, user: InlineUser, at: syntax.Pos, t: types.Type) needs { rt.Go } {
+    if user.is_local { return }
+    let .Some((why, hidden)) = user.hidden_type(t) else { return }
+    c.report_use(user, at, "LESS_VISIBLE_TYPE_ACCESS_IN_INLINE_ERROR", "'%s' type '%s' is accessed from '%s' inline declaration", rt.slice_of([bridge.text(rt.Str.of(why.name())), bridge.kotlin_type(hidden), bridge.text(user.level())]))
+}
+
+/// Reports the types `used` in the signature `text` of a declaration that are less visible than the function. kotlinc doesn't look at
+/// the uses of a public function.
+priv fn CheckerPtr.check_used_signature(c: check.CheckerPtr, user: InlineUser, at: syntax.Pos, text: rt.Str, used: [types.Type]) needs { rt.Go } {
+    if user.is_local || user.visibility is .Public { return }
+    for t in used {
+        if user.hidden_type(t) is .Some((why, hidden)) {
+            c.report_use(user, at, "LESS_VISIBLE_TYPE_IN_INLINE_ACCESSED_SIGNATURE_ERROR", "the signature of '%s' contains '%s' type '%s', but is accessed from '%s' inline declaration", rt.slice_of([bridge.text(text), bridge.text(rt.Str.of(why.name())), bridge.kotlin_type(hidden), bridge.text(user.level())]))
+        }
+    }
+}
+
+/// Reports the use of the member `text` of `owner` if that is a private class or its companion object.
+priv fn CheckerPtr.check_private_member(c: check.CheckerPtr, user: InlineUser, at: syntax.Pos, owner: types.ClassSymPtr, text: rt.Str) needs { rt.Go } {
+    if user.visibility.is_api() || owner.is_nil() || !is_private_class_member(owner) { return }
+    c.report_use(user, at, "PRIVATE_CLASS_MEMBER_FROM_INLINE", "non-private inline function '%s' cannot access members of private class '%s'", rt.slice_of([bridge.text(text_of_function(user.function.Sym())), bridge.text(text)]))
+}
+
+/// Reports an error once for each place.
+fn CheckerPtr.report_use(c: check.CheckerPtr, user: InlineUser, at: syntax.Pos, error: str, text: str, arguments: rt.Slice<rt.Iface>) needs { rt.Go } {
+    let message = display.format(rt.Str.of(text), arguments)
+    if user.reported.get(at).get(message) { return }
+    if !user.reported.has(at) { user.reported.set(at, rt.Map.make<rt.Str, bool>(0)) }
+    user.reported.get(at).set(message, true)
+    c.report_conflict(at, error, "%s", message)
+}
+
+/// How messages call the function's visibility.
+fn InlineUser.level(user: InlineUser) -> rt.Str needs { rt.Go } { if user.visibility.is_api() { rt.text("public") } else { rt.text("internal") } }
+
+/// The visibility that hides `t`, or a type among its arguments, from the callers of the function, and that type.
+priv fn InlineUser.hidden_type(user: InlineUser, t: types.Type) -> Option<(checks.EffectiveVisibility, types.Type)> needs { rt.Go } {
+    if t.K != types.Class || t.C.is_nil() { return .None }
+    if user.visibility_that_hides(t.C) is .Some(why) { return .Some((why, t)) }
+    if t.A.is_nil() { return .None }
+    let arguments = types.ArgsPtr.List(t.A)
+    for i in 0..arguments.len() {
+        if arguments.at(i).V == types.Star { continue }
+        if user.hidden_type(arguments.at(i).T) is .Some(found) { return .Some(found) }
+    }
+    .None
+}
+
+/// The visibility of `class`, or of a class around it, that hides it from the callers of the function.
+priv fn InlineUser.visibility_that_hides(user: InlineUser, class: types.ClassSymPtr) -> Option<checks.EffectiveVisibility> needs { rt.Go } {
+    let found: Option<checks.EffectiveVisibility> = .None
+    let k = class
+    while !k.is_nil() {
+        if user.own.get(k) { return .None }
+        let (d, is_declared) = syntax.ClassDeclPtr.narrow(k.Decl())
+        if !is_declared {
+            // Java's package visibility and `internal` can't be compared for kotlinc, so that a package-private class of a library is
+            // hidden from any inline function, also from one in its package.
+            if !k.External() || !(found is .None) { return found }
+            k.Ensure()
+            return if k.PackagePrivate() { .Some(.PackagePrivate) } else { .None }
+        }
+        let described = checks.EnclosingClass { visibility: visibility_from(d.Visibility()), is_local: is_local_class(k), is_published: is_published(syntax.ModifiersPtr { h: d.h }), outer: class_id(k.Outer()) }
+        found = described.hides(found, user.visibility, { a, b => class_extends(a, b) })
+        if found is .Some(.Local) { return found }
+        k = k.Outer()
+    }
+    found
+}
+
+/// Whether the members of `owner` are those of a private class for kotlinc: it's private, or the companion object of such a class.
+fn is_private_class_member(owner: types.ClassSymPtr) -> bool needs { rt.Go } {
+    let k = owner
+    loop {
+        if syntax.node(k.Decl()) is .ClassDecl(d) && d.Visibility() == syntax.Private && !d.Local() && !d.Anonymous() { return true }
+        if k.Outer().is_nil() || k.Outer().Companion() != k { return false }
+        k = k.Outer()
+    }
+    false
+}
+
+priv fn text_of_variable(v: types.VarSymPtr) -> rt.Str needs { rt.Go } {
+    let keyword = if v.Mutable() { rt.text("var ") } else { rt.text("val ") }
+    keyword.concat(v.Name()).concat(rt.text(": ")).concat(v.Type().String())
+}
+
+/// The function as kotlinc's messages write it, `fun name(a: A): R`.
+priv fn text_of_function(f: types.FunSymPtr) -> rt.Str needs { rt.Go } {
+    let text = rt.text("fun ")
+    if f.Ext() && f.Recv().K != types.Invalid { text = text.concat(f.Recv().String()).concat(rt.text(".")) }
+    let parameters = [f.Params().at(i).Name().concat(rt.text(": ")).concat(f.Params().at(i).Type().String()) for i in 0..f.Params().len()]
+    text.concat(f.Name()).concat(rt.text("(")).concat(rt.Str.join(rt.slice_of<rt.Str>(parameters), rt.text(", "))).concat(rt.text("): ")).concat(f.Ret().String())
+}

@@ -110,7 +110,7 @@ when its callers are written without the Go runtime:
 | --- | --- | --- |
 | Tables, and the results of calls | Tables and type numbers | done |
 | Constant values: [computed ones](../compiler/constants/value.blood), and [those of class files and symbols](../compiler/classfile/constant.blood), which become one enum with the Go-style heap gone | Code generation, Tables and type numbers | done |
-| Keys of maps that can hold several types | Tables and type numbers | open |
+| Keys of maps that can hold several types | Tables and type numbers | done |
 | Walks over syntax trees by reflection | Syntax tree | open |
 | The `inspect` tool, once nothing else uses reflection | Tables and type numbers | open |
 | Callbacks (`rt.Func`) in the checks, `types`, `classpath`, `classfile`, `display`, `driver`, `cmd` | Tables and type numbers | open |
@@ -120,7 +120,8 @@ when its callers are written without the Go runtime:
 | Callbacks of `codegen` | Code generation | open |
 | Callbacks of `parallel`, `cmap`, `host`; the deferred calls | Runtime | open |
 | Streams, files, errors and formatted text | Library packages | open |
-| Variables of the process at fixed addresses, then the type numbers | Tables and type numbers | open |
+| [Variables of the process](../compiler/process/variables.blood) | Tables and type numbers | done |
+| The type numbers | Tables and type numbers | open |
 
 [go_left.py](../tools/go_left.py) counts the uses of the Go runtime in each
 package. CI fails when a package gets more of them, unless others lose as many.
@@ -129,8 +130,8 @@ package. CI fails when a package gets more of them, unless others lose as many.
 
 | Where | What is left |
 | --- | --- |
-| `gen/data.blood`, `gen/text.blood` | 7,900 lines of startup data. About 130 package variables point into it by a fixed address. The type table still has a record for each of its 1,631 types, but only half of them have a use. |
-| `gen/call.blood` | 4,000 lines that map numbers to about 840 functions: callbacks in structs and slots, and those of the plugins and the libraries |
+| `gen/data.blood`, `gen/text.blood` | 6,800 lines of startup data. Only the type table is in use, for `inspect`. All of it goes with that tool. |
+| `gen/call.blood` | 2,900 lines that map numbers to about 610 functions: callbacks in structs and slots, and those of the plugins and the libraries |
 | `gen/method.blood` | 24 interface tables with 83 cases. 7 keep `javasrc` independent of the class path. |
 | `typeid/ids.blood` | 168 type numbers, all in use |
 

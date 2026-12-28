@@ -1,0 +1,132 @@
+/// Finds the single abstract method of an interface, and checks the declarations of fun interfaces
+namespace check
+
+/// The abstract method of the interface `cls`, or nil if it has none or several, or one that no function can implement
+pub fn findSAM(cls: types.ClassSymPtr) -> types.FunSymPtr needs { arena.Memory } {
+    let methods = abstract_methods(cls)
+    if methods.len() != 1 { return types.FunSymPtr {} }
+    let f = methods[0]
+    if f.get().Unsupported || f.get().TypeParams.len() > 0 || f.get().Params.len() > 22 { types.FunSymPtr {} } else { with_inherited_nullability(f) }
+}
+
+/// The abstract methods of an interface and those it extends, without those of `Object` and those that a nearer interface implements
+priv fn abstract_methods(class: types.ClassSymPtr) -> Vec<types.FunSymPtr> needs { arena.Memory } {
+    let seen = checks.InterfaceMethods.new()
+    let kept: Vec<types.FunSymPtr> = []
+    let found: Vec<types.FunSymPtr> = []
+    for s in supertypes_of(class) {
+        // The methods of `Object` aren't abstract, and they don't implement those of an interface. The `Object` of a Java interface comes before the Kotlin interface that it extends, and doesn't hide its abstract `equals`.
+        if s.get().Name.is("java/lang/Object") && s != class { continue }
+        // Member extensions as well: `MeasureScope.measure` in Compose's `MeasurePolicy`.
+        for methods in [s.get().Methods, s.get().ExtMethods] {
+            let walk = methods.walk()
+            while walk.next() is .Some((name, functions)) {
+                for f in functions.view() {
+                    let method = interface_method(name, f)
+                    if !seen.add(method, s.get().Func) { continue }
+                    kept.push(f)
+                    if f.get().Abstract && !method.is_public_in_object() { found.push(f) }
+                }
+            }
+        }
+    }
+    if found.len() < 2 { return found }
+    // A nearer interface can override a method with the type arguments that it gives: `compare(a: String, b: String)` in a `Comparator<String>`.
+    [f for f in found if !kept.any({ g => check.narrows(g, f) })]
+}
+
+priv fn interface_method(name: arena.Bytes, f: types.FunSymPtr) -> checks.InterfaceMethod needs { arena.Memory } {
+    let descriptor = f.get().Desc
+    let parameter_types: Option<str> = if descriptor.is_empty() { .None } else { .Some(descriptor.sub(0, classfile.ParamsEnd(descriptor) + 1).to_str()) }
+    checks.InterfaceMethod { name: name.to_str(), parameter_types: parameter_types, parameter_count: f.get().Params.len() }
+}
+
+/// The method `f` of a Java interface. Where its own types are platform types, it has the nullability of a method that it overrides, as K2 gives it to an override without annotations.
+priv fn with_inherited_nullability(f: types.FunSymPtr) -> types.FunSymPtr needs { arena.Memory } {
+    if f.get().Owner.is_nil() || !check.isJavaClass(f.get().Owner) || f.get().Desc.is_empty() { return f }
+    let result = f
+    for s in supertypes_of(f.get().Owner) {
+        if s == f.get().Owner || !check.isJavaClass(s) { continue }
+        for g in s.get().Methods.get(f.get().Name).view() {
+            if g.get().Static || g.get().Params.len() != f.get().Params.len() || !g.get().Desc.eq(f.get().Desc) { continue }
+            for i in 0..f.get().Params.len() {
+                let own = result.get().Params.at(i)
+                if own.get().Merged { continue }
+                if type_with_nullability_of(own.get().Type, g.get().Params.at(i).get().Type) is .Some(t) {
+                    if result == f { result = copy_with_parameters(f) }
+                    let parameter = types.VarSymPtr.new_(own.get())
+                    parameter.set_Type(t)
+                    result.get().Params.set(i, parameter)
+                }
+            }
+            if f.get().MergedRet { continue }
+            if type_with_nullability_of(result.get().Ret, g.get().Ret) is .Some(t) {
+                if result == f { result = copy_with_parameters(f) }
+                result.set_Ret(t)
+            }
+        }
+    }
+    result
+}
+
+/// A copy of `f` with a list of parameters of its own, whose parameters are still those of `f`
+priv fn copy_with_parameters(f: types.FunSymPtr) -> types.FunSymPtr needs { arena.Memory } {
+    let copy = types.FunSymPtr.new_(f.get())
+    copy.set_Params(f.get().Params.duplicate())
+    copy
+}
+
+/// The type `own` with the nullability that it inherits from the type that it overrides, if it inherits one
+priv fn type_with_nullability_of(own: types.Type, overridden: types.Type) -> Option<types.Type> needs { arena.Memory } {
+    if overridden.kind == .Invalid || overridden.kind != own.kind { return .None }
+    match checks.inherited_nullability(nullability_of(own), nullability_of(overridden)) {
+        .Some(.Nullable) => .Some(own.Nullable())
+        .Some(_) => .Some(own.NonNull())
+        .None => .None
+    }
+}
+
+priv fn nullability_of(t: types.Type) -> checks.Nullability { if t.is_platform { .Platform } else if t.is_nullable { .Nullable } else { .NotNull } }
+
+priv fn CheckerPtr.report_fun_interface(c: check.CheckerPtr, at: syntax.Pos, problem: checks.FunInterfaceProblem) needs { arena.Memory } { c.add_report(at, problem.report()) }
+
+/// Reports what kotlinc reports of the fun interface `d`: it needs one abstract method, without type parameters and default values, and can't have abstract properties. Something that it declares itself is reported there, and something inherited at the interface.
+pub fn CheckerPtr.checkFunInterface(c: check.CheckerPtr, d: syntax.ClassDeclPtr) needs { arena.Memory } {
+    let own: Vec<types.VarSymPtr> = []
+    for m in d.get().Members.view() {
+        if syntax.node(m) is .PropDecl(p) && !p.get().Sym.is_nil() && p.get().Sym.get().Abstract {
+            own.push(p.get().Sym)
+            c.report_fun_interface(p.get().P, .AbstractProperty)
+        }
+    }
+    if supertypes_of(d.get().Sym).any({ s => s.get().Props.any_match({ p => p.get().Abstract && !own.any({ o => o == p }) }) }) { c.report_fun_interface(d.get().P, .AbstractProperty) }
+    let methods = abstract_methods(d.get().Sym)
+    if methods.len() != 1 {
+        c.report_fun_interface(d.get().P, .MethodCount)
+        return
+    }
+    c.check_single_method(d, methods[0])
+}
+
+priv fn CheckerPtr.check_single_method(c: check.CheckerPtr, d: syntax.ClassDeclPtr, f: types.FunSymPtr) needs { arena.Memory } {
+    let declaration = syntax.FunDeclPtr {}
+    for m in d.get().Members.view() { if syntax.node(m) is .FunDecl(own) && own.get().Sym == f { declaration = own } }
+    if f.get().TypeParams.len() > 0 {
+        let is_written = !declaration.is_nil() && declaration.get().TypeParams.len() > 0
+        c.report_fun_interface(if is_written { declaration.get().TypeParams.at(0).get().P } else { d.get().P }, .TypeParameters)
+    }
+    let origin = if !declaration.is_nil() {
+        checks.MethodOrigin.Declared { written: [!p.get().Default.is_nil() for p in declaration.get().Params.view()] }
+    } else if f.get().Owner == d.get().Sym {
+        checks.MethodOrigin.Added
+    } else {
+        checks.MethodOrigin.Inherited { is_from_generic_interface: !f.get().Owner.is_nil() && f.get().Owner.get().TypeParams.len() > 0 }
+    }
+    let .Some(place) = origin.default_value_place([p.get().Default for p in f.get().Params.view()]) else { return }
+    let at = match place {
+        .Parameter(i) => declaration.get().Params.at(i.to_i64()).get().P
+        .FunModifier => d.get().FunP
+        .InterfaceName => d.get().P
+    }
+    c.report_fun_interface(at, .DefaultValue)
+}

@@ -1,0 +1,139 @@
+/// Which candidates of a call are more specific than the others, for calls that infer type parameters. `plain_candidates` is the same without type parameters.
+namespace check
+
+/// The callee of `candidate`, which is what it starts with
+fn CandidatePtr.as_callee(candidate: check.CandidatePtr) -> check.CalleePtr { check.CalleePtr { h: candidate.h } }
+
+fn callees_of(candidates: arena.Row<check.CandidatePtr>) -> arena.Row<check.CalleePtr> needs { arena.Memory } { arena.Row.of<check.CalleePtr>([candidate.as_callee() for candidate in candidates.view()]) }
+
+/// Those of `candidates` that are at least as specific as each other one
+fn CheckerPtr.maximal(c: check.CheckerPtr, candidates: arena.Row<check.CandidatePtr>, args: arena.Row<syntax.Node>) -> arena.Row<check.CandidatePtr> needs { arena.Memory } { candidates.duplicate().remove_matching({ candidate => !c.mostSpecific(candidate, candidates, args) }) }
+
+/// Whether `f` is at least as specific as each other one of `candidates`: as in Kotlin, they take the parameters of `f` as arguments. The type parameters of `f` are kept as they are, and those of the others are inferred.
+pub fn CheckerPtr.mostSpecific(c: check.CheckerPtr, f: check.CandidatePtr, candidates: arena.Row<check.CandidatePtr>, args: arena.Row<syntax.Node>) -> bool needs { arena.Memory } {
+    // In a builder's lambda, comparing parameters says nothing of the type arguments that it infers, and one of those isn't a supertype of every type: `make(it: Iterable<T>)` is more specific than `make(vararg values: T)` for the `make(listOf("a"))` of a `B<T>`.
+    let (runs, compares_numbers) = (c.get().pclaState.stubs, c.get().checking.numericSub)
+    c.set_stubs(arena.Table<types.TypeParamSymPtr, check.StubRunPtr> {})
+    c.set_numericSub(c.eagerLambdaAnalysis())
+    let is_most_specific = !candidates.any_match({ g => g != f && !c.is_candidate_as_specific(f, g, args) })
+    c.set_stubs(runs)
+    c.set_numericSub(compares_numbers)
+    is_most_specific
+}
+
+priv fn CheckerPtr.is_candidate_as_specific(c: check.CheckerPtr, f: check.CandidatePtr, g: check.CandidatePtr, args: arena.Row<syntax.Node>) -> bool needs { arena.Memory } {
+    let system = check.newSystem(c)
+    let inferred = system.fresh(g.get().callee.tparams, g.get().callee.recv, syntax.Pos {})
+    // They keep their bounds: the `use` of a `T : Closeable` is more specific than that of a `T : AutoCloseable`.
+    for parameter in g.get().callee.tparams.view() {
+        let v = inferred.get(parameter).T
+        for bound in v.Param().get().Bounds.view() { system.sub(v, bound) }
+    }
+    for i in 0..args.len() {
+        let t = c.compared_parameter(f, i, args, types.Subst_ApplyIn(f.get().callee.recv, f.as_callee().argType(i, args)))
+        let u = c.compared_parameter(g, i, args, types.Subst_ApplyIn(inferred, g.as_callee().argType(i, args)))
+        if check.boxedPrimitive(t, u) || check.enhancedBoxed(f.as_callee(), g.as_callee(), i, t, u) { return false }
+        if !check.numberMoreSpecific(t, u) { system.sub(t, u) }
+    }
+    // The receiver of a member extension has the type arguments of the class too: of the `bindAll` of a `Raise<Error>`, the one of a `List<Box<Error, A>>` is more specific than that of an `Iterable<Box<Error, A>>`.
+    if f.get().callee.f.get().Ext && g.get().callee.f.get().Ext { system.sub(types.Subst_ApplyIn(f.get().callee.recv, f.get().callee.f.get().Recv), types.Subst_ApplyIn(inferred, g.get().callee.f.get().Recv)) }
+    system.get().ok
+}
+
+/// The type by which candidates are compared for the argument `i`: `t`, that of the parameter of `candidate`, or the function type of an interface that the argument converts to. As in Kotlin, `foo(i: Int, r: KRunnable)` is more specific than `foo(n: Number, f: () -> Unit)` for `foo(1, ::bar)`. So is a Java interface: for `test { }`, the `(Any!) -> Unit` of a `test(FObject)` is more specific than a `test(Function1<Integer, Unit>)`.
+priv fn CheckerPtr.compared_parameter(c: check.CheckerPtr, candidate: check.CandidatePtr, i: i64, args: arena.Row<syntax.Node>, t: types.Type) -> types.Type needs { arena.Memory } { if c.compares_functions(t) && (syntax.node(args.at(i)) is .Lambda(_) || !candidate.get().sams.get(i).is_nil()) { c.interface_as_function(t) } else { t } }
+
+/// Whether an interface `t` that an argument converts to is compared by its function type. Candidates that are equally specific then are compared by the interfaces themselves (`origSAM`), as K2 does: `bar(Fn2<String, Object>)` comes before `bar(Fn<String, Object>)`.
+fn CheckerPtr.compares_functions(c: check.CheckerPtr, t: types.Type) -> bool needs { arena.Memory } {
+    let present = t.Flex().NonNull()
+    !c.get().checking.origSAM && present.kind == .Class && check.samInterface(present)
+}
+
+/// The function type of the interface `t`, with its nullability, or `t` if no function converts to it
+fn CheckerPtr.interface_as_function(c: check.CheckerPtr, t: types.Type) -> types.Type needs { arena.Memory } {
+    let (method, function) = c.samTarget(t.Flex().NonNull())
+    if method.is_nil() || function.kind == .Invalid { return t }
+    if t.is_platform { function.Platform() } else if t.is_nullable { function.Nullable() } else { function }
+}
+
+/// Whether `a` is a boxed primitive of Java, `Long!`, and `b` the primitive. A `getLong(String, long)` is more specific than a `getLong(String, Long)`, though each type is a subtype of the other.
+pub fn boxedPrimitive(a: types.Type, b: types.Type) -> bool { a.is_platform && b.IsPrimitive() && a.kind == b.kind }
+
+/// Whether the argument `i` goes to a boxed primitive of the Java method `f`, which an annotation makes non-null, and to a primitive of `g`. Both are an `Int` in Kotlin, but a `foo(int)` is more specific than a `foo(@NotNull Integer)` (KT-9182). `t` and `u` are the types of the parameters.
+fn enhancedBoxed(f: check.CalleePtr, g: check.CalleePtr, i: i64, t: types.Type, u: types.Type) -> bool needs { arena.Memory } { t.IsPrimitive() && !t.is_platform && !u.is_platform && t.kind == u.kind && t.is_nullable == u.is_nullable && is_boxed_in_java(f, i) && !is_boxed_in_java(g, i) }
+
+/// Whether the argument `i` goes to a parameter that is an `Integer` or such in Java
+priv fn is_boxed_in_java(callee: check.CalleePtr, i: i64) -> bool needs { arena.Memory } {
+    let f = callee.get().f
+    if f.get().Desc.is_empty() || f.get().Owner.is_nil() || !check.isJavaClass(f.get().Owner) { return false }
+    let described = classfile.DescParams(f.get().Desc)
+    let place = f.get().Params.index_of(callee.param(i), { a, b => a == b })
+    described.len() == f.get().Params.len() && place >= 0 && described.at(place).has_prefix(arena.text("Ljava/lang/"))
+}
+
+/// Whether the number type `a` is more specific than `b`, though neither is a subtype of the other
+pub fn numberMoreSpecific(a: types.Type, b: types.Type) -> bool needs { arena.Memory } {
+    if a.is_platform || b.is_platform { return false }
+    let number = check.const_type(a)
+    number.is_constant() && checks.is_number_closer(number, check.const_type(b))
+}
+
+/// `candidates` without those that another one overrides, which are as specific but have another signature on the JVM: a value class `Tag` that is an `Ext<Int>` has its own `Int.ext(n)` for the `T.ext(n)` there. Kotlin only sees the override.
+fn CheckerPtr.overriddenGiveWay(c: check.CheckerPtr, candidates: arena.Row<check.CandidatePtr>) -> arena.Row<check.CandidatePtr> needs { arena.Memory } { if candidates.len() < 2 { candidates } else { candidates.duplicate().remove_matching({ f => candidates.any_match({ g => c.overrides(g.get().callee.f, f.get().callee.f) }) }) } }
+
+/// Those of `candidates` that are the most specific in the class that inherits them all, or all. They are equally specific with the type arguments of the receiver, but K2 compares them as members of that class. In a `B<V> : A<Any, V>` with a `take(value: V)`, the `take(@NotNull V value)` of an `A<T, V>` takes a `V & Any`. So it's more specific, though both take an `Int` for a `B<Int>`. This is only known for functions without type parameters that take each argument for its own parameter.
+fn CheckerPtr.scopeMostSpecific(c: check.CheckerPtr, candidates: arena.Row<check.CandidatePtr>, args: arena.Row<syntax.Node>) -> arena.Row<check.CandidatePtr> needs { arena.Memory } {
+    let class = class_inheriting_all(candidates, args.len())
+    if class.is_nil() { return candidates }
+    let parameters = arena.Row.of<arena.Row<types.Type>>([c.parameters_inherited_by(class, candidate.get().callee.f) for candidate in candidates.view()])
+    let found = arena.Row<check.CandidatePtr> {}
+    for i in 0..candidates.len() { if !parameters.any_match({ others => !c.are_subtypes(parameters.at(i), others) }) { found.push(candidates.at(i)) } }
+    if found.len() == 0 { candidates } else { found }
+}
+
+/// The class of one of `candidates` that is a subclass of those of all others, or nil if there is none or `scopeMostSpecific` can't compare them
+priv fn class_inheriting_all(candidates: arena.Row<check.CandidatePtr>, count: i64) -> types.ClassSymPtr needs { arena.Memory } {
+    let class = types.ClassSymPtr {}
+    for candidate in candidates.view() {
+        let f = candidate.get().callee.f
+        if f.get().Owner.is_nil() || f.get().TypeParams.len() > 0 || f.get().Ext || f.get().Params.len() != count || candidate.as_callee().usesVararg() { return types.ClassSymPtr {} }
+        if class.is_nil() || f.get().Owner.IsSubclassOf(class) { class = f.get().Owner }
+    }
+    if candidates.any_match({ candidate => !class.IsSubclassOf(candidate.get().callee.f.get().Owner) }) { types.ClassSymPtr {} } else { class }
+}
+
+priv fn CheckerPtr.parameters_inherited_by(c: check.CheckerPtr, class: types.ClassSymPtr, f: types.FunSymPtr) -> arena.Row<types.Type> needs { arena.Memory } {
+    let given = c.memberSubst(class.This(), f.get().Owner)
+    arena.Row.of<types.Type>([types.Subst_Apply(given, p.get().Type) for p in f.get().Params.view()])
+}
+
+/// Whether each of `ts` is a subtype of the one of `us` in its place
+fn CheckerPtr.are_subtypes(c: check.CheckerPtr, ts: arena.Row<types.Type>, us: arena.Row<types.Type>) -> bool needs { arena.Memory } {
+    for i in 0..ts.len() { if !c.subtype(ts.at(i), us.at(i)) { return false } }
+    true
+}
+
+/// Those of `candidates` that are the most specific by the interfaces that lambdas convert to, if they are equally specific by the function types of these
+fn CheckerPtr.origSAMMaximal(c: check.CheckerPtr, candidates: arena.Row<check.CandidatePtr>, args: arena.Row<syntax.Node>) -> arena.Row<check.CandidatePtr> needs { arena.Memory } {
+    c.set_origSAM(true)
+    let found = c.maximal(candidates, args)
+    c.set_origSAM(false)
+    found
+}
+
+/// The most specific ones of `candidates` that have no type parameters. Without any or with only those, it's none. K2 prefers them if it finds nothing more specific otherwise: for a `D : B, C`, a `B.foo()` comes before a `T.foo()` with a `T : A, T : C`, though neither receiver is a subtype of the other. If the call has a callable reference, it's none too: `byRefShape` comes first then.
+fn CheckerPtr.nonGenericMaximal(c: check.CheckerPtr, candidates: arena.Row<check.CandidatePtr>, args: arena.Row<syntax.Node>) -> arena.Row<check.CandidatePtr> needs { arena.Memory } {
+    // `schedule(this::flush, …)` is the one of a `Callable<V>` if a `Runnable` would drop the result.
+    if args.any_match({ a => syntax.node(a) is .Lambda(l) && !l.get().Ref.is_nil() }) { return arena.Row<check.CandidatePtr> {} }
+    c.nonGenericMaximalOf(candidates, args)
+}
+
+/// `nonGenericMaximal`, whatever the arguments are. If `byRefShape` can't tell the candidates apart, the `foo(::bar)` of a `foo<T>(x: (Int, T) -> Int)` and a `foo(x: (String) -> Int)` is the second one.
+fn CheckerPtr.nonGenericMaximalOf(c: check.CheckerPtr, candidates: arena.Row<check.CandidatePtr>, args: arena.Row<syntax.Node>) -> arena.Row<check.CandidatePtr> needs { arena.Memory } {
+    let plain = candidates.duplicate().remove_matching({ candidate => candidate.get().callee.f.get().TypeParams.len() > 0 })
+    if plain.len() == 0 || plain.len() == candidates.len() { return arena.Row<check.CandidatePtr> {} }
+    c.overriddenGiveWay(c.maximal(plain, args))
+}
+
+/// How many arguments, lambdas or values, `candidate` takes by converting them to an interface
+fn CandidatePtr.conversions(candidate: check.CandidatePtr, args: arena.Row<syntax.Node>) -> i64 needs { arena.Memory } { candidate.as_callee().samArgs(args) + candidate.get().sams.len() }

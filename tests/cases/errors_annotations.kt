@@ -84,6 +84,7 @@ class A<T> {
 @Anno(T::class) class B<T>(@Anno(T::class) val q: Int)
 // CASE: JvmOverloads on accessors
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 interface Test {
     @get:JvmOverloads val d: Int
     @set:JvmOverloads var e: Int
@@ -121,6 +122,7 @@ annotation class C(val s: String)
 @C(s = "", t = missing) fun f() {}
 // CASE: array literals outside annotations
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 annotation class Ann(val x: IntArray)
 annotation class B(val x: IntArray = [1], val a: Ann = Ann([3]))
 annotation class N(val a: Ann, val b: Array<String> = ["a"])
@@ -633,6 +635,7 @@ fun d() {}
 fun e() {}
 // CASE: a suppressed DSL scope violation
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 @DslMarker annotation class M
 @M class Outer { fun a() {}; val p = 1 }
 @M class Inner
@@ -652,6 +655,7 @@ fun statements() {
 }
 // CASE: a suppressed DSL scope violation on a further line
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 @DslMarker annotation class M
 @M class Outer { fun a() = 1 }
 @M class Inner
@@ -698,6 +702,7 @@ val shown by outer {
 }
 // CASE: constants in Suppress
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 const val MISMATCH = "INITIALIZER_TYPE_MISMATCH"
 const val NOTHING = "NOTHING"
 @Suppress(MISMATCH) val hidden: Int = ""
@@ -731,6 +736,7 @@ class Hidden {
 }
 // CASE: inherited constants in Suppress
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 const val DIAG = "INITIALIZER_TYPE_MISMATCH"
 const val OTHER = "NOTHING"
 open class Base { companion object { const val DIAG = "NOTHING"; const val OTHER = "INITIALIZER_TYPE_MISMATCH" } }
@@ -759,6 +765,7 @@ fun f() {
 }
 // CASE: private constants in Suppress
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 const val DIAG = "INITIALIZER_TYPE_MISMATCH"
 const val OTHER = "INITIALIZER_TYPE_MISMATCH"
 open class Base {

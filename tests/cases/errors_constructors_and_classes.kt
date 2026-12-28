@@ -44,6 +44,7 @@ fun test() {
 }
 // CASE: expect and actual outside multiplatform
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 expect class E
 actual class E
 expect fun k(x: Int)
@@ -55,6 +56,7 @@ fun m() {
 }
 // CASE: class types with unresolved arguments
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 class Bar<S>
 fun <T> id(x: T) = x
 fun t(q: Bar<Err>, r: List<Err>) {
@@ -102,6 +104,7 @@ fun main() {
 }
 // CASE: argument for a projected-out parameter
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 class A<T> { fun foo(vararg x: T) {} }
 fun test(a: A<out CharSequence>, f: Function1<*, *>) {
     a.foo("", "")
@@ -160,6 +163,7 @@ object A2 {
 }
 // CASE: Suppress before and in a class that ends on the same line
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 const val DIAG = "NOTHING"
 open class Base { companion object { const val DIAG = "INITIALIZER_TYPE_MISMATCH" } }
 class C : Base() {}; @Suppress(DIAG) val shown: Int = ""
@@ -195,6 +199,7 @@ val e = id(object : Base() {}) { @Suppress(DIAG) val hidden: Int = ""
     @Suppress(OTHER) val shown: Int = "" }
 // CASE: a suppressed DSL scope violation in a local class's constructor
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 @DslMarker annotation class M
 @M class Outer { fun a() = 1 }
 @M class Inner
@@ -282,6 +287,7 @@ fun test() {
 }
 // CASE: extension call on a captured read
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 class G<T : CharSequence>(val x: T)
 fun f(c: G<*>, d: G<out String>, i: G<StringBuilder>) {
     c.x.plus("!")

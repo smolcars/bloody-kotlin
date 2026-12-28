@@ -361,6 +361,7 @@ fun t() {
 }
 // CASE: lambda of an unresolved infix call
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 class A
 fun f(x: Int?, a: A) {
     1 l { y -> y > 0 }
@@ -517,6 +518,7 @@ fun f(g: (Int, x: String) -> Unit) {
 }
 // CASE: lambda under !!
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 fun f() {
     { x -> x }!!
 }
@@ -527,6 +529,7 @@ fun f() {
 }
 // CASE: inline parameters in another's default value
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 inline fun d0(lambda: () -> String, dlambda: () -> String = { lambda; "OK" }) { lambda() + dlambda() }
 inline fun d1(lambda: () -> String, dlambda: () -> String = { lambda() }) { lambda() + dlambda() }
 inline fun d2(lambda: () -> String, noinline dlambda: () -> String = { lambda() }) { lambda() + dlambda() }

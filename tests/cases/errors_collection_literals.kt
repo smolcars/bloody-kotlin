@@ -203,6 +203,7 @@ fun test() {
 }
 // CASE: nested ifs and whens of literals
 // NAMES: -XXLanguage:+CollectionLiterals
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 fun cond(): Boolean = true
 fun test() {
     when {

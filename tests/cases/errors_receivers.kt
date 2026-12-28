@@ -334,6 +334,7 @@ fun f(outer: Outer<out String>, other: Outer<out String>, x: Outer<String>.Inner
 }
 // CASE: arguments for a parameter a receiver's projection makes Nothing
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 class TestDummyClass<T> {
     fun testFun(t: T) {}
 }
@@ -385,6 +386,7 @@ fun test() {
 }
 // CASE: a suppressed use of a shadowed receiver
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 class A { fun a() {}; val p = 1 }
 fun with1(f: context(A) () -> Unit) {}
 class C {

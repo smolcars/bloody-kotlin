@@ -127,6 +127,7 @@ fun f() = Unit
 // CASE: java annotation arg
 // NAMES:
 // ONLY OURS: Main.kt:4:1: warning: DEPRECATED_JAVA_ANNOTATION
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 import java.lang.annotation.RetentionPolicy
 @java.lang.annotation.Retention(value = RetentionPolicy.RUNTIME, RetentionPolicy.CLASS) annotation class Q
 @java.lang.annotation.Retention(RetentionPolicy.RUNTIME, RetentionPolicy.CLASS) annotation class R

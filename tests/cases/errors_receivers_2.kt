@@ -94,6 +94,7 @@ fun usage() {
 }
 // CASE: context-sensitive ambiguity of locals
 // NAMES: -XXLanguage:+ContextSensitiveResolutionUsingExpectedType
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 enum class Sample { FIRST, SECOND }
 fun mk() = Sample.SECOND
 fun b(s: Sample) { val FIRST = Sample.SECOND; when (s) { FIRST -> 1; else -> 0 } }

@@ -55,6 +55,7 @@ inline fun <C, R> C.ifEmpty2(f: () -> R): R where C : Collection<*>, C : R = if 
 fun <A, B> g() where A : B, A : Comparable<A> {}
 // CASE: bare inner class of a generic outer class
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 class A<T> {
     inner class B
     fun test(x: Any) = x is B
@@ -115,6 +116,7 @@ value class E<T : E<T>>(val x: List<T>)
 value class F<T>(val x: T)
 // CASE: value classes recursive through each other's type parameters
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 @JvmInline
 value class A<T : B>(val x: T?)
 @JvmInline

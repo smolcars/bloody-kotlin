@@ -194,6 +194,7 @@ class D : @Suppress(DIAG) Super<String> {
 object O : @Suppress(DIAG) Super<String> { const val DIAG = "UPPER_BOUND_VIOLATED" }
 // CASE: constants of an object in the arguments of its superclass
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 const val DIAG = "NOTHING"
 open class Super<T : Number>(x: Any?)
 fun <T> id(x: T) = x

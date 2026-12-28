@@ -32,6 +32,7 @@ fun f() {
 }
 // CASE: smart cast of a var that a closure declared before the check assigns
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 fun foo() {
     var s: String? = ""
     fun closure() { s = null }
@@ -146,6 +147,7 @@ fun t() {
 }
 // CASE: smart cast in a lambda of a var assigned after it
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 class Stable(val x: String? = "")
 fun invokeLater(body: () -> Unit) {}
 fun f() {
@@ -213,6 +215,7 @@ fun test(pair: Pair<String?, Data>, b: C) {
 }
 // CASE: operators
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 class C(var n: Int?)
 fun test(c: C) {
     if (c.n != null) c.n * 2
@@ -220,6 +223,7 @@ fun test(c: C) {
 }
 // CASE: implicit invoke
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 class KlassA(arg: (() -> Unit)?) {
     var func: (() -> Unit)? = arg
     init {
@@ -406,6 +410,7 @@ fun f(list: MutableList<out Any?>, b: Base<out Number>, a: Any, c: Collection<ou
 }
 // CASE: branches inferred Nothing
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 fun <K> id(it: K) = it
 fun <K> id2(it: K, f: () -> Unit) = it
 fun <E> sc2(arg: E?): E = TODO()

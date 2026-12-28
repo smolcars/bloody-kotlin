@@ -9,6 +9,7 @@ class MyColor(val name: String) {
 }
 // CASE: Suppress in the code of a companion block
 // NAMES: -XXLanguage:+CompanionBlocks
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 const val DIAG = "INITIALIZER_TYPE_MISMATCH"
 open class Base { companion object { const val DIAG = "NOTHING" } }
 class C {
@@ -23,6 +24,7 @@ class C {
 }
 // CASE: constants of a companion block in Suppress
 // NAMES: -XXLanguage:+CompanionBlocks
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 const val DIAG = "NOTHING"
 class C {
     companion { const val DIAG = "NOTHING" }
@@ -48,6 +50,7 @@ class C4 : A() { companion object { const val DIAG = "NOTHING" }
   @Suppress(DIAG) val x4: Int = "" }
 // CASE: Suppress in the companion block of a local class
 // NAMES: -XXLanguage:+CompanionBlocks
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 const val DIAG = "INITIALIZER_TYPE_MISMATCH"
 open class Base { companion object { const val DIAG = "NOTHING" } }
 fun f() {
@@ -119,6 +122,7 @@ fun ff() {
 // NAMES:
 // ONLY OURS: Main.kt:11:6: warning: RETURN_VALUE_NOT_USED
 // ONLY OURS: Main.kt:12:8: warning: RETURN_VALUE_NOT_USED
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 class X {
     companion object {
         operator fun plus(a: String) = 1

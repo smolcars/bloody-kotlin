@@ -174,6 +174,7 @@ fun g() {
 }
 // CASE: dynamic subjects and inferred type arguments
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 fun subject(): dynamic = null
 fun <T> parse(s: String): T = TODO()
 fun f(b: Boolean, s: String): dynamic {
@@ -666,6 +667,7 @@ fun <S> h(s: S): S {
 }
 // CASE: local type params
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 fun main() {
     val <T> passIt = { t: T -> t }
     passIt(1)

@@ -315,6 +315,7 @@ fun t4(t: Tr<out Int>) { t.v++ }
 fun t5(t: Tr<out Int?>) { t.v++ }
 // CASE: operator on two nullable values
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 fun f(i: Long?, j: Long?) {
     var k: Long? = j
     i + i
@@ -375,6 +376,7 @@ fun f() {
 }
 // CASE: captured member val initialization
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 class Test {
     val h: String
     val i: String

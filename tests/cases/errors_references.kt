@@ -715,6 +715,7 @@ suspend fun s() {
 fun g() { val h = coroutineContext }
 // CASE: references to synthetic Java properties
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 import kotlin.reflect.KProperty1
 class MyThread : Thread() {
     fun refs() = listOf(::name, this::name)

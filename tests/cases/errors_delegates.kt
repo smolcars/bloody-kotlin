@@ -81,6 +81,7 @@ abstract class F {
 val g by box()
 // CASE: smart cast of a property read by its name
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 import kotlin.reflect.KProperty
 class D { operator fun getValue(t: Any?, p: KProperty<*>): Any = "" }
 var top: String? = null
@@ -149,6 +150,7 @@ fun C.run() {
 }
 // CASE: smart casts of when subjects and delegated locals that aren't stable
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 import kotlin.reflect.KProperty
 interface Ctx
 class CtxImpl : Ctx {

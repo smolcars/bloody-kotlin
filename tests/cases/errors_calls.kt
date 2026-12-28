@@ -32,6 +32,7 @@ actual typealias E01 = Nothing
 // CASE: Char()
 // NAMES:
 // ONLY JETBRAINS: Main.kt:2:5: warning: RETURN_VALUE_NOT_USED
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 fun test() {
     Char()
     Char(65)

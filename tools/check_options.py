@@ -239,6 +239,94 @@ def copies(o, library):
         o.same(f"copy of {name}", (result[0], "copy" in result[1], "access" in result[1]), (1, True, True))
 
 
+def without_libraries(o):
+    """What the compiler has of its own, which a library takes the place of."""
+    o.says("constructors without a superclass or JDK", o.run("-no-jdk", "-d", "out", *o.folder(
+        "class A {\n    constructor(x: Int)\n    constructor() : super()\n    constructor(s: String) : this(1)\n}\n")), 0)
+    # A lambda is a method of the class around it. Only the interfaces of functions are written, if no library has them.
+    lambdas = str(ROOT / "tests/fixtures/testdata/run/lambdas.kt")
+    interfaces = [f"kc/jvm/functions/Function{count}.class" for count in range(4)]
+    for path, more in (([], interfaces), (["-cp", str(Path(os.environ["KOTLIN_HOME"]) / "lib/kotlin-stdlib.jar")], [])):
+        o.folder()
+        o.says(f"lambdas {path[:1]}", o.run("-nowarn", *path, "-d", "out", lambdas), 0)
+        found = sorted(file.relative_to(o.dir / "out").as_posix() for file in (o.dir / "out").rglob("*.class"))
+        o.same(f"classes of lambdas {path[:1]}", found, sorted(["Button.class", "Counter.class", "Holder.class", "LambdasKt.class", *more]))
+    # As kotlinc, `require` and `TODO` are the library's if it has the file Standard.kt, even without Preconditions.kt.
+    names = o.folder("package kotlin\n\npublic fun <R> runIt(block: () -> R): R = block()\n")
+    (o.dir / names[0]).rename(o.dir / "Standard.kt")
+    library = o.dir / "library"
+    o.says("a small library", o.run("-Xallow-kotlin-package", "-module-name", "lib", "-d", str(library), "Standard.kt"), 0)
+    source = "fun f(x: Int): Int {\n    require(x > 0)\n    return check(x)\n}\nfun g(): Int = TODO()\n"
+    for path, lines in (([], ["3:12", "3:18"]), (["-cp", str(library)], ["2:5", "3:12"])):
+        code, output = o.run(*path, "-d", "out", *o.folder(source))
+        o.same(f"assertions {path[:1]}", (code, re.findall(r"^a\.kt:(\d+:\d+): ", output, re.M), "unresolved" in output), (1, lines, bool(path)))
+
+
+def modules(o, library):
+    """Two libraries with the same module name, as Gradle names modules after their folders, have one file each with the same path."""
+    libraries = []
+    for package, word in (("a", "hello"), ("b", "world")):
+        names = o.folder(f'package {package}\n\nfun {word}() = "{word}"\n')
+        # Both have this one, which is one function to call and not two.
+        (o.dir / "same.kt").write_text("package l\n\nfun same() = 1\n")
+        o.says(f"library {package}", o.run("-module-name", "common", "-cp", library, "-d", "out", *names, "same.kt"), 0)
+        libraries.append(str(o.dir / "out"))
+    path = os.pathsep.join((library, *libraries))
+    names = o.folder('import a.hello\nimport b.world\n\nfun main() {\n    println(hello() + " " + world() + l.same())\n}\n')
+    o.says("program", o.run("-cp", path, "-d", "out", *names), 0)
+    done = subprocess.run(["java", "-cp", os.pathsep.join(("out", path)), "AKt"], cwd=o.dir, capture_output=True, text=True, timeout=60)
+    o.same("what the program prints", (done.returncode, done.stdout), (0, "hello world1\n"))
+
+
+def outside(o, library):
+    """Names in backticks or in a class file that would put a class outside the output folder."""
+    def stray(name, out):
+        """Such a class is in this folder, or in the one of all checks if its name goes up far enough."""
+        found = [path for path in (*o.dir.rglob("*.class"), *o.root.rglob("*evil*.class")) if o.dir / out not in path.parents]
+        o.same(f"files outside the folder: {name}", [str(path) for path in found], [])
+    for source in ("class `x/../../../evil` {}", "class A { class `/../../../evil` }", "object `x/../../../evil`", "interface `x/../../../evil`",
+                   "fun f() { class `x/../../../evil` }", 'enum class E { `x/../../../evil` { override fun toString() = "" } }',
+                   "val x = object { fun `a/../../../../evil`() = { 1 } }", "class `..`", "class `.`", "class `/A`", "class `a//A`", "class `A/`", "class `a/../A`", "class `a\\b`", *(f'@file:JvmName("{name}")\nfun f() {{}}' for name in ("..", "/A", "a//A", "A/", "a/../A")),
+                   '@file:JvmName("a\\\\b")\n@file:JvmMultifileClass\nfun f() {}'):
+        # Without the library the compiler doesn't check @JvmName. Then the class writer refuses it.
+        for path in ([], ["-cp", library]):
+            names = o.folder(source + "\n")
+            o.same(f"exit code for {source!r} {path[:1]}", o.run(*path, "-d", "a/b/out", *names)[0], 1)
+            stray(source, "a/b/out")
+        # A server creates the files of the classes that it expects before it has checked them.
+        request = json.dumps(["-d", "a/b/out", *o.folder(source + "\n")]) + "\n"
+        answers = [json.loads(line)["code"] for line in o.run("-serve", stdin=2 * request.encode())[1].splitlines()]
+        # It ends after a class that it can't write.
+        o.same(f"server's codes for {source!r}", set(answers), {1})
+        stray(source, "a/b/out")
+    # A class copied from an inline function has the function's name in its own.
+    name = b"xQQQQQQQQQQQQQevilinl"
+    names = o.folder(f'package lib\n\n@JvmName("{name.decode()}")\ninline fun <reified T> make(): Any = object {{ override fun toString() = T::class.java.name }}\n')
+    o.says("library", o.run("-module-name", "lib", "-cp", library, "-d", "out", *names), 0)
+    file = o.dir / "out/lib/AKt.class"
+    data = file.read_bytes()
+    o.same("name in the library", name in data, True)
+    file.write_bytes(data.replace(name, b"x/../../../../evilinl"))
+    path = os.pathsep.join((str(o.dir / "out"), library))
+    o.says("inline function with a bad name", o.run("-cp", path, "-d", "x/y/out", *o.folder("fun main() { println(lib.make<String>()) }\n")), 1, "isn't a valid JVM method name")
+    stray("the inline function's", "x/y/out")
+
+
+def order(o):
+    """Errors are in the order of the absolute paths, compared as UTF-16, also if some paths are relative and the shell came through a link."""
+    names = ["a.kt", "b.kt", "xZ.kt", "\U0001f600.kt", "\uff21.kt"] if sys.platform == "win32" else ["a.kt", "b.kt", "x\\a.kt", "xZ.kt", "\U0001f600.kt", "\uff21.kt"]
+    o.folder()
+    for name in names: (o.dir / name).write_text('private val wrong: Int = "s"\n')
+    link = o.dir / "1/2/3/4/5/6/7/8/9/link"
+    link.parent.mkdir(parents=True)
+    link.symlink_to(o.root)
+    given = [os.path.relpath(o.dir / name, o.root) if at % 2 else str(o.dir / name) for at, name in enumerate(names)]
+    done = subprocess.run([o.compiler, "-no-jdk", "-d", str(o.dir / "out"), *given[::-1]], cwd=o.root, env={**os.environ, "PWD": str(link)}, capture_output=True, timeout=60)
+    text = (done.stdout + done.stderr).decode()
+    places = [text.find(f"{name}:1:") for name in names]
+    o.same(f"order of the errors in {text}", (done.returncode, min(places) >= 0, places, text.count(".kt:1:")), (1, True, sorted(places), len(names)))
+
+
 def files(o):
     o.folder()
     (o.dir / "a b.kt").write_text("fun main() {}\n")
@@ -291,7 +379,7 @@ def main():
     library = str(Path(os.environ["KOTLIN_HOME"]) / "lib/kotlin-stdlib.jar")
     with tempfile.TemporaryDirectory(dir=work / "tmp") as tmp:
         o = Options(str((args.compiler or work / "bin" / COMPILER).resolve()), Path(tmp).resolve())
-        options(o); releases(o); warnings(o); recovered(o, library); copies(o, library); files(o); server(o)
+        options(o); releases(o); warnings(o); recovered(o, library); copies(o, library); without_libraries(o); modules(o, library); outside(o, library); order(o); files(o); server(o)
     for difference in o.wrong: print(difference)
     if o.wrong: sys.exit(f"{len(o.wrong)} checks of options failed")
     print(f"{o.checks} compiles did what their options say")

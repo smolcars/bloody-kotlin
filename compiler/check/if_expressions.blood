@@ -1,0 +1,199 @@
+/// `if`
+namespace check
+
+/// An `if` while its branches are checked
+priv struct CheckedIf {
+    x: syntax.IfPtr
+    is_value: bool
+    /// The type expected of its value, which each branch is checked with
+    expected: types.Type
+    /// What the order of the branches and their common type go by: `expected`, or nothing if a branch can contradict it
+    want: types.Type
+    /// A branch that can't be of the type `expected` is checked without it, see `contradictingBranch`.
+    can_contradict: bool = false
+    is_hinted: bool
+    is_dependent: bool
+    /// Where its branches' open calls go
+    sink: check.SystemPtr
+    /// The types of the branches of the `if`s and `when`s around, which the class of a collection literal comes from
+    outer: arena.Row<types.Type>
+    pending: rt.Ptr<arena.Row<check.PendingBranch>>
+    /// What the variables are at the ends of the branches
+    exits: arena.Row<check.BranchExitPtr> = arena.Row<check.BranchExitPtr> {}
+}
+
+/// A branch with what its condition says of variables
+@derive(Copy)
+priv struct IfBranch {
+    body: syntax.BlockPtr
+    narrows: arena.Row<check.Narrow>
+    /// It is only a collection literal without an expected type, or an `if` or a `when` with one, see `clDeep`.
+    has_literal: bool = false
+}
+
+/// The type of `x`, whose value `want` is expected of if it is used.
+pub fn CheckerPtr.ifExpr(c: check.CheckerPtr, x: syntax.IfPtr, want: types.Type, valueUsed: bool) -> types.Type needs { arena.Memory } {
+    let sink = c.takeBranchSink()
+    let is_hinted = valueUsed && sink.is_nil() && c.hinted(x.as_node())
+    let is_dependent = is_hinted || c.elaArg() == x.as_node()
+    let outer = c.takeCLOuter()
+    let outer_sink = c.sinkLambdas(!sink.is_nil() && c.branchArg())
+    let _ = c.value(x.Cond(), types.BoolType)
+    c.wantBool(x.Cond())
+    let (when_true, when_false) = c.narrowing(x.Cond())
+    let is_alone = x.Else().is_nil()
+    // An empty branch without braces, as in `if (c) else x`, has no value, but `{}` is Unit.
+    if valueUsed && !c.tailIfs().get(x) && !is_alone && (is_bare_empty(x.Then()) || is_bare_empty(x.Else())) { c.refuse(x.P(), checks.IF_WITHOUT_VALUE, []) }
+    let i = CheckedIf {
+        x: x, is_value: valueUsed, expected: want, want: want, is_hinted: is_hinted, is_dependent: is_dependent, sink: sink, outer: outer,
+        pending: rt.Ptr.new<arena.Row<check.PendingBranch>>(arena.Row<check.PendingBranch> {}),
+    }
+    // A generic call that can't be of the class of `want` is inferred from the join of the branches, which is completed without it. The other branches still expect it.
+    if valueUsed && sink.is_nil() && !is_alone && (is_hinted || c.contradictingBranch(x.Then(), want) || c.contradictingBranch(x.Else(), want)) {
+        i.can_contradict = true
+        i.want = types.InvalidType
+    }
+    let t = if is_alone { c.check_if_alone(mut i, when_true, when_false) } else { c.check_if_else(mut i, IfBranch { body: x.Then(), narrows: when_true }, IfBranch { body: x.Else(), narrows: when_false }) }
+    // Variables have the join of their types at the ends of the branches: those that a branch assigns, and those that the condition or a cast narrows. `prev` is a Node after
+    // `if (prev === this) findHead() else (prev as Node)`.
+    c.merge(i.exits)
+    c.set_lambdaSink(outer_sink)
+    t
+}
+
+// Without `else`
+
+priv fn CheckerPtr.check_if_alone(c: check.CheckerPtr, mut i: CheckedIf, when_true: arena.Row<check.Narrow>, when_false: arena.Row<check.Narrow>) -> types.Type needs { arena.Memory } {
+    let x = i.x
+    let needs_else = i.is_value && !c.tailIfs().get(x)
+    // The branch isn't there because of a syntax error, as in an `if (c)` at the end of a block. K2 doesn't report that `if`.
+    let is_missing = x.Then().Stmts().len() == 1 && syntax.node(x.Then().Stmts().at(0)) is .ExprStmt(s) && syntax.IsInvalid(s.X())
+    // K2 types it by its branch, which then mismatches an expected type as a whole: also for `val u: Unit = if (c) 42`.
+    let has_type_of_branch = needs_else && !is_missing && !c.unitReturned(x.as_node(), i.want)
+    if has_type_of_branch { i.expected = types.InvalidType }
+    let (t, exit) = c.check_if_branch(i, IfBranch { body: x.Then(), narrows: when_true }, .None, false)
+    i.exits = arena.Row.of<check.BranchExitPtr>([exit, c.startExit(when_false)])
+    c.note_failed_builders(i, arena.Row.of<syntax.BlockPtr>([x.Then()]))
+    if needs_else { c.markElseless(x.as_node()) }
+    if !needs_else || is_missing {
+        let _ = c.completeBranches(i.pending.get(), types.NothingType, check.noWant, false, false)
+        return types.UnitType
+    }
+    c.refuse(x.P(), checks.IF_WITHOUT_VALUE, [])
+    if !has_type_of_branch { return types.InvalidType }
+    let whole = c.completeBranches(i.pending.get(), t, check.noWant, true, false)
+    if whole.kind == .Invalid || whole.kind == .Nothing { types.InvalidType } else { whole }
+}
+
+/// Notes the calls of builders in the branches that failed, if they are the value of a builder's lambda.
+priv fn CheckerPtr.note_failed_builders(c: check.CheckerPtr, i: CheckedIf, bodies: arena.Row<syntax.BlockPtr>) needs { arena.Memory } {
+    if c.pclaRuns().len() > 0 && (i.is_value || c.pclaLambdaTail(i.x.as_node())) { c.pclaFailedBranches(i.x.P(), bodies) }
+}
+
+// With `else`
+
+priv fn CheckerPtr.check_if_else(c: check.CheckerPtr, mut i: CheckedIf, first: IfBranch, second: IfBranch) -> types.Type needs { arena.Memory } {
+    // A collection literal without an expected type takes its class from the type of the other branch, which is checked first, and those of the branches around. So do the literals of an `if` or a
+    // `when` in a branch.
+    let (first, second) = (first, second)
+    if i.expected.kind == .Invalid && i.sink.is_nil() {
+        first.has_literal = c.clDeep(first.body)
+        second.has_literal = c.clDeep(second.body)
+    }
+    let bodies = arena.Row.of<syntax.BlockPtr>([first.body, second.body])
+    let first_type = types.NothingType
+    let second_type = types.NothingType
+    if c.is_first_checked_last(i, first, second) {
+        let (t, second_exit) = c.check_if_branch(i, second, .Some((first, first_type)), true)
+        second_type = t
+        let (t, first_exit) = c.check_if_branch(i, first, .Some((second, second_type)), false)
+        first_type = t
+        i.exits = arena.Row.of<check.BranchExitPtr>([first_exit, second_exit])
+    } else {
+        let (t, first_exit) = c.check_if_branch(i, first, .None, false)
+        first_type = t
+        let (t, second_exit) = c.check_if_branch(i, second, .Some((first, first_type)), true)
+        second_type = t
+        i.exits = arena.Row.of<check.BranchExitPtr>([first_exit, second_exit])
+    }
+    c.note_failed_builders(i, bodies)
+    if i.is_value { c.value_of_branches(i, bodies, first_type, second_type) } else { c.finish_if_statement(i, bodies, first_type, second_type) }
+}
+
+/// Whether the first branch is checked after the second, whose type it needs.
+priv fn CheckerPtr.is_first_checked_last(c: check.CheckerPtr, i: CheckedIf, first: IfBranch, second: IfBranch) -> bool needs { arena.Memory } {
+    // Of two literals, that is one that nothing says the elements of: `if (c) [[]] else [[1]]` is a `List<List<Int>>`.
+    if first.has_literal && (!second.has_literal || c.clVacant(first.body) && !c.clVacant(second.body)) { return true }
+    if !i.is_value || second.has_literal { return false }
+    // A lambda without parameters may have an `it`, whose type a function in the other branch says.
+    let lambda = check.blockLambda(first.body)
+    if i.want.kind == .Invalid && !lambda.is_nil() && !lambda.Arrow() && lambda.Ref().is_nil() && !lambda.Anon() && !lambda.SuspendMod() && check.blockLambda(second.body).is_nil() { return true }
+    // A reference to one of several functions takes the one that the other branch's type fits.
+    i.expected.kind == .Invalid && c.refsIn(check.lastExpr(first.body)).len() > 0 && c.refsIn(check.lastExpr(second.body)).len() == 0
+}
+
+/// Checks a branch, after the `other` one if there is one, which comes with its type. Returns its type and what the variables are at its end.
+priv fn CheckerPtr.check_if_branch(c: check.CheckerPtr, i: CheckedIf, branch: IfBranch, other: Option<(IfBranch, types.Type)>, is_else: bool) -> (types.Type, check.BranchExitPtr) needs { arena.Memory } {
+    let body = branch.body
+    check.CheckerPtr.push(c)
+    c.r#scope().set_narrows(branch.narrows)
+    let exit = c.watchExit()
+    let named: Option<syntax.IdentPtr> = if is_else && other is .Some((_, t)) { c.csrBranch(body, i.is_value, arena.Row.of<types.Type>([t])) } else { .None }
+    if branch.has_literal {
+        let around = i.outer
+        // A literal in the first branch says nothing of one in the `else`.
+        if other is .Some((o, t)) && !(is_else && o.has_literal) { around = arena.Row.of<types.Type>([check.pendingType(i.pending.get(), o.body, t)]).with_all(i.outer) }
+        c.clBranchFor(body, around)
+    }
+    let want = check.litBranchWant(body, if i.can_contradict && c.contradictingBranch(body, i.expected) { types.InvalidType } else { i.expected }, i.is_dependent)
+    if other is .Some((o, t)) {
+        want = c.lambdaBranchWant(body, t, want, i.is_value)
+        c.otherBranches(check.lastExpr(body), arena.Row.of<syntax.BlockPtr>([o.body]), arena.Row.of<types.Type>([t]))
+    }
+    let t = c.ifBranch(body, want, i.is_value, i.sink.is_nil(), i.pending, i.is_dependent, i.sink)
+    c.set_clOuter(arena.Row<types.Type> {})
+    c.end_csr_branch(named)
+    check.CheckerPtr.pop(c)
+    (t, exit)
+}
+
+/// Completes the branches of an `if` whose value isn't used.
+priv fn CheckerPtr.finish_if_statement(c: check.CheckerPtr, i: CheckedIf, bodies: arena.Row<syntax.BlockPtr>, first: types.Type, second: types.Type) -> types.Type needs { arena.Memory } {
+    let does_jump = check.jumped(i.pending.get(), arena.Row.of<types.Type>([first, second]), bodies)
+    c.selectBound(i.pending.get(), bodies)
+    let intersections = c.statementInters(i.pending.get(), bodies)
+    let t = c.unusedJoin(types.NothingType, bodies)
+    let _ = c.completeBranches(i.pending.get(), t, check.noWant, false, does_jump)
+    c.uncheckTails(bodies, t)
+    if intersections is .Some(checked) { c.note_empty_intersections(checked) }
+    c.noteBranchJoin(i.x.as_node(), c.statementJoin(bodies))
+    let do_all_jump = check.inferredJump(first, bodies.at(0)).kind == .Nothing && check.inferredJump(second, bodies.at(1)).kind == .Nothing
+    if do_all_jump { types.NothingType } else { types.UnitType }
+}
+
+/// The type of an `if` whose value is used.
+priv fn CheckerPtr.value_of_branches(c: check.CheckerPtr, i: CheckedIf, bodies: arena.Row<syntax.BlockPtr>, first: types.Type, second: types.Type) -> types.Type needs { arena.Memory } {
+    let x = i.x
+    let pending = i.pending.get()
+    let does_jump = check.jumped(pending, arena.Row.of<types.Type>([first, second]), bodies)
+    let (joined, is_joined) = c.joinBranches(first, second, i.want, x.P())
+    if !is_joined {
+        c.refuse(x.P(), checks.NO_COMMON_TYPE, [c.shown(first), c.shown(second)])
+        return types.InvalidType
+    }
+    let t = c.joinDead(bodies, pending, joined, i.want, x.P())
+    if !i.sink.is_nil() { return c.ownLits(bodies, x.Else(), c.sinkBranches(i.sink, pending, t), false) }
+    let is_unknown = i.want.kind == .Invalid
+    t = c.completeBranches(pending, t, check.orHint(i.want, if i.is_hinted { i.expected } else { types.InvalidType }, t), true, does_jump)
+    if is_unknown || c.takesInt(i.want) { t = c.ownLits(bodies, x.Else(), t, !is_unknown) }
+    if is_unknown {
+        c.noteBranchJoin(x.as_node(), t)
+        c.refLambdaBranches(pending, bodies)
+    }
+    t
+}
+
+// Empty branches
+
+/// Whether `b` is an empty branch without braces.
+fn is_bare_empty(b: syntax.BlockPtr) -> bool needs { arena.Memory } { b.Stmts().len() == 0 && syntax.Pos.same(b.End(), syntax.Pos {}) }

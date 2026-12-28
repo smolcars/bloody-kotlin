@@ -13,7 +13,7 @@ remain in history.
 | Syntax, types, checking and lowering | [syntax](../compiler/syntax), [types](../compiler/types), [check](../compiler/check) and [lower](../compiler/lower) |
 | Rules about declarations and constants | [checks](../compiler/checks) has the rules that don't need the shared heap. [check](../compiler/check) describes the program to them and reports what they find. |
 | Classes of libraries and Java | [library](../compiler/library) has the rules for reading them, without the shared heap: what a class of Java or of a library declares, which of it Kotlin sees, and what the annotations about null say. The files `java*.blood` and `kotlin*.blood` in check make the symbols, `classtable`, `packageclass` and `functionclass` find the class of a name, and `inline_functions` reads the bodies to copy. |
-| Type inference | [infer](../compiler/infer) replaces the inference in check step by step. Literals and branches use it. See its [design](INFERENCE.md). |
+| Type inference | [infer](../compiler/infer) replaces the inference in check step by step. Literals, branches and calls of one generic function use it. See its [design](INFERENCE.md). |
 | Compiler plugins | [plugins](../compiler/plugins) has a package for each plugin: Parcelize, Compose, serialization and Metro. A package gets plain descriptions of the program. Parcelize and Metro return Kotlin code and errors. Metro plans a graph from facts alone: it lists those that it misses, and starts again when it has them. Compose returns what to do and a list of steps, which codegen turns into instructions, and serialization does both. Files with the plugins' names in check and codegen describe the program and use the result. |
 | JVM output | [codegen](../compiler/codegen), [classfile](../compiler/classfile) and [inline](../compiler/inline), which copies inline function bodies into their callers |
 | Libraries on the class path | [classpath](../compiler/classpath) indexes JARs and the JDK. [jvm](../compiler/jvm) reads the declarations of class files, and [classfile](../compiler/classfile) hands them to the packages that still use the shared heap. [metadata](../compiler/metadata) reads and writes Kotlin metadata. [javasrc](../compiler/javasrc) reads Java source files. |
@@ -57,9 +57,9 @@ programs print. A case can hold several files, a library, a compiler plugin
 or code that both must reject or print the same warnings for. A file can also
 hold several small cases, as for the errors of a plugin. The
 [runner](../tools/compare_cases.py) describes the format. A library is built and used with every mix of the two
-compilers. For behavior of the command itself, write a failing test in
-`tools/test_*.py` that runs the built executable in a temporary directory.
-Run it again after the fix.
+compilers. For behavior of the command itself, add a failing check to
+[check_options.py](../tools/check_options.py) or, for files,
+[check_files.py](../tools/check_files.py). Run it again after the fix.
 
 ## Verification
 

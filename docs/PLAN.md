@@ -42,10 +42,12 @@ this order:
      the old code and kotlinc on the test suites. It types branches of
      finished values at least as well in every category.
    - [x] Switch over the literals and branches whose parts have finished types.
-     The old rules stay for those that hold a generic call or a lambda.
-   - [ ] Solve calls in the core as well: generic calls, overloads, lambdas
-     and functional interfaces are done; the compiler doesn't use them yet.
-     Then delete the old rules.
+     The old rules stay for those that hold a lambda, or a generic call that
+     the core doesn't solve yet.
+   - [ ] Solve calls in the core as well. The compiler uses it for calls of one
+     generic function, with [some exceptions](INFERENCE.md#boundary-with-the-old-checker).
+     The core can also do overloads, lambdas and functional interfaces, which
+     the compiler doesn't use yet. Then delete the old rules.
 3. [x] **One parser.** `psi` and `lower` replaced the old parser in `syntax`,
    which couldn't parse some valid code and accepted some invalid code.
 4. [ ] **Mechanical cleanup.** Trace calls, string tables, numbered callbacks,
@@ -66,9 +68,9 @@ field by field at offsets (`rt.Field`). Reads take the whole record,
 left in each package, most of it field offsets. CI fails when a package gets
 more, unless others lose as many.
 
-Nearly every function still needs the shared memory of the arena and says so
-with `needs { arena.Memory }`. That ends only where code works on values instead
-of places in memory.
+Most functions still need the shared memory of the arena, in `check`, `codegen`
+and `lower` nearly all of them, and say so with `needs { arena.Memory }`. That
+ends only where code works on values instead of places in memory.
 
 Speed and memory have no limits per change until then, except that nothing may
 get about twice as slow, run out of memory or get slow with the size of the
@@ -180,12 +182,13 @@ Known limits outside both phases:
 
 ### The checker
 
-The rules live in [compiler/checks](../compiler/checks), which works on plain
-values and can't reach the shared heap. `check` walks the program, describes it
-to the rules and reports what they return. All checks of declarations, of control
-flow and of names and references are rewritten that way. What is left in `check`
-belongs to the inference, step 2 above: functions that only the old one uses go
-with it.
+The checks of declarations, control flow, names and references are rewritten by
+hand. Many of their rules live in [compiler/checks](../compiler/checks), which
+works on plain values and can't reach the shared heap: `check` describes the
+program to them and reports what they return. Other rules, such as those about
+overriding, still work on the shared heap in `check` itself. `check` also makes
+the symbols of libraries, describes the program to the plugins and holds the old
+inference, which goes with step 2 above.
 
 Still open is one definition of "overrides", which some checks of inheritance need.
 The [known gaps](#known-gaps) name what goes wrong without it.

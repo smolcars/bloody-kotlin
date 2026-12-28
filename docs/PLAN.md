@@ -382,6 +382,7 @@ that returns one. None has a fix planned yet.
 
 - Metro: `@ContributesIntoSet` on a class that has no constructor to inject.
 - Compose: a composable call inside `runCatching { }`.
+- Compose: a `@Composable operator fun setValue`.
 - The code of JetBrains' tests `javaEnumAdditionalCases`,
   `javaConstFieldFromKotlinTopLevel` and `javaClassWithEmptyAnnotationName` passes the
   checks and then stops with an error of another kind.
@@ -508,6 +509,8 @@ that returns one. None has a fix planned yet.
 
 **Refused, but valid**
 
+- Compose: a `try` around an object whose initializer declares a local `val m by D()` with
+  a composable `getValue` and never reads `m`.
 - A private function with the name of a class that it makes, inside another
   class: `class T { private fun Reader(s: String) = Reader(s.map { it - '0' }) }`
   for a `class Reader(n: List<Int>)`.

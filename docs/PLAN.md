@@ -261,7 +261,7 @@ the declarations, describes each one to the rules and reports what they return.
 | 5 | `overloads` | 1,222 | yes |
 | 6 | `classrules`, `operatorof`, `initorder`, `repeatable`, `annottarget`, `annotambig` | 1,479 | yes |
 | 7 | `inherited`, `inheritedprop`, `strict_equals`, `delegationself`, `delegationgeneric` | 2,590 | yes |
-| 8 | `inlinechecks`, `inlinevisible`, `inline` | 2,611 | |
+| 8 | `inlinechecks`, `inlinevisible`, `inline` | 2,611 | yes |
 | 9 | `variance`, `bounds`, `typeparams` | 1,615 | |
 | 10 | `visibility`, which every part uses | 1,530 | |
 | 11 | `annotation`, `annotations`, `annotresolve`, `annottypeargs`, `typeannot`, `jvmannot` and smaller ones | 5,721 | |

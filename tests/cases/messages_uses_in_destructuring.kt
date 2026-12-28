@@ -9,4 +9,5 @@ annotation class Fresh
 @OptIn(Fresh::class) fun make(): New = New(1, 2)
 
 fun parts() { val (x, y) = make(); println(x + y) }
-fun lambda() { listOf(make()).forEach { (x, y) -> println(x + y) } }
+fun lambda(): (New) -> Unit = { (x, y) -> println(x + y) }
+fun skipped() { val (_, y) = make(); println(y) }

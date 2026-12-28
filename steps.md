@@ -43,6 +43,26 @@ git diff a86d79a9 --stat                                # must show only your ow
 Never use `-s ours` without the merge in the first line, or your branch undoes #175. By hand: nothing in the known forms. `blood check` refuses
 what is left: a field or a method on such a constant.
 
+## 4. Go's deferred calls became `defer` blocks (#188)
+
+Only needed if `git merge origin/main` has conflicts, or if your branch adds an `rt.defer_call`.
+
+```
+git fetch origin
+git merge 330b7d456                                     # main just before, with #163; resolve conflicts as usual
+git show origin/scripts/defers:defers.py > "$TMPDIR/defers.py"
+python3 "$TMPDIR/defers.py"                             # a few seconds
+git add -A && git commit -m "Use Blood's defer"
+DEFERS=$(git log origin/main -1 --format=%H --fixed-strings --grep="Use Blood's defer instead of Go's deferred calls")
+git diff --binary origin/scripts/defers~1 $DEFERS | git apply --3way --index   # what #188 changed by hand
+git commit -m "Take over the changes by hand"
+git merge -s ours $DEFERS -m "Merge the defer blocks"
+git diff $DEFERS --stat                                 # must show only your own changes
+```
+
+The last line is only right if #188 came directly after `330b7d456`. If another PR is between them, merge that one instead of `330b7d456`.
+By hand: what the script prints after its counts and that is in one of your own files.
+
 ## At the end
 
 `git merge origin/main`, then build. `blood check` doesn't show `bad_callback` and `UseUninit`.
@@ -63,6 +83,7 @@ what is left: a field or a method on such a constant.
 | `syntax.CallPtr { h: gen.expect(x, ...).d.to_u32() }` | `syntax.CallPtr.expect(x)`, or `.narrow(x)` for `(call, ok)` |
 | `rt.Iface { t: typeid.T_syntax_CallPtr, d: ... }` | `call.as_node()` |
 | `rt.iface_eq(a, b)` of nodes | `a == b` |
+| `rt.defer_call(rt.Func.of(N, env))`, `rt.defer_mark()`, `rt.defer_end(mark)` | `defer { F(...) }` in the block that needs it. It doesn't run after a panic, and can't contain a `return` |
 | the enum `syntax.Node` | `syntax.NodeKind` |
 | `types.StringType.K` | `types.String` |
 | `types.IntType.get_()`, `check.noWant.get_()` | `types.IntType`, `check.noWant` |

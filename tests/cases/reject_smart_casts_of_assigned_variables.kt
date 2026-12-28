@@ -7,7 +7,19 @@ class Checker {
         return x!!.hashCode()
     }
 }
+class Node(val value: Int, val next: Node?)
+@OptIn(ExperimentalContracts::class) fun myRequire(c: Boolean, x: Any?) { contract { returns() implies c }; if (!c) throw IllegalStateException() }
 fun two(a: Any?, b: Any?) = 1
+fun nextRequired(first: Node) { var n = first; n = requireNotNull(n.next)
+    println(n.next.value) }
+fun nextCast(first: Node) { var n = first; n = n.next as Node
+    println(n.next.value) }
+fun nextAsserted(first: Node) { var n = first; n = n.next!!
+    println(n.next.value) }
+fun byContract(first: Int?, c: Boolean) { var i = first; myRequire(i != null, if (c) { i = null; 1 } else 2)
+    println(i + 1) }
+fun byContractWithFitting(first: Int?, c: Boolean) { var i = first; myRequire(i != null, if (c) { i = 5; 1 } else 2)
+    println(i + 1) }
 fun either(first: String?, c: Boolean) { var s = first; if (s != null || (if (c) { s = "a"; true } else { s = "b"; true }))
     println(s.length) }
 fun eitherByRun(first: Any?) { var s = first; if (s is Int || run { s = 5; true })

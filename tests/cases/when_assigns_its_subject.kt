@@ -20,6 +20,13 @@ fun coveredBefore(first: S, c: Boolean) { var s = first; if (s is S.C) return; p
 fun coveredEntries(first: E?, c: Boolean) { var e = first; if (e == null || e == E.A) return; println(when (e) { E.B if (if (c) { e = E.A; false } else false) -> 0; E.B -> 1; E.C -> 2 }) }
 fun laterBySameType(first: Any) { var x = first; when (x) { is String if later { x = "a" } > 5 -> println(x.length); is String -> println(x.length + 1); else -> println(x) } }
 fun numbers(first: Double?, c: Boolean) { var y: Any? = first; when (y) { !is Double -> println("no"); if (c) { y = 1; 1.5 } else 2.5 -> println("equal"); 0.0 -> println("zero"); else -> println("else $y") } }
+fun zero(x: Int) = 0.0
+fun compared(first: Any, c: Boolean) { var y = first; when (y) { zero(if (c) { y = 1.5; 1 } else { y = 2.5; 2 }) -> println("zero $y"); else -> println("else $y") } }
+fun comparedAfterGuard(first: Any, c: Boolean) { var y = first; when (y) { is Double if (if (c) { y = 1; false } else false) -> {}; 0.0 -> println("zero $y"); else -> println("else $y") } }
+fun comparedAsDouble(first: Any?) { var y = first; when (y) { !is Double -> println("no"); zero(run { y = 1; 2 }) -> println("zero $y"); -0.0 -> println("minus $y"); else -> println("else $y") } }
+fun parameter(a: Any, c: Boolean) { var x = a; when (x) { is Int if (if (c) { x = 1; false } else false) -> {}; is String -> println(a.length); else -> println(a) } }
+fun parameterNotNull(a: Int?, c: Boolean) { var x = a; when (x) { if (c) { x = 1; 5 } else 6 -> println("equal"); null -> println("null"); else -> println(a + 1) } }
+fun otherVariable(first: Node, c: Boolean) { var n = first; val a = n.next; when (n.next) { is Node if (if (c) { n = Node(1, null); false } else false) -> {}; null -> println("null"); else -> println(a.value) } }
 fun value(first: Int?, c: Boolean): String { var i = first; return when (i) { 6 -> "six"; if (c) { i = 7; 1 } else 2 -> "equal $i"; 5 -> "five $i"; else -> "else $i" } }
 fun counted(first: Int?) { var i = first; when (true) { (i != null && i++ > 0) -> println(i + 1); else -> println(i) } }
 fun countedInOr(first: Int?) { var i = first; when (true) { (i == null || i++ > 0) -> println(i); else -> println(i + 1) } }
@@ -32,7 +39,10 @@ fun main() {
         for (n in listOf(null, Node(1, null), Node(1, Node(2, null)), Node(3, Node(4, null)))) ofSafeCall(n, c)
         for (s in listOf(S.A(1), S.B(2), S.C())) { covered(s, c); coveredBefore(s, c) }
         for (e in listOf(null, E.A, E.B, E.C)) coveredEntries(e, c)
-        for (d in listOf(null, 0.0, -0.0, 1.5, 2.5, Double.NaN)) numbers(d, c)
+        for (d in listOf(null, 0.0, -0.0, 1.5, 2.5, Double.NaN)) { numbers(d, c); comparedAsDouble(d) }
+        for (x in listOf("a", 1, 0.0, -0.0, 1.5)) { compared(x, c); comparedAfterGuard(x, c); parameter(x, c) }
+        for (i in listOf(null, 5, 6, 7)) parameterNotNull(i, c)
+        for (n in listOf(Node(1, null), Node(1, Node(2, null)))) otherVariable(n, c)
         checkedAfterIt(c)
     }
     for (x in listOf(1, "abc", StringBuilder("sb"))) { ofSeveralTypesByName(x); laterBySameType(x) }

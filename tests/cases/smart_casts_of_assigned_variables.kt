@@ -1,5 +1,18 @@
 // What an expression says of a variable that a part of it assigns, and what the conditions of a `when` say once they have run.
+import kotlin.contracts.*
+class Node(val value: Int, val next: Node?)
+@OptIn(ExperimentalContracts::class) fun myRequire(c: Boolean) { contract { returns() implies c }; if (!c) throw IllegalStateException() }
+@OptIn(ExperimentalContracts::class) fun yes(c: Boolean): Boolean { contract { returns(true) implies c }; return c }
 fun two(a: Any?, b: Any?) = 1
+fun byContract(first: Int?) { var i = first; myRequire(i != null && i++ > 0); println(i + 1) }
+fun readByContract(next: () -> String?) { var line: String? = null; myRequire(next().also { line = it } != null && line != null); println(line.length) }
+fun ifByContract(first: Int?) { var i = first; if (yes(i != null && i++ > 0)) println(i + 1) }
+fun unlessByContract(first: Int?) { var i = first; if (!yes(i != null && i++ > 0)) return; println(i + 1) }
+fun byRequire(first: Int?) { var i = first; require(i != null && i++ > 0); println(i + 1) }
+fun ofOldValue(first: Node) { var n = first; val a = n; n = requireNotNull(n.next); println(a.next.value + n.value) }
+fun requiredOnTheRight(first: String?, b: Boolean) { if (b && requireNotNull(first).length > 0) println(first.length) }
+fun requiredInOr(first: String?, b: Boolean) { if (b || requireNotNull(first).length > 1) println("or") else println(first.length) }
+fun requiredVariable(first: String?, b: Boolean) { var s = first; if (b && requireNotNull(s).length > 0) println(s.length) }
 fun isTrue(first: Int?) { var i = first; if ((i != null && i++ > 0) == true) println(i + 1) }
 fun trueIs(first: Int?) { var i = first; if (true == (i != null && i++ > 0)) println(i + 1) }
 fun isNotFalse(first: Int?) { var i = first; if ((i != null && i++ > 0) != false) println(i + 1) }
@@ -29,6 +42,10 @@ fun requiredInSecond(x: Any, first: Any?) { when (x) { 1, requireNotNull(first) 
 fun rangeInSecond(x: Int, first: String?) { when (x) { 1, in 2..first!!.length -> println("in"); else -> println(first.length) } }
 fun main() {
     for (i in listOf(null, -1, 0, 1, 7)) { isTrue(i); trueIs(i); isNotFalse(i); notIsFalse(i); notByName(i); whenOfIt(i) }
+    for (i in listOf(1, 7)) { byContract(i); byRequire(i) }
+    for (i in listOf(null, 0, 1)) { ifByContract(i); unlessByContract(i) }
+    readByContract { "line" }; ofOldValue(Node(1, Node(2, null)))
+    for (b in listOf(true, false)) { requiredOnTheRight("abc", b); requiredInOr("a", b); requiredVariable("abc", b) }
     for (s in listOf(null, "a", "abc")) { elvis(s); equalInSafeCall(s) }
     castFirst("a", true); castFirst("a", false); castAfter("a", false); requiredAfter("a", false); castAfterInCondition("a", false); requiredAtTheEnd("a", false)
     assertedAfter("a", true, false); assertedAfter(null, false, true); lengthOf("a"); lengthOf("abc")

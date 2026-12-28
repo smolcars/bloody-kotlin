@@ -1,0 +1,245 @@
+/// The Kotlin files of a compile, from their sources to their class files.
+namespace driver
+
+/// Each row has one entry for each file, but the plugin Metro adds files that have none in the others.
+@derive(Copy)
+struct Module {
+    paths: arena.Row<arena.Bytes>
+    texts: arena.Row<arena.Bytes>
+    files: arena.Row<syntax.FilePtr>
+    /// The errors in the syntax.
+    errors: arena.Row<arena.Row<syntax.ErrorPtr>>
+    /// Those where lowering is stricter than kotlinc's parser. An error of the checker on the same line replaces one.
+    doubts: arena.Row<arena.Row<syntax.ErrorPtr>>
+}
+
+/// Parses the files. The failures are those of files that can't be read.
+fn Module.parse(paths: arena.Row<arena.Bytes>, jobs: i64) -> (Module, Vec<failures.Failure>) needs { arena.Memory } {
+    let count = paths.len()
+    let m = Module {
+        paths: paths, texts: arena.Row.zeros<arena.Bytes>(count), files: arena.Row.zeros<syntax.FilePtr>(count),
+        errors: arena.Row.zeros<arena.Row<syntax.ErrorPtr>>(count), doubts: arena.Row.zeros<arena.Row<syntax.ErrorPtr>>(count),
+    }
+    let unread = reports(count)
+    parallel(count, jobs, .Parse { paths: paths, failed: unread, sources: m.texts, files: m.files, errors: m.errors, doubts: m.doubts })
+    (m, reported(unread))
+}
+
+/// Whether the files have syntax errors. Then they are checked as far as the parser recovered them, as kotlinc does, for the
+/// errors it finds besides.
+fn Module.is_broken(m: Module) -> bool needs { arena.Memory } {
+    m.errors.any_match({ list => list.len() > 0 }) || m.doubts.any_match({ list => list.len() > 0 })
+}
+
+/// What is wrong as long as the checker hasn't run, with the errors that it could replace.
+fn Module.syntax_errors(m: Module) -> Vec<syntax.ErrorPtr> needs { arena.Memory } {
+    let all: Vec<syntax.ErrorPtr> = []
+    for list in m.errors.view() { for e in list.view() { all.push(e) } }
+    for list in m.doubts.view() { for e in list.view() { all.push(e) } }
+    all
+}
+
+/// Parses the files again, to check them with what the plugin Metro adds to them, and adds its own files.
+fn Module.add_metro(mut m: Module, library: check.LibraryPtr, opts: driver.Options) -> Vec<Problem> needs { arena.Memory } {
+    let (plan, errors) = check.PlanMetro(m.files, library, opts.Features)
+    if errors.len() > 0 { return in_order(errors.view()) }
+    let files = arena.Row.zeros<syntax.FilePtr>(m.files.len())
+    parallel(m.files.len(), opts.Jobs, .Reparse { output: files, files: m.files, sources: m.texts })
+    for added in plan.Files().view() {
+        let (file, wrong) = lower.parse(added.Path, added.Src)
+        if wrong.len() > 0 { return [Problem.Diagnostic(wrong.at(0))] }
+        files.push(file)
+    }
+    library.set_MetroPlan(plan)
+    m.files = files
+    []
+}
+
+/// The errors and warnings of files without syntax errors. The common fragments of a multiplatform module are checked first, each
+/// on its own: the check of the whole module, as the platform's fragment sees it, is the one that code generation uses.
+fn Module.find_errors(m: Module, library: check.LibraryPtr, opts: driver.Options, major: u16) -> arena.Row<syntax.ErrorPtr> needs { arena.Memory } {
+    let settings = opts.for_checker(major)
+    let views = if opts.MultiPlatform && opts.Fragments.len() > 1 { m.check_fragments(library, opts.Jobs, settings) } else { Views {} }
+    if opts.MultiPlatform { check.ExpectView(m.files) }
+    views.merge(check.CheckOptions(m.files, library, opts.Jobs, settings))
+}
+
+/// Lines of files.
+@derive(Copy)
+priv struct Lines { files: arena.Table<arena.Bytes, arena.Table<i64, bool>> }
+
+priv fn Lines.new() -> Lines needs { arena.Memory } { Lines { files: arena.Table.new<arena.Bytes, arena.Table<i64, bool>>() } }
+
+priv fn Lines.add(l: Lines, file: arena.Bytes, line: i64) needs { arena.Memory } {
+    let known = l.files.get(file)
+    if known.is_nil() {
+        known = arena.Table.new<i64, bool>()
+        l.files.set(file, known)
+    }
+    known.set(line, true)
+}
+
+priv fn Lines.has(l: Lines, file: arena.Bytes, line: i64) -> bool needs { arena.Memory } { l.files.get(file).get(line) }
+
+/// The errors of files with syntax errors, together with what the checker finds in the rest of the files.
+fn Module.check_recovered(m: Module, library: check.LibraryPtr, opts: driver.Options, major: u16, mut warnings: Vec<syntax.ErrorPtr>) -> Vec<Problem> needs { arena.Memory } {
+    let errors: Vec<syntax.ErrorPtr> = []
+    let hidden = arena.Table.new<arena.Bytes, arena.Table<i64, syntax.ErrorLine>>()
+    let syntax_lines = Lines.new()
+    for i in 0i64..m.errors.len() {
+        let path = m.files.at(i).Path()
+        // Only these hide what comes after them: kotlinc resolves the rest of a statement with an illegal escape.
+        let places = arena.Row<syntax.Pos> {}
+        for e in m.errors.at(i).view() {
+            errors.push(e)
+            syntax_lines.add(path, e.Pos_Line())
+            if e.Name().is("SYNTAX") { places.push(e.Pos()) }
+        }
+        hidden.set(path, syntax.NewErrorLines(m.files.at(i), places))
+    }
+    // A multiplatform module's expect declarations are matched with the actual ones that recovery kept, as in the module's check.
+    if opts.MultiPlatform { check.ExpectView(m.files) }
+    // Expect and actual classes aren't in Beta here unless the compilation is multiplatform and they are.
+    let settings = check.Options {
+        Warnings: true, Recovered: true, ExplicitAPI: .Off, ExplicitReturnTypes: .Off, JvmExposeBoxed: false,
+        ExpectActualClasses: opts.ExpectActualClasses || !opts.MultiPlatform, ..opts.for_checker(major)
+    }
+    let checked_lines = Lines.new()
+    for e in check.CheckOptions(m.files, library, opts.Jobs, settings).view() {
+        if e.IsWarning() {
+            warnings.push(e)
+            continue
+        }
+        let (file, line) = (e.File(), e.Pos_Line())
+        if e.Name().is("SYNTAX") && syntax_lines.has(file, line) { continue }
+        if syntax.ErrorLines_Hides(hidden.get(file), e.Pos()) && !e.Name().is("VARIABLE_WITH_NO_TYPE_NO_INITIALIZER") { continue }
+        errors.push(e)
+        checked_lines.add(file, line)
+    }
+    for list in m.doubts.view() {
+        for e in list.view() { if !checked_lines.has(e.File(), e.Pos_Line()) { errors.push(e) } }
+    }
+    in_order(errors)
+}
+
+/// Writes the class files, or tells what kept it from that. `start` is when this step began, for the note about its time.
+fn Module.generate(m: Module, cp: classpath.Path, opts: driver.Options, major: u16, created: Ahead, start: rt.clock.Stamp) -> Vec<failures.Failure> needs { arena.Memory } {
+    let optional = check.OptionalExpects(m.files)
+    check.DropExpects(m.files)
+    codegen.host_companion_blocks(m.files.view())
+    codegen.LowerHeldParams(m.files)
+    disk.make_folders(opts.OutDir.view()) catch { e => return [failures.Failure.joined([e.message()])] }
+    // With the Kotlin standard library, function types are its interfaces.
+    if !cp.has_kotlin() { m.write_function_types(opts.OutDir, major) catch { e => return [failures.Failure.joined([e.message()])] } }
+    let count = m.files.len()
+    let ungenerated = reports(count)
+    let has_facade = arena.Row.zeros<bool>(count)
+    // The files' parts of multi-file classes.
+    let parts = arena.Row.zeros<classfile.ClassPtr>(count)
+    let writer = ClassWriter.new(opts.OutDir, major, created)
+    let settings = m.code_options(cp, opts, major)
+    parallel(count, opts.Jobs, .Emit {
+        options: settings, sources: m.texts, files: m.files, failed: ungenerated, parts: parts, facades: has_facade, writer: writer,
+    })
+    let failed = reported(ungenerated)
+    if failed.is_empty() { m.write_facades(parts, writer) catch { e => failed.push(e) } }
+    if !failed.is_empty() {
+        let _ = writer.finish()
+        return failed
+    }
+    let annotations = codegen.OptionalAnnotations { declarations: metadata.Declarations.new() }
+    for o in optional.view() { annotations.add(o.File, o.Decl, settings.get_()) }
+    failed = writer.finish()
+    m.write_module_file(opts, has_facade, annotations) catch { e => failed.push(failures.Failure.joined([e.message()])) }
+    if !failed.is_empty() { return failed }
+    if opts.Libraries is .Some(all) { all.set_outputs(opts.OutDir, writer.state.get().names) }
+    let _ = opts.phase("codegen", start)
+    if opts.Timing { opts.note_files(created, writer) }
+    []
+}
+
+/// The interfaces of the function types that the program uses. The bit of a number says that it uses those with so many parameters.
+priv fn Module.write_function_types(m: Module, output: arena.Bytes, major: u16) needs { arena.Memory } fails { disk.Error } {
+    let arities = 0u32
+    for file in m.files.view() { arities |= file.Arities() }
+    if arities == 0 { return }
+    let style = rt.paths.host()
+    disk.make_folders(style.join([output, style.from_slash(arena.text("kc/jvm/functions/"))]).view())?
+    for n in 0u32..23 {
+        if (arities >> n) & 1 == 0 { continue }
+        let c = codegen.FunctionInterface(n.to_i64())
+        let path = style.join([output, style.from_slash(c.Name).concat(arena.text(".class"))])
+        disk.write(path.view(), classfile.with_major(arena.Bytes.lasting(c.Bytes.view()), major).view())?
+    }
+}
+
+priv fn Module.code_options(m: Module, cp: classpath.Path, opts: driver.Options, major: u16) -> codegen.OptionsPtr needs { arena.Memory } {
+    let made = codegen.OptionsPtr.new_(codegen.Options {
+        Stdlib: cp.has_kotlin(), Module: opts.ModuleName,
+        Spilling: cp.has(arena.text("kotlin/coroutines/jvm/internal/SpillingKt")) && !opts.Debug,
+        InlineScopes: opts.InlineScopes, Compose: opts.Compose, JVMDefaultCompat: opts.JVMDefaultCompat, JVMTarget: major,
+        StringConcat: opts.StringConcat, JavaParameters: opts.JavaParameters, Cache: codegen.CachePtr.new_(codegen.Cache {}),
+        APIVersion: opts.APIVersion, Program: codegen.ProgramClasses(m.files), ClassPath: cp, Inlines: codegen.function_files(m.files),
+        PreRelease: langfeat.Set_PreRelease(opts.Features), AreEqual: langfeat.Set_On(opts.Features, langfeat.FullValueClasses),
+    })
+    made.name_lambdas(m.files)
+    if !opts.Compose { return made }
+    made.set_ShouldExecute(cp.class(b"androidx/compose/runtime/Composer") is .Some(found) && found.get().declares(b"shouldExecute", b"(ZI)Z"))
+    if opts.FunctionKeyMeta {
+        let offsets = arena.Table.with_room<syntax.FilePtr, rt.Ptr<driver.FunctionSpans>>(m.texts.len())
+        for i in 0i64..m.texts.len() {
+            let file = m.files.at(i)
+            offsets.set(file, rt.Ptr.new(FunctionSpans { mutex: rt.shared.Mutex.new(), path: file.Path(), source: m.texts.at(i) }))
+        }
+        made.set_FunctionOffsets(offsets)
+    }
+    made
+}
+
+/// Writes the facades of the multi-file classes, each from all of its parts.
+priv fn Module.write_facades(m: Module, parts: arena.Row<classfile.ClassPtr>, writer: ClassWriter) needs { arena.Memory } fails { failures.Failure } {
+    let facades = arena.Table.new<arena.Bytes, arena.Row<classfile.ClassPtr>>()
+    for i in 0i64..parts.len() {
+        if parts.at(i).is_nil() { continue }
+        let name = m.files.at(i).Facade()
+        facades.set(name, facades.get(name).with(parts.at(i)))
+    }
+    for name in facades.keys().view() {
+        let c = codegen.MultifileFacade(name, facades.get(name))?
+        writer.write(c.Name, c.Bytes)
+    }
+}
+
+/// Writes META-INF/<module>.kotlin_module, which lists the file facades of each package, as kotlinc does: Kotlin compilers and
+/// reflection read it to find top-level declarations. `optional` has the metadata of the module's optional annotation classes
+/// without actual ones.
+priv fn Module.write_module_file(m: Module, opts: driver.Options, has_facade: arena.Row<bool>, optional: codegen.OptionalAnnotations) needs { arena.Memory } fails { disk.Error } {
+    let packages: Vec<metadata.ModulePackage> = []
+    // Where each one is.
+    let known = Map.new<Vec<u8>, u64>()
+    for i in 0i64..m.files.len() {
+        if !has_facade.at(i) { continue }
+        let file = m.files.at(i)
+        let (folder, name) = package_and_name(file.Class())
+        let package = folder.replace_all(arena.text("/"), arena.text("."))
+        let facade = if file.Part().is_empty() { arena.Bytes {} } else { package_and_name(file.Facade()).1 }
+        let at = known.lookup(package.view().to_vec()) ?? packages.len()
+        if at == packages.len() {
+            known.insert(package.view().to_vec(), at)
+            packages.push(metadata.ModulePackage { name: package.view().to_vec(), parts: [] })
+        }
+        packages[at].parts.push(metadata.ModulePart { name: name.view().to_vec(), facade: facade.view().to_vec() })
+    }
+    let folder = rt.paths.host().join([opts.OutDir, arena.text("META-INF")])
+    disk.make_folders(folder.view())?
+    // As kotlinc names it: a Gradle module name, root:project, has a ':'.
+    let module = if opts.ModuleName.is_empty() { arena.text("main") } else { opts.ModuleName }
+    let file = module.replace_all(arena.text(":"), arena.text("_")).concat(arena.text(".kotlin_module"))
+    disk.write(rt.paths.host().join([folder, file]).view(), metadata.write_module(move packages, optional.classes, optional.declarations))?
+}
+
+/// The parts of an internal name before and after its last slash.
+priv fn package_and_name(class: arena.Bytes) -> (arena.Bytes, arena.Bytes) needs { arena.Memory } {
+    let slash = class.last_index(arena.text("/"))
+    if slash < 0 { (arena.Bytes {}, class) } else { (class.sub(0, slash), class.from(slash + 1)) }
+}

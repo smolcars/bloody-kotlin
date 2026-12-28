@@ -82,6 +82,26 @@ class Cases(unittest.TestCase):
         silent = [((None, who), True, "") for who in ("jetbrains", "ours")]
         self.assertEqual(len(self.problems(case, silent)), 1)
 
+    def test_names_are_compared_without_columns_and_words(self):
+        said = lambda who, text: ((None, who), False, text)
+        theirs = said("jetbrains", "/tmp/a.kt:1:2: error: [BAD] no x.\n/tmp/a.kt:2:1: warning: [ODD] y.\n")
+        case = "// NAMES:\nfun main() {}\n"
+        self.assertEqual(self.problems(case, [theirs, said("ours", "/tmp/a.kt:1:9: [BAD] other\n/tmp/a.kt:2:1: warning: [ODD] y\n")]), [])
+        for wrong in ("a.kt:1:2: [BAD] no x\n", "a.kt:1:2: [BAD] x\na.kt:2:1: [ODD] y\n", "a.kt:2:2: [BAD] x\na.kt:2:1: warning: [ODD] y\n"):
+            self.assertEqual(len(self.problems(case, [theirs, said("ours", wrong)])), 1)
+
+    def test_known_bug_must_still_be_there(self):
+        case = "// KNOWN BUG: why\n// FILE: lib/a.kt\nval a = 1\n// FILE: Main.kt\nfun main() {}\n"
+        fine, broken = (True, "exit 0\n"), (True, "exit 1\nVerifyError")
+        for ours, theirs, wrong in ((fine, broken, 0), (fine, fine, 1), (broken, broken, 1)):
+            found = [(("jetbrains", "jetbrains"), *fine), (("ours", "jetbrains"), *theirs), (("ours", "ours"), *ours)]
+            self.assertEqual(len(self.problems(case, found)), wrong)
+
+    def test_module_of_java_alone_needs_no_kotlin_compiler(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(compare_cases, "run", return_value=(0, "")) as run:
+            compare_cases.compile_module("ours", Path("kc"), None, [Path("A.java")], "", Path(tmp) / "out")
+            self.assertEqual([call.args[0] for call in run.call_args_list], ["javac"])
+
     def test_cache_root_honors_disable_values_and_rejects_relative_paths(self):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp) / "work"

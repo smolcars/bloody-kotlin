@@ -118,7 +118,7 @@ public interface Foo<T> extends Base<T> {
     void foo(T t);
     void bar(T t);
 }
-// FILE: main.kt
+// FILE: Impl.kt
 class FooImpl<E> : Foo<E> {
     override fun E.foo() {}
     override fun (E & Any).bar() {}

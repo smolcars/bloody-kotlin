@@ -7,8 +7,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from classfile import ClassFile, SourceMap
-from compare_programs import (ABOUT_OPTIONS, Checker, Compiled, Diagnostic, class_problems, compare_errors, compare_function_keys, compare_output, compare_shapes,
+from classfile import ClassFile, SourceMap, class_problems
+from compare_programs import (ABOUT_OPTIONS, Checker, Compiled, Diagnostic, compare_errors, compare_function_keys, compare_output, compare_shapes,
                               entries, function_keys, marks)
 
 JAVA = """class A {

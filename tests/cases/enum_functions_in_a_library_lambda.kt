@@ -1,3 +1,4 @@
+// KNOWN BUG: the lambda of parse has a stack map that says Object where its method returns the enum
 // FILE: lib/EnumLib.kt
 package model
 

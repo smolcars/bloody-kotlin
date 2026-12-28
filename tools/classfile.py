@@ -339,3 +339,28 @@ class SourceMap:
             if first <= line < first + count:
                 return call <= self.own_lines
         return False
+
+
+def class_problems(data):
+    """What is wrong with the line numbers and the loops of a class."""
+    of, problems = ClassFile(data), []
+    smap = of.source_map
+    for method in of.methods:
+        code, name = method.code, f"{of.name}.{method.name}{method.descriptor}"
+        if code is None:
+            continue
+        lines = code.lines()
+        for offset, line in lines:
+            if offset >= len(code.code) or line == 0:
+                problems.append(f"{name}: line {line} starts at {offset}, and the code has {len(code.code)} bytes")
+            if smap and line > smap.own_lines and not smap.covers(line):
+                problems.append(f"{name}: line {line} isn't in the source map")
+        # Classes copied from the standard library for inlined calls keep its code. As kotlinc's, a static initializer that only
+        # creates $$delegatedProperties has no lines, nor do wrappers for Java's interfaces and Compose's holders of lambdas.
+        if not (lines or method.access & (SYNTHETIC | BRIDGE) or "$$inlined$" in of.name or "$sam$" in of.name or "ComposableSingletons$" in of.name or method.name == "<clinit>"):
+            problems.append(f"{name} has no line numbers")
+        stacks = code.stacks()
+        # HotSpot only compiles a loop while it runs if the stack is empty where it starts.
+        for target in sorted({t for offset, _, targets in code.instructions() for t in targets if t <= offset and stacks.get(t)}):
+            problems.append(f"{name}: the loop at {target} starts with {stacks[target]} values on the stack")
+    return problems

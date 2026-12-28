@@ -541,6 +541,9 @@ that returns one. None has a fix planned yet.
 
 **Different messages**
 
+- `@N(x = 1, 2)` for a Java annotation `N`: ours says that named and positional
+  arguments can't be mixed, and JetBrains' that Java annotations take only named
+  ones. For `@N(value = "b", 1)`, ours says both.
 - Two messages with the same text on one line are printed once, as for `"\q\q"`.
 - Parcelize's own messages have other texts and positions.
 - A lambda with the wrong number of parameters, for a `fun interface Shown {

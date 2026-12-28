@@ -129,6 +129,8 @@ from the checkout.
 set -eu
 work=${BLOODY_KOTLIN_WORK:?}
 export TMPDIR="$work/tmp"
+export BLOOD_CACHE_DIR="$work/cache/blood"
+test -d "$work"
 mkdir -p "$TMPDIR" "$work/bin"
 (cd tools/proof && blood build -o "$work/bin/proof")
 "$work/bin/proof" build

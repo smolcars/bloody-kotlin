@@ -2,11 +2,20 @@
 import l.*
 class K : A() { override fun setX(v: Double?) { println("K $v"); super.setX(v) } }
 class Text : F() { override fun setX(v: Any?) { println("Text $v") } }
+open class M : Named() { override fun setName(v: String?) { println("M $v") } }
+class N : M() { override fun getName(): String = ""; override fun setName(v: String?) { println("N $v") } }
+class Own : Self() { override fun getX(): String = "own"; override fun setX(v: Any?): Own { println("Own $v"); return this } }
+class Str : Gen<String>() { override fun getX(): String = "str"; override fun setX(v: String?) { println("Str $v") } }
+class Many : ListOf() { fun setAll(v: List<String>) { println("Many $v") } }
 fun main() {
     B().x = 2.0; C().x = 2.0; A().x = 2.0
     D().x = "a"; E().x = "b"; F().x = "c"; G().x = "d"; H().x = "e"
     K().x = 3.0; Text().x = "f"
     with(D()) { x = "g" }
+    // Two overrides, setters that return their class, an interface beside a superclass that inherits the setter, and a generic superclass
+    M().name = "h"; N().name = "i"; Self2().x = "j"; Own().x = "k"; Beside().x = 4.0
+    Many().all = listOf("n")
+    GenInt().x = 5; GenString().x = "l"; Str().x = "m"
 }
 // FILE: lib/l/A.java
 package l;
@@ -41,6 +50,36 @@ public class G extends E0 { @Override public String getX() { return ""; } @Overr
 // FILE: lib/l/H.java
 package l;
 public class H extends F { }
+// FILE: lib/l/Named.java
+package l;
+public class Named { public String getName() { return ""; } public void setName(String v) { System.out.println("Named"); } }
+// FILE: lib/l/Self.java
+package l;
+public class Self { public Object getX() { return null; } public Self setX(Object v) { System.out.println("Self"); return this; } }
+// FILE: lib/l/Self2.java
+package l;
+public class Self2 extends Self { @Override public String getX() { return ""; } @Override public Self2 setX(Object v) { System.out.println("Self2"); return this; } }
+// FILE: lib/l/C1.java
+package l;
+public class C1 extends C0 { }
+// FILE: lib/l/I.java
+package l;
+public interface I { default void setX(Double v) { System.out.println("I"); } }
+// FILE: lib/l/Beside.java
+package l;
+public class Beside extends C1 implements I { }
+// FILE: lib/l/ListOf.java
+package l;
+public class ListOf { public java.util.List<String> getAll() { return null; } }
+// FILE: lib/l/Gen.java
+package l;
+public class Gen<T> { public T getX() { return null; } public void setX(T v) { System.out.println("Gen"); } }
+// FILE: lib/l/GenInt.java
+package l;
+public class GenInt extends Gen<Integer> { public void setX(int v) { System.out.println("GenInt"); } }
+// FILE: lib/l/GenString.java
+package l;
+public class GenString extends Gen<String> { @Override public void setX(String v) { System.out.println("GenString"); } }
 // FILE: lib/Lib.kt
 package lib
 class Lib

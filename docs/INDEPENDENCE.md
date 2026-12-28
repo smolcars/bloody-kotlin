@@ -174,7 +174,8 @@ snapshots, JVM child processes, ZIP and zlib streams and JSON messages.
 The full run includes these tests in addition to the 23 original packages.
 It also tests interop and sharding. A missing dependency that causes another skip fails the
 comparison. The [frozen results](../tests/baseline) hold each package
-outcome and all eight Kotlin reports. See the [expected skips and known
+outcome and all eight Kotlin reports. A pull request that removes a test, or
+makes it a skipped one, names it in `tests/baseline/removed.tsv`. See the [expected skips and known
 differences](BASELINES.md#compiler-tests) and the [app instructions](APPS.md)
 for the fallback, generator and Android tests.
 

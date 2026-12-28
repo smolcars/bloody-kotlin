@@ -133,7 +133,8 @@ package. CI fails when a package gets more of them, unless others lose as many.
    - [x] The verifier's tables, which only tests use. `defaultOn` stays a variable, because the verifier sets it at
      its start.
    - [x] Error values. They are numbers now, no objects ([known.blood](../compiler/failures/known.blood)).
-   - [ ] Objects that the compiler knows by identity, such as `types.IntType`
+   - [x] Small objects and lists: annotation sites, number tables, system messages, the names a `@Suppress` may give
+   - [ ] The constants of `types.Type`, such as `types.IntType`
    - [ ] The lists of types that can be compared and hashed
    - [ ] Reflection over trees, and the type table
 6. [ ] Remove the type numbers that then have no use.
@@ -255,7 +256,7 @@ the declarations, describes each one to the rules and reports what they return.
 | Row | Files | Lines | Done |
 | --- | --- | --- | --- |
 | 1 | `exposed`, `explicitapi`, `exposeboxedsealed` | 1,105 | yes |
-| 2 | `modifiers`, `javaredecl` | 788 | |
+| 2 | `modifiers`, `javaredecl` | 788 | yes |
 | 3 | `expectequals`, `expectignore`, `expectdefaults`, `expectannot` | 2,125 | |
 | 4 | `jvmclash`, `jvmsig`, `versionoverload` | 2,008 | |
 | 5 | `overloads` | 1,222 | |

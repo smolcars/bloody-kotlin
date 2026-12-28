@@ -157,6 +157,8 @@ fun main() {}
 
 // CASE: references that find nothing where a type is expected
 // NAMES:
+// ONLY OURS: Main.kt:22:22: INAPPLICABLE_CANDIDATE
+// ONLY OURS: Main.kt:23:36: INAPPLICABLE_CANDIDATE
 fun String.one() = 1
 val h1: String = ::missing
 val h2: String = Int::one

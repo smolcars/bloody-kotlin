@@ -89,7 +89,7 @@ each part has one owner:
 | Tables and type numbers: `gen`, `typeid` | 18,700 | Now |
 | Library packages: the small ones, `kmeta`, `classfile`, `classpath`, `javasrc`, `types`, `driver`, `cmd` | 53,000 | Now, from the leaves up |
 | Plugins: Compose, serialization, Metro | 17,000 | Now, in this order, each into a [package of its own](../compiler/plugins). Parcelize is done. |
-| Test tools: `bench`, `harness`, `inspect`, `metadump`, `classfile_test` | 14,000 | Now, after a shared proof in CI |
+| Test tools: `bench/inference`, `harness`, `inspect`, `classfile_test` | 5,000 | Now, after a shared proof in CI |
 | Syntax tree: `syntax`, `psi`, `lower` | 28,000 | After the switch to one parser |
 | Checks of declarations in `check` | 47,000 | After the open fixes |
 | Inference and calls in `check` | most of the rest | After the switch of literals and branches |
@@ -129,8 +129,6 @@ package. CI fails when a package gets more of them, unless others lose as many.
    - [x] The checker's name tables. `pclaRefs` goes with the code that uses it.
    - [ ] The tables of the other packages. Those of `syntax` and `inline` are left
      until others are done with that code.
-   - [x] The verifier's tables, which only tests use. `defaultOn` stays a variable, because the verifier sets it at
-     its start.
    - [x] Error values. They are numbers now, no objects ([known.blood](../compiler/failures/known.blood)).
    - [x] Small objects and lists: annotation sites, number tables, system messages, the names a `@Suppress` may give
    - [ ] The constants of `types.Type`, such as `types.IntType`
@@ -266,7 +264,7 @@ the declarations, describes each one to the rules and reports what they return.
 | 10 | `visibility`, which every part uses | 1,530 | |
 | 11 | `annotation`, `annotations`, `annotresolve`, `annottypeargs`, `typeannot`, `jvmannot` and smaller ones | 5,721 | |
 | 12 | `expect`, `expectmatch`, `jsig` | 3,234 | |
-| 13 | `imports`, `starimports`, `platformclass` | 1,345 | |
+| 13 | `imports`, `starimports`, `platformclass` | 1,345 | yes, but for the lookup of imported names, which is part of the inference |
 | 14 | `ctor`, `defaults`, `assign`, `companion`, `backingfield`, `richerrors`, `optin`, `declare`, `members`, `class`, `delegation`, `tailrec`, `declinfer`, `value` | 19,438 | |
 
 The other 146,000 lines resolve calls, types and expressions or belong to

@@ -319,7 +319,7 @@ the declarations, describes each one to the rules and reports what they return.
 
 ### The checks that follow control flow
 
-Another 48,700 lines of `check` follow control flow, compute constants and handle
+Another 52,800 lines of `check` follow control flow, compute constants and handle
 classes and names inside expressions. They are rewritten the same way, with one
 or more pull requests for each row.
 
@@ -346,8 +346,14 @@ or more pull requests for each row.
 | 19 | In `lambda`: the check of the inputs, the body and the result type | 785 | yes |
 | 20 | In `lambda`: captures and function types | 252 | yes |
 | 21 | In `call`: calls without type parameters | 1,042 | yes |
+| 24 | In `lambda`: the inference of builders from the bodies of their lambdas | 1,511 | yes |
+| 22 | In `call`: the most specific candidate | 1,444 | yes |
+| 23 | In `call`: written arguments, unresolved references and the functions of a name | 1,087 | yes |
+| 24 | In `call`: arguments and receivers that don't fit, suspend conversions | 921 | yes |
+| 25 | `layer`, `unitelvis` | 141 | yes |
+| 26 | `branches`, `branchlambda` | 531 | yes |
 
-The other 97,300 lines resolve calls, types and expressions or belong to
+The other 93,200 lines resolve calls, types and expressions or belong to
 plugins. Calls and types are part of the new inference, step 2 above. The plugins
 move into packages of their own.
 
@@ -369,6 +375,7 @@ for the new one, but for builder inference (`pcla`, `builder_systems`,
 | 8 | `branches` | yes, but for what the inference uses |
 | 9 | the arguments and parameters in `call` | yes. The choice between overloads goes with the old inference |
 | 10 | `actualalias`, `explicitctx`, `warn_inferredbounds`, `unsupported_feature`, `assignable`, `litarith`, `warn_emptyinter`, `invoketower` | yes, but for three functions on constraints, which the inference uses |
+| 10 | `actualalias`, `explicitctx`, `warn_inferredbounds`, `unsupported_feature`, `assignable`, `litarith`, `warn_emptyinter`, `invoketower` | yes, but for `retypeArith` and `invokeTakes`, which the inference uses |
 | 11 | `java`, which held the calls of constructors, the search for extensions and the choice between a constructor and a function | yes |
 | 12 | `universe`, `renamed`, `duplicates`, `sincekotlinhidden`, `serializablelambda`, `dynamic`, `localfield`, `outerref`, `missingop`, `refhint`, `flexexact`, `starbounds`, `disjoint`, `atomics` | yes |
 | 12 | the written type arguments and their bounds in `call` | yes |

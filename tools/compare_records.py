@@ -20,6 +20,8 @@ LISTED, SHOWN, LINES = 300, 40, 40
 KEPT, CLASSES = 100, 10  # Each javap takes a fifth of a second.
 UNFINISHED = "didn't finish"
 SLOW, SECONDS, MEMORY = 1.8, 5, 200
+# shortcut: one and the same compiler writes different, valid classes for these from run to run. Remove when its cause is fixed.
+VARYING = {"case-elvis_of_literals-/src/Main.kt", "box/6784/m0/src/objectInsideDelegation.kt"}
 
 
 def finished(rows):
@@ -83,6 +85,10 @@ def kind(old, new):
     if changed_files(old, new):
         parts.append("other class files")
     return " and ".join(parts)
+
+
+def varies(old, new):
+    return new["name"] in VARYING and kind(old, new) == "other class files"
 
 
 def messages(row):
@@ -152,11 +158,15 @@ def compare(old, new, names, details=None):
     count = -unfinished + sum(min(len(old.programs[key]), len(new.programs[key])) for key in shared)
     only = [sorted({record.programs[key][0]["name"] for key in side - shared}) for record, side in zip((old, new), keys)]
 
-    line = "identical" if not different else f"{len(different)} of {count:,} compiles differ"
+    varying = sum(varies(a, b) for a, b in different)
+    real = len(different) - varying
+    line = "identical" if not real else f"{real} of {count:,} compiles differ"
     if not count:
         line = "nothing was compared"
-    elif not different:
-        line += f": {count:,} compiles gave the same class files, messages and exit codes"
+    elif not real:
+        line += f": {count - varying:,} compiles gave the same class files, messages and exit codes"
+    if varying:
+        line += f". {varying} more differ, which is known to happen without a change"
     if unfinished:
         line += f". {unfinished} took too long on both sides and can't be compared"
     if uneven:
@@ -177,9 +187,11 @@ def compare(old, new, names, details=None):
             report += [f"Compiled only with {side}, because the program is new or changed: {len(extra)}", "",
                        *(f"- `{name}`" for name in extra[:20]), *(["- ..."] if len(extra) > 20 else []), ""]
     if different:
-        kinds = Counter(kind(a, b) for a, b in different)
-        report += ["| What | Compiles |", "| --- | ---: |", *(f"| {what} | {n} |" for what, n in kinds.most_common()), ""]
-        report += [f"- `{b['name']}`: {kind(a, b)}" + (f", {', '.join(f'`{f}`' for f in changed_files(a, b)[:4])}" if changed_files(a, b) else "")
+        different.sort(key=lambda pair: varies(*pair))
+        what = lambda a, b: kind(a, b) + (" (known to vary without a change)" if varies(a, b) else "")
+        kinds = Counter(what(a, b) for a, b in different)
+        report += ["| What | Compiles |", "| --- | ---: |", *(f"| {name} | {n} |" for name, n in kinds.most_common()), ""]
+        report += [f"- `{b['name']}`: {what(a, b)}" + (f", {', '.join(f'`{f}`' for f in changed_files(a, b)[:4])}" if changed_files(a, b) else "")
                    for a, b in different[:LISTED]]
         if len(different) > LISTED:
             report.append(f"- and {len(different) - LISTED} more")

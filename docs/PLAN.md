@@ -89,7 +89,7 @@ each part has one owner:
 | Tables and type numbers: `gen`, `typeid` | 18,700 | Now |
 | Library packages: the small ones, `kmeta`, `classfile`, `classpath`, `javasrc`, `types`, `driver`, `cmd` | 53,000 | Now, from the leaves up |
 | Plugins: Compose, serialization, Metro | 17,000 | Now, in this order, each into a [package of its own](../compiler/plugins). Parcelize is done. |
-| Test tools: `bench`, `harness`, `inspect`, `metadump`, `classfile_test` | 14,000 | Now, after a shared proof in CI |
+| Test tools: `bench/inference`, `harness`, `inspect`, `classfile_test` | 5,000 | Now, after a shared proof in CI |
 | Syntax tree: `syntax`, `psi`, `lower` | 28,000 | After the switch to one parser |
 | Checks of declarations in `check` | 47,000 | After the open fixes |
 | Inference and calls in `check` | most of the rest | After the switch of literals and branches |
@@ -129,8 +129,6 @@ package. CI fails when a package gets more of them, unless others lose as many.
    - [x] The checker's name tables. `pclaRefs` goes with the code that uses it.
    - [ ] The tables of the other packages. Those of `syntax` and `inline` are left
      until others are done with that code.
-   - [x] The verifier's tables, which only tests use. `defaultOn` stays a variable, because the verifier sets it at
-     its start.
    - [x] Error values. They are numbers now, no objects ([known.blood](../compiler/failures/known.blood)).
    - [x] Small objects and lists: annotation sites, number tables, system messages, the names a `@Suppress` may give
    - [ ] The constants of `types.Type`, such as `types.IntType`
@@ -461,6 +459,21 @@ that returns one. None has a fix planned yet.
   value class as parameter, `u(kotlin.UInt a, kotlin.UInt b)`: "ambiguous call".
 - `return` from a lambda through the `finally` of a value class's own
   `inline fun`, called from another module.
+- `class C : A, B` with `interface B : A`, if `B` overrides `val x` with a body and
+  also has a `context(s: String) val x`. `class C : B, A` compiles.
+- Members that only differ in their context parameters or in the type arguments
+  of their parameters, which some checks of inheritance compare by name or by
+  erased type (row 14: one definition of "overrides"):
+  - `context(xs: List<String>) fun f()` and one with `List<Int>` that an
+    interface below adds. Only the second is found.
+  - With `-jvm-default=disable`, `fun f(xs: List<Int>)` in an interface without a
+    body keeps a class from calling the body of `f(xs: List<String>)`. Calls of
+    it fail.
+  - With `-jvm-default=disable`, a plain property that an interface makes abstract
+    again is accepted beside one of the same name with context parameters, and
+    calls of it fail.
+- With `-jvm-default=disable`, the body of an interface's property also counts for
+  a library's interface that has nothing to do with it (row 14).
 - `listOf(object : () -> String { ... }, { "b" })` where a `List<() -> String>`
   is expected.
 - `import kotlin.arrayOf as a`, and the same for the other functions that make
@@ -495,8 +508,6 @@ that returns one. None has a fix planned yet.
   function.
 - `import kotlin.Int.Companion`. Importing its members works.
 - An extension of `Enum.Companion` called as `Enum.ext()`.
-- `class D(i: I) : I by i` for an interface with a property that has context
-  parameters.
 - `h.a` in the `else` branch of `when (h?.a) { is Int? -> 0; else -> h.a }`.
 - `with(C()) { f() }` if C has `f` from an interface and a superclass has a
   private one.

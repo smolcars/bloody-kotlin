@@ -5,6 +5,7 @@ fun f() {
 }
 // CASE: if without a condition
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 fun f(x: Any) {
     when (x) {
         if x == "1" -> 1
@@ -48,8 +49,6 @@ fun f() {
 }
 // CASE: assignment to a keyword selector
 // NAMES:
-// ONLY OURS: Main.kt:3:14: ASSIGNMENT_TYPE_MISMATCH
-// ONLY JETBRAINS: Main.kt:3:12: ASSIGNMENT_TYPE_MISMATCH
 object A
 fun f() {
     A.else = 42
@@ -63,6 +62,7 @@ class A : (name: ) {
 // CASE: function type with a keyword for a parameter type
 // NAMES:
 // ONLY JETBRAINS: Main.kt:2:14: SYNTAX
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 fun test(x: Int, y: Int) {
     if (x < (if (y > 115) 1 else 2)) {
         Unit
@@ -136,6 +136,7 @@ package a
 :Suppress(receiver = 1
 // CASE: annotations that the parser looks past first
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 annotation class A(val c: Char)
 annotation class T<X>
 fun f(b: Boolean) = if (b) @A('') 1 else 2
@@ -197,10 +198,8 @@ class X {
 }
 // CASE: type arguments of a broken name
 // NAMES:
-// ONLY OURS: Main.kt:1:44: UNRESOLVED_REFERENCE
 // ONLY JETBRAINS: Main.kt:1:27: SYNTAX
 // ONLY JETBRAINS: Main.kt:1:27: SYNTAX
-// ONLY JETBRAINS: Main.kt:1:46: UNRESOLVED_REFERENCE
 val unwrapped = some.<cabc$Wrapper<out Any>::unwrap
 // CASE: empty parentheses in a when condition
 // NAMES:

@@ -1,6 +1,6 @@
 // CASE: missing
 // NAMES:
-// ONLY OURS: Main.kt:6:15: warning: MISSING_DEPENDENCY_SUPERCLASS_WARNING
+// ONLY JETBRAINS: Main.kt:6:15: warning: MISSING_DEPENDENCY_SUPERCLASS_WARNING
 // FILE: hidden/Base.java
 package dep;
 

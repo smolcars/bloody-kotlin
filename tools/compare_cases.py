@@ -18,9 +18,12 @@ start with values on the stack. Header lines, which may be anywhere, say
   // UNSUPPORTED: text        the same text for ours alone, where JetBrains' compiler accepts Main or breaks
   // MESSAGES: options        with these options, if any, both must print the same errors and
                               warnings for Main, which doesn't run. $SRC is the sources' directory
-  // NAMES: options           the same, but of the messages only the names, the places and their order are compared
+  // NAMES: options           the same, but of the messages only the names, the places and their order are compared.
+                              Only JetBrains' compiler gets -Xreport-all-warnings, as ours needs no option for them
   // ONLY OURS: message       with NAMES, a message as `Main.kt:1:2: warning: NAME` that ours has and JetBrains' doesn't
   // ONLY JETBRAINS: message  the other way round
+  // OTHER COLUMNS: places    with NAMES, where ours has a message that JetBrains' has in another column of the line.
+                              The order of all others is still compared
   // OTHER ORDER: reason      with NAMES, why ours are in another order, for now
   // OPTIONS: options         Main is compiled with these options. $METRO starts the name of one of Metro's
   // LIBRARY OPTIONS: options and the library with these
@@ -64,7 +67,7 @@ PLUGINS = {"serialization": ("KC_SERIALIZATION_CP", "kotlinx-serialization-compi
            "compose": ("KC_COMPOSE_CP", "compose-compiler-plugin.jar"),
            "metro": ("KC_METRO_CP", None),
            "parcelize": (None, "parcelize-compiler.jar")}
-HEADERS = ("PLUGIN", "MESSAGES", "NAMES", "OPTIONS", "LIBRARY", "LIBRARY OPTIONS", "LIBRARY PLUGIN", "WITH", "JAVA", "OTHER LINES", "OTHER ORDER")
+HEADERS = ("PLUGIN", "MESSAGES", "NAMES", "OPTIONS", "LIBRARY", "LIBRARY OPTIONS", "LIBRARY PLUGIN", "WITH", "JAVA", "OTHER LINES", "OTHER COLUMNS", "OTHER ORDER")
 SEVERAL = ("REJECT", "UNSUPPORTED", "PRINTS")
 ONLY = ("ONLY OURS", "ONLY JETBRAINS")
 BUG = "KNOWN BUG"
@@ -99,8 +102,10 @@ def read(text):
             files[name] = files.get(name, "") + line
     if len({*SEVERAL, "MESSAGES", "NAMES"} & options.keys()) > 1:
         raise ValueError("A case expects one kind of result")
-    if set(ONLY) & options.keys() and "NAMES" not in options:
+    if {*ONLY, "OTHER COLUMNS"} & options.keys() and "NAMES" not in options:
         raise ValueError("Only the names of messages can have known differences")
+    if options.get("OTHER COLUMNS") == "":
+        raise ValueError("OTHER COLUMNS needs the places")
     return options, modules["hidden"], modules["lib"], {k: v for k, v in modules[""].items() if v.strip()}
 
 
@@ -872,7 +877,8 @@ def outcomes(case, text, binary, ours_only, runtime=None):
             code, text = compile_module(
                 b, binary, plugin, [src_root / n for n in main if not n.startswith("root/")], classpath, out,
                 known=known, runtime=runtime, src_root=src_root, friend=friend,
-                extra=[*flags("MESSAGES", "NAMES", "OPTIONS"), *(["-Xrender-internal-diagnostic-names"] if "NAMES" in options else [])],
+                extra=[*flags("MESSAGES", "NAMES", "OPTIONS"), *(["-Xrender-internal-diagnostic-names"] if "NAMES" in options else []),
+                       *(["-Xreport-all-warnings"] if "NAMES" in options and b == JETBRAINS else [])],
             )
             if code == 0 and not {"REJECT", "UNSUPPORTED", "MESSAGES", "NAMES"} & options.keys():
                 start = next(out.rglob("MainKt.class")).relative_to(out).with_suffix("")
@@ -913,6 +919,12 @@ def message_names(text):
 def places(names, others):
     """The places of the messages that the others have too, in the order in which they are printed."""
     return list(dict.fromkeys(name.partition(": ")[0] for name in names if name in others))
+
+
+def other_columns(ours, theirs):
+    """The places of our messages that the others have in another column, or None if something else differs."""
+    lines = [sorted(re.sub(r"^(\S+?:\d+):\d+", r"\1", name) for name in names) for names in (ours, theirs)]
+    return sorted({name.partition(": ")[0] for name in Counter(ours) - Counter(theirs)}) if lines[0] == lines[1] else None
 
 
 def known(found, options):
@@ -974,7 +986,10 @@ def check(case, text, binary, ours_only, runtime=None):
                     printed, reference = found, known(found, options)
             elif not ours_only and compiled != accepted:
                 problems.append(f"{label}: {'compiled' if compiled else 'did not compile'}, unlike {JETBRAINS}\n{text}")
-            elif not ours_only and (ours := sorted(found) if "NAMES" in options else found) != reference:
+            elif not ours_only and "OTHER COLUMNS" in options and sorted(found) == reference:
+                problems.append(f"{label}: all columns are as {JETBRAINS}', so the line OTHER COLUMNS can go")
+            elif not ours_only and (ours := sorted(found) if "NAMES" in options else found) != reference and not (
+                    "OTHER COLUMNS" in options and other_columns(found, reference) == sorted(options["OTHER COLUMNS"].split())):
                 problems.append("\n".join([f"{label}: the messages differ", *difflib.unified_diff(reference, ours, JETBRAINS, OURS, lineterm="", n=0)]))
             elif not ours_only and "NAMES" in options and (places(found, printed) == places(printed, found)) == ("OTHER ORDER" in options):
                 problems.append(f"{label}: the order is {places(found, printed)}, {JETBRAINS}' is {places(printed, found)}")
@@ -1018,7 +1033,7 @@ def main():
         with ThreadPoolExecutor(jobs) as pool:
             for name, problems in zip(chosen, pool.map(lambda case: check(*case, binary, args.ours_only, runtime=runtime), chosen.items())):
                 failed += bool(problems)
-                print(f"{'FAIL' if problems else 'ok'} {name}", *(p[:1500] for p in problems), sep="\n  ", flush=True)
+                print(f"{'FAIL' if problems else 'ok'} {name}", *(p[:8000] for p in problems), sep="\n  ", flush=True)
     print(f"{len(chosen) - failed} of {len(chosen)} cases match")
     raise SystemExit(bool(failed))
 

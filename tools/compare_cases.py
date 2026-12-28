@@ -14,6 +14,7 @@ The program is the `main` in Main.kt. Header lines, which may be anywhere, say
   // UNSUPPORTED: text        the same text for ours alone, where JetBrains' compiler accepts Main or breaks
   // MESSAGES: options        with these options, if any, both must print the same errors and
                               warnings for Main, which doesn't run. $SRC is the sources' directory
+  // NAMES: options           the same, but only the messages' names, files and lines are compared
   // OPTIONS: options         Main is compiled with these options. $METRO starts the name of one of Metro's
   // LIBRARY OPTIONS: options and the library with these
   // LIBRARY PLUGIN: name     only the library is compiled with this plugin
@@ -54,7 +55,7 @@ PLUGINS = {"serialization": ("KC_SERIALIZATION_CP", "kotlinx-serialization-compi
            "compose": ("KC_COMPOSE_CP", "compose-compiler-plugin.jar"),
            "metro": ("KC_METRO_CP", None),
            "parcelize": (None, "parcelize-compiler.jar")}
-HEADERS = ("PLUGIN", "MESSAGES", "OPTIONS", "LIBRARY", "LIBRARY OPTIONS", "LIBRARY PLUGIN", "WITH", "JAVA", "OTHER LINES")
+HEADERS = ("PLUGIN", "MESSAGES", "NAMES", "OPTIONS", "LIBRARY", "LIBRARY OPTIONS", "LIBRARY PLUGIN", "WITH", "JAVA", "OTHER LINES")
 SEVERAL = ("REJECT", "UNSUPPORTED", "PRINTS")
 FACTORIES = ["-P", "plugin:dev.zacsweers.metro.compiler:generate-factories=true"]
 
@@ -84,7 +85,7 @@ def read(text):
         else:
             files = modules.get(name.partition("/")[0], modules[""])
             files[name] = files.get(name, "") + line
-    if len({*SEVERAL, "MESSAGES"} & options.keys()) > 1:
+    if len({*SEVERAL, "MESSAGES", "NAMES"} & options.keys()) > 1:
         raise ValueError("A case expects one kind of result")
     return options, modules["hidden"], modules["lib"], {k: v for k, v in modules[""].items() if v.strip()}
 
@@ -752,6 +753,9 @@ class CaseRuntime:
 
 
 def compile_module(who, binary, plugin, sources, classpath, out, runtime=None, src_root=None, friend=None, extra=()):
+    if all(s.suffix == ".java" for s in sources):
+        out.mkdir(exist_ok=True)
+        return runtime.compile_java(sources, classpath, out) if runtime is not None else run("javac", "-proc:none", "-cp", classpath, "-d", out, *sources)
     if who == JETBRAINS and runtime is not None:
         inferred_root = src_root or Path(os.path.commonpath([s.parent for s in sources]))
         return runtime.compile_jetbrains(plugin, sources, inferred_root, classpath, out, friend, extra)
@@ -837,9 +841,9 @@ def outcomes(case, text, binary, ours_only, runtime=None):
             code, text = compile_module(
                 b, binary, plugin, [src_root / n for n in main], classpath, out,
                 runtime=runtime, src_root=src_root, friend=friend,
-                extra=flags("MESSAGES", "OPTIONS"),
+                extra=[*flags("MESSAGES", "NAMES", "OPTIONS"), *(["-Xrender-internal-diagnostic-names"] if "NAMES" in options else [])],
             )
-            if code == 0 and not {"REJECT", "UNSUPPORTED", "MESSAGES"} & options.keys():
+            if code == 0 and not {"REJECT", "UNSUPPORTED", "MESSAGES", "NAMES"} & options.keys():
                 start = next(out.rglob("MainKt.class")).relative_to(out).with_suffix("")
                 main_class = ".".join(start.parts)
                 full_cp = f"{out}{os.pathsep}{classpath}{os.pathsep}{root / f'hidden-{a}'}"
@@ -865,6 +869,11 @@ def messages(text):
     """
     found = re.findall(r"^(?:.*[/\\])?([^/\\:]+\.kt:\d+:\d+: )(?:error: )?(.*?)\.?$", text, re.M)
     return [place + words for place, words in found]
+
+
+def message_names(text):
+    """The file, line and name of each error and warning in a compiler's output, once each."""
+    return sorted({re.sub(r"^(\S+:\d+):\d+: (warning: )?\[([A-Z_]+)\].*", r"\1: \2\3", message) for message in messages(text)})
 
 
 def check(case, text, binary, ours_only, runtime=None):
@@ -897,8 +906,8 @@ def check(case, text, binary, ours_only, runtime=None):
                 problems.append(f"{label}: has errors on the lines {sorted(error_lines(OURS, text))}, {JETBRAINS} on {sorted(lines)}\n{text}")
             elif "/" in case and not all(any(part in line for part in expected) for line in re.findall(r"^.*:\d+:\d+: (?!warning: ).*", text, re.M)):
                 problems.append(f"{label}: has other errors than {expected}\n{text}")
-        elif "MESSAGES" in options:
-            found = messages(text)
+        elif {"MESSAGES", "NAMES"} & options.keys():
+            found = message_names(text) if "NAMES" in options else messages(text)
             if who[-1] == JETBRAINS:
                 reference = found
                 if not found:

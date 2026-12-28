@@ -30,6 +30,16 @@ inline fun <reified T : Any> injected(): Lazy<Any> = lazy { made<T>() }
 inline fun <reified T : Any> injectedOnce(): Lazy<Any> = lazy(LazyThreadSafetyMode.NONE) { made<List<T>>() }
 inline fun <reified T> returned(): () -> String = { token<Array<T>>().type() }
 inline fun <reified T> captured(value: T): (String) -> String = { object : Token<Pair<T, String>>() { override fun toString() = "$value $it ${type()}" }.toString() }
+interface Factory { fun <T> create(value: T): Token<T> }
+inline fun <reified T> hiddenByMember() = object : Factory { override fun <T> create(value: T): Token<T> = object : Token<T>() { val field: List<T>? = null } }
+interface Maker { fun make(): Any }
+inline fun <reified T, reified S> hiddenByInner() = object : Maker {
+    inner class In<T>(val x: T) { fun list(): Map<T, S>? = null }
+    override fun make(): Any = In(1)
+}
+class Holder<T> { inline fun held(crossinline text: () -> String): Token<T> = object : Token<T>() { override fun toString() = text() + type() } }
+inline fun <reified T> hiddenByClass(holder: Holder<Int>): Any = holder.held { object : Token<T>() {}.type() }
+inline fun <reified T> hiddenByClassLater(holder: Holder<Int>): () -> Any = { holder.held { object : Token<T>() {}.type() } }
 class Screen {
     val first by injected<String>()
     val second by injected<Map<String, Int>>()
@@ -49,6 +59,9 @@ fun main() {
     println(shown(both<Int, String>())); println(shown(both<List<*>, Int>())); println(shown(libraryBoth<Int, String>()))
     println(listOf(Screen().first, Screen().second, Screen().third)); val local by injected<Set<Byte>>(); val other by libraryInjected<Short>(); println("$local $other")
     println(returned<String>()()); println(captured(5)("a"))
+    val made = hiddenByMember<String>().create(1); println("${made.type()} ${made.javaClass.declaredFields.map { it.genericType }}")
+    val inner = hiddenByInner<String, Long>().make(); println(shown(inner)); println("${inner.javaClass.declaredFields.map { it.genericType }.filter { "$it" == "T" }} ${inner.javaClass.declaredConstructors.map { it.toGenericString().substringAfter("(") }}")
+    println(hiddenByClass<String>(Holder<Int>())); println(hiddenByClassLater<String>(Holder<Int>())())
 }
 // FILE: lib/l.kt
 package l

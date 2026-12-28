@@ -113,13 +113,14 @@ when its callers are written without the Go runtime:
 | Keys of maps that can hold several types | Tables and type numbers | done |
 | Walks over syntax trees by reflection | Syntax tree | open |
 | The `inspect` tool, once nothing else uses reflection | Tables and type numbers | open |
-| Callbacks (`rt.Func`) in the checks, `types`, `classpath`, `classfile`, `display`, `driver`, `cmd` | Tables and type numbers | open |
+| Callbacks (`rt.Func`) in the checks, `types`, `classpath`, `classfile`, `driver`, `cmd` | Tables and type numbers | open |
 | Callbacks of inference: `infer`, `lambda`, `pcla`, collection literals | Tables and type numbers | after the open changes of inference |
 | Callbacks that read Java and Kotlin classes, and 7 lookups of `javasrc` | Library classes | open |
 | Callbacks of the plugins | Plugins | open |
 | Callbacks of `codegen` | Code generation | open |
 | Callbacks of `parallel`, `cmap`, `host`; the deferred calls | Runtime | open |
-| Streams, files, errors and formatted text | Library packages | open |
+| Streams and formatted text | Library packages | done |
+| Files and errors | Library packages | open |
 | [Variables of the process](../compiler/process/variables.blood) | Tables and type numbers | done |
 | The type numbers | Tables and type numbers | open |
 

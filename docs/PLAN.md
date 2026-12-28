@@ -96,6 +96,10 @@ each part has one owner:
 | Inference and calls in `check` | most of the rest | After the switch of literals and branches |
 | Code generation: `inline`, `codegen` | 55,000 | After the open fixes |
 
+Speed and memory have no limits per change until then, except that nothing may
+get about twice as slow, run out of memory or get slow with the size of the
+input. A speed pass comes at the end.
+
 ### Mechanical leftovers
 
 | Where | What is left |

@@ -13,6 +13,9 @@ fun main() {
     step("test class's delegate") { Loc().mine { "!" } }
     step("test inner") { Out().In().run { 1 } }
     step("test private members") { K().run { 1 } }
+    step("test forwarded") { Pass.use(object : Pass {}) { 1 } }
+    step("test lambda") { Late.use(object : Late {}) { 1 } }
+    step("test super") { Super.use(object : Super {}) { "!" } }
 }
 // FILE: lib/Lib.kt
 package l
@@ -25,6 +28,27 @@ interface Face {
 interface Has {
     private fun deflt(a: Int, b: Int = 10) = a + b
     companion object { internal inline fun run(has: Has, crossinline block: () -> Int) = object { fun go() = has.deflt(block()) }.go() }
+}
+// A private inline function's object or lambda gets into the copies of the function that calls it.
+interface Pass {
+    private fun deflt(a: Int, b: Int = 10) = a + b
+    companion object {
+        private inline fun wrap(p: Pass, crossinline block: () -> Int) = object { fun go() = p.deflt(block()) }.go()
+        internal inline fun use(p: Pass, crossinline block: () -> Int) = wrap(p, block)
+    }
+}
+interface Late {
+    private fun deflt(a: Int, b: Int = 10) = a + b
+    companion object {
+        private inline fun wrap(l: Late, crossinline block: () -> Int) = call { l.deflt(block()) }
+        internal inline fun use(l: Late, crossinline block: () -> Int) = wrap(l, block)
+    }
+}
+fun call(f: () -> Int) = f()
+interface Based { fun name() = "N" }
+interface Super : Based {
+    private inline fun hid(f: () -> String) = super<Based>.name() + f()
+    companion object { internal inline fun use(s: Super, f: () -> String) = s.hid(f) }
 }
 class Loc {
     private val del by Named()
@@ -65,6 +89,9 @@ fun same() {
     step("class's delegate") { Loc().mine { "!" } }
     step("inner") { Out().In().run { 1 } }
     step("private members") { K().run { 1 } }
+    step("forwarded") { Pass.use(object : Pass {}) { 1 } }
+    step("lambda") { Late.use(object : Late {}) { 1 } }
+    step("super") { Super.use(object : Super {}) { "!" } }
     step("omitted") { K().omitted { 1 } }
     step("value class") { V.make { 1 } }
     step("protected constructors") { Prot.make { 2 } }
@@ -84,4 +111,7 @@ fun other() {
     step("other class's delegate") { Loc().mine { "!" } }
     step("other inner") { Out().In().run { 1 } }
     step("other private members") { K().run { 1 } }
+    step("other forwarded") { Pass.use(object : Pass {}) { 1 } }
+    step("other lambda") { Late.use(object : Late {}) { 1 } }
+    step("other super") { Super.use(object : Super {}) { "!" } }
 }

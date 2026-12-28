@@ -1,0 +1,93 @@
+/// Inline functions of libraries: their bodies, and what the compiler does itself for those of the standard library that only Kotlin
+/// code can call.
+namespace check
+
+/// The body of a method of a library class, which is read once for all files that inline it.
+pub fn ClassTablePtr.inline_body(t: ClassTablePtr, class: arena.Bytes, name: arena.Bytes, descriptor: arena.Bytes) -> (inline.BodyPtr, rt.Iface) needs { arena.Memory } {
+    let key = InlineKey { class: class, name: name, desc: descriptor }
+    let bodies = parallel.cache(TableShared_inlineBodies, t.tableShared().h)
+    let body = bodies.Load(key) ?? bodies.LoadOrStore(key, parallel.Lazy.new<Result<inline.BodyPtr, failures.Failure>>()).0
+    match body.get({ => try t.read_inline_body(key) }) {
+        .Ok(read) => (read, rt.Iface {})
+        .Err(problem) => (inline.BodyPtr {}, problem.value())
+    }
+}
+
+priv fn ClassTablePtr.read_inline_body(t: ClassTablePtr, key: InlineKey) -> inline.BodyPtr needs { arena.Memory } fails { failures.Failure } {
+    let start = rt.clock.now()
+    defer { t.cp().Inline().Add(1, rt.clock.elapsed(start)) }
+    let body = inline.read_body(classfile.read_method(t.cp().methods(key.class)?, key.name.view(), key.desc.view())?)?
+    body.load_templates(t.cp())?
+    body
+}
+
+/// What the compiler does for a call of an inline function that has no method for other code.
+priv enum Instead {
+    /// One of the built-in functions of `types`.
+    Builtin(types.Builtin)
+    /// It makes an object of a class.
+    New(str)
+    /// It calls another method of the facade, with this name and descriptor.
+    Call(str, str)
+    /// The same, and then `toString` of the result.
+    CallToString(str)
+}
+
+priv const OF_CHAR_SEQUENCE: str = "(Ljava/lang/CharSequence;)Ljava/lang/CharSequence;"
+
+priv fn instead_of(facade: arena.Bytes, name: arena.Bytes, descriptor: arena.Bytes) -> Option<Instead> needs { arena.Memory } {
+    if facade.is("kotlin/io/ConsoleKt") {
+        return match name.to_str() {
+            "println" => .Some(.Builtin(types.Builtin.Println))
+            "print" => .Some(.Builtin(types.Builtin.Print))
+            _ => .None
+        }
+    }
+    match "${facade.to_str()}.${name.to_str()}${descriptor.to_str()}" {
+        "kotlin/text/StringsKt.trim(Ljava/lang/String;)Ljava/lang/String;" => .Some(.CallToString("trim"))
+        "kotlin/text/StringsKt.trimStart(Ljava/lang/String;)Ljava/lang/String;" => .Some(.CallToString("trimStart"))
+        "kotlin/text/StringsKt.trimEnd(Ljava/lang/String;)Ljava/lang/String;" => .Some(.CallToString("trimEnd"))
+        "kotlin/collections/CollectionsKt.mutableListOf()Ljava/util/List;"
+        | "kotlin/collections/CollectionsKt.arrayListOf()Ljava/util/ArrayList;" => .Some(.New("java/util/ArrayList"))
+        "kotlin/collections/CollectionsKt.listOf()Ljava/util/List;" => .Some(.Call("emptyList", "()Ljava/util/List;"))
+        "kotlin/collections/MapsKt.mutableMapOf()Ljava/util/Map;" => .Some(.New("java/util/LinkedHashMap"))
+        "kotlin/collections/MapsKt.hashMapOf()Ljava/util/HashMap;" => .Some(.New("java/util/HashMap"))
+        "kotlin/collections/MapsKt.mapOf()Ljava/util/Map;" => .Some(.Call("emptyMap", "()Ljava/util/Map;"))
+        "kotlin/collections/MapsKt.set(Ljava/util/Map;Ljava/lang/Object;Ljava/lang/Object;)V" => .Some(.Builtin(types.Builtin.MapSet))
+        "kotlin/collections/MapsKt.component1(Ljava/util/Map$$Entry;)Ljava/lang/Object;" => .Some(.Builtin(types.Builtin.EntryKey))
+        "kotlin/collections/MapsKt.component2(Ljava/util/Map$$Entry;)Ljava/lang/Object;" => .Some(.Builtin(types.Builtin.EntryValue))
+        "kotlin/collections/SetsKt.mutableSetOf()Ljava/util/Set;" => .Some(.New("java/util/LinkedHashSet"))
+        "kotlin/collections/SetsKt.hashSetOf()Ljava/util/HashSet;" => .Some(.New("java/util/HashSet"))
+        "kotlin/collections/SetsKt.setOf()Ljava/util/Set;" => .Some(.Call("emptySet", "()Ljava/util/Set;"))
+        "kotlin/collections/ArraysKt.toTypedArray(Ljava/util/Collection;)[Ljava/lang/Object;" => .Some(.Builtin(types.Builtin.ToTypedArray))
+        _ => .None
+    }
+}
+
+/// Makes a function that has no method for other code callable if the compiler knows what to do instead of calling it.
+fn make_known_callable(f: types.FunSymPtr, facade: arena.Bytes, name: arena.Bytes, descriptor: arena.Bytes) needs { arena.Memory } {
+    let instead = instead_of(facade, name, descriptor) ?? { return }
+    f.set_Unsupported(false)
+    f.set_Why(arena.Bytes {})
+    f.set_Lib(types.LibFunPtr.new_(types.LibFun { Owner: facade, Sig: name.concat(descriptor) }))
+    match instead {
+        .Builtin(function) => f.set_Builtin(function)
+        .New(class) => {
+            // The function stays in its package, as kotlin.collections.mutableListOf.
+            let end = rt.native.last_index_byte_str(facade, '/')
+            if f.Pkg().is_empty() && end >= 0 { f.set_Pkg(facade.sub(0, end).replace_all(arena.text("/"), arena.text("."))) }
+            f.set_Builtin(types.Builtin.NewInstance)
+            f.set_Facade(arena.Bytes.of(class))
+        }
+        .Call(method, its_descriptor) => {
+            f.set_JVMName(arena.Bytes.of(method))
+            f.set_Desc(arena.Bytes.of(its_descriptor))
+            f.set_Builtin(.None)
+        }
+        .CallToString(method) => {
+            f.set_JVMName(arena.Bytes.of(method))
+            f.set_Desc(arena.text(OF_CHAR_SEQUENCE))
+            f.set_Builtin(types.Builtin.ThenToString)
+        }
+    }
+}

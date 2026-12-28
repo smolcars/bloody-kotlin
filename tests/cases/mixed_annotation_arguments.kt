@@ -27,10 +27,13 @@ fun local(@Size(height = 1, width = 2, 3) parameter: Int) {
 // REJECT: no value passed for parameter
 // REJECT: cannot find a parameter with this name: length
 // REJECT: an argument is already passed for this parameter: width
+// REJECT: unresolved reference
 @Size(height = 1, 2) class First
 @Size(height = 1, 2, 3, 4) class TooMany
 @Size(length = 1, 2) class UnknownName
 @Size(1, width = 2, 3) class GivenTwice
+@Size(height = 1, nope) class Unresolved
+@Size(height = 1, "text") class WrongType
 @Box(Size(height = 1, 2)) class Nested
 @Box(Size(1), others = [Size(height = 1, 2)]) class NestedInArray
 @Deprecated(level = DeprecationLevel.WARNING, "m") class FromLibrary

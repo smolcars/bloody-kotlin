@@ -25,10 +25,10 @@ remain in history.
 | Compiler patterns | [Pattern matching](../rt/pattern) handles fixed compiler expressions. [Test selection](../compiler/harness/runner.blood) checks literal name filters separately. |
 | Byte buffers and input | [byteio](../compiler/byteio) owns buffers and cursors. [Scanning](../rt/scan.blood) and [UTF-8](../rt/utf8.blood) operate on borrowed bytes. |
 | Errors and streams | [failures](../compiler/failures) owns messages, joined errors and typed lookup. [streams](../compiler/streams) owns buffered I/O and line scanning. |
-| Files | [Directory walks](../compiler/files/walk.blood) take borrowed visitors. A callback receives the path, entry and error directly. [Directory copies](../compiler/files/copy.blood) and [file information](../compiler/files/info.blood) share the same entry and errors. |
+| Files | [disk](../compiler/disk) reads, writes and lists files, and works on paths. It gives an error with the operation, the path and the reason. The translated tests still use [files](../compiler/files). |
 | Time | [Clock values](../rt/clock) keep calendar and elapsed time separate. [Durations](../rt/duration) read and print intervals. |
 | Shared state | [Locks and atomic cells](../rt/shared) refer to state in the heap. [Worker groups and caches](../compiler/parallel) coordinate publication, reuse and cleanup on panic. |
-| Host integration | [Paths](../rt/paths), [open files](../compiler/host/file.blood), [folders](../compiler/host/folders.blood), [environment snapshots](../compiler/host/environment.blood) and [finding programs](../compiler/host/find.blood). The compiler never starts a program. The tests do, with a [small helper](../compiler/host/run.blood). |
+| Host integration | [Paths](../rt/paths), [open files](../compiler/host/file.blood) and [environment snapshots](../compiler/host/environment.blood). The compiler never starts a program. The tests do, with a [small helper](../compiler/host/run.blood). |
 | Classpath archives | [archive](../compiler/archive) reads JARs and the compressed resources of JDK images. The JARs of the tests come from a [small writer](../compiler/harness/jar.blood). |
 | Server protocol | [protocol](../compiler/protocol) reads and writes JSON lines. |
 | Values of a type known only while running | [inspect](../compiler/inspect) reads the shared type tables. Tree copies, printing and the tests use it. |

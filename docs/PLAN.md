@@ -90,7 +90,6 @@ each part has one owner:
 | Runtime: `rt`, `parallel`, the server | 12,500 | Now. Its first step also removes 20,000 lines of bookkeeping from the other packages. |
 | Tables and type numbers: `gen`, `typeid` | 18,700 | Now |
 | Library packages: the small ones, `kmeta`, `classfile`, `classpath`, `javasrc`, `types`, `driver`, `cmd` | 53,000 | Now, from the leaves up |
-| Plugin: Metro | 7,900 | Now, into a [package of its own](../compiler/plugins). Parcelize, Compose and serialization are done. |
 | Test tools: `bench/inference`, `harness`, `inspect`, `classfile_test` | 5,000 | Now, after a shared proof in CI |
 | Syntax tree: `syntax`, `psi`, `lower` | 28,000 | After the switch to one parser |
 | Checks of declarations in `check` | 47,000 | After the open fixes |
@@ -131,15 +130,13 @@ package. CI fails when a package gets more of them, unless others lose as many.
      function that called itself through a slot is a plain function that takes
      what it uses.
    - [ ] The callbacks that a struct or a slot keeps
-4. [ ] Native nodes: a tree holds `syntax.Node` values, not `rt.Iface` with a type number.
+4. [x] Native nodes: a tree holds `syntax.Node` values, not `rt.Iface` with a type number.
    - [x] `node(x).Type()`, `.Pos()` and `.set_Type(t)` match on the kind of node, in
      [expression.blood](../compiler/syntax/expression.blood). `m_Type`, `m_Pos` and `m_SetType` are gone.
-   - [x] `as_node()`, `narrow()`, `expect()` and `syntax.node(x)` are all that reads or writes a node's type number.
-   - [x] `syntax.Node`, a type for nodes, in the trees, the tables and all packages. It is still laid out as `rt.Iface`,
-     because symbols, tables and messages hold nodes as one. `Node.of(x)` and `.any()` go from one to the other.
+   - [x] `syntax.Node`, a type for nodes, in the trees, the tables and all packages: the kind of the record and where it is, 8 bytes.
+     Tables that also know symbols go by where the record or the symbol is.
    - [x] Copy and walk trees by the kind of node, without reflection. [parts.blood](../compiler/syntax/parts.blood) lists
      what each kind of record holds.
-   - [ ] The enum itself, 8 bytes, replaces it. The type numbers of nodes go.
 5. [ ] Turn the package variables into Blood constants. That removes the
    startup data. The heap's layout depends on it.
    - [x] The name tables of the checker and the other packages
@@ -280,7 +277,7 @@ the declarations, describes each one to the rules and reports what they return.
 | 11 | `annotation`, `annotations`, `annotresolve`, `annottypeargs`, `typeannot`, `jvmannot` and smaller ones | 5,721 | yes. The values of arguments, in `annotations`, and the calls that create annotations, in `annotation`, are part of the inference |
 | 12 | `expect`, `expectmatch` | 2,308 | yes. `jsig` moves with the reading of library classes |
 | 13 | `imports`, `starimports`, `platformclass` | 1,345 | yes, but for the lookup of imported names, which is part of the inference |
-| 14 | `ctor`, `defaults`, `assign`, `companion`, `backingfield`, `richerrors`, `optin`, `declare`, `members`, `class`, `delegation`, `tailrec`, `declinfer`, `value` | 19,438 | in part: `ctor`, overriding, `companion`, `backingfield`, `richerrors`, `tailrec`, `value`, `optin` |
+| 14 | `ctor`, `defaults`, `assign`, `companion`, `backingfield`, `richerrors`, `optin`, `declare`, `members`, `class`, `delegation`, `tailrec`, `declinfer`, `value` | 19,438 | in part: `ctor`, overriding, `defaults`, `assign`, `class`, `declare`, `members`, `declinfer`, `companion`, `backingfield`, `richerrors`, `tailrec`, `optin`, `value`, `delegation` |
 
 ### The checks that follow control flow
 
@@ -292,12 +289,12 @@ first.
 | Row | Files | Lines | Done |
 | --- | --- | --- | --- |
 | 1 | `constexpr` | 1,338 | yes |
-| 2 | `contracts`, `contractargs` | 2,376 | |
-| 3 | `arrays`, `arrayfuns`, `arrayliteral`, `destructuring`, `returnvalue`, `const` | 1,754 | |
-| 4 | `inner`, `alias` | 2,862 | |
-| 5 | `object`, `anon`, `anontype` | 1,945 | |
-| 6 | `companions`, `delegated`, `localfun`, `propfun`, `typeref`, `scope` | 3,092 | |
-| 7 | `suppress`, `suppressible`, `inlinefun`, `suspend` | 4,048 | |
+| 2 | `contracts`, `contract_calls` | 2,376 | yes |
+| 3 | `arrays`, `arrayfuns`, `arrayliteral`, `destructuring`, `returnvalue`, `const` | 1,754 | yes |
+| 4 | `inner`, `alias` | 2,862 | yes |
+| 5 | `object`, `anon` | 1,945 | yes |
+| 6 | `companions`, `delegated`, `localfun`, `propfun`, `typeref`, `scope` | 3,092 | yes |
+| 7 | `suppress`, `suppressible`, `inlinefun`, `suspend` | 4,048 | yes |
 | 8 | `flow`, `narrowing`, `funcnarrow`, `always_jumps` | 4,959 | |
 | 9 | `when`, `exceptions`, `equality` | 2,583 | |
 | 10 | `stmt` | 4,007 | |
@@ -315,13 +312,30 @@ that returns one. None has a fix planned yet.
 
 **Different results at run time**
 
+- Two files of a program that are generated at the same time, now and then: an
+  object in an inline function whose method has a local function that uses the
+  object (`VerifyError`), and a `suspend` function that calls another file's
+  inline function without suspending in it (a needless continuation class).
+- A lambda that reads a private property of the object expression it is in, when
+  that object is in an inline function that is called with a lambda:
+  `object { private val n = 2; fun go(): Int { val f = { n }; return f() + b() } }`
+  for a `crossinline b: () -> Int`. The copy of the object has no accessor for
+  `n`, so the call fails with a `NoSuchMethodError`.
 - A library's inner class with a `vararg` of unsigned numbers in its constructor
   ends in a `ClassFormatError`.
 - Two classes whose names differ only in case overwrite each other on a disk that
   ignores case, as on macOS.
-- A library's `inline fun <T> f(b: () -> T) = try { try { b() } finally { close() } }
-  catch (e: IOException) { null }`: if the lambda returns from its caller and
-  `close()` throws, the library's own `catch` and outer `finally` are skipped.
+- A public inline function that calls an inline member of its own object, which
+  calls the function's lambda: from another package, the call of a library that
+  ours compiled ends in an `IllegalAccessError`.
+- An inline member of an inline function's object that is called on the object of
+  another call, which takes an unchecked cast: `l[0].m(b)`. The function's lambda
+  reads the variables of one of the two calls in both places. JetBrains' output
+  crashes.
+- An inline `suspend` member that keeps a crossinline `suspend` lambda in one of
+  its own: `ClassFormatError`.
+- A lambda in a local function of an object that is itself in a local function of
+  an object, and calls that function: `ClassFormatError`.
 - `null as T` with a `Comparable` for a reified `T` says "non-null type
   java.lang.Comparable" where JetBrains' says "kotlin.Comparable".
 - An object in an inline function keeps a `T` that isn't `reified` in its generic
@@ -367,6 +381,12 @@ that returns one. None has a fix planned yet.
   `NullPointerException`, where JetBrains' prints `null`. The variable is stored
   as an `int`. The [new inference](INFERENCE.md) keeps the type `Int!`, so this
   should go once calls and variables take their types from it.
+- `"$t"` for a `t: T` with `T : Size`, a value class over a number, gives
+  `Size(value=1.0)` with `-jvm-target 9` or newer, where JetBrains' gives `1.0`.
+- `Any1<Size>().take(j.size())` for a Java method annotated to return no `null`
+  that returns one, a value class `Size` over a number or `Any?` and a
+  `class Any1<T> { fun take(value: T) }` passes the `null` on, where JetBrains'
+  throws. So do a parameter of `T : Named?` and a list's `add`.
 
 **Accepted, but refused by JetBrains'**
 
@@ -421,6 +441,14 @@ that returns one. None has a fix planned yet.
   `KBase` is an alias of `Outer<String>`. Inside a class that extends
   `Outer<Integer>`, ours takes it as `Outer<Integer>.Inner`, so `val n: Int =
   read().get()` compiles and then throws a `ClassCastException`.
+- `internal inline fun use(b: () -> String) = log(b())` for a `log` that a
+  `private companion object : Logger()` inherits. A call from another file fails
+  with a `NoSuchMethodError`.
+- Two methods made by the compiler with the same signature, where JetBrains'
+  reports a "platform declaration clash". The class then can't be loaded:
+  `super<Aa>.n() + super<BB>.n()` in an `internal inline fun` (the names have the
+  same hash), and `C(n, f())` in one, for a
+  `class C(val n: Int = 0) { private constructor(a: Int, b: Int) : this(a + b) }`.
 
 **Crashes on invalid code**
 
@@ -476,14 +504,59 @@ that returns one. None has a fix planned yet.
   matched wrongly where a kind of message occurs twice on neighboring lines.
 - `@A(Nope::name)` for a class `Nope` that doesn't exist: JetBrains' also says
   "annotation argument must be a compile-time constant".
+- `take(given ?: { f(); Unit })` for a `fun take(f: (() -> Unit)?)`: ours warns
+  that the `Unit` is unused.
+- `add(a) { x = it; if (x != null) value = x!! }` for a `var x: A? = null`, where
+  `value` is a Java setter and a second lambda uses `x` too: ours says that the
+  `!!` is unnecessary.
+
+**More classes than JetBrains'**
+
+- A library's inline function whose lambda has a default value, as mockk's
+  `mockk(block: T.() -> Unit = {})`: a call that leaves it out gets a copy of the
+  lambda's class, where JetBrains' inlines the lambda. The tests of Nextcloud
+  have 250 classes instead of 190. They behave the same.
 
 **Refused, but valid**
 
+- A contract's `callsInPlace(f, EXACTLY_ONCE)` with
+  `import kotlin.contracts.InvocationKind.EXACTLY_ONCE` isn't noticed, so
+  `val x: Int; once { x = 1 }; println(x)` is refused. With
+  `InvocationKind.EXACTLY_ONCE` it works.
+- A private function with the name of a class that it makes, inside another
+  class: `class T { private fun Reader(s: String) = Reader(s.map { it - '0' }) }`
+  for a `class Reader(n: List<Int>)`.
+- `repeat(3) { }` beside `import m.Util.repeat` for an `object Util` with a
+  `repeat(c: Char, n: Int)`: ours doesn't go on to Kotlin's.
+- `import m.Obj.f` for an `object Obj` with a `f(p: Pair<Long, Any>)`, in a class
+  with a `f(n: Int)` of its own: `f(1L to "x")` is refused. A variable as the
+  argument and a function outside an object work.
+- `a += 1` for a `var a: Collection<Int>` after `if (a is MutableList<Int>)`:
+  "assignment operators ambiguity", where JetBrains' calls `plusAssign`.
+- `run { q += 1 }` after `q = Q()` for a `var q: Q? = null` and a `Q` with a
+  `plusAssign`.
+- `while (p.n > 3) { p -= 2 }` after `p = P(5)` for a `var p: P? = null` whose
+  `minus` returns a `P?`. JetBrains' keeps `p` as not `null`, and throws if it
+  is one.
+- `D().u(1u, 2u)` for a Kotlin class that overrides a Java method with a boxed
+  value class as parameter, `u(kotlin.UInt a, kotlin.UInt b)`: "ambiguous call".
+- `return` from a lambda through the `finally` of a value class's own
+  `inline fun`, called from another module.
 - `::late.isInitialized` in an `init` block, for a `private lateinit var late` in a
   `companion { }` block of the class, with `-Xcompanion-blocks`: the compiler ends
   with an internal error.
 - Metro: a graph `G` in the default package beside a library's class `Impl`. Ours takes
   the generated `G.Impl` for it.
+- A lambda that returns from its caller, passed to a library's value class whose
+  `inline fun` calls it in a `try` with a `finally`.
+- An inline member of a library's value class whose object or lambda uses the
+  member's lambda, if ours compiled the library: JetBrains' can't inline it.
+- In a library's `inline fun`, a `finally` block that passes its lambda on after
+  other values, `h(1, block())` or `take(if (c) return 1 else v, block)`: a
+  `return` in that lambda is refused.
+- `inline fun two(crossinline b)` with an object that calls `b` in a lambda: an
+  inline member that passes its own lambda on to `two`, `inline fun i(crossinline
+  c) = two(c)`, and is called in the lambda of another call of `two`.
 - `class C : A, B` with `interface B : A`, if `B` overrides `val x` with a body and
   also has a `context(s: String) val x`. `class C : B, A` compiles.
 - Members that only differ in their context parameters or in the type arguments
@@ -505,6 +578,13 @@ that returns one. None has a fix planned yet.
   arrays.
 - `if (c) requireNotNull(Box()) else ...` beside a function of the program
   `<T> requireNotNull(p: (T) -> Boolean)`: ours doesn't go on to Kotlin's.
+- `u[Col<Long>()] = 0` where `Col<S>, S` and `Col<Id<S>>, S` both have a `set`:
+  "ambiguous call". Tables of the Exposed library have such overloads.
+- `type.kotlin` as an argument for a `KClass<T>`, where `type` is a
+  `Class<out T>` or a `Class<in T>` and the called function has a `T : Any`.
+- `with(o) { isDefault(c.value()) }` for an `o: Over<*>` whose interface
+  `Over<T>` has a `fun C.value(): T` and a `fun isDefault(v: T)`.
+- `for (c in codePoints())` in an extension of `String`. `s.codePoints()` works.
 - `with(cached ?: mutableListOf("a")) { }` for a `cached: MutableList<String>?`
   beside a function of the program `with(x: MutableList<Any>, f: () -> Unit)`:
   ours doesn't go on to Kotlin's. The same holds for a `try`.
@@ -559,6 +639,9 @@ that returns one. None has a fix planned yet.
 - With `-J-ea`, JetBrains' compiler stops at two kinds of libraries that ours made: with an
   anonymous object in the accessor of an `inline` property, and with a `catch` in some
   inline functions. Without assertions both compile and run.
+- A `@JvmSerializableLambda` lambda in an inline function's object has a class of
+  its own in each copy, if the function has `reified` type parameters. JetBrains'
+  copies it only if the lambda uses one of them.
 - In a function with context parameters, annotations on the receiver and the
   parameters are one parameter off for each context parameter. So is one written
   on a setter's own parameter, as `set(@P v)`. Value classes place these

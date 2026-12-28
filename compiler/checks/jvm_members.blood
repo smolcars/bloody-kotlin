@@ -1,0 +1,170 @@
+/// Declarations that would have the same signature in a class file, as in JetBrains' `JvmSignatureClashDetector`.
+namespace checks
+
+/// A method of a class file, or a field that can clash.
+pub struct JvmMember<Origin> {
+    /// The name and the descriptor: `size()I`, or `INSTANCE:LA;` for a field.
+    pub signature: str
+    /// The declaration behind it, for whoever knows the class.
+    pub origin: Origin
+    pub is_field: bool = false
+    pub is_static: bool = false
+    pub is_private: bool = false
+    /// Whether kotlinc adds it beside the declaration: `f$$default`, an overload or an enum's `values()`.
+    pub is_added: bool = false
+    /// Whether it is a static of a superclass's companion block.
+    pub is_in_companion_block: bool = false
+    /// Whether an interface's `DefaultImpls` has a static method for it.
+    pub has_body: bool = false
+}
+
+/// How Kotlin sees two members with the same signature.
+@derive(Copy, Eq)
+pub enum Relation {
+    /// One overrides the other, or both a third.
+    Same
+    /// A static that only hides an instance method in the scope of its class.
+    Hides
+    Different
+}
+
+/// How two members with the same signature in one class or file are reported.
+@derive(Copy, Eq)
+pub enum Pair {
+    /// As conflicting overloads already.
+    Reported
+    /// Once, as both are at the same place.
+    AtOnePlace
+    AtBoth
+}
+
+priv const FINAL_IN_OBJECT: [str; 6] = [
+    "notify()V", "notifyAll()V", "wait()V", "wait(J)V", "wait(JI)V", "getClass()Ljava/lang/Class;",
+]
+
+/// Whether it's a final method of `java.lang.Object`.
+pub fn is_final_in_object(signature: str) -> bool { FINAL_IN_OBJECT.any({ method => method == signature }) }
+
+/// Whether both would be the same method or the same field.
+priv fn are_one_member<Origin>(member: JvmMember<Origin>, other: JvmMember<Origin>) -> bool { member.is_field == other.is_field && member.signature == other.signature }
+
+/// Which members of one class or file have the signature of another, in the order that kotlinc reports them.
+pub fn clashing_members<Origin>(members: [JvmMember<Origin>], pair: (Origin, Origin) -> Pair) -> Vec<u64> {
+    let methods = Map.new<str, u64>()
+    let fields = Map.new<str, u64>()
+    let is_reported: Vec<bool> = [false for _ in 0..members.len()]
+    let clashing: Vec<u64> = []
+    for i in 0..members.len() {
+        let earlier = if members[i].is_field { first_place(mut fields, members[i].signature, i) } else { first_place(mut methods, members[i].signature, i) }
+        if earlier == i { continue }
+        let reported_as = pair(members[earlier].origin, members[i].origin)
+        if reported_as is .Reported { continue }
+        if reported_as is .AtBoth && !is_reported[earlier] {
+            is_reported[earlier] = true
+            clashing.push(earlier)
+        }
+        clashing.push(i)
+    }
+    clashing
+}
+
+/// Where `name` was first, which is `place` if it's new.
+priv fn first_place(mut places: Map<str, u64>, name: str, place: u64) -> u64 {
+    if !places.contains(name) { places.insert(name.clone(), place) }
+    places.get(name) ?? place
+}
+
+/// The member among `inherited` that a class's own `member` overrides on the JVM, but not in Kotlin.
+pub fn accidentally_overridden<Origin>(member: JvmMember<Origin>, inherited: [JvmMember<Origin>], relation: (Origin, JvmMember<Origin>) -> Relation) -> Option<u64> {
+    for i in 0..inherited.len() {
+        let other = inherited[i]
+        if !are_one_member(member, other) { continue }
+        let is_clash = if other.is_in_companion_block {
+            // A static of the class's own companion blocks hides it, but not an overload that kotlinc adds.
+            member.is_static && (member.is_added || !(relation(member.origin, other) is .Same))
+        } else {
+            other.is_static || relation(member.origin, other) is .Different
+        }
+        if is_clash { return .Some(i) }
+    }
+    .None
+}
+
+/// The first signature that two methods with a body have in an interface. They clash in its `DefaultImpls` as well.
+pub fn clash_of_bodies<Origin>(members: [JvmMember<Origin>]) -> Option<str> {
+    let seen = Map.new<str, bool>()
+    for member in members {
+        if !member.has_body || member.is_private { continue }
+        if seen.contains(member.signature) { return .Some(member.signature.clone()) }
+        seen.insert(member.signature.clone(), true)
+    }
+    .None
+}
+
+/// The signature of two methods that a class inherits from different supertypes without declaring one like them, although
+/// Kotlin sees two members. One that a member of the class overrides with another signature is a bridge there, as in kotlinc's
+/// JVM backend. A bridge overrides an inherited method, but two bridges of different members clash.
+pub fn clash_of_inherited<Origin>(own: [JvmMember<Origin>], inherited: [JvmMember<Origin>], overrides: (Origin, Origin) -> bool, is_one: (Origin, Origin) -> bool) -> Option<str> {
+    let is_own = Map.new<str, bool>()
+    for member in own { if !member.is_field { is_own.insert(member.signature.clone(), true) } }
+    let count = Map.new<str, u64>()
+    for member in inherited {
+        if !member.is_static { count.insert(member.signature.clone(), 1 + (count.get(member.signature) ?? 0)) }
+    }
+    for i in 0..inherited.len() {
+        let one = inherited[i]
+        if one.is_static || is_own.contains(one.signature) || (count.get(one.signature) ?? 0) == 1 { continue }
+        for k in i + 1..inherited.len() {
+            let other = inherited[k]
+            if other.is_static || other.signature != one.signature { continue }
+            let is_clash = match (bridged_by(own, one, overrides), bridged_by(own, other, overrides)) {
+                (.Some(a), .Some(b)) => a != b
+                (.None, .None) => !is_one(one.origin, other.origin)
+                _ => false
+            }
+            if is_clash { return .Some(one.signature.clone()) }
+        }
+    }
+    .None
+}
+
+/// The class's own member that overrides `inherited` with another signature.
+priv fn bridged_by<Origin>(own: [JvmMember<Origin>], inherited: JvmMember<Origin>, overrides: (Origin, Origin) -> bool) -> Option<u64> {
+    for i in 0..own.len() {
+        let member = own[i]
+        if member.is_static || member.is_private || member.is_field || member.signature == inherited.signature { continue }
+        if overrides(member.origin, inherited.origin) { return .Some(i) }
+    }
+    .None
+}
+
+/// The fields of a companion object that kotlinc copies into its class under a name that is taken: it adds `$$1` to a name that
+/// the class has too, and the companion object can have that one already. `class_fields` and `companion_fields` are the names.
+pub fn renamed_fields(class_fields: [str], companion_fields: [str]) -> Vec<RenamedField> {
+    let in_class = last_places(class_fields)
+    let in_companion = last_places(companion_fields)
+    let renamed: Vec<RenamedField> = []
+    for i in 0..companion_fields.len() {
+        let taken = in_companion.get("${companion_fields[i]}$$1") ?? { continue }
+        let same = in_class.get(companion_fields[i]) ?? { continue }
+        renamed.push(RenamedField { copied: i, taken: taken, in_class: same })
+    }
+    renamed
+}
+
+/// Places among the fields that `renamed_fields` gets.
+@derive(Copy, Eq)
+pub struct RenamedField {
+    /// The companion object's field that gets another name.
+    pub copied: u64
+    /// Its field that has the name.
+    pub taken: u64
+    /// The class's field with the name of the copied one.
+    pub in_class: u64
+}
+
+priv fn last_places(names: [str]) -> Map<str, u64> {
+    let places = Map.new<str, u64>()
+    for i in 0..names.len() { places.insert(names[i].clone(), i) }
+    places
+}

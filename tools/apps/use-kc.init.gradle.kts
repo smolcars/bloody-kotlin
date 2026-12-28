@@ -64,7 +64,7 @@
 //              after a warning.
 //   KC_SERVE_LIBRARIES  how many modules' class paths a server keeps, its kc -serve -libraries
 //              (default 16)
-//   KC_JOBS    kc's -j, how many goroutines check and generate code (default: one per CPU)
+//   KC_JOBS    kc's -j, how many threads check and generate code (default: one per CPU)
 //   KC_JDK_HOME  JDK to compile against, in place of the task's Java toolchain
 //   KC_IGNORE_PLUGINS  comma-separated compiler plugins, as artifact or group:artifact, that kc
 //              may leave out because the program works without them. The default list is empty.

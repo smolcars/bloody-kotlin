@@ -79,11 +79,11 @@ release wait until it is done.
 
 ### Until no Go is left
 
-Go is gone when `compiler/typeid` is deleted, `rt/` holds nothing that
-imitates Go, no code uses `rt.Iface`, and no record is read and written
-field by field at offsets (`rt.Field`). Reads take the whole record now,
-`p.get().Name`, and only writes still go to an offset. `rt.Map`, `rt.Slice`, `rt.Str`,
-`rt.Func` and `compiler/gen` are gone.
+Go is gone when `rt/` holds nothing that imitates Go, no code uses `rt.Iface`,
+and no record is read and written field by field at offsets (`rt.Field`).
+Reads take the whole record now, `p.get().Name`, and only writes still go to an
+offset. `rt.Map`, `rt.Slice`, `rt.Str`, `rt.Func`, `compiler/gen` and
+`compiler/typeid` are gone.
 
 The name `rt.Go` is gone too, but not what it stood for: nearly every function
 still needs the shared memory of the arena, and says so with
@@ -94,7 +94,6 @@ each part has one owner:
 | Part | Lines | Order |
 | --- | ---: | --- |
 | Runtime: `rt`, `parallel`, the server | 12,500 | Now. Its first step also removes 20,000 lines of bookkeeping from the other packages. |
-| Type numbers: `typeid` | 10 | Now |
 | Library packages: the small ones, `classfile`, `classpath`, `javasrc`, `types`, `driver`, `cmd` | 53,000 | Now, from the leaves up |
 | Test tools: `bench/inference`, `harness`, `classfile_test` | 5,000 | Done |
 | Syntax tree: `syntax`, `psi`, `lower` | 28,000 | After the switch to one parser |
@@ -129,18 +128,14 @@ when its callers are written without the Go runtime:
 | Callbacks (`rt.Func`) of the checks, inference, `types`, `classpath`, `classfile`, `codegen`, `parallel`, threads and tests | Tables and type numbers | done |
 | Callbacks in tests of the driver, which small programs replace | Driver | done |
 | Streams and formatted text | Library packages | done |
-| Files and errors | Library packages | open |
+| Files and errors | Library packages | open, only in the translated tests of `classpath` and `javasrc`, and in the file helpers of tests in `host` |
 | [Variables of the process](../compiler/process/variables.blood) | Tables and type numbers | done |
-| The type numbers of errors, the only ones left | Library packages | open |
+| Type numbers | Tables and type numbers | done |
 
 [go_left.py](../tools/go_left.py) counts the uses of the Go runtime in each
 package. CI fails when a package gets more of them, unless others lose as many.
 
 ### Mechanical leftovers
-
-| Where | What is left |
-| --- | --- |
-| `typeid/ids.blood` | Which of three kinds an error is. `failures.text_of` gives its text. |
 
 1. [x] Name the `anon` structs after what they hold.
 2. [x] Call the function directly where an interface table has one case or one
@@ -175,14 +170,8 @@ package. CI fails when a package gets more of them, unless others lose as many.
    - [x] The constants of `types.Type`, such as `types.IntType`
    - [x] The lists of types that can be compared and hashed
    - [x] Reflection over trees, and the type table
-6. [ ] Remove the type numbers that then have no use. Only errors still have one (`rt.Iface`):
-
-   | Where | What they hold | Owner |
-   | --- | --- | --- |
-   | `types`, `parallel.Answer` | The body of an inline function, or an error | Library packages |
-   | `host`, `files`, `disk`, `archive`, `failures`, `syntax`, `psi`, `inline` | Errors, most of them in tests | Library packages |
-   | `driver` | Errors in tests | Driver |
-   | `parallel.Pool` | What is used again | Runtime |
+6. [ ] Remove the type numbers that then have no use. They are gone. What is left is `rt.Iface`, an error or none,
+   in translated tests of `classpath` and `javasrc` and in the file helpers of tests in `host`. No code of the compiler uses it.
 
 7. [x] Deferred calls, together with panics. A panic ends the process, or in
    code generation the compile, without running what was deferred. Nothing
@@ -319,7 +308,7 @@ the declarations, describes each one to the rules and reports what they return.
 
 ### The checks that follow control flow
 
-Another 52,800 lines of `check` follow control flow, compute constants and handle
+Another 58,300 lines of `check` follow control flow, compute constants and handle
 classes and names inside expressions. They are rewritten the same way, with one
 or more pull requests for each row.
 
@@ -336,7 +325,7 @@ or more pull requests for each row.
 | 9 | `when`, `exceptions`, `equality` | 2,583 | yes |
 | 10 | `stmt` | 4,007 | yes |
 | 11 | `context`, `dsl`, `subtype` | 3,749 | yes |
-| 12 | `receiver` | 2,796 | yes, but for `takeTypes` and which member comes before a value, which #233 changes |
+| 12 | `receiver` | 2,796 | yes |
 | 13 | `expr`, `memberexpr` | 3,288 | yes |
 | 14 | `typecheck`: checks for a type, casts, smart casts | 1,585 | yes |
 | 15 | `operator`, `binary`: operators, ranges, elvis, compound assignments | 2,945 | yes |
@@ -353,8 +342,12 @@ or more pull requests for each row.
 | 24 | In `call`: arguments and receivers that don't fit, suspend conversions | 921 | yes |
 | 25 | `layer`, `unitelvis` | 141 | yes |
 | 26 | `branches`, `branchlambda` | 531 | yes |
+| 27 | `collectionliteral`: collection literals | 2,047 | yes |
+| 28 | `ela`: overloads by what lambdas return | 856 | yes |
+| 29 | In `call`: captured and projected type arguments, the constraint of an argument | 644 | yes |
+| 30 | In `call`: the choice of the function and the constraints of its arguments | 1,960 | yes, nothing is left in `call` and `lambda` |
 
-The other 94,200 lines resolve calls, types and expressions or belong to
+The other 87,700 lines resolve calls, types and expressions or belong to
 plugins. Calls and types are part of the new inference, step 2 above. The plugins
 move into packages of their own.
 

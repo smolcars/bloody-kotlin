@@ -319,7 +319,7 @@ class AuditTest(unittest.TestCase):
                 (run / "events.jsonl").write_text("\n".join(json.dumps(e) for e in (
                     dict(kind="sources", task=":app:compileKotlin", output=str(out)),
                     dict(kind="classpath", project=project, files=[str(library)]))))
-                verify_classes(run)
+                verify_classes(run, "app")
                 return (run / "classes.log").read_text()
 
             java = str(Path(shutil.which("java")).resolve().parents[1])
@@ -334,6 +334,10 @@ class AuditTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "refuses"):
                     check(":app")
                 self.assertIn("App: java.lang.VerifyError", (run / "classes.log").read_text())
+                with unittest.mock.patch.dict("run.UNVERIFIED", app={"App"}):
+                    check(":app")
+                    with unittest.mock.patch("run.subprocess.run"), self.assertRaisesRegex(ValueError, "refuses"):
+                        check(":app")
 
 
 if __name__ == "__main__":

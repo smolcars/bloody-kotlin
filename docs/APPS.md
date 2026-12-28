@@ -134,7 +134,7 @@ them. A broken test runner or unrelated Gradle error always blocks the run.
 - After a candidate run, the JVM verifies every class that our compiler wrote,
   also those that no test uses. A class that it refuses, or that needs a class
   missing from the module's class paths, fails the run. `classes.log` in the
-  run's directory names it.
+  run's directory names it. Only Element X has a known exception.
 
 ## Adjustments applied equally
 

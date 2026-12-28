@@ -171,7 +171,7 @@ python3 tools/compare_generated.py --seed 2 --count 20000 --trees 4000 --base OL
 ```
 
 Run `blood lint` separately and inspect all warnings. To focus on a
-package, use a command such as `python3 tools/compare_packages.py cmd/kc`.
+package, use a command such as `python3 tools/compare_packages.py internal/inline`.
 Run `python3 tools/compare_packages.py filetree` to check directory
 traversal, wildcard expansion, links, copies, file handles, environment
 snapshots, JVM child processes, ZIP and zlib streams and JSON messages.

@@ -1,0 +1,280 @@
+"""Check what the compiler's options do: messages, exit codes, warnings, profiles and paths."""
+import argparse
+import gzip
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+from apps.artifacts import COMPILER, ROOT, verified_origin, workspace
+
+# Options, the exit code and a part of the output. Without one there is no output.
+OPTIONS = ROOT / "tests/options.tsv"
+
+LOST = "fun h(s: String) {\n    s?.length\n}\n"
+# Programs with mistakes in their syntax. The parser goes on behind these, and the checks see what it could keep.
+# The name, the sources, more options, and the diagnostics besides those of the syntax as kotlinc reports them.
+RECOVERED = [
+    ("type parameter list without '>'", ["open class R<'T1> {\n    open fun f(p0: Int): T1 =\n        R<T1>().f(1)\n}\n"],
+     ["2 UNRESOLVED_REFERENCE", "3 UNRESOLVED_REFERENCE", "3 UNRESOLVED_REFERENCE"]),
+    ("error after what is left out", ["class B() {\n    private inner class C: super.@Q() {\n    }\n}\n"],
+     ["2 FUNCTION_DECLARATION_WITH_NO_NAME", "2 UNRESOLVED_REFERENCE"]),
+    ("selector missing after names", ["enum class E { A }\nfun g(s: String) {\n    val e = E.\n    val k = kotlin.collections.\n    val u = Unknown.\n    val l = s.\n}\n"],
+     ["3 NO_COMPANION_OBJECT", "4 EXPRESSION_EXPECTED_PACKAGE_FOUND", "5 UNRESOLVED_REFERENCE"]),
+    ("accessor expected", ["interface I { fun foo() }\nval o = data object : I {\n    override fun foo() {}\n}\n"], ["2 UNRESOLVED_REFERENCE"]),
+    ("type after an argument", ["fun h(x: Int) = x\nval t = h(c: Int)\n"], ["2 UNRESOLVED_REFERENCE"]),
+    ("type arguments at the end of the file", ["class W<V\n{\n    val n = N()\n    class N : W<"], ["4 FINAL_SUPERTYPE", "4 SUPERTYPE_NOT_INITIALIZED"]),
+]
+# The same with the place and only the warnings.
+WARNINGS = [
+    ("lost statement", ["fun g(x: Any, s: String) {\n    s?.length\n    x is Any\n    1 is Int\n    val y = if\n}\nfun h(x: Any, s: String) {\n    s?.length\n    x is Any\n}\n"],
+     ["a.kt:4:5 USELESS_IS_CHECK", "a.kt:8:8 RETURN_VALUE_NOT_USED", "a.kt:8:8 UNNECESSARY_SAFE_CALL", "a.kt:9:5 USELESS_IS_CHECK"]),
+    ("lost declaration", ["fun g(s: String) {\n    s?.length\n    1 is Int\n}\nval = 1\n"], ["a.kt:3:5 USELESS_IS_CHECK"]),
+    ("lost statement in another file", ["fun g() {\n    val y = 1 +\n}\n", LOST], ["b.kt:2:8 RETURN_VALUE_NOT_USED", "b.kt:2:8 UNNECESSARY_SAFE_CALL"]),
+    ("lost declaration in another file", ["val = 1\n", LOST], []),
+]
+PREFIXES = '''annotation class A(val s: String)
+
+@A($"x")
+class C {
+    open fun f() {}
+}
+fun g(x: Int) {
+    $"$${}"
+    $"kept"
+    $$$"$${}"
+    $$$"kept"
+    val unused = 1
+    @Suppress("REDUNDANT_INTERPOLATION_PREFIX") $"s"
+    val y = x!!
+}
+@Suppress("warnings")
+fun h() { $"$${}" }
+fun <T : Int> k() { println($"a" + ) }
+'''
+# Kotlin 2.6 makes these type arguments errors.
+TYPE_ARGUMENTS = '''package p.q
+
+annotation class Anno
+enum class E { X }
+typealias ET = E
+typealias UnitT = Unit
+object O
+typealias OT<T> = O
+typealias G<K> = Array<K>
+class K<TP> {
+    fun interface I {
+        fun foo()
+    }
+}
+
+@p<Int>.q.Anno
+fun annotated() {}
+
+inline fun <reified R> literals() = listOf(R<Any>::class, G<Int, Int>::class)
+
+fun statics() = listOf(
+    E<Int>.X,
+    ET<Int>.entries,
+    E<Int>.values(),
+    K<Int>.I { },
+)
+
+fun objects() = listOf(
+    Unit<Any>,
+    UnitT<Any>,
+    OT<Int>,
+    O<Int>,
+)
+'''
+# What the raw tree keeps: a declaration in a destructuring, empty parentheses, a label without a name, `+=` without a value.
+KEPT = '''data class P(val age: Int)
+fun f(p: P) {
+    var (var age) = p
+}
+fun g() {
+    private static final Comparator<B> c = bar();
+}
+fun h(): () -> String = return@ { "x" }
+fun k() {
+    res +=
+}
+'''
+COPIES = '''package fields
+data class Local internal constructor(val x: Int)
+data class Hidden private constructor(val x: String)
+@ExposedCopyVisibility data class Exposed private constructor(val x: Int)
+@ConsistentCopyVisibility data class Named internal constructor(val x: Int)
+data class Public(val x: Int)
+'''
+
+
+class Options:
+    """Compiles in a folder of its own for each check, and collects what is different."""
+
+    def __init__(self, compiler, root):
+        self.compiler, self.root, self.checks, self.wrong = compiler, root, 0, []
+
+    def folder(self, *sources):
+        self.checks += 1
+        self.dir = self.root / str(self.checks)
+        self.dir.mkdir()
+        names = [f"{chr(ord('a') + i)}.kt" for i in range(len(sources))]
+        for name, source in zip(names, sources): (self.dir / name).write_text(source)
+        return names
+
+    def run(self, *arguments, stdin=None):
+        done = subprocess.run([self.compiler, *arguments], cwd=self.dir, input=stdin, capture_output=True, timeout=60)
+        return done.returncode, (done.stdout + done.stderr).decode("utf-8", "backslashreplace")
+
+    def same(self, name, got, want):
+        if got != want: self.wrong.append(f"{name}\n  got  {got}\n  want {want}")
+
+    def says(self, name, result, code, *parts):
+        """Whether the output has the parts in this order. Without any there has to be no output."""
+        at = 0
+        for part in parts:
+            at = result[1].find(part, at)
+            if at < 0: break
+            at += len(part)
+        if result[0] != code or at < 0 or (not parts and result[1]):
+            self.wrong.append(f"{name}: exit {result[0]}, output {result[1]!r}\n  want {code}, {parts}")
+
+    def diagnostics(self, sources, show, *arguments):
+        """What -features prints of a program with mistakes."""
+        code, output = self.run("-features", *arguments, "-d", "out", *self.folder(*sources))
+        fields = [line.split("\t") for line in output.splitlines()]
+        return code, [show(f) for f in fields if len(f) > 3 and f[3] != "SYNTAX"]
+
+
+def options(o):
+    for line in OPTIONS.read_text().splitlines():
+        arguments, code, part = line.split("\t")
+        names = o.folder("fun f() = 1\n")
+        result = o.run("-no-jdk", "-d", "out", *arguments.split(), *names)
+        o.says(arguments, result, int(code), *[part.replace("\\n", "\n")] if part else [])
+    names = o.folder("fun f() = 1\n")
+    o.says("profiles", o.run("-no-jdk", "-d", "out", "-cpuprofile", "cpu", "-memprofile", "memory", *names), 0)
+    for name in ("cpu", "memory"):
+        o.same(f"{name} profile", gzip.decompress((o.dir / name).read_bytes())[:6].hex(), "0a0408011002")
+    code, output = o.run("-version")
+    o.same("version", (code, output.startswith("kc dev Blood "), output.count("\n")), (0, True, 1))
+
+
+def releases(o):
+    source = "fun f(c: java.util.SequencedCollection<Int>) = c.size\nfun g(l: java.util.ArrayList<Int>) = l.removeIf { it > 0 }\n"
+    unknown = "unresolved or unsupported type: java.util.SequencedCollection"
+    for arguments, code, *parts in (([], 0), (["-Xjdk-release=21"], 0), (["-Xjdk-release=17"], 1, "a.kt:1:10: " + unknown),
+                                    (["-Xjdk-release=1.8", "-jvm-target", "1.8"], 1, unknown),
+                                    (["-Xjdk-release=28"], 1, "'-Xjdk-release=28' option is not supported by used JDK: ")):
+        o.says(f"release {arguments}", o.run(*arguments, "-d", "out", *o.folder(source)), code, *parts)
+    o.says("class files of 17", o.run("-Xjdk-release=17", "-d", "out", *o.folder("fun f() = 1\n")), 0)
+    o.same("version of the class files", int.from_bytes((o.dir / "out/AKt.class").read_bytes()[6:8], "big"), 61)
+
+
+def warnings(o):
+    text = "a.kt:1:21: warning: unnecessary non-null assertion"
+    failed = "kc: warnings found and -Werror specified"
+    for arguments, code, *parts in (([], 0, text), (["-Werror"], 1, text, failed), (["-nowarn"], 0), (["-nowarn", "-Werror"], 0),
+                                    (["-Xrender-internal-diagnostic-names"], 0, "a.kt:1:21: warning: [UNNECESSARY_NOT_NULL_ASSERTION] unnecessary non-null assertion"),
+                                    (["-features"], 0, "a.kt\t1:21\twarning\tUNNECESSARY_NOT_NULL_ASSERTION\t\tunnecessary")):
+        o.says(f"warnings {arguments}", o.run("-no-jdk", "-d", "out", *arguments, *o.folder("fun f(s: String) = s!!.length\n")), code, *parts)
+    # kotlinc finds unreachable code only with its extra checks.
+    text = "a.kt:3:5: warning: unreachable code"
+    for arguments, code, *parts in ((["-Werror"], 0), (["-Wextra"], 0, text), (["-Wextra", "-Werror"], 1, text)):
+        o.says(f"extra {arguments}", o.run("-no-jdk", "-d", "out", *arguments, *o.folder("fun f(): Int {\n    return 1\n    println()\n}\n")), code, *parts)
+
+
+def recovered(o, library):
+    line = lambda f: f"{f[1].split(':')[0]} {f[3]}"
+    place = lambda f: f"{f[1]} {f[3]}"
+    for name, sources, want in RECOVERED:
+        code, got = o.diagnostics(sources, lambda f: f[2] == "error" and line(f), "-cp", library)
+        o.same(name, (code, sorted(filter(None, got))), (1, want))
+    for name, sources, want in WARNINGS:
+        code, got = o.diagnostics(sources, lambda f: f[2] == "warning" and f"{f[0]}:{place(f)}")
+        o.same(name, (code, list(filter(None, got))), (1, want))
+    code, got = o.diagnostics([PREFIXES], lambda f: f[2] == "warning" and place(f), "-Wextra", "-Xuse-fir-experimental-checkers")
+    o.same("prefixes", (code, list(filter(None, got))), (1, [
+        "3:4 REDUNDANT_INTERPOLATION_PREFIX", "5:5 NON_FINAL_MEMBER_IN_FINAL_CLASS", "8:5 REDUNDANT_INTERPOLATION_PREFIX", "9:5 REDUNDANT_INTERPOLATION_PREFIX",
+        "11:5 REDUNDANT_INTERPOLATION_PREFIX", "18:10 FINAL_UPPER_BOUND", "18:29 REDUNDANT_INTERPOLATION_PREFIX"]))
+    o.same("type arguments", o.diagnostics([TYPE_ARGUMENTS], place, "-cp", library), (1, [
+        "16:3 TYPE_ARGUMENTS_NOT_ALLOWED_WARNING", "19:45 TYPE_ARGUMENTS_NOT_ALLOWED_WARNING", "19:60 WRONG_NUMBER_OF_TYPE_ARGUMENTS_IN_GET_CLASS_WARNING",
+        *[f"{at} TYPE_ARGUMENTS_NOT_ALLOWED_WARNING" for at in ("22:6", "23:7", "24:6", "25:6")],
+        *[f"{at} EXPLICIT_TYPE_ARGUMENTS_IN_PROPERTY_ACCESS_WARNING" for at in ("29:9", "30:10", "31:7")], "32:6 EXPLICIT_TYPE_ARGUMENTS_IN_PROPERTY_ACCESS"]))
+    code, got = o.diagnostics([KEPT], line)
+    o.same("kept", (code, sorted(got)), (1, sorted([
+        "3 VARIABLE_WITH_NO_TYPE_NO_INITIALIZER", "6 UNRESOLVED_REFERENCE", "6 UNRESOLVED_REFERENCE", "8 REDUNDANT_RETURN", "10 UNRESOLVED_REFERENCE"])))
+
+
+def copies(o, library):
+    """-Xconsistent-data-class-copy-visibility, whose names, flags and errors are those of kotlinc."""
+    option = "-Xconsistent-data-class-copy-visibility"
+    names = o.folder(COPIES)
+    code, output = o.run(option, "-module-name", "catalog", "-cp", library, "-d", "out", *names)
+    o.same("copies", (code, "ConsistentCopyVisibility" in output, "redundant" in output, "is exposed" in output), (0, True, True, False))
+    out = o.dir / "out"
+    methods = {}
+    for name in ("Local", "Hidden", "Exposed", "Named", "Public"):
+        shown = subprocess.run(["javap", "-p", "-cp", out, f"fields.{name}"], capture_output=True, text=True, check=True).stdout
+        methods[name] = [(line.split()[0], line.split("(")[0].split()[-1]) for line in shown.splitlines() if " copy" in line and "$default" not in line]
+    o.same("copy methods", methods, {"Local": [("public", "copy$catalog")], "Hidden": [("private", "copy")], "Exposed": [("public", "copy")],
+                                     "Named": [("public", "copy$catalog")], "Public": [("public", "copy")]})
+    path = f"{library}{os.pathsep}{out}"
+    o.says("copies in another module", o.run(option, "-cp", path, "-d", "out", *o.folder("import fields.*\nfun use(a: Exposed, b: Public) = a.copy(x = b.copy().x)\n")), 0,
+           "exposes the non-public primary constructor")
+    for name in ("Local", "Hidden"):
+        result = o.run(option, "-cp", path, "-d", "out", *o.folder(f"import fields.*\nfun use(x: {name}) = x.copy()\n"))
+        o.same(f"copy of {name}", (result[0], "copy" in result[1], "access" in result[1]), (1, True, True))
+
+
+def files(o):
+    o.folder()
+    (o.dir / "a b.kt").write_text("fun main() {}\n")
+    (o.dir / "arguments").write_text('-no-jdk\n-d "the out"\n"a b.kt"\n')
+    o.says("arguments in a file", o.run("@arguments"), 0)
+    o.same("class of a name with a space", (o.dir / "the out/A_bKt.class").is_file(), True)
+    if sys.platform == "linux":
+        # A name can have bytes that are not text.
+        o.folder("class A\n", "val a = A()\n")
+        folder, odd = os.fsencode(o.dir), b"\xff\xfe out"
+        o.says("odd output folder", o.run("-no-jdk", "-d", odd, "a.kt"), 0)
+        o.same("class in it", os.path.isfile(os.path.join(folder, odd, b"A.class")), True)
+        for path in (["-cp", odd], ["--classpath", odd], [b"-cp=" + odd]):
+            o.says(f"odd class path {path}", o.run("-no-jdk", *path, "-d", "out", "b.kt"), 0)
+
+
+def server(o):
+    """The answer to a mistake in the options, and the last one after a failure that isn't one of the program."""
+    o.folder("fun f(): Int = 1\n", "val x: Int = \"s\"\n")
+    (o.dir / "file").write_text("")
+    start = ["-no-jdk", "-features", "-d"]
+    requests = [[*start, "out", "a.kt"], [*start, "out", "a.kt"], [*start, "out", "b.kt"], ["-bogus"], [*start, "file/out", "a.kt"], [*start, "out", "a.kt"]]
+    code, output = o.run("-serve", "-libraries", "0", stdin="".join(json.dumps(r) + "\n" for r in requests).encode())
+    answers = [json.loads(line) for line in output.splitlines()]
+    o.same("codes of the answers", (code, [(a["code"], a.get("exit", False)) for a in answers]), (0, [(0, False), (0, False), (1, False), (2, False), (1, True)]))
+    for answer, part in zip(answers, ("", "", "b.kt\t1:12\terror\tINITIALIZER_TYPE_MISMATCH\t\ttype mismatch", "flag provided but not defined: -bogus", "not a directory")):
+        o.same(f"answer with {part!r}", part in answer["out"] and bool(part) == bool(answer["out"]), True)
+    o.says("server with other arguments", o.run("-serve", "a.kt"), 2, "usage: kc -serve [-libraries N]")
+    o.says("server with an unknown option", o.run("-serve", "-x"), 2, "flag provided but not defined: -x\nUsage of kc -serve:\n")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--compiler", type=Path, help="check this one instead of the one that was built")
+    args = parser.parse_args()
+    work = workspace()
+    if not args.compiler: verified_origin(work)
+    library = str(Path(os.environ["KOTLIN_HOME"]) / "lib/kotlin-stdlib.jar")
+    with tempfile.TemporaryDirectory(dir=work / "tmp") as tmp:
+        o = Options(str((args.compiler or work / "bin" / COMPILER).resolve()), Path(tmp).resolve())
+        options(o); releases(o); warnings(o); recovered(o, library); copies(o, library); files(o); server(o)
+    for difference in o.wrong: print(difference)
+    if o.wrong: sys.exit(f"{len(o.wrong)} checks of options failed")
+    print(f"{o.checks} compiles did what their options say")
+
+
+if __name__ == "__main__":
+    main()

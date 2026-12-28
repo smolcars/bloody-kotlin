@@ -1,5 +1,5 @@
 // The library was compiled before the program's classes had K2 and B.
-// FILE: lib/s.kt
+// FILE: hidden/s.kt
 sealed interface S
 class K : S
 enum class E { A }
@@ -15,19 +15,22 @@ class K : S
 class K2 : S { override fun toString() = "K2" }
 enum class E { A, B }
 // FILE: Main.kt
-fun attempt(name: String, f: () -> Any?) {
+// shortcut: calls the library by reflection, as our compiler doesn't find S, which only the sources of this module still have.
+val library = Class.forName("AppKt").methods.associateBy { it.name }
+
+fun attempt(name: String, argument: Any) {
     try {
-        f()
+        library.getValue(name).invoke(null, argument)
         println("$name: no exception")
-    } catch (e: NoWhenBranchMatchedException) {
-        println("$name: ${e.message}")
+    } catch (e: java.lang.reflect.InvocationTargetException) {
+        println("$name: ${e.cause}")
     }
 }
 
 fun main() {
-    attempt("sealedExpr") { sealedExpr(K2()) }
-    attempt("sealedStmt") { sealedStmt(K2()) }
-    attempt("nullable") { nullable(K2()) }
-    attempt("enumExpr") { enumExpr(E.B) }
-    attempt("bound") { bound(K2()) }
+    attempt("sealedExpr", K2())
+    attempt("sealedStmt", K2())
+    attempt("nullable", K2())
+    attempt("enumExpr", E.B)
+    attempt("bound", K2())
 }

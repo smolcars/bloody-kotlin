@@ -100,6 +100,9 @@ Speed and memory have no limits per change until then, except that nothing may
 get about twice as slow, run out of memory or get slow with the size of the
 input. A speed pass comes at the end.
 
+[go_left.py](../tools/go_left.py) counts the uses of the Go runtime in each
+package. CI fails when a package gets more of them, unless others lose as many.
+
 ### Mechanical leftovers
 
 | Where | What is left |

@@ -190,10 +190,10 @@ class LayoutTest(unittest.TestCase):
             body = re.search(rf"^        \.{kind} => \{{(.*?)(?: \}}|^        \}})$", listed[listed.index("pub fn parts("):], re.M | re.S)[1]
             for field in split(structs[f"syntax.{kind}"]):
                 name, value = (p.strip() for p in field.split("=")[0].split(":", 1))
-                names = set(re.findall(r"rt\.Slice|rt\.Map|types\.(?:Type|TypePtr|VarSymPtr|FunSymPtr)\b|syntax\.\w+", value))
+                names = set(re.findall(r"rt\.Slice|arena\.Table|types\.(?:Type|TypePtr|VarSymPtr|FunSymPtr)\b|syntax\.\w+", value))
                 if names and not re.search(rf"\b{kind}_{name}\b", body):
                     missing.append(f"{kind}.{name}")
-        # Maps that a declaration gets complete and that nothing changes, so copies share them.
+        # Tables that a declaration gets complete and that nothing changes, so copies share them.
         self.assertEqual(missing, ["ClassDecl.PluginData", "FunDecl.Once", "FunDecl.InPlace", "FunDecl.AtLeastOnce"])
 
     def test_type_table(self):

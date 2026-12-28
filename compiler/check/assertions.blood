@@ -1,0 +1,139 @@
+/// `throw`, and calls of `require`, `check`, `error`, `TODO`, `requireNotNull` and `checkNotNull`
+namespace check
+
+/// Checks `throw e`.
+pub fn CheckerPtr.throw(c: check.CheckerPtr, x: syntax.JumpPtr) needs { rt.Go } {
+    let before = c.errs().len()
+    let t = c.value(c.standalone(x.X()), check.noWant)
+    let throwable = c.u().ext().class(rt.text("java/lang/Throwable"))
+    if !throwable.is_nil() && c.cannotInferSince(before) && check.retryableCall(x.X()) {
+        // `throw a()` of a `fun <T> a(): T` gives T the type Throwable.
+        c.set_errs(c.errs().sub(0, before))
+        t = c.value(x.X(), types.ClassType(throwable))
+    }
+    if t.K == types.Invalid || t.K == types.Nothing { return }
+    // A platform value may be thrown, but not a nullable one.
+    if !c.throwable(t.NonNull()) || types.MayBeNull(t) && !t.P { c.refuse(syntax.node(x.X()).Pos(), checks.ExceptionProblem.ThrownOther.error(), [bridge.kotlin_type(t)]) }
+}
+
+/// Whether `t` is a subtype of Throwable. Without a JDK there is no Throwable, and any class is accepted.
+pub fn CheckerPtr.throwable(c: check.CheckerPtr, t: types.Type) -> bool needs { rt.Go } {
+    let throwable = c.u().ext().class(rt.text("java/lang/Throwable"))
+    if throwable.is_nil() { t.K == types.Class } else { c.subtype(t, types.ClassType(throwable)) }
+}
+
+priv fn assertion_kind(builtin: u8) -> checks.Assertion {
+    match builtin {
+        types.Require => .Require
+        types.RequireNotNull => .RequireNotNull
+        types.Check => .Check
+        types.CheckNotNull => .CheckNotNull
+        types.ErrorCall => .Error
+        _ => .Todo
+    }
+}
+
+/// Whether the assertion `name` is kc's built-in one: without the standard library, or with one whose file facade declares it. A library with the standard library's
+/// Standard.kt but not its Preconditions.kt, as kotlinc's minimal one for its tests, has no `require`.
+pub fn CheckerPtr.assertionBuiltin(c: check.CheckerPtr, name: rt.Str) -> bool needs { rt.Go } {
+    let facade = if name.is("TODO") { checks.Assertion.Todo.facade() } else { checks.Assertion.Require.facade() }
+    !c.u().ext().class(rt.Str.of(facade)).is_nil() || c.u().ext().class(rt.Str.of(checks.Assertion.Todo.facade())).is_nil()
+}
+
+/// Checks the `message: Any` of `error(message)`.
+priv fn CheckerPtr.check_error_message(c: check.CheckerPtr, message: syntax.Node) needs { rt.Go } {
+    let around = c.argWant()
+    c.set_argWant(message)
+    let t = c.value(message, types.AnyType)
+    c.set_argWant(around)
+    c.assignableExpr(t, types.AnyType, message, syntax.StartPos(message), rt.text("ARGUMENT_TYPE_MISMATCH"))
+}
+
+/// Checks the call `x` of the assertion `name`, which `builtin` stands for. The Facade of the call's Sym names the exception class that it throws. As
+/// `requireNotNull(value: T?): T`, an expected T expects a `T?` of the value: `checkNotNull(state[key])` infers the T of `get`.
+pub fn CheckerPtr.assertCall(c: check.CheckerPtr, x: syntax.CallPtr, builtin: u8, name: rt.Str, want: types.Type, sink: check.SystemPtr) -> types.Type needs { rt.Go } {
+    let kind = assertion_kind(builtin)
+    x.set_Builtin(builtin)
+    c.noSpread(x)
+    let (args, message) = syntax.AssertArgs(x)
+    let given = check.noWant
+    if (kind is .RequireNotNull | .CheckNotNull) && x.TypeArgs().len() == 1 && !x.TypeArgs().at(0).Type().is_nil() { given = c.resolveType(x.TypeArgs().at(0).Type()) }
+    let before = c.errs().len()
+    c.typeArgProjections(x.TypeArgs())
+    if x.TypeArgs().len() > 0 && c.errs().len() == before && (given.K == types.Invalid || types.MayBeNull(given)) {
+        c.refuse(x.TypeArgs().at(0).P(), checks.ExceptionProblem.TypeArguments.error(), [bridge.text(name)])
+    }
+    let library = types.LibFunPtr.new_(types.LibFun { Owner: rt.Str.of(kind.facade()), Sig: rt.Str.of(kind.signature(x.Args().len())) })
+    x.set_Sym(types.FunSymPtr.new_(types.FunSym { Name: name, Facade: rt.Str.of(kind.exception(c.u().ext().tableShared().kotlin())), Resolved: true, Lib: library }))
+    if !message.is_nil() {
+        if kind is .Error | .Todo { return c.wrong_assertion(x, name) }
+        c.check_lazy_message(message, name)
+    }
+    // Only TODO can be called without one.
+    if args.len() > 1 || args.len() == 0 && kind != .Todo { return c.wrong_assertion(x, name) }
+    match kind {
+        .Require | .Check => {
+            c.assignable(c.value(args.at(0), types.BoolType), types.BoolType, syntax.node(args.at(0)).Pos(), rt.text("ARGUMENT_TYPE_MISMATCH"))
+            types.UnitType
+        }
+        .RequireNotNull | .CheckNotNull => c.check_asserted_value(x, args.at(0), given, want, sink)
+        .Error => {
+            c.check_error_message(args.at(0))
+            types.NothingType
+        }
+        .Todo => {
+            if args.len() == 1 { c.assignable(c.value(args.at(0), types.StringType), types.StringType, syntax.node(args.at(0)).Pos(), rt.text("ARGUMENT_TYPE_MISMATCH")) }
+            types.NothingType
+        }
+    }
+}
+
+priv fn CheckerPtr.wrong_assertion(c: check.CheckerPtr, x: syntax.CallPtr, name: rt.Str) -> types.Type needs { rt.Go } {
+    c.refuse(x.P(), checks.ExceptionProblem.TooManyArguments.error(), [bridge.text(name), bridge.integer(x.Args().len())])
+    let _ = c.args(x, check.CalleePtr {})
+    types.InvalidType
+}
+
+/// Checks the message of the assertion `name`: a `() -> Any` that is called if the check fails. A lambda is inlined, as with the standard library's inline-only functions,
+/// so it can suspend: `"missing from context $coroutineContext"`.
+priv fn CheckerPtr.check_lazy_message(c: check.CheckerPtr, message: syntax.Node, name: rt.Str) needs { rt.Go } {
+    if syntax.node(message) is .Lambda(lambda) {
+        lambda.set_Inline(true)
+        let jumps = c.jumps().get(lambda)
+        jumps.callee = name
+        c.jumps().set(lambda, jumps)
+    }
+    let t = c.u().ext().tableShared().funcs().Type(rt.Slice<types.Type> {}, types.AnyType)
+    c.useArity(0)
+    c.assignable(c.value(message, t), t, syntax.node(message).Pos(), rt.text("ARGUMENT_TYPE_MISMATCH"))
+}
+
+/// Checks the argument of `requireNotNull` or `checkNotNull` and returns the type of the call. `given` is the type argument that the call writes.
+priv fn CheckerPtr.check_asserted_value(c: check.CheckerPtr, x: syntax.CallPtr, argument: syntax.Node, given: types.Type, want: types.Type, sink: check.SystemPtr) -> types.Type needs { rt.Go } {
+    let is_given = given.K != types.Invalid
+    let expected = if is_given { given.Nullable() } else if want.K != types.Invalid && want.K != types.Unit && !want.HasVars() { want.Nullable() } else { check.noWant }
+    let any = types.Type.Nullable(types.AnyType)
+    if !is_given && !sink.is_nil() && syntax.node(argument) is .Call(_) {
+        // The variables of a generic call are the outer call's, as with `!!`: `f(requireNotNull(get(key)))` infers the T of `get` by the parameter of `f`.
+        let variables = sink.vars().len()
+        c.set_sink(sink)
+        let t = c.value(argument, expected)
+        if sink.vars().len() > variables {
+            // The T of `requireNotNull` is an Any, so that of `get` is an `Any?`.
+            sink.sub(t, any)
+            sink.set_fixups(sink.fixups().push(rt.Func.of(26, rt.Ptr.new<(syntax.ExprBasePtr, types.Type)>((syntax.ExprBasePtr { h: x.h }, t)).h)))
+        }
+        return t.NonNull()
+    }
+    let before = c.errs().len()
+    let t = c.value(argument, expected)
+    if expected.K == types.Invalid && c.cannotInferSince(before) && (check.retryableCall(argument) || check.retryableIndex(argument)) {
+        // The bound Any of the T of `requireNotNull` lets the argument's variable be its declared bound.
+        c.set_errs(c.errs().sub(0, before))
+        t = c.value(argument, any)
+    }
+    if t.K == types.Invalid { return t }
+    if !is_given { return t.NonNull() }
+    c.assignable(t, expected, syntax.node(argument).Pos(), rt.text("ARGUMENT_TYPE_MISMATCH"))
+    given
+}

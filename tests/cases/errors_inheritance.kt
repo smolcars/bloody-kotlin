@@ -213,7 +213,7 @@ class F { class G : Base(), @Suppress(DIAG) I<String> { companion object { const
   companion object { const val DIAG = "UPPER_BOUND_VIOLATED" } }
 // CASE: exposed invisible
 // NAMES:
-// OTHER COLUMNS: Main.kt:1:1 Main.kt:3:5 Main.kt:4:5
+// OTHER COLUMNS: Main.kt:3:5 Main.kt:4:5
 import kotlin.sequences.IndexingSequence
 interface I {
     val v: IndexingSequence<String>

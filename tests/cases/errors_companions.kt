@@ -97,7 +97,6 @@ class C {
 }
 // CASE: import of a block extension member
 // NAMES: -XXLanguage:+CompanionBlocks -XXLanguage:+CompanionExtensions
-// OTHER COLUMNS: Main.kt:4:1
 package test
 
 import test.MyColor.EXT
@@ -147,7 +146,6 @@ fun foo1(x: (String) -> Int) {}
 fun main() { foo1(C::bar) }
 // CASE: an operator imported as a companion's invoke
 // NAMES:
-// OTHER COLUMNS: Main.kt:3:1
 package p
 
 import p.times as invoke

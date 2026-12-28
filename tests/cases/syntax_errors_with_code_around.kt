@@ -2,7 +2,6 @@
 // NAMES:
 // ONLY JETBRAINS: Main.kt:2:16: warning: UNNECESSARY_NOT_NULL_ASSERTION
 // ONLY JETBRAINS: Main.kt:3:13: INVALID_IF_AS_EXPRESSION
-// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 fun f() {
     val y = "s"!!
     val x = if
@@ -14,7 +13,6 @@ fun other(s: String) { val y = s!! }
 // ONLY JETBRAINS: Main.kt:3:8: ANNOTATION_ARGUMENT_MUST_BE_CONST
 // ONLY JETBRAINS: Main.kt:6:8: ANNOTATION_ARGUMENT_MUST_BE_CONST
 // OTHER COLUMNS: Main.kt:1:1 Main.kt:3:5 Main.kt:6:5
-// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 @A({ if }) class B
 fun f() {
     @A({ if }) class C
@@ -27,7 +25,6 @@ fun other(s: String) { val y = s!! }
 // CASE: member
 // NAMES:
 // ONLY JETBRAINS: Main.kt:3:20: warning: UNNECESSARY_NOT_NULL_ASSERTION
-// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 class C {
     fun g() {
         val y = "s"!!
@@ -37,7 +34,6 @@ class C {
 fun other(s: String) { val y = s!! }
 // CASE: local fun
 // NAMES:
-// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 fun f() {
     fun g() {
         if
@@ -46,7 +42,6 @@ fun f() {
 fun other(s: String) { val y = s!! }
 // CASE: init block
 // NAMES:
-// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 class C {
     val a = 1
     init {
@@ -57,7 +52,6 @@ fun other(s: String) { val y = s!! }
 // CASE: accessor
 // NAMES:
 // ONLY JETBRAINS: Main.kt:3:17: INVALID_IF_AS_EXPRESSION
-// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 val p: Int
     get() {
         val x = if
@@ -75,7 +69,6 @@ fun other(s: String) { val y = s!! }
 // CASE: contract
 // NAMES:
 // ONLY JETBRAINS: Main.kt:5:33: warning: UNNECESSARY_NOT_NULL_ASSERTION
-// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 fun f() {
     contract { }
     if
@@ -99,7 +92,6 @@ val p by lazy {
 fun other(s: String) { val y = s!! }
 // CASE: declaration
 // NAMES:
-// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 fun f( {
 }
 fun g() {}
@@ -118,11 +110,9 @@ fun other(s: String) { val y = s!! }
 }
 // CASE: dangling context
 // NAMES:
-// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 context(a: A)
 // CASE: member dangling context
 // NAMES:
-// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 class C {
     context(a: A)
 }
@@ -137,7 +127,6 @@ class C {
 // CASE: qualified type without its name
 // NAMES:
 // ONLY JETBRAINS: Main.kt:1:12: SYNTAX
-// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 fun foo(a: A.) {}
 // CASE: annotated type without a type
 // NAMES:
@@ -154,18 +143,15 @@ fun foo() {
 // CASE: nameless callable reference
 // NAMES:
 // ONLY JETBRAINS: Main.kt:2:9: UNRESOLVED_REFERENCE
-// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 fun foo() {
     f(::)
 }
 // CASE: selector missing in a template
 // NAMES:
-// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 fun foo() = "${buf.}"
 // CASE: companion block's dangling annotation
 // NAMES:
 // OTHER COLUMNS: Main.kt:4:9
-// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 class C {
     companion {
         fun t() {}
@@ -175,7 +161,6 @@ class C {
 // CASE: nameless function with modifiers
 // NAMES:
 // OTHER COLUMNS: Main.kt:2:5
-// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 class C {
     @Anno companion {
         fun t() {}
@@ -183,13 +168,11 @@ class C {
 }
 // CASE: names after a backing field
 // NAMES:
-// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 val x: List<String>
     field: MutableList<String> by lazy
 // CASE: nameless constructor parameters
 // NAMES:
 // ONLY JETBRAINS: Main.kt:1:26: VALUE_PARAMETER_WITHOUT_EXPLICIT_TYPE
-// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 data class A(val x: Int, val, val : Int)
 // CASE: missing initializer
 // NAMES:
@@ -200,18 +183,15 @@ abstract class C {
 fun g(c: C) { val a: Int = c.x; val b: Int = c.f() }
 // CASE: local destructuring with a broken entry
 // NAMES:
-// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 fun foo(p: P) {
     val ( = missing)
 }
 // CASE: dotted type alias name
 // NAMES:
 // ONLY JETBRAINS: Main.kt:1:28: SYNTAX
-// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 typealias java.util.Date = String
 // CASE: if without a body
 // NAMES:
-// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 fun foo(c: Boolean) {
     if (missing)
 }

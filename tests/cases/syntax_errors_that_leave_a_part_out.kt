@@ -10,7 +10,6 @@ class Outer {
 fun use(o: Outer) = o.f()
 // CASE: a type whose arguments aren't closed
 // NAMES:
-// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 class Bar<T>
 class Foo<P> {
     val a: Bar<out P!!> = TODO()

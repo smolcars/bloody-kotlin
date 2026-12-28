@@ -20,7 +20,7 @@ standard library in these locations.
   `compiler/numeric`, `compiler/options`, `compiler/parallel`, `compiler/protocol`,
   and `compiler/text`, including
   the Unicode range and case tables.
-- `rt/duration`, `rt/numbers`, `rt/arena/order.blood`,
+- `rt/duration`, `rt/numbers`,
   `rt/paths`, `rt/arena/scan.blood`, `rt/shared`, `rt/arena/text.blood` and
   `rt/utf8.blood`.
 

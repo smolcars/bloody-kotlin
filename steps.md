@@ -1,0 +1,58 @@
+# Carrying a branch over the scripted changes
+
+Work in the root of a clean checkout of the branch, in this order. Skip a part that the branch already has.
+Keep the scripts outside the checkout.
+
+## 1. Numbered callbacks became closures (#174)
+
+```
+git fetch origin
+git merge bd58c584851837d2b6e8d24038a87378f39f44bb      # main just before; resolve conflicts as usual
+git show origin/scripts/callbacks:callbacks.py > "$TMPDIR/callbacks.py"
+python3 "$TMPDIR/callbacks.py"                          # about 2.5 minutes
+git add -A && git commit -m "Replace numbered callbacks by closures"
+git merge -s ours 6861203a6bb57c34b0c611b5e6e32947408b58fb -m "Merge the closures"
+```
+
+## 2. The nodes of a syntax tree have a type of their own (#177)
+
+```
+git merge f8ee0bc8                                      # not an older main, not origin/main
+git show origin/scripts/native-nodes:native_nodes.py > "$TMPDIR/native_nodes.py"
+python3 "$TMPDIR/native_nodes.py" .                     # about 10 seconds
+git add -A && git commit -m "Give the nodes of a tree a type of their own"
+git merge -s ours 0945a39796080697472b356bf771a0e589f87ec9 -m "Merge the native nodes"
+git diff 0945a397 --stat                                # must show only your own changes
+```
+
+By hand: only what the script prints as `to do by hand: FILE LINE`. If the diff shows files that you never
+touched, those are helper names in `class`, `delegation` and `pcla` that the first script numbered the other
+way round: `git checkout 0945a397 -- FILE`, then commit.
+
+## 3. The basic types are constants (#181)
+
+Not on main yet. This part follows here.
+
+## At the end
+
+`git merge origin/main`, then build. `blood check` doesn't show `bad_callback` and `UseUninit`.
+
+- "nil pointer" in every compile: a callback number lost its entry in `gen/call.blood`. Search for the numbers
+  that your branch still makes with `rt.Func.of(N, ...)` and put the entry back from `bd58c584`.
+- `bad_callback` or `UseUninit`: move the closure into a small function of its own, or use a loop.
+
+## New code
+
+| Before | Now |
+| --- | --- |
+| `rt.Func.of(N, env)` for a callback that is only passed on | `{ x => F(captures, x) }`, the parameter's type is `(X) -> Y`, called as `f(x)`; no new number in `gen/call.blood` |
+| `x: rt.Iface` for a node, `rt.Slice<rt.Iface>`, `rt.Map<rt.Iface, ...>` | `x: syntax.Node`, `rt.Slice<syntax.Node>`, `rt.Map<syntax.Node, ...>` |
+| `rt.Iface {}` for no node | `syntax.Node {}`, and `x.is_nil()` |
+| `gen.m_Type(x)`, `gen.m_Pos(x)`, `gen.m_SetType(x, t)` | `syntax.node(x).Type()`, `.Pos()`, `.set_Type(t)` |
+| `x.t == typeid.T_syntax_CallPtr` | `syntax.node(x) is .Call(_)`, or a `match` |
+| `syntax.CallPtr { h: gen.expect(x, ...).d.to_u32() }` | `syntax.CallPtr.expect(x)`, or `.narrow(x)` for `(call, ok)` |
+| `rt.Iface { t: typeid.T_syntax_CallPtr, d: ... }` | `call.as_node()` |
+| `rt.iface_eq(a, b)` of nodes | `a == b` |
+| the enum `syntax.Node` | `syntax.NodeKind` |
+
+A table that also has other keys than nodes stays `rt.Iface`; `x.any()` gives the key. Add no new ones.

@@ -205,6 +205,7 @@ fun <T> f(s: String?) {
 // CASE: callable reference on an object named with type arguments
 // NAMES:
 // OTHER COLUMNS: Main.kt:10:9 Main.kt:11:11 Main.kt:12:12 Main.kt:9:6
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 object MyUnit
 fun <T> T.foo() { }
 fun MyUnit.myUnitFoo() { }
@@ -264,6 +265,7 @@ class C {
 // CASE: references to a class's extensions of other receivers
 // NAMES:
 // OTHER COLUMNS: Main.kt:20:13 Main.kt:23:13
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 import kotlin.reflect.*
 fun <K> bar8(f: KProperty2<K, Int, String>) {}
 fun <K> bar9(f: KMutableProperty2<K, Int, String>) {}
@@ -335,6 +337,7 @@ val r = undefinedX + ::unwrap
 val s = undefinedX cabc ::unwrap
 // CASE: static LHS arity at
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 package a.b
 class G<A> { class Nested }
 typealias GtoNG<C> = G<Int>

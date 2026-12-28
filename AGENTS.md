@@ -82,7 +82,8 @@ what that could affect and merge only when CI is green. Force-push only your
 own branch, with `--force-with-lease`. Fix a red `main` first.
 
 CI time and cost matter. Test locally first. Use GitHub's standard runners
-and ask the user before moving to paid ones. Run real apps locally. Skip
-docs-only changes, coalesce waiting pushes, cache expensive work and avoid
-scheduled runs. Record wall time and runner minutes. Investigate increases
-and never silently drop coverage.
+and ask the user before moving to paid ones. Only the last test of many pull
+requests together uses a paid one, on a branch named `proof/bundle…`. Run real
+apps locally. Skip docs-only changes, coalesce waiting pushes, cache expensive
+work and avoid scheduled runs. Record wall time and runner minutes.
+Investigate increases and never silently drop coverage.

@@ -58,8 +58,8 @@ or code that both must reject or print the same warnings for. A file can also
 hold several small cases, as for the errors of a plugin. The
 [runner](../tools/compare_cases.py) describes the format. A library is built and used with every mix of the two
 compilers. For behavior of the command itself, add a failing check to
-[check_options.py](../tools/check_options.py) or, for files,
-[check_files.py](../tools/check_files.py). Run it again after the fix.
+[check_options.blood](../tools/proof/check_options.blood) or, for files,
+[check_files.blood](../tools/proof/check_files.blood). Run it again after the fix.
 
 ## Verification
 

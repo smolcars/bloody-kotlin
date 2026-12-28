@@ -1,4 +1,12 @@
 // REJECT: nullable receiver of type
+import kotlin.contracts.*
+class Checker {
+    @OptIn(ExperimentalContracts::class)
+    fun needs(x: Any?): Int {
+        contract { returns() implies (x != null) }
+        return x!!.hashCode()
+    }
+}
 fun two(a: Any?, b: Any?) = 1
 fun either(first: String?, c: Boolean) { var s = first; if (s != null || (if (c) { s = "a"; true } else { s = "b"; true }))
     println(s.length) }
@@ -37,6 +45,18 @@ fun castOfTarget(first: String?) { var s = first; s = orNull(s as String)
     println(s.length) }
 fun requiredTarget(first: String?) { var s = first; s = orNull(requireNotNull(s))
     println(s.length) }
+fun requiredBeforeBranch(first: String?) { var s = first; if (requireNotNull(s).length > 1) { s = null }
+    println(s.length) }
+fun requiredIfPresent(first: String?, checker: Checker?) { checker?.needs(first)
+    println(first.length) }
+fun requiredInElvis(first: String?, n: Int?) { val m = n ?: requireNotNull(first).length
+    println(first.length + m) }
+fun requiredOnTheRight(first: String?, c: Boolean) { val b = c && requireNotNull(first).length > 1
+    println(first.length) }
+fun requiredInArgumentOfSafeCall(first: String?, checker: Checker?) { checker?.needs(requireNotNull(first))
+    println(first.length) }
+fun requiredAfterwards(first: String?, checker: Checker) { println(first
+    .length); checker.needs(first) }
 fun secondCondition(x: Int, first: String?) { when (x) { 1, first!!.length
     -> println(first.length); else -> {} } }
 fun secondConditionOfVar(x: Int, first: String?) { var s = first; when (x) { 1, s!!.length

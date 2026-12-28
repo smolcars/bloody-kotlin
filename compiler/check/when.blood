@@ -161,14 +161,10 @@ priv fn CheckerPtr.check_subject(c: check.CheckerPtr, mut w: CheckedWhen) needs 
     let (shadow, is_shadow) = c.shadowKeyOf(x.get().Subject)
     // The smart casts of a property that isn't stable only report its reads: `ctx.doJob(2)` in `when (ctx) { is CtxImpl -> }` of an `open val ctx`. The value of another
     // subject, which the conditions test, is stable: not null after `null ->` in `when (getDateOrNull()) { null -> 0; in a..b -> 1 }`.
-    // The conditions test the value that a variable had, which one of them may assign, as with `when (val y = x)`.
-    let is_assigned = is_stable && c.narrows_after(conditions_and_guards(x), arena.Row.of([key])).len() == 0
-    w.subject = if is_stable && !is_assigned { key } else if is_shadow { shadow } else { check.Narrow { sym: x.get().SubjSym, t: t } }
+    w.subject = if is_stable { key } else if is_shadow { shadow } else { check.Narrow { sym: x.get().SubjSym, t: t } }
     w.is_unstable = !is_stable && is_shadow
-    if is_assigned && c.aliasable(key) {
-        c.alias(x.get().SubjSym, key)
-        c.cover_known(mut w)
-    }
+    // What its variable is known not to be, if a condition assigns that
+    if is_stable && c.narrows_after(conditions_and_guards(x), arena.Row.of([key])).len() == 0 { c.cover_known(mut w) }
 }
 
 /// The type of the subject here, after its smart casts
@@ -183,7 +179,24 @@ priv fn CheckerPtr.subject_as(c: check.CheckerPtr, w: CheckedWhen, t: types.Type
 priv fn subject_narrow(w: CheckedWhen, t: types.Type) -> check.Narrow { check.Narrow { recv: w.subject.recv, sym: w.subject.sym, t: t } }
 
 /// The smart casts where neither the subject nor the receivers of its safe calls are null, also of one that isn't stable: `e` of `when (e?.kind) { is K -> }`
-priv fn CheckerPtr.subject_not_null(c: check.CheckerPtr, w: CheckedWhen) -> arena.Row<check.Narrow> needs { arena.Memory } { c.narrows_after(w.evaluated, c.equalNonNull(w.x.get().Subject, true)) }
+priv fn CheckerPtr.subject_not_null(c: check.CheckerPtr, w: CheckedWhen) -> arena.Row<check.Narrow> needs { arena.Memory } { c.said_by_subject(w, c.equalNonNull(w.x.get().Subject, true)) }
+
+/// Those of `narrows`, which the subject's expression says, that still hold after the conditions and guards that have run.
+priv fn CheckerPtr.said_by_subject(c: check.CheckerPtr, w: CheckedWhen, narrows: arena.Row<check.Narrow>) -> arena.Row<check.Narrow> needs { arena.Memory } {
+    // In `when (true) { s != null -> }` the condition says them.
+    if syntax.node(w.x.get().Subject) is .BoolLit(_) { narrows } else { c.narrows_after(w.evaluated, narrows) }
+}
+
+/// Later conditions test the value that the subject had. If `x`, a condition or guard that has run, assigns its variable, they smart cast that value, which had the type `t`, and not the
+/// variable, as with `when (val y = x)`.
+priv fn CheckerPtr.keep_value(c: check.CheckerPtr, mut w: CheckedWhen, x: syntax.Node, t: types.Type) needs { arena.Memory } {
+    if x.is_nil() || w.x.get().Subject.is_nil() { return }
+    let variable = c.root_of(flow_key(w.subject))
+    if !check.isVar(variable) || !c.assigned_variables(arena.Row.of([x])).any_match({ v => v == variable }) { return }
+    // A lambda that may run at any time makes the variable unstable, which the smart cast itself takes into account.
+    if has_name(check.escapingAssigns(x), variable.get().Name) { return }
+    w.subject = check.Narrow { sym: w.x.get().SubjSym, t: t }
+}
 
 // Conditions.
 
@@ -241,10 +254,12 @@ priv fn CheckerPtr.check_branch_of_when(c: check.CheckerPtr, mut w: CheckedWhen,
     check.CheckerPtr.push(c)
     c.get().state.r#scope.set_narrows(w.later.duplicate())
     let known = w.later.len()
+    let before = if has_subject { c.subject_here(w) } else { types.InvalidType }
     let found = BranchConditions { branch: branch, count: branch.get().Conds.len() }
     let first_end = known
     for i in 0..found.count {
         c.check_condition(mut w, mut found, check.condition_at(branch, i))
+        c.keep_value(mut w, check.condition_at(branch, i).get().X, before)
         if i == 0 { first_end = c.get().state.r#scope.narrows().len() }
     }
     if found.count != 1 {
@@ -255,7 +270,10 @@ priv fn CheckerPtr.check_branch_of_when(c: check.CheckerPtr, mut w: CheckedWhen,
     known = c.note_evaluated(mut w, mut found, known)
     // Only the first of several has surely run in the branch.
     if found.count > 1 { c.mayNotRun(first_end, arena.Row<check.Narrow> {}) }
-    if is_guarded { c.check_guard(mut w, mut found, known) }
+    if is_guarded {
+        c.check_guard(mut w, mut found, known)
+        c.keep_value(mut w, branch.get().Guard, before)
+    }
     let is_null = found.count == 1 && !is_guarded && syntax.node(check.condition_at(branch, 0).get().X) is .NullLit(_)
     let may_be_first_null = has_subject && w.is_null_open && !branch.get().Else
     if may_be_first_null { w.is_null_open = !is_null && !matches_null(branch) }
@@ -295,7 +313,7 @@ priv fn CheckerPtr.note_jumping_branch(c: check.CheckerPtr, mut w: CheckedWhen, 
     if is_null {
         let t = c.subject_here(w)
         if types.MayBeNull(t) { w.after_null = joined_narrows(w.after_null, c.subject_as(w, t.NonNull())) }
-        w.after_null = joined_narrows(w.after_null, c.narrows_after(w.evaluated, c.safeReceivers(w.x.get().Subject)))
+        w.after_null = joined_narrows(w.after_null, c.said_by_subject(w, c.safeReceivers(w.x.get().Subject)))
     }
     // A type branch without a guard excludes that subclass, provided that earlier conditions could not have consumed the same value on a path that goes on.
     let t = w.subject_type
@@ -445,11 +463,11 @@ priv fn CheckerPtr.check_value_condition(c: check.CheckerPtr, mut w: CheckedWhen
         let equality = syntax.BinaryPtr.new_(syntax.Binary { Op: syntax.EQ, X: w.x.get().Subject, Y: condition.get().X })
         let (if_true, if_false, is_bool) = c.boolEquality(equality)
         if is_bool {
-            found.if_true = joined_narrows(found.if_true, c.narrows_after(w.evaluated, if_true))
-            w.later = joined_narrows(w.later, c.narrows_after(w.evaluated, if_false))
+            found.if_true = joined_narrows(found.if_true, c.said_by_subject(w, if_true))
+            w.later = joined_narrows(w.later, c.said_by_subject(w, if_false))
         }
         // As with `subject == y`: of a final class without an `equals` of its own, `y` is of its type (see `identNarrows`).
-        found.if_true = joined_narrows(found.if_true, c.narrows_after(w.evaluated, c.identNarrows(equality)))
+        found.if_true = joined_narrows(found.if_true, c.said_by_subject(w, c.identNarrows(equality)))
     }
     // Since Kotlin 2.5 a value of a platform type doesn't count (ProhibitNotNullSmartCastsBasedOnFlexibleComponentsInEqualities): `when (r?.action) { File.separator -> }`
     // smart casts neither `r` nor its `action`, though `identNarrows` gives the subject the platform type.
@@ -531,7 +549,7 @@ priv fn CheckerPtr.safeSubjectIs(c: check.CheckerPtr, w: CheckedWhen, t: types.T
     let (key, is_known) = c.memberKey(m, if m.get().SafeT.kind == .Invalid { (syntax.ExprBasePtr { h: m.h }).Type() } else { m.get().SafeT })
     if !is_known { return none }
     key.t = c.isNarrowed(key.t, t)
-    c.narrows_after(w.evaluated, joined_narrows(arena.Row.of([key]), c.impliedBy(key)))
+    c.said_by_subject(w, joined_narrows(arena.Row.of([key]), c.impliedBy(key)))
 }
 
 /// Adds what several conditions tell of the subject. `is A, is B ->` makes it the common supertype of A and B, and, of a sealed type, none of its other subclasses: a `when`

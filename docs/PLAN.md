@@ -416,6 +416,7 @@ that returns one. None has a fix planned yet.
   kotlinc keeps it.
 - After `later { s = "a" }`, whose lambda may run at any time, `if (s != null)` smart
   casts `s`. JetBrains' doesn't, though every value that `s` gets there is a `String`.
+  Nor does it after `f(run { s = null; 1 }, s as String)`, where ours keeps the cast.
 - The setter of a property of an object expression isn't searched for the variables
   that it assigns, so a loop around the object may keep their smart casts.
 - kotlinc keeps the smart casts of `n` at a `break` that runs

@@ -15,6 +15,11 @@ fun castAfterInCondition(first: String?, c: Boolean) { var s = first; if (two(if
 fun requiredAtTheEnd(first: String?, c: Boolean) { var s = first; require(two(if (c) { s = null; 1 } else 2, 1) > 0 && s != null); println(s.length) }
 fun assertedAfter(first: String?, b: Boolean, c: Boolean) { var s = first; if (b && two(if (c) { s = null; 1 } else 2, s!!) > 0) println(s.length) }
 fun lengthOf(first: String?) { var s = first; if ((s as String).length > 1) { s = "x" }; println(s.length) }
+fun lengthOfRequired(first: String?) { var s = first; if (requireNotNull(s).length > 1) { s = "x" }; println(s.length) }
+fun requiredInCondition(first: String?) { if (requireNotNull(first).length > 1) println(first.length) else println(first.length + 1) }
+fun requiredInSum(first: String?, c: Boolean) { var s = first; val sum = (if (c) { s = null; 1 } else 2) + requireNotNull(s).length + s.length; println(sum + s.length) }
+fun requiredInWhen(first: String?) { var s = first; when (requireNotNull(s).length) { 1 -> s = "when" }; println(s.length) }
+fun required(first: String?): Int { val n = requireNotNull(first).length - first.length; return n + first.length }
 fun firstCondition(x: Int, first: String?) { var s = first; when (x) { s!!.length -> println(s.length); else -> println(s.length + 1) } }
 fun firstOfTwo(x: Int, first: String?) { when (x) { first!!.length, 1 -> println(first.length); else -> println(first.length + 1) } }
 fun laterCondition(x: Int, first: String?) { when (x) { 1 -> println("one"); first!!.length -> println(first.length); 2 -> println(first.length + 1); else -> println(first.length + 2) } }
@@ -27,6 +32,7 @@ fun main() {
     for (s in listOf(null, "a", "abc")) { elvis(s); equalInSafeCall(s) }
     castFirst("a", true); castFirst("a", false); castAfter("a", false); requiredAfter("a", false); castAfterInCondition("a", false); requiredAtTheEnd("a", false)
     assertedAfter("a", true, false); assertedAfter(null, false, true); lengthOf("a"); lengthOf("abc")
+    for (s in listOf("a", "abc")) { lengthOfRequired(s); requiredInCondition(s); requiredInSum(s, false); requiredInWhen(s); println(required(s)) }
     for (x in 1..3) { firstCondition(x, "ab"); firstOfTwo(x, "ab"); laterCondition(x, "abc"); secondOfTwo(x, "ab"); castInSecond(x, 2); requiredInSecond(x, 2); rangeInSecond(x, "ab") }
     laterCondition(1, null); secondOfTwo(1, null); castInSecond(1, null); requiredInSecond(1, null); rangeInSecond(1, null)
 }

@@ -6,6 +6,18 @@
 public class J { public Throwable t; public java.util.List<String> l; public CharSequence c; }
 // FILE: JE.java
 public class JE extends RuntimeException { public String getMessage() { return "j"; } public Throwable getCause() { return null; } }
+// FILE: JM.java
+public interface JM { String getMessage(); }
+// FILE: Both.java
+public class Both extends Exception implements JM { }
+// FILE: AC.java
+public abstract class AC implements java.util.Collection<String> { public Object[] toArray() { return null; } }
+// FILE: JS.java
+public class JS implements CharSequence {
+    public int length() { return 1; }
+    public char charAt(int i) { return 'a'; }
+    public CharSequence subSequence(int a, int b) { return this; }
+}
 // FILE: Main.kt
 open class Own : Exception()
 class Kept(override val message: String) : Exception()
@@ -41,6 +53,13 @@ fun d6(l: List<String>) = with(l) { toArray() }
 fun d7(l: List<String>) = Given(l).toArray()
 fun e1(a: Annotation) = a.annotationType()
 fun e2(a: Annotation) = a::annotationType
+class Listed(l: List<String>) : List<String> by l { fun toArray(): Array<Any?> = arrayOf("own") }
+fun f1(l: Listed) = l.toArray(arrayOf(""))
+fun f2(l: AC) = l.toArray(arrayOf(""))
+fun f3(l: ArrayList<String>) = l.toArray { arrayOfNulls<String>(it) }
+fun f4(e: Both) = e.getMessage()
+class G1 : JS() { override fun charAt(i: Int) = 'x' }
+class G2(l: List<String>) : Collection<String> by l { override fun toArray(): Array<Any?> = arrayOf() }
 // CASE: what Kotlin has instead
 // FILE: JE.java
 public class JE extends RuntimeException { public String getMessage() { return "j"; } public Throwable getCause() { return new Error("c"); } }
@@ -66,6 +85,9 @@ class Sup(l: List<String>) : ArrayList<String>(l) { fun arrays() = super.toArray
 fun Throwable.getMessage() = "extension of $message"
 fun CharSequence.charAt(i: Int) = "extension at $i"
 fun <T> Collection<T>.toArray() = "extension of $size"
+fun <T> Collection<T>.toArray(a: Array<T>) = "extension with ${a.size}"
+fun <T> Collection<T>.toArray(make: (Int) -> Array<T?>) = "extension with a function"
+class Listed(l: List<String>) : List<String> by l { fun toArray(): Array<Any?> = arrayOf("own") }
 fun JM.shown() = getMessage() + message
 
 fun main() {
@@ -86,6 +108,8 @@ fun main() {
     println((l as java.util.List<String>).toArray(arrayOf<String>()).size)
     println(ArrayList(l).toArray().size); println(java.util.LinkedList(l).toArray(arrayOf("")).size)
     println(with(l) { toArray() }); println(Sup(l).arrays())
+    println(ArrayList(l).toArray { arrayOfNulls<String>(it) }); println(l.toArray { arrayOfNulls<String>(it) })
+    println(Listed(l).toArray().size); println(Listed(l).toArray(arrayOf(""))); println(l.toArray(arrayOf("")))
     val a: Annotation = Marked::class.java.annotations.first { it is Mark }
     println(a.annotationClass.simpleName); println((a as java.lang.annotation.Annotation).annotationType().simpleName)
 }

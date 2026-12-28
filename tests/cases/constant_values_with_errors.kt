@@ -1,5 +1,6 @@
 // NAMES:
 // ONLY OURS: Main.kt:11:15: warning: DIVISION_BY_ZERO
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 package e
 
 // With IntrinsicConstEvaluation, as kotlinc 2.5 reports them: what the

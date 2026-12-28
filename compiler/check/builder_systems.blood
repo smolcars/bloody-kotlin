@@ -1,0 +1,308 @@
+/// The one constraint system that K2 has for a builder's lambda, the calls in it and the builders around it, and what the types of its variables are before the builder's call is inferred.
+namespace check
+
+// The shared system
+
+/// The system that `r` shares with the calls in its lambda (see `build`) and with the builders around and in it whose variables its bounds relate to: K2's one system for them all, with nothing of it fixed.
+/// Also returns the constraints of `r` that say something in it. A bound of an outer builder's variable is one of `r`'s that is below it too. `saved` has the builders by their variables.
+pub fn StubRunPtr.buildShared(r: check.StubRunPtr, saved: arena.Table<types.TypeParamSymPtr, check.StubRunPtr>) -> (check.SystemPtr, arena.Row<[types.Type; 2]>) needs { arena.Memory } {
+    let runs = r.related_runs(saved)
+    if runs.len() == 1 { return r.build(saved) }
+    let shared = check.SystemPtr.clone_(r.s())
+    for run in runs.view() {
+        for system in run.open_systems().view() {
+            if system == r.s() || !shared.byVar().get(system.vars().at(0).v()).is_nil() { continue }
+            let copy = check.SystemPtr.clone_(system)
+            copy.set_fixups(arena.Row<check.Fixup> {})
+            copy.set_errs(arena.Row<check.InferError> {})
+            copy.set_lambdas(arena.Row<check.PendingLambda> {})
+            shared.merge(copy)
+        }
+    }
+    shared.bound_both_ways()
+    let useful: arena.Row<[types.Type; 2]> = arena.Row<[types.Type; 2]> {}
+    for run in runs.view() {
+        let constraints = run.useful(shared)
+        if run == r { useful = constraints }
+        for k in constraints.view() { shared.sub(k[0], k[1]) }
+    }
+    (shared, useful)
+}
+
+/// The run and those that relate to it, the outermost first: one is related if a bound or a constraint of another has its variable, or the other way around.
+priv fn StubRunPtr.related_runs(r: check.StubRunPtr, saved: arena.Table<types.TypeParamSymPtr, check.StubRunPtr>) -> arena.Row<check.StubRunPtr> needs { arena.Memory } {
+    let candidates: arena.Row<check.StubRunPtr> = arena.Row<check.StubRunPtr> {}
+    let walk = saved.walk()
+    while walk.next() is .Some((_, run)) { if !is_known_run(run, candidates) { candidates.push(run) } }
+    candidates.sort_by({ a, b => a.depth() < b.depth() })
+    let related = arena.Row.of<check.StubRunPtr>([r])
+    let is_growing = true
+    while is_growing {
+        is_growing = false
+        for run in candidates.view() {
+            if !is_known_run(run, related) && run.is_related(related, saved) {
+                related = related.with(run)
+                is_growing = true
+            }
+        }
+    }
+    related.sort_by({ a, b => a.depth() < b.depth() })
+    related
+}
+
+priv fn is_known_run(run: check.StubRunPtr, runs: arena.Row<check.StubRunPtr>) -> bool needs { arena.Memory } { runs.any_match({ other => other == run }) }
+
+/// Whether a bound or a constraint of the run has a variable of one of the others, or one of theirs has the run's.
+priv fn StubRunPtr.is_related(r: check.StubRunPtr, others: arena.Row<check.StubRunPtr>, saved: arena.Table<types.TypeParamSymPtr, check.StubRunPtr>) -> bool needs { arena.Memory } {
+    r.has_in_bounds({ part => part.kind == .TypeVar && { let owner = saved.get(part.Param()); !owner.is_nil() && owner != r && is_known_run(owner, others) } })
+        || others.any_match({ other => other.has_in_bounds({ part => part.kind == .TypeVar && saved.get(part.Param()) == r }) })
+}
+
+/// Whether a part of a bound of the run's unfixed variables or of its constraints matches.
+priv fn StubRunPtr.has_in_bounds(r: check.StubRunPtr, matches: (types.Type) -> bool) -> bool needs { arena.Memory } {
+    for system in r.open_systems().view() {
+        for v in system.vars().view() {
+            if !v.fixed() && (v.lower().any_match({ bound => bound.Has(matches) }) || v.upper().any_match({ bound => bound.Has(matches) })) { return true }
+        }
+    }
+    r.cons().any_match({ k => k[0].Has(matches) || k[1].Has(matches) })
+}
+
+/// The run's own system and those of the calls that joined it, without the ones that have an error, are apart or have no variables.
+priv fn StubRunPtr.open_systems(r: check.StubRunPtr) -> arena.Row<check.SystemPtr> needs { arena.Memory } {
+    let systems = arena.Row.of<check.SystemPtr>([r.s()])
+    for joined in r.joined().view() { if joined.ok() && !joined.apart() && joined.vars().len() > 0 { systems.push(joined) } }
+    systems
+}
+
+/// Has a bound that is another variable of the system bound that one too, as `sub` relates two variables.
+priv fn SystemPtr.bound_both_ways(s: check.SystemPtr) needs { arena.Memory } {
+    for v in s.vars().duplicate().view() {
+        if v.fixed() { continue }
+        let t = types.VarType(v.v())
+        for bound in v.lower().duplicate().view() {
+            let other = s.unfixedVar(bound)
+            // `V & Any <: v` says `V <: v?`.
+            if !other.is_nil() && other != v && !bound.is_nullable { s.addUpper(other, if s.apply(bound).is_not_null { t.Nullable() } else { t }) }
+        }
+        for bound in v.upper().duplicate().view() {
+            let other = s.unfixedVar(bound)
+            if !other.is_nil() && other != v { s.addLower(other, t) }
+        }
+    }
+}
+
+/// Whether the constraints of `r` so far give its variable a lower bound, a proper one or not.
+pub fn StubRunPtr.hasLower(r: check.StubRunPtr, v: types.TypeParamSymPtr) -> bool needs { arena.Memory } {
+    let c = r.s().c()
+    let saved = c.stubs()
+    c.set_stubs(arena.Table<types.TypeParamSymPtr, check.StubRunPtr> {})
+    defer { c.set_stubs(saved) }
+    let (shared, _) = r.buildShared(saved)
+    let found = shared.byVar().get(v)
+    !found.is_nil() && (found.lower().len() > 0 || found.lits().len() > 0)
+}
+
+/// Fixes the variables that have a proper constraint, as K2 completes a postponed call (PCLA_POSTPONED_CALL). The others are left to the builder's call, without an error.
+pub fn SystemPtr.completePostponed(s: check.SystemPtr) needs { arena.Memory } {
+    loop {
+        let next: check.TvarPtr = check.TvarPtr {}
+        let best = -1i64
+        for v in s.vars().view() {
+            if v.fixed() { continue }
+            let readiness = s.readiness(v)
+            if (readiness & HAS_PROPER_CONSTRAINT) != 0 && readiness > best {
+                next = v
+                best = readiness
+            }
+        }
+        if next.is_nil() { return }
+        s.fix(next)
+    }
+}
+
+/// In what `readiness` returns.
+priv const HAS_PROPER_CONSTRAINT: i64 = 4096
+
+// Variables that are fixed on demand
+
+/// The type that the constraints of `r` so far give its variable `v`, as K2 fixes a variable on demand (`semiFixCurrentResultIfTypeVariableAndReturnBinding`), if they give one. That is only for a variable with
+/// a proper constraint of its own, from those constraints alone: one that only other variables bound isn't fixed, though fixing them would give it a type. A constraint with other variables in its type
+/// arguments is a proper one there, and they stay in the result: OTv of `constrain(ScopeOwner(Value))` is a `ScopeOwner<SOT>`.
+pub fn StubRunPtr.semiFix(r: check.StubRunPtr, v: types.TypeParamSymPtr) -> (types.Type, bool) needs { arena.Memory } {
+    let c = r.s().c()
+    let saved = c.stubs()
+    c.set_stubs(arena.Table<types.TypeParamSymPtr, check.StubRunPtr> {})
+    defer { c.set_stubs(saved) }
+    let (shared, _) = r.buildShared(saved)
+    let variable = shared.byVar().get(v)
+    if check.pclaDebug.get() {
+        check.pcla_log("PCLA ${v.Name().to_str()} fixed on demand in:\n")
+        shared.pclaDump()
+    }
+    if variable.is_nil() || !shared.ok() || variable.fixed() { return (types.InvalidType, false) }
+    let demand = Demand { checker: c, system: shared, builders: saved, busy: arena.Table.new<check.TvarPtr, bool>() }
+    if demand.type_of(variable) is .Some(t) { return (t, true) }
+    (types.InvalidType, false)
+}
+
+/// Fixes variables of a builder's shared system on demand.
+@derive(Copy)
+priv struct Demand {
+    checker: check.CheckerPtr
+    system: check.SystemPtr
+    /// The builders by their variables.
+    builders: arena.Table<types.TypeParamSymPtr, check.StubRunPtr>
+    /// The variables whose types are being found.
+    busy: arena.Table<check.TvarPtr, bool>
+}
+
+priv fn Demand.type_of(d: Demand, v: check.TvarPtr) -> Option<types.Type> needs { arena.Memory } {
+    if d.busy.get(v) { return .None }
+    d.busy.set(v, true)
+    let t = d.type_by_bounds(v)
+    d.busy.remove(v)
+    t
+}
+
+priv fn Demand.type_by_bounds(d: Demand, v: check.TvarPtr) -> Option<types.Type> needs { arena.Memory } {
+    // The other variables are types of their own here: placeholders, which the result has the variables for again.
+    let hide = arena.Table.new<types.TypeParamSymPtr, types.Arg>()
+    let show = arena.Table.new<types.TypeParamSymPtr, types.Arg>()
+    let hidden = arena.Table.new<types.TypeParamSymPtr, check.TvarPtr>()
+    for other in d.system.vars().view() {
+        if other == v || other.fixed() { continue }
+        let placeholder = types.TypeParamSymPtr.new_(types.TypeParamSym { Name: other.v().Name() })
+        hide.set(other.v(), types.Arg { T: types.ParamType(placeholder) })
+        show.set(placeholder, types.Arg { T: types.VarType(other.v()) })
+        hidden.set(placeholder, other)
+    }
+    // What bounds a variable that bounds `v` bounds `v` too, as K2's incorporation has it: the literal of F, for the `A<T, F>` of `A(1)` that is an `A<X, Y>`, is Y's.
+    let alone = check.TvarPtr.new_(check.Tvar { v: v.v(), pos: v.pos(), flexNull: v.flexNull() })
+    (BoundSearch { system: d.system, hide: hide, found: alone, seen: arena.Table.new<check.TvarPtr, bool>() }).add_lower(v, arena.Row<types.Type> {})
+    (BoundSearch { system: d.system, hide: hide, found: alone, seen: arena.Table.new<check.TvarPtr, bool>() }).add_upper(v, arena.Row<types.Type> {})
+    if alone.lower().len() == 0 && alone.upper().len() == 0 && alone.lits().len() == 0 { return .None }
+    let proper = d.type_by_proper_bounds(alone, hidden)
+    if proper.is_none() { proper = fixed_alone(d.checker, alone) }
+    if proper is .Some(t) {
+        // A variable in the result that isn't a builder's, as K of `Data(1)` for T's `Data<K>`, is fixed here, the same way: nothing fixes it on demand later.
+        if t.Has({ part => part.kind == .TypeParam && !d.settle_placeholder(part.Param(), hidden, show) }) { return .None }
+        return .Some(types.Subst_Apply(show, t))
+    }
+    .None
+}
+
+/// Has `show` give the type of the variable that the placeholder stands for, if it isn't a builder's. A builder's variable and any other type parameter stay themselves. Returns false if nothing says the variable's type.
+priv fn Demand.settle_placeholder(d: Demand, placeholder: types.TypeParamSymPtr, hidden: arena.Table<types.TypeParamSymPtr, check.TvarPtr>, show: arena.Table<types.TypeParamSymPtr, types.Arg>) -> bool needs { arena.Memory } {
+    let v = hidden.get(placeholder)
+    if v.is_nil() || !d.builders.get(v.v()).is_nil() { return true }
+    if d.type_of(v) is .Some(t) {
+        show.set(placeholder, types.Arg { T: t })
+        return true
+    }
+    false
+}
+
+/// The type that the proper lower bounds of `v`, those without a placeholder for another variable, fix it to. That's if it has others and each may be a subtype of that type, whatever the variables are. K2's
+/// common supertype takes such a variable for any type: V of `getOrPut(42) { mutableSetOf() }` after `put(0, set)` in `buildMap { }` is the `MutableSet<String>` of `set`, not a `MutableSet<out Any?>` of it and
+/// the `MutableSet<T>` of `mutableSetOf`.
+priv fn Demand.type_by_proper_bounds(d: Demand, v: check.TvarPtr, hidden: arena.Table<types.TypeParamSymPtr, check.TvarPtr>) -> Option<types.Type> needs { arena.Memory } {
+    let proper: arena.Row<types.Type> = arena.Row<types.Type> {}
+    let others: arena.Row<types.Type> = arena.Row<types.Type> {}
+    for bound in v.lower().view() { if mentions_placeholder(bound, hidden) { others.push(bound) } else { proper.push(bound) } }
+    if proper.len() == 0 || others.len() == 0 || v.lits().len() > 0 { return .None }
+    let fixed = fixed_alone(d.checker, check.TvarPtr.new_(check.Tvar { v: v.v(), pos: v.pos(), flexNull: v.flexNull(), lower: proper, upper: v.upper() }))
+    if fixed is .Some(t) && !mentions_placeholder(t, hidden) && !others.any_match({ bound => !d.may_be_subtype(bound, t, hidden, v.pos()) }) { fixed } else { .None }
+}
+
+/// Whether `t` is a subtype of `of` for some types in the places of its placeholders.
+priv fn Demand.may_be_subtype(d: Demand, t: types.Type, of: types.Type, hidden: arena.Table<types.TypeParamSymPtr, check.TvarPtr>, at: syntax.Pos) -> bool needs { arena.Memory } {
+    let placeholders = rt.Ptr.new<arena.Row<types.TypeParamSymPtr>>(arena.Row<types.TypeParamSymPtr> {})
+    let _ = t.Has({ part =>
+        if is_placeholder(part, hidden) && !placeholders.get().any_match({ known => known == part.Param() }) { placeholders.set(placeholders.get().with(part.Param())) }
+        false
+    })
+    let system = check.newSystem(d.checker)
+    let fresh = system.fresh(placeholders.get(), arena.Table<types.TypeParamSymPtr, types.Arg> {}, at)
+    system.sub(types.Subst_Apply(fresh, t), of)
+    system.ok()
+}
+
+priv fn is_placeholder(t: types.Type, hidden: arena.Table<types.TypeParamSymPtr, check.TvarPtr>) -> bool needs { arena.Memory } { t.kind == .TypeParam && !hidden.get(t.Param()).is_nil() }
+
+priv fn mentions_placeholder(t: types.Type, hidden: arena.Table<types.TypeParamSymPtr, check.TvarPtr>) -> bool needs { arena.Memory } { t.Has({ part => is_placeholder(part, hidden) }) }
+
+/// The type that its bounds give a variable in a system of its own, if they agree on one without variables.
+priv fn fixed_alone(c: check.CheckerPtr, v: check.TvarPtr) -> Option<types.Type> needs { arena.Memory } {
+    let system = check.newSystem(c)
+    let by_symbol = arena.Table.with_room<types.TypeParamSymPtr, check.TvarPtr>(1)
+    by_symbol.set(v.v(), v)
+    system.set_vars(arena.Row.of<check.TvarPtr>([v]))
+    system.set_byVar(by_symbol)
+    system.fix(v)
+    let t = system.vals().get(v.v()).T
+    if !system.ok() || system.errs().len() > 0 || t.kind == .Invalid || t.HasVars() { .None } else { .Some(t) }
+}
+
+/// Collects the bounds of a variable, with those of the variables that bound it.
+@derive(Copy)
+priv struct BoundSearch {
+    system: check.SystemPtr
+    /// The placeholders of the other variables.
+    hide: arena.Table<types.TypeParamSymPtr, types.Arg>
+    /// The variable that gets the bounds.
+    found: check.TvarPtr
+    seen: arena.Table<check.TvarPtr, bool>
+}
+
+/// Adds the literals and the lower bounds of `v`, which is a bound itself by way of the variables in `path`, the first bound first.
+priv fn BoundSearch.add_lower(search: BoundSearch, v: check.TvarPtr, path: arena.Row<types.Type>) needs { arena.Memory } {
+    if search.seen.get(v) { return }
+    search.seen.set(v, true)
+    search.found.set_lits(search.found.lits().with_all(v.lits()))
+    for bound in v.lower().view() {
+        let t = search.system.apply(bound)
+        if search.unfixed(t) is .Some(other) {
+            search.add_lower(other, path.with(t))
+            continue
+        }
+        let t = search.at_end_of(path, t)
+        if t.kind != .TypeVar && !search.found.lower().any_match({ known => types.Type.same(known, t) }) { search.found.set_lower(search.found.lower().with(t)) }
+    }
+}
+
+/// Adds the upper bounds of `v`, but not those it is declared with.
+priv fn BoundSearch.add_upper(search: BoundSearch, v: check.TvarPtr, path: arena.Row<types.Type>) needs { arena.Memory } {
+    if search.seen.get(v) { return }
+    search.seen.set(v, true)
+    for bound in v.upper().view() {
+        if v.declUp().any_match({ declared => types.Type.same(declared, bound) }) { continue }
+        let t = search.system.apply(bound)
+        if search.unfixed(t) is .Some(other) {
+            search.add_upper(other, path.with(t))
+            continue
+        }
+        let t = search.at_end_of(path, t)
+        if t.kind != .TypeVar && !search.found.upper().any_match({ known => types.Type.same(known, t) }) { search.found.set_upper(search.found.upper().with(t)) }
+    }
+}
+
+/// The unfixed variable that the type is, if any. It may be nullable.
+priv fn BoundSearch.unfixed(search: BoundSearch, t: types.Type) -> Option<check.TvarPtr> needs { arena.Memory } {
+    if t.kind != .TypeVar { return .None }
+    let v = search.system.byVar().get(t.Param())
+    if v.is_nil() || v.fixed() { .None } else { .Some(v) }
+}
+
+/// The bound `t` of the last variable in the path as one of the variable whose bounds are collected, with placeholders for the variables.
+priv fn BoundSearch.at_end_of(search: BoundSearch, path: arena.Row<types.Type>, t: types.Type) -> types.Type needs { arena.Memory } {
+    let bound = types.Subst_Apply(search.hide, t)
+    for i in 0..path.len() { bound = nullable_like(path.at(path.len() - 1 - i), bound) }
+    bound
+}
+
+/// `t` as a variable's type `v` says of the variable: nullable, of a platform type, or not null.
+priv fn nullable_like(v: types.Type, t: types.Type) -> types.Type needs { arena.Memory } {
+    if v.is_platform { return if t.is_nullable { t } else { t.Platform() } }
+    if v.is_nullable { t.Nullable() } else if v.is_not_null { t.NonNull() } else { t }
+}

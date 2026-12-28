@@ -11,6 +11,11 @@ public class J extends K {
     @Override public String any(@NotNull Object a) { return "java" + a; }
     @Override public String two(@NotNull Object a, Object b) { return "java" + a + b; }
 }
+// FILE: JVar.java
+public class JVar extends KVar {
+    @Override public String getE() { return "java"; }
+    @Override public void setE(String s) {}
+}
 // FILE: Impl.java
 public class Impl implements G<Integer> {
     private Integer f = 1;
@@ -33,6 +38,10 @@ class Nullable : J() {
     override fun any(a: Any?) = "nullable$a"
 }
 
+open class KVar { open var e = "kotlin" }
+
+class Inherits : JVar()
+
 interface G<T> {
     var foo: T
     val bar: T
@@ -51,6 +60,7 @@ class Further : Below(), C
 fun main() {
     val all = listOf<K>(K(), J(), NonNull(), Nullable())
     println(all.map { it.any(1) + it.two(2, null) })
+    println(Inherits().e)
     for (c in listOf<C>(Both(), Swapped(), Further())) {
         c.foo += 5
         println("${c.foo} ${c.bar} ${(c as G<Int>).foo} ${(c as Impl).foo}")

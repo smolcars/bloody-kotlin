@@ -22,9 +22,9 @@ class Outcomes(unittest.TestCase):
 
         packages = read("packages.tsv")
         self.assertEqual(len(packages), 18)
-        self.assertEqual(sum(map(len, packages.values())), 6004)
+        self.assertEqual(sum(map(len, packages.values())), 6005)
         self.assertEqual(sum(status == "skip" for tests in packages.values()
-                             for status in tests.values()), 485)
+                             for status in tests.values()), 486)
         interop = read("interop.tsv")
         self.assertEqual(list(interop), ["interop"])
         self.assertEqual(len(interop["interop"]), 22)
@@ -314,7 +314,7 @@ class Outcomes(unittest.TestCase):
         for pkg, outcomes in expected.items():
             for case, status in outcomes.items():
                 all_expected[(pkg, case)] = status
-        self.assertEqual(len(all_expected), 6038)
+        self.assertEqual(len(all_expected), 6039)
 
         for count in (1, 2, 4, 6):
             seen = {}

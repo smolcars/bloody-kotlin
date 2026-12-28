@@ -1,0 +1,334 @@
+/// The errors of callable references, named as K2 names them.
+namespace check
+
+/// A reference as written, for messages.
+pub fn refString(r: syntax.CallableRefPtr) -> rt.Str needs { rt.Go } {
+    let left = if r.Type().is_nil() { dotted_or_empty(r.X()) } else { r.Type().Name() }
+    left.concat(rt.text("::")).concat(r.Name())
+}
+
+priv fn dotted_or_empty(x: syntax.Node) -> rt.Str needs { rt.Go } {
+    let (name, ok) = dotted(x)
+    if ok { name } else { rt.Str {} }
+}
+
+/// The name `a.b.c` that an expression spells. Says false if it's another expression.
+pub fn dotted(x: syntax.Node) -> (rt.Str, bool) needs { rt.Go } {
+    match syntax.node(x) {
+        .Ident(name) => (name.Name(), true)
+        .Member(member) => {
+            let (before, ok) = dotted(member.X())
+            (before.concat(rt.text(".")).concat(member.Name()), ok)
+        }
+        _ => (rt.Str {}, false)
+    }
+}
+
+pub fn CheckerPtr.report_unresolved_name(c: CheckerPtr, r: syntax.CallableRefPtr, at: syntax.Pos) needs { rt.Go } {
+    c.report(at, "UNRESOLVED_REFERENCE", "unresolved reference: ${r.Name().to_str()}")
+}
+
+pub fn CheckerPtr.report_java_sam(c: CheckerPtr, r: syntax.CallableRefPtr, at: syntax.Pos) needs { rt.Go } {
+    c.report(at, "JAVA_SAM_INTERFACE_CONSTRUCTOR_REFERENCE", "Java SAM interface constructor references are prohibited: ${refString(r).to_str()}")
+}
+
+pub fn CheckerPtr.report_ambiguous_reference(c: CheckerPtr, r: syntax.CallableRefPtr, at: syntax.Pos) needs { rt.Go } {
+    c.report(at, "OVERLOAD_RESOLUTION_AMBIGUITY", "overload resolution ambiguity for ${refString(r).to_str()}: specify the expected type")
+}
+
+/// Reports the type parameters of a function that nothing infers.
+pub fn CheckerPtr.report_uninferred_parameters(c: CheckerPtr, f: types.FunSymPtr, at: syntax.Pos) needs { rt.Go } {
+    let parameters = f.TypeParams()
+    for i in 0..parameters.len() { c.report_uninferred_parameter(parameters.at(i), at) }
+}
+
+priv fn CheckerPtr.report_uninferred_parameter(c: CheckerPtr, parameter: types.TypeParamSymPtr, at: syntax.Pos) needs { rt.Go } {
+    c.report(at, "CANNOT_INFER_PARAMETER_TYPE", "cannot infer type for type parameter '${parameter.Name().to_str()}'. Specify it explicitly.")
+}
+
+/// Whether the left side of a reference is Unit, the built-in object, written with type arguments: `Unit<Int>::f`, and `TUnit<Int>::f`
+/// or `TUnit<Int, Int>::f` of `typealias TUnit<K> = Unit`, whose number of type arguments K2 doesn't check there.
+pub fn CheckerPtr.unitArgsLHS(c: CheckerPtr, r: syntax.CallableRefPtr) -> bool needs { rt.Go } {
+    let ref = r.Type()
+    if ref.is_nil() || !r.Bound().is_nil() || ref.Nullable() || ref.Args().len() == 0 || !ref.Outer().is_nil() { return false }
+    c.unitObjectName(ref.Name())
+}
+
+/// Reports the right side of a reference whose left side, a class or an alias, has the wrong number of type arguments, if the errors
+/// after the first `before` are only of that. As in K2, which resolves the right side on the class with error arguments, `NG<*>::foo`
+/// is unresolved where NG has no member foo, and extensions of other receivers make it a wrong receiver. So with outer classes
+/// written, where the outer class's misplaced arguments are reported too, `Outer<Int>.Middle<String>.Inner<Char>::foo`: K2's inner
+/// class then has arguments that no extension of a particular Inner takes.
+pub fn CheckerPtr.refWrongArity(c: CheckerPtr, r: syntax.CallableRefPtr, before: i64) needs { rt.Go } {
+    let errors = c.errs().from(before)
+    if errors.len() == 0 { return }
+    let has_wrong_count = errors.any_match({ e => e.Name().is("WRONG_NUMBER_OF_TYPE_ARGUMENTS") })
+    let has_misplaced = errors.any_match({ e => e.Name().is("TYPE_ARGUMENTS_FOR_OUTER_CLASS_WHEN_NESTED_REFERENCED") })
+    if errors.any_match({ e => !e.Name().is("WRONG_NUMBER_OF_TYPE_ARGUMENTS") && !e.Name().is("TYPE_ARGUMENTS_FOR_OUTER_CLASS_WHEN_NESTED_REFERENCED") }) { return }
+    let ref = r.Type()
+    let has_outer = !ref.Outer().is_nil()
+    if has_misplaced != has_outer || !has_wrong_count { return }
+    let class = c.lookupClass(ref.Name())
+    if class.is_nil() { return }
+    class.Ensure()
+    if has_outer {
+        let typ = with_all_stars(class)
+        return c.report_wrong_receiver_of_class(r, class, if ref.Nullable() { typ.Nullable() } else { typ })
+    }
+    let name = r.Name()
+    let is_member = c.hasCallable(class, name) || c.hasInner(class, name)
+    if class.Inner() {
+        // `B.C<Int>?::foo` for B<Y>: K2 goes on with B<*>, whose C<Int>? is nullable, as `B<String>.C<Int>?::foo`.
+        if ref.Nullable() && is_member && ref.Name().contains(rt.text(".")) {
+            c.report(r.NameP(), "UNSAFE_CALLABLE_REFERENCE", "bound callable reference cannot be created on nullable receiver of type '${class.DisplayName().to_str()}?'")
+        }
+        return
+    }
+    let typ = types.GenericType(class, arena.Row.filled<types.Arg>(class.TypeParams().len(), types.Arg { T: types.InvalidType }))
+    if ref.Nullable() { typ = typ.Nullable() }
+    if is_member || c.refFuns(r, typ, types.ClassSymPtr {}, false).len() > 0 || c.hasExtProp(name, typ) { return }
+    let (_, is_builtin) = builtinRefParams(typ, name)
+    if !is_builtin && !c.refWrongReceiver(r, typ) { c.report_unresolved_name(r, r.NameP()) }
+}
+
+/// refWrongArity of a left side with outer classes: a member or an extension whose receiver `typ`, the class with stars, is a subtype
+/// of, or a generic one, resolves. Other extensions of the name are of a wrong receiver.
+priv fn CheckerPtr.report_wrong_receiver_of_class(c: CheckerPtr, r: syntax.CallableRefPtr, class: types.ClassSymPtr, typ: types.Type) needs { rt.Go } {
+    let name = r.Name()
+    let (_, is_builtin) = builtinRefParams(typ, name)
+    if is_builtin || c.hasCallable(class, name) || c.hasInner(class, name) { return }
+    let extensions = c.extensions_of_others(name)
+    if extensions.any_match({ f => f.TypeParams().len() > 0 || f.Recv_K() == types.Invalid || c.subtype(typ, f.Recv()) }) { return }
+    if extensions.len() == 0 { c.report_unresolved_name(r, r.NameP()) } else { c.report_other_receivers(r, extensions) }
+}
+
+/// Reports an unbound reference of whose receiver type there is no member nor extension, as K2 does where extensions of its name take
+/// other receivers only: UNRESOLVED_REFERENCE_WRONG_RECEIVER for one, NONE_APPLICABLE for several, `C<*>?::extFoo` of
+/// `fun C.Companion.extFoo()`. Says whether there are such extensions.
+pub fn CheckerPtr.refWrongReceiver(c: CheckerPtr, r: syntax.CallableRefPtr, receiver: types.Type) -> bool needs { rt.Go } {
+    let name = r.Name()
+    let class = c.classOf(receiver.NonNull())
+    if class.is_nil() || c.hasCallable(class, name) || c.hasInner(class, name) { return false }
+    let (_, is_builtin) = builtinRefParams(receiver, name)
+    if is_builtin || c.hasExtProp(name, receiver) { return false }
+    let extensions = c.extensions_of_others(name)
+    // `C?::f` of `fun C.f()` is reported as such.
+    if extensions.len() == 0 || extensions.any_match({ f => f.Recv_K() != types.Invalid && c.recvFits(receiver.NonNull(), f.Recv()) }) { return false }
+    c.report_other_receivers(r, extensions)
+    true
+}
+
+priv fn CheckerPtr.extensions_of_others(c: CheckerPtr, name: rt.Str) -> arena.Row<types.FunSymPtr> needs { rt.Go } {
+    arena.Row.joined<types.FunSymPtr>([c.wrongRecvFuns(name), c.wrongRecvProps(name)])
+}
+
+priv fn CheckerPtr.report_other_receivers(c: CheckerPtr, r: syntax.CallableRefPtr, extensions: arena.Row<types.FunSymPtr>) needs { rt.Go } {
+    if extensions.len() == 1 {
+        return c.report(r.NameP(), "UNRESOLVED_REFERENCE_WRONG_RECEIVER", "unresolved reference: ${r.Name().to_str()}, which needs a receiver of type ${c.shown(extensions.at(0).Recv())}")
+    }
+    c.report(r.NameP(), "NONE_APPLICABLE", "none of the ${extensions.len()} candidates for '${r.Name().to_str()}' takes the receiver")
+}
+
+/// Whether the left side of a reference is an alias with type parameters written without type arguments, which K2 resolves as a type
+/// that needs them, and reports it: `L::size` of `typealias L<T> = List<T>`, `P::p` of `typealias P<T> = Plain`. Not one of an object,
+/// `TObj::toString`, which is the object, nor `C::f` of a companion block's member or a companion extension, which takes no receiver.
+pub fn CheckerPtr.bareAliasLHS(c: CheckerPtr, name: rt.Str, r: syntax.CallableRefPtr) -> bool needs { rt.Go } {
+    let alias = c.lookupAlias(name)
+    if alias.is_nil() || alias.TypeParams().len() == 0 { return false }
+    c.resolveAlias(alias)
+    if alias.Type_N() || alias.Type_K() == types.Invalid { return false }
+    let class = c.lookupClass(name)
+    if !class.is_nil() && (ensured(class).Object() || c.companionStaticNamed(class, r.Name())) { return false }
+    c.report(syntax.node(r.X()).Pos(), "WRONG_NUMBER_OF_TYPE_ARGUMENTS", "${countArgs(alias.TypeParams().len()).to_str()} expected for 'typealias ${alias.Name().to_str()}${types.TypeParamsString(alias.TypeParams()).to_str()} = ${c.shown(alias.Type())}'.")
+    true
+}
+
+/// Whether the left side of a reference is a generic class written without type arguments, which K2 resolves as a type that needs
+/// them, and reports it: `G::foo`, `List::size` and `Comparable::compareTo`, whatever the expected type. Not `Inner::f` in the outer
+/// class's code of an inner class without type parameters of its own, nor a companion block's member or a companion extension,
+/// `C::f`, which takes no receiver (see staticLHS for the other static-like ones).
+pub fn CheckerPtr.bareClassLHS(c: CheckerPtr, name: rt.Str, r: syntax.CallableRefPtr) -> bool needs { rt.Go } {
+    if !c.lookupAlias(name).is_nil() { return false }
+    let class = c.lookupClass(name)
+    if class.is_nil() || ensured(class).Object() || ownTypeParams(class) == 0 || c.companionStaticNamed(class, r.Name()) { return false }
+    c.report(syntax.node(r.X()).Pos(), "WRONG_NUMBER_OF_TYPE_ARGUMENTS", "${countArgs(ownTypeParams(class)).to_str()} expected for '${classSymText(class).to_str()}'.")
+    true
+}
+
+/// Whether kotlinc reports the name after `::` too if the value before it has no type: after `super`, and after `this<X>`
+/// and `super@C<X>` if there is an extension `invoke`, as in the standard library.
+/// shortcut: `this<X>()::y` and `unknown()<X>::y` only have the errors before `::`. Add the last one if it matters.
+pub fn CheckerPtr.leavesNameUnresolved(c: CheckerPtr, value: syntax.Node) -> bool needs { rt.Go } {
+    match syntax.node(value) {
+        .Super(_) => true
+        .Call(call) => {
+            let is_receiver = syntax.node(call.Fun()) is .This(_) | .Super(_)
+            is_receiver && syntax.node(call.Fun()).Type().K == types.Invalid && isOnlyTypeArguments(call) && c.hasInvokeExtension(call)
+        }
+        _ => false
+    }
+}
+
+/// Whether a call is a value with type arguments that aren't followed by `(`, `this<X>`, which is a property `invoke` to K2.
+pub fn isOnlyTypeArguments(call: syntax.CallPtr) -> bool needs { rt.Go } {
+    let arguments = call.TypeArgs()
+    arguments.len() > 0 && before(call.P(), arguments.at(0).P())
+}
+
+/// Whether a value of no type could be called with an extension.
+pub fn CheckerPtr.hasInvokeExtension(c: CheckerPtr, call: syntax.CallPtr) -> bool needs { rt.Go } {
+    c.errorRecvExts(rt.text("invoke"), call, types.InvalidType).len() > 0
+}
+
+/// Whether the call that a reference's lambda makes converts one of the lambda's parameters to a fun interface, which kotlinc doesn't
+/// do: `foo(A::invokeLater)` for `foo(x: (() -> Unit) -> Unit)` and Java's `static void invokeLater(Runnable)`.
+pub fn samConvertedArg(x: syntax.LambdaPtr) -> bool needs { rt.Go } {
+    if x.Body().is_nil() || x.Body().Stmts().len() == 0 { return false }
+    let (statement, ok) = syntax.ExprStmtPtr.narrow(x.Body().Stmts().at(0))
+    if !ok { return false }
+    // A fun interface's constructor converts it: `::KRunnable`.
+    let .Call(call) = syntax.node(statement.X()) else { return false }
+    if call.SAM() { return false }
+    call.Args().any_match({ argument => syntax.node(argument) is .Checked(checked) && !checked.SAM().is_nil() })
+}
+
+/// Reports, if the checked body of a reference calls or reads an extension declared in a class or an object, that a callable reference
+/// can't name one, as kotlinc: `String::ext` for an Obj's String.ext, `B::ext` and `b::ext` for a member extension of B's.
+pub fn CheckerPtr.memberExtRef(c: CheckerPtr, x: syntax.LambdaPtr) -> bool needs { rt.Go } {
+    if x.Body().Stmts().len() != 1 { return false }
+    let (statement, ok) = syntax.ExprStmtPtr.narrow(x.Body().Stmts().at(0))
+    if !ok { return false }
+    let is_member_extension = match syntax.node(statement.X()) {
+        .Call(call) => {
+            let (member, _) = syntax.MemberPtr.narrow(call.Fun())
+            !call.Invoke() && (is_extension_in_class(call.Sym()) || !member.is_nil() && !member.Dispatch().is_nil())
+        }
+        .Member(member) => !member.Dispatch().is_nil() || is_extension_in_class(member.Getter())
+        .Ident(name) => is_extension_in_class(name.Getter())
+        _ => false
+    }
+    if is_member_extension {
+        c.report(x.P(), "EXTENSION_IN_CLASS_REFERENCE_NOT_ALLOWED", "${refString(x.Ref()).to_str()}: a reference to an extension declared in a class is not allowed")
+    }
+    is_member_extension
+}
+
+priv fn is_extension_in_class(f: types.FunSymPtr) -> bool needs { rt.Go } { !f.is_nil() && f.Ext() && !f.Owner().is_nil() && !f.Owner().External() }
+
+/// Reports, of a reference expected to be a function that returns Unit, a function whose result is one of its type parameters, T or T?,
+/// that its parameters give a type other than Unit: kotlinc infers the reference's type parameter from the expected result too, and
+/// can't (`val f: (Int) -> Unit = ::id` for a `fun <T> id(x: T): T`). A reference passed for a function parameter is adapted to drop the
+/// result instead.
+pub fn CheckerPtr.unitRefVar(c: CheckerPtr, x: syntax.LambdaPtr) needs { rt.Go } {
+    if x == c.adaptedRef() { return }
+    let call = kfunCall(x)
+    if call.is_nil() || call.TypeArgs().len() > 0 || call.Sym().Ret_K() != types.TypeParam || !call.Ctor().is_nil() { return }
+    let result = call.Sym().Ret().Param()
+    if !call.Sym().TypeParams().any_match({ parameter => parameter == result }) { return }
+    let typ = syntax.node(call.as_node()).Type().NonNull()
+    if typ.K != types.Unit && typ.K != types.Invalid { c.report_uninferred_parameter(result, x.P()) }
+}
+
+/// Whether the errors are all TYPECHECKER_HAS_RUN_INTO_RECURSIVE_PROBLEM.
+pub fn onlyRecursion(errors: arena.Row<syntax.ErrorPtr>) -> bool needs { rt.Go } {
+    errors.len() > 0 && !errors.any_match({ e => !e.Name().is("TYPECHECKER_HAS_RUN_INTO_RECURSIVE_PROBLEM") })
+}
+
+/// Whether the errors after the first `before`, of the call that a reference makes, say only that the value of the name can't be
+/// invoked.
+pub fn CheckerPtr.notInvocable(c: CheckerPtr, before: i64) -> bool needs { rt.Go } {
+    let errors = c.errs().from(before)
+    errors.len() > 0 && !errors.any_match({ e =>
+        !(e.Name().is("UNRESOLVED_REFERENCE") && e.Msg().contains(rt.text("which cannot be invoked as a function")))
+            && !(e.Name().is("FUNCTION_EXPECTED") && e.Msg().contains(rt.text("cannot be invoked as a function")))
+    })
+}
+
+/// Names the errors after the first `before` of the call that a reference at `at` makes, as K2 names them: one INAPPLICABLE_CANDIDATE
+/// for those that makes_reference_inapplicable, and an unsafe call on the receiver bound, of a nullable type,
+/// UNSAFE_CALLABLE_REFERENCE.
+pub fn CheckerPtr.inapplicableRef(c: CheckerPtr, before: i64, at: syntax.Pos, bound: types.VarSymPtr) needs { rt.Go } {
+    let errors = c.errs().from(before).duplicate()
+    let kept = c.errs().sub(0, before)
+    let is_seen = false
+    for i in 0..errors.len() {
+        let error = errors.at(i)
+        let is_here = syntax.Pos.same(error.Pos(), at)
+        if is_here && error.Name().is("UNSAFE_CALL") && error.Msg().has_prefix(rt.text("only safe")) {
+            // Of a bound receiver, or of an object named by a nullable type, `Obj?::f`.
+            error.set_Name(rt.text("UNSAFE_CALLABLE_REFERENCE"))
+            let (_, written, has_type) = rt.Str.cut(error.Msg(), rt.text("receiver of type "))
+            if !bound.is_nil() || has_type {
+                let receiver = if bound.is_nil() { written } else { bound.Type().String() }
+                error.set_Msg(rt.Str.of("bound callable reference cannot be created on nullable receiver of type '${receiver.to_str()}'"))
+            }
+        }
+        if is_here && makes_reference_inapplicable(error.Name()) {
+            if is_seen { continue }
+            is_seen = true
+            error.set_Name(rt.text("INAPPLICABLE_CANDIDATE"))
+        }
+        kept.push(error)
+    }
+    c.set_errs(kept)
+}
+
+/// Whether an error of the call that a callable reference makes means that the reference doesn't fit.
+priv fn makes_reference_inapplicable(error: rt.Str) -> bool needs { rt.Go } {
+    error.is("ARGUMENT_TYPE_MISMATCH") || error.is("TOO_MANY_ARGUMENTS") || error.is("NO_VALUE_FOR_PARAMETER") || error.is("MEMBER_PROJECTED_OUT")
+}
+
+/// Names the errors after the first `before` of a reference at `at`, which names `count` functions, as K2 names them: none of them fits
+/// the type expected of it, one NONE_APPLICABLE for its inapplicable candidate or its result's mismatch. `takeF1(::over)` for a
+/// `(String) -> String` and `over()` and `over(x: Int)`.
+pub fn CheckerPtr.noneApplicableRef(c: CheckerPtr, before: i64, at: syntax.Pos, r: syntax.CallableRefPtr, count: i64) needs { rt.Go } {
+    let errors = c.errs().from(before).duplicate()
+    let kept = c.errs().sub(0, before)
+    let is_seen = false
+    for i in 0..errors.len() {
+        let error = errors.at(i)
+        if syntax.Pos.same(error.Pos(), at) && MISMATCHES.any({ name => error.Name().is(name) }) {
+            if is_seen { continue }
+            is_seen = true
+            error.set_Name(rt.text("NONE_APPLICABLE"))
+            error.set_Msg(rt.Str.of("none of the ${count} candidates for ${refString(r).to_str()} fits the type expected of it"))
+        }
+        kept.push(error)
+    }
+    c.set_errs(kept)
+}
+
+priv const MISMATCHES: [str; 6] = [
+    "INAPPLICABLE_CANDIDATE", "NONE_APPLICABLE", "ARGUMENT_TYPE_MISMATCH", "RETURN_TYPE_MISMATCH", "INITIALIZER_TYPE_MISMATCH", "ASSIGNMENT_TYPE_MISMATCH",
+]
+
+/// Gives the errors of a name after the first `before` that are at `at` another name and message.
+pub fn CheckerPtr.rename_errors(c: CheckerPtr, before: i64, at: syntax.Pos, old: str, name: rt.Str, message: rt.Str) needs { rt.Go } {
+    let errors = c.errs().from(before)
+    for i in 0..errors.len() {
+        let error = errors.at(i)
+        if !error.Name().is(old) || !syntax.Pos.same(error.Pos(), at) { continue }
+        error.set_Name(name)
+        error.set_Msg(message)
+    }
+}
+
+/// Whether an expression is the initializer of the declaration being checked, or what one of its `if`'s or `when`'s branches results
+/// in: as K2, a reference there that would need adapting is checked as an initializer of the declared type, not resolved against it as
+/// an argument is.
+pub fn CheckerPtr.initResult(c: CheckerPtr, x: syntax.Node) -> bool needs { rt.Go } { !c.initExpr().is_nil() && results_in(c.initExpr(), x) }
+
+/// Whether an expression is x or has a branch that ends with x.
+priv fn results_in(e: syntax.Node, x: syntax.Node) -> bool needs { rt.Go } {
+    match syntax.node(e) {
+        .If(e) => block_results_in(e.Then(), x) || block_results_in(e.Else(), x)
+        .When(e) => e.Branches().any_match({ branch => block_results_in(branch.Body(), x) })
+        _ => e == x
+    }
+}
+
+priv fn block_results_in(b: syntax.BlockPtr, x: syntax.Node) -> bool needs { rt.Go } {
+    if b.is_nil() || b.Stmts().len() == 0 { return false }
+    let (last, ok) = syntax.ExprStmtPtr.narrow(b.Stmts().at(b.Stmts().len() - 1))
+    ok && results_in(last.X(), x)
+}

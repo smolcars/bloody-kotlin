@@ -1,0 +1,283 @@
+/// Makes the symbols of the classes that Kotlin has on every platform. On the JVM most are ones of Java's.
+namespace check
+
+/// The table that the ones above it share these classes with.
+fn ClassTablePtr.lowest(t: check.ClassTablePtr) -> check.ClassTablePtr needs { rt.Go } {
+    let root = t.root()
+    if root.base().is_nil() { root } else { root.base() }
+}
+
+/// The classes that the class path's `.kotlin_builtins` files describe.
+fn ClassTablePtr.builtins(t: check.ClassTablePtr) -> arena.Table<rt.Str, arena.Ref<library.KotlinClass>> needs { rt.Go } {
+    let lowest = t.lowest()
+    lowest.tableShared().known().builtins.get({ => lowest.read_builtins() })
+}
+
+priv fn ClassTablePtr.read_builtins(t: check.ClassTablePtr) -> arena.Table<rt.Str, arena.Ref<library.KotlinClass>> needs { rt.Go } {
+    let start = rt.clock.now()
+    let found = arena.Table.new<rt.Str, arena.Ref<library.KotlinClass>>()
+    let files = t.cp().Resources(rt.text(".kotlin_builtins"))
+    for i in 0..files.len() {
+        let .Ok(file) = try t.cp().resource(files.at(i)) else { continue }
+        for class in library.read_builtins(file.view()) {
+            let name = class.name().text()
+            if !found.has(name) { found.set(name, arena.Ref.new(class)) }
+        }
+    }
+    t.timed(start, found.len())
+    found
+}
+
+fn ClassTablePtr.builtin(t: check.ClassTablePtr, name: rt.Str) -> Option<library.KotlinClass> needs { rt.Go } {
+    if t.builtins().find(name) is .Some(class) { .Some(class.get()) } else { .None }
+}
+
+/// The description of a class of `kotlin.reflect` without a class file in the class path. kotlinc reads it from the built-ins,
+/// which declare less than the standard library's class files: kotlinc's tests' minimal library has none of them, so its
+/// KCallable has no `call()`, and a test's own extension is called instead.
+fn ClassTablePtr.only_builtin(t: check.ClassTablePtr, name: rt.Str) -> Option<library.KotlinClass> needs { rt.Go } {
+    if !t.tableShared().kotlin() || !rt.Str.has_prefix(name, rt.text("kotlin/reflect/")) { return .None }
+    t.builtin(rt.Str.replace_all(name, rt.text("$"), rt.text(".")))
+}
+
+/// Whether a package is `kotlin.reflect` without class files.
+fn ClassTablePtr.is_only_builtin(t: check.ClassTablePtr, package: rt.Str) -> bool needs { rt.Go } {
+    t.tableShared().kotlin() && package.is("kotlin/reflect") && t.builtin(rt.text("kotlin/reflect/KClass")) is .Some(_)
+}
+
+/// Fills in such a class from the class file that it would have.
+fn ClassTablePtr.load_builtin(t: check.ClassTablePtr, symbol: types.ClassSymPtr, class: library.KotlinClass) needs { rt.Go } {
+    let file = class.as_class_file(arena.Bytes.of_text(symbol.Name()))
+    let methods = arena.Table.with_room<rt.Str, u16>(file.methods.len())
+    for m in file.methods.view() { methods.set(m.name.text().concat(m.descriptor.text()), m.access) }
+    symbol.set_JVMMethods(methods)
+    symbol.set_FromKotlin(true)
+    t.load_kotlin_class(symbol, file, class)
+}
+
+/// A collection interface by its name in Kotlin. The table's lock is held.
+fn ClassTablePtr.collection(t: check.ClassTablePtr, id: rt.Str) -> types.ClassSymPtr needs { rt.Go } {
+    let t = t.root()
+    let collections = t.tableShared().known().collections
+    let known = collections.get(id)
+    if !known.is_nil() { return known }
+    let made = types.NewExternal(rt.Str.of(library.java_collection(id.raw()) ?? ""), .Collection(t))
+    made.set_KotlinName(id)
+    collections.set(id, made)
+    if library.other_collection(id.raw()) is .Some((other, is_mutable)) {
+        let found = t.collection(rt.Str.of(other))
+        // The mutable one links both.
+        if !is_mutable {
+            made.set_ReadOnly(found)
+            found.set_Mutable(made)
+        }
+    }
+    made
+}
+
+/// The Java class itself of a collection or of a class of `java.lang` that Kotlin code otherwise sees as a built-in one.
+fn ClassTablePtr.rawClass(t: check.ClassTablePtr, name: rt.Str) -> types.ClassSymPtr needs { rt.Go } {
+    let lowest = t.lowest()
+    let known = lowest.tableShared().known().raw
+    while_locked(lowest.lock(), { =>
+        if !known.has(name) {
+            let made = types.NewExternal(name, .ClassFile(lowest))
+            made.set_JavaItself(true)
+            known.set(name, made)
+        }
+        known.get(name)
+    })
+}
+
+/// Fills in a collection interface: its members from the built-ins, and the other ones of Java's interface.
+pub fn ClassTablePtr.loadCollection(t: check.ClassTablePtr, symbol: types.ClassSymPtr) needs { rt.Go } {
+    let t = t.root()
+    let class = t.builtin(symbol.KotlinName()) ?? {
+        symbol.set_Missing(true)
+        return
+    }
+    let start = rt.clock.now()
+    symbol.set_Interface(true)
+    symbol.set_Java(t.rawClass(symbol.Name()))
+    symbol.set_Super(t.class(rt.text("java/lang/Object")))
+    let l = KotlinLoad { owner: symbol, ..t.reading(class.declared) }
+    let (parameters, scope, _) = l.type_params(class.class.type_params, .Class(symbol), TypeScope {})
+    symbol.set_TypeParams(parameters)
+    l.scope = scope
+    for super in class.declared.types(class.class.supers) {
+        let typ = l.typ(.Some(super), scope) ?? { continue }
+        if typ.K != types.Class { continue }
+        symbol.set_Supers(symbol.Supers().with(typ))
+        symbol.set_Interfaces(symbol.Interfaces().with(typ.C))
+    }
+    symbol.set_Methods(arena.Table.new<rt.Str, arena.Row<types.FunSymPtr>>())
+    symbol.set_KProps(arena.Table.new<rt.Str, types.KPropPtr>())
+    let declared = arena.Table.new<rt.Str, bool>()
+    for f in class.functions() {
+        declared.set(class.declared.method_key(f.signature), true)
+        let made = l.function(f)
+        let name = made.Name()
+        // Only the JVM's interface declares it: a class's `remove(key, value)` needs no `override`, and delegation leaves it to
+        // Java's default method.
+        if is_platform_dependent(symbol.KotlinName(), name, made.Params().len()) { made.set_Platform(true) }
+        symbol.Methods().set(name, symbol.Methods().get(name).with(made))
+    }
+    for p in class.properties() {
+        if p.getter is .Some(getter) { declared.set(class.declared.method_key(getter), true) }
+        if l.property(p) is .Some(made) { symbol.KProps().set(class.declared.text(p.name).text(), made) }
+    }
+    // What a Kotlin supertype declares is inherited instead of the Java interface's: MutableList's `get(Int)` is List's, which
+    // returns E, and not java.util.List's E!.
+    t.add_inherited(symbol, declared)
+    add_java_members(symbol, declared)
+    t.timed(start, (class.functions().len() + class.properties().len()).to_i64())
+}
+
+/// A method's name and descriptor in one text.
+fn library.Declared.method_key(d: library.Declared, method: metadata.Signature) -> rt.Str needs { rt.Go } {
+    d.text(method.name).text().concat(d.text(method.descriptor).text())
+}
+
+/// Adds the methods that the Kotlin supertypes of a collection declare, if these all return the same class. `iterator()` is
+/// `Iterator<E>` in List and `MutableIterator<E>` in MutableCollection, so in MutableList the one of Java stands for both.
+priv fn ClassTablePtr.add_inherited(t: check.ClassTablePtr, symbol: types.ClassSymPtr, declared: arena.Table<rt.Str, bool>) needs { rt.Go } {
+    // The class that each returns, or nothing if there are several.
+    let results = arena.Table.new<rt.Str, Option<arena.Bytes>>()
+    let names: Vec<rt.Str> = []
+    let queue: Vec<types.ClassSymPtr> = [symbol]
+    let seen: Vec<rt.Str> = []
+    let at = 0u64
+    while at < queue.len() {
+        let supers = queue[at].Supers()
+        at += 1
+        for i in 0..supers.len() {
+            let super = supers.at(i).C
+            if super.is_nil() || seen.any({ name => rt.Str.eq(name, super.KotlinName()) }) { continue }
+            seen.push(super.KotlinName())
+            let class = t.builtin(super.KotlinName()) ?? { continue }
+            let methods: Vec<(metadata.Signature, Option<arena.Id<metadata.Type>>)> = [(f.signature, f.result) for f in class.functions()]
+            for p in class.properties() { if p.getter is .Some(getter) { methods.push((getter, p.typ)) } }
+            for (method, result) in methods {
+                let returned = if result is .Some(typ) { class.declared.text(class.declared.typ(typ).class) } else { arena.Bytes {} }
+                let key = class.declared.method_key(method)
+                let (other, is_known) = results.read(key)
+                if !is_known { names.push(key) }
+                let is_same = !is_known || other is .Some(name) && name.same(returned)
+                results.set(key, if is_same { .Some(returned) } else { .None })
+            }
+            super.Ensure()
+            queue.push(super)
+        }
+    }
+    for key in names { if results.get(key) is .Some(_) { declared.set(key, true) } }
+}
+
+/// Adds the members of Java's interface that Kotlin doesn't declare, as `stream()` and `forEach(Consumer)`, for the type parameters
+/// of Kotlin's. Java's is loaded for that, which only refers to other classes.
+priv fn add_java_members(symbol: types.ClassSymPtr, declared: arena.Table<rt.Str, bool>) needs { rt.Go } {
+    let java = symbol.Java()
+    java.Ensure()
+    symbol.set_Statics(java.Statics())
+    symbol.set_Fields(java.Fields())
+    let arguments = arena.Table.new<types.TypeParamSymPtr, types.Arg>()
+    if java.TypeParams().len() == symbol.TypeParams().len() {
+        for i in 0..java.TypeParams().len() { arguments.set(java.TypeParams().at(i), types.Arg { T: types.ParamType(symbol.TypeParams().at(i)) }) }
+    }
+    let is_read_only = symbol.ReadOnly().is_nil()
+    let walk = java.Methods().walk()
+    while walk.next() is .Some((name, functions)) {
+        if is_read_only && changes_collection(name) { continue }
+        for i in 0..functions.len() {
+            let f = functions.at(i)
+            if f.Static() || declared.has(f.Name().concat(f.Desc())) { continue }
+            let params: Vec<types.VarSymPtr> = []
+            for j in 0..f.Params().len() {
+                let param = types.VarSymPtr.new_(f.Params().at(j).get_())
+                param.set_Type(types.Subst_ApplyIn(arguments, param.Type()))
+                params.push(param)
+            }
+            let made = types.FunSymPtr.new_(f.get_())
+            made.set_Owner(symbol)
+            made.set_Platform(true)
+            made.set_Params(arena.Row.of<types.VarSymPtr>(params))
+            made.set_Ret(types.Subst_Apply(arguments, f.Ret()))
+            symbol.Methods().set(name, symbol.Methods().get(name).with(made))
+        }
+    }
+}
+
+/// The names and descriptors of the members of Java's collection interfaces that Kotlin's don't declare, as `forEach(Consumer)`.
+/// One that a Kotlin interface declares isn't among them, though a subtype has it from Java, as MutableIterator has `hasNext()`.
+fn ClassTablePtr.platform(t: check.ClassTablePtr) -> arena.Table<rt.Str, bool> needs { rt.Go } {
+    let lowest = t.lowest()
+    lowest.tableShared().known().platform_members.get({ => lowest.find_platform_members() })
+}
+
+priv fn ClassTablePtr.find_platform_members(t: check.ClassTablePtr) -> arena.Table<rt.Str, bool> needs { rt.Go } {
+    let found = arena.Table.new<rt.Str, bool>()
+    let declared: Vec<rt.Str> = []
+    for (_, read_only, mutable) in library.COLLECTIONS {
+        for name in [rt.Str.of(read_only), rt.Str.of(mutable)] {
+            let class = t.kclass(name)
+            class.Ensure()
+            let walk = class.Methods().walk()
+            while walk.next() is .Some((_, functions)) {
+                for i in 0..functions.len() {
+                    let key = functions.at(i).Name().concat(functions.at(i).Desc())
+                    if functions.at(i).Platform() { found.set(key, true) } else { declared.push(key) }
+                }
+            }
+        }
+    }
+    for key in declared { found.remove(key) }
+    found
+}
+
+/// An atomic class by its name in Kotlin.
+fn ClassTablePtr.atomic(t: check.ClassTablePtr, id: rt.Str) -> types.ClassSymPtr needs { rt.Go } {
+    let lowest = t.lowest()
+    let known = lowest.tableShared().known().atomics
+    while_locked(lowest.lock(), { =>
+        if !known.has(id) {
+            let made = types.NewExternal(rt.Str.of(library.java_atomic(id.raw()) ?? ""), .Atomic(lowest))
+            made.set_KotlinName(id)
+            known.set(id, made)
+        }
+        known.get(id)
+    })
+}
+
+/// Fills in an atomic class: a final one whose constructors and members are those of Java's class by their names in Kotlin.
+pub fn ClassTablePtr.loadAtomic(t: check.ClassTablePtr, symbol: types.ClassSymPtr) needs { rt.Go } {
+    let t = t.root()
+    let class = t.builtin(symbol.KotlinName()) ?? {
+        symbol.set_Missing(true)
+        return
+    }
+    symbol.set_Final(true)
+    symbol.set_Super(t.class(rt.text("java/lang/Object")))
+    let l = KotlinLoad { owner: symbol, ..t.reading(class.declared) }
+    let (parameters, scope, _) = l.type_params(class.class.type_params, .Class(symbol), TypeScope {})
+    symbol.set_TypeParams(parameters)
+    l.scope = scope
+    symbol.set_Methods(arena.Table.new<rt.Str, arena.Row<types.FunSymPtr>>())
+    symbol.set_Statics(arena.Table.new<rt.Str, arena.Row<types.FunSymPtr>>())
+    symbol.set_Fields(arena.Table.new<rt.Str, types.VarSymPtr>())
+    symbol.set_KProps(arena.Table.new<rt.Str, types.KPropPtr>())
+    for f in class.functions() {
+        let made = l.function(f)
+        made.set_Final(true)
+        symbol.Methods().set(made.Name(), symbol.Methods().get(made.Name()).with(made))
+    }
+    for p in class.properties() {
+        if l.property(p) is .Some(made) { symbol.KProps().set(class.declared.text(p.name).text(), made) }
+    }
+    for k in class.constructors() {
+        let (params, is_supported) = l.params(k.params, scope)
+        let descriptor = class.declared.text(k.signature.descriptor).text()
+        symbol.set_Ctors(symbol.Ctors().with(types.FunSymPtr.new_(types.FunSym {
+            Name: rt.text("<init>"), Owner: symbol, Desc: descriptor, Ret: types.ClassType(symbol), Resolved: true, Params: params,
+            Unsupported: !is_supported,
+        })))
+    }
+}

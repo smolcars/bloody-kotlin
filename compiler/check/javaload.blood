@@ -35,8 +35,7 @@ pub fn ClassTablePtr.load(t: check.ClassTablePtr, symbol: types.ClassSymPtr) nee
     let name = symbol.Name()
     let found: Option<arena.Ref<library.JavaClass>> = if t.cp().is_nil() { .None } else { t.cp().class(name.raw()) }
     let .Some(found) = found else {
-        let builtin = t.builtinOnly(name)
-        if builtin.is_nil() { symbol.set_Missing(true) } else { t.loadBuiltin(symbol, builtin) }
+        if t.only_builtin(name) is .Some(builtin) { t.load_builtin(symbol, builtin) } else { symbol.set_Missing(true) }
         return
     }
     let written = found.get()
@@ -51,8 +50,8 @@ pub fn ClassTablePtr.load(t: check.ClassTablePtr, symbol: types.ClassSymPtr) nee
     if t.tableShared().kotlin() && l.load_kotlin() { return }
     l.read_modifiers()
     l.read_supertypes()
-    symbol.set_Methods(arena.Table.new<rt.Str, rt.Slice<types.FunSymPtr>>())
-    symbol.set_Statics(arena.Table.new<rt.Str, rt.Slice<types.FunSymPtr>>())
+    symbol.set_Methods(arena.Table.new<rt.Str, arena.Row<types.FunSymPtr>>())
+    symbol.set_Statics(arena.Table.new<rt.Str, arena.Row<types.FunSymPtr>>())
     symbol.set_Fields(arena.Table.new<rt.Str, types.VarSymPtr>())
     if l.is_source { symbol.set_JavaHidden(types.JavaHiddenPtr.new_(types.JavaHidden {})) }
     if l.makes_types {
@@ -61,28 +60,28 @@ pub fn ClassTablePtr.load(t: check.ClassTablePtr, symbol: types.ClassSymPtr) nee
         l.read_bounds_for_warnings(own, l.class.bounds)
         for i in 0..own.len().to_u64() {
             let parameter = own.at(i.to_i64())
-            if i < l.class.bounds.len() && parameter.Bounds().len() > 0 {
-                parameter.set_WarnBoundMut(mutability_for_warnings(parameter.Bounds().at(0), l.class.bounds.at(i).view()))
+            if i < l.class.bounds.count.to_u64() && parameter.Bounds().len() > 0 {
+                parameter.set_WarnBoundMut(mutability_for_warnings(parameter.Bounds().at(0), l.class.bounds.view()[i].view()))
             }
         }
     }
     let has_jdk_types = has_jdk_members(name)
-    for i in 0..l.class.methods.len() { l.read_method(i, has_jdk_types) }
-    if t.tableShared().kotlin() { inheritPure(symbol, l.pure) }
-    mapCollectionMembers(symbol, !l.pure.is_nil(), l.makes_types)
-    purelyImplement(symbol, l.pure)
-    kotlinParamNames(symbol)
-    builtinParamNames(symbol)
+    for i in 0..l.class.methods.count.to_u64() { l.read_method(i, has_jdk_types) }
+    if t.tableShared().kotlin() { inherit_pure_members(symbol, l.pure) }
+    map_collection_members(symbol, !l.pure.is_nil(), l.makes_types)
+    purely_implement(symbol, l.pure)
+    name_collection_parameters(symbol)
+    name_builtin_parameters(symbol)
     if name.is("java/lang/Number") { add_conversions(symbol) }
     // An enum has entries, even if it's none.
-    if l.class.has(library.ENUM) && symbol.Entries().is_nil() { symbol.set_Entries(rt.Slice.make<rt.Str>(0, 0)) }
+    if l.class.has(library.ENUM) && symbol.Entries().is_nil() { symbol.set_Entries(arena.Row.zeros<rt.Str>(0)) }
     for i in 0..l.class.fields.len() { l.read_field(l.class.fields.at(i)) }
 }
 
 /// What it says about itself, whether it's Java's or Kotlin's.
 priv fn JavaLoad.read_facts(l: JavaLoad) needs { rt.Go } {
     let (t, symbol, class) = (l.table, l.symbol, l.class)
-    let methods = arena.Table.with_room<rt.Str, u16>(class.methods.len().to_i64())
+    let methods = arena.Table.with_room<rt.Str, u16>(class.methods.len())
     for m in class.methods.view() { methods.set(m.name.text().concat(m.descriptor.text()), m.access) }
     symbol.set_JVMMethods(methods)
     symbol.set_StabilityInferred(if class.stability is .Some(n) { n.to_i64() } else { -1 })
@@ -94,7 +93,7 @@ priv fn JavaLoad.read_facts(l: JavaLoad) needs { rt.Go } {
         // A `when` over it needs no `else` if it covers these, as in kotlinc.
         for name in class.permitted.view() {
             let permitted = t.class(name.text())
-            if !permitted.is_nil() { symbol.set_Subclasses(symbol.Subclasses().push(permitted)) }
+            if !permitted.is_nil() { symbol.set_Subclasses(symbol.Subclasses().with(permitted)) }
         }
         symbol.set_Sealed(symbol.Subclasses().len() > 0)
     }
@@ -106,7 +105,7 @@ priv fn JavaLoad.read_facts(l: JavaLoad) needs { rt.Go } {
         for annotation in list.view() {
             if annotation.len() < 2 || annotation.view()[0] != 'L' { continue }
             let known = t.class(annotation.part(1, annotation.len() - 1).text())
-            if !known.is_nil() { symbol.set_Annotations(symbol.Annotations().push(known)) }
+            if !known.is_nil() { symbol.set_Annotations(symbol.Annotations().with(known)) }
         }
     }
     if !class.serializer.is_empty() { symbol.set_SerialWith(t.class(class.serializer.text())) }
@@ -119,6 +118,7 @@ fn is_must_use(c: library.JavaClass) -> bool needs { rt.Go } {
 
 priv fn JavaLoad.read_annotation_class(l: JavaLoad) needs { rt.Go } {
     let (symbol, says) = (l.symbol, l.class.annotation)
+    symbol.set_annotation_defaults(l.class)
     let retention = types.RetentionOf(says.retention.text())
     symbol.set_Retention(if retention == types.NoRetention { types.RetentionBinary } else { retention })
     if !says.container.is_empty() { symbol.set_Container(l.table.class(says.container.text())) }
@@ -145,22 +145,15 @@ priv fn JavaLoad.read_annotation_class(l: JavaLoad) needs { rt.Go } {
     symbol.set_Targets(targets)
     symbol.set_TargetsKnown(known)
     symbol.set_RecordComponent(!says_java || says.java_targets.has(b"RECORD_COMPONENT"))
-    symbol.set_TargetsRead(known || says.kotlin_targets is .Some(_) || is_kotlin || says_java)
 }
 
 /// Fills in the rest of a class of Kotlin's, and says whether it is one.
-/// shortcut: it takes its class file's old record, until `loadKotlin` reads `library.JavaClass`.
 priv fn JavaLoad.load_kotlin(l: JavaLoad) -> bool needs { rt.Go } {
-    let (t, symbol) = (l.table, l.symbol)
     let data = (l.class.kotlin ?? { return false }).get()
-    if data.kind != 1 { return false }
-    let decoded = parallel.cache(TableShared_decoded, t.tableShared().h).LoadAndDelete(symbol.Name())
-    let class = decoded ?? { kmeta.class_of(data) ?? { return false } }
-    let (info, error) = t.cp().Load(symbol.Name())
-    if !error.is_nil() { return false }
-    symbol.set_FromKotlin(true)
-    symbol.set_PreRelease(data.flags & 2 != 0)
-    t.loadKotlin(symbol, info, class)
+    let class = l.class.kotlin_class() ?? { return false }
+    l.symbol.set_FromKotlin(true)
+    l.symbol.set_PreRelease(data.flags & 2 != 0)
+    l.table.load_kotlin_class(l.symbol, l.class, class.get())
     true
 }
 
@@ -184,11 +177,11 @@ priv fn JavaLoad.read_supertypes(mut l: JavaLoad) needs { rt.Go } {
     if !class.super.is_empty() { symbol.set_Super(l.supertype(class.super)) }
     for name in class.interfaces.view() {
         let interface = l.supertype(name)
-        if !interface.is_nil() { symbol.set_Interfaces(symbol.Interfaces().push(interface)) }
+        if !interface.is_nil() { symbol.set_Interfaces(symbol.Interfaces().with(interface)) }
     }
     // A nested class that isn't static is an inner class, as in Kotlin: its constructors take the outer instance first, which
     // `outer.Inner()` passes, and it sees the type parameters of the classes around it, after its own.
-    let around: rt.Slice<types.TypeParamSymPtr> = rt.Slice<types.TypeParamSymPtr> {}
+    let around: arena.Row<types.TypeParamSymPtr> = arena.Row<types.TypeParamSymPtr> {}
     if class.outer_instance() is .Some(name) {
         let outer = t.class(name.text())
         if !outer.is_nil() && !ensured(outer).Interface() {
@@ -202,8 +195,8 @@ priv fn JavaLoad.read_supertypes(mut l: JavaLoad) needs { rt.Go } {
     }
     l.is_marked = l.makes_types && l.library.settings.reads_defaults() && l.library.is_marked(class)
     if !class.signature.is_empty() || around.len() > 0 { t.read_class_signature(symbol, class, around, l.is_marked) }
-    l.pure = t.pureInterface(symbol, class.purely_implements)
-    if !l.pure.is_nil() && t.tableShared().kotlin() { addPureSuper(symbol, l.pure) }
+    l.pure = t.pure_collection(symbol, class.purely_implements)
+    if !l.pure.is_nil() && t.tableShared().kotlin() { add_pure_supertype(symbol, l.pure) }
 }
 
 /// The symbol of a supertype. The class remembers one that doesn't exist.
@@ -211,18 +204,18 @@ priv fn JavaLoad.supertype(l: JavaLoad, name: arena.Bytes) -> types.ClassSymPtr 
     let known = l.table.class(name.text())
     if known.is_nil() {
         let missing = l.table.javaMissingClass(name.text())
-        if !missing.is_nil() { l.symbol.set_MissingJavaSupers(l.symbol.MissingJavaSupers().push(missing)) }
+        if !missing.is_nil() { l.symbol.set_MissingJavaSupers(l.symbol.MissingJavaSupers().with(missing)) }
     }
     known
 }
 
 /// Sets the bounds that type parameters have for warnings. In code that is null-marked for them, a bound isn't null unless
 /// its annotations say something else or it's another type parameter.
-priv fn JavaLoad.read_bounds_for_warnings(l: JavaLoad, parameters: rt.Slice<types.TypeParamSymPtr>, bounds: arena.Row<library.Names>) needs { rt.Go } {
+priv fn JavaLoad.read_bounds_for_warnings(l: JavaLoad, parameters: arena.Row<types.TypeParamSymPtr>, bounds: arena.Row<library.Names>) needs { rt.Go } {
     if parameters.len() == 0 || !l.library.is_as_argument([], l.scopes, .Parameter) { return }
     for i in 0..parameters.len().to_u64() {
         let parameter = parameters.at(i.to_i64())
-        let annotations = if i < bounds.len() { bounds.at(i) } else { library.Names.of([]) }
+        let annotations = if i < bounds.count.to_u64() { bounds.view()[i] } else { library.Names.of([]) }
         let is_type_parameter = parameter.Bounds().len() > 0 && parameter.Bounds().at(0).K == types.TypeParam
         let says = library.bound_for_warnings(annotations.view(), is_type_parameter)
         if says != .Unsaid { parameter.set_WarnBound(for_warnings(says)) }
@@ -231,16 +224,12 @@ priv fn JavaLoad.read_bounds_for_warnings(l: JavaLoad, parameters: rt.Slice<type
 
 priv fn JavaLoad.read_method(mut l: JavaLoad, number: u64, has_jdk_types: bool) needs { rt.Go } {
     let (t, symbol, class) = (l.table, l.symbol, l.class)
-    let m = class.methods.at(number)
+    let m = class.methods.view()[number]
     let d = m.details()
     let name = m.name.text()
     if class.access & jvm.ANNOTATION != 0 {
-        if d.default is .Some(value) {
-            if symbol.AnnotationDefaults().is_nil() { symbol.set_AnnotationDefaults(arena.Table.new<rt.Str, classfile.ElementValuePtr>()) }
-            symbol.AnnotationDefaults().set(name, classfile.ElementValuePtr.new_(element_value(value)))
-        }
         if !m.has(library.SYNTHETIC | library.STATIC) && std.bytes.starts_with(m.descriptor.view(), b"()") {
-            symbol.set_AnnotationOrder(symbol.AnnotationOrder().push(name))
+            symbol.set_AnnotationOrder(symbol.AnnotationOrder().with(name))
         }
     }
     if m.has(library.SYNTHETIC | library.BRIDGE) { return }
@@ -261,8 +250,8 @@ priv fn JavaLoad.read_method(mut l: JavaLoad, number: u64, has_jdk_types: bool) 
     let is_supported = l.read_method_types(f, m, d, is_marked)
     if d.parameter_names.len().to_i64() > 0 && d.parameter_names.len().to_i64() <= f.Params().len() {
         // Those of a source are for the last parameters: the constructor of an inner class takes the outer instance first.
-        let names = rt.Slice.make<rt.Str>(f.Params().len(), f.Params().len())
-        let _ = rt.Slice.copy_from<rt.Str>(names.from(f.Params().len() - d.parameter_names.len().to_i64()), texts(d.parameter_names))
+        let names = arena.Row.zeros<rt.Str>(f.Params().len())
+        let _ = arena.Row.copy_from<rt.Str>(names.from(f.Params().len() - d.parameter_names.len().to_i64()), texts(d.parameter_names))
         f.set_JavaNames(names)
     }
     if l.makes_types {
@@ -276,7 +265,7 @@ priv fn JavaLoad.read_method(mut l: JavaLoad, number: u64, has_jdk_types: bool) 
         keep_not_null_parameters(f, d)
     }
     if is_supported {
-        if has_jdk_types { enhanceJDK(symbol.Name(), f) }
+        if has_jdk_types { enhance_jdk_member(symbol.Name(), f) }
         javaSuspend(f)
     }
     if m.has(library.VARARGS) && f.Params().len() > 0 {
@@ -289,7 +278,7 @@ priv fn JavaLoad.read_method(mut l: JavaLoad, number: u64, has_jdk_types: bool) 
     f.set_Polymorphic(m.has(library.VARARGS) && m.has(library.NATIVE) && std.bytes.starts_with(m.descriptor.view(), b"([Ljava/lang/Object;)")
         && (symbol.Name().is("java/lang/invoke/MethodHandle") || symbol.Name().is("java/lang/invoke/VarHandle")))
     let (deprecation, hidden) = d.versions.at(t.tableShared().api().raw(), class.metadata_version())
-    f.set_Annotations(texts(l.written.methods.at(number).annotations))
+    f.set_Annotations(texts(l.written.methods.view()[number].annotations))
     f.set_Deprecated(deprecation_symbol(deprecation))
     f.set_ReturnValue(t.javaReturnValue(symbol, f, f.Annotations()))
     // Kotlin's @Deprecated with the level HIDDEN hides a method of Java from calls.
@@ -305,7 +294,7 @@ priv fn JavaLoad.read_method(mut l: JavaLoad, number: u64, has_jdk_types: bool) 
 /// Gives a method its parameters and its result, and says whether Kotlin can have all their types.
 priv fn JavaLoad.read_method_types(l: JavaLoad, f: types.FunSymPtr, m: library.JavaMember, d: library.MemberDetails, is_marked: bool) -> bool needs { rt.Go } {
     let (t, symbol) = (l.table, l.symbol)
-    let is_supported = match jvm.Signature.of(m.descriptor.view()) {
+    let is_supported = match jvm.Signature.of_descriptor(m.descriptor.view()) {
         .Some(s) => t.read_descriptor(f, s, m.has(library.VARARGS), !l.is_source)
         .None => false
     }
@@ -367,7 +356,7 @@ priv fn JavaLoad.enhance(l: JavaLoad, f: types.FunSymPtr, m: library.JavaMember,
         let made = with_type_use_inside(with_nullity(with_mutability(typ, annotations), says), use, says)
         parameter.set_Type(made)
         // A java.lang.Long that isn't null is a Long, which the method still takes boxed.
-        if typ.P && made.IsPrimitive() { f.set_BoxedParams(f.BoxedParams().push(i.to_i64())) }
+        if typ.P && made.IsPrimitive() { f.set_BoxedParams(f.BoxedParams().with(i.to_i64())) }
     }
 }
 
@@ -527,11 +516,11 @@ priv fn JavaLoad.read_warnings(l: JavaLoad, f: types.FunSymPtr, m: library.JavaM
 }
 
 /// What the annotations on the type arguments of a parameter make these for warnings: read-only or mutable. Nil if none does.
-priv fn argument_mutabilities(declared: library.DeclaredType, typ: types.Type) -> rt.Slice<i8> needs { rt.Go } {
-    if typ.K != types.Class || typ.A.is_nil() { return rt.Slice<i8> {} }
+priv fn argument_mutabilities(declared: library.DeclaredType, typ: types.Type) -> arena.Row<i8> needs { rt.Go } {
+    if typ.K != types.Class || typ.A.is_nil() { return arena.Row<i8> {} }
     let arguments = typ.A.List()
     let all = [mutability_for_warnings(arguments.at(i).T, declared.on_argument(i.to_u64())) for i in 0..arguments.len()]
-    if all.any({ m => m != types.WarnMutNone }) { rt.slice_of<i8>(all) } else { rt.Slice<i8> {} }
+    if all.any({ m => m != types.WarnMutNone }) { arena.Row.of<i8>(all) } else { arena.Row<i8> {} }
 }
 
 /// Keeps what warnings go by only where the methods that a method overrides say the same, because kotlinc merges them.
@@ -564,7 +553,7 @@ priv fn JavaLoad.agree_with_overridden(mut l: JavaLoad, f: types.FunSymPtr, m: l
 }
 
 priv fn parameter_count_of(m: library.JavaMember) -> u64 needs { rt.Go } {
-    if jvm.Signature.of(m.descriptor.view()) is .Some(s) { s.parts.len() } else { 0 }
+    if jvm.Signature.of_descriptor(m.descriptor.view()) is .Some(s) { s.parts.len() } else { 0 }
 }
 
 /// Whether a type of an overridden method says something else for warnings. One without annotations and defaults says nothing.
@@ -586,15 +575,15 @@ priv fn JavaLoad.add_method(l: JavaLoad, f: types.FunSymPtr, m: library.JavaMemb
             // The name and the number of the entry, which the source doesn't have.
             f.set_Params(f.Params().from(2))
         }
-        symbol.JavaHidden().set_Methods(symbol.JavaHidden().Methods().push(f))
+        symbol.JavaHidden().set_Methods(symbol.JavaHidden().Methods().with(f))
     } else if m.is_constructor() {
         // Those of an abstract class are for its subclasses.
-        symbol.set_Ctors(symbol.Ctors().push(f))
+        symbol.set_Ctors(symbol.Ctors().with(f))
         let names = throwable_parameters(symbol.Name(), f.Desc())
         if names.len() == f.Params().len() { for i in 0..names.len() { f.Params().at(i).set_Name(names.at(i)) } }
     } else {
         let members = if f.Static() { symbol.Statics() } else { symbol.Methods() }
-        members.set(name, members.get(name).push(f))
+        members.set(name, members.get(name).with(f))
     }
 }
 
@@ -609,7 +598,7 @@ priv fn add_conversions(symbol: types.ClassSymPtr) needs { rt.Go } {
             conversion.set_Name(kotlin)
             conversion.set_JVMName(java)
             conversion.set_Abstract(true)
-            symbol.Methods().set(kotlin, symbol.Methods().get(kotlin).push(conversion))
+            symbol.Methods().set(kotlin, symbol.Methods().get(kotlin).with(conversion))
         }
     }
     // Java has no toChar(). kotlinc compiles its calls as `toInt().toChar()`.
@@ -621,7 +610,7 @@ priv fn add_conversions(symbol: types.ClassSymPtr) needs { rt.Go } {
     let to_char = types.FunSymPtr.new_(types.FunSym {
         Name: name, Owner: symbol, Ret: types.CharType, Builtin: types.ToChar, Desc: rt.text("()C"), Resolved: true, Deprecated: deprecation,
     })
-    symbol.Methods().set(name, symbol.Methods().get(name).push(to_char))
+    symbol.Methods().set(name, symbol.Methods().get(name).with(to_char))
 }
 
 priv fn JavaLoad.read_field(l: JavaLoad, field: library.JavaMember) needs { rt.Go } {
@@ -644,7 +633,7 @@ priv fn JavaLoad.field_type(l: JavaLoad, field: library.JavaMember) -> Option<ty
     let (typ, is_supported) = l.table.fieldType(field.descriptor.text())
     if !is_supported { return .None }
     if field.signature.is_empty() { return .Some(typ) }
-    let known = if field.has(library.STATIC) { rt.Slice<types.TypeParamSymPtr> {} } else { l.symbol.TypeParams() }
+    let known = if field.has(library.STATIC) { arena.Row<types.TypeParamSymPtr> {} } else { l.symbol.TypeParams() }
     let (generic, is_readable) = l.table.read_field_signature(field.signature.view(), known, l.is_marked)
     .Some(if is_readable { generic } else { typ })
 }
@@ -722,7 +711,7 @@ priv fn JavaLoad.read_hidden_field(l: JavaLoad, field: library.JavaMember) needs
         Kind: if field.has(library.STATIC) { types.Static } else { types.Prop }, Owner: l.symbol, Resolved: true, Final: true, JvmField: true,
         Mutable: !field.has(library.FINAL), Constant: field_value(field, d.constant), PackagePrivate: field.is_package_private(),
     })
-    l.symbol.JavaHidden().set_Fields(l.symbol.JavaHidden().Fields().push(variable))
+    l.symbol.JavaHidden().set_Fields(l.symbol.JavaHidden().Fields().with(variable))
 }
 
 priv fn JavaLoad.versions(l: JavaLoad, d: library.MemberDetails) -> (Option<library.Deprecation>, bool) needs { rt.Go } {
@@ -758,7 +747,7 @@ priv fn JavaLoad.read_static_field(l: JavaLoad, field: library.JavaMember, is_pa
         l.read_field_warnings(variable, field, d, typ)
         symbol.Fields().set(name, variable)
     }
-    if field.has(library.ENUM) { symbol.set_Entries(symbol.Entries().push(name)) }
+    if field.has(library.ENUM) { symbol.set_Entries(symbol.Entries().with(name)) }
 }
 
 /// The annotations of the method of a class with a name and a descriptor.

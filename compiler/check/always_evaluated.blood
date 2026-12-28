@@ -1,0 +1,116 @@
+/// What evaluating an expression always evaluates: its receivers, arguments and operands, but not what is in lambdas or branches, after a safe call or in the right operand of
+/// `&&`, `||` and `?:`
+namespace check
+
+/// Whether a chain of member accesses, calls and indexing has a safe call, after which the rest of it may not run.
+pub fn hasSafeCall(x: syntax.Node) -> bool needs { rt.Go } {
+    match syntax.node(x) {
+        .Member(m) => m.Safe() || check.hasSafeCall(m.X())
+        .Call(call) => !call.Invoke() && check.hasSafeCall(call.Fun())
+        .Index(index) => check.hasSafeCall(index.X())
+        _ => false
+    }
+}
+
+/// Whether an operator evaluates its right operand whatever the left one is.
+pub fn evaluates_both(x: syntax.BinaryPtr) -> bool needs { rt.Go } { x.Op() != syntax.ELVIS && !check.is_and_or(x) }
+
+/// Calls `on_cast` with the casts `x as T`, not `x as? T`, that evaluating `x` always evaluates, after which `x` is a `T`, as in `assertThat((x as T).title)`.
+pub fn alwaysCasts(x: syntax.Node, on_cast: (syntax.AsPtr) -> ()) needs { rt.Go } { check.alwaysEvaluated(x, on_cast, { _ => {} }) }
+
+/// Calls `on_cast` with the casts of `alwaysCasts`, and `on_call` with the calls that evaluating `x` always evaluates, each once what it evaluates has been.
+pub fn alwaysEvaluated(x: syntax.Node, on_cast: (syntax.AsPtr) -> (), on_call: (syntax.CallPtr) -> ()) needs { rt.Go } {
+    match syntax.node(x) {
+        .As(e) => {
+            check.alwaysEvaluated(e.X(), on_cast, on_call)
+            if !e.Safe() { on_cast(e) }
+        }
+        .Call(e) => {
+            if e.Invoke() {
+                check.alwaysEvaluated(e.Fun(), on_cast, on_call)
+            } else if syntax.node(e.Fun()) is .Member(m) {
+                check.alwaysEvaluated(m.X(), on_cast, on_call)
+                if check.hasSafeCall(m.as_node()) { return }
+            }
+            for i in 0..e.Args().len() { check.alwaysEvaluated(e.Args().at(i), on_cast, on_call) }
+            on_call(e)
+        }
+        .Member(e) => {
+            check.alwaysEvaluated(e.X(), on_cast, on_call)
+            // The contract of a getter
+            let getter = check.readCall(x)
+            if !getter.is_nil() { on_call(getter) }
+        }
+        .Ident(_) => {
+            let getter = check.readCall(x)
+            if !getter.is_nil() { on_call(getter) }
+        }
+        .Index(e) => {
+            check.alwaysEvaluated(e.X(), on_cast, on_call)
+            if check.hasSafeCall(e.X()) { return }
+            for i in 0..e.Args().len() { check.alwaysEvaluated(e.Args().at(i), on_cast, on_call) }
+            if !e.Call().is_nil() { on_call(e.Call()) }
+        }
+        .Binary(e) => {
+            check.alwaysEvaluated(e.X(), on_cast, on_call)
+            if !evaluates_both(e) { return }
+            check.alwaysEvaluated(e.Y(), on_cast, on_call)
+            // `x in r` and `a..b` of operator functions
+            if !e.Call().is_nil() { on_call(e.Call()) }
+        }
+        .Unary(e) => {
+            check.alwaysEvaluated(e.X(), on_cast, on_call)
+            if !e.Call().is_nil() { on_call(e.Call()) }
+        }
+        .NotNull(e) => check.alwaysEvaluated(e.X(), on_cast, on_call)
+        .If(e) => check.alwaysEvaluated(e.Cond(), on_cast, on_call)
+        .When(e) => {
+            // The subject and the first condition: `x` is an Int after `when (x) { x as Int -> ...; else -> ... }`.
+            check.alwaysEvaluated(e.Subject(), on_cast, on_call)
+            if e.Branches().len() > 0 && e.Branches().at(0).Conds().len() > 0 && !e.Branches().at(0).Else() { check.alwaysEvaluated(e.Branches().at(0).Conds().at(0).X, on_cast, on_call) }
+        }
+        .StringLit(e) => { for i in 0..e.Parts().len() { check.alwaysEvaluated(e.Parts().at(i).X, on_cast, on_call) } }
+        _ => {}
+    }
+}
+
+/// The smart cast that `cast` makes of its operand, for what comes after it.
+pub fn CheckerPtr.castNarrow(c: check.CheckerPtr, cast: syntax.AsPtr) -> Option<check.Narrow> needs { rt.Go } {
+    let (key, is_known) = c.narrowKeyOf(cast.X())
+    if !is_known {
+        let (shadow, is_shadow) = c.shadowKeyOf(cast.X())
+        key = shadow
+        is_known = is_shadow
+    }
+    if !is_known || cast.Target_K() == types.Invalid { return .None }
+    let class = c.classOf(key.t.NonNull())
+    let target_class = c.classOf(cast.Target().NonNull())
+    if !class.is_nil() && !target_class.is_nil() && class != target_class && class.IsSubclassOf(target_class) {
+        // A cast up to a supertype, as `(ages as Map<Any?, Any?>)`, which Kotlin intersects with the type of `x`: it keeps its type, not null if that of the cast isn't.
+        if types.MayBeNull(cast.Target()) { return .None }
+        return .Some(check.Narrow { t: key.t.NonNull(), ..key })
+    }
+    let target = cast.Target()
+    if target.K == types.Class && !target.A.is_nil() && check.allStar(target) {
+        // As after `x is C<*>`, `x` has the arguments that follow from its type: a `Buildee<PTV>` cast to a `DerivedBuildee<*>` is a `DerivedBuildee<PTV>`.
+        let inferred = c.bareType(target.C, cast.Ref(), key.t)
+        if c.argsInBounds(inferred) { target = inferred }
+    }
+    .Some(check.Narrow { t: c.isNarrowed(key.t, target), ..key })
+}
+
+/// Applies what the calls that argument `x` always evaluates say once they return, for the arguments after it.
+pub fn CheckerPtr.argReturnNarrows(c: check.CheckerPtr, x: syntax.Node) needs { rt.Go } {
+    check.alwaysEvaluated(x, { _ => {} }, { call => if !call.Sym().is_nil() || call.Builtin() != 0 { c.add_narrows(c.returnNarrows(call)) } })
+}
+
+/// The scope that argument `i` of a call, a lambda, is checked in: with the smart casts of the arguments before it, as `onClosed = { f(element, select) }` after
+/// `element = element as E`.
+pub fn CheckerPtr.argScope(c: check.CheckerPtr, arguments: arena.Row<syntax.Node>, i: i64) -> check.ScopePtr needs { rt.Go } {
+    let narrows = arena.Row<check.Narrow> {}
+    for before in 0..i {
+        check.alwaysCasts(arguments.at(before), { cast => if c.castNarrow(cast) is .Some(narrow) { narrows.push(narrow) } })
+    }
+    if narrows.is_nil() { return c.r#scope() }
+    check.ScopePtr.new_(check.Scope { parent: c.r#scope(), narrows: narrows, depth: c.r#scope().depth() })
+}

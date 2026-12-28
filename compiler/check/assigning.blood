@@ -1,0 +1,348 @@
+/// `x = v` and `x op= v`
+namespace check
+
+/// What an assignment assigns to
+@derive(Copy)
+struct AssignedTarget {
+    t: types.Type
+    is_mutable: bool
+    /// Not so for a value like `this`, on which `op=` can only be a call of `plusAssign`
+    is_variable: bool
+}
+
+pub fn CheckerPtr.assign(c: check.CheckerPtr, s: syntax.AssignPtr) needs { rt.Go } {
+    let operands = c.branchOperands()
+    let errors = c.errs().len()
+    let target = s.Target()
+    c.assign_to_target(s)
+    if syntax.node(target) is .Member(m) && s.Op() == syntax.ASSIGN { c.rename_projected_setter(m, errors) }
+    c.set_branchOperands(operands)
+}
+
+priv fn CheckerPtr.assign_to_target(c: check.CheckerPtr, s: syntax.AssignPtr) needs { rt.Go } {
+    let is_compound = s.Op() != syntax.ASSIGN
+    if is_compound {
+        c.set_branchOperands(arena.Table<syntax.Node, check.BranchPlace> {})
+        c.note_operand(s.Value())
+    }
+    let receiver = safe_receiver(s.Target())
+    if !receiver.is_nil() {
+        c.assign_safely(s, receiver)
+        return
+    }
+    if is_compound {
+        if c.assigns_by_call(s) { return }
+    } else if syntax.node(s.Target()) is .Index(element) {
+        let count = element.Args().len()
+        let _ = c.index(element, rt.text("set"), element.Args().clipped_part(0, count).with(s.Value()), check.noWant)
+        return
+    }
+    let has_illegal_selector = c.file().IllegalSelectors().get(s.Target())
+    c.resolve_target_name(s.as_node(), rt.Ptr<syntax.Node> { h: syntax.Assign_Target.embedded(s.h) })
+    let errors = c.errs().len()
+    let .Some(found) = c.assigned_target(s) else { return }
+    let target = found
+    if has_illegal_selector && !is_compound && !c.errs().from(errors).any_match({ error => error.Name().is("VARIABLE_EXPECTED") }) {
+        // `a.(b) = v`: as in K2, the illegal selector `(b)` stands for the access, which isn't a variable.
+        c.refuse_target(syntax.StartPos(s.Target()), .VariableExpected)
+        target.is_mutable = false
+    }
+    if target.is_mutable && c.contextWrite(s) { return }
+    if is_compound { c.assign_operation(s, target, errors) } else { c.assign_value(s, target.t) }
+}
+
+/// Checks `x op= v` for an x that is an element, or a value which can't be assigned: `x.set(i, x.get(i) op v)` or `x.plusAssign(v)`. Returns whether it is one.
+priv fn CheckerPtr.assigns_by_call(c: check.CheckerPtr, s: syntax.AssignPtr) -> bool needs { rt.Go } {
+    if langfeat.Set_On(c.u().features(), langfeat.ForbidParenthesizedLhsInAssignments) {
+        // Where Kotlin forbids targets in parentheses or with a label or annotation, `(x) += v` assigns nothing and is only `x.plusAssign(v)`, as in K2, and `(a[i]) += v` is
+        // `a.get(i).plusAssign(v)`.
+        let (_, _, is_wrapped) = c.wrappedTarget(s.as_node())
+        if is_wrapped {
+            c.call_assignment_operator(s)
+            return true
+        }
+    }
+    let .Index(element) = syntax.node(s.Target()) else { return false }
+    if element.Paren() && check.safeChain(element.X()) {
+        // The element of a safe call's chain in parentheses, `(a?.b[i]) += v`, isn't a variable, so this is only `a?.b?.get(i).plusAssign(v)`, on a value that may be null.
+        c.call_assignment_operator(s)
+        return true
+    }
+    let (statements, _, is_done) = c.indexCompound(s.P(), element, check.operator_function(s.Op()), s.Value(), { read => operation_of(s, read) })
+    if is_done { s.set_Stmts(statements) }
+    is_done
+}
+
+/// `read op v` for the `x op= v` in `s`
+priv fn operation_of(s: syntax.AssignPtr, read: syntax.Node) -> syntax.Node needs { rt.Go } {
+    let operation = syntax.BinaryPtr.new_(syntax.Binary { Op: check.arithOf(s.Op()), X: read, Y: s.Value() })
+    operation.set_P(s.P())
+    operation.as_node()
+}
+
+/// Checks `x op= v` as the call `x.plusAssign(v)` alone, like K2 for a value that isn't a variable.
+priv fn CheckerPtr.call_assignment_operator(c: check.CheckerPtr, s: syntax.AssignPtr) needs { rt.Go } {
+    let x = s.Target()
+    let name = check.operator_function(s.Op())
+    let t = c.expr(x, check.noWant)
+    let arguments = arena.Row.of<syntax.Node>([s.Value()])
+    let probe = syntax.CallPtr.new_(syntax.Call { Args: arguments })
+    if t.K != types.Invalid {
+        if c.hasFun(t, name, probe) {
+            let (call, returned) = c.opCall(s.P(), check.checked(x, t).as_node(), name, arguments, check.noWant)
+            c.wantUnit(s.P(), name, returned)
+            s.set_Stmts(arena.Row.of([as_statement(call.as_node())]))
+            return
+        }
+        if types.MayBeNull(t) && c.hasFun(t.NonNull(), name, probe) {
+            c.refuse_operator(s.P(), .UnsafeCall, [c.shown(t)])
+        } else if !c.reports_wrong_receiver(s.P(), x, name) { c.refuse_operator(s.P(), .Unresolved, [name.to_str()]) }
+    }
+    c.unresolvedArg(s.Value())
+}
+
+/// Reports that the operator function `name` doesn't take the receiver `x`, as the call `x.name(v)` does: for a generic function also the type parameters that the receiver doesn't
+/// infer, `(l) += 1` for a List and a `<T> Set<T>.plusAssign(x: T)`. Returns whether there is such a function.
+priv fn CheckerPtr.reports_wrong_receiver(c: check.CheckerPtr, at: syntax.Pos, x: syntax.Node, name: rt.Str) -> bool needs { rt.Go } {
+    let member = syntax.MemberPtr.new_(syntax.Member { X: x, Name: name })
+    member.set_P(at)
+    let call = syntax.CallPtr.new_(syntax.Call { Fun: member.as_node() })
+    call.set_P(at)
+    let around = c.wrongRecvCall()
+    c.set_wrongRecvCall(call)
+    let is_reported = c.wrongReceiver(at, name, false)
+    c.set_wrongRecvCall(around)
+    is_reported
+}
+
+/// The target of an assignment, or none if that was already checked completely.
+priv fn CheckerPtr.assigned_target(c: check.CheckerPtr, s: syntax.AssignPtr) -> Option<AssignedTarget> needs { rt.Go } {
+    let x = s.Target()
+    let is_compound = s.Op() != syntax.ASSIGN
+    match syntax.node(x) {
+        .Member(_) | .Ident(_) | .Index(_) => {
+            // `p.Obj += v` is `p.Obj.plusAssign(v)`. So is `(a?.b) += v`, whose parentheses end the chain: that's a call on a value which may be null.
+            let ends_in_parens = if syntax.node(x) is .Member(m) { m.Paren() } else { false }
+            if is_compound && (ends_in_parens || c.is_object_name(x)) {
+                return .Some(AssignedTarget { t: c.expr(x, check.noWant), is_mutable: false, is_variable: true })
+            }
+            c.set_plainAssign(!is_compound)
+            let (written, is_mutable) = c.written_target(x)
+            c.set_plainAssign(false)
+            let t = written
+            if is_compound && syntax.node(x) is .Member(m) {
+                let (operand, is_done) = c.projectedAssignOp(s, m, written)
+                if is_done { return .None }
+                t = operand
+            }
+            .Some(AssignedTarget { t: t, is_mutable: is_mutable, is_variable: true })
+        }
+        _ => {
+            // On a value that isn't a variable `x += v` calls `x.plusAssign(v)`: `this += bytes`.
+            if is_compound { return .Some(AssignedTarget { t: c.expr(x, check.noWant), is_mutable: false, is_variable: false }) }
+            let errors = c.errs().len()
+            let (written, is_mutable) = c.written_target(x)
+            let t = written
+            if t.K == types.Invalid && c.errs().len() == errors + 1 && c.errs().at(errors).Name().is("VARIABLE_EXPECTED") {
+                // K2 resolves the target all the same and checks the value against its type: `run { print() } = 1` assigns an Int to a Unit, and `A.else = 42` one to an A.
+                t = c.expr(x, check.noWant)
+                let receiver = receiver_without_selector(x)
+                if !receiver.is_nil() && syntax.node(receiver).Type().K != types.Invalid { t = syntax.node(receiver).Type() }
+            }
+            .Some(AssignedTarget { t: t, is_mutable: is_mutable, is_variable: true })
+        }
+    }
+}
+
+/// The local `var` that is assigned, whose smart casts change, or nil.
+priv fn assigned_local(s: syntax.AssignPtr) -> types.VarSymPtr needs { rt.Go } {
+    if syntax.node(s.Target()) is .Ident(name) && !name.Sym().is_nil() && check.isVar(name.Sym()) { name.Sym() } else { types.VarSymPtr {} }
+}
+
+/// Checks `x = v` for an x of type `t`.
+priv fn CheckerPtr.assign_value(c: check.CheckerPtr, s: syntax.AssignPtr, t: types.Type) needs { rt.Go } {
+    let errors = c.errs().len()
+    let x = s.Value()
+    // A Java array, `Array<(out) T>!`, takes arrays of T's subtypes, like a Java field of type `T[]`.
+    let want = if t.P || !check.javaFieldTarget(s.Target()).is_nil() { check.javaArray(t) } else { t }
+    let value = c.checkedValue(x, rt.text("ASSIGNMENT_TYPE_MISMATCH"), { => c.value(x, want) })
+    c.assignableExpr(value, want, x, check.mismatchPos(x), rt.text("ASSIGNMENT_TYPE_MISMATCH"))
+    // A value whose type arguments aren't inferred is a mismatch too, as in K2: `x.foo = invOf()` for a `Base<*>`. The setter of a property reference stays usable, as with kotlinc:
+    // `Klass<*>::mutableProperty`.
+    let is_inferred_wrong = c.errs().from(errors).any_match({ error => !error.Name().is("CANNOT_INFER_PARAMETER_TYPE") })
+    let is_reference = syntax.node(x) is .Ident(name) && rt.Str.has_prefix(name.Name(), rt.text("$$p"))
+    if !is_inferred_wrong && !is_reference { c.refuse_projected_write(s.Target(), value) }
+    let v = assigned_local(s)
+    if v.is_nil() {
+        c.assignedVal(s.Target(), value)
+        return
+    }
+    let exact = type_as_expected(v, x, value)
+    let assigned = if c.errs().len() == errors { c.type_of_assigned_reference(x, exact) } else { c.type_after_mismatch(v, exact) }
+    c.assignedVar(v, assigned, true)
+    c.assignedNested(v, assigned)
+    c.assignChecked(s, assigned)
+    // In a branch the alias holds to its end, as in K2's flow, and after it if every branch that goes on makes it (see `merge`).
+    if c.r#scope().vars().index_of(v, { a, b => a == b }) >= 0 || c.branchAlias(v) { c.bindValue(v, x, false) }
+}
+
+/// Checks `x op= v`. `first` is the number of the first error of its target.
+priv fn CheckerPtr.assign_operation(c: check.CheckerPtr, s: syntax.AssignPtr, target: AssignedTarget, first: i64) needs { rt.Go } {
+    let t = target.t
+    // `y += 1` for a `var y = get(0)` in `buildList { add(1) }`: y is of the element's type (see `fixedStub`). Whether this is `x.opAssign(v)` or `x = x op v` is decided from that
+    // type, which the tree doesn't have before the variable is written.
+    let stub = types.InvalidType
+    let fixed = c.fixedStub(t)
+    if !types.Type.same(fixed, t) {
+        stub = t
+        // The platform type of a primitive, `Int!`, not Int
+        if t.P && !fixed.P && fixed.IsPrimitive() {
+            fixed.N = true
+            fixed.P = true
+        }
+        t = fixed
+    }
+    // For a `val` of an error type kotlinc takes an operator extension `plusAssign` in scope, such as the standard library's, which takes that type. That's no assignment.
+    if !target.is_mutable && t.K == types.Invalid && c.errs().len() == first + 1 && c.errs().at(first).Msg().is("val cannot be reassigned") && c.has_operator_for_errors(s) {
+        c.set_errs(c.errs().sub(0, first))
+    }
+    let v = assigned_local(s)
+    let cast = c.targetCast(s.Target(), t)
+    if types.Type.same(cast, stub) { cast = t }
+    if !v.is_nil() && c.unstableCompound(s, v, t) { return }
+    if target.is_mutable && c.assigns_smart_cast(s, v, t, cast) {
+        c.assign_through_smart_cast(s, v, t, first)
+        return
+    }
+    // A smart cast also applies to a `val`: `x.plusAssign(v)` changes the collection without assigning the local.
+    let receiver = syntax.Node {}
+    if syntax.node(s.Target()) is .Ident(name) && !types.Type.same(cast, t) && !name.Sym().is_nil() && name.Sym().Kind() == types.Local {
+        let read = syntax.IdentPtr.new_(syntax.Ident { Name: name.Name() })
+        read.set_P(name.P())
+        receiver = check.checked(read.as_node(), c.expr(read.as_node(), check.noWant)).as_node()
+        cast = syntax.node(receiver).Type()
+    }
+    if !v.is_nil() {
+        c.assignedNested(v, v.Type())
+        c.assignChecked(s, v.Type())
+    }
+    if check.builtinOperand(t) && !check.classBound(t) && !c.has_operator_extension(t, check.operator_function(s.Op()), s.Value()) {
+        c.assign_builtin_operation(s, AssignedTarget { t: t, ..target })
+        if !v.is_nil() { c.reset(arena.Row.of([v])) }
+        return
+    }
+    // `x += v` may call `x.plusAssign(v)`, also for a `val` or a `var` whose setter can't be seen here, and on a built-in type with such an extension.
+    let dropped = syntax.ErrorPtr {}
+    if !target.is_mutable && c.errs().len() == first + 1 {
+        let error = c.errs().at(first)
+        if error.Msg().is("val cannot be reassigned") || rt.Str.has_prefix(error.Msg(), rt.text("cannot assign to ")) {
+            dropped = error
+            c.set_errs(c.errs().sub(0, first))
+        }
+    }
+    // What `x = x.plus(v)` assigns to: the declared type of a local
+    let want = if v.is_nil() { t } else { v.Type() }
+    if !c.compoundOp(s, t, want, target.is_mutable, receiver, cast, dropped) && !v.is_nil() { c.reset(arena.Row.of([v])) }
+}
+
+/// Whether an operator extension like `plusAssign` is in scope, which a receiver of an error type fits like any other.
+priv fn CheckerPtr.has_operator_for_errors(c: check.CheckerPtr, s: syntax.AssignPtr) -> bool needs { rt.Go } {
+    let probe = syntax.CallPtr.new_(syntax.Call { Args: arena.Row.of<syntax.Node>([s.Value()]) })
+    c.extCalleesFor(check.operator_function(s.Op()), types.NothingType, probe).any_match({ callee => callee.f.Operator() && callee.f.Params().len() == 1 })
+}
+
+/// Whether a value of the built-in type `t` has an operator extension `name` that may take the argument `value`, such as `Any.plusAssign` for an Int.
+priv fn CheckerPtr.has_operator_extension(c: check.CheckerPtr, t: types.Type, name: rt.Str, value: syntax.Node) -> bool needs { rt.Go } {
+    let receiver = t.Flex()
+    if receiver.K == types.Invalid || receiver.K == types.Nothing || receiver.IsParam() { return false }
+    let probe = syntax.CallPtr.new_(syntax.Call { Args: arena.Row.of([value]) })
+    c.extCalleesFor(name, receiver, probe).any_match({ callee => callee.f.Operator() && c.recvTakes(receiver, callee.f.Recv()) && c.mayTake(callee.f, probe) })
+}
+
+/// Whether `x op= v` is `x = x op v` that reads x with the type `cast` that a smart cast gives it and narrows it to the result's: for an `Int?` that is known to be an Int, for a
+/// `String?`, whose `+` is `String?.plus`, and for an `Int?` with an operator extension `Int?.plus`. As in K2 also for `x += v` on a local that is known to be null, whose `+` is
+/// null's `String?.plus`: a String, which an `x: Int?` doesn't take.
+priv fn CheckerPtr.assigns_smart_cast(c: check.CheckerPtr, s: syntax.AssignPtr, v: types.VarSymPtr, t: types.Type, cast: types.Type) -> bool needs { rt.Go } {
+    if !check.builtinOperand(cast) || check.classBound(cast) { return false }
+    if !types.Type.same(cast, t) { return true }
+    let is_plus = s.Op() == syntax.PLUS_EQ
+    if is_plus && types.MayBeNull(cast) && !cast.P && types.Type.same(cast.NonNull(), types.StringType) { return true }
+    if check.builtinNullable(cast) && !c.has_operator_extension(t, check.operator_function(s.Op()), s.Value()) {
+        if c.has_operator_extension(cast, check.operator_function(check.arithOf(s.Op())), s.Value()) { return true }
+    }
+    is_plus && !v.is_nil() && c.knownNull(s.Target())
+}
+
+/// Checks `x op= v` as `x = x op v`. `first` is the number of the first error of its target.
+priv fn CheckerPtr.assign_through_smart_cast(c: check.CheckerPtr, s: syntax.AssignPtr, v: types.VarSymPtr, t: types.Type, first: i64) needs { rt.Go } {
+    let (statements, _) = c.reassign(s.P(), s.Target(), t, { read => operation_of(s, read) })
+    s.set_Stmts(statements)
+    if v.is_nil() { return }
+    let now = c.r#scope().narrowed(v)
+    c.assignChecked(s, now)
+    // A loop around it may have kept a smart cast of v for its whole body.
+    if c.loopKept().find(v) is .Some(kept) && c.errs().len() == first && !types.Type.same(now, kept) {
+        c.refuse_operator(s.P(), .KeptByLoop, [c.shown(kept), v.Name().to_str(), c.shown(now)])
+    }
+}
+
+/// Checks `x op= v` for an x of a built-in type, which is `x = x op v`: the result must be of x's type.
+priv fn CheckerPtr.assign_builtin_operation(c: check.CheckerPtr, s: syntax.AssignPtr, target: AssignedTarget) needs { rt.Go } {
+    let t = target.t
+    let name = check.operator_function(s.Op())
+    let operator = check.arithOf(s.Op())
+    if c.opProperty(s.Target(), t, name, arena.Row.of<syntax.Node>([s.Value()])) {
+        // An extension property `plusAssign` of a function type isn't an operator, though `x.plusAssign(v)` invokes it.
+        if target.is_mutable {
+            c.refuse_operator(s.P(), .Ambiguous, [name.to_str(), check.operator_function(operator).to_str()])
+        } else { c.refuse_operator(s.P(), .CallsProperty, [name.to_str()]) }
+        return
+    }
+    if !target.is_variable {
+        c.refuse_target(syntax.node(s.Target()).Pos(), .VariableExpected)
+        return
+    }
+    s.set_OpType(t)
+    let left = t.Flex()
+    let checked = if types.IsPrimitiveKind(left.K) { c.numberOperand(s.Value(), check.callOf(s.Value(), left)) } else { c.value(s.Value(), check.noWant) }
+    // `counter += i` for an `i: T` with `T : Int`
+    let (value, right) = check.builtinBound(s.Value(), checked.Flex())
+    s.set_Value(value)
+    if t.K == types.Invalid || right.K == types.Invalid { return }
+    if s.Op() == syntax.PLUS_EQ && types.Type.same(left, types.StringType) {
+        s.set_OpType(types.StringType)
+        return
+    }
+    let (operand, result, is_applicable) = check.arith(operator, left, right)
+    if !is_applicable {
+        // `x += todo()` is dead code. Not for a target of type Nothing, a property whose setter is projected out: that assignment is an error.
+        if c.ambiguousOperand(operator, left, s.Value(), right, s.P()) || check.never(right) && !check.never(left) { return }
+        c.refuse_operator(s.P(), .NoneFitsBoth, [syntax.Kind_String(s.Op()).to_str(), c.shown(t), c.shown(right)])
+    } else if !types.Type.same(result, left) {
+        c.refuse_operator(syntax.node(s.Value()).Pos(), .WrongType, [c.shown(result), c.shown(t)])
+    } else { s.set_OpType(operand) }
+}
+
+/// The arithmetic operator of a compound assignment
+pub fn arithOf(op: u8) -> u8 {
+    match op {
+        syntax.PLUS_EQ => syntax.PLUS
+        syntax.MINUS_EQ => syntax.MINUS
+        syntax.STAR_EQ => syntax.STAR
+        syntax.SLASH_EQ => syntax.SLASH
+        _ => syntax.PERCENT
+    }
+}
+
+/// The type that a smart cast gives the variable `x` of `x++` or `x op= v`, which is declared as a `t`, or `t`.
+fn CheckerPtr.targetCast(c: check.CheckerPtr, x: syntax.Node, t: types.Type) -> types.Type needs { rt.Go } {
+    let (narrow, is_known) = c.narrowKeyOf(x)
+    let cast = narrow.t
+    if !is_known || types.Type.same(cast, t) || cast.K == types.Invalid || cast.K == types.Null || cast.K == types.Nothing || !c.subtype(cast, t) { t } else { cast }
+}
+
+/// Whether a smart cast knows that `x` is null, as after `x = null`.
+pub fn CheckerPtr.knownNull(c: check.CheckerPtr, x: syntax.Node) -> bool needs { rt.Go } {
+    let (narrow, is_known) = c.narrowKeyOf(x)
+    is_known && narrow.t.K == types.Null
+}

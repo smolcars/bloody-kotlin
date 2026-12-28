@@ -1,0 +1,411 @@
+/// What an assignment, `++` or `--` writes: which variable its target names, what type that takes and whether it can be written
+namespace check
+
+/// Replaces the target at `place`, which the assignment or `++` in `around` writes, by the member that it stands for if it is a simple name of one.
+fn CheckerPtr.resolve_target_name(c: check.CheckerPtr, around: syntax.Node, place: rt.Ptr<syntax.Node>) needs { rt.Go } {
+    c.noteWrittenTarget(around, place.get())
+    c.rewrite(place, c.object_target(c.static_target(c.this_target(c.importTarget(c.recvTarget(place.get()))))))
+}
+
+/// `Obj.x` for a name `x` that is no variable or property of `this` but a property of an object in scope, such as a companion's.
+priv fn CheckerPtr.object_target(c: check.CheckerPtr, x: syntax.Node) -> syntax.Node needs { rt.Go } {
+    let .Ident(name) = syntax.node(x) else { return x }
+    if !c.objectHasProp(name.Name()) { return x }
+    let (_, _, _, is_variable) = c.lookupVar(name.Name())
+    if is_variable { return x }
+    let (_, is_member) = c.objectMember(name)
+    if is_member { name.Member().as_node() } else { x }
+}
+
+/// `C.x` for a name `x` that is no variable or property of `this` but a property of a companion block of a class around it, a companion extension property in scope, or a static
+/// field that the class inherits from a Java class. They come before the properties of a companion object.
+priv fn CheckerPtr.static_target(c: check.CheckerPtr, x: syntax.Node) -> syntax.Node needs { rt.Go } {
+    let .Ident(name) = syntax.node(x) else { return x }
+    if !name.Member().is_nil() { return x }
+    let (v, _, _, is_variable) = c.lookupVar(name.Name())
+    if is_variable && v.Kind() != types.Global { return x }
+    let errors = c.errs().len()
+    let warnings = c.warns().len()
+    let probe = syntax.IdentPtr.new_(name.get_())
+    let is_static = !is_variable && c.is_in_companion_block(probe) || c.is_inherited_static(probe)
+    c.set_errs(c.errs().sub(0, errors))
+    c.set_warns(c.warns().sub(0, warnings))
+    if is_static && !probe.Member().is_nil() { probe.Member().as_node() } else { x }
+}
+
+/// Whether `name` is a property of a companion block or a companion extension property, which it then gets as its member.
+priv fn CheckerPtr.is_in_companion_block(c: check.CheckerPtr, name: syntax.IdentPtr) -> bool needs { rt.Go } {
+    let (_, is_in_block) = c.blockProp(name)
+    if is_in_block { return true }
+    let (_, is_extension) = c.companionExtProp(name)
+    is_extension
+}
+
+/// Whether `name` is a static field that the class inherits from a Java class, which comes before a top-level property. It then gets it as its member.
+priv fn CheckerPtr.is_inherited_static(c: check.CheckerPtr, name: syntax.IdentPtr) -> bool needs { rt.Go } {
+    let (_, is_inherited) = c.inheritedStatic(name)
+    // The class may not be imported here.
+    if is_inherited && syntax.node(name.Member().X()) is .Ident(class) { class.set_Object(name.Member().Static()) }
+    is_inherited
+}
+
+/// `this.x` for a name `x` that is a Java property which the class around it inherits, `isDaemon = true` in a subclass of Thread, or an extension property of the class.
+priv fn CheckerPtr.this_target(c: check.CheckerPtr, x: syntax.Node) -> syntax.Node needs { rt.Go } {
+    let .Ident(name) = syntax.node(x) else { return x }
+    if c.cls().is_nil() { return x }
+    let (v, _, _, is_variable) = c.lookupVar(name.Name())
+    if is_variable && v.Kind() != types.Global { return x }
+    // The `this` of the class, which the receiver of a lambda doesn't hide: `z = v` in the `123.run { }` of a class Some with a `val Some.z` is `this@Some.z`, and so
+    // VAL_REASSIGNMENT in K2.
+    let this = syntax.ThisPtr.new_(syntax.This { Class: true })
+    this.set_P(name.P())
+    let member = syntax.MemberPtr.new_(syntax.Member { X: this.as_node(), Name: name.Name() })
+    member.set_P(name.P())
+    let probe = syntax.MemberPtr.new_(member.get_())
+    let (_, is_java) = c.javaProperty(probe, c.cls().This())
+    // K2 also reports the errors of one whose setter isn't visible, or that has none.
+    if is_java && (!probe.Setter().is_nil() || !probe.Getter().is_nil() && !probe.Getter().Ext()) { return member.as_node() }
+    let (narrowed, is_narrowed) = c.narrowedThis()
+    let (_, is_extension) = c.extProp(syntax.MemberPtr.new_(syntax.Member { Name: name.Name() }), if is_narrowed { narrowed } else { c.cls().This() })
+    if is_extension { member.as_node() } else { x }
+}
+
+/// Whether `x` is a name that isn't a variable but an object, or a class with a companion object.
+fn CheckerPtr.is_object_name(c: check.CheckerPtr, x: syntax.Node) -> bool needs { rt.Go } {
+    if syntax.node(x) is .Member(m) && !m.Paren() {
+        // An object named by its package, `p1.p2.Obj`
+        let package = c.qualifiedName(m.X())
+        if package.is_empty() || !c.packageName(package) || !c.lookupClass(package).is_nil() { return false }
+        let class = c.lookupClass(package.concat(rt.text(".")).concat(m.Name()))
+        return !class.is_nil() && !check.objectOf(class).is_nil()
+    }
+    let .Ident(name) = syntax.node(x) else { return false }
+    let (_, _, _, is_variable) = c.lookupVar(name.Name())
+    if is_variable { return false }
+    let class = c.lookupClass(name.Name())
+    if !class.is_nil() { return !check.objectOf(class).is_nil() }
+    // `Int`, `Int.Companion`, or `S` of a `typealias S = String`
+    !c.builtinCompanion(name.Name()).is_nil() || !c.aliasCompanion(x).is_nil()
+}
+
+fn CheckerPtr.refuse_target(c: check.CheckerPtr, at: syntax.Pos, problem: checks.WrittenTargetProblem) needs { rt.Go } { c.refuse(at, problem.error(), []) }
+
+/// The type that the target `x` takes, and whether it can be written. Reports it if not.
+fn CheckerPtr.written_target(c: check.CheckerPtr, x: syntax.Node) -> (types.Type, bool) needs { rt.Go } {
+    match syntax.node(x) {
+        .Ident(name) => c.written_name(name)
+        .Index(element) => {
+            // `a[i] += x`, `a[i]++`
+            let t = c.index(element, rt.text("get"), element.Args(), check.noWant)
+            let f = element.Call().Sym()
+            if !f.is_nil() && f.Builtin() != types.ArrayGet {
+                c.unsupported(element.P(), "compound indexed assignment", "compound assignment of an indexed element is not supported")
+                return (types.InvalidType, false)
+            }
+            (t, t.K != types.Invalid)
+        }
+        .Member(m) => c.written_member(m)
+        _ => {
+            c.refuse_target(syntax.node(x).Pos(), .VariableExpected)
+            (types.InvalidType, false)
+        }
+    }
+}
+
+priv fn CheckerPtr.written_name(c: check.CheckerPtr, x: syntax.IdentPtr) -> (types.Type, bool) needs { rt.Go } {
+    let (found, _, _, is_variable) = c.lookupVar(x.Name())
+    if !is_variable { return (c.written_other_name(x), false) }
+    // The parameter of a `var x` in the primary constructor: `x = v` assigns the property.
+    let property = check.propParam(found)
+    if !property.is_nil() { c.captureThis() }
+    let v = if property.is_nil() { found } else { property }
+    c.checkTopVar(v, x.P())
+    if v.Kind() == types.Prop && !v.Owner().is_nil() && !c.cls().is_nil() && check.isJavaClass(v.Owner()) && c.memberProp(c.cls(), x.Name()) == v { c.shadowedField(c.cls(), v, x.P()) }
+    x.set_Sym(v)
+    x.set_T(v.Type())
+    let (cast, is_cast) = c.written_through_cast_this(x.as_node(), v)
+    if is_cast { return (cast, false) }
+    if !v.Mutable() && !c.can_initialize(v) {
+        c.refuse_target(x.P(), if v.Kind() == types.BackingField { .BackingFieldOfVal } else { .ValReassigned })
+        return (v.Type(), false)
+    }
+    if c.propVisible(v) && !c.setterVisible(v) {
+        c.invisibleSetter(x.P(), v)
+        return (v.Type(), false)
+    }
+    c.companionProtectedSetter(v, x.P())
+    let t = c.ownPropType(v)
+    x.set_T(t)
+    (t, true)
+}
+
+/// Reports a name that isn't one of a variable. Returns the type that a value assigned to it is checked against.
+priv fn CheckerPtr.written_other_name(c: check.CheckerPtr, x: syntax.IdentPtr) -> types.Type needs { rt.Go } {
+    let name = x.Name()
+    if !c.lookupTypeParam(name).is_nil() {
+        c.refuse(x.P(), checks.WrittenTargetProblem.TypeParameter.error(), [name.to_str()])
+        c.refuse_target(x.P(), .VariableExpected)
+        return types.InvalidType
+    }
+    let class = c.findClass(name)
+    if c.packageName(name) {
+        c.refuse_target(x.P(), .Package)
+        c.refuse_target(x.P(), .VariableExpected)
+        return c.type_of_qualifier(types.ClassSymPtr {})
+    }
+    if !class.is_nil() && (!check.objectOf(class).is_nil() || c.plainAssign()) {
+        // An object, `AAA++`, or a class that is assigned. An operator on a class, `C += v`, is unresolved.
+        let object = check.objectOf(class)
+        if object.is_nil() { c.refuse(x.P(), checks.WrittenTargetProblem.NoCompanion.error(), [name.to_str()]) }
+        c.refuse_target(x.P(), .VariableExpected)
+        return c.type_of_qualifier(object)
+    }
+    // `Char = v`: `Char` is the object `Char.Companion`.
+    let builtin = c.builtinCompanion(name)
+    let companion = if builtin.is_nil() { c.aliasCompanion(x.as_node()) } else { builtin }
+    if !companion.is_nil() {
+        c.refuse_target(x.P(), .VariableExpected)
+        return c.type_of_qualifier(companion)
+    }
+    if !c.invisibleThisProp(x) { c.refuse(x.P(), checks.WrittenTargetProblem.Unresolved.error(), [name.to_str()]) }
+    types.InvalidType
+}
+
+/// The type that K2 checks a value against which is assigned to a qualifier, though that isn't a variable: that of an `object`, or Unit for a package or a class without a
+/// companion, so that null doesn't fit either. Invalid for what isn't a plain assignment.
+priv fn CheckerPtr.type_of_qualifier(c: check.CheckerPtr, object: types.ClassSymPtr) -> types.Type needs { rt.Go } {
+    if !c.plainAssign() { types.InvalidType } else if object.is_nil() { types.UnitType } else { object.This() }
+}
+
+priv fn CheckerPtr.written_member(c: check.CheckerPtr, x: syntax.MemberPtr) -> (types.Type, bool) needs { rt.Go } {
+    let errors = c.errs().len()
+    if x.Safe() {
+        if x.Paren() || syntax.InParens(x.as_node()) {
+            // A safe call in parentheses, `(a?.b) = v`, is a value, not a variable, as kotlinc says.
+            let _ = c.expr(x.as_node(), check.noWant)
+            c.refuse_target(x.P(), .VariableExpected)
+        } else {
+            // Others were already rewritten.
+            c.unsupported(x.P(), "safe-call assignment", "safe-call assignment is not supported")
+        }
+        return (types.InvalidType, false)
+    }
+    // See `propBound`.
+    c.set_varTarget(x)
+    c.set_assignTarget(x)
+    let t = c.member(x)
+    c.set_assignTarget(syntax.MemberPtr {})
+    let (called, is_function) = c.written_function(x, t, errors)
+    if is_function { return (called, false) }
+    x.set_T(t)
+    c.dslTarget(x)
+    if !x.Getter().is_nil() && x.Setter().is_nil() { x.set_Setter(x.Getter().ExtSetter()) }
+    if !x.Field().is_nil() { return c.written_field(x, t) }
+    if !x.Getter().is_nil() { return c.written_by_setter(x, t) }
+    if x.Prop().is_nil() { return (c.written_no_property(x, t, errors), false) }
+    c.written_property(x, t)
+}
+
+/// Whether the plain assignment to `x`, which was read as of type `t` with the errors from number `first` on, names a function of its receiver and no property, and the type of its
+/// call. K2 resolves it as the call `x.f()` that it reads as, with the errors of that, reports that a variable is expected and checks the value against the call's type.
+priv fn CheckerPtr.written_function(c: check.CheckerPtr, x: syntax.MemberPtr, t: types.Type, first: i64) -> (types.Type, bool) needs { rt.Go } {
+    let none = (types.InvalidType, false)
+    if !c.plainAssign() || t.K != types.Invalid || !x.Prop().is_nil() || !x.Getter().is_nil() || !x.Field().is_nil() || c.errs().len() != first + 1 { return none }
+    let error = c.errs().at(first)
+    if !syntax.Pos.same(error.Pos(), x.P()) || !error.Name().is("UNRESOLVED_REFERENCE") && !error.Name().is("UNSAFE_CALL") { return none }
+    let receiver = syntax.node(x.X()).Type()
+    if receiver.K == types.Invalid || !c.classRef(x.X()).is_nil() || !c.hasNamedFun(receiver.NonNull(), x.Name()) { return none }
+    c.set_errs(c.errs().sub(0, first))
+    let called = c.callWithoutArgs(x)
+    c.refuse_target(x.P(), .VariableExpected)
+    (called, true)
+}
+
+/// What a field of type `t` takes.
+priv fn CheckerPtr.written_field(c: check.CheckerPtr, x: syntax.MemberPtr, t: types.Type) -> (types.Type, bool) needs { rt.Go } {
+    let field = x.Field()
+    if field.Constant() is .Some(_) || !field.Mutable() {
+        c.refuse_target(x.P(), .ValReassigned)
+        return (t, false)
+    }
+    // Through a projected receiver it takes another type than it gives, like a property.
+    let receiver = syntax.node(x.X()).Type()
+    if field.Owner().is_nil() || receiver.K != types.Class || receiver.A.is_nil() { return (t, true) }
+    (types.Subst_ApplyIn(c.memberSubst(receiver.NonNull(), field.Owner()), field.Type()), true)
+}
+
+/// What the setter of an extension property or of a Java property takes that a getter gives as a `t`.
+priv fn CheckerPtr.written_by_setter(c: check.CheckerPtr, x: syntax.MemberPtr, t: types.Type) -> (types.Type, bool) needs { rt.Go } {
+    let getter = x.Getter()
+    let setter = x.Setter()
+    if setter.is_nil() {
+        let (owner, visibility) = c.hiddenSetter(x)
+        if !owner.is_nil() {
+            c.refuse(x.P(), checks.WrittenTargetProblem.HiddenSetterOf.error(), [x.Name().to_str(), visibility.to_str(), owner.DisplayName().to_str()])
+        } else if !check.missingAccessor(getter) { c.refuse_target(x.P(), .ValReassigned) }
+        return (t, false)
+    }
+    if !c.javaSetterVisible(setter, x.X()) {
+        let visibility = check.visibilityOf(check.memberVisibility(setter), setter.Owner())
+        c.refuse(x.P(), checks.WrittenTargetProblem.HiddenSetter.error(), [x.Name().to_str(), visibility.to_str()])
+        return (t, false)
+    }
+    let receiver = syntax.node(x.X()).Type()
+    if setter.Ext() || setter.Owner().is_nil() || receiver.K != types.Class { return (if c.is_setter_projected_out(x) { types.NothingType } else { t.Flex() }, true) }
+    // A Kotlin override of a Java getter gives the property its type, which the value must fit too: as in K2, a String one with Java's `setSomething(Object)` takes no 1. So does
+    // a Java override with a narrower type.
+    if is_kotlin_getter(getter) || getter.Owner() != setter.Owner() && !check.sameJavaType(setter, getter) { return (t, true) }
+    // The parameter of a Java setter: a List where the getter gives a MutableList. Through a projected receiver it is Nothing if its argument is projected out, like that of a
+    // property, and its captured type, as K2 calls the setter, if a star or an `in` projection replaces an invariant argument: `setWrapper(Wrapper<E>)` of a
+    // `Container<in String>` takes no `Wrapper<Any>`.
+    let declared = setter.Params().at(0).Type()
+    let taken = types.Subst_ApplyParam(c.memberSubst(receiver.NonNull(), setter.Owner()), declared)
+    // A `T!` that is Unit takes null, as `Unit?` does, unless the getter's `@NotNull T`, which gives the property its type, doesn't.
+    if getter.Ret_N() { taken = c.unitResult(declared, taken) }
+    // The getter gives the property its type: null is a `String!`, though the setter wants a `@NotNull String`.
+    let is_flexible = getter.Ret_P() && !taken.P && !taken.N && taken.K != types.Nothing && taken.K != types.Unit
+    (if is_flexible { types.Type { N: true, P: true, ..taken } } else { taken }, true)
+}
+
+/// Whether the getter of a synthetic property is a Kotlin function of the program.
+priv fn is_kotlin_getter(getter: types.FunSymPtr) -> bool needs { rt.Go } { syntax.node(getter.Decl()) is .FunDecl(_) && !getter.Owner().is_nil() && !check.isJavaClass(getter.Owner()) }
+
+/// Whether the value of a generic extension property is of a type parameter that its receiver projects out, which only Nothing is of: `list.p = v` for a
+/// `var <T> MutableList<T>.p: T` and a `MutableList<out Any>`.
+priv fn CheckerPtr.is_setter_projected_out(c: check.CheckerPtr, x: syntax.MemberPtr) -> bool needs { rt.Go } {
+    let getter = x.Getter()
+    if getter.TypeParams().len() == 0 || getter.Ret_K() != types.TypeParam || getter.Recv_K() != types.Class || getter.Recv_A().is_nil() { return false }
+    let (receiver, is_subtype) = c.asSuper(syntax.node(x.X()).Type().NonNull(), getter.Recv_C())
+    if !is_subtype || receiver.A.is_nil() || types.ArgsPtr.Len(receiver.A) != getter.Recv_A().Len() { return false }
+    let declared = getter.Recv_A().List()
+    for i in 0..declared.len() {
+        let argument = declared.at(i)
+        if argument.V != types.Inv || argument.T.K != types.TypeParam || types.Type.Param(argument.T) != getter.Ret().Param() { continue }
+        let variance = types.ArgsPtr.Get(receiver.A, i).V
+        if variance == types.Out || variance == types.Star { return true }
+    }
+    false
+}
+
+/// Names the mismatch of an assignment to an extension property whose setter takes Nothing because of its receiver's projection as K2 does, at the property:
+/// `y.proxyT = 5` of a `Y<out Number>` and a `var <T> Y<T>.proxyT`. The errors of the assignment are those from number `first` on.
+fn CheckerPtr.rename_projected_setter(c: check.CheckerPtr, x: syntax.MemberPtr, first: i64) needs { rt.Go } {
+    if x.Getter().is_nil() || x.X().is_nil() || syntax.node(x.X()).Type().K == types.Invalid || !c.is_setter_projected_out(x) { return }
+    let (name, text) = checks.WrittenTargetProblem.ProjectedSetter.error()
+    for i in first..c.errs().len() {
+        let error = c.errs().at(i)
+        if !error.Name().is("ASSIGNMENT_TYPE_MISMATCH") { continue }
+        error.set_Name(rt.Str.of(name))
+        error.set_Pos(x.P())
+        error.set_Msg(rt.Str.of(filled(text, [x.Name().to_str()])))
+    }
+}
+
+/// Reports a member that isn't a property, read as of type `t` with the errors from number `first` on. Returns the type that a value assigned to it is checked against.
+priv fn CheckerPtr.written_no_property(c: check.CheckerPtr, x: syntax.MemberPtr, t: types.Type, first: i64) -> types.Type needs { rt.Go } {
+    let object = check.namesObject(x.as_node())
+    if t.K != types.Invalid {
+        // A built-in `val`, `s.length = 2`, is one that is reassigned, as in K2.
+        if x.Builtin() != 0 && object.is_nil() {
+            c.refuse_target(x.P(), .ValReassigned)
+            return t
+        }
+        c.refuse_target(x.P(), .VariableExpected)
+        return c.type_of_qualifier(object)
+    }
+    if c.errs().len() != first + 1 || !syntax.Pos.same(c.errs().at(first).Pos(), x.P()) { return types.InvalidType }
+    let error = c.errs().at(first).Name()
+    if error.is("UNRESOLVED_REFERENCE") {
+        // A static field that is deprecated with level HIDDEN: K2 finds it, but doesn't take it as a variable either.
+        let class = c.classRef(x.X())
+        if !class.is_nil() && class.HiddenStaticFields().get(x.Name()) { c.refuse_target(x.P(), .VariableExpected) }
+    } else if error.is("NO_COMPANION_OBJECT") || error.is("EXPRESSION_EXPECTED_PACKAGE_FOUND") {
+        // `p.C = v` of a class without a companion or a package
+        c.refuse_target(x.P(), .VariableExpected)
+        return c.type_of_qualifier(types.ClassSymPtr {})
+    }
+    types.InvalidType
+}
+
+/// What a property takes that is read as of type `t`.
+priv fn CheckerPtr.written_property(c: check.CheckerPtr, x: syntax.MemberPtr, t: types.Type) -> (types.Type, bool) needs { rt.Go } {
+    let property = x.Prop()
+    if syntax.node(x.X()) is .This(this) && this.Recv().is_nil() && this.Label().is_empty() {
+        let (cast, is_cast) = c.written_through_cast_this(x.as_node(), property)
+        if is_cast { return (cast, false) }
+    }
+    if !property.Mutable() && !(check.ownThis(x.X()) && c.can_initialize(property)) {
+        c.refuse_target(x.P(), c.problem_of_val(x))
+        return (t, false)
+    }
+    let is_protected_elsewhere = !check.protectedMember(property) && property.Kind() == types.Prop && check.setterVis(property) == syntax.Protected && !c.protectedSetterVia(property, x.X())
+    if c.propVisible(property) && !c.setterVisible(property) || is_protected_elsewhere {
+        c.invisibleSetter(x.P(), property)
+        return (t, false)
+    }
+    if !property.Owner().is_nil() && check.namesObject(x.X()) == property.Owner() { c.companionProtectedSetter(property, x.P()) }
+    // Through a projected receiver it takes another type than it gives: Nothing for a `Box<out T>`.
+    let receiver = syntax.node(x.X()).Type()
+    if receiver.K != types.Class || receiver.A.is_nil() { return (t, true) }
+    (c.unitResult(property.Type(), types.Subst_ApplyIn(c.memberSubst(receiver.NonNull(), property.Owner()), property.Type())), true)
+}
+
+/// What is wrong with assigning the `val` that `x` names. kotlinc treats the initializers of an object expression or a local class in the constructor's code of the `val`'s class as
+/// a lambda that runs there, and names an assignment in them differently: the object is created once, the local class may be more than once.
+priv fn CheckerPtr.problem_of_val(c: check.CheckerPtr, x: syntax.MemberPtr) -> checks.WrittenTargetProblem needs { rt.Go } {
+    let v = x.Prop()
+    if !(syntax.node(x.X()) is .This(_)) || v.Kind() != types.Prop || !v.Deferred() || !c.init() || c.cls().is_nil() { return .ValReassigned }
+    let context = c.anon().get(c.cls())
+    if context.is_nil() || context.initOf().is_nil() || context.initOf() != v.Owner() { return .ValReassigned }
+    if c.cls().Anonymous() { .CapturedByObject } else { .CapturedByClass }
+}
+
+/// Whether a `val` that is declared without a value can be assigned here, for the first time: a local anywhere, a property in the code of the constructor of its class. That it's
+/// assigned only once is checked later.
+priv fn CheckerPtr.can_initialize(c: check.CheckerPtr, v: types.VarSymPtr) -> bool needs { rt.Go } {
+    if !v.Deferred() { return false }
+    match v.Kind() {
+        types.Local => true
+        // In the initializers of the properties of its file, which run when the class of the file is initialized.
+        types.Global => c.fileInit() && c.file().Decls().any_match({ d => d == v.Decl() })
+        types.Prop => c.init() && v.Owner() == c.cls()
+        _ => false
+    }
+}
+
+/// The declared type of a variable that a simple name reads or assigns. A property of a supertype is of the type that this class has it with: a `String?` for the `var v: T?` of a
+/// `B<String>`.
+pub fn CheckerPtr.ownPropType(c: check.CheckerPtr, v: types.VarSymPtr) -> types.Type needs { rt.Go } {
+    if v.Kind() != types.Prop || v.Owner().is_nil() || c.cls().is_nil() || v.Owner() == c.cls() { return v.Type() }
+    types.Subst_Apply(c.memberSubst(c.cls().This(), v.Owner()), v.Type())
+}
+
+/// Whether `target` assigns the `val` `p` in the code of its class's constructor while `this` is smart cast to a subclass that has it with another type: `this as Derived` in a
+/// `Base<T>`, for a `Derived : Base<String>`. As in kotlinc, the target is then the property that overrides both, of type `String & T`, a `val` that can't be assigned and doesn't
+/// initialize `p`. Reports it and returns that type.
+priv fn CheckerPtr.written_through_cast_this(c: check.CheckerPtr, target: syntax.Node, p: types.VarSymPtr) -> (types.Type, bool) needs { rt.Go } {
+    if p.Mutable() || p.Kind() != types.Prop || !c.can_initialize(p) { return (types.InvalidType, false) }
+    let .Some(t) = c.property_type_of_cast_this(p) else { return (types.InvalidType, false) }
+    if c.castThisAssigns().is_nil() { c.set_castThisAssigns(arena.Table.new<syntax.Node, bool>()) }
+    c.castThisAssigns().set(target, true)
+    c.refuse_target(syntax.node(target).Pos(), .ValReassigned)
+    (t, true)
+}
+
+/// The intersection of the types that `p` has in the types that `this` is smart cast to, if they differ.
+priv fn CheckerPtr.property_type_of_cast_this(c: check.CheckerPtr, p: types.VarSymPtr) -> Option<types.Type> needs { rt.Go } {
+    let (this, is_narrowed) = c.narrowedThis()
+    if !is_narrowed || p.Owner().is_nil() || !this.IsIntersection() { return .None }
+    let found = arena.Row<types.Type> {}
+    let parts = this.Param().Bounds()
+    for i in 0..parts.len() {
+        let part = parts.at(i).NonNull()
+        if part.K != types.Class || !c.isSubclass(part, p.Owner()) { continue }
+        let t = types.Subst_Apply(c.memberSubst(part, p.Owner()), p.Type())
+        if t.K == types.Invalid { return .None }
+        if !found.any_match({ other => c.sameType(t, other) }) { found.push(t) }
+    }
+    if found.len() < 2 { return .None }
+    let all = c.intersect(found)
+    if all.K == types.Invalid { .None } else { .Some(all) }
+}

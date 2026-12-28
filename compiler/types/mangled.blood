@@ -1,0 +1,167 @@
+/// The JVM names of functions and accessors that take or return values of value classes. As in kotlinc, a hash of the types follows a hyphen.
+namespace types
+
+/// The JVM name of a function of the program: its name, and a hash of its parameters' types if any mangles, or of its result too if it is a
+/// member that returns a value class. A member of a value class without such a hash has the suffix -impl: it is a static method that takes the
+/// instance first.
+pub fn mangledName(f: types.FunSymPtr) -> rt.Str needs { arena.Memory } {
+    // A composable getter keeps its name, as with kotlinc's plugin.
+    let is_plain = !f.ComposableGetter()
+    // An object's @JvmStatic function is a member too.
+    let is_member = !f.Owner().is_nil()
+    let has_result = is_plain && is_member && types.IsValue(types.HeldAs(f.Ret()))
+    let has_receiver = is_plain && (f.Ext() && types.Mangles(f.Recv()) || any_mangles(f.Contexts()))
+    if has_result || has_receiver || any_mangles(f.Params()) { return hashed(f.Name(), types_in_hash(f), if has_result { .Some(f.Ret()) } else { .None }) }
+    if is_plain && is_member && f.Owner().Value() { f.Name().concat(rt.text("-impl")) } else { f.Name() }
+}
+
+/// The types that a function's hash has, in their order.
+priv fn types_in_hash(f: types.FunSymPtr) -> Vec<types.Type> needs { arena.Memory } {
+    let all = types_of(f.Contexts())
+    if f.Ext() { all.push(f.Recv()) }
+    for p in f.Params().view() { all.push(if types.TakesMasks(f) && types.NullDefault(p) { p.Type().Nullable() } else { p.Type() }) }
+    // The continuation.
+    if f.Suspend() { all.push(types.AnyType) }
+    // The Composer, the change flags and the masks of the omitted arguments, as with kotlinc's Compose plugin.
+    if f.Composable() { for _ in 0..1 + f.Changed() + f.Defaults() { all.push(types.AnyType) } }
+    all
+}
+
+priv fn types_of(params: arena.Row<types.VarSymPtr>) -> Vec<types.Type> needs { arena.Memory } { [p.Type() for p in params.view()] }
+
+priv fn any_mangles(params: arena.Row<types.VarSymPtr>) -> bool needs { arena.Memory } { params.any_match({ p => types.Mangles(p.Type()) }) }
+
+/// Whether a parameter of the type gives a function a mangled name: as with kotlinc, one of a value class other than kotlin.Result, or of a
+/// type parameter bounded by one.
+pub fn Mangles(t: types.Type) -> bool needs { arena.Memory } {
+    let held = types.HeldAs(t)
+    types.IsValue(held) && !held.C.KotlinName().is("kotlin/Result")
+}
+
+priv fn hashed(name: rt.Str, params: [types.Type], result: Option<types.Type>) -> rt.Str needs { arena.Memory } {
+    rt.Str.concat3(name, rt.text("-"), rt.Str.of(types.name_hash(params, result)))
+}
+
+/// The hash for a function's parameters, an extension's receiver first, and for its result if it counts. It is the first 5 bytes of the MD5 of
+/// the types, in Base64: each value class as L<qualified name>; with ? if nullable, the others as _, then the result after a colon.
+pub fn name_hash(params: [types.Type], result: Option<types.Type>) -> str needs { arena.Memory } {
+    let text: Vec<u8> = []
+    for t in params { push_type(mut text, t) }
+    if result is .Some(t) {
+        text.push(':')
+        push_type(mut text, t)
+    }
+    std.text.from_utf8_lossy(name_suffix(std.crypto.md5(text)))
+}
+
+/// The first five bytes of the hash as seven characters of Base64 for URLs. The last one has two zero bits at its end.
+priv fn name_suffix(hash: [u8; 16]) -> [u8; 7] {
+    let alphabet: [u8] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    let value = 0u64
+    for i in 0u64..5 { value = (value << 8) | hash[i].to_u64() }
+    value <<= 2
+    let out: [u8; 7] = [0; 7]
+    for i in 0u64..7 { out[i] = alphabet[(value >> (36 - 6 * i)) & 63] }
+    out
+}
+
+test "Kotlin method names use seven URL-safe Base64 characters" {
+    assert name_suffix([0; 16]) == b"AAAAAAA" && name_suffix([255; 16]) == b"______8"
+    let input: [u8; 16] = [251, 255, 239, 251, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    assert name_suffix(input) == b"-__v-_8"
+    input[5] = 255
+    input[15] = 255
+    assert name_suffix(input) == b"-__v-_8"
+    assert name_suffix(['f', 'o', 'o', 'b', 'a', 'r', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]) == b"Zm9vYmE"
+}
+
+priv fn push_type(mut text: Vec<u8>, t: types.Type) needs { arena.Memory } {
+    let held = types.HeldAs(t)
+    if !types.IsValue(held) {
+        text.push('_')
+        return
+    }
+    let name = if held.C.KotlinName().is_empty() { held.C.Name() } else { held.C.KotlinName() }
+    text.push('L')
+    for byte in std.bytes.of_str(name.to_str()) { text.push(if byte == '/' || byte == '$' { '.' } else { byte }) }
+    // A T : V? is nullable, and a T & Any isn't.
+    let is_nullable = if t.K == types.TypeParam && !t.D { held.N } else { t.N }
+    if is_nullable { text.push('?') }
+    text.push(';')
+}
+
+/// The JVM name of a property's getter: for a class's property of a value class, or one with a context parameter of one, with a hash, and for a
+/// property of a value class other than its underlying one, the static method's, with -impl.
+pub fn GetterJVM(p: types.VarSymPtr) -> rt.Str needs { arena.Memory } {
+    if !p.JVMGetter().is_empty() { return p.JVMGetter() }
+    let name = types.GetterName(p.Name())
+    let owner = p.Owner()
+    if !p.Composable() {
+        let has_result = !owner.is_nil() && types.IsValue(types.HeldAs(p.Type()))
+        if has_result || any_mangles(p.Contexts()) {
+            name = hashed(name, types_of(p.Contexts()), if has_result { .Some(p.Type()) } else { .None })
+        } else if !owner.is_nil() && owner.Value() && p != owner.Underlying() {
+            name = name.concat(rt.text("-impl"))
+        }
+    }
+    name.concat(p.Module())
+}
+
+/// The JVM name of a class property's setter, which takes the property as a parameter: as for others, kotlin.Result doesn't mangle it, even if
+/// nullable.
+pub fn SetterJVM(p: types.VarSymPtr) -> rt.Str needs { arena.Memory } {
+    if !p.JVMSetter().is_empty() { return p.JVMSetter() }
+    let name = types.SetterName(p.Name())
+    if types.Mangles(p.Type()) || any_mangles(p.Contexts()) {
+        let taken = types_of(p.Contexts())
+        taken.push(p.Type())
+        name = hashed(name, taken, .None)
+    } else if !p.Owner().is_nil() && p.Owner().Value() && !p.Composable() {
+        name = name.concat(rt.text("-impl"))
+    }
+    name.concat(types.SetterSuffix(p))
+}
+
+/// What the setter's name ends with if the property or its setter is internal.
+pub fn SetterSuffix(p: types.VarSymPtr) -> rt.Str needs { arena.Memory } { if p.Module().is_empty() { p.SetterModule() } else { p.Module() } }
+
+/// The JVM name of the method that takes the masks of a composable function's omitted arguments but its parameters as they are declared: see
+/// ComposeCompat.
+pub fn CompatJVM(f: types.FunSymPtr) -> rt.Str needs { arena.Memory } {
+    let params = arena.Row.of<types.VarSymPtr>([types.VarSymPtr.new_(types.VarSym { Type: p.Type() }) for p in f.Params().view()])
+    types.FunSymPtr.new_(types.FunSym { JVMName: rt.Str {}, Params: params, ..f.get_() }).JVM()
+}
+
+/// The JVM name of the method that computes the omitted arguments of an open composable function (see FunSym.ComposeDefaults): name$default,
+/// with a hash of its parameters' types, the function's, its class, its receiver and the Composer and ints, if the function's own name has one.
+/// With `compat`, it is that of the method that takes arguments as they are declared: see ComposeCompat.
+pub fn ComposeDefaultsJVM(f: types.FunSymPtr, compat: bool) -> rt.Str needs { arena.Memory } {
+    let params = f.Params().view().to_vec()
+    params.push(types.VarSymPtr.new_(types.VarSym { Type: types.AnyType }))
+    if f.Ext() { params.push(types.VarSymPtr.new_(types.VarSym { Type: f.Recv() })) }
+    let method = types.FunSymPtr.new_(types.FunSym {
+        Name: f.Name().concat(rt.text("$$default")), Owner: f.Owner(), Params: arena.Row.of<types.VarSymPtr>(params), Ret: f.Ret(), Module: f.Module(),
+        Composable: true, Changed: f.Changed(), Defaults: types.DefaultInts(f.Params().len()),
+    })
+    if compat { types.CompatJVM(method) } else { method.JVM() }
+}
+
+/// The JVM name of a member's instance method: for a value class's member, which is a static method, that of the method that overrides a
+/// supertype's, without -impl.
+pub fn InstanceJVM(f: types.FunSymPtr) -> rt.Str needs { arena.Memory } {
+    let name = f.JVM()
+    let is_static = !f.Owner().is_nil() && f.Owner().Value() && rt.Str.eq(name, rt.Str.concat3(f.Name(), rt.text("-impl"), f.Module()))
+    if is_static { f.Name().concat(f.Module()) } else { name }
+}
+
+/// As InstanceJVM, for a property's getter.
+pub fn InstanceGetterJVM(p: types.VarSymPtr) -> rt.Str needs { arena.Memory } {
+    if is_value_member(p) && !p.Getter().is_nil() { types.InstanceJVM(p.Getter()) } else { types.GetterJVM(p) }
+}
+
+/// As InstanceJVM, for a property's setter.
+pub fn InstanceSetterJVM(p: types.VarSymPtr) -> rt.Str needs { arena.Memory } {
+    if is_value_member(p) && !p.Setter().is_nil() { types.InstanceJVM(p.Setter()) } else { types.SetterJVM(p) }
+}
+
+priv fn is_value_member(p: types.VarSymPtr) -> bool needs { arena.Memory } { !p.Owner().is_nil() && p.Owner().Value() }

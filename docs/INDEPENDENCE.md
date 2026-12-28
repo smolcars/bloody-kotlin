@@ -12,19 +12,19 @@ remain in history.
 | Command line and compile requests | [cmd/kc](../compiler/cmd/kc), [options](../compiler/options) and [driver](../compiler/driver) |
 | Syntax, types, checking and lowering | [syntax](../compiler/syntax), [types](../compiler/types), [check](../compiler/check) and [lower](../compiler/lower) |
 | Rules about declarations and constants | [checks](../compiler/checks) has the rules that don't need the shared heap. [check](../compiler/check) describes the program to them and reports what they find. |
-| Classes of libraries and Java | [library](../compiler/library) has the rules for reading them, without the shared heap: what a class of Java or of a library declares, which of it Kotlin sees, and what the annotations about null say. The files `java*.blood` in check make the symbols. |
+| Classes of libraries and Java | [library](../compiler/library) has the rules for reading them, without the shared heap: what a class of Java or of a library declares, which of it Kotlin sees, and what the annotations about null say. The files `java*.blood` and `kotlin*.blood` in check make the symbols. |
 | Type inference | [infer](../compiler/infer) replaces the inference in check step by step. Literals and branches use it. See its [design](INFERENCE.md). |
 | Compiler plugins | [plugins](../compiler/plugins) has a package for each plugin: Parcelize, Compose, serialization and Metro. A package gets plain descriptions of the program. Parcelize and Metro return Kotlin code and errors. Metro plans a graph from facts alone: it lists those that it misses, and starts again when it has them. Compose returns what to do and a list of steps, which codegen turns into instructions, and serialization does both. Files with the plugins' names in check and codegen describe the program and use the result. |
 | JVM output | [codegen](../compiler/codegen), [classfile](../compiler/classfile) and [inline](../compiler/inline), which copies inline function bodies into their callers |
-| Libraries on the class path | [classpath](../compiler/classpath) indexes JARs and the JDK. [jvm](../compiler/jvm) reads the declarations of class files, and [classfile](../compiler/classfile) hands them to the packages that still use the shared heap. [metadata](../compiler/metadata) reads and writes Kotlin metadata, and [kmeta](../compiler/kmeta) hands it to the packages that still use the shared heap. [javasrc](../compiler/javasrc) reads Java source files. |
+| Libraries on the class path | [classpath](../compiler/classpath) indexes JARs and the JDK. [jvm](../compiler/jvm) reads the declarations of class files, and [classfile](../compiler/classfile) hands them to the packages that still use the shared heap. [metadata](../compiler/metadata) reads and writes Kotlin metadata. [javasrc](../compiler/javasrc) reads Java source files. |
 | Language settings | [langfeat](../compiler/langfeat) lists language features and their versions. [mavenver](../compiler/mavenver) orders Maven versions. |
 | Syntax trees with all tokens | [psi](../compiler/psi) keeps a file as kotlinc's parser sees it. lower makes the tree for check from it. |
 | Numeric literals and diagnostics | [numeric](../compiler/numeric) spells floats as Java and kotlinc's plugins do and reads Java's hexadecimal ones. The rest is in std. [numbers](../rt/numbers) has the JVM's NaN and remainder. |
-| Formatting | [display](../compiler/display) formats arguments and keeps the causes of wrapped errors. [quoted](../rt/quoted) knows which characters are printable. |
-| Value-class method names | [types](../compiler/types/value.blood) hashes the signature and encodes five bytes of the hash. |
+| Quotes in messages | [display](../compiler/display) puts text in quotes and knows which characters are printable. |
+| Value-class method names | [types](../compiler/types/mangled.blood) hashes the signature and encodes five bytes of the hash. |
 | Unicode and text I/O | [text](../compiler/text) owns writers. [Unicode](../compiler/text/unicode) defines identifier categories, whitespace, case mapping and simple folding. [Byte operations](../rt/text.blood) work on the runtime string representation. |
 | Test selection | The [runner](../compiler/harness/runner.blood) checks literal name filters separately. |
-| Input | [Scanning](../rt/scan.blood) and [UTF-8](../rt/utf8.blood) operate on borrowed bytes. |
+| Input | [Scanning](../rt/arena/scan.blood) and [UTF-8](../rt/utf8.blood) operate on borrowed bytes. |
 | Errors | [failures](../compiler/failures) owns messages, joined errors and typed lookup. |
 | Files | [disk](../compiler/disk) reads, writes and lists files, and works on paths. It gives an error with the operation, the path and the reason. The translated tests reach it through [files](../compiler/files). |
 | Time | [Clock values](../rt/clock) keep calendar and elapsed time separate. [Durations](../rt/duration) read and print intervals. |
@@ -32,9 +32,8 @@ remain in history.
 | Host integration | [Paths](../rt/paths) and [environment snapshots](../compiler/host/environment.blood). The compiler never starts a program. The tests do, with a [small helper](../compiler/host/programs_test_.blood). |
 | Classpath archives | [archive](../compiler/archive) reads JARs and the compressed resources of JDK images. The JARs of the tests come from a [small writer](../compiler/harness/jar.blood). |
 | Server protocol | [protocol](../compiler/protocol) reads and writes JSON lines. |
-| Values of a type known only while running | [inspect](../compiler/inspect) reads the shared type tables. Printing and the tests use it. |
 | Profiles | [profile](../compiler/profile) writes CPU and memory profiles. |
-| Shared tables | [typeid](../compiler/typeid) names the type tags. [gen](../compiler/gen) holds startup data and maps callback numbers and interface methods to functions. |
+| Leftovers of the translation | [typeid](../compiler/typeid) numbers the kinds of errors. [gen](../compiler/gen) starts the packages and maps the numbers of the tests' callbacks to functions. |
 | Memory and host operations | [rt](../rt) implements handles, threads, strings, maps and slices. |
 | Package tests and Kotlin harness | Tests live beside the package they exercise. [cmd/unittest](../compiler/cmd/unittest) selects a package. The [runner](../compiler/harness) executes it. [kotlin_suites.py](../tools/kotlin_suites.py) runs Kotlin's own test data, which [kotlin_tests.py](../tools/kotlin_tests.py) reads. |
 
@@ -43,8 +42,7 @@ per-target stage under the work folder so incremental builds reuse Blood's
 cache (`--clean` rebuilds from a fresh stage). Only [the entry point](../compiler/entry.blood) changes for the
 [verification target](../tools/verification/entry.blood). The CLI initializes
 production packages. The test executable can also initialize test code.
-Both builds include shared static data and dispatch tables. Source paths,
-file contents, Blood version, build script, entry point, Gradle hook and
+Source paths, file contents, Blood version, build script, entry point, Gradle hook and
 executable are covered by the build records in `bin` under the work folder.
 The checks reject a stale executable. Rebuild both after a compiler edit.
 
@@ -52,10 +50,7 @@ An internal compiler error names the file that the compiler worked on. With
 `KC_PANIC` set, one in the code generator also lists the functions it happened
 in. Their names come from the executable's symbols, so the build keeps those. Callback
 numbers restart for each signature, so the same number means different functions
-in different dispatchers. Removing a type or callback leaves a gap and the
-numbers and offsets of the rest stay the same. The
-[type table](../compiler/gen/data.blood) describes each layout. Keep
-both in step when changing a type. To find code without callers, run
+in different dispatchers. Removing one leaves a gap. To find code without callers, run
 `blood show --callers` and start from both entry points. A function
 used only by the tests looks unused from the CLI.
 A function can allocate or call other code while holding references, so
@@ -80,7 +75,8 @@ leave it out of the [named case registry](../compiler/harness/cases.blood).
 The registry selects entries for a package and maps each case to a direct
 call. The verifier owns the root report and shard counter. Child reports
 share the session, keep their own cleanup stacks and run on workers.
-Nested callbacks and fuzz signatures still use the shared dispatch tables.
+Nested cases, work on other threads and cleanups are values of enums. Only the driver's tests still use
+the shared dispatch tables.
 
 ## Verification
 
@@ -141,8 +137,8 @@ python3 tools/compare_packages.py
 
 [CI](../.github/workflows/ci.yml) runs these for every pull request and fails on any difference from the
 baseline. A change that makes a report better also has to update the report.
-A pull request into a branch `proof/...` only gets the job `check`. Such a branch collects several pull
-requests, and the one that tests it against `main` runs everything.
+A pull request into a branch `proof/...` gets the jobs `check` and `packages`, but not the long one, `programs`.
+Such a branch collects several pull requests, and the one that tests it against `main` runs everything.
 A draft runs nothing until it's marked as ready, and marking a pull request as a draft stops its run.
 Skipped checks aren't passed ones: a push seconds before the mark can leave the newest commit without a run.
 Then mark it as a draft and as ready again.

@@ -1,0 +1,462 @@
+/// Class literals, `X::class` and `x::class`, and what the left side of `::` names.
+namespace check
+
+/// Loads a class's declarations if they aren't yet, and returns it.
+pub fn ensured(class: types.ClassSymPtr) -> types.ClassSymPtr needs { rt.Go } {
+    class.Ensure()
+    class
+}
+
+/// The position of a declaration's name, at which kotlinc reports some of its errors, or its own if the name has none.
+pub fn namePos(name: syntax.Pos, at: syntax.Pos) -> syntax.Pos { if name.Line == 0 { at } else { name } }
+
+/// Checks `X::class` or `x::class`. With `java` it's `X::class.java`, the `java.lang.Class` itself, which needs no standard
+/// library.
+pub fn CheckerPtr.classLit(c: CheckerPtr, x: syntax.ClassLitPtr, java: bool) -> types.Type needs { rt.Go } {
+    x.set_Java(java)
+    let has_kotlin = c.u().ext().tableShared().kotlin()
+    let typ = types.Type {}
+    if c.class_before_literal(x) is .Some(class) {
+        typ = c.classLitType(class, false)
+        if typ.K == types.Invalid && (typ.ErrorParam().is_nil() || java || !has_kotlin) { return types.InvalidType }
+    } else {
+        typ = c.value_before_literal(x)
+        if typ.K == types.Invalid { return typ }
+        x.set_Bound(true)
+    }
+    x.set_Class(typ)
+    if !java && !has_kotlin {
+        c.report(x.P(), "", "class literals need the Kotlin standard library; use ::class.java for the Java class")
+        return types.InvalidType
+    }
+    let class = c.u().ext().class(if java { rt.text("java/lang/Class") } else { rt.text("kotlin/reflect/KClass") })
+    if class.is_nil() {
+        c.report(x.P(), "", "class literals need java.lang.Class and kotlin.reflect.KClass on the class path")
+        return types.InvalidType
+    }
+    let argument = types.Arg { T: typ }
+    if x.Bound() {
+        // The value's class may be a subclass.
+        argument.V = types.Out
+    } else if typ.IsParam() {
+        // `T::class` of a reified T is a `KClass<T & Any>`, as in K2, and `T::class.java` is both a `Class<T>` and a
+        // `Class<T & Any>`. With a standard library before 2.5, whose `java` is a `KClass<T>`'s, it's only the second.
+        argument.T = typ.NonNull()
+        if java && argument.T.D && c.u().ext().pkgExtProps(rt.text("kotlin.jvm"), rt.text("java")).any_match({ getter => is_java_of_not_null(getter) }) {
+            argument.T = typ.Platform()
+        }
+    }
+    types.GenericType(class, arena.Row.of<types.Arg>([argument]))
+}
+
+/// The class that a literal names. Nothing if it's of a value.
+priv fn CheckerPtr.class_before_literal(c: CheckerPtr, x: syntax.ClassLitPtr) -> Option<syntax.TypeRefPtr> needs { rt.Go } {
+    if !x.Ref().is_nil() { return if c.is_value_reference(x.Ref()) { .None } else { .Some(x.Ref()) } }
+    let (name, is_type) = c.typeName(x.X())
+    if is_type { .Some(syntax.TypeRefPtr.new_(syntax.TypeRef { P: syntax.node(x.X()).Pos(), Name: name })) } else { .None }
+}
+
+/// The type of the value that a literal is of, which can't be null.
+priv fn CheckerPtr.value_before_literal(c: CheckerPtr, x: syntax.ClassLitPtr) -> types.Type needs { rt.Go } {
+    let typ = types.Type {}
+    if x.Ref().is_nil() {
+        typ = c.value(x.X(), noWant)
+    } else {
+        // `a<T>::class` or `b?::class` of a property is of the value, as K2 reads it. The `?` makes its type nullable.
+        typ = c.type_of_value_reference(x.Ref())
+        if x.Ref().Nullable() && typ.K != types.Invalid { typ = typ.Nullable() }
+    }
+    if typ.K == types.Invalid { return typ }
+    if types.MayBeNull(typ) && !typ.P && (!x.Ref().is_nil() || !c.capturedValue(x.X())) {
+        c.report(x.P(), "EXPRESSION_OF_NULLABLE_TYPE_IN_CLASS_LITERAL_LHS", "expression in a class literal has a nullable type '${c.shown(typ)}', use !! to make the type non-nullable")
+        return types.InvalidType
+    }
+    typ.NonNull()
+}
+
+/// Whether it's the getter of an extension property of a `KClass<T & Any>`, as `java` of the standard library since 2.5 is.
+priv fn is_java_of_not_null(getter: types.FunSymPtr) -> bool needs { rt.Go } {
+    let receiver = getter.Recv()
+    receiver.K == types.Class && receiver.C.Name().is("kotlin/reflect/KClass") && receiver.A.Get(0).T.D
+}
+
+/// The type on the left of `::` in a class literal or, if `callable`, in a reference. A generic class without type arguments has
+/// stars: `List::class` is a `KClass<List<*>>`. In class literals only arrays take other type arguments.
+pub fn CheckerPtr.classLitType(c: CheckerPtr, ref: syntax.TypeRefPtr, callable: bool) -> types.Type needs { rt.Go } {
+    // As in K2, a name that star imports give two classifiers of isn't ambiguous here: `HashMap::class` is
+    // kotlin.collections.HashMap's.
+    let old = c.starFallback()
+    c.set_starFallback(true)
+    defer { c.set_starFallback(old) }
+    let parameter = c.lookupTypeParam(ref.Name())
+    if !parameter.is_nil() && !c.nestedShadowsTypeParam(ref.Name(), parameter) && !c.classOverParam(ref, parameter, callable) {
+        return c.literal_of_type_parameter(ref, parameter, callable)
+    }
+    let outer = ref.Outer()
+    if !outer.is_nil() && outer.Outer().is_nil() && c.is_package_with_arguments(ref) {
+        // kotlinc 2.5 doesn't resolve a package with type arguments, as in `org.example<Int>.foo.A::class`
+        // (ForbidAnnotationsTypeArgumentsAndParenthesesForPackageQualifier).
+        let parts = outer.Parts()
+        let name = outer.Name().from(rt.Str.last_index(outer.Name(), rt.text(".")) + 1)
+        c.report(if parts.len() > 0 { parts.at(parts.len() - 1) } else { outer.P() }, "UNRESOLVED_REFERENCE", "unresolved reference '${name.to_str()}'")
+        return types.InvalidType
+    }
+    // As written, without the stars.
+    let has_arguments = !ref.Args().is_nil()
+    let is_plain = !has_arguments && outer.is_nil()
+    let with_stars = ref
+    if is_plain && !is_kotlin_type(ref.Name()) {
+        let class = c.lookupClass(ref.Name())
+        // One named with its package isn't loaded yet, and a reference needs its type parameters, too.
+        if !class.is_nil() { class.Ensure() }
+        if !callable && !class.is_nil() && !class.TypeParams().is_nil() && class.Inner() && class.OuterParams() > 0 {
+            // `Outer.Inner::class` for `Outer<T>`
+            return with_all_stars(class)
+        }
+        let count = c.count_stars(ref.Name(), class, callable)
+        if count > 0 {
+            let stars = arena.Row.filled<syntax.TypeArgPtr>(count, syntax.TypeArgPtr {})
+            for i in 0..count { stars.set(i, syntax.TypeArgPtr.new_(syntax.TypeArg { P: ref.P(), Variance: types.Star })) }
+            with_stars = syntax.TypeRefPtr.new_(syntax.TypeRef { P: ref.P(), Name: ref.Name(), Args: stars, Nullable: ref.Nullable() })
+        }
+    }
+    if !callable {
+        let (typ, is_known) = if has_arguments { c.getClassArgsWarning(ref) } else if is_plain { c.literal_of_star_import(ref) } else { (types.Type {}, false) }
+        if is_known { return typ }
+    }
+    let typ = c.resolve_before_colons(with_stars, callable, is_plain)
+    if callable { return typ }
+    if typ.K != types.Invalid {
+        if with_stars != ref && !c.lookupAlias(ref.Name()).is_nil() { c.check_alias_bounds(typ, ref.P()) }
+        return c.check_literal(ref, with_stars, typ)
+    }
+    // kotlinc also warns of an alias whose expansion doesn't use its parameters if the arguments don't resolve.
+    let alias = c.lookupAlias(ref.Name())
+    if has_arguments && !alias.is_nil() && alias.Resolved() && alias.Type_K() != types.Invalid && ref.Args().len() == alias.TypeParams().len()
+        && !alias.Type_N() && !alias.Type().IsArray() { let _ = c.uselessAliasArgs(ref, alias.Type()) }
+    typ
+}
+
+/// The type parameter before `::`, which only a class literal can have and only if it's reified.
+priv fn CheckerPtr.literal_of_type_parameter(c: CheckerPtr, ref: syntax.TypeRefPtr, parameter: types.TypeParamSymPtr, callable: bool) -> types.Type needs { rt.Go } {
+    if callable {
+        c.report(ref.P(), "CALLABLE_REFERENCE_LHS_NOT_A_CLASS", "left-hand side of callable reference cannot be a type parameter")
+        return types.InvalidType
+    }
+    if ref.Nullable() {
+        c.report(ref.P(), "NULLABLE_TYPE_IN_CLASS_LITERAL_LHS", "type in a class literal must not be nullable")
+        return types.InvalidType
+    }
+    if !parameter.Reified() {
+        c.report(ref.P(), "TYPE_PARAMETER_AS_REIFIED", "cannot use '${ref.Name().to_str()}' as reified type parameter")
+        // As K2's `KClass<ERROR>`.
+        return types.ParamErrorType(parameter)
+    }
+    if ref.Args().len() > 0 {
+        // kotlinc's FirClassLiteralChecker leaves out those of `R<Int>::class`, until Kotlin 2.6 with a warning.
+        let at = ref.ArgsP()
+        c.uselessArgs(if syntax.Pos.same(at, syntax.Pos {}) { ref.Args().at(0).P() } else { at }, "TYPE_ARGUMENTS_NOT_ALLOWED_WARNING", "type arguments are not allowed for type parameters")
+    }
+    types.ParamType(parameter)
+}
+
+/// How many stars a name without type arguments stands for.
+priv fn CheckerPtr.count_stars(c: CheckerPtr, name: rt.Str, class: types.ClassSymPtr, callable: bool) -> i64 needs { rt.Go } {
+    // An alias takes its own type parameters, none for `typealias Direct = Pair<String, Int>`. One of a built-in class can be in a
+    // class literal, as `Z::class` for `typealias Z<T> = String`, but kotlinc rejects `Z::length`.
+    let alias = c.lookupAlias(name)
+    if class.is_nil() { return if callable || alias.is_nil() { 0 } else { alias.TypeParams().len() } }
+    if !alias.is_nil() { return if class.TypeParams().len() > 0 || alias.TypeParams().len() > 0 { alias.TypeParams().len() } else { 0 } }
+    if class.TypeParams().len() == 0 { return 0 }
+    // `Inner::f` in the code of `Outer<T>`, of an `Inner` without type parameters of its own: those of the outer classes are in scope.
+    let (own, _) = localOwnParams(class)
+    if class.Inner() && own.len() == class.OuterParams() { 0 } else { own.len() }
+}
+
+/// Resolves the type on the left of `::`.
+priv fn CheckerPtr.resolve_before_colons(c: CheckerPtr, ref: syntax.TypeRefPtr, callable: bool, is_plain: bool) -> types.Type needs { rt.Go } {
+    // A local class that captures type parameters is checked as written even without arguments (see applyTypeArgs). So is an alias
+    // nested in a class of a local class, which takes the classes' type parameters (see localOuterArgsRequired).
+    let (_, hidden) = localOwnParams(c.lookupClass(ref.Name()))
+    let alias = c.lookupAlias(ref.Name())
+    let is_nested_locally = !alias.is_nil() && alias.Local() && !alias.Outer().is_nil()
+    let (old, old_literal, old_ref) = (c.refLHS(), c.classLitLHS(), c.classLitRef())
+    c.set_refLHS(callable && (!is_plain || hidden.len() > 0 || is_nested_locally))
+    c.set_classLitLHS(true)
+    if !callable { c.set_classLitRef(ref) }
+    let typ = c.resolveType(ref)
+    c.set_refLHS(old)
+    c.set_classLitLHS(old_literal)
+    c.set_classLitRef(old_ref)
+    typ
+}
+
+/// Whether a class literal can be of a type, and what it's of. `ref` is as written, `with_stars` as resolved.
+priv fn CheckerPtr.check_literal(c: CheckerPtr, ref: syntax.TypeRefPtr, with_stars: syntax.TypeRefPtr, typ: types.Type) -> types.Type needs { rt.Go } {
+    if typ.N {
+        // `A?::class`, or an alias of a nullable type.
+        c.report(ref.P(), "NULLABLE_TYPE_IN_CLASS_LITERAL_LHS", "type in a class literal must not be nullable")
+        return types.InvalidType
+    }
+    let has_arguments = !ref.Args().is_nil()
+    if has_arguments && c.uselessAliasArgs(with_stars, typ) { return typ }
+    let not_a_class = "only classes are allowed on the left hand side of a class literal"
+    if typ.IsArray() {
+        // As kotlinc, an array's elements must be known at run time: `Array<Int?>` and `Array<Array<Any?>?>`, not `Array<T>` or
+        // `Array<List<String>>`. `Array::class` is fine. The literal has its type all the same, as in K2: the
+        // `KClass<Array<Any>>` of `Array<*>::class` is a mismatch too.
+        if has_arguments && !classLitArray(typ) { c.report(ref.P(), "CLASS_LITERAL_LHS_NOT_A_CLASS", not_a_class) }
+        return typ
+    }
+    if !ref.Outer().is_nil() || ref.Args().len() > 0 {
+        // `A<*>::class` too: only `A::class` is one.
+        c.report(ref.P(), "CLASS_LITERAL_LHS_NOT_A_CLASS", not_a_class)
+        return types.InvalidType
+    }
+    if typ.K == types.Class && !typ.C.is_nil() && typ.C == c.u().nonError() {
+        // As K2's FirClassLiteralChecker, of the class that an alias expands to too.
+        c.report(ref.P(), "NON_ERROR_GET_CLASS_CALL", "Class literal on 'NonError' is not supported.")
+    }
+    typ
+}
+
+/// Whether the type arguments of the left side's outer part are on a package: `org.example<Int>` of `org.example<Int>.foo.A`,
+/// where `org.example` isn't a class and the class is `org.example.foo.A`.
+priv fn CheckerPtr.is_package_with_arguments(c: CheckerPtr, ref: syntax.TypeRefPtr) -> bool needs { rt.Go } {
+    let name = ref.Outer().Name()
+    if ref.Outer().ArgsP_Line() == 0 || !rt.Str.has_prefix(ref.Name(), name.concat(rt.text("."))) { return false }
+    if !c.lookupClass(name).is_nil() || !c.lookupAlias(name).is_nil() { return false }
+    if !name.contains(rt.text(".")) && !c.lookupTypeParam(name).is_nil() { return false }
+    !c.lookupClass(ref.Name()).is_nil()
+}
+
+/// The type of an inner class with a star for each of its type parameters and those of its outer classes.
+pub fn with_all_stars(class: types.ClassSymPtr) -> types.Type needs { rt.Go } {
+    types.GenericType(class, arena.Row.filled<types.Arg>(class.TypeParams().len(), types.Arg { V: types.Star }))
+}
+
+/// Resolves the simple name of a class literal that the file's star imports give several classes of, as K2 resolves it as an
+/// expression first: to the one whose companion object is a value, which is still a literal of the class. If several have one it's
+/// ambiguous, and if none has it's an error, unless a default import gives the name, which would be the class then. Says false if
+/// the name isn't such, or names an alias or a generic class.
+priv fn CheckerPtr.literal_of_star_import(c: CheckerPtr, ref: syntax.TypeRefPtr) -> (types.Type, bool) needs { rt.Go } {
+    let classes = c.star_classes(ref.Name())
+    if classes.is_empty() { return (types.InvalidType, false) }
+    let values = with_objects(classes)
+    if values.len() == 1 { return (types.ClassType(values[0]), true) }
+    if values.len() > 1 {
+        c.report(ref.P(), "OVERLOAD_RESOLUTION_AMBIGUITY", "overload resolution ambiguity: ${ref.Name().to_str()} is a classifier of more than one star import")
+        return (types.InvalidType, true)
+    }
+    if c.defaultClassifier(ref.Name()) { return (types.InvalidType, false) }
+    c.report(ref.P(), "NONE_APPLICABLE",
+        "none of the following candidates is applicable: none of the classifiers named ${ref.Name().to_str()} that star imports give is a value")
+    (types.InvalidType, true)
+}
+
+/// The classes that the file's star imports give a simple name, if they are several and there's no alias or generic class among them.
+pub fn CheckerPtr.star_classes(c: CheckerPtr, name: rt.Str) -> Vec<types.ClassSymPtr> needs { rt.Go } {
+    let classes: Vec<types.ClassSymPtr> = []
+    let found = c.starClassifiers(name)
+    for i in 0..found.len() {
+        if !found.at(i).alias.is_nil() { return [] }
+        let class = found.at(i).cls
+        if hiddenClass(class) { continue }
+        if ensured(class).TypeParams().len() > 0 { return [] }
+        classes.push(class)
+    }
+    if classes.len() > 1 { classes } else { [] }
+}
+
+/// The classes that are values too: objects and those with a companion object.
+pub fn with_objects(classes: [types.ClassSymPtr]) -> Vec<types.ClassSymPtr> needs { rt.Go } { [class for class in classes if !objectOf(class).is_nil()] }
+
+/// Warns if the expansion of an alias without its type arguments, which are stars, has a type argument out of its bounds: `TA::class`
+/// for `typealias TA<T> = C<Int, List<T>>` and `class C<X, Y : X>`.
+priv fn CheckerPtr.check_alias_bounds(c: CheckerPtr, typ: types.Type, at: syntax.Pos) needs { rt.Go } {
+    if typ.K != types.Class || typ.A.is_nil() || typ.C.TypeParams().len() != typ.A.Len() { return }
+    let arguments = classSubst(typ)
+    for i in 0..typ.A.Len() {
+        let argument = typ.A.Get(i)
+        if argument.V == types.Star || argument.T.K == types.Invalid { continue }
+        let parameter = typ.C.TypeParams().at(i)
+        for b in 0..parameter.Bounds().len() {
+            let bound = types.Subst_Apply(arguments, parameter.Bounds().at(b))
+            if bound.K == types.Invalid || bound.HasVars() || c.subtype(argument.T, bound) { continue }
+            return c.warning(at, "UPPER_BOUND_VIOLATED_IN_LHS_OF_CLASS_LITERAL_WARNING", "star projected type alias leads to incompatible upper bound: type parameter '${parameter.Name().to_str()}' must be subtype of '${c.shown(bound)}', but actual: '${c.shown(argument.T)}'. Consider using the expanded class instead")
+        }
+    }
+}
+
+/// Whether an array can be on the left of a class literal: its elements are of a reified type parameter, of a class without type
+/// arguments, or such arrays.
+pub fn classLitArray(typ: types.Type) -> bool needs { rt.Go } {
+    // `IntArray`
+    if typ.A.Len() == 0 { return true }
+    let element = typ.A.Get(0)
+    if element.V == types.Star { return false }
+    if element.T.K == types.TypeParam { return element.T.Param().Reified() }
+    if element.T.IsArray() { return classLitArray(element.T) }
+    element.T.K != types.Class || element.T.A.Len() == 0
+}
+
+/// Whether a name on the left of `::` is of a class nested in the class that has type parameter `parameter`. K2 resolves the left side
+/// as an expression, where nested classes come before type parameters. So in `class C<A> { inner class A<K> }` the `A` of
+/// `A<K>::B` is the inner class, while a type `A<K>` is the type parameter. A local class also comes first.
+pub fn CheckerPtr.nestedShadowsTypeParam(c: CheckerPtr, name: rt.Str, parameter: types.TypeParamSymPtr) -> bool needs { rt.Go } {
+    if name.contains(rt.text(".")) { return false }
+    let class = c.lookupClass(name)
+    if class.is_nil() { return false }
+    let owner = parameter.Owner().class() ?? types.ClassSymPtr {}
+    // A local class of a function's body is in scope after the function's type parameters: `class A` in `fun <A> f()`.
+    if owner.is_nil() { return class.Local() && !class.Anonymous() }
+    let outer = class.Outer()
+    while !outer.is_nil() {
+        if outer == owner { return true }
+        outer = outer.Outer()
+    }
+    false
+}
+
+/// Whether the left side of a class literal names a class instead of a type parameter. As in K2, `T::class` of one that isn't
+/// reified is a class T in scope, if there is one: `fun <T> f() { T::class }` in a class with a nested class T.
+pub fn CheckerPtr.classOverParam(c: CheckerPtr, ref: syntax.TypeRefPtr, parameter: types.TypeParamSymPtr, callable: bool) -> bool needs { rt.Go } {
+    !parameter.Reified() && !callable && ref.Args().is_nil() && ref.Outer().is_nil() && !ref.Name().contains(rt.text(".")) && !c.lookupClass(ref.Name()).is_nil()
+}
+
+/// The name that an expression spells, and whether it's of a type instead of a value: `String`, `a.b.C` or `Outer.Nested`.
+pub fn CheckerPtr.typeName(c: CheckerPtr, x: syntax.Node) -> (rt.Str, bool) needs { rt.Go } {
+    let nothing = (rt.Str {}, false)
+    let parts: Vec<rt.Str> = []
+    let at = x
+    loop {
+        match syntax.node(at) {
+            .Member(member) => {
+                if member.Safe() { return nothing }
+                parts.push(member.Name())
+                at = member.X()
+            }
+            .Ident(first) => {
+                if c.isVar(first.Name()) || parts.is_empty() && c.implicitExtProp(first.Name()) { return nothing }
+                parts.push(first.Name())
+                break
+            }
+            _ => return nothing
+        }
+    }
+    parts.reverse()
+    let name = rt.Str.join(arena.Row.of<rt.Str>(parts), rt.text("."))
+    if parts.len() == 1 && (is_kotlin_type(name) || !c.lookupTypeParam(name).is_nil()) { return (name, true) }
+    // `kotlin.String::class`, the built-in type.
+    if parts.len() == 2 && parts[0].is("kotlin") && is_kotlin_type(parts[1]) && !c.isVar(rt.text("kotlin")) { return (name, true) }
+    (name, !c.lookupClass(name).is_nil() || !c.lookupAlias(name).is_nil())
+}
+
+/// Whether a name on the left side of a reference is of Unit, the built-in object: `Unit`, `kotlin.Unit`, or an alias of it that
+/// isn't nullable.
+pub fn CheckerPtr.unitObjectName(c: CheckerPtr, name: rt.Str) -> bool needs { rt.Go } {
+    let alias = c.lookupAlias(name)
+    if alias.is_nil() { return (name.is("Unit") || name.is("kotlin.Unit")) && c.lookupClass(name).is_nil() }
+    c.resolveAlias(alias)
+    alias.Type_K() == types.Unit && !alias.Type_N()
+}
+
+/// Whether what is on the left of `::` with type arguments or a `?` is a value, as K2 reads it: a name of a property in scope or a
+/// chain of members from one, as in `a<T>::foo` or `a.b<Int>.c::foo`. With a `?` it's also a simple name of nothing at all.
+pub fn CheckerPtr.is_value_reference(c: CheckerPtr, ref: syntax.TypeRefPtr) -> bool needs { rt.Go } {
+    if !ref.Known().is_nil() { return false }
+    let first = ref
+    while !first.Outer().is_nil() { first = first.Outer() }
+    let (head, _, has_dots) = rt.Str.cut(first.Name(), rt.text("."))
+    if is_kotlin_type(head) || !c.lookupTypeParam(head).is_nil() { return false }
+    if c.isVar(head) || c.implicitExtProp(head) { return true }
+    !has_dots && ref.Outer().is_nil() && ref.Nullable() && ref.Args().len() == 0 && c.lookupClass(ref.Name()).is_nil() && c.lookupAlias(ref.Name()).is_nil()
+}
+
+/// The type of the value that such a left side names. Its type arguments are errors, as in kotlinc.
+pub fn CheckerPtr.type_of_value_reference(c: CheckerPtr, ref: syntax.TypeRefPtr) -> types.Type needs { rt.Go } {
+    let parts: Vec<syntax.TypeRefPtr> = []
+    let part = ref
+    while !part.is_nil() {
+        parts.push(part)
+        part = part.Outer()
+    }
+    // The outermost is the first one, and each one's name starts with the name of the one before.
+    parts.reverse()
+    let value = syntax.Node {}
+    let before = rt.Str {}
+    for part in parts {
+        let names = rt.Str.split(rt.Str.trim_prefix(rt.Str.trim_prefix(part.Name(), before), rt.text(".")), rt.text("."))
+        before = part.Name().concat(rt.text("."))
+        for i in 0..names.len() {
+            if value.is_nil() {
+                let name = syntax.IdentPtr.new_(syntax.Ident { Name: names.at(i) })
+                name.set_P(ref.P())
+                value = name.as_node()
+            } else {
+                let member = syntax.MemberPtr.new_(syntax.Member { X: value, Name: names.at(i) })
+                member.set_P(ref.P())
+                value = member.as_node()
+            }
+        }
+    }
+    let errors = c.errs().len()
+    let typ = c.value(value, noWant)
+    let is_unresolved = c.errs().from(errors).any_match({ e => e.Name().is("UNRESOLVED_REFERENCE") })
+    for part in parts {
+        for i in 0..part.Args().len() {
+            let argument = part.Args().at(i).Type()
+            if !argument.is_nil() { let _ = c.resolveType(argument) }
+        }
+    }
+    if is_unresolved { return typ }
+    for part in parts {
+        if part.Args().len() > 0 {
+            c.report(part.ArgsP(), "EXPLICIT_TYPE_ARGUMENTS_IN_PROPERTY_ACCESS", "explicit type arguments are not allowed on a property access")
+        }
+    }
+    typ
+}
+
+/// Reports, as K2's FirKClassWithIncorrectTypeArgumentChecker, a top-level function or property whose inferred type is the `KClass<T>`
+/// of a `T::class`, or has it as a type argument, if T isn't reified and may be null. `T::class` is an error then too, but its
+/// type has no other.
+pub fn CheckerPtr.kclassSignatures(c: CheckerPtr) needs { rt.Go } {
+    let declarations = c.file().Decls()
+    for i in 0..declarations.len() {
+        let (typ, at) = match syntax.node(declarations.at(i)) {
+            .FunDecl(d) => {
+                if !d.Ret().is_nil() || d.ExprBody().is_nil() || d.Sym().is_nil() || d.Generated() { continue }
+                (d.Sym().Ret(), namePos(d.NameP(), d.P()))
+            }
+            .PropDecl(d) => {
+                if !d.Type().is_nil() || d.Sym().is_nil() || d.Generated() { continue }
+                (d.Sym().Type(), namePos(d.NameP(), d.P()))
+            }
+            _ => continue
+        }
+        for parameter in nullable_literals(typ) {
+            c.report(at, "KCLASS_WITH_NULLABLE_TYPE_PARAMETER_IN_SIGNATURE", "declaration has an inconsistent return type. Add upper bound 'Any' for type parameter '${parameter.Name().to_str()}' or specify return type explicitly")
+        }
+    }
+}
+
+/// The type parameters that may be null of the `KClass<T>` of a `T::class` that a type is or has as type arguments, in order.
+priv fn nullable_literals(typ: types.Type) -> Vec<types.TypeParamSymPtr> needs { rt.Go } {
+    let found: Vec<types.TypeParamSymPtr> = []
+    if nullable_literal(typ) is .Some(parameter) { found.push(parameter) }
+    if typ.K != types.Class { return found }
+    for i in 0..typ.A.Len() {
+        let argument = typ.A.Get(i)
+        if argument.V != types.Star && nullable_literal(argument.T) is .Some(parameter) { found.push(parameter) }
+    }
+    found
+}
+
+priv fn nullable_literal(typ: types.Type) -> Option<types.TypeParamSymPtr> needs { rt.Go } {
+    if typ.K != types.Class || !typ.C.Name().is("kotlin/reflect/KClass") || typ.A.Len() != 1 { return .None }
+    let argument = typ.A.Get(0)
+    if argument.V == types.Star { return .None }
+    let parameter = argument.T.ErrorParam()
+    if !parameter.is_nil() && parameter.NullableBound() { .Some(parameter) } else { .None }
+}

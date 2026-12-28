@@ -175,7 +175,7 @@ class Compilers:
     def outcomes(self, binary, prelude, statements):
         """What each statement printed, or why it didn't compile."""
         found, left = {}, dict(statements)
-        with tempfile.TemporaryDirectory(prefix="generated-", dir=os.environ["TMPDIR"]) as scratch:
+        with tempfile.TemporaryDirectory(prefix=f"generated-{min(left)}-", dir=os.environ["TMPDIR"]) as scratch:
             source, out = Path(scratch) / "src/Main.kt", Path(scratch) / "out"
             source.parent.mkdir()
             while left:
@@ -213,7 +213,7 @@ class Compilers:
         return found
 
     def nested(self, binary, name):
-        with tempfile.TemporaryDirectory(prefix="nested-", dir=os.environ["TMPDIR"]) as scratch:
+        with tempfile.TemporaryDirectory(prefix=f"nested-{re.sub(r'[^a-z]+', '-', name)}-", dir=os.environ["TMPDIR"]) as scratch:
             source = Path(scratch) / "src/Main.kt"
             source.parent.mkdir()
             source.write_text(nested(name))

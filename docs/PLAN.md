@@ -115,6 +115,8 @@ a variable first where it is hot, or inline the function.
 CI runs on Linux only. The native code for files and processes needs one run on
 macOS and one on Windows before the end.
 
+At the end the test tools in `tools/` move from Python to Blood.
+
 The code that `gen` and `typeid` held has these owners. A part is done
 when its callers are written without the Go runtime:
 

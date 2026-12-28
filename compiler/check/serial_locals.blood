@@ -1,0 +1,148 @@
+/// Finds the `@Serializable` classes in the code of functions. They get the plugin's
+/// members too. Such a class is named after the declarations around it in the format:
+/// `pkg.f.<anonymous>.L` in a lambda in `f`, for example.
+namespace check
+
+/// Where code is.
+priv struct SerialPlace {
+    /// The names of the declarations around it.
+    path: str
+    /// It is in an object expression or an entry of an enum, whose classes kotlinc refuses.
+    is_anonymous: bool = false
+}
+
+priv fn SerialPlace.in(p: SerialPlace, name: str) -> SerialPlace {
+    SerialPlace { path: if p.path.is_empty() { name.clone() } else { "${p.path}.$name" }, is_anonymous: p.is_anonymous }
+}
+
+fn CheckerPtr.serialize_locals(c: check.CheckerPtr, prefix: str) needs { rt.Go } {
+    let place = SerialPlace { path: c.file().Package().to_str() }
+    for i in 0i64..c.file().Decls().len() {
+        match syntax.node(c.file().Decls().at(i)) {
+            .FunDecl(f) => c.locals_of_function(f, SerialPlace { path: "$prefix${f.Name().to_str()}" })
+            .PropDecl(p) => c.locals_of_property(p, place)
+            .ClassDecl(class) => c.locals_of_class(class, SerialPlace { path: "$prefix${class.Name().to_str()}" })
+            _ => ()
+        }
+    }
+}
+
+priv fn CheckerPtr.locals_of_function(c: check.CheckerPtr, f: syntax.FunDeclPtr, place: SerialPlace) needs { rt.Go } {
+    if f.is_nil() || f.Generated() { return }
+    for i in 0i64..f.Params().len() { c.locals_in(f.Params().at(i).Default(), place) }
+    c.locals_in(f.Body().as_node(), place)
+    c.locals_in(f.ExprBody(), place)
+}
+
+priv fn CheckerPtr.locals_of_property(c: check.CheckerPtr, p: syntax.PropDeclPtr, place: SerialPlace) needs { rt.Go } {
+    if p.Generated() { return }
+    // The delegate of a property is one of its own.
+    let name = (if p.DelegateOf().is_nil() { p.Name() } else { p.DelegateOf().Name() }).to_str()
+    c.locals_in(p.Init(), place.in(name))
+    c.locals_of_function(p.Getter(), place.in("<get-$name>"))
+    c.locals_of_function(p.Setter(), place.in("<set-$name>"))
+}
+
+priv fn CheckerPtr.locals_of_class(c: check.CheckerPtr, class: syntax.ClassDeclPtr, place: SerialPlace) needs { rt.Go } {
+    if class.is_nil() || class.Generated() || class.Synthetic() { return }
+    let constructor = place.in("<init>")
+    for i in 0i64..class.CtorParams().len() { c.locals_in(class.CtorParams().at(i).Default(), constructor) }
+    for i in 0i64..class.Supers().len() {
+        let super = class.Supers().at(i)
+        c.locals_in(super.Call().as_node(), constructor)
+        c.locals_in(super.Delegate(), place)
+    }
+    for i in 0i64..class.Entries().len() {
+        let entry = class.Entries().at(i)
+        c.locals_in(entry.Call().as_node(), constructor)
+        let body = place.in(entry.Name().to_str())
+        body.is_anonymous = true
+        c.locals_of_class(entry.Body(), body)
+    }
+    for i in 0i64..class.Members().len() {
+        match syntax.node(class.Members().at(i)) {
+            .FunDecl(f) => c.locals_of_function(f, place.in(f.Name().to_str()))
+            .PropDecl(p) => c.locals_of_property(p, place)
+            .InitBlock(b) => c.locals_in(b.Body().as_node(), place)
+            .SecondaryCtor(s) => {
+                if !s.Serial().is_nil() { continue }
+                for k in 0i64..s.Params().len() { c.locals_in(s.Params().at(k).Default(), constructor) }
+                c.locals_in(s.Delegation().as_node(), constructor)
+                c.locals_in(s.Body().as_node(), constructor)
+            }
+            .ClassDecl(nested) => c.locals_of_class(nested, place.in(nested.Name().to_str()))
+            _ => ()
+        }
+    }
+}
+
+priv fn CheckerPtr.locals_in(c: check.CheckerPtr, code: syntax.Node, place: SerialPlace) needs { rt.Go } {
+    if code.is_nil() || inspect.of(code.any()).is_nil() { return }
+    syntax.Inspect(code, { n => c.locals_of_node(n, place) })
+}
+
+/// True if the nodes in the node have to be looked at too.
+priv fn CheckerPtr.locals_of_node(c: check.CheckerPtr, n: syntax.Node, place: SerialPlace) -> bool needs { rt.Go } {
+    match syntax.node(n) {
+        .Lambda(l) => {
+            if !l.Ref().is_nil() { return true }
+            c.locals_in(l.Body().as_node(), place.in("<anonymous>"))
+        }
+        .LocalFun(f) => c.locals_of_function(f.Decl(), place.in(f.Decl().Name().to_str()))
+        .LocalClass(l) => {
+            c.serialize_local(l, place)
+            c.locals_of_class(l.Decl(), place.in(l.Decl().Name().to_str()))
+        }
+        .ObjectExpr(x) => {
+            if !x.Decl().is_nil() {
+                let object = place.in("<no name provided>")
+                object.is_anonymous = true
+                c.locals_of_class(x.Decl(), object)
+            }
+            return true
+        }
+        _ => return true
+    }
+    false
+}
+
+/// Declares the plugin's members in a local class if it is serializable.
+priv fn CheckerPtr.serialize_local(c: check.CheckerPtr, l: syntax.LocalClassPtr, place: SerialPlace) needs { rt.Go } {
+    let class = l.Decl()
+    let annotations = rt.Slice<syntax.Annotation> {}.push_all(l.Annotations()).push_all(class.Annotations())
+    c.refuse_nested_in_local(class)
+    let (_, serializer) = named_serializer(annotations)
+    let is_plain = c.is_serializable(annotations)
+    if !is_plain && serializer.is_empty() { return }
+    if place.is_anonymous {
+        c.serial_error(c.serializable_annotation(annotations).P(), "ANONYMOUS_OBJECTS_NOT_SUPPORTED", "anonymous objects and classes contained in them are not serializable.")
+        return
+    }
+    if c.localSerialAnnos().is_nil() { c.set_localSerialAnnos(rt.Map.make<syntax.ClassDeclPtr, rt.Slice<syntax.Annotation>>(0)) }
+    c.localSerialAnnos().set(class, annotations)
+    let keep = c.find_serial(annotations, "KeepGeneratedSerializer")
+    if !keep.is_nil() && is_plain {
+        c.refuse_keep(keep)
+        return
+    }
+    if !serializer.is_empty() {
+        if class.Interface() || class.Annotation() || class.Inner() { return }
+        c.name_serializer(class, class.Name().to_str(), serializer)
+        if !c.keeps_serializer(class, annotations) { return }
+    }
+    c.serialize_class(class, place.in(class.Name().to_str()).path, !serializer.is_empty())
+}
+
+/// Reports the serializable inner classes of a local class, the only ones that Kotlin allows there.
+priv fn CheckerPtr.refuse_nested_in_local(c: check.CheckerPtr, class: syntax.ClassDeclPtr) needs { rt.Go } {
+    for i in 0i64..class.Members().len() {
+        let (nested, ok) = syntax.ClassDeclPtr.narrow(class.Members().at(i))
+        if !ok || nested.Generated() || nested.Synthetic() { continue }
+        if nested.Inner() {
+            let _ = c.refuse_inner(nested, nested.Annotations())
+            c.refuse_nested_in_local(nested)
+        } else if c.is_serializable(nested.Annotations()) {
+            c.serial_unsupported(nested.P(), "@Serializable classes nested in local classes are not supported", [])
+        }
+    }
+}

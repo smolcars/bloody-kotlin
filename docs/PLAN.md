@@ -525,6 +525,11 @@ that returns one. None has a fix planned yet.
   JetBrains', it throws a `ClassCastException`.
 - `@A l@ val (a, b) = p` for an annotation that expressions can have. JetBrains'
   accepts it, but then nothing can use `a` and `b`.
+- `if (value is String) value.length` in a class that inherits an open `value`
+  from a friend module. `this.value` works.
+- `for (i in 0..1) x += i` after `x = Derived()` for a `var x: Base` whose `plus`
+  returns a `Base`. JetBrains' compiles it, and the second round throws a
+  `ClassCastException`.
 
 **Different class files, seen by reflection or from Java**
 

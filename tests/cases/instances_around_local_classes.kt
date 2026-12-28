@@ -18,19 +18,7 @@ import lib.*
 // What local classes and functions use of the instances around them
 inline fun inl(crossinline f: () -> Any?): Any? = object : R { override fun go() = f() }.go()
 class A(val q: Int) {
-    fun objects(): Any? { class X { // A suspending local function in an interface
-var paused: Continuation<Unit>? = null
-suspend fun pause(): Unit = suspendCoroutineUninterceptedOrReturn { paused = it; COROUTINE_SUSPENDED }
-interface S { val q: Int
-    suspend fun m(): Any? { suspend fun h(k: Int): Int { pause(); return q + k }
-        return h(1) } }
-class T(override val q: Int) : S
-fun suspended(): Any? { var r: Any? = null; suspend { T(3).m() }.startCoroutine(Continuation(EmptyCoroutineContext) { r = it.getOrThrow() }); paused!!.resume(Unit); return r }
-
-// Copies of a library's objects
-class U(val w: Int) { fun a(): Any? = direct { w }; fun b(): Any? = inLambda { w } }
-
-fun p() = q }; return object : R { override fun go() = listOf(q, hof { X().p() }, object : R { override fun go() = listOf(q, hof { X().p() }) }.go()) }.go() }
+    fun objects(): Any? { class X { fun p() = q }; return object : R { override fun go() = listOf(q, hof { X().p() }, object : R { override fun go() = listOf(q, hof { X().p() }) }.go()) }.go() }
     fun lazies(): Any? { class X { fun p() = q }; fun h() = q
         return object : R { val x = q; val y by lazy { X().p() }; val z = lazy { h() + x }; override fun go() = listOf(x, y, z.value) }.go() }
     fun locals(): Any? { class X { fun p() = q }; class Y { fun a() = q
@@ -89,6 +77,18 @@ enum class E(val q: Int) { P(4) { override fun m(): Any? { class X { fun p() = q
     fun b(): Any? { class X { fun p() = q }; fun h() = q
         return object : R { override fun go() = listOf(q, hof { X().p() }, h(), hof { h() }) }.go() }
 }
+// A suspending local function in an interface
+var paused: Continuation<Unit>? = null
+suspend fun pause(): Unit = suspendCoroutineUninterceptedOrReturn { paused = it; COROUTINE_SUSPENDED }
+interface S { val q: Int
+    suspend fun m(): Any? { suspend fun h(k: Int): Int { pause(); return q + k }
+        return h(1) } }
+class T(override val q: Int) : S
+fun suspended(): Any? { var r: Any? = null; suspend { T(3).m() }.startCoroutine(Continuation(EmptyCoroutineContext) { r = it.getOrThrow() }); paused!!.resume(Unit); return r }
+
+// Copies of a library's objects
+class U(val w: Int) { fun a(): Any? = direct { w }; fun b(): Any? = inLambda { w } }
+
 fun p(n: String, f: () -> Any?) { println(n + " => " + try { f() } catch (t: Throwable) { t.toString().take(150) }) }
 fun main() { val a = A(1); val o = A(9)
     p("objects") { a.objects() }; p("lazies") { a.lazies() }; p("locals") { a.locals() }; p("defaults") { a.defaults() }; p("sequences") { a.sequences() }; p("nested") { a.nested() }; p("nestedK") { a.nestedK() }

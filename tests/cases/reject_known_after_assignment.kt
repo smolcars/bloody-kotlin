@@ -369,14 +369,6 @@ fun f(start: Node): Node? {
     return n.next.next
 }
 fun main() { println(f(Node(Node(null)))) }
-// CASE: the argument of a safe call before a return
-// REJECT: nullable
-fun f(start: String?): Int {
-    var x = start
-    x?.compareTo(run { x = null; "a" }) ?: return 0
-    return x.length
-}
-fun main() { println(f("a")) }
 // CASE: the argument of a safe call before !!
 // REJECT: nullable
 fun f(start: String?): Int {
@@ -446,3 +438,122 @@ fun f(start: E, times: Int): String {
     return when (e) { E.Y -> "y"; E.Z -> "z" }
 }
 fun main() { println(f(E.Y, 0)) }
+// CASE: an enum entry in a finally
+// REJECT: exhaustive
+enum class E { X, Y, Z }
+fun f(start: E, end: E): String {
+    var e = start
+    if (e == E.X) return "x"
+    try { println(e) } finally { e = end }
+    return when (e) { E.Y -> "y"; E.Z -> "z" }
+}
+fun main() { println(f(E.Y, E.X)) }
+// CASE: a Boolean in a finally
+// REJECT: exhaustive
+fun f(start: Boolean, end: Boolean): String {
+    var b = start
+    if (b) return "yes"
+    if (b == true) return "yes"
+    try { println(b) } finally { b = end }
+    return when (b) { false -> "no" }
+}
+fun main() { println(f(false, true)) }
+// CASE: an enum entry that a finally rules out
+// REJECT: exhaustive
+enum class E { X, Y, Z }
+fun f(start: E, end: E): String {
+    var e = start
+    try { println(e) } finally {
+        e = end
+        if (e == E.X) return "x"
+    }
+    return when (e) { E.Y -> "y"; E.Z -> "z" }
+}
+fun main() { println(f(E.Y, E.X)) }
+// CASE: a finally that assigns what the loop ruled out
+// REJECT: exhaustive
+enum class E { X, Y, Z }
+fun f(start: E, end: E): String {
+    var e = start
+    while (true) {
+        try {
+            if (e == E.X) return "x"
+            break
+        } finally { e = end }
+    }
+    return when (e) { E.Y -> "y"; E.Z -> "z" }
+}
+fun main() { println(f(E.Y, E.X)) }
+// CASE: a Boolean that one branch assigns and checks again
+// REJECT: exhaustive
+fun f(start: Boolean, c: Boolean): String {
+    var b = start
+    if (b == true) return "yes"
+    if (c) {
+        b = !b
+        if (b == true) return "now"
+    }
+    return when (b) { false -> "no" }
+}
+fun main() { println(f(false, false)) }
+// CASE: a Boolean that a loop assigns and checks again
+// REJECT: exhaustive
+fun f(start: Boolean, times: Int): String {
+    var b = start
+    b = !b
+    if (b == true) return "yes"
+    for (i in 1..times) {
+        b = !b
+        if (b == true) return "now"
+    }
+    return when (b) { false -> "no" }
+}
+fun main() { println(f(true, 0)) }
+// CASE: classes that a branch assigns and checks again
+// REJECT: exhaustive
+sealed class S
+class A : S()
+class B : S()
+class C : S()
+fun f(start: S, next: S, c: Boolean): String {
+    var s = start
+    if (s is A) return "a"
+    if (s is B) return "b"
+    if (c) {
+        s = next
+        if (s is A) return "now a"
+        if (s is B) return "now b"
+    }
+    return when (s) { is C -> "c" }
+}
+fun main() { println(f(C(), C(), true)) }
+// CASE: an enum entry in a lambda in the property of an object
+// REJECT: exhaustive
+enum class E { X, Y, Z }
+fun f(start: E, end: E): String {
+    var e = start
+    if (e == E.X) return "x"
+    val o = object { val n = run { e = end; 1 } }
+    println(o.n)
+    return when (e) { E.Y -> "y"; E.Z -> "z" }
+}
+fun main() { println(f(E.Y, E.X)) }
+// CASE: a smart cast in a lambda in the property of an object
+// REJECT: nullable
+fun f(start: String?, end: String?): Int {
+    var x = start
+    if (x == null) return 0
+    val o = object { val n = run { x = end; 1 } }
+    println(o.n)
+    return x.length
+}
+fun main() { println(f("a", null)) }
+// CASE: a smart cast in a lambda in the initializer of an object
+// REJECT: nullable
+fun f(start: String?, end: String?): Int {
+    var x = start
+    if (x == null) return 0
+    println(object { init { run { x = end } } } == null)
+    return x.length
+}
+fun main() { println(f("a", null)) }

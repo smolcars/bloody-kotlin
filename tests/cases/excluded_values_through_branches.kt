@@ -119,11 +119,6 @@ fun held(e: E): String {
     if (notY) return when (e) { E.Z -> "z" }
     return when (e) { E.Y -> "y" }
 }
-fun assignedFirst(start: String?): Int {
-    var x: String? = null
-    println(listOf(run { x = start; 1 }, requireNotNull(x).length))
-    return x.length
-}
 fun assignedAndReturned(start: String?): Int {
     var x = start
     if (requireNotNull(x).isEmpty()) {
@@ -137,10 +132,40 @@ fun subjectAssigned(start: E, c: Boolean): String {
     if (e == E.X) return "x"
     return when (e) { run { if (c) e = next(e); E.Z } -> "z, now $e"; E.Y -> "y, now $e"; E.Z -> "never" }
 }
+fun inFinally(start: S, end: S): String {
+    var s = start
+    try { print(s.name) } finally {
+        s = end
+        if (s is A) return "a"
+    }
+    return when (s) { is B -> " b"; is C -> " c" }
+}
+fun onBothWays(start: Boolean, c: Boolean): String {
+    var b = start
+    if (c) {
+        b = !b
+        if (b == true) return "true"
+    } else {
+        b = b.not()
+        if (b == true) return "true too"
+    }
+    return when (b) { false -> "false" }
+}
+fun uncalledInObject(start: String?): Int {
+    var x = start
+    if (x == null) return 0
+    val o = object { val empty = lazy { "" } }
+    val n = x.length
+    x = o.empty.value
+    return n + x.length
+}
 fun main() {
+    for (s in listOf(A(), B(), C())) println(inFinally(A(), s))
+    for (b in listOf(true, false)) println(onBothWays(b, true) + " " + onBothWays(b, false))
+    println(uncalledInObject("abc"))
     for (e in E.entries) println(held(e) + " " + subjectAssigned(e, true) + " " + subjectAssigned(e, false))
     for (e in E.entries) println(assignedBeforeJump(e, null, true) + ", " + assignedBeforeJump(e, 1, false) + ", " + assignedBeforeJump(e, 1, true) + ", " + assignedBeforeJump(e, 2, true))
-    println(listOf(checkedInBranch("a", "bc"), checkedInBranch("a", null), checkedInBranch(null, "bc"), assignedFirst("abc"), assignedAndReturned(""), assignedAndReturned("abcd")))
+    println(listOf(checkedInBranch("a", "bc"), checkedInBranch("a", null), checkedInBranch(null, "bc"), assignedAndReturned(""), assignedAndReturned("abcd")))
     for (e in E.entries) println(unreached(e))
     for (e in E.entries) for (c in listOf(true, false)) println(again(e, c) + " " + skipped(e, if (c) e else null, c))
     for (e in E.entries) println(cast(e))

@@ -5,16 +5,16 @@ public interface J {
     Integer getFoo();
 }
 // FILE: Impl.java
-public interface Impl extends G {
-    default Integer getFoo() { return 1; }
+public class Impl implements G {
+    public Integer getFoo() { return 1; }
 }
 // FILE: Main.kt
 interface G {
     val foo: Int?
 }
 
-abstract class Both : Impl, J
+class Both : Impl(), J
 
 fun main() {
-    println("no")
+    println(Both().foo)
 }

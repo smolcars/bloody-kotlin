@@ -157,39 +157,30 @@ pub fn CheckerPtr.parcelize_body(c: check.CheckerPtr, f: syntax.FunDeclPtr, cls:
 priv fn CheckerPtr.parcel_body(c: check.CheckerPtr, f: syntax.FunDeclPtr, cls: types.ClassSymPtr, write: bool) needs { rt.Go } fails { Reported } {
     let class = parcel_class(cls)
     let companion = c.parceler_companion(class, cls, write)?
-    let reader = ParcelReader { c, for_class: [], for_property: [], values: [], types: [], parcelers: [] }
-    if companion.is_nil() { reader.for_class = c.type_parcelers(class.Annotations())? }
+    let for_class = if companion.is_nil() { c.type_parcelers(class.Annotations())? } else { [] }
     let type_args: Vec<plugins.parcelize.Written> = []
     let params = class.TypeParams()
     for i in 0i64..params.len() { type_args.push(parcel_type(erased_bound(params.at(i).Sym()))) }
-    let properties: Vec<plugins.parcelize.Property> = []
-    let kind: plugins.parcelize.TargetKind = if class.Enum() { .Enum } else if class.Object() { .Object } else { .Class }
     let stored = c.parcel_properties(class)
-    // The companion object or the enum class reads its values by itself.
-    if companion.is_nil() && kind != .Enum && (write || kind == .Class) {
-        for i in 0i64..stored.len() {
-            let p = stored.at(i)
-            reader.for_property = c.type_parcelers(p.Modifiers_Annotations())?
-            let value = reader.add(erased(p.Sym().Type()), p.Type(), false)
-            properties.push(plugins.parcelize.Property { name: p.Name().to_str(), value })
-        }
-    }
-    let target = plugins.parcelize.Target {
-        name: check.fqName(cls).to_str(), kind, type_args,
+    let properties: Vec<plugins.parcelize.Property> = []
+    for i in 0i64..stored.len() { properties.push(plugins.parcelize.Property { name: stored.at(i).Name().to_str() }) }
+    let reader = ParcelReader { c, for_class, for_property: [], stored, sources: [], parcelers: [], target: plugins.parcelize.Target {
+        name: check.fqName(cls).to_str(), kind: if class.Enum() { .Enum } else if class.Object() { .Object } else { .Class }, type_args,
         parceler: if companion.is_nil() { .None } else { .Some(check.fqName(companion).to_str()) },
-        properties, has_ignored: stored.len() != class.CtorParams().len(), values: std.mem.take(mut reader.values),
-    }
-    let body = try {
-        if write { plugins.parcelize.write_to_parcel(target)? } else { plugins.parcelize.create_from_parcel(target)? }
-    } catch {
-        plugins.parcelize.Failure.Value { value, whole } => {
-            let t = reader.types[value.index.to_u64()]
-            if write { c.cannot_parcel(class.P(), (if whole { t } else { t.NonNull() }).String()) }
-            return
-        }
-        plugins.parcelize.Failure.Type { shown } => {
-            if write { c.cannot_parcel(class.P(), rt.Str.of(shown)) }
-            return
+        properties, has_ignored: stored.len() != class.CtorParams().len(),
+    } }
+    let body = loop {
+        break try {
+            if write { plugins.parcelize.write_to_parcel(reader.target)? } else { plugins.parcelize.create_from_parcel(reader.target)? }
+        } catch {
+            plugins.parcelize.Missing { what } => {
+                reader.describe(what)
+                continue
+            }
+            plugins.parcelize.Failure { why } => {
+                if write { c.cannot_parcel(class.P(), reader, why) }
+                return
+            }
         }
     }
     let block = c.parcel_block(class, body.source) ?? { return }
@@ -197,7 +188,15 @@ priv fn CheckerPtr.parcel_body(c: check.CheckerPtr, f: syntax.FunDeclPtr, cls: t
     f.set_Body(block)
 }
 
-priv fn CheckerPtr.cannot_parcel(c: check.CheckerPtr, at: syntax.Pos, shown: rt.Str) needs { rt.Go } {
+priv fn CheckerPtr.cannot_parcel(c: check.CheckerPtr, at: syntax.Pos, r: ParcelReader, why: plugins.parcelize.Reason) needs { rt.Go } {
+    let shown = match why {
+        .Reported => return
+        .Value { value, whole } => {
+            let t = r.sources[value.index.to_u64()].ty
+            (if whole { t } else { t.NonNull() }).String()
+        }
+        .Type { shown } => rt.Str.of(shown)
+    }
     c.unsupported(at, rt.text("parcelize"), rt.text("parcelize can't write a property of type %s"), rt.slice_of<rt.Iface>([bridge.text(shown)]))
 }
 
@@ -367,67 +366,123 @@ priv struct ParcelReader {
     /// The `@TypeParceler`s of the class and of the property.
     for_class: Vec<TypeParceler>
     for_property: Vec<TypeParceler>
-    values: Vec<plugins.parcelize.Value>
-    /// The type of each value.
-    types: Vec<types.Type>
+    stored: rt.Slice<syntax.CtorParamPtr>
+    /// What each value of `target` describes.
+    sources: Vec<ParcelType>
     /// The classes that `Parceler.Class` numbers.
     parcelers: Vec<types.ClassSymPtr>
+    target: plugins.parcelize.Target
 }
 
-/// Describes a type and those that the plugin asks for in it. `ref` is the type as it is
-/// written, or nil. `in_data` says that it is a property of a class annotated `@DataClass`.
-priv fn ParcelReader.add(mut r: ParcelReader, t: types.Type, ref: syntax.TypeRefPtr, in_data: bool) -> plugins.parcelize.ValueId needs { rt.Go } {
+/// A type and how it is written, or nil. `in_data` says that it is in a class annotated
+/// `@DataClass`.
+@derive(Copy)
+priv struct ParcelType {
+    ty: types.Type
+    ref: syntax.TypeRefPtr
+    in_data: bool
+}
+
+/// Describes what the plugin asks for.
+priv fn ParcelReader.describe(mut r: ParcelReader, needed: plugins.parcelize.Needed) needs { rt.Go } {
+    match needed {
+        .Property { index } => {
+            let p = r.stored.at(index.to_i64())
+            let ty: plugins.parcelize.Described = .Wrong
+            if (try r.c.type_parcelers(p.Modifiers_Annotations())) is .Ok(found) {
+                r.for_property = found.clone()
+                ty = .As(r.add(ParcelType { ty: erased(p.Sym().Type()), ref: p.Type(), in_data: false }))
+            }
+            r.target.properties[index].ty = ty
+        }
+        .Part { of, index } => {
+            let source = r.sources[of.index.to_u64()]
+            let t = source.ty.NonNull()
+            let i = index.to_i64()
+            let part = ParcelType { ty: parcel_part(t, i), ref: written_arg(source.ref, t, i), in_data: source.in_data }
+            if !has_written_args(t) { part.ref = syntax.TypeRefPtr {} }
+            let value = r.add(part)
+            r.target.values[of.index.to_u64()].parts[index].ty = .As(value)
+        }
+        .Field { of, index } => {
+            let t = r.sources[of.index.to_u64()].ty.NonNull()
+            let p = data_properties(t.C)[index]
+            let value = r.add(ParcelType { ty: types.Subst_Apply(r.c.memberSubst(t, t.C), p.PropSym().Type()), ref: p.Type(), in_data: true })
+            r.target.values[of.index.to_u64()].fields[index].ty = .As(value)
+        }
+    }
+}
+
+priv fn ParcelReader.add(mut r: ParcelReader, source: ParcelType) -> plugins.parcelize.ValueId needs { rt.Go } {
+    let t = source.ty
+    let parceler = r.custom(t, source.ref)
+    let raw = parceler is .None && r.c.is_raw(source.ref)
+    let parts: Vec<plugins.parcelize.Part> = []
+    let fields: Vec<plugins.parcelize.Property> = []
+    let kind: plugins.parcelize.Kind = if parceler is .None { r.kind(mut parts, mut fields, source) } else { .Other }
+    r.target.values.push(plugins.parcelize.Value { kind, ty: type_text(t), is_value: types.IsValue(t), parceler, raw, parts, fields })
+    r.sources.push(source)
+    plugins.parcelize.ValueId { index: (r.sources.len() - 1).to_u32() }
+}
+
+priv fn type_text(t: types.Type) -> plugins.parcelize.TypeText needs { rt.Go } {
     let text = parcel_type(t)
     if t.N && text is .Kotlin(_) { text = parcel_type(t.NonNull()) }
-    let value = plugins.parcelize.Value { kind: .Other, nullable: t.N, text, parceler: r.custom(t, ref) }
-    if value.parceler is .None {
-        value.raw = r.c.is_raw(ref)
-        r.add_kind(mut value, t.NonNull(), ref, in_data)
-    }
-    value.is_value = types.IsValue(t)
-    r.types.push(t)
-    r.values.push(move value)
-    plugins.parcelize.ValueId { index: (r.values.len() - 1).to_u32() }
+    plugins.parcelize.TypeText { text, nullable: t.N, is_function: t.IsFunc() }
 }
 
-priv fn ParcelReader.add_kind(mut r: ParcelReader, mut value: plugins.parcelize.Value, t: types.Type, ref: syntax.TypeRefPtr, in_data: bool) needs { rt.Go } {
-    value.kind = match t.K {
-        types.String => .String
-        types.Int => .Primitive(.Int)
-        types.Long => .Primitive(.Long)
-        types.Float => .Primitive(.Float)
-        types.Double => .Primitive(.Double)
-        types.Byte => .Primitive(.Byte)
-        types.Short => .Primitive(.Short)
-        types.Char => .Primitive(.Char)
-        types.Bool => .Primitive(.Boolean)
-        types.Any => .Any
-        _ => .Other
+/// The kind of a type, with the types in it that matter.
+priv fn ParcelReader.kind(r: ParcelReader, mut parts: Vec<plugins.parcelize.Part>, mut fields: Vec<plugins.parcelize.Property>, source: ParcelType) -> plugins.parcelize.Kind needs { rt.Go } {
+    let t = source.ty.NonNull()
+    match t.K {
+        types.String => return .String
+        types.Int => return .Primitive(.Int)
+        types.Long => return .Primitive(.Long)
+        types.Float => return .Primitive(.Float)
+        types.Double => return .Primitive(.Double)
+        types.Byte => return .Primitive(.Byte)
+        types.Short => return .Primitive(.Short)
+        types.Char => return .Primitive(.Char)
+        types.Bool => return .Primitive(.Boolean)
+        types.Any => return .Any
+        types.Class => ()
+        _ => return .Other
     }
-    if t.K != types.Class { return }
-    if t.IsFunc() {
-        if !t.IsSuspendFunc() && !t.IsComposableFunc() && t.Contexts() == 0 { value.kind = .Function }
-        return
-    }
+    if t.IsFunc() { return if t.IsSuspendFunc() || t.IsComposableFunc() || t.Contexts() > 0 { .Other } else { .Function } }
     let cls = t.C
     cls.Ensure()
     let class = plugins.parcelize.Class {
         kotlin_name: cls.KotlinName().to_str(), java_name: cls.Name().to_str(), qualified: check.fqName(cls).to_str(),
     }
-    if plugins.parcelize.is_known(class.kotlin_name, class.java_name) {
-        match plugins.parcelize.parts_of(class.kotlin_name, class.java_name) {
-            .None => ()
-            .Arguments { count } => {
-                for i in 0..count.to_i64() { value.parts.push(r.add(readable_arg(t, i), written_arg(ref, t, i), in_data)) }
-            }
-            .Element => value.parts.push(r.add(types.ArrayElem(t), written_arg(ref, t, 0), in_data))
-            .Primitive { primitive } => value.parts.push(r.add(primitive_type(primitive), syntax.TypeRefPtr {}, in_data))
+    if plugins.parcelize.parts_of(class.kotlin_name, class.java_name) is .Some(known) {
+        let count = match known {
+            .None => 0u32
+            .Element | .Primitive(_) => 1
+            .Arguments { count } => count
         }
-    } else {
-        class.nature = r.c.parcel_nature(cls, in_data || !parcel_annotation(ref, "DataClass").is_nil())
-        if class.nature == .Data { value.fields = r.fields(t) }
+        for i in 0..count.to_i64() { parts.push(plugins.parcelize.Part { text: type_text(parcel_part(t, i)) }) }
+        return .Class(move class)
     }
-    value.kind = .Class(move class)
+    class.nature = r.c.parcel_nature(cls, source.in_data || !parcel_annotation(source.ref, "DataClass").is_nil())
+    if class.nature == .Data {
+        for p in data_properties(cls) {
+            if p.is_nil() || is_hidden(p.Visibility()) || p.PropSym().is_nil() {
+                fields.push(plugins.parcelize.Property { name: "", ty: .Wrong })
+                break
+            }
+            fields.push(plugins.parcelize.Property { name: p.Name().to_str() })
+        }
+    }
+    .Class(move class)
+}
+
+/// One of the types in a type that the plugin's `parts_of` lists.
+priv fn parcel_part(t: types.Type, i: i64) -> types.Type needs { rt.Go } {
+    match plugins.parcelize.parts_of(t.C.KotlinName().to_str(), t.C.Name().to_str()) ?? .None {
+        .Element => types.ArrayElem(t)
+        .Primitive { primitive } => primitive_type(primitive)
+        .Arguments { .. } | .None => readable_arg(t, i)
+    }
 }
 
 /// What a class is that the plugin doesn't know by name. `by_properties` says that a data
@@ -453,25 +508,15 @@ priv fn has_creator(cls: types.ClassSymPtr) -> bool needs { rt.Go } {
 }
 
 /// The properties of a data class's constructor. kotlinc reports an error for one that the
-/// class can't see, and crashes on a data class of another module.
-priv fn ParcelReader.fields(mut r: ParcelReader, t: types.Type) -> Vec<plugins.parcelize.Field> needs { rt.Go } {
-    let (class, ok) = syntax.ClassDeclPtr.narrow(t.C.Decl())
-    if !ok || is_hidden(class.CtorMods_Visibility()) { return [plugins.parcelize.Field { name: "", value: .None }] }
-    let fields: Vec<plugins.parcelize.Field> = []
-    let subst = r.c.memberSubst(t, t.C)
+/// class can't see, and crashes on a data class of another module. For such a class, or one
+/// whose constructor is hidden, this is a nil.
+priv fn data_properties(cls: types.ClassSymPtr) -> Vec<syntax.CtorParamPtr> needs { rt.Go } {
+    let (class, ok) = syntax.ClassDeclPtr.narrow(cls.Decl())
+    if !ok || is_hidden(class.CtorMods_Visibility()) { return [syntax.CtorParamPtr {}] }
+    let found: Vec<syntax.CtorParamPtr> = []
     let params = class.CtorParams()
-    for i in 0i64..params.len() {
-        let p = params.at(i)
-        if !p.IsProp() { continue }
-        let name = p.Name().to_str()
-        if is_hidden(p.Visibility()) || p.PropSym().is_nil() {
-            fields.push(plugins.parcelize.Field { name, value: .None })
-            break
-        }
-        let value = r.add(types.Subst_Apply(subst, p.PropSym().Type()), p.Type(), true)
-        fields.push(plugins.parcelize.Field { name, value: .Some(value) })
-    }
-    fields
+    for i in 0i64..params.len() { if params.at(i).IsProp() { found.push(params.at(i)) } }
+    found
 }
 
 priv fn is_hidden(visibility: u8) -> bool { visibility == syntax.Private || visibility == syntax.Protected }
@@ -529,7 +574,7 @@ priv fn ParcelReader.symbols(r: ParcelReader, symbols: [plugins.parcelize.Symbol
                 (id, id.T())
             }
             .Creator { value } => {
-                let of = r.types[value.index.to_u64()].NonNull()
+                let of = r.sources[value.index.to_u64()].ty.NonNull()
                 let t = types.GenericType(creator, rt.slice_of<types.Arg>([types.Arg { T: of }]))
                 let id = syntax.IdentPtr.new_(syntax.Ident { Name: rt.text("CREATOR"), Sym: types.VarSymPtr.new_(types.VarSym { Name: rt.text("CREATOR"), Kind: types.Static, Owner: of.C, Type: t, Resolved: true }) })
                 id.set_P(at)
@@ -648,7 +693,7 @@ priv fn names_type_param(t: types.Type) -> bool needs { rt.Go } {
 /// Whether the plugin writes values of a type by its type arguments.
 priv fn has_written_args(t: types.Type) -> bool needs { rt.Go } {
     if t.K != types.Class { return false }
-    match plugins.parcelize.parts_of(t.C.KotlinName().to_str(), t.C.Name().to_str()) {
+    match plugins.parcelize.parts_of(t.C.KotlinName().to_str(), t.C.Name().to_str()) ?? .None {
         .Arguments { .. } | .Element => true
         _ => false
     }

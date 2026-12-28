@@ -128,6 +128,9 @@ class Records(unittest.TestCase):
         line, report = self.compare(old, new)
         self.assertIn("1 of 2 compiles differ", line)
         self.assertIn("exit code 0 -> didn't finish", report)
+        line, _ = self.compare(new, new)
+        self.assertIn("identical: 1 compiles", line)
+        self.assertIn("1 took too long on both sides", line)
 
     def test_an_invalid_answer_is_recorded(self):
         record = self.record("old", ["byte"], byte="b")

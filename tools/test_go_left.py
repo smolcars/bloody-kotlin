@@ -5,7 +5,7 @@ from go_left import count, growth, measure, table
 
 class GoLeft(unittest.TestCase):
     def test_counts_uses_in_code_only(self):
-        lines, uses = measure("// rt.Go\nfn f(h: rt.Go, s: rt.Str) { gen.call_1(h); my.gen.x }\n  // gc_scope\ngc_scope(h) // rt.Gopher\nstart.Go\n")
+        lines, uses = measure("// rt.Go\nfn f(h: rt.Go, s: rt.Str) { gen.call_1(h); my.gen.x }\n  // gc_scope\nrt.gc_enter() // rt.Gopher\nstart.Go\n")
         self.assertEqual(lines, 5)
         self.assertEqual(uses, {"rt.Go": 1, "rt.Str": 1, "gen.*": 1, "gc_*": 1})
 

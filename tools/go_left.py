@@ -15,7 +15,7 @@ import tarfile
 
 ROOT = Path(__file__).resolve().parent.parent
 PATTERNS = {"rt.Go": r"rt\.Go\b", "rt.Iface": r"rt\.Iface\b", "rt.Func": r"rt\.Func\b", "rt.Str": r"rt\.Str\b",
-            "rt.Slice": r"rt\.Slice\b", "rt.Map": r"rt\.Map\b", "gc_*": r"gc_\w+", "gen.*": r"gen\.\w+", "typeid.*": r"typeid\.\w+"}
+            "rt.Slice": r"rt\.Slice\b", "rt.Map": r"rt\.Map\b", "gc_*": r"(?:rt\.)?gc_\w+", "gen.*": r"gen\.\w+", "typeid.*": r"typeid\.\w+"}
 USE = re.compile("|".join(rf"(?<![\w.])({pattern})" for pattern in PATTERNS.values()))
 FOLDERS = ("compiler", "rt")
 
@@ -54,6 +54,10 @@ def files_in(commit):
         raise ValueError(f"Can't read {commit}")
 
 
+def uses_of(package):
+    return sum(package["uses"].values())
+
+
 def total(packages):
     return dict(lines=sum(p["lines"] for p in packages.values()), free=sum(p["free"] for p in packages.values()),
                 uses=sum((p["uses"] for p in packages.values()), Counter()))
@@ -61,21 +65,21 @@ def total(packages):
 
 def table(packages):
     """A row per package, those with the most uses first."""
-    rows = sorted(packages.items(), key=lambda item: (-item[1]["uses"].total(), -item[1]["lines"]))
+    rows = sorted(packages.items(), key=lambda item: (-uses_of(item[1]), -item[1]["lines"]))
     yield "| Package | Lines | Free of Go | Uses | " + " | ".join(PATTERNS) + " |"
     yield "| --- |" + " ---: |" * (len(PATTERNS) + 3)
     for name, p in [("**All**", total(packages)), *rows]:
-        cells = [f"{p['lines']:,}", f"{100 * p['free'] / max(1, p['lines']):.1f}%", f"{p['uses'].total():,}",
+        cells = [f"{p['lines']:,}", f"{100 * p['free'] / max(1, p['lines']):.1f}%", f"{uses_of(p):,}",
                  *(f"{p['uses'][key]:,}" for key in PATTERNS)]
         yield f"| {name} | " + " | ".join(cells) + " |"
 
 
 def growth(old, new):
     """Packages with more uses than before, unless other packages lost as many."""
-    before, after = total(old)["uses"].total(), total(new)["uses"].total()
+    before, after = uses_of(total(old)), uses_of(total(new))
     if after <= before:
         return {}
-    uses = {name: (old[name]["uses"].total() if name in old else 0, p["uses"].total()) for name, p in new.items()}
+    uses = {name: (uses_of(old[name]) if name in old else 0, uses_of(p)) for name, p in new.items()}
     return {name: pair for name, pair in uses.items() if pair[1] > pair[0]}
 
 
@@ -88,7 +92,7 @@ def main():
     print(json.dumps(packages, indent=1) if args.json else "\n".join(table(packages)))
     if args.against:
         old = count(files_in(args.against))
-        before, after = total(old)["uses"].total(), total(packages)["uses"].total()
+        before, after = uses_of(total(old)), uses_of(total(packages))
         print(f"\n{before:,} uses in {args.against[:12]}, {after:,} now ({after - before:+,})")
         grown = growth(old, packages)
         for name, (was, now) in grown.items():

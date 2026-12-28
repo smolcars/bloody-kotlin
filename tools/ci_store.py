@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Share results between CI runs as artifacts, which any run can read, unlike the caches of a pull request.
 
-  key FOLDER       print the name of everything that the compiler in this checkout is built from
-  get NAME FOLDER  unpack the newest artifact with this name there, or fail if there is none
-  passed NAME      print the number of a run with this artifact in which every job passed, if there is one
+  key TARGET FOLDER  print the name of everything that this checkout's bloody-kotlin or verify-kotlin is built from
+  get NAME FOLDER    unpack the newest artifact with this name there, or fail if there is none
+  passed NAME        print the number of a run with this artifact in which every job passed, if there is one
 """
 import hashlib
 import json
@@ -15,9 +15,9 @@ import tempfile
 import zipfile
 
 
-def compiler_key(checkout):
+def key(target, checkout):
     """The checkout's own tools say what its build depends on."""
-    code = "import json; from apps.artifacts import COMPILER, inputs; print(json.dumps(inputs(COMPILER), sort_keys=True))"
+    code = f"import json; from apps.artifacts import inputs; print(json.dumps(inputs({target!r}), sort_keys=True))"
     record = subprocess.check_output([sys.executable, "-c", code], cwd=checkout, text=True,
                                      env=dict(os.environ, PYTHONPATH=str(Path(checkout).resolve() / "tools")))
     return f"{os.environ['RUNNER_ARCH']}-{hashlib.sha256(record.strip().encode()).hexdigest()}"
@@ -60,12 +60,12 @@ def get(name, folder):
 
 
 if __name__ == "__main__":
-    match sys.argv[1:]:
-        case ["key", checkout]:
-            print(compiler_key(checkout))
-        case ["get", name, folder]:
-            sys.exit(0 if get(name, Path(folder)) else f"No artifact {name}")
-        case ["passed", name]:
-            print(passed(name))
-        case _:
-            sys.exit(__doc__)
+    command, *args = sys.argv[1:] or [""]
+    if command == "key" and len(args) == 2:
+        print(key(*args))
+    elif command == "get" and len(args) == 2:
+        sys.exit(0 if get(args[0], Path(args[1])) else f"No artifact {args[0]}")
+    elif command == "passed" and len(args) == 1:
+        print(passed(*args))
+    else:
+        sys.exit(__doc__)

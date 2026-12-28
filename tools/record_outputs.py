@@ -5,7 +5,7 @@ The programs are tests/cases, those of compare_generated.py and JetBrains' two s
 passes or fails as it does without a record. The record in FOLDER has the exit code, the messages and
 the class files of every compile. Compare two of them with tools/compare_records.py.
 
-For a build from another commit, --compiler takes it and --any-result ignores what it gets wrong.
+For a build from another commit, --compiler takes it, with its test runner in the work folder, and --any-result ignores what it gets wrong.
 """
 import argparse
 import hashlib
@@ -19,7 +19,7 @@ import sys
 import tempfile
 import time
 
-from apps.artifacts import COMPILER, ROOT, VERIFIER, git, verified_origin, workspace
+from apps.artifacts import COMPILER, ROOT, VERIFIER, digest, git, verified_origin, workspace
 from compare_kotlin import BASELINE, REPORTS, compare_reports, pinned_inputs, run_suite
 from compare_outputs import destination, read_tree, text
 from compare_packages import test_environment
@@ -31,11 +31,11 @@ SUITES = (*ENDS, "box", "diagnostics")
 
 
 def format_key(commit):
-    """Names the programs of a commit's tests and everything in this checkout that decides how they run and are recorded."""
+    """Names, together with the compiler's sources, the programs of a commit's tests and everything in this checkout that decides how they run and are recorded."""
     h = hashlib.sha256()
     files = [TOOLS / name for name in ("record_outputs.py", "compare_cases.py", "compare_generated.py", "compare_kotlin.py", "compare_outputs.py",
                                        "CaseWorker.java", "inputs.tsv")]
-    for file in [*files, *sorted((ROOT / "compiler/bench/conformance").glob("*.blood"))]:
+    for file in files:
         h.update(file.name.encode() + b"\0" + hashlib.sha256(file.read_bytes()).digest())
     for tests in ("tests/cases", "tests/generated/Prelude.kt"):
         h.update(git(ROOT, "rev-parse", f"{commit}:{tests}").encode())
@@ -208,6 +208,9 @@ def main():
     env = test_environment(work)
     folder = args.folder.absolute()
     folder.mkdir(parents=True, exist_ok=True)
+    # As compare_kotlin.py does, see that nothing replaces a build or the reports while they are in use.
+    used = [binary, *([work / "bin" / VERIFIER, *(BASELINE / name for name in REPORTS)] if {"box", "diagnostics"} & set(suites) else [])]
+    digests = [digest(file) for file in used]
     wrong = []
     with tempfile.TemporaryDirectory(dir=env["TMPDIR"]) as scratch:
         for suite in suites:
@@ -235,6 +238,8 @@ def main():
                 except ValueError as error:
                     print(error)
                     passed = False
+            if digests != [digest(file) for file in used]:
+                raise SystemExit(f"A build or the baseline changed during {suite}")
             (folder / f"{suite}.done").touch()
             print(f"{suite} {'passed' if passed else 'FAILED'} after {time.monotonic() - start:.0f} s", flush=True)
             if not passed:

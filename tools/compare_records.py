@@ -147,7 +147,9 @@ def compare(old, new, names, details=None):
     shared = keys[0] & keys[1]
     different = [(a, b) for key in sorted(shared) for a, b in zip(old.programs[key], new.programs[key]) if result(a) != result(b)]
     uneven = sum(len(old.programs[key]) != len(new.programs[key]) for key in shared)
-    count = sum(min(len(old.programs[key]), len(new.programs[key])) for key in shared)
+    # A compile that neither side finished says nothing about its output.
+    unfinished = sum(a["code"] == b["code"] == UNFINISHED for key in shared for a, b in zip(old.programs[key], new.programs[key]))
+    count = -unfinished + sum(min(len(old.programs[key]), len(new.programs[key])) for key in shared)
     only = [sorted({record.programs[key][0]["name"] for key in side - shared}) for record, side in zip((old, new), keys)]
 
     line = "identical" if not different else f"{len(different)} of {count:,} compiles differ"
@@ -155,6 +157,8 @@ def compare(old, new, names, details=None):
         line = "nothing was compared"
     elif not different:
         line += f": {count:,} compiles gave the same class files, messages and exit codes"
+    if unfinished:
+        line += f". {unfinished} took too long on both sides and can't be compared"
     if uneven:
         line += f". {uneven} programs were compiled more often on one side"
     if any(only):

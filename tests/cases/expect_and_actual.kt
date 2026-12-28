@@ -1,5 +1,6 @@
 // CASE: matching
 // NAMES: -Xmulti-platform -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt
+// OTHER ORDER: ours reports the common sources first, where kotlinc sorts all files by path
 // FILE: common.kt
 expect class C() {
     fun o(): String
@@ -77,6 +78,7 @@ actual class C {
 }
 // CASE: classes are in beta
 // NAMES: -Xmulti-platform -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt
+// OTHER ORDER: ours reports the common sources first, where kotlinc sorts all files by path
 // FILE: common.kt
 expect class C {
     class Nested
@@ -134,6 +136,7 @@ actual fun f(): String = ""
 actual fun g(): String = ""
 // CASE: must-use member of an expect interface
 // NAMES: -Xmulti-platform -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt -Xreturn-value-checker=check
+// OTHER ORDER: ours reports the common sources first, where kotlinc sorts all files by path
 // FILE: common.kt
 @MustUseReturnValues
 expect interface A {
@@ -196,6 +199,7 @@ fun test(a: C, x: Any?) {
 actual open class A actual constructor()
 // CASE: warnings in common code
 // NAMES: -Xmulti-platform -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt
+// OTHER ORDER: ours reports the common sources first, where kotlinc sorts all files by path
 // ONLY OURS: common.kt:7:43: warning: ATOMIC_REF_CALL_ARGUMENT_WITHOUT_CONSISTENT_IDENTITY
 // FILE: common.kt
 expect interface E {

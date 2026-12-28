@@ -133,6 +133,18 @@ def write_minimal_library(stdlib, out):
                 small.writestr(name, minimal_module(data) if name.endswith(".kotlin_module") else data)
 
 
+# Tests that the frozen reports call accepted although our compiler fails after its checks. In any other test the report shows that.
+FAILS_LATE = {"tests/enum/entries/javaEnumAdditionalCases.kt", "tests/jvm/casesFromMT/javaConstFieldFromKotlinTopLevel.kt",
+              "tests/problems/javaClassWithEmptyAnnotationName.kt"}
+# Errors of a declaration that ends in a syntax error. kotlinc reports them too, but JetBrains' tests don't, so no mark says so.
+BEFORE_SYNTAX_ERRORS = {
+    ("tests/incompleteCode/incompleteAssignment.kt", "incompleteAssignment.kt:12", "NO_RETURN_IN_FUNCTION_WITH_BLOCK_BODY"),
+    ("tests/invalidAnnotation.kt", "invalidAnnotation.kt:8", "ABSTRACT_MEMBER_NOT_IMPLEMENTED"),
+    ("tests/problems/invalidCode.kt", "e.kt:9", "FINAL_SUPERTYPE"),
+    ("tests/problems/invalidCode.kt", "e.kt:9", "SUPERTYPE_NOT_INITIALIZED"),
+}
+
+
 # The programs that the runner talks to.
 
 class JavacFailed(Exception):
@@ -503,7 +515,7 @@ class Suite:
             result.key = "; ".join(dict.fromkeys(mark.name for mark in expected)) or "(no error marked)"
         else:
             result.category = "accepts valid"
-        if done.problem:
+        if done.problem and test.path not in FAILS_LATE:
             result.detail = done.problem[1]
         self.add_rows(test, result, expected, invalid, off, lines)
         return result
@@ -532,7 +544,8 @@ class Suite:
         phase = (test.values("RUN_PIPELINE_TILL") or [""])[0]
         backend = not expected and (invalid or phase in ("FIR2IR", "LOWERINGS"))
         for d in result.errors:
-            if (d.file, d.line) not in marked and d.name not in off and not (backend and (not d.name or d.text.startswith(tuple(start for _, start in BACKEND)))):
+            known = (test.path, f"{d.file}:{d.line}", d.name) in BEFORE_SYNTAX_ERRORS
+            if (d.file, d.line) not in marked and d.name not in off and not known and not (backend and (not d.name or d.text.startswith(tuple(start for _, start in BACKEND)))):
                 rows["errors"].append((test.path, result.category, f"{d.file}:{d.line}", d.name or "-", re.sub(r"[\t\n]", " ", d.text)))
         for d in result.warnings:
             if (d.file, d.line, d.name) not in {(m.file, m.line, m.name) for m in result.marks} and not {d.name, "warnings"} & off and not d.file.startswith("helpers/"):

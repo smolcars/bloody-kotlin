@@ -1,0 +1,151 @@
+/// Tests of a class path that many threads use at the same time.
+namespace classpath
+
+priv extern service Bodies {
+    @c_symbol("test_load_class")
+    fn load_class() -> std.ffi.CFn<u64>;
+    @c_symbol("test_read_dependency")
+    fn read_dependency() -> std.ffi.CFn<u64>;
+    @c_symbol("test_open_jar")
+    fn open_jar() -> std.ffi.CFn<u64>;
+}
+
+/// What the threads that load classes share: each takes one of the names, and says whether it found the class.
+@derive(Copy)
+priv struct Loading { path: Path, names: arena.Row<arena.Bytes>, found: arena.Row<bool> }
+
+@c_fn("test_load_class")
+priv fn load_class(at: u64) -> u64 {
+    provide { std.Unsafe, rt.C } {
+        let start = rt.load<parallel.Start>(at)
+        provide { rt.Thread.Live(start.block) } {
+            let loading = (rt.Ptr<Loading> { h: start.shared }).get()
+            loading.found.set(start.index, loading.path.class(loading.names.at(start.index % loading.names.len()).view()) is .Some(_))
+            start.group.finish()
+        }
+    }
+    0
+}
+
+priv fn check_loading() needs { arena.Memory, Bodies } fails { failures.Failure } {
+    let p = opened(find_jdk()?, [])?
+    defer { p.close() }
+    let names = row([arena.text("java/lang/String"), arena.text("java/lang/Math"), arena.text("java/util/Random"), arena.text("java/math/BigInteger")])
+    let loading = Loading { path: p, names: names, found: arena.Row.zeros<bool>(32) }
+    parallel.on_threads(32, Bodies.load_class(), rt.Ptr.new(loading).h)
+    assert loading.found.view().all({ found => found }) && p.loaded().read().0 == names.len()
+}
+
+test "threads that load the same classes read each once" {
+    provide { std.Unsafe, rt.C, Bodies } {
+        let t = rt.boot("", process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            check_loading()?
+        }
+    }
+}
+
+/// What the threads that read a dependency share: each puts what it got at its own index.
+@derive(Copy)
+priv struct Reading {
+    path: Path
+    /// Counts the reads of the file.
+    reads: rt.shared.Counter
+    data: arena.Row<arena.Row<u8>>
+    readers: arena.Row<u32>
+}
+
+priv fn Reading.read(shared: Reading, index: i64) needs { arena.Memory } {
+    let (p, name) = (shared.path, arena.text("demo/A"))
+    let found = p.find(name) ?? { return }
+    let (entry, class) = (found.entry(), found.found.item)
+    // Reads it as the class path does, and counts.
+    let counted = entry.once<Result<arena.Row<u8>, failures.Failure>>(class, BYTES).get({ =>
+        let _ = shared.reads.add(1)
+        try entry.data_of(entry.files().classes[class.to_u64()].place, name)
+    })
+    if counted is .Ok(first) && (try p.bytes(name)) is .Ok(bytes) && bytes.start() == first.start() { shared.data.set(index, bytes) }
+    if p.class(name.view()) is .Some(_) && (try p.methods(name)) is .Ok(reader) { shared.readers.set(index, reader.handle()) }
+}
+
+@c_fn("test_read_dependency")
+priv fn read_dependency(at: u64) -> u64 {
+    provide { std.Unsafe, rt.C } {
+        let start = rt.load<parallel.Start>(at)
+        provide { rt.Thread.Live(start.block) } {
+            (rt.Ptr<Reading> { h: start.shared }).get().read(start.index)
+            start.group.finish()
+        }
+    }
+    0
+}
+
+priv fn check_reading(root: arena.Bytes) needs { arena.Memory, Bodies } fails { failures.Failure } {
+    let jar = inside(root, "a.jar")
+    write_demo(jar, [], DAY)?
+    let p = opened(arena.Bytes {}, [jar])?
+    defer { p.close() }
+    let reading = Reading { path: p, reads: rt.shared.Counter.new(), data: arena.Row.zeros<arena.Row<u8>>(32), readers: arena.Row.zeros<u32>(32) }
+    parallel.on_threads(32, Bodies.read_dependency(), rt.Ptr.new(reading).h)
+    assert reading.reads.read() == 1 && p.loaded().read().0 == 1
+    // Whoever got other bytes than the counted ones has none here.
+    let (first, reader) = (reading.data.at(0), reading.readers.at(0))
+    assert !first.is_nil() && reading.data.view().all({ data => data.start() == first.start() })
+    assert reader != 0 && reading.readers.view().all({ other => other == reader })
+}
+
+test "threads that read a class file at the same time read it once" {
+    provide { std.Unsafe, rt.C, Bodies } {
+        let t = rt.boot("", process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let root = test_folder()?
+            defer { remove_all(root) }
+            check_reading(root)?
+        }
+    }
+}
+
+/// What the threads that open a JAR share.
+@derive(Copy)
+priv struct Opening { jar: arena.Bytes, paths: arena.Row<Path> }
+
+@c_fn("test_open_jar")
+priv fn open_shared_jar(at: u64) -> u64 {
+    provide { std.Unsafe, rt.C } {
+        let start = rt.load<parallel.Start>(at)
+        provide { rt.Thread.Live(start.block) } {
+            let opening = (rt.Ptr<Opening> { h: start.shared }).get()
+            if (try opened(arena.Bytes {}, [opening.jar])) is .Ok(p) && p.class(b"demo/A") is .Some(_) { opening.paths.set(start.index, p) }
+            start.group.finish()
+        }
+    }
+    0
+}
+
+priv fn check_opening(root: arena.Bytes) needs { arena.Memory, Bodies } fails { failures.Failure } {
+    retain(10)
+    let opening = Opening { jar: inside(root, "a.jar"), paths: arena.Row.zeros<Path>(16) }
+    write_demo(opening.jar, ["X"], DAY)?
+    parallel.on_threads(16, Bodies.open_jar(), rt.Ptr.new(opening).h)
+    assert opening.paths.view().all({ p => !p.is_none() })
+    let first = only_file(opening.paths.at(0))
+    for p in opening.paths.view() {
+        assert only_file(p) == first
+        p.close()
+    }
+    assert counts() == (1, 1)
+}
+
+test "threads that open a JAR at the same time open it once" {
+    provide { std.Unsafe, rt.C, Bodies } {
+        let t = rt.boot("", process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let root = test_folder()?
+            defer { remove_all(root) }
+            check_opening(root)?
+        }
+    }
+}

@@ -1,0 +1,150 @@
+/// Tests of the files that class paths share, and of when they are closed.
+namespace classpath
+
+/// Changes how many files stay open, also of those that no class path uses already.
+priv fn retain(files: i64) needs { arena.Memory } {
+    let s = store()
+    s.lock.lock()
+    s.keep.set(Retention { files: files })
+    let closing = trim()
+    s.lock.unlock()
+    close_all(closing)
+}
+
+/// How many files the store has that no class path uses, and how many in all.
+priv fn counts() -> (i64, i64) needs { arena.Memory } {
+    let s = store()
+    s.lock.lock()
+    let counted = (s.unused.get(), s.files.len())
+    s.lock.unlock()
+    counted
+}
+
+/// Writes a JAR with the class demo/A, which has these fields. It was changed at `changed`, in nanoseconds.
+priv fn write_demo(path: arena.Bytes, fields: [str], changed: i64) needs { arena.Memory } fails { failures.Failure } {
+    write_jar(path, [("demo/A.class", class_with("demo/A", fields)), ("META-INF/demo.kotlin_module", b"module")])?
+    assert rt.native.set_times(path, changed, changed) == 0
+}
+
+/// Puts such a JAR in the place of another one, as a build does.
+priv fn replace_demo(path: arena.Bytes, fields: [str], changed: i64) needs { arena.Memory } fails { failures.Failure } {
+    let made = path.concat(arena.text(".tmp"))
+    write_demo(made, fields, changed)?
+    assert rt.native.rename(made, path) == 0
+}
+
+priv const HOUR: i64 = 3_600_000_000_000
+/// January 1, 2026.
+priv const DAY: i64 = 1_767_225_600_000_000_000
+
+/// The file that a class path of one JAR reads.
+priv fn only_file(p: Path) -> arena.Ref<StoredFile> needs { arena.Memory } {
+    let files = p.parts().files
+    assert files.len() == 1
+    files.at(0)
+}
+
+priv fn check_shared_jar(root: arena.Bytes) needs { arena.Memory } fails { failures.Failure } {
+    retain(10)
+    let jar = inside(root, "a.jar")
+    write_demo(jar, ["X"], DAY)?
+    let p = opened(arena.Bytes {}, [jar])?
+    let q = open(arena.Bytes {}, 0, row([jar]), row([jar]))?
+    assert only_file(p) == only_file(q)
+    let read = p.class(b"demo/A")
+    assert read is .Some(_) && q.class(b"demo/A") == read
+    // The other one read it.
+    assert q.loaded().read().0 == 0
+    // The friends are each class path's own.
+    assert !p.is_friend(arena.text("demo/A")) && q.is_friend(arena.text("demo/A"))
+    p.close()
+    p.close() // without effect
+    assert counts() == (0, 1)
+    q.close()
+    assert counts() == (1, 1)
+    // Who opens the JAR again gets the classes that were read.
+    let again = opened(arena.Bytes {}, [jar])?
+    assert again.class(b"demo/A") == read
+    assert text_of(again.resource(arena.text("META-INF/demo.kotlin_module"))?) == "module"
+    again.close()
+    retain(0)
+    assert counts() == (0, 0)
+}
+
+test "class paths with the same JAR share it and its classes" {
+    provide { std.Unsafe, rt.C } {
+        let t = rt.boot("", process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let root = test_folder()?
+            defer { remove_all(root) }
+            check_shared_jar(root)?
+        }
+    }
+}
+
+/// A JAR that a build replaced is another file, also for the class paths that still read the one before.
+priv fn check_replaced_jar(root: arena.Bytes) needs { arena.Memory } fails { failures.Failure } {
+    retain(10)
+    let jar = inside(root, "a.jar")
+    write_demo(jar, ["X"], DAY)?
+    let old = opened(arena.Bytes {}, [jar])?
+    assert fields_of(old, "demo/A")? == ["X"]
+    replace_demo(jar, ["Y", "Z"], DAY + HOUR)?
+    let new = opened(arena.Bytes {}, [jar])?
+    assert fields_of(new, "demo/A")? == ["Y", "Z"] && only_file(old) != only_file(new)
+    // Nobody can open the old one again, so it is closed with its last user.
+    old.close()
+    assert counts() == (0, 1)
+    new.close()
+    assert counts() == (1, 1)
+    // One that nobody uses is closed when another one takes its place.
+    replace_demo(jar, ["W"], DAY + 2 * HOUR)?
+    let newest = opened(arena.Bytes {}, [jar])?
+    assert counts() == (0, 1) && fields_of(newest, "demo/A")? == ["W"]
+    newest.close()
+    assert counts() == (1, 1)
+}
+
+test "a class path reads the JAR that was there when it was opened" {
+    provide { std.Unsafe, rt.C } {
+        let t = rt.boot("", process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let root = test_folder()?
+            defer { remove_all(root) }
+            check_replaced_jar(root)?
+        }
+    }
+}
+
+/// Of the files that nobody uses, those stay open that were used last.
+priv fn check_retention(root: arena.Bytes) needs { arena.Memory } fails { failures.Failure } {
+    let jars = [inside(root, "a.jar"), inside(root, "b.jar"), inside(root, "c.jar")]
+    for jar in jars { write_demo(jar, [], DAY)? }
+    retain(0)
+    opened(arena.Bytes {}, [jars[0]])?.close()
+    assert counts() == (0, 0)
+    retain(2)
+    for jar in jars {
+        opened(arena.Bytes {}, [jar])?.close()
+        rt.native.sleep(rt.duration.MILLISECOND)
+    }
+    assert counts() == (2, 2)
+    let keys = [key_of(jar, disk.info(jar.view()) catch { e => fail unreadable(e) }) for jar in jars]
+    assert [store().files.has(key) for key in keys] == [false, true, true]
+    retain(1)
+    assert counts() == (1, 1)
+}
+
+test "the files used last stay open" {
+    provide { std.Unsafe, rt.C } {
+        let t = rt.boot("", process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let root = test_folder()?
+            defer { remove_all(root) }
+            check_retention(root)?
+        }
+    }
+}

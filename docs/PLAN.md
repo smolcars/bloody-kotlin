@@ -68,10 +68,9 @@ this order:
    stay the same byte for byte. [What is left](#mechanical-leftovers) has an
    order of its own.
 5. [ ] **Package-by-package rewrite**, from the leaves up.
-6. [ ] **Go's runtime.** Remove the garbage collector first: a normal compile
-   never collects, and the server can restart instead. Then goroutines,
-   channels, panics and deferred calls. What is left of the heap becomes a
-   small typed arena.
+6. [ ] **Go's runtime.** The garbage collector is gone: the server restarts
+   instead. Goroutines, channels, panics and deferred calls are next. What is
+   left of the heap becomes a small typed arena.
 
 All of this is approved. Fixes for plugins and apps, the installer and a first
 release wait until it is done. Phase 6 needs a go-ahead first.
@@ -89,12 +88,19 @@ each part has one owner:
 | Runtime: `rt`, `parallel`, `schedule`, the server | 12,500 | Now. Its first step also removes 20,000 lines of bookkeeping from the other packages. |
 | Tables and type numbers: `gen`, `typeid` | 18,700 | Now |
 | Library packages: the small ones, `kmeta`, `classfile`, `classpath`, `javasrc`, `types`, `driver`, `cmd` | 53,000 | Now, from the leaves up |
-| Plugins: Parcelize, serialization, Compose, Metro | 19,000 | Now, each into a package of its own |
+| Plugins: Compose, serialization, Metro | 17,000 | Now, in this order, each into a [package of its own](../compiler/plugins). Parcelize is done. |
 | Test tools: `bench`, `harness`, `inspect`, `metadump`, `classfile_test` | 14,000 | Now, after a shared proof in CI |
 | Syntax tree: `syntax`, `psi`, `lower` | 28,000 | After the switch to one parser |
 | Checks of declarations in `check` | 47,000 | After the open fixes |
 | Inference and calls in `check` | most of the rest | After the switch of literals and branches |
 | Code generation: `inline`, `codegen` | 55,000 | After the open fixes |
+
+Speed and memory have no limits per change until then, except that nothing may
+get about twice as slow, run out of memory or get slow with the size of the
+input. A speed pass comes at the end.
+
+[go_left.py](../tools/go_left.py) counts the uses of the Go runtime in each
+package. CI fails when a package gets more of them, unless others lose as many.
 
 ### Mechanical leftovers
 
@@ -126,7 +132,8 @@ each part has one owner:
    - [x] The verifier's tables, which only tests use. `defaultOn` stays a variable, because the verifier sets it at
      its start.
    - [x] Error values. They are numbers now, no objects ([known.blood](../compiler/failures/known.blood)).
-   - [ ] Objects that the compiler knows by identity, such as `types.IntType`
+   - [x] Small objects and lists: annotation sites, number tables, system messages, the names a `@Suppress` may give
+   - [ ] The constants of `types.Type`, such as `types.IntType`
    - [ ] The lists of types that can be compared and hashed
    - [ ] Reflection over trees, and the type table
 6. [ ] Remove the type numbers that then have no use.
@@ -241,10 +248,14 @@ order, from the parts that only read to those that others build on. Rows 11 and
 14 take several pull requests, the others one each. The output stays the same
 first. Wrong positions and texts of a part follow in a small pull request.
 
+The rules themselves go to [compiler/checks](../compiler/checks), which works on
+plain values and can't reach the shared heap. `check` keeps a thin edge: it walks
+the declarations, describes each one to the rules and reports what they return.
+
 | Row | Files | Lines | Done |
 | --- | --- | --- | --- |
-| 1 | `exposed`, `explicitapi`, `exposeboxedsealed` | 1,105 | |
-| 2 | `modifiers`, `javaredecl` | 788 | |
+| 1 | `exposed`, `explicitapi`, `exposeboxedsealed` | 1,105 | yes |
+| 2 | `modifiers`, `javaredecl` | 788 | yes |
 | 3 | `expectequals`, `expectignore`, `expectdefaults`, `expectannot` | 2,125 | |
 | 4 | `jvmclash`, `jvmsig`, `versionoverload` | 2,008 | |
 | 5 | `overloads` | 1,222 | |
@@ -259,8 +270,8 @@ first. Wrong positions and texts of a part follow in a small pull request.
 | 14 | `ctor`, `defaults`, `assign`, `companion`, `backingfield`, `richerrors`, `optin`, `declare`, `members`, `class`, `delegation`, `tailrec`, `declinfer`, `value` | 19,438 | |
 
 The other 146,000 lines resolve calls, types and expressions or belong to
-plugins. Calls and types are part of the new inference, step 2 above. Nobody has
-taken the plugins (Metro, serialization, Parcelize and Compose) yet.
+plugins. Calls and types are part of the new inference, step 2 above. The plugins
+move into packages of their own.
 
 ## Known gaps
 

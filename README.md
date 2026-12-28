@@ -93,9 +93,9 @@ needs Kotlin's All-open plugin.
 | | JetBrains 2.5.0 | 16.2 s | 55.9 s | 2,559 MiB |
 
 Our Gradle hook starts a fresh compiler for each task by default. JetBrains'
-compiler normally stays running between builds. When ours stays running it
-[collects between compiles once traced memory grows past its headroom](docs/RUNTIME.md#server-mode),
-which costs time and memory on large modules.
+compiler normally stays running between builds. Ours collected garbage between
+compiles when these numbers were measured. Now it
+[ends when its memory is large](docs/RUNTIME.md#server-mode) and starts again.
 
 These are medians of 4 to 10 runs on an Apple M4 with 24 GB of memory,
 measured on 25 December 2026 at `a9e927d`. The programs are generated, both

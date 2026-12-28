@@ -107,25 +107,6 @@ priv fn test_goroutine(id: u32, env: u32) needs { Go } {
         }
         // Each thread publishes its handle for the same interior byte.
         8 => store<u32>(DATA + 128 + env.to_u64() * 4, handle(DATA + 65))
-        // Publish blocks under contention. The owner checks every value
-        // after the join, when a duplicate allocation would be visible.
-        9 => {
-            for i in 0u64..256 {
-                let index = env.to_u64() * 256 + i
-                let block = alloc(32)
-                assert load<u64>(addr(block)) == 0
-                store<u64>(addr(block), index + 1)
-                store<u32>(DATA + 128 + index * 4, block)
-            }
-        }
-        // The work is done, but the worker has not yet parked.
-        10 => {
-            let deadline = monotonic() + 160000000
-            group_add(T_GROUP, -1)
-            while monotonic() < deadline { yield_now() }
-            atomic_store_u32(T_TURN, 1)
-            return
-        }
         11 => {
             catch_begin(env)
             let frame_ = frame(1)
@@ -137,10 +118,6 @@ priv fn test_goroutine(id: u32, env: u32) needs { Go } {
         12 => {
             let (ok, _, _) = recover_from(direct())
             assert ok
-            return
-        }
-        13 => {
-            while atomic_load_u32(T_TURN) == 0 { wait(T_TURN, 0) }
             return
         }
         // Every thread asks for the same texts in the same order, so they meet at each new one.
@@ -287,146 +264,6 @@ test "channels" {
     }
 }
 
-test "recycle traced blocks across workers" {
-    provide { std.Unsafe, C } {
-        let t = boot("", 128 + 4096 * 4)
-        provide { Thread.Live(t) } {
-            let mark = gc_begin()
-            for _ in 0u64..5 {
-                for worker in 0u32..16 { test_go(9, worker) }
-                group_wait(T_GROUP)
-                collect()
-                for i in 0u64..4096 {
-                    let slot = DATA + 128 + i * 4
-                    let at = addr(load<u32>(slot))
-                    assert load<u64>(at) == i + 1
-                    assert load<u32>(meta(at)) & DEAD == 0
-                    store<u32>(slot, 0)
-                }
-                collect()
-                assert heap_live() < load<u64>(GC_OLDER) + 4096 * 32
-            }
-            gc_end(mark)
-        }
-    }
-}
-
-test "collection finds a reference anywhere in a frame" {
-    provide { std.Unsafe, C } {
-        let t = boot("", 4096)
-        provide { Thread.Live(t) } {
-            let mark = gc_begin()
-            let f = frame(64)
-            zero_mem(addr(f.at), 64 * 8)
-            let last: u32 = 0
-            for i in 0u32..64 {
-                let h = alloc(64)
-                store<u32>(addr(f.at + i), h)
-                collect()
-                assert load<u32>(meta(addr(h))) & DEAD == 0
-                store<u32>(addr(f.at + i), 0)
-                last = h
-            }
-            collect()
-            assert load<u32>(meta(addr(last))) & DEAD != 0
-            unframe(f)
-            // A thread that starts now allocates nothing from a chunk of its own.
-            let before = heap_used()
-            let block = thread_block()
-            assert heap_used() - before == TB_BYTES
-            assert load<u32>(addr(block) + TB_NEXT) == block + (TB_BYTES >> 3).to_u32()
-            assert load<u32>(addr(block) + TB_END) == block + (TB_BYTES >> 3).to_u32()
-            gc_end(mark)
-        }
-    }
-}
-
-test "the collector skips the constants and the gap" {
-    provide { std.Unsafe, C } {
-        let t = boot("", 4096)
-        provide { Thread.Live(t) } {
-            static_words(DATA + 64, DATA + 1024, DATA + 3072)
-            let words = [(DATA + 56, false), (DATA + 64, true), (DATA + 1016, true), (DATA + 1024, false), (DATA + 3064, false), (DATA + 3072, true), (load<u64>(ST_TEXTS) - 8, true)]
-            for (at, _) in words { store<u64>(at, 7) }
-            let mark = gc_begin()
-            for (at, read) in words {
-                assert load<u64>(PRIOR + at) == if read { 7 } else { 0 }
-                let h = alloc(64)
-                store<u64>(at, h.to_u64())
-                collect()
-                assert (load<u32>(meta(addr(h))) & DEAD == 0) == read
-                store<u64>(at, 7)
-            }
-            gc_end(mark)
-        }
-    }
-}
-
-test "traced heap ranges do not overlap" {
-    assert GC_BYTES > 1 << 30
-    assert GC_META + GC_BYTES <= WEAK
-    assert WEAK + WEAK_SIZE * 8 <= PRIOR
-    assert PRIOR + 0x1000_0000 <= GC_FIELDS
-    assert GC_FIELDS + (GC_BYTES >> 3) <= TABLE - HEAP_SLACK
-}
-
-test "collection waits for a descheduled worker after join" {
-    provide { std.Unsafe, C } {
-        let t = boot("", 4096)
-        provide { Thread.Live(t) } {
-            let _ = max_running(2)
-            let mark = gc_begin()
-            test_go(10, 0)
-            group_wait(T_GROUP)
-            collect()
-            assert atomic_load_u32(T_TURN) == 1
-            gc_end(mark)
-        }
-    }
-}
-
-test "recovered helpers release their frames and thread blocks" {
-    provide { std.Unsafe, C } {
-        let t = boot("", 4096)
-        provide { Thread.Live(t) } {
-            let mark = gc_begin()
-            let before = heap_used()
-            for _ in 0u64..16 {
-                let c = catch_new()
-                go(Func.of(11, c))
-                catch_wait(c)
-                collect()
-            }
-            assert heap_used() - before <= 2 * CHUNK
-            assert heap_live() < before + 4096
-            gc_end(mark)
-        }
-    }
-}
-
-test "the last worker cannot be collected during its final flush" {
-    provide { std.Unsafe, C } {
-        let t = boot("", 4096)
-        provide { Thread.Live(t) } {
-            let _ = max_running(2)
-            lock(ST_OUT)
-            go(Func.of(13, 0))
-            leave()
-            atomic_store_u32(T_TURN, 1)
-            wake(T_TURN, true)
-            // A contended lock is 2. Keep the worker in flush while
-            // the main thread checks the collector's precondition.
-            while atomic_load_u32(ST_OUT) != 2 { wait_for(T_TURN, 1, 100000) }
-            enter()
-            lock(ST_SCHED)
-            let safe = can_collect()
-            unlock(ST_SCHED)
-            unlock(ST_OUT)
-            assert !safe
-        }
-    }
-}
-
 test "new output after the last flush prevents parking" {
     provide { std.Unsafe, C } {
         let t = boot("", 4096)
@@ -446,24 +283,58 @@ test "new output after the last flush prevents parking" {
     }
 }
 
-test "traced workers enter collection and request the Linux stack guard" {
+/// The block that a recovery helper left, and its first piece of frames.
+priv fn given_back() -> (u32, u32) needs { Go } {
+    lock(ST_SCHED)
+    let block = load<u32>(ST_SCHED + AT_RETIRED)
+    let piece = if block == 0 { 0u32 } else { load<u32>(addr(block) + TB_STACKS) }
+    unlock(ST_SCHED)
+    (block, piece)
+}
+
+test "recovered helpers give back their frames and thread blocks" {
     provide { std.Unsafe, C } {
         let t = boot("", 4096)
         provide { Thread.Live(t) } {
-            assert !collecting()
-            let mark = gc_begin()
-            assert collecting()
+            let kept = Ptr.new(7u64)
+            let before = heap_used()
+            let first = (0u32, 0u32)
+            for round in 0u64..16 {
+                let c = catch_new()
+                go(Func.of(11, c))
+                catch_wait(c)
+                // The helper gives its block back only after it woke us.
+                let end = monotonic() + 10000000000
+                let given = given_back()
+                while given.0 == 0 {
+                    assert monotonic() < end
+                    sleep(50000)
+                    given = given_back()
+                }
+                assert given.0 != 0 && given.1 != 0
+                if round == 0 { first = given }
+                assert given.0 == first.0 && given.1 == first.1
+            }
+            // One block, one piece for frames and what the bodies allocate, instead of 16 of each.
+            assert heap_used() - before <= 2 * CHUNK
+            assert kept.get() == 7
+        }
+    }
+}
+
+test "a stack has a guard on Linux" {
+    provide { std.Unsafe, C } {
+        let t = boot("", 4096)
+        provide { Thread.Live(t) } {
             if std.os.target() is .Linux {
                 let attr = base() + addr(alloc(512))
                 assert C.attr_init(attr) == 0
-                assert give_stack(attr, STACK_BYTES) == 1
+                assert give_stack(attr, STACK_BYTES)
                 let guard = [0u64]
                 assert C.attr_get_guard(attr, mut guard) == 0
                 assert C.attr_destroy(attr) == 0
                 assert guard[0] >= 0x10000
             }
-            gc_end(mark)
-            assert !collecting()
         }
     }
 }

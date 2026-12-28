@@ -1,0 +1,46 @@
+// The classes of objects in inline functions name the reified type arguments in their signatures, which reflection reads.
+import l.*
+import java.lang.reflect.ParameterizedType
+
+abstract class Token<T> { fun type() = (javaClass.genericSuperclass as ParameterizedType).actualTypeArguments[0].toString() }
+inline fun <reified T> token() = object : Token<T>() {}
+inline fun <reified S> listToken() = token<List<S>>()
+inline fun <reified S> sameToken() = token<S>()
+inline fun <reified T, reified S> pair() = object : Token<Map<in T, Array<S>>>() {}
+inline fun <reified T> withDefault(token: Token<T> = object : Token<T>() {}) = token.type()
+inline fun <reified T> Any.extension(crossinline text: () -> String) = object : Token<List<T>>() { override fun toString() = "$this@extension ${text()}" }
+inline fun <reified T> members(first: T): Any = object : Two<T, Int> {
+    val field: List<T>? = null
+    fun plain(count: Int, value: T, size: Long, other: T): List<T>? = null
+    fun <U : T> bound(value: U): Two<in T, out U>? = null
+    fun <T> own(count: Int, value: T): List<T>? = null
+}
+inline fun <reified T> nested() = object : Token<T>() {
+    fun deeper() = object : Token<Array<T>>() {}.type()
+    inline fun <reified S> further() = object : Token<Map<T, S>>() {}.type()
+    override fun toString() = listOf(type(), deeper(), further<Long>(), further<T>()).toString()
+}
+fun shown(a: Any) = "${a.javaClass.genericInterfaces.toList()} ${a.javaClass.declaredFields.filter { it.name == "field" }.map { it.genericType }} ${a.javaClass.declaredMethods.map { it.toGenericString().substringAfter("public ") }.sorted()}"
+
+fun main() {
+    println(token<String>().type()); println(token<Int>().type()); println(token<UInt>().type()); println(token<IntArray>().type()); println(token<List<Int>>().type()); println(token<(Int) -> String>().type())
+    println(listToken<String>().type()); println(sameToken<Long>().type()); println(sameToken<Map<String, *>>().type()); println(pair<Int, String>().type())
+    println(withDefault<String>()); println(1.extension<Char> { "x" }.type())
+    println(shown(members("s"))); println(shown(members(1)))
+    println(nested<Byte>()); println(nested<List<String>>())
+    println({ token<Set<String>>().type() }()); println(shown(libraryMembers("s"))); println(libraryForward<String>()); println(libraryList<Int>())
+}
+// FILE: lib/l.kt
+package l
+
+import java.lang.reflect.ParameterizedType
+
+interface Two<A, B>
+abstract class LibraryToken<T> { fun type() = (javaClass.genericSuperclass as ParameterizedType).actualTypeArguments[0].toString() }
+inline fun <reified T> libraryToken() = object : LibraryToken<T>() {}
+inline fun <reified S> libraryForward() = libraryToken<S>().type()
+inline fun <reified S> libraryList() = libraryToken<List<S>>().type()
+inline fun <reified T> libraryMembers(first: T): Any = object : Two<T, Int> {
+    fun plain(count: Int, value: T, size: Long, other: T): List<T>? = null
+    fun <T> own(count: Int, value: T): List<T>? = null
+}

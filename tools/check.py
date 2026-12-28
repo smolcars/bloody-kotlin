@@ -31,6 +31,7 @@ def checks(sources, apps):
     yield "workspace check", ["blood", "check"]
     yield "tool tests", [sys.executable, "-m", "unittest", "discover", "-s", "tools"]
     yield "app tool tests", [sys.executable, "-m", "unittest", "discover", "-s", "tools/apps"]
+    yield "tests of the tools in Blood", ["sh", "-c", "cd tools/proof && blood check && blood test"]
     yield "compiler build", python("build_blood.py")
     yield "small programs", python("compare_cases.py")
     yield "programs of each kind", python("compare_programs.py")

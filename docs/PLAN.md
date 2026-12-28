@@ -276,12 +276,12 @@ the declarations, describes each one to the rules and reports what they return.
 | 6 | `classrules`, `operatorof`, `initorder`, `repeatable`, `annottarget`, `annotambig` | 1,479 | yes |
 | 7 | `inherited`, `inheritedprop`, `strict_equals`, `delegationself`, `delegationgeneric` | 2,590 | yes |
 | 8 | `inlinechecks`, `inlinevisible`, `inline` | 2,611 | yes |
-| 9 | `variance`, `bounds`, `typeparams` | 1,615 | but `variance` |
+| 9 | `variance`, `bounds`, `typeparams` | 1,615 | yes |
 | 10 | `visibility`, which every part uses | 1,530 | yes |
 | 11 | `annotation`, `annotations`, `annotresolve`, `annottypeargs`, `typeannot`, `jvmannot` and smaller ones | 5,721 | yes. The values of arguments, in `annotations`, and the calls that create annotations, in `annotation`, are part of the inference |
 | 12 | `expect`, `expectmatch` | 2,308 | yes. `jsig` moves with the reading of library classes |
 | 13 | `imports`, `starimports`, `platformclass` | 1,345 | yes, but for the lookup of imported names, which is part of the inference |
-| 14 | `ctor`, `defaults`, `assign`, `companion`, `backingfield`, `richerrors`, `optin`, `declare`, `members`, `class`, `delegation`, `tailrec`, `declinfer`, `value` | 19,438 | in part: `companion`, `backingfield`, `richerrors`, `tailrec`, `value` |
+| 14 | `ctor`, `defaults`, `assign`, `companion`, `backingfield`, `richerrors`, `optin`, `declare`, `members`, `class`, `delegation`, `tailrec`, `declinfer`, `value` | 19,438 | in part: `ctor`, overriding, `class`, `declare`, `members`, `declinfer`, `companion`, `backingfield`, `richerrors`, `tailrec`, `optin`, `value` |
 
 ### The checks that follow control flow
 
@@ -293,8 +293,8 @@ first.
 | Row | Files | Lines | Done |
 | --- | --- | --- | --- |
 | 1 | `constexpr` | 1,338 | yes |
-| 2 | `contracts`, `contractargs` | 2,376 | |
-| 3 | `arrays`, `arrayfuns`, `arrayliteral`, `destructuring`, `returnvalue`, `const` | 1,754 | |
+| 2 | `contracts`, `contract_calls` | 2,376 | yes |
+| 3 | `arrays`, `arrayfuns`, `arrayliteral`, `destructuring`, `returnvalue`, `const` | 1,754 | yes |
 | 4 | `inner`, `alias` | 2,862 | |
 | 5 | `object`, `anon`, `anontype` | 1,945 | |
 | 6 | `companions`, `delegated`, `localfun`, `propfun`, `typeref`, `scope` | 3,092 | |
@@ -320,9 +320,17 @@ that returns one. None has a fix planned yet.
   ends in a `ClassFormatError`.
 - Two classes whose names differ only in case overwrite each other on a disk that
   ignores case, as on macOS.
-- A library's `inline fun <T> f(b: () -> T) = try { try { b() } finally { close() } }
-  catch (e: IOException) { null }`: if the lambda returns from its caller and
-  `close()` throws, the library's own `catch` and outer `finally` are skipped.
+- A public inline function that calls an inline member of its own object, which
+  calls the function's lambda: from another package, the call of a library that
+  ours compiled ends in an `IllegalAccessError`.
+- An inline member of an inline function's object that is called on the object of
+  another call, which takes an unchecked cast: `l[0].m(b)`. The function's lambda
+  reads the variables of one of the two calls in both places. JetBrains' output
+  crashes.
+- An inline `suspend` member that keeps a crossinline `suspend` lambda in one of
+  its own: `ClassFormatError`.
+- A lambda in a local function of an object that is itself in a local function of
+  an object, and calls that function: `ClassFormatError`.
 - `null as T` with a `Comparable` for a reified `T` says "non-null type
   java.lang.Comparable" where JetBrains' says "kotlin.Comparable".
 - An object in an inline function keeps a `T` that isn't `reified` in its generic
@@ -478,8 +486,22 @@ that returns one. None has a fix planned yet.
 
 **Refused, but valid**
 
+- A contract's `callsInPlace(f, EXACTLY_ONCE)` with
+  `import kotlin.contracts.InvocationKind.EXACTLY_ONCE` isn't noticed, so
+  `val x: Int; once { x = 1 }; println(x)` is refused. With
+  `InvocationKind.EXACTLY_ONCE` it works.
 - Metro: a graph `G` in the default package beside a library's class `Impl`. Ours takes
   the generated `G.Impl` for it.
+- A lambda that returns from its caller, passed to a library's value class whose
+  `inline fun` calls it in a `try` with a `finally`.
+- An inline member of a library's value class whose object or lambda uses the
+  member's lambda, if ours compiled the library: JetBrains' can't inline it.
+- In a library's `inline fun`, a `finally` block that passes its lambda on after
+  other values, `h(1, block())` or `take(if (c) return 1 else v, block)`: a
+  `return` in that lambda is refused.
+- `inline fun two(crossinline b)` with an object that calls `b` in a lambda: an
+  inline member that passes its own lambda on to `two`, `inline fun i(crossinline
+  c) = two(c)`, and is called in the lambda of another call of `two`.
 - `class C : A, B` with `interface B : A`, if `B` overrides `val x` with a body and
   also has a `context(s: String) val x`. `class C : B, A` compiles.
 - Members that only differ in their context parameters or in the type arguments
@@ -555,6 +577,9 @@ that returns one. None has a fix planned yet.
 - With `-J-ea`, JetBrains' compiler stops at two kinds of libraries that ours made: with an
   anonymous object in the accessor of an `inline` property, and with a `catch` in some
   inline functions. Without assertions both compile and run.
+- A `@JvmSerializableLambda` lambda in an inline function's object has a class of
+  its own in each copy, if the function has `reified` type parameters. JetBrains'
+  copies it only if the lambda uses one of them.
 - In a function with context parameters, annotations on the receiver and the
   parameters are one parameter off for each context parameter. So is one written
   on a setter's own parameter, as `set(@P v)`. Value classes place these

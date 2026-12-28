@@ -12,7 +12,7 @@ remain in history.
 | Command line and compile requests | [cmd/kc](../compiler/cmd/kc), [options](../compiler/options) and [driver](../compiler/driver) |
 | Syntax, types, checking and lowering | [syntax](../compiler/syntax), [types](../compiler/types), [check](../compiler/check) and [lower](../compiler/lower) |
 | Rules about declarations and constants | [checks](../compiler/checks) has the rules that don't need the shared heap. [check](../compiler/check) describes the program to them and reports what they find. |
-| Classes of libraries and Java | [library](../compiler/library) is where the rules for reading them go, without the shared heap. So far it has the settings and names of annotations about null, and the classes and members that Java and Kotlin name differently. Files with the kinds' names in check still make the symbols. |
+| Classes of libraries and Java | [library](../compiler/library) has the rules for reading them, without the shared heap: what a class of Java or of a library declares, which of it Kotlin sees, and what the annotations about null say. The files `java*.blood` in check make the symbols. |
 | Type inference | [infer](../compiler/infer) replaces the inference in check step by step. Literals and branches use it. See its [design](INFERENCE.md). |
 | Compiler plugins | [plugins](../compiler/plugins) has a package for each plugin that is rewritten: Parcelize, Compose and serialization so far. A package gets plain descriptions of the program. Parcelize and serialization return Kotlin code and errors. Compose, and serialization for the constructor that reads a class, return a list of steps, which codegen turns into instructions. Files with the plugins' names in check and codegen describe the program and use the result. |
 | JVM output | [codegen](../compiler/codegen), [classfile](../compiler/classfile) and [inline](../compiler/inline), which copies inline function bodies into their callers |
@@ -67,7 +67,8 @@ For a new Kotlin bug, reduce it to a small program and add it to
 [tests/cases](../tests/cases) before the fix. `python3 tools/compare_cases.py NAME`
 compiles it with JetBrains 2.5.0 and with ours and compares what both
 programs print. A case can hold several files, a library, a compiler plugin
-or code that both must reject or print the same warnings for. The
+or code that both must reject or print the same warnings for. A file can also
+hold several small cases, as for the errors of a plugin. The
 [runner](../tools/compare_cases.py) describes the format. A library is built and used with every mix of the two
 compilers. For behavior of the command itself, write a failing test in
 `tools/test_*.py` that runs the built executable in a temporary directory.
@@ -161,7 +162,9 @@ commit is only built and run once.
 [compare_programs.py](../tools/compare_programs.py) compiles the programs in
 [testdata](../tests/fixtures/testdata), of which kotlinc made the outputs once:
 those that print something, those with errors, libraries that either compiler
-made for a program of the other, and warnings about Java's annotations. Name a
+made for a program of the other, and warnings about Java's annotations. Others
+use the plugins, and for Compose the members of our classes have to be those
+of kotlinc's. Name a
 kind or the start of a program's name to run only those, as in
 `python3 tools/compare_programs.py klib errors/smart`.
 

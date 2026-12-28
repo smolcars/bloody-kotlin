@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
 import threading
@@ -143,7 +144,14 @@ class Partner:
 
     def __init__(self, command, env):
         self.stderr = tempfile.TemporaryFile()
-        self.process = subprocess.Popen(command, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.stderr)
+        self.process = subprocess.Popen(command, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.stderr, start_new_session=True)
+
+    def kill(self):
+        """End it with all programs that it started. One of those could keep the output open."""
+        try:
+            os.killpg(self.process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
 
     def ask(self, line, seconds):
         """Return the answer, or None if there is none, and whether time ran out."""
@@ -151,7 +159,7 @@ class Partner:
 
         def stop():
             late.set()
-            self.process.kill()
+            self.kill()
 
         timer = threading.Timer(seconds, stop)
         timer.start()
@@ -166,7 +174,7 @@ class Partner:
         return (answer.decode(errors=ERRORS) if answer.endswith(b"\n") else None), late.is_set()
 
     def close(self):
-        """End it and return what it wrote about errors."""
+        """End it. Return its exit code and what it wrote about errors."""
         try:
             self.process.stdin.close()
         except BrokenPipeError:
@@ -174,12 +182,12 @@ class Partner:
         try:
             self.process.wait(10)
         except subprocess.TimeoutExpired:
-            self.process.kill()
+            self.kill()
             self.process.wait()
         self.process.stdout.close()
         with self.stderr:
             self.stderr.seek(0)
-            return self.stderr.read().decode(errors=ERRORS)
+            return self.process.returncode, self.stderr.read().decode(errors=ERRORS)
 
 
 class Pool:
@@ -192,14 +200,19 @@ class Pool:
         if name not in self.partners:
             self.partners[name] = Partner(command, env)
         answer, late = self.partners[name].ask(line, seconds)
-        return answer, late, "" if answer else self.stop(name)
+        return answer, late, "" if answer else self.stop(name)[1]
 
     def stop(self, name):
-        return self.partners.pop(name).close() if name in self.partners else ""
+        return self.partners.pop(name).close()
 
     def close(self):
+        code = 0
         for name in list(self.partners):
-            self.stop(name)
+            ended, said = self.stop(name)
+            if name == "compiler" and ended:
+                code = ended
+                print(f"The compile server ended with {code}: {said}", flush=True)
+        return code
 
 
 # What came out.
@@ -352,22 +365,25 @@ class Suite:
                 if not answer:
                     return Compiled(False, [], [], ("crash", "timed out" if late else said))
                 answer = json.loads(answer)
-                if answer.get("exit"):
-                    pool.stop("compiler")
+                ended, said = pool.stop("compiler") if answer.get("exit") else (0, "")
                 now = diagnostics(answer["out"], names)
                 found += now
+                if ended:
+                    return Compiled(False, [], found, ("crash", f"the server ended with {ended}: {said}"))
+                if not answer["code"] and any(d.severity == "error" for d in now):
+                    return Compiled(False, [], found, ("crash", "an error, but no exit code"))
                 if answer["code"]:
                     crash = re.search(r"^(?:panic|fatal error): (.*)|^.*runtime error: .*", answer["out"], re.MULTILINE)
                     if crash:
                         return Compiled(False, [], found, ("crash", crash[0]))
                     if not any(d.severity == "error" for d in now):
-                        return Compiled(False, [], found, ("codegen error", answer["out"].strip().rpartition("\n")[2]))
+                        return Compiled(False, [], found, ("codegen error", answer["out"].strip().rpartition("\n")[2] or f"exit code {answer['code']} without a message"))
                     return Compiled(False, [], found)
             if java and (i < last or box):
                 try:
                     self.javac(out, path + outs_of_kotlin, java)
                 except JavacFailed as error:
-                    if i < last:
+                    if i < last or ".java:" not in str(error):
                         raise
                     # The test's own Java code calls something that isn't there.
                     return Compiled(False, [], found, ("linkage error", str(error)))
@@ -435,8 +451,9 @@ class Suite:
             file.text, _ = without_markup(file.text)
         done = self.compile(test, folder, pool)
         if not done.ok:
-            error = next((d for d in done.found if d.severity == "error"), None)
-            category, text = done.problem or ("check error", f"{error.file}:{error.line}: {error.text}")
+            errors = [d for d in done.found if d.severity == "error"]
+            error = unsupported(errors) or next(iter(errors), None)
+            category, text = done.problem or ("parse/unsupported" if unsupported([error]) else "check error", f"{error.file}:{error.line}: {error.text}")
             return Result(test.path, category, detail=text)
         reflect = test.has("WITH_REFLECT")
         command = ["java", "-XX:+UseSerialGC", "-XX:TieredStopAtLevel=1", "-cp", self.runner, "BoxRunner", os.pathsep.join(self.libraries), self.reflect, str(BOX_SECONDS)]
@@ -465,11 +482,11 @@ class Suite:
         off = test.switched_off(marks)
         result = Result(test.path, "", marks=marks, warnings=[d for d in done.found if d.severity == "warning"])
         errors = [d for d in done.found if d.severity == "error"]
-        unsupported = next((d for d in errors if d.feature or not d.name and "not supported" in d.text), None)
-        if unsupported:
-            return Result(test.path, "parse/unsupported", unsupported.feature or "checker", f"{unsupported.file}:{unsupported.line}: {unsupported.text}")
+        if missing := unsupported(errors):
+            return Result(test.path, "parse/unsupported", missing.feature or "checker", f"{missing.file}:{missing.line}: {missing.text}")
         # The helpers have names that only the tests' own setup allows.
-        errors = [d for d in errors if not (d.text.startswith("names _, __, ___") and (d.file.startswith("helpers/") or test.has("CHECK_TYPE")))]
+        errors = [d for d in errors if not (d.text.startswith("names _, __, ___") and d.file.startswith("helpers/")
+                                               or d.text.startswith("names _, __, ___, ..., can be used only in back-ticks") and test.has("CHECK_TYPE"))]
         hidden = tuple(start for name, start in BACKEND if name and f"-{name}" in test.values("DIAGNOSTICS"))
         result.errors = [d for d in errors if not (hidden and d.text.startswith(hidden))]
         # Kotlin refuses the test for an error too that the test switches off.
@@ -523,6 +540,11 @@ class Suite:
         result.rows = rows
 
 
+def unsupported(errors):
+    """The first error that says that our compiler lacks something."""
+    return next((d for d in errors if d.feature or not d.name and "not supported" in d.text), None)
+
+
 def only_ours(test, mark, lines):
     """Whether we find a name only because we compile against the whole JDK."""
     if test.full_jdk:
@@ -573,11 +595,14 @@ def run_tests(_):
                 i = counter.value
                 counter.value += 1
             if i >= len(suite.tests):
-                return results
+                break
             results.append(suite.run_one(i, suite.tests[i], pool))
             suite.tests[i] = None
     finally:
-        pool.close()
+        code = pool.close()
+    if code:
+        raise ValueError(f"A compile server ended with {code}")
+    return results
 
 
 def run(mode, compiler, kotlin, lib, work, env, fixtures, jobs):

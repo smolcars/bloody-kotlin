@@ -17,7 +17,8 @@ SEVERITY = {"UNRESOLVED_REFERENCE": "error", "TYPE_MISMATCH": "error", "UNUSED_V
 
 # Stands in for the compiler. It says what the source asks for, and leaves after each answer, as one does whose memory is large.
 COMPILER = r'''
-import json, os, sys, time
+import json, os, subprocess, sys
+stay, end = False, 0
 for line in sys.stdin:
     args = json.loads(line)
     with open(os.environ["SEEN"], "a") as seen:
@@ -35,9 +36,15 @@ for line in sys.stdin:
                 if "// die" in text:
                     sys.exit("out of memory")
                 if "// sleep" in text:
-                    time.sleep(60)
-    print(json.dumps(dict(code=code, out=said, exit=True)), flush=True)
-    break
+                    # The child keeps the output open when its parent is gone.
+                    subprocess.run(["sleep", "60"])
+                if "// code " in text:
+                    code = int(text.split("// code ")[1])
+                stay, end = stay or "// stay" in text, end or 3 * ("// end badly" in text)
+    print(json.dumps(dict(code=code, out=said, exit=not stay)), flush=True)
+    if not stay:
+        break
+sys.exit(end)
 '''
 
 
@@ -168,7 +175,7 @@ class Running(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name)
-        compiler = self.root / "compiler"
+        compiler = self.root / "stand-in"
         compiler.write_text(f"#!{sys.executable}\n{COMPILER}")
         compiler.chmod(0o700)
         self.seen = self.root / "seen"
@@ -203,6 +210,23 @@ class Running(unittest.TestCase):
     def test_time_limit(self):
         with patch.object(kotlin_suites, "COMPILE_SECONDS", 0.5):
             self.assertEqual([(r.category, r.key) for r in self.run_all("val a = 1 // sleep\n", "val a = 1")], [("crash", "timed out"), ("accepts valid", "")])
+
+    def test_answers_that_do_not_fit(self):
+        results = self.run_all("val a = <!TYPE_MISMATCH!>1<!> // say error TYPE_MISMATCH m\n// code 0\n", "val a = 1 // end badly\n", "val a = 1 // code 1\n")
+        self.assertEqual([(r.category, r.detail or r.key) for r in results],
+                         [("crash", "an error, but no exit code"), ("crash", "the server ended with 3: "), ("accepts valid", "exit code 1 without a message")])
+        with self.assertRaises(ValueError):
+            self.run_all("val a = 1 // stay\nval b = 1 // end badly\n")
+
+    def test_reserved_names(self):
+        """The helpers may have names of underscores, and with CHECK_TYPE the test may use them."""
+        helper = self.suite.data / "diagnostics/helpers/types/checkType.kt"
+        helper.parent.mkdir(parents=True)
+        helper.write_text("fun _() {} // say error - names _, __, ___\n")
+        text = "names _, __, ___, ..., can be"
+        source = "// CHECK_TYPE\nval a = 1 // say error UNDERSCORE_%s_RESERVED " + text + " %s\n"
+        results = self.run_all(source % ("USAGE", "used only in back-ticks"), source % ("IS", "reserved in Kotlin"))
+        self.assertEqual([r.category for r in results], ["accepts valid", "rejects valid"])
 
     def test_details(self):
         source = ("val a = <!TYPE_MISMATCH!>1<!>\nval b = <!UNRESOLVED_REFERENCE!>c<!> // say error TYPE_MISMATCH m\nval d = 1 // say error X y\n"

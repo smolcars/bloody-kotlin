@@ -37,7 +37,7 @@ def format_key(commit):
                                        "CaseWorker.java", "inputs.tsv")]
     for file in files:
         h.update(file.name.encode() + b"\0" + hashlib.sha256(file.read_bytes()).digest())
-    for tests in ("tests/cases", "tests/generated/Prelude.kt"):
+    for tests in ("tests/cases", "tests/generated/Prelude.kt", "tests/fixtures/bench/conformance"):
         h.update(git(ROOT, "rev-parse", f"{commit}:{tests}").encode())
     return h.hexdigest()[:16]
 

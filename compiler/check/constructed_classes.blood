@@ -1,0 +1,299 @@
+/// Calls of a class's name: `C(x)` constructs one, or calls an `invoke` of the class, of its companion object or of an object
+namespace check
+
+/// The call `x` at `at` of the name of `class`
+@derive(Copy)
+priv struct ClassCall {
+    c: check.CheckerPtr
+    x: syntax.CallPtr
+    class: types.ClassSymPtr
+    at: syntax.Pos
+    want: types.Type
+    sink: check.SystemPtr
+}
+
+/// Checks the call `x` at `at` of the name of `class`, a class of the program or of the class path. Returns its type.
+pub fn CheckerPtr.construct(c: check.CheckerPtr, x: syntax.CallPtr, class: types.ClassSymPtr, at: syntax.Pos, want: types.Type, sink: check.SystemPtr) -> types.Type needs { arena.Memory } {
+    let call = ClassCall { c: c, x: x, class: class, at: at, want: want, sink: sink }
+    class.Ensure()
+    c.platformConstruct(x, class, at)
+    if class.Array() { return c.arrayConstruct(x, class, want, sink) }
+    if class.Object() { return call.invoke_object() }
+    if !class.Entries().is_nil() {
+        // The `invoke` of a companion block. No constructor of an enum class can be called.
+        if !x.FromRef() && c.staticInvokes(class, x) { return c.staticInvoke(x, class, at, want, sink) }
+        if !class.External() { return call.refuse_enum() }
+    }
+    if x.FromRef() && check.isAnnotationClass(class) { return call.refused(.ReferenceToAnnotation, []) }
+    if class.KotlinAnnotation() { return c.annotationConstruct(x, class, at, want, sink) }
+    if class.External() && class.Java().is_nil() && class.Interface() && class.Retention() != .None {
+        return if c.annotDefault() { c.javaAnnotationDefault(x, class, want, sink) } else { c.javaAnnotationConstruct(x, class, at, want, sink) }
+    }
+    if class.Inner() {
+        if x.Outer().is_nil() { return call.construct_inner() }
+        // An earlier check of the call found the outer instance if it isn't written. This one notes too that the lambdas around capture it.
+        if !(syntax.node(x.Fun()) is .Member(_)) { let _ = c.value(x.Outer(), check.noWant) }
+    }
+    if class.Fun() && x.Args().len() == 1 && !c.sam(class).is_nil() { return call.convert_function() }
+    if class.External() { call.construct_library_class() } else { call.construct_program_class() }
+}
+
+/// Reports the call and checks its arguments. The type is invalid.
+priv fn ClassCall.refused(call: ClassCall, problem: checks.ConstructorCallProblem, values: [str]) -> types.Type needs { arena.Memory } {
+    call.c.refuse(call.at, problem.error(), values)
+    call.c.refused_call(call.x)
+}
+
+priv fn ClassCall.refused_as_invisible(call: ClassCall, visibility: str) -> types.Type needs { arena.Memory } { call.refused(.Invisible, [visibility, call.shown_class()]) }
+
+priv fn ClassCall.shown_class(call: ClassCall) -> str needs { arena.Memory } { call.class.DisplayName().to_str() }
+
+priv fn ClassCall.refuse_enum(call: ClassCall) -> types.Type needs { arena.Memory } {
+    for problem in checks.problems_of_enum(call.c.inside(call.class), call.x.FromRef()) {
+        if problem == .Invisible { call.c.refuse(call.at, problem.error(), ["private", call.shown_class()]) } else { call.c.refuse(call.at, problem.error(), []) }
+    }
+    call.c.refused_call(call.x)
+}
+
+// Calls of `invoke`
+
+/// `E.f()` of an object `f` is `E.f.invoke()`.
+priv fn ClassCall.invoke_object(call: ClassCall) -> types.Type needs { arena.Memory } {
+    let (c, class) = (call.c, call.class)
+    // K2 doesn't find an object that is deprecated as HIDDEN.
+    if c.hiddenObject(class) { return call.refused(.Unresolved, [call.shown_class()]) }
+    // If the operators don't take the arguments, K2 still means them, and reports why they don't.
+    if !c.companionInvokes(class, call.x) && !c.hasOperatorNamed(types.ClassType(class), arena.text("invoke")) { return call.refused(.NotInvocable, [call.shown_class(), call.shown_class()]) }
+    call.name_invoke_of(class)
+    c.call(call.x, call.want, call.sink)
+}
+
+/// `A(x)` is `A.Companion.invoke(x)` if no constructor that the code sees takes the arguments. That can be a member or an extension, also for an interface.
+priv fn ClassCall.invoke_companion(call: ClassCall) -> types.Type needs { arena.Memory } {
+    call.name_invoke_of(call.class.Companion())
+    call.c.companionInvoke(call.x, call.at, call.want, call.sink)
+}
+
+/// Makes the call one of the `invoke` of `object`.
+priv fn ClassCall.name_invoke_of(call: ClassCall, object: types.ClassSymPtr) needs { arena.Memory } {
+    let invoke = syntax.MemberPtr.new_(syntax.Member { X: check.objectIdent(object, call.at).as_node(), Name: arena.text("invoke") })
+    invoke.set_P(call.at)
+    call.x.set_Fun(invoke.as_node())
+}
+
+// Inner classes
+
+/// `Inner()`, which passes an implicit outer instance. `Outer.Inner()` takes none, even in the code of `Outer`.
+priv fn ClassCall.construct_inner(call: ClassCall) -> types.Type needs { arena.Memory } {
+    let (c, x, class, at) = (call.c, call.x, call.class, call.at)
+    let is_qualified = syntax.node(x.Fun()) is .Member(_)
+    let (outer, t) = if is_qualified { (syntax.Node {}, types.InvalidType) } else { c.implicitOuter(class.Outer(), at) }
+    if outer.is_nil() {
+        if is_qualified { c.refuse(at, checks.InnerClassProblem.NoReceiver.error(), [call.shown_class()]) } else { call.report_missing_outer() }
+        let _ = c.refused_call(x)
+        return check.errorNotNull
+    }
+    let alias = c.aliasCtors().get(x)
+    if !alias.is_nil() {
+        // For `typealias GIntI = Generic<Int>.Inner`, `GIntI()` needs a `this` that is a `Generic<Int>`. In K2 the call still has the alias's type.
+        let of_alias = c.aliasInners().get(x)
+        if c.wrongAliasOuter(alias.Name(), at, check.innerOuter(of_alias, class), t) {
+            let _ = c.refused_call(x)
+            return of_alias
+        }
+    }
+    c.innerConstruct(x, class, outer, t, at, call.want, call.sink)
+}
+
+priv fn ClassCall.report_missing_outer(call: ClassCall) needs { arena.Memory } {
+    let (c, x, at) = (call.c, call.x, call.at)
+    let outer = call.class.Outer()
+    if c.cls().is_nil() && !c.staticCls().is_nil() && !c.inStaticMember() && c.staticCls().IsSubclassOf(outer) { return c.refuse(at, checks.ConstructorCallProblem.BeforeInstance.error(), []) }
+    // K2 finds no constructor that `::Inner` can mean.
+    if x.FromRef() && syntax.node(x.Fun()) is .Ident(name) { return c.refuse(x.RefNameP(), checks.ConstructorCallProblem.Unresolved.error(), [name.Name().to_str()]) }
+    if c.outerInaccessible(outer) { return c.refuse(at, checks.InnerClassProblem.InaccessibleReceiver.error(), [outer.DisplayName().to_str()]) }
+    // K2 finds the constructor of an alias, but it doesn't fit the innermost receiver.
+    let receiver = c.innermostRecv()
+    if !c.aliasCtors().get(x).is_nil() && receiver.kind != .Invalid { return c.refuse(at, checks.InnerClassProblem.ConstructorReceiver.error(), [call.shown_class(), c.shown(receiver)]) }
+    c.refuse(at, checks.InnerClassProblem.NoReceiver.error(), [call.shown_class()])
+}
+
+// Functions as interfaces
+
+/// `Runnable { ... }` converts a lambda to an interface, and `Runnable(f)` another function, as if it were passed for the interface (see samValue).
+priv fn ClassCall.convert_function(call: ClassCall) -> types.Type needs { arena.Memory } {
+    let (c, x, class) = (call.c, call.x, call.class)
+    x.set_SAM(true)
+    let constructor = sam_constructor(class, class.This())
+    if syntax.node(x.Args().at(0)) is .Lambda(lambda) && x.TypeArgs().is_nil() && !lambda.Anon() && check.isJavaClass(class) && c.samRetParam(class) {
+        if c.javaSamLambdas().is_nil() { c.set_javaSamLambdas(arena.Table.new<syntax.LambdaPtr, bool>()) }
+        c.javaSamLambdas().set(lambda, true)
+    }
+    let t = c.resolve(x, arena.Row.of<check.Callee>([check.Callee { f: constructor, tparams: class.TypeParams() }]), call.want, call.sink)
+    if t.kind == .Invalid { return t }
+    let argument = syntax.node(x.Args().at(0))
+    let is_converted = match argument {
+        .Lambda(_) => true
+        // A composable lambda (see composableSAM)
+        .ObjectExpr(object) => object.Decl().SAM()
+        .Checked(value) => !value.SAM().is_nil()
+        _ => false
+    }
+    if is_converted { return t }
+    // It takes a function, not a value of the interface.
+    let (_, function) = c.samTarget(t)
+    c.refuse(argument.Pos(), checks.NAME_TYPE_MISMATCH, [c.shown(argument.Type()), c.shown(function)])
+    types.InvalidType
+}
+
+// Classes of the program
+
+priv fn ClassCall.construct_program_class(call: ClassCall) -> types.Type needs { arena.Memory } {
+    let (c, x, class) = (call.c, call.x, call.class)
+    c.checkClassVisible(class, call.at)
+    // An interface has none: `I()` calls the `invoke` of its companion object.
+    let constructors = if class.Interface() { arena.Row<types.FunSymPtr> {} } else { c.visibleCtors(class) }
+    // If the class, the alias or the companion object is deprecated as HIDDEN, its operators are no candidates (KT-82456). The call means the constructors, which may be invisible.
+    let alias = c.aliasCtors().get(x)
+    let is_hidden = c.hiddenObject(class) || check.hiddenAlias(alias)
+    if !is_hidden && c.staticInvokes(class, x) && !c.ctorsTakeArgs(constructors, x) {
+        c.recordInvokeAlias(x, alias)
+        return c.staticInvoke(x, class, call.at, call.want, call.sink)
+    }
+    let companion = class.Companion()
+    if !companion.is_nil() && !is_hidden {
+        if c.hiddenObject(companion) {
+            // The name of an interface then is no value in K2.
+            if class.Interface() { return call.refused(.Unresolved, [check.simpleName(class).to_str()]) }
+        } else if (c.companionInvokes(companion, x) || c.companionMapsOnly(companion, constructors, x)) && !c.ctorsTakeArgs(constructors, x) {
+            c.recordInvokeAlias(x, alias)
+            return call.invoke_companion()
+        }
+    }
+    // The constructors of a sealed class are protected or private in K2.
+    let is_subclass = !c.cls().is_nil() && c.cls().IsSubclassOf(class)
+    if class.Sealed() && !class.Interface() && !c.inside(class) && !is_subclass { return call.refused_as_invisible("protected") }
+    if class.Abstract() {
+        let problem = checks.problem_of_abstract(class.Interface(), class.Sealed(), x.FromRef())
+        return match problem {
+            .Unresolved => call.refused(problem, [class.Name().to_str()])
+            .OfSealed => call.refused(problem, [])
+            _ => call.refused(problem, [call.shown_class()])
+        }
+    }
+    // The code generation evaluates the arguments before it creates the object, as kotlinc does, since they may have a `try`.
+    x.set_Ctor(class)
+    call.resolve_program_constructor(constructors)
+}
+
+priv fn ClassCall.resolve_program_constructor(call: ClassCall, constructors: arena.Row<types.FunSymPtr>) -> types.Type needs { arena.Memory } {
+    let (c, x, class) = (call.c, call.x, call.class)
+    // In K2 a subclass sees the protected ones, and calling one is an error outside `super(...)`.
+    let protected = c.protectedCtors(class, constructors)
+    let seen = arena.Row.joined<types.FunSymPtr>([constructors, protected])
+    if seen.len() == 0 {
+        let all = check.userCtors(class)
+        if all.len() == 0 { return call.refused(.NoConstructor, [call.shown_class()]) }
+        return call.refused_as_invisible(if check.ctorVisibility(all.at(0)) == syntax.Protected { "protected" } else { "private" })
+    }
+    // K2 means a constructor that it can't see rather than report that the others don't take the arguments.
+    let invisible = c.invisibleCtorTakes(class, seen, x)
+    if !invisible.is_nil() { return call.refused_as_invisible(check.visibilityName(check.ctorVisibility(invisible)).to_str()) }
+    let t = c.protectedNotSuper(x, protected, call.at, c.resolve(x, call.candidates(seen, own_type_parameters(class)), call.want, call.sink))
+    if class.Local() { c.localConstructed(class) }
+    t
+}
+
+/// The type parameters of a class without those of its outer class, which the outer instance gives.
+priv fn own_type_parameters(class: types.ClassSymPtr) -> arena.Row<types.TypeParamSymPtr> needs { arena.Memory } { class.TypeParams().first(own_count(class)) }
+
+/// The constructors as candidates of the call, which infers the type parameters `own` of the class.
+priv fn ClassCall.candidates(call: ClassCall, constructors: arena.Row<types.FunSymPtr>, own: arena.Row<types.TypeParamSymPtr>) -> arena.Row<check.Callee> needs { arena.Memory } {
+    let candidates = arena.Row.zeros<check.Callee>(0)
+    for i in 0..constructors.len() {
+        let f = constructors.at(i)
+        candidates.push(check.Callee { f: f, tparams: own.clipped().with_all(f.TypeParams()), recv: call.c.outerSubst() })
+    }
+    candidates
+}
+
+// Classes of the class path
+
+/// The constructors of a class of the class path that the code sees
+priv struct LibraryConstructors {
+    /// The type parameters of the class that a call infers
+    own: arena.Row<types.TypeParamSymPtr>
+    callable: arena.Row<types.FunSymPtr>
+    /// Those that only `super(...)` can call
+    protected: arena.Row<types.FunSymPtr>
+    /// Whether there are others for the class's package only
+    has_package_private: bool
+}
+
+priv fn ClassCall.construct_library_class(call: ClassCall) -> types.Type needs { arena.Memory } {
+    let (c, x, class) = (call.c, call.x, call.class)
+    if !c.usable(class, call.at) {
+        let _ = c.refused_call(x)
+        // In K2 the call of another package's package-private class still has the class's type, which a property that it initializes exposes.
+        return if class.PackagePrivate() && !class.Missing() && class.TypeParams().len() == 0 { types.ClassType(class) } else { types.InvalidType }
+    }
+    if x.Args().len() == 1 && !c.sam(class).is_nil() && class.KotlinName().is_empty() { return call.convert_function() }
+    let constructors = call.library_constructors()
+    // A static `invoke` of a Java class
+    if c.staticInvokes(class, x) && !c.ctorsTakeArgs(constructors.callable, x) { return c.staticInvoke(x, class, call.at, call.want, call.sink) }
+    if !class.Companion().is_nil() && c.companionInvokes(class.Companion(), x) && !c.ctorsTakeArgs(constructors.callable, x) { return call.invoke_companion() }
+    let candidates = call.candidates(arena.Row.joined<types.FunSymPtr>([constructors.callable, constructors.protected]), constructors.own)
+    if candidates.len() == 0 { return call.refuse_library_class(constructors.has_package_private) }
+    x.set_Ctor(class)
+    c.protectedNotSuper(x, constructors.protected, call.at, c.resolve(x, candidates, call.want, call.sink))
+}
+
+priv fn ClassCall.library_constructors(call: ClassCall) -> LibraryConstructors needs { arena.Memory } {
+    let (c, class) = (call.c, call.class)
+    let found = LibraryConstructors { own: arena.Row<types.TypeParamSymPtr> {}, callable: arena.Row<types.FunSymPtr> {}, protected: arena.Row<types.FunSymPtr> {}, has_package_private: false }
+    if class.Abstract() { return found }
+    let all = if c.file().SuppressInvisible() || c.plugin() { arena.Row.joined<types.FunSymPtr>([class.Ctors(), class.InternalCtors()]) } else { class.Ctors() }
+    let own = own_type_parameters(class)
+    if own.len() > 0 && c.outerSubst().get(own.at(0)).Raw { call.drop_type_arguments() } else { found.own = own }
+    // As in Java the class's package sees the protected ones too.
+    let is_same_package = c.javaPackage(class)
+    let sees_protected = !is_same_package && c.seesProtected(class)
+    for i in 0..all.len() {
+        let f = all.at(i)
+        if f.PackagePrivate() && !is_same_package { found.has_package_private = true } else if !f.Protected() || is_same_package { found.callable.push(f) } else if sees_protected { found.protected.push(f) }
+    }
+    found
+}
+
+/// Takes the type arguments off the call. The constructor of an inner class is erased if the outer instance has a raw type (see innerConstruct).
+priv fn ClassCall.drop_type_arguments(call: ClassCall) needs { arena.Memory } {
+    let arguments = call.x.TypeArgs()
+    for i in 0..arguments.len() { if !arguments.at(i).Type().is_nil() { let _ = call.c.resolveType(arguments.at(i).Type()) } }
+    call.x.set_TypeArgs(arena.Row<syntax.TypeArgPtr> {})
+}
+
+/// Reports a call of a class without a constructor that the code sees.
+priv fn ClassCall.refuse_library_class(call: ClassCall, has_package_private: bool) -> types.Type needs { arena.Memory } {
+    let (c, class) = (call.c, call.class)
+    if c.javaSealedCtorCall(class, call.at) { return c.refused_call(call.x) }
+    if has_package_private { return call.refused_as_invisible("package-private") }
+    if !class.Interface() && !class.Abstract() {
+        if class.InternalCtors().len() > 0 { return call.refuse_internal_constructors() }
+        if class.PrivateCtors() { return call.refused_as_invisible("private") }
+    }
+    // The opt-in pass reports this of a call that resolves.
+    if class.Name().is("kotlin/annotations/jvm/KotlinActual") { c.refuse(call.at, checks.ConstructorCallProblem.UselessKotlinActual.error(), []) }
+    let t = call.refused(.NoLibraryConstructor, [call.shown_class()])
+    // In K2 the value still has the type of the interface, so its members are checked.
+    if class.Interface() && class.TypeParams().len() == 0 { types.ClassType(class) } else { t }
+}
+
+/// Reports `UInt()`, of a class whose constructors are internal in another module. K2 means one of them and reports that it doesn't take the arguments, or else that it can't be seen.
+priv fn ClassCall.refuse_internal_constructors(call: ClassCall) -> types.Type needs { arena.Memory } {
+    let (c, x, class) = (call.c, call.x, call.class)
+    let errors = c.errs().len()
+    let _ = c.resolve(x, call.candidates(class.InternalCtors(), own_type_parameters(class)), call.want, call.sink)
+    if c.errs().len() == errors { c.refuse(call.at, checks.ConstructorCallProblem.Invisible.error(), ["internal", call.shown_class()]) }
+    x.set_Ctor(types.ClassSymPtr {})
+    types.InvalidType
+}

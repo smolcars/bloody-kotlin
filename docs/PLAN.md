@@ -75,7 +75,7 @@ this order:
    calls are next. What is left of the heap becomes a small typed arena.
 
 All of this is approved. Fixes for plugins and apps, the installer and a first
-release wait until it is done. Phase 6 needs a go-ahead first.
+release wait until it is done.
 
 ### Until no Go is left
 
@@ -90,7 +90,7 @@ each part has one owner:
 | Runtime: `rt`, `parallel`, the server | 12,500 | Now. Its first step also removes 20,000 lines of bookkeeping from the other packages. |
 | Tables and type numbers: `gen`, `typeid` | 18,700 | Now |
 | Library packages: the small ones, `kmeta`, `classfile`, `classpath`, `javasrc`, `types`, `driver`, `cmd` | 53,000 | Now, from the leaves up |
-| Plugins: Compose, serialization, Metro | 17,000 | Now, in this order, each into a [package of its own](../compiler/plugins). Parcelize is done. |
+| Plugins: serialization, Metro | 13,800 | Now, in this order, each into a [package of its own](../compiler/plugins). Parcelize and Compose are done. |
 | Test tools: `bench/inference`, `harness`, `inspect`, `classfile_test` | 5,000 | Now, after a shared proof in CI |
 | Syntax tree: `syntax`, `psi`, `lower` | 28,000 | After the switch to one parser |
 | Checks of declarations in `check` | 47,000 | After the open fixes |
@@ -100,6 +100,9 @@ each part has one owner:
 Speed and memory have no limits per change until then, except that nothing may
 get about twice as slow, run out of memory or get slow with the size of the
 input. A speed pass comes at the end.
+
+CI runs on Linux only. The native code for files and processes needs one run on
+macOS and one on Windows before the end.
 
 [go_left.py](../tools/go_left.py) counts the uses of the Go runtime in each
 package. CI fails when a package gets more of them, unless others lose as many.
@@ -139,12 +142,10 @@ package. CI fails when a package gets more of them, unless others lose as many.
    - [ ] The enum itself, 8 bytes, replaces it. The type numbers of nodes go.
 5. [ ] Turn the package variables into Blood constants. That removes the
    startup data. The heap's layout depends on it.
-   - [x] The checker's name tables. `pclaRefs` goes with the code that uses it.
-   - [ ] The tables of the other packages. Those of `syntax` and `inline` are left
-     until others are done with that code.
+   - [x] The name tables of the checker and the other packages
    - [x] Error values. They are numbers now, no objects ([known.blood](../compiler/failures/known.blood)).
    - [x] Small objects and lists: annotation sites, number tables, system messages, the names a `@Suppress` may give
-   - [ ] The constants of `types.Type`, such as `types.IntType`
+   - [x] The constants of `types.Type`, such as `types.IntType`
    - [ ] The lists of types that can be compared and hashed
    - [ ] Reflection over trees, and the type table
 6. [ ] Remove the type numbers that then have no use.
@@ -269,14 +270,14 @@ the declarations, describes each one to the rules and reports what they return.
 | 2 | `modifiers`, `javaredecl` | 788 | yes |
 | 3 | `expectequals`, `expectignore`, `expectdefaults`, `expectannot` | 2,125 | yes |
 | 4 | `jvmclash`, `jvmsig`, `versionoverload` | 2,008 | yes |
-| 5 | `overloads` | 1,222 | |
-| 6 | `classrules`, `operatorof`, `initorder`, `repeatable`, `annottarget`, `annotambig` | 1,479 | |
-| 7 | `inherited`, `inheritedprop`, `strict_equals`, `delegationself`, `delegationgeneric` | 2,590 | |
-| 8 | `inlinechecks`, `inlinevisible`, `inline` | 2,611 | |
-| 9 | `variance`, `bounds`, `typeparams` | 1,615 | |
-| 10 | `visibility`, which every part uses | 1,530 | |
+| 5 | `overloads` | 1,222 | yes |
+| 6 | `classrules`, `operatorof`, `initorder`, `repeatable`, `annottarget`, `annotambig` | 1,479 | yes |
+| 7 | `inherited`, `inheritedprop`, `strict_equals`, `delegationself`, `delegationgeneric` | 2,590 | yes |
+| 8 | `inlinechecks`, `inlinevisible`, `inline` | 2,611 | yes |
+| 9 | `variance`, `bounds`, `typeparams` | 1,615 | but `variance` |
+| 10 | `visibility`, which every part uses | 1,530 | yes |
 | 11 | `annotation`, `annotations`, `annotresolve`, `annottypeargs`, `typeannot`, `jvmannot` and smaller ones | 5,721 | |
-| 12 | `expect`, `expectmatch`, `jsig` | 3,234 | |
+| 12 | `expect`, `expectmatch` | 2,308 | yes. `jsig` moves with the reading of library classes |
 | 13 | `imports`, `starimports`, `platformclass` | 1,345 | yes, but for the lookup of imported names, which is part of the inference |
 | 14 | `ctor`, `defaults`, `assign`, `companion`, `backingfield`, `richerrors`, `optin`, `declare`, `members`, `class`, `delegation`, `tailrec`, `declinfer`, `value` | 19,438 | |
 
@@ -313,6 +314,10 @@ that returns one. None has a fix planned yet.
 
 **Different results at run time**
 
+- A library's inner class with a `vararg` of unsigned numbers in its constructor
+  ends in a `ClassFormatError`.
+- Two classes whose names differ only in case overwrite each other on a disk that
+  ignores case, as on macOS.
 - A library's `inline fun <T> f(b: () -> T) = try { try { b() } finally { close() } }
   catch (e: IOException) { null }`: if the lambda returns from its caller and
   `close()` throws, the library's own `catch` and outer `finally` are skipped.
@@ -364,6 +369,10 @@ that returns one. None has a fix planned yet.
 
 **Accepted, but refused by JetBrains'**
 
+- Metro: `@ContributesIntoSet` on a class that has no constructor to inject.
+- The code of JetBrains' tests `javaEnumAdditionalCases`,
+  `javaConstFieldFromKotlinTopLevel` and `javaClassWithEmptyAnnotationName` passes the
+  checks and then stops with an error of another kind.
 - `-language-version` only changes the rules for `return` in a function with an
   expression body. With 2.2, context parameters and `@all:` still compile.
 - `@Suppress("INVISIBLE_REFERENCE")` or `@Suppress("INVISIBLE_MEMBER")` anywhere
@@ -428,6 +437,12 @@ that returns one. None has a fix planned yet.
 
 **Slow**
 
+- 500 functions nested in each other take all memory.
+- An annotation whose argument holds an object with a type that has such an annotation
+  again, as in `val x: @A(object { val y: @A(...) Int }) Int`: the time grows
+  exponentially, 11 s at 22 levels.
+- Many wrong escapes in the arguments of annotations: the time grows with the square
+  of their number.
 - `if (c) a else b` takes twice as long with each level of type arguments, if
   the classes of `a` and `b` share two generic interfaces, as in
   `P<P<...>>` and `H<H<...>>` for `class P<E> : S<E>, C<E>` and
@@ -442,6 +457,8 @@ that returns one. None has a fix planned yet.
 
 **Different messages**
 
+- Two messages with the same text on one line are printed once, as for `"\q\q"`.
+- Parcelize's own messages have other texts and positions.
 - A lambda with the wrong number of parameters, for a `fun interface Shown {
   @Composable fun show(a: Pair<Int, Int>) }`: in ``Shown { (`a>`, b), c -> }``
   JetBrains' also refuses the name `a>`.
@@ -459,6 +476,8 @@ that returns one. None has a fix planned yet.
 
 **Refused, but valid**
 
+- Metro: a graph `G` in the default package beside a library's class `Impl`. Ours takes
+  the generated `G.Impl` for it.
 - `class C : A, B` with `interface B : A`, if `B` overrides `val x` with a body and
   also has a `context(s: String) val x`. `class C : B, A` compiles.
 - Members that only differ in their context parameters or in the type arguments
@@ -528,6 +547,12 @@ that returns one. None has a fix planned yet.
 
 **Different class files, seen by reflection or from Java**
 
+- Compose: one group is missing around a composable called with `?.`, and one is too many
+  around a `run` whose value is taken apart. `$stable` of a generic class with another
+  class's type parameter is 8, not 0. They still run the same.
+- With `-J-ea`, JetBrains' compiler stops at two kinds of libraries that ours made: with an
+  anonymous object in the accessor of an `inline` property, and with a `catch` in some
+  inline functions. Without assertions both compile and run.
 - In a function with context parameters, annotations on the receiver and the
   parameters are one parameter off for each context parameter. So is one written
   on a setter's own parameter, as `set(@P v)`. Value classes place these
@@ -557,6 +582,7 @@ that returns one. None has a fix planned yet.
 - An unresolved label is reported at the `return` or `this` before it.
 - An operator on an element whose type needs an opt-in, as in `a[0]++`, is
   reported at the `[`, where JetBrains' has the start of `a`.
+- `@JvmRecord data class R(var y: Int)`: the error is at `y`, not at `var`.
 
 **Missing warnings**
 

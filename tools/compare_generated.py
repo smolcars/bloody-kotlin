@@ -34,7 +34,7 @@ BATCH = 50
 REFUSED, CRASHED, SLOW = "refused", "crashed", "slow"
 LEVELS, LIMIT = 22, 10  # A call checked twice at each level takes minutes.
 COUNT, TREES = 3000, 400
-END = 'print("\\n#end ")'  # The runner drops a line break at the end of the output.
+END = 'print("\\n#end ")'
 
 VALUES = ("val int = 3; val intN: Int? = if (yes) 3 else null; val long = 7L; val longN: Long? = if (yes) 7L else null; "
           "val text = \"s\"; val textN: String? = if (yes) \"s\" else null; val short: Short = 9; val double = 2.5; "
@@ -210,10 +210,10 @@ class Compilers:
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", timeout=LIMIT)
         except subprocess.TimeoutExpired:
             return None, SLOW
-        return result.returncode, clean_output(result.stdout)
+        return result.returncode, clean_output(result.stdout).removesuffix("\n")
 
     def run(self, out):
-        return self.runtime.run_java(f"{out}{os.pathsep}{self.stdlib}", "MainKt")[1]
+        return self.runtime.run_java(f"{out}{os.pathsep}{self.stdlib}", "MainKt")[1].removesuffix("\n")
 
     def outcomes(self, binary, prelude, statements):
         """What each statement printed, or why it didn't compile."""

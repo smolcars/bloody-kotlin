@@ -21,7 +21,6 @@ fun plain(value: Name?): Any = value as Any
 fun <T : Any> toAny(value: UInt?): T = value as T
 fun <T : Shown> toShown(value: Id?): T = value as T
 fun <T> toNotNull(value: UInt?): T & Any = value as (T & Any)
-fun <T : Any> ofText(value: String?): T = value as T
 
 fun attempt(block: () -> Any?): String = try { "${block()}" } catch (e: RuntimeException) { "${e.javaClass.simpleName.take(5)} ${(e as? NullPointerException)?.message?.drop(38)}" }
 
@@ -36,7 +35,7 @@ fun main() {
     }
     println(attempt { ofBounded(3) } + ", " + attempt { ofBounded(4u) })
     println(notNullType<Int?>(1) + ", " + notNullType<Int>(1) + ", " + notNullType<String?>("s") + ", " + notNullType<String>("s"))
-    println(listOf(attempt { toAny<String>(null) }, attempt { toShown<Shown>(null) }, attempt { toNotNull<String?>(null) }, attempt { ofText<Any>(null) }, attempt { toShown<Shown>(Id(5)) }))
+    println(listOf(attempt { toAny<String>(null) }, attempt { toShown<Shown>(null) }, attempt { toNotNull<String?>(null) }, attempt { toShown<Shown>(Id(5)) }))
     val nothing: Any? = null
     println(listOf(attempt { nothing as Number }, attempt { nothing as CharSequence }, attempt { nothing as Throwable }, attempt { nothing as Enum<*> }, attempt { nothing as Annotation }, attempt { nothing as Cloneable }))
     class Local

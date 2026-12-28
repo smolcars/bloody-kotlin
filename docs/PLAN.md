@@ -478,6 +478,10 @@ that returns one. None has a fix planned yet.
 
 **Refused, but valid**
 
+- A function that is close to the JVM's limit of 64 KB: 500 times `x += a.map { it + 1 }.size`.
+  Each takes 144 bytes with ours and 120 with JetBrains', since the copy of an inline
+  function casts most objects that it loads, and slots 0 to 3 don't use their short
+  instructions.
 - Compose: a `try` around an object whose initializer declares a local `val m by D()` with
   a composable `getValue` and never reads `m`.
 - A contract's `callsInPlace(f, EXACTLY_ONCE)` with
@@ -501,15 +505,15 @@ that returns one. None has a fix planned yet.
   is one.
 - `D().u(1u, 2u)` for a Kotlin class that overrides a Java method with a boxed
   value class as parameter, `u(kotlin.UInt a, kotlin.UInt b)`: "ambiguous call".
-- `return` from a lambda through the `finally` of a value class's own
-  `inline fun`, called from another module.
+- `return` from a lambda of a `suspend inline fun` of a library's value class. Ours writes
+  no copy of such a member that others can inline.
+- `return` from a lambda that an inline member of a library's value class passes on to an
+  inline function, which passes it on again.
 - `::late.isInitialized` in an `init` block, for a `private lateinit var late` in a
   `companion { }` block of the class, with `-Xcompanion-blocks`: the compiler ends
   with an internal error.
 - Metro: a graph `G` in the default package beside a library's class `Impl`. Ours takes
   the generated `G.Impl` for it.
-- A lambda that returns from its caller, passed to a library's value class whose
-  `inline fun` calls it in a `try` with a `finally`.
 - An inline member of a library's value class whose object or lambda uses the
   member's lambda, if ours compiled the library: JetBrains' can't inline it.
 - In a library's `inline fun`, a `finally` block that passes its lambda on after

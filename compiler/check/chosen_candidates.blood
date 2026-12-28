@@ -16,7 +16,7 @@ fn Resolution.infer(mut call: Resolution, fitting: arena.Row<check.Callee>) -> t
     for i in 0..x.get().Args.len() {
         // A lambda for each candidate's T, not a function type, may take the receiver of the function type T is: id { s: Sample -> }.
         let argument = x.get().Args.at(i)
-        if syntax.node(argument) is .Lambda(_) && !candidates.any_match({ candidate => !(check.CalleePtr { h: candidate.h }).argType(i, x.get().Args).IsParam() }) { c.markRecvParam(argument) }
+        if syntax.node(argument) is .Lambda(_) && !candidates.any_match({ candidate => !candidate.as_callee().argType(i, x.get().Args).IsParam() }) { c.markRecvParam(argument) }
     }
     if candidates.len() != 1 {
         c.close_branches(x)
@@ -130,27 +130,22 @@ priv fn Resolution.matching(call: Resolution, candidates: arena.Row<check.Candid
     let wide = c.applicable(candidates, x, found.types, found.systems, true)
     // Nor does one make them Int that is used only if no other is, see `javaSAMParam`, or, as in K2, that takes an Int!, a Java Integer: foo(Integer) and foo(long) for foo(1) is ambiguous, neither being more specific.
     let takes_wide = !matching.any_match({ candidate => !c.toJavaSAM(candidate, args) }) && wide.any_match({ candidate => !c.toJavaSAM(candidate, args) })
-    takes_wide = takes_wide || matching.len() == 0 || wide.len() > matching.len() && (wide.any_match({ candidate => c.mostSpecific(candidate, wide, args) }) || check.platformLitParams_CandidatePtr(matching, wide, args, { candidate => check.CalleePtr { h: candidate.h } })) && !matching.any_match({ candidate => c.mostSpecific(candidate, wide, args) })
+    takes_wide = takes_wide || matching.len() == 0 || wide.len() > matching.len() && (wide.any_match({ candidate => c.mostSpecific(candidate, wide, args) }) || check.takes_literal_as_integer(check.callees_of(matching), check.callees_of(wide), args)) && !matching.any_match({ candidate => c.mostSpecific(candidate, wide, args) })
     takes_wide = takes_wide || matching.any_match({ candidate => c.takesComparableLit(args, { i => candidate.get().params.at(i) }) })
     if takes_wide { matching = wide }
-    matching = check.conventionModifiers_CandidatePtr(x, c.notPropRefs(x, matching))
+    matching = check.preferring(c.notPropRefs(x, matching), { candidate => check.has_modifier_for(x, candidate.get().callee.f) })
     // In Kotlin, a reference that doesn't fit a candidate's parameter makes it inapplicable.
-    let with_references = matching.duplicate().remove_matching({ candidate => !c.refsFit(candidate, x) })
-    if with_references.len() > 0 { matching = with_references }
-    matching = check.notLowPriority_CandidatePtr(matching)
-    let without_conversion = matching.duplicate().remove_matching({ candidate => c.toJavaSAM(candidate, args) })
-    if without_conversion.len() > 0 { matching = without_conversion }
-    let (strict, is_strict) = c.noRefAdaptation(x, matching)
-    if is_strict { strict } else { matching }
+    matching = check.preferring(matching, { candidate => c.refsFit(candidate, x) })
+    // One with @LowPriorityInOverloadResolution gives way before the most specific is chosen: foo(1) is foo(Any), not a foo(Int) that has it.
+    matching = check.preferring(matching, { candidate => !candidate.get().callee.f.get().LowPriority })
+    c.keeping_results(x, check.preferring(matching, { candidate => !c.toJavaSAM(candidate, args) }))
 }
 
 /// Those of the matching candidates that are more specific than the others, or as specific.
 priv fn Resolution.most_specific(call: Resolution, matching: arena.Row<check.CandidatePtr>) -> arena.Row<check.CandidatePtr> needs { arena.Memory } {
     let c = call.c
     let args = call.x.get().Args
-    let best: arena.Row<check.CandidatePtr> = arena.Row<check.CandidatePtr> {}
-    for candidate in matching.view() { if c.mostSpecific(candidate, matching, args) { best.push(candidate) } }
-    best = c.overriddenGiveWay(best)
+    let best = c.overriddenGiveWay(c.maximal(matching, args))
     if best.len() > 1 { best = c.scopeMostSpecific(best, args) }
     if best.len() > 1 {
         let original = c.origSAMMaximal(best, args)
@@ -159,21 +154,18 @@ priv fn Resolution.most_specific(call: Resolution, matching: arena.Row<check.Can
     if best.len() > 1 {
         // As in K2, a candidate that takes its arguments without varargs or defaults, or one that isn't generic, is chosen before conversions to Kotlin fun interfaces are counted: bar(x: MyAction<String>) over bar(name: String = "", x: String.() -> Unit),
         // bar(x: MyRunnable) over bar<T>(x: suspend () -> T).
-        let i = preferred_candidate(best, args)
+        let i = check.preferred(best.len(), { k => best.at(k).as_callee() })
         if i >= 0 { best = best.sub(i, i + 1) } else { best = call.only_plain_of(best, best) }
     }
-    if best.len() > 1 {
-        // Of equally specific ones, which a conversion to a Kotlin fun interface makes (see `funInterfaceView`), those converting fewer arguments: foo(f: () -> Unit) for foo { }, not foo(r: KRunnable).
-        let (fewer, is_found) = check.fewestConversions(best, args)
-        if is_found { best = fewer }
-    }
+    // Of equally specific ones, which a conversion to a Kotlin fun interface makes (see `compares_functions`), those converting fewer arguments: foo(f: () -> Unit) for foo { }, not foo(r: KRunnable).
+    if best.len() > 1 { best = check.with_fewest(best, { candidate => candidate.conversions(args) }) }
     // Generics are discriminated before SAM conversions: bar(x: MyRunnable) over bar<T>(x: suspend () -> T).
     if best.len() == 0 { best = call.only_plain_of(matching, best) }
     if best.len() != 1 {
         // Then those that convert fewer are tried alone, though others are more specific: a(x: Any) for a(f) beside an a(x: K1) and an a(x: K2) of two fun interfaces.
-        let (fewer, is_found) = check.fewestConversions(matching, args)
-        if is_found {
-            let of_fewer = fewer.duplicate().remove_matching({ candidate => !c.mostSpecific(candidate, fewer, args) })
+        let fewer = check.with_fewest(matching, { candidate => candidate.conversions(args) })
+        if fewer.len() < matching.len() {
+            let of_fewer = c.maximal(fewer, args)
             if best.len() == 0 || of_fewer.len() == 1 { best = of_fewer }
         }
     }
@@ -196,21 +188,18 @@ priv fn Resolution.only_without_vararg(call: Resolution, matching: arena.Row<che
     let found: arena.Row<check.CandidatePtr> = arena.Row<check.CandidatePtr> {}
     let has_stub = false
     for candidate in matching.view() {
-        let callee = check.CalleePtr { h: candidate.h }
+        let callee = candidate.as_callee()
         if !callee.usesVararg() { found.push(candidate) }
         for i in 0..args.len() { has_stub = has_stub || c.hasStub(types.Subst_ApplyIn(callee.get().recv, callee.argType(i, args))) }
     }
     if found.len() == 1 && has_stub { found } else { arena.Row<check.CandidatePtr> {} }
 }
 
-/// The place of the candidate that is preferred to the other equally specific ones, or -1.
-priv fn preferred_candidate(candidates: arena.Row<check.CandidatePtr>, args: arena.Row<syntax.Node>) -> i64 needs { arena.Memory } { check.preferred(candidates.len(), args, { i => check.CalleePtr { h: candidates.at(i).h } }) }
-
 /// The matching candidate that is chosen, or nil if there is none or it is ambiguous. `best` are the most specific ones.
 priv fn Resolution.best_of(call: Resolution, matching: arena.Row<check.CandidatePtr>, best: arena.Row<check.CandidatePtr>, is_eager: bool) -> check.CandidatePtr needs { arena.Memory } {
     let c = call.c
     let x = call.x
-    let i = preferred_candidate(best, x.get().Args)
+    let i = check.preferred(best.len(), { k => best.at(k).as_callee() })
     if i >= 0 { return best.at(i) }
     if matching.len() < 2 { return check.CandidatePtr {} }
     let by_shape = c.byRefShape(x, matching)
@@ -222,7 +211,7 @@ priv fn Resolution.best_of(call: Resolution, matching: arena.Row<check.Candidate
     if x == c.get().checking.refBody {
         let by_result = c.byRefResult(matching)
         if !by_result.is_nil() { return by_result }
-        let i = c.byRefWritten(matching.len(), { k => check.CalleePtr { h: matching.at(k).h } })
+        let i = c.byRefWritten(matching.len(), { k => matching.at(k).as_callee() })
         if i >= 0 { return matching.at(i) }
     }
     if is_eager { check.CandidatePtr {} } else { c.byLambdaResult(x, matching) }
@@ -245,7 +234,7 @@ priv fn Resolution.report_no_choice(call: Resolution, candidates: arena.Row<chec
     }
     if matching.len() == 0 {
         c.report(at, "NONE_APPLICABLE", "none of the ${candidates.len()} candidates for '${name.to_str()}' takes (${shown.to_str()})")
-        c.sharedArgMismatches(x, given, candidates.len(), { k => check.CalleePtr { h: candidates.at(k).h } }, { k, i => candidates.at(k).get().params.at(i) })
+        c.sharedArgMismatches(x, given, candidates.len(), { k => candidates.at(k).as_callee() }, { k, i => candidates.at(k).get().params.at(i) })
         c.unresolvedRefsOf(x)
         return types.InvalidType
     }

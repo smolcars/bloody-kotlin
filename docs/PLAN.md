@@ -463,6 +463,13 @@ that returns one. None has a fix planned yet.
 - An unresolved name after `::` is reported at the `::`, where JetBrains' has the
   name.
 - An unresolved label is reported at the `return` or `this` before it.
+- An operator on an element whose type needs an opt-in, as in `a[0]++`, is
+  reported at the `[`, where JetBrains' has the start of `a`.
+
+**Missing warnings**
+
+- A type that needs an opt-in isn't reported where it is an inferred type
+  argument, as for `l.forEach { }` on a list of that type.
 
 **Different exception**
 

@@ -292,8 +292,8 @@ class Cases(unittest.TestCase):
                             run_mock.assert_called_once()
                             cmd = run_mock.call_args[0]
                             self.assertEqual(
-                                cmd[:4],
-                                ("java", "-cp", compiler_jar, "org.jetbrains.kotlin.cli.jvm.K2JVMCompiler"),
+                                cmd[:5],
+                                ("java", "-ea", "-cp", compiler_jar, "org.jetbrains.kotlin.cli.jvm.K2JVMCompiler"),
                             )
                             self.assertNotIn(kotlin / "bin/kotlinc", cmd)
                             # Second compile is served from cases-v2 cache without invoking subprocess.

@@ -1,0 +1,21 @@
+// The messages of error() and its like can have inlined code that catches exceptions, or jump.
+fun name(n: Int): String = if (n > 1) throw IllegalArgumentException("$n") else "one"
+fun fail(n: Int): Nothing = error("Unknown: ${runCatching { name(n) }.getOrDefault("$n")}")
+fun checked(n: Int): String { check(n < 0) { "check ${runCatching { name(n) }.getOrDefault("$n")}" }; return "ok" }
+fun required(n: Int): String { require(n < 0) { runCatching { name(n) }.getOrElse { it.message } ?: "none" }; return "ok" }
+fun present(s: String?, n: Int): String = checkNotNull(s) { "null ${runCatching { name(n) }.isSuccess}" }
+fun given(s: String?, n: Int): String = requireNotNull(s) { try { name(n) } catch (e: IllegalArgumentException) { "bad ${e.message}" } finally { println("finally") } }
+fun todo(n: Int): Nothing = TODO("later ${runCatching { name(n) }.getOrNull()}")
+fun thrown(n: Int): Nothing = throw IllegalStateException("thrown ${runCatching { name(n) }.getOrNull()}", runCatching { name(n) }.exceptionOrNull())
+inline fun <T> take(b: () -> T): T = try { b() } finally { println("taken") }
+fun leaves(n: Int): String { error(take { if (n == 1) return "left"; "stayed $n" }) }
+fun loops(n: Int): String { for (i in 0..2) { try { error(take { if (i < n) continue; if (n == 0) break; "loop $i" }) } finally { println("i=$i") } }; return "end" }
+fun nested(n: Int): Nothing = error(listOf(1, 2).map { x -> try { name(n) + error("inner $x") } catch (e: IllegalStateException) { e.message } })
+
+fun show(b: () -> Any?) { println(try { b() } catch (e: Throwable) { "${e::class.simpleName} ${e.message} ${e.cause?.message}" }) }
+fun main() {
+    for (n in 0..3) {
+        show { fail(n) }; show { checked(n) }; show { required(n) }; show { present(null, n) }; show { given(null, n) }
+        show { todo(n) }; show { thrown(n) }; show { leaves(n) }; show { loops(n) }; show { nested(n) }
+    }
+}

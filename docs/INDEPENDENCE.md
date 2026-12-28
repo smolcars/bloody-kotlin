@@ -19,12 +19,12 @@ remain in history.
 | Libraries on the class path | [classpath](../compiler/classpath) indexes JARs and the JDK. [jvm](../compiler/jvm) reads the declarations of class files, and [classfile](../compiler/classfile) hands them to the packages that still use the shared heap. [metadata](../compiler/metadata) reads and writes Kotlin metadata, and [kmeta](../compiler/kmeta) hands it to the packages that still use the shared heap. [javasrc](../compiler/javasrc) reads Java source files. |
 | Language settings | [langfeat](../compiler/langfeat) lists language features and their versions. [mavenver](../compiler/mavenver) orders Maven versions. |
 | Syntax trees with all tokens | [psi](../compiler/psi) keeps a file as kotlinc's parser sees it. lower makes the tree for check from it. |
-| Numeric literals and diagnostics | [numeric](../compiler/numeric) spells floats as Java and kotlinc's plugins do and reads Java's hexadecimal ones. The rest is in std. [numbers](../rt/numbers) handles integer bounds, separators, JVM math and diagnostic positions. |
-| Formatting | [display](../compiler/display) formats arguments and keeps the causes of wrapped errors. [quoted](../rt/quoted) shares printable ranges between diagnostics and test fixtures. |
-| Value-class method names | [types](../compiler/types/value.blood) assembles the mangling input. [Binary keys](../rt/binary/keys.blood) encode the five-byte digest prefix. |
+| Numeric literals and diagnostics | [numeric](../compiler/numeric) spells floats as Java and kotlinc's plugins do and reads Java's hexadecimal ones. The rest is in std. [numbers](../rt/numbers) handles integer bounds, separators and JVM math. |
+| Formatting | [display](../compiler/display) formats arguments and keeps the causes of wrapped errors. [quoted](../rt/quoted) knows which characters are printable. |
+| Value-class method names | [types](../compiler/types/value.blood) hashes the signature and encodes five bytes of the hash. |
 | Unicode and text I/O | [text](../compiler/text) owns readers and writers. [Unicode](../compiler/text/unicode) defines identifier categories, whitespace, case mapping and simple folding. [Byte operations](../rt/text.blood) work on the runtime string representation. |
-| Compiler patterns | [Pattern matching](../rt/pattern) handles fixed compiler expressions. [Test selection](../compiler/harness/runner.blood) checks literal name filters separately. |
-| Byte buffers and input | [byteio](../compiler/byteio) owns buffers and cursors. [Scanning](../rt/scan.blood) and [UTF-8](../rt/utf8.blood) operate on borrowed bytes. |
+| Test selection | The [runner](../compiler/harness/runner.blood) checks literal name filters separately. |
+| Input | [Scanning](../rt/scan.blood) and [UTF-8](../rt/utf8.blood) operate on borrowed bytes. |
 | Errors and streams | [failures](../compiler/failures) owns messages, joined errors and typed lookup. [streams](../compiler/streams) owns buffered I/O and line scanning. |
 | Files | [disk](../compiler/disk) reads, writes and lists files, and works on paths. It gives an error with the operation, the path and the reason. The translated tests still use [files](../compiler/files). |
 | Time | [Clock values](../rt/clock) keep calendar and elapsed time separate. [Durations](../rt/duration) read and print intervals. |

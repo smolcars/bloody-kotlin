@@ -24,7 +24,7 @@ inline fun <reified T> sameName() = token<List<T>>()
 inline fun <reified T> sameNameAgain() = sameName<Map<String, T>>()
 interface Reads<in T> { fun read(a: @UnsafeVariance T) {} }
 interface Makes<out T> { fun make(): T? = null }
-inline fun <reified A, reified B> both() = object : Reads<A>, Makes<List<B?>> {}
+inline fun <reified A, reified B> both(): Any = object : Reads<A>, Makes<List<B?>> {}
 inline fun <reified T : Any> made(): Any = object : Token<T>() {}.type()
 inline fun <reified T : Any> injected(): Lazy<Any> = lazy { made<T>() }
 inline fun <reified T : Any> injectedOnce(): Lazy<Any> = lazy(LazyThreadSafetyMode.NONE) { made<List<T>>() }

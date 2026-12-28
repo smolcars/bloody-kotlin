@@ -121,7 +121,6 @@ fun usage() {
 // CASE: receiver passed to a function value without one
 // NAMES:
 // ONLY JETBRAINS: Main.kt:2:7: warning: RETURN_VALUE_NOT_USED
-// OTHER COLUMNS: Main.kt:2:7
 fun f(g: (Int) -> Int) {
     2.(g)(2)
 }

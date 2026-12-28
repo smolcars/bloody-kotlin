@@ -456,10 +456,10 @@ that returns one. None has a fix planned yet.
   `x` for one that may be null. Ours warns of the safe call in `x?.length` there.
 - A Java class in package `p` whose superclass `N` doesn't exist: ours can't
   access `p.N`, JetBrains' `N`.
-- 25% of the errors (6,175 of 24,903) and 9% of the warnings (367 of 4,163)
-  start at another place, nearly always in another column of the same line.
-  Measured on December 27, 2026 on the tests with a single file of JetBrains'
-  diagnostics suite. It doesn't count missing or extra messages, and pairs can be
+- 3% of the errors (720 of 23,972) and 0.5% of the warnings (14 of 3,047) start at
+  another place, nearly always in another column of the same line. Measured without a
+  JDK on December 28, 2026 on the tests with a single file of JetBrains' diagnostics
+  suite. It doesn't count missing or extra messages, and pairs can be
   matched wrongly where a kind of message occurs twice on neighboring lines.
 - `@A(Nope::name)` for a class `Nope` that doesn't exist: JetBrains' also says
   "annotation argument must be a compile-time constant".
@@ -633,13 +633,15 @@ that returns one. None has a fix planned yet.
 
 **Another column in a message**
 
-- A string with a part that isn't constant, `"$x"` in a `const val` or an annotation, is
-  reported at its start, where JetBrains' has the part.
-- An error about one name of a type, `A.B<Int>` with `B` private or without type
-  parameters, is reported at the start of the type, where JetBrains' has the name or the
-  `<`.
-- An error in an entry of a destructuring declaration is reported at the entry's name,
-  where JetBrains' has the type or the start of the entry.
+- Type arguments of an outer class, as in `Outer<Int>.Nested`: ours reports them at the
+  start of the type, and JetBrains' at the later name or at the `<`.
+- `n += 1` with a `plusAssign` that isn't an `operator`: ours is at the `+=`, and
+  JetBrains' at the start.
+- A parameter `(x: String, y)` of a lambda that is taken apart: ours is at the `(`, and
+  JetBrains' at `x`.
+- The argument `*b` for a parameter that isn't `vararg`: ours is at the `*`, and
+  JetBrains' at `b`.
+- Many others that are rare. The cases with `OTHER COLUMNS` name them.
 
 **Missing warnings**
 

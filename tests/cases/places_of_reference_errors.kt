@@ -215,7 +215,6 @@ fun main() {}
 // NAMES:
 // ONLY OURS: Main.kt:5:5: TOO_MANY_ARGUMENTS
 // ONLY JETBRAINS: Main.kt:5:7: CANNOT_INFER_PARAMETER_TYPE
-// OTHER COLUMNS: Main.kt:5:7
 // OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 fun <T> T.b(): Int = 10
 fun f() {

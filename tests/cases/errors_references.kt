@@ -180,7 +180,6 @@ fun main() {
 // ONLY JETBRAINS: Main.kt:11:7: warning: RETURN_VALUE_NOT_USED
 // ONLY JETBRAINS: Main.kt:8:7: warning: RETURN_VALUE_NOT_USED
 // ONLY JETBRAINS: Main.kt:9:7: warning: RETURN_VALUE_NOT_USED
-// OTHER COLUMNS: Main.kt:11:7 Main.kt:8:7 Main.kt:9:7
 fun <T> T.b(): Int = 10
 fun top(x: Int): Int = x
 fun test() {
@@ -477,7 +476,6 @@ fun t() {
 // CASE: receiver passed to a property's reference
 // NAMES:
 // ONLY JETBRAINS: Main.kt:3:7: warning: RETURN_VALUE_NOT_USED
-// OTHER COLUMNS: Main.kt:3:7
 val <T> T.x get(): Int = 10
 fun rain() {
     5.(Int::x)()

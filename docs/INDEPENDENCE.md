@@ -11,6 +11,7 @@ remain in history.
 | --- | --- |
 | Command line and compile requests | [cmd/kc](../compiler/cmd/kc), [options](../compiler/options) and [driver](../compiler/driver) |
 | Syntax, types, checking and lowering | [syntax](../compiler/syntax), [types](../compiler/types), [check](../compiler/check) and [lower](../compiler/lower) |
+| Rules about declarations | [checks](../compiler/checks) has the rules that don't need the shared heap. [check](../compiler/check) describes the declarations to them and reports what they find. |
 | Type inference | [infer](../compiler/infer) is the start of a replacement for the inference in check. Nothing uses it yet. See its [design](INFERENCE.md). |
 | JVM output | [codegen](../compiler/codegen), [classfile](../compiler/classfile) and [inline](../compiler/inline), which copies inline function bodies into their callers |
 | Libraries on the class path | [classpath](../compiler/classpath) indexes JARs and the JDK. [jvm](../compiler/jvm) reads the declarations of class files, and [classfile](../compiler/classfile) hands them to the packages that still use the shared heap. [metadata](../compiler/metadata) reads and writes Kotlin metadata, and [kmeta](../compiler/kmeta) hands it to the packages that still use the shared heap. [javasrc](../compiler/javasrc) reads Java source files. |
@@ -25,7 +26,7 @@ remain in history.
 | Errors and streams | [failures](../compiler/failures) owns messages, joined errors and typed lookup. [streams](../compiler/streams) owns buffered I/O and line scanning. |
 | Files | [Directory walks](../compiler/files/walk.blood) take borrowed visitors. A callback receives the path, entry and error directly. [Directory copies](../compiler/files/copy.blood) and [file information](../compiler/files/info.blood) share the same entry and errors. |
 | Time and cancellation | [Clock values](../rt/clock) keep calendar and elapsed time separate. [Durations](../rt/duration) read and print intervals. [Timers](../compiler/schedule/timers.blood) govern deadlines. [Tokens](../compiler/schedule/cancellation.blood) cancel work. |
-| Shared state | [Locks and atomic cells](../rt/shared) refer to state in the traced heap. [Worker groups and caches](../compiler/parallel) coordinate publication, reuse and cleanup on panic. |
+| Shared state | [Locks and atomic cells](../rt/shared) refer to state in the heap. [Worker groups and caches](../compiler/parallel) coordinate publication, reuse and cleanup on panic. |
 | Host integration | [Paths](../rt/paths), [open files](../compiler/host/file.blood), [folders](../compiler/host/folders.blood), [environment snapshots](../compiler/host/environment.blood) and [finding programs](../compiler/host/find.blood). The compiler never starts a program. The verifier and the tests do, with a [small helper](../compiler/host/run.blood). |
 | Classpath archives | [archive](../compiler/archive) reads JARs and the compressed resources of JDK images. The JARs of the verifier and the tests come from a [small writer](../compiler/harness/jar.blood). |
 | Server protocol | [protocol](../compiler/protocol) reads and writes JSON lines. |
@@ -171,10 +172,10 @@ Run `python3 tools/compare_packages.py filetree` to check directory
 traversal, wildcard expansion, links, copies, file handles, environment
 snapshots, JVM child processes, ZIP and zlib streams and JSON messages.
 The full run includes these tests in addition to the 23 original packages.
-It also tests interop, sharding and rejection of collection through an
-unrooted caller. A missing dependency that causes another skip fails the
+It also tests interop and sharding. A missing dependency that causes another skip fails the
 comparison. The [frozen results](../tests/baseline) hold each package
-outcome and all eight Kotlin reports. See the [expected skips and known
+outcome and all eight Kotlin reports. A pull request that removes a test, or
+makes it a skipped one, names it in `tests/baseline/removed.tsv`. See the [expected skips and known
 differences](BASELINES.md#compiler-tests) and the [app instructions](APPS.md)
 for the fallback, generator and Android tests.
 

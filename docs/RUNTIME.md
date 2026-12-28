@@ -85,6 +85,15 @@ This checks what the options do, with the messages and exit codes in
 [tests/options.tsv](../tests/options.tsv), and what the compiler still finds in
 programs with syntax errors. `--compiler` checks another executable.
 
+```sh
+python3 tools/check_repeats.py
+```
+
+The compiler generates a program's files at the same time. This compiles
+programs in which one file copies the inline functions of the other 12 times
+each, and fails if the classes aren't always the same. `--compiler` checks
+another executable.
+
 To compare the speed of two versions, keep the older executable outside the
 checkout and pass it to `check_server.py` with `--baseline`. The order
 alternates, and the medians leave out three warm-up requests.

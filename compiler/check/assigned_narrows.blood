@@ -1,0 +1,161 @@
+/// The smart casts of variables and properties after assignments
+namespace check
+
+/// Narrows the local `v` to the type `t` of the value that is assigned to it, for the rest of the current scope. Like K2, only an assignment narrows it to `Nothing?`, not
+/// `var x: T? = null`.
+pub fn CheckerPtr.assignedVar(c: check.CheckerPtr, v: types.VarSymPtr, t: types.Type, is_assignment: bool) needs { rt.Go } {
+    let declared = v.Type()
+    let is_null = t.K == types.Null && is_assignment && !declared.P && types.MayBeNull(declared)
+    let is_narrower = !(t.K is types.Invalid | types.Null | types.Nothing) && c.subtype(t, declared)
+    c.add_narrow(check.Narrow { sym: v, t: if is_null { types.NullType } else if is_narrower { t } else { declared } })
+    c.drop_members(v)
+    c.unalias(v)
+}
+
+/// Records that code nested in the code that declares the local `var` v assigns it a value of type `t`, and so does the outermost frame around it that doesn't run in place.
+pub fn CheckerPtr.assignedNested(c: check.CheckerPtr, v: types.VarSymPtr, t: types.Type) needs { rt.Go } {
+    let (_, declared) = c.r#scope().find(v.Name())
+    let depth = c.depth_past_calls_in_place(declared, v.Name())
+    let is_nested = depth < c.r#scope().depth()
+    // The initializers of an object expression run in place, as in K2: the code after the object sees what they assign (see `objectInitAssigns`), and only the object's members may run
+    // while they do.
+    let is_in_place = c.is_in_object_initializer(depth)
+    // An alias can be bound again (see `bindValue`).
+    if is_nested && !is_in_place { c.nestedAssigns().set(v, c.nestedAssigns().get(v).push(t)) } else if !is_in_place { c.aliasVars().remove(v) }
+    if is_in_place || is_nested && depth < c.lambdas().len() {
+        let key = check.VarFrame { v: v, frame: c.lambdas().at(depth) }
+        c.frameAssigns().set(key, c.frameAssigns().get(key).push(t))
+    }
+}
+
+/// Records that the assignment `s` of a local has been checked and assigns a value of type `t`.
+pub fn CheckerPtr.assignChecked(c: check.CheckerPtr, s: syntax.AssignPtr, t: types.Type) needs { rt.Go } {
+    if c.assignTypes().is_nil() { c.set_assignTypes(arena.Table.new<syntax.AssignPtr, types.Type>()) }
+    c.assignTypes().set(s, t)
+}
+
+/// Narrows a `val` property that an initializer block or a constructor assigns to the type `t` of the value, as `assignedVar` does a local.
+pub fn CheckerPtr.assignedVal(c: check.CheckerPtr, target: syntax.Node, t: types.Type) needs { rt.Go } {
+    let (key, is_stable) = c.narrowKeyOf(target)
+    if !is_stable {
+        // The assignment ends the smart casts that K2 records of a property that isn't stable, without one to the type of the value: `m.p = ""` leaves m.p a `String?`.
+        let (unstable, is_known) = c.shadowKeyOf(target)
+        if is_known { c.add_narrow(check.Narrow { t: unstable.sym.Type(), ..unstable }) }
+        return
+    }
+    if t.K is types.Invalid | types.Null | types.Nothing { return }
+    if key.sym.Kind() == types.Prop && !key.sym.Mutable() && c.subtype(t, key.sym.Type()) { c.add_narrow(check.Narrow { t: t, ..key }) }
+}
+
+/// The smart casts of `variables` in the `catch` and `finally` blocks of a `try` whose `blocks` assign them. They may run after any of those assignments, so as in kotlinc a variable has the
+/// common type of the one before the `try` and of the values assigned: String after `s = ""` before and in it. It has its declared type if nested code or anything but `=` assigns it.
+pub fn CheckerPtr.tryAssigned(c: check.CheckerPtr, variables: rt.Slice<types.VarSymPtr>, blocks: rt.Slice<syntax.BlockPtr>) -> rt.Slice<check.Narrow> needs { rt.Go } {
+    let found = rt.Slice<check.Narrow> {}
+    for i in 0..variables.len() {
+        let v = variables.at(i)
+        let joined: Option<types.Type> = .Some(c.r#scope().narrowed(v))
+        for j in 0..blocks.len() { if !blocks.at(j).is_nil() { check.inspect(blocks.at(j).as_node(), { n => c.join_assigned(v, n, mut joined) }) } }
+        if joined is .Some(t) && !types.Type.same(t, v.Type()) && c.subtype(t, v.Type()) { found = found.push(check.Narrow { sym: v, t: t }) }
+    }
+    found
+}
+
+/// Joins `joined` with the type of the value if `n` assigns `v`. None if there's no common type. Returns whether to go on in the parts of `n`.
+priv fn CheckerPtr.join_assigned(c: check.CheckerPtr, v: types.VarSymPtr, n: syntax.Node, mut joined: Option<types.Type>) -> bool needs { rt.Go } {
+    let .Some(before) = joined else { return false }
+    match syntax.node(n) {
+        .Lambda(_) | .LocalFun(_) | .ObjectExpr(_) | .LocalClass(_) => {
+            // One that is called in place runs while the `try` is active.
+            if syntax.node(n) is .Lambda(lambda) && runs_during_call(lambda) { return true }
+            if check.assignedNames(n).get(v.Name()) { joined = .None }
+            return false
+        }
+        .Unary(_) => if assigned_name(n) is .Some(name) && name.eq(v.Name()) { joined = .None }
+        .Assign(s) => {
+            let .Ident(target) = syntax.node(s.Target()) else { return true }
+            if !target.Name().eq(v.Name()) || !target.Sym().is_nil() && target.Sym() != v { return true }
+            joined = c.type_with_assigned(v, before, s)
+        }
+        _ => {}
+    }
+    joined is .Some(_)
+}
+
+/// The common type of `before` and of the value that `s` assigns to `v`.
+priv fn CheckerPtr.type_with_assigned(c: check.CheckerPtr, v: types.VarSymPtr, before: types.Type, s: syntax.AssignPtr) -> Option<types.Type> needs { rt.Go } {
+    let t = syntax.node(s.Value()).Type()
+    if s.Op() != syntax.ASSIGN || t.K == types.Invalid || t.K == types.Nothing || !c.subtype(t, v.Type()) { return .None }
+    let (common, has_common) = c.join(before, if t.K == types.Null { v.Type() } else { t })
+    if has_common && common.K != types.Invalid { .Some(common) } else { .None }
+}
+
+/// Narrows the locals around an object expression that its initializers assign, which run in place, as in K2: to the value of the last assignment if that is a statement of an `init` block
+/// and nothing else in the initializers assigns it, and to its declared type otherwise.
+pub fn CheckerPtr.objectInitAssigns(c: check.CheckerPtr, d: syntax.ClassDeclPtr) needs { rt.Go } {
+    let assigned: Vec<InitializedLocal> = Vec.new()
+    for i in 0..d.Members().len() {
+        match syntax.node(d.Members().at(i)) {
+            .InitBlock(block) => if !block.Body().is_nil() { note_initialized(block.Body().as_node(), mut assigned) }
+            .PropDecl(property) => if !property.Init().is_nil() { note_initialized(property.Init(), mut assigned) }
+            _ => {}
+        }
+    }
+    for i in 0..d.Members().len() { if syntax.node(d.Members().at(i)) is .InitBlock(block) && !block.Body().is_nil() { note_statements(block.Body(), mut assigned) } }
+    for local in assigned {
+        let v = local.variable
+        let (found, _) = c.r#scope().find(v.Name())
+        // Not one that is declared in the object
+        if found != v || !v.Mutable() || v.Kind() != types.Local { continue }
+        let last = local.last
+        if last.is_nil() || local.count != local.statements || last.Value().is_nil() {
+            c.assignedVar(v, v.Type(), false)
+        } else {
+            c.assignedVar(v, if check.branches(check.uncheck(last.Value())) { c.assignTypes().get(last) } else { syntax.node(last.Value()).Type() }, true)
+        }
+    }
+}
+
+/// A variable that the initializers of an object expression assign.
+priv struct InitializedLocal {
+    variable: types.VarSymPtr
+    /// How many assignments there are, and how many are statements `v = x` of an `init` block, the last of which is `last`.
+    count: i64 = 0
+    statements: i64 = 0
+    last: syntax.AssignPtr = syntax.AssignPtr {}
+}
+
+/// Counts the assignments in `code`, not those in nested functions and classes.
+priv fn note_initialized(code: syntax.Node, mut assigned: Vec<InitializedLocal>) needs { rt.Go } {
+    check.inspect(code, { n =>
+        let is_nested = match syntax.node(n) {
+            .Lambda(_) | .LocalFun(_) | .LocalClass(_) | .ObjectExpr(_) => true
+            _ => false
+        }
+        if syntax.node(n) is .Assign(s) && syntax.node(s.Target()) is .Ident(target) && !target.Sym().is_nil() { count_assignment(target.Sym(), mut assigned) }
+        !is_nested
+    })
+}
+
+priv fn count_assignment(v: types.VarSymPtr, mut assigned: Vec<InitializedLocal>) {
+    for i in 0..assigned.len() {
+        if assigned[i].variable == v {
+            assigned[i].count += 1
+            return
+        }
+    }
+    assigned.push(InitializedLocal { variable: v, count: 1 })
+}
+
+priv fn note_statements(block: syntax.BlockPtr, mut assigned: Vec<InitializedLocal>) needs { rt.Go } {
+    for i in 0..block.Stmts().len() {
+        let .Assign(s) = syntax.node(block.Stmts().at(i)) else { continue }
+        let .Ident(target) = syntax.node(s.Target()) else { continue }
+        if s.Op() != syntax.ASSIGN { continue }
+        for j in 0..assigned.len() {
+            if assigned[j].variable == target.Sym() {
+                assigned[j].statements += 1
+                assigned[j].last = s
+            }
+        }
+    }
+}

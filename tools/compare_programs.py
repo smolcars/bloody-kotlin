@@ -160,6 +160,7 @@ SUSPENDING = ("Suspend", "Sequences", "Coroutines")
 SHAPES = {
     **{f"members/{mode}": Shape("testdata/members", shapes.members, options, least=200) for mode, options in MODES.items()},
     "members/boxed": Shape("testdata/exposeboxedflag", shapes.members, ("-Xjvm-expose-boxed",), least=40),
+    "members/module": Shape("checks/classes/module.kt", shapes.members, ("-module-name", "1é my-lib.b+ä$y_1"), least=6),
     "members/constants": Shape("testdata/constintrinsic", shapes.members, least=60),
     "members/lambdas": Shape("testdata/signatures/locals.kt", shapes.members, only=r"l/.*\$dflt.*\$1", least=20),
     **{f"signatures/{mode}": Shape("testdata/signatures", shapes.signatures, options, common=True, least=200) for mode, options in MODES.items()},
@@ -174,6 +175,7 @@ SHAPES = {
     **{f"bridges/{name}": Shape("testdata/bridgethrows/app", shapes.bridges, only="[^/]*", least=20, library="testdata/bridgethrows/lib", own_library=own)
        for name, own in (("of_a_library", False), ("of_an_own_library", True))},
     "inlined": Shape("testdata/smap/*", shapes.inlined),
+    "inlined/library": Shape("testdata/run/stdlibInlineFunctions.kt", shapes.inlined_functions, least=500),
     "inlined/numbered": Shape("checks/classes/scopes.kt", shapes.local_names, NUMBERS),
     **{f"inlined/numbered_{name}": Shape("checks/classes/numbered/app", shapes.local_names, NUMBERS, library="checks/classes/numbered/lib", library_options=options)
        for name, options in (("from_numbered", NUMBERS), ("from_others", ()))},

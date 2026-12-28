@@ -308,7 +308,7 @@ the declarations, describes each one to the rules and reports what they return.
 
 ### The checks that follow control flow
 
-Another 37,200 lines of `check` follow control flow, compute constants and handle
+Another 38,800 lines of `check` follow control flow, compute constants and handle
 classes and names inside expressions. They are rewritten the same way, with one
 or more pull requests for each row.
 
@@ -326,9 +326,9 @@ or more pull requests for each row.
 | 10 | `stmt` | 4,007 | yes |
 | 11 | `context`, `dsl`, `subtype` | 3,749 | yes |
 | 12 | `receiver` | 2,796 | yes, but for `takeTypes` and which member comes before a value, which #233 changes |
-| 13 | `expr` | 1,690 | yes |
+| 13 | `expr`, `memberexpr` | 3,288 | yes |
 
-The other 108,800 lines resolve calls, types and expressions or belong to
+The other 107,200 lines resolve calls, types and expressions or belong to
 plugins. Calls and types are part of the new inference, step 2 above. The plugins
 move into packages of their own.
 
@@ -342,12 +342,13 @@ for the new one.
 | 1 | `csr`, `refshape`, `refgiveway`, `plugin` | yes |
 | 2 | `toplevel`, `typedqual`, with the rest of `imports` and `starimports` | yes |
 | 3 | `warn_staticlhs`, `warn_lhsargs` | yes |
-| 4 | `intersect`, `warn_emptyinter` | yes, but for what the inference uses |
+| 4 | `intersect` | yes, but for what the inference uses |
 | 5 | `delegatewant`, `resolvemisc` | yes |
 | 6 | `argmap`, `errorrecv`, `samecapt` | yes |
 | 7 | `pipeline`, `bodies`, `api`; `readiness` goes with the old inference | yes |
 | 8 | `branches` | yes, but for what the inference uses |
 | 9 | the arguments and parameters in `call` | yes. The choice between overloads goes with the old inference |
+| 10 | `actualalias`, `explicitctx`, `warn_inferredbounds`, `unsupported_feature`, `assignable`, `litarith`, `warn_emptyinter`, `invoketower` | yes, but for `retypeArith`, `invokeTakes` and three functions on constraints, which the inference uses |
 
 ## Known gaps
 
@@ -540,6 +541,9 @@ that returns one. None has a fix planned yet.
 
 **Different messages**
 
+- `@N(x = 1, 2)` for a Java annotation `N`: ours says that named and positional
+  arguments can't be mixed, and JetBrains' that Java annotations take only named
+  ones. For `@N(value = "b", 1)`, ours says both.
 - Two messages with the same text on one line are printed once, as for `"\q\q"`.
 - Parcelize's own messages have other texts and positions.
 - A lambda with the wrong number of parameters, for a `fun interface Shown {

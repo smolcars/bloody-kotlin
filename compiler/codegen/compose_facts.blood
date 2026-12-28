@@ -1,0 +1,568 @@
+/// Describes the program to the Compose plugin: how stable types are, what the
+/// code knows of a value, and which parameters a composable uses.
+namespace codegen
+
+/// How stable the values of a type are, in the file being compiled.
+pub fn GenPtr.stability(g: codegen.GenPtr, t: types.Type) -> plugins.compose.Stability needs { rt.Go } {
+    let (known, ok) = g.shared().stabilities().get2(t)
+    if ok { return plugins.compose.Stability { parts: known.parts.view().to_vec(), combined: known.combined } }
+    let classes = plugins.compose.Classes.new()
+    let ty = compose_type(t)
+    loop {
+        let stability = classes.stability(ty) catch {
+            plugins.compose.Missing { class } => {
+                g.describe_class(mut classes, class)
+                continue
+            }
+        }
+        g.shared().stabilities().set(t, codegen.Stability { parts: rt.slice_of(stability.parts), combined: stability.combined })
+        return stability
+    }
+}
+
+/// What the class publishes about its own stability. None if it is annotated as stable.
+fn GenPtr.published_stability(g: codegen.GenPtr, c: types.ClassSymPtr) -> Option<plugins.compose.Published> needs { rt.Go } {
+    let classes = plugins.compose.Classes.new()
+    loop {
+        return classes.published(plugins.compose.ClassId { raw: c.h }) catch {
+            plugins.compose.Missing { class } => {
+                g.describe_class(mut classes, class)
+                continue
+            }
+        }
+    }
+}
+
+/// Describes a class and those that it refers to, since the plugin starts again
+/// after each class that was missing.
+priv fn GenPtr.describe_class(g: codegen.GenPtr, mut classes: plugins.compose.Classes, class: plugins.compose.ClassId) needs { rt.Go } {
+    let next: Vec<plugins.compose.ClassId> = [class]
+    while (try next.pop()) is .Ok(id) {
+        if classes.has(id) { continue }
+        let described = g.compose_class(types.ClassSymPtr { h: id.raw })
+        next.append_move(described.refers_to())
+        classes.add(id, move described)
+    }
+}
+
+priv fn compose_type(t: types.Type) -> plugins.compose.Type needs { rt.Go } {
+    match t.K {
+        types.Unit | types.Bool | types.Int | types.Long | types.Double | types.Char | types.Float | types.Byte
+        | types.Short | types.String => return .Primitive
+        types.TypeParam | types.TypeVar => return .Param(plugins.compose.ParamId { raw: t.Param().h })
+        types.Invalid | types.Any | types.Nothing | types.Null | types.Range => return .Other
+        _ => ()
+    }
+    if is_plain_function(t.C) { return .Function }
+    let args: Vec<plugins.compose.Arg> = []
+    for i in 0i64..types.ArgsPtr.Len(t.A) {
+        let a = types.ArgPtr.new_(types.ArgsPtr.Get(t.A, i))
+        args.push(if a.V() == types.Star { .Star } else { .Of(compose_type(a.T())) })
+    }
+    .Class { class: plugins.compose.ClassId { raw: t.C.h }, args }
+}
+
+/// Whether the class is a function type that doesn't suspend, or a composable one.
+fn is_plain_function(c: types.ClassSymPtr) -> bool needs { rt.Go } { (c.Func() && !c.Suspend()) || c.Composable() }
+
+priv fn GenPtr.compose_class(g: codegen.GenPtr, c: types.ClassSymPtr) -> plugins.compose.Class needs { rt.Go } {
+    c.Ensure()
+    let annotations: Vec<plugins.compose.Annotation> = []
+    let written = kept_annotations(c)
+    for i in 0i64..written.len() {
+        let a = written.at(i)
+        annotations.push(plugins.compose.Annotation { class: plugins.compose.ClassId { raw: a.h }, name: a.Name().to_str() })
+    }
+    let interfaces: Vec<plugins.compose.ClassId> = []
+    for i in 0i64..c.Interfaces().len() { interfaces.push(plugins.compose.ClassId { raw: c.Interfaces().at(i).h }) }
+    let params: Vec<plugins.compose.ParamId> = []
+    for i in 0i64..c.TypeParams().len() { params.push(plugins.compose.ParamId { raw: c.TypeParams().at(i).h }) }
+    let super = c.Super()
+    let has_super = !super.is_nil() && !super.Name().is("java/lang/Object")
+    plugins.compose.Class {
+        name: c.Name().to_str(), annotations, interfaces, params, is_final: c.Final(),
+        super: if has_super { .Some(plugins.compose.ClassId { raw: super.h }) } else { .None },
+        nature: if enumClass(c) || c.Object() {
+            .Constant
+        } else if c.Value() && !c.Underlying().is_nil() {
+            .Value(compose_type(c.Underlying().Type()))
+        } else if c.Array() {
+            .Array
+        } else if c.Interface() {
+            .Interface
+        } else {
+            .Plain
+        },
+        origin: g.compose_origin(c),
+    }
+}
+
+priv fn GenPtr.compose_origin(g: codegen.GenPtr, c: types.ClassSymPtr) -> plugins.compose.Origin needs { rt.Go } {
+    if c.External() {
+        if c.KotlinName().len() == 0 { return .Java }
+        let depends_on = c.StabilityInferred()
+        return .Library { depends_on: if depends_on < 0 { .None } else { .Some(depends_on) }, private: c.Private() }
+    }
+    let (d, _) = syntax.ClassDeclPtr.narrow(c.Decl())
+    if d.is_nil() { return .Unknown }
+    if d.Visibility() != syntax.Private && !c.Local() && !c.Anonymous() && !g.inFile(c) { return .Module }
+    let fields: Vec<plugins.compose.Field> = []
+    for i in 0i64..c.Props().len() {
+        let p = c.Props().at(i)
+        if p.Owner() == c && p.HasField() && !p.Const() {
+            fields.push(plugins.compose.Field { ty: compose_type(p.Type()), mutable: p.Mutable() })
+        }
+    }
+    for i in 0i64..d.Supers().len() {
+        let s = d.Supers().at(i)
+        // The object that the class delegates an interface to, if it has a field of its own.
+        if !s.Delegate().is_nil() && s.Field().has_prefix(rt.text("$$$")) {
+            fields.push(plugins.compose.Field { ty: compose_type(s.T()), mutable: false })
+        }
+    }
+    .Here(fields)
+}
+
+/// The classes of a class's annotations that its class file keeps.
+priv fn kept_annotations(c: types.ClassSymPtr) -> rt.Slice<types.ClassSymPtr> needs { rt.Go } {
+    let (d, ok) = syntax.ClassDeclPtr.narrow(c.Decl())
+    if !ok { return c.Annotations() }
+    let kept = rt.Slice<types.ClassSymPtr> {}
+    for i in 0i64..d.AllAnnotations().len() {
+        let a = d.AllAnnotations().at(i)
+        if !a.Class.is_nil() && a.Target.len() == 0 { kept = kept.push(a.Class) }
+    }
+    kept
+}
+
+/// Whether the class is an enum class or the class of an entry of one. `Enum` itself isn't.
+priv fn enumClass(c: types.ClassSymPtr) -> bool needs { rt.Go } {
+    let c = c
+    while c.Entries().is_nil() {
+        c = c.Super()
+        if c.is_nil() { return false }
+        if c.Name().is("java/lang/Enum") { return true }
+    }
+    true
+}
+
+/// Whether the class is declared in the file being compiled.
+priv fn GenPtr.inFile(g: codegen.GenPtr, c: types.ClassSymPtr) -> bool needs { rt.Go } {
+    g.fileDecls().get(rt.Iface { t: typeid.T_types_ClassSymPtr, d: c.h.to_u64() })
+}
+
+/// The classes and the properties that the file being compiled declares outside of functions.
+priv fn GenPtr.fileDecls(g: codegen.GenPtr) -> rt.Map<rt.Iface, bool> needs { rt.Go } {
+    if g.shared().fileDecls().is_nil() {
+        let found = rt.Map.make<rt.Iface, bool>(0)
+        add_declarations(found, g.file().Decls())
+        g.shared().set_fileDecls(found)
+    }
+    g.shared().fileDecls()
+}
+
+priv fn add_declarations(found: rt.Map<rt.Iface, bool>, declarations: rt.Slice<syntax.Node>) needs { rt.Go } {
+    for i in 0i64..declarations.len() {
+        match syntax.node(declarations.at(i)) {
+            .ClassDecl(d) => {
+                found.set(rt.Iface { t: typeid.T_types_ClassSymPtr, d: d.Sym().h.to_u64() }, true)
+                add_declarations(found, d.Members())
+            }
+            .PropDecl(d) => found.set(d.as_node().any(), true)
+            _ => ()
+        }
+    }
+}
+
+/// How the composer gets values of a type to compare them.
+fn compared(t: types.Type) -> plugins.compose.Compared needs { rt.Go } {
+    let held = types.Repr(t)
+    if held.IsPrimitive() { return .Primitive(desc(held).raw()[0]) }
+    if !t.N && t.K == types.Class && enumClass(t.C) { .Enum } else { .Object }
+}
+
+/// The parameters of a composable whose changes count: its receiver, its parameters
+/// and, for a member, the object, whose variable is nil.
+fn compose_parameters(d: syntax.FunDeclPtr, member: bool) -> rt.Slice<TrackedParam> needs { rt.Go } {
+    let f = d.Sym()
+    let params = rt.Slice<TrackedParam> {}
+    if !d.RecvSym().is_nil() { params = params.push(TrackedParam { sym: d.RecvSym(), ty: d.RecvSym().Type() }) }
+    // A function that can be overridden has a method of its own for its default values.
+    let has_defaults = !f.ComposeDefaults()
+    params = params.push_all(declared_parameters(d, has_defaults))
+    if member { params = params.push(TrackedParam { ty: f.Owner().This() }) }
+    let code: Vec<syntax.Node> = []
+    if has_defaults { for i in 0i64..d.Params().len() { code.push(d.Params().at(i).Default()) } }
+    code.push(d.Body().as_node())
+    code.push(d.ExprBody())
+    mark_used(params, code)
+    params
+}
+
+priv fn declared_parameters(d: syntax.FunDeclPtr, has_defaults: bool) -> rt.Slice<TrackedParam> needs { rt.Go } {
+    let params = rt.Slice<TrackedParam> {}
+    for i in 0i64..d.Params().len() {
+        let p = d.Params().at(i)
+        params = params.push(TrackedParam {
+            sym: p.Sym(), vararg: p.Vararg(),
+            ty: if p.Vararg() { types.StoredElem(p.Sym().Type()) } else { p.Sym().Type() },
+            default: if has_defaults && !p.Default().is_nil() { i } else { -1 },
+        })
+    }
+    params
+}
+
+/// The parameters of the method that computes the default values for a function that
+/// can be overridden. It uses all of them.
+fn default_method_parameters(d: syntax.FunDeclPtr) -> rt.Slice<TrackedParam> needs { rt.Go } {
+    let params = declared_parameters(d, true).push(TrackedParam { ty: d.Sym().Owner().This() })
+    if !d.RecvSym().is_nil() { params = params.push(TrackedParam { sym: d.RecvSym(), ty: d.RecvSym().Type() }) }
+    for i in 0i64..params.len() {
+        let p = params.at(i)
+        p.used = true
+        params.set(i, p)
+    }
+    params
+}
+
+/// The parameters of a composable lambda, its receiver first.
+fn lambda_parameters(x: syntax.LambdaPtr) -> rt.Slice<TrackedParam> needs { rt.Go } {
+    let params = rt.Slice<TrackedParam> {}
+    for i in 0i64..x.ParamSyms().len() {
+        let p = x.ParamSyms().at(i)
+        params = params.push(TrackedParam { sym: p, ty: p.Type() })
+    }
+    mark_used(params, [x.Body().as_node()])
+    params
+}
+
+/// Finds out which default values aren't always the same.
+fn GenPtr.find_varying_defaults(g: codegen.GenPtr, params: rt.Slice<TrackedParam>, d: syntax.FunDeclPtr) needs { rt.Go } {
+    for i in 0i64..params.len() {
+        let p = params.at(i)
+        if p.default < 0 { continue }
+        p.varies = !g.is_static(d.Params().at(p.default).Default())
+        params.set(i, p)
+    }
+}
+
+/// Finds out which parameters the code uses. The object is used by its members too.
+priv fn mark_used(params: rt.Slice<TrackedParam>, code: [syntax.Node]) needs { rt.Go } {
+    let uses = Uses { params }
+    for n in code { uses.walk(n) }
+}
+
+@derive(Copy)
+priv struct Uses { params: rt.Slice<TrackedParam> }
+
+priv fn Uses.walk(u: Uses, n: syntax.Node) needs { rt.Go } {
+    syntax.Inspect(n, { n =>
+        u.visit(n)
+        true
+    })
+}
+
+/// Marks a variable, if it is a parameter. nil is the object.
+priv fn Uses.mark(u: Uses, v: types.VarSymPtr) needs { rt.Go } {
+    for i in 0i64..u.params.len() {
+        let p = u.params.at(i)
+        if p.sym == v {
+            p.used = true
+            u.params.set(i, p)
+        }
+    }
+}
+
+priv fn Uses.mark_variable(u: Uses, v: types.VarSymPtr) needs { rt.Go } { if !v.is_nil() { u.mark(v) } }
+
+priv fn Uses.mark_object(u: Uses) needs { rt.Go } { u.mark(types.VarSymPtr {}) }
+
+priv fn Uses.visit(u: Uses, n: syntax.Node) needs { rt.Go } {
+    match syntax.node(n) {
+        .Ident(n) => {
+            u.mark_variable(n.Sym())
+            if reads_member(n) { u.mark_object() }
+            // A property of an implicit receiver.
+            if !n.Member().is_nil() { u.walk(n.Member().as_node()) }
+        }
+        .ObjectExpr(n) => u.mark_captures(n.Decl())
+        .LocalClass(n) => u.mark_captures(n.Decl())
+        .This(n) => if !n.Recv().is_nil() { u.mark(n.Recv()) } else if n.Obj().is_nil() { u.mark_object() }
+        .Super(n) => if n.Outer().is_nil() { u.mark_object() }
+        .Member(n) => if is_extension_in_object(n, n.Getter()) { u.mark_object() }
+        .Call(n) => {
+            let f = n.Sym()
+            let is_member = !f.is_nil() && !f.Owner().is_nil() && !f.Owner().Object() && !f.Static()
+            if is_member && !n.Invoke() && n.Ctor().is_nil() {
+                match syntax.node(n.Fun()) {
+                    .Ident(_) => u.mark_object()
+                    .Member(m) => if is_extension_in_object(m, f) { u.mark_object() }
+                    _ => ()
+                }
+            }
+        }
+        .Lambda(n) => {
+            for i in 0i64..n.Captures().len() { u.mark_variable(n.Captures().at(i)) }
+            if n.This() { u.mark_object() }
+        }
+        .CallableRef(n) => u.mark_variable(n.Bound())
+        _ => ()
+    }
+}
+
+priv fn Uses.mark_captures(u: Uses, d: syntax.ClassDeclPtr) needs { rt.Go } {
+    for i in 0i64..d.Captures().len() {
+        let v = d.Captures().at(i)
+        if v == d.OuterThis() { u.mark_object() } else { u.mark_variable(v) }
+    }
+}
+
+/// Whether a name reads a member of the object that the code belongs to.
+priv fn reads_member(x: syntax.IdentPtr) -> bool needs { rt.Go } {
+    if !x.Getter().is_nil() || !x.Member().is_nil() { return true }
+    let v = x.Sym()
+    !v.is_nil() && v.Kind() == types.Prop && !v.Const() && !v.StaticField() && !v.Owner().is_nil() && !v.Owner().Object()
+}
+
+/// Whether `m` uses an extension that the class of the object declares.
+priv fn is_extension_in_object(m: syntax.MemberPtr, f: types.FunSymPtr) -> bool needs { rt.Go } {
+    !f.is_nil() && f.Ext() && !f.Owner().is_nil() && !f.Owner().Object() && !f.Static()
+        && m.DispatchThis().is_nil() && m.Dispatch().is_nil()
+}
+
+/// What the code knows of the value of an expression.
+fn GenPtr.compose_argument(g: codegen.GenPtr, x: syntax.Node) -> plugins.compose.Argument needs { rt.Go } {
+    let stability = g.value_stability(x)
+    if g.is_static(x) { return plugins.compose.Argument { stability, known: .Static } }
+    let known: plugins.compose.Known = match syntax.node(x) {
+        .Ident(x) => {
+            let v = x.Sym()
+            if v.is_nil() || !x.Member().is_nil() || !x.Getter().is_nil() {
+                .Nothing
+            } else if v.Kind() == types.Param {
+                g.known_parameter(v)
+            } else {
+                let value = value_of(v)
+                if !value.is_nil() { return g.compose_argument(value) }
+                .Nothing
+            }
+        }
+        .This(x) => g.known_parameter(x.Recv())
+        .As(x) => if x.Safe() { .Nothing } else { g.compose_argument(x.X()).known }
+        _ => .Nothing
+    }
+    plugins.compose.Argument { stability, known }
+}
+
+/// What the code knows of a parameter of the composable that it is in, or of one
+/// around that. nil is the object.
+fn GenPtr.known_parameter(g: codegen.GenPtr, v: types.VarSymPtr) -> plugins.compose.Known needs { rt.Go } {
+    let s = g.flag_scope()
+    loop {
+        if s.is_nil() { return .Nothing }
+        for i in 0i64..s.params().len() { if s.params().at(i).sym == v { return s.known(i) } }
+        s = s.parent()
+    }
+}
+
+priv fn FlagScopePtr.known(s: FlagScopePtr, i: i64) -> plugins.compose.Known needs { rt.Go } {
+    if i / 10 >= s.flags().len() { return .Nothing }
+    .Passed(plugins.compose.State {
+        flags: s.flags().at(i / 10), slot: i.to_u64(), is_checked: s.dirtyVar() && !s.params().at(i).varies,
+    })
+}
+
+/// The type arguments that the code knows something of, those of the innermost function first.
+fn GenPtr.known_type_arguments(g: codegen.GenPtr) -> Vec<plugins.compose.TypeArgument> needs { rt.Go } {
+    let found: Vec<plugins.compose.TypeArgument> = []
+    let s = g.flag_scope()
+    while !s.is_nil() {
+        if s.typeParams().len() > 0 {
+            for i in 0i64..s.params().len() {
+                let p = s.params().at(i)
+                let is_param = p.ty.K == types.TypeParam || p.ty.K == types.TypeVar
+                if is_param && !p.sym.is_nil() && !p.vararg && s.known(i) is .Passed(state) {
+                    found.push(plugins.compose.TypeArgument { param: plugins.compose.ParamId { raw: p.ty.Param().h }, state })
+                }
+            }
+        }
+        s = s.parent()
+    }
+    found
+}
+
+/// How stable the value of an expression is: as its type, unless it is a constant or
+/// the plugin knows the function that makes it.
+priv fn GenPtr.value_stability(g: codegen.GenPtr, x: syntax.Node) -> plugins.compose.Stability needs { rt.Go } {
+    let of_type = g.stability(syntax.node(x).Type())
+    if of_type.known_stable() { return of_type }
+    match syntax.node(x) {
+        .IntLit(_) | .DoubleLit(_) | .FloatLit(_) | .CharLit(_) | .BoolLit(_) | .NullLit(_) => return plugins.compose.Stability {}
+        .StringLit(x) => if x.Parts().len() <= 1 { return plugins.compose.Stability {} }
+        .Call(x) => {
+            if plugins.compose.known_function(qualified_name(x.Sym())) is .Some(mask) {
+                let parts: Vec<plugins.compose.Part> = []
+                for i in 0i64..rt.min_i64(x.T_A().Len(), 32) {
+                    if mask & (1i64 << i) != 0 { parts.append_copy(g.stability(x.T_A().Get(i).T).parts) }
+                }
+                return plugins.compose.Stability { parts, combined: mask != 0 }
+            }
+        }
+        .Ident(x) => {
+            let value = value_of(x.Sym())
+            if !value.is_nil() { return g.value_stability(value) }
+        }
+        _ => ()
+    }
+    of_type
+}
+
+/// The value that a local `val` is declared with, or nil.
+priv fn value_of(v: types.VarSymPtr) -> syntax.Node needs { rt.Go } {
+    if v.is_nil() || v.Kind() != types.Local || v.Mutable() { return syntax.Node {} }
+    let (s, ok) = syntax.VarStmtPtr.narrow(v.Decl())
+    if ok && s.Delegate().is_nil() { s.Init() } else { syntax.Node {} }
+}
+
+/// The package and the name of a function at top level. Empty for others.
+priv fn qualified_name(f: types.FunSymPtr) -> str needs { rt.Go } {
+    if f.is_nil() || f.Facade().len() == 0 { return "" }
+    let parts = f.Facade().to_str().split("/")
+    let package = ""
+    for i in 0..parts.len() - 1 {
+        if i > 0 { package.push(".") }
+        package.push(parts[i])
+    }
+    "$package.${f.Name().to_str()}"
+}
+
+/// Whether an expression always has the same value: a constant, an object, a `val` with
+/// such a value, or a remembered lambda, for example.
+fn GenPtr.is_static(g: codegen.GenPtr, x: syntax.Node) -> bool needs { rt.Go } {
+    match syntax.node(x) {
+        .IntLit(_) | .DoubleLit(_) | .FloatLit(_) | .CharLit(_) | .BoolLit(_) | .NullLit(_) => true
+        .StringLit(x) => x.Parts().len() == 0 || (x.Parts().len() == 1 && x.Parts().at(0).X.is_nil())
+        .Unary(x) => {
+            x.Op() == syntax.MINUS && x.Call().is_nil() && (match syntax.node(x.X()) {
+                .IntLit(_) | .DoubleLit(_) | .FloatLit(_) => true
+                _ => false
+            })
+        }
+        .Ident(x) => {
+            if x.Unit() || !x.Object().is_nil() { return true }
+            let v = x.Sym()
+            if v.is_nil() || !x.Member().is_nil() || !x.Getter().is_nil() { return false }
+            match v.Kind() {
+                types.Local => g.is_static_variable(v)
+                types.Global | types.Static => g.is_static_property(v, x.T())
+                _ => v.Kind() == types.Prop && v.Const()
+            }
+        }
+        .Member(x) => {
+            if !x.Object().is_nil() { return true }
+            if !x.Static().is_nil() && !x.Field().is_nil() {
+                return x.Field().Const() || (enumClass(x.Static()) && x.T_K() == types.Class && x.T_C() == x.Static())
+            }
+            if x.Prop().is_nil() || x.Safe() { return false }
+            x.Prop().Const() || (g.is_static(x.X()) && g.is_static_property(x.Prop(), x.T()))
+        }
+        .Binary(x) => {
+            match x.Op() {
+                syntax.PLUS | syntax.MINUS | syntax.STAR | syntax.SLASH | syntax.AND | syntax.OR | syntax.EQ
+                | syntax.EQ_EQ_EQ | syntax.LT | syntax.LE | syntax.GT | syntax.GE =>
+                    x.Call().is_nil() && g.is_stable(x.T()) && g.is_static(x.X()) && g.is_static(x.Y())
+                _ => false
+            }
+        }
+        .Call(x) => g.is_static_call(x)
+        .Lambda(x) => {
+            if x.Inline() || !x.KProp().is_nil() { return false }
+            // It is remembered, or there is only one.
+            if x.Composable() && !x.ComposableRef() { return x.Ret_K() == types.Unit && !x.Ret_N() }
+            g.memoized(x) && g.is_stable(x.T()) && g.captures_only_static(x)
+        }
+        _ => false
+    }
+}
+
+priv fn GenPtr.is_stable(g: codegen.GenPtr, t: types.Type) -> bool needs { rt.Go } { g.stability(t).known_stable() }
+
+priv fn GenPtr.is_static_variable(g: codegen.GenPtr, v: types.VarSymPtr) -> bool needs { rt.Go } {
+    let value = value_of(v)
+    !value.is_nil() && g.is_static(value)
+}
+
+/// Whether a property that belongs to an object, or to none, always has the same value:
+/// a `const`, or a stable `val` of this file without a getter of its own.
+priv fn GenPtr.is_static_property(g: codegen.GenPtr, p: types.VarSymPtr, t: types.Type) -> bool needs { rt.Go } {
+    if p.Const() { return true }
+    if p.Mutable() || !p.Getter().is_nil() || !g.is_stable(t) { return false }
+    let (d, ok) = syntax.PropDeclPtr.narrow(p.Decl())
+    ok && g.fileDecls().get(d.as_node().any())
+}
+
+priv fn GenPtr.is_static_call(g: codegen.GenPtr, x: syntax.CallPtr) -> bool needs { rt.Go } {
+    let c = x.Ctor()
+    if !c.is_nil() {
+        if c.Value() && !c.Underlying().is_nil() {
+            return g.is_stable(c.Underlying().Type()) && x.Args().len() == 1 && g.is_static(x.Args().at(0))
+        }
+        let annotations = kept_annotations(c)
+        for i in 0i64..annotations.len() {
+            if annotations.at(i).Name().is("androidx/compose/runtime/Immutable") { return g.has_static_arguments(x) }
+        }
+        return false
+    }
+    let f = x.Sym()
+    if f.is_nil() { return false }
+    if f.Name().is("remember") && f.Facade().is("androidx/compose/runtime/ComposablesKt") && x.Args().len() == 1 {
+        return g.is_stable(x.T())
+    }
+    plugins.compose.known_function(qualified_name(f)).is_some() && g.has_static_arguments(x)
+}
+
+priv fn GenPtr.has_static_arguments(g: codegen.GenPtr, x: syntax.CallPtr) -> bool needs { rt.Go } {
+    for i in 0i64..x.Args().len() { if !g.is_static(x.Args().at(i)) { return false } }
+    true
+}
+
+priv fn GenPtr.captures_only_static(g: codegen.GenPtr, x: syntax.LambdaPtr) -> bool needs { rt.Go } {
+    if x.This() { return false }
+    for i in 0i64..x.Captures().len() { if !g.is_static_variable(x.Captures().at(i)) { return false } }
+    true
+}
+
+/// Whether a lambda is remembered: in composable code outside of `try` and of
+/// `crossinline` lambdas, if it captures no `var` and no `crossinline` parameter.
+pub fn GenPtr.memoized(g: codegen.GenPtr, x: syntax.LambdaPtr) -> bool needs { rt.Go } {
+    let is_other_kind = x.Inline() || (x.Composable() && !x.ComposableRef()) || !x.KProp().is_nil()
+    if is_other_kind || !g.composerAvailable() || x.DontMemoize() || !g.can_remember() { return false }
+    for i in 0i64..g.tries().len() { if g.tries().at(i).source() { return false } }
+    for i in 0i64..g.inl().len() { if g.inl().at(i).l().Crossinline() { return false } }
+    for i in 0i64..x.Captures().len() {
+        let v = x.Captures().at(i)
+        if (v.Mutable() && v.Kind() == types.Local) || !v.Delegate().is_nil() { return false }
+        // kotlinc's inliner has the lambda, and there is no value to compare.
+        if syntax.node(v.Decl()) is .Param(p) && p.Crossinline() { return false }
+    }
+    true
+}
+
+/// Whether the function or the inlined lambda around the code remembers its lambdas.
+priv fn GenPtr.can_remember(g: codegen.GenPtr) -> bool needs { rt.Go } {
+    if g.in_initializers() { return false }
+    let copies = g.srcInl().len()
+    let lambdas = g.inl().len()
+    if lambdas > 0 && (copies == 0 || g.srcInl().at(copies - 1).inl() < lambdas) {
+        return !g.inl().at(lambdas - 1).l().DontMemoize()
+    }
+    // A copy of an inline function of the program.
+    if copies > 0 { return g.srcInl().at(copies - 1).d().Sym().Composable() }
+    !g.compose().dontMemoize()
+}
+
+/// Whether the code is an object expression's initializer, also in a plain lambda inlined there. It gets
+/// no groups and remembers no lambdas, unless a composable lambda or function inlined there does.
+pub fn GenPtr.in_initializers(g: codegen.GenPtr) -> bool needs { rt.Go } {
+    g.compose().inits() && !g.inl().any_match({ l => l.l().Composable() }) && !g.srcInl().any_match({ f => f.d().Sym().Composable() })
+}

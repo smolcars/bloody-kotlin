@@ -1,0 +1,245 @@
+/// Which code of a composable runs in a group of its own, as kotlinc's plugin
+/// decides it. A group keeps what the composables in it remember apart from
+/// what the code around it does:
+///
+///   - each branch of an `if` or a `when`, if one calls composables, with an
+///     empty group for a missing `else`. The same for the right side of `&&`,
+///     `||` and `?:`, and for a safe call, with an empty group for the code
+///     that skips it.
+///   - a loop, or a call of an inline function that isn't composable, whose
+///     code calls composables, if composable code follows in the same group, or
+///     if code may follow that isn't seen here: in the body of a loop, in a
+///     lambda that an inline function calls, or at the end of a function
+///     without a group of its own.
+///   - the body of a loop that calls composables and is continued.
+///
+/// The code of inlined lambdas is part of the code around them.
+namespace plugins.compose
+
+/// The position of a group in `Groups.on`. The checker numbers them. Code that runs in
+/// two places has the same groups in both.
+@derive(Copy, Eq)
+pub struct GroupId { pub index: u32 }
+
+/// What code does that matters here, in the order in which it runs.
+pub enum Code {
+    /// Calls a composable.
+    Composes
+    /// Returns from the function, before its end.
+    Returns
+    /// `first`, and then at most one of `branches`.
+    Branches { group: GroupId, first: Vec<Code>, branches: Vec<Vec<Code>>, kind: Branching }
+    /// `body` runs again and again, with `condition` around it.
+    Loop {
+        condition: Vec<Code>
+        body: Vec<Code>
+        continued: bool
+        group: GroupId
+        body_group: GroupId
+    }
+    Try { body: Vec<Code>, handlers: Vec<Code> }
+    Lambda { lambda: Lambda, body: Vec<Code> }
+    Call { call: Call, receiver: Vec<Code>, arguments: Vec<Code>, group: GroupId }
+}
+
+@derive(Copy, Eq)
+pub enum Branching {
+    Plain
+    /// `receiver?.call(arguments)`: `first` is the receiver and the only branch the arguments.
+    SafeCall { composable: bool }
+}
+
+@derive(Copy)
+pub struct Call {
+    pub composable: bool
+    /// The compiler replaces it by something else than the body of a function.
+    pub ungrouped: bool
+}
+
+@derive(Copy)
+pub struct Lambda {
+    pub composable: bool
+    pub inlined: bool
+    pub crossinline: bool = false
+    /// It returns something other than `Unit`.
+    pub returns_value: bool = false
+    /// A static field holds it.
+    pub singleton: bool = false
+    /// It is passed to a function that forbids composable calls in it, such as `remember`.
+    pub forbids_calls: bool = false
+    /// It is annotated `@DontMemoize`.
+    pub dont_memoize: bool = false
+    /// It is a reference to a property.
+    pub is_property: bool = false
+    /// It is the block of `key`, which has a group of its own kind.
+    pub is_key: bool = false
+    /// It is written as an argument of the call around it.
+    pub is_argument: bool = false
+}
+
+/// What the code belongs to.
+@derive(Copy)
+pub enum Owner {
+    Lambda
+    /// `restarts` says that it has a restart group. `explicit` says that it is
+    /// annotated `@ExplicitGroupsComposable` and opens its groups itself.
+    Function { restarts: bool, explicit: bool }
+}
+
+pub struct Groups {
+    /// Which groups there are.
+    pub on: Vec<bool>
+    /// A function returns before its end.
+    pub returns_early: bool
+}
+
+priv struct Walk {
+    on: Vec<bool>
+    /// Groups that are only needed if composable code follows.
+    pending: Vec<GroupId> = []
+    /// How much composable code came so far.
+    events: u32 = 0
+    returns: bool = false
+    explicit: bool = false
+    /// The code around is a calculation such as `remember`'s, which runs only
+    /// once. If it remembered a lambda, it would take another number of slots
+    /// the next time.
+    no_slots: bool = false
+}
+
+/// Decides about `count` groups of the code of a function or a lambda.
+pub fn groups(code: [Code], owner: Owner, count: u64) -> Groups {
+    let w = Walk { on: [false for _ in 0..count] }
+    if owner is .Function { explicit, .. } { w.explicit = explicit }
+    let _ = w.calls(code)
+    let returns_early = !(owner is .Lambda) && w.returns
+    // The code of the caller follows in the same group.
+    if owner is .Function { restarts, .. } && !restarts && !returns_early { w.event() }
+    Groups { on: std.mem.take(mut w.on), returns_early }
+}
+
+/// Whether the code calls composables.
+priv fn Walk.calls(mut w: Walk, code: [Code]) -> bool {
+    let found = false
+    for part in code { found = w.part_calls(part) || found }
+    found
+}
+
+priv fn Walk.part_calls(mut w: Walk, code: Code) -> bool {
+    match code {
+        .Composes => {
+            w.event()
+            true
+        }
+        .Returns => {
+            w.returns = true
+            false
+        }
+        .Branches { group, first, branches, kind } => {
+            let found = w.calls(first)
+            let on = kind is .SafeCall { composable: true }
+            for branch in branches { on = w.owned(branch) || on }
+            if !on { return found }
+            // kotlinc's plugin gives code with explicit groups none, but here a safe call gets one.
+            w.on[group.index.to_u64()] = !w.explicit || kind is .SafeCall { .. }
+            w.event()
+            true
+        }
+        .Loop { condition, body, continued, group, body_group } => {
+            let found = w.inner(condition)
+            if continued {
+                let own = w.owned(body)
+                w.on[body_group.index.to_u64()] = own
+                found = own || found
+            } else {
+                found = w.inner(body) || found
+            }
+            if found { w.pend(group) }
+            found
+        }
+        .Try { body, handlers } => {
+            // It calls none, which is an error, but may remember a lambda.
+            let _ = w.calls(body)
+            // Their calls run in no group of their own.
+            w.calls(handlers)
+        }
+        .Lambda { lambda, body } => w.lambda(lambda, body)
+        .Call { call, receiver, arguments, group } => {
+            let found = w.calls(receiver)
+            let inlined = false
+            for argument in arguments {
+                let calls = w.part_calls(argument)
+                found = found || calls
+                if argument is .Lambda { lambda, .. } && lambda.is_argument && lambda.inlined && !lambda.composable {
+                    inlined = inlined || calls
+                }
+            }
+            if call.composable {
+                w.event()
+                return true
+            }
+            if inlined && !call.ungrouped { w.pend(group) }
+            found
+        }
+    }
+}
+
+/// Whether a lambda calls composables where it is written. An inlined lambda's
+/// code runs there. The object of another lambda is remembered there, which
+/// takes a slot as a call does.
+priv fn Walk.lambda(mut w: Walk, l: Lambda, body: [Code]) -> bool {
+    if !l.inlined {
+        if w.no_slots || !(l.is_remembered() || l.is_memoized()) { return false }
+        w.event()
+        return true
+    }
+    // The function that calls it may run it anywhere.
+    if l.crossinline { return false }
+    let before = w.no_slots
+    w.no_slots = before || l.forbids_calls
+    // One that returns a value runs in a replace group.
+    let found = if l.composable && l.returns_value && !l.is_key { w.owned(body) } else { w.inner(body) }
+    w.no_slots = before
+    found
+}
+
+/// Whether the composable around it calls `rememberComposableLambda` for it.
+priv fn Lambda.is_remembered(l: Lambda) -> bool { l.composable && !l.returns_value && !l.singleton }
+
+/// Whether the composable around it remembers its object like any other value.
+priv fn Lambda.is_memoized(l: Lambda) -> bool { !l.composable && !l.is_property && !l.dont_memoize }
+
+/// Composable code comes here, so that the pending groups are needed.
+priv fn Walk.event(mut w: Walk) {
+    for group in w.pending { w.on[group.index.to_u64()] = true }
+    w.pending = []
+    w.events += 1
+}
+
+/// The group of a loop or call that calls composables is needed if more follows.
+priv fn Walk.pend(mut w: Walk, group: GroupId) {
+    w.event()
+    w.pending.push(group)
+}
+
+/// Code with a group of its own. Nothing follows the groups that stay pending in it.
+priv fn Walk.owned(mut w: Walk, code: [Code]) -> bool {
+    let pending = std.mem.take(mut w.pending)
+    let events = w.events
+    let found = w.calls(code)
+    w.pending = move pending
+    w.events = events
+    found
+}
+
+/// Code that may run again, or that code follows which isn't seen here.
+priv fn Walk.inner(mut w: Walk, code: [Code]) -> bool {
+    let start = w.pending.len()
+    let events = w.events
+    let found = w.calls(code)
+    // Composable code in it made those before it needed.
+    if w.events != events { start = 0 }
+    for i in start..w.pending.len() { w.on[w.pending[i].index.to_u64()] = true }
+    w.pending.truncate(start)
+    found
+}

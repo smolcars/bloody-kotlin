@@ -96,7 +96,7 @@ Before a merge, run everything with one command:
 proof check
 ```
 
-It needs only Blood, a built [`proof`](#tools-in-blood), Python, a JDK 21 and `BLOODY_KOTLIN_WORK`. It fetches the
+It needs only Blood, a built [`proof`](#tools-in-blood), a JDK 21 and `BLOODY_KOTLIN_WORK`. It fetches the
 inputs, builds the compiler, runs the checks below one at
 a time and keeps their output in `results`. `--apps=all` also builds the nine
 [pinned apps](APPS.md), and `--apps=noah,tasks` only those, which have to be set up
@@ -107,7 +107,6 @@ variables above set:
 blood test --skip-tag optimized
 blood test --release --tag optimized
 blood check
-python3 -m unittest discover -s tools/apps
 (cd tools/proof && blood check && blood test && blood build -o "$BLOODY_KOTLIN_WORK/bin/proof")
 export PATH="$BLOODY_KOTLIN_WORK/bin:$PATH"
 proof check-sources
@@ -193,7 +192,7 @@ results=${BLOODY_KOTLIN_WORK:?}/results
 
 ## Tools in Blood
 
-The tools that check the compiler move from Python to one Blood program,
+The tools that check the compiler are one Blood program,
 [tools/proof](../tools/proof). It's a package of its own, outside the
 workspace, so a changed tool doesn't rebuild the compiler or end up in its CLI.
 Build it and list its tools with
@@ -217,5 +216,3 @@ The tools check the repository that the current folder is in.
   `proof describe-classes FILES` prints both.
 - It uses `std` where it can. Another of Blood's packages has to be downloaded for each build, so add one
   only for something that is worth it.
-- It replaces a tool in Python only when both gave the same results for the same real inputs, also
-  for those that have to fail. The pull request that adds it removes the Python file and its tests.

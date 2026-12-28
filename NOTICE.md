@@ -17,7 +17,7 @@ standard library in these locations.
 
 - `compiler/archive`, `compiler/display`, `compiler/failures`,
   `compiler/files`, `compiler/harness/inputs.blood`, `compiler/host`,
-  `compiler/inspect`, `compiler/numeric`, `compiler/options`, `compiler/parallel`, `compiler/protocol`,
+  `compiler/numeric`, `compiler/options`, `compiler/parallel`, `compiler/protocol`,
   `compiler/schedule` and `compiler/text`, including
   the Unicode range and case tables.
 - `rt/clock`, `rt/duration`, `rt/numbers`, `rt/order.blood`,

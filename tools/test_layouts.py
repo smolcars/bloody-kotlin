@@ -1,10 +1,4 @@
-"""What is written down about the layout of a struct matches the struct.
-
-The type table in the startup data has the offsets of the fields, by which
-compiler/inspect finds them. Nothing else notices when
-they are wrong.
-"""
-import ast
+"""The layouts of structs that code relies on, and other lists that have to match the code."""
 import re
 import unittest
 from pathlib import Path
@@ -16,10 +10,6 @@ SCALARS = {"bool": 1, "u8": 1, "i8": 1, "u16": 2, "i16": 2, "u32": 4, "i32": 4, 
 REFERENCES = {"rt.Str": (8, 8), "rt.Func": (8, 8), "rt.Iface": (16, 8), "rt.Slice": (16, 8)}
 ENUM = re.compile(r"^(?:pub |priv )?enum (\w+) \{(.*?)\}$", re.M | re.S)
 STRUCT = re.compile(r"^(?:pub |priv )?struct (\w+)(<[^>\n]*>)? \{(?:([^\n]*)\}$|\n(.*?)^\})", re.M | re.S)
-
-SYNTAX = "github.com/barteo/kotlin-compiler-go/internal/syntax"
-# The records that failing tests print. Those with nodes in them have other offsets than the table says.
-PRINTED = ("Import", "Lost", "Pos", "Span")
 
 
 def split(text):
@@ -98,54 +88,6 @@ class Layouts:
             at, most = -(-at // align) * align + size, max(most, align)
         return -(-at // most) * most, most
 
-    def offsets(self, name):
-        """The offset and the size of each field of a struct but for the padding."""
-        package, at, found = name.split(".")[0], 0, {}
-        for field in split(self.structs[name]):
-            field, kind = (p.strip() for p in field.split("=")[0].split(":", 1))
-            size, align = self.of(kind, package)
-            at = -(-at // align) * align
-            if not re.fullmatch(r"pad\d+_", field):
-                found[field] = (at, size)
-            at += size
-        return found
-
-
-class TypeTable:
-    """The structs in the type table, which compiler/inspect/types.blood reads."""
-
-    def __init__(self):
-        data, texts = ((ROOT / "gen" / f"{name}.blood").read_text() for name in ("data", "text"))
-        self.words = {}
-        for name, body in re.findall(r"^priv const (\w+): \[u64; \d+\] = \[(.*?)\]", data, re.M | re.S):
-            at = re.search(rf"store_words\((\w+), {name}\)", data)[1]
-            at = int(at if at.isdigit() else re.search(rf"const {at}: u64 = (\d+)", data)[1])
-            self.words.update((at + 8 * i, int(word)) for i, word in enumerate(re.findall(r"\d+", body)))
-        self.texts = [(int(at), ast.literal_eval(text).encode()) for at, text in re.findall(r'^    \((\d+), ("(?:[^"\\]|\\.)*")\),$', texts, re.M)]
-        types = (ROOT / "inspect" / "types.blood").read_text()
-        table = 8 * int(re.search(r"const TABLE: [^\n]*\{ h: (\d+) \}", types)[1])
-        self.records = [self.read(table, 8) + 144 * i for i in range(self.read(table + 8, 4))]
-
-    def read(self, at, size):
-        return self.words.get(at & ~7, 0) >> 8 * (at & 7) & (1 << 8 * size) - 1
-
-    def text(self, at):
-        value = self.read(at, 8)
-        start, size = value >> 28, value & 0xFFFFFFF
-        return next((t[start - at:start - at + size].decode() for at, t in self.texts if size and at <= start and start + size <= at + len(t)), "")
-
-    def size(self, record):
-        return self.read(record + 104, 8)
-
-    def structs(self, package):
-        """The name, the size, and the offset and the size of each field of the structs of a package."""
-        for record in self.records:
-            if self.read(record + 140, 1) != 25 or self.text(record + 16) != package:
-                continue
-            first = self.read(record + 24, 8)
-            fields = [first + 40 * i for i in range(self.read(record + 32, 4))]
-            yield self.text(record), self.size(record), {self.text(f): (self.read(f + 32, 8), self.size(8 * self.read(f + 24, 4))) for f in fields}
-
 
 class LayoutTest(unittest.TestCase):
     def test_enum_with_values(self):
@@ -202,15 +144,6 @@ class LayoutTest(unittest.TestCase):
         made = [(number, p.name) for p in sorted(ROOT.rglob("*.blood")) if "_test" not in str(p) and p.parent.name != "harness"
                 for number in re.findall(r"\brt\.Func\.of\((\d+),", p.read_text())]
         self.assertEqual(made, [])
-
-    def test_type_table(self):
-        layouts, wrong, checked = Layouts(), [], 0
-        for name, size, fields in TypeTable().structs(SYNTAX):
-            if name.split(".")[1] not in PRINTED:
-                continue
-            self.assertEqual((name, size, fields), (name, layouts.of(name, "syntax")[0], layouts.offsets(name)))
-            checked += 1
-        self.assertEqual(checked, len(PRINTED))
 
 
 if __name__ == "__main__":

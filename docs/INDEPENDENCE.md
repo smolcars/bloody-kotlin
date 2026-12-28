@@ -130,6 +130,7 @@ python3 -m unittest discover -s tools/apps
 python3 tools/build_blood.py
 python3 tools/build_blood.py --tests
 python3 tools/compare_cases.py
+python3 tools/compare_programs.py
 python3 tools/compare_generated.py
 python3 tools/compare_kotlin.py "${KOTLIN_SOURCE:?}"
 python3 tools/compare_packages.py
@@ -142,7 +143,7 @@ Skipped checks aren't passed ones: a push seconds before the mark can leave the 
 Then mark it as a draft and as ready again.
 
 CI also answers whether a change alters the output. The job `programs` records
-the exit code, messages and class files of all 19,900 compiles in the three
+the exit code, messages and class files of all COMPILES compiles in the
 program suites and compares them with those of the commit of main that the pull
 request is merged into. Its summary says `identical` or lists what differs, and
 the artifact `output-differences` has the messages and disassembled classes in
@@ -155,6 +156,13 @@ gh workflow run outputs.yml -f old=main -f new=BRANCH
 
 A record is kept for 14 days under the name of the compiler's sources, so a
 commit is only built and run once.
+
+[compare_programs.py](../tools/compare_programs.py) compiles the programs in
+[testdata](../tests/fixtures/testdata), of which kotlinc made the outputs once:
+those that print something, those with errors, libraries that either compiler
+made for a program of the other, and warnings about Java's annotations. Name a
+kind or the start of a program's name to run only those, as in
+`python3 tools/compare_programs.py klib errors/smart`.
 
 [compare_generated.py](../tools/compare_generated.py) writes 3,000 random
 statements from a fixed seed, about number literals, branches, overloads and

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run the test programs with a build of our compiler and record everything that it writes.
 
-The programs are tests/cases, those of compare_generated.py and JetBrains' two suites. Each suite
+The programs are tests/cases, those of compare_programs.py and compare_generated.py, and JetBrains' two suites. Each suite
 passes or fails as it does without a record. The record in FOLDER has the exit code, the messages and
 the class files of every compile. Compare two of them with tools/compare_records.py.
 
@@ -26,18 +26,20 @@ from compare_packages import test_environment
 
 TOOLS = Path(__file__).resolve().parent
 # What each tool prints at its end, also when results are wrong. Without it the suite broke.
-ENDS = {"cases": r"\d+ of \d+ cases match$", "generated": r"\d+ programs in .* known ones changed\.$"}
+ENDS = {"cases": r"\d+ of \d+ cases match$", "programs": r"\d+ of \d+ programs are right$",
+        "generated": r"\d+ programs in .* known ones changed\.$"}
 SUITES = (*ENDS, "box", "diagnostics")
 
 
 def format_key(commit):
     """Names, together with the compiler's sources, the programs of a commit's tests and everything in this checkout that decides how they run and are recorded."""
     h = hashlib.sha256()
-    files = [TOOLS / name for name in ("record_outputs.py", "compare_cases.py", "compare_generated.py", "compare_kotlin.py", "kotlin_suites.py", "kotlin_tests.py", "compare_outputs.py",
+    files = [TOOLS / name for name in ("record_outputs.py", "compare_cases.py", "compare_programs.py", "compare_generated.py", "compare_kotlin.py", "kotlin_suites.py",
+                                       "kotlin_tests.py", "compare_outputs.py",
                                        "CaseWorker.java", "inputs.tsv")]
     for file in files:
         h.update(file.name.encode() + b"\0" + hashlib.sha256(file.read_bytes()).digest())
-    for tests in ("tests/cases", "tests/generated/Prelude.kt", "tests/fixtures/bench/conformance"):
+    for tests in ("tests/cases", "tests/generated/Prelude.kt", "tests/fixtures/bench/conformance", "tests/fixtures/testdata"):
         h.update(git(ROOT, "rev-parse", f"{commit}:{tests}").encode())
     return h.hexdigest()[:16]
 
@@ -57,7 +59,7 @@ class Writer:
         self.data = (folder / f"{name}.bin").open("ab")
 
     def clean(self, value):
-        return without_temporary_names(value, self.tmp)
+        return without_temporary_names(value.replace(f"{ROOT}/", ""), self.tmp)
 
     def write(self, row):
         self.rows.write(json.dumps(row).encode() + b"\n")

@@ -264,11 +264,11 @@ class Cases(unittest.TestCase):
                         compare_cases._WorkerPool(["java"], 1)
                     self.assertEqual(
                         compare_cases._kotlinc_command(kotlin),
-                        ["java", "-cp", compiler_jar, "org.jetbrains.kotlin.cli.jvm.K2JVMCompiler"],
+                        ["java", "-ea", "-cp", compiler_jar, "org.jetbrains.kotlin.cli.jvm.K2JVMCompiler"],
                     )
                     self.assertEqual(
                         compare_cases._kotlinc_command(root / "no-jar"),
-                        [root / "no-jar/bin/kotlinc.bat"],
+                        [root / "no-jar/bin/kotlinc.bat", "-J-ea"],
                     )
 
                     def fake_run(*args):

@@ -44,9 +44,9 @@ this order:
    - [ ] Switch literals and branches over and delete their old code.
    - [ ] Solve calls in the core as well: generic calls, overloads, lambdas
      and functional interfaces are done; the compiler doesn't use them yet.
-3. [ ] **One parser.** `psi` and `lower` replace the old parser in `syntax`,
-   which can't parse some valid code and accepts some invalid code. The switch
-   is approved if all of this is true:
+3. [x] **One parser.** `psi` and `lower` replaced the old parser in `syntax`,
+   which couldn't parse some valid code and accepted some invalid code. The
+   switch was approved on these conditions:
    - The valid code that only the new parser refuses compiles.
    - No class file changes, exit codes change only for code that kotlinc
      refuses, and every changed message agrees with kotlinc.
@@ -61,8 +61,8 @@ this order:
    - [x] The tests make their trees with the new parser. Those about invalid
      code compare the errors users get, and say where kotlinc 2.5.0 reports
      others.
-   - [ ] Switch, and delete the old parser, the fallback to the new one and
-     the `KC_FRONTEND` setting.
+   - [x] Switch, and delete the old parser, the fallback to the new one and
+     the setting that chose between them.
 4. [ ] **Mechanical cleanup.** Remove trace calls, string tables, numbered
    callbacks and generated accessors, one kind per commit. The class files
    stay the same byte for byte. [What is left](#mechanical-leftovers) has an
@@ -89,7 +89,7 @@ each part has one owner:
 | Tables and type numbers: `gen`, `typeid` | 18,700 | Now |
 | Library packages: the small ones, `kmeta`, `classfile`, `classpath`, `javasrc`, `types`, `driver`, `cmd` | 53,000 | Now, from the leaves up |
 | Plugins: Compose, serialization, Metro | 17,000 | Now, in this order, each into a [package of its own](../compiler/plugins). Parcelize is done. |
-| Test tools: `bench`, `harness`, `inspect`, `metadump`, `classfile_test` | 14,000 | Now, after a shared proof in CI |
+| Test tools: `bench/inference`, `harness`, `inspect`, `classfile_test` | 5,000 | Now, after a shared proof in CI |
 | Syntax tree: `syntax`, `psi`, `lower` | 28,000 | After the switch to one parser |
 | Checks of declarations in `check` | 47,000 | After the open fixes |
 | Inference and calls in `check` | most of the rest | After the switch of literals and branches |
@@ -129,8 +129,6 @@ package. CI fails when a package gets more of them, unless others lose as many.
    - [x] The checker's name tables. `pclaRefs` goes with the code that uses it.
    - [ ] The tables of the other packages. Those of `syntax` and `inline` are left
      until others are done with that code.
-   - [x] The verifier's tables, which only tests use. `defaultOn` stays a variable, because the verifier sets it at
-     its start.
    - [x] Error values. They are numbers now, no objects ([known.blood](../compiler/failures/known.blood)).
    - [x] Small objects and lists: annotation sites, number tables, system messages, the names a `@Suppress` may give
    - [ ] The constants of `types.Type`, such as `types.IntType`
@@ -266,7 +264,7 @@ the declarations, describes each one to the rules and reports what they return.
 | 10 | `visibility`, which every part uses | 1,530 | |
 | 11 | `annotation`, `annotations`, `annotresolve`, `annottypeargs`, `typeannot`, `jvmannot` and smaller ones | 5,721 | |
 | 12 | `expect`, `expectmatch`, `jsig` | 3,234 | |
-| 13 | `imports`, `starimports`, `platformclass` | 1,345 | |
+| 13 | `imports`, `starimports`, `platformclass` | 1,345 | yes, but for the lookup of imported names, which is part of the inference |
 | 14 | `ctor`, `defaults`, `assign`, `companion`, `backingfield`, `richerrors`, `optin`, `declare`, `members`, `class`, `delegation`, `tailrec`, `declinfer`, `value` | 19,438 | |
 
 The other 146,000 lines resolve calls, types and expressions or belong to
@@ -351,8 +349,7 @@ that returns one. None has a fix planned yet.
 - `@Suppress` on a statement or an expression also hides what follows it on its
   last line: the second error in `@Suppress("DSL_SCOPE_VIOLATION") a(); a()`.
   Parameters and declarations without braces are the same. The syntax tree
-  doesn't say where a node ends. `lower` can, once it is the only way to make
-  one.
+  doesn't say where a node ends. `lower` knows it and could keep it there.
 - An annotation class marked with the program's own `@Repeatable`, not
   Kotlin's, can be repeated. Reading the annotations then fails.
 - A class whose private extension function matches a Java interface's method

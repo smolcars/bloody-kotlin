@@ -1,5 +1,5 @@
 // A label around a function is not one for the functions in it, also not for those in a string.
-// The type arguments of `Unit` make the compiler read this file with its second parser.
+// The old parser couldn't read the type arguments of `Unit`.
 fun main() {
     val text = outer@ (fun(): String {
         val inner = "${(fun(): Int { return 1 })()} ${(fun(): Int { return 2 })()}"

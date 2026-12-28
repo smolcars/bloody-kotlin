@@ -56,9 +56,13 @@ def program(head, members, call):
     return HEAD + classes, "package o\nimport l.*\n" + calls
 
 
-def compile_once(name, compiler, library, sources, out):
+def compile_once(name, compiler, library, sources, out, runs=None):
+    """The hashes of the files that a compile writes, after `java` ran the class `runs`, if given."""
     done = subprocess.run([compiler, "-cp", library, "-d", str(out), *sources], capture_output=True, text=True, timeout=120)
     if done.returncode: sys.exit(f"{name} did not compile:\n{done.stderr[:2000]}")
+    if runs:
+        done = subprocess.run(["java", "-cp", os.pathsep.join([str(out), library]), runs], capture_output=True, text=True, timeout=120)
+        if done.returncode: sys.exit(f"{name} fails:\n{done.stderr[:2000]}")
     written = {str(file.relative_to(out)): hashlib.sha256(file.read_bytes()).digest() for file in out.rglob("*") if file.is_file()}
     shutil.rmtree(out)
     return written
@@ -76,7 +80,7 @@ def check_loading(compiler, library, folder):
     subprocess.run(["javac", "-d", str(folder / "lib"), str(java)], check=True, timeout=120)
     path = os.pathsep.join([library, str(folder / "lib")])
     name = "a new annotation of a library"
-    alone, loaded = (compile_once(name, compiler, path, map(str, sources), folder / "out") for sources in ([creates], [creates, names]))
+    alone, loaded = (compile_once(name, compiler, path, map(str, sources), folder / "out", "MainKt") for sources in ([creates], [creates, names]))
     different = [file for file in alone if file.startswith("MainKt") and alone[file] != loaded.get(file)]
     if different: print(f"{name}: another file changes {different[0]}")
     return not different

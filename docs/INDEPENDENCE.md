@@ -35,9 +35,9 @@ remain in history.
 | Memory and host operations | [rt](../rt) implements handles, threads, and the texts, tables and rows of the arena. |
 | Tests | Native tests live in `*_tests.blood` beside the code. [Programs](../tests/cases) are judged by JetBrains' compiler. [kotlin_suites.py](../tools/kotlin_suites.py) runs Kotlin's own test data, which [kotlin_tests.py](../tools/kotlin_tests.py) reads. |
 
-The [builder](../tools/build_blood.py) syncs the workspace into a locked
-per-target stage under the work folder so incremental builds reuse Blood's
-cache (`--clean` rebuilds from a fresh stage).
+`proof build`, one of the [tools in Blood](#tools-in-blood), keeps Blood's
+database in the work folder, so the next build only makes what changed
+(`--clean` starts from scratch). It fails if a source changes meanwhile.
 Source paths, file contents, Blood version, build script, entry point, Gradle hook and
 executable are covered by the build records in `bin` under the work folder.
 The checks reject a stale executable. Rebuild it after a compiler edit.
@@ -73,7 +73,7 @@ temporary path short, because Blood creates a socket there and Linux limits
 its length. Kotlin fixture classes with names differing only in
 case must remain distinct.
 
-`vars=$(python3 tools/fetch_inputs.py --sources) && eval "$vars"` downloads all of that
+`vars=$(proof fetch-inputs --sources) && eval "$vars"` downloads all of that
 except the JDK to `inputs` in the work folder, checks each file against its
 [pinned hash](../tools/inputs.tsv) and sets `KOTLIN_HOME`, `KOTLIN_SOURCE`
 and the variables below. Then put `$KOTLIN_HOME/bin` first on `PATH`. A
@@ -93,30 +93,31 @@ plugin. Paths in each list use the host path separator.
 Before a merge, run everything with one command:
 
 ```sh
-python3 tools/check.py
+proof check
 ```
 
-It needs only Blood, a JDK 21 and `BLOODY_KOTLIN_WORK`. It fetches the
+It needs only Blood, a built [`proof`](#tools-in-blood), Python, a JDK 21 and `BLOODY_KOTLIN_WORK`. It fetches the
 inputs, builds the compiler, runs the checks below one at
-a time and keeps their output in `results`. `--apps` also builds the nine
-[pinned apps](APPS.md), or those named after it, which have to be set up
+a time and keeps their output in `results`. `--apps=all` also builds the nine
+[pinned apps](APPS.md), and `--apps=noah,tasks` only those, which have to be set up
 with their reference reports first. A single check runs from the repository root like this, with the
 variables above set:
 
 ```sh
-blood test
+blood test --skip-tag optimized
+blood test --release --tag optimized
 blood check
 python3 -m unittest discover -s tools
 python3 -m unittest discover -s tools/apps
 (cd tools/proof && blood check && blood test && blood build -o "$BLOODY_KOTLIN_WORK/bin/proof")
 export PATH="$BLOODY_KOTLIN_WORK/bin:$PATH"
-python3 tools/build_blood.py
+proof build
 python3 tools/compare_cases.py
 python3 tools/compare_programs.py
 python3 tools/compare_generated.py
 python3 tools/compare_kotlin.py "${KOTLIN_SOURCE:?}"
-python3 tools/check_files.py
-python3 tools/check_options.py
+proof check-files
+proof check-options
 proof check-same
 proof check-repeats
 ```

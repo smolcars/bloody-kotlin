@@ -160,9 +160,9 @@ class Checker:
         self.stdlib, self.reflect, self.coroutines = (lib / name for name in
                                                       ("kotlin-stdlib.jar", "kotlin-reflect.jar", "kotlinx-coroutines-core-jvm.jar"))
 
-    def compile(self, files, out, classpath, flags=()):
+    def compile(self, files, out, classpath, flags=(), serve=True):
         flags = [flag for flag in flags if flag not in ONLY_JETBRAINS]
-        code, text = self.runtime.compile_with_ours(["-features", *flags, *(["-cp", joined(classpath)] if classpath else []), "-d", out, *files])
+        code, text = self.runtime.compile_with_ours(["-features", *flags, *(["-cp", joined(classpath)] if classpath else []), "-d", out, *files], serve)
         found, other = [], []
         for line in filter(None, ABOUT_OPTIONS.sub("", text).split("\n")):
             parts = line.split("\t", 5)
@@ -288,7 +288,9 @@ class Checker:
         if compiled:
             self.javac(java, work / "java", [])
             classpath.append(work / "java")
-        made = self.compile(files if compiled else [*files, *java], work / "classes", classpath, options(files[0]))
+        # shortcut: a server forgets the settings for nullness annotations when their classes are compiled. Remove this once #161 is in.
+        serve = not compiled or path.name not in ("mixedLevels", "mutabilityWarn", "nullabilityAnnotations")
+        made = self.compile(files if compiled else [*files, *java], work / "classes", classpath, options(files[0]), serve)
         want = {(*at, name) for at, name in marks(files, r"// WARNING ([A-Z_]+)$").items()}
         found = Counter((d.file, d.line, d.column, d.name) for d in made.found if d.severity == "warning" and JAVA_WARNINGS.fullmatch(d.name))
         got = {(file, line, name) for file, line, _, name in found}

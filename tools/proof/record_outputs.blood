@@ -1,0 +1,246 @@
+/// Runs the test programs with a build of our compiler and records everything that it writes.
+namespace record_outputs
+
+/// The files that decide how the programs run and are recorded.
+priv const TOOLS: [str; 22] = [
+    "proof/record_outputs.blood", "proof/stand_in.blood", "proof/trees.blood", "proof/server.blood", "proof/work.blood", "proof/case_files.blood", "proof/compare_cases.blood",
+    "proof/compare_programs.blood", "proof/programs.blood", "proof/program_shapes.blood", "proof/compare_generated.blood", "proof/generated.blood", "proof/dice.blood", "proof/compilers.blood",
+    "proof/compare_kotlin.blood", "proof/kotlin_suites.blood", "proof/kotlin_tests.blood", "proof/scan.blood", "proof/partner.blood", "proof/minimal_library.blood", "CaseWorker.java", "inputs.tsv",
+]
+/// The commit's programs.
+priv const PROGRAMS: [str; 5] = ["tests/cases", "tests/generated/Prelude.kt", "tests/fixtures/bench/conformance", "tests/fixtures/testdata", "tests/fixtures/checks"]
+priv const BASELINE: str = "tests/baseline"
+/// How long the compile of an app's module may take, in nanoseconds.
+priv const MODULE: u64 = 1_800_000_000_000
+
+/// Run the test programs with a build of our compiler and record everything that it writes.
+///
+/// The programs are tests/cases, those of compare-programs and compare-generated, and JetBrains' suites box
+/// and diagnostics. Each suite passes or fails as it does without a record. The record in FOLDER has the exit code,
+/// the messages and the class files of every compile. Compare two of them with `proof compare-records`.
+///
+/// For a build from another commit, --compiler takes it and --any-result ignores what it gets wrong.
+@derive(cli.Command)
+@cli.Command(name: "record-outputs")
+priv struct Options {
+    @cli.Command(help: "Another build of our compiler")
+    compiler: Option<str>
+    @cli.Command(help: "Succeed also when a suite's results are wrong")
+    any_result: bool
+    @cli.Command(value_name: "FOLDER", help: "Compile the app modules that tools/apps/run.py recorded here as failed-*.json. The suite is called modules")
+    modules: Vec<str>
+    @cli.Command(value_name: "COMMIT", help: "Only print a name for this commit's programs and the way they are recorded")
+    format: Option<str>
+    @cli.Command(positional: true, help: "Where the record goes. It may have other suites already")
+    folder: Option<str>
+    @cli.Command(positional: true, help: "Among cases, programs, generated, box, diagnostics and modules (default: the first five, or modules if those are given)")
+    suites: Vec<str>
+}
+
+pub fn main_(args: Vec<str>) -> u8 needs { work.System } fails { cli.Usage, std.sys.IoError, work.Refused } {
+    let options = cli.parse<Options>(args)?
+    if options.format is .Some(commit) {
+        std.sys.Stdio.write_out("${format_key(commit)?}\n")?
+        return 0
+    }
+    let suites = options.suites.clone()
+    if suites.is_empty() {
+        for suite in records.SUITES {
+            if (suite == "modules") != options.modules.is_empty() { suites.push(suite.clone()) }
+        }
+    }
+    for suite in suites {
+        if !records.is_suite(suite) || (suite == "modules" && options.modules.is_empty()) { fail work.refuse("There are no programs for $suite") }
+    }
+    if !options.modules.is_empty() && !suites.contains("modules") { fail work.refuse("Name the suite modules, too, to record the modules of ${options.modules[0]}") }
+    let .Some(given) = options.folder else { fail work.refuse("Expected a folder for the record") }
+    std.sys.Fs.make_dir_all(given)?
+    let folder = std.sys.Fs.resolve(given)?
+    let compiler = work.compiler(options.compiler)?
+    let used: Vec<str> = [compiler.clone()]
+    if suites.contains("box") || suites.contains("diagnostics") {
+        for entry in std.sys.Fs.list(BASELINE)? {
+            if entry.name == "box.tsv" || entry.name.starts_with("diagnostics") { used.push(std.path.join(BASELINE, entry.name)) }
+        }
+    }
+    let scratch = work.scratch("record")?
+    let wrong = {
+        errdefer std.test.TempDir.close_quiet(move scratch)
+        recorded(Recording { program: std.sys.Process.self_path()?, compiler, folder, scratch: scratch.path(), tmp: work.temporary()?, modules: options.modules }, suites, used)?
+    }
+    std.test.TempDir.close(move scratch)?
+    if !wrong.is_empty() && !options.any_result { fail work.refuse("Wrong results in ${std.text.join(wrong, ", ")}") }
+    0
+}
+
+/// `program` is this program, which also stands in for the compiler.
+priv struct Recording { program: str, compiler: str, folder: str, scratch: str, tmp: str, modules: Vec<str> }
+
+/// Records suites and returns those with wrong results.
+priv fn recorded(recording: Recording, suites: Vec<str>, used: Vec<str>) -> Vec<str> needs { work.System } fails { std.sys.IoError, work.Refused } {
+    let before = digests(used)?
+    let wrong: Vec<str> = []
+    for suite in suites {
+        let done = std.path.join(recording.folder, "$suite.done")
+        if std.sys.Fs.exists(done)? { fail work.refuse("${recording.folder} has $suite already") }
+        let start = std.perf.now_ns()
+        let passed = if suite == "modules" { recording.compile_modules()? } else { recording.run(suite)? }
+        // Nothing may replace a build or the reports while they are in use.
+        if digests(used)? != before { fail work.refuse("A build or the baseline changed during $suite") }
+        std.sys.write_text(done, "")?
+        std.sys.Stdio.write_out("$suite ${if passed { "passed" } else { "FAILED" }} after ${(std.perf.now_ns() - start) / 1_000_000_000} s\n")?
+        if !passed { wrong.push(suite.clone()) }
+    }
+    wrong
+}
+
+priv fn digests(files: Vec<str>) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found: Vec<str> = []
+    for file in files { found.push(work.digest(file)?) }
+    found
+}
+
+/// Writes a script that a tool can run as the compiler.
+priv fn Recording.stand_in(recording: Recording, suite: str, tmp: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    let script = std.path.join(recording.scratch, "$suite-compiler")
+    let words: Vec<str> = [recording.program.clone(), "stand-in", recording.compiler.clone(), recording.folder.clone(), suite.clone(), std.sys.Fs.resolve(".")?, tmp.clone()]
+    let quoted = words.map { word => "'${word.replace("'", "'\\''")}'" }
+    std.sys.write_text(script, "#!/bin/sh\nexec ${std.text.join(quoted, " ")} \"$$@\"\n")?
+    let command = std.sys.command("chmod")
+    command.args = ["700", script.clone()]
+    if !(std.sys.Process.run_status(command)?.status is .Code(0)) { fail work.refuse("Can't make $script a program") }
+    script
+}
+
+/// Runs a suite's tool and returns whether it passed.
+priv fn Recording.run(recording: Recording, suite: str) -> bool needs { work.System } fails { std.sys.IoError, work.Refused } {
+    let stand_in = recording.stand_in(suite, recording.tmp)?
+    let jobs = std.sys.Env.var("BLOODY_KOTLIN_JOBS") ?? "4"
+    let command = std.sys.command("env")
+    command.args = ["TMPDIR=${recording.tmp}", recording.program.clone()]
+    if suite is "box" | "diagnostics" {
+        let reports = std.path.join(recording.folder, "reports")
+        command.args.append_move(["compare-kotlin", work.variable("KOTLIN_SOURCE")?, "--suite", suite.clone(), "--reports", reports])
+    } else {
+        command.args.push("compare-$suite")
+    }
+    command.args.append_move(["--compiler", stand_in, "-j", jobs])
+    let tool = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Inherit, stderr: .Inherit, own_group: false, ..std.sys.SpawnOptions.piped() })?
+    let last = {
+        errdefer std.sys.IoChild.abort(move tool)
+        shown(mut tool)?
+    }
+    let status = std.sys.IoChild.close_exit(move tool)?
+    if !ends(suite, last) { fail work.refuse("$suite broke. Its record isn't complete") }
+    status is .Code(0)
+}
+
+/// Passes on what a tool prints and returns its last line.
+priv fn shown(mut tool: std.sys.IoChild) -> str needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let (printed, last) = (std.bytes.Bytes.new(), "")
+    loop {
+        let start = printed.len()
+        let ended = tool.read_stdout_some(mut printed)? == 0
+        if !ended { std.sys.Stdio.write_out(printed.view_of()[start..])? }
+        while std.bytes.find_byte_opt(printed.view_of(), '\n') is .Some(end) {
+            last = std.text.from_utf8_lossy(printed.view_of()[0..end])
+            printed.consume(end + 1)
+        }
+        if ended { return if printed.len() > 0 { std.text.from_utf8_lossy(printed.view_of()) } else { last } }
+    }
+}
+
+/// Whether this is what a suite's tool prints at its end, also when results are wrong. Without it the suite broke.
+pub fn ends(suite: str, line: str) -> bool {
+    let words = line.split(" ").map { word => if is_number(word) { "#" } else { word.clone() } }
+    let plain = std.text.join(words, " ")
+    match suite {
+        "cases" => plain.ends_with("# of # cases match")
+        "programs" => plain.ends_with("# of # programs are right")
+        "generated" => plain.starts_with("# programs in ") && plain.ends_with(" known ones changed.")
+        _ => plain.starts_with("All # reports matched with ") || plain.starts_with("Blood differs from the baseline in ")
+    }
+}
+
+priv fn is_number(word: str) -> bool {
+    try {
+        let _ = std.num.parse_u64(word)?
+        true
+    } catch { std.Malformed { .. } | std.Overflow { .. } => false }
+}
+
+/// An app's module as tools/apps/run.py recorded it.
+@derive(std.Json)
+priv struct Module { args: Vec<str>, cwd: str }
+
+/// Compiles recorded modules again, away from the app's own classes. No result is wrong.
+priv fn Recording.compile_modules(recording: Recording) -> bool needs { work.System } fails { std.sys.IoError, work.Refused } {
+    let stand_in = recording.stand_in("modules", recording.scratch)?
+    let compiles: Vec<std.sys.Command> = []
+    for folder in recording.modules {
+        let count = compiles.len()
+        for entry in std.sys.Fs.list(folder)? {
+            if !entry.name.starts_with("failed-") || !entry.name.ends_with(".json") { continue }
+            let command = module(std.path.join(folder, entry.name), stand_in, module_folder(recording.scratch, compiles.len()))?
+            compiles.push(command)
+        }
+        if compiles.len() == count { fail work.refuse("No recorded modules in $folder") }
+    }
+    let jobs = std.num.parse_u64(std.sys.Env.var("BLOODY_KOTLIN_JOBS") ?? "4") ?? 4
+    let results = std.sys.run_batch(compiles, jobs)?
+    // The exit code doesn't tell a module with mistakes from a stand-in that broke.
+    let record = records.Record.of(recording.folder, ["modules"])?
+    let finished = 0u64
+    for row in record.rows { if row.code != records.UNFINISHED { finished += 1 } }
+    if finished != compiles.len() {
+        for done in results { std.sys.Stdio.write_err_bytes(std.bytes.of_str(done.stderr))? }
+        fail work.refuse("The record has $finished of ${compiles.len()} modules")
+    }
+    true
+}
+
+/// Where a module's classes go. The record leaves the number out as the random part of a name, so another record has the same module.
+pub fn module_folder(scratch: str, number: u64) -> str {
+    let name = "module-"
+    std.text.push_u64_pad_start(mut name, number, 8, std.text.Char('0'))
+    std.path.join(scratch, name)
+}
+
+/// The command that compiles a recorded module to another folder.
+pub fn module(record: str, compiler: str, out: str) -> std.sys.Command needs { std.sys.Fs } fails { std.sys.IoError, work.Refused } {
+    let text = std.sys.Fs.read(record)?
+    let saved = try { std.json.decode_bytes<Module>(text)? } catch {
+        bad => { fail work.refuse("$record: ${bad.format()}") }
+    }
+    let _ = stand_in.destination(saved.args)?
+    let command = std.sys.command(compiler)
+    for i in 0..saved.args.len() {
+        let arg = saved.args[i]
+        let before = if i > 0 { saved.args[i - 1].clone() } else { "" }
+        let needed: Vec<str> = if before == "-cp" { arg.split(":") } else if arg.ends_with(".kt") || arg.ends_with(".java") { [arg.clone()] } else { [] }
+        for path in needed {
+            let kind = work.kind(std.path.join(saved.cwd, path))?
+            // The compiler would look for sources in a folder.
+            if kind is .None || (before != "-cp" && kind != .Some(.File)) { fail work.refuse("$record needs $path") }
+        }
+        command.args.push(if before == "-d" { out.clone() } else { arg.clone() })
+    }
+    command.cwd = saved.cwd.clone()
+    command.timeout_ns = MODULE
+    command
+}
+
+/// Names, together with the compiler's sources, the programs of a commit's tests and everything in this checkout that decides
+/// how they run and are recorded.
+priv fn format_key(commit: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    let hash = std.crypto.Sha256.new()
+    for name in TOOLS { hash.update("$name ${work.digest("tools/$name")?}\n") }
+    // An older commit may not have all of them.
+    let list = std.sys.command("git")
+    list.args = ["ls-tree", commit.clone()]
+    for path in PROGRAMS { list.args.push(path.clone()) }
+    let listed = std.sys.Process.run_status(list)?
+    if !(listed.status is .Code(0)) { fail work.refuse("git: ${listed.stderr.trim()}") }
+    hash.update(listed.stdout)
+    std.enc.hex_str(hash.finish())[0..16].clone()
+}

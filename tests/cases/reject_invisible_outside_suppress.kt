@@ -165,3 +165,31 @@ private fun pf() = 1
 fun second() = pf()
 // FILE: Other.kt
 private fun pf() = 1
+// CASE: an internal class of a library in the file's package, and two imports
+// REJECT: X
+package p
+import q.*
+import r.*
+fun make() { X() }
+fun type(x: X) = x
+// FILE: lib/p/P.kt
+package p
+internal class X
+// FILE: lib/q/Q.kt
+package q
+class X
+// FILE: lib/r/R.kt
+package r
+class X
+// CASE: internal classes of several packages
+// REJECT: X
+package p
+import q.*
+@Suppress("INVISIBLE_REFERENCE") fun make() { X() }
+@Suppress("INVISIBLE_REFERENCE") fun type(x: X) = x
+// FILE: lib/p/P.kt
+package p
+internal class X
+// FILE: lib/q/Q.kt
+package q
+internal class X

@@ -1,0 +1,178 @@
+/// Which candidates without type parameters take the arguments of a call, and which of them is the most specific. The arguments are checked already, and `ts` are their types.
+namespace check
+
+/// Those of `candidates` that take the receiver and the arguments. If `as_long`, integer literals may also be of another type than `Int`.
+priv fn CheckerPtr.plain_taking(c: check.CheckerPtr, candidates: arena.Row<check.CalleePtr>, args: arena.Row<syntax.Node>, ts: arena.Row<types.Type>, as_long: bool) -> arena.Row<check.CalleePtr> needs { arena.Memory } { candidates.duplicate().remove_matching({ callee => !c.takes_plainly(callee, args, ts, as_long) }) }
+
+priv fn CheckerPtr.takes_plainly(c: check.CheckerPtr, callee: check.CalleePtr, args: arena.Row<syntax.Node>, ts: arena.Row<types.Type>, as_long: bool) -> bool needs { arena.Memory } {
+    let (given, receiver) = (callee.ext(), callee.f().Recv())
+    if given.kind != .Invalid && !c.subtype(given, receiver) || check.errorArgRecv(given, receiver, callee.f()) { return false }
+    for i in 0..ts.len() {
+        let (a, t, p) = (args.at(i), ts.at(i), callee.argType(i, args))
+        if as_long && (check.fitsLitArg(a, p) || check.fitsLitBranches(a, p)) || c.comparableLit(a, p) { continue }
+        // A function value also converts to an interface or a suspending function type: `g(p)` of a `p: () -> String` for a `g(suspend () -> String)`.
+        if !c.samValue(t, p).1 && !c.subtype(t, p) && !c.suspendConstraint(check.CandidatePtr {}, t, p, a).1 { return false }
+    }
+    true
+}
+
+/// The candidates that a call of `callees` chooses from: those that take the arguments, without those that give way to others, whatever their types are
+fn CheckerPtr.plain_choices(c: check.CheckerPtr, x: syntax.CallPtr, callees: arena.Row<check.CalleePtr>, ts: arena.Row<types.Type>) -> arena.Row<check.CalleePtr> needs { arena.Memory } {
+    let args = x.Args()
+    let taking = c.plain_taking(callees, args, ts, false)
+    let wide = c.plain_taking(callees, args, ts, true)
+    if c.takes_wide_literals(taking, wide, args, ts) { taking = wide }
+    taking = check.preferring(taking, { callee => !callee.f().LowPriority() })
+    taking = check.preferring(taking, { callee => check.has_modifier_for(x, callee.f()) })
+    check.preferring(taking, { callee => !c.plainToJavaSAM(callee, args, ts) })
+}
+
+/// Whether an integer literal isn't an `Int`, though `taking` are the candidates that take it as one. `wide` are those that take it as any type. It's an `Int` unless no candidate takes that, or only by a conversion to a Java interface that one of `wide` doesn't need, or another of `wide` comes first: the most specific one, or one with a `long` where the others have Java's `Integer`. It also isn't one if a candidate only takes it as the `Comparable` of another integer type: an `f(Int)` and an `f(Comparable<Long>)` are ambiguous for `f(1)`.
+priv fn CheckerPtr.takes_wide_literals(c: check.CheckerPtr, taking: arena.Row<check.CalleePtr>, wide: arena.Row<check.CalleePtr>, args: arena.Row<syntax.Node>, ts: arena.Row<types.Type>) -> bool needs { arena.Memory } {
+    if !taking.any_match({ callee => !c.plainToJavaSAM(callee, args, ts) }) && wide.any_match({ callee => !c.plainToJavaSAM(callee, args, ts) }) || taking.len() == 0 { return true }
+    if wide.len() > taking.len() && (wide.any_match({ callee => c.plainMostSpecific(callee, wide, args, ts) }) || check.takes_literal_as_integer(taking, wide, args)) && !taking.any_match({ callee => c.plainMostSpecific(callee, wide, args, ts) }) { return true }
+    taking.any_match({ callee => c.takesComparableLit(args, { i => callee.argType(i, args) }) })
+}
+
+/// The one of `candidates` that the call `x` means, or nil if none or several are left. All of them take the arguments.
+fn CheckerPtr.best_plain(c: check.CheckerPtr, x: syntax.CallPtr, candidates: arena.Row<check.CalleePtr>, ts: arena.Row<types.Type>) -> check.CalleePtr needs { arena.Memory } {
+    let args = x.Args()
+    let maximal = c.most_specific_plain(candidates, args, ts)
+    if maximal.len() != 1 && candidates.len() > 1 {
+        if x == c.refBody() {
+            let i = c.byRefResultOf(candidates.len(), { i => (candidates.at(i), arena.Table<types.TypeParamSymPtr, types.Arg> {}, candidates.at(i).tparams().len() == 0) })
+            if i < 0 { i = c.byRefWritten(candidates.len(), { i => candidates.at(i) }) }
+            if i >= 0 { return candidates.at(i) }
+        }
+        maximal = c.least_converting_plain(candidates, maximal, args, ts)
+    }
+    let i = check.preferred(maximal.len(), { i => maximal.at(i) })
+    if i < 0 { check.CalleePtr {} } else { maximal.at(i) }
+}
+
+/// Those of `candidates` that are at least as specific as each other one
+priv fn CheckerPtr.maximal_plain(c: check.CheckerPtr, candidates: arena.Row<check.CalleePtr>, args: arena.Row<syntax.Node>, ts: arena.Row<types.Type>) -> arena.Row<check.CalleePtr> needs { arena.Memory } { candidates.duplicate().remove_matching({ callee => !c.plainMostSpecific(callee, candidates, args, ts) }) }
+
+/// `maximal_plain`, by the interfaces themselves too if their function types leave several, or of the candidates that convert the fewest lambdas if none is left
+priv fn CheckerPtr.most_specific_plain(c: check.CheckerPtr, candidates: arena.Row<check.CalleePtr>, args: arena.Row<syntax.Node>, ts: arena.Row<types.Type>) -> arena.Row<check.CalleePtr> needs { arena.Memory } {
+    let maximal = c.maximal_plain(candidates, args, ts)
+    if maximal.len() > 1 {
+        c.set_origSAM(true)
+        let by_interface = c.maximal_plain(maximal, args, ts)
+        c.set_origSAM(false)
+        return if by_interface.len() == 1 { by_interface } else { maximal }
+    }
+    if maximal.len() == 1 { return maximal }
+    let fewest = check.with_fewest(candidates, { callee => callee.samArgs(args) })
+    if fewest.len() < candidates.len() { c.maximal_plain(fewest, args, ts) } else { maximal }
+}
+
+/// Those of `maximal`, the most specific of `candidates`, that convert the fewest arguments, or of all candidates if there are none: `foo(f)` of an `f: () -> Unit` is `foo(f: () -> Unit)` and not `foo(r: KRunnable)`
+priv fn CheckerPtr.least_converting_plain(c: check.CheckerPtr, candidates: arena.Row<check.CalleePtr>, maximal: arena.Row<check.CalleePtr>, args: arena.Row<syntax.Node>, ts: arena.Row<types.Type>) -> arena.Row<check.CalleePtr> needs { arena.Memory } {
+    let rest = if maximal.len() == 0 { candidates } else { maximal }
+    let maximal = maximal
+    let fewest = check.with_fewest(rest, { callee => c.converted_count(callee, args, ts) })
+    if fewest.len() < rest.len() {
+        maximal = c.maximal_plain(fewest, args, ts)
+        rest = fewest
+    }
+    if maximal.len() == 1 { return maximal }
+    // Then those that convert no value to a suspending function type: `foo(f)` of an `f: () -> Int` is `foo(() -> Int)`, not `foo(suspend () -> Int)`.
+    let direct = check.preferring(rest, { callee => !c.suspends_plainly(callee, args, ts) })
+    if direct.len() < rest.len() { maximal = c.maximal_plain(direct, args, ts) }
+    if maximal.len() < 2 { return maximal }
+    // Then those that convert the fewest of all, though others are more specific, as in `resolve1`
+    let fewest_of_all = c.maximal_plain(check.with_fewest(candidates, { callee => c.converted_count(callee, args, ts) }), args, ts)
+    if fewest_of_all.len() == 1 { fewest_of_all } else { maximal }
+}
+
+/// How many arguments, lambdas or values, `callee` takes by converting them to an interface
+priv fn CheckerPtr.converted_count(c: check.CheckerPtr, callee: check.CalleePtr, args: arena.Row<syntax.Node>, ts: arena.Row<types.Type>) -> i64 needs { arena.Memory } {
+    let count = callee.samArgs(args)
+    for i in 0..ts.len() {
+        let t = ts.at(i)
+        if t.kind == .Invalid || syntax.node(args.at(i)) is .Lambda(_) { continue }
+        let p = callee.argType(i, args)
+        if !c.subtype(t, p) && c.samValue(t, p).1 { count += 1 }
+    }
+    count
+}
+
+/// Whether `callee` takes an argument by converting a function value to a suspending function type
+priv fn CheckerPtr.suspends_plainly(c: check.CheckerPtr, callee: check.CalleePtr, args: arena.Row<syntax.Node>, ts: arena.Row<types.Type>) -> bool needs { arena.Memory } {
+    for i in 0..ts.len() { if c.suspendConstraint(check.CandidatePtr {}, ts.at(i), callee.argType(i, args), args.at(i)).1 { return true } }
+    false
+}
+
+/// Whether `f` is at least as specific as each of `candidates`
+pub fn CheckerPtr.plainMostSpecific(c: check.CheckerPtr, f: check.CalleePtr, candidates: arena.Row<check.CalleePtr>, args: arena.Row<syntax.Node>, ts: arena.Row<types.Type>) -> bool needs { arena.Memory } { !candidates.any_match({ g => !c.is_plainly_as_specific(f, g, args, ts) }) }
+
+priv fn CheckerPtr.is_plainly_as_specific(c: check.CheckerPtr, f: check.CalleePtr, g: check.CalleePtr, args: arena.Row<syntax.Node>, ts: arena.Row<types.Type>) -> bool needs { arena.Memory } {
+    for i in 0..args.len() {
+        let t = c.compared_plain_type(f, i, args, ts)
+        let u = c.compared_plain_type(g, i, args, ts)
+        if check.boxedPrimitive(t, u) || check.enhancedBoxed(f, g, i, t, u) || !c.subtype(t, u) && !check.numberMoreSpecific(t, u) { return false }
+    }
+    !f.f().Ext() || !g.f().Ext() || c.subtype(f.f().Recv(), g.f().Recv())
+}
+
+/// The type by which candidates are compared for the argument `i`: that of `callee`'s parameter, or the function type of an interface that the argument converts to (see `funInterfaceView`)
+priv fn CheckerPtr.compared_plain_type(c: check.CheckerPtr, callee: check.CalleePtr, i: i64, args: arena.Row<syntax.Node>, ts: arena.Row<types.Type>) -> types.Type needs { arena.Memory } {
+    let t = callee.argType(i, args)
+    let present = t.Flex().NonNull()
+    if c.origSAM() || present.kind != .Class || !check.samInterface(present) { return t }
+    let is_lambda = syntax.node(args.at(i)) is .Lambda(_)
+    if !is_lambda && (i >= ts.len() || ts.at(i).kind == .Invalid || !c.samValue(ts.at(i), t).1) { return t }
+    c.interface_as_function(t)
+}
+
+/// The function type of the interface `t`, with its nullability, or `t` if no function converts to it
+fn CheckerPtr.interface_as_function(c: check.CheckerPtr, t: types.Type) -> types.Type needs { arena.Memory } {
+    let (method, function) = c.samTarget(t.Flex().NonNull())
+    if method.is_nil() || function.kind == .Invalid { return t }
+    if t.is_platform { function.Platform() } else if t.is_nullable { function.Nullable() } else { function }
+}
+
+/// The one of `callees` whose errors the call `x` reports, or nil. None of them takes the arguments. As K2's `reduceCandidates` does, it's the most specific of those that fail the least: `foo(nullX)` of a `foo(String)` and a `foo(Int)` is a wrong argument for `foo(Int)`, not NONE_APPLICABLE.
+fn CheckerPtr.best_failed_plain(c: check.CheckerPtr, x: syntax.CallPtr, callees: arena.Row<check.CalleePtr>, ts: arena.Row<types.Type>) -> check.CalleePtr needs { arena.Memory } {
+    let args = x.Args()
+    let closest = c.closest_plain(callees, args, ts)
+    if closest.len() > 1 && closest.any_match({ callee => check.capturedParam(x, { i => callee.argType(i, args) }) }) { return check.CalleePtr {} }
+    let maximal = c.maximal_plain(closest, args, ts)
+    let exact = check.exact_callee(maximal)
+    if !exact.is_nil() { return exact }
+    if closest.len() > 1 && !closest.any_match({ callee => callee.given().is_nil() }) {
+        // The constructors that a constructor delegates to: `this(x, "")` of a `constructor(x: T1, y: T2)` and a `constructor(x: T1, y: Int)`. The call is given the type parameters of the class, but K2 compares them as the constructors' own, so the second one is more specific.
+        let best = check.CalleePtr {}
+        for f in closest.view() {
+            if closest.any_match({ g => !c.is_declared_as_specific(f, g, args) }) { continue }
+            if !best.is_nil() { return check.CalleePtr {} }
+            best = f
+        }
+        if !best.is_nil() { return best }
+    }
+    if maximal.len() < 2 { return check.CalleePtr {} }
+    // K2 tells candidates that fail apart like others: of an `f(a: Int)` and an `f(a: Int, b: Int = 2)`, `f("")` fails as the first, which leaves no parameter to its default.
+    let i = check.preferred(maximal.len(), { i => maximal.at(i) })
+    if i < 0 { check.CalleePtr {} } else { maximal.at(i) }
+}
+
+/// Those of `callees` that fail the least: only because an argument may be null, or because of the arguments and not the receiver, or all
+priv fn CheckerPtr.closest_plain(c: check.CheckerPtr, callees: arena.Row<check.CalleePtr>, args: arena.Row<syntax.Node>, ts: arena.Row<types.Type>) -> arena.Row<check.CalleePtr> needs { arena.Memory } {
+    let (present, is_nullable) = check.nullableArgs(ts)
+    if is_nullable {
+        let taking = c.plain_taking(callees, args, present, false)
+        if taking.len() > 0 { return taking }
+    }
+    check.preferring(callees, { callee => callee.ext_kind() == .Invalid || c.subtype(callee.ext(), callee.f().Recv()) })
+}
+
+/// Whether the declared parameter types of `f` are at least as specific as those of `g`, whose own and given type parameters take any type
+priv fn CheckerPtr.is_declared_as_specific(c: check.CheckerPtr, f: check.CalleePtr, g: check.CalleePtr, args: arena.Row<syntax.Node>) -> bool needs { arena.Memory } {
+    for i in 0..args.len() {
+        let (t, u) = (f.argType(i, args), g.argType(i, args))
+        if u.kind == .TypeParam && !u.is_nullable && (g.given().has(u.Param()) || g.tparams().index_of(u.Param(), { a, b => a == b }) >= 0) { continue }
+        if !c.subtype(t, u) { return false }
+    }
+    true
+}

@@ -131,9 +131,9 @@ package. CI fails when a package gets more of them, unless others lose as many.
 | Where | What is left |
 | --- | --- |
 | `gen/data.blood`, `gen/text.blood` | 6,800 lines of startup data. Only the type table is in use, for `inspect`. All of it goes with that tool. |
-| `gen/call.blood` | 2,900 lines that map numbers to about 610 functions: callbacks in structs and slots, and those of the plugins and the libraries |
+| `gen/call.blood` | 2,200 lines that map numbers to about 610 functions: callbacks in structs and slots, and those of the plugins and the libraries |
 | `gen/method.blood` | 24 interface tables with 83 cases. 7 keep `javasrc` independent of the class path. |
-| `typeid/ids.blood` | 168 type numbers, all in use |
+| `typeid/ids.blood` | 82 type numbers, all in use |
 
 1. [x] Name the `anon` structs after what they hold.
 2. [x] Call the function directly where an interface table has one case or one

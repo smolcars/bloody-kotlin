@@ -31,7 +31,16 @@ way round: `git checkout 0945a397 -- FILE`, then commit.
 
 ## 3. The basic types are constants (#181)
 
-Not on main yet. This part follows here.
+```
+git show origin/scripts/constants:constants.py > "$TMPDIR/constants.py"
+python3 "$TMPDIR/constants.py"                          # a few seconds
+git add -A && git commit -m "Turn the basic types into constants"
+git merge -s ours S -m "Merge the constants"            # S: not on main yet, it comes here when #181 is merged
+git diff S --stat                                       # must show only your own changes
+```
+
+Everything before the last two lines can be done now. By hand: nothing in the known forms. `blood check` refuses
+what is left: a field or a method on such a constant.
 
 ## At the end
 
@@ -54,5 +63,9 @@ Not on main yet. This part follows here.
 | `rt.Iface { t: typeid.T_syntax_CallPtr, d: ... }` | `call.as_node()` |
 | `rt.iface_eq(a, b)` of nodes | `a == b` |
 | the enum `syntax.Node` | `syntax.NodeKind` |
+| `types.StringType.K` | `types.String` |
+| `types.IntType.get_()`, `check.noWant.get_()` | `types.IntType`, `check.noWant` |
+| `types.IntType.get_().Nullable()` | `types.Type.Nullable(types.IntType)` (Blood takes no method call on a constant of a package) |
+| `Known: types.InvalidType` (a `types.TypePtr`) | `Known: types.TypePtr.new_(types.InvalidType)` |
 
 A table that also has other keys than nodes stays `rt.Iface`; `x.any()` gives the key. Add no new ones.

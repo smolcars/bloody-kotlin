@@ -49,7 +49,7 @@ def inputs(target, lto=None):
     if not version.startswith("blood 0.0.25 "):
         raise ValueError("Use Blood 0.0.25")
     return dict(target=target, blood=version, sources=fingerprint(sources(ROOT)),
-                builder=digest(ROOT / "tools/build_blood.py"), hook=digest(HOOK), lto=lto_mode(lto))
+                builder=digest(ROOT / "tools/proof/build.blood"), hook=digest(HOOK), lto=lto_mode(lto))
 
 
 def verified_origin(work, target=COMPILER):

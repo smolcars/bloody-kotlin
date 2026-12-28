@@ -290,6 +290,10 @@ that returns one. None has a fix planned yet.
   in a file hides every use of a private, internal or protected declaration in
   the whole file. With JetBrains', the first one hides only those inside what it
   annotates, and the second one none.
+- `@Suppress` on a statement or an expression also hides what follows it on its
+  last line: the second error in `@Suppress("DSL_SCOPE_VIOLATION") a(); a()`.
+  Declarations without braces are the same. The syntax tree doesn't say where a
+  node ends. `lower` can, once it is the only way to make one.
 - An annotation class marked with the program's own `@Repeatable`, not
   Kotlin's, can be repeated. Reading the annotations then fails.
 - A class whose private extension function matches a Java interface's method
@@ -376,6 +380,8 @@ that returns one. None has a fix planned yet.
   and an `any: Any`.
 - `a.toString()` and the other methods of `Any` on a Java class whose superclass
   doesn't exist.
+- An error that a `@Suppress` in a string template hides, as in
+  `"${@Suppress("DSL_SCOPE_VIOLATION") a()}"`.
 - `@A l@ val (a, b) = p` for an annotation that expressions can have. JetBrains'
   accepts it, but then nothing can use `a` and `b`.
 
@@ -386,6 +392,8 @@ that returns one. None has a fix planned yet.
   on a setter's own parameter, as `set(@P v)`. Value classes place these
   correctly. Annotations on a context parameter itself are lost everywhere.
 - A `typealias` of `@Throws` does nothing on a function.
+- An annotated `object {}` loses its annotations in a string template, and where
+  a plugin copies the default value that it is in.
 - With `-jvm-default=disable`, a property's annotations and `@Throws` aren't on
   its `DefaultImpls` methods.
 - `@JvmOverloads` makes public overloads of a private or sealed class's

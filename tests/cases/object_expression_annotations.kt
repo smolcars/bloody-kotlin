@@ -21,7 +21,22 @@ fun nested(): List<Any> {
 inline fun inlined(crossinline name: () -> String): Named = @Seen(6) object : Named { override fun name() = name() }
 fun inLambda(): Any = run { @Seen(7) object {} }
 
-fun show(x: Any) = println(x.javaClass.annotations.filter { it !is Metadata }.map { it.toString() }.sorted())
+fun plain(): Any = object {}
+
+fun show(x: Any) {
+    println(x.javaClass.annotations.filter { it !is Metadata }.map { it.toString() }.sorted())
+    // Reflection doesn't see binary annotations.
+    val file = x.javaClass.getResourceAsStream("/" + x.javaClass.name + ".class")!!.readBytes().toString(Charsets.ISO_8859_1)
+    println("binary: ${"LBinary;" in file}, source: ${"LSource;" in file}, in metadata: ${isAnnotatedInMetadata(x)}")
+}
+
+// The class follows a table of strings with its length, and starts with its flags.
+fun isAnnotatedInMetadata(x: Any): Boolean {
+    val data = x.javaClass.getAnnotation(Metadata::class.java).data1.joinToString("")
+    val start = 2 + data[1].code
+    check(data[0].code == 0 && data[1].code < 128 && data[start].code == 8) { "unexpected metadata" }
+    return data[start + 1].code and 1 == 1
+}
 
 fun main() {
     show(top)
@@ -34,4 +49,5 @@ fun main() {
     nested().forEach(::show)
     show(inlined { "x" })
     show(inLambda())
+    show(plain())
 }

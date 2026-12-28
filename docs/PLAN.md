@@ -165,6 +165,8 @@ package. CI fails when a package gets more of them, unless others lose as many.
      Tables that also know symbols go by where the record or the symbol is.
    - [x] Copy and walk trees by the kind of node, without reflection. [parts.blood](../compiler/syntax/parts.blood) lists
      what each kind of record holds.
+   - [x] The functions of `compiler/syntax`, in native Blood. The writes of single fields in
+     [types.blood](../compiler/syntax/types.blood) follow package by package.
 5. [x] Turn the package variables into Blood constants. That removes the
    startup data. The heap's layout depends on it.
    - [x] The name tables of the checker and the other packages
@@ -317,7 +319,7 @@ the declarations, describes each one to the rules and reports what they return.
 
 ### The checks that follow control flow
 
-Another 43,300 lines of `check` follow control flow, compute constants and handle
+Another 52,800 lines of `check` follow control flow, compute constants and handle
 classes and names inside expressions. They are rewritten the same way, with one
 or more pull requests for each row.
 
@@ -338,15 +340,29 @@ or more pull requests for each row.
 | 13 | `expr`, `memberexpr` | 3,288 | yes |
 | 14 | `typecheck`: checks for a type, casts, smart casts | 1,585 | yes |
 | 15 | `operator`, `binary`: operators, ranges, elvis, compound assignments | 2,945 | yes |
+| 16 | In `lambda`: calls of function values, returns with a label | 1,082 | yes |
+| 17 | In `lambda`: what the last statement gives | 996 | yes |
+| 18 | In `lambda`: the lambda itself, its parameters, anonymous functions and references | 1,213 | yes |
+| 19 | In `lambda`: the check of the inputs, the body and the result type | 785 | yes |
+| 20 | In `lambda`: captures and function types | 252 | yes |
+| 21 | In `call`: calls without type parameters | 1,042 | yes |
+| 23 | In `lambda`: when the lambdas of a call are checked, with which types, and what their results say | 1,175 | yes |
+| 24 | In `lambda`: the inference of builders from the bodies of their lambdas | 1,511 | yes |
+| 22 | In `call`: the most specific candidate | 1,444 | yes |
+| 23 | In `call`: written arguments, unresolved references and the functions of a name | 1,087 | yes |
+| 24 | In `call`: arguments and receivers that don't fit, suspend conversions | 921 | yes |
+| 25 | `layer`, `unitelvis` | 141 | yes |
+| 26 | `branches`, `branchlambda` | 531 | yes |
 
-The other 102,700 lines resolve calls, types and expressions or belong to
+The other 94,200 lines resolve calls, types and expressions or belong to
 plugins. Calls and types are part of the new inference, step 2 above. The plugins
 move into packages of their own.
 
 ### Names, references and the order of checking
 
 These are beside the inference. Functions that only the old inference uses wait
-for the new one.
+for the new one, but for builder inference (`pcla`, `builder_systems`,
+`builder_receivers`), which is native.
 
 | Row | Files | Done |
 | --- | --- | --- |
@@ -359,8 +375,15 @@ for the new one.
 | 7 | `pipeline`, `bodies`, `api`; `readiness` goes with the old inference | yes |
 | 8 | `branches` | yes, but for what the inference uses |
 | 9 | the arguments and parameters in `call` | yes. The choice between overloads goes with the old inference |
-| 10 | `actualalias`, `explicitctx`, `warn_inferredbounds`, `unsupported_feature`, `assignable`, `litarith`, `warn_emptyinter`, `invoketower` | yes, but for `retypeArith`, `invokeTakes` and three functions on constraints, which the inference uses |
+| 10 | `actualalias`, `explicitctx`, `warn_inferredbounds`, `unsupported_feature`, `assignable`, `litarith`, `warn_emptyinter`, `invoketower` | yes, but for three functions on constraints, which the inference uses |
+| 10 | `actualalias`, `explicitctx`, `warn_inferredbounds`, `unsupported_feature`, `assignable`, `litarith`, `warn_emptyinter`, `invoketower` | yes, but for `retypeArith` and `invokeTakes`, which the inference uses |
 | 11 | `java`, which held the calls of constructors, the search for extensions and the choice between a constructor and a function | yes |
+| 12 | `universe`, `renamed`, `duplicates`, `sincekotlinhidden`, `serializablelambda`, `dynamic`, `localfield`, `outerref`, `missingop`, `refhint`, `flexexact`, `starbounds`, `disjoint`, `atomics` | yes |
+| 12 | the written type arguments and their bounds in `call` | yes |
+| 13 | `postponed`: the order of lambdas, their expected function types and calls in branches | yes |
+| 22 | `warn_paramname` | yes |
+| 25 | in `call`: which candidates take the arguments, and the mismatches that all share | yes |
+| 26 | in `lambda`: lambdas and function values for functional interfaces as parameters | yes |
 
 ## Known gaps
 
@@ -445,6 +468,9 @@ that returns one. None has a fix planned yet.
 
 **Accepted, but refused by JetBrains'**
 
+- `j.foo(p = 1)` for a Java method `foo(int p)` that overrides Kotlin functions whose
+  parameter has other names. With `-Xexplicit-context-arguments`, also the name of a
+  context parameter that the overridden functions don't agree on.
 - A `when` on a value of a sealed type in the `else` branch of another `when` on
   the same value doesn't have to be exhaustive:
   `when (s) { A -> 1; else -> when (s) { A -> 2 } }`. A value that no branch takes
@@ -553,6 +579,11 @@ that returns one. None has a fix planned yet.
 
 **Different messages**
 
+- `d.foo(y = 1)` where the class names the parameter `x` and one of its supertypes `y`:
+  ours says that the name is ambiguous, and JetBrains' that there is no such parameter
+  and that a value is missing. Of two overloads, JetBrains' says that none applies.
+- Beside such errors ours also warns of the parameter names that supertypes don't agree
+  on, and JetBrains' only prints the errors.
 - `@N(x = 1, 2)` for a Java annotation `N`: ours says that named and positional
   arguments can't be mixed, and JetBrains' that Java annotations take only named
   ones. For `@N(value = "b", 1)`, ours says both.
@@ -742,6 +773,8 @@ that returns one. None has a fix planned yet.
 
 **Another column in a message**
 
+- An argument whose name doesn't exist, is ambiguous or isn't allowed is reported at its
+  value, where JetBrains' has the name.
 - An annotation that doesn't exist is reported at its `@`, where JetBrains' has
   the start of its name.
 - An unresolved name after `::` is reported at the `::`, where JetBrains' has the
@@ -758,6 +791,12 @@ that returns one. None has a fix planned yet.
 
 - A type that needs an opt-in isn't reported where it is an inferred type
   argument, as for `l.forEach { }` on a list of that type.
+
+**Other order of messages**
+
+- Ours prints all warnings before the errors, and the common sources first.
+  JetBrains' sorts all messages by place, and the files by path. The cases with
+  `OTHER ORDER` name the reason.
 
 **Repeated warnings**
 

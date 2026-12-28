@@ -16,7 +16,9 @@ FIELDS = {"K": "kind", "N": "is_nullable", "P": "is_platform", "D": "is_not_null
           "M": "markers", "F": "may_be_mutable", "Q": "is_mutable", "C": "class", "A": "args"}
 KINDS = ["Invalid", "Unit", "Nothing", "Null", "Bool", "Int", "Long", "Double", "Char", "Float", "Byte", "Short", "String", "Any", "Class", "Range",
          "TypeParam", "TypeVar"]
-KIND = rf"types\.({'|'.join(KINDS)})\b"
+# The numbers that become enums, with the names of their variants.
+ENUMS = {name: ("Kind", name) for name in KINDS}
+NUMBER = rf"(?<![\w.])types\.({'|'.join(ENUMS)})\b"
 # Records of a type's letters in other packages: K of @Metadata.
 OTHER = ("compiler/classfile/", "compiler/kmeta/", "compiler/syntax/types.blood", "compiler/gen/", "compiler/metadump/", "compiler/psi/")
 done = Counter()
@@ -171,33 +173,23 @@ def rewrite(path, text):
     for start, end, name in sorted(set(edits), reverse=True):
         text = text[:start] + name + text[end:]
         done[name] += 1
-    return kinds(path, text) if not path.startswith("compiler/gen/") else text
+    return text if path.startswith("compiler/gen/") else variants(path, text) if path != "compiler/types/const.blood" else text
 
 
-def kinds(path, text):
-    """Kinds as an enum's variants."""
+def variants(path, text):
+    """The numbers of a group as variants of its enum: `.Class` where the compiler knows the enum, or else `types.Kind.Class`."""
     code, edits = blank(text), []
-    # After a comparison, or in a type that is written out.
-    for m in re.finditer(rf"(?:\b|_)kind(?:\(\))? (?:==|!=) {KIND}|\bkind: {KIND}", code):
-        name = m.group(1) or m.group(2)
-        edits.append((m.end() - len(name) - 6, m.end() - len(name) - 1))
-    for m in re.finditer(rf"(?:\b|_)kind(?:\(\))? is {KIND}(?: \| {KIND})*", code):
-        edits += [(k.start(), k.start() + 5) for k in re.compile(KIND).finditer(code, m.start(), m.end())]
-    # The arms of a match on a kind.
-    for m in re.finditer(r"\bmatch [^\n{]*(?:\b|_)kind(?:\(\))? \{", code):
-        i, end, depth = m.end(), closing(code, m.end() - 1) - 1, 0
-        while i < end:
-            if depth == 0 and (k := re.compile(KIND).match(code, i)) and re.match(r"[^\n{]*?(=>|\n\s*\|)", code[k.end():]) and "=>" not in code[code.rfind("\n", 0, i):i]:
-                edits.append((k.start(), k.start() + 5))
-                i = k.end()
-                continue
-            depth += (code[i] in "([{") - (code[i] in ")]}")
-            i += 1
-    for start, end in sorted(set(edits), reverse=True):
-        assert text[start:end] == "types", text[start - 20:end + 20]
-        text = text[:start] + text[end:]
+    for m in re.finditer(NUMBER, code):
+        enum, variant = ENUMS[m.group(1)]
+        before, after = code[max(0, m.start() - 300):m.start()], code[m.end():m.end() + 400]
+        known = (re.search(r"(==|!=| is|\{ is) $|[\w)] is ([\w.]+ \| )+$", before)
+                 or re.search(r"[{,(\s]\w+: $", before) and not re.search(r"\blet \w+: $", before)
+                 or re.match(rf"(\s*\|\s*{NUMBER})*( if [^\n]*?)?\s*=>", after) and not re.search(r"=> $", before))
+        edits.append((m.start(), m.end(), "." + variant if known else f"types.{enum}.{variant}"))
+    for start, end, name in reversed(edits):
+        text = text[:start] + name + text[end:]
         done["variant"] += 1
-    return re.sub(rf"(?<![\w.]){KIND}", r"types.Kind.\1", text) if not path.endswith("types/const.blood") else text
+    return text
 
 
 PRIMITIVE = ".Bool | .Int | .Long | .Double | .Char | .Float | .Byte | .Short"
@@ -259,7 +251,7 @@ impl rt.Key for Type {"""),
     ("compiler/check/java.blood", "(types.Type.Q)", "(types.Type.is_mutable)"),
     ("compiler/check/subtype.blood", "(see types.Type.F)", "(see types.Type.may_be_mutable)"),
     ("compiler/check/subtype.blood", "(types.Type.Q)", "(types.Type.is_mutable)"),
-    ("compiler/check/operator.blood", "rt.load<u8>(c.argTypes(probe).addr(0)) == types.Kind.Nothing", "c.argTypes(probe).at(0).kind == .Nothing"),
+    ("compiler/check/operator.blood", "rt.load<u8>(c.argTypes(probe).addr(0)) == .Nothing", "c.argTypes(probe).at(0).kind == .Nothing"),
     ("compiler/check/typecheck.blood", "pub fn javaMappedKind(name: rt.Str) -> u8", "pub fn javaMappedKind(name: rt.Str) -> types.Kind"),
     ("compiler/check/metro_types.blood", "    kind: u8\n", "    kind: types.Kind\n"),
     ("compiler/check/metro_types.blood", ".Basic { number: t.kind }", ".Basic { number: t.kind.index().to_u8() }"),
@@ -281,8 +273,7 @@ def record(path, text):
         text = re.sub(r"(pub fn TypePtr\.(?:set_)?)([KNPDFCA])\(", lambda m: m.group(1) + FIELDS[m.group(2)] + "(", text)
         text = text.replace("fn TypePtr.kind(p: TypePtr) -> u8", "fn TypePtr.kind(p: TypePtr) -> types.Kind")
     if path == "compiler/types/const.blood":
-        text = re.sub(rf"(?m)^pub const ({'|'.join(KINDS)}): u8 = \d+\n", "", text)
-        text = re.sub(rf"(?<![\w.]){KIND}", r"types.Kind.\1", text)
+        text = variants("", re.sub(rf"(?m)^pub const ({'|'.join(ENUMS)}): u8 = \d+\n", "", text))
     # An accessor of a kind that a record holds.
     return re.sub(r"(fn \w+Ptr\.\w*kind\(p: \w+\) -> )u8( needs \{ [\w. ]+ \} \{ \w+\.(?:embedded|child)\()", r"\1types.Kind\2", text)
 

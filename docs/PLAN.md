@@ -100,7 +100,8 @@ go-ahead first.
    - [x] The checker's name tables. `pclaRefs` goes with the code that uses it.
    - [ ] The tables of the other packages. Those of `syntax` and `inline` are left
      until others are done with that code.
-   - [ ] The verifier's tables, which only tests use
+   - [x] The verifier's tables, which only tests use. `defaultOn` stays a variable, because the verifier sets it at
+     its start.
    - [ ] Error values
    - [ ] Objects that the compiler knows by identity, such as `types.IntType`
    - [ ] The lists of types that can be compared and hashed

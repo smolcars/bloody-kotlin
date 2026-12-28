@@ -283,10 +283,10 @@ that returns one. None has a fix planned yet.
   `close()` throws, the library's own `catch` and outer `finally` are skipped.
 - `null as T` with a `Comparable` for a reified `T` says "non-null type
   java.lang.Comparable" where JetBrains' says "kotlin.Comparable".
-- An object in an inline function keeps a `T` that isn't `reified` in its generic
-  superclass, `Base<T>`, where JetBrains' has the caller's type. So does a
-  `reified` one that is passed on through three modules, or in a lambda with a
-  class of its own. Only reflection sees it.
+- An object in an inline function keeps `T` in its generic superclass, `Base<T>`,
+  where JetBrains' has the caller's type, if `T` isn't `reified` and the object has
+  another class in its code. So does a `reified` one that is passed on through three
+  modules, or in a lambda with a class of its own. Only reflection sees it.
 - The other way around, an object has the caller's type for a `reified` `T` that
   only its members' signatures name, or that is really the `T` of the class
   around the inline function, where JetBrains' keeps `T`.

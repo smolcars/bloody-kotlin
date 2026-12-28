@@ -1,0 +1,285 @@
+namespace check
+
+/// The candidate that a call calls, or the type of the call if it is resolved, if only with an error.
+@derive(Copy)
+enum ChosenOrResolved {
+    Chosen(check.CandidatePtr),
+    Resolved(types.Type),
+}
+
+/// Resolves the call to one of the candidates that take its number of arguments.
+fn Resolution.infer(mut call: Resolution, fitting: arena.Row<check.Callee>) -> types.Type needs { arena.Memory } {
+    let c = call.c
+    let x = call.x
+    let candidates = arena.Row.zeros<check.CandidatePtr>(fitting.len())
+    for i in 0..fitting.len() { candidates.set(i, call.candidate(fitting.at(i))) }
+    for i in 0..x.get().Args.len() {
+        // A lambda for each candidate's T, not a function type, may take the receiver of the function type T is: id { s: Sample -> }.
+        let argument = x.get().Args.at(i)
+        if syntax.node(argument) is .Lambda(_) && !candidates.any_match({ candidate => !candidate.as_callee().argType(i, x.get().Args).IsParam() }) { c.markRecvParam(argument) }
+    }
+    if candidates.len() != 1 {
+        c.close_branches(x)
+    } else if call.sink.is_nil() {
+        c.keep_branches_open(x, call.want)
+    }
+    let unstable = c.argLambdaNarrows(x)
+    defer { if unstable.len() > 0 { c.endUnstable(x, unstable) } }
+    call.literal_want = c.callWant(x, call.want)
+    if candidates.len() != 1 { call.try_hints(candidates) }
+    let before = call.before_arguments()
+    defer { before.restore_wants(c) }
+    let found = call.argument_types(candidates, before, unstable)
+    let has_open_literals = found.literals.len() > 0 && candidates.len() != 1
+    if found.literals.len() > 0 { c.clCandidates(x, candidates, found.literals, has_open_literals) }
+    if found.names.len() > 0 && candidates.len() != 1 {
+        let names = rt.Ptr.new<arena.Row<i64>>(found.names)
+        let (kept, is_resolved) = c.csrCandidates(x, candidates, found.types, names)
+        if !is_resolved { return types.InvalidType }
+        candidates = kept
+        found.names = names.get()
+    }
+    if candidates.len() != 1 && found.literals.len() == 0 && found.names.len() == 0 {
+        let only = check.errorArgNonVararg(x, candidates, found.types)
+        if !only.is_nil() { candidates = arena.Row.of<check.CandidatePtr>([only]) }
+    }
+    if candidates.len() == 1 {
+        call.constrain_only(candidates.at(0), found)
+        return call.complete(candidates.at(0), true, has_open_literals, found, before)
+    }
+    match call.choose(candidates, has_open_literals, mut found, before) {
+        .Chosen(best) => call.complete(best, false, has_open_literals, found, before)
+        .Resolved(t) => t
+    }
+}
+
+/// Checks copies of the call as long as they show that an argument is misled by the type that it is checked with, see `triesHints`.
+priv fn Resolution.try_hints(call: Resolution, candidates: arena.Row<check.CandidatePtr>) needs { arena.Memory } {
+    let c = call.c
+    let all = call.candidates
+    let want = call.want
+    while c.triesHints(call.x, c.hintsAny(candidates, call.x.get().Args, call.literal_want), { copy => c.resolve1(copy, all, want, check.SystemPtr {}) }) {}
+}
+
+/// Relates the arguments to the parameters of a candidate that is the only one, whose errors are the call's.
+priv fn Resolution.constrain_only(call: Resolution, candidate: check.CandidatePtr, found: CheckedArguments) needs { arena.Memory } {
+    candidate.set_isolate(!check.delegateCall(call.x))
+    call.c.constrain(candidate, call.x, found.types, found.systems, false)
+    call.c.noFittingContext(call.x, candidate, call.without_context)
+}
+
+/// Resolves the call once more, as an argument was checked with a type that the chosen candidate doesn't take it as.
+priv fn Resolution.check_again(call: Resolution, before: BeforeArguments) -> types.Type needs { arena.Memory } {
+    let c = call.c
+    c.set_errs(c.get().diagnostics.errs.sub(0, before.errors))
+    c.get().state.r#scope.set_narrows(before.narrows)
+    before.restore_wants(c)
+    if check.checksEach(call.x.get().Args) { c.resolve1(call.x, call.candidates, call.want, call.sink) } else { types.InvalidType }
+}
+
+/// Chooses one of several candidates.
+priv fn Resolution.choose(call: Resolution, candidates: arena.Row<check.CandidatePtr>, has_open_literals: bool, mut found: CheckedArguments, before: BeforeArguments) -> ChosenOrResolved needs { arena.Memory } {
+    let c = call.c
+    let x = call.x
+    let args = x.get().Args
+    let given = found.types
+    for i in 0..given.len() {
+        if given.at(i).kind != .Invalid || syntax.node(args.at(i)) is .Lambda(_) || holds(found.names, i) || holds(found.literals, i) { continue }
+        return .Resolved(if c.misledBy(args, found.hints, false, { _ => check.noWant }) { call.check_again(before) } else { types.InvalidType })
+    }
+    let matching = call.matching(candidates, found)
+    // With EagerLambdaAnalysis, the lambdas' results drop the candidates they don't fit before the others are compared.
+    let eager = check.ElaResult {}
+    let is_eager = c.eagerLambdaAnalysis()
+    if is_eager {
+        eager = c.eagerLambdas(x, matching, !call.sink.is_nil() || c.get().checking.elaArg == x.as_node())
+        matching = check.elaPrefer(eager)
+    }
+    let best = call.best_of(matching, call.most_specific(matching), is_eager)
+    let is_ambiguous = best.is_nil() && matching.len() > 1
+    let wanted = call.literal_want.t
+    if !is_ambiguous && c.misledBy(args, found.hints, !best.is_nil() && c.get().diagnostics.errs.len() == before.errors, { i => best.litWant(i, given, wanted) }) { return .Resolved(call.check_again(before)) }
+    let hint = found.hints
+    while !hint.is_nil() {
+        if hint.get().used.get() { call.literal_want.use() }
+        hint = hint.get().next
+    }
+    if is_eager { c.elaSettle(x, eager, best) }
+    if best.is_nil() && matching.len() == 0 {
+        best = c.failedBest(candidates, x, given, found.systems)
+        if !best.is_nil() {
+            if has_open_literals { c.clRecheck(best, x) }
+            // As in kotlinc, the literals of an if have no expected type.
+            let _ = c.clBranchFallback(x, found.branches)
+            found.branches = arena.Row<i64> {}
+            call.constrain_only(best, found)
+        }
+    }
+    if best.is_nil() { .Resolved(call.report_no_choice(candidates, matching, found)) } else { .Chosen(best) }
+}
+
+priv fn holds(places: arena.Row<i64>, i: i64) -> bool needs { arena.Memory } { places.any_match({ place => place == i }) }
+
+/// The candidates that take the arguments.
+priv fn Resolution.matching(call: Resolution, candidates: arena.Row<check.CandidatePtr>, found: CheckedArguments) -> arena.Row<check.CandidatePtr> needs { arena.Memory } {
+    let c = call.c
+    let x = call.x
+    let args = x.get().Args
+    // Integer literals are Int unless no candidate takes them as Int, or one that takes them as a Long is more specific than the others: assertEquals(long, long) for assertEquals(1, aLong), not assertEquals(Object, Object).
+    let matching = c.applicable(candidates, x, found.types, found.systems, false)
+    let wide = c.applicable(candidates, x, found.types, found.systems, true)
+    // Nor does one make them Int that is used only if no other is, see `javaSAMParam`, or, as in K2, that takes an Int!, a Java Integer: foo(Integer) and foo(long) for foo(1) is ambiguous, neither being more specific.
+    let takes_wide = !matching.any_match({ candidate => !c.toJavaSAM(candidate, args) }) && wide.any_match({ candidate => !c.toJavaSAM(candidate, args) })
+    takes_wide = takes_wide || matching.len() == 0 || wide.len() > matching.len() && (wide.any_match({ candidate => c.mostSpecific(candidate, wide, args) }) || check.takes_literal_as_integer(check.callees_of(matching), check.callees_of(wide), args)) && !matching.any_match({ candidate => c.mostSpecific(candidate, wide, args) })
+    takes_wide = takes_wide || matching.any_match({ candidate => c.takesComparableLit(args, { i => candidate.get().params.at(i) }) })
+    if takes_wide { matching = wide }
+    matching = check.preferring(c.notPropRefs(x, matching), { candidate => check.has_modifier_for(x, candidate.get().callee.f) })
+    // In Kotlin, a reference that doesn't fit a candidate's parameter makes it inapplicable.
+    matching = check.preferring(matching, { candidate => c.refsFit(candidate, x) })
+    // One with @LowPriorityInOverloadResolution gives way before the most specific is chosen: foo(1) is foo(Any), not a foo(Int) that has it.
+    matching = check.preferring(matching, { candidate => !candidate.get().callee.f.get().LowPriority })
+    c.keeping_results(x, check.preferring(matching, { candidate => !c.toJavaSAM(candidate, args) }))
+}
+
+/// Those of the matching candidates that are more specific than the others, or as specific.
+priv fn Resolution.most_specific(call: Resolution, matching: arena.Row<check.CandidatePtr>) -> arena.Row<check.CandidatePtr> needs { arena.Memory } {
+    let c = call.c
+    let args = call.x.get().Args
+    let best = c.overriddenGiveWay(c.maximal(matching, args))
+    if best.len() > 1 { best = c.scopeMostSpecific(best, args) }
+    if best.len() > 1 {
+        let original = c.origSAMMaximal(best, args)
+        if original.len() == 1 { best = original }
+    }
+    if best.len() > 1 {
+        // As in K2, a candidate that takes its arguments without varargs or defaults, or one that isn't generic, is chosen before conversions to Kotlin fun interfaces are counted: bar(x: MyAction<String>) over bar(name: String = "", x: String.() -> Unit),
+        // bar(x: MyRunnable) over bar<T>(x: suspend () -> T).
+        let i = check.preferred(best.len(), { k => best.at(k).as_callee() })
+        if i >= 0 { best = best.sub(i, i + 1) } else { best = call.only_plain_of(best, best) }
+    }
+    // Of equally specific ones, which a conversion to a Kotlin fun interface makes (see `compares_functions`), those converting fewer arguments: foo(f: () -> Unit) for foo { }, not foo(r: KRunnable).
+    if best.len() > 1 { best = check.with_fewest(best, { candidate => candidate.conversions(args) }) }
+    // Generics are discriminated before SAM conversions: bar(x: MyRunnable) over bar<T>(x: suspend () -> T).
+    if best.len() == 0 { best = call.only_plain_of(matching, best) }
+    if best.len() != 1 {
+        // Then those that convert fewer are tried alone, though others are more specific: a(x: Any) for a(f) beside an a(x: K1) and an a(x: K2) of two fun interfaces.
+        let fewer = check.with_fewest(matching, { candidate => candidate.conversions(args) })
+        if fewer.len() < matching.len() {
+            let of_fewer = c.maximal(fewer, args)
+            if best.len() == 0 || of_fewer.len() == 1 { best = of_fewer }
+        }
+    }
+    if best.len() != 1 { best = call.only_plain_of(matching, best) }
+    if best.len() == 0 && c.get().pclaState.stubs.len() > 0 { call.only_without_vararg(matching) } else { best }
+}
+
+/// The only one that is the most specific if generic ones give way, or the others that were found.
+priv fn Resolution.only_plain_of(call: Resolution, matching: arena.Row<check.CandidatePtr>, otherwise: arena.Row<check.CandidatePtr>) -> arena.Row<check.CandidatePtr> needs { arena.Memory } {
+    let plain = call.c.nonGenericMaximal(matching, call.x.get().Args)
+    if plain.len() == 1 { plain } else { otherwise }
+}
+
+/// In a builder's lambda, a stub in the candidates' parameter types leaves none more specific than the others: the one candidate without a vararg is chosen, make(it: Iterable<T>) of B<T>'s two for make(listOf("a")). Candidates that differ in the parameters left
+/// to their defaults stay ambiguous, which the builder's other lambdas resolve (see `stubInference`): Entry(key: T, id: Any = key) and Entry(entry: Entry<T>) for an Entry(it) of a stub. So do those whose parameter types have no stub, as extensions' of their own
+/// type parameters: T1.fooExt(vararg T1) and fooExt(Inv<T2>).
+priv fn Resolution.only_without_vararg(call: Resolution, matching: arena.Row<check.CandidatePtr>) -> arena.Row<check.CandidatePtr> needs { arena.Memory } {
+    let c = call.c
+    let args = call.x.get().Args
+    let found: arena.Row<check.CandidatePtr> = arena.Row<check.CandidatePtr> {}
+    let has_stub = false
+    for candidate in matching.view() {
+        let callee = candidate.as_callee()
+        if !callee.usesVararg() { found.push(candidate) }
+        for i in 0..args.len() { has_stub = has_stub || c.hasStub(types.Subst_ApplyIn(callee.get().recv, callee.argType(i, args))) }
+    }
+    if found.len() == 1 && has_stub { found } else { arena.Row<check.CandidatePtr> {} }
+}
+
+/// The matching candidate that is chosen, or nil if there is none or it is ambiguous. `best` are the most specific ones.
+priv fn Resolution.best_of(call: Resolution, matching: arena.Row<check.CandidatePtr>, best: arena.Row<check.CandidatePtr>, is_eager: bool) -> check.CandidatePtr needs { arena.Memory } {
+    let c = call.c
+    let x = call.x
+    let i = check.preferred(best.len(), { k => best.at(k).as_callee() })
+    if i >= 0 { return best.at(i) }
+    if matching.len() < 2 { return check.CandidatePtr {} }
+    let by_shape = c.byRefShape(x, matching)
+    if !by_shape.is_nil() { return by_shape }
+    if best.len() == 0 {
+        let plain = c.nonGenericMaximalOf(matching, x.get().Args)
+        if plain.len() == 1 { return plain.at(0) }
+    }
+    if x == c.get().checking.refBody {
+        let by_result = c.byRefResult(matching)
+        if !by_result.is_nil() { return by_result }
+        let i = c.byRefWritten(matching.len(), { k => matching.at(k).as_callee() })
+        if i >= 0 { return matching.at(i) }
+    }
+    if is_eager { check.CandidatePtr {} } else { c.byLambdaResult(x, matching) }
+}
+
+/// Reports that no candidate takes the arguments, or that several of them do. Gives the type of the call.
+priv fn Resolution.report_no_choice(call: Resolution, candidates: arena.Row<check.CandidatePtr>, matching: arena.Row<check.CandidatePtr>, found: CheckedArguments) -> types.Type needs { arena.Memory } {
+    let c = call.c
+    let x = call.x
+    let at = x.get().exprBase.P
+    let name = call.name
+    let given = found.types
+    let shown = call.shown_arguments(found)
+    c.clOuterFailed(x, found.literals)
+    let is_uninferred = c.clBranchFallback(x, found.branches)
+    if c.finishUninformedPartials(found.systems) {
+        // K2 doesn't report a call none or several of whose candidates fit when an argument's type is an error, that of a generic call nothing infers: foo(emptyList()) of foo(Int) and foo(String).
+        if matching.len() > 0 { call.hide_ambiguity() }
+        return types.InvalidType
+    }
+    if matching.len() == 0 {
+        c.report(at, "NONE_APPLICABLE", "none of the ${candidates.len()} candidates for '${name.to_str()}' takes (${shown.to_str()})")
+        c.sharedArgMismatches(x, given, candidates.len(), { k => candidates.at(k).as_callee() }, { k, i => candidates.at(k).get().params.at(i) })
+        c.unresolvedRefsOf(x)
+        return types.InvalidType
+    }
+    if c.modifierInapplicable(x, matching.len(), { i => matching.at(i).get().callee.f }) { return types.InvalidType }
+    // kotlinc doesn't report the ambiguity of candidates that only the literals of an if, which nothing infers, could tell apart: f(if (c) [] else []) of f(Set<Int>) and f(String).
+    if is_uninferred { return types.InvalidType }
+    if c.finishCSRPartials(found.systems) {
+        // The candidates agree but for a simple name in a generic argument call, foo(id(X)) of foo(MyEnum1) and foo(MyEnum2): as in K2, the name resolves to nothing, not the call to several candidates.
+        c.set_hiddenAmbiguities(c.get().hiddenAmbiguities + 1)
+        return types.InvalidType
+    }
+    if c.refArgFailsAll(x, matching.len(), { k, i => matching.at(k).get().sys.apply(matching.at(k).get().params.at(i)) }) {
+        c.ambiguousLambdas(x)
+        return types.InvalidType
+    }
+    if c.dslImplicitCall(x) {
+        // On an implicit receiver a nearer one's DSL marker hides: K2's candidates are applicable only with that error, so none is, f(1) of A.f(Short) and A.f(Long) in a B's lambda in an A's.
+        c.report(at, "NONE_APPLICABLE", "none of the ${matching.len()} candidates for '${name.to_str()}' takes (${shown.to_str()})")
+        c.ambiguousLambdas(x)
+        return types.InvalidType
+    }
+    if c.finishImproperPartials(x, given, found.systems) {
+        // K2 completes an ambiguous call's generic arguments on their own and doesn't report the ambiguity when one of them is then an error: of what only its lambda's result would infer, f1(of({ LambdaCollection() })) of f1(LambdaCollection<Int>) and
+        // f1(LambdaCollection<String>), which reports of's and the lambda's call's variables uninferred (collectionLiterals/multipleOverloads/lambdaInCL.kt).
+        call.hide_ambiguity()
+        return types.InvalidType
+    }
+    c.report(at, "OVERLOAD_RESOLUTION_AMBIGUITY", "ambiguous call: ${matching.len()} candidates for '${name.to_str()}' take (${shown.to_str()})")
+    c.set_ambiguities(c.get().ambiguities + 1)
+    c.pclaAmbiguous(given)
+    c.ambiguousLambdas(x)
+    // K2's error type of an ambiguity, whose members are reported unresolved, see `reportedError`.
+    check.errorNotNull
+}
+
+priv fn Resolution.hide_ambiguity(call: Resolution) needs { arena.Memory } {
+    call.c.set_hiddenAmbiguities(call.c.get().hiddenAmbiguities + 1)
+    call.c.ambiguousLambdas(call.x)
+}
+
+/// The types of the arguments, for a message.
+priv fn Resolution.shown_arguments(call: Resolution, found: CheckedArguments) -> arena.Bytes needs { arena.Memory } {
+    let args = call.x.get().Args
+    let names = arena.Row.zeros<arena.Bytes>(args.len())
+    for i in 0..args.len() { names.set(i, if syntax.node(args.at(i)) is .Lambda(_) { arena.text("lambda") } else { found.types.at(i).String() }) }
+    for i in found.branches.view() { names.set(i, if syntax.node(args.at(i)) is .When(_) { arena.text("when") } else { arena.text("if") }) }
+    arena.Bytes.join(names, arena.text(", "))
+}

@@ -48,8 +48,6 @@ fun f() {
 }
 // CASE: assignment to a keyword selector
 // NAMES:
-// ONLY OURS: Main.kt:3:14: ASSIGNMENT_TYPE_MISMATCH
-// ONLY JETBRAINS: Main.kt:3:12: ASSIGNMENT_TYPE_MISMATCH
 object A
 fun f() {
     A.else = 42
@@ -197,10 +195,8 @@ class X {
 }
 // CASE: type arguments of a broken name
 // NAMES:
-// ONLY OURS: Main.kt:1:44: UNRESOLVED_REFERENCE
 // ONLY JETBRAINS: Main.kt:1:27: SYNTAX
 // ONLY JETBRAINS: Main.kt:1:27: SYNTAX
-// ONLY JETBRAINS: Main.kt:1:46: UNRESOLVED_REFERENCE
 val unwrapped = some.<cabc$Wrapper<out Any>::unwrap
 // CASE: empty parentheses in a when condition
 // NAMES:

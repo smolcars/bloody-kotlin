@@ -138,7 +138,7 @@ copied in and the solutions copied back, and a lambda is checked while its call
 is being solved.
 
 These trees keep the old rules alive, such as `ownLits` and `unhintLits` in
-`literals.blood`. `tests/cases/literals_beside_a_generic_call.kt` fails without
+`literal_retyping.blood`. `tests/cases/literals_beside_a_generic_call.kt` fails without
 them. They can go when calls and lambdas move over.
 
 ## Plan for builder inference
@@ -284,6 +284,7 @@ program shows the cause.
 | 4 | `.then(comparator(names(), { it.size }, { it.time }))` |
 | 4 | `item?.let { with(it) { session.onClick() } }` for an `onClick: Session.() -> Unit` |
 | 5 | `debounce { if (it.isEmpty()) 0 else 300 }`, which has `@OverloadResolutionByLambdaReturnType` |
+| 6 | `buildList { add(2L); val y = if (size == 1) put(1) else 3L }` for a `put(E): E` of a `MutableList<E>`: the `1` is a `Long` in kotlinc |
 
 ## Has to work before calls are connected
 

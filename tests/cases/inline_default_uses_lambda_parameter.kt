@@ -11,6 +11,15 @@ inline fun deep(crossinline block: () -> Int, noinline other: () -> Int = { list
 inline fun forwards(crossinline block: () -> Int) = lambda(block)
 inline fun wraps(crossinline block: () -> Int) = lambda({ block() + 1 })
 inline fun shadows(crossinline block: () -> Int, noinline other: (Int) -> Int = { block -> block + 1 }) = other(block())
+inline fun given(crossinline block: () -> Int, x: Int = lambda(block, { 7 })) = x
+inline fun givenOn(crossinline block: () -> Int, x: Int = lambda(block)) = x + block()
+inline fun givenTwice(crossinline block: () -> Int, noinline other: () -> Int = { lambda(block) + 1 }) = other()
+inline fun invokedInDefault(crossinline block: () -> Int, other: Get = object : Get { override fun get() = block.invoke() + 1 }) = other.get()
+inline fun invokedInBody(crossinline block: () -> Int): Get = object : Get {
+    fun block() = 100
+    val first = block.invoke()
+    override fun get() = first + block.invoke() + listOf(1).map { it + block.invoke() }[0]
+}
 
 class Member(val base: Int) {
     inline fun lambda(crossinline block: () -> Int, noinline other: () -> Int = { base + block() }) = other() + block()
@@ -28,5 +37,10 @@ fun main() {
     println(deep({ n + text.length }))
     println(forwards({ n + text.length }) + wraps { n })
     println(shadows({ n }))
+    println(given({ n }))
+    println(givenOn({ n + text.length }))
+    println(givenTwice({ n + text.length }))
+    println(invokedInDefault({ n + text.length }))
+    println(invokedInBody({ n + text.length }).get())
     println(Member(5).use())
 }

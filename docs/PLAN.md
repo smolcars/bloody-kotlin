@@ -668,8 +668,6 @@ that returns one. None has a fix planned yet.
 - `x += run { x = null; 1 }` for a `var x: List<Int>?` that isn't null before.
 - `x += 1L` in a loop, for a `var x: Any` that is known to be an Int.
 - `while (x != E.X) { x++ }` and then a `when (x)` with only `E.X`.
-- `if (x.o is String) x.o.length` for an open `o` of a friend module's enum class. With an
-  entry that overrides `o`, this throws a `ClassCastException` with JetBrains'.
 
 **Different class files, seen by reflection or from Java**
 

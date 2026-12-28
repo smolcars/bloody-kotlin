@@ -21,7 +21,7 @@ standard library in these locations.
   and `compiler/text`, including
   the Unicode range and case tables.
 - `rt/clock`, `rt/duration`, `rt/numbers`, `rt/arena/order.blood`,
-  `rt/paths`, `rt/shared`, `rt/arena/text.blood` and
+  `rt/paths`, `rt/arena/scan.blood`, `rt/shared`, `rt/arena/text.blood` and
   `rt/utf8.blood`.
 
 The runtime includes project changes. Each part retains its own terms.

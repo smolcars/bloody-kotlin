@@ -54,6 +54,7 @@ fun z5(b: B?) { b.length }
 
 // CASE: calls of functions in parentheses
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 fun h() { (fun(x: Int) = x)(); ({ x: Int -> x })() }
 fun i(f: (Int) -> Int, h: H) { (f)(); ((f))(); (h.f)(1); (((fun(x: Int) = x)))(); ({ x: Int -> x })(1, 2); { x: Int -> x }() }
 fun j() { val s: String = ({ x: Int -> x })(1); ({ x: Int -> x })(""); (({ x: Int -> x }))() }

@@ -179,6 +179,19 @@ priv fn CheckerPtr.subject_not_null(c: check.CheckerPtr, w: CheckedWhen) -> aren
 
 // Conditions.
 
+/// Tells the later branches that neither the subject nor the receivers of its safe calls are null. That goes first: what is known of the subject itself comes last, and stays.
+priv fn CheckerPtr.rule_out_null(c: check.CheckerPtr, mut w: CheckedWhen, mut found: BranchConditions) needs { arena.Memory } {
+    let not_null = c.subject_not_null(w)
+    w.later = joined_narrows(not_null, w.later)
+    found.put_first += not_null.len()
+}
+
+/// Splits those of `w.later` into the `known` ones that the branches before said, and what the conditions of `found` being false says: before those, and after them.
+priv fn BranchConditions.split_later(found: BranchConditions, w: CheckedWhen, known: i64) -> (arena.Row<check.Narrow>, arena.Row<check.Narrow>, arena.Row<check.Narrow>) needs { arena.Memory } {
+    let start = found.put_first
+    (w.later.sub(start, start + known).duplicate(), w.later.sub(0, start).duplicate(), w.later.from(start + known).duplicate())
+}
+
 /// What the conditions of a branch tell
 priv struct BranchConditions {
     branch: syntax.WhenBranchPtr
@@ -186,6 +199,8 @@ priv struct BranchConditions {
     if_true: arena.Row<check.Narrow> = arena.Row<check.Narrow> {}
     /// How many of them aren't true of null
     not_null: i64 = 0
+    /// How many smart casts they put at the start of those of the later branches
+    put_first: i64 = 0
 }
 
 /// Whether the branch can fail when its conditions hold, so that they cover nothing.
@@ -316,7 +331,10 @@ priv fn CheckerPtr.check_is_condition(c: check.CheckerPtr, mut w: CheckedWhen, m
         } else { w.later = joined_narrows(w.later, narrows) }
     }
     if is_nullable { return }
-    if condition.get().Is { found.not_null += 1 } else { w.later = joined_narrows(joined_narrows(c.subject_not_null(w), w.later), c.safeSubjectIs(w.x.get().Subject, target)) }
+    if condition.get().Is { found.not_null += 1 } else {
+        c.rule_out_null(mut w, mut found)
+        w.later = joined_narrows(w.later, c.safeSubjectIs(w.x.get().Subject, target))
+    }
 }
 
 /// Checks `in r` or `!in r`.
@@ -451,7 +469,7 @@ priv fn CheckerPtr.note_null_condition(c: check.CheckerPtr, mut w: CheckedWhen, 
         }
     }
     // Nor are `r` and `r.type` null after the `null ->` of `when (r?.type)`.
-    w.later = joined_narrows(c.subject_not_null(w), w.later)
+    c.rule_out_null(mut w, mut found)
     let here = c.subject_here(w)
     if !types.MayBeNull(here) { return }
     w.later = joined_narrows(w.later, c.subject_as(w, here.NonNull()))
@@ -594,8 +612,7 @@ priv fn CheckerPtr.is_disjoint_branch(c: check.CheckerPtr, x: syntax.WhenPtr, br
 priv fn CheckerPtr.check_guard(c: check.CheckerPtr, mut w: CheckedWhen, mut found: BranchConditions, known: i64) needs { arena.Memory } {
     let guard = found.branch.get().Guard
     let has_subject = !w.x.get().Subject.is_nil()
-    let condition_false = w.later.from(known).duplicate()
-    w.later = w.later.sub(0, known).duplicate()
+    let (before, first, last) = found.split_later(w, known)
     if !has_subject { c.refuse(syntax.node(guard).Pos(), checks.WhenProblem.GuardWithoutSubject.error(), []) }
     else if found.count > 1 { c.refuse(syntax.node(guard).Pos(), checks.WhenProblem.GuardOfSeveral.error(), []) }
     check.CheckerPtr.push(c)
@@ -608,32 +625,34 @@ priv fn CheckerPtr.check_guard(c: check.CheckerPtr, mut w: CheckedWhen, mut foun
     let end = c.end_of_right_side(guard)
     check.CheckerPtr.pop(c)
     found.if_true = c.narrows_after(arena.Row.of([guard]), found.if_true)
-    w.later = c.narrows_with_or_without(w.later, evaluated)
+    w.later = c.narrows_with_or_without(before, evaluated)
     c.add_narrows(evaluated)
-    if has_subject && found.count == 1 && condition_false.len() > 0 {
-        w.later = joined_narrows(w.later, if check.neverFalse(guard) { condition_false } else { c.eitherNarrows(condition_false, found.if_true, if_false) })
+    if has_subject && found.count == 1 {
+        w.later = if check.neverFalse(guard) { joined_narrows(joined_narrows(first, w.later), last) } else { joined_narrows(w.later, c.eitherNarrows(joined_narrows(first, last), found.if_true, if_false)) }
     }
     found.if_true = joined_narrows(found.if_true, c.narrows_at_end(end, if_true))
 }
 
 /// Takes into account what evaluating the conditions of a branch says of variables, which the scope has after the first `known`. The later branches learn what holds whether they all ran or
-/// not. Returns how many of `w.later` aren't about the conditions' results.
+/// not. Returns how many of `w.later` aren't about the conditions' results (see `split_later`).
 priv fn CheckerPtr.note_evaluated(c: check.CheckerPtr, mut w: CheckedWhen, mut found: BranchConditions, known: i64) -> i64 needs { arena.Memory } {
     // The later branches have it already if there's no subject (see `check_condition`).
     if w.x.get().Subject.is_nil() { return known }
-    let result = w.later.from(known).duplicate()
+    let (before, first, last) = found.split_later(w, known)
+    let code = arena.Row<syntax.Node> {}
     for i in 0..found.count {
         let x = check.condition_at(found.branch, i).get().X
-        if x.is_nil() { continue }
-        found.if_true = c.narrows_after(arena.Row.of([x]), found.if_true)
-        result = c.narrows_after(arena.Row.of([x]), result)
+        if !x.is_nil() { code.push(x) }
     }
+    found.if_true = c.narrows_after(code, found.if_true)
+    first = c.narrows_after(code, first)
+    found.put_first = first.len()
     let branch = c.get().state.r#scope
     let narrows = branch.narrows()
     branch.set_narrows(narrows.sub(0, known).duplicate())
-    let before = c.narrows_with_or_without(w.later.sub(0, known).duplicate(), narrows.from(known).duplicate())
+    before = c.narrows_with_or_without(before, narrows.from(known).duplicate())
     branch.set_narrows(narrows)
-    w.later = joined_narrows(before, result)
+    w.later = joined_narrows(joined_narrows(first, before), c.narrows_after(code, last))
     before.len()
 }
 

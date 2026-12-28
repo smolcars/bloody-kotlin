@@ -4,6 +4,7 @@ class Node(val value: Int, val next: Node?)
 class Box(var x: Int, var any: Any? = null) { fun f(i: Int) {}; fun g(a: Any) {} }
 interface B { fun b(): Boolean }
 fun two(a: String, b: Int) = true
+fun need(x: Any) {}
 fun later(f: () -> Unit): Boolean { f(); return true }
 inline fun now(f: () -> Unit): Boolean { f(); return true }
 class Counted(val value: Int, val next: Node?) { operator fun inc() = Counted(value + 1, null) }
@@ -99,6 +100,10 @@ fun variableAfterWhen(x: Any, first: String?) { var s = first; if (s == null) re
     println(s.length) }
 fun otherTypeAfterGuard(x: Any, first: Any?) { var s = first; if (s !is String) return; when (x) { is Int if run { s = 1; false } -> {}
     else -> println(s.length) } }
+fun nullAfterAssignment(x: Any?, c: Boolean, first: Int?) { var i = first; if (i == null) return; when (x) { if (c) { i = null; 5 } else 6 -> {}; null if c -> {}
+    else -> need(x) } }
+fun nullAfterOtherType(x: Any?, c: Boolean, first: Int?) { var i = first; if (i == null) return; when (x) { if (c) { i = null; 5 } else 6 -> {}; !is String if c -> {}
+    else -> need(x) } }
 fun stringAfterGuard(x: Any, first: String?) { var s = first; if (s == null) return; when (x) { is Int if run { s = "b"; false } -> {}
     else -> println(s.length) } }
 // The right side of `&&` and `||` runs before what follows, so what it assigns counts, and not what was said before.

@@ -390,6 +390,14 @@ that returns one. None has a fix planned yet.
   `KBase` is an alias of `Outer<String>`. Inside a class that extends
   `Outer<Integer>`, ours takes it as `Outer<Integer>.Inner`, so `val n: Int =
   read().get()` compiles and then throws a `ClassCastException`.
+- `internal inline fun use(b: () -> String) = log(b())` for a `log` that a
+  `private companion object : Logger()` inherits. A call from another file fails
+  with a `NoSuchMethodError`.
+- Two methods made by the compiler with the same signature, where JetBrains'
+  reports a "platform declaration clash". The class then can't be loaded:
+  `super<Aa>.n() + super<BB>.n()` in an `internal inline fun` (the names have the
+  same hash), and `C(n, f())` in one, for a
+  `class C(val n: Int = 0) { private constructor(a: Int, b: Int) : this(a + b) }`.
 
 **Crashes on invalid code**
 

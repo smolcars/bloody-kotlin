@@ -31,6 +31,18 @@ class Function {
     fun make(): Any = String()
 }
 
+class Numbered {
+    class String(val number: kotlin.Int)
+    fun make(): Any = String()
+}
+
+fun interface Action { fun run() }
+class Interface {
+    typealias Char = Action
+    fun make(): Any = Char(66)
+    fun run() = Char { println("run") }.run()
+}
+
 fun nothing(): Unit = Unit
 
 fun main() {
@@ -45,6 +57,9 @@ fun main() {
     println(Owner().make())
     println(Derived().make())
     println(Function().make())
+    println(Numbered().make())
+    println(Interface().make())
+    Interface().run()
     println(nothing())
     println(Any() == Any())
     val block: Boolean = { println("called") }

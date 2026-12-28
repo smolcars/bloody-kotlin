@@ -1,0 +1,268 @@
+/// The start of a composable that can skip its body: it finds out whether an
+/// argument changed, and asks the composer whether to run the body.
+namespace plugins.compose
+
+/// A parameter whose changes count: a receiver, a parameter, or the object of
+/// the function.
+pub struct Parameter {
+    pub stability: Stability
+    pub compared: Compared
+    pub is_function: bool
+    pub default: Default
+    pub is_used: bool
+    /// The key of the group in which its elements are compared.
+    pub vararg: Option<i32>
+}
+
+/// The default value of a parameter.
+@derive(Copy, Eq)
+pub enum Default {
+    None
+    /// `parameter` is its number among the parameters of the function. A static
+    /// value is always the same.
+    Value { parameter: u32, is_static: bool }
+}
+
+priv fn Default.is_static(d: Default) -> bool { d is .Value { is_static, .. } && is_static }
+
+/// A composable that can skip its body.
+pub struct Skippable {
+    pub parameters: Vec<Parameter>
+    /// It is a lambda, whose own object counts as one more argument. Whoever calls
+    /// it knows whether it is the same.
+    pub is_lambda: bool = false
+    /// The variables with what the caller says about the arguments.
+    pub changed: Vec<i64>
+    /// Copies of them, to which the function adds what it finds out.
+    pub dirty: Vec<i64> = []
+    /// The variables that say which arguments are omitted.
+    pub omitted: Vec<i64>
+    /// Whether the runtime library has `shouldExecute`.
+    pub should_execute: bool
+}
+
+/// Creates the variables of `Skippable.dirty`.
+pub fn copy_changed(changed: [i64]) -> Vec<Step> {
+    let s = Steps {}
+    for i in 0..changed.len() {
+        let dirty = s.number(numbered("$$dirty", i))
+        s.add([.Load(.At(changed[i])), .Store(dirty)])
+    }
+    std.mem.take(mut s.list)
+}
+
+/// Finds out what changed and skips the body if nothing did.
+pub fn Skippable.check(f: Skippable) -> Vec<Step> {
+    let s = Steps {}
+    for i in 0..f.parameters.len() {
+        let p = f.parameters[i]
+        if p.vararg is .None && p.is_used { f.check_parameter(mut s, i) }
+    }
+    for i in 0..f.parameters.len() {
+        if f.parameters[i].vararg is .Some(key) { f.check_elements(mut s, i, key) }
+    }
+    if f.should_execute {
+        s.add([.Composer])
+        f.push_differs(mut s)
+        s.add([.Load(.At(f.dirty[0])), .Int(1), .And, .Call(.ShouldExecute), .Jump { when: .Zero, to: .Skip }])
+    } else {
+        let run = s.label()
+        f.push_differs(mut s)
+        s.add([
+            .Jump { when: .NotZero, to: run },
+            .Composer, .Call(.Skipping), .Jump { when: .NotZero, to: .Skip },
+            .Place(run),
+        ])
+    }
+    std.mem.take(mut s.list)
+}
+
+/// Asks the composer about an argument if the caller doesn't know whether it changed.
+priv fn Skippable.check_parameter(f: Skippable, mut s: Steps, i: u64) {
+    let p = f.parameters[i]
+    let dirty: Local = .At(f.dirty[i / 10])
+    let done = s.label()
+    if p.default is .Value { parameter, is_static } && is_static {
+        let given = s.label()
+        s.omitted(f.omitted, parameter)
+        s.add([
+            .Jump { when: .Zero, to: given },
+            .Load(dirty), .Int(state_bits(STATIC, i)), .Or, .Store(dirty),
+            .Jump { when: .Always, to: done },
+            .Place(given),
+        ])
+    }
+    s.add([
+        .Load(.At(f.changed[i / 10])), .Int(state_bits(STATIC, i)), .And, .Jump { when: .NotZero, to: done },
+        .Load(dirty),
+    ])
+    let same = s.label()
+    let add = s.label()
+    if p.default is .Value { parameter, is_static } && !is_static {
+        // The default value is computed again, so that an omitted argument counts as the same.
+        s.omitted(f.omitted, parameter)
+        s.add([.Jump { when: .NotZero, to: same }])
+    }
+    f.push_changed(mut s, i, .Parameter(i.to_u32()))
+    s.add([
+        .Jump { when: .Zero, to: same },
+        .Int(state_bits(DIFFERENT, i)), .Jump { when: .Always, to: add },
+        .Place(same), .Int(state_bits(SAME, i)),
+        .Place(add), .Or, .Store(dirty),
+        .Place(done),
+    ])
+}
+
+/// Compares the number of the elements and each element, in a group for that number.
+priv fn Skippable.check_elements(f: Skippable, mut s: Steps, i: u64, key: i32) {
+    let p = f.parameters[i]
+    let parameter = i.to_u32()
+    let dirty: Local = .At(f.dirty[i / 10])
+    let skip = s.label()
+    if p.default is .Value { parameter, .. } {
+        s.omitted(f.omitted, parameter)
+        s.add([.Jump { when: .NotZero, to: skip }])
+    }
+    s.add([
+        .Composer, .Int(key), .Push(.Count(parameter)), .BoxInt, .Call(.StartMovableGroup),
+        .Load(dirty), .Composer, .Push(.Count(parameter)), .Call(.Changed),
+    ])
+    s.add_if_different(dirty, i)
+    let index = s.number("")
+    let top = s.label()
+    let end = s.label()
+    s.add([
+        .Int(0), .Store(index),
+        .Place(top), .Load(index), .Push(.Count(parameter)), .Jump { when: .AtLeast, to: end },
+        .Load(dirty),
+    ])
+    f.push_changed(mut s, i, .Element { parameter, at: index })
+    s.add_if_different(dirty, i)
+    s.add([
+        .Increment(index), .Jump { when: .Always, to: top },
+        .Place(end), .Drop(index),
+        .Composer, .Call(.EndMovableGroup),
+        .Load(dirty), .Int(state_bits(ALL, i)), .And, .Jump { when: .NotZero, to: skip },
+        .Load(dirty), .Int(state_bits(SAME, i)), .Or, .Store(dirty),
+        .Place(skip),
+    ])
+}
+
+/// Takes `dirty` and whether something changed, and says so in `dirty`.
+priv fn Steps.add_if_different(mut s: Steps, dirty: Local, i: u64) {
+    let same = s.label()
+    let add = s.label()
+    s.add([
+        .Jump { when: .Zero, to: same },
+        .Int(state_bits(DIFFERENT, i)), .Jump { when: .Always, to: add },
+        .Place(same), .Int(0),
+        .Place(add), .Or, .Store(dirty),
+    ])
+}
+
+/// Pushes whether the composer finds the argument changed. If only the caller
+/// knows whether its type is stable, `changed` says it.
+priv fn Skippable.push_changed(f: Skippable, mut s: Steps, i: u64, value: Pushed) {
+    let p = f.parameters[i]
+    if !p.stability.uncertain() {
+        s.add([.Composer, .Push(value), .Changed { value: p.compared, by_identity: p.is_function || !p.stability.known_stable() }])
+        return
+    }
+    let unstable = s.label()
+    let done = s.label()
+    s.add([
+        .Load(.At(f.changed[i / 10])), .Int(state_bits(UNSTABLE, i)), .And, .Jump { when: .NotZero, to: unstable },
+        .Composer, .Push(value), .Changed { value: p.compared, by_identity: p.is_function },
+        .Jump { when: .Always, to: done },
+        .Place(unstable), .Composer, .Push(value), .Changed { value: p.compared, by_identity: true },
+        .Place(done),
+    ])
+}
+
+/// Pushes whether an argument that the body uses changed, or something forces it to run.
+priv fn Skippable.push_differs(f: Skippable, mut s: Steps) {
+    let count = f.parameters.len() + (if f.is_lambda { 1 } else { 0 })
+    if count == 0 {
+        s.add([.Load(.At(f.dirty[0]))])
+        s.push_whether(.NotZero)
+        return
+    }
+    let yes = s.label()
+    let done = s.label()
+    let last = f.dirty.len() - 1
+    for k in 0..f.dirty.len() {
+        // The bits if all of them are the same.
+        let same = 0i32
+        for i in 10 * k..std.num.min(10 * k + 10, count) {
+            if i == f.parameters.len() || f.parameters[i].is_used { same |= state_bits(SAME, i) }
+        }
+        s.add([.Load(.At(f.dirty[k])), .Int(same | 1), .And])
+        let differs: When = if same == 0 { .NotZero } else { .NotEqual }
+        if same != 0 { s.add([.Int(same)]) }
+        if k < last { s.add([.Jump { when: differs, to: yes }]) } else { s.push_whether(differs) }
+    }
+    if last > 0 { s.add([.Jump { when: .Always, to: done }, .Place(yes), .Int(1), .Place(done)]) }
+}
+
+/// Computes the default values of omitted arguments. If one isn't always the same,
+/// they are in a group that a recomposition of only this function skips.
+pub fn Skippable.defaults(f: Skippable) -> Vec<Step> {
+    let s = Steps {}
+    let defaults = f.parameters.filter({ p => p.default != .None })
+    if defaults.is_empty() { return [] }
+    if defaults.all({ p => p.default.is_static() }) {
+        f.compute_defaults(mut s)
+        return std.mem.take(mut s.list)
+    }
+    let compute = s.label()
+    let done = s.label()
+    s.add([
+        .Composer, .Call(.StartDefaults),
+        .Load(.At(f.changed[0])), .Int(1), .And, .Jump { when: .Zero, to: compute },
+        .Composer, .Call(.DefaultsInvalid), .Jump { when: .NotZero, to: compute },
+        .Composer, .Call(.SkipToGroupEnd),
+    ])
+    for i in 0..f.parameters.len() {
+        if f.parameters[i].default is .Value { parameter, is_static } && !is_static {
+            let given = s.label()
+            s.omitted(f.omitted, parameter)
+            s.add([.Jump { when: .Zero, to: given }])
+            f.forget(mut s, i)
+            s.add([.Place(given)])
+        }
+    }
+    s.add([.Jump { when: .Always, to: done }, .Place(compute)])
+    f.compute_defaults(mut s)
+    s.add([.Place(done), .Composer, .Call(.EndDefaults)])
+    std.mem.take(mut s.list)
+}
+
+priv fn Skippable.compute_defaults(f: Skippable, mut s: Steps) {
+    for i in 0..f.parameters.len() {
+        if f.parameters[i].default is .Value { parameter, is_static } {
+            let given = s.label()
+            s.omitted(f.omitted, parameter)
+            s.add([.Jump { when: .Zero, to: given }, .Default(parameter)])
+            if !is_static { f.forget(mut s, i) }
+            s.add([.Place(given)])
+        }
+    }
+}
+
+/// Nobody knows whether the value of a parameter changed.
+priv fn Skippable.forget(f: Skippable, mut s: Steps, i: u64) {
+    let dirty: Local = .At(f.dirty[i / 10])
+    s.add([.Load(dirty), .Int(~state_bits(ALL, i)), .And, .Store(dirty)])
+}
+
+/// Computes the default values of omitted arguments of a function that always runs:
+/// of these parameters.
+pub fn defaults(masks: [i64], parameters: [u32]) -> Vec<Step> {
+    let s = Steps {}
+    for parameter in parameters {
+        let given = s.label()
+        s.omitted(masks, parameter)
+        s.add([.Jump { when: .Zero, to: given }, .Default(parameter), .Place(given)])
+    }
+    std.mem.take(mut s.list)
+}

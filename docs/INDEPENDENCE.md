@@ -13,7 +13,7 @@ remain in history.
 | Syntax, types, checking and lowering | [syntax](../compiler/syntax), [types](../compiler/types), [check](../compiler/check) and [lower](../compiler/lower) |
 | Rules about declarations and constants | [checks](../compiler/checks) has the rules that don't need the shared heap. [check](../compiler/check) describes the program to them and reports what they find. |
 | Type inference | [infer](../compiler/infer) replaces the inference in check step by step. Literals and branches use it. See its [design](INFERENCE.md). |
-| Compiler plugins | [plugins](../compiler/plugins) has a package for each plugin that is rewritten: Parcelize so far. A package gets plain descriptions of the classes and returns Kotlin code and errors. Files with the plugins' names in check and codegen describe the classes and use the result. |
+| Compiler plugins | [plugins](../compiler/plugins) has a package for each plugin that is rewritten: Parcelize and Compose so far. A package gets plain descriptions of the program. Parcelize returns Kotlin code and errors. Compose returns what to do and a list of steps, which codegen turns into instructions. Files with the plugins' names in check and codegen describe the program and use the result. |
 | JVM output | [codegen](../compiler/codegen), [classfile](../compiler/classfile) and [inline](../compiler/inline), which copies inline function bodies into their callers |
 | Libraries on the class path | [classpath](../compiler/classpath) indexes JARs and the JDK. [jvm](../compiler/jvm) reads the declarations of class files, and [classfile](../compiler/classfile) hands them to the packages that still use the shared heap. [metadata](../compiler/metadata) reads and writes Kotlin metadata, and [kmeta](../compiler/kmeta) hands it to the packages that still use the shared heap. [javasrc](../compiler/javasrc) reads Java source files. |
 | Language settings | [langfeat](../compiler/langfeat) lists language features and their versions. [mavenver](../compiler/mavenver) orders Maven versions. |
@@ -171,10 +171,10 @@ python3 tools/compare_generated.py --seed 2 --count 20000 --trees 4000 --base OL
 ```
 
 Run `blood lint` separately and inspect all warnings. To focus on a
-package, use a command such as `python3 tools/compare_packages.py cmd/kc`.
+package, use a command such as `python3 tools/compare_packages.py internal/inline`.
 Run `python3 tools/compare_packages.py filetree` to check directory
 traversal, wildcard expansion, links, copies, file handles, environment
-snapshots, JVM child processes, ZIP and zlib streams and JSON messages.
+snapshots, JVM child processes, ZIP and zlib streams.
 The full run includes these tests in addition to the 23 original packages.
 It also tests interop and sharding. A missing dependency that causes another skip fails the
 comparison. The [frozen results](../tests/baseline) hold each package

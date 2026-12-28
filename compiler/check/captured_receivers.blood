@@ -1,0 +1,239 @@
+/// The types that K2 captures for the `*` and `out` arguments of a receiver's type. Two reads of the same value share them: `a.set(0, a.get(0))` is right for an `Array<*>`.
+namespace check
+
+/// A type with type parameters of their own in the places of its `*` and `out` arguments.
+priv struct CapturedType {
+    t: types.Type
+    /// The new type parameters with their places
+    captures: Vec<(i64, types.TypeParamSymPtr)>
+}
+
+/// `t` with its `*` and `out` arguments captured. None if it has none.
+priv fn captured_type(t: types.Type) -> Option<CapturedType> needs { rt.Go } {
+    if t.kind != .Class || t.args.is_nil() { return .None }
+    let arguments = t.args.List().duplicate()
+    let captures: Vec<(i64, types.TypeParamSymPtr)> = []
+    for i in 0..arguments.len() {
+        let a = arguments.at(i)
+        if a.variance != .Star && a.variance != .Out { continue }
+        let p = types.TypeParamSymPtr.new_(types.TypeParamSym { Name: arena.Bytes.of("Captured(${a.String().to_str()})"), Var: .Invariant })
+        captures.push((i, p))
+        arguments.set(i, types.Arg { T: types.ParamType(p) })
+    }
+    if captures.is_empty() { .None } else { .Some(CapturedType { t: types.GenericType(t.class, arguments), captures: move captures }) }
+}
+
+/// `captured_type` with the bounds of the captures: the argument's type and the bounds of the class's type parameter. For `Impl<out I, F : Foo<Out<I>>>`, the second capture of an `Impl<*, *>` is a
+/// `Foo<Out<Captured(*)>>` of the first one.
+priv fn captured_with_bounds(t: types.Type) -> Option<CapturedType> needs { rt.Go } {
+    if t.kind != .Class || t.args.is_nil() || t.class.TypeParams().len() != t.args.Len() { return .None }
+    let captured = captured_type(t)?
+    let parameters = t.class.TypeParams()
+    let substitution = arena.Table.new<types.TypeParamSymPtr, types.Arg>()
+    for i in 0..parameters.len() { substitution.set(parameters.at(i), captured.t.args.Get(i)) }
+    for (i, p) in captured.captures {
+        let a = t.args.Get(i)
+        if a.variance == .Out { p.set_Bounds(p.Bounds().with(a.T)) }
+        for bound in parameters.at(i).Bounds().view() { p.set_Bounds(p.Bounds().with(types.Subst_Apply(substitution, bound))) }
+    }
+    .Some(move captured)
+}
+
+priv fn CapturedType.has_capture(captured: CapturedType, t: types.Type) -> bool needs { rt.Go } { t.IsParam() && captured.captures.any({ capture => capture.1 == t.Param() }) }
+
+/// Whether `t` is a type parameter that is an argument of the captured type.
+priv fn CapturedType.has_argument(captured: CapturedType, t: types.Type) -> bool needs { rt.Go } {
+    t.kind == .TypeParam && captured.t.args.List().any_match({ a => a.T.IsParam() && a.T.Param() == t.Param() })
+}
+
+/// The part of `t` in the place that the type parameter `p` has in `declared`, through invariant type arguments.
+pub fn typeAt(declared: types.Type, t: types.Type, p: types.TypeParamSymPtr) -> Option<types.Type> needs { rt.Go } {
+    if declared.IsParam() && declared.Param() == p { return .Some(t) }
+    if declared.kind != .Class || t.kind != .Class || declared.class != t.class || declared.args.is_nil() || t.args.is_nil() || declared.args.Len() != t.args.Len() { return .None }
+    for i in 0..declared.args.Len() {
+        let (a, b) = (declared.args.Get(i), t.args.Get(i))
+        if a.variance != .Invariant || b.variance != .Invariant { continue }
+        if typeAt(a.T, b.T, p) is .Some(found) { return .Some(found) }
+    }
+    .None
+}
+
+// The result of a call as a receiver
+
+/// What K2 expects for argument `i` of `x`, if the receiver of `x` is a call whose result has a captured type. In `mapper.get().bar(out)` with a `Mapper.Impl<*, *>` whose `get()` returns the
+/// type parameter F : Foo<Out<I>>, `bar` takes an `Out<Captured(*)>`, but the type of `get()` is known as `Foo<Out<*>>` here (see docs/unsupported.md). An argument that reads the same
+/// receiver has the same captures: `mapper.get().bar(mapper.get().arg)`.
+pub fn CheckerPtr.callRecvCapture(c: check.CheckerPtr, x: syntax.CallPtr, callee: check.CalleePtr, i: i64) -> Option<types.Type> needs { rt.Go } {
+    if callee.is_nil() || callee.f().is_nil() || callee.f().Owner().is_nil() || callee.f().Owner().TypeParams().len() == 0 || i >= x.Args().len() || !x.Ctor().is_nil() { return .None }
+    let argument = x.Args().at(i)
+    let p = callee.param(i)
+    if p.is_nil() || p.Vararg() || check.isSpread(argument) { return .None }
+    let .Member(called) = syntax.node(x.Fun()) else { return .None }
+    if called.Safe() { return .None }
+    let .Call(inner) = syntax.node(called.X()) else { return .None }
+    let f = inner.Sym()
+    if f.is_nil() || f.Owner().is_nil() || f.TypeParams().len() > 0 || !inner.Ctor().is_nil() { return .None }
+    let .Member(inner_called) = syntax.node(inner.Fun()) else { return .None }
+    let result = f.Ret()
+    if inner_called.Safe() || !result.IsParam() || result.is_nullable || result.is_platform || !f.Owner().TypeParams().any_match({ own => own == result.Param() }) { return .None }
+    let captured = captured_with_bounds(syntax.node(inner_called.X()).Type().NonNull())?
+    let (instance, is_instance) = c.asSuper(captured.t, f.Owner())
+    if !is_instance { return .None }
+    let receiver = check.classSubst(instance).get(result.Param()).T
+    if !captured.has_capture(receiver) { return .None }
+    let substitution = c.memberSubst(receiver, callee.f().Owner())
+    if substitution.is_nil() { return .None }
+    let want = types.Subst_ApplyIn(substitution, p.Type())
+    if !want.Has({ part => captured.has_capture(part) }) { return .None }
+    let read = first_variable(inner_called.X())
+    if !read.is_nil() && mentions_variable(argument, read) { .None } else { .Some(want) }
+}
+
+/// The variable that a chain of reads and calls starts with, `x` in `x.a.b()`. Nil if it starts with something else.
+priv fn first_variable(x: syntax.Node) -> types.VarSymPtr needs { rt.Go } {
+    match syntax.node(x) {
+        .Ident(name) => name.Sym()
+        .Member(member) => first_variable(member.X())
+        .Call(call) => first_variable(call.Fun())
+        .Index(element) => first_variable(element.X())
+        _ => types.VarSymPtr {}
+    }
+}
+
+priv fn mentions_variable(x: syntax.Node, v: types.VarSymPtr) -> bool needs { rt.Go } {
+    let is_found = false
+    syntax.Inspect(x, { n =>
+        if syntax.node(n) is .Ident(name) && name.Sym() == v { is_found = true }
+        !is_found
+    })
+    is_found
+}
+
+// Two reads of the same value
+
+/// A read of a member: the value it is read from, and the member's declared type and class.
+priv struct MemberRead {
+    receiver: syntax.Node
+    declared: types.Type
+    owner: types.ClassSymPtr
+}
+
+/// The type of what is read, if the receiver has the captured type.
+priv fn CheckerPtr.type_of_read(c: check.CheckerPtr, read: MemberRead, captured: CapturedType) -> types.Type needs { rt.Go } { types.Subst_Apply(c.memberSubst(captured.t, read.owner), read.declared) }
+
+priv fn is_type_parameter_or_flexible(t: types.Type) -> bool needs { rt.Go } { t.IsParam() && (!t.is_nullable || t.is_platform) }
+
+/// Whether argument `i` of the call `x` fits a parameter that a projection of the receiver's type makes a `Nothing`, because it reads the same projection of the same value: `a.set(0, a.get(0))`
+/// for an `Array<*>`.
+pub fn CheckerPtr.sameCaptureArg(c: check.CheckerPtr, x: syntax.CallPtr, callee: check.CalleePtr, i: i64) -> bool needs { rt.Go } {
+    if i >= x.Args().len() || callee.is_nil() || callee.f().is_nil() { return false }
+    let f = callee.f()
+    let p = callee.param(i)
+    if p.is_nil() || p.Vararg() { return false }
+    let declared = p.Type()
+    if declared.IsParam() && f.TypeParams().any_match({ own => own == declared.Param() }) { return c.shares_capture_with_argument(x, callee, i) }
+    if f.Owner().is_nil() || !is_type_parameter_or_flexible(declared) { return false }
+    let .Some((read, captured)) = c.read_of_same_receiver(x, i) else { return false }
+    if !is_type_parameter_or_flexible(read.declared) { return false }
+    let want = types.Subst_Apply(c.memberSubst(captured.t, f.Owner()), declared)
+    let got = c.type_of_read(read, captured)
+    captured.has_argument(want) && got.kind == .TypeParam && got.Param() == want.Param()
+}
+
+/// The same for a parameter whose type holds a captured type: `outer.set(outer.bar())` for an `Outer<out String>` with `fun bar(): Inner` and `fun set(inner: Inner)` of its inner class. `t` is the
+/// argument's type, and `want` that of the parameter without captures.
+pub fn CheckerPtr.sameCaptureTypeArg(c: check.CheckerPtr, x: syntax.CallPtr, callee: check.CalleePtr, i: i64, t: types.Type, want: types.Type) -> bool needs { rt.Go } {
+    if i >= x.Args().len() || callee.is_nil() || callee.f().is_nil() || callee.f().Owner().is_nil() { return false }
+    if !want.Has({ part => part.kind == .Nothing }) || c.subtype(t, want) { return false }
+    let p = callee.param(i)
+    if p.is_nil() || p.Vararg() || p.Type().IsParam() || !p.Type().HasParams() { return false }
+    let .Some((read, captured)) = c.read_of_same_receiver(x, i) else { return false }
+    if read.declared.IsParam() { return false }
+    let expected = types.Subst_Apply(c.memberSubst(captured.t, callee.f().Owner()), p.Type())
+    expected.Has({ part => captured.has_argument(part) }) && c.sameType(expected, c.type_of_read(read, captured))
+}
+
+/// Whether argument `i` of `x` fits a parameter of the function's own type parameter T, because another argument reads the same value and has the same capture for T. An example is
+/// `encodeToString(v.serializer, v.value)` for an `S<*>` with a `Foo<T>` and a T, and `fun <T> encodeToString(serializer: Foo<T>, value: T)`.
+priv fn CheckerPtr.shares_capture_with_argument(c: check.CheckerPtr, x: syntax.CallPtr, callee: check.CalleePtr, i: i64) -> bool needs { rt.Go } {
+    let own = callee.param(i).Type().Param()
+    let .Some(read) = member_read(x.Args().at(i)) else { return false }
+    if !is_type_parameter_or_flexible(read.declared) { return false }
+    let value = c.stable_value(read.receiver)
+    if value.is_nil() || check.isVar(value) && is_assigned_in(value, x.Args()) { return false }
+    let t = syntax.node(read.receiver).Type().NonNull()
+    let .Some(captured) = captured_type(t) else { return false }
+    let got = c.type_of_read(read, captured)
+    if !captured.has_argument(got) { return false }
+    for j in 0..x.Args().len() {
+        let p = callee.param(j)
+        if j == i || p.is_nil() { continue }
+        let .Some(other) = member_read(x.Args().at(j)) else { continue }
+        if c.stable_value(other.receiver) != value || !c.sameType(syntax.node(other.receiver).Type().NonNull(), t) { continue }
+        if typeAt(p.Type().NonNull(), c.type_of_read(other, captured).NonNull(), own) is .Some(found) && found.IsParam() && found.Param() == got.Param() { return true }
+    }
+    false
+}
+
+/// What argument `i` reads from the value that the member call `x` is on, and that value's captured type.
+priv fn CheckerPtr.read_of_same_receiver(c: check.CheckerPtr, x: syntax.CallPtr, i: i64) -> Option<(MemberRead, CapturedType)> needs { rt.Go } {
+    let .Member(called) = syntax.node(x.Fun()) else { return .None }
+    if called.Safe() { return .None }
+    let value = c.stable_value(called.X())
+    if value.is_nil() { return .None }
+    let read = member_read(x.Args().at(i))?
+    // A `var` may have another value once the argument is read.
+    if c.stable_value(read.receiver) != value || check.isVar(value) && is_assigned_in(value, x.Args().sub(0, i + 1)) { return .None }
+    let t = syntax.node(called.X()).Type().NonNull()
+    if !c.sameType(t, syntax.node(read.receiver).Type().NonNull()) { return .None }
+    .Some((read, captured_type(t)?))
+}
+
+/// The local, parameter or `this` that `x` is, whose captured type K2 uses again. Nil if it is something else.
+priv fn CheckerPtr.stable_value(c: check.CheckerPtr, x: syntax.Node) -> types.VarSymPtr needs { rt.Go } {
+    let is_stable = match syntax.node(x) {
+        .Ident(name) => name.Member().is_nil() && !name.Sym().is_nil() && (name.Sym().Kind() == .Local || name.Sym().Kind() == .Param)
+        .This(_) => true
+        _ => false
+    }
+    if is_stable { c.narrowSym(x) } else { types.VarSymPtr {} }
+}
+
+/// The member that `x` reads: a call, a property, an element `a[i]` or the constructor of an inner class.
+priv fn member_read(x: syntax.Node) -> Option<MemberRead> needs { rt.Go } {
+    match syntax.node(x) {
+        .Index(element) => if element.Call().is_nil() { .None } else { read_by_call(element.Call()) }
+        .Ident(name) => if name.Member().is_nil() { .None } else { read_of_property(name.Member()) }
+        .Call(call) => read_by_call(call)
+        .Member(member) => read_of_property(member)
+        _ => .None
+    }
+}
+
+priv fn read_of_property(member: syntax.MemberPtr) -> Option<MemberRead> needs { rt.Go } {
+    let p = member.Prop()
+    if member.Safe() || member.X().is_nil() || p.is_nil() || p.Owner().is_nil() { .None } else { .Some(MemberRead { receiver: member.X(), declared: p.Type(), owner: p.Owner() }) }
+}
+
+priv fn read_by_call(call: syntax.CallPtr) -> Option<MemberRead> needs { rt.Go } {
+    let .Member(called) = syntax.node(call.Fun()) else { return .None }
+    if called.Safe() || called.X().is_nil() { return .None }
+    // `outer.Inner()` is a member of the outer class that returns an Inner, whose type parameters are those of the outer class if it has none of its own.
+    let inner = call.Ctor()
+    if !inner.is_nil() && inner.Inner() && !inner.Outer().is_nil() {
+        return if inner.TypeParams().len() != inner.OuterParams() { .None } else { .Some(MemberRead { receiver: called.X(), declared: inner.This(), owner: inner.Outer() }) }
+    }
+    let f = call.Sym()
+    if f.is_nil() || f.Owner().is_nil() { .None } else { .Some(MemberRead { receiver: called.X(), declared: f.Ret(), owner: f.Owner() }) }
+}
+
+priv fn is_assigned_in(v: types.VarSymPtr, code: arena.Row<syntax.Node>) -> bool needs { rt.Go } {
+    let is_found = false
+    for x in code.view() {
+        syntax.Inspect(x, { n =>
+            if syntax.node(n) is .Assign(assignment) && syntax.node(assignment.Target()) is .Ident(name) && name.Sym() == v { is_found = true }
+            !is_found
+        })
+    }
+    is_found
+}

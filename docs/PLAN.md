@@ -339,7 +339,7 @@ for the new one.
 | 3 | `warn_staticlhs`, `warn_lhsargs` | yes |
 | 4 | `intersect`, `warn_emptyinter` | yes, but for what the inference uses |
 | 5 | `delegatewant`, `resolvemisc` | yes |
-| 6 | `argmap`, `errorrecv`, `samecapt`, `javaclass` | |
+| 6 | `argmap`, `errorrecv`, `samecapt` | yes |
 | 7 | `pipeline`, `readiness`, `bodies`, `api` | |
 | 8 | `branches` | |
 

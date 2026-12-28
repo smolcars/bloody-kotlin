@@ -30,7 +30,7 @@ kind of branch and number literal has rules of its own. The work now goes in
 this order:
 
 1. [x] **Safety net.** CI runs the checks, Kotlin conformance, the small
-   programs, the package tests and 3,030 generated programs on every pull
+   programs, the native tests and 3,030 generated programs on every pull
    request. `tools/check.py` runs the whole check before a merge.
 2. [ ] **Native inference on K2's design.** Rebuild type inference in native
    Blood, following JetBrains' K2: `if`, `when`, `try` and `?:` are ordinary
@@ -95,7 +95,7 @@ each part has one owner:
 | --- | ---: | --- |
 | Runtime: `rt`, `parallel`, the server | 12,500 | Now. Its first step also removes 20,000 lines of bookkeeping from the other packages. |
 | Library packages: the small ones, `classfile`, `classpath`, `javasrc`, `types`, `driver`, `cmd` | 53,000 | Now, from the leaves up |
-| Test tools: `bench/inference`, `harness`, `classfile_test` | 5,000 | Now, after a shared proof in CI |
+| Test tools: `bench/inference`, `harness`, `classfile_test` | 5,000 | Done |
 | Syntax tree: `syntax`, `psi`, `lower` | 28,000 | After the switch to one parser |
 | Checks of declarations in `check` | 47,000 | After the open fixes |
 | Inference and calls in `check` | most of the rest | After the switch of literals and branches |
@@ -834,7 +834,7 @@ run them again and never use their results to tune the compiler.
 
 Run focused tests during development. Before shipping a change to shared
 compiler behavior, run everything in the [verification guide](INDEPENDENCE.md#verification):
-native tests, workspace check, lint, both builds, all 23 packages, the
+native tests, workspace check, lint, the build, the
 eight Kotlin reports, the [small programs](../tests/cases) and the
 [server checks](RUNTIME.md#server-checks). Then build the
 [nine apps](APPS.md) and compare each test with the
@@ -854,9 +854,8 @@ enough.
 
 The [Linux workflow](../.github/workflows/ci.yml) runs the native tests, the
 workspace check and the Python tests on every pull request and on `main`. It
-also builds the compiler and its test runner and compares all 19,348 of
-JetBrains' cases, the small programs, the generated ones and the package
-tests with their baselines. A changed row fails the check, better or worse. Changes to
+also builds the compiler and compares all 19,348 of JetBrains' cases, the
+small programs and the generated ones with their baselines. A changed row fails the check, better or worse. Changes to
 documentation alone don't start it.
 
 A run takes three and a half minutes (eleven runner minutes) when the binaries

@@ -8,7 +8,8 @@ import subprocess
 ROOT = Path(__file__).resolve().parents[2]
 HOOK = ROOT / "tools/apps/use-kc.init.gradle.kts"
 COMPILER = "bloody-kotlin"
-VERIFIER = "verify-kotlin"
+BASELINE = ROOT / "tests/baseline"
+FIXTURES = ROOT / "tests/fixtures"
 LTO_MODES = ("thin", "off")
 
 
@@ -23,16 +24,12 @@ def digest(file):
     return hashlib.sha256(file.read_bytes()).hexdigest()
 
 
-def sources(root, target):
-    """Map paths in the build to their originals. Only the entry point differs."""
-    if target not in (COMPILER, VERIFIER):
-        raise ValueError("Unknown Blood target")
+def sources(root):
+    """Map paths in the build to their originals."""
     files = {Path("workspace.blood"): root / "workspace.blood"}
     for folder in ("compiler", "rt"):
         for file in (root / folder).rglob("*.blood"):
             files[file.relative_to(root)] = file
-    if target == VERIFIER:
-        files[Path("compiler/entry.blood")] = root / "tools/verification/entry.blood"
     for path, file in files.items():
         if not file.is_file() or file.resolve() != file:
             raise ValueError(f"Expected a regular source file for {path}")
@@ -51,7 +48,7 @@ def inputs(target, lto=None):
     version = subprocess.check_output(["blood", "--version"], text=True).strip()
     if not version.startswith("blood 0.0.25 "):
         raise ValueError("Use Blood 0.0.25")
-    return dict(target=target, blood=version, sources=fingerprint(sources(ROOT, target)),
+    return dict(target=target, blood=version, sources=fingerprint(sources(ROOT)),
                 builder=digest(ROOT / "tools/build_blood.py"), hook=digest(HOOK), lto=lto_mode(lto))
 
 
@@ -74,6 +71,21 @@ def workspace():
     if not any(folder.is_mount() and folder.parent != folder for folder in work.parents):
         raise ValueError("Work folder must be on a mounted external volume")
     return work
+
+
+def test_environment(work):
+    """The environment of a check, with its files on the work volume."""
+    # A case-sensitive test volume may be mounted through a link inside
+    # the work folder. Reject paths outside it and links to the root disk.
+    tmp = Path(os.environ.get("TMPDIR") or work / "tmp")
+    real = tmp.resolve(strict=True)
+    nested_mount = any(p != work and p.is_relative_to(work) and p.is_symlink()
+                       and p.resolve().is_mount() and p.resolve().parent != p.resolve()
+                       and real.is_relative_to(p.resolve()) for p in tmp.parents)
+    if (not tmp.is_relative_to(work) or ".." in tmp.parts or not real.is_dir()
+            or not (real.is_relative_to(work) or nested_mount)):
+        raise ValueError("Test temporary folder must be on the work volume")
+    return dict(os.environ, TMPDIR=str(tmp), TMP=str(tmp), TEMP=str(tmp), HOME=str(work / "home"))
 
 
 def isolate(work):

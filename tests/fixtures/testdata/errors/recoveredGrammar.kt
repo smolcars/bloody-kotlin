@@ -1,5 +1,5 @@
 // Code kotlinc's grammar accepts and its FIR builder or checkers reject
-// under names of their own, which kc's parser rejects: the file is
+// under names of their own, which the lowering refuses: the file is
 // recovered from psi's tree, and the code is kept, as FIR keeps it.
 
 class C<T> {

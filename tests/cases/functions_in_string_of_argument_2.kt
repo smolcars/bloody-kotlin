@@ -1,4 +1,4 @@
-// functions_in_string_of_argument.kt for the second parser: the type arguments of `Unit` make the compiler use it.
+// functions_in_string_of_argument.kt with type arguments of `Unit`, which the old parser couldn't read.
 fun take(block: () -> String) = block()
 
 fun main() {

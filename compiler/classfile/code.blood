@@ -1,171 +1,205 @@
 /// Builds a method's code instruction by instruction, and follows the types of the values in
 /// its locals and on its stack.
-/// shortcut: on the shared heap's lists, until codegen owns native code.
 namespace classfile
 
+/// The code of a method so far.
+@derive(Copy)
+pub struct Code {
+    /// The constants of its class.
+    pool: arena.Ref<ConstantPool>
+    class: arena.Bytes
+    name: arena.Bytes
+    descriptor: arena.Bytes
+    has_this: bool
+    /// Whether the names of locals get the numbers of their scopes.
+    inline_scopes: bool = false
+
+    bytes: arena.Row<u8> = arena.Row {}
+    /// Whether the next instruction can be reached. Those that can't are left out.
+    reachable: bool = true
+    /// What is wrong with the code: the first problem.
+    problem: Option<arena.Bytes> = .None
+
+    /// The types of the values on the stack, how many slots they take, and the most that they took.
+    stack: arena.Row<Type> = arena.Row {}
+    depth: u64 = 0
+    max_depth: u64 = 0
+
+    /// The declared types of the locals, by slot, and the descriptors that they were added with.
+    /// The first ones are `this` and the parameters.
+    locals: arena.Row<Type> = arena.Row {}
+    descriptors: arena.Row<arena.Bytes> = arena.Row {}
+    slots: u64 = 0
+    parameter_slots: u64 = 0
+    /// The locals that have a value.
+    assigned: Slots = Slots {}
+    /// What a method's first frame is compared with.
+    entry: arena.Row<Type> = arena.Row {}
+    /// Whether the constructor hasn't called its superclass's, and the locals besides 0 that have `this` then.
+    uninitialized: bool = false
+    copies_of_this: arena.Row<u64> = arena.Row {}
+
+    placed: arena.Row<Label> = arena.Row {}
+    jumps: arena.Row<Branch> = arena.Row {}
+    /// Whether a jump is too far for its instruction.
+    too_far: bool = false
+    handlers: arena.Row<ExceptionHandler> = arena.Row {}
+
+    lines: arena.Row<LineStart> = arena.Row {}
+    names: arena.Row<LocalName> = arena.Row {}
+    /// How many names there were when each open scope started.
+    scopes: arena.Row<u64> = arena.Row {}
+
+    /// What `live_at` needs, if the code records it, and what it found.
+    traced: bool = false
+    trace: arena.Row<TraceStep> = arena.Row {}
+    live: arena.Row<u64> = arena.Row {}
+    live_words: u64 = 0
+    /// The temporary locals that aren't read again.
+    retired: Slots = Slots {}
+}
+
 /// Starts the code of a method. `this`, unless it's static, and the parameters have values.
-fn newCode(pool: PoolPtr, class: rt.Str, access: u16, name: rt.Str, desc: rt.Str) -> CodePtr needs { rt.Go } {
+pub fn Code.start(pool: arena.Ref<ConstantPool>, class: arena.Bytes, access: u16, name: arena.Bytes, descriptor: arena.Bytes) -> Code needs { arena.Memory } {
     let has_this = access & 8 == 0
-    let constructor = has_this && name.is("<init>")
-    let c = CodePtr.new_(Code { pool: pool, class: class, name: name, desc: desc, reachable: true, hasThis: has_this, uninitThis: constructor })
-    c.set_locals(rt.Slice.make<Vtype>(0, 8))
-    c.set_stack(rt.Slice.make<Vtype>(0, 4))
-    if has_this { c.add_local(if constructor { Vtype { tag: UNINITIALIZED_THIS } } else { ObjectType(class) }) }
-    let types = DescParams(desc)
-    for i in 0..types.len() { c.add_local(typeOf(types.at(i))) }
-    c.set_params(c.locals().len())
-    for slot in 0..c.params() { c.set_assigned(with_bit(c.assigned(), slot)) }
-    c.set_entry(listed(c.locals_of(c.assigned(), c.uninitThis())))
+    let constructor = has_this && name.view() == b"<init>"
+    let c = Code { pool: pool, class: class, name: name, descriptor: descriptor, has_this: has_this, uninitialized: constructor }
+    if has_this { c.declare(if constructor { .UninitializedThis } else { .Object(class) }) }
+    let start = 1u64
+    while jvm.parameter_end(descriptor.view(), start) is .Some(end) {
+        c.declare(Type.of(descriptor.part(start, end)))
+        start = end
+    }
+    c.parameter_slots = c.locals.len()
+    for slot in 0..c.parameter_slots { c.assigned.add(slot) }
+    c.entry = arena.Row.of(c.locals_of(c.assigned, c.uninitialized))
     c
 }
 
-priv fn CodePtr.add_local(c: CodePtr, t: Vtype) needs { rt.Go } {
-    c.set_locals(c.locals().push(t))
-    if t.size() == 2 { c.set_locals(c.locals().push(Vtype {})) }
+priv fn Code.declare(mut c: Code, t: Type) needs { arena.Memory } {
+    c.locals.push(t)
+    if t.size() == 2 { c.locals.push(Type.Top) }
 }
-
-/// The method's name.
-pub fn CodePtr.Name(c: CodePtr) -> rt.Str needs { rt.Go } { c.name() }
-
-/// The method's descriptor.
-pub fn CodePtr.Desc(c: CodePtr) -> rt.Str needs { rt.Go } { c.desc() }
-
-/// The name of the method's class.
-pub fn CodePtr.Class(c: CodePtr) -> rt.Str needs { rt.Go } { c.class() }
-
-pub fn CodePtr.Pool(c: CodePtr) -> PoolPtr needs { rt.Go } { c.pool() }
 
 /// The offset of the next instruction.
-pub fn CodePtr.Pos(c: CodePtr) -> i64 needs { rt.Go } { c.r#buf().len() }
+pub fn Code.position(c: Code) -> u64 { c.bytes.len() }
 
-/// Whether the next instruction can be reached. Those that can't are left out.
-pub fn CodePtr.Reachable(c: CodePtr) -> bool needs { rt.Go } { c.reachable() }
-
-/// Finishes the code, and gives what is wrong with it: the first problem, if there is one.
-pub fn CodePtr.Err(c: CodePtr) -> rt.Iface needs { rt.Go } {
-    if !c.err().is_nil() { return c.err() }
-    if c.reachable() { return failures.message(rt.text("code falls off the end of the method")) }
-    if c.resize() && c.Pos() <= MAX_CODE {
+/// Finishes the code, and gives what is wrong with it.
+pub fn Code.finish(mut c: Code) -> Option<arena.Bytes> needs { arena.Memory } {
+    if c.problem.is_some() { return c.problem }
+    if c.reachable { return .Some(arena.Bytes.lasting("code falls off the end of the method")) }
+    if c.too_far && c.position() <= MAX_CODE {
         let problem = c.widen()
-        if !problem.is_nil() { return problem }
+        if problem.is_some() { return problem }
     }
-    if c.Pos() > MAX_CODE { failures.message(rt.text("method too large")) } else { rt.Iface {} }
+    if c.position() > MAX_CODE { .Some(arena.Bytes.lasting("method too large")) } else { .None }
 }
 
-priv const MAX_CODE: i64 = 65535
+priv const MAX_CODE: u64 = 65535
 
-/// Keeps a problem. Err gives the first one.
-fn CodePtr.problem(c: CodePtr, text: rt.Str) needs { rt.Go } { if c.err().is_nil() { c.set_err(failures.message(text)) } }
+/// Keeps a problem, if it's the first one.
+fn Code.report(mut c: Code, parts: [[u8]]) needs { arena.Memory } { if c.problem.is_none() { c.problem = .Some(joined(parts)) } }
 
-/// The problem of an instruction that isn't what a function is for.
-fn CodePtr.wrong_opcode(c: CodePtr, format: rt.Str, op: u8) needs { rt.Go } {
-    c.problem(display.format(format, rt.slice_of<rt.Iface>([rt.Iface { t: typeid.T_uint8, d: op.to_u64() }])))
-}
-
-/// Adds a local for values with a descriptor, and gives its slot. `this` and the parameters
-/// are the first ones. A Unit value takes no slot.
-pub fn CodePtr.AllocLocal(c: CodePtr, desc: rt.Str) -> i64 needs { rt.Go } {
-    let slot = c.maxLocals()
-    if desc.is("V") { return slot }
-    let t = typeOf(desc)
-    if t.tag == OBJECT { t.name = c.visible(t.name) }
+/// Adds a local for values with a descriptor, whose type is `t`, and gives its slot. `this` and
+/// the parameters are the first ones. A Unit value takes no slot.
+pub fn Code.add_local(mut c: Code, descriptor: arena.Bytes, t: Type) -> u64 needs { arena.Memory } {
+    let slot = c.slots
+    if descriptor.view() == b"V" { return slot }
     let end = slot + t.size()
-    while c.descs().len() < end { c.set_descs(c.descs().push(rt.Str {})) }
-    c.descs().set(slot, desc)
-    c.set_maxLocals(end)
-    if slot >= c.params() { c.add_local(t) } else if end > c.params() || c.locals().at(slot).size() != t.size() {
-        c.problem(rt.Str.of("local $slot (").concat(desc).concat(rt.text(") does not match the parameters")))
+    while c.descriptors.len() < end { c.descriptors.push(arena.Bytes {}) }
+    c.descriptors.set(slot, descriptor)
+    c.slots = end
+    if slot >= c.parameter_slots { c.declare(t) } else if end > c.parameter_slots || c.locals.at(slot).size() != t.size() {
+        let start = "local $slot ("
+        c.report([start, descriptor.view(), b") does not match the parameters"])
     }
     slot
 }
 
 /// The descriptor that a local was added with, or "".
-pub fn CodePtr.LocalDesc(c: CodePtr, slot: i64) -> rt.Str needs { rt.Go } { if slot < c.descs().len() { c.descs().at(slot) } else { rt.Str {} } }
+pub fn Code.descriptor_of(c: Code, slot: u64) -> arena.Bytes needs { arena.Memory } { if slot < c.descriptors.len() { c.descriptors.at(slot) } else { arena.Bytes {} } }
 
-/// The locals that have a value.
-pub fn CodePtr.Assigned(c: CodePtr) -> rt.Slice<i64> needs { rt.Go } {
-    let slots = rt.Slice.nil<i64>()
-    for slot in 0..c.locals().len() { if bitset_has(c.assigned(), slot) { slots = slots.push(slot) } }
-    slots
+/// A type as the code can name it: java/lang/Object for a class that is hidden from it, also as
+/// the element of an array.
+pub fn Type.visible(t: Type, hidden: [u8] -> bool) -> Type needs { arena.Memory } {
+    let .Object(name) = t else { return t }
+    .Object(visible(name, hidden))
 }
 
-/// A class or an array as the code can name it: java/lang/Object for a class that is hidden
-/// from it.
-fn CodePtr.visible(c: CodePtr, class: rt.Str) -> rt.Str needs { rt.Go } {
-    if c.hidden().is_nil() { return class }
-    let dimensions = 0i64
-    while dimensions < class.len() && class.at(dimensions) == '[' { dimensions += 1 }
-    let name = class.from(dimensions)
-    if dimensions > 0 {
-        if name.len() < 2 || name.at(0) != 'L' { return class }
-        name = name.sub(1, name.len() - 1)
-    }
-    if !gen.call_Str__bool(c.hidden(), name) { return class }
-    if dimensions == 0 { rt.text("java/lang/Object") } else { class.sub(0, dimensions).concat(rt.text("Ljava/lang/Object;")) }
+/// The same for a class's name or an array's descriptor.
+pub fn visible(name: arena.Bytes, hidden: [u8] -> bool) -> arena.Bytes needs { arena.Memory } {
+    let text = name.view()
+    let dimensions = 0u64
+    while dimensions < text.len() && text[dimensions] == '[' { dimensions += 1 }
+    if dimensions == 0 { return if hidden(text) { arena.Bytes.lasting("java/lang/Object") } else { name } }
+    if text.len() < dimensions + 2 || text[dimensions] != 'L' || !hidden(text[dimensions + 1..text.len() - 1]) { return name }
+    joined([text[0..dimensions], b"Ljava/lang/Object;"])
 }
-
-/// The types of the values on the stack, the top last.
-pub fn CodePtr.Stack(c: CodePtr) -> rt.Slice<Vtype> needs { rt.Go } { c.stack().duplicate() }
-
-/// How many values are on the stack.
-pub fn CodePtr.Depth(c: CodePtr) -> i64 needs { rt.Go } { c.stack().len() }
 
 /// The type of the value on top of the stack.
-pub fn CodePtr.StackTop(c: CodePtr) -> Vtype needs { rt.Go } {
-    let count = c.stack().len()
+pub fn Code.top(mut c: Code) -> Type needs { arena.Memory } {
+    let count = c.stack.len()
     if count == 0 {
         c.underflow()
-        return Vtype {}
+        return .Top
     }
-    c.stack().at(count - 1)
+    c.stack.at(count - 1)
 }
 
-fn CodePtr.push(c: CodePtr, t: Vtype) needs { rt.Go } {
-    c.set_stack(c.stack().push(t))
-    c.set_depth(c.depth() + t.size())
-    c.set_max(std.num.max(c.max(), c.depth()))
+fn Code.push(mut c: Code, t: Type) needs { arena.Memory } {
+    c.stack.push(t)
+    c.deepen(c.depth + t.size())
 }
 
-fn CodePtr.pop(c: CodePtr) -> Vtype needs { rt.Go } {
-    let t = c.StackTop()
-    let count = c.stack().len()
+/// The difference, but not less than 0, as wrong code can count fewer slots than its values take.
+fn less(depth: u64, by: u64) -> u64 { std.num.max(depth, by) - by }
+
+/// Says how many slots the stack takes now.
+fn Code.deepen(mut c: Code, depth: u64) {
+    c.depth = depth
+    c.max_depth = std.num.max(c.max_depth, depth)
+}
+
+fn Code.pop(mut c: Code) -> Type needs { arena.Memory } {
+    let t = c.top()
+    let count = c.stack.len()
     if count > 0 {
-        c.set_stack(c.stack().sub(0, count - 1))
-        c.set_depth(c.depth() - t.size())
+        c.stack.truncate(count - 1)
+        c.depth = less(c.depth, t.size())
     }
     t
 }
 
-fn CodePtr.popN(c: CodePtr, count: i64) needs { rt.Go } { for _ in 0..count { let _ = c.pop() } }
+fn Code.pop_values(mut c: Code, count: u64) needs { arena.Memory } { for _ in 0..count { let _ = c.pop() } }
 
-fn CodePtr.underflow(c: CodePtr) needs { rt.Go } { c.problem(rt.Str.of("operand stack underflow at offset ${c.Pos()}")) }
+fn Code.underflow(mut c: Code) needs { arena.Memory } { c.report(["operand stack underflow at offset ${c.position()}"]) }
 
 /// Takes back the instructions from an offset on, up to the end: a checkcast and the unboxing
 /// behind it. The value on top of the stack gets the type that it had before them. The labels
 /// of these instructions, the last of those that were placed before, and their jumps go too.
 /// Gives false, and changes nothing, if something else refers to an offset behind the first
 /// one.
-pub fn CodePtr.Uncast(c: CodePtr, at: i64, end: i64, top: Vtype, labels: i64) -> bool needs { rt.Go } {
-    let placed = c.placed().len()
-    let last = c.stack().len() - 1
-    if !c.reachable() || at >= end || c.Pos() != end || last < 0 { return false }
-    if placed > 0 && c.placed().at(placed - 1).pos() > at && placed != labels || c.refers_behind(at) { return false }
-    while placed > 0 && c.placed().at(placed - 1).pos() > at { placed -= 1 }
-    c.set_placed(c.placed().sub(0, placed))
-    let jumps = c.edges().len()
-    while jumps > 0 && c.edges().at(jumps - 1).fixup.at >= at { jumps -= 1 }
-    c.set_edges(c.edges().sub(0, jumps))
-    c.set_buf(c.r#buf().sub(0, at))
-    c.set_depth(c.depth() - c.stack().at(last).size() + top.size())
-    c.stack().set(last, top)
+pub fn Code.take_back(mut c: Code, at: u64, end: u64, top: Type, labels: u64) -> bool needs { arena.Memory } {
+    let placed = c.placed.len()
+    let count = c.stack.len()
+    if !c.reachable || at >= end || c.position() != end || count == 0 { return false }
+    if placed > 0 && c.placed.at(placed - 1).is_behind(at) && placed != labels || c.refers_behind(at) { return false }
+    while placed > 0 && c.placed.at(placed - 1).is_behind(at) { placed -= 1 }
+    c.placed.truncate(placed)
+    let jumps = c.jumps.len()
+    while jumps > 0 && c.jumps.at(jumps - 1).at >= at { jumps -= 1 }
+    c.jumps.truncate(jumps)
+    c.bytes.truncate(at)
+    c.depth = less(c.depth, c.stack.at(count - 1).size()) + top.size()
+    c.stack.set(count - 1, top)
     true
 }
 
-/// Whether a line, a step for LiveAt, a named local or a handler refers to an offset behind this one.
-priv fn CodePtr.refers_behind(c: CodePtr, at: i64) -> bool needs { rt.Go } {
-    let (lines, traces, vars, handlers) = (c.lines(), c.traces(), c.vars(), c.handlers())
-    if lines.len() > 0 && lines.at(lines.len() - 1).pc > at || traces.len() > 0 && traces.at(traces.len() - 1).pos > at { return true }
-    for i in 0..vars.len() { if vars.at(i).start > at || vars.at(i).end > at { return true } }
-    for i in 0..handlers.len() { if handlers.at(i).end > at { return true } }
+/// Whether a line, a step for `live_at`, a named local or a handler refers to an offset behind this one.
+priv fn Code.refers_behind(c: Code, at: u64) -> bool needs { arena.Memory } {
+    let (lines, steps) = (c.lines.len(), c.trace.len())
+    if lines > 0 && c.lines.at(lines - 1).at > at || steps > 0 && c.trace.at(steps - 1).at > at { return true }
+    for n in c.names.view() { if n.start is .Some(start) && start > at || n.end is .Some(end) && end > at { return true } }
+    for h in c.handlers.view() { if h.end > at { return true } }
     false
 }

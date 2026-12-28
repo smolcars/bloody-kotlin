@@ -206,6 +206,7 @@ Build it and list its tools with
 
 CI builds it once for each version of its sources, with the action
 [tools](../.github/actions/tools/action.yml), which puts `proof` on the path.
+The tools check the repository that the current folder is in.
 
 - Each tool is a file and namespace of its own with `pub fn main_(args: Vec<str>) -> u8`
   and a line in [main.blood](../tools/proof/main.blood). It reads its arguments with `cli.parse`.

@@ -241,9 +241,13 @@ order, from the parts that only read to those that others build on. Rows 11 and
 14 take several pull requests, the others one each. The output stays the same
 first. Wrong positions and texts of a part follow in a small pull request.
 
+The rules themselves go to [compiler/checks](../compiler/checks), which works on
+plain values and can't reach the shared heap. `check` keeps a thin edge: it walks
+the declarations, describes each one to the rules and reports what they return.
+
 | Row | Files | Lines | Done |
 | --- | --- | --- | --- |
-| 1 | `exposed`, `explicitapi`, `exposeboxedsealed` | 1,105 | |
+| 1 | `exposed`, `explicitapi`, `exposeboxedsealed` | 1,105 | yes |
 | 2 | `modifiers`, `javaredecl` | 788 | |
 | 3 | `expectequals`, `expectignore`, `expectdefaults`, `expectannot` | 2,125 | |
 | 4 | `jvmclash`, `jvmsig`, `versionoverload` | 2,008 | |

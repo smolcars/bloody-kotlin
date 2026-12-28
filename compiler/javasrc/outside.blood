@@ -71,10 +71,10 @@ priv fn Around.class(a: Around, name: str) -> Option<KotlinClass> needs { rt.Go 
 /// Whether there is such a class, also one of the Java sources.
 priv fn Around.exists(a: Around, name: str) -> bool needs { rt.Go } { a.class(name) is .Some(_) || a.path.Has(rt.Str.of(name)) }
 
-priv fn Around.library(a: Around, name: str) -> Option<classfile.InfoPtr> needs { rt.Go } {
-    let (info, problem) = a.path.Load(rt.Str.of(name))
-    if problem.is_nil() { .Some(info) } else { .None }
-}
+priv fn Around.library(a: Around, name: str) -> Option<library.JavaClass> needs { rt.Go } { .Some(a.path.class(name)?.get()) }
+
+/// The text of a name or a descriptor.
+priv fn text_of(name: arena.Bytes) -> str needs { arena.Memory } { std.text.from_utf8_lossy(name.view()) }
 
 /// Whether there are any classes to ask for.
 fn Outside.present(o: Outside) -> bool { o.around is .Some(_) }
@@ -103,25 +103,47 @@ fn Outside.supers(o: Outside, name: str) -> (Vec<str>, bool) needs { rt.Go } {
         }
         return (supers, d.Interface())
     }
-    let .Some(info) = around.library(name) else { return ([], false) }
-    let supers: Vec<str> = if info.Super().is_empty() { [] } else { [info.Super().to_str()] }
-    for name in info.Interfaces().view() { supers.push(name.to_str()) }
-    (supers, (info.Access() & 0x200) != 0)
+    let known = around.library(name) ?? { return ([], false) }
+    let supers: Vec<str> = if known.super.is_empty() { [] } else { [text_of(known.super)] }
+    for name in known.interfaces.view() { supers.push(text_of(name)) }
+    (supers, known.has(library.INTERFACE))
 }
 
 fn Outside.constant(o: Outside, class: str, field: str) -> FieldValue needs { rt.Go } {
     let .Some(at) = o.around else { return .Missing }
     let around = at.get()
     if around.class(class) is .Some(_) { return .Missing }
-    let .Some(info) = around.library(class) else { return .Missing }
-    for f in info.Fields().view() {
-        if f.Name.to_str() != field { continue }
-        return match constant_from(f.Constant, f.Desc.to_str()) {
-            .Some(constant) => .Value(constant)
-            .None => .NotConstant
-        }
+    let known = around.library(class) ?? { return .Missing }
+    for f in known.fields.view() {
+        if f.name.view() != std.bytes.of_str(field) { continue }
+        let constant = f.details().constant ?? { return .NotConstant }
+        return if constant_from(constant, f.descriptor.view()) is .Some(value) { .Value(value) } else { .NotConstant }
     }
     .Missing
+}
+
+/// A class file has an int for each type that is narrower than one.
+priv fn constant_from(value: library.Constant, descriptor: [u8]) -> Option<Constant> needs { arena.Memory } {
+    match value {
+        .Int(n) => .Some(.Whole(width_of(descriptor)?, n.to_i64()))
+        .Long(n) => .Some(.Whole(width_of(descriptor)?, n))
+        .Float(n) => .Some(.Float(n))
+        .Double(n) => .Some(.Double(n))
+        .String(text) => .Some(.Text(text.view().to_vec()))
+    }
+}
+
+priv fn width_of(descriptor: [u8]) -> Option<Width> {
+    if descriptor.len() != 1 { return .None }
+    match descriptor[0] {
+        'Z' => .Some(.Boolean)
+        'C' => .Some(.Char)
+        'B' => .Some(.Byte)
+        'S' => .Some(.Short)
+        'I' => .Some(.Int)
+        'J' => .Some(.Long)
+        _ => .None
+    }
 }
 
 /// Whether a class is compiled from the module's Kotlin sources, so that the values of its const vals aren't known yet.
@@ -132,10 +154,10 @@ fn Outside.element(o: Outside, class: str, name: str) -> Option<str> needs { rt.
     let .Some(at) = o.around else { return .None }
     let around = at.get()
     if around.class(class) is .Some(_) { return .None }
-    let .Some(info) = around.library(class) else { return .None }
-    for m in info.Methods().view() {
-        let descriptor = m.Desc.to_str()
-        if m.Name.to_str() == name && descriptor.starts_with("()") { return .Some(descriptor[2..descriptor.len()].clone()) }
+    for m in around.library(class)?.methods.view() {
+        if m.name.view() == std.bytes.of_str(name) && std.bytes.starts_with(m.descriptor.view(), b"()") {
+            return .Some(text_of(m.descriptor.part(2, m.descriptor.len())))
+        }
     }
     .None
 }
@@ -151,10 +173,9 @@ fn Outside.inner_of(o: Outside, name: str) -> Option<str> needs { rt.Go } {
     }
     // Without a `$` in its name it can't be one, and needn't be read.
     if !name.contains("$$") || around.path.IsSource(rt.Str.of(name)) { return .None }
-    let .Some(info) = around.library(name) else { return .None }
-    // 8 is `static`.
-    if info.Inner().is_nil() || (info.Inner().Access() & 8) != 0 { return .None }
-    let outer = info.Inner().Outer().to_str()
+    let inner = around.library(name)?.outer?
+    if inner.has(library.STATIC) { return .None }
+    let outer = text_of(inner.class)
     if !outer.is_empty() && name.starts_with("$outer$$") { .Some(outer) } else { .None }
 }
 
@@ -164,7 +185,7 @@ fn Outside.generic_supers(o: Outside, name: str) -> Option<GenericSupers> needs 
     let around = at.get()
     let .Some(class) = around.class(name) else {
         if around.path.IsSource(rt.Str.of(name)) { return .None }
-        return match around.library(name) { .Some(info) => library_supers(info), .None => .None }
+        return library_supers(around.library(name)?)
     }
     let known = GenericSupers { type_params: [], signatures: [] }
     let .Some(d) = class.declaration else { return .Some(known) }
@@ -180,13 +201,13 @@ fn Outside.generic_supers(o: Outside, name: str) -> Option<GenericSupers> needs 
 }
 
 /// Those of a library's class, or None if its own signature is malformed.
-priv fn library_supers(info: classfile.InfoPtr) -> Option<GenericSupers> needs { rt.Go } {
-    if !info.Sig().is_empty() {
-        let .Some(known) = class_signature(info.Sig().to_str()) else { return .None }
+priv fn library_supers(class: library.JavaClass) -> Option<GenericSupers> needs { rt.Go } {
+    if !class.signature.is_empty() {
+        let known = class_signature(text_of(class.signature))?
         return .Some(GenericSupers { type_params: known.type_params.clone(), signatures: known.signatures.clone() })
     }
-    let supers: Vec<str> = if info.Super().is_empty() { [] } else { ["L${info.Super().to_str()};"] }
-    for name in info.Interfaces().view() { supers.push("L${name.to_str()};") }
+    let supers: Vec<str> = if class.super.is_empty() { [] } else { ["L${text_of(class.super)};"] }
+    for name in class.interfaces.view() { supers.push("L${text_of(name)};") }
     .Some(GenericSupers { type_params: [], signatures: supers })
 }
 

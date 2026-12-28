@@ -58,6 +58,9 @@ this order:
    The steps:
    - [x] The checker reads annotation arguments as expressions, not as tokens.
    - [x] Both parsers build those expressions directly, without the tokens.
+   - [x] The tests make their trees with the new parser. Those about invalid
+     code compare the errors users get, and say where kotlinc 2.5.0 reports
+     others.
    - [ ] Switch, and delete the old parser, the fallback to the new one and
      the `KC_FRONTEND` setting.
 4. [ ] **Mechanical cleanup.** Remove trace calls, string tables, numbered

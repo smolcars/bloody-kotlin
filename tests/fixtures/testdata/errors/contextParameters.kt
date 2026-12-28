@@ -1,5 +1,5 @@
-// The parser's errors in context parameters are in internal/syntax's
-// TestParseErrors and TestMisplacedContexts.
+// The syntax errors in context parameters are in internal/driver's
+// TestInvalidCode and internal/syntax's TestMisplacedContexts.
 class Logger(val name: String)
 
 context(logger: Logger)

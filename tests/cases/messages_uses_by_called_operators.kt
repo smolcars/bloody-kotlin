@@ -39,3 +39,12 @@ class Plain<T>(val v: T)
 @Fresh operator fun <T> Plain<T>.iterator(): Iterator<T> = listOf(v).iterator()
 fun plain() = Plain(1)
 fun genericLoops() { for (i in many()) {}; for (i in enumeration()) {}; for (i in plain()) {}; for (i in (plain())) { many() } }
+class Called { @Fresh operator fun invoke(): Called = this }
+@Fresh operator fun Called.iterator(): Iterator<Int> = listOf(1).iterator()
+@Fresh class CalledNew { operator fun invoke(): CalledNew = this }
+fun called() = Called()
+object B { val m = Called(); fun called() = Called(); @OptIn(Fresh::class) fun make() = CalledNew() }
+val none: (() -> Unit)? = null
+@Fresh operator fun (() -> Unit)?.invoke(n: Int) {}
+fun calls() { called()(); B.called()(); B.m(); B.make()(); called().invoke(); none(1); listOf(B.m)[0](); for (i in called()()) {} }
+fun safeCalls(b: B?) { b?.called()(); b?.called()?.invoke() }

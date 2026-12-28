@@ -1,8 +1,18 @@
 // The locals of a finished inlined call give their slots to the next one.
-// CASE: 400 calls in one function
+// CASE: 500 calls in one function
 // FILE: Main.kt
 fun big(a: List<Int>): Int {
     var x = 0
+    x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size
+    x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size
+    x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size
+    x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size
+    x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size
+    x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size
+    x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size
+    x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size
+    x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size
+    x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size
     x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size
     x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size
     x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size; x += a.map { it + 1 }.size

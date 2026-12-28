@@ -271,7 +271,7 @@ operator fun E.inc() = E.X
 fun f(start: E, c: Boolean): String {
     var e = start
     if (e == E.X) return "x"
-    when (c) { !c, e++ == E.Z -> return "c"; else -> {} }
+    when (c) { !c, (e++ == E.Z) -> return "c"; else -> {} }
     return when (e) { E.Y -> "y"; E.Z -> "z" }
 }
 fun main() { println(f(E.Y, true)) }
@@ -322,3 +322,127 @@ fun f(e: E?): String {
     return "other"
 }
 fun main() { println(f(null)) }
+// CASE: an argument after an if that returns
+// REJECT: exhaustive
+enum class E { X, Y, Z }
+operator fun E.inc() = E.X
+fun two(a: Int, e: E) = println("$a $e")
+fun f(start: E): String {
+    var e = start
+    two(if (e == E.X) return "x" else 1, e++)
+    return when (e) { E.Y -> "y"; E.Z -> "z" }
+}
+fun main() { println(f(E.Y)) }
+// CASE: an argument after a require
+// REJECT: exhaustive
+enum class E { X, Y, Z }
+operator fun E.inc() = E.X
+fun two(a: Unit, e: E) = println("$a $e")
+fun f(start: E): String {
+    var e = start
+    two(require(e != E.X), e++)
+    return when (e) { E.Y -> "y"; E.Z -> "z" }
+}
+fun main() { println(f(E.Y)) }
+// CASE: a branch after a requireNotNull
+// REJECT: nullable
+fun f(start: String?): Int {
+    var x = start
+    if (requireNotNull(x).isEmpty()) x = null
+    return x.length
+}
+fun main() { println(f("a")) }
+// CASE: a branch after a cast
+// REJECT: nullable
+fun f(start: Any?): Int {
+    var x = start
+    if ((x as String).isEmpty()) x = null
+    return x.length
+}
+fun main() { println(f("a")) }
+// CASE: a property of the assigned variable
+// REJECT: nullable
+class Node(val next: Node?)
+fun f(start: Node): Node? {
+    var n = start
+    n = requireNotNull(n.next)
+    return n.next.next
+}
+fun main() { println(f(Node(Node(null)))) }
+// CASE: the argument of a safe call before a return
+// REJECT: nullable
+fun f(start: String?): Int {
+    var x = start
+    x?.compareTo(run { x = null; "a" }) ?: return 0
+    return x.length
+}
+fun main() { println(f("a")) }
+// CASE: the argument of a safe call before !!
+// REJECT: nullable
+fun f(start: String?): Int {
+    var x = start
+    x?.compareTo(run { x = null; "a" })!!
+    return x.length
+}
+fun main() { println(f("a")) }
+// CASE: the argument of a safe call whose value a val holds
+// REJECT: nullable
+fun f(start: String?): Int {
+    var x = start
+    val n = x?.compareTo(run { x = null; "a" })
+    if (n != null) return x.length
+    return 0
+}
+fun main() { println(f("a")) }
+// CASE: the subject in a condition
+// REJECT: nullable
+fun f(start: String?): Int {
+    var x = start
+    return when (x) { run { x = null; "b" } -> x.length; else -> 0 }
+}
+fun main() { println(f("b")) }
+// CASE: the subject in an earlier condition
+// REJECT: nullable
+fun f(start: String?): Int {
+    var x = start
+    return when (x) { run { x = null; "b" } -> 0; "c" -> x.length; else -> 1 }
+}
+fun main() { println(f("c")) }
+// CASE: the receiver of the subject in a condition
+// REJECT: nullable
+fun f(start: String?): Int {
+    var x = start
+    return when (x?.length) { run { x = null; 1 } -> x.length; else -> 0 }
+}
+fun main() { println(f("b")) }
+// CASE: a loop around the break
+// REJECT: exhaustive
+enum class E { X, Y, Z }
+fun next(e: E) = E.entries[(e.ordinal + 1) % 3]
+fun f(start: E): String {
+    var e = start
+    var n = 0
+    if (e == E.X) return "x"
+    outer@ while (true) {
+        while (true) {
+            if (n++ == 2) break@outer
+            e = next(e)
+        }
+    }
+    return when (e) { E.Y -> "y"; E.Z -> "z" }
+}
+fun main() { println(f(E.Y)) }
+// CASE: a finally on the way out of a loop
+// REJECT: exhaustive
+enum class E { X, Y, Z }
+fun f(start: E, times: Int): String {
+    var e = start
+    var n = 0
+    if (e == E.X) return "x"
+    while (true) {
+        try { if (n++ == times) break } finally { e = E.X }
+        e = E.Y
+    }
+    return when (e) { E.Y -> "y"; E.Z -> "z" }
+}
+fun main() { println(f(E.Y, 0)) }

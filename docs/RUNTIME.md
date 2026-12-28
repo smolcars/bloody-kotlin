@@ -69,7 +69,7 @@ It also covers a 301-file program, changing class paths, diagnostics,
 broken input, syntax errors and hundreds of small compiles.
 
 ```sh
-python3 tools/check_files.py
+proof check-files
 ```
 
 This compiles missing, unreadable and odd files, and writes to broken pipes
@@ -78,7 +78,7 @@ and full disks. On Linux it compares messages, exit codes and outputs with
 with an older executable instead, also on macOS.
 
 ```sh
-python3 tools/check_options.py
+proof check-options
 ```
 
 This checks what the options do, with the messages and exit codes in

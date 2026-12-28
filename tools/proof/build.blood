@@ -1,0 +1,99 @@
+/// Builds the compiler from the checked-in Blood, with a record of what it was built from.
+namespace build
+
+/// What the build gets of the caller's environment, beside its own folders.
+priv const KEPT: [str; 6] = ["PATH", "LANG", "LC_ALL", "LC_CTYPE", "JAVA_HOME", "BLOODY_KOTLIN_WORK"]
+
+/// The variables of the build and of its result, with all files in the work folder.
+priv fn environment(folder: str, tmp: str) -> Vec<str> needs { std.sys.Env } {
+    let variables: Vec<str> = []
+    for name in KEPT { if std.sys.Env.var(name) is .Some(value) { variables.push("$name=$value") } }
+    for name in ["TMPDIR", "TMP", "TEMP"] { variables.push("$name=$tmp") }
+    variables.append_move([
+        "HOME=$folder/home", "XDG_CACHE_HOME=$folder/cache", "BLOOD_CACHE_DIR=$folder/cache/blood", "CLANG_MODULE_CACHE_PATH=$folder/cache/clang", "BLOOD_JOBS=4",
+        // rt/trace.blood reads the names of functions after a panic. --symbols would add the debug information, which makes the build much slower.
+        // This one is in Blood 0.0.25 but not in its documentation. The build checks below that the names are there.
+        "BLOOD_KEEP_SYMS=1",
+    ])
+    variables
+}
+
+/// Whether `data` has `part` in it.
+fn has(data: [u8], part: [u8]) -> bool {
+    let at = 0u64
+    while at + part.len() <= data.len() {
+        if data[at] == part[0] && data[at..at + part.len()] == part { return true }
+        at += 1
+    }
+    false
+}
+
+/// Builds the checkout `root`, unless the executable in the work folder is already from the same sources.
+fn build(root: str, lto: str, clean: bool) needs { work.System } fails { std.sys.IoError, work.Refused } {
+    let folder = work.folder()?
+    for name in ["home", "tmp", "bin", "stage", "cache"] { std.sys.Fs.make_dir_all(std.path.join(folder, name))? }
+    let stage = std.path.join(std.path.join(folder, "stage"), work.COMPILER)
+    // Only one build at a time uses the database and writes the executable.
+    let turn = std.sys.Fs.open("$stage.lock", .Append)?
+    defer { std.sys.Fs.close(move turn) catch { _ => {} } }
+    std.sys.Fs.lock(turn, .Exclusive)?
+    let binary = std.path.join(std.path.join(folder, "bin"), work.COMPILER)
+    let (origin, changed) = (work.origin(root, lto)?, work.last_change(root)?)
+    if origin.lookup("builder") != .Some(work.BUILDER.clone()) { fail work.refuse("This proof has another builder than the checkout. Build it again from tools/proof") }
+    let sources = origin.lookup("sources") ?? ""
+    if !clean && work.is_made_from(binary, origin)? {
+        std.sys.Stdio.write_out("${work.COMPILER} ${work.digest(binary)?}, sources $sources (up to date)\n")?
+        return
+    }
+    // Blood's database makes the next build faster. One of another Blood, of other options or of a build that failed isn't used again.
+    // The new one gets another name, as the Blood of a build that was stopped may still write to the old one.
+    let state = "$stage.txt"
+    let options = "${origin.lookup("blood") ?? ""}, $lto"
+    let known: Vec<str> = if !clean && std.sys.Fs.exists(state)? { work.read(state)?.lines() } else { [] }
+    let is_usable = known.len() == 2 && known[0] == options
+    let database = if is_usable { known[1].clone() } else { "$stage-${std.sys.Process.pid()}.blood" }
+    if std.sys.Fs.exists(state)? { std.sys.Fs.remove(state)? }
+    if !is_usable {
+        let stages = std.path.join(folder, "stage")
+        for entry in std.sys.Fs.list(stages)? {
+            if entry.name.starts_with(work.COMPILER) && entry.name.ends_with(".blood") { std.sys.Fs.remove_tree(std.path.join(stages, entry.name))? }
+        }
+    }
+    let tmp = std.test.TempDir.new_in(std.path.join(folder, "tmp"), "build")?
+    defer std.test.TempDir.close_quiet(move tmp)
+    let made = std.path.join(tmp.path(), work.COMPILER)
+    let command = std.sys.command("blood")
+    std.sys.in_dir(mut command, root)
+    command.args = ["build", "compiler.main", "--release", "--lto", lto.clone(), "--db", database.clone(), "-o", made.clone()]
+    command.env = .Some(environment(folder, tmp.path()))
+    command.stdout = .Inherit
+    command.stderr = .Inherit
+    if !(std.sys.Process.run_status(command)?.status is .Code(0)) { fail work.refuse("The build failed") }
+    if work.origin(root, lto)? != origin || work.last_change(root)? != changed { fail work.refuse("The sources changed during the build") }
+    if work.run(root, made, ["-kotlin-version"])? != "2.5.0\n" { fail work.refuse("Unexpected Kotlin version") }
+    if !has(std.sys.Fs.read(made)?, b"rt.stack_bytes") { fail work.refuse("The executable has no names of functions, which a panic shows") }
+    let sha256 = work.digest(made)?
+    let record = origin.clone()
+    record.insert("sha256", sha256.clone())
+    std.sys.write_text(state, "$options\n$database\n")?
+    std.sys.write_text("$made.json", std.json.encode(record).concat("\n"))?
+    std.sys.Fs.rename(made, binary)?
+    std.sys.Fs.rename("$made.json", "$binary.json")?
+    std.sys.Stdio.write_out("${work.COMPILER} $sha256, sources $sources\n")?
+}
+
+/// Build the compiler from the checked-in Blood into the work folder.
+@derive(cli.Command)
+@cli.Command(name: "build")
+priv struct Options {
+    @cli.Command(help: "Start from scratch and not from the last build")
+    clean: bool
+    @cli.Command(value_name: "MODE", help: "How to link: thin or off. BLOODY_KOTLIN_LTO sets another default than thin")
+    lto: Option<str>
+}
+
+pub fn main_(args: Vec<str>) -> u8 needs { work.System } fails { std.sys.IoError, work.Refused, cli.Usage } {
+    let options = cli.parse<Options>(args)?
+    build(git.root()?, work.lto_mode(options.lto)?, options.clean)?
+    0
+}

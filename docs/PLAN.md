@@ -118,7 +118,7 @@ when its callers are written without the Go runtime:
 | Callbacks (`rt.Func`) of the checks, inference, `types`, `classpath`, `classfile`, `codegen`, `parallel`, threads and tests | Tables and type numbers | done |
 | Callbacks in tests of the driver, which small programs replace | Driver | done |
 | Streams and formatted text | Library packages | done |
-| Files and errors | Library packages | open, only in the views of class files that `classpath`, `javasrc` and their tests use |
+| Files and errors | Library packages | open, only in the translated tests of `classpath` and `javasrc`, and in the file helpers of tests in `host` |
 | [Variables of the process](../compiler/process/variables.blood) | Tables and type numbers | done |
 | Type numbers | Tables and type numbers | done |
 
@@ -159,7 +159,7 @@ package. CI fails when a package gets more of them, unless others lose as many.
    - [x] The lists of types that can be compared and hashed
    - [x] Reflection over trees, and the type table
 6. [ ] Remove the type numbers that then have no use. They are gone. What is left is `rt.Iface`, an error or none,
-   in translated tests of `classpath`, `classfile`, `javasrc` and `host`. No code of the compiler uses it.
+   in translated tests of `classpath` and `javasrc` and in the file helpers of tests in `host`. No code of the compiler uses it.
 
 7. [x] Deferred calls, together with panics. A panic ends the process, or in
    code generation the compile, without running what was deferred. Nothing

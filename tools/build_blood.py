@@ -189,7 +189,7 @@ def build(work, target, clean=False, lto=None):
 if __name__ == "__main__":
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tests", action="store_true", help="Build the package and conformance runner")
+    parser.add_argument("--tests", action="store_true", help="Build the runner of the package tests")
     parser.add_argument("--clean", action="store_true", help="Discard the persistent stage and rebuild from scratch")
     parser.add_argument("--lto", choices=LTO_MODES, default=None,
                         help="Link-time optimization mode (default: BLOODY_KOTLIN_LTO or thin)")

@@ -87,6 +87,20 @@ open class OfContexts {
 }
 class HidesOne : OfContexts() { @Deprecated("", level = DeprecationLevel.HIDDEN) context(_: String) override val x: String get() = "hidden" }
 val HidesOne.x: String get() = "extension"
+open class OfThree {
+    context(_: Int) open val x: String get() = "for Int"
+    context(_: Long) open val x: String get() = "for Long"
+    context(_: String) open val x: String get() = "for String"
+}
+class HidesOneOfThree : OfThree() { @Deprecated("", level = DeprecationLevel.HIDDEN) context(_: String) override val x: String get() = "hidden" }
+val HidesOneOfThree.x: String get() = "extension"
+interface HiddenAny { @Deprecated("", level = DeprecationLevel.HIDDEN) val value: Any }
+abstract class LibraryIsSpecific : HiddenAny, Lazy<Int>
+class IsLibrarySpecific : LibraryIsSpecific() {
+    override val value = 11
+    override fun isInitialized() = true
+}
+fun <T> assign(t: T) where T : Hidden, T : Changes { t.x = 12 }
 class ThroughJava : OfJava(), Hidden
 abstract class LibraryFirst : Lazy<Int>, HiddenValue
 interface HiddenValue { @Deprecated("", level = DeprecationLevel.HIDDEN) val value: Int }
@@ -125,5 +139,7 @@ fun main() {
     println("${IsVariable().x} ${(OfVariable() as Variable).x}")
     println("${ThroughJava().x} ${(IsLibrary() as LibraryFirst).value} ${ofBounds(ShownFirst())}")
     println("${ReadsSuper().read()} ${with("") { HidesOne().x }} ${with(1) { HidesOne().x }}")
+    println(with("") { with(1L) { HidesOneOfThree().x } } + with(1) { with("") { HidesOneOfThree().x } })
+    println("${(IsLibrarySpecific() as LibraryIsSpecific).value + 1} ${IsVariable().also { assign(it) }.x}")
     println("${ofVariable(IsVariable())} ${ofSpecific(IsSpecific())}")
 }

@@ -18,14 +18,14 @@ fun main() {
     println("through another: " + through { at() })
     println("of this file: " + here { at() })
     println("superclass: " + inSuperclass { at() })
-    println("suspend superclass: " + inSuspendSuperclass { at() })
-    println("delegate: " + inDelegate { at() })
+    println("suspend superclass: " + inSuspendSuperclass { "x" })
+    println("delegate: " + inDelegate { "x" })
     println("suspend function: " + resumed { inSuspendFunction { at() } })
+    println("not copied: " + resumed { Own() })
     println("library's superclass: " + librarySuperclass { "x" })
-    println("library's suspend function: " + resumed { librarySuspendFunction { "x" } })
+    println("library's reified suspend function: " + resumed { libraryTypedSuspend<String> { "x" } })
     println("library's twice: " + libraryTwice { "x" })
-    println("caller in the library's object: " + order(libraryObject { at() }))
-    println("caller in the library's superclass: " + order(librarySuperclass { at() } + " " + librarySuperclass { "x" }))
+    println("caller in the library's object: " + order(libraryText { at() }.text()))
     println("thrown: " + try { inObject { error("no") } } catch (e: IllegalStateException) { place(e.stackTrace.first { it.className != "l.LibKt" }) })
 }
 
@@ -33,6 +33,13 @@ fun main() {
 fun order(places: String): String {
     val (first, caller, last) = places.split(" ")
     return "$first, ${caller.substringBefore(":")} ${caller.substringAfter(":").toInt() > last.substringAfter(":").toInt()}"
+}
+
+class Own : Go {
+    override suspend fun go(): String {
+        pause()
+        return resumer()
+    }
 }
 
 inline fun here(crossinline f: () -> String): String =
@@ -55,6 +62,13 @@ import l.*
 // which is
 // shorter
 // than this one.
+//
+//
+//
+//
+//
+//
+//
 //
 //
 //
@@ -257,10 +271,19 @@ inline fun librarySuperclass(crossinline f: () -> String): String =
         at() + " " + f()
     }) {}.f()
 
-inline fun librarySuspendFunction(crossinline f: () -> String): Go =
+inline fun libraryText(crossinline f: () -> String): Text =
+    object : Text {
+        override fun text(): String {
+            val first = at()
+            val given = f()
+            return "$first $given ${at()}"
+        }
+    }
+
+inline fun <reified T> libraryTypedSuspend(crossinline f: () -> String): Go =
     object : Go {
         override suspend fun go(): String {
-            val own = at()
+            val own = at() + T::class.simpleName
             pause()
             return own + " " + f() + " " + resumer() + " " +
                 at()

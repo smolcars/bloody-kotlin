@@ -35,8 +35,8 @@ pub enum Place {
     TopLevelAccessors(types.VarSymPtr)
     /// A top-level property whose field this class can write.
     TopLevelField(types.VarSymPtr)
-    /// A top-level property of another class: the setter `set` of class `owner`.
-    TopLevelSetter { p: types.VarSymPtr, owner: arena.Bytes, set: arena.Bytes }
+    /// A top-level property whose setter this class calls.
+    TopLevelSetter(types.VarSymPtr)
     /// A static field: a Java one, or a `@JvmField` of an object of the class path.
     StaticField(syntax.MemberPtr)
     /// An extension property, `x.p`. Its accessors take the receiver.
@@ -147,7 +147,7 @@ priv fn GenPtr.memberLvalue(g: codegen.GenPtr, x: syntax.MemberPtr) -> codegen.L
     }
     if p.get().Kind == .Global { return g.topLevelLvalue(p) }
     let t = syntax.node(x.get().X).Type()
-    let cls = codegen.recvClass(t)
+    let cls = receiver_class(t)
     let receiver: codegen.Receiver = .Of(x)
     if t.NonNull().IsParam() && !p.get().Owner.is_nil() && !cls.is_nil() && !cls.IsSubclassOf(p.get().Owner) {
         receiver = .CastOf(x)
@@ -183,17 +183,7 @@ priv fn GenPtr.topLevelLvalue(g: codegen.GenPtr, p: types.VarSymPtr) -> codegen.
     let t = p.get().Type
     if !p.get().Setter.is_nil() { return codegen.Lvalue { place: .TopLevelAccessors(p), t: t, reread: true } }
     if g.globalField(p) { return codegen.Lvalue { place: .TopLevelField(p), t: t, reread: !p.get().Getter.is_nil() } }
-    let owner = p.get().Facade
-    let set = types.SetterJVM(p)
-    if p.get().Private || p.get().SetterPrivate {
-        // The private accessor is in the class of the field: a multi-file
-        // class's part.
-        let access = g.get().shared.get().access
-        access.set(p, access.get(p) | 2)
-        owner = codegen.accessor_class(p)
-        set = codegen.privateSetter(p)
-    }
-    return codegen.Lvalue { place: .TopLevelSetter { p: p, owner: owner, set: set }, t: t, reread: true }
+    return codegen.Lvalue { place: .TopLevelSetter(p), t: t, reread: true }
 }
 
 // propLvalue accesses property p as type t, which differs from p's type
@@ -201,8 +191,8 @@ priv fn GenPtr.topLevelLvalue(g: codegen.GenPtr, p: types.VarSymPtr) -> codegen.
 // field where this is the receiver and its accessor allows it, or else
 // through the accessors of a receiver of class cls.
 priv fn GenPtr.propLvalue(g: codegen.GenPtr, p: types.VarSymPtr, t: types.Type, receiver: codegen.Receiver, cls: types.ClassSymPtr, this: bool) -> codegen.Lvalue needs { arena.Memory } {
-    let load_field = this && g.directGet(p)
-    let store_field = this && g.directSet(p)
+    let load_field = this && g.reads_directly(p)
+    let store_field = this && g.writes_directly(p)
     if p.StaticField() && load_field && store_field { return codegen.Lvalue { place: .ObjectField(p), t: t } }
     let size = if !p.get().Owner.is_nil() && p.get().Owner.get().Value { codegen.size(p.get().Owner.get().Underlying.get().Type) } else { 1i64 }
     let place: codegen.Place = .Property { receiver: receiver, cls: cls, p: p, load_field: load_field, store_field: store_field }
@@ -244,7 +234,7 @@ pub fn GenPtr.prepareLvalue(g: codegen.GenPtr, mut lv: codegen.Lvalue) needs { a
             if !x.get().Getter.get().Impl { g.boxReceiver(t) }
         }
         .Property { receiver, p, .. } => { g.propertyReceiver(receiver, p) }
-        .Local(_) | .DelegatedLocal(_) | .TopLevelBacking(_) | .StaticBacking(_) | .TopLevelAccessors(_) | .TopLevelField(_) | .TopLevelSetter { .. } | .StaticField(_) | .StaticAccessors(_) | .ObjectField(_) => {}
+        .Local(_) | .DelegatedLocal(_) | .TopLevelBacking(_) | .StaticBacking(_) | .TopLevelAccessors(_) | .TopLevelField(_) | .TopLevelSetter(_) | .StaticField(_) | .StaticAccessors(_) | .ObjectField(_) => {}
     }
 }
 
@@ -300,11 +290,11 @@ pub fn GenPtr.loadLvalue(g: codegen.GenPtr, lv: codegen.Lvalue) needs { arena.Me
             g.checkPlatform(vs.get().Get.as_node(), t)
             g.coerce(vs.get().Get.get().exprBase.T, t)
         }
-        .TopLevelBacking(p) | .StaticBacking(p) => { g.backingField(p, true) }
-        .Backing(p) => { g.getField(p) }
+        .TopLevelBacking(p) | .StaticBacking(p) => { g.load_backing_field(p) }
+        .Backing(p) => { g.load_field(p) }
         .OuterBacking(sym) => { g.read_field(sym.get().Prop) }
         .TopLevelAccessors(p) => { g.global(p) }
-        .TopLevelSetter { p, .. } => { g.global(p) }
+        .TopLevelSetter(p) => { g.global(p) }
         .TopLevelField(p) => {
             if !p.get().Getter.is_nil() {
                 g.global(p)
@@ -316,7 +306,7 @@ pub fn GenPtr.loadLvalue(g: codegen.GenPtr, lv: codegen.Lvalue) needs { arena.Me
         }
         .StaticField(x) => {
             let f = x.get().Field
-            g.memberField(178, f.get().Owner, x.get().Static.get().Name, f)
+            g.use_member_field(178, f.get().Owner, x.get().Static.get().Name, f)
             g.coerce(f.get().Type, t)
         }
         .Extension(x) => {
@@ -328,7 +318,7 @@ pub fn GenPtr.loadLvalue(g: codegen.GenPtr, lv: codegen.Lvalue) needs { arena.Me
             let f = x.get().Getter
             let body = codegen.inlineBody(f, codegen.ArgMask {})
             if body.is_nil() {
-                g.callMethod(f, f.get().Owner, f.JVM(), codegen.funDesc(f))
+                g.call_declared(f)
             } else {
                 // Inline-only, of the class path.
                 g.inline(body, codegen.accessorCall(x, f))
@@ -365,19 +355,19 @@ pub fn GenPtr.loadLvalue(g: codegen.GenPtr, lv: codegen.Lvalue) needs { arena.Me
             g.coerce(types.JVMRet(f), t)
         }
         .ObjectField(p) => {
-            g.staticField(178, p)
+            g.use_static_field(178, p)
             g.lateinit(p)
             g.coerce(types.FieldType(p), p.get().Type)
             g.coerce(p.get().Type, t)
         }
         .Property { cls, p, load_field, .. } => {
             if load_field {
-                g.getField(p)
+                g.load_field(p)
                 g.lateinit(p)
             } else if !p.get().Owner.is_nil() && p.get().Owner.get().Value {
                 g.valueGet(p)
             } else {
-                g.getProp(cls, p)
+                g.get_property(cls, p)
             }
             g.coerce(p.get().Type, t)
         }
@@ -403,32 +393,36 @@ pub fn GenPtr.storeLvalue(g: codegen.GenPtr, lv: codegen.Lvalue) needs { arena.M
             codegen.GenPtr.pop(g, vs.get().Set.get().exprBase.T)
             g.get().code.Retire(g.slot(v))
         }
-        .TopLevelBacking(p) => { g.backingField(p, false) }
+        .TopLevelBacking(p) => { g.store_backing_field(p) }
         .StaticBacking(p) => {
             g.to_field(p, types.FieldType(p))
-            g.staticField(179, p)
+            g.use_static_field(179, p)
         }
-        .Backing(p) => { g.putField(p) }
+        .Backing(p) => { g.store_field(p) }
         .OuterBacking(sym) => { g.write_field(sym.get().Prop) }
         .TopLevelAccessors(p) => {
             let ft = types.FieldType(p)
             g.to_field(p, ft)
-            g.callStatic(p.get().Setter, p.get().Facade, p.get().Setter.JVM(), codegen.setterDesc(ft))
+            g.call_function(p.get().Setter, p.get().Facade, p.get().Setter.JVM(), codegen.setterDesc(ft))
         }
         .TopLevelField(p) => {
             let ft = types.FieldType(p)
             g.to_field(p, ft)
             g.get().code.FieldInsn(jvm.PUTSTATIC, p.FieldClass(), p.get().Name, codegen.desc(ft))
         }
-        .TopLevelSetter { p, owner, set } => {
+        .TopLevelSetter(p) => {
             let ft = types.FieldType(p)
             g.to_field(p, ft)
-            g.invokeHost(owner, set, codegen.setterDesc(ft), p.get().InterfaceStatic)
+            if p.get().Private || p.get().SetterPrivate {
+                g.write_through_accessor(p)
+            } else {
+                g.call_host(p.get().Facade, types.SetterJVM(p).view(), codegen.setterDesc(ft).view(), p.get().InterfaceStatic)
+            }
         }
         .StaticField(x) => {
             let f = x.get().Field
             g.coerce(t, f.get().Type)
-            g.memberField(179, f.get().Owner, x.get().Static.get().Name, f)
+            g.use_member_field(179, f.get().Owner, x.get().Static.get().Name, f)
         }
         .Extension(x) => {
             let s = x.get().Setter
@@ -453,7 +447,7 @@ pub fn GenPtr.storeLvalue(g: codegen.GenPtr, lv: codegen.Lvalue) needs { arena.M
             g.coerce(t, param)
             if s.get().Static && !s.get().Ext {
                 // An object's property with a @JvmStatic setter only.
-                g.dropUnder(param)
+                g.drop_under(param)
                 g.invoke(jvm.INVOKESTATIC, s.get().Owner.get().Name, s.JVM(), codegen.funDesc(s))
             } else if s.get().Impl {
                 g.invoke(jvm.INVOKESTATIC, s.get().Facade, s.JVM(), s.get().Desc)
@@ -466,16 +460,16 @@ pub fn GenPtr.storeLvalue(g: codegen.GenPtr, lv: codegen.Lvalue) needs { arena.M
         .ObjectField(p) => {
             g.coerce(t, p.get().Type)
             g.to_field(p, types.FieldType(p))
-            g.staticField(179, p)
+            g.use_static_field(179, p)
         }
         .Property { cls, p, store_field, .. } => {
             g.coerce(t, p.get().Type)
             if store_field {
-                g.putField(p)
+                g.store_field(p)
             } else if !p.get().Owner.is_nil() && p.get().Owner.get().Value {
                 g.valueSet(p)
             } else {
-                g.setProp(cls, p)
+                g.set_property(cls, p)
             }
         }
     }
@@ -507,7 +501,7 @@ priv fn GenPtr.storeMemberExtension(g: codegen.GenPtr, x: syntax.MemberPtr, t: t
     }
     let body = codegen.inlineBody(s, codegen.ArgMask {})
     if body.is_nil() {
-        g.callMethod(s, s.get().Owner, s.JVM(), codegen.funDesc(s))
+        g.call_declared(s)
     } else {
         g.inline(body, codegen.accessorCall(x, s))
     }

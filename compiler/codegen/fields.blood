@@ -1,4 +1,4 @@
-/// How code uses the fields of properties.
+/// How code uses the fields of properties and objects.
 namespace codegen
 
 /// Turns the value of a property on the stack into one for its field, whose type `field` is a smaller one if it is declared
@@ -7,28 +7,167 @@ pub fn GenPtr.to_field(g: codegen.GenPtr, p: types.VarSymPtr, field: types.Type)
     if p.get().FieldT.is_nil() { g.coerce(p.get().Type, field) } else { g.smartCast(p.get().Type, field) }
 }
 
+fn field_descriptor(p: types.VarSymPtr) -> arena.Bytes needs { arena.Memory } { descriptor_of(types.FieldType(p)) }
+
+/// The class that has the field.
+fn field_owner(p: types.VarSymPtr) -> arena.Bytes needs { arena.Memory } {
+    if p.get().Kind == .Global { p.FieldClass() } else if p.StaticField() { p.ConstOwner().get().Name } else { p.get().Owner.get().Name }
+}
+
 /// Reads the field of a property of the object on the stack, from code that can be in another class.
 pub fn GenPtr.read_field(g: codegen.GenPtr, p: types.VarSymPtr) needs { arena.Memory } {
-    if g.is_in_class(p) { return g.getField(p) }
-    let field = types.FieldType(p)
+    if g.get().cls.Name().eq(p.get().Owner.get().Name) { return g.load_field(p) }
     // The accessor of a static field has no receiver.
     if p.StaticField() { g.op(jvm.POP) }
-    g.request_accessor(p, 1)
-    let owner = p.get().Owner.get().Name.view()
-    g.call_static(owner, codegen.privateGetter(p).view(), joined(["(", field_receiver(p), ")", desc(field).view()]))
-    g.coerce(field, p.get().Type)
+    g.read_through_accessor(p)
+    g.coerce(types.FieldType(p), p.get().Type)
 }
 
 /// Writes the value on the stack to the field of a property of the object under it.
 pub fn GenPtr.write_field(g: codegen.GenPtr, p: types.VarSymPtr) needs { arena.Memory } {
-    if g.is_in_class(p) { return g.putField(p) }
+    if g.get().cls.Name().eq(p.get().Owner.get().Name) { return g.store_field(p) }
     let field = types.FieldType(p)
     g.to_field(p, field)
-    if p.StaticField() { g.dropUnder(field) }
-    g.request_accessor(p, 2)
-    g.call_static(p.get().Owner.get().Name.view(), codegen.privateSetter(p).view(), joined(["(", field_receiver(p), desc(field).view(), ")V"]))
+    if p.StaticField() { g.drop_under(field) }
+    g.write_through_accessor(p)
 }
 
-priv fn GenPtr.is_in_class(g: codegen.GenPtr, p: types.VarSymPtr) -> bool needs { arena.Memory } { g.get().cls.Name().view() == p.get().Owner.get().Name.view() }
+/// The same for code in the class, or if the field isn't private.
+pub fn GenPtr.load_field(g: codegen.GenPtr, p: types.VarSymPtr) needs { arena.Memory } {
+    if p.StaticField() {
+        g.op(jvm.POP)
+        g.use_static_field(jvm.GETSTATIC, p)
+    } else {
+        g.use_member_field(jvm.GETFIELD, p.get().Owner, p.get().Owner.get().Name, p)
+    }
+    g.coerce(types.FieldType(p), p.get().Type)
+}
+pub fn GenPtr.store_field(g: codegen.GenPtr, p: types.VarSymPtr) needs { arena.Memory } {
+    let field = types.FieldType(p)
+    g.to_field(p, field)
+    if p.StaticField() {
+        g.drop_under(field)
+        g.use_static_field(jvm.PUTSTATIC, p)
+    } else {
+        g.use_member_field(jvm.PUTFIELD, p.get().Owner, p.get().Owner.get().Name, p)
+    }
+}
 
-priv fn field_receiver(p: types.VarSymPtr) -> Vec<u8> needs { arena.Memory } { if p.StaticField() { [] } else { joined(["L", p.get().Owner.get().Name.view(), ";"]) } }
+/// Reads `field` in an accessor of a property.
+pub fn GenPtr.load_backing_field(g: codegen.GenPtr, p: types.VarSymPtr) needs { arena.Memory } {
+    let (name, descriptor) = (p.get().Name.view(), field_descriptor(p).view())
+    if p.get().Kind == .Global {
+        // It is private in the class of the file, but code in an object expression of the accessor can use it too.
+        if g.can_use_field(p) { g.get_static(p.FieldClass().view(), name, descriptor) } else { g.read_through_accessor(p) }
+    } else if p.StaticField() {
+        g.use_static_field(jvm.GETSTATIC, p)
+    } else {
+        g.loadThis()
+        g.get_field(p.get().Owner.get().Name.view(), name, descriptor)
+    }
+    g.coerce(types.FieldType(p), p.get().Type)
+}
+
+/// Writes `field` in the accessor of a top-level property.
+pub fn GenPtr.store_backing_field(g: codegen.GenPtr, p: types.VarSymPtr) needs { arena.Memory } {
+    g.to_field(p, types.FieldType(p))
+    if g.can_use_field(p) { g.put_static(p.FieldClass().view(), p.get().Name.view(), field_descriptor(p).view()) } else { g.write_through_accessor(p) }
+}
+
+/// Reads or writes the static field of a property of an object.
+pub fn GenPtr.use_static_field(g: codegen.GenPtr, op: u8, p: types.VarSymPtr) needs { arena.Memory } {
+    if p.get().JvmField { g.use_member_field(op, p.ConstOwner(), field_owner(p), p) } else { g.use_field(op, p) }
+}
+
+/// Reads or writes the field `p` of `owner`, which the instruction names as one of `class`. A protected one can need an accessor.
+pub fn GenPtr.use_member_field(g: codegen.GenPtr, op: u8, owner: types.ClassSymPtr, class: arena.Bytes, p: types.VarSymPtr) needs { arena.Memory } {
+    let descriptor = field_descriptor(p)
+    if (p.get().Protected || is_getter_protected(p)) && g.protected_access(owner) is .Some(host) {
+        g.call_accessor(Accessor { class: host.get().Name, name: p.get().Name, descriptor: descriptor, use: .Field(op), super: .Some(class) })
+    } else {
+        g.get().code.use_field(op, class.view(), p.get().Name.view(), descriptor.view())
+    }
+}
+
+/// Reads or writes the field of a property that isn't protected, or of a companion object's through the accessor of the class around it.
+fn GenPtr.use_field(g: codegen.GenPtr, op: u8, p: types.VarSymPtr) needs { arena.Memory } {
+    let owner = field_owner(p)
+    if !is_private_around_companion(p) || g.get().cls.Name().eq(owner) {
+        g.get().code.use_field(op, owner.view(), p.get().Name.view(), field_descriptor(p).view())
+    } else if op == jvm.GETSTATIC {
+        g.read_around_companion(p)
+    } else {
+        g.write_around_companion(p)
+    }
+}
+
+/// Whether the field of a companion object's property is a private one of the class around it.
+priv fn is_private_around_companion(p: types.VarSymPtr) -> bool needs { arena.Memory } {
+    if p.get().Kind != .Prop || !p.StaticField() || p.ConstOwner() == p.get().Owner || p.get().JvmField { return false }
+    if !p.get().Lateinit || p.get().Private { return true }
+    lateinit_access(if syntax.node(p.get().Decl) is .PropDecl(d) { d } else { syntax.PropDeclPtr {} }) == jvm.ACC_PRIVATE
+}
+
+/// The access flags of the field of a `lateinit` property, which anyone can use who can set the property. That of an internal one is public.
+fn lateinit_access(d: syntax.PropDeclPtr) -> u16 needs { arena.Memory } {
+    if d.is_nil() { return jvm.ACC_PUBLIC }
+    match if d.get().SetterVis == syntax.Public { d.get().Modifiers.Visibility } else { d.get().SetterVis } {
+        syntax.Private => jvm.ACC_PRIVATE
+        syntax.Protected => jvm.ACC_PROTECTED
+        _ => jvm.ACC_PUBLIC
+    }
+}
+
+/// Drops the object under a value of a type.
+fn GenPtr.drop_under(g: codegen.GenPtr, t: types.Type) needs { arena.Memory } {
+    if size(t) == 2 {
+        g.op(jvm.DUP2_X1)
+        g.op(jvm.POP2)
+    } else {
+        g.op(jvm.SWAP)
+    }
+    g.op(jvm.POP)
+}
+
+/// Moves the object on the stack under the value of a type below it.
+fn GenPtr.swap_under(g: codegen.GenPtr, t: types.Type) needs { arena.Memory } {
+    if size(t) == 2 {
+        g.op(jvm.DUP_X2)
+        g.op(jvm.POP)
+    } else {
+        g.op(jvm.SWAP)
+    }
+}
+
+/// Pushes the instance of an object.
+pub fn GenPtr.load_object(g: codegen.GenPtr, object: types.ClassSymPtr) needs { arena.Memory } {
+    let (class, field) = object.ObjectField()
+    let own = object.get().Name.view()
+    let descriptor = class_descriptor(own).view()
+    if interfaceCompanion(object) && g.get().cls.Name().view() == own && !g.get().publicInline {
+        g.get_static(own, OWN_INSTANCE, descriptor)
+    } else if is_private_companion(object) && !g.get().cls.Name().eq(class) {
+        g.get_private_companion(object)
+    } else {
+        g.get_static(class.view(), field.view(), descriptor)
+    }
+}
+
+/// Pushes the object to which a class delegates an interface: the value of its own field, of a property or, in the static methods of a value class, the
+/// value itself.
+fn GenPtr.load_delegated_to(g: codegen.GenPtr, st: syntax.SuperTypePtr) needs { arena.Memory } {
+    let class = g.get().owner
+    let value = class.get().Underlying
+    if g.get().valueThis && !value.is_nil() {
+        g.load(value.get().Type, 0)
+        if types.Unboxed(value.get().Type) { g.boxValue(value.get().Type) }
+        return
+    }
+    g.local(jvm.ALOAD, 0)
+    let p = if st.get().Field.view().starts_with("$$$$") { types.VarSymPtr {} } else { class.Prop(st.get().Field) }
+    let t = if p.is_nil() { st.get().T } else { p.get().Type }
+    g.get_field(class.get().Name.view(), st.get().Field.view(), descriptor_of(t).view())
+    if p.is_nil() { return }
+    // The delegate is an object of the interface, so that a value class's value and a primitive one, which is a `Comparable`, are boxed.
+    if types.Unboxed(t) { g.boxValue(t) } else if types.HeldAs(t).IsPrimitive() { g.box(t) }
+}

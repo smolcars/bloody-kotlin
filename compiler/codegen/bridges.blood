@@ -1,0 +1,201 @@
+/// Bridges: the methods that callers through a supertype call where a class overrides a method with other erased types, as `compareTo(Object)` for
+/// `compareTo(Point)`. They cast the arguments and call the override.
+namespace codegen
+
+@derive(Copy)
+struct Bridge {
+    /// The name and the descriptor of the overridden method.
+    method: arena.Bytes
+    /// The override's name, all that it takes, and its result.
+    target: arena.Bytes
+    params: arena.Row<types.VarSymPtr>
+    result: types.Type
+    /// Whether the overridden method returns the box of a value class that the override returns unboxed.
+    is_boxing: bool = false
+    /// The overridden function and the override, if they're known.
+    over: types.FunSymPtr = types.FunSymPtr {}
+    by: types.FunSymPtr = types.FunSymPtr {}
+}
+
+/// All that a function's method takes: context parameters, the receiver of an extension, and the parameters.
+pub fn bridgeParams(f: types.FunSymPtr) -> arena.Row<types.VarSymPtr> needs { arena.Memory } {
+    let params = f.get().Contexts.duplicate()
+    if f.get().Ext { params.push(types.VarSymPtr.new_(types.VarSym { Name: arena.text("<this>"), Type: f.get().Recv, Kind: .Param })) }
+    params.with_all(f.get().Params)
+}
+
+/// Writes the bridges of a function to the method `name`, which is that of `target`: the function itself, or its form with boxes for Java. An interface has
+/// them, too, as a lambda converted to it has only its own method.
+fn GenPtr.write_bridges(g: codegen.GenPtr, f: types.FunSymPtr, target: types.FunSymPtr, name: arena.Bytes) needs { arena.Memory } {
+    let own = joined([name.view(), funDesc(target).view()])
+    for method in f.get().Bridges.view() {
+        // The form with boxes can be the bridge itself, and a collection has bridges of its own, such as `contains(Object)`.
+        if method.view() != own && !g.cache().collection_bridge(g.get().owner, method) { g.write_bridge_to(f, target, name, method) }
+    }
+}
+
+/// Writes one of them.
+fn GenPtr.write_bridge_to(g: codegen.GenPtr, f: types.FunSymPtr, target: types.FunSymPtr, name: arena.Bytes, method: arena.Bytes) needs { arena.Memory } {
+    let is_boxing = has_text(f.get().BoxingBridges, method)
+    g.write_bridge(Bridge { method, target: name, params: bridgeParams(target), result: types.JVMRet(target), is_boxing, over: f.get().BridgeOf.get(method), by: f })
+    g.get().cls.LastMethod().CopyDeclared(g.get().cls.Method(name, funDesc(target)))
+}
+
+/// Writes the bridges of a property's accessors.
+fn GenPtr.write_accessor_bridges(g: codegen.GenPtr, p: types.VarSymPtr) needs { arena.Memory } {
+    for method in p.get().Bridges.view() {
+        if g.cache().collection_bridge(g.get().owner, method) { continue }
+        g.write_getter_bridge(p, method, types.InstanceGetterJVM(p))
+        g.copy_to_bridge(p, .Get)
+    }
+    for method in p.get().SetterBridges.view() {
+        let value = types.VarSymPtr.new_(types.VarSym { Name: arena.text("value"), Type: types.FieldType(p), Kind: .Param })
+        g.write_setter_bridge(p, method, types.InstanceSetterJVM(p), p.get().Contexts.duplicate().with(value))
+        g.copy_to_bridge(p, .Set)
+    }
+}
+
+/// Gives the bridge written last the annotations of an accessor. It isn't `@Composable`.
+priv fn GenPtr.copy_to_bridge(g: codegen.GenPtr, p: types.VarSymPtr, site: Site) needs { arena.Memory } {
+    let m = g.get().cls.LastMethod()
+    g.copy_accessor_annotations(m, p, site)
+    m.CopyDeclared(m)
+}
+
+/// Writes a bridge to the getter `target` of a property. It boxes the value of a value class if the overridden getter returns something else, as a type
+/// parameter's value.
+fn GenPtr.write_getter_bridge(g: codegen.GenPtr, p: types.VarSymPtr, method: arena.Bytes, target: arena.Bytes) needs { arena.Memory } {
+    let (over, result) = (p.get().BridgeOf.get(method), types.GetterType(p))
+    let is_boxing = types.Unboxed(result) && !over.is_nil() && !types.Unboxed(over.get().Ret)
+    g.write_bridge(Bridge { method, target, params: p.get().Contexts, result, is_boxing, over })
+}
+
+/// Writes a bridge to the setter `target`. One that takes a box gets it as it is.
+fn GenPtr.write_setter_bridge(g: codegen.GenPtr, p: types.VarSymPtr, method: arena.Bytes, target: arena.Bytes, params: arena.Row<types.VarSymPtr>) needs { arena.Memory } {
+    let over = if p.get().BoxedSetter { types.FunSymPtr {} } else { p.get().BridgeOf.get(method) }
+    g.write_bridge(Bridge { method, target, params, result: types.UnitType, over })
+}
+
+fn GenPtr.write_bridge(g: codegen.GenPtr, b: Bridge) needs { arena.Memory } {
+    let class = g.get().owner
+    let start = jvm.descriptor_start(b.method.view()) ?? { return }
+    let method = b.method.view()
+    let (name, descriptor) = (method[0..start], method[start..method.len()])
+    // As with kotlinc, those that a `CharSequence` and a `Number` have for `length`, `get` and `toInt` are ordinary final methods.
+    let is_final = (method == b"length()I" || method == b"charAt(I)C") && is_char_sequence(class) || is_number_conversion(b.method) && is_number(class)
+    if is_final && has_final_bridge(class, b.method) { return }
+    let access = if is_final { jvm.ACC_PUBLIC | jvm.ACC_FINAL } else { jvm.ACC_PUBLIC | jvm.ACC_BRIDGE | jvm.ACC_SYNTHETIC }
+    let given = jvm_parameters(descriptor)
+    let target = b.target_descriptor(descriptor, given)
+    // `FunctionN.invoke` takes the arguments in an array.
+    let is_spread = descriptor == b"([Ljava/lang/Object;)Ljava/lang/Object;" && b.params.len() > 22
+    g.begin(if is_spread { access | jvm.ACC_FINAL } else { access }, name, descriptor)
+    if name == b"charAt" { name_params(g.get().cls.LastMethod(), named_all(["index"])) }
+    g.get().cls.Throws(b.exceptions())
+    let _ = g.new_local(class_descriptor(class.get().Name.view()).view())
+    let array: Option<i64> = .None
+    if is_spread {
+        array = .Some(g.new_local(given[0].view()))
+        given = [arena.text("Ljava/lang/Object;") for _ in b.params.view()]
+    }
+    let slots = [g.new_local(p.view()) for p in given]
+    if array is .Some(slot) { spreadArgs(g.get().code, slot, arena.Row.of<i64>(slots)) }
+    g.convert_arguments(b, given, slots, target.view())
+    g.call_on(class, b.target.view(), target.view())
+    let (result, returned) = (jvm_result(descriptor), jvm_result(target.view()))
+    if returned == b"V" && result != b"V" {
+        g.unitValue()
+    } else if types.Unboxed(b.result) && (result != returned || b.is_boxing) {
+        g.boxValue(b.result)
+    } else if !b.over.is_nil() && types.Unboxed(types.JVMRet(b.over)) && !types.Unboxed(b.result) && result != returned {
+        g.unbox_object(types.JVMRet(b.over))
+    } else {
+        g.convert_to(returned, result)
+    }
+    g.return_as(result)
+    g.check()
+}
+
+/// Loads the object and the arguments for the override.
+priv fn GenPtr.convert_arguments(g: codegen.GenPtr, b: Bridge, given: [arena.Bytes], slots: [i64], target: [u8]) needs { arena.Memory } {
+    let (taken, params) = (jvm_parameters(target), b.params.view())
+    g.local(jvm.ALOAD, 0)
+    for i in 0..given.len() {
+        g.load_as(given[i].view(), slots[i])
+        if i < params.len() && types.Unboxed(params[i].get().Type) && (given[i].view() != taken[i].view() || b.takes_box(i.to_i64())) {
+            g.unbox_object(params[i].get().Type)
+        } else {
+            g.convert_to(given[i].view(), taken[i].view())
+        }
+    }
+}
+
+/// The descriptor of the override's method. The `Composer` and the ints of a composable function, and the continuation of a suspend function and its
+/// result, are passed on as they are. The `invoke` of a suspend function type takes the continuation as an `Object`.
+priv fn Bridge.target_descriptor(b: Bridge, descriptor: [u8], given: [arena.Bytes]) -> arena.Bytes needs { arena.Memory } {
+    let own = method_descriptor(b.params.view(), b.result)
+    let count = b.params.view().len()
+    if given.len() > count + 1 && given[count].is("Landroidx/compose/runtime/Composer;") { return types.ComposeDesc(own, (given.len() - count - 1).to_i64()) }
+    if given.len() == count + 1 || descriptor.ends_with("Lkotlin/coroutines/Continuation;)Ljava/lang/Object;") { types.SuspendDesc(own) } else { own }
+}
+
+/// Whether the overridden function takes parameter `i`, which counts the receiver, as an object and the override takes the value of a value class unboxed. It
+/// does for a type parameter, whose erasure is the box. The override takes some `Result`s as objects, too.
+priv fn Bridge.takes_box(b: Bridge, i: i64) -> bool needs { arena.Memory } {
+    if b.over.is_nil() { return false }
+    let params = b.over.get().Params
+    // -1 is the receiver.
+    let at = i - (b.params.len() - params.len())
+    if at < -1 || at == -1 && !b.over.get().Ext || at >= params.len() { return false }
+    if !b.by.is_nil() && b.by.get().BoxedParams.view().any({ boxed => boxed == at }) { return false }
+    !types.Unboxed(if at == -1 { b.over.get().Recv } else { params.at(at).get().Type })
+}
+
+/// The exceptions that a bridge declares. kotlinc copies the annotations of the overridden function onto it, then those of the override, and takes the
+/// first `@Throws`: the overridden function's wins, even an empty one. It knows those of compiled classes from their methods (KT-89698).
+priv fn Bridge.exceptions(b: Bridge) -> arena.Row<arena.Bytes> needs { arena.Memory } {
+    if !b.over.is_nil() && !b.over.get().Throws.is_nil() { return b.over.get().Throws }
+    if b.by.is_nil() { arena.Row<arena.Bytes> {} } else { b.by.get().Throws }
+}
+
+/// Whether a superclass has the final bridge for `CharSequence` or `Number`, which calls the class's override, too.
+priv fn has_final_bridge(class: types.ClassSymPtr, method: arena.Bytes) -> bool needs { arena.Memory } {
+    let super = class.get().Super
+    while !super.is_nil() {
+        super.Ensure()
+        if super.get().External {
+            if super.get().JVMMethods.get(method) & jvm.ACC_FINAL != 0 { return true }
+        } else {
+            if is_bridge_of(super, method) { return true }
+            if syntax.node(super.get().Decl) is .ClassDecl(d) && d.get().InheritedBridges.view().any({ b => b.Bridge.view() == method.view() }) { return true }
+        }
+        super = super.get().Super
+    }
+    false
+}
+
+priv fn is_char_sequence(class: types.ClassSymPtr) -> bool needs { arena.Memory } {
+    let found = false
+    class.Supertypes({ s =>
+        found = found || s.get().Name.is("java/lang/CharSequence")
+        !found
+    })
+    found
+}
+
+priv const NUMBER_CONVERSIONS: [str; 6] = [
+    "byteValue()B", "shortValue()S", "intValue()I", "longValue()J", "floatValue()F", "doubleValue()D",
+]
+
+/// Whether it's a method of `java.lang.Number`, by name and descriptor.
+priv fn is_number_conversion(method: arena.Bytes) -> bool needs { arena.Memory } { NUMBER_CONVERSIONS.any({ name => method.is(name) }) }
+
+/// Whether a class is `java.lang.Number` or extends it.
+fn is_number(class: types.ClassSymPtr) -> bool needs { arena.Memory } {
+    let k = class
+    while !k.is_nil() {
+        if k.get().Name.is("java/lang/Number") { return true }
+        k = k.get().Super
+    }
+    false
+}

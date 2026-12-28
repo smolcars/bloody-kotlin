@@ -1,0 +1,227 @@
+/// The extension functions that a call may mean. As in Kotlin a level of scope whose extensions can't take the arguments gives way to the next one: an internal `C.use(close, block)` to the library's `T.use(block)`.
+namespace check
+
+/// The search for the extensions of a name that a call may mean
+priv struct ExtensionSearch {
+    c: check.CheckerPtr
+    name: arena.Bytes
+    receiver: types.Type
+    /// The call, or nil to find the extensions for any
+    x: syntax.CallPtr
+    given: ArgumentTypes
+    /// The extensions of the first level that gave way. They are the ones for the errors if no other level has any.
+    gave_way: Option<arena.Row<check.Callee>> = .None
+}
+
+/// Whether an extension declared for the type `declared` may be called on a value of type `t`, as their classes tell. The inference checks type arguments and bounds.
+pub fn CheckerPtr.recvFits(c: check.CheckerPtr, t: types.Type, declared: types.Type) -> bool needs { arena.Memory } {
+    if declared.kind == .Invalid { return false }
+    if t.kind == .Invalid && c.get().checking.errorRecv { return true }
+    if types.MayBeNull(t) && !t.is_platform && !types.MayBeNull(declared) { return false }
+    // `todo() * ""` can be `Int.times`, as Nothing is a subtype of every type.
+    if declared.IsParam() || t.kind == .Null || t.kind == .Nothing { return true }
+    let expected = declared.NonNull()
+    match expected.kind {
+        .Any => true
+        .Class => c.isSubclass(t, expected.class)
+        _ => t.NonNull().kind == expected.kind
+    }
+}
+
+/// The extensions named `name` that the call `x` on a value of type `receiver` may mean. If none can take the arguments, the first level's are returned for their errors. `x` is nil to ask for any call.
+pub fn CheckerPtr.extCalleesFor(c: check.CheckerPtr, name: arena.Bytes, receiver: types.Type, x: syntax.CallPtr) -> arena.Row<check.Callee> needs { arena.Memory } {
+    // The `of` of a collection literal is a member of the companion object. K2 looks no further.
+    let literal = c.get().state.clOfCall
+    if !literal.is_nil() && (x.is_nil() || x == literal) && name.is("of") && receiver.kind == .Class && c.get().state.clOfComp == receiver.class { return arena.Row<check.Callee> {} }
+    if name.is("iterator") && receiver.NonNull().IsArray() && c.get().u.get().ext.get().tableShared.get().kotlin {
+        // It's a member in Kotlin, but a static function of the library on the JVM.
+        let f = c.arrayIterator(receiver.NonNull())
+        if !f.is_nil() { return arena.Row.of<check.Callee>([extension_callee(f, receiver)]) }
+    }
+    let search = ExtensionSearch { c: c, name: name, receiver: receiver, x: x, given: ArgumentTypes { x: x } }
+    if c.qualified_extension(name) is .Some((package, simple)) { return search.fitting(c.get().u.get().ext.pkgFuns(package, simple)) }
+    let found = search.in_local_scopes()
+    if found.len() == 0 { found = search.of_receivers(false) }
+    if found.len() == 0 { found = search.in_class() }
+    if found.len() == 0 { found = search.of_receivers(true) }
+    if found.len() == 0 { found = search.in_imported_objects() }
+    if found.len() == 0 { found = search.at_top_level() }
+    if found.len() == 0 && search.gave_way is .Some(first) { first } else { found }
+}
+
+priv fn extension_callee(f: types.FunSymPtr, receiver: types.Type) -> check.Callee needs { arena.Memory } { check.Callee { f: f, tparams: f.get().TypeParams, ext: receiver } }
+
+/// The local extension functions. `2.foo()` is an outer `Int.foo` and not an inner `Long.foo`.
+priv fn ExtensionSearch.in_local_scopes(mut s: ExtensionSearch) -> arena.Row<check.Callee> needs { arena.Memory } {
+    if s.c.get().state.r#scope.is_nil() { return arena.Row<check.Callee> {} }
+    let levels = s.c.localExtLevels(s.name)
+    for i in 0..levels.len() {
+        let found = s.fitting(levels.at(i))
+        if found.len() > 0 { return found }
+    }
+    arena.Row<check.Callee> {}
+}
+
+/// The extensions that the classes of the lambdas' implicit receivers declare, from the innermost: `SelectClause1<Q>.invoke` of a SelectBuilder in `select { d.onAwait { } }`. The receivers outside the class around the code, which `are_outer`, come after that class.
+priv fn ExtensionSearch.of_receivers(mut s: ExtensionSearch, are_outer: bool) -> arena.Row<check.Callee> needs { arena.Memory } {
+    let c = s.c
+    for i in 0..c.get().state.recvs.len() {
+        let r = c.nth_receiver(i)
+        if r.outer != are_outer { continue }
+        let t = c.get().state.r#scope.narrowed(r.sym).NonNull()
+        let class = c.classOf(t)
+        if class.is_nil() || !c.mayHaveMemberExts(class) { continue }
+        let found = s.fitting(c.memberExtMethods(class, s.name))
+        if found.len() == 0 { continue }
+        for j in 0..found.len() {
+            let callee = found.at(j)
+            callee.dispatchRecv = .Some(r)
+            callee.recv = c.memberSubst(t, callee.f.get().Owner)
+            found.set(j, callee)
+        }
+        return found
+    }
+    arena.Row<check.Callee> {}
+}
+
+/// The extensions that the class around the code declares, and then those of the objects in scope, the companion objects.
+priv fn ExtensionSearch.in_class(mut s: ExtensionSearch) -> arena.Row<check.Callee> needs { arena.Memory } {
+    let c = s.c
+    if c.get().state.cls.is_nil() { return arena.Row<check.Callee> {} }
+    let own = s.fitting_types(c.memberExtMethods(c.get().state.cls, s.name))
+    if own.len() > 0 {
+        c.captureThis()
+        for i in 0..own.len() {
+            let callee = own.at(i)
+            // The function can be a superclass's.
+            callee.recv = c.memberSubst(c.get().state.cls.This(), callee.f.get().Owner)
+            own.set(i, callee)
+        }
+        return own
+    }
+    let objects = c.scopeObjects()
+    for i in 0..objects.len() {
+        let found = s.fitting_types(c.memberExtMethods(objects.at(i), s.name))
+        if found.len() > 0 { return check.dispatchOn(found, objects.at(i)) }
+    }
+    arena.Row<check.Callee> {}
+}
+
+/// The extensions that are imported from objects.
+priv fn ExtensionSearch.in_imported_objects(mut s: ExtensionSearch) -> arena.Row<check.Callee> needs { arena.Memory } {
+    let imports = s.c.memberImportsOf(s.name)
+    for i in 0..imports.len() {
+        let each = imports.at(i)
+        if !each.owner.get().Object { continue }
+        let found = s.fitting(s.c.memberExtMethods(each.owner, each.name))
+        if found.len() > 0 { return check.dispatchOn(found, each.owner) }
+    }
+    arena.Row<check.Callee> {}
+}
+
+/// The top-level extensions, by levels: those imported by name, the package's, the star-imported ones and the class path's.
+///
+/// A level gives way to another if only that takes the types of the arguments: the program's `String.prependIndent(Int)` to kotlin.text's `String.prependIndent(String)`.
+priv fn ExtensionSearch.at_top_level(mut s: ExtensionSearch) -> arena.Row<check.Callee> needs { arena.Memory } {
+    let (c, x, name) = (s.c, s.x, s.name)
+    let starred = arena.Row<types.FunSymPtr> {}
+    let packages = c.get().fileImports.userStars
+    for i in 0..packages.len() { starred.push_all(c.funsOf(packages.at(i), name)) }
+    let written = arena.Row.of<arena.Row<types.FunSymPtr>>([c.get().fileImports.userFuns.get(name), c.get().fileImports.funImports.get(name), c.funsOf(c.get().pkg, name), starred])
+    let levels = written.with_all(c.extLevels(name, s.receiver))
+    let first = arena.Row<check.Callee> {}
+    for i in 0..levels.len() {
+        let found = s.fitting(levels.at(i))
+        if found.len() == 0 { continue }
+        if x.is_nil() { return found }
+        if first.len() == 0 {
+            first = found
+            continue
+        }
+        if c.take_whatever(first, found, x) { continue }
+        let given = s.given.get(c)
+        if c.takeTypes(check.calleeFuns(first), x, given) { return first }
+        // takeTypes takes `1` and `'c'` for two `T : Comparable<T>`, but inferTakes doesn't.
+        if c.takeTypes(check.calleeFuns(found), x, given) && c.inferTakes(found, x, given) { return found }
+    }
+    first
+}
+
+/// The `functions` of one level of scope that the call may mean. It's none if the level gives way to the next.
+priv fn ExtensionSearch.fitting(mut s: ExtensionSearch, functions: arena.Row<types.FunSymPtr>) -> arena.Row<check.Callee> needs { arena.Memory } {
+    let (c, x, receiver) = (s.c, s.x, s.receiver)
+    let found = arena.Row<check.Callee> {}
+    for i in 0..functions.len() {
+        let f = functions.at(i)
+        if f.get().Ext && c.recvFits(receiver, f.get().Recv) { found.push(extension_callee(f, receiver)) }
+    }
+    // The private extensions of other files give way to those that can be seen, as with two files' private `Modifier.preview()`.
+    if found.any_match({ callee => c.hiddenFun(callee.f) }) {
+        let visible = found.duplicate().remove_matching({ callee => c.hiddenFun(callee.f) })
+        if visible.len() == 0 { return s.give_way(found) }
+        found = visible
+    }
+    if x.is_nil() || found.len() == 0 { return found }
+    if x.get().Operator {
+        // `42()` isn't a call of `foo` for `import foo.foo as invoke`. In K2 a level without any operator gives way: a local `fun Example.minus` to a top-level operator for `a - b`.
+        if !found.any_match({ callee => callee.f.get().Operator }) { return s.give_way(found) }
+        found = found.remove_matching({ callee => !callee.f.get().Operator })
+    } else if x.get().Infix && !found.any_match({ callee => callee.f.get().Infix }) {
+        return s.give_way(found)
+    }
+    if found.any_match({ callee => c.extension_may_take(callee.f, receiver, x) }) { found } else { s.give_way(found) }
+}
+
+/// `fitting` for the extensions that a class declares. They also give way if they don't take the types of the arguments: a class's `Prefs.get(key, gson: Gson)` to an imported `Prefs.get(key, default: T)` for `get(key, 0)`.
+priv fn ExtensionSearch.fitting_types(mut s: ExtensionSearch, functions: arena.Row<types.FunSymPtr>) -> arena.Row<check.Callee> needs { arena.Memory } {
+    let (c, x) = (s.c, s.x)
+    let found = s.fitting(functions)
+    if x.is_nil() || found.len() == 0 { return found }
+    let given = s.given.get(c)
+    if c.takeTypes(check.calleeFuns(found), x, given) { found } else { s.give_way(found) }
+}
+
+/// Goes on to the next level of scope, and keeps the extensions of this one if it's the first that does.
+priv fn ExtensionSearch.give_way(mut s: ExtensionSearch, found: arena.Row<check.Callee>) -> arena.Row<check.Callee> {
+    if s.gave_way is .None { s.gave_way = .Some(found) }
+    arena.Row<check.Callee> {}
+}
+
+/// Whether the extension `f` may take the arguments of the call `x` and the type arguments of its receiver.
+priv fn CheckerPtr.extension_may_take(c: check.CheckerPtr, f: types.FunSymPtr, receiver: types.Type, x: syntax.CallPtr) -> bool needs { arena.Memory } {
+    let declared = f.get().Recv
+    if !c.recvTakes(receiver, declared) || !c.mayTake(f, x) { return false }
+    // The type arguments of a member's class say more about its receiver.
+    let owner = f.get().Owner
+    if !owner.is_nil() && declared.Has({ part => part.IsParam() && owner.get().TypeParams.any_match({ p => p == part.Param() }) }) { return true }
+    // An imported `List<Map<K, V>>.flatten()` leaves a `List<List<T>>` to the library's. A `List<T>` takes whatever its class does.
+    let has_nested_types = types.ArgsPtr.List(declared.args).any_match({ a => a.variance != .Star && !a.T.IsParam() })
+    if declared.IsParam() || !has_nested_types || !declared.HasParams() || receiver.HasVars() { return true }
+    !c.recvContradicts(f, receiver, x.get().exprBase.P).0 && !c.recvOutOf(f, receiver, x.get().exprBase.P)
+}
+
+// Comparing two levels
+
+/// Whether one of the `callees` takes the arguments of the call `x` wherever one of the `others` does, as takeTypes has it. The types of their parameters tell that without those of the arguments: the program's `BigInteger.plus(BigInteger)` and the library's.
+priv fn CheckerPtr.take_whatever(c: check.CheckerPtr, callees: arena.Row<check.Callee>, others: arena.Row<check.Callee>, x: syntax.CallPtr) -> bool needs { arena.Memory } {
+    !others.any_match({ other => !callees.any_match({ callee => c.takes_as_much(callee.f, other.f, x) }) })
+}
+
+priv fn CheckerPtr.takes_as_much(c: check.CheckerPtr, f: types.FunSymPtr, other: types.FunSymPtr, x: syntax.CallPtr) -> bool needs { arena.Memory } {
+    let (places, is_mapped) = check.mapArgs(f, x)
+    let (other_places, is_other_mapped) = check.mapArgs(other, x)
+    if !is_mapped || !is_other_mapped || f.get().Unsupported { return !is_other_mapped }
+    let callee = check.CalleePtr.new_(check.Callee { f: f, amap: places, names: x.get().Names })
+    let other_callee = check.CalleePtr.new_(check.Callee { f: other, amap: other_places, names: x.get().Names })
+    for i in 0..x.get().Args.len() { if !c.accepts_as_much(callee.argType(i, x.get().Args), other_callee.argType(i, x.get().Args)) { return false } }
+    true
+}
+
+/// Whether a parameter of type `t` accepts all that one of type `other` does.
+priv fn CheckerPtr.accepts_as_much(c: check.CheckerPtr, t: types.Type, other: types.Type) -> bool needs { arena.Memory } {
+    if types.Type.same(t, other) || t.IsParam() && t.Param().get().Bounds.len() == 0 { return true }
+    if other.kind == .Invalid || other.HasParams() || other.HasVars() || t.HasParams() || t.HasVars() || !c.subtype(other, t) { return false }
+    // A function that converts to `other` isn't a `t`, unless that is Any (see passesFor).
+    let own = other.NonNull()
+    !(check.samInterface(own) || own.IsSuspendFunc()) || types.Type.same(t.NonNull(), types.AnyType)
+}

@@ -323,6 +323,10 @@ that returns one. None has a fix planned yet.
   expression body. With 2.2, context parameters and `@all:` still compile.
 - Internal members of a library's classes stay refused in code with
   `@Suppress("INVISIBLE_REFERENCE")`. JetBrains' compiler lets it use them.
+- Under `@Suppress("INVISIBLE_REFERENCE")`, `for` calls a private member `iterator()`
+  where a visible extension fits too. So does any call in a lambda whose types a
+  builder infers, as that of `buildList { }`, if the builder's call as a whole needs
+  the annotation. JetBrains' compiler takes the visible one.
 - A private annotation class nested in a class of the program can be used as an
   annotation outside it. One at the top level can't be used in other files.
 - `@Suppress` on a statement or an expression also hides what follows it on its

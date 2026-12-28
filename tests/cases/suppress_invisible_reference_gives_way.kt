@@ -76,3 +76,75 @@ fun main() { println(inside() + C().f()) }
 // FILE: lib/l/L.kt
 package l
 internal fun hidden() = 1
+// CASE: members, literals and functions of other files
+import kotlin.reflect.KProperty
+import l.*
+class S(var w: String) {
+    private fun f() = "private member"
+    private var p = "private p"
+    private operator fun plus(o: S) = "private plus"
+    private operator fun invoke() = "private invoke"
+    private operator fun plusAssign(s: String) { w = "private plusAssign" }
+    private operator fun set(i: Int, v: String) { w = "private set" }
+    private operator fun component1() = "private component"
+}
+fun S.f() = "public f"
+var S.p: String
+    get() = "public p"
+    set(v) { w = "public p = $v" }
+operator fun S.plus(o: S) = "public plus"
+operator fun S.invoke() = "public invoke"
+operator fun S.plusAssign(s: String) { w = "public plusAssign" }
+operator fun S.set(i: Int, v: String) { w = "public set" }
+operator fun S.component1() = "public component"
+fun lit(x: Long) = "public lit"
+class P { private operator fun provideDelegate(t: Any?, p: KProperty<*>) = "hidden"; operator fun getValue(t: Any?, p: KProperty<*>) = "own" }
+val ordinary by P()
+@Suppress("INVISIBLE_REFERENCE") val suppressed by P()
+@Suppress("INVISIBLE_REFERENCE") fun use(s: S) {
+    println(s.f() + ", " + s.p + ", " + (s + s) + ", " + s() + ", " + with(s) { f() + ", " + p } + ", " + (s::f)())
+    println(s.f() + ", " + lit(1) + ", " + hidden(lit(2)))
+    s.p = "v"
+    println(s.w)
+    s += "q"
+    println(s.w)
+    s[0] = "z"
+    println(s.w)
+    val (c) = s
+    println(c)
+    println(1)
+    println(listOf(1, 2))
+    println(listOf(3).map { hidden(lit(4)) + s.f() })
+}
+fun main() {
+    println(ordinary + suppressed)
+    use(S(""))
+}
+// FILE: Other.kt
+private fun lit(x: Int) = "private lit"
+private fun println(x: Int) = kotlin.io.println("private println")
+private fun <T> listOf(vararg x: T) = "private listOf"
+// FILE: lib/l/L.kt
+package l
+internal fun hidden(x: String) = "hidden $x"
+// CASE: what is visible in a library doesn't fit
+import l.*
+import m.*
+@Suppress("INVISIBLE_REFERENCE") fun same(s: Same) = s.v + " " + Same().v
+@Suppress("INVISIBLE_REFERENCE") fun main() {
+    println("".e(1) + " " + "".e("") + " " + "".several(1, 2) + " " + "".several(1) + " " + lit(1))
+    println(same(Same()) + " " + ordinary(Same()))
+}
+fun ordinary(s: Same) = s.v + " " + Same().v
+// FILE: lib/l/L.kt
+package l
+internal fun String.e(x: Int) = "internal e"
+fun String.e(x: String) = "public e"
+internal fun String.several(a: Int, b: Int) = "internal several"
+fun String.several(a: Int) = "public several"
+internal fun lit(x: Int) = "internal lit"
+fun lit(x: Long) = "public lit"
+internal class Same { val v = "internal Same" }
+// FILE: lib/m/M.kt
+package m
+class Same { val v = "public Same" }

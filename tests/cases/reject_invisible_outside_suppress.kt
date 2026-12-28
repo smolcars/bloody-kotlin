@@ -150,3 +150,26 @@ fun extensionAfter() { 1.hiddenExtension() }
 package l
 internal fun hiddenFun() = 3
 internal fun Int.hiddenExtension() = this
+// CASE: a constant that a class inherits
+// REJECT: cannot access
+const val N = "INVISIBLE_REFERENCE"
+class C : B() { @Suppress(N) class D : H() { fun f() = pf() } }
+open class B : A()
+open class A { companion object { const val N = "UNUSED" } }
+open class H
+// FILE: Other.kt
+private fun pf() = 1
+// CASE: an unsafe call comes before what can't be seen
+// REJECT: nullable
+class M { fun m() = 1 }
+fun String.f() = 1
+fun extension(s: String?) = s.f()
+fun member(m: M?) = m.m()
+fun hidden(s: String?) = s.h()
+@Suppress("INVISIBLE_REFERENCE") fun extensionInside(s: String?) = s.f()
+@Suppress("INVISIBLE_REFERENCE") fun memberInside(m: M?) = m.m()
+@Suppress("INVISIBLE_REFERENCE") fun hiddenInside(s: String?) = s.h()
+// FILE: Other.kt
+private fun String?.f() = 2
+private fun M?.m() = 2
+private fun String?.h() = 2

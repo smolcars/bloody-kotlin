@@ -81,7 +81,8 @@ release wait until it is done.
 
 Go is gone when `compiler/typeid` is deleted, `rt/` holds nothing that
 imitates Go, no code uses `rt.Iface`, and no record is read and written
-field by field at offsets (`rt.Field`). `rt.Map`, `rt.Slice`, `rt.Str`,
+field by field at offsets (`rt.Field`). Reads take the whole record now,
+`p.get().Name`, and only writes still go to an offset. `rt.Map`, `rt.Slice`, `rt.Str`,
 `rt.Func` and `compiler/gen` are gone.
 
 The name `rt.Go` is gone too, but not what it stood for: nearly every function
@@ -104,6 +105,12 @@ each part has one owner:
 Speed and memory have no limits per change until then, except that nothing may
 get about twice as slow, run out of memory or get slow with the size of the
 input. A speed pass comes at the end.
+
+For the speed pass: `p.get().Name` is a single load, but where the field goes
+straight into a function that isn't inlined, as in `f(p.get().Type)`, that
+function gets its address, and the whole record is copied. The compiler has
+about 5,000 such copies, which cost 3 to 5% of its CPU time. Read the field into
+a variable first where it is hot, or inline the function.
 
 CI runs on Linux only. The native code for files and processes needs one run on
 macOS and one on Windows before the end.

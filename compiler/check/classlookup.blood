@@ -1,0 +1,724 @@
+/// What a name is of: a class, a typealias or a package, looked up in Kotlin's order.
+namespace check
+
+pub fn Classifier.is_none(k: Classifier) -> bool { k.cls.is_nil() && k.alias.is_nil() }
+
+/// Resolves a simple name of a class or an alias: nested in the enclosing classes, explicit imports, the file's package, star imports,
+/// then the default imports.
+pub fn CheckerPtr.findClassifier(c: CheckerPtr, name: rt.Str) -> Classifier needs { rt.Go } {
+    if !c.r#scope().is_nil() {
+        // A local class or alias.
+        let found = c.r#scope().findClassifierPast(name, { class => c.is_skipped(Classifier { cls: class }) })
+        if !found.is_none() { return found }
+    }
+    let (nested, is_visible) = c.nested_and_visible(name)
+    if is_visible && !hiddenClass(nested.cls) { return nested }
+    let (found, is_known) = c.classCache().read(name)
+    let is_skipping = c.skipped() != .Nothing
+    if is_skipping || !is_known {
+        found = c.findClassifier1(name)
+        if !is_skipping { c.classCache().set(name, found) }
+    }
+    // A nested class that is invisible or deprecated with level HIDDEN gives way to the classes outside, as K2's: found only if nothing
+    // else is, its use is an error.
+    if found.is_none() { nested } else { found }
+}
+
+/// Resolves a simple name outside of the classes around the code.
+///
+/// Another file's private class or alias is found only if nothing else is: pack1's private SomeClass doesn't hide pack2's by
+/// `import pack1.*`, `import pack2.*`. Nor does a class deprecated with level HIDDEN, imported explicitly or not, as K2's: its use is an
+/// error.
+pub fn CheckerPtr.findClassifier1(c: CheckerPtr, name: rt.Str) -> Classifier needs { rt.Go } {
+    let hidden = Classifier {}
+    let (imported, is_imported) = c.imports().read(name)
+    if is_imported && c.sees(Classifier { cls: imported }, mut hidden) { return Classifier { cls: imported } }
+    if c.aliasImports().find(name) is .Some(alias) { return Classifier { alias: alias } }
+    if c.classifier_of_package(c.pkg(), name, mut hidden) is .Some(found) { return found }
+    let stars = c.userStars()
+    for i in 0..stars.len() {
+        if c.classifier_of_package(stars.at(i), name, mut hidden) is .Some(found) { return found }
+    }
+    let owners = c.starOwners()
+    for i in 0..owners.len() {
+        let class = Classifier { cls: c.importedNested(owners.at(i), name) }
+        if !class.is_none() && c.sees(class, mut hidden) { return class }
+        // `import p.Owner.*`: its nested aliases too.
+        let nested_alias = Classifier { alias: owners.at(i).Aliases().get(name) }
+        if !nested_alias.is_none() && c.sees(nested_alias, mut hidden) { return nested_alias }
+    }
+    // The program's own classes in a default-imported package, as kotlin.RichError of a program compiled with
+    // -Xallow-kotlin-package.
+    for package in default_packages() {
+        let own = c.u().Pkgs().get(package)
+        if own.is_nil() || own == c.pkg() { continue }
+        if c.classifier_of_package(own, name, mut hidden) is .Some(found) { return found }
+    }
+    let class = Classifier { cls: c.extClass(name) }
+    if !class.is_none() && c.sees(class, mut hidden) { return class }
+    let library_alias = c.extAlias(name)
+    if !library_alias.is_nil() { return Classifier { alias: library_alias } }
+    if name.is("NonError") && c.richErrors() && !c.renamedAway(rt.text("kotlin"), name) { return Classifier { cls: c.nonErrorClass() } }
+    hidden
+}
+
+/// The class or alias of a name in a package of the program that the code can see.
+priv fn CheckerPtr.classifier_of_package(c: CheckerPtr, package: PackagePtr, name: rt.Str, mut hidden: Classifier) -> Option<Classifier> needs { rt.Go } {
+    if c.renamedAway(package.Name(), name) { return .None }
+    let class = Classifier { cls: package.Classes().get(name) }
+    if !class.is_none() && c.sees(class, mut hidden) { return .Some(class) }
+    let alias = Classifier { alias: package.Aliases().get(name) }
+    if !alias.is_none() && c.sees(alias, mut hidden) { return .Some(alias) }
+    .None
+}
+
+/// Whether the code can see a classifier. The first one that it can't is kept in `hidden`.
+priv fn CheckerPtr.sees(c: CheckerPtr, k: Classifier, mut hidden: Classifier) -> bool needs { rt.Go } {
+    if c.is_skipped(k) { return false }
+    if !c.privateElsewhere(k) && !hiddenClass(k.cls) { return true }
+    if hidden.is_none() { hidden = k }
+    false
+}
+
+/// Whether a class is deprecated with level HIDDEN.
+pub fn hiddenClass(class: types.ClassSymPtr) -> bool needs { rt.Go } {
+    if class.is_nil() { return false }
+    // The program's, as KT-14059's.
+    if !class.External() { return deprecation_of_class(class).level == .Hidden }
+    class.Ensure()
+    !class.Deprecated().is_nil() && class.Deprecated().Level().is("HIDDEN")
+}
+
+/// Resolves a simple name of a class on the class path.
+priv fn CheckerPtr.extClass(c: CheckerPtr, name: rt.Str) -> types.ClassSymPtr needs { rt.Go } {
+    if is_kotlin_type(name) { return if c.u().builtinNames() { c.libraryPackageClass(name) } else { types.ClassSymPtr {} } }
+    let ext = c.u().ext()
+    // A built-in class, as kotlin.Array, comes before the star imports: `import java.lang.reflect.*` doesn't hide it.
+    let array = types.ArrayByName(name)
+    if !array.is_nil() && !c.renamedAway(rt.text("kotlin"), name) { return array }
+    let has_kotlin = ext.tableShared().kotlin()
+    if has_kotlin && is_builtin_class(name) {
+        // But after the file's own package's: a Java interface Function in it hides kotlin.Function.
+        let own = c.file().Package().replace_all(rt.text("."), rt.text("/"))
+        if c.stars().len() > 0 && rt.Str.eq(c.stars().at(0), own) && ext.hasPackage(own) && !c.renamedAway(own, name) {
+            let class = ext.pkgClass(c.file().Package(), name)
+            if !class.is_nil() { return class }
+        }
+        let class = c.default_import(name)
+        if !class.is_nil() { return class }
+    }
+    // A class deprecated with level HIDDEN gives way to another star import's, as K2's.
+    let hidden = types.ClassSymPtr {}
+    let stars = c.starPkgs()
+    for i in 0..stars.len() {
+        let package = stars.at(i)
+        if c.renamedAway(package.name(), name) { continue }
+        let class = if has_kotlin { ext.pkgClassIn(package, name) } else { ext.classIn(package.path(), package.hash(), name) }
+        if class.is_nil() { continue }
+        if !hiddenClass(class) { return class }
+        if hidden.is_nil() { hidden = class }
+    }
+    if has_kotlin {
+        let class = c.default_import(name)
+        if !class.is_nil() { return class }
+    }
+    let class = if c.renamedAway(rt.text("java.lang"), name) { types.ClassSymPtr {} } else { ext.in_java_lang(name) }
+    if class.is_nil() { hidden } else { class }
+}
+
+/// The class on the class path that Kotlin's default imports give a simple name, or nil.
+priv fn CheckerPtr.default_import(c: CheckerPtr, name: rt.Str) -> types.ClassSymPtr needs { rt.Go } {
+    let packages = c.u().ext().defaultRefs()
+    for i in 0..packages.len() {
+        let class = c.u().ext().pkgClassIn(packages.at(i), name)
+        if !class.is_nil() && !c.renamedAway(packages.at(i).name(), name) { return class }
+    }
+    types.ClassSymPtr {}
+}
+
+/// Resolves a simple name of an alias on the class path that isn't one of a class, in the star imports, then the default imports.
+priv fn CheckerPtr.extAlias(c: CheckerPtr, name: rt.Str) -> types.AliasSymPtr needs { rt.Go } {
+    let ext = c.u().ext()
+    if is_kotlin_type(name) || !ext.tableShared().kotlin() { return types.AliasSymPtr {} }
+    let packages = rt.joined<PkgRefPtr>([c.starPkgs(), ext.defaultRefs()])
+    for i in 0..packages.len() {
+        let alias = ext.pkgAliasIn(packages.at(i), name)
+        if !alias.is_nil() && !c.renamedAway(packages.at(i).name(), name) { return alias }
+    }
+    types.AliasSymPtr {}
+}
+
+/// Resolves a simple name of a class.
+pub fn CheckerPtr.findClass(c: CheckerPtr, name: rt.Str) -> types.ClassSymPtr needs { rt.Go } { c.classifierClass(c.findClassifier(name)) }
+
+/// The class that a classifier is or that its alias expands to, or nil.
+pub fn CheckerPtr.classifierClass(c: CheckerPtr, k: Classifier) -> types.ClassSymPtr needs { rt.Go } { if k.alias.is_nil() { k.cls } else { c.aliasClass(k.alias) } }
+
+/// Resolves a simple or qualified class name.
+pub fn CheckerPtr.lookupClass(c: CheckerPtr, name: rt.Str) -> types.ClassSymPtr needs { rt.Go } { c.lookupClassOr(name, true) }
+
+/// lookupClass, or without the aliases that a qualified name can be of, for a caller that has looked for them: each part of a name would
+/// otherwise double the time of the parts before it.
+pub fn CheckerPtr.lookupClassOr(c: CheckerPtr, name: rt.Str, aliases: bool) -> types.ClassSymPtr needs { rt.Go } {
+    let dot = rt.text(".")
+    let end = rt.Str.last_index(name, dot)
+    if end < 0 { return c.findClass(name) }
+    let ext = c.u().ext()
+    let parts = rt.Str.split(name, dot)
+    let class = c.dottedClass(parts)
+    if !class.is_nil() { return class }
+    if parts.len() == 2 && parts.at(1).is("Companion") {
+        // `Int.Companion`, as an extension's receiver
+        let companion = c.builtinCompanion(parts.at(0))
+        if !companion.is_nil() { return companion }
+    }
+    if aliases {
+        // `a.b.Alias(x)`, `Outer.Alias.member`
+        let alias = c.lookupAlias(name)
+        if !alias.is_nil() { return c.aliasClass(alias) }
+    }
+    let first = c.findClass(parts.at(0))
+    if !first.is_nil() && first.External() && !aliasQualifier(c.findClassifier(parts.at(0)), parts) {
+        if !first.KotlinName().is_empty() {
+            // A nested type of a Kotlin collection type: Map.Entry.
+            let nested = first.KotlinName().concat(dot).concat(rt.Str.join(parts.from(1), dot))
+            if library.is_kotlin_collection(nested.raw()) { return ext.kclass(nested) }
+            // MutableMap has no Entry, though java.util.Map, the same class here, does.
+            if rt.Str.eq(first.KotlinName(), rt.text("kotlin/collections/").concat(parts.at(0))) { return types.ClassSymPtr {} }
+        }
+        // A nested class of a class on the class path: Thread.State.
+        let nested = ext.class(first.Name().concat(rt.text("$")).concat(rt.Str.join(parts.from(1), rt.text("$"))))
+        if !nested.is_nil() { return nested }
+    }
+    let named = ext.named(name.replace_all(dot, rt.text("/")))
+    if !named.is_nil() { return named }
+    // A nested type of a Kotlin collection type by its qualified name: kotlin.collections.Map.Entry.
+    let i = parts.len() - 1
+    while i >= 2 {
+        let nested = rt.Str.join(parts.sub(0, i), rt.text("/")).concat(dot).concat(rt.Str.join(parts.from(i), dot))
+        if library.is_kotlin_collection(nested.raw()) { return ext.kclass(nested) }
+        i -= 1
+    }
+    let nested = c.nested_in_library(parts)
+    if !nested.is_nil() || !ext.tableShared().kotlin() { return nested }
+    ext.pkgClass(name.sub(0, end), name.from(end + 1))
+}
+
+/// A nested class of a class on the class path by its qualified name, java.util.AbstractMap.SimpleEntry, or nil.
+priv fn CheckerPtr.nested_in_library(c: CheckerPtr, names: rt.Slice<rt.Str>) -> types.ClassSymPtr needs { rt.Go } {
+    let i = names.len() - 1
+    while i >= 2 {
+        let class = c.u().ext().class(rt.Str.join(names.sub(0, i), rt.text("/")).concat(rt.text("$")).concat(rt.Str.join(names.from(i), rt.text("$"))))
+        if !class.is_nil() { return class }
+        i -= 1
+    }
+    types.ClassSymPtr {}
+}
+
+/// The class of a name that is nested in a class, or nil.
+pub fn CheckerPtr.nestedOf(c: CheckerPtr, class: types.ClassSymPtr, name: rt.Str) -> types.ClassSymPtr needs { rt.Go } {
+    if !class.External() { return class.Nested().get(name) }
+    // `Foo.FOO` is the entry, not its class `Foo$FOO`.
+    if isEnumEntry(class, name) { return types.ClassSymPtr {} }
+    // Kotlin's Map.Entry and MutableMap.MutableEntry, one class on the JVM.
+    let nested = class.KotlinName().concat(rt.text(".")).concat(name)
+    if library.is_kotlin_collection(nested.raw()) { c.u().ext().kclass(nested) } else { c.u().ext().nestedNamed(class.Name(), name) }
+}
+
+/// The class of a name nested in the class that an import names (see importedClass), as nestedOf: kotlin.collections.Map's Entry, but no
+/// Entry of MutableMap, whose class on the JVM has one.
+pub fn CheckerPtr.importedNested(c: CheckerPtr, class: types.ClassSymPtr, name: rt.Str) -> types.ClassSymPtr needs { rt.Go } {
+    let nested = class.KotlinName().concat(rt.text(".")).concat(name)
+    if library.is_kotlin_collection(class.KotlinName().raw()) && !library.is_kotlin_collection(nested.raw()) { return types.ClassSymPtr {} }
+    let found = c.nestedOf(class, name)
+    if !found.is_nil() && is_metro_implementation(found) { types.ClassSymPtr {} } else { found }
+}
+
+/// The class that an import names by `path`, found as `class`: for java.util.Map, the Java class itself, not Kotlin's MutableMap.
+pub fn CheckerPtr.importedClass(c: CheckerPtr, class: types.ClassSymPtr, path: rt.Str) -> types.ClassSymPtr needs { rt.Go } {
+    let is_java_name = library.is_kotlin_collection(class.KotlinName().raw()) && rt.Str.eq(path.replace_all(rt.text("."), rt.text("/")), class.Name())
+    if is_java_name { c.u().ext().rawClass(class.Name()) } else { class }
+}
+
+/// A class of the program by its package and name, or nil.
+pub fn CheckerPtr.userClass(c: CheckerPtr, package: rt.Str, name: rt.Str) -> types.ClassSymPtr needs { rt.Go } {
+    let found = c.u().Pkgs().get(package)
+    if found.is_nil() || package.is_empty() { types.ClassSymPtr {} } else { found.Classes().get(name) }
+}
+
+/// The class that the first name of a qualified name is of in the root package, or that an alias there expands to, for a file of another
+/// package, which doesn't see the root package's classifiers by their simple names: as in K2 (KT-69985), `Klass.Nested` and
+/// `Klass.companionFun()` find the root package's Klass, though Klass alone doesn't.
+pub fn CheckerPtr.rootQualifier(c: CheckerPtr, name: rt.Str) -> types.ClassSymPtr needs { rt.Go } {
+    if c.pkg().is_nil() || c.pkg().Name().is_empty() { return types.ClassSymPtr {} }
+    let root = c.u().Pkgs().get(rt.Str {})
+    if !root.is_nil() {
+        let class = root.Classes().get(name)
+        if !class.is_nil() && !c.privateElsewhere(Classifier { cls: class }) { return class }
+        let alias = root.Aliases().get(name)
+        if !alias.is_nil() && !c.privateElsewhere(Classifier { alias: alias }) { return c.aliasClass(alias) }
+    }
+    let ext = c.u().ext()
+    let class = ext.named(name)
+    if !class.is_nil() && !privateClass(class) { return class }
+    // An alias of another module's.
+    if ext.tableShared().kotlin() { ext.pkgClass(rt.Str {}, name) } else { types.ClassSymPtr {} }
+}
+
+// Names in expressions
+
+/// The class that a simple name before a dot means, or nil for a built-in type that nothing hides.
+fn CheckerPtr.class_before_dot(c: CheckerPtr, name: rt.Str) -> types.ClassSymPtr needs { rt.Go } {
+    let class = c.findClass(name)
+    if class.is_nil() || !is_kotlin_type(name) || class.Name().eq(rt.text("kotlin/").concat(name)) { return class }
+    let alias = c.findClassifier(name).alias
+    let is_builtin = if alias.is_nil() { !c.hidesBuiltin(name) } else { c.is_builtin_despite(name, alias) }
+    if is_builtin { types.ClassSymPtr {} } else { class }
+}
+
+/// The class that an expression names, if it's a class name rather than a value: Math in `Math.max(a, b)`, or `java.util.Random`.
+pub fn CheckerPtr.classRef(c: CheckerPtr, x: syntax.Node) -> types.ClassSymPtr needs { rt.Go } {
+    match syntax.node(x) {
+        .Ident(name) => {
+            // The object of an imported member has already been bound. Its display name may also name a nested class at the call. A class
+            // name that stands for its companion still qualifies companion extensions on the class.
+            if !name.Object().is_nil() && rt.Str.eq(name.Name(), name.Object().DisplayName()) { return name.Object() }
+            if c.isVar(name.Name()) { return types.ClassSymPtr {} }
+            // Map of `import java.util.*`, `import some.*`
+            let default = c.starQualifierDefault(name.Name())
+            if !default.is_nil() { return default }
+            let class = c.class_before_dot(name.Name())
+            if class.is_nil() { c.rootQualifier(name.Name()) } else { class }
+        }
+        .Member(_) => {
+            let names = names_of_chain(x)
+            if names.len() == 0 || c.isVar(names.at(0)) { types.ClassSymPtr {} } else { c.class_of_names(names) }
+        }
+        _ => types.ClassSymPtr {}
+    }
+}
+
+/// The names of `a.b.c`, or none if the expression is another one.
+priv fn names_of_chain(x: syntax.Node) -> rt.Slice<rt.Str> needs { rt.Go } {
+    let names: Vec<rt.Str> = []
+    let left = x
+    while syntax.node(left) is .Member(member) && !member.Safe() {
+        names.push(member.Name())
+        left = member.X()
+    }
+    let (first, ok) = syntax.IdentPtr.narrow(left)
+    if !ok { return rt.Slice<rt.Str> {} }
+    names.push(first.Name())
+    names.reverse()
+    rt.slice_of<rt.Str>(names)
+}
+
+/// The class that a qualified name in an expression is of, or nil.
+priv fn CheckerPtr.class_of_names(c: CheckerPtr, names: rt.Slice<rt.Str>) -> types.ClassSymPtr needs { rt.Go } {
+    let ext = c.u().ext()
+    let head = names.at(0)
+    let dotted_name = rt.Str.join(names, rt.text("."))
+    let is_package = c.u().isPackage(head)
+    // `Map.Entry` of `import java.util.*`, `import some.*`
+    let default = c.starQualifierDefault(head)
+    let first = if default.is_nil() { c.class_before_dot(head) } else { default }
+    if !first.is_nil() && !(is_package && c.defaultImported(head, first)) {
+        // As in K2, a first name that is a classifier in scope names it, not a package: in a package with a class a, `a.b` is a's nested b
+        // or nothing, even next to a package a with a class b. `Thread.State`, `Outer.Nested`. A root package still beats a default
+        // import: `Package.Outer` in a package Package isn't java.lang.Package's. And an alias gives a qualifier only its class's
+        // companion: `Alias.Nested` is unresolved.
+        if !default.is_nil() || c.findClassifier(head).alias.is_nil() {
+            let class = c.nested_through(first, names)
+            if !class.is_nil() { return class }
+        }
+        // `Outer.Alias`
+        let alias = c.lookupAlias(dotted_name)
+        return if alias.is_nil() { types.ClassSymPtr {} } else { c.aliasClass(alias) }
+    }
+    let class = c.dottedClass(names)
+    if !class.is_nil() { return class }
+    // `a.b.Alias`
+    let alias = c.lookupAlias(dotted_name)
+    if !alias.is_nil() { return c.aliasClass(alias) }
+    if c.u().isPackage(dotted_name) { return types.ClassSymPtr {} }
+    if !is_package {
+        // `Klass.Nested` of the root package's Klass
+        let root = c.rootQualifier(head)
+        let nested = if root.is_nil() { root } else { c.nested_through(root, names) }
+        if !nested.is_nil() { return nested }
+    }
+    if c.binaryNestedName(names) { return types.ClassSymPtr {} }
+    let named = ext.named(rt.Str.join(names, rt.text("/")))
+    if !named.is_nil() { return named }
+    if ext.tableShared().kotlin() {
+        // A library's alias of a class: kotlin.NoSuchElementException.
+        let last = names.len() - 1
+        let of_alias = ext.pkgClass(rt.Str.join(names.sub(0, last), rt.text(".")), names.at(last))
+        if !of_alias.is_nil() { return of_alias }
+    }
+    c.nested_in_library(names)
+}
+
+/// The class that the names after the first lead to from a class, or nil.
+priv fn CheckerPtr.nested_through(c: CheckerPtr, class: types.ClassSymPtr, names: rt.Slice<rt.Str>) -> types.ClassSymPtr needs { rt.Go } {
+    let nested = class
+    for i in 1..names.len() {
+        nested = c.nestedOf(nested, names.at(i))
+        if nested.is_nil() { break }
+    }
+    nested
+}
+
+/// Whether a qualified name spells a nested class of the class path by its binary name, with a `$` after its outer class's name:
+/// test.`Outer$Nested`, which Kotlin doesn't resolve.
+priv fn CheckerPtr.binaryNestedName(c: CheckerPtr, names: rt.Slice<rt.Str>) -> bool needs { rt.Go } {
+    for i in 1..names.len() {
+        let (outer, _, has_dollar) = rt.Str.cut(names.at(i), rt.text("$"))
+        if !has_dollar || outer.is_empty() { continue }
+        if !c.u().ext().class(rt.Str.join(names.sub(0, i), rt.text("/")).concat(rt.text("/")).concat(outer)).is_nil() { return true }
+    }
+    false
+}
+
+/// Whether a simple name finds a class on the class path by a default import only: java.lang.Package, kotlin.Pair.
+priv fn CheckerPtr.defaultImported(c: CheckerPtr, name: rt.Str, class: types.ClassSymPtr) -> bool needs { rt.Go } {
+    if !class.External() || !class.Outer().is_nil() || c.imports().has(name) { return false }
+    let package = package_path(class)
+    package.is("java/lang") || !package.is_empty() && default_packages().any({ d => rt.Str.eq(d.replace_all(rt.text("."), rt.text("/")), package) })
+}
+
+/// The package of a class with slashes: `java/util`.
+priv fn package_path(class: types.ClassSymPtr) -> rt.Str needs { rt.Go } {
+    let end = rt.Str.last_index(class.Name(), rt.text("/"))
+    if end < 0 { rt.Str {} } else { class.Name().sub(0, end) }
+}
+
+/// The package of the program that an expression names, as a.b in `a.b.f()`, or nil.
+pub fn CheckerPtr.packageRef(c: CheckerPtr, x: syntax.Node) -> PackagePtr needs { rt.Go } {
+    let (first, ok) = syntax.IdentPtr.narrow(root_of(x))
+    if !ok || !c.u().prefixes().get(first.Name()) { return PackagePtr {} }
+    let name = c.qualifiedName(x)
+    if name.is_empty() || !name.contains(rt.text(".")) && !c.findClass(name).is_nil() { PackagePtr {} } else { c.u().Pkgs().get(name) }
+}
+
+/// What a chain of names `a.b.c` starts with.
+priv fn root_of(x: syntax.Node) -> syntax.Node needs { rt.Go } {
+    let root = x
+    while syntax.node(root) is .Member(member) { root = member.X() }
+    root
+}
+
+/// The position of the name that a qualified name `a.b.c` starts with.
+pub fn rootPos(x: syntax.Node) -> syntax.Pos needs { rt.Go } { syntax.node(root_of(x)).Pos() }
+
+/// Whether a name, as a or a.b, is of a package of the program or the class path, and not a variable or a class.
+pub fn CheckerPtr.packageName(c: CheckerPtr, name: rt.Str) -> bool needs { rt.Go } {
+    let (root, _, _) = rt.Str.cut(name, rt.text("."))
+    if name.is_empty() || c.isVar(root) || !c.findClass(root).is_nil() { return false }
+    c.u().isPackage(name) || c.u().ext().hasPackageTree(name.replace_all(rt.text("."), rt.text("/")))
+}
+
+/// The dotted name that an expression spells, `a.b.c`, if it's a chain of names whose first isn't a variable, or "".
+pub fn CheckerPtr.qualifiedName(c: CheckerPtr, x: syntax.Node) -> rt.Str needs { rt.Go } {
+    let names = names_of_chain(x)
+    if names.len() == 0 || c.isVar(names.at(0)) { rt.Str {} } else { rt.Str.join(names, rt.text(".")) }
+}
+
+/// Whether a name refers to a variable, without inferring its type.
+pub fn CheckerPtr.isVar(c: CheckerPtr, name: rt.Str) -> bool needs { rt.Go } {
+    let (_, _, is_local) = c.r#scope().lookup(name)
+    if is_local { return true }
+    // A plugin's code names classes by their qualified names, whose packages no property of the class hides, as kotlinc's plugins refer to
+    // them: lib.LibPoint in a class with a `val lib`.
+    if c.plugin() && (c.u().isPackage(name) || c.u().ext().hasPackageTree(name)) { return false }
+    c.nonLocalVar(name)
+}
+
+/// Whether a name is of a property that isn't a local: of the class the code is in, an object in scope, an implicit receiver, or a
+/// top-level or imported one.
+pub fn CheckerPtr.nonLocalVar(c: CheckerPtr, name: rt.Str) -> bool needs { rt.Go } {
+    if !c.cls().is_nil() && !c.userProp(c.cls(), name).is_nil() { return true }
+    // A property of a companion or another object in scope, which comes before a package of its name: `c.length` for a companion's
+    // `val c`, next to a package c.
+    if (!c.cls().is_nil() || !c.staticCls().is_nil()) && c.objectHasProp(name) { return true }
+    // So does one of an implicit receiver: `b.length` in `fun A.f()` or `with(a) { }`, for an A's `val b`.
+    if !c.this().is_nil() && c.has_property(c.this(), name) { return true }
+    if c.recvs().any_match({ receiver => c.has_property(receiver.sym, name) }) { return true }
+    !c.topVar(name).is_nil() || c.valueImport(name)
+}
+
+priv fn CheckerPtr.has_property(c: CheckerPtr, receiver: types.VarSymPtr, name: rt.Str) -> bool needs { rt.Go } {
+    let class = c.classOf(c.r#scope().narrowed(receiver).Flex())
+    !class.is_nil() && c.hasProp(class, name)
+}
+
+/// The class whose members a receiver of a type has, or nil.
+pub fn CheckerPtr.classOf(c: CheckerPtr, typ: types.Type) -> types.ClassSymPtr needs { rt.Go } {
+    if typ.K == types.Class { return typ.C }
+    if typ.K == types.Any { return c.u().ext().class(rt.text("java/lang/Object")) }
+    // The object's.
+    if typ.K == types.Unit { return c.u().ext().class(rt.text("kotlin/Unit")) }
+    if typ.K == types.TypeParam || typ.K == types.TypeVar { c.classOf(typ.Param().Bound().NonNull()) } else { types.ClassSymPtr {} }
+}
+
+/// Reports, as K2 does, a class without a companion object or a package as the receiver of a safe call `x?.y`, which is a value:
+/// `Test?.FOO` for a Java class Test, or `foo?.s` for a package foo.
+pub fn CheckerPtr.qualifierValue(c: CheckerPtr, x: syntax.Node) -> bool needs { rt.Go } {
+    let at = syntax.node(x).Pos()
+    let class = c.classRef(x)
+    if !class.is_nil() {
+        if !objectOf(class).is_nil() { return false }
+        c.report(at, "NO_COMPANION_OBJECT", "classifier '${class.DisplayName().to_str()}' does not have a companion object, so it cannot be used as an expression")
+        return true
+    }
+    let name = c.qualifiedName(x)
+    if name.is_empty() || !c.u().isPackage(name) { return false }
+    c.report(at, "EXPRESSION_EXPECTED_PACKAGE_FOUND", "expression expected, but a package name found")
+    true
+}
+
+/// Records a safe call whose receiver qualifierValue reported, which K2 also warns of as UNNECESSARY_SAFE_CALL.
+///
+/// K2 resolves the member on the error value, of type Unit, where it finds none: kotlinc's UNRESOLVED_REFERENCE of FOO too.
+pub fn CheckerPtr.noteQualifierSafe(c: CheckerPtr, x: syntax.MemberPtr) needs { rt.Go } {
+    let at = if x.Dot_Line() > 0 { syntax.Pos { Line: x.Dot_Line(), Col: x.Dot_Col() + 2 } } else { x.P() }
+    c.report(at, "UNRESOLVED_REFERENCE", "unresolved reference '${x.Name().to_str()}' on receiver of type 'Unit'")
+    if c.qualifierSafe().is_nil() { c.set_qualifierSafe(arena.Table.new<syntax.MemberPtr, bool>()) }
+    c.qualifierSafe().set(x, true)
+}
+
+/// The top-level property of a library's package that a qualified name `a.b.x` is of, as libraryPackageFuns its functions.
+pub fn CheckerPtr.libraryPackageVar(c: CheckerPtr, x: syntax.MemberPtr) -> types.VarSymPtr needs { rt.Go } {
+    let package = c.library_package(x.X())
+    if package.is_empty() { types.VarSymPtr {} } else { c.u().ext().pkgVar(package, x.Name()) }
+}
+
+/// The top-level functions of a library's package that a qualified name `a.b.f` is of: kotlin.math.max. A class, a package of the program
+/// or an extension property of its first name comes before.
+pub fn CheckerPtr.libraryPackageFuns(c: CheckerPtr, x: syntax.MemberPtr) -> rt.Slice<types.FunSymPtr> needs { rt.Go } {
+    let package = c.library_package(x.X())
+    if package.is_empty() { return rt.Slice<types.FunSymPtr> {} }
+    let ext = c.u().ext()
+    let found = ext.pkgFuns(package, x.Name())
+    // kotlin.coroutines.jvm.internal.probeCoroutineCreated(completion) with `@Suppress("INVISIBLE_MEMBER", "INVISIBLE_REFERENCE")`.
+    nonExt(if c.file().SuppressInvisible() { rt.joined<types.FunSymPtr>([found, ext.pkgInternalFuns(package, x.Name())]) } else { found })
+}
+
+/// The package of a Kotlin library that an expression names, or "".
+priv fn CheckerPtr.library_package(c: CheckerPtr, x: syntax.Node) -> rt.Str needs { rt.Go } {
+    let ext = c.u().ext()
+    if !ext.tableShared().kotlin() { return rt.Str {} }
+    let name = c.qualifiedName(x)
+    if name.is_empty() || !ext.isKotlinPackage(name) { return rt.Str {} }
+    let (root, _, _) = rt.Str.cut(name, rt.text("."))
+    if !c.findClass(root).is_nil() || !c.u().Pkgs().get(root).is_nil() || c.recvExtProp(root) { rt.Str {} } else { name }
+}
+
+/// Resolves the receiver of a member to the object that a class of the root package is or has as its companion, where it names nothing
+/// else (see rootQualifier): `Objekt.f()`, `Klass.companionF()`.
+pub fn CheckerPtr.rootObject(c: CheckerPtr, x: syntax.Node) needs { rt.Go } {
+    let (ident, ok) = syntax.IdentPtr.narrow(x)
+    if !ok || !ident.Object().is_nil() || c.pkg().is_nil() || c.pkg().Name().is_empty() { return }
+    let name = ident.Name()
+    if c.isVar(name) || !c.findClass(name).is_nil() || c.u().isPackage(name) { return }
+    let class = c.rootQualifier(name)
+    if class.is_nil() || objectOf(class).is_nil() { return }
+    ident.set_Object(objectOf(class))
+}
+
+/// Whether an implicit receiver has an extension property of a name, which comes before a library package of that name: kotlin in
+/// `kotlin.runCatching { }` in a `fun Class<*>.f()` is Class.kotlin.
+priv fn CheckerPtr.recvExtProp(c: CheckerPtr, name: rt.Str) -> bool needs { rt.Go } {
+    let receivers = c.implicitVals()
+    if receivers.len() == 0 { return false }
+    let ext = c.u().ext()
+    let lists: Vec<rt.Slice<types.FunSymPtr>> = [c.userExtProps().get(name), c.pkg().ExtProps().get(name)]
+    let stars = c.userStars()
+    for i in 0..stars.len() { lists.push(stars.at(i).ExtProps().get(name)) }
+    if ext.tableShared().kotlin() {
+        for i in 0..c.stars().len() { lists.push(ext.pkgExtProps(c.stars().at(i).replace_all(rt.text("/"), rt.text(".")), name)) }
+        for package in default_packages() { lists.push(ext.pkgExtProps(package, name)) }
+    }
+    let getters = rt.joined<types.FunSymPtr>(lists)
+    receivers.any_match({ receiver =>
+        let typ = if receiver.sym.is_nil() { receiver.t } else { c.r#scope().narrowed(receiver.sym) }
+        getters.any_match({ getter => c.recvFits(typ.Flex(), getter.Recv()) })
+    })
+}
+
+// Aliases of libraries
+
+/// The alias of a library that a simple or qualified name is written as where it resolves to a class, as Exception is kotlin's of
+/// java.lang.Exception, or nil.
+pub fn CheckerPtr.forwardedBy(c: CheckerPtr, name: rt.Str, class: types.ClassSymPtr) -> types.AliasSymPtr needs { rt.Go } {
+    let ext = c.u().ext()
+    let end = rt.Str.last_index(name, rt.text("."))
+    if end >= 0 { return if c.libraryAliasPath(name, class) { ext.forwardingAlias(ext.pkgRef(name.sub(0, end)), name.from(end + 1)) } else { types.AliasSymPtr {} } }
+    if !c.libraryAliasOf(name, class) { return types.AliasSymPtr {} }
+    if c.imports().has(name) { return c.aliasClassImports().get(name) }
+    let package = c.star_package_of(name) ?? { return types.AliasSymPtr {} }
+    ext.forwardingAlias(package, name)
+}
+
+/// Whether a qualified name is a library's alias of a class: kotlin.collections.HashSet of java.util.HashSet.
+pub fn CheckerPtr.libraryAliasPath(c: CheckerPtr, name: rt.Str, class: types.ClassSymPtr) -> bool needs { rt.Go } {
+    let ext = c.u().ext()
+    let end = rt.Str.last_index(name, rt.text("."))
+    if end < 0 || class.is_nil() || !class.External() || !ext.tableShared().kotlin() || !ext.class(name.replace_all(rt.text("."), rt.text("/"))).is_nil() { return false }
+    ext.pkgClassAlias(ext.pkgRef(name.sub(0, end)), name.from(end + 1)) == class
+}
+
+/// Whether a simple name, which resolves to a class, is a library's alias of it, as HashSet is kotlin.collections' of java.util.HashSet:
+/// a class on the class path that isn't imported, explicitly or by a star import, by its own name.
+pub fn CheckerPtr.libraryAliasOf(c: CheckerPtr, name: rt.Str, class: types.ClassSymPtr) -> bool needs { rt.Go } {
+    let ext = c.u().ext()
+    if class.is_nil() || !class.External() || !ext.tableShared().kotlin() || is_kotlin_type(name) { return false }
+    if c.imports().has(name) { return !c.aliasClassImports().get(name).is_nil() }
+    let package = c.star_package_of(name) ?? { return false }
+    ext.pkgClassIn(package, name) == class && ext.pkgClassAlias(package, name) == class
+}
+
+/// The first package of the star imports, then the default ones, that has a class of a name.
+priv fn CheckerPtr.star_package_of(c: CheckerPtr, name: rt.Str) -> Option<PkgRefPtr> needs { rt.Go } {
+    let packages = rt.joined<PkgRefPtr>([c.starPkgs(), c.u().ext().defaultRefs()])
+    for i in 0..packages.len() {
+        if !c.u().ext().pkgClassIn(packages.at(i), name).is_nil() { return .Some(packages.at(i)) }
+    }
+    .None
+}
+
+// What the code can see
+
+/// Whether the code is in the package of a class.
+pub fn CheckerPtr.samePackage(c: CheckerPtr, class: types.ClassSymPtr) -> bool needs { rt.Go } {
+    !c.file().is_nil() && rt.Str.eq(package_path(class), c.file().Package().replace_all(rt.text("."), rt.text("/")))
+}
+
+/// Whether it's a Java class of the code's package, whose protected members the code sees, as Java's do.
+pub fn CheckerPtr.javaPackage(c: CheckerPtr, class: types.ClassSymPtr) -> bool needs { rt.Go } {
+    !class.is_nil() && class.External() && class.KotlinName().is_empty() && c.samePackage(class)
+}
+
+/// Whether a class of the class path or of the Java sources can't be seen by the code (see usable): one that isn't public, as a
+/// package-private class of another package, or nested in one.
+pub fn CheckerPtr.invisibleLibraryClass(c: CheckerPtr, class: types.ClassSymPtr) -> bool needs { rt.Go } {
+    if !class.External() { return false }
+    class.Ensure()
+    !class.Missing() && c.is_not_public_here(class) || !c.invisibleJavaOuter(class).is_nil()
+}
+
+/// Whether a class isn't public and the code can't see it all the same: SafeCollector's ContinuationImpl can be with
+/// `@Suppress("INVISIBLE_REFERENCE")`.
+priv fn CheckerPtr.is_not_public_here(c: CheckerPtr, class: types.ClassSymPtr) -> bool needs { rt.Go } {
+    class.Private() && !(class.Internal() && c.file().SuppressInvisible()) && !(class.PackagePrivate() && c.samePackage(class))
+}
+
+/// The class that a Java class is nested in, directly or not, that the code can't see, or nil: p.Foo.Nested is as invisible as a
+/// package-private p.Foo outside p, though public.
+pub fn CheckerPtr.invisibleJavaOuter(c: CheckerPtr, class: types.ClassSymPtr) -> types.ClassSymPtr needs { rt.Go } {
+    let nothing = types.ClassSymPtr {}
+    if class.FromKotlin() || c.u().ext().is_nil() || c.file().SuppressInvisible() { return nothing }
+    let name = class.Name()
+    loop {
+        let end = rt.Str.last_index(name, rt.text("$"))
+        if end <= rt.Str.last_index(name, rt.text("/")) + 1 { return nothing }
+        name = name.sub(0, end)
+        let outer = c.u().ext().class(name)
+        if outer.is_nil() { return nothing }
+        outer.Ensure()
+        if outer.Missing() || outer.FromKotlin() { return nothing }
+        if c.is_not_public_here(outer) { return outer }
+    }
+    nothing
+}
+
+/// Loads a Java class and says whether it can be used, or reports why not.
+pub fn CheckerPtr.usable(c: CheckerPtr, class: types.ClassSymPtr, at: syntax.Pos) -> bool needs { rt.Go } {
+    if !class.External() { return true }
+    class.Ensure()
+    if class.Missing() {
+        c.report(at, "MISSING_DEPENDENCY_CLASS", "cannot read class ${class.Name().to_str()}")
+        return false
+    }
+    let invisible = if c.is_not_public_here(class) { class } else { c.invisibleJavaOuter(class) }
+    if !invisible.is_nil() {
+        c.report(at, "INVISIBLE_REFERENCE", "class ${invisible.DisplayName().to_str()} is not public")
+        return false
+    }
+    c.checkModuleExport(class, at)
+    true
+}
+
+/// Reports a use of a JDK class whose module doesn't export its package to all modules, as the program's unnamed module needs:
+/// sun.awt.image's, of java.desktop. The class's type stays, as in FIR.
+priv fn CheckerPtr.checkModuleExport(c: CheckerPtr, class: types.ClassSymPtr, at: syntax.Pos) needs { rt.Go } {
+    let ext = c.u().ext()
+    if ext.is_nil() || ext.cp().is_nil() || class.Source() { return }
+    let (module, is_hidden) = ext.cp().ModuleHidden(class.Name())
+    if !is_hidden { return }
+    let package = package_path(class).replace_all(rt.text("/"), rt.text("."))
+    c.report(at, "JAVA_MODULE_DOES_NOT_EXPORT_PACKAGE", "symbol is declared in module '${module.to_str()}' which does not export package '${package.to_str()}'")
+}
+
+/// Reports a type of a class of the program's Java sources whose type parameters' bounds are a cycle, X extends Y, Y extends X, which
+/// javac rejects. kotlinc can't write its erasure to metadata.
+pub fn CheckerPtr.javaBoundCycle(c: CheckerPtr, ref: syntax.TypeRefPtr, typ: types.Type) needs { rt.Go } {
+    if typ.K != types.Class || typ.C.is_nil() || !typ.C.External() || typ.C.TypeParams().len() == 0 || !c.u().ext().javaSource(typ.C) { return }
+    if !typ.C.TypeParams().any_match({ parameter => types.ParamCycle(parameter) }) { return }
+    c.report(ref.P(), "", "the upper bounds of the type parameters of '${typ.C.DisplayName().to_str()}' are a cycle")
+}
+
+// Classes of types
+
+/// The Java class of values of a type, boxed for primitives, for subtype checks against Java classes.
+pub fn CheckerPtr.jvmClass(c: CheckerPtr, typ: types.Type) -> types.ClassSymPtr needs { rt.Go } {
+    if typ.K == types.Class { return typ.C }
+    let name = if typ.K == types.String { rt.text("java/lang/String") } else { types.PrimOf(typ.K).Box }
+    if name.is_empty() { types.ClassSymPtr {} } else { c.u().ext().class(name) }
+}
+
+pub fn CheckerPtr.isSubclassOf(c: CheckerPtr, class: types.ClassSymPtr, name: rt.Str) -> bool needs { rt.Go } {
+    let above = c.u().ext().class(name)
+    !above.is_nil() && class.IsSubclassOf(above)
+}
+
+/// isSubclassOf, but also through the Java class itself of a class that Kotlin sees as a built-in type, which code that names it so
+/// extends (see keptJavaClass): `value class C : java.lang.Cloneable` is Cloneable to K2, which judges by class id.
+pub fn CheckerPtr.isSubclassOfJava(c: CheckerPtr, class: types.ClassSymPtr, name: rt.Str) -> bool needs { rt.Go } {
+    let is_found = false
+    class.Supertypes({ above =>
+        is_found = rt.Str.eq(above.Name(), name)
+        !is_found
+    })
+    is_found || c.isSubclassOf(class, name)
+}
+
+/// The field of a name of a class or one that it extends, or nil.
+pub fn javaField(class: types.ClassSymPtr, name: rt.Str) -> types.VarSymPtr needs { rt.Go } {
+    let field = types.VarSymPtr {}
+    class.Supertypes({ above =>
+        field = above.Fields().get(name)
+        field.is_nil()
+    })
+    field
+}
+
+/// Whether it's a Java collection type, which is a Kotlin mutable collection and its read-only one: not one that a mutability annotation
+/// makes the mutable one only (types.Type.Q).
+pub fn javaCollection(typ: types.Type) -> bool needs { rt.Go } { typ.K == types.Class && !typ.C.ReadOnly().is_nil() && !typ.Q }
+
+/// The caches for a result computed from types: the library's if they name only the class path's classes (or those every check shares),
+/// and no type parameters. The universe's otherwise. A library can serve check after check (see Libraries in compiler/driver), and so
+/// mustn't keep the symbols of any one program.
+pub fn UniversePtr.cache(u: UniversePtr, list: rt.Slice<types.Type>) -> CachesPtr needs { rt.Go } {
+    if list.any_match({ typ => typ.Has({ part => programType(part) }) }) { return CachesPtr { h: Universe_local.embedded(u.h) } }
+    let base = u.ext().base()
+    // A layer's library keeps the results that name its own classes. The others are its base's, which the next compile shares.
+    let is_own = base.is_nil() || list.any_match({ typ => typ.Has({ part => u.ext().layerType(part) }) })
+    CachesPtr { h: TableShared_caches.embedded(if is_own { u.ext().tableShared().h } else { base.tableShared().h }) }
+}
+
+priv fn programType(typ: types.Type) -> bool needs { rt.Go } {
+    if typ.K == types.TypeParam || typ.K == types.TypeVar { return true }
+    typ.K == types.Class && (typ.C.is_nil() || !typ.C.External() && !typ.C.Global() || typ.C.Source())
+}

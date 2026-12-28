@@ -14,25 +14,33 @@ from apps.artifacts import COMPILER, verified_origin, workspace
 COUNT = 40
 CLASSES = {"class": "class C%N(val n: Int)", "value class": "@JvmInline value class C%N(val n: Int)"}
 OBJECT = "object : R { override fun go() = %s }"
+HEAD = """package l
+interface R { fun go(): Int }
+suspend fun pause() = 1
+inline fun made(crossinline b: suspend () -> Int): suspend () -> Int = { b() }
+"""
 # Inline members with an object, whose class both files write: the member's file its own, the other one the copy of the call.
 MEMBERS = {
-    "function": (["inline fun f(crossinline b: () -> Int): R = " + OBJECT % "n + b()"], "f { 1 }"),
-    "suspend function": (["suspend inline fun f(crossinline b: () -> Int): R = " + OBJECT % "n + b()"], "f { 1 }"),
-    "getter": (["inline val f: R get() = " + OBJECT % "n"], "f"),
-    "reified getter": (["inline val <reified T> T.f: R get() = " + OBJECT % "n + T::class.java.name.length"], '"".f'),
-    "default value alone": (["inline fun <reified T> f(t: T, r: R = " + OBJECT % "T::class.java.name.length" + "): R = r"], 'f("")'),
-    "default value": (["inline fun <reified T> f(t: T, r: R = " + OBJECT % "T::class.java.name.length" + "): R = " + OBJECT % "r.go() + 1"], 'f("")'),
+    "function": (["inline fun f(crossinline b: () -> Int): R = " + OBJECT % "n + b()"], "f { 1 }.go()"),
+    "suspend function": (["suspend inline fun f(crossinline b: () -> Int): R = " + OBJECT % "n + b()"], "f { 1 }.go()"),
+    "getter": (["inline val f: R get() = " + OBJECT % "n"], "f.go()"),
+    "reified getter": (["inline val <reified T> T.f: R get() = " + OBJECT % "n + T::class.java.name.length"], '"".f.go()'),
+    "default value alone": (["inline fun <reified T> f(t: T, r: R = " + OBJECT % "T::class.java.name.length" + "): R = r"], 'f("").go()'),
+    "default value": (["inline fun <reified T> f(t: T, r: R = " + OBJECT % "T::class.java.name.length" + "): R = " + OBJECT % "r.go() + 1"], 'f("").go()'),
     "private default value": (["private inline fun <reified T> p(t: T, r: R = " + OBJECT % "T::class.java.name.length" + "): R = " + OBJECT % "r.go() + 1",
-                               "internal inline fun <reified T> f(t: T) = p(t)"], 'f("")'),
+                               "internal inline fun <reified T> f(t: T) = p(t)"], 'f("").go()'),
+    "local function": (["inline fun <reified T> f(t: T): R = object : R {\n        val k = 1\n        override fun go(): Int {\n            fun h() = k + n + T::class.java.name.length\n"
+                        "            return object : R { override fun go() = h() }.go()\n        }\n    }"], 'f("").go()'),
+    "lambda passed on": (["suspend inline fun f(): suspend () -> Int = made { pause() + n }"], "f()"),
 }
 
 
 def program(head, members, call):
-    """The two files of a program: classes with the members, and a function that calls each a few times."""
+    """The two files of a program: classes with the members, and functions that call each a few times."""
     classes = "".join(head.replace("%N", str(i)) + " {\n" + "".join(f"    {member}\n" for member in members) + "}\n" for i in range(COUNT))
-    calls = "".join(f"    with(C{i}({i})) {{ println({call}.go() + {call}.go() + {call}.go()) }}\n" for i in range(COUNT))
     kind = "suspend " if members[0].startswith("suspend") else ""
-    return "package l\ninterface R { fun go(): Int }\n" + classes, f"package o\nimport l.*\n{kind}fun use() {{\n{calls}}}\n"
+    calls = "".join(f"{kind}fun use{i}() {{ with(C{i}({i})) {{ println({call}); println({call}); println({call}) }} }}\n" for i in range(COUNT))
+    return HEAD + classes, "package o\nimport l.*\n" + calls
 
 
 def compile_once(compiler, library, sources, out):

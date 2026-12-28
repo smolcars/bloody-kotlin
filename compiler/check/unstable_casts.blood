@@ -1,0 +1,150 @@
+/// Uses of a value that only a smart cast allows which isn't stable: code in a closure may assign the local variable, or the property can change. K2 reports them as SMARTCAST_IMPOSSIBLE.
+namespace check
+
+/// A smart cast that K2 knows but doesn't apply.
+priv struct UnstableCast {
+    t: types.Type
+    /// The variable's or the property's
+    name: rt.Str
+    value: checks.UnstableValue
+}
+
+priv fn CheckerPtr.refuse_cast(c: check.CheckerPtr, at: syntax.Pos, cast: UnstableCast) needs { rt.Go } {
+    c.refuse(at, checks.SmartCastProblem.Impossible.error(), [c.shown(cast.t), cast.name.to_str(), cast.value.description()])
+}
+
+/// The smart cast of `x` if it's a local that a closure assigns.
+priv fn CheckerPtr.captured_cast(c: check.CheckerPtr, x: syntax.Node) -> Option<UnstableCast> needs { rt.Go } {
+    let .Ident(name) = syntax.node(x) else { return .None }
+    if c.unstableCasts().find(name) is .Some(t) { .Some(UnstableCast { t: t, name: name.Name(), value: .CapturedVariable }) } else { .None }
+}
+
+/// The smart cast of `x` if it reads something else that isn't stable, or its declared type if there's none.
+priv fn CheckerPtr.shadow_cast(c: check.CheckerPtr, x: syntax.Node) -> Option<UnstableCast> needs { rt.Go } {
+    let (key, is_known) = c.shadowKeyOf(x)
+    if !is_known { return .None }
+    let is_captured = c.closureShadows().get(key.sym)
+    .Some(UnstableCast { t: key.t, name: key.sym.Name(), value: if is_captured { .CapturedVariable } else { .Property } })
+}
+
+/// The smart cast of the local `var` that the assignment of a closure makes unstable here.
+pub fn CheckerPtr.unstableNarrowing(c: check.CheckerPtr, v: types.VarSymPtr) -> (types.Type, bool) needs { rt.Go } {
+    let t = c.r#scope().narrowed(v)
+    let is_stable = types.Type.same(t, v.Type()) || !check.isVar(v) || c.varStable(v, t) || c.r#scope().narrowedStale(v)
+    if is_stable { (types.Type {}, false) } else { (t, true) }
+}
+
+/// Checks `x.name`, which the type of `x.X` doesn't have, on the type of the smart cast of `x.X`, a local that a closure assigns, if that has it.
+pub fn CheckerPtr.unstableMember(c: check.CheckerPtr, x: syntax.MemberPtr) -> (types.Type, bool) needs { rt.Go } {
+    if x.Safe() { return (types.Type {}, false) }
+    if c.captured_cast(x.X()) is .Some(cast) && !types.MayBeNull(cast.t) { c.member_on_cast(x, cast) } else { (types.Type {}, false) }
+}
+
+/// The same if `x.X` is a property that isn't stable.
+pub fn CheckerPtr.shadowMember(c: check.CheckerPtr, x: syntax.MemberPtr) -> (types.Type, bool) needs { rt.Go } {
+    if x.Safe() { return (types.Type {}, false) }
+    if c.shadow_cast(x.X()) is .Some(cast) && cast.t.K != types.Invalid && !types.Type.same(cast.t, syntax.node(x.X()).Type()) && !types.MayBeNull(cast.t) { c.member_on_cast(x, cast) } else { (types.Type {}, false) }
+}
+
+priv fn CheckerPtr.member_on_cast(c: check.CheckerPtr, x: syntax.MemberPtr, cast: UnstableCast) -> (types.Type, bool) needs { rt.Go } {
+    let receiver = x.X()
+    let start = c.errs().len()
+    x.set_X(check.checked(receiver, cast.t).as_node())
+    let t = c.memberOn(x, cast.t)
+    let is_unresolved = c.errs().len() > start && c.errs().at(start).Name().is("UNRESOLVED_REFERENCE") && syntax.Pos.same(c.errs().at(start).Pos(), x.P())
+    if is_unresolved || is_library_extension(x.Getter()) {
+        c.set_errs(c.errs().sub(0, start))
+        x.set_X(receiver)
+        return (types.Type {}, false)
+    }
+    // Before the errors of the member
+    let errors = c.errs().from(start).duplicate()
+    c.set_errs(c.errs().sub(0, start))
+    c.refuse_cast(syntax.StartPos(receiver), cast)
+    c.set_errs(c.errs().push_all(errors))
+    (t, true)
+}
+
+/// Whether it's a top-level extension of a library.
+priv fn is_library_extension(f: types.FunSymPtr) -> bool needs { rt.Go } { !f.is_nil() && f.Owner().is_nil() && f.Recv_K() != types.Invalid && f.Decl().is_nil() }
+
+/// Reports that `x`, of type `t`, which a `want` doesn't take, only is a `want` by an unstable smart cast, if so: `expectString(b.item)` after `b.item != null` of a `var item`.
+pub fn CheckerPtr.unstableFits(c: check.CheckerPtr, x: syntax.Node, t: types.Type, want: types.Type) -> bool needs { rt.Go } {
+    if want.K == types.Invalid || t.K == types.Invalid || want.HasVars() || c.subtype(t, want) { return false }
+    if c.captured_cast(x) is .Some(cast) && cast.t.K != types.Invalid && c.subtype(cast.t, want) {
+        c.refuse_cast(syntax.StartPos(x), cast)
+        return true
+    }
+    let .Some(cast) = c.shadow_cast(x) else { return false }
+    if cast.t.K == types.Invalid || types.Type.same(cast.t, t) || !c.subtype(cast.t, want) { return false }
+    c.refuse_cast(syntax.StartPos(x), cast)
+    true
+}
+
+/// Reports that `v op= x`, whose operator the type `t` of the `var` v doesn't have, only has it by an unstable smart cast, if so: `x += ""` of an `Any?` that is smart cast to String
+/// outside a lambda without a contract.
+pub fn CheckerPtr.unstableCompound(c: check.CheckerPtr, s: syntax.AssignPtr, v: types.VarSymPtr, t: types.Type) -> bool needs { rt.Go } {
+    let assignment = check.operator_function(s.Op())
+    let operation = check.operator_function(check.arithOf(s.Op()))
+    let (cast, is_unstable) = c.unstableNarrowing(v)
+    // Not one that is made in the lambda itself: as in K2, `y += ""` after `require(y is String)` in the lambda that assigns y stays unresolved.
+    if !is_unstable || c.r#scope().narrowedDepth(v) >= c.lambdas().len() || types.MayBeNull(cast) { return false }
+    if c.namedOnNonNull(t, assignment) || c.namedOnNonNull(t, operation) || !c.builtinNamed(cast, assignment) && !c.builtinNamed(cast, operation) { return false }
+    c.refuse_cast(syntax.node(s.Target()).Pos(), UnstableCast { t: cast, name: v.Name(), value: .CapturedVariable })
+    c.unresolvedArg(s.Value())
+    // As in K2, the call is resolved all the same, and v then holds its result: `x.length` after `x += ""`.
+    if s.Op() == syntax.PLUS_EQ && types.Type.same(cast, types.StringType) || cast.IsNumeric() && types.Type.same(syntax.node(s.Value()).Type(), cast) {
+        c.assignedVar(v, cast, false)
+        c.assignChecked(s, cast)
+    }
+    true
+}
+
+/// Reports that only the unstable smart cast of `x`, the receiver of a member `name` that its own type doesn't have, does, if so and x is a local that a closure assigns. Returns the type of
+/// the smart cast, with which kotlinc goes on.
+pub fn CheckerPtr.smartcastImpossible(c: check.CheckerPtr, x: syntax.Node, name: rt.Str, is_nullable: bool) -> (types.Type, bool) needs { rt.Go } {
+    let .Some(cast) = c.captured_cast(x) else { return (types.Type {}, false) }
+    if types.MayBeNull(cast.t) || !c.namedOnNonNull(cast.t, name) || !is_nullable && !c.resolves_on_cast(cast.t, name) { return (types.Type {}, false) }
+    c.refuse_cast(syntax.StartPos(x), cast)
+    (cast.t, true)
+}
+
+/// Reports that `x` isn't null only by the unstable smart cast of a property, if so.
+pub fn CheckerPtr.shadowImpossible(c: check.CheckerPtr, x: syntax.Node) -> bool needs { rt.Go } {
+    let .Some(cast) = c.shadow_cast(x) else { return false }
+    if types.MayBeNull(cast.t) || cast.t.K == types.Invalid { return false }
+    c.refuse_cast(syntax.StartPos(x), cast)
+    true
+}
+
+/// Whether kotlinc finds `name` for the type `t` of an unstable smart cast: a member, or an extension of the program, not one of the libraries. Of an `Any` that is smart cast to String that
+/// is `y.length`, not `y.indices`.
+priv fn CheckerPtr.resolves_on_cast(c: check.CheckerPtr, t: types.Type, name: rt.Str) -> bool needs { rt.Go } {
+    if types.Type.same(t, types.StringType) {
+        if name.is("length") || name.is("get") || name.is("plus") || name.is("subSequence") || name.is("compareTo") { return true }
+    } else {
+        let class = c.classOf(t)
+        if !class.is_nil() {
+            class.Ensure()
+            if c.javaMethods(class, name).len() > 0 || c.hasProp(class, name) { return true }
+        }
+    }
+    if c.extCallees(name, t).any_match({ callee => !callee.f.Decl().is_nil() }) { return true }
+    let start = c.errs().len()
+    let read = syntax.MemberPtr.new_(syntax.Member { Name: name })
+    let (_, is_found) = c.extProp(read, t)
+    c.set_errs(c.errs().sub(0, start))
+    is_found && !is_library_extension(read.Getter())
+}
+
+/// Reports the call of `f`, whose function type `t` is nullable, as `invoke` without `?.`: `func()`, also after `func != null` of a `var` property.
+pub fn CheckerPtr.unsafeInvoke(c: check.CheckerPtr, f: syntax.Node, t: types.Type) needs { rt.Go } {
+    let captured = c.captured_cast(f)
+    let found = if captured is .Some(_) { captured } else { c.shadow_cast(f) }
+    let at = syntax.node(f).Pos()
+    if found is .Some(cast) && cast.t.K != types.Invalid && !types.MayBeNull(cast.t) {
+        c.refuse(at, checks.SmartCastProblem.ImpossibleOnInvoke.error(), [c.shown(cast.t), cast.name.to_str(), cast.value.description()])
+    } else {
+        c.refuse(at, checks.SmartCastProblem.UnsafeInvoke.error(), [c.shown(t)])
+    }
+}

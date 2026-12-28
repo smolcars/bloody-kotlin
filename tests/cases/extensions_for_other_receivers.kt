@@ -58,7 +58,6 @@ private fun a(x: Int) {
 
 // CASE: implicit receivers
 // NAMES:
-// ONLY OURS: Main.kt:23:9: CANNOT_INFER_PARAMETER_TYPE
 // ONLY OURS: Main.kt:12:11: UNRESOLVED_REFERENCE
 // ONLY JETBRAINS: Main.kt:12:11: UNRESOLVED_REFERENCE_WRONG_RECEIVER
 fun String.f() = 1
@@ -211,7 +210,6 @@ fun a(o: Optional<Any?>, n: List<Int?>, r: Array<out Int?>, f: Foo<out Number?>,
 
 // CASE: references and other uses
 // NAMES:
-// ONLY OURS: Main.kt:28:7: VARIABLE_EXPECTED
 // ONLY OURS: Main.kt:27:7: warning: RETURN_VALUE_NOT_USED
 // ONLY OURS: Main.kt:27:7: NONE_APPLICABLE
 // ONLY OURS: Main.kt:25:5: warning: RETURN_VALUE_NOT_USED
@@ -219,9 +217,6 @@ fun a(o: Optional<Any?>, n: List<Int?>, r: Array<out Int?>, f: Foo<out Number?>,
 // ONLY OURS: Main.kt:22:6: UNRESOLVED_REFERENCE_WRONG_RECEIVER
 // ONLY OURS: Main.kt:21:6: UNRESOLVED_REFERENCE_WRONG_RECEIVER
 // ONLY OURS: Main.kt:21:5: warning: RETURN_VALUE_NOT_USED
-// ONLY OURS: Main.kt:20:7: VARIABLE_EXPECTED
-// ONLY OURS: Main.kt:19:7: VARIABLE_EXPECTED
-// ONLY OURS: Main.kt:19:9: ASSIGNMENT_TYPE_MISMATCH
 // ONLY JETBRAINS: Main.kt:27:7: UNRESOLVED_REFERENCE_WRONG_RECEIVER
 // ONLY JETBRAINS: Main.kt:22:5: UNRESOLVED_REFERENCE_WRONG_RECEIVER
 // ONLY JETBRAINS: Main.kt:21:5: UNRESOLVED_REFERENCE_WRONG_RECEIVER

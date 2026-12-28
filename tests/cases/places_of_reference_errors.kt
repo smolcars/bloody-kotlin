@@ -214,6 +214,7 @@ fun main() {}
 
 // CASE: references to extension functions of other receivers
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 fun String.ext() = 1
 val String.ext get() = 1
 fun String.one() = 1
@@ -233,5 +234,5 @@ val m = ::one
 class C { val x = ::one; val y = this::one; fun String.mem() = 1; val z = Int::mem; val w = ::mem }
 fun use(f: (Int) -> Int) {}
 fun use2(f: Any) {}
-fun nullable(i: Int?) { i.p; i.one(); i.ext; val s: String = i.p }
+fun nullable(i: Int?) { i.p; i.one(); i.ext; val s: String = i.p; val t: String = i.one(); with(1) { val u: String = p } }
 fun main() { use(Int::one); use2(Int::one); use(Int::p); a.name; h.length }

@@ -207,6 +207,11 @@ written against the rules.
 | `pick(1!!)` for a `pick(Long?)` and a `pick(String?)`, also `maxOf(l, 1!!)` | takes a `Long` | refused, no candidate takes an `Int` | The step for overloads: an argument stays an open literal until the function is chosen |
 | `sum + (if (c) 1!! else l)` for a `plus(Long)` and a `plus(Double)` | takes the `Long` | refused | The same |
 | `i * (try { l!! } catch (e: Exception) { 1!! })` for a `Long?` | gives a `Long` | refused | The step for calls: the operand is inferred with the operator |
+| `val v = id((if (c) null else 1!!) ?: l)` for a `Long` | gives a `Long` | gives an `Int` | The step for calls. With an `Any?` expected it is an `Int`, and the place that types the argument doesn't know |
+| `ul + (if (c) 1u!! else ul)` for a `ULong`, also `<`, `+=` and `1u!! ?: ul` | gives a `ULong` | refused | The step for calls: an unsigned literal before a `!!` stays open too |
+| `(n ?: 1)!! in l downTo 0` for an `Int?` and a `Long`, also `i in l downTo 0` | refuses it | accepted | The step for calls: the `contains` of any `Iterable` takes only its elements |
+| `a ?: ((if (c) l else -(-2147483648)) ?: emptyList())` where the branches of `a` are lists of two types | refuses it | accepted. The old checker refused it for another reason, as its literal was an `Int` | The step for calls: `emptyList` is inferred with both `?:` |
+| `i < (id(4) ?: -(-2147483648))!!`, a generic call beside this literal before a `!!` | compares with a `Long` | refused. The old checker read the literal as the `Int` -2147483648 | The step for calls: the call is inferred with the literal |
 | `() -> Any` as `{ if (c) { if (d) 1 else 2u } else { if (d) 3 } }`, also `{ if (c) 1u else if (d) 300 }` | gives a value or a `Unit` | refused | The step for lambdas: a branch without a value gives a `Unit` |
 | `Callable<Any> { if (c) { if (d) 1u else 300 } }` | refuses it | accepted | The step for lambdas: the type argument that is written doesn't reach the lambda as an expected type |
 | `fun <T> made(v: T): List<() -> String> = listOf(object : () -> String { override fun invoke() = "$v" }, { "b" })` | accepts it | refused, a type mismatch | The step for lambdas |

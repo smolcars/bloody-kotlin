@@ -283,6 +283,11 @@ that returns one. None has a fix planned yet.
 
 **Different results at run time**
 
+- A lambda that reads a private property of the object expression it is in, when
+  that object is in an inline function that is called with a lambda:
+  `object { private val n = 2; fun go(): Int { val f = { n }; return f() + b() } }`
+  for a `crossinline b: () -> Int`. The copy of the object has no accessor for
+  `n`, so the call fails with a `NoSuchMethodError`.
 - A library's `inline fun <T> f(b: () -> T) = try { try { b() } finally { close() } }
   catch (e: IOException) { null }`: if the lambda returns from its caller and
   `close()` throws, the library's own `catch` and outer `finally` are skipped.
@@ -331,6 +336,12 @@ that returns one. None has a fix planned yet.
   `NullPointerException`, where JetBrains' prints `null`. The variable is stored
   as an `int`. The [new inference](INFERENCE.md) keeps the type `Int!`, so this
   should go once calls and variables take their types from it.
+- `"$t"` for a `t: T` with `T : Size`, a value class over a number, gives
+  `Size(value=1.0)` with `-jvm-target 9` or newer, where JetBrains' gives `1.0`.
+- `Any1<Size>().take(j.size())` for a Java method annotated to return no `null`
+  that returns one, a value class `Size` over a number or `Any?` and a
+  `class Any1<T> { fun take(value: T) }` passes the `null` on, where JetBrains'
+  throws. So do a parameter of `T : Named?` and a list's `add`.
 
 **Accepted, but refused by JetBrains'**
 
@@ -410,9 +421,40 @@ that returns one. None has a fix planned yet.
   matched wrongly where a kind of message occurs twice on neighboring lines.
 - `@A(Nope::name)` for a class `Nope` that doesn't exist: JetBrains' also says
   "annotation argument must be a compile-time constant".
+- `take(given ?: { f(); Unit })` for a `fun take(f: (() -> Unit)?)`: ours warns
+  that the `Unit` is unused.
+- `add(a) { x = it; if (x != null) value = x!! }` for a `var x: A? = null`, where
+  `value` is a Java setter and a second lambda uses `x` too: ours says that the
+  `!!` is unnecessary.
+
+**More classes than JetBrains'**
+
+- A library's inline function whose lambda has a default value, as mockk's
+  `mockk(block: T.() -> Unit = {})`: a call that leaves it out gets a copy of the
+  lambda's class, where JetBrains' inlines the lambda. The tests of Nextcloud
+  have 250 classes instead of 190. They behave the same.
 
 **Refused, but valid**
 
+- A private function with the name of a class that it makes, inside another
+  class: `class T { private fun Reader(s: String) = Reader(s.map { it - '0' }) }`
+  for a `class Reader(n: List<Int>)`.
+- `repeat(3) { }` beside `import m.Util.repeat` for an `object Util` with a
+  `repeat(c: Char, n: Int)`: ours doesn't go on to Kotlin's.
+- `import m.Obj.f` for an `object Obj` with a `f(p: Pair<Long, Any>)`, in a class
+  with a `f(n: Int)` of its own: `f(1L to "x")` is refused. A variable as the
+  argument and a function outside an object work.
+- `a += 1` for a `var a: Collection<Int>` after `if (a is MutableList<Int>)`:
+  "assignment operators ambiguity", where JetBrains' calls `plusAssign`.
+- `run { q += 1 }` after `q = Q()` for a `var q: Q? = null` and a `Q` with a
+  `plusAssign`.
+- `while (p.n > 3) { p -= 2 }` after `p = P(5)` for a `var p: P? = null` whose
+  `minus` returns a `P?`. JetBrains' keeps `p` as not `null`, and throws if it
+  is one.
+- `D().u(1u, 2u)` for a Kotlin class that overrides a Java method with a boxed
+  value class as parameter, `u(kotlin.UInt a, kotlin.UInt b)`: "ambiguous call".
+- `return` from a lambda through the `finally` of a value class's own
+  `inline fun`, called from another module.
 - `listOf(object : () -> String { ... }, { "b" })` where a `List<() -> String>`
   is expected.
 - `import kotlin.arrayOf as a`, and the same for the other functions that make

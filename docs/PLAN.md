@@ -495,6 +495,7 @@ that returns one. None has a fix planned yet.
 - An unresolved label is reported at the `return` or `this` before it.
 - An operator on an element whose type needs an opt-in, as in `a[0]++`, is
   reported at the `[`, where JetBrains' has the start of `a`.
+- `@JvmRecord data class R(var y: Int)`: the error is at `y`, not at `var`.
 
 **Missing warnings**
 

@@ -140,6 +140,11 @@ fun inFinally(start: S, end: S): String {
     }
     return when (s) { is B -> " b"; is C -> " c" }
 }
+fun assignedInFinally(start: E): String {
+    var e = start
+    try { print("$e ") } finally { e = E.Y }
+    return when (e) { E.Y -> "y at last" }
+}
 fun onBothWays(start: Boolean, c: Boolean): String {
     var b = start
     if (c) {
@@ -161,6 +166,7 @@ fun uncalledInObject(start: String?): Int {
 }
 fun main() {
     for (s in listOf(A(), B(), C())) println(inFinally(A(), s))
+    println(assignedInFinally(E.X))
     for (b in listOf(true, false)) println(onBothWays(b, true) + " " + onBothWays(b, false))
     println(uncalledInObject("abc"))
     for (e in E.entries) println(held(e) + " " + subjectAssigned(e, true) + " " + subjectAssigned(e, false))

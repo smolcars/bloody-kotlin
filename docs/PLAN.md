@@ -475,6 +475,11 @@ that returns one. None has a fix planned yet.
 
 **Refused, but valid**
 
+- `x.length` for a `var x: String?` after `if (x == null) return` and
+  `val n = m ?: run { x = f(); 1 }`, or an `if` or a `when` whose branch ends with such a
+  lambda. JetBrains' overlooks the assignment, so this throws if `f()` returns `null`. It is
+  sound if the lambda checks `x` again. The same goes for a `when (e)` after `if (e == E.X) return`.
+- `when (s) { null, is A -> when (s) { null -> 1; is A -> 2 }; else -> 3 }` for a sealed type.
 - Compose: a `try` around an object whose initializer declares a local `val m by D()` with
   a composable `getValue` and never reads `m`.
 - A contract's `callsInPlace(f, EXACTLY_ONCE)` with

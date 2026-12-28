@@ -1,0 +1,212 @@
+/// `if`
+namespace check
+
+/// An `if` while its branches are checked
+priv struct CheckedIf {
+    x: syntax.IfPtr
+    is_value: bool
+    /// The type expected of its value, and what is expected of the whole while the branches are checked
+    expected: types.Type
+    want: types.Type
+    /// A branch that can't be of the type `expected` is checked without it, see `contradictingBranch`.
+    can_contradict: bool = false
+    is_hinted: bool
+    is_dependent: bool
+    /// Where its branches' open calls go
+    sink: check.SystemPtr
+    /// The types of the branches of the `if`s and `when`s around, which the class of a collection literal comes from
+    outer: rt.Slice<types.Type>
+    pending: rt.Ptr<rt.Slice<check.PendingBranch>>
+    /// What the variables are at the ends of the branches
+    exits: rt.Slice<check.BranchExitPtr> = rt.Slice<check.BranchExitPtr> {}
+}
+
+/// A branch with what its condition says of variables
+priv struct IfBranch {
+    body: syntax.BlockPtr
+    narrows: rt.Slice<check.Narrow>
+    /// It is or ends with a collection literal without an expected type, see `clDeep`.
+    has_literal: bool = false
+}
+
+/// The type of `x`, whose value `want` is expected of if it is used.
+pub fn CheckerPtr.ifExpr(c: check.CheckerPtr, x: syntax.IfPtr, want: types.Type, valueUsed: bool) -> types.Type needs { rt.Go } {
+    let sink = c.takeBranchSink()
+    let is_hinted = valueUsed && sink.is_nil() && c.hinted(x.as_node())
+    let is_dependent = is_hinted || c.elaArg() == x.as_node()
+    let outer = c.takeCLOuter()
+    let outer_sink = c.sinkLambdas(!sink.is_nil() && c.branchArg())
+    let _ = c.value(x.Cond(), types.BoolType)
+    c.wantBool(x.Cond())
+    let (when_true, when_false) = c.narrowing(x.Cond())
+    let is_alone = x.Else().is_nil()
+    // An empty branch without braces, as in `if (c) else x`, has no value, but `{}` is Unit.
+    if valueUsed && !c.tailIfs().get(x) && !is_alone && (is_bare_empty(x.Then()) || is_bare_empty(x.Else())) { c.refuse(x.P(), checks.IF_WITHOUT_VALUE, []) }
+    let i = CheckedIf {
+        x: x, is_value: valueUsed, expected: want, want: want, is_hinted: is_hinted, is_dependent: is_dependent, sink: sink, outer: outer,
+        pending: rt.Ptr.new<rt.Slice<check.PendingBranch>>(rt.Slice<check.PendingBranch> {}),
+    }
+    // A generic call that can't be of the class of `want` is inferred from the join of the branches, which is completed without it. The other branches still expect it.
+    if valueUsed && sink.is_nil() && !is_alone && (is_hinted || c.contradictingBranch(x.Then(), want) || c.contradictingBranch(x.Else(), want)) {
+        i.can_contradict = true
+        i.want = types.InvalidType
+    }
+    let t = if is_alone { c.check_if_alone(mut i, when_true, when_false) } else { c.check_if_else(mut i, IfBranch { body: x.Then(), narrows: when_true }, IfBranch { body: x.Else(), narrows: when_false }) }
+    // The variables that the branches assign have the join of their types at the ends of the branches.
+    c.merge(i.exits)
+    c.set_lambdaSink(outer_sink)
+    t
+}
+
+/// The type expected of the branch `body`
+priv fn CheckerPtr.want_of_branch(c: check.CheckerPtr, i: CheckedIf, body: syntax.BlockPtr) -> types.Type needs { rt.Go } {
+    check.litBranchWant(body, if i.can_contradict && c.contradictingBranch(body, i.expected) { types.InvalidType } else { i.expected }, i.is_dependent)
+}
+
+priv fn CheckerPtr.check_if_body(c: check.CheckerPtr, i: CheckedIf, body: syntax.BlockPtr, want: types.Type) -> types.Type needs { rt.Go } {
+    c.ifBranch(body, want, i.is_value, i.sink.is_nil(), i.pending, i.is_dependent, i.sink)
+}
+
+// Without `else`
+
+priv fn CheckerPtr.check_if_alone(c: check.CheckerPtr, mut i: CheckedIf, when_true: rt.Slice<check.Narrow>, when_false: rt.Slice<check.Narrow>) -> types.Type needs { rt.Go } {
+    let x = i.x
+    let needs_else = i.is_value && !c.tailIfs().get(x)
+    // K2 types it by its branch, which then mismatches an expected type as a whole: also for `val u: Unit = if (c) 42`.
+    let has_type_of_branch = needs_else && !is_missing_branch(x.Then()) && !c.unitReturned(x.as_node(), i.want)
+    check.CheckerPtr.push(c)
+    c.r#scope().set_narrows(when_true)
+    i.exits = i.exits.push(c.watchExit())
+    let t = c.check_if_body(i, x.Then(), if has_type_of_branch { types.InvalidType } else { c.want_of_branch(i, x.Then()) })
+    c.set_clOuter(rt.Slice<types.Type> {})
+    check.CheckerPtr.pop(c)
+    i.exits = i.exits.push(c.startExit(when_false))
+    c.note_failed_builders(i, rt.slice_of<syntax.BlockPtr>([x.Then()]))
+    if needs_else { c.markElseless(x.as_node()) }
+    if !needs_else || is_missing_branch(x.Then()) {
+        let _ = c.completeBranches(i.pending.get(), types.NothingType, check.noWant, false, false)
+        return types.UnitType
+    }
+    c.refuse(x.P(), checks.IF_WITHOUT_VALUE, [])
+    if !has_type_of_branch { return types.InvalidType }
+    let whole = c.completeBranches(i.pending.get(), t, check.noWant, true, false)
+    if whole.K == types.Nothing { types.InvalidType } else { whole }
+}
+
+/// Notes the calls of builders in the branches that failed, if they are the value of a builder's lambda.
+priv fn CheckerPtr.note_failed_builders(c: check.CheckerPtr, i: CheckedIf, bodies: rt.Slice<syntax.BlockPtr>) needs { rt.Go } {
+    if c.pclaRuns().len() > 0 && (i.is_value || c.pclaLambdaTail(i.x.as_node())) { c.pclaFailedBranches(i.x.P(), bodies) }
+}
+
+// With `else`
+
+priv fn CheckerPtr.check_if_else(c: check.CheckerPtr, mut i: CheckedIf, first: IfBranch, second: IfBranch) -> types.Type needs { rt.Go } {
+    // A collection literal without an expected type takes its class from the type of the other branch, which is checked first, and those of the branches around. So do the literals of an `if` or a
+    // `when` in a branch.
+    let (first, second) = (first, second)
+    if i.expected.K == types.Invalid && i.sink.is_nil() {
+        first.has_literal = c.clDeep(first.body)
+        second.has_literal = c.clDeep(second.body)
+    }
+    let bodies = rt.slice_of<syntax.BlockPtr>([first.body, second.body])
+    let first_type = types.NothingType
+    let second_type = types.NothingType
+    if c.is_first_checked_last(i, first, second) {
+        let (t, exit) = c.check_if_branch(i, second, first, first_type, true)
+        second_type = t
+        let (t, first_exit) = c.check_if_branch(i, first, second, second_type, false)
+        first_type = t
+        i.exits = rt.slice_of<check.BranchExitPtr>([first_exit, exit])
+    } else {
+        check.CheckerPtr.push(c)
+        c.r#scope().set_narrows(first.narrows)
+        i.exits = i.exits.push(c.watchExit())
+        if first.has_literal { c.clBranchFor(first.body, i.outer) }
+        first_type = c.check_if_body(i, first.body, c.want_of_branch(i, first.body))
+        c.set_clOuter(rt.Slice<types.Type> {})
+        check.CheckerPtr.pop(c)
+        let (t, exit) = c.check_if_branch(i, second, first, first_type, true)
+        second_type = t
+        i.exits = i.exits.push(exit)
+    }
+    c.note_failed_builders(i, bodies)
+    if i.is_value { c.value_of_branches(i, bodies, first_type, second_type) } else { c.finish_if_statement(i, bodies, first_type, second_type) }
+}
+
+/// Whether the first branch is checked after the second, whose type it needs.
+priv fn CheckerPtr.is_first_checked_last(c: check.CheckerPtr, i: CheckedIf, first: IfBranch, second: IfBranch) -> bool needs { rt.Go } {
+    // Of two literals, that is one that nothing says the elements of: `if (c) [[]] else [[1]]` is a `List<List<Int>>`.
+    if first.has_literal && (!second.has_literal || c.clVacant(first.body) && !c.clVacant(second.body)) { return true }
+    if !i.is_value || second.has_literal { return false }
+    // A lambda without parameters may have an `it`, whose type a function in the other branch says.
+    let lambda = check.blockLambda(first.body)
+    if i.want.K == types.Invalid && !lambda.is_nil() && !lambda.Arrow() && lambda.Ref().is_nil() && !lambda.Anon() && !lambda.SuspendMod() && check.blockLambda(second.body).is_nil() { return true }
+    // A reference to one of several functions takes the one that the other branch's type fits.
+    i.expected.K == types.Invalid && c.refsIn(check.lastExpr(first.body)).len() > 0 && c.refsIn(check.lastExpr(second.body)).len() == 0
+}
+
+/// Checks a branch after the `other`, whose type is `other_type`, and returns its type and what the variables are at its end.
+priv fn CheckerPtr.check_if_branch(c: check.CheckerPtr, i: CheckedIf, branch: IfBranch, other: IfBranch, other_type: types.Type, is_else: bool) -> (types.Type, check.BranchExitPtr) needs { rt.Go } {
+    let body = branch.body
+    let other_types = rt.slice_of<types.Type>([other_type])
+    check.CheckerPtr.push(c)
+    c.r#scope().set_narrows(branch.narrows)
+    let exit = c.watchExit()
+    let named = if is_else { c.csrBranch(body, i.is_value, other_types) } else { .None }
+    if branch.has_literal {
+        // A literal in the first branch says nothing of one in the `else`.
+        let says_type = !is_else || !other.has_literal
+        c.clBranchFor(body, if says_type { rt.slice_of<types.Type>([check.pendingType(i.pending.get(), other.body, other_type)]).push_all(i.outer) } else { i.outer })
+    }
+    let want = c.lambdaBranchWant(body, other_type, c.want_of_branch(i, body), i.is_value)
+    c.otherBranches(check.lastExpr(body), rt.slice_of<syntax.BlockPtr>([other.body]), other_types)
+    let t = c.check_if_body(i, body, want)
+    c.set_clOuter(rt.Slice<types.Type> {})
+    c.end_csr_branch(named)
+    check.CheckerPtr.pop(c)
+    (t, exit)
+}
+
+/// Completes the branches of an `if` whose value isn't used.
+priv fn CheckerPtr.finish_if_statement(c: check.CheckerPtr, i: CheckedIf, bodies: rt.Slice<syntax.BlockPtr>, first: types.Type, second: types.Type) -> types.Type needs { rt.Go } {
+    let does_jump = check.jumped(i.pending.get(), rt.slice_of<types.Type>([first, second]), bodies)
+    c.selectBound(i.pending.get(), bodies)
+    let intersections = c.statementInters(i.pending.get(), bodies)
+    let t = c.unusedJoin(types.NothingType, bodies)
+    let _ = c.completeBranches(i.pending.get(), t, check.noWant, false, does_jump)
+    c.uncheckTails(bodies, t)
+    if intersections is .Some(checked) { c.note_empty_intersections(checked) }
+    c.noteBranchJoin(i.x.as_node(), c.statementJoin(bodies))
+    let do_all_jump = check.inferredJump(first, bodies.at(0)).K == types.Nothing && check.inferredJump(second, bodies.at(1)).K == types.Nothing
+    if do_all_jump { types.NothingType } else { types.UnitType }
+}
+
+/// The type of an `if` whose value is used.
+priv fn CheckerPtr.value_of_branches(c: check.CheckerPtr, i: CheckedIf, bodies: rt.Slice<syntax.BlockPtr>, first: types.Type, second: types.Type) -> types.Type needs { rt.Go } {
+    let x = i.x
+    let pending = i.pending.get()
+    let does_jump = check.jumped(pending, rt.slice_of<types.Type>([first, second]), bodies)
+    let (joined, is_joined) = c.joinBranches(first, second, i.want, x.P())
+    if !is_joined {
+        c.refuse(x.P(), checks.NO_COMMON_TYPE, [c.shown(first), c.shown(second)])
+        return types.InvalidType
+    }
+    let t = c.joinDead(bodies, pending, joined, i.want, x.P())
+    if !i.sink.is_nil() { return c.ownLits(bodies, x.Else(), c.sinkBranches(i.sink, pending, t), false) }
+    let is_unknown = i.want.K == types.Invalid
+    t = c.completeBranches(pending, t, check.orHint(i.want, if i.is_hinted { i.expected } else { types.InvalidType }, t), true, does_jump)
+    if is_unknown || c.takesInt(i.want) { t = c.ownLits(bodies, x.Else(), t, !is_unknown) }
+    if is_unknown {
+        c.noteBranchJoin(x.as_node(), t)
+        c.refLambdaBranches(pending, bodies)
+    }
+    t
+}
+
+// Empty branches
+
+/// Whether `b` is an empty branch without braces.
+fn is_bare_empty(b: syntax.BlockPtr) -> bool needs { rt.Go } { b.Stmts().len() == 0 && syntax.Pos.same(b.End(), syntax.Pos {}) }
+
+/// Whether the branch isn't there because of a syntax error, as in an `if (c)` at the end of a block. K2 doesn't report that `if`.
+priv fn is_missing_branch(b: syntax.BlockPtr) -> bool needs { rt.Go } { b.Stmts().len() == 1 && syntax.node(b.Stmts().at(0)) is .ExprStmt(s) && syntax.IsInvalid(s.X()) }

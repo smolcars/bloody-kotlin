@@ -338,7 +338,7 @@ for the new one.
 | 5 | `delegatewant`, `resolvemisc` | yes |
 | 6 | `argmap`, `errorrecv`, `samecapt` | yes |
 | 7 | `pipeline`, `bodies`, `api`; `readiness` goes with the old inference | yes |
-| 8 | `branches` | |
+| 8 | `branches` | yes, but for what the inference uses |
 
 ## Known gaps
 

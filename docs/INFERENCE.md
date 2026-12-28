@@ -144,7 +144,7 @@ half solved in its own system. Its variables and constraints would have to be
 copied in and the solutions copied back, and a lambda is checked while its call
 is being solved.
 
-These trees keep the old rules alive, such as `ownLits` and `unhintLits` in
+These trees keep the old rules alive, such as `own_lits` and `unhint_lits` in
 `literal_retyping.blood`. `tests/cases/literals_beside_a_generic_call.kt` fails without
 them. They can go when calls and lambdas move over.
 
@@ -193,7 +193,7 @@ This is how it should fit in. The K2 names are in `ConstraintSystemCompleter.kt`
   are then replaced, not inferred again.
 - A trial undoes everything, also what a body added to the outer variables.
 - Until the checker asks for it, the engine alone uses this. The checker keeps its own builder
-  inference (`stubInference` in `compiler/check`) and never sees an open type. The step that
+  inference (`stub_inference` in `compiler/check`) and never sees an open type. The step that
   connects it converts such types in `infertypes.blood`.
 
 The tests belong in `lambdas_tests.blood`, in the notation used there. kotlinc 2.5.0 decides

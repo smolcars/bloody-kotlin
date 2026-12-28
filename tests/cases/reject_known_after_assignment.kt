@@ -186,3 +186,139 @@ fun f(start: String?): Int {
     return 0
 }
 fun main() { println(f("a")) }
+// CASE: an argument of a safe call
+// REJECT: exhaustive
+enum class E { X, Y, Z }
+operator fun E.inc() = E.X
+class Box { fun take(e: E) = println(e) }
+fun f(start: E, b: Box?): String {
+    var e = start
+    if (e == E.X) return "x"
+    b?.take(e++)
+    return when (e) { E.Y -> "y"; E.Z -> "z" }
+}
+fun main() { println(f(E.Y, Box())) }
+// CASE: an argument after a contract
+// REJECT: exhaustive
+enum class E { X, Y, Z }
+operator fun E.inc() = E.X
+class Box { fun take(e: E) = println(e) }
+fun f(start: E, b: Box?): String {
+    var e = start
+    if (e == E.X) return "x"
+    requireNotNull(b).take(e++)
+    return when (e) { E.Y -> "y"; E.Z -> "z" }
+}
+fun main() { println(f(E.Y, Box())) }
+// CASE: the value of a safe assignment
+// REJECT: exhaustive
+enum class E { X, Y, Z }
+operator fun E.inc() = E.X
+class Box(var e: E)
+fun f(start: E, b: Box?): String {
+    var e = start
+    if (e == E.X) return "x"
+    b?.e = e++
+    return when (e) { E.Y -> "y"; E.Z -> "z" }
+}
+fun main() { println(f(E.Y, Box(E.Z))) }
+// CASE: a smart cast in an argument of a safe call
+// REJECT: nullable
+fun g(): String? = null
+class Box { fun take(s: String?) = println(s) }
+fun f(start: String?, b: Box?): Int {
+    var x = start
+    if (x == null) return 0
+    b?.take(run { x = g(); x })
+    return x.length
+}
+fun main() { println(f("a", Box())) }
+// CASE: the guard of a branch
+// REJECT: exhaustive
+enum class E { X, Y, Z }
+operator fun E.inc() = E.X
+fun f(start: E, n: Int): String {
+    var e = start
+    if (e == E.X) return "x"
+    when (n) { 1 if e++ == E.Z -> println("z"); else -> println("other") }
+    return when (e) { E.Y -> "y"; E.Z -> "z" }
+}
+fun main() { println(f(E.Y, 1)) }
+// CASE: in the branch of a guard
+// REJECT: exhaustive
+enum class E { X, Y, Z }
+operator fun E.inc() = E.X
+fun f(start: E, n: Int): String {
+    var e = start
+    if (e == E.X) return "x"
+    return when (n) { 1 if e++ == E.Y -> when (e) { E.Y -> "y"; E.Z -> "z" }; else -> "other" }
+}
+fun main() { println(f(E.Y, 1)) }
+// CASE: a condition of an earlier branch
+// REJECT: exhaustive
+enum class E { X, Y, Z }
+operator fun E.inc() = E.X
+fun f(start: E, other: E): String {
+    var e = start
+    if (e == E.X) return "x"
+    return when (other) { e++ -> "same"; else -> when (e) { E.Y -> "y"; E.Z -> "z" } }
+}
+fun main() { println(f(E.Y, E.Z)) }
+// CASE: the second condition of a branch
+// REJECT: exhaustive
+enum class E { X, Y, Z }
+operator fun E.inc() = E.X
+fun f(start: E, c: Boolean): String {
+    var e = start
+    if (e == E.X) return "x"
+    when { c, e++ == E.Z -> return "c"; else -> {} }
+    return when (e) { E.Y -> "y"; E.Z -> "z" }
+}
+fun main() { println(f(E.Y, false)) }
+// CASE: a property of a property
+// REJECT: exhaustive
+enum class E { X, Y, Z }
+class In(val e: E)
+class Out(val i: In)
+fun f(start: Out, c: Boolean): String {
+    var o = start
+    if (o.i.e == E.X) return "x"
+    if (c) o = Out(In(E.X))
+    return when (o.i.e) { E.Y -> "y"; E.Z -> "z" }
+}
+fun main() { println(f(Out(In(E.Y)), true)) }
+// CASE: a property of a property in a loop
+// REJECT: exhaustive
+enum class E { X, Y, Z }
+class In(val e: E)
+class Out(val i: In)
+fun f(start: Out): String {
+    var o = start
+    if (o.i.e == E.X) return "x"
+    for (i in 0..1) { o = Out(In(E.X)) }
+    return when (o.i.e) { E.Y -> "y"; E.Z -> "z" }
+}
+fun main() { println(f(Out(In(E.Y)))) }
+// CASE: a condition that a val holds
+// REJECT: exhaustive
+enum class E { X, Y, Z }
+fun next(e: E) = E.entries[(e.ordinal + 1) % 3]
+fun f(start: E): String {
+    var e = start
+    val isX = e == E.X
+    for (i in 0..1) {
+        if (isX) return "x"
+        println(when (e) { E.Y -> "y"; E.Z -> "z" })
+        e = next(e)
+    }
+    return ""
+}
+fun main() { println(f(E.Z)) }
+// CASE: null on one side of a condition
+// REJECT: exhaustive
+enum class E { X, Y, Z }
+fun f(e: E?): String {
+    if (e != null && e == E.Y || e != E.X && e != E.Z) return when (e) { E.Y -> "y" }
+    return "other"
+}
+fun main() { println(f(null)) }

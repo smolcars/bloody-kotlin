@@ -14,8 +14,6 @@ priv struct CheckedWhen {
     is_dependent: bool = false
     /// Where its branches' open calls go
     sink: check.SystemPtr
-    /// The variables that the branches assign, and what each branch leaves them as
-    variables: arena.Row<types.VarSymPtr>
     exits: arena.Row<arena.Ref<check.BranchExit>> = arena.Row<arena.Ref<check.BranchExit>> {}
     subject_type: types.Type = types.Type {}
     /// The stable value that conditions on the subject smart cast: the subject's variable, a variable or a stable property.
@@ -61,7 +59,7 @@ pub fn CheckerPtr.whenExpr(c: check.CheckerPtr, x: syntax.WhenPtr, want: types.T
     let outer_sink = c.sinkLambdas(!sink.is_nil() && c.get().checking.branchArg)
     let w = CheckedWhen {
         x: x, is_value: valueUsed, expected: want, want: want, branch_want: want, is_dependent: is_dependent, sink: sink,
-        variables: c.watchedVars(arena.Row.of([x.as_node()])), pending: rt.Ptr.new<arena.Row<check.PendingBranch>>(arena.Row<check.PendingBranch> {}),
+        pending: rt.Ptr.new<arena.Row<check.PendingBranch>>(arena.Row<check.PendingBranch> {}),
     }
     // As with `if`, a branch's generic call that can't be of the class of `want` is inferred from the join of the branches, completed without it.
     if is_direct && (is_hinted || x.get().Branches.any_match({ branch => c.contradictingBranch(branch.get().Body, want) })) {
@@ -186,6 +184,8 @@ priv struct BranchConditions {
     if_true: arena.Row<check.Narrow> = arena.Row<check.Narrow> {}
     /// How many of them aren't true of null
     not_null: i64 = 0
+    /// What evaluating them and the guard says of other values, also where they fail, such as those that it assigns
+    evaluated: arena.Row<check.Narrow> = arena.Row<check.Narrow> {}
 }
 
 /// Whether the branch can fail when its conditions hold, so that they cover nothing.
@@ -199,13 +199,14 @@ priv fn CheckerPtr.check_branch_of_when(c: check.CheckerPtr, mut w: CheckedWhen,
     c.get().state.r#scope.set_narrows(w.later.duplicate())
     let known = w.later.len()
     let found = BranchConditions { branch: branch, count: branch.get().Conds.len() }
-    for i in 0..found.count { c.check_condition(mut w, mut found, check.condition_at(branch, i)) }
+    c.check_conditions(mut w, mut found)
     if found.count != 1 {
         // None of several is true of null.
         if found.count > 0 && found.not_null == found.count { found.if_true = joined_narrows(c.subject_not_null(w), found.if_true) }
         if has_subject { c.narrow_by_several(w, mut found) }
     }
     if is_guarded { c.check_guard(mut w, mut found, known) }
+    if has_subject || found.count != 1 { w.later = joined_narrows(w.later, found.evaluated) }
     let is_null = found.count == 1 && !is_guarded && syntax.node(check.condition_at(branch, 0).get().X) is .NullLit(_)
     let may_be_first_null = has_subject && w.is_null_open && !branch.get().Else
     if may_be_first_null { w.is_null_open = !is_null && !matches_null(branch) }
@@ -254,6 +255,28 @@ priv fn CheckerPtr.note_jumping_branch(c: check.CheckerPtr, mut w: CheckedWhen, 
     let condition = check.condition_at(found.branch, 0)
     if variable.is_nil() || !w.subject.recv.is_nil() || check.isVar(variable) || !condition.get().Is || !c.is_disjoint_branch(w.x, found.branch) { return }
     w.excluded.push(condition.get().Target)
+}
+
+/// Checks the conditions of a branch. The branches after it run once all of them are evaluated, and its body after any of them.
+priv fn CheckerPtr.check_conditions(c: check.CheckerPtr, mut w: CheckedWhen, mut found: BranchConditions) needs { arena.Memory } {
+    let start = c.get().state.r#scope.narrows().len()
+    let ends: Vec<i64> = []
+    for i in 0..found.count {
+        c.check_condition(mut w, mut found, check.condition_at(found.branch, i))
+        ends.push(c.get().state.r#scope.narrows().len())
+    }
+    let narrows = c.get().state.r#scope.narrows()
+    if narrows.len() == start { return }
+    found.evaluated = narrows.from(start).duplicate()
+    let first = ends[0]
+    if first == narrows.len() { return }
+    let exits = arena.Row<arena.Ref<check.BranchExit>> {}
+    for end in ends {
+        c.get().state.r#scope.set_narrows(narrows.clipped_part(0, end))
+        exits.push(arena.Ref.new(c.exit_here(types.UnitType)))
+    }
+    c.get().state.r#scope.set_narrows(narrows.clipped_part(0, first))
+    c.merge(exits)
 }
 
 priv fn CheckerPtr.check_condition(c: check.CheckerPtr, mut w: CheckedWhen, mut found: BranchConditions, condition: syntax.WhenCondPtr) needs { arena.Memory } {
@@ -499,7 +522,7 @@ priv fn CheckerPtr.narrow_by_several(c: check.CheckerPtr, w: CheckedWhen, mut fo
         }
     }
     if c.sealed_others(here, found.branch) is .Some(others) {
-        let not = check.Coverage { null: true, classes: others }
+        let not = check.Coverage { null: found.not_null == found.count, classes: others }
         // K2 forgets the classes that `is` ruled out before where the conditions meet (see `excluded_on_all`).
         if c.get().state.r#scope.excluded(narrow.recv, narrow.sym) is .Some(known) {
             not.merge(known.get())
@@ -607,14 +630,23 @@ priv fn CheckerPtr.check_guard(c: check.CheckerPtr, mut w: CheckedWhen, mut foun
     else if found.count > 1 { c.refuse(syntax.node(guard).Pos(), checks.WhenProblem.GuardOfSeveral.error(), []) }
     check.CheckerPtr.push(c)
     c.get().state.r#scope.set_narrows(joined_narrows(c.get().state.r#scope.narrows(), found.if_true))
+    let start = c.get().state.r#scope.narrows().len()
     let _ = c.value(guard, types.BoolType)
     c.wantBool(guard)
+    let evaluated = c.get().state.r#scope.narrows().from(start).duplicate()
     let (if_true, if_false) = c.narrowing(guard)
+    let end = arena.Ref.new(c.exit_here(types.UnitType))
     check.CheckerPtr.pop(c)
     if has_subject && found.count == 1 && condition_false.len() > 0 {
         w.later = joined_narrows(w.later, if check.neverFalse(guard) { condition_false } else { c.eitherNarrows(condition_false, found.if_true, if_false) })
     }
-    found.if_true = joined_narrows(found.if_true, if_true)
+    found.if_true = joined_narrows(joined_narrows(found.if_true, evaluated), if_true)
+    if evaluated.len() == 0 { return }
+    // It isn't evaluated where the condition fails.
+    check.CheckerPtr.push(c)
+    c.merge(arena.Row.of([end, c.startExit(arena.Row<check.Narrow> {})]))
+    found.evaluated = joined_narrows(found.evaluated, c.get().state.r#scope.narrows())
+    check.CheckerPtr.pop(c)
 }
 
 // The type of the whole.

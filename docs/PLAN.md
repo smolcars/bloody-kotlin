@@ -320,9 +320,6 @@ that returns one. None has a fix planned yet.
   ends in a `ClassFormatError`.
 - Two classes whose names differ only in case overwrite each other on a disk that
   ignores case, as on macOS.
-- A library's `inline fun <T> f(b: () -> T) = try { try { b() } finally { close() } }
-  catch (e: IOException) { null }`: if the lambda returns from its caller and
-  `close()` throws, the library's own `catch` and outer `finally` are skipped.
 - `null as T` with a `Comparable` for a reified `T` says "non-null type
   java.lang.Comparable" where JetBrains' says "kotlin.Comparable".
 - An object in an inline function keeps a `T` that isn't `reified` in its generic

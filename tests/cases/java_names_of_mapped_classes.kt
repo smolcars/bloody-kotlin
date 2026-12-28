@@ -166,10 +166,38 @@ val a4 = object : Exception() { fun getMessage() = "x" }
 open class KVar : Exception() { override var message: String? = "1" }
 class B1 : JVar()
 class B2 : JVar() { override var message: String? = "x" }
-class C1 : Exception() { val Message = "x" }
 // CASE: overrides of an exception's own function
 // NAMES:
 // OTHER COLUMNS: Main.kt:3:18 Main.kt:4:27
 open class N : Exception() { open fun getMessage() = 5 }
 class M1 : N() { fun getMessage() = 6 }
 class M2 : N() { override fun getMessage() = "x" }
+// CASE: a Kotlin class's own toArray
+// FILE: lib/lib.kt
+package lib
+class Vec { fun toArray() = arrayOf("vec"); fun toArray(size: Int) = arrayOfNulls<String>(size) }
+open class Items : AbstractList<String>() {
+    override val size get() = 1
+    override fun get(index: Int) = "item"
+    override fun toArray(): Array<Any?> = arrayOf("library's")
+}
+// FILE: Main.kt
+import lib.*
+open class Base : AbstractList<String>() { override val size get() = 1; override fun get(index: Int) = "e" }
+class Plain : Base() { fun arrays() = toArray().size + toArray(arrayOf("", "")).size }
+class Inherits : Base() { override fun toArray(): Array<Any?> = arrayOf("inherits"); fun own() = toArray()[0] }
+class Says : Base() {
+    protected override fun toArray(): Array<Any?> = arrayOf("says")
+    @Suppress("UNCHECKED_CAST") protected override fun <T> toArray(array: Array<T>): Array<T> = arrayOf<Any?>("generic") as Array<T>
+}
+class Declares(l: List<String>) : List<String> by l { protected fun toArray(): Array<Any?> = arrayOf("declares") }
+class Below : Items() { override fun toArray(): Array<Any?> = arrayOf(super.toArray()[0], "below") }
+fun main() {
+    println(Vec().toArray()[0] + Vec().toArray(2).size)
+    println(Plain().arrays())
+    println(Inherits().own())
+    for (l in listOf(Plain(), Inherits(), Says(), Declares(listOf("")), Items(), Below())) {
+        println(ArrayList<Any?>(l)); println((l as java.util.Collection<*>).toArray().size)
+    }
+    println((Says() as java.util.Collection<*>).toArray(arrayOf<Any?>())[0])
+}

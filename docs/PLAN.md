@@ -364,8 +364,9 @@ for the new one, but for builder inference (`pcla`, `builder_systems`,
 | 7 | `pipeline`, `bodies`, `api`; `readiness` goes with the old inference | yes |
 | 8 | `branches` | yes, but for what the inference uses |
 | 9 | the arguments and parameters in `call` | yes. The choice between overloads goes with the old inference |
-| 10 | `actualalias`, `explicitctx`, `warn_inferredbounds`, `unsupported_feature`, `assignable`, `litarith`, `warn_emptyinter`, `invoketower` | yes, but for `retypeArith`, `invokeTakes` and three functions on constraints, which the inference uses |
+| 10 | `actualalias`, `explicitctx`, `warn_inferredbounds`, `unsupported_feature`, `assignable`, `litarith`, `warn_emptyinter`, `invoketower` | yes, but for three functions on constraints, which the inference uses |
 | 11 | `java`, which held the calls of constructors, the search for extensions and the choice between a constructor and a function | yes |
+| 12 | `universe`, `renamed`, `duplicates`, `sincekotlinhidden`, `serializablelambda`, `dynamic`, `localfield`, `outerref`, `missingop`, `refhint`, `flexexact`, `starbounds`, `disjoint`, `atomics` | yes |
 | 12 | the written type arguments and their bounds in `call` | yes |
 | 13 | `postponed`: the order of lambdas, their expected function types and calls in branches | yes |
 | 22 | `warn_paramname` | yes |

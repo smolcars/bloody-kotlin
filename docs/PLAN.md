@@ -80,9 +80,10 @@ release wait until it is done.
 ### Until no Go is left
 
 Go is gone when `compiler/typeid` is deleted, `rt/` holds nothing that
-imitates Go, no code uses `rt.Iface`, and no record is read and written
-field by field at offsets (`rt.Field`). Reads take the whole record now,
-`p.get().Name`, and only writes still go to an offset. `rt.Map`, `rt.Slice`, `rt.Str`,
+imitates Go, and no code uses `rt.Iface`. Fields have no offsets in the
+code any more: reads take the whole record, `p.get().Name`, changes happen in
+place, `p.update { it => it.Name = name }`, and `p.part { it => rt.place(mut it.lock) }`
+finds a lock or table inside of a record. `rt.Map`, `rt.Slice`, `rt.Str`,
 `rt.Func` and `compiler/gen` are gone.
 
 The name `rt.Go` is gone too, but not what it stood for: nearly every function

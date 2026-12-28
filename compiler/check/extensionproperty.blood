@@ -23,19 +23,23 @@ pub fn CheckerPtr.extPropCalled(c: CheckerPtr, x: syntax.MemberPtr, receiver: ty
         }
     }
     let used = chosen ?? best
+    // `this` isn't used for one that the code can't see, which another thing of the name can take the place of.
+    if search.is_of_this && used.is_visible { c.captureThis() }
     x.update { it =>
         it.Getter = used.getter
         it.Dispatch = search.dispatch
     }
     if search.dispatch_receiver is .Some(receiver) {
         let this = recvThis(receiver, x.get().exprBase.P)
-        let _ = c.value(this.as_node(), noWant)
+        let value = if used.is_visible { c.value(this.as_node(), noWant) } else { c.get().state.r#scope.narrowed(receiver.sym) }
+        this.update { it => it.exprBase.T = value }
         x.update { it => it.DispatchThis = this }
     }
     // An ambiguous one infers no type for a lambda's result either.
     if chosen is .None && call.is_nil() && best.applies && receiver.kind != .Invalid && !receiver.HasVars() && c.is_ambiguous_property(x, best, search.applying) {
         return (types.InvalidType, true)
     }
+    if !used.is_visible { c.invisible_function(x.get().exprBase.P, x.get().Name, used.getter) }
     (c.type_of_property(x, receiver, used), true)
 }
 
@@ -45,7 +49,9 @@ priv struct ExtensionProperty {
     getter: types.FunSymPtr
     // The type arguments of its class.
     args: arena.Table<types.TypeParamSymPtr, types.Arg>
-    // One that doesn't is taken only where no other fits, for the error: another file's private one, or one whose context arguments aren't
+    // Whether the code can see it.
+    is_visible: bool
+    // One that doesn't is taken only where no other fits, for the error: one that the code can't see, or one whose context arguments aren't
     // found.
     applies: bool
 }
@@ -53,7 +59,7 @@ priv struct ExtensionProperty {
 /// The type of its receiver.
 priv fn ExtensionProperty.receiver(property: ExtensionProperty) -> types.Type needs { arena.Memory } { types.Subst_Apply(property.args, property.getter.get().Recv) }
 
-/// The search for the extension property of a name.
+/// The search for the extension property of a name. It ends in the first scope that has one that applies.
 priv struct PropertySearch {
     c: CheckerPtr
     // The type of the value that it's read of.
@@ -61,25 +67,29 @@ priv struct PropertySearch {
     best: Option<ExtensionProperty> = .None
     // Those that apply where the first is found.
     applying: Vec<ExtensionProperty> = []
-    // The object or the implicit receiver that has the one found as a member.
+    // The object or the implicit receiver that has the best one as a member.
     dispatch: types.ClassSymPtr = types.ClassSymPtr {}
     dispatch_receiver: Option<ImplicitRecv> = .None
+    // Whether it's a member of the class that the code is in.
+    is_of_this: bool = false
 }
 
-/// Looks through the scopes, the innermost first, until one has a property that the receiver fits.
+/// Whether one that applies is found.
+priv fn PropertySearch.is_done(s: PropertySearch) -> bool { s.applying.len() > 0 }
+
+/// Looks through the scopes, the innermost first, until one has a property that applies.
 priv fn PropertySearch.look_everywhere(mut s: PropertySearch, name: arena.Bytes) needs { arena.Memory } {
     let c = s.c
     let ext = c.get().u.get().ext
     // A plugin's code reads one by its qualified name.
-    if c.qualified_extension(name) is .Some((package, simple_name)) { s.add(ext.pkgExtProps(package, simple_name), .None) }
+    if c.qualified_extension(name) is .Some((package, simple_name)) { let _ = s.add(ext.pkgExtProps(package, simple_name), .None) }
     // Those declared in the classes of the implicit receivers, the innermost first, with that receiver as their dispatch receiver: vico's
     // MeasuringContext's Dp.pixels in `with(context) { }`. Those of the code in the class come before the class's, those around an object
     // expression after.
     s.look_in_receivers(name, false)
     // Then those declared in the class the code is in, then those of the objects in scope, and imported ones of objects.
-    if !c.get().state.cls.is_nil() && s.best is .None {
-        s.add(memberExtProps(c.get().state.cls, name), .Some(c.get().state.cls.This()))
-        if s.best is .Some(_) { c.captureThis() }
+    if !c.get().state.cls.is_nil() && !s.is_done() {
+        if s.add(memberExtProps(c.get().state.cls, name), .Some(c.get().state.cls.This())) { s.is_of_this = true }
         let objects = c.scopeObjects()
         for i in 0..objects.len() { s.look_in_object(objects.at(i), name) }
     }
@@ -88,69 +98,81 @@ priv fn PropertySearch.look_everywhere(mut s: PropertySearch, name: arena.Bytes)
     for i in 0..members.len() {
         if members.at(i).owner.get().Object { s.look_in_object(members.at(i).owner, members.at(i).name) }
     }
-    if s.best is .None { s.add(c.get().fileImports.userExtProps.get(name), .None) }
-    if s.best is .None { s.add(c.get().pkg.extension_getters.get(name), .None) }
-    if s.best is .None {
+    if !s.is_done() { let _ = s.add(c.get().fileImports.userExtProps.get(name), .None) }
+    if !s.is_done() { let _ = s.add(c.get().pkg.extension_getters.get(name), .None) }
+    if !s.is_done() {
         let packages = c.get().fileImports.userStars
-        for i in 0..packages.len() { s.add(packages.at(i).extension_getters.get(name), .None) }
+        for i in 0..packages.len() { let _ = s.add(packages.at(i).extension_getters.get(name), .None) }
     }
     if !ext.has_kotlin() { return }
-    if s.best is .None { s.look_in_library(c.starPkgs(), name) }
-    if s.best is .None { s.look_in_library(ext.defaultRefs(), name) }
+    if !s.is_done() { s.look_in_library(c.starPkgs(), name) }
+    if !s.is_done() { s.look_in_library(ext.defaultRefs(), name) }
 }
 
 priv fn PropertySearch.look_in_library(mut s: PropertySearch, packages: arena.Row<PkgRefPtr>, name: arena.Bytes) needs { arena.Memory } {
-    for i in 0..packages.len() { s.add(s.c.get().u.get().ext.pkgExtPropsIn(packages.at(i), name), .None) }
+    for i in 0..packages.len() { let _ = s.add(s.c.get().u.get().ext.pkgExtPropsIn(packages.at(i), name), .None) }
 }
 
 priv fn PropertySearch.look_in_object(mut s: PropertySearch, object: types.ClassSymPtr, name: arena.Bytes) needs { arena.Memory } {
-    if s.best is .Some(_) { return }
-    s.add(memberExtProps(object, name), .Some(object.This()))
-    if s.best is .Some(_) { s.dispatch = object }
+    if s.is_done() { return }
+    if s.add(memberExtProps(object, name), .Some(object.This())) { s.dispatch = object }
 }
 
 /// Looks in the classes of the implicit receivers, of those around an object expression or of the others.
 priv fn PropertySearch.look_in_receivers(mut s: PropertySearch, name: arena.Bytes, is_outer: bool) needs { arena.Memory } {
     let c = s.c
     let i = c.get().state.recvs.len() - 1
-    while i >= 0 && s.best is .None {
+    while i >= 0 && !s.is_done() {
         let receiver = c.get().state.recvs.at(i)
         i -= 1
         if receiver.outer != is_outer { continue }
-        let typ = c.get().state.r#scope.narrowed(receiver.sym).NonNull()
-        let class = c.classOf(typ)
-        if class.is_nil() || !c.mayHaveMemberExts(class) { continue }
-        s.add(memberExtProps(class, name), .Some(typ))
-        if s.best is .Some(_) { s.dispatch_receiver = .Some(receiver) }
+        for typ in c.types_of_receiver(receiver) {
+            let class = c.classOf(typ)
+            if s.is_done() || class.is_nil() || !c.mayHaveMemberExts(class) { continue }
+            if s.add(memberExtProps(class, name), .Some(typ)) { s.dispatch_receiver = .Some(receiver) }
+        }
     }
 }
 
-/// Adds the properties with these getters that the receiver fits. `within` is the type that has them as members, whose arguments replace its
-/// class's type parameters.
-priv fn PropertySearch.add(mut s: PropertySearch, getters: arena.Row<types.FunSymPtr>, within: Option<types.Type>) needs { arena.Memory } {
+/// Adds the properties of a scope with these getters that the receiver fits, and returns whether the best one is among them. `within` is the
+/// type that has them as members, whose arguments replace its class's type parameters.
+priv fn PropertySearch.add(mut s: PropertySearch, getters: arena.Row<types.FunSymPtr>, within: Option<types.Type>) -> bool needs { arena.Memory } {
     let c = s.c
+    let is_first = s.best is .None
+    let has_best = false
+    let class = if within is .Some(typ) { c.classOf(typ) } else { types.ClassSymPtr {} }
+    // The members so far that the receiver fits, also those that don't apply.
+    let members: Vec<ExtensionProperty> = []
     for i in 0..getters.len() {
         let getter = getters.at(i)
         // One deprecated with level HIDDEN is unresolved.
         if deprecatedHidden(getter) { continue }
         let args = if within is .Some(typ) { c.memberSubst(typ, getter.get().Owner) } else { arena.Table<types.TypeParamSymPtr, types.Arg> {} }
-        let property = ExtensionProperty { getter: getter, args: args, applies: false }
+        let property = ExtensionProperty { getter: getter, args: args, is_visible: false, applies: false }
         // Nor is the type of one that doesn't fit inferred, which may be in progress. `{ 8 }.p` of `(() -> String).p`: none applicable.
         if !c.recvFits(s.receiver, property.receiver()) || !c.recvTakes(s.receiver, property.receiver()) { continue }
         ensureFun(getter)
-        let is_member = !getter.get().Owner.is_nil()
-        property.applies = (is_member || !getter.get().Private || c.canSee(syntax.Private, types.ClassSymPtr {}, getter.get().Facade)) && c.contextsFound(getter)
-            && (getter.get().TypeParams.len() == 0 || s.receiver.HasVars() || c.recvMoreSpecific(s.receiver.Flex(), arena.Row<types.TypeParamSymPtr> {}, property.receiver(), getter.get().TypeParams))
-        if property.applies {
-            if is_member && c.is_same_as_one(property, s.applying) { continue }
-            s.applying.push(property)
+        property.is_visible = c.is_usable_in(getter, class)
+        if !notInherited(getter, class) && !getter.get().Owner.is_nil() {
+            if c.is_same_as_one(property, members) { continue }
+            members.push(property)
         }
+        property.applies = property.is_visible && c.contextsFound(getter)
+            && (getter.get().TypeParams.len() == 0 || s.receiver.HasVars() || c.recvMoreSpecific(s.receiver.Flex(), arena.Row<types.TypeParamSymPtr> {}, property.receiver(), getter.get().TypeParams))
+        if property.applies { s.applying.push(property) }
         let is_better = match s.best {
             .None => true
-            .Some(best) => if property.applies == best.applies { c.is_more_specific_property(property, best) } else { property.applies }
+            // Of those that don't apply, the ones of the first scope come first.
+            .Some(best) => if property.applies == best.applies { (property.applies || is_first) && c.is_more_specific_property(property, best) } else { property.applies }
         }
-        if is_better { s.best = .Some(property) }
+        if !is_better { continue }
+        s.best = .Some(property)
+        s.dispatch = types.ClassSymPtr {}
+        s.dispatch_receiver = .None
+        s.is_of_this = false
+        has_best = true
     }
+    has_best
 }
 
 /// Whether one of the properties found before is the same as a member of another class: a class's own overrides an inherited one, and those of

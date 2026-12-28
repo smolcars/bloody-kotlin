@@ -11,7 +11,6 @@ fun h(s: String?, t: String, c: C?, d: C) {
 }
 // CASE: compound assignment of an element that set doesn't take
 // NAMES:
-// OTHER COLUMNS: Main.kt:17:13
 object M {
     operator fun get(i: Int) = 0
     operator fun set(i: Int, newValue: String) {}

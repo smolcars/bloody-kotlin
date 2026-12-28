@@ -1,3 +1,8 @@
+// FILE: constraints.kt
+package androidx.compose.ui.unit
+
+@JvmInline value class Constraints(val value: Long)
+// FILE: main.kt
 // The hash in the names of functions with value classes in their types.
 import androidx.compose.ui.unit.Constraints
 

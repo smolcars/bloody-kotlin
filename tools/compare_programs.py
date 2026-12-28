@@ -176,7 +176,7 @@ SHAPES = {
     **{f"bridges/{name}": Shape("testdata/bridgethrows/app", shapes.bridges, only="[^/]*", least=20, library="testdata/bridgethrows/lib", own_library=own)
        for name, own in (("of_a_library", False), ("of_an_own_library", True))},
     "inlined": Shape("testdata/smap/*", shapes.inlined, least=35),
-    "inlined/library": Shape("testdata/run/stdlibInlineFunctions.kt", shapes.inlined_functions, least=500),
+    "inlined/library": Shape("../cases/inline_functions_of_the_library.kt", shapes.inlined_functions, least=500),
     "inlined/numbered": Shape("checks/classes/scopes.kt", shapes.local_names, NUMBERS),
     **{f"inlined/numbered_{name}": Shape("checks/classes/numbered/app", shapes.local_names, NUMBERS, library="checks/classes/numbered/lib", library_options=options)
        for name, options in (("from_numbered", NUMBERS), ("from_others", ()))},

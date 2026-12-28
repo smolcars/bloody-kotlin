@@ -1,0 +1,468 @@
+/// Describes the methods and fields that declarations have in class files, for the rules in `checks.JvmMember`.
+namespace check
+
+/// The declaration behind a member of a class file, for questions about how Kotlin sees it.
+@derive(Copy)
+struct MemberOrigin {
+    /// The function. For an extension property, the function of its accessor.
+    function: types.FunSymPtr = types.FunSymPtr {}
+    /// The property whose accessor or field it is, if it's no extension property.
+    property: types.VarSymPtr = types.VarSymPtr {}
+    /// The name of the extension property whose accessor it is.
+    extension_property: rt.Str = rt.Str {}
+    is_setter: bool = false
+    /// The Java method that overrides a member of a Kotlin class above it.
+    through: types.FunSymPtr = types.FunSymPtr {}
+    /// Where kotlinc reports it.
+    position: syntax.Pos = syntax.Pos {}
+}
+
+fn MemberOrigin.owner(o: MemberOrigin) -> types.ClassSymPtr needs { rt.Go } {
+    if !o.property.is_nil() { o.property.Owner() } else if !o.function.is_nil() { o.function.Owner() } else { types.ClassSymPtr {} }
+}
+
+priv fn MemberOrigin.has_body(o: MemberOrigin) -> bool needs { rt.Go } {
+    if !o.property.is_nil() { !o.property.Abstract() } else { !o.function.is_nil() && !o.function.Abstract() }
+}
+
+priv fn declared(signature: rt.Str, origin: MemberOrigin, is_static: bool, is_private: bool) -> checks.JvmMember<MemberOrigin> needs { rt.Go } {
+    checks.JvmMember<MemberOrigin> { signature: signature.to_str(), origin: origin, is_static: is_static, is_private: is_private, has_body: !is_static && origin.has_body() }
+}
+
+priv fn added(signature: rt.Str, at: syntax.Pos, is_static: bool) -> checks.JvmMember<MemberOrigin> needs { rt.Go } {
+    checks.JvmMember<MemberOrigin> { signature: signature.to_str(), origin: MemberOrigin { position: at }, is_static: is_static, is_added: true }
+}
+
+/// The descriptor of the method `f`, as `memberDesc`, or "" if its receiver, a context parameter or a parameter has no JVM type,
+/// like one whose class is unresolved. `memberDesc` leaves out such a receiver or the context parameters, and without them the
+/// descriptor could clash with another.
+pub fn jvmDesc(f: types.FunSymPtr) -> rt.Str needs { rt.Go } {
+    if f.Desc().is_empty() {
+        let (_, has_types) = types.ParamsDesc(f.Contexts())
+        if !has_types { return rt.Str.empty() }
+        if f.Ext() {
+            let (_, has_type) = types.ParamDesc(f.Recv())
+            if !has_type { return rt.Str.empty() }
+        }
+    }
+    check.memberDesc(f)
+}
+
+priv fn has_jvm_static(d: syntax.ModifiersPtr) -> bool needs { rt.Go } { !d.Find(rt.Str.empty(), rt.text("JvmStatic")).is_nil() }
+
+/// What the file's declarations at the top level have in its facade.
+fn CheckerPtr.members_of_file(c: check.CheckerPtr) -> Vec<checks.JvmMember<MemberOrigin>> needs { rt.Go } {
+    let found: Vec<checks.JvmMember<MemberOrigin>> = []
+    let declarations = c.file().Decls()
+    for i in 0..declarations.len() { c.add_members(syntax.node(declarations.at(i)), types.ClassSymPtr {}, mut found) }
+    found
+}
+
+/// Adds the methods of a function or property, and the fields that can clash, of the class `class` or of the file's facade.
+priv fn CheckerPtr.add_members(c: check.CheckerPtr, d: syntax.Node, class: types.ClassSymPtr, mut found: Vec<checks.JvmMember<MemberOrigin>>) needs { rt.Go } {
+    match d {
+        .FunDecl(d) => if !d.Sym().is_nil() && !d.Expect() { c.add_function(d, class, mut found) }
+        .PropDecl(d) => {
+            if d.Sym().is_nil() || d.Expect() { return }
+            if !d.Recv().is_nil() {
+                if !d.Getter().is_nil() && !d.Getter().Sym().is_nil() { add_extension_property(d, mut found) }
+                return
+            }
+            let places = accessor_places(d, d.Sym().CompanionBlock() && !class.is_nil())
+            add_property(d.Sym(), d.Visibility() == syntax.Private, places, mut found)
+        }
+        // Statics of the class.
+        .CompanionBlock(d) => if !class.is_nil() {
+            for i in 0..d.Members().len() { c.add_members(syntax.node(d.Members().at(i)), class, mut found) }
+        }
+        _ => {}
+    }
+}
+
+/// The methods, and the fields that can clash, of the class `d`: its functions, the accessors of its properties, the methods of
+/// delegation and what kotlinc adds.
+fn CheckerPtr.members_of_class(c: check.CheckerPtr, d: syntax.ClassDeclPtr) -> Vec<checks.JvmMember<MemberOrigin>> needs { rt.Go } {
+    let class = d.Sym()
+    let found: Vec<checks.JvmMember<MemberOrigin>> = []
+    for i in 0..d.CtorParams().len() {
+        let p = d.CtorParams().at(i)
+        if p.PropSym().is_nil() { continue }
+        let start = (syntax.ModifiersPtr { h: p.h }).Start(p.P())
+        add_property(p.PropSym(), p.Visibility() == syntax.Private, AccessorPlaces { property: start, getter: start, setter: start }, mut found)
+    }
+    for i in 0..d.Members().len() { c.add_members(syntax.node(d.Members().at(i)), class, mut found) }
+    for i in 0..d.Delegated().len() { add_delegated(d, d.Delegated().at(i), mut found) }
+    if d.Data() {
+        let copies = class.Methods().get(rt.text("copy"))
+        for i in 0..copies.len() {
+            let f = copies.at(i)
+            if !f.Decl().is_nil() || f.Params().len() == 0 { continue }
+            // The generated copy. A declared copy(vararg x: Int) clashes with that of data class D(val x: IntArray).
+            let descriptor = check.jvmDesc(f)
+            if !descriptor.is_empty() { found.push(declared(types.InstanceJVM(f).concat(descriptor), MemberOrigin { function: f, position: d.P() }, false, false)) }
+            // All its parameters have default values.
+            add_defaults_method(f, class, false, d.P(), mut found)
+        }
+    }
+    let of_class = rt.text("L").concat(class.Name()).concat(rt.text(";"))
+    if d.Enum() {
+        found.push(added(rt.text("values()[").concat(of_class), d.P(), true))
+        found.push(added(rt.text("valueOf(Ljava/lang/String;)").concat(of_class), d.P(), true))
+    }
+    if d.Object() && !d.Anonymous() && class.CompanionOf().is_nil() {
+        let instance = added(rt.text("INSTANCE:").concat(of_class), d.P(), true)
+        instance.is_field = true
+        found.push(instance)
+    }
+    found
+}
+
+/// A method that the delegation of the class `d` implements.
+priv fn add_delegated(d: syntax.ClassDeclPtr, delegated: syntax.DelegatedPtr, mut found: Vec<checks.JvmMember<MemberOrigin>>) needs { rt.Go } {
+    let f = delegated.Sym()
+    if f.is_nil() { return }
+    let descriptor = check.jvmDesc(f)
+    if descriptor.is_empty() { return }
+    let origin = MemberOrigin { function: f, position: d.P(), extension_property: delegated.ExtProp() }
+    if delegated.ExtProp().is_empty() {
+        let properties = d.Sym().Props()
+        for i in 0..properties.len() {
+            let p = properties.at(i)
+            if rt.iface_eq(p.Decl(), delegated.as_node()) || p.Getter() == f || p.Setter() == f {
+                origin.property = p
+                origin.is_setter = p.Setter() == f
+                break
+            }
+        }
+    } else {
+        origin.is_setter = !f.Name().eq(types.GetterName(delegated.ExtProp()))
+    }
+    found.push(declared(types.InstanceJVM(f).concat(descriptor), origin, false, false))
+}
+
+/// The static methods that the `@JvmStatic` functions and properties of the companion object `companion` add to its class.
+fn CheckerPtr.static_copies(c: check.CheckerPtr, companion: types.ClassSymPtr) -> Vec<checks.JvmMember<MemberOrigin>> needs { rt.Go } {
+    let found: Vec<checks.JvmMember<MemberOrigin>> = []
+    let (d, is_declared) = syntax.ClassDeclPtr.narrow(companion.Decl())
+    if !is_declared { return found }
+    for i in 0..d.Members().len() {
+        let first = found.len()
+        match syntax.node(d.Members().at(i)) {
+            .FunDecl(f) => {
+                if f.Sym().is_nil() || f.Visibility() == syntax.Private || !has_jvm_static(syntax.ModifiersPtr { h: f.h }) { continue }
+                c.add_function(f, companion, mut found)
+                // At its fun keyword, as the copy starts there.
+                for k in first..found.len() { found[k].origin.position = f.P() }
+            }
+            .PropDecl(p) => {
+                if p.Sym().is_nil() || !p.Recv().is_nil() || p.Visibility() == syntax.Private || !has_jvm_static(syntax.ModifiersPtr { h: p.h }) { continue }
+                add_property(p.Sym(), false, accessor_places(p, true), mut found)
+            }
+            _ => {}
+        }
+        for k in first..found.len() {
+            found[k].is_static = true
+            found[k].has_body = false
+        }
+    }
+    found
+}
+
+/// The JVM name of `f`, the function `d` or an overload of it: the one in its `@JvmExposeBoxed` if `f` has no value class.
+priv fn exposed_name(d: syntax.FunDeclPtr, f: types.FunSymPtr) -> rt.Str needs { rt.Go } {
+    let a = (syntax.ModifiersPtr { h: d.h }).Find(rt.Str.empty(), rt.text("JvmExposeBoxed"))
+    if !a.is_nil() && f.JVMName().is_empty() && !types.BoxesValues(f) {
+        let (name, _, _) = check.exposedName(a)
+        if !name.is_empty() { return name }
+    }
+    types.InstanceJVM(f)
+}
+
+/// Adds the function `d` of `class`, or of the file's facade, and what kotlinc adds for it: the overloads of `@IntroducedAt` and
+/// `@JvmOverloads`, and `name$$default`.
+priv fn CheckerPtr.add_function(c: check.CheckerPtr, d: syntax.FunDeclPtr, class: types.ClassSymPtr, mut found: Vec<checks.JvmMember<MemberOrigin>>) needs { rt.Go } {
+    let f = d.Sym()
+    check.ensureFun(f)
+    if f.Composable() { return }
+    let descriptor = check.jvmDesc(f)
+    if descriptor.is_empty() { return }
+    let is_static = class.is_nil() || f.Static()
+    // kotlinc reports a companion block's static at its fun keyword, without annotations and modifiers.
+    let at = if f.CompanionBlock() { d.P() } else { (syntax.ModifiersPtr { h: d.h }).Start(d.P()) }
+    found.push(declared(exposed_name(d, f).concat(descriptor), MemberOrigin { function: f, position: at }, is_static, d.Visibility() == syntax.Private))
+    // An interface and a value class have no overloads.
+    if !class.is_nil() && (class.Interface() || class.Value()) { return }
+    let versions = Map.new<str, bool>()
+    if !f.Abstract() {
+        for omitted in checks.version_overloads(written_versions(d.Params(), rt.Slice<syntax.CtorParamPtr> {})) {
+            let overload = without(f, omitted)
+            let descriptor = check.jvmDesc(overload)
+            if descriptor.is_empty() { continue }
+            found.push(added(exposed_name(d, overload).concat(descriptor), at, is_static))
+            versions.insert(descriptor.to_str(), true)
+        }
+    }
+    let has_default = have_defaults(d.Params())
+    if d.Override() || !has_default.any({ has => has }) { return }
+    add_defaults_method(f, class, is_static, at, mut found)
+    if (syntax.ModifiersPtr { h: d.h }).Find(rt.Str.empty(), rt.text("JvmOverloads")).is_nil() { return }
+    for omitted in checks.jvm_overloads(has_default) {
+        let overload = without(f, omitted)
+        let descriptor = check.jvmDesc(overload)
+        // Not one that is a version's overload, which kotlinc writes instead (CONFLICT_VERSION_AND_JVM_OVERLOADS_ANNOTATION).
+        if descriptor.is_empty() || versions.contains(descriptor.to_str()) { continue }
+        found.push(added(exposed_name(d, overload).concat(descriptor), at, is_static))
+    }
+}
+
+/// Which of the parameters have a default value written.
+fn have_defaults(parameters: rt.Slice<syntax.ParamPtr>) -> Vec<bool> needs { rt.Go } {
+    [!parameters.at(i).Default().is_nil() for i in 0..parameters.len()]
+}
+
+/// `f` without the omitted ones of its parameters.
+priv fn without(f: types.FunSymPtr, omitted: [bool]) -> types.FunSymPtr needs { rt.Go } {
+    let kept: rt.Slice<types.VarSymPtr> = rt.Slice<types.VarSymPtr> {}
+    for i in 0..f.Params().len() {
+        let k = i.to_u64()
+        if k >= omitted.len() || !omitted[k] { kept = kept.push(f.Params().at(i)) }
+    }
+    let overload = types.FunSymPtr.new_(f.get_())
+    overload.set_Params(kept)
+    overload
+}
+
+/// Adds the static method `name$$default` of the function `f` of `class`: it takes the instance, unless `f` is static, then the
+/// parameters, the masks of those omitted and a marker.
+priv fn add_defaults_method(f: types.FunSymPtr, class: types.ClassSymPtr, is_static: bool, at: syntax.Pos, mut found: Vec<checks.JvmMember<MemberOrigin>>) needs { rt.Go } {
+    let descriptor = check.jvmDesc(f)
+    let end = classfile.ParamsEnd(descriptor)
+    if descriptor.is_empty() || end < 0 { return }
+    let instance = if is_static || class.is_nil() { "" } else { "L${class.Name().to_str()};" }
+    let masks = ""
+    for _ in 0..types.MaskInts(types.DefaultBits(f)) { masks = "I$masks" }
+    let signature = "${types.InstanceJVM(f).to_str()}$$default($instance${descriptor.sub(1, end).to_str()}${masks}Ljava/lang/Object;${descriptor.from(end).to_str()}"
+    found.push(checks.JvmMember<MemberOrigin> { signature: signature, origin: MemberOrigin { position: at }, is_static: true, is_added: true })
+}
+
+/// Where kotlinc reports a clash of a property and of its accessors.
+@derive(Copy)
+struct AccessorPlaces { property: syntax.Pos, getter: syntax.Pos, setter: syntax.Pos }
+
+/// At the start of an accessor that is written, otherwise of the property. For a static of a companion block or a copy for
+/// `@JvmStatic`, the property's start is its keyword, without annotations and modifiers: `at_keyword`.
+priv fn accessor_places(d: syntax.PropDeclPtr, at_keyword: bool) -> AccessorPlaces needs { rt.Go } {
+    let start = (syntax.ModifiersPtr { h: d.h }).Start(d.P())
+    let getter = if d.Getter().is_nil() { start } else { start_of_accessor(d, d.Getter(), d.Setter(), false) }
+    let setter = if d.Setter().is_nil() { start } else { start_of_accessor(d, d.Setter(), d.Getter(), true) }
+    if !at_keyword { return AccessorPlaces { property: start, getter: getter, setter: setter } }
+    AccessorPlaces {
+        property: d.P()
+        getter: if syntax.Pos.same(getter, start) { d.P() } else { getter }
+        setter: if syntax.Pos.same(setter, start) { d.P() } else { setter }
+    }
+}
+
+/// Where `accessor` begins: at its annotations and modifiers, which the property keeps. They are written before it, and after the
+/// property's `other` accessor if that one comes first.
+priv fn start_of_accessor(d: syntax.PropDeclPtr, accessor: syntax.FunDeclPtr, other: syntax.FunDeclPtr, is_setter: bool) -> syntax.Pos needs { rt.Go } {
+    let start = (syntax.ModifiersPtr { h: accessor.h }).Start(accessor.P())
+    let after = if !other.is_nil() && check.before(other.P(), accessor.P()) { other.P() } else { d.P() }
+    for i in 0..d.Annotations().len() {
+        let a = d.Annotations().at(i)
+        if (a.Accessor || a.OnAccessor) && check.before(after, a.P) && check.before(a.P, start) { start = a.P }
+    }
+    for i in 0..d.AccessorMods().len() {
+        if i >= d.AccessorSets().len() || d.AccessorSets().at(i) != is_setter { continue }
+        let modifiers = d.AccessorMods().at(i)
+        for k in 0..modifiers.len() {
+            let at = modifiers.at(k).P
+            if check.before(after, at) && check.before(at, start) { start = at }
+        }
+    }
+    start
+}
+
+/// Adds the accessors of the property `p`, and its field if it's public and has the name of an object's.
+priv fn add_property(p: types.VarSymPtr, is_private: bool, places: AccessorPlaces, mut found: Vec<checks.JvmMember<MemberOrigin>>) needs { rt.Go } {
+    check.ensureVar(p)
+    if p.Composable() || p.Type_K() == types.Invalid { return }
+    if p.Name().is("INSTANCE") && !is_private && (p.JvmField() || p.Lateinit() && !p.SetterPrivate()) {
+        let (of_field, has_type) = types.Desc(types.FieldType(p))
+        if has_type {
+            let field = declared(rt.text("INSTANCE:").concat(of_field), MemberOrigin { property: p, position: places.property }, false, false)
+            field.is_field = true
+            field.has_body = false
+            found.push(field)
+        }
+    }
+    if p.Private() || p.JvmField() || p.Const() { return }
+    let (contexts, have_types) = types.ParamsDesc(p.Contexts())
+    if !have_types { return }
+    let start = contexts.sub(0, contexts.len() - 1)
+    let is_in_companion = p.Owner().is_nil() || !p.Owner().CompanionOf().is_nil()
+    let (of_getter, getter_has_type) = types.Desc(types.GetterType(p))
+    if getter_has_type && !p.GetterPrivate() {
+        let signature = types.GetterJVM(p).concat(start).concat(rt.text(")")).concat(of_getter)
+        found.push(declared(signature, MemberOrigin { property: p, position: places.getter }, p.StaticGetter() && !is_in_companion, is_private))
+    }
+    if !p.Mutable() || p.SetterPrivate() { return }
+    let (of_value, value_has_type) = types.ParamDesc(types.FieldType(p))
+    if value_has_type {
+        let signature = types.SetterJVM(p).concat(start).concat(of_value).concat(rt.text(")V"))
+        found.push(declared(signature, MemberOrigin { property: p, is_setter: true, position: places.setter }, p.StaticSetter() && !is_in_companion, is_private))
+    }
+}
+
+/// Adds the accessors of the extension property `d`.
+priv fn add_extension_property(d: syntax.PropDeclPtr, mut found: Vec<checks.JvmMember<MemberOrigin>>) needs { rt.Go } {
+    let is_private = d.Visibility() == syntax.Private
+    let getter = d.Getter().Sym()
+    let descriptor = check.jvmDesc(getter)
+    if !descriptor.is_empty() {
+        let origin = MemberOrigin { function: getter, extension_property: d.Name(), position: start_of_accessor(d, d.Getter(), d.Setter(), false) }
+        found.push(declared(types.InstanceJVM(getter).concat(descriptor), origin, false, is_private))
+    }
+    let setter = getter.ExtSetter()
+    if setter.is_nil() { return }
+    let descriptor = check.jvmDesc(setter)
+    if descriptor.is_empty() { return }
+    let at = if d.Setter().is_nil() { (syntax.ModifiersPtr { h: d.h }).Start(d.P()) } else { start_of_accessor(d, d.Setter(), d.Getter(), true) }
+    let origin = MemberOrigin { function: setter, extension_property: d.Name(), is_setter: true, position: at }
+    found.push(declared(types.InstanceJVM(setter).concat(descriptor), origin, false, is_private || d.SetterVis() == syntax.Private))
+}
+
+/// The methods that `class` inherits from the program's declarations, each with its own erasure, as the bridges have them. Value
+/// classes give none.
+fn CheckerPtr.inherited_members(c: check.CheckerPtr, class: types.ClassSymPtr) -> Vec<checks.JvmMember<MemberOrigin>> needs { rt.Go } {
+    let kotlin: Vec<checks.JvmMember<MemberOrigin>> = []
+    let java: Vec<checks.JvmMember<MemberOrigin>> = []
+    class.JVMSupertypes({ s =>
+        if s != class {
+            if !s.External() {
+                c.add_inherited(s, mut kotlin)
+            } else if c.u().ext().javaSource(s) {
+                add_java_methods(class, s, mut java)
+            } else if s.FromKotlin() {
+                add_inline_members(s, mut kotlin)
+            }
+        }
+        true
+    })
+    if java.is_empty() { return kotlin }
+    // Kotlin sees a Java method that overrides Kotlin members as those members, and they aren't inherited past it: copies of them
+    // through the same Java method are one member and don't clash.
+    let is_overridden = [false for _ in 0..kotlin.len()]
+    let through_java: Vec<checks.JvmMember<MemberOrigin>> = []
+    for method in java {
+        // Nor is a Java method that another one below it overrides.
+        if !method.is_static && java.any({ other => !other.is_static && other.signature == method.signature && is_below(other.origin.function.Owner(), method.origin.function.Owner()) }) { continue }
+        let is_override = false
+        for i in 0..kotlin.len() {
+            let member = kotlin[i]
+            if method.is_static || method.signature != member.signature || !is_below(method.origin.function.Owner(), member.origin.owner()) { continue }
+            if check.atomicMismatch(method.origin.function, member.origin) || is_var_with_accessors(member.origin) { continue }
+            is_overridden[i] = true
+            is_override = true
+            let copy = member.clone()
+            copy.origin.through = method.origin.function
+            through_java.push(copy)
+        }
+        if !is_override { through_java.push(method.clone()) }
+    }
+    let kept = [kotlin[i].clone() for i in 0..kotlin.len() if !is_overridden[i]]
+    for member in through_java { kept.push(member.clone()) }
+    kept
+}
+
+priv fn is_below(class: types.ClassSymPtr, owner: types.ClassSymPtr) -> bool needs { rt.Go } {
+    !owner.is_nil() && class != owner && class.IsSubclassOf(owner)
+}
+
+/// Adds what a class inherits from `s`, a class of the program.
+priv fn CheckerPtr.add_inherited(c: check.CheckerPtr, s: types.ClassSymPtr, mut found: Vec<checks.JvmMember<MemberOrigin>>) needs { rt.Go } {
+    let (d, is_declared) = syntax.ClassDeclPtr.narrow(s.Decl())
+    if !is_declared || s.Value() || d.Expect() { return }
+    for member in c.members_of_class(d) {
+        let origin = member.origin
+        if member.is_private || member.is_field || origin.function.is_nil() && origin.property.is_nil() { continue }
+        if !member.is_static {
+            found.push(member.clone())
+        } else if !s.Interface() && (!origin.function.is_nil() && origin.function.CompanionBlock() || !origin.property.is_nil() && origin.property.CompanionBlock()) {
+            let of_block = member.clone()
+            of_block.is_in_companion_block = true
+            found.push(of_block)
+        }
+    }
+}
+
+/// Whether it's an accessor of a `var` with a value or default accessors. A Java method that overrides one isn't it, to kotlinc
+/// (KT-66392): a Kotlin class that inherits both has a clash, unless the Java class overrides the getter and the setter
+/// (`is_java_accessor`), and one that overrides the property overrides the Java method by accident. The accessors of an abstract
+/// `var` or of a `val` are overridden in Java.
+priv fn is_var_with_accessors(o: MemberOrigin) -> bool needs { rt.Go } {
+    !o.property.is_nil() && o.property.Mutable() && !o.property.Abstract() && o.extension_property.is_empty()
+}
+
+/// Adds the methods that `class` inherits from `s`, a class of the program's Java sources: its instance methods, and a class's
+/// static ones, which the JVM sees as inherited too.
+priv fn add_java_methods(class: types.ClassSymPtr, s: types.ClassSymPtr, mut found: Vec<checks.JvmMember<MemberOrigin>>) needs { rt.Go } {
+    add_java_group(class, s, s.Methods(), false, mut found)
+    if !s.Interface() { add_java_group(class, s, s.Statics(), true, mut found) }
+}
+
+priv fn add_java_group(class: types.ClassSymPtr, s: types.ClassSymPtr, methods: rt.Map<rt.Str, rt.Slice<types.FunSymPtr>>, is_static: bool, mut found: Vec<checks.JvmMember<MemberOrigin>>) needs { rt.Go } {
+    let at = methods.first()
+    while at >= 0 {
+        let named = methods.value_at(at)
+        for i in 0..named.len() {
+            let f = named.at(i)
+            if f.Private() || f.Owner() != s || f.PackagePrivate() && !check.packageOf(s).eq(check.packageOf(class)) { continue }
+            let descriptor = check.jvmDesc(f)
+            if !descriptor.is_empty() { found.push(declared(f.JVM().concat(descriptor), MemberOrigin { function: f }, is_static, false)) }
+        }
+        at = methods.next(at)
+    }
+}
+
+/// Adds the inline functions and getters that subclasses inherit from `s`, a Kotlin class of the class path. An override of one is
+/// an accidental override (`is_inline`). Its other members aren't read here.
+priv fn add_inline_members(s: types.ClassSymPtr, mut found: Vec<checks.JvmMember<MemberOrigin>>) needs { rt.Go } {
+    let members: Vec<checks.JvmMember<MemberOrigin>> = []
+    let methods = s.Methods()
+    let at = methods.first()
+    while at >= 0 {
+        let named = methods.value_at(at)
+        for i in 0..named.len() {
+            let f = named.at(i)
+            if f.Declared().is_nil() || f.Private() || f.Static() || f.Ext() || f.Owner() != s { continue }
+            let descriptor = check.jvmDesc(f)
+            if !descriptor.is_empty() { members.push(declared(types.InstanceJVM(f).concat(descriptor), MemberOrigin { function: f }, false, false)) }
+        }
+        at = methods.next(at)
+    }
+    let properties = s.Props()
+    for i in 0..properties.len() {
+        let p = properties.at(i)
+        let getter = p.Getter()
+        if getter.is_nil() || getter.Declared().is_nil() || getter.Private() || p.Owner() != s { continue }
+        let descriptor = check.jvmDesc(getter)
+        if !descriptor.is_empty() { members.push(declared(getter.JVM().concat(descriptor), MemberOrigin { property: p }, false, false)) }
+    }
+    members.sort_by({ a, b => std.text.cmp(a.signature, b.signature) })
+    for member in members { found.push(member.clone()) }
+}
+
+/// Whether it's an inline function or an accessor of an inline property, of the program or of the class path. kotlinc's JVM
+/// backend takes one for a method that can't be overridden, which only a suppressed DECLARATION_CANT_BE_INLINED leaves open, so
+/// that an override with its signature is an accidental one.
+fn MemberOrigin.is_inline(o: MemberOrigin) -> bool needs { rt.Go } {
+    if !o.function.is_nil() {
+        if syntax.node(o.function.Decl()) is .FunDecl(d) { return d.Inline() }
+        return !o.function.Declared().is_nil()
+    }
+    if o.property.is_nil() { return false }
+    if syntax.node(o.property.Decl()) is .PropDecl(d) { return d.Inline() || (if o.is_setter { d.InlineSetter() } else { d.InlineGetter() }) }
+    let accessor = if o.is_setter { o.property.Setter() } else { o.property.Getter() }
+    !accessor.is_nil() && !accessor.Declared().is_nil()
+}

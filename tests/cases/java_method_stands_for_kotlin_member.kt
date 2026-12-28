@@ -42,7 +42,15 @@ public class Opens extends Protected {
     @Override public Integer getNumber() { return 2; }
     @Override public Integer getOther() { return 3; }
 }
+// FILE: Left.java
+public class Left implements LeftSide<Integer> { public Integer getSide() { return 1; } }
+// FILE: Right.java
+public interface Right extends RightSide<Integer> { default Integer getSide() { return 2; } }
 // FILE: Main.kt
+interface LeftSide<T> { val side: T }
+interface RightSide<T> { val side: T }
+class BothSides : Left(), Right { override val side: Int? = 3 }
+
 interface Generic<T> { val text: T }
 interface OwnText : Generic<String> { override val text: String }
 class TwoTexts : Text(), AlsoText { override val text: String = "x" }
@@ -107,6 +115,7 @@ fun main() {
     }
     for (t in listOf<Text>(TwoTexts(), ThreeTexts())) println(t.text + (t as AlsoText).text + (t as Generic<*>).text)
     println("${OneOnly().one} ${(OneOnly() as GenericOne<*>).one} ${(OneOnly() as HasOne).one}")
+    println("${(BothSides() as LeftSide<*>).side} ${(BothSides() as Right).side}")
     println("${IsPublic().number} ${(IsPublic() as Public).other}")
     for (p in listOf<HasPart>(OwnPart(), BothParts())) {
         p.part = 4

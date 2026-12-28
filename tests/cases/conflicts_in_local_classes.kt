@@ -1,0 +1,121 @@
+// CASE: members of object expressions and local classes
+// NAMES:
+interface Base { fun some(s: String): Any = s }
+interface J1 { fun a(x: Int) {} }
+interface J2 { fun <T> a(x: Int) {} }
+fun known(): Any = object {
+    fun k(x: Int) {}
+    fun k(x: Int) {}
+    val p = 1
+    val p = 2
+    val Int.e get() = 1
+    val Int.e get() = 2
+    fun Int.x() = 1
+    fun Int.x() = 2
+    fun <T> g(t: T) {}
+    fun <U> g(u: U) {}
+    fun l(x: List<Int>) {}
+    fun l(x: List<String>) {}
+    fun r(): Int = 1
+    fun r(): String = ""
+}
+private fun inferred() = object {
+    fun k(x: Int) {}
+    fun k(x: Int) {}
+    val p = 1
+    val p = 2
+    fun l(x: List<Int>) {}
+    fun l(x: List<String>) {}
+}
+fun local() {
+    class L(val a: Int) {
+        val a = 2
+        fun k(x: Int) {}
+        fun k(x: Int) {}
+        inner class N
+        inner class N
+        inner class M {
+            fun k(x: Int) {}
+            fun k(x: Int) {}
+        }
+        constructor(s: String) : this(1)
+        constructor(t: String) : this(2)
+    }
+    data class D(val a: Int) {
+        operator fun component1() = 1
+        fun copy(a: Int) = this
+    }
+    class B : Base { fun <T> some(s: String): T = null!! }
+    class I : J1, J2
+    val o = object : Base { fun <T> some(s: String): T = null!! }
+    L(1); D(1); B(); I(); o.hashCode()
+}
+val top = object { fun k() {}; fun k() {} }
+class C {
+    val f = object { fun k() {}; fun k() {} }
+    init { object { fun k() {}; fun k() {} } }
+    fun g(x: Any = object { fun k() {}; fun k() {} }) = { object { fun k() {}; fun k() {} } }
+}
+fun main() {}
+
+// CASE: overloads that a call could tell apart, or not
+// NAMES:
+fun test() {
+    val o = object {
+        @Deprecated("", level = DeprecationLevel.HIDDEN) fun h(x: Int) {}
+        fun h(x: Int) {}
+        private fun p(x: Int) {}
+        fun p(x: Int) {}
+        fun vararg(vararg x: Int) {}
+        fun vararg(x: IntArray) {}
+        fun x() {}
+        val x = 1
+        fun getX() = 2
+        fun s(x: Int) {}
+        suspend fun s(x: Int) {}
+        fun q(x: Int?) {}
+        fun q(x: Int) {}
+        fun d(x: Int = 1) {}
+        fun d() {}
+        fun <T : Any> b(x: T) {}
+        fun <T> b(x: T) {}
+        fun <T> c(x: T) where T : CharSequence {}
+        fun <T : CharSequence> c(x: T) {}
+        inner class N
+        fun N() = 1
+    }
+    class L<T> {
+        fun k(x: T) {}
+        fun k(x: T) {}
+        fun m(x: T) {}
+        fun m(x: Int) {}
+        inner class I<U> { fun k(x: U, y: T) {}; fun k(x: U, y: T) {} }
+    }
+    o.x(); L<Int>().hashCode()
+}
+fun <T> generic(t: T) {
+    object { fun k(x: T) {}; fun k(x: T) {}; fun <T> m(x: T) {}; fun m(x: T) {} }
+}
+inline fun inl(f: () -> Unit) = f()
+fun lambda() { inl { object { fun k() {}; fun k() {} } }; run { class A { fun k() {}; fun k() {} }; A() }; listOf(1).map { object { val a = it; val a = it } } }
+fun main() {}
+
+// CASE: objects in calls, lambdas and bodies whose type is inferred
+// NAMES:
+interface I { fun f(): Int }
+fun a() = object : I {
+    override fun f() = 1
+    override fun f() = 2
+}
+fun b(): I = object : I {
+    override fun f() = 1
+    override fun f() = 2
+}
+val c: Any by lazy { object : I { override fun f() = 1; override fun f() = 2 } }
+fun <T> d(x: T, y: T) = x
+fun e() = d(object { fun k() {}; fun k() {} }, object { fun k() {}; fun k() {} })
+fun g() = buildList { add(object { fun k() {}; fun k() {} }) }
+class D(x: I) : I by x
+val h = D(object : I { override fun f() = 1; override fun f() = 1 })
+fun unused() { val x = when { true -> object { fun k() {}; fun k() {} } else -> 1 } }
+fun main() {}

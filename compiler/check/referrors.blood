@@ -28,18 +28,75 @@ pub fn CheckerPtr.report_unresolved_name(c: CheckerPtr, r: syntax.CallableRefPtr
     c.report(at, "UNRESOLVED_REFERENCE", "unresolved reference: ${r.Name().to_str()}")
 }
 
-/// Moves the errors of a reference `x` after the first `before` that say that its name finds nothing, or several functions, from the `::` to
-/// the name, where kotlinc has them.
-/// shortcut: only for an expected KCallable or KProperty. Use it for every reference once what compares errors with the place of `::` knows
-/// both places.
-pub fn CheckerPtr.move_errors_to_name(c: CheckerPtr, x: syntax.LambdaPtr, before: i64) needs { arena.Memory } {
-    let errors = c.errs().from(before)
+/// The errors that kotlinc has at the name after `::` if they are about a reference: those that its `FirErrors` places at the name of
+/// what is called, and those of the resolution of that name. All others are at the start of the expression.
+priv const ERRORS_AT_NAME: [str; 38] = [
+    "AMBIGUOUS_CONTEXT_ARGUMENT", "API_NOT_AVAILABLE", "ASSIGNMENT_TYPE_MISMATCH", "CALLABLE_REFERENCE_TO_ANNOTATION_CONSTRUCTOR",
+    "CALLABLE_REFERENCE_TO_CONTEXTUAL_DECLARATION", "CANNOT_INFER_PARAMETER_TYPE", "CREATING_AN_INSTANCE_OF_ABSTRACT_CLASS", "DEPRECATION",
+    "DEPRECATION_ERROR", "DSL_SCOPE_VIOLATION", "EXTENSION_IN_CLASS_REFERENCE_NOT_ALLOWED", "FIELD_INITIALIZER_TYPE_MISMATCH",
+    "INAPPLICABLE_CANDIDATE", "INITIALIZER_TYPE_MISMATCH", "INNER_CLASS_CONSTRUCTOR_NO_RECEIVER", "INSTANCE_ACCESS_BEFORE_SUPER_CALL",
+    "INVISIBLE_REFERENCE", "JAVA_SAM_INTERFACE_CONSTRUCTOR_REFERENCE", "MISSING_DEPENDENCY_CLASS", "MISSING_DEPENDENCY_SUPERCLASS", "NONE_APPLICABLE",
+    "NON_PUBLIC_CALL_FROM_PUBLIC_INLINE", "NON_PUBLIC_INLINE_CALL_FROM_PUBLIC_INLINE", "NO_CONTEXT_ARGUMENT", "OPT_IN_USAGE", "OPT_IN_USAGE_ERROR",
+    "OVERLOAD_RESOLUTION_AMBIGUITY", "PRIVATE_CLASS_MEMBER_FROM_INLINE", "PROTECTED_CALL_FROM_PUBLIC_INLINE_ERROR",
+    "PROTECTED_CONSTRUCTOR_CALL_FROM_PUBLIC_INLINE", "SUPER_CALL_FROM_PUBLIC_INLINE", "UNINITIALIZED_ENUM_COMPANION", "UNINITIALIZED_ENUM_ENTRY",
+    "UNRESOLVED_REFERENCE", "UNRESOLVED_REFERENCE_WRONG_RECEIVER", "UNSAFE_CALLABLE_REFERENCE", "UNSUPPORTED", "UNSUPPORTED_FEATURE",
+]
+
+/// Moves the errors at `::`, where the checks report those about references: to the name after it, or to the start of the expression.
+pub fn CheckerPtr.place_errors_of_references(c: CheckerPtr) needs { arena.Memory } {
+    let errors = arena.Row.joined<syntax.ErrorPtr>([c.errs(), c.warns()])
+    if errors.len() == 0 { return }
+    let seen = arena.Table.new<u32, bool>()
+    syntax.file_parts(c.file(), { part => c.place_errors_in(part, errors, seen) })
+}
+
+/// Also enters annotations and `companion { }` blocks, which the walks over a file's code leave out.
+priv fn CheckerPtr.place_errors_in(c: CheckerPtr, part: syntax.Part, errors: arena.Row<syntax.ErrorPtr>, seen: arena.Table<u32, bool>) needs { arena.Memory } {
+    if part is .Node(slot) {
+        match syntax.node(slot.get()) {
+            .VarStmt(s) => place_mismatch(s.Init(), s.EqP(), errors)
+            .PropDecl(d) => place_mismatch(d.Init(), d.EqP(), errors)
+            .Assign(s) => place_mismatch(s.Value(), s.P(), errors)
+            .Lambda(x) => place_errors_of(x, errors)
+            // `::f.name`, whose value has replaced the reference.
+            .Member(x) => place_errors_of(c.refNames().get(x), errors)
+            _ => {}
+        }
+    }
+    part.enter(seen, { inner => c.place_errors_below(inner, errors, seen) })
+}
+
+/// Moves the mismatch of `value`, an initializer or an assigned value, to the `=` at `equals` if it's a reference in parentheses, see `initMismatchPos`.
+priv fn place_mismatch(value: syntax.Node, equals: syntax.Pos, errors: arena.Row<syntax.ErrorPtr>) needs { arena.Memory } {
+    let .Lambda(x) = syntax.node(check.unchecked(value)) else { return }
+    if x.is_nil() || x.Ref().is_nil() || equals.Line == 0 || !syntax.InParens(x.as_node()) { return }
     for i in 0..errors.len() {
         let error = errors.at(i)
-        let is_of_name = error.Name().is("UNRESOLVED_REFERENCE") || error.Name().is("OVERLOAD_RESOLUTION_AMBIGUITY")
-        if is_of_name && syntax.Pos.same(error.Pos(), x.P()) { error.set_Pos(x.Ref().NameP()) }
+        let is_mismatch = error.Name().is("INITIALIZER_TYPE_MISMATCH") || error.Name().is("ASSIGNMENT_TYPE_MISMATCH")
+        if is_mismatch && syntax.Pos.same(error.Pos(), x.P()) { error.set_Pos(equals) }
     }
 }
+
+/// Moves the errors at the `::` of `x`, which can be nil or a lambda.
+priv fn place_errors_of(x: syntax.LambdaPtr, errors: arena.Row<syntax.ErrorPtr>) needs { arena.Memory } {
+    if x.is_nil() || x.Ref().is_nil() { return }
+    for i in 0..errors.len() {
+        let error = errors.at(i)
+        if !syntax.Pos.same(error.Pos(), x.P()) { continue }
+        error.set_Pos(if ERRORS_AT_NAME.any({ name => error.Name().is(name) }) { x.Ref().NameP() } else { start_of_reference(x) })
+    }
+}
+
+/// Where a reference begins: at its left side, or at `::` if it has none.
+priv fn start_of_reference(x: syntax.LambdaPtr) -> syntax.Pos needs { arena.Memory } {
+    let r = x.Ref()
+    if !r.Type().is_nil() { return r.Type().P() }
+    if r.X().is_nil() { return x.P() }
+    if syntax.node(r.X()) is .Lambda(left) && !left.Ref().is_nil() { start_of_reference(left) } else { syntax.StartPos(r.X()) }
+}
+
+/// `place_errors_in` for its closure, which can't call it directly (see docs/RUNTIME.md).
+priv fn CheckerPtr.place_errors_below(c: CheckerPtr, part: syntax.Part, errors: arena.Row<syntax.ErrorPtr>, seen: arena.Table<u32, bool>) needs { arena.Memory } { c.place_errors_in(part, errors, seen) }
 
 pub fn CheckerPtr.report_java_sam(c: CheckerPtr, r: syntax.CallableRefPtr, at: syntax.Pos) needs { arena.Memory } {
     c.report(at, "JAVA_SAM_INTERFACE_CONSTRUCTOR_REFERENCE", "Java SAM interface constructor references are prohibited: ${refString(r).to_str()}")

@@ -214,6 +214,10 @@ The tools check the repository that the current folder is in.
   and a line in [main.blood](../tools/proof/main.blood). It reads its arguments with `cli.parse`.
 - Its tests are in a file `..._tests.blood` beside it. What several tools need goes into a
   namespace beside them, as [lines](../tools/proof/lines.blood) and [differences](../tools/proof/differences.blood).
+- A check of class files reads them with [classfile](../tools/proof/classfile.blood) and
+  [classcode](../tools/proof/classcode.blood). [class_problems](../tools/proof/class_problems.blood) finds what is wrong
+  in any class, and [shapes](../tools/proof/shapes.blood) describes what two compilers should do alike.
+  `proof describe-classes FILES` prints both.
 - It uses `std` where it can. Another of Blood's packages has to be downloaded for each build, so add one
   only for something that is worth it.
 - It replaces a tool in Python only when both gave the same results for the same real inputs, also

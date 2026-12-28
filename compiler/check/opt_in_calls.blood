@@ -1,0 +1,248 @@
+/// Checks the functions and constructors that code calls.
+namespace check
+
+/// Checks a call where it names the function, or at its operator.
+fn UseWalk.check_call(mut w: UseWalk, call: syntax.CallPtr) needs { rt.Go } {
+    if !call.is_nil() { w.check_call_at(call, if call.Fun().is_nil() { call.P() } else { use_position(call.as_node()) }) }
+}
+
+/// Checks a call, reported at `at`.
+fn UseWalk.check_call_at(mut w: UseWalk, call: syntax.CallPtr, at: syntax.Pos) needs { rt.Go } {
+    let f = call.Sym()
+    if !f.is_nil() && f.Abstract() && (!f.Declared().is_nil() || is_inline_in_program(f)) {
+        // A `@Suppress` silenced that it can't be inline. There is no body to copy.
+        w.c.unsupported(call.P(), rt.text("abstract inline call"), rt.text("calls of abstract inline functions are not supported: kotlinc's JVM back end fails to inline them"), rt.Slice<rt.Iface> {})
+    }
+    for argument in call.TypeArgs().view() { if !argument.is_nil() { w.check_type(argument.Type()) } }
+    w.check_private_superclass(call, at)
+    w.check_called_name(call, at)
+    if !call.Ctor().is_nil() {
+        w.check_constructor(call, at)
+        return
+    }
+    if call.Builtin() == types.NewString { w.check_alias_of_string(call, at) }
+    if call.SAM() && call.T_K() == types.Class { w.check_sam_constructor(call, at) }
+    if f.is_nil() {
+        if syntax.node(call.Fun()) is .Member(conversion) && is_char_conversion(call, conversion) {
+            w.check_deprecation(at, conversion.Name(), checks.Deprecation { level: .Warning, message: "Conversion of Char to Number is deprecated. Use Char.code property instead." })
+        }
+        return
+    }
+    if call.Invoke() { return }
+    if f.Name().is("<init>") {
+        // `this(...)` or `super(...)`.
+        w.require_constructor(at, f)
+        w.check_deprecation(at, rt.text("constructor"), deprecation_of_constructor(f))
+        return
+    }
+    let is_on_super = syntax.node(call.Fun()) is .Member(callee) && syntax.node(callee.X()) is .Super(_)
+    if !is_on_super && w.c.is_list_sort(f) { w.report(at, checks.UseProblem.ListSort.report()) }
+    if !is_on_super && w.c.hiddenJDKMember(f) || w.c.sinceKotlinHidden(f) {
+        w.report_unresolved(at, f.Name())
+        return
+    }
+    w.check_function_use(f, f.Name(), at, call.T())
+    if is_on_implicit_receiver(call.Fun()) && !f.Owner().is_nil() && !f.Owner().External() && w.is_outside(f.Owner()) { w.require_class(at, f.Owner()) }
+}
+
+priv fn is_inline_in_program(f: types.FunSymPtr) -> bool needs { rt.Go } { syntax.node(f.Decl()) is .FunDecl(d) && d.Inline() }
+
+/// `C()` of an `invoke` that isn't written: the static one of a class, or that of what a typealias stands for.
+priv fn UseWalk.check_called_name(mut w: UseWalk, call: syntax.CallPtr, at: syntax.Pos) needs { rt.Go } {
+    let class = w.c.invokeClasses().get(call)
+    if !class.is_nil() {
+        w.require_class(at, class)
+        w.check_deprecation(at, class.DisplayName(), deprecation_of_class(class))
+    }
+    let alias = w.c.invokeAliases().get(call)
+    if !alias.is_nil() { w.check_alias(at, alias) }
+    // A collection literal that is resolved through a companion object, which is reported at the literal.
+    if call.CL() && syntax.node(call.Fun()) is .Member(callee) && syntax.node(callee.X()) is .Ident(companion) && companion.Implicit() && !companion.Object().is_nil() {
+        w.check_object(companion.Object(), call.P())
+    }
+}
+
+priv fn UseWalk.check_constructor(mut w: UseWalk, call: syntax.CallPtr, at: syntax.Pos) needs { rt.Go } {
+    let class = call.Ctor()
+    w.check_class(at, class)
+    w.check_optional(syntax.StartPos(call.as_node()), class)
+    w.require_class(at, class)
+    let (name, qualifier) = match syntax.node(call.Fun()) {
+        .Ident(callee) => (callee.Name(), syntax.Node {})
+        // `Outer.Nested()` or `Outer.Alias()`.
+        .Member(callee) => (callee.Name(), callee.X())
+        _ => (rt.Str {}, syntax.Node {})
+    }
+    let alias = types.AliasSymPtr {}
+    let of_alias = checks.Deprecation {}
+    for a in w.called_aliases(call, name, qualifier) {
+        let markers = w.markers.of_alias(a, 0)
+        w.require(at, markers)
+        of_alias = checks.worse_deprecation(move of_alias, deprecation_of_alias(a))
+        alias = a
+    }
+    if !alias.is_nil() { w.check_qualifier(qualifier, alias.Outer()) } else if check.simpleName(class).eq(name) { w.check_qualifier(qualifier, class.Outer()) }
+    let d = checks.worse_deprecation(deprecation_of_class(class), w.deprecation_of_local(class))
+    if !call.Sym().is_nil() {
+        w.require_constructor(at, call.Sym())
+        d = checks.worse_deprecation(move d, deprecation_of_constructor(call.Sym()))
+    }
+    if !alias.is_nil() && d.level == .Warning && d.required == "" {
+        // kotlinc warns of what the typealias stands for.
+        w.report(at, checks.deprecated_expansion_report(alias.Name().to_str(), class.DisplayName().to_str(), false))
+        d = checks.Deprecation {}
+    } else if !alias.is_nil() && d.is_none() && deprecated_class_in(alias.Type(), true, 0).is_nil() {
+        // One of its type arguments.
+        let _ = w.report_expansion(at, alias, false)
+    }
+    w.check_deprecation(at, class.DisplayName(), checks.worse_deprecation(move d, move of_alias))
+}
+
+/// The typealiases that the call of a constructor may name.
+priv fn UseWalk.called_aliases(w: UseWalk, call: syntax.CallPtr, name: rt.Str, qualifier: syntax.Node) -> Vec<types.AliasSymPtr> needs { rt.Go } {
+    let found: Vec<types.AliasSymPtr> = []
+    if name.is_empty() { return found }
+    // What the checker resolved it through, which it doesn't know for the constructor of a superclass.
+    let resolved = w.c.aliasCtors().get(call)
+    for alias in w.markers.program.aliases.get(name).view() {
+        if alias.Class() != call.Ctor() { continue }
+        if !qualifier.is_nil() && (alias.Outer().is_nil() || !syntax.last_name(qualifier).eq(check.simpleName(alias.Outer()))) { continue }
+        let is_meant = if resolved.is_nil() { !qualifier.is_nil() || w.sees(alias) } else { resolved == alias }
+        if is_meant { found.push(alias) }
+    }
+    found
+}
+
+/// The deprecation of a local class.
+priv fn UseWalk.deprecation_of_local(w: UseWalk, class: types.ClassSymPtr) -> checks.Deprecation needs { rt.Go } {
+    if syntax.node(class.Decl()) is .ClassDecl(d) { deprecation(w.on_local_classes.get(d.h) ?? rt.Slice<syntax.Annotation> {}, []) } else { checks.Deprecation {} }
+}
+
+/// Checks `String()` by a typealias.
+priv fn UseWalk.check_alias_of_string(mut w: UseWalk, call: syntax.CallPtr, at: syntax.Pos) needs { rt.Go } {
+    // The checker made it a call of `String`.
+    let resolved = w.c.aliasCtors().get(call)
+    let aliases = rt.Slice<types.AliasSymPtr> {}
+    if !resolved.is_nil() {
+        aliases = aliases.push(resolved)
+    } else if syntax.node(call.Fun()) is .Ident(callee) && !callee.Name().is("String") {
+        aliases = w.markers.program.aliases.get(callee.Name())
+    }
+    for alias in aliases.view() { if types.Type.same(alias.Type(), types.StringType) { w.check_deprecation(at, alias.Name(), deprecation_of_alias(alias)) } }
+}
+
+/// `Runnable { }` uses the interface and its abstract function.
+priv fn UseWalk.check_sam_constructor(mut w: UseWalk, call: syntax.CallPtr, at: syntax.Pos) needs { rt.Go } {
+    w.require_class(at, call.T_C())
+    let (f, _) = w.c.samTarget(call.T())
+    if f.is_nil() { return }
+    let markers: Vec<u64> = match syntax.node(f.Decl()) {
+        .FunDecl(d) => w.markers.of_annotations(d.Annotations(), [""])
+        .Missing => w.markers.of_descriptors(f.Annotations())
+        _ => []
+    }
+    w.require(at, markers)
+}
+
+/// Whether the call is one of the conversions of a `Char` to a number, which are built in.
+priv fn is_char_conversion(call: syntax.CallPtr, callee: syntax.MemberPtr) -> bool needs { rt.Go } {
+    match call.Builtin() {
+        types.ToInt | types.ToLong | types.ToDouble | types.ToFloat | types.ToByte | types.ToShort => !callee.X().is_nil() && types.Type.same(syntax.node(callee.X()).Type().NonNull(), types.CharType)
+        _ => false
+    }
+}
+
+/// Whether `f` is the `sort` of `java.util.List` with a comparator, an override of it, or one of the standard library's for a
+/// `MutableList`: they are deprecated for `sortWith`.
+priv fn CheckerPtr.is_list_sort(c: check.CheckerPtr, f: types.FunSymPtr) -> bool needs { rt.Go } {
+    if !f.Name().is("sort") || f.Params().len() != 1 || f.Static() { return false }
+    let t = f.Params().at(0).Type().NonNull()
+    let takes_comparator = t.K == types.Class && t.C.Name().is("java/util/Comparator")
+    if !f.Ext() { return takes_comparator && !f.Owner().is_nil() && c.isSubclassOf(f.Owner(), rt.text("java/util/List")) }
+    let receiver = f.Recv().NonNull()
+    f.Owner().is_nil() && receiver.K == types.Class && receiver.C.Name().is("java/util/List") && (takes_comparator || t.IsFunc())
+}
+
+/// Whether what is called is a member of an implicit receiver: the `f` of `f()`, or one of a lambda's receiver.
+priv fn is_on_implicit_receiver(callee: syntax.Node) -> bool needs { rt.Go } {
+    match syntax.node(callee) {
+        .Ident(_) => true
+        .Member(member) => syntax.node(member.X()) is .This(this) && this.Implicit() && !this.Recv().is_nil()
+        _ => false
+    }
+}
+
+/// Checks the use of an operator that isn't written.
+fn UseWalk.check_operator(mut w: UseWalk, at: syntax.Pos, f: types.FunSymPtr) needs { rt.Go } { w.check_function_use(f, f.Name(), at, types.InvalidType) }
+
+/// Checks the use of a function, reported as `name`. `result` is the type of the call if it is known.
+fn UseWalk.check_function_use(mut w: UseWalk, f: types.FunSymPtr, name: rt.Str, at: syntax.Pos, result: types.Type) needs { rt.Go } {
+    if f.Decl().is_nil() && !f.Declared().is_nil() { w.check_inline_target(at, f.Declared().Class()) }
+    let d = match syntax.node(f.Decl()) {
+        .FunDecl(d) => if d.AccessorOf().is_nil() { deprecation(d.Annotations(), []) } else { deprecation_of_read(d.AccessorOf(), false) }
+        .LocalFun(d) => if d.Decl().is_nil() { checks.Deprecation {} } else { deprecation(d.Decl().Annotations(), []) }
+        .Missing => library_deprecation(f.Deprecated())
+        _ => return
+    }
+    let markers = w.markers.of_function(f)
+    if f.TypeParams().len() > 0 && result.K != types.Invalid { markers = joined(move markers, w.markers.of_type(result)) }
+    w.require(at, markers)
+    // Only common code calls an `expect` function whose `actual` one is hidden. An older API version hides functions of the class path, too.
+    let is_hidden_actual = w.c.u().hiddenActuals().get(f)
+    if is_hidden_actual && w.c.inCommon() { return }
+    if is_hidden_actual || d.since != "" && !w.skips_hidden {
+        if !w.skips_hidden { w.report_unresolved(at, name) }
+        return
+    }
+    w.check_deprecation(at, name, checks.worse_deprecation(move d, w.c.deprecation_as_override(f)))
+}
+
+/// Reports the use of an inline function or accessor of the library class `class`, whose file is for a newer JVM than the program.
+fn UseWalk.check_inline_target(mut w: UseWalk, at: syntax.Pos, class: rt.Str) needs { rt.Go } {
+    let (target, libraries) = (w.c.u().jvmTarget(), w.c.u().ext().cp())
+    if class.is_empty() || libraries.is_nil() { return }
+    let (data, error) = libraries.Bytes(class)
+    if !error.is_nil() { return }
+    let version = classfile.Major(data)
+    if version > target { w.report(at, checks.UseProblem.InlineFromHigherTarget { library: classfile.TargetName(version).to_str(), program: classfile.TargetName(target).to_str() }.report()) }
+}
+
+/// Reports a call of a constructor or a member of a Java class that extends a private Kotlin class of the program: only the file of the
+/// private class can use it on the JVM.
+priv fn UseWalk.check_private_superclass(mut w: UseWalk, call: syntax.CallPtr, at: syntax.Pos) needs { rt.Go } {
+    let (f, owner) = (call.Sym(), call.Ctor())
+    if owner.is_nil() && !f.is_nil() && !call.Invoke() { owner = f.Owner() }
+    if owner.is_nil() { return }
+    let superclass = w.c.private_superclass(owner)
+    if call.Ctor().is_nil() && syntax.node(call.Fun()) is .Member(callee) {
+        // A Java class inherits a member of a Kotlin class.
+        let receiver = syntax.node(callee.X()).Type().NonNull()
+        if receiver.K == types.Class && !receiver.C.is_nil() {
+            let of_receiver = w.c.private_superclass(receiver.C)
+            if !of_receiver.is_nil() { superclass = of_receiver }
+        }
+    }
+    if superclass.is_nil() { return }
+    let name = owner.Name().replace_all(rt.text("$"), rt.text(".")).to_str()
+    w.report(at, checks.UseProblem.PrivateSuperclass { java: if name.contains("/") { name } else { "/${name}" }, kotlin: superclass.DisplayName().to_str() }.report())
+}
+
+/// The first superclass of a class in Java sources that is a private Kotlin class of the program, or is in one. Or nil.
+priv fn CheckerPtr.private_superclass(c: check.CheckerPtr, class: types.ClassSymPtr) -> types.ClassSymPtr needs { rt.Go } {
+    let found = types.ClassSymPtr {}
+    if !c.u().ext().javaSource(class) { return found }
+    class.Supertypes({ s =>
+        if s != class && !s.External() && is_private_in_program(s) { found = s }
+        found.is_nil()
+    })
+    found
+}
+
+priv fn is_private_in_program(class: types.ClassSymPtr) -> bool needs { rt.Go } {
+    let around = class
+    while !around.is_nil() {
+        if syntax.node(around.Decl()) is .ClassDecl(d) && d.Visibility() == syntax.Private { return true }
+        around = around.Outer()
+    }
+    false
+}

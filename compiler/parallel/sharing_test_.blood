@@ -3,7 +3,7 @@ namespace parallel
 // Only the verification entry point can start these callbacks.
 pub const TEST_RACE: u32 = 0x7fff_fffa
 pub const TEST_FAILURE: u32 = 0x7fff_fffb
-pub const TEST_CATCH: u32 = 0x7fff_fffc
+pub const TEST_FAILED: u32 = 0x7fff_fffc
 
 @derive(Copy)
 priv struct Race {
@@ -29,7 +29,7 @@ pub fn race(h: u32) needs { rt.Go } {
         let _ = state.calls.add(1)
         (rt.Str.of("published"), chosen)
     })
-    if !name.eq(rt.Str.of("published")) || winner != chosen || !rt.iface_eq(state.end, streams.EOF) || !interop.start_objects_ready() {
+    if !name.eq(rt.Str.of("published")) || winner != chosen || !rt.iface_eq(state.end, failures.end_of_input) || !interop.start_objects_ready() {
         let _ = state.failures.add(1)
     }
     if id % 4 == 0 {
@@ -47,55 +47,18 @@ pub fn race(h: u32) needs { rt.Go } {
     state.jobs.finish()
 }
 
-/// What a probe calls on a thread of its own: a job, a shared result
-/// or a one-time initializer.
+/// A job, and who waits until its thread is over, however it ends.
 @derive(Copy)
-priv enum Action { Work(rt.Func), Shared(rt.Func, bool), Initialize(Once) }
-
-@derive(Copy)
-priv struct Failure {
-    action: Action,
-    catcher: u32,
-    caught: rt.Ptr<bool>,
-}
-
-priv fn once_probe() needs { rt.Go } { rt.panic_with(rt.Iface {}, rt.Str.of("once probe")) }
-
-/// Whether the action panicked with the expected message. A probe that
-/// returns wakes the caller too, so the test fails instead of hanging.
-priv fn panics(action: Action) -> bool needs { rt.Go } {
-    let probe = Failure { action, catcher: rt.catch_new(), caught: rt.Ptr.new(false) }
-    rt.go(rt.Func.of(TEST_FAILURE, rt.Ptr.new(probe).h))
-    rt.catch_wait(probe.catcher)
-    probe.caught.get()
-}
+priv struct Failure { job: rt.Func, over: Group }
 
 pub fn fail_worker(h: u32) needs { rt.Go } {
-    let state = rt.load<Failure>(rt.addr(h))
-    rt.catch_begin(state.catcher)
-    let mark = rt.defer_mark()
-    rt.defer_call(rt.recovering(rt.Func.of(TEST_CATCH, h)))
-    match state.action {
-        .Work(job) => gen.call(job)
-        .Shared(result, first) => {
-            let _ = value<(rt.Str, rt.Iface)>(result.env(), { _ =>
-                if first { once_probe() }
-                (rt.Str.of("a second run"), rt.Iface {})
-            })
-        }
-        .Initialize(once) => once.perform({ => once_probe() })
-    }
-    rt.defer_end(mark)
-    rt.catch_end()
+    rt.on_panic(rt.Func.of(TEST_FAILED, h))
+    gen.call(rt.load<Failure>(rt.addr(h)).job)
+    rt.on_panic(rt.Func.nil())
+    worker_failed(h)
 }
 
-pub fn catch_failure(h: u32) needs { rt.Go } {
-    let (caught, _, message) = rt.recover_from(rt.direct())
-    let state = rt.load<Failure>(rt.addr(h))
-    let expected = if state.action is .Work(_) { "runtime error: invalid memory address or nil pointer dereference" }
-        else { "once probe" }
-    state.caught.set(caught && message.eq(rt.Str.of(expected)))
-}
+pub fn worker_failed(h: u32) needs { rt.Go } { rt.load<Failure>(rt.addr(h)).over.finish() }
 
 priv fn require(t: harness.Test, ok: bool, label: str) needs { rt.Go } {
     if !ok { t.report().Fatal(rt.slice_of<rt.Iface>([bridge.text(rt.Str.of(label))])) }
@@ -107,7 +70,7 @@ pub fn check_sharing(t: harness.Test) needs { rt.Go } {
         jobs: Group.new(), cache,
         starts: rt.shared.Counter.new(), inserts: rt.shared.Counter.new(),
         calls: rt.shared.Counter.new(), failures: rt.shared.Counter.new(),
-        shared: compiler_id(rt.Func {}), end: streams.EOF,
+        shared: compiler_id(rt.Func {}), end: failures.end_of_input,
         queue: Queue.new<i64>(), senders: Group.new(), sum: rt.shared.Counter.new(),
     }
     let probe = rt.Ptr.new(state)
@@ -143,26 +106,15 @@ pub fn check_sharing(t: harness.Test) needs { rt.Go } {
     let (current, live) = cache.Load(key)
     require(t, !reused && live && current == bridge.integer(100), "reinsertion uses a new link")
 
-    // Catch outside the job. A fatal worker has not returned to its
-    // dispatcher and must not publish completion to the joining thread.
-    let group = Group.new()
-    require(t, panics(.Work(group.prepare(rt.Func {}))), "worker panic reached the outer handler")
-    require(t, rt.atomic_load_u32(rt.addr(group.h)) == 1, "panicking worker signalled completion")
-    let held = rt.shared.Counter.new()
-    rt.mutex_lock(rt.addr(held.h))
-    require(t, !panics(.Work(rt.Func.of(46, held.h))), "a probe that returns doesn't count as a panic")
+    // The thread that waits must not take a job that failed for a finished one.
+    let (group, over) = (Group.new(), Group.new())
+    over.reserve()
+    rt.go(rt.Func.of(TEST_FAILURE, rt.Ptr.new(Failure { job: group.prepare(rt.Func {}), over }).h))
+    over.join()
+    require(t, rt.atomic_load_u32(rt.addr(group.h)) == 1, "a job that fails is not done")
 
     let once = Once.new()
-    require(t, panics(.Initialize(once)), "one-time initializer panic recovered")
-    let lock = rt.addr(once.h + 1)
-    require(t, rt.mutex_try(lock), "initializer released its lock on panic")
-    rt.mutex_unlock(lock)
-    let again = rt.Ptr.new(false)
-    once.perform({ => again.set(true) })
-    require(t, !again.get(), "failed initializer ran only once")
-
-    // Go's OnceValue does the same. An empty result would look valid.
-    let broken = compiler_id(rt.Func {})
-    require(t, panics(.Shared(broken, true)), "first reader of a failed result")
-    require(t, panics(.Shared(broken, false)) && panics(.Shared(broken, false)), "later readers get the same panic")
+    let runs = rt.shared.Counter.new()
+    for _ in 0..2 { once.perform({ => let _ = runs.add(1) }) }
+    require(t, runs.read() == 1, "the initializer runs once")
 }

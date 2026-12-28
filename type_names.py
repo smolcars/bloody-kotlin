@@ -120,6 +120,11 @@ def declared(code, start, name):
 def belongs(code, start, dot, letter):
     """Whether the `.P` or `.X` at `dot` is a type's. None if unsure."""
     receiver, end = code[start:dot], dot + 1 + len(letter)
+    # Only the number of context parameters is counted or compared, and a node's position is where the lowering is.
+    if letter == "X" and re.match(r" [<>]=? |\.to_[iu]\d+\(", code[end:end + 9]):
+        return True
+    if code.startswith(" = l.position(", end):
+        return False
     if code[end] == ".":
         return False
     if code[end:end + 6] in (" != 0 ", " == 0 "):
@@ -134,7 +139,7 @@ def belongs(code, start, dot, letter):
         return True
     if re.fullmatch(r"[\w#]+", receiver):
         said = declared(code, start, receiver)
-        if re.match(r"types\.Type$|Type$|types\.Type \{", said) or re.search(r"\.(Type|Ret|Recv|T|get_|Nullable|NonNull|Platform|Flex|This|T)\(\)$|\.T$|_types?\b.*\)$", said):
+        if re.match(r"types\.Type$|Type$|types\.Type \{|type_of\(", said) or re.search(r"\.(Type|Ret|Recv|T|get_|Nullable|NonNull|Platform|Flex|This|T)\(\)$|\.T$|_types?\b.*\)$", said):
             return True
         if re.match(r"syntax\.", said) or re.search(r"\.(at|get)\([^()]*\)$|\.last\(\)$", said):
             return False
@@ -182,7 +187,7 @@ def rewrite(path, text):
     # A letter of a type behind a handle.
     for m in re.finditer(r"\.(set_)?([KNPDFCA])\(", code):
         start = opening(code, m.start())
-        if not other and (m.group(2) != "P" or "types.TypePtr" in declared(code, start, code[start:m.start()])) and "Meta" not in code[start:m.start()]:
+        if not other and (m.group(2) != "P" or declared(code, start, code[start:m.start()]).startswith("types.TypePtr")) and not re.search(r"Meta|\.Kotlin\(\)$", code[start:m.start()]):
             edits.append((m.start(2), m.end(2), FIELDS[m.group(2)]))
 
     for start, end, name in sorted(set(edits), reverse=True):
@@ -206,7 +211,8 @@ def variants(path, text):
     for start, end, name in reversed(edits):
         text = text[:start] + name + text[end:]
         done["variant"] += 1
-    return text
+    text = re.sub(r"(\.Builtin\(\)) (==|!=) 0\b", r"\1 \2 .None", text)
+    return re.sub(r"\b([\w.#]+\.kind) == \.Invalid \|\| \1 == 0\b", r"\1 == .Invalid", text)
 
 
 PRIMITIVE = ".Bool | .Int | .Long | .Double | .Char | .Float | .Byte | .Short"
@@ -292,6 +298,25 @@ impl rt.Key for Type {"""),
     ("compiler/check/kotlintype.blood", "fn variance(wire: i32) -> u8", "fn variance(wire: i32) -> types.Variance"),
     ("compiler/check/kotlinpackage.blood", "f: types.FunSymPtr) -> Option<u8>", "f: types.FunSymPtr) -> Option<types.Builtin>"),
     ("compiler/check/lambda.blood", "nestedRecv_f1(k: u8,", "nestedRecv_f1(k: types.Kind,"),
+    ("compiler/check/lambda.blood", "nestedRecv_f2(k: u8,", "nestedRecv_f2(k: types.Kind,"),
+    # A `match` that names all variants needs no other arm.
+    ("compiler/check/typecheck.blood", "c.u().ext().javaSource(v.Owner())\n        }\n        _ => {}\n    }\n    return false\n}", "c.u().ext().javaSource(v.Owner())\n        }\n    }\n}"),
+    ("compiler/check/warn_java.blood", "captured_name(given.argument)) }\n        _ => {}\n", "captured_name(given.argument)) }\n"),
+    ("compiler/check/warn_javaflow.blood", ".Unsaid } }\n                _ => false\n", ".Unsaid } }\n"),
+    ("compiler/codegen/expr.blood", "g.getProp(g.thisClass(), sym)\n                }\n            }\n            _ => {}\n", "g.getProp(g.thisClass(), sym)\n                }\n            }\n"),
+    # A text that only stands for the type, and records that know nothing of `types`.
+    ("compiler/check/context_parameters.blood", "$text${a.Variance()}$", "$text${a.Variance().index()}$"),
+    ("compiler/check/described_annotations.blood", "\"${a.Variance()} $", "\"${a.Variance().index()} $"),
+    ("compiler/check/operatorof.blood", "$text${a.Variance().to_u64()} $", "$text${a.Variance().index()} $"),
+    ("compiler/check/bounds.blood", "checks.NamedBound { kind: t.kind,", "checks.NamedBound { kind: t.kind.index().to_u8(),"),
+    ("compiler/check/types.blood", "    k: u8 = 0,\n    pad0_: [u8; 3] = [0; 3],\n    c: types.ClassSymPtr", "    k: types.Kind = .Invalid,\n    pad0_: [u8; 3] = [0; 3],\n    c: types.ClassSymPtr"),
+    ("compiler/check/collectionliteral.blood", "let t5_ = 0u8\n", "let t5_ = types.Builtin.None\n"),
+    ("compiler/check/call.blood", "    let t4_ = pt.X\n    plain.has_receiver = t3_\n    plain.X = t4_\n", "    let t4_ = pt.contexts\n    plain.has_receiver = t3_\n    plain.contexts = t4_\n"),
+    ("compiler/codegen/arrays.blood", "array_member_type(member: u8,", "array_member_type(member: types.Builtin,"),
+    ("compiler/check/supertype_search.blood", "is_boxed_as_class(kind: u8)", "is_boxed_as_class(kind: types.Kind)"),
+    ("compiler/check/variance.blood", "declared_variance(variance: u8)", "declared_variance(variance: types.Variance)"),
+    ("compiler/codegen/metadata_types.blood", "projection(variance: u8)", "projection(variance: types.Variance)"),
+    ("compiler/codegen/metadata_types.blood", "== .Star { types.Variance.Star } else { 0 }", "== .Star { .Star } else { .Invariant }"),
     ("compiler/check/invisible_members.blood", "name: rt.Str, kind: u8)", "name: rt.Str, kind: types.VariableKind)"),
     ("compiler/codegen/signature_writer.blood", "wildcards: Wildcards, forced: bool) -> u8", "wildcards: Wildcards, forced: bool) -> types.Variance"),
     ("compiler/lower/types.blood", "    first: u8 = types.Variance.Invariant", "    first: types.Variance = .Invariant"),
@@ -368,6 +393,11 @@ def record(path, text):
     return re.sub(r"(fn \w+Ptr\.\w*kind\(p: \w+\) -> )u8( needs \{ [\w. ]+ \} \{ \w+\.(?:embedded|child)\()", r"\1types.Kind\2", text)
 
 
+def after_the_lists_and_texts(text):
+    """As it is once the scripts for lists and texts have run."""
+    return text.replace("rt.Slice<", "arena.Row<").replace("rt.Str", "arena.Bytes")
+
+
 def main():
     for file in sorted(p for root in ("compiler", "tests") for p in Path(root).rglob("*.blood")):
         text = file.read_text()
@@ -379,6 +409,8 @@ def main():
     Path("compiler/types/builtin.blood").write_text(BUILTIN)
     for path, old, new in BY_HAND:
         text = Path(path).read_text() if Path(path).exists() else ""
+        if text.count(old) != 1:
+            old, new = (after_the_lists_and_texts(t) for t in (old, new))
         if text.count(old) != 1:
             print(f"NOT FOUND: {path}: {old.splitlines()[0][:140]}")
         else:

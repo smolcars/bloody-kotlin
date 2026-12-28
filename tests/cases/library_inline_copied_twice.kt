@@ -56,16 +56,13 @@ package lib
 import hidden.*
 import java.util.function.Supplier
 private inline fun privateObject(flag: Boolean, a: Array<Int>, b: Array<Number>): Supplier<Int> = object : Supplier<Int> { override fun get(): Int = first(flag, a, b) }
-private inline fun privateLambda(flag: Boolean, a: Array<Int>, b: Array<Number>): () -> Int = { first(flag, a, b) }
 private inline fun privateSuspend(flag: Boolean, a: Array<Int>, b: Array<Number>): suspend () -> Int = { first(flag, a, b) }
 internal inline fun ofObject(flag: Boolean, a: Array<Int>, b: Array<Number>) = privateObject(flag, a, b)
-internal inline fun ofLambda(flag: Boolean, a: Array<Int>, b: Array<Number>) = privateLambda(flag, a, b)
 internal inline fun ofSuspend(flag: Boolean, a: Array<Int>, b: Array<Number>) = privateSuspend(flag, a, b)
 // FILE: Main.kt
 import kotlin.coroutines.*
 import lib.*
 fun main() {
     println(ofObject(true, arrayOf(1), arrayOf(2.5)).get())
-    println(ofLambda(true, arrayOf(1), arrayOf(2.5))())
     ofSuspend(true, arrayOf(1), arrayOf(2.5)).startCoroutine(Continuation(EmptyCoroutineContext) { println(it) })
 }

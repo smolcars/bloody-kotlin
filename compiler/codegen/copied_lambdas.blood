@@ -1,0 +1,149 @@
+/// The lambdas that a call passes to an inline function, where the function's own lambdas and object expressions invoke them. The copy of the function has
+/// them copied there too, if it can.
+namespace codegen
+
+/// Prepares the copy of the inline function `d` for the lambdas that its nested code invokes. `lambdas` are those of its parameters, `owners` the copies
+/// whose callers wrote them, and `passed_by` the parameters that the call passes on. `captures` are those of the inline member that is copied.
+///
+/// The nested code that captures a parameter captures what the lambda captures instead, until the copy ends. The parameter gets a function object instead,
+/// and its lambda leaves `lambdas`, if the copy can't copy the nested code, or if the lambda can't be copied: the checker found it isn't `Copied`, it is
+/// composable, or its `this` isn't known or is of a value class.
+fn GenPtr.place_lambdas(
+    g: codegen.GenPtr, d: syntax.FunDeclPtr, lambdas: arena.Table<types.VarSymPtr, syntax.LambdaPtr>, owners: arena.Table<syntax.LambdaPtr, codegen.SrcInlinePtr>,
+    passed_by: arena.Table<types.VarSymPtr, types.VarSymPtr>, captures: arena.Table<types.VarSymPtr, i64>,
+) needs { arena.Memory } {
+    let frames = arena.Table.new<types.VarSymPtr, arena.Row<types.VarSymPtr>>()
+    let changes = arena.Row<codegen.Swap> {}
+    for i in 0..d.Params().len() {
+        let v = d.Params().at(i).Sym()
+        if v.is_nil() { continue }
+        let l = lambdas.get(v)
+        let place = LambdaPlace { l, owner: owners.get(l), via: passed_by.get(v) }
+        // A forwarded lambda reads what it does where it comes from.
+        let known = if l.is_nil() || place.via.is_nil() { no_stand_ins() } else { g.shared().standIns().get(place.via) }
+        if g.set_stand_ins_of(v, known) is .Some(change) { changes.push(change) }
+        if l.is_nil() || i >= d.CopiedNested().len() || !d.CopiedNested().at(i) { continue }
+        let this = g.this_class_of(place, known)
+        let is_this_copied = !l.This() || !this.is_nil() && !this.Value()
+        if !l.Copied() || l.Composable() || !is_this_copied || !g.can_copy_nested(d, v) {
+            g.in_code_of(place, { => g.pass_as_object(d, v, l) })
+            lambdas.remove(v)
+            continue
+        }
+        let stand_ins = with_stand_ins(known, no_stand_ins())
+        frames.set(v, g.frame_of(place, this, captures, stand_ins))
+        if stand_ins.len() > known.len() && g.set_stand_ins_of(v, stand_ins) is .Some(change) { changes.push(change) }
+    }
+    // Only now: the code above runs in the caller of the copy, whose changes `at_home` takes back.
+    g.set_undo(g.undo().with_all(changes))
+    if frames.len() > 0 { g.capture_frames(d, frames) }
+}
+
+/// A lambda and the code that it is in: the caller's, or that of the caller of the copy `owner` for a forwarded one. `via` is the parameter that the call
+/// passes on. It can be of a later copy than `owner`.
+@derive(Copy)
+priv struct LambdaPlace { l: syntax.LambdaPtr, owner: codegen.SrcInlinePtr, via: types.VarSymPtr }
+
+/// Runs `generate` as part of the code that the lambda is in.
+priv fn GenPtr.in_code_of(g: codegen.GenPtr, place: LambdaPlace, generate: () -> ()) needs { arena.Memory } {
+    if place.owner.is_nil() { generate() } else { g.asCaller(place.owner, place.l, place.via, generate) }
+}
+
+/// Runs `generate` with the copies that the lambda is in as those around the code.
+priv fn GenPtr.in_copies_of<T>(g: codegen.GenPtr, place: LambdaPlace, generate: () -> T) -> T needs { arena.Memory } {
+    let copies = g.srcInl()
+    defer { g.set_srcInl(copies) }
+    if !place.owner.is_nil() { g.set_srcInl(place.owner.outer()) }
+    generate()
+}
+
+/// The class of the lambda's `this`.
+priv fn GenPtr.this_class_of(g: codegen.GenPtr, place: LambdaPlace, known: arena.Table<types.VarSymPtr, types.VarSymPtr>) -> types.ClassSymPtr needs { arena.Memory } {
+    let receiver = known.get(types.VarSymPtr {})
+    if receiver.is_nil() { g.in_copies_of(place, { => g.thisClass() }) } else { receiver.Type_class() }
+}
+
+/// What the lambda captures, first its `this`. Adds stand-ins for what the copied code can't read itself.
+priv fn GenPtr.frame_of(
+    g: codegen.GenPtr, place: LambdaPlace, this: types.ClassSymPtr, captures: arena.Table<types.VarSymPtr, i64>, stand_ins: arena.Table<types.VarSymPtr, types.VarSymPtr>,
+) -> arena.Row<types.VarSymPtr> needs { arena.Memory } {
+    let frame = arena.Row<types.VarSymPtr> {}
+    if place.l.This() {
+        let key = types.VarSymPtr {}
+        if !stand_ins.has(key) {
+            g.in_copies_of(place, { => g.loadThis() })
+            stand_ins.set(key, g.store_stand_in(types.VarSym { Name: arena.text("this$0"), Type: this.This(), Kind: .Param }))
+        }
+        frame.push(stand_ins.get(key))
+    }
+    for captured in place.l.Captures().view() {
+        if !stand_ins.has(captured) && g.hides_capture(place.owner, captures, captured) {
+            g.in_code_of(place, { => g.loadStorage(captured) })
+            stand_ins.set(captured, g.store_stand_in(directly(captured)))
+        }
+        frame.push(stand_ins.find(captured) ?? captured)
+    }
+    frame
+}
+
+/// Whether the copy of `d` can copy the lambda of the parameter `v` into the nested code that captures it. It can for lambdas whose methods or classes
+/// each copy generates, and for object expressions whose classes it copies, see `nameObjects`.
+priv fn GenPtr.can_copy_nested(g: codegen.GenPtr, d: syntax.FunDeclPtr, v: types.VarSymPtr) -> bool needs { arena.Memory } {
+    let can = true
+    inspectFun(d, { n => g.look_for_uncopied(v, n, mut can) })
+    can
+}
+
+priv fn GenPtr.look_for_uncopied(g: codegen.GenPtr, v: types.VarSymPtr, n: syntax.Node, mut can: bool) -> bool needs { arena.Memory } {
+    match syntax.node(n) {
+        .Lambda(l) => {
+            let has_own_class = !l.Class().is_empty() || !l.SerialClass().is_empty() || !l.KFunClass().is_empty() || l.Composable() || l.Suspend()
+            if has_own_class && l.Captures().view().any({ c => c == v }) { can = false }
+        }
+        .ObjectExpr(x) => {
+            let d = x.Decl()
+            if !d.Sym().is_nil() {
+                let is_copied = !g.shared().copies().get(d.Sym()).is_nil() && !nestsClasses(d)
+                if !is_copied && d.Captures().view().any({ c => c == v }) { can = false }
+                inspectClass(d, { inner => g.look_for_uncopied(v, inner, mut can) })
+            }
+        }
+        .LocalClass(_) | .LocalFun(_) => can = false
+        _ => {}
+    }
+    can
+}
+
+/// Creates the object of a lambda that isn't inlined, and stores it as the parameter `v` of the copy of `d`. The code is the caller's.
+///
+/// A suspend lambda, which the checker didn't give a class, gets one of the copy's, named as the copies of object expressions are.
+priv fn GenPtr.pass_as_object(g: codegen.GenPtr, d: syntax.FunDeclPtr, v: types.VarSymPtr, l: syntax.LambdaPtr) needs { arena.Memory } {
+    let (class, own_class) = (l.Class(), g.ownClass())
+    if l.Suspend() && class.is_empty() {
+        g.set_ownClass(l)
+        l.set_Class(g.free_name(g.name_of_copies(d)))
+    }
+    g.decided(l, false, { => g.lambda(l) })
+    l.set_Class(class)
+    g.set_ownClass(own_class)
+    g.setSlot(v, g.new_local(desc(v.Type()).view()))
+    g.local(jvm.ASTORE, g.slot(v))
+}
+
+/// The inlined lambdas of the copies around whose parameters the class of an inline member, or a class around it, captured.
+fn GenPtr.lambdas_captured_by(g: codegen.GenPtr, class: types.ClassSymPtr) -> arena.Table<syntax.LambdaPtr, bool> needs { arena.Memory } {
+    let found = arena.Table<syntax.LambdaPtr, bool> {}
+    let class = class
+    while !class.is_nil() && g.shared().captured().len() > 0 {
+        if syntax.node(class.Decl()) is .ClassDecl(d) {
+            for v in g.shared().captured().get(syntax.ClassDecl_Captures.embedded(d.h).to_i64()).view() {
+                let (l, _) = g.inlinedLambda(v)
+                if l.is_nil() { continue }
+                if found.is_nil() { found = arena.Table.new<syntax.LambdaPtr, bool>() }
+                found.set(l, true)
+            }
+        }
+        class = if class.Inner() { class.Outer() } else { types.ClassSymPtr {} }
+    }
+    found
+}

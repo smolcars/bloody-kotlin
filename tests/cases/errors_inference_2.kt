@@ -36,7 +36,7 @@ fun <T, T> List<T>.g() {}
 fun <T, U> h(x: T, y: U) {}
 // CASE: a left side with the wrong number of type arguments
 // NAMES:
-// OTHER COLUMNS: Main.kt:6:12 Main.kt:6:8 Main.kt:7:16 Main.kt:7:7 Main.kt:8:12 Main.kt:8:8
+// OTHER COLUMNS: Main.kt:6:8 Main.kt:7:7 Main.kt:8:8
 class G<A> { companion object { fun bar() { } } }
 class NG { companion object { fun bar() { } } }
 fun G.Companion.foo() { }
@@ -78,7 +78,6 @@ fun test() {
 }
 // CASE: bare generic class LHS
 // NAMES:
-// OTHER COLUMNS: Main.kt:11:6 Main.kt:12:6 Main.kt:13:6 Main.kt:14:6 Main.kt:15:9 Main.kt:16:24 Main.kt:17:15 Main.kt:20:9
 // OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 open class Base { fun b() {} }
 class G<T> {

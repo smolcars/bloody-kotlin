@@ -1,6 +1,6 @@
 // CASE: function assign target
 // NAMES:
-// OTHER COLUMNS: Main.kt:3:14 Main.kt:4:11 Main.kt:4:7 Main.kt:6:7
+// OTHER COLUMNS: Main.kt:4:7 Main.kt:6:7
 class C { fun f() {}; fun g(i: Int) = i }
 fun h(s: String?, t: String, c: C?, d: C) {
     t.trim = 1
@@ -51,7 +51,6 @@ fun main() {
 }
 // CASE: setter projected out
 // NAMES:
-// OTHER COLUMNS: Main.kt:6:11
 class Y<T>(var t: T)
 var <T> Y<T>.proxyT: T
     get() = t
@@ -273,7 +272,7 @@ const val i1 = 1++
 const val i2 = --1
 // CASE: var after a mismatched assignment
 // NAMES:
-// OTHER COLUMNS: Main.kt:3:9 Main.kt:8:7
+// OTHER COLUMNS: Main.kt:8:7
 fun f() {
     var x: Int? = 1
     x = "a"
@@ -285,7 +284,6 @@ fun f() {
 }
 // CASE: += on a var known to be null
 // NAMES:
-// OTHER COLUMNS: Main.kt:4:5
 fun f() {
     var x: Int? = 1
     x = null
@@ -413,7 +411,7 @@ fun test(x: Base<*>) {
 }
 // CASE: values assigned to expressions that aren't variables
 // NAMES:
-// OTHER COLUMNS: Main.kt:3:8 Main.kt:4:19 Main.kt:4:24 Main.kt:5:9 Main.kt:7:9
+// OTHER COLUMNS: Main.kt:3:8 Main.kt:4:19 Main.kt:5:9
 fun foo(): Int = 1
 fun test() {
     foo() = 1

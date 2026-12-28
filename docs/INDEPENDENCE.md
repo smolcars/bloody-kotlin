@@ -143,7 +143,7 @@ Skipped checks aren't passed ones: a push seconds before the mark can leave the 
 Then mark it as a draft and as ready again.
 
 CI also answers whether a change alters the output. The job `programs` records
-the exit code, messages and class files of all COMPILES compiles in the
+the exit code, messages and class files of about 24,000 compiles in the
 program suites and compares them with those of the commit of main that the pull
 request is merged into. Its summary says `identical` or lists what differs, and
 the artifact `output-differences` has the messages and disassembled classes in

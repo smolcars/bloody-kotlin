@@ -5,6 +5,7 @@ A file is one case, or several if lines `// CASE: name` divide it. Each starts w
 `// FILE: name` starts each source; text before the first one is Main.kt. Sources under `lib/` form a library that
 Main uses. Every mix of compilers has to work then. Those under `hidden/` form one that only the library uses, and
 its classes aren't there when Main compiles, only when it runs. The same goes for the library's own package `hidden`.
+Those under `root/` are only there for options that name $SRC/root.
 The program is the `main` in Main.kt. Its classes from ours have to have line numbers, and no loop may start with
 values on the stack. Header lines, which may be anywhere, say
   // PLUGIN: serialization    also compose, metro or parcelize, on both sides
@@ -848,7 +849,7 @@ def outcomes(case, text, binary, ours_only, runtime=None):
             classpath, out = libs[a] if lib else base, root / f"main-{a}-{b}"
             friend = root / f"lib-{a}" if options.get("LIBRARY") == "friend" else None
             code, text = compile_module(
-                b, binary, plugin, [src_root / n for n in main], classpath, out,
+                b, binary, plugin, [src_root / n for n in main if not n.startswith("root/")], classpath, out,
                 runtime=runtime, src_root=src_root, friend=friend,
                 extra=[*flags("MESSAGES", "NAMES", "OPTIONS"), *(["-Xrender-internal-diagnostic-names"] if "NAMES" in options else [])],
             )

@@ -1,0 +1,154 @@
+/// What the copies of a public inline function in other modules can't do: use members of `super` and protected members.
+namespace check
+
+/// Checks the code of the public inline function `d`. The classes that it declares are its own: their `super` is fine, and so are
+/// their protected members. A protected function can use protected members.
+fn CheckerPtr.check_inline_access(c: check.CheckerPtr, d: syntax.FunDeclPtr, is_protected: bool) needs { rt.Go } {
+    let classes = rt.Map.make<rt.Str, bool>(0)
+    check.inspectInline(d, { n => c.check_access_at(n, false, is_protected, classes) })
+}
+
+priv fn CheckerPtr.check_access_in(c: check.CheckerPtr, class: syntax.ClassDeclPtr, is_protected: bool, classes: rt.Map<rt.Str, bool>) needs { rt.Go } {
+    syntax.InspectClass(class, { n => c.check_access_at(n, true, is_protected, classes) })
+}
+
+/// Checks the node `n`. `inside` tells that it's in a class that the function declares, and `classes` has the names of those that
+/// have one.
+priv fn CheckerPtr.check_access_at(c: check.CheckerPtr, n: syntax.Node, inside: bool, is_protected: bool, classes: rt.Map<rt.Str, bool>) -> bool needs { rt.Go } {
+    match syntax.node(n) {
+        .ObjectExpr(x) => {
+            c.check_access_in(x.Decl(), is_protected, classes)
+            return false
+        }
+        .LocalClass(x) => {
+            classes.set(x.Decl().Name(), true)
+            c.check_access_in(x.Decl(), is_protected, classes)
+            return false
+        }
+        .Super(x) => {
+            let is_own = if x.Label().is_empty() { inside } else { classes.get(x.Label()) }
+            if !is_own { c.report(x.P(), "SUPER_CALL_FROM_PUBLIC_INLINE", "accessing super members from public-API inline function is prohibited") }
+        }
+        _ => if !is_protected { c.check_protected_uses(n, inside) }
+    }
+    true
+}
+
+/// Reports the protected members that the node `n` itself uses, also in the calls of its operators.
+priv fn CheckerPtr.check_protected_uses(c: check.CheckerPtr, n: syntax.Node, inside: bool) needs { rt.Go } {
+    let none = syntax.Node {}
+    match syntax.node(n) {
+        .Ident(x) => {
+            if !x.Member().is_nil() {
+                c.check_protected_member(x.Member(), inside)
+            } else if !x.Getter().is_nil() {
+                c.check_protected_function(x.P(), none, inside, x.Getter())
+            } else {
+                c.check_protected_property(x.P(), none, inside, x.Sym())
+            }
+        }
+        .Member(x) => c.check_protected_member(x, inside)
+        .Assign(x) => c.check_protected_setter(x.Target(), inside)
+        .Unary(x) => {
+            c.check_protected_call(x.P(), inside, x.Call())
+            if x.Op() == syntax.INC || x.Op() == syntax.DEC { c.check_protected_setter(x.X(), inside) }
+        }
+        .Binary(x) => c.check_protected_call(x.P(), inside, x.Call())
+        .Index(x) => c.check_protected_call(x.P(), inside, x.Call())
+        .For(x) => {
+            c.check_protected_function(x.P(), x.Range(), inside, x.Iter())
+            c.check_protected_function(x.P(), x.Range(), inside, x.HasNext())
+            c.check_protected_function(x.P(), x.Range(), inside, x.Next())
+        }
+        .VarStmt(x) => {
+            c.check_protected_call(x.P(), inside, x.Get())
+            c.check_protected_call(x.P(), inside, x.Set())
+        }
+        .When(x) => {
+            for i in 0..x.Branches().len() {
+                let conditions = x.Branches().at(i).Conds()
+                for j in 0..conditions.len() {
+                    // `is C` has no expression.
+                    if !conditions.at(j).Call.is_nil() { c.check_protected_call(syntax.node(conditions.at(j).X).Pos(), inside, conditions.at(j).Call) }
+                }
+            }
+        }
+        .Call(x) => if !x.Invoke() { c.check_protected_call(x.P(), inside, x) }
+        _ => {}
+    }
+}
+
+priv fn CheckerPtr.check_protected_member(c: check.CheckerPtr, m: syntax.MemberPtr, inside: bool) needs { rt.Go } {
+    if is_reported_super(m, inside) { return }
+    if !m.Prop().is_nil() {
+        c.check_protected_property(m.P(), m.X(), inside, m.Prop())
+    } else if !m.Field().is_nil() {
+        c.check_protected_property(m.P(), syntax.Node {}, inside, m.Field())
+    } else {
+        c.check_protected_function(m.P(), m.X(), inside, m.Getter())
+    }
+}
+
+/// Whether `m` is a member of `super` that is reported as such.
+priv fn is_reported_super(m: syntax.MemberPtr, inside: bool) -> bool needs { rt.Go } { !inside && syntax.node(m.X()) is .Super(_) }
+
+/// Checks the call `x` at `at`, if there is one.
+priv fn CheckerPtr.check_protected_call(c: check.CheckerPtr, at: syntax.Pos, inside: bool, x: syntax.CallPtr) needs { rt.Go } {
+    if x.is_nil() || x.Sym().is_nil() { return }
+    let class = x.Ctor()
+    if class.is_nil() {
+        let m = check.memberOf(x.Fun())
+        if m.is_nil() {
+            c.check_protected_function(at, syntax.Node {}, inside, x.Sym())
+        } else if !is_reported_super(m, inside) {
+            c.check_protected_function(at, m.X(), inside, x.Sym())
+        }
+        return
+    }
+    if inside || is_in_local_class(class) || !class.Decl().is_nil() && !check.publicAPIClass(class.Outer()) { return }
+    if check.ctorVisibility(x.Sym()) == syntax.Protected || x.Sym().Protected() || is_in_protected_class(class) {
+        c.report_conflict(at, "PROTECTED_CONSTRUCTOR_CALL_FROM_PUBLIC_INLINE", "protected constructor call from public-API inline function is prohibited: '%s'", class.DisplayName())
+    }
+}
+
+/// Checks the setter of the assigned property `x`, as K2 also on an instance of a class that the function declares. The property's
+/// own visibility is reported at its name.
+priv fn CheckerPtr.check_protected_setter(c: check.CheckerPtr, x: syntax.Node, inside: bool) needs { rt.Go } {
+    let m = check.memberOf(x)
+    if !m.is_nil() && is_reported_super(m, inside) { return }
+    let p = if !m.is_nil() { m.Prop() } else if syntax.node(x) is .Ident(name) { name.Sym() } else { types.VarSymPtr {} }
+    if !p.is_nil() && p.Kind() == types.Prop {
+        if !check.protectedMember(p) && check.setterVis(p) == syntax.Protected { c.report_protected(syntax.node(x).Pos(), syntax.Node {}, false, p.Owner(), "property setter", p.Name()) }
+    } else if !m.is_nil() {
+        c.check_protected_function(syntax.node(x).Pos(), syntax.Node {}, false, m.Setter())
+    }
+}
+
+/// Checks the use of the property or the field `p`.
+priv fn CheckerPtr.check_protected_property(c: check.CheckerPtr, at: syntax.Pos, receiver: syntax.Node, inside: bool, p: types.VarSymPtr) needs { rt.Go } {
+    if p.is_nil() || p.Owner().is_nil() { return }
+    let (visibility, is_known) = check.propVisibility(p)
+    let is_protected = if is_known { visibility == syntax.Protected } else { p.Protected() }
+    if is_protected || (!is_known || visibility == syntax.Public) && is_in_protected_class(p.Owner()) {
+        c.report_protected(at, receiver, inside, p.Owner(), if p.Kind() == types.Prop { "property" } else { "field" }, p.Name())
+    }
+}
+
+/// Checks the use of the function `f`, which can be an accessor.
+priv fn CheckerPtr.check_protected_function(c: check.CheckerPtr, at: syntax.Pos, receiver: syntax.Node, inside: bool, f: types.FunSymPtr) needs { rt.Go } {
+    if f.is_nil() || f.Owner().is_nil() { return }
+    let visibility = check.memberVisibility(f)
+    if visibility == syntax.Protected || visibility == syntax.Public && is_in_protected_class(f.Owner()) {
+        // The receiver of an extension isn't the instance of the class.
+        c.report_protected(at, if f.Ext() { syntax.Node {} } else { receiver }, inside, f.Owner(), "function", f.Name())
+    }
+}
+
+/// Reports the use of a protected member of `owner` on `receiver`, or on an implicit one if nil. Not on an instance of a class that
+/// the function declares, nor of a class that isn't public API, which `publicInline` reports.
+priv fn CheckerPtr.report_protected(c: check.CheckerPtr, at: syntax.Pos, receiver: syntax.Node, inside: bool, owner: types.ClassSymPtr, kind: str, name: rt.Str) needs { rt.Go } {
+    let is_own = if receiver.is_nil() { inside } else { check.localType(syntax.node(receiver).Type()) }
+    if is_own { return }
+    if !owner.Decl().is_nil() && !check.publicAPIClass(owner) { return }
+    c.report_conflict(at, "PROTECTED_CALL_FROM_PUBLIC_INLINE_ERROR", "protected $kind call from public-API inline function is prohibited: '%s'", name)
+}

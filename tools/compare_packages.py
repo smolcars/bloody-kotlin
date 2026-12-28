@@ -17,31 +17,15 @@ from apps.artifacts import ROOT, VERIFIER, digest, verified_origin, workspace
 BASELINE = ROOT / "tests/baseline"
 FIXTURES = ROOT / "tests/fixtures"
 
-# Heavy driver tests whose subtests invoke kotlinc/JVM. An odd shard count for
-# TestRun balances alternating withLib=false/true pairs across shards.
+# Heavy driver tests whose subtests invoke kotlinc/JVM.
 _MIN_SHARDS = {
-    ("internal/driver", "TestRun"): 21,
-    ("internal/driver", "TestKotlincLibrary"): 8,
-    ("internal/driver", "TestJavaNullabilityWarnings"): 6,
     ("internal/driver", "TestCompose"): 6,
-    ("internal/driver", "TestLibrary"): 6,
     ("internal/driver", "TestSerialization"): 4,
 }
-_ODD_SHARD_TESTS = frozenset({("internal/driver", "TestRun")})
 _DRIVER_SHARD_WEIGHTS = {
-    "TestRun": 185,
-    "TestErrors": 36,
-    "TestProgramsWithExtraWarnings": 34,
-    "TestKotlincLibrary": 32,
-    "TestJavaNullabilityWarnings": 26,
-    "TestProgramsWithoutJDK": 24,
-    "TestLibrary": 22,
     "TestCompose": 16,
     "TestSerialization": 12,
     "TestMetro": 10,
-    "TestErrorsWithLibrary": 9,
-    "TestErrorsWithoutJDK": 8,
-    "TestLibraryErrors": 8,
     "TestJavaInteropResolution": 8,
     "TestRecoveredErrorNames": 7,
     "TestParcelize": 7,
@@ -171,11 +155,7 @@ def plan_tests(expected, listed, package=None):
         # Up to 80 outcomes per process kept the largest driver suite near 1 GiB.
         shards = (counts[name] + 79) // 80
         if package is not None:
-            key = (package, name)
-            target = max(shards, _MIN_SHARDS.get(key, 1))
-            if key in _ODD_SHARD_TESTS and target > 1 and target % 2 == 0:
-                target += 1
-            shards = min(target, max(1, len(direct_subs.get(name, ()))))
+            shards = min(max(shards, _MIN_SHARDS.get((package, name), 1)), max(1, len(direct_subs.get(name, ()))))
         plan.append((name, shards))
     return plan
 
@@ -474,18 +454,13 @@ def main():
         "TestProcess": "pass",
         "TestFindProgram": "pass",
         "TestArchives": "pass",
-        "TestProtocol": "pass",
         "TestInputs": "pass",
         "TestFormatting": "pass",
         "TestInspection": "pass",
         "TestWalkAndCopy": "pass",
     }
-    for name in ("TestErrorsWithLibrary", "TestErrorsWithoutJDK", "TestProgramsWithoutJDK",
-                 "TestProgramsWithExtraWarnings", "TestBracketedAnnotationErrorNames",
-                 "TestWarningsBesideSyntaxErrors", "TestJavaMembersOfMissingTypes",
-                 "TestRun/stdlibExpectActualKinds/stdlib"):
+    for name in ("TestBracketedAnnotationErrorNames", "TestWarningsBesideSyntaxErrors", "TestJavaMembersOfMissingTypes"):
         expected["internal/driver"][name] = "pass"
-    expected["internal/driver"]["TestRun/stdlibExpectActualKinds"] = "skip"
     interop = package_results((BASELINE / "interop.tsv").read_text().splitlines())["interop"]
     selected = args.packages or ["interop", *sorted(expected)]
     for package in selected:

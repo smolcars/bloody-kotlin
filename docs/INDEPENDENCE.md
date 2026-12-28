@@ -21,7 +21,7 @@ remain in history.
 | Syntax trees with all tokens | [psi](../compiler/psi) keeps a file as kotlinc's parser sees it. lower makes the tree for check from it. |
 | Numeric literals and diagnostics | [numeric](../compiler/numeric) spells floats as Java and kotlinc's plugins do and reads Java's hexadecimal ones. The rest is in std. [numbers](../rt/numbers) has the JVM's NaN and remainder. |
 | Formatting | [display](../compiler/display) formats arguments and keeps the causes of wrapped errors. [quoted](../rt/quoted) knows which characters are printable. |
-| Value-class method names | [types](../compiler/types/value.blood) hashes the signature and encodes five bytes of the hash. |
+| Value-class method names | [types](../compiler/types/mangled.blood) hashes the signature and encodes five bytes of the hash. |
 | Unicode and text I/O | [text](../compiler/text) owns writers. [Unicode](../compiler/text/unicode) defines identifier categories, whitespace, case mapping and simple folding. [Byte operations](../rt/text.blood) work on the runtime string representation. |
 | Test selection | The [runner](../compiler/harness/runner.blood) checks literal name filters separately. |
 | Input | [Scanning](../rt/scan.blood) and [UTF-8](../rt/utf8.blood) operate on borrowed bytes. |

@@ -77,7 +77,7 @@ go-ahead first.
 
 | Where | What is left |
 | --- | --- |
-| `gen/data.blood`, `gen/text.blood` | 8,200 lines of startup data. About 255 package variables point into it by a fixed address. The type table still has a record for each of its 1,631 types, but only half of them have a use. |
+| `gen/data.blood`, `gen/text.blood` | 7,900 lines of startup data. About 130 package variables point into it by a fixed address. The type table still has a record for each of its 1,631 types, but only half of them have a use. |
 | `gen/call.blood` | 9,500 lines that map numbers to 1,700 functions, some of them in tests |
 | `gen/method.blood` | 41 interface tables with 220 cases. 7 keep `javasrc` independent of the class path. `m_Type` and `m_Pos` have most of the calls. |
 | `typeid/ids.blood` | 225 type numbers, all in use |
@@ -98,8 +98,10 @@ go-ahead first.
 5. [ ] Turn the package variables into Blood constants. That removes the
    startup data. The heap's layout depends on it.
    - [x] The checker's name tables. `pclaRefs` goes with the code that uses it.
-   - [ ] The tables of the other packages
-   - [ ] The verifier's tables, which only tests use
+   - [ ] The tables of the other packages. Those of `syntax` and `inline` are left
+     until others are done with that code.
+   - [x] The verifier's tables, which only tests use. `defaultOn` stays a variable, because the verifier sets it at
+     its start.
    - [ ] Error values
    - [ ] Objects that the compiler knows by identity, such as `types.IntType`
    - [ ] The lists of types that can be compared and hashed
@@ -270,6 +272,9 @@ that returns one. None has a fix planned yet.
 - A private extension property of a superclass is chosen over a visible one, and
   can be used where JetBrains' refuses it. A subclass can't declare its own.
 - `d(h.s)` in `if (h?.s is A?)` calls `d(Any?)`, not `d(A?)`.
+- `print(try { mutableListOf("a") } catch ...)` beside a function of the program
+  `<T : MutableList<Any>> print(x: T)` calls Kotlin's. The type of a `try` isn't
+  inferred together with a type parameter's bound.
 - A suspend `fun interface` made of a lambda, `F<V> { ... }`, returns a value
   class without its box.
 - `J.nn()` isn't checked where a generic Kotlin function passes it on, as in
@@ -308,6 +313,8 @@ that returns one. None has a fix planned yet.
 - A class whose private extension function matches a Java interface's method
   doesn't have to implement it. Calling it throws an `AbstractMethodError`.
 - Two functions that `@JvmExposeBoxed` gives the same signature.
+- `suspend fun listOf(vararg x: Int): List<Int>` of the program, called as
+  `listOf(1)` outside a coroutine, is accepted as a call of Kotlin's.
 - `class D : J() { override var e = "" }`, where the Java class J overrides both
   accessors of `open var e = ""`.
 - A lambda that returns a lambda, where only another type fits:
@@ -376,6 +383,17 @@ that returns one. None has a fix planned yet.
   of both, over two levels: "local 5 is not allocated".
 - `listOf(object : () -> String { ... }, { "b" })` where a `List<() -> String>`
   is expected.
+- `import kotlin.arrayOf as a`, and the same for the other functions that make
+  arrays.
+- `if (c) requireNotNull(Box()) else ...` beside a function of the program
+  `<T> requireNotNull(p: (T) -> Boolean)`: ours doesn't go on to Kotlin's.
+- `with(cached ?: mutableListOf("a")) { }` for a `cached: MutableList<String>?`
+  beside a function of the program `with(x: MutableList<Any>, f: () -> Unit)`:
+  ours doesn't go on to Kotlin's. The same holds for a `try`.
+- `with("a".boxed) { }` for a `val <T> T.boxed: MutableList<T>` beside that
+  function: ours doesn't infer `Any` for the property's type parameter.
+- `f(if (c) 1 else 2)` for a `fun f(x: Comparable<Long>)`. A literal without the
+  `if` is accepted.
 - `J.get()!!` at the end of a branch whose value isn't used.
 - `S().N<Byte>()` for an inner class `N<U>` of a Java class: ours drops the type
   argument, so `first()` is an `Any!` and not a `String!`.

@@ -822,12 +822,18 @@ pub fn CheckerPtr_overriddenProps_f1(captured: (check.CheckerPtr, types.ClassSym
 pub fn CheckerPtr.memberProp(c: check.CheckerPtr, cls: types.ClassSymPtr, name: rt.Str) -> types.VarSymPtr needs { rt.Go } {
     rt.gc_enter()
     defer { rt.gc_leave() }
-    return c.userProp1(cls, name, true)
+    return c.userProp1(cls, name, true, false)
+}
+
+/// `memberProp`, but also finds a property that is deprecated with level HIDDEN: code can't use it, yet it implements an
+/// interface's, for example.
+pub fn CheckerPtr.member_or_hidden_property(c: check.CheckerPtr, cls: types.ClassSymPtr, name: rt.Str) -> types.VarSymPtr needs { rt.Go } {
+    c.userProp1(cls, name, true, true)
 }
 
 @overflow(wrap)
-pub fn CheckerPtr.userProp1(c: check.CheckerPtr, cls: types.ClassSymPtr, name: rt.Str, inherited: bool) -> types.VarSymPtr needs { rt.Go } {
-    let p = c.declaredProp(cls, name, inherited)
+pub fn CheckerPtr.userProp1(c: check.CheckerPtr, cls: types.ClassSymPtr, name: rt.Str, inherited: bool, with_hidden: bool) -> types.VarSymPtr needs { rt.Go } {
+    let p = c.declaredProp(cls, name, inherited, with_hidden)
     if !c.userPropOverride(cls, p).getter.is_nil() {
         // A Java class's accessors are the property: see javaProperty.
         return types.VarSymPtr {}
@@ -841,22 +847,54 @@ pub fn CheckerPtr.userProp1(c: check.CheckerPtr, cls: types.ClassSymPtr, name: r
             return types.VarSymPtr {}
         }
     }
-    return c.propAlt(p)
+    let q = c.propAlt(p, if with_hidden { types.ClassSymPtr {} } else { cls })
+    if q != p || with_hidden || c.propAlt(p, types.ClassSymPtr {}) == p || c.propApplies(p) { return q }
+    // Only one that is hidden has its context arguments here.
+    return types.VarSymPtr {}
 }
 
 // declaredProp is userProp1 for the property that the program declares,
-// whether or not a Java class between it and cls overrides it.
+// whether or not a Java class between it and cls overrides it. One that is
+// deprecated with level HIDDEN only counts if with_hidden: as in kotlinc,
+// the class has one property of its name and context parameters, and if that
+// is hidden, those that it overrides or implements aren't found instead.
 @overflow(wrap)
-pub fn CheckerPtr.declaredProp(c: check.CheckerPtr, cls: types.ClassSymPtr, name: rt.Str, inherited: bool) -> types.VarSymPtr needs { rt.Go } {
+pub fn CheckerPtr.declaredProp(c: check.CheckerPtr, cls: types.ClassSymPtr, name: rt.Str, inherited: bool, with_hidden: bool) -> types.VarSymPtr needs { rt.Go } {
     rt.gc_enter()
     defer { rt.gc_leave() }
-    let frame_ = rt.frame(6)
+    let gone = rt.Slice<types.VarSymPtr> {}
+    let p = c.chosen_property(cls, name, inherited, gone)
+    if with_hidden || p.is_nil() || !c.has_hidden_property(cls, p) { return p }
+    loop {
+        // A Java class's field isn't one of those that stand for each other.
+        if p.is_nil() || p.Owner().is_nil() || p.Owner().External() { return p }
+        // Which may be an interface's, even if a superclass implements it.
+        let first = c.first_property(cls, cls, p, gone)
+        if first.is_nil() { first = p }
+        if !c.gives_way(first, cls) { return if c.gives_way(p, cls) { first } else { p } }
+        // It is hidden and stands for the class path's too: the code that reads it is refused.
+        if c.stands_for_library(cls, first) { return first }
+        gone = gone.push2(p, first)
+        p = c.chosen_property(cls, name, inherited, gone)
+    }
+}
+
+/// The property of `cls` with the name `name` that is read for those of its supertypes, or nil. The properties `gone` don't
+/// count, nor what they stand for.
+@overflow(wrap)
+priv fn CheckerPtr.chosen_property(c: check.CheckerPtr, cls: types.ClassSymPtr, name: rt.Str, inherited: bool, gone: rt.Slice<types.VarSymPtr>) -> types.VarSymPtr needs { rt.Go } {
+    rt.gc_enter()
+    defer { rt.gc_leave() }
+    let frame_ = rt.frame(2)
     defer { rt.unframe(frame_) }
     // The first the code can see, or else the first: a superclass's
     // private property gives way to an interface's.
     let p = rt.Ptr.at<types.VarSymPtr>(frame_.at, types.VarSymPtr {})
     let hidden = rt.Ptr.at<types.VarSymPtr>(frame_.at + 1, types.VarSymPtr {})
-    cls.Supertypes({ s => check.CheckerPtr_userProp1_super(name, cls, inherited, p, c, hidden, s) })
+    cls.Supertypes({ s =>
+        let q = if s.External() { types.VarSymPtr {} } else { c.property_beside(s.Prop(name), gone, cls) }
+        check.CheckerPtr_userProp1_super(name, cls, inherited, p, c, hidden, q, s)
+    })
     if p.get().is_nil() {
         p.set(hidden.get())
     }
@@ -865,9 +903,9 @@ pub fn CheckerPtr.declaredProp(c: check.CheckerPtr, cls: types.ClassSymPtr, name
         // it with, however far up, of the class path's too.
         let s = cls.Super()
         while !s.is_nil() {
-            let q = c.propLike(cls, s.Prop(name), p.get().Contexts(), p.get().Owner())
+            let q = c.propLike(cls, c.property_beside(s.Prop(name), gone, cls), p.get().Contexts(), p.get().Owner())
             let kp = c.kpropLike(cls, s.KProps().get(name), p.get().Contexts(), p.get().Owner())
-            if !s.External() && !q.is_nil() && !check.propNotInherited(q, cls) && !check.hiddenPropDecl(q) && c.propVisible(q) {
+            if !s.External() && !q.is_nil() && !check.propNotInherited(q, cls) && c.propVisible(q) {
                 return if !q.Abstract() && (q.Mutable() || !p.get().Mutable()) { q } else { p.get() }
             }
             if !kp.is_nil() {
@@ -922,18 +960,11 @@ fn CheckerPtr.implementsProp(c: check.CheckerPtr, kp: types.KPropPtr, mutable: b
 }
 
 @overflow(wrap)
-pub fn CheckerPtr_userProp1_super(name: rt.Str, cls: types.ClassSymPtr, inherited: bool, p: rt.Ptr<types.VarSymPtr>, c: check.CheckerPtr, hidden: rt.Ptr<types.VarSymPtr>, s: types.ClassSymPtr) -> bool needs { rt.Go } {
+pub fn CheckerPtr_userProp1_super(name: rt.Str, cls: types.ClassSymPtr, inherited: bool, p: rt.Ptr<types.VarSymPtr>, c: check.CheckerPtr, hidden: rt.Ptr<types.VarSymPtr>, declared: types.VarSymPtr, s: types.ClassSymPtr) -> bool needs { rt.Go } {
     rt.gc_enter()
     defer { rt.gc_leave() }
-    let q: types.VarSymPtr = types.VarSymPtr {}
-    if !s.External() {
-        q = s.Prop(name)
-        if !q.is_nil() && check.hiddenPropDecl(q) && !check.instanceField(cls, name).is_nil() {
-            // Deprecated HIDDEN, it's no candidate: a Java
-            // superclass's field is, as in K2.
-            q = types.VarSymPtr {}
-        }
-    } else {
+    let q = declared
+    if s.External() {
         let f = s.JavaFields().get(name)
         if !f.is_nil() {
             q = f
@@ -1236,7 +1267,7 @@ pub fn isInlineFun(f: types.FunSymPtr) -> bool needs { rt.Go } {
 pub fn CheckerPtr.userProp(c: check.CheckerPtr, cls: types.ClassSymPtr, name: rt.Str) -> types.VarSymPtr needs { rt.Go } {
     rt.gc_enter()
     defer { rt.gc_leave() }
-    return c.userProp1(cls, name, false)
+    return c.userProp1(cls, name, false, false)
 }
 
 // userProp finds a property of one of the program's classes, declared in
@@ -3446,7 +3477,7 @@ pub fn CheckerPtr_inheritsJavaFunctionN_super(cls: types.ClassSymPtr, c: check.C
 
 // numberJavaName reports whether g is one of java.lang.Number's methods
 // under its Java name, intValue(): Kotlin sees it as Number's toInt(),
-// which a subclass implements instead, and which numberConversions adds.
+// which a subclass implements instead, and which NUMBER_CONVERSIONS adds.
 @overflow(wrap)
 pub fn numberJavaName(s: types.ClassSymPtr, g: types.FunSymPtr) -> bool needs { rt.Go } {
     rt.gc_enter()
@@ -3454,14 +3485,7 @@ pub fn numberJavaName(s: types.ClassSymPtr, g: types.FunSymPtr) -> bool needs { 
     if !s.Name().is("java/lang/Number") || g.Params().len() != 0 {
         return false
     }
-    let items = check.numberConversions.get()
-    for index in 0i64..items.len() {
-        let conv: [rt.Str; 2] = items.at(index)
-        if rt.Str.eq(g.Name(), conv[1]) {
-            return true
-        }
-    }
-    return false
+    check.is_java_conversion(g.Name())
 }
 
 // implemented reports whether cls has a method that implements g: one
@@ -3474,7 +3498,7 @@ pub fn CheckerPtr.implemented(c: check.CheckerPtr, cls: types.ClassSymPtr, this:
     defer { rt.gc_leave() }
     if !g.Owner().is_nil() && g.Owner().Name().is("java/lang/CharSequence") && g.Name().is("length") {
         // Kotlin's CharSequence has length and get(index).
-        let p = c.userProp(cls, rt.text("length"))
+        let p = c.userProp1(cls, rt.text("length"), false, true)
         if !p.is_nil() && (!p.Abstract()) {
             return true
         }
@@ -3783,7 +3807,7 @@ pub fn CheckerPtr.implementingProp(c: check.CheckerPtr, cls: types.ClassSymPtr, 
         // object expression's override of a protected property.
         return q
     }
-    let q = rt.Ptr.at<types.VarSymPtr>(frame_.at, c.memberProp(cls, name))
+    let q = rt.Ptr.at<types.VarSymPtr>(frame_.at, c.member_or_hidden_property(cls, name))
     // a superclass's private property is not cls's
     if ctx.len() == 0 && !q.get().is_nil() && check.isJavaClass(q.get().Owner()) {
         // Nor does a Java superclass's field implement one.
@@ -5353,11 +5377,21 @@ pub fn CheckerPtr.superMember(c: check.CheckerPtr, x: syntax.MemberPtr, s: synta
         return types.InvalidType.get_()
     }
     let p = c.userProp(st.C, x.Name())
+    if !p.is_nil() && check.hiddenPropDecl(p) {
+        // It stands for the class path's, which isn't found either.
+        c.errorf(x.P(), rt.text("UNRESOLVED_REFERENCE"), rt.text("unresolved reference: %s"), rt.slice_of<rt.Iface>([bridge.text(x.Name())]))
+        return types.InvalidType.get_()
+    }
     if !p.is_nil() && (c.propVisible(p) || !c.hasGetter(st.C, x.Name())) {
+        check.ensureVar(p)
+        let implementing = c.hidden_implementation(st.C, p)
+        if !implementing.is_nil() {
+            x.set_Prop(implementing)
+            return types.Subst_Apply(c.memberSubst(st, p.Owner()), p.Type())
+        }
         if p.Abstract() {
             c.errorf(x.P(), rt.text("ABSTRACT_SUPER_CALL"), rt.text("abstract member cannot be accessed directly"), rt.Slice<rt.Iface> {})
         }
-        check.ensureVar(p)
         x.set_Prop(p)
         if !c.propVisible(p) {
             c.invisibleProp(x.P(), p)
@@ -5369,7 +5403,10 @@ pub fn CheckerPtr.superMember(c: check.CheckerPtr, x: syntax.MemberPtr, s: synta
     if ok {
         return t
     }
-    c.errorf(x.P(), rt.text("INVISIBLE_REFERENCE"), rt.text("unresolved reference: %s"), rt.slice_at<rt.Iface>(frame_.at + 2, [bridge.text(x.Name())]))
+    // Of the supertype, or of another that has only a hidden one.
+    let cls = if s.Outer().is_nil() { c.cls() } else { c.classOf(s.Outer().T()) }
+    let is_hidden = p.is_nil() && (!c.member_or_hidden_property(st.C, x.Name()).is_nil() || (!cls.is_nil() && cls.Supers().any_match({ o => !c.member_or_hidden_property(o.C, x.Name()).is_nil() })))
+    c.errorf(x.P(), if is_hidden { rt.text("UNRESOLVED_REFERENCE") } else { rt.text("INVISIBLE_REFERENCE") }, rt.text("unresolved reference: %s"), rt.slice_at<rt.Iface>(frame_.at + 2, [bridge.text(x.Name())]))
     return types.InvalidType.get_()
 }
 
@@ -5684,11 +5721,11 @@ pub fn CheckerPtr.superHasImpl(c: check.CheckerPtr, cls: types.ClassSymPtr, name
             }
         }
         let p = c.userProp(cls, name)
-        return !p.is_nil() && (!p.Abstract())
+        return !p.is_nil() && (!p.Abstract() || !c.hidden_implementation(cls, p).is_nil())
     }
     let p = c.userProp(cls, name)
     if !p.is_nil() {
-        return !p.Abstract()
+        return !p.Abstract() || !c.hidden_implementation(cls, p).is_nil()
     }
     let kp = c.classPathProp(cls, syntax.MemberPtr.new_(syntax.Member { Name: name }))
     if !kp.is_nil() {
@@ -5915,7 +5952,7 @@ pub fn CheckerPtr.overridden1(c: check.CheckerPtr, cls: types.ClassSymPtr, f: ty
     // overrides nothing, unless it is Cloneable's.
     let anyOnly = (!check.is_member_of_any(f.Name())) && (!c.isSubclassOfJava(cls, rt.text("java/lang/Cloneable"))) && (!check.seesObject(cls))
     cls.Supertypes({ s => check.CheckerPtr_overridden1_super(cls, anyOnly, f, c, this, out, others, s) })
-    return check.unhidden(cls, out.get(), others.get())
+    return c.unhidden(cls, out.get(), others.get())
 }
 
 @overflow(wrap)

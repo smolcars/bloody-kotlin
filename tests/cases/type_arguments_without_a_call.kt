@@ -30,14 +30,14 @@ val x = 1
 fun test() = x<Int>
 // CASE: escapeAfter
 // NAMES:
+// ONLY JETBRAINS: Main.kt:2:5: warning: UNUSED_EXPRESSION
+// ONLY JETBRAINS: Main.kt:2:9: warning: EXPLICIT_TYPE_ARGUMENTS_IN_PROPERTY_ACCESS_WARNING
 fun test() {
     Unit<Int>
     val s = "\q"
 }
 // CASE: contextOnPackage
 // NAMES:
-// ONLY OURS: Main.kt:5:5: warning: UNUSED_EXPRESSION
-// ONLY OURS: Main.kt:5:9: warning: EXPLICIT_TYPE_ARGUMENTS_IN_PROPERTY_ACCESS_WARNING
 context(s: String)
 package p
 

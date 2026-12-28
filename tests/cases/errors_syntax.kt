@@ -1,6 +1,5 @@
 // CASE: annotations as annotation arguments
 // NAMES:
-// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 annotation class X(val value: Y, val y: Y)
 annotation class W(val value: Array<Y>)
 annotation class Y()

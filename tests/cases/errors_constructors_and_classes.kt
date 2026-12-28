@@ -321,7 +321,6 @@ class Test4
 interface Test4
 // CASE: star import of an enum entry
 // NAMES:
-// OTHER COLUMNS: Main.kt:2:1
 package a
 import a.E.E2.*
 enum class E { E1, E2 }

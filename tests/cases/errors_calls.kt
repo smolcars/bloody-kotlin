@@ -14,7 +14,6 @@ fun m() {
 }
 // CASE: import of a package
 // NAMES:
-// OTHER COLUMNS: Main.kt:2:1 Main.kt:3:1 Main.kt:4:1 Main.kt:5:1
 package a.b
 import a
 import a.b
@@ -95,7 +94,6 @@ fun useSite() {
 }
 // CASE: star import of a package of packages
 // NAMES:
-// OTHER COLUMNS: Main.kt:2:1
 import java.*
 import nope.*
 // CASE: same capture through a Java method

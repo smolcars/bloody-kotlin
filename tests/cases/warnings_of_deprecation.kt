@@ -129,4 +129,3 @@ fun qualifiers(): String {
 @OptIn(kotlin.experimental.ExperimentalTypeInference::class)
 fun <T> holder(@BuilderInference b: MutableList<T>.() -> Unit): MutableList<T> = mutableListOf<T>().apply(b) // error
 // NAMES:
-// OTHER COLUMNS: Main.kt:11:1

@@ -537,7 +537,6 @@ annotation class __(val x: String)
 @`__` class D
 // CASE: code around a string with a brace
 // NAMES:
-// OTHER COLUMNS: Main.kt:4:1
 @file:JvmName("X")
 package a.b
 

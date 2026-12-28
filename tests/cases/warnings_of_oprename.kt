@@ -32,4 +32,3 @@ class Cls {
     }
 }
 // NAMES:
-// OTHER COLUMNS: Main.kt:10:1 Main.kt:12:1 Main.kt:14:1 Main.kt:15:1 Main.kt:17:1 Main.kt:18:1 Main.kt:6:1 Main.kt:9:1

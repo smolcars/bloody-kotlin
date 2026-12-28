@@ -2,7 +2,6 @@
 // NAMES:
 // ONLY OURS: Main.kt:13:31: UNRESOLVED_REFERENCE
 // ONLY JETBRAINS: Main.kt:13:31: INVISIBLE_REFERENCE
-// OTHER COLUMNS: Main.kt:2:1
 package p
 import p.MyObject.*
 interface MyInterface<T> {

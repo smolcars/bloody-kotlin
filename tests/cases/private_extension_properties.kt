@@ -209,3 +209,115 @@ class Sub : A("sub") {
     fun h() = with(1) { p }
 }
 fun main() {}
+
+// CASE: private and protected extensions of a receiver with a smart cast
+open class A(val n: String) {
+    private val Int.q get() = n
+    private fun Int.f() = n
+    protected open val Int.r get() = "A.r"
+    protected open fun Int.s() = "A.s"
+    var last = ""
+    private var Int.w: String get() = n; set(v) { last = v }
+    fun g(a: A) = with(a) { if (this is B) 1.q + 1.f() + 1.r + 1.s() else "" }
+    fun h(a: A) = with(a) { if (this is B) { 1.w = "x"; last } else "" }
+    class Nested { fun g(a: A) = with(a) { if (this is B) 1.q + 1.f() else "" } }
+}
+class B : A("b") { override val Int.r get() = "B.r"; override fun Int.s() = "B.s" }
+fun main() {
+    println(A("outer").g(B()))
+    println(A("outer").h(B()))
+    println(A.Nested().g(B()))
+}
+
+// CASE: protected extensions of another receiver
+open class C(val n: String) {
+    protected fun Int.p() = n
+    protected open fun Int.o() = n
+}
+class Sub : C("sub") {
+    fun m(c: C) = with(c) { 1.p() }
+    override fun Int.o() = "Sub.o"
+    fun o(c: C) = with(c) { 1.o() }
+}
+open class A { protected open fun Int.s() = "A"; fun f(b: B) = with(b) { 1.s() } }
+class B : A() { override fun Int.s() = "B" }
+class Other { fun Int.p() = "other"; fun f(c: C) = with(c) { 1.p() } }
+fun main() {
+    println(Sub().m(C("other")))
+    println(Sub().o(C("other")))
+    println(A().f(B()))
+    println(Other().f(C("c")))
+}
+
+// CASE: protected and private extensions that nothing takes the place of
+// NAMES:
+open class S { protected fun Int.p() = 1; private fun Int.q() = 1 }
+class N : S() { class Nested { fun S.f() = 1.p(); fun S.g() = 1.q() } }
+class M : S() { fun S.f() = 1.p(); fun S.g() = 1.q() }
+fun S.f() = 1.p() + 1.q()
+fun main() {}
+
+// CASE: setters that take their visibility from an override that has none
+// NAMES:
+fun C.f() { 1.p = 3 }
+fun D.g() { 1.p = 3 }
+class D : C() { override var Int.p: Int get() = 3; set(v) {} }
+open class C : B() { override var Int.p: Int get() = 3; set(v) {} }
+open class B : A() { override var Int.p: Int get() = 2; set(v) {} }
+open class A { open var Int.p: Int get() = 1; protected set(v) {} }
+fun main() {}
+
+// CASE: calls behind hidden extension properties
+class K { fun invoked(x: Int) = "member"; fun f() = with(1) { invoked(2) } }
+val called: Int.(Int) -> Int = { this + it }
+fun main() {
+    println(K().f())
+    println(1.called(2))
+}
+// FILE: own/P.kt
+private val Any.invoked: (Int) -> String get() = { "hidden" }
+private val Int.called: (Int) -> Int get() = { it + 1 }
+
+// CASE: calls of the values of hidden extension properties
+// NAMES:
+fun Int.f() = invoked(2)
+fun g() = 1.called(2)
+fun h() = 1.plain(2)
+fun Int.i() = plain(2)
+fun j() = 1.invoked { 2 }
+fun A.k() = 1.own(2) + 1.prot(2)
+open class A { private val Int.own: (Int) -> Int get() = { it + 1 }; protected val Int.prot: (Int) -> Int get() = { it + 1 } }
+class B : A() { fun f() = 1.own(2); fun g() = 1.prot(3) }
+fun main() {}
+// FILE: own/P.kt
+private val Any.invoked: (Int) -> String get() = { "hidden" }
+private val Int.called: (Int) -> Int get() = { it + 1 }
+private val Int.plain: Int get() = 1
+
+// CASE: lambdas that don't use a hidden member
+open class A { private val Any.title get() = "hidden" }
+val title = "top"
+class B : A() { fun f(): () -> String = { title } }
+fun main() {
+    val b = B()
+    println(b.f() === b.f())
+    println(b.f()())
+}
+
+// CASE: extensions that a companion object inherits
+// NAMES:
+open class Base { protected val Int.p get() = 1; protected fun Int.q() = 1 }
+open class A { companion object : Base() }
+class Sub : A() { fun f() = 1.p; fun g() = 1.q() }
+fun main() {}
+
+// CASE: hidden extension properties in a file that sees everything
+// NAMES:
+@file:Suppress("INVISIBLE_REFERENCE")
+fun f(h: H) = with(h) { 1.x }
+open class P { protected val Int.p get() = 1; protected fun Int.q() = 1 }
+fun g(p: P) = with(p) { 1.p + 1.q() }
+class Q : P() { fun g(p: P) = with(p) { 1.p + 1.q() } }
+fun main() {}
+// FILE: own/H.kt
+class H { private val Int.x get() = 1 }

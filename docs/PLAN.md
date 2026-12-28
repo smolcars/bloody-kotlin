@@ -405,6 +405,15 @@ that returns one. None has a fix planned yet.
   crashes.
 - An inline `suspend` member that keeps a crossinline `suspend` lambda in one of
   its own: `ClassFormatError`.
+- JetBrains' compiler crashes when it copies a lambda of a public inline function
+  that we compiled, if the lambda starts with a `try` whose first instruction reads
+  the lambda's only captured variable: `{ try { s.trim() } catch (_: Exception) {
+  T::class.simpleName } }`. We store the variable in a local before the `try`.
+- It also crashes on a public inline function that we compiled, if a bound
+  reference is the default value of a functional parameter and a caller omits it:
+  `inline fun f(g: (Number) -> Number = Bo(1)::h)`.
+- `run { if (b) return@run StringBuilder("a"); StringBuffer("b") }.toString()`:
+  `VerifyError`, as the superclass of both isn't public.
 - A lambda in a local function of an object that is itself in a local function of
   an object, and calls that function: `ClassFormatError`.
 - `null as T` with a `Comparable` for a reified `T` says "non-null type

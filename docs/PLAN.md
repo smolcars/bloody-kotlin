@@ -293,8 +293,8 @@ first.
 | Row | Files | Lines | Done |
 | --- | --- | --- | --- |
 | 1 | `constexpr` | 1,338 | yes |
-| 2 | `contracts`, `contractargs` | 2,376 | |
-| 3 | `arrays`, `arrayfuns`, `arrayliteral`, `destructuring`, `returnvalue`, `const` | 1,754 | |
+| 2 | `contracts`, `contract_calls` | 2,376 | yes |
+| 3 | `arrays`, `arrayfuns`, `arrayliteral`, `destructuring`, `returnvalue`, `const` | 1,754 | yes |
 | 4 | `inner`, `alias` | 2,862 | |
 | 5 | `object`, `anon`, `anontype` | 1,945 | |
 | 6 | `companions`, `delegated`, `localfun`, `propfun`, `typeref`, `scope` | 3,092 | |
@@ -478,6 +478,10 @@ that returns one. None has a fix planned yet.
 
 **Refused, but valid**
 
+- A contract's `callsInPlace(f, EXACTLY_ONCE)` with
+  `import kotlin.contracts.InvocationKind.EXACTLY_ONCE` isn't noticed, so
+  `val x: Int; once { x = 1 }; println(x)` is refused. With
+  `InvocationKind.EXACTLY_ONCE` it works.
 - Metro: a graph `G` in the default package beside a library's class `Impl`. Ours takes
   the generated `G.Impl` for it.
 - `class C : A, B` with `interface B : A`, if `B` overrides `val x` with a body and

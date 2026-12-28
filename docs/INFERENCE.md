@@ -273,6 +273,7 @@ program shows the cause.
 | 2 | `listOf(long ?: if (yes) 1.5 else id(1))` for a `Long?`: the `1` becomes a `Long` here, but an `Int` with a function that has no overloads |
 | 2 | `two(1u + 1u, 3)` for a `two(a: T, b: T)`: accepted here |
 | 7 | `second(box, if (on) maybe(1) ?: 2 else 3L)` for a `second(Box<T>, V)` and a `Box<*>`: the `1` is an `Int` here and a `Long` in kotlinc. The captured type leaves the call to the older rules |
+| 7 | A warning about `val m: Map<Int, Any> = WeakHashMap()` calls the key an `Int`, and kotlinc an `Int?` |
 | 2 | `langID ?: deviceLanguageCode` with a right side from Java: right, but checked for null in the branch, as kotlinc does, and again after both |
 | 2 | `row[column] = 5` with a `set(Column<S>, S)` and a `set(Column<T>, E)` for an `E : Expression<S>`: ambiguous here |
 | 2 | `tag(type.kotlin)` for a `type: Class<out T>` and a `tag(KClass<T>)` |

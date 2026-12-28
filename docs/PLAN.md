@@ -79,10 +79,14 @@ release wait until it is done.
 
 ### Until no Go is left
 
-Go is gone when `rt/` holds nothing that imitates Go, and no code uses
-`rt.Go` or `rt.Iface`. `rt.Map`, `rt.Slice`, `rt.Str`, `rt.Func`,
-`compiler/gen` and `compiler/typeid` are gone already. On 2026-12-28, 18,600 of 413,000 lines were in
-packages without any of these. Several people work on it at the same time, so
+Go is gone when `rt/` holds nothing that imitates Go, no code uses `rt.Iface`, and no record is read and written
+field by field at offsets (`rt.Field`). `rt.Map`, `rt.Slice`, `rt.Str`,
+`rt.Func`, `compiler/gen` and `compiler/typeid` are gone.
+
+The name `rt.Go` is gone too, but not what it stood for: nearly every function
+still needs the shared memory of the arena, and says so with
+`needs { arena.Memory }`. That ends only where code works on values instead of
+places in memory. Several people work on it at the same time, so
 each part has one owner:
 
 | Part | Lines | Order |
@@ -118,8 +122,10 @@ when its callers are written without the Go runtime:
 | [Variables of the process](../compiler/process/variables.blood) | Tables and type numbers | done |
 | Type numbers | Tables and type numbers | done |
 
-[go_left.py](../tools/go_left.py) counts the uses of the Go runtime in each
-package. CI fails when a package gets more of them, unless others lose as many.
+[go_left.py](../tools/go_left.py) counts what is left of Go in each package: the
+fields of records at offsets, interfaces, callbacks, `gen`, `typeid`, and
+`@overflow(wrap)`, which marks most translated functions. It doesn't count the
+need for memory. CI fails when a package gets more of them, unless others lose as many.
 
 ### Mechanical leftovers
 
@@ -257,7 +263,7 @@ Known limits outside both phases:
   takes 9.3 GB.
 - The code still uses the translated [memory model](RUNTIME.md), and the
   tests a few numbered callbacks. Blood 0.0.25 can't store a function
-  that reads this heap: a stored `fn(...)` can't use `rt.Go` from around it
+  that reads this heap: a stored `fn(...)` can't use `arena.Memory` from around it
   or open `std.Unsafe` or `rt.C` itself, and a C export can't be one. An enum
   with a case for each callback can, as in
   [Reread](../compiler/check/operator.blood). It takes the same 8 bytes, and
@@ -331,7 +337,7 @@ for the new one.
 | 3 | `warn_staticlhs`, `warn_lhsargs` | yes |
 | 4 | `intersect`, `warn_emptyinter` | yes, but for what the inference uses |
 | 5 | `delegatewant`, `resolvemisc` | yes |
-| 6 | `argmap`, `errorrecv`, `samecapt`, `javaclass` | |
+| 6 | `argmap`, `errorrecv`, `samecapt` | yes |
 | 7 | `pipeline`, `readiness`, `bodies`, `api` | |
 | 8 | `branches` | |
 
@@ -428,6 +434,10 @@ that returns one. None has a fix planned yet.
 - The code of JetBrains' tests `javaEnumAdditionalCases`,
   `javaConstFieldFromKotlinTopLevel` and `javaClassWithEmptyAnnotationName` passes the
   checks and then stops with an error of another kind.
+- `q += 1` in an object expression or a local class after `q = Q()` for a `var q: Q?`,
+  which needs the smart cast of a variable that nested code changes. It runs correctly.
+- `if (c) e++` after `if (e == E.X) return`, and then a `when (e)` without `E.X`. It can
+  throw a `NoWhenBranchMatchedException`.
 - `-language-version` only changes the rules for `return` in a function with an
   expression body. With 2.2, context parameters and `@all:` still compile.
 - `@Suppress("INVISIBLE_REFERENCE")` or `@Suppress("INVISIBLE_MEMBER")` anywhere
@@ -666,6 +676,20 @@ that returns one. None has a fix planned yet.
   JetBrains', it throws a `ClassCastException`.
 - `@A l@ val (a, b) = p` for an annotation that expressions can have. JetBrains'
   accepts it, but then nothing can use `a` and `b`.
+- `if (value is String) value.length` in a class that inherits an open `value`
+  from a friend module. `this.value` works.
+- `if (x.items != null) for (i in x.items)` for a `var items: List<Int>?`. A loop
+  reads its range once, so JetBrains' takes the smart cast.
+- `for (s in names) r = s` after `r = ""` for a `var r: String?`: after the loop, `r`
+  can be `null` for ours. A `while` loop works.
+- `try { a += 1 } catch (e: Exception) { a.size }` after `a = listOf(1)` for a
+  `var a: List<Int>?`, and `try { r++ } finally { r += 2 }` after `r = 1` for a
+  `var r: Int?`.
+- `x.n` after a loop that only changes `x` with `x += v`, if a lambda in it does `break`
+  or `continue`.
+- `x += run { x = null; 1 }` for a `var x: List<Int>?` that isn't null before.
+- `x += 1L` in a loop, for a `var x: Any` that is known to be an Int.
+- `while (x != E.X) { x++ }` and then a `when (x)` with only `E.X`.
 
 **Different class files, seen by reflection or from Java**
 

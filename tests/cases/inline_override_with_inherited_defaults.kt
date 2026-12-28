@@ -21,6 +21,17 @@ fun boxes() {
     println(listOf(b.f() + 1, b.f(1) + 1, b.g() + 1, b.g("q") + 1, b.h() + 1L, b.h(1) + 1L, b.s(), b.s("q"), if (b.b()) 1 else 2, b.b(1), b.c() + 1, b.c(2), b.v().s, b.v(2).s))
     println(listOf(l.whole() + 1, l.whole(1) + 1, l.flag(), !l.flag("q"), l.text(), l.text("q"), o.whole() + 1, o.whole(1) + 1, o.flag(), o.text(), o.text("q")))
 }
+// A result of `Unit` or of a value class
+open class OthersUp { fun u(x: Int) { println(x) }; inline fun i(x: Int) { println("i$x") }; fun w(x: Int): UInt = 1u + x.toUInt(); inline fun wi(x: Int): UInt = x.toUInt(); fun v(x: Int): V = V("$x"); fun vn(x: Int): V? = if (x > 1) V("$x") else null; inline fun vi(x: Int) = V("i$x") }
+interface Others<A, B, C> { fun u(x: Int = 1): A; fun i(x: Int = 2): A; fun w(x: Int = 1): B; fun wi(x: Int = 7): B; fun v(x: Int = 1): C; fun vn(x: Int = 1): C?; fun vi(x: Int = 3): C }
+class OthersBoth : OthersUp(), Others<Unit, UInt, V>
+fun others() {
+    val o = OthersBoth()
+    o.u(); o.i(); o.u(5)
+    val l = { o.u() }
+    val r: Any = o.u(); val q: Any = o.i(); val a: Any = o.v()
+    println(listOf(l(), r, q, a, o.w() + 1u, o.w(3) + 1u, o.wi() + 1u, o.v().s, o.v(2).s, o.vn(), o.vn(3)?.s, o.vi().s, o.vi(2)))
+}
 // FILE: Main.kt
 @file:Suppress("NOT_YET_SUPPORTED_IN_INLINE", "OVERRIDE_BY_INLINE")
 import kotlin.coroutines.*
@@ -72,6 +83,7 @@ fun main() {
     val w = OfLib(6)
     println(w.f(w) + w.f(w, 1) + with(w) { w.e(5) + w.e() })
     boxes()
+    others()
     println("${Cycle().a(1)} ${Cycle().a()}")
     suspend { println("${c.wait()} ${c.wait(4)} ${c.wait(5) { 6 }}") }.startCoroutine(Continuation(EmptyCoroutineContext) { it.getOrThrow() })
     while (waiting != null) { val next = waiting; waiting = null; next!!() }

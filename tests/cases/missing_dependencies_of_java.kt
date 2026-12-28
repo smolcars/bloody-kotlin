@@ -1,6 +1,6 @@
 // CASE: missing
 // NAMES:
-// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
+// ONLY JETBRAINS: Main.kt:6:15: warning: MISSING_DEPENDENCY_SUPERCLASS_WARNING
 // FILE: hidden/Base.java
 package dep;
 

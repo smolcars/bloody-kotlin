@@ -100,7 +100,6 @@ fun test(k: K) {
 fun r1(k: K): ((String) -> String) -> Inv<String> = k::kmap
 // CASE: block member references with type arguments
 // NAMES: -XXLanguage:+CompanionBlocks -XXLanguage:+CompanionExtensions
-// OTHER COLUMNS: Main.kt:21:7
 class G<A> {
     companion { fun foo() { } }
     inner class Inner {
@@ -202,7 +201,7 @@ fun <T> f(s: String?) {
 }
 // CASE: callable reference on an object named with type arguments
 // NAMES:
-// OTHER COLUMNS: Main.kt:10:9 Main.kt:12:12 Main.kt:9:6
+// OTHER COLUMNS: Main.kt:10:9 Main.kt:9:6
 // OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 object MyUnit
 fun <T> T.foo() { }

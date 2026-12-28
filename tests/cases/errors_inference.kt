@@ -147,6 +147,7 @@ fun test() {
 }
 // CASE: declaration check names
 // NAMES:
+// OTHER COLUMNS: Main.kt:6:12 Main.kt:6:15 Main.kt:6:18
 import kotlin.contracts.*
 abstract class A {
     abstract val e3: Int = 0; get() = 1
@@ -371,7 +372,7 @@ abstract class CA { internal abstract val x: Int }
 abstract class CA3 : CA(), IV
 // CASE: static-like members through a generic left side
 // NAMES:
-// OTHER COLUMNS: Main.kt:16:8 Main.kt:17:7
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 class G<A> { class Nested; companion object { fun cf() {} } }
 class NG { class Nested; companion object }
 enum class E { X }
@@ -419,7 +420,7 @@ fun <T> h() {}
 val x: String = h(1)
 // CASE: Suppress on a type parameter with a bound after where
 // NAMES:
-// OTHER COLUMNS: Main.kt:2:14 Main.kt:6:18
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 fun <@Suppress("INITIALIZER_TYPE_MISMATCH") T> f(
     x: Int = ""
 ) where T : Any {}
@@ -546,7 +547,6 @@ fun test() {
 }
 // CASE: less visible types of inline declarations
 // NAMES:
-// OTHER COLUMNS: Main.kt:4:24
 // OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 private open class P
 private interface I

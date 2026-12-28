@@ -130,8 +130,6 @@ val a = 1l
 fun f() { 1 + }
 // CASE: 36 package a
 // NAMES:
-// ONLY OURS: Main.kt:4:15: NAMED_PARAMETER_NOT_FOUND
-// ONLY JETBRAINS: Main.kt:4:11: NAMED_PARAMETER_NOT_FOUND
 package a
 
 @

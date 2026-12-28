@@ -123,8 +123,6 @@ class C { fun <T> f() {} }
 fun u() = C() f
 // CASE: dangling annotation with a stray target colon
 // NAMES:
-// ONLY OURS: Main.kt:4:22: NAMED_PARAMETER_NOT_FOUND
-// ONLY JETBRAINS: Main.kt:4:11: NAMED_PARAMETER_NOT_FOUND
 package a
 
 @

@@ -123,7 +123,6 @@ fun main() {
 }
 // CASE: an object expression's members in a constructor's header
 // NAMES:
-// OTHER COLUMNS: Main.kt:7:32
 fun A.foobar() = 3
 class A {
     fun foo() = 1
@@ -152,7 +151,6 @@ class D : C {
 // CASE: secondary constructors of an object
 // NAMES:
 // ONLY JETBRAINS: Main.kt:6:28: NONE_APPLICABLE
-// OTHER COLUMNS: Main.kt:2:26
 object A2 {
     constructor(x: Int = "", y: Int) : this(x * y) {
         val s: String = 1
@@ -170,7 +168,7 @@ class C : Base() {}; @Suppress(DIAG) val shown: Int = ""
 @Suppress("INITIALIZER_TYPE_MISMATCH") class E(val a: Int = 1) {}; val third: Int = ""
 // CASE: constants in Suppress in a class without a body
 // NAMES:
-// OTHER COLUMNS: Main.kt:3:51 Main.kt:6:38 Main.kt:8:56
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 const val DIAG = "INITIALIZER_TYPE_MISMATCH"
 open class Base { companion object { const val DIAG = "NOTHING" } }
 class Parameters(@Suppress(DIAG) val shown: Int = "") : Base()
@@ -182,7 +180,6 @@ fun f() { class Local(@Suppress(DIAG) val shown: Int = "") : Base() }
 class Without(@Suppress(DIAG) val hidden: Int = "")
 // CASE: constants in Suppress after a class on the same line
 // NAMES:
-// OTHER COLUMNS: Main.kt:8:45
 // OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 const val DIAG = "INITIALIZER_TYPE_MISMATCH"
 const val OTHER = "NOTHING"

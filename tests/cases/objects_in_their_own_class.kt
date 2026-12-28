@@ -235,7 +235,7 @@ fun main() {
 
 // CASE: overrides in the lambda of a builder whose variable nothing infers
 // NAMES:
-// OTHER COLUMNS: Main.kt:6:19 Main.kt:8:22 Main.kt:9:22
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 class Target
 class Buildee<TV>
 interface Source { fun produce(): Buildee<Target>; val p: Buildee<Target> }
@@ -252,7 +252,6 @@ fun main() {}
 
 // CASE: objects whose type a file before theirs infers
 // NAMES:
-// OTHER COLUMNS: a.kt:10:18 a.kt:14:22 a.kt:6:18 a.kt:7:18
 // FILE: b.kt
 fun first() = A().f()
 fun second() = A().v.g()
@@ -283,7 +282,6 @@ fun top() = object : I {}
 
 // CASE: objects whose type a file after theirs reads
 // NAMES:
-// OTHER COLUMNS: a.kt:10:18 a.kt:14:22 a.kt:6:18 a.kt:7:18
 // FILE: a.kt
 open class A {
     open val p: Any = 1
@@ -314,7 +312,6 @@ fun main() {}
 
 // CASE: overrides whose types have unknown arguments
 // NAMES:
-// OTHER COLUMNS: Main.kt:10:14 Main.kt:11:14 Main.kt:13:14 Main.kt:14:14 Main.kt:15:14
 interface A<T> {
     fun f(): List<Int>
     fun g(): List<Any?>

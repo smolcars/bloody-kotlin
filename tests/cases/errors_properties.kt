@@ -199,7 +199,6 @@ class Test {
 }
 // CASE: local declarations in inline default values and extension accessors
 // NAMES:
-// OTHER COLUMNS: Main.kt:10:9 Main.kt:2:9 Main.kt:6:11
 // OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 inline fun a(r: Int = run {
     fun h() = 3

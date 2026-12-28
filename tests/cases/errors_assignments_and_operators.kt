@@ -287,7 +287,6 @@ fun f() {
 }
 // CASE: for loop names
 // NAMES:
-// OTHER COLUMNS: Main.kt:12:5
 class MyList { operator fun iterator(): MyIterator = TODO() }
 interface One
 interface Two

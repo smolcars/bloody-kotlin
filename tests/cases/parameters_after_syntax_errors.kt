@@ -1,7 +1,6 @@
 // NAMES:
 // ONLY JETBRAINS: Main.kt:2:17: SYNTAX
 // ONLY JETBRAINS: Main.kt:5:18: SYNTAX
-// OTHER COLUMNS: Main.kt:7:11
 fun demo() {
     fun map(f : ) = 1
     map(1)

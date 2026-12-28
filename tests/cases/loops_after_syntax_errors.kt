@@ -1,6 +1,5 @@
 // CASE: where an expression is expected
 // NAMES:
-// OTHER COLUMNS: Main.kt:4:18
 fun foo2() = for (i in A()) {}
 val s: String = for (i in 1..2) {}
 fun foo3() = while ("") { x }

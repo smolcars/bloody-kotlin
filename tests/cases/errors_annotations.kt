@@ -116,7 +116,6 @@ fun f() {
 }
 // CASE: annotation args after space, 5
 // NAMES:
-// OTHER COLUMNS: Main.kt:2:16
 annotation class C(val s: String)
 @C(s = "", t = missing) fun f() {}
 // CASE: array literals outside annotations
@@ -491,6 +490,7 @@ fun f(xs: List<Int>) {
 }
 // CASE: several labels on a for loop with other errors
 // NAMES:
+// OTHER COLUMNS: Main.kt:2:45
 fun f(xs: List<Int>) {
     l1@ l2@ for (x in xs) { if (x > 0) break@l1 }
 }
@@ -612,7 +612,6 @@ annotation class A5(val e: Array<String> = [::skip])
 // CASE: arguments of library source annotations
 // NAMES:
 // ONLY OURS: Main.kt:1:9: ANNOTATION_ARGUMENT_MUST_BE_CONST
-// OTHER COLUMNS: Main.kt:3:15
 @Throws(Nope::class)
 fun f() {}
 @Suppress(x = 1)
@@ -621,7 +620,6 @@ fun g() {}
 fun h() {}
 // CASE: annotation arguments passed twice
 // NAMES:
-// OTHER COLUMNS: Main.kt:2:11 Main.kt:4:15 Main.kt:6:24
 annotation class B(val x: Int, val y: Int)
 @B(1, x = 2, y = 3)
 fun c() {}

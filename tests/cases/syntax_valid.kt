@@ -190,7 +190,6 @@ fun f() = g<(Int) -> Int>(h)
 fun f(g: String.() -> Unit, h: Int.(String) -> Int, k: (String.() -> Unit)?, m: List<Int>?.(x: Int) -> Unit) {}
 // CASE: qualified this
 // NAMES:
-// OTHER COLUMNS: Main.kt:1:34
 class A { fun f() = g { this@A.h(this@g) } }
 // CASE: lambdas
 // NAMES:

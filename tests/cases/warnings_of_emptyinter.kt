@@ -89,4 +89,4 @@ fun impossibleGeneric(i: InvU<Unit>) {
     }
 }
 // NAMES:
-// OTHER COLUMNS: Main.kt:87:11
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place

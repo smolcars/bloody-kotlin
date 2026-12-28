@@ -24,7 +24,6 @@ fun test() {
 }
 // CASE: object type param bounds
 // NAMES:
-// OTHER COLUMNS: Main.kt:6:24
 // OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 class F
 class Box<X : Number>

@@ -4,92 +4,92 @@ namespace parallel
 /// link so replacing a value is visible in every published index.
 @repr(C)
 @derive(Copy)
-priv struct Snapshot {
-    entries: rt.Map<rt.Iface, rt.shared.Link<rt.Iface>>,
+priv struct Snapshot<K, V> {
+    entries: rt.Map<K, rt.shared.Link<V>>,
     padding: u32 = 0,
     stale: rt.shared.Word = rt.shared.Word {},
 }
 
 @repr(C)
 @derive(Copy)
-pub struct Storage {
+pub struct Storage<K, V> {
     lock: rt.shared.Word = rt.shared.Word {},
-    entries: rt.Map<rt.Iface, rt.shared.Link<rt.Iface>> = rt.Map<rt.Iface, rt.shared.Link<rt.Iface>> {},
+    entries: rt.Map<K, rt.shared.Link<V>> = rt.Map<K, rt.shared.Link<V>> {},
     padding: u32 = 0,
-    snapshot: rt.shared.Target<Snapshot> = rt.shared.Target<Snapshot> {},
+    snapshot: rt.shared.Target<Snapshot<K, V>> = rt.shared.Target<Snapshot<K, V>> {},
     misses: rt.shared.Word = rt.shared.Word {},
 }
 
 @repr(transparent)
 @derive(Copy, Eq)
-pub struct Cache { h: u32 = 0 }
+pub struct Cache<K, V> { h: u32 = 0 }
 
-pub fn Cache.new() -> Cache needs { rt.Go } {
-    Cache { h: rt.alloc(std.mem.size_of<Storage>()) }
+pub fn Cache.new<K, V>() -> Cache<K, V> needs { rt.Go } {
+    Cache<K, V> { h: rt.alloc(std.mem.size_of<Storage<K, V>>()) }
 }
 
-priv fn Cache.table(c: Cache) -> rt.Ptr<rt.Map<rt.Iface, rt.shared.Link<rt.Iface>>> {
-    rt.Ptr<rt.Map<rt.Iface, rt.shared.Link<rt.Iface>>> { h: c.h + 1 }
+priv fn Cache.table<K, V>(c: Cache<K, V>) -> rt.Ptr<rt.Map<K, rt.shared.Link<V>>> {
+    rt.Ptr<rt.Map<K, rt.shared.Link<V>>> { h: c.h + 1 }
 }
 
-priv fn Cache.index(c: Cache) -> rt.shared.Link<Snapshot> {
-    rt.shared.Link<Snapshot> { h: c.h + 2 }
+priv fn Cache.index<K, V>(c: Cache<K, V>) -> rt.shared.Link<Snapshot<K, V>> {
+    rt.shared.Link<Snapshot<K, V>> { h: c.h + 2 }
 }
 
-priv fn stale(snapshot: rt.Ptr<Snapshot>) -> rt.shared.Flag { rt.shared.Flag { h: snapshot.h + 1 } }
+priv fn stale<K, V>(snapshot: rt.Ptr<Snapshot<K, V>>) -> rt.shared.Flag { rt.shared.Flag { h: snapshot.h + 1 } }
 
 /// Refresh only when misses have paid for a full copy. Another writer
 /// may have done the same work while we waited for exclusive access.
-priv fn Cache.refresh(c: Cache) needs { rt.Go } {
+priv fn Cache.refresh<K: rt.Key + std.Copy, V: std.Copy>(c: Cache<K, V>) needs { rt.Go } {
     rt.rw_lock(rt.addr(c.h))
     defer { rt.rw_unlock(rt.addr(c.h)) }
     let entries = c.table().get()
     let count = rt.addr(c.h + 3)
     if rt.atomic_load_u32(count).to_i64() > entries.len() {
         rt.atomic_store_u32(count, 0)
-        let copy = rt.Map.make<rt.Iface, rt.shared.Link<rt.Iface>>(entries.len())
+        let copy = rt.Map.make<K, rt.shared.Link<V>>(entries.len())
         let i = entries.first()
         while i >= 0 {
             copy.set(entries.key_at(i), entries.value_at(i))
             i = entries.next(i)
         }
-        let next = rt.Ptr<Snapshot> { h: rt.alloc(std.mem.size_of<Snapshot>()) }
-        next.set(Snapshot { entries: copy })
+        let next = rt.Ptr<Snapshot<K, V>> { h: rt.alloc(std.mem.size_of<Snapshot<K, V>>()) }
+        next.set(Snapshot<K, V> { entries: copy })
         c.index().set(next)
     }
 }
 
-pub fn Cache.Load(c: Cache, key: rt.Iface) -> (rt.Iface, bool) needs { rt.Go } {
+pub fn Cache.Load<K: rt.Key + std.Copy, V: std.Copy>(c: Cache<K, V>, key: K) -> Option<V> needs { rt.Go } {
     let snapshot = c.index().read()
     if !snapshot.is_nil() {
         // Read only the first word. A writer may be changing stale.
-        let entries = rt.load<rt.Map<rt.Iface, rt.shared.Link<rt.Iface>>>(snapshot.addr())
+        let entries = rt.load<rt.Map<K, rt.shared.Link<V>>>(snapshot.addr())
         let link = entries.get(key)
         if link.h != 0 {
             let value = link.read()
-            if !value.is_nil() { return (value.get(), true) }
+            if !value.is_nil() { return .Some(value.get()) }
         }
-        if !stale(snapshot).read() { return (rt.Iface {}, false) }
+        if !stale(snapshot).read() { return .None }
     }
 
     rt.rw_read_lock(rt.addr(c.h))
     let entries = c.table().get()
     let link = entries.get(key)
     let size = entries.len()
-    let result = if link.h == 0 { rt.Ptr<rt.Iface> {} } else { link.read() }
+    let result = if link.h == 0 { rt.Ptr<V> {} } else { link.read() }
     rt.rw_read_unlock(rt.addr(c.h))
     if rt.atomic_add_u32(rt.addr(c.h + 3), 1).to_i64() > size { c.refresh() }
-    if result.is_nil() { (rt.Iface {}, false) } else { (result.get(), true) }
+    if result.is_nil() { .None } else { .Some(result.get()) }
 }
 
 /// Recheck the key with exclusive access. Publish a fresh link for a
 /// newly inserted key, even when an older snapshot retains a tombstone.
-priv fn Cache.write(c: Cache, key: rt.Iface, value: rt.Iface, replace: bool) -> (rt.Iface, bool) needs { rt.Go } {
+priv fn Cache.write<K: rt.Key + std.Copy, V: std.Copy>(c: Cache<K, V>, key: K, value: V, replace: bool) -> (V, bool) needs { rt.Go } {
     rt.rw_lock(rt.addr(c.h))
     defer { rt.rw_unlock(rt.addr(c.h)) }
     let entries = c.table().get()
     if entries.is_nil() {
-        entries = rt.Map.make<rt.Iface, rt.shared.Link<rt.Iface>>(0)
+        entries = rt.Map.make<K, rt.shared.Link<V>>(0)
         c.table().set(entries)
     }
     let existing = entries.get(key)
@@ -97,7 +97,7 @@ priv fn Cache.write(c: Cache, key: rt.Iface, value: rt.Iface, replace: bool) -> 
     if existing.h != 0 {
         if replace { existing.set(rt.Ptr.new(value)) } else { result = existing.read().get() }
     } else {
-        let link = rt.shared.Link.empty<rt.Iface>()
+        let link = rt.shared.Link.empty<V>()
         link.set(rt.Ptr.new(value))
         entries.set(key, link)
         let snapshot = c.index().read()
@@ -106,30 +106,32 @@ priv fn Cache.write(c: Cache, key: rt.Iface, value: rt.Iface, replace: bool) -> 
     (result, existing.h != 0)
 }
 
-pub fn Cache.Store(c: Cache, key: rt.Iface, value: rt.Iface) needs { rt.Go } {
+pub fn Cache.Store<K: rt.Key + std.Copy, V: std.Copy>(c: Cache<K, V>, key: K, value: V) needs { rt.Go } {
     let _ = c.write(key, value, true)
 }
 
-pub fn Cache.LoadOrStore(c: Cache, key: rt.Iface, value: rt.Iface) -> (rt.Iface, bool) needs { rt.Go } {
-    let (previous, found) = c.Load(key)
-    if found { return (previous, true) }
+pub fn Cache.LoadOrStore<K: rt.Key + std.Copy, V: std.Copy>(c: Cache<K, V>, key: K, value: V) -> (V, bool) needs { rt.Go } {
+    if c.Load(key) is .Some(previous) { return (previous, true) }
     c.write(key, value, false)
 }
 
-pub fn Cache.LoadAndDelete(c: Cache, key: rt.Iface) -> (rt.Iface, bool) needs { rt.Go } {
+/// Takes the value of a key out of the cache.
+pub fn Cache.LoadAndDelete<K: rt.Key + std.Copy, V: std.Copy>(c: Cache<K, V>, key: K) -> Option<V> needs { rt.Go } {
     rt.rw_lock(rt.addr(c.h))
     defer { rt.rw_unlock(rt.addr(c.h)) }
     let entries = c.table().get()
     let link = entries.get(key)
-    let previous = rt.Iface {}
-    if link.h != 0 {
-        previous = link.take().get()
-        entries.delete(key)
-    }
-    (previous, link.h != 0)
+    if link.h == 0 { return .None }
+    let previous = link.take().get()
+    entries.delete(key)
+    .Some(previous)
 }
 
+/// The cache that a record holds in `field`.
+@inline(always)
+pub fn cache<Owner, K, V>(field: rt.Field<Owner, Storage<K, V>>, owner: u32) -> Cache<K, V> needs { rt.Go } { Cache<K, V> { h: field.embedded(owner) } }
+
 test "cache keeps its slots and alignment" {
-    assert std.mem.size_of<Storage>() == 32 && std.mem.align_of<Storage>() == 4
-    assert std.mem.size_of<Snapshot>() == 16 && std.mem.size_of<Cache>() == 4
+    assert std.mem.size_of<Storage<rt.Str, bool>>() == 32 && std.mem.align_of<Storage<rt.Str, bool>>() == 4
+    assert std.mem.size_of<Snapshot<rt.Str, bool>>() == 16 && std.mem.size_of<Cache<rt.Str, bool>>() == 4
 }

@@ -98,7 +98,7 @@ data class F(val x: Int) : Copied<Any>
 data class G(val x: String) : WithBody
 data class H(val x: Int) : Final()
 data class I(val x: String, val to: Of<Int>) : Of<Int> by to
-data class Fine<T : Int>(val x: T) : Of<T>
+data class Fine<T : CharSequence>(val x: T) : Of<T>
 fun main() {
     data class Local(val x: String) : Of<Int>
 }

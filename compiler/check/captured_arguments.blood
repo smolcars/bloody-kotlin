@@ -1,178 +1,183 @@
+/// Projected type arguments, the `out X` of a `Box<out X>`, that a call infers its type parameters from. K2 captures them: each one stands for a type of its own, of which only its bounds are known.
 namespace check
 
-// Captures of projected type arguments. As in K2, the T of an Array<T> that an Array<out X> is passed for is a type of its own, which only itself and Nothing are subtypes of.
-
-/// The receiver `extended` of a call of the generic extension `f` as f's receiver class, and whether its projected type arguments can be captured.
-///
-/// f's type parameters that out and star projections are for must appear in no parameter's type, which a capture couldn't take a value of (ResolvedCall<out D>.updateD(d: D)), and a star projection's must have no bound that the class's type parameter doesn't have (Optional<*>.getOrNull() needs
-/// T : Any, but the capture of KClass<*> is an Any). Those that in projections are for can be parameters' types, which take a value of the projection's type, but not in the result's. Array<out T>.copyOf(), KClass<out T>.cast(value) and, for a MutableMap<in K, in V>, set(key: K, value: V) can
-/// be captured, and so can a parameter of type T whose argument, which `is_nothing` tells, is Nothing.
-pub fn CheckerPtr.capturable(c: check.CheckerPtr, f: types.FunSymPtr, extended: types.Type, is_nothing: (i64) -> bool) -> (types.Type, bool) needs { arena.Memory } {
-    let declared = f.get().Recv.NonNull()
-    let receiver = extended.Flex().NonNull()
-    if declared.kind != .Class || declared.args.is_nil() { return (receiver, false) }
-    if receiver.kind != .Class || receiver.class != declared.class {
-        // destination[k] = v for a destination: M, M : MutableMap<in K, in V>.
-        let (super, is_found) = c.asSuper(receiver, declared.class)
-        if is_found { receiver = super }
-    }
-    if receiver.kind != .Class || receiver.args.is_nil() || receiver.args.Len() != declared.args.Len() { return (receiver, false) }
-    for i in 0..declared.args.Len() {
-        let held = receiver.args.Get(i)
-        let own = declared.args.Get(i).T
-        if held.variance == .Invariant || own.kind != .TypeParam { continue }
-        let p = own.Param()
-        if held.variance == .Star && !c.starWithin(receiver.class, i, p) || held.variance == .In && f.get().Ret.Has({ part => is_the_parameter(part, p) }) { return (receiver, false) }
-        for k in 0..f.get().Params.len() {
-            let t = f.get().Params.at(k).get().Type
-            if is_the_parameter(t, p) && (held.variance == .In || is_nothing(k)) { continue }
-            if t.Has({ part => is_the_parameter(part, p) }) { return (receiver, false) }
-        }
-    }
-    (receiver, true)
-}
-
+/// Whether `t` is the type parameter `p`
 priv fn is_the_parameter(t: types.Type, p: types.TypeParamSymPtr) -> bool needs { arena.Memory } { t.kind == .TypeParam && t.Param() == p }
 
-/// The type `t` with the projections' types in place of the captures of `capturedSubst`, as K2 approximates a captured type in a lambda's input types: T of it.checkType { } in a lambda that takes the capture is the projection's type, for checkType's CheckTypeInv<T>.() -> Unit.
-pub fn approxCaptures(t: types.Type) -> types.Type needs { arena.Memory } {
-    let bounds = arena.Table<types.TypeParamSymPtr, types.Arg> {}
-    let _ = t.Has({ part =>
-        if part.kind == .TypeParam && part.Param().get().Captured {
-            if bounds.is_nil() { bounds = arena.Table.new<types.TypeParamSymPtr, types.Arg>() }
-            bounds.set(part.Param(), types.Arg { T: part.Param().get().Bounds.at(0) })
-        }
-        false
-    })
-    if bounds.is_nil() { t } else { types.Subst_Apply(bounds, t) }
-}
+priv fn mentions_the_parameter(t: types.Type, p: types.TypeParamSymPtr) -> bool needs { arena.Memory } { t.Has({ part => is_the_parameter(part, p) }) }
 
-/// The type `known` that a parameter's type `p` was inferred as, with the projections of `argument` where `p` has a variable as an invariant type argument: an Array<out X> for an Array<T> is captured, so that it is an Array<out X>.
-pub fn captured(argument: types.Type, p: types.Type, known: types.Type) -> types.Type needs { arena.Memory } {
-    let held = argument.Flex().NonNull()
-    if known.kind != .Class || known.args.is_nil() || p.kind != .Class || p.args.is_nil() || held.kind != .Class || held.class != known.class || held.args.is_nil() { return known }
-    let n = known.args.Len()
-    if held.args.Len() != n || p.args.Len() != n { return known }
-    let args = types.ArgsPtr.List(known.args).duplicate()
-    let is_changed = false
-    for i in 0..n {
-        let written = p.args.Get(i)
-        if written.variance != .Invariant || written.T.kind != .TypeVar || held.args.Get(i).variance == .Invariant || args.at(i).variance != .Invariant { continue }
-        args.set(i, held.args.Get(i))
-        is_changed = true
-    }
-    if !is_changed { return known }
-    let t = types.GenericType(known.class, args)
-    if known.is_nullable { t.Nullable() } else { t }
-}
+/// Whether both types have type arguments for the same class
+priv fn has_same_arguments(a: types.Type, b: types.Type) -> bool needs { arena.Memory } { a.kind == .Class && b.kind == .Class && a.class == b.class && !a.args.is_nil() && !b.args.is_nil() && a.args.Len() == b.args.Len() }
 
-/// The type arguments `values`, in which the receiver's out projections that the function type `t` of a lambda's parameter mentions are captures, or nil if it mentions none.
+// Captures in the types of a receiver's lambda
+
+/// `sub` with captures in the places of the receiver's `out` arguments `recv` that `t` mentions, the type of the parameter that the lambda `a` is passed for. Nil if there are none.
 ///
-/// A capture is a type parameter without an owner bounded by the projection's type. It reads as that type. So x.foo { it } on an Inv<out CharSequence>, for foo(x: (E) -> E), returns the capture it takes, but x.foo { "" } returns a String where the capture is expected. A variable of a lambda's
-/// input types that a capture gives a lower bound takes the projection's type, see `approxCaptures`. Elsewhere an out position takes Nothing, see `Subst.ApplyIn`.
-pub fn capturedSubst(values: arena.Table<types.TypeParamSymPtr, types.Arg>, receiver: arena.Table<types.TypeParamSymPtr, types.Arg>, t: types.Type, argument: syntax.Node) -> arena.Table<types.TypeParamSymPtr, types.Arg> needs { arena.Memory } {
-    let result = arena.Table<types.TypeParamSymPtr, types.Arg> {}
-    if !(syntax.node(argument) is .Lambda(_)) || !t.NonNull().IsFunc() { return result }
-    let walk = receiver.walk()
-    while walk.next() is .Some((p, held)) {
-        if held.variance != .Out || held.T.HasVars() || !t.Has({ part => is_the_parameter(part, p) }) { continue }
-        if result.is_nil() { result = values.duplicate() }
-        // The capture of an out projection of an intersection, a G<out X & Z>'s, reads as the intersection itself.
-        if held.T.IsIntersection() {
-            result.set(p, types.Arg { T: held.T })
-            continue
-        }
-        let capture = types.TypeParamSymPtr.new_(types.TypeParamSym { Name: arena.Bytes.of("CapturedType(out ${held.T.String().to_str()})"), Bounds: arena.Row.of<types.Type>([held.T]), Captured: true })
-        result.set(p, types.Arg { T: types.ParamType(capture) })
+/// The capture is a type parameter that reads as the type of the projection, but only itself and Nothing are subtypes of it. So on an `Inv<out CharSequence>`, `x.foo { it }` for a `foo(x: (E) -> E)` returns the capture that it takes, and `x.foo { "" }` returns a String that is none. Elsewhere such a parameter takes Nothing (see `Subst_ApplyIn`).
+pub fn capturedSubst(sub: arena.Table<types.TypeParamSymPtr, types.Arg>, recv: arena.Table<types.TypeParamSymPtr, types.Arg>, t: types.Type, a: syntax.Node) -> arena.Table<types.TypeParamSymPtr, types.Arg> needs { arena.Memory } {
+    let captured = arena.Table<types.TypeParamSymPtr, types.Arg> {}
+    if !(syntax.node(a) is .Lambda(_)) || !t.NonNull().IsFunc() { return captured }
+    let walk = recv.walk()
+    while walk.next() is .Some((p, argument)) {
+        if argument.variance != .Out || argument.T.HasVars() || !mentions_the_parameter(t, p) { continue }
+        if captured.is_nil() { captured = sub.duplicate() }
+        // The capture of an `out X & Z` reads as the intersection itself.
+        captured.set(p, types.Arg { T: if argument.T.IsIntersection() { argument.T } else { capture_of(argument.T) } })
     }
-    result
+    captured
 }
 
-/// The type arguments `values` with a flexible X! for an explicit X?, where the Java parameter type `written` has the T! in a type like Listener<Box<T>>. A lambda still infers X? for its parameter, as does a T with an explicitly nullable bound or one that the receiver gives.
-pub fn javaCallArguments(written: types.Type, parameters: arena.Row<types.TypeParamSymPtr>, values: arena.Table<types.TypeParamSymPtr, types.Arg>) -> arena.Table<types.TypeParamSymPtr, types.Arg> needs { arena.Memory } {
-    let result = arena.Table<types.TypeParamSymPtr, types.Arg> {}
-    let _ = written.Has({ part =>
-        if part.kind != .TypeParam || !part.is_platform || !parameters.any_match({ p => p == part.Param() }) { return false }
-        let p = part.Param()
-        let value = values.get(p)
-        if p.get().JavaNullableBound || p.get().JavaNotNull || value.variance != .Invariant || !value.T.is_nullable || value.T.is_platform || value.T.kind == .Null || value.T.kind == .Nothing || value.T.IsParam() { return false }
-        if result.is_nil() { result = values.duplicate() }
-        result.set(p, types.Arg { T: value.T.Platform(), ..value })
+priv fn capture_of(t: types.Type) -> types.Type needs { arena.Memory } {
+    types.ParamType(types.TypeParamSymPtr.new_(types.TypeParamSym { Name: arena.Bytes.of("CapturedType(out ${t.String().to_str()})"), Bounds: arena.Row.of<types.Type>([t]), Captured: true }))
+}
+
+priv fn is_capture(t: types.Type) -> bool needs { arena.Memory } { t.kind == .TypeParam && t.Param().get().Captured }
+
+/// `t` with the types of the projections in the places of the captures of `capturedSubst`. K2 does so for a variable in the types that a lambda takes: the T of `it.checkType { }` in a lambda that takes a capture, whose own lambda is a `CheckTypeInv<T>.() -> Unit`.
+pub fn approxCaptures(t: types.Type) -> types.Type needs { arena.Memory } {
+    if !t.Has({ part => is_capture(part) }) { return t }
+    let projections = arena.Table.new<types.TypeParamSymPtr, types.Arg>()
+    let _ = t.Has({ part =>
+        if is_capture(part) { projections.set(part.Param(), types.Arg { T: part.Param().get().Bounds.at(0) }) }
         false
     })
-    if result.is_nil() { values } else { result }
+    types.Subst_Apply(projections, t)
+}
+
+// Receivers of generic extensions
+
+/// Whether the projected type arguments of `ext`, the receiver of a call of the generic extension `f`, can be captured, and `ext` as the class of `f`'s receiver. `nothing(j)` says whether the argument for parameter `j` is Nothing.
+///
+/// - The type parameter for an `out X` or a `*` isn't in the type of a parameter, as nothing but Nothing is of the captured type: `ResolvedCall<out D>.updateD(d: D)` can't be called, but `Array<out T>.copyOf()` can. It can be the type of a parameter itself if its argument is Nothing.
+/// - That for a `*` has no bound that the class doesn't have. `Optional<*>.getOrNull()` needs a `T : Any`, but the capture of a `KClass<*>` is an Any.
+/// - That for an `in X` is the type of parameters only, which take an X, and not in that of the result: `set(key: K, value: V)` of a `MutableMap<in K, in V>`.
+pub fn CheckerPtr.capturable(c: check.CheckerPtr, f: types.FunSymPtr, ext: types.Type, nothing: (i64) -> bool) -> (types.Type, bool) needs { arena.Memory } {
+    let declared = f.get().Recv.NonNull()
+    let given = ext.Flex().NonNull()
+    if declared.kind != .Class || declared.args.is_nil() { return (given, false) }
+    if given.kind != .Class || given.class != declared.class {
+        // The receiver can be an `M : MutableMap<in K, in V>`, as in `destination[k] = v`.
+        let (supertype, is_subtype) = c.asSuper(given, declared.class)
+        if is_subtype { given = supertype }
+    }
+    if given.kind != .Class || given.args.is_nil() || given.args.Len() != declared.args.Len() { return (given, false) }
+    for i in 0..declared.args.Len() {
+        let t = declared.args.Get(i).T
+        let projection = given.args.Get(i).variance
+        if projection == .Invariant || t.kind != .TypeParam { continue }
+        let p = t.Param()
+        if projection == .Star && !c.starWithin(given.class, i, p) || projection == .In && mentions_the_parameter(f.get().Ret, p) { return (given, false) }
+        for j in 0..f.get().Params.len() {
+            let parameter = f.get().Params.at(j).get().Type
+            let is_taken = is_the_parameter(parameter, p) && (projection == .In || nothing(j))
+            if !is_taken && mentions_the_parameter(parameter, p) { return (given, false) }
+        }
+    }
+    (given, true)
+}
+
+/// `final`, what the type `param` of a generic parameter is inferred as, with the projections of the argument's type `arg` where `param` has a variable: an `Array<out X>` for an `Array<T>` makes T a capture, so the parameter takes an `Array<out X>`.
+pub fn captured(arg: types.Type, param: types.Type, final: types.Type) -> types.Type needs { arena.Memory } {
+    let given = arg.Flex().NonNull()
+    let has_places = has_same_arguments(final, given) && param.kind == .Class && !param.args.is_nil() && param.args.Len() == final.args.Len()
+    if !has_places { return final }
+    let arguments = final.args.get().List.duplicate()
+    let is_changed = false
+    for i in 0..arguments.len() {
+        let (declared, argument) = (param.args.Get(i), given.args.Get(i))
+        if declared.variance == .Invariant && declared.T.kind == .TypeVar && argument.variance != .Invariant && arguments.at(i).variance == .Invariant {
+            arguments.set(i, argument)
+            is_changed = true
+        }
+    }
+    if !is_changed { return final }
+    let t = types.GenericType(final.class, arguments)
+    if final.is_nullable { t.Nullable() } else { t }
 }
 
 // Captures that exclude each other
 
-/// How the arguments so far use a variable.
+/// What the arguments so far say of a variable, in `CaptureUse.kinds`: it's equal to a capture, or it's above one or another type.
+priv const EQUAL_USE: u8 = 1
+priv const ABOVE: u8 = 2
+
+/// What an argument says of a variable
 @derive(Copy)
-struct CaptureUse {
-    /// Whether it is the capture of `projection`, for the T of a MutableList<T>
-    is_capture: bool = false
-    projection: types.Arg = types.Arg {}
-    /// Whether it is above an argument's type, for the T of a List<T>
-    is_above: bool = false
+priv struct ArgumentUse {
+    v: types.TypeParamSymPtr
+    kind: u8
+    argument: types.Arg
 }
 
-/// The type expected of an argument whose capture excludes another.
-@derive(Copy)
-struct SecondCapture {
-    /// With the captures as K2 writes them
-    shown: arena.Bytes
-    /// The variable, if the argument's own captures exclude each other, as Map<*, *>'s for Map<T, T>, or nil. K2 can't infer it then.
-    variable: types.TypeParamSymPtr
-}
+/// Whether `declared`, an argument of a parameter's type, is just a variable, without a projection or an `& Any`
+priv fn is_open(declared: types.Arg) -> bool { declared.variance == .Invariant && declared.T.kind == .TypeVar && !declared.T.is_not_null }
 
-/// Finds that an argument of type `argument`, for a parameter of type `p` that is a `want` once inferred, conflicts with a capture, as K2 does. A projected argument for a variable in an invariant position of `p` makes the variable equal to the capture, which no other capture and no type but Nothing can
-/// be equal to or a subtype of, whether of an earlier argument, of `uses`, or of this one: T of cp(a: MutableList<T>, b: MutableList<T>) for two MutableList<out Number>s, even of the same value, T of foo(m: Map<T, T>) for a Map<*, *>, whose value's capture is below T, and T of
-/// one(a: MutableList<T>, b: List<T>) for a MutableList<out Number> and a List<Int>. Adds the argument's uses to `uses`.
-fn second_capture(argument: types.Type, p: types.Type, want: types.Type, uses: arena.Table<types.TypeParamSymPtr, CaptureUse>) -> Option<SecondCapture> needs { arena.Memory } {
-    let held = argument.Flex().NonNull()
-    if p.kind != .Class || p.args.is_nil() || held.kind != .Class || held.class != p.class || held.args.is_nil() || held.args.Len() != p.args.Len() { return .None }
-    let earlier = uses.duplicate()
-    let is_second = false
-    let own = types.TypeParamSymPtr {}
-    for i in 0..p.args.Len() {
-        let v = invariant_variable(p.args.Get(i))
-        if v.is_nil() { continue }
-        let projection = held.args.Get(i)
-        let is_capture = false
-        match types.declaredVar(p.class, i) {
+/// What the type arguments of `given` say of the variables in those of the parameter's type `param`
+priv fn variable_uses(given: types.Type, param: types.Type) -> Vec<ArgumentUse> needs { arena.Memory } {
+    let uses: Vec<ArgumentUse> = []
+    for i in 0..param.args.Len() {
+        let (declared, argument) = (param.args.Get(i), given.args.Get(i))
+        if !is_open(declared) { continue }
+        let kind = match types.declaredVar(param.class, i) {
+            .Out => {
+                let is_unknown = argument.variance == .Invariant && (argument.T.kind == .Nothing || argument.T.HasVars() || argument.T.HasParams())
+                if argument.variance == .In || is_unknown { continue }
+                ABOVE
+            }
             .In => { continue }
-            .Out => { if projection.variance == .In || projection.variance == .Invariant && (projection.T.kind == .Nothing || projection.T.HasVars() || projection.T.HasParams()) { continue } }
             _ => {
-                if projection.variance == .Invariant { continue }
-                is_capture = true
+                if argument.variance == .Invariant { continue }
+                EQUAL_USE
             }
         }
-        let used = uses.get(v)
-        if used.is_capture || used.is_above && is_capture {
-            is_second = true
-            if !earlier.has(v) { own = v }
-        }
-        if !is_capture {
-            uses.set(v, CaptureUse { is_above: true, ..used })
-        } else if !used.is_capture {
-            uses.set(v, CaptureUse { is_capture: true, projection: projection, is_above: used.is_above })
-        }
+        uses.push(ArgumentUse { v: declared.T.Param(), kind: kind, argument: argument })
     }
-    if !is_second { return .None }
-    // A capture of the argument's own where it has one, or else the variable's.
-    let shown = arena.Row<arena.Bytes> {}
-    for i in 0..held.args.Len() {
-        let projection = held.args.Get(i)
-        let v = invariant_variable(p.args.Get(i))
-        let capture = if v.is_nil() || projection.variance != .Invariant { projection } else { uses.get(v).projection }
-        let is_captured = !v.is_nil() && (projection.variance != .Invariant || uses.get(v).is_capture)
-        shown.push(if is_captured { arena.Bytes.of("CapturedType(${capture.String().to_str()})") } else { projection.String() })
-    }
-    let mark = if want.is_nullable { "?" } else { "" }
-    .Some(SecondCapture { shown: arena.Bytes.of("${types.ClassSymPtr.DisplayName(held.class).to_str()}<${arena.Bytes.join(shown, arena.text(", ")).to_str()}>${mark}"), variable: own })
+    uses
 }
 
-/// The variable that a type argument is, or nil.
-priv fn invariant_variable(argument: types.Arg) -> types.TypeParamSymPtr needs { arena.Memory } { if argument.variance == .Invariant && argument.T.kind == .TypeVar && !argument.T.is_not_null { argument.T.Param() } else { types.TypeParamSymPtr {} } }
+/// Whether the argument type `arg` for a parameter of the type `param`, which is a `want` once it's inferred, has a capture that conflicts with another one. K2 makes the variable in an invariant place equal to the capture of a projection there. Only the capture itself is equal to it, and only it and Nothing are subtypes of it:
+/// - two `MutableList<out Number>`s for `cp(a: MutableList<T>, b: MutableList<T>)`, even of the same value,
+/// - a `Map<*, *>` for `foo(m: Map<T, T>)`, where the capture for the value is below T,
+/// - a `MutableList<out Number>` and a `List<Int>` for `one(a: MutableList<T>, b: List<T>)`.
+///
+/// `capts` has what the arguments before say of the variables, and gets what this one does. Returns the expected type, with the captures as K2 writes them, the last variable that conflicts though no argument before mentions it, which K2 can't infer then, or nil, and whether there is a conflict.
+pub fn secondCapture(arg: types.Type, param: types.Type, want: types.Type, capts: arena.Table<types.TypeParamSymPtr, check.CaptureUsePtr>) -> (arena.Bytes, types.TypeParamSymPtr, bool) needs { arena.Memory } {
+    let none = (arena.Bytes {}, types.TypeParamSymPtr {}, false)
+    let given = arg.Flex().NonNull()
+    if !has_same_arguments(param, given) { return none }
+    let uses = variable_uses(given, param)
+    let used_before = arena.Table.new<types.TypeParamSymPtr, bool>()
+    for u in uses { if capts.has(u.v) { used_before.set(u.v, true) } }
+    let has_conflict = false
+    let own = types.TypeParamSymPtr {}
+    for u in uses {
+        if !capts.has(u.v) { capts.set(u.v, check.CaptureUsePtr.new_(check.CaptureUse {})) }
+        let noted = capts.get(u.v)
+        let known = noted.get().kinds
+        if known != 0 && (known | u.kind) & EQUAL_USE != 0 {
+            has_conflict = true
+            if !used_before.has(u.v) { own = u.v }
+        }
+        if u.kind == EQUAL_USE && known & EQUAL_USE == 0 { noted.set_capt(u.argument) }
+        noted.set_kinds(known | u.kind)
+    }
+    if has_conflict { (expected_captures(given, param, want.is_nullable, capts), own, true) } else { none }
+}
 
-/// Whether `t` has an in projection among its own type arguments.
-fn has_in_argument(t: types.Type) -> bool needs { arena.Memory } { !t.args.is_nil() && types.ArgsPtr.List(t.args).any_match({ argument => argument.variance == .In }) }
+/// The type `given` with the captures that `param` expects: that of the argument itself if it has one, or else that of the variable
+priv fn expected_captures(given: types.Type, param: types.Type, is_nullable: bool, capts: arena.Table<types.TypeParamSymPtr, check.CaptureUsePtr>) -> arena.Bytes needs { arena.Memory } {
+    let shown: Vec<str> = []
+    for i in 0..given.args.Len() {
+        let (declared, argument) = (param.args.Get(i), given.args.Get(i))
+        let captured = if !is_open(declared) { types.Arg {} } else if argument.variance != .Invariant { argument } else { capture_noted(capts, declared.T.Param()) }
+        shown.push(if captured.variance == .Invariant { argument.String().to_str() } else { "CapturedType(${captured.String().to_str()})" })
+    }
+    let name = "${given.class.DisplayName().to_str()}<${std.text.join(shown, ", ")}>"
+    arena.Bytes.of(if is_nullable { "$name?" } else { name })
+}
+
+/// The projection whose capture is equal to the variable `v`, or an invariant argument
+priv fn capture_noted(capts: arena.Table<types.TypeParamSymPtr, check.CaptureUsePtr>, v: types.TypeParamSymPtr) -> types.Arg needs { arena.Memory } {
+    let noted = capts.get(v)
+    if noted.is_nil() || noted.get().kinds & EQUAL_USE == 0 { types.Arg {} } else { noted.get().capt }
+}

@@ -7,8 +7,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from classfile import ClassFile, SourceMap
-from compare_programs import (ABOUT_OPTIONS, Checker, Compiled, Diagnostic, class_problems, compare_errors, compare_function_keys, compare_output, compare_shapes,
+from classfile import ClassFile, SourceMap, class_problems
+from compare_programs import (ABOUT_OPTIONS, Checker, Compiled, Diagnostic, compare_errors, compare_function_keys, compare_output, compare_shapes,
                               entries, function_keys, marks)
 
 JAVA = """class A {
@@ -135,6 +135,7 @@ class Classes(unittest.TestCase):
     def test_line_numbers(self):
         self.assertEqual(class_problems(class_with(b"\xb1")), ["A.f()V has no line numbers"])
         self.assertEqual(class_problems(class_with(b"\xb1", name=b"A$$inlined$sort$1")), [])
+        self.assertEqual(class_problems(class_with(b"\xb1", name=b"ComposableSingletons$AKt")), ["ComposableSingletons$AKt.f()V has no line numbers"])
         self.assertEqual(class_problems(class_with(b"\xb1", lines((1, 5)))), ["A.f()V: line 5 starts at 1, and the code has 1 bytes"])
         self.assertEqual(class_problems(class_with(b"\xb1", lines((0, 0)))), ["A.f()V: line 0 starts at 0, and the code has 1 bytes"])
         smap = SMAP.encode()

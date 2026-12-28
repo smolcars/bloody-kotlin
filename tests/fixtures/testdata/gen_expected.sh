@@ -15,26 +15,26 @@
 # tests.
 #
 # And it regenerates testdata/klib/X.out for each kotlinc library test X/,
-# whose library kc inlines from kotlinc's classes (TestKotlincLibrary), and
+# whose library kc inlines from kotlinc's classes (compare_programs.py), and
 # whose Java sources javac compiles:
 # both are compiled with the flags of the first line of the library's
 # first file, "// kotlinc: <flags>"; a use/ directory is compiled by
 # kotlinc against the app's classes, and run after it. Arguments klib/X
 # select them.
 #
-# And testdata/parcelize.out (TestParcelize): javac compiles parcelize/java/,
+# And testdata/parcelize.out: javac compiles parcelize/java/,
 # and kotlinc, with its parcelize plugin, the library, parcelize/lib/, the
 # program, parcelize/app/, against it, and parcelize/use/ against the
 # program, which runs after it. The argument parcelize selects it.
 #
-# And testdata/serialization.out (TestSerialization): kotlinc, with its
+# And testdata/serialization.out: kotlinc, with its
 # kotlinx.serialization plugin, and javac compile serialization/lib/, then
 # serialization/app/ against it, and serialization/use/ against the app,
 # which runs after it. The runtime is kotlinx.serialization 1.9.0's core
 # and JSON jars, from Gradle's cache or $KC_SERIALIZATION_CP. The
 # argument serialization selects it.
 #
-# And testdata/compose.out (TestCompose): javac compiles compose/java/,
+# And testdata/compose.out: javac compiles compose/java/,
 # stubs of the Android classes that the Compose runtime uses, and kotlinc,
 # with its Compose plugin, compose/lib/, then compose/app/ against it, and
 # compose/use/ against the app, which runs. The runtime is Compose's
@@ -43,13 +43,13 @@
 # 1.5.0 and kotlinx.coroutines 1.8.1, or $KC_COMPOSE_CP. The argument
 # compose selects it.
 #
-# And testdata/metro.out (TestMetro): kotlinc, with the Metro compiler
+# And testdata/metro.out: kotlinc, with the Metro compiler
 # plugin 1.6.0, compiles metro/lib/, then metro/mid/ against it and
 # metro/app/ against both, and the program runs. The runtime is Metro's
 # runtime-jvm 1.6.0 and the plugin its compiler jar, from Gradle's cache,
 # or $KC_METRO_CP and $KC_METRO_PLUGIN. The argument metro selects it.
 #
-# And testdata/metro-interop.out (TestMetroInterop): kotlinc, with the
+# And testdata/metro-interop.out: kotlinc, with the
 # same Metro and its option interop-include-dagger-annotations=true,
 # compiles metro-interop/lib/, then metro-interop/app/ against it, and the
 # program runs. The class path adds javax.inject 1, jakarta.inject-api
@@ -57,7 +57,7 @@
 # interop-dagger 1.6.0, from Gradle's cache, or $KC_METRO_INTEROP_CP, the
 # jars separated by colons. The argument metro-interop selects it.
 #
-# And testdata/javasrc.out (TestJavaSources): kotlinc compiles javasrc/,
+# And testdata/javasrc.out: kotlinc compiles javasrc/,
 # Kotlin and Java sources that use each other, and javac then its Java
 # against kotlinc's classes. The argument javasrc selects it.
 set -eu
@@ -131,7 +131,7 @@ for f in "$@"; do
 	case $base in
 	stdlibCoroutines*) cp=$kotlinx ;;
 	esac
-	# The kotlin command adds kotlin-reflect, which TestRun only puts on
+	# The kotlin command adds kotlin-reflect, which compare_programs.py only puts on
 	# the class path of stdlibReflect* programs.
 	reflect=-no-reflect
 	case $(basename "$name") in
@@ -156,7 +156,7 @@ for f in "$@"; do
 	echo "wrote $name.out"
 	# A program whose output differs at JVM target 17 (indy string
 	# concatenation reads its arguments last) keeps that output in
-	# X.jvm17.out, which TestRun reads under KC_TEST_JVM_TARGET=17.
+	# X.jvm17.out, which compare_programs.py compares with too.
 	if [ -f "$name.jvm17.out" ]; then
 		rm -rf "$out"
 		# shellcheck disable=SC2086 # flags and srcs are words

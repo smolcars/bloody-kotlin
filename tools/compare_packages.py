@@ -17,34 +17,10 @@ from apps.artifacts import ROOT, VERIFIER, digest, verified_origin, workspace
 BASELINE = ROOT / "tests/baseline"
 FIXTURES = ROOT / "tests/fixtures"
 
-# Heavy driver tests whose subtests invoke kotlinc/JVM. An odd shard count for
-# TestRun balances alternating withLib=false/true pairs across shards.
-_MIN_SHARDS = {
-    ("internal/driver", "TestRun"): 21,
-    ("internal/driver", "TestKotlincLibrary"): 8,
-    ("internal/driver", "TestJavaNullabilityWarnings"): 6,
-    ("internal/driver", "TestCompose"): 6,
-    ("internal/driver", "TestLibrary"): 6,
-    ("internal/driver", "TestSerialization"): 4,
-}
-_ODD_SHARD_TESTS = frozenset({("internal/driver", "TestRun")})
+# Heavy driver tests whose subtests invoke kotlinc/JVM.
 _DRIVER_SHARD_WEIGHTS = {
-    "TestRun": 185,
-    "TestErrors": 36,
-    "TestProgramsWithExtraWarnings": 34,
-    "TestKotlincLibrary": 32,
-    "TestJavaNullabilityWarnings": 26,
-    "TestProgramsWithoutJDK": 24,
-    "TestLibrary": 22,
-    "TestCompose": 16,
-    "TestSerialization": 12,
-    "TestMetro": 10,
-    "TestErrorsWithLibrary": 9,
-    "TestErrorsWithoutJDK": 8,
-    "TestLibraryErrors": 8,
     "TestJavaInteropResolution": 8,
     "TestRecoveredErrorNames": 7,
-    "TestParcelize": 7,
 }
 
 
@@ -156,7 +132,7 @@ def compare(package, expected, actual):
     print(f"{package}  {counts['pass']} passed, {counts['skip']} skipped", flush=True)
 
 
-def plan_tests(expected, listed, package=None):
+def plan_tests(expected, listed):
     """Run every top-level test in a fresh process and bound large corpus runs."""
     counts = Counter(case.partition("/")[0] for case in expected)
     if sorted(listed) != sorted(counts):
@@ -169,14 +145,7 @@ def plan_tests(expected, listed, package=None):
     plan = []
     for name in listed:
         # Up to 80 outcomes per process kept the largest driver suite near 1 GiB.
-        shards = (counts[name] + 79) // 80
-        if package is not None:
-            key = (package, name)
-            target = max(shards, _MIN_SHARDS.get(key, 1))
-            if key in _ODD_SHARD_TESTS and target > 1 and target % 2 == 0:
-                target += 1
-            shards = min(target, max(1, len(direct_subs.get(name, ()))))
-        plan.append((name, shards))
+        plan.append((name, min((counts[name] + 79) // 80, max(1, len(direct_subs.get(name, ()))))))
     return plan
 
 
@@ -232,7 +201,7 @@ def _select_plan(plan, only_tests, package):
 def run_tests(binary, directory, env, expected, jobs=1, only_tests=None):
     listed = _run_shard(binary, directory, env, "list", "0/1")
     package = env.get("TEST_PACKAGE")
-    plan = _select_plan(plan_tests(expected, listed, package=package), only_tests, package)
+    plan = _select_plan(plan_tests(expected, listed), only_tests, package)
     counts = Counter(case.partition("/")[0] for case in expected)
     shard_counts = dict(plan)
     tasks = []
@@ -359,7 +328,7 @@ def run_packages(binary, root, env, selected, expected, interop, jobs=4, test_fi
                 package = list_futures[fut]
                 exp = interop if package == "interop" else expected[package]
                 only = test_filters.get(package)
-                plan = _select_plan(plan_tests(exp, fut.result(), package=package), only, package)
+                plan = _select_plan(plan_tests(exp, fut.result()), only, package)
                 plans[package] = plan
                 shard_counts[package] = dict(plan)
                 targets[package] = _filter_expected(exp, only)
@@ -479,12 +448,8 @@ def main():
         "TestInspection": "pass",
         "TestWalkAndCopy": "pass",
     }
-    for name in ("TestErrorsWithLibrary", "TestErrorsWithoutJDK", "TestProgramsWithoutJDK",
-                 "TestProgramsWithExtraWarnings", "TestBracketedAnnotationErrorNames",
-                 "TestWarningsBesideSyntaxErrors", "TestJavaMembersOfMissingTypes",
-                 "TestRun/stdlibExpectActualKinds/stdlib"):
+    for name in ("TestBracketedAnnotationErrorNames", "TestWarningsBesideSyntaxErrors", "TestJavaMembersOfMissingTypes"):
         expected["internal/driver"][name] = "pass"
-    expected["internal/driver"]["TestRun/stdlibExpectActualKinds"] = "skip"
     interop = package_results((BASELINE / "interop.tsv").read_text().splitlines())["interop"]
     selected = args.packages or ["interop", *sorted(expected)]
     for package in selected:

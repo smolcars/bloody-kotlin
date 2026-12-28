@@ -1,5 +1,5 @@
 // A safe call on a value that is smart cast still has the members that the type of the cast inherits, and the private ones of a class that is
-// a part of that type itself. `b?.v` is smart cast as `b.v` is.
+// a part of that type itself. Without those it has the public ones of another part. `b?.v` is smart cast as `b.v` is.
 interface Plain
 interface I { fun mark() = "mark" }
 class Box(val v: A)
@@ -42,6 +42,26 @@ class Both : Lower(), Sub
 open class LowerIn : Outer.In()
 class LowerOuter : LowerIn(), Outer
 
+interface Mark { val p: Int get() = 2; fun q() = 2 }
+open class Hiding {
+    private val p = 1
+    private fun q() = 1
+    fun <T> markLast(t: T): Any where T : Hiding, T : Mark = if (t is Below) listOf(t?.p, t?.q()) else 0
+    fun <T> markFirst(t: T): Any where T : Mark, T : Hiding = if (t is Below) listOf(t?.p, t?.q()) else 0
+}
+open class Below : Hiding()
+class Marked : Below(), Mark
+interface Other { fun secret() = "o"; val hidden get() = "p" }
+interface Around {
+    private fun secret() = "s"
+    private val hidden get() = "h"
+    fun <T> otherLast(t: T): Any where T : Within, T : Around, T : Other = t.secret() + t.hidden
+    fun <T> otherFirst(t: T): Any where T : Other, T : Within, T : Around = t.secret() + t.hidden
+    fun <T> otherOnly(t: T): Any where T : Within, T : Other = t.secret() + t.hidden
+}
+interface Within : Around
+class All : Within, Other
+
 fun chain(b: Box?): Any? = if (b?.v is B) listOf(b?.v?.only(), b?.v?.also) else 0
 fun chainOfCast(b: Box?): Any? = if (b?.v is B) b?.v?.only() else b?.v?.hashCode()?.let { "other" }
 
@@ -51,4 +71,5 @@ fun main() {
     println(listOf(b.inheritedOfParameter(b), b.inherited(b), b.ofThis(), b.receiverOf(b), b.withoutCast()))
     println(listOf(Both().first(Both()), Both().firstWithoutCast(Both()), LowerIn().outerFirst(LowerOuter()), LowerIn().outerLast(LowerOuter())))
     println(listOf(chain(Box(b)), chain(Box(A())), chain(null), chainOfCast(Box(b)), chainOfCast(Box(A())), chainOfCast(null)))
+    println(listOf(Marked().markLast(Marked()), Marked().markFirst(Marked()), All().otherLast(All()), All().otherFirst(All()), All().otherOnly(All())))
 }

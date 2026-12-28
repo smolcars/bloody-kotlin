@@ -71,8 +71,8 @@ this order:
    order of its own.
 5. [ ] **Package-by-package rewrite**, from the leaves up.
 6. [ ] **Go's runtime.** The garbage collector is gone: the server restarts
-   instead. Channels, timers and most deferred calls are gone too. Frames and
-   threads are next. What is left of the heap becomes a small typed arena.
+   instead. Channels, timers, stack frames and most deferred calls are gone too.
+   Threads are next. What is left of the heap becomes a small typed arena.
 
 All of this is approved. Fixes for plugins and apps, the installer and a first
 release wait until it is done.
@@ -436,6 +436,8 @@ that returns one. None has a fix planned yet.
 - `KG<Long>.KIn.Inner` in a Java source, for a Kotlin `inner class KIn :
   Outer<T>()` in `KG<T>`: ours doesn't find the type, so any use of it is
   accepted.
+- `fun B.local() {}` in a function, called as `with("K") { local() }` without a `B`:
+  "operand stack underflow" in code generation instead of an error at the call.
 
 **Slow**
 
@@ -478,6 +480,9 @@ that returns one. None has a fix planned yet.
 
 **Refused, but valid**
 
+- `::late.isInitialized` in an `init` block, for a `private lateinit var late` in a
+  `companion { }` block of the class, with `-Xcompanion-blocks`: the compiler ends
+  with an internal error.
 - Metro: a graph `G` in the default package beside a library's class `Impl`. Ours takes
   the generated `G.Impl` for it.
 - `class C : A, B` with `interface B : A`, if `B` overrides `val x` with a body and

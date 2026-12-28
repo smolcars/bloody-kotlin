@@ -34,8 +34,40 @@ fun skipped(start: E, other: E?, c: Boolean): String {
     other ?: print("none ")
     return when (e) { E.Y -> "y"; E.Z -> "z" }
 }
+fun several(s: S): String {
+    if (s is B) return "b"
+    when (s) { is A, is B -> print("a or b: "); else -> print("c: ") }
+    return when (s) { is A -> "a"; is C -> "c" }
+}
+sealed interface I
+enum class One : I { X }
+enum class Two : I { X }
+fun two(i: I, c: Boolean): String {
+    if (i == One.X) return "one"
+    if (c) print("yes ")
+    return when (i) { Two.X -> "two" }
+}
+fun other(start: E): String {
+    val e = start
+    if (e != E.X) print("not x ") else return "x"
+    return when (e) { E.Y -> "y"; E.Z -> "z" }
+}
+fun count(n: Int?): Int {
+    var i = n
+    if (i != null && i++ < 5) return i + 1
+    return -1
+}
+fun assigned(start: String?, c: Boolean): Int {
+    var x = start
+    if (x != null && (if (c) { x = "abc"; true } else false)) return x.length
+    return -1
+}
 fun main() {
     for (e in E.entries) for (c in listOf(true, false)) println(again(e, c) + " " + skipped(e, if (c) e else null, c))
     for (e in E.entries) println(cast(e))
     for (s in listOf(A(), B(), C())) println(branch(s, true) + branch(s, false))
+    for (s in listOf(A(), B(), C())) println(several(s))
+    for (c in listOf(true, false)) println(two(One.X, c) + " " + two(Two.X, c) + " " + assigned("a", c) + " " + assigned(null, c))
+    for (e in E.entries) println(other(e))
+    for (n in listOf(null, 1, 7)) println(count(n))
 }

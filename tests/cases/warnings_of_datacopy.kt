@@ -70,4 +70,4 @@ data class PublicExposed public constructor(val x: Int)
 @ConsistentCopyVisibility
 data class QuietConsistent(val x: Int)
 // NAMES:
-// OTHER COLUMNS: Main.kt:51:16
+// OTHER COLUMNS: Main.kt:51:15

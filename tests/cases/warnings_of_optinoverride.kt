@@ -65,4 +65,3 @@ class DerivedG : Base() {
     override fun bar() {}
 }
 // NAMES:
-// OTHER COLUMNS: Main.kt:27:14 Main.kt:32:14 Main.kt:59:14 Main.kt:60:14

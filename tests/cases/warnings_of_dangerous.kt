@@ -37,4 +37,4 @@ interface I { fun <`U?`> u() } // DANGEROUS_CHARACTERS
 @Suppress("DANGEROUS_CHARACTERS")
 fun `quiet?`() {}
 // NAMES:
-// OTHER COLUMNS: Main.kt:14:1 Main.kt:20:12
+// OTHER COLUMNS: Main.kt:20:12

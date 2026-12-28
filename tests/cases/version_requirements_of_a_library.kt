@@ -1,7 +1,6 @@
 // LIBRARY OPTIONS: -Xallow-kotlin-package
 // NAMES:
 // OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
-// OTHER COLUMNS: Main.kt:6:11
 // FILE: lib/lib.kt
 @file:Suppress("INVISIBLE_REFERENCE", "INVISIBLE_MEMBER")
 package lib

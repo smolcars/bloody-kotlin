@@ -32,4 +32,4 @@ fun notNothing(a: String?, b: String?) {
     }
 }
 // NAMES:
-// OTHER COLUMNS: Main.kt:16:26 Main.kt:31:11
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place

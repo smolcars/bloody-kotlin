@@ -21,8 +21,6 @@ annotation class B(val s: String)
 fun f() {}
 // CASE: 4 @Missing(
 // NAMES:
-// ONLY OURS: Main.kt:1:1: UNRESOLVED_REFERENCE
-// ONLY JETBRAINS: Main.kt:1:2: UNRESOLVED_REFERENCE
 // ONLY JETBRAINS: Main.kt:2:5: UNRESOLVED_REFERENCE
 @Missing(
     __,
@@ -31,8 +29,6 @@ fun f() {}
 fun f() {}
 // CASE: 5 @Missing(
 // NAMES:
-// ONLY OURS: Main.kt:1:1: UNRESOLVED_REFERENCE
-// ONLY JETBRAINS: Main.kt:1:2: UNRESOLVED_REFERENCE
 // ONLY JETBRAINS: Main.kt:2:5: UNRESOLVED_REFERENCE
 @Missing(
     E<Int>.X, ::class
@@ -40,8 +36,6 @@ fun f() {}
 fun f() {}
 // CASE: 6 @Missing(
 // NAMES:
-// ONLY OURS: Main.kt:1:1: UNRESOLVED_REFERENCE
-// ONLY JETBRAINS: Main.kt:1:2: UNRESOLVED_REFERENCE
 // ONLY JETBRAINS: Main.kt:2:5: UNRESOLVED_REFERENCE
 @Missing(
     __, ::class

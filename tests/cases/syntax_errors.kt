@@ -326,7 +326,7 @@ fun main() {
 }
 // CASE: 63 fun main() {
 // NAMES:
-// ONLY OURS: Main.kt:2:10: NESTED_CLASS_NOT_ALLOWED
+// ONLY OURS: Main.kt:2:5: NESTED_CLASS_NOT_ALLOWED
 fun main() {
     enum class
 }

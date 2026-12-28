@@ -56,4 +56,3 @@ open class Two
 @OptIn(M::class)
 class D6 : Two() // OPT_IN_TO_INHERITANCE
 // NAMES:
-// OTHER COLUMNS: Main.kt:17:12 Main.kt:19:22 Main.kt:21:27 Main.kt:23:14 Main.kt:29:10 Main.kt:31:19 Main.kt:35:18

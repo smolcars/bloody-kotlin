@@ -164,7 +164,6 @@ fun test() {
 }
 // CASE: targets that don't resolve
 // NAMES:
-// OTHER COLUMNS: Main.kt:6:10
 @Target(AnnotationTarget.EXPRESSION)
 @Retention(AnnotationRetention.SOURCE)
 annotation class M
@@ -237,7 +236,6 @@ fun test(): String {
 }
 // CASE: this in a default value
 // NAMES:
-// OTHER COLUMNS: Main.kt:5:34
 annotation class Baz(
     val c: IntArray = [this],
     val d: Int = this,
@@ -525,6 +523,7 @@ fun usage(y: Int) {
 }
 // CASE: each rule of a supertype list on its own
 // NAMES:
+// OTHER COLUMNS: Main.kt:7:15
 open class C2
 open class C3
 interface T1
@@ -603,7 +602,6 @@ class Outer {
 }
 // CASE: annotation parameters' default values of another type that aren't constant
 // NAMES:
-// OTHER COLUMNS: Main.kt:4:35
 fun skip() {}
 fun s(): String = ""
 annotation class A1(val e: Int = [{}])
@@ -820,7 +818,6 @@ fun <T> f() = T::class
 private val <T> List<T>.p get() = T::class
 // CASE: actual typealias right sides
 // NAMES: -Xmulti-platform
-// OTHER COLUMNS: Main.kt:10:8 Main.kt:11:8 Main.kt:12:8 Main.kt:13:8 Main.kt:14:8 Main.kt:15:8 Main.kt:16:8 Main.kt:17:8 Main.kt:18:8 Main.kt:19:8 Main.kt:20:8 Main.kt:21:8 Main.kt:6:8 Main.kt:7:8 Main.kt:8:8 Main.kt:9:8
 // OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 class A<T : A<T>>
 class B<T>

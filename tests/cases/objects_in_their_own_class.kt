@@ -59,7 +59,6 @@ fun main() {}
 
 // CASE: object expressions that inherit what they can't
 // NAMES:
-// OTHER COLUMNS: Main.kt:10:66 Main.kt:5:37 Main.kt:6:5 Main.kt:7:52 Main.kt:8:58
 interface I { fun f(): Int = 1; val p: Int get() = 1; fun d() = 1 }
 abstract class A {
     abstract fun a(): Int
@@ -75,7 +74,6 @@ fun main() {}
 
 // CASE: inherited properties of different types with several implementations
 // NAMES:
-// OTHER COLUMNS: Main.kt:14:1
 interface I { val p: Int get() = 1 }
 interface J { val p: String get() = "" }
 interface K { val p: Any get() = 1 }
@@ -237,7 +235,7 @@ fun main() {
 
 // CASE: overrides in the lambda of a builder that don't fit
 // NAMES:
-// OTHER COLUMNS: Main.kt:10:41 Main.kt:15:34 Main.kt:26:37 Main.kt:5:41
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 interface Src { fun get(): List<Int> }
 interface Sup { val x: List<String>; fun g(x: Int): Any }
 fun g() {

@@ -50,4 +50,3 @@ fun arrays(c: Any?, u: UIntArray, v: UIntArray, l: LongArray) {
     l == l // ARRAY_EQUALITY_OPERATOR_CAN_BE_REPLACED_WITH_CONTENT_EQUALS RETURN_VALUE_NOT_USED
 }
 // NAMES:
-// OTHER COLUMNS: Main.kt:40:41 Main.kt:45:5 Main.kt:46:5 Main.kt:47:5 Main.kt:50:5

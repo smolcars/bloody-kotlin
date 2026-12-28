@@ -1,7 +1,6 @@
 // CASE: useless cast of uninferred receivers call
 // NAMES:
 // ONLY OURS: Main.kt:2:28: warning: USELESS_CAST
-// OTHER COLUMNS: Main.kt:2:16
 fun <T> foo2(): T = TODO()
 val test = foo2().plus("") as String
 // CASE: cast in an argument of a call on a nested implicit receiver

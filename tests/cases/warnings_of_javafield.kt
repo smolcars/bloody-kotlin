@@ -30,4 +30,3 @@ class NotJava {
     val modCount = 0
 }
 // NAMES:
-// OTHER COLUMNS: Main.kt:17:10 Main.kt:21:14 Main.kt:5:5 Main.kt:9:13

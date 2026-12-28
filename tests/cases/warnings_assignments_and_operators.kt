@@ -17,7 +17,6 @@ class B {
 }
 // CASE: safe assignment: no senseless comparison
 // NAMES:
-// OTHER COLUMNS: Main.kt:3:8 Main.kt:5:8
 class K { var x = 0 }
 fun f(k: K, n: K?) {
     k?.x = 1

@@ -54,4 +54,3 @@ class C15 : B<Int> {
     fun t1() = super<B<Int>>.f() // TYPE_ARGUMENTS_REDUNDANT_IN_SUPER_QUALIFIER
 }
 // NAMES:
-// OTHER COLUMNS: Main.kt:25:34 Main.kt:26:42 Main.kt:28:37 Main.kt:33:22 Main.kt:34:22 Main.kt:35:30 Main.kt:38:22 Main.kt:39:30 Main.kt:48:22 Main.kt:54:22

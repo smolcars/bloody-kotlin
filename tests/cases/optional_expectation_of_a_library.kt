@@ -39,8 +39,6 @@ fun main() {
 // CASE: unknown
 // LIBRARY OPTIONS: -Xmulti-platform -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/lib/expected.kt,jvm:$SRC/lib/library.kt -opt-in=kotlin.ExperimentalMultiplatform -module-name library
 // NAMES: -Xmulti-platform -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt
-// ONLY OURS: common.kt:5:1: UNRESOLVED_REFERENCE
-// ONLY JETBRAINS: common.kt:5:2: UNRESOLVED_REFERENCE
 // FILE: lib/expected.kt
 package a
 

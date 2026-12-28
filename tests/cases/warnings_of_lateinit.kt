@@ -157,4 +157,4 @@ class Cyc4 {
     constructor(a: Int) : this(a) { bar = "" } // error
 }
 // NAMES:
-// OTHER COLUMNS: Main.kt:141:5 Main.kt:146:5 Main.kt:147:5 Main.kt:152:5 Main.kt:157:5
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place

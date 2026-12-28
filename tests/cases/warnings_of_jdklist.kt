@@ -36,5 +36,4 @@ fun calls(x: MutableList<String>, y: ArrayList<String>, z: A<String>, ll: java.u
     y.removeLast()
 }
 // NAMES:
-// OTHER COLUMNS: Main.kt:12:14 Main.kt:14:14 Main.kt:20:14
 // OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place

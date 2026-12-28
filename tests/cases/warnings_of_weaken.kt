@@ -56,4 +56,3 @@ interface IVar9 {
     var bar: String
 }
 // NAMES:
-// OTHER COLUMNS: Main.kt:10:10 Main.kt:18:1 Main.kt:23:10 Main.kt:40:10

@@ -9,7 +9,6 @@ class C {
 }
 // CASE: companion extension shadowed
 // NAMES: -XXLanguage:+CompanionBlocks -XXLanguage:+CompanionExtensions
-// OTHER COLUMNS: Main.kt:10:11
 class C {
     fun member() {}
     companion {

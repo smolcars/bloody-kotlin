@@ -3,7 +3,7 @@
 fun f() { val x }
 // CASE: local enum classes are not allowed
 // NAMES:
-// ONLY OURS: Main.kt:1:16: NESTED_CLASS_NOT_ALLOWED
+// ONLY OURS: Main.kt:1:11: NESTED_CLASS_NOT_ALLOWED
 fun f() { enum class E { A } }
 // CASE: repeated 'in'
 // NAMES:

@@ -109,4 +109,3 @@ infix fun Int.minus(other: Int): Int = 0
 operator fun Int.minus(other: String): Int = 0
 operator fun Double.unaryMinus(): Double = 0.0 // EXTENSION_SHADOWED_BY_MEMBER
 // NAMES:
-// OTHER COLUMNS: Main.kt:100:1 Main.kt:101:1 Main.kt:103:10 Main.kt:104:10 Main.kt:105:10 Main.kt:110:10 Main.kt:15:1 Main.kt:24:1 Main.kt:27:1 Main.kt:31:1 Main.kt:35:1 Main.kt:36:1 Main.kt:38:1 Main.kt:40:1 Main.kt:42:1 Main.kt:45:1 Main.kt:46:1 Main.kt:49:1 Main.kt:51:1 Main.kt:52:1 Main.kt:53:1 Main.kt:56:1 Main.kt:5:1 Main.kt:61:1 Main.kt:62:1 Main.kt:65:1 Main.kt:66:1 Main.kt:71:10 Main.kt:72:7 Main.kt:75:5 Main.kt:76:5 Main.kt:81:5 Main.kt:85:1 Main.kt:87:1 Main.kt:88:1 Main.kt:89:1 Main.kt:95:1 Main.kt:9:1

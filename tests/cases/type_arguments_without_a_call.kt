@@ -1,7 +1,5 @@
 // CASE: unit
 // NAMES:
-// ONLY OURS: Main.kt:5:16: warning: UNNECESSARY_SAFE_CALL
-// ONLY JETBRAINS: Main.kt:5:14: warning: UNNECESSARY_SAFE_CALL
 fun use(x: Any?) {}
 
 fun test() {

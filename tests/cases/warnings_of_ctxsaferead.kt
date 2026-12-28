@@ -19,4 +19,3 @@ fun symbolOf(ps: List<Param>, other: () -> Sym): Sym = ps.singleOrNull()?.destru
 context(_: Session)
 fun scope(): List<String> = ClassSym().memberScope?.names.orEmpty() // UNNECESSARY_SAFE_CALL
 // NAMES:
-// OTHER COLUMNS: Main.kt:20:53

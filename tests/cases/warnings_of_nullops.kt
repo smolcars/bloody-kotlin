@@ -20,4 +20,3 @@ fun assertions() {
 }
 // NAMES:
 // ONLY JETBRAINS: Main.kt:17:24: warning: UNNECESSARY_NOT_NULL_ASSERTION
-// OTHER COLUMNS: Main.kt:6:18

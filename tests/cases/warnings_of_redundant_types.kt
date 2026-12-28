@@ -89,4 +89,4 @@ var rtDelegated: String by RtDelegate
 // NAMES:
 // CASE: with -Wextra
 // NAMES: -Wextra
-// OTHER COLUMNS: Main.kt:46:19 Main.kt:50:16 Main.kt:54:19
+// OTHER COLUMNS: Main.kt:50:16 Main.kt:54:19

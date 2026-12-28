@@ -422,9 +422,8 @@ fun ue_loopForever(): Int {
 }
 // CASE: without options
 // NAMES:
-// OTHER COLUMNS: Main.kt:378:24
 // CASE: with -Wextra
 // NAMES: -Wextra
 // ONLY JETBRAINS: Main.kt:112:15: warning: UNREACHABLE_CODE
 // ONLY JETBRAINS: Main.kt:136:9: warning: UNREACHABLE_CODE
-// OTHER COLUMNS: Main.kt:158:16 Main.kt:257:6 Main.kt:266:9 Main.kt:278:10 Main.kt:378:24
+// OTHER COLUMNS: Main.kt:158:16 Main.kt:257:6 Main.kt:266:5 Main.kt:278:10

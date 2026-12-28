@@ -18,7 +18,6 @@ fun test() {
 }
 // CASE: a call compared
 // NAMES:
-// OTHER COLUMNS: Main.kt:2:24 Main.kt:3:27 Main.kt:5:26
 fun test(l: List<Int>, s: Set<String>?) {
     val b = l == listOf()
     val c = l == emptyList()

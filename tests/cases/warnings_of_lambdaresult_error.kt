@@ -49,4 +49,3 @@ fun debounces(x: Inv<Int>) {
     foo3(x.debounce { 8 })
 }
 // NAMES:
-// OTHER COLUMNS: Main.kt:23:13

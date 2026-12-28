@@ -54,4 +54,4 @@ fun Any?.unlabeled(): Boolean {
     return this != null
 }
 // NAMES:
-// OTHER COLUMNS: Main.kt:52:23
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place

@@ -64,5 +64,5 @@ fun setTopTest(f: (() -> Unit)?) {
     f()
 }
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 // ONLY JETBRAINS: Main.kt:17:47: warning: USELESS_IS_CHECK
-// OTHER COLUMNS: Main.kt:41:27

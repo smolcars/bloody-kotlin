@@ -50,4 +50,3 @@ fun whens(i: Int, n: Nothing?, s: String?, x: Any) {
 }
 // NAMES:
 // ONLY JETBRAINS: Main.kt:25:29: warning: USELESS_CAST
-// OTHER COLUMNS: Main.kt:29:13

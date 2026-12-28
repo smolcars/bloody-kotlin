@@ -49,4 +49,4 @@ class Typed {
 
 fun Int.g5(): String = ""
 // NAMES:
-// OTHER COLUMNS: Main.kt:27:14 Main.kt:33:22
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place

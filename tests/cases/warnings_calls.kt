@@ -1,6 +1,5 @@
 // CASE: named in backticks
 // NAMES:
-// OTHER COLUMNS: Main.kt:2:5 Main.kt:3:5
 fun f() {
     val `_` = 1
     val `_` = 2
@@ -33,7 +32,6 @@ fun f(s: String, n: String?) {
 }
 // CASE: safe call
 // NAMES:
-// OTHER COLUMNS: Main.kt:2:8
 fun f(s: String, n: String?) {
     s?.length
     n?.length

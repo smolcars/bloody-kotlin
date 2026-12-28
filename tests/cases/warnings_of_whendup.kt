@@ -25,4 +25,3 @@ fun f19(x: Any) = when (x) { 'a' -> 1; "a" -> 2; else -> 3 }
 fun f20(x: UInt) = when (x) { 1u -> 1; 1u -> 2; else -> 3 } // DUPLICATE_BRANCH_CONDITION_IN_WHEN
 fun f21(x: Any) = when (x) { 1.0f -> 1; 1.0 -> 2; else -> 3 }
 // NAMES:
-// OTHER COLUMNS: Main.kt:11:40 Main.kt:12:63 Main.kt:12:94 Main.kt:13:47

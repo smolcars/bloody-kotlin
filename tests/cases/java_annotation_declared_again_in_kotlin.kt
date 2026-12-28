@@ -1,6 +1,5 @@
 // NAMES: -Xjsr305=strict
 // ONLY JETBRAINS: main.kt:2:12: warning: RETURN_VALUE_NOT_USED
-// OTHER COLUMNS: NotNull.kt:8:12 main.kt:2:12
 // FILE: javax/annotation/meta/When.java
 package javax.annotation.meta;
 public enum When { ALWAYS, UNKNOWN, MAYBE, NEVER }

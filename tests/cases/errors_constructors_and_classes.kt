@@ -80,7 +80,7 @@ fun test1(x: C<Int>.DA) = x
 val b: C<String>.CT = Cell("")
 // CASE: private inline function called from a public one
 // NAMES:
-// OTHER COLUMNS: Main.kt:3:11 Main.kt:7:23
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 private inline fun hidden() {}
 inline fun shown() {
     hidden()
@@ -91,7 +91,6 @@ class C {
 }
 // CASE: member of a recursive call's value
 // NAMES:
-// OTHER COLUMNS: Main.kt:5:18
 fun main() {
     fun f() = run {
         class C {
@@ -303,7 +302,6 @@ fun f(c: G<*>, d: G<out String>, i: G<StringBuilder>) {
 }
 // CASE: array class literal of another type
 // NAMES:
-// OTHER COLUMNS: Main.kt:2:40
 import kotlin.reflect.KClass
 fun f5(): KClass<Array<Any>> = Array<*>::class
 // CASE: enum entry body that doesn't implement
@@ -315,7 +313,6 @@ enum class E {
 }
 // CASE: property and classifiers of one name
 // NAMES:
-// OTHER COLUMNS: Main.kt:1:1 Main.kt:2:1 Main.kt:3:1
 val Test4 = null
 class Test4
 interface Test4

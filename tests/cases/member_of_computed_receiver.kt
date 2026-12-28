@@ -70,6 +70,17 @@ fun jumpingIfNull(x: String?, y: Named, block: Named.() -> String) {
     println(x.length)
 }
 
+class OfText(val n: Int) {
+    fun block(a: String) = "member $a"
+    fun block(a: String, f: (String) -> Int) = "member ${f(a)}"
+}
+fun otherArgument(x: OfText, xs: List<OfText>, block: OfText.(Int) -> String) {
+    println(xs[0].block(1) + x.block(2) + x.apply { }.block("3") + x?.block(4))
+}
+fun otherLambda(xs: List<OfText>, block: OfText.(Int, (Int) -> Int) -> String) {
+    println(xs[0].block(1) { it + 1 } + xs[0].block("a") { it.length })
+}
+
 fun long(inv: Int.() -> Int): Long = (2 + 2 * 3).inv()
 fun sum(plus: Int.(Int) -> Int): Long = (1 + 2).plus(3)
 
@@ -85,5 +96,7 @@ fun main() {
     println(elvis { "local" } + long { 1 } + sum { it })
     println(jumping(Named(10)) { "local" })
     jumpingIfNull("abc", Named(11)) { "local" }
+    otherArgument(OfText(1), listOf(OfText(2))) { "local $n $it" }
+    otherLambda(listOf(OfText(3))) { i, f -> "local ${f(i)}" }
     unit("text", { "<$this>" }, { "ran" })
 }

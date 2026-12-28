@@ -29,6 +29,7 @@ fun <T> f() {
 }
 // CASE: a nested object with its outer class's type arguments
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 class Outer<T> {
     object Nested { fun f() = 1 }
     class NC { fun g() = 1 }
@@ -385,7 +386,6 @@ abstract class CA3 : CA(), IV
 // CASE: static-like members through a generic left side
 // NAMES:
 // OTHER COLUMNS: Main.kt:16:8 Main.kt:17:7
-// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 class G<A> { class Nested; companion object { fun cf() {} } }
 class NG { class Nested; companion object }
 enum class E { X }

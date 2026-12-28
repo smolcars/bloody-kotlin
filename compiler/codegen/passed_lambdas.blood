@@ -1,0 +1,140 @@
+/// The lambdas that a call passes to an inline function of the program: arguments that are lambdas, lambdas that the code around was given itself, and function
+/// values that the call converts to suspend ones.
+namespace codegen
+
+/// A lambda that a copy inlines. `copy` is the copy whose parameter it is, or for `forwarded` the one whose caller wrote it.
+@derive(Copy)
+struct PassedLambda { lambda: syntax.LambdaPtr, copy: codegen.SrcInlinePtr }
+
+/// The parameter that the argument number `k` of a call is for.
+fn parameter_of(x: syntax.CallPtr, k: i64) -> i64 needs { arena.Memory } { if x.get().ArgMap.is_nil() { k } else { x.get().ArgMap.at(k) } }
+
+/// The argument of the call `x` for parameter `i`, or nil.
+fn argument_for(x: syntax.CallPtr, i: i64) -> syntax.Node needs { arena.Memory } {
+    for k in 0..x.get().Args.len() { if parameter_of(x, k) == i { return x.get().Args.at(k) } }
+    syntax.Node {}
+}
+
+/// The lambda that the call `x` passes for parameter `i`, if it is inlined.
+fn inlined_argument(x: syntax.CallPtr, i: i64, is_inlined: (syntax.LambdaPtr) -> bool) -> Option<syntax.LambdaPtr> needs { arena.Memory } {
+    if syntax.node(argument_for(x, i)) is .Lambda(l) && is_inlined(l) { .Some(l) } else { .None }
+}
+
+// Parameters with inlined lambdas
+
+/// The inlined lambda that the call `x` of a function value calls, if that is a parameter of a copied function. The call can also be in a lambda or an object
+/// expression of the function, whose code codegen writes elsewhere: see `place_lambdas`.
+fn GenPtr.called_lambda(g: codegen.GenPtr, x: syntax.CallPtr) -> Option<PassedLambda> needs { arena.Memory } {
+    if syntax.node(x.get().Fun) is .Ident(name) { g.lambda_of(name.get().Sym) } else { .None }
+}
+
+/// The inlined lambda of the parameter `v` of a copied function.
+fn GenPtr.lambda_of(g: codegen.GenPtr, v: types.VarSymPtr) -> Option<PassedLambda> needs { arena.Memory } {
+    if v.is_nil() { return .None }
+    let copy = copy_with(g.get().srcInl.view(), v) ?? copy_with(g.get().copied.view(), v)?
+    let lambda = copy.get().lambdas.get(v)
+    if lambda.is_nil() { .None } else { .Some(PassedLambda { lambda, copy }) }
+}
+
+/// The innermost one of `copies` whose function has the parameter `v`. The current code can be that of an inline member of an object in it.
+priv fn copy_with(copies: [codegen.SrcInlinePtr], v: types.VarSymPtr) -> Option<codegen.SrcInlinePtr> needs { arena.Memory } {
+    let left = copies.len()
+    while left > 0 {
+        left -= 1
+        if copies[left].get().d.get().Sym.get().Params.view().any({ p => p == v }) { return .Some(copies[left]) }
+    }
+    .None
+}
+
+/// The inlined lambda that the argument `x` passes on, if it is a parameter of a copied function, and the copy whose caller wrote the lambda.
+fn GenPtr.forwarded(g: codegen.GenPtr, x: syntax.Node) -> Option<PassedLambda> needs { arena.Memory } {
+    let passed = g.lambda_of(lambda_param(x))?
+    // It can be passed on to this copy, too.
+    let owner = passed.copy.get().owners.get(passed.lambda)
+    .Some(if owner.is_nil() { passed } else { PassedLambda { copy: owner, ..passed } })
+}
+
+/// The parameter that `x` is the name of, or nil. `x` is an inlined lambda that is called or passed on.
+fn lambda_param(x: syntax.Node) -> types.VarSymPtr needs { arena.Memory } { if syntax.node(unconverted(x)) is .Ident(name) { name.get().Sym } else { types.VarSymPtr {} } }
+
+/// The argument that the call `x` passes for parameter `i` of the inline function `d`, if it is a parameter of the inline function whose method codegen writes and
+/// both functions only call it. The copy of `d` reads that parameter's local, as kotlinc's does, and has no local of its own. So the method still only calls the
+/// parameter, and the copies made from its class file can inline the lambda.
+fn GenPtr.passed_on(g: codegen.GenPtr, x: syntax.CallPtr, d: syntax.FunDeclPtr, i: i64) -> Option<syntax.IdentPtr> needs { arena.Memory } {
+    if g.get().srcInl.len() > 0 || !only_calls(d, i) { return .None }
+    let .Ident(name) = syntax.node(argument_for(x, i)) else { return .None }
+    if !name.get().Sym.is_nil() && g.get().inlineParams.get(name.get().Sym) { .Some(name) } else { .None }
+}
+
+/// Whether the inline function `d` only calls its parameter `i`.
+priv fn only_calls(d: syntax.FunDeclPtr, i: i64) -> bool needs { arena.Memory } { i < d.get().Inlinable.len() && d.get().Inlinable.at(i) }
+
+/// The `crossinline` parameters of the inline function `d` that the call `x` has a lambda for, as `is_inlinable` says.
+///
+/// kotlinc writes the class of an object that captures an inlined lambda again for each call. So the copy creates objects of a copy of the class (see
+/// `nameObjects`), which take the lambda. Here that is still a function object.
+fn GenPtr.crossinline_lambdas(g: codegen.GenPtr, x: syntax.CallPtr, d: syntax.FunDeclPtr) -> arena.Table<types.VarSymPtr, bool> needs { arena.Memory } {
+    let found = arena.Table<types.VarSymPtr, bool> {}
+    for k in 0..x.get().Args.len() {
+        let i = parameter_of(x, k)
+        if i < 0 || i >= d.get().Params.len() { continue }
+        let p = d.get().Params.at(i)
+        if !p.get().Crossinline || p.get().Sym.is_nil() || !g.is_inlinable(x.get().Args.at(k)) { continue }
+        if found.is_nil() { found = arena.Table.new<types.VarSymPtr, bool>() }
+        found.set(p.get().Sym, true)
+    }
+    found
+}
+
+/// Whether kotlinc inlines the argument `x` of a `crossinline` parameter: a lambda, an anonymous function, a callable reference, or a parameter of a copied
+/// function that was given one of these.
+priv fn GenPtr.is_inlinable(g: codegen.GenPtr, x: syntax.Node) -> bool needs { arena.Memory } {
+    match syntax.node(unconverted(x)) {
+        // References are lambdas, too.
+        .Lambda(_) => true
+        .Ident(name) => {
+            let v = name.get().Sym
+            !v.is_nil() && g.copyStack().view().any({ copy => copy.get().lambdaParams.get(v) || !copy.get().lambdas.get(v).is_nil() })
+        }
+        _ => false
+    }
+}
+
+// Conversions to suspend functions
+
+/// The function value that `x` converts to a suspend one, or `x` itself. The checker writes the conversion of `f` as `f.let { $f -> { $f() } }`. kotlinc passes an
+/// inlined lambda on as it is.
+fn unconverted(x: syntax.Node) -> syntax.Node needs { arena.Memory } {
+    let .Call(call) = syntax.node(x) else { return x }
+    if call.get().Args.len() != 1 { return x }
+    let .Member(m) = syntax.node(call.get().Fun) else { return x }
+    let .Checked(value) = syntax.node(m.get().X) else { return x }
+    let .Lambda(l) = syntax.node(call.get().Args.at(0)) else { return x }
+    if m.get().Name.is("let") && l.get().Params.len() == 1 && l.get().Params.at(0).get().Name.is("$$f") { value.get().X } else { x }
+}
+
+/// The conversion of a function value to a suspend one: the call of `let`, the value, the lambda that calls it, and the variable `$f` that holds it.
+@derive(Copy)
+struct SuspendConversion { call: syntax.CallPtr, value: syntax.CheckedPtr, lambda: syntax.LambdaPtr, held: types.VarSymPtr }
+
+/// The conversion that `x` is, if the value can't be null.
+fn suspend_conversion(x: syntax.Node) -> Option<SuspendConversion> needs { arena.Memory } {
+    if unconverted(x) == x { return .None }
+    let call = syntax.CallPtr.expect(x)
+    let m = syntax.MemberPtr.expect(call.get().Fun)
+    let outer = syntax.LambdaPtr.expect(call.get().Args.at(0))
+    let statements = outer.get().Body.get().Stmts
+    if m.get().Safe || statements.len() != 1 { return .None }
+    let .ExprStmt(only) = syntax.node(statements.at(0)) else { return .None }
+    let .Lambda(lambda) = syntax.node(only.get().X) else { return .None }
+    let params = outer.ParamSyms()
+    if params.len() != 1 || params.at(0).is_nil() { return .None }
+    .Some(SuspendConversion { call, value: syntax.CheckedPtr.expect(m.get().X), lambda, held: params.at(0) })
+}
+
+/// The conversion that the call `x` passes for parameter `i` of the inline function `d`, if the copy inlines its lambda, as kotlinc does. The call of the value in
+/// the lambda is no suspension point then, and the argument is the value itself, in the local of `$f`. An inlined lambda that is passed on isn't converted.
+fn converted_argument(x: syntax.CallPtr, d: syntax.FunDeclPtr, i: i64) -> Option<SuspendConversion> needs { arena.Memory } {
+    if !only_calls(d, i) || d.get().Params.at(i).get().Crossinline { return .None }
+    suspend_conversion(argument_for(x, i))
+}

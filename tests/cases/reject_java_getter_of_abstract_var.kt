@@ -1,4 +1,4 @@
-// REJECT: overrides 'var'
+// REJECT: var 'foo' is implemented by an inherited val of
 // The Java class only has the getter of a property that another supertype declares as var.
 // FILE: Impl.java
 public class Impl implements G<Integer> {

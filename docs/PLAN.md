@@ -309,8 +309,7 @@ that returns one. None has a fix planned yet.
   doesn't have to implement it. Calling it throws an `AbstractMethodError`.
 - Two functions that `@JvmExposeBoxed` gives the same signature.
 - `class D : J() { override var e = "" }`, where the Java class J overrides both
-  accessors of `open var e = ""`. So is `class D : J2(), I`, where I has a `var`,
-  J overrides its accessors and the Java class J2 below it only the getter.
+  accessors of `open var e = ""`.
 - A lambda that returns a lambda, where only another type fits:
   `listOf(g({ 1L }) { }, g({ { 1 } }) { })` for a `<T> g(a: () -> T, b: (T) -> Unit)`.
 - An operator with an operand that never returns: `1 + stop()` with

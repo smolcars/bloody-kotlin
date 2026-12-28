@@ -2,6 +2,7 @@
 package lib
 
 enum class St { A, B }
+enum class Un { X, Y }
 
 // Variables that get values of several classes
 inline fun numbersVar(crossinline c: () -> Boolean): () -> Number = { var n: Number = 1; if (c()) n = 2L; n }
@@ -36,6 +37,15 @@ inline fun viaTwo(b: Boolean): Int = two { p, q -> if (b) p else q }.toInt()
 inline fun whenSubj(b: Boolean): Int = when (val s: Number = 1) { 5 -> 0; else -> (if (b) s else 2L).toInt() }
 class Ctx(val n: Number)
 inline fun destr(b: Boolean): Int { val (p, q) = Pair<Number, Number>(1, 2L); return (if (b) p else q).toInt() }
+
+// Values of a type parameter that are cast to what they meet as
+inline fun <reified T : Enum<T>> upIf(b: Boolean, d: Enum<*>): Enum<*> = if (b) enumValueOf<T>("B") as Enum<*> else d
+inline fun <reified T : Enum<T>> upTry(d: Enum<*>): (String) -> Enum<*> = { try { enumValueOf<T>(it) as Enum<*> } catch (_: IllegalArgumentException) { d } }
+inline fun <reified T : Enum<T>> upReturn(b: Boolean, d: Enum<*>): Enum<*> { if (b) return enumValueOf<T>("B") as Enum<*>; return d }
+inline fun <reified T : Enum<T>> upVal(b: Boolean, d: Enum<*>): Enum<*> { val e: Enum<*> = enumValueOf<T>("B") as Enum<*>; return if (b) e else d }
+inline fun <reified T : Enum<T>> upVar(b: Boolean, d: Enum<*>): Enum<*> { var y: Enum<*> = d; if (b) y = enumValueOf<T>("B") as Enum<*>; return y }
+@PublishedApi internal inline fun Enum<*>.unless(b: Boolean, o: Enum<*>): Enum<*> = if (b) this else o
+inline fun <reified T : Enum<T>> upRecv(b: Boolean, d: Enum<*>): Enum<*> = (enumValueOf<T>("B") as Enum<*>).unless(b, d)
 
 // Several returns
 @PublishedApi internal inline fun hidden(b: Boolean): Number { if (b) return 1; return 2L }
@@ -98,6 +108,12 @@ class Caller(val z: Boolean) {
     fun viaTwo(): Any? = viaTwo(z)
     fun whenSubj(): Any? = whenSubj(z)
     fun destr(): Any? = destr(z)
+    fun upIf(): Any? = upIf<St>(z, Un.X).name
+    fun upTry(): Any? = upTry<St>(Un.X)(if (z) "B" else "q").name
+    fun upReturn(): Any? = upReturn<St>(z, Un.X).name
+    fun upVal(): Any? = upVal<St>(z, Un.X).name
+    fun upVar(): Any? = upVar<St>(z, Un.X).name
+    fun upRecv(): Any? = upRecv<St>(z, Un.X).name
     fun forms(): Any? = forms(if (z) 0 else 1) + forms(2)
 }
 
@@ -111,6 +127,7 @@ fun main() {
             println(listOf(valIf(), viaChoose(), viaNamed(), early(), dfl(), viaDfl()))
             println(listOf(later(), again(), arrs(), inLam(), loopVal(), viaRecv()))
             println(listOf(viaTwo(), whenSubj(), destr(), forms()))
+            println(listOf(upIf(), upTry(), upReturn(), upVal(), upVar(), upRecv()))
         }
     }
 }

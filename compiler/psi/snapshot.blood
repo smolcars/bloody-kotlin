@@ -1,4 +1,4 @@
-/// A parsed file, as the lowering keeps it.
+/// Makes snapshots, and finds nodes and positions in them.
 namespace psi
 
 /// How far apart the positions are whose UTF-16 offsets a snapshot has.
@@ -47,27 +47,22 @@ priv fn is_boundary(source: [u8], offset: i64) -> bool {
 }
 
 /// Makes a snapshot of a tree.
-/// shortcut: copies the tree to the Go heap, where its users keep it. Remove this once they own trees.
+/// shortcut: copies the tree, so that a node can be a handle and a number. Remove this once the lowering owns the tree.
 priv fn snapshot_of(path: arena.Bytes, text: arena.Bytes, tree: Tree) -> SnapshotPtr needs { arena.Memory } {
-    let code = arena.text("syntax_error")
     let errors = [
-        Diagnostic {
-            Range: Range { Start: error.start.to_i64(), End: error.end.to_i64() }, Code: code, Message: arena.Bytes.of(error.message),
-        }
+        Diagnostic { range: Range { start: error.start.to_i64(), end: error.end.to_i64() }, message: arena.Bytes.of(error.message) }
         for error in tree.errors
     ]
     let positions = positions(text.view())
-    let snapshot = Snapshot {
-        id: snapshotIDs.add(1),
-        path: path,
-        src: text,
-        nodes: arena.Row.at_handle<Node>(rt.alloc_dirty(node_bytes(tree.nodes.len())), tree.nodes),
-        diags: slice_or_nil<Diagnostic>(errors),
-        lineStarts: arena.Row.of<i32>(positions.lines),
-        cpOff: slice_or_nil<i32>(positions.bytes),
-        utf16: slice_or_nil<i32>(positions.units),
-    }
-    SnapshotPtr.new_(snapshot)
+    SnapshotPtr.new_(Snapshot {
+        path: path
+        source: text
+        nodes: arena.Row.at_handle<Node>(rt.alloc_dirty(node_bytes(tree.nodes.len())), tree.nodes)
+        errors: arena.Row.of<Diagnostic>(errors)
+        line_starts: arena.Row.of<i32>(positions.lines)
+        checkpoints: arena.Row.of<i32>(positions.bytes)
+        utf16_checkpoints: arena.Row.of<i32>(positions.units)
+    })
 }
 
 /// Gives the memory of the nodes to the next file. Nobody may use the snapshot or its nodes afterwards.
@@ -82,47 +77,40 @@ pub fn SnapshotPtr.release(s: SnapshotPtr) needs { arena.Memory } {
 
 priv fn node_bytes(count: u64) -> u64 { count * std.mem.size_of<Node>() }
 
-/// A number that no other snapshot of the process has.
-pub fn SnapshotPtr.ID(s: SnapshotPtr) -> u64 needs { arena.Memory } { s.get().id }
-
-pub fn SnapshotPtr.Path(s: SnapshotPtr) -> arena.Bytes needs { arena.Memory } { s.get().path }
-
-pub fn SnapshotPtr.Source(s: SnapshotPtr) -> arena.Bytes needs { arena.Memory } { s.src() }
-
-/// The syntax errors, in the order of their nodes.
-pub fn SnapshotPtr.Diagnostics(s: SnapshotPtr) -> arena.Row<Diagnostic> needs { arena.Memory } { s.get().diags }
+@inline(always)
+pub fn SnapshotPtr.source(s: SnapshotPtr) -> arena.Bytes needs { arena.Memory } { s.get().source }
 
 /// The numbers of the error elements.
 pub fn SnapshotPtr.error_elements(s: SnapshotPtr) -> arena.Row<u32> needs { arena.Memory } {
-    let nodes = s.nodes()
+    let nodes = s.get().nodes
     let found = arena.Row<u32> {}
     for id in 1..nodes.len() { if nodes.at(id).kind == Kind.ErrorElement.index().to_u16() { found.push(id.to_u32()) } }
     found
 }
 
 /// The node with a number, or none.
-pub fn SnapshotPtr.Node(s: SnapshotPtr, id: u32) -> NodeRef needs { arena.Memory } {
-    if s.is_nil() || id == 0 || id.to_i64() >= s.nodes().len() { NodeRef {} } else { NodeRef { s: s, id: id } }
+pub fn SnapshotPtr.node(s: SnapshotPtr, id: u32) -> NodeRef needs { arena.Memory } {
+    if s.is_nil() || id == 0 || id.to_i64() >= s.get().nodes.len() { NodeRef {} } else { NodeRef { tree: s, id: id } }
 }
 
-pub fn SnapshotPtr.RootNode(s: SnapshotPtr) -> NodeRef needs { arena.Memory } { s.Node(1) }
+pub fn SnapshotPtr.root(s: SnapshotPtr) -> NodeRef needs { arena.Memory } { s.node(1) }
 
 /// The token at an offset, or the last one at the end of the source.
-pub fn SnapshotPtr.NodeAt(s: SnapshotPtr, offset: i64) -> NodeRef needs { arena.Memory } {
-    let node = s.Node(1)
-    if !node.Valid() || offset < 0 || offset > s.src().len() { return NodeRef {} }
-    while !node.IsLeaf() {
+pub fn SnapshotPtr.node_at(s: SnapshotPtr, offset: i64) -> NodeRef needs { arena.Memory } {
+    let node = s.node(1)
+    if !node.exists() || offset < 0 || offset > s.source().len() { return NodeRef {} }
+    while !node.is_leaf() {
         let last = NodeRef {}
-        let child = node.FirstChild()
-        while child.Valid() {
-            let range = child.Range()
-            if range.Start < range.End {
+        let child = node.first_child()
+        while child.exists() {
+            let range = child.range()
+            if range.start < range.end {
                 last = child
-                if offset < range.End { break }
+                if offset < range.end { break }
             }
-            child = child.NextSibling()
+            child = child.next_sibling()
         }
-        let is_in_last = last.Valid() && (offset < last.Range().End || offset == s.src().len())
+        let is_in_last = last.exists() && (offset < last.range().end || offset == s.source().len())
         if !is_in_last { return node }
         node = last
     }
@@ -130,22 +118,22 @@ pub fn SnapshotPtr.NodeAt(s: SnapshotPtr, offset: i64) -> NodeRef needs { arena.
 }
 
 /// The offset in UTF-16 units of an offset in bytes, or none inside a character and outside the source.
-pub fn SnapshotPtr.UTF16Offset(s: SnapshotPtr, offset: i64) -> Option<i64> needs { arena.Memory } {
-    if is_boundary(s.src().view(), offset) { .Some(s.utf16(offset)) } else { .None }
+pub fn SnapshotPtr.utf16_offset(s: SnapshotPtr, offset: i64) -> Option<i64> needs { arena.Memory } {
+    if is_boundary(s.source().view(), offset) { .Some(s.utf16(offset)) } else { .None }
 }
 
-/// The line and the column in UTF-16 units of an offset, both from 1, or none as in `UTF16Offset`.
-pub fn SnapshotPtr.Position(s: SnapshotPtr, offset: i64) -> Option<(i64, i64)> needs { arena.Memory } {
-    if is_boundary(s.src().view(), offset) { .Some(s.line_and_column(offset, 1)) } else { .None }
+/// The line and the column in UTF-16 units of an offset, both from 1, or none as in `utf16_offset`.
+pub fn SnapshotPtr.position(s: SnapshotPtr, offset: i64) -> Option<(i64, i64)> needs { arena.Memory } {
+    if is_boundary(s.source().view(), offset) { .Some(s.line_and_column(offset, 1)) } else { .None }
 }
 
-/// As `Position`, for an offset where a character starts. Finds it faster if a line near it is known.
+/// As `position`, for an offset where a character starts. Finds it faster if a line near it is known.
 pub fn SnapshotPtr.line_and_column(s: SnapshotPtr, offset: i64, near: i64) -> (i64, i64) needs { arena.Memory } {
-    let lines = s.get().lineStarts
+    let lines = s.get().line_starts
     let line = last_up_to(lines, offset, rt.max_i64(rt.min_i64(near, lines.len()) - 1, 0))
     let start = lines.at(line).to_i64()
-    let units = if s.get().cpOff.len() == 0 { offset - start } else if offset - start <= CHECKPOINT_BYTES.to_i64() {
-        units_between(s.src().view(), start.to_u64(), offset.to_u64())
+    let units = if s.get().checkpoints.len() == 0 { offset - start } else if offset - start <= CHECKPOINT_BYTES.to_i64() {
+        units_between(s.source().view(), start.to_u64(), offset.to_u64())
     } else {
         s.utf16(offset) - s.utf16(start)
     }
@@ -154,19 +142,19 @@ pub fn SnapshotPtr.line_and_column(s: SnapshotPtr, offset: i64, near: i64) -> (i
 
 /// The offset in bytes of a line and a column in UTF-16 units, both from 1, or -1 if the source has no character there.
 pub fn SnapshotPtr.offset_at(s: SnapshotPtr, line: i64, column: i64) -> i64 needs { arena.Memory } {
-    let (source, lines) = (s.src().view(), s.get().lineStarts)
+    let (source, lines) = (s.source().view(), s.get().line_starts)
     if line < 1 || line > lines.len() || column < 1 { return -1 }
     let start = lines.at(line - 1).to_i64()
     // Where the last character of the line starts, its `\n`, or the end of the source.
     let end = if line < lines.len() { lines.at(line).to_i64() - 1 } else { source.len().to_i64() }
-    let checkpoints = s.get().cpOff
+    let checkpoints = s.get().checkpoints
     if checkpoints.len() == 0 { return if column - 1 <= end - start { start + column - 1 } else { -1 } }
     let wanted = s.utf16(start) + column - 1
-    let checkpoint = last_up_to(s.get().utf16, wanted, 0)
+    let checkpoint = last_up_to(s.get().utf16_checkpoints, wanted, 0)
     let (at, units) = (start, wanted - column + 1)
     if checkpoints.at(checkpoint).to_i64() > start {
         at = checkpoints.at(checkpoint).to_i64()
-        units = s.get().utf16.at(checkpoint).to_i64()
+        units = s.get().utf16_checkpoints.at(checkpoint).to_i64()
     }
     while units < wanted && at < end {
         let (width, size) = character(source, at.to_u64())
@@ -177,10 +165,10 @@ pub fn SnapshotPtr.offset_at(s: SnapshotPtr, line: i64, column: i64) -> i64 need
 }
 
 priv fn SnapshotPtr.utf16(s: SnapshotPtr, offset: i64) -> i64 needs { arena.Memory } {
-    let checkpoints = s.get().cpOff
+    let checkpoints = s.get().checkpoints
     if checkpoints.len() == 0 { return offset }
     let checkpoint = last_up_to(checkpoints, offset, 0)
-    s.get().utf16.at(checkpoint).to_i64() + units_between(s.src().view(), checkpoints.at(checkpoint).to_u64(), offset.to_u64())
+    s.get().utf16_checkpoints.at(checkpoint).to_i64() + units_between(s.source().view(), checkpoints.at(checkpoint).to_u64(), offset.to_u64())
 }
 
 /// How many UTF-16 units a part of the source has.

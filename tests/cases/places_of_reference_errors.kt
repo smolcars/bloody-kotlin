@@ -135,3 +135,47 @@ open class Q : P() {
     protected inline fun m() = this::p.name
 }
 fun main() {}
+
+// CASE: the name of a reference that doesn't fit its receiver
+// NAMES:
+fun String.ext() = 1
+fun String.two() = 1
+fun Long.two() = 1
+class C { fun String.member() = 1 }
+val a = Int::ext.name
+val b = Int::ext.name.length
+val c = C::member.name
+val d: String = Int::ext.name
+val e = Int::two.name
+val f = 1::ext.name
+val g = 1::two.name
+fun main() {}
+
+// CASE: assigned values that don't fit
+// NAMES:
+class A(val b: Int) { fun f() = 1 }
+fun f(a: A?, l: List<Int>, n: Int?, m: Map<String, Int>) {
+    var s = ""
+    s = a?.b
+    s = a?.f()
+    s = n!!
+    s = l[0]
+    s = m["a"]
+    s = (n!!)
+    s = -l[0]
+    s = l[0] + 1
+    s = n ?: 1
+    s = a!!.b
+    s = if (n == null) 1 else 2
+}
+fun g() {
+    var b: Byte = 1
+    b += 1
+    b = b + 1
+    var i = 1
+    i += 1L
+    i = i++ + 1L
+    val l = mutableListOf<Byte>(1)
+    l[0] += 1
+}
+fun main() {}

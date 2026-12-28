@@ -527,9 +527,10 @@ that returns one. None has a fix planned yet.
   accepts it, but then nothing can use `a` and `b`.
 - `if (value is String) value.length` in a class that inherits an open `value`
   from a friend module. `this.value` works.
-- `for (i in 0..1) x += i` after `x = Derived()` for a `var x: Base` whose `plus`
-  returns a `Base`. JetBrains' compiles it, and the second round throws a
-  `ClassCastException`.
+- `if (x.items != null) for (i in x.items)` for a `var items: List<Int>?`. A loop
+  reads its range once, so JetBrains' takes the smart cast.
+- `try { a += 1 } catch (e: Exception) { a.size }` after `a = listOf(1)` for a
+  `var a: List<Int>?`.
 
 **Different class files, seen by reflection or from Java**
 

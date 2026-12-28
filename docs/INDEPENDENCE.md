@@ -26,7 +26,7 @@ remain in history.
 | Errors and streams | [failures](../compiler/failures) owns messages, joined errors and typed lookup. [streams](../compiler/streams) owns buffered I/O and line scanning. |
 | Files | [Directory walks](../compiler/files/walk.blood) take borrowed visitors. A callback receives the path, entry and error directly. [Directory copies](../compiler/files/copy.blood) and [file information](../compiler/files/info.blood) share the same entry and errors. |
 | Time and cancellation | [Clock values](../rt/clock) keep calendar and elapsed time separate. [Durations](../rt/duration) read and print intervals. [Timers](../compiler/schedule/timers.blood) govern deadlines. [Tokens](../compiler/schedule/cancellation.blood) cancel work. |
-| Shared state | [Locks and atomic cells](../rt/shared) refer to state in the traced heap. [Worker groups and caches](../compiler/parallel) coordinate publication, reuse and cleanup on panic. |
+| Shared state | [Locks and atomic cells](../rt/shared) refer to state in the heap. [Worker groups and caches](../compiler/parallel) coordinate publication, reuse and cleanup on panic. |
 | Host integration | [Paths](../rt/paths), [open files](../compiler/host/file.blood), [folders](../compiler/host/folders.blood), [environment snapshots](../compiler/host/environment.blood) and [finding programs](../compiler/host/find.blood). The compiler never starts a program. The verifier and the tests do, with a [small helper](../compiler/host/run.blood). |
 | Classpath archives | [archive](../compiler/archive) reads JARs and the compressed resources of JDK images. The JARs of the verifier and the tests come from a [small writer](../compiler/harness/jar.blood). |
 | Server protocol | [protocol](../compiler/protocol) reads and writes JSON lines. |
@@ -174,7 +174,8 @@ snapshots, JVM child processes, ZIP and zlib streams and JSON messages.
 The full run includes these tests in addition to the 23 original packages.
 It also tests interop and sharding. A missing dependency that causes another skip fails the
 comparison. The [frozen results](../tests/baseline) hold each package
-outcome and all eight Kotlin reports. See the [expected skips and known
+outcome and all eight Kotlin reports. A pull request that removes a test, or
+makes it a skipped one, names it in `tests/baseline/removed.tsv`. See the [expected skips and known
 differences](BASELINES.md#compiler-tests) and the [app instructions](APPS.md)
 for the fallback, generator and Android tests.
 

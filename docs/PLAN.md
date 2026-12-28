@@ -68,10 +68,9 @@ this order:
    stay the same byte for byte. [What is left](#mechanical-leftovers) has an
    order of its own.
 5. [ ] **Package-by-package rewrite**, from the leaves up.
-6. [ ] **Go's runtime.** Remove the garbage collector first: a normal compile
-   never collects, and the server can restart instead. Then goroutines,
-   channels, panics and deferred calls. What is left of the heap becomes a
-   small typed arena.
+6. [ ] **Go's runtime.** The garbage collector is gone: the server restarts
+   instead. Goroutines, channels, panics and deferred calls are next. What is
+   left of the heap becomes a small typed arena.
 
 All of this is approved. Fixes for plugins and apps, the installer and a first
 release wait until it is done. Phase 6 needs a go-ahead first.

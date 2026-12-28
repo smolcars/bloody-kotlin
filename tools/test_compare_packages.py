@@ -20,14 +20,9 @@ class Outcomes(unittest.TestCase):
         def read(name):
             return package_results((compare_packages.BASELINE / name).read_text().splitlines())
 
-        packages = read("packages.tsv")
-        self.assertEqual(len(packages), 16)
-        self.assertEqual(sum(map(len, packages.values())), 6021)
-        self.assertEqual(sum(status == "skip" for tests in packages.values()
-                             for status in tests.values()), 486)
-        interop = read("interop.tsv")
-        self.assertEqual(list(interop), ["interop"])
-        self.assertEqual(len(interop["interop"]), 14)
+        # tools/check_tests.py sees that none gets lost. Totals here would make every two new tests conflict.
+        self.assertNotIn("interop", read("packages.tsv"))
+        self.assertEqual(list(read("interop.tsv")), ["interop"])
 
     def test_package_inputs(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -271,7 +266,7 @@ class Outcomes(unittest.TestCase):
         for pkg, outcomes in expected.items():
             for case, status in outcomes.items():
                 all_expected[(pkg, case)] = status
-        self.assertEqual(len(all_expected), 6047)
+        self.assertEqual(len(all_expected), len(interop) + sum(map(len, expected.values())))
 
         for count in (1, 2, 4, 6):
             seen = {}

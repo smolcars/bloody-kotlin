@@ -71,8 +71,8 @@ this order:
    order of its own.
 5. [ ] **Package-by-package rewrite**, from the leaves up.
 6. [ ] **Go's runtime.** The garbage collector is gone: the server restarts
-   instead. Channels, timers, stack frames and most deferred calls are gone too.
-   Threads are next. What is left of the heap becomes a small typed arena.
+   instead. Channels, timers, stack frames, deferred calls and recovery are gone
+   too. Threads are next. What is left of the heap becomes a small typed arena.
 
 All of this is approved. Fixes for plugins and apps, the installer and a first
 release wait until it is done.
@@ -146,10 +146,9 @@ package. CI fails when a package gets more of them, unless others lose as many.
    - [ ] The lists of types that can be compared and hashed
    - [ ] Reflection over trees, and the type table
 6. [ ] Remove the type numbers that then have no use.
-7. [ ] Deferred calls, together with panics. A panic now ends the process, or
-   in code generation the compile, without running what was deferred. So plain
-   `defer {}` blocks do. Only the lowering of a file with syntax errors still
-   recovers from panics, to give up on that file.
+7. [x] Deferred calls, together with panics. A panic ends the process, or in
+   code generation the compile, without running what was deferred. Nothing
+   recovers from one.
 
 **Phase 5 · Kotlin compatibility.** Compare language behavior, diagnostics
 and plugin support directly with JetBrains. Define new acceptance cases

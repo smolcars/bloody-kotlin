@@ -35,7 +35,7 @@ remain in history.
 | Values of a type known only while running | [inspect](../compiler/inspect) reads the shared type tables. Printing and the tests use it. |
 | Profiles | [profile](../compiler/profile) writes CPU and memory profiles. |
 | Shared tables | [typeid](../compiler/typeid) names the type tags. [gen](../compiler/gen) holds startup data and maps callback numbers and interface methods to functions. |
-| Memory and host operations | [rt](../rt) implements handles, roots, goroutines, strings, maps and slices. |
+| Memory and host operations | [rt](../rt) implements handles, threads, strings, maps and slices. |
 | Package tests and Kotlin harness | Tests live beside the package they exercise. [cmd/unittest](../compiler/cmd/unittest) selects a package. The [runner](../compiler/harness) executes it. [kotlin_suites.py](../tools/kotlin_suites.py) runs Kotlin's own test data, which [kotlin_tests.py](../tools/kotlin_tests.py) reads. |
 
 The [builder](../tools/build_blood.py) syncs the workspace into a locked

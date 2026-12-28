@@ -288,6 +288,14 @@ that returns one. None has a fix planned yet.
 - A public inline function that calls an inline member of its own object, which
   calls the function's lambda: from another package, the call of a library that
   ours compiled ends in an `IllegalAccessError`.
+- An inline member of an inline function's object that is called on the object of
+  another call, which takes an unchecked cast: `l[0].m(b)`. The function's lambda
+  reads the variables of one of the two calls in both places. JetBrains' output
+  crashes.
+- An inline `suspend` member that keeps a crossinline `suspend` lambda in one of
+  its own: `ClassFormatError`.
+- A lambda in a local function of an object that is itself in a local function of
+  an object, and calls that function: `ClassFormatError`.
 - `null as T` with a `Comparable` for a reified `T` says "non-null type
   java.lang.Comparable" where JetBrains' says "kotlin.Comparable".
 - An object in an inline function keeps a `T` that isn't `reified` in its generic
@@ -421,6 +429,9 @@ that returns one. None has a fix planned yet.
 - In a library's `inline fun`, a `finally` block that passes its lambda on after
   other values, `h(1, block())` or `take(if (c) return 1 else v, block)`: a
   `return` in that lambda is refused.
+- `inline fun two(crossinline b)` with an object that calls `b` in a lambda: an
+  inline member that passes its own lambda on to `two`, `inline fun i(crossinline
+  c) = two(c)`, and is called in the lambda of another call of `two`.
 - `listOf(object : () -> String { ... }, { "b" })` where a `List<() -> String>`
   is expected.
 - `import kotlin.arrayOf as a`, and the same for the other functions that make

@@ -84,6 +84,16 @@ inline fun resuming(flag: Boolean, crossinline b: () -> Int): S {
     }
     return o
 }
+// An inline member without a lambda of its own, or with a function value for it.
+inline fun member(crossinline b: (Int) -> Int): R {
+    val o = object { fun m(c: Int) = c + b(1) }
+    return object : R {
+        inline fun plain(): Int { val z = object : R { override fun go(n: Int) = o.m(n) }; return z.go(3) }
+        inline fun passed(crossinline c: (Int) -> Int): Int { val z = object : R { override fun go(n: Int) = o.m(c(n)) }; return z.go(3) }
+        override fun go(n: Int) = plain() * 1000 + passed(double)
+    }
+}
+val double: (Int) -> Int = { it * 2 }
 fun original(b: () -> Int) = "${reference(true, b).go()} ${serializable(true, b).go()} ${resuming(true, b).go()}"
 // Each call has classes of its own.
 fun show(x: S, y: S) = println("${x.javaClass == y.javaClass} ${x.go()} ${y.go()}")
@@ -96,6 +106,7 @@ fun main() {
         show(resuming(flag) { 1 }, resuming(flag) { 2 })
     }
     println(original { 123 })
+    println(member { it + 100 }.go(7)); println(member { it + 200 }.go(7))
     println(chain { it + 100 }.go(7)); println(chain { it + 200 }.go(7))
     println(fromObject { it + 100 }.go(7)); println(nests { it + 100 }.go(7))
 }

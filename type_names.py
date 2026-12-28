@@ -20,6 +20,11 @@ KINDS = ["Invalid", "Unit", "Nothing", "Null", "Bool", "Int", "Long", "Double", 
 ENUMS = {name: ("Kind", name) for name in KINDS}
 ENUMS |= {"Inv": ("Variance", "Invariant"), "Out": ("Variance", "Out"), "In": ("Variance", "In"), "Star": ("Variance", "Star")}
 ENUMS |= {name: ("VariableKind", name) for name in ("Local", "Param", "Global", "Prop", "Static", "BackingField")}
+BUILTINS = """Println Print StrLength StrIsEmpty StrUppercase StrLowercase StrSubstring ToInt ToLong ToDouble ToChar ToFloat ToByte ToShort ToString StrGet
+StrToCharArray StrPlus NewString CharCode CharMethod NewInstance MapSet EntryKey EntryValue Bitwise OperatorFun IsInitialized RefName Require Check ErrorCall
+Todo RequireNotNull CheckNotNull ArrayGet ArraySet ArraySize ArrayClone ArrayNew ArrayInit ArrayLiteral ToTypedArray EnumValues EnumValueOf TypeOf ThenToString
+SuspendIntrinsic ComposeKey UnsafeCoerce EnumEntries""".split()
+ENUMS |= {"NotBuiltin": ("Builtin", "None"), **{name: ("Builtin", name) for name in BUILTINS}}
 NUMBER = rf"(?<![\w.])types\.({'|'.join(ENUMS)})\b"
 # Records of a type's letters in other packages: K of @Metadata.
 OTHER = ("compiler/classfile/", "compiler/kmeta/", "compiler/syntax/types.blood", "compiler/gen/", "compiler/metadump/", "compiler/psi/")
@@ -256,7 +261,21 @@ pub enum VariableKind {
     BackingField
 }
 """
+BUILTIN = f"""/// The functions and properties that kc compiles itself, without a call or with one of another method.
+namespace types
+
+@derive(Copy, Eq, Hash, std.Enum)
+@repr(u8)
+pub enum Builtin {{
+    /// Any other.
+    None
+{"".join(f"    {name}{chr(10)}" for name in BUILTINS)}}}
+"""
 BY_HAND = [
+    ("compiler/check/callexpr.blood", "priv fn assertion(name: rt.Str) -> Option<u8>", "priv fn assertion(name: rt.Str) -> Option<types.Builtin>"),
+    ("compiler/check/arrayfuns.blood", "name: str, builtin: u8,", "name: str, builtin: types.Builtin,"),
+    ("compiler/check/builtinmember.blood", "conversion(name: rt.Str) -> (u8,", "conversion(name: rt.Str) -> (types.Builtin,"),
+    ("compiler/check/builtinmember.blood", "deprecatedConversion(r#from: types.Type, b: u8)", "deprecatedConversion(r#from: types.Type, b: types.Builtin)"),
     ("compiler/types/types.blood", "\n@repr(C)\n@derive(Copy)\npub struct Arg {", ENUMS_OF_SYMBOLS + "\n@repr(C)\n@derive(Copy)\npub struct Arg {"),
     ("compiler/types/types.blood", "impl rt.Key for Type {", """impl rt.Key for Variance {
     @inline(always) fn parts(_k: Self) -> u64 { 1 }
@@ -337,6 +356,14 @@ def record(path, text):
     if path.startswith("compiler/types/") or path in ("compiler/codegen/signature_writer.blood", "compiler/check/alias.blood", "compiler/check/infer.blood", "compiler/check/subtype.blood"):
         text = re.sub(r"(?m)^((?:pub |priv )?fn (?:variance_of\(v|Variance_String\(v|[^\n]*?\b(?:variance|side|declared|pos)): )u8", r"\1types.Variance", text)
         text = re.sub(r"(?m)^((?:pub |priv )?fn [^\n]*?\b(?:variance|side): )u8", r"\1types.Variance", text)
+    if path in ("compiler/types/types.blood", "compiler/syntax/types.blood", "compiler/check/types.blood"):
+        text = re.sub(r"(?m)^    (Builtin|builtin): u8 = 0,", r"    \1: types.Builtin = .None,", text)
+        text = re.sub(r"(const \w+_Builtin: rt\.Field<[\w.]+, )u8>", r"\1types.Builtin>", text)
+        text = re.sub(r"(Ptr\.(?:set_)?Builtin\(p: \w+(?:, v: |\) -> ))u8", r"\1types.Builtin", text)
+    if path == "compiler/check/types.blood":
+        text = text.replace("pub struct Sig {\n    b: u8 = 0,", "pub struct Sig {\n    b: types.Builtin = .None,").replace("Sig_b: rt.Field<check.Sig, u8>", "Sig_b: rt.Field<check.Sig, types.Builtin>")
+        text = text.replace("fn SigPtr.b(p: SigPtr) -> u8", "fn SigPtr.b(p: SigPtr) -> types.Builtin")
+    text = re.sub(r"(?m)^((?:pub |priv )?fn (?:assertion_kind|CheckerPtr\.assertCall|isArrayFactory|needs_value)\([^\n]*?\bbuiltin: )u8", r"\1types.Builtin", text)
     # An accessor of a kind that a record holds.
     return re.sub(r"(fn \w+Ptr\.\w*kind\(p: \w+\) -> )u8( needs \{ [\w. ]+ \} \{ \w+\.(?:embedded|child)\()", r"\1types.Kind\2", text)
 
@@ -349,6 +376,7 @@ def main():
         new = record(str(file), rewrite(str(file), text))
         if new != text:
             file.write_text(new)
+    Path("compiler/types/builtin.blood").write_text(BUILTIN)
     for path, old, new in BY_HAND:
         text = Path(path).read_text()
         if text.count(old) != 1:

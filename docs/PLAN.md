@@ -272,7 +272,7 @@ Known limits outside both phases:
   that reads this heap: a stored `fn(...)` can't use `rt.Go` from around it
   or open `std.Unsafe` or `rt.C` itself, and a C export can't be one. An enum
   with a case for each callback can, as in
-  [Reread](../compiler/check/operator.blood). It takes the same 8 bytes, and
+  [Reread](../compiler/check/compound_assignments.blood). It takes the same 8 bytes, and
   the checker knows what each case captured. It is aligned to 4 bytes though,
   not 8, so check the offsets when one replaces a callback inside a struct.
 - Smaller limits are marked `shortcut:` in the source.
@@ -308,7 +308,7 @@ the declarations, describes each one to the rules and reports what they return.
 
 ### The checks that follow control flow
 
-Another 38,800 lines of `check` follow control flow, compute constants and handle
+Another 43,300 lines of `check` follow control flow, compute constants and handle
 classes and names inside expressions. They are rewritten the same way, with one
 or more pull requests for each row.
 
@@ -327,8 +327,10 @@ or more pull requests for each row.
 | 11 | `context`, `dsl`, `subtype` | 3,749 | yes |
 | 12 | `receiver` | 2,796 | yes, but for `takeTypes` and which member comes before a value, which #233 changes |
 | 13 | `expr`, `memberexpr` | 3,288 | yes |
+| 14 | `typecheck`: checks for a type, casts, smart casts | 1,585 | yes |
+| 15 | `operator`, `binary`: operators, ranges, elvis, compound assignments | 2,945 | yes |
 
-The other 107,200 lines resolve calls, types and expressions or belong to
+The other 102,700 lines resolve calls, types and expressions or belong to
 plugins. Calls and types are part of the new inference, step 2 above. The plugins
 move into packages of their own.
 
@@ -347,7 +349,9 @@ for the new one.
 | 6 | `argmap`, `errorrecv`, `samecapt` | yes |
 | 7 | `pipeline`, `bodies`, `api`; `readiness` goes with the old inference | yes |
 | 8 | `branches` | yes, but for what the inference uses |
+| 9 | the arguments and parameters in `call` | yes. The choice between overloads goes with the old inference |
 | 10 | `actualalias`, `explicitctx`, `warn_inferredbounds`, `unsupported_feature`, `assignable`, `litarith`, `warn_emptyinter`, `invoketower` | yes, but for `retypeArith`, `invokeTakes` and three functions on constraints, which the inference uses |
+| 11 | `java`, which held the calls of constructors, the search for extensions and the choice between a constructor and a function | yes |
 
 ## Known gaps
 

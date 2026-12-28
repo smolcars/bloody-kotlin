@@ -225,6 +225,7 @@ fun a(o: Optional<Any?>, n: List<Int?>, r: Array<out Int?>, f: Foo<out Number?>,
 // ONLY JETBRAINS: Main.kt:27:7: UNRESOLVED_REFERENCE_WRONG_RECEIVER
 // ONLY JETBRAINS: Main.kt:22:5: UNRESOLVED_REFERENCE_WRONG_RECEIVER
 // ONLY JETBRAINS: Main.kt:21:5: UNRESOLVED_REFERENCE_WRONG_RECEIVER
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 class C { companion object }
 fun C.f() = 1
 val C.p get() = 1

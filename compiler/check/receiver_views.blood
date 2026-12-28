@@ -1,0 +1,120 @@
+/// The types that the value before a dot, or an operand, is looked at as: that of a builder's variable, the bound of a type parameter, or a component of an intersection
+namespace check
+
+/// Checks what comes before the dot of `x`. `want` is what a call expects of it. Returns the type of the value, and the one to find members in. The two differ for a variable that is known to be null and for the variables of a builder.
+fn CheckerPtr.check_before_dot(c: check.CheckerPtr, x: syntax.MemberPtr, want: types.Type) -> (types.Type, types.Type) needs { arena.Memory } {
+    c.set_dotRecv(x)
+    let value = c.value(c.standalone(x.X()), want)
+    c.set_dotRecv(syntax.MemberPtr {})
+    value = c.with_fixed_variable(x.X(), value)
+    (value, c.recvStub(x.X(), c.declaredIfNull(x.X(), value)))
+}
+
+/// The type of `x`, a variable whose declared type a builder still infers and that is smart cast to `t`. A member of it fixes the declared type, as one of the variable itself does. The value is of both types then, as in K2: `PTV & TargetType` after an assignment.
+priv fn CheckerPtr.with_fixed_variable(c: check.CheckerPtr, x: syntax.Node, t: types.Type) -> types.Type needs { arena.Memory } {
+    let .Ident(name) = syntax.node(x) else { return t }
+    if name.Sym().is_nil() || c.stubs().len() == 0 || !c.stub(t.Flex()).is_nil() { return t }
+    let declared = name.Sym().Type()
+    if c.stub(declared.Flex()).is_nil() { return t }
+    let known = c.without_variables(t)
+    let fixed = c.fixedStub(declared)
+    if types.Type.same(fixed, declared) || fixed.kind == .Invalid || known.kind == .Invalid || known.HasVars() || c.subtype(known, fixed) { return known }
+    c.intersect(arena.Row.of<types.Type>([known, fixed]))
+}
+
+/// The intersection `t` without the types that a builder still infers, if some are and some aren't
+priv fn CheckerPtr.without_variables(c: check.CheckerPtr, t: types.Type) -> types.Type needs { arena.Memory } {
+    if !t.IsIntersection() { return t }
+    let known = arena.Row<types.Type> {}
+    let components = t.Param().Bounds()
+    for each in components.view() { if c.stub(each.Flex().NonNull()).is_nil() { known.push(each) } }
+    if known.len() == 0 || known.len() == components.len() { return t }
+    let result = c.intersect(known)
+    if types.MayBeNull(t) { result.Nullable() } else { result }
+}
+
+/// The type to find the member of `x` in, for a value of type `t` that smart casts make several types at once. `x` then reads the value as that type.
+fn CheckerPtr.receiver_with_name(c: check.CheckerPtr, x: syntax.MemberPtr, t: types.Type) -> types.Type needs { arena.Memory } {
+    let t = c.castView(x.X(), t, x.Name())
+    let (of_union, is_union) = c.unionView(x, t)
+    if is_union {
+        x.set_X(check.checked(x.X(), of_union).as_node())
+        t = of_union
+    }
+    if c.component_with_name(t, x.Name()) is .Some(component) {
+        t = if types.MayBeNull(t) { component.Nullable() } else { component }
+        x.set_X(check.checked(x.X(), t).as_node())
+    }
+    t
+}
+
+/// The component of the intersection `t` in which kotlinc finds `name`, where looking in the whole intersection wouldn't find it. That's
+/// - a built-in type that has it if no class among the others does: `length` once an `x` is both an `A` and a `String`, but not `compareTo` for a `T : Comparable<T>` that is a `String`;
+/// - the first class that has it, if the first component is a built-in type that doesn't: `foo` once an `x` is an `A` and an `Int`.
+priv fn CheckerPtr.component_with_name(c: check.CheckerPtr, t: types.Type, name: arena.Bytes) -> Option<types.Type> needs { arena.Memory } {
+    if !t.IsIntersection() { return .None }
+    let components = t.Param().Bounds()
+    for i in 0i64..components.len() {
+        let component = components.at(i).NonNull()
+        if !check.finalBuiltin(component) || !c.has_built_in(component, name) { continue }
+        if c.is_in_other_component(components, i, name) { break }
+        return .Some(component)
+    }
+    let first = components.at(0).NonNull()
+    if !check.finalBuiltin(first) || c.has_built_in(first, name) { return .None }
+    for component in components.from(1).view() { if component.kind == .Class && c.hasNamed(component, name) { return .Some(component.NonNull()) } }
+    .None
+}
+
+/// Whether the built-in type `t` has a member or an extension `name`. `length` and `code` are built-in properties.
+priv fn CheckerPtr.has_built_in(c: check.CheckerPtr, t: types.Type, name: arena.Bytes) -> bool needs { arena.Memory } {
+    types.Type.same(t, types.StringType) && name.is("length") || types.Type.same(t, types.CharType) && name.is("code") || c.builtinNamed(t, name)
+}
+
+/// Whether one of the components but that at `i` has `name` and isn't a built-in type.
+priv fn CheckerPtr.is_in_other_component(c: check.CheckerPtr, components: arena.Row<types.Type>, i: i64, name: arena.Bytes) -> bool needs { arena.Memory } {
+    for j in 0i64..components.len() {
+        let component = components.at(j)
+        if j != i && !check.finalBuiltin(component.NonNull()) && c.hasNamed(component, name) { return true }
+    }
+    false
+}
+
+/// `x` as its bound, with the type of that, if its type `t` is a type parameter whose bound is a built-in type or a value class. Its members and operators are those of the bound: `x + 1` for a `T : Int`. The methods of a value class take the value that it holds.
+pub fn builtinBound(x: syntax.Node, t: types.Type) -> (syntax.Node, types.Type) needs { arena.Memory } {
+    if t.kind != .TypeParam { return (x, t) }
+    let bound = t.Param().Bound().NonNull()
+    // `T : X, X : Char`
+    while bound.kind == .TypeParam { bound = bound.Param().Bound().NonNull() }
+    if !bound.IsPrimitive() && bound.kind != .String && !types.IsValue(bound) { return (x, t) }
+    if types.MayBeNull(t) { bound = bound.Nullable() }
+    (check.checked(x, bound).as_node(), bound)
+}
+
+/// The operand `x` as the component of its type `t`, an intersection, that has the operator `name`, with the type of that. `x..2` for an `x` that is an `Int & String` is the `rangeTo` of `Int`, as in K2, not the one for all comparable types.
+pub fn CheckerPtr.opBound(c: check.CheckerPtr, x: syntax.Node, t: types.Type, name: arena.Bytes) -> (syntax.Node, types.Type) needs { arena.Memory } {
+    if name.is_empty() || !t.IsIntersection() { return (x, t) }
+    let .Some(component) = c.component_with_operator(t, name) else { return (x, t) }
+    let operand = if types.MayBeNull(t) { component.Nullable() } else { component }
+    (check.checked(x, operand).as_node(), operand)
+}
+
+/// The component of an intersection that has the operator built in, if only one does, or else the one that has it as a member or an extension
+priv fn CheckerPtr.component_with_operator(c: check.CheckerPtr, t: types.Type, name: arena.Bytes) -> Option<types.Type> needs { arena.Memory } {
+    let found: Option<types.Type> = .None
+    let count = 0i64
+    for each in t.Param().Bounds().view() {
+        let component = each.NonNull()
+        if operand_kind(component) is .Some(kind) && kind.has_operator(name.to_str()) {
+            found = .Some(component)
+            count += 1
+        }
+    }
+    if count == 1 { found } else { c.component_with_name(t, name) }
+}
+
+priv fn operand_kind(t: types.Type) -> Option<checks.OperandKind> needs { arena.Memory } {
+    if t.IsNumeric() { return .Some(.Number) }
+    if types.Type.same(t, types.CharType) { return .Some(.Char) }
+    if types.Type.same(t, types.StringType) { .Some(.String) } else { .None }
+}

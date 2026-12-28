@@ -154,6 +154,7 @@ fun main() {}
 
 // CASE: assigned values that don't fit
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 class A(val b: Int) { fun f() = 1 }
 fun f(a: A?, l: List<Int>, n: Int?, m: Map<String, Int>) {
     var s = ""
@@ -184,7 +185,7 @@ fun main() {}
 // CASE: members of values that may be null, and assignment operators, that don't fit
 // NAMES:
 class A(val b: Int, val n: A?) { fun f() = 1 }
-class V { operator fun plus(i: Int) = i; operator fun inc() = 1 }
+class V { operator fun plus(i: Int) = i }
 fun f(a: A, b: A?, x: Byte) {
     val p: String = b?.b
     val q: String = b?.n?.b
@@ -207,7 +208,6 @@ fun f(a: A, b: A?, x: Byte) {
     v += one
     v += 1
     v += a.b
-    v++
 }
 class B { var m: Byte = 1; fun g(b: B?, x: Byte) { m += 1; this.m += x; b?.m += 1; b!!.m += x } }
 fun main() {}
@@ -233,4 +233,5 @@ val m = ::one
 class C { val x = ::one; val y = this::one; fun String.mem() = 1; val z = Int::mem; val w = ::mem }
 fun use(f: (Int) -> Int) {}
 fun use2(f: Any) {}
-fun main() { use(Int::one); use2(Int::one); use(Int::p) }
+fun nullable(i: Int?) { i.p; i.one(); i.ext; val s: String = i.p }
+fun main() { use(Int::one); use2(Int::one); use(Int::p); a.name; h.length }

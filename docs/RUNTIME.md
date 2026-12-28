@@ -90,7 +90,7 @@ python3 tools/check_repeats.py
 ```
 
 The compiler generates a program's files at the same time. This compiles
-programs in which one file copies the inline functions of the other 12 times
+programs in which one file copies the inline functions of the other 10 times
 each, and fails if the classes aren't always the same. `--compiler` checks
 another executable.
 

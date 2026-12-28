@@ -371,6 +371,30 @@ that returns one. None has a fix planned yet.
   ends in a `ClassFormatError`.
 - Two classes whose names differ only in case overwrite each other on a disk that
   ignores case, as on macOS.
+- In the lambda of a builder such as `buildList`, the arguments of a call can't be
+  tried on a function. A library's function can then be called in place of the
+  program's of the same name, `with(make(null)) { }` or `with([1, 2]) { }`, if the
+  program's only takes the argument once its type is inferred.
+- A call with a lambda in it is no known argument when a function of the program is
+  chosen before a library's of the same name: `with(Implicit { }) { }` calls the
+  program's `with`, and is refused if that doesn't take an `Implicit`.
+- In `fun read(t: A) = if (t is B) t.x else 0`, where `A` and `B` each have an `x`
+  that can be read and only one has context parameters, JetBrains' reads that of the
+  smart cast. Ours refuses it as ambiguous.
+- Whether `t.x` is ambiguous between a property with context parameters and one
+  without isn't checked everywhere. `t.message` of a `T : Throwable` that also has a
+  `context(_: String) val message` is accepted, and so is a plain `x` in an
+  interface that inherits both. JetBrains' refuses both.
+- `p.x` is refused as ambiguous where the class has a `private` or `protected val x`
+  that the code can't see and a public `context(_: String) val x`. JetBrains' reads
+  the public one.
+- A delegated extension property isn't taken for the same property of a second
+  interface if only the delegate's type argument makes the bounds of their type
+  parameters equal: `class C(i: I<String>) : I<String> by i, J` for `<U : T> U.n` in
+  `I<T>` and `<U : String> U.n` in `J`. JetBrains' compiles it.
+- Of the properties `x` that a class inherits with different context parameters,
+  `a.x` always means the first supertype's. It is refused if only another one's
+  context argument is there.
 - A public inline function that calls an inline member of its own object, which
   calls the function's lambda: from another package, the call of a library that
   ours compiled ends in an `IllegalAccessError`.

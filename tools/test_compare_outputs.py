@@ -92,12 +92,13 @@ class Outputs(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "killed"):
             compare(["old", "new"], lambda _: dict(code=-9), ["-d", str(self.root / "out")], self.results)
 
-    def test_crash_while_collecting(self):
-        crashing = self.compiler("new")
-        crashing.write_text(crashing.read_text().replace("        if line.strip():\n", "        if not line.strip():\n            sys.exit(2)\n        else:\n"))
+    def test_a_server_that_ends(self):
+        """Its answer is like that of one that goes on, and the next request starts another."""
+        ending = self.compiler("new")
+        ending.write_text(ending.read_text().replace("print(json.dumps(compile(json.loads(line))), flush=True)", "sys.exit(print('{\"code\":0,\"exit\":true}'))"))
         line = json.dumps(["-d", str(self.root / "out")]).encode()
-        compiler = Compiler(crashing)
-        self.assertEqual([compiler.request(line).get("code") for _ in range(5)], [None] * 4 + [2])
+        compiler = Compiler(ending)
+        self.assertEqual([compiler.request(line) for _ in range(2)], [dict(answer='{"code":0}\n', err="")] * 2)
 
     def test_crash_at_the_end(self):
         proxy = self.root / "proxy"

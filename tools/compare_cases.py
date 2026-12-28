@@ -716,7 +716,7 @@ def refusals(folder, classpath, runtime=None):
         listing.write_text(classpath + "\n", encoding="utf-8")
         res = run("java", WORKER_SOURCE, "verify", listing)
     code, text = res
-    return text if code else ""
+    return text or f"java exited with {code}" if code else ""
 
 
 def compile_module(who, binary, plugin, sources, classpath, out, runtime=None, src_root=None, friend=None, extra=()):

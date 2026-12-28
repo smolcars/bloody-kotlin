@@ -149,7 +149,8 @@ def audit(evidence, root, app, digest, reference, exit_code):
 
 # The class extends one of Robolectric's that needs a hidden Android class, which only a device and
 # Robolectric's own runtime have.
-UNVERIFIED = {"element": {"io.element.android.features.call.impl.ui.RecordingShadowWebView"}}
+UNVERIFIED = {"element": {"io.element.android.features.call.impl.ui.RecordingShadowWebView: "
+                          "java.lang.NoClassDefFoundError: android/view/ViewRootImpl$CalledFromWrongThreadException"}}
 
 
 def verify_classes(run, app):
@@ -168,7 +169,7 @@ def verify_classes(run, app):
         subprocess.run([java, "-XX:-UsePerfData", HERE.parent / "CaseWorker.java", "verify", run / "classpaths.txt"],
                        stdout=stream, stderr=subprocess.STDOUT)
     log = (run / "classes.log").read_text()
-    refused = re.findall(r"^(.*): java\.lang\.\w+Error", log, re.M)
+    refused = re.findall(r"^.*: java\.lang\.\w+Error.*", log, re.M)
     # The last line is missing if the JVM died.
     if set(refused) - UNVERIFIED.get(app, set()) or not log.endswith(f" classes verified, {len(refused)} of them refused\n"):
         raise ValueError(f"The JVM refuses classes. See classes.log in {run.name}")

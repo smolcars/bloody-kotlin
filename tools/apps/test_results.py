@@ -327,17 +327,18 @@ class AuditTest(unittest.TestCase):
                 self.assertTrue(check(":app").endswith("1 classes verified, 0 of them refused\n"))
                 with self.assertRaisesRegex(ValueError, "refuses"):
                     check(":other")
+                known = unittest.mock.patch.dict("run.UNVERIFIED", app={"App: java.lang.NoClassDefFoundError: Base"})
+                with known:
+                    check(":other")
+                    with unittest.mock.patch("run.subprocess.run"), self.assertRaisesRegex(ValueError, "refuses"):
+                        check(":other")
                 # Store null where the JVM expects a number: iconst_1, istore_1 becomes aconst_null, istore_1.
                 app = out / "App.class"
                 self.assertEqual(app.read_bytes().count(b"\x04\x3c"), 1)
                 app.write_bytes(app.read_bytes().replace(b"\x04\x3c", b"\x01\x3c"))
-                with self.assertRaisesRegex(ValueError, "refuses"):
+                with known, self.assertRaisesRegex(ValueError, "refuses"):
                     check(":app")
                 self.assertIn("App: java.lang.VerifyError", (run / "classes.log").read_text())
-                with unittest.mock.patch.dict("run.UNVERIFIED", app={"App"}):
-                    check(":app")
-                    with unittest.mock.patch("run.subprocess.run"), self.assertRaisesRegex(ValueError, "refuses"):
-                        check(":app")
 
 
 if __name__ == "__main__":

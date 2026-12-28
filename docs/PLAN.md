@@ -259,6 +259,24 @@ that returns one. None has a fix planned yet.
   crashes.
 - An inline `suspend` member that keeps a crossinline `suspend` lambda in one of
   its own: `ClassFormatError`.
+- An inline `suspend` member of a value class has no `$$forInline` method. A caller
+  that kotlinc compiles then fails with a `VerifyError`, or never ends if the member
+  has a local `suspend` function.
+- A copy of a library's inline `suspend` function that calls its lambda among the
+  arguments of another call, as in `listOf(f(a()), b())`: if the lambda suspends, its
+  result is `COROUTINE_SUSPENDED`, or the program fails.
+- `super.f()` where `f` is an inline member: code generation fails.
+- `override fun f(): Unit? = null` for a `fun f(): T?` of an `I<Unit>` is refused.
+- A public inline function that calls an `internal` inline member: kotlinc refuses it.
+- `@Suppress("NOT_YET_SUPPORTED_LOCAL_INLINE_FUNCTION")` has an effect only on the
+  local function itself and on those in it, not on a function or file around it.
+- An object in a member of a value class: `enclosingMethod` of its class throws an
+  `InternalError`, as it names the member without `-impl`.
+- The same goes for an object or a class in a local function of a lambda that is
+  copied into an object: it names a method of the class around the lambda.
+- Objects in default values and `this(...)` have no enclosing constructor or
+  function in reflection, and one in a companion's initializer has the companion
+  as its enclosing class where JetBrains' has the class around it.
 - JetBrains' compiler crashes when it copies a lambda of a public inline function
   that we compiled, if the lambda starts with a `try` whose first instruction reads
   the lambda's only captured variable: `{ try { s.trim() } catch (_: Exception) {
@@ -268,8 +286,6 @@ that returns one. None has a fix planned yet.
   `inline fun f(g: (Number) -> Number = Bo(1)::h)`.
 - `run { if (b) return@run StringBuilder("a"); StringBuffer("b") }.toString()`:
   `VerifyError`, as the superclass of both isn't public.
-- A lambda in a local function of an object that is itself in a local function of
-  an object, and calls that function: `ClassFormatError`.
 - `null as T` with a `Comparable` for a reified `T` says "non-null type
   java.lang.Comparable" where JetBrains' says "kotlin.Comparable".
 - An object in an inline function keeps `T` in its generic superclass, `Base<T>`,

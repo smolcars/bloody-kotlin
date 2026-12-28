@@ -72,7 +72,7 @@ this order:
 5. [ ] **Package-by-package rewrite**, from the leaves up.
 6. [ ] **Go's runtime.** The garbage collector is gone: the server restarts
    instead. Channels, timers, stack frames, deferred calls and recovery are gone
-   too. Threads are next. What is left of the heap becomes a small typed arena.
+   too, and each piece of work runs on a thread of its own. What is left of the heap becomes a small typed arena.
 
 All of this is approved. Fixes for plugins and apps, the installer and a first
 release wait until it is done.

@@ -117,6 +117,10 @@ class Classes(unittest.TestCase):
         self.assertEqual(loop.stacks()[back[0][1]], 0)
         # The switch has three cases and its default, and each case a jump back.
         self.assertEqual(sorted(len(targets) for _, _, targets in pick.instructions() if targets), [1, 1, 1, 4])
+        self.assertEqual([at.value for at in pick.decoded() if at.value is not None], [[1, 2, 900000], 7, 9, 1])
+        self.assertEqual((sorted(loop.local_names), found.major >= 52), (["i", "n", "sum", "this"], True))
+        call = next(at for at in found.methods[0].code.decoded() if at.name)
+        self.assertEqual((call.owner, call.name, call.descriptor), ("java/lang/Object", "<init>", "()V"))
         self.assertEqual(class_problems(data), [])
 
     def test_loops_with_values_on_the_stack(self):

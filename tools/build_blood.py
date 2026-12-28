@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the compiler or its test runner directly from the checked-in Blood."""
+"""Build the compiler directly from the checked-in Blood."""
 import argparse
 from contextlib import contextmanager
 import json

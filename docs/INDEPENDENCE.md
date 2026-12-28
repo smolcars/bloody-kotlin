@@ -25,10 +25,10 @@ remain in history.
 | Unicode and text I/O | [text](../compiler/text) owns writers. [Unicode](../compiler/text/unicode) defines identifier categories, whitespace, case mapping and simple folding. [Byte operations](../rt/arena/text.blood) work on texts in the arena. |
 | Input | [Scanning](../rt/arena/scan.blood) and [UTF-8](../rt/utf8.blood) operate on borrowed bytes. |
 | Errors | [failures](../compiler/failures) owns messages, joined errors and typed lookup. |
-| Files | [disk](../compiler/disk) reads, writes and lists files, and works on paths. It gives an error with the operation, the path and the reason. The translated tests reach it through [files](../compiler/files). |
+| Files | [disk](../compiler/disk) reads, writes and lists files, and works on paths. It gives an error with the operation, the path and the reason. |
 | Time | [Clock values](../rt/clock) keep calendar and elapsed time separate. [Durations](../rt/duration) read and print intervals. |
 | Shared state | [Locks and atomic cells](../rt/shared) refer to state in the heap. [Worker groups and caches](../compiler/parallel) coordinate publication and reuse. |
-| Host integration | [Paths](../rt/paths) and [environment snapshots](../compiler/host/environment.blood). The compiler never starts a program. |
+| Host integration | [Paths](../rt/paths) and the [environment](../compiler/host/environment.blood). The compiler never starts a program. |
 | Classpath archives | [archive](../compiler/archive) reads JARs and the compressed resources of JDK images. The JARs of the tests come from a [small writer](../compiler/archive/writer_tests.blood). |
 | Server protocol | [protocol](../compiler/protocol) reads and writes JSON lines. |
 | Profiles | [profile](../compiler/profile) writes CPU and memory profiles. |
@@ -78,8 +78,7 @@ the external volume. Set `BLOOD_CACHE_DIR` there too, because Blood keeps
 each checkout's build cache in the user cache folder by default. Keep the
 temporary path short, because Blood creates a socket there and Linux limits
 its length. Kotlin fixture classes with names differing only in
-case must remain distinct. The test runner sets the kotlinc fixture cache
-beside the temporary directory. It uses the work folder's `home` for tests.
+case must remain distinct.
 
 `vars=$(python3 tools/fetch_inputs.py --sources) && eval "$vars"` downloads all of that
 except the JDK to `inputs` in the work folder, checks each file against its
@@ -128,7 +127,8 @@ python3 tools/check_same.py
 
 [CI](../.github/workflows/ci.yml) runs these for every pull request and fails on any difference from the
 baseline. A change that makes a report better also has to update the report.
-A pull request into a branch `proof/...` gets the job `check`, but not the long one, `programs`.
+A pull request into a branch `proof/...` gets the job `check`, but not the long one, `programs`, so nothing builds the compiler there.
+`check_tests.py` finds programs that got lost, but not native tests.
 Such a branch collects several pull requests, and the one that tests it against `main` runs everything.
 A draft runs nothing until it's marked as ready, and marking a pull request as a draft stops its run.
 Skipped checks aren't passed ones: a push seconds before the mark can leave the newest commit without a run.

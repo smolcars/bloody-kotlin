@@ -17,7 +17,7 @@ class BuildInputs(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name).resolve()
         for name in ("workspace.blood", "rt/heap.blood", "compiler/check/resolve.blood",
-                     "compiler/main.blood", "compiler/entry.blood", "tools/verification/entry.blood"):
+                     "compiler/main.blood", "compiler/entry.blood", "tools/build_blood.py"):
             file = self.root / name
             file.parent.mkdir(parents=True, exist_ok=True)
             file.write_text(name)

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run every check that a change to the compiler has to pass before it is merged.
 
-It fetches the pinned inputs, builds the compiler and its test runner and runs the same checks as
+It fetches the pinned inputs, builds the compiler and runs the same checks as
 CI, one at a time. --apps then builds the nine apps of docs/APPS.md, or those it names, with our
 compiler and compares them with their reference reports. A failed check doesn't stop the others. Needs Blood and a JDK 21
 on the path and BLOODY_KOTLIN_WORK.

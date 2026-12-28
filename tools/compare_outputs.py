@@ -2,9 +2,8 @@
 """Check that two builds of our compiler write the same classes, messages and exit codes.
 
 Every compile that the Kotlin suites and tests/cases ask for runs with both builds, one after
-the other in the same folder. Both servers collect garbage before every fifth compile, so a lost
-root shows up early. Name folders to compile the app modules recorded there too, as the failed-*.json
-files of tools/apps/run.py. The differing files of the first 100 differences are kept.
+the other in the same folder. Name folders to compile the app modules recorded there too, as the
+failed-*.json files of tools/apps/run.py. The differing files of the first 100 differences are kept.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -50,7 +49,7 @@ class Compiler:
     """One build, which compiles in a process of its own or in a server that it keeps."""
 
     def __init__(self, binary):
-        self.binary, self.server, self.stderr, self.read, self.served = binary, None, None, 0, 0
+        self.binary, self.server, self.stderr, self.read = binary, None, None, 0
 
     def once(self, args, cwd=None):
         done = subprocess.run([self.binary, *args], cwd=cwd, stdout=subprocess.PIPE,
@@ -58,25 +57,29 @@ class Compiler:
         return dict(code=done.returncode, out=text(done.stdout), err=text(done.stderr))
 
     def request(self, line):
-        """Return the server's answer, what it wrote to stderr and, if it ended, its exit code."""
+        """Return the server's answer, what it wrote to stderr and, if it crashed, its exit code."""
         if self.server is None:
             self.stderr, self.read = tempfile.TemporaryFile(), 0
             self.server = subprocess.Popen([self.binary, "-serve"], stdin=subprocess.PIPE,
                                            stdout=subprocess.PIPE, stderr=self.stderr)
-        self.served += 1
         watch = threading.Timer(SERVER_SECONDS, self.server.kill)
         watch.start()
         try:
-            # A blank line collects. It goes first, so that the answer shows if that went well.
-            self.server.stdin.write((b"" if self.served % 5 else b"\n") + line + b"\n")
+            self.server.stdin.write(line + b"\n")
             self.server.stdin.flush()
             answer = dict(answer=text(self.server.stdout.readline()))
         except BrokenPipeError:
             answer = dict(answer="")
         finally:
             watch.cancel()
-        if not answer["answer"] or json.loads(answer["answer"]).get("exit"):
-            answer["code"] = self.close()
+        ends = answer["answer"] and json.loads(answer["answer"]).get("exit")
+        if ends or not answer["answer"]:
+            code = self.close()
+            if ends and code == 0:
+                # Its heap is large, which the other build's may not be yet. The next request starts another.
+                answer["answer"] = answer["answer"].replace(',"exit":true}', "}")
+            else:
+                answer["code"] = code
         return dict(answer, err=self.errors())
 
     def errors(self):

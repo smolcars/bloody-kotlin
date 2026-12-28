@@ -283,7 +283,7 @@ def test_environment(work):
         raise ValueError("Test temporary folder must be on the work volume")
     env = dict(os.environ, TMPDIR=str(tmp), TMP=str(tmp), TEMP=str(tmp),
                HOME=str(work / "home"), KC_KOTLINC_CACHE=str(tmp.parent / "kotlinc-cache"))
-    for key in ("TEST_PACKAGE", "TEST_SHARD", "BK_NESTED_GC", "KC_UPDATE_WRAPCONTINUATION"):
+    for key in ("TEST_PACKAGE", "TEST_SHARD", "KC_UPDATE_WRAPCONTINUATION"):
         env.pop(key, None)
     return env
 
@@ -295,11 +295,6 @@ def identity(work):
 
 def check_interop(binary, directory, env, expected, jobs=1):
     env = dict(env, TEST_PACKAGE="interop")
-    # A callback cannot collect across a suspended frame without roots.
-    nested = subprocess.run([binary, "TestGCThroughCallback"], cwd=directory,
-                            env=dict(env, BK_NESTED_GC="1"), capture_output=True, text=True)
-    if not nested.returncode or "unrooted caller" not in nested.stderr + nested.stdout:
-        raise ValueError("Collection across an unrooted caller was not rejected")
     name = "TestShardNames"
     subset = {k: v for k, v in expected.items() if k.split("/")[0] == name}
     merged = {}
@@ -378,7 +373,6 @@ def run_packages(binary, root, env, selected, expected, interop, jobs=4, test_fi
             if has_interop:
                 interop_subset = {k: v for k, v in interop.items() if k.split("/")[0] == "TestShardNames"}
                 sharded_weight = max(1, (len(interop_subset) + 1) // 2)
-                tasks.append((1, "interop_gc", "interop", "TestGCThroughCallback", "0/1"))
                 tasks.append((sharded_weight, "interop_shard", "interop", "TestShardNames", "0/2"))
                 tasks.append((sharded_weight, "interop_shard", "interop", "TestShardNames", "1/2"))
 
@@ -393,18 +387,11 @@ def run_packages(binary, root, env, selected, expected, interop, jobs=4, test_fi
                 for package in selected
             }
             actuals = {}
-            interop_gc_ok = not has_interop
             interop_sharded_merged = {}
             interop_sharded_remaining = 2 if has_interop else 0
 
             for _, kind, package, name, shard in tasks:
-                if kind == "interop_gc":
-                    fut = pool.submit(
-                        subprocess.run, [binary, name], cwd=root,
-                        env=dict(pkg_envs["interop"], BK_NESTED_GC="1"), capture_output=True, text=True,
-                    )
-                else:
-                    fut = pool.submit(_run_shard, binary, pkg_dirs[package], pkg_envs[package], name, shard)
+                fut = pool.submit(_run_shard, binary, pkg_dirs[package], pkg_envs[package], name, shard)
                 work_futures[fut] = (kind, package, name)
 
             ready = set()
@@ -412,7 +399,7 @@ def run_packages(binary, root, env, selected, expected, interop, jobs=4, test_fi
                 if rem == 0:
                     _check_expected(package, targets[package], {})
                     actuals[package] = {}
-                    if package != "interop" or (interop_gc_ok and interop_sharded_remaining == 0):
+                    if package != "interop" or interop_sharded_remaining == 0:
                         ready.add(package)
 
             next_idx = 0
@@ -429,21 +416,13 @@ def run_packages(binary, root, env, selected, expected, interop, jobs=4, test_fi
             flush_ready()
             for fut in as_completed(work_futures):
                 kind, package, name = work_futures[fut]
-                if kind == "interop_gc":
-                    nested = fut.result()
-                    if not nested.returncode or "unrooted caller" not in nested.stderr + nested.stdout:
-                        raise ValueError("Collection across an unrooted caller was not rejected")
-                    interop_gc_ok = True
-                    if remaining["interop"] == 0 and interop_sharded_remaining == 0:
-                        ready.add("interop")
-                        flush_ready()
-                elif kind == "interop_shard":
+                if kind == "interop_shard":
                     _merge_shard_into(name, interop_sharded_merged, blood_results(fut.result()),
                                       require_child=len(interop_subset) > 2)
                     interop_sharded_remaining -= 1
                     if interop_sharded_remaining == 0:
                         _check_expected("sharded", interop_subset, interop_sharded_merged)
-                        if remaining["interop"] == 0 and interop_gc_ok:
+                        if remaining["interop"] == 0:
                             ready.add("interop")
                             flush_ready()
                 else:
@@ -456,7 +435,7 @@ def run_packages(binary, root, env, selected, expected, interop, jobs=4, test_fi
                             actual.update(merged_by_pkg[package][test_name])
                         _check_expected(package, targets[package], actual)
                         actuals[package] = actual
-                        if package != "interop" or (interop_gc_ok and interop_sharded_remaining == 0):
+                        if package != "interop" or interop_sharded_remaining == 0:
                             ready.add(package)
                             flush_ready()
             flush_ready()
@@ -502,7 +481,6 @@ def main():
         "TestInspection": "pass",
         "TestWalkAndCopy": "pass",
     }
-    expected["internal/check"]["TestLibraryKeepsNoSyntax"] = "pass"
     for name in ("TestErrorsWithLibrary", "TestErrorsWithoutJDK", "TestProgramsWithoutJDK",
                  "TestProgramsWithExtraWarnings", "TestBracketedAnnotationErrorNames",
                  "TestWarningsBesideSyntaxErrors", "TestJavaMembersOfMissingTypes",

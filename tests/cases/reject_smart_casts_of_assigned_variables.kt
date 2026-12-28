@@ -194,4 +194,8 @@ fun checkInInitializerAfterNull(first: String?) { var s = orNull(first ?: "a"); 
     println(s.length) } } }
 fun requiredWithLaterInMessage(first: String?) { var s = first; require(s != null) { later { s = "a" }; "none" }
     println(s.length) }
+fun checkAfterNull(first: String?) { var s = first; s = null; later { s = "a" }; if (s != null)
+    println(s.length) }
+fun checkInRunAfterNull(first: String?) { var s = first; s = null; later { s = "a" }; run { if (s != null)
+    println(s.length) } }
 fun main() {}

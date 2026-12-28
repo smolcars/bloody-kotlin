@@ -90,7 +90,11 @@ fun checkInSecondLater(first: String?) { var s = first?.trim(); later { s = "fir
 fun checkInSecondClass(first: String?) { var s = first?.trim(); class C { fun change() { s = "other" } }; class D { fun read() { if (s != null) println(s.length) } }; D().read(); C().change(); D().read() }
 fun checkBeforeLaterInLater(first: String?) { var s = first?.trim(); later { if (s != null) { later { s = "inner" }; println(s.length) } } }
 fun checkAfterLaterInTry(first: String?) { var s = first; try { later { s = "try" } } catch (e: Exception) { println("caught") }; if (s != null) println(s.length) }
+fun checkInInitializer(first: String?) { var s = first?.trim(); val o = object { init { if (s != null) println(s.length) } }; s = null; println(s) }
+fun argumentBesideLaterInRun(first: String?) { var s = first; two(s!!, run { later { s = "nested" } }); println(s.length) }
 fun main() {
+    for (s in listOf(null, " a")) checkInInitializer(s)
+    argumentBesideLaterInRun("ab")
     for (s in listOf(null, " a")) { checkBeforeLaterInLater(s); checkAfterLaterInTry(s) }
     for (s in listOf(null, " a")) { assignedByClassInRun(s); checkInSecondLater(s); checkInSecondClass(s) }
     requiredBesideLaterInRun("a")

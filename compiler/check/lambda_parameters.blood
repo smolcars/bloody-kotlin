@@ -1,0 +1,147 @@
+/// Questions about the parameters of a lambda: which it declares, and which it takes of its expected type
+namespace check
+
+/// Names the parameters of `x` that are taken apart, `{ (a, b) -> ... }`, and declares their components at the start of its body. The lambda is a `{ p -> val (a, b) = p; ... }` then, like a loop over pairs. It's done once, though a lambda may be checked more than once.
+pub fn CheckerPtr.destructureParams(c: check.CheckerPtr, x: syntax.LambdaPtr) needs { arena.Memory } {
+    let declarations = arena.Row<syntax.Node> {}
+    for p in x.Params().view() {
+        if p.Names().is_nil() || !p.Name().is_empty() { continue }
+        c.set_temps(c.temps() + 1)
+        p.set_Name(arena.Bytes.of("<destructured${c.temps()}>"))
+        let value = syntax.IdentPtr.new_(syntax.Ident { Name: p.Name() })
+        value.set_P(p.P())
+        let d = syntax.DestructurePtr.new_(syntax.Destructure { P: p.P(), Names: p.Names(), NamesP: p.NamesP(), Types: p.Types(), Annotations: p.EntryAnnotations(), Form: p.Form(), Init: value.as_node() })
+        if c.paramDestructs().is_nil() { c.set_paramDestructs(arena.Table.new<syntax.DestructurePtr, bool>()) }
+        c.paramDestructs().set(d, true)
+        declarations.push(d.as_node())
+    }
+    if declarations.len() > 0 { x.Body().set_Stmts(declarations.with_all(x.Body().Stmts())) }
+}
+
+/// Reports a component of a parameter that is taken apart if it has the name of another parameter: `{ [a, b], a -> }`. It's declared in the body, where it would hide that.
+pub fn CheckerPtr.entryParamClash(c: check.CheckerPtr, x: syntax.LambdaPtr) needs { arena.Memory } {
+    let whole = arena.Table.new<arena.Bytes, syntax.LambdaParamPtr>()
+    for p in x.Params().view() { if p.Names().is_nil() && (!p.Name().is("_") || p.Quoted()) { whole.set(p.Name(), p) } }
+    for p in x.Params().view() {
+        for i in 0..p.Names().len() {
+            let name = p.Names().at(i)
+            let is_quoted = !p.Form().is_nil() && i < p.Form().Entries().len() && p.Form().Entries().at(i).Quoted
+            let other = whole.get(name)
+            if other.is_nil() || name.is("_") && !is_quoted || i >= p.NamesP().len() { continue }
+            for at in [p.NamesP().at(i), other.P()] { if !c.hasErrorAt(at, arena.text("conflicting declarations")) { c.refuse_lambda(at, .SameName, [name.to_str()]) } }
+        }
+    }
+}
+
+/// kotlinc's name for the error of a parameter of `x` without a type. `is_known` is whether a function type is expected.
+pub fn CheckerPtr.untypedParamName(c: check.CheckerPtr, x: syntax.LambdaPtr, is_known: bool) -> arena.Bytes needs { arena.Memory } {
+    // An annotation's argument is one of a call too: `@A([{ it -> }])`.
+    let is_in_annotation = c.annotArgs() > 0 && c.clAnnotationResolution()
+    arena.Bytes.of(checks.untyped_parameter_error(is_known || is_in_annotation || c.argLambda(x) || c.itResults().get(x)))
+}
+
+/// How a message describes parameters of the types `parameters`
+pub fn paramsString(parameters: arena.Row<types.Type>) -> arena.Bytes needs { arena.Memory } { arena.Bytes.of(checks.described_parameters([p.String().to_str() for p in parameters.view()])) }
+
+/// Whether `l`, for which no type is expected, needs one for its parameters: it declares them without types, it uses an `it` that isn't declared around it, or the lambda that is its result needs one.
+pub fn CheckerPtr.needsParams(c: check.CheckerPtr, l: syntax.LambdaPtr) -> bool needs { arena.Memory } {
+    if l.Arrow() { return l.Params().len() > 0 && !l.Params().any_match({ p => !p.Type().is_nil() }) }
+    let (outer, _, _) = c.r#scope().lookup(arena.text("it"))
+    if !outer.is_nil() { return false }
+    let uses_it = false
+    syntax.Inspect(l.Body().as_node(), { n =>
+        if syntax.node(n) is .Ident(name) && name.Name().is("it") { uses_it = true }
+        // Another lambda has an `it` of its own.
+        let is_lambda = syntax.node(n) is .Lambda(_)
+        !uses_it && !is_lambda
+    })
+    if uses_it { return true }
+    let result = check.resultLambda(l)
+    !result.is_nil() && c.needsParams(result)
+}
+
+/// Whether `l` declares parameters, and the types of all. K2 checks such a lambda on its own, and its type is a lower bound of the variable that it's passed for.
+pub fn typedParams(l: syntax.LambdaPtr) -> bool needs { arena.Memory } { l.Params().len() > 0 && !l.Anon() && l.Ref().is_nil() && !check.untypedParams(l) }
+
+/// Whether the function type `t` takes as many parameters as `l` names, and nothing if `l` names none
+pub fn takesParamsOf(l: syntax.LambdaPtr, t: types.Type) -> bool needs { arena.Memory } {
+    if l.Params().len() == 0 { return check.noInputs(t) }
+    t.IsFunc() && !t.has_receiver && !t.IsSuspendFunc() && t.Contexts() == 0 && types.ArgsPtr.Len(t.args) - 1 == l.Params().len()
+}
+
+/// Whether `l`, passed for the variable `variable` of `s`, has the type that the known bounds of the variable would give it. That's so if they're lower bounds that take as many parameters as `l` declares, with types, or none if it has none. The variable is above the types of all these lambdas then, not only that of the first: `() -> Number & Comparable<*>` for `select({ 1 }, { 1f })`.
+pub fn ownLambda(s: check.SystemPtr, variable: check.TvarPtr, l: syntax.LambdaPtr) -> bool needs { arena.Memory } {
+    // No function type among the bounds gives it its inputs.
+    if check.typedParams(l) && !variable.lower().any_match({ t => gives_inputs(s, t) }) && !variable.upper().any_match({ t => gives_inputs(s, t) }) { return true }
+    if variable.upper().any_match({ t => s.proper(t) }) { return false }
+    if l.Params().len() > 0 && (l.Anon() || check.untypedParams(l)) { return false }
+    !variable.lower().any_match({ lower =>
+        let t = s.apply(lower)
+        // The `Nothing?` of null only makes the lambda's type nullable.
+        let is_null = t.kind == .Null || t.kind == .Nothing && t.is_nullable
+        !is_null && !t.HasVars() && !check.takesParamsOf(l, t)
+    })
+}
+
+/// Whether the bound `t` is a known function type, or an interface that a lambda converts to
+priv fn gives_inputs(s: check.SystemPtr, t: types.Type) -> bool needs { arena.Memory } {
+    let t = s.apply(t)
+    if t.HasVars() { return false }
+    let (method, _) = s.c().samTarget(t.Flex())
+    t.Flex().IsFunc() || !method.is_nil()
+}
+
+// The receiver and the context parameters
+
+/// Notes that `e`, if it's a lambda with an arrow, may take an expected receiver as its first parameter. K2 allows that in a lambda that isn't checked against the type of a parameter: `val f: String.() -> String = { s -> s }` and `id { s: Sample -> }` for a `Sample.() -> Unit`, but not `takeLambda { s -> s }` for a `takeLambda(f: String.() -> String)`.
+pub fn CheckerPtr.markRecvParam(c: check.CheckerPtr, e: syntax.Node) needs { arena.Memory } {
+    let .Lambda(l) = syntax.node(e) else { return }
+    if !l.Arrow() || l.Anon() || !l.Ref().is_nil() { return }
+    if c.recvParamLambdas().is_nil() { c.set_recvParamLambdas(arena.Table.new<syntax.LambdaPtr, bool>()) }
+    c.recvParamLambdas().set(l, true)
+}
+
+/// Whether `x` declares the context parameters and the receiver of its expected function type as its first parameters. K2 allows it in a lambda that may take a receiver so (see `markRecvParam`), and in an anonymous function that declares neither: `{ x: String, y -> "" }` for a `context(String) (Int) -> String`.
+pub fn CheckerPtr.leadingContexts(c: check.CheckerPtr, x: syntax.LambdaPtr, w: check.LambdaWant) -> bool needs { arena.Memory } {
+    if w.ctx == 0 || x.Params().len() != w.params.len() { return false }
+    if x.Anon() { x.AnonCtx().len() == 0 && x.AnonRecv().is_nil() } else { c.recvParamLambdas().get(x) }
+}
+
+// Which lambdas are passed
+
+/// Whether K2 checks `x` as a part of a call: an argument, or the result of a lambda that is one. The branches of an `if`, `when` or `try` and the operand of `!!` count as arguments. It's asked about lambdas with errors only, so those of the file are looked for when it's asked first.
+pub fn CheckerPtr.argLambda(c: check.CheckerPtr, x: syntax.LambdaPtr) -> bool needs { arena.Memory } {
+    if c.argLambdas().is_nil() {
+        c.set_argLambdas(arena.Table.new<syntax.LambdaPtr, bool>())
+        c.note_passed_in_class(syntax.ClassDeclPtr.new_(syntax.ClassDecl { Members: c.file().Decls() }))
+    }
+    c.argLambdas().get(x)
+}
+
+priv fn CheckerPtr.note_passed_in_class(c: check.CheckerPtr, class: syntax.ClassDeclPtr) needs { arena.Memory } {
+    syntax.InspectClass(class, { n =>
+        c.note_passed_in(n)
+        true
+    })
+}
+
+/// Notes the lambdas that `n` itself passes on.
+priv fn CheckerPtr.note_passed_in(c: check.CheckerPtr, n: syntax.Node) needs { arena.Memory } {
+    match syntax.node(n) {
+        .Call(call) => { for a in call.Args().view() { c.note_passed(a) } }
+        .NotNull(x) => c.note_passed(x.X())
+        .If(_) | .When(_) | .Try(_) => { for b in check.branches_of(n).view() { c.note_last_lambda(b) } }
+        .ObjectExpr(x) => c.note_passed_in_class(x.Decl())
+        .LocalClass(x) => c.note_passed_in_class(x.Decl())
+        _ => {}
+    }
+}
+
+/// Notes `argument` and its result if they are lambdas.
+priv fn CheckerPtr.note_passed(c: check.CheckerPtr, argument: syntax.Node) needs { arena.Memory } {
+    let .Lambda(l) = syntax.node(argument) else { return }
+    c.argLambdas().set(l, true)
+    c.note_last_lambda(l.Body())
+}
+
+priv fn CheckerPtr.note_last_lambda(c: check.CheckerPtr, b: syntax.BlockPtr) needs { arena.Memory } { if syntax.node(check.lastExpr(b)) is .Lambda(l) { c.argLambdas().set(l, true) } }

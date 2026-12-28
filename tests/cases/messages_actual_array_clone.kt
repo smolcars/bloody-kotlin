@@ -6,17 +6,12 @@ expect class Numbers { fun clone(): Numbers }
 expect class Marked {
     @IgnorableReturnValue fun clone(): Marked
 }
-
-expect class Own {
-    fun marked(): Int
-}
 // FILE: Main.kt
 actual typealias Numbers = IntArray
 
 actual typealias Marked = LongArray
 
-actual class Own {
-    @IgnorableReturnValue actual fun marked(): Int = 1
+fun main() {
+    intArrayOf(1)
+    intArrayOf(1).clone()
 }
-
-fun main() {}

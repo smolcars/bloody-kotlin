@@ -1,930 +1,192 @@
+/// Reports declarations that have the same signature in a class file. `checks.JvmMember` has the rules, and here are the answers
+/// that need Kotlin's view of the declarations.
 namespace check
 
-// jvmDesc returns f's method descriptor, as memberDesc does, or "" if any
-// of its receiver, context parameters or parameters has no JVM type, as
-// one whose class is unresolved: memberDesc then leaves the receiver or
-// contexts out, and a descriptor without them could clash with another.
-@overflow(wrap)
-pub fn jvmDesc(f: types.FunSymPtr) -> rt.Str needs { rt.Go } {
-    if rt.Str.eq(f.Desc(), rt.Str { v: 0 }) {
-        let (_, ok) = types.ParamsDesc(f.Contexts())
-        if !ok {
-            return rt.Str { v: 0 }
-        }
-        if f.Ext() {
-            let (_, ok) = types.ParamDesc(f.Recv())
-            if !ok {
-                return rt.Str { v: 0 }
-            }
-        }
+/// Reports the declarations of the file that have the same signature in a class or in its facade, as `f(List<A>)` and `f(List<B>)`
+/// without `@JvmName`, or `val x` and `fun getX()`, and those that override an inherited method on the JVM by accident.
+pub fn CheckerPtr.checkClashes(c: check.CheckerPtr) needs { rt.Go } {
+    let members = c.members_of_file()
+    c.report_clashing(members)
+    for member in members {
+        if !member.is_private && checks.is_final_in_object(member.signature) { c.report_accidental_override(member.origin.position, member.signature) }
     }
-    return check.memberDesc(f)
+    let classes = c.classes()
+    for i in 0..classes.len() {
+        c.check_getters_of_java(classes.at(i))
+        c.classClashes(classes.at(i))
+    }
 }
 
-// classClashes reports the JVM signature clashes of class d: its members'
-// with each other's, with those it inherits that they don't override, and
-// those of members it inherits from different supertypes.
-@overflow(wrap)
+priv fn CheckerPtr.report_clash(c: check.CheckerPtr, at: syntax.Pos, signature: str) needs { rt.Go } {
+    c.errorf(at, rt.text("CONFLICTING_JVM_DECLARATIONS"), rt.text("platform declaration clash: the following declarations have the same JVM signature (%s)"), rt.slice_of([bridge.text(rt.Str.of(signature))]))
+}
+
+priv fn CheckerPtr.report_accidental_override(c: check.CheckerPtr, at: syntax.Pos, signature: str) needs { rt.Go } {
+    c.errorf(at, rt.text("ACCIDENTAL_OVERRIDE"), rt.text("accidental override: the following declarations have the same JVM signature (%s)"), rt.slice_of([bridge.text(rt.Str.of(signature))]))
+}
+
+/// Reports the members of one class or file that have the same signature.
+priv fn CheckerPtr.report_clashing(c: check.CheckerPtr, members: [checks.JvmMember<MemberOrigin>]) needs { rt.Go } {
+    let clashing = checks.clashing_members(members, { a, b =>
+        if c.has_conflict(a.function) && c.has_conflict(b.function) { .Reported } else if syntax.Pos.same(a.position, b.position) { .AtOnePlace } else { .AtBoth }
+    })
+    for i in clashing { c.report_clash(members[i].origin.position, members[i].signature) }
+}
+
+/// Whether `f` is reported as one of conflicting overloads.
+priv fn CheckerPtr.has_conflict(c: check.CheckerPtr, f: types.FunSymPtr) -> bool needs { rt.Go } {
+    !f.is_nil() && c.u().conflicted().get(rt.Iface { t: typeid.T_types_FunSymPtr, d: f.h.to_u64() })
+}
+
+/// Reports the properties of the class `d` whose getter a Java supertype has as a method: a Kotlin property doesn't override a
+/// Java getter.
+priv fn CheckerPtr.check_getters_of_java(c: check.CheckerPtr, d: syntax.ClassDeclPtr) needs { rt.Go } {
+    for i in 0..d.CtorParams().len() {
+        let p = d.CtorParams().at(i)
+        if !p.PropSym().is_nil() && !p.Override() { c.check_getter_of_java(d.Sym(), p.PropSym(), (syntax.ModifiersPtr { h: p.h }).Start(p.P())) }
+    }
+    for i in 0..d.Members().len() {
+        if syntax.node(d.Members().at(i)) is .PropDecl(p) && p.Recv().is_nil() && !p.Sym().is_nil() {
+            // One with `override` overrides a Kotlin property, or nothing.
+            if !p.Override() { c.check_getter_of_java(d.Sym(), p.Sym(), (syntax.ModifiersPtr { h: p.h }).Start(p.P())) }
+        }
+    }
+}
+
+priv fn CheckerPtr.check_getter_of_java(c: check.CheckerPtr, class: types.ClassSymPtr, p: types.VarSymPtr, at: syntax.Pos) needs { rt.Go } {
+    if p.Private() || p.GetterPrivate() || p.JvmField() || p.Const() { return }
+    check.ensureVar(p)
+    let (descriptor, has_type) = types.Desc(types.GetterType(p))
+    if !has_type { return }
+    let name = types.GetterJVM(p)
+    let signature = name.concat(rt.text("()")).concat(descriptor)
+    let is_taken = false
+    class.Supertypes({ s =>
+        if s != class && s.External() && s.KotlinName().is_empty() && !check.has_kotlin_class(s.Name()) {
+            is_taken = s.Methods().get(name).any_match({ g => g.Params().len() == 0 && !g.Static() && !g.Private() && g.JVM().concat(types.FunDesc(g)).eq(signature) })
+        }
+        !is_taken
+    })
+    if is_taken { c.report_accidental_override(at, signature.to_str()) }
+}
+
+/// Reports the clashes of the class `d`: of its members with each other and with those it inherits without overriding them, and of
+/// members it inherits from different supertypes.
 pub fn CheckerPtr.classClashes(c: check.CheckerPtr, d: syntax.ClassDeclPtr) needs { rt.Go } {
-    let frame_ = rt.frame(20)
-    defer { rt.unframe(frame_) }
-    let cls = d.Sym()
-    if cls.is_nil() || d.Expect() || d.Annotation() {
-        return
+    let class = d.Sym()
+    if class.is_nil() || d.Expect() || d.Annotation() { return }
+    c.check_constructor_clashes(d)
+    if class.Value() { return }
+    let own = c.members_of_class(d)
+    let companion = class.Companion()
+    // The copies of the companion object's @JvmStatic members clash with the statics of the class's companion blocks.
+    if !companion.is_nil() && check.companionBlocks(d).len() > 0 {
+        for copy in c.static_copies(companion) { own.push(copy.clone()) }
     }
-    c.ctorClashes(d)
-    if cls.Value() {
-        return
+    c.report_clashing(own)
+    c.check_renamed_fields(d)
+    if has_several_big_functions(class) {
+        c.errorf(d.P(), rt.text("CONFLICTING_INHERITED_JVM_DECLARATIONS"), rt.text("inherited platform declarations clash: class '%s' implements several function types with more than 22 parameters"), rt.slice_of([bridge.text(class.DisplayName())]))
     }
-    let own = rt.Ptr.at<rt.Slice<check.JvmMember>>(frame_.at, c.classMembers(d))
-    let comp = cls.Companion()
-    if !comp.is_nil() && check.companionBlocks(d).len() > 0 {
-        // The static copies of the companion object's @JvmStatic
-        // members, which clash with its companion blocks' statics.
-        let t1_ = c.jvmStaticCopies(comp)
-        own.set(own.get().push_all(t1_))
+    let inherited = c.inherited_members(class)
+    let in_default_impls = c.check_accidental_overrides(class, own, inherited)
+    if class.Interface() {
+        // Methods with a body that clash do so in the interface's DefaultImpls class too. kotlinc reports that at the interface.
+        let clash = if in_default_impls.is_some() { in_default_impls } else { checks.clash_of_bodies(own) }
+        if clash is .Some(signature) { c.report_clash(d.P(), signature) }
     }
-    c.sameContainer(own.get())
-    c.copiedFieldClashes(d)
-    if c.bigArityFuns(cls) {
-        let t2_ = cls.DisplayName()
-        c.errorf(d.P(), rt.text("CONFLICTING_INHERITED_JVM_DECLARATIONS"), rt.text("inherited platform declarations clash: class '%s' implements several function types with more than 22 parameters"), rt.slice_at<rt.Iface>(frame_.at + 2, [bridge.text(t2_)]))
+    if !companion.is_nil() { c.check_static_functions(companion, inherited) }
+    let this = class.This()
+    let clash = checks.clash_of_inherited(own, inherited, { a, b => c.is_same_member(this, a, b) }, { a, b =>
+        c.is_same_inherited(class, a, b) || c.is_same_member(this, a, b) && !c.differ_in_nullability(a.function, b.function, a.through, b.through)
+    })
+    if clash is .Some(signature) {
+        c.errorf(d.P(), rt.text("CONFLICTING_INHERITED_JVM_DECLARATIONS"), rt.text("inherited platform declarations clash: the following declarations have the same JVM signature (%s)"), rt.slice_of([bridge.text(rt.Str.of(signature))]))
     }
-    let inherited = c.inheritedMembers(cls)
-    let this = cls.This()
-    let ownSigs = rt.Map.make<rt.Str, bool>(0)
-    let ownCount = rt.Map.make<rt.Str, i64>(0)
-    let items = own.get()
-    for i in 0i64..items.len() {
-        let t6_ = own.get().at(i).sig
-        ownCount.set(t6_, ownCount.get(t6_) + 1)
-    }
-    let defaultImpls = rt.Str { v: 0 }
-    // the signature of a clash in DefaultImpls
-    let items = own.get()
-    for i in 0i64..items.len() {
-        let m = check.JvmMemberPtr { h: rt.handle(own.get().addr(i)) }
-        ownSigs.set(m.sig(), true)
-        if m.private() || m.field() {
+}
+
+/// Reports the class's own members that override an inherited one on the JVM, but not in Kotlin. The result is the first signature
+/// that two of them with a body have.
+priv fn CheckerPtr.check_accidental_overrides(c: check.CheckerPtr, class: types.ClassSymPtr, own: [checks.JvmMember<MemberOrigin>], inherited: [checks.JvmMember<MemberOrigin>]) -> Option<str> needs { rt.Go } {
+    let of_bodies: Option<str> = .None
+    let count = Map.new<str, u64>()
+    for member in own { count.insert(member.signature.clone(), 1 + (count.get(member.signature) ?? 0)) }
+    for member in own {
+        let origin = member.origin
+        if member.is_private || member.is_field { continue }
+        let is_function = !origin.function.is_nil() && origin.property.is_nil() && origin.extension_property.is_empty()
+        if is_function && !member.is_static && !member.is_added && c.check_mixed_override(class, origin) { continue }
+        if !class.Interface() && !member.is_static && checks.is_final_in_object(member.signature) {
+            c.report_accidental_override(origin.position, member.signature)
             continue
         }
-        if !m.fun().is_nil() && (!m.accessor()) && (!m.static()) && (!m.synth()) && c.mixedOverrideClash(cls, m) {
-            continue
-        }
-        if (!cls.Interface()) && (!m.static()) && check.is_final_in_object(m.sig()) {
-            c.errorf(m.pos(), rt.text("ACCIDENTAL_OVERRIDE"), rt.text("accidental override: the following declarations have the same JVM signature (%s)"), rt.slice_at<rt.Iface>(frame_.at + 4, [bridge.text(m.sig())]))
-            continue
-        }
-        if ownCount.get(m.sig()) > 1 {
-            // Its own declarations clash: kotlinc reports only that
-            // (CONFLICTING_JVM_DECLARATIONS), as for two delegated
-            // members of the same signature.
-            continue
-        }
-        let items = inherited
-        for j in 0i64..items.len() {
-            let g = check.JvmMemberPtr { h: rt.handle(inherited.addr(j)) }
-            if g.block() {
-                // A superclass's companion block static: a static of the
-                // class's blocks hides one of the same Kotlin signature,
-                // and clashes with another, or with an overload kotlinc
-                // adds.
-                if rt.Str.eq(g.sig(), m.sig()) && m.static() && (m.synth() || (!c.sameMember(this, m, g))) {
-                    c.errorf(m.pos(), rt.text("ACCIDENTAL_OVERRIDE"), rt.text("accidental override: the following declarations have the same JVM signature (%s)"), rt.slice_at<rt.Iface>(frame_.at + 6, [bridge.text(m.sig())]))
-                    break
-                }
-                continue
-            }
-            if rt.Str.eq(g.sig(), m.sig()) && (!g.static()) && c.blockHides(this, m, g) {
-                continue
-            }
-            if rt.Str.eq(g.sig(), m.sig()) && (g.static() || check.inlineMember(g) || ((!c.sameMember(this, m, g)) && (!c.overridesViaJava(cls, m, g)) && (!c.joinedByJava(cls, m, g)))) {
-                c.errorf(m.pos(), rt.text("ACCIDENTAL_OVERRIDE"), rt.text("accidental override: the following declarations have the same JVM signature (%s)"), rt.slice_at<rt.Iface>(frame_.at + 8, [bridge.text(m.sig())]))
-                if cls.Interface() && check.withBody(m) && check.withBody(g) && rt.Str.eq(defaultImpls, rt.Str { v: 0 }) {
-                    defaultImpls = m.sig()
-                }
-                break
-            }
-        }
+        // If the class's own declarations clash, kotlinc reports only that, as for two delegated members with one signature.
+        if (count.get(member.signature) ?? 0) > 1 { continue }
+        let overridden = checks.accidentally_overridden(member, inherited, { own, other => c.relation(class, own, other) }) ?? { continue }
+        c.report_accidental_override(origin.position, member.signature)
+        if of_bodies.is_none() && member.has_body && inherited[overridden].has_body { of_bodies = .Some(member.signature.clone()) }
     }
-    if cls.Interface() {
-        // Members with bodies that clash clash again in the interface's
-        // DefaultImpls class too, which kotlinc reports at the interface.
-        let seen = rt.Map.make<rt.Str, bool>(0)
-        let items = own.get()
-        for i in 0i64..items.len() {
-            let m = check.JvmMemberPtr { h: rt.handle(own.get().addr(i)) }
-            if check.withBody(m) && (!m.private()) {
-                if seen.get(m.sig()) && rt.Str.eq(defaultImpls, rt.Str { v: 0 }) {
-                    defaultImpls = m.sig()
-                }
-                seen.set(m.sig(), true)
-            }
-        }
-        if !rt.Str.eq(defaultImpls, rt.Str { v: 0 }) {
-            c.errorf(d.P(), rt.text("CONFLICTING_JVM_DECLARATIONS"), rt.text("platform declaration clash: the following declarations have the same JVM signature (%s)"), rt.slice_at<rt.Iface>(frame_.at + 10, [bridge.text(defaultImpls)]))
-        }
-    }
-    let comp = cls.Companion()
-    if !comp.is_nil() {
-        c.jvmStaticClashes(comp, inherited, this)
-    }
-    // Members inherited from different supertypes, which the class
-    // doesn't declare one of. As kotlinc's JVM backend, one that a member
-    // of the class (declared or delegated) overrides with another
-    // signature is that member's bridge there: a bridge and a member
-    // inherited as it is don't clash, as the bridge overrides it, but two
-    // bridges of different members do.
-    let items = inherited
-    for i in 0i64..items.len() {
-        let g = check.JvmMemberPtr { h: rt.handle(inherited.addr(i)) }
-        if ownSigs.get(g.sig()) || g.static() {
-            continue
-        }
-        let bg = check.CheckerPtr_classClashes_bridgedBy(own, c, this, g)
-        let j = i + 1
-        while j < inherited.len() {
-            let h = check.JvmMemberPtr { h: rt.handle(inherited.addr(j)) }
-            if !rt.Str.eq(h.sig(), g.sig()) || h.static() {
-                j += 1
-                continue
-            }
-            let bh = check.CheckerPtr_classClashes_bridgedBy(own, c, this, h)
-            if bg >= 0 || bh >= 0 {
-                if bg >= 0 && bh >= 0 && bg != bh {
-                    c.errorf(d.P(), rt.text("CONFLICTING_INHERITED_JVM_DECLARATIONS"), rt.text("inherited platform declarations clash: the following declarations have the same JVM signature (%s)"), rt.slice_at<rt.Iface>(frame_.at + 16, [bridge.text(g.sig())]))
-                    return
-                }
-                j += 1
-                continue
-            }
-            if !c.is_same_inherited(cls, g, h) && (!c.sameMember(this, g, h) || c.javaNullabilityClash(g, h)) {
-                c.errorf(d.P(), rt.text("CONFLICTING_INHERITED_JVM_DECLARATIONS"), rt.text("inherited platform declarations clash: the following declarations have the same JVM signature (%s)"), rt.slice_at<rt.Iface>(frame_.at + 18, [bridge.text(g.sig())]))
-                return
-            }
-            j += 1
-        }
-    }
+    of_bodies
 }
 
-@overflow(wrap)
-pub fn CheckerPtr_classClashes_bridgedBy(own: rt.Ptr<rt.Slice<check.JvmMember>>, c: check.CheckerPtr, this: types.Type, g: check.JvmMemberPtr) -> i64 needs { rt.Go } {
-    let items = own.get()
-    for k in 0i64..items.len() {
-        let o = check.JvmMemberPtr { h: rt.handle(own.get().addr(k)) }
-        if !rt.Str.eq(o.sig(), g.sig()) && (!o.static()) && (!o.private()) && (!o.field()) && c.sameMember(this, o, g) {
-            return k
-        }
-    }
-    return -1i64
+/// How Kotlin sees a member of `class` and an inherited one with its signature.
+priv fn CheckerPtr.relation(c: check.CheckerPtr, class: types.ClassSymPtr, own: MemberOrigin, inherited: checks.JvmMember<MemberOrigin>) -> checks.Relation needs { rt.Go } {
+    let other = inherited.origin
+    let this = class.This()
+    if inherited.is_in_companion_block { return if c.is_same_member(this, own, other) { .Same } else { .Different } }
+    if c.is_hiding_static(this, own, other) { return .Hides }
+    if other.is_inline() { return .Different }
+    if c.is_same_member(this, own, other) || c.overrides_through_java(class, own, other) || c.is_joined_by_java(class, own.function, other) { .Same } else { .Different }
 }
 
-// ctorClashes reports the constructors of class d that have the same JVM
-// descriptor but not the same parameter types: one that takes a value
-// class's instance takes its underlying value, and List<A> is List<B>.
-@overflow(wrap)
-pub fn CheckerPtr.ctorClashes(c: check.CheckerPtr, d: syntax.ClassDeclPtr) needs { rt.Go } {
-    let frame_ = rt.frame(8)
-    defer { rt.unframe(frame_) }
-    let seen = rt.Map.make<rt.Str, check.CtorPtr>(0)
-    // The JVM descriptor's parameters start with an inner class's outer
-    // instance, or an enum entry's name and ordinal.
-    let lead = rt.Ptr.at<rt.Str>(frame_.at, rt.Str { v: 0 })
-    let cls = d.Sym()
-    if cls.is_nil() {
-    } else if cls.Inner() && !cls.Outer().is_nil() {
-        let (t2_, _) = types.Desc(cls.Outer().This())
-        lead.set(t2_)
-    } else if !cls.Entries().is_nil() {
-        lead.set(rt.text("Ljava/lang/String;I"))
+/// Whether two members, seen from a receiver of the type `this`, are one in Kotlin: one overrides the other, or both a third.
+priv fn CheckerPtr.is_same_member(c: check.CheckerPtr, this: types.Type, a: MemberOrigin, b: MemberOrigin) -> bool needs { rt.Go } {
+    let (p, q) = (a.property, b.property)
+    if !p.is_nil() && !q.is_nil() {
+        return p.Name().eq(q.Name()) && a.is_setter == b.is_setter && c.sameContextsIn(p.Contexts(), c.memberSubst(this, p.Owner()), q.Contexts(), c.memberSubst(this, q.Owner()))
     }
-    if d.HasPrimary() {
-        check.CheckerPtr_ctorClashes_add(seen, c, { s => check.CheckerPtr_ctorClashes_get(lead, s) }, d.Ctor(), d.P())
-    }
-    let items = d.Secondaries()
-    for index in 0i64..items.len() {
-        let sc = items.at(index)
-        check.CheckerPtr_ctorClashes_add(seen, c, { s => check.CheckerPtr_ctorClashes_get(lead, s) }, sc.Sym(), sc.P())
-    }
-    // The overloads the code generator writes, which clash with a
-    // constructor of their parameters' types, or with each other: those of
-    // the older versions of @IntroducedAt, and of @JvmOverloads, which
-    // kotlinc reports a clash of when they coincide (not a local class's,
-    // which can't have the former, nor a value class's).
-    let cls = d.Sym()
-    if cls.is_nil() || cls.Value() || cls.Local() || cls.Anonymous() {
-        return
-    }
-    let msg = rt.text("platform declaration clash: the following declarations have the same JVM signature (<init>%sV)")
-    // Without each parameter with a default value and the ones after it
-    // that have one, as funMembers.
-    let primary: rt.Slice<syntax.ParamPtr> = rt.Slice<syntax.ParamPtr> {}
-    if d.HasPrimary() {
-        primary = { let t12_ = d.CtorParams().len(); rt.Slice.make<syntax.ParamPtr>(t12_, t12_) }
-        let items = d.CtorParams()
-        for i in 0i64..items.len() {
-            let cp = items.at(i)
-            primary.set(i, syntax.ParamPtr { h: syntax.CtorParam_Param.embedded(cp.h) })
-        }
-        check.CheckerPtr_ctorClashes_wrappers({ f, a, b => check.CheckerPtr_ctorClashes_each(seen, c, msg, { s => check.CheckerPtr_ctorClashes_get(lead, s) }, f, a, b) }, d.Ctor(), primary, d.CtorParams(), d.P())
-    }
-    let items = d.Secondaries()
-    for index in 0i64..items.len() {
-        let sc = items.at(index)
-        check.CheckerPtr_ctorClashes_wrappers({ f, a, b => check.CheckerPtr_ctorClashes_each(seen, c, msg, { s => check.CheckerPtr_ctorClashes_get(lead, s) }, f, a, b) }, sc.Sym(), sc.Params(), rt.Slice<syntax.CtorParamPtr> {}, sc.P())
-    }
-    if d.HasPrimary() {
-        check.CheckerPtr_ctorClashes_jvmOverloads({ f, a, b => check.CheckerPtr_ctorClashes_each(seen, c, msg, { s => check.CheckerPtr_ctorClashes_get(lead, s) }, f, a, b) }, syntax.ModifiersPtr { h: syntax.ClassDecl_CtorMods.embedded(d.h) }, d.Ctor(), primary, d.P())
-    }
-    let items = d.Secondaries()
-    for index in 0i64..items.len() {
-        let sc = items.at(index)
-        check.CheckerPtr_ctorClashes_jvmOverloads({ f, a, b => check.CheckerPtr_ctorClashes_each(seen, c, msg, { s => check.CheckerPtr_ctorClashes_get(lead, s) }, f, a, b) }, syntax.ModifiersPtr { h: sc.h }, sc.Sym(), sc.Params(), sc.P())
-    }
-    c.markerCtorClashes(d, lead.get())
+    if !p.is_nil() || !q.is_nil() || a.function.is_nil() || b.function.is_nil() || !a.extension_property.eq(b.extension_property) { return false }
+    let has_name = if a.extension_property.is_empty() { a.function.Name().eq(b.function.Name()) } else { a.is_setter == b.is_setter }
+    has_name && c.sameParams(this, a.function, b.function)
 }
 
-@overflow(wrap)
-pub fn CheckerPtr_ctorClashes_get(lead: rt.Ptr<rt.Str>, desc: rt.Str) -> rt.Str needs { rt.Go } {
-    return rt.text("(").concat(lead.get()).concat(desc.from(1))
+/// Whether `own` is a function of a companion block with the Kotlin signature of the inherited instance function `other`. kotlinc
+/// takes it for no clash: the static only hides the function in the scope of its class.
+priv fn CheckerPtr.is_hiding_static(c: check.CheckerPtr, this: types.Type, own: MemberOrigin, other: MemberOrigin) -> bool needs { rt.Go } {
+    let f = own.function
+    if f.is_nil() || !f.CompanionBlock() || other.function.is_nil() || !other.property.is_nil() || !f.Name().eq(other.function.Name()) { return false }
+    let instance = types.FunSymPtr.new_(f.get_())
+    instance.set_Static(other.function.Static())
+    c.sameParams(this, instance, other.function)
 }
 
-@overflow(wrap)
-pub fn CheckerPtr_ctorClashes_add(seen: rt.Map<rt.Str, check.CtorPtr>, c: check.CheckerPtr, full: (rt.Str) -> rt.Str, f: types.FunSymPtr, pos: syntax.Pos) needs { rt.Go } {
-    let frame_ = rt.frame(4)
-    defer { rt.unframe(frame_) }
-    if f.is_nil() {
-        return
-    }
-    let (desc, ok) = types.ParamsDesc(f.Params())
-    if !ok {
-        return
-    }
-    let g = seen.get(desc)
-    if !g.is_nil() && g.f().Params().len() == f.Params().len() {
-        let items = f.Params()
-        for i in 0i64..items.len() {
-            let p = items.at(i)
-            if !c.sameType(p.Type(), g.f().Params().at(i).Type()) {
-                // At each of them, as the backend reports it.
-                if !g.reported() {
-                    g.set_reported(true)
-                    let t4_ = full(desc)
-                    c.errorf(g.pos(), rt.text("CONFLICTING_JVM_DECLARATIONS"), rt.text("platform declaration clash: the following declarations have the same JVM signature (<init>%sV)"), rt.slice_at<rt.Iface>(frame_.at, [bridge.text(t4_)]))
-                }
-                c.errorf(pos, rt.text("CONFLICTING_JVM_DECLARATIONS"), rt.text("platform declaration clash: the following declarations have the same JVM signature (<init>%sV)"), rt.slice_at<rt.Iface>(frame_.at + 2, [bridge.text(full(desc))]))
-                return
-            }
-        }
-        return
-    }
-    seen.set(desc, check.CtorPtr.new_(check.Ctor { f: f, pos: pos }))
+/// Whether the member `own` of `class` overrides the inherited `other` through a Java method that overrides both. Java ignores the
+/// bounds of type parameters, so its method may override `other` while `own`, with other bounds, doesn't. So does the accessor of
+/// a property that a Java class overrides with its method `other`.
+priv fn CheckerPtr.overrides_through_java(c: check.CheckerPtr, class: types.ClassSymPtr, own: MemberOrigin, other: MemberOrigin) -> bool needs { rt.Go } {
+    if c.is_java_accessor(class, own, other) { return true }
+    if own.function.is_nil() || other.function.is_nil() || !own.function.Name().eq(other.function.Name()) { return false }
+    let this = class.This()
+    // The class inherits `other` as the Java method that overrides it, if any, even when an annotation gives its parameter another
+    // nullability. An extension or a suspending function has fewer parameters than the Java method with its signature, which isn't it.
+    c.overridden(class, own.function).any_match({ f =>
+        f == other.through && f.Params().len() == other.function.Params().len() || f.Decl().is_nil() && c.sameParams(this, f, other.function)
+    })
 }
 
-@overflow(wrap)
-pub fn CheckerPtr_ctorClashes_each(seen: rt.Map<rt.Str, check.CtorPtr>, c: check.CheckerPtr, msg: rt.Str, full: (rt.Str) -> rt.Str, f: types.FunSymPtr, omitted: rt.Func, pos: syntax.Pos) needs { rt.Go } {
-    let frame_ = rt.frame(4)
-    defer { rt.unframe(frame_) }
-    let kept: rt.Slice<types.VarSymPtr> = rt.Slice<types.VarSymPtr> {}
-    let items = f.Params()
-    for i in 0i64..items.len() {
-        let p = items.at(i)
-        if !gen.call_int__bool(omitted, i) {
-            kept = kept.push(p)
-        }
-    }
-    let (desc, ok) = types.ParamsDesc(kept)
-    if !ok {
-        return
-    }
-    let g = seen.get(desc)
-    if g.is_nil() {
-        seen.set(desc, check.CtorPtr.new_(check.Ctor { f: f, pos: pos }))
-        return
-    }
-    if !g.reported() {
-        g.set_reported(true)
-        let t8_ = full(desc)
-        c.errorf(g.pos(), rt.text("CONFLICTING_JVM_DECLARATIONS"), msg, rt.slice_at<rt.Iface>(frame_.at, [bridge.text(t8_)]))
-    }
-    if !syntax.Pos.same(g.pos(), pos) {
-        c.errorf(pos, rt.text("CONFLICTING_JVM_DECLARATIONS"), msg, rt.slice_at<rt.Iface>(frame_.at + 2, [bridge.text(full(desc))]))
-    }
+/// Whether the members `a` and `b` of supertypes of `class`, which have the same signature, are one: the same declaration, or
+/// joined by a Java class.
+priv fn CheckerPtr.is_same_inherited(c: check.CheckerPtr, class: types.ClassSymPtr, a: MemberOrigin, b: MemberOrigin) -> bool needs { rt.Go } {
+    if !a.function.is_nil() && a.function == b.function { return true }
+    if !a.property.is_nil() && a.property == b.property && a.is_setter == b.is_setter { return true }
+    if !a.through.is_nil() && a.through == b.through { return true }
+    c.is_in_java_class(class, a.owner(), b.owner()) || c.is_java_accessor(class, a, b) || c.is_java_accessor(class, b, a)
 }
 
-@overflow(wrap)
-pub fn CheckerPtr_ctorClashes_f5(env: u32, i: i64) -> bool needs { rt.Go } {
-    let l = (rt.Ptr<mavenver.Level> { h: env }).get()
-    return l.Omitted.at(i)
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_ctorClashes_wrappers(overload: (types.FunSymPtr, rt.Func, syntax.Pos) -> (), f: types.FunSymPtr, ps: rt.Slice<syntax.ParamPtr>, cps: rt.Slice<syntax.CtorParamPtr>, pos: syntax.Pos) needs { rt.Go } {
-    let frame_ = rt.frame(3)
-    defer { rt.unframe(frame_) }
-    if f.is_nil() || ps.len() != f.Params().len() {
-        return
-    }
-    let items = check.versionLevels(ps, cps)
-    for index in 0i64..items.len() {
-        let l = items.at(index)
-        overload(f, rt.Func.of(20, rt.Ptr.at<mavenver.Level>(frame_.at, l).h), pos)
-    }
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_ctorClashes_f7(env: u32, i: i64) -> bool needs { rt.Go } {
-    let (defaults, n) = (rt.Ptr<(rt.Ptr<rt.Slice<i64>>, rt.Ptr<i64>)> { h: env }).get()
-    return check.containsInt(defaults.get().from(n.get()), i)
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_ctorClashes_jvmOverloads(overload: (types.FunSymPtr, rt.Func, syntax.Pos) -> (), m: syntax.ModifiersPtr, f: types.FunSymPtr, ps: rt.Slice<syntax.ParamPtr>, pos: syntax.Pos) needs { rt.Go } {
-    let frame_ = rt.frame(4)
-    defer { rt.unframe(frame_) }
-    if f.is_nil() || ps.len() != f.Params().len() || m.Find(rt.Str { v: 0 }, rt.text("JvmOverloads")).is_nil() {
-        return
-    }
-    let defaults = rt.Ptr.at<rt.Slice<i64>>(frame_.at, rt.Slice<i64> {})
-    for i in 0i64..ps.len() {
-        let p = ps.at(i)
-        if !p.Default().is_nil() {
-            defaults.set(defaults.get().push(i))
-        }
-    }
-    let n = rt.Ptr.at<i64>(frame_.at + 2, defaults.get().len() - 1)
-    while n.get() >= 0 {
-        overload(f, rt.Func.of(21, rt.Ptr.at<(rt.Ptr<rt.Slice<i64>>, rt.Ptr<i64>)>(frame_.at + 3, (defaults, n)).h), pos)
-        n = rt.Ptr.at<i64>(frame_.at + 2, n.get())
-        n.set(n.get() - 1)
-    }
-}
-
-// classMembers returns the JVM methods, and the fields that may clash, of
-// class d: its functions, its properties' accessors, delegation's methods
-// and the methods and fields kotlinc adds.
-@overflow(wrap)
-pub fn CheckerPtr.classMembers(c: check.CheckerPtr, d: syntax.ClassDeclPtr) -> rt.Slice<check.JvmMember> needs { rt.Go } {
-    let frame_ = rt.frame(5)
-    defer { rt.unframe(frame_) }
-    let cls = d.Sym()
-    let out = rt.Ptr.at<rt.Slice<check.JvmMember>>(frame_.at, rt.Slice<check.JvmMember> {})
-    let items = d.CtorParams()
-    for index in 0i64..items.len() {
-        let cp = items.at(index)
-        if !cp.PropSym().is_nil() {
-            let t3_ = (syntax.ModifiersPtr { h: cp.h }).Start(cp.P())
-            let t4_ = (syntax.ModifiersPtr { h: cp.h }).Start(cp.P())
-            let t5_ = (syntax.ModifiersPtr { h: cp.h }).Start(cp.P())
-            out.set(c.propMembers(out.get(), cp.PropSym(), cp.Visibility() == syntax.Private, t3_, t4_, t5_))
-        }
-    }
-    let members = rt.Ptr.at<rt.Func>(frame_.at + 2, rt.Func {})
-    members.set(rt.Func.of(7, rt.Ptr.at<(check.CheckerPtr, rt.Ptr<rt.Slice<check.JvmMember>>, types.ClassSymPtr, rt.Ptr<rt.Func>)>(frame_.at + 3, (c, out, cls, members)).h))
-    gen.call_Slice_Decl(members.get(), d.Members())
-    let items = d.Delegated()
-    for index in 0i64..items.len() {
-        let dl = items.at(index)
-        let f = dl.Sym()
-        if f.is_nil() {
-            continue
-        }
-        let desc = check.jvmDesc(f)
-        if rt.Str.eq(desc, rt.Str { v: 0 }) {
-            continue
-        }
-        let m = check.JvmMember { sig: types.InstanceJVM(f).concat(desc), pos: d.P(), fun: f, extProp: dl.ExtProp() }
-        if rt.Str.eq(dl.ExtProp(), rt.Str { v: 0 }) {
-            let items = cls.Props()
-            for index in 0i64..items.len() {
-                let p = items.at(index)
-                if rt.iface_eq(p.Decl(), dl.as_node()) || p.Getter() == f || p.Setter() == f {
-                    let t16_ = p
-                    let t17_ = p.Setter() == f
-                    m.r#prop = t16_
-                    m.setter = t17_
-                    break
-                }
-            }
-        } else {
-            let t18_ = types.GetterName(dl.ExtProp())
-            m.setter = !rt.Str.eq(f.Name(), t18_)
-        }
-        out.set(out.get().push(m))
-    }
-    if d.Data() {
-        // copy$default, of the copy that kotlinc generates: all its
-        // parameters have default values.
-        let items = cls.Methods().get(rt.text("copy"))
-        for index in 0i64..items.len() {
-            let f = items.at(index)
-            if f.Decl().is_nil() && f.Params().len() > 0 {
-                // The copy itself, which a declared copy(vararg x: Int)
-                // clashes with for data class D(val x: IntArray).
-                let desc = check.jvmDesc(f)
-                if !rt.Str.eq(desc, rt.Str { v: 0 }) {
-                    let t21_ = types.InstanceJVM(f)
-                    out.set(out.get().push(check.JvmMember { sig: t21_.concat(desc), pos: d.P(), fun: f }))
-                }
-                let t22_ = check.defaultsMember(f, cls, false, d.P())
-                out.set(out.get().push(t22_))
-            }
-        }
-    }
-    if d.Enum() {
-        let e = rt.text("L").concat(cls.Name()).concat(rt.text(";"))
-        out.set(out.get().push2(check.JvmMember { sig: rt.text("values()[").concat(e), pos: d.P(), static: true, synth: true }, check.JvmMember { sig: rt.text("valueOf(Ljava/lang/String;)").concat(e), pos: d.P(), static: true, synth: true }))
-    }
-    if d.Object() && (!d.Anonymous()) && cls.CompanionOf().is_nil() {
-        out.set(out.get().push(check.JvmMember { sig: rt.text("field INSTANCE:L").concat(cls.Name()).concat(rt.text(";")), pos: d.P(), static: true, synth: true }))
-    }
-    return out.get()
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_classMembers_f1(env: u32, ms: rt.Slice<rt.Iface>) needs { rt.Go } {
-    let (c, out, cls, members) = (rt.Ptr<(check.CheckerPtr, rt.Ptr<rt.Slice<check.JvmMember>>, types.ClassSymPtr, rt.Ptr<rt.Func>)> { h: env }).get()
-    for index in 0i64..ms.len() {
-        let m = ms.at(index)
-        match syntax.node(m) {
-            .FunDecl(m) => {
-                if !m.Sym().is_nil() && (!m.Expect()) {
-                    out.set(c.funMembers(out.get(), m, cls))
-                }
-            }
-            .PropDecl(m) => {
-                if m.Sym().is_nil() || m.Expect() {
-                    continue
-                }
-                if m.Recv().is_nil() {
-                    let (pos, gp, sp) = check.propPositions(m)
-                    if m.Sym().CompanionBlock() {
-                        let (t9_, t10_, t11_) = check.keywordPositions(m, pos, gp, sp)
-                        pos = t9_
-                        gp = t10_
-                        sp = t11_
-                    }
-                    out.set(c.propMembers(out.get(), m.Sym(), m.Visibility() == syntax.Private, pos, gp, sp))
-                } else if !m.Getter().is_nil() && !m.Getter().Sym().is_nil() {
-                    out.set(check.extPropMembers(out.get(), m))
-                }
-            }
-            .CompanionBlock(m) => {
-                gen.call_Slice_Decl(members.get(), m.Members())
-            }
-            _ => {}
-        }
-        // statics of the class
-    }
-}
-
-// jvmStaticCopies returns the static methods that companion object comp's
-// @JvmStatic functions and properties add to its outer class.
-@overflow(wrap)
-pub fn CheckerPtr.jvmStaticCopies(c: check.CheckerPtr, comp: types.ClassSymPtr) -> rt.Slice<check.JvmMember> needs { rt.Go } {
-    let (cd, ok) = syntax.ClassDeclPtr.narrow(comp.Decl())
-    if !ok {
-        return rt.Slice<check.JvmMember> {}
-    }
-    let out: rt.Slice<check.JvmMember> = rt.Slice<check.JvmMember> {}
-    let items = cd.Members()
-    for index in 0i64..items.len() {
-        let m = items.at(index)
-        let n = out.len()
-        match syntax.node(m) {
-            .FunDecl(m) => {
-                if !m.Sym().is_nil() && !(syntax.ModifiersPtr { h: m.h }).Find(rt.Str { v: 0 }, rt.text("JvmStatic")).is_nil() && m.Visibility() != syntax.Private {
-                    out = c.funMembers(out, m, comp)
-                }
-            }
-            .PropDecl(m) => {
-                if !m.Sym().is_nil() && m.Recv().is_nil() && !(syntax.ModifiersPtr { h: m.h }).Find(rt.Str { v: 0 }, rt.text("JvmStatic")).is_nil() && m.Visibility() != syntax.Private {
-                    let (pos, gp, sp) = check.propPositions(m)
-                    let (t5_, t6_, t7_) = check.keywordPositions(m, pos, gp, sp)
-                    pos = t5_
-                    gp = t6_
-                    sp = t7_
-                    out = c.propMembers(out, m.Sym(), false, pos, gp, sp)
-                }
-            }
-            _ => {}
-        }
-        let i = n
-        while i < out.len() {
-            JvmMember_static.slot(out, i).set(true)
-            if syntax.node(m) is .FunDecl(fd) {
-                // At its fun keyword, as the static copy starts there.
-                JvmMember_pos.slot(out, i).set(fd.P())
-            }
-            i += 1
-        }
-    }
-    return out
-}
-
-// sameContainer reports the members of one class or file facade that
-// have the same JVM signature.
-@overflow(wrap)
-pub fn CheckerPtr.sameContainer(c: check.CheckerPtr, ms: rt.Slice<check.JvmMember>) needs { rt.Go } {
-    let frame_ = rt.frame(4)
-    defer { rt.unframe(frame_) }
-    let seen = rt.Map.make<rt.Str, check.JvmMemberPtr>(0)
-    let reported = rt.Map.make<check.JvmMemberPtr, bool>(0)
-    let items = ms
-    for i in 0i64..items.len() {
-        let m = check.JvmMemberPtr { h: rt.handle(ms.addr(i)) }
-        if rt.Str.eq(m.sig(), rt.Str { v: 0 }) {
-            continue
-        }
-        let first = seen.get(m.sig())
-        if first.is_nil() {
-            seen.set(m.sig(), m)
-            continue
-        }
-        if !m.fun().is_nil() && !first.fun().is_nil() && c.u().conflicted().get(rt.Iface { t: typeid.T_types_FunSymPtr, d: m.fun().h.to_u64() }) && c.u().conflicted().get(rt.Iface { t: typeid.T_types_FunSymPtr, d: first.fun().h.to_u64() }) {
-            continue
-            // conflicting overloads, reported as such
-        }
-        // At every member of the group, as the backend reports it; a
-        // method that kotlinc adds at the function it adds it for, or at
-        // the class.
-        let sig = rt.Str.trim_prefix(m.sig(), rt.text("field "))
-        if (!reported.get(first)) && !syntax.Pos.same(first.pos(), m.pos()) {
-            reported.set(first, true)
-            c.errorf(first.pos(), rt.text("CONFLICTING_JVM_DECLARATIONS"), rt.text("platform declaration clash: the following declarations have the same JVM signature (%s)"), rt.slice_at<rt.Iface>(frame_.at, [bridge.text(sig)]))
-        }
-        c.errorf(m.pos(), rt.text("CONFLICTING_JVM_DECLARATIONS"), rt.text("platform declaration clash: the following declarations have the same JVM signature (%s)"), rt.slice_at<rt.Iface>(frame_.at + 2, [bridge.text(sig)]))
-    }
-}
-
-// copiedFieldClashes reports the fields of class d's companion object
-// that kotlinc copies into d's class under a name that clashes: it renames
-// the field of a companion property named as one of d's with $1, which a
-// field of the companion may already have.
-@overflow(wrap)
-pub fn CheckerPtr.copiedFieldClashes(c: check.CheckerPtr, d: syntax.ClassDeclPtr) needs { rt.Go } {
-    let frame_ = rt.frame(4)
-    defer { rt.unframe(frame_) }
-    let cls = d.Sym()
-    if cls.Companion().is_nil() || cls.Interface() {
-        return
-    }
-    let comp: syntax.ClassDeclPtr = syntax.ClassDeclPtr {}
-    let items = d.Members()
-    for index in 0i64..items.len() {
-        let m = items.at(index)
-        if syntax.node(m) is .ClassDecl(cd) && cd.Sym() == cls.Companion() {
-            comp = cd
-        }
-    }
-    if comp.is_nil() {
-        return
-    }
-    let (_, outer) = check.CheckerPtr_copiedFieldClashes_fields(d.Members())
-    let (list, inComp) = check.CheckerPtr_copiedFieldClashes_fields(comp.Members())
-    for index in 0i64..list.len() {
-        let pd = list.at(index)
-        let o = outer.get(pd.Name())
-        let q = inComp.get(pd.Name().concat(rt.text("$1")))
-        if o.is_nil() || q.is_nil() {
-            continue
-        }
-        let (fd, ok) = types.Desc(types.FieldType(pd.Sym()))
-        let (qd, qok) = types.Desc(types.FieldType(q.Sym()))
-        if (!ok) || (!qok) || !rt.Str.eq(qd, fd) {
-            continue
-        }
-        let sig = q.Name().concat(fd)
-        c.errorf(q.P(), rt.text("CONFLICTING_JVM_DECLARATIONS"), rt.text("platform declaration clash: the following declarations have the same JVM signature (%s)"), rt.slice_at<rt.Iface>(frame_.at, [bridge.text(sig)]))
-        c.errorf(o.P(), rt.text("CONFLICTING_JVM_DECLARATIONS"), rt.text("platform declaration clash: the following declarations have the same JVM signature (%s)"), rt.slice_at<rt.Iface>(frame_.at + 2, [bridge.text(sig)]))
-    }
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_copiedFieldClashes_fields(ms: rt.Slice<rt.Iface>) -> (rt.Slice<syntax.PropDeclPtr>, rt.Map<rt.Str, syntax.PropDeclPtr>) needs { rt.Go } {
-    let list: rt.Slice<syntax.PropDeclPtr> = rt.Slice<syntax.PropDeclPtr> {}
-    let byName = rt.Map.make<rt.Str, syntax.PropDeclPtr>(0)
-    for index in 0i64..ms.len() {
-        let m = ms.at(index)
-        if syntax.node(m) is .PropDecl(pd) && !pd.Sym().is_nil() && pd.Recv().is_nil() && pd.Sym().HasField() {
-            list = list.push(pd)
-            byName.set(pd.Name(), pd)
-        }
-    }
-    return (list, byName)
-}
-
-// bigArityFuns reports whether class cls implements function types of
-// more than one arity above 22: on the JVM, they are all FunctionN.
-@overflow(wrap)
-pub fn CheckerPtr.bigArityFuns(c: check.CheckerPtr, cls: types.ClassSymPtr) -> bool needs { rt.Go } {
-    let n = 0i64
-    let items = cls.Interfaces()
-    for index in 0i64..items.len() {
-        let s = items.at(index)
-        if s.Func() && (!s.Suspend()) && (!s.Composable()) && s.Name().is("kotlin/jvm/functions/FunctionN") {
-            n += 1
-        }
-    }
-    return n > 1
-}
-
-// inheritedMembers returns the JVM methods that class cls inherits from
-// its supertypes declared in the program, but not by value classes: their
-// instance methods, of each one's own erasure, as its bridges have them.
-@overflow(wrap)
-pub fn CheckerPtr.inheritedMembers(c: check.CheckerPtr, cls: types.ClassSymPtr) -> rt.Slice<check.JvmMember> needs { rt.Go } {
-    let frame_ = rt.frame(13)
-    defer { rt.unframe(frame_) }
-    let out = rt.Ptr.at<rt.Slice<check.JvmMember>>(frame_.at, rt.Slice<check.JvmMember> {})
-    let java = rt.Ptr.at<rt.Slice<check.JvmMember>>(frame_.at + 2, rt.Slice<check.JvmMember> {})
-    cls.JVMSupertypes({ s => c.inherited_from(cls, s, java, out) })
-    if java.get().len() == 0 {
-        return out.get()
-    }
-    // A Java method that overrides Kotlin members is those members, as
-    // Kotlin sees it, and they aren't inherited past it: copies of them
-    // through the same Java method are one member, not a clash.
-    let overridden = rt.Map.make<i64, bool>(0)
-    let vias: rt.Slice<check.JvmMember> = rt.Slice<check.JvmMember> {}
-    let items = java.get()
-    for index in 0i64..items.len() {
-        let jm = { let t10_ = check.JvmMemberPtr { h: frame_.at + 6 }; t10_.set_(items.at(index)); t10_ }
-        // Nor is a Java method that another one below it overrides.
-        if (!jm.static()) && java.get().any_match({ item => check.CheckerPtr_inheritedMembers_f2(jm, item) }) {
-            continue
-        }
-        let found = false
-        let items = out.get()
-        for i in 0i64..items.len() {
-            let m = check.JvmMemberPtr { h: rt.handle(out.get().addr(i)) }
-            let owner = m.owner()
-            if (!jm.static()) && rt.Str.eq(jm.sig(), m.sig()) && !owner.is_nil() && jm.fun().Owner() != owner && jm.fun().Owner().IsSubclassOf(owner) && (!check.atomicMismatch(jm, m)) && (!check.kjkVarClash(m)) {
-                overridden.set(i, true)
-                let v = m.get_()
-                v.via = jm.fun()
-                vias = vias.push(v)
-                found = true
-            }
-        }
-        if !found {
-            vias = vias.push(jm.get_())
-        }
-    }
-    let kept = out.get().sub(0, 0)
-    let items = out.get()
-    for i in 0i64..items.len() {
-        let m = items.at(i)
-        if !overridden.get(i) {
-            kept = kept.push(m)
-        }
-    }
-    return kept.push_all(vias)
-}
-
-@overflow(wrap)
-priv fn CheckerPtr.inherited_from(c: check.CheckerPtr, cls: types.ClassSymPtr, s: types.ClassSymPtr, java: rt.Ptr<rt.Slice<check.JvmMember>>, out: rt.Ptr<rt.Slice<check.JvmMember>>) -> bool needs { rt.Go } {
-    let frame_ = rt.frame(7)
-    defer { rt.unframe(frame_) }
-    if s == cls {
-        return true
-    }
-    if s.External() {
-        if c.u().ext().javaSource(s) {
-            let t1_ = c.javaMembers(cls, s)
-            java.set(java.get().push_all(t1_))
-        } else if s.FromKotlin() {
-            let t2_ = check.libInlineMembers(s)
-            out.set(out.get().push_all(t2_))
-        }
-        return true
-    }
-    let (sd, ok) = syntax.ClassDeclPtr.narrow(s.Decl())
-    if (!ok) || s.Value() || sd.Expect() {
-        return true
-    }
-    let items = c.classMembers(sd)
-    for index in 0i64..items.len() {
-        let m = { let t6_ = check.JvmMemberPtr { h: frame_.at }; t6_.set_(items.at(index)); t6_ }
-        if (!m.private()) && (!m.field()) && (!m.fun().is_nil() || !m.r#prop().is_nil()) {
-            if !m.static() {
-                out.set(out.get().push(m.get_()))
-            } else if (!s.Interface()) && ((!m.fun().is_nil() && m.fun().CompanionBlock()) || (!m.r#prop().is_nil() && m.r#prop().CompanionBlock())) {
-                m.set_block(true)
-                out.set(out.get().push(m.get_()))
-            }
-        }
-    }
-    return true
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_inheritedMembers_f2(jm: check.JvmMemberPtr, k: check.JvmMember) -> bool needs { rt.Go } {
-    return (!k.static) && rt.Str.eq(k.sig, jm.sig()) && k.fun.Owner() != jm.fun().Owner() && k.fun.Owner().IsSubclassOf(jm.fun().Owner())
-}
-
-// field reports whether m is a field.
-@overflow(wrap)
-pub fn JvmMemberPtr.field(m: check.JvmMemberPtr) -> bool needs { rt.Go } {
-    return rt.Str.has_prefix(m.sig(), rt.text("field "))
-}
-
-// accessor reports whether m is a property's getter or setter.
-@overflow(wrap)
-pub fn JvmMemberPtr.accessor(m: check.JvmMemberPtr) -> bool needs { rt.Go } {
-    return !m.r#prop().is_nil() || !rt.Str.eq(m.extProp(), rt.Str { v: 0 })
-}
-
-// mixedOverrideClash reports whether own function m of class cls, an
-// override, overrides both a method of the program's Java sources and an
-// open one of another JVM signature that implements the same member of a
-// Kotlin built-in type, which it reports: KA's contains(x: String) of
-// class KA : A(), for a Java class A implements Collection<String> with
-// contains(String) and contains(Object), or a get(index: Int) of a
-// CharSequence's with get(int) and charAt(int). kotlinc compiles one
-// method for both, which the JVM sees as overriding only one.
-@overflow(wrap)
-pub fn CheckerPtr.mixedOverrideClash(c: check.CheckerPtr, cls: types.ClassSymPtr, m: check.JvmMemberPtr) -> bool needs { rt.Go } {
-    let frame_ = rt.frame(18)
-    defer { rt.unframe(frame_) }
-    let f = m.fun()
-    let (fd, ok) = syntax.FunDeclPtr.narrow(f.Decl())
-    if (!ok) || (!fd.Override()) || cls.Interface() {
-        return false
-    }
-    let java = rt.Func.of(26, c.h)
-    let plain: types.FunSymPtr = types.FunSymPtr {}
-    let special = rt.Ptr.at<types.FunSymPtr>(frame_.at, types.FunSymPtr {})
-    let kind = rt.text("a function with erased parameters")
-    let items = c.overridden(cls, f)
-    for index in 0i64..items.len() {
-        let g = items.at(index)
-        if !gen.call_FunSymPtr__bool(java, g) {
-        } else if check.erasedCollectionMethod(g) {
-            if !g.Final() {
-                special.set(g)
-            }
-        } else if plain.is_nil() {
-            plain = g
-        }
-    }
-    if plain.is_nil() {
-        return false
-    }
-    if special.get().is_nil() {
-        // The Java method of another name that implements f's member:
-        // CharSequence's get is charAt, MutableList's removeAt remove.
-        let name = rt.Ptr.at<rt.Str>(frame_.at + 1, rt.Str { v: 0 })
-        let base = rt.Ptr.at<rt.Str>(frame_.at + 2, rt.Str { v: 0 })
-        let desc = rt.Ptr.at<rt.Str>(frame_.at + 3, rt.Str { v: 0 })
-        if f.Params().len() != 1 || !types.Type.same(f.Params().at(0).Type(), types.IntType.get_()) {
-        } else if f.Name().is("get") {
-            let t4_ = rt.text("charAt")
-            let t5_ = rt.text("java/lang/CharSequence")
-            let t6_ = rt.text("(I)C")
-            name.set(t4_)
-            base.set(t5_)
-            desc.set(t6_)
-        } else if f.Name().is("removeAt") {
-            let t7_ = rt.text("remove")
-            let t8_ = rt.text("java/util/List")
-            let t9_ = rt.text("(I)")
-            name.set(t7_)
-            base.set(t8_)
-            desc.set(t9_)
-        }
-        if rt.Str.eq(name.get(), rt.Str { v: 0 }) {
-            return false
-        }
-        cls.Supertypes({ s => check.CheckerPtr_mixedOverrideClash_super(cls, c, base, name, { f => gen.call_FunSymPtr__bool(java, f) }, desc, special, s) })
-        kind = rt.text("a renamed function")
-    }
-    if special.get().is_nil() || rt.Str.eq(special.get().JVM().concat(check.jvmDesc(special.get())), plain.JVM().concat(check.jvmDesc(plain))) {
-        return false
-    }
-    let t12_ = plain.Owner().DisplayName()
-    let t13_ = special.get().Owner().DisplayName()
-    c.errorf(m.pos(), rt.text("ACCIDENTAL_OVERRIDE_CLASH_BY_JVM_SIGNATURE"), rt.text("this function accidentally overrides both '%s' defined in '%s' and %s '%s' defined in '%s' from JVM point of view because of mixed Java/Kotlin hierarchy"), rt.slice_at<rt.Iface>(frame_.at + 8, [bridge.text(plain.Name()), bridge.text(t12_), bridge.text(kind), bridge.text(special.get().Name()), bridge.text(t13_)]))
-    return true
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_mixedOverrideClash_f1(env: u32, g: types.FunSymPtr) -> bool needs { rt.Go } {
-    let c = check.CheckerPtr { h: env }
-    return g.Decl().is_nil() && (!g.Static()) && (!g.Private()) && !g.Owner().is_nil() && c.u().ext().javaSource(g.Owner())
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_mixedOverrideClash_super(cls: types.ClassSymPtr, c: check.CheckerPtr, base: rt.Ptr<rt.Str>, name: rt.Ptr<rt.Str>, java: (types.FunSymPtr) -> bool, desc: rt.Ptr<rt.Str>, special: rt.Ptr<types.FunSymPtr>, s: types.ClassSymPtr) -> bool needs { rt.Go } {
-    if s == cls || (!c.u().ext().javaSource(s)) || (!c.isSubclassOf(s, base.get())) {
-        return true
-    }
-    let items = s.Methods().get(name.get())
-    for index in 0i64..items.len() {
-        let g = items.at(index)
-        if java(g) && (!g.Final()) && g.Owner() == s && rt.Str.has_prefix(check.jvmDesc(g), desc.get()) {
-            special.set(g)
-        }
-    }
-    return special.get().is_nil()
-}
-
-// sameMember reports whether a and b, seen from a receiver of type this,
-// are the same Kotlin member: of which one overrides the other, or both
-// one of a third.
-@overflow(wrap)
-pub fn CheckerPtr.sameMember(c: check.CheckerPtr, this: types.Type, a: check.JvmMemberPtr, b: check.JvmMemberPtr) -> bool needs { rt.Go } {
-    if !a.r#prop().is_nil() && !b.r#prop().is_nil() {
-        return rt.Str.eq(a.r#prop().Name(), b.r#prop().Name()) && a.setter() == b.setter() && { let t1_ = c.memberSubst(this, a.r#prop().Owner()); let t2_ = c.memberSubst(this, b.r#prop().Owner()); c.sameContextsIn(a.r#prop().Contexts(), t1_, b.r#prop().Contexts(), t2_) }
-    } else if !a.r#prop().is_nil() || !b.r#prop().is_nil() || a.fun().is_nil() || b.fun().is_nil() {
-        return false
-    } else if !rt.Str.eq(a.extProp(), rt.Str { v: 0 }) || !rt.Str.eq(b.extProp(), rt.Str { v: 0 }) {
-        return rt.Str.eq(a.extProp(), b.extProp()) && a.setter() == b.setter() && c.sameParams(this, a.fun(), b.fun())
-    }
-    return rt.Str.eq(a.fun().Name(), b.fun().Name()) && c.sameParams(this, a.fun(), b.fun())
-}
-
-// blockHides reports whether m, a function of a companion block of
-// class this, has the Kotlin signature of g, an instance function the
-// class inherits, which kotlinc takes for no clash: the static only
-// hides it in the class's scope.
-@overflow(wrap)
-pub fn CheckerPtr.blockHides(c: check.CheckerPtr, this: types.Type, m: check.JvmMemberPtr, g: check.JvmMemberPtr) -> bool needs { rt.Go } {
-    let frame_ = rt.frame(84)
-    defer { rt.unframe(frame_) }
-    if (!m.static()) || m.synth() || m.fun().is_nil() || (!m.fun().CompanionBlock()) || g.fun().is_nil() || !g.r#prop().is_nil() || !rt.Str.eq(m.fun().Name(), g.fun().Name()) {
-        return false
-    }
-    let f = { let t1_ = types.FunSymPtr { h: frame_.at }; t1_.set_(m.fun().get_()); t1_ }
-    f.set_Static(g.fun().Static())
-    return c.sameParams(this, f, g.fun())
-}
-
-// inlineMember reports whether inherited member m is an inline function
-// or an inline property's accessor, the program's or the class path's.
-// kotlinc's JVM backend takes one for a method that can't be overridden,
-// which only a suppressed DECLARATION_CANT_BE_INLINED leaves open, so
-// an override's method of its signature is an accidental override.
-@overflow(wrap)
-pub fn inlineMember(m: check.JvmMemberPtr) -> bool needs { rt.Go } {
-    if !m.fun().is_nil() {
-        if syntax.node(m.fun().Decl()) is .FunDecl(d) {
-            return d.Inline()
-        }
-        return !m.fun().Declared().is_nil()
-    } else if !m.r#prop().is_nil() {
-        if syntax.node(m.r#prop().Decl()) is .PropDecl(d) {
-            return d.Inline() || ((!m.setter()) && d.InlineGetter()) || (m.setter() && d.InlineSetter())
-        }
-        let a = m.r#prop().Getter()
-        if m.setter() {
-            a = m.r#prop().Setter()
-        }
-        return !a.is_nil() && !a.Declared().is_nil()
-    }
-    return false
-}
-
-// overridesViaJava reports whether own function m of class cls overrides
-// inherited function g through a Java method, which overrides both: Java
-// ignores type parameters' bounds, so it may override g while m, whose
-// bounds differ from g's, doesn't. So does an accessor m of a property
-// that a Java class overrides with its method g.
-@overflow(wrap)
-pub fn CheckerPtr.overridesViaJava(c: check.CheckerPtr, cls: types.ClassSymPtr, m: check.JvmMemberPtr, g: check.JvmMemberPtr) -> bool needs { rt.Go } {
-    if c.is_java_accessor(cls, m, g) {
-        return true
-    }
-    if m.fun().is_nil() || g.fun().is_nil() || !rt.Str.eq(m.fun().Name(), g.fun().Name()) {
-        return false
-    }
-    let this = cls.This()
-    let items = c.overridden(cls, m.fun())
-    for index in 0i64..items.len() {
-        let h = items.at(index)
-        // g is inherited as the Java method that overrides it, if any, even
-        // when an annotation gives its parameter another nullability. An
-        // extension or a suspending function has fewer parameters than the
-        // Java method of its signature, which isn't it.
-        if (h == g.via() && h.Params().len() == g.fun().Params().len()) || (h.Decl().is_nil() && c.sameParams(this, h, g.fun())) {
-            return true
-        }
-    }
-    return false
-}
-
-/// Whether the members `g` and `h` of supertypes of the class `cls`, which have the same signature, are one: the same
-/// declaration, or joined by a Java class.
-priv fn CheckerPtr.is_same_inherited(c: check.CheckerPtr, cls: types.ClassSymPtr, g: check.JvmMemberPtr, h: check.JvmMemberPtr) -> bool needs { rt.Go } {
-    if !g.fun().is_nil() && g.fun() == h.fun() { return true }
-    if !g.r#prop().is_nil() && g.r#prop() == h.r#prop() && g.setter() == h.setter() { return true }
-    if !g.via().is_nil() && g.via() == h.via() { return true }
-    c.javaInherits(cls, g.owner(), h.owner()) || c.is_java_accessor(cls, g, h) || c.is_java_accessor(cls, h, g)
-}
-
-/// Whether the Java method `g` is an accessor of the property of `m`, one of the class `cls` or of a supertype.
-priv fn CheckerPtr.is_java_accessor(c: check.CheckerPtr, cls: types.ClassSymPtr, m: check.JvmMemberPtr, g: check.JvmMemberPtr) -> bool needs { rt.Go } {
-    !m.r#prop().is_nil() && !g.fun().is_nil() && c.has_java_accessor(cls, m.r#prop(), m.setter(), g.fun(), g.sig())
+/// Whether the Java method `method` is an accessor of the property of `member`, one of `class` or of a supertype.
+priv fn CheckerPtr.is_java_accessor(c: check.CheckerPtr, class: types.ClassSymPtr, member: MemberOrigin, method: MemberOrigin) -> bool needs { rt.Go } {
+    let f = method.function
+    !member.property.is_nil() && !f.is_nil() && c.has_java_accessor(class, member.property, member.is_setter, f, f.JVM().concat(check.jvmDesc(f)))
 }
 
 /// Whether the Java method `method`, whose signature is `sig`, is the getter or the `setter` of `property`, one of the class
@@ -932,585 +194,243 @@ priv fn CheckerPtr.is_java_accessor(c: check.CheckerPtr, cls: types.ClassSymPtr,
 pub fn CheckerPtr.has_java_accessor(c: check.CheckerPtr, cls: types.ClassSymPtr, property: types.VarSymPtr, setter: bool, method: types.FunSymPtr, sig: rt.Str) -> bool needs { rt.Go } {
     let owner = method.Owner()
     if owner.is_nil() || !c.overriddenProps(cls, property).any_match({ item => check.isJavaClass(item.owner) }) { return false }
-    let frame_ = rt.frame(1)
-    defer { rt.unframe(frame_) }
-    let found = rt.Ptr.at<bool>(frame_.at, false)
+    let found = false
     cls.Supertypes({ s =>
         // Another class's method of that signature is no accessor.
         if check.isJavaClass(s) && s.IsSubclassOf(owner) {
             let o = c.javaAccessors(s, property.Name())
             let accessor = if setter { o.setter } else { o.getter }
-            found.set(!accessor.is_nil() && accessor.Owner().IsSubclassOf(owner) && accessor.JVM().concat(types.FunDesc(accessor)).eq(sig))
+            found = !accessor.is_nil() && accessor.Owner().IsSubclassOf(owner) && accessor.JVM().concat(types.FunDesc(accessor)).eq(sig)
         }
-        !found.get()
+        !found
     })
-    found.get()
+    found
 }
 
-// joinedByJava reports whether own function m of class cls is no
-// accidental override of inherited Java method g: it overrides g, or a
-// member that a Java class among cls's supertypes inherits along with g,
-// which Java joins, or nothing, which is reported instead.
-@overflow(wrap)
-pub fn CheckerPtr.joinedByJava(c: check.CheckerPtr, cls: types.ClassSymPtr, m: check.JvmMemberPtr, g: check.JvmMemberPtr) -> bool needs { rt.Go } {
-    if m.fun().is_nil() || g.fun().is_nil() || !g.via().is_nil() || (!c.u().ext().javaSource(g.fun().Owner())) {
-        return false
+/// Whether the function `own` of `class` is no accidental override of the inherited Java method `other`: it overrides that, or a
+/// member that a Java class above `class` inherits along with it, which Java joins, or nothing, which is reported instead.
+priv fn CheckerPtr.is_joined_by_java(c: check.CheckerPtr, class: types.ClassSymPtr, own: types.FunSymPtr, other: MemberOrigin) -> bool needs { rt.Go } {
+    if own.is_nil() || other.function.is_nil() || !other.through.is_nil() || !c.u().ext().javaSource(other.function.Owner()) { return false }
+    let overridden = c.overridden(class, own)
+    if syntax.node(own.Decl()) is .FunDecl(d) && d.Override() && overridden.len() == 0 { return true }
+    overridden.any_match({ f => f == other.function || c.is_in_java_class(class, f.Owner(), other.function.Owner()) })
+}
+
+/// Whether a class of the program's Java sources above `class` inherits from both `a` and `b`. Then a clash of their members is
+/// that class's, which Java reports. A member of `a` itself or of `b` itself is no such member: a Java method with the signature of
+/// an inherited member with other Kotlin types, `foo(AtomicInteger)` for `foo(AtomicInt)`, doesn't override it in Kotlin.
+priv fn CheckerPtr.is_in_java_class(c: check.CheckerPtr, class: types.ClassSymPtr, a: types.ClassSymPtr, b: types.ClassSymPtr) -> bool needs { rt.Go } {
+    if a.is_nil() || b.is_nil() { return false }
+    let found = false
+    class.Supertypes({ s =>
+        found = s != class && s != a && s != b && c.u().ext().javaSource(s) && s.IsSubclassOf(a) && s.IsSubclassOf(b)
+        !found
+    })
+    found
+}
+
+/// Whether the methods `f` and `g` of the program's Java sources, neither of whose classes inherits from the other, take a parameter
+/// that one annotates nullable and the other not null. Kotlin sees two members then.
+priv fn CheckerPtr.differ_in_nullability(c: check.CheckerPtr, f: types.FunSymPtr, g: types.FunSymPtr, f_through: types.FunSymPtr, g_through: types.FunSymPtr) -> bool needs { rt.Go } {
+    if f.is_nil() || g.is_nil() || !f_through.is_nil() || !g_through.is_nil() || f.Params().len() != g.Params().len() { return false }
+    let (a, b) = (f.Owner(), g.Owner())
+    if !c.u().ext().javaSource(a) || !c.u().ext().javaSource(b) || a.IsSubclassOf(b) || b.IsSubclassOf(a) { return false }
+    for i in 0..f.Params().len() {
+        let (p, q) = (f.Params().at(i), g.Params().at(i))
+        if !p.Type_P() && !q.Type_P() && p.Type_N() != q.Type_N() { return true }
     }
-    let over = c.overridden(cls, m.fun())
-    if syntax.node(m.fun().Decl()) is .FunDecl(fd) && fd.Override() && over.len() == 0 {
-        return true
-        // it overrides nothing, which is reported instead
+    false
+}
+
+/// Whether the class implements function types with several arities above 22: on the JVM they are all `FunctionN`.
+priv fn has_several_big_functions(class: types.ClassSymPtr) -> bool needs { rt.Go } {
+    let count: u64 = 0
+    for i in 0..class.Interfaces().len() {
+        let s = class.Interfaces().at(i)
+        if s.Func() && !s.Suspend() && !s.Composable() && s.Name().is("kotlin/jvm/functions/FunctionN") { count += 1 }
     }
-    for index in 0i64..over.len() {
-        let h = over.at(index)
-        if h == g.fun() || c.javaInherits(cls, h.Owner(), g.fun().Owner()) {
-            return true
+    count > 1
+}
+
+/// Reports a function of `class` that overrides both a method of the program's Java sources and an open one with another signature
+/// that implements the same member of a Kotlin built-in type. In `class KA : A()`, whose Java class `A` implements
+/// `Collection<String>` with `contains(String)` and `contains(Object)`, that is `contains(x: String)`, and with `get(int)` and
+/// `charAt(int)` of a `CharSequence` it's `get(index: Int)`. kotlinc compiles one method for both, which overrides only one on the
+/// JVM.
+priv fn CheckerPtr.check_mixed_override(c: check.CheckerPtr, class: types.ClassSymPtr, member: MemberOrigin) -> bool needs { rt.Go } {
+    let f = member.function
+    let (d, is_declared) = syntax.FunDeclPtr.narrow(f.Decl())
+    if !is_declared || !d.Override() || class.Interface() { return false }
+    let plain = types.FunSymPtr {}
+    let special = types.FunSymPtr {}
+    let overridden = c.overridden(class, f)
+    for i in 0..overridden.len() {
+        let g = overridden.at(i)
+        if !c.is_java_source_method(g) { continue }
+        if is_erased_collection_method(g) {
+            if !g.Final() { special = g }
+        } else if plain.is_nil() {
+            plain = g
         }
     }
-    return false
+    if plain.is_nil() { return false }
+    let kind = "a function with erased parameters"
+    if special.is_nil() {
+        kind = "a renamed function"
+        special = c.renamed_java_method(class, f)
+    }
+    if special.is_nil() || special.JVM().concat(check.jvmDesc(special)).eq(plain.JVM().concat(check.jvmDesc(plain))) { return false }
+    c.errorf(member.position, rt.text("ACCIDENTAL_OVERRIDE_CLASH_BY_JVM_SIGNATURE"), rt.text("this function accidentally overrides both '%s' defined in '%s' and %s '%s' defined in '%s' from JVM point of view because of mixed Java/Kotlin hierarchy"), rt.slice_of([bridge.text(plain.Name()), bridge.text(plain.Owner().DisplayName()), bridge.text(rt.Str.of(kind)), bridge.text(special.Name()), bridge.text(special.Owner().DisplayName())]))
+    true
 }
 
-// withBody reports whether interface member m, not static, has a body,
-// which its DefaultImpls class has a static method for.
-@overflow(wrap)
-pub fn withBody(m: check.JvmMemberPtr) -> bool needs { rt.Go } {
-    if m.static() || m.synth() || m.field() {
-        return false
-    } else if !m.r#prop().is_nil() {
-        return !m.r#prop().Abstract()
-    } else if !m.fun().is_nil() {
-        return !m.fun().Abstract()
-    }
-    return false
+priv fn CheckerPtr.is_java_source_method(c: check.CheckerPtr, f: types.FunSymPtr) -> bool needs { rt.Go } {
+    f.Decl().is_nil() && !f.Static() && !f.Private() && !f.Owner().is_nil() && c.u().ext().javaSource(f.Owner())
 }
 
-// jvmStaticClashes reports the @JvmStatic functions of companion object
-// comp whose static methods in its outer class, of type this, have the
-// JVM signature of an instance method the outer class inherits.
-@overflow(wrap)
-pub fn CheckerPtr.jvmStaticClashes(c: check.CheckerPtr, comp: types.ClassSymPtr, inherited: rt.Slice<check.JvmMember>, this: types.Type) needs { rt.Go } {
-    let frame_ = rt.frame(2)
-    defer { rt.unframe(frame_) }
-    let (cd, ok) = syntax.ClassDeclPtr.narrow(comp.Decl())
-    if !ok {
-        return
-    }
-    let items = cd.Members()
-    for index in 0i64..items.len() {
-        let m = items.at(index)
-        let (fd, ok) = syntax.FunDeclPtr.narrow(m)
-        if (!ok) || fd.Sym().is_nil() || (syntax.ModifiersPtr { h: fd.h }).Find(rt.Str { v: 0 }, rt.text("JvmStatic")).is_nil() || fd.Visibility() == syntax.Private {
-            continue
-        }
-        let desc = check.jvmDesc(fd.Sym())
-        if rt.Str.eq(desc, rt.Str { v: 0 }) {
-            continue
-        }
-        let sig = types.InstanceJVM(fd.Sym()).concat(desc)
-        for index in 0i64..inherited.len() {
-            let g = inherited.at(index)
-            if rt.Str.eq(g.sig, sig) {
-                // At its fun keyword: the static method that kotlinc adds to the
-                // outer class starts there, without annotations and modifiers.
-                c.errorf(fd.P(), rt.text("ACCIDENTAL_OVERRIDE"), rt.text("accidental override: the following declarations have the same JVM signature (%s)"), rt.slice_at<rt.Iface>(frame_.at, [bridge.text(sig)]))
-                break
-            }
-        }
-    }
-}
-
-// javaInherits reports whether a class of the program's Java sources
-// among cls's supertypes inherits both a and b: their members' clash is
-// that class's, which Java reports. A member of a itself or of b itself
-// is no such member: a Java method of the JVM signature of an inherited
-// member of other Kotlin types, foo(AtomicInteger) for foo(AtomicInt),
-// doesn't override it, as Kotlin sees it.
-@overflow(wrap)
-pub fn CheckerPtr.javaInherits(c: check.CheckerPtr, cls: types.ClassSymPtr, a: types.ClassSymPtr, b: types.ClassSymPtr) -> bool needs { rt.Go } {
-    let frame_ = rt.frame(4)
-    defer { rt.unframe(frame_) }
-    if a.is_nil() || b.is_nil() {
-        return false
-    }
-    let found = rt.Ptr.at<bool>(frame_.at, false)
-    cls.Supertypes({ s => check.CheckerPtr_javaInherits_super(cls, a, b, c, found, s) })
-    return found.get()
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_javaInherits_super(cls: types.ClassSymPtr, a: types.ClassSymPtr, b: types.ClassSymPtr, c: check.CheckerPtr, found: rt.Ptr<bool>, s: types.ClassSymPtr) -> bool needs { rt.Go } {
-    found.set(s != cls && s != a && s != b && c.u().ext().javaSource(s) && s.IsSubclassOf(a) && s.IsSubclassOf(b))
-    return !found.get()
-}
-
-// owner returns the class that declares m.
-@overflow(wrap)
-pub fn JvmMemberPtr.owner(m: check.JvmMemberPtr) -> types.ClassSymPtr needs { rt.Go } {
-    if !m.r#prop().is_nil() {
-        return m.r#prop().Owner()
-    } else if !m.fun().is_nil() {
-        return m.fun().Owner()
-    }
-    return types.ClassSymPtr {}
-}
-
-// javaNullabilityClash reports whether g and h, methods of the program's
-// Java sources of which neither class inherits the other's, take a
-// parameter that one annotates nullable and the other not-null: Kotlin
-// sees two members.
-@overflow(wrap)
-pub fn CheckerPtr.javaNullabilityClash(c: check.CheckerPtr, g: check.JvmMemberPtr, h: check.JvmMemberPtr) -> bool needs { rt.Go } {
-    if g.fun().is_nil() || h.fun().is_nil() || !g.via().is_nil() || !h.via().is_nil() || g.fun().Params().len() != h.fun().Params().len() {
-        return false
-    }
-    let a = g.fun().Owner()
-    let b = h.fun().Owner()
-    if (!c.u().ext().javaSource(a)) || (!c.u().ext().javaSource(b)) || a.IsSubclassOf(b) || b.IsSubclassOf(a) {
-        return false
-    }
-    let items = g.fun().Params()
-    for i in 0i64..items.len() {
-        let p = items.at(i)
-        let q = h.fun().Params().at(i)
-        if (!p.Type_P()) && (!q.Type_P()) && p.Type_N() != q.Type_N() {
-            return true
-        }
-    }
-    return false
-}
-
-// erasedCollectionMethod reports whether f, a Java method, implements a
-// member of Kotlin's collections that takes an element or a key with a
-// parameter of type Object, which Kotlin sees as of that type:
-// contains(Object) of a Java class that implements Collection<String> is
-// its contains(String!) (see mapCollectionMembers).
-@overflow(wrap)
-pub fn erasedCollectionMethod(f: types.FunSymPtr) -> bool needs { rt.Go } {
-    let t1_ = f.Name()
-    if t1_.is("contains") || t1_.is("remove") || t1_.is("indexOf") || t1_.is("lastIndexOf") || t1_.is("containsKey") || t1_.is("containsValue") || t1_.is("get") {
+/// The Java method with another name above `class` that implements the member that `f` does: a `CharSequence`'s `get` is `charAt`,
+/// and a `MutableList`'s `removeAt` is `remove`.
+priv fn CheckerPtr.renamed_java_method(c: check.CheckerPtr, class: types.ClassSymPtr, f: types.FunSymPtr) -> types.FunSymPtr needs { rt.Go } {
+    let found = types.FunSymPtr {}
+    if f.Params().len() != 1 || !types.Type.same(f.Params().at(0).Type(), types.IntType.get_()) { return found }
+    let (name, base, start) = if f.Name().is("get") {
+        ("charAt", "java/lang/CharSequence", "(I)C")
+    } else if f.Name().is("removeAt") {
+        ("remove", "java/util/List", "(I)")
     } else {
-        return false
+        return found
     }
-    return f.Params().len() == 1 && f.Params().at(0).Type_K() != types.Any && rt.Str.has_prefix(check.jvmDesc(f), rt.text("(Ljava/lang/Object;)"))
-}
-
-// javaMembers returns the JVM methods that class cls inherits from s, a
-// class of the program's Java sources: its instance methods, and the
-// static ones of a class, which the JVM sees as inherited too, but not
-// those that are private or package-private in another package.
-@overflow(wrap)
-pub fn CheckerPtr.javaMembers(c: check.CheckerPtr, cls: types.ClassSymPtr, s: types.ClassSymPtr) -> rt.Slice<check.JvmMember> needs { rt.Go } {
-    let frame_ = rt.frame(4)
-    defer { rt.unframe(frame_) }
-    let out = rt.Ptr.at<rt.Slice<check.JvmMember>>(frame_.at, rt.Slice<check.JvmMember> {})
-    let t2_ = s.Methods()
-    let t3_ = t2_.first()
-    while t3_ >= 0 {
-        let fs = t2_.value_at(t3_)
-        for index in 0i64..fs.len() {
-            let f = fs.at(index)
-            check.CheckerPtr_javaMembers_add(s, cls, out, f, false)
-        }
-        t3_ = t2_.next(t3_)
-    }
-    if !s.Interface() {
-        let t6_ = s.Statics()
-        let t7_ = t6_.first()
-        while t7_ >= 0 {
-            let fs = t6_.value_at(t7_)
-            for index in 0i64..fs.len() {
-                let f = fs.at(index)
-                check.CheckerPtr_javaMembers_add(s, cls, out, f, true)
-            }
-            t7_ = t6_.next(t7_)
-        }
-    }
-    return out.get()
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_javaMembers_add(s: types.ClassSymPtr, cls: types.ClassSymPtr, out: rt.Ptr<rt.Slice<check.JvmMember>>, f: types.FunSymPtr, static: bool) needs { rt.Go } {
-    if f.Private() || f.Owner() != s || (f.PackagePrivate() && !rt.Str.eq(check.packageOf(s), check.packageOf(cls))) {
-        return
-    }
-    let d = check.jvmDesc(f)
-    if !rt.Str.eq(d, rt.Str { v: 0 }) {
-        let t1_ = f.JVM()
-        out.set(out.get().push(check.JvmMember { sig: t1_.concat(d), fun: f, static: static }))
-    }
-}
-
-// libInlineMembers returns the inline functions and inline property
-// getters of s, a Kotlin class of the class path, that its subclasses
-// inherit: an override of one is an accidental override (see
-// inlineMember). Its other members aren't read here.
-@overflow(wrap)
-pub fn libInlineMembers(s: types.ClassSymPtr) -> rt.Slice<check.JvmMember> needs { rt.Go } {
-    let out: rt.Slice<check.JvmMember> = rt.Slice<check.JvmMember> {}
-    let t1_ = s.Methods()
-    let t2_ = t1_.first()
-    while t2_ >= 0 {
-        let fs = t1_.value_at(t2_)
-        for index in 0i64..fs.len() {
-            let f = fs.at(index)
-            if f.Declared().is_nil() || f.Private() || f.Static() || f.Ext() || f.Owner() != s {
-                continue
-            }
-            let d = check.jvmDesc(f)
-            if !rt.Str.eq(d, rt.Str { v: 0 }) {
-                out = out.push(check.JvmMember { sig: types.InstanceJVM(f).concat(d), fun: f })
+    class.Supertypes({ s =>
+        if s != class && c.u().ext().javaSource(s) && c.isSubclassOf(s, rt.Str.of(base)) {
+            let named = s.Methods().get(rt.Str.of(name))
+            for i in 0..named.len() {
+                let g = named.at(i)
+                if c.is_java_source_method(g) && !g.Final() && g.Owner() == s && check.jvmDesc(g).has_prefix(rt.Str.of(start)) { found = g }
             }
         }
-        t2_ = t1_.next(t2_)
-    }
-    let items = s.Props()
-    for index in 0i64..items.len() {
-        let p = items.at(index)
-        let g = p.Getter()
-        if !g.is_nil() && !g.Declared().is_nil() && (!g.Private()) && p.Owner() == s {
-            let d = check.jvmDesc(g)
-            if !rt.Str.eq(d, rt.Str { v: 0 }) {
-                out = out.push(check.JvmMember { sig: g.JVM().concat(d), r#prop: p })
-            }
-        }
-    }
-    out.sort_by({ left, right => check.libInlineMembers_f1(0, left, right) < 0 })
-    return out
+        found.is_nil()
+    })
+    found
 }
 
-@overflow(wrap)
-pub fn libInlineMembers_f1(env: u32, a: check.JvmMember, b: check.JvmMember) -> i64 needs { rt.Go } {
-    return rt.Str.cmp(a.sig, b.sig)
+/// Whether the Java method `f` implements a member of Kotlin's collections that takes an element or a key, with a parameter of the
+/// type `Object`. Kotlin sees `contains(Object)` of a Java class that implements `Collection<String>` as `contains(String!)`
+/// (`mapCollectionMembers`).
+priv fn is_erased_collection_method(f: types.FunSymPtr) -> bool needs { rt.Go } {
+    let name = f.Name()
+    let takes_element = ["contains", "remove", "indexOf", "lastIndexOf", "containsKey", "containsValue", "get"].any({ known => name.is(known) })
+    takes_element && f.Params().len() == 1 && f.Params().at(0).Type_K() != types.Any && check.jvmDesc(f).has_prefix(rt.text("(Ljava/lang/Object;)"))
 }
 
-// kjkVarClash reports whether m is an accessor of a var with a value or
-// default accessors, which a Java method overriding it isn't, to kotlinc
-// (KT-66392): a Kotlin class inheriting both clashes, unless the Java
-// class overrides the getter and the setter (see is_java_accessor), and one
-// overriding the property overrides the Java method by accident. An
-// abstract var's or a val's accessors are overridden in Java.
-@overflow(wrap)
-pub fn kjkVarClash(m: check.JvmMemberPtr) -> bool needs { rt.Go } {
-    return !m.r#prop().is_nil() && m.r#prop().Mutable() && (!m.r#prop().Abstract()) && rt.Str.eq(m.extProp(), rt.Str { v: 0 })
-}
-
-// exposedJVM returns the JVM name of f, function d or an overload of it: the
-// one that d's @JvmExposeBoxed gives if f has no value class.
-fn exposedJVM(d: syntax.FunDeclPtr, f: types.FunSymPtr) -> rt.Str needs { rt.Go } {
-    let a = (syntax.ModifiersPtr { h: d.h }).Find(rt.Str { v: 0 }, rt.text("JvmExposeBoxed"))
-    if !a.is_nil() && rt.Str.eq(f.JVMName(), rt.Str { v: 0 }) && !types.BoxesValues(f) {
-        let (name, _, _) = check.exposedName(a)
-        if !rt.Str.eq(name, rt.Str { v: 0 }) {
-            return name
-        }
-    }
-    types.InstanceJVM(f)
-}
-
-// funMembers appends function d of class cls (nil in a file facade), and
-// the methods kotlinc adds for it: name$default, which takes the values
-// of its parameters, a mask of those omitted and a marker, and the
-// overloads of @JvmOverloads.
-@overflow(wrap)
-pub fn CheckerPtr.funMembers(c: check.CheckerPtr, out: rt.Slice<check.JvmMember>, d: syntax.FunDeclPtr, cls: types.ClassSymPtr) -> rt.Slice<check.JvmMember> needs { rt.Go } {
-    let frame_ = rt.frame(168)
-    defer { rt.unframe(frame_) }
-    let out = out
-    let f = d.Sym()
-    check.ensureFun(f)
-    if f.Composable() {
-        return out
-    }
-    let desc = check.jvmDesc(f)
-    if rt.Str.eq(desc, rt.Str { v: 0 }) {
-        return out
-    }
-    let static = cls.is_nil() || f.Static()
-    let pos = (syntax.ModifiersPtr { h: d.h }).Start(d.P())
-    if f.CompanionBlock() {
-        // A companion block's static, which kotlinc reports at its fun
-        // keyword, without annotations and modifiers.
-        pos = d.P()
-    }
-    out = out.push(check.JvmMember { sig: check.exposedJVM(d, f).concat(desc), pos: pos, fun: f, static: static, private: d.Visibility() == syntax.Private })
-    let versions = rt.Map.make<rt.Str, bool>(0)
-    if (!f.Abstract()) && (cls.is_nil() || ((!cls.Interface()) && (!cls.Value()))) {
-        // The overloads of the older versions of @IntroducedAt.
-        let items = check.versionLevels(d.Params(), rt.Slice<syntax.CtorParamPtr> {})
-        for index in 0i64..items.len() {
-            let l = items.at(index)
-            let g = { let t4_ = types.FunSymPtr { h: frame_.at }; t4_.set_(f.get_()); t4_ }
-            g.set_Params(rt.Slice<types.VarSymPtr> {})
-            let items = f.Params()
-            for i in 0i64..items.len() {
-                let p = items.at(i)
-                if i >= l.Omitted.len() || (!l.Omitted.at(i)) {
-                    g.set_Params(g.Params().push(p))
-                }
-            }
-            let desc = check.jvmDesc(g)
-            if !rt.Str.eq(desc, rt.Str { v: 0 }) {
-                out = out.push(check.JvmMember { sig: check.exposedJVM(d, g).concat(desc), pos: pos, static: static, synth: true })
-                versions.set(desc, true)
-            }
-        }
-    }
-    let defaults: rt.Slice<i64> = rt.Slice<i64> {}
-    let items = d.Params()
-    for i in 0i64..items.len() {
-        let p = items.at(i)
-        if !p.Default().is_nil() {
-            defaults = defaults.push(i)
-        }
-    }
-    if defaults.len() == 0 || (!cls.is_nil() && (cls.Interface() || cls.Value())) || d.Override() {
-        return out
-    }
-    out = out.push(check.defaultsMember(f, cls, static, pos))
-    if (syntax.ModifiersPtr { h: d.h }).Find(rt.Str { v: 0 }, rt.text("JvmOverloads")).is_nil() {
-        return out
-    }
-    // Without each parameter with a default value and the ones after it
-    // that have one.
-    let n = defaults.len() - 1
-    while n >= 0 {
-        let g = { let t7_ = types.FunSymPtr { h: frame_.at + 84 }; t7_.set_(f.get_()); t7_ }
-        g.set_Params(rt.Slice<types.VarSymPtr> {})
-        let items = f.Params()
-        for i in 0i64..items.len() {
-            let p = items.at(i)
-            if !check.containsInt(defaults.from(n), i) {
-                g.set_Params(g.Params().push(p))
-            }
-        }
-        // Not one that a version's overload is, which kotlinc writes
-        // instead (CONFLICT_VERSION_AND_JVM_OVERLOADS_ANNOTATION).
-        let desc = check.jvmDesc(g)
-        if !rt.Str.eq(desc, rt.Str { v: 0 }) && (!versions.get(desc)) {
-            out = out.push(check.JvmMember { sig: check.exposedJVM(d, g).concat(desc), pos: pos, static: static, synth: true })
-        }
-        n -= 1
-    }
-    return out
-}
-
-// propPositions returns where kotlinc reports a clash of property d,
-// and of its getter and setter: at the start of the accessor if it is
-// written, else of the property.
-@overflow(wrap)
-pub fn propPositions(d: syntax.PropDeclPtr) -> (syntax.Pos, syntax.Pos, syntax.Pos) needs { rt.Go } {
-    let pos: syntax.Pos = syntax.Pos {}
-    let get: syntax.Pos = syntax.Pos {}
-    let set: syntax.Pos = syntax.Pos {}
-    pos = (syntax.ModifiersPtr { h: d.h }).Start(d.P())
-    let t1_ = pos
-    let t2_ = pos
-    get = t1_
-    set = t2_
-    if !d.Getter().is_nil() {
-        get = check.accessorStart(d, d.Getter(), d.Setter(), false)
-    }
-    if !d.Setter().is_nil() {
-        set = check.accessorStart(d, d.Setter(), d.Getter(), true)
-    }
-    return (pos, get, set)
-}
-
-// keywordPositions returns propPositions' positions of property d, pos,
-// get and set, with the property's own at its val or var keyword: a
-// static of a companion block or a @JvmStatic copy, which kotlinc
-// reports without annotations and modifiers.
-@overflow(wrap)
-pub fn keywordPositions(d: syntax.PropDeclPtr, pos: syntax.Pos, get: syntax.Pos, set: syntax.Pos) -> (syntax.Pos, syntax.Pos, syntax.Pos) needs { rt.Go } {
-    let get = get
-    let set = set
-    if syntax.Pos.same(get, pos) {
-        get = d.P()
-    }
-    if syntax.Pos.same(set, pos) {
-        set = d.P()
-    }
-    return (d.P(), get, set)
-}
-
-// propMembers appends the accessors of property p, which private says is
-// declared private, and its field if it is public and named INSTANCE.
-@overflow(wrap)
-pub fn CheckerPtr.propMembers(c: check.CheckerPtr, out: rt.Slice<check.JvmMember>, p: types.VarSymPtr, private: bool, pos: syntax.Pos, getPos: syntax.Pos, setPos: syntax.Pos) -> rt.Slice<check.JvmMember> needs { rt.Go } {
-    let out = out
-    check.ensureVar(p)
-    if p.Composable() || p.Type_K() == types.Invalid {
-        return out
-    }
-    if p.Name().is("INSTANCE") && (!private) && (p.JvmField() || (p.Lateinit() && (!p.SetterPrivate()))) {
-        let (fd, ok) = types.Desc(types.FieldType(p))
-        if ok {
-            out = out.push(check.JvmMember { sig: rt.text("field INSTANCE:").concat(fd), pos: pos, r#prop: p })
-        }
-    }
-    if p.Private() || p.JvmField() || p.Const() {
-        return out
-    }
-    let (ctx, ok) = types.ParamsDesc(p.Contexts())
-    if !ok {
-        return out
-    }
-    ctx = ctx.sub(0, ctx.len() - 1)
-    let (gd, ok) = types.Desc(types.GetterType(p))
-    if ok && (!p.GetterPrivate()) {
-        out = out.push(check.JvmMember { sig: types.GetterJVM(p).concat(ctx).concat(rt.text(")")).concat(gd), pos: getPos, r#prop: p, private: private, static: p.StaticGetter() && !p.Owner().is_nil() && p.Owner().CompanionOf().is_nil() })
-    }
-    if p.Mutable() && (!p.SetterPrivate()) {
-        let (fd, ok) = types.ParamDesc(types.FieldType(p))
-        if ok {
-            out = out.push(check.JvmMember { sig: types.SetterJVM(p).concat(ctx).concat(fd).concat(rt.text(")V")), pos: setPos, r#prop: p, setter: true, private: private, static: p.StaticSetter() && !p.Owner().is_nil() && p.Owner().CompanionOf().is_nil() })
-        }
-    }
-    return out
-}
-
-// accessorStart returns where accessor a of property d begins, at its
-// annotations and modifiers, which the property keeps: those written
-// before a, and after the property's other accessor if it comes first.
-@overflow(wrap)
-pub fn accessorStart(d: syntax.PropDeclPtr, a: syntax.FunDeclPtr, other: syntax.FunDeclPtr, setter: bool) -> syntax.Pos needs { rt.Go } {
-    let frame_ = rt.frame(5)
-    defer { rt.unframe(frame_) }
-    let s = { let t1_ = syntax.PosPtr { h: frame_.at }; t1_.set_((syntax.ModifiersPtr { h: a.h }).Start(a.P())); t1_ }
-    let r#from = { let t2_ = syntax.PosPtr { h: frame_.at + 2 }; t2_.set_(d.P()); t2_ }
-    if !other.is_nil() && other.P().Before(a.P()) {
-        r#from.set_(other.P())
-    }
-    let items = d.Annotations()
-    for index in 0i64..items.len() {
-        let an = items.at(index)
-        if an.Accessor || an.OnAccessor {
-            check.accessorStart_at(r#from, s, an.P)
-        }
-    }
-    let items = d.AccessorMods()
-    for i in 0i64..items.len() {
-        let ws = items.at(i)
-        if i < d.AccessorSets().len() && d.AccessorSets().at(i) == setter {
-            for index in 0i64..ws.len() {
-                let w = ws.at(index)
-                check.accessorStart_at(r#from, s, w.P)
-            }
-        }
-    }
-    return s.get_()
-}
-
-@overflow(wrap)
-pub fn accessorStart_at(r#from: syntax.PosPtr, s: syntax.PosPtr, q: syntax.Pos) needs { rt.Go } {
-    if r#from.get_().Before(q) && q.Before(s.get_()) {
-        s.set_(q)
+/// Reports the `@JvmStatic` functions of `companion` whose static method in the class has the signature of an inherited method.
+priv fn CheckerPtr.check_static_functions(c: check.CheckerPtr, companion: types.ClassSymPtr, inherited: [checks.JvmMember<MemberOrigin>]) needs { rt.Go } {
+    let (d, is_declared) = syntax.ClassDeclPtr.narrow(companion.Decl())
+    if !is_declared { return }
+    for i in 0..d.Members().len() {
+        let (f, is_function) = syntax.FunDeclPtr.narrow(d.Members().at(i))
+        if !is_function || f.Sym().is_nil() || f.Visibility() == syntax.Private || !has_jvm_static(syntax.ModifiersPtr { h: f.h }) { continue }
+        let descriptor = check.jvmDesc(f.Sym())
+        if descriptor.is_empty() { continue }
+        let signature = types.InstanceJVM(f.Sym()).concat(descriptor).to_str()
+        // At its fun keyword: the static method starts there, without annotations and modifiers.
+        if inherited.any({ member => member.signature == signature }) { c.report_accidental_override(f.P(), signature) }
     }
 }
 
-// defaultsMember returns the static method name$default of function f of
-// class cls: it takes the instance first, unless f is static, then f's
-// parameters, the masks of those omitted and a marker.
-@overflow(wrap)
-pub fn defaultsMember(f: types.FunSymPtr, cls: types.ClassSymPtr, static: bool, pos: syntax.Pos) -> check.JvmMember needs { rt.Go } {
-    let frame_ = rt.frame(2)
-    defer { rt.unframe(frame_) }
-    let desc = check.jvmDesc(f)
-    let i = classfile.ParamsEnd(desc)
-    if rt.Str.eq(desc, rt.Str { v: 0 }) || i < 0 {
-        return check.JvmMember {}
+/// Reports the fields of the companion object of the class `d` that kotlinc copies into the class under a name that is taken.
+priv fn CheckerPtr.check_renamed_fields(c: check.CheckerPtr, d: syntax.ClassDeclPtr) needs { rt.Go } {
+    let class = d.Sym()
+    if class.Companion().is_nil() || class.Interface() { return }
+    let companion = syntax.ClassDeclPtr {}
+    for i in 0..d.Members().len() {
+        if syntax.node(d.Members().at(i)) is .ClassDecl(member) && member.Sym() == class.Companion() { companion = member }
     }
-    let sb = text.Writer.at(frame_.at)
-    let _ = sb.WriteByte(40)
-    if (!static) && !cls.is_nil() {
-        let _ = sb.WriteString(rt.text("L").concat(cls.Name()).concat(rt.text(";")))
-    }
-    let _ = sb.WriteString(desc.sub(1, i))
-    let _ = sb.WriteString(characters.repeat(rt.text("I"), types.MaskInts(types.DefaultBits(f))))
-    let _ = sb.WriteString(rt.text("Ljava/lang/Object;"))
-    let _ = sb.WriteString(desc.from(i))
-    return check.JvmMember { sig: types.InstanceJVM(f).concat(rt.text("$$default")).concat(sb.String()), pos: pos, static: true, synth: true }
-}
-
-@overflow(wrap)
-pub fn containsInt(s: rt.Slice<i64>, n: i64) -> bool needs { rt.Go } {
-    for index in 0i64..s.len() {
-        let x = s.at(index)
-        if x == n {
-            return true
-        }
-    }
-    return false
-}
-
-// extPropMembers appends the accessors of extension property d.
-@overflow(wrap)
-pub fn extPropMembers(out: rt.Slice<check.JvmMember>, d: syntax.PropDeclPtr) -> rt.Slice<check.JvmMember> needs { rt.Go } {
-    let out = out
-    let private = d.Visibility() == syntax.Private
-    let get = d.Getter().Sym()
-    let desc = check.jvmDesc(get)
-    if !rt.Str.eq(desc, rt.Str { v: 0 }) {
-        out = out.push(check.JvmMember { sig: types.InstanceJVM(get).concat(desc), pos: check.accessorStart(d, d.Getter(), d.Setter(), false), fun: get, extProp: d.Name(), private: private })
-    }
-    let set = get.ExtSetter()
-    if !set.is_nil() {
-        let pos = (syntax.ModifiersPtr { h: d.h }).Start(d.P())
-        if !d.Setter().is_nil() {
-            pos = check.accessorStart(d, d.Setter(), d.Getter(), true)
-        }
-        let desc = check.jvmDesc(set)
-        if !rt.Str.eq(desc, rt.Str { v: 0 }) {
-            out = out.push(check.JvmMember { sig: types.InstanceJVM(set).concat(desc), pos: pos, fun: set, extProp: d.Name(), setter: true, private: private || d.SetterVis() == syntax.Private })
-        }
-    }
-    return out
-}
-
-// markerCtorClashes reports the constructors of class d that take value
-// classes and whose public synthetic constructors, which take the
-// underlying values and an unused DefaultConstructorMarker last, have the
-// same JVM signature: kotlinc reports it once, at the class. lead is what
-// the descriptors take first, as in ctorClashes.
-@overflow(wrap)
-pub fn CheckerPtr.markerCtorClashes(c: check.CheckerPtr, d: syntax.ClassDeclPtr, lead: rt.Str) needs { rt.Go } {
-    let frame_ = rt.frame(2)
-    defer { rt.unframe(frame_) }
-    let fs = rt.Slice.make<types.FunSymPtr>(0, 0)
-    if d.HasPrimary() {
-        fs = fs.push(d.Ctor())
-    }
-    let items = d.Secondaries()
-    for index in 0i64..items.len() {
-        let sc = items.at(index)
-        fs = fs.push(sc.Sym())
-    }
-    let seen = rt.Map.make<rt.Str, bool>(0)
-    for index in 0i64..fs.len() {
-        let f = fs.at(index)
-        // Of a private constructor of a final class, kotlinc writes the
-        // marker constructor only for another class's calls.
-        if f.is_nil() || (f.Private() && d.Sym().Final()) || (!f.Params().any_match({ item => check.CheckerPtr_markerCtorClashes_f1(item) })) {
-            continue
-        }
-        let (desc, ok) = types.ParamsDesc(f.Params())
-        if !ok {
-            continue
-        }
-        let sig = rt.text("<init>(").concat(lead).concat(desc.sub(1, desc.len() - 1)).concat(rt.text("Lkotlin/jvm/internal/DefaultConstructorMarker;)V"))
-        if seen.get(sig) {
-            let pos = d.NameP()
-            if pos.Line == 0 {
-                pos = d.P()
-            }
-            c.errorf(pos, rt.text("CONFLICTING_JVM_DECLARATIONS"), rt.text("platform declaration clash: the following declarations have the same JVM signature (%s)"), rt.slice_at<rt.Iface>(frame_.at, [bridge.text(sig)]))
-            return
-        }
-        seen.set(sig, true)
+    if companion.is_nil() { return }
+    let in_class = properties_with_fields(d)
+    let in_companion = properties_with_fields(companion)
+    for field in checks.renamed_fields([p.Name().to_str() for p in in_class], [p.Name().to_str() for p in in_companion]) {
+        let taken = in_companion[field.taken]
+        let (type_of_copied, copied_has_type) = types.Desc(types.FieldType(in_companion[field.copied].Sym()))
+        let (type_of_taken, taken_has_type) = types.Desc(types.FieldType(taken.Sym()))
+        if !copied_has_type || !taken_has_type || !type_of_copied.eq(type_of_taken) { continue }
+        let signature = taken.Name().concat(type_of_copied).to_str()
+        c.report_clash(taken.P(), signature)
+        c.report_clash(in_class[field.in_class].P(), signature)
     }
 }
 
-@overflow(wrap)
-pub fn CheckerPtr_markerCtorClashes_f1(p: types.VarSymPtr) -> bool needs { rt.Go } {
-    return types.Mangles(p.Type())
+priv fn properties_with_fields(d: syntax.ClassDeclPtr) -> Vec<syntax.PropDeclPtr> needs { rt.Go } {
+    let found: Vec<syntax.PropDeclPtr> = []
+    for i in 0..d.Members().len() {
+        if syntax.node(d.Members().at(i)) is .PropDecl(p) && !p.Sym().is_nil() && p.Recv().is_nil() && p.Sym().HasField() { found.push(p) }
+    }
+    found
+}
+
+/// Reports the constructors of the class `d` that have the same descriptor, but not the same types: one that takes a value class
+/// takes its value, and `List<A>` is `List<B>`.
+priv fn CheckerPtr.check_constructor_clashes(c: check.CheckerPtr, d: syntax.ClassDeclPtr) needs { rt.Go } {
+    let class = d.Sym()
+    // A local class can't have the overloads of @IntroducedAt, and kotlinc writes none for a value class.
+    let has_overloads = !class.Value() && !class.Local() && !class.Anonymous()
+    let functions: Vec<types.FunSymPtr> = []
+    let places: Vec<syntax.Pos> = []
+    let constructors: Vec<checks.Constructor> = []
+    if d.HasPrimary() && !d.Ctor().is_nil() {
+        functions.push(d.Ctor())
+        places.push(d.P())
+        constructors.push(described_constructor(class, d.Ctor(), syntax.ModifiersPtr { h: syntax.ClassDecl_CtorMods.embedded(d.h) }, parameters_of_primary(d), d.CtorParams(), has_overloads))
+    }
+    for i in 0..d.Secondaries().len() {
+        let constructor = d.Secondaries().at(i)
+        if constructor.Sym().is_nil() { continue }
+        functions.push(constructor.Sym())
+        places.push(constructor.P())
+        constructors.push(described_constructor(class, constructor.Sym(), syntax.ModifiersPtr { h: constructor.h }, constructor.Params(), rt.Slice<syntax.CtorParamPtr> {}, has_overloads))
+    }
+    // What a descriptor starts with: an inner class's outer instance, or an enum entry's name and number.
+    let start = if class.Inner() && !class.Outer().is_nil() {
+        let (of_outer, _) = types.Desc(class.Outer().This())
+        of_outer.to_str()
+    } else if !class.Entries().is_nil() {
+        "Ljava/lang/String;I"
+    } else {
+        ""
+    }
+    for clash in checks.constructor_clashes(constructors, { a, b => c.have_same_types(functions[a], functions[b]) }) {
+        c.report_clash(places[clash.constructor], "<init>(${start}${clash.parameters})V")
+    }
+    if !has_overloads { return }
+    if checks.marker_clash(constructors) is .Some(parameters) {
+        c.report_clash(if d.NameP().Line == 0 { d.P() } else { d.NameP() }, "<init>(${start}${parameters}Lkotlin/jvm/internal/DefaultConstructorMarker;)V")
+    }
+}
+
+/// Whether two functions with the same number of parameters take the same types.
+priv fn CheckerPtr.have_same_types(c: check.CheckerPtr, f: types.FunSymPtr, g: types.FunSymPtr) -> bool needs { rt.Go } {
+    for i in 0..f.Params().len() {
+        if !c.sameType(f.Params().at(i).Type(), g.Params().at(i).Type()) { return false }
+    }
+    true
+}
+
+/// `written` are its parameters, and `of_class` those of a primary constructor.
+priv fn described_constructor(class: types.ClassSymPtr, f: types.FunSymPtr, modifiers: syntax.ModifiersPtr, written: rt.Slice<syntax.ParamPtr>, of_class: rt.Slice<syntax.CtorParamPtr>, has_overloads: bool) -> checks.Constructor needs { rt.Go } {
+    let parameters: Vec<Option<str>> = []
+    let takes_value_class = false
+    for i in 0..f.Params().len() {
+        let t = f.Params().at(i).Type()
+        let (descriptor, has_type) = types.ParamDesc(t)
+        parameters.push(if has_type { .Some(descriptor.to_str()) } else { .None })
+        if types.Mangles(t) { takes_value_class = true }
+    }
+    let is_complete = has_overloads && written.len() == f.Params().len()
+    let has_annotation = !modifiers.Find(rt.Str.empty(), rt.text("JvmOverloads")).is_nil()
+    checks.Constructor {
+        parameters: parameters
+        version_overloads: if is_complete { checks.version_overloads(written_versions(written, of_class)) } else { [] }
+        jvm_overloads: if is_complete && has_annotation { checks.jvm_overloads(have_defaults(written)) } else { [] }
+        // For a private constructor of a final class, kotlinc writes it only for calls from another class.
+        has_marker: takes_value_class && !(f.Private() && class.Final())
+    }
 }

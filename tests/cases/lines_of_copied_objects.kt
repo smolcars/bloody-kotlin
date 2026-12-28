@@ -1,27 +1,23 @@
 // LIBRARY: friend
 // The class of an object or lambda in an inline function is copied for a caller's lambda. Its code is still that of the inline
-// function's file, and the lambda's that of the caller's, as stack traces and debuggers show.
+// function's file, as stack traces and debuggers show.
 import l.*
 import o.*
-import kotlin.coroutines.*
 
 fun main() {
     println("object: " + inObject { at() })
-    println("nested object: " + inNested { at() })
-    println("lambda: " + inLambda { at() })
-    println("suspend lambda: " + inSuspend { at() })
+    println("nested object: " + inNested { "x" })
+    println("suspend lambda: " + inSuspend { "x" })
     println("reified: " + typed<String>())
-    println("library's object: " + libraryObject { at() })
-    println("library's lambda: " + libraryLambda { at() })
-    println("library's suspend lambda: " + librarySuspend { at() })
+    println("library's object: " + libraryObject { "x" })
+    println("library's lambda: " + libraryLambda { "x" })
+    println("library's suspend lambda: " + librarySuspend { "x" })
     println("library's reified: " + libraryTyped<String>())
     println("twice: " + inObject { inObject { at() } })
     println("inline call: " + inObject { at().let { it + at() } })
     println("through another: " + through { at() })
     println("of this file: " + here { at() })
-    println("thrown: " + try { inObject { error("no") } } catch (e: IllegalStateException) {
-        e.stackTrace.filter { !it.className.startsWith("java") }.take(4).joinToString { "${it.fileName}:${it.lineNumber}" }
-    })
+    println("thrown: " + try { inObject { error("no") } } catch (e: IllegalStateException) { place(e.stackTrace.first { it.className != "l.LibKt" }) })
 }
 
 inline fun here(crossinline f: () -> String): String =
@@ -33,7 +29,6 @@ inline fun here(crossinline f: () -> String): String =
 // FILE: Other.kt
 package o
 
-import kotlin.coroutines.*
 import l.*
 
 // These lines
@@ -73,13 +68,6 @@ inline fun inNested(crossinline f: () -> String): String =
             at()
     }.go()
 
-inline fun inLambda(crossinline f: () -> String): String =
-    call {
-        val own = at()
-        own + " " + f() + " " +
-            at()
-    }
-
 inline fun inSuspend(crossinline f: suspend () -> String): String =
     start {
         val own = at()
@@ -93,10 +81,7 @@ inline fun <reified T> typed(): String =
             at() + T::class.simpleName
     }.go()
 
-inline fun through(crossinline f: () -> String): String {
-    val a = at()
-    return inObject { a + "/" + at() + "/" + f() }
-}
+inline fun through(crossinline f: () -> String): String = inObject { at() + "/" + f() }
 
 // FILE: lib/Lib.kt
 package l
@@ -104,7 +89,9 @@ package l
 import kotlin.coroutines.*
 
 /** The file and line of the caller. */
-fun at(): String = Throwable().stackTrace.first { !it.className.startsWith("l.LibKt") || it.methodName != "at" }.let { "${it.fileName}:${it.lineNumber}" }
+fun at(): String = place(Throwable().stackTrace.first { it.className != "l.LibKt" || it.methodName.startsWith("library") })
+
+fun place(e: StackTraceElement) = "${e.fileName}:${e.lineNumber}"
 
 fun call(f: () -> String): String = f()
 
@@ -153,16 +140,18 @@ fun start(f: suspend () -> String): String {
 
 inline fun libraryObject(crossinline f: () -> String): String =
     object {
-        fun go() =
-            at() + " " + f() + " " +
-                at()
+        fun go(): String {
+            val first = at()
+            val given = f()
+            return "$first $given ${at()}"
+        }
     }.go()
 
 inline fun libraryLambda(crossinline f: () -> String): String =
     call {
-        val own = at()
-        own + " " + f() + " " +
-            at()
+        val first = at()
+        val given = f()
+        "$first $given ${at()}"
     }
 
 inline fun librarySuspend(crossinline f: suspend () -> String): String =

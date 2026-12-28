@@ -1,5 +1,6 @@
 // CASE: members of object expressions and local classes
 // NAMES:
+// OTHER COLUMNS: Main.kt:10:5 Main.kt:23:5 Main.kt:24:5 Main.kt:30:9 Main.kt:33:15 Main.kt:34:15 Main.kt:7:5 Main.kt:8:5 Main.kt:9:5
 interface Base { fun some(s: String): Any = s }
 interface J1 { fun a(x: Int) {} }
 interface J2 { fun <T> a(x: Int) {} }
@@ -56,6 +57,7 @@ fun main() {}
 
 // CASE: overloads that a call could tell apart, or not
 // NAMES:
+// OTHER COLUMNS: Main.kt:38:133 Main.kt:38:145
 fun test() {
     val o = object {
         @Deprecated("", level = DeprecationLevel.HIDDEN) fun h(x: Int) {}

@@ -77,7 +77,7 @@ go-ahead first.
 
 | Where | What is left |
 | --- | --- |
-| `gen/data.blood`, `gen/text.blood` | 8,200 lines of startup data. About 255 package variables point into it by a fixed address. The type table still has a record for each of its 1,631 types, but only half of them have a use. |
+| `gen/data.blood`, `gen/text.blood` | 7,900 lines of startup data. About 130 package variables point into it by a fixed address. The type table still has a record for each of its 1,631 types, but only half of them have a use. |
 | `gen/call.blood` | 9,500 lines that map numbers to 1,700 functions, some of them in tests |
 | `gen/method.blood` | 41 interface tables with 220 cases. 7 keep `javasrc` independent of the class path. `m_Type` and `m_Pos` have most of the calls. |
 | `typeid/ids.blood` | 225 type numbers, all in use |
@@ -98,8 +98,10 @@ go-ahead first.
 5. [ ] Turn the package variables into Blood constants. That removes the
    startup data. The heap's layout depends on it.
    - [x] The checker's name tables. `pclaRefs` goes with the code that uses it.
-   - [ ] The tables of the other packages
-   - [ ] The verifier's tables, which only tests use
+   - [ ] The tables of the other packages. Those of `syntax` and `inline` are left
+     until others are done with that code.
+   - [x] The verifier's tables, which only tests use. `defaultOn` stays a variable, because the verifier sets it at
+     its start.
    - [ ] Error values
    - [ ] Objects that the compiler knows by identity, such as `types.IntType`
    - [ ] The lists of types that can be compared and hashed
@@ -270,6 +272,9 @@ that returns one. None has a fix planned yet.
 - A private extension property of a superclass is chosen over a visible one, and
   can be used where JetBrains' refuses it. A subclass can't declare its own.
 - `d(h.s)` in `if (h?.s is A?)` calls `d(Any?)`, not `d(A?)`.
+- `print(try { mutableListOf("a") } catch ...)` beside a function of the program
+  `<T : MutableList<Any>> print(x: T)` calls Kotlin's. The type of a `try` isn't
+  inferred together with a type parameter's bound.
 - A suspend `fun interface` made of a lambda, `F<V> { ... }`, returns a value
   class without its box.
 - `J.nn()` isn't checked where a generic Kotlin function passes it on, as in
@@ -294,11 +299,24 @@ that returns one. None has a fix planned yet.
 
 - `-language-version` only changes the rules for `return` in a function with an
   expression body. With 2.2, context parameters and `@all:` still compile.
+- `@Suppress("INVISIBLE_REFERENCE")` or `@Suppress("INVISIBLE_MEMBER")` anywhere
+  in a file hides every use of a private, internal or protected declaration in
+  the whole file. With JetBrains', the first one hides only those inside what it
+  annotates, and the second one none.
+- `@Suppress` on a statement or an expression also hides what follows it on its
+  last line: the second error in `@Suppress("DSL_SCOPE_VIOLATION") a(); a()`.
+  Parameters and declarations without braces are the same. The syntax tree
+  doesn't say where a node ends. `lower` can, once it is the only way to make
+  one.
 - An annotation class marked with the program's own `@Repeatable`, not
   Kotlin's, can be repeated. Reading the annotations then fails.
 - A class whose private extension function matches a Java interface's method
   doesn't have to implement it. Calling it throws an `AbstractMethodError`.
 - Two functions that `@JvmExposeBoxed` gives the same signature.
+- `suspend fun listOf(vararg x: Int): List<Int>` of the program, called as
+  `listOf(1)` outside a coroutine, is accepted as a call of Kotlin's.
+- `class D : J() { override var e = "" }`, where the Java class J overrides both
+  accessors of `open var e = ""`.
 - A lambda that returns a lambda, where only another type fits:
   `listOf(g({ 1L }) { }, g({ { 1 } }) { })` for a `<T> g(a: () -> T, b: (T) -> Unit)`.
 - An operator with an operand that never returns: `1 + stop()` with
@@ -359,6 +377,17 @@ that returns one. None has a fix planned yet.
 
 - `listOf(object : () -> String { ... }, { "b" })` where a `List<() -> String>`
   is expected.
+- `import kotlin.arrayOf as a`, and the same for the other functions that make
+  arrays.
+- `if (c) requireNotNull(Box()) else ...` beside a function of the program
+  `<T> requireNotNull(p: (T) -> Boolean)`: ours doesn't go on to Kotlin's.
+- `with(cached ?: mutableListOf("a")) { }` for a `cached: MutableList<String>?`
+  beside a function of the program `with(x: MutableList<Any>, f: () -> Unit)`:
+  ours doesn't go on to Kotlin's. The same holds for a `try`.
+- `with("a".boxed) { }` for a `val <T> T.boxed: MutableList<T>` beside that
+  function: ours doesn't infer `Any` for the property's type parameter.
+- `f(if (c) 1 else 2)` for a `fun f(x: Comparable<Long>)`. A literal without the
+  `if` is accepted.
 - `J.get()!!` at the end of a branch whose value isn't used.
 - `S().N<Byte>()` for an inner class `N<U>` of a Java class: ours drops the type
   argument, so `first()` is an `Any!` and not a `String!`.
@@ -378,10 +407,23 @@ that returns one. None has a fix planned yet.
 - `h.a` in the `else` branch of `when (h?.a) { is Int? -> 0; else -> h.a }`.
 - `with(C()) { f() }` if C has `f` from an interface and a superclass has a
   private one.
+- `class Both : A, B()`, where the interface A has `val foo: Int? get() = 1` and
+  the class B has `fun getFoo(): Int?`, also in Java. JetBrains' gives `Both` a
+  `getFoo` that calls A's; ours reports a clash.
+- `class D : J(), I`, where the Java class J implements a Kotlin interface's `foo`
+  with `getFoo()` and the Kotlin interface I has a `fun getFoo()` with a body.
 - `listOf(g({ listOf(1L to 1) }) { }, g({ listOf(any) }) { })` for the `g` above
   and an `any: Any`.
 - `a.toString()` and the other methods of `Any` on a Java class whose superclass
   doesn't exist.
+- An error that a `@Suppress` in a string template hides, as in
+  `"${@Suppress("DSL_SCOPE_VIOLATION") a()}"`.
+- The file's `const val A`, used in a class whose superclass has a private `A`
+  in a `companion { }` block: "cannot access 'A'".
+- `@Suppress("CONDITION_TYPE_MISMATCH")` and
+  `@Suppress("FIELD_INITIALIZER_TYPE_MISMATCH")` hide nothing. The code with a
+  `String` as a condition, or as an `Int` field, would fail verification. With
+  JetBrains', it throws a `ClassCastException`.
 - `@A l@ val (a, b) = p` for an annotation that expressions can have. JetBrains'
   accepts it, but then nothing can use `a` and `b`.
 
@@ -392,6 +434,8 @@ that returns one. None has a fix planned yet.
   on a setter's own parameter, as `set(@P v)`. Value classes place these
   correctly. Annotations on a context parameter itself are lost everywhere.
 - A `typealias` of `@Throws` does nothing on a function.
+- An annotated `object {}` loses its annotations in a string template, and where
+  a plugin copies the default value that it is in.
 - With `-jvm-default=disable`, a property's annotations and `@Throws` aren't on
   its `DefaultImpls` methods.
 - `@JvmOverloads` makes public overloads of a private or sealed class's
@@ -417,6 +461,8 @@ that returns one. None has a fix planned yet.
 
 - A `null` from `J.get()` after `?:`, or used as a number, throws a
   `NullPointerException` with another message.
+- The message of a failed cast to a type parameter, `x as T`, doesn't name the
+  function or class that declares `T`.
 - `!!` on a value that an unchecked cast made a `Nothing?` throws a
   `ClassCastException`, not a `KotlinNothingValueException`.
 

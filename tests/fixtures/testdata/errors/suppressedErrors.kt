@@ -23,9 +23,11 @@ class Derived : Base() {
 @Suppress("ABSTRACT_FUNCTION_IN_NON_ABSTRACT_CLASS")
 class NotAbstract { abstract fun f() }
 
-@Suppress("TYPE_MISMATCH")
+@Suppress("INITIALIZER_TYPE_MISMATCH")
 val mismatched: String = 1
 val mismatchedLoud: String = 1 // ERROR type mismatch
+@Suppress("TYPE_MISMATCH") // the name of another error
+val otherName: String = 1 // ERROR type mismatch
 
 @Suppress("NOTHING_TO_OVERRIDE")
 fun unrelated(s: String?) = s.length // ERROR only safe

@@ -1,0 +1,139 @@
+/// Tests of what threads share.
+namespace parallel
+
+priv extern service Bodies {
+    @c_symbol("test_share")
+    fn share() -> std.ffi.CFn<u64>;
+    @c_symbol("test_fail_job")
+    fn fail_job() -> std.ffi.CFn<u64>;
+}
+
+/// What 32 threads share. Each fourth one takes from the queue what the others put.
+@derive(Copy)
+priv struct Shared {
+    cache: Cache<i64, i64>
+    once: Lazy<(arena.Bytes, i64)>
+    queue: Queue<i64>
+    senders: Group
+    inserts: rt.shared.Counter
+    calls: rt.shared.Counter
+    sum: rt.shared.Counter
+    /// Whether each thread found what it should.
+    right: arena.Row<bool>
+}
+
+/// Whether the objects that the start fills have their contents.
+priv fn start_objects_are_ready() -> bool needs { arena.Memory } {
+    let (library, own) = (types.unitObject, codegen.unitClass)
+    library.get().Name.is("kotlin/Unit") && library.get().KotlinName.is("kotlin/Unit") && library.get().External && library.get().Final &&
+        library.get().Global && !library.get().Object && own.get().Name.is("kotlin/Unit") && own.get().Object && !own.get().External
+}
+
+priv fn Shared.run(shared: Shared, index: i64) needs { arena.Memory } {
+    let (chosen, is_there) = shared.cache.LoadOrStore(7, index)
+    if !is_there { let _ = shared.inserts.add(1) }
+    let (name, winner) = shared.once.get({ =>
+        let _ = shared.calls.add(1)
+        (arena.text("published"), chosen)
+    })
+    let is_right = name.is("published") && winner == chosen && start_objects_are_ready()
+    if index % 4 == 0 {
+        loop {
+            match shared.queue.take_within(0) {
+                .Item(n) => { let _ = shared.sum.add(n) }
+                .Closed => break
+                .Late => { is_right = false }
+            }
+        }
+    } else {
+        for n in 1i64..101 { shared.queue.put(n) }
+        shared.senders.finish()
+    }
+    shared.right.set(index, is_right)
+}
+
+@c_fn("test_share")
+priv fn share(at: u64) -> u64 {
+    provide { std.Unsafe, rt.C } {
+        let start = rt.load<Start>(at)
+        provide { rt.Thread.Live(start.block) } {
+            (rt.Ptr<Shared> { h: start.shared }).get().run(start.index)
+            start.group.finish()
+        }
+    }
+    0
+}
+
+priv fn check_sharing() needs { arena.Memory, Bodies } {
+    let cache = Cache.new<i64, i64>()
+    let shared = Shared {
+        cache, once: Lazy.new<(arena.Bytes, i64)>(), queue: Queue.new<i64>(), senders: Group.new(), inserts: rt.shared.Counter.new(),
+        calls: rt.shared.Counter.new(), sum: rt.shared.Counter.new(), right: arena.Row.zeros<bool>(32),
+    }
+    let threads = Group.new()
+    for _ in 0..24 { shared.senders.reserve() }
+    for index in 0i64..32 { threads.start_test(index, Bodies.share(), rt.Ptr.new(shared).h) }
+    shared.senders.join()
+    // Those that take stop when the queue closes.
+    shared.queue.close()
+    threads.join()
+    assert shared.sum.read() == 24 * 5050 && shared.inserts.read() == 1 && shared.calls.read() == 1
+    assert shared.right.view().all({ is_right => is_right })
+
+    // Read often enough, an entry gets into the index for readers. Then it is replaced, and there is a new key.
+    for _ in 0..4 { assert cache.Load(7) is .Some(_) }
+    cache.Store(7, 99)
+    assert cache.Load(7) == .Some(99)
+    cache.Store(8, 0)
+    assert cache.Load(8) == .Some(0)
+    assert cache.LoadOrStore(7, 100) == (99, true) && cache.LoadOrStore(9, 100) == (100, false) && cache.Load(9) == .Some(100)
+
+    let (once, runs) = (Once.new(), rt.shared.Counter.new())
+    for _ in 0..2 { once.perform({ => let _ = runs.add(1) }) }
+    assert runs.read() == 1
+}
+
+test "threads share one entry, one result and one queue" {
+    provide { std.Unsafe, rt.C, Bodies } {
+        let t = rt.boot("", process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            check_sharing()
+        }
+    }
+}
+
+/// A job that fails. `broken` is below 0, so that the work asks for a file that isn't there. `over` counts when the thread ends.
+@derive(Copy)
+priv struct Failing { job: Group, broken: rt.shared.Counter, over: rt.shared.Counter }
+
+@c_fn("test_fail_job")
+priv fn fail_job(at: u64) -> u64 {
+    provide { std.Unsafe, rt.C } {
+        let start = rt.load<Start>(at)
+        provide { rt.Thread.Live(start.block) } {
+            let failing = (rt.Ptr<Failing> { h: start.shared }).get()
+            // Without files this only counts.
+            on_panic(.CheckBodies(failing.over, arena.Row<check.CheckerPtr> {}))
+            run_job(rt.Ptr.new(Job { work: .CheckBodies(failing.broken, arena.Row<check.CheckerPtr> {}), group: failing.job }).h)
+            // Only a job that didn't fail gets here, and then the group is done.
+            let _ = failing.over.add(1)
+        }
+    }
+    0
+}
+
+/// Who waits must not take a job that failed for a finished one.
+test "a job that fails is not done" {
+    provide { std.Unsafe, rt.C, Bodies } {
+        let t = rt.boot("", process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            let failing = Failing { job: Group.new(), broken: rt.shared.Counter.new(), over: rt.shared.Counter.new() }
+            let _ = failing.broken.add(-5)
+            failing.job.reserve()
+            Group.new().start_test(0, Bodies.fail_job(), rt.Ptr.new(failing).h)
+            while failing.over.read() == 0 { rt.native.sleep(rt.duration.MILLISECOND) }
+            assert rt.atomic_load_u32(rt.addr(failing.job.h)) == 1
+        }
+    }
+}

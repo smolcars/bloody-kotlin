@@ -380,8 +380,17 @@ that returns one. None has a fix planned yet.
   crashes.
 - An inline `suspend` member that keeps a crossinline `suspend` lambda in one of
   its own: `ClassFormatError`.
-- A lambda in a local function of an object that is itself in a local function of
-  an object, and calls that function: `ClassFormatError`.
+- With `@Suppress("NOT_YET_SUPPORTED_IN_INLINE")`, JetBrains' compiler compiles
+  local functions of inline members, local `suspend` functions of inline
+  functions, and functional parameters of inline functions that inherit a default
+  value. We refuse these three even so.
+- `@Suppress("NOT_YET_SUPPORTED_LOCAL_INLINE_FUNCTION")` has an effect only on the
+  local function itself and on those in it, not on a function or file around it.
+- An object in a member of a value class: `enclosingMethod` of its class throws an
+  `InternalError`, as it names the member without `-impl`.
+- Objects in default values and `this(...)` have no enclosing constructor or
+  function in reflection, and one in a companion's initializer has the companion
+  as its enclosing class where JetBrains' has the class around it.
 - `null as T` with a `Comparable` for a reified `T` says "non-null type
   java.lang.Comparable" where JetBrains' says "kotlin.Comparable".
 - An object in an inline function keeps a `T` that isn't `reified` in its generic

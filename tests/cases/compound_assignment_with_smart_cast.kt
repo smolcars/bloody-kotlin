@@ -3,6 +3,7 @@
 fun local(): List<Int> { var l: List<Int>? = null; l = mutableListOf(1); l += 2; return l }
 fun loop(): List<Int> { var l: List<Int>? = null; l = mutableListOf(1); for (i in 0..1) { l += i }; return l }
 fun fill(xs: List<Int>): List<Int> { var out: List<Int>; out = ArrayList(); for (x in xs) out += x; return out }
+fun java(): List<Int> { var l = mutableListOf(1); l = java.util.Collections.checkedList(l, Int::class.javaObjectType); l += 2; return l }
 fun shared(m: MutableList<Int>, xs: List<Int>): List<Int> { var out: List<Int>; out = m; for (x in xs) out += x; return out }
 fun checked(c: Collection<Int>) { var a: Collection<Int> = c; if (a is MutableList<Int>) { a += 1; println(a.size) }; println(a) }
 class Tree(var leaves: Set<Int>) { fun add(s: MutableSet<Int>) { var l = leaves; if (l is MutableSet<Int>) l += 5; l = s; l += 6; println("$l $leaves") } }
@@ -17,7 +18,7 @@ fun widened() {
     var shape: Shape; shape = Dot(); for (d in listOf(Dot())) shape += d; println(shape)
 }
 fun main() {
-    println(local()); println(loop()); println(fill(listOf(1, 2)))
+    println(local()); println(java()); println(loop()); println(fill(listOf(1, 2)))
     val m = mutableListOf(0); println(shared(m, listOf(1, 2)) === m); println(m)
     checked(arrayListOf(3)); checked(emptyList()); Tree(mutableSetOf(1)).add(mutableSetOf(2)); widened()
 }

@@ -1,0 +1,239 @@
+namespace kotlin_suites
+
+/// Stands in for the compiler. It says what the sources ask for, and leaves after each answer, as one does whose memory is large.
+priv const STAND_IN: [str; 20] = [
+    "#!/bin/sh\n",
+    "# Says what the sources ask for, and leaves after each answer, as a compiler does whose memory is large.\n",
+    "stay= end=0\n",
+    "while read -r line; do\n",
+    "  echo \"$$$$ $$line\" >> \"$$SEEN\"\n",
+    "  files=$$(printf '%s' \"$$line\" | tr -d '[]\"' | tr ',' '\\n' | grep '^/.*\\.kt$$')\n",
+    "  if grep -q '// die' $$files; then echo 'out of memory' >&2; exit 1; fi\n",
+    "  # The child keeps the output open when its parent is gone.\n",
+    "  if grep -q '// sleep' $$files; then sleep 60; fi\n",
+    "  if grep -q '// stay' $$files; then stay=1; fi\n",
+    "  if grep -q '// end badly' $$files; then end=3; fi\n",
+    "  awk -v leaves=\"$${stay:+false}\" '\n",
+    "    match($$0, \"// say \") { split(substr($$0, RSTART + 7), word, \" \"); text = substr($$0, RSTART + 9 + length(word[1] word[2]))\n",
+    "      name = word[2]; gsub(\"-\", \"\", name); said = said FILENAME \"\\\\t\" FNR \":1\\\\t\" word[1] \"\\\\t\" name \"\\\\t\\\\t\" text \"\\\\n\"; if (word[1] == \"error\" && !code) code = 1 }\n",
+    "    match($$0, \"// print \") { said = said substr($$0, RSTART + 9) \"\\\\n\"; code = 1 }\n",
+    "    match($$0, \"// code \") { code = substr($$0, RSTART + 8) + 0 }\n",
+    "    END { printf \"{\\\"code\\\": %d, \\\"out\\\": \\\"%s\\\", \\\"exit\\\": %s}\\n\", code, said, leaves ? leaves : \"true\" }' $$files\n",
+    "  [ -n \"$$stay\" ] || break\n",
+    "done\n",
+    "exit $$end\n",
+]
+
+priv fn severity() -> Map<str, str> {
+    let all: Map<str, str> = Map.new()
+    for name in ["UNRESOLVED_REFERENCE", "TYPE_MISMATCH"] { all.insert(name.clone(), "error") }
+    for name in ["UNUSED_VARIABLE", "DEPRECATION"] { all.insert(name.clone(), "warning") }
+    all
+}
+
+/// A suite in a new folder with the stand-in. The environment of a test has the tools that it needs.
+priv fn stand_in(root: str) -> Suite needs { Host, std.sys.Env } fails { std.sys.IoError, work.Refused } {
+    std.sys.Fs.write_atomic("$root/stand-in", std.text.join(STAND_IN.to_vec(), ""))?
+    let _ = work.run(root, "chmod", ["700", "$root/stand-in"])?
+    std.sys.Fs.make_dir_all("$root/work")?
+    Suite {
+        mode: .Diagnostics, compiler: "$root/stand-in", kotlin: root.clone(), library: "/lib", folder: "$root/work",
+        environment: ["PATH=${work.variable("PATH")?}", "SEEN=$root/seen"], limits: Limits {}, severity: severity(),
+    }
+}
+
+/// Runs tests with these sources in one worker, as tests/0.kt and so on.
+priv fn run_all(mut suite: Suite, sources: Vec<str>) -> Share needs { Host } fails { std.sys.IoError } {
+    let features: Map<str, bool> = Map.new()
+    features.insert("MultiPlatformProjects", false)
+    suite.features = features
+    suite.tests = [kotlin_cases.Test.read("diagnostics/", "tests/$i.kt", sources[i], false) for i in 0..sources.len()]
+    let share = suite.work(0, Atomic.new(0))
+    // Nothing of a test stays.
+    for i in 0..sources.len() { assert !std.sys.Fs.exists("${suite.folder}/$i")? }
+    share
+}
+
+/// The outcomes as `category: key`, or with the detail if there is no key.
+priv fn shown(share: Share) -> Vec<str> {
+    [ "${outcome.category}: ${if outcome.key.is_empty() { outcome.detail } else { outcome.key }}" for (_, outcome) in share.done ]
+}
+
+/// What the stand-in was started with: the number of its process and the arguments.
+priv fn seen(suite: Suite) -> Vec<(str, Vec<str>)> needs { std.sys.Fs } fails { std.sys.IoError, work.Refused, std.json.Bad } {
+    let all: Vec<(str, Vec<str>)> = []
+    for line in work.read("${suite.kotlin}/seen")?.trim().split("\n") {
+        let parts = line.splitn(" ", 2)
+        all.push((parts[0].clone(), std.json.decode<Vec<str>>(parts[1])?))
+    }
+    all
+}
+
+test "verdicts" {
+    provide { std.sys.Host } {
+        let folder = std.test.TempDir.with_prefix("suites")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let suite = stand_in(folder.path())?
+        let (bad, good) = ("val a = <!TYPE_MISMATCH!>1<!>", "val a = 1")
+        let share = run_all(mut suite, [
+            "$bad // say error TYPE_MISMATCH m\n", "$good // say error TYPE_MISMATCH m\n", good.clone(), bad.clone(), "$bad\n// say error X m\n",
+            "$good // print kc: internal compiler error: index\n", "$good // print a.kt: code generation failed: there is no element 3 of 3\n", "$good // die\n",
+            "$bad // say error - x is not supported\n", "$good // print no space left\n", "// IGNORE_FIR_DIAGNOSTICS\n",
+        ])?
+        assert share.broken == ""
+        assert shown(share) == [
+            "rejects invalid: on an expected line", "rejects valid: TYPE_MISMATCH", "accepts valid: ", "accepts invalid: TYPE_MISMATCH", "rejects invalid: elsewhere",
+            "crash: kc: internal compiler error: index", "crash: a.kt: code generation failed: there is no element 3 of 3", "crash: out of memory\n",
+            "parse/unsupported: checker", "accepts valid: no space left", "skip: IGNORE_FIR_DIAGNOSTICS",
+        ]
+        // Each server left after its answer.
+        let processes: Set<str> = Set.new()
+        for (process, _) in seen(suite)? { assert processes.insert(process.clone()) }
+        assert processes.len() == 10
+    }
+}
+
+test "a compile that takes too long ends with all that it started" {
+    provide { std.sys.Host } {
+        let folder = std.test.TempDir.with_prefix("suites")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let suite = stand_in(folder.path())?
+        suite.limits.compile = 1
+        let start = std.sys.Clock.now()
+        assert shown(run_all(mut suite, ["val a = 1 // sleep\n", "val a = 1"])?) == ["crash: timed out", "accepts valid: "]
+        assert std.sys.Clock.now() - start < 30_000_000_000
+    }
+}
+
+test "a compile ends when everything has to stop" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("suites")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let suite = stand_in(folder.path())?
+        suite.tests = [kotlin_cases.Test.read("diagnostics/", "tests/0.kt", "val a = 1 // sleep\n", false)]
+        let start = std.sys.Clock.now()
+        let broken = std.tasks.for_n_bounded(2, 2, { which =>
+            if which == 0 {
+                let share = suite.work(0, Atomic.new(0))
+                share.broken
+            } else {
+                std.sys.Clock.sleep(std.time.Duration { ns: 500_000_000 })
+                suite.stop.store(true, .SeqCst)
+                ""
+            }
+        })
+        // Not its own failure: the one who stops it knows why.
+        assert broken == ["", ""] && std.sys.Clock.now() - start < 30_000_000_000
+    }
+}
+
+test "answers that don't fit" {
+    provide { std.sys.Host } {
+        let folder = std.test.TempDir.with_prefix("suites")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let suite = stand_in(folder.path())?
+        assert shown(run_all(mut suite, ["val a = <!TYPE_MISMATCH!>1<!> // say error TYPE_MISMATCH m\n// code 0\n", "val a = 1 // end badly\n", "val a = 1 // code 1\n"])?)
+            == ["crash: an error, but no exit code", "crash: the server ended with 3: ", "accepts valid: exit code 1 without a message"]
+        // One that stays has to end well after the last test.
+        assert run_all(mut suite, ["val a = 1 // stay\nval b = 1 // end badly\n"])?.broken.starts_with("A compile server ended with 3")
+    }
+}
+
+test "names of underscores that the helpers have" {
+    provide { std.sys.Host } {
+        let folder = std.test.TempDir.with_prefix("suites")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let suite = stand_in(folder.path())?
+        let helpers = "${suite.data()}/diagnostics/helpers/types"
+        std.sys.Fs.make_dir_all(helpers)?
+        std.sys.Fs.write_atomic("$helpers/checkType.kt", "fun _() {} // say error - names _, __, ___\n")?
+        let start = "// CHECK_TYPE\nval a = 1 // say error UNDERSCORE names _, __, ___, ..., can be"
+        assert shown(run_all(mut suite, ["$start used only in back-ticks\n", "$start reserved in Kotlin\n"])?) == ["accepts valid: ", "rejects valid: UNDERSCORE"]
+    }
+}
+
+test "rows about single diagnostics" {
+    provide { std.sys.Host } {
+        let folder = std.test.TempDir.with_prefix("suites")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let suite = stand_in(folder.path())?
+        let share = run_all(mut suite, [
+            "val a = <!TYPE_MISMATCH!>1<!>\nval b = <!UNRESOLVED_REFERENCE!>c<!> // say error TYPE_MISMATCH m\nval d = 1 // say error X y\nval <!UNUSED_VARIABLE!>e<!> = 1 // say warning UNUSED_VARIABLE v\nval f = 1 // say warning DEPRECATION v\nval <!DEPRECATION!>g<!> = 1\n",
+        ])?
+        let all: Map<str, str> = Map.new()
+        for report in reports([share.done[0].1.clone()], .Diagnostics) { all.insert(report.name.clone(), report.text.clone()) }
+        let start = "tests/0.kt\trejects invalid"
+        for (name, text) in [
+            ("diagnostics.tsv", "path\tcategory\tkey\tdetail\n$start\ton an expected line\t\n"),
+            ("diagnostics-marks.tsv", "$start\t0.kt:1\tTYPE_MISMATCH\terror\tmiss\tmissing-check\n$start\t0.kt:2\tUNRESOLVED_REFERENCE\terror\thit\n$start\t0.kt:4\tUNUSED_VARIABLE\twarning\thit\n$start\t0.kt:6\tDEPRECATION\twarning\tmiss\tmissing-check\n"),
+            ("diagnostics-missed.tsv", "path\tfile:line\tname\tcause\ntests/0.kt\t0.kt:1\tTYPE_MISMATCH\tmissing-check\n"),
+            ("diagnostics-missed-warnings.tsv", "path\tfile:line\tname\tcause\ntests/0.kt\t0.kt:6\tDEPRECATION\tmissing-check\n"),
+            ("diagnostics-misnamed.tsv", "path\tfile:line\tname\tkc\ntests/0.kt\t0.kt:1\tTYPE_MISMATCH\tmissed\ntests/0.kt\t0.kt:2\tUNRESOLVED_REFERENCE\tTYPE_MISMATCH\n"),
+            ("diagnostics-stray.tsv", "$start\t0.kt:3\tX\ty\n"), ("diagnostics-warnings.tsv", "$start\t0.kt:5\tDEPRECATION\tv\n"),
+        ] { assert (all.lookup(name) ?? "") == text }
+        assert all.len() == 7
+    }
+}
+
+test "an error of the backend that a test switches off" {
+    provide { std.sys.Host } {
+        let folder = std.test.TempDir.with_prefix("suites")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let suite = stand_in(folder.path())?
+        let (start, end) = ("// DIAGNOSTICS: -CONFLICTING_JVM_DECLARATIONS\n", "fun f() {} // say error CONFLICTING_JVM_DECLARATIONS platform declaration clash: f\n")
+        assert [ outcome.category.clone() for (_, outcome) in run_all(mut suite, ["$start$end", "$start// RUN_PIPELINE_TILL: FRONTEND\n$end"])?.done ] == ["accepts valid", "rejects invalid"]
+    }
+}
+
+test "arguments of modules" {
+    provide { std.sys.Host } {
+        let folder = std.test.TempDir.with_prefix("suites")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let suite = stand_in(folder.path())?
+        let share = run_all(mut suite, ["// WITH_STDLIB\n// MODULE: a\n// FILE: a.kt\nval a = 1\n// MODULE: b(a)\n// FILE: b.kt\nval b = 1\n// MODULE: c(b)(a)\n// FILE: d/c.kt\nval c = 1\n"])?
+        assert shown(share) == ["accepts valid: "]
+        let root = "${suite.folder}/0"
+        let path = "${suite.folder}/mock-jdk.jar:/lib/annotations-13.0.jar:/lib/kotlin-stdlib.jar:/lib/kotlin-test.jar"
+        let all = seen(suite)?
+        assert all.len() == 3
+        for (i, more) in [(0u64, ""), (1, ":$root/m0/out"), (2, ":$root/m1/out:$root/m0/out")] {
+            let args: view Vec<str> = all[i].1
+            assert args[args.index_of("-cp")? + 1] == "$path$more"
+            assert args.any({ arg => arg.starts_with("-friend-paths") }) == (i == 2)
+        }
+        let last: view Vec<str> = all[2].1
+        assert last.contains("-friend-paths=$root/m0/out")
+        assert last.slice(0, 4) == ["-d", "$root/m2/out", "-module-name", "c"] && last[last.len() - 1] == "$root/m2/src/d/c.kt"
+    }
+}
+
+test "arguments of fragments" {
+    provide { std.sys.Host } {
+        let folder = std.test.TempDir.with_prefix("suites")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let suite = stand_in(folder.path())?
+        assert run_all(mut suite, ["// MODULE: common\n// FILE: c.kt\nval c = 1\n// MODULE: jvm()()(common)\n// FILE: j.kt\nval j = 1\n"])?.broken == ""
+        let all = seen(suite)?
+        assert all.len() == 1
+        let source = "${suite.folder}/0/m1/src"
+        for arg in ["-Xmulti-platform", "-Xfragments=jvm,common", "-Xfragment-refines=jvm:common", "-Xfragment-sources=jvm:$source/j.kt,common:$source/_common/c.kt"] { assert all[0].1.contains(arg) }
+    }
+}
+
+test "Java of a library that doesn't compile" {
+    provide { std.sys.Host } {
+        let folder = std.test.TempDir.with_prefix("suites")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let suite = stand_in(folder.path())?
+        // A stand-in for javac as well.
+        std.sys.Fs.write_atomic("${folder.path()}/javac", "#!/bin/sh\necho 'A.java:1: error'\nexit 1\n")?
+        let _ = work.run(folder.path(), "chmod", ["700", "${folder.path()}/javac"])?
+        suite.javac_program = "${folder.path()}/javac"
+        let share = run_all(mut suite, ["// MODULE: a\n// FILE: A.java\nclass A {}\n// MODULE: b(a)\n// FILE: b.kt\nval b = 1"])?
+        assert share.done[0].1.category == "codegen error" && share.done[0].1.key == "harness error" && share.done[0].1.detail == "A.java:1: error\n"
+    }
+}
+
+test "a text in one column has no addresses" {
+    assert one_line("a\tb\r\nc at 0x1f, x/0x7fab.y Foo@1a2b, Foo@1a2bz é@ff") == "a b  c at 0x1f, x.y Foo, Foo@1a2bz é"
+}

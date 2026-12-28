@@ -3,7 +3,24 @@
 @file:Suppress("NOT_YET_SUPPORTED_IN_INLINE", "OVERRIDE_BY_INLINE")
 package lib
 interface InLib<T> { fun T.e(k: Int = 2): String; fun f(a: T, k: Int = 2): String }
+open class Whole { inline fun whole(x: Int): Int = x; fun flag(x: String): Boolean = x == "123"; inline fun text(x: String) = "lib $x" }
+interface Wholes<T, F> { fun whole(x: Int = 3): T; fun flag(x: String = "123"): F; fun text(x: String = "t"): String }
+open class LibBoth : Whole(), Wholes<Int, Boolean>
 @JvmInline value class OfLib(val x: Int) : InLib<OfLib> { override inline fun OfLib.e(k: Int): String = "$x$k"; override inline fun f(a: OfLib, k: Int): String = "$x$k" }
+// FILE: Boxes.kt
+// Without a parameter that is a function it needs no suppression.
+import lib.*
+
+// The superclass implements the interface's function. The `$default` method of that returns an object.
+open class Super { inline fun f(x: Int): Int = x; fun g(x: String): Int = x.length; fun h(x: Long) = x; inline fun s(x: String) = "S$x"; fun b(x: Int) = x > 2; fun c(x: Int) = 'c' + x; fun v(x: Int) = V("$x") }
+interface Boxes<T> { fun f(x: Int = 3): T; fun g(x: String = "123"): T; fun h(x: Long = 4): Any; fun s(x: String = "123"): String; fun b(x: Int = 3): Any?; fun c(x: Int = 1): Comparable<*>; fun v(x: Int = 1): Any }
+class Both : Super(), Boxes<Int>
+class OfLibs : Whole(), Wholes<Int, Boolean>
+fun boxes() {
+    val b = Both(); val l = LibBoth(); val o = OfLibs()
+    println(listOf(b.f() + 1, b.f(1) + 1, b.g() + 1, b.g("q") + 1, b.h() + 1L, b.h(1) + 1L, b.s(), b.s("q"), if (b.b()) 1 else 2, b.b(1), b.c() + 1, b.c(2), b.v().s, b.v(2).s))
+    println(listOf(l.whole() + 1, l.whole(1) + 1, l.flag(), !l.flag("q"), l.text(), l.text("q"), o.whole() + 1, o.whole(1) + 1, o.flag(), o.text(), o.text("q")))
+}
 // FILE: Main.kt
 @file:Suppress("NOT_YET_SUPPORTED_IN_INLINE", "OVERRIDE_BY_INLINE")
 import kotlin.coroutines.*
@@ -54,6 +71,7 @@ fun main() {
     println(Before().a() + Later().a() + Later().b())
     val w = OfLib(6)
     println(w.f(w) + w.f(w, 1) + with(w) { w.e(5) + w.e() })
+    boxes()
     println("${Cycle().a(1)} ${Cycle().a()}")
     suspend { println("${c.wait()} ${c.wait(4)} ${c.wait(5) { 6 }}") }.startCoroutine(Continuation(EmptyCoroutineContext) { it.getOrThrow() })
     while (waiting != null) { val next = waiting; waiting = null; next!!() }

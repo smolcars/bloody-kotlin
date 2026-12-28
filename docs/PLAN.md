@@ -247,6 +247,7 @@ that returns one. None has a fix planned yet.
   arguments of another call, as in `listOf(f(a()), b())`: if the lambda suspends, its
   result is `COROUTINE_SUSPENDED`, or the program fails.
 - `super.f()` where `f` is an inline member: code generation fails.
+- `override fun f(): Unit? = null` for a `fun f(): T?` of an `I<Unit>` is refused.
 - A public inline function that calls an `internal` inline member: kotlinc refuses it.
 - `@Suppress("NOT_YET_SUPPORTED_LOCAL_INLINE_FUNCTION")` has an effect only on the
   local function itself and on those in it, not on a function or file around it.

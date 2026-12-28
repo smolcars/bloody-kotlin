@@ -6,7 +6,7 @@ class Strings : Arrays() { fun setAll(v: Array<String>) { println("Strings " + v
 class Nullables : Arrays() { fun setAll(v: Array<String?>) { println("Nullables " + v.size) } }
 fun set(n: Narrow<out Number>) { n.x = null }
 fun setIn(n: Narrow<in Number>) { n.x = 2.5 }
-fun setLists(n: Lists<in Number>) { n.x = listOf(1) }
+fun setLists(n: Lists<in Number>) { n.x = listOf(1); n.x = mutableListOf<Number>(2); n.x = null }
 fun copy(a: Array<out String>) { Strings().all = a }
 fun main() {
     Q().x = 2.0; Sub().set(); Beside().x = 3.0

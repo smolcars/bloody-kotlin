@@ -18,6 +18,12 @@ public class Narrow<T> extends Wide<T> { @Override public T getX() { return null
 // FILE: lib/l/Lists.java
 package l;
 public class Lists<T> extends Wide<T> { @Override public java.util.List<T> getX() { return null; } }
+// FILE: lib/l/Box.java
+package l;
+public class Box<T> {}
+// FILE: lib/l/Boxes.java
+package l;
+public class Boxes<T> extends Wide<T> { @Override public Box<T> getX() { return null; } }
 // FILE: lib/Lib.kt
 package lib
 class Lib
@@ -49,3 +55,15 @@ fun main() { set(Lists<Int>()) }
 class Own<T> : Wide<T>() { override fun getX(): T = TODO() }
 fun set(n: Own<out Number>) { n.x = 2.5 }
 fun main() { set(Own<Int>()) }
+// CASE: list of an in projection
+// REJECT: Number
+fun set(n: Lists<in Number>) { n.x = listOf("a") }
+fun main() { set(Lists<Any>()) }
+// CASE: box of an in projection
+// REJECT: type mismatch
+fun set(n: Boxes<in Number>) { n.x = Box<Number>() }
+fun main() { set(Boxes<Any>()) }
+// CASE: box of an out projection
+// REJECT: type mismatch
+fun set(n: Boxes<out Number>) { n.x = Box<Int>() }
+fun main() { set(Boxes<Int>()) }

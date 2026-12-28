@@ -32,8 +32,13 @@ class Receivers {
     fun run() = "abc".t() + "abc".twice()
     companion object { fun take(s: String) = "companion $s" }
 }
+/// A safe call of a value that is itself named `let`, with and without a member of the name.
+class WithLet { fun let(block: (WithLet) -> String): String = block(this) }
+fun safeMember(a: WithLet?, let: WithLet.(Any) -> String) = a?.let(1)
+fun safe(a: A?, let: A.(Any) -> String) = a?.let(1)
 
 fun main() {
+    println(safeMember(WithLet()) { "let $it" } + safeMember(null) { "let $it" } + safe(A()) { "let $it" })
     println(Receivers().run())
     plain(A(), { "value f $it" }, { it.length })
     lambdas(A()) { s, b -> "$s ${b()}" }

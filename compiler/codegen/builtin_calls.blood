@@ -1,0 +1,189 @@
+/// Calls of functions that kotlinc knows: those of strings, numbers and characters, and `println`.
+namespace codegen
+
+const STRING: str = "java/lang/String"
+const PRINT_STREAM: str = "java/io/PrintStream"
+
+/// Writes `Char(code)`, `String(chars)` or `String()`.
+fn GenPtr.char_or_string(g: codegen.GenPtr, x: syntax.CallPtr) needs { arena.Memory } {
+    if x.get().Builtin == .ToChar {
+        g.exprAs(x.get().Args.at(0), types.IntType)
+        return g.op(jvm.I2C)
+    }
+    g.create(STRING)
+    if x.get().Args.len() == 0 { return g.call_constructor(STRING, "()V") }
+    g.exprAs(x.get().Args.at(0), types.ArrayOf(types.CharType))
+    g.call_constructor(STRING, "([C)V")
+}
+
+/// Writes a call of `print` or `println`.
+fn GenPtr.print_call(g: codegen.GenPtr, x: syntax.CallPtr, f: types.FunSymPtr) needs { arena.Memory } {
+    let name = if x.get().Builtin == .Print { "print" } else { "println" }
+    // As with kotlinc, whose copy of the function has the argument first, a state machine doesn't save `System.out`.
+    let is_last = g.argsSuspend(x.get().Args)
+    if !is_last { g.push_system_out() }
+    if x.get().Args.len() == 0 { return g.call_virtual(PRINT_STREAM, name, "()V") }
+    let (t, descriptor) = if f.get().Desc.is_empty() {
+        let own = type_of(x.get().Args.at(0))
+        g.expr(x.get().Args.at(0))
+        if types.Unboxed(own) {
+            g.boxValue(own)
+            own = types.Type.Nullable(types.AnyType)
+        }
+        (own, joined(["(", if own.IsPrimitive() { printDesc(own).view() } else if own.kind == .String { b"Ljava/lang/String;" } else { b"Ljava/lang/Object;" }, ")V"]))
+    } else {
+        // The method takes what the function takes.
+        g.args(x, f)
+        let own = f.get().Desc
+        (f.get().Params.at(0).get().Type, if own.is("(B)V") || own.is("(S)V") { b"(I)V".to_vec() } else { own.view().to_vec() })
+    }
+    if is_last {
+        g.push_system_out()
+        g.swap_under(t)
+    }
+    g.call_virtual(PRINT_STREAM, name, descriptor)
+}
+
+priv fn GenPtr.push_system_out(g: codegen.GenPtr) needs { arena.Memory } { g.get_static("java/lang/System", "out", "Ljava/io/PrintStream;") }
+
+/// Writes a call of such a function on a receiver.
+fn GenPtr.builtin_call(g: codegen.GenPtr, x: syntax.CallPtr, m: syntax.MemberPtr) needs { arena.Memory } {
+    // `val n: Long = 2147483647.plus(1)` is computed with `Int`s.
+    if widened_literal(x.as_node()) is .Some(n) { return g.long(n) }
+    if x.get().Builtin == .StrPlus && concat_receiver(x) is .Some(_) { return g.stringConcat(x.as_node()) }
+    let (t, own) = (m.get().exprBase.T, type_of(m.get().X))
+    if x.get().Builtin == .ToString && !m.get().Safe && own.is_platform && own.NonNull().IsPrimitive() {
+        // "null" for the null of a Java `Integer`.
+        g.concatOne(.Value { x: m.get().X, t: own })
+        return g.coerce(types.StringType, x.get().exprBase.T)
+    }
+    g.safeCall(m, builtin_result(x, m), x.get().exprBase.T, { =>
+        // A box, where the type of the receiver is a type parameter inferred as the primitive type.
+        if t.IsPrimitive() && g.class_on_stack() is .Some(_) { g.castErased(types.Type.Nullable(types.AnyType), t) }
+        g.builtin_member(x, m, t)
+    })
+}
+
+/// The type of the value that such a call leaves.
+priv fn builtin_result(x: syntax.CallPtr, m: syntax.MemberPtr) -> types.Type needs { arena.Memory } {
+    match x.get().Builtin {
+        .StrIsEmpty => types.BoolType
+        .ToInt => types.IntType
+        .ToLong => types.LongType
+        .ToDouble => types.DoubleType
+        .ToFloat => types.FloatType
+        .ToByte => types.ByteType
+        .ToShort => types.ShortType
+        .ToChar | .StrGet => types.CharType
+        .StrToCharArray => types.ArrayOf(types.CharType)
+        .CharMethod => if method_of_character(m).view().starts_with("is") { types.BoolType } else { types.CharType }
+        .Bitwise => m.get().exprBase.T
+        .OperatorFun => types.OperatorFunType(m.get().Name, m.get().exprBase.T, operand_type(x)).1
+        _ => types.StringType
+    }
+}
+
+/// The static method of `java.lang.Character` for a function of `Char`.
+priv fn method_of_character(m: syntax.MemberPtr) -> arena.Bytes needs { arena.Memory } { types.char_method(m.get().Name) ?? arena.text("") }
+
+/// The type of the argument of an operator function, or the invalid type for a unary one.
+priv fn operand_type(x: syntax.CallPtr) -> types.Type needs { arena.Memory } { if x.get().Args.len() == 0 { types.InvalidType } else { type_of(x.get().Args.at(0)).Flex() } }
+
+/// Writes such a call on the receiver on the stack, of type `t`.
+priv fn GenPtr.builtin_member(g: codegen.GenPtr, x: syntax.CallPtr, m: syntax.MemberPtr, t: types.Type) needs { arena.Memory } {
+    match x.get().Builtin {
+        .StrUppercase | .StrLowercase => {
+            // Kotlin's don't depend on the locale.
+            g.get_static("java/util/Locale", "ROOT", "Ljava/util/Locale;")
+            g.call_virtual(STRING, if x.get().Builtin == .StrLowercase { "toLowerCase" } else { "toUpperCase" }, "(Ljava/util/Locale;)Ljava/lang/String;")
+        }
+        .StrIsEmpty => g.call_virtual(STRING, "isEmpty", "()Z")
+        .StrSubstring => {
+            for a in x.get().Args.view() { g.exprAs(a, types.IntType) }
+            // `substring(endIndex = e, startIndex = s)` is evaluated in the order of the source.
+            if x.get().ArgMap.len() == 2 && x.get().ArgMap.at(0) == 1 { g.op(jvm.SWAP) }
+            g.call_virtual(STRING, "substring", if x.get().Args.len() == 1 { "(I)Ljava/lang/String;" } else { "(II)Ljava/lang/String;" })
+        }
+        .ToString => if types.MayBeNull(t) {
+            // "null" for null.
+            if types.Unboxed(t) { g.boxValue(t) }
+            g.call_static(STRING, "valueOf", "(Ljava/lang/Object;)Ljava/lang/String;")
+        } else if types.Type.same(t.Flex(), types.StringType) {
+            // It checks a text from Java or generic code, which can be null.
+            g.call_virtual(STRING, "toString", "()Ljava/lang/String;")
+        } else {
+            g.call_static(STRING, "valueOf", joined(["(", printDesc(t).view(), ")Ljava/lang/String;"]))
+        }
+        .ToInt | .ToLong | .ToDouble | .ToFloat | .ToByte | .ToShort | .ToChar => {
+            if types.Type.same(t, types.StringType) { return g.call_static("java/lang/Integer", "parseInt", "(Ljava/lang/String;)I") }
+            let result = builtin_result(x, m)
+            if !is_number(t.class) { return g.convert(t, result) }
+            // `Number.toChar()`
+            g.call_virtual("java/lang/Number", "intValue", "()I")
+            g.convert(types.IntType, result)
+        }
+        .StrGet => {
+            g.exprAs(x.get().Args.at(0), types.IntType)
+            g.call_virtual(STRING, "charAt", "(I)C")
+        }
+        .StrToCharArray => g.call_virtual(STRING, "toCharArray", "()[C")
+        .StrPlus => g.appendString(t, x.get().Args.at(0))
+        .CharMethod => g.call_static("java/lang/Character", method_of_character(m).view(), joined(["(C)", desc(builtin_result(x, m)).view()]))
+        .Bitwise => g.bitwise(m.get().Name, t, x.get().Args)
+        .OperatorFun => g.operator_function(m.get().Name.to_str(), t, x)
+        _ => {}
+    }
+}
+
+/// Writes a function on the bits of an `Int` or a `Long`, or `Boolean.not`, on the receiver on the stack. As with kotlinc, `inv` and `not` are `xor`.
+priv fn GenPtr.bitwise(g: codegen.GenPtr, name: arena.Bytes, t: types.Type, arguments: arena.Row<syntax.Node>) needs { arena.Memory } {
+    let is_long = t.kind == .Long
+    match name.to_str() {
+        "not" => g.int(1)
+        "inv" => if is_long { g.long(-1) } else { g.int(-1) }
+        "shl" | "shr" | "ushr" => g.exprAs(arguments.at(0), types.IntType)
+        _ => g.exprAs(arguments.at(0), t)
+    }
+    let (of_int, of_long) = match name.to_str() {
+        "and" => (jvm.IAND, jvm.LAND)
+        "or" => (jvm.IOR, jvm.LOR)
+        "shl" => (jvm.ISHL, jvm.LSHL)
+        "shr" => (jvm.ISHR, jvm.LSHR)
+        "ushr" => (jvm.IUSHR, jvm.LUSHR)
+        _ => (jvm.IXOR, jvm.LXOR)
+    }
+    g.op(if is_long { of_long } else { of_int })
+}
+
+/// Writes an operator of a number or a `Char` that is called by its name: `1.plus(2)`, `b.inc()` or `a.compareTo(b)`.
+priv fn GenPtr.operator_function(g: codegen.GenPtr, name: str, t: types.Type, x: syntax.CallPtr) needs { arena.Memory } {
+    let (operand, result, _) = types.OperatorFunType(arena.Bytes.of(name), t, operand_type(x))
+    g.convert(t, operand)
+    match name {
+        "unaryPlus" => {}
+        "unaryMinus" => g.op(negation(operand))
+        "inc" => g.addOne(operand, syntax.PLUS)
+        "dec" => g.addOne(operand, syntax.MINUS)
+        "compareTo" => {
+            g.exprAs(x.get().Args.at(0), operand)
+            return match operand.kind {
+                .Long => g.op(jvm.LCMP)
+                .Float => g.call_static("java/lang/Float", "compare", "(FF)I")
+                .Double => g.call_static("java/lang/Double", "compare", "(DD)I")
+                _ => g.call_static("java/lang/Integer", "compare", "(II)I")
+            }
+        }
+        _ => {
+            let operator = match name {
+                "plus" => syntax.PLUS
+                "minus" => syntax.MINUS
+                "times" => syntax.STAR
+                "div" => syntax.SLASH
+                _ => syntax.PERCENT
+            }
+            g.exprAs(x.get().Args.at(0), operand)
+            g.op(arithOp(operand, operator))
+        }
+    }
+    g.convert(operand, result)
+}

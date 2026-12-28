@@ -10,9 +10,14 @@ The program is the `main` in Main.kt. Header lines before any code can say
   // REJECT: text             both must refuse Main, and our message must contain the text
   // MESSAGES: options        with these options, if any, both must print the same errors and
                               warnings for Main, which doesn't run. $SRC is the sources' directory
-  // OPTIONS: options         Main is compiled with these options
+  // OPTIONS: options         Main is compiled with these options. $METRO starts the name of one of Metro's
+  // LIBRARY OPTIONS: options and the library with these
+  // WITH: variables          more jars for every compile and run, in environment variables such as KC_ANVIL_JAR
+  // PRINTS: text             JetBrains' plugin fails on this program, so only ours compiles it, and it has to print
+                              these lines, one after each PRINTS
   // LIBRARY: metro           it has Metro's declarations, which JetBrains' plugin reads only from
                               its own classes: don't try ours with it
+  // LIBRARY: factories       the same, but ours writes what the plugin reads
 """
 import argparse
 import base64
@@ -41,14 +46,17 @@ PLUGINS = {"serialization": ("KC_SERIALIZATION_CP", "kotlinx-serialization-compi
            "compose": ("KC_COMPOSE_CP", "compose-compiler-plugin.jar"),
            "metro": ("KC_METRO_CP", None),
            "parcelize": (None, "parcelize-compiler.jar")}
+FACTORIES = ["-P", "plugin:dev.zacsweers.metro.compiler:generate-factories=true"]
 
 
 def read(path):
     """Split a case into its header options and its library and program sources."""
     options, lib, main, name = {}, {}, {}, "Main.kt"
     for line in path.read_text().splitlines(keepends=True):
-        if match := re.match(r"// (PLUGIN|REJECT|MESSAGES|OPTIONS|LIBRARY):(.*)", line):
+        if match := re.match(r"// (PLUGIN|REJECT|MESSAGES|OPTIONS|LIBRARY|LIBRARY OPTIONS|WITH):(.*)", line):
             options[match[1]] = match[2].strip()
+        elif match := re.match(r"// PRINTS: (.*)", line):
+            options["PRINTS"] = options.get("PRINTS", "exit 0") + "\n" + match[1]
         elif match := re.match(r"// FILE: (\S+)", line):
             name = match[1]
         else:
@@ -753,10 +761,15 @@ def outcomes(path, binary, ours_only, runtime=None):
     if plugin:
         libraries = PLUGINS[plugin][0]
         base += os.pathsep + (os.environ[libraries] if libraries else str(Path(os.environ["KOTLIN_HOME"]) / "lib/parcelize-runtime.jar"))
-    who = [OURS] if ours_only else [JETBRAINS, OURS]
+    base = os.pathsep.join([base, *(os.environ[name] for name in options.get("WITH", "").split())])
+    who = [OURS] if ours_only or "PRINTS" in options else [JETBRAINS, OURS]
     with tempfile.TemporaryDirectory(prefix=f"case-{path.stem}-", dir=os.environ["TMPDIR"]) as scratch:
         root = Path(scratch)
         src_root = root / "src"
+
+        def flags(*names):
+            return [flag.replace("$SRC", str(src_root)).replace("$METRO", "plugin:dev.zacsweers.metro.compiler")
+                    for name in names for flag in options.get(name, "").split()]
         for name, text in {**lib, **main}.items():
             (src_root / name).parent.mkdir(parents=True, exist_ok=True)
             (src_root / name).write_text(text)
@@ -765,7 +778,7 @@ def outcomes(path, binary, ours_only, runtime=None):
             out = root / f"lib-{a}"
             code, text = compile_module(
                 a, binary, plugin, [src_root / n for n in lib], base, out,
-                runtime=runtime, src_root=src_root,
+                runtime=runtime, src_root=src_root, extra=[*flags("LIBRARY OPTIONS"), *(FACTORIES if (a, options.get("LIBRARY")) == (OURS, "factories") else [])],
             )
             if code:
                 yield (a,), False, text
@@ -782,7 +795,7 @@ def outcomes(path, binary, ours_only, runtime=None):
             code, text = compile_module(
                 b, binary, plugin, [src_root / n for n in main], classpath, out,
                 runtime=runtime, src_root=src_root, friend=friend,
-                extra=[a.replace("$SRC", str(src_root)) for o in ("MESSAGES", "OPTIONS") for a in options.get(o, "").split()],
+                extra=flags("MESSAGES", "OPTIONS"),
             )
             if code == 0 and not {"REJECT", "MESSAGES"} & options.keys():
                 start = next(out.rglob("MainKt.class")).relative_to(out).with_suffix("")
@@ -832,6 +845,9 @@ def check(path, binary, ours_only, runtime=None):
             problems.append(f"{label}: did not compile\n{text}")
         elif text.startswith("exit 0\n") is False:
             problems.append(f"{label}: the program failed\n{text}")
+        elif "PRINTS" in options:
+            if text != options["PRINTS"]:
+                problems.append(f"{label}: printed\n{text}\ninstead of\n{options['PRINTS']}")
         elif set(who) <= {None, JETBRAINS}:
             reference = text
         elif not ours_only and text != reference:

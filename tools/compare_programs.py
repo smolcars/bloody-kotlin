@@ -11,6 +11,10 @@ Each folder there has programs of one kind, and what kotlinc made of them (see g
   klib          the other way round: kotlinc makes X/lib. It also makes X/use, which only sees our X/app
   javawarnings  X has `// WARNING NAME` where its Java classes, or those of the library, lead to a warning. They are
                 given as sources and then compiled. tests/fixtures/checks/shadowed is one more of them
+  plugins       programs that need a compiler plugin print what they do with JetBrains' plugin. See PLUGIN_PROGRAMS
+  refused       X.kt has programs with an error in each, after the lines that all of them start with. A program follows
+                `// REFUSED name` and `// ERROR text`. Our compiler has one error with all the texts, and kotlinc refuses
+                it too. One after `// UNSUPPORTED name` is ours to refuse alone, because it can't do what the plugin does
 A first line `// kotlinc: options` has options for the module, and `// friend` lets it see internal names.
 
 The kind `lenient` compiles the files of errors and run once more, with other options than theirs. Most errors then follow
@@ -50,7 +54,30 @@ LACK_TYPES = frozenset("""
     stdlibVarargRefNoExpected""".split())
 # The folder and the options of each kind of lenient compile.
 LENIENT = {"errors-library": ("errors",), "errors-no-jdk": ("errors", "-no-jdk"), "run-no-jdk": ("run", "-no-jdk"), "run-extra": ("run", "-Wextra")}
-KINDS = ("run", "errors", "liberrors", "lib", "klib", "javawarnings", "lenient")
+KINDS = ("run", "errors", "liberrors", "lib", "klib", "javawarnings", "plugins", "refused", "lenient")
+JAVAC, OURS, JETBRAINS = "javac", "ours", "jetbrains"
+
+
+@dataclass(frozen=True)
+class PluginProgram:
+    """The modules of a program, each in a folder of its name and compiled against those before it, and what runs."""
+    plugin: str
+    modules: dict
+    main: tuple
+    # More of the plugin's options, and other files of a module.
+    options: tuple = ()
+    also: dict = field(default_factory=dict)
+
+
+ANDROID = {"java": JAVAC, "lib": JETBRAINS, "app": OURS, "use": JETBRAINS}
+PLUGIN_PROGRAMS = {
+    "parcelize": PluginProgram("parcelize", ANDROID, ("MainKt", "UseKt")),
+    "compose": PluginProgram("compose", ANDROID, ("UseKt",)),
+    "serialization": PluginProgram("serialization", {"lib": JETBRAINS, "app": OURS, "use": JETBRAINS}, ("app.MainKt", "UseKt")),
+    "metro": PluginProgram("metro", {"lib": JETBRAINS, "mid": OURS, "app": OURS}, ("app.MainKt",), ("-jvm-target", "17")),
+    "metro-interop": PluginProgram("metro", {"lib": JETBRAINS, "app": OURS}, ("iapp.MainKt",),
+                                   ("-jvm-target", "17", "-P", "plugin:dev.zacsweers.metro.compiler:interop-include-dagger-annotations=true")),
+}
 
 
 @dataclass(frozen=True)
@@ -60,6 +87,8 @@ class Diagnostic:
     column: int
     severity: str
     name: str
+    # What our compiler can't do, if that is the reason.
+    unsupported: str
     text: str
 
 
@@ -135,7 +164,7 @@ class Checker:
         for line in filter(None, ABOUT_OPTIONS.sub("", text).split("\n")):
             parts = line.split("\t", 5)
             if len(parts) == 6 and parts[2] in ("error", "warning"):
-                found.append(Diagnostic(parts[0], *map(int, parts[1].split(":")), parts[2], parts[3], parts[5]))
+                found.append(Diagnostic(parts[0], *map(int, parts[1].split(":")), *parts[2:]))
             elif parts[-1] != "dropped":
                 other.append(line)
         if code not in (0, 1) or (code == 0) != (not other and all(d.severity == "warning" for d in found)):

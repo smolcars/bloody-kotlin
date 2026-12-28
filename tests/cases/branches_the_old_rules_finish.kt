@@ -18,7 +18,8 @@ fun numbers(on: Boolean, any: Box<*>, out: Box<out Any>) {
     show(second(any, if (on) id(1) else null))
     val number: Number = J.number(if (on) id(1) else java.math.BigDecimal(3))
     show(number)
-    show(second(any, when { on -> maybe(1) ?: 2; else -> 3L }))
+    show(second(any, if (on) id(1) else 3L))
+    show(second(any, maybe(1) ?: 3L))
 }
 
 fun empty(on: Boolean, lists: Box<out List<Int>>, any: Box<*>) {

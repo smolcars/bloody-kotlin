@@ -109,7 +109,7 @@ package. CI fails when a package gets more of them, unless others lose as many.
 | Where | What is left |
 | --- | --- |
 | `gen/data.blood`, `gen/text.blood` | 7,900 lines of startup data. About 130 package variables point into it by a fixed address. The type table still has a record for each of its 1,631 types, but only half of them have a use. |
-| `gen/call.blood` | 9,500 lines that map numbers to 1,700 functions, some of them in tests |
+| `gen/call.blood` | 5,400 lines that map numbers to about 1,100 functions: deferred calls, callbacks in structs and slots, and those of the plugins and the libraries |
 | `gen/method.blood` | 41 interface tables with 220 cases. 7 keep `javasrc` independent of the class path. `m_Type` and `m_Pos` have most of the calls. |
 | `typeid/ids.blood` | 225 type numbers, all in use |
 
@@ -124,6 +124,10 @@ package. CI fails when a package gets more of them, unless others lose as many.
    - [x] `Placement`
    - [x] `TryCtx`, with a named struct because it had one callback
    - [x] `ResumeCall` and `StateMachine`
+   - [x] Callbacks that are only passed on. They are Blood closures now. A local
+     function that called itself through a slot is a plain function that takes
+     what it uses.
+   - [ ] The callbacks that a struct or a slot keeps
 4. [ ] Replace `m_Type` and `m_Pos` with a match on the kind of node, as part of
    native nodes in `syntax`, after the switch to one parser.
 5. [ ] Turn the package variables into Blood constants. That removes the

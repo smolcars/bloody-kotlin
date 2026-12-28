@@ -1,0 +1,224 @@
+/// Whether the arguments of annotations are constant, and what kotlinc reports of those that aren't.
+namespace check
+
+/// The type of `x`, an argument of an annotation or a part of one, where `expected` is expected.
+fn CheckerPtr.argument_type(c: check.CheckerPtr, x: syntax.Node, expected: types.Type) -> types.Type needs { rt.Go } {
+    c.set_annotArgs(c.annotArgs() + 1)
+    let t = c.value(x, expected)
+    c.set_annotArgs(c.annotArgs() - 1)
+    t
+}
+
+/// Whether an error says that a value isn't constant.
+fn says_not_constant(e: syntax.ErrorPtr) -> bool needs { rt.Go } {
+    e.Msg().is(checks.NOT_CONSTANT) || check.says_more_than_not_constant(e.Name())
+}
+
+/// Whether `error` says more of a value than that it isn't constant.
+fn says_more_than_not_constant(error: rt.Str) -> bool needs { rt.Go } { checks.NOT_CONSTANT_ERRORS.any({ name => error.is(name) }) }
+
+/// Whether one of the errors after the first `count` does.
+fn CheckerPtr.has_not_constant_from(c: check.CheckerPtr, count: i64) -> bool needs { rt.Go } { c.errs().from(count).any_match({ e => says_not_constant(e) }) }
+
+fn CheckerPtr.report_not_constant(c: check.CheckerPtr, at: syntax.Pos) needs { rt.Go } { c.add_report(at, checks.NotConstant.Other.report()) }
+
+/// What `part`, which isn't constant, is.
+fn CheckerPtr.not_constant(c: check.CheckerPtr, part: syntax.Node) -> checks.NotConstant needs { rt.Go } {
+    if syntax.node(part) is .ClassLit(literal) {
+        let is_of_parameter = !literal.Bound() || !literal.X().is_nil() && syntax.node(literal.X()).Type().IsParam()
+        return if is_of_parameter { .ClassOfTypeParameter } else { .NotClassLiteral }
+    }
+    if c.rules().nonConstRef(part) { return .NotConstVal }
+    if check.controlFlow(part) { return .ControlFlow }
+    let t = syntax.node(part).Type()
+    if t.K != types.Class || t.N { return .Other }
+    if types.ClassSymPtr.Name(t.C).is("kotlin/reflect/KClass") { return .NotClassLiteral }
+    if types.ClassSymPtr.Entries(t.C).is_nil() { .Other } else { .NotEnumEntry }
+}
+
+/// The errors inside of an argument, after its start. kotlinc doesn't say then that it isn't constant.
+@derive(Copy, Eq)
+enum InnerErrors {
+    None
+    Some
+    /// One of them is of an unresolved name.
+    Unresolved
+}
+
+/// The errors inside of `x` among those after the first `before`.
+fn CheckerPtr.errors_inside(c: check.CheckerPtr, x: syntax.Node, before: i64) -> InnerErrors needs { rt.Go } {
+    // Not those of the class of a class literal, or of a function, which is never constant.
+    if syntax.node(x) is .ClassLit(_) || syntax.node(x) is .Lambda(function) && function.Ref().is_nil() { return .None }
+    let start = syntax.StartPos(x)
+    let found = InnerErrors.None
+    for e in c.errs().from(before).view() {
+        if syntax.Pos.same(e.Pos(), start) { continue }
+        // A property that is known, but can't be read here, isn't constant either. Nor is a reference that doesn't fit.
+        if e.Name().is("INSTANCE_ACCESS_BEFORE_SUPER_CALL") || e.Name().is("INACCESSIBLE_OUTER_CLASS_RECEIVER") { continue }
+        if e.Name().is("INAPPLICABLE_CANDIDATE") && check.isRefAt(x, e.Pos()) { continue }
+        if e.Name().is("UNRESOLVED_REFERENCE") { return .Unresolved }
+        found = .Some
+    }
+    found
+}
+
+/// Reports `x`, an argument that was checked, if it isn't constant, and warns of what is in it. Its errors come after the first `before`,
+/// and `errors` are those inside of it. Returns whether something is wrong with it.
+fn CheckerPtr.check_constant(c: check.CheckerPtr, x: syntax.Node, before: i64, errors: InnerErrors) -> bool needs { rt.Go } {
+    let found = c.errs().from(before)
+    for i in 0..found.len() { if found.at(i).Name().is("FUNCTION_CALL_EXPECTED") { c.report_function_name(x, found.at(i).Pos()) } }
+    c.warn_in_argument(x)
+    if errors == .Unresolved && is_call_like(x) && !holds_lambda(x) { c.report_not_constant(syntax.StartPos(x)) }
+    if syntax.node(x) is .Jump(jump) && (jump.Kind() == syntax.RETURN || jump.Kind() == syntax.THROW) {
+        c.report_not_constant(syntax.StartPos(x))
+        return true
+    }
+    if errors != .None { return true }
+    let part = c.nonConst(x)
+    if part.is_nil() { return false }
+    if c.rules().blankTrimMargin(part) { c.warnf(syntax.StartPos(part), rt.text("TRIM_MARGIN_BLANK_PREFIX"), rt.text("'trimMargin' call with a blank margin prefix throws an exception"), rt.Slice<rt.Iface> {}) }
+    c.add_report(syntax.StartPos(part), c.not_constant(part).report())
+    true
+}
+
+/// Reports the name of a function at `at` in `x` that is read as a value, `foo` of `"x" + foo`, at the start of the expression.
+priv fn CheckerPtr.report_function_name(c: check.CheckerPtr, x: syntax.Node, at: syntax.Pos) needs { rt.Go } {
+    syntax.Inspect(x, { n =>
+        match syntax.node(n) {
+            .Lambda(_) => false
+            .Member(member) => {
+                let is_it = syntax.Pos.same(member.P(), at)
+                if is_it { c.report_not_constant(syntax.StartPos(n)) }
+                !is_it
+            }
+            .Ident(name) => {
+                if syntax.Pos.same(name.P(), at) { c.report_not_constant(name.P()) }
+                true
+            }
+            _ => true
+        }
+    })
+}
+
+/// The warnings in an argument, which the pass that gives them in code doesn't look at.
+priv fn CheckerPtr.warn_in_argument(c: check.CheckerPtr, x: syntax.Node) needs { rt.Go } {
+    syntax.Inspect(x, { n =>
+        c.divisionWarning(n)
+        check.constDivisionWarning(c, n)
+        if syntax.node(n) is .Call(call) { c.conversionWarning(call) }
+        true
+    })
+}
+
+/// Whether kotlinc says of an argument with an unresolved name in it that it isn't constant: an operator, a template, or a call, but not
+/// one that makes an array.
+priv fn is_call_like(x: syntax.Node) -> bool needs { rt.Go } {
+    match syntax.node(x) {
+        .Binary(_) | .Unary(_) => true
+        .Call(call) => !(syntax.node(call.Fun()) is .Ident(name) && (name.Name().has_suffix(rt.text("rrayOf")) || name.Name().is("emptyArray")))
+        .StringLit(text) => text.Parts().any_match({ part => !part.X.is_nil() })
+        _ => false
+    }
+}
+
+/// Whether `x` is the lambda that the parser puts around a class in the place of an expression.
+priv fn is_class_in_lambda(x: syntax.Node) -> bool needs { rt.Go } {
+    let .Lambda(function) = syntax.node(x) else { return false }
+    let statements = function.Body().Stmts()
+    statements.len() == 1 && syntax.node(statements.at(0)) is .LocalClass(_)
+}
+
+/// Whether there is another lambda in `x`.
+priv fn holds_lambda(x: syntax.Node) -> bool needs { rt.Go } {
+    let is_found = false
+    syntax.Inspect(x, { n =>
+        let is_lambda = syntax.node(n) is .Lambda(_)
+        if is_lambda && !is_class_in_lambda(n) { is_found = true }
+        !is_lambda && !is_found
+    })
+    is_found
+}
+
+/// Reports the class literal `literal`, whose class isn't known, so that there is none to write. The errors about it come after the first
+/// `before`.
+fn CheckerPtr.report_missing_class(c: check.CheckerPtr, literal: syntax.ClassLitPtr, before: i64) needs { rt.Go } {
+    // What is wrong with a typealias is said of the typealias.
+    if c.names_alias(literal) { return }
+    let at = if !literal.Ref().is_nil() { literal.Ref().P() } else if !literal.X().is_nil() { syntax.StartPos(literal.X()) } else { literal.P() }
+    // Several imports give a class of the name.
+    let is_ambiguous = c.errs().from(before).any_match({ e => syntax.Pos.same(e.Pos(), at) && (e.Name().is("NONE_APPLICABLE") || e.Name().is("OVERLOAD_RESOLUTION_AMBIGUITY")) })
+    if !is_ambiguous { c.report_not_constant(at) }
+}
+
+priv fn CheckerPtr.names_alias(c: check.CheckerPtr, literal: syntax.ClassLitPtr) -> bool needs { rt.Go } {
+    let reference = literal.Ref()
+    let name = if !reference.is_nil() {
+        if !reference.Outer().is_nil() || reference.Name().to_str().contains(".") { return false }
+        reference.Name()
+    } else if syntax.node(literal.X()) is .Ident(ident) {
+        ident.Name()
+    } else {
+        return false
+    }
+    !name.is_empty() && !c.lookupAlias(name).is_nil()
+}
+
+/// Checks an argument that no parameter takes.
+fn CheckerPtr.check_unmapped_argument(c: check.CheckerPtr, argument: check.AnnotArg) needs { rt.Go } {
+    let start = c.errs().len()
+    for x in argument.elems.view() {
+        if syntax.node(x) is .Spread(spread) {
+            let _ = c.expr(spread.X(), check.noWant)
+            continue
+        }
+        let before = c.errs().len()
+        let _ = c.argument_type(x, check.noWant)
+        let _ = c.check_constant(x, before, c.errors_inside(x, before))
+        let (_, is_array) = syntax.ArrayElems(x)
+        if is_array && c.has_not_constant_from(before) { c.add_report(syntax.StartPos(x), checks.NotConstant.NotConstVal.report()) }
+    }
+    if argument.array && c.has_not_constant_from(start) { c.add_report(argument.pos, checks.NotConstant.NotConstVal.report()) }
+}
+
+/// Whether `call`, in the place of a nested annotation, calls a local function with the name of the annotation, which isn't constant.
+fn CheckerPtr.calls_local_function(c: check.CheckerPtr, call: syntax.CallPtr) -> bool needs { rt.Go } {
+    let .Ident(name) = syntax.node(call.Fun()) else { return false }
+    if call.Names().len() > 0 { return false }
+    let (functions, _) = c.r#scope().findFuns(name.Name())
+    for f in functions.view() {
+        check.ensureFun(f)
+        if f.Params().len() == call.Args().len() && c.takes_arguments(f, call) { return true }
+    }
+    false
+}
+
+priv fn CheckerPtr.takes_arguments(c: check.CheckerPtr, f: types.FunSymPtr, call: syntax.CallPtr) -> bool needs { rt.Go } {
+    for i in 0..call.Args().len() {
+        if syntax.node(call.Args().at(i)) is .Call(literal) && (literal.Literal() || literal.CL()) {
+            // It is an array, or another collection if there are collection literals.
+            let t = f.Params().at(i).Type()
+            let class = c.clClass(t.NonNull())
+            if !t.IsArray() && (class.is_nil() || !c.clAnnotationResolution() || !c.clDeclaresOf(class)) { return false }
+        } else if !c.mayTake(f, call) {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether `x` is a callable reference whose name is at `at`.
+pub fn isRefAt(x: syntax.Node, at: syntax.Pos) -> bool needs { rt.Go } {
+    syntax.node(x) is .Lambda(function) && !function.Ref().is_nil() && syntax.Pos.same(function.Ref().NameP(), at)
+}
+
+/// Takes back those errors after the first `count` that were reported before, by an earlier check of the same code: that of a lambda is
+/// checked again.
+pub fn CheckerPtr.dropRepeatedErrors(c: check.CheckerPtr, count: i64) needs { rt.Go } {
+    if c.errs().len() == count { return }
+    let found = c.errs().from(count)
+    c.set_errs(c.errs().sub(0, count))
+    for i in 0..found.len() {
+        let e = found.at(i)
+        if !c.errs().any_match({ o => syntax.Pos.same(o.Pos(), e.Pos()) && o.Msg().eq(e.Msg()) && o.File().eq(e.File()) }) { c.set_errs(c.errs().push(e)) }
+    }
+}

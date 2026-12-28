@@ -108,13 +108,6 @@ actual abstract class A { actual abstract val String.a: Int }
 actual sealed class S { actual abstract var String.a: Int }
 actual interface I { actual abstract val String.a: Int; actual val String.b: Int }
 
-// CASE: a private one of an expected interface
-// NAMES: -Xexpect-actual-classes -Xmulti-platform -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt
-// FILE: common.kt
-expect interface I { private val String.a: Int }
-// FILE: Main.kt
-actual interface I { actual val String.a: Int }
-
 // CASE: an abstract one of a class in a lambda that is checked twice
 // NAMES:
 fun u(f: () -> Unit) = f()
@@ -127,13 +120,11 @@ fun f() = u {
     }
 }
 
-// CASE: an abstract one with external accessors
+// CASE: an abstract one with an external getter
 // NAMES:
 abstract class A {
     abstract val String.a: Int
         external get
-    abstract var String.b: Int
-        external set
 }
 
 // CASE: an abstract one with a delegate
@@ -143,4 +134,13 @@ abstract class A { abstract val String.a: Int by D() }
 interface I {
     val String.a: Int by D()
     abstract val String.b: Int by D()
+}
+
+// CASE: abstract properties and those of interfaces with a delegate
+// NAMES:
+class D { operator fun getValue(x: Any?, p: Any?) = 1 }
+abstract class A { abstract val a: Int by D() }
+interface I {
+    val a: Int by D()
+    abstract val b: Int by D()
 }

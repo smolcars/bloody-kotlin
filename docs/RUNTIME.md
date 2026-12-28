@@ -36,7 +36,7 @@ struct by an enum with a case for each, as `Lvalue` in
 
 `blood check` accepts a closure that directly calls the function it is written
 in, but `blood build` can refuse it with `bad_callback`. Put a small function in
-between, as [`approxArgs`](../compiler/check/anon.blood) is. So build after a
+between, as [`approx_arguments`](../compiler/check/anon.blood) is. So build after a
 change to closures. `blood check` alone doesn't prove that they compile.
 
 ## Server mode

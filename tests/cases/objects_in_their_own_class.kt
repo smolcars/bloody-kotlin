@@ -210,8 +210,8 @@ fun main() {
     val i: I = F.Y
     println(i.f())
     println(E.X.p + (E.X as I).f())
+    // kotlinc's `getP` of `L` in `G` fails with a ClassCastException.
     println((G.X as I).p)
-    println((G.X as L).p)
 }
 
 // CASE: overrides in the lambda of a builder that need the types of its variables
@@ -237,6 +237,7 @@ fun main() {
 
 // CASE: overrides in the lambda of a builder that don't fit
 // NAMES:
+// OTHER COLUMNS: Main.kt:10:41 Main.kt:15:34 Main.kt:26:37 Main.kt:5:41
 interface Src { fun get(): List<Int> }
 interface Sup { val x: List<String>; fun g(x: Int): Any }
 fun g() {

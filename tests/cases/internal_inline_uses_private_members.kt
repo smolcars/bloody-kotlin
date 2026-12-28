@@ -10,6 +10,7 @@ fun main() {
     step("setter") { r.setter { }; r.show() }
     step("two") { r.two { 5L }; r.show() }
     step("call") { r.call { 1 } }
+    step("loop") { Loop().each { println(it) } }
     step("many") { r.many { 1 } }
     step("late") { r.lateOne { "l" } }
     step("extension") { r.extension { 1 } }
@@ -146,3 +147,11 @@ class Outer(private val o: String) { inner class Inner(private val i: String) { 
 }
 class Two private constructor(val s: String) { internal companion object { internal inline fun make(block: () -> String) = Two(block()) } }
 class Lazy2 { private suspend fun s() = "s"; internal suspend inline fun use(block: () -> String) = s() + block() }
+class Loop {
+    private var i = 0
+    private operator fun iterator() = this
+    private operator fun hasNext() = i < 2
+    private operator fun next() = i++
+    internal inline fun each(b: (Int) -> Unit) { for (x in this) b(x) }
+    fun own() { for (x in this) println(x) }
+}

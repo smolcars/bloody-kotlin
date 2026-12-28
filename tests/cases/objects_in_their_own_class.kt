@@ -90,6 +90,24 @@ interface C8 : I, J
 val o = object : A(), I {}
 fun main() {}
 
+// CASE: protected and infix members that an object overrides
+// NAMES:
+abstract class B {
+    protected abstract val x: Int
+    protected abstract fun y(): Int
+    abstract infix fun z(o: Int): Int
+    private fun f() = object : B() { override val x = 1; override fun y() = 2; override fun z(o: Int) = o; val s = this z 3 }
+    fun g() = f().x + f().y() + f().s
+    fun h() = object : B() { override val x = 1; override fun y() = 2; override fun z(o: Int) = o }.run { x + y() + (this z 2) }
+    fun i() = object : B() { override val x = 1; override fun y() = 2; override fun z(o: Int) = o }.x
+    fun j() = object : B() { override val x = 1; override fun y() = 2; override fun z(o: Int) = o }.y()
+}
+private val o = object : B() { override val x = 1; override fun y() = 2; override fun z(o: Int) = o }
+val p = o.x
+val q = o.y()
+val r = object : B() { override val x = 1; override fun y() = 2; override fun z(o: Int) = o }.x
+fun main() {}
+
 // CASE: an object expression of a class in another file
 // FILE: Main.kt
 fun name() = Shape("a").bigger().n

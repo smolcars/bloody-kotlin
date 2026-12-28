@@ -1,0 +1,260 @@
+/// Which serializer the plugin uses for the values of a type.
+namespace plugins.serialization
+
+/// There is no serializer for a type. kotlinc reports the first type argument that has
+/// none, which `missing` keeps, also if something else is used in its place. Without
+/// one this compiler doesn't know the serializer.
+@derive(Copy)
+struct NoSerializer {}
+
+/// The serializer of a type that isn't nullable. If `as_written`, the annotations where
+/// the type and its arguments are written count.
+fn Types.choose(t: Types, id: TypeId, as_written: bool, mut missing: Option<TypeId>) -> str fails { NoSerializer } {
+    let ty = t.of(id)
+    if !as_written || ty.kind is .Param { .. } { return t.own(id, as_written, mut missing)? }
+    match ty.asked {
+        .Contextual => return t.contextual(id, mut missing)?
+        .Polymorphic => return t.polymorphic(id)?
+        .Unresolved => fail NoSerializer {}
+        .With { serializer } => return t.custom(id, serializer, mut missing)?
+        .Nothing => ()
+    }
+    match ty.by_file {
+        .With { serializer } => t.custom(id, serializer, mut missing)?
+        .Contextual => t.contextual(id, mut missing)?
+        .Nothing => t.own(id, true, mut missing)?
+    }
+}
+
+/// The same for a type that may be nullable.
+fn Types.choose_nullable(t: Types, id: TypeId, as_written: bool, mut missing: Option<TypeId>) -> str fails { NoSerializer } {
+    let ty = t.of(id)
+    ty.nullable_serializer(t.choose(id, as_written, mut missing)?)
+}
+
+/// The serializer that also takes null if the type is nullable.
+fn Type.nullable_serializer(t: Type, serializer: str) -> str {
+    if !t.nullable { return serializer.clone() }
+    // The one of a type argument may take null already.
+    if t.kind is .Param { .. } { return "($serializer).`kotlinx.serialization.builtins.nullable`" }
+    "kotlinx.serialization.internal.NullableSerializer($serializer)"
+}
+
+priv fn Types.polymorphic(t: Types, id: TypeId) -> str fails { NoSerializer } {
+    let class = t.class_literal(id, false) ?? { fail NoSerializer {} }
+    "kotlinx.serialization.PolymorphicSerializer($class)"
+}
+
+/// The serializer that the format's module gives when the program runs. It falls back
+/// on the type's own.
+priv fn Types.contextual(t: Types, id: TypeId, mut missing: Option<TypeId>) -> str fails { NoSerializer } {
+    let class = t.class_literal(id, false) ?? { fail NoSerializer {} }
+    let fallback = t.own(id, true, mut missing) catch { NoSerializer {} => "null" }
+    let args: Vec<str> = []
+    if !t.is_array(id) {
+        for arg in t.of(id).args() {
+            if arg.projection == .Star { fail NoSerializer {} }
+            args.push(t.choose_nullable(arg.ty, true, mut missing)?)
+        }
+    }
+    "kotlinx.serialization.ContextualSerializer($class, $fallback, arrayOf<kotlinx.serialization.KSerializer<*>>(${std.text.join(args, ", ")}))"
+}
+
+priv fn Types.is_array(t: Types, id: TypeId) -> bool {
+    t.of(id).kind is .Class { class, .. } && t.class(class).kind is .Array | .PrimitiveArray { .. }
+}
+
+/// A serializer that the program names. Its constructor takes no parameters, or the
+/// serializers of the type's arguments.
+fn Types.custom(t: Types, id: TypeId, custom: Custom, mut missing: Option<TypeId>) -> str fails { NoSerializer } {
+    if custom.is_object { return custom.name.clone() }
+    let count = t.of(id).args().len().to_u32()
+    let parameters = custom.parameters(count)
+    if custom.type_params == 0 && (parameters ?? 0) == 0 { return "${custom.name}()" }
+    let parameters = parameters ?? { fail NoSerializer {} }
+    if parameters == 0 {
+        let type_args = custom.type_args ?? { fail NoSerializer {} }
+        return "${custom.name}$type_args()"
+    }
+    if parameters != count { fail NoSerializer {} }
+    "${custom.name}(${std.text.join(t.arguments(id, count, true, mut missing)?, ", ")})"
+}
+
+/// How many parameters the constructor takes that the plugin calls for a type with
+/// `count` arguments. A Java class has no primary one.
+priv fn Custom.parameters(c: Custom, count: u32) -> Option<u32> {
+    if c.primary is .Some(primary) { return .Some(primary.len().to_u32()) }
+    if c.others.contains(count) { return .Some(count) }
+    if c.others.contains(0) { .Some(0) } else { .None }
+}
+
+/// The serializers of a type's first `count` arguments.
+priv fn Types.arguments(t: Types, id: TypeId, count: u32, as_written: bool, mut missing: Option<TypeId>) -> Vec<str> fails { NoSerializer } {
+    let found: Vec<str> = []
+    for i in 0..count { found.push(t.argument(id, i, as_written, mut missing)?) }
+    found
+}
+
+priv fn Types.argument(t: Types, id: TypeId, i: u32, as_written: bool, mut missing: Option<TypeId>) -> str fails { NoSerializer } {
+    let args = t.of(id).args()
+    if i.to_u64() >= args.len() { fail NoSerializer {} }
+    let arg = args[i.to_u64()].ty
+    t.choose_nullable(arg, as_written, mut missing) catch {
+        NoSerializer {} => {
+            if missing is .None && as_written && t.of(arg).is_written && t.has_none(arg) { missing = .Some(arg) }
+            fail NoSerializer {}
+        }
+    }
+}
+
+/// Whether kotlinc's plugin finds no serializer for the type either, such as for `Any`
+/// or `java.util.Date`. This compiler may not know all of those of Kotlin's classes.
+fn Types.has_none(t: Types, id: TypeId) -> bool {
+    let ty = t.of(id)
+    if ty.kind is .Any { return true }
+    let .Class { class, .. } = ty.kind else { return false }
+    let c = t.class(class)
+    if !(c.kind is .Value | .Other) || c.named is .Some(_) { return false }
+    if c.jvm_name.starts_with("kotlinx/") || (c.jvm_name.starts_with("kotlin/") && c.jvm_name != "kotlin/Number") { return false }
+    !c.has_function && !c.has_generic_function && !c.has_generated && !c.is_annotated
+}
+
+/// The type's own serializer. The annotations of its arguments count if `as_written`.
+priv fn Types.own(t: Types, id: TypeId, as_written: bool, mut missing: Option<TypeId>) -> str fails { NoSerializer } {
+    match t.of(id).kind {
+        .Param { number } => {
+            let number = number ?? { fail NoSerializer {} }
+            "typeSerial$number"
+        }
+        .Nothing => internal("NothingSerializer")
+        .Primitive { of } => internal("${of.name()}Serializer")
+        .Unit => {
+            if !t.has_unit_serializer { fail NoSerializer {} }
+            internal("UnitSerializer")
+        }
+        // The plugin doesn't look at the parameters and the result.
+        .Function { .. } => t.polymorphic(id)?
+        .Class { class, args } => t.of_class(id, t.class(class), args, as_written, mut missing)?
+        .Any | .Other => fail NoSerializer {}
+    }
+}
+
+/// The qualified name of a class of the library.
+priv fn internal(name: str) -> str { "kotlinx.serialization.internal.$name" }
+
+priv fn Types.of_class(t: Types, id: TypeId, c: Class, args: [Arg], as_written: bool, mut missing: Option<TypeId>) -> str fails { NoSerializer } {
+    if c.kind is .Value && c.type_params == 0 {
+        match c.id {
+            "kotlin/UInt" | "kotlin/ULong" | "kotlin/UShort" | "kotlin/UByte" => return internal("${c.id["kotlin/".len()..]}Serializer")
+            _ => ()
+        }
+        if c.runtime_serializer() is .Some(name) {
+            if !c.in_runtime { fail NoSerializer {} }
+            return internal(name)
+        }
+        return c.given_serializer() ?? { fail NoSerializer {} }
+    }
+    if standard(c.id) is .Some((name, count)) {
+        let found = "${internal(name)}(${std.text.join(t.arguments(id, count, as_written, mut missing)?, ", ")})"
+        if !(c.id == "kotlin/collections/Collection" || c.id == "java/util/Collection") { return move found }
+        // It reads a List, but the calls have to give the type of the property.
+        return t.cast(id, found)?
+    }
+    if c.kind is .PrimitiveArray { .. } || c.id == "kotlin/time/Instant" || c.id == "kotlin/uuid/Uuid" {
+        let name = c.runtime_serializer() ?? { fail NoSerializer {} }
+        if !c.in_runtime { fail NoSerializer {} }
+        return internal(name)
+    }
+    if c.kind is .Array {
+        if args.is_empty() { fail NoSerializer {} }
+        let element = t.argument(id, 0, as_written, mut missing)?
+        let class = t.class_literal(args[0].ty, true) ?? { fail NoSerializer {} }
+        let found = "${internal("ReferenceArraySerializer")}($class, $element)"
+        return if args[0].projection == .None { move found } else { t.cast(id, found)? }
+    }
+    if c.type_params > 0 {
+        if c.has_generic_function { return "${c.name}.serializer(${std.text.join(t.arguments(id, c.type_params, as_written, mut missing)?, ", ")})" }
+        let .Interface { sealed: false } = c.kind else { fail NoSerializer {} }
+        let serializer = t.polymorphic(id)?
+        // It takes no serializers of the arguments, but each has to have one.
+        for i in 0..args.len() {
+            if args[i].projection == .Star || t.of(args[i].ty).kind is .Param { .. } { continue }
+            let _ = t.argument(id, i.to_u32(), as_written, mut missing)?
+        }
+        return serializer
+    }
+    if c.given_serializer() is .Some(given) { return given }
+    if c.named is .Some((name, is_object)) { return if is_object { name.clone() } else { "$name()" } }
+    match c.kind {
+        .Enum { names } => {
+            let names = names ?? { fail NoSerializer {} }
+            enum_serializer(quoted(c.name), c.name, names)
+        }
+        .Interface { sealed: false } => "kotlinx.serialization.PolymorphicSerializer(${c.name}::class)"
+        _ => fail NoSerializer {}
+    }
+}
+
+/// The serializer that the plugin gave a class without type parameters.
+priv fn Class.given_serializer(c: Class) -> Option<str> {
+    if c.has_generated { return .Some("${c.name}.`$$serializer`") }
+    if c.has_function { .Some("${c.name}.serializer()") } else { .None }
+}
+
+priv fn Types.cast(t: Types, id: TypeId, serializer: str) -> str fails { NoSerializer } {
+    let text = t.of(id).text ?? { fail NoSerializer {} }
+    "($serializer as kotlinx.serialization.KSerializer<$text>)"
+}
+
+/// The library's serializer of a class that older versions of it don't have.
+pub fn Class.runtime_serializer(c: Class) -> Option<str> {
+    if c.kind is .PrimitiveArray { of } {
+        let of = of ?? { return .None }
+        return if of == .String { .None } else { .Some("${of.name()}ArraySerializer") }
+    }
+    match c.id {
+        "kotlin/UIntArray" => .Some("UIntArraySerializer")
+        "kotlin/ULongArray" => .Some("ULongArraySerializer")
+        "kotlin/UShortArray" => .Some("UShortArraySerializer")
+        "kotlin/UByteArray" => .Some("UByteArraySerializer")
+        "kotlin/time/Duration" => .Some("DurationSerializer")
+        "kotlin/time/Instant" => .Some("InstantSerializer")
+        "kotlin/uuid/Uuid" => .Some("UuidSerializer")
+        _ => .None
+    }
+}
+
+/// The library's serializers of standard classes, with how many type arguments the
+/// classes have. Others, such as MutableCollection, are interfaces like any other.
+priv fn standard(id: str) -> Option<(str, u32)> {
+    match id {
+        "kotlin/collections/Collection" | "java/util/Collection" | "kotlin/collections/List"
+        | "kotlin/collections/MutableList" | "java/util/List" | "java/util/ArrayList" => .Some(("ArrayListSerializer", 1))
+        "kotlin/collections/Set" | "kotlin/collections/MutableSet" | "java/util/Set"
+        | "java/util/LinkedHashSet" => .Some(("LinkedHashSetSerializer", 1))
+        "java/util/HashSet" => .Some(("HashSetSerializer", 1))
+        "kotlin/collections/Map" | "kotlin/collections/MutableMap" | "java/util/Map"
+        | "java/util/LinkedHashMap" => .Some(("LinkedHashMapSerializer", 2))
+        "java/util/HashMap" => .Some(("HashMapSerializer", 2))
+        "kotlin/collections/Map.Entry" | "java/util/Map$$Entry" => .Some(("MapEntrySerializer", 2))
+        "kotlin/Pair" => .Some(("PairSerializer", 2))
+        "kotlin/Triple" => .Some(("TripleSerializer", 3))
+        _ => .None
+    }
+}
+
+/// The serializer of an enum. `name` is a literal, as are the entries' names, if any has one.
+fn enum_serializer(name: str, class: str, names: [Option<str>]) -> str {
+    if names.is_empty() { return "${internal("createSimpleEnumSerializer")}($name, $class.values())" }
+    let nulls = std.text.join(["null" for _ in names], ", ")
+    "${internal("createAnnotatedEnumSerializer")}($name, $class.values(), arrayOf<kotlin.String?>(${entry_names(names)}), arrayOf<Array<kotlin.Annotation>?>($nulls), null)"
+}
+
+fn entry_names(names: [Option<str>]) -> str {
+    let texts: Vec<str> = []
+    for name in names { texts.push((name ?? "null").clone()) }
+    std.text.join(texts, ", ")
+}
+
+/// A literal of a class's name.
+priv fn quoted(name: str) -> str { "\"${name.replace("$$", "\\$$")}\"" }

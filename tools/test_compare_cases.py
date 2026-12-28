@@ -13,12 +13,9 @@ import compare_cases
 
 
 class Cases(unittest.TestCase):
-    def problems(self, text, outcomes):
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "case.kt"
-            path.write_text(text)
-            with patch.object(compare_cases, "outcomes", return_value=outcomes):
-                return compare_cases.check(path, Path("compiler"), False)
+    def problems(self, text, outcomes, name="case"):
+        with patch.object(compare_cases, "outcomes", return_value=outcomes):
+            return compare_cases.check(name, text, Path("compiler"), False)
 
     def test_broken_library_is_no_expected_rejection(self):
         broken = [(("jetbrains",), False, "error")]
@@ -26,20 +23,108 @@ class Cases(unittest.TestCase):
         self.assertEqual(len(self.problems("fun main() {}\n", broken)), 1)
 
     def test_rejection_needs_the_message(self):
-        both = [((None, "jetbrains"), False, "other words"), ((None, "ours"), False, "bad: no x")]
+        both = [((None, "jetbrains"), False, "a.kt:3:1: error: other words"), ((None, "ours"), False, "a.kt:3:7: bad: no x")]
         self.assertEqual(self.problems("// REJECT: no x\nfun main() {}\n", both), [])
         self.assertEqual(len(self.problems("// REJECT: no y\nfun main() {}\n", both)), 1)
+        self.assertEqual(self.problems("// REJECT: no x\n// REJECT: bad\nfun main() {}\n", both), [])
+        self.assertEqual(len(self.problems("// REJECT: no x\n// REJECT: no y\nfun main() {}\n", both)), 1)
+        reasons = "// REJECT: no x\n// OTHER LINES: why\nfun main() {}\n"
+        self.assertEqual(len(self.problems(reasons, both)), 1)
+        for said, wrong in (("a.kt:4:1: bad: no x", 1), ("a.kt:3:1: bad: no x\na.kt:4:1: worse", 1), ("a.kt:2:1: warning: x\na.kt:3:1: no x", 0), ("a.kt:3:1: kc can't do no x", 1)):
+            self.assertEqual(len(self.problems("// REJECT: no x\nfun main() {}\n", [both[0], ((None, "ours"), False, said)])), wrong)
+        self.assertEqual(self.problems(reasons, [both[0], ((None, "ours"), False, "a.kt:4:1: no x")]), [])
+        for compiled, said in ((True, "exit 0\n"), (False, "exception: a crash")):
+            self.assertEqual(len(self.problems("// REJECT: no x\nfun main() {}\n", [((None, "jetbrains"), compiled, said)])), 1)
+
+    def test_several_cases_in_a_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "a.kt"
+            path.write_text("// PLUGIN: metro\nimport x\n// CASE: one two\n// REJECT: bad\nval a = b\n// CASE: three\nval c = 1\n")
+            found = compare_cases.cases(path)
+            self.assertEqual(found, {"a/one two": "// PLUGIN: metro\nimport x\n// REJECT: bad\nval a = b\n", "a/three": "// PLUGIN: metro\nimport x\nval c = 1\n"})
+            self.assertEqual(compare_cases.read(found["a/one two"]), ({"PLUGIN": "metro", "REJECT": ["bad"]}, {}, {}, {"Main.kt": "import x\nval a = b\n"}))
+            path.write_text("val a = 1\n")
+            self.assertEqual(compare_cases.cases(path), {"a": "val a = 1\n"})
+            path.write_text("// CASE: b\nval a = 1\n// CASE: c")
+            self.assertEqual(list(compare_cases.cases(path)), ["a/b", "a/c"])
+            path.write_text("// CASE: b\nval a = 1\n// CASE: b\n")
+            with self.assertRaises(ValueError):
+                compare_cases.cases(path)
+        error = "/tmp/Main.kt:2:9: bad\n"
+        for text, wrong in ((error, 0), ("/tmp/Main.kt:1:1: warning: unused\n" + error, 0), (error + error.replace("bad", "worse"), 1), (error + ":0:0: worse", 1)):
+            self.assertEqual(len(self.problems(found["a/one two"], [((None, "ours"), False, text)], "a/one two")), wrong)
+
+    def test_headers(self):
+        for wrong in ("// OPTINOS: -x\n", "// REJECT: a\n// PRINTS: b\n", "// REJECT: a\n// ONLY OURS: b\n"):
+            with self.assertRaises(ValueError):
+                compare_cases.read(wrong)
+            self.assertEqual(len(self.problems(wrong, [])), 1)
+        self.assertEqual(compare_cases.read("// LIBRARY OPTIONS: -x\n// FILE: hidden/a.kt\na\n// FILE: lib/b.kt\nb\n// Note: c\n"),
+                         ({"LIBRARY OPTIONS": "-x"}, {"hidden/a.kt": "a\n"}, {"lib/b.kt": "b\n// Note: c\n"}, {}))
+
+    def test_only_ours_refuses_what_it_cannot_do(self):
+        text = "// UNSUPPORTED: kc can't\nfun main() {}\n"
+        for said, wrong in (("exception: a crash", 0), ("a.kt:1:1: error: bad", 1)):
+            self.assertEqual(len(self.problems(text, [((None, "jetbrains"), False, said)])), wrong)
+        for said, wrong in (("exit 0\nb\n", 0), ("exit 0\na\n", 1)):
+            self.assertEqual(len(self.problems("// PRINTS: a\nfun main() {}\n", [((None, "jetbrains"), True, said)])), wrong)
+        self.assertEqual(self.problems(text, [((None, "ours"), False, "kc can't do it")]), [])
+        for refused, said in ((True, "kc can't do it"), (False, "no")):
+            self.assertEqual(len(self.problems(text, [((None, "ours"), refused, said)])), 1)
 
     def test_messages_are_compared_by_place_and_text(self):
         case = "// MESSAGES: -Werror\nfun main() {}\n"
         jetbrains = ((None, "jetbrains"), False, "/a/src/Main.kt:1:5: warning: unused.\nfun f() = 1\n    ^\n"
                      "/a/src/Main.kt:2:1: error: bad.")
-        same = ((None, "ours"), True, "/b/src/Main.kt:1:5: warning: unused\n/b/src/Main.kt:2:1: bad\n")
+        same = ((None, "ours"), False, "/b/src/Main.kt:1:5: warning: unused\n/b/src/Main.kt:2:1: bad\n")
         self.assertEqual(self.problems(case, [jetbrains, same]), [])
         for other in ("", same[2].replace("1:5", "1:6"), same[2].replace("warning: ", ""), same[2] + "Main.kt:3:1: more"):
-            self.assertEqual(len(self.problems(case, [jetbrains, (same[0], True, other)])), 1)
+            self.assertEqual(len(self.problems(case, [jetbrains, (same[0], False, other)])), 1)
+        self.assertEqual(len(self.problems(case, [jetbrains, (same[0], True, same[2])])), 1)
         silent = [((None, who), True, "") for who in ("jetbrains", "ours")]
         self.assertEqual(len(self.problems(case, silent)), 1)
+
+    def test_names_and_places_are_compared(self):
+        said = lambda who, text: ((None, who), False, text)
+        theirs = said("jetbrains", "/tmp/a.kt:1:2: error: [BAD] no x.\n/tmp/a.kt:2:1: warning: [ODD] y.\n")
+        case = "// NAMES:\n{}fun main() {{}}\n"
+        same = "/tmp/a.kt:1:2: [BAD] other\n/tmp/a.kt:2:1: warning: [ODD] y\n"
+        self.assertEqual(self.problems(case.format(""), [theirs, said("ours", same)]), [])
+        for wrong in ("a.kt:1:2: [BAD] no x\n", "".join(reversed(same.splitlines(True))), same.replace("warning: ", ""), same.replace("1:2", "1:3"), same + "a.kt:1:2: [BAD] again\n"):
+            self.assertEqual(len(self.problems(case.format(""), [theirs, said("ours", wrong)])), 1)
+        other = case.format("// ONLY OURS: a.kt:1:3: BAD\n// ONLY JETBRAINS: a.kt:1:2: BAD\n")
+        self.assertEqual(self.problems(other, [theirs, said("ours", same.replace("1:2", "1:3"))]), [])
+        self.assertEqual(len(self.problems(other, [theirs, said("ours", same)])), 1)
+        silent = [((None, who), True, "") for who in ("jetbrains", "ours")]
+        self.assertEqual(self.problems(case.format(""), silent), [])
+        self.assertEqual(len(self.problems(case.format(""), [silent[0], said("ours", "")])), 1)
+        gone = case.format("// ONLY JETBRAINS: a.kt:3:1: BAD\n")
+        self.assertEqual(len(self.problems(gone, [theirs, said("ours", same)])), 1)
+
+    def test_known_bug_must_still_be_there(self):
+        case = "// KNOWN BUG: ours then jetbrains: VerifyError\n// FILE: lib/a.kt\nval a = 1\n// FILE: Main.kt\nfun main() {}\n"
+        fine, broken = (True, "exit 0\n"), (True, "exit 1\nVerifyError")
+        other, refused = (True, "exit 1\nNoSuchMethodError"), (False, "VerifyError")
+        for ours, theirs, wrong in ((fine, broken, 0), (fine, fine, 1), (broken, broken, 1), (fine, other, 1), (fine, refused, 1)):
+            found = [(("jetbrains", "jetbrains"), *fine), (("ours", "jetbrains"), *theirs), (("ours", "ours"), *ours)]
+            self.assertEqual(len(self.problems(case, found)), wrong)
+            self.assertEqual(len(self.problems(case.replace("ours then", "our"), found)), 1 + (ours == broken) + (theirs[1] != fine[1]))
+
+    def test_known_wrong_classes_must_still_be_there(self):
+        found = ["A.f()V has no line numbers", "A.g()V: line 9 isn't in the source map"]
+        with tempfile.TemporaryDirectory() as tmp, patch.object(compare_cases, "_compile_module", return_value=(0, "")), \
+                patch.object(compare_cases, "class_problems", return_value=found):
+            (Path(tmp) / "A.class").touch()
+            for known, code in (([], 1), (["f()V has no line"], 1), (["f()V has no line", "isn't in the source map"], 0), (["()V", "other"], 0)):
+                known = dict.fromkeys(known, False)
+                self.assertEqual(compare_cases.compile_module("ours", None, None, [], "", tmp, known=known)[0], code)
+                self.assertEqual([part for part, seen in known.items() if not seen], ["other"] if "other" in known else [])
+        self.assertEqual(len(self.problems("fun main() {}\n", [((), True, "No class of ours has it")])), 1)
+
+    def test_module_of_java_alone_needs_no_kotlin_compiler(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(compare_cases, "run", return_value=(0, "")) as run:
+            compare_cases.compile_module("ours", Path("kc"), None, [Path("A.java")], "", Path(tmp) / "out")
+            self.assertEqual([call.args[0] for call in run.call_args_list], ["javac"])
 
     def test_cache_root_honors_disable_values_and_rejects_relative_paths(self):
         with tempfile.TemporaryDirectory() as tmp:

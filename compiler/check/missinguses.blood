@@ -1,0 +1,500 @@
+/// Finds uses of declarations whose types name classes that the class path doesn't have, as K2's FirMissingDependency*Checkers do.
+namespace check
+
+/// What is known while the uses in a file are checked. A place gets one error of each kind.
+priv struct MissingUses {
+    checker: check.CheckerPtr
+    /// Where a missing class is reported, a missing supertype, and one of an interface that a lambda implements. K2 reports the first two
+    /// at one place, as for `allHierarchy`, whose type and its supertype are both missing.
+    classes: Map<i64, bool> = Map.new()
+    supers: Map<i64, bool> = Map.new()
+    lambda_supers: Map<i64, bool> = Map.new()
+    /// The missing supertypes of classes. The first search loads the supertypes.
+    known: Map<u32, Vec<types.ClassSymPtr>> = Map.new()
+    /// The arguments of SAM constructors, which aren't checked again as conversions.
+    converted: Map<u64, bool> = Map.new()
+    /// The missing annotation in the type of a local variable declared without one.
+    annotations: Map<u32, rt.Str> = Map.new()
+}
+
+priv fn use_place(at: syntax.Pos) -> i64 { (at.Line << 32) | at.Col }
+
+fn CheckerPtr.check_missing_classes(c: check.CheckerPtr) needs { rt.Go } {
+    let m = MissingUses { checker: c }
+    for i in 0..c.file().Decls().len() { m.declaration(c.file().Decls().at(i)) }
+}
+
+priv fn MissingUses.declaration(mut m: MissingUses, d: syntax.Node) needs { rt.Go } {
+    match syntax.node(d) {
+        .FunDecl(f) => {
+            if f.Ret().is_nil() && !f.ExprBody().is_nil() { m.inferred(f.ExprBody()) }
+            m.function(f)
+        }
+        .PropDecl(p) => m.property_declaration(p)
+        .InitBlock(b) => { if !b.Body().is_nil() { m.code(b.Body().as_node()) } }
+        .SecondaryCtor(k) => m.parameters(k.Params())
+        .ClassDecl(k) => m.class(k)
+        _ => {}
+    }
+}
+
+priv fn MissingUses.function(mut m: MissingUses, f: syntax.FunDeclPtr) needs { rt.Go } {
+    if f.is_nil() { return }
+    if !f.Sym().is_nil() && f.AccessorOf().is_nil() {
+        m.written(f.Recv(), f.Sym().Recv())
+        m.parameters(f.Params())
+        m.written(f.Ret(), f.Sym().Ret())
+    }
+    m.bounds(f.TypeParams())
+    for i in 0..f.Params().len() { m.code(f.Params().at(i).Default()) }
+    if !f.Body().is_nil() { m.code(f.Body().as_node()) }
+    m.code(f.ExprBody())
+}
+
+priv fn MissingUses.property_declaration(mut m: MissingUses, p: syntax.PropDeclPtr) needs { rt.Go } {
+    let symbol = p.Sym()
+    if !symbol.is_nil() {
+        m.written(p.Recv(), if symbol.Getter().is_nil() { types.Type {} } else { symbol.Getter().Recv() })
+        m.written(p.Type(), symbol.Type())
+    }
+    m.bounds(p.TypeParams())
+    if !p.Init().is_nil() {
+        if p.Type().is_nil() { m.inferred(p.Init()) }
+        m.code(p.Init())
+    }
+    let getter = p.Getter()
+    if !getter.is_nil() && p.Type().is_nil() && getter.Ret().is_nil() && !getter.ExprBody().is_nil() { m.inferred(getter.ExprBody()) }
+    m.function(getter)
+    m.function(p.Setter())
+}
+
+priv fn MissingUses.class(mut m: MissingUses, d: syntax.ClassDeclPtr) needs { rt.Go } {
+    if !d.Sym().is_nil() && !d.Anonymous() { m.supertypes(d.P(), [d.Sym()]) }
+    m.bounds(d.TypeParams())
+    for i in 0..d.CtorParams().len() {
+        let p = d.CtorParams().at(i)
+        if !p.Sym().is_nil() {
+            if (d.Data() || d.Value() || d.Inline()) && p.IsProp() { m.supertypes(p.P(), [classOf(p.Sym().Type())]) }
+            if m.checker.u().separateKmp() { m.supertypes(p.P(), [classOf(p.Sym().Type())]) }
+        }
+        m.code(p.Default())
+    }
+    for i in 0..d.Supers().len() {
+        let super = d.Supers().at(i)
+        if !super.Call().is_nil() { m.code(super.Call().as_node()) }
+        m.code(super.Delegate())
+    }
+    for i in 0..d.Members().len() { m.declaration(d.Members().at(i)) }
+}
+
+priv fn MissingUses.bounds(mut m: MissingUses, parameters: rt.Slice<syntax.TypeParamPtr>) needs { rt.Go } {
+    for i in 0..parameters.len() {
+        let p = parameters.at(i)
+        if p.Sym().is_nil() { continue }
+        for k in 0..p.Sym().Bounds().len() { m.supertypes(p.P(), [classOf(p.Sym().Bounds().at(k))]) }
+    }
+}
+
+/// Checks a type in a declaration's signature under -Xseparate-kmp-compilation, as K2's
+/// FirMissingDependencyClassFor{Receiver,Parameter,ReturnType}Checker do in a platform's compilation: a fragment's own dependencies
+/// may lack the class's supertypes.
+priv fn MissingUses.written(mut m: MissingUses, written: syntax.TypeRefPtr, typ: types.Type) needs { rt.Go } {
+    if m.checker.u().separateKmp() && !written.is_nil() { m.supertypes(written.P(), [classOf(typ)]) }
+}
+
+priv fn MissingUses.parameters(mut m: MissingUses, parameters: rt.Slice<syntax.ParamPtr>) needs { rt.Go } {
+    if !m.checker.u().separateKmp() { return }
+    for i in 0..parameters.len() {
+        let p = parameters.at(i)
+        if !p.Sym().is_nil() { m.supertypes(p.P(), [classOf(p.Sym().Type())]) }
+    }
+}
+
+/// Checks the nodes of an expression or a body.
+priv fn MissingUses.code(mut m: MissingUses, root: syntax.Node) needs { rt.Go } {
+    if root.is_nil() { return }
+    let nodes: Vec<syntax.Node> = []
+    syntax.Inspect(root, { n =>
+        nodes.push(n)
+        true
+    })
+    for n in nodes { m.use_of(n) }
+}
+
+priv fn MissingUses.use_of(mut m: MissingUses, n: syntax.Node) needs { rt.Go } {
+    match syntax.node(n) {
+        .VarStmt(s) => {
+            if !s.Type().is_nil() || s.Sym().is_nil() || s.Init().is_nil() { return }
+            let name = m.annotation_of(s.Init())
+            if name.len() > 0 { m.annotations.insert(s.Sym().h, name) }
+        }
+        .Call(x) => {
+            m.call(x)
+            m.default_values(x)
+        }
+        .Member(x) => {
+            if !x.Prop().is_nil() {
+                m.types_at(x.P(), x.T(), [x.Prop().Type()], [])
+                m.supertypes(x.P(), [if x.X().is_nil() { types.ClassSymPtr {} } else { classOf(syntax.node(x.X()).Type()) }, owner_of_property(x.Prop())])
+            } else if !x.Getter().is_nil() && x.Field().is_nil() && x.Static().is_nil() {
+                m.getter(x.P(), x.T(), x.Getter(), x.X())
+            }
+        }
+        .Ident(x) => {
+            if !x.Call().is_nil() { return }
+            if !x.Getter().is_nil() {
+                m.getter(x.P(), x.T(), x.Getter(), syntax.Node {})
+            } else if !x.Member().is_nil() {
+                m.code(x.Member().as_node())
+            } else if !x.Sym().is_nil() {
+                m.types_at(x.P(), x.T(), [x.Sym().Type()], [])
+                m.supertypes(x.P(), [owner_of_property(x.Sym())])
+            }
+        }
+        .Checked(x) => {
+            if x.SAM().is_nil() || m.converted.contains(x.as_node().d) { return }
+            let of_reference = syntax.node(x.X()) is .Lambda(l) && !l.Ref().is_nil()
+            m.conversion(if of_reference { syntax.LambdaPtr.expect(x.X()).Ref().NameP() } else { syntax.StartPos(x.X()) }, x.T())
+        }
+        .Lambda(x) => m.lambda(x)
+        .ObjectExpr(x) => m.declaration(x.Decl().as_node())
+        .LocalClass(x) => m.declaration(x.Decl().as_node())
+        .LocalFun(x) => m.declaration(x.Decl().as_node())
+        _ => {}
+    }
+}
+
+priv fn MissingUses.lambda(mut m: MissingUses, x: syntax.LambdaPtr) needs { rt.Go } {
+    let reference = x.Ref()
+    if !reference.is_nil() && reference.Type().is_nil() && syntax.node(reference.X()) is .Ident(id) {
+        // `A::foo` of a foo that A doesn't have, as `a.foo()`, where kc reports it: at the name or at `::`.
+        for at in [reference.NameP(), x.P()] {
+            if m.checker.unresolvedAt(at) {
+                m.supertypes(at, [m.checker.lookupClass(id.Name())])
+                break
+            }
+        }
+    }
+    if !x.SAM().is_nil() && !m.converted.contains(x.as_node().d) { m.conversion(if reference.is_nil() { x.P() } else { reference.NameP() }, x.T()) }
+    let missing: Vec<types.ClassSymPtr> = []
+    if !x.Recv().is_nil() { add_missing(mut missing, x.Recv().Type()) }
+    if !x.It().is_nil() { add_missing(mut missing, x.It().Type()) }
+    for i in 0..x.Params().len() {
+        let p = x.Params().at(i)
+        if p.Type().is_nil() && !p.Sym().is_nil() { add_missing(mut missing, p.Sym().Type()) }
+    }
+    m.report_classes(x.P(), missing)
+}
+
+priv fn MissingUses.call(mut m: MissingUses, x: syntax.CallPtr) needs { rt.Go } {
+    let c = m.checker
+    m.lambdas_of(x)
+    if x.SAM() {
+        // K2 warns of the SAM constructor `Sam { }` or `Sam(f)` only: not of its argument's conversion, nor of the interface as the
+        // owner of a call. The lambda's parameters have the types of those of the interface's method.
+        if x.T_K() == types.Class {
+            if x.Args().len() == 1 {
+                let method = c.sam(x.T_C())
+                if !method.is_nil() && method.ParamMissingAnno().len() > 0 { m.report_annotation(syntax.node(x.Args().at(0)).Pos(), method.ParamMissingAnno()) }
+            }
+            if !x.Fun().is_nil() { m.conversion(syntax.node(x.Fun()).Pos(), x.T()) }
+        }
+        for i in 0..x.Args().len() { m.converted.insert(x.Args().at(i).d, true) }
+        return
+    }
+    let f = x.Sym()
+    let at = if x.Fun().is_nil() { x.P() } else { syntax.node(x.Fun()).Pos() }
+    if !x.Ctor().is_nil() && !x.Invoke() && !m.classes.contains(use_place(at)) && !isMissingDep(x.Ctor()) {
+        // A constructor call of a class with a missing supertype.
+        if m.missing_supertype(at, x.Ctor()) is .Some(super) {
+            m.classes.insert(use_place(at), true)
+            c.report_missing_supertype(at, super, x.Ctor())
+        }
+    }
+    let (member, is_member) = syntax.MemberPtr.narrow(x.Fun())
+    let receiver = if is_member && !member.X().is_nil() { classOf(syntax.node(member.X()).Type()) } else { types.ClassSymPtr {} }
+    if f.is_nil() && x.Ctor().is_nil() && !x.Invoke() && is_member && !member.X().is_nil() && c.unresolvedAt(member.P()) {
+        // K2 looks for the foo of `a.foo()` in the supertypes of a's class, of which one is missing.
+        m.supertypes(member.P(), [receiver])
+    }
+    if f.is_nil() || !x.Ctor().is_nil() || x.Invoke() || f.Name().is("<init>") { return }
+    let taken: Vec<types.Type> = []
+    if f.Ext() { taken.push(f.Recv()) }
+    for i in 0..x.Args().len() {
+        let j = index_of_argument(x, i)
+        if j >= 0 && j < f.Params().len() { taken.push(f.Params().at(j).Type()) }
+    }
+    m.types_at(at, x.T(), [f.Ret()], taken)
+    // The standard library's `Any?.hashCode()` and `Any?.toString()` stand for the members that K2 calls.
+    let dispatch = if !f.Ext() || is_member_of_any(f.Name()) { receiver } else { types.ClassSymPtr {} }
+    m.supertypes(at, [dispatch, f.Owner(), if f.Ext() { classOf(f.Recv()) } else { types.ClassSymPtr {} }])
+}
+
+/// Checks the read of a property through its getter: its types, and the classes of its receivers and its owner.
+priv fn MissingUses.getter(mut m: MissingUses, at: syntax.Pos, typ: types.Type, getter: types.FunSymPtr, receiver: syntax.Node) needs { rt.Go } {
+    let is_extension = getter.Ext()
+    let taken: Vec<types.Type> = if is_extension { [getter.Recv()] } else { [] }
+    m.types_at(at, typ, [getter.Ret()], taken)
+    let dispatch = if is_extension || receiver.is_nil() { types.ClassSymPtr {} } else { classOf(syntax.node(receiver).Type()) }
+    m.supertypes(at, [dispatch, getter.Owner(), if is_extension { classOf(getter.Recv()) } else { types.ClassSymPtr {} }])
+}
+
+/// Checks the types of a declaration where it's used, and then the type of the use. As in K2, the type arguments of what it takes only
+/// count among the declaration's in an array.
+priv fn MissingUses.types_at(mut m: MissingUses, at: syntax.Pos, used_as: types.Type, results: [types.Type], taken: [types.Type]) needs { rt.Go } {
+    let (declared, used): (Vec<types.ClassSymPtr>, Vec<types.ClassSymPtr>) = ([], [])
+    add_all_missing(mut used, used_as)
+    for typ in results { add_missing(mut declared, typ) }
+    for typ in taken {
+        add_missing(mut declared, typ)
+        if typ.K != types.Class || typ.A.is_nil() { continue }
+        let is_array = !typ.C.is_nil() && types.ClassSymPtr.Array(typ.C)
+        for i in 0..types.ArgsPtr.Len(typ.A) {
+            let argument = types.ArgsPtr.Get(typ.A, i)
+            if argument.V == types.Star { continue }
+            if is_array { add_all_missing(mut declared, argument.T) } else { add_all_missing(mut used, argument.T) }
+        }
+    }
+    m.report_classes(at, if declared.is_empty() { used } else { declared })
+}
+
+/// Reports the first of the classes with a supertype that is missing.
+priv fn MissingUses.supertypes(mut m: MissingUses, at: syntax.Pos, classes: [types.ClassSymPtr]) needs { rt.Go } {
+    if m.supers.contains(use_place(at)) { return }
+    for class in classes {
+        if class.is_nil() || isMissingDep(class) { continue }
+        let super = m.missing_supertype(at, class) ?? { continue }
+        m.supers.insert(use_place(at), true)
+        m.checker.report_missing_supertype(at, super, class)
+        return
+    }
+}
+
+/// Warns of a lambda for an interface with a missing supertype, whose methods the lambda can't implement.
+/// It's an error from Kotlin 2.6 on: ForbidSamConstructorCallsWithMissingDependencySupertype, KT-81075.
+priv fn MissingUses.conversion(mut m: MissingUses, at: syntax.Pos, to: types.Type) needs { rt.Go } {
+    let class = classOf(types.Type.NonNull(to))
+    if class.is_nil() || m.lambda_supers.contains(use_place(at)) || isMissingDep(class) { return }
+    let super = m.first_missing_supertype(class) ?? { return }
+    m.lambda_supers.insert(use_place(at), true)
+    m.checker.warnf(
+        at, rt.text("MISSING_DEPENDENCY_SUPERCLASS_WARNING"),
+        rt.text("cannot access '%s' which is a supertype of '%s'. This may be forbidden soon. Check the module classpath for missing or conflicting dependencies."),
+        rt.slice_of<rt.Iface>([bridge.text(missingName(super)), bridge.text(missingName(class))]),
+    )
+}
+
+/// A missing supertype of a class that the code at a place needs. The code that a plugin adds for a dependency graph can name a
+/// library's binding classes whose supertypes are only there when the program runs.
+priv fn MissingUses.missing_supertype(mut m: MissingUses, at: syntax.Pos, class: types.ClassSymPtr) -> Option<types.ClassSymPtr> needs { rt.Go } {
+    let opaque = m.checker.metroOpaque().get(at)
+    if !opaque.is_nil() && is_noted_as_opaque(opaque, class) { return .None }
+    m.first_missing_supertype(class)
+}
+
+priv fn MissingUses.first_missing_supertype(mut m: MissingUses, class: types.ClassSymPtr) -> Option<types.ClassSymPtr> needs { rt.Go } {
+    if !m.known.contains(class.h) { m.known.insert(class.h, missing_supertypes(class)) }
+    if (try m.known.get(class.h)) is .Ok(found) && !found.is_empty() { .Some(found[0]) } else { .None }
+}
+
+/// Whether Metro's plan noted a class, which may be from the class table of an earlier check.
+priv fn is_noted_as_opaque(noted: rt.Map<rt.Str, types.ClassSymPtr>, class: types.ClassSymPtr) -> bool needs { rt.Go } {
+    let known = noted.get(missingName(class))
+    !known.is_nil() && rt.Str.eq(known.Name(), class.Name())
+}
+
+priv fn MissingUses.report_classes(mut m: MissingUses, at: syntax.Pos, classes: [types.ClassSymPtr]) needs { rt.Go } {
+    let opaque = m.checker.metroOpaque().get(at)
+    let names: Vec<str> = []
+    for class in classes { if opaque.is_nil() || !is_noted_as_opaque(opaque, class) { names.push(missingName(class).to_str()) } }
+    if names.is_empty() || m.classes.contains(use_place(at)) { return }
+    m.classes.insert(use_place(at), true)
+    m.checker.errorf(
+        at, rt.text("MISSING_DEPENDENCY_CLASS"),
+        rt.text("cannot access class '%s'. Check your module classpath for missing or conflicting dependencies"),
+        rt.slice_of<rt.Iface>([bridge.text(rt.Str.of(std.text.join(names, "', '")))]),
+    )
+}
+
+priv fn CheckerPtr.report_missing_supertype(c: check.CheckerPtr, at: syntax.Pos, super: types.ClassSymPtr, class: types.ClassSymPtr) needs { rt.Go } {
+    c.errorf(
+        at, rt.text("MISSING_DEPENDENCY_SUPERCLASS"),
+        rt.text("cannot access '%s' which is a supertype of '%s'. Check your module classpath for missing or conflicting dependencies"),
+        rt.slice_of<rt.Iface>([bridge.text(missingName(super)), bridge.text(missingName(class))]),
+    )
+}
+
+/// Reports the class of a type annotation that an inferred type has, by its name with dots.
+priv fn MissingUses.report_annotation(mut m: MissingUses, at: syntax.Pos, name: rt.Str) needs { rt.Go } {
+    if m.classes.contains(use_place(at)) { return }
+    m.classes.insert(use_place(at), true)
+    m.checker.errorf(
+        at, rt.text("MISSING_DEPENDENCY_IN_INFERRED_TYPE_ANNOTATION_ERROR"),
+        rt.text("type annotation class '%s' of the inferred type is inaccessible. Check the module classpath for missing or conflicting dependencies"),
+        rt.slice_of<rt.Iface>([bridge.text(name.from(rt.native.last_index_byte_str(name, 46) + 1))]),
+    )
+}
+
+/// Checks the expression whose type a declaration without a written one has.
+priv fn MissingUses.inferred(mut m: MissingUses, x: syntax.Node) needs { rt.Go } {
+    let (call, is_call) = syntax.CallPtr.narrow(x)
+    if !is_call || call.Sym().is_nil() || call.Sym().MissingAnno().len() == 0 || call.Invoke() || !call.Ctor().is_nil() { return }
+    m.report_annotation(if call.Fun().is_nil() { call.P() } else { name_of_callee(call) }, call.Sym().MissingAnno())
+}
+
+/// Where the name of a called function is.
+priv fn name_of_callee(x: syntax.CallPtr) -> syntax.Pos needs { rt.Go } {
+    if syntax.node(x.Fun()) is .Member(member) { member.P() } else { syntax.node(x.Fun()).Pos() }
+}
+
+/// The index of the parameter that an argument is for. It's negative or too large for one that has none.
+priv fn index_of_argument(x: syntax.CallPtr, argument: i64) -> i64 needs { rt.Go } {
+    if x.ArgMap().is_nil() || argument >= x.ArgMap().len() { argument } else { x.ArgMap().at(argument) }
+}
+
+/// The missing annotation that the type of an expression has, or an empty name.
+priv fn MissingUses.annotation_of(m: MissingUses, x: syntax.Node) -> rt.Str needs { rt.Go } {
+    match syntax.node(x) {
+        .NotNull(inner) => m.annotation_of(inner.X())
+        .Call(call) => if call.Sym().is_nil() || call.Invoke() || !call.Ctor().is_nil() { rt.Str { v: 0 } } else { call.Sym().MissingAnno() }
+        .Ident(id) => {
+            if id.Sym().is_nil() || !id.Call().is_nil() || !id.Getter().is_nil() || !id.Member().is_nil() { return rt.Str { v: 0 } }
+            m.annotations.get(id.Sym().h) catch { _ => rt.Str { v: 0 } }
+        }
+        _ => rt.Str { v: 0 }
+    }
+}
+
+/// Reports the lambdas of a call that aren't inlined and whose parameters without a type get one with a missing annotation: that of a type
+/// parameter which is exactly the type of the receiver or of another argument.
+priv fn MissingUses.lambdas_of(mut m: MissingUses, x: syntax.CallPtr) needs { rt.Go } {
+    let f = x.Sym()
+    if f.is_nil() || x.Invoke() || !x.Ctor().is_nil() || f.TypeParams().len() == 0 { return }
+    let bound: Vec<(types.TypeParamSymPtr, rt.Str)> = []
+    if syntax.node(x.Fun()) is .Member(member) && f.Ext() { m.bind(mut bound, f.Recv(), member.X()) }
+    for i in 0..x.Args().len() {
+        let j = index_of_argument(x, i)
+        if j >= 0 && j < f.Params().len() { m.bind(mut bound, f.Params().at(j).Type(), x.Args().at(i)) }
+    }
+    if bound.is_empty() { return }
+    for i in 0..x.Args().len() {
+        let (lambda, is_lambda) = syntax.LambdaPtr.narrow(x.Args().at(i))
+        let j = index_of_argument(x, i)
+        if !is_lambda || j < 0 || j >= f.Params().len() || inlineParam(f, j) { continue }
+        let typ = f.Params().at(j).Type().Flex()
+        if !typ.IsFunc() { continue }
+        let taken = funcParams(typ)
+        if !lambda.It().is_nil() && taken.len() == 1 && taken.at(0).K == types.TypeParam {
+            if annotation_in(bound, taken.at(0)) is .Some(name) { m.report_annotation(lambda.P(), name) }
+            continue
+        }
+        for k in 0..lambda.Params().len() {
+            let p = lambda.Params().at(k)
+            if !p.Type().is_nil() || k >= taken.len() { continue }
+            if annotation_in(bound, taken.at(k)) is .Some(name) { m.report_annotation(p.P(), name) }
+        }
+    }
+}
+
+/// Notes the annotation of an argument for a type parameter.
+priv fn MissingUses.bind(m: MissingUses, mut bound: Vec<(types.TypeParamSymPtr, rt.Str)>, parameter: types.Type, argument: syntax.Node) needs { rt.Go } {
+    if parameter.K != types.TypeParam || argument.is_nil() { return }
+    let name = m.annotation_of(argument)
+    if name.len() > 0 { bound.push((parameter.Param(), name)) }
+}
+
+/// The annotation that was noted last for the type parameter that a type is.
+priv fn annotation_in(bound: [(types.TypeParamSymPtr, rt.Str)], typ: types.Type) -> Option<rt.Str> needs { rt.Go } {
+    if typ.K != types.TypeParam { return .None }
+    let found: Option<rt.Str> = .None
+    for (parameter, name) in bound { if parameter == typ.Param() { found = .Some(name) } }
+    found
+}
+
+/// Warns of a call that leaves a parameter of a missing class to its default value, if nothing else is reported there, as K2 does: the
+/// function computes the value, which may go wrong if the class is an inline class.
+/// ForbidUsingParameterWithDefaultValueTypesWithInaccessibleContent, which makes it an error, is off in 2.5.
+priv fn MissingUses.default_values(mut m: MissingUses, x: syntax.CallPtr) needs { rt.Go } {
+    let f = x.Sym()
+    if f.is_nil() || x.Invoke() || x.Fun().is_nil() { return }
+    let at = name_of_callee(x)
+    if m.classes.contains(use_place(at)) { return }
+    let given: Vec<bool> = [false for _ in 0..f.Params().len()]
+    for i in 0..x.Args().len() {
+        if !x.ArgMap().is_nil() && i >= x.ArgMap().len() { continue }
+        let j = index_of_argument(x, i)
+        if j >= 0 && j < f.Params().len() { given[j.to_u64()] = true }
+    }
+    let missing: Vec<types.ClassSymPtr> = []
+    for i in 0..f.Params().len() {
+        let p = f.Params().at(i)
+        if !given[i.to_u64()] && !p.Vararg() { add_missing(mut missing, p.Type()) }
+    }
+    if missing.is_empty() { return }
+    m.classes.insert(use_place(at), true)
+    for class in missing {
+        m.checker.warnf(
+            at, rt.text("MISSING_DEPENDENCY_CLASS_IN_PARAMETER_WITH_DEFAULT_VALUE"),
+            rt.text("cannot access class '%s' in the parameter type when a default value of that parameter is in use. This may cause problems in cases such as when this type is based on an inline class. Check the module classpath for missing or conflicting dependencies"),
+            rt.slice_of<rt.Iface>([bridge.text(missingName(class))]),
+        )
+    }
+}
+
+/// Adds a type's class if it's missing, or those of an intersection, but not those of the type arguments, as K2's considerType. A type
+/// parameter has none.
+priv fn add_missing(mut missing: Vec<types.ClassSymPtr>, typ: types.Type) needs { rt.Go } {
+    if typ.K == types.Class && isMissingDep(typ.C) {
+        if !missing.any({ known => known == typ.C }) { missing.push(typ.C) }
+    } else if typ.IsIntersection() {
+        for i in 0..typ.Param().Bounds().len() { add_missing(mut missing, typ.Param().Bounds().at(i)) }
+    }
+}
+
+/// Adds the missing classes that a type names anywhere.
+priv fn add_all_missing(mut missing: Vec<types.ClassSymPtr>, typ: types.Type) needs { rt.Go } {
+    add_missing(mut missing, typ)
+    if typ.K != types.Class || typ.A.is_nil() { return }
+    for i in 0..types.ArgsPtr.Len(typ.A) {
+        let argument = types.ArgsPtr.Get(typ.A, i)
+        if argument.V != types.Star { add_all_missing(mut missing, argument.T) }
+    }
+}
+
+/// The missing classes among a class's supertypes, direct or not: those in Kotlin's metadata and those that a Java class file names.
+fn missing_supertypes(class: types.ClassSymPtr) -> Vec<types.ClassSymPtr> needs { rt.Go } {
+    let (missing, seen): (Vec<types.ClassSymPtr>, Map<u32, bool>) = ([], Map.new())
+    add_missing_supertypes(mut missing, mut seen, class)
+    missing
+}
+
+priv fn add_missing_supertypes(mut missing: Vec<types.ClassSymPtr>, mut seen: Map<u32, bool>, class: types.ClassSymPtr) needs { rt.Go } {
+    class.Ensure()
+    let above = [class.MissingJavaSupers().at(i) for i in 0..class.MissingJavaSupers().len()]
+    above.push(class.Super())
+    for i in 0..class.Interfaces().len() { above.push(class.Interfaces().at(i)) }
+    for i in 0..class.Supers().len() { if class.Supers().at(i).K == types.Class { above.push(class.Supers().at(i).C) } }
+    for super in above {
+        if super.is_nil() || seen.contains(super.h) { continue }
+        seen.insert(super.h, true)
+        if isMissingDep(super) { missing.push(super) } else { add_missing_supertypes(mut missing, mut seen, super) }
+    }
+}
+
+/// The class of a type, or nil.
+fn classOf(typ: types.Type) -> types.ClassSymPtr { if typ.K == types.Class { typ.C } else { types.ClassSymPtr {} } }
+
+/// The class that a property is a member of, or nil.
+priv fn owner_of_property(v: types.VarSymPtr) -> types.ClassSymPtr needs { rt.Go } { if v.Kind() == types.Prop { v.Owner() } else { types.ClassSymPtr {} } }
+
+/// Whether the file has an UNRESOLVED_REFERENCE error at a place.
+fn CheckerPtr.unresolvedAt(c: check.CheckerPtr, at: syntax.Pos) -> bool needs { rt.Go } {
+    c.errs().any_match({ e => syntax.Pos.same(e.Pos(), at) && e.Name().is("UNRESOLVED_REFERENCE") })
+}
+
+/// The types of a function type's value parameters, without the context parameters and the receiver.
+fn funcParams(typ: types.Type) -> rt.Slice<types.Type> needs { rt.Go } {
+    let taken = rt.Slice<types.Type> {}
+    for i in typ.Contexts() + (if typ.IsExtFunc() { 1 } else { 0 })..types.ArgsPtr.Len(typ.A) - 1 { taken = taken.push(types.ArgsPtr.Get(typ.A, i).T) }
+    taken
+}

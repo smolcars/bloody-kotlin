@@ -360,6 +360,7 @@ for the new one.
 | 9 | the arguments and parameters in `call` | yes. The choice between overloads goes with the old inference |
 | 10 | `actualalias`, `explicitctx`, `warn_inferredbounds`, `unsupported_feature`, `assignable`, `litarith`, `warn_emptyinter`, `invoketower` | yes, but for `retypeArith`, `invokeTakes` and three functions on constraints, which the inference uses |
 | 11 | `java`, which held the calls of constructors, the search for extensions and the choice between a constructor and a function | yes |
+| 25 | in `call`: which candidates take the arguments, and the mismatches that all share | yes |
 
 ## Known gaps
 

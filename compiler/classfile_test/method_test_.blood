@@ -1,205 +1,110 @@
+/// Reads the bodies of the methods of Kotlin's library.
 namespace classfile_test
 
-// TestDecodeStdlib reads and decodes every method of the Kotlin standard
-// library. Instructions must cover the code exactly, branch targets must
-// be instructions, and frames must be at instructions.
-@overflow(wrap)
+/// What was read so far.
+priv struct Counts { classes: u64 = 0, methods: u64 = 0, in_parts: u64 = 0, instructions: i64 = 0, unsupported: u64 = 0 }
+
+/// Every method of the library can be read: its instructions cover the code, branches go to instructions, and frames are at instructions.
 pub fn TestDecodeStdlib(t: harness.Test) needs { arena.Memory } {
-    let (path, err) = classpath.FindStdlib()
-    if !err.is_nil() {
-        t.report().skip("${harness.text_of(err)}")
-    }
-    let jar = archive.Archive.open(path.view()) catch { e => {
-        t.report().fatal("${harness.text_of(archive.message_of(e))}")
-        return
-    } }
+    let path = stdlib_path(t)
+    let jar = archive.Archive.open(path.view()) catch { e => return t.report().fatal("the library can't be opened: ${harness.text_of(archive.message_of(e))}") }
     defer { jar.close() }
-    let classes = 0i64
-    let methods = 0i64
-    let insns = 0i64
-    let unsupported = 0i64
-    let parts = 0i64
+    let counts = Counts {}
     for entry in jar.directory.entries {
         let name = jar.directory.name(entry)
-        if !name.ends_with(".class") {
-            continue
-        }
-        let read = jar.read(entry) catch { e => {
-            t.report().fatal("${harness.text_of(archive.message_of(e))}")
-            continue
-        } }
-        let data = archive.heap_bytes(read)
-        let class = class_of(t, std.text.from_utf8_lossy(name), data)
-        classes += 1
-        for mi in class.methods.view() {
-            if mi.access & 1280 != 0 {
-                // native
-                continue
-            }
-            let what = "${class.name.to_str()}.${mi.name.to_str()}${mi.descriptor.to_str()}"
-            let (m, err) = classfile.ReadMethod(data, mi.name, mi.descriptor)
-            if !err.is_nil() {
-                t.report().fatal("$what: ${harness.text_of(err)}")
-            }
-            if class.kotlin is .Some(kotlin) && kotlin.get().kind == 5 {
-                parts += 1
-                let facade = kotlin.get().extra_string
-                if !m.Facade().eq(facade) || facade.len() == 0 {
-                    t.report().error("$what: facade ${display.quote(m.Facade().to_str())}, want ${display.quote(facade.to_str())}")
-                }
-            }
-            methods += 1
-            let read = try m.instructions()
-            if read is .Err(e) && e.kind == .Unsupported {
-                unsupported += 1
-                continue
-            }
-            let (r#is, err) = m.Decode()
-            if !err.is_nil() {
-                t.report().fatal("$what: ${harness.text_of(err)}")
-            }
-            insns += r#is.len()
-            let at = arena.Table.new<i64, bool>()
-            let end = 0i64
-            let items = r#is
-            for index in 0i64..items.len() {
-                let r#in = items.at(index)
-                if r#in.Off != end {
-                    t.report().fatal("$what: instruction at ${r#in.Off}, want ${end}")
-                }
-                at.set(r#in.Off, true)
-                end += r#in.Len
-            }
-            if end != m.Code().len() {
-                t.report().fatal("$what: instructions end at ${end}, code at ${m.Code().view().len()}")
-            }
-            let items = r#is
-            for index in 0i64..items.len() {
-                let r#in = items.at(index)
-                let targets = r#in.Targets
-                if r#in.Target != 0 || r#in.Op == 167 {
-                    targets.push(r#in.Target)
-                }
-                for index in 0i64..targets.len() {
-                    let tg = targets.at(index)
-                    if !at.get(tg) {
-                        t.report().fatal("$what: branch at ${r#in.Off} to ${tg}, not an instruction")
-                    }
-                    if m.Frames().get(tg).is_nil() {
-                        t.report().fatal("$what: branch at ${r#in.Off} to ${tg}, which has no frame")
-                    }
-                }
-            }
-            let walk = m.Frames().walk()
-            while walk.next() is .Some((off, fr)) {
-                if !at.get(off) {
-                    t.report().fatal("$what: frame at ${off}, not an instruction")
-                }
-                if fr.Locals().len() > m.MaxLocals() {
-                    t.report().fatal("$what: frame at ${off} has ${fr.Locals().len()} locals, max ${m.MaxLocals()}")
-                }
-            }
-            let items = m.Handlers()
-            for index in 0i64..items.len() {
-                let h = items.at(index)
-                if m.Frames().get(h.Handler).is_nil() {
-                    t.report().fatal("$what: handler at ${h.Handler} has no frame")
-                }
-            }
+        if !name.ends_with(".class") { continue }
+        let file = harness.entry_data(t, jar, arena.Bytes.of(name))
+        let class = class_of(t, std.text.from_utf8_lossy(name), file)
+        counts.classes += 1
+        for m in class.methods.view() { if m.access & (jvm.ACC_ABSTRACT | jvm.ACC_NATIVE) == 0 { read_body(t, mut counts, class, file, m) } }
+    }
+    t.report().note("${counts.classes} classes, ${counts.methods} methods (${counts.in_parts} in multifile parts), ${counts.instructions} instructions; ${counts.unsupported} methods use jsr, invokedynamic or dynamic constants")
+    if counts.classes < 500 || counts.methods < 10000 { t.report().error("only ${counts.classes} classes and ${counts.methods} methods") }
+}
+
+priv fn read_body(t: harness.Test, mut counts: Counts, class: library.JavaClass, file: arena.Row<u8>, member: library.JavaMember) needs { arena.Memory } {
+    let what = "${class.name.to_str()}.${member.name.to_str()}${member.descriptor.to_str()}"
+    let m = method_of(t, file, member.name.to_str(), member.descriptor.to_str())
+    if class.kotlin is .Some(kotlin) && kotlin.get().kind == 5 {
+        counts.in_parts += 1
+        let facade = kotlin.get().extra_string
+        if facade.is_empty() || !m.Facade().eq(facade) { t.report().error("$what: the facade is ${m.Facade().to_str()}, want ${facade.to_str()}") }
+    }
+    counts.methods += 1
+    let read = try m.instructions()
+    if read is .Err(e) && e.kind == .Unsupported {
+        counts.unsupported += 1
+        return
+    }
+    check_body(t, what, m, mut counts)
+}
+
+/// Checks where the instructions of a method are, and where its branches, handlers and frames point.
+priv fn check_body(t: harness.Test, what: str, m: classfile.MethodPtr, mut counts: Counts) needs { arena.Memory } {
+    let instructions = instructions_of(t, what, m)
+    counts.instructions += instructions.len()
+    let starts: Set<i64> = Set.new()
+    let end = 0i64
+    for i in instructions.view() {
+        if i.Off != end { t.report().fatal("$what: an instruction at ${i.Off}, want one at $end") }
+        starts.insert(i.Off)
+        end += i.Len
+    }
+    if end != m.Code().len() { t.report().fatal("$what: the instructions end at $end, the code at ${m.Code().len()}") }
+    for i in instructions.view() {
+        let targets = i.Targets.view().to_vec()
+        if i.Target != 0 || i.Op == jvm.GOTO { targets.push(i.Target) }
+        for target in targets {
+            if !starts.contains(target) { t.report().fatal("$what: the branch at ${i.Off} goes to $target, not to an instruction") }
+            if m.Frames().get(target).is_nil() { t.report().fatal("$what: the branch at ${i.Off} goes to $target, which has no frame") }
         }
     }
-    t.report().note("${classes} classes, ${methods} methods (${parts} in multifile parts), ${insns} instructions; ${unsupported} methods use jsr, invokedynamic or dynamic constants")
-    if classes < 500 || methods < 10000 {
-        t.report().error("only ${classes} classes and ${methods} methods")
+    let walk = m.Frames().walk()
+    while walk.next() is .Some((at, frame)) {
+        if !starts.contains(at) { t.report().fatal("$what: a frame at $at, not at an instruction") }
+        if frame.Locals().len() > m.MaxLocals() { t.report().fatal("$what: the frame at $at has ${frame.Locals().len()} locals, more than ${m.MaxLocals()}") }
+    }
+    for h in m.Handlers().view() { if m.Frames().get(h.Handler).is_nil() { t.report().fatal("$what: the handler at ${h.Handler} has no frame") } }
+}
+
+/// The code, the handlers and the frames of two functions of the library. `use` closes a resource in a `finally` block.
+pub fn TestReadMethod(t: harness.Test) needs { arena.Memory } {
+    let path = stdlib_path(t)
+    let jar = archive.Archive.open(path.view()) catch { e => return t.report().fatal("the library can't be opened: ${harness.text_of(archive.message_of(e))}") }
+    defer { jar.close() }
+    let m = method_of(t, harness.entry_data(t, jar, arena.text("kotlin/text/StringsKt__StringsKt.class")), "isNotEmpty", "(Ljava/lang/CharSequence;)Z")
+    if !m.Facade().is("kotlin/text/StringsKt") || m.Access() & jvm.ACC_PRIVATE == 0 { t.report().error("isNotEmpty: the facade is ${m.Facade().to_str()}, the access ${m.Access()}") }
+    let read = std.text.join([shown(i) for i in instructions_of(t, "isNotEmpty", m).view()], ",")
+    let wanted = "aload,ldc <this>,kotlin/jvm/internal/Intrinsics.checkNotNullParameter,aload,java/lang/CharSequence.length,jump,const,jump,const,ireturn"
+    if read != wanted { t.report().error("isNotEmpty: the instructions are\n$read\nwant\n$wanted") }
+    // Where the two branches meet, an int is on the stack.
+    let frame = m.Frames().get(20)
+    if m.Frames().len() != 2 || frame.is_nil() || frame.Stack().len() != 1 || frame.Stack().at(0).Tag() != 1 { t.report().error("isNotEmpty: the frames are wrong") }
+    let m = method_of(t, harness.entry_data(t, jar, arena.text("kotlin/io/CloseableKt.class")), "use", "(Ljava/io/Closeable;Lkotlin/jvm/functions/Function1;)Ljava/lang/Object;")
+    let handlers = m.Handlers()
+    if handlers.len() != 4 || !handlers.at(0).Catch.is("java/lang/Throwable") || !handlers.at(1).Catch.is_empty() { return t.report().error("use: the handlers are wrong") }
+    let frame = m.Frames().get(handlers.at(0).Handler)
+    if frame.is_nil() || frame.Stack().len() != 1 || !frame.Stack().at(0).Class().is("java/lang/Throwable") || frame.Locals().len() != 3 || frame.Locals().at(2).Tag() != 5 {
+        t.report().error("use: the frame of the handler is wrong")
     }
 }
 
-// TestReadMethod checks the code, handlers and frames of use(), which
-// closes a resource in a finally block.
-@overflow(wrap)
-pub fn TestReadMethod(t: harness.Test) needs { arena.Memory } {
-    let (jar, err) = classpath.FindStdlib()
-    if !err.is_nil() {
-        t.report().skip("${harness.text_of(err)}")
+priv fn shown(i: classfile.Insn) -> str needs { arena.Memory } {
+    match i.Op {
+        jvm.ALOAD => "aload"
+        jvm.LDC => "ldc ${i.Str.to_str()}"
+        jvm.INVOKESTATIC | jvm.INVOKEINTERFACE => "${i.Owner.to_str()}.${i.Name.to_str()}"
+        jvm.IFLE | jvm.GOTO => "jump"
+        jvm.IRETURN => "ireturn"
+        _ => "const"
     }
-    let (t1_, t2_) = classpath.Open(arena.Bytes {}, arena.Row.of<arena.Bytes>([jar]), arena.Row<arena.Bytes> {})
-    let cp = t1_
-    err = t2_
-    if !err.is_nil() {
-        t.report().fatal("${harness.text_of(err)}")
-    }
-    defer { let _ = cp.close() }
-    let (t4_, t5_) = cp.Bytes(arena.text("kotlin/text/StringsKt__StringsKt"))
-    let data = t4_
-    err = t5_
-    if !err.is_nil() {
-        t.report().fatal("${harness.text_of(err)}")
-    }
-    let (t6_, t7_) = classfile.ReadMethod(data, arena.text("isNotEmpty"), arena.text("(Ljava/lang/CharSequence;)Z"))
-    let m = t6_
-    err = t7_
-    if !err.is_nil() {
-        t.report().fatal("${harness.text_of(err)}")
-    }
-    if !m.Facade().is("kotlin/text/StringsKt") || (m.Access() & 2) == 0 {
-        t.report().error("facade ${display.quote(m.Facade().to_str())}, access 0x${std.text.fmt_hex_u64(m.Access().to_u64(), 1)}")
-    }
-    let (t8_, t9_) = m.Decode()
-    let r#is = t8_
-    err = t9_
-    if !err.is_nil() {
-        t.report().fatal("${harness.text_of(err)}")
-    }
-    let ops: arena.Row<arena.Bytes> = arena.Row<arena.Bytes> {}
-    let items = r#is
-    for index in 0i64..items.len() {
-        let r#in = items.at(index)
-        match r#in.Op {
-            25 => {
-                ops.push(arena.text("aload"))
-            }
-            18 => {
-                ops.push(arena.text("ldc ").concat(r#in.Str))
-            }
-            184 | 185 => {
-                ops.push(r#in.Owner.concat(arena.text(".")).concat(r#in.Name))
-            }
-            158 | 167 => {
-                ops.push(arena.text("jump"))
-            }
-            172 => {
-                ops.push(arena.text("ireturn"))
-            }
-            _ => {
-                ops.push(arena.text("const"))
-            }
-        }
-    }
-    let want = arena.text("aload,ldc <this>,kotlin/jvm/internal/Intrinsics.checkNotNullParameter,aload,java/lang/CharSequence.length,jump,const,jump,const,ireturn")
-    let got = arena.Bytes.join(ops, arena.text(","))
-    if !got.eq(want) {
-        t.report().error("instructions:\n${got.to_str()}\nwant:\n${want.to_str()}")
-    }
-    if m.Frames().len() != 2 || m.Frames().get(20).is_nil() || m.Frames().get(20).Stack().len() != 1 || m.Frames().get(20).Stack().at(0).Tag() != 1 {
-        t.report().error("frames is wrong")
-    }
-    let (t12_, t13_) = cp.Bytes(arena.text("kotlin/io/CloseableKt"))
-    data = t12_
-    err = t13_
-    if !err.is_nil() {
-        t.report().fatal("${harness.text_of(err)}")
-    }
-    let (t14_, t15_) = classfile.ReadMethod(data, arena.text("use"), arena.text("(Ljava/io/Closeable;Lkotlin/jvm/functions/Function1;)Ljava/lang/Object;"))
-    m = t14_
-    err = t15_
-    if !err.is_nil() {
-        t.report().fatal("${harness.text_of(err)}")
-    }
-    if m.Handlers().len() != 4 || !m.Handlers().at(0).Catch.is("java/lang/Throwable") || !m.Handlers().at(1).Catch.is_empty() {
-        t.report().error("handlers is wrong")
-    }
-    let h = m.Frames().get(m.Handlers().at(0).Handler)
-    if h.is_nil() || h.Stack().len() != 1 || !h.Stack().at(0).Class().is("java/lang/Throwable") || h.Locals().len() != 3 || h.Locals().at(2).Tag() != 5 {
-        t.report().error("handler frame is wrong")
-    }
+}
+
+/// A method of a class file. Ends the test without it.
+priv fn method_of(t: harness.Test, file: arena.Row<u8>, name: str, descriptor: str) -> classfile.MethodPtr needs { arena.Memory } {
+    must(t, name, try { classfile.read_method(classfile.method_reader(file.view())?, name, descriptor)? }, classfile.MethodPtr {})
+}
+
+priv fn instructions_of(t: harness.Test, what: str, m: classfile.MethodPtr) -> arena.Row<classfile.Insn> needs { arena.Memory } {
+    must(t, what, try { m.records(m.instructions()?) }, arena.Row<classfile.Insn> {})
 }

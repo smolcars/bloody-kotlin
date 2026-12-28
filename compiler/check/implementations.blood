@@ -1,0 +1,249 @@
+/// Finds what implements an abstract member of a supertype.
+namespace check
+
+const JVM_STATIC: u16 = 0x0008
+const JVM_FINAL: u16 = 0x0010
+const JVM_ABSTRACT: u16 = 0x0400
+
+/// Whether `class`, whose type is `this`, has an implementation of the abstract method `f`.
+pub fn CheckerPtr.implemented(c: check.CheckerPtr, class: types.ClassSymPtr, this: types.Type, f: types.FunSymPtr) -> bool needs { rt.Go } {
+    // Kotlin's CharSequence has the property `length`.
+    if !f.Owner().is_nil() && f.Owner().Name().is("java/lang/CharSequence") && f.Name().is("length") {
+        let length = c.userProp1(class, rt.text("length"), false, true)
+        if !length.is_nil() && !length.Abstract() { return true }
+    }
+    !c.implementation(class, this, f).is_nil()
+}
+
+/// The method that `class` inherits or declares for the abstract method `f`, or nil.
+pub fn CheckerPtr.implementation(c: check.CheckerPtr, class: types.ClassSymPtr, this: types.Type, f: types.FunSymPtr) -> types.FunSymPtr needs { rt.Go } {
+    let owner = f.Owner()
+    let found = types.FunSymPtr {}
+    class.Supertypes({ s =>
+        // `f` itself overrides the members of the classes above it, as an abstract toString() that of Any.
+        if s != owner && (owner.Interface() || !owner.IsSubclassOf(s)) { found = c.implementation_in(s, this, f) }
+        found.is_nil()
+    })
+    found
+}
+
+priv fn CheckerPtr.implementation_in(c: check.CheckerPtr, s: types.ClassSymPtr, this: types.Type, f: types.FunSymPtr) -> types.FunSymPtr needs { rt.Go } {
+    let owner = f.Owner()
+    let of_char_sequence = !owner.is_nil() && owner.Name().is("java/lang/CharSequence")
+    let has_other_name = of_char_sequence && (f.Name().is("charAt") || f.Name().is("length"))
+    // Kotlin's CharSequence has get(index) for charAt(index).
+    let name = if of_char_sequence && f.Name().is("charAt") { rt.text("get") } else { f.Name() }
+    let functions = check.methodsNamed(s, f)
+    if !name.eq(f.Name()) { functions = functions.duplicate().push_all(s.Methods().get(name)) }
+    let found = types.FunSymPtr {}
+    for i in 0..functions.len() {
+        let other = functions.at(i)
+        let (declared, is_declared) = syntax.FunDeclPtr.narrow(other.Decl())
+        // A Kotlin charAt() isn't one of a CharSequence.
+        if is_declared && has_other_name && other.Name().eq(f.Name()) { continue }
+        // The call that a superclass has generated of a body that `f` overrides doesn't implement `f`.
+        let is_usable = !other.Abstract() && may_implement(s, owner) && !check.notInherited(other, this.C) && !check.overriddenBody(other.Decl(), owner)
+        let is_for_lambda = is_declared && declared.SAMOverride() == f
+        if is_usable && c.sameParams(this, other, f) || is_for_lambda { found = other }
+    }
+    if !found.is_nil() || f.Ext() || !check.isJavaClass(owner) || f.Params().len() == 0 { return found }
+    // A Java method overrides a Kotlin extension function, with the receiver as its first parameter. So an override of the
+    // extension implements it too.
+    let extensions = s.ExtMethods().get(name)
+    for i in 0..extensions.len() {
+        let other = extensions.at(i)
+        if other.Abstract() || other.Params().len() + 1 != f.Params().len() || !may_implement(s, owner) || check.notInherited(other, this.C) { continue }
+        if c.sameParams(this, as_java_method(other), f) { found = other }
+    }
+    found
+}
+
+/// Whether a method of `s` can implement one of `owner`: that of an interface only if it extends `owner`.
+priv fn may_implement(s: types.ClassSymPtr, owner: types.ClassSymPtr) -> bool needs { rt.Go } {
+    !s.Interface() || s.IsSubclassOf(owner)
+}
+
+/// An extension function as Java sees it, with the receiver as its first parameter.
+priv fn as_java_method(f: types.FunSymPtr) -> types.FunSymPtr needs { rt.Go } {
+    let method = types.FunSymPtr.new_(f.get_())
+    method.set_Ext(false)
+    method.set_Recv(types.Type {})
+    let receiver = types.VarSymPtr.new_(types.VarSym { Name: rt.text("<this>"), Type: f.Recv(), Kind: types.Param })
+    method.set_Params(rt.slice_of<types.VarSymPtr>([receiver]).push_all(f.Params()))
+    method
+}
+
+/// The methods or extension functions of `s` with the name of `f`.
+pub fn methodsNamed(s: types.ClassSymPtr, f: types.FunSymPtr) -> rt.Slice<types.FunSymPtr> needs { rt.Go } {
+    if f.Ext() { s.ExtMethods().get(f.Name()) } else { s.Methods().get(f.Name()) }
+}
+
+/// The method with a body of the nearest superclass that has one like `f`, or nil.
+fn CheckerPtr.superImpl(c: check.CheckerPtr, class: types.ClassSymPtr, this: types.Type, f: types.FunSymPtr) -> types.FunSymPtr needs { rt.Go } {
+    let s = class.Super()
+    while !s.is_nil() {
+        s.Ensure()
+        let functions = check.methodsNamed(s, f)
+        for i in 0..functions.len() {
+            let other = functions.at(i)
+            if other.Owner() == s && !other.Static() && !other.Abstract() && !check.notInherited(other, class) && c.sameParams(this, other, f) { return other }
+        }
+        s = s.Super()
+    }
+    types.FunSymPtr {}
+}
+
+/// Whether a superclass has the JVM method `method`, a name and descriptor, with a body. Java's may return a subclass, for a method of
+/// `owner`.
+fn concreteInSuper(class: types.ClassSymPtr, owner: types.ClassSymPtr, method: rt.Str) -> bool needs { rt.Go } {
+    let start = classfile.DescStart(method)
+    let end = if start < 0 { method.len() } else { start + classfile.ParamsEnd(method.from(start)) + 1 }
+    let parameters = method.sub(0, end)
+    let returns_object = rt.Str.has_prefix(method.from(end), rt.text("L"))
+    let s = class.Super()
+    while !s.is_nil() {
+        s.Ensure()
+        let (access, is_known) = s.JVMMethods().get2(method)
+        if is_known && access & JVM_ABSTRACT == 0 { return true }
+        if returns_object && !owner.is_nil() && s.Java().is_nil() && !s.FromKotlin() && s.IsSubclassOf(owner) && has_covariant_method(s, parameters) { return true }
+        s = s.Super()
+    }
+    false
+}
+
+/// Whether the Java class has a method with a body, this name and these parameters that returns an object.
+priv fn has_covariant_method(class: types.ClassSymPtr, parameters: rt.Str) -> bool needs { rt.Go } {
+    let methods = class.JVMMethods()
+    let entry = methods.first()
+    while entry >= 0 {
+        let (returned, is_same) = rt.Str.cut_prefix(methods.key_at(entry), parameters)
+        if is_same && methods.value_at(entry) & (JVM_ABSTRACT | JVM_STATIC) == 0 && (returned.at(0) == 'L' || returned.at(0) == '[') { return true }
+        entry = methods.next(entry)
+    }
+    false
+}
+
+/// Whether `f` is a method of java.lang.Number that Kotlin has under another name, as `intValue`.
+fn numberJavaName(s: types.ClassSymPtr, f: types.FunSymPtr) -> bool needs { rt.Go } {
+    s.Name().is("java/lang/Number") && f.Params().len() == 0 && library.is_java_conversion(f.Name().raw())
+}
+
+/// Whether a library's superclass below java.lang.Number, `s`, implements its method `f`. Number's own `byteValue()` doesn't count: a
+/// subclass of AtomicInteger has to implement toByte().
+fn numberImplemented(class: types.ClassSymPtr, s: types.ClassSymPtr, f: types.FunSymPtr) -> bool needs { rt.Go } {
+    if !s.Name().is("java/lang/Number") || f.JVMName().is_empty() { return false }
+    let method = f.JVMName().concat(types.FunDesc(f))
+    let superclass = class.Super()
+    while !superclass.is_nil() && superclass != s {
+        if superclass.External() {
+            superclass.Ensure()
+            let (access, is_known) = superclass.JVMMethods().get2(method)
+            if is_known { return access & JVM_ABSTRACT == 0 }
+        }
+        superclass = superclass.Super()
+    }
+    false
+}
+
+/// Whether a superclass from a Java source implements `f`, a Kotlin method of the program, with one that has its JVM signature.
+pub fn CheckerPtr.javaImplements(c: check.CheckerPtr, class: types.ClassSymPtr, f: types.FunSymPtr) -> bool needs { rt.Go } {
+    if f.Owner().is_nil() || f.Owner().External() { return false }
+    let signature = f.JVM().concat(check.memberDesc(f))
+    let s = class.Super()
+    while !s.is_nil() {
+        if c.u().ext().javaSource(s) && s.IsSubclassOf(f.Owner()) {
+            let is_implemented = s.Methods().get(f.JVM()).any_match({ other =>
+                !other.Abstract() && !other.Static() && other.JVM().concat(check.jvmDesc(other)).eq(signature) && !check.atomicParams(other, f)
+            })
+            if is_implemented { return true }
+        }
+        s = s.Super()
+    }
+    false
+}
+
+/// Whether a Java supertype below its owner overrides the Java method `f`: by the JVM's parameters, whatever Kotlin sees in the types.
+fn javaOverridden(class: types.ClassSymPtr, f: types.FunSymPtr) -> bool needs { rt.Go } {
+    if f.Owner().is_nil() || !check.javaClass(f.Owner()) { return false }
+    let signature = jvm_name_and_parameters(f)
+    if signature.is_empty() { return false }
+    let found = false
+    class.Supertypes({ s =>
+        if s != f.Owner() && check.javaClass(s) && s.IsSubclassOf(f.Owner()) {
+            found = s.Methods().get(f.Name()).any_match({ other => other.Owner() == s && !other.Static() && other != f && jvm_name_and_parameters(other).eq(signature) })
+        }
+        !found
+    })
+    found
+}
+
+/// The name of a method and its parameters in its descriptor.
+priv fn jvm_name_and_parameters(f: types.FunSymPtr) -> rt.Str needs { rt.Go } {
+    let descriptor = check.jvmDesc(f)
+    let end = classfile.ParamsEnd(descriptor)
+    if end < 0 { rt.Str.empty() } else { f.JVM().concat(descriptor.sub(0, end + 1)) }
+}
+
+/// Whether an accessor of a Kotlin property implements the abstract method `f` of the Java class `s`, by its name and number of
+/// parameters. With `abstract` an abstract one counts too. An own property of `class` only counts if it overrides one.
+pub fn kotlinAccessorImplements(class: types.ClassSymPtr, s: types.ClassSymPtr, f: types.FunSymPtr, abstract: bool) -> bool needs { rt.Go } {
+    let name = f.JVM()
+    if !name.has_prefix(rt.text("get")) && !name.has_prefix(rt.text("is")) && !name.has_prefix(rt.text("set")) { return false }
+    let found = false
+    class.Supertypes({ t =>
+        found = t != s && has_accessor_like(class, t, f, abstract)
+        !found
+    })
+    found
+}
+
+priv fn has_accessor_like(class: types.ClassSymPtr, s: types.ClassSymPtr, f: types.FunSymPtr, abstract: bool) -> bool needs { rt.Go } {
+    if s.External() { return !s.KotlinName().is_empty() && has_library_accessor_like(s, f, abstract) }
+    has_property_accessor_like(class, s, f, abstract) || has_extension_accessor_like(class, s, f, abstract)
+}
+
+priv fn has_property_accessor_like(class: types.ClassSymPtr, s: types.ClassSymPtr, f: types.FunSymPtr, abstract: bool) -> bool needs { rt.Go } {
+    let arity = f.Params().len()
+    s.Props().any_match({ p =>
+        let is_usable = (abstract || !p.Abstract()) && (s != class || overrides_property_named(class, p.Name()))
+        let is_getter = p.Contexts().len() == arity && types.GetterJVM(p).eq(f.JVM())
+        let is_setter = p.Mutable() && !p.SetterPrivate() && p.Contexts().len() + 1 == arity && types.SetterJVM(p).eq(f.JVM())
+        is_usable && (is_getter || is_setter)
+    })
+}
+
+priv fn has_extension_accessor_like(class: types.ClassSymPtr, s: types.ClassSymPtr, f: types.FunSymPtr, abstract: bool) -> bool needs { rt.Go } {
+    let properties = s.ExtProps()
+    let entry = properties.first()
+    while entry >= 0 {
+        if s != class || overrides_property_named(class, properties.key_at(entry)) {
+            if properties.value_at(entry).any_match({ getter => is_accessor_like(getter, f, abstract) || is_accessor_like(getter.ExtSetter(), f, abstract) }) { return true }
+        }
+        entry = properties.next(entry)
+    }
+    false
+}
+
+priv fn has_library_accessor_like(s: types.ClassSymPtr, f: types.FunSymPtr, abstract: bool) -> bool needs { rt.Go } {
+    let properties = s.KProps()
+    let entry = properties.first()
+    while entry >= 0 {
+        let p = properties.value_at(entry)
+        if is_accessor_like(p.Getter(), f, abstract) || is_accessor_like(p.Setter(), f, abstract) { return true }
+        entry = properties.next(entry)
+    }
+    false
+}
+
+priv fn is_accessor_like(accessor: types.FunSymPtr, f: types.FunSymPtr, abstract: bool) -> bool needs { rt.Go } {
+    !accessor.is_nil() && (abstract || !accessor.Abstract()) && !accessor.Static() && accessor.JVM().eq(f.JVM()) && check.jvmArity(accessor) == f.Params().len()
+}
+
+priv fn overrides_property_named(class: types.ClassSymPtr, name: rt.Str) -> bool needs { rt.Go } {
+    let found = false
+    class.Supertypes({ s =>
+        found = s != class && (!s.Prop(name).is_nil() || s.ExtProps().get(name).len() > 0 || !s.KProps().get(name).is_nil())
+        !found
+    })
+    found
+}

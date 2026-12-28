@@ -14,6 +14,7 @@ ROOT = REPO / "compiler"
 SCALARS = {"bool": 1, "u8": 1, "i8": 1, "u16": 2, "i16": 2, "u32": 4, "i32": 4, "f32": 4, "u64": 8, "i64": 8, "f64": 8, "char": 4}
 # Size and alignment.
 REFERENCES = {"rt.Str": (8, 8), "rt.Func": (8, 8), "rt.Iface": (16, 8), "rt.Slice": (16, 8)}
+ENUM = re.compile(r"^(?:pub |priv )?enum (\w+) \{(.*?)\}$", re.M | re.S)
 STRUCT = re.compile(r"^(?:pub |priv )?struct (\w+)(<[^>\n]*>)? \{(?:([^\n]*)\}$|\n(.*?)^\})", re.M | re.S)
 
 SYNTAX = "github.com/barteo/kotlin-compiler-go/internal/syntax"
@@ -41,12 +42,13 @@ def split(text):
 
 class Layouts:
     def __init__(self):
-        self.structs, self.parameters = {}, {}
+        self.structs, self.parameters, self.enums = {}, {}, {}
         self.sources = [p.read_text() for top in (REPO / "rt", ROOT) for p in sorted(top.rglob("*.blood"))]
         for text in self.sources:
             package = re.search(r"^namespace ([\w.]+)", text, re.M)
-            for name in re.findall(r"^(?:pub |priv )?enum (\w+) \{\s*\w+(?:,\s*\w+)*,?\s*\}$", re.sub(r"//[^\n]*", "", text), re.M):
-                self.structs[f"{package[1].split('.')[-1]}.{name}"] = "tag: u8"
+            for name, body in ENUM.findall(re.sub(r"//[^\n]*", "", text)):
+                if re.fullmatch(r"[\w.,\s()]*", body):
+                    self.enums[f"{package[1].split('.')[-1]}.{name}"] = [split(values) for values in re.findall(r"\w+(?:\((.*?)\))?", body)]
             for name, parameters, line, body in STRUCT.findall(text):
                 name = f"{package[1].split('.')[-1] if package else ''}.{name}"
                 self.parameters[name] = [p.split(":")[0] for p in split(parameters[1:-1])]
@@ -67,8 +69,11 @@ class Layouts:
         if kind.startswith("("):
             return self.struct(split(kind[1:-1]), package)
         name = ".".join(f"{package}.{base}".split(".")[-2:])
+        if name in self.enums:  # a byte that says which, and then room for the values of each
+            size, align = map(max, zip((0, 1), *(self.struct(values, name.split(".")[0]) for values in self.enums[name])))
+            return self.struct(["u8", f"[u{8 * align}; {-(-size // align)}]"], package)
         if name not in self.structs:
-            raise KeyError(f"{name}: this test can only read structs and enums without values")
+            raise KeyError(f"{name}: this test can only read structs and enums")
         if (kind, package) not in self.layouts:
             if re.fullmatch(r"\s*(?:pub )?h: u32(?: = 0)?,?\s*", self.structs[name]):  # a handle
                 self.layouts[kind, package] = (4, 4)
@@ -145,6 +150,12 @@ class TypeTable:
 
 
 class LayoutTest(unittest.TestCase):
+    def test_enum_with_values(self):
+        """The most bytes and the strictest alignment can be those of different values."""
+        layouts = Layouts()
+        layouts.enums = {"a.Mixed": [[], ["u32", "u32", "u32"], ["u64"]], "a.Even": [["u32"], ["u32", "u32"]], "a.Bare": [[], []]}
+        self.assertEqual([layouts.of(name, "a") for name in ("Mixed", "Even", "Bare")], [(24, 8), (12, 4), (1, 1)])
+
     def test_fields_used_as_handles(self):
         """A handle counts in steps of 8 bytes, so a field that code makes one of has to start at a multiple of 8."""
         layouts = Layouts()

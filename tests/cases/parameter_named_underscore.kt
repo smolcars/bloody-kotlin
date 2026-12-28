@@ -1,5 +1,5 @@
 // A parameter named `_` in backticks has a name, but for one of a `catch`. One without backticks has none.
-// The type arguments of `Unit` make the compiler read this file with its second parser, and the other one with its first.
+// The old parser couldn't read the type arguments of `Unit`.
 fun beside(`_`: Int) {
     val lambda = { `_`: Int -> `_` }
     val function = fun(`_`: Int) = `_`

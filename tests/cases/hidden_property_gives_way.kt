@@ -1,5 +1,6 @@
 // A property that is deprecated with level HIDDEN is no candidate: an extension, a property of an outer class or
-// object, or a top-level one is, for each kind of receiver.
+// object, a top-level one or the field of a Java superclass is, for each kind of receiver.
+// FILE: Main.kt
 val top = "top"
 var changed = "changed"
 val A.ext: String get() = "extension"
@@ -28,6 +29,14 @@ class Outer {
 open class Base { open val same: String get() = "base" }
 class Sub : Base() { override val same: String get() = "sub" }
 
+open class Counted : Counter() {
+    @Deprecated("", level = DeprecationLevel.HIDDEN) var count: Int
+        get() = 42
+        set(value) {}
+    fun added(): Int { count += 1; return count + this.count }
+}
+class Again : Counted() { fun more() = count + 1 }
+
 fun main() {
     println(A().own())
     println(B().simple() + changed)
@@ -39,4 +48,10 @@ fun main() {
     println(a.ext.uppercase() + a.apply { println(ext.length) }.ext)
     println(a::ext.get() + (A::ext)(a))
     println(Sub().same)
+    println("${Counted().added()} ${Again().more()} ${Counted().count}")
+}
+
+// FILE: Counter.java
+public class Counter {
+    public int count = 0;
 }

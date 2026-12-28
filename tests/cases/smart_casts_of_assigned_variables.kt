@@ -88,7 +88,10 @@ fun assignedByClassInRun(first: String?) { var s = first; if (s == null) return;
 fun requiredBesideLaterInRun(first: String?) { var s = first; myRequire(s != null, run { later { s = "nested" } }); println(s.length) }
 fun checkInSecondLater(first: String?) { var s = first?.trim(); later { s = "first" }; later { if (s != null) println(s.length) } }
 fun checkInSecondClass(first: String?) { var s = first?.trim(); class C { fun change() { s = "other" } }; class D { fun read() { if (s != null) println(s.length) } }; D().read(); C().change(); D().read() }
+fun checkBeforeLaterInLater(first: String?) { var s = first?.trim(); later { if (s != null) { later { s = "inner" }; println(s.length) } } }
+fun checkAfterLaterInTry(first: String?) { var s = first; try { later { s = "try" } } catch (e: Exception) { println("caught") }; if (s != null) println(s.length) }
 fun main() {
+    for (s in listOf(null, " a")) { checkBeforeLaterInLater(s); checkAfterLaterInTry(s) }
     for (s in listOf(null, " a")) { assignedByClassInRun(s); checkInSecondLater(s); checkInSecondClass(s) }
     requiredBesideLaterInRun("a")
     for (s in listOf(null, " a")) { checkInOmittedType(s); checkAfterChangeInInner(s); checkAfterConstructor(s); initializedInObject(s); assignedItself(s); assignedBeforeReturn(s, true); assignedBeforeReturn(s, false) }

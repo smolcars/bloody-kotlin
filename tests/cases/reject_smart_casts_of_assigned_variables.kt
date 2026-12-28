@@ -188,4 +188,10 @@ fun requiredBesideInitializer(first: String?) { var s = first; myRequire(s != nu
     println(s.length) }
 fun checkInLaterAfterNull(first: String?) { var s = orNull(first ?: "a"); later { s = null }; later { if (s != null)
     println(s.length) } }
+fun checkInLaterOfNull(first: String?) { var s = orNull(first ?: "a"); s = null; later { s = "a" }; later { if (s != null)
+    println(s.length) } }
+fun checkInInitializerAfterNull(first: String?) { var s = orNull(first ?: "a"); later { s = null }; val o = object { init { if (s != null)
+    println(s.length) } } }
+fun requiredWithLaterInMessage(first: String?) { var s = first; require(s != null) { later { s = "a" }; "none" }
+    println(s.length) }
 fun main() {}

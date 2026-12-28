@@ -169,6 +169,7 @@ class B2 : JVar() { override var message: String? = "x" }
 class C1 : Exception() { val Message = "x" }
 // CASE: overrides of an exception's own function
 // NAMES:
+// OTHER COLUMNS: Main.kt:3:18 Main.kt:4:27
 open class N : Exception() { open fun getMessage() = 5 }
 class M1 : N() { fun getMessage() = 6 }
 class M2 : N() { override fun getMessage() = "x" }

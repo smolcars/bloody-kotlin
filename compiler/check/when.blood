@@ -22,7 +22,8 @@ priv struct CheckedWhen {
     subject: check.Narrow = check.Narrow {}
     /// It's a property that isn't stable (see `shadowKeyOf`), which smart casts made outside the `when` don't make null or not: see `whenNullType`.
     is_unstable: bool = false
-    coverage: check.CoveragePtr
+    /// What the branches so far cover
+    coverage: check.Coverage = check.Coverage {}
     /// What the failed conditions of the branches so far imply
     later: arena.Row<check.Narrow> = arena.Row<check.Narrow> {}
     /// What the code after the `when` learns if its `null` branch jumps: the subject isn't null, as `t` after `when (t?.tier) { A -> 1; null -> return }`.
@@ -30,7 +31,7 @@ priv struct CheckedWhen {
     /// No branch so far matches null.
     is_null_open: bool = true
     /// The subclasses of the subject's sealed class for which a branch jumps
-    excluded: check.Narrow = check.Narrow {}
+    excluded: arena.Row<types.ClassSymPtr> = arena.Row<types.ClassSymPtr> {}
     /// The type of the branches so far. `has_result` says whether it's one's.
     result: types.Type = types.NothingType
     has_result: bool = false
@@ -60,7 +61,7 @@ pub fn CheckerPtr.whenExpr(c: check.CheckerPtr, x: syntax.WhenPtr, want: types.T
     let outer_sink = c.sinkLambdas(!sink.is_nil() && c.branchArg())
     let w = CheckedWhen {
         x: x, is_value: valueUsed, expected: want, want: want, branch_want: want, is_dependent: is_dependent, sink: sink,
-        variables: c.watchedVars(arena.Row.of([x.as_node()])), coverage: check.CoveragePtr.new_(check.Coverage {}), pending: rt.Ptr.new<arena.Row<check.PendingBranch>>(arena.Row<check.PendingBranch> {}),
+        variables: c.watchedVars(arena.Row.of([x.as_node()])), pending: rt.Ptr.new<arena.Row<check.PendingBranch>>(arena.Row<check.PendingBranch> {}),
     }
     // As with `if`, a branch's generic call that can't be of the class of `want` is inferred from the join of the branches, completed without it.
     if is_direct && (is_hinted || x.Branches().any_match({ branch => c.contradictingBranch(branch.Body(), want) })) {
@@ -82,10 +83,11 @@ pub fn CheckerPtr.whenExpr(c: check.CheckerPtr, x: syntax.WhenPtr, want: types.T
     c.r#scope().set_narrows(c.r#scope().narrows().with_all(w.after_null))
     // As after an `if`, the variables that the branches assign have the join of their types.
     c.merge(w.exits)
-    if !w.excluded.not.is_nil() {
-        let before = c.r#scope().excluded(types.VarSymPtr {}, w.excluded.sym)
-        if !before.is_nil() { w.excluded.not.merge(before) }
-        c.r#scope().set_narrows(c.r#scope().narrows().with(w.excluded))
+    if w.excluded.len() > 0 {
+        let variable = w.subject.sym
+        let not = check.Coverage { classes: w.excluded }
+        if c.r#scope().excluded(types.VarSymPtr {}, variable) is .Some(before) { not.merge(before.get()) }
+        c.r#scope().set_narrows(c.r#scope().narrows().with(check.Narrow { sym: variable, t: w.subject_type, onlyNot: true, not: .Some(arena.Ref.new(not)) }))
     }
     c.set_lambdaSink(outer_sink)
     t
@@ -181,12 +183,13 @@ priv fn CheckerPtr.subject_not_null(c: check.CheckerPtr, w: CheckedWhen) -> aren
 priv struct BranchConditions {
     branch: syntax.WhenBranchPtr
     count: i64
-    /// What they cover. A guarded branch can fail when they hold: they cover nothing.
-    coverage: check.CoveragePtr
     if_true: arena.Row<check.Narrow> = arena.Row<check.Narrow> {}
     /// How many of them aren't true of null
     not_null: i64 = 0
 }
+
+/// Whether the branch can fail when its conditions hold, so that they cover nothing.
+priv fn BranchConditions.is_guarded(found: BranchConditions) -> bool needs { arena.Memory } { !found.branch.Guard().is_nil() }
 
 /// Checks a branch, or defers that. False if its type can't be joined with those before.
 priv fn CheckerPtr.check_branch_of_when(c: check.CheckerPtr, mut w: CheckedWhen, branch: syntax.WhenBranchPtr) -> bool needs { arena.Memory } {
@@ -195,7 +198,7 @@ priv fn CheckerPtr.check_branch_of_when(c: check.CheckerPtr, mut w: CheckedWhen,
     check.CheckerPtr.push(c)
     c.r#scope().set_narrows(w.later.duplicate())
     let known = w.later.len()
-    let found = BranchConditions { branch: branch, count: branch.Conds().len(), coverage: if is_guarded { check.CoveragePtr.new_(check.Coverage {}) } else { w.coverage } }
+    let found = BranchConditions { branch: branch, count: branch.Conds().len() }
     for i in 0..found.count { c.check_condition(mut w, mut found, check.condition_at(branch, i)) }
     if found.count != 1 {
         // None of several is true of null.
@@ -250,8 +253,7 @@ priv fn CheckerPtr.note_jumping_branch(c: check.CheckerPtr, mut w: CheckedWhen, 
     let variable = w.subject.sym
     let condition = check.condition_at(found.branch, 0)
     if variable.is_nil() || !w.subject.recv.is_nil() || check.isVar(variable) || !condition.Is() || !c.is_disjoint_branch(w.x, found.branch) { return }
-    if w.excluded.not.is_nil() { w.excluded = check.Narrow { sym: variable, t: t, onlyNot: true, not: check.CoveragePtr.new_(check.Coverage {}) } }
-    w.excluded.not.set_classes(w.excluded.not.classes().with(condition.Target_class()))
+    w.excluded.push(condition.Target_class())
 }
 
 priv fn CheckerPtr.check_condition(c: check.CheckerPtr, mut w: CheckedWhen, mut found: BranchConditions, condition: syntax.WhenCondPtr) needs { arena.Memory } {
@@ -293,15 +295,15 @@ priv fn CheckerPtr.check_is_condition(c: check.CheckerPtr, mut w: CheckedWhen, m
     condition.set_Target(target)
     c.whenIsCheck(w.x, condition, w.subject_type)
     if target.kind == .Invalid { return }
-    let coverage = found.coverage
     let is_class = target.kind == .Class
+    let is_guarded = found.is_guarded()
     if condition.Is() {
-        if is_class { coverage.set_classes(coverage.classes().with(target.class)) }
-        coverage.set_types(coverage.types().with(target))
+        if !is_guarded && is_class { w.coverage.classes.push(target.class) }
+        if !is_guarded { w.coverage.types.push(target) }
         // What the subject is in the branches after one that it isn't: null after `is Any`.
         let (t, is_narrowed) = c.notIsNarrowed(c.subject_here(w), w.subject_type, target)
         if is_narrowed { w.later = joined_narrows(w.later, if t.kind != .Null && t.kind != .Nothing { c.subject_as(w, t) } else { arena.Row.of([subject_narrow(w, t)]) }) }
-    } else if is_class && !target.is_nullable { coverage.set_not(coverage.not().with(target.class)) }
+    } else if is_class && !target.is_nullable && !is_guarded { w.coverage.not.push(target.class) }
     let is_nullable = types.MayBeNull(target)
     if found.count == 1 {
         let narrows = c.subject_as(w, c.isNarrowed(c.subject_here(w), target))
@@ -384,7 +386,7 @@ priv fn CheckerPtr.check_value_condition(c: check.CheckerPtr, mut w: CheckedWhen
     }
     c.csrAmbiguity(condition.X(), subject)
     c.compare_with_subject(w, condition, t)
-    check.CoveragePtr.add(found.coverage, condition.X())
+    if !found.is_guarded() { w.coverage.add(condition.X()) }
     if found.count == 1 && w.x.SubjVar().is_empty() {
         // `when (true) { c -> }` and `when (c) { true -> }` say what `c` does.
         let equality = syntax.BinaryPtr.new_(syntax.Binary { Op: syntax.EQ, X: w.x.Subject(), Y: condition.X() })
@@ -496,8 +498,8 @@ priv fn CheckerPtr.narrow_by_several(c: check.CheckerPtr, w: CheckedWhen, mut fo
             narrow.onlyNot = false
         }
     }
-    if c.sealed_others(here, found.branch) is .Some(others) { narrow.not = check.CoveragePtr.new_(check.Coverage { null: true, classes: others }) }
-    if !narrow.onlyNot || !narrow.not.is_nil() { found.if_true = joined_narrows(found.if_true, arena.Row.of([narrow])) }
+    if c.sealed_others(here, found.branch) is .Some(others) { narrow.not = .Some(arena.Ref.new(check.Coverage { null: true, classes: others })) }
+    if !narrow.onlyNot || narrow.not.is_some() { found.if_true = joined_narrows(found.if_true, arena.Row.of([narrow])) }
     if !narrow.onlyNot { found.if_true = joined_narrows(found.if_true, c.safeSubjectIs(w.x.Subject(), narrow.t)) }
 }
 
@@ -636,17 +638,16 @@ priv fn CheckerPtr.join_branch(c: check.CheckerPtr, mut w: CheckedWhen, body: sy
 
 /// Adds the values that the subject is known not to be to what the branches cover: `E.A` after `if (e == E.A) return`. Also those that a value that it holds the value of is
 /// known not to be (see `alias`), as in K2: those of `x` in `if (x == E.A) return; val y = x; when (y)`.
-priv fn CheckerPtr.cover_known(c: check.CheckerPtr, w: CheckedWhen) needs { arena.Memory } {
+priv fn CheckerPtr.cover_known(c: check.CheckerPtr, mut w: CheckedWhen) needs { arena.Memory } {
     let subject = w.subject
     let variable = if subject.recv.is_nil() { subject.sym } else { subject.recv }
-    let known = c.r#scope().excluded(subject.recv, subject.sym)
-    if !known.is_nil() && (variable.is_nil() || c.varUntouched(variable)) { w.coverage.merge(known) }
-    if variable.is_nil() || !c.varUntouched(variable) { return }
+    let is_untouched = !variable.is_nil() && c.varUntouched(variable)
+    if c.r#scope().excluded(subject.recv, subject.sym) is .Some(known) && (variable.is_nil() || is_untouched) { w.coverage.merge(known.get()) }
+    if !is_untouched { return }
     let same = c.sameAs().get(check.FlowKey { recv: subject.recv, sym: subject.sym })
     for i in 0..same.len() {
         let other = same.at(i)
-        let known = c.r#scope().excluded(other.recv, other.sym)
-        if !known.is_nil() && c.varUntouched(if other.recv.is_nil() { other.sym } else { other.recv }) { w.coverage.merge(known) }
+        if c.r#scope().excluded(other.recv, other.sym) is .Some(known) && c.varUntouched(if other.recv.is_nil() { other.sym } else { other.recv }) { w.coverage.merge(known.get()) }
     }
 }
 
@@ -664,7 +665,7 @@ priv fn CheckerPtr.finish_when(c: check.CheckerPtr, mut w: CheckedWhen, is_elsel
     let has_subject = !x.Subject().is_nil()
     let subject = w.subject_type
     if c.pclaRuns().len() > 0 && (w.is_value || c.pclaLambdaTail(x.as_node())) { c.pclaFailedBranches(x.P(), check.whenBodies(x)) }
-    if has_subject && x.SubjVar().is_empty() { c.cover_known(w) }
+    if has_subject && x.SubjVar().is_empty() { c.cover_known(mut w) }
     let has_else = x.Branches().any_match({ branch => branch.Else() && branch.Guard().is_nil() })
     // One without branches covers nothing, but any branch covers a sealed type without subclasses, as one whose library doesn't list its Java ones.
     let is_covered = has_subject && (x.Branches().len() > 0 || subject.kind == .Nothing) && c.covers(subject, w.coverage)

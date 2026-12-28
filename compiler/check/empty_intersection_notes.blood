@@ -1,0 +1,171 @@
+/// Finds type arguments that are inferred as an intersection that no value can have, `String & Int`, once a call is solved. `emptyIntersectionWarningAt` reports what is noted here.
+namespace check
+
+/// What two types say of the values that have both
+@derive(Copy, Eq)
+priv enum Exclusion {
+    /// There are none.
+    Certain
+    /// There may be none.
+    Possible
+}
+
+priv fn CheckerPtr.exclusion(c: check.CheckerPtr, a: types.Type, b: types.Type) -> Option<Exclusion> needs { arena.Memory } {
+    if a.HasVars() || b.HasVars() || a.kind == .Invalid || b.kind == .Invalid { return .None }
+    if c.emptyIntersection(a, b) { .Some(.Certain) } else if c.mayBeEmptyIntersection(a, b) { .Some(.Possible) } else { .None }
+}
+
+/// What any two of the types say.
+priv fn CheckerPtr.exclusion_among(c: check.CheckerPtr, parts: arena.Row<types.Type>) -> Option<Exclusion> needs { arena.Memory } {
+    let found: Option<Exclusion> = .None
+    for i in 0..parts.len() {
+        for j in i + 1..parts.len() {
+            if c.exclusion(parts.at(i), parts.at(j)) is .Some(exclusion) {
+                found = .Some(exclusion)
+                if exclusion == .Certain { return found }
+            }
+        }
+    }
+    found
+}
+
+/// Notes that the call `x` infers its type parameter `p` as the intersection of `parts`.
+priv fn CheckerPtr.note_empty(c: check.CheckerPtr, x: syntax.CallPtr, p: types.TypeParamSymPtr, parts: arena.Row<types.Type>, exclusion: Exclusion) needs { arena.Memory } {
+    if c.emptyInters().is_nil() { c.set_emptyInters(arena.Table.new<syntax.CallPtr, check.EmptyInter>()) }
+    c.emptyInters().set(x, check.EmptyInter { tp: p, comps: parts, possible: exclusion == .Possible })
+}
+
+/// Whether one of the types is `t`.
+priv fn has_type(ts: arena.Row<types.Type>, t: types.Type) -> bool needs { arena.Memory } { ts.any_match({ other => types.Type.same(other, t) }) }
+
+/// Notes the first of the type parameters `inferred` of the call `x` that is an empty intersection, once the call's `system` is solved: one that was inferred, or one of a variable's upper
+/// constraints and its declared bounds. `variables` has the variables of the type parameters. The last check of the call counts.
+pub fn CheckerPtr.noteEmptyIntersection(c: check.CheckerPtr, x: syntax.CallPtr, inferred: arena.Row<types.TypeParamSymPtr>, variables: arena.Table<types.TypeParamSymPtr, types.Arg>, system: check.SystemPtr) needs { arena.Memory } {
+    for p in inferred.view() {
+        let t = system.final(types.Subst_Apply(variables, types.ParamType(p)))
+        let v = system.varOf(variables.get(p).T)
+        if v.is_nil() { continue }
+        if c.note_lower_intersection(x, p, v) { return }
+        if t.kind == .Invalid { continue }
+        let lower = system.lowerIntersection(v, t)
+        // Without a constraint of its own, a variable is a captured star in K2, not the intersection of its bounds. What the inference in `infer` found has such constraints.
+        if !has_own_upper(v) && lower.kind == .Invalid && !(t.IsIntersection() && c.solution_of(v.v()).is_some()) { continue }
+        let parts = if lower.kind != .Invalid { lower.Param().Bounds() } else if t.IsIntersection() { t.Param().Bounds() } else { arena.Row.of<types.Type>([t]) }
+        if system.onlyUpper(v) {
+            // From upper constraints alone, a variable is the intersection of them with its declared bounds, which kotlinc lists first. The bounds that `t` isn't within were left out of it.
+            let bounds = arena.Row<types.Type> {}
+            for declared in p.Bounds().view() {
+                let bound = system.final(types.Subst_Apply(variables, declared))
+                if bound.kind != .Invalid && !bound.HasVars() && !c.subtype(t, bound) && !has_type(parts, bound) { bounds.push(bound) }
+            }
+            parts = bounds.with_all(parts)
+        }
+        if c.exclusion_among(parts) is .Some(exclusion) {
+            c.note_empty(x, p, parts, exclusion)
+            return
+        }
+    }
+    c.emptyInters().remove(x)
+}
+
+/// Whether the variable has an upper constraint that isn't a declared bound, its own or another variable's.
+priv fn has_own_upper(v: check.TvarPtr) -> bool needs { arena.Memory } { v.upper().any_match({ upper => !has_type(v.declUp(), upper) && !has_type(v.boundUp(), upper) }) }
+
+// Type arguments of an intersection's supertypes
+
+/// Notes, for each variable that is a type argument of `want`, the intersection of the type arguments that `supertypes` have there: those of the parts of an intersection that are of the class of
+/// `want`. K2 takes them so if all type parameters of the class are `out`: `IntRange & List<Double>` is an `Iterable<T>` for the T `Int & Double`.
+pub fn SystemPtr.noteInterArgs(system: check.SystemPtr, supertypes: arena.Row<types.Type>, want: types.Type) needs { arena.Memory } {
+    if want.args.is_nil() { return }
+    want.class.Ensure()
+    if want.class.TypeParams().any_match({ p => p.Var() != .Out }) { return }
+    for i in 0..want.args.Len() {
+        let v = system.varOf(want.args.Get(i).T)
+        if want.args.Get(i).variance != .Invariant || v.is_nil() || supertypes.any_match({ t => t.args.is_nil() || i >= t.args.Len() || t.args.Get(i).variance != .Invariant }) { continue }
+        let parts = arena.Row<types.Type> {}
+        for t in supertypes.view() { if !has_type(parts, t.args.Get(i).T) { parts.push(t.args.Get(i).T) } }
+        if parts.len() > 1 { v.set_interLow(v.interLow().with(parts)) }
+    }
+}
+
+/// Notes an intersection that `noteInterArgs` found for the variable `v` of `p`, if it is empty. Returns whether there is one.
+priv fn CheckerPtr.note_lower_intersection(c: check.CheckerPtr, x: syntax.CallPtr, p: types.TypeParamSymPtr, v: check.TvarPtr) -> bool needs { arena.Memory } {
+    let possible: Option<arena.Row<types.Type>> = .None
+    for parts in v.interLow().view() {
+        let .Some(exclusion) = c.exclusion_among(parts) else { continue }
+        if exclusion == .Certain {
+            c.note_empty(x, p, check.sortedTypes(parts), .Certain)
+            return true
+        }
+        if possible.is_none() { possible = .Some(parts) }
+    }
+    if possible is .Some(parts) { c.note_empty(x, p, check.sortedTypes(parts), .Possible) }
+    possible.is_some()
+}
+
+// Branches whose values aren't used
+
+/// A generic call in a branch, with the declared bounds of the type parameter that is its type
+@derive(Copy)
+priv struct BoundedCall {
+    x: syntax.CallPtr
+    p: types.TypeParamSymPtr
+    bounds: arena.Row<types.Type>
+}
+
+/// Calls whose value isn't used, in branches whose other values have the type `other`
+@derive(Copy)
+pub struct BranchIntersections { calls: arena.Row<BoundedCall>, other: types.Type }
+
+/// The calls in the `pending` branches of an `if` or `when` that isn't used whose type nothing but the other branches and the bounds say, before they are completed. K2 infers the branches together,
+/// so in `when (v) { null -> node.set() else -> Unit }` with `fun <T : JsonNode> set(): T`, T is `JsonNode & Unit`. Here such a call is inferred alone, without the Unit (see `unusedJoin`). An `if`
+/// without an `else` has a nil body for it, and its branch isn't inferred with another.
+pub fn CheckerPtr.statementInters(c: check.CheckerPtr, pending: arena.Row<check.PendingBranch>, bodies: arena.Row<syntax.BlockPtr>) -> Option<BranchIntersections> needs { arena.Memory } {
+    let calls = arena.Row<BoundedCall> {}
+    for branch in pending.view() { if bounded_call(branch) is .Some(call) { calls.push(call) } }
+    if calls.len() == 0 { return .None }
+    let other = types.NothingType
+    for body in bodies.view() {
+        if body.is_nil() { return .None }
+        if pending.any_match({ branch => branch.body == body }) { continue }
+        let t = body.T()
+        if t.kind == .Invalid || t.HasVars() { return .None }
+        if t.kind == .Nothing { continue }
+        if other.kind == .Nothing {
+            other = t
+            continue
+        }
+        let (joined, is_joined) = c.join(other, t)
+        if !is_joined { return .None }
+        other = joined
+    }
+    if other.kind == .Nothing || other.kind == .Null { .None } else { .Some(BranchIntersections { calls: calls, other: other }) }
+}
+
+priv fn bounded_call(branch: check.PendingBranch) -> Option<BoundedCall> needs { arena.Memory } {
+    let system = branch.sys
+    let statements = branch.body.Stmts()
+    if system.is_nil() || !branch.unused || system.lambdas().len() > 0 || statements.len() == 0 { return .None }
+    let .ExprStmt(last) = syntax.node(statements.at(statements.len() - 1)) else { return .None }
+    let .Call(x) = syntax.node(last.X()) else { return .None }
+    let v = system.varOf(branch.t.Flex())
+    if v.is_nil() || v.star() || v.proj() || v.synth() || v.lower().len() > 0 || v.lits().len() > 0 || has_own_upper(v) { return .None }
+    let bounds = arena.Row<types.Type> {}
+    for declared in v.declUp().clipped().with_all(v.v().Bounds()).view() {
+        let bound = system.apply(declared)
+        if !bound.HasVars() && bound.kind != .Invalid && !(bound.kind == .Any && bound.is_nullable) && !has_type(bounds, bound) { bounds.push(bound) }
+    }
+    if bounds.len() == 0 { .None } else { .Some(BoundedCall { x: x, p: v.v(), bounds: bounds }) }
+}
+
+/// Notes those of the calls whose type is an empty intersection, once their type parameters are inferred.
+fn CheckerPtr.note_empty_intersections(c: check.CheckerPtr, found: BranchIntersections) needs { arena.Memory } {
+    for call in found.calls.view() {
+        let worst: Option<Exclusion> = .None
+        for bound in call.bounds.view() {
+            if worst == .Some(.Certain) { break }
+            if c.exclusion(bound, found.other) is .Some(exclusion) { worst = .Some(exclusion) }
+        }
+        if worst is .Some(exclusion) { c.note_empty(call.x, call.p, call.bounds.with(found.other), exclusion) }
+    }
+}

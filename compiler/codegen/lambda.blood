@@ -1,234 +1,1261 @@
-/// Creates the objects of lambdas and writes their methods. Most are made by an `invokedynamic` instruction; `lambda_class.blood` has those
-/// with a class of their own.
 namespace codegen
 
-/// The kind of a method handle that calls a static method.
-const CALLS_STATIC: u8 = 6
-
-/// Creates the object of a lambda. In composable code it can be a remembered one: see `compose_steps.blood`.
-pub fn GenPtr.lambda(g: codegen.GenPtr, x: syntax.LambdaPtr) needs { arena.Memory } {
-    if g.memoized(x) { g.memoize(x, { => g.new_lambda(x) }) } else { g.new_lambda(x) }
+// FunctionInterface generates the interface for function types with n
+// parameters: one erased invoke method, as in kotlin.jvm.functions.
+@overflow(wrap)
+pub fn FunctionInterface(n: i64) -> codegen.Output needs { arena.Memory } {
+    let name = types.KcFunctions.get().Class(n).Name()
+    let c = classfile.NewClass(1537, name, arena.text("java/lang/Object"))
+    c.AddAbstractMethod(jvm.ACC_PUBLIC | jvm.ACC_ABSTRACT, arena.text("invoke"), arena.text("(").concat(characters.repeat(arena.text("Ljava/lang/Object;"), n)).concat(arena.text(")Ljava/lang/Object;")))
+    return codegen.Output { Name: name, Bytes: c.Bytes() }
 }
 
-priv fn GenPtr.new_lambda(g: codegen.GenPtr, x: syntax.LambdaPtr) needs { arena.Memory } {
+// storageDesc is the descriptor of the local holding v: an array for a
+// captured var.
+@overflow(wrap)
+pub fn storageDesc(v: types.VarSymPtr) -> arena.Bytes needs { arena.Memory } {
+    if v.Boxed() {
+        return arena.text("[").concat(codegen.desc(v.Type()))
+    }
+    return codegen.desc(v.Type())
+}
+
+/// The local that holds `v` because the class of a copied inline member captured it, or -1. Code of
+/// a member reads the captures of the object that it is called on, not those of the caller's.
+fn GenPtr.memberCapture(g: codegen.GenPtr, v: types.VarSymPtr) -> i64 needs { arena.Memory } {
+    let i = g.srcInl().len() - 1
+    while i >= 0 {
+        let captures = g.srcInl().at(i).captures()
+        if captures.find(v) is .Some(slot) { return slot }
+        if codegen.captureReaches(captures, v) { return -1 }
+        i -= 1
+    }
+    -1
+}
+
+/// Reports whether code that has `captures` gets `v` from them, itself or through the outer
+/// instances of one of them.
+fn captureReaches(captures: arena.Table<types.VarSymPtr, i64>, v: types.VarSymPtr) -> bool needs { arena.Memory } {
+    let at = v
+    while captures.len() > 0 && !at.is_nil() {
+        if captures.has(at) { return true }
+        at = at.OuterOf()
+    }
+    false
+}
+
+/// Reports whether the code being generated reads `v`, an outer instance, from the instance of the
+/// class inside of it.
+fn GenPtr.reachedThroughOuter(g: codegen.GenPtr, v: types.VarSymPtr) -> bool needs { arena.Memory } {
+    let i = g.srcInl().len() - 1
+    while i >= 0 {
+        let captures = g.srcInl().at(i).captures()
+        if codegen.captureReaches(captures, v) { return !captures.has(v) }
+        i -= 1
+    }
+    !g.standIns().has(v) && !g.lamCaptures(v) && !g.classCaptures(v)
+}
+
+// loadStorage pushes what holds v: its value, or its array if boxed.
+@overflow(wrap)
+pub fn GenPtr.loadStorage(g: codegen.GenPtr, v: types.VarSymPtr) needs { arena.Memory } {
+    if !v.OuterOf().is_nil() && g.reachedThroughOuter(v) {
+        g.loadStorage(v.OuterOf())
+        g.outerOf(v.OuterCls())
+        return
+    }
+    let own = g.memberCapture(v)
+    if own >= 0 {
+        let load = if v.Boxed() { jvm.ALOAD } else { codegen.loadOp(v.Type()) }
+        g.code().Local(load, own)
+        return
+    }
+    let standIn = g.standIns().get(v)
+    if !standIn.is_nil() {
+        g.loadStorage(standIn)
+        return
+    }
+    let p = g.fieldParams().get(v)
+    if !p.is_nil() && g.lam().is_nil() {
+        // A primary constructor's parameter in the serialization
+        // plugin's synthetic constructor: its property's field.
+        g.code().Local(jvm.ALOAD, 0)
+        g.code().FieldInsn(jvm.GETFIELD, p.Owner().Name(), p.Name(), codegen.desc(p.Type()))
+        return
+    }
+    let slot = g.slot(v)
+    if !g.lam().is_nil() {
+        if g.lam().slots().find(v) is .Some(s) {
+            slot = s
+        }
+    }
+    if v.Boxed() {
+        g.code().Local(jvm.ALOAD, slot)
+        return
+    }
+    g.code().Local(codegen.loadOp(v.Type()), slot)
+}
+
+// loadThis pushes the object whose members are being generated: this, or
+// in a lambda, the enclosing object.
+@overflow(wrap)
+pub fn GenPtr.loadThis(g: codegen.GenPtr) needs { arena.Memory } {
+    let n = g.srcInl().len()
+    if n > 0 && g.srcInl().at(n - 1).r#self() >= 0 {
+        // The receiver of a copy of an inline member: a value class's
+        // underlying value.
+        let inl = g.srcInl().at(n - 1)
+        g.code().Local(codegen.loadOp(codegen.selfType(inl.d().Sym().Owner())), inl.r#self())
+    } else if !g.copyThis().is_nil() {
+        // A copied lambda's, in a nested lambda's or object's code.
+        g.loadStorage(g.copyThis())
+    } else if !g.lam().is_nil() {
+        g.code().Local(jvm.ALOAD, g.lam().this())
+        if !g.owner().is_nil() && g.owner().Value() {
+            // A value class's lambdas capture its this boxed.
+            g.invoke(jvm.INVOKEVIRTUAL, g.owner().Name(), arena.text("unbox-impl"), arena.text("()").concat(codegen.desc(g.owner().Underlying().Type())))
+        }
+    } else if g.objThis() {
+        g.objectRef(g.owner())
+    } else if g.valueThis() {
+        // in static code: the object's instance
+        g.code().Local(codegen.loadOp(g.owner().Underlying().Type()), g.valueSelf())
+    } else {
+        g.code().Local(jvm.ALOAD, g.r#self())
+    }
+}
+
+/// The variable that holds the receiver of the code of a lambda of a copy's caller, or nil.
+fn GenPtr.copyThis(g: codegen.GenPtr) -> types.VarSymPtr needs { arena.Memory } { g.standIns().get(types.VarSymPtr {}) }
+
+// thisClass returns the class of this: the class of an inline member
+// whose copy is being generated, or else the class being generated.
+@overflow(wrap)
+pub fn GenPtr.thisClass(g: codegen.GenPtr) -> types.ClassSymPtr needs { arena.Memory } {
+    let n = g.srcInl().len()
+    if n > 0 && g.srcInl().at(n - 1).r#self() >= 0 {
+        return g.srcInl().at(n - 1).d().Sym().Owner()
+    }
+    if !g.copyThis().is_nil() {
+        return g.copyThis().Type_class()
+    }
+    return g.owner()
+}
+
+// lambda creates the object for a lambda, generating its method: in
+// composable code, a remembered one (see compose_steps.blood).
+@overflow(wrap)
+pub fn GenPtr.lambda(g: codegen.GenPtr, x: syntax.LambdaPtr) needs { arena.Memory } {
+    if g.memoized(x) {
+        g.memoize(x, { => g.newLambda(x) })
+        return
+    }
+    g.newLambda(x)
+}
+
+// lambdaValue pushes a lambda's result, of its result type: nothing for
+// Unit.
+@overflow(wrap)
+pub fn GenPtr.lambdaValue(g: codegen.GenPtr, value: syntax.Node) needs { arena.Memory } {
+    let result = g.retType()
+    g.resultAs(value, result)
+}
+
+// lambdaFinish returns the result that lambdaValue pushed, as the
+// interface method's erased result type.
+@overflow(wrap)
+pub fn GenPtr.lambdaFinish(g: codegen.GenPtr) needs { arena.Memory } {
+    let out = g.lam().out()
+    if g.retType_kind() == .Unit {
+        if out.kind == .Unit {
+        } else if g.lam().unit() {
+            g.code().FieldInsn(jvm.GETSTATIC, arena.text("kotlin/Unit"), arena.text("INSTANCE"), arena.text("Lkotlin/Unit;"))
+        } else {
+            g.code().Op(jvm.ACONST_NULL)
+        }
+    } else {
+        let result = g.retType()
+        g.lambdaResult(result, out)
+    }
+    g.endGroups(0)
+    g.code().Op(codegen.returnOp(out))
+}
+
+// lambdaResult converts a lambda's result, of type t, to type out, which
+// its method returns. As kotlinc, a generic call's result gets type t
+// first, but for a suspend lambda's, and one of a value class over a
+// primitive or nullable type that a lambda without a class returns boxed.
+@overflow(wrap)
+pub fn GenPtr.lambdaResult(g: codegen.GenPtr, t: types.Type, out: types.Type) needs { arena.Memory } {
+    let h = types.HeldAs(t)
+    let boxed = false
+    if types.IsValue(h) && (!g.lam().class()) {
+        let u = types.ClassSymPtr.Underlying(h.class).Type()
+        boxed = u.IsPrimitive() || types.MayBeNull(u)
+    }
+    if g.sm().is_nil() {
+        let own = t
+        if boxed {
+            own = types.Boxed(t)
+        }
+        g.coerce(t, own)
+        g.keepCast()
+        g.coerce(own, out)
+        return
+    }
+    g.coerce(t, out)
+}
+
+// newBox creates the array that holds a captured var of type t.
+@overflow(wrap)
+pub fn GenPtr.newBox(g: codegen.GenPtr, t: types.Type) needs { arena.Memory } {
+    g.code().Iconst(1)
+    g.new_array(codegen.desc(t).view())
+}
+
+// arrayStore stores into a box of type t; the array, the index and the
+// value are on the stack.
+@overflow(wrap)
+pub fn GenPtr.arrayStore(g: codegen.GenPtr, t: types.Type) needs { arena.Memory } {
+    g.store_element(codegen.desc(t).view())
+}
+
+// inInterface reports whether the code being generated is in an
+// interface's class file, where lambdas' and local functions' methods are
+// interface methods: not in its DefaultImpls class. The initializers of a
+// companion's @JvmField properties are, which the interface's static
+// initializer runs.
+@overflow(wrap)
+pub fn GenPtr.inInterface(g: codegen.GenPtr) -> bool needs { arena.Memory } {
+    return (g.cls().Access() & jvm.ACC_INTERFACE) != 0
+}
+
+// allocFrame allocates the locals of a lambda's or local function's
+// method that frameDesc describes, and records them in lc.
+@overflow(wrap)
+pub fn GenPtr.allocFrame(g: codegen.GenPtr, x: syntax.LambdaPtr, lc: codegen.LambdaCtxPtr) needs { arena.Memory } {
+    if x.This() {
+        let t1_ = g.thisClass()
+        lc.set_this(g.code().AllocLocal(arena.text("L").concat(t1_.Name()).concat(arena.text(";"))))
+    }
+    for v in x.Captures().view() {
+        lc.slots().set(v, g.code().AllocLocal(codegen.storageDesc(v)))
+    }
+}
+
+// loadFrame pushes the values that frameDesc describes.
+@overflow(wrap)
+pub fn GenPtr.loadFrame(g: codegen.GenPtr, x: syntax.LambdaPtr) needs { arena.Memory } {
+    if x.This() {
+        g.loadThis()
+        if g.thisClass().Value() {
+            g.boxValue(g.thisClass().This())
+        }
+    }
+    for v in x.Captures().view() {
+        g.loadStorage(v)
+    }
+}
+
+// lambdaField returns the name of the field of a lambda's class that
+// holds captured variable v, as kotlinc names it: $x for a local x, and
+// $this_f for the receiver of extension function f, whose local is
+// $this$f.
+@overflow(wrap)
+pub fn lambdaField(v: types.VarSymPtr) -> arena.Bytes needs { arena.Memory } {
+    return arena.text("$").concat(v.Name().trim_prefix(arena.text("$")).replace_all(arena.text("$"), arena.text("_")))
+}
+
+// frameDesc is the start of the descriptor of the method of a lambda or
+// a local function: the enclosing object if it uses this, then the
+// captured variables.
+@overflow(wrap)
+pub fn GenPtr.frameDesc(g: codegen.GenPtr, x: syntax.LambdaPtr) -> arena.Bytes needs { arena.Memory } {
+    let d = arena.Bytes {}
+    if x.This() {
+        d = d.concat(arena.text("L").concat(g.thisClass().Name()).concat(arena.text(";")))
+    }
+    for v in x.Captures().view() {
+        d = d.concat(codegen.storageDesc(v))
+    }
+    return d
+}
+
+// arrayLoad loads element 0 of a box of type t; the array and the index
+// are on the stack.
+@overflow(wrap)
+pub fn GenPtr.arrayLoad(g: codegen.GenPtr, t: types.Type) needs { arena.Memory } {
+    g.load_element(codegen.desc(t).view())
+}
+
+// resultAs pushes a lambda's result, value, as type t: a bare return@label
+// returns Unit, which is kotlin.Unit.INSTANCE when the lambda's result
+// type isn't Unit.
+@overflow(wrap)
+pub fn GenPtr.resultAs(g: codegen.GenPtr, value: syntax.Node, t: types.Type) needs { arena.Memory } {
+    if t.kind == .Unit {
+        if !value.is_nil() {
+            g.exprAs(value, types.UnitType)
+        }
+    } else if value.is_nil() {
+        g.code().FieldInsn(jvm.GETSTATIC, arena.text("kotlin/Unit"), arena.text("INSTANCE"), arena.text("Lkotlin/Unit;"))
+    } else {
+        g.exprAs(value, t)
+    }
+}
+
+// argArray pushes the arguments of a call of FunctionN's invoke, which
+// takes them in an array: a suspend function type's continuation last.
+@overflow(wrap)
+pub fn GenPtr.argArray(g: codegen.GenPtr, x: syntax.CallPtr, f: types.FunSymPtr) needs { arena.Memory } {
+    let n = x.Args().len()
+    if f.Suspend() {
+        n += 1
+    }
+    g.code().Iconst(n.to_i32())
+    g.code().ANewArray(arena.text("java/lang/Object"))
+    let items = x.Args()
+    for i in 0i64..items.len() {
+        let a = items.at(i)
+        g.code().Op(jvm.DUP)
+        g.code().Iconst(i.to_i32())
+        g.argAs(a, f.Params().at(i).Type())
+        g.code().Op(jvm.AASTORE)
+    }
+    if f.Suspend() {
+        g.code().Op(jvm.DUP)
+        g.code().Iconst(x.Args().len().to_i32())
+        let sm = g.sm()
+        if !sm.is_nil() && sm.points().len() > 0 && sm.points().at(sm.points().len() - 1).call() == x {
+            sm.points().at(sm.points().len() - 1).set_noWrap(true)
+        }
+        g.continuationArg(x)
+        g.code().Op(jvm.AASTORE)
+    }
+    g.line((syntax.ExprBasePtr { h: x.h }).Pos())
+    // the call, after arguments on other lines
+}
+
+// samMethodDesc returns the JVM descriptor of an interface's method: one of
+// the class path has it, one of the program's fun interfaces computes it.
+@overflow(wrap)
+pub fn samMethodDesc(f: types.FunSymPtr) -> arena.Bytes needs { arena.Memory } {
+    if !f.Desc().is_empty() {
+        return f.Desc()
+    }
+    return codegen.funDesc(f)
+}
+
+// samForwarders generates, in class c of a lambda or function value
+// converted to fun interface iface, the methods that call the bodies in
+// DefaultImpls classes that iface inherits, if it has any.
+@overflow(wrap)
+pub fn GenPtr.samForwarders(g: codegen.GenPtr, c: classfile.ClassPtr, iface: types.ClassSymPtr) needs { arena.Memory } {
+    let (cd, ok) = syntax.ClassDeclPtr.narrow(iface.SAMImpls())
+    if !ok {
+        return
+    }
+    let owner = types.ClassSymPtr.new_(types.ClassSym { Name: c.Name(), TypeParams: cd.Sym().TypeParams(), Super: cd.Sym().Super(), Interfaces: cd.Sym().Interfaces(), Supers: cd.Sym().Supers(), Methods: cd.Sym().Methods(), Final: true })
+    let fg = codegen.GenPtr.new_(codegen.Gen { file: g.file(), cls: c, owner: owner, shared: g.shared(), noLines: 1 })
+    for dl in cd.Delegated().view() {
+        fg.delegated(dl)
+    }
+}
+
+// spreadArgs copies the arguments of FunctionN's invoke, the array in
+// local args, to the n locals slots, throwing an IllegalArgumentException
+// if there aren't n of them, as kotlinc's bridges do.
+@overflow(wrap)
+pub fn spreadArgs(code: classfile.CodePtr, args: i64, slots: arena.Row<i64>) needs { arena.Memory } {
+    let n = slots.len()
+    let ok = classfile.NewLabel()
+    code.Local(jvm.ALOAD, args)
+    code.Op(jvm.ARRAYLENGTH)
+    code.Iconst(n.to_i32())
+    code.Jump(jvm.IF_ICMPEQ, ok)
+    code.New(arena.text("java/lang/IllegalArgumentException"))
+    code.Op(jvm.DUP)
+    code.Sconst(arena.text("Expected ").concat(arena.Bytes.from_i64(n)).concat(arena.text(" arguments")))
+    code.Invoke(jvm.INVOKESPECIAL, arena.text("java/lang/IllegalArgumentException"), arena.text("<init>"), arena.text("(Ljava/lang/String;)V"))
+    code.Op(jvm.ATHROW)
+    code.Place(ok)
+    for i in 0i64..slots.len() {
+        let slot = slots.at(i)
+        code.Local(jvm.ALOAD, args)
+        code.Iconst(i.to_i32())
+        code.Op(jvm.AALOAD)
+        code.Local(jvm.ASTORE, slot)
+    }
+}
+
+// newLambda creates a new object for a lambda, generating its method.
+@overflow(wrap)
+pub fn GenPtr.newLambda(g: codegen.GenPtr, x: syntax.LambdaPtr) needs { arena.Memory } {
     if !x.Class().is_empty() {
         g.suspendLambda(x)
-    } else if g.copiedByOthers() || !x.KProp().is_nil() || !x.KFun().is_nil() || varArity(x) || is_serializable(x) || samImpls(x) {
+        return
+    }
+    if g.copiedByOthers() || !x.KProp().is_nil() || !x.KFun().is_nil() || codegen.varArity(x) || codegen.serialLambda(x) || codegen.samImpls(x) {
         g.compatSingleton(x)
         g.lambdaClass(x)
-    } else if g.singleton(x) {
-        g.singletonLambda(x)
-    } else {
-        g.indyLambda(x)
+        return
     }
+    if g.singleton(x) {
+        g.singletonLambda(x)
+        return
+    }
+    g.indyLambda(x)
 }
 
-/// Whether a lambda has the annotation `@JvmSerializableLambda`. As with kotlinc, its class then extends `kotlin.jvm.internal.Lambda`, which
-/// is `Serializable`.
-fn is_serializable(x: syntax.LambdaPtr) -> bool needs { arena.Memory } {
-    !x.SerialClass().is_empty() && x.SAM().is_nil() && x.KFun().is_nil() && x.KProp().is_nil() && !x.Suspend() && !x.Composable()
+// varArity reports whether lambda x implements FunctionN, which
+// LambdaMetafactory can't: its arity comes from kotlin.jvm.internal.Lambda.
+@overflow(wrap)
+pub fn varArity(x: syntax.LambdaPtr) -> bool needs { arena.Memory } {
+    return x.SAM().is_nil() && x.KProp().is_nil() && x.T_kind() == .Class && x.T_class().VarArity()
 }
 
-/// Whether a lambda is converted to a `fun interface` with bodies in `DefaultImpls` classes, which its class calls: see
-/// `types.ClassSym.SAMImpls`.
+// indyLambda creates a new object for a lambda with an invokedynamic call
+// site, generating its method.
+// serialLambda reports whether lambda x, annotated
+// @JvmSerializableLambda, is an object of a class of its own that extends
+// kotlin.jvm.internal.Lambda, which is Serializable, as kotlinc's.
+@overflow(wrap)
+pub fn serialLambda(x: syntax.LambdaPtr) -> bool needs { arena.Memory } {
+    return !x.SerialClass().is_empty() && x.SAM().is_nil() && x.KFun().is_nil() && x.KProp().is_nil() && !x.Suspend() && (!x.Composable())
+}
+
+// samImpls reports whether lambda x is converted to a fun interface that
+// has bodies in DefaultImpls classes, which its class calls: see
+// types.ClassSym.SAMImpls.
+@overflow(wrap)
 pub fn samImpls(x: syntax.LambdaPtr) -> bool needs { arena.Memory } {
     let t = x.T().NonNull()
-    !x.SAM().is_nil() && t.kind == .Class && !t.class.SAMImpls().is_nil()
+    return !x.SAM().is_nil() && t.kind == .Class && !types.ClassSymPtr.SAMImpls(t.class).is_nil()
 }
 
-/// The descriptor of an interface's method: one of the class path has it.
-pub fn samMethodDesc(f: types.FunSymPtr) -> arena.Bytes needs { arena.Memory } { if f.Desc().is_empty() { funDesc(f) } else { f.Desc() } }
-
-/// The method of an interface that a lambda implements, with the erased types that it takes and returns.
-struct InterfaceMethod { name: arena.Bytes, descriptor: arena.Bytes, params: Vec<types.Type>, result: types.Type }
-
-/// That of a `fun interface` or a Java interface.
-fn InterfaceMethod.by_conversion(f: types.FunSymPtr) -> InterfaceMethod needs { arena.Memory } {
-    let params = [types.Erase(p.Type()) for p in f.Contexts().view()]
-    if f.Ext() { params.push(types.Erase(f.Recv())) }
-    for p in f.Params().view() { params.push(types.Erase(p.Type())) }
-    // Its result is a box, if the method overrides one that returns a type parameter.
-    InterfaceMethod { name: f.JVM(), descriptor: samMethodDesc(f), params, result: types.Erase(types.JVMRet(f)) }
+/// Reports whether the classes with the names `a` and `b`, as `app/Main`, are in the same package.
+fn samePackage(a: arena.Bytes, b: arena.Bytes) -> bool needs { arena.Memory } {
+    let end = rt.native.last_index_byte_str(a, 47)
+    end == rt.native.last_index_byte_str(b, 47) && (end < 0 || a.sub(0, end).eq(b.sub(0, end)))
 }
 
-/// One that takes `count` objects and returns one.
-fn InterfaceMethod.of_objects(name: str, count: u64) -> InterfaceMethod needs { arena.Memory } {
-    let any = types.Type.Nullable(types.AnyType)
-    InterfaceMethod { name: arena.Bytes.of(name), descriptor: erased_invoke(count), params: [any for _ in 0..count], result: any }
-}
-
-/// Whether the interface is one of the standard library's for function types: their methods return `kotlin.Unit` for `Unit`, those of our own
-/// null.
-fn returns_unit(interface: [u8]) -> bool { interface.starts_with("kotlin/jvm/functions/") }
-
-/// The number of the next name of a kind in the file, from 1 on.
-fn GenPtr.next_number(g: codegen.GenPtr, kind: [u8]) -> i64 needs { arena.Memory } {
-    let (counts, key) = (g.shared().count(), lasting_text(kind))
-    let number = counts.get(key) + 1
-    counts.set(key, number)
-    number
-}
-
-/// Writes the method of a lambda, and creates its object with `invokedynamic`.
-pub fn GenPtr.indyLambda(g: codegen.GenPtr, x: syntax.LambdaPtr) needs { arena.Memory } {
-    let class = g.cls().Name().view()
-    let prefix = g.prefix().view()
-    let name = lasting([prefix, "$$", "${g.next_number(joined([class, ".", prefix])) - 1}"])
-    g.start_lambda_object(x)
-    let method = if !x.SAM().is_nil() {
-        InterfaceMethod.by_conversion(x.SAM())
-    } else {
-        // Compose adds the `Composer` and the change flags.
-        let more = if x.Composable() { 1 + x.T_class().Methods().get(lasting_text("invoke")).at(0).Changed() } else { 0 }
-        InterfaceMethod.of_objects("invoke", (x.T_args().Len() - 1 + more).to_u64())
+/// Reports whether a copied object's code uses the class of lambda `x` that the original's code has,
+/// as kotlinc's: a class without captures that doesn't depend on the copy's type arguments.
+fn GenPtr.usesOriginalClass(g: codegen.GenPtr, x: syntax.LambdaPtr) -> bool needs { arena.Memory } {
+    if g.srcInl().len() > 0 || x.This() || x.Captures().len() > 0 || !x.SAM().is_nil() { return false }
+    if !x.KFun().is_nil() {
+        return !x.KFunClass().is_empty() && !x.Composable() && !x.KFunAdapted() && x.KFun().Reified().len() == 0
     }
-    let frame = g.frameDesc(x).view()
-    let erased = method.descriptor.view()
-    let descriptor = lasting(["(", frame, erased[1..erased.len()]])
-    g.write_lambda_method(x, name.view(), descriptor.view(), method)
+    // The class of a serializable lambda isn't public.
+    if !codegen.serialLambda(x) || !codegen.samePackage(x.SerialClass(), g.cls().Name()) { return false }
+    // shortcut: a lambda in a function with reified type parameters gets its own class in each copy, even if it doesn't use them.
+    if g.copied().any_match({ s => codegen.reifiedInline(s.d()) }) { return false }
+    let classes = false
+    syntax.Inspect(x.Body().as_node(), { n => codegen.nestsClasses_visit(mut classes, n) })
+    !classes
+}
+
+// lambdaClass creates the object of a lambda in the code of an inline
+// function that isn't private, which other modules copy, as kotlinc
+// does: an instance of a class of its own, Owner$fun$1, rather than of an
+// invokedynamic call site, whose method other classes can't call. The
+// class implements the function type's interface (or the SAM-converted
+// one) with a final method; its constructor takes what the lambda
+// captures, and keeps it in fields, $x for a local x and this$0 for the
+// enclosing object, which the method copies to locals. A lambda that
+// captures nothing is the class's INSTANCE. If its code operates on the
+// function's reified type parameters, Intrinsics.needClassReification()
+// comes first: copiers create copies of the class with the call's type
+// arguments.
+//
+// A property reference's KProperty is also an object of a class of its
+// own, as kotlinc's, which extends the standard library's for its kind
+// of reference (see property_reference_base) and whose get is the lambda. So is a
+// lambda of a function type with more than MaxArity parameters, which
+// extends kotlin.jvm.internal.Lambda for its arity, and whose invoke
+// takes the arguments in an array.
+@overflow(wrap)
+pub fn GenPtr.lambdaClass(g: codegen.GenPtr, x: syntax.LambdaPtr) needs { arena.Memory } {
+    let name = arena.Bytes {}
+    let serial = codegen.serialLambda(x)
+    if g.declaredInCopy(x) && g.usesOriginalClass(x) {
+        let class = if x.KFun().is_nil() { x.SerialClass() } else { x.KFunClass() }
+        g.code().FieldInsn(jvm.GETSTATIC, class, arena.text("INSTANCE"), arena.text("L").concat(class).concat(arena.text(";")))
+        g.code().Checkcast(x.T_class().Name())
+        return
+    }
+    if !x.KFunClass().is_empty() && !g.declaredInCopy(x) {
+        name = x.KFunClass()
+    } else if !x.SerialClass().is_empty() && !g.declaredInCopy(x) {
+        name = x.SerialClass()
+    } else if !g.lam().is_nil() && g.lam().class() {
+        let key = g.cls().Name().concat(arena.text(".class"))
+        let t1_ = g.shared().count()
+        t1_.set(key, t1_.get(key) + 1)
+        let t2_ = arena.Bytes.from_i64(g.shared().count().get(key))
+        name = g.cls().Name().concat(arena.text("$")).concat(t2_)
+    } else {
+        // A function's default values' lambdas are named after the
+        // function, as its body's are.
+        let base = g.prefix().trim_suffix(arena.text("$$lambda")).trim_suffix(arena.text("$$default"))
+        let key = g.cls().Name().concat(arena.text(".class.")).concat(base)
+        while name.is_empty() || g.file().Named().get(name) {
+            let t3_ = g.shared().count()
+            t3_.set(key, t3_.get(key) + 1)
+            let t4_ = arena.Bytes.from_i64(g.shared().count().get(key))
+            name = g.cls().Name().concat(arena.text("$")).concat(base).concat(arena.text("$")).concat(t4_)
+        }
+    }
+    let r#self = arena.text("L").concat(name).concat(arena.text(";"))
+    let iface = arena.Bytes {}
+    let method = arena.Bytes {}
+    let samDesc = arena.Bytes {}
+    let r#in = arena.Row<types.Type> {}
+    let out = types.Type {}
+    let super = arena.text("java/lang/Object")
+    let kprop = x.KProp()
+    if !kprop.is_nil() {
+        // A property reference's KProperty: see property_reference_base.
+        iface = x.T_class().Name()
+        method = arena.text("get")
+        super = codegen.property_reference_base(x)
+        let n = x.ParamSyms().len()
+        samDesc = arena.text("(").concat(characters.repeat(arena.text("Ljava/lang/Object;"), n)).concat(arena.text(")Ljava/lang/Object;"))
+        out = types.Type.Nullable(types.AnyType)
+        let t7_ = n
+        let t8_: i64 = 0
+        while t8_ < t7_ {
+            r#in.push(out)
+            t8_ += 1
+        }
+    } else if !x.SAM().is_nil() {
+        let t9_ = codegen.samIface(x)
+        let t10_ = x.SAM().JVM()
+        let t11_ = codegen.samMethodDesc(x.SAM())
+        iface = t9_
+        method = t10_
+        samDesc = t11_
+        for p in x.SAM().Contexts().view() {
+            r#in.push(types.Erase(p.Type()))
+        }
+        if x.SAM().Ext() {
+            r#in.push(types.Erase(x.SAM().Recv()))
+        }
+        for p in x.SAM().Params().view() {
+            r#in.push(types.Erase(p.Type()))
+        }
+        out = types.Erase(types.JVMRet(x.SAM()))
+    } else {
+        // boxed, if the method overrides a T f()
+        let n = x.T_args().Len() - 1
+        if x.Composable() {
+            // The Composer and the change flags, of the lambda's
+            // object too, as its function type's (or KComposableFunctionN's)
+            // interface takes them.
+            n += 1i64 + types.ChangedInts(n + 1)
+        }
+        if !x.KFun().is_nil() && x.Suspend() {
+            n += 1
+            // the continuation, which the function doesn't take
+        }
+        iface = x.T_class().Name()
+        method = arena.text("invoke")
+        samDesc = arena.text("(").concat(characters.repeat(arena.text("Ljava/lang/Object;"), n)).concat(arena.text(")Ljava/lang/Object;"))
+        if codegen.varArity(x) {
+            let t18_ = arena.text("([Ljava/lang/Object;)Ljava/lang/Object;")
+            samDesc = t18_
+            super = arena.text("kotlin/jvm/internal/Lambda")
+        }
+        if serial {
+            super = arena.text("kotlin/jvm/internal/Lambda")
+        }
+        if !x.KFun().is_nil() {
+            // A function reference's KFunction: see init_function_reference.
+            super = codegen.function_reference_base(x)
+            x.T_class().Ensure()
+            if x.T_class().KFunctionN() {
+                iface = x.T_class().Interfaces().at(1).Name()
+            }
+        }
+        out = types.Type.Nullable(types.AnyType)
+        let t20_ = n
+        let t21_: i64 = 0
+        while t21_ < t20_ {
+            r#in.push(out)
+            t21_ += 1
+        }
+    }
+    // A reference converted to a fun interface implements it by calling
+    // the function, and FunctionAdapter by a FunctionReference to it, as
+    // kotlinc's: two of the same function are equal.
+    let adapted = !x.KFun().is_nil() && !x.SAM().is_nil()
+    let access = jvm.ACC_PUBLIC
+    if adapted {
+        access = jvm.ACC_SYNTHETIC
+    }
+    let private = (serial || codegen.samImpls(x)) && (!g.publicInline())
+    if private && !adapted {
+        access = 0u16
+        // as kotlinc's
+    }
+    let c = g.newClass((access | jvm.ACC_FINAL) | jvm.ACC_SUPER, name, super)
+    if kprop.is_nil() {
+        c.set_Interfaces(arena.Row.of<arena.Bytes>([iface]))
+    }
+    // A function type's lambda, as kotlinc's: the class has the function
+    // type's signature, as a supertype's (see classSignature), and its
+    // invoke the lambda's own types, which a bridge with the interface
+    // method's calls.
+    let plain = x.SAM().is_nil() && kprop.is_nil() && x.KFun().is_nil() && (super.is("java/lang/Object") || (serial && !codegen.varArity(x))) && x.T_kind() == .Class && x.T_class().Name().eq(iface)
+    let bridge = arena.Bytes {}
+    if plain {
+        let s = codegen.joined(["L", super.view(), ";", codegen.type_signature(x.T(), .UseSite)])
+        if s.contains('<') {
+            c.set_Signature(codegen.lasting_text(s))
+        }
+        let (tin, tout, ok) = codegen.ownTypes(x, r#in.len())
+        if ok {
+            let d = arena.text("(")
+            for t in tin.view() {
+                d = d.concat(codegen.desc(t))
+            }
+            d = d.concat(arena.text(")").concat(codegen.desc(tout)))
+            if !d.eq(samDesc) {
+                bridge = samDesc
+                samDesc = d
+            }
+            r#in = tin
+            out = tout
+        }
+    }
+    if adapted {
+        c.AddInterface(arena.text("kotlin/jvm/internal/FunctionAdapter"))
+    }
+    if !x.KFun().is_nil() && x.SAM().is_nil() && !x.KFunClass().is_empty() && (!x.KFun().SAM()) && !x.Composable() {
+        c.set_Signature(codegen.refSignature(x, super, iface))
+    }
+    if !x.KFun().is_nil() && x.Suspend() {
+        c.AddInterface(arena.text("kotlin/coroutines/jvm/internal/SuspendFunction"))
+    }
+    let owner = arena.Bytes {}
+    if x.This() {
+        owner = arena.text("L").concat(g.thisClass().Name()).concat(arena.text(";"))
+        c.AddField(jvm.ACC_FINAL | jvm.ACC_SYNTHETIC, arena.text("this$0"), owner)
+    }
+    for v in x.Captures().view() {
+        c.AddField(jvm.ACC_FINAL | jvm.ACC_SYNTHETIC, codegen.distinctField(x.Captures(), v, arena.Table<arena.Bytes, bool> {}, codegen.lambdaField), codegen.storageDesc(v))
+    }
+    let single = !x.This() && x.Captures().len() == 0
+    // The constructor takes the captures, in the order of frameDesc.
+    let ctor = arena.text("(").concat(g.frameDesc(x)).concat(arena.text(")V"))
+    let code = c.NewMethod(access & jvm.ACC_PUBLIC, arena.text("<init>"), ctor)
+    codegen.name_params(c.LastMethod(), codegen.frame_names(x))
+    let _ = code.AllocLocal(r#self)
+    let thisSlot = -1i64
+    if x.This() {
+        thisSlot = code.AllocLocal(owner)
+        code.Local(jvm.ALOAD, 0)
+        code.Local(jvm.ALOAD, thisSlot)
+        code.FieldInsn(jvm.PUTFIELD, name, arena.text("this$0"), owner)
+    }
+    let bound = -1i64
+    // the slot of a bound property reference's receiver
+    let slots = arena.Table.new<types.VarSymPtr, i64>()
+    let items = x.Captures()
+    for v in items.view() {
+        let slot = code.AllocLocal(codegen.storageDesc(v))
+        slots.set(v, slot)
+        code.Local(jvm.ALOAD, 0)
+        code.Local(codegen.loadOpOf(codegen.storageDesc(v)), slot)
+        code.FieldInsn(jvm.PUTFIELD, name, codegen.distinctField(x.Captures(), v, arena.Table<arena.Bytes, bool> {}, codegen.lambdaField), codegen.storageDesc(v))
+        if ((!kprop.is_nil() && kprop.Bound()) || !x.KFun().is_nil()) && v == x.Ref().Bound() {
+            bound = slot
+        }
+    }
+    code.Local(jvm.ALOAD, 0)
+    // The context arguments a reference binds, which its superclass
+    // keeps, as kotlinc's, for equals and boundContextArguments; the
+    // lambda's code reads them from its captures.
+    if !kprop.is_nil() {
+        g.init_property_reference(code, x, super.view(), bound, { v => code.Local(codegen.loadOpOf(codegen.storageDesc(v)), slots.get(v)) }, { => code.Local(jvm.ALOAD, thisSlot) })
+    } else if adapted {
+        code.Invoke(jvm.INVOKESPECIAL, arena.text("java/lang/Object"), arena.text("<init>"), arena.text("()V"))
+    } else if !x.KFun().is_nil() {
+        g.init_function_reference(code, x, super.view(), bound, { v => code.Local(codegen.loadOpOf(codegen.storageDesc(v)), slots.get(v)) }, { => code.Local(jvm.ALOAD, thisSlot) })
+    } else if codegen.varArity(x) || serial {
+        code.Iconst(r#in.len().to_i32())
+        code.Invoke(jvm.INVOKESPECIAL, super, arena.text("<init>"), arena.text("(I)V"))
+    } else {
+        code.Invoke(jvm.INVOKESPECIAL, arena.text("java/lang/Object"), arena.text("<init>"), arena.text("()V"))
+    }
+    code.Op(jvm.RETURN)
+    codegen.finishCode(code)
+    if single {
+        c.AddField(jvm.ACC_PUBLIC | jvm.ACC_STATIC | jvm.ACC_FINAL, arena.text("INSTANCE"), r#self)
+        let code = c.NewMethod(jvm.ACC_STATIC, arena.text("<clinit>"), arena.text("()V"))
+        code.New(name)
+        code.Op(jvm.DUP)
+        code.Invoke(jvm.INVOKESPECIAL, name, arena.text("<init>"), arena.text("()V"))
+        code.FieldInsn(jvm.PUTSTATIC, name, arena.text("INSTANCE"), r#self)
+        code.Op(jvm.RETURN)
+        codegen.finishCode(code)
+    }
+    // The interface's method: the lambda's body.
+    let unit = x.SAM().is_nil() && kprop.is_nil() && iface.has_prefix(arena.text("kotlin/jvm/functions/"))
+    let reified = rt.Ptr.new<bool>(false)
+    g.classMethod(c, x, method, samDesc, r#in, out, unit, reified)
+    if serial {
+        // The lambda's annotations, as kotlinc's: @JvmSerializableLambda,
+        // of SOURCE retention, isn't written.
+        codegen.write_annotations(.Member(c.LastMethod()), g.file().Annotated().get(x.as_node()).view(), codegen.UNTARGETED)
+    }
+    if plain {
+        let parts = [codegen.SignaturePart { t: t } for t in r#in.view()]
+        codegen.sign(c.LastMethod(), codegen.method_signature([], parts, codegen.SignaturePart { t: x.Ret() }, samDesc.view(), 0, .Parameter))
+    }
+    if !bridge.is_empty() {
+        g.invokeBridge(c, method, bridge, samDesc)
+        if serial {
+            codegen.write_annotations(.Member(c.LastMethod()), g.file().Annotated().get(x.as_node()).view(), codegen.UNTARGETED)
+        }
+    }
+    if !kprop.is_nil() && !kprop.Set().is_nil() {
+        let set = kprop.Set()
+        let n = set.ParamSyms().len()
+        let r#in = arena.Row.zeros<types.Type>(n)
+        for i in 0i64..r#in.len() {
+            r#in.set(i, types.Type.Nullable(types.AnyType))
+        }
+        g.classMethod(c, set, arena.text("set"), arena.text("(").concat(characters.repeat(arena.text("Ljava/lang/Object;"), n)).concat(arena.text(")V")), r#in, types.UnitType, false, reified)
+    }
+    if adapted {
+        let ag = codegen.GenPtr.new_(codegen.Gen { file: g.file(), cls: c, owner: g.owner(), shared: g.shared(), noLines: 1 })
+        ag.funAdapter(c, x, { v => codegen.lambdaField(v) })
+    }
+    if codegen.samImpls(x) {
+        g.samForwarders(c, x.T().NonNull().class)
+    }
+    let h = if serial {
+        codegen.serializable_lambda_header(x, method.view(), samDesc.view(), g.file().Annotated().get(x.as_node()))
+    } else {
+        // kotlinc gives function references the flags of lambdas.
+        codegen.synthetic_class(if x.KFun().is_nil() { PLAIN_CLASS } else { LAMBDA_CLASS })
+    }
+    // A copy of the class of a public inline function's lambda, which kotlinc
+    // would use, is as public as it.
+    if g.copiedByOthers() || serial && g.copiedFromPublicInline(x) { h.flags = PUBLIC_LAMBDA_CLASS }
+    // Public, as kotlinc's: a copier that needn't copy the class
+    // creates it where it copies the function.
+    let access = if adapted || private { 0u16 } else { jvm.ACC_PUBLIC }
+    g.localClass(c, g.cls(), g.code().Name(), g.code().Desc(), x.P_Line(), access, h)
+    if reified.get() && !g.reifiedUse().is_nil() {
+        g.reifiedUse().set(true)
+        // copies of the enclosing class create copies of this one
+    }
+    g.start_lambda_object(x)
+    if reified.get() {
+        g.invoke(jvm.INVOKESTATIC, arena.text("kotlin/jvm/internal/Intrinsics"), arena.text("needClassReification"), arena.text("()V"))
+    }
+    // The cast to the interface, as kotlinc's, ends the instructions that
+    // kotlinc's inliner recognizes as the creation of a default value's
+    // lambda.
+    if single {
+        g.code().FieldInsn(jvm.GETSTATIC, name, arena.text("INSTANCE"), r#self)
+        g.code().Checkcast(iface)
+        g.end_lambda_object(x)
+        return
+    }
+    g.code().New(name)
+    g.code().Op(jvm.DUP)
     g.loadFrame(x)
-    let is_in_interface = g.inInterface()
-    let bootstrap = g.constant({ pool =>
-        let target = pool.method(class, name.view(), descriptor.view())
-        if is_in_interface { target = pool.interface_method(class, name.view(), descriptor.view()) }
-        let factory = pool.method(
-            "java/lang/invoke/LambdaMetafactory", "metafactory",
-            "(Ljava/lang/invoke/MethodHandles$$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;",
-        )
-        let handle = pool.method_handle(CALLS_STATIC, factory)
-        let arguments = [pool.method_type(erased), pool.method_handle(CALLS_STATIC, target), pool.method_type(erased)]
-        pool.bootstrap(handle, arguments)
-    })
-    g.call_dynamic(bootstrap, method.name.view(), joined(["(", frame, ")L", x.T_class().Name().view(), ";"]))
+    g.invoke(jvm.INVOKESPECIAL, name, arena.text("<init>"), ctor)
+    if !x.Composable() || x.ComposableRef() {
+        g.code().Checkcast(iface)
+    }
     g.end_lambda_object(x)
 }
 
-/// Writes the static method with the code of a lambda. It takes what the lambda captures, then what `method` does.
-priv fn GenPtr.write_lambda_method(g: codegen.GenPtr, x: syntax.LambdaPtr, name: [u8], descriptor: [u8], method: InterfaceMethod) needs { arena.Memory } {
-    let is_unit = x.SAM().is_nil() && returns_unit(x.T_class().Name().view())
-    let frame = LambdaCtxPtr.new_(LambdaCtx { slots: arena.Table.new<types.VarSymPtr, i64>(), out: method.result, unit: is_unit })
-    let own = GenPtr.new_(Gen {
-        file: g.file(), cls: g.cls(), owner: g.thisClass(), shared: g.shared(), copied: g.copyStack(), prefix: lasting_text(name), lam: frame,
-        noLines: g.noLines(), lines: g.lines().inLambda(), publicInline: g.publicInline(), inCopy: g.inCopy(), reifiedUse: g.reifiedUse(),
-        lambdaReified: g.reifiedSubst(), inlineSingletons: g.inlineSingletons(),
-    })
-    // Methods of an interface can't be final.
-    let finality = if g.inInterface() { 0u16 } else { jvm.ACC_FINAL }
-    own.begin(jvm.ACC_PRIVATE | jvm.ACC_STATIC | jvm.ACC_SYNTHETIC | finality, name, descriptor)
-    own.set_retType(lambdaRet(x))
-    own.allocFrame(x, frame)
-    let slots = own.erased_locals(method.params)
-    own.take_params(x.ParamSyms().view(), method.params, slots)
-    if x.Composable() { own.composeLambdaStart(x, slots.from(x.ParamSyms().len())) }
-    own.write_lambda_body(x)
+@overflow(wrap)
+pub fn GenPtr.indyLambda(g: codegen.GenPtr, x: syntax.LambdaPtr) needs { arena.Memory } {
+    let key = g.cls().Name().concat(arena.text(".")).concat(g.prefix())
+    let t1_ = arena.Bytes.from_i64(g.shared().count().get(key))
+    let name = g.prefix().concat(arena.text("$")).concat(t1_)
+    let t2_ = g.shared().count()
+    t2_.set(key, t2_.get(key) + 1)
+    g.start_lambda_object(x)
+    let (method, samDesc, implDesc) = g.lambdaMethod(x, name)
+    g.loadFrame(x)
+    let site = arena.text("(").concat(g.frameDesc(x)).concat(arena.text(")L")).concat(x.T_class().Name()).concat(arena.text(";"))
+    let p = g.cls().Pool()
+    let r#impl = p.Method(g.cls().Name(), name, implDesc)
+    if g.inInterface() {
+        // A lambda in an interface's default method is a method of the
+        // interface.
+        r#impl = p.InterfaceMethod(g.cls().Name(), name, implDesc)
+    }
+    let bsm = p.Bootstrap(p.MethodHandle(6, p.Method(arena.text("java/lang/invoke/LambdaMetafactory"), arena.text("metafactory"), arena.text("(Ljava/lang/invoke/MethodHandles$$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;"))), arena.Row.of<u16>([p.MethodType(samDesc), p.MethodHandle(6, r#impl), p.MethodType(samDesc)]))
+    g.code().InvokeDynamic(bsm, method, site)
+    g.end_lambda_object(x)
 }
 
-/// New locals for parameters of these types.
-fn GenPtr.erased_locals(g: codegen.GenPtr, params: [types.Type]) -> arena.Row<i64> needs { arena.Memory } {
-    arena.Row.of<i64>([g.new_local(descriptor_of(t).view()) for t in params])
-}
-
-/// Converts the parameters of a lambda, which arrive in the locals `slots` with erased types, to their own types.
-fn GenPtr.take_params(g: codegen.GenPtr, params: [types.VarSymPtr], erased: [types.Type], slots: arena.Row<i64>) needs { arena.Memory } {
-    for i in 0..params.len() {
-        let (p, from, slot) = (params[i], erased[i], slots.view()[i])
-        let t = p.Type()
-        let descriptor = descriptor_of(t)
-        let is_same = descriptor_of(from).eq(descriptor)
-        // Nothing reads a `Unit`, which isn't on the stack, and a `Nothing` or `Nothing?`, as for the type argument of a star projection, is
-        // null.
-        let is_unread = t.kind == .Unit && !t.is_nullable || t.kind == .Null || t.kind == .Nothing
-        // A value class over `Any` has the same descriptor, but arrives in its box.
-        let is_boxed = types.Unboxed(t) && !types.IsValue(types.HeldAs(from))
-        if is_unread || is_same && !is_boxed {
-            if t.kind == .Null && !from.IsPrimitive() && !is_same {
-                // What an unchecked cast made a `Nothing?` fails here, as with kotlinc.
-                g.local(jvm.ALOAD, slot)
-                g.cast("java/lang/Void")
-                slot = g.new_local(descriptor.view())
-                g.local(jvm.ASTORE, slot)
-                slots.set(i.to_i64(), slot)
+// lambdaMethod generates the method of a lambda. It returns the name and
+// erased descriptor of the interface method the lambda implements, and the
+// descriptor of the generated method.
+@overflow(wrap)
+pub fn GenPtr.lambdaMethod(g: codegen.GenPtr, x: syntax.LambdaPtr, name: arena.Bytes) -> (arena.Bytes, arena.Bytes, arena.Bytes) needs { arena.Memory } {
+    let method = arena.Bytes {}
+    let samDesc = arena.Bytes {}
+    let implDesc = arena.Bytes {}
+    let r#in = arena.Row<types.Type> {}
+    let out = types.Type {}
+    if !x.SAM().is_nil() {
+        let t1_ = x.SAM().JVM()
+        let t2_ = codegen.samMethodDesc(x.SAM())
+        method = t1_
+        samDesc = t2_
+        for p in x.SAM().Contexts().view() {
+            r#in.push(types.Erase(p.Type()))
+        }
+        if x.SAM().Ext() {
+            r#in.push(types.Erase(x.SAM().Recv()))
+        }
+        for p in x.SAM().Params().view() {
+            r#in.push(types.Erase(p.Type()))
+        }
+        out = types.Erase(types.JVMRet(x.SAM()))
+        // boxed, if the method overrides a T f()
+    } else {
+        let n = x.T_args().Len() - 1
+        if x.Composable() {
+            n += 1i64 + x.T_class().Methods().get(arena.text("invoke")).at(0).Changed()
+            // the Composer and the change flags
+        }
+        method = arena.text("invoke")
+        samDesc = arena.text("(").concat(characters.repeat(arena.text("Ljava/lang/Object;"), n)).concat(arena.text(")Ljava/lang/Object;"))
+        out = types.Type.Nullable(types.AnyType)
+        let t7_ = n
+        let t8_: i64 = 0
+        while t8_ < t7_ {
+            r#in.push(out)
+            t8_ += 1
+        }
+    }
+    // The enclosing object and the captured variables come first.
+    implDesc = arena.text("(").concat(g.frameDesc(x)).concat(samDesc.from(1))
+    // Kotlin's function types return kotlin.Unit for Unit, as kotlinc's
+    // lambdas do; kc's own return null.
+    let unit = x.SAM().is_nil() && x.T_class().Name().has_prefix(arena.text("kotlin/jvm/functions/"))
+    let lc = codegen.LambdaCtxPtr.new_(codegen.LambdaCtx { slots: arena.Table.new<types.VarSymPtr, i64>(), out: out, unit: unit })
+    let t10_ = g.thisClass()
+    let t11_ = g.copyStack()
+    let t12_ = g.lines().inLambda()
+    let t13_ = g.reifiedSubst()
+    let lg = codegen.GenPtr.new_(codegen.Gen { file: g.file(), cls: g.cls(), owner: t10_, shared: g.shared(), copied: t11_, prefix: name, lam: lc, noLines: g.noLines(), lines: t12_, publicInline: g.publicInline(), inCopy: g.inCopy(), reifiedUse: g.reifiedUse(), lambdaReified: t13_, inlineSingletons: g.inlineSingletons() })
+    // copies of an inline function copy its lambdas
+    let access = jvm.ACC_PRIVATE | jvm.ACC_STATIC | jvm.ACC_FINAL | jvm.ACC_SYNTHETIC
+    if g.inInterface() {
+        access = access & ~jvm.ACC_FINAL
+        // interface methods can't be final
+    }
+    lg.set_code(g.cls().NewMethod(access, name, implDesc))
+    lg.set_retType(codegen.lambdaRet(x))
+    lg.allocFrame(x, lc)
+    // Parameters arrive erased and are converted to the lambda's
+    // parameter types.
+    let syms = x.ParamSyms()
+    let slots = arena.Row.zeros<i64>(r#in.len())
+    for i in 0i64..r#in.len() {
+        slots.set(i, lg.code().AllocLocal(codegen.desc(r#in.at(i))))
+    }
+    for i in 0i64..syms.len() {
+        let p = syms.at(i)
+        // A value class whose underlying type is Any has its descriptor,
+        // but arrives boxed for a type parameter.
+        let boxed = types.Unboxed(p.Type()) && (!types.IsValue(types.HeldAs(r#in.at(i))))
+        // A Unit parameter is never read: a Unit value is nothing on
+        // the stack. A Nothing or Nothing? one, as for a star
+        // projection's type argument, is null, which needs no cast.
+        let unit = (p.Type_kind() == .Unit && !p.Type_is_nullable()) || p.Type_kind() == .Null || p.Type_kind() == .Nothing
+        if (codegen.desc(r#in.at(i)).eq(codegen.desc(p.Type())) && !boxed) || unit {
+            if p.Type_kind() == .Null && !r#in.at(i).IsPrimitive() && !codegen.desc(r#in.at(i)).eq(codegen.desc(p.Type())) {
+                // but what an unchecked cast made one fails here, as kotlinc's
+                lg.code().Local(jvm.ALOAD, slots.at(i))
+                lg.code().Checkcast(arena.text("java/lang/Void"))
+                slots.set(i, lg.code().AllocLocal(codegen.desc(p.Type())))
+                lg.code().Local(jvm.ASTORE, slots.at(i))
             }
-            g.setSlot(p, slot)
-            g.named(p)
+            g.setSlot(p, slots.at(i))
+            lg.named(p)
             continue
         }
-        g.load(from, slot)
-        if from.IsPrimitive() { g.coerce(from, t) } else { g.castErased(from, t) }
-        let own = g.new_local(descriptor.view())
-        g.setSlot(p, own)
-        g.named(p)
-        g.local(storeOp(t), own)
-    }
-}
-
-/// Writes the code of a lambda, behind that for its parameters.
-fn GenPtr.write_lambda_body(g: codegen.GenPtr, x: syntax.LambdaPtr) needs { arena.Memory } {
-    if x.Ret_kind() == .Unit {
-        g.block(x.Body(), types.UnitType, false)
-        if g.code().Reachable() {
-            g.line(x.Body().End())
-            g.lambdaReturn(syntax.Node {})
+        lg.code().Local(codegen.loadOp(r#in.at(i)), slots.at(i))
+        if r#in.at(i).IsPrimitive() {
+            lg.coerce(r#in.at(i), p.Type())
+        } else {
+            lg.castErased(r#in.at(i), p.Type())
         }
-        if x.Composable() { g.composeLambdaSkip() }
-    } else {
-        let result = g.lam().out()
-        g.block(x.Body(), lambdaRet(x), true)
-        g.lambdaResult(x.Ret(), result)
-        g.endGroups(0)
-        g.op(returnOp(result))
+        g.setSlot(p, lg.code().AllocLocal(codegen.desc(p.Type())))
+        lg.named(p)
+        lg.code().Local(codegen.storeOp(p.Type()), g.slot(p))
     }
-    g.check()
+    if x.Composable() {
+        lg.composeLambdaStart(x, slots.from(syms.len()))
+    }
+    if x.Ret_kind() == .Unit {
+        lg.block(x.Body(), types.UnitType, false)
+        if lg.code().Reachable() {
+            lg.line(x.Body().End())
+            lg.lambdaReturn(syntax.Node {})
+        }
+        if x.Composable() {
+            lg.composeLambdaSkip()
+        }
+    } else {
+        lg.block(x.Body(), codegen.lambdaRet(x), true)
+        lg.lambdaResult(x.Ret(), out)
+        lg.endGroups(0)
+        lg.code().Op(codegen.returnOp(out))
+    }
+    lg.check()
+    return (method, samDesc, implDesc)
 }
 
-/// Returns a value from the method of a lambda, or `Unit` without one.
+// lambdaReturn returns value (nil: none) from a lambda's method.
+@overflow(wrap)
 pub fn GenPtr.lambdaReturn(g: codegen.GenPtr, value: syntax.Node) needs { arena.Memory } {
     g.lambdaValue(value)
     g.lambdaFinish()
 }
 
-/// Pushes the result of a lambda with its own type: nothing for `Unit`.
-pub fn GenPtr.lambdaValue(g: codegen.GenPtr, value: syntax.Node) needs { arena.Memory } { g.resultAs(value, g.retType()) }
-
-/// Returns what `lambdaValue` pushed, with the erased type of the interface's method.
-pub fn GenPtr.lambdaFinish(g: codegen.GenPtr) needs { arena.Memory } {
-    let (own, result) = (g.retType(), g.lam().out())
-    if own.kind != .Unit {
-        g.lambdaResult(own, result)
-    } else if result.kind != .Unit {
-        if g.lam().unit() { g.push_unit() } else { g.op(jvm.ACONST_NULL) }
+// samIface returns the interface that the class of lambda x, converted to a
+// fun interface or Java interface, implements: the interface it is
+// converted to, as kotlinc's, also where that inherits its method, as a
+// fun interface Step<P> : suspend (P) -> Unit inherits invoke.
+@overflow(wrap)
+pub fn samIface(x: syntax.LambdaPtr) -> arena.Bytes needs { arena.Memory } {
+    let t = x.T().NonNull()
+    if t.kind == .Class && types.ClassSymPtr.IsSubclassOf(t.class, x.SAM().Owner()) {
+        return types.ClassSymPtr.Name(t.class)
     }
-    g.endGroups(0)
-    g.op(returnOp(result))
+    return x.SAM().Owner().Name()
 }
 
-priv fn GenPtr.push_unit(g: codegen.GenPtr) needs { arena.Memory } { g.get_static("kotlin/Unit", "INSTANCE", "Lkotlin/Unit;") }
+// ownTypes returns the types that the invoke of the class of lambda x, of
+// a function type with n parameters, takes and returns, as kotlinc's:
+// the lambda's parameters' types and its result's, which is a box if a
+// primitive's. It reports false for a lambda whose invoke has the
+// interface method's erased types: a composable or suspend one, or one
+// that takes or returns a value class's value or Unit as a value, takes a
+// Nothing? or returns Nothing.
+@overflow(wrap)
+pub fn ownTypes(x: syntax.LambdaPtr, n: i64) -> (arena.Row<types.Type>, types.Type, bool) needs { arena.Memory } {
+    let r#in = arena.Row<types.Type> {}
+    let out = types.Type {}
+    let ok: bool = false
+    let syms = x.ParamSyms()
+    if x.Composable() || x.Suspend() || syms.len() != n {
+        return (arena.Row<types.Type> {}, out, false)
+    }
+    for p in syms.view() {
+        if p.is_nil() || codegen.ownTypes_special(p.Type()) {
+            return (arena.Row<types.Type> {}, out, false)
+        }
+        r#in.push(p.Type())
+    }
+    out = x.Ret()
+    if (out.kind == .Unit && !out.is_nullable) || out.kind == .Null {
+    } else if codegen.ownTypes_special(out) {
+        return (arena.Row<types.Type> {}, out, false)
+    } else if types.HeldAs(out).IsPrimitive() {
+        out = types.HeldAs(out).Nullable()
+    }
+    return (r#in, out, true)
+}
 
-/// Converts the result of a lambda from its type to the one that the method returns. As with kotlinc, the result of a generic call gets the
-/// lambda's type first. The exceptions are a suspend lambda, and one without a class whose result is of a value class over a primitive or
-/// nullable type: that returns a box.
-pub fn GenPtr.lambdaResult(g: codegen.GenPtr, from: types.Type, to: types.Type) needs { arena.Memory } {
-    if !g.sm().is_nil() {
-        g.coerce(from, to)
+@overflow(wrap)
+pub fn ownTypes_special(t: types.Type) -> bool needs { arena.Memory } {
+    match t.kind {
+        .Unit | .Nothing | .Null | .Invalid => {
+            return true
+        }
+        _ => {}
+    }
+    return types.IsValue(types.HeldAs(t))
+}
+
+// refSignature returns the generic signature of the class of function
+// reference x, as kotlinc's, whose superclass is super and which
+// implements function type iface: an adapted reference's toString is its
+// Function1<A, B>, with the function's own types.
+@overflow(wrap)
+pub fn refSignature(x: syntax.LambdaPtr, super: arena.Bytes, iface: arena.Bytes) -> arena.Bytes needs { arena.Memory } {
+    let ps = x.T_args().List().sub(0, x.T_args().Len() - 1)
+    let ret = x.T_args().Get(x.T_args().Len() - 1).T
+    let params = arena.Row.zeros<types.Type>(ps.len())
+    for i in 0i64..ps.len() {
+        let p = ps.at(i)
+        params.set(i, p.T)
+    }
+    let syms = x.ParamSyms()
+    if syms.len() == params.len() {
+        for i in 0i64..syms.len() {
+            let p = syms.at(i)
+            params.set(i, p.Type())
+        }
+    }
+    let f = x.KFun().Sym()
+    if !f.is_nil() {
+        // Its parameters', and its result's unless that is ignored, where
+        // they don't depend on its type arguments.
+        let own = params
+        if x.Ref().Bound().is_nil() && x.Ref().Recv_kind() != .Invalid && own.len() > 0 {
+            own = own.from(1)
+        }
+        for i in 0i64..own.len() {
+            let k = i
+            if !x.KFun().ArgMap().is_nil() && i < x.KFun().ArgMap().len() {
+                k = x.KFun().ArgMap().at(i)
+            }
+            let n = f.Params().len()
+            if k >= n && n > 0 && f.Params().at(n - 1).Vararg() {
+                k = n - 1
+            }
+            if k < 0 || k >= f.Params().len() || codegen.hasTypeParam(f.Params().at(k).Type()) {
+                continue
+            }
+            let p = f.Params().at(k)
+            own.set(i, p.Type())
+            if p.Vararg() && (x.KFunFlags() & 2) != 0 {
+                own.set(i, types.ArrayElem(p.Type()))
+            }
+        }
+        if ret.kind != .Unit && x.KFun().T_kind() != .Invalid && x.KFun().T_kind() != .Nothing {
+            ret = x.KFun().T()
+        }
+    }
+    let text = codegen.joined(["L", super.view(), ";L", iface.view(), "<"])
+    for p in params.view() { text.push_bytes(codegen.type_signature(p, .Declared)) }
+    if x.Suspend() {
+        text.push_bytes("Lkotlin/coroutines/Continuation<-")
+        text.push_bytes(codegen.type_signature(ret, .Declared))
+        text.push_bytes(">;Ljava/lang/Object;>;Lkotlin/coroutines/jvm/internal/SuspendFunction;")
+    } else {
+        text.push_bytes(codegen.type_signature(ret, .Declared))
+        text.push_bytes(">;")
+    }
+    return codegen.lasting_text(text)
+}
+
+// classMethod generates a method of a lambda's class, c: l's body,
+// which is the lambda's or a property reference's setter, whose captures
+// are among the getter's. It takes in and returns out, erased types, and
+// reads the captures from c's fields.
+@overflow(wrap)
+pub fn GenPtr.classMethod(g: codegen.GenPtr, c: classfile.ClassPtr, l: syntax.LambdaPtr, method: arena.Bytes, samDesc: arena.Bytes, r#in: arena.Row<types.Type>, out: types.Type, unit: bool, reified: rt.Ptr<bool>) needs { arena.Memory } {
+    let name = c.Name()
+    let r#self = arena.text("L").concat(c.Name()).concat(arena.text(";"))
+    let lc = codegen.LambdaCtxPtr.new_(codegen.LambdaCtx { slots: arena.Table.new<types.VarSymPtr, i64>(), out: out, unit: unit, class: true })
+    let t2_ = g.thisClass()
+    let t3_ = g.copyStack()
+    let t4_ = g.lines().inLambda()
+    let t5_ = g.reifiedSubst()
+    let lg = codegen.GenPtr.new_(codegen.Gen { file: g.file(), cls: c, owner: t2_, shared: g.shared(), copied: t3_, prefix: arena.text("invoke$$lambda"), lam: lc, noLines: g.noLines(), lines: t4_, publicInline: true, reifiedUse: reified, lambdaReified: t5_ })
+    lg.set_code(c.NewMethod(jvm.ACC_PUBLIC | jvm.ACC_FINAL, method, samDesc))
+    lg.set_retType(codegen.lambdaRet(l))
+    let code = lg.code()
+    let _ = code.AllocLocal(r#self)
+    let syms = l.ParamSyms()
+    if g.shared().opts_JavaParameters() {
+        codegen.name_params(c.LastMethod(), codegen.erased_names(syms.view()))
+    }
+    let args = -1i64
+    // FunctionN's invoke takes an array
+    if samDesc.is("([Ljava/lang/Object;)Ljava/lang/Object;") && r#in.len() > 22 {
+        args = code.AllocLocal(arena.text("[Ljava/lang/Object;"))
+    }
+    let slots = arena.Row.zeros<i64>(r#in.len())
+    // and a composable's Composer and change flags
+    for i in 0i64..r#in.len() {
+        slots.set(i, code.AllocLocal(codegen.desc(r#in.at(i))))
+    }
+    if args >= 0 {
+        codegen.spreadArgs(code, args, slots)
+    }
+    if l.This() {
+        let owner = arena.text("L").concat(g.thisClass().Name()).concat(arena.text(";"))
+        lc.set_this(code.AllocLocal(owner))
+        code.Local(jvm.ALOAD, 0)
+        code.FieldInsn(jvm.GETFIELD, name, arena.text("this$0"), owner)
+        code.Local(jvm.ASTORE, lc.this())
+    }
+    let items = l.Captures()
+    for v in items.view() {
+        let slot = code.AllocLocal(codegen.storageDesc(v))
+        code.Local(jvm.ALOAD, 0)
+        code.FieldInsn(jvm.GETFIELD, name, codegen.distinctField(l.Captures(), v, arena.Table<arena.Bytes, bool> {}, codegen.lambdaField), codegen.storageDesc(v))
+        code.Local(codegen.storeOpOf(codegen.storageDesc(v)), slot)
+        lc.slots().set(v, slot)
+    }
+    for i in 0i64..syms.len() {
+        let p = syms.at(i)
+        let boxed = types.Unboxed(p.Type()) && (!types.IsValue(types.HeldAs(r#in.at(i))))
+        // A Unit parameter is never read: a Unit value is nothing on
+        // the stack. A Nothing or Nothing? one, as for a star
+        // projection's type argument, is null, which needs no cast.
+        let unit = (p.Type_kind() == .Unit && !p.Type_is_nullable()) || p.Type_kind() == .Null || p.Type_kind() == .Nothing
+        if (codegen.desc(r#in.at(i)).eq(codegen.desc(p.Type())) && !boxed) || unit {
+            if p.Type_kind() == .Null && !r#in.at(i).IsPrimitive() && !codegen.desc(r#in.at(i)).eq(codegen.desc(p.Type())) {
+                // but what an unchecked cast made one fails here, as kotlinc's
+                lg.code().Local(jvm.ALOAD, slots.at(i))
+                lg.code().Checkcast(arena.text("java/lang/Void"))
+                slots.set(i, lg.code().AllocLocal(codegen.desc(p.Type())))
+                lg.code().Local(jvm.ASTORE, slots.at(i))
+            }
+            g.setSlot(p, slots.at(i))
+            lg.named(p)
+            continue
+        }
+        code.Local(codegen.loadOp(r#in.at(i)), slots.at(i))
+        if r#in.at(i).IsPrimitive() {
+            lg.coerce(r#in.at(i), p.Type())
+        } else {
+            lg.castErased(r#in.at(i), p.Type())
+        }
+        g.setSlot(p, code.AllocLocal(codegen.desc(p.Type())))
+        lg.named(p)
+        code.Local(codegen.storeOp(p.Type()), g.slot(p))
+    }
+    if l.Composable() {
+        lg.composeLambdaStart(l, slots.from(syms.len()))
+    }
+    if !l.KFun().is_nil() && l.Suspend() && !l.KFun().Sym().is_nil() && l.KFun().Sym().Suspend() {
+        // A reference to a suspend function, whose invoke passes the
+        // function its continuation, the last parameter, and returns
+        // what it returns, as a suspend function in tail form does.
+        let items = slots.sub(0, slots.len() - 1)
+        for i in 0i64..items.len() {
+            let k = items.at(i)
+            code.NameLocal(k, arena.text("p").concat(arena.Bytes.from_i64(i)))
+            // as kotlinc's, for wrapContinuation
+        }
+        lg.set_sm(codegen.StateMachinePtr.new_(codegen.StateMachine { name: code.Name(), completion: slots.at(slots.len() - 1), ret: types.Type.Nullable(types.AnyType), tails: { let t16_ = arena.Table.with_room<syntax.CallPtr, bool>(1)
+t16_.set(l.KFun(), true)
+t16_ } }))
+        lg.expr(l.KFun().as_node())
+        lg.check()
         return
     }
-    let held = types.HeldAs(from)
-    let own = from
-    if types.IsValue(held) && !g.lam().class() {
-        let value = held.class.Underlying().Type()
-        if value.IsPrimitive() || types.MayBeNull(value) { own = types.Boxed(from) }
+    if l.Ret_kind() == .Unit {
+        lg.block(l.Body(), types.UnitType, false)
+        if code.Reachable() {
+            lg.line(l.Body().End())
+            lg.lambdaReturn(syntax.Node {})
+        }
+        if l.Composable() {
+            lg.composeLambdaSkip()
+        }
+    } else {
+        lg.block(l.Body(), codegen.lambdaRet(l), true)
+        lg.lambdaResult(l.Ret(), out)
+        lg.endGroups(0)
+        code.Op(codegen.returnOp(out))
     }
-    g.coerce(from, own)
-    g.keepCast()
-    g.coerce(own, to)
+    lg.check()
 }
 
-/// Pushes the result of a lambda as type `t`. `return@label` without a value returns `Unit`, which is an object if the lambda's result type is
-/// another one.
-pub fn GenPtr.resultAs(g: codegen.GenPtr, value: syntax.Node, t: types.Type) needs { arena.Memory } {
-    if !value.is_nil() { g.exprAs(value, if t.kind == .Unit { types.UnitType } else { t }) } else if t.kind != .Unit { g.push_unit() }
+// invokeBridge writes the bridge of a lambda's class c: the interface's
+// method name of descriptor d, which calls the class's own of descriptor
+// target.
+@overflow(wrap)
+pub fn GenPtr.invokeBridge(g: codegen.GenPtr, c: classfile.ClassPtr, name: arena.Bytes, d: arena.Bytes, target: arena.Bytes) needs { arena.Memory } {
+    let bg = codegen.GenPtr.new_(codegen.Gen { file: g.file(), cls: c, owner: g.owner(), shared: g.shared(), noLines: 1 })
+    bg.set_code(c.NewMethod(jvm.ACC_PUBLIC | jvm.ACC_BRIDGE | jvm.ACC_SYNTHETIC, name, d))
+    let _ = bg.code().AllocLocal(arena.text("L").concat(c.Name()).concat(arena.text(";")))
+    bg.code().Local(jvm.ALOAD, 0)
+    let to = classfile.DescParams(target)
+    let items = classfile.DescParams(d)
+    for i in 0i64..items.len() {
+        let pd = items.at(i)
+        let t3_ = codegen.loadOpOf(pd)
+        let t4_ = bg.code().AllocLocal(pd)
+        bg.code().Local(t3_, t4_)
+        bg.convertDesc(pd, to.at(i))
+    }
+    bg.invoke(jvm.INVOKEVIRTUAL, c.Name(), name, target)
+    if classfile.RetDesc(target).is("V") {
+        bg.unitValue()
+    }
+    bg.code().Op(jvm.ARETURN)
+    bg.check()
 }
 
-/// Whether the methods of lambdas and local functions are in an interface: not if they are in its `DefaultImpls`. The initializers of a
-/// companion's `@JvmField` properties are, which the interface's static initializer runs.
-pub fn GenPtr.inInterface(g: codegen.GenPtr) -> bool needs { arena.Memory } { g.cls().Access() & jvm.ACC_INTERFACE != 0 }
+// funAdapter writes the FunctionAdapter methods of class c, the object of
+// reference x converted to a fun interface: getFunctionDelegate returns a
+// new FunctionReference to the function, with the receiver of x::f that
+// c holds in the field that field names, and equals and hashCode compare
+// them.
+@overflow(wrap)
+pub fn GenPtr.funAdapter(g: codegen.GenPtr, c: classfile.ClassPtr, x: syntax.LambdaPtr, field: (types.VarSymPtr) -> arena.Bytes) needs { arena.Memory } {
+    g.set_code(c.NewMethod(jvm.ACC_PUBLIC | jvm.ACC_FINAL, arena.text("getFunctionDelegate"), arena.text("()Lkotlin/Function;")))
+    c.LastMethod().SetSignature(arena.text("()Lkotlin/Function<*>;"))
+    let _ = g.code().AllocLocal(arena.text("L").concat(c.Name()).concat(arena.text(";")))
+    let super = codegen.function_reference_base(x)
+    g.code().New(super)
+    g.code().Op(jvm.DUP)
+    let v = x.Ref().Bound()
+    let receiver = if v.is_nil() { arena.Bytes {} } else { field(v) }
+    g.construct_function_reference(x, super.view(), !v.is_nil(), { =>
+        g.code().Local(jvm.ALOAD, 0)
+        g.code().FieldInsn(jvm.GETFIELD, c.Name(), receiver, codegen.storageDesc(v))
+        g.boxReceiver(v.Type())
+    }, { p =>
+        g.code().Local(jvm.ALOAD, 0)
+        g.code().FieldInsn(jvm.GETFIELD, c.Name(), field(p), codegen.storageDesc(p))
+    }, { =>
+        g.code().Local(jvm.ALOAD, 0)
+        g.code().FieldInsn(jvm.GETFIELD, c.Name(), arena.text("this$0"), arena.text("L").concat(g.thisClass().Name()).concat(arena.text(";")))
+    })
+    g.code().Checkcast(arena.text("kotlin/Function"))
+    g.code().Op(jvm.ARETURN)
+    g.check()
+    g.adapterEquality(codegen.samIface(x).view())
+}
+
+// hasTypeParam reports whether type t names a type parameter.
+@overflow(wrap)
+pub fn hasTypeParam(t: types.Type) -> bool needs { arena.Memory } {
+    if t.kind == .TypeParam || t.kind == .TypeVar {
+        return true
+    }
+    let t1_ = types.ArgsPtr.Len(t.args)
+    let i: i64 = 0
+    while i < t1_ {
+        if codegen.hasTypeParam(types.ArgsPtr.Get(t.args, i).T) {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+// lamCaptures reports whether the lambda whose method is being generated
+// captures v.
+@overflow(wrap)
+pub fn GenPtr.lamCaptures(g: codegen.GenPtr, v: types.VarSymPtr) -> bool needs { arena.Memory } {
+    if g.lam().is_nil() {
+        return false
+    }
+    let ok = g.lam().slots().has(v)
+    return ok
+}
+
+// classCaptures reports whether the local or anonymous class whose method
+// is being generated captures v, which loadCaptures copied to a local.
+@overflow(wrap)
+pub fn GenPtr.classCaptures(g: codegen.GenPtr, v: types.VarSymPtr) -> bool needs { arena.Memory } {
+    if g.owner().is_nil() {
+        return false
+    }
+    let (cd, ok) = syntax.ClassDeclPtr.narrow(g.owner().Decl())
+    return ok && (cd.Captures().index_of(v, { a, b => a == b }) >= 0)
+}

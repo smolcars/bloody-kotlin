@@ -479,6 +479,8 @@ that returns one. None has a fix planned yet.
   `val n = m ?: run { x = f(); 1 }`, or an `if` or a `when` whose branch ends with such a
   lambda. JetBrains' overlooks the assignment, so this throws if `f()` returns `null`. It is
   sound if the lambda checks `x` again. The same goes for a `when (e)` after `if (e == E.X) return`.
+- `o.x.length` after `if (o.x == null) return` and `run { o = next() }`, or an object whose
+  initializers assign `o`. JetBrains' overlooks that too, but only for properties of a variable.
 - `when (s) { null, is A -> when (s) { null -> 1; is A -> 2 }; else -> 3 }` for a sealed type.
 - Compose: a `try` around an object whose initializer declares a local `val m by D()` with
   a composable `getValue` and never reads `m`.

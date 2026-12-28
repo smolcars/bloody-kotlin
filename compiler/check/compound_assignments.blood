@@ -1,0 +1,325 @@
+/// `x += v`, `x[i] += v` and `x++` on types whose operators are functions.
+namespace check
+
+/// Declares a temporary for `x`, which is checked already and has the type `t`. `what` is a part of its name.
+pub fn CheckerPtr.temp(c: check.CheckerPtr, p: syntax.Pos, what: arena.Bytes, x: syntax.Node, t: types.Type) -> syntax.VarStmtPtr needs { rt.Go } {
+    c.set_temps(c.temps() + 1)
+    let variable = syntax.VarStmtPtr.new_(syntax.VarStmt { P: p, Name: arena.Bytes.of("<${what.to_str()}${c.temps()}>"), Init: check.checked(x, t).as_node() })
+    c.varStmt(variable)
+    variable
+}
+
+/// A use of the temporary `vs` at `p`.
+pub fn tempRef(vs: syntax.VarStmtPtr, p: syntax.Pos) -> syntax.IdentPtr needs { rt.Go } {
+    syntax.IdentPtr.new_(syntax.Ident { exprBase: syntax.ExprBase { P: p }, Name: vs.Name() })
+}
+
+/// The member `m` of the value that `recv` keeps.
+pub fn tempMember(recv: syntax.VarStmtPtr, p: syntax.Pos, m: syntax.MemberPtr) -> syntax.Node needs { rt.Go } {
+    syntax.MemberPtr.new_(syntax.Member { exprBase: syntax.ExprBase { P: m.P() }, X: check.tempRef(recv, p).as_node(), Name: m.Name() }).as_node()
+}
+
+/// How to read the target of an assignment again, after the statements that change it. Each read is a new
+/// expression, because the checker keeps the type in it. Only `Same` returns the target itself.
+@repr(C, u32)
+@derive(Copy)
+pub enum Reread {
+    None
+    /// Any other target: the target itself.
+    Same(rt.Ptr<syntax.Node>)
+    Name(syntax.IdentPtr)
+    /// `x.name`, where reading `x` twice has no effect.
+    Member(syntax.MemberPtr)
+    /// `x.name`, with `x` in a temporary.
+    TempMember(rt.Ptr<(syntax.VarStmtPtr, syntax.Pos, syntax.MemberPtr)>)
+    /// `x[i]`, with `x` and each index in a temporary.
+    Element(rt.Ptr<KeptElement>)
+}
+
+/// The element `at` whose array and indices are in temporaries.
+@derive(Copy)
+pub struct KeptElement {
+    array: syntax.VarStmtPtr
+    indices: arena.Row<syntax.VarStmtPtr>
+    position: syntax.Pos
+    at: syntax.Pos
+}
+
+pub fn Reread.expr(target: check.Reread) -> syntax.Node needs { rt.Go } {
+    match target {
+        .None => {
+            gen.nil_call()
+            syntax.Node {}
+        }
+        .Same(x) => x.get()
+        .Name(name) => syntax.IdentPtr.new_(syntax.Ident { exprBase: syntax.ExprBase { P: name.P() }, Name: name.Name() }).as_node()
+        .Member(m) => syntax.MemberPtr.new_(syntax.Member { exprBase: syntax.ExprBase { P: m.P() }, X: m.X(), Name: m.Name() }).as_node()
+        .TempMember(parts) => {
+            let (receiver, at, member) = parts.get()
+            check.tempMember(receiver, at, member)
+        }
+        .Element(element) => {
+            let kept = element.get()
+            let indices = arena.Row<syntax.Node> {}
+            for i in kept.indices.view() { indices.push(check.tempRef(i, kept.position).as_node()) }
+            syntax.IndexPtr.new_(syntax.Index { exprBase: syntax.ExprBase { P: kept.at }, X: check.tempRef(kept.array, kept.position).as_node(), Args: indices }).as_node()
+        }
+    }
+}
+
+test "a target to read again is one word" {
+    provide { std.Unsafe, rt.C } {
+        let t = rt.boot("", process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            assert std.mem.size_of<check.Reread>() == 8 && std.mem.align_of<check.Reread>() == 4
+            // Memory that nobody has written holds no callback.
+            assert rt.load<check.Reread>(rt.addr(rt.alloc(8))) is .None
+            let only = rt.Ptr.new<check.Reread>(.Same(rt.Ptr.new<syntax.Node>(syntax.Node { kind: .Ident, h: 12345 })))
+            let x = only.get().expr()
+            assert x.kind == .Ident && x.h == 12345
+        }
+    }
+}
+
+/// Puts the array and the indices of `x`, whose parts are checked already, into temporaries. Returns their declarations and how to read the element.
+priv fn CheckerPtr.keep_element(c: check.CheckerPtr, p: syntax.Pos, x: syntax.IndexPtr) -> (arena.Row<syntax.Node>, check.Reread) needs { rt.Go } {
+    let array = c.temp(p, arena.text("array"), x.X(), syntax.node(x.X()).Type())
+    let statements = arena.Row.of<syntax.Node>([array.as_node()])
+    let indices = arena.Row<syntax.VarStmtPtr> {}
+    for argument in x.Args().view() {
+        let index = c.temp(p, arena.text("index"), argument, syntax.node(argument).Type())
+        indices.push(index)
+        statements.push(index.as_node())
+    }
+    (statements, .Element(rt.Ptr.new<KeptElement>(KeptElement { array: array, indices: indices, position: p, at: x.P() })))
+}
+
+/// Whether `x`, the receiver of a target, can be read twice: it is `this`, a local variable, or a name that isn't a variable. The getter of a property can do
+/// something each time.
+priv fn CheckerPtr.is_read_twice(c: check.CheckerPtr, x: syntax.Node) -> bool needs { rt.Go } {
+    match syntax.node(x) {
+        .This(_) => true
+        .Ident(name) => c.r#scope().lookup(name.Name()).2 || !c.isVar(name.Name())
+        _ => false
+    }
+}
+
+/// Checks `target = value(target)`, for a `target` that is checked already. Returns the statements and how to read the target after them. What it is read from is
+/// evaluated only once.
+pub fn CheckerPtr.reassign(c: check.CheckerPtr, p: syntax.Pos, target: syntax.Node, tt: types.Type, value: (syntax.Node) -> syntax.Node) -> (arena.Row<syntax.Node>, check.Reread) needs { rt.Go } {
+    let statements = arena.Row<syntax.Node> {}
+    let reread = check.Reread.None
+    match syntax.node(target) {
+        .Ident(name) => { reread = .Name(name) }
+        .Member(member) => if c.is_read_twice(member.X()) { reread = .Member(member) } else {
+            let receiver = c.temp(p, arena.text("receiver"), member.X(), syntax.node(member.X()).Type())
+            statements.push(receiver.as_node())
+            reread = .TempMember(rt.Ptr.new<(syntax.VarStmtPtr, syntax.Pos, syntax.MemberPtr)>((receiver, p, member)))
+        }
+        .Index(element) => {
+            let (kept, again) = c.keep_element(p, element)
+            statements = kept
+            reread = again
+        }
+        _ => { reread = .Same(rt.Ptr.new<syntax.Node>(target)) }
+    }
+    let read = reread.expr()
+    let t = c.value(read, check.noWant)
+    let written = reread.expr()
+    let assignment = syntax.AssignPtr.new_(syntax.Assign { P: p, Op: syntax.ASSIGN, Target: written, Value: value(check.checked(read, t).as_node()) })
+    c.assign(assignment)
+    (statements.with(assignment.as_node()), reread)
+}
+
+// Errors
+
+/// Reports an assignment operator that isn't a function of `Unit`, but returns a `t`.
+pub fn CheckerPtr.wantUnit(c: check.CheckerPtr, p: syntax.Pos, name: arena.Bytes, t: types.Type) needs { rt.Go } {
+    if t.kind != .Invalid && t.kind != .Unit { c.report(p, "ASSIGNMENT_OPERATOR_SHOULD_RETURN_UNIT", "function '${name.to_str()}' should return Unit") }
+}
+
+/// Checks `v`, the value of an operator that is ambiguous or doesn't exist, as the argument of an unresolved call: the errors in the bodies of its lambdas are
+/// reported. It is checked only once, which matters for nested `x[i] += { x[i] += { } }`.
+pub fn CheckerPtr.unresolvedArg(c: check.CheckerPtr, v: syntax.Node) needs { rt.Go } {
+    if v.is_nil() || syntax.node(v) is .Checked(_) { return }
+    let _ = c.args(probe_call(arena.Row.of<syntax.Node>([v])), check.CalleePtr {})
+}
+
+/// `unresolvedArg` for the value of an ambiguous operator. kotlinc completes neither call then, and doesn't report that the types in `id { t -> A() }` and
+/// `id(::foo)` can't be inferred, unless they are in the body of a lambda.
+priv fn CheckerPtr.check_ambiguous_value(c: check.CheckerPtr, v: syntax.Node) needs { rt.Go } {
+    let before = c.errs().len()
+    c.unresolvedArg(v)
+    if c.errs().len() == before || v.is_nil() { return }
+    let bodies = arena.Row<check.Span> {}
+    syntax.Inspect(v, { n =>
+        if syntax.node(n) is .Lambda(lambda) && !lambda.Body().is_nil() && lambda.Body().Stmts().len() > 0 {
+            bodies.push(check.Span { r#from: syntax.StmtPos(lambda.Body().Stmts().at(0)), to: lambda.Body().End() })
+        }
+        true
+    })
+    let kept = c.errs().sub(0, before)
+    for e in c.errs().from(before).view() {
+        let at = e.Pos()
+        let is_in_body = bodies.any_match({ body => !at.Before(body.r#from) && (syntax.Pos.same(body.to, syntax.Pos {}) || at.Before(body.to)) })
+        if is_in_body || !checks.is_open_type_error(e.Name().to_str(), e.Msg().to_str()) { kept.push(e) }
+    }
+    c.set_errs(kept)
+}
+
+priv fn CheckerPtr.report_either_operator(c: check.CheckerPtr, p: syntax.Pos, assign_name: arena.Bytes, name: arena.Bytes, v: syntax.Node) needs { rt.Go } {
+    c.report(p, "ASSIGN_OPERATOR_AMBIGUITY", "assignment operators ambiguity: '${assign_name.to_str()}' and '${name.to_str()}' both apply")
+    c.check_ambiguous_value(v)
+}
+
+/// Reports `x[i] op= v` as one unresolved operator `assign_name` if only the call of `set` in `x.set(i, x.get(i) op v)` has errors, which are those after the
+/// first `before`. `value` is what is set.
+priv fn CheckerPtr.report_unset_element(c: check.CheckerPtr, p: syntax.Pos, assign_name: arena.Bytes, value: syntax.Node, before: i64) needs { rt.Go } {
+    if c.errs().len() == before || syntax.node(value).Type().kind == .Invalid { return }
+    if c.errs().from(before).any_match({ e => !checks.is_error_of_set(e.Name().to_str()) }) { return }
+    c.set_errs(c.errs().sub(0, before))
+    c.report(p, "UNRESOLVED_REFERENCE", "unresolved reference: ${assign_name.to_str()}")
+}
+
+// Elements
+
+/// Checks the receiver and the indices of `x`. Returns the type of the receiver.
+priv fn CheckerPtr.check_indexed(c: check.CheckerPtr, x: syntax.IndexPtr) -> types.Type needs { rt.Go } {
+    let t = c.value(c.standalone(x.X()), check.noWant)
+    x.set_X(check.checked(x.X(), t).as_node())
+    if t.kind == .Invalid { return t }
+    if x.Args().any_match({ argument => syntax.node(argument) is .Lambda(_) }) {
+        // A lambda or a reference gets its type from the parameter of `get`: `A[::f] += 1` for a `get(IFoo)`.
+        let read = syntax.IndexPtr.new_(syntax.Index { exprBase: syntax.ExprBase { P: x.P() }, X: check.checked(x.X(), t).as_node(), Args: x.Args().duplicate() })
+        let _ = c.value(read.as_node(), check.noWant)
+        for i in 0..x.Args().len() {
+            let argument = x.Args().at(i)
+            if syntax.node(argument) is .Lambda(lambda) { x.Args().set(i, check.checked(argument, lambda.T()).as_node()) }
+        }
+    }
+    for i in 0..x.Args().len() {
+        let argument = x.Args().at(i)
+        if !(syntax.node(argument) is .Checked(_)) { x.Args().set(i, check.checked(argument, c.value(argument, check.noWant)).as_node()) }
+    }
+    t
+}
+
+/// Checks a compound assignment of `ix`, `x[i] op= arg`, or `x[i]++` if `assignOp` is empty. `value` makes the new value of the one that is read. The result is
+/// `x.get(i).plusAssign(arg)` or `x.set(i, x.get(i) op arg)`, with `x` and `i` in temporaries, and how to read the element after it. It is false for an element of
+/// an array, which is assigned directly.
+pub fn CheckerPtr.indexCompound(c: check.CheckerPtr, p: syntax.Pos, ix: syntax.IndexPtr, assignOp: arena.Bytes, arg: syntax.Node, value: (syntax.Node) -> syntax.Node) -> (arena.Row<syntax.Node>, check.Reread, bool) needs { rt.Go } {
+    let nothing = arena.Row<syntax.Node> {}
+    let t = c.check_indexed(ix)
+    if t.kind == .Invalid { return (nothing, .None, false) }
+    let has_operator = !assignOp.is_empty()
+    if t.NonNull().IsArray() && ix.Args().len() == 1 {
+        let index = syntax.node(ix.Args().at(0)).Type().kind
+        // An array whose elements have an error type has no operator.
+        if has_operator && index == .Int && !t.is_nullable && types.ArrayElem(t).kind == .Invalid { c.report(p, "UNRESOLVED_REFERENCE", "unresolved reference: ${assignOp.to_str()}") }
+        if index == .Int || index == .Invalid { return (nothing, .None, false) }
+    }
+    let (statements, element) = c.keep_element(p, ix)
+    let read = element.expr()
+    let own = c.value(read, check.noWant)
+    if own.kind == .Invalid {
+        c.unresolvedArg(arg)
+        return (statements, element, true)
+    }
+    if !c.stub(own.Flex()).is_nil() {
+        // `this[0] += "K"` doesn't say what a builder's element is, as `get(0) + "K"` does.
+        c.report(ix.P(), "BUILDER_INFERENCE_STUB_RECEIVER", "the type of a receiver hasn't been inferred yet. Specify type argument for generic parameter '${types.Type.Param(own.Flex()).Name().to_str()}' explicitly.")
+        return (statements, element, true)
+    }
+    let probe = probe_call(arena.Row.of<syntax.Node>([arg]))
+    if has_operator && !check.builtinOperand(own) && c.hasFun(own.NonNull(), assignOp, probe) {
+        let name = assignOp.trim_suffix(arena.text("Assign"))
+        if c.hasFun(own.NonNull(), name, probe) && c.is_assignable_element(t, ix.Args().len(), own, name, probe) {
+            c.report_either_operator(p, assignOp, name, arg)
+            return (statements, element, true)
+        }
+        return (statements.with(c.assign_by_operator(p, check.checked(read, own).as_node(), assignOp, arg)), element, true)
+    }
+    let written = element.expr()
+    let assignment = syntax.AssignPtr.new_(syntax.Assign { P: p, Op: syntax.ASSIGN, Target: written, Value: value(check.checked(read, own).as_node()) })
+    let before = c.errs().len()
+    c.assign(assignment)
+    if has_operator { c.report_unset_element(p, assignOp, assignment.Value(), before) }
+    (statements.with(assignment.as_node()), element, true)
+}
+
+/// The statement `receiver.name(value)`, the call of an assignment operator.
+priv fn CheckerPtr.assign_by_operator(c: check.CheckerPtr, p: syntax.Pos, receiver: syntax.Node, name: arena.Bytes, value: syntax.Node) -> syntax.Node needs { rt.Go } {
+    let (call, t) = c.opCall(p, receiver, name, arena.Row.of<syntax.Node>([value]), check.noWant)
+    c.wantUnit(p, name, t)
+    syntax.ExprStmtPtr.new_(syntax.ExprStmt { X: call.as_node() }).as_node()
+}
+
+// Variables
+
+/// Checks `s`, an `x op= v` whose target is checked already, has the type `tt` and can hold a `want`. `mutable` says whether it can be assigned, and `dropped` is
+/// the error that it can't. `recv` is the target with its smart cast to `rt_`, or nil. It is `x.plusAssign(v)` or `x = x.plus(v)`, or ambiguous if both are possible.
+/// Returns whether the smart casts of `x` are right after it: the first leaves `x` as it is, and the second gives it those of its value.
+pub fn CheckerPtr.compoundOp(c: check.CheckerPtr, s: syntax.AssignPtr, tt: types.Type, want: types.Type, mutable: bool, recv: syntax.Node, rt_: types.Type, dropped: syntax.ErrorPtr) -> bool needs { rt.Go } {
+    let assign_name = check.operator_function(s.Op())
+    let operator = check.arithOf(s.Op())
+    let name = check.operator_function(operator)
+    let (receiver, t) = if recv.is_nil() { (check.checked(s.Target(), tt).as_node(), tt) } else { (recv, rt_) }
+    let probe = probe_call(arena.Row.of<syntax.Node>([s.Value()]))
+    let has_assign = c.hasFun(t.NonNull(), assign_name, probe)
+    let has_operator = c.hasFun(t.NonNull(), name, probe)
+    // What `plus` returns has to fit the type of `x` and that of its smart cast.
+    let is_assignable = has_assign && has_operator && mutable && c.is_assignable_operator(t.NonNull(), name, probe, want) && (recv.is_nil() || c.is_assignable_operator(t.NonNull(), name, probe, t))
+    if c.is_either_operator(s, t, assign_name, name, probe, is_assignable) {
+        s.set_Ambiguous(true)
+        c.report_either_operator(s.P(), assign_name, name, s.Value())
+        return false
+    }
+    // kotlinc tries both, and takes `x = x.plus(v)` if only `plus` fits, for a `val` too: `l += 1` for an `ArrayList<String>`.
+    if has_assign && !(has_operator && c.is_only_operator(s.P(), receiver, assign_name, name, s.Value())) {
+        s.set_Stmts(arena.Row.of<syntax.Node>([c.assign_by_operator(s.P(), receiver, assign_name, s.Value())]))
+        return true
+    }
+    if !has_operator {
+        c.report_no_compound(s, receiver, t, assign_name, name, probe)
+        return false
+    }
+    // Then `x = x.plus(v)` is checked for the errors of `plus`.
+    let is_refused = !dropped.is_nil() && dropped.Name().is("VAL_REASSIGNMENT")
+    if !mutable && !is_refused {
+        c.report(syntax.node(s.Target()).Pos(), "VARIABLE_EXPECTED", "val cannot be reassigned")
+        return false
+    }
+    let made = syntax.Node {}
+    let before = c.errs().len()
+    let (statements, _) = c.reassign(s.P(), s.Target(), tt, { read =>
+        made = syntax.BinaryPtr.new_(syntax.Binary { exprBase: syntax.ExprBase { P: s.P() }, Op: operator, X: read, Y: s.Value() }).as_node()
+        made
+    })
+    s.set_Stmts(statements)
+    if syntax.node(s.Target()) is .Index(_) && !made.is_nil() { c.report_unset_element(s.P(), assign_name, made, before) }
+    c.errs().len() == before
+}
+
+/// Reports `s`, whose target `receiver` of the type `t` has neither the operator `assign_name` nor `name` for its value.
+priv fn CheckerPtr.report_no_compound(c: check.CheckerPtr, s: syntax.AssignPtr, receiver: syntax.Node, t: types.Type, assign_name: arena.Bytes, name: arena.Bytes, probe: syntax.CallPtr) needs { rt.Go } {
+    let without_context = c.contextlessFun(t.NonNull(), assign_name, probe)
+    if !without_context.is_nil() {
+        c.noContextArg(s.P(), without_context)
+        return c.unresolvedArg(s.Value())
+    }
+    let class = c.classOf(t)
+    for candidate in [assign_name, name] {
+        if !c.objectOperator(receiver, class, candidate) { continue }
+        c.report(s.P(), "NOT_FUNCTION_AS_OPERATOR", "object '${candidate.to_str()}' cannot be used as operator")
+        return c.unresolvedArg(s.Value())
+    }
+    let arguments = arena.Row.of<syntax.Node>([s.Value()])
+    if c.opProperty(receiver, t, assign_name, arguments) { return c.report(s.P(), "NOT_FUNCTION_AS_OPERATOR", "property '${assign_name.to_str()}' cannot be used as operator") }
+    for candidate in [assign_name, name] {
+        if !c.hasOperatorNamed(t.NonNull(), candidate) { continue }
+        // Its errors say why it doesn't take the value.
+        let _ = c.opCall(s.P(), receiver, candidate, arguments, check.noWant)
+        return
+    }
+    if !c.intersectionWrongRecv(s.P(), name, t, false) { c.report(s.P(), "UNRESOLVED_REFERENCE", "operator '${syntax.Kind_String(s.Op()).to_str()}' cannot be applied to ${c.shown(t)}") }
+}

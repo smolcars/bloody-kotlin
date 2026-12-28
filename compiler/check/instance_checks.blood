@@ -1,0 +1,125 @@
+/// `x is T`, `x as T` and `is T` in a `when`.
+namespace check
+
+/// A check whose result is judged again when the type variables of a builder in it are known.
+@derive(Copy)
+priv enum InstanceCheck {
+    Is(syntax.IsPtr)
+    Condition(syntax.WhenCondPtr)
+}
+
+@derive(Copy)
+priv struct LaterCheck {
+    c: check.CheckerPtr
+    check: InstanceCheck
+    declared: types.Type
+    subject: types.Type
+}
+
+pub fn CheckerPtr.isExpr(c: check.CheckerPtr, x: syntax.IsPtr) -> types.Type needs { rt.Go } {
+    let subject = c.value(c.standalone(x.X()), check.noWant)
+    let v = c.narrowSym(x.X())
+    let known = if v.is_nil() { rt.Slice<types.Type> {} } else { c.earlier_casts(x.X(), v).push(v.Type()) }
+    x.set_Target(c.checkTarget(x.Ref(), subject, known, true))
+    // kotlinc judges the type before smart casts.
+    let declared = if v.is_nil() || v.Type_K() == types.Invalid { subject } else { v.Type() }
+    c.check_instance(InstanceCheck.Is(x), declared, subject)
+    c.note_type_facts(x.h, x.X(), subject)
+    types.BoolType
+}
+
+/// Checks `is T` or `!is T`, the condition `condition` of the `when` `x`, whose subject has the type `subject`.
+pub fn CheckerPtr.whenIsCheck(c: check.CheckerPtr, x: syntax.WhenPtr, condition: syntax.WhenCondPtr, subject: types.Type) needs { rt.Go } {
+    // `when (val v = x)` has a new variable.
+    let has_variable = !x.SubjVar().is_empty()
+    let v = if has_variable { types.VarSymPtr {} } else { c.narrowSym(x.Subject()) }
+    c.check_instance(InstanceCheck.Condition(condition), if v.is_nil() { subject } else { v.Type() }, subject)
+    c.note_type_facts(condition.h, if has_variable { syntax.Node {} } else { x.Subject() }, subject)
+    if !has_variable || x.SubjSym().is_nil() { return }
+    // What the branches before made of it.
+    let t = c.r#scope().narrowedMember(types.VarSymPtr {}, x.SubjSym(), subject)
+    if t.K == types.Invalid || types.Type.same(t, subject) { return }
+    let facts = c.typeFacts().get(condition.h)
+    facts.casts = facts.casts.push(t)
+    c.typeFacts().set(condition.h, facts)
+}
+
+/// Reports a check that has only one possible result, now and, if a type has a variable of a builder in it, when that is inferred.
+priv fn CheckerPtr.check_instance(c: check.CheckerPtr, x: InstanceCheck, declared: types.Type, subject: types.Type) needs { rt.Go } {
+    let variables = c.stubs()
+    // The check says nothing about such a variable.
+    let has_variables = c.hasStub(declared) || c.hasStub(subject)
+    if has_variables { c.set_stubs(rt.Map<types.TypeParamSymPtr, check.StubRunPtr> {}) }
+    c.report_impossible(x, declared, subject)
+    if has_variables { c.set_stubs(variables) }
+    if declared.HasVars() || subject.HasVars() { c.pclaDefer(rt.Func.of(3, rt.Ptr.new<LaterCheck>(LaterCheck { c: c, check: x, declared: declared, subject: subject }).h)) }
+}
+
+/// Judges a check again, with the types `inferred` for the variables.
+pub fn check_instance_again(later: u32, inferred: rt.Map<types.TypeParamSymPtr, types.Arg>) needs { rt.Go } {
+    let x = (rt.Ptr<LaterCheck> { h: later }).get()
+    x.c.report_impossible(x.check, types.Subst_Apply(inferred, x.declared), types.Subst_Apply(inferred, x.subject))
+}
+
+priv fn CheckerPtr.report_impossible(c: check.CheckerPtr, x: InstanceCheck, declared: types.Type, subject: types.Type) needs { rt.Go } {
+    match x {
+        .Is(is) => c.impossibleIs(is.P(), declared, subject, is.Target(), is.Not())
+        .Condition(condition) => c.impossibleIs(condition.P(), declared, subject, condition.Target(), condition.NotIs())
+    }
+}
+
+/// Reports a check for `t`, or `!is t` if `is_negated` is set, that can't succeed, or only for null. The value was declared as `declared` and
+/// has the type `subject` by smart casts.
+pub fn CheckerPtr.impossibleIs(c: check.CheckerPtr, at: syntax.Pos, declared: types.Type, subject: types.Type, t: types.Type, is_negated: bool) needs { rt.Go } {
+    if declared.K == types.Invalid || t.K == types.Invalid || c.subtype(declared, t) { return }
+    let (value, is_value_known) = c.castInfo(declared, 0)
+    let (target, is_target_known) = c.castInfo(t, 0)
+    if !is_value_known || !is_target_known || !c.rules1(value, target) { return }
+    let has_null = types.MayBeNull(subject) && types.MayBeNull(t)
+    let error = rt.text(if has_null { "IMPOSSIBLE_IS_CHECK_RELYING_ON_NULL_ERROR" } else { "IMPOSSIBLE_IS_CHECK_ERROR" })
+    if !c.file().is_nil() && check.suppresses(c.file().Annotations(), error) { return }
+    let text = rt.text(if has_null { "check for instance is always '%v': %s and %s have no common instances but null" } else { "check for instance is always '%v': %s and %s are incompatible" })
+    c.errorf(at, error, text, rt.slice_of([bridge.boolean(is_negated != has_null), bridge.kotlin_type(declared), bridge.kotlin_type(t)]))
+}
+
+/// Notes all types that `x` is known to have at the check or cast `n`. It has the type `subject`. It is nil for the variable of a `when`.
+priv fn CheckerPtr.note_type_facts(c: check.CheckerPtr, n: u32, x: syntax.Node, subject: types.Type) needs { rt.Go } {
+    let facts = check.TypeFacts { orig: subject }
+    let v = if x.is_nil() { types.VarSymPtr {} } else { c.narrowSym(x) }
+    if !v.is_nil() && v.Type_K() != types.Invalid {
+        facts.orig = v.Type()
+        for t in c.earlier_casts(x, v).push(subject).view() {
+            if !types.Type.same(t, facts.orig) && !facts.casts.any_match({ known => types.Type.same(known, t) }) { facts.casts = facts.casts.push(t) }
+        }
+    }
+    if c.typeFacts().is_nil() { c.set_typeFacts(rt.Map.make<u32, check.TypeFacts>(0)) }
+    c.typeFacts().set(n, facts)
+}
+
+pub fn CheckerPtr.asExpr(c: check.CheckerPtr, x: syntax.AsPtr) -> types.Type needs { rt.Go } {
+    let subject = c.castOperand(x)
+    // `LIST.` without what comes after the dot is `LIST`.
+    if x.Selectorless() {
+        x.set_Target(types.InvalidType)
+        return subject
+    }
+    if c.castFirst().is_nil() { c.set_castFirst(rt.Map.make<syntax.AsPtr, types.Type>(0)) }
+    let (_, is_checked_before) = c.castFirst().get2(x)
+    if !is_checked_before { c.castFirst().set(x, subject) }
+    let v = c.narrowSym(x.X())
+    // Only names of enum entries and the like need them.
+    let known = if v.is_nil() || !c.csrOn() { rt.Slice<types.Type> {} } else { c.earlier_casts(x.X(), v).push(v.Type()) }
+    let t = c.checkTarget(x.Ref(), subject, known, false)
+    x.set_Target(t)
+    c.note_type_facts(x.h, x.X(), subject)
+    // Then the members of the value are unresolved.
+    if subject.K != types.Invalid && check.reportedError(t) && !check.isDynamic(t) && !check.isPlaceholder(t) { return check.errorNotNull }
+    if t.K == types.Invalid || subject.K == types.Invalid { return types.InvalidType }
+    if x.Safe() { return t.Nullable() }
+    // From here on `x` is a `T`, as in `(x as T).f(x)`, and so are the values that depend on it.
+    let (cast, is_cast) = c.castNarrow(x)
+    if is_cast { c.r#scope().set_narrows(c.r#scope().narrows().push(cast).push_all(c.impliedBy(cast))) }
+    // After `a?.b as T` for a `T` that can't be null, `a` isn't null.
+    if !types.MayBeNull(t) { c.r#scope().set_narrows(c.r#scope().narrows().push_all(c.safeReceivers(x.X()))) }
+    if t.K == types.Class && !t.N && types.ClassSymPtr.Name(t.C).is("kotlin/Unit") { types.UnitType } else { t }
+}

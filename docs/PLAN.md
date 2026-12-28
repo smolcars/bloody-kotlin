@@ -281,7 +281,7 @@ the declarations, describes each one to the rules and reports what they return.
 
 ### The checks that follow control flow
 
-Another 29,000 lines of `check` follow control flow, compute constants and handle
+Another 31,000 lines of `check` follow control flow, compute constants and handle
 classes and names inside expressions. They are rewritten the same way, with one
 or more pull requests for each row. Rows 8 to 10 need the new inference on `main`
 first.
@@ -298,8 +298,9 @@ first.
 | 8 | `flow`, `narrowing`, `funcnarrow`, `always_jumps` | 4,959 | |
 | 9 | `when`, `exceptions`, `equality` | 2,583 | |
 | 10 | `stmt` | 4,007 | |
+| 11 | `typecheck`: checks for a type, casts, smart casts | 1,639 | yes |
 
-The other 117,000 lines resolve calls, types and expressions or belong to
+The other 115,000 lines resolve calls, types and expressions or belong to
 plugins. Calls and types are part of the new inference, step 2 above. The plugins
 move into packages of their own.
 

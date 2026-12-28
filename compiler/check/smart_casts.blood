@@ -1,0 +1,240 @@
+/// Which values can be smart cast, and the type that they have then.
+namespace check
+
+/// The symbol for `this` in the code of `class`, or nil outside of classes.
+pub fn newThis(class: types.ClassSymPtr) -> types.VarSymPtr needs { rt.Go } {
+    if class.is_nil() { types.VarSymPtr {} } else { types.VarSymPtr.new_(types.VarSym { Name: rt.text("this"), Type: class.This(), Kind: types.Param }) }
+}
+
+/// The type of `this`, and whether a smart cast changed it.
+pub fn CheckerPtr.narrowedThis(c: check.CheckerPtr) -> (types.Type, bool) needs { rt.Go } {
+    if c.this().is_nil() { return (types.InvalidType, false) }
+    let t = c.r#scope().narrowed(c.this())
+    (t, !types.Type.same(t, c.this().Type()))
+}
+
+/// Whether the type that `this` is smart cast to has a function named `name`.
+pub fn CheckerPtr.thisMethods(c: check.CheckerPtr, name: rt.Str) -> bool needs { rt.Go } {
+    let (t, is_cast) = c.narrowedThis()
+    if !is_cast { return false }
+    let parts = if t.NonNull().IsIntersection() { t.NonNull().Param().Bounds() } else { rt.slice_of<types.Type>([t]) }
+    parts.any_match({ part =>
+        let class = c.classOf(part)
+        !class.is_nil() && c.javaMethods(class, name).len() > 0
+    })
+}
+
+/// The type of the name `x` as a member of `this` after a smart cast of it, and whether it has one: `value` in
+/// `when (this) { is Leaf -> value }`.
+pub fn CheckerPtr.thisMember(c: check.CheckerPtr, x: syntax.IdentPtr) -> (types.Type, bool) needs { rt.Go } {
+    let (_, is_cast) = c.narrowedThis()
+    if !is_cast { return (types.InvalidType, false) }
+    let base = syntax.ExprBase { P: x.P() }
+    // Not the receiver of a lambda.
+    let this = syntax.ThisPtr.new_(syntax.This { exprBase: base, Class: true })
+    let member = syntax.MemberPtr.new_(syntax.Member { exprBase: base, X: this.as_node(), Name: x.Name() })
+    let before = c.errs().len()
+    let t = c.expr(member.as_node(), check.noWant)
+    if c.errs().len() > before {
+        c.set_errs(c.errs().sub(0, before))
+        return (types.InvalidType, false)
+    }
+    x.set_Member(member)
+    (t, true)
+}
+
+/// Whether the value of `v` can't change between a check and a use.
+pub fn CheckerPtr.stable(c: check.CheckerPtr, v: types.VarSymPtr) -> bool needs { rt.Go } {
+    if v.Mutable() { return check.isVar(v) && c.varStable(v, types.Type {}) }
+    match v.Kind() {
+        // In initializers `x` of `class C(var x: Int?)` is the property.
+        types.Param => if syntax.node(v.Decl()) is .CtorParam(p) && p.IsProp() && !p.PropSym().is_nil() { c.stableOn(p.PropSym(), c.thisType()) } else { true }
+        // `getValue` can return something else each time.
+        types.Local => v.Delegate().is_nil()
+        types.BackingField => true
+        types.Prop => c.stableOn(v, c.thisType()) || c.is_stable_after_cast(v)
+        types.Global => v.Getter().is_nil()
+        // Another version of a library can have a field that isn't final, but the program's own Java can't.
+        types.Static => !v.Owner().is_nil() && v.Owner().External() && c.u().ext().javaSource(v.Owner())
+        _ => false
+    }
+}
+
+/// Whether the property `property` of `this` can't change if `this` has the type that it is smart cast to.
+priv fn CheckerPtr.is_stable_after_cast(c: check.CheckerPtr, property: types.VarSymPtr) -> bool needs { rt.Go } {
+    let (t, is_cast) = c.narrowedThis()
+    let this = c.thisType()
+    // Not one of an outer `this`.
+    is_cast && !property.Owner().is_nil() && this.K == types.Class && !this.C.is_nil() && types.ClassSymPtr.IsSubclassOf(this.C, property.Owner()) && c.stableOn(property, t)
+}
+
+/// The symbol that a smart cast of `x` changes the type of, or nil if `x` can't be smart cast.
+pub fn CheckerPtr.narrowSym(c: check.CheckerPtr, x: syntax.Node) -> types.VarSymPtr needs { rt.Go } {
+    let object = check.objectNamed(x)
+    if !object.is_nil() { return c.objectSym(object) }
+    let entry = c.entrySym(x)
+    if !entry.is_nil() { return entry }
+    match syntax.node(x) {
+        // One without a symbol of its own can be a member of an implicit receiver.
+        .Ident(name) => if !name.Member().is_nil() { c.narrowSym(name.Member().as_node()) } else if !name.Sym().is_nil() && c.stable(name.Sym()) { name.Sym() } else { types.VarSymPtr {} }
+        .This(this) => if this.Recv().is_nil() { c.this() } else { this.Recv() }
+        .NotNull(inner) => c.narrowSym(inner.X())
+        .Checked(inner) => c.narrowSym(inner.X())
+        .Member(member) => c.symbol_of_path(member)
+        _ => types.VarSymPtr {}
+    }
+}
+
+/// The symbol for `a.b`, or for `a?.b` where `a` isn't null: `b` if `a` is `this`, or one for this path.
+priv fn CheckerPtr.symbol_of_path(c: check.CheckerPtr, x: syntax.MemberPtr) -> types.VarSymPtr needs { rt.Go } {
+    let property = c.memberSym(x)
+    if property.is_nil() || syntax.node(x.X()) is .This(this) && this.Recv().is_nil() { return property }
+    let owner = c.narrowSym(x.X())
+    // Assignments to a local `var` that no nested code assigns end the smart casts of its paths.
+    if owner.is_nil() || owner.Mutable() && !(check.isVar(owner) && c.varUntouched(owner)) { return types.VarSymPtr {} }
+    if c.paths().is_nil() { c.set_paths(rt.Map.make<[types.VarSymPtr; 2], types.VarSymPtr>(0)) }
+    let key: [types.VarSymPtr; 2] = [owner, property]
+    let known = c.paths().get(key)
+    if !known.is_nil() { return known }
+    let path = types.VarSymPtr.new_(types.VarSym { Name: owner.Name().concat(rt.text(".")).concat(property.Name()), Type: property.Type(), Kind: types.Prop })
+    c.paths().set(key, path)
+    path
+}
+
+/// The smart casts of the `val` that `x` names, `v`, which later ones replaced. They still hold: after `x as A` and `x is B` it is both.
+pub fn CheckerPtr.earlier_casts(c: check.CheckerPtr, x: syntax.Node, v: types.VarSymPtr) -> rt.Slice<types.Type> needs { rt.Go } {
+    let found = rt.Slice<types.Type> {}
+    if v.Mutable() || !(syntax.node(x) is .Ident(_)) { return found }
+    let scope = c.r#scope()
+    while !scope.is_nil() {
+        for cast in scope.narrows().view() { if cast.sym == v && cast.recv.is_nil() && !cast.onlyNot { found = found.push(cast.t) } }
+        scope = scope.parent()
+    }
+    found
+}
+
+// The type after a smart cast
+
+/// The type of a value of the type `old` that is known to be a `t`.
+pub fn CheckerPtr.isNarrowed(c: check.CheckerPtr, old: types.Type, t: types.Type) -> types.Type needs { rt.Go } { c.narrowedTo(old, t, true) }
+
+/// `t`, nullable only if both `old` and `cast`, the types that it is made of, may be null.
+priv fn null_if_both(t: types.Type, old: types.Type, cast: types.Type) -> types.Type needs { rt.Go } { if types.MayBeNull(cast) && types.MayBeNull(old) { t.Nullable() } else { t } }
+
+/// `isNarrowed`, where `has_subclasses` says whether a subclass of another instance of the generic class of `old` gives an intersection. It
+/// does after `is` and casts, but not after `===`.
+pub fn CheckerPtr.narrowedTo(c: check.CheckerPtr, old: types.Type, t: types.Type, has_subclasses: bool) -> types.Type needs { rt.Go } {
+    let class = old.Flex().NonNull()
+    if t.K != types.Invalid && !c.stub(class).is_nil() { return c.narrowed_variable(old, t, has_subclasses) }
+    if t.K == types.Nothing && !t.N && old.K != types.Nothing && old.K != types.Invalid { return c.nothingOf(old) }
+    if c.subtype(old.NonNull(), t) {
+        if !types.MayBeNull(t) { return old.NonNull() }
+        // `T?` after `is T` is `T & T?`, which is a `T`.
+        let is_parameter = t.IsParam() && !c.subtype(old, t) && (c.subtype(t, old) || old.K == types.Null || old.K == types.Nothing)
+        return if is_parameter { t } else { old }
+    }
+    if c.cast_to_parameter(old, t) is .Some(both) { return both }
+    if t.IsParam() && !types.MayBeNull(old) { return t.NonNull() }
+    let (both, is_intersection) = c.narrowedIntersection(old, t)
+    if is_intersection { return both }
+    if c.cast_of_parameter(old, t) is .Some(both) { return both }
+    let target = t.NonNull()
+    if target.K == types.Class {
+        // Two instances of a generic class: `Inv<T> & Inv<A>`. The last cast comes first, which kotlinc tries first.
+        let parts = if class.IsIntersection() { class.Param().Bounds() } else { rt.slice_of<types.Type>([class]) }
+        let is_other = (!class.IsIntersection() || !target.A.is_nil())
+            && parts.any_match({ part => part.K == types.Class && !part.A.is_nil() && (has_subclasses || part.C == target.C) && c.is_other_instance(target, part) })
+        if is_other { return null_if_both(c.intersect(rt.slice_of<types.Type>([target]).push_all(parts)), old, t) }
+    }
+    // A value that isn't null is a `T` after `is T?`.
+    if types.MayBeNull(t) && !t.P && old.K != types.Invalid && !types.MayBeNull(old) { target } else { t }
+}
+
+/// `narrowedTo` for a value whose type `old` is a type variable of a builder. The smart cast says nothing about the variable.
+priv fn CheckerPtr.narrowed_variable(c: check.CheckerPtr, old: types.Type, t: types.Type, has_subclasses: bool) -> types.Type needs { rt.Go } {
+    let variables = c.stubs()
+    c.set_stubs(rt.Map<types.TypeParamSymPtr, check.StubRunPtr> {})
+    let cast = c.narrowedTo(old, t, has_subclasses)
+    if cast.K != types.Invalid && !types.Type.same(cast, old) && !cast.IsParam() { cast = c.intersect(rt.slice_of<types.Type>([cast, old])) }
+    c.set_stubs(variables)
+    cast
+}
+
+/// Whether `t` is, or extends, another instance of the generic class of `instance`.
+priv fn CheckerPtr.is_other_instance(c: check.CheckerPtr, t: types.Type, instance: types.Type) -> bool needs { rt.Go } {
+    if t.C == instance.C { return !t.A.is_nil() && !c.subtype(t, instance) }
+    let (above, is_below) = c.asSuper(t, instance.C)
+    is_below && !above.A.is_nil() && !c.subtype(above, instance)
+}
+
+/// The type of a value of the class or type parameter `old` after a cast to the type parameter `t`: `R & T`. None for primitive types and
+/// value classes, whose values look different.
+priv fn CheckerPtr.cast_to_parameter(c: check.CheckerPtr, old: types.Type, t: types.Type) -> Option<types.Type> needs { rt.Go } {
+    let (value, parameter) = (old.Flex().NonNull(), t.NonNull())
+    if parameter.K != types.TypeParam || parameter.IsIntersection() || types.IsValue(value) { return .None }
+    if !can_intersect(value) && (value.K != types.TypeParam || value.IsIntersection()) { return .None }
+    if !types.MayBeNull(t) || !types.MayBeNull(old) { return .Some(c.intersect(rt.slice_of<types.Type>([parameter, value]))) }
+    if t.N { return .Some(c.intersect(rt.slice_of<types.Type>([parameter.Nullable(), value.Nullable()]))) }
+    // An `R` that is null only if its type argument allows it.
+    .Some(if c.subtype(t, old) { t } else { c.internIntersection(rt.slice_of<types.Type>([t, old])) })
+}
+
+/// The type of a value of the type parameter `old` after a cast to the class `t`: `String & T`.
+priv fn CheckerPtr.cast_of_parameter(c: check.CheckerPtr, old: types.Type, t: types.Type) -> Option<types.Type> needs { rt.Go } {
+    let (parameter, target) = (old.Flex(), t.NonNull())
+    if parameter.K != types.TypeParam || parameter.IsIntersection() { return .None }
+    if target.K == types.Class {
+        types.ClassSymPtr.Ensure(target.C)
+        if types.ClassSymPtr.Func(target.C) || target.HasVars() { return .None }
+    } else if !check.finalBuiltin(target) { return .None }
+    .Some(null_if_both(c.intersect(rt.slice_of<types.Type>([target, parameter.NonNull()])), old, t))
+}
+
+/// The type of a value of the type `old` after a cast to the unrelated `t`, and whether they have an intersection: one of them is an
+/// interface, or no value can be of both, as after `!is A` and `is Int`.
+pub fn CheckerPtr.narrowedIntersection(c: check.CheckerPtr, old: types.Type, t: types.Type) -> (types.Type, bool) needs { rt.Go } {
+    let none = (types.InvalidType, false)
+    let (value, target) = (old.Flex().NonNull(), t.NonNull())
+    // `subtype` comes last: for a `MutableList<E>` it would note what the `E` of a builder is.
+    if !is_class_like(target) || !value.IsIntersection() && !is_class_like(value) || c.subtype(target, value) { return none }
+    check.ensureClass(target)
+    let parts = rt.slice_of<types.Type>([value])
+    if value.IsIntersection() {
+        parts = value.Param().Bounds()
+        for part in parts.view() {
+            if !(part.K == types.Class && can_intersect(part) || check.finalBuiltin(part)) { return none }
+            if c.subtype(part, target) { continue }
+            check.ensureClass(part)
+            if !check.isInterface(part) && !check.isInterface(target) && !c.subtype(target, part) { return none }
+        }
+    } else {
+        check.ensureClass(value)
+        if !check.isInterface(value) && !check.isInterface(target) && !c.disjointClasses(value, target) { return none }
+    }
+    // The members of the target come first.
+    (null_if_both(c.intersect(rt.slice_of<types.Type>([target]).push_all(parts)), old, t), true)
+}
+
+priv fn is_class_like(t: types.Type) -> bool needs { rt.Go } { t.K == types.Class && can_intersect(t) && !types.ClassSymPtr.Func(t.C) || check.finalBuiltin(t) }
+
+/// Whether a smart cast can make an intersection with `t`: not if it has type variables of a call that is being inferred.
+priv fn can_intersect(t: types.Type) -> bool needs { rt.Go } {
+    let own = t.Flex().NonNull()
+    if own.K == types.Class { !own.HasVars() } else { check.intersectable(own) }
+}
+
+/// Whether `t` is `String` or a primitive type.
+pub fn finalBuiltin(t: types.Type) -> bool needs { rt.Go } { t.K == types.String || types.IsPrimitiveKind(t.K) }
+
+pub fn ensureClass(t: types.Type) needs { rt.Go } { if t.K == types.Class { types.ClassSymPtr.Ensure(t.C) } }
+
+pub fn isInterface(t: types.Type) -> bool needs { rt.Go } { t.K == types.Class && types.ClassSymPtr.Interface(t.C) }
+
+/// Whether a value that is read as a `from` needs a cast to be used as a `to`: a smart cast to another class.
+pub fn needsCast(from: types.Type, to: types.Type) -> bool needs { rt.Go } {
+    let (from, to) = (from.Nullable(), to.Nullable())
+    if types.Type.same(from, to) || to.K == types.Nothing || to.K == types.Null { return false }
+    let (before, has_before) = types.Desc(from)
+    let (after, has_after) = types.Desc(to)
+    has_before && has_after && !before.eq(after)
+}

@@ -71,8 +71,8 @@ this order:
    order of its own.
 5. [ ] **Package-by-package rewrite**, from the leaves up.
 6. [ ] **Go's runtime.** The garbage collector is gone: the server restarts
-   instead. Channels and timers are gone too. Threads, panics and deferred
-   calls are next. What is left of the heap becomes a small typed arena.
+   instead. Channels, timers and most deferred calls are gone too. Frames and
+   threads are next. What is left of the heap becomes a small typed arena.
 
 All of this is approved. Fixes for plugins and apps, the installer and a first
 release wait until it is done.
@@ -112,7 +112,7 @@ package. CI fails when a package gets more of them, unless others lose as many.
 | Where | What is left |
 | --- | --- |
 | `gen/data.blood`, `gen/text.blood` | 7,900 lines of startup data. About 130 package variables point into it by a fixed address. The type table still has a record for each of its 1,631 types, but only half of them have a use. |
-| `gen/call.blood` | 5,400 lines that map numbers to about 1,100 functions: deferred calls, callbacks in structs and slots, and those of the plugins and the libraries |
+| `gen/call.blood` | 4,000 lines that map numbers to about 840 functions: callbacks in structs and slots, and those of the plugins and the libraries |
 | `gen/method.blood` | 24 interface tables with 83 cases. 7 keep `javasrc` independent of the class path. |
 | `typeid/ids.blood` | 225 type numbers, all in use |
 
@@ -149,8 +149,10 @@ package. CI fails when a package gets more of them, unless others lose as many.
    - [ ] The lists of types that can be compared and hashed
    - [ ] Reflection over trees, and the type table
 6. [ ] Remove the type numbers that then have no use.
-7. [ ] Deferred calls, together with panics. They also run when the runtime
-   recovers from a panic, and a Blood `defer {}` doesn't.
+7. [ ] Deferred calls, together with panics. A panic now ends the process, or
+   in code generation the compile, without running what was deferred. So plain
+   `defer {}` blocks do. Only the lowering of a file with syntax errors still
+   recovers from panics, to give up on that file.
 
 **Phase 5 · Kotlin compatibility.** Compare language behavior, diagnostics
 and plugin support directly with JetBrains. Define new acceptance cases

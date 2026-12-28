@@ -1,3 +1,4 @@
+// WRONG CLASSES: WithDefault$ComposeDefaultImpls.Show$default
 // PLUGIN: compose
 // Composable members of local classes and object expressions run every time,
 // members of all other classes are skipped when nothing they get has changed. So is a lambda

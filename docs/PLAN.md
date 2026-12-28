@@ -350,7 +350,8 @@ move into packages of their own.
 ### Names, references and the order of checking
 
 These are beside the inference. Functions that only the old inference uses wait
-for the new one.
+for the new one, but for builder inference (`pcla`, `builder_systems`,
+`builder_receivers`), which is native.
 
 | Row | Files | Done |
 | --- | --- | --- |

@@ -16,7 +16,7 @@ fun two(block: Named.(Int) -> String) = with(Named(5)) { block(this, 6) + " " + 
 fun ofExtension(other: Named.() -> String) = with(Named(7)) { other(this) + " " + other() }
 fun Named.inExtension(): String {
     val block: Named.() -> String = { "local $n" }
-    return block(this) + " " + run { block(this) } + " " + apply { println(block(this)) }.block()
+    return block(this) + " " + run { block(this) } + " " + this.block() + with(this) { block() }
 }
 fun outer(block: Named.() -> String) = with(Named(8)) { listOf(1, 2).map { block(this) } }
 

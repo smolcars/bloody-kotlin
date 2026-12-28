@@ -290,6 +290,13 @@ val a = f() + v
 package lib
 object Ob { val v = 1; fun f() = v }
 
+// CASE: a star import through a typealias whose name in backticks starts with a dot
+// NAMES:
+import `.Own`.*
+typealias Own = More
+enum class More { GREEN }
+val a = GREEN
+
 // CASE: private typealiases of the same file
 // NAMES:
 package p

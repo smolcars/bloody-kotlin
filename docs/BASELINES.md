@@ -8,15 +8,10 @@ with ZIP SHA-256 `eed3e0c994d7588d27f74e80c5623a97118006d78ed2c5bb756af97903815a
 
 ## Compiler tests
 
-The [recorded results](../tests/baseline) came from the Go compiler with our
-fixes, just before the move to Blood. Since then they change with each test
-that is added or removed. [test_compare_packages.py](../tools/test_compare_packages.py)
-has the current totals, counting tests and subtests separately. All 18
-packages together have 452 skips:
-
-- 450 skips are the half of a case that runs without the standard library.
-  The other half runs with it.
-- Two are optional dumps.
+The [recorded results](../tests/baseline) of the suites below came from the Go
+compiler with our fixes, just before the move to Blood. The tests that were
+translated from Go are native tests or programs now.
+[removed.tsv](../tests/baseline/removed.tsv) names what covers each.
 
 Keep the test temp directory and kotlinc fixture cache on a case-sensitive
 filesystem. The Compose program in `compare_programs.py` has `DefaultsKt$widened$1` and

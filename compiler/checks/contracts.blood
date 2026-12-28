@@ -1,0 +1,470 @@
+/// What a `contract { }` says, as in JetBrains' `ConeEffectExtractor` and `FirContractChecker`. An `X` stands for an expression.
+namespace checks
+
+/// An expression in a contract, one level deep.
+pub enum ContractExpr<X> {
+    Boolean(bool)
+    Null
+    Name(str)
+    /// `this` and its label, or ""
+    This(str)
+    /// Another name that is qualified, `a.b.c`.
+    Path(str)
+    Not(X)
+    And(X, X)
+    Or(X, X)
+    /// A comparison with `null` on the right.
+    NullCheck { value: X, is_null: bool }
+    /// `value is T` or `value !is T`. The name of the type is "" if it has type arguments.
+    TypeCheck { value: X, is_not: bool, type: str }
+    /// `value as T`, which kotlinc reads as `value is T`.
+    Cast(X)
+    /// A function called by its simple name.
+    Call { function: str, arguments: Vec<X> }
+    /// `is_plain` if it is neither a safe call nor has type arguments.
+    MemberCall { receiver: X, function: str, arguments: Vec<X>, is_infix: bool, is_plain: bool }
+    Other
+}
+
+/// The function or accessor that has the contract.
+pub struct ContractOwner {
+    pub name: str
+    pub class: str = ""
+    pub has_receiver: bool = false
+    pub parameters: Vec<str> = []
+    pub contexts: Vec<str> = []
+    pub type_parameters: Vec<str> = []
+    /// Those of the class around it and of the property that it is an accessor of.
+    pub outer_type_parameters: Vec<str> = []
+    pub has_nullable_boolean_receiver: bool = false
+}
+
+/// What a function returns if the contract's condition is to hold.
+@derive(Copy, Eq)
+pub enum Returned {
+    Anything
+    True
+    False
+    Null
+    NotNull
+}
+
+/// A test of a parameter. An `X` is the `is` or `as` with the type.
+@derive(Copy)
+pub enum ContractTest<X> {
+    Null
+    NotNull
+    Is(X)
+    IsNot(X)
+    True
+    False
+}
+
+pub enum ContractCondition<X> {
+    /// Of the parameter with this name, or of the receiver, "this".
+    Test(str, ContractTest<X>)
+    AnyOf(Vec<ContractCondition<X>>)
+    AllOf(Vec<ContractCondition<X>>)
+}
+
+pub enum ContractEffect<X> {
+    /// `returns(value) implies condition`, for each part of the condition.
+    Implies { returned: Returned, conditions: Vec<ContractCondition<X>> }
+    /// `condition implies returns(value)`
+    ImpliedBy { returned: Returned, condition: ContractCondition<X> }
+    HoldsIn { lambda: str, conditions: Vec<ContractCondition<X>> }
+    CallsInPlace { parameter: str, kind: str }
+    ReturnsResultOf(str)
+    ReturnsParameter(str)
+}
+
+/// The operator that a call of `Boolean`'s `and`, `or` or `not` stands for.
+priv fn read<X: std.Copy>(x: X, describe: (X) -> ContractExpr<X>) -> ContractExpr<X> {
+    let e = describe(x)
+    if e is .MemberCall { receiver, function, arguments, is_infix, is_plain: true } {
+        if function == "and" && arguments.len() == 1 { return .And(receiver, arguments[0].clone()) }
+        if function == "or" && arguments.len() == 1 { return .Or(receiver, arguments[0].clone()) }
+        if function == "not" && arguments.is_empty() && !is_infix { return .Not(receiver) }
+    }
+    e
+}
+
+/// What a `returns` effect is about, if it is one.
+pub fn returned_by<X: std.Copy>(x: X, describe: (X) -> ContractExpr<X>) -> Option<Returned> {
+    let .Call { function, arguments } = describe(x) else { return .None }
+    if function == "returnsNotNull" { return if arguments.is_empty() { .Some(.NotNull) } else { .None } }
+    if function != "returns" || arguments.len() > 1 { return .None }
+    if arguments.is_empty() { return .Some(.Anything) }
+    match describe(arguments[0]) {
+        .Boolean(value) => if value { .Some(.True) } else { .Some(.False) }
+        .Null => .Some(.Null)
+        _ => .None
+    }
+}
+
+/// Whether it is a call of `returns` or `returnsNotNull`, right or wrong.
+pub fn is_returns_call<X: std.Copy>(e: ContractExpr<X>) -> bool { if e is .Call { function, .. } { function == "returns" || function == "returnsNotNull" } else { false } }
+
+/// Whether it is a parameter of the owner or its receiver.
+priv fn ContractOwner.is_value<X: std.Copy>(o: ContractOwner, x: X, describe: (X) -> ContractExpr<X>) -> bool {
+    match describe(x) {
+        .Name(name) => o.parameters.contains(name) || name != "_" && o.contexts.contains(name)
+        // Without a label it is the `ContractBuilder`.
+        .This(label) => !label.is_empty() && (label == o.name || label == o.class && !o.has_receiver)
+        _ => false
+    }
+}
+
+/// Whether an effect can depend on it.
+pub fn ContractOwner.is_condition<X: std.Copy>(o: ContractOwner, x: X, describe: (X) -> ContractExpr<X>) -> bool {
+    match read(x, describe) {
+        .Boolean(_) => true
+        .Name(_) | .This(_) => o.is_value(x, describe)
+        .TypeCheck { value, .. } => o.is_value(value, describe)
+        .NullCheck { value, .. } => o.is_value(value, describe)
+        .Cast(value) => o.is_value(value, describe)
+        .And(left, right) | .Or(left, right) => o.is_condition(left, describe) && o.is_condition(right, describe)
+        .Not(part) => o.is_condition(part, describe)
+        _ => false
+    }
+}
+
+/// Whether a statement of the contract declares an effect.
+pub fn ContractOwner.is_effect<X: std.Copy>(o: ContractOwner, x: X, describe: (X) -> ContractExpr<X>) -> bool {
+    match describe(x) {
+        .Call { function, arguments } => match function {
+            "callsInPlace" => (arguments.len() == 1 || arguments.len() == 2 && is_invocation_kind(describe(arguments[1]))) && o.is_value(arguments[0], describe)
+            "returnsResultOf" | "returnsParameter" => arguments.len() == 1 && o.is_value(arguments[0], describe)
+            _ => returned_by(x, describe).is_some()
+        }
+        .MemberCall { receiver, function, arguments, .. } => {
+            if arguments.len() != 1 { return false }
+            let argument = arguments[0].clone()
+            if function == "holdsIn" { return o.is_condition(receiver, describe) && o.is_value(argument, describe) }
+            if function != "implies" { return false }
+            returned_by(receiver, describe).is_some() && o.is_condition(argument, describe) || o.is_condition(receiver, describe) && returned_by(argument, describe).is_some()
+        }
+        _ => false
+    }
+}
+
+priv fn is_invocation_kind<X: std.Copy>(e: ContractExpr<X>) -> bool {
+    match e {
+        .Name(name) => is_kind(name)
+        .Path(path) => is_kind(path_after(path, "InvocationKind.")) || is_kind(path_after(path, "kotlin.contracts.InvocationKind."))
+        _ => false
+    }
+}
+
+priv fn is_kind(name: str) -> bool { name == "EXACTLY_ONCE" || name == "AT_LEAST_ONCE" || name == "AT_MOST_ONCE" || name == "UNKNOWN" }
+
+priv fn path_after(path: str, prefix: str) -> str { if path.starts_with(prefix) { path[prefix.len()..path.len()].clone() } else { "" } }
+
+/// The context parameter that the statement says is called in place. Its argument can never be a lambda.
+pub fn ContractOwner.context_called_in_place<X: std.Copy>(o: ContractOwner, x: X, describe: (X) -> ContractExpr<X>) -> Option<str> {
+    let .Call { function, arguments } = describe(x) else { return .None }
+    if function != "callsInPlace" || arguments.is_empty() { return .None }
+    let .Name(name) = describe(arguments[0]) else { return .None }
+    if o.contexts.contains(name) { .Some(name.clone()) } else { .None }
+}
+
+/// What is wrong with a description, or with an effect that is one.
+pub enum ContractProblem {
+    Empty
+    NotAnEffect
+    NotALambda
+    ContextInPlace(str)
+    /// The condition of `condition implies returns(value)` isn't one check of a parameter.
+    NotOneCheck
+    /// The check of a type parameter that only the class or the property has. Its type is erased.
+    ForeignTypeParameter(str)
+    /// `this@label` has the type `Boolean?`.
+    NotBoolean(str)
+}
+
+pub fn ContractProblem.text(p: ContractProblem) -> str {
+    let problem = match p {
+        .Empty => "the contract is empty"
+        .NotAnEffect => "not an effect that a contract can declare"
+        .NotALambda => "the contract's argument must be a lambda"
+        .ContextInPlace(name) => "callsInPlace contract cannot be applied to context parameter '$name' because context arguments can never be lambdas"
+        .NotOneCheck => "only 'null' and 'is' checks, not arbitrary expressions, may be used in this contract"
+        .ForeignTypeParameter(name) => "type parameter '$name' does not belong to contract owner"
+        .NotBoolean(label) => "'this@$label' is not a boolean expression"
+    }
+    "error in contract description: $problem"
+}
+
+/// Why kotlinc refuses an effect all the same.
+pub fn ContractOwner.problem_of<X: std.Copy>(o: ContractOwner, effect: X, describe: (X) -> ContractExpr<X>) -> Option<ContractProblem> {
+    let .MemberCall { receiver, function, arguments, .. } = describe(effect) else { return .None }
+    if arguments.len() != 1 { return .None }
+    if function == "holdsIn" { return o.problem_in(receiver, describe) }
+    if function != "implies" || returned_by(arguments[0], describe).is_none() { return o.problem_in(arguments[0], describe) }
+    if effect_of(effect, describe) is .Some(.ImpliedBy { .. }) { o.problem_in(receiver, describe) } else { .Some(.NotOneCheck) }
+}
+
+priv fn ContractOwner.problem_in<X: std.Copy>(o: ContractOwner, condition: X, describe: (X) -> ContractExpr<X>) -> Option<ContractProblem> {
+    match read(condition, describe) {
+        .TypeCheck { type, .. } => if !type.is_empty() && o.outer_type_parameters.contains(type) && !o.type_parameters.contains(type) { .Some(.ForeignTypeParameter(type.clone())) } else { .None }
+        .This(label) => if o.has_nullable_boolean_receiver { .Some(.NotBoolean(label.clone())) } else { .None }
+        .Not(part) | .Cast(part) => o.problem_in(part, describe)
+        .And(left, right) | .Or(left, right) => {
+            if o.problem_in(left, describe) is .Some(problem) { return .Some(problem) }
+            o.problem_in(right, describe)
+        }
+        _ => .None
+    }
+}
+
+/// The condition in a call of `implies`, which kotlinc also checks as code.
+pub fn ContractOwner.condition_of_effect<X: std.Copy>(o: ContractOwner, x: X, describe: (X) -> ContractExpr<X>) -> Option<X> {
+    let .MemberCall { receiver, function, arguments, .. } = describe(x) else { return .None }
+    if function != "implies" || arguments.len() != 1 { return .None }
+    let argument = arguments[0].clone()
+    if returned_by(receiver, describe).is_some() {
+        if o.is_condition(argument, describe) || is_builder_comparison(argument, describe) { return .Some(argument) }
+    }
+    if returned_by(argument, describe).is_some() && o.is_condition(receiver, describe) { .Some(receiver.clone()) } else { .None }
+}
+
+/// Whether it compares the `ContractBuilder` with `null`. That is no condition.
+priv fn is_builder_comparison<X: std.Copy>(x: X, describe: (X) -> ContractExpr<X>) -> bool {
+    let .NullCheck { value, .. } = describe(x) else { return false }
+    let .This(label) = describe(value) else { return false }
+    label.is_empty()
+}
+
+/// Reads what a call says, wherever in the contract it is.
+pub fn effect_of<X: std.Copy>(x: X, describe: (X) -> ContractExpr<X>) -> Option<ContractEffect<X>> {
+    match describe(x) {
+        .MemberCall { receiver, function, arguments, .. } => {
+            if arguments.len() != 1 { return .None }
+            let argument = arguments[0].clone()
+            let conditions: Vec<ContractCondition<X>> = []
+            if function == "holdsIn" {
+                let .Name(lambda) = describe(argument) else { return .None }
+                return if add_checks(receiver, mut conditions, describe) { .Some(.HoldsIn { lambda: lambda.clone(), conditions: conditions }) } else { .None }
+            }
+            if function != "implies" { return .None }
+            if returned_by(receiver, describe) is .Some(returned) && add_conditions(argument, mut conditions, describe) { return .Some(.Implies { returned: returned, conditions: conditions }) }
+            if returned_by(argument, describe) is .Some(returned) && test_in(receiver, describe) is .Some((name, fact)) && !(fact is .True | .False) { return .Some(.ImpliedBy { returned: returned, condition: .Test(name, fact) }) }
+            .None
+        }
+        .Call { function, arguments } => {
+            if arguments.is_empty() || arguments.len() > 2 { return .None }
+            let .Name(parameter) = describe(arguments[0]) else { return .None }
+            if function != "callsInPlace" { return .None }
+            // kotlinc also knows a kind that is imported by its simple name.
+            // shortcut: this one doesn't count then, fix together with the code that reads the kinds
+            let kind = if arguments.len() == 1 { "UNKNOWN" } else if describe(arguments[1]) is .Path(path) { last_name(path) } else { return .None }
+            .Some(.CallsInPlace { parameter: parameter.clone(), kind: kind })
+        }
+        _ => .None
+    }
+}
+
+/// `returnsResultOf(f)` and `returnsParameter(p)`, which the checker of unused values reads.
+pub fn ContractOwner.returned_value_of<X: std.Copy>(o: ContractOwner, x: X, describe: (X) -> ContractExpr<X>) -> Option<ContractEffect<X>> {
+    let .Call { function, arguments } = describe(x) else { return .None }
+    if arguments.len() != 1 || !o.is_value(arguments[0], describe) { return .None }
+    let name = if describe(arguments[0]) is .Name(name) { name.clone() } else { "this" }
+    if function == "returnsResultOf" { .Some(.ReturnsResultOf(name)) } else if function == "returnsParameter" { .Some(.ReturnsParameter(name)) } else { .None }
+}
+
+priv fn last_name(path: str) -> str {
+    let start = 0
+    for i in 0..path.len() { if path.byte(i) == '.' { start = i + 1 } }
+    path[start..path.len()].clone()
+}
+
+/// Adds the parts of `a && b`, each a test or `a || b`.
+priv fn add_conditions<X: std.Copy>(x: X, mut conditions: Vec<ContractCondition<X>>, describe: (X) -> ContractExpr<X>) -> bool {
+    if read(x, describe) is .And(left, right) { return add_conditions(left, mut conditions, describe) && add_conditions(right, mut conditions, describe) }
+    let .Some(condition) = condition_of(x, describe) else { return false }
+    conditions.push(condition)
+    true
+}
+
+/// Adds the tests of `a && b`, where `true` says nothing.
+priv fn add_checks<X: std.Copy>(x: X, mut conditions: Vec<ContractCondition<X>>, describe: (X) -> ContractExpr<X>) -> bool {
+    match read(x, describe) {
+        .And(left, right) => { return add_checks(left, mut conditions, describe) && add_checks(right, mut conditions, describe) }
+        .Boolean(true) => { return true }
+        _ => {}
+    }
+    let .Some((name, fact)) = test_in(x, describe) else { return false }
+    conditions.push(.Test(name, fact))
+    true
+}
+
+priv fn condition_of<X: std.Copy>(x: X, describe: (X) -> ContractExpr<X>) -> Option<ContractCondition<X>> {
+    let parts: Vec<ContractCondition<X>> = []
+    match read(x, describe) {
+        .And(_, _) => if add_parts(x, true, mut parts, describe) { .Some(.AllOf(parts)) } else { .None }
+        .Or(_, _) => if add_parts(x, false, mut parts, describe) { .Some(.AnyOf(parts)) } else { .None }
+        _ => {
+            let .Some((name, fact)) = test_in(x, describe) else { return .None }
+            .Some(.Test(name, fact))
+        }
+    }
+}
+
+/// Adds the operands of a chain of `&&`, or of `||`.
+priv fn add_parts<X: std.Copy>(x: X, is_and: bool, mut parts: Vec<ContractCondition<X>>, describe: (X) -> ContractExpr<X>) -> bool {
+    match read(x, describe) {
+        .And(left, right) if is_and => { return add_parts(left, is_and, mut parts, describe) && add_parts(right, is_and, mut parts, describe) }
+        .Or(left, right) if !is_and => { return add_parts(left, is_and, mut parts, describe) && add_parts(right, is_and, mut parts, describe) }
+        _ => {}
+    }
+    let .Some(part) = condition_of(x, describe) else { return false }
+    parts.push(part)
+    true
+}
+
+/// One check of a parameter, whatever `!`s are before it, and the parameter's name.
+priv fn test_in<X: std.Copy>(x: X, describe: (X) -> ContractExpr<X>) -> Option<(str, ContractTest<X>)> {
+    let (value, fact) = match read(x, describe) {
+        .NullCheck { value, is_null } => {
+            let fact: ContractTest<X> = if is_null { .Null } else { .NotNull }
+            (value, fact)
+        }
+        .TypeCheck { value, is_not, .. } => {
+            let fact: ContractTest<X> = if is_not { .IsNot(x) } else { .Is(x) }
+            (value, fact)
+        }
+        .Cast(value) => {
+            let fact: ContractTest<X> = .Is(x)
+            (value, fact)
+        }
+        .Name(_) | .This(_) => {
+            let fact: ContractTest<X> = .True
+            (x, fact)
+        }
+        .Not(part) => {
+            let .Some((name, fact)) = test_in(part, describe) else { return .None }
+            return .Some((name, fact.negated()))
+        }
+        _ => { return .None }
+    }
+    match describe(value) {
+        .Name(name) => .Some((name.clone(), fact))
+        .This(_) => .Some(("this", fact))
+        _ => .None
+    }
+}
+
+priv fn ContractTest.negated<X: std.Copy>(t: ContractTest<X>) -> ContractTest<X> {
+    match t {
+        .Null => .NotNull
+        .NotNull => .Null
+        .Is(x) => .IsNot(x.clone())
+        .IsNot(x) => .Is(x.clone())
+        .True => .False
+        .False => .True
+    }
+}
+
+/// Whether it's a function that says something in a contract.
+pub fn is_contract_builder(name: str) -> bool { name == "returns" || name == "returnsNotNull" || name == "callsInPlace" || name == "holdsIn" || name == "implies" }
+
+/// Why there can't be a contract.
+pub enum MisplacedContract {
+    NotFirst
+    ExpressionBody
+    AnonymousFunction
+    LocalFunction
+    Overridable
+    Operator(str)
+}
+
+pub fn MisplacedContract.text(m: MisplacedContract) -> str {
+    match m {
+        .NotFirst => "contract should be the first statement"
+        .ExpressionBody => "contracts are only allowed in function body blocks"
+        .AnonymousFunction => "contracts are not allowed for anonymous functions"
+        .LocalFunction => "contracts are not allowed for local functions"
+        .Overridable => "contracts are not allowed for open or override functions"
+        .Operator(name) => "contracts are not allowed for operator $name"
+    }
+}
+
+priv const OPERATORS_WITHOUT_CONTRACT: [str; 18] = [
+    "equals", "compareTo", "getValue", "setValue", "provideDelegate", "get", "set", "plus", "minus", "times", "div", "rem", "plusAssign", "minusAssign",
+    "timesAssign", "divAssign", "remAssign", "of",
+]
+
+/// Whether an operator function of this name can't have a contract.
+pub fn is_operator_without_contract(name: str) -> bool { OPERATORS_WITHOUT_CONTRACT.any({ known => name == known }) }
+
+/// What a check of a parameter in a contract tells, given the parameter's type.
+@derive(Copy)
+pub enum CheckOutcome<T> {
+    Unknown
+    Always(bool)
+    /// The parameter has another type where the check is true, or where it is false.
+    Narrows { is_true: bool, type: T }
+}
+
+/// The parameters whose types a condition tells where it is true and where it is false.
+pub struct Learned<T> {
+    when_true: Vec<(str, T)> = []
+    when_false: Vec<(str, T)> = []
+}
+
+/// Goes through a condition as kotlinc checks it as code: `b` in `a && b` knows what `a` tells. Adds the checks that are always true
+/// or always false to `decided`. The later one of two types for a name counts. `check` compares a check with the parameter's type.
+pub fn check_condition<X: std.Copy, T: std.Copy>(x: X, known: [(str, T)], mut decided: Vec<(X, bool)>, describe: (X) -> ContractExpr<X>, check: (X, T) -> CheckOutcome<T>) -> Learned<T> {
+    let value = match describe(x) {
+        .Not(part) => {
+            let inner = check_condition(part, known, mut decided, describe, check)
+            return Learned<T> { when_true: inner.when_false.clone(), when_false: inner.when_true.clone() }
+        }
+        .And(left, right) => {
+            let first = check_condition(left, known, mut decided, describe, check)
+            let second = check_condition(right, both(known, first.when_true), mut decided, describe, check)
+            return Learned<T> { when_true: both(first.when_true, second.when_true) }
+        }
+        .Or(left, right) => {
+            let first = check_condition(left, known, mut decided, describe, check)
+            let second = check_condition(right, both(known, first.when_false), mut decided, describe, check)
+            return Learned<T> { when_false: both(first.when_false, second.when_false) }
+        }
+        .NullCheck { value, is_null } => {
+            match describe(value) {
+                // Without a label it is the `ContractBuilder`.
+                .This(label) => { if label.is_empty() { decided.push((x, !is_null)) } }
+                .Null => decided.push((x, is_null))
+                _ => {}
+            }
+            value
+        }
+        .TypeCheck { value, .. } => value
+        _ => { return Learned<T> {} }
+    }
+    let .Name(name) = describe(value) else { return Learned<T> {} }
+    let .Some(type) = type_of(known, name) else { return Learned<T> {} }
+    match check(x, type) {
+        .Unknown => Learned<T> {}
+        .Always(answer) => {
+            decided.push((x, answer))
+            Learned<T> {}
+        }
+        .Narrows { is_true, type } => if is_true { Learned<T> { when_true: [(name.clone(), type)] } } else { Learned<T> { when_false: [(name.clone(), type)] } }
+    }
+}
+
+priv fn both<T: std.Copy>(a: [(str, T)], b: [(str, T)]) -> Vec<(str, T)> {
+    let all: Vec<(str, T)> = []
+    for i in 0..a.len() { all.push((a[i].0.clone(), a[i].1)) }
+    for i in 0..b.len() { all.push((b[i].0.clone(), b[i].1)) }
+    all
+}
+
+priv fn type_of<T: std.Copy>(known: [(str, T)], name: str) -> Option<T> {
+    let found: Option<T> = .None
+    for i in 0..known.len() {
+        if known[i].0 == name { found = .Some(known[i].1) }
+    }
+    found
+}

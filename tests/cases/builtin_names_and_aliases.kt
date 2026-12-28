@@ -1,5 +1,5 @@
 // FILE: Main.kt
-// A typealias of a star import doesn't hide a built-in type. One of the package or of a class around the code does.
+// A typealias of a star import doesn't hide a type like `Int` or `Unit`. One of the package or of a class around the code does.
 package names
 
 import names.other.*

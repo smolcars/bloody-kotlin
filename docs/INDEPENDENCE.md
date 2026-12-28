@@ -80,7 +80,8 @@ leave it out of the [named case registry](../compiler/harness/cases.blood).
 The registry selects entries for a package and maps each case to a direct
 call. The verifier owns the root report and shard counter. Child reports
 share the session, keep their own cleanup stacks and run on workers.
-Nested callbacks and fuzz signatures still use the shared dispatch tables.
+Nested cases, work on other threads and cleanups are values of enums. Only the driver's tests still use
+the shared dispatch tables.
 
 ## Verification
 

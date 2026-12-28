@@ -101,7 +101,7 @@ open class C(val n: String) { protected val Int.p get() = n }
 class Sub : C("sub") { fun m(c: C) = with(c) { 1.p } }
 open class A(val n: String) {
     private val Int.q get() = n
-    fun f() = object : A("inner") { fun g() = 1.q }.g()
+    fun f(): String = object : A("inner") { fun g() = 1.q }.g()
     fun h(b: B) = with(b) { 1.q }
 }
 class B : A("b")

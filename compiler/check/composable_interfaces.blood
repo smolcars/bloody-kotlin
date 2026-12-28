@@ -1,0 +1,226 @@
+/// Converts lambdas and references to fun interfaces with a composable method, which Compose's plugin compiles as objects
+namespace check
+
+/// Whether `want` is a fun interface with a composable method
+pub fn CheckerPtr.composableSAMWant(c: check.CheckerPtr, want: types.Type) -> bool needs { arena.Memory } {
+    if want.kind == .Invalid { return false }
+    let interface = want.Flex().NonNull()
+    if !check.samInterface(interface) { return false }
+    let (method, _) = c.samTarget(interface)
+    !method.is_nil() && method.Composable()
+}
+
+/// Checks the lambda `l` for the fun interface `p`, whose composable method `method` has the function type `function`, where `argValue` can't replace it by its object: in `val l: Labeler = { ... }`, or as an argument of a generic function. The object is that of `composableSAM`. It stays in `samObjs` until `placeSAMObjects` puts it into the tree. Until then the lambda is empty, or what reads the tree would see its body twice. A lambda that is checked again keeps its object.
+pub fn CheckerPtr.composableSAMLambda(c: check.CheckerPtr, l: syntax.LambdaPtr, method: types.FunSymPtr, function: types.Type, p: types.Type) -> types.Type needs { arena.Memory } {
+    if c.samObjs().has(l) { return l.T() }
+    let object = c.composableSAM(l, method, function, p)
+    if object.is_nil() {
+        c.unsupportedSAM(l)
+        return types.InvalidType
+    }
+    let _ = c.value(object.as_node(), p)
+    l.set_Body(syntax.BlockPtr.new_(syntax.Block { P: l.Body().P() }))
+    c.keep_object(l, object.as_node())
+    l.set_T(p)
+    p
+}
+
+/// Checks the reference `l` for the fun interface `p`, whose composable method `method` has the function type `function`, as an argument of a generic function. It is a composable reference in the interface's wrapper, as in `argValue`, and stays in `samObjs` until `placeSAMObjects` puts it into the tree.
+pub fn CheckerPtr.composableSAMRef(c: check.CheckerPtr, l: syntax.LambdaPtr, method: types.FunSymPtr, function: types.Type, p: types.Type) needs { arena.Memory } {
+    if c.samObjs().has(l) { return }
+    if c.value(l.as_node(), c.composableFuncType(function)).kind != .Invalid { c.keep_object(l, c.samConverted(l.as_node(), method, p)) }
+}
+
+/// Keeps the object or the conversion that the lambda `l` becomes
+priv fn CheckerPtr.keep_object(c: check.CheckerPtr, l: syntax.LambdaPtr, object: syntax.Node) needs { arena.Memory } {
+    if c.samObjs().is_nil() { c.set_samObjs(arena.Table.new<syntax.LambdaPtr, syntax.Node>()) }
+    c.samObjs().set(l, object)
+}
+
+/// Replaces the lambdas of `samObjs` in a statement or declaration by their objects
+pub fn CheckerPtr.placeSAMObjects(c: check.CheckerPtr, root: syntax.Node) needs { arena.Memory } {
+    let objects = c.samObjs()
+    if objects.len() == 0 { return }
+    // The objects are object expressions.
+    c.file().set_NoLocals(false)
+    let slot = rt.Ptr.new<syntax.Node>(root)
+    place_objects(.Loop(rt.Slot<syntax.Node> { address: rt.addr(slot.h) }), objects, arena.Table.new<u32, bool>())
+}
+
+priv fn place_objects(part: syntax.Part, objects: arena.Table<syntax.LambdaPtr, syntax.Node>, seen: arena.Table<u32, bool>) needs { arena.Memory } {
+    if part is .Node(slot) && syntax.node(slot.get()) is .Lambda(l) {
+        if objects.find(l) is .Some(object) {
+            slot.set(object)
+            objects.remove(l)
+            return
+        }
+    }
+    part.enter(seen, { inner => place_objects_below(inner, objects, seen) })
+}
+
+/// `place_objects` for its closure, which can't call it directly (see docs/RUNTIME.md).
+priv fn place_objects_below(part: syntax.Part, objects: arena.Table<syntax.LambdaPtr, syntax.Node>, seen: arena.Table<u32, bool>) needs { arena.Memory } { place_objects(part, objects, seen) }
+
+/// Reports the lambdas whose place `placeSAMObjects` hasn't found. Our compiler doesn't compile those.
+pub fn CheckerPtr.unplacedSAMObjects(c: check.CheckerPtr) needs { arena.Memory } {
+    let lambdas = c.samObjs().keys()
+    lambdas.sort_by({ a, b => check.before(a.P(), b.P()) })
+    for l in lambdas.view() { c.unsupported(l.P(), "compose", "lambdas converted to fun interfaces with composable functions are not supported here") }
+    c.samObjs().clear()
+}
+
+/// Reports the lambda `l` that `composableSAM` makes no object of, mostly because it declares a parameter's type that is neither the method's nor a supertype of it. kotlinc reports a mismatch then.
+pub fn CheckerPtr.unsupportedSAM(c: check.CheckerPtr, l: syntax.LambdaPtr) needs { arena.Memory } {
+    c.unsupported(l.P(), "compose", "lambdas converted to fun interfaces with composable functions that declare parameter types other than the function's or their supertypes are not supported")
+}
+
+/// The object expression that the lambda `l` becomes for the fun interface `p`, whose composable method `method` has the function type `function`, as kotlinc's plugin compiles it. The method in the object has the lambda's body:
+///
+///     object : P { @Composable override fun method(parameters): R { body } }
+///
+/// A return from the lambda is one from the method, and the lambda's value is the method's. `this` in the body is that of the code around the lambda (see `samThis`), or the receiver of a method that is an extension. `this@label` with the lambda's label names that too. Names that the body doesn't declare belong to the code around and aren't members of `P` (see `ownCls`), and neither are those behind `super` (see `superTarget`).
+///
+/// It's nil for a lambda that our compiler can't compile so: one with other parameters, or one that returns from the function around.
+pub fn CheckerPtr.composableSAM(c: check.CheckerPtr, l: syntax.LambdaPtr, method: types.FunSymPtr, function: types.Type, p: types.Type) -> syntax.ObjectExprPtr needs { arena.Memory } {
+    let (inputs, result, _) = check.funcParts(function)
+    let takes = if function.has_receiver { inputs.from(1) } else { inputs }
+    let .Some(parameters) = c.object_parameters(l, takes) else { return syntax.ObjectExprPtr {} }
+    let .Some(uses) = uses_of_lambda(l, function.has_receiver) else { return syntax.ObjectExprPtr {} }
+    for jump in uses.returns {
+        jump.set_Label(arena.Bytes {})
+        jump.set_LabelKind(syntax.LabelNone)
+    }
+    // The receiver of a method has the method's name as its label.
+    for receiver in uses.receivers { receiver.set_Label(method.Name()) }
+    if result.kind != .Unit || result.is_nullable { return_last_value(l.Body()) }
+    let composable = syntax.Annotation { P: l.P(), Name: arena.text("androidx.compose.runtime.Composable") }
+    let declaration = syntax.FunDeclPtr.new_(syntax.FunDecl {
+        P: l.P(), Name: method.Name(), Body: l.Body(), Ret: known_type(l.P(), result),
+        Modifiers: syntax.Modifiers { Annotations: arena.Row.of<syntax.Annotation>([composable]) },
+    })
+    declaration.set_Override(true)
+    if function.has_receiver { declaration.set_Recv(known_type(l.P(), inputs.at(0))) }
+    for q in parameters.list { declaration.set_Params(declaration.Params().with(syntax.ParamPtr.new_(syntax.Param { P: q.at, Name: q.name, Type: known_type(l.P(), q.t) }))) }
+    if parameters.need_bridge { declaration.set_SAMOverride(method) }
+    let supertype = syntax.SuperTypePtr.new_(syntax.SuperType { Type: known_type(l.P(), p.NonNull()) })
+    let class = syntax.ClassDeclPtr.new_(syntax.ClassDecl {
+        P: l.P(), Anonymous: true, HasPrimary: true, SAM: true, Supers: arena.Row.of<syntax.SuperTypePtr>([supertype]), Members: arena.Row.of<syntax.Node>([declaration.as_node()]),
+    })
+    let object = syntax.ObjectExprPtr.new_(syntax.ObjectExpr { Decl: class })
+    object.set_P(l.P())
+    object
+}
+
+@derive(Copy)
+priv struct ObjectParameter { at: syntax.Pos, name: arena.Bytes, t: types.Type }
+
+priv struct ObjectParameters {
+    list: Vec<ObjectParameter>
+    /// Whether one has a supertype of the type in the interface's method, which the object overrides with a bridge then (see `syntax.FunDecl.SAMOverride`).
+    need_bridge: bool = false
+}
+
+/// The parameters of the method that has the body of the lambda `l`, for an interface's method that takes `takes`. A parameter that is written with a supertype of its type, as `x: Any` for a `String`, has that type, as with kotlinc's plugin. `.None` if one is written with another type or if there are more or fewer parameters.
+///
+/// The body begins with the components of a destructured parameter `(a, b)` (see `destructureParams`). The body can't name that parameter, nor one named `_`. Their names are `<destructuredN>` and `<unusedN>`, and the code generation calls them `$destruct$` and `$unused$var$` in the checks for null, as kotlinc does.
+priv fn CheckerPtr.object_parameters(c: check.CheckerPtr, l: syntax.LambdaPtr, takes: arena.Row<types.Type>) -> Option<ObjectParameters> needs { arena.Memory } {
+    let found = ObjectParameters { list: [] }
+    if !l.Arrow() && takes.len() == 1 {
+        found.list.push(ObjectParameter { at: l.P(), name: arena.text("it"), t: takes.at(0) })
+        return .Some(found)
+    }
+    if l.Params().len() != takes.len() { return .None }
+    let written: Vec<types.Type> = []
+    for i in 0..takes.len() {
+        let (q, own) = (l.Params().at(i), takes.at(i))
+        let t = if q.Type().is_nil() || !q.Names().is_nil() { own } else { c.resolveType(q.Type()) }
+        if t.kind == .Invalid || c.sameType(t, own) {
+            written.push(own)
+        } else if c.subtype(own, t) {
+            written.push(t)
+            found.need_bridge = true
+        } else {
+            return .None
+        }
+    }
+    c.destructureParams(l)
+    for i in 0..l.Params().len() {
+        let q = l.Params().at(i)
+        let is_unused = q.Name().is("_") && !q.Quoted()
+        if is_unused { c.set_temps(c.temps() + 1) }
+        found.list.push(ObjectParameter {
+            at: if is_unused || !q.Names().is_nil() { l.P() } else { q.P() }, name: if is_unused { arena.Bytes.of("<unused${c.temps()}>") } else { q.Name() }, t: written[i.to_u64()],
+        })
+    }
+    .Some(found)
+}
+
+/// What names a lambda by its label
+priv struct LambdaUses {
+    returns: Vec<syntax.JumpPtr> = []
+    receivers: Vec<syntax.ThisPtr> = []
+    /// Whether the lambda returns from the function around it.
+    leaves: bool = false
+}
+
+/// A body in a lambda, and what lies between
+@derive(Copy)
+priv struct BodyInside {
+    body: syntax.BlockPtr
+    /// In another lambda with the same label, which hides that of the lambda.
+    is_hidden: bool = false
+    /// In an anonymous function, which `return` without a label belongs to.
+    is_in_function: bool = false
+}
+
+/// What in the body of `l` names it by its label, with `this@label` only if it has a receiver. `.None` if it returns from the function around it.
+priv fn uses_of_lambda(l: syntax.LambdaPtr, has_receiver: bool) -> Option<LambdaUses> needs { arena.Memory } {
+    let uses = LambdaUses {}
+    let bodies: Vec<BodyInside> = [BodyInside { body: l.Body() }]
+    let i = 0u64
+    while i < bodies.len() {
+        let inside = bodies[i]
+        syntax.Inspect(inside.body.as_node(), { n => uses.add(l, has_receiver, inside, n, mut bodies) })
+        i += 1
+    }
+    if uses.leaves { .None } else { .Some(uses) }
+}
+
+/// Adds the node `n` of the body `inside`, and returns whether to go on with what is in it. The body of a lambda that changes what labels mean is left for later, in `bodies`.
+priv fn LambdaUses.add(mut uses: LambdaUses, l: syntax.LambdaPtr, has_receiver: bool, inside: BodyInside, n: syntax.Node, mut bodies: Vec<BodyInside>) -> bool needs { arena.Memory } {
+    match syntax.node(n) {
+        .Lambda(inner) => {
+            if inner.Anon() || !inside.is_hidden && !l.Label().is_empty() && inner.Label().eq(l.Label()) {
+                bodies.push(BodyInside { body: inner.Body(), is_hidden: inside.is_hidden || !inner.Anon(), is_in_function: inside.is_in_function || inner.Anon() })
+                return false
+            }
+        }
+        // Their returns and `this` are their own.
+        .LocalFun(_) | .ObjectExpr(_) | .LocalClass(_) => { return false }
+        .This(receiver) => {
+            if has_receiver && !inside.is_hidden && !receiver.Label().is_empty() && receiver.Label().eq(l.Label()) { uses.receivers.push(receiver) }
+        }
+        .Jump(jump) => {
+            if jump.Kind() == syntax.RETURN {
+                if jump.Label().is_empty() {
+                    if !inside.is_in_function { uses.leaves = true }
+                } else if !inside.is_hidden && jump.Label().eq(l.Label()) {
+                    uses.returns.push(jump)
+                }
+            }
+        }
+        _ => {}
+    }
+    !uses.leaves
+}
+
+/// Returns the value of the last expression of `body`, the value of the lambda
+priv fn return_last_value(body: syntax.BlockPtr) needs { arena.Memory } {
+    let last = body.Stmts().len() - 1
+    if last < 0 { return }
+    if syntax.node(body.Stmts().at(last)) is .ExprStmt(statement) && !syntax.JumpPtr.narrow(statement.X()).1 {
+        let jump = syntax.JumpPtr.new_(syntax.Jump { Kind: syntax.RETURN, X: statement.X() })
+        jump.set_P(syntax.StartPos(statement.X()))
+        body.Stmts().set(last, syntax.ExprStmtPtr.new_(syntax.ExprStmt { X: jump.as_node() }).as_node())
+    }
+}

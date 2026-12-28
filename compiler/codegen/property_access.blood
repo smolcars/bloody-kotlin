@@ -1,0 +1,125 @@
+/// How expressions read and write the properties of objects: with their accessors or, as kotlinc does where it can't make a difference, their fields.
+namespace codegen
+
+/// Whether the code reads the field of a property where the source reads the property.
+pub fn GenPtr.reads_directly(g: codegen.GenPtr, p: types.VarSymPtr) -> bool needs { arena.Memory } {
+    // The getter checks that it is set.
+    if p.Lateinit() && !p.Private() { return false }
+    let has_default = p.Getter().is_nil()
+    if has_default && g.is_around_companion(p) { return true }
+    if is_held_around_companion(p) && !p.Private() && !p.GetterPrivate() && !g.companionInits() { return false }
+    p.JvmField() || has_default && g.is_in(p.Owner()) && g.can_skip_accessor(p, p.GetterPrivate())
+}
+
+pub fn GenPtr.writes_directly(g: codegen.GenPtr, p: types.VarSymPtr) -> bool needs { arena.Memory } {
+    let has_default = p.Setter().is_nil()
+    if has_default && g.is_around_companion(p) { return true }
+    if is_held_around_companion(p) && !p.Private() && !p.SetterPrivate() && !g.companionInits() { return false }
+    let is_in_class = g.is_in(p.Owner()) || g.companionInits() && p.Owner() == g.owner()
+    p.JvmField() || has_default && is_in_class && g.can_skip_accessor(p, p.SetterPrivate())
+}
+
+/// Whether nothing can override the accessor of a property with a field, and the code isn't copied to other classes.
+priv fn GenPtr.can_skip_accessor(g: codegen.GenPtr, p: types.VarSymPtr, is_private: bool) -> bool needs { arena.Memory } {
+    if !p.HasField() || p.Const() || g.publicInline() && (!p.Private() || g.is_copied_away(p.Owner())) { return false }
+    p.Final() || p.Private() || is_private || p.Deferred() && !p.Mutable()
+}
+
+/// Whether a property of a companion object has its field in the class around it, and accessors. The delegate of a delegated property has none.
+priv fn is_held_around_companion(p: types.VarSymPtr) -> bool needs { arena.Memory } {
+    let .PropDecl(d) = syntax.node(p.Decl()) else { return false }
+    d.DelegateOf().is_nil() && !p.Owner().is_nil() && !p.Owner().CompanionOf().is_nil() && !p.JvmField() && p.StaticField() && p.ConstOwner() != p.Owner()
+}
+
+/// Whether the code is in the class that holds the field of a companion object's property. The body of an inline function doesn't count.
+priv fn GenPtr.is_around_companion(g: codegen.GenPtr, p: types.VarSymPtr) -> bool needs { arena.Memory } {
+    is_held_around_companion(p) && !p.Lateinit() && !g.publicInline() && g.cls().Name().eq(p.ConstOwner().Name())
+}
+
+/// The class with whose name the methods of an object of type `t` are called.
+fn receiver_class(t: types.Type) -> types.ClassSymPtr needs { arena.Memory } { (if t.NonNull().IsParam() { types.Erase(t.NonNull()).NonNull() } else { t.NonNull() }).class }
+
+/// Reads a property of the object on the stack, whose class is `class`.
+pub fn GenPtr.get_property(g: codegen.GenPtr, class: types.ClassSymPtr, p: types.VarSymPtr) needs { arena.Memory } {
+    let (owner, getter) = (p.Owner(), p.Getter())
+    if p.Const() {
+        g.op(jvm.POP)
+        return g.constProp(p)
+    }
+    if p.JvmField() || getter.is_nil() && g.is_around_companion(p) { return g.load_field(p) }
+    if !owner.is_nil() && owner.Value() && p == owner.Underlying() && !underlyingGetter(owner) {
+        return g.call_virtual(owner.Name().view(), "unbox-impl", joined(["()", field_descriptor(p).view()]))
+    }
+    let descriptor = lasting(["()", descriptor_of(types.GetterType(p)).view()])
+    if is_static_getter(p) {
+        g.op(jvm.POP)
+        if getter.is_nil() { g.call_static(owner.Name().view(), types.GetterJVM(p).view(), descriptor.view()) } else { g.call_function(getter, owner.Name(), types.GetterJVM(p), descriptor) }
+    } else if p.Private() && !getter.is_nil() && is_in_default_impls(getter) {
+        g.call_member(getter, class, types.GetterJVM(p), descriptor)
+    } else if p.Private() || p.GetterPrivate() {
+        if p.StaticField() { g.op(jvm.POP) }
+        g.read_through_accessor(p)
+        // The accessor doesn't check a `lateinit` property.
+        g.lateinit(p)
+        return g.coerce(types.FieldType(p), p.Type())
+    } else if g.get_annotation_class(class, p) {
+        return
+    } else {
+        descriptor = composeGetterDesc(p, descriptor)
+        g.composeGetterRead(p)
+        if is_getter_protected(p) && g.call_protected(owner, types.GetterJVM(p), descriptor) {
+        } else if getter.is_nil() {
+            g.call_on(class, types.GetterJVM(p).view(), descriptor.view())
+        } else {
+            g.call_member(getter, class, types.GetterJVM(p), descriptor)
+        }
+    }
+    g.coerce(types.GetterType(p), p.Type())
+}
+
+/// Whether a property has a static getter, as it's one of an object with `@JvmStatic`.
+priv fn is_static_getter(p: types.VarSymPtr) -> bool needs { arena.Memory } { p.StaticGetter() && p.Owner().CompanionOf().is_nil() && !p.Private() && !p.GetterPrivate() }
+
+/// Reads an annotation's parameter that has a class or classes, which are Java's on the JVM. Gives false for other properties.
+priv fn GenPtr.get_annotation_class(g: codegen.GenPtr, class: types.ClassSymPtr, p: types.VarSymPtr) -> bool needs { arena.Memory } {
+    if p.Owner().is_nil() || !p.Owner().Annotation() { return false }
+    let descriptor = annotationJVM(p.Type())
+    if descriptor.eq(field_descriptor(p)) { return false }
+    g.call_on(class, p.JVMGetter().view(), joined(["()", descriptor.view()]))
+    g.to_kotlin_class(descriptor, p.Type())
+    true
+}
+
+/// Converts the value of an annotation's parameter from a Java class, or an array of them, to `t`. Other values stay as they are.
+fn GenPtr.to_kotlin_class(g: codegen.GenPtr, descriptor: arena.Bytes, t: types.Type) needs { arena.Memory } {
+    if descriptor.eq(descriptor_of(t)) || !annotationJVM(t).eq(descriptor) { return }
+    let reflection = "kotlin/jvm/internal/Reflection"
+    if descriptor.at(0) == '[' {
+        g.call_static(reflection, "getOrCreateKotlinClasses", "([Ljava/lang/Class;)[Lkotlin/reflect/KClass;")
+    } else {
+        g.call_static(reflection, "getOrCreateKotlinClass", "(Ljava/lang/Class;)Lkotlin/reflect/KClass;")
+    }
+}
+
+/// Writes the value on the stack to a property of the object under it, whose class is `class`.
+pub fn GenPtr.set_property(g: codegen.GenPtr, class: types.ClassSymPtr, p: types.VarSymPtr) needs { arena.Memory } {
+    let (owner, setter) = (p.Owner(), p.Setter())
+    if p.JvmField() || setter.is_nil() && g.is_around_companion(p) { return g.store_field(p) }
+    let field = types.FieldType(p)
+    let descriptor = lasting(["(", descriptor_of(field).view(), ")V"])
+    let name = types.SetterJVM(p)
+    g.to_field(p, field)
+    if p.StaticSetter() && owner.CompanionOf().is_nil() && !p.Private() && !p.SetterPrivate() {
+        g.drop_under(field)
+        if setter.is_nil() { g.call_static(owner.Name().view(), name.view(), descriptor.view()) } else { g.call_function(setter, owner.Name(), name, descriptor) }
+        return
+    }
+    if p.Private() && !setter.is_nil() && is_in_default_impls(setter) { return g.call_member(setter, class, name, descriptor) }
+    if p.Private() || p.SetterPrivate() {
+        if p.StaticField() { g.drop_under(field) }
+        return g.write_through_accessor(p)
+    }
+    if p.BoxedSetter() { g.boxValue(field) }
+    if is_setter_protected(p) && g.call_protected(owner, name, descriptor) { return }
+    if setter.is_nil() { g.call_on(class, name.view(), descriptor.view()) } else { g.call_member(setter, class, name, descriptor) }
+}

@@ -29,7 +29,7 @@ fun <T> f() {
 }
 // CASE: a nested object with its outer class's type arguments
 // NAMES:
-// OTHER COLUMNS: Main.kt:6:22 Main.kt:7:18
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 class Outer<T> {
     object Nested { fun f() = 1 }
     class NC { fun g() = 1 }
@@ -66,7 +66,6 @@ fun t(s: String?) {
 }
 // CASE: explicit type arguments out of their bounds
 // NAMES:
-// OTHER COLUMNS: Main.kt:11:16
 fun <T, U : Comparable<U>> cmp(f: (T) -> U): Int = 1
 fun <T, U : Comparable<U>> cmpv(f: U): Int = 1
 fun <U : Number> c6(f: () -> U): Int = 1
@@ -386,8 +385,7 @@ abstract class CA { internal abstract val x: Int }
 abstract class CA3 : CA(), IV
 // CASE: static-like members through a generic left side
 // NAMES:
-// OTHER COLUMNS: Main.kt:13:6 Main.kt:14:9 Main.kt:15:10 Main.kt:16:10 Main.kt:16:8 Main.kt:17:16 Main.kt:17:7 Main.kt:18:11 Main.kt:19:6 Main.kt:20:9 Main.kt:21:13 Main.kt:22:10 Main.kt:23:7 Main.kt:24:11 Main.kt:25:14 Main.kt:26:7
-// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
+// OTHER COLUMNS: Main.kt:16:8 Main.kt:17:7
 class G<A> { class Nested; companion object { fun cf() {} } }
 class NG { class Nested; companion object }
 enum class E { X }
@@ -445,7 +443,6 @@ class C<@Suppress("INITIALIZER_TYPE_MISMATCH") T>(
 ) where T : Any
 // CASE: arguments of unresolved calls
 // NAMES:
-// OTHER COLUMNS: Main.kt:4:25 Main.kt:4:36 Main.kt:6:14
 fun <T> consume(it: T) {}
 class C
 fun f(c: C) {

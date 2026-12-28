@@ -180,4 +180,12 @@ fun assignedBeforeReturn(first: String?, c: Boolean) { var s = first; if (c) { s
     println(s.length) }
 fun requiredBesideNull(first: String?) { var s = first; myRequire(s != null, later { s = null })
     println(s.length) }
+fun checkAfterLaterInTry(first: String?) { var s = first; try { later { s = "a" } } finally {}; if (s != null)
+    println(s.length) }
+fun returnInTry(first: String?, c: Boolean) { var s = first; try { if (c) { s = "x"; return } } finally {}; later { s = "a" }; if (s != null)
+    println(s.length) }
+fun requiredBesideInitializer(first: String?) { var s = first; myRequire(s != null, object { init { s = null } })
+    println(s.length) }
+fun checkInLaterAfterNull(first: String?) { var s = orNull(first ?: "a"); later { s = null }; later { if (s != null)
+    println(s.length) } }
 fun main() {}

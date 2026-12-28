@@ -1,72 +1,66 @@
 /// Jumps over more than 32 KB.
-/// shortcut: on the shared heap's lists, until codegen owns native code.
 namespace classfile
 
 /// Gives the jumps that need it longer instructions, and moves all that refers to offsets of
-/// the code.
-fn CodePtr.widen(c: CodePtr) -> rt.Iface needs { rt.Go } {
-    let edges = c.edges()
-    let jumps = [as_jump(edges.at(i)) for i in 0..edges.len()]
-    let widened = jvm.widen_jumps(c.r#buf().raw(), jumps) catch { e =>
-        return failures.message(match e {
-            .TooLarge => rt.text("method too large")
-            .NoTarget => rt.text("unplaced branch target")
+/// the code. Gives what is wrong with it.
+fn Code.widen(mut c: Code) -> Option<arena.Bytes> needs { arena.Memory } {
+    let jumps = [jvm.Jump { at: j.at, place: j.place, wide: j.wide, target: j.target.offset(), conditional: j.next.is_some() } for j in c.jumps.view()]
+    let widened = jvm.widen_jumps(c.bytes.view(), jumps) catch { e =>
+        return .Some(match e {
+            .TooLarge => arena.Bytes.lasting("method too large")
+            .NoTarget => arena.Bytes.lasting("unplaced branch target")
         })
     }
-    if !widened.skipped.is_empty() { c.place_skipped([jumps[i].at + 3 for i in widened.skipped], [edges.at(i.to_i64()).fall for i in widened.skipped]) }
+    c.place_skipped(widened.skipped)
     c.move_offsets(widened.moved)
-    c.set_buf((rt.Slice<u8> {}).append_bytes(widened.code.view_of()))
-    c.set_resize(false)
-    c.set_edges(rt.Slice<BranchEdge> {})
-    rt.Iface {}
-}
-
-priv fn as_jump(e: BranchEdge) -> jvm.Jump needs { rt.Go } {
-    let target = e.target.pos()
-    jvm.Jump {
-        at: e.fixup.at.to_u64(), place: e.fixup.patch.to_u64(), wide: e.fixup.wide,
-        target: placed_at(target), conditional: !e.fall.is_nil()
-    }
+    c.bytes = arena.Row.of(widened.code.view_of())
+    c.too_far = false
+    c.jumps = arena.Row {}
+    .None
 }
 
 /// Places labels behind jumps that are skipped now if their condition isn't true. At the same
 /// offset, the last label has the state that is merged from all, so they come first.
-priv fn CodePtr.place_skipped(c: CodePtr, offsets: Vec<u64>, states: Vec<StatePtr>) needs { rt.Go } {
-    let labels = rt.Slice.nil<LabelPtr>()
-    for i in 0..offsets.len() { labels = labels.push(LabelPtr.new_(Label { pos: offsets[i].to_i64(), jumped: true, frame: states[i] })) }
-    let placed = labels.push_all(c.placed())
-    placed.stable_sort_by({ a, b => a.pos() < b.pos() })
-    c.set_placed(placed)
+priv fn Code.place_skipped(mut c: Code, jumps: [u64]) needs { arena.Memory } {
+    if jumps.is_empty() { return }
+    let placed: Vec<(u64, Label)> = []
+    for i in jumps {
+        let jump = c.jumps.at(i)
+        placed.push((jump.at + 3, Label { at: arena.Ref.new(Place { offset: .Some(jump.at + 3), jumped: true, frame: jump.next }) }))
+    }
+    for l in c.placed.view() { placed.push((l.known_offset(), l)) }
+    placed.sort_by { a, b => a.0.cmp(b.0) }
+    c.placed = arena.Row.of([p.1 for p in placed])
 }
 
-/// Where an offset is now. -1 stays: it stands for a place that there isn't yet.
-priv fn moved_to(moved: [u64], old: i64) -> i64 { if old < 0 { old } else { moved[old.to_u64()].to_i64() } }
+/// The offset of a label that is placed.
+fn Label.known_offset(l: Label) -> u64 needs { arena.Memory } { l.offset() ?? 0 }
 
-priv fn CodePtr.move_offsets(c: CodePtr, moved: [u64]) needs { rt.Go } {
-    for i in 0..c.placed().len() {
-        let label = c.placed().at(i)
-        label.set_pos(moved_to(moved, label.pos()))
-        let stack = label.frame().stack()
-        for k in 0..stack.len() {
-            let t = stack.at(k)
+priv fn moved_to(moved: [u64], old: Option<u64>) -> Option<u64> { .Some(moved[old ?? { return .None }]) }
+
+priv fn Code.move_offsets(c: Code, moved: [u64]) needs { arena.Memory } {
+    for l in c.placed.view() {
+        l.at.update { p => p.offset = moved_to(moved, p.offset) }
+        let state = l.at.get().frame ?? { continue }
+        for i in 0..state.stack.len() {
             // The offset of the instruction that made the object.
-            if t.tag == 8 { stack.set(k, Vtype { off: moved_to(moved, t.off), ..t }) }
+            if state.stack.at(i) is .Uninitialized { class, at } { state.stack.set(i, .Uninitialized { class: class, at: moved[at] }) }
         }
     }
-    for i in 0..c.handlers().len() {
-        let h = c.handlers().at(i)
-        c.handlers().set(i, Handler_ { start: moved_to(moved, h.start), end: moved_to(moved, h.end), ..h })
+    for i in 0..c.handlers.len() {
+        let h = c.handlers.at(i)
+        c.handlers.set(i, ExceptionHandler { start: moved[h.start], end: moved[h.end], ..h })
     }
-    for i in 0..c.lines().len() {
-        let line = c.lines().at(i)
-        c.lines().set(i, LineEntry { pc: moved_to(moved, line.pc), ..line })
+    for i in 0..c.lines.len() {
+        let l = c.lines.at(i)
+        c.lines.set(i, LineStart { at: moved[l.at], ..l })
     }
-    for i in 0..c.vars().len() {
-        let v = c.vars().at(i)
-        c.vars().set(i, LocalVar_ { start: moved_to(moved, v.start), end: moved_to(moved, v.end), ..v })
+    for i in 0..c.names.len() {
+        let n = c.names.at(i)
+        c.names.set(i, LocalName { start: moved_to(moved, n.start), end: moved_to(moved, n.end), ..n })
     }
-    for i in 0..c.traces().len() {
-        let t = c.traces().at(i)
-        c.traces().set(i, TraceEntry { pos: moved_to(moved, t.pos), ..t })
+    for i in 0..c.trace.len() {
+        let t = c.trace.at(i)
+        c.trace.set(i, TraceStep { at: moved[t.at], ..t })
     }
 }

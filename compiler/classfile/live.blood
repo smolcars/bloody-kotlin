@@ -1,27 +1,29 @@
 /// Which locals still matter at an offset of the code: suspend functions save only those.
-/// shortcut: the code's steps are in the shared heap, until codegen owns native code.
 namespace classfile
 
-/// Makes the code record what LiveAt needs.
-pub fn CodePtr.TraceLiveness(c: CodePtr) needs { rt.Go } { c.set_tracing(true) }
+/// An instruction that uses a local or doesn't go on with the next one, and the labels that it can go on with.
+@derive(Copy)
+struct TraceStep { at: u64, action: jvm.Action, targets: arena.Row<Label> = arena.Row {} }
 
 /// Records an instruction that starts here.
-fn CodePtr.trace(c: CodePtr, kind: u8, slot: i64, labels: rt.Slice<LabelPtr>) needs { rt.Go } {
-    if c.tracing() { c.set_traces(c.traces().push(TraceEntry { pos: c.r#buf().len(), kind: kind, slot: slot, labels: labels })) }
+fn Code.note(mut c: Code, action: jvm.Action, targets: [Label]) needs { arena.Memory } {
+    if c.traced { c.trace.push(TraceStep { at: c.position(), action: action, targets: arena.Row.of(targets) }) }
 }
 
 /// Records a return or a throw, which has been written: at its opcode, as a jump can lead to
 /// the place behind it.
-fn CodePtr.traceEnd(c: CodePtr) needs { rt.Go } {
-    if c.tracing() { c.set_traces(c.traces().push(TraceEntry { pos: c.r#buf().len() - 1, kind: classfile.traceEnd, slot: -1 })) }
-}
+fn Code.note_end(mut c: Code) needs { arena.Memory } { if c.traced { c.trace.push(TraceStep { at: c.position() - 1, action: .End }) } }
 
 /// Whether the value that a local has at an offset can be read later. The code must be
-/// complete.
-pub fn CodePtr.LiveAt(c: CodePtr, pos: i64, slot: i64) -> bool needs { rt.Go } {
-    if c.live().is_nil() { c.find_live() }
-    let step = rt.seq.first_true(c.traces().len(), { i => c.traces().at(i).pos >= pos })
-    step < c.live().len() && bitset_has(c.live().at(step), slot)
+/// complete, and must have recorded its steps.
+pub fn Code.live_at(mut c: Code, at: u64, slot: u64) -> bool needs { arena.Memory } {
+    if c.live_words == 0 {
+        let found = jvm.live_locals([s.as_step() for s in c.trace.view()], c.guards())
+        c.live = arena.Row.of(found.sets)
+        c.live_words = found.words
+    }
+    let step = std.slice.partition_point(c.trace.view(), { s => s.at < at })
+    slot / 64 < c.live_words && c.live.at(step * c.live_words + slot / 64) >> slot % 64 & 1 == 1
 }
 
 /// The locals whose values are used later, before each step of the code.
@@ -30,38 +32,36 @@ pub struct Uses {
     live: jvm.LiveLocals
 }
 
-/// Finds the locals whose values are used later. Unlike for LiveAt, a load that saves a local at
+/// Finds the locals whose values are used later. Unlike for `live_at`, a load that saves a local at
 /// a suspension point isn't a use of its own: what counts is whether the value is used after the
 /// point has resumed. `saves` has the offset of each such load, in order, and that where its
 /// point goes on. Handlers only get exceptions from instructions that can throw: a return behind
 /// a finally block's copy is in the ranges of the handlers around it again.
-pub fn CodePtr.uses(c: CodePtr, saves: [(i64, i64)]) -> Uses needs { rt.Go } {
+pub fn Code.uses(c: Code, saves: [(u64, u64)]) -> Uses needs { arena.Memory } {
     let all = c.guards()
-    let marks: Vec<u64> = [s.1.to_u64() for s in saves]
+    let marks: Vec<u64> = [s.1 for s in saves]
     for g in all { for m in [g.start, g.end, g.handler][0..] { marks.push(m) } }
-    for i in 0..c.traces().len() { for t in as_step(c.traces().at(i)).targets { marks.push(t) } }
+    for t in c.trace.view() { for m in t.as_step().targets { marks.push(m) } }
     std.slice.sort(mut marks)
-    let steps = Vec.with_capacity<jvm.Step>(c.traces().len().to_u64() + marks.len())
+    let steps = Vec.with_capacity<jvm.Step>(c.trace.len() + marks.len())
     // A step for each place that code can come to, so that what can throw there counts.
     let mark = 0u64
-    for i in 0..c.traces().len() {
-        let t = c.traces().at(i)
-        let at = t.pos.to_u64()
-        while mark < marks.len() && marks[mark] <= at {
-            if marks[mark] < at && (steps.len() == 0 || steps[steps.len() - 1].at < marks[mark]) { steps.push(jvm.Step { at: marks[mark], action: .Branch }) }
+    for t in c.trace.view() {
+        while mark < marks.len() && marks[mark] <= t.at {
+            if marks[mark] < t.at && (steps.len() == 0 || steps[steps.len() - 1].at < marks[mark]) { steps.push(jvm.Step { at: marks[mark], action: .Branch }) }
             mark += 1
         }
-        let k = std.slice.partition_point(saves, { s => s.0 < t.pos })
-        if k < saves.len() && saves[k].0 == t.pos {
-            steps.push(jvm.Step { at: at, action: .Branch, targets: [saves[k].1.to_u64()] })
-        } else { steps.push(as_step(t)) }
+        let k = std.slice.partition_point(saves, { s => s.0 < t.at })
+        if k < saves.len() && saves[k].0 == t.at {
+            steps.push(jvm.Step { at: t.at, action: .Branch, targets: [saves[k].1] })
+        } else { steps.push(t.as_step()) }
     }
     let guards: Vec<jvm.Guard> = []
     for k in 0..steps.len() {
         let at = steps[k].at
-        let end = if k + 1 < steps.len() { steps[k + 1].at } else { c.r#buf().len().to_u64() }
+        let end = if k + 1 < steps.len() { steps[k + 1].at } else { c.position() }
         // Nothing comes to the code between a jump and the next step.
-        let throws = if steps[k].action is .Goto | .End { c.r#buf().at(at.to_i64()) == 191 } else { c.can_throw(at.to_i64(), end.to_i64()) }
+        let throws = if steps[k].action is .Goto | .End { c.bytes.at(at) == 191 } else { c.can_throw(at, end) }
         if !throws { continue }
         for g in all { if g.start <= at && at < g.end { guards.push(jvm.Guard { start: at, end: at + 1, handler: g.handler }) } }
     }
@@ -70,7 +70,7 @@ pub fn CodePtr.uses(c: CodePtr, saves: [(i64, i64)]) -> Uses needs { rt.Go } {
 }
 
 /// Whether an instruction from one offset to another one can throw.
-priv fn CodePtr.can_throw(c: CodePtr, start: i64, end: i64) -> bool needs { rt.Go } {
+priv fn Code.can_throw(c: Code, start: u64, end: u64) -> bool needs { arena.Memory } {
     let at = start
     while at < end {
         let size = c.quiet_size(at) ?? { return true }
@@ -81,87 +81,39 @@ priv fn CodePtr.can_throw(c: CodePtr, start: i64, end: i64) -> bool needs { rt.G
 
 /// The size of the instruction at an offset if it's one that never throws in code of the
 /// compiler: a constant, a load or store, a jump, a return, or the load of an object like Unit.
-priv fn CodePtr.quiet_size(c: CodePtr, at: i64) -> Option<i64> needs { rt.Go } {
-    match c.r#buf().at(at) {
+priv fn Code.quiet_size(c: Code, at: u64) -> Option<u64> needs { arena.Memory } {
+    match c.bytes.at(at) {
         op if op <= 15 || op >= 26 && op <= 45 || op >= 59 && op <= 78 || op >= 87 && op <= 95 || op >= 172 && op <= 177 => .Some(1)
         16 | 18 => .Some(2)
         op if op >= 21 && op <= 25 || op >= 54 && op <= 58 => .Some(2)
         17 | 19 | 20 | 132 | 167 | 178 => .Some(3)
-        196 => .Some(if c.r#buf().at(at + 1) == 132 { 6 } else { 4 })
+        196 => .Some(if c.bytes.at(at + 1) == 132 { 6 } else { 4 })
         _ => .None
     }
 }
 
 /// Whether the value that a local has at an offset is used later.
-pub fn Uses.after(u: Uses, pos: i64, slot: i64) -> bool {
-    let step = std.slice.partition_point(u.at, { at => at < pos.to_u64() })
-    let (word, bit) = (slot.to_u64() / 64, slot.to_u64() % 64)
+pub fn Uses.after(u: Uses, at: u64, slot: u64) -> bool {
+    let step = std.slice.partition_point(u.at, { a => a < at })
+    let (word, bit) = (slot / 64, slot % 64)
     word < u.live.words && u.live.sets[step * u.live.words + word] >> bit & 1 == 1
 }
 
-/// Finds the locals that are live before each step.
-priv fn CodePtr.find_live(c: CodePtr) needs { rt.Go } {
-    let steps = c.steps()
-    let found = jvm.live_locals(steps, c.guards())
-    let words = found.words.to_i64()
-    let all = rt.slice_of<u64>(found.sets)
-    c.set_live(rt.slice_of<rt.Slice<u64>>([all.sub(i * words, (i + 1) * words) for i in 0..steps.len().to_i64() + 1]))
+priv fn Code.guards(c: Code) -> Vec<jvm.Guard> needs { arena.Memory } {
+    [jvm.Guard { start: h.start, end: h.end, handler: h.target.known_offset() } for h in c.handlers.view()]
 }
 
-priv fn CodePtr.steps(c: CodePtr) -> Vec<jvm.Step> needs { rt.Go } { [as_step(c.traces().at(i)) for i in 0..c.traces().len()] }
-
-priv fn CodePtr.guards(c: CodePtr) -> Vec<jvm.Guard> needs { rt.Go } { [as_guard(c.handlers().at(i)) for i in 0..c.handlers().len()] }
-
-priv fn as_step(t: TraceEntry) -> jvm.Step needs { rt.Go } {
-    let slot = t.slot.to_u64()
-    let action: jvm.Action = match t.kind {
-        k if k == traceUse => .Read(slot)
-        k if k == traceDef => .Write(slot)
-        k if k == traceUseDef => .Change(slot)
-        k if k == traceBranch => .Branch
-        k if k == traceGoto => .Goto
-        _ => .End
-    }
-    jvm.Step { at: t.pos.to_u64(), action: action, targets: [t.labels.at(i).pos().to_u64() for i in 0..t.labels.len()] }
+priv fn TraceStep.as_step(s: TraceStep) -> jvm.Step needs { arena.Memory } {
+    jvm.Step { at: s.at, action: s.action, targets: [l.known_offset() for l in s.targets.view()] }
 }
-
-priv fn as_guard(h: Handler_) -> jvm.Guard needs { rt.Go } { jvm.Guard { start: h.start.to_u64(), end: h.end.to_u64(), handler: h.handler.pos().to_u64() } }
-
-/// Says that the code doesn't read a temporary local again.
-pub fn CodePtr.Retire(c: CodePtr, slot: i64) needs { rt.Go } { if slot >= 0 { c.set_retired(with_bit(c.retired(), slot)) } }
-
-/// Takes that back: code that follows reads the local again.
-pub fn CodePtr.Unretire(c: CodePtr, slot: i64) needs { rt.Go } { if slot >= 0 { bitset_clear(c.retired(), slot) } }
-
-/// Whether Retire was called for a local.
-pub fn CodePtr.Retired(c: CodePtr, slot: i64) -> bool needs { rt.Go } { bitset_has(c.retired(), slot) }
-
-/// How many slots for locals the code has so far.
-pub fn CodePtr.MaxLocals(c: CodePtr) -> i64 needs { rt.Go } { c.maxLocals() }
 
 /// Retires the locals without a name from a slot on.
-pub fn CodePtr.RetireTemps(c: CodePtr, first: i64) needs { rt.Go } {
-    let named: Vec<bool> = Vec.filled(c.maxLocals().to_u64(), false)
-    for i in 0..c.vars().len() { named[c.vars().at(i).slot.to_u64()] = true }
-    for slot in first..c.maxLocals() {
-        if c.LocalDesc(slot).len() > 0 && !named[slot.to_u64()] { c.Retire(slot) }
-    }
+pub fn Code.retire_unnamed(mut c: Code, first: u64) needs { arena.Memory } {
+    let named: Vec<bool> = Vec.filled(c.slots, false)
+    for n in c.names.view() { named[n.slot] = true }
+    if first >= c.slots { return }
+    for slot in first..c.slots { if !c.descriptor_of(slot).is_empty() && !named[slot] { c.retired.add(slot) } }
 }
 
-/// The name of a local, "" if it's a temporary one, and whether its scope is open here.
-pub fn CodePtr.Named(c: CodePtr, slot: i64) -> (rt.Str, bool) needs { rt.Go } {
-    let i = c.last_named(slot)
-    if i < 0 { return (rt.Str {}, false) }
-    let v = c.vars().at(i)
-    (v.name, v.start >= 0 && v.end < 0)
-}
-
-/// Replaces an instruction that turned out not to be needed with nops.
-pub fn CodePtr.Patch(c: CodePtr, pos: i64, size: i64) needs { rt.Go } { for i in pos..pos + size { c.r#buf().set(i, 0) } }
-
-/// The first line behind an offset that isn't the given one, or -1.
-pub fn CodePtr.NextLine(c: CodePtr, pos: i64, line: i64) -> i64 needs { rt.Go } {
-    let lines = c.lines()
-    for i in 0..lines.len() { if lines.at(i).pc > pos && lines.at(i).line != line { return lines.at(i).line } }
-    -1
-}
+/// Replaces instructions that turned out not to be needed with nops.
+pub fn Code.blank(c: Code, at: u64, size: u64) needs { arena.Memory } { for i in at..at + size { c.bytes.set(i, 0) } }

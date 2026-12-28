@@ -33,6 +33,7 @@ fun countedInArgument(first: Int?) { var i = first; if (!(i != null && two("a", 
 fun countedOnOneWay(first: Int?, c: Boolean) { var i = first; val isSmall = i != null && (c || i++ > 0); if (isSmall) println(i + 1) }
 fun assignedOnTheRight(first: String?, c: Boolean) { var s = first; if (s != null && (if (c) { s = "right"; true } else false) && c) println(s.length) }
 fun assignedOnBothWays(first: String?, c: Boolean) { var s = first; if (s == null && (if (c) { s = "a"; true } else { s = "bc"; true })) println(s.length) }
+fun assignedInElse(first: String?, c: Boolean) { var s = first; if (s == null) return else if (c) { s = "else" }; println(s.length) }
 fun assignedAfterCast(first: String?, b: Boolean, c: Boolean) { var s = first; if (b && two(s!!, if (c) { s = "after"; 1 } else 2)) println(s.length) }
 fun castAfterAssignment(first: String?, b: Boolean, c: Boolean) { var s = first; if (b && two(if (c) { s = "before"; "a" } else "b", s!!.length)) println(s.length) }
 fun checkedAfterRun(first: String?, b: Boolean) { var s = first; if (s == null) return; if (b && (run { s = next(); true } && s != null)) println(s.length) }
@@ -45,7 +46,7 @@ fun lambdaInGuard(x: Any, first: String?) { var s = first; if (s == null) return
 fun main() {
     for (i in listOf(null, 0, 1, 7)) { counted(i); countedInOr(i); countedInLoop(i); countedUntil(i); countedInGuard(1, i); countedInGuard("", i); countedInArgument(i); countedOnOneWay(i, true); countedOnOneWay(i, false) }
     for (b in listOf(true, false)) {
-        assignedOnTheRight("a", b); assignedOnBothWays(null, b); assignedAfterCast("a", true, b); castAfterAssignment("a", true, b); checkedAfterRun("a", b); checkedAfterRunInOr("a", b)
+        assignedOnTheRight("a", b); assignedOnBothWays(null, b); assignedInElse("a", b); assignedInElse(null, b); assignedAfterCast("a", true, b); castAfterAssignment("a", true, b); checkedAfterRun("a", b); checkedAfterRunInOr("a", b)
         propertyAfterInlineLambda(Node(1, null), Node(2, Node(3, null)), b)
     }
     checkedInGuard(1, null); checkedInGuard("", "a")

@@ -106,7 +106,13 @@ fun nullAfterOtherType(x: Any?, c: Boolean, first: Int?) { var i = first; if (i 
     else -> need(x) } }
 fun stringAfterGuard(x: Any, first: String?) { var s = first; if (s == null) return; when (x) { is Int if run { s = "b"; false } -> {}
     else -> println(s.length) } }
-// The right side of `&&` and `||` runs before what follows, so what it assigns counts, and not what was said before.
+// The branch of an `if` that goes on runs before what follows, and so does the right side of `&&` and `||`. What they assign counts, and not what was said before.
+fun nullInElse(first: String?) { var s = first; if (s == null) return else { s = null }
+    println(s.length) }
+fun nullInPartOfElse(first: String?, c: Boolean) { var s = first; if (s == null) return else if (c) { s = null }
+    println(s.length) }
+fun nullBeforeElse(first: String?, c: Boolean) { var s = first; if (s != null) { if (c) s = null } else return
+    println(s.length) }
 fun nullOnTheRight(first: String?, c: Boolean) { var s = first; if (s != null && (if (c) { s = null; true } else false))
     println(s.length) }
 fun valueOnOneWay(first: String?, c: Boolean) { var s = first; if (c && (if (c) { s = "b"; true } else false))

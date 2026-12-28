@@ -121,8 +121,8 @@ python3 tools/compare_cases.py
 python3 tools/compare_programs.py
 python3 tools/compare_generated.py
 python3 tools/compare_kotlin.py "${KOTLIN_SOURCE:?}"
-python3 tools/check_files.py
-python3 tools/check_options.py
+proof check-files
+proof check-options
 python3 tools/check_same.py
 ```
 

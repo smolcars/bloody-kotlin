@@ -35,7 +35,7 @@ def checks(sources, apps):
     yield "compiler build", python("build_blood.py")
     yield "small programs", python("compare_cases.py")
     yield "programs of each kind", python("compare_programs.py")
-    yield "options", python("check_options.py")
+    yield "options", ["proof", "check-options"]
     yield "repeated compiles", python("check_repeats.py")
     yield "generated programs", python("compare_generated.py")
     yield "Kotlin conformance", python("compare_kotlin.py", sources)

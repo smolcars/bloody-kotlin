@@ -106,8 +106,6 @@ package lib
 
 // CASE: deprecated classes and markers of an opt-in
 // NAMES:
-// ONLY JETBRAINS: Main.kt:2:8: warning: DEPRECATION
-// ONLY JETBRAINS: Main.kt:3:8: warning: DEPRECATION
 // ONLY JETBRAINS: Main.kt:3:8: warning: DEPRECATION
 import lib.Old
 import lib.Old.Nested

@@ -346,6 +346,7 @@ or more pull requests for each row.
 | 19 | In `lambda`: the check of the inputs, the body and the result type | 785 | yes |
 | 20 | In `lambda`: captures and function types | 252 | yes |
 | 21 | In `call`: calls without type parameters | 1,042 | yes |
+| 23 | In `lambda`: when the lambdas of a call are checked, with which types, and what their results say | 1,175 | yes |
 | 24 | In `lambda`: the inference of builders from the bodies of their lambdas | 1,511 | yes |
 | 22 | In `call`: the most specific candidate | 1,444 | yes |
 | 23 | In `call`: written arguments, unresolved references and the functions of a name | 1,087 | yes |
@@ -353,7 +354,7 @@ or more pull requests for each row.
 | 25 | `layer`, `unitelvis` | 141 | yes |
 | 26 | `branches`, `branchlambda` | 531 | yes |
 
-The other 93,200 lines resolve calls, types and expressions or belong to
+The other 94,200 lines resolve calls, types and expressions or belong to
 plugins. Calls and types are part of the new inference, step 2 above. The plugins
 move into packages of their own.
 
@@ -381,6 +382,8 @@ for the new one, but for builder inference (`pcla`, `builder_systems`,
 | 12 | the written type arguments and their bounds in `call` | yes |
 | 13 | `postponed`: the order of lambdas, their expected function types and calls in branches | yes |
 | 22 | `warn_paramname` | yes |
+| 25 | in `call`: which candidates take the arguments, and the mismatches that all share | yes |
+| 26 | in `lambda`: lambdas and function values for functional interfaces as parameters | yes |
 
 ## Known gaps
 
@@ -788,6 +791,12 @@ that returns one. None has a fix planned yet.
 
 - A type that needs an opt-in isn't reported where it is an inferred type
   argument, as for `l.forEach { }` on a list of that type.
+
+**Other order of messages**
+
+- Ours prints all warnings before the errors, and the common sources first.
+  JetBrains' sorts all messages by place, and the files by path. The cases with
+  `OTHER ORDER` name the reason.
 
 **Repeated warnings**
 

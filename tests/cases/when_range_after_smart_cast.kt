@@ -15,6 +15,8 @@ fun unsigned(x: Any) = when (x) { !is UInt -> -1; in 1u..9u -> x.toInt(); else -
 fun double(x: Any) = when (x) { !is Double -> -1; in 1.0..9.0 -> 1; else -> 0 }
 fun narrower(x: Any) = when { x !is Int -> 0; else -> when (x) { in 1..9 -> 1; in listOf(20) -> 2; else -> 3 } }
 fun member(p: Pair<Any, Int>) = when (p.first) { !is Int -> 0; in 1..9 -> 1; in listOf(20) -> 2; else -> 3 }
+fun short(x: Short) = when (x) { in 1..9 -> 1; !in 1L..99L -> 2; else -> 3 }
+fun byte(x: Any) = when (x) { !is Byte -> 0; in 1..9 -> 1; else -> 2 }
 
 fun main() {
     println(listOf<Any>(5, 50, "a").map { range(it) to not(it) })
@@ -29,4 +31,5 @@ fun main() {
     println(listOf<Any>(1, 3u, 30u).map { unsigned(it) })
     println(listOf<Any>(1, 3.0, 30.0).map { double(it) })
     println(listOf<Any>("", 3, 20, 30).map { "${narrower(it)}${member(it to 1)}" })
+    println(listOf(short(5), short(200), short(50), byte(5.toByte()), byte(50.toByte()), byte(5)))
 }

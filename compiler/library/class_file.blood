@@ -1,0 +1,163 @@
+/// Makes the description of a class from its class file.
+namespace library
+
+/// Reads a class file. Its bytes have to live until the compile ends, because names stay where they are.
+pub fn JavaClass.read(file: [u8]) -> JavaClass needs { arena.Memory } fails { jvm.ReadError } {
+    let constants = jvm.Constants.of(file)?
+    let reader = jvm.Reader.open(file, constants)
+    let class = reader.class()?
+    let texts = Texts { pool: reader.pool, values: reader.values }
+    texts.class(class)
+}
+
+/// A class file's texts and the values of its annotations.
+priv struct Texts { pool: jvm.Pool, values: view jvm.Values }
+
+priv fn Texts.text(t: Texts, text: jvm.Text) -> arena.Bytes needs { arena.Memory } {
+    if text.is_empty() { return arena.Bytes {} }
+    let raw = t.pool.raw(text)
+    if std.bytes.is_ascii(raw) { arena.Bytes.lasting(raw) } else { arena.Bytes.of(jvmstring.decode_modified(raw)) }
+}
+
+priv fn Texts.names(t: Texts, texts: [jvm.Text]) -> Names needs { arena.Memory } { arena.Row.of([t.text(text) for text in texts]) }
+
+priv fn Texts.lists(t: Texts, lists: [Vec<jvm.Text>]) -> arena.Row<Names> needs { arena.Memory } {
+    arena.Row.of([t.names(lists[i]) for i in 0..lists.len()])
+}
+
+/// The class of a descriptor such as `Ljava/lang/String;`.
+priv fn Texts.object(t: Texts, descriptor: jvm.Text) -> arena.Bytes needs { arena.Memory } {
+    let text = t.text(descriptor)
+    if text.is_empty() { text } else { text.part(1, text.len() - 1) }
+}
+
+priv fn Texts.class(t: Texts, c: jvm.Class) -> JavaClass needs { arena.Memory } {
+    let (visible, invisible) = (t.names(c.visible), t.names(c.invisible))
+    JavaClass {
+        access: c.access, name: t.text(c.name), super: t.text(c.super), interfaces: t.names(c.interfaces), signature: t.text(c.signature),
+        fields: arena.Row.of([t.member(c.fields[i], false) for i in 0..c.fields.len()]),
+        methods: arena.Row.of([t.member(c.methods[i], true) for i in 0..c.methods.len()]),
+        outer: if c.inner is .Some(inner) { .Some(Outer { class: t.text(inner.outer), access: inner.access }) } else { .None },
+        kotlin: if c.kotlin is .Some(data) { .Some(arena.Ref.new(t.kotlin(data))) } else { .None },
+        visible: visible, invisible: invisible, marked: marked_by([visible, invisible]), bounds: t.lists(c.bounds),
+        type_nulls: t.type_nulls(c.type_nulls), versions: t.versions(c.deprecation, false, c.since), sealed: c.sealed,
+        permitted: t.names(c.permitted), record_components: t.names(c.record_components),
+        annotation: AnnotationClass {
+            retention: t.text(c.retention), container: t.object(c.repeatable),
+            kotlin_targets: if c.kotlin_targets.is_empty() { .None } else { .Some(t.names(c.kotlin_targets)) },
+            java_targets: t.names(c.java_targets),
+            opt_in_level: match c.opt_in {
+                .None => arena.Bytes {}
+                .Some(.Error) => arena.Bytes.lasting(b"ERROR")
+                .Some(.Named(level)) => t.text(level)
+            },
+            nonnull: t.nonnull(c.nonnull),
+            qualifier_default: if c.qualifier_default is .Some(places) { .Some(t.names(places)) } else { .None },
+            migration_status: t.text(c.migration_status),
+        },
+        serializer: t.object(c.serializer), subclass_opt_in: arena.Row.of([t.object(marker) for marker in c.subclass_opt_in]),
+        purely_implements: t.text(c.purely_implements), stability: c.stability,
+    }
+}
+
+priv fn Texts.member(t: Texts, m: jvm.Member, is_method: bool) -> JavaMember needs { arena.Memory } {
+    let annotations = t.names(m.annotations)
+    let made = JavaMember {
+        access: m.access, name: t.text(m.name), descriptor: t.text(m.descriptor), signature: t.text(m.signature), annotations: annotations,
+        marked: if is_method { marked_by([annotations]) } else { .None },
+    }
+    let is_plain = m.constant.is_none() && m.default.is_none() && m.throws.is_empty() && m.nonnull is .Always && m.params.is_empty()
+        && m.params_nonnull.is_empty() && m.bounds.is_empty() && m.type_nulls.is_empty() && m.deprecation.is_none() && !m.hidden
+        && m.since.is_none()
+    if is_plain { return made }
+    JavaMember.new(made, MemberDetails {
+        constant: if m.constant is .Some(constant) { .Some(t.constant(constant)) } else { .None },
+        default: if m.default is .Some(value) { .Some(t.value(value)) } else { .None }, throws: t.names(m.throws),
+        nonnull: t.nonnull(m.nonnull), parameters: t.lists(m.params),
+        parameters_nonnull: arena.Row.of([t.nonnull(when) for when in m.params_nonnull]), bounds: t.lists(m.bounds),
+        type_nulls: t.type_nulls(m.type_nulls), versions: t.versions(m.deprecation, m.hidden, m.since),
+    })
+}
+
+priv fn Texts.kotlin(t: Texts, m: jvm.Metadata) -> KotlinData needs { arena.Memory } {
+    KotlinData {
+        kind: m.kind, kind_written: m.kind_written, version: arena.Row.of(m.version),
+        data: arena.Row.of([arena.Bytes.lasting(t.pool.raw(text)) for text in m.data]), strings: t.names(m.strings),
+        extra_string: t.text(m.extra_string), package: t.text(m.package), flags: m.flags,
+    }
+}
+
+priv fn Texts.nonnull(t: Texts, when: jvm.When) -> Nonnull {
+    match when {
+        .Always => .Always
+        .Named(name) => Nonnull.named(t.pool.raw(name))
+        .Unreadable => .Unknown
+    }
+}
+
+priv fn Texts.versions(t: Texts, deprecation: Option<jvm.Deprecation>, hidden: bool, since: Option<jvm.Since>) -> Versions needs { arena.Memory } {
+    Versions {
+        deprecation: match deprecation {
+            .None => .None
+            .Some(.Java) => .Some(Deprecation.java())
+            .Some(.Kotlin { message, level }) => .Some(Deprecation {
+                message: t.text(message), level: if level is .Some(name) { DeprecationLevel.named(t.pool.raw(name)) } else { .Warning },
+            })
+        },
+        hidden: hidden,
+        since: if since is .Some(s) {
+            .Some(arena.Ref.new(Since {
+                version: t.text(s.version), was_experimental: s.was_experimental, deprecated: s.deprecated, warning: t.text(s.warning),
+                error: t.text(s.error), hidden: t.text(s.hidden),
+            }))
+        } else { .None },
+    }
+}
+
+/// The kinds of places are the ones that `jvm` keeps: JVMS 4.7.20.1.
+priv fn Texts.type_nulls(t: Texts, nulls: [jvm.TypeNull]) -> arena.Row<TypeNull> needs { arena.Memory } {
+    let list: arena.Row<TypeNull> = arena.Row {}
+    for i in 0..nulls.len() {
+        let target = nulls[i].target
+        let place: Place = match target.kind {
+            0x10 => if target.index == 0xffff { .Super } else { .Interface(target.index) }
+            0x11 => .ClassBound { parameter: target.index, bound: target.bound }
+            0x12 => .MethodBound { parameter: target.index, bound: target.bound }
+            0x13 => .Field
+            0x14 => .Result
+            _ => .Parameter(target.index)
+        }
+        list.push(TypeNull { place: place, path: arena.Row.of(target.path), annotation: t.text(nulls[i].annotation) })
+    }
+    list
+}
+
+priv fn Texts.constant(t: Texts, constant: jvm.Constant) -> Constant needs { arena.Memory } {
+    match constant {
+        .Int(n) => .Int(n)
+        .Long(n) => .Long(n)
+        .Float(n) => .Float(n)
+        .Double(n) => .Double(n)
+        .String(text) => .String(t.text(text))
+    }
+}
+
+priv fn Texts.value(t: Texts, value: jvm.Value) -> Value needs { arena.Memory } {
+    match value {
+        .Int { tag, value } => .Int { tag: tag, value: value }
+        .Constant(constant) => .Constant(t.constant(constant))
+        .Enum { class, name } => .Enum { class: t.text(class), name: t.text(name) }
+        .Class(descriptor) => .Class(t.text(descriptor))
+        .Annotation(id) => .Annotation(arena.Ref.new(t.annotation(id.of(t.values.annotations))))
+        .Array(list) => .Array(arena.Row.of([t.value(list.at(t.values.values, i)) for i in 0..list.len]))
+    }
+}
+
+priv fn Texts.annotation(t: Texts, a: jvm.Annotation) -> Annotation needs { arena.Memory } {
+    let elements: arena.Row<Element> = arena.Row {}
+    for i in 0..a.elements.len {
+        let e = a.elements.at(t.values.elements, i)
+        elements.push(Element { name: t.text(e.name), value: t.value(e.value) })
+    }
+    Annotation { class: t.text(a.class), elements: elements }
+}

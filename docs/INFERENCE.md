@@ -119,6 +119,9 @@ are left to them:
   because one is an extension of another type, one needs a context or none is clearly the best.
   The old rules resolve the call again then, and report the errors. The right side of a number's
   operator is solved with the choice of its overload, in [operands.blood](../compiler/check/operands.blood)
+- a call of an overloaded function that ends a lambda whose result is a Unit. The old rules can
+  choose another function there: `unit { a(id(orNull(-3) ?: 0)) }`, for a `unit(f: () -> Unit)`,
+  calls an `a(Any)` where K2 calls an `a(Long)`
 - calls with type arguments, context arguments, `@NoInfer` or an argument that turns into a
   functional interface or a suspend function
 - a reified parameter that would be an intersection, which can be an error

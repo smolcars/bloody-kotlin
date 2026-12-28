@@ -11,7 +11,7 @@ priv struct Branching {
 }
 
 @derive(Copy)
-priv struct BranchValue {
+struct BranchValue {
     /// None for a block without a value.
     x: syntax.Node = syntax.Node {}
     /// The block that ends in `x`, if it isn't an operand.
@@ -22,13 +22,13 @@ priv struct BranchValue {
 }
 
 /// An expression in the tree that the inference types.
-priv struct BranchPart {
+struct BranchPart {
     value: BranchValue
     result: BranchResult
 }
 
 /// What reading a tree into the inference finds.
-priv struct BranchReading {
+struct BranchReading {
     parts: Vec<BranchPart> = []
     /// Whether the inference can't stand for the type of a leaf. The old checker's type of
     /// the tree stays then.
@@ -36,10 +36,18 @@ priv struct BranchReading {
     /// The left sides of the elvis operators around the current operand. K2 knows that they
     /// are null there. The old checker doesn't say so, but gets such a tree right.
     nulls: Vec<check.FlowKey> = []
+    /// The generic calls in the tree, inner ones first.
+    calls: Vec<OpenCall> = []
 }
 
 @derive(Copy)
-priv enum BranchResult {
+struct OpenCall {
+    cd: check.CandidatePtr
+    call: infer.CallId
+}
+
+@derive(Copy)
+enum BranchResult {
     Whole { call: infer.CallId }
     /// A literal, whose type the call it belongs to decides.
     Literal { call: infer.CallId, i: u64 }
@@ -399,11 +407,17 @@ pub fn CheckerPtr.branch_type(c: CheckerPtr, x: syntax.Node, want: types.Type, t
     if !c.take_types(mut v, read.parts) {
         return t
     }
+    c.tree_type(mut v, x, made)
+}
+
+/// The type that a variable has once `x`, whose parts have their types, is assigned to it.
+fn CheckerPtr.tree_type(c: CheckerPtr, mut v: infer.Solver, x: syntax.Node, made: infer.Operand) -> types.Type needs { arena.Memory } {
     let known = v.precise_type_of(made)
     if check.jumps_away(x) || v.system.types.is_nothing(known) {
         return syntax.node(x).Type()
     }
-    from_infer(c, mut v.system.types, if known == v.type_of(made) { ty } else { known }) ?? syntax.node(x).Type()
+    let ty = if known == v.type_of(made) { v.declared_type_of(made) } else { known }
+    from_infer(c, mut v.system.types, ty) ?? syntax.node(x).Type()
 }
 
 /// Reports what is wrong in the tree of `x`, whose value is dropped. `place` is where `x`
@@ -456,7 +470,7 @@ priv fn CheckerPtr.any_unsigned_literal(c: CheckerPtr, values: [BranchValue]) ->
 }
 
 /// Reports a tree without an expected type. `t` stands for a type the checker can't name.
-priv fn CheckerPtr.report_fault(c: CheckerPtr, mut v: infer.Solver, x: syntax.Node, t: types.Type, fault: infer.Fault) needs { arena.Memory } {
+fn CheckerPtr.report_fault(c: CheckerPtr, mut v: infer.Solver, x: syntax.Node, t: types.Type, fault: infer.Fault) needs { arena.Memory } {
     let found = t
     let expected = t
     if fault is .Mismatch { lower, upper, .. } {
@@ -511,12 +525,21 @@ priv fn infers_result(call: syntax.CallPtr) -> bool needs { arena.Memory } {
 }
 
 /// Reads `value`, a branching expression or a leaf, in a place with the given mode.
-priv fn CheckerPtr.branch_operand(c: CheckerPtr, mut v: infer.Solver, value: BranchValue, mode: infer.Mode, mut read: BranchReading) -> infer.Operand needs { arena.Memory } {
+fn CheckerPtr.branch_operand(c: CheckerPtr, mut v: infer.Solver, value: BranchValue, mode: infer.Mode, mut read: BranchReading) -> infer.Operand needs { arena.Memory } {
     if value.x.is_nil() {
         return .Value { ty: v.system.types.plain(infer.ClassId.UNIT) }
     }
     let x = check.uncheck(value.x)
     let .Some(found) = c.branching(x) else {
+        if syntax.node(x) is .Call(call) && syntax.node(x).Type().HasVars() {
+            let (cd, is_open) = c.call_notes().get().functions.read(call)
+            if is_open {
+                // The receiver of `a?.first()` decides whether that can be null.
+                let t = syntax.node(x).Type()
+                return c.open_call(mut v, call, cd, mode, mut read, t.is_nullable && !t.is_platform)
+            }
+        }
+        if syntax.node(x) is .Lambda(_) | .CallableRef(_) { read.odd = true }
         if c.is_null_here(x, read.nulls) { read.odd = true }
         let ty = if value.beside_unit {
             to_infer(mut v.system.types, syntax.node(x).Type(), mut read.odd)
@@ -544,7 +567,7 @@ priv fn CheckerPtr.branch_call(c: CheckerPtr, mut v: infer.Solver, value: Branch
     read.nulls.truncate(outside)
     let call = v.call(found.form, operands, mode)
     for i in 0..parts.len() {
-        if !parts[i].x.is_nil() && !branch_literal(check.uncheck(parts[i].x)).is_nil() {
+        if !parts[i].x.is_nil() && is_open_literal(check.uncheck(parts[i].x)) {
             read.parts.push(BranchPart { value: parts[i], result: .Literal { call, i } })
         }
     }
@@ -574,15 +597,49 @@ priv fn CheckerPtr.stable_key(c: CheckerPtr, x: syntax.Node) -> Option<check.Flo
     if is_stable { .Some(check.FlowKey { recv: found.recv, sym: found.sym }) } else { .None }
 }
 
+/// Whether the type of `x` is that of a literal, which what surrounds it decides.
+fn is_open_literal(x: syntax.Node) -> bool needs { arena.Memory } {
+    !branch_literal(x).is_nil() || unsigned_operator(x)
+}
+
 /// The integer literal that `x` is, or that its arithmetic of literals makes.
-priv fn branch_literal(x: syntax.Node) -> syntax.IntLitPtr needs { arena.Memory } {
+fn branch_literal(x: syntax.Node) -> syntax.IntLitPtr needs { arena.Memory } {
     if syntax.node(x) is .IntLit(l) { l } else { check.arithLit(x) }
+}
+
+/// Whether `x` is an operator of unsigned literals alone, such as `1u + 2u` or `1u shl 2`. As
+/// that of signed ones, it has no type of its own yet.
+fn unsigned_operator(x: syntax.Node) -> bool needs { arena.Memory } {
+    match syntax.node(x) {
+        .Binary(b) => match b.Op() {
+            syntax.PLUS | syntax.MINUS | syntax.STAR | syntax.SLASH | syntax.PERCENT => is_unsigned(b.X()) && is_unsigned(b.Y())
+            _ => false
+        }
+        .Call(call) => {
+            let (member, is_member) = syntax.MemberPtr.narrow(call.Fun())
+            if !is_member || member.Safe() || call.TypeArgs().len() > 0 || !check.is_literal_operator(member.Name()) || !is_unsigned(member.X()) {
+                return false
+            }
+            let args = call.Args()
+            let shifts = member.Name().is("shl") || member.Name().is("shr")
+            // `1u.inv()` is a UInt at once.
+            args.len() == 1 && (is_unsigned(args.at(0)) || shifts && check.literalArith(args.at(0)))
+        }
+        _ => false
+    }
+}
+
+priv fn is_unsigned(x: syntax.Node) -> bool needs { arena.Memory } {
+    if syntax.node(x) is .IntLit(literal) { return literal.Unsigned() && !literal.Long() }
+    unsigned_operator(x)
 }
 
 /// The type of a leaf. A literal's is still open.
 priv fn branch_leaf(mut arena: infer.Types, x: syntax.Node, mut odd: bool) -> infer.TypeId needs { arena.Memory } {
     let literal = branch_literal(x)
-    if literal.is_nil() {
+    if unsigned_operator(x) {
+        arena.integer_operator(true)
+    } else if literal.is_nil() {
         to_infer(mut arena, syntax.node(x).Type(), mut odd)
     } else if literal.Arith() {
         arena.integer_operator(literal.Unsigned())
@@ -595,12 +652,17 @@ priv fn branch_leaf(mut arena: infer.Types, x: syntax.Node, mut odd: bool) -> in
 
 /// Gives each of `parts` the type that `v` found, or none of them if the checker has no
 /// type for one.
-priv fn CheckerPtr.take_types(c: CheckerPtr, mut v: infer.Solver, parts: [BranchPart]) -> bool needs { arena.Memory } {
+fn CheckerPtr.take_types(c: CheckerPtr, mut v: infer.Solver, parts: [BranchPart]) -> bool needs { arena.Memory } {
     let found: Vec<types.Type> = []
     for part in parts {
         let ty = match part.result {
             .Whole { call } => v.declared_type_of(.Call { call })
             .Literal { call, i } => v.type_of(v.operands(call)[i])
+        }
+        // shortcut: kotlinc's program throws where an operator of unsigned literals is a ULong.
+        // The older rules decide then, until an operator can be typed again.
+        if unsigned_operator(check.uncheck(part.value.x)) && ty != v.system.types.plain(infer.ClassId.UINT) {
+            return false
         }
         let was = syntax.node(check.uncheck(part.value.x)).Type()
         let odd = false

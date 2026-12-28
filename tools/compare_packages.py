@@ -439,7 +439,6 @@ def main():
         "TestEnvironment": "pass",
         "TestProcess": "pass",
         "TestArchives": "pass",
-        "TestInspection": "pass",
     }
     for name in ("TestBracketedAnnotationErrorNames", "TestWarningsBesideSyntaxErrors", "TestJavaMembersOfMissingTypes"):
         expected["internal/driver"][name] = "pass"

@@ -3,7 +3,7 @@
 
 The programs are tests/cases, those of compare_programs.py and compare_generated.py, and JetBrains' two suites. Each suite
 passes or fails as it does without a record. The record in FOLDER has the exit code, the messages and
-the class files of every compile. Compare two of them with tools/compare_records.py.
+the class files of every compile. Compare two of them with `proof compare-records`.
 
 For a build from another commit, --compiler takes it and --any-result ignores what it gets wrong.
 """

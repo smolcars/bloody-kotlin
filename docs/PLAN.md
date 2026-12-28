@@ -410,11 +410,11 @@ that returns one. None has a fix planned yet.
 **Accepted, but refused by JetBrains'**
 
 - Metro: `@ContributesIntoSet` on a class that has no constructor to inject.
-- `q += 1` in an object expression or a local class after `q = Q()` for a `var q: Q?`,
-  which needs the smart cast of a variable that nested code changes. It runs correctly.
 - The code of JetBrains' tests `javaEnumAdditionalCases`,
   `javaConstFieldFromKotlinTopLevel` and `javaClassWithEmptyAnnotationName` passes the
   checks and then stops with an error of another kind.
+- `q += 1` in an object expression or a local class after `q = Q()` for a `var q: Q?`,
+  which needs the smart cast of a variable that nested code changes. It runs correctly.
 - `-language-version` only changes the rules for `return` in a function with an
   expression body. With 2.2, context parameters and `@all:` still compile.
 - `@Suppress("INVISIBLE_REFERENCE")` or `@Suppress("INVISIBLE_MEMBER")` anywhere

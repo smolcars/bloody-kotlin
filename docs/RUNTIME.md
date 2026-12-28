@@ -60,13 +60,14 @@ Set up the [verification environment](INDEPENDENCE.md#verification) and
 run this on macOS or Linux from the repository root.
 
 ```sh
-python3 tools/check_server.py
+proof check-server
 ```
 
 It sends 24 compiles of a generated 31-file program to a server, runs
 each result on the JVM and fails if a server takes more than 1 GiB.
 It also covers a 301-file program, changing class paths, diagnostics,
-broken input, syntax errors and hundreds of small compiles.
+syntax errors and hundreds of small compiles. `proof check-files` covers
+a broken request.
 
 ```sh
 proof check-files
@@ -95,5 +96,5 @@ each, and fails if the classes aren't always the same. `--compiler` checks
 another executable. `proof` has the [tools in Blood](INDEPENDENCE.md#tools-in-blood).
 
 To compare the speed of two versions, keep the older executable outside the
-checkout and pass it to `check_server.py` with `--baseline`. The order
+checkout and pass it to `proof check-server` with `--baseline`. The order
 alternates, and the medians leave out three warm-up requests.

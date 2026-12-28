@@ -1,0 +1,83 @@
+/// What a call means that none of its candidates takes, or several do
+namespace check
+
+/// The one of `candidates` whose errors the call `x` reports, or nil. None of them takes the arguments. It's the most specific of those that fail the least, as for `best_failed_plain`.
+fn CheckerPtr.failedBest(c: check.CheckerPtr, candidates: arena.Row<check.CandidatePtr>, x: syntax.CallPtr, ts: arena.Row<types.Type>, partials: arena.Row<check.SystemPtr>) -> check.CandidatePtr needs { arena.Memory } {
+    let closest = c.closest(candidates, x, ts, partials)
+    if closest.len() > 1 && closest.any_match({ candidate => check.capturedParam(x, { i => candidate.params().at(i) }) }) { return check.CandidatePtr {} }
+    let maximal = c.maximal(closest, x.Args())
+    let i = check.exact(maximal.len(), { i => maximal.at(i).as_callee() })
+    if i < 0 { i = check.preferred(maximal.len(), { i => maximal.at(i).as_callee() }) }
+    if i < 0 { check.CandidatePtr {} } else { maximal.at(i) }
+}
+
+/// Those of `candidates` that fail the least: only because an argument may be null, or because of the arguments and not the receiver, or all
+priv fn CheckerPtr.closest(c: check.CheckerPtr, candidates: arena.Row<check.CandidatePtr>, x: syntax.CallPtr, ts: arena.Row<types.Type>, partials: arena.Row<check.SystemPtr>) -> arena.Row<check.CandidatePtr> needs { arena.Memory } {
+    let found = arena.Row<check.CandidatePtr> {}
+    for candidate in candidates.view() {
+        // An `Int?` for a `T : Number` fails because of the bound. That's an error of a constraint in K2, not one of the argument.
+        let compared = ts.duplicate()
+        for i in 0..candidate.params().len() { if candidate.params().at(i).HasVars() { compared.set(i, types.InvalidType) } }
+        let (present, is_nullable) = check.nullableArgs(compared)
+        if !is_nullable { continue }
+        for i in 0..present.len() { if present.at(i).kind == .Invalid { present.set(i, ts.at(i)) } }
+        if c.applicable(arena.Row.of<check.CandidatePtr>([candidate]), x, present, partials, false).len() > 0 { found.push(candidate) }
+    }
+    if found.len() > 0 { found } else { check.preferring(candidates, { candidate => !c.recvFails(candidate, x) }) }
+}
+
+/// Whether the extension `candidate` can't take the receiver of the call `x`
+priv fn CheckerPtr.recvFails(c: check.CheckerPtr, candidate: check.CandidatePtr, x: syntax.CallPtr) -> bool needs { arena.Memory } {
+    let (given, receiver) = (candidate.ext(), candidate.f().Recv())
+    if given.kind == .Invalid { return false }
+    if check.errorArgRecv(given, receiver, candidate.f()) { return true }
+    let trial = check.SystemPtr.clone_(candidate.sys())
+    trial.sub(c.platformRecv(x, given), types.Subst_ApplyIn(candidate.sub(), receiver))
+    !trial.ok()
+}
+
+/// The one of `candidates` that passes no argument of `x` to a vararg, if an argument has an error and the others take the same types. Else nil. The error type fits all candidates in K2, which finds this one the most specific. It then infers its type parameters, which the error type says nothing about: `listOf(unresolved)` is `listOf(T)` and not `listOf(vararg T)`, and a CANNOT_INFER_PARAMETER_TYPE.
+fn errorArgNonVararg(x: syntax.CallPtr, candidates: arena.Row<check.CandidatePtr>, ts: arena.Row<types.Type>) -> check.CandidatePtr needs { arena.Memory } {
+    let none = check.CandidatePtr {}
+    let args = x.Args()
+    if !ts.any_match({ t => t.kind == .Invalid }) || args.any_match({ a => syntax.node(a) is .Lambda(_) || check.isSpread(a) }) { return none }
+    let found = candidates.duplicate().remove_matching({ candidate => passes_to_vararg(candidate, args.len()) })
+    if found.len() != 1 || found.at(0).tparams().len() == 0 { return none }
+    let best = found.at(0)
+    if candidates.any_match({ candidate => candidate != best && !takes_same_types(best, candidate, args) }) { none } else { best }
+}
+
+priv fn passes_to_vararg(candidate: check.CandidatePtr, count: i64) -> bool needs { arena.Memory } {
+    for i in 0..count { if candidate.as_callee().param(i).Vararg() { return true } }
+    false
+}
+
+/// Whether `f` and `g` take the same types for `args`, or a type parameter each
+priv fn takes_same_types(f: check.CandidatePtr, g: check.CandidatePtr, args: arena.Row<syntax.Node>) -> bool needs { arena.Memory } {
+    for i in 0..args.len() {
+        let (t, u) = (f.as_callee().argType(i, args), g.as_callee().argType(i, args))
+        if !(t.IsParam() && u.IsParam()) && !types.Type.same(t, u) { return false }
+    }
+    true
+}
+
+/// The result of the only one of `candidates`, for a call that passes it wrong arguments, or the error type if that depends on type parameters. As in K2, the call still has this type for the code around it: `val s: String = foo(1, zz = 2)` is a mismatch too, and `run { foo() }` is an `Int`.
+fn soleResult(candidates: arena.Row<check.Callee>) -> types.Type needs { arena.Memory } {
+    let visible = check.callees_in(candidates).remove_matching({ callee => callee.f().Hidden() })
+    if visible.len() != 1 { return types.InvalidType }
+    let only = visible.at(0)
+    // With type parameters, the type may still be inferred. Only a call that resolves to such a function is a recursive problem.
+    if only.tparams().len() > 0 { check.peekFun(only.f()) } else { check.ensureFun(only.f()) }
+    if !only.f().Resolved() { return types.InvalidType }
+    let t = only.f().Ret()
+    if only.recv().len() > 0 { t = types.Subst_Apply(only.recv(), t) }
+    if t.kind == .Invalid || t.HasParams() || t.HasVars() { types.InvalidType } else { t }
+}
+
+/// Checks the lambdas of `x`, which none or several candidates take, without an expected type, for the errors in them. Anonymous functions, references and those that were checked before the candidate was chosen are left out.
+fn CheckerPtr.ambiguousLambdas(c: check.CheckerPtr, x: syntax.CallPtr) needs { arena.Memory } {
+    for a in x.Args().view() {
+        let .Lambda(l) = syntax.node(a) else { continue }
+        if l.Ref().is_nil() && !l.Anon() && l.T_kind() == .Invalid && l != c.resultChecked() && !c.checked().has(l) { let _ = c.lambda(l, check.noWant) }
+    }
+}

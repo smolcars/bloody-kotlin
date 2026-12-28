@@ -79,11 +79,11 @@ release wait until it is done.
 
 ### Until no Go is left
 
-Go is gone when `compiler/typeid` is deleted, `rt/` holds nothing that
-imitates Go, no code uses `rt.Iface`, and no record is read and written
-field by field at offsets (`rt.Field`). Reads take the whole record now,
-`p.get().Name`, and only writes still go to an offset. `rt.Map`, `rt.Slice`, `rt.Str`,
-`rt.Func` and `compiler/gen` are gone.
+Go is gone when `rt/` holds nothing that imitates Go, no code uses `rt.Iface`,
+and no record is read and written field by field at offsets (`rt.Field`).
+Reads take the whole record now, `p.get().Name`, and only writes still go to an
+offset. `rt.Map`, `rt.Slice`, `rt.Str`, `rt.Func`, `compiler/gen` and
+`compiler/typeid` are gone.
 
 The name `rt.Go` is gone too, but not what it stood for: nearly every function
 still needs the shared memory of the arena, and says so with
@@ -94,7 +94,6 @@ each part has one owner:
 | Part | Lines | Order |
 | --- | ---: | --- |
 | Runtime: `rt`, `parallel`, the server | 12,500 | Now. Its first step also removes 20,000 lines of bookkeeping from the other packages. |
-| Type numbers: `typeid` | 10 | Now |
 | Library packages: the small ones, `classfile`, `classpath`, `javasrc`, `types`, `driver`, `cmd` | 53,000 | Now, from the leaves up |
 | Test tools: `bench/inference`, `harness`, `classfile_test` | 5,000 | Now, after a shared proof in CI |
 | Syntax tree: `syntax`, `psi`, `lower` | 28,000 | After the switch to one parser |
@@ -129,18 +128,14 @@ when its callers are written without the Go runtime:
 | Callbacks (`rt.Func`) of the checks, inference, `types`, `classpath`, `classfile`, `codegen`, `parallel`, threads and tests | Tables and type numbers | done |
 | Callbacks in tests of the driver, which small programs replace | Driver | done |
 | Streams and formatted text | Library packages | done |
-| Files and errors | Library packages | open |
+| Files and errors | Library packages | open, only in the translated tests of `classpath` and `javasrc`, and in the file helpers of tests in `host` |
 | [Variables of the process](../compiler/process/variables.blood) | Tables and type numbers | done |
-| The type numbers of errors, the only ones left | Library packages | open |
+| Type numbers | Tables and type numbers | done |
 
 [go_left.py](../tools/go_left.py) counts the uses of the Go runtime in each
 package. CI fails when a package gets more of them, unless others lose as many.
 
 ### Mechanical leftovers
-
-| Where | What is left |
-| --- | --- |
-| `typeid/ids.blood` | Which of three kinds an error is. `failures.text_of` gives its text. |
 
 1. [x] Name the `anon` structs after what they hold.
 2. [x] Call the function directly where an interface table has one case or one
@@ -175,14 +170,8 @@ package. CI fails when a package gets more of them, unless others lose as many.
    - [x] The constants of `types.Type`, such as `types.IntType`
    - [x] The lists of types that can be compared and hashed
    - [x] Reflection over trees, and the type table
-6. [ ] Remove the type numbers that then have no use. Only errors still have one (`rt.Iface`):
-
-   | Where | What they hold | Owner |
-   | --- | --- | --- |
-   | `types`, `parallel.Answer` | The body of an inline function, or an error | Library packages |
-   | `host`, `files`, `disk`, `archive`, `failures`, `syntax`, `psi`, `inline` | Errors, most of them in tests | Library packages |
-   | `driver` | Errors in tests | Driver |
-   | `parallel.Pool` | What is used again | Runtime |
+6. [ ] Remove the type numbers that then have no use. They are gone. What is left is `rt.Iface`, an error or none,
+   in translated tests of `classpath` and `javasrc` and in the file helpers of tests in `host`. No code of the compiler uses it.
 
 7. [x] Deferred calls, together with panics. A panic ends the process, or in
    code generation the compile, without running what was deferred. Nothing

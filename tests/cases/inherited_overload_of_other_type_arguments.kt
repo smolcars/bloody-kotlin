@@ -1,5 +1,11 @@
 // A function doesn't hide an inherited one of its name whose parameters differ only by their type arguments, or have the
 // type that a type argument gives them.
+// FILE: Raw.java
+import java.util.List;
+public class Raw implements ForRaw {
+    @SuppressWarnings("rawtypes") public Object of(List l) { return "raw"; }
+}
+// FILE: Main.kt
 interface Repo<K> {
     fun find(ids: List<K>): Any? = "inherited $ids"
     fun own(ids: List<K>): Any? = "inherited $ids"
@@ -19,6 +25,9 @@ interface Sink<K> { fun put(k: K): Any? = "inherited $k" }
 class OfAny : Sink<Int> { fun put(k: Any): Int = 0 }
 interface Numbers<N : Number> { fun put(n: N): Any? = "inherited $n" }
 class OfNumber : Numbers<Int> { fun put(n: Number): Int = 0 }
+
+interface ForRaw { fun of(l: List<String>): Any }
+class BelowRaw : Raw() { override fun of(l: List<*>): String = "below" }
 
 interface Texts { fun put(s: String): Any? = "inherited $s" }
 class OfNullable : Texts { fun put(s: String?): Int = s?.length ?: -1 }
@@ -42,5 +51,5 @@ fun main() {
     println(Low().find(listOf("a")))
     println(with(Names()) { find(listOf(3)) })
     println("${OfAny().put(1)} ${OfAny().put("s")} ${OfNumber().put(1)} ${OfNumber().put(1.5)}")
-    println("${OfNullable().put("text")} ${OfNullable().put(null)}")
+    println("${OfNullable().put("text")} ${OfNullable().put(null)} ${BelowRaw().of(listOf("a")).length}")
 }

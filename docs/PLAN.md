@@ -375,6 +375,10 @@ that returns one. None has a fix planned yet.
 - `with(cached ?: mutableListOf("a")) { }` for a `cached: MutableList<String>?`
   beside a function of the program `with(x: MutableList<Any>, f: () -> Unit)`:
   ours doesn't go on to Kotlin's. The same holds for a `try`.
+- `with("a".boxed) { }` for a `val <T> T.boxed: MutableList<T>` beside that
+  function: ours doesn't infer `Any` for the property's type parameter.
+- `suspend fun listOf(vararg x: Int): List<Int>` of the program, called as
+  `listOf(1)` outside a coroutine, is accepted as a call of Kotlin's.
 - `J.get()!!` at the end of a branch whose value isn't used.
 - `S().N<Byte>()` for an inner class `N<U>` of a Java class: ours drops the type
   argument, so `first()` is an `Any!` and not a `String!`.

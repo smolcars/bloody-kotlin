@@ -30,8 +30,6 @@ TOOLS = Path(__file__).resolve().parent
 ENDS = {"cases": r"\d+ of \d+ cases match$", "programs": r"\d+ of \d+ programs are right$",
         "generated": r"\d+ programs in .* known ones changed\.$"}
 SUITES = (*ENDS, "box", "diagnostics")
-# How many programs run at a time. CI sets it to the number of processors.
-JOBS = int(os.environ.get("BLOODY_KOTLIN_JOBS", 4))
 
 
 def format_key(commit):
@@ -182,7 +180,7 @@ def stand_in(binary, folder, suite, tmp, *args):
 def run_tool(suite, proxy, env):
     """Run one of our comparisons. Return whether it passed."""
     end = ""
-    command = [sys.executable, TOOLS / f"compare_{suite}.py", "--compiler", proxy, "-j", str(JOBS)]
+    command = [sys.executable, TOOLS / f"compare_{suite}.py", "--compiler", proxy]
     with subprocess.Popen(command, env=env, stdout=subprocess.PIPE, text=True) as tool:
         for line in tool.stdout:
             end = line.rstrip("\n")
@@ -231,7 +229,7 @@ def main():
                 out = folder / "reports"
                 out.mkdir(exist_ok=True)
                 kotlin, lib = pinned_inputs(Path(os.environ["KOTLIN_SOURCE"]), env)
-                run_suite(suite, proxy, env, lib, kotlin, Path(scratch), out, JOBS)
+                run_suite(suite, proxy, env, lib, kotlin, Path(scratch), out)
                 try:
                     compare_reports(BASELINE, out, [name for name in REPORTS if name.startswith(suite)])
                     passed = True

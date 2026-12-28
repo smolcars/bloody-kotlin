@@ -460,6 +460,8 @@ that returns one. None has a fix planned yet.
 
 - A `null` from `J.get()` after `?:`, or used as a number, throws a
   `NullPointerException` with another message.
+- The message of a failed cast to a type parameter, `x as T`, doesn't name the
+  function or class that declares `T`.
 - `!!` on a value that an unchecked cast made a `Nothing?` throws a
   `ClassCastException`, not a `KotlinNothingValueException`.
 

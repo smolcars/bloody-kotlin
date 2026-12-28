@@ -1,0 +1,330 @@
+/// The values of the branches of `if`, `when` and `try`, and the type that they have together. K2 infers the branches as the arguments of one call, `fun <K> select(vararg branches: K): K`.
+namespace check
+
+// What a branch ends with
+
+/// The expression that a block ends with, or nil.
+pub fn lastExpr(b: syntax.BlockPtr) -> syntax.Node needs { arena.Memory } {
+    if b.is_nil() || b.Stmts().len() == 0 { return syntax.Node {} }
+    if syntax.node(b.Stmts().at(b.Stmts().len() - 1)) is .ExprStmt(s) { s.X() } else { syntax.Node {} }
+}
+
+/// The lambda or reference that is all of a block, or nil.
+pub fn blockLambda(b: syntax.BlockPtr) -> syntax.LambdaPtr needs { arena.Memory } {
+    if !b.is_nil() && b.Stmts().len() == 1 && syntax.node(check.lastExpr(b)) is .Lambda(lambda) { lambda } else { syntax.LambdaPtr {} }
+}
+
+/// Whether the value of a branch is an `if` with an `else`, or a `when`.
+pub fn nestedBranches(b: syntax.BlockPtr) -> bool needs { arena.Memory } {
+    match syntax.node(check.lastExpr(b)) {
+        .If(x) => !x.Else().is_nil()
+        .When(_) => true
+        _ => false
+    }
+}
+
+/// The branches of an `if` or `when` with an `else`. None for another expression.
+pub fn branchBodies(x: syntax.Node) -> arena.Row<syntax.BlockPtr> needs { arena.Memory } {
+    if !check.branchValue(x) { return arena.Row<syntax.BlockPtr> {} }
+    match syntax.node(x) {
+        .If(x) => arena.Row.of<syntax.BlockPtr>([x.Then(), x.Else()])
+        .When(x) => check.whenBodies(x)
+        _ => arena.Row<syntax.BlockPtr> {}
+    }
+}
+
+/// Whether a branch of `x` ends with a lambda, or a branch in that branch.
+pub fn lambdaBranchArg(x: syntax.Node) -> bool needs { arena.Memory } {
+    for b in check.branchBodies(x).view() {
+        let last = check.lastExpr(b)
+        if syntax.node(last) is .Lambda(lambda) && lambda.Ref().is_nil() || check.lambdaBranchArg(last) { return true }
+    }
+    false
+}
+
+/// Whether one of those lambdas has parameters without types.
+pub fn untypedLambdaBranch(x: syntax.Node) -> bool needs { arena.Memory } {
+    for b in check.branchBodies(x).view() {
+        let last = check.lastExpr(b)
+        if syntax.node(last) is .Lambda(lambda) && lambda.Ref().is_nil() && check.untypedParams(lambda) || check.untypedLambdaBranch(last) { return true }
+    }
+    false
+}
+
+/// Whether `t` is a class with a star as a type argument, `Promise<*>`.
+pub fn starArgs(t: types.Type) -> bool needs { arena.Memory } { t.kind == .Class && !t.args.is_nil() && t.args.List().any_match({ a => a.variance == .Star }) }
+
+/// Whether `x` is the value of a function that returns Unit, or of such a `return`.
+pub fn CheckerPtr.unitReturned(c: check.CheckerPtr, x: syntax.Node, want: types.Type) -> bool needs { arena.Memory } { want.kind == .Unit && !want.is_nullable && !c.returned().is_nil() && c.returned() == x }
+
+// Jumps
+
+/// The type of the last statement of a checked block that jumps before it, as K2 has it for the block. An invalid type if the block doesn't, or if the statement has no value.
+pub fn deadTail(b: syntax.BlockPtr) -> types.Type needs { arena.Memory } {
+    if b.is_nil() || b.T().kind != .Nothing || b.LostJump() || b.Stmts().len() == 0 { return types.InvalidType }
+    // A declaration, an assignment or a loop, also `while (true) {}`
+    let .ExprStmt(s) = syntax.node(b.Stmts().at(b.Stmts().len() - 1)) else { return types.UnitType }
+    let t = syntax.node(s.X()).Type()
+    if t.kind == .Nothing || t.HasVars() { types.InvalidType } else { t }
+}
+
+/// Joins `t`, the type of the branches, with those that jump before their last statement: in `if (c) 1 else { throw e; aLong }`, 1 is a Long.
+///
+/// shortcut: an expression whose branches all jump is still Nothing, not the type of their dead statements, until something but dead code tells them apart.
+pub fn CheckerPtr.joinDead(c: check.CheckerPtr, bodies: arena.Row<syntax.BlockPtr>, pending: arena.Row<check.PendingBranch>, t: types.Type, want: types.Type, at: syntax.Pos) -> types.Type needs { arena.Memory } {
+    if t.kind == .Invalid || !bodies.any_match({ b => b.T().kind != .Nothing }) { return t }
+    let joined = t
+    for b in bodies.view() {
+        let dead = check.deadTail(b)
+        // An integer literal is joined as such (see `litBranch`).
+        if dead.kind == .Invalid || is_pending(pending, b) { continue }
+        let (both, is_joined) = c.joinBranches(joined, dead, want, at)
+        if is_joined { joined = both }
+    }
+    joined
+}
+
+fn is_pending(pending: arena.Row<check.PendingBranch>, b: syntax.BlockPtr) -> bool needs { arena.Memory } { pending.any_match({ p => p.body == b }) }
+
+/// Whether one of the branches, whose types are `ts`, jumps. A pending one is Nothing too until it is completed.
+pub fn jumped(pending: arena.Row<check.PendingBranch>, ts: arena.Row<types.Type>, bodies: arena.Row<syntax.BlockPtr>) -> bool needs { arena.Memory } {
+    for i in 0..bodies.len() { if !bodies.at(i).is_nil() && ts.at(i).kind == .Nothing && !is_pending(pending, bodies.at(i)) { return true } }
+    false
+}
+
+// The type of the branches
+
+/// Joins the type of a branch with `result`, that of the branches before it.
+pub fn CheckerPtr.joinBranches(c: check.CheckerPtr, result: types.Type, branch: types.Type, want: types.Type, at: syntax.Pos) -> (types.Type, bool) needs { arena.Memory } {
+    let unit = c.unitOrNull(result, branch)
+    if unit.kind == .Invalid { c.joinBranch(result, branch, want, at) } else { (unit, true) }
+}
+
+/// `Unit?`, with the class `kotlin.Unit`, if one of the types is Unit and the other that of null, as in `when { b -> foo() else -> null }`. An invalid type if not.
+pub fn CheckerPtr.unitOrNull(c: check.CheckerPtr, a: types.Type, b: types.Type) -> types.Type needs { arena.Memory } {
+    let (unit, null) = if a.kind == .Null { (b, a) } else { (a, b) }
+    if unit.kind != .Unit || unit.is_nullable || null.kind != .Null { return types.InvalidType }
+    let class = c.u().ext().class(arena.text("kotlin/Unit"))
+    if class.is_nil() { types.InvalidType } else { types.ClassType(class).Nullable() }
+}
+
+/// Joins the types of branches whose values aren't used with `result`. They complete a generic call in another branch: in `if (c) path else e.isEqualTo()` with `fun <T : S> isEqualTo(): T`, T is
+/// the Path. Pending branches don't count, as their types have variables. The variables of a builder come from its lambda and not from these types.
+pub fn CheckerPtr.unusedJoin(c: check.CheckerPtr, result: types.Type, bodies: arena.Row<syntax.BlockPtr>) -> types.Type needs { arena.Memory } {
+    let joined = result
+    for b in bodies.view() {
+        if b.is_nil() || b.T_kind() == .Nothing { continue }
+        let last = check.lastExpr(b)
+        let t = c.unusedValue(b)
+        if t.kind == .Invalid || t.kind == .Nothing || !last.is_nil() && syntax.node(last).Type().HasVars() { continue }
+        if joined.kind == .Nothing {
+            joined = t
+            continue
+        }
+        let (both, is_joined) = c.join(joined, t)
+        if is_joined { joined = both }
+    }
+    joined
+}
+
+/// The type that the values of an `if` or `when` that isn't used have together. An invalid type unless each branch jumps or ends with an expression that isn't Unit.
+pub fn CheckerPtr.statementJoin(c: check.CheckerPtr, bodies: arena.Row<syntax.BlockPtr>) -> types.Type needs { arena.Memory } {
+    let joined = types.NothingType
+    for b in bodies.view() {
+        if b.is_nil() || b.Stmts().len() == 0 { return types.InvalidType }
+        if b.T_kind() == .Nothing { continue }
+        let .ExprStmt(s) = syntax.node(b.Stmts().at(b.Stmts().len() - 1)) else { return types.InvalidType }
+        let t = syntax.node(s.X()).Type()
+        if t.kind == .Invalid || t.kind == .Unit || t.HasVars() { return types.InvalidType }
+        if t.kind == .Nothing { continue }
+        if joined.kind == .Nothing {
+            joined = t
+            continue
+        }
+        let (both, is_joined) = c.join(joined, t)
+        if !is_joined { return types.InvalidType }
+        joined = both
+    }
+    joined
+}
+
+/// Notes the type `t` of the branches of `x`, which no expected type gave them, for the warnings about it (see `inferredInvisibleBranches`).
+pub fn CheckerPtr.noteBranchJoin(c: check.CheckerPtr, x: syntax.Node, t: types.Type) needs { arena.Memory } {
+    if t.kind == .Invalid { return }
+    if c.branchJoins().is_nil() { c.set_branchJoins(arena.Table.new<syntax.Node, types.Type>()) }
+    c.branchJoins().set(x, t)
+}
+
+/// Marks the variables that are the type of a call in a branch that isn't used, if another branch has a value: K2 then has a lower bound for the type of all branches, and that type is an upper
+/// bound of the variable. In `if (c) get() else Unit` with `fun <T : A> get(): T`, T is A, which it can't be inferred as alone. It doesn't help a `List<T>`, which can't be a Unit.
+pub fn CheckerPtr.selectBound(c: check.CheckerPtr, pending: arena.Row<check.PendingBranch>, bodies: arena.Row<syntax.BlockPtr>) needs { arena.Memory } {
+    if !bodies.any_match({ b => !b.is_nil() && b.T_kind() != .Nothing && !is_pending(pending, b) }) { return }
+    for p in pending.view() {
+        if p.sys.is_nil() || !p.unused || p.sys.lambdas().len() > 0 { continue }
+        let v = p.sys.varOf(p.t.Flex())
+        if !v.is_nil() { v.set_selectUp(true) }
+    }
+}
+
+// Branches and an expected type
+
+/// Whether the value of a branch is a call of a generic function whose result can't be of the class of `want`, as `mutableListOf()` for a `Set<*>`. K2's call of the branches has a contradiction then. It infers this one
+/// from the join of the branches, and only the declaration has the mismatch: in `val _: Set<*> = when { c -> mutableListOf(); else -> [42] }`, the T of `mutableListOf` is Int.
+pub fn CheckerPtr.contradictingBranch(c: check.CheckerPtr, b: syntax.BlockPtr, want: types.Type) -> bool needs { arena.Memory } {
+    let .Call(call) = syntax.node(check.lastExpr(b)) else { return false }
+    if call.Literal() || call.TypeArgs().len() > 0 { return false }
+    let .Ident(called) = syntax.node(call.Fun()) else { return false }
+    let expected = want.Flex().NonNull()
+    if expected.kind != .Class || expected.class.is_nil() { return false }
+    let functions = c.functions_only_named(called.Name())
+    functions.len() > 0 && !functions.any_match({ f => !c.returns_other_class(f, expected.class) })
+}
+
+/// The functions that a name means, if it can't be anything else.
+priv fn CheckerPtr.functions_only_named(c: check.CheckerPtr, name: arena.Bytes) -> arena.Row<types.FunSymPtr> needs { arena.Memory } {
+    let is_other = !c.lookupClass(name).is_nil() || !c.cls().is_nil() && c.hasCallable(c.cls(), name) || !c.topVar(name).is_nil() || c.r#scope().lookup(name).2
+    if is_other { return arena.Row<types.FunSymPtr> {} }
+    let (local, _) = c.r#scope().findFuns(name)
+    if local.len() > 0 { return local }
+    let own = c.topFuns(name)
+    if own.len() > 0 { own } else { c.kotlinFuns(name, false) }
+}
+
+/// Whether the result of a generic function is of a generic class that isn't a subclass of `class`.
+priv fn CheckerPtr.returns_other_class(c: check.CheckerPtr, f: types.FunSymPtr, class: types.ClassSymPtr) -> bool needs { arena.Memory } {
+    check.peekFun(f)
+    let result = f.Ret().Flex().NonNull()
+    if f.Ext() || f.Contexts().len() > 0 || f.TypeParams().len() == 0 || result.kind != .Class || result.class.is_nil() || !result.HasParams() { return false }
+    !c.subtype(check.starProjected(result.class), check.starProjected(class))
+}
+
+/// Reports a lambda at the end of a branch of the type `t` that isn't of the expected type `want`. K2 does that besides the mismatch of the whole `if` or `when`.
+pub fn CheckerPtr.lambdaBranchMismatch(c: check.CheckerPtr, b: syntax.BlockPtr, t: types.Type, want: types.Type, valueUsed: bool) needs { arena.Memory } {
+    if !valueUsed || want.kind == .Invalid || want.kind == .Any || want.HasVars() || want.HasParams() || want.Flex().IsFunc() || t.kind == .Invalid { return }
+    let .Lambda(lambda) = syntax.node(check.lastExpr(b)) else { return }
+    if lambda.Anon() || !lambda.Ref().is_nil() || !t.Flex().IsFunc() || c.subtype(t, want) { return }
+    c.refuse(lambda.P(), checks.BRANCH_TYPE_MISMATCH, [c.shown(t), c.shown(want)])
+}
+
+/// The type of the branches of the argument `x` that don't end with a lambda, or Nothing. K2 looks at lambdas last, also at those in branches: they make no candidate of the call inapplicable, but the other branches do.
+/// `x` is checked again for the candidate that is taken, or without an expected type (see `clBranchArgFor` and `clBranchFallback`).
+///
+/// shortcut: a branch of several statements, one with a lambda or an assignment inside, or a name in a `when`, chooses nothing either, when an app needs one to tell its overloads apart.
+pub fn CheckerPtr.lambdaOtherBranches(c: check.CheckerPtr, x: syntax.Node) -> types.Type needs { arena.Memory } {
+    let bodies = check.branchBodies(x)
+    // What the condition of an `if` says in each branch
+    let narrows: Option<[arena.Row<check.Narrow>; 2]> = .None
+    if syntax.node(x) is .If(choice) && check.checksAlone(choice.Cond()) {
+        let errors = c.errs().len()
+        let _ = c.value(choice.Cond(), types.BoolType)
+        c.set_errs(c.errs().sub(0, errors))
+        let (when_true, when_false) = c.narrowing(choice.Cond())
+        narrows = .Some([when_true, when_false])
+    }
+    let joined = types.NothingType
+    for i in 0..bodies.len() {
+        let last = check.lastExpr(bodies.at(i))
+        let t = types.NothingType
+        if check.lambdaBranchArg(last) {
+            t = c.lambdaOtherBranches(last)
+        } else if !last.is_nil() && bodies.at(i).Stmts().len() == 1 && check.checksAlone(last) && (narrows.is_some() || !check.isPath(last)) {
+            t = c.type_of_branch_alone(last, if narrows is .Some(known) { .Some(known[i.to_u64()]) } else { .None })
+        }
+        let (both, is_joined) = c.joinBranches(joined, t, check.noWant, syntax.node(x).Pos())
+        if is_joined { joined = both }
+    }
+    joined
+}
+
+/// The type of `x` in a branch, or Nothing if it has errors, which aren't reported.
+priv fn CheckerPtr.type_of_branch_alone(c: check.CheckerPtr, x: syntax.Node, narrows: Option<arena.Row<check.Narrow>>) -> types.Type needs { arena.Memory } {
+    check.CheckerPtr.push(c)
+    if narrows is .Some(known) { c.r#scope().set_narrows(known) }
+    let errors = c.errs().len()
+    let t = c.expr(x, check.noWant)
+    let is_right = c.errs().len() == errors
+    c.set_errs(c.errs().sub(0, errors))
+    check.CheckerPtr.pop(c)
+    if is_right { t } else { types.NothingType }
+}
+
+// Errors
+
+/// Names the errors of a `when`'s condition that was compared with its subject as kotlinc does.
+fn name_incompatible_conditions(errors: arena.Row<syntax.ErrorPtr>) needs { arena.Memory } {
+    for e in errors.view() {
+        let .Some((name, message)) = checks.incompatible_condition(e.Name().to_str(), e.Msg().to_str()) else { continue }
+        e.set_Msg(arena.Bytes.of(message))
+        e.set_Name(arena.Bytes.of(name))
+    }
+}
+
+/// Names the errors of branches without an expected type as K2 does where some are lambdas whose parameters have no types and others are references to one of several functions. The lambda's type, with variables for its
+/// parameters, is expected of the references, and no candidate fits it. Each of the parameters is a mismatch too. An example is `ResultSet::getString` beside `{ rs, column -> ... }`.
+///
+/// A lambda without parameters leaves the ambiguity, and so does one in an `if` or `when` of its own in a branch.
+pub fn CheckerPtr.refLambdaBranches(c: check.CheckerPtr, pending: arena.Row<check.PendingBranch>, bodies: arena.Row<syntax.BlockPtr>) needs { arena.Memory } {
+    let parameters: Vec<syntax.Pos> = []
+    for branch in pending.view() {
+        if !branch.lambda || branch.sunk { continue }
+        for p in syntax.LambdaPtr.expect(check.lastExpr(branch.body)).Params().view() { if p.Type().is_nil() { parameters.push(p.P()) } }
+    }
+    if parameters.is_empty() { return }
+    let references: Vec<syntax.Pos> = []
+    for b in bodies.view() { if syntax.node(check.lastExpr(b)) is .Lambda(l) && !l.Ref().is_nil() { references.push(l.P()) } }
+    let mismatches: Vec<syntax.Pos> = []
+    // It isn't if the reference is to one function, whose type is the lambda's.
+    let is_ambiguous = false
+    for e in c.errs().view() {
+        if e.Name().is("OVERLOAD_RESOLUTION_AMBIGUITY") && references.any({ at => syntax.Pos.same(at, e.Pos()) }) {
+            is_ambiguous = true
+            let (name, message) = checks.NO_CANDIDATE_FOR_BRANCHES
+            e.set_Name(arena.Bytes.of(name))
+            e.set_Msg(arena.Bytes.of(message))
+        } else if e.Name().is("CANNOT_INFER_VALUE_PARAMETER_TYPE") && parameters.any({ at => syntax.Pos.same(at, e.Pos()) }) {
+            mismatches.push(e.Pos())
+        }
+    }
+    if is_ambiguous { for at in mismatches { c.refuse(at, checks.PARAMETER_WITHOUT_TYPE, []) } }
+}
+
+// Checks for null
+
+/// Takes back that the call at the end of each branch is checked for null, which `completeBranches` says, if the values of the branches aren't used and have the type `t` together.
+fn CheckerPtr.uncheckTails(c: check.CheckerPtr, bodies: arena.Row<syntax.BlockPtr>, t: types.Type) needs { arena.Memory } {
+    if t.kind != .Unit && !types.MayBeNull(t) { return }
+    for b in bodies.view() { if !b.is_nil() { c.uncheckTail(b, false) } }
+}
+
+/// Does so for the branches of the `if`, `when` or `try` that ends `b`: K2 infers them with what `b` is for, and a call whose type they give isn't checked for null where that is a Unit, as in a lambda that returns one.
+/// Unless `every` is set, and for a `try`, that's only so for branches beside others that all jump.
+fn CheckerPtr.uncheckTail(c: check.CheckerPtr, b: syntax.BlockPtr, every: bool) needs { arena.Memory } {
+    let last = check.lastExpr(b)
+    if last.is_nil() { return }
+    let is_every = every && !(syntax.node(last) is .Try(_))
+    let bodies = check.valueBodies(last)
+    if is_every && bodies.len() == 0 {
+        match syntax.node(last) {
+            .If(x) => { bodies = arena.Row.of<syntax.BlockPtr>([x.Then()]) }
+            .When(x) => { bodies = check.whenBodies(x) }
+            _ => {}
+        }
+    }
+    let is_changed = false
+    for body in bodies.view() {
+        c.uncheckTail(body, is_every)
+        if (is_every || body.T_kind() == .Nothing) && uncheck_call(body) { is_changed = true }
+    }
+    let t = syntax.node(last).Type()
+    if is_changed && t.kind != .Invalid { syntax.node(last).set_Type(t.Platform()) }
+}
+
+/// Gives a block the type of the call that ends it again, which isn't checked for null. Returns whether that changed something.
+fn uncheck_call(b: syntax.BlockPtr) -> bool needs { arena.Memory } {
+    let .Call(call) = syntax.node(check.lastExpr(b)) else { return false }
+    let t = call.T()
+    let is_checked = t.is_platform && !b.T().is_platform || t.IsPrimitive() && b.T_kind() == .Any
+    // A `Nothing?!` would keep the cast (see `completeBranches`).
+    if is_checked { b.set_T(if t.kind == .Null { types.NullType } else { t }) }
+    is_checked
+}

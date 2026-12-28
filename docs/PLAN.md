@@ -103,6 +103,25 @@ input. A speed pass comes at the end.
 CI runs on Linux only. The native code for files and processes needs one run on
 macOS and one on Windows before the end.
 
+The code that `gen` and `typeid` still hold has these owners. A part is done
+when its callers are written without the Go runtime:
+
+| Part | Owner | State |
+| --- | --- | --- |
+| Tables, and the results of calls | Tables and type numbers | done |
+| Constant values: [computed ones](../compiler/constants/value.blood), and [those of class files and symbols](../compiler/classfile/constant.blood), which become one enum with the Go-style heap gone | Code generation, Tables and type numbers | done |
+| Keys of maps that can hold several types | Tables and type numbers | open |
+| Walks over syntax trees by reflection | Syntax tree | open |
+| The `inspect` tool, once nothing else uses reflection | Tables and type numbers | open |
+| Callbacks (`rt.Func`) in the checks, `types`, `classpath`, `classfile`, `display`, `driver`, `cmd` | Tables and type numbers | open |
+| Callbacks of inference: `infer`, `lambda`, `pcla`, collection literals | Tables and type numbers | after the open changes of inference |
+| Callbacks that read Java and Kotlin classes, and 7 lookups of `javasrc` | Library classes | open |
+| Callbacks of the plugins | Plugins | open |
+| Callbacks of `codegen` | Code generation | open |
+| Callbacks of `parallel`, `cmap`, `host`; the deferred calls | Runtime | open |
+| Streams, files, errors and formatted text | Library packages | open |
+| Variables of the process at fixed addresses, then the type numbers | Tables and type numbers | open |
+
 [go_left.py](../tools/go_left.py) counts the uses of the Go runtime in each
 package. CI fails when a package gets more of them, unless others lose as many.
 

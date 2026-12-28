@@ -5,7 +5,7 @@ The programs are tests/cases, those of compare_generated.py and JetBrains' two s
 passes or fails as it does without a record. The record in FOLDER has the exit code, the messages and
 the class files of every compile. Compare two of them with tools/compare_records.py.
 
-For a build from another commit, --compiler takes it, with its test runner in the work folder, and --any-result ignores what it gets wrong.
+For a build from another commit, --compiler takes it and --any-result ignores what it gets wrong.
 """
 import argparse
 import hashlib
@@ -19,7 +19,7 @@ import sys
 import tempfile
 import time
 
-from apps.artifacts import COMPILER, ROOT, VERIFIER, digest, git, verified_origin, workspace
+from apps.artifacts import COMPILER, ROOT, digest, git, verified_origin, workspace
 from compare_kotlin import BASELINE, REPORTS, compare_reports, pinned_inputs, run_suite
 from compare_outputs import destination, read_tree, text
 from compare_packages import test_environment
@@ -33,7 +33,7 @@ SUITES = (*ENDS, "box", "diagnostics")
 def format_key(commit):
     """Names, together with the compiler's sources, the programs of a commit's tests and everything in this checkout that decides how they run and are recorded."""
     h = hashlib.sha256()
-    files = [TOOLS / name for name in ("record_outputs.py", "compare_cases.py", "compare_generated.py", "compare_kotlin.py", "compare_outputs.py",
+    files = [TOOLS / name for name in ("record_outputs.py", "compare_cases.py", "compare_generated.py", "compare_kotlin.py", "kotlin_suites.py", "kotlin_tests.py", "compare_outputs.py",
                                        "CaseWorker.java", "inputs.tsv")]
     for file in files:
         h.update(file.name.encode() + b"\0" + hashlib.sha256(file.read_bytes()).digest())
@@ -203,13 +203,11 @@ def main():
     binary = args.compiler.resolve(strict=True) if args.compiler else work / "bin" / COMPILER
     if not args.compiler:
         verified_origin(work)
-        if {"box", "diagnostics"} & set(suites):
-            verified_origin(work, VERIFIER)
     env = test_environment(work)
     folder = args.folder.absolute()
     folder.mkdir(parents=True, exist_ok=True)
     # As compare_kotlin.py does, see that nothing replaces a build or the reports while they are in use.
-    used = [binary, *([work / "bin" / VERIFIER, *(BASELINE / name for name in REPORTS)] if {"box", "diagnostics"} & set(suites) else [])]
+    used = [binary, *([BASELINE / name for name in REPORTS] if {"box", "diagnostics"} & set(suites) else [])]
     digests = [digest(file) for file in used]
     wrong = []
     with tempfile.TemporaryDirectory(dir=env["TMPDIR"]) as scratch:
@@ -217,21 +215,17 @@ def main():
             if (folder / f"{suite}.done").exists():
                 parser.error(f"{folder} has {suite} already")
             start = time.monotonic()
-            # The suites' runner finds the compiler here.
-            pair = Path(scratch) / f"{suite}-pair"
-            (pair / "bin").mkdir(parents=True)
-            proxy = pair / "bin" / COMPILER
+            proxy = Path(scratch) / f"{suite}-compiler"
             command = [sys.executable, Path(__file__).resolve(), "--stand-in", binary, folder, suite, env["TMPDIR"]]
             proxy.write_text(f'#!/bin/sh\nexec {shlex.join(map(str, command))} "$@"\n')
             proxy.chmod(0o700)
             if suite in ENDS:
                 passed = run_tool(suite, proxy, dict(os.environ, TMPDIR=env["TMPDIR"]))
             else:
-                (pair / "bin" / VERIFIER).symlink_to(work / "bin" / VERIFIER)
                 out = folder / "reports"
                 out.mkdir(exist_ok=True)
                 kotlin, lib = pinned_inputs(Path(os.environ["KOTLIN_SOURCE"]), env)
-                run_suite(suite, pair, env, lib, kotlin, Path(scratch), out)
+                run_suite(suite, proxy, env, lib, kotlin, Path(scratch), out)
                 try:
                     compare_reports(BASELINE, out, [name for name in REPORTS if name.startswith(suite)])
                     passed = True

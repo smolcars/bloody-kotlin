@@ -1,0 +1,149 @@
+/// The properties of supertypes that a property of a class can override.
+namespace check
+
+/// The properties of the supertypes of `class` that its property `p` overrides.
+pub fn CheckerPtr.overriddenProps(c: check.CheckerPtr, class: types.ClassSymPtr, p: types.VarSymPtr) -> rt.Slice<check.SuperProp> needs { rt.Go } {
+    let none = rt.Map<types.TypeParamSymPtr, types.Arg> {}
+    c.superProps(class, p.Name()).remove_matching({ o => !c.sameContextsIn(o.ctx, c.memberSubst(class.This(), o.owner), p.Contexts(), none) })
+}
+
+/// The properties `name` of the supertypes of `class`, near ones first.
+pub fn CheckerPtr.superProps(c: check.CheckerPtr, class: types.ClassSymPtr, name: rt.Str) -> rt.Slice<check.SuperProp> needs { rt.Go } { c.propsNamed(class, name, class) }
+
+/// The properties `name` of `class` and its supertypes but those of the class `except`.
+pub fn CheckerPtr.propsNamed(c: check.CheckerPtr, class: types.ClassSymPtr, name: rt.Str, except: types.ClassSymPtr) -> rt.Slice<check.SuperProp> needs { rt.Go } {
+    let found: Vec<check.SuperProp> = []
+    class.Supertypes({ s =>
+        if s != except { for p in own_super_properties(s, name) { found.push(p) } }
+        true
+    })
+    let with_java: Vec<check.SuperProp> = []
+    let is_overridden = false
+    for p in found {
+        // The methods of a Java class that override a property come before it.
+        let java = if is_overridden || p.ctx.len() > 0 { check.JavaOverride {} } else { c.javaOverride(class, check.javaBelow(class, p.owner), name, p.owner, p.t, p.mutable) }
+        if !java.getter.is_nil() {
+            with_java.push(property_of_java(p, java))
+            is_overridden = true
+        }
+        with_java.push(p)
+    }
+    rt.slice_of<check.SuperProp>(with_java)
+}
+
+/// The property that the methods of a Java class make of the `overridden` one.
+fn property_of_java(overridden: check.SuperProp, java: check.JavaOverride) -> check.SuperProp needs { rt.Go } {
+    let (getter, setter) = (java.getter, java.setter)
+    let visibility = check.memberVisibility(getter)
+    let p = overridden
+    p.owner = getter.Owner()
+    p.t = getter.Ret()
+    p.final = getter.Final()
+    p.abstract = getter.Abstract()
+    p.getter = method_of(getter)
+    p.setter = if setter.is_nil() { rt.Str.empty() } else { method_of(setter) }
+    p.depr = check.Depr {}
+    p.vis = visibility
+    p.setterVis = if setter.is_nil() { visibility } else { check.memberVisibility(setter) }
+    p.protected = getter.Protected()
+    p.inherits = false
+    p.inheritsSetter = false
+    p.java = getter
+    p.lateinitVal = false
+    p
+}
+
+/// The properties `name` that the class `s` itself declares, but for its private ones.
+fn own_super_properties(s: types.ClassSymPtr, name: rt.Str) -> Vec<check.SuperProp> needs { rt.Go } {
+    if !s.External() {
+        let first = s.Prop(name)
+        if first.is_nil() { return [] }
+        let found: Vec<check.SuperProp> = []
+        for p in properties_beside(first) { if property_of_program(s, p) is .Some(property) { found.push(property) } }
+        return found
+    }
+    let first = s.KProps().get(name)
+    if !first.is_nil() { return [property_of_library(s, p) for p in library_properties_beside(first)] }
+    if s.Name().is("java/lang/CharSequence") && name.is("length") {
+        return [check.SuperProp { owner: s, t: types.IntType, abstract: true, getter: rt.text("length()I"), vis: syntax.Public, setterVis: syntax.Public, rv: types.ReturnMustUse }]
+    }
+    // A Java getter isn't a property that a Kotlin property hides or overrides: a Thread can have a `@JvmField var state`.
+    // But that of a class that Kotlin has too is, as Throwable's `message`.
+    if !s.KotlinName().is_empty() || !library.has_kotlin_class(s.Name().raw()) { return [] }
+    let methods = s.Methods().get(types.GetterName(name))
+    let found: Vec<check.SuperProp> = []
+    for i in 0..methods.len() {
+        let getter = methods.at(i)
+        if getter.Params().len() == 0 && !getter.Static() && getter.Ret_K() != types.Unit { found.push(property_of_builtin(s, getter)) }
+    }
+    found
+}
+
+/// The property that a method of the JDK is in Kotlin's class `s`.
+priv fn property_of_builtin(s: types.ClassSymPtr, getter: types.FunSymPtr) -> check.SuperProp needs { rt.Go } {
+    let visibility = if getter.Protected() { syntax.Protected } else { syntax.Public }
+    check.SuperProp {
+        owner: s, t: getter.Ret(), final: getter.Final(), abstract: getter.Abstract(), getter: method_of(getter), protected: getter.Protected(), vis: visibility, setterVis: visibility,
+        depr: check.deprecationLevel(getter.Deprecated()), rv: getter.ReturnValue(), composable: getter.Composable(),
+    }
+}
+
+/// The property `p` of the class `s` of the program, or none if subclasses don't inherit it: it's private, or it holds a delegate.
+priv fn property_of_program(s: types.ClassSymPtr, p: types.VarSymPtr) -> Option<check.SuperProp> needs { rt.Go } {
+    let (visibility, _) = check.propVisibility(p)
+    let (d, is_declared) = syntax.PropDeclPtr.narrow(p.Decl())
+    if p.Private() || visibility == syntax.Private || is_declared && !d.DelegateOf().is_nil() { return .None }
+    check.ensureVar(p)
+    let setter_visibility = if is_declared && d.SetterVis() != syntax.Public { d.SetterVis() } else { visibility }
+    let inherits = check.inheritsVisibility(p.Decl())
+    .Some(check.SuperProp {
+        owner: s, t: p.Type(), final: p.Final(), mutable: p.Mutable(), abstract: p.Abstract(), getter: getter_method(p), setter: setter_method(p), protected: check.protectedProp(p),
+        ctx: p.Contexts(), vis: visibility, setterVis: setter_visibility, inherits: inherits, inheritsSetter: inherits && setter_visibility == visibility,
+        depr: check.propDeclDepr(p), rv: p.ReturnValue(), composable: p.Composable(), lateinitVal: check.lateinitVal(p),
+    })
+}
+
+/// The property `p` of the class `s` of a library.
+priv fn property_of_library(s: types.ClassSymPtr, p: types.KPropPtr) -> check.SuperProp needs { rt.Go } {
+    let (getter, setter) = (p.Getter(), p.Setter())
+    let visibility = check.memberVisibility(getter)
+    check.SuperProp {
+        owner: s, t: getter.Ret(), final: getter.Final(), mutable: !setter.is_nil(), abstract: getter.Abstract(), getter: method_of(getter),
+        setter: if setter.is_nil() { rt.Str.empty() } else { method_of(setter) }, protected: getter.Protected(), ctx: getter.Contexts(), vis: visibility,
+        setterVis: if setter.is_nil() { visibility } else { check.memberVisibility(setter) }, depr: check.kpropDepr(p), rv: getter.ReturnValue(), composable: getter.Composable(),
+    }
+}
+
+/// Whether a property of the program is protected, by a modifier or as the one that it overrides.
+pub fn protectedProp(p: types.VarSymPtr) -> bool needs { rt.Go } {
+    match syntax.node(p.Decl()) {
+        .PropDecl(d) => d.Visibility() == syntax.Protected || p.InheritsProtected()
+        .CtorParam(d) => d.Visibility() == syntax.Protected || p.InheritsProtected()
+        _ => false
+    }
+}
+
+/// Whether a property is a `lateinit val`.
+fn lateinitVal(p: types.VarSymPtr) -> bool needs { rt.Go } {
+    let (d, is_declared) = syntax.PropDeclPtr.narrow(p.Decl())
+    is_declared && d.Lateinit() && !d.Mutable()
+}
+
+/// `p`, or the property beside it, that has the context parameters `contexts` of `owner`'s property for `class`, or nil.
+pub fn CheckerPtr.propLike(c: check.CheckerPtr, class: types.ClassSymPtr, p: types.VarSymPtr, contexts: rt.Slice<types.VarSymPtr>, owner: types.ClassSymPtr) -> types.VarSymPtr needs { rt.Go } {
+    if p.is_nil() { return p }
+    for q in properties_beside(p) {
+        if q.Contexts().len() == contexts.len() && (contexts.len() == 0 || c.sameContextsIn(contexts, c.memberSubst(class.This(), owner), q.Contexts(), c.memberSubst(class.This(), q.Owner()))) { return q }
+    }
+    types.VarSymPtr {}
+}
+
+/// `propLike` for a library's property.
+pub fn CheckerPtr.kpropLike(c: check.CheckerPtr, class: types.ClassSymPtr, p: types.KPropPtr, contexts: rt.Slice<types.VarSymPtr>, owner: types.ClassSymPtr) -> types.KPropPtr needs { rt.Go } {
+    if p.is_nil() { return p }
+    for q in library_properties_beside(p) {
+        let getter = q.Getter()
+        if getter.Contexts().len() == contexts.len() && (contexts.len() == 0 || c.sameContextsIn(contexts, c.memberSubst(class.This(), owner), getter.Contexts(), c.memberSubst(class.This(), getter.Owner()))) { return q }
+    }
+    types.KPropPtr {}
+}

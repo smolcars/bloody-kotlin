@@ -22,7 +22,7 @@ struct KeptCast {
 }
 
 /// The local variables that a loop over `nodes` assigns. Like K2, whose loops drop the smart casts of the locals that they assign with `=` only, it keeps those to a type
-/// without null if the loop only increments, decrements or assigns them with an operation. The results must keep a type that `is_kept_exactly`, which `assign` checks. Call `end_loop` after it.
+/// without null if the loop only increments, decrements or assigns them with an operation, and what those are known not to be. The results must keep a type that `is_kept_exactly`, which `assign` checks. Call `end_loop` after it.
 fn CheckerPtr.begin_loop(c: check.CheckerPtr, nodes: arena.Row<syntax.Node>) -> LoopVariables needs { arena.Memory } {
     let found = LoopVariables { kept: Vec.new() }
     let assigned = c.watched_vars(nodes)
@@ -33,7 +33,7 @@ fn CheckerPtr.begin_loop(c: check.CheckerPtr, nodes: arena.Row<syntax.Node>) -> 
         if has_operations_only { found.aliased.push(v) } else { c.unalias(v) }
         let t = c.get().state.r#scope.narrowed(v)
         let can_keep = !t.is_nullable && !t.is_platform && !(t.kind is .Invalid | .Null | .Nothing)
-        if !has_operations_only || !can_keep || types.Type.same(t, v.get().type) {
+        if !has_operations_only || !can_keep || types.Type.same(t, v.get().type) && !c.has_exclusions(v) {
             found.reset.push(v)
             continue
         }
@@ -61,7 +61,7 @@ fn CheckerPtr.reset_changed(c: check.CheckerPtr, variables: LoopVariables) needs
 fn CheckerPtr.enter_loop(c: check.CheckerPtr, variables: arena.Row<types.VarSymPtr>, aliased: arena.Row<types.VarSymPtr>) needs { arena.Memory } {
     for i in 0..variables.len() {
         let v = variables.at(i)
-        c.add_narrow(check.Narrow { sym: v, t: v.get().type })
+        c.add_narrow(check.Narrow { sym: v, t: v.get().type, is_reassigned: true })
         c.drop_members(v)
         if aliased.any_match({ other => other == v }) { continue }
         c.unalias(v)
@@ -69,36 +69,55 @@ fn CheckerPtr.enter_loop(c: check.CheckerPtr, variables: arena.Row<types.VarSymP
     }
 }
 
-/// The smart casts before a loop that assigns `variables`, for `loop_head`. Nil if there are none of those.
-pub fn CheckerPtr.loop_entry(c: check.CheckerPtr, variables: arena.Row<types.VarSymPtr>) -> arena.Table<check.FlowKey, types.Type> needs { arena.Memory } {
-    if variables.len() == 0 { arena.Table<check.FlowKey, types.Type> {} } else { c.flow_state() }
+/// What is known before a loop that assigns `variables`, for `loop_head`. Nothing if there are none of those.
+pub fn CheckerPtr.loop_entry(c: check.CheckerPtr, variables: arena.Row<types.VarSymPtr>) -> check.FlowState needs { arena.Memory } {
+    if variables.len() == 0 { check.FlowState {} } else { c.flow_state() }
 }
 
 /// The smart casts of the `variables` that a loop assigns where its `condition` is checked, for the path out of it. Like kotlinc, which checks the loop once, its body sees them with their
 /// declared types, but the paths to its condition, from `before` the loop, from the `end` of its body and from each `continue`, meet as the branches of an `if` do: after
 /// `if (x != null) while (b()) { x = x.swap() }` x is an Int if `swap()` returns one. One that the condition assigns has its declared type.
-pub fn CheckerPtr.loop_head(c: check.CheckerPtr, variables: arena.Row<types.VarSymPtr>, condition: syntax.Node, before: arena.Table<check.FlowKey, types.Type>, end: arena.Ref<check.BranchExit>, context: arena.Ref<check.LoopCtx>) -> arena.Row<check.Narrow> needs { arena.Memory } {
+pub fn CheckerPtr.loop_head(c: check.CheckerPtr, variables: arena.Row<types.VarSymPtr>, condition: syntax.Node, before: check.FlowState, end: arena.Ref<check.BranchExit>, context: arena.Ref<check.LoopCtx>) -> arena.Row<check.Narrow> needs { arena.Memory } {
     let found = arena.Row<check.Narrow> {}
-    if before.is_nil() || context.get().flow.lost { return found }
+    if !before.is_reached() || context.get().flow.lost { return found }
     let states = arena.Row.of([before])
     if end.get().does_complete() { states.push(end.get().state) }
     let assigned = if condition.is_nil() { arena.Row<arena.Bytes> {} } else { c.assigns(condition) }
     let joined = c.join_flows(states.with_all(context.get().flow.continues))
     for i in 0..joined.len() {
         let n = joined.at(i)
+        // K2 doesn't know after a loop that assigns a Boolean that it isn't `true`.
+        if n.only_not && n.sym.get().type.kind == .Bool && !types.may_be_null(n.sym.get().type) { continue }
         if n.recv.is_nil() && variables.any_match({ v => v == n.sym }) && !has_name(assigned, n.sym.get().name) { found.push(n) }
     }
     found
 }
 
-/// Records the smart casts where a `break` or a `continue` leaves the loop at index `i` of those around the code.
-pub fn CheckerPtr.loop_jump(c: check.CheckerPtr, i: i64, is_break: bool) needs { arena.Memory } {
+/// `state`, what is known at a `break` of the loop `repeated`, with what holds `at_head`, where each of its rounds starts, of the variables that the round hasn't assigned before the `break`. As in K2, the
+/// code in the loop doesn't know that yet, as only the check of all of it shows what holds there.
+fn CheckerPtr.at_break(c: check.CheckerPtr, state: check.FlowState, repeated: syntax.Node, at_head: arena.Row<check.Narrow>) -> check.FlowState needs { arena.Memory } {
+    let known = state
+    for n in at_head.view() {
+        if is_assigned_before(repeated, state.jump, n.sym.get().name) { continue }
+        let key = flow_key(n)
+        let t = if known.casts.find(key) is .Some(t) { t } else { n.sym.get().type }
+        if !n.only_not && !c.subtype(t, n.t) { known.casts.set(key, if c.subtype(n.t, t) { n.t } else { c.is_narrowed(t, n.t) }) }
+        if n.not is .Some(more) {
+            if known.excluded.is_nil() { known.excluded = arena.Table.new<check.FlowKey, arena.Ref<check.Coverage>>() }
+            known.excluded.set(key, excluded_by_both(known.excluded.find(key), more))
+        }
+    }
+    known
+}
+
+/// Records the smart casts where `jump`, a `break` or a `continue`, leaves the loop at index `i` of those around the code.
+pub fn CheckerPtr.loop_jump(c: check.CheckerPtr, i: i64, jump: syntax.JumpPtr) needs { arena.Memory } {
     let context = c.get().state.loops.at(i)
     if c.get().state.lambdas.len() != context.get().lambdas {
         context.update { r => r.flow.lost = true }
         return
     }
-    // The `finally` blocks on the way change them later (see `state_after_finally`).
-    let state = c.flow_state()
-    if is_break { context.update { r => r.flow.breaks.push(state) } } else { context.update { r => r.flow.continues.push(state) } }
+    // The `finally` blocks on the way change it later (see `state_after_finally`).
+    let state = check.FlowState { jump: jump.as_node(), ..c.flow_state() }
+    if jump.get().kind == syntax.BREAK { context.update { r => r.flow.breaks.push(state) } } else { context.update { r => r.flow.continues.push(state) } }
 }

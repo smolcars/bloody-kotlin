@@ -406,6 +406,13 @@ that returns one. None has a fix planned yet.
   the same value doesn't have to be exhaustive:
   `when (s) { A -> 1; else -> when (s) { A -> 2 } }`. A value that no branch takes
   throws a `NoWhenBranchMatchedException`. Enums and `if` are right.
+- After `if (s is A) return`, a `when` on `s` without `is A` if a condition with `&&` or
+  `||`, a `try`, or a single branch of another `when`, has checked `s` for a second class in
+  between. JetBrains' forgets there that `s` isn't an A. So it does with a Boolean `b` after
+  `if (b == true) return` and `if (c && (b == false || d)) f()`, or a `try` or a loop that
+  compares `b` again. It runs correctly. So does a `when (o.e)` without `E.X` after
+  `var o = p`, `if (o.e == E.X) return` and `if (c) { o = q; if (o.e == E.X) return }`:
+  JetBrains' knows the first `o.e` as `p.e`, and needs the branch.
 - What a Java class or function gives for a type parameter that can be null, where no
   null fits: `fun <U> f(b: Box<U>): Any = b.get()` for a Java `class Box<T>`. The `U!`
   can be null for kotlinc, so it refuses this. For a `Box<String?>` ours does too.
@@ -423,8 +430,6 @@ that returns one. None has a fix planned yet.
   checks and then stops with an error of another kind.
 - `q += 1` in an object expression or a local class after `q = Q()` for a `var q: Q?`,
   which needs the smart cast of a variable that nested code changes. It runs correctly.
-- `if (c) e++` after `if (e == E.X) return`, and then a `when (e)` without `E.X`. It can
-  throw a `NoWhenBranchMatchedException`.
 - `-language-version` only changes the rules for `return` in a function with an
   expression body. With 2.2, context parameters and `@all:` still compile.
 - Internal members of a library's classes stay refused in code with
@@ -566,6 +571,15 @@ that returns one. None has a fix planned yet.
 
 **Refused, but valid**
 
+- `x.length` for a `var x: String?` after `if (x == null) return` and
+  `val n = m ?: run { x = f(); 1 }`, or an `if` or a `when` whose branch ends with such a
+  lambda. JetBrains' overlooks the assignment, so this throws if `f()` returns `null`. It is
+  sound if the lambda checks `x` again. The same goes for a `when (e)` after `if (e == E.X) return`.
+- `o.x.length` after `if (o.x == null) return` and `run { o = next() }`, or an object whose
+  initializers assign `o`. JetBrains' overlooks that too, but only for properties of a variable.
+- `x` as an `A` after `try { if (x !is A) return } finally { if (c) { x = f(); if (x !is A) return } }`:
+  what the `try` found out ends with an assignment in the `finally` block, even if that checks `x` again.
+- `when (s) { null, is A -> when (s) { null -> 1; is A -> 2 }; else -> 3 }` for a sealed type.
 - `java.lang.Throwable::getMessage` and `java.lang.Throwable("x").getMessage()`. For ours both
   names stand for Kotlin's `Throwable`. `(e as java.lang.Throwable).getMessage()` works.
 - `override fun getMessage(): Int` for a Kotlin interface, in an exception below a Java class

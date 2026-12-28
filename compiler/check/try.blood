@@ -57,11 +57,11 @@ priv fn CheckerPtr.check_try(c: check.CheckerPtr, mut t: CheckedTry, sink: check
         // A call can reset the smart cast of a variable that its in-place lambda assigns. A type that is valid throughout the `try`, including all those assignments, holds on
         // normal completion as well as in a catch block.
         let state = t.ends.at(0).get().state
-        if !state.is_nil() {
+        if state.is_reached() {
             for i in 0..in_body.len() {
                 let narrow = in_body.at(i)
                 let key = check.FlowKey { sym: narrow.sym }
-                if (if state.find(key) is .Some(known) { types.Type.same(known, narrow.sym.get().type) } else { true }) { state.set(key, narrow.t) }
+                if (if state.casts.find(key) is .Some(known) { types.Type.same(known, narrow.sym.get().type) } else { true }) { state.casts.set(key, narrow.t) }
             }
         }
         for i in 0..x.get().catches.len() {
@@ -202,7 +202,7 @@ priv fn CheckerPtr.check_finally(c: check.CheckerPtr, mut t: CheckedTry, exits: 
     c.reset(variables)
     c.get().state.r#scope.set_narrows(c.get().state.r#scope.narrows().with_all(narrows))
     // An assignment drops the smart casts of the variable's properties. One of a property that no code has tells at the end whether the paths to there have one.
-    let assigned = c.assigned_variables(arena.Row.of([block.as_node()]))
+    let assigned = c.assigned_vars(arena.Row.of([block.as_node()]))
     let mark = types.VarSymPtr.new_(types.VarSym { kind: .Prop })
     for v in assigned.view() { c.add_narrow(check.Narrow { recv: v, sym: mark, t: types.ANY_TYPE }) }
     let end = c.watch_exit()
@@ -212,12 +212,12 @@ priv fn CheckerPtr.check_finally(c: check.CheckerPtr, mut t: CheckedTry, exits: 
     let result = c.block(block, check.NO_WANT, false)
     check.CheckerPtr.pop(c)
     let state = end.get().state
-    t.reassigned = if state.is_nil() { assigned } else { assigned.duplicate().remove_matching({ v => !is_dropped_cast(state.get(check.FlowKey { recv: v, sym: mark })) }) }
+    t.reassigned = if state.is_reached() { assigned.duplicate().remove_matching({ v => !is_dropped_cast(state.casts.get(check.FlowKey { recv: v, sym: mark })) }) } else { assigned }
     // After it only the assignments count that the other blocks make before they end, and its own.
     c.restore_aliases(ended_aliases)
     for v in c.assigned_in_place(arena.Row.of([block.as_node()])).view() { if has_variable(t.reassigned, v) { c.end_alias(v) } }
     if result.kind == .Nothing { return false }
-    if !state.is_nil() { for v in assigned.view() { state.remove(check.FlowKey { recv: v, sym: mark }) } }
+    if state.is_reached() { for v in assigned.view() { state.casts.remove(check.FlowKey { recv: v, sym: mark }) } }
     // They jump once the finally block has run, with its smart casts.
     for i in 0..jumps.len() {
         for states in [jumps.at(i).breaks, jumps.at(i).continues] {
@@ -230,42 +230,57 @@ priv fn CheckerPtr.check_finally(c: check.CheckerPtr, mut t: CheckedTry, exits: 
 
 priv fn has_variable(variables: arena.Row<types.VarSymPtr>, v: types.VarSymPtr) -> bool needs { arena.Memory } { variables.any_match({ other => other == v }) }
 
-/// Adds the smart casts after the `try`: those where its body and its catch blocks end, of any value, as `x as A` in one whose catch blocks jump makes `x` an A after it. The
-/// variables that the finally block assigns have those of that, and its other smart casts add to them: an `x` that is a C there is an `A & C`.
+/// Adds what is known after the `try`: what is where its body and its catch blocks end, of any value, as `x as A` in one whose catch blocks jump makes `x` an A after it. Of the
+/// variables that the finally block assigns it's what is known at the end of that. What that says of other values is added: an `x` that is a C there is an `A & C`.
 priv fn CheckerPtr.narrow_after_try(c: check.CheckerPtr, t: CheckedTry, variables: arena.Row<types.VarSymPtr>) needs { arena.Memory } {
     c.reset(variables)
-    let states = arena.Row<arena.Table<check.FlowKey, types.Type>> {}
+    let states = arena.Row<check.FlowState> {}
     for end in t.ends.view() { if end.get().does_complete() { states.push(end.get().state) } }
     let finally_end = if t.finally_end is .Some(end) { end.get() } else { check.BranchExit {} }
-    let does_finally_complete = finally_end.does_complete()
-    let after = arena.Row<check.Narrow> {}
-    if states.len() > 0 {
-        after = c.narrows_not_of(t.reassigned, c.join_flows(states))
-    }
+    let after = if states.len() > 0 { c.narrows_not_of(t.reassigned, c.join_flows(states)) } else { arena.Row<check.Narrow> {} }
     // Without a state the code after is unreachable, but checked, as K2 does, with the finally block's smart casts.
-    if does_finally_complete { after = joined_narrows(after, c.finally_narrows(finally_end.state, after, t.reassigned)) }
+    if finally_end.does_complete() { after = joined_narrows(after, c.finally_narrows(finally_end.state, after, t.reassigned)) }
     c.get().state.r#scope.set_narrows(c.get().state.r#scope.narrows().with_all(after))
 }
 
 /// Whether `key` is of one of `variables` or its property.
-priv fn CheckerPtr.is_key_of(c: check.CheckerPtr, key: check.FlowKey, variables: arena.Row<types.VarSymPtr>) -> bool needs { arena.Memory } { has_variable(variables, c.root_of(key)) }
+priv fn CheckerPtr.is_key_of(c: check.CheckerPtr, key: check.FlowKey, variables: arena.Row<types.VarSymPtr>) -> bool needs { arena.Memory } { has_variable(variables, c.variable_of(key)) }
 
-/// The smart casts that a finally block, which ends in `state`, adds to `after`, those after the other blocks. Of a value that has one there too, and that the block doesn't assign
-/// (see `reassigned`), it's the intersection of its types. They are sorted, as those of `join_flows` are.
-priv fn CheckerPtr.finally_narrows(c: check.CheckerPtr, state: arena.Table<check.FlowKey, types.Type>, after: arena.Row<check.Narrow>, reassigned: arena.Row<types.VarSymPtr>) -> arena.Row<check.Narrow> needs { arena.Memory } {
+/// Whether `key` is one of `variables`, not a property of one: what a finally block that assigns `o` says of `o.x` at its end holds after it.
+priv fn is_key_itself(key: check.FlowKey, variables: arena.Row<types.VarSymPtr>) -> bool needs { arena.Memory } { key.recv.is_nil() && has_variable(variables, key.sym) }
+
+/// What a finally block, which ends in `state`, adds to `after`, what is known after the other blocks. A value that has a smart cast there too, and that the block doesn't assign (see
+/// `reassigned`), has the intersection of its types. They are sorted, as those of `join_flows` are.
+priv fn CheckerPtr.finally_narrows(c: check.CheckerPtr, state: check.FlowState, after: arena.Row<check.Narrow>, reassigned: arena.Row<types.VarSymPtr>) -> arena.Row<check.Narrow> needs { arena.Memory } {
     let narrows = arena.Row<check.Narrow> {}
-    let keys = state.keys()
+    let keys = state.casts.keys()
     for i in 0..keys.len() {
         let key = keys.at(i)
-        let t = state.get(key)
+        let t = state.casts.get(key)
         if key.sym.is_nil() || types.Type.same(t, without_cast(key)) { continue }
         let known = if c.is_key_of(key, reassigned) { DROPPED } else { c.get().state.r#scope.narrowed_member(key.recv, key.sym, without_cast(key)) }
-        for k in 0..after.len() { if after.at(k).recv == key.recv && after.at(k).sym == key.sym { known = after.at(k).t } }
+        if narrowed_by(after, check.Narrow { recv: key.recv, sym: key.sym }) is .Some(cast) { known = cast }
         if c.cast_in_finally(known, t) is .Some(cast) { narrows.push(check.Narrow { recv: key.recv, sym: key.sym, t: cast }) }
+    }
+    for key in state.excluded.keys().view() {
+        let excluded = state.excluded.get(key)
+        if is_key_itself(key, reassigned) {
+            // As in K2, only what `is` ruled out at its end, that a Boolean isn't `true` or `false`, and an entry that it assigned
+            let not = excluded.get()
+            let kept = if !not.assigned.is_empty() { not } else { check.Coverage { is_true: not.is_true, is_false: not.is_false, types: not.types, is_after_assignment: not.is_after_assignment } }
+            if !kept.is_empty() { narrows.push(excluded_narrow(key, arena.Ref.new(kept))) }
+            continue
+        }
+        let known = c.get().state.r#scope.excluded(key.recv, key.sym)
+        for n in after.view() { if n.only_not && n.recv == key.recv && n.sym == key.sym { known = n.not } }
+        let both = excluded_by_both(known, excluded)
+        if known != .Some(both) { narrows.push(excluded_narrow(key, both)) }
     }
     narrows.sort_by({ left, right => check.cmp_narrow(left, right) < 0 })
     narrows
 }
+
+priv fn excluded_narrow(key: check.FlowKey, not: arena.Ref<check.Coverage>) -> check.Narrow needs { arena.Memory } { check.Narrow { recv: key.recv, sym: key.sym, t: key.sym.get().type, not: .Some(not), only_not: true } }
 
 /// The type of a value after a finally block at whose end it is a `t`, if that says more than `known`, its type after the other blocks.
 priv fn CheckerPtr.cast_in_finally(c: check.CheckerPtr, known: types.Type, t: types.Type) -> Option<types.Type> needs { arena.Memory } {
@@ -273,19 +288,21 @@ priv fn CheckerPtr.cast_in_finally(c: check.CheckerPtr, known: types.Type, t: ty
 }
 
 /// The flow state after a finally block that a `break` or a `continue` in the other blocks runs, where it jumps with `state`. The block assigns `reassigned` and ends in `finally_state`.
-priv fn CheckerPtr.state_after_finally(c: check.CheckerPtr, state: arena.Table<check.FlowKey, types.Type>, finally_state: arena.Table<check.FlowKey, types.Type>, reassigned: arena.Row<types.VarSymPtr>) -> arena.Table<check.FlowKey, types.Type> needs { arena.Memory } {
-    let after = state.duplicate()
-    let before = state.keys()
-    for i in 0..before.len() { if c.is_key_of(before.at(i), reassigned) { after.set(before.at(i), without_cast(before.at(i))) } }
-    let keys = finally_state.keys()
+priv fn CheckerPtr.state_after_finally(c: check.CheckerPtr, state: check.FlowState, finally_state: check.FlowState, reassigned: arena.Row<types.VarSymPtr>) -> check.FlowState needs { arena.Memory } {
+    let casts = state.casts.duplicate()
+    for key in state.casts.keys().view() { if c.is_key_of(key, reassigned) { casts.set(key, without_cast(key)) } }
+    let keys = finally_state.casts.keys()
     for i in 0..keys.len() {
         let key = keys.at(i)
-        let t = finally_state.get(key)
+        let t = finally_state.casts.get(key)
         if key.sym.is_nil() || types.Type.same(t, without_cast(key)) { continue }
-        let known = if c.is_key_of(key, reassigned) { DROPPED } else { state.find(key) ?? without_cast(key) }
-        if c.cast_in_finally(known, t) is .Some(cast) { after.set(key, cast) }
+        let known = if c.is_key_of(key, reassigned) { DROPPED } else { state.casts.find(key) ?? without_cast(key) }
+        if c.cast_in_finally(known, t) is .Some(cast) { casts.set(key, cast) }
     }
-    after
+    let excluded = arena.Table.new<check.FlowKey, arena.Ref<check.Coverage>>()
+    for key in state.excluded.keys().view() { if !c.is_key_of(key, reassigned) { excluded.set(key, state.excluded.get(key)) } }
+    for key in finally_state.excluded.keys().view() { if !is_key_itself(key, reassigned) { excluded.set(key, excluded_by_both(excluded.find(key), finally_state.excluded.get(key))) } }
+    check.FlowState { casts, excluded, jump: state.jump }
 }
 
 /// The types of the values of the catch blocks of `x`, checked ahead of its body, without their diagnostics and data flow: they are checked again in order.

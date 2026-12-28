@@ -14,8 +14,6 @@ priv struct CheckedWhen {
     is_dependent: bool = false
     /// Where its branches' open calls go
     sink: check.SystemPtr
-    /// The variables that the branches assign, and what each branch leaves them as
-    variables: arena.Row<types.VarSymPtr>
     exits: arena.Row<arena.Ref<check.BranchExit>> = arena.Row<arena.Ref<check.BranchExit>> {}
     subject_type: types.Type = types.Type {}
     /// The stable value that conditions on the subject smart cast: the subject's variable, a variable or a stable property.
@@ -24,6 +22,8 @@ priv struct CheckedWhen {
     evaluated: arena.Row<syntax.Node> = arena.Row<syntax.Node> {}
     /// It's a property that isn't stable (see `shadow_key_of`), which smart casts made outside the `when` don't make null or not: see `whenNullType`.
     is_unstable: bool = false
+    /// The same before the conditions. Once one of them assigns the variable, `subject` is the value that it had.
+    asked: check.Narrow = check.Narrow {}
     /// What the branches so far cover
     coverage: check.Coverage = check.Coverage {}
     /// What the failed conditions of the branches so far imply
@@ -32,8 +32,8 @@ priv struct CheckedWhen {
     after_null: arena.Row<check.Narrow> = arena.Row<check.Narrow> {}
     /// No branch so far matches null.
     is_null_open: bool = true
-    /// The subclasses of the subject's sealed class for which a branch jumps
-    excluded: arena.Row<types.ClassSymPtr> = arena.Row<types.ClassSymPtr> {}
+    /// The types that branches that jump check the subject for, if its class is sealed
+    excluded: arena.Row<types.Type> = arena.Row<types.Type> {}
     /// The type of the branches so far. `has_result` says whether it's one's.
     result: types.Type = types.NOTHING_TYPE
     has_result: bool = false
@@ -63,7 +63,7 @@ pub fn CheckerPtr.when_expr(c: check.CheckerPtr, x: syntax.WhenPtr, want: types.
     let outer_sink = c.sink_lambdas(!sink.is_nil() && c.get().checking.branch_arg)
     let w = CheckedWhen {
         x: x, is_value: value_used, expected: want, want: want, branch_want: want, is_dependent: is_dependent, sink: sink,
-        variables: c.watched_vars(arena.Row.of([x.as_node()])), pending: rt.Ptr.new<arena.Row<check.PendingBranch>>(arena.Row<check.PendingBranch> {}),
+        pending: rt.Ptr.new<arena.Row<check.PendingBranch>>(arena.Row<check.PendingBranch> {}),
     }
     // As with `if`, a branch's generic call that can't be of the class of `want` is inferred from the join of the branches, completed without it.
     if is_direct && (is_hinted || x.get().branches.any_match({ branch => c.contradicting_branch(branch.get().body, want) })) {
@@ -87,7 +87,7 @@ pub fn CheckerPtr.when_expr(c: check.CheckerPtr, x: syntax.WhenPtr, want: types.
     c.merge(w.exits)
     if w.excluded.len() > 0 {
         let variable = w.subject.sym
-        let not = check.Coverage { classes: w.excluded }
+        let not = check.Coverage { types: w.excluded }
         if c.get().state.r#scope.excluded(types.VarSymPtr {}, variable) is .Some(before) { not.merge(before.get()) }
         c.get().state.r#scope.set_narrows(c.get().state.r#scope.narrows().with(check.Narrow { sym: variable, t: w.subject_type, only_not: true, not: .Some(arena.Ref.new(not)) }))
     }
@@ -155,6 +155,7 @@ priv fn CheckerPtr.check_subject(c: check.CheckerPtr, mut w: CheckedWhen) needs 
         c.bind_value(variable, x.get().subject, !x.get().subj_type.is_nil())
         w.subject_type = declared
         w.subject = check.Narrow { sym: variable, t: declared }
+        w.asked = w.subject
         return
     }
     let t = c.value(c.standalone(x.get().subject), check.NO_WANT)
@@ -165,6 +166,7 @@ priv fn CheckerPtr.check_subject(c: check.CheckerPtr, mut w: CheckedWhen) needs 
     // The smart casts of a property that isn't stable only report its reads: `ctx.doJob(2)` in `when (ctx) { is CtxImpl -> }` of an `open val ctx`. The value of another
     // subject, which the conditions test, is stable: not null after `null ->` in `when (getDateOrNull()) { null -> 0; in a..b -> 1 }`.
     w.subject = if is_stable { key } else if is_shadow { shadow } else { check.Narrow { sym: x.get().subj_sym, t: t } }
+    w.asked = w.subject
     w.is_unstable = !is_stable && is_shadow
     if is_stable && c.narrows_after(conditions_and_guards(x), arena.Row.of([key])).len() == 0 {
         // A condition assigns its variable, and the later ones test the value that it had (see `keep_value`). What that is known not to be, and the others that hold it:
@@ -197,11 +199,12 @@ priv fn CheckerPtr.said_by_subject(c: check.CheckerPtr, w: CheckedWhen, narrows:
 /// variable, as with `when (val y = x)`.
 priv fn CheckerPtr.keep_value(c: check.CheckerPtr, mut w: CheckedWhen, x: syntax.Node, t: types.Type) needs { arena.Memory } {
     if x.is_nil() || w.x.get().subject.is_nil() { return }
-    let variable = c.root_of(flow_key(w.subject))
-    if !check.is_var(variable) || !c.assigned_variables(arena.Row.of([x])).any_match({ v => v == variable }) { return }
+    let variable = c.variable_of(flow_key(w.subject))
+    if !check.is_var(variable) || !c.assigned_vars(arena.Row.of([x])).any_match({ v => v == variable }) { return }
     // A lambda that may run at any time makes the variable unstable, which the smart cast itself takes into account.
     if has_name(check.escaping_assigns(x), variable.get().name) { return }
     w.subject = check.Narrow { sym: w.x.get().subj_sym, t: t }
+    w.is_unstable = false
 }
 
 // Conditions.
@@ -338,7 +341,7 @@ priv fn CheckerPtr.note_jumping_branch(c: check.CheckerPtr, mut w: CheckedWhen, 
     let variable = w.subject.sym
     let condition = check.condition_at(found.branch, 0)
     if variable.is_nil() || !w.subject.recv.is_nil() || check.is_var(variable) || !condition.get().is_type || !c.is_disjoint_branch(w.x, found.branch) { return }
-    w.excluded.push(condition.get().target.class)
+    w.excluded.push(condition.get().target)
 }
 
 priv fn CheckerPtr.check_condition(c: check.CheckerPtr, mut w: CheckedWhen, mut found: BranchConditions, condition: syntax.WhenCondPtr) needs { arena.Memory } {
@@ -591,7 +594,15 @@ priv fn CheckerPtr.narrow_by_several(c: check.CheckerPtr, w: CheckedWhen, mut fo
             narrow.only_not = false
         }
     }
-    if c.sealed_others(here, found.branch) is .Some(others) { narrow.not = .Some(arena.Ref.new(check.Coverage { null: true, classes: others })) }
+    if c.sealed_others(here, found.branch) is .Some(others) {
+        let not = check.Coverage { null: found.not_null == found.count, classes: others }
+        // K2 forgets the classes that `is` ruled out before where the conditions meet (see `excluded_on_all`).
+        if c.get().state.r#scope.excluded(narrow.recv, narrow.sym) is .Some(known) {
+            not.merge(known.get())
+            not.types = arena.Row<types.Type> {}
+        }
+        narrow.not = .Some(arena.Ref.new(not))
+    }
     if !narrow.only_not || narrow.not.is_some() { found.if_true = joined_narrows(found.if_true, arena.Row.of([narrow])) }
     if !narrow.only_not { found.if_true = joined_narrows(found.if_true, joined_narrows(c.implied_by(narrow), c.safe_subject_is(w, narrow.t))) }
 }
@@ -698,7 +709,7 @@ priv fn CheckerPtr.check_guard(c: check.CheckerPtr, mut w: CheckedWhen, mut foun
     let evaluated = c.get().state.r#scope.narrows().from(given).duplicate()
     let end = c.end_of_right_side(guard)
     check.CheckerPtr.pop(c)
-    found.if_true = c.narrows_after(arena.Row.of([guard]), found.if_true)
+    found.if_true = c.known_at_end(end, guard, found.if_true)
     w.later = c.narrows_with_or_without(before, evaluated)
     c.add_narrows(evaluated)
     if has_subject && found.count == 1 {
@@ -767,7 +778,7 @@ priv fn CheckerPtr.join_branch(c: check.CheckerPtr, mut w: CheckedWhen, body: sy
 /// Adds the values that the subject is known not to be to what the branches cover: `E.A` after `if (e == E.A) return`. Also those that a value that it holds the value of is
 /// known not to be (see `alias`), as in K2: those of `x` in `if (x == E.A) return; val y = x; when (y)`.
 priv fn CheckerPtr.cover_known(c: check.CheckerPtr, mut w: CheckedWhen) needs { arena.Memory } {
-    let subject = w.subject
+    let subject = w.asked
     let variable = if subject.recv.is_nil() { subject.sym } else { subject.recv }
     let is_untouched = !variable.is_nil() && c.var_untouched(variable)
     if c.get().state.r#scope.excluded(subject.recv, subject.sym) is .Some(known) && (variable.is_nil() || is_untouched) { w.coverage.merge(known.get()) }

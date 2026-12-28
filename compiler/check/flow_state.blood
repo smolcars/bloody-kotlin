@@ -11,8 +11,11 @@ fn without_cast(key: check.FlowKey) -> types.Type needs { arena.Memory } { if ke
 
 fn CheckerPtr.add_narrow(c: check.CheckerPtr, narrow: check.Narrow) needs { arena.Memory } { c.get().state.r#scope.set_narrows(c.get().state.r#scope.narrows().with(narrow)) }
 
+/// What is known in the current scope.
+pub fn CheckerPtr.flow_state(c: check.CheckerPtr) -> check.FlowState needs { arena.Memory } { check.FlowState { casts: c.casts_here(), excluded: c.get().state.r#scope.exclusions() } }
+
 /// The smart casts in the current scope.
-pub fn CheckerPtr.flow_state(c: check.CheckerPtr) -> arena.Table<check.FlowKey, types.Type> needs { arena.Memory } {
+priv fn CheckerPtr.casts_here(c: check.CheckerPtr) -> arena.Table<check.FlowKey, types.Type> needs { arena.Memory } {
     let state = arena.Table.new<check.FlowKey, types.Type>()
     let scope = c.get().state.r#scope
     while !scope.is_nil() {
@@ -86,13 +89,23 @@ fn CheckerPtr.leave_optional(c: check.CheckerPtr, code: OptionalCode, does_jump:
     c.merge(exits)
 }
 
+/// Ends the current scope, which the source doesn't have. What has become known in it since it had `start` smart casts still holds.
+fn CheckerPtr.pop_keeping(c: check.CheckerPtr, start: i64) needs { arena.Memory } {
+    let found = c.get().state.r#scope.narrows().from(start).duplicate()
+    check.CheckerPtr.pop(c)
+    c.add_narrows(found)
+}
+
 /// Whether the block has ended and the code after it is reached.
-fn BranchExit.does_complete(exit: check.BranchExit) -> bool { !exit.jumped && !exit.state.is_nil() }
+fn BranchExit.does_complete(exit: check.BranchExit) -> bool { !exit.jumped && exit.state.is_reached() }
+
+/// Whether the code gets there.
+fn FlowState.is_reached(state: check.FlowState) -> bool { !state.casts.is_nil() }
 
 /// Adds the smart casts that hold after those of `exits` that don't jump, where they meet, for the rest of the current scope. If all jump, the code after is unreachable.
 pub fn CheckerPtr.merge(c: check.CheckerPtr, exits: arena.Row<arena.Ref<check.BranchExit>>) needs { arena.Memory } {
     let reached: Vec<check.BranchExit> = []
-    let states = arena.Row<arena.Table<check.FlowKey, types.Type>> {}
+    let states = arena.Row<check.FlowState> {}
     for end in exits.view() {
         let exit = end.get()
         if !exit.does_complete() { continue }
@@ -105,12 +118,37 @@ pub fn CheckerPtr.merge(c: check.CheckerPtr, exits: arena.Row<arena.Ref<check.Br
     c.merge_aliases(reached)
 }
 
-/// What holds where the paths that end in `states` meet, to add to the current scope: the one before they split, or one whose smart casts all of them have. What every path narrows has the
-/// common type, and a `var` that one assigns its declared one if they have none.
-pub fn CheckerPtr.join_flows(c: check.CheckerPtr, states: arena.Row<arena.Table<check.FlowKey, types.Type>>) -> arena.Row<check.Narrow> needs { arena.Memory } {
+/// Records what the values aren't where paths meet that end in `states`: after `if (c) e++`, an `e` may be the `E.X` that `if (e == E.X) return` had ruled out before.
+fn CheckerPtr.join_exclusions(c: check.CheckerPtr, states: arena.Row<check.FlowState>) needs { arena.Memory } { c.add_narrows(c.joined_exclusions(states)) }
+
+priv fn CheckerPtr.joined_exclusions(c: check.CheckerPtr, states: arena.Row<check.FlowState>) -> arena.Row<check.Narrow> needs { arena.Memory } {
     let found = arena.Row<check.Narrow> {}
-    if states.len() == 0 { return found }
-    let walk = states.at(0).walk()
+    let before = c.get().state.r#scope.exclusions()
+    let first = states.at(0)
+    let keys = before.keys()
+    for key in first.excluded.keys().view() { if !before.has(key) { keys.push(key) } }
+    for key in keys.view() {
+        let has_same_type = !states.any_match({ state => !types.Type.same(state.type_of(key), first.type_of(key)) })
+        let not = excluded_on_all([state.excluded.find(key) for state in states.view()], has_same_type, states.any_match({ state => types.may_be_null(state.type_of(key)) }))
+        if not != before.find(key) { found.push(check.Narrow { recv: key.recv, sym: key.sym, t: key.sym.get().type, not: not, only_not: true, is_reassigned: true }) }
+    }
+    found
+}
+
+priv fn FlowState.type_of(state: check.FlowState, key: check.FlowKey) -> types.Type needs { arena.Memory } { if state.casts.find(key) is .Some(t) && !is_dropped_cast(t) { t } else { key.sym.get().type } }
+
+/// What is known in the current scope, or nothing if no value there is known not to be another: all that `join_exclusions` needs.
+fn CheckerPtr.state_with_exclusions(c: check.CheckerPtr) -> check.FlowState needs { arena.Memory } {
+    let excluded = c.get().state.r#scope.exclusions()
+    if excluded.is_nil() { check.FlowState {} } else { check.FlowState { casts: c.casts_here(), excluded: excluded } }
+}
+
+/// What holds where the paths that end in `states` meet, to add to the current scope: the one before they split, or one whose smart casts all of them have. What every path narrows has the
+/// common type, and a `var` that one assigns its declared one if they have none. A value isn't what all of them rule out.
+pub fn CheckerPtr.join_flows(c: check.CheckerPtr, states: arena.Row<check.FlowState>) -> arena.Row<check.Narrow> needs { arena.Memory } {
+    if states.len() == 0 { return arena.Row<check.Narrow> {} }
+    let found = c.joined_exclusions(states)
+    let walk = states.at(0).casts.walk()
     while walk.next() is .Some((key, value)) {
         if !key.sym.is_nil() && c.joined_type(key, value, states.from(1)) is .Some(t) { found.push(check.Narrow { recv: key.recv, sym: key.sym, t: t }) }
     }
@@ -120,18 +158,18 @@ pub fn CheckerPtr.join_flows(c: check.CheckerPtr, states: arena.Row<arena.Table<
 }
 
 /// The type of the value of `key`, a `first` on one path, where that meets those that end in `others`. None if it's the one that it has here, or there is none.
-priv fn CheckerPtr.joined_type(c: check.CheckerPtr, key: check.FlowKey, first: types.Type, others: arena.Row<arena.Table<check.FlowKey, types.Type>>) -> Option<types.Type> needs { arena.Memory } {
+priv fn CheckerPtr.joined_type(c: check.CheckerPtr, key: check.FlowKey, first: types.Type, others: arena.Row<check.FlowState>) -> Option<types.Type> needs { arena.Memory } {
     let is_var = key.recv.is_nil() && check.is_var(key.sym)
     let now = c.get().state.r#scope.narrowed_member(key.recv, key.sym, types.INVALID_TYPE)
     if !is_var {
-        if others.any_match({ other => !other.has(key) }) { return .None }
+        if others.any_match({ other => !other.casts.has(key) }) { return .None }
         // Where a path dropped the smart casts of a property, none is left.
-        if is_dropped_cast(first) || others.any_match({ other => is_dropped_cast(other.get(key)) }) { return if now.kind == .Invalid { .None } else { .Some(DROPPED) } }
+        if is_dropped_cast(first) || others.any_match({ other => is_dropped_cast(other.casts.get(key)) }) { return if now.kind == .Invalid { .None } else { .Some(DROPPED) } }
     }
     let declared = key.sym.get().type
     let t = first
     for i in 0..others.len() {
-        let other = others.at(i).find(key) ?? declared
+        let other = others.at(i).casts.find(key) ?? declared
         if types.Type.same(t, other) { continue }
         let (common, has_common) = c.join(t, other)
         t = if has_common { common } else { types.INVALID_TYPE }
@@ -145,7 +183,7 @@ priv fn CheckerPtr.joined_type(c: check.CheckerPtr, key: check.FlowKey, first: t
         if t.kind == .Invalid { return .None }
     } else if t.kind == .Invalid || !c.subtype(t, now) {
         // Only a property of a `var`, which a path may have assigned, can have a wider type after the paths than before.
-        if !check.is_var(c.root_of(key)) { return .None }
+        if !check.is_var(c.variable_of(key)) { return .None }
         if t.kind == .Invalid { t = DROPPED }
     }
     if types.Type.same(t, now) { .None } else { .Some(t) }
@@ -160,7 +198,7 @@ priv fn name_of_narrowed(n: check.Narrow) -> arena.Bytes needs { arena.Memory } 
 pub fn CheckerPtr.reset(c: check.CheckerPtr, variables: arena.Row<types.VarSymPtr>) needs { arena.Memory } {
     for i in 0..variables.len() {
         let v = variables.at(i)
-        c.add_narrow(check.Narrow { sym: v, t: v.get().type, unstable: c.get().state.r#scope.narrowed_unstable(v) })
+        c.add_narrow(check.Narrow { sym: v, t: v.get().type, is_reassigned: true, unstable: c.get().state.r#scope.narrowed_unstable(v) })
         c.drop_members(v)
         c.unalias(v)
     }
@@ -172,7 +210,7 @@ pub fn CheckerPtr.reset_unstable(c: check.CheckerPtr, variables: arena.Row<types
     for i in 0..variables.len() {
         let v = variables.at(i)
         let cast = before.find(v)
-        c.add_narrow(check.Narrow { sym: v, t: v.get().type, unstable: if cast is .Some(was) && !types.Type.same(was, v.get().type) { was } else { c.get().state.r#scope.narrowed_unstable(v) } })
+        c.add_narrow(check.Narrow { sym: v, t: v.get().type, is_reassigned: true, unstable: if cast is .Some(was) && !types.Type.same(was, v.get().type) { was } else { c.get().state.r#scope.narrowed_unstable(v) } })
         c.drop_members(v)
         c.unalias(v)
     }

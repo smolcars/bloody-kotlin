@@ -12,7 +12,7 @@ pub fn CheckerPtr.bool_equality(c: check.CheckerPtr, x: syntax.BinaryPtr) -> (ar
     let is_equal = x.get().op == syntax.EQ || x.get().op == syntax.EQ_EQ_EQ
     let (if_true, if_false) = c.narrowing(condition)
     if t.is_nullable {
-        let if_equal = joined_narrows(if wanted { if_true } else { if_false }, c.narrows_after(arena.Row.of([condition]), c.equal_non_null(condition, true)))
+        let if_equal = joined_narrows(if wanted { if_true } else { if_false }, c.without_assigned(c.equal_non_null(condition, true), condition))
         return if is_equal { (if_equal, none, true) } else { (none, if_equal, true) }
     }
     if wanted == is_equal { (if_true, if_false, true) } else { (if_false, if_true, true) }
@@ -26,7 +26,7 @@ pub fn CheckerPtr.either_narrows(c: check.CheckerPtr, first: arena.Row<check.Nar
         let n = first.at(i)
         if n.only_not {
             let others = excluded_by(second, n)
-            let not = both_cover(n.not, if others.is_none() { excluded_by(context, n) } else { others })
+            let not = excluded_on_either(n.not, if others.is_some() { others } else { excluded_by(context, n) }, narrowed_by(second, n) is .None, types.may_be_null(n.t))
             if not.is_some() { found.push(check.Narrow { recv: n.recv, sym: n.sym, t: n.t, not: not, only_not: true }) }
             continue
         }
@@ -35,7 +35,7 @@ pub fn CheckerPtr.either_narrows(c: check.CheckerPtr, first: arena.Row<check.Nar
         let on_other_way = if is_in_second { in_second } else { narrowed_by(context, n) }
         let .Some(t) = on_other_way else { continue }
         // What it isn't on both ways: C after `a is A || a is B` for a sealed class of A, B and C
-        let not = both_cover(n.not, excluded_by(if is_in_second { second } else { context }, n))
+        let not = excluded_on_either(n.not, excluded_by(if is_in_second { second } else { context }, n), types.Type.same(n.t, t), types.may_be_null(n.t) || types.may_be_null(t))
         let now = c.get().state.r#scope.narrowed_member(n.recv, n.sym, if n.recv.is_nil() { n.sym.get().type } else { types.INVALID_TYPE })
         if c.type_on_both_ways(n.t, t) is .Some(common) && c.says_more_than(common, now) {
             found.push(check.Narrow { recv: n.recv, sym: n.sym, t: common, not: not })
@@ -76,7 +76,7 @@ pub fn CheckerPtr.elvis_narrowing(c: check.CheckerPtr, x: syntax.BinaryPtr) -> (
     let .BoolLit(otherwise) = syntax.node(x.get().y) else { return (none, none) }
     let (if_true, if_false) = c.narrowing(x.get().x)
     let not_null = c.equal_non_null(x.get().x, true)
-    let narrows = c.narrows_after(arena.Row.of([x.get().x]), joined_narrows(if otherwise.get().val { if_false } else { if_true }, not_null))
+    let narrows = c.without_assigned(joined_narrows(if otherwise.get().val { if_false } else { if_true }, not_null), x.get().x)
     if otherwise.get().val { (none, narrows) } else { (narrows, none) }
 }
 
@@ -89,12 +89,18 @@ pub fn CheckerPtr.stable_conds(c: check.CheckerPtr, narrows: arena.Row<check.Nar
 priv fn is_of_var(n: check.Narrow) -> bool needs { arena.Memory } { n.recv.is_nil() && check.is_var(n.sym) }
 
 /// The smart casts of the casts, the `x!!` and the calls that evaluating `x` always runs.
-pub fn CheckerPtr.ran_narrows(c: check.CheckerPtr, x: syntax.Node) -> arena.Row<check.Narrow> needs { arena.Memory } { joined_narrows(c.asserted(x), c.narrows_of_casts_and_calls(x)) }
+pub fn CheckerPtr.ran_narrows(c: check.CheckerPtr, x: syntax.Node) -> arena.Row<check.Narrow> needs { arena.Memory } { joined_narrows(c.asserted(x), c.narrows_of_casts(x, true)) }
 
-priv fn CheckerPtr.narrows_of_casts_and_calls(c: check.CheckerPtr, x: syntax.Node) -> arena.Row<check.Narrow> needs { arena.Memory } {
+/// The smart casts of the casts that evaluating `x` always runs, and of the calls if `with_calls`, but for those that a later part of it ends.
+fn CheckerPtr.narrows_of_casts(c: check.CheckerPtr, x: syntax.Node, with_calls: bool) -> arena.Row<check.Narrow> needs { arena.Memory } {
     let found = arena.Row<check.Narrow> {}
-    check.always_casts(x, { cast => if c.cast_narrow(cast) is .Some(narrow) { found.push(narrow) } })
-    check.always_evaluated(x, { _ => {} }, { call => found.push_all(c.return_narrows(call)) })
+    check.always_evaluated(x, { part =>
+        match part {
+            .Cast(cast) => if c.cast_narrow(cast) is .Some(narrow) { found.push(narrow) }
+            .Call(call) => if with_calls { found.push_all(c.return_narrows(call)) }
+            .Next(next) => { found = c.without_assigned(found, next) }
+        }
+    })
     found
 }
 
@@ -104,6 +110,7 @@ pub fn CheckerPtr.safe_arg_casts(c: check.CheckerPtr, x: syntax.Node) -> arena.R
     if syntax.node(x) is .Call(call) {
         for i in 0..call.get().args.len() {
             let argument = call.get().args.at(i)
+            found = c.without_assigned(found, argument)
             if !(syntax.node(argument) is .Lambda(_)) { found = joined_narrows(found, c.ran_narrows(argument)) }
         }
     }
@@ -117,18 +124,23 @@ pub fn CheckerPtr.super_arg_narrows(c: check.CheckerPtr, x: syntax.ObjectExprPtr
     for i in 0..x.get().decl.get().supers.len() {
         let call = x.get().decl.get().supers.at(i).get().call
         if call.is_nil() { continue }
-        for j in 0..call.get().args.len() { if !(syntax.node(call.get().args.at(j)) is .Lambda(_)) { found = joined_narrows(found, c.ran_narrows(call.get().args.at(j))) } }
+        for argument in call.get().args.view() { found = if syntax.node(argument) is .Lambda(_) { c.without_assigned(found, argument) } else { c.known_after(found, argument) } }
     }
     for i in 0..x.get().decl.get().members.len() {
         match syntax.node(x.get().decl.get().members.at(i)) {
-            .PropDecl(property) => if !property.get().init.is_nil() { found = joined_narrows(found, c.ran_narrows(property.get().init)) }
+            .PropDecl(property) => if !property.get().init.is_nil() { found = c.known_after(found, property.get().init) }
             .InitBlock(block) => {
-                for j in 0..block.get().body.get().stmts.len() { if syntax.node(block.get().body.get().stmts.at(j)) is .ExprStmt(s) { found = joined_narrows(found, c.ran_narrows(s.get().x)) } }
+                for statement in block.get().body.get().stmts.view() { found = if syntax.node(statement) is .ExprStmt(s) { c.known_after(found, s.get().x) } else { c.without_assigned(found, statement) } }
             }
             _ => {}
         }
     }
     found
+}
+
+/// `known` once `x` has run, which adds what its casts and `x!!` say and ends what is known of the variables that it assigns.
+priv fn CheckerPtr.known_after(c: check.CheckerPtr, known: arena.Row<check.Narrow>, x: syntax.Node) -> arena.Row<check.Narrow> needs { arena.Memory } {
+    c.without_assigned(joined_narrows(known, c.ran_narrows(x)), x)
 }
 
 /// The smart cast that the cast `x` not being null says, of `(a as T)!!` or `(a as? T)!!`: `a` is a T and not null. Of another `x`, `a?.b` or `a?.f()`, those of `a` and of `a.b`.
@@ -157,13 +169,21 @@ pub fn CheckerPtr.not_null_of(c: check.CheckerPtr, x: syntax.Node) -> arena.Row<
     arena.Row.of([if key.t.kind == .Invalid { check.Narrow { t: check.ERROR_NOT_NULL, ..key } } else { as_not_null(key) }])
 }
 
+/// Drops the smart casts that code that always jumps, as the right side of `?: return`, added to the scope's from index `start` on.
+fn CheckerPtr.never_goes_on(c: check.CheckerPtr, start: i64) needs { arena.Memory } {
+    let narrows = c.get().state.r#scope.narrows()
+    if start < narrows.len() { c.get().state.r#scope.set_narrows(narrows.clipped_part(0, start)) }
+}
+
 /// Undoes the smart casts that code that may not run, as the right side of `?:`, added to the scope's from index `start` on. Casts are dropped, unless `otherwise`, those where it doesn't
-/// run, has them too, as in `x ?: x!!`. The values that it assigns lose theirs.
+/// run, has them too, as in `x ?: x!!`. The values that it assigns lose theirs, and what values are known not to be stays as far as both ways rule it out.
 pub fn CheckerPtr.may_not_run(c: check.CheckerPtr, start: i64, otherwise: arena.Row<check.Narrow>) needs { arena.Memory } {
     let narrows = c.get().state.r#scope.narrows()
     if start >= narrows.len() { return }
     let added = narrows.from(start).duplicate()
+    let ran = c.state_with_exclusions()
     c.get().state.r#scope.set_narrows(narrows.sub(0, start))
+    let skipped = c.state_with_exclusions()
     for i in 0..added.len() {
         let n = added.at(i)
         if n.only_not { continue }
@@ -171,12 +191,13 @@ pub fn CheckerPtr.may_not_run(c: check.CheckerPtr, start: i64, otherwise: arena.
         let before = c.get().state.r#scope.narrowed_member(n.recv, n.sym, without)
         // What it isn't may not hold either.
         if is_dropped_cast(n.t) || !is_dropped_cast(before) && !types.Type.same(n.t, before) && !c.subtype(n.t, before) {
-            c.add_narrow(check.Narrow { t: without, not: .None, ..n })
+            c.add_narrow(check.Narrow { t: without, not: .None, is_reassigned: false, ..n })
         } else if narrowed_by(otherwise, n) is .Some(other) {
             // Both ways: the wider one of the two
-            if c.subtype(n.t, other) { c.add_narrow(check.Narrow { t: other, not: .None, ..n }) } else if c.subtype(other, n.t) { c.add_narrow(check.Narrow { not: .None, ..n }) }
+            if c.subtype(n.t, other) { c.add_narrow(check.Narrow { t: other, not: .None, is_reassigned: false, ..n }) } else if c.subtype(other, n.t) { c.add_narrow(check.Narrow { not: .None, is_reassigned: false, ..n }) }
         }
     }
+    c.join_exclusions(arena.Row.of([skipped, ran]))
 }
 
 /// Whether `x` is null: the literal, or a value of type `Nothing?`, which has no other.

@@ -1,0 +1,361 @@
+namespace javasrc
+
+/// The packages of the JDK that TestJDK reads.
+priv const JDK_PACKAGES: [str; 6] = [
+    "java.base/java/util/", "java.base/java/time/", "java.base/java/io/", "java.sql/", "java.net.http/", "java.xml/",
+]
+
+/// Reads the declarations of some of the JDK's packages from its sources,
+/// lib/src.zip, and compares each public class with its class file:
+/// supertypes, signatures, access and the public and protected members, with
+/// their constant values.
+test "the public classes of the JDK's sources are as in its class files" {
+    provide { std.Unsafe, rt.C } {
+        let t = rt.boot([], gen.STATIC_BYTES)
+        provide { rt.Thread.Live(t) } {
+            gen.load_data()
+            gen.init_packages()
+            let (jdk, missing) = classpath.FindJDK()
+            if !missing.is_nil() { complain("no JDK") }
+            let archive_path = rt.paths.host().join([jdk, rt.text("lib"), rt.text("src.zip")])
+            let .Ok(zip) = try archive.Archive.open(archive_path.raw()) else {
+                complain("the JDK has no lib/src.zip")
+                return
+            }
+            defer { zip.close() }
+            let set = jdk_sources(zip)
+            let (path, err) = classpath.Open(jdk, rt.Slice<rt.Str> {}, rt.Slice<rt.Str> {})
+            require(err)
+            defer { let _ = path.Close() }
+            set.set_outside(outside_of(path, []))
+            let compared = compare_with_class_files(set, path)
+            if compared < 1000 { complain("compared $compared classes, want over 1000") }
+        }
+    }
+}
+
+priv fn jdk_sources(zip: archive.Archive) -> SetPtr needs { rt.Go } {
+    let files: Vec<FilePtr> = []
+    for entry in zip.directory.entries {
+        let path = rt.Str.copy_bytes(zip.directory.name(entry))
+        let name = path.to_str()
+        if !name.ends_with(".java") || !JDK_PACKAGES.any({ p => name.starts_with(p) }) { continue }
+        let source = zip.read(entry) catch { e => {
+            require(archive.message_of(e))
+            continue
+        } }
+        let (file, err) = Parse(path, rt.Str.copy_bytes(source))
+        if err.is_nil() { files.push(file) } else { require(err) }
+    }
+    NewSet(rt.slice_of<FilePtr>(files))
+}
+
+/// The number of public classes compared.
+priv fn compare_with_class_files(set: SetPtr, path: classpath.PathPtr) -> u64 needs { rt.Go } {
+    let compared = 0u64
+    let names = set.Names()
+    for i in 0i64..names.len() {
+        let (want, missing) = path.Load(names.at(i))
+        if !missing.is_nil() || want.Access() & PUBLIC == 0 { continue }
+        let (got, err) = set.Info(names.at(i))
+        require(err)
+        compared += 1
+        let differences = compare(got, want)
+        if !differences.is_empty() { complain("${names.at(i).to_str()}:\n\t${std.text.join(differences, "\n\t")}") }
+    }
+    compared
+}
+
+/// The differences of two classes that matter to a compiler that calls them.
+priv fn compare(got: classfile.InfoPtr, want: classfile.InfoPtr) -> Vec<str> needs { rt.Go } {
+    let seen = PUBLIC | FINAL | INTERFACE | ABSTRACT | ANNOTATION | ENUM
+    let pairs = [
+        ("super", got.Super().to_str(), want.Super().to_str()),
+        ("interfaces", shown_list(got.Interfaces()), shown_list(want.Interfaces())),
+        ("signature", got.Sig().to_str(), want.Sig().to_str()),
+        ("access", "${got.Access() & seen}", "${want.Access() & seen}"),
+    ]
+    let differences = ["$what $g, want $w" for (what, g, w) in pairs if g != w]
+    compare_members(got.Fields(), want.Fields(), mut differences)
+    compare_members(got.Methods(), want.Methods(), mut differences)
+    differences
+}
+
+priv fn compare_members(got: rt.Slice<classfile.Member>, want: rt.Slice<classfile.Member>, mut differences: Vec<str>) needs { rt.Go } {
+    let (got, want) = (visible(got), visible(want))
+    for (name, member) in want.entries() {
+        match got.get_cloned(name) {
+            .Some(found) => if found != member { differences.push("$name: $found, want $member") }
+            .None => differences.push("$name is missing")
+        }
+    }
+    for name in got.keys() { if !want.contains(name) { differences.push("$name isn't in the class file") } }
+}
+
+/// A synthetic member or a bridge.
+priv const GENERATED: u16 = 0x1040
+
+/// The access flags of members to compare. Java sources don't show the rest.
+priv const COMPARED: u16 = PUBLIC | PROTECTED | STATIC | FINAL | VARARGS | ABSTRACT | ENUM
+
+/// The public and protected members that aren't synthetic or bridges, by name
+/// and descriptor.
+priv fn visible(list: rt.Slice<classfile.Member>) -> Map<str, str> needs { rt.Go } {
+    let seen: Map<str, str> = Map.new()
+    for m in members(list) {
+        if m.Access & (PUBLIC | PROTECTED) == 0 || m.Access & GENERATED != 0 { continue }
+        seen.insert("${m.Name.to_str()}${m.Desc.to_str()}", "${m.Access & COMPARED} ${m.Sig.to_str()} ${shown_constant(m.Constant)}")
+    }
+    seen
+}
+
+test "constant values of fields" {
+    provide { std.Unsafe, rt.C } {
+        let t = rt.boot([], gen.STATIC_BYTES)
+        provide { rt.Thread.Live(t) } {
+            gen.load_data()
+            gen.init_packages()
+            let set = parsed_set([("C.java", CONSTANTS), ("Other.java", """
+                package p;
+                class Other {
+                    static final int BASE = 41;
+                    public static final int INHERITED = 7;
+                }
+                """)])
+            let fields = members(info_of(set, "p/C").Fields())
+            let cases = [
+                ("A", "19"), ("B", "-38"), ("C", "3"), ("D", "42"), ("E", "7"), ("L", "4294967296L"), ("M", "none"), ("BY", "-56"),
+                ("CH", "98"), ("UNI", "55357"), ("OCT", "65"), ("S", "\"x19ctrue4294967296\""), ("T", "\"two\n  lines joined\n\""),
+                ("U", "\"big\""), ("Z", "none"), ("F", "0.75f"), ("NEG", "-1"), ("MIN", "-2147483648"), ("USHR", "15"), ("SH", "-25536"),
+                ("LBITS", "-1L"), ("LMIN", "-9223372036854775808L"), ("CNEG", "65535"), ("CS", "\"B\""), ("NOT", "none"),
+                ("DIV0", "none"), ("CYCLE", "none"), ("CYCLE2", "none"), ("INF", "${std.f64.INFINITY}"),
+            ]
+            for (name, want) in cases {
+                let got = std.text.join([shown_constant(f.Constant) for f in fields if f.Name.to_str() == name], ", ")
+                if got != want { complain("$name = $got, want $want") }
+            }
+            // Long numbers count in full, as in javac and kotlinc.
+            let far = "static final double X = 0x0.${std.text.repeat("0", 24999)}1p100000, Y = 10000000000000001111${std.text.repeat("0", 781)}e-800;"
+            let long = members(info_of(parsed_set([("Far.java", "class Far { $far }")]), "Far").Fields())
+            let got = std.text.join([shown_constant(f.Constant) for f in long], ", ")
+            let want = "${1.0f64}, ${1.0000000000000002f64}"
+            if got != want { complain("Far.X, Far.Y = $got, want $want") }
+        }
+    }
+}
+
+priv const CONSTANTS: str = """
+    package p;
+    import static p.Other.BASE;
+    public class C extends Other {
+        public static final int A = 1 << 4 | 3, B = -A * 2, C = (int) 3.9, D = BASE + 1, E = INHERITED;
+        public static final long L = 0xFFFF_FFFFL + 1, M = Long.MIN_VALUE;
+        public static final byte BY = (byte) 200;
+        public static final int NEG = 0xFFFF_FFFF, MIN = -2147483648, USHR = -8 >>> 28, SH = (short) 40000;
+        public static final long LBITS = 0xFFFF_FFFF_FFFF_FFFFL, LMIN = -9223372036854775808L;
+        public static final char CNEG = (char) -1;
+        public static final String CS = "" + (char) 66;
+        public static final char CH = 'a' + 1, UNI = '\\uD83D', OCT = '\\101';
+        public static final String S = "x" + A + 'c' + true + L, T = \"\"\"
+            two
+              lines\\
+             joined
+            \"\"\", U = A > 10 ? "big" : "small";
+        public static final boolean Z = !(A == 19) || S.length() > 0;
+        public static final float F = 1.5f / 2;
+        public static final double INF = 1.0 / 0.0, NOT = Math.random();
+        public static final int DIV0 = 1 / 0, CYCLE = CYCLE2, CYCLE2 = CYCLE;
+    }
+    """
+
+test "invalid Java has an error" {
+    provide { std.Unsafe, rt.C } {
+        let t = rt.boot([], gen.STATIC_BYTES)
+        provide { rt.Thread.Live(t) } {
+            gen.load_data()
+            gen.init_packages()
+            let cases = [
+                "class A { void f( }",
+                "class A { int x = 1 }",
+                "class A { String s = \"unterminated; }",
+                "class A {",
+            ]
+            for source in cases {
+                let (_, err) = Parse(rt.text("A.java"), rt.Str.of(source))
+                if err.is_nil() { complain("$source: no error") }
+            }
+        }
+    }
+}
+
+/// A file that parses with an error, or ends the test.
+priv fn parsed_in_part(source: str) -> FileView from {} needs { rt.Go } {
+    let (file, err) = Parse(rt.text("A.java"), rt.Str.of(source))
+    if err.is_nil() || file.is_nil() { complain("want the file and an error") }
+    file.view()
+}
+
+/// The names of the top-level classes.
+priv fn class_names(view: FileView) -> str { std.text.join([view.str(view.class(root).name).to_owned() for root in view.roots], " ") }
+
+/// A malformed member is left out, and the rest of its class kept.
+test "a malformed member is left out, and the rest of its class kept" {
+    provide { std.Unsafe, rt.C } {
+        let t = rt.boot([], gen.STATIC_BYTES)
+        provide { rt.Thread.Live(t) } {
+            gen.load_data()
+            gen.init_packages()
+            let view = parsed_in_part("""
+                class A {
+                	Long a = 0;
+                	Long f<T>(T p) { return 0; }
+                	int g( ;
+                	void h() {}
+                	List<Double> last = List<double>()
+                	private String str = "str"
+                	final transient String s1;
+                }
+                interface B {
+                	int c()
+                }
+                """)
+            let names: Vec<str> = []
+            for root in view.roots {
+                let class = view.class(root)
+                names.push(view.str(class.name).to_owned())
+                for f in class.fields.of(view.fields) { names.push(view.str(f.name).to_owned()) }
+                for m in class.methods.of(view.methods) {
+                    names.push(match m.kind {
+                        .Constructor => "<init>"
+                        .Method { name, .. } => view.str(name).to_owned()
+                    })
+                }
+            }
+            if std.text.join(names, " ") != "A a last str s1 h B c" { complain("got ${std.text.join(names, " ")}, want A a last str s1 h B c") }
+        }
+    }
+}
+
+/// A package or import declaration without its ; is kept, as are the classes
+/// after it.
+test "a package or import without its semicolon is kept, as are the classes after it" {
+    provide { std.Unsafe, rt.C } {
+        let t = rt.boot([], gen.STATIC_BYTES)
+        provide { rt.Thread.Live(t) } {
+            gen.load_data()
+            gen.init_packages()
+            let view = parsed_in_part("""
+                package p
+
+                import kotlin.reflect.KClass
+                import java.util.*
+
+                public class A {}
+                public @interface T {}
+                """)
+            if view.str(view.package) != "p" { complain("got package ${view.str(view.package)}") }
+            if view.imports.len() != 2 || !view.imports[1].star { complain("the imports aren't a class and a package") }
+            if class_names(view) != "A T" { complain("got classes ${class_names(view)}") }
+        }
+    }
+}
+
+/// A package declaration without its name, before an import, is the default
+/// package's, as kotlinc's Java parser takes it: the imports and classes after
+/// it are kept.
+test "a package declaration without a name is the default package's, as for kotlinc" {
+    provide { std.Unsafe, rt.C } {
+        let t = rt.boot([], gen.STATIC_BYTES)
+        provide { rt.Thread.Live(t) } {
+            gen.load_data()
+            gen.init_packages()
+            let (file, _) = Parse(rt.text("A.java"), rt.text("package\n\nimport java.util.function.Supplier;\n\npublic class A {}\n"))
+            if file.is_nil() { complain("got no file") }
+            let view = file.view()
+            if view.str(view.package) != "" { complain("got package ${view.str(view.package)}") }
+            if view.imports.len() != 1 { complain("got ${view.imports.len()} imports") }
+            if class_names(view) != "A" { complain("got classes ${class_names(view)}") }
+        }
+    }
+}
+
+/// Checks that a nullability annotation that a star import of its package
+/// names, but that no class on the class path declares, is resolved: kotlinc
+/// reads it all the same.
+test "a nullability annotation from a star import is resolved without its class, as by kotlinc" {
+    provide { std.Unsafe, rt.C } {
+        let t = rt.boot([], gen.STATIC_BYTES)
+        provide { rt.Thread.Live(t) } {
+            gen.load_data()
+            gen.init_packages()
+            let set = parsed_set([("p/K.java", """
+                package p;
+                import org.jetbrains.annotations.*;
+                interface K {
+                	@Nullable String f(@NotNull String a);
+                }
+                """)])
+            let .Some(m) = method_named(info_of(set, "p/K"), "f") else { return complain("no method f") }
+            let (own, params) = (shown_list(m.Annotations), shown_lists(m.ParamAnnotations))
+            // A method lists the unresolved name too.
+            if own != "[LNullable; Lorg/jetbrains/annotations/Nullable;]" || params != "[[Lorg/jetbrains/annotations/NotNull;]]" {
+                complain("got $own $params")
+            }
+        }
+    }
+}
+
+/// Checks that a doc comment's @deprecated tag deprecates a class, a method, a
+/// field and an enum constant, as @Deprecated does, and that the word
+/// elsewhere in a comment doesn't.
+test "a doc comment's @deprecated deprecates, but not the word elsewhere in a comment" {
+    provide { std.Unsafe, rt.C } {
+        let t = rt.boot([], gen.STATIC_BYTES)
+        provide { rt.Thread.Live(t) } {
+            gen.load_data()
+            gen.init_packages()
+            let set = parsed_set([("p/K.java", """
+                package p;
+                /**
+                 * Old.
+                 * @deprecated use New
+                 */
+                public class K {
+                	/** @deprecated */
+                	public void f() {}
+                	/** Not {@code @deprecated}: see @deprecated below. */
+                	public void g() {}
+                	/**/
+                	public void h() {}
+                	/** @deprecated */
+                	public int x;
+                	public enum E { A, /** @deprecated */ B, @Deprecated C }
+                }
+                """)])
+            let class = info_beside(set, "p/K", "java/lang/Deprecated")
+            if class.Deprecated().is_nil() { complain("K: not deprecated") }
+            let entries = info_beside(set, "p/K$$E", "java/lang/Deprecated")
+            let deprecated = [m.Name.to_str() for m in members(class.Fields().push_all(class.Methods()).push_all(entries.Fields())) if !m.Deprecated.is_nil()]
+            if std.text.join(deprecated, " ") != "x f B C" { complain("deprecated: ${std.text.join(deprecated, " ")}, want x f B C") }
+        }
+    }
+}
+
+/// Checks that a.b, where a is both a class without a member type b and a
+/// package with a class b, is the package's class, as K2 resolves it.
+test "a.b is the class b of the package a if the class a has no member b" {
+    provide { std.Unsafe, rt.C } {
+        let t = rt.boot([], gen.STATIC_BYTES)
+        provide { rt.Thread.Live(t) } {
+            gen.load_data()
+            gen.init_packages()
+            let set = parsed_set([
+                ("test/a.java", "package test;\npublic class a {}\n"),
+                ("a/b.java", "package a;\npublic class b {}\n"),
+                ("test/d.java", "package test;\npublic class d { public a.b f() { return null; } }\n"),
+            ])
+            let .Some(m) = method_named(info_of(set, "test/d"), "f") else { return complain("no method f") }
+            if m.Desc.to_str() != "()La/b;" { complain("f's descriptor ${m.Desc.to_str()}, want ()La/b;") }
+        }
+    }
+}

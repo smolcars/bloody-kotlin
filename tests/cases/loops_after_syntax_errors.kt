@@ -24,6 +24,7 @@ fun test() {
 }
 // CASE: with stray tokens
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 fun test(str: String) {
     for ((var index, var value) in str.withIndex()) {}
     for ((a, b x) {}

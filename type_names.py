@@ -18,6 +18,8 @@ KINDS = ["Invalid", "Unit", "Nothing", "Null", "Bool", "Int", "Long", "Double", 
          "TypeParam", "TypeVar"]
 # The numbers that become enums, with the names of their variants.
 ENUMS = {name: ("Kind", name) for name in KINDS}
+ENUMS |= {"Inv": ("Variance", "Invariant"), "Out": ("Variance", "Out"), "In": ("Variance", "In"), "Star": ("Variance", "Star")}
+ENUMS |= {name: ("VariableKind", name) for name in ("Local", "Param", "Global", "Prop", "Static", "BackingField")}
 NUMBER = rf"(?<![\w.])types\.({'|'.join(ENUMS)})\b"
 # Records of a type's letters in other packages: K of @Metadata.
 OTHER = ("compiler/classfile/", "compiler/kmeta/", "compiler/syntax/types.blood", "compiler/gen/", "compiler/metadump/", "compiler/psi/")
@@ -164,6 +166,11 @@ def rewrite(path, text):
         if m.group(2) not in "PX" or m.group(1) in ("Ret_", "T_", "Recv_", "ret_", "want_") or m.group(1) == "Type_" and (m.group(2) == "P" or ours):
             if m.group(1) != "set_":
                 edits.append((m.start(2), m.end(2), FIELDS[m.group(2)]))
+    # An argument's variance.
+    for m in re.finditer(r"\.(V)\b|\bArg \{ (V)(?=: )|\bArg \{ T: [^{}\n]*, (V)(?=: )|(?<=\bArg_)(V)\b|(?<=\bcapt_)(V)\b", code):
+        if not other or path.startswith("compiler/syntax/"):
+            place = next(m.span(n) for n in range(1, 6) if m.group(n))
+            edits.append((*place, "variance"))
     # A letter of a type behind a handle.
     for m in re.finditer(r"\.(set_)?([KNPDFCA])\(", code):
         start = opening(code, m.start())
@@ -220,7 +227,50 @@ pub enum Kind {
 }
 
 """
+ENUMS_OF_SYMBOLS = """
+/// How an argument or a type parameter varies.
+@derive(Copy, Eq, Hash, std.Enum)
+@repr(u8)
+pub enum Variance {
+    Invariant
+    Out
+    In
+    /// The argument `*`, which has no type.
+    Star
+}
+
+/// What declares a variable.
+@derive(Copy, Eq, Hash, std.Enum)
+@repr(u8)
+pub enum VariableKind {
+    /// In the body of a function.
+    Local
+    Param
+    /// A property of a file.
+    Global
+    /// One of a class.
+    Prop
+    /// One of an object or a Java class, in a static field.
+    Static
+    /// `field` in an accessor.
+    BackingField
+}
+"""
 BY_HAND = [
+    ("compiler/types/types.blood", "\n@repr(C)\n@derive(Copy)\npub struct Arg {", ENUMS_OF_SYMBOLS + "\n@repr(C)\n@derive(Copy)\npub struct Arg {"),
+    ("compiler/types/types.blood", "impl rt.Key for Type {", """impl rt.Key for Variance {
+    @inline(always) fn parts(_k: Self) -> u64 { 1 }
+    @inline(always) fn part(k: Self, _i: u64) -> rt.Part { rt.Part.of_bits(k.index()) }
+}
+impl rt.Key for Type {"""),
+    ("compiler/types/arguments.blood", "pub fn declaredVar(c: types.ClassSymPtr, i: i64) -> u8", "pub fn declaredVar(c: types.ClassSymPtr, i: i64) -> types.Variance"),
+    ("compiler/check/kotlin.blood", "pub fn variance(p: i64) -> u8", "pub fn variance(p: i64) -> types.Variance"),
+    ("compiler/check/call.blood", "rt.load<u8>(types.ArgsPtr.List(a.args).addr(i)) != .Invariant", "types.ArgsPtr.Get(a.args, i).variance != .Invariant"),
+    ("compiler/check/subtype.blood", "rt.load<u8>(types.ArgsPtr.List(sup.args).addr(i)) == .Star && (!tp", "types.ArgsPtr.Get(sup.args, i).variance == .Star && (!tp"),
+    ("compiler/check/subtype.blood", "rt.load<u8>(types.ArgsPtr.List(sup.args).addr(i)) == .Star && check", "types.ArgsPtr.Get(sup.args, i).variance == .Star && check"),
+    ("compiler/check/invisible_members.blood", "name: rt.Str, kind: u8)", "name: rt.Str, kind: types.VariableKind)"),
+    ("compiler/codegen/signature_writer.blood", "wildcards: Wildcards, forced: bool) -> u8", "wildcards: Wildcards, forced: bool) -> types.Variance"),
+    ("compiler/lower/types.blood", "    first: u8 = types.Variance.Invariant", "    first: types.Variance = .Invariant"),
     ("compiler/types/kinds.blood", "/// The descriptor of a primitive type, the class", ENUM + "/// The descriptor of a primitive type, the class"),
     ("compiler/types/kinds.blood", "PrimOf(k: u8)", "PrimOf(k: types.Kind)"),
     ("compiler/types/kinds.blood", "IsPrimitiveKind(k: u8) -> bool { types.Kind.Bool <= k && k <= types.Kind.Short }",
@@ -274,6 +324,19 @@ def record(path, text):
         text = text.replace("fn TypePtr.kind(p: TypePtr) -> u8", "fn TypePtr.kind(p: TypePtr) -> types.Kind")
     if path == "compiler/types/const.blood":
         text = variants("", re.sub(rf"(?m)^pub const ({'|'.join(ENUMS)}): u8 = \d+\n", "", text))
+    if path == "compiler/types/types.blood":
+        text = text.replace("    V: u8 = 0,", "    variance: types.Variance = .Invariant,").replace("    Var: u8 = 0,", "    Var: types.Variance = .Invariant,")
+        text = text.replace("rt.Field<types.Arg, u8> = rt.first_field()", "rt.Field<types.Arg, types.Variance> = rt.first_field()")
+        text = text.replace("rt.Field<types.TypeParamSym, u8> = rt.after_field(TypeParamSym_Name)", "rt.Field<types.TypeParamSym, types.Variance> = rt.after_field(TypeParamSym_Name)")
+        text = text.replace("    Kind: u8 = 0,", "    Kind: types.VariableKind = .Local,").replace("VarSym_Kind: rt.Field<types.VarSym, u8>", "VarSym_Kind: rt.Field<types.VarSym, types.VariableKind>")
+        text = re.sub(r"(VarSymPtr\.(?:set_)?Kind\(p: VarSymPtr(?:, v: |\) -> ))u8", r"\1types.VariableKind", text)
+    if path in ("compiler/types/types.blood", "compiler/syntax/types.blood", "compiler/check/types.blood"):
+        text = re.sub(r"(Ptr\.(?:capt_variance|variance|Variance|Var|set_Variance|set_Var)\(p: \w+(?:, v: |\) -> ))u8", r"\1types.Variance", text)
+        text = text.replace("    Variance: u8 = 0,", "    Variance: types.Variance = .Invariant,")
+        text = re.sub(r"(const Type(?:Param|Arg)_Variance: rt\.Field<[\w.]+, )u8>", r"\1types.Variance>", text)
+    if path.startswith("compiler/types/") or path in ("compiler/codegen/signature_writer.blood", "compiler/check/alias.blood", "compiler/check/infer.blood", "compiler/check/subtype.blood"):
+        text = re.sub(r"(?m)^((?:pub |priv )?fn (?:variance_of\(v|Variance_String\(v|[^\n]*?\b(?:variance|side|declared|pos)): )u8", r"\1types.Variance", text)
+        text = re.sub(r"(?m)^((?:pub |priv )?fn [^\n]*?\b(?:variance|side): )u8", r"\1types.Variance", text)
     # An accessor of a kind that a record holds.
     return re.sub(r"(fn \w+Ptr\.\w*kind\(p: \w+\) -> )u8( needs \{ [\w. ]+ \} \{ \w+\.(?:embedded|child)\()", r"\1types.Kind\2", text)
 

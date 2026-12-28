@@ -32,12 +32,33 @@ public class Lists<X extends CharSequence & Comparable<X>, Y> extends Outer<List
 // FILE: lib/p/RawMid.java
 package p;
 public class RawMid extends Outer { public RawMid(Object x) { super(x); } }
+// FILE: lib/p/Table.java
+package p;
+public class Table<K> {
+    public K key;
+    public Table(K key) { this.key = key; }
+    public class View { public K first() { return key; } }
+    public class Cursor {}
+    public class KeyCursor extends Cursor {}
+    public class Two<B> {
+        public B second;
+        public Two(B second) { this.second = second; }
+        public class Deep { public B get() { return second; } }
+    }
+}
+// FILE: lib/p/Two2.java
+package p;
+public class Two2 extends Table<String>.Two<Integer> {
+    public Two2(Table<String> table) { table.super(5); }
+}
 // FILE: lib/p/Kotlin.kt
 package p
 
 open class KOuter<A>(var held: A) {
     inner class In { fun get(): A = held }
     class Beside<B>(val content: B)
+    open inner class Base
+    open inner class Further : Base()
 }
 open class KMid<X>(x: X) : KOuter<X>(x)
 // FILE: q/Sub.java
@@ -95,6 +116,28 @@ public class KSub extends KMid<String> {
     public In read() { return new In(); }
     public static Beside<String> beside() { return new Beside<String>("beside"); }
 }
+// FILE: q/SubTable.java
+package q;
+import p.*;
+public class SubTable extends Table<String> {
+    public SubTable() { super("table"); }
+    // The superclass of KeyCursor is an inner class as well, so its name has a part after the type arguments.
+    public class MyCursor extends KeyCursor { public View view() { return new View(); } }
+}
+// FILE: q/SubTwo.java
+package q;
+import p.*;
+public class SubTwo extends Two2 {
+    public SubTwo() { super(new Table<String>("two")); }
+    public Deep deep() { return new Deep(); }
+}
+// FILE: q/SubFurther.java
+package q;
+import p.*;
+public class SubFurther extends KOuter<String> {
+    public SubFurther() { super("further"); }
+    public class Here extends Further { public In read() { return new In(); } }
+}
 // FILE: q/Names.java
 package q;
 import p.*;
@@ -132,6 +175,11 @@ fun main() {
 
     val kotlin: String = KSub().read().get()
     println("$kotlin ${KSub.beside().content.length}")
+
+    val view: String = SubTable().MyCursor().view().first()
+    val deepest: Int = SubTwo().deep().get() + 1
+    val further: String = SubFurther().Here().read().get()
+    println("$view $deepest $further")
 
     val named: String = Names.sub().get()
     val given: String = Names.mid().get()

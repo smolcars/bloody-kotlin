@@ -312,6 +312,9 @@ that returns one. None has a fix planned yet.
   classes, makes the compiler run out of memory when Kotlin calls one of its
   methods. JetBrains' crashes as well, but only on the call: a type `A` or `A()`
   compiles.
+- Two library classes that extend each other, `X<T> extends Y<T>` and `Y<T>
+  extends X<T>`, and a Java class that extends one of them: the compiler never
+  ends. JetBrains' compiles it. javac can't write such classes in one run.
 
 **Different messages**
 

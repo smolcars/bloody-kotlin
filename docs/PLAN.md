@@ -529,6 +529,14 @@ that returns one. None has a fix planned yet.
 - `x` as an `A` after `try { if (x !is A) return } finally { if (c) { x = f(); if (x !is A) return } }`:
   what the `try` found out ends with an assignment in the `finally` block, even if that checks `x` again.
 - `when (s) { null, is A -> when (s) { null -> 1; is A -> 2 }; else -> 3 }` for a sealed type.
+- `y.v.q()` after `if (y?.v !is Q?) return` and `if (y?.v != null)`, or after `val n = y?.v` and
+  `if (n !is Q) return`: ours keeps what it knows of `y?.v` only if that says that it isn't null.
+  JetBrains' also reads `y?.v` as a `Q?` then, but not as an argument, an operand of `?:` or `!!`,
+  or the value of an `if`, a `when` or a `try`.
+- `x()` and `x.p()` after `if (x !is P) return` and `if (x is Function0<*>)`: the check for a
+  function type ends the smart cast to the interface, and the other way round.
+- `y.p()` after `val b = x is P; val y = x; x = f()` and `if (b)`. `b` still says that `y` is a P.
+- `x.q()` for an `x: Q?` that is known to be `null` after `if (x is P)`, which never runs.
 - `java.lang.Throwable::getMessage` and `java.lang.Throwable("x").getMessage()`. For ours both
   names stand for Kotlin's `Throwable`. `(e as java.lang.Throwable).getMessage()` works.
 - `override fun getMessage(): Int` for a Kotlin interface, in an exception below a Java class

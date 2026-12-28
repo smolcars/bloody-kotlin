@@ -110,7 +110,7 @@ package. CI fails when a package gets more of them, unless others lose as many.
 | --- | --- |
 | `gen/data.blood`, `gen/text.blood` | 7,900 lines of startup data. About 130 package variables point into it by a fixed address. The type table still has a record for each of its 1,631 types, but only half of them have a use. |
 | `gen/call.blood` | 5,400 lines that map numbers to about 1,100 functions: deferred calls, callbacks in structs and slots, and those of the plugins and the libraries |
-| `gen/method.blood` | 41 interface tables with 220 cases. 7 keep `javasrc` independent of the class path. `m_Type` and `m_Pos` have most of the calls. |
+| `gen/method.blood` | 24 interface tables with 83 cases. 7 keep `javasrc` independent of the class path. |
 | `typeid/ids.blood` | 225 type numbers, all in use |
 
 1. [x] Name the `anon` structs after what they hold.
@@ -128,8 +128,15 @@ package. CI fails when a package gets more of them, unless others lose as many.
      function that called itself through a slot is a plain function that takes
      what it uses.
    - [ ] The callbacks that a struct or a slot keeps
-4. [ ] Replace `m_Type` and `m_Pos` with a match on the kind of node, as part of
-   native nodes in `syntax`, after the switch to one parser.
+4. [ ] Native nodes: a tree holds `syntax.Node` values, not `rt.Iface` with a type number.
+   - [x] `node(x).Type()`, `.Pos()` and `.set_Type(t)` match on the kind of node, in
+     [expression.blood](../compiler/syntax/expression.blood). `m_Type`, `m_Pos` and `m_SetType` are gone.
+   - [x] `as_node()`, `narrow()`, `expect()` and `syntax.node(x)` are all that reads or writes a node's type number,
+     except where trees are copied by reflection.
+   - [x] `syntax.Node`, a type for nodes, in the trees, the tables and all packages. It is still laid out as `rt.Iface`,
+     because reflection copies and walks trees. `Node.of(x)` and `.any()` go from one to the other.
+   - [ ] Copy and walk trees by the kind of node, without reflection.
+   - [ ] The enum itself, 8 bytes, replaces it. The type numbers of nodes go.
 5. [ ] Turn the package variables into Blood constants. That removes the
    startup data. The heap's layout depends on it.
    - [x] The checker's name tables. `pclaRefs` goes with the code that uses it.

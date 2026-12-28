@@ -19,10 +19,9 @@ import sys
 import tempfile
 import time
 
-from apps.artifacts import COMPILER, ROOT, digest, git, verified_origin, workspace
+from apps.artifacts import COMPILER, ROOT, digest, git, test_environment, verified_origin, workspace
 from compare_kotlin import BASELINE, REPORTS, compare_reports, pinned_inputs, run_suite
 from compare_outputs import destination, read_tree, text
-from compare_packages import test_environment
 from compare_programs import CHECKS, PROGRAMS
 
 TOOLS = Path(__file__).resolve().parent

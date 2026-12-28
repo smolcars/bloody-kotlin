@@ -38,6 +38,53 @@ inline fun suspending(flag: Boolean, crossinline b: () -> Int): S {
     }
     return o
 }
+// What a local function declares is copied with the object too.
+inline fun reference(flag: Boolean, crossinline b: () -> Int): S {
+    val o = object : S { override fun go() = b() }
+    if (flag) return object : S {
+        override fun go(): Int {
+            fun read(n: Int = { o.go() }()): Int {
+                val f = o::go
+                return f() + n
+            }
+            return read()
+        }
+    }
+    return o
+}
+inline fun serializable(flag: Boolean, crossinline b: () -> Int): S {
+    val o = object : S { override fun go() = b() }
+    if (flag) return object : S {
+        override fun go(): Int {
+            fun read(): Int {
+                val f = @kotlin.jvm.JvmSerializableLambda { 42 }
+                return if (f.javaClass.enclosingClass == this.javaClass) o.go() else -1
+            }
+            return read()
+        }
+    }
+    return o
+}
+var saved: Continuation<Int>? = null
+suspend fun hold(): Int = suspendCoroutine { saved = it }
+inline fun resuming(flag: Boolean, crossinline b: () -> Int): S {
+    val o = object : S { override fun go() = b() }
+    if (flag) return object : S {
+        override fun go(): Int {
+            suspend fun read(n: Int): Int {
+                suspend fun inner() = hold() + o.go()
+                return inner() + n
+            }
+            var r = 0
+            val f: suspend () -> Unit = { r = read(1000) }
+            f.startCoroutine(Continuation(EmptyCoroutineContext) { it.getOrThrow() })
+            saved!!.resume(1)
+            return r
+        }
+    }
+    return o
+}
+fun original(b: () -> Int) = "${reference(true, b).go()} ${serializable(true, b).go()} ${resuming(true, b).go()}"
 // Each call has classes of its own.
 fun show(x: S, y: S) = println("${x.javaClass == y.javaClass} ${x.go()} ${y.go()}")
 fun main() {
@@ -45,7 +92,10 @@ fun main() {
         show(twoClasses(flag) { 1 }, twoClasses(flag) { 2 })
         show(localFun(flag) { 1 }, localFun(flag) { 2 })
         show(suspending(flag) { 1 }, suspending(flag) { 2 })
+        show(reference(flag) { 1 }, reference(flag) { 2 })
+        show(resuming(flag) { 1 }, resuming(flag) { 2 })
     }
+    println(original { 123 })
     println(chain { it + 100 }.go(7)); println(chain { it + 200 }.go(7))
     println(fromObject { it + 100 }.go(7)); println(nests { it + 100 }.go(7))
 }

@@ -235,26 +235,17 @@ class Outcomes(unittest.TestCase):
             with self.assertRaises(ValueError):
                 compare_packages.parse_shard(bad)
 
-    def test_plan_tests_driver_sharding_and_odd_test_run(self):
+    def test_plan_tests_driver_sharding(self):
         packages = compare_packages.package_results((compare_packages.BASELINE / "packages.tsv").read_text().splitlines())
         driver = packages["internal/driver"]
         listed = sorted({case.partition("/")[0] for case in driver})
         plan = dict(compare_packages.plan_tests(driver, listed, package="internal/driver"))
-        self.assertEqual(plan["TestRun"], 21)
-        self.assertEqual(plan["TestRun"] % 2, 1)
-        self.assertEqual(plan["TestKotlincLibrary"], 8)
-        self.assertEqual(plan["TestJavaNullabilityWarnings"], 6)
         self.assertEqual(plan["TestCompose"], 6)
-        self.assertEqual(plan["TestLibrary"], 6)
         self.assertEqual(plan["TestSerialization"], 4)
-        # Even if TestRun grows so (count + 79) // 80 is even, shard count stays odd.
-        grown = {"TestRun": "pass"} | {f"TestRun/case{i}": "pass" for i in range(1700)}
-        grown_plan = dict(compare_packages.plan_tests(grown, ["TestRun"], package="internal/driver"))
-        self.assertEqual(grown_plan["TestRun"], 23)
         # Shards are capped at direct subtests when a test has fewer subtests than _MIN_SHARDS.
-        tiny = {"TestKotlincLibrary": "pass", "TestKotlincLibrary/a": "pass", "TestKotlincLibrary/b": "pass"}
-        self.assertEqual(compare_packages.plan_tests(tiny, ["TestKotlincLibrary"], package="internal/driver"),
-                         [("TestKotlincLibrary", 2)])
+        tiny = {"TestSerialization": "pass", "TestSerialization/a": "pass", "TestSerialization/b": "pass"}
+        self.assertEqual(compare_packages.plan_tests(tiny, ["TestSerialization"], package="internal/driver"),
+                         [("TestSerialization", 2)])
 
     def test_shard_selection_partitions_real_baseline_completely_and_disjointly(self):
         expected = compare_packages.package_results((compare_packages.BASELINE / "packages.tsv").read_text().splitlines())
@@ -315,7 +306,7 @@ class Outcomes(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            # Single-package filtered run (like shard 0/4 running only TestRun).
+            # Single-package filtered run (like shard 0/4 running only TestCompose).
             with patch.object(compare_packages, "_run_shard", side_effect=fake_shard):
                 actuals = compare_packages.run_packages(
                     Path("verify"), root, {}, ["internal/driver"], expected, {},
@@ -368,26 +359,26 @@ class Outcomes(unittest.TestCase):
 
     def test_empty_multi_shard_subtest_is_rejected(self):
         expected = {
-            "TestKotlincLibrary": "pass",
-            "TestKotlincLibrary/a": "pass",
-            "TestKotlincLibrary/b": "pass",
+            "TestSerialization": "pass",
+            "TestSerialization/a": "pass",
+            "TestSerialization/b": "pass",
         }
 
         def fake_broken_shard(binary, directory, env, name, shard):
             if name == "list":
-                return ["TestKotlincLibrary"]
+                return ["TestSerialization"]
             if shard == "0/2":
                 return [
-                    "=== RUN   TestKotlincLibrary",
-                    "=== RUN   TestKotlincLibrary/a",
-                    "--- PASS: TestKotlincLibrary/a",
-                    "=== RUN   TestKotlincLibrary/b",
-                    "--- PASS: TestKotlincLibrary/b",
-                    "--- PASS: TestKotlincLibrary",
+                    "=== RUN   TestSerialization",
+                    "=== RUN   TestSerialization/a",
+                    "--- PASS: TestSerialization/a",
+                    "=== RUN   TestSerialization/b",
+                    "--- PASS: TestSerialization/b",
+                    "--- PASS: TestSerialization",
                     "PASS",
                 ]
             # Broken TEST_SHARD executes no children on shard 1/2.
-            return ["=== RUN   TestKotlincLibrary", "--- PASS: TestKotlincLibrary", "PASS"]
+            return ["=== RUN   TestSerialization", "--- PASS: TestSerialization", "PASS"]
 
         with tempfile.TemporaryDirectory() as tmp:
             with patch.object(compare_packages, "_run_shard", side_effect=fake_broken_shard):

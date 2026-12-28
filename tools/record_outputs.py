@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run the test programs with a build of our compiler and record everything that it writes.
 
-The programs are tests/cases, those of compare_generated.py and JetBrains' two suites. Each suite
+The programs are tests/cases, those of compare_programs.py and compare_generated.py, and JetBrains' two suites. Each suite
 passes or fails as it does without a record. The record in FOLDER has the exit code, the messages and
 the class files of every compile. Compare two of them with tools/compare_records.py.
 
@@ -23,22 +23,26 @@ from apps.artifacts import COMPILER, ROOT, digest, git, verified_origin, workspa
 from compare_kotlin import BASELINE, REPORTS, compare_reports, pinned_inputs, run_suite
 from compare_outputs import destination, read_tree, text
 from compare_packages import test_environment
+from compare_programs import CHECKS, PROGRAMS
 
 TOOLS = Path(__file__).resolve().parent
 # What each tool prints at its end, also when results are wrong. Without it the suite broke.
-ENDS = {"cases": r"\d+ of \d+ cases match$", "generated": r"\d+ programs in .* known ones changed\.$"}
+ENDS = {"cases": r"\d+ of \d+ cases match$", "programs": r"\d+ of \d+ programs are right$",
+        "generated": r"\d+ programs in .* known ones changed\.$"}
 SUITES = (*ENDS, "box", "diagnostics")
 
 
 def format_key(commit):
     """Names, together with the compiler's sources, the programs of a commit's tests and everything in this checkout that decides how they run and are recorded."""
     h = hashlib.sha256()
-    files = [TOOLS / name for name in ("record_outputs.py", "compare_cases.py", "compare_generated.py", "compare_kotlin.py", "kotlin_suites.py", "kotlin_tests.py", "compare_outputs.py",
+    files = [TOOLS / name for name in ("record_outputs.py", "compare_cases.py", "compare_programs.py", "compare_generated.py", "compare_kotlin.py", "kotlin_suites.py",
+                                       "kotlin_tests.py", "compare_outputs.py",
                                        "CaseWorker.java", "inputs.tsv")]
     for file in files:
         h.update(file.name.encode() + b"\0" + hashlib.sha256(file.read_bytes()).digest())
-    for tests in ("tests/cases", "tests/generated/Prelude.kt", "tests/fixtures/bench/conformance"):
-        h.update(git(ROOT, "rev-parse", f"{commit}:{tests}").encode())
+    # An older commit may not have all of them.
+    h.update(git(ROOT, "ls-tree", commit, "tests/cases", "tests/generated/Prelude.kt", "tests/fixtures/bench/conformance", "tests/fixtures/testdata",
+                 "tests/fixtures/checks").encode())
     return h.hexdigest()[:16]
 
 
@@ -57,7 +61,7 @@ class Writer:
         self.data = (folder / f"{name}.bin").open("ab")
 
     def clean(self, value):
-        return without_temporary_names(value, self.tmp)
+        return without_temporary_names(value.replace(f"{ROOT}/", ""), self.tmp)
 
     def write(self, row):
         self.rows.write(json.dumps(row).encode() + b"\n")
@@ -66,7 +70,7 @@ class Writer:
         """Write down which program is compiled, which stays the last word if this process gets killed."""
         sources = [Path(arg) for arg in args if arg.endswith((".kt", ".kts", ".java"))]
         # Everything beside a program's sources belongs to it too, as the library of one of tests/cases.
-        roots = {next((p for p in s.parents if p.name == "src"), s) for s in sources}
+        roots = {next((p for p in s.parents if p.name == "src" or p.parent == CHECKS or p.parent.parent == PROGRAMS), s) for s in sources}
         content = [(self.clean(str(file)), hashlib.sha256(file.read_bytes()).hexdigest())
                    for root in sorted(roots) for file in (sorted(root.rglob("*")) if root.is_dir() else [root]) if file.is_file()]
         program = dict(suite=self.suite, name=self.clean(next(map(str, sources), " ".join(args))).removeprefix("$TMP/").removeprefix("tmp/"),

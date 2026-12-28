@@ -1,4 +1,3 @@
-// WRONG CLASSES: line 55 isn't in the source map
 // LIBRARY: friend
 // An object expression in an internal inline function is copied with its class if it runs a crossinline lambda:
 // what it needs of the classes around it is there for copies in other files, packages and modules.

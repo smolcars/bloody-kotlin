@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the compiler or its test runner directly from the checked-in Blood."""
+"""Build the compiler directly from the checked-in Blood."""
 import argparse
 from contextlib import contextmanager
 import json
@@ -14,7 +14,7 @@ try:
 except ImportError:  # pragma: no cover - Windows fallback
     fcntl = None
 
-from apps.artifacts import (COMPILER, LTO_MODES, ROOT, VERIFIER, digest, fingerprint, inputs,
+from apps.artifacts import (COMPILER, LTO_MODES, ROOT, digest, fingerprint, inputs,
                             isolate, lto_mode, sources, workspace)
 
 
@@ -113,9 +113,7 @@ def _sync_stage(stage, file_map):
         shutil.copyfile(src, dst)
 
 
-def build(work, target, clean=False, lto=None):
-    if target not in (COMPILER, VERIFIER):
-        raise ValueError(f"Unsupported build target: {target}")
+def build(work, target=COMPILER, clean=False, lto=None):
     selected_lto = lto_mode(lto)
     stage_root = work / "stage"
     _reject_symlink(stage_root)
@@ -124,7 +122,7 @@ def build(work, target, clean=False, lto=None):
     isolate(work)
     # rt/trace.blood reads the names of functions after a panic. --symbols would add the debug
     # information, which makes the build much slower. BLOOD_KEEP_SYMS is in Blood 0.0.25 but not in
-    # its documentation. TestFrames fails if it stops working.
+    # its documentation. The build checks below that the names are there.
     os.environ.update(BLOOD_JOBS="4", BLOOD_KEEP_SYMS="1", BLOOD_CACHE_DIR=str(work / "cache/blood"),
                       CLANG_MODULE_CACHE_PATH=str(work / "cache/clang"))
     stage = stage_root / target
@@ -149,9 +147,8 @@ def build(work, target, clean=False, lto=None):
                 _remove_path(stage / ".blood")
         # Invalidate the stamp before compiling so a failed or mismatched run cannot leave a valid stamp.
         _remove_path(stamp_path)
-        _sync_stage(stage, sources(ROOT, target))
-        # The staged entry already matches the chosen target.
-        if fingerprint(sources(stage, COMPILER)) != record["sources"]:
+        _sync_stage(stage, sources(ROOT))
+        if fingerprint(sources(stage)) != record["sources"]:
             raise ValueError("Sources changed while staging the build")
         with tempfile.TemporaryDirectory(dir=work / "tmp") as tmp:
             tmp_root = Path(tmp)
@@ -165,15 +162,13 @@ def build(work, target, clean=False, lto=None):
             # Keep one persistent .blood cache per target so incremental edits reuse unchanged modules.
             subprocess.run(["blood", "build", "compiler.main", "--release", "--lto", selected_lto,
                             "--db", ".blood", "-o", binary], **run_kwargs)
-            if inputs(target, lto=selected_lto) != record or fingerprint(sources(stage, COMPILER)) != record["sources"]:
+            if inputs(target, lto=selected_lto) != record or fingerprint(sources(stage)) != record["sources"]:
                 raise ValueError("Inputs changed during the build")
-            if target == COMPILER:
-                output = subprocess.check_output([binary, "-kotlin-version"], text=True)
-                if output.strip() != "2.5.0":
-                    raise ValueError("Unexpected Kotlin version")
-            else:
-                if not subprocess.check_output([binary, "list"], text=True).strip():
-                    raise ValueError("The runner has no tests")
+            output = subprocess.check_output([binary, "-kotlin-version"], text=True)
+            if output.strip() != "2.5.0":
+                raise ValueError("Unexpected Kotlin version")
+            if b"rt.stack_bytes" not in binary.read_bytes():
+                raise ValueError("The executable has no names of functions, which a panic shows")
             if (stage / ".blood").is_dir() and not (stage / ".blood").is_symlink():
                 stamp_path.write_text(json.dumps(want_stamp, sort_keys=True) + "\n")
             record["sha256"] = digest(binary)
@@ -187,9 +182,8 @@ def build(work, target, clean=False, lto=None):
 if __name__ == "__main__":
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tests", action="store_true", help="Build the runner of the package tests")
     parser.add_argument("--clean", action="store_true", help="Discard the persistent stage and rebuild from scratch")
     parser.add_argument("--lto", choices=LTO_MODES, default=None,
                         help="Link-time optimization mode (default: BLOODY_KOTLIN_LTO or thin)")
     args = parser.parse_args()
-    build(workspace(), VERIFIER if args.tests else COMPILER, clean=args.clean, lto=args.lto)
+    build(workspace(), clean=args.clean, lto=args.lto)

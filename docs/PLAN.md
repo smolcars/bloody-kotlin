@@ -79,10 +79,10 @@ release wait until it is done.
 
 ### Until no Go is left
 
-Go is gone when `compiler/gen` and `compiler/typeid` are deleted, `rt/` holds
-nothing that imitates Go, no code uses `rt.Iface` or `rt.Func`, and no record is
-read and written field by field at offsets (`rt.Field`). `rt.Map`, `rt.Slice`
-and `rt.Str` are gone.
+Go is gone when `compiler/typeid` is deleted, `rt/` holds nothing that
+imitates Go, no code uses `rt.Iface`, and no record is read and written
+field by field at offsets (`rt.Field`). `rt.Map`, `rt.Slice`, `rt.Str`,
+`rt.Func` and `compiler/gen` are gone.
 
 The name `rt.Go` is gone too, but not what it stood for: nearly every function
 still needs the shared memory of the arena, and says so with
@@ -93,7 +93,7 @@ each part has one owner:
 | Part | Lines | Order |
 | --- | ---: | --- |
 | Runtime: `rt`, `parallel`, the server | 12,500 | Now. Its first step also removes 20,000 lines of bookkeeping from the other packages. |
-| Tables and type numbers: `gen`, `typeid` | 600 | Now |
+| Type numbers: `typeid` | 10 | Now |
 | Library packages: the small ones, `classfile`, `classpath`, `javasrc`, `types`, `driver`, `cmd` | 53,000 | Now, from the leaves up |
 | Test tools: `bench/inference`, `harness`, `classfile_test` | 5,000 | Now, after a shared proof in CI |
 | Syntax tree: `syntax`, `psi`, `lower` | 28,000 | After the switch to one parser |
@@ -108,7 +108,7 @@ input. A speed pass comes at the end.
 CI runs on Linux only. The native code for files and processes needs one run on
 macOS and one on Windows before the end.
 
-The code that `gen` and `typeid` still hold has these owners. A part is done
+The code that `gen` and `typeid` held has these owners. A part is done
 when its callers are written without the Go runtime:
 
 | Part | Owner | State |
@@ -118,22 +118,19 @@ when its callers are written without the Go runtime:
 | Keys of maps that can hold several types | Tables and type numbers | done |
 | Walks over syntax trees by reflection, and what described each type for them | Tables and type numbers | done |
 | Callbacks (`rt.Func`) of the checks, inference, `types`, `classpath`, `classfile`, `codegen`, `parallel`, threads and tests | Tables and type numbers | done |
-| Callbacks in tests of the driver, which small programs replace | Driver | open |
+| Callbacks in tests of the driver, which small programs replace | Driver | done |
 | Streams and formatted text | Library packages | done |
 | Files and errors | Library packages | open |
 | [Variables of the process](../compiler/process/variables.blood) | Tables and type numbers | done |
 | The type numbers of errors, the only ones left | Library packages | open |
 
-[go_left.py](../tools/go_left.py) counts what is left of Go in each package: the
-fields of records at offsets, interfaces, callbacks, `gen`, `typeid`, and
-`@overflow(wrap)`, which marks most translated functions. It doesn't count the
-need for memory. CI fails when a package gets more of them, unless others lose as many.
+[go_left.py](../tools/go_left.py) counts the uses of the Go runtime in each
+package. CI fails when a package gets more of them, unless others lose as many.
 
 ### Mechanical leftovers
 
 | Where | What is left |
 | --- | --- |
-| `gen/call.blood` | 520 lines that map numbers to about 80 functions of the driver's tests |
 | `typeid/ids.blood` | Which of three kinds an error is. `failures.text_of` gives its text. |
 
 1. [x] Name the `anon` structs after what they hold.
@@ -172,7 +169,7 @@ need for memory. CI fails when a package gets more of them, unless others lose a
    | Where | What they hold | Owner |
    | --- | --- | --- |
    | `types`, `parallel.Answer` | The body of an inline function, or an error | Library packages |
-   | `host`, `files`, `disk`, `archive`, `failures`, `syntax`, `psi`, `inline`, `metadump` | Errors, most of them in tests | Library packages |
+   | `host`, `files`, `disk`, `archive`, `failures`, `syntax`, `psi`, `inline` | Errors, most of them in tests | Library packages |
    | `driver` | Errors in tests | Driver |
    | `parallel.Pool` | What is used again | Runtime |
 
@@ -272,7 +269,7 @@ Known limits outside both phases:
   takes 9.3 GB.
 - The code still uses the translated [memory model](RUNTIME.md), and the
   tests a few numbered callbacks. Blood 0.0.25 can't store a function
-  that reads this heap: a stored `fn(...)` can't use `arena.Memory` from around it
+  that reads this heap: a stored `fn(...)` can't use `rt.Go` from around it
   or open `std.Unsafe` or `rt.C` itself, and a C export can't be one. An enum
   with a case for each callback can, as in
   [Reread](../compiler/check/operator.blood). It takes the same 8 bytes, and
@@ -348,8 +345,8 @@ for the new one.
 | 4 | `intersect`, `warn_emptyinter` | yes, but for what the inference uses |
 | 5 | `delegatewant`, `resolvemisc` | yes |
 | 6 | `argmap`, `errorrecv`, `samecapt` | yes |
-| 7 | `pipeline`, `readiness`, `bodies`, `api` | |
-| 8 | `branches` | |
+| 7 | `pipeline`, `bodies`, `api`; `readiness` goes with the old inference | yes |
+| 8 | `branches` | yes, but for what the inference uses |
 
 ## Known gaps
 

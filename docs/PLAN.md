@@ -333,10 +333,6 @@ that returns one. None has a fix planned yet.
 
 **Different results at run time**
 
-- Two files of a program that are generated at the same time, now and then: an
-  object in an inline function whose method has a local function that uses the
-  object (`VerifyError`), and a `suspend` function that calls another file's
-  inline function without suspending in it (a needless continuation class).
 - A lambda that reads a private property of the object expression it is in, when
   that object is in an inline function that is called with a lambda:
   `object { private val n = 2; fun go(): Int { val f = { n }; return f() + b() } }`

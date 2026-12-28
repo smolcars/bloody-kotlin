@@ -1,0 +1,149 @@
+/// Choosing the function that a call means by what the lambdas passed to it return, as K2 does with `EagerLambdaAnalysis` (KT-51107)
+namespace check
+
+/// The functions that a call could mean after its lambdas were checked
+pub struct ElaResult {
+    candidates: arena.Row<check.CandidatePtr> = arena.Row<check.CandidatePtr> {}
+    /// Whether the call is an argument of another one, which it is inferred with
+    is_argument: bool = false
+    /// Those of the candidates that take a lambda that returns `Unit`, though it returns something else here. They give way to the others.
+    dropping: Vec<check.CandidatePtr> = []
+    lambdas: Vec<check.EagerLambda> = []
+}
+
+/// A lambda that was checked before the function that the call means was known
+@derive(Copy)
+pub struct EagerLambda {
+    lambda: syntax.LambdaPtr
+    /// Which argument of the call it is
+    place: i64
+    /// What it returns. Invalid if none of the functions takes that.
+    result: types.Type
+    errors: arena.Row<syntax.ErrorPtr>
+    /// Whether what it returns gets its type from the function that is called
+    is_open: bool
+    /// The collection literals that it returns, if it returns nothing else
+    literals: arena.Row<syntax.CallPtr>
+    is_inlined: bool
+    is_suspend: bool
+}
+
+pub fn CheckerPtr.eagerLambdaAnalysis(c: check.CheckerPtr) -> bool needs { arena.Memory } { langfeat.Set_On(c.u().features(), langfeat.EagerLambdaAnalysis) }
+
+/// `Unit`, and not `Unit?`
+fn is_only_unit(t: types.Type) -> bool { t.kind == .Unit && !t.is_nullable }
+
+/// Whether `f` has a contract of any kind. K2 doesn't choose such a function by what its lambdas return.
+fn has_some_contract(f: types.FunSymPtr) -> bool needs { arena.Memory } {
+    f.Once().len() > 0 || f.InPlace().len() > 0 || f.ResultOf().len() > 0 || f.Returned().len() > 0 || f.AtLeastOnce().len() > 0 || f.AtMostOnce().len() > 0 || f.Implies().len() > 0 || f.CondReturns().len() > 0 || f.HoldsIn().len() > 0
+}
+
+/// Drops those of the `candidates` for the call `x` that don't take what its lambdas return, before they are compared. A lambda that all of them take with the same parameters is checked once, without saying what it should return. If none is left, the first one is, for which the lambda is checked again, as K2 reports the errors for it.
+/// `is_argument` says that the call is an argument of another. The variables of its result get no types here then.
+pub fn CheckerPtr.eagerLambdas(c: check.CheckerPtr, x: syntax.CallPtr, candidates: arena.Row<check.CandidatePtr>, is_argument: bool) -> check.ElaResult needs { arena.Memory } {
+    let found = check.ElaResult { candidates, is_argument }
+    if candidates.len() < 2 || !check.hasLambda(x.Args()) || c.delegCall() == x || candidates.any_match({ candidate => has_some_contract(candidate.f()) }) { return found }
+    let waiting = [i for i in 0..x.Args().len() if is_lambda(x.Args().at(i))]
+    // After each lambda, the first one is tried again: what one returns can give another its parameters, as in `foo({ it }) { "" }` for a `foo(a: (T) -> String, b: () -> T)`.
+    while found.candidates.len() > 1 {
+        let .Some(checked) = c.check_next(x, waiting, mut found) else { return found }
+        waiting = [i for i in waiting if i != checked]
+    }
+    found
+}
+
+/// Checks the first of the lambdas in the places `waiting` that all candidates take alike. Returns its place, or none if there is no such lambda.
+priv fn CheckerPtr.check_next(c: check.CheckerPtr, x: syntax.CallPtr, waiting: [i64], mut found: check.ElaResult) -> Option<i64> needs { arena.Memory } {
+    for i in waiting {
+        if c.check_for_all(x, i, mut found) is .Some((lambda, left)) {
+            let is_taken = left.len() > 0
+            found.candidates = if is_taken { left } else { found.candidates.sub(0, 1) }
+            found.lambdas.push(if is_taken { lambda } else { check.EagerLambda { result: types.InvalidType, ..lambda } })
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Checks the lambda that is the argument `i` of `x`. Also returns the candidates that take what it returns, with the types that this gives their variables. None if the candidates don't all take it alike.
+priv fn CheckerPtr.check_for_all(c: check.CheckerPtr, x: syntax.CallPtr, i: i64, mut found: check.ElaResult) -> Option<(check.EagerLambda, arena.Row<check.CandidatePtr>)> needs { arena.Memory } {
+    let l = syntax.LambdaPtr.expect(x.Args().at(i))
+    let candidates = found.candidates
+    let inputs: Vec<LambdaInputs> = []
+    for candidate in candidates.view() {
+        let .Some(input) = c.lambda_inputs(candidate, i, c.with_references(x, candidate), found.is_argument) else { return .None }
+        if !inputs.is_empty() && !input.params.same_items(inputs[0].params, { a, b => types.Type.same(a, b) }) { return .None }
+        inputs.push(input)
+    }
+    let first = inputs[0].t.Flex()
+    let taken_as = candidates.at(0).params().at(i)
+    // The one that is called may inline it although others don't, or may not be a suspend function. It is checked again then (see `elaSettle`).
+    let is_inlined = !candidates.any_match({ candidate => !inlines_lambda(x, check.CalleePtr { h: candidate.h }, i) })
+    let is_suspend = inputs.any({ input => check.isSuspendFunc(input.t) })
+    l.set_Inline(false)
+    l.set_Crossinline(false)
+    if is_inlined { c.mark_inlined(x, check.CalleePtr { h: candidates.at(0).h }, i) }
+    // The check of the lambda changes them.
+    let literals = if c.clOn() { check.clOnlyResults(l) } else { arena.Row<syntax.CallPtr> {} }
+    let errors = c.errs().len()
+    let result = c.check_on_its_own(l, check.LambdaWant {
+        params: inputs[0].params, known: true, recv: first.has_receiver, ctx: first.Contexts(), suspend: is_suspend, composable: check.isComposableFunc(inputs[0].t),
+        sam: !taken_as.NonNull().IsFunc(), samClass: taken_as.class, ret: check.noWant
+    })
+    // For K2, a lambda that ends in a loop returns `Unit`, even in `{ while (true) {} }`.
+    if result.kind == .Nothing && !result.is_nullable && ends_in_loop(l) { result = types.UnitType }
+    let lambda = check.EagerLambda { lambda: l, place: i, result, errors: c.errs().from(errors).duplicate(), is_open: false, literals, is_inlined, is_suspend }
+    c.set_errs(c.errs().sub(0, errors))
+    // Nothing can be chosen by a lambda that is wrong, and it isn't checked again.
+    if result.kind == .Invalid && last_lambda(l) is .None { return .Some((lambda, candidates)) }
+    let attempts = arena.Row<check.CandidatePtr> {}
+    let wanted = arena.Row<types.Type> {}
+    for k in 0..candidates.len() {
+        let candidate = candidates.at(k)
+        let input = inputs[k.to_u64()]
+        let attempt = check.CandidatePtr.new_(check.Candidate {
+            callee: candidate.callee(), sub: candidate.sub(), params: candidate.params(), sys: check.SystemPtr.clone_(input.sys), sams: candidate.sams(), susps: candidate.susps(), explicit: candidate.explicit()
+        })
+        if found.dropping.contains(candidate) { found.dropping.push(attempt) }
+        attempts.push(attempt)
+        wanted.push(attempt.sys().apply(check.funcParts(input.t).1))
+    }
+    let (left, is_open) = c.fit_result(l, result, attempts, wanted, !literals.is_nil(), mut found)
+    .Some((check.EagerLambda { is_open, ..lambda }, left))
+}
+
+/// The candidates that are left. Those that drop what a lambda returns give way to those that don't.
+pub fn elaPrefer(found: check.ElaResult) -> arena.Row<check.CandidatePtr> needs { arena.Memory } {
+    let exact = found.candidates.duplicate().remove_matching({ candidate => found.dropping.contains(candidate) })
+    if exact.len() > 0 { exact } else { found.candidates }
+}
+
+/// Settles the lambdas that `eagerLambdas` checked, once `best` is chosen for the call `x`. A lambda that was checked as `best` takes it is done. Otherwise it is checked again for `best`. If there is no `best`, K2 keeps the errors that it found.
+pub fn CheckerPtr.elaSettle(c: check.CheckerPtr, x: syntax.CallPtr, found: check.ElaResult, best: check.CandidatePtr) needs { arena.Memory } {
+    for lambda in found.lambdas {
+        if !best.is_nil() && !c.is_checked_for(x, lambda, best) {
+            lambda.lambda.set_Inline(false)
+            lambda.lambda.set_Crossinline(false)
+            continue
+        }
+        for e in lambda.errors.view() {
+            // The literals in `flatMap { [] }` never get a type without a function, and K2 says nothing about them.
+            let is_untold = best.is_nil() && lambda.literals.any_match({ literal => syntax.Pos.same(e.Pos(), literal.P()) })
+            if !is_untold { c.set_errs(c.errs().with(e)) }
+        }
+        c.checked().set(lambda.lambda, lambda.result)
+    }
+}
+
+/// Whether the check of a lambda in `x` is also right for `best`, which is called
+priv fn CheckerPtr.is_checked_for(c: check.CheckerPtr, x: syntax.CallPtr, lambda: check.EagerLambda, best: check.CandidatePtr) -> bool needs { arena.Memory } {
+    if lambda.result.kind == .Invalid || lambda.is_open { return false }
+    let p = best.params().at(lambda.place)
+    let t = best.sys().apply(p)
+    if !t.Flex().IsFunc() && check.samInterface(p.NonNull()) {
+        let (method, function) = c.samTarget(p)
+        if !method.is_nil() { t = best.sys().apply(function) }
+    }
+    let (_, result, is_function) = check.funcParts(t)
+    is_function && (!is_only_unit(result) || lambda.result.kind == .Unit) && lambda.is_inlined == inlines_lambda(x, check.CalleePtr { h: best.h }, lambda.place) && lambda.is_suspend == check.isSuspendFunc(t)
+}

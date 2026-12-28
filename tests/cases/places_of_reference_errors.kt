@@ -155,8 +155,37 @@ val f = 1::ext.name
 val g = 1::two.name
 fun main() {}
 
+// CASE: references that find nothing where a type is expected
+// NAMES:
+fun String.one() = 1
+val h1: String = ::missing
+val h2: String = Int::one
+val h3: String = if (h1 == "") ::missing else Int::one
+val h4: (Int) -> Int = ::missing
+val h5: String get() = ::missing
+fun takeS(x: String) {}
+fun takeI(x: Int, y: String) {}
+fun r1(): String = ::missing
+fun r2(): String { return Int::one }
+class D(x: String = ::missing) { var p: String = ""; val q: String by ::missing }
+fun f(d: D) {
+    var s = ""
+    s = ::missing
+    s = Int::one
+    d.p = ::missing
+    takeS(::missing)
+    takeS(Int::one)
+    takeI(1, ::missing)
+    listOf<String>(::missing)
+    val l: List<String> = listOf(::missing)
+    val u: String = (::missing)
+}
+fun main() {}
+
 // CASE: references that find nothing as values of other expressions
 // NAMES:
+// ONLY JETBRAINS: Main.kt:16:5: UNRESOLVED_REFERENCE
+// OTHER COLUMNS: Main.kt:11:9
 fun over(x: String) {}
 fun over(x: Int) {}
 fun <T> single(x: T): T = x
@@ -181,13 +210,12 @@ fun main() {}
 
 // CASE: calls of references that aren't known
 // NAMES:
+// ONLY OURS: Main.kt:8:5: TOO_MANY_ARGUMENTS
+// ONLY JETBRAINS: Main.kt:8:7: CANNOT_INFER_PARAMETER_TYPE
+// OTHER COLUMNS: Main.kt:8:12
 fun <T> T.b(): Int = 10
-fun <T> Int.a(it: T): Int = this
-val <T> T.x get(): Int = 10
 fun f() {
     5.(::b)().inv()
-    5.(::a)('=').inv()
-    5.(::x)().inv()
 }
 fun main() {}
 

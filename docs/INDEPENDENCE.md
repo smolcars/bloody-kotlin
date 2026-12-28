@@ -114,7 +114,8 @@ blood test
 blood check
 python3 -m unittest discover -s tools
 python3 -m unittest discover -s tools/apps
-(cd tools/proof && blood check && blood test)
+(cd tools/proof && blood check && blood test && blood build -o "$BLOODY_KOTLIN_WORK/bin/proof")
+export PATH="$BLOODY_KOTLIN_WORK/bin:$PATH"
 python3 tools/build_blood.py
 python3 tools/compare_cases.py
 python3 tools/compare_programs.py
@@ -122,13 +123,14 @@ python3 tools/compare_generated.py
 python3 tools/compare_kotlin.py "${KOTLIN_SOURCE:?}"
 python3 tools/check_files.py
 python3 tools/check_options.py
-python3 tools/check_same.py
+proof check-same
+proof check-repeats
 ```
 
 [CI](../.github/workflows/ci.yml) runs these for every pull request and fails on any difference from the
 baseline. A change that makes a report better also has to update the report.
 A pull request into a branch `proof/...` gets the job `check`, but not the long one, `programs`, so nothing builds the compiler there.
-`check_tests.py` finds programs that got lost, but not native tests.
+`proof lost-programs` finds programs that got lost, but not native tests.
 Such a branch collects several pull requests, and the one that tests it against `main` runs everything.
 A draft runs nothing until it's marked as ready, and marking a pull request as a draft stops its run.
 Skipped checks aren't passed ones: a push seconds before the mark can leave the newest commit without a run.
@@ -205,6 +207,7 @@ Build it and list its tools with
 
 CI tests and builds it once for each version of its sources, with the action
 [tools](../.github/actions/tools/action.yml), which puts `proof` on the path.
+The tools check the repository that the current folder is in.
 
 - Each tool is a file and namespace of its own with `pub fn main_(args: Vec<str>) -> u8`
   and a line in [main.blood](../tools/proof/main.blood). It reads its arguments with `cli.parse`.

@@ -150,67 +150,137 @@ priv fn CheckerPtr.getter_of(c: CheckerPtr, class: types.ClassSymPtr, name: aren
 
 // Setters
 
-/// Gives a use of a property its setter, if it has one.
+/// Gives a use of a property its setter, if it has one that the code can see.
 ///
-/// A setter may return a value, which an assignment drops: Android's Intent.setFlags returns the Intent. Its parameter is of the type of the
-/// getter or of a getter that it overrides: EditText.getText()'s Editable overrides TextView.getText()'s CharSequence, which
-/// setText(CharSequence) takes. Unlike the getter, it can be a Kotlin subclass's own.
+/// A setter may return a value, which an assignment drops: Android's Intent.setFlags returns the Intent. Unlike the getter, it can be a Kotlin subclass's own.
 ///
-/// shortcut: setText(T) isn't found in a G<String>, substitute T when code needs it.
+/// shortcut: a G<T> with `T getText()` and `setText(String)` has no setter as a G<String> either, and one that also has `setText(T)` calls that, not the first of the two, substitute the receiver's arguments when code needs it.
+/// shortcut: a private setter, or one that only its package sees, isn't seen before the next one of the same class, which kotlinc refuses to use then, load it with its place in the class when that matters.
 priv fn CheckerPtr.bind_setter(c: CheckerPtr, x: syntax.MemberPtr, class: types.ClassSymPtr, name: arena.Bytes) needs { arena.Memory } {
-    let setters = c.accessible(class, c.javaMethods(class, name), arena.Row<types.ClassSymPtr> {})
-    if setters.len() == 0 { return }
-    let getters: Vec<types.FunSymPtr> = [x.get().Getter]
-    class.Supertypes({ above =>
-        if above != class {
-            let methods = c.javaMethods(above, x.get().Getter.get().Name)
-            for i in 0..methods.len() {
-                if methods.at(i).get().Params.len() == 0 { getters.push(methods.at(i)) }
-            }
-        }
-        true
-    })
-    for i in 0..setters.len() {
-        let f = setters.at(i)
-        if f.get().Suspend || f.get().Static || f.get().Contexts.len() != 0 || f.get().Params.len() != 1 || f.get().Unsupported || f.get().TypeParams.len() != 0 { continue }
+    let search = SetterSearch { name: name }
+    let setter = c.setter_of(class, x.get().Getter, mut search)
+    // One that the code can't see still comes before the next one.
+    if !setter.is_nil() && c.accessible(class, arena.Row.of<types.FunSymPtr>([setter]), arena.Row<types.ClassSymPtr> {}).len() > 0 { x.set_Setter(setter) }
+}
+
+/// What a search for a property's setter, a method called `name`, found in the classes that it went through
+priv struct SetterSearch {
+    name: arena.Bytes
+    setters: Vec<KnownSetter> = []
+    methods: Vec<KnownMethods> = []
+}
+
+/// The setter that the property has in a class, or nil. It's also nil while it is looked for.
+@derive(Copy)
+priv struct KnownSetter { class: types.ClassSymPtr, setter: types.FunSymPtr }
+
+/// What `methods_in_order` found for a class
+@derive(Copy)
+priv struct KnownMethods { class: types.ClassSymPtr, methods: arena.Row<types.FunSymPtr> }
+
+/// The setter of the property that `getter` makes in `class`, or nil. As in K2, it's the first method that takes the type of the getter, or a wider one if it is the setter in a supertype, or overrides that:
+/// `EditText.getText()` returns an Editable, and `setText(CharSequence)` is the setter for the CharSequence of `TextView.getText()`.
+priv fn CheckerPtr.setter_of(c: CheckerPtr, class: types.ClassSymPtr, getter: types.FunSymPtr, mut search: SetterSearch) -> types.FunSymPtr needs { arena.Memory } {
+    for known in search.setters { if known.class == class { return known.setter } }
+    let place = search.setters.len()
+    search.setters.push(KnownSetter { class: class, setter: types.FunSymPtr {} })
+    for f in c.methods_in_order(class, mut search).view() {
+        let method = f.get()
+        if method.Suspend || method.Static || method.Contexts.len() != 0 || method.Params.len() != 1 || method.Unsupported || method.TypeParams.len() != 0 { continue }
         // Not of a vararg parameter, setSomething5(int... value), as K2 has it: the property is a val
         // (syntheticExtensions/javaProperties/FalseSetters.kt).
-        if !f.get().Params.at(0).get().Vararg && c.is_setter_of(class, f, getters) { x.set_Setter(f) }
-    }
-}
-
-/// Whether a Java method of a class is the setter of one of the getters: of its type, or overriding a supertype's method that is, as
-/// `JavaOverride.setFoo(@Nullable String)` overrides `JavaBase.setFoo(String)` for a `@NotNull getFoo()`.
-priv fn CheckerPtr.is_setter_of(c: CheckerPtr, class: types.ClassSymPtr, f: types.FunSymPtr, getters: [types.FunSymPtr]) -> bool needs { arena.Memory } {
-    if has_type_of_one(f, getters) { return true }
-    let is_found = false
-    class.Supertypes({ above =>
-        if above != class {
-            is_found = c.javaMethods(above, f.get().Name).any_match({ g =>
-                // A source override has no class-file descriptor yet. Its substituted T need not be the getter's original T.
-                let is_source = f.get().Desc.is_empty() && !f.get().Decl.is_nil() && c.overrides(f, g)
-                let descriptor = if is_source { types.FunDesc(f) } else { f.get().Desc }
-                g.get().Params.len() == 1 && g.get().TypeParams.len() == 0 && !g.get().Desc.is_empty() && g.get().Desc.eq(descriptor) && has_type_of_one(g, getters)
-            })
+        if method.Params.at(0).get().Vararg { continue }
+        let (given, taken) = c.accessor_types(class, f, getter)
+        // An erroneous type says nothing.
+        let is_wider = given.kind != .Invalid && taken.kind != .Invalid && c.subtype(given, taken)
+        if c.takes_type_of_getter(class, f, getter) || is_wider && c.is_setter_above(class, f, getter, mut search) {
+            search.setters[place].setter = f
+            return f
         }
-        !is_found
-    })
-    is_found
+    }
+    types.FunSymPtr {}
 }
 
-priv fn has_type_of_one(setter: types.FunSymPtr, getters: [types.FunSymPtr]) -> bool needs { arena.Memory } {
-    for getter in getters {
-        if sameJavaType(setter, getter) { return true }
+/// The methods of the setter's name that `class` has or inherits, in the order in which K2 finds them: its own, and then those of each supertype, in the order in which it lists these. If more than one of them has some, also ones that the class overrides, the public ones come first. Of those with the same parameters the first one counts.
+priv fn CheckerPtr.methods_in_order(c: CheckerPtr, class: types.ClassSymPtr, mut search: SetterSearch) -> arena.Row<types.FunSymPtr> needs { arena.Memory } {
+    for known in search.methods { if known.class == class { return known.methods } }
+    let methods = c.javaMethods(class, search.name)
+    if methods.len() < 2 { return methods }
+    let ordered = [f for f in methods.view() if f.get().Owner == class]
+    let inherited: Vec<types.FunSymPtr> = []
+    let count: i64 = 0
+    for t in direct_supertypes(class).view() {
+        if t.kind != .Class { continue }
+        let above = c.methods_in_order(t.class, mut search)
+        if above.any_match({ f => !f.get().Static }) { count += 1 }
+        for f in above.view() {
+            // As the class inherits it, which may know more of nulls. Kotlin may not see it there at all.
+            let at = methods.find_index({ g => check.paramKey(g).eq(check.paramKey(f)) })
+            if at >= 0 && !has_parameters_of(ordered, f) { inherited.push(if methods.at(at).get().Owner == f.get().Owner { methods.at(at) } else { f }) }
+        }
+    }
+    if count > 1 { for f in inherited { if check.memberVisibility(f) == syntax.Public && !has_parameters_of(ordered, f) { ordered.push(f) } } }
+    for f in inherited { if !has_parameters_of(ordered, f) { ordered.push(f) } }
+    for f in methods.view() { if !has_parameters_of(ordered, f) { ordered.push(f) } }
+    let found = arena.Row.of<types.FunSymPtr>(ordered)
+    search.methods.push(KnownMethods { class: class, methods: found })
+    found
+}
+
+/// Whether one of `methods` has the parameters of `f`.
+priv fn has_parameters_of(methods: [types.FunSymPtr], f: types.FunSymPtr) -> bool needs { arena.Memory } { methods.any({ g => check.paramKey(g).eq(check.paramKey(f)) }) }
+
+/// Whether the property has `f` as its setter in a direct supertype of `class`, or a method that `f` overrides: `JavaOverride.setFoo(@Nullable String)` overrides `JavaBase.setFoo(String)` for a `@NotNull getFoo()`.
+priv fn CheckerPtr.is_setter_above(c: CheckerPtr, class: types.ClassSymPtr, f: types.FunSymPtr, getter: types.FunSymPtr, mut search: SetterSearch) -> bool needs { arena.Memory } {
+    for t in direct_supertypes(class).view() {
+        if t.kind != .Class { continue }
+        let base = c.getter_of(t.class, getter.get().Name, .Accessor, true)
+        if base.is_nil() { continue }
+        check.peekFun(base)
+        let setter = c.setter_of(t.class, base, mut search)
+        // An override can return another type, and take another one than the T of a generic superclass.
+        if setter == f || !setter.is_nil() && (check.paramKey(f).eq(check.paramKey(setter)) || c.is_parameter_alike(class, f, setter)) { return true }
     }
     false
 }
 
-/// Whether a setter's parameter is of a getter's type, in Java's terms when both are Java methods: their descriptors.
-pub fn sameJavaType(setter: types.FunSymPtr, getter: types.FunSymPtr) -> bool needs { arena.Memory } {
+/// Whether the parameters of two setters have the same type where `class` inherits them
+priv fn CheckerPtr.is_parameter_alike(c: CheckerPtr, class: types.ClassSymPtr, f: types.FunSymPtr, g: types.FunSymPtr) -> bool needs { arena.Memory } {
+    let one = c.type_in_class(class, f, f.get().Params.at(0).get().Type)
+    let other = c.type_in_class(class, g, g.get().Params.at(0).get().Type)
+    c.subtype(one, other) && c.subtype(other, one)
+}
+
+/// What `getter` gives and what the setter `f` takes, as `class` inherits them
+priv fn CheckerPtr.accessor_types(c: CheckerPtr, class: types.ClassSymPtr, f: types.FunSymPtr, getter: types.FunSymPtr) -> (types.Type, types.Type) needs { arena.Memory } {
+    (c.type_in_class(class, getter, declared_result(getter)), c.type_in_class(class, f, f.get().Params.at(0).get().Type))
+}
+
+/// Whether the setter `f` takes just what `getter` gives in `class`. To K2 a `String!` is the same as a `String` and as a `String?`, and Java's Integer as an Int.
+fn CheckerPtr.takes_type_of_getter(c: CheckerPtr, class: types.ClassSymPtr, f: types.FunSymPtr, getter: types.FunSymPtr) -> bool needs { arena.Memory } {
+    let (given, taken) = c.accessor_types(class, f, getter)
+    // An erroneous type says nothing, and two raw types have no arguments to compare.
+    // shortcut: a raw type in two types of the same class hides that these differ elsewhere, a `Map<String, List>` and a `Map<Integer, List>`, compare their other arguments when code needs it.
+    if given.kind == .Invalid || taken.kind == .Invalid || hasRaw(given) && hasRaw(taken) { return sameJavaType(f, getter) }
+    if hasRaw(given) { return c.rawMatches(given, taken) }
+    if hasRaw(taken) { return c.rawMatches(taken, given) }
+    // Java's `String[]` is from an `Array<String>` to an `Array<out String>`, and so the same as both.
+    let lowest = if given.IsArray() { c.type_in_class(class, getter, getter.get().Ret) } else { given }
+    (c.subtype(given, taken) || c.subtype(lowest, taken)) && c.subtype(taken, given)
+}
+
+/// The type `t` in the signature of `f`, a method that `class` has or inherits, as the class sees it: the T of a `G<T>` is an Int in a `class H extends G<Integer>`.
+priv fn CheckerPtr.type_in_class(c: CheckerPtr, class: types.ClassSymPtr, f: types.FunSymPtr, t: types.Type) -> types.Type needs { arena.Memory } {
+    if class == f.get().Owner || !t.HasParams() { t } else { types.Subst_Apply(c.memberSubst(class.This(), f.get().Owner), t) }
+}
+
+/// Whether a setter's parameter is of a getter's type, in Java's terms when both are Java methods: their descriptors. A primitive type and its box are the same here, but not a box with `@Nullable`.
+priv fn sameJavaType(setter: types.FunSymPtr, getter: types.FunSymPtr) -> bool needs { arena.Memory } {
     let param = setter.get().Params.at(0).get().Type
     let ret = getter.get().Ret
     // `@Nullable String` setFoo's for a `@NotNull` getFoo(), which K2 doesn't pair (KT-56506).
-    if !param.is_platform && !ret.is_platform && param.is_nullable != ret.is_nullable && !param.IsPrimitive() { return false }
+    if !param.is_platform && !ret.is_platform && param.is_nullable != ret.is_nullable { return false }
+    if param.kind == ret.kind && param.Flex().IsPrimitive() && ret.Flex().IsPrimitive() { return true }
     if setter.get().Desc.is_empty() || getter.get().Desc.is_empty() || !setter.get().Decl.is_nil() || !getter.get().Decl.is_nil() {
         return types.Type.same(param.NonNull(), ret.NonNull())
     }

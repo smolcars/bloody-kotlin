@@ -10,6 +10,7 @@ inline fun <reified T> sum(values: List<Any?>): Any? { var last: T = values[0] a
 inline fun <reified T> notNull(value: Any?): Any? = value as (T & Any)
 inline fun <reified T> ofUInt(value: UInt?): Any? = value as T
 inline fun <reified T> ofId(value: Id?): Any? = value as T
+class Outer { class Nested }
 @JvmInline value class Id(val n: Int)
 fun attempt(block: () -> Any?): String = try { "${block()}" } catch (e: RuntimeException) { "${e.javaClass.simpleName}: ${(e as? NullPointerException)?.message}" }
 
@@ -22,9 +23,10 @@ fun main() {
         println(attempt { notNull<Int?>(v) } + ", " + attempt { notNull<Int>(v) } + ", " + attempt { notNull<String?>(v) } + ", " + attempt { notNull<UInt?>(v) })
     }
     for (v in listOf(null, 1u)) {
-        println(attempt { ofUInt<Int>(v) } + ", " + attempt { ofUInt<UInt>(v) } + ", " + attempt { ofUInt<UInt?>(v) } + ", " + attempt { ofUInt<Any>(v) } + ", " + attempt { v as Any })
+        println(attempt { ofUInt<Int>(v) } + ", " + attempt { ofUInt<UInt>(v) } + ", " + attempt { ofUInt<UInt?>(v) } + ", " + attempt { ofUInt<Any>(v) })
     }
     for (v in listOf(null, Id(3))) {
-        println(attempt { ofId<Int>(v) } + ", " + attempt { ofId<Id>(v) } + ", " + attempt { ofId<String>(v) } + ", " + attempt { v as Any })
+        println(attempt { ofId<Int>(v) } + ", " + attempt { ofId<Id>(v) } + ", " + attempt { ofId<String>(v) } + ", " + attempt { (v as Any?) as Id } + ", " + attempt { v?.n as Any })
     }
+    println(attempt { (null as Any?) as Outer } + ", " + attempt { (null as Any?) as Outer.Nested } + ", " + attempt { (null as Any?) as Map<String, Outer> })
 }

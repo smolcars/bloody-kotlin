@@ -271,6 +271,8 @@ that returns one. None has a fix planned yet.
 - A private extension property of a superclass is chosen over a visible one, and
   can be used where JetBrains' refuses it. A subclass can't declare its own.
 - `d(h.s)` in `if (h?.s is A?)` calls `d(Any?)`, not `d(A?)`.
+- `u as Any` for a `u: UInt?`, or another value class, that is `null` throws a
+  `NullPointerException`. JetBrains' lets the `null` pass.
 - A suspend `fun interface` made of a lambda, `F<V> { ... }`, returns a value
   class without its box.
 - `J.nn()` isn't checked where a generic Kotlin function passes it on, as in

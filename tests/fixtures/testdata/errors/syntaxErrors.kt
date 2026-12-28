@@ -1,6 +1,6 @@
 // A file with syntax errors reports all of them, as kotlinc does: the
 // recovering parser's, and what its grammar accepts but kotlinc rejects
-// later, which kc's parser stops at.
+// later, which the lowering refuses.
 fun a(x: Int) {
     val y = (1 + // ERROR Expecting an element
 }

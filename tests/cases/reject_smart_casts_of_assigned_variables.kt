@@ -206,4 +206,6 @@ fun checkInOtherBranch(first: String?, c: Boolean) { var s = first; later { s = 
     println(s.length) }
 fun laterInArgumentAfterNull(first: String?) { var s = first; s = null; two(later { s = "a" }, 2); if (s != null)
     println(s.length) }
+fun laterInBranch(first: String?, c: Boolean) { var s = first; if (c) later { s = "a" }; if (s != null)
+    println(s.length) }
 fun main() {}

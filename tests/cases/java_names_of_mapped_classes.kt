@@ -1,7 +1,7 @@
 // Kotlin's own classes that stand for Java's don't have the members of Java's that they have under another name.
 // CASE: names that Kotlin doesn't have
 // NAMES:
-// OTHER COLUMNS: Main.kt:13:28 Main.kt:19:35 Main.kt:20:35 Main.kt:21:28 Main.kt:32:31
+// OTHER COLUMNS: Main.kt:13:28 Main.kt:19:35 Main.kt:20:35 Main.kt:21:28 Main.kt:32:31 Main.kt:37:38 Main.kt:38:34 Main.kt:39:42 Main.kt:41:28 Main.kt:42:64
 // FILE: J.java
 public class J { public Throwable t; public java.util.List<String> l; public CharSequence c; }
 // FILE: JE.java
@@ -107,9 +107,9 @@ fun main() {
     println(l.toArray()); println(l.toTypedArray().size); println((l as java.util.Collection<String>).toArray().size)
     println((l as java.util.List<String>).toArray(arrayOf<String>()).size)
     println(ArrayList(l).toArray().size); println(java.util.LinkedList(l).toArray(arrayOf("")).size)
-    println(with(l) { toArray() }); println(Sup(l).arrays())
-    println(ArrayList(l).toArray { arrayOfNulls<String>(it) }); println(l.toArray { arrayOfNulls<String>(it) })
-    println(Listed(l).toArray().size); println(Listed(l).toArray(arrayOf(""))); println(l.toArray(arrayOf("")))
+    println(with(l) { toArray() }.size); println(Sup(l).arrays())
+    println(ArrayList(l).toArray { arrayOfNulls<String>(it) }); println(l.toArray { arrayOfNulls<String>(it) }.size)
+    println(Listed(l).toArray().size); println(Listed(l).toArray(arrayOf(""))); println(l.toArray(arrayOf("")).size)
     val a: Annotation = Marked::class.java.annotations.first { it is Mark }
     println(a.annotationClass.simpleName); println((a as java.lang.annotation.Annotation).annotationType().simpleName)
 }

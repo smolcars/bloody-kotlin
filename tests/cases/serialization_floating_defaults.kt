@@ -34,3 +34,4 @@ fun main() {
     println(Names().also { it.encodeSerializableValue(Generic.serializer(Int.serializer()), Generic(1, listOf(Double.NaN), 1.0)) }.names)
 }
 fun Int.Companion.serializer() = kotlinx.serialization.serializer<Int>()
+object java { val lang = 1 }

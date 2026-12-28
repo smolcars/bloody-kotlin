@@ -478,6 +478,8 @@ that returns one. None has a fix planned yet.
 
 **Refused, but valid**
 
+- `Liar() == this` for a class `Liar` in an extension of `Any?` after `this is E`, an
+  enum: "operator '==' cannot be applied to Liar and E".
 - Compose: a `try` around an object whose initializer declares a local `val m by D()` with
   a composable `getValue` and never reads `m`.
 - A contract's `callsInPlace(f, EXACTLY_ONCE)` with

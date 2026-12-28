@@ -40,6 +40,43 @@ fun copies(x: Any, a: Any, h: Holds): List<Boolean> {
     return listOf(x == b, x == c, x == d, x == e, x == f, x == g, x == i, a.let { x == it }, x == listOf(a)[0], with(a) { x == this })
 }
 fun Any.receiver(x: Any) = this is E && x == this
+// `this` in an interface isn't declared as an enum. In an enum and in an entry with a body it is.
+interface Around {
+    fun a(x: Any?) = this is F && x == this
+    fun b(x: Any?): Boolean { if (this !is F) return false; val t = this; return x == t }
+    fun c(x: Any?): Boolean { if (this !is F) return false; return x == this@Around }
+    fun d(x: Any?): Int { if (this !is F) return 0; return when (x) { this -> 1; else -> 2 } }
+}
+enum class F : Around {
+    A, B {
+        override fun own(x: Any?) = x == this
+        override fun copy(x: Any?): Boolean { val t = this; return x == t || run { x == this@B } }
+    };
+    open fun own(x: Any?) = x == this
+    open fun copy(x: Any?) = false
+}
+// The `val` of a `when` is declared as what it is given.
+fun subjects(x: Any, a: Any, h: Holds, n: Named): List<Any> {
+    a as E
+    if (n !is E) return listOf()
+    return listOf(
+        when (val s = a) { E.B -> 3; else -> if (x == s) 1 else 2 }, when (val s = a) { E.B -> 3; else -> { val f = { x == s }; f() } },
+        if (h.any is E) when (val s = h.any) { E.A -> x == s; else -> 3 } else 0, when (val s = n) { E.A -> x == s; E.B -> 3 },
+        when (val s: E = a) { E.A -> x == s; E.B -> 3 }, when (val s = a) { else -> when (x) { s -> 1; else -> 2 } }, when (val s = a) { else -> { val t = s; x == t } },
+        when (val s = h.e) { E.A -> x == s; E.B -> 3 }, when (val s = a) { x -> 1; else -> 2 },
+    )
+}
+fun safe(x: Any, h: Holds?): List<Any> {
+    if (h?.any !is E) return listOf()
+    val c = h?.any
+    return listOf(x == h?.any, x == c, when (h?.any) { is E -> x == h?.any; else -> 0 })
+}
+open class Base<T>(val t: T) { @JvmField val f = t }
+class Sub(e: E?) : Base<E?>(e) {
+    fun a(x: Any?) = listOf(t != null && x == t, this.t != null && x == this.t, if (t == null) 0 else when (x) { t -> 1; else -> 2 }, f != null && x == f)
+    fun b(x: Any?): Boolean { if (t == null) return true; val z = t; return x == z }
+}
+class Other(a: Any?) : Base<Any?>(a) { fun a(x: Any?) = t is E && x == t }
 fun nullable(a: E?, b: E?) = listOf(a == b, a != b, a == null, a == E.A, E.A == b)
 
 fun main() {
@@ -50,6 +87,9 @@ fun main() {
     println(generic(x, E.A, Box(E.A), E.A, E.A)); println(open(x, E.A))
     println(listOf(subject(x, E.A), subject(E.A, E.A), constants(x), constants(E.B), value(E.A, x), value(E.A, E.A), before(E.A, x), after(x, E.A)))
     println(copies(x, E.A, Holds(E.A, E.B, E.A, E.B))); println(E.A.receiver(x))
+    println(listOf(F.A.a(x), F.A.b(x), F.A.c(x), F.A.d(x), F.A.own(x), F.B.own(x), F.B.copy(x), F.A.copy(x)))
+    println(subjects(x, E.A, Holds(E.A, E.B, E.A, E.A), E.A)); println(safe(x, Holds(E.A, E.B, E.A, E.A)))
+    println(Sub(E.A).a(x) + Sub(E.A).b(x) + Other(E.A).a(x))
     println(listOf(nullable(null, null), nullable(E.A, null), nullable(E.A, E.A), nullable(E.B, E.A)))
     println(listOf(E.A.own(x), E.A.own(E.A), E.B.own(E.B), sameAs(x) { E.A }, sameAs(E.B) { E.B }))
     println(listOf(Data(E.A, null, J.X) == Data(E.A, null, J.X), Data(E.A, E.B, J.X) == Data(E.A, E.A, J.X), Value(E.A) == Value(E.A), Value(E.A).equals(Value(E.B))))

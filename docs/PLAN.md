@@ -316,6 +316,10 @@ that returns one. None has a fix planned yet.
 
 **Different results at run time**
 
+- Two files of a program that are generated at the same time, now and then: an
+  object in an inline function whose method has a local function that uses the
+  object (`VerifyError`), and a `suspend` function that calls another file's
+  inline function without suspending in it (a needless continuation class).
 - A library's inner class with a `vararg` of unsigned numbers in its constructor
   ends in a `ClassFormatError`.
 - Two classes whose names differ only in case overwrite each other on a disk that

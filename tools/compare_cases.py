@@ -10,6 +10,7 @@ The program is the `main` in Main.kt. Header lines before any code can say
   // REJECT: text             both must refuse Main, and our message must contain the text
   // MESSAGES: options        with these options, if any, both must print the same errors and
                               warnings for Main, which doesn't run. $SRC is the sources' directory
+  // OPTIONS: options         Main is compiled with these options
   // LIBRARY: metro           it has Metro's declarations, which JetBrains' plugin reads only from
                               its own classes: don't try ours with it
 """
@@ -46,7 +47,7 @@ def read(path):
     """Split a case into its header options and its library and program sources."""
     options, lib, main, name = {}, {}, {}, "Main.kt"
     for line in path.read_text().splitlines(keepends=True):
-        if match := re.match(r"// (PLUGIN|REJECT|MESSAGES|LIBRARY):(.*)", line):
+        if match := re.match(r"// (PLUGIN|REJECT|MESSAGES|OPTIONS|LIBRARY):(.*)", line):
             options[match[1]] = match[2].strip()
         elif match := re.match(r"// FILE: (\S+)", line):
             name = match[1]
@@ -770,7 +771,7 @@ def outcomes(path, binary, ours_only, runtime=None):
             code, text = compile_module(
                 b, binary, plugin, [src_root / n for n in main], classpath, out,
                 runtime=runtime, src_root=src_root, friend=friend,
-                extra=[a.replace("$SRC", str(src_root)) for a in options.get("MESSAGES", "").split()],
+                extra=[a.replace("$SRC", str(src_root)) for o in ("MESSAGES", "OPTIONS") for a in options.get(o, "").split()],
             )
             if code == 0 and not {"REJECT", "MESSAGES"} & options.keys():
                 start = next(out.rglob("MainKt.class")).relative_to(out).with_suffix("")

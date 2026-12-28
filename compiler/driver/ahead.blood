@@ -1,27 +1,50 @@
 namespace driver
 
-// startAhead prepares creating class files under outDir.
-@overflow(wrap)
-pub fn startAhead(outDir: rt.Str) -> driver.AheadPtr needs { rt.Go } {
-    driver.AheadPtr.new_(driver.Ahead { outDir: outDir, seen: rt.Map.make<rt.Str, bool>(0), dirSeen: rt.Map.make<rt.Str, bool>(0) })
+/// Class files created before the classes are known, by names from the sources and from the last compile. Creating a file
+/// takes long, and the compiler has threads to spare until it generates code.
+@repr(C)
+@derive(Copy)
+pub struct Ahead {
+    output: rt.Str
+    stop: rt.shared.Flag
+    jobs: parallel.Group
+    /// Held while files are created.
+    lock: rt.shared.Mutex
+    once: parallel.Once
+    state: arena.Ref<Created>
 }
 
-// finish ends the creating and removes what the compile didn't use: the
-// files created whose paths aren't in written, and the directories
-// created that are left empty. The compile's writers must be done.
-// Only the first call counts, so that a compile can defer one for its
-// failures: that one, with no file written, removes them all.
-@overflow(wrap)
-pub fn AheadPtr.finish(a: driver.AheadPtr, written: rt.Slice<rt.Str>) needs { rt.Go } {
-    (parallel.Once { h: Ahead_once.embedded(a.h) }).run(rt.Func.of(19, rt.Ptr.new<(driver.AheadPtr, rt.Slice<rt.Str>)>((a, written)).h))
+/// What was created, and what was seen before.
+@derive(Copy)
+struct Created {
+    names: arena.Table<rt.Str, bool>
+    /// Whether each folder is there.
+    folders_seen: arena.Table<rt.Str, bool>
+    files: rt.Slice<rt.Str>
+    folders: rt.Slice<rt.Str>
+    nanos: i64 = 0
+    removed: i64 = 0
 }
 
-@overflow(wrap)
-pub fn AheadPtr_finish_f1(env: u32) needs { rt.Go } {
-    let (a, written) = (rt.Ptr<(driver.AheadPtr, rt.Slice<rt.Str>)> { h: env }).get()
-    (rt.shared.Flag { h: Ahead_stop.embedded(a.h) }).raise()
-    a.drain()
-    a.remove_unused(written)
+fn Ahead.new(output: rt.Str) -> Ahead needs { rt.Go } {
+    Ahead {
+        output, stop: rt.shared.Flag { h: rt.alloc(8) }, jobs: parallel.Group.new(), lock: rt.shared.Mutex.new(), once: parallel.Once.new(),
+        state: arena.Ref.new(Created {
+            names: arena.Table.new<rt.Str, bool>(), folders_seen: arena.Table.new<rt.Str, bool>(),
+            files: rt.Slice.nil<rt.Str>(), folders: rt.Slice.nil<rt.Str>(),
+        }),
+    }
+}
+
+/// Ends the creating and removes what the compile didn't use: the files created whose paths aren't in `written`, and the
+/// folders created that are left empty. The compile's writers must be done. Only the first call counts, so that a compile
+/// can defer one for its failures: that one, with no file written, removes them all.
+pub fn Ahead.finish(a: Ahead, written: rt.Slice<rt.Str>) needs { rt.Go } {
+    a.once.perform({ =>
+        a.stop.raise()
+        a.drain()
+        a.remove_unused(written)
+    })
 }
 
 pub const DYING: u32 = 413
@@ -29,48 +52,35 @@ pub const DYING: u32 = 413
 /// A bug ends the process while a compile runs, so the empty class files have to go.
 /// shortcut: they stay if the thread that creates them needs more than a second for one, wait longer if that happens.
 pub fn compiler_dies(env: u32) needs { rt.Go } {
-    let a = driver.AheadPtr { h: env }
-    (rt.shared.Flag { h: Ahead_stop.embedded(a.h) }).raise()
+    let a = (rt.Ptr<Ahead> { h: env }).get()
+    a.stop.raise()
     let end = rt.native.nano() + rt.duration.SECOND
-    while !rt.mutex_try(rt.addr(Ahead_mu.embedded(a.h))) {
+    while !rt.mutex_try(rt.addr(a.lock.h)) {
         if rt.native.nano() > end { return }
         rt.native.sleep(rt.duration.MILLISECOND)
     }
-    a.remove_unused(rt.Slice<rt.Str> {})
+    a.remove_unused(rt.Slice.nil<rt.Str>())
 }
 
-@overflow(wrap)
-priv fn AheadPtr.remove_unused(a: driver.AheadPtr, written: rt.Slice<rt.Str>) needs { rt.Go } {
-    let keep = rt.Map.make<rt.Str, bool>(written.len())
-    for index in 0i64..written.len() {
-        let p = written.at(index)
-        keep.set(p, true)
+priv fn Ahead.remove_unused(a: Ahead, written: rt.Slice<rt.Str>) needs { rt.Go } {
+    let keep = arena.Table.with_room<rt.Str, bool>(written.len())
+    for path in written.view() { keep.set(path, true) }
+    let state = a.state.get()
+    for file in state.files.view() {
+        if keep.get(file) { continue }
+        // Still empty: on a file system that folds case, the file may be one that the compile wrote under another spelling.
+        let info = disk.own_info(file.raw()) catch { _ => continue }
+        if info.is_file() && info.size == 0 && (try disk.remove(file.raw())) is .Ok(_) { state.removed += 1 }
     }
-    let items = a.files()
-    for index in 0i64..items.len() {
-        let p = items.at(index)
-        if keep.get(p) {
-            continue
-        }
-        // Still empty: on a file system that folds case, the file
-        // may be one the compile wrote under another spelling.
-        if (try disk.own_info(p.raw())) is .Ok(found) && found.is_file() && found.size == 0 && (try disk.remove(p.raw())) is .Ok(_) {
-            a.set_removed(a.removed() + 1)
-        }
-    }
-    let i = a.dirs().len() - 1
-    while i >= 0 {
-        let _ = try disk.remove(a.dirs().at(i).raw())
-        // fails if a class was written there
-        i -= 1
-    }
+    a.state.set(state)
+    // Fails if a class was written there.
+    let folders = state.folders.view()
+    for i in 1..=folders.len() { let _ = try disk.remove(folders[folders.len() - i].raw()) }
 }
 
-// add starts creating classes, by internal name (a/b/C). It must not be
-// called after finish.
-@overflow(wrap)
-pub fn AheadPtr.add(a: driver.AheadPtr, names: rt.Slice<rt.Str>) needs { rt.Go } {
-    (parallel.Group { h: Ahead_jobs.embedded(a.h) }).submit(rt.Func.of(18, rt.Ptr.new<(driver.AheadPtr, rt.Slice<rt.Str>)>((a, names)).h))
+/// Starts creating the files of classes with their internal names (a/b/C). It can't be called after `finish`.
+pub fn Ahead.add(a: Ahead, names: rt.Slice<rt.Str>) needs { rt.Go } {
+    a.jobs.submit(rt.Func.of(18, rt.Ptr.new<(Ahead, rt.Slice<rt.Str>)>((a, names)).h))
 }
 
 // declaredClasses yields the internal names of the classes that files
@@ -109,79 +119,50 @@ priv fn class_names(initial: rt.Slice<rt.Str>, prefix: rt.Str, decls: rt.Slice<s
     names
 }
 
-// drain waits until the classes added are created, or, after finish
-// has begun, left out.
-@overflow(wrap)
-pub fn AheadPtr.drain(a: driver.AheadPtr) needs { rt.Go } {
-    (parallel.Group { h: Ahead_jobs.embedded(a.h) }).join()
-}
+/// Waits until the files of the classes added are created, or, after `finish` has begun, left out.
+pub fn Ahead.drain(a: Ahead) needs { rt.Go } { a.jobs.join() }
 
-@overflow(wrap)
 pub fn run_ahead(env: u32) needs { rt.Go } {
-    let (a, names) = (rt.Ptr<(driver.AheadPtr, rt.Slice<rt.Str>)> { h: env }).get()
-    let mutex = rt.shared.Mutex { h: Ahead_mu.embedded(a.h) }
-    mutex.lock()
+    let (a, names) = (rt.Ptr<(Ahead, rt.Slice<rt.Str>)> { h: env }).get()
+    a.lock.lock()
     let start = rt.clock.now()
-    for i in 0i64..names.len() {
-        if !a.prepare_name(names.at(i)) { break }
+    let state = a.state.get()
+    for name in names.view() {
+        if a.stop.read() { break }
+        if state.names.get(name) { continue }
+        state.names.set(name, true)
+        // The writer reports a name that has no path, if the class is written.
+        let path = class_path(a.output, name) catch { _ => continue }
+        if !state.make_folder(rt.paths.host().dir(path)) { continue }
+        // Only a file that isn't there: one that is may be another compile's, which this one doesn't write.
+        if (try disk.create(path.raw())) is .Ok(_) { state.files = state.files.push(path) }
     }
-    a.set_took(a.took() + rt.clock.elapsed(start))
-    mutex.unlock()
+    state.nanos += rt.clock.elapsed(start)
+    a.state.set(state)
+    a.lock.unlock()
 }
 
-@overflow(wrap)
-priv fn AheadPtr.prepare_name(a: driver.AheadPtr, name: rt.Str) -> bool needs { rt.Go } {
-    if (rt.shared.Flag { h: Ahead_stop.embedded(a.h) }).read() {
-        return false
+/// Creates a folder and those around it, notes the new ones and says whether the folder is there.
+priv fn Created.make_folder(mut c: Created, folder: rt.Str) -> bool needs { rt.Go } {
+    if c.folders_seen.find(folder) is .Some(there) { return there }
+    let missing: Vec<rt.Str> = []
+    let next = folder
+    while !disk.exists(next.raw()) {
+        missing.push(next)
+        let parent = rt.paths.host().dir(next)
+        if parent.eq(next) { break }
+        next = parent
     }
-    if a.seen().get(name) {
-        return true
-    }
-    a.seen().set(name, true)
-    let (path, err) = driver.classFilePath(a.outDir(), name)
-    if !err.is_nil() || (!a.mkdir(rt.paths.host().dir(path))) {
-        return true
-        // the writer reports it, if the class is written
-    }
-    // Only a file that isn't there: one that is may be another
-    // compile's, which this one doesn't write.
-    if (try disk.create(path.raw())) is .Ok(_) {
-        a.set_files(a.files().push(path))
-    }
-    return true
-}
-
-// mkdir creates directory dir and its parents, noting those it creates,
-// and reports whether dir is there.
-@overflow(wrap)
-pub fn AheadPtr.mkdir(a: driver.AheadPtr, dir: rt.Str) -> bool needs { rt.Go } {
-    let (ok, seen) = a.dirSeen().get2(dir)
-    if seen {
-        return ok
-    }
-    let missing = rt.Slice<rt.Str> {}
-    let d = dir
-    loop {
-        if disk.exists(d.raw()) {
-            break
-        }
-        missing = missing.push(d)
-        let parent = rt.paths.host().dir(d)
-        if rt.Str.eq(parent, d) {
-            break
-        }
-        d = parent
-    }
-    let ok = true
-    let i = missing.len() - 1
-    while i >= 0 && ok {
-        match try disk.make_folder(missing.at(i).raw()) {
-            .Ok(_) => a.set_dirs(a.dirs().push(missing.at(i)))
+    let there = true
+    for i in 1..=missing.len() {
+        let new = missing[missing.len() - i]
+        match try disk.make_folder(new.raw()) {
+            .Ok(_) => { c.folders = c.folders.push(new) }
             // A writer may have made it meanwhile.
-            .Err(e) => { ok = e.exists() }
+            .Err(e) => { there = e.exists() }
         }
-        i -= 1
+        if !there { break }
     }
-    a.dirSeen().set(dir, ok)
-    return ok
+    c.folders_seen.set(folder, there)
+    there
 }

@@ -167,12 +167,15 @@ class LayoutTest(unittest.TestCase):
                 offsets[package[1], name] = (at, at + size)
         for source in layouts.sources:
             package = re.search(r"^namespace ([\w.]+)", source, re.M)
-            for where, outer, inner in re.findall(r"\b(?:(\w+)\.)?(?:(\w+)\.child\()?(\w+_\w+)\)?\.embedded\(", source):
+            # `parallel.cache` makes a handle of the field that it gets.
+            fields = re.findall(r"\b(?:(\w+)\.)?(?:(\w+)\.child\()?(\w+_\w+)\)?\.embedded\(", source) + re.findall(r"\bparallel\.cache\((?:(\w+)\.)?(?:(\w+)\.child\()?(\w+_\w+)\)?,", source)
+            for where, outer, inner in fields:
                 at = sum(offsets[where or package[1], name][0] for name in (outer, inner) if name)
                 used += 1
                 if at % 8:
                     wrong.append(f"{inner} starts at {at}")
-        self.assertEqual(used, sum(source.count(".embedded(") for source in layouts.sources))
+        uses = sum(len(re.findall(r"(?<!\bfield)\.embedded\(|\bparallel\.cache\(", source)) for source in layouts.sources)
+        self.assertEqual(used, uses)
         self.assertEqual(sorted(set(wrong)), [])
 
     def test_parts_of_trees(self):
@@ -187,10 +190,10 @@ class LayoutTest(unittest.TestCase):
             body = re.search(rf"^        \.{kind} => \{{(.*?)(?: \}}|^        \}})$", listed[listed.index("pub fn parts("):], re.M | re.S)[1]
             for field in split(structs[f"syntax.{kind}"]):
                 name, value = (p.strip() for p in field.split("=")[0].split(":", 1))
-                names = set(re.findall(r"rt\.Slice|rt\.Map|types\.(?:Type|TypePtr|VarSymPtr|FunSymPtr)\b|syntax\.\w+", value))
+                names = set(re.findall(r"rt\.Slice|arena\.Table|types\.(?:Type|TypePtr|VarSymPtr|FunSymPtr)\b|syntax\.\w+", value))
                 if names and not re.search(rf"\b{kind}_{name}\b", body):
                     missing.append(f"{kind}.{name}")
-        # Maps that a declaration gets complete and that nothing changes, so copies share them.
+        # Tables that a declaration gets complete and that nothing changes, so copies share them.
         self.assertEqual(missing, ["ClassDecl.PluginData", "FunDecl.Once", "FunDecl.InPlace", "FunDecl.AtLeastOnce"])
 
     def test_type_table(self):

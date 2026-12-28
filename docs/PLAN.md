@@ -436,6 +436,9 @@ that returns one. None has a fix planned yet.
 
 **Accepted, but refused by JetBrains'**
 
+- `j.foo(p = 1)` for a Java method `foo(int p)` that overrides Kotlin functions whose
+  parameter has other names. With `-Xexplicit-context-arguments`, also the name of a
+  context parameter that the overridden functions don't agree on.
 - A `when` on a value of a sealed type in the `else` branch of another `when` on
   the same value doesn't have to be exhaustive:
   `when (s) { A -> 1; else -> when (s) { A -> 2 } }`. A value that no branch takes
@@ -544,6 +547,11 @@ that returns one. None has a fix planned yet.
 
 **Different messages**
 
+- `d.foo(y = 1)` where the class names the parameter `x` and one of its supertypes `y`:
+  ours says that the name is ambiguous, and JetBrains' that there is no such parameter
+  and that a value is missing. Of two overloads, JetBrains' says that none applies.
+- Beside such errors ours also warns of the parameter names that supertypes don't agree
+  on, and JetBrains' only prints the errors.
 - `@N(x = 1, 2)` for a Java annotation `N`: ours says that named and positional
   arguments can't be mixed, and JetBrains' that Java annotations take only named
   ones. For `@N(value = "b", 1)`, ours says both.
@@ -733,6 +741,8 @@ that returns one. None has a fix planned yet.
 
 **Another column in a message**
 
+- An argument whose name doesn't exist, is ambiguous or isn't allowed is reported at its
+  value, where JetBrains' has the name.
 - An annotation that doesn't exist is reported at its `@`, where JetBrains' has
   the start of its name.
 - An unresolved name after `::` is reported at the `::`, where JetBrains' has the

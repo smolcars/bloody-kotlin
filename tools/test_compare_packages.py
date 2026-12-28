@@ -314,7 +314,7 @@ class Outcomes(unittest.TestCase):
         for pkg, outcomes in expected.items():
             for case, status in outcomes.items():
                 all_expected[(pkg, case)] = status
-        self.assertEqual(len(all_expected), 6060)
+        self.assertEqual(len(all_expected), 6061)
 
         for count in (1, 2, 4, 6):
             seen = {}

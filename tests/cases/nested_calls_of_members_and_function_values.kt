@@ -22,8 +22,19 @@ fun casts(a: A, x: Any, f: A.(Int) -> String) {
     if (x is Int) println(a.f(x) + a.f(a.f(x))) else if (x is String) println(a.f(x) + a.f(a.f(x)))
     println(listOf(1, 2).map { a.f(it) + a.f(a.f(it)) } + listOf("a").map { a.f(it) + a.f(a.f(it)) })
 }
+val take: A.(Int) -> Int = { it }
+fun take(b: Boolean) = false
+fun text(): String = "x"
+/// `take(text())` is tried with the `String` first, and then with the companion object, which has a member for it.
+class Receivers {
+    fun String.t() = take(text())
+    fun String.twice() = take(take(text()))
+    fun run() = "abc".t() + "abc".twice()
+    companion object { fun take(s: String) = "companion $s" }
+}
 
 fun main() {
+    println(Receivers().run())
     plain(A(), { "value f $it" }, { it.length })
     lambdas(A()) { s, b -> "$s ${b()}" }
     inside(A(), { "value k $it" }, { i, j -> i * 2 + j })

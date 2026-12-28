@@ -1,4 +1,4 @@
-// REJECT: nitializer type mismatch
+// REJECT: type mismatch: inferred type is String but Int was expected
 // A class doesn't see the constants of its library superclass's private companion.
 // FILE: lib/lib.kt
 package lib

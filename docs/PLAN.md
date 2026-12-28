@@ -292,8 +292,9 @@ that returns one. None has a fix planned yet.
   annotates, and the second one none.
 - `@Suppress` on a statement or an expression also hides what follows it on its
   last line: the second error in `@Suppress("DSL_SCOPE_VIOLATION") a(); a()`.
-  Declarations without braces are the same. The syntax tree doesn't say where a
-  node ends. `lower` can, once it is the only way to make one.
+  Parameters and declarations without braces are the same. The syntax tree
+  doesn't say where a node ends. `lower` can, once it is the only way to make
+  one.
 - An annotation class marked with the program's own `@Repeatable`, not
   Kotlin's, can be repeated. Reading the annotations then fails.
 - A class whose private extension function matches a Java interface's method

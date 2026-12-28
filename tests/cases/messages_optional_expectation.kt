@@ -7,8 +7,15 @@ import kotlin.js.JsName
 expect annotation class Elsewhere(val name: String)
 @OptionalExpectation
 expect annotation class Here()
+@OptionalExpectation
+expect annotation class Around(val name: String) {
+    @OptionalExpectation
+    annotation class Within(val flag: Boolean)
+}
 
 @Elsewhere("a") @Here @JsName("b") fun allowed() {}
+@Around("a") @Around.Within(true) fun allowedWithin() {}
+fun asType(a: Around.Within) {}
 // FILE: Main.kt
 import kotlin.native.concurrent.ThreadLocal
 
@@ -19,6 +26,7 @@ actual annotation class Here
 @ThreadLocal val x = 1
 @kotlin.js.JsName("c") fun f() {}
 fun g(a: Elsewhere) {}
+@Around.Within(true) fun within() {}
 @OptionalExpectation annotation class Own
 typealias Marked = OptionalExpectation
 @Marked annotation class OwnByAlias

@@ -197,3 +197,73 @@ fun main() {
     println(f())
     g()
 }
+
+// CASE: enum classes that inherit several implementations
+interface I { val p: Int get() = 1; fun f() = 1 }
+interface M { val p: Int get() = 2; fun f() = 3 }
+interface L { val p: String get() = "L"; fun f() = 2 }
+enum class E : I, M { X }
+enum class F : I, M { X { override val p = 3; override fun f() = 4 }, Y { override val p = 5; override fun f() = 6 } }
+enum class G : I, L { X }
+fun main() {
+    println(F.X.p + F.Y.f())
+    val i: I = F.Y
+    println(i.f())
+    println(E.X.p + (E.X as I).f())
+    println((G.X as I).p)
+    println((G.X as L).p)
+}
+
+// CASE: overrides in the lambda of a builder that need the types of its variables
+interface Src { fun get(): List<Int> }
+interface G<T> { fun get(): T; val x: T; val T.y: T get() = this }
+fun main() {
+    println(buildList {
+        val o = object : Src { override fun get() = listOf(first()) }
+        add(1)
+        addAll(o.get())
+        class L : Src { override fun get() = listOf(last() + 1) }
+        addAll(L().get())
+        val s: Src = L()
+        addAll(s.get())
+    })
+    println(buildList {
+        val o = object : G<Int> { override fun get() = first(); override val x get() = last(); fun z() = 1.y }
+        add(1)
+        val g: G<Int> = o
+        add(o.get() + o.x + g.get() + g.x + o.z())
+    })
+}
+
+// CASE: overrides in the lambda of a builder that don't fit
+// NAMES:
+interface Src { fun get(): List<Int> }
+interface Sup { val x: List<String>; fun g(x: Int): Any }
+fun g() {
+    buildList {
+        val o = object : Src { override fun get() = listOf(first()) }
+        add("")
+        o.get()
+    }
+    buildList {
+        val o = object : Sup { override val x = listOf(first()); override fun g(x: Int) = first() }
+        add(1)
+        o.x
+    }
+    buildList {
+        class L : Src { override fun get() = listOf(first()) }
+        add("")
+        L().get()
+    }
+    buildList {
+        val o = object : Src { override fun get() = this@buildList }
+        add(1)
+        o.get()
+    }
+}
+fun h() = buildList {
+    val o = object : Src { override fun get() = listOf(first()) }
+    add("")
+    o.get()
+}
+fun main() {}

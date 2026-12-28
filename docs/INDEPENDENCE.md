@@ -30,7 +30,7 @@ remain in history.
 | Classpath archives | [archive](../compiler/archive) reads JARs and the compressed resources of JDK images. The JARs of the verifier and the tests come from a [small writer](../compiler/harness/jar.blood). |
 | Server protocol | [protocol](../compiler/protocol) reads and writes JSON lines. |
 | Values of a type known only while running | [inspect](../compiler/inspect) reads the shared type tables. Tree copies, syntax comparison, printing and the tests use it. |
-| Cache keys and profiles | [fingerprint](../compiler/fingerprint) digests cache keys. [profile](../compiler/profile) writes CPU and memory profiles. |
+| Profiles | [profile](../compiler/profile) writes CPU and memory profiles. |
 | Shared tables | [typeid](../compiler/typeid) names the type tags. [gen](../compiler/gen) holds startup data and maps callback numbers and interface methods to functions. |
 | Memory and host operations | [rt](../rt) implements handles, roots, goroutines, strings, maps and slices. |
 | Package tests and Kotlin harness | Tests live beside the package they exercise. [cmd/unittest](../compiler/cmd/unittest) selects a package. The [runner](../compiler/harness) executes it. [bench/conformance](../compiler/bench/conformance) runs Kotlin test data. |
@@ -133,9 +133,23 @@ python3 tools/compare_kotlin.py "${KOTLIN_SOURCE:?}"
 python3 tools/compare_packages.py
 ```
 
-[CI](../.github/workflows/ci.yml) runs these for every pull request, the last
-four as jobs of their own, and fails on any difference from the baseline. A
-change that makes a report better also has to update the report.
+[CI](../.github/workflows/ci.yml) runs these for every pull request and fails on any difference from the
+baseline. A change that makes a report better also has to update the report.
+
+CI also answers whether a change alters the output. The job `programs` records
+the exit code, messages and class files of all 19,900 compiles in the three
+program suites and compares them with those of the commit of main that the pull
+request is merged into. Its summary says `identical` or lists what differs, and
+the artifact `output-differences` has the messages and disassembled classes in
+full. A difference doesn't fail the check, because some changes are meant to
+make one. The same works for any two commits that are on GitHub:
+
+```sh
+gh workflow run outputs.yml -f old=main -f new=BRANCH
+```
+
+A record is kept for 14 days under the name of the compiler's sources, so a
+commit is only built and run once.
 
 [compare_generated.py](../tools/compare_generated.py) writes 3,000 random
 statements from a fixed seed, about number literals, branches, overloads and
@@ -164,7 +178,7 @@ outcome and all eight Kotlin reports. See the [expected skips and known
 differences](BASELINES.md#compiler-tests) and the [app instructions](APPS.md)
 for the fallback, generator and Android tests.
 
-To show that a cleanup changes nothing, keep the older executable and pass
+To compare two builds on your own machine, keep the older executable and pass
 both to [compare_outputs.py](../tools/compare_outputs.py). It runs the Kotlin
 suites and `tests/cases` with a compiler that stands in for the two builds
 and reports every class, message or exit code that differs. It can compile

@@ -459,6 +459,10 @@ that returns one. None has a fix planned yet.
 
 **Refused, but valid**
 
+- A contract's `callsInPlace(f, EXACTLY_ONCE)` with
+  `import kotlin.contracts.InvocationKind.EXACTLY_ONCE` isn't noticed, so
+  `val x: Int; once { x = 1 }; println(x)` is refused. With
+  `InvocationKind.EXACTLY_ONCE` it works.
 - `class C : A, B` with `interface B : A`, if `B` overrides `val x` with a body and
   also has a `context(s: String) val x`. `class C : B, A` compiles.
 - Members that only differ in their context parameters or in the type arguments

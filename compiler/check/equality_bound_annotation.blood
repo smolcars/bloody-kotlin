@@ -1,0 +1,142 @@
+/// Resolves and checks `@EqualityBound(A::class)`.
+namespace check
+
+/// Resolves the equality bound of the parameter of `d`, a function of the class `owner`, if it's an `equals` that overrides the one of
+/// `Any`. As in kotlinc's phase for types, that is the class that the argument names, with stars, or what its typealias stands for. A
+/// bound that isn't resolved is an invalid type. The errors are kept for `checkEqualityBound`.
+pub fn CheckerPtr.declareEqualityBound(c: check.CheckerPtr, d: syntax.FunDeclPtr, owner: types.ClassSymPtr) needs { rt.Go } {
+    // Its return type isn't resolved yet.
+    if !c.strictEqualsOn() || owner.is_nil() || !d.Name().is("equals") || !d.Recv().is_nil() || d.Params().len() != 1 || d.Contexts().len() > 0 { return }
+    let p = d.Params().at(0)
+    if p.Sym().is_nil() || !types.Type.same(p.Sym().Type(), types.AnyType.get_().Nullable()) || !p.Sym().EqualityBound().is_nil() { return }
+    let (a, is_alias) = c.equality_bound_annotation(p)
+    if a.is_nil() { return }
+    if is_alias { c.keep_bound_error(a, check.boundArgPos(a), "UNRESOLVED_EQUALITY_BOUND_ARGUMENT", "Equality bound argument was not resolved during type resolution.") }
+    p.Sym().set_EqualityBound(types.TypePtr.new_(if is_alias { types.InvalidType.get_() } else { c.resolved_bound(a) }))
+}
+
+/// The `@EqualityBound` of the parameter `p`, if it has one, and whether its name is a typealias. kotlinc only finds that out after it
+/// has resolved the bound.
+priv fn CheckerPtr.equality_bound_annotation(c: check.CheckerPtr, p: syntax.ParamPtr) -> (syntax.AnnotationPtr, bool) needs { rt.Go } {
+    for i in 0..p.Annotations().len() {
+        let a = syntax.AnnotationPtr { h: rt.handle(p.Annotations().addr(i)) }
+        if !a.Target().is_empty() && !a.Target().is("param") { continue }
+        let class = c.lookupClass(a.Name())
+        if class.is_nil() || !class.Name().is("kotlin/EqualityBound") { continue }
+        let alias = c.lookupAlias(a.Name())
+        let (d, is_declared) = check.aliasDecl(alias)
+        // In a common file the annotation class is an `expect` one, whatever its `actual typealias` is.
+        if is_declared && d.Actual() && c.inCommon() { continue }
+        return (a, !alias.is_nil())
+    }
+    (syntax.AnnotationPtr {}, false)
+}
+
+/// The bound that the argument of `a` names.
+priv fn CheckerPtr.resolved_bound(c: check.CheckerPtr, a: syntax.AnnotationPtr) -> types.Type needs { rt.Go } {
+    let unresolved = types.InvalidType.get_()
+    let place = a.Args().find_index({ argument => argument.Name.is_empty() || argument.Name.is("bound") })
+    if place < 0 { return unresolved }
+    let at = a.Args().at(place).P
+    let .ClassLit(literal) = syntax.node(a.Args().at(place).X) else { return unresolved }
+    // The phase for types reads the type arguments in `A<*>::class`, and the one for bodies, which gives the literal its type, doesn't.
+    let ref = literal.Ref()
+    let name = if ref.is_nil() { syntax.qualified_name(literal.X()) } else { ref.Name() }
+    if name.is_empty() || !ref.is_nil() && ref.Nullable() { return unresolved }
+    let alias = c.lookupAlias(name)
+    if !alias.is_nil() { return c.bound_of_alias(a, at, alias) }
+    let (classes, values, is_ambiguous) = c.starClasses(name)
+    if is_ambiguous && ref.is_nil() && !name.contains(rt.text(".")) {
+        // Star imports give several classes. The class literal is of the one that is a value too, if there is one, but the phase for
+        // types finds them all (KT-88044).
+        if values.len() == 1 { c.keep_ambiguous_bound(a, at, [check.starProjected(classes.at(i)) for i in 0..classes.len()]) }
+        return unresolved
+    }
+    let class = c.classRef(check.qualifiedExpr(name, at))
+    if class.is_nil() && !name.is("Any") && !name.is("kotlin.Any") { return unresolved }
+    let bound = if class.is_nil() { types.AnyType.get_() } else {
+        class.Ensure()
+        check.starProjected(class)
+    }
+    let of_types_phase = c.class_past_hidden(name)
+    if !class.is_nil() && !of_types_phase.is_nil() && of_types_phase != class {
+        c.keep_ambiguous_bound(a, at, [check.starProjected(of_types_phase), bound])
+        return check.starProjected(of_types_phase)
+    }
+    if !ref.is_nil() && (!ref.Outer().is_nil() || ref.Args().any_match({ argument => argument.Variance() != types.Star })) {
+        // `B<String>::class` is `B<*>` for the phase for bodies.
+        c.keep_ambiguous_bound(a, at, [bound])
+        return unresolved
+    }
+    c.boundDiags(a, check.BoundDiag { p: at, notSuper: true })
+    bound
+}
+
+/// The bound that a typealias stands for, which has to have only stars as type arguments.
+priv fn CheckerPtr.bound_of_alias(c: check.CheckerPtr, a: syntax.AnnotationPtr, at: syntax.Pos, alias: types.AliasSymPtr) -> types.Type needs { rt.Go } {
+    c.resolveAlias(alias)
+    if alias.Type_K() != types.Class || alias.Type_C().is_nil() { return types.InvalidType.get_() }
+    let stars = rt.Map.make<types.TypeParamSymPtr, types.Arg>(0)
+    for i in 0..alias.TypeParams().len() { stars.set(alias.TypeParams().at(i), types.Arg { V: types.Star }) }
+    let bound = types.Subst_Apply(stars, alias.Type())
+    if !bound.A.is_nil() && types.ArgsPtr.List(bound.A).any_match({ argument => argument.V != types.Star }) {
+        c.keep_bound_error(a, at, "EQUALITY_BOUND_ARGUMENT_EXPANDS_TO_NON_STAR_PROJECTED", "Equality bound argument must be a star-projected type, but expands to '${bound.String().to_str()}'.")
+    } else {
+        c.boundDiags(a, check.BoundDiag { p: at, notSuper: true })
+    }
+    bound.NonNull()
+}
+
+/// The class that `A.B` names if `A` is a nested class that is deprecated with the level `HIDDEN`. kotlinc's phase for types starts from
+/// that one, but the one for bodies, like `classRef`, looks further.
+priv fn CheckerPtr.class_past_hidden(c: check.CheckerPtr, name: rt.Str) -> types.ClassSymPtr needs { rt.Go } {
+    let parts = rt.Str.split(name, rt.text("."))
+    if parts.len() < 2 { return types.ClassSymPtr {} }
+    let class = c.nestedClassifier(parts.at(0)).cls
+    if !check.hiddenClass(class) { return types.ClassSymPtr {} }
+    for i in 1..parts.len() {
+        if !class.is_nil() { class = c.nestedOf(class, parts.at(i)) }
+    }
+    class
+}
+
+/// Where the argument of the annotation is.
+priv fn boundArgPos(a: syntax.AnnotationPtr) -> syntax.Pos needs { rt.Go } {
+    if a.Args().len() > 0 && a.Args().at(0).P.Line > 0 { a.Args().at(0).P } else { a.P() }
+}
+
+priv fn CheckerPtr.keep_ambiguous_bound(c: check.CheckerPtr, a: syntax.AnnotationPtr, at: syntax.Pos, candidates: [types.Type]) needs { rt.Go } {
+    let names = with_commas([t.String().to_str() for t in candidates])
+    c.keep_bound_error(a, at, "AMBIGUOUSLY_RESOLVED_EQUALITY_BOUND_ARGUMENT", "Equality bound argument is ambiguous between following candidates: $names.")
+}
+
+priv fn CheckerPtr.keep_bound_error(c: check.CheckerPtr, a: syntax.AnnotationPtr, at: syntax.Pos, error: str, text: str) needs { rt.Go } {
+    c.boundDiags(a, check.BoundDiag { p: at, name: rt.Str.of(error), msg: rt.Str.of(text) })
+}
+
+priv fn CheckerPtr.boundDiags(c: check.CheckerPtr, a: syntax.AnnotationPtr, found: check.BoundDiag) needs { rt.Go } {
+    (parallel.Cache { h: Universe_eqBoundDiags.embedded(c.u().h) }).Store(a.as_node(), rt.Iface { t: typeid.T_check_boundDiag, k: rt.KIND_COPY, d: rt.Ptr.new<check.BoundDiag>(found).h.to_u64() })
+}
+
+/// Reports what is wrong with the `@EqualityBound` `a` on the parameter of `d`, an `equals` of the class `owner`: the error that was
+/// kept, or a bound that isn't a supertype of the class.
+pub fn CheckerPtr.checkEqualityBound(c: check.CheckerPtr, d: syntax.FunDeclPtr, owner: types.ClassSymPtr, a: syntax.AnnotationPtr) needs { rt.Go } {
+    let (stored, is_stored) = (parallel.Cache { h: Universe_eqBoundDiags.embedded(c.u().h) }).Load(a.as_node())
+    if !is_stored { return }
+    let found = rt.load<check.BoundDiag>(gen.expect(stored, typeid.T_check_boundDiag).d * 8)
+    if !found.notSuper {
+        c.errorf(found.p, found.name, rt.text("%s"), rt.slice_of([bridge.text(found.msg)]))
+        return
+    }
+    let bound = d.Params().at(0).Sym().EqualityBound()
+    if bound.is_nil() || bound.K() == types.Invalid { return }
+    let class = check.starProjected(owner)
+    if c.subtype(class, bound.get_()) { return }
+    c.errorf(found.p, rt.text("EQUALITY_BOUND_NOT_SUPERTYPE_OF_CONTAINING_CLASS"), rt.text("Equality bound type '%s' is not a supertype of the containing class '%s'."), rt.slice_of([bridge.kotlin_type(bound.get_()), bridge.kotlin_type(class)]))
+}
+
+/// The program's declaration of a typealias, if it has one.
+pub fn aliasDecl(alias: types.AliasSymPtr) -> (syntax.TypeAliasDeclPtr, bool) needs { rt.Go } {
+    if alias.is_nil() { return (syntax.TypeAliasDeclPtr {}, false) }
+    syntax.TypeAliasDeclPtr.narrow(alias.Decl())
+}

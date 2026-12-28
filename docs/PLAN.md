@@ -260,7 +260,7 @@ the declarations, describes each one to the rules and reports what they return.
 | 4 | `jvmclash`, `jvmsig`, `versionoverload` | 2,008 | yes |
 | 5 | `overloads` | 1,222 | yes |
 | 6 | `classrules`, `operatorof`, `initorder`, `repeatable`, `annottarget`, `annotambig` | 1,479 | yes |
-| 7 | `inherited`, `inheritedprop`, `strict_equals`, `delegationself`, `delegationgeneric` | 2,590 | |
+| 7 | `inherited`, `inheritedprop`, `strict_equals`, `delegationself`, `delegationgeneric` | 2,590 | yes |
 | 8 | `inlinechecks`, `inlinevisible`, `inline` | 2,611 | |
 | 9 | `variance`, `bounds`, `typeparams` | 1,615 | |
 | 10 | `visibility`, which every part uses | 1,530 | |

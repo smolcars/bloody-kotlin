@@ -11,9 +11,6 @@ data class Field(val x: Int) {
 }
 
 @JvmRecord
-data class Changing(val x: Int, var y: Int)
-
-@JvmRecord
 class Plain(val x: Int)
 
 @JvmRecord

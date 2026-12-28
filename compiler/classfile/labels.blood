@@ -1,236 +1,299 @@
 /// Jumps, the places that they lead to, and handlers. The states that can reach a label are
 /// merged, for its frame.
-/// shortcut: labels are records in the shared heap, until codegen owns native code.
 namespace classfile
 
+/// A place in the code, which can be used before it is known.
+@derive(Copy, Eq)
+pub struct Label { at: arena.Ref<Place> }
+
+@derive(Copy)
+struct Place {
+    /// Its offset, once it's known.
+    offset: Option<u64> = .None
+    /// The jumps that wait for it.
+    waiting: arena.Row<Distance> = arena.Row {}
+    /// The state of its code, once a path leads there.
+    frame: Option<State> = .None
+    /// For a join, the type of the value on top of the stack.
+    joined: Option<Type> = .None
+    /// Whether its frame is from a class file: the locals that all paths have to have, and below
+    /// which slot they can have more.
+    fixed: bool = false
+    required: Slots = Slots {}
+    below: u64 = 0
+    /// Those that they have, if there was a path.
+    more: Option<Slots> = .None
+    /// Whether a jump or a handler leads there.
+    jumped: bool = false
+}
+
+/// What the code knows at a place.
+@derive(Copy)
+struct State { stack: arena.Row<Type>, assigned: Slots, uninitialized: bool }
+
+/// Where the distance to a label is: `at` is the offset that it's counted from.
+@derive(Copy)
+struct Distance { at: u64, place: u64, wide: bool }
+
+/// A jump, and if it's for a condition, the state behind it.
+@derive(Copy)
+struct Branch { at: u64, place: u64, wide: bool, target: Label, next: Option<State> }
+
+/// Which exceptions in the code between two offsets lead to a label: those of the constant's class, or all for 0.
+@derive(Copy)
+struct ExceptionHandler { start: u64, end: u64, target: Label, class: u16 }
+
+/// What a handler has to know of the place where its try starts.
+@derive(Copy)
+pub struct Snapshot { assigned: Slots = Slots {}, reachable: bool = false, uninitialized: bool = false }
+
 /// A place in the code, before it is known.
-pub fn NewLabel() -> LabelPtr needs { rt.Go } { LabelPtr.new_(Label { pos: -1 }) }
+pub fn Label.new() -> Label needs { arena.Memory } { Label { at: arena.Ref.new(Place {}) } }
 
 /// A label that paths reach with a reference on top of the stack, whose types can differ. The
-/// frame has the type with this descriptor, which they all have in common.
-pub fn NewJoin(desc: rt.Str) -> LabelPtr needs { rt.Go } { LabelPtr.new_(Label { pos: -1, top: VtypePtr.new_(typeOf(desc)) }) }
+/// frame has this type, which they all have in common.
+pub fn Label.join(t: Type) -> Label needs { arena.Memory } { Label { at: arena.Ref.new(Place { joined: .Some(t) }) } }
 
 /// A label whose frame is known: the types on the stack, and the locals that have a value. It
 /// is for code copied from a class file. Paths to it are checked, not merged, except for the
-/// locals that Below is for, and its code can be reached before one leads there, as in a loop
-/// that is tested at its end.
-pub fn CodePtr.NewFrameLabel(c: CodePtr, stack: rt.Slice<Vtype>, assigned: rt.Slice<i64>) -> LabelPtr needs { rt.Go } {
-    let slots = rt.Slice.nil<u64>()
-    for i in 0..assigned.len() { slots = with_bit(slots, assigned.at(i)) }
-    let state = StatePtr.new_(State { stack: stack.duplicate(), assigned: slots, uninitThis: c.uninitThis() })
-    LabelPtr.new_(Label { pos: -1, frame: state, fixed: true, min: slots.duplicate() })
+/// locals that `add_below` is for, and its code can be reached before one leads there, as in a
+/// loop that is tested at its end.
+pub fn Code.label_with_frame(c: Code, stack: [Type], assigned: [u64]) -> Label needs { arena.Memory } {
+    let slots = Slots {}
+    for slot in assigned { slots.add(slot) }
+    let frame = State { stack: arena.Row.of(stack), assigned: slots, uninitialized: c.uninitialized }
+    Label { at: arena.Ref.new(Place { frame: .Some(frame), fixed: true, required: slots.copy_of() }) }
 }
 
 /// Lets the paths to a label with a known frame add the locals below a slot that have a value
 /// on all of them: the frames of an inlined function don't know of those of its caller that
 /// an inlined lambda sets.
-pub fn LabelPtr.Below(l: LabelPtr, slot: i64) needs { rt.Go } { l.set_below(slot) }
+pub fn Label.add_below(l: Label, slot: u64) needs { arena.Memory } { l.at.update { p => p.below = slot } }
 
-/// The state here, for Catch.
-pub fn CodePtr.Snapshot(c: CodePtr) -> Snapshot needs { rt.Go } { Snapshot { assigned: c.assigned().duplicate(), reachable: c.reachable(), uninitThis: c.uninitThis() } }
+fn Label.offset(l: Label) -> Option<u64> needs { arena.Memory } { l.at.get().offset }
 
-priv fn CodePtr.state(c: CodePtr) -> StatePtr needs { rt.Go } {
-    StatePtr.new_(State { stack: c.stack().duplicate(), assigned: c.assigned().duplicate(), uninitThis: c.uninitThis() })
+fn Label.is_behind(l: Label, at: u64) -> bool needs { arena.Memory } { l.offset() is .Some(offset) && offset > at }
+
+/// The state here, for `handle`.
+pub fn Code.snapshot(c: Code) -> Snapshot needs { arena.Memory } {
+    Snapshot { assigned: c.assigned.copy_of(), reachable: c.reachable, uninitialized: c.uninitialized }
+}
+
+priv fn Code.state(c: Code) -> State needs { arena.Memory } {
+    State { stack: arena.Row.of(c.stack.view()), assigned: c.assigned.copy_of(), uninitialized: c.uninitialized }
 }
 
 /// Jumps to a label, with goto or if a condition is true.
-pub fn CodePtr.Jump(c: CodePtr, op: u8, l: LabelPtr) needs { rt.Go } {
-    if !c.reachable() { return }
+pub fn Code.jump(mut c: Code, op: u8, l: Label) needs { arena.Memory } {
+    if !c.reachable { return }
     let always = op == GOTO
-    if jvm.effect_of(op) is .Some(effect) { c.popN(effect.pops.len().to_i64()) }
-    c.trace(if always { traceGoto } else { traceBranch }, -1, rt.slice_of<LabelPtr>([l]))
-    let at = c.Pos()
+    if jvm.effect_of(op) is .Some(effect) { c.pop_values(effect.pops.len()) }
+    c.note(if always { .Goto } else { .Branch }, [l])
+    let at = c.position()
     c.emit([op, 0, 0])
-    c.branch(l, Fixup { at: at, patch: at + 1 })
-    if always { c.set_reachable(false) }
+    c.branch(l, Distance { at: at, place: at + 1, wide: false })
+    if always { c.reachable = false }
 }
 
 priv const GOTO: u8 = 167
 
-/// Goes to one of the targets for the keys from `low` on, or else to `dflt`. The key is on
+/// Goes to one of the targets for the keys from `low` on, or else to `other`. The key is on
 /// the stack.
-pub fn CodePtr.TableSwitch(c: CodePtr, low: i32, dflt: LabelPtr, targets: rt.Slice<LabelPtr>) needs { rt.Go } {
-    if !c.reachable() { return }
-    let at = c.start_switch(170, dflt, targets)
+pub fn Code.table_switch(mut c: Code, low: i32, other: Label, targets: [Label]) needs { arena.Memory } {
+    if !c.reachable { return }
+    let at = c.start_switch(170, other, targets)
     c.word(low)
-    c.word((low.to_i64() + targets.len() - 1).to_i32())
-    for i in 0..targets.len() { c.case(at, targets.at(i)) }
-    c.set_reachable(false)
+    c.word((low.to_i64() + targets.len().to_i64() - 1).to_i32())
+    for target in targets { c.case(at, target) }
+    c.reachable = false
 }
 
-/// Goes to the target of a key, or else to `dflt`. The keys are in ascending order.
-pub fn CodePtr.LookupSwitch(c: CodePtr, dflt: LabelPtr, keys: rt.Slice<i32>, targets: rt.Slice<LabelPtr>) needs { rt.Go } {
-    if !c.reachable() { return }
-    let at = c.start_switch(171, dflt, targets)
+/// Goes to the target of a key, or else to `other`. The keys are in ascending order.
+pub fn Code.lookup_switch(mut c: Code, other: Label, keys: [i32], targets: [Label]) needs { arena.Memory } {
+    if !c.reachable { return }
+    let at = c.start_switch(171, other, targets)
     c.word(keys.len().to_i32())
     for i in 0..targets.len() {
-        c.word(keys.at(i))
-        c.case(at, targets.at(i))
+        c.word(keys[i])
+        c.case(at, targets[i])
     }
-    c.set_reachable(false)
+    c.reachable = false
 }
 
 /// Writes a switch up to its first operand, which is at a multiple of 4. Gives its offset.
-priv fn CodePtr.start_switch(c: CodePtr, op: u8, dflt: LabelPtr, targets: rt.Slice<LabelPtr>) -> i64 needs { rt.Go } {
-    c.trace(traceGoto, -1, rt.slice_of<LabelPtr>([dflt]).push_all(targets))
-    c.popN(1)
-    let at = c.Pos()
+priv fn Code.start_switch(mut c: Code, op: u8, other: Label, targets: [Label]) -> u64 needs { arena.Memory } {
+    let all = targets.to_vec()
+    all.push(other)
+    c.note(.Goto, all)
+    c.pop_values(1)
+    let at = c.position()
     c.emit([op])
-    while c.Pos() % 4 != 0 { c.emit([0]) }
-    c.case(at, dflt)
+    while c.position() % 4 != 0 { c.emit([0]) }
+    c.case(at, other)
     at
 }
 
 /// Writes the distance of a switch's target.
-priv fn CodePtr.case(c: CodePtr, switch: i64, target: LabelPtr) needs { rt.Go } {
-    let place = c.Pos()
+priv fn Code.case(mut c: Code, switch: u64, target: Label) needs { arena.Memory } {
+    let place = c.position()
     c.word(0)
-    c.branch(target, Fixup { at: switch, patch: place, wide: true })
+    c.branch(target, Distance { at: switch, place: place, wide: true })
 }
 
-priv fn CodePtr.word(c: CodePtr, value: i32) needs { rt.Go } { c.set_buf(rt.binary.big.append32(c.r#buf(), value.to_u32())) }
+priv fn Code.word(mut c: Code, value: i32) needs { arena.Memory } { c.emit(four_bytes(value)) }
 
-/// Makes a label the handler for a class's exceptions, or for all if it's "", in the code
+priv fn four_bytes(value: i32) -> [u8; 4] {
+    let v = value.to_i64()
+    [high(v >> 16), low(v >> 16), high(v), low(v)]
+}
+
+/// Makes a label the handler for a class's exceptions, or for all without one, in the code
 /// between pairs of offsets. Inner handlers come first. Unless the label's frame is known, the
 /// exception is on the stack there, and the locals have a value that had one at the start of
 /// the try: a slot is never used for a second local. Empty ranges don't count.
-pub fn CodePtr.Catch(c: CodePtr, s: Snapshot, ranges: rt.Slice<[i64; 2]>, l: LabelPtr, catchType: rt.Str) needs { rt.Go } {
-    if !s.reachable { return }
-    let any = catchType.len() == 0
-    let number: u16 = if any { 0 } else { c.pool().Class(catchType) }
-    let handlers = c.handlers()
-    for i in 0..ranges.len() {
-        let range = ranges.at(i)
-        if range[0] < range[1] { handlers = handlers.push(Handler_ { start: range[0], end: range[1], handler: l, catchType: number }) }
+pub fn Code.handle(mut c: Code, start: Snapshot, ranges: [(u64, u64)], l: Label, class: Option<arena.Bytes>) needs { arena.Memory } {
+    if !start.reachable { return }
+    let number = if class is .Some(name) { c.constant { p => p.class(name.view()) } } else { 0 }
+    let before = c.handlers.len()
+    for (from, to) in ranges { if from < to { c.handlers.push(ExceptionHandler { start: from, end: to, target: l, class: number }) } }
+    if c.handlers.len() == before { return }
+    l.at.update { p =>
+        p.jumped = true
+        if !p.fixed {
+            let exception = Type.Object(class ?? arena.Bytes.lasting("java/lang/Throwable"))
+            p.frame = .Some(State { stack: arena.Row.of([exception]), assigned: start.assigned.copy_of(), uninitialized: start.uninitialized })
+        }
     }
-    if handlers.len() == c.handlers().len() { return }
-    c.set_handlers(handlers)
-    l.set_jumped(true)
-    if l.fixed() { return }
-    let exception = ObjectType(if any { rt.text("java/lang/Throwable") } else { catchType })
-    l.set_frame(StatePtr.new_(State { stack: rt.slice_of<Vtype>([exception]), assigned: s.assigned.duplicate(), uninitThis: s.uninitThis }))
 }
 
 /// Places a label here. The code behind it starts with the state that is merged from all paths.
-pub fn CodePtr.Place(c: CodePtr, l: LabelPtr) needs { rt.Go } {
-    l.set_pos(c.Pos())
-    let jumps = l.fixups()
-    for i in 0..jumps.len() { c.patch(jumps.at(i), l.pos()) }
-    l.set_fixups(rt.Slice.nil<Fixup>())
+pub fn Code.place(mut c: Code, l: Label) needs { arena.Memory } {
+    let here = c.position()
+    for d in l.at.get().waiting.view() { c.patch(d, here) }
+    l.at.update { p =>
+        p.offset = .Some(here)
+        p.waiting = arena.Row {}
+    }
     // Code behind a goto needs a frame.
-    if c.reachable() { c.merge(l) } else if l.fixed() { l.set_jumped(true) }
-    let state = l.frame()
-    if state.is_nil() { return }
-    c.set_reachable(true)
-    c.set_stack(c.stack().sub(0, 0).push_all(state.stack()))
-    let depth = 0i64
-    for i in 0..c.stack().len() { depth += c.stack().at(i).size() }
-    c.set_depth(depth)
-    c.set_max(std.num.max(c.max(), depth))
-    c.set_assigned(c.assigned().sub(0, 0).push_all(state.assigned()))
-    c.set_uninitThis(state.uninitThis())
-    c.set_placed(c.placed().push(l))
+    if c.reachable { c.merge(l) } else if l.at.get().fixed { l.at.update { p => p.jumped = true } }
+    let state = l.at.get().frame ?? { return }
+    c.reachable = true
+    c.stack.truncate(0)
+    c.stack.append(state.stack.view())
+    let depth = 0u64
+    for t in c.stack.view() { depth += t.size() }
+    c.deepen(depth)
+    c.assigned.words.truncate(0)
+    c.assigned.words.append(state.assigned.words.view())
+    c.uninitialized = state.uninitialized
+    c.placed.push(l)
 }
 
-/// Writes the distance to a label. One that doesn't fit makes Err widen the jumps.
-priv fn CodePtr.patch(c: CodePtr, f: Fixup, target: i64) needs { rt.Go } {
-    let distance = target - f.at
-    if f.wide { return rt.binary.big.put32(c.r#buf().from(f.patch), distance.to_i32().to_u32()) }
-    if distance < -32768 || distance > 32767 { return c.set_resize(true) }
-    c.r#buf().set(f.patch, high(distance))
-    c.r#buf().set(f.patch + 1, low(distance))
+/// Writes the distance to an offset. One that doesn't fit makes `finish` widen the jumps.
+priv fn Code.patch(mut c: Code, d: Distance, target: u64) needs { arena.Memory } {
+    let distance = target.to_i64() - d.at.to_i64()
+    if d.wide {
+        let bytes = four_bytes(distance.to_i32())
+        for i in 0u64..4 { c.bytes.set(d.place + i, bytes[i]) }
+        return
+    }
+    if distance < -32768 || distance > 32767 {
+        c.too_far = true
+        return
+    }
+    c.bytes.set(d.place, high(distance))
+    c.bytes.set(d.place + 1, low(distance))
 }
 
 /// Adds a path from here to a label. A long jump for a condition gets another one over it, so
 /// it needs the state for the code behind it.
-priv fn CodePtr.branch(c: CodePtr, l: LabelPtr, f: Fixup) needs { rt.Go } {
-    let conditional = !f.wide && c.r#buf().at(f.at) != GOTO
-    c.set_edges(c.edges().push(BranchEdge { fixup: f, target: l, fall: if conditional { c.state() } else { StatePtr {} } }))
-    l.set_jumped(true)
-    if l.pos() < 0 {
+priv fn Code.branch(mut c: Code, l: Label, d: Distance) needs { arena.Memory } {
+    let conditional = !d.wide && c.bytes.at(d.at) != GOTO
+    c.jumps.push(Branch { at: d.at, place: d.place, wide: d.wide, target: l, next: if conditional { .Some(c.state()) } else { .None } })
+    l.at.update { p => p.jumped = true }
+    let .Some(offset) = l.offset() else {
         c.merge(l)
-        l.set_fixups(l.fixups().push(f))
-        return
+        return l.at.update { p => p.waiting.push(d) }
     }
-    if l.fixed() { c.check_frame(l) } else { c.check_label(l) }
-    c.patch(f, l.pos())
+    if l.at.get().fixed { c.check_frame(l) } else { c.check_label(l) }
+    c.patch(d, offset)
 }
 
 /// Merges the state here into that of a label that isn't placed yet. A local has a value there
 /// if it has one on all paths. null is any reference, and else the types on the stack are the
 /// same, except for the top one of a join.
-priv fn CodePtr.merge(c: CodePtr, l: LabelPtr) needs { rt.Go } {
-    if l.fixed() {
+priv fn Code.merge(mut c: Code, l: Label) needs { arena.Memory } {
+    let place = l.at.get()
+    if place.fixed {
         c.check_frame(l)
-        if l.below() > 0 { c.add_below(l) }
+        if place.below > 0 { c.merge_below(l) }
         return
     }
-    let state = l.frame()
-    let (stack, own) = (state_stack(state), c.stack())
-    let last = own.len() - 1
-    if state.is_nil() {
+    let count = c.stack.len()
+    let .Some(state) = place.frame else {
         let first = c.state()
-        if !l.top().is_nil() && last >= 0 { first.stack().set(last, l.top().get_()) }
-        l.set_frame(first)
-        return
+        if place.joined is .Some(t) && count > 0 { first.stack.set(count - 1, t) }
+        return l.at.update { p => p.frame = .Some(first) }
     }
-    if stack.len() != own.len() { return c.other_depth(stack, "label") }
-    if state.uninitThis() != c.uninitThis() { return c.problem(rt.text("paths to a label differ in whether the super constructor was called")) }
-    for i in 0..own.len() {
-        let (there, here) = (stack.at(i), own.at(i))
-        if Vtype.same(there, here) || i == last && !l.top().is_nil() || here.tag == NULL && there.isRef() { continue }
-        if there.tag == NULL && here.isRef() { stack.set(i, here) } else {
-            c.problem(rt.Str.of("stack value $i at label has types ").concat(there.shown()).concat(rt.text(" and ")).concat(here.shown()))
+    if state.stack.len() != count { return c.other_depth(state.stack.len(), b"label") }
+    if state.uninitialized != c.uninitialized { return c.report([b"paths to a label differ in whether the super constructor was called"]) }
+    for i in 0..count {
+        let (there, here) = (state.stack.at(i), c.stack.at(i))
+        if there.same(here) || i + 1 == count && place.joined.is_some() || here is .Null && there.is_reference() { continue }
+        if there is .Null && here.is_reference() { state.stack.set(i, here) } else {
+            c.report(["stack value $i at label has types ", there.shown().view(), b" and ", here.shown().view()])
         }
     }
-    bitset_and(state.assigned(), c.assigned())
+    state.assigned.keep_only(c.assigned)
 }
 
-priv fn state_stack(s: StatePtr) -> rt.Slice<Vtype> needs { rt.Go } { if s.is_nil() { rt.Slice.nil<Vtype>() } else { s.stack() } }
-
-/// See Below.
-priv fn CodePtr.add_below(c: CodePtr, l: LabelPtr) needs { rt.Go } {
-    let more = rt.Slice.nil<u64>()
-    for slot in 0..l.below() { if bitset_has(c.assigned(), slot) { more = with_bit(more, slot) } }
-    if l.reached() { bitset_and(l.ext(), more) } else {
-        l.set_ext(more)
-        l.set_reached(true)
+/// See `add_below`.
+priv fn Code.merge_below(c: Code, l: Label) needs { arena.Memory } {
+    let place = l.at.get()
+    let more = Slots {}
+    for slot in 0..place.below { if c.assigned.has(slot) { more.add(slot) } }
+    if place.more is .Some(before) {
+        before.keep_only(more)
+        more = before
     }
-    l.frame().set_assigned(either(l.min(), l.ext()))
+    l.at.update { p =>
+        p.more = .Some(more)
+        if p.frame is .Some(state) { p.frame = .Some(State { assigned: p.required.or(more), ..state }) }
+    }
 }
 
 /// Checks a path to a label with a known frame. The frame is from a class file, so only the
 /// kinds of the values are compared: whether a class is a subclass is for the JVM to check.
-priv fn CodePtr.check_frame(c: CodePtr, l: LabelPtr) needs { rt.Go } {
-    let state = l.frame()
-    c.check_stack(state, "branch to frame", rt.text("branch to a frame across the super constructor call"), { there, here, _ => there.isRef() && here.isRef() })
-    if !bitset_covers(c.assigned(), l.min()) || l.pos() >= 0 && !bitset_covers(c.assigned(), state.assigned()) {
-        c.problem(rt.text("branch to frame from a state where fewer locals hold a value"))
+priv fn Code.check_frame(mut c: Code, l: Label) needs { arena.Memory } {
+    let place = l.at.get()
+    let state = place.frame ?? { return }
+    c.check_stack(state, b"branch to frame", b"branch to a frame across the super constructor call", { there, here, _ => there.is_reference() && here.is_reference() })
+    if !c.assigned.covers(place.required) || place.offset.is_some() && !c.assigned.covers(state.assigned) {
+        c.report([b"branch to frame from a state where fewer locals hold a value"])
     }
 }
 
 /// Checks a jump back: the code there must be right for the state here too.
-priv fn CodePtr.check_label(c: CodePtr, l: LabelPtr) needs { rt.Go } {
-    let state = l.frame()
-    if state.is_nil() { return c.problem(rt.text("jump back to unreachable code")) }
-    let join = !l.top().is_nil()
-    let last = state.stack().len() - 1
-    c.check_stack(state, "branch to label", rt.text("branch to a label across the super constructor call"), { there, here, i => join && i == last || here.tag == NULL && there.isRef() })
-    if !bitset_covers(c.assigned(), state.assigned()) { c.problem(rt.text("branch to label from a state where fewer locals hold a value")) }
+priv fn Code.check_label(mut c: Code, l: Label) needs { arena.Memory } {
+    let place = l.at.get()
+    let state = place.frame ?? { return c.report([b"jump back to unreachable code"]) }
+    let join = place.joined.is_some()
+    let count = state.stack.len()
+    c.check_stack(state, b"branch to label", b"branch to a label across the super constructor call", { there, here, i => join && i + 1 == count || here is .Null && there.is_reference() })
+    if !c.assigned.covers(state.assigned) { c.report([b"branch to label from a state where fewer locals hold a value"]) }
 }
 
 /// Checks that the stack here is as in a state, but for types that can differ.
-priv fn CodePtr.check_stack(c: CodePtr, state: StatePtr, place: str, across: rt.Str, fits: (Vtype, Vtype, i64) -> bool) needs { rt.Go } {
-    let (stack, own) = (state.stack(), c.stack())
-    if stack.len() != own.len() { return c.other_depth(stack, place) }
-    if state.uninitThis() != c.uninitThis() { return c.problem(across) }
-    for i in 0..own.len() {
-        let (there, here) = (stack.at(i), own.at(i))
-        if Vtype.same(there, here) || fits(there, here, i) { continue }
-        c.problem(rt.Str.of("stack value $i at $place has type ").concat(here.shown()).concat(rt.text(", not ")).concat(there.shown()))
+priv fn Code.check_stack(mut c: Code, state: State, place: [u8], across: [u8], fits: (Type, Type, u64) -> bool) needs { arena.Memory } {
+    if state.stack.len() != c.stack.len() { return c.other_depth(state.stack.len(), place) }
+    if state.uninitialized != c.uninitialized { return c.report([across]) }
+    for i in 0..c.stack.len() {
+        let (there, here) = (state.stack.at(i), c.stack.at(i))
+        if there.same(here) || fits(there, here, i) { continue }
+        c.report(["stack value $i at ", place, b" has type ", here.shown().view(), b", not ", there.shown().view()])
     }
 }
 
-priv fn CodePtr.other_depth(c: CodePtr, stack: rt.Slice<Vtype>, place: str) needs { rt.Go } {
-    c.problem(rt.Str.of("inconsistent stack depth at $place: ${stack.len()} vs ${c.stack().len()} values"))
+priv fn Code.other_depth(mut c: Code, count: u64, place: [u8]) needs { arena.Memory } {
+    c.report([b"inconsistent stack depth at ", place, ": $count vs ${c.stack.len()} values"])
 }

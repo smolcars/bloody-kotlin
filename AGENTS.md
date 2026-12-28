@@ -30,7 +30,7 @@ Reject unsupported work explicitly. Never substitute another compiler.
 | Text, files, hashing, formatting or other library functions | The owning package in the [source guide](docs/INDEPENDENCE.md) |
 | Memory, strings, maps, slices, threads or host operations | The Blood runtime under `rt/` |
 | Gradle integration and proof of compilation | The hook and audit under `tools/apps/` |
-| Tools that check the compiler | [tools/proof](docs/INDEPENDENCE.md#tools-in-blood) for those in Blood, else `tools/` |
+| Tools that check the compiler | [tools/proof](docs/INDEPENDENCE.md#tools-in-blood) |
 
 Edit Blood directly. There is one implementation for the CLI and tests.
 Preserve type tags, data offsets, dispatch tables and runtime rooting

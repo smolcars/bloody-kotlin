@@ -1,0 +1,171 @@
+/// The repository, the work folder and the compiler that was built there.
+namespace work
+
+/// What the tools use of the host.
+pub bundle System = { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio }
+
+/// Why a tool can't check anything, or what it found wrong.
+pub struct Refused { why: str }
+
+pub fn refuse(why: str) -> Refused { Refused { why: why.clone() } }
+
+pub const COMPILER: str = "bloody-kotlin"
+priv const BLOOD: str = "blood 0.0.25 "
+/// The hash of the build.blood that this program was made with. A test says when it has to change.
+pub const BUILDER: str = "7f2af478bfbc2d8a554af9b82c2c77e5c5a26ab2c4771dbbc410625b5e00bdae"
+/// No command of ours takes this long, in nanoseconds.
+priv const HOUR: u64 = 3_600_000_000_000
+
+/// The work folder, which has to be on a volume of its own.
+pub fn folder() -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, Refused } {
+    let work = variable("BLOODY_KOTLIN_WORK")?
+    if !std.path.is_abs(work) || !is_folder(work)? || std.sys.Fs.resolve(work)? != work { fail refuse("Need an existing absolute work folder") }
+    let inner = work.clone()
+    loop {
+        let outer = std.path.parent(inner) ?? "/"
+        if outer == "/" || outer == inner { fail refuse("Work folder must be on a mounted external volume") }
+        let above = std.path.parent(outer) ?? "/"
+        // The root of a volume is on another device than the folder that it is mounted in.
+        if std.sys.Fs.stat(outer)?.dev != std.sys.Fs.stat(above)?.dev { return work }
+        inner = outer
+    }
+}
+
+/// A new folder for a tool's own files, on the work volume.
+pub fn scratch(prefix: str) -> std.test.TempDir needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, Refused } {
+    let base = std.path.join(folder()?, "tmp")
+    std.sys.Fs.make_dir_all(base)?
+    std.test.TempDir.new_in(base, prefix)?
+}
+
+/// An environment variable that has to be there.
+pub fn variable(name: str) -> str needs { std.sys.Env } fails { Refused } {
+    let .Some(value) = std.sys.Env.var(name) else { fail refuse("Set $name") }
+    value
+}
+
+/// Kotlin's standard library.
+pub fn library() -> str needs { std.sys.Env } fails { Refused } { std.path.join(variable("KOTLIN_HOME")?, "lib/kotlin-stdlib.jar") }
+
+priv fn is_folder(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.exists(path)? && std.sys.Fs.stat(path)?.kind == .Dir
+}
+
+/// The compiler to check: the given one, or the one that was built from these sources.
+pub fn compiler(given: Option<str>) -> str needs { System } fails { std.sys.IoError, Refused } {
+    if given is .Some(path) { return std.sys.Fs.resolve(path)? }
+    let built = std.path.join(std.path.join(folder()?, "bin"), COMPILER)
+    verify_origin(built)?
+    built
+}
+
+/// Fails unless a build has the content that its record says, and was made from the sources and by the tools of now.
+priv fn verify_origin(binary: str) needs { System } fails { std.sys.IoError, Refused } {
+    if !is_made_from(binary, origin(".", lto_mode(.None)?)?)? { fail refuse("$COMPILER, its sources, toolchain, build options or Gradle hook changed since the build") }
+}
+
+/// Whether the record beside an executable says that it was made from `origin`, and the executable is still the same.
+pub fn is_made_from(binary: str, origin: Map<str, str>) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(binary)? || !std.sys.Fs.exists("$binary.json")? { return false }
+    // 64 is the owner's right to run it.
+    if std.sys.Fs.stat(binary)?.mode.to_u32() & 64 == 0 { return false }
+    let record = try { std.json.decode<Map<str, str>>(std.sys.Fs.read_text("$binary.json")?)? } catch {
+        std.json.Bad { .. } | std.Malformed { .. } => { return false }
+        _ => ?
+    }
+    if record.len() != origin.len() + 1 || record.lookup("sha256") != .Some(digest(binary)?) { return false }
+    for key in origin.keys_view() {
+        if record.lookup(key) != origin.lookup(key) { return false }
+    }
+    true
+}
+
+/// Everything that a build in the checkout `root` depends on.
+pub fn origin(root: str, lto: str) -> Map<str, str> needs { System } fails { std.sys.IoError, Refused } {
+    let version = std.sys.Process.run_status(blood_version())?.stdout.trim()
+    if !version.starts_with(BLOOD) { fail refuse("Use Blood 0.0.25") }
+    let now: Map<str, str> = Map.new()
+    now.insert("target", COMPILER.clone())
+    now.insert("blood", version)
+    now.insert("sources", sources(root)?)
+    now.insert("builder", digest(std.path.join(root, "tools/proof/build.blood"))?)
+    now.insert("hook", digest(std.path.join(root, "tools/apps/use-kc.init.gradle.kts"))?)
+    now.insert("lto", lto.clone())
+    now
+}
+
+/// How the compiler is linked: as asked, as BLOODY_KOTLIN_LTO says, or with ThinLTO.
+pub fn lto_mode(given: Option<str>) -> str needs { std.sys.Env } fails { Refused } {
+    let mode = given ?? std.sys.Env.var("BLOODY_KOTLIN_LTO") ?? "thin"
+    if mode != "thin" && mode != "off" { fail refuse("Unsupported LTO mode: $mode") }
+    mode.clone()
+}
+
+priv fn blood_version() -> std.sys.Command {
+    let command = std.sys.command("blood")
+    command.args = ["--version"]
+    command
+}
+
+/// The names of the files in a checkout that the compiler is built from.
+priv fn source_files(root: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let names: Vec<str> = ["workspace.blood"]
+    for package in ["compiler", "rt"] {
+        let found = std.fs_ops.walk_dir_report(std.path.join(root, package))?
+        if !found.skipped.is_empty() { fail refuse("Can't read ${found.skipped[0]}") }
+        for entry in found.entries {
+            if entry.path.ends_with(".blood") { names.push(std.path.relative(root, entry.path)) }
+        }
+    }
+    // By folder: a/b comes before a.b.
+    names.sort_by { a, b => a.replace("/", "\0").cmp(b.replace("/", "\0")) }
+    names
+}
+
+/// When the newest change of a source was. It also moves on if a file gets back what it had.
+pub fn last_change(root: str) -> i64 needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let newest = 0i64
+    for name in source_files(root)? {
+        let changed = std.sys.Fs.lstat(std.path.join(root, name))?.changed.ns
+        if changed > newest { newest = changed }
+    }
+    newest
+}
+
+/// The hash of everything in a checkout that the compiler is built from, as tools/apps/artifacts.py computes it.
+priv fn sources(root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let hash = std.crypto.Sha256.new()
+    for name in source_files(root)? {
+        let file = std.path.join(root, name)
+        if std.sys.Fs.lstat(file)?.kind != .File { fail refuse("Expected a regular source file for $name") }
+        hash.update(name)
+        hash.update(b"\0")
+        hash.update(std.crypto.sha256(std.sys.Fs.read(file)?))
+    }
+    std.enc.hex_str(hash.finish())
+}
+
+/// A file's SHA-256 in hexadecimal.
+pub fn digest(file: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.enc.hex_str(std.crypto.sha256(std.sys.Fs.read(file)?))
+}
+
+/// The text of a file.
+pub fn read(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    std.sys.Fs.read_text(path) catch {
+        std.Malformed => fail refuse("$path isn't UTF-8")
+        _ => ?
+    }
+}
+
+/// What a command prints that has to work.
+pub fn run(folder: str, program: str, args: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError, Refused } {
+    let command = std.sys.command(program)
+    std.sys.in_dir(mut command, folder)
+    command.args = args.clone()
+    command.timeout_ns = HOUR
+    let done = std.sys.run_bytes(command, 0)?
+    if done.timed_out { fail refuse("$program took too long") }
+    if !(done.status is .Code(0)) { fail refuse("$program: ${std.text.from_utf8_lossy(done.stderr)}") }
+    std.text.from_utf8_lossy(done.stdout)
+}

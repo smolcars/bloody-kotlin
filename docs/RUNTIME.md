@@ -69,7 +69,7 @@ It also covers a 301-file program, changing class paths, diagnostics,
 broken input, syntax errors and hundreds of small compiles.
 
 ```sh
-python3 tools/check_files.py
+proof check-files
 ```
 
 This compiles missing, unreadable and odd files, and writes to broken pipes
@@ -78,7 +78,7 @@ and full disks. On Linux it compares messages, exit codes and outputs with
 with an older executable instead, also on macOS.
 
 ```sh
-python3 tools/check_options.py
+proof check-options
 ```
 
 This checks what the options do, with the messages and exit codes in
@@ -86,13 +86,13 @@ This checks what the options do, with the messages and exit codes in
 programs with syntax errors. `--compiler` checks another executable.
 
 ```sh
-python3 tools/check_repeats.py
+proof check-repeats
 ```
 
 The compiler generates a program's files at the same time. This compiles
 programs in which one file copies the inline functions of the other 10 times
 each, and fails if the classes aren't always the same. `--compiler` checks
-another executable.
+another executable. `proof` has the [tools in Blood](INDEPENDENCE.md#tools-in-blood).
 
 To compare the speed of two versions, keep the older executable outside the
 checkout and pass it to `check_server.py` with `--baseline`. The order

@@ -1,0 +1,178 @@
+/// Checks that the classes of a program are always the same. Files are generated at the same time, so it compiles programs many times. Classes of
+/// libraries are loaded when something asks for them, so it also compiles one where only the code generator does, alone and with another file that
+/// loads the class before.
+namespace check_repeats
+
+/// Compile programs many times and check that the classes are always the same.
+@derive(cli.Command)
+@cli.Command(name: "check-repeats")
+priv struct Options {
+    @cli.Command(help: "Check this one instead of the one that was built")
+    compiler: Option<str>
+    @cli.Command(default: "10")
+    runs: u64
+}
+
+priv const COUNT: u64 = 40
+priv const CLASSES: [(str, str); 2] = [("class", "class C%N(val n: Int)"), ("value class", "@JvmInline value class C%N(val n: Int)")]
+priv const HEAD: str = "package l
+interface R { fun go(): Int }
+suspend fun pause() = 1
+inline fun made(crossinline b: suspend () -> Int): suspend () -> Int = { b() }
+"
+priv const NAME: str = "T::class.java.name.length"
+
+// The class of `c`, KClass, is one that only the class file of the annotation names.
+priv const ANNOTATION: str = "package p;
+@java.lang.annotation.Retention(java.lang.annotation.RetentionPolicy.RUNTIME) public @interface Marked { Class<?> c() default String.class; }
+"
+priv const CREATES: str = "fun main() = println(p.Marked().hashCode())\n"
+priv const NAMES: str = "fun other(c: kotlin.reflect.KClass<*>) = c\n"
+
+/// Inline members with an object, whose class both files write: the member's file its own, the other one the copy of the call.
+priv struct Program { name: str, members: Vec<str>, call: str }
+
+priv fn object(result: str) -> str { "object : R { override fun go() = $result }" }
+
+priv fn programs() -> Vec<Program> {
+    let default = object(NAME)
+    // With many, as only one leaves too little time for another file to come in between.
+    let values: Vec<str> = []
+    for i in 0u64..12 { values.push("r$i: R = ${object("$NAME + $i")}") }
+    [
+        Program { name: "function", members: ["inline fun f(crossinline b: () -> Int): R = ${object("n + b()")}"], call: "f { 1 }.go()" }
+        Program { name: "suspend function", members: ["suspend inline fun f(crossinline b: () -> Int): R = ${object("n + b()")}"], call: "f { 1 }.go()" }
+        Program { name: "reified getter", members: ["inline val <reified T> T.f: R get() = ${object("n + $NAME")}"], call: "\"\".f.go()" }
+        Program { name: "default value alone", members: ["inline fun <reified T> f(t: T, r: R = $default): R = r"], call: "f(\"\").go()" }
+        Program { name: "default value", members: ["inline fun <reified T> f(t: T, r: R = $default): R = ${object("r.go() + 1")}"], call: "f(\"\").go()" }
+        Program {
+            name: "default value with a local function"
+            members: ["inline fun <reified T> f(t: T, r: R = run {\n        @Suppress(\"NOT_YET_SUPPORTED_IN_INLINE\")\n        fun mk(): R = ${object("n + $NAME")}\n        mk()\n    }): R = r"]
+            call: "f(\"\").go()"
+        }
+        Program {
+            name: "private default values"
+            members: [
+                "private inline fun <reified T> p(t: T, ${std.text.join(values, ", ")}): R = ${object("r0.go() + r11.go()")}"
+                "internal inline fun <reified T> f(t: T) = p(t)"
+            ]
+            call: "f(\"\").go()"
+        }
+        Program {
+            name: "local function"
+            members: ["inline fun <reified T> f(t: T): R = object : R {\n        val k = 1\n        override fun go(): Int {\n            fun h() = k + n + $NAME\n            return object : R { override fun go() = h() }.go()\n        }\n    }"]
+            call: "f(\"\").go()"
+        }
+        Program { name: "lambda passed on", members: ["suspend inline fun f(): suspend () -> Int = made { pause() + n }"], call: "f()" }
+    ]
+}
+
+/// The two files of a program: classes with the members, and functions that call each a few times.
+priv fn Program.files(program: Program, class: str) -> (str, str) {
+    let library = HEAD.clone()
+    let user = "package o\nimport l.*\n"
+    let kind = if program.members[0].starts_with("suspend") { "suspend " } else { "" }
+    for i in 0..COUNT {
+        library.push("${class.replace("%N", "$i")} {\n")
+        for member in program.members { library.push("    $member\n") }
+        library.push("}\n")
+        user.push("${kind}fun use$i() { with(C$i($i)) { println(${program.call}); println(${program.call}); println(${program.call}) } }\n")
+    }
+    (library, user)
+}
+
+pub fn main_(args: Vec<str>) -> u8 needs { work.System } fails { cli.Usage, std.sys.IoError, work.Refused } {
+    let options = cli.parse<Options>(args)?
+    if options.runs < 2 { fail work.refuse("One compile alone says nothing") }
+    let command: Vec<str> = [work.compiler(options.compiler)?, "-cp", work.library()?]
+    let scratch = work.scratch("repeats")?
+    let (wrong, count) = {
+        errdefer std.test.TempDir.close_quiet(move scratch)
+        let (varying, count) = repeated(command, options.runs, scratch)?
+        (varying + if loads(command, scratch.join("loading")?)? { 0 } else { 1 }, count)
+    }
+    std.test.TempDir.close(move scratch)?
+    if wrong > 0 { fail work.refuse("$wrong programs do not always give the same classes") }
+    std.sys.Stdio.write_out("$count programs give the same classes in ${options.runs} compiles, and one with and without another file\n")?
+    0
+}
+
+/// Compiles each program and returns how many vary, of how many.
+priv fn repeated(command: Vec<str>, runs: u64, scratch: std.test.TempDir) -> (u64, u64) needs { work.System } fails { std.sys.IoError, work.Refused } {
+    let (wrong, count): (u64, u64) = (0, 0)
+    for (kind, class) in CLASSES {
+        for program in programs() {
+            let name = "${program.name} of a $kind"
+            count += 1
+            let folder = scratch.join("$count")?
+            let varying = compile(name, program.files(class), command, folder, runs)?
+            if varying.is_empty() { continue }
+            std.sys.Stdio.write_out("$name: ${varying.len()} files vary, as ${varying[0]}\n")?
+            wrong += 1
+        }
+    }
+    (wrong, count)
+}
+
+/// Whether the class of a new annotation is the same where nothing has loaded KClass before the code generator.
+priv fn loads(command: Vec<str>, folder: str) -> bool needs { work.System } fails { std.sys.IoError, work.Refused } {
+    let library = std.path.join(folder, "lib")
+    std.sys.Fs.make_dir_all(library)?
+    let (java, creates, names) = (std.path.join(folder, "Marked.java"), std.path.join(folder, "Main.kt"), std.path.join(folder, "Names.kt"))
+    std.sys.write_text(java, ANNOTATION)?
+    std.sys.write_text(creates, CREATES)?
+    std.sys.write_text(names, NAMES)?
+    let _ = work.run(folder, "javac", ["-d", library.clone(), java])?
+    let compile: Vec<str> = [command[0].clone(), "-cp", "${command[2]}:$library"]
+    let alone = created(compile, [creates.clone()], std.path.join(folder, "alone"))?
+    let found = trees.compare(alone, created(compile, [creates, names], std.path.join(folder, "loaded"))?)
+    for file in found.different {
+        if !file.starts_with("MainKt") { continue }
+        std.sys.Stdio.write_out("a new annotation of a library: another file changes $file\n")?
+        return false
+    }
+    true
+}
+
+/// What a compile writes, after its main function ran.
+priv fn created(compile: Vec<str>, sources: Vec<str>, out: str) -> Vec<trees.Entry> needs { work.System } fails { std.sys.IoError, work.Refused } {
+    let args = compile.slice(1, compile.len())
+    args.append_move(["-d", out.clone()])
+    args.append_move(sources.clone())
+    let _ = work.run(".", compile[0], args)?
+    let _ = work.run(".", "java", ["-cp", "$out:${compile[2]}", "MainKt"])?
+    trees.read(out)?
+}
+
+/// The files that not all compiles of a program wrote with the same content.
+pub fn compile(name: str, sources: (str, str), command: Vec<str>, folder: str, runs: u64) -> Vec<str>
+needs { work.System } fails { std.sys.IoError, work.Refused } {
+    std.sys.Fs.make_dir_all(folder)?
+    let (library, user) = (std.path.join(folder, "Lib.kt"), std.path.join(folder, "Use.kt"))
+    std.sys.write_text(library, sources.0)?
+    std.sys.write_text(user, sources.1)?
+    let compiles: Vec<std.sys.Command> = []
+    for i in 0..runs {
+        let compile = std.sys.command(command[0])
+        compile.args = command.slice(1, command.len())
+        compile.args.append_move(["-d", std.path.join(folder, "$i"), library.clone(), user.clone()])
+        compile.timeout_ns = 120_000_000_000
+        compiles.push(compile)
+    }
+    for done in std.sys.run_batch(compiles, 3)? {
+        if done.timed_out { fail work.refuse("$name took too long") }
+        if !(done.status is .Code(0)) { fail work.refuse("$name did not compile:\n${lines.start(done.stderr, 2000)}") }
+    }
+    let first = trees.read(std.path.join(folder, "0"))?
+    if first.is_empty() { fail work.refuse("$name gave no classes") }
+    let varying: Vec<str> = []
+    for i in 1..runs {
+        let found = trees.compare(first, trees.read(std.path.join(folder, "$i"))?)
+        varying.append_move(found.only_one)
+        varying.append_move(found.different)
+    }
+    std.sys.Fs.remove_tree(folder)?
+    varying.sort()
+    varying.dedup()
+    varying
+}

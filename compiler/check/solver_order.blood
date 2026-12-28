@@ -1,0 +1,368 @@
+namespace check
+
+// Which variable is fixed next, and which ones a lambda needs before it is checked
+
+/// Fixes every variable, each once the bounds that it depends on are known.
+pub fn SystemPtr.complete(s: check.SystemPtr) needs { arena.Memory } {
+    s.resolveForks()
+    loop {
+        let next = check.TvarPtr {}
+        let best = -1i64
+        let by_bounds = check.TvarPtr {}
+        let best_bounds = -2i64
+        for v in s.vars().view() {
+            if v.fixed() { continue }
+            let readiness = s.readiness(v)
+            if readiness > best {
+                next = v
+                best = readiness
+            }
+            let score = s.score_of_bounds(v)
+            if score > best_bounds {
+                by_bounds = v
+                best_bounds = score
+            }
+        }
+        if next.is_nil() { return }
+        // One without bounds waits for the others, which may give it some: the T of `failure(e)` in `cont.resume(failure(e))`, for a Continuation of the variable of a builder, is known once the T of resume is that variable.
+        // But not one that a self type bounds, which gives the others theirs: the E of an `<E : Enum<E>> none(): Set<E>` in `id(run { none() })`.
+        if best_bounds >= 0 && next.has_no_bounds() && !next.star() && best & SELF_BOUNDED == 0 { next = by_bounds }
+        s.fix(next)
+    }
+}
+
+priv fn TvarPtr.has_no_bounds(v: check.TvarPtr) -> bool needs { arena.Memory } { v.lower().len() == 0 && v.upper().len() == 0 && v.lits().len() == 0 }
+
+/// How much the bounds of `v` say of it. One without any comes last, but for a captured star that another variable is below: the G of a `<G : Enum<G>, T : G>` on an `Enum<*>` is fixed before T. As an argument of
+/// another's bound, the ER of an `ED : EventData<ER>`, it still waits.
+priv fn SystemPtr.score_of_bounds(s: check.SystemPtr, v: check.TvarPtr) -> i64 needs { arena.Memory } {
+    if v.has_no_bounds() && !(v.star() && s.isUpperOf(v)) { return -1 }
+    let score = 0i64
+    let are_proper = true
+    let has_nested = false
+    for lower in v.lower().view() {
+        if s.proper(lower) {
+            score = 2
+        } else if !(v.starArg() && s.isVar(lower)) {
+            // A captured star is known whatever the variables it is equal to: the A of the `Inv<A>` of id for a `star()` of `Inv<*>` in `hh(id(star()))`, which the A of hh then is.
+            are_proper = false
+            has_nested = has_nested || !s.isVar(lower)
+        }
+    }
+    // An upper bound that is another variable, the T2 of a `T1 <: T2`, has this one as a lower bound, and is fixed after it.
+    let variables = 0i64
+    let from_bounds = 0i64
+    for upper in v.upper().view() {
+        if s.proper(upper) {
+            if score < 1 { score = 1 }
+            // Known, but it doesn't make the variable ready before one with a constraint of the call's own.
+            if is_bound(v.boundUp(), upper) { from_bounds += 1 }
+        } else if s.isVar(upper) {
+            variables += 1
+        } else {
+            are_proper = false
+        }
+    }
+    if v.lits().len() > 0 && score < 1 { score = 1 }
+    // K2's HAS_PROPER_FLEXIBLE_LOWER_CONSTRAINT
+    if v.lower().any_match({ lower => lower.is_platform && s.proper(lower) }) { score += 4 }
+    if are_proper && (variables == 0 || v.upper().len() - from_bounds > variables || v.lower().len() > 0 || v.lits().len() > 0) { score += 3 }
+    // A lower bound with variables in it, the `B<T2>` of `listOf(a(), b())`, waits for them: its type counts then.
+    if has_nested && score > 0 { score - 1 } else { score }
+}
+
+// The readiness of a variable, from the most to the least important
+
+/// It has a proper constraint
+const PROPER: i64 = 4096
+/// No constraint has another variable in a type argument
+priv const INDEPENDENT: i64 = 2048
+/// A constraint says more than Nothing or `Any?` does
+priv const NOT_TRIVIAL: i64 = 1024
+/// One that does isn't of a declared bound, or there is none
+priv const NOT_DECLARED: i64 = 512
+priv const REIFIED: i64 = 256
+priv const FLEXIBLE: i64 = 128
+/// Something other than literals constrains it
+priv const NOT_LITERAL: i64 = 64
+priv const NOT_NOTHING: i64 = 32
+/// A type is equal to it
+priv const EQUAL: i64 = 16
+priv const LOWER: i64 = 8
+/// K2's READY_FOR_FIXATION_DECLARED_UPPER_BOUND_WITH_SELF_TYPES: one that is bounded by a self type is fixed, to its captured star, before others that nothing constrains either. In `funA(createA(), defaultB())`, with a
+/// `fun <E2 : Enum<E2>> defaultB(): B<E2>` and a `fun <R> funA(a: A<R>, b: B<R>)`, E2 is fixed first and then gives R and the E1 of createA.
+priv const SELF_BOUNDED: i64 = 4
+
+/// The readiness of `v`, as K2 orders it: a variable with a greater one is fixed first, and of equal ones the first in the call.
+pub fn SystemPtr.readiness(s: check.SystemPtr, v: check.TvarPtr) -> i64 needs { arena.Memory } {
+    let found = 0i64
+    for lower in v.lower().view() {
+        if !s.proper(lower) { continue }
+        found |= PROPER | NOT_LITERAL
+        let t = s.apply(lower)
+        if t.kind != .Nothing && t.kind != .Null { found |= NOT_TRIVIAL | NOT_DECLARED | LOWER }
+        if t.is_platform { found |= FLEXIBLE }
+        if v.upper().any_match({ upper => types.Type.same(s.apply(upper), t) }) { found |= EQUAL }
+    }
+    for upper in v.upper().view() {
+        if !s.proper(upper) || is_bound(v.declUp(), upper) { continue }
+        found |= PROPER | NOT_LITERAL
+        let t = s.apply(upper)
+        if t.kind == .Any && t.is_nullable { continue }
+        found |= NOT_TRIVIAL
+        if !is_bound(v.boundUp(), upper) { found |= NOT_DECLARED }
+    }
+    let is_reified = v.reified()
+    if v.lits().len() > 0 || is_reified && s.settledBelow(v) { found |= PROPER | NOT_TRIVIAL | NOT_DECLARED | LOWER }
+    // A captured star of the type of an argument: K2's equality with the captured type, a proper one. Not one that is only in the bound of another, the ER of an `ED : EventData<ER>`, which fixing that one gives.
+    if v.starArg() && (v.lower().len() > 0 || v.upper().len() > 0 || s.isUpperOf(v)) { found |= PROPER | NOT_TRIVIAL | NOT_DECLARED | NOT_LITERAL | EQUAL }
+    let depends = v.lower().any_match({ lower => s.depends_on_others(v, lower) }) || v.upper().any_match({ upper => s.depends_on_others(v, upper) }) || v.lower().any_match({ lower => s.is_safe_result(v, lower) })
+    if !depends { found |= INDEPENDENT }
+    if found & NOT_TRIVIAL == 0 { found |= NOT_DECLARED }
+    if is_reified { found |= REIFIED }
+    if !v.lower().any_match({ lower => s.is_nothing(lower) }) { found |= NOT_NOTHING }
+    if found & PROPER == 0 && v.v().Bounds().any_match({ bound => v.is_in_bound(bound) }) { found |= SELF_BOUNDED }
+    found
+}
+
+priv fn SystemPtr.is_nothing(s: check.SystemPtr, bound: types.Type) -> bool needs { arena.Memory } {
+    let t = s.apply(bound)
+    t.kind == .Nothing && !t.is_nullable
+}
+
+/// Whether the class `bound` has `v` in its type arguments.
+pub fn TvarPtr.is_in_bound(v: check.TvarPtr, bound: types.Type) -> bool needs { arena.Memory } {
+    let own = v.v()
+    let p = own.Origin()
+    bound.kind == .Class && !bound.args.is_nil() && bound.Has({ part => part.kind is .TypeVar | .TypeParam && (part.Param() == own || !p.is_nil() && part.Param() == p) })
+}
+
+/// Whether the constraint `bound` of `v` has another unfixed variable in a type argument (hasDependencyToOtherTypeVariable).
+priv fn SystemPtr.depends_on_others(s: check.SystemPtr, v: check.TvarPtr, bound: types.Type) -> bool needs { arena.Memory } {
+    let t = s.apply(bound)
+    !t.args.is_nil() && types.ArgsPtr.Len(t.args) > 0 && t.Has({ part => s.is_unfixed_other(v, part) })
+}
+
+priv fn SystemPtr.is_unfixed_other(s: check.SystemPtr, v: check.TvarPtr, t: types.Type) -> bool needs { arena.Memory } {
+    if t.kind != .TypeVar || t.Param() == v.v() { return false }
+    let other = s.byVar().get(t.Param())
+    !other.is_nil() && !other.fixed()
+}
+
+/// Whether the lower bound `bound` of `v` is another unfixed variable made nullable, the result of a safe call: K2 completes the selector of one on its own, before the call that it is an argument of. Not a flexible one, the
+/// `E1!` of a Java method's `InterfaceA<E1>`.
+priv fn SystemPtr.is_safe_result(s: check.SystemPtr, v: check.TvarPtr, bound: types.Type) -> bool needs { arena.Memory } {
+    let t = s.apply(bound)
+    t.is_nullable && !t.is_platform && s.is_unfixed_other(v, t)
+}
+
+// Before a lambda
+
+/// The variables in `t`, in the order in which it has them.
+priv fn variables_in(t: types.Type) -> arena.Row<types.TypeParamSymPtr> needs { arena.Memory } {
+    let found = arena.Row<types.TypeParamSymPtr> {}
+    let _ = t.Has({ part =>
+        if part.kind == .TypeVar { found.push(part.Param()) }
+        false
+    })
+    found
+}
+
+/// Fixes the variables in `t`, as a lambda needs before the types of its parameters are known, and before each those in its bounds.
+pub fn SystemPtr.fixVarsIn(s: check.SystemPtr, t: types.Type) needs { arena.Memory } {
+    let seen: Vec<check.TvarPtr> = Vec.new()
+    s.fix_variables(t, false, mut seen)
+}
+
+/// Fixes the variables in `t`, which is a bound of another if `is_bound_of_other`, but for those that were `seen`.
+priv fn SystemPtr.fix_variables(s: check.SystemPtr, t: types.Type, is_bound_of_other: bool, mut seen: Vec<check.TvarPtr>) needs { arena.Memory } {
+    for p in variables_in(s.apply(t)).view() {
+        let v = s.byVar().get(p)
+        if v.is_nil() || v.fixed() || seen.contains(v) { continue }
+        seen.push(v)
+        s.fix_variables_below(v, mut seen)
+        s.fix_variables_above(v, mut seen)
+        // One that isn't in the type itself waits for a bound if it has none yet: the T of the `List<T>` of box in `f(arrayOf("a"), box()) { }` takes the T of f, which the `Array<T>` of the lambda needs, as its bound.
+        if !v.fixed() && (!is_bound_of_other || s.fixable(v)) { s.fix(v) }
+    }
+}
+
+priv fn SystemPtr.fix_variables_below(s: check.SystemPtr, v: check.TvarPtr, mut seen: Vec<check.TvarPtr>) needs { arena.Memory } {
+    let lowers = v.lower()
+    for i in 0..lowers.len() {
+        // Not the V of a `V & Any <: T`, from a `V <: T?`, where a T? is below V too, as of a `V = T?`, or in the system that nested builders share: as in K2, the readier one is fixed first, T with the lower bounds that
+        // both have.
+        let other = s.unfixedVar(lowers.at(i))
+        if !other.is_nil() && s.apply(lowers.at(i)).is_not_null && (s.pcla() || other.lower().any_match({ lower => s.is_nullable_of(v, lower) })) { continue }
+        s.fix_variables(lowers.at(i), true, mut seen)
+    }
+}
+
+/// Whether `t` is a `v?`.
+priv fn SystemPtr.is_nullable_of(s: check.SystemPtr, v: check.TvarPtr, t: types.Type) -> bool needs { arena.Memory } {
+    let known = s.apply(t)
+    known.kind == .TypeVar && known.is_nullable && known.Param() == v.v()
+}
+
+/// A variable that `v` is below is fixed first only if `v` has no proper bound of its own: else the other bounds of that one would give `v` its type, Nothing from the `TODO()` in `elvis(f { it.method() }, TODO())`. But a
+/// proper upper bound gives way to a proper lower one of the other, as kotlinc prefers variables with these: the VR of a `fun <T, VR : T> foo(x: T, fn: (VR?, T) -> Unit)` in `foo(1) { prev: Int?, new -> }` is fixed after T, an
+/// Int.
+priv fn SystemPtr.fix_variables_above(s: check.SystemPtr, v: check.TvarPtr, mut seen: Vec<check.TvarPtr>) needs { arena.Memory } {
+    let has_lower = v.lits().len() > 0 || v.lower().any_match({ lower => s.proper(lower) })
+    let has_own = has_lower || v.upper().any_match({ upper => s.proper(upper) })
+    let uppers = v.upper()
+    for i in 0..uppers.len() {
+        let upper = uppers.at(i)
+        if !has_own || !s.isVar(upper) || !has_lower && s.hasLower(upper) { s.fix_variables(upper, true, mut seen) }
+    }
+}
+
+/// Fixes the known variables in the type arguments of the lower bounds of the variables in `t` that have no proper bound without them, as K2 does before the lambda that takes a `t`: the T of
+/// `many(xs.map { c(it, ::Pair) }) { s -> }`, above a `Pair<A, B>`, is a `Pair<Int, Int>` once A and B are Ints. `depth` is that of the bounds.
+fn SystemPtr.fixBelow(s: check.SystemPtr, t: types.Type, depth: i64) needs { arena.Memory } {
+    let t = s.apply(t)
+    if t.kind != .TypeVar {
+        for arg in types.ArgsPtr.List(t.args).view() { if arg.variance != .Star { s.fixBelow(arg.T, depth) } }
+        return
+    }
+    let v = s.byVar().get(t.Param())
+    if v.is_nil() || v.fixed() || depth > 8 || s.known(t) { return }
+    for lower in v.lower().duplicate().view() {
+        let bound = s.apply(lower)
+        if bound.kind == .TypeVar || !bound.HasVars() || s.c().hasStub(bound) { continue }
+        s.fixBelow(bound, depth + 1)
+        if s.known(bound) { s.fixVarsIn(bound) }
+    }
+}
+
+/// Fixes what the lambdas of a call that returns `result` take, if that has nothing to do with it, as Kotlin does before it chooses the overload that the call is passed to: the T of `println(with(listOf(1)) { size })`. A
+/// collection literal or a simple name that isn't resolved yet may still give a bound.
+fn CheckerPtr.fixInputs(c: check.CheckerPtr, s: check.SystemPtr, result: types.Type) needs { arena.Memory } {
+    if s.clAtoms().len() > 0 || s.csrAtoms().len() > 0 { return }
+    let lambdas = s.lambdas()
+    for i in 0..lambdas.len() {
+        for input in c.inputs(s, lambdas.at(i)).view() {
+            if s.known(input) || !s.resultsFirst(input) { continue }
+            let of_result = s.open_variables(result)
+            if !s.open_variables(input).any({ v => of_result.contains(v) }) { s.fixVarsIn(input) }
+        }
+    }
+}
+
+/// The unfixed variables in `t` and in their bounds.
+priv fn SystemPtr.open_variables(s: check.SystemPtr, t: types.Type) -> Vec<check.TvarPtr> needs { arena.Memory } {
+    let found: Vec<check.TvarPtr> = Vec.new()
+    s.add_open_variables(t, mut found)
+    found
+}
+
+priv fn SystemPtr.add_open_variables(s: check.SystemPtr, t: types.Type, mut found: Vec<check.TvarPtr>) needs { arena.Memory } {
+    let t = s.apply(t)
+    if t.kind != .TypeVar {
+        if t.args.is_nil() { return }
+        for arg in types.ArgsPtr.List(t.args).view() { if arg.variance != .Star { s.add_open_variables(arg.T, mut found) } }
+        return
+    }
+    let v = s.byVar().get(t.Param())
+    if v.is_nil() || v.fixed() || found.contains(v) { return }
+    found.push(v)
+    for lower in v.lower().view() { s.add_open_variables(lower, mut found) }
+    for upper in v.upper().view() { s.add_open_variables(upper, mut found) }
+}
+
+// What the bounds say
+
+/// Whether `v` gets a type from its bounds.
+pub fn SystemPtr.fixable(s: check.SystemPtr, v: check.TvarPtr) -> bool needs { arena.Memory } {
+    v.lits().len() > 0 || v.star() || v.lower().any_match({ lower => s.is_usable(lower) }) || v.upper().any_match({ upper => s.is_usable(upper) })
+}
+
+/// Whether all variables in `bound` are known or are those of a builder.
+priv fn SystemPtr.is_usable(s: check.SystemPtr, bound: types.Type) -> bool needs { arena.Memory } { s.proper(bound) || s.c().onlyStubs(s.apply(bound)) }
+
+/// The unfixed variable that `t` is, nullable or not, or none.
+priv fn SystemPtr.variable_of(s: check.SystemPtr, t: types.Type) -> check.TvarPtr needs { arena.Memory } { if s.isVar(t) { s.own_variable(s.apply(t)) } else { check.TvarPtr {} } }
+
+/// Whether `t` is an unfixed variable with a proper lower bound other than Nothing, which kotlinc deems trivial, as that of `TODO()`.
+pub fn SystemPtr.hasLower(s: check.SystemPtr, t: types.Type) -> bool needs { arena.Memory } {
+    let v = s.variable_of(t)
+    !v.is_nil() && (v.lits().len() > 0 || v.lower().any_match({ lower => s.proper(lower) && s.apply(lower).kind != .Nothing }))
+}
+
+/// Whether `t` is an unfixed variable with a proper upper bound other than `Any?`, as the written type of a lambda's parameter gives the T of a `(T) -> Unit`.
+pub fn SystemPtr.hasUpper(s: check.SystemPtr, t: types.Type) -> bool needs { arena.Memory } {
+    let v = s.variable_of(t)
+    !v.is_nil() && v.upper().any_match({ upper =>
+        let bound = s.apply(upper)
+        !bound.HasVars() && !(bound.kind == .Any && bound.is_nullable)
+    })
+}
+
+/// Whether each unfixed variable in `t` has a known bound, so that it can be fixed.
+pub fn SystemPtr.known(s: check.SystemPtr, t: types.Type) -> bool needs { arena.Memory } { !s.apply(t).Has({ part => s.is_unknown(part) }) }
+
+priv fn SystemPtr.is_unknown(s: check.SystemPtr, t: types.Type) -> bool needs { arena.Memory } {
+    if t.kind != .TypeVar { return false }
+    let v = s.byVar().get(t.Param())
+    !v.is_nil() && !v.fixed() && v.lits().len() == 0 && !v.lower().any_match({ lower => s.proper(lower) }) && !v.upper().any_match({ upper => s.proper(upper) })
+}
+
+/// Whether `t` is an unfixed variable whose declared bounds a `u` can't be within.
+pub fn SystemPtr.boundExcludes(s: check.SystemPtr, t: types.Type, u: types.Type) -> bool needs { arena.Memory } {
+    let v = s.unfixedVar(t)
+    !v.is_nil() && v.v().Bounds().any_match({ declared =>
+        let bound = s.apply(declared)
+        !bound.HasVars() && !s.c().subtype(u, bound)
+    })
+}
+
+/// Whether nothing but its own declared bound says what a variable in the type arguments of `t` is, though it can be inferred: the E of an `<E : Enum<E>> none(): Set<E>`, which is a `Set<out Enum<*>>` by itself. As in K2, a
+/// variable that is `t` itself, the E of a `first(): E?`, needs no more than its bound, but one that such a type bounds does: the T of `run { none() }`.
+pub fn SystemPtr.undecided(s: check.SystemPtr, t: types.Type) -> bool needs { arena.Memory } { s.is_undecided(t, false, 0) }
+
+/// `depth` is that of the bounds looked through.
+priv fn SystemPtr.is_undecided(s: check.SystemPtr, t: types.Type, is_argument: bool, depth: i64) -> bool needs { arena.Memory } {
+    let t = s.apply(t)
+    if t.kind == .TypeVar {
+        if depth > 8 || !s.is_unknown(t) { return false }
+        let lowers = s.byVar().get(t.Param()).lower()
+        for lower in lowers.view() { if !s.is_undecided(lower, is_argument, depth + 1) { return false } }
+        return is_argument || lowers.len() > 0
+    }
+    if t.args.is_nil() { return false }
+    for arg in types.ArgsPtr.List(t.args).view() { if arg.variance != .Star && s.is_undecided(arg.T, true, depth) { return true } }
+    false
+}
+
+/// A known upper bound of the variable `t`, which the body of a lambda can use as its expected type: the Long of `val x: Long = run { 1 }`. An Any, a declared bound, says less than another.
+pub fn SystemPtr.upperHint(s: check.SystemPtr, t: types.Type) -> types.Type needs { arena.Memory } {
+    let v = s.byVar().get(t.Param())
+    if v.is_nil() { return check.noWant }
+    let uppers = v.upper()
+    for i in 0..uppers.len() {
+        let bound = s.apply(uppers.at(i))
+        if !bound.HasVars() && (i == uppers.len() - 1 || !types.Type.same(bound, types.AnyType)) { return bound }
+    }
+    check.noWant
+}
+
+/// Whether `t` has an unfixed variable that nothing but other such variables is below, which only its upper bounds would fix: the T of a `<T : Marker> get(key): T`, and of `requireNotNull(get(key))`.
+pub fn SystemPtr.upperOnly(s: check.SystemPtr, t: types.Type) -> bool needs { arena.Memory } { s.apply(t).Has({ part => part.kind == .TypeVar && s.has_nothing_below(part.Param()) }) }
+
+priv fn SystemPtr.has_nothing_below(s: check.SystemPtr, p: types.TypeParamSymPtr) -> bool needs { arena.Memory } {
+    // Each can be below the other.
+    let below = arena.Row.of<types.TypeParamSymPtr>([p])
+    let i = 0
+    while i < below.len() {
+        let v = s.byVar().get(below.at(i))
+        i += 1
+        if v.is_nil() || v.fixed() || v.lits().len() > 0 || v.star() || v.proj() { return false }
+        for lower in v.lower().view() {
+            let t = s.apply(lower)
+            if t.kind != .TypeVar { return false }
+            let other = t.Param()
+            if !below.any_match({ seen => seen == other }) { below.push(other) }
+        }
+    }
+    true
+}

@@ -255,7 +255,7 @@ the declarations, describes each one to the rules and reports what they return.
 | Row | Files | Lines | Done |
 | --- | --- | --- | --- |
 | 1 | `exposed`, `explicitapi`, `exposeboxedsealed` | 1,105 | yes |
-| 2 | `modifiers`, `javaredecl` | 788 | |
+| 2 | `modifiers`, `javaredecl` | 788 | yes |
 | 3 | `expectequals`, `expectignore`, `expectdefaults`, `expectannot` | 2,125 | |
 | 4 | `jvmclash`, `jvmsig`, `versionoverload` | 2,008 | |
 | 5 | `overloads` | 1,222 | |

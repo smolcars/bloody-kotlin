@@ -41,14 +41,10 @@ fun local() {
         constructor(s: String) : this(1)
         constructor(t: String) : this(2)
     }
-    data class D(val a: Int) {
-        operator fun component1() = 1
-        fun copy(a: Int) = this
-    }
     class B : Base { fun <T> some(s: String): T = null!! }
     class I : J1, J2
     val o = object : Base { fun <T> some(s: String): T = null!! }
-    L(1); D(1); B(); I(); o.hashCode()
+    L(1); B(); I(); o.hashCode()
 }
 val top = object { fun k() {}; fun k() {} }
 class C {
@@ -119,3 +115,17 @@ class D(x: I) : I by x
 val h = D(object : I { override fun f() = 1; override fun f() = 1 })
 fun unused() { val x = when { true -> object { fun k() {}; fun k() {} } else -> 1 } }
 fun main() {}
+
+// CASE: a local data class's own component1 and copy
+// REJECT: conflicting overloads
+// Two errors that JetBrains' compiler calls CONFLICTING_JVM_DECLARATIONS, as only the check of signatures sees them.
+fun main() {
+    data class D(val a: Int) {
+        fun copy(a: Int) = this
+    }
+    data class E(val a: Int) {
+        operator fun component1() = 5
+    }
+    println(D(1))
+    println(E(1))
+}

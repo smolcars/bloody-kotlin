@@ -359,27 +359,35 @@ class Cases(unittest.TestCase):
                     self.assertEqual(rt.run_java(str(root / "Good"), "Good"), (0, "ok"))
                     self.assertNotEqual(rt._run_pool._procs[0].pid, before_pid)
 
-    def test_classes_that_the_program_never_uses_are_verified(self):
-        if os.name != "posix":
-            self.skipTest("_WorkerPool is POSIX-only")
-        if not shutil.which("javac"):
-            self.skipTest("JDK tools unavailable")
-        with tempfile.TemporaryDirectory() as tmp:
-            source = Path(tmp) / "Main.java"
-            source.write_text('public class Main { public static void main(String[] a) { System.out.println("ran"); } }\n'
-                              'class Unused { static { System.out.println("initialized"); } static int one() { int x = 1; return x; } }\n')
-            subprocess.run(["javac", "-d", tmp, str(source)], check=True)
-            with patch.dict(os.environ, {"KC_KOTLINC_CACHE": "off"}), compare_cases.CaseRuntime(jobs=1, use_cache=False) as rt:
-                self.assertEqual(rt.run_java(tmp, "Main"), (0, "ran"))
+    @unittest.skipUnless(shutil.which("javac"), "JDK tools unavailable")
+    def test_every_class_is_verified(self):
+        def compile_module(who, binary, plugin, sources, classpath, out, **_):
+            """One class that says ran and one that nothing uses, broken in what `broken` starts with."""
+            source = out.with_suffix(".java")
+            source.write_text('class MainKt { public static void main(String[] a) { System.out.println("ran"); } }\n'
+                              'class Unused { static { System.out.println("no"); } static int one() { int x = 1; return x; } }\n')
+            subprocess.run(["javac", "-d", out, source], check=True)
+            unused = out / "Unused.class"
+            self.assertEqual(unused.read_bytes().count(b"\x04\x3b"), 1)
+            if out.name.startswith(broken):
                 # Store null where the JVM expects a number: iconst_1, istore_0 becomes aconst_null, istore_0.
-                unused = Path(tmp) / "Unused.class"
-                code = unused.read_bytes()
-                self.assertEqual(code.count(b"\x04\x3b"), 1)
-                unused.write_bytes(code.replace(b"\x04\x3b", b"\x01\x3b"))
-                code, text = rt.run_java(tmp, "Main")
-                self.assertEqual(code, 1)
-                self.assertTrue(text.startswith("Unused: java.lang.VerifyError"), text)
-                self.assertNotIn("ran", text.splitlines())
+                unused.write_bytes(unused.read_bytes().replace(b"\x04\x3b", b"\x01\x3b"))
+            return 0, "Main.kt:1:1: warning: w"
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.dict(os.environ, {"KC_KOTLINC_CACHE": "off", "KOTLIN_HOME": tmp, "TMPDIR": tmp}), \
+                patch.object(compare_cases, "compile_module", compile_module), \
+                compare_cases.CaseRuntime(jobs=1, use_cache=False) as runtime:
+            case = Path(tmp) / "case.kt"
+            for text, broken in (("", "main"), ("// MESSAGES:\n", "main"), ("// FILE: lib/L.kt\nclass L\n// FILE: Main.kt\n", "lib")):
+                case.write_text(text + "fun main() {}\n")
+                for rt in (runtime, None):
+                    problems = compare_cases.check(case, Path("kc"), False, runtime=rt)
+                    self.assertEqual(len(problems), 2, problems)
+                    for problem in problems:
+                        self.assertIn("the JVM refuses a class\nUnused: java.lang.VerifyError", problem)
+            broken = "none"
+            self.assertEqual(compare_cases.check(case, Path("kc"), False, runtime=runtime), [])
 
     def test_kc_pool_reuses_server_recycles_on_exit_and_fails_loudly_on_crash(self):
         if os.name != "posix":

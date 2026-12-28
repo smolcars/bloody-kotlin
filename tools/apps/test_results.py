@@ -324,7 +324,7 @@ class AuditTest(unittest.TestCase):
 
             java = str(Path(shutil.which("java")).resolve().parents[1])
             with unittest.mock.patch.dict(os.environ, JAVA25_HOME=java):
-                self.assertEqual(check(":app"), "1 classes verified, 0 of them refused\n")
+                self.assertTrue(check(":app").endswith("1 classes verified, 0 of them refused\n"))
                 with self.assertRaisesRegex(ValueError, "refuses"):
                     check(":other")
                 # Store null where the JVM expects a number: iconst_1, istore_1 becomes aconst_null, istore_1.

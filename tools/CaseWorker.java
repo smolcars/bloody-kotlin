@@ -4,7 +4,6 @@ import java.io.File;
 import java.io.FileDescriptor;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
-import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
@@ -42,12 +41,13 @@ import javax.tools.ToolProvider;
  *   run
  *     Reads tab-separated commands:
  *       R<TAB><base64-classpath><TAB><base64-main-class>
- *     Verifies every class in the class path's folders, then runs the program.
+ *       V<TAB><base64-classpath>   verify every class in the first entry, a folder
  *     Replies: <exitCode><TAB><base64-output>  (exitCode < 0 signals subprocess fallback)
  *
  *   verify <file>
- *     Each line of the file is a class path. Verifies every class in its first entry, a folder.
- *     Prints the classes that the JVM refuses and exits with 1 if there are any.
+ *     Does the same as V for the class path on each line of the file.
+ *
+ * Verifying prints the classes that the JVM refuses and exits with 1 if there are any.
  */
 public class CaseWorker {
     private static final Base64.Decoder DEC = Base64.getDecoder();
@@ -60,7 +60,7 @@ public class CaseWorker {
             System.exit(2);
         }
         if ("verify".equals(args[0])) {
-            System.exit(verifyAll(Files.readAllLines(Path.of(args[1]))) ? 0 : 1);
+            System.exit(verify(Files.readAllLines(Path.of(args[1])), System.out));
         }
         PrintStream proto = new PrintStream(
                 new FileOutputStream(FileDescriptor.out), true, StandardCharsets.UTF_8);
@@ -80,41 +80,30 @@ public class CaseWorker {
         System.exit(0);
     }
 
-    private static boolean verifyAll(List<String> classPaths) throws Exception {
+    /**
+     * Make the JVM verify every class in the first entry of each class path, also those that no code uses.
+     * Asking for a class's methods links it, which verifies it without running its initializer.
+     */
+    private static int verify(List<String> classPaths, PrintStream out) throws Exception {
         int classes = 0, refused = 0;
         for (String cp : classPaths) {
-            try (URLClassLoader loader = new URLClassLoader(toUrls(cp), ClassLoader.getPlatformClassLoader())) {
-                List<String> names = classNames(Path.of(cp.split(File.pathSeparator)[0]));
-                classes += names.size();
-                refused += verify(names, loader, System.out);
+            Path folder = Path.of(cp.split(File.pathSeparator)[0]);
+            try (URLClassLoader loader = new URLClassLoader(toUrls(cp), ClassLoader.getPlatformClassLoader());
+                    Stream<Path> files = Files.walk(folder)) {
+                for (String file : files.map(f -> folder.relativize(f).toString()).filter(f -> f.endsWith(".class")).sorted().toList()) {
+                    String name = file.substring(0, file.length() - ".class".length()).replace(File.separatorChar, '.');
+                    classes++;
+                    try {
+                        Class.forName(name, false, loader).getDeclaredMethods();
+                    } catch (LinkageError | ClassNotFoundException e) {
+                        refused++;
+                        out.println(name + ": " + e);
+                    }
+                }
             }
         }
-        System.out.println(classes + " classes verified, " + refused + " of them refused");
-        return refused == 0;
-    }
-
-    /**
-     * Make the JVM verify classes, also those that no code uses, and print why it refuses any. Asking for
-     * a class's methods links it, which verifies it without running its initializer.
-     */
-    private static int verify(List<String> names, ClassLoader loader, PrintStream out) {
-        int refused = 0;
-        for (String name : names) {
-            try {
-                Class.forName(name, false, loader).getDeclaredMethods();
-            } catch (LinkageError | ClassNotFoundException e) {
-                refused++;
-                out.println(name + ": " + e);
-            }
-        }
-        return refused;
-    }
-
-    private static List<String> classNames(Path folder) throws IOException {
-        try (Stream<Path> files = Files.walk(folder)) {
-            return files.map(file -> folder.relativize(file).toString()).filter(name -> name.endsWith(".class"))
-                    .map(name -> name.substring(0, name.length() - 6).replace(File.separatorChar, '.')).sorted().toList();
-        }
+        out.println(classes + " classes verified, " + refused + " of them refused");
+        return refused == 0 ? 0 : 1;
     }
 
     private static void runCompiler(String compilerJar, BufferedReader in, PrintStream proto) throws Exception {
@@ -196,6 +185,12 @@ public class CaseWorker {
         while ((line = in.readLine()) != null) {
             if (line.isEmpty()) continue;
             String[] parts = line.split("\t", -1);
+            if (parts.length == 2 && "V".equals(parts[0])) {
+                ByteArrayOutputStream buf = new ByteArrayOutputStream();
+                int code = verify(List.of(decode(parts[1])), new PrintStream(buf, true, StandardCharsets.UTF_8));
+                proto.println(code + "\t" + ENC.encodeToString(buf.toByteArray()));
+                continue;
+            }
             if (parts.length != 3 || !"R".equals(parts[0])) {
                 proto.println("-1\t" + encode("Bad request"));
                 break;
@@ -226,22 +221,14 @@ public class CaseWorker {
                 System.setErr(capture);
                 caseLoader = new URLClassLoader(toUrls(fullCp), platform);
                 current.setContextClassLoader(caseLoader);
-                for (String entry : fullCp.split(File.pathSeparator)) {
-                    Path folder = Path.of(entry);
-                    if (Files.isDirectory(folder) && verify(classNames(folder), caseLoader, capture) > 0) {
-                        code = 1;
-                    }
+                Class<?> cls = Class.forName(mainClass, false, caseLoader);
+                Method main = cls.getMethod("main", String[].class);
+                int mods = main.getModifiers();
+                if (!Modifier.isPublic(mods) || !Modifier.isStatic(mods) || main.getReturnType() != void.class) {
+                    throw new NoSuchMethodException("main(String[]) must be public static void");
                 }
-                if (code == 0) {
-                    Class<?> cls = Class.forName(mainClass, false, caseLoader);
-                    Method main = cls.getMethod("main", String[].class);
-                    int mods = main.getModifiers();
-                    if (!Modifier.isPublic(mods) || !Modifier.isStatic(mods) || main.getReturnType() != void.class) {
-                        throw new NoSuchMethodException("main(String[]) must be public static void");
-                    }
-                    main.setAccessible(true);
-                    main.invoke(null, (Object) new String[0]);
-                }
+                main.setAccessible(true);
+                main.invoke(null, (Object) new String[0]);
             } catch (Throwable t) {
                 Throwable cause = (t instanceof InvocationTargetException && t.getCause() != null)
                         ? t.getCause() : t;

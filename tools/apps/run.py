@@ -154,16 +154,16 @@ def verify_classes(run):
     for file in sorted(run.glob("compiled-*.json")):
         row = json.loads(file.read_text())
         others = [f for e in events if e["kind"] == "classpath" and e["project"] == projects[row["output"]] for f in e["files"]]
-        paths.append(os.pathsep.join([row["output"], row["classpath"], *others]))
+        paths.append(os.pathsep.join(filter(None, [row["output"], row["classpath"], *others])))
     (run / "classpaths.txt").write_text("\n".join(paths) + "\n")
     # Tasks has tests for Java 25, and an older JVM refuses their classes.
     java = Path(os.environ.get("JAVA25_HOME") or os.environ["JAVA_HOME"]) / "bin/java"
     with (run / "classes.log").open("w") as log:
         code = subprocess.run([java, "-XX:-UsePerfData", HERE.parent / "CaseWorker.java", "verify", run / "classpaths.txt"],
                               stdout=log, stderr=subprocess.STDOUT).returncode
-    print((run / "classes.log").read_text().splitlines()[-1])
     if code:
         raise ValueError(f"The JVM refuses classes. See classes.log in {run.name}")
+    print((run / "classes.log").read_text().splitlines()[-1])
 
 
 def record_reference(baseline, report):

@@ -271,10 +271,10 @@ operator fun E.inc() = E.X
 fun f(start: E, c: Boolean): String {
     var e = start
     if (e == E.X) return "x"
-    when { c, e++ == E.Z -> return "c"; else -> {} }
+    when (c) { !c, e++ == E.Z -> return "c"; else -> {} }
     return when (e) { E.Y -> "y"; E.Z -> "z" }
 }
-fun main() { println(f(E.Y, false)) }
+fun main() { println(f(E.Y, true)) }
 // CASE: a property of a property
 // REJECT: exhaustive
 enum class E { X, Y, Z }

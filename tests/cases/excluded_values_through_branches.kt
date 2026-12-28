@@ -82,7 +82,21 @@ fun assigned(start: String?, c: Boolean): Int {
     if (x != null && (if (c) { x = "abc"; true } else false)) return x.length
     return -1
 }
+// The assignments are never reached.
+fun unreached(start: E): String {
+    var e = start
+    if (e == E.X || e == E.Y) return "x or y"
+    var s: String? = e.name
+    if (s == null) return "null"
+    run {
+        when (e) { E.Z -> return@run }
+        e = E.X
+        s = null
+    }
+    return when (e) { E.Z -> s + s.length }
+}
 fun main() {
+    for (e in E.entries) println(unreached(e))
     for (e in E.entries) for (c in listOf(true, false)) println(again(e, c) + " " + skipped(e, if (c) e else null, c))
     for (e in E.entries) println(cast(e))
     for (s in listOf(A(), B(), C())) println(branch(s, true) + branch(s, false))

@@ -72,7 +72,8 @@ fun nullable(start: E?, times: Int): String {
     return e.name
 }
 fun property(start: Out, c: Boolean): String {
-    var o = start
+    // Without its type, K2 knows `o` as another name of `start`.
+    var o: Out = start
     if (o.i.e == E.X) return "x"
     if (c) {
         o = Out(In(next(o.i.e)))

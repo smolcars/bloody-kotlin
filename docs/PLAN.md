@@ -310,7 +310,9 @@ that returns one. None has a fix planned yet.
   `||`, a `try`, or a single branch of another `when`, has checked `s` for a second class in
   between. JetBrains' forgets there that `s` isn't an A. So it does with a Boolean `b` after
   `if (b == true) return` and `if (c && (b == false || d)) f()`, or a `try` or a loop that
-  compares `b` again. It runs correctly.
+  compares `b` again. It runs correctly. So does a `when (o.e)` without `E.X` after
+  `var o = p`, `if (o.e == E.X) return` and `if (c) { o = q; if (o.e == E.X) return }`:
+  JetBrains' knows the first `o.e` as `p.e`, and needs the branch.
 - What a Java class or function gives for a type parameter that can be null, where no
   null fits: `fun <U> f(b: Box<U>): Any = b.get()` for a Java `class Box<T>`. The `U!`
   can be null for kotlinc, so it refuses this. For a `Box<String?>` ours does too.

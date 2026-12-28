@@ -365,6 +365,10 @@ that returns one. None has a fix planned yet.
   of both, over two levels: "local 5 is not allocated".
 - `listOf(object : () -> String { ... }, { "b" })` where a `List<() -> String>`
   is expected.
+- `import kotlin.arrayOf as a`, and the same for the other functions that make
+  arrays.
+- `if (c) requireNotNull(Box()) else ...` beside a function of the program
+  `<T> requireNotNull(p: (T) -> Boolean)`: ours doesn't go on to Kotlin's.
 - `J.get()!!` at the end of a branch whose value isn't used.
 - `S().N<Byte>()` for an inner class `N<U>` of a Java class: ours drops the type
   argument, so `first()` is an `Any!` and not a `String!`.

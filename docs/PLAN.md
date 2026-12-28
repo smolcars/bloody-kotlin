@@ -160,7 +160,7 @@ package. CI fails when a package gets more of them, unless others lose as many.
 5. [ ] Turn the package variables into Blood constants. That removes the
    startup data. The heap's layout depends on it.
    - [x] The name tables of the checker and the other packages
-   - [x] Error values. They are numbers now, no objects ([known.blood](../compiler/failures/known.blood)).
+   - [x] Error values. Nothing compares errors any more: a [Failure](../compiler/failures/failure.blood) has a kind for what callers ask.
    - [x] Small objects and lists: annotation sites, number tables, system messages, the names a `@Suppress` may give
    - [x] The constants of `types.Type`, such as `types.IntType`
    - [ ] The lists of types that can be compared and hashed

@@ -16,8 +16,7 @@ actual fun k() = "K"
 fun main() = println(ok())
 // CASE: member of the platform's class in common code
 // NAMES: -Xmulti-platform -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt
-// ONLY OURS: Main.kt:1:1: warning: EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING
-// ONLY OURS: common.kt:1:1: warning: EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place, and files by name
 // FILE: common.kt
 expect class C() {
     fun o(): String
@@ -33,8 +32,7 @@ actual class C {
 actual fun k() = "K"
 // CASE: no expect declaration
 // NAMES: -Xmulti-platform -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt
-// ONLY OURS: Main.kt:1:1: warning: EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING
-// ONLY OURS: common.kt:1:1: warning: EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING
+// OTHER ORDER: ours reports the common sources first, where kotlinc sorts all files by path
 // FILE: common.kt
 expect class C() {
     fun o(): String
@@ -49,8 +47,7 @@ actual fun k() = "K"
 actual fun extra() = 1
 // CASE: other return type
 // NAMES: -Xmulti-platform -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt
-// ONLY OURS: Main.kt:1:1: warning: EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING
-// ONLY OURS: common.kt:1:1: warning: EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING
+// OTHER ORDER: ours reports the common sources first, where kotlinc sorts all files by path
 // FILE: common.kt
 expect class C() {
     fun o(): String
@@ -64,8 +61,7 @@ actual class C {
 actual fun k() = 1
 // CASE: no actual declaration
 // NAMES: -Xmulti-platform -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt
-// ONLY OURS: Main.kt:1:1: warning: EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING
-// ONLY OURS: common.kt:1:1: warning: EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place, and files by name
 // FILE: common.kt
 expect class C() {
     fun o(): String
@@ -183,8 +179,7 @@ actual fun skipped() {}
 actual fun param(x: Int) {}
 // CASE: equals of an expect supertype
 // NAMES: -Xmulti-platform -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt
-// ONLY OURS: Main.kt:1:1: warning: EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING
-// ONLY OURS: common.kt:1:1: warning: EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place, and files by name
 // FILE: common.kt
 expect open class A()
 class C : A() {
@@ -352,13 +347,8 @@ abstract public class J implements CharSequence {
 }
 // CASE: nested typealias
 // NAMES: -Xmulti-platform -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt
-// ONLY OURS: Main.kt:1:1: warning: EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING
-// ONLY OURS: Main.kt:7:1: warning: EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING
-// ONLY OURS: Main.kt:7:8: EXPECT_ACTUAL_INCOMPATIBLE_CLASS_SCOPE
-// ONLY OURS: common.kt:5:1: warning: EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING
-// ONLY OURS: common.kt:8:1: warning: EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING
-// ONLY OURS: common.kt:9:11: warning: EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING
-// ONLY JETBRAINS: Main.kt:7:18: EXPECT_ACTUAL_INCOMPATIBLE_CLASS_SCOPE
+// OTHER COLUMNS: Main.kt:7:8
+// OTHER ORDER: ours reports the common sources first, where kotlinc sorts all files by path
 // FILE: common.kt
 open class IBase {
     typealias A = String
@@ -380,13 +370,8 @@ class K {
 actual typealias E = K
 // CASE: nested typealias beside a syntax error
 // NAMES: -Xmulti-platform -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,common:$SRC/broken.kt,jvm:$SRC/Main.kt
-// ONLY OURS: Main.kt:1:1: warning: EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING
-// ONLY OURS: Main.kt:7:1: warning: EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING
-// ONLY OURS: Main.kt:7:8: EXPECT_ACTUAL_INCOMPATIBLE_CLASS_SCOPE
-// ONLY OURS: common.kt:5:1: warning: EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING
-// ONLY OURS: common.kt:8:1: warning: EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING
-// ONLY OURS: common.kt:9:11: warning: EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING
-// ONLY JETBRAINS: Main.kt:7:18: EXPECT_ACTUAL_INCOMPATIBLE_CLASS_SCOPE
+// OTHER COLUMNS: Main.kt:7:8
+// OTHER ORDER: ours reports the common sources first, where kotlinc sorts all files by path
 // FILE: common.kt
 open class IBase {
     typealias A = String

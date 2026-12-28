@@ -1,5 +1,5 @@
 // NAMES:
-// ONLY OURS: Main.kt:8:5: warning: RETURN_VALUE_NOT_USED
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 val LIST: List<Int> get() = TODO()
 fun f1(): String = (LIST.
 )

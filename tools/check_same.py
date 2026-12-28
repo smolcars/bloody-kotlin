@@ -2,8 +2,10 @@
 server that has compiled other programs before, into an empty folder or one that has files.
 """
 import argparse
+from collections import Counter
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -61,6 +63,35 @@ LIBRARY = {f"file{n}.kt": f"""fun use{n}(): Int {{
     return maxOf(sum, xs.size) + Pair(1, 2).first + m.size + Regex("a").pattern.length
 }}
 """ for n in range(16)}
+
+# Files checked in parallel that ask about the same markers: of a DSL, of an API that needs an opt-in, and of a receiver's scope.
+MARKERS = {
+    "Markers.kt": """package repro
+
+@DslMarker
+annotation class Scoped
+
+@RequiresOptIn
+annotation class Risky
+
+@Risky fun risky() = 1
+@Scoped class Outer { fun a() = 1 }
+@Scoped class Inner { fun b() = 2 }
+fun outer(f: Outer.() -> Unit) {}
+fun inner(f: Inner.() -> Unit) {}
+""" + "".join(f"\n@DslMarker\n@Target(AnnotationTarget.CLASS, AnnotationTarget.FUNCTION, AnnotationTarget.PROPERTY)\nannotation class M{n}\n" for n in range(8)),
+    **{f"Use{n}.kt": f"""package repro
+
+class C{n} {{
+{"".join(f"    @M{m} val p{m} = 1{chr(10)}    @M{m} fun f{m}() {{}}{chr(10)}" for m in range(8))}}}
+
+@OptIn(Risky::class) fun allowed{n}() = risky()
+@OptIn() fun empty{n}() {{}}
+""" for n in range(32)},
+}
+# The same with errors, which are all of the output then.
+MISUSED = {"Markers.kt": MARKERS["Markers.kt"],
+           **{f"Use{n}.kt": f"package repro\n\nfun use{n}() {{\n    risky()\n    outer {{ inner {{ a() }} }}\n}}\n" for n in range(32)}}
 
 # Programs for one server, with a part of the message of those that have a mistake.
 PROGRAMS = (
@@ -168,6 +199,19 @@ def workers(s):
                 s.check(f"lambdas: no class checks for C{n}", b"repro/C%d" % n in (want[2].get(f"repro/Use{n}Kt$is{n}$$inlined$isA$1.class") or b""))
 
 
+def markers(s):
+    """Every file is told the same about markers that the workers read at the same time."""
+    for name, files, code, wanted in (("markers", MARKERS, 0, {"DSL_MARKER_APPLIED_TO_WRONG_TARGET": 32 * 16, "OPT_IN_WITHOUT_ARGUMENTS": 32}),
+                                      ("misused markers", MISUSED, 1, {"OPT_IN_USAGE_ERROR": 32, "DSL_SCOPE_VIOLATION": 32})):
+        paths = s.write(files)
+        options = ("-Xrender-internal-diagnostic-names", "-cp", s.library, *paths)
+        want = s.alone(["-j", "1", *options], s.folder())
+        found = Counter(re.findall(r"\[([A-Z_]+)\]", want[1]))
+        s.check(f"{name}: exit {want[0]} with {dict(found)}", want[0] == code and found == wanted)
+        for _ in range(5):
+            s.same(f"{name} with {s.many} workers", s.alone(["-j", s.many, *options], s.folder()), want)
+
+
 def failures(s):
     """Files that the code generator fails on are all reported, in the order of the sources, and the others are written."""
     texts = [f"inline fun broken(names: Array<String>, then: () -> Unit) {{\n    {FAILS}\n    then()\n}}\n" if n == 0 else
@@ -266,7 +310,7 @@ def main():
     library = str(Path(os.environ["KOTLIN_HOME"]) / "lib/kotlin-stdlib.jar")
     with tempfile.TemporaryDirectory(dir=work / "tmp") as tmp:
         s = Same(str((args.compiler or work / "bin" / COMPILER).resolve()), Path(tmp).resolve(), library)
-        for check in (workers, failures, served, modules, emptied, kept):
+        for check in (workers, markers, failures, served, modules, emptied, kept):
             check(s)
     for difference in s.wrong[:50]:
         print(difference[:2000])

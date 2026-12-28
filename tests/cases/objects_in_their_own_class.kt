@@ -122,3 +122,149 @@ open class Shape(val n: String) {
     open fun bigger() = object : Shape("big $n") { override fun bigger(): Shape = this }
     fun both() = object : Shape(name() + bigger().n) {}
 }
+
+// CASE: inherited properties of different types with one implementation or none
+// NAMES:
+open class A { val p = "" }
+interface I { val p: Int get() = 1 }
+interface J { val p: Int }
+class C : A(), I, J
+interface K { val p: Any get() = 1 }
+class D : K, J
+interface L { val p: String get() = "" }
+enum class E : I, L { X }
+interface V { var p: Any get() = 1; set(v) {} }
+class F : I, L, V
+class G : V, I, L
+interface M : K, J
+interface W { var p: Any }
+class N : K, W
+class O : I, W
+class Q : A(), J
+class R : A(), W
+interface S { val p: String }
+class T : J, S
+class U : A(), J, W
+class X : A(), W, J
+fun main() {}
+
+// CASE: a getter in Java between a protected property and its override in an object
+fun main() { println(K().x()) }
+class K : J() { fun x() = object : J() { override val x = 1; fun more() = x + 1 }.x + object : J() { override val x = 1; fun more() = x + 1 }.more() }
+// FILE: B.kt
+abstract class B { protected abstract val x: Int; fun o() = object : J() { override val x = 3 }.x }
+// FILE: J.java
+public class J extends B { @Override public int getX() { return 5; } }
+
+// CASE: numbers that the properties of an object return
+open class C(val n: Int) {
+    open val next get() = object : C(n + 1) { override val next = n * 2 }.next
+    open val s: Int? get() = object : C(n + 1) { override val s = n * 2 }.s
+    open val Int.e: Any get() = object : C(n + 1) { override val Int.e get() = n * 2; fun g() = 1.e }.g()
+    fun e() = 1.e
+}
+abstract class Holder<T> {
+    abstract val value: T
+    fun twice() = object : Holder<Int>() { override val value = 4 }
+    val first get() = object : Holder<Int>() { override val value = 5 }.value
+}
+fun main() {
+    println(C(1).next)
+    println(C(1).s)
+    println(C(1).e())
+    val h: Holder<String> = object : Holder<String>() { override val value = "x" }
+    val t: Holder<Int> = h.twice()
+    println(t.value)
+    println(h.first)
+}
+
+// CASE: objects in the lambda of a builder
+interface Src { fun get(): List<Int> }
+fun f() = buildList {
+    val o = object : Src { override fun get() = listOf(first()) }
+    add(1)
+    addAll(o.get())
+}
+fun g() {
+    val l = buildList {
+        val o = object : Src { override fun get() = listOf(first()) }
+        add(1)
+        addAll(o.get())
+    }
+    println(l)
+}
+fun main() {
+    println(f())
+    g()
+}
+
+// CASE: enum classes that inherit several implementations
+interface I { val p: Int get() = 1; fun f() = 1 }
+interface M { val p: Int get() = 2; fun f() = 3 }
+interface L { val p: String get() = "L"; fun f() = 2 }
+enum class E : I, M { X }
+enum class F : I, M { X { override val p = 3; override fun f() = 4 }, Y { override val p = 5; override fun f() = 6 } }
+enum class G : I, L { X }
+fun main() {
+    println(F.X.p + F.Y.f())
+    val i: I = F.Y
+    println(i.f())
+    println(E.X.p + (E.X as I).f())
+    // kotlinc's `getP` of `L` in `G` fails with a ClassCastException.
+    println((G.X as I).p)
+}
+
+// CASE: overrides in the lambda of a builder that need the types of its variables
+interface Src { fun get(): List<Int> }
+interface G<T> { fun get(): T; val x: T; val T.y: T get() = this }
+fun main() {
+    println(buildList {
+        val o = object : Src { override fun get() = listOf(first()) }
+        add(1)
+        addAll(o.get())
+        class L : Src { override fun get() = listOf(last() + 1) }
+        addAll(L().get())
+        val s: Src = L()
+        addAll(s.get())
+    })
+    println(buildList {
+        val o = object : G<Int> { override fun get() = first(); override val x get() = last(); fun z() = 1.y }
+        add(1)
+        val g: G<Int> = o
+        add(o.get() + o.x + g.get() + g.x + o.z())
+    })
+}
+
+// CASE: overrides in the lambda of a builder that don't fit
+// NAMES:
+// OTHER COLUMNS: Main.kt:10:41 Main.kt:15:34 Main.kt:26:37 Main.kt:5:41
+interface Src { fun get(): List<Int> }
+interface Sup { val x: List<String>; fun g(x: Int): Any }
+fun g() {
+    buildList {
+        val o = object : Src { override fun get() = listOf(first()) }
+        add("")
+        o.get()
+    }
+    buildList {
+        val o = object : Sup { override val x = listOf(first()); override fun g(x: Int) = first() }
+        add(1)
+        o.x
+    }
+    buildList {
+        class L : Src { override fun get() = listOf(first()) }
+        add("")
+        L().get()
+    }
+    buildList {
+        val o = object : Src { override fun get() = this@buildList }
+        add(1)
+        o.get()
+    }
+}
+fun h() = buildList {
+    val o = object : Src { override fun get() = listOf(first()) }
+    add("")
+    o.get()
+}
+fun main() {}

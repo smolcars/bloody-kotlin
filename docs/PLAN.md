@@ -105,7 +105,7 @@ LTO saves 5% of the time for 6 more minutes of build.
 CI runs on Linux only. The native code for files and processes needs one run on
 macOS and one on Windows before the end.
 
-The test tools are moving from Python to [Blood](INDEPENDENCE.md#tools-in-blood).
+The test tools are in [Blood](INDEPENDENCE.md#tools-in-blood).
 
 **Phase 5 · Kotlin compatibility.** Compare language behavior, diagnostics
 and plugin support directly with JetBrains. Define new acceptance cases
@@ -783,7 +783,7 @@ rounds. If CI proves that the output stays the same, one round by Gemini is
 enough.
 
 The [Linux workflow](../.github/workflows/ci.yml) runs the native tests, the
-workspace check and the Python tests on every pull request and on `main`. It
+workspace check and the tests of the tools on every pull request and on `main`. It
 also builds the compiler and compares all 19,348 of JetBrains' cases, the
 small programs and the generated ones with their baselines. A changed row fails the check, better or worse. Changes to
 documentation alone don't start it.

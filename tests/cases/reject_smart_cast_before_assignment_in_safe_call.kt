@@ -1,7 +1,8 @@
 // An assignment that a safe call, a safe assignment, the supertypes of an object or the conditions of a `when` make ends the smart casts of the variable and of its properties.
 // REJECT: nullable receiver of type Node?
 class Node(val value: Int, val next: Node?)
-class Box(var x: Int) { fun f(i: Int) {} }
+class Box(var x: Int, var any: Any? = null) { fun f(i: Int) {}; fun g(a: Any) {} }
+class Counted(val value: Int, val next: Node?) { operator fun inc() = Counted(value + 1, null) }
 open class A(i: Int)
 interface I { fun i() {} }
 class Of : I
@@ -50,5 +51,13 @@ fun subject(first: Node, other: Node) { var n = first; when (n.next) { is Node i
     println(n.next.value)
     else -> {} } }
 fun otherwise(first: Node, other: Node) { var n = first; if (n.next == null || run { n = other; false }) return
+    println(n.next.value) }
+fun objectAsArgument(first: String?, p: Box?) { var s = first; if (s == null) return; p?.g(object { init { s = null } })
+    println(s.length) }
+fun objectAsValue(first: Node, other: Node, p: Box?) { var n = first; if (n.next == null) return; p?.any = object { init { n = other } }
+    println(n.next.value) }
+fun objectInFinally(first: Node, other: Node, p: Box?) { var n = first; try { n.next!! } finally { p?.g(object { init { n = other } }) }
+    println(n.next.value) }
+fun increment(first: Counted, p: Box?) { var n = first; if (n.next == null) return; p?.g(n++)
     println(n.next.value) }
 fun main() {}

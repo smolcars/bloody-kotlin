@@ -284,6 +284,7 @@ program shows the cause.
 | 4 | `.then(comparator(names(), { it.size }, { it.time }))` |
 | 4 | `item?.let { with(it) { session.onClick() } }` for an `onClick: Session.() -> Unit` |
 | 5 | `debounce { if (it.isEmpty()) 0 else 300 }`, which has `@OverloadResolutionByLambdaReturnType` |
+| 6 | `buildList { add(2L); val y = if (size == 1) put(1) else 3L }` for a `put(E): E` of a `MutableList<E>`: the `1` is a `Long` in kotlinc |
 
 ## Has to work before calls are connected
 

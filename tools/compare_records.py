@@ -20,8 +20,9 @@ LISTED, SHOWN, LINES = 300, 40, 40
 KEPT, CLASSES = 100, 10  # Each javap takes a fifth of a second.
 UNFINISHED = "didn't finish"
 SLOW, SECONDS, MEMORY = 1.8, 5, 200
-# shortcut: one and the same compiler writes different, valid classes for these from run to run. Remove when its cause is fixed.
-VARYING = {"case-elvis_of_literals-/src/Main.kt", "box/6784/m0/src/objectInsideDelegation.kt"}
+# shortcut: one and the same compiler writes this class of a program in two valid ways, from run to run. Remove when its cause is fixed.
+VARYING = {"case-elvis_of_literals-/src/Main.kt": "P.class",
+           "box/6784/m0/src/objectInsideDelegation.kt": "ObjectInsideDelegationKt.class"}
 
 
 def finished(rows):
@@ -88,7 +89,8 @@ def kind(old, new):
 
 
 def varies(old, new):
-    return new["name"] in VARYING and kind(old, new) == "other class files"
+    known = VARYING.get(new["name"])
+    return kind(old, new) == "other class files" and changed_files(old, new) == [known] and known in old["files"] and known in new["files"]
 
 
 def messages(row):

@@ -10,6 +10,7 @@ priv struct Made {
     /// Those of the type, and those that the class declares.
     members: Vec<Member> = []
     needs: Vec<Param> = []
+    injected: Vec<Param> = []
 }
 
 priv struct Program {
@@ -94,10 +95,13 @@ priv fn Program.answer(mut p: Program, question: Question) -> Answer {
         .Members { ty } => .Members { of: p.classes[ty.raw.to_u64()].members.clone() }
         .Declared { class, .. } => .Members { of: p.classes[class.raw.to_u64()].members.clone() }
         .Constructor { ty } => {
-            let made = p.classes[ty.raw.to_u64()]
-            .Constructor { of: if made.class.is_interface { .None } else { .Some(Constructor { params: made.needs.clone(), is_assisted: false, is_kotlin: true }) } }
+            let made = p.made(ty)
+            .Constructor { of: if made.class.is_interface { .None } else { .Some(Constructor { params: p.seen_as(ty, made.needs), is_assisted: false, is_kotlin: true }) } }
         }
-        .Injections { .. } => .Injections { of: Injections {} }
+        .Injections { ty } => {
+            let injected = p.seen_as(ty, p.made(ty).injected)
+            .Injections { of: Injections { members: [Injected { owner_shown: "", name: own.name.clone(), is_property: true, params: [own.clone()] } for own in injected] } }
+        }
         .HasInjected { .. } => .Truth { of: false }
         .Contributors { .. } => {
             let found: Vec<ClassId> = []
@@ -145,6 +149,36 @@ priv fn Program.applied(mut p: Program, class: ClassId, move args: Vec<Arg>) -> 
     let ty = p.add_type(whole, class, args, .None)
     p.planner.facts.types[ty.raw.to_u64()].has_params = has_params
     ty
+}
+
+priv fn Program.made(p: Program, ty: plugins.metro.TypeId) -> Made { p.classes[(p.planner.facts.class_of(ty) ?? ClassId { raw: 0 }).raw.to_u64()].clone() }
+
+/// The parameters of a class with the arguments that a type has for its only type parameter.
+priv fn Program.seen_as(mut p: Program, ty: plugins.metro.TypeId, params: Vec<Param>) -> Vec<Param> {
+    let argument = p.planner.facts.argument(ty, 0)
+    let seen: Vec<Param> = []
+    for param in params {
+        let own = param.clone()
+        if argument != NO_TYPE { own.ty = p.replaced(own.ty, [PARAM], [argument]) }
+        seen.push(own)
+    }
+    seen
+}
+
+priv const PARAM: ParamId = ParamId { raw: 0 }
+
+/// The type parameter `T` of all generic classes and functions.
+priv fn Program.add_param(mut p: Program) -> plugins.metro.TypeId {
+    let t = p.add_type("T", ClassId { raw: 0 }, [], .None)
+    p.planner.facts.types[t.raw.to_u64()].shape = .Param { param: PARAM }
+    p.planner.facts.types[t.raw.to_u64()].has_params = true
+    t
+}
+
+/// `Outer<Inner<T>>`, or `Outer<Inner<T, T>>`.
+priv fn Program.nested(mut p: Program, outer: ClassId, inner: ClassId, t: plugins.metro.TypeId, count: u64) -> plugins.metro.TypeId {
+    let args: Vec<Arg> = [.Of { variance: .None, ty: t } for _ in 0..count]
+    p.applied(outer, [.Of { variance: .None, ty: p.applied(inner, args) }])
 }
 
 /// Plans a graph, and tells how many rounds of questions that took.
@@ -266,18 +300,14 @@ test "bindings that need two new ones each end at the depth that is an error" {
     let left = p.add("Left", [])
     let right = p.add("Right", [])
     let element = p.add("Element", [])
-    let own = ParamId { raw: 0 }
-    let t = p.add_type("T", node, [], .None)
-    p.planner.facts.types[t.raw.to_u64()].shape = .Param { param: own }
-    p.planner.facts.types[t.raw.to_u64()].has_params = true
+    let t = p.add_param()
     let needs: Vec<Param> = []
     for around in [left, right] {
-        let inner = p.applied(around, [.Of { variance: .None, ty: t }])
-        needs.push(Param { name: "p${around.raw}", ty: p.applied(node, [.Of { variance: .None, ty: inner }]), shown: "" })
+        needs.push(Param { name: "p${around.raw}", ty: p.nested(node, around, t, 1), shown: "" })
     }
     // fun <T> make(a: Node<Left<T>>, b: Node<Right<T>>): Node<T>
     p.add_member(graph, p.applied(node, [.Of { variance: .None, ty: t }]), [annotation("Provides", .Provides)], needs)
-    p.classes[graph.raw.to_u64()].members[0].type_params = [TypeParam { param: own, is_never_null: false }]
+    p.classes[graph.raw.to_u64()].members[0].type_params = [TypeParam { param: PARAM, is_never_null: false }]
     p.classes[graph.raw.to_u64()].members[0].is_static = false
     p.add_member(graph, p.applied(node, [.Of { variance: .None, ty: type_of(element) }]), [], [])
     let (outcome, _) = p.plan(graph, [])
@@ -285,4 +315,58 @@ test "bindings that need two new ones each end at the depth that is an error" {
     let .Refused { errors } = outcome else { return }
     assert errors.len() == 1
     assert errors[0].text.ends_with("nest deeper than 64")
+}
+
+/// What makes `class Box<T>` need longer and longer types.
+priv enum Growing { Constructor, OptionalParameters, Members, Doubled }
+
+/// The errors of a graph that asks for a `Box<Element>`, which needs `Box<Left<T>>` and
+/// `Box<Right<T>>`. Before those it can need something that lacks a binding, which takes many
+/// rounds to find out.
+priv fn errors_of_growing(how: Growing, is_missing: bool) -> Vec<str> {
+    let p = Program.new()
+    let graph = p.add("Graph", [annotation("DependencyGraph", .Graph)])
+    let left = p.add("Left", [])
+    let right = p.add("Right", [])
+    let element = p.add("Element", [])
+    let last = p.add("Missing", [])
+    for i in 0..25 {
+        // Of a library, so that it isn't read before something needs it.
+        p.planner.facts.types[last.raw.to_u64()].is_ours = false
+        last = p.add_injected("Chain$i", [], [last])
+    }
+    let box = p.add_injected("Box", [], [])
+    p.classes[box.raw.to_u64()].class.type_params = [TypeParam { param: PARAM, is_never_null: false }]
+    let t = p.add_param()
+    let needs: Vec<Param> = if is_missing { [param(last)] } else { [] }
+    for around in [left, right] {
+        needs.push(Param { name: "p${around.raw}", ty: p.nested(box, around, t, if how is .Doubled { 2 } else { 1 }), shown: "", has_default: how is .OptionalParameters })
+    }
+    if how is .Members {
+        p.classes[box.raw.to_u64()].injected = needs
+    } else {
+        p.classes[box.raw.to_u64()].needs = needs
+    }
+    p.add_member(graph, p.applied(box, [.Of { variance: .None, ty: type_of(element) }]), [], [])
+    let (outcome, _) = p.plan(graph, [])
+    if outcome is .Refused { errors } { [e.text.clone() for e in errors] } else { ["no error"] }
+}
+
+test "a class that needs longer and longer types ends with the first error" {
+    for how in [Growing.Constructor, .OptionalParameters, .Members, .Doubled] {
+        let errors = errors_of_growing(how, true)
+        assert errors.len() == 1
+        assert errors[0].starts_with("[Metro/MissingBinding]") && errors[0].contains("a.Missing")
+    }
+}
+
+test "a class that needs longer and longer types is refused" {
+    for how in [Growing.Constructor, .OptionalParameters, .Members] {
+        let errors = errors_of_growing(how, false)
+        assert errors.len() == 1
+        assert errors[0].ends_with("nest deeper than 64")
+    }
+    let errors = errors_of_growing(.Doubled, false)
+    assert errors.len() == 1
+    assert errors[0].ends_with("more than 65535 characters")
 }

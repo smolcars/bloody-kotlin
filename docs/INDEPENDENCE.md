@@ -119,10 +119,11 @@ python3 tools/compare_kotlin.py "${KOTLIN_SOURCE:?}"
 proof check-files
 proof check-options
 proof check-same
+proof check-gradle
 proof check-repeats
 ```
 
-[CI](../.github/workflows/ci.yml) runs these for every pull request and fails on any difference from the
+[CI](../.github/workflows/ci.yml) runs these for every pull request, except `proof check-gradle`, and fails on any difference from the
 baseline. A change that makes a report better also has to update the report.
 A pull request into a branch `proof/...` gets the job `check`, but not the long one, `programs`, so nothing builds the compiler there.
 `proof lost-programs` finds programs that got lost, but not native tests.

@@ -5,7 +5,7 @@ fun main() {
     var c: Byte = 1
     c += 1 // ERROR type mismatch: inferred type is Int but Byte was expected
     val x = 'a' + 'b' // ERROR none of the following candidates is applicable
-    val y = 1 + 'a' // ERROR type mismatch: inferred type is Char but Int was expected
+    val y = 1 + 'a' // ERROR none of the following candidates is applicable
     val z: Char = 65 // ERROR type mismatch: inferred type is Int but Char was expected
     val n = -'a' // ERROR unresolved reference: unaryMinus
     val r = 'a'..5 // ERROR type mismatch: inferred type is Int but Char was expected

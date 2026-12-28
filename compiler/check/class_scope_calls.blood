@@ -1,0 +1,207 @@
+/// Calls of a simple name that mean something of the class around them: a method of this, also inherited, an extension of this, a static
+/// method of a class the code is in, or a function of an object in scope.
+namespace check
+
+fn CallByName.in_class(n: CallByName) -> Option<types.Type> needs { arena.Memory } {
+    let (c, x, name) = (n.c, n.x, n.name)
+    // A composable lambda's object is no `this`.
+    let has_this = !c.ownCls().is_nil()
+    if has_this {
+        if n.on_members() is .Some(t) { return .Some(t) }
+        if !n.passes_values && n.invokes_property() { return .Some(n.invoke()) }
+        if c.thisExtension(name, x) {
+            // An extension function called on this: `apply { }` is `this.apply { }`. As in kotlinc, it comes before the functions of the
+            // objects in scope.
+            n.put_on_this()
+            if n.on_receiver() is .Some(t) { return .Some(t) }
+        }
+    }
+    // A static method of a class the code is in: valueOf in an enum.
+    let class = c.staticInScope(name)
+    if !class.is_nil() && !c.onlyCompanionTakes(class, name, x) { return .Some(n.call_static(class)) }
+    // A companion extension of a class the code is in comes before its companion object's members.
+    let class = c.companionExtInScope(name, true)
+    if !class.is_nil() { return .Some(n.call_static(class)) }
+    if n.on_object() is .Some(t) { return .Some(t) }
+    // An extension of an object in scope, the companion of a superclass too: `foo()` is `A.Companion.foo()`, for a
+    // `fun A.Companion.foo()`.
+    let object = c.objectExtension(name, x)
+    if !object.is_nil() {
+        n.put_on_object(object)
+        if n.on_receiver() is .Some(t) { return .Some(t) }
+    }
+    // An inner class's constructor of an object in scope: `Inner()` is `Companion.Inner()`.
+    let object = c.objectInner(name)
+    if !object.is_nil() && !c.thisMethods(name) {
+        n.put_on_object(object)
+        return .Some(n.again())
+    }
+    if has_this { n.on_narrowed_this() } else { .None }
+}
+
+/// Resolves the call where the class has no instance: in the body of a companion block's member or the arguments of a `this(...)` call.
+fn CallByName.in_static_scope(n: CallByName) -> Option<types.Type> needs { arena.Memory } {
+    let c = n.c
+    let class = c.staticInScope(n.name)
+    if class.is_nil() { class = c.companionExtInScope(n.name, true) }
+    if !class.is_nil() { return .Some(n.call_static(class)) }
+    // An extension of the companion too: `run { }` of an enum entry's arguments is `Companion.run { }`.
+    let object = c.objectMethods(n.name, n.x)
+    if object.is_nil() { object = c.objectExtension(n.name, n.x) }
+    if object.is_nil() { return .None }
+    n.put_on_object(object)
+    .Some(n.again())
+}
+
+priv fn CallByName.call_static(n: CallByName, class: types.ClassSymPtr) -> types.Type needs { arena.Memory } {
+    n.c.staticInvoke1(n.x, class, n.name, n.callee.P(), n.want, n.sink)
+}
+
+// Members of this
+
+/// Calls a method of this class, also inherited, `f()` as `this.f()`, or what takes the arguments if the methods don't.
+priv fn CallByName.on_members(n: CallByName) -> Option<types.Type> needs { arena.Memory } {
+    let (c, x, name) = (n.c, n.x, n.name)
+    let this = c.cls().This()
+    let methods = c.lowPriorityGivesWay(c.accessible(c.cls(), c.javaMethods(c.cls(), name), arena.Row<types.ClassSymPtr> {}), name, this, x)
+    // Hidden ones, `@Deprecated(level = HIDDEN)`, give way to the functions of the scopes outside.
+    if !methods.any_match({ f => !f.Hidden() }) || !n.members_come_first(methods) { return .None }
+    // To a static method of a class around: `valueOf("A")` in the companion of an enum that has a `valueOf(Int)`.
+    let class = c.staticInScope(name)
+    if !class.is_nil() && n.takes_instead(javaStatics(class, name), methods) { return .Some(n.call_static(class)) }
+    // To the extensions of this, as with `this.f()`: JobSupport's `invokeOnCompletion(handler = node)` is the internal
+    // `Job.invokeOnCompletion(handler: JobNode)`.
+    if c.thisExtension(name, x) && !c.takeTypes(methods, x, c.argTypes(x)) {
+        n.put_on_this()
+        return .Some(n.again())
+    }
+    if n.on_outer_level(methods) is .Some(t) { return .Some(t) }
+    // To top-level functions, the next level of scope: `take(s.ext)` for an A, next to a member `take(arg: B)` and a top-level
+    // `take(arg: Any)`.
+    let functions = c.visible(c.topFunsFor(name, x), x)
+    if n.takes_instead(functions, methods) { return .Some(n.resolve(functions)) }
+    // So do members whose results don't fit the expected type of a callable reference that makes the call, as K2 resolves the reference by
+    // it: `expectString(::foo)` in a class with a `fun foo()`, for a top-level `fun foo(): String`.
+    if c.anyMayTake(functions, x) && c.refResultMisses(methods, this, x) && !c.refResultMisses(functions, types.InvalidType, x) { return .Some(n.resolve(functions)) }
+    // To an imported function of a library.
+    let functions = c.kotlinFuns(name, false)
+    if n.takes_instead(functions, methods) { return .Some(n.resolve(functions)) }
+    c.captureThis()
+    .Some(c.resolve(x, c.memberCallees(methods, this), n.want, n.sink))
+}
+
+/// Whether the methods of this class come before all else of the name: if one may take the arguments, or if nothing else does. A property
+/// whose value takes them comes before methods that don't.
+priv fn CallByName.members_come_first(n: CallByName, methods: arena.Row<types.FunSymPtr>) -> bool needs { arena.Memory } {
+    let (c, x, name) = (n.c, n.x, n.name)
+    if !c.anyMayTake(methods, x) && n.others_may_take() { return false }
+    c.userProp(c.cls(), name).is_nil() || c.takeTypes(methods, x, c.argTypes(x)) || !c.propInvokeFits(name, x)
+}
+
+/// Whether an object in scope, an imported member of an object, a top-level function of the package or of a library, an extension of this,
+/// a property or a constructor may take the arguments.
+priv fn CallByName.others_may_take(n: CallByName) -> bool needs { arena.Memory } {
+    let (c, x, name) = (n.c, n.x, n.name)
+    if !c.objectTaking(name, x).is_nil() || c.memberImportTakes(name, x) { return true }
+    if c.anyMayTake(c.topFuns(name), x) || c.anyMayTake(c.kotlinFuns(name, false), x) { return true }
+    c.thisExtension(name, x) || c.propInvokeFits(name, x) || c.ctorTakes(name, x)
+}
+
+/// Whether `functions` take the types of the arguments and `methods` don't. The arguments are checked ahead only if `functions` may.
+priv fn CallByName.takes_instead(n: CallByName, functions: arena.Row<types.FunSymPtr>, methods: arena.Row<types.FunSymPtr>) -> bool needs { arena.Memory } {
+    if !n.c.anyMayTake(functions, n.x) { return false }
+    let arguments = n.c.argTypes(n.x)
+    !n.c.takeTypes(methods, n.x, arguments) && n.c.takeTypes(functions, n.x, arguments)
+}
+
+/// Whether the name means a property of this class whose value can be invoked.
+priv fn CallByName.invokes_property(n: CallByName) -> bool needs { arena.Memory } {
+    let (c, x, name) = (n.c, n.x, n.name)
+    let property = c.userProp(c.cls(), name)
+    // The class can inherit one from a library's.
+    if property.is_nil() { return c.hasFunProp(c.cls().This(), name, x) }
+    // One being inferred gives way to a function of its name: `val navOptions = navOptions { }`.
+    if inferring(property) && (c.namesCallee(name) || c.thisExtension(name, x) || !c.objectTaking(name, x).is_nil()) {
+        c.inferSyntheticGetter(c.cls(), name)
+        return false
+    }
+    ensureVar(property)
+    // One that a cycle left an error type for gives way to a top-level function of its name, as in K2: `val bar = test()` next to
+    // `val test = bar()`.
+    c.invokable(property.Type()) && !(property.Cyclic() && c.anyMayTake(c.visible(c.topFunsFor(name, x), x), x))
+}
+
+/// Invokes a property or calls a method of the type that this is smart cast to.
+priv fn CallByName.on_narrowed_this(n: CallByName) -> Option<types.Type> needs { arena.Memory } {
+    let c = n.c
+    if !n.passes_values {
+        let (narrowed, is_narrowed) = c.narrowedThis()
+        if is_narrowed && c.hasFunProp(narrowed, n.name, n.x) {
+            n.put_on_this()
+            if n.on_receiver() is .Some(t) { return .Some(t) }
+        }
+    }
+    if !c.thisMethods(n.name) { return .None }
+    n.put_on_this()
+    .Some(n.again())
+}
+
+// Objects in scope
+
+/// Calls a method of an object in scope, `f()` as `Companion.f()`, or a constructor that comes before it.
+priv fn CallByName.on_object(n: CallByName) -> Option<types.Type> needs { arena.Memory } {
+    let (c, x, name) = (n.c, n.x, n.name)
+    let object = c.objectMethods(name, x)
+    if object.is_nil() || c.objectTaking(name, x).is_nil() && c.importTakes(name, x) || c.typesGiveWay(object.This(), name, x) { return .None }
+    let class = c.findClass(name)
+    if !class.is_nil() && n.comes_before_methods(class, object) { return .Some(n.construct(class)) }
+    n.put_on_object(object)
+    .Some(n.again())
+}
+
+/// Whether the constructors of `class` come before the methods of the object `object`, as the classes in scope do before the functions of
+/// an implicit receiver in Kotlin.
+priv fn CallByName.comes_before_methods(n: CallByName, class: types.ClassSymPtr, object: types.ClassSymPtr) -> bool needs { arena.Memory } {
+    let (c, x) = (n.c, n.x)
+    // `Bar("4")` in Owner, for a companion's `class Bar(String?)` and `fun Bar(String)`.
+    if class.Outer() == object && c.ctorsTake(class, x) { return true }
+    // So does a class beside the companion, and its invoke operators too.
+    if class.Outer().is_nil() || class.Outer().Companion() != object { return false }
+    let invoked = objectOf(class)
+    c.ctorsTake(class, x) && c.ctorsFit(class, c.javaMethods(object, n.name), x) || !invoked.is_nil() && c.companionInvokes(invoked, x)
+}
+
+/// The functions of the name in one scope: those of an object, or the top-level ones if `object` is nil.
+priv struct OuterLevel { object: types.ClassSymPtr, functions: arena.Row<types.FunSymPtr> }
+
+/// Calls the functions of a scope outside this class, if `methods`, this class's, can't take the arguments once their type variables are
+/// inferred (see `inferTakes`) and those can. In K2 too, a candidate whose variable would be inferred into an empty intersection makes the
+/// resolver go on to the next scope: `fun <T : A> foo(x: T, y: T)` of an object gives way to a top-level `fun <T> foo(x: T, y: T)` for
+/// `foo(a, b)` of a b that isn't an A, and a nested object's `greater(b, b)` to its outer object's
+/// (compatibilityResolveWhenVariableHasComplexIntersectionType.kt).
+priv fn CallByName.on_outer_level(n: CallByName, methods: arena.Row<types.FunSymPtr>) -> Option<types.Type> needs { arena.Memory } {
+    let (c, x, name) = (n.c, n.x, n.name)
+    let levels: Vec<OuterLevel> = []
+    let objects = c.scopeObjects()
+    for i in 0..objects.len() {
+        let functions = c.accessible(objects.at(i), c.javaMethods(objects.at(i), name), arena.Row<types.ClassSymPtr> {})
+        if c.anyMayTake(functions, x) { levels.push(OuterLevel { object: objects.at(i), functions: functions }) }
+    }
+    // `on_members` compares methods without type parameters with the top-level functions itself.
+    if methods.any_match({ f => f.TypeParams().len() > 0 }) {
+        let functions = c.visible(c.topFunsFor(name, x), x)
+        if c.anyMayTake(functions, x) { levels.push(OuterLevel { object: types.ClassSymPtr {}, functions: functions }) }
+    }
+    if levels.is_empty() { return .None }
+    let arguments = c.argTypes(x)
+    if c.inferTakes(c.memberCallees(methods, c.cls().This()), x, arguments) { return .None }
+    for level in levels {
+        let is_object = !level.object.is_nil()
+        let callees = if is_object { c.memberCallees(level.functions, level.object.This()) } else { methodCallees(level.functions) }
+        if !c.inferTakes(callees, x, arguments) { continue }
+        if !is_object { return .Some(c.resolve(x, callees, n.want, n.sink)) }
+        n.put_on_object(level.object)
+        return .Some(n.again())
+    }
+    .None
+}

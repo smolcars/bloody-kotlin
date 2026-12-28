@@ -770,7 +770,7 @@ def outcomes(path, binary, ours_only, runtime=None):
             code, text = compile_module(
                 b, binary, plugin, [src_root / n for n in main], classpath, out,
                 runtime=runtime, src_root=src_root, friend=friend,
-                extra=options.get("MESSAGES", "").replace("$SRC", str(src_root)).split(),
+                extra=[a.replace("$SRC", str(src_root)) for a in options.get("MESSAGES", "").split()],
             )
             if code == 0 and not {"REJECT", "MESSAGES"} & options.keys():
                 start = next(out.rglob("MainKt.class")).relative_to(out).with_suffix("")

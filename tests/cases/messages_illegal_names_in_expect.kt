@@ -7,6 +7,7 @@ expect class Box<`E/`>(`v:`: `E/`) {
     fun <`R<`> g(`x[`: `R<`): Int
 }
 expect fun h(k: (`n>`: Int) -> Unit)
+@Suppress("DANGEROUS_CHARACTERS") expect fun s(`q?`: Int)
 // FILE: Main.kt
 actual fun f(`a>`: Int) {}
 actual class Box<`E/`> actual constructor(`v:`: `E/`) {
@@ -14,3 +15,4 @@ actual class Box<`E/`> actual constructor(`v:`: `E/`) {
     actual fun <`R<`> g(`x[`: `R<`): Int = 1
 }
 actual fun h(k: (`n>`: Int) -> Unit) {}
+@Suppress("DANGEROUS_CHARACTERS") actual fun s(`q?`: Int) {}

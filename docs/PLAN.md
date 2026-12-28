@@ -361,6 +361,19 @@ that returns one. None has a fix planned yet.
   ends in a `ClassFormatError`.
 - Two classes whose names differ only in case overwrite each other on a disk that
   ignores case, as on macOS.
+- In the lambda of a builder such as `buildList`, the arguments of a call can't be
+  tried on a function. A library's function can then be called in place of the
+  program's of the same name, `with(make(null)) { }` or `with([1, 2]) { }`, if the
+  program's only takes the argument once its type is inferred.
+- A call with a lambda in it is no known argument when a function of the program is
+  chosen before a library's of the same name: `with(Implicit { }) { }` calls the
+  program's `with`, and is refused if that doesn't take an `Implicit`.
+- In `fun read(t: A) = if (t is B) t.x else 0`, where `A` and `B` each have an `x`
+  that can be read and only one has context parameters, JetBrains' reads that of the
+  smart cast. Ours refuses it as ambiguous.
+- Of the properties `x` that a class inherits with different context parameters,
+  `a.x` always means the first supertype's. It is refused if only another one's
+  context argument is there.
 - A public inline function that calls an inline member of its own object, which
   calls the function's lambda: from another package, the call of a library that
   ours compiled ends in an `IllegalAccessError`.
@@ -613,7 +626,9 @@ that returns one. None has a fix planned yet.
     it fail.
   - With `-jvm-default=disable`, a plain property that an interface makes abstract
     again is accepted beside one of the same name with context parameters, and
-    calls of it fail.
+    calls of it fail. So is a property with a context parameter that an interface
+    makes abstract again, and one whose body comes from an interface that has
+    nothing to do with the one that asks for it.
 - With `-jvm-default=disable`, the body of an interface's property also counts for
   a library's interface that has nothing to do with it (row 14).
 - `listOf(object : () -> String { ... }, { "b" })` where a `List<() -> String>`

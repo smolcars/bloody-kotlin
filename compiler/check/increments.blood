@@ -1,0 +1,239 @@
+/// `x++` and `x--`
+namespace check
+
+fn CheckerPtr.refuse_operator(c: check.CheckerPtr, at: syntax.Pos, problem: checks.AssignmentOperatorProblem, parts: [str]) needs { rt.Go } { c.refuse(at, problem.error(), parts) }
+
+/// Checks `x++`, `x--`, `++x` or `--x`. Its type is Unit unless it is a value: then `x = x.inc()` and `x.set(i, x.get(i).inc())` end with the value. As kotlinc does, `x++` keeps the
+/// old one in a temporary that is read before the store, and `++x` reads x again after it.
+pub fn CheckerPtr.incDec(c: check.CheckerPtr, u: syntax.UnaryPtr, is_value_used: bool) -> types.Type needs { rt.Go } {
+    u.set_T(types.UnitType)
+    let errors = c.errs().len()
+    let written = u.X()
+    let t = c.increment(u, is_value_used)
+    // The value of `x++` is x's old value, which is the error for a cycle if x's initializer reads x this way.
+    if is_value_used && !u.Prefix() { c.recursiveRead(written, errors) }
+    t
+}
+
+priv fn CheckerPtr.increment(c: check.CheckerPtr, u: syntax.UnaryPtr, is_value_used: bool) -> types.Type needs { rt.Go } {
+    // `++` without an operand is a syntax error, and K2 reports nothing else.
+    if syntax.IsInvalid(u.X()) { return types.InvalidType }
+    let receiver = safe_receiver(u.X())
+    if !receiver.is_nil() { return c.increment_safely(u, receiver, is_value_used) }
+    if syntax.node(u.X()) is .Index(element) && c.increment_element(u, element, is_value_used) is .Some(t) { return t }
+    c.resolve_target_name(u.as_node(), rt.Ptr<syntax.Node> { h: syntax.Unary_X.embedded(u.h) })
+    let errors = c.errs().len()
+    let (t, is_mutable) = c.written_target(u.X())
+    if t.K == types.Invalid && c.errs().len() == errors + 1 && c.errs().at(errors).Name().is("VARIABLE_EXPECTED") {
+        c.increment_of_value(u)
+        return types.InvalidType
+    }
+    if syntax.node(u.X()) is .Member(m) && is_mutable && check.never(t) && c.projectedIncDec(u, m) { return types.InvalidType }
+    if c.increments_by_call(u, t, is_mutable) {
+        let old = syntax.VarStmtPtr {}
+        let (statements, reread) = c.increment_by_call(u, t, { read => if is_value_used && !u.Prefix() { c.keep_old(u, read, mut old) } else { read } })
+        return c.increment_result(u, is_value_used, old, statements, reread)
+    }
+    c.increment_number(u, t, is_mutable)
+}
+
+/// Whether `++` of a variable of type `t` is `x = x.inc()` with a call, not an addition.
+priv fn CheckerPtr.increments_by_call(c: check.CheckerPtr, u: syntax.UnaryPtr, t: types.Type, is_mutable: bool) -> bool needs { rt.Go } {
+    // Also of a property with context parameters, which its accessors take
+    let (accessor, _) = check.contextAccessor(u.X(), false)
+    if !check.builtinIncDec(t) || !accessor.is_nil() { return true }
+    // An `Int?` that is known to be an Int is read as one, and the value of `x++` is one.
+    let cast = c.targetCast(u.X(), t)
+    if is_mutable && !types.Type.same(cast, t) && check.builtinIncDec(cast) && !types.MayBeNull(cast) { return true }
+    // An operator extension of a nullable receiver, `Int?.inc()`
+    check.nullableOperand(cast) && c.opExtension(cast, check.operator_function(u.Op()), rt.Slice<syntax.Node> {})
+}
+
+/// The type of `++` for a number or a Char of type `t`. Reports other types.
+priv fn CheckerPtr.increment_number(c: check.CheckerPtr, u: syntax.UnaryPtr, t: types.Type, is_mutable: bool) -> types.Type needs { rt.Go } {
+    let operator = syntax.Kind_String(u.Op()).to_str()
+    let not_null = t.NonNull()
+    if t.K != types.Invalid && !t.P && t.N && is_number_or_char(not_null) {
+        // `++x` of an `Int?`: K2 calls Int's `inc()` unsafely and assigns its Int to x, which is then smart cast to it.
+        c.refuse_operator(u.P(), .MayBeNull, [operator, c.shown(t)])
+        if syntax.node(u.X()) is .Ident(name) && !name.Sym().is_nil() && is_mutable && name.Sym().Kind() == types.Local { c.assignedVar(name.Sym(), not_null, false) }
+        // Its value still has a type, the old one of x or the new one, so that the plus of `x++ + y` is checked too.
+        return if u.Prefix() { not_null } else { t }
+    }
+    if t.K == types.Invalid || is_number_or_char(t.Flex()) { return t }
+    if c.is_number_so_far(t) {
+        // K2's candidates are the numbers' `inc`, none of which takes the variable. One that is to be of another type has no candidates.
+        c.refuse_operator(u.P(), .NoneFits, [operator, c.shown(t)])
+    } else if !c.intersectionWrongRecv(u.P(), check.operator_function(u.Op()), t, false) { c.refuse_operator(u.P(), .NotApplicable, [operator, c.shown(t)]) }
+    types.InvalidType
+}
+
+priv fn is_number_or_char(t: types.Type) -> bool needs { rt.Go } { t.IsNumeric() || types.Type.same(t, types.CharType) }
+
+/// Whether `t` is a type variable of a builder that isn't inferred yet, but that the constraints so far would make a number or a Char.
+priv fn CheckerPtr.is_number_so_far(c: check.CheckerPtr, t: types.Type) -> bool needs { rt.Go } {
+    let run = c.stub(t.Flex())
+    if run.is_nil() { return false }
+    let (fixed, is_fixed) = run.semiFix(t.Flex().Param())
+    is_fixed && is_number_or_char(fixed.NonNull())
+}
+
+/// Reports `++` of a value that isn't a variable. As K2, which still resolves `inc()` on it.
+priv fn CheckerPtr.increment_of_value(c: check.CheckerPtr, u: syntax.UnaryPtr) needs { rt.Go } {
+    let t = c.type_of_incremented_value(u)
+    if t.K == types.Invalid || check.builtinIncDec(t) { return }
+    let name = check.operator_function(u.Op())
+    if !c.hasFun(t.NonNull(), name, syntax.CallPtr.new_(syntax.Call {})) {
+        c.refuse_operator(u.P(), .NotApplicable, [syntax.Kind_String(u.Op()).to_str(), c.shown(t)])
+    } else if syntax.node(u.X()) is .This(_) && !c.r#fn().is_nil() && c.r#fn().Name().eq(name) {
+        // The inline `inc()` that this `this++` is in calls itself: RECURSION_IN_INLINE.
+        let _ = c.opCall(u.P(), check.checked(u.X(), t).as_node(), name, rt.Slice<syntax.Node> {}, check.noWant)
+    }
+}
+
+/// The type of the operand of `++` if it is a value: `this++`, `++"a"`, `Obj++`, or the `s` of an `++s.` whose selector a syntax error left out. Invalid for others.
+priv fn CheckerPtr.type_of_incremented_value(c: check.CheckerPtr, u: syntax.UnaryPtr) -> types.Type needs { rt.Go } {
+    let x = u.X()
+    match syntax.node(x) {
+        .This(_) | .StringLit(_) => c.value(x, check.noWant)
+        .As(_) => {
+            let receiver = receiver_without_selector(x)
+            if receiver.is_nil() { return types.InvalidType }
+            let _ = c.value(x, check.noWant)
+            syntax.node(receiver).Type()
+        }
+        .Ident(_) => if c.is_object_name(x) { c.value(x, check.noWant) } else { types.InvalidType }
+        .Unary(inner) => {
+            if (inner.Op() == syntax.INC || inner.Op() == syntax.DEC) && syntax.IsInvalid(inner.X()) {
+                // `++++` without an operand: K2 calls `inc` on the error of the inner `++`, which is unresolved if no extension of the name may take it. Those of the full standard
+                // library, `BigInteger.inc` and `BigDecimal.inc`, are ambiguous, which K2 doesn't report for an error type.
+                let _ = c.value(x, check.noWant)
+                let name = check.operator_function(u.Op())
+                if c.errorRecvExts(name, syntax.CallPtr {}, types.InvalidType).len() == 0 {
+                    c.refuse_operator(u.P(), .UnresolvedForOperator, [name.to_str(), syntax.Kind_String(u.Op()).to_str()])
+                }
+            }
+            types.InvalidType
+        }
+        _ => if check.constLit(x) { c.value(x, check.noWant) } else { types.InvalidType }
+    }
+}
+
+/// The receiver of an expression whose selector a syntax error left out, `s.` or `A.else`, for which the parser leaves the receiver with an unknown type. K2 gives it the type of the
+/// receiver where it is assigned or incremented. Nil for other expressions.
+fn receiver_without_selector(x: syntax.Node) -> syntax.Node needs { rt.Go } {
+    let .As(cast) = syntax.node(x) else { return syntax.Node {} }
+    if cast.Ref().is_nil() || cast.Ref().Known().is_nil() || cast.Ref().Known().K() != types.Invalid { return syntax.Node {} }
+    match syntax.node(cast.X()) {
+        // They stand for a lambda or an initializer that is missing.
+        .Lambda(_) | .NullLit(_) => syntax.Node {}
+        _ => cast.X()
+    }
+}
+
+/// Checks `x[i]++` as `x.set(i, x.get(i).inc())`, or returns none for an array.
+priv fn CheckerPtr.increment_element(c: check.CheckerPtr, u: syntax.UnaryPtr, element: syntax.IndexPtr, is_value_used: bool) -> Option<types.Type> needs { rt.Go } {
+    let t = c.value(element.X(), check.noWant)
+    element.set_X(check.checked(element.X(), t).as_node())
+    if !c.stub(t.Flex()).is_nil() {
+        // As in K2, which doesn't fix a builder's type variable for the element that is read and written: neither its `get` nor its `set` is found.
+        c.refuse_operator(element.P(), .Unresolved, ["get"])
+        c.refuse_operator(element.P(), .Unresolved, ["set"])
+        return .Some(types.InvalidType)
+    }
+    let old = syntax.VarStmtPtr {}
+    c.set_incDecIndex(c.incDecIndex() + 1)
+    let (found, reread, is_done) = c.indexCompound(u.P(), element, rt.Str {}, syntax.Node {}, { read =>
+        c.incremented_element(u, if is_value_used && !u.Prefix() { c.keep_old(u, read, mut old) } else { read })
+    })
+    let statements = found
+    if is_done && !is_value_used && u.Prefix() && statements.len() > 0 {
+        // As kotlinc does, `++a[i]` reads the element again after it was set, also where its value isn't used.
+        let again = reread.expr()
+        statements = statements.push(as_statement(check.checked(again, c.value(again, check.noWant)).as_node()))
+    }
+    let result: Option<types.Type> = if is_done { .Some(c.increment_result(u, is_value_used, old, statements, reread)) } else { .None }
+    c.set_incDecIndex(c.incDecIndex() - 1)
+    result
+}
+
+/// What an element is set to that `read` reads.
+priv fn CheckerPtr.incremented_element(c: check.CheckerPtr, u: syntax.UnaryPtr, read: syntax.Node) -> syntax.Node needs { rt.Go } {
+    let t = syntax.node(read).Type()
+    // An operator extension of a nullable element, `Int?.inc()`, comes first, as for a variable.
+    let is_extension = check.nullableOperand(t) && c.opExtension(t, check.operator_function(u.Op()), rt.Slice<syntax.Node> {})
+    if !check.builtinIncDec(t) || is_extension { return increment_call(u, read).as_node() }
+    let one = syntax.IntLitPtr.new_(syntax.IntLit { Val: 1 })
+    one.set_P(u.P())
+    let sum = syntax.BinaryPtr.new_(syntax.Binary { Op: if u.Op() == syntax.INC { syntax.PLUS } else { syntax.MINUS }, X: read, Y: one.as_node() })
+    sum.set_P(u.P())
+    // `Byte.inc()` is a Byte: `(x + 1).toByte()`.
+    let number = t.Flex().NonNull()
+    let conversion = if types.Type.same(number, types.ByteType) { rt.text("toByte") } else if types.Type.same(number, types.ShortType) { rt.text("toShort") } else { return sum.as_node() }
+    let member = syntax.MemberPtr.new_(syntax.Member { X: sum.as_node(), Name: conversion })
+    member.set_P(u.P())
+    let call = syntax.CallPtr.new_(syntax.Call { Fun: member.as_node() })
+    call.set_P(u.P())
+    call.as_node()
+}
+
+/// `x.inc()` or `x.dec()`
+priv fn increment_call(u: syntax.UnaryPtr, x: syntax.Node) -> syntax.CallPtr needs { rt.Go } {
+    let member = syntax.MemberPtr.new_(syntax.Member { X: x, Name: check.operator_function(u.Op()) })
+    member.set_P(u.P())
+    let call = syntax.CallPtr.new_(syntax.Call { Fun: member.as_node(), Operator: true })
+    call.set_P(u.P())
+    call
+}
+
+/// Keeps the old value of `x++`, which `read` reads, in the temporary `old`. Returns a read of that.
+priv fn CheckerPtr.keep_old(c: check.CheckerPtr, u: syntax.UnaryPtr, read: syntax.Node, mut old: syntax.VarStmtPtr) -> syntax.Node needs { rt.Go } {
+    old = c.temp(u.P(), rt.text("unary"), read, syntax.node(read).Type())
+    let kept = check.tempRef(old, u.P()).as_node()
+    check.checked(kept, c.value(kept, check.noWant)).as_node()
+}
+
+/// Checks `x++` on a variable of type `t` as `x = x.inc()`, on what `keep` makes of the read of x. Returns the statements and how to read x again.
+priv fn CheckerPtr.increment_by_call(c: check.CheckerPtr, u: syntax.UnaryPtr, t: types.Type, keep: (syntax.Node) -> syntax.Node) -> (rt.Slice<syntax.Node>, check.Reread) needs { rt.Go } {
+    let errors = c.errs().len()
+    let call = syntax.CallPtr {}
+    let (statements, reread) = c.reassign(u.P(), u.X(), t, { read =>
+        call = increment_call(u, keep(read))
+        call.as_node()
+    })
+    if call.is_nil() { return (statements, reread) }
+    let returned = syntax.node(call.as_node()).Type()
+    let is_unit = returned.K == types.Unit && !returned.N
+    if !is_unit && c.errs().len() == errors { c.condReturnsAssigned(u.X(), call) }
+    // One that returns Unit can't be assigned, which kotlinc reports as such. One of another wrong type is a mismatch of the result, not of the assignment.
+    let (name, text) = if is_unit { checks.INCREMENT_RETURNS_UNIT } else { ("RESULT_TYPE_MISMATCH", "") }
+    for i in errors..c.errs().len() {
+        let error = c.errs().at(i)
+        if !error.Name().is("ASSIGNMENT_TYPE_MISMATCH") { continue }
+        error.set_Name(rt.Str.of(name))
+        if is_unit { error.set_Msg(rt.Str.of(text)) }
+    }
+    (statements, reread)
+}
+
+/// Gives `u` the statements that it stands for, which end with its value if that is used: `old`, or x read again. Returns the type of that.
+priv fn CheckerPtr.increment_result(c: check.CheckerPtr, u: syntax.UnaryPtr, is_value_used: bool, old: syntax.VarStmtPtr, statements: rt.Slice<syntax.Node>, reread: check.Reread) -> types.Type needs { rt.Go } {
+    u.set_Stmts(statements)
+    if !is_value_used { return types.UnitType }
+    // Neither is there if the element is invalid.
+    if old.is_nil() && !u.Prefix() { return types.InvalidType }
+    let value = if old.is_nil() { reread.expr() } else {
+        let last = statements.len() - 1
+        u.set_Stmts(statements.sub3(0, last, last).push2(old.as_node(), statements.at(last)))
+        check.tempRef(old, u.P()).as_node()
+    }
+    let t = c.value(value, check.noWant)
+    u.set_Stmts(u.Stmts().push(as_statement(check.checked(value, t).as_node())))
+    t
+}
+
+/// Whether `++` on a value of type `t` is built in like the other operators on it. On a String or a Boolean `inc()` is an extension function.
+pub fn builtinIncDec(t: types.Type) -> bool needs { rt.Go } {
+    let operand = t.Flex().NonNull()
+    check.builtinOperand(t) && !types.Type.same(operand, types.StringType) && !types.Type.same(operand, types.BoolType)
+}

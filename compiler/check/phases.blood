@@ -1,0 +1,283 @@
+/// The order in which a program is checked: the declarations of all files, then their code in parallel, then what is only known after that.
+namespace check
+
+/// Checks the files, with up to `jobs` threads for the code in them, and returns the errors and warnings by file and place.
+pub fn CheckOptions(files: arena.Row<syntax.FilePtr>, library: check.LibraryPtr, jobs: i64, opts: check.Options) -> arena.Row<syntax.ErrorPtr> needs { arena.Memory } {
+    let (u, checkers) = check.signatures(files, library, opts)
+    let checked = checked_files(checkers, opts)
+    check_declarations(checkers, checked, opts)
+    if !opts.Only.is_nil() {
+        u.set_only(opts.Only)
+        u.set_late(check.LateInferPtr.new_(check.LateInfer {}))
+    }
+    let jobs = rt.max_i64(jobs, 1)
+    // Before the threads start, which read it
+    u.set_bodies(true)
+    check_code(checked, jobs)
+    note_types_of_code(u)
+    check.optInErrors(checkers, checked, jobs)
+    check.localClassNames(checkers)
+    check.returnValueStatuses(checkers)
+    let errors = arena.Row<syntax.ErrorPtr> {}
+    let warnings = arena.Row<syntax.ErrorPtr> {}
+    for c in checked.view() {
+        rt.working_on(c.file().Path())
+        c.check_after_code(opts)
+        sort_by_place(c.errs())
+        sort_by_place(c.warns())
+        errors.push_all(c.errs())
+        warnings.push_all(c.warns())
+    }
+    rt.working_on(arena.Bytes {})
+    errors = check.missingActuals(u.missingActuals(), refuse_suspensions_in_lambdas(checked, errors))
+    if langfeat.Set_On(opts.Features, langfeat.ExplicitContextArguments) { for c in checked.view() { check.unviewCalls(c.file()) } }
+    if !opts.Raw { errors = without_backend_errors(errors) }
+    if !opts.Warnings { return errors }
+    errors.with_all(if opts.Recovered { warnings_beside_syntax_errors(files, warnings) } else { warnings })
+}
+
+// Declarations
+
+/// Declares what is in the files, and resolves supertypes, signatures and the types that are left out.
+pub fn signatures(files: arena.Row<syntax.FilePtr>, library: check.LibraryPtr, opts: check.Options) -> (check.UniversePtr, arena.Row<check.CheckerPtr>) needs { arena.Memory } {
+    let shadows = library.t().shadowedBy(files)
+    let library = if shadows || library.t().has_program() { own_library(library) } else { library }
+    let u = new_universe(library, opts)
+    let checkers = arena.Row.of<check.CheckerPtr>([new_checker(u, file) for file in files.view()])
+    if opts.Fragments.len() > 0 {
+        let are_common = check.in_common_fragments(checkers, opts.Fragments)
+        for i in 0..are_common.len() {
+            let c = checkers.at(i.to_i64())
+            c.set_inCommon(are_common[i])
+            c.file().set_Common(are_common[i])
+        }
+    }
+    check.unaliasAnnotations(files)
+    u.set_expectDefaults(check.inheritDefaults(files))
+    u.set_expectAnnotParams(check.expectAnnotationParams(files))
+    check.dropContracts(checkers)
+    if u.parcelize() { u.set_parcelSealed(check.sealed_parcelables(checkers)) }
+    if u.serialization() { u.set_metaSerial(check.metaSerializable(checkers)) }
+    for c in checkers.view() { c.declare() }
+    if library.t().cp().has_sources() { u.ext().set_program(u) }
+    if shadows {
+        u.ext().root().set_shadow(u)
+        u.set_shadowing(true)
+    }
+    check.expectActual(checkers)
+    check.unhideActuals(checkers)
+    // Imports can name declarations of any file, and aliases can stand for supertypes.
+    for c in checkers.view() { c.resolveImports() }
+    for c in checkers.view() { c.resolveAliases() }
+    for c in checkers.view() { c.resolveAliasStars() }
+    resolve_classes(checkers)
+    resolve_members(checkers)
+    let checked = checked_files(checkers, opts)
+    for c in checked.view() { c.defaultImpls() }
+    infer_types(checkers, checked, opts)
+    u.set_missingActuals(check.matchExpects(checkers, u.fragments()))
+    (u, checkers)
+}
+
+/// Resolves the supertypes of classes and the bounds of their type parameters.
+priv fn resolve_classes(checkers: arena.Row<check.CheckerPtr>) needs { arena.Memory } {
+    for c in checkers.view() { c.resolveSupertypes() }
+    for c in checkers.view() { c.resolveClassBounds() }
+    // The code that is checked in parallel reads these.
+    for c in checkers.view() {
+        c.resolveAnnotationTargets()
+        c.name_optional_expectations()
+    }
+    let files = arena.Table.new<types.ClassSymPtr, arena.Bytes>()
+    for c in checkers.view() {
+        for d in c.classes().view() { files.set(d.Sym(), c.file().Path()) }
+        c.u().set_classFile(files)
+    }
+    for c in checkers.view() { c.findCycles() }
+    for c in checkers.view() {
+        c.checkSupers()
+        c.abbreviatedNothing()
+    }
+}
+
+/// Resolves the types that functions and properties are declared with, and what classes have from their supertypes and delegates.
+priv fn resolve_members(checkers: arena.Row<check.CheckerPtr>) needs { arena.Memory } {
+    for c in checkers.view() { c.resolveSignatures() }
+    for c in checkers.view() { c.contractInferenceErrors() }
+    check.forwardInlinable(checkers)
+    for c in checkers.view() { c.importInheritedStars() }
+    for c in checkers.view() {
+        c.checkMemberImports()
+        c.platformClassImports()
+    }
+    for c in checkers.view() { c.take_from_overridden() }
+    for c in checkers.view() { c.delegations() }
+    for c in checkers.view() { c.markInheritedProtected() }
+}
+
+/// Infers the types that declarations leave out, in order, so that the code that is checked in parallel only reads them.
+priv fn infer_types(checkers: arena.Row<check.CheckerPtr>, checked: arena.Row<check.CheckerPtr>, opts: check.Options) needs { arena.Memory } {
+    for c in checked.view() { c.inferAll() }
+    // The types say which results are boxed. That decides the descriptors that overrides and delegated members bridge.
+    for c in checked.view() { c.boxedReturns() }
+    for c in checked.view() { c.settleDelegated() }
+    // Code calls these without their names, so `Only` doesn't know that it needs their files.
+    if !opts.Only.is_nil() { for c in checkers.view() { if !opts.Only.get(c.file()) { c.inferNamed({ name => check.isOperatorName(name) }) } } }
+}
+
+/// The checkers of the files whose code is checked.
+priv fn checked_files(checkers: arena.Row<check.CheckerPtr>, opts: check.Options) -> arena.Row<check.CheckerPtr> needs { arena.Memory } {
+    if opts.Only.is_nil() { checkers } else { checkers.duplicate().remove_matching({ c => !opts.Only.get(c.file()) }) }
+}
+
+/// The library with classes of its own. The signatures of the Java sources' classes that another check has read, as that of Metro's plan does, have Kotlin classes of that check.
+priv fn own_library(library: check.LibraryPtr) -> check.LibraryPtr needs { arena.Memory } {
+    let own = library.Clone()
+    own.set_t(library.t().private())
+    if !own.MetroPlan().is_nil() {
+        // The plan has classes for those that the class path lacks.
+        let made = own.MetroPlan().opaque().get(arena.Bytes {}).walk()
+        while made.next() is .Some((name, class)) { own.t().root().tableShared().m().set(name, class) }
+    }
+    own
+}
+
+priv fn new_universe(library: check.LibraryPtr, opts: check.Options) -> check.UniversePtr needs { arena.Memory } {
+    let u = check.UniversePtr.new_(check.Universe {
+        Pkgs: arena.Table.new<arena.Bytes, check.PackagePtr>()
+        prefixes: arena.Table.new<arena.Bytes, bool>()
+        ext: library.t()
+        aliasFile: arena.Table.new<types.AliasSymPtr, check.CheckerPtr>()
+        optIns: library.OptIns()
+        returnValues: opts.ReturnValues
+        config: check.Config {
+            module: types.ModuleSuffix(library.Module())
+            noJVMDefault: library.NoJVMDefault()
+            jvmDefaultCompat: library.JVMDefaultCompat()
+            parcelize: library.Parcelize()
+            parcelAnnotations: library.ParcelAnnotations()
+            serialization: library.Serialization()
+            compose: library.Compose()
+            metro: library.MetroPlan()
+            extraWarnings: opts.ExtraWarnings
+            experimentalWarnings: opts.ExperimentalWarnings
+            consistentCopyVisibility: opts.ConsistentCopyVisibility
+            escapingFunctions: check.escapingFunctions(opts.EscapingFunctions)
+            explicitAPI: opts.ExplicitAPI
+            explicitReturnTypes: opts.ExplicitReturnTypes
+            notMultiplatform: opts.NotMultiplatform
+            fragments: opts.Fragments
+            lenient: opts.Lenient
+            separateKmp: opts.SeparateKmp
+            expectActualClasses: opts.ExpectActualClasses
+            matchExpects: opts.MatchExpects
+            jvmExposeBoxed: opts.JvmExposeBoxed
+            kotlinPackage: opts.KotlinPackage
+            features: opts.Features
+            // Java 8
+            jvmTarget: rt.max_i64(opts.JVMTarget.to_i64(), 52)
+        }
+    })
+    u.set_noReflection(u.ext().class(arena.text("kotlin/reflect/jvm/internal/ReflectionFactoryImpl")).is_nil())
+    u
+}
+
+priv fn new_checker(u: check.UniversePtr, file: syntax.FilePtr) -> check.CheckerPtr needs { arena.Memory } {
+    check.CheckerPtr.new_(check.Checker {
+        u: u
+        file: file
+        done: arena.Table.new<u64, bool>()
+        lambdaNotes: check.LambdaNotes { checked: arena.Table.new<syntax.LambdaPtr, types.Type>(), jumps: arena.Table.new<syntax.LambdaPtr, check.InlineJumps>() }
+        flowVars: check.FlowVars {
+            varSites: arena.Table.new<types.VarSymPtr, check.VarSite>()
+            concurrent: arena.Table.new<check.VarFrame, bool>()
+            nestedAssigns: arena.Table.new<types.VarSymPtr, arena.Row<types.Type>>()
+            frameAssigns: arena.Table.new<check.VarFrame, arena.Row<types.Type>>()
+            assignsMemo: arena.Table.new<syntax.Node, arena.Row<arena.Bytes>>()
+        }
+        lookupCaches: check.LookupCaches {
+            classCache: arena.Table.new<arena.Bytes, check.Classifier>()
+            starCache: arena.Table.new<arena.Bytes, arena.Row<check.Classifier>>()
+            funCache: arena.Table.new<check.FunKey, arena.Row<types.FunSymPtr>>()
+            levelCache: arena.Table.new<check.LevelKey, arena.Row<arena.Row<types.FunSymPtr>>>()
+        }
+    })
+}
+
+/// Checks what is known of the declarations once all of their types are.
+priv fn check_declarations(checkers: arena.Row<check.CheckerPtr>, checked: arena.Row<check.CheckerPtr>, opts: check.Options) needs { arena.Memory } {
+    for c in checked.view() {
+        c.checkExposure()
+        c.serialNames()
+    }
+    for c in checked.view() { c.serialBodies() }
+    check.conflicts(checkers, opts.Only)
+    check.multifileSynthetic(checkers)
+    for c in checked.view() { c.checkClashes() }
+    check.unionSignatures(checked)
+}
+
+// Code
+
+/// Checks the code of the files in parallel.
+priv fn check_code(checked: arena.Row<check.CheckerPtr>, jobs: i64) needs { arena.Memory } {
+    let threads = parallel.Group.new()
+    let next = rt.shared.Counter.new()
+    for _ in 0..rt.min_i64(jobs, checked.len()) { threads.start(.CheckBodies(next, checked)) }
+    threads.join()
+}
+
+/// The work of one thread: the next file, until there are none left.
+pub fn check_bodies(next: rt.shared.Counter, checked: arena.Row<check.CheckerPtr>) needs { arena.Memory } {
+    loop {
+        let i = next.add(1) - 1
+        if i >= checked.len() { return }
+        let c = checked.at(i)
+        rt.working_on(c.file().Path())
+        compiler.before_bodies()
+        c.checkBodies()
+    }
+}
+
+/// Gives the files what the threads noted: the type parameters whose values are held in another type, and the uses of aliases.
+priv fn note_types_of_code(u: check.UniversePtr) needs { arena.Memory } {
+    let held = cmap.Shared<types.TypeParamSymPtr, syntax.FilePtr> { h: Universe_heldParams.embedded(u.h) }
+    held.each { p, file =>
+        let t = types.ParamType(p)
+        if !types.Type.same(types.HeldAs(t), t) { file.set_HeldParams(file.HeldParams().with(p)) }
+    }
+    let aliases = cmap.Shared<syntax.TypeRefPtr, syntax.AliasUsePtr> { h: Universe_aliasUses.embedded(u.h) }
+    aliases.each { written, use => written.set_Alias(use) }
+}
+
+/// Checks what depends on the code of all files.
+priv fn CheckerPtr.check_after_code(c: check.CheckerPtr, opts: check.Options) needs { arena.Memory } {
+    c.shadowedErrors()
+    c.dslErrors()
+    c.versionOverloads()
+    c.exposeBoxed(c.file().Decls(), types.ClassSymPtr {}, false, c.u().jvmExposeBoxed())
+    // Local ones were checked where they are declared.
+    for d in c.aliases().view() { if d.Sym().is_nil() || !d.Sym().Local() { c.aliasArrayNothing(d) } }
+    c.checkModifiers()
+    c.checkExplicitAPI()
+    c.kclassSignatures()
+    c.check_missing_classes()
+    c.jvmDefaultModeAnnotations()
+    c.typeOfSuspend()
+    let code = c.check_calls_and_collect()
+    c.inferredBoundErrors()
+    c.wrappedLHSErrors()
+    c.inferredActualTypes()
+    c.expectEqualityBounds()
+    c.expectAnnotationDefaults()
+    c.actualDefaultArguments()
+    if opts.Warnings {
+        c.expectIgnorability()
+        c.expectAnnotations()
+    }
+    c.returnValueChecks(code, opts.Warnings)
+    c.check_names(code, opts.Warnings, opts.Recovered)
+    if opts.Warnings { c.localWarnings(code) }
+    // Without warnings, only errors can be suppressed.
+    if opts.Warnings || c.errs().len() > 0 { c.suppressErrors() }
+}

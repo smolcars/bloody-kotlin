@@ -26,7 +26,7 @@ remain in history.
 | Input | [UTF-8](../rt/utf8.blood) is read from borrowed bytes. |
 | Errors | A [Failure](../compiler/failures/failure.blood) has a text, and a kind for what callers ask. |
 | Files | [disk](../compiler/disk) reads, writes and lists files, and works on paths. It gives an error with the operation, the path and the reason. |
-| Time | [Clock values](../rt/clock) keep calendar and elapsed time separate. [Durations](../rt/duration) read and print intervals. |
+| Time | The [clocks](../rt/time.blood) count in nanoseconds: `wall_clock` the time of day, `monotonic` what has passed. [Durations](../rt/duration) read and print intervals. |
 | Shared state | [Locks and atomic cells](../rt/shared) refer to state in the heap. [Worker groups and caches](../compiler/parallel) coordinate publication and reuse. |
 | Host integration | [Paths](../rt/paths) and the [environment](../compiler/host/environment.blood). The compiler never starts a program. |
 | Classpath archives | [archive](../compiler/archive) reads JARs and the compressed resources of JDK images. The JARs of the tests come from a [small writer](../compiler/archive/writer_tests.blood). |
@@ -111,6 +111,7 @@ python3 -m unittest discover -s tools
 python3 -m unittest discover -s tools/apps
 (cd tools/proof && blood check && blood test && blood build -o "$BLOODY_KOTLIN_WORK/bin/proof")
 export PATH="$BLOODY_KOTLIN_WORK/bin:$PATH"
+proof check-sources
 proof build
 python3 tools/compare_cases.py
 python3 tools/compare_programs.py
@@ -119,10 +120,11 @@ python3 tools/compare_kotlin.py "${KOTLIN_SOURCE:?}"
 proof check-files
 proof check-options
 proof check-same
+proof check-gradle
 proof check-repeats
 ```
 
-[CI](../.github/workflows/ci.yml) runs these for every pull request and fails on any difference from the
+[CI](../.github/workflows/ci.yml) runs these for every pull request, except `proof check-gradle`, and fails on any difference from the
 baseline. A change that makes a report better also has to update the report.
 A pull request into a branch `proof/...` gets the job `check`, but not the long one, `programs`, so nothing builds the compiler there.
 `proof lost-programs` finds programs that got lost, but not native tests.

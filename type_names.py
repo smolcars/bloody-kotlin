@@ -43,6 +43,9 @@ def blank(text):
                 if text[i + 1] != "\n":
                     out[i + 1] = " "
                 i += 1
+            elif text.startswith("$$", i):
+                out[i:i + 2] = "  "
+                i += 1
             elif text.startswith("${", i):
                 stack.append("{")
                 out[i] = " "
@@ -185,6 +188,8 @@ def rewrite(path, text):
     for start, end, name in sorted(set(edits), reverse=True):
         text = text[:start] + name + text[end:]
         done[name] += 1
+    # A comment that names one: `types.Type.Q`.
+    text = re.sub(r"\btypes\.Type\.([KNPDEXBMFQCA])\b(?!\()", lambda m: f"types.Type.{FIELDS[m.group(1)]}", text)
     return text if path.startswith("compiler/gen/") else variants(path, text) if path != "compiler/types/const.blood" else text
 
 
@@ -272,19 +277,6 @@ pub enum Builtin {{
 {"".join(f"    {name}{chr(10)}" for name in BUILTINS)}}}
 """
 BY_HAND = [
-    # Nothing boxes a variance, so nothing asks the table for its name.
-    ("compiler/gen/method.blood", """@inline(never)
-@overflow(wrap)
-priv fn m_String_2_case19(i: rt.Iface) -> rt.Str needs { rt.Go } { types.Variance_String(i.d.to_u8()) }
-
-""", ""),
-    ("compiler/gen/method.blood", """@inline(never)
-@overflow(wrap)
-priv fn m_String_2_case65(i: rt.Iface) -> rt.Str needs { rt.Go } { types.Variance_String((rt.Ptr<u8> { h: i.d.to_u32() }).get()) }
-
-""", ""),
-    ("compiler/gen/method.blood", "        164 => { m_String_2_case19(i) }\n", ""),
-    ("compiler/gen/method.blood", "        671 => { m_String_2_case65(i) }\n", ""),
     ("compiler/check/callexpr.blood", "priv fn assertion(name: rt.Str) -> Option<u8>", "priv fn assertion(name: rt.Str) -> Option<types.Builtin>"),
     ("compiler/check/arrayfuns.blood", "name: str, builtin: u8,", "name: str, builtin: types.Builtin,"),
     ("compiler/check/builtinmember.blood", "conversion(name: rt.Str) -> (u8,", "conversion(name: rt.Str) -> (types.Builtin,"),
@@ -296,10 +288,10 @@ priv fn m_String_2_case65(i: rt.Iface) -> rt.Str needs { rt.Go } { types.Varianc
 }
 impl rt.Key for Type {"""),
     ("compiler/types/arguments.blood", "pub fn declaredVar(c: types.ClassSymPtr, i: i64) -> u8", "pub fn declaredVar(c: types.ClassSymPtr, i: i64) -> types.Variance"),
-    ("compiler/check/kotlin.blood", "pub fn variance(p: i64) -> u8", "pub fn variance(p: i64) -> types.Variance"),
     ("compiler/check/call.blood", "rt.load<u8>(types.ArgsPtr.List(a.args).addr(i)) != .Invariant", "types.ArgsPtr.Get(a.args, i).variance != .Invariant"),
-    ("compiler/check/subtype.blood", "rt.load<u8>(types.ArgsPtr.List(sup.args).addr(i)) == .Star && (!tp", "types.ArgsPtr.Get(sup.args, i).variance == .Star && (!tp"),
-    ("compiler/check/subtype.blood", "rt.load<u8>(types.ArgsPtr.List(sup.args).addr(i)) == .Star && check", "types.ArgsPtr.Get(sup.args, i).variance == .Star && check"),
+    ("compiler/check/kotlintype.blood", "fn variance(wire: i32) -> u8", "fn variance(wire: i32) -> types.Variance"),
+    ("compiler/check/kotlinpackage.blood", "f: types.FunSymPtr) -> Option<u8>", "f: types.FunSymPtr) -> Option<types.Builtin>"),
+    ("compiler/check/lambda.blood", "nestedRecv_f1(k: u8,", "nestedRecv_f1(k: types.Kind,"),
     ("compiler/check/invisible_members.blood", "name: rt.Str, kind: u8)", "name: rt.Str, kind: types.VariableKind)"),
     ("compiler/codegen/signature_writer.blood", "wildcards: Wildcards, forced: bool) -> u8", "wildcards: Wildcards, forced: bool) -> types.Variance"),
     ("compiler/lower/types.blood", "    first: u8 = types.Variance.Invariant", "    first: types.Variance = .Invariant"),
@@ -325,14 +317,9 @@ impl rt.Key for Type {"""),
     ("compiler/check/infertypes.blood", "t.kind.to_u64()", "t.kind.index()"),
     ("compiler/check/binary.blood", "arena.Table.with_room<u8, rt.Str>(3)\nt1_.set(types.Kind.Int,", "arena.Table.with_room<types.Kind, rt.Str>(3)\nt1_.set(types.Kind.Int,"),
     ("compiler/check/lambda.blood", "pub fn nestedRecv(params: rt.Slice<types.Type>, k: u8)", "pub fn nestedRecv(params: rt.Slice<types.Type>, k: types.Kind)"),
-    ("compiler/check/lambda.blood", "rt.Ptr.new<(u8, types.TypeParamSymPtr)>((k, r))", "rt.Ptr.new<(types.Kind, types.TypeParamSymPtr)>((k, r))"),
-    ("compiler/check/lambda.blood", "let (k, r) = (rt.Ptr<(u8, types.TypeParamSymPtr)> { h: env }).get()", "let (k, r) = (rt.Ptr<(types.Kind, types.TypeParamSymPtr)> { h: env }).get()"),
     ("compiler/check/lambda.blood", "(w.kind >= types.Kind.Bool && w.kind <= types.Kind.String)", "(w.kind == .String || types.IsPrimitiveKind(w.kind))"),
     ("compiler/check/inline_declarations.blood", "t.kind == .Unit || t.kind >= types.Kind.Bool && t.kind <= types.Kind.Any", "t.kind is .Unit | .String | .Any || types.IsPrimitiveKind(t.kind)"),
     ("compiler/check/stability.blood", "bound.kind >= types.Kind.Bool && bound.kind <= types.Kind.String", "bound.kind == .String || types.IsPrimitiveKind(bound.kind)"),
-    ("compiler/check/java.blood", "(types.Type.Q)", "(types.Type.is_mutable)"),
-    ("compiler/check/subtype.blood", "(see types.Type.F)", "(see types.Type.may_be_mutable)"),
-    ("compiler/check/subtype.blood", "(types.Type.Q)", "(types.Type.is_mutable)"),
     ("compiler/check/operator.blood", "rt.load<u8>(c.argTypes(probe).addr(0)) == .Nothing", "c.argTypes(probe).at(0).kind == .Nothing"),
     ("compiler/check/typecheck.blood", "pub fn javaMappedKind(name: rt.Str) -> u8", "pub fn javaMappedKind(name: rt.Str) -> types.Kind"),
     ("compiler/check/metro_types.blood", "    kind: u8\n", "    kind: types.Kind\n"),
@@ -366,7 +353,7 @@ def record(path, text):
         text = re.sub(r"(Ptr\.(?:capt_variance|variance|Variance|Var|set_Variance|set_Var)\(p: \w+(?:, v: |\) -> ))u8", r"\1types.Variance", text)
         text = text.replace("    Variance: u8 = 0,", "    Variance: types.Variance = .Invariant,")
         text = re.sub(r"(const Type(?:Param|Arg)_Variance: rt\.Field<[\w.]+, )u8>", r"\1types.Variance>", text)
-    if path.startswith("compiler/types/") or path in ("compiler/codegen/signature_writer.blood", "compiler/check/alias.blood", "compiler/check/infer.blood", "compiler/check/subtype.blood"):
+    if path.startswith("compiler/types/") or path in ("compiler/codegen/signature_writer.blood", "compiler/check/alias.blood", "compiler/check/infer.blood", "compiler/check/subtyping.blood"):
         text = re.sub(r"(?m)^((?:pub |priv )?fn (?:variance_of\(v|Variance_String\(v|[^\n]*?\b(?:variance|side|declared|pos)): )u8", r"\1types.Variance", text)
         text = re.sub(r"(?m)^((?:pub |priv )?fn [^\n]*?\b(?:variance|side): )u8", r"\1types.Variance", text)
     if path in ("compiler/types/types.blood", "compiler/syntax/types.blood", "compiler/check/types.blood"):
@@ -391,10 +378,11 @@ def main():
             file.write_text(new)
     Path("compiler/types/builtin.blood").write_text(BUILTIN)
     for path, old, new in BY_HAND:
-        text = Path(path).read_text()
+        text = Path(path).read_text() if Path(path).exists() else ""
         if text.count(old) != 1:
             print(f"NOT FOUND: {path}: {old.splitlines()[0][:140]}")
-        Path(path).write_text(text.replace(old, new))
+        else:
+            Path(path).write_text(text.replace(old, new))
     print(dict(done))
 
 

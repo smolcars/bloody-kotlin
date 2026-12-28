@@ -1,0 +1,242 @@
+/// Statements: blocks, local variables, and expressions whose value isn't used
+namespace codegen
+
+/// Drops the value of type `t` on the stack.
+pub fn GenPtr.pop(g: codegen.GenPtr, t: types.Type) needs { arena.Memory } {
+    let n = codegen.size(t)
+    // A generic result that isn't cast yet is an object, also if `t` is Long or Double.
+    if n > 0 && g.uncastErased() is .Some(_) { n = 1 }
+    if n == 1 { g.op(jvm.POP) } else if n == 2 { g.op(jvm.POP2) }
+}
+
+pub fn GenPtr.stmts(g: codegen.GenPtr, statements: arena.Row<syntax.Node>) needs { arena.Memory } { for s in statements.view() { g.stmt(s) } }
+
+/// Lets the code from here on be of the line of `p`. In the copy of an inline function that is the line its SMAP maps to it.
+pub fn GenPtr.line(g: codegen.GenPtr, p: syntax.Pos) needs { arena.Memory } { if g.noLines() == 0 { g.code().Line(g.lineOf(p)) } }
+
+// Blocks
+
+/// Writes a block. If `value`, it leaves the value of its last statement on the stack, as type `want`.
+pub fn GenPtr.block(g: codegen.GenPtr, b: syntax.BlockPtr, want: types.Type, value: bool) needs { arena.Memory } {
+    let outside = g.code().Scope()
+    let is_pushed = false
+    let statements = b.Stmts()
+    for i in 0..statements.len() {
+        let s = statements.at(i)
+        g.line(syntax.StmtPos(s))
+        if i == statements.len() - 1 && syntax.node(s) is .ExprStmt(last) {
+            if value && !has_no_value(last.X()) {
+                g.exprAs(last.X(), want)
+                is_pushed = true
+                break
+            }
+            if !value && g.drop_checked_call(last.X(), b.T(), want.kind != .Invalid) { break }
+        }
+        g.stmt(s)
+    }
+    // A block that ends with a declaration, an assignment or an `if` without `else` has the value Unit: `1 -> x = y` in a `when`.
+    if value && !is_pushed && g.code().Reachable() { g.coerce(types.UnitType, want) }
+    g.code().EndScope(outside)
+}
+
+/// Whether the last statement of a block is an `if` without `else`, or a `when` that the checker took for a statement.
+priv fn has_no_value(x: syntax.Node) -> bool needs { arena.Memory } {
+    match syntax.node(x) {
+        .If(x) => x.Else().is_nil()
+        .When(x) => x.T_kind() == .Invalid
+        _ => false
+    }
+}
+
+/// Writes the call `x` at the end of a block of type `of_block` whose value isn't used, if kotlinc checks or casts its value all the same, as one that Java gives for a type that isn't nullable (see completeBranches). `is_named` is whether the check names the expression. Returns whether it wrote the call.
+///
+/// shortcut: not for a call in an `if`, `when` or `try` that ends the block, which kotlinc checks in some cases, and not the cast of a Kotlin call or of a nullable value, which it always writes. Upgrade when a program depends on it.
+priv fn GenPtr.drop_checked_call(g: codegen.GenPtr, x: syntax.Node, of_block: types.Type, is_named: bool) -> bool needs { arena.Memory } {
+    let .Call(_) = syntax.node(x) else { return false }
+    let t = type_of(x)
+    if t.kind == .Null && of_block.kind == .Null && of_block.is_platform {
+        g.expr(x)
+        if g.code().Reachable() {
+            g.keepCast()
+            g.cast("java/lang/Void")
+        }
+        g.pop(t)
+        return true
+    }
+    let is_primitive = of_block.kind == .Any && !of_block.is_nullable && t.IsPrimitive()
+    let is_from_java = t.is_platform && !of_block.is_platform && of_block.kind != .Unit && of_block.kind != .Invalid && !types.MayBeNull(of_block)
+    if !is_primitive && !is_from_java { return false }
+    g.expr(x)
+    let uncast = g.uncastErased()
+    let left = t
+    if g.code().Reachable() && (uncast is .Some(_) || !is_primitive) {
+        g.checkNull(x, is_named)
+        if t.kind == .Null {
+            g.cast("java/lang/Void")
+        } else if uncast is .Some(erased) {
+            left = t.NonNull()
+            g.castErased(erased, left)
+            g.keepCast()
+        }
+    }
+    g.pop(left)
+    true
+}
+
+// Statements
+
+pub fn GenPtr.stmt(g: codegen.GenPtr, s: syntax.Node) needs { arena.Memory } {
+    let is_state_machine = !g.sm().is_nil()
+    let first = if is_state_machine { g.code().MaxLocals() } else { 0 }
+    g.write_statement(s)
+    if is_state_machine { g.retire_temporaries(s, first) }
+}
+
+priv fn GenPtr.write_statement(g: codegen.GenPtr, s: syntax.Node) needs { arena.Memory } {
+    match syntax.node(s) {
+        .ExprStmt(s) => g.drop_expression(s.X())
+        .VarStmt(s) => g.local_variable(s)
+        .Destructure(s) => { for each in s.Stmts().view() { g.stmt(each.as_node()) } }
+        .Assign(s) => g.assign(s)
+        .LocalFun(s) => g.localFun(s)
+        .While(s) => {
+            // A loop begins with an empty stack, also in a branch of a `when` that is an argument (see spillStack).
+            let spilled = g.spillStack()
+            g.grouped(s.Group(), g.siteKey(s.P(), arena.text("loop"), 0), { => g.while_loop(s) })
+            g.unspill(spilled, "V")
+        }
+        .For(s) => {
+            let spilled = g.spillStack()
+            let outside = g.code().Scope()
+            g.grouped(s.Group(), g.siteKey(s.P(), arena.text("loop"), 0), { => g.for_loop(s) })
+            g.code().EndScope(outside)
+            g.unspill(spilled, "V")
+        }
+        .Block(s) => g.block(s, types.UnitType, false)
+        _ => {}
+    }
+}
+
+/// Marks the locals from `first` on as dead in a state machine, so that suspension points don't save them. They are the temporaries of the statement `s`, but not a variable that it declares, which has no name in the copy of an inline function.
+priv fn GenPtr.retire_temporaries(g: codegen.GenPtr, s: syntax.Node, first: i64) needs { arena.Memory } {
+    g.code().RetireTemps(first)
+    let .VarStmt(variable) = syntax.node(s) else { return }
+    for v in [variable.Sym(), variable.DelegateSym()] { if !v.is_nil() && g.slot(v) >= first { g.code().Unretire(g.slot(v)) } }
+}
+
+/// Writes an expression and drops its value.
+priv fn GenPtr.drop_expression(g: codegen.GenPtr, x: syntax.Node) needs { arena.Memory } {
+    match syntax.node(x) {
+        .If(x) => { return g.if_statement(x) }
+        .When(x) => { return g.when(x, types.UnitType, false) }
+        .Try(x) => { return g.r#try(x, types.UnitType, false) }
+        .Unary(x) => {
+            if x.Op() == syntax.INC || x.Op() == syntax.DEC {
+                // The checker makes `x++` with an operator function `x = x.inc()`.
+                return if x.Stmts().is_nil() { g.incDec(x) } else { g.stmts(x.Stmts()) }
+            }
+        }
+        .Call(call) => { if !call.Sym().is_nil() && call.Sym().Suspend() && call.T_kind() != .Unit && call.T_kind() != .Nothing { return g.drop_suspend_call(call) } }
+        _ => {}
+    }
+    g.expr(x)
+    g.pop(type_of(x))
+}
+
+/// Writes the call of a suspend function and drops its value, which can stay the object that the function returns. But the two paths of a safe call join before that, so there the value has to be of its own type.
+priv fn GenPtr.drop_suspend_call(g: codegen.GenPtr, call: syntax.CallPtr) needs { arena.Memory } {
+    let saved = g.boxedSuspend()
+    let is_safe = syntax.node(call.Fun()) is .Member(m) && m.Safe()
+    if !is_safe {
+        g.set_boxedSuspend(call)
+        g.set_leftObject(false)
+    }
+    g.expr(call.as_node())
+    g.set_boxedSuspend(saved)
+    if g.leftObject() {
+        g.set_leftObject(false)
+        return g.op(jvm.POP)
+    }
+    g.pop(call.T())
+}
+
+/// Writes an `if` whose value isn't used. Its branches are replace groups of Compose if the checker says so, and a missing `else` an empty one.
+priv fn GenPtr.if_statement(g: codegen.GenPtr, x: syntax.IfPtr) needs { arena.Memory } {
+    let (otherwise, end) = (classfile.Label.new(), classfile.Label.new())
+    g.cond(x.Cond(), otherwise.shared(), false)
+    g.grouped(x.Groups(), g.siteKey(x.P(), arena.text("if"), 0), { => g.block(x.Then(), types.UnitType, false) })
+    if x.Else().is_nil() && !x.Groups() { return g.place(otherwise) }
+    g.branch(jvm.GOTO, end)
+    g.place(otherwise)
+    g.grouped(x.Groups(), g.siteKey(x.P(), arena.text("if"), 1), { => if !x.Else().is_nil() { g.block(x.Else(), types.UnitType, false) } })
+    g.place(end)
+}
+
+// Local variables
+
+priv fn GenPtr.local_variable(g: codegen.GenPtr, s: syntax.VarStmtPtr) needs { arena.Memory } {
+    let (v, init) = (s.Sym(), s.Init())
+    if !s.Delegate().is_nil() { return g.local_delegate(s) }
+    let t = v.Type()
+    if s.Unnamed() && !init.is_nil() {
+        // `val _ = e` has no local.
+        g.exprAs(init, t)
+        return g.pop(t)
+    }
+    if v.UnitLocal() {
+        if !init.is_nil() { g.exprAs(init, types.UnitType) }
+        return
+    }
+    if v.Boxed() { return g.shared_variable(s) }
+    g.declare_local(v)
+    if s.Lateinit() {
+        // It's null until it is assigned.
+        g.op(jvm.ACONST_NULL)
+        return g.local(jvm.ASTORE, g.slot(v))
+    }
+    if init.is_nil() { return }
+    g.inferredAs(init, t, s.Type().is_nil())
+    if !s.Mutable() && g.knownNonNull(init) { g.markNonNull(v) }
+    g.store_variable(v)
+}
+
+/// Gives a variable its local.
+fn GenPtr.declare_local(g: codegen.GenPtr, v: types.VarSymPtr) needs { arena.Memory } {
+    g.setSlot(v, g.new_local(desc(v.Type()).view()))
+    g.named(v)
+}
+
+/// Stores the value on the stack in the variable `v`. One of type Unit has no value, and reads of it are Unit.
+fn GenPtr.store_variable(g: codegen.GenPtr, v: types.VarSymPtr) needs { arena.Memory } { if codegen.size(v.Type()) > 0 { g.local(storeOp(v.Type()), g.slot(v)) } }
+
+/// Writes a variable that a lambda shares, so that its local holds an array of one element.
+priv fn GenPtr.shared_variable(g: codegen.GenPtr, s: syntax.VarStmtPtr) needs { arena.Memory } {
+    let v = s.Sym()
+    g.setSlot(v, g.new_local(codegen.storageDesc(v).view()))
+    g.named(v)
+    g.newBox(v.Type())
+    if !s.Init().is_nil() {
+        g.op(jvm.DUP)
+        g.int(0)
+        g.inferredAs(s.Init(), v.Type(), s.Type().is_nil())
+        g.arrayStore(v.Type())
+    }
+    g.local(jvm.ASTORE, g.slot(v))
+}
+
+/// Writes a local delegated property, of which only the delegate is stored.
+priv fn GenPtr.local_delegate(g: codegen.GenPtr, s: syntax.VarStmtPtr) needs { arena.Memory } {
+    let delegate = s.DelegateSym()
+    let t = delegate.Type()
+    g.setSlot(delegate, g.new_local(desc(t).view()))
+    if g.noLines() == 0 { g.name_local(g.slot(delegate), g.name_in_copy(joined([s.Sym().Name().view(), "$$delegate"]))) }
+    g.exprAs(s.Delegate(), t)
+    g.local(storeOp(t), g.slot(delegate))
+}
+
+/// Names a variable's local for debuggers, but not a temporary of the checker. In the copy of an inline function the name has `$iv` for each copy that it's in.
+pub fn GenPtr.named(g: codegen.GenPtr, v: types.VarSymPtr) needs { arena.Memory } {
+    let name = v.Name().view()
+    if g.noLines() > 0 || name.is_empty() || name == b"_" || name[0] == '$' || name[0] == '<' { return }
+    g.name_local(g.slot(v), g.name_in_copy(name))
+}

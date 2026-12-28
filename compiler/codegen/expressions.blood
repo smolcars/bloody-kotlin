@@ -1,0 +1,140 @@
+/// Writes expressions. Those with more to them have files of their own.
+namespace codegen
+
+/// Writes an expression, which leaves its value on the stack: nothing for `Unit` and `Nothing`.
+pub fn GenPtr.expr(g: codegen.GenPtr, node: syntax.Node) needs { arena.Memory } {
+    match syntax.node(node) {
+        .Ident(x) => g.ident(x)
+        .This(x) => g.this_value(x)
+        .Is(x) => {
+            g.expr(x.X())
+            g.instanceOf(type_of(x.X()), x.Target())
+            if x.Not() {
+                g.int(1)
+                g.op(jvm.IXOR)
+            }
+        }
+        .As(x) => g.r#as(x)
+        .Try(x) => g.r#try(x, x.T(), true)
+        .Lambda(x) => g.lambda_value(x)
+        .IntLit(x) => g.intLit(x)
+        .DoubleLit(x) => g.code().Dconst(x.Val())
+        .FloatLit(x) => g.code().Fconst(x.Val())
+        .CharLit(x) => g.int(x.Val())
+        .BoolLit(x) => g.int(if x.Val() { 1 } else { 0 })
+        .NullLit(_) => g.op(jvm.ACONST_NULL)
+        .StringLit(_) => g.stringConcat(node)
+        .Checked(x) => g.converted_value(x)
+        .Unary(x) => g.unary(x)
+        .Binary(x) => g.binary(x)
+        .Member(x) => g.member(x)
+        .ClassLit(x) => g.class_literal(x)
+        // `r?.(f)(b)` has statements: they keep `r`, and call `(f)(r, b)` if it isn't null.
+        .Call(x) => if x.Stmts().len() == 0 { g.call(x) } else { g.last_value(x.Stmts()) }
+        .Index(x) => g.call(x.Call())
+        .NotNull(x) => g.notNull(x)
+        .If(x) => g.ifValue(x, x.T())
+        .When(x) => g.when(x, x.T(), true)
+        .Jump(x) => g.jump(x)
+        .PropRef(x) => g.propRef(x)
+        .ObjectExpr(x) => g.objectExpr(x)
+        _ => rt.panic(arena.Bytes.of("unsupported expression ${node.shown()}"))
+    }
+}
+
+/// Writes statements of which the last one, an expression, has the value.
+priv fn GenPtr.last_value(g: codegen.GenPtr, statements: arena.Row<syntax.Node>) needs { arena.Memory } {
+    let last = statements.len() - 1
+    g.stmts(statements.first(last))
+    g.expr(syntax.ExprStmtPtr.expect(statements.at(last)).X())
+}
+
+/// Converts what was read, a value of type `from`, to the type of the expression that reads it, which can come from a smart cast.
+fn GenPtr.read_as(g: codegen.GenPtr, from: types.Type, to: types.Type, is_smart_cast: bool) needs { arena.Memory } {
+    if is_smart_cast { g.smartCast(from, to) } else { g.coerce(from, to) }
+}
+
+priv fn GenPtr.this_value(g: codegen.GenPtr, x: syntax.ThisPtr) needs { arena.Memory } {
+    // An object in the header of a class.
+    if !x.Obj().is_nil() { return g.load_object(x.Obj()) }
+    let receiver = x.Recv()
+    if receiver.is_nil() {
+        g.loadThis()
+        if x.Cast() { g.smartCast(g.thisClass().This(), x.T()) }
+        return
+    }
+    let t = receiver.Type()
+    if t.kind == .Unit && !t.is_nullable && !x.Cast() { return }
+    g.loadStorage(receiver)
+    g.read_as(t, x.T(), x.Cast())
+}
+
+priv fn GenPtr.lambda_value(g: codegen.GenPtr, x: syntax.LambdaPtr) needs { arena.Memory } {
+    g.bind_receiver(x)
+    if !g.inlines(x) { return g.lambda(x) }
+    // The template that it would be inlined into takes it as an object.
+    if x.Template() && !g.regenerates() { return g.decided(x, false, { => g.lambda(x) }) }
+    // The function has its code where it calls it, and doesn't use the argument.
+    g.op(jvm.ACONST_NULL)
+}
+
+/// Writes a value for which the checker has noted a conversion.
+priv fn GenPtr.converted_value(g: codegen.GenPtr, x: syntax.CheckedPtr) needs { arena.Memory } {
+    if !x.Delegate().is_nil() { return g.load_delegated_to(x.Delegate()) }
+    if !x.SAM().is_nil() { return g.samWrap(x) }
+    g.expr(x.X())
+    // A `T : Int` as an `Int`.
+    let from = type_of(x.X())
+    if from.kind == .TypeParam && x.T_kind() != .TypeParam { g.coerce(from, x.T()) }
+}
+
+priv fn GenPtr.unary(g: codegen.GenPtr, x: syntax.UnaryPtr) needs { arena.Memory } {
+    if !x.Call().is_nil() { return g.call(x.Call()) }
+    // `val n: Long = -(1 shl 31)` is computed with `Int`s.
+    if widened_literal(x.as_node()) is .Some(n) { return g.long(n) }
+    let t = x.T()
+    match x.Op() {
+        syntax.MINUS => {
+            g.exprAs(x.X(), t)
+            g.op(negation(t))
+        }
+        syntax.PLUS => g.exprAs(x.X(), t)
+        // The statements are `x = x.inc()`, and then the value.
+        syntax.INC | syntax.DEC => if x.Stmts().len() == 0 { g.incDecValue(x) } else { g.last_value(x.Stmts()) }
+        _ => g.boolValue(x.as_node())
+    }
+}
+
+/// The instruction that negates a number.
+fn negation(t: types.Type) -> u8 { [jvm.INEG, jvm.LNEG, jvm.FNEG, jvm.DNEG][stackKind(t).to_u64()] }
+
+priv fn GenPtr.binary(g: codegen.GenPtr, x: syntax.BinaryPtr) needs { arena.Memory } {
+    let (op, t) = (x.Op(), x.OpType())
+    let is_condition = op is syntax.IN | syntax.NOT_IN | syntax.LT | syntax.GT | syntax.LE | syntax.GE
+    if !x.Call().is_nil() && !is_condition { return g.call(x.Call()) }
+    if op == syntax.ELVIS { return g.elvis(x, x.T()) }
+    if !(op is syntax.PLUS | syntax.MINUS | syntax.STAR | syntax.SLASH | syntax.PERCENT) { return g.boolValue(x.as_node()) }
+    if t.kind == .Nothing {
+        // An operand never ends: the code behind it is dead.
+        g.expr(x.X())
+        return g.expr(x.Y())
+    }
+    if types.Type.same(t, types.StringType) { return g.stringConcat(x.as_node()) }
+    // `val n: Long = 2147483647 + 1` is computed with `Int`s.
+    if widened_literal(x.as_node()) is .Some(n) { return g.long(n) }
+    g.operandAs(x.X(), t)
+    g.exprAs(x.Y(), t)
+    g.op(arithOp(t, op))
+    if x.T_kind() == .Char && t.kind == .Int { g.op(jvm.I2C) }
+}
+
+/// Writes a condition as a value.
+priv fn GenPtr.boolValue(g: codegen.GenPtr, x: syntax.Node) needs { arena.Memory } {
+    let (is_false, end) = (classfile.Label.new(), classfile.Label.new())
+    g.cond(x, is_false.shared(), false)
+    g.int(1)
+    g.branch(jvm.GOTO, end)
+    g.place(is_false)
+    g.int(0)
+    g.place(end)
+}

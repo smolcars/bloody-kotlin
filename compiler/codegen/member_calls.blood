@@ -1,0 +1,195 @@
+/// Calls of the program's functions. Private and protected ones of other classes are called through accessors, as kotlinc does.
+namespace codegen
+
+/// Calls a function or accessor that a class declares, on an object below the arguments.
+pub fn GenPtr.call_declared(g: codegen.GenPtr, f: types.FunSymPtr) needs { arena.Memory } { g.call_member(f, f.Owner(), f.JVM(), funDesc(f)) }
+
+/// The same with the name and the descriptor of its method, on an object whose class is `class`.
+pub fn GenPtr.call_member(g: codegen.GenPtr, f: types.FunSymPtr, class: types.ClassSymPtr, name: arena.Bytes, descriptor: arena.Bytes) needs { arena.Memory } {
+    let owner = f.Owner()
+    if owner.is_nil() { return g.call_on(class, name.view(), descriptor.view()) }
+    let own = owner.Name()
+    if is_in_default_impls(f) || is_write_self(f) {
+        let taking_object = with_first_param(descriptor.view(), class_descriptor(own.view()).view())
+        if is_write_self(f) { return g.call_static(own.view(), name.view(), taking_object) }
+        return g.call_default_impl(lasting([own.view(), "$$DefaultImpls"]), name, arena.Bytes.of(taking_object))
+    }
+    // An extension with `@JvmStatic` in an object.
+    if f.Static() && owner.Object() { return g.call_function(f, own, name, descriptor) }
+    if f.Ext() && owner.Value() {
+        // It takes the value first, which a class file's descriptor has already.
+        let value = if f.Desc().is_empty() { arena.Bytes.of(with_first_param(descriptor.view(), descriptor_of(owner.Underlying().Type()).view())) } else { descriptor }
+        return g.call_static(own.view(), name.view(), value.view())
+    }
+    if is_protected(f) && g.call_protected(owner, name, descriptor) { return }
+    if !f.Private() { return g.call_on(class, name.view(), descriptor.view()) }
+    if !g.is_in(owner) || g.is_copied_away(owner) {
+        return g.call_accessor(Accessor { class: own, name: name, descriptor: descriptor, use: if owner.Interface() { .CallSpecialInterface } else { .CallSpecial } })
+    }
+    if owner.Interface() { g.call_special_interface(own.view(), name.view(), descriptor.view()) } else { g.call_special(own.view(), name.view(), descriptor.view()) }
+}
+
+/// Calls a top-level function or another static one, whose method is in `class`.
+pub fn GenPtr.call_function(g: codegen.GenPtr, f: types.FunSymPtr, class: arena.Bytes, name: arena.Bytes, descriptor: arena.Bytes) needs { arena.Memory } {
+    if f.Private() && f.Desc().is_empty() && (g.publicInline() || !class.eq(g.cls().Name())) {
+        g.call_accessor(Accessor { class: class, name: name, descriptor: descriptor, use: .CallStatic })
+    } else {
+        g.call_host(class, name.view(), descriptor.view(), f.InterfaceStatic())
+    }
+}
+
+/// Calls a private method of the `DefaultImpls` of an interface.
+pub fn GenPtr.call_default_impl(g: codegen.GenPtr, class: arena.Bytes, name: arena.Bytes, descriptor: arena.Bytes) needs { arena.Memory } {
+    if g.publicInline() || !class.eq(g.cls().Name()) {
+        g.call_accessor(Accessor { class: class, name: name, descriptor: descriptor, use: .CallStatic })
+    } else {
+        g.call_static(class.view(), name.view(), descriptor.view())
+    }
+}
+
+/// Calls a protected method through an accessor. Gives false if the code doesn't need one.
+fn GenPtr.call_protected(g: codegen.GenPtr, class: types.ClassSymPtr, name: arena.Bytes, descriptor: arena.Bytes) -> bool needs { arena.Memory } {
+    let host = g.protected_access(class) ?? { return false }
+    g.call_accessor(Accessor { class: host.Name(), name: name, descriptor: descriptor, use: .CallVirtual })
+    true
+}
+
+/// Calls a method of `super` as `super.f()` in the class `host` does.
+fn GenPtr.call_super_through(g: codegen.GenPtr, host: types.ClassSymPtr, super: types.ClassSymPtr, name: arena.Bytes, descriptor: arena.Bytes) needs { arena.Memory } {
+    g.call_accessor(Accessor { class: host.Name(), name: name, descriptor: descriptor, use: if super.Interface() { .CallSpecialInterface } else { .CallSpecial }, super: .Some(super.Name()) })
+}
+
+/// Calls a method on an object whose class is `class`.
+fn GenPtr.call_on(g: codegen.GenPtr, class: types.ClassSymPtr, name: [u8], descriptor: [u8]) needs { arena.Memory } {
+    if class.Interface() { g.call_interface(class.Name().view(), name, descriptor) } else { g.call_virtual(class.Name().view(), name, descriptor) }
+}
+
+/// Calls a static method of a file or a class. Interfaces have those of their companion blocks and accessors.
+fn GenPtr.call_host(g: codegen.GenPtr, class: arena.Bytes, name: [u8], descriptor: [u8], is_interface: bool) needs { arena.Memory } {
+    if is_interface || g.is_program_interface(class) { g.call_static_interface(class.view(), name, descriptor) } else { g.call_static(class.view(), name, descriptor) }
+}
+
+/// Whether a private member of an interface is a static method of its `DefaultImpls`, as it is without the JVM's default methods.
+fn is_in_default_impls(f: types.FunSymPtr) -> bool needs { arena.Memory } {
+    let d = function_declaration(f)
+    !d.is_nil() && d.Visibility() == syntax.Private && !f.Owner().is_nil() && f.Owner().HasDefaultImpls()
+}
+
+/// Whether a function is the serialization plugin's `write$Self`, a static method that takes the object.
+priv fn is_write_self(f: types.FunSymPtr) -> bool needs { arena.Memory } {
+    let d = function_declaration(f)
+    !d.is_nil() && d.SelfStatic()
+}
+
+/// Whether the method of a function has a variable number of arguments for Java: nothing comes behind the `vararg`.
+fn has_varargs(f: types.FunSymPtr) -> bool needs { arena.Memory } {
+    let params = f.Params().view()
+    !params.is_empty() && params[params.len() - 1].Vararg() && !f.Composable() && !f.Suspend()
+}
+
+/// Calls the method of a member of a class of the class path on a receiver of type `t` under the arguments, or its `$default` method if some are omitted.
+pub fn GenPtr.invokeMember(g: codegen.GenPtr, f: types.FunSymPtr, t: types.Type, mask: codegen.ArgMask) needs { arena.Memory } {
+    if mask.any() { g.invokeDefault(f, mask) } else { g.invokeJava(f, t) }
+}
+
+/// Calls an instance method on a receiver of type `t`. As with kotlinc, the call names the class that the receiver has.
+pub fn GenPtr.invokeJava(g: codegen.GenPtr, f: types.FunSymPtr, t: types.Type) needs { arena.Memory } {
+    let (held, name, descriptor) = (if t.IsParam() { types.Erase(t) } else { t }, f.JVM(), funDesc(f))
+    if f.Protected() && !f.Static() && g.call_protected(f.Owner(), name, descriptor) { return }
+    if held.kind == .Class { return g.call_on(held.class, name.view(), descriptor.view()) }
+    let is_text = held.kind == .String && !f.Owner().is_nil() && f.Owner().Name().is("java/lang/String")
+    g.call_virtual(if is_text { "java/lang/String" } else { "java/lang/Object" }, name.view(), descriptor.view())
+}
+
+/// Calls a static method of the class or file `owner`, or its `$default` method if arguments are omitted.
+pub fn GenPtr.invokeStatic(g: codegen.GenPtr, owner: arena.Bytes, f: types.FunSymPtr, mask: codegen.ArgMask, is_interface: bool) needs { arena.Memory } {
+    let (name, descriptor) = (f.JVM(), funDesc(f))
+    if mask.any() {
+        g.pushMask(mask, types.DefaultBits(f))
+        descriptor = omitting_descriptor(descriptor.view(), f)
+        name = lasting([name.view(), "$$default"])
+    }
+    if !mask.any() && is_protected(f) && g.protected_access(f.Owner()) is .Some(host) {
+        g.call_accessor(Accessor { class: host.Name(), name, descriptor, use: .CallStatic, super: .Some(owner) })
+    } else if is_interface {
+        g.call_static_interface(owner.view(), name.view(), descriptor.view())
+    } else if !mask.any() || g.is_outside_package(owner) {
+        g.call_function(f, owner, name, descriptor)
+    } else {
+        // The `$default` method of a private function isn't private, but its package's.
+        g.call_host(owner, name.view(), descriptor.view(), f.InterfaceStatic())
+    }
+}
+
+/// Calls the `$default` method of a member. An override has none: it takes that of the method whose default values it inherits.
+pub fn GenPtr.invokeDefault(g: codegen.GenPtr, f: types.FunSymPtr, mask: codegen.ArgMask) needs { arena.Memory } {
+    let from = f.DefaultsOf()
+    if from.is_nil() { return g.call_own_default(f, mask) }
+    g.call_own_default(from, mask)
+    // The override can have a narrower result.
+    let (own, inherited) = (funDesc(f), funDesc(from))
+    let result = jvm_result(own.view())
+    if result == jvm_result(inherited.view()) { return }
+    if result[0] is 'L' | '[' && !types.Unboxed(types.JVMRet(f)) { g.cast(class_in(result)) } else { g.coerce(types.Erase(types.JVMRet(from)), types.JVMRet(f)) }
+}
+
+/// Calls the `$default` method that belongs to a member. It is static and takes the object, or the value of a value class, and behind the arguments the masks of the
+/// omitted ones and a marker.
+priv fn GenPtr.call_own_default(g: codegen.GenPtr, f: types.FunSymPtr, mask: codegen.ArgMask) needs { arena.Memory } {
+    let owner = f.Owner()
+    let class = owner.Name().view()
+    if f.ComposeDefaults() { return g.call_static(joined([class, "$$ComposeDefaultImpls"]), types.ComposeDefaultsJVM(f, false).view(), composeDefaultsDesc(f).view()) }
+    g.pushMask(mask, types.DefaultBits(f))
+    let taken = if owner.Value() { desc(owner.Underlying().Type()) } else { class_descriptor(class) }
+    let descriptor = omitting_descriptor(with_first_param(funDesc(f).view(), taken.view()), f)
+    let (has_holder, name) = (owner.HasDefaultImpls(), lasting([f.JVM().view(), "$$default"]))
+    let host = if has_holder { lasting([class, "$$DefaultImpls"]) } else { owner.Name() }
+    if f.Private() && (g.is_copied_away(owner) || !owner.Anonymous() && g.is_outside_package(host)) {
+        g.call_accessor(Accessor { class: host, name, descriptor, use: .CallStatic })
+    } else if owner.Interface() && !has_holder {
+        g.call_static_interface(host.view(), name.view(), descriptor.view())
+    } else {
+        g.call_static(host.view(), name.view(), descriptor.view())
+    }
+}
+
+/// Casts a receiver on the stack to the class of a member, if its type is a type parameter and the member is of another bound than the first, whose class it has:
+/// that of `Named` for an `E : Enum<E>, E : Named`. Gives the type that the receiver then has.
+pub fn GenPtr.boundReceiver(g: codegen.GenPtr, t: types.Type, f: types.FunSymPtr) -> types.Type needs { arena.Memory } {
+    let owner = f.Owner()
+    if owner.is_nil() || owner.Name().is("java/lang/Object") { return t }
+    // The box of a `T : Int, T : Comparable<Int>`.
+    let is_box = t.IsPrimitive()
+    if !is_box {
+        if !t.IsParam() { return t }
+        let erased = types.Erase(t)
+        if erased.kind != .Class || erased.class.IsSubclassOf(owner) { return t }
+    }
+    g.cast(owner.Name().view())
+    types.ClassType(owner)
+}
+
+/// Pushes the object that an extension of a class is a member of: one in scope, or `this`.
+pub fn GenPtr.dispatch(g: codegen.GenPtr, m: syntax.MemberPtr, owner: types.ClassSymPtr) needs { arena.Memory } {
+    if !m.DispatchThis().is_nil() {
+        let this = m.DispatchThis().as_node()
+        g.expr(this)
+        // For a member of an interface.
+        if types.Unboxed(type_of(this)) && !owner.Value() { g.boxValue(type_of(this)) }
+    } else if !m.Dispatch().is_nil() {
+        g.load_object(m.Dispatch())
+    } else {
+        g.loadThis()
+        if owner != g.owner() { g.boxThis() }
+    }
+}
+
+/// Boxes the `this` on the stack, if it is the value of a value class, as in the static methods of that: members of its supertypes take the box.
+pub fn GenPtr.boxThis(g: codegen.GenPtr) needs { arena.Memory } {
+    let class = g.thisClass()
+    if class.is_nil() || !class.Value() || !types.Unboxed(class.This()) { return }
+    if !(g.class_on_stack() is .Some(held) && held.eq(class.Name())) { g.boxValue(class.This()) }
+}
+
+/// Whether an expression is `this`, and not an object that the header of a class names so.
+pub fn isThis(x: syntax.Node) -> bool needs { arena.Memory } { syntax.node(x) is .This(this) && this.Obj().is_nil() }

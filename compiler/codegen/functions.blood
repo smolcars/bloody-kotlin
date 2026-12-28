@@ -1,0 +1,284 @@
+/// Writes the functions and accessors that the source declares.
+namespace codegen
+
+/// Whether a function is inline and has reified type parameters. As with kotlinc its method is synthetic: only Kotlin code can call it, by inlining it.
+pub fn reifiedInline(d: syntax.FunDeclPtr) -> bool needs { arena.Memory } {
+    d.Inline() && !d.Sym().is_nil() && d.Sym().TypeParams().view().any({ p => p.Reified() })
+}
+
+/// Whether a function is an accessor that is inline or whose property is. It compiles as an ordinary one that kotlinc copies.
+pub fn inlineAccessor(d: syntax.FunDeclPtr) -> bool needs { arena.Memory } {
+    if d.AccessorOf().is_nil() { return d.InlineAccessor() }
+    let .PropDecl(p) = syntax.node(d.AccessorOf().Decl()) else { return false }
+    p.Inline() || d == p.Getter() && p.InlineGetter() || d == p.Setter() && p.InlineSetter()
+}
+
+/// The flag that hides a declaration from Java: it is `@JvmSynthetic` or `@Deprecated(level = HIDDEN)`.
+pub fn synthetic(m: syntax.ModifiersPtr) -> u16 needs { arena.Memory } {
+    if m.Hidden() || jvmSynthetic(m.Annotations().view(), .None) { jvm.ACC_SYNTHETIC } else { 0 }
+}
+
+/// The same for a property's accessor and the property's annotations, as `@get:JvmSynthetic`.
+pub fn accessorSynthetic(annotations: [syntax.Annotation], accessor: Site) -> u16 needs { arena.Memory } {
+    if jvmSynthetic(annotations, accessor) { return jvm.ACC_SYNTHETIC }
+    let modifiers = syntax.ModifiersPtr.new_(syntax.Modifiers { Annotations: arena.Row.of<syntax.Annotation>(annotations) })
+    if modifiers.Hidden() { jvm.ACC_SYNTHETIC } else { 0 }
+}
+
+/// Whether annotations have a `@JvmSynthetic` for a site.
+pub fn jvmSynthetic(annotations: [syntax.Annotation], site: Site) -> bool needs { arena.Memory } {
+    annotations.any({ a => is_named_class(a.Source, "kotlin/jvm/JvmSynthetic") && is_for(a, site) })
+}
+
+pub fn varargsFlag(f: types.FunSymPtr) -> u16 needs { arena.Memory } { if has_varargs(f) { jvm.ACC_VARARGS } else { 0 } }
+
+fn modifiers_of(d: syntax.FunDeclPtr) -> syntax.ModifiersPtr { syntax.ModifiersPtr { h: d.h } }
+
+/// Whether a function is protected, or overrides a protected one without saying otherwise.
+fn is_declared_protected(d: syntax.FunDeclPtr) -> bool needs { arena.Memory } { d.Visibility() == syntax.Protected || d.Sym().Inherited() == 1 && !d.Sym().PublicOnJVM() }
+
+/// Whether callers inline a function's code and nothing else can call it.
+fn is_inline_only(d: syntax.FunDeclPtr) -> bool needs { arena.Memory } { d.Inline() && has_annotation(modifiers_of(d), "InlineOnly") }
+
+/// The access flags of a function's method, where `access` has those of its place.
+priv fn GenPtr.function_access(g: codegen.GenPtr, d: syntax.FunDeclPtr, access: u16) -> u16 needs { arena.Memory } {
+    let f = d.Sym()
+    let flags = access | varargsFlag(f) | synthetic(modifiers_of(d)) | method_flags(d.Annotations().view(), .None)
+    if reifiedInline(d) || f.Hidden() { flags |= jvm.ACC_SYNTHETIC }
+    // The property of an accessor can have `@get:JvmSynthetic`.
+    if !d.AccessorOf().is_nil() && syntax.node(d.AccessorOf().Decl()) is .PropDecl(p) {
+        flags |= accessorSynthetic(p.Annotations().view(), Site.named(d.Name().to_str()))
+    }
+    let is_static = flags & jvm.ACC_STATIC != 0
+    let hidden = flags & ~(jvm.ACC_PUBLIC | jvm.ACC_PROTECTED) | jvm.ACC_PRIVATE
+    if f.Private() {
+        // The methods of an interface can't be final.
+        if g.inInterface() { hidden } else { hidden | jvm.ACC_FINAL }
+    } else if is_static && is_inline_only(d) {
+        hidden
+    } else if !is_static && is_declared_protected(d) {
+        flags & ~jvm.ACC_PUBLIC | jvm.ACC_PROTECTED
+    } else {
+        flags
+    }
+}
+
+/// Writes the method of a function or an accessor, where `place` has the access flags of its place, and gives it.
+fn GenPtr.write_function(g: codegen.GenPtr, d: syntax.FunDeclPtr, place: u16) -> classfile.MemberRef needs { arena.Memory } {
+    let (f, owner) = (d.Sym(), g.owner())
+    let access = g.function_access(d, place)
+    let is_static = access & jvm.ACC_STATIC != 0
+    let is_for_copies = objectForInline(owner, d)
+    // Copies in other files rename the classes of its object expressions.
+    let is_copied = d.Inline() || inlineAccessor(d)
+    if is_copied { g.shared().lockInline() }
+    let marked = g.markFinally(d)
+    let (public_inline, inline_params) = (g.publicInline(), g.inlineParams())
+    defer {
+        g.set_inlineParams(inline_params)
+        g.set_publicInline(public_inline)
+        g.set_finallyMarks(marked)
+        if is_copied { g.shared().unlockInline() }
+    }
+    // Other modules copy it, and the suspend member of an object expression with its lambdas.
+    if is_copied && !f.Private() || is_for_copies { g.set_publicInline(true) }
+    if d.Inline() && !f.Suspend() && d.Inlinable().len() == d.Params().len() {
+        let inlined = arena.Table.new<types.VarSymPtr, bool>()
+        for i in 0..d.Params().len() {
+            let p = d.Params().at(i).Sym()
+            if d.Inlinable().at(i) && !p.is_nil() { inlined.set(p, true) }
+        }
+        g.set_inlineParams(inlined)
+    }
+    // A body in `DefaultImpls` takes `this` first.
+    let takes_this = g.implsThis()
+    let descriptor = if takes_this { arena.Bytes.of(with_first_param(funDesc(f).view(), class_descriptor(owner.Name().view()).view())) } else { funDesc(f) }
+    if f.External() { return g.write_external(d, access, descriptor) }
+    g.begin(access, f.JVM().view(), descriptor.view())
+    let m = g.cls().LastMethod()
+    if access & jvm.ACC_SYNTHETIC == 0 || reifiedInline(d) {
+        g.sign_function(m, f, d, descriptor.view(), if takes_this { owner.This() } else { types.InvalidType })
+    }
+    g.cls().Throws(f.Throws())
+    if g.suspendImpl(d, access) {
+        g.annotate_function(m, d, false)
+        return m
+    }
+    // A `@JvmStatic` member of an object has the object as its `this`.
+    let is_of_object = is_static && !takes_this && !owner.is_nil() && owner.Object()
+    if !is_static {
+        let _ = g.this_local()
+    } else if takes_this {
+        g.name_local(g.new_local(class_descriptor(owner.Name().view()).view()), if d.SelfStatic() { "self" } else { "$$this" })
+    } else if is_of_object {
+        g.set_objThis(true)
+    }
+    if f.Suspend() {
+        // The continuation calls the function to resume it.
+        let callee = Callee { owner: g.cls().Name(), name: f.JVM(), desc: descriptor }
+        if !takes_this {
+            callee.by = if is_static { CallBy.Function } else { CallBy.Member }
+            callee.sym = f
+            callee.cls = owner
+        } else if is_in_default_impls(f) {
+            callee.by = .Accessor
+        }
+        g.set_resume(ResumeCallPtr.new_(ResumeCall { this: !is_static, public: is_for_copies, callee: CalleePtr.new_(callee) }))
+    }
+    g.write_body(d)
+    if is_of_object { g.set_objThis(false) }
+    g.annotate_function(m, d, g.is_hidden_method(access))
+    m
+}
+
+/// Whether a method has no annotations for nullness, as Java code doesn't see it.
+priv fn GenPtr.is_hidden_method(g: codegen.GenPtr, access: u16) -> bool needs { arena.Memory } {
+    access & (jvm.ACC_PRIVATE | jvm.ACC_SYNTHETIC) != 0 || !g.owner().is_nil() && g.owner().Anonymous()
+}
+
+/// Writes an external function, a native method without code. As with kotlinc, a `@JvmStatic` one of a companion object calls the outer class's static
+/// method, which is the native one.
+priv fn GenPtr.write_external(g: codegen.GenPtr, d: syntax.FunDeclPtr, access: u16, descriptor: arena.Bytes) -> classfile.MemberRef needs { arena.Memory } {
+    let (f, c) = (d.Sym(), g.cls())
+    let outer = if !g.owner().is_nil() && has_annotation(modifiers_of(d), "JvmStatic") { g.owner().CompanionOf() } else { types.ClassSymPtr {} }
+    if outer.is_nil() {
+        c.AddAbstractMethod(access | jvm.ACC_NATIVE, f.JVM(), descriptor)
+    } else {
+        g.begin(access, f.JVM().view(), descriptor.view())
+    }
+    let m = c.LastMethod()
+    if access & jvm.ACC_SYNTHETIC == 0 { g.sign_function(m, f, d, descriptor.view(), types.InvalidType) }
+    c.Throws(f.Throws())
+    if !outer.is_nil() {
+        g.name_local(g.this_local(), "this")
+        let given = jvm_parameters(descriptor.view())
+        for i in 0..given.len() {
+            let slot = g.new_local(given[i].view())
+            if !f.Ext() { g.name_local(slot, f.Params().view()[i].Name().view()) }
+            g.load_as(given[i].view(), slot)
+        }
+        g.call_static(outer.Name().view(), f.JVM().view(), descriptor.view())
+        g.code().Line(d.P_Line())
+        g.return_as(jvm_result(descriptor.view()))
+        g.check()
+    }
+    g.annotate_function(m, d, g.is_hidden_method(access))
+    m
+}
+
+/// Makes the locals for a function's context parameters and its receiver.
+fn GenPtr.take_receivers(g: codegen.GenPtr, f: types.FunSymPtr, receiver: types.VarSymPtr) needs { arena.Memory } {
+    for p in f.Contexts().view() { g.take(p, paramDesc(p.Type())) }
+    if !receiver.is_nil() { g.take(receiver, paramDesc(receiver.Type())) }
+}
+
+/// Loads them for a call.
+fn GenPtr.load_receivers(g: codegen.GenPtr, f: types.FunSymPtr, receiver: types.VarSymPtr) needs { arena.Memory } {
+    for p in f.Contexts().view() { g.load(p.Type(), g.slot(p)) }
+    if !receiver.is_nil() { g.load(receiver.Type(), g.slot(receiver)) }
+}
+
+/// Copies what the class of the code captures to locals, if it's a member of a class inside of code or of an inner class.
+fn GenPtr.load_class_captures(g: codegen.GenPtr, f: types.FunSymPtr) needs { arena.Memory } {
+    let class = g.owner()
+    if class.is_nil() || !class.Anonymous() && !class.Inner() && !class.Local() || f.Owner() != class { return }
+    if syntax.node(class.Decl()) is .ClassDecl(d) { g.loadCaptures(d, 0) }
+}
+
+/// Writes a function's parameters and its body into the method that codegen has begun, after its `this`.
+fn GenPtr.write_body(g: codegen.GenPtr, d: syntax.FunDeclPtr) needs { arena.Memory } {
+    let (f, receiver) = (d.Sym(), d.RecvSym())
+    g.leave_blocks(joined([f.Name().view(), "$$lambda"]))
+    g.set_retType(types.JVMRet(f))
+    g.set_plugin(d.Plugin())
+    g.take_receivers(f, receiver)
+    g.allocDefaulted(f, f.Params())
+    // Those of a function that this one, or its class, is local to.
+    let (compose, tail) = (g.compose(), g.tail())
+    defer {
+        g.set_tail(tail)
+        g.set_compose(compose)
+    }
+    // The `this` of an object's `@JvmStatic` member is the object's instance.
+    g.set_compose(if f.Composable() { g.composeParams(f, !f.Owner().is_nil() && !f.Static()) } else { ComposeFnPtr {} })
+    if f.Suspend() {
+        // As with kotlinc, it doesn't check its parameters: a continuation passes nulls when it resumes the function.
+        let completion = g.new_local("Lkotlin/coroutines/Continuation;")
+        g.name_local(completion, "$$completion")
+        let resume = g.resume()
+        g.set_resume(ResumeCallPtr {})
+        if resume.is_nil() { rt.panic(arena.Bytes.of("suspend function ${f.Name().to_str()} is not generated yet")) }
+        g.suspendFun(d, g.code().Name(), g.code().Desc(), completion, resume)
+    } else if d.Visibility() != syntax.Private && !f.Private() {
+        // The omitted arguments of a composable function are null until it computes the default values.
+        let has_nulls = f.Composable() && !f.ComposeDefaults()
+        let params = f.Params().view()
+        let checked = [params[i] for i in 0..params.len() if !has_nulls || d.Params().view()[i].Default().is_nil()]
+        g.checkParams(f.Contexts().view(), receiver, g.without_collection_params(f, checked))
+    }
+    if types.TakesMasks(f) { g.unboxDefaults(f.Params()) }
+    for i in f.BoxedParams().view() {
+        let p = if i < 0 { receiver } else { f.Params().at(i) }
+        if takesBox(f, i) { g.unbox_local(g.slot(p), p.Type()) }
+    }
+    g.load_class_captures(f)
+    if d.Inline() && !f.Suspend() && g.noLines() == 0 && !is_inline_only(d) { let _ = g.mark_code(joined(["$$i$$f$", g.code().Name().view()])) }
+    if !d.EqualsBound().is_nil() { g.check_equals_bound(d) }
+    g.set_tail(TailrecPtr {})
+    if d.Tailrec() {
+        // In a suspend function it's after the state machine's entry: a tail call runs the body again with the same continuation, as with kotlinc.
+        g.set_tail(TailrecPtr.new_(Tailrec { fd: d, start: classfile.NewLabel() }))
+        g.code().Place(g.tail().start())
+    }
+    if !g.compose().is_nil() { g.composeStart(d) }
+    g.write_statements(d)
+    g.composeEnd(d)
+    g.endSuspend()
+    g.check()
+    g.restartMethods()
+}
+
+/// Writes the statements of a function, or the expression that it returns.
+fn GenPtr.write_statements(g: codegen.GenPtr, d: syntax.FunDeclPtr) needs { arena.Memory } {
+    let result = types.JVMRet(d.Sym())
+    if d.Body().is_nil() {
+        g.line(syntax.StartPos(d.ExprBody()))
+        g.inferredAs(d.ExprBody(), result, inferredRet(d))
+        g.ret(result)
+        return
+    }
+    g.block(d.Body(), types.UnitType, false)
+    if !g.code().Reachable() { return }
+    g.line(d.Body().End())
+    // The end of a composable function's restart group follows.
+    if g.compose().is_nil() || g.compose().end().is_nil() { g.ret(types.UnitType) }
+}
+
+/// Unboxes the local of a parameter that callers pass as the object of a value class.
+fn GenPtr.unbox_local(g: codegen.GenPtr, slot: i64, t: types.Type) needs { arena.Memory } {
+    g.local(jvm.ALOAD, slot)
+    g.unbox_object(t)
+    g.local(jvm.ASTORE, slot)
+}
+
+/// Starts an `equals` whose parameter has a bound, as kotlinc does: it returns true for the same object, but not in a value class, and false for an argument
+/// that isn't of the bound.
+priv fn GenPtr.check_equals_bound(g: codegen.GenPtr, d: syntax.FunDeclPtr) needs { arena.Memory } {
+    let (other, class) = (g.slot(d.Sym().Params().at(0)), g.owner())
+    if class.is_nil() || !class.Value() && !class.FullValue() {
+        let next = classfile.Label.new()
+        g.local(jvm.ALOAD, 0)
+        g.local(jvm.ALOAD, other)
+        g.branch(jvm.IF_ACMPNE, next)
+        g.int(1)
+        g.op(jvm.IRETURN)
+        g.place(next)
+    }
+    let is_of_bound = classfile.Label.new()
+    g.local(jvm.ALOAD, other)
+    g.test_class(class_in(desc(d.EqualsBound().get_().NonNull()).view()))
+    g.branch(jvm.IFNE, is_of_bound)
+    g.int(0)
+    g.op(jvm.IRETURN)
+    g.place(is_of_bound)
+}

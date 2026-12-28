@@ -1,9 +1,15 @@
 // CASE: an abstract one with a getter
 // NAMES:
+// ONLY OURS: Main.kt:1:29: ABSTRACT_PROPERTY_WITH_GETTER
+// ONLY JETBRAINS: Main.kt:1:47: ABSTRACT_PROPERTY_WITH_GETTER
 abstract class A { abstract val String.a: Int get() = 1 }
 
 // CASE: an abstract one with accessors
 // NAMES:
+// ONLY OURS: Main.kt:1:29: ABSTRACT_PROPERTY_WITH_SETTER
+// ONLY OURS: Main.kt:1:29: ABSTRACT_PROPERTY_WITH_GETTER
+// ONLY JETBRAINS: Main.kt:3:5: ABSTRACT_PROPERTY_WITH_SETTER
+// ONLY JETBRAINS: Main.kt:2:5: ABSTRACT_PROPERTY_WITH_GETTER
 abstract class A { abstract var String.a: Int
     get() = 1
     set(value) {}
@@ -11,6 +17,8 @@ abstract class A { abstract var String.a: Int
 
 // CASE: an abstract one with a setter
 // NAMES:
+// ONLY OURS: Main.kt:1:29: ABSTRACT_PROPERTY_WITH_SETTER
+// ONLY JETBRAINS: Main.kt:2:5: ABSTRACT_PROPERTY_WITH_SETTER
 abstract class A { abstract var String.a: Int
     set(value) {}
 }
@@ -45,6 +53,10 @@ abstract class A { abstract var String.a: Int
 
 // CASE: an abstract one of another class
 // NAMES:
+// ONLY OURS: Main.kt:2:21: ABSTRACT_PROPERTY_IN_NON_ABSTRACT_CLASS
+// ONLY OURS: Main.kt:1:20: ABSTRACT_PROPERTY_IN_NON_ABSTRACT_CLASS
+// ONLY JETBRAINS: Main.kt:2:12: ABSTRACT_PROPERTY_IN_NON_ABSTRACT_CLASS
+// ONLY JETBRAINS: Main.kt:1:11: ABSTRACT_PROPERTY_IN_NON_ABSTRACT_CLASS
 class A { abstract val String.a: Int }
 object O { abstract val String.a: Int }
 

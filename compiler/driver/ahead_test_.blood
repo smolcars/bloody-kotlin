@@ -182,6 +182,89 @@ pub fn TestAhead(t: harness.Test) needs { rt.Go } {
     }
 }
 
+/// A bug in the checker ends the process with an error, and the class files that were there already are removed. The
+/// function has a type, so that a worker checks its body, and not the thread that has the compile's own cleanup.
+pub fn TestCheckerCrash(t: harness.Test) needs { rt.Go } {
+    let report = t.report()
+    let dir = report.TempDir()
+    let out = rt.paths.host().join([dir, rt.text("out")])
+    let source = rt.paths.host().join([dir, rt.text("a.kt")])
+    let err = hostio.WriteFile(source, rt.text("package a\nclass A\nfun f(x: Int): Int = if (x > 0) 1 else 2\n").bytes(), 420)
+    if !err.is_nil() { report.Fatal(rt.slice_of<rt.Iface>([err])) }
+    let program = rt.native.executable(rt.Ptr.new<i64>(0i64))
+    let env = environment.snapshot().push(rt.text("CRASH_AFTER=").concat(rt.paths.host().join([out, rt.text("a"), rt.text("A.class")])))
+    let args = rt.slice_of<rt.Str>([rt.text("-no-jdk"), rt.text("-j"), rt.text("4"), rt.text("-d"), out, source])
+    for _ in 0..8 {
+        let (text, failed, _) = subprocess.run_within(rt.duration.MINUTE, program, args, env)
+        let said = rt.Str.from_bytes(text)
+        if failed.is_nil() || !gen.m_Error(failed).is("exit status 2") || !rt.Str.has_prefix(said, rt.text("panic: crash\n")) {
+            report.Fatalf(rt.text("the compiler ended with %v and said %q"), rt.slice_of<rt.Iface>([failed, bridge.text(said)]))
+        }
+        let (_, gone) = hostio.Stat(out)
+        if gone.is_nil() {
+            report.Fatalf(rt.text("it left %v"), rt.slice_of<rt.Iface>([bridge.strings(driver.outputFiles(t, out).sorted_keys())]))
+        }
+    }
+}
+
+/// Files that the code generator fails on are all reported, in the order of the sources, however many workers there are.
+/// The users of the inline function fail while they hold the lock for such functions, which the other files need too.
+pub fn TestGeneratorFailures(t: harness.Test) needs { rt.Go } {
+    let report = t.report()
+    let lib = stdlib()
+    if lib.is_empty() { report.Skip(rt.slice_of<rt.Iface>([bridge.text(rt.text("kotlin-stdlib.jar not found: set KOTLIN_HOME"))])) }
+    let dir = report.TempDir()
+    let paths = rt.Slice<rt.Str> {}
+    // Without the JDK there is no CharSequence, and the checker doesn't see that joinToString needs it: see LACKING_TYPES.
+    let bad = "println(names.joinToString(\"/\"))"
+    let sound = rt.Slice<rt.Str> {}
+    for i in 0i64..12 {
+        let text = if i == 0 { "inline fun broken(names: Array<String>, then: () -> Unit) {\n    $bad\n    then()\n}\n" }
+            else if i == 3 { "inline fun fine(crossinline x: () -> Int): Int {\n    val f = { x() }\n    return f()\n}\n" }
+            else if i % 3 == 0 { "fun f(a: Int) = p3.fine { a + $i }\n" }
+            else if i % 3 == 1 { "fun f(names: Array<String>) = p0.broken(names) { println($i) }\n" }
+            else { "fun f(names: Array<String>) = p3.fine {\n    $bad\n    $i\n}\n" }
+        let path = rt.paths.host().join([dir, rt.Str.of("p$i.kt")])
+        let err = hostio.WriteFile(path, rt.Str.of("package p$i\n$text").bytes(), 420)
+        if !err.is_nil() { report.Fatal(rt.slice_of<rt.Iface>([err])) }
+        paths = paths.push(path)
+        if i > 0 && i % 3 == 0 { sound = sound.push(path) }
+    }
+    let alone = rt.paths.host().join([dir, rt.Str.of("alone")])
+    let err = compile_with(sound, alone, lib, 1)
+    if !err.is_nil() { report.Fatal(rt.slice_of<rt.Iface>([err])) }
+    let classes = driver.outputFiles(t, alone)
+    for jobs in 1i64..9 {
+        let out = rt.paths.host().join([dir, rt.Str.of("out$jobs")])
+        let start = rt.native.nano()
+        let failed = compile_with(paths, out, lib, jobs)
+        if rt.native.nano() - start >= 20 * rt.duration.SECOND { report.Errorf(rt.text("with %d workers one got stuck"), rt.slice_of<rt.Iface>([bridge.integer(jobs)])) }
+        let errors = if failed.is_nil() || !gen.is_Unwrap(failed.t) { rt.Slice<rt.Iface> {} } else { gen.m_Unwrap(failed) }
+        let next = 0i64
+        for i in 0i64..12 {
+            if i > 0 && i % 3 == 0 { continue }
+            let want = paths.at(i).concat(rt.text(": code generation failed: no descriptor for type <error>"))
+            if next < errors.len() && rt.Str.eq(gen.m_Error(errors.at(next)), want) { next += 1 }
+        }
+        if next != 9 || errors.len() != 9 { report.Errorf(rt.text("with %d workers: %v"), rt.slice_of<rt.Iface>([bridge.integer(jobs), failed])) }
+        // The other files copy the same inline functions, without the captures of a copy that failed.
+        let written = driver.outputFiles(t, out)
+        let entry = classes.first()
+        while entry >= 0 {
+            let name = classes.key_at(entry)
+            if name.has_suffix(rt.text(".class")) && !rt.Str.eq(written.get(name), classes.value_at(entry)) {
+                report.Errorf(rt.text("with %d workers %s is different"), rt.slice_of<rt.Iface>([bridge.integer(jobs), bridge.text(name)]))
+            }
+            entry = classes.next(entry)
+        }
+    }
+}
+
+priv fn compile_with(files: rt.Slice<rt.Str>, out: rt.Str, lib: rt.Str, jobs: i64) -> rt.Iface needs { rt.Go } {
+    let (_, err) = CompileWarnings(files, Options { OutDir: out, Jobs: jobs, ClassPath: rt.slice_of<rt.Str>([lib]), NoJDK: true })
+    err
+}
+
 // TestDeclaredClasses checks the class files that sources alone say a
 // compile writes.
 @overflow(wrap)

@@ -1,0 +1,177 @@
+/// Values that are called with a receiver: `y.f()` for a local or a property `f: Y.() -> R`
+namespace check
+
+/// The type of the value `f` that `y.f()`, the call `x` of `member`, can invoke with `y` as its receiver, and whether that is a function type with a receiver. It's a local, else a property of an implicit receiver or a class around the code, else one at top level.
+///
+/// A property isn't invoked if its type is still being inferred or leads back to itself. Then `orderDependent` is set to it, as kotlinc has a warning for this: declared before the call, the property might be invoked.
+pub fn CheckerPtr.extFuncVar(c: check.CheckerPtr, member: syntax.MemberPtr, x: syntax.CallPtr) -> (types.Type, bool) needs { rt.Go } {
+    let none = (types.InvalidType, false)
+    c.set_orderDependent(types.VarSymPtr {})
+    // The checker writes `x?.f()` as a call of `let`, which is no value of that name.
+    if member.Safe() && !member.Written() { return none }
+    let name = member.Name()
+    let (_, t, is_local) = c.r#scope().lookup(name)
+    if is_local { return (t, t.Flex().IsExtFunc()) }
+    // `5.foo()` in `with(a) { }` invokes the property `foo: Int.() -> Int` of `a`.
+    let property = c.property_of_receivers(name, false)
+    if property.is_nil() {
+        // Without a written receiver, that of an extension property is also the one to invoke its value with.
+        let has_receiver = !(syntax.node(member.X()) is .This(this) && (this.Implicit() || this.Class()))
+        if has_receiver {
+            let (found, is_invoked) = c.implicitExtFuncProp(name)
+            if is_invoked { return (found, true) }
+        }
+        let class = c.ownCls()
+        if !class.is_nil() { property = c.userProp(class, name) }
+    }
+    if property.is_nil() { property = c.property_of_receivers(name, true) }
+    if !property.is_nil() { return c.type_to_invoke(property, member, x) }
+    let variable = c.topVar(name)
+    if variable.is_nil() || check.inferring(variable) { return none }
+    check.ensureVar(variable)
+    (variable.Type(), variable.Type().Flex().IsExtFunc())
+}
+
+/// The property `name` of the program that the innermost implicit receiver with one has. These are the receivers of the lambdas and functions within the class around the code, or those outside it if `is_outside`.
+priv fn CheckerPtr.property_of_receivers(c: check.CheckerPtr, name: arena.Bytes, is_outside: bool) -> types.VarSymPtr needs { rt.Go } {
+    for i in 0..c.recvs().len() {
+        let r = c.nth_receiver(i)
+        if r.outer() != is_outside { continue }
+        let class = c.classOf(r.sym().Type())
+        if class.is_nil() || class.External() { continue }
+        let property = c.userProp(class, name)
+        if !property.is_nil() { return property }
+    }
+    types.VarSymPtr {}
+}
+
+/// `extFuncVar` for a property of a class
+priv fn CheckerPtr.type_to_invoke(c: check.CheckerPtr, property: types.VarSymPtr, member: syntax.MemberPtr, x: syntax.CallPtr) -> (types.Type, bool) needs { rt.Go } {
+    let none = (types.InvalidType, false)
+    let d = if syntax.node(property.Decl()) is .PropDecl(found) { found } else { syntax.PropDeclPtr {} }
+    let has_no_type = !d.is_nil() && d.Type().is_nil()
+    let is_inferred = has_no_type && d.Field().is_nil()
+    if property.InProgress() {
+        // kotlinc doesn't warn within the property's own initializer: `val d = O1.d()`.
+        let is_in_own = c.infers_type_of(property)
+        if is_inferred && d.DelegateOf().is_nil() && !is_in_own { c.set_orderDependent(property) }
+        return none
+    }
+    // The type of the delegate is being inferred: `val enabled by lazy { checker.enabled() }`.
+    if !d.is_nil() && !d.Field().is_nil() && !d.Field().Sym().is_nil() && d.Field().Sym().InProgress() { return none }
+    // A member of the written receiver comes before the property. Inferring its type to find that out could lead back to this call.
+    if has_no_type && !property.Resolved() && syntax.node(member.X()) is .Ident(name) && !name.Implicit() && !name.Name().eq(member.Name()) && c.memberExtFirst(member, x, types.InvalidType) { return none }
+    check.ensureVar(property)
+    if is_inferred && property.RanIntoCycle() { c.set_orderDependent(property) }
+    (property.Type(), property.Type().Flex().IsExtFunc())
+}
+
+/// The type of the innermost implicit receiver's extension property `name` of the program, if that is a function type with a receiver. As in kotlinc, `b.foo()` in `with(a) { }` invokes `a.foo` with `b` for a `val A.foo: B.() -> Unit`.
+priv fn CheckerPtr.implicitExtFuncProp(c: check.CheckerPtr, name: arena.Bytes) -> (types.Type, bool) needs { rt.Go } {
+    let none = (types.InvalidType, false)
+    let values = c.implicitVals()
+    let getters = (arena.Row<types.FunSymPtr> {}).with_all(c.userExtProps().get(name)).with_all(c.pkg().ExtProps().get(name))
+    for i in 0..c.userStars().len() { getters.push_all(c.userStars().at(i).ExtProps().get(name)) }
+    for i in 0..values.len() {
+        let class = c.classOf(values.at(i).t)
+        if !class.is_nil() && !class.External() { getters.push_all(check.memberExtProps(class, name)) }
+    }
+    // The type of one is still being inferred: `Foo::bar` in the getter of `val String.bar` doesn't invoke `this.bar`.
+    if getters.len() == 0 || getters.any_match({ g => g.InProgress() && !g.Resolved() }) { return none }
+    for i in 0..values.len() {
+        let value = values.at(i)
+        let t = if value.sym.is_nil() { value.t } else { c.r#scope().narrowed(value.sym) }
+        let before = c.errs().len()
+        let (found, is_property) = c.extProp(syntax.MemberPtr.new_(syntax.Member { Name: name }), t)
+        c.set_errs(c.errs().sub(0, before))
+        if is_property { return (found, found.Flex().IsExtFunc()) }
+    }
+    none
+}
+
+/// Whether `y.f()`, the call `x` of `member`, passes over a value `f` of the type `t`, a function type with a receiver. It does if that can't take `y` or the arguments and an extension function `f` can: `array.update { }` is `Array<T>.update` beside a parameter `update: Settings.(String) -> Settings`.
+pub fn CheckerPtr.valueGivesWay(c: check.CheckerPtr, member: syntax.MemberPtr, x: syntax.CallPtr, t: types.Type) -> bool needs { rt.Go } {
+    let function = t.Flex().NonNull()
+    if function.Contexts() > 0 || !x.Names().is_nil() { return false }
+    let args = arena.Row.of<syntax.Node>([member.X()]).with_all(x.Args())
+    let ts = c.argTypes(syntax.CallPtr.new_(syntax.Call { Fun: x.Fun(), Args: args }))
+    if ts.at(0).kind == .Invalid { return false }
+    if member.Safe() { ts.set(0, ts.at(0).NonNull()) }
+    if c.may_value_take(function, args, ts) { return false }
+    let extensions = check.calleeFuns(c.extCalleesFor(member.Name(), ts.at(0), x))
+    c.anyMayTake(extensions, x) && c.takeTypes(extensions, x, ts.from(1))
+}
+
+/// Whether a value of the function type `t` may take the receiver and arguments `args`, of the types `ts`
+priv fn CheckerPtr.may_value_take(c: check.CheckerPtr, t: types.Type, args: arena.Row<syntax.Node>, ts: arena.Row<types.Type>) -> bool needs { rt.Go } {
+    // The last one is the result.
+    if args.len() != t.args.Len() - 1 { return false }
+    for i in 0..args.len() {
+        let parameter = t.args.Get(i)
+        // Nothing can be passed to a `Function1<*, *>`.
+        if parameter.variance == .Star || parameter.variance == .Out { return false }
+        let p = parameter.T
+        if syntax.node(args.at(i)) is .Lambda(lambda) {
+            if !c.lambdaFits(lambda, p.Flex()) { return false }
+            continue
+        }
+        if ts.at(i).kind == .Invalid || p.HasParams() || p.HasVars() { continue }
+        let fits = if i == 0 { c.subtype(ts.at(i), p) } else { c.passesFor(args.at(i), ts.at(i), p) }
+        if !fits { return false }
+    }
+    true
+}
+
+/// Whether the call `x` of the value of `property`, which has a function type with a receiver, leaves the receiver out
+fn CheckerPtr.invokedWithImplicit(c: check.CheckerPtr, property: types.VarSymPtr, x: syntax.CallPtr) -> bool needs { rt.Go } {
+    if check.inferring(property) { return false }
+    check.ensureVar(property)
+    let t = property.Type().Flex().NonNull()
+    t.IsExtFunc() && x.Args().len() == t.args.Len() - 2 - t.Contexts()
+}
+
+/// Whether the value `name` in scope is a property at top level, as no local, implicit receiver or class has one
+fn CheckerPtr.topExtFuncVar(c: check.CheckerPtr, name: arena.Bytes) -> bool needs { rt.Go } {
+    let (variable, _) = c.r#scope().find(name)
+    let is_at_top_level = if variable.is_nil() { !c.topVar(name).is_nil() } else { variable.Kind() == .Global }
+    if !is_at_top_level || !c.cls().is_nil() && !c.memberProp(c.cls(), name).is_nil() { return false }
+    for i in 0..c.recvs().len() {
+        let class = c.classOf(c.recvs().at(i).sym.Type())
+        if !class.is_nil() && c.hasProp(class, name) { return false }
+    }
+    true
+}
+
+/// Whether an extension function `name` that may take the call `x` on a receiver of type `t` comes before the value of the top-level property `name`. The functions of a level of scope come before its properties: first the imports by name and the package, then the star imports. Those of the default imports come last.
+fn CheckerPtr.extAtTopVarLevel(c: check.CheckerPtr, name: arena.Bytes, t: types.Type, x: syntax.CallPtr) -> bool needs { rt.Go } {
+    let variable = c.topVar1(name)
+    if variable.is_nil() { return false }
+    let functions = arena.Row.joined<types.FunSymPtr>([c.funImports().get(name), c.userFuns().get(name), c.funsOf(c.pkg(), name)])
+    let is_near = variable == c.userVars().get(name) || variable == c.fileVars().get(name) || variable == c.pkg().Vars().get(name) || variable == c.pkg().PrivateVars().get(name)
+    if !is_near { for i in 0..c.userStars().len() { functions.push_all(c.funsOf(c.userStars().at(i), name)) } }
+    functions.any_match({ f => f.Ext() && c.funVisible(f) && c.recvFits(t, f.Recv()) && c.mayTake(f, x) })
+}
+
+/// Whether `x`, which `y.(x)()` calls, is an unbound reference to an extension function, `A::foo`, or a local with one. As in kotlinc, `y` is then its first argument.
+pub fn CheckerPtr.extRefValue(c: check.CheckerPtr, x: syntax.Node) -> bool needs { rt.Go } {
+    match syntax.node(x) {
+        .Ident(name) => c.extRefLocal(name.Name())
+        .Lambda(reference) => refers_to_extension(reference)
+        _ => false
+    }
+}
+
+/// Whether the local `val` `name` holds an unbound reference to an extension function, which can be called with a receiver too: `null.a()` for `val a = A?::foo`
+pub fn CheckerPtr.extRefLocal(c: check.CheckerPtr, name: arena.Bytes) -> bool needs { rt.Go } {
+    if c.r#scope().is_nil() { return false }
+    let (variable, _, is_local) = c.r#scope().lookup(name)
+    is_local && syntax.node(variable.Decl()) is .VarStmt(d) && !d.Mutable() && d.Type().is_nil() && syntax.node(d.Init()) is .Lambda(reference) && refers_to_extension(reference)
+}
+
+/// Whether `reference`, which is checked, is an unbound reference to an extension function
+priv fn refers_to_extension(reference: syntax.LambdaPtr) -> bool needs { rt.Go } {
+    let r = reference.Ref()
+    if r.is_nil() || r.X().is_nil() && r.Type().is_nil() || !r.Bound().is_nil() { return false }
+    let body = reference.Body()
+    !body.is_nil() && body.Stmts().len() == 1 && syntax.node(body.Stmts().at(0)) is .ExprStmt(statement) && syntax.node(statement.X()) is .Call(call) && !call.Sym().is_nil() && call.Sym().Ext()
+}

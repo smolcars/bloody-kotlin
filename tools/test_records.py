@@ -6,9 +6,9 @@ import tempfile
 import unittest
 from unittest import mock
 
+import ci_store
 import compare_records
 import record_outputs
-from ci_store import newest
 
 # Copies each source to a class, as the compiler or its server. It names the sources, as messages do.
 FAKE = """#!{python}
@@ -160,9 +160,16 @@ class Records(unittest.TestCase):
         def artifact(created, head=1, run=5, expired=False):
             return dict(created_at=created, expired=expired, workflow_run=dict(id=run, repository_id=1, head_repository_id=head))
         mine, fork, old = artifact("2"), artifact("3", head=2), artifact("4", expired=True)
-        self.assertEqual(newest([artifact("1"), mine, fork, old], 7), mine)
-        self.assertEqual(newest([mine, fork], 5), fork)
-        self.assertIsNone(newest([fork], 7))
+        self.assertEqual(ci_store.usable([artifact("1"), mine, fork, old], 7), [mine, artifact("1")])
+        self.assertEqual(ci_store.usable([mine, fork], 5), [fork, mine])
+        self.assertEqual(ci_store.usable([fork], 7), [])
+
+    def test_only_a_run_of_ci_that_passed_counts(self):
+        runs = {1: ("success", "ci.yml"), 2: ("failure", "ci.yml"), 3: (None, "ci.yml"), 4: ("success", "outputs.yml")}
+        with mock.patch.object(ci_store, "api", lambda path: dict(zip(("id", "conclusion", "path"), (int(path[5:]), runs[int(path[5:])][0], ".github/workflows/" + runs[int(path[5:])][1])))):
+            for ids, expected in (([4, 3, 2, 1], 1), ([4, 3, 2], "")):
+                with mock.patch.object(ci_store, "find", return_value=[dict(workflow_run=dict(id=i)) for i in ids]):
+                    self.assertEqual(ci_store.passed("tree"), expected)
 
 
 if __name__ == "__main__":

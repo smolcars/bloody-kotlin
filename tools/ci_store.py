@@ -3,6 +3,7 @@
 
   key FOLDER       print the name of everything that the compiler in this checkout is built from
   get NAME FOLDER  unpack the newest artifact with this name there, or fail if there is none
+  passed NAME      print the number of a run with this artifact in which every job passed, if there is one
 """
 import hashlib
 import json
@@ -22,17 +23,32 @@ def compiler_key(checkout):
     return f"{os.environ['RUNNER_ARCH']}-{hashlib.sha256(record.strip().encode()).hexdigest()}"
 
 
-def newest(artifacts, run):
-    """The newest one that this repository made. A fork's could claim anything, except to its own run."""
-    usable = [a for a in artifacts if not a["expired"] and a["workflow_run"]
+def api(path):
+    return json.loads(subprocess.check_output(["gh", "api", f"repos/{os.environ['GITHUB_REPOSITORY']}/actions/{path}"]))
+
+
+def usable(artifacts, run):
+    """Those that this repository made, newest first. A fork's could claim anything, except to its own run."""
+    found = [a for a in artifacts if not a["expired"] and a["workflow_run"]
               and (a["workflow_run"]["id"] == run or a["workflow_run"]["head_repository_id"] == a["workflow_run"]["repository_id"])]
-    return max(usable, key=lambda a: a["created_at"], default=None)
+    return sorted(found, key=lambda a: a["created_at"], reverse=True)
+
+
+def find(name):
+    return usable(api(f"artifacts?name={name}&per_page=100")["artifacts"], int(os.environ["GITHUB_RUN_ID"]))
+
+
+def passed(name):
+    for artifact in find(name):
+        run = api(f"runs/{artifact['workflow_run']['id']}")
+        if run["conclusion"] == "success" and run["path"].startswith(".github/workflows/ci.yml"):
+            return run["id"]
+    return ""
 
 
 def get(name, folder):
     base = f"repos/{os.environ['GITHUB_REPOSITORY']}/actions/artifacts"
-    found = json.loads(subprocess.check_output(["gh", "api", f"{base}?name={name}&per_page=100"]))["artifacts"]
-    artifact = newest(found, int(os.environ["GITHUB_RUN_ID"]))
+    artifact = next(iter(find(name)), None)
     if artifact is None:
         return False
     with tempfile.TemporaryFile() as file:
@@ -49,5 +65,7 @@ if __name__ == "__main__":
             print(compiler_key(checkout))
         case ["get", name, folder]:
             sys.exit(0 if get(name, Path(folder)) else f"No artifact {name}")
+        case ["passed", name]:
+            print(passed(name))
         case _:
             sys.exit(__doc__)

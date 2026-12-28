@@ -383,6 +383,10 @@ that returns one. None has a fix planned yet.
   doesn't exist.
 - An error that a `@Suppress` in a string template hides, as in
   `"${@Suppress("DSL_SCOPE_VIOLATION") a()}"`.
+- `@Suppress("CONDITION_TYPE_MISMATCH")` and
+  `@Suppress("FIELD_INITIALIZER_TYPE_MISMATCH")` hide nothing. The code with a
+  `String` as a condition, or as an `Int` field, would fail verification. With
+  JetBrains', it throws a `ClassCastException`.
 - `@A l@ val (a, b) = p` for an annotation that expressions can have. JetBrains'
   accepts it, but then nothing can use `a` and `b`.
 

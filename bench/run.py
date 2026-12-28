@@ -222,4 +222,5 @@ def main():
     (OUT / "records.json").write_text(json.dumps(records))
 
 
-main()
+if __name__ == "__main__":
+    main()

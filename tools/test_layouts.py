@@ -64,6 +64,8 @@ class Layouts:
             return REFERENCES[base]
         if kind.startswith("("):
             return self.struct(split(kind[1:-1]), package)
+        if base == "Option":  # an enum, too: a byte that says whether there is a value, and then the value
+            return self.struct(["u8", kind[len("Option<"):-1]], package)
         name = ".".join(f"{package}.{base}".split(".")[-2:])
         if name in self.enums:  # a byte that says which, and then room for the values of each
             size, align = map(max, zip((0, 1), *(self.struct(values, name.split(".")[0]) for values in self.enums[name])))
@@ -165,12 +167,15 @@ class LayoutTest(unittest.TestCase):
                 offsets[package[1], name] = (at, at + size)
         for source in layouts.sources:
             package = re.search(r"^namespace ([\w.]+)", source, re.M)
-            for where, outer, inner in re.findall(r"\b(?:(\w+)\.)?(?:(\w+)\.child\()?(\w+_\w+)\)?\.embedded\(", source):
+            # `parallel.cache` makes a handle of the field that it gets.
+            fields = re.findall(r"\b(?:(\w+)\.)?(?:(\w+)\.child\()?(\w+_\w+)\)?\.embedded\(", source) + re.findall(r"\bparallel\.cache\((?:(\w+)\.)?(?:(\w+)\.child\()?(\w+_\w+)\)?,", source)
+            for where, outer, inner in fields:
                 at = sum(offsets[where or package[1], name][0] for name in (outer, inner) if name)
                 used += 1
                 if at % 8:
                     wrong.append(f"{inner} starts at {at}")
-        self.assertGreater(used, 200)
+        uses = sum(len(re.findall(r"(?<!\bfield)\.embedded\(|\bparallel\.cache\(", source)) for source in layouts.sources)
+        self.assertEqual(used, uses)
         self.assertEqual(sorted(set(wrong)), [])
 
     def test_parts_of_trees(self):

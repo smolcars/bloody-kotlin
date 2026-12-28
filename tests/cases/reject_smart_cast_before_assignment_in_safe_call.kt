@@ -44,4 +44,11 @@ fun afterCondition(first: Node, other: Node, x: Int) { var n = first; if (n.next
     else -> println(n.next.value) } }
 fun deeper(first: Node, other: Node) { var n = first; if (n.next?.next != null && run { n = other; true })
     println(n.next.next.value) }
+fun ownCondition(first: Node, other: Node) { var n = first; if (n.next != null && run { n = other; true })
+    println(n.next.value) }
+fun subject(first: Node, other: Node) { var n = first; when (n.next) { is Node if run { n = other; true } ->
+    println(n.next.value)
+    else -> {} } }
+fun otherwise(first: Node, other: Node) { var n = first; if (n.next == null || run { n = other; false }) return
+    println(n.next.value) }
 fun main() {}

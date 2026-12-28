@@ -1,5 +1,4 @@
 // NAMES:
-// ONLY OURS: Main.kt:8:5: warning: RETURN_VALUE_NOT_USED
 val LIST: List<Int> get() = TODO()
 fun f1(): String = (LIST.
 )

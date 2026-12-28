@@ -285,8 +285,11 @@ pub enum Builtin {{
 BY_HAND = [
     ("compiler/check/callexpr.blood", "priv fn assertion(name: rt.Str) -> Option<u8>", "priv fn assertion(name: rt.Str) -> Option<types.Builtin>"),
     ("compiler/check/arrayfuns.blood", "name: str, builtin: u8,", "name: str, builtin: types.Builtin,"),
-    ("compiler/check/builtinmember.blood", "conversion(name: rt.Str) -> (u8,", "conversion(name: rt.Str) -> (types.Builtin,"),
-    ("compiler/check/builtinmember.blood", "deprecatedConversion(r#from: types.Type, b: u8)", "deprecatedConversion(r#from: types.Type, b: types.Builtin)"),
+    ("compiler/check/builtinmember.blood", "conversion(name: rt.Str) -> Option<(u8,", "conversion(name: rt.Str) -> Option<(types.Builtin,"),
+    ("compiler/check/builtinmember.blood", "struct BuiltIn { builtin: u8,", "struct BuiltIn { builtin: types.Builtin,"),
+    ("compiler/check/inline_functions.blood", "    Builtin(u8)\n", "    Builtin(types.Builtin)\n"),
+    ("compiler/check/inline_functions.blood", "f.set_Builtin(0)", "f.set_Builtin(.None)"),
+    ("compiler/check/builtinmember.blood", "is_deprecated_conversion(typ: types.Type, builtin: u8)", "is_deprecated_conversion(typ: types.Type, builtin: types.Builtin)"),
     ("compiler/types/types.blood", "\n@repr(C)\n@derive(Copy)\npub struct Arg {", ENUMS_OF_SYMBOLS + "\n@repr(C)\n@derive(Copy)\npub struct Arg {"),
     ("compiler/types/types.blood", "impl rt.Key for Type {", """impl rt.Key for Variance {
     @inline(always) fn parts(_k: Self) -> u64 { 1 }

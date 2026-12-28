@@ -6,6 +6,8 @@ open class M : Named() { override fun setName(v: String?) { println("M $v") } }
 class N : M() { override fun getName(): String = ""; override fun setName(v: String?) { println("N $v") } }
 class Own : Self() { override fun getX(): String = "own"; override fun setX(v: Any?): Own { println("Own $v"); return this } }
 class Str : Gen<String>() { override fun getX(): String = "str"; override fun setX(v: String?) { println("Str $v") } }
+class Listed : I, C0()
+class Arrays : ArrayOf() { fun setAll(v: Array<out String>) { println("Arrays " + v.size) } }
 class Many : ListOf() { fun setAll(v: List<String>) { println("Many $v") } }
 fun main() {
     B().x = 2.0; C().x = 2.0; A().x = 2.0
@@ -15,6 +17,8 @@ fun main() {
     // Two overrides, setters that return their class, an interface beside a superclass that inherits the setter, and a generic superclass
     M().name = "h"; N().name = "i"; Self2().x = "j"; Own().x = "k"; Beside().x = 4.0
     Many().all = listOf("n")
+    // A Kotlin class's supertypes in the order in which it lists them, a protected setter beside a public one, and one that an interface has too
+    Listed().x = 6.0; Public().x = 7.0; Both().x = 8.0; Arrays().all = arrayOf("o")
     GenInt().x = 5; GenString().x = "l"; Str().x = "m"
 }
 // FILE: lib/l/A.java
@@ -68,6 +72,27 @@ public interface I { default void setX(Double v) { System.out.println("I"); } }
 // FILE: lib/l/Beside.java
 package l;
 public class Beside extends C1 implements I { }
+// FILE: lib/l/Hidden.java
+package l;
+public class Hidden { public double getX() { return 0; } protected void setX(Double v) { System.out.println("Hidden"); } }
+// FILE: lib/l/Primitive.java
+package l;
+public interface Primitive { default void setX(double v) { System.out.println("Primitive"); } }
+// FILE: lib/l/Public.java
+package l;
+public class Public extends Hidden implements Primitive { }
+// FILE: lib/l/Two.java
+package l;
+public class Two { public double getX() { return 0; } public void setX(Double v) { System.out.println("Two box"); } public void setX(double v) { System.out.println("Two primitive"); } }
+// FILE: lib/l/Two1.java
+package l;
+public class Two1 extends Two { }
+// FILE: lib/l/Both.java
+package l;
+public class Both extends Two1 implements I { }
+// FILE: lib/l/ArrayOf.java
+package l;
+public class ArrayOf { public String[] getAll() { return null; } }
 // FILE: lib/l/ListOf.java
 package l;
 public class ListOf { public java.util.List<String> getAll() { return null; } }

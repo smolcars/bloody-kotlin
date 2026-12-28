@@ -348,6 +348,9 @@ that returns one. None has a fix planned yet.
   JetBrains' compiler refuses as an unsafe call.
 - A private annotation class nested in a class of the program can be used as an
   annotation outside it. One at the top level can't be used in other files.
+- A literal that rules out a generic function isn't seen when functions are compared.
+  `"".z(1, 'c')` for a `fun <T : Comparable<T>> String.z(a: T, b: T)` and a
+  `fun String.z(a: Any, b: Any)` is refused. JetBrains' compiler calls the second one.
 - `@Suppress` on a statement or an expression also hides what follows it on its
   last line: the second error in `@Suppress("DSL_SCOPE_VIOLATION") a(); a()`.
   Parameters and declarations without braces are the same. The syntax tree

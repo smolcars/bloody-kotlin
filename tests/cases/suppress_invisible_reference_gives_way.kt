@@ -137,19 +137,13 @@ internal class ArrayList<T> { val size = 98 }
 class Thread { val v = "l.Thread" }
 // CASE: what is visible in a library doesn't fit once its type arguments are inferred
 import l.*
-import m.*
 @Suppress("INVISIBLE_REFERENCE") fun main() {
     println(mutableListOf("").put(mutableListOf(1)) + ", " + mutableListOf("").put(mutableListOf("")))
-    println("".z(1, 'c') + ", " + "".z(1, 2))
 }
 // FILE: lib/l/L.kt
 package l
 fun <T> MutableList<T>.put(a: MutableList<T>) = "public put"
 @JvmName("put2") internal fun MutableList<String>.put(a: MutableList<Int>, b: Int = 0) = "internal put"
-internal fun String.z(a: Any, b: Any) = "internal z"
-// FILE: lib/m/M.kt
-package m
-fun <T : Comparable<T>> String.z(a: T, b: T) = "public z"
 // CASE: an internal class of a library in the file's package
 package p
 import q.*

@@ -123,7 +123,7 @@ are left to them:
   choose another function there: `unit { a(id(orNull(-3) ?: 0)) }`, for a `unit(f: () -> Unit)`,
   calls an `a(Any)` where K2 calls an `a(Long)`
 - calls with type arguments, context arguments, `@NoInfer` or an argument that turns into a
-  functional interface or a suspend function
+  functional interface or a suspend function, or may for one of several overloads
 - a reified parameter that would be an intersection, which can be an error
 - calls whose solution mentions a captured type, and calls of a function with an `@Exact`
   parameter or receiver
@@ -278,6 +278,9 @@ program shows the cause.
 | 1 or 4 | `with(o) { c.with(other) }` for an `o: Over<*>` |
 | 2 | `return (when (d) { true -> 1u!!; false -> null.orSo(ub) })!!` for an `Any?`, and `typed(same(1u, -(-(127))))` in such a tree: a branch ends in a generic call where a type is expected |
 | 2 | `l == (maybe(1) ?: 2)` for a `Long` and a `fun <T> maybe(x: T): T?`: refused here, as the right side is an `Int` |
+| 2 | `"s" % 3`, `true + id(3)` and `'c' * id(3)` with extension operators that take a `Long` and an `Any`: the `Any` one is called here. kotlinc calls the `Long` one |
+| 2 | `append(null)` on a `StringBuilder`, and `m.xy(3)` for a `Base.xy(Long)` and a `Derived.xy(Any)`: accepted here, ambiguous in kotlinc |
+| 2 | `pick(mapOf(1L to "s"), if (c) listOf(1) else emptyList())` with a `pick(Map<K, String>, K)` and one of a `List<K>`: ambiguous in kotlinc. The code generation refuses it here, without that error |
 | 2 | `two(1u + 1u, 3)` for a `two(a: T, b: T)`: accepted here |
 | 7 | `second(box, if (on) maybe(1) ?: 2 else 3L)` for a `second(Box<T>, V)` and a `Box<*>`: the `1` is an `Int` here and a `Long` in kotlinc. The captured type leaves the call to the older rules |
 | 7 | A warning about `val m: Map<Int, Any> = WeakHashMap()` calls the key an `Int`, and kotlinc an `Int?` |

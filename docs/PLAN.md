@@ -310,9 +310,6 @@ that returns one. None has a fix planned yet.
 - In Gradle builds, common code that uses something of the platform. The hook in
   `tools/apps/` doesn't pass the fragments of a multiplatform module on, so the
   common code isn't checked on its own.
-- An inner class of a generic class, where Java names it after a Kotlin class
-  (`KSub.Inner`) or names an inner class of a Kotlin one with a dot (`Mid.Deep`).
-  Ours takes it as raw, so `put(1)` is accepted where only a `String` is.
 - `Inner` in a Java class that extends a Kotlin `KBase`, where the superclass of
   `KBase` is an alias of `Outer<String>`. Inside a class that extends
   `Outer<Integer>`, ours takes it as `Outer<Integer>.Inner`, so `val n: Int =
@@ -324,6 +321,13 @@ that returns one. None has a fix planned yet.
   classes, makes the compiler run out of memory when Kotlin calls one of its
   methods. JetBrains' crashes as well, but only on the call: a type `A` or `A()`
   compiles.
+- Two library classes that extend each other, `X<T> extends Y<T>` and `Y<T>
+  extends X<T>`, and a Java class that extends one of them: the compiler never
+  ends. JetBrains' compiles it. javac can't write such classes in one run. The
+  same with a Java source `B` that extends a library's `C`, which extends `B`.
+- `KG<Long>.KIn.Inner` in a Java source, for a Kotlin `inner class KIn :
+  Outer<T>()` in `KG<T>`: ours doesn't find the type, so any use of it is
+  accepted.
 
 **Different messages**
 
@@ -345,9 +349,12 @@ that returns one. None has a fix planned yet.
 **Refused, but valid**
 
 - `J.get()!!` at the end of a branch whose value isn't used.
+- `S().N<Byte>()` for an inner class `N<U>` of a Java class: ours drops the type
+  argument, so `first()` is an `Any!` and not a `String!`.
+- `Mark`, an inner class that a Java class inherits from a Kotlin `inner class
+  KSC : KeyCursor()`: "cannot access class 'Mark'".
 - A `String` from `Inner` in a Java source whose class extends `Outer<String>`,
-  where `Outer` is a library's class or the source names `Inner` in a static
-  class: ours takes it as raw.
+  where the source names `Inner` in a static class: ours takes it as raw.
 - A Java field of type `T.Inner` for a `T extends Outer<String>`: ours takes it
   as `T`.
 - `run { if (c) J.get() else throw e }`, also with a generic Kotlin function.

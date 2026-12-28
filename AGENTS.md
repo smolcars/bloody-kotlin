@@ -46,7 +46,7 @@ when the user approves each one.
 - Verify tools are present and inspect skips. Compare individual test
   outcomes, including subtests. For Blood changes run `blood test`, then
   `blood check`, `blood lint` and a build of affected binaries.
-- Use `proof build`, `tools/compare_cases.py`,
+- Use `proof build`, `proof compare-cases`,
   `tools/compare_kotlin.py`, `tools/compare_outputs.py` and `proof check-server` directly instead of raw `blood build` or ad-hoc
   wrappers: they already build incrementally, cache JetBrains outputs, run
   in parallel and reuse `-serve` where supported.

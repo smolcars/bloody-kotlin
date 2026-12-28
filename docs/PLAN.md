@@ -291,6 +291,14 @@ that returns one. None has a fix planned yet.
   where JetBrains' has the caller's type, if `T` isn't `reified` and the object has
   another class in its code. So does a `reified` one that is passed on through three
   modules, or in a lambda with a class of its own. Only reflection sees it.
+- Some class files for copied code differ from JetBrains' where only reflection
+  and debuggers look. An omitted lambda argument of a library's inline function
+  uses the library's class, where JetBrains' inlines it. `itemsIndexed` without a
+  key makes four classes instead of three. The copy of `map`'s collector has a
+  `Signature` on `emit`. A copy in a property's initializer is named
+  `X$prop$$inlined$map$1` and not `X$special$$inlined$map$1`. In a lambda,
+  `EnclosingMethod` names the lambda's method and not the one around it. Copies
+  of suspend lambdas have no `v = 2` in `@DebugMetadata`.
 - The other way around, an object has the caller's type for a `reified` `T` that
   only its members' signatures name, or that is really the `T` of the class
   around the inline function, where JetBrains' keeps `T`.

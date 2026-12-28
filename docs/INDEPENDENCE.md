@@ -115,6 +115,7 @@ blood test
 blood check
 python3 -m unittest discover -s tools
 python3 -m unittest discover -s tools/apps
+(cd tools/proof && blood check && blood test)
 python3 tools/build_blood.py
 python3 tools/compare_cases.py
 python3 tools/compare_programs.py
@@ -146,6 +147,7 @@ make one. The same works for any two commits that are on GitHub:
 gh workflow run outputs.yml -f old=main -f new=BRANCH
 ```
 
+The report comes from `proof compare-records OLD NEW`, one of the [tools in Blood](#tools-in-blood).
 A record is kept for 14 days under the name of the compiler's sources, so a
 commit is only built and run once.
 
@@ -189,3 +191,27 @@ the modules that a run of the apps recorded, too.
 ```sh
 python3 tools/compare_outputs.py OLD NEW --kotlin "${KOTLIN_SOURCE:?}"
 ```
+
+## Tools in Blood
+
+The tools that check the compiler move from Python to one Blood program,
+[tools/proof](../tools/proof). It's a package of its own, outside the
+workspace, so a changed tool doesn't rebuild the compiler or end up in its CLI.
+Build it and list its tools with
+
+```sh
+(cd tools/proof && blood build -o "${BLOODY_KOTLIN_WORK:?}/bin/proof")
+"$BLOODY_KOTLIN_WORK/bin/proof"
+```
+
+CI builds it once for each version of its sources, with the action
+[tools](../.github/actions/tools/action.yml), which puts `proof` on the path.
+
+- Each tool is a file and namespace of its own with `pub fn main_(args: Vec<str>) -> u8`
+  and a line in [main.blood](../tools/proof/main.blood). It reads its arguments with `cli.parse`.
+- Its tests are in a file `..._tests.blood` beside it. What several tools need goes into a small
+  package beside them, as [lines](../tools/proof/lines.blood) and [differences](../tools/proof/differences.blood).
+- It uses `std` where it can. Another of Blood's packages has to be downloaded for each build, so add one
+  only for something that is worth it.
+- It replaces a tool in Python only when both gave the same results for the same real inputs, also
+  for those that have to fail. The pull request that adds it removes the Python file and its tests.

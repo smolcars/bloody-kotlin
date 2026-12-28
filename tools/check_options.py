@@ -274,7 +274,7 @@ def modules(o, library):
     path = os.pathsep.join((library, *libraries))
     names = o.folder('import a.hello\nimport b.world\n\nfun main() {\n    println(hello() + " " + world() + l.same())\n}\n')
     o.says("program", o.run("-cp", path, "-d", "out", *names), 0)
-    done = subprocess.run(["java", "-cp", os.pathsep.join(("out", path)), "AKt"], cwd=o.dir, capture_output=True, text=True)
+    done = subprocess.run(["java", "-cp", os.pathsep.join(("out", path)), "AKt"], cwd=o.dir, capture_output=True, text=True, timeout=60)
     o.same("what the program prints", (done.returncode, done.stdout), (0, "hello world1\n"))
 
 

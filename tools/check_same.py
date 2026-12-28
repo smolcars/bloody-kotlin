@@ -126,8 +126,8 @@ class Same:
             (folder / name).write_text(text)
         return [str(folder / name) for name in files]
 
-    def alone(self, arguments, out):
-        done = subprocess.run([self.compiler, "-d", str(out), *arguments], cwd=self.root, capture_output=True, text=True, timeout=120)
+    def alone(self, arguments, out, limit=120):
+        done = subprocess.run([self.compiler, "-d", str(out), *arguments], cwd=self.root, capture_output=True, text=True, timeout=limit)
         return done.returncode, done.stdout + done.stderr, content(out)
 
     def served(self, server, arguments, out):
@@ -182,7 +182,7 @@ def failures(s):
     s.answer("the sound files", want, "")
     errors = [f"{path}: code generation failed: no descriptor for type <error>" for path, right in zip(paths, sound) if not right]
     for jobs in range(1, 9):
-        code, output, written = s.alone([*options, "-j", str(jobs), *paths], s.folder())
+        code, output, written = s.alone([*options, "-j", str(jobs), *paths], s.folder(), limit=20)
         s.check(f"with {jobs} workers the errors are {output!r}", code == 1 and output.splitlines() == errors)
         for file, data in want[2].items():
             s.check(f"with {jobs} workers {file} is different", not file.endswith(".class") or written.get(file) == data)
@@ -192,7 +192,7 @@ def failures(s):
         "Large.kt": f'inline fun large(x: Int, f: (Int) -> String) {{\n    println(object {{ override fun toString() = "o" }})\n{calls}}}\n',
         **{f"Small{n}.kt": f'inline fun small{n}(crossinline f: () -> Int) = object {{ override fun toString() = "s" + f() }}\n'
                            f"fun use{n}() {{ println(small{n} {{ {n} }}) }}\n" for n in range(12)}})
-    code, output, _ = s.alone(["-cp", s.library, "-j", "4", large, *small], s.folder())
+    code, output, _ = s.alone(["-cp", s.library, "-j", "4", large, *small], s.folder(), limit=20)
     s.check(f"a method that is too large gives {output[:200]!r}", code == 1 and output.count("\n") == 1 and "LargeKt.large: method too large" in output)
 
 

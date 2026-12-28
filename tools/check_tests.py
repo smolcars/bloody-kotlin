@@ -1,23 +1,36 @@
 #!/usr/bin/env python3
-"""Fail when a package test of COMMIT is gone, or skipped now, unless removed.tsv names it.
+"""Fail when a test of COMMIT is gone, or skipped now, unless removed.tsv names it.
 
 compare_packages.py sees that the tests and their list agree. This sees that a test doesn't leave both
 without notice, as in a merge that went wrong. A line `package<TAB>test` in tests/baseline/removed.tsv
-stands for the test and its subtests.
+stands for the test and its subtests. The programs in FOLDERS are tests too, as `tests/cases<TAB>name`.
 """
+from pathlib import PurePosixPath
 import subprocess
 import sys
 
-from apps.artifacts import ROOT
+from apps.artifacts import ROOT, git
 from compare_packages import package_results
 
 LISTS = ("tests/baseline/packages.tsv", "tests/baseline/interop.tsv")
+# Each file or folder in one of these is a program, or belongs to the one that has its name.
+FOLDERS = ("tests/cases", "tests/fixtures/checks", "tests/fixtures/testdata/*")
 REMOVED = ROOT / "tests/baseline/removed.tsv"
 
 
 def expected(texts):
     return {(package, case): status for text in texts for package, results in package_results(text.splitlines()).items()
             for case, status in results.items()}
+
+
+def programs(files):
+    """The programs that files belong to, as tests that pass."""
+    found = {}
+    for file in map(PurePosixPath, files):
+        for path in (file, *file.parents):
+            if any(path.parent.match(folder) and len(path.parts) == folder.count("/") + 2 for folder in FOLDERS):
+                found[str(path.parent), path.stem] = "pass"
+    return found
 
 
 def lost(before, now, removed):
@@ -30,7 +43,9 @@ def lost(before, now, removed):
 
 def main(commit):
     before = expected(subprocess.check_output(["git", "show", f"{commit}:{name}"], cwd=ROOT, text=True) for name in LISTS)
+    before.update(programs(git(ROOT, "ls-tree", "-r", "--name-only", commit, "tests").splitlines()))
     now = expected((ROOT / name).read_text() for name in LISTS)
+    now.update(programs(git(ROOT, "ls-files", "tests").splitlines()))
     removed = {tuple(line.split("\t")) for line in REMOVED.read_text().splitlines()}
     missing = lost(before, now, removed)
     print(f"{len(now)} tests, {len(now.keys() - before.keys())} of them new. {len(lost(before, now, set()))} are gone or skipped now, {len(missing)} without notice.")

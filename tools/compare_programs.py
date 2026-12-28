@@ -187,6 +187,7 @@ SHAPES = {
     "casts": Shape("checks/classes/casts.kt", shapes.instructions(shapes.cast), least=4),
     "casts/of_supertypes": Shape("checks/classes/supertypes/app", shapes.instructions(shapes.cast), least=4, library="checks/classes/supertypes/lib"),
     "metadata": Shape("testdata/metadata", shapes.metadata, known="metadata", least=60),
+    "metadata/suspend": Shape("testdata/run/stdlibSuspend.kt", shapes.metadata, only="StdlibSuspendKt", least=20),
     "metadata/common": Shape("testdata/metadata-common", shapes.metadata, ("-Xmulti-platform", "-Xcommon-sources=common.kt"), known="metadata", least=8),
     "companion": Shape("checks/classes/companion.kt", shapes.instructions(shapes.own_use), least=4),
 }

@@ -93,7 +93,7 @@ each part has one owner:
 | Syntax tree: `syntax`, `psi`, `lower` | 28,000 | After the switch to one parser |
 | Checks of declarations in `check` | 47,000 | After the open fixes |
 | Inference and calls in `check` | most of the rest | After the switch of literals and branches |
-| Code generation: `inline`, `codegen` | 55,000 | After the open fixes |
+| Code generation: `inline`, `codegen` | 55,000 | Now, in five parts. The [Kotlin metadata](../compiler/codegen/metadata.blood) of classes is done. |
 
 Speed and memory have no limits per change until then, except that nothing may
 get about twice as slow, run out of memory or get slow with the size of the

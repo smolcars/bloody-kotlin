@@ -1,0 +1,354 @@
+/// Reads the classes that get factories from Metro's plugin, and adds what it writes to the plan.
+namespace check
+
+/// Plans what is added to the classes, the graphs, and the calls.
+fn Metro.run(mut m: Metro) needs { rt.Go } {
+    let metadata: Map<str, plugins.metro.Metadata> = Map.new()
+    let classes = m.source_classes()
+    for (c, d) in classes {
+        m.add_contributions(c, d, mut metadata)
+        m.check_member_injections(c, d)
+        m.check_derived_bindings(c, d)
+        m.check_anvil(c, d)
+        m.add_factories(c, d, mut metadata)
+    }
+    for (c, d) in classes { if plugins.metro.has_role(m.annotations_of(d.Sym()), .Graph) { m.plan_graph(c, d) } }
+    for i in 0..m.checkers.len() { m.plan_graph_calls(m.checkers[i]) }
+    if !m.options.generate_factories { return }
+    let data = rt.Map.make<rt.Str, rt.Slice<u8>>(0)
+    metadata.for_each({ name, of_class => data.set(rt.Str.of(name), rt.slice_of(of_class.encode())) })
+    m.plan.set_pluginData(data)
+}
+
+/// The program's classes that have a name in other code.
+fn Metro.source_classes(m: Metro) -> Vec<(check.CheckerPtr, syntax.ClassDeclPtr)> needs { rt.Go } {
+    let found: Vec<(check.CheckerPtr, syntax.ClassDeclPtr)> = []
+    for c in m.checkers {
+        for j in 0i64..c.classes().len() {
+            let d = c.classes().at(j)
+            if !d.Sym().is_nil() && !d.Sym().Local() && !d.Sym().Anonymous() { found.push((c, d)) }
+        }
+    }
+    found
+}
+
+priv fn Metro.add_factories(mut m: Metro, c: check.CheckerPtr, d: syntax.ClassDeclPtr, mut metadata: Map<str, plugins.metro.Metadata>) needs { rt.Go } {
+    let class = d.Sym()
+    let additions = plugins.metro.Additions {}
+    let name = class.Name().to_str()
+    if !m.options.generate_factories {
+        // Other modules can't set such a property, so it gets an injector even without the option.
+        if !m.has_hidden_injected_property(c, d) { return }
+        additions.add_injector(m.metro_class(c, d))
+        m.keep_additions(class.Name(), additions)
+        return
+    }
+    if class.Private() || class.Inner() || (!class.Outer().is_nil() && class.Outer().Local()) { return }
+    additions.add_class(m.metro_class(c, d))
+    let container = m.container_of(class)
+    if !container.is_nil() { m.add_providers(d, mut additions) }
+    m.add_contributed_interfaces(class, mut additions)
+    m.keep_additions(class.Name(), additions)
+    if container.is_nil() && !additions.has_factory && additions.injects is .None { return }
+    let own = metadata.lookup(name) ?? plugins.metro.Metadata {}
+    own.has_factory = additions.has_factory
+    own.injects = additions.injects.clone()
+    if !container.is_nil() {
+        own.is_container = true
+        for provider in additions.providers { own.providers.push(provider.clone()) }
+    }
+    let _ = metadata.insert(name, own)
+    if container.is_nil() || container == class { return }
+    // The class of a companion object has its providers too.
+    let outer = metadata.lookup(container.Name().to_str()) ?? plugins.metro.Metadata {}
+    outer.is_container = true
+    for provider in additions.providers { outer.providers.push(provider.clone()) }
+    let _ = metadata.insert(container.Name().to_str(), outer)
+}
+
+priv fn Metro.keep_additions(mut m: Metro, class: rt.Str, additions: plugins.metro.Additions) needs { rt.Go } {
+    for source in additions.members { m.add_member(class, source) }
+    if additions.defaults.is_empty() { return }
+    if m.plan.factoryDefaults().is_nil() { m.plan.set_factoryDefaults(rt.Map.make<rt.Str, rt.Slice<check.MDefaultSite>>(0)) }
+    let sites = rt.Slice<check.MDefaultSite> {}
+    for site in additions.defaults {
+        let kept = check.MDefaultSite { ph: rt.Str.of(site.placeholder), idx: site.parameter.to_i64() }
+        match site.of {
+            .PrimaryConstructor => { kept.kind = 'p' }
+            .SecondaryConstructor { index } => {
+                kept.kind = 's'
+                kept.n = index.to_i64()
+            }
+            .Function { name, count } => {
+                kept.kind = 'f'
+                kept.name = rt.Str.of(name)
+                kept.n = count.to_i64()
+            }
+        }
+        sites = sites.push(kept)
+    }
+    m.plan.factoryDefaults().set(class, sites)
+}
+
+priv fn Metro.has_hidden_injected_property(mut m: Metro, c: check.CheckerPtr, d: syntax.ClassDeclPtr) -> bool needs { rt.Go } {
+    for i in 0i64..d.Members().len() {
+        let .PropDecl(p) = syntax.node(d.Members().at(i)) else { continue }
+        if p.Sym().is_nil() { continue }
+        let is_hidden = p.Sym().Private() || p.Visibility() == syntax.Protected || p.Visibility() == syntax.Internal
+        if is_hidden && plugins.metro.has_role(m.of_source(c, p.Annotations(), d.Sym()), .Inject) { return true }
+    }
+    false
+}
+
+priv fn Metro.metro_class(mut m: Metro, c: check.CheckerPtr, d: syntax.ClassDeclPtr) -> plugins.metro.Class needs { rt.Go } {
+    let class = d.Sym()
+    plugins.metro.Class {
+        name: metro_name(class)
+        generics: metro_generics(class)
+        is_interface_or_object: class.Interface() || class.Object()
+        is_abstract: class.Abstract()
+        constructor: m.injected_constructor(d)
+        members: m.injected_members(c, d)
+        supers: m.injecting_supers(class)
+    }
+}
+
+/// The type parameters as they are declared and as arguments, if they can be written.
+priv fn metro_generics(class: types.ClassSymPtr) -> Option<(str, str)> needs { rt.Go } {
+    let declared = type_params_source(class.TypeParams()) ?? { return .None }
+    let names: Vec<str> = []
+    for i in 0i64..class.TypeParams().len() { names.push(class.TypeParams().at(i).Name().to_str()) }
+    let arguments = if names.is_empty() { "" } else { "<${std.text.join(names, ", ")}>" }
+    .Some((declared, arguments))
+}
+
+priv fn Metro.injected_constructor(mut m: Metro, d: syntax.ClassDeclPtr) -> Option<plugins.metro.Constructor> needs { rt.Go } {
+    let class = d.Sym()
+    let injected = m.injected_constructor_of(class) ?? { return .None }
+    let constructor = injected.symbol
+    if constructor.is_nil() || injected.is_assisted || constructor.Private() { return .None }
+    let defaults: Vec<syntax.Node> = []
+    let of: plugins.metro.Origin = .PrimaryConstructor
+    if d.HasPrimary() && constructor == class.Ctor() {
+        for i in 0i64..d.CtorParams().len() { defaults.push(d.CtorParams().at(i).Default()) }
+    } else {
+        let index = 0u64
+        for i in 0i64..d.Members().len() {
+            let .SecondaryCtor(secondary) = syntax.node(d.Members().at(i)) else { continue }
+            if secondary.Sym() == constructor {
+                of = .SecondaryConstructor { index }
+                defaults = defaults_of(secondary.Params())
+            }
+            index += 1
+        }
+    }
+    .Some(plugins.metro.Constructor { of, parameters: m.wanted_parameters(m.params_of(constructor, injected.annotations), defaults) })
+}
+
+priv fn defaults_of(params: rt.Slice<syntax.ParamPtr>) -> Vec<syntax.Node> needs { rt.Go } {
+    let defaults: Vec<syntax.Node> = []
+    for i in 0i64..params.len() { defaults.push(params.at(i).Default()) }
+    defaults
+}
+
+/// The members of its own that are injected after the constructor. None if one can't be set from elsewhere.
+priv fn Metro.injected_members(mut m: Metro, c: check.CheckerPtr, d: syntax.ClassDeclPtr) -> Option<Vec<plugins.metro.Member>> needs { rt.Go } {
+    let class = d.Sym()
+    let found: Vec<plugins.metro.Member> = []
+    for i in 0i64..d.Members().len() {
+        match syntax.node(d.Members().at(i)) {
+            .PropDecl(p) => {
+                let annotations = m.of_source(c, without_accessors(p.Annotations()), class)
+                if !plugins.metro.has_role(annotations, .Inject) { continue }
+                if p.Sym().is_nil() { return .None }
+                let value = m.param(p.Name(), p.Sym().Type(), p.Sym().Type())
+                value.annotations = annotations
+                found.push(plugins.metro.Member { name: p.Name().to_str(), is_property: true, parameters: [m.wanted(value, syntax.Node {})] })
+            }
+            .FunDecl(f) => {
+                if !plugins.metro.has_role(m.of_source(c, without_accessors(f.Annotations()), class), .Inject) { continue }
+                if f.Sym().is_nil() || f.Sym().Private() || f.TypeParams().len() > 0 { return .None }
+                let annotations: Vec<Vec<plugins.metro.Annotation>> = []
+                for j in 0i64..f.Params().len() { annotations.push(m.of_source(c, f.Params().at(j).Annotations(), class)) }
+                found.push(plugins.metro.Member { name: f.Name().to_str(), is_property: false, parameters: m.wanted_parameters(m.params_of(f.Sym(), annotations), []) })
+            }
+            _ => ()
+        }
+    }
+    .Some(found)
+}
+
+/// Without the annotations that the source gives to a getter or a setter.
+fn without_accessors(annotations: rt.Slice<syntax.Annotation>) -> rt.Slice<syntax.Annotation> needs { rt.Go } {
+    annotations.duplicate().remove_matching({ a => a.Accessor })
+}
+
+priv fn Metro.injecting_supers(mut m: Metro, class: types.ClassSymPtr) -> Vec<plugins.metro.Super> needs { rt.Go } {
+    let found: Vec<plugins.metro.Super> = []
+    let s = class.Super()
+    while !s.is_nil() && !s.Name().is("java/lang/Object") {
+        if m.injects_members(s) {
+            let members: Option<Vec<plugins.metro.Member>> = .None
+            if m.checker_of.lookup(s.h) is .Some(c) && check.isSource(s) && s.TypeParams().len() == 0 && syntax.node(s.Decl()) is .ClassDecl(d) { members = m.injected_members(c, d) }
+            found.push(plugins.metro.Super { name: metro_name(s), members })
+        }
+        s = s.Super()
+    }
+    found
+}
+
+/// Whether the class declares members that are injected.
+fn Metro.injects_members(mut m: Metro, class: types.ClassSymPtr) -> bool needs { rt.Go } {
+    if check.isSource(class) && syntax.node(class.Decl()) is .ClassDecl(d) {
+        let .Some(c) = m.checker_of.lookup(class.h) else { return false }
+        for i in 0i64..d.Members().len() {
+            let annotations = match syntax.node(d.Members().at(i)) {
+                .PropDecl(p) => p.Annotations()
+                .FunDecl(f) => f.Annotations()
+                _ => continue
+            }
+            if plugins.metro.has_role(m.of_source(c, annotations, class), .Inject) { return true }
+        }
+        return false
+    }
+    let file = m.class_file(class.Name().to_str())
+    if file.is_nil() { return false }
+    for i in 0i64..file.Fields().len() {
+        if plugins.metro.has_role(m.of_file(file.Fields().at(i).Annots), .Inject) { return true }
+    }
+    for i in 0i64..file.Methods().len() {
+        let method = file.Methods().at(i)
+        if !method.Name.is("<init>") && plugins.metro.has_role(m.of_file(method.Annots), .Inject) { return true }
+    }
+    false
+}
+
+/// The parameters of a function with the annotations that each has.
+priv fn Metro.params_of(mut m: Metro, f: types.FunSymPtr, annotations: [Vec<plugins.metro.Annotation>]) -> Vec<plugins.metro.graph.Param> needs { rt.Go } {
+    let found: Vec<plugins.metro.graph.Param> = []
+    for i in 0i64..f.Params().len() {
+        let p = m.param(f.Params().at(i).Name(), f.Params().at(i).Type(), f.Params().at(i).Type())
+        if i.to_u64() < annotations.len() { p.annotations = annotations[i.to_u64()].clone() }
+        found.push(p)
+    }
+    found
+}
+
+priv fn Metro.wanted_parameters(mut m: Metro, params: [plugins.metro.graph.Param], defaults: [syntax.Node]) -> Vec<plugins.metro.Wanted> needs { rt.Go } {
+    let found: Vec<plugins.metro.Wanted> = []
+    for i in 0..params.len() { found.push(m.wanted(params[i], if i < defaults.len() { defaults[i] } else { syntax.Node {} })) }
+    found
+}
+
+priv fn Metro.wanted(mut m: Metro, param: plugins.metro.graph.Param, default: syntax.Node) -> plugins.metro.Wanted needs { rt.Go } {
+    let wrappers: Vec<plugins.metro.Wrapper> = []
+    let value = param.ty
+    while m.planner.facts.ty(value).wraps is .Some(wraps) {
+        wrappers.push(match wraps {
+            .Function => .Function
+            .Provider => .Provider
+            .Lazy => .Lazy
+            .Foreign { .. } => .Foreign
+        })
+        let arguments = types.ArgsPtr.List(m.type_of(value).A)
+        value = m.type_number(arguments.at(arguments.len() - 1).T)
+    }
+    plugins.metro.Wanted {
+        name: param.name.clone()
+        ty: m.planner.facts.ty(param.ty).source
+        wrappers
+        value_type: m.planner.facts.ty(value).source
+        qualifier: if plugins.metro.qualifier(param.annotations) is .Some(a) { written(a) } else { .Some("") }
+        default_uses: if default.is_nil() { .None } else { .Some(names_in(default)) }
+    }
+}
+
+/// The annotation in Kotlin, if it can be written.
+priv fn written(a: plugins.metro.Annotation) -> Option<str> { .Some(a.write() catch { plugins.metro.Unwritten { .. } => return .None }) }
+
+priv fn names_in(code: syntax.Node) -> Vec<str> needs { rt.Go } {
+    let names: Vec<str> = []
+    syntax.Inspect(code, { n =>
+        if syntax.node(n) is .Ident(id) { names.push(id.Name().to_str()) }
+        true
+    })
+    names
+}
+
+/// The class whose metadata names what the class provides: itself, or the one of a companion
+/// object. nil if graphs don't read it from there.
+priv fn Metro.container_of(mut m: Metro, class: types.ClassSymPtr) -> types.ClassSymPtr needs { rt.Go } {
+    let outer = class.CompanionOf()
+    let container = if !outer.is_nil() && m.is_metro_container(outer) { outer } else if m.is_metro_container(class) { class } else { types.ClassSymPtr {} }
+    if !container.is_nil() && container.TypeParams().len() > 0 { types.ClassSymPtr {} } else { container }
+}
+
+priv fn Metro.is_metro_container(mut m: Metro, class: types.ClassSymPtr) -> bool needs { rt.Go } {
+    let annotations = m.annotations_of(class)
+    plugins.metro.has_role(annotations, .BindingContainer) || plugins.metro.has_class(annotations, plugins.metro.CONTRIBUTES_TO)
+}
+
+priv fn Metro.add_providers(mut m: Metro, d: syntax.ClassDeclPtr, mut additions: plugins.metro.Additions) needs { rt.Go } {
+    let class = d.Sym()
+    let container = plugins.metro.Container {
+        name: metro_name(class)
+        id: class.Name().to_str().replace("$$", ".")
+        is_object: class.Object()
+        companion_of: if class.CompanionOf().is_nil() { .None } else { .Some(metro_name(class.CompanionOf())) }
+    }
+    for member in m.declared_members(class, rt.Map<types.TypeParamSymPtr, types.Arg> {}) {
+        if !plugins.metro.has_role(member.annotations, .Provides) || member.is_abstract || member.receiver.is_some() || !member.type_params.is_empty() || member.is_suspend { continue }
+        additions.add_provider(container, plugins.metro.Provides {
+            name: member.name.clone()
+            is_property: member.is_property
+            is_static: member.is_static
+            parameters: m.wanted_parameters(member.params, m.defaults_of_member(d, member))
+            returns: m.planner.facts.ty(member.ty).source
+            annotations: binding_annotations(member.annotations)
+        })
+    }
+}
+
+/// The annotations that say what is bound and how, if they can be written.
+priv fn binding_annotations(annotations: [plugins.metro.Annotation]) -> Option<Vec<str>> {
+    let found: Vec<str> = []
+    for a in annotations {
+        let is_read = a.kind.is_qualifier || a.kind.is_scope || a.kind.is_map_key || plugins.metro.is_into_collection([a.clone()])
+        if is_read { found.push(written(a) ?? { return .None }) }
+    }
+    .Some(found)
+}
+
+/// The default values that the class declares for the parameters of a function.
+priv fn Metro.defaults_of_member(mut m: Metro, d: syntax.ClassDeclPtr, member: plugins.metro.graph.Member) -> Vec<syntax.Node> needs { rt.Go } {
+    if member.is_property || member.params.is_empty() { return [] }
+    let declared: Vec<syntax.Node> = []
+    for i in 0i64..d.Members().len() { declared.push(d.Members().at(i)) }
+    let blocks = check.companionBlocks(d)
+    for i in 0i64..blocks.len() { check.blockMembers(blocks.at(i), { node => declared.push(node) }) }
+    for node in declared {
+        if syntax.node(node) is .FunDecl(f) && !f.Sym().is_nil() && m.is_declaration(f.Sym(), member) { return defaults_of(f.Params()) }
+    }
+    []
+}
+
+/// Whether the function has the member's name, receiver and parameters, of which overloads don't have the same.
+priv fn Metro.is_declaration(mut m: Metro, f: types.FunSymPtr, member: plugins.metro.graph.Member) -> bool needs { rt.Go } {
+    if f.Name().to_str() != member.name || f.Params().len().to_u64() != member.params.len() || f.CompanionBlock() != member.is_static { return false }
+    let receiver = if f.Ext() { m.type_number(f.Recv()) } else { plugins.metro.graph.NO_TYPE }
+    if f.Ext() != (member.receiver is .Some(_)) || (member.receiver is .Some(of) && of.ty != receiver) { return false }
+    for i in 0..member.params.len() { if m.type_number(f.Params().at(i.to_i64()).Type()) != member.params[i].ty { return false } }
+    true
+}
+
+/// Adds an interface for each scope that an interface contributes to. A graph of another module
+/// has what the interface provides only through it.
+priv fn Metro.add_contributed_interfaces(mut m: Metro, class: types.ClassSymPtr, mut additions: plugins.metro.Additions) needs { rt.Go } {
+    let annotations = m.annotations_of(class)
+    if !class.Interface() || class.TypeParams().len() > 0 || plugins.metro.has_role(annotations, .BindingContainer) { return }
+    for a in annotations {
+        if a.class != plugins.metro.CONTRIBUTES_TO { continue }
+        let of = m.u.class_of(rt.Str.of(a.class_value("scope")))
+        if !of.is_nil() { additions.add_contribution(metro_name(class), metro_name(of), check.fqName(of).to_str()) }
+    }
+}

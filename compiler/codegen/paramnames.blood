@@ -1,276 +1,199 @@
+/// The names of parameters that class files have with `-java-parameters`.
 namespace codegen
 
-// nameFun names the parameters of mr, a method of function f, declared by
-// fd if it isn't nil, that takes the parameters params of f's: first, then
-// f's context parameters and receiver, then frame, what a local function
-// captures. The parameters after them, as a composable function's, have
-// their locals' names.
-@overflow(wrap)
-pub fn GenPtr.nameFun(g: codegen.GenPtr, mr: classfile.MemberRef, f: types.FunSymPtr, fd: syntax.FunDeclPtr, params: rt.Slice<types.VarSymPtr>, frame: rt.Slice<classfile.ParamName>, first: rt.Slice<classfile.ParamName>) needs { rt.Go } {
-    let fd = fd
-    if !g.shared().opts_JavaParameters() {
-        return
-    }
-    let recv = rt.text("$$this$").concat(f.Name())
+/// What the parameters are that a method declares without the source: those
+/// that only the compiler knows, and those that the language asks for.
+priv const SYNTHETIC: u16 = 0x1000
+priv const MANDATED: u16 = 0x8000
+
+priv fn named(name: str) -> classfile.ParamName needs { arena.Memory } { classfile.ParamName { Name: rt.Str.of(name) } }
+
+/// Parameters with these names.
+fn named_all(names: [str]) -> Vec<classfile.ParamName> needs { arena.Memory } { [named(name) for name in names] }
+
+fn name_params(method: classfile.MemberRef, names: [classfile.ParamName]) needs { arena.Memory } { method.NameParams(rt.slice_of<classfile.ParamName>(names)) }
+
+/// Names the parameters of a function's method, which takes `params` of the
+/// function's: `first`, then the function's context parameters and receiver,
+/// then `frame`, what a local function captures. Parameters after them, as a
+/// composable function's, have their locals' names.
+fn GenPtr.name_function(
+    g: codegen.GenPtr, method: classfile.MemberRef, f: types.FunSymPtr, given: syntax.FunDeclPtr, params: [types.VarSymPtr],
+    frame: [classfile.ParamName], first: [classfile.ParamName],
+) needs { arena.Memory } {
+    if !g.shared().opts_JavaParameters() { return }
+    let decl = given
     let setter = false
-    if fd.is_nil() {
+    if given.is_nil() {
         match syntax.node(f.Decl()) {
-            .FunDecl(d) => {
-                fd = d
-            }
+            .FunDecl(d) => decl = d
             .Delegated(d) => {
                 // The interface's member that class delegation implements.
-                let (t3_, _) = syntax.FunDeclPtr.narrow(d.Target().Decl())
-                fd = t3_
-                setter = g.delegatedSetter(f)
+                if syntax.node(d.Target().Decl()) is .FunDecl(target) { decl = target }
+                setter = g.is_delegated_setter(f)
             }
             _ => {}
         }
     }
-    if !fd.is_nil() {
-        if !fd.RecvSym().is_nil() {
-            recv = fd.RecvSym().Name()
-        } else if !rt.Str.eq(fd.Property(), rt.Str { v: 0 }) {
-            recv = rt.text("$$this$").concat(fd.Property())
-        }
-        setter = setter || codegen.unnamedSetter(fd)
-    }
-    let ps = first
-    let items = f.Contexts()
-    for index in 0i64..items.len() {
-        let p = items.at(index)
-        ps = ps.push(classfile.ParamName { Name: p.Name() })
-    }
+    let names = first.to_vec()
+    for p in f.Contexts().view() { names.push(classfile.ParamName { Name: p.Name() }) }
+    if !decl.is_nil() { setter = setter || is_unnamed_setter(decl) }
     if f.Ext() {
-        let r = classfile.ParamName { Name: recv }
-        if first.len() > 0 && classfile.ParamName.same(first.at(0), codegen.value_parameter()) {
-            r.Flags = 32768
-            // as kotlinc's
-        }
-        ps = ps.push(r)
+        let flags = if !first.is_empty() && is_value_parameter(first[0]) { MANDATED } else { 0u16 }
+        names.push(classfile.ParamName { Name: receiver_name(f, decl), Flags: flags })
     }
-    ps = ps.push_all(frame)
-    for index in 0i64..params.len() {
-        let p = params.at(index)
+    names.append_copy(frame.to_vec())
+    for p in params { names.push(if setter { named("<set-?>") } else { classfile.ParamName { Name: p.Name() } }) }
+    if f.Suspend() { names.push(named("$$completion")) }
+    name_params(method, names)
+}
+
+/// Whether a member that class delegation implements is a property's setter.
+priv fn GenPtr.is_delegated_setter(g: codegen.GenPtr, f: types.FunSymPtr) -> bool needs { arena.Memory } {
+    if g.owner().is_nil() { return false }
+    for p in g.owner().Props().view() { if p.Setter() == f { return true } }
+    false
+}
+
+/// Whether a declaration is the setter of a property without a parameter for
+/// it: a delegated property or an abstract extension property.
+priv fn is_unnamed_setter(decl: syntax.FunDeclPtr) -> bool needs { arena.Memory } {
+    if !decl.Name().is("set") || decl.Property().len() == 0 { return false }
+    if decl.Body().is_nil() && decl.ExprBody().is_nil() { return true }
+    !decl.AccessorOf().is_nil() && syntax.node(decl.AccessorOf().Decl()) is .PropDecl(p) && !p.Field().is_nil()
+}
+
+/// The entries of what a local function's method takes for its frame.
+fn frame_names(x: syntax.LambdaPtr) -> Vec<classfile.ParamName> needs { arena.Memory } {
+    let names: Vec<classfile.ParamName> = []
+    if x.This() { names.push(classfile.ParamName { Name: rt.text("this$0"), Flags: SYNTHETIC }) }
+    for v in x.Captures().view() { names.push(captured_name(v)) }
+    names
+}
+
+/// The same for the class of a suspend lambda, which takes the enclosing
+/// object after the captures.
+fn suspend_frame_names(x: syntax.LambdaPtr) -> Vec<classfile.ParamName> needs { arena.Memory } {
+    let names = frame_names(x)
+    if !x.This() { return names }
+    let last = names[1..names.len()].to_vec()
+    last.push(names[0])
+    last
+}
+
+/// The entry of a parameter for a captured variable: `$a` for `a`,
+/// `$this_f` for the receiver of extension function `f`, and `this$0` for the
+/// enclosing object.
+priv fn captured_name(v: types.VarSymPtr) -> classfile.ParamName needs { arena.Memory } {
+    classfile.ParamName { Name: if v.Name().raw().starts_with("this$") { v.Name() } else { codegen.lambdaField(v) }, Flags: SYNTHETIC }
+}
+
+/// The names of a function object's parameters, which arrive as those of a
+/// lambda or reference: `p0` for a reference's `$p0`, and none for `<this>`.
+fn erased_names(params: [types.VarSymPtr]) -> Vec<classfile.ParamName> needs { arena.Memory } {
+    let names: Vec<classfile.ParamName> = []
+    for p in params {
         let name = p.Name()
-        if setter {
-            name = rt.text("<set-?>")
+        names.push(classfile.ParamName { Name: match if name.len() == 0 { 0 } else { name.raw()[0] } {
+            '<' => rt.text("")
+            '$' => name.from(1)
+            _ => name
+        } })
+    }
+    names
+}
+
+/// Names a method's parameters by their numbers, from `first` on: `p1`, `p2`.
+priv fn numbered(descriptor: [u8], first: u64) -> Vec<classfile.ParamName> needs { arena.Memory } {
+    [named("p${first + i}") for i in 0..parameter_count(descriptor)]
+}
+
+/// Those of a suspend lambda's `invoke`.
+fn invoke_names(descriptor: [u8]) -> Vec<classfile.ParamName> needs { arena.Memory } { numbered(descriptor, 1) }
+
+/// Those of a method of Java's collection interfaces that a Kotlin collection
+/// type gives its class: as Kotlin's member that it is, or numbered.
+fn collection_names(name: [u8], descriptor: [u8]) -> Vec<classfile.ParamName> needs { arena.Memory } {
+    let names = member_names(name, descriptor)
+    if names.is_empty() { numbered(descriptor, 0) } else { named_all(names) }
+}
+
+/// The names of the parameters of Kotlin's collection member, or nothing for
+/// another method.
+priv fn member_names(name: [u8], descriptor: [u8]) -> Vec<str> {
+    let text = str.from_utf8(name.to_vec()) ?? { return [] }
+    match (text, parameter_count(descriptor)) {
+        ("add" | "contains" | "indexOf" | "lastIndexOf", 1) => ["element"]
+        ("add" | "set", 2) => ["index", "element"]
+        ("addAll" | "containsAll" | "removeAll" | "retainAll", 1) => ["elements"]
+        ("addAll", 2) => ["index", "elements"]
+        ("remove" | "get", 1) => {
+            if descriptor.starts_with("(I") { return ["index"] }
+            if name.eq("remove") && descriptor.ends_with(")Z") { ["element"] } else { ["key"] }
         }
-        ps = ps.push(classfile.ParamName { Name: name })
+        ("removeAt" | "listIterator", 1) => ["index"]
+        ("subList", 2) => ["fromIndex", "toIndex"]
+        ("toArray", 1) => ["array"]
+        ("containsKey", 1) => ["key"]
+        ("containsValue", 1) => ["value"]
+        ("put" | "remove", 2) => ["key", "value"]
+        ("putAll", 1) => ["from"]
+        ("getOrDefault", 2) => ["key", "defaultValue"]
+        _ => []
     }
-    if f.Suspend() {
-        ps = ps.push(classfile.ParamName { Name: rt.text("$$completion") })
-    }
-    mr.NameParams(ps)
 }
 
-// delegatedSetter reports whether f, a member that class delegation
-// implements, is the setter of a property.
-@overflow(wrap)
-pub fn GenPtr.delegatedSetter(g: codegen.GenPtr, f: types.FunSymPtr) -> bool needs { rt.Go } {
-    return !g.owner().is_nil() && g.owner().Props().any_match({ item => codegen.GenPtr_delegatedSetter_f1(f, item) })
+/// Names the parameters of a property's accessor that kc writes: its context
+/// parameters, then a setter's value.
+fn GenPtr.name_accessor(g: codegen.GenPtr, method: classfile.MemberRef, contexts: [types.VarSymPtr], setter: bool) needs { arena.Memory } {
+    if !g.shared().opts_JavaParameters() { return }
+    let names = [classfile.ParamName { Name: p.Name() } for p in contexts]
+    if setter { names.push(named("<set-?>")) }
+    name_params(method, names)
 }
 
-@overflow(wrap)
-pub fn GenPtr_delegatedSetter_f1(f: types.FunSymPtr, p: types.VarSymPtr) -> bool needs { rt.Go } {
-    return p.Setter() == f
+/// Names the parameters of a class's constructor. It takes an enum's name and
+/// ordinal, an inner class's outer instance or what a local class captures
+/// before `params`.
+fn GenPtr.name_constructor(g: codegen.GenPtr, method: classfile.MemberRef, class: types.ClassSymPtr, params: [types.VarSymPtr]) needs { arena.Memory } {
+    if !g.shared().opts_JavaParameters() { return }
+    let names: Vec<classfile.ParamName> = []
+    let decl = class_decl(class)
+    if class.Inner() {
+        names.push(classfile.ParamName { Name: rt.text("this$0"), Flags: MANDATED })
+    } else if is_enum(class, decl) {
+        names.push(classfile.ParamName { Name: rt.text("$$enum$$name"), Flags: SYNTHETIC })
+        names.push(classfile.ParamName { Name: rt.text("$$enum$$ordinal"), Flags: SYNTHETIC })
+    }
+    if !decl.is_nil() && !class.Inner() {
+        for v in decl.Captures().view() { names.push(captured_name(v)) }
+        if decl.ComposesInit() { names.push(classfile.ParamName { Name: rt.text("$$composer"), Flags: SYNTHETIC }) }
+    }
+    for p in params { names.push(classfile.ParamName { Name: p.Name() }) }
+    name_params(method, names)
 }
 
-// unnamedSetter reports whether fd is the setter of a property that
-// declares no parameter for it: a delegated property or an abstract
-// extension property.
-@overflow(wrap)
-pub fn unnamedSetter(fd: syntax.FunDeclPtr) -> bool needs { rt.Go } {
-    if !fd.Name().is("set") || rt.Str.eq(fd.Property(), rt.Str { v: 0 }) {
-        return false
-    }
-    if fd.Body().is_nil() && fd.ExprBody().is_nil() {
-        return true
-    }
-    if !fd.AccessorOf().is_nil() {
-        let (pd, ok) = syntax.PropDeclPtr.narrow(fd.AccessorOf().Decl())
-        return ok && !pd.Field().is_nil()
-    }
-    return false
-}
+/// The parameter of a method that kotlinc adds for a value: without a name of
+/// its own.
+pub fn value_parameter() -> classfile.ParamName needs { arena.Memory } { classfile.ParamName { Name: rt.text("arg0"), Flags: SYNTHETIC } }
 
-// paramNamed are the entries of parameters with these names.
-@overflow(wrap)
-pub fn paramNamed(names: rt.Slice<rt.Str>) -> rt.Slice<classfile.ParamName> needs { rt.Go } {
-    let ps = { let t1_ = names.len(); rt.Slice.make<classfile.ParamName>(t1_, t1_) }
-    for i in 0i64..names.len() {
-        let n = names.at(i)
-        classfile.ParamName_Name.slot(ps, i).set(n)
-    }
-    return ps
-}
-
-// frameParams are the entries of the parameters that frameDesc describes.
-@overflow(wrap)
-pub fn frameParams(x: syntax.LambdaPtr) -> rt.Slice<classfile.ParamName> needs { rt.Go } {
-    let ps: rt.Slice<classfile.ParamName> = rt.Slice<classfile.ParamName> {}
-    if x.This() {
-        ps = ps.push(classfile.ParamName { Name: rt.text("this$0"), Flags: 4096 })
-    }
-    let items = x.Captures()
-    for index in 0i64..items.len() {
-        let v = items.at(index)
-        ps = ps.push(codegen.captureParam(v))
-    }
-    return ps
-}
-
-// captureParam is the entry of a parameter that takes captured variable
-// v: $a for a, $this_f for the receiver of extension function f, and
-// this$0 for the enclosing object.
-@overflow(wrap)
-pub fn captureParam(v: types.VarSymPtr) -> classfile.ParamName needs { rt.Go } {
-    let name = v.Name()
-    if !rt.Str.has_prefix(name, rt.text("this$")) {
-        name = codegen.lambdaField(v)
-    }
-    return classfile.ParamName { Name: name, Flags: 4096 }
-}
-
-// erasedName is the name of parameter i of a function object's method
-// that p, a lambda's or reference's, arrives as.
-@overflow(wrap)
-pub fn erasedName(p: types.VarSymPtr) -> rt.Str needs { rt.Go } {
-    if rt.Str.has_prefix(p.Name(), rt.text("<")) {
-        return rt.Str { v: 0 }
-    }
-    return rt.Str.trim_prefix(p.Name(), rt.text("$"))
-    // a reference's $p0
-}
-
-// suspendFrameParams is frameParams for the class of a suspend lambda,
-// which takes the enclosing object after the captures.
-@overflow(wrap)
-pub fn suspendFrameParams(x: syntax.LambdaPtr) -> rt.Slice<classfile.ParamName> needs { rt.Go } {
-    let ps = codegen.frameParams(x)
-    if x.This() {
-        ps = ps.from(1).push(ps.at(0))
-    }
-    return ps
-}
-
-// nameInvoke names the parameters of a suspend lambda's invoke, of
-// descriptor d, p1 and so on.
-@overflow(wrap)
-pub fn nameInvoke(mr: classfile.MemberRef, d: rt.Str) needs { rt.Go } {
-    let ps = { let t1_ = classfile.DescParams(d).len(); rt.Slice.make<classfile.ParamName>(t1_, t1_) }
-    let items = ps
-    for i in 0i64..items.len() {
-        classfile.ParamName_Name.slot(ps, i).set(rt.text("p").concat(rt.Str.from_i64(i + 1)))
-    }
-    mr.NameParams(ps)
-}
-
-// collParams names the parameters of the method name of Java's collection
-// interfaces, of descriptor d, that a Kotlin collection type gives its
-// class: as Kotlin's built-in member that it is, or p0 and so on.
-@overflow(wrap)
-pub fn collParams(name: rt.Str, d: rt.Str) -> rt.Slice<classfile.ParamName> needs { rt.Go } {
-    let frame_ = rt.frame(20)
-    defer { rt.unframe(frame_) }
-    let ds = classfile.DescParams(d)
-    let first = ds.len() > 0 && ds.at(0).is("I")
-    // may be an index
-    let t1_ = name.concat(rt.Str.from_i64(ds.len()))
-    if t1_.is("add1") || t1_.is("contains1") || t1_.is("indexOf1") || t1_.is("lastIndexOf1") {
-        return codegen.paramNamed(rt.slice_at<rt.Str>(frame_.at, [rt.text("element")]))
-    } else if t1_.is("add2") || t1_.is("set2") {
-        return codegen.paramNamed(rt.slice_at<rt.Str>(frame_.at + 1, [rt.text("index"), rt.text("element")]))
-    } else if t1_.is("addAll1") || t1_.is("containsAll1") || t1_.is("removeAll1") || t1_.is("retainAll1") {
-        return codegen.paramNamed(rt.slice_at<rt.Str>(frame_.at + 3, [rt.text("elements")]))
-    } else if t1_.is("addAll2") {
-        return codegen.paramNamed(rt.slice_at<rt.Str>(frame_.at + 4, [rt.text("index"), rt.text("elements")]))
-    } else if t1_.is("remove1") || t1_.is("get1") {
-        if first {
-            return codegen.paramNamed(rt.slice_at<rt.Str>(frame_.at + 6, [rt.text("index")]))
-        }
-        if name.is("remove") && classfile.RetDesc(d).is("Z") {
-            return codegen.paramNamed(rt.slice_at<rt.Str>(frame_.at + 7, [rt.text("element")]))
-        }
-        return codegen.paramNamed(rt.slice_at<rt.Str>(frame_.at + 8, [rt.text("key")]))
-    } else if t1_.is("removeAt1") || t1_.is("listIterator1") {
-        return codegen.paramNamed(rt.slice_at<rt.Str>(frame_.at + 9, [rt.text("index")]))
-    } else if t1_.is("subList2") {
-        return codegen.paramNamed(rt.slice_at<rt.Str>(frame_.at + 10, [rt.text("fromIndex"), rt.text("toIndex")]))
-    } else if t1_.is("toArray1") {
-        return codegen.paramNamed(rt.slice_at<rt.Str>(frame_.at + 12, [rt.text("array")]))
-    } else if t1_.is("containsKey1") {
-        return codegen.paramNamed(rt.slice_at<rt.Str>(frame_.at + 13, [rt.text("key")]))
-    } else if t1_.is("containsValue1") {
-        return codegen.paramNamed(rt.slice_at<rt.Str>(frame_.at + 14, [rt.text("value")]))
-    } else if t1_.is("put2") || t1_.is("remove2") {
-        return codegen.paramNamed(rt.slice_at<rt.Str>(frame_.at + 15, [rt.text("key"), rt.text("value")]))
-    } else if t1_.is("putAll1") {
-        return codegen.paramNamed(rt.slice_at<rt.Str>(frame_.at + 17, [rt.text("from")]))
-    } else if t1_.is("getOrDefault2") {
-        return codegen.paramNamed(rt.slice_at<rt.Str>(frame_.at + 18, [rt.text("key"), rt.text("defaultValue")]))
-    }
-    let ps = { let t2_ = ds.len(); rt.Slice.make<classfile.ParamName>(t2_, t2_) }
-    let items = ps
-    for i in 0i64..items.len() {
-        classfile.ParamName_Name.slot(ps, i).set(rt.text("p").concat(rt.Str.from_i64(i)))
-    }
-    return ps
-}
-
-// nameAccessor names the parameters of mr, a property's accessor that kc
-// writes: the context parameters ctx, then those named more.
-@overflow(wrap)
-pub fn GenPtr.nameAccessor(g: codegen.GenPtr, mr: classfile.MemberRef, ctx: rt.Slice<types.VarSymPtr>, more: rt.Slice<rt.Str>) needs { rt.Go } {
-    if !g.shared().opts_JavaParameters() {
-        return
-    }
-    let ps = rt.Slice.make<classfile.ParamName>(0, ctx.len() + more.len())
-    for index in 0i64..ctx.len() {
-        let p = ctx.at(index)
-        ps = ps.push(classfile.ParamName { Name: p.Name() })
-    }
-    mr.NameParams(ps.push_all(codegen.paramNamed(more)))
-}
-
-// nameCtor names the parameters of mr, a constructor of class cls that
-// takes params after an enum's name and ordinal, an inner class's outer
-// instance or what a local class captures.
-@overflow(wrap)
-pub fn GenPtr.nameCtor(g: codegen.GenPtr, mr: classfile.MemberRef, cls: types.ClassSymPtr, params: rt.Slice<types.VarSymPtr>) needs { rt.Go } {
-    if !g.shared().opts_JavaParameters() {
-        return
-    }
-    let ps: rt.Slice<classfile.ParamName> = rt.Slice<classfile.ParamName> {}
-    let (cd, _) = syntax.ClassDeclPtr.narrow(cls.Decl())
-    if cls.Inner() {
-        ps = ps.push(classfile.ParamName { Name: rt.text("this$0"), Flags: 32768 })
-    } else if !cls.Entries().is_nil() || (!cd.is_nil() && cd.EnumEntry()) {
-        ps = ps.push2(
-            classfile.ParamName { Name: rt.text("$$enum$$name"), Flags: 4096 },
-            classfile.ParamName { Name: rt.text("$$enum$$ordinal"), Flags: 4096 },
-        )
-    }
-    if !cd.is_nil() && (!cls.Inner()) {
-        let items = cd.Captures()
-        for index in 0i64..items.len() {
-            let v = items.at(index)
-            ps = ps.push(codegen.captureParam(v))
-        }
-    }
-    for index in 0i64..params.len() {
-        let p = params.at(index)
-        ps = ps.push(classfile.ParamName { Name: p.Name() })
-    }
-    mr.NameParams(ps)
-}
-
-/// The parameter of a method that kotlinc adds for a value: synthetic, without a name of its own.
-pub fn value_parameter() -> classfile.ParamName needs { rt.Go } {
-    classfile.ParamName { Name: rt.text("arg0"), Flags: 4096 }
-}
+priv fn is_value_parameter(p: classfile.ParamName) -> bool needs { arena.Memory } { p.Flags == SYNTHETIC && p.Name.is("arg0") }
 
 /// The receiver as the parameter of a static method.
-pub fn this_parameter() -> classfile.ParamName needs { rt.Go } {
-    classfile.ParamName { Name: rt.text("$$this"), Flags: 4096 }
+pub fn this_parameter() -> classfile.ParamName needs { arena.Memory } { classfile.ParamName { Name: rt.text("$$this"), Flags: SYNTHETIC } }
+
+/// What kotlinc calls the receiver of an extension function or property.
+priv fn receiver_name(f: types.FunSymPtr, decl: syntax.FunDeclPtr) -> rt.Str needs { arena.Memory } {
+    let name = f.Name().raw()
+    if !decl.is_nil() {
+        if !decl.RecvSym().is_nil() { return decl.RecvSym().Name() }
+        if decl.Property().len() > 0 { name = decl.Property().raw() }
+    }
+    lasting_text(joined(["$$this$", name]))
+}
+
+test "names of the parameters of collections" {
+    assert member_names("get", "(I)Ljava/lang/Object;")[0].eq("index") && member_names("get", "(Ljava/lang/Object;)Ljava/lang/Object;")[0].eq("key")
+    assert member_names("remove", "(Ljava/lang/Object;)Z")[0].eq("element") && member_names("remove", "(Ljava/lang/Object;)Ljava/lang/Object;")[0].eq("key")
+    assert member_names("add", "(ILjava/lang/Object;)V").len() == 2 && member_names("size", "()I").is_empty()
 }

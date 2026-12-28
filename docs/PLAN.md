@@ -287,8 +287,8 @@ that returns one. None has a fix planned yet.
   java.lang.Comparable" where JetBrains' says "kotlin.Comparable".
 - An object in an inline function keeps `T` in its generic superclass, `Base<T>`,
   where JetBrains' has the caller's type, if `T` isn't `reified` and the object has
-  another class in its code. So does a `reified` one that is passed on through three
-  modules, or in a lambda with a class of its own. Only reflection sees it.
+  another class in its code. So does a `reified` one in a lambda with a class of its
+  own. Only reflection sees it.
 - Some class files for copied code differ from JetBrains' where only reflection
   and debuggers look. An omitted lambda argument of a library's inline function
   uses the library's class, where JetBrains' inlines it. `itemsIndexed` without a

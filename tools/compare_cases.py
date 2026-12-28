@@ -3,6 +3,7 @@
 
 A case is one file. `// FILE: name` starts each source; text before the first one is Main.kt.
 Sources under `lib/` form a library that Main uses. Every mix of compilers has to work then.
+Those under `base/` form one that the library uses, built with the library's compiler.
 The library's classes of package `hidden` aren't there when Main compiles, only when it runs.
 The program is the `main` in Main.kt. Header lines before any code can say
   // PLUGIN: serialization    also compose, metro or parcelize, on both sides
@@ -51,7 +52,7 @@ def read(path):
         elif match := re.match(r"// FILE: (\S+)", line):
             name = match[1]
         else:
-            files = lib if name.startswith("lib/") else main
+            files = lib if name.startswith(("lib/", "base/")) else main
             files[name] = files.get(name, "") + line
     return options, lib, {k: v for k, v in main.items() if v.strip()}
 
@@ -750,18 +751,19 @@ def outcomes(path, binary, ours_only, runtime=None):
             (src_root / name).write_text(text)
         libs = {}
         for a in who if lib else []:
-            out = root / f"lib-{a}"
-            code, text = compile_module(
-                a, binary, plugin, [src_root / n for n in lib], base, out,
-                runtime=runtime, src_root=src_root,
-            )
+            out, classpath, code = root / f"lib-{a}", base, 0
+            for part, to in [("base/", root / f"base-{a}"), ("lib/", out)]:
+                sources = [src_root / n for n in lib if n.startswith(part)]
+                if sources and not code:
+                    code, text = compile_module(a, binary, plugin, sources, classpath, to, runtime=runtime, src_root=src_root)
+                    classpath = f"{classpath}{os.pathsep}{to}"
             if code:
                 yield (a,), False, text
             else:
                 (root / f"hidden-{a}").mkdir()
                 if (out / "hidden").exists():
                     (out / "hidden").rename(root / f"hidden-{a}/hidden")
-                libs[a] = f"{base}{os.pathsep}{out}"
+                libs[a] = classpath
         for a, b in [(a, b) for a in libs for b in who] if lib else [(None, b) for b in who]:
             if (a, b) == (OURS, JETBRAINS) and options.get("LIBRARY") == "metro":
                 continue

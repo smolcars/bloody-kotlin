@@ -244,7 +244,7 @@ references, with operators on literals, 2 overloads, 3 callable references, 4 la
 5 overloads that a lambda decides, 6 builder inference, 7 the rest of the old inference goes.
 Each bug belongs to the last step it needs. A step's pull request says what became of its bugs.
 
-**`tests/generated/known.tsv`**, 66 programs. They were 69 when the engine was first compared
+**`tests/generated/known.tsv`**, 63 programs. They were 69 when the engine was first compared
 with them. Of the 68 that could be, 41 stayed wrong until calls are solved in the same
 system. The switch for branches changed the list a little since.
 
@@ -256,7 +256,7 @@ system. The switch for branches changed the list a little since.
 | 6 | 3 | `buildList` |
 
 In a few of them kotlinc's program throws a `ClassCastException`, as in
-`val x = larger(1, 1u)`. Decide in the step whether to follow it.
+`val x = larger(1, 1u)`. The new inference gives it the same types, so that ours throws it too.
 
 **"Still wrong with the old checker's part"** below has 9 causes from the random trees and
 what was found since. Its last column names the step.

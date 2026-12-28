@@ -78,36 +78,44 @@ priv fn finish(limit: i64, program: rt.Str, args: rt.Slice<rt.Str>, env: rt.Slic
     let (child, problem) = start(program, args, env, [nothing, output, errors])
     let _ = nothing.Close()
     if !problem.is_nil() { return (problem, false) }
-    let watch = rt.Ptr.new<Watch>(Watch { child })
-    let timer = if limit > 0 { schedule.after_call(limit, rt.Func.of(EXPIRE, watch.h)) } else { schedule.Timer {} }
+    if limit <= 0 { return (child.wait(), false) }
+    let watch = Watch {
+        child, end: rt.native.nano() + limit, over: parallel.Queue.new<bool>(), watcher: parallel.Group.new(),
+        guard: rt.shared.Mutex.new(), ended: rt.Ptr.new(false), expired: rt.Ptr.new(false),
+    }
+    watch.watcher.reserve()
+    // Only the verifier can start this one, and only it sets a limit.
+    rt.go(rt.Func.of(EXPIRE, rt.Ptr.new<Watch>(watch).h))
     let result = child.wait()
-    if timer.is_nil() || timer.stop() { return (result, false) }
-    // The time ran out, perhaps only after the program ended. Then nothing may be killed any more.
-    let guard = rt.shared.Mutex { h: watch.h + 1 }
-    guard.lock()
-    let expired = (rt.shared.Flag { h: watch.h + 2 }).read()
-    (rt.shared.Flag { h: watch.h + 3 }).raise()
-    guard.unlock()
-    // It can also have ended by itself just before.
-    (result, expired && !result.is_nil())
+    // Nothing may be killed any more: another program can have its number.
+    watch.guard.lock()
+    watch.ended.set(true)
+    watch.guard.unlock()
+    watch.over.close()
+    watch.watcher.join()
+    // It can also have ended by itself just before its time ran out.
+    (result, watch.expired.get() && !result.is_nil())
 }
 
-/// Every field after the first has a handle for itself.
-@repr(C)
+/// A program that has time until `end`. `over` closes when it has ended. `guard` is for the last two.
 @derive(Copy)
-priv struct Watch { child: Child, _pad: u32 = 0, guard: rt.shared.Word = rt.shared.Word {}, expired: u64 = 0, ended: u64 = 0 }
-
-/// Reading the whole record would also read the guard, which another thread can change.
-priv const CHILD: rt.Field<Watch, Child> = rt.first_field()
+priv struct Watch {
+    child: Child, end: i64, over: parallel.Queue<bool>, watcher: parallel.Group,
+    guard: rt.shared.Mutex, ended: rt.Ptr<bool>, expired: rt.Ptr<bool>,
+}
 
 pub fn expire(env: u32) needs { rt.Go } {
-    let guard = rt.shared.Mutex { h: env + 1 }
-    guard.lock()
-    if !(rt.shared.Flag { h: env + 3 }).read() {
-        (rt.shared.Flag { h: env + 2 }).raise()
-        CHILD.read(env).kill()
+    let watch = (rt.Ptr<Watch> { h: env }).get()
+    // This thread may start late. 0 would be no limit.
+    if watch.over.take_within(rt.max_i64(1, watch.end - rt.native.nano())) is .Late {
+        watch.guard.lock()
+        if !watch.ended.get() {
+            watch.expired.set(true)
+            watch.child.kill()
+        }
+        watch.guard.unlock()
     }
-    guard.unlock()
+    watch.watcher.finish()
 }
 
 /// Where a program writes: a temporary file that this process reads. Unlike a pipe it never makes the

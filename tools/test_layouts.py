@@ -64,6 +64,8 @@ class Layouts:
             return REFERENCES[base]
         if kind.startswith("("):
             return self.struct(split(kind[1:-1]), package)
+        if base == "Option":  # an enum, too: a byte that says whether there is a value, and then the value
+            return self.struct(["u8", kind[len("Option<"):-1]], package)
         name = ".".join(f"{package}.{base}".split(".")[-2:])
         if name in self.enums:  # a byte that says which, and then room for the values of each
             size, align = map(max, zip((0, 1), *(self.struct(values, name.split(".")[0]) for values in self.enums[name])))
@@ -170,7 +172,7 @@ class LayoutTest(unittest.TestCase):
                 used += 1
                 if at % 8:
                     wrong.append(f"{inner} starts at {at}")
-        self.assertGreater(used, 200)
+        self.assertEqual(used, sum(source.count(".embedded(") for source in layouts.sources))
         self.assertEqual(sorted(set(wrong)), [])
 
     def test_parts_of_trees(self):

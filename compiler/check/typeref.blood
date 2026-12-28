@@ -22,13 +22,14 @@ pub fn CheckerPtr.resolveTypeRef(c: check.CheckerPtr, ref: syntax.TypeRefPtr) ->
     let parameter = c.lookupTypeParam(ref.Name())
     let is_name = ref.And().is_nil() && ref.Ret().is_nil() && ref.Outer().is_nil()
     let a = if is_name && parameter.is_nil() { c.lookupAlias(ref.Name()) } else { types.AliasSymPtr {} }
+    if !a.is_nil() && c.is_builtin_despite(ref.Name(), a) { a = types.AliasSymPtr {} }
     // kotlinc doesn't warn of `A??` for an alias, but it does of its `A?`.
     if !syntax.Pos.same(ref.Redundant(), syntax.Pos {}) && a.is_nil() { c.warn_redundant_question_mark(ref.Redundant()) }
     if !ref.Union().is_nil() { return c.resolveUnion(ref) }
     if !ref.And().is_nil() { return c.resolve_intersection(ref) }
     if !ref.Ret().is_nil() { return c.resolve_function_type(ref) }
     if !ref.Outer().is_nil() { return c.innerType(ref) }
-    if parameter.is_nil() && !c.starAmbiguity(ref.Name(), ref.P()) && c.conflictingImports().get(ref.Name()) && check.Classifier.same(c.nestedClassifier(ref.Name()), check.Classifier {}) {
+    if parameter.is_nil() && !c.starAmbiguity(ref.Name(), ref.P()) && c.conflictingImports().get(ref.Name()) && check.Classifier.same(c.visible_nested(ref.Name()), check.Classifier {}) {
         c.refuse_type(ref.P(), .AmbiguousImports, [bridge.text(ref.Name())])
     }
     if !a.is_nil() { return c.resolve_alias_use(a, ref) }
@@ -122,10 +123,10 @@ priv fn built_in_type(name: rt.Str) -> Option<types.Type> needs { rt.Go } {
     }
 }
 
-/// `kotlin.Int` is the built-in type also where a class of the program hides `Int`.
+/// `kotlin.Int` is the built-in type also where a class of the program hides `Int`, but not where a class `kotlin` has one.
 priv fn CheckerPtr.built_in_type_of(c: check.CheckerPtr, name: rt.Str) -> Option<types.Type> needs { rt.Go } {
     let (simple, is_in_kotlin) = name.cut_prefix(rt.text("kotlin."))
-    if is_in_kotlin && built_in_type(simple) is .Some(t) { return .Some(t) }
+    if is_in_kotlin && built_in_type(simple) is .Some(t) { return if c.in_class_kotlin(name) { .None } else { .Some(t) } }
     if c.u().builtinNames() && check.is_kotlin_type(name) && c.hidesBuiltin(name) { .None } else { built_in_type(name) }
 }
 
@@ -350,19 +351,48 @@ priv fn has_repeated_parameter(ref: syntax.TypeRefPtr) -> bool needs { rt.Go } {
     for i in 0..ref.Params().len() {
         let name = function_parameter_name(ref, i)
         if name.is_empty() { continue }
-        if names.any_match({ other => rt.Str.eq(other, name) }) { return true }
+        if names.any_match({ other => other.eq(name) }) { return true }
         names = names.push(name)
     }
     false
 }
 
+/// Whether a class hides those of its name further out: one that is invisible or deprecated with the level `HIDDEN` doesn't.
+/// shortcut: a typealias or a supertype is resolved before all supertypes are known, so a protected class of a superclass is taken for invisible there,
+/// until those are resolved in an order that gives them first. It matters only for a class called `kotlin`.
+fn CheckerPtr.hides_outer_names(c: check.CheckerPtr, class: types.ClassSymPtr) -> bool needs { rt.Go } {
+    if class.is_nil() || check.hiddenClass(class) { return false }
+    if class.External() && check.privateClass(class) { return class.PackagePrivate() && c.samePackage(class) }
+    c.classVisible(class)
+}
+
+/// Whether a name like `kotlin.Unit`, for which no visible typealias was found, means a class in a class `kotlin` of the program.
+priv fn CheckerPtr.in_class_kotlin(c: check.CheckerPtr, name: rt.Str) -> bool needs { rt.Go } {
+    // An alias `kotlin` isn't expanded: the name may be in its own right side.
+    if c.findClassifier(rt.text("kotlin")).cls.is_nil() { return false }
+    let class = c.lookupClassOr(name, false)
+    c.hides_outer_names(class) && !class.Name().eq(name.replace_all(rt.text("."), rt.text("/")))
+}
+
+/// Whether `name` means the built-in type although the typealias `a` was found for it: the code can't see `a`, or it comes from a star import.
+fn CheckerPtr.is_builtin_despite(c: check.CheckerPtr, name: rt.Str, a: types.AliasSymPtr) -> bool needs { rt.Go } {
+    let (last, is_qualified) = name.cut_prefix(rt.text("kotlin."))
+    if !check.is_kotlin_type(last) { return false }
+    if is_qualified { return c.is_hidden_alias(a) || !c.classVisible(a.Outer()) }
+    if c.hidesBuiltin(name) || c.visible_nested(name).alias == a || c.aliasImports().get(name) == a { return false }
+    c.pkg().Aliases().get(name) != a || c.is_hidden_alias(a)
+}
+
 /// Whether a class in scope hides the built-in type with a name: a local one, one nested in a class around the code or in its supertypes, or one that is
-/// imported or in the file's package. One of a star import doesn't.
+/// imported or in the file's package. One of a star import doesn't, nor one that the code can't see or that is deprecated with the level `HIDDEN`.
 pub fn CheckerPtr.hidesBuiltin(c: check.CheckerPtr, name: rt.Str) -> bool needs { rt.Go } {
-    if !c.r#scope().is_nil() && c.r#scope().hasClassifier(name) || !c.nestedClassifier(name).cls.is_nil() { return true }
+    if !c.r#scope().is_nil() && c.r#scope().hasClassifier(name) { return true }
+    let nested = c.visible_nested(name).cls
+    if !nested.is_nil() && !check.hiddenClass(nested) { return true }
     let (imported, is_imported) = c.imports().get2(name)
-    if is_imported && !rt.Str.eq(imported.Name(), rt.text("kotlin/").concat(name)) { return true }
-    c.pkg().Classes().has(name) || !c.libraryPackageClass(name).is_nil()
+    if is_imported && c.hides_outer_names(imported) && !imported.Name().eq(rt.text("kotlin/").concat(name)) { return true }
+    let (class, is_in_package) = c.pkg().Classes().get2(name)
+    is_in_package && c.hides_outer_names(class) && !c.renamedAway(c.pkg().Name(), name) || !c.libraryPackageClass(name).is_nil()
 }
 
 /// The same for the name `x` as a value or before a dot. As a value, a class without an object doesn't hide it.
@@ -374,7 +404,7 @@ pub fn CheckerPtr.hidesBuiltinValue(c: check.CheckerPtr, x: syntax.IdentPtr) -> 
 
 /// The class of the file's package that a library declares with the name of a built-in type, or nil.
 pub fn CheckerPtr.libraryPackageClass(c: check.CheckerPtr, name: rt.Str) -> types.ClassSymPtr needs { rt.Go } {
-    let path = rt.Str.replace_all(c.file().Package(), rt.text("."), rt.text("/"))
+    let path = c.file().Package().replace_all(rt.text("."), rt.text("/"))
     if path.is("kotlin") || c.renamedAway(c.pkg().Name(), name) { return types.ClassSymPtr {} }
     let class = c.u().ext().classIn(path, classpath.Hash(path), name)
     if class.is_nil() || check.privateClass(class) { types.ClassSymPtr {} } else { class }

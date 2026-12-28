@@ -103,6 +103,25 @@ input. A speed pass comes at the end.
 CI runs on Linux only. The native code for files and processes needs one run on
 macOS and one on Windows before the end.
 
+The code that `gen` and `typeid` still hold has these owners. A part is done
+when its callers are written without the Go runtime:
+
+| Part | Owner | State |
+| --- | --- | --- |
+| Tables, and the results of calls | Tables and type numbers | done |
+| Constant values: [computed ones](../compiler/constants/value.blood), and [those of class files and symbols](../compiler/classfile/constant.blood), which become one enum with the Go-style heap gone | Code generation, Tables and type numbers | done |
+| Keys of maps that can hold several types | Tables and type numbers | open |
+| Walks over syntax trees by reflection | Syntax tree | open |
+| The `inspect` tool, once nothing else uses reflection | Tables and type numbers | open |
+| Callbacks (`rt.Func`) in the checks, `types`, `classpath`, `classfile`, `display`, `driver`, `cmd` | Tables and type numbers | open |
+| Callbacks of inference: `infer`, `lambda`, `pcla`, collection literals | Tables and type numbers | after the open changes of inference |
+| Callbacks that read Java and Kotlin classes, and 7 lookups of `javasrc` | Library classes | open |
+| Callbacks of the plugins | Plugins | open |
+| Callbacks of `codegen` | Code generation | open |
+| Callbacks of `parallel`, `cmap`, `host`; the deferred calls | Runtime | open |
+| Streams, files, errors and formatted text | Library packages | open |
+| Variables of the process at fixed addresses, then the type numbers | Tables and type numbers | open |
+
 [go_left.py](../tools/go_left.py) counts the uses of the Go runtime in each
 package. CI fails when a package gets more of them, unless others lose as many.
 
@@ -274,7 +293,7 @@ the declarations, describes each one to the rules and reports what they return.
 | 8 | `inlinechecks`, `inlinevisible`, `inline` | 2,611 | yes |
 | 9 | `variance`, `bounds`, `typeparams` | 1,615 | yes |
 | 10 | `visibility`, which every part uses | 1,530 | yes |
-| 11 | `annotation`, `annotations`, `annotresolve`, `annottypeargs`, `typeannot`, `jvmannot` and smaller ones | 5,721 | yes. The values of arguments, in `annotations`, and the calls that create annotations, in `annotation`, are part of the inference |
+| 11 | `annotation`, `annotations`, `annotresolve`, `annottypeargs`, `typeannot`, `jvmannot` and smaller ones | 5,721 | yes |
 | 12 | `expect`, `expectmatch` | 2,308 | yes. `jsig` moves with the reading of library classes |
 | 13 | `imports`, `starimports`, `platformclass` | 1,345 | yes, but for the lookup of imported names, which is part of the inference |
 | 14 | `ctor`, `defaults`, `assign`, `companion`, `backingfield`, `richerrors`, `optin`, `declare`, `members`, `class`, `delegation`, `tailrec`, `declinfer`, `value` | 19,438 | in part: `ctor`, overriding, `defaults`, `assign`, `class`, `declare`, `members`, `declinfer`, `companion`, `backingfield`, `richerrors`, `tailrec`, `optin`, `value`, `delegation` |
@@ -283,8 +302,7 @@ the declarations, describes each one to the rules and reports what they return.
 
 Another 29,000 lines of `check` follow control flow, compute constants and handle
 classes and names inside expressions. They are rewritten the same way, with one
-or more pull requests for each row. Rows 8 to 10 need the new inference on `main`
-first.
+or more pull requests for each row.
 
 | Row | Files | Lines | Done |
 | --- | --- | --- | --- |
@@ -296,7 +314,7 @@ first.
 | 6 | `companions`, `delegated`, `localfun`, `propfun`, `typeref`, `scope` | 3,092 | yes |
 | 7 | `suppress`, `suppressible`, `inlinefun`, `suspend` | 4,048 | yes |
 | 8 | `flow`, `narrowing`, `funcnarrow`, `always_jumps` | 4,959 | |
-| 9 | `when`, `exceptions`, `equality` | 2,583 | |
+| 9 | `when`, `exceptions`, `equality` | 2,583 | yes |
 | 10 | `stmt` | 4,007 | |
 
 The other 117,000 lines resolve calls, types and expressions or belong to

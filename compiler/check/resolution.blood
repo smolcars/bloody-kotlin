@@ -1,0 +1,256 @@
+namespace check
+
+// Chooses the function that a call calls and infers its type arguments, as K2 does:
+//
+// 1. here: the candidates that can take the number and names of the arguments, and the written type arguments,
+// 2. candidate_systems.blood: a system with the type variables of each, and the types of its parameters,
+// 3. argument_types.blood: the types of the arguments, each checked once for all candidates,
+// 4. chosen_candidates.blood: the most specific candidate that takes them,
+// 5. chosen_calls.blood: its lambdas, the expected type, and the types of its variables.
+
+/// A call while it is resolved.
+@derive(Copy)
+struct Resolution {
+    c: check.CheckerPtr,
+    x: syntax.CallPtr,
+    /// Those that the caller found
+    candidates: arena.Row<check.Callee>,
+    name: arena.Bytes,
+    want: types.Type,
+    /// The system of the call that this one is an argument of, or nil
+    sink: check.SystemPtr,
+    /// The written type arguments
+    targs: arena.Row<types.Type> = arena.Row<types.Type> {},
+    /// A candidate without values for its context parameters, or nil
+    without_context: types.FunSymPtr = types.FunSymPtr {},
+    /// What is expected of the call, for its integer literals
+    literal_want: check.OpenWant = check.OpenWant {},
+}
+
+/// The candidates that are left, or the type of the call if it is resolved, if only with an error.
+@derive(Copy)
+priv enum Narrowed {
+    Left(arena.Row<check.Callee>),
+    Resolved(types.Type),
+}
+
+/// Why no candidate can take the arguments, if their types aren't supported.
+@derive(Copy)
+priv struct CallRefusal {
+    is_unsupported: bool = false
+    why: arena.Bytes = arena.Bytes {}
+    feature: arena.Bytes = arena.Bytes {}
+}
+
+/// Resolves a call to one of `candidates`, see `resolve`.
+pub fn CheckerPtr.resolve1(c: check.CheckerPtr, x: syntax.CallPtr, candidates: arena.Row<check.Callee>, want: types.Type, sink: check.SystemPtr) -> types.Type needs { arena.Memory } {
+    let dropped = x.get().Dropped
+    if !dropped.is_nil() && !c.hasErrorAt(syntax.node(dropped).Pos(), arena.text("unexpected trailing lambda")) {
+        c.report(syntax.node(dropped).Pos(), "UNEXPECTED_TRAILING_LAMBDA_ON_A_NEW_LINE", "unexpected trailing lambda on a new line")
+        // K2 still checks it, as an argument nothing is expected of.
+        let _ = c.argValue(rt.Ptr<syntax.Node> { h: syntax.Call_Dropped.embedded(x.h) }, check.noWant, types.FunSymPtr {})
+        c.untypedExcessParams(x.get().Dropped)
+    }
+    let call = Resolution { c, x, candidates, name: candidates.at(0).f.get().Name, want, sink }
+    let refusal = CallRefusal { feature: arena.text("inline-only call") }
+    let fitting = call.taking_arguments(mut refusal)
+    if fitting.len() == 0 { return call.without_fitting(refusal) }
+    if fitting.len() != 1 || x.get().Names.is_nil() || !c.passedTwiceCands(x, candidates, fitting.at(0).f) { return call.among(fitting) }
+    let reported = c.get().diagnostics.errs.len()
+    let t = call.among(fitting)
+    c.noneForTwice(x, reported)
+    t
+}
+
+/// The candidates that can take the number and names of the arguments, and have values for their context parameters.
+// shortcut: they go into the caller's list, so `passedTwiceCands` and a second resolution miss those before them that don't fit, and find others twice, which can make the call ambiguous. Take a list of its own once a program shows the difference.
+priv fn Resolution.taking_arguments(mut call: Resolution, mut refusal: CallRefusal) -> arena.Row<check.Callee> needs { arena.Memory } {
+    let c = call.c
+    let x = call.x
+    let taking = call.candidates.sub(0, 0)
+    for i in 0..call.candidates.len() {
+        let callee = check.CalleePtr.new_(call.candidates.at(i))
+        if callee.get().f.get().Hidden { continue }
+        callee.set_f(c.ctxView(callee.get().f, x))
+        let (places, is_mapped) = check.mapArgs(callee.get().f, x)
+        if !is_mapped { continue }
+        let (contexts, has_contexts) = c.contextArgs(callee, x)
+        callee.set_ctx(contexts)
+        let f = callee.get().f
+        if !has_contexts {
+            call.without_context = f
+            continue
+        }
+        if f.get().Unsupported {
+            refusal.is_unsupported = true
+            if refusal.why.is_empty() {
+                refusal.why = f.get().Why
+                if !f.get().Feature.is_empty() { refusal.feature = f.get().Feature }
+            }
+            continue
+        }
+        callee.set_amap(places)
+        callee.set_names(x.get().Names)
+        taking.push(callee.get())
+    }
+    // In K2, a context argument that two implicit values fit for a parameter of the candidate's type parameters, context(t: T) under context(s: String, i: Int), makes it inapplicable, before its arguments are looked at: foo2(42) is
+    // then the other foo2(String)'s, a type mismatch.
+    let unambiguous = taking.duplicate().remove_matching({ callee => check.ambiguousGenericContext(callee) })
+    if unambiguous.len() > 0 && unambiguous.len() < taking.len() { return taking.sub(0, 0).with_all(unambiguous) }
+    taking
+}
+
+/// Reports a call that no candidate can take the arguments of. Gives its type all the same.
+priv fn Resolution.without_fitting(call: Resolution, refusal: CallRefusal) -> types.Type needs { arena.Memory } {
+    let Resolution { c, x, candidates, name, want, sink, targs, without_context, literal_want } = call
+    let at = x.get().exprBase.P
+    let is_named = !x.get().Names.is_nil()
+    let is_view = !without_context.is_nil() && !without_context.get().ViewOf.is_nil()
+    // The arguments fit a view (see `ctxView`), but for the contexts not passed by name.
+    if is_view {
+        if call.missing_context() is .Some(t) { return t }
+    } else if is_named && c.mappedArgErrors(x, name, candidates) {
+        return check.soleResult(candidates)
+    } else if is_named && c.namedArgError(x, candidates) {
+        let _ = c.args(x, check.CalleePtr {})
+        return check.soleResult(candidates)
+    } else if check.nonVarargSpreads(x, candidates).len() > 0 {
+        return call.without_spreads(check.nonVarargSpreads(x, candidates))
+    } else if check.spreadMisplaced(x, candidates) {
+        c.report(at, "NON_VARARG_SPREAD", "the spread operator (*foo) can only be applied in a vararg position")
+    } else if !refusal.why.is_empty() {
+        c.unsupported(at, refusal.feature.to_str(), "${refusal.why.to_str()}")
+    } else if !without_context.is_nil() {
+        if call.missing_context() is .Some(t) { return t }
+    } else if refusal.is_unsupported && c.report_missing_java_class(x, candidates) is .Some(t) {
+        // As in K2, the call has the type of the class that isn't found, on which members are unresolved.
+        if t.kind != .Invalid {
+            let _ = c.args(x, check.CalleePtr {})
+            return t
+        }
+    } else if refusal.is_unsupported {
+        c.unsupported(at, "unsupported types in signature", "'${name.to_str()}' uses types kc doesn't support")
+    } else if !candidates.any_match({ callee => !callee.f.get().Hidden }) {
+        // Only @Deprecated(level = HIDDEN) ones, as a Java method's.
+        c.report(at, "UNRESOLVED_REFERENCE", "unresolved reference: ${name.to_str()}")
+    } else if x.Trailing() && x.get().TrailingNL && check.newLineLambdaExcess(x, candidates) {
+        // kotlinc resolves the call without the lambda, which it reports.
+        x.DropTrailing()
+        return c.resolve1(x, candidates, want, sink)
+    } else {
+        c.arityError(x, name, candidates, want)
+        return check.soleResult(candidates)
+    }
+    let _ = c.args(x, check.CalleePtr {})
+    types.InvalidType
+}
+
+/// Reports that a context argument is missing. As in K2, the call has its function's type all the same, for the code around it: run { f() } is no less a T.
+priv fn Resolution.missing_context(call: Resolution) -> Option<types.Type> needs { arena.Memory } {
+    let f = call.without_context
+    call.c.noContextArg(call.x.get().exprBase.P, f)
+    if f.get().Contexts.len() == 1 { call.c.missingArgsUninferred(call.x, f, f.get().TypeParams, call.want.kind != .Invalid, arena.Table<i64, bool> {}) }
+    check.ensureFun(f)
+    if !f.get().Resolved || f.get().Ret.HasParams() || f.get().Ret.HasVars() { return .None }
+    let _ = call.c.args(call.x, check.CalleePtr {})
+    .Some(f.get().Ret)
+}
+
+/// Reports the `*` of the arguments at `places`, which no candidate takes as varargs, and resolves the call without them, as kotlinc does.
+priv fn Resolution.without_spreads(call: Resolution, places: arena.Row<i64>) -> types.Type needs { arena.Memory } {
+    let c = call.c
+    let args = call.x.get().Args
+    let stars = arena.Row.zeros<syntax.Pos>(places.len())
+    for k in 0..places.len() {
+        let spread = args.at(places.at(k))
+        stars.set(k, syntax.node(spread).Pos())
+        c.report(stars.at(k), "NON_VARARG_SPREAD", "the spread operator (*foo) can only be applied in a vararg position")
+        args.set(places.at(k), syntax.SpreadPtr.expect(spread).get().X)
+    }
+    let t = c.resolve1(call.x, call.candidates, call.want, call.sink)
+    for k in 0..places.len() {
+        // Of a literal that doesn't resolve too, whose error type K2 takes as nullable.
+        let argument = call.x.get().Args.at(places.at(k))
+        let held = syntax.node(argument).Type()
+        let is_unresolved = syntax.node(argument) is .Call(literal) && literal.get().CL && held.kind == .Invalid
+        if held.NonNull().IsArray() && types.MayBeNull(held) && !held.is_platform || is_unresolved { c.report(stars.at(k), "SPREAD_OF_NULLABLE", "the spread operator cannot be applied to a nullable array: ${c.shown(held)}") }
+    }
+    t
+}
+
+/// Resolves the call to one of those that can take the number of arguments.
+priv fn Resolution.among(mut call: Resolution, fitting: arena.Row<check.Callee>) -> types.Type needs { arena.Memory } {
+    let c = call.c
+    let x = call.x
+    call.targs = c.typeArgs(x)
+    if !call.targs.is_nil() {
+        match call.taking_type_arguments(fitting) {
+            .Left(taking) => { return call.infer(taking) }
+            .Resolved(t) => { return t }
+        }
+    }
+    // A generic call passed to one of several plain candidates, as listOf() in this(name, listOf()), is inferred with the candidate it fits.
+    let args = x.get().Args
+    let is_plain = !check.anyGeneric(fitting) && (fitting.len() == 1 || !check.hasLambda(args) && !check.hasCall(args) && !args.any_match({ argument => c.clBranchArg(argument) || check.lambdaBranchArg(argument) || check.assertedCall(argument) }))
+    if is_plain { c.resolvePlain(x, fitting, call.want) } else { call.infer(fitting) }
+}
+
+priv fn Resolution.taking_type_arguments(mut call: Resolution, fitting: arena.Row<check.Callee>) -> Narrowed needs { arena.Memory } {
+    let c = call.c
+    let x = call.x
+    let taking: arena.Row<check.Callee> = arena.Row<check.Callee> {}
+    for callee in fitting.view() { if callee.tparams.len() == call.targs.len() { taking.push(callee) } }
+    let (fallback, has_fallback) = check.wrongCountFallback(x, fitting, taking, call.sink)
+    if has_fallback && x != c.get().warnNotes.retypeArgs { return .Resolved(c.resolveWrongCount(x, call.name, taking, fallback, call.want)) }
+    if taking.len() == 0 {
+        if fitting.len() > 1 && !fitting.any_match({ callee => callee.tparams.len() > 0 }) {
+            c.report(x.get().exprBase.P, "NONE_APPLICABLE", "none of the ${fitting.len()} candidates for '${call.name.to_str()}' takes ${check.countArgs(call.targs.len()).to_str()}")
+            return call.refused()
+        }
+        let only = fitting.at(0)
+        if fitting.len() != 1 || only.tparams.len() == 0 || check.hasUnderscore(x.get().TypeArgs) || call.targs.any_match({ t => t.kind == .Invalid }) {
+            call.report_type_argument_count(only)
+            c.underscoresPast(x.get().TypeArgs, only.tparams.len())
+            return call.refused()
+        }
+        call.fit_type_arguments(only)
+        return .Left(fitting)
+    }
+    if taking.len() == 1 { return .Left(taking) }
+    // A candidate whose bounds the type arguments violate doesn't apply: x.myUse<AutoCloseable, Int>() isn't the overload of T2 : Closeable. If none fits, none applies, as in K2: f<Any>(1) of a fun <T : Number> f and a fun <T : CharSequence> f.
+    let within: arena.Row<check.Callee> = arena.Row<check.Callee> {}
+    for callee in taking.view() { if c.typeArgsFit(callee, x.get().TypeArgs, call.targs) { within.push(callee) } }
+    if within.len() == 0 && c.sameParamsWith(taking, call.targs) {
+        c.report(check.calleePos(x), "NONE_APPLICABLE", "none of the ${taking.len()} candidates for '${call.name.to_str()}' takes type arguments ${check.typesString(call.targs).to_str()} within its bounds")
+        return call.refused()
+    }
+    .Left(if within.len() > 0 { within } else { taking })
+}
+
+/// The call after an error, whose arguments are checked all the same.
+priv fn Resolution.refused(call: Resolution) -> Narrowed needs { arena.Memory } {
+    let _ = call.c.args(call.x, check.CalleePtr {})
+    .Resolved(types.InvalidType)
+}
+
+priv fn Resolution.report_type_argument_count(call: Resolution, callee: check.Callee) needs { arena.Memory } {
+    call.c.report(call.x.get().TypeArgs.at(0).get().P, "WRONG_NUMBER_OF_TYPE_ARGUMENTS", "${check.countArgs(callee.tparams.len()).to_str()} expected for '${call.name.to_str()}${types.TypeParamsString(callee.tparams).to_str()}'")
+}
+
+/// Leaves the type arguments that the only candidate has type parameters for, in order, and lets it infer the others, as K2 does: HashMap<String>() can't infer its V. FIR's type of a call given too many has error type arguments.
+priv fn Resolution.fit_type_arguments(mut call: Resolution, callee: check.Callee) needs { arena.Memory } {
+    let x = call.x
+    let n = callee.tparams.len()
+    // A Java constructor's own type parameters take no type arguments in a supertype's constructor call, which infers them: A<CharSequence>("", x) of class A<E> and its <T extends E> A(E, List<T>) gives E only. Elsewhere, as in K2, the call is
+    // given too few.
+    let own = callee.f.get().TypeParams.len()
+    let infers_own = x == call.c.get().checking.superCtorCall && callee.f.get().Name.is("<init>") && own > 0 && call.targs.len() == n - own
+    if !infers_own { call.report_type_argument_count(callee) }
+    let written = x.get().TypeArgs.sub(0, rt.min_i64(n, x.get().TypeArgs.len())).duplicate()
+    call.targs = call.targs.sub(0, rt.min_i64(n, call.targs.len()))
+    while written.len() < n {
+        written.push(syntax.TypeArgPtr.new_(syntax.TypeArg { P: x.get().TypeArgs.at(0).get().P, Underscore: true, Padded: !infers_own }))
+        call.targs = call.targs.with(types.InvalidType)
+    }
+    x.set_TypeArgs(written)
+}

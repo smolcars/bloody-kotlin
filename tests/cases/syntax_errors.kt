@@ -184,6 +184,8 @@ fun f(x: Any) = when (val = x) { else -> 1 }
 fun main() {}
 // CASE: 45 fun f() {
 // NAMES:
+// ONLY JETBRAINS: Main.kt:2:5: warning: RETURN_VALUE_NOT_USED
+// ONLY JETBRAINS: Main.kt:5:5: warning: RETURN_VALUE_NOT_USED
 fun f() {
     "\q"
 }
@@ -207,6 +209,7 @@ var v: String = ""
     set(value): String { field = value }; val c: Int = "s"
 // CASE: 49 fun f() {
 // NAMES:
+// ONLY JETBRAINS: Main.kt:2:23: warning: RETURN_VALUE_NOT_USED
 fun f() {
     val c: Int = "s"; "\q\z"
 }
@@ -223,6 +226,8 @@ fun f() {
 }
 // CASE: 52 fun f() {
 // NAMES:
+// ONLY JETBRAINS: Main.kt:2:29: warning: RETURN_VALUE_NOT_USED
+// ONLY JETBRAINS: Main.kt:2:5: warning: RETURN_VALUE_NOT_USED
 fun f() {
     "\q"; val c: Int = "s"; "\z"
 }
@@ -246,11 +251,13 @@ fun g() {}
 // ONLY JETBRAINS: Main.kt:2:18: CANNOT_INFER_PARAMETER_TYPE
 // ONLY JETBRAINS: Main.kt:2:18: NO_VALUE_FOR_PARAMETER
 // ONLY JETBRAINS: Main.kt:2:22: VARIABLE_WITH_NO_TYPE_NO_INITIALIZER
+// ONLY JETBRAINS: Main.kt:2:35: warning: RETURN_VALUE_NOT_USED
 fun f() {
     val q = 1 to val emptyList(); "\q\z"
 }
 // CASE: 55 fun f() {
 // NAMES:
+// ONLY JETBRAINS: Main.kt:2:28: warning: RETURN_VALUE_NOT_USED
 fun f() {
     val r = 1 + val x = 2; "\q\z"
 }

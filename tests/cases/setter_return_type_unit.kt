@@ -12,6 +12,16 @@ var Int.d: Int
     get() = this
     set(value): Nothing2 = println(this + value)
 
+// The class that uses `Computed` first has another Unit.
+class Other {
+    class Unit
+    fun get() = Computed().x
+}
+class Computed {
+    var x get() = 5
+        set(value): Unit { println(value) }
+}
+
 fun main() {
     val x = C()
     x.a = 1
@@ -19,4 +29,5 @@ fun main() {
     c = 1
     println("${x.a} ${x.b} $c")
     5.d = 6
+    Computed().x = Other().get()
 }

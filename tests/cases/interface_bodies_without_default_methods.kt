@@ -26,6 +26,11 @@ interface InContext { context(s: String) val x: Int get() = s.length }
 interface Visible { fun f() = 2; val x: Int get() = 3; val Int.e: Int get() = this + 4 }
 class BesideHidden : Hidden, Visible
 class BesideContext : Visible, InContext
+class ContextFirst : InContext, Visible
+class OnlyContext : InContext
+interface HoldsInContext<T> { context(t: T) var last: T get() = t; set(value) { println("last $value in $t") } }
+class NumberInContext : HoldsInContext<Int>
+class ByContext(i: InContext, h: HoldsInContext<String>) : InContext by i, HoldsInContext<String> by h
 
 /// The superclass has generated calls of the bodies that the interface beside it overrides.
 interface Bodies { val x: Int get() = 1; fun f() = 2; val String.e: Int get() = 3; fun <T> g(t: T) = "old $t"; fun d(a: Int = 1) = a }
@@ -54,6 +59,11 @@ fun main() {
     val beside = BesideHidden()
     println("${beside.f()} ${beside.x} ${with(beside) { 5.e }} ${beside.hidden()} ${BesideContext().x}")
     for (p in listOf<Plain>(BesideGeneric(), OfPlainAndOthers())) println("${p.p(1)} ${p.q}")
+    val delegated = ByContext(OnlyContext(), object : HoldsInContext<String> {})
+    for (i in listOf(BesideContext(), ContextFirst(), OnlyContext(), delegated)) println(with("four") { i.x })
+    println(ContextFirst().x)
+    with(5) { NumberInContext().last += 1 }
+    with("five") { delegated.last += "!" }
     val g: Holds<Int> = Generic()
     g.held = 8
     println(g.held + g.of(1))

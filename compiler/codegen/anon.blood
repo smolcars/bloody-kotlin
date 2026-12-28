@@ -126,13 +126,10 @@ pub fn GenPtr.copyObject(g: codegen.GenPtr, cd: syntax.ClassDeclPtr) -> bool nee
     defer { rt.gc_leave() }
     let mark_ = rt.defer_mark()
     defer { rt.defer_end(mark_) }
-    let saved = rt.Map.make<types.VarSymPtr, i64>(0)
-    let items = cd.Captures()
-    for index in 0i64..items.len() {
-        let v = items.at(index)
-        saved.set(v, g.slot(v))
-    }
-    rt.defer_call(rt.Func.of(87, rt.Ptr.new<(codegen.GenPtr, rt.Map<types.VarSymPtr, i64>)>((g, saved)).h))
+    // The class's methods have locals of their own. One of them can be what this copy is made in:
+    // it calls a lambda that calls the function again.
+    rt.defer_call(rt.Func.of(87, rt.Ptr.new<(codegen.GenPtr, rt.Map<types.VarSymPtr, i64>)>((g, g.shared().slots())).h))
+    g.shared().set_slots(rt.Map.make<types.VarSymPtr, i64>(0))
     let used = rt.Ptr.new<bool>(false)
     let t6_ = g.copyStack()
     let t7_ = g.reifiedSubst()
@@ -163,8 +160,8 @@ pub fn GenPtr.copyObject(g: codegen.GenPtr, cd: syntax.ClassDeclPtr) -> bool nee
 
 @overflow(wrap)
 pub fn GenPtr_copyObject_go1(env: u32) needs { rt.Go } {
-    let (t4_, t5_) = (rt.Ptr<(codegen.GenPtr, rt.Map<types.VarSymPtr, i64>)> { h: env }).get()
-    t4_.restoreSlots(t5_)
+    let (g, slots) = (rt.Ptr<(codegen.GenPtr, rt.Map<types.VarSymPtr, i64>)> { h: env }).get()
+    g.shared().set_slots(slots)
 }
 
 // nameObjects names the copies of the classes of the object expressions
@@ -202,6 +199,38 @@ pub fn GenPtr.nameObjects(g: codegen.GenPtr, d: syntax.FunDeclPtr, keep: (syntax
     }
     syntax.Inspect(d.Body().as_node(), { n => codegen.GenPtr_nameObjects_visit(keep, g, base, copied, n) })
     syntax.Inspect(d.ExprBody(), { n => codegen.GenPtr_nameObjects_visit(keep, g, base, copied, n) })
+}
+
+/// Gives the object expressions of an inline function their own names again, until restoreNames:
+/// for a copy of the function inside of another copy, which has renamed them.
+fn GenPtr.ownNames(g: codegen.GenPtr, d: syntax.FunDeclPtr) needs { rt.Go } {
+    rt.gc_enter()
+    defer { rt.gc_leave() }
+    if g.shared().renamed().len() == 0 { return }
+    let rename = rt.Ptr.new<rt.Func>(rt.Func {})
+    rename.set(rt.Func.of(1, rt.Ptr.new<(codegen.GenPtr, rt.Ptr<rt.Func>)>((g, rename)).h))
+    codegen.inspectFun(d, { n => g.own_name(rename, n) })
+}
+
+priv fn GenPtr.own_names_in(g: codegen.GenPtr, rename: rt.Ptr<rt.Func>, d: syntax.ClassDeclPtr) needs { rt.Go } {
+    syntax.InspectClass(d, { n => g.own_name(rename, n) })
+}
+
+priv fn GenPtr.own_name(g: codegen.GenPtr, rename: rt.Ptr<rt.Func>, n: rt.Iface) -> bool needs { rt.Go } {
+    rt.gc_enter()
+    defer { rt.gc_leave() }
+    if syntax.node(n) is .ObjectExpr(x) && !x.Decl().Sym().is_nil() {
+        let cd = x.Decl()
+        let renamed = g.shared().renamed()
+        for i in 0..renamed.len() {
+            if renamed.at(i).cls != cd.Sym() { continue }
+            gen.call_ClassDeclPtr_Str_Str(rename.get(), cd, cd.Sym().Name(), renamed.at(i).name)
+            g.shared().copies().delete(cd.Sym())
+            break
+        }
+        g.own_names_in(rename, cd)
+    }
+    true
 }
 
 @overflow(wrap)
@@ -310,6 +339,26 @@ pub fn outerLocal(cd: syntax.ClassDeclPtr) -> (types.ClassSymPtr, syntax.ClassDe
     return (o, syntax.ClassDeclPtr { h: gen.expect(o.Decl(), typeid.T_syntax_ClassDeclPtr).d.to_u32() })
 }
 
+/// Copies what the class `o` captured from the instance `self` of it to locals, and returns them:
+/// for the copy of an inline member, whose caller can have the same variables from another instance.
+fn GenPtr.memberCaptures(g: codegen.GenPtr, o: types.ClassSymPtr, r#self: i64) -> rt.Map<types.VarSymPtr, i64> needs { rt.Go } {
+    rt.gc_enter()
+    defer { rt.gc_leave() }
+    let own = rt.Map<types.VarSymPtr, i64> {}
+    if !o.Anonymous() && !o.Inner() && !o.Local() { return own }
+    if syntax.node(o.Decl()) is .ClassDecl(cd) {
+        let (_, od) = codegen.outerLocal(cd)
+        let captures = if od.is_nil() { cd.Captures() } else { cd.Captures().clipped().push_all(od.Captures()) }
+        let saved = rt.Map.make<types.VarSymPtr, i64>(0)
+        for i in 0i64..captures.len() { saved.set(captures.at(i), g.slot(captures.at(i))) }
+        g.loadCaptures(cd, r#self)
+        own = rt.Map.make<types.VarSymPtr, i64>(0)
+        for i in 0i64..captures.len() { own.set(captures.at(i), g.slot(captures.at(i))) }
+        g.restoreSlots(saved)
+    }
+    own
+}
+
 // loadCaptures copies the captures of class cd, of the instance in local
 // self, to locals, which the captured variables' slots become: those of
 // the class whose method is being generated, or of an inlined member's
@@ -362,16 +411,32 @@ pub fn GenPtr.inlineCallerName(g: codegen.GenPtr) -> rt.Str needs { rt.Go } {
     return name
 }
 
-// captureField returns the field that holds a capture of an object
-// expression's class.
-@overflow(wrap)
-pub fn captureField(cd: syntax.ClassDeclPtr, v: types.VarSymPtr) -> rt.Str needs { rt.Go } {
+/// The field that holds a capture of the class of an object expression or a local class.
+fn captureField(cd: syntax.ClassDeclPtr, v: types.VarSymPtr) -> rt.Str needs { rt.Go } {
+    codegen.distinctField(cd.Captures(), v, rt.Map<rt.Str, bool> {}, { o =>
+        if o == cd.OuterThis() || (o.Name().is("this$0") && cd.OuterThis().is_nil()) { rt.text("this$0") } else { rt.text("$").concat(o.Name()) }
+    })
+}
+
+/// The field of one of the captures of a class, which `plain` names. A copy of a lambda or an object
+/// can capture variables of several functions that have the same name: then a number follows.
+fn distinctField(captures: rt.Slice<types.VarSymPtr>, v: types.VarSymPtr, taken: rt.Map<rt.Str, bool>, plain: (types.VarSymPtr) -> rt.Str) -> rt.Str needs { rt.Go } {
     rt.gc_enter()
     defer { rt.gc_leave() }
-    if v == cd.OuterThis() || (v.Name().is("this$0") && cd.OuterThis().is_nil()) {
-        return rt.text("this$0")
+    let names = rt.Map.make<rt.Str, bool>(0)
+    rt.Map.copy_entries(names, taken)
+    for i in 0..captures.len() {
+        let name = plain(captures.at(i))
+        let base = rt.Str.trim_suffix(name, rt.text("$$inlined"))
+        let n = 0i64
+        while names.get(name) {
+            n += 1
+            name = base.concat(rt.text("$$inlined$")).concat(rt.Str.from_i64(n))
+        }
+        if captures.at(i) == v { return name }
+        names.set(name, true)
     }
-    return rt.text("$").concat(v.Name())
+    plain(v)
 }
 
 // outerCaptures copies, in the code of inner class cd of a local class or

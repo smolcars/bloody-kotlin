@@ -31,5 +31,16 @@ It also makes enums of the numbers in `const.blood`: `types.Kind`, `types.Varian
 `x.index()` gives the number of one, for a text or a record that knows nothing of `types`. A `match` that names all the
 variants has no `_` arm.
 
-A branch from before: merge the line as it was just before the script, run the script there too, commit, then
-`git merge -s ours <the commit with the script's result>`. `git diff <that commit> --stat` must only show your own changes.
+## A branch from before
+
+The result is `42f44ef7f` (#317), and `29dc43496` is the commit just before it. Don't merge the result first: the script
+stops on a checkout that has it already.
+
+```
+git merge 29dc43496
+python3 "$S/type_names.py"
+git add -A && git commit -m "Name the fields of a type, and make enums of its kinds"
+git merge -s ours 42f44ef7f
+git diff 42f44ef7f --stat                            # must only show your own changes
+git merge origin/proof/train5                        # and then what came after
+```

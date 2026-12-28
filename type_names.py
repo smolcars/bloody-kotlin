@@ -402,6 +402,8 @@ def after_the_lists_and_texts(text):
 
 
 def main():
+    if Path("compiler/types/builtin.blood").exists():
+        raise SystemExit("this checkout has the names already")
     for file in sorted(p for root in ("compiler", "tests") for p in Path(root).rglob("*.blood")):
         text = file.read_text()
         if file.name == "text.blood" and file.parent.name == "gen":

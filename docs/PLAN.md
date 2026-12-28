@@ -405,6 +405,15 @@ that returns one. None has a fix planned yet.
   crashes.
 - An inline `suspend` member that keeps a crossinline `suspend` lambda in one of
   its own: `ClassFormatError`.
+- JetBrains' compiler crashes when it copies a lambda of a public inline function
+  that we compiled, if the lambda starts with a `try` whose first instruction reads
+  the lambda's only captured variable: `{ try { s.trim() } catch (_: Exception) {
+  T::class.simpleName } }`. We store the variable in a local before the `try`.
+- It also crashes on a public inline function that we compiled, if a bound
+  reference is the default value of a functional parameter and a caller omits it:
+  `inline fun f(g: (Number) -> Number = Bo(1)::h)`.
+- `run { if (b) return@run StringBuilder("a"); StringBuffer("b") }.toString()`:
+  `VerifyError`, as the superclass of both isn't public.
 - A lambda in a local function of an object that is itself in a local function of
   an object, and calls that function: `ClassFormatError`.
 - `null as T` with a `Comparable` for a reified `T` says "non-null type
@@ -480,6 +489,9 @@ that returns one. None has a fix planned yet.
   the same value doesn't have to be exhaustive:
   `when (s) { A -> 1; else -> when (s) { A -> 2 } }`. A value that no branch takes
   throws a `NoWhenBranchMatchedException`. Enums and `if` are right.
+- What a Java class or function gives for a type parameter that can be null, where no
+  null fits: `fun <U> f(b: Box<U>): Any = b.get()` for a Java `class Box<T>`. The `U!`
+  can be null for kotlinc, so it refuses this. For a `Box<String?>` ours does too.
 - Metro: `@ContributesIntoSet` on a class that has no constructor to inject.
 - Compose: a composable call inside `runCatching { }`.
 - Compose: a `@Composable operator fun setValue`.

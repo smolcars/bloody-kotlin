@@ -38,12 +38,14 @@ this order:
    in full. Start with a trial on literals and branches beside the old code.
    Switch only when it is no worse, then delete the old code.
    - [x] [The core](INFERENCE.md), with tests that kotlinc 2.5.0 agrees with.
-   - [x] [Compare it](INFERENCE.md#compared-with-the-old-checker-and-kotlinc)
-     with the old code and kotlinc on the test suites. It types branches of
+   - [x] [Compare it](https://github.com/smolcars/bloody-kotlin/pull/22) with
+     the old code and kotlinc on the test suites. It types branches of
      finished values at least as well in every category.
-   - [ ] Switch literals and branches over and delete their old code.
+   - [x] Switch over the literals and branches whose parts have finished types.
+     The old rules stay for those that hold a generic call or a lambda.
    - [ ] Solve calls in the core as well: generic calls, overloads, lambdas
      and functional interfaces are done; the compiler doesn't use them yet.
+     Then delete the old rules.
 3. [x] **One parser.** `psi` and `lower` replaced the old parser in `syntax`,
    which couldn't parse some valid code and accepted some invalid code. The
    switch was approved on these conditions:
@@ -69,8 +71,8 @@ this order:
    order of its own.
 5. [ ] **Package-by-package rewrite**, from the leaves up.
 6. [ ] **Go's runtime.** The garbage collector is gone: the server restarts
-   instead. Goroutines, channels, panics and deferred calls are next. What is
-   left of the heap becomes a small typed arena.
+   instead. Channels and timers are gone too. Threads, panics and deferred
+   calls are next. What is left of the heap becomes a small typed arena.
 
 All of this is approved. Fixes for plugins and apps, the installer and a first
 release wait until it is done. Phase 6 needs a go-ahead first.
@@ -85,7 +87,7 @@ each part has one owner:
 
 | Part | Lines | Order |
 | --- | ---: | --- |
-| Runtime: `rt`, `parallel`, `schedule`, the server | 12,500 | Now. Its first step also removes 20,000 lines of bookkeeping from the other packages. |
+| Runtime: `rt`, `parallel`, the server | 12,500 | Now. Its first step also removes 20,000 lines of bookkeeping from the other packages. |
 | Tables and type numbers: `gen`, `typeid` | 18,700 | Now |
 | Library packages: the small ones, `kmeta`, `classfile`, `classpath`, `javasrc`, `types`, `driver`, `cmd` | 53,000 | Now, from the leaves up |
 | Plugins: Compose, serialization, Metro | 17,000 | Now, in this order, each into a [package of its own](../compiler/plugins). Parcelize is done. |
@@ -350,11 +352,14 @@ that returns one. None has a fix planned yet.
   `listOf(1)` outside a coroutine, is accepted as a call of Kotlin's.
 - `class D : J() { override var e = "" }`, where the Java class J overrides both
   accessors of `open var e = ""`.
+- Arithmetic of unsigned literals beside a signed one: `if (c) 1u + 2u else 1`. For K2
+  `1u + 2u` is no `UInt` yet. Where a `ULong` is expected of it, JetBrains' compiles
+  some programs that then throw a `ClassCastException`.
+- An unsigned literal beside a signed one, as in `run { if (c) 1u else 300 }`, where the
+  value of a lambda decides its type.
+- `(if (d) { ... })` in parentheses at the end of a branch. JetBrains' wants an `else`.
 - A lambda that returns a lambda, where only another type fits:
   `listOf(g({ 1L }) { }, g({ { 1 } }) { })` for a `<T> g(a: () -> T, b: (T) -> Unit)`.
-- An operator with an operand that never returns: `1 + stop()` with
-  `fun stop(): Nothing`. JetBrains' says "overload resolution ambiguity between
-  candidates" and lists every `Int.plus`.
 - In a multiplatform module, an alias of an alias: `expect class Text` with
   `actual typealias Text = StringBuilder`. JetBrains' says "right-hand side of
   'actual' type alias must be a class, not another type alias".
@@ -389,6 +394,20 @@ that returns one. None has a fix planned yet.
 - `KG<Long>.KIn.Inner` in a Java source, for a Kotlin `inner class KIn :
   Outer<T>()` in `KG<T>`: ours doesn't find the type, so any use of it is
   accepted.
+
+**Slow**
+
+- `if (c) a else b` takes twice as long with each level of type arguments, if
+  the classes of `a` and `b` share two generic interfaces, as in
+  `P<P<...>>` and `H<H<...>>` for `class P<E> : S<E>, C<E>` and
+  `class H<E> : S<E>, C<E>`. At 18 levels it takes 3 seconds. JetBrains' does the
+  same. The old checker and the new inference both work it out, so it ends for
+  good when the old one no longer joins branches. The new one then has to
+  remember which types it has compared, as it does for the types it has joined.
+- A long `else if` chain of integer literals without an expected type, as in
+  `val v = if (x == 0) 1 else if (x == 1) 2 ...`. Each branch adds a type variable that is
+  compared with all others. 100 branches take 0.3 seconds and 200 take 4. JetBrains'
+  needs 11 seconds for 100 and runs out of memory at 200. A `when` isn't affected.
 
 **Different messages**
 
@@ -447,6 +466,8 @@ that returns one. None has a fix planned yet.
 - A Java field of type `T.Inner` for a `T extends Outer<String>`: ours takes it
   as `T`.
 - `run { if (c) J.get() else throw e }`, also with a generic Kotlin function.
+- `run { try { when { c -> 1 } } finally { } }`, a `when` without an `else` at the end
+  of a `try` whose value is one.
 - `return` without a label in an inline function's lambda, inside an anonymous
   function.
 - `import kotlin.Int.Companion`. Importing its members works.

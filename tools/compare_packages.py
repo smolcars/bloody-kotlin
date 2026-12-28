@@ -439,7 +439,6 @@ def main():
         "TestEnvironment": "pass",
         "TestProcess": "pass",
         "TestArchives": "pass",
-        "TestInputs": "pass",
         "TestFormatting": "pass",
         "TestInspection": "pass",
     }

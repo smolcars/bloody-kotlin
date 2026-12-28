@@ -222,13 +222,28 @@ that returns one. None has a fix planned yet.
 
 **Different results at run time**
 
-- A lambda that reads a private property of the object expression it is in, when
-  that object is in an inline function that is called with a lambda:
-  `object { private val n = 2; fun go(): Int { val f = { n }; return f() + b() } }`
-  for a `crossinline b: () -> Int`. The copy of the object has no accessor for
-  `n`, so the call fails with a `NoSuchMethodError`.
-- A library's inner class with a `vararg` of unsigned numbers in its constructor
-  ends in a `ClassFormatError`.
+- A public inline function's object with a private property that holds another
+  object, and a lambda that reads it and is called in place: `object { private val
+  o = object {}; fun f() = { "$o${b()}" }() }` for a `crossinline b`. If we compiled
+  the library, a caller that JetBrains' compiled ends in a `NoSuchMethodError`.
+- `f()` in an inner class calls the outer class's `f` where JetBrains' calls a
+  property or function `f` of a superclass's companion, an extension property `f` of
+  a receiver, or a property that is smart cast to a function type from another:
+  `if (f is Function0<*>) f()` for an `Any`. The same goes for a property `f` of the
+  class if an argument is a reference, an anonymous function, an object or a call
+  with a lambda, for a `V?` property with a `V?.invoke()`, for an `invoke` with type
+  parameters and for a function type with context parameters.
+- `f()` in an inner class `N` of an inner class `M` invokes a property of `M` with a
+  top-level `invoke` where JetBrains' calls the function `f` of the class around `M`.
+- An anonymous function with another result type than the expected one compiles if a
+  variable or property `k` is called, as `k(fun(i: Int): String = "")` for a
+  `((Int) -> Int) -> Int`, and ends in a `VerifyError`.
+- A copied object of a library that JetBrains' compiled, whose private function or
+  setter writes a field and is inlined there: `VerifyError`. An example is `object {
+  private fun s(v: Int) { q = v }; var q = 1; override fun toString(): String { s(8);
+  return "$q${b()}" } }` for a `crossinline b`.
+- A protected `@JvmStatic` property of a superclass's companion, read in a copied
+  object: `IllegalAccessError`.
 - Two classes whose names differ only in case overwrite each other on a disk that
   ignores case, as on macOS.
 - A public inline function that calls an inline member of its own object, which
@@ -240,6 +255,24 @@ that returns one. None has a fix planned yet.
   crashes.
 - An inline `suspend` member that keeps a crossinline `suspend` lambda in one of
   its own: `ClassFormatError`.
+- An inline `suspend` member of a value class has no `$$forInline` method. A caller
+  that kotlinc compiles then fails with a `VerifyError`, or never ends if the member
+  has a local `suspend` function.
+- A copy of a library's inline `suspend` function that calls its lambda among the
+  arguments of another call, as in `listOf(f(a()), b())`: if the lambda suspends, its
+  result is `COROUTINE_SUSPENDED`, or the program fails.
+- `super.f()` where `f` is an inline member: code generation fails.
+- `override fun f(): Unit? = null` for a `fun f(): T?` of an `I<Unit>` is refused.
+- A public inline function that calls an `internal` inline member: kotlinc refuses it.
+- `@Suppress("NOT_YET_SUPPORTED_LOCAL_INLINE_FUNCTION")` has an effect only on the
+  local function itself and on those in it, not on a function or file around it.
+- An object in a member of a value class: `enclosingMethod` of its class throws an
+  `InternalError`, as it names the member without `-impl`.
+- The same goes for an object or a class in a local function of a lambda that is
+  copied into an object: it names a method of the class around the lambda.
+- Objects in default values and `this(...)` have no enclosing constructor or
+  function in reflection, and one in a companion's initializer has the companion
+  as its enclosing class where JetBrains' has the class around it.
 - JetBrains' compiler crashes when it copies a lambda of a public inline function
   that we compiled, if the lambda starts with a `try` whose first instruction reads
   the lambda's only captured variable: `{ try { s.trim() } catch (_: Exception) {
@@ -249,8 +282,6 @@ that returns one. None has a fix planned yet.
   `inline fun f(g: (Number) -> Number = Bo(1)::h)`.
 - `run { if (b) return@run StringBuilder("a"); StringBuffer("b") }.toString()`:
   `VerifyError`, as the superclass of both isn't public.
-- A lambda in a local function of an object that is itself in a local function of
-  an object, and calls that function: `ClassFormatError`.
 - `null as T` with a `Comparable` for a reified `T` says "non-null type
   java.lang.Comparable" where JetBrains' says "kotlin.Comparable".
 - An object in an inline function keeps `T` in its generic superclass, `Base<T>`,
@@ -327,6 +358,12 @@ that returns one. None has a fix planned yet.
 - What a Java class or function gives for a type parameter that can be null, where no
   null fits: `fun <U> f(b: Box<U>): Any = b.get()` for a Java `class Box<T>`. The `U!`
   can be null for kotlinc, so it refuses this. For a `Box<String?>` ours does too.
+- `wait()`, `notify()`, `notifyAll()`, `getClass()`, `clone()` and `finalize()` on an `Any`.
+  `Any` and Java's `Object` are one class for ours, so it takes Java's members for both.
+- `override fun annotationType()` in a class that extends `Annotation`, for the same
+  reason: Kotlin's has no such member. Ours even asks for it.
+- `class K : Exception(), J` for a Java `interface J { Throwable getCause(); }`. Kotlin's
+  `Throwable` has only the property `cause`, so kotlinc misses the method.
 - Metro: `@ContributesIntoSet` on a class that has no constructor to inject.
 - Compose: a composable call inside `runCatching { }`.
 - Compose: a `@Composable operator fun setValue`.
@@ -478,6 +515,18 @@ that returns one. None has a fix planned yet.
 
 **Refused, but valid**
 
+- `java.lang.Throwable::getMessage` and `java.lang.Throwable("x").getMessage()`. For ours both
+  names stand for Kotlin's `Throwable`. `(e as java.lang.Throwable).getMessage()` works.
+- `override fun getMessage(): Int` for a Kotlin interface, in an exception below a Java class
+  whose `getMessage()` is final. Ours takes the two for one method.
+- `when (x) { !is Int, !in 1..9 -> ... }`: the later conditions of a branch don't know
+  the smart cast of those before.
+- `when (x) { is String, !is Int -> 0; else -> x + 1 }`: the later branches don't know
+  that `x` is an `Int`.
+- `in 1..3` in a `when` if a generic `contains` of the program takes the subject.
+- `o?.A<Int>(3)` for an inner class `A`: `unresolved reference`.
+- `::f` where the class has a property `f` and the class around it a function `f`.
+- `run(::f)` with a member `f` of the class around it, as `T.run` is chosen.
 - Compose: a `try` around an object whose initializer declares a local `val m by D()` with
   a composable `getValue` and never reads `m`.
 - A contract's `callsInPlace(f, EXACTLY_ONCE)` with
@@ -501,15 +550,15 @@ that returns one. None has a fix planned yet.
   is one.
 - `D().u(1u, 2u)` for a Kotlin class that overrides a Java method with a boxed
   value class as parameter, `u(kotlin.UInt a, kotlin.UInt b)`: "ambiguous call".
-- `return` from a lambda through the `finally` of a value class's own
-  `inline fun`, called from another module.
+- `return` from a lambda of a `suspend inline fun` of a library's value class. Ours writes
+  no copy of such a member that others can inline.
+- `return` from a lambda that an inline member of a library's value class passes on to an
+  inline function, which passes it on again.
 - `::late.isInitialized` in an `init` block, for a `private lateinit var late` in a
   `companion { }` block of the class, with `-Xcompanion-blocks`: the compiler ends
   with an internal error.
 - Metro: a graph `G` in the default package beside a library's class `Impl`. Ours takes
   the generated `G.Impl` for it.
-- A lambda that returns from its caller, passed to a library's value class whose
-  `inline fun` calls it in a `try` with a `finally`.
 - An inline member of a library's value class whose object or lambda uses the
   member's lambda, if ours compiled the library: JetBrains' can't inline it.
 - In a library's `inline fun`, a `finally` block that passes its lambda on after

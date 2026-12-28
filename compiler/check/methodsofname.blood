@@ -8,6 +8,30 @@ pub fn CheckerPtr.javaMethods(c: CheckerPtr, class: types.ClassSymPtr, name: are
     let u = c.get().u.get()
     let kept = (if is_program { u.local } else { u.ext.get().tableShared.get().caches }).methods
     if kept.find(key) is .Some(known) { return known }
+    let methods = c.find_methods(class, name, false)
+    kept.set(key, methods)
+    methods
+}
+
+/// The methods of a name that can be the getter of a property. They include those that Kotlin has only as that property, as a Throwable's getMessage().
+pub fn CheckerPtr.getters_named(c: CheckerPtr, class: types.ClassSymPtr, name: arena.Bytes) -> arena.Row<types.FunSymPtr> needs { arena.Memory } {
+    if !c.namesSpecialGetter(class, name) { return c.javaMethods(class, name) }
+    let java = class
+    if name.is("getMessage") || name.is("getCause") {
+        // A Kotlin exception's own `fun getMessage(): Int` isn't the getter of its `message`, also in a Java class below it.
+        while !java.is_nil() && !declares_getter(java, name) { java = java.get().Super }
+    }
+    c.find_methods(if java.is_nil() { class } else { java }, name, true)
+}
+
+/// Whether a Java class itself has a method of a name without parameters.
+priv fn declares_getter(class: types.ClassSymPtr, name: arena.Bytes) -> bool needs { arena.Memory } {
+    class.Ensure()
+    isJavaClass(class) && class.get().Methods.get(name).any_match({ f => f.get().Params.len() == 0 && !f.get().Static })
+}
+
+/// The methods for `javaMethods`, also those that are properties to Kotlin if `with_getters` is set.
+priv fn CheckerPtr.find_methods(c: CheckerPtr, class: types.ClassSymPtr, name: arena.Bytes, with_getters: bool) -> arena.Row<types.FunSymPtr> needs { arena.Memory } {
     let methods = c.with_unlike_types(class, name, methods_of_name(class, name))
     if methods.len() == 0 && (class.get().Interface || class.get().Array) && is_member_of_any(name) {
         // A Kotlin interface's supertypes, as its metadata gives them, end without Any: a function value's `f.equals(g)` is Object's. So
@@ -18,15 +42,15 @@ pub fn CheckerPtr.javaMethods(c: CheckerPtr, class: types.ClassSymPtr, name: are
     for i in 0..methods.len() { c.inheritExtDefaults(methods.at(i)) }
     if methods.len() > 0 {
         let hidden = c.hidden_methods(class, name)
+        if with_getters { hidden.is_kotlins = false }
         if methods.any_match({ f => hidden.has(f) }) { methods = methods.duplicate().remove_matching({ f => hidden.has(f) }) }
+        if name.is("toArray") { methods = methods.duplicate().remove_matching({ f => is_of_mapped_collection(f.get().Owner) }) }
     }
     methods = c.with_not_overridden(class, name, methods)
     methods = c.intersectionDefaults(class, methods)
     methods = c.with_function_types(class, methods)
     methods = c.enhancedOverrides(class, methods)
-    methods = c.with_first_parameters(class, methods)
-    kept.set(key, methods)
-    methods
+    c.with_first_parameters(class, methods)
 }
 
 /// The methods of a name of a class and its supertypes, without those that others override or that Kotlin sees as something else.
@@ -48,7 +72,7 @@ priv fn add_methods_of(class: types.ClassSymPtr, above: types.ClassSymPtr, name:
         return
     }
     // kotlin.Annotation, which has only Any's members: not java.lang.annotation.Annotation's annotationType().
-    if above != class && above.get().Name.is("java/lang/annotation/Annotation") && sees_kotlin_annotation(class) { return }
+    if !class.get().JavaItself && above.get().Name.is("java/lang/annotation/Annotation") && sees_kotlin_annotation(class) { return }
     let first_here = seen.len()
     let own: Vec<arena.Bytes> = []
     let methods = above.get().Methods.get(name)
@@ -109,6 +133,8 @@ priv struct HiddenMethods {
     is_getter: bool
     // Java's method without parameters is a property or a conversion to Kotlin.
     is_kotlins: bool
+    // Java's charAt(int) is Kotlin's `get`.
+    is_char_at: bool
     // Only code of a subclass calls it, as `super.f()`.
     is_for_super: bool
 }
@@ -121,6 +147,7 @@ priv fn CheckerPtr.hidden_methods(c: CheckerPtr, class: types.ClassSymPtr, name:
         // A Java method of Number, or of a subclass, with the Java name of one of its conversions is that conversion to Kotlin:
         // `n.intValue()` is unresolved, `n.toInt()` not. So is one that it overrides, from an interface too.
         is_kotlins: library.is_java_conversion(name.view()) && c.isSubclassOf(class, arena.text("java/lang/Number")) || c.namesSpecialGetter(class, name),
+        is_char_at: name.is("charAt") && c.isCharSequence(class),
         is_for_super: c.hiddenButForSuper(class, name),
     }
 }
@@ -130,6 +157,7 @@ priv fn HiddenMethods.has(hidden: HiddenMethods, f: types.FunSymPtr) -> bool nee
     let owner = f.get().Owner
     if owner.is_nil() || !owner.get().External { return false }
     if hidden.is_kotlins && f.get().Params.len() == 0 && !f.get().Static && !owner.get().FromKotlin { return true }
+    if hidden.is_char_at && takes_index(f) { return true }
     if !owner.get().KotlinName.is_empty() { return false }
     // A Java interface's getX() that a Kotlin property's accessor implements is the property's, which code reads by its name: a call getX()
     // is unresolved, as in Kotlin.
@@ -140,12 +168,22 @@ priv fn HiddenMethods.has(hidden: HiddenMethods, f: types.FunSymPtr) -> bool nee
     hidden.is_getter && !f.get().Static && isJavaClass(owner) && kotlinAccessorImplements(owner, owner, f, true) && !overridesKotlinFun(owner, f)
 }
 
-/// Whether a name is that of a JDK method without parameters that is a property of the class to Kotlin, but not under a getter's name, as
-/// K2's BuiltinSpecialProperties: `e.name()` of an enum is no call of Enum's name(), nor `map.entrySet()` of a HashMap's.
+/// Whether a class is one of Kotlin's collections, which don't have Java's toArray(). Java's classes and Kotlin ones that declare it do.
+fn is_of_mapped_collection(owner: types.ClassSymPtr) -> bool needs { arena.Memory } { !owner.is_nil() && !owner.get().KotlinName.is_empty() && !owner.get().FromKotlin }
+
+/// Whether a Java method only takes an int, as charAt(int) does.
+fn takes_index(f: types.FunSymPtr) -> bool needs { arena.Memory } {
+    f.get().Params.len() == 1 && types.Type.same(f.get().Params.at(0).get().Type.Flex(), types.IntType) && !f.get().Static && !f.get().Owner.get().FromKotlin
+}
+
+/// Whether a name is that of a JDK method without parameters that is only a property of the class to Kotlin, as K2's
+/// BuiltinSpecialProperties: `e.name()` of an enum is no call of Enum's name(), nor `map.entrySet()` of a HashMap's, nor
+/// `e.getMessage()` of an exception.
 fn CheckerPtr.namesSpecialGetter(c: CheckerPtr, class: types.ClassSymPtr, name: arena.Bytes) -> bool needs { arena.Memory } {
     if name.is("name") || name.is("ordinal") { return c.isSubclassOf(class, arena.text("java/lang/Enum")) }
     if name.is("keySet") || name.is("values") || name.is("entrySet") { return c.isSubclassOf(class, arena.text("java/util/Map")) }
     if name.is("size") { return c.hasSize(class) }
+    if name.is("getMessage") || name.is("getCause") { return c.isSubclassOf(class, arena.text("java/lang/Throwable")) }
     name.is("length") && c.isCharSequence(class)
 }
 

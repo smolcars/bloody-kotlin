@@ -1,4 +1,4 @@
-// What the statements of tools/compare_generated.py call. Each overload says which one it is, and
+// What the statements of tools/proof/compare_generated.blood call. Each overload says which one it is, and
 // show() names the class of a value, so that a literal of the wrong type is seen.
 fun show(x: Any?): String = when (x) {
     null -> "null"

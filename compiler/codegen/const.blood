@@ -1,1371 +1,454 @@
+/// Which expressions are constants for codegen, and the instructions that push constants.
 namespace codegen
 
-// of computes the value of a constant expression: literals, string
-// concatenation, arithmetic on Int and Long, and other const properties.
-// Int, Long, Char, Byte, Short and Boolean values are int64s, Doubles
-// float64s, Floats float32s and Strings strings. depth guards against a
-// const that refers to itself.
-@overflow(wrap)
-pub fn Evaluator.of(ev: codegen.Evaluator, e: syntax.Node, depth: i64) -> (rt.Iface, bool) needs { rt.Go } {
-    if depth > 32 || e.is_nil() {
-        return (rt.Iface {}, false)
-    }
+/// Where an expression is that may be constant.
+@derive(Copy, Eq)
+priv enum ConstantRules {
+    /// Anywhere: only what kotlinc folds in ordinary code.
+    Folded
+    /// Where Kotlin requires a constant, as for a `const val` or an annotation's argument: also unsigned numbers, the names
+    /// of enum entries and calls of the standard library's functions.
+    Required
+}
+
+/// The value of an expression that kotlinc folds in ordinary code.
+fn constant_of(x: syntax.Node) -> Option<constants.Constant> needs { arena.Memory } { ConstantRules.Folded.value(x, 0) }
+
+/// The value of a checked expression where Kotlin requires a constant.
+pub fn required_constant(x: syntax.Node) -> Option<constants.Constant> needs { arena.Memory } { ConstantRules.Required.value(x, 0) }
+
+/// `depth` guards against a constant that refers to itself.
+priv fn ConstantRules.value(rules: ConstantRules, e: syntax.Node, depth: u64) -> Option<constants.Constant> needs { arena.Memory } {
+    if depth > 32 || e.is_nil() { return .None }
     match syntax.node(e) {
-        .IntLit(e) => {
-            if e.Unsigned() {
-                let w = codegen.unsignedWidth((syntax.ExprBasePtr { h: e.h }).Type())
-                if w != 0 && ev.full {
-                    return (rt.Iface { t: typeid.T_int64, d: codegen.unsignedBits(e.Val().to_u64(), w).to_u64() }, true)
-                }
-                return (rt.Iface {}, false)
-            }
-            if (syntax.ExprBasePtr { h: e.h }).Type().K == types.Int {
-                return (rt.Iface { t: typeid.T_int64, d: e.Val().to_i32().to_i64().to_u64() }, true)
-            }
-            return (rt.Iface { t: typeid.T_int64, d: e.Val().to_u64() }, true)
+        .IntLit(x) => {
+            let k = kind_of(type_of(e))
+            if x.Unsigned() { return if rules == .Required && k.is_unsigned() { .Some(.Whole(k.wrap(x.Val()))) } else { .None } }
+            .Some(.Whole(if k == .Int { k.wrap(x.Val()) } else { x.Val() }))
         }
-        .DoubleLit(e) => {
-            return (rt.Iface { t: typeid.T_float64, k: 2, d: std.f64.to_bits(e.Val()) }, true)
+        .DoubleLit(x) => .Some(.Double(x.Val()))
+        .FloatLit(x) => .Some(.Float(x.Val()))
+        .CharLit(x) => .Some(.Whole(x.Val().to_i64()))
+        .BoolLit(x) => .Some(.Whole(if x.Val() { 1 } else { 0 }))
+        .StringLit(x) => rules.template(x, depth)
+        // An imported member, or `this.x`.
+        .Ident(x) => if x.Sym().is_nil() && !x.Member().is_nil() { rules.value(x.Member().as_node(), depth + 1) } else { rules.variable(x.Sym(), depth) }
+        .Member(x) => rules.member(x, depth)
+        .Unary(x) => rules.unary(x, depth)
+        .Binary(x) => rules.binary(x, depth)
+        .Index(x) => if rules == .Required { rules.character(x, depth) } else { .None }
+        .Checked(x) => if rules == .Required && x.SAM().is_nil() { rules.value(x.X(), depth + 1) } else { .None }
+        .Call(x) => {
+            if widened_literal(e) is .Some(n) { return .Some(.Whole(n)) }
+            if rules == .Folded { return if is_folded_call(x) { rules.call(x, depth) } else { .None } }
+            let to = kind_of(type_of(e))
+            if to.is_unsigned() && !x.Ctor().is_nil() && x.Args().len() == 1 {
+                // `UInt(1)`
+                let bits = rules.value(x.Args().at(0), depth + 1) ?? { return .None }
+                return if bits is .Whole(n) { .Some(.Whole(to.wrap(n))) } else { .None }
+            }
+            rules.call(x, depth)
         }
-        .FloatLit(e) => {
-            return (rt.Iface { t: typeid.T_float32, k: 2, d: std.f64.to_bits(e.Val().to_f64()) }, true)
-        }
-        .CharLit(e) => {
-            return (rt.Iface { t: typeid.T_int64, d: e.Val().to_i64().to_u64() }, true)
-        }
-        .BoolLit(e) => {
-            if e.Val() {
-                return (rt.Iface { t: typeid.T_int64, d: 1i64.to_u64() }, true)
-            }
-            return (rt.Iface { t: typeid.T_int64, d: 0i64.to_u64() }, true)
-        }
-        .StringLit(e) => {
-            let s = rt.Str { v: 0 }
-            let items = e.Parts()
-            for index in 0i64..items.len() {
-                let part = items.at(index)
-                if part.X.is_nil() {
-                    s = s.concat(part.Lit)
-                    continue
-                }
-                let (_, ok) = syntax.NullLitPtr.narrow(part.X)
-                if ok {
-                    s = s.concat(rt.text("null"))
-                    // "1 ${null}"
-                    continue
-                }
-                let (v, ok) = ev.of(part.X, depth + 1)
-                if !ok {
-                    return (rt.Iface {}, false)
-                }
-                let (t4_, t5_) = ev.stringOf(v, syntax.node(part.X).Type())
-                let str = t4_
-                ok = t5_
-                if !ok {
-                    return (rt.Iface {}, false)
-                }
-                s = s.concat(str)
-            }
-            return (bridge.text(s), true)
-        }
-        .Ident(e) => {
-            if e.Sym().is_nil() && !e.Member().is_nil() {
-                return ev.of(e.Member().as_node(), depth + 1)
-                // an imported member, or this.X
-            }
-            return ev.constRef(e.Sym(), depth)
-        }
-        .Member(e) => {
-            if e.Prop().is_nil() && e.Name().is("length") && (!e.Safe()) && syntax.node(e.X()).Type().K == types.String && (!syntax.node(e.X()).Type().N) {
-                // A constant String's length, in UTF-16 units: "abc".length.
-                let (v, ok) = ev.of(e.X(), depth + 1)
-                if ok {
-                    let (s, ok) = { if v.t == typeid.T_string { (rt.Str { v: v.d }, true) } else { (rt.Str {}, false) } }
-                    if ok {
-                        return (rt.Iface { t: typeid.T_int64, d: jvmstring.utf16_len(s.raw()) }, true)
-                    }
-                }
-                return (rt.Iface {}, false)
-            }
-            if e.Builtin() == types.CharCode && (!e.Safe()) {
-                return ev.of(e.X(), depth + 1)
-                // a constant Char's code
-            }
-            if ev.full {
-                let name = codegen.enumName(e)
-                if !rt.Str.eq(name, rt.Str { v: 0 }) {
-                    return (bridge.text(name), true)
-                    // E.A.name
-                }
-                if e.Builtin() == types.RefName {
-                    if syntax.node(e.X()) is .Lambda(l) && !l.Ref().is_nil() {
-                        return (bridge.text(l.RefName()), true)
-                        // O::f.name, which doesn't read O
-                    }
-                    return ev.of(e.X(), depth + 1)
-                    // ::f.name, the literal
-                }
-            }
-            if !e.Static().is_nil() && !e.Field().is_nil() {
-                if codegen.companion_constant(e.Static().Name(), e.Name()) is .Some(v) {
-                    return (rt.Iface { t: typeid.T_int64, d: v.to_u64() }, true)
-                    // Char.MAX_VALUE
-                }
-                return ev.constRef(e.Field(), depth)
-                // Activity.RESULT_OK
-            }
-            return ev.constRef(e.Prop(), depth)
-        }
-        .Unary(e) => {
-            let (v, ok) = codegen.literalUnaryLong(e)
-            if ok {
-                return (rt.Iface { t: typeid.T_int64, d: v.to_u64() }, true)
-            }
-            let (v, ok) = ev.of(e.X(), depth + 1)
-            if (!ok) || !e.Call().is_nil() {
-                return (rt.Iface {}, false)
-            }
-            match e.Op() {
-                syntax.MINUS => {
-                    let t7_ = v
-                    match t7_.t {
-                        // int64
-                        4 => {
-                            let v = t7_.d.to_i64()
-                            return (rt.Iface { t: typeid.T_int64, d: codegen.wrap(-v, (syntax.ExprBasePtr { h: e.h }).Type()).to_u64() }, true)
-                        }
-                        // float64
-                        27 => {
-                            let v = std.f64.from_bits(t7_.d)
-                            return (rt.Iface { t: typeid.T_float64, k: 2, d: std.f64.to_bits(-v) }, true)
-                        }
-                        // float32
-                        26 => {
-                            let v = std.f64.from_bits(t7_.d).to_f32()
-                            return (rt.Iface { t: typeid.T_float32, k: 2, d: std.f64.to_bits((-v).to_f64()) }, true)
-                        }
-                        _ => {}
-                    }
-                }
-                syntax.PLUS => {
-                    return (v, true)
-                }
-                syntax.NOT => {
-                    let (b, ok) = { if v.t == typeid.T_int64 { (v.d.to_i64(), true) } else { (0i64, false) } }
-                    if ok && syntax.node(e.X()).Type().K == types.Bool {
-                        return (rt.Iface { t: typeid.T_int64, d: (1i64 - b).to_u64() }, true)
-                    }
-                }
-                _ => {}
-            }
-        }
-        .Binary(e) => {
-            if ev.full && (!e.Call().is_nil() || (syntax.node(e.X()).Type().K == types.String && e.Op() != syntax.PLUS)) {
-                // An unsigned integer's operator, or Strings' comparison.
-                return ev.constOperator(e, depth)
-            }
-            return ev.constBinary(e, depth)
-        }
-        .Index(e) => {
-            if ev.full {
-                return ev.constIndex(e, depth)
-            }
-        }
-        .Checked(e) => {
-            if ev.full && e.SAM().is_nil() {
-                return ev.of(e.X(), depth + 1)
-            }
-        }
-        .Call(e) => {
-            let (v, ok) = codegen.literalCallLong(e)
-            if ok {
-                return (rt.Iface { t: typeid.T_int64, d: v.to_u64() }, true)
-            }
-            let w = codegen.unsignedWidth((syntax.ExprBasePtr { h: e.h }).Type())
-            if w != 0 && ev.full && !e.Ctor().is_nil() && e.Args().len() == 1 {
-                // UInt(1): an unsigned type's constructor of a constant
-                // of its signed type, as kotlinc evaluates it.
-                let (v, ok) = ev.of(e.Args().at(0), depth + 1)
-                if ok {
-                    let (n, ok) = { if v.t == typeid.T_int64 { (v.d.to_i64(), true) } else { (0i64, false) } }
-                    if ok {
-                        return (rt.Iface { t: typeid.T_int64, d: codegen.unsignedBits(n.to_u64(), w).to_u64() }, true)
-                    }
-                }
-                return (rt.Iface {}, false)
-            }
-            let v: rt.Iface = rt.Iface {}
-            let ok = false
-            let done = true
-            match e.Builtin() {
-                types.Bitwise => {
-                    let (t8_, t9_) = ev.constBitwise(e, depth)
-                    v = t8_
-                    ok = t9_
-                }
-                types.ToInt | types.ToLong | types.ToShort | types.ToByte | types.ToChar => {
-                    let (t10_, t11_) = ev.constConvert(e, depth)
-                    v = t10_
-                    ok = t11_
-                }
-                types.ToFloat | types.ToDouble => {
-                    let (t12_, t13_) = ev.constFloat(e, depth)
-                    v = t12_
-                    ok = t13_
-                }
-                _ => {
-                    done = false
-                }
-            }
-            if ok || (done && (!ev.full)) {
-                return (v, ok)
-                // in full mode, Char(code) and an unsigned integer's are constCall's
-            }
-            let (s, ok) = ev.constTrim(e, depth)
-            if ok {
-                return (bridge.text(s), true)
-            }
-            if ev.full {
-                return ev.constCall(e, depth)
-            }
-        }
-        _ => {}
+        _ => .None
     }
-    return (rt.Iface {}, false)
 }
 
-// stringOf returns constant v of type t as a string template shows it:
-// an unsigned integer's only in full mode.
-@overflow(wrap)
-pub fn Evaluator.stringOf(ev: codegen.Evaluator, v: rt.Iface, t: types.Type) -> (rt.Str, bool) needs { rt.Go } {
-    if ev.full {
-        return codegen.stringOf(v, t)
+priv fn ConstantRules.template(rules: ConstantRules, x: syntax.StringLitPtr, depth: u64) -> Option<constants.Constant> needs { arena.Memory } {
+    let parts = x.Parts().view()
+    // Without a copy, as a long text can be read in many places.
+    if parts.len() == 1 && parts[0].X.is_nil() { return .Some(.Text(arena.Bytes.of_text(parts[0].Lit))) }
+    let text: Vec<u8> = []
+    for part in parts {
+        if part.X.is_nil() {
+            text.push_bytes(part.Lit.raw())
+        } else if syntax.node(part.X) is .NullLit(_) {
+            text.push_bytes("null")
+        } else {
+            let value = rules.value(part.X, depth + 1) ?? { return .None }
+            let shown = rules.shown(value, kind_of(type_of(part.X))) ?? { return .None }
+            if parts.len() == 1 { return .Some(.Text(shown)) }
+            text.push_bytes(shown.view())
+        }
     }
-    return codegen.constString(v, t)
+    .Some(.Text(arena.Bytes.of(text)))
 }
 
-// constRef returns the value of const property p, or of a constant
-// field from the class path.
-@overflow(wrap)
-pub fn Evaluator.constRef(ev: codegen.Evaluator, p: types.VarSymPtr, depth: i64) -> (rt.Iface, bool) needs { rt.Go } {
-    if !p.is_nil() && !p.Constant().is_nil() {
-        return (p.Constant(), true)
-        // a Java constant, or a compiled Kotlin one
-    }
-    if p.is_nil() || (!p.Const()) {
-        return (rt.Iface {}, false)
-    }
-    let (pd, ok) = syntax.PropDeclPtr.narrow(p.Decl())
-    if !ok {
-        return (rt.Iface {}, false)
-    }
-    return ev.of(pd.Init(), depth + 1)
+/// A constant as a template shows it.
+priv fn ConstantRules.shown(rules: ConstantRules, c: constants.Constant, k: constants.Kind) -> Option<arena.Bytes> needs { arena.Memory } {
+    if rules == .Folded && k.is_unsigned() { .None } else { c.shown(k) }
 }
 
-// literalUnaryLong returns the value of -x or +x, for arithmetic of
-// integer literals x, that is a Long because a Long is expected, val n:
-// Long = -(1 shl 31), which kotlinc computes as Ints too: -2147483648.
-@overflow(wrap)
-pub fn literalUnaryLong(x: syntax.UnaryPtr) -> (i64, bool) needs { rt.Go } {
-    if x.T_K() != types.Long || x.T_N() || !x.Call().is_nil() || (x.Op() != syntax.MINUS && x.Op() != syntax.PLUS) {
-        return (0i64, false)
-    }
-    let (v, ok) = codegen.literalInt(x.as_node(), 0)
-    return (v.to_i64(), ok)
+/// The value of a `const val`, or of a constant field of the class path.
+priv fn ConstantRules.variable(rules: ConstantRules, p: types.VarSymPtr, depth: u64) -> Option<constants.Constant> needs { arena.Memory } {
+    if p.is_nil() { return .None }
+    if !p.Constant().is_nil() { return known_constant(p.Constant()) }
+    if !p.Const() { return .None }
+    let (declared, is_property) = syntax.PropDeclPtr.narrow(p.Decl())
+    if is_property { rules.value(declared.Init(), depth + 1) } else { .None }
 }
 
-// wrap truncates an Int's value to 32 bits.
-@overflow(wrap)
-pub fn wrap(v: i64, t: types.Type) -> i64 needs { rt.Go } {
-    if t.K == types.Int {
-        return v.to_i32().to_i64()
+priv fn ConstantRules.member(rules: ConstantRules, x: syntax.MemberPtr, depth: u64) -> Option<constants.Constant> needs { arena.Memory } {
+    // `isInitialized` may have no receiver to have a type, as in `::p.isInitialized`.
+    if x.Prop().is_nil() && x.Name().is("length") && !x.Safe() && type_of(x.X()).K == types.String && !type_of(x.X()).N {
+        let value = rules.value(x.X(), depth + 1) ?? { return .None }
+        return if value is .Text(text) { .Some(.Whole(jvmstring.utf16_len(text.view()).to_i64())) } else { .None }
     }
-    return v
+    if x.Builtin() == types.CharCode && !x.Safe() { return rules.value(x.X(), depth + 1) }
+    if rules == .Required {
+        // `E.A.name`
+        if enum_name(x) is .Some(name) { return .Some(.Text(name)) }
+        if x.Builtin() == types.RefName {
+            // `O::f.name`, which doesn't read `O`.
+            if syntax.node(x.X()) is .Lambda(l) && !l.Ref().is_nil() { return .Some(.Text(arena.Bytes.of_text(l.RefName()))) }
+            return rules.value(x.X(), depth + 1)
+        }
+    }
+    if x.Static().is_nil() || x.Field().is_nil() { return rules.variable(x.Prop(), depth) }
+    // `Char.MAX_VALUE`, or a constant of a Java class.
+    if companion_constant(x.Static().Name().to_str(), x.Name().to_str()) is .Some(n) { return .Some(.Whole(n)) }
+    rules.variable(x.Field(), depth)
 }
 
-@overflow(wrap)
-pub fn Evaluator.constBinary(ev: codegen.Evaluator, e: syntax.BinaryPtr, depth: i64) -> (rt.Iface, bool) needs { rt.Go } {
-    if !e.Call().is_nil() {
-        return (rt.Iface {}, false)
+priv fn ConstantRules.unary(rules: ConstantRules, x: syntax.UnaryPtr, depth: u64) -> Option<constants.Constant> needs { arena.Memory } {
+    if widened_literal(x.as_node()) is .Some(n) { return .Some(.Whole(n)) }
+    if !x.Call().is_nil() { return .None }
+    let value = rules.value(x.X(), depth + 1) ?? { return .None }
+    let from = kind_of(type_of(x.X()))
+    match x.Op() {
+        syntax.MINUS => constants.unary(.UnaryMinus, value, from, if x.T_K() == types.Int { .Int } else { .Long })
+        syntax.PLUS => .Some(value)
+        // A class file can have a number other than 0 and 1 for a Boolean, which `not()` changes differently.
+        syntax.NOT => if value is .Whole(n) && from == .Boolean { .Some(.Whole(1 - n)) } else { .None }
+        _ => .None
     }
-    let (x, ok) = ev.of(e.X(), depth + 1)
-    if !ok {
-        return (rt.Iface {}, false)
-    }
-    let (t1_, t2_) = ev.of(e.Y(), depth + 1)
-    let y = t1_
-    ok = t2_
-    if !ok {
-        return (rt.Iface {}, false)
-    }
-    if e.Op() == syntax.PLUS && syntax.node(e.X()).Type().K == types.String {
-        let (s, ok) = ev.stringOf(y, syntax.node(e.Y()).Type())
-        if !ok {
-            return (rt.Iface {}, false)
-        }
-        return (rt.Iface { t: typeid.T_string, k: 1, d: (rt.Str { v: gen.expect(x, typeid.T_string).d }).concat(s).v }, true)
-    }
-    let t = (syntax.ExprBasePtr { h: e.h }).Type()
-    if t.K == types.Float || t.K == types.Double {
-        return codegen.constArith(e.Op(), x, y, t.K == types.Float)
-    } else if t.K == types.Bool {
-        let t3_ = syntax.node(e.X()).Type()
-        let t4_ = syntax.node(e.Y()).Type()
-        return codegen.constCompare(e.Op(), x, y, t3_, t4_)
-    }
-    let (a, ok1) = { if x.t == typeid.T_int64 { (x.d.to_i64(), true) } else { (0i64, false) } }
-    let (b, ok2) = { if y.t == typeid.T_int64 { (y.d.to_i64(), true) } else { (0i64, false) } }
-    if (!ok1) || (!ok2) {
-        return (rt.Iface {}, false)
-    }
-    if t.K == types.Char {
-        // Char + Int and Char - Int, a Char.
-        match e.Op() {
-            syntax.PLUS => {
-                return (rt.Iface { t: typeid.T_int64, d: (a + b).to_u16().to_i64().to_u64() }, true)
-            }
-            syntax.MINUS => {
-                return (rt.Iface { t: typeid.T_int64, d: (a - b).to_u16().to_i64().to_u64() }, true)
-            }
-            _ => {}
-        }
-        return (rt.Iface {}, false)
-    }
-    if t.K != types.Int && t.K != types.Long {
-        return (rt.Iface {}, false)
-    }
-    match e.Op() {
-        syntax.PLUS => {
-            return (rt.Iface { t: typeid.T_int64, d: codegen.wrap(a + b, t).to_u64() }, true)
-        }
-        syntax.MINUS => {
-            return (rt.Iface { t: typeid.T_int64, d: codegen.wrap(a - b, t).to_u64() }, true)
-        }
-        syntax.STAR => {
-            return (rt.Iface { t: typeid.T_int64, d: codegen.wrap(a * b, t).to_u64() }, true)
-        }
-        syntax.SLASH => {
-            if b != 0 {
-                return (rt.Iface { t: typeid.T_int64, d: codegen.wrap(rt.div<i64>(a, b), t).to_u64() }, true)
-                // Go truncates, and wraps MIN_VALUE / -1, as the JVM does
-            }
-        }
-        syntax.PERCENT => {
-            if b != 0 {
-                return (rt.Iface { t: typeid.T_int64, d: rt.rem<i64>(a, b).to_u64() }, true)
-            }
-        }
-        _ => {}
-    }
-    return (rt.Iface {}, false)
 }
 
-// literalCallLong returns the value of an operator function of integer
-// literals called by name that is a Long because a Long is expected,
-// val n: Long = 2147483647.plus(1) or 1.shl(40), which kotlinc also
-// computes as Ints and widens.
-@overflow(wrap)
-pub fn literalCallLong(x: syntax.CallPtr) -> (i64, bool) needs { rt.Go } {
-    if x.T_K() != types.Long || x.T_N() || (x.Builtin() != types.OperatorFun && x.Builtin() != types.Bitwise) {
-        return (0i64, false)
-    }
-    let (v, ok) = codegen.literalInt(x.as_node(), 0)
-    return (v.to_i64(), ok)
-}
-
-// constBitwise computes Int's, Long's or Boolean's bitwise function of
-// constants, Booleans being 0 or 1. A
-// shift's count is masked to the receiver's width, as the JVM does.
-@overflow(wrap)
-pub fn Evaluator.constBitwise(ev: codegen.Evaluator, e: syntax.CallPtr, depth: i64) -> (rt.Iface, bool) needs { rt.Go } {
-    let m = syntax.MemberPtr.expect(e.Fun())
-    if m.Safe() {
-        return (rt.Iface {}, false)
-    }
-    let (x, ok) = ev.of(m.X(), depth + 1)
-    if !ok {
-        return (rt.Iface {}, false)
-    }
-    let a = gen.expect(x, typeid.T_int64).d.to_i64()
-    let t1_ = m.Name()
-    if t1_.is("inv") {
-        return (rt.Iface { t: typeid.T_int64, d: codegen.wrap(~a, (syntax.ExprBasePtr { h: e.h }).Type()).to_u64() }, true)
-    } else if t1_.is("not") {
-        return (rt.Iface { t: typeid.T_int64, d: (a ^ 1).to_u64() }, true)
-    }
-    // Boolean's
-    let (t2_, t3_) = ev.of(e.Args().at(0), depth + 1)
-    let y = t2_
-    ok = t3_
-    if !ok {
-        return (rt.Iface {}, false)
-    }
-    let b = gen.expect(y, typeid.T_int64).d.to_i64()
-    let t = (syntax.ExprBasePtr { h: e.h }).Type()
-    let mask = 63i64
-    if t.K == types.Int {
-        mask = 31
-    }
-    let t4_ = m.Name()
-    if t4_.is("and") {
-        return (rt.Iface { t: typeid.T_int64, d: (a & b).to_u64() }, true)
-    } else if t4_.is("or") {
-        return (rt.Iface { t: typeid.T_int64, d: (a | b).to_u64() }, true)
-    } else if t4_.is("xor") {
-        return (rt.Iface { t: typeid.T_int64, d: (a ^ b).to_u64() }, true)
-    } else if t4_.is("shl") {
-        return (rt.Iface { t: typeid.T_int64, d: codegen.wrap(rt.shl<i64>(a, rt.shift_count(b & mask)), t).to_u64() }, true)
-    } else if t4_.is("shr") {
-        return (rt.Iface { t: typeid.T_int64, d: rt.shr<i64>(a, rt.shift_count(b & mask)).to_u64() }, true)
-    } else if t4_.is("ushr") {
-        // a Long, or an Int sign-extended to one
-        if t.K == types.Int {
-            return (rt.Iface { t: typeid.T_int64, d: rt.shr<u32>(a.to_u32(), rt.shift_count(b & mask)).to_i32().to_i64().to_u64() }, true)
-        }
-        return (rt.Iface { t: typeid.T_int64, d: rt.shr<u64>(a.to_u64(), rt.shift_count(b & mask)).to_i64().to_u64() }, true)
-    }
-    return (rt.Iface {}, false)
-}
-
-// constConvert computes an integral constant's conversion to another
-// integral type: 2654435769.toInt().
-@overflow(wrap)
-pub fn Evaluator.constConvert(ev: codegen.Evaluator, e: syntax.CallPtr, depth: i64) -> (rt.Iface, bool) needs { rt.Go } {
-    let (m, ok) = syntax.MemberPtr.narrow(e.Fun())
-    if (!ok) || m.Safe() || e.Args().len() != 0 {
-        return (rt.Iface {}, false)
-    }
-    match syntax.node(m.X()).Type().K {
-        types.Int | types.Long | types.Short | types.Byte | types.Char | types.Float | types.Double => {
+priv fn ConstantRules.binary(rules: ConstantRules, x: syntax.BinaryPtr, depth: u64) -> Option<constants.Constant> needs { arena.Memory } {
+    let (left, right, to) = (kind_of(type_of(x.X())), kind_of(type_of(x.Y())), type_of(x.as_node()))
+    // An operator of an unsigned number, or a comparison of texts, which is a call.
+    let is_call = !x.Call().is_nil() || rules == .Required && left == .Text && x.Op() != syntax.PLUS
+    if is_call && rules == .Folded { return .None }
+    let a = rules.value(x.X(), depth + 1) ?? { return .None }
+    let is_null = is_call && syntax.node(x.Y()) is .NullLit(_)
+    let b: Option<constants.Constant> = if is_null { .None } else { rules.value(x.Y(), depth + 1) }
+    if b.is_none() && !is_null { return .None }
+    let f: constants.Function = match x.Op() {
+        syntax.PLUS => .Plus
+        syntax.MINUS => .Minus
+        syntax.STAR => .Times
+        syntax.SLASH => .Div
+        syntax.PERCENT => .Rem
+        syntax.AND | syntax.OR => {
+            if left != .Boolean || right != .Boolean { return .None }
+            return constants.binary(if x.Op() == syntax.AND { .And } else { .Or }, a, left, b, right, .Boolean)
         }
         _ => {
-            return (rt.Iface {}, false)
-        }
-    }
-    let (t2_, t3_) = ev.of(m.X(), depth + 1)
-    let x = t2_
-    ok = t3_
-    if !ok {
-        return (rt.Iface {}, false)
-    }
-    let v: i64 = 0i64
-    let t4_ = x
-    match t4_.t {
-        // int64
-        4 => {
-            let x = t4_.d.to_i64()
-            v = x
-        }
-        // float32
-        26 => {
-            let x = std.f64.from_bits(t4_.d).to_f32()
-            v = codegen.floatToInt(x.to_f64(), e.Builtin() != types.ToLong)
-        }
-        // float64
-        27 => {
-            let x = std.f64.from_bits(t4_.d)
-            v = codegen.floatToInt(x, e.Builtin() != types.ToLong)
-        }
-        _ => {
-            return (rt.Iface {}, false)
-        }
-    }
-    match e.Builtin() {
-        types.ToInt => {
-            return (rt.Iface { t: typeid.T_int64, d: v.to_i32().to_i64().to_u64() }, true)
-        }
-        types.ToShort => {
-            return (rt.Iface { t: typeid.T_int64, d: v.to_i16().to_i64().to_u64() }, true)
-        }
-        types.ToByte => {
-            return (rt.Iface { t: typeid.T_int64, d: v.to_i8().to_i64().to_u64() }, true)
-        }
-        types.ToChar => {
-            return (rt.Iface { t: typeid.T_int64, d: v.to_u16().to_i64().to_u64() }, true)
-        }
-        _ => {}
-    }
-    return (rt.Iface { t: typeid.T_int64, d: v.to_u64() }, true)
-}
-
-// constFloat computes x.toFloat() or x.toDouble() of a constant number,
-// as an annotation argument +1.0.toFloat().
-@overflow(wrap)
-pub fn Evaluator.constFloat(ev: codegen.Evaluator, e: syntax.CallPtr, depth: i64) -> (rt.Iface, bool) needs { rt.Go } {
-    let (m, ok) = syntax.MemberPtr.narrow(e.Fun())
-    if (!ok) || m.Safe() || e.Args().len() != 0 {
-        return (rt.Iface {}, false)
-    }
-    let (t2_, t3_) = ev.of(m.X(), depth + 1)
-    let x = t2_
-    ok = t3_
-    if !ok {
-        return (rt.Iface {}, false)
-    }
-    let v: f64 = 0.0f64
-    let t4_ = x
-    match t4_.t {
-        // float64
-        27 => {
-            let x = std.f64.from_bits(t4_.d)
-            v = x
-        }
-        // float32
-        26 => {
-            let x = std.f64.from_bits(t4_.d).to_f32()
-            v = x.to_f64()
-        }
-        // int64
-        4 => {
-            let x = t4_.d.to_i64()
-            if e.Builtin() == types.ToFloat {
-                return (rt.Iface { t: typeid.T_float32, k: 2, d: std.f64.to_bits(x.to_f32().to_f64()) }, true)
-                // rounded once, as the JVM's i2f and l2f
-            }
-            return (rt.Iface { t: typeid.T_float64, k: 2, d: std.f64.to_bits(x.to_f64()) }, true)
-        }
-        _ => {
-            return (rt.Iface {}, false)
-        }
-    }
-    if e.Builtin() == types.ToFloat {
-        return (rt.Iface { t: typeid.T_float32, k: 2, d: std.f64.to_bits(v.to_f32().to_f64()) }, true)
-    }
-    return (rt.Iface { t: typeid.T_float64, k: 2, d: std.f64.to_bits(v) }, true)
-}
-
-// constTrim computes a call of the standard library's trimIndent() or
-// trimMargin() on a constant String, which kotlinc evaluates at compile
-// time: """...""".trimIndent() is a constant, as with a const val.
-@overflow(wrap)
-pub fn Evaluator.constTrim(ev: codegen.Evaluator, e: syntax.CallPtr, depth: i64) -> (rt.Str, bool) needs { rt.Go } {
-    let f = e.Sym()
-    let (m, ok) = syntax.MemberPtr.narrow(e.Fun())
-    if f.is_nil() || (!ok) || m.Safe() || !f.Facade().is("kotlin/text/StringsKt") || (!f.Ext()) || f.Recv_K() != types.String || f.Recv_N() {
-        return (rt.Str { v: 0 }, false)
-    }
-    let (t2_, t3_) = ev.of(m.X(), depth + 1)
-    let v = t2_
-    ok = t3_
-    let (s, isString) = { if v.t == typeid.T_string { (rt.Str { v: v.d }, true) } else { (rt.Str {}, false) } }
-    if (!ok) || (!isString) {
-        return (rt.Str { v: 0 }, false)
-    }
-    if f.Name().is("trimIndent") && e.Args().len() == 0 {
-        return (codegen.trimIndent(s), true)
-    } else if f.Name().is("trimMargin") && e.Args().len() <= 1 {
-        let prefix = rt.text("|")
-        if e.Args().len() == 1 {
-            let (v, ok) = ev.of(e.Args().at(0), depth + 1)
-            let (t4_, t5_) = { if v.t == typeid.T_string { (rt.Str { v: v.d }, true) } else { (rt.Str {}, false) } }
-            prefix = t4_
-            isString = t5_
-            if (!ok) || (!isString) {
-                return (rt.Str { v: 0 }, false)
-            }
-        }
-        if codegen.blank(prefix) {
-            return (rt.Str { v: 0 }, false)
-            // trimMargin throws
-        }
-        return (codegen.trimMargin(s, prefix), true)
-    }
-    return (rt.Str { v: 0 }, false)
-}
-
-// blank reports whether s is all whitespace, as Kotlin's isBlank().
-@overflow(wrap)
-pub fn blank(s: rt.Str) -> bool needs { rt.Go } {
-    return rt.Str.eq(characters.trim_by(s, true, false, { r => unicode.kotlin_space(r) }), rt.Str { v: 0 })
-}
-
-// trimMargin is Kotlin's String.trimMargin(prefix): the lines without
-// the whitespace and prefix they start with, and without the first and
-// last if they are blank.
-@overflow(wrap)
-pub fn trimMargin(s: rt.Str, prefix: rt.Str) -> rt.Str needs { rt.Go } {
-    return codegen.reindent(codegen.kotlinLines(s), { l => codegen.trimMargin_cut(prefix, l) })
-}
-
-@overflow(wrap)
-pub fn trimMargin_cut(prefix: rt.Str, l: rt.Str) -> (rt.Str, bool) needs { rt.Go } {
-    let rest = characters.trim_by(l, true, false, { r => unicode.kotlin_space(r) })
-    if rt.Str.eq(rest, rt.Str { v: 0 }) || (!rt.Str.has_prefix(rest, prefix)) {
-        return (rt.Str { v: 0 }, false)
-    }
-    return (rest.from(prefix.len()), true)
-}
-
-// kotlinLines splits s at \r\n, \n and \r, as Kotlin's lines().
-@overflow(wrap)
-pub fn kotlinLines(s: rt.Str) -> rt.Slice<rt.Str> needs { rt.Go } {
-    let lines: rt.Slice<rt.Str> = rt.Slice<rt.Str> {}
-    let start = 0i64
-    let i = 0i64
-    while i < s.len() {
-        match s.at(i) {
-            10 => {
-                lines = lines.push(s.sub(start, i))
-                start = i + 1
-            }
-            13 => {
-                lines = lines.push(s.sub(start, i))
-                if (i + 1) < s.len() && s.at(i + 1) == 10 {
-                    i += 1
-                }
-                start = i + 1
-            }
-            _ => {}
-        }
-        i += 1
-    }
-    return lines.push(s.from(start))
-}
-
-// javaCompare compares a and b as Java's Double.compare does.
-@overflow(wrap)
-pub fn javaCompare(a: f64, b: f64) -> i64 needs { rt.Go } {
-    if a < b {
-        return -1i64
-    } else if a > b {
-        return 1i64
-    }
-    // Equal, a zero of each sign, or NaN: by doubleToLongBits.
-    return rt.seq.compare_i64(codegen.javaCompare_bits(a), codegen.javaCompare_bits(b))
-}
-
-@overflow(wrap)
-pub fn javaCompare_bits(v: f64) -> i64 needs { rt.Go } {
-    if std.f64.is_nan(v) {
-        return 9221120237041090560i64
-    }
-    return std.f64.to_bits(v).to_i64()
-}
-
-// constString returns a constant as a string template shows it, for the
-// types whose text kc computes as the JVM does.
-@overflow(wrap)
-pub fn constString(v: rt.Iface, t: types.Type) -> (rt.Str, bool) needs { rt.Go } {
-    match t.K {
-        types.String => {
-            let (s, ok) = { if v.t == typeid.T_string { (rt.Str { v: v.d }, true) } else { (rt.Str {}, false) } }
-            return (s, ok)
-        }
-        types.Int | types.Long | types.Short | types.Byte => {
-            let (i, ok) = { if v.t == typeid.T_int64 { (v.d.to_i64(), true) } else { (0i64, false) } }
-            return (rt.Str.from_i64(i), ok)
-        }
-        types.Char => {
-            let (i, ok) = { if v.t == typeid.T_int64 { (v.d.to_i64(), true) } else { (0i64, false) } }
-            return (rt.Str.from_rune(i.to_i32()), ok && (i < 55296 || i > 57343))
-        }
-        types.Bool => {
-            let (i, ok) = { if v.t == typeid.T_int64 { (v.d.to_i64(), true) } else { (0i64, false) } }
-            return (rt.Str.of("${i != 0}"), ok)
-        }
-        types.Float => {
-            let (f, ok) = { if v.t == typeid.T_float32 { (std.f64.from_bits(v.d).to_f32(), true) } else { (0.0f32, false) } }
-            return (rt.Str.of(numeric.java32(f)), ok)
-        }
-        types.Double => {
-            let (f, ok) = { if v.t == typeid.T_float64 { (std.f64.from_bits(v.d), true) } else { (0.0f64, false) } }
-            return (rt.Str.of(numeric.java64(f)), ok)
-        }
-        _ => {}
-    }
-    return (rt.Str { v: 0 }, false)
-}
-
-// trimIndent is Kotlin's String.trimIndent(): the lines without their
-// common indent, and without the first and last if they are blank.
-@overflow(wrap)
-pub fn trimIndent(s: rt.Str) -> rt.Str needs { rt.Go } {
-    let frame_ = rt.frame(1)
-    defer { rt.unframe(frame_) }
-    let lines = codegen.kotlinLines(s)
-    let indent = rt.Ptr.at<i64>(frame_.at, -1i64)
-    // in chars, of whitespace, which is all in the BMP
-    for index in 0i64..lines.len() {
-        let l = lines.at(index)
-        if !codegen.blank(l) {
-            let w = rt.Str.rune_count(l) - rt.Str.rune_count(characters.trim_by(l, true, false, { r => unicode.kotlin_space(r) }))
-            if indent.get() < 0 || w < indent.get() {
-                indent.set(w)
-            }
-        }
-    }
-    return codegen.reindent(lines, { l => codegen.trimIndent_cut(indent, l) })
-}
-
-@overflow(wrap)
-pub fn trimIndent_cut(indent: rt.Ptr<i64>, l: rt.Str) -> (rt.Str, bool) needs { rt.Go } {
-    let l = l
-    let t3_ = indent.get()
-    let t4_: i64 = 0
-    while t4_ < t3_ {
-        let (_, n) = rt.Str.first_rune(l)
-        l = l.from(n)
-        t4_ += 1
-    }
-    return (l, true)
-}
-
-// floatToInt converts a Float's or a Double's value to an Int's, if
-// toInt, or else to a Long's, as the JVM's f2i and d2l do: toward zero,
-// NaN to 0, and out-of-range values to the nearest bound.
-@overflow(wrap)
-pub fn floatToInt(v: f64, toInt: bool) -> i64 needs { rt.Go } {
-    let lo = -9223372036854775808.0f64
-    let hi = 9223372036854775808.0f64
-    if toInt {
-        let t1_ = -2147483648.0f64
-        let t2_ = 2147483647.0f64
-        lo = t1_
-        hi = t2_
-    }
-    if std.f64.is_nan(v) {
-        return 0i64
-    } else if v <= lo {
-        return lo.to_i64()
-    } else if v >= hi {
-        if toInt {
-            return 2147483647i64
-        }
-        return 9223372036854775807i64
-    }
-    return v.to_i64()
-}
-
-// literalInt computes arithmetic of integer literals without a type of
-// their own, Int-sized, as Ints: of operators, and of the operator
-// functions called by name, 2.plus(1) or 1.shl(3).
-@overflow(wrap)
-pub fn literalInt(e: syntax.Node, depth: i64) -> (i32, bool) needs { rt.Go } {
-    let frame_ = rt.frame(42)
-    defer { rt.unframe(frame_) }
-    if depth > 64 {
-        return (0i32, false)
-    }
-    match syntax.node(e) {
-        .IntLit(e) => {
-            if e.Long() || e.Unsigned() {
-                return (0i32, false)
-            }
-            return (e.Val().to_i32(), true)
-        }
-        .Unary(e) => {
-            if !e.Call().is_nil() {
-                return (0i32, false)
-            }
-            let (v, ok) = codegen.literalInt(e.X(), depth + 1)
-            match e.Op() {
-                syntax.MINUS => {
-                    return (-v, ok)
-                }
-                syntax.PLUS => {
-                    return (v, ok)
-                }
-                _ => {}
-            }
-        }
-        .Binary(e) => {
-            if !e.Call().is_nil() {
-                return (0i32, false)
-            }
-            let (a, ok1) = codegen.literalInt(e.X(), depth + 1)
-            let (b, ok2) = codegen.literalInt(e.Y(), depth + 1)
-            if (!ok1) || (!ok2) {
-                return (0i32, false)
-            }
-            match e.Op() {
-                syntax.PLUS => {
-                    return (a + b, true)
-                }
-                syntax.MINUS => {
-                    return (a - b, true)
-                }
-                syntax.STAR => {
-                    return (a * b, true)
-                }
-                syntax.SLASH => {
-                    if b != 0 {
-                        if b == (-1) {
-                            return (-a, true)
-                            // MinInt32 / -1 wraps, as the JVM's
-                        }
-                        return (rt.div<i32>(a, b), true)
-                    }
-                }
-                syntax.PERCENT => {
-                    if b != 0 {
-                        if b == (-1) {
-                            return (0i32, true)
-                        }
-                        return (rt.rem<i32>(a, b), true)
-                    }
-                }
-                _ => {}
-            }
-        }
-        .Checked(e) => {
-            return codegen.literalInt(e.X(), depth + 1)
-        }
-        .Call(e) => {
-            let (m, ok) = syntax.MemberPtr.narrow(e.Fun())
-            if (!ok) || m.Safe() || (e.Builtin() != types.OperatorFun && e.Builtin() != types.Bitwise) || e.Args().len() > 1 {
-                return (0i32, false)
-            }
-            let (t3_, t4_) = codegen.literalInt(m.X(), depth + 1)
-            let a = t3_
-            ok = t4_
-            if !ok {
-                return (0i32, false)
-            }
-            if e.Args().len() == 0 {
-                let t5_ = m.Name()
-                if t5_.is("unaryPlus") {
-                    return (a, true)
-                } else if t5_.is("unaryMinus") {
-                    return (-a, true)
-                } else if t5_.is("inv") {
-                    return (~a, true)
-                }
-                return (0i32, false)
-            }
-            let (t6_, t7_) = codegen.literalInt(e.Args().at(0), depth + 1)
-            let b = t6_
-            ok = t7_
-            if !ok {
-                return (0i32, false)
-            }
-            let t8_ = m.Name()
-            if t8_.is("plus") || t8_.is("minus") || t8_.is("times") || t8_.is("div") || t8_.is("rem") {
-                let op = ({ let t9_ = rt.Map.make<rt.Str, u8>(5)
-t9_.set(rt.text("plus"), syntax.PLUS)
-t9_.set(rt.text("minus"), syntax.MINUS)
-t9_.set(rt.text("times"), syntax.STAR)
-t9_.set(rt.text("div"), syntax.SLASH)
-t9_.set(rt.text("rem"), syntax.PERCENT)
-t9_ }).get(m.Name())
-                let bin = { let t12_ = syntax.BinaryPtr { h: frame_.at + 22 }; t12_.set_(syntax.Binary { Op: op, X: ({ let t10_ = syntax.IntLitPtr { h: frame_.at }; t10_.set_(syntax.IntLit { Val: a.to_i64() }); t10_ }).as_node(), Y: ({ let t11_ = syntax.IntLitPtr { h: frame_.at + 11 }; t11_.set_(syntax.IntLit { Val: b.to_i64() }); t11_ }).as_node() }); t12_ }
-                return codegen.literalInt(bin.as_node(), depth + 1)
-            } else if t8_.is("and") {
-                return (a & b, true)
-            } else if t8_.is("or") {
-                return (a | b, true)
-            } else if t8_.is("xor") {
-                return (a ^ b, true)
-            } else if t8_.is("shl") {
-                return (rt.shl<i32>(a, rt.shift_count((b & 31).to_i64())), true)
-            } else if t8_.is("shr") {
-                return (rt.shr<i32>(a, rt.shift_count((b & 31).to_i64())), true)
-            } else if t8_.is("ushr") {
-                return (rt.shr<u32>(a.to_u32(), rt.shift_count((b & 31).to_i64())).to_i32(), true)
-            }
-        }
-        _ => {}
-    }
-    return (0i32, false)
-}
-
-// constArith computes Float or, unless float, Double arithmetic of
-// constants x and y, either of which may be an integer, as the JVM does:
-// in 32 bits for a Float.
-@overflow(wrap)
-pub fn constArith(op: u8, x: rt.Iface, y: rt.Iface, float: bool) -> (rt.Iface, bool) needs { rt.Go } {
-    let (a, ok1) = codegen.asFloat(x, float)
-    let (b, ok2) = codegen.asFloat(y, float)
-    if (!ok1) || (!ok2) {
-        return (rt.Iface {}, false)
-    }
-    let v: f64 = 0.0f64
-    match op {
-        syntax.PLUS => {
-            v = a + b
-        }
-        syntax.MINUS => {
-            v = a - b
-        }
-        syntax.STAR => {
-            v = a * b
-        }
-        syntax.SLASH => {
-            v = a / b
-        }
-        syntax.PERCENT => {
-            v = rt.numbers.remainder(a, b)
-        }
-        _ => {
-            // exact, so a Float's needs no rounding before its own
-            return (rt.Iface {}, false)
-        }
-    }
-    if float {
-        return (rt.Iface { t: typeid.T_float32, k: 2, d: std.f64.to_bits(v.to_f32().to_f64()) }, true)
-        // float32 operands' sum, difference, product and quotient round once
-    }
-    return (rt.Iface { t: typeid.T_float64, k: 2, d: std.f64.to_bits(v) }, true)
-}
-
-// constCompare computes a comparison of constants x and y, of types xt
-// and yt, or && and || of Booleans, a Boolean's value 0 or 1.
-@overflow(wrap)
-pub fn constCompare(op: u8, x: rt.Iface, y: rt.Iface, xt: types.Type, yt: types.Type) -> (rt.Iface, bool) needs { rt.Go } {
-    if xt.K == types.Bool && yt.K == types.Bool {
-        let a = gen.expect(x, typeid.T_int64).d.to_i64()
-        let c = gen.expect(y, typeid.T_int64).d.to_i64()
-        match op {
-            syntax.AND => {
-                return (rt.Iface { t: typeid.T_int64, d: (a & c).to_u64() }, true)
-            }
-            syntax.OR => {
-                return (rt.Iface { t: typeid.T_int64, d: (a | c).to_u64() }, true)
-            }
-            syntax.EQ => {
-                return codegen.constCompare_b(a == c)
-            }
-            syntax.NE => {
-                return codegen.constCompare_b(a != c)
-            }
-            _ => {}
-        }
-        return (rt.Iface {}, false)
-    }
-    if xt.K == types.String || yt.K == types.String || xt.N || yt.N {
-        return (rt.Iface {}, false)
-    }
-    {
-        let (_, ok) = { if x.t == typeid.T_int64 { (x.d.to_i64(), true) } else { (0i64, false) } }
-        if ok {
-            let (_, ok) = { if y.t == typeid.T_int64 { (y.d.to_i64(), true) } else { (0i64, false) } }
-            if ok {
-                let a = gen.expect(x, typeid.T_int64).d.to_i64()
-                let c = gen.expect(y, typeid.T_int64).d.to_i64()
-                match op {
-                    syntax.EQ => {
-                        return codegen.constCompare_b(a == c)
-                    }
-                    syntax.NE => {
-                        return codegen.constCompare_b(a != c)
-                    }
-                    syntax.LT => {
-                        return codegen.constCompare_b(a < c)
-                    }
-                    syntax.GT => {
-                        return codegen.constCompare_b(a > c)
-                    }
-                    syntax.LE => {
-                        return codegen.constCompare_b(a <= c)
-                    }
-                    syntax.GE => {
-                        return codegen.constCompare_b(a >= c)
-                    }
-                    _ => {}
-                }
-                return (rt.Iface {}, false)
-            }
-        }
-    }
-    let float = xt.K != types.Double && yt.K != types.Double
-    let (a, ok1) = codegen.asFloat(x, float)
-    let (c, ok2) = codegen.asFloat(y, float)
-    if (!ok1) || (!ok2) {
-        return (rt.Iface {}, false)
-    }
-    // As kotlinc evaluates them: by Double.compare's total order, where
-    // -0.0 is less than 0.0, and NaN equal to itself and greater than any
-    // other value, rather than as the JVM compares them at run time.
-    let cmp = codegen.javaCompare(a, c)
-    match op {
-        syntax.EQ => {
-            return codegen.constCompare_b(cmp == 0)
-        }
-        syntax.NE => {
-            return codegen.constCompare_b(cmp != 0)
-        }
-        syntax.LT => {
-            return codegen.constCompare_b(cmp < 0)
-        }
-        syntax.GT => {
-            return codegen.constCompare_b(cmp > 0)
-        }
-        syntax.LE => {
-            return codegen.constCompare_b(cmp <= 0)
-        }
-        syntax.GE => {
-            return codegen.constCompare_b(cmp >= 0)
-        }
-        _ => {}
-    }
-    return (rt.Iface {}, false)
-}
-
-@overflow(wrap)
-pub fn constCompare_b(v: bool) -> (rt.Iface, bool) needs { rt.Go } {
-    if v {
-        return (rt.Iface { t: typeid.T_int64, d: 1i64.to_u64() }, true)
-    }
-    return (rt.Iface { t: typeid.T_int64, d: 0i64.to_u64() }, true)
-}
-
-// asFloat returns a numeric constant as a float64 or, if float, as a
-// float32 in one: an integer is rounded once, as by the JVM's i2f and l2f.
-@overflow(wrap)
-pub fn asFloat(v: rt.Iface, float: bool) -> (f64, bool) needs { rt.Go } {
-    let t1_ = v
-    match t1_.t {
-        // float64
-        27 => {
-            let v = std.f64.from_bits(t1_.d)
-            return (if float { v.to_f32().to_f64() } else { v }, true)
-        }
-        // float32
-        26 => {
-            let v = std.f64.from_bits(t1_.d).to_f32()
-            return (v.to_f64(), true)
-        }
-        // int64
-        4 => {
-            let v = t1_.d.to_i64()
-            return (if float { v.to_f32().to_f64() } else { v.to_f64() }, true)
-        }
-        _ => {}
-    }
-    return (0.0f64, false)
-}
-
-// constValue returns the value of const property p, as kotlinc inlines
-// it into the code that reads it and writes it as its field's
-// ConstantValue, or false if kc can't compute it: then its static
-// initializer assigns it, and code reads its field.
-@overflow(wrap)
-pub fn constValue(p: types.VarSymPtr) -> (rt.Iface, bool) needs { rt.Go } {
-    let (pd, ok) = syntax.PropDeclPtr.narrow(p.Decl())
-    if (!ok) || (!p.Const()) || p.Type_N() {
-        return (rt.Iface {}, false)
-    }
-    let (t2_, t3_) = (codegen.Evaluator { full: true }).of(pd.Init(), 0)
-    let v = t2_
-    ok = t3_
-    if !ok {
-        return (rt.Iface {}, false)
-    }
-    let t = p.Type()
-    if codegen.unsignedWidth(t) != 0 {
-        let (_, t4_) = { if v.t == typeid.T_int64 { (v.d.to_i64(), true) } else { (0i64, false) } }
-        ok = t4_
-    } else if t.K == types.String {
-        // its bits
-        let (_, t5_) = { if v.t == typeid.T_string { (rt.Str { v: v.d }, true) } else { (rt.Str {}, false) } }
-        ok = t5_
-    } else if t.K == types.Double {
-        let (_, t6_) = { if v.t == typeid.T_float64 { (std.f64.from_bits(v.d), true) } else { (0.0f64, false) } }
-        ok = t6_
-    } else if t.K == types.Float {
-        let (_, t7_) = { if v.t == typeid.T_float32 { (std.f64.from_bits(v.d).to_f32(), true) } else { (0.0f32, false) } }
-        ok = t7_
-    } else if t.K == types.Long || t.IsIntLike() {
-        let (_, t8_) = { if v.t == typeid.T_int64 { (v.d.to_i64(), true) } else { (0i64, false) } }
-        ok = t8_
-    } else {
-        ok = false
-    }
-    return (v, ok)
-}
-
-// constOf computes the value of a constant expression, as evaluator.of
-// does, outside the contexts where Kotlin requires a constant.
-@overflow(wrap)
-pub fn constOf(e: syntax.Node, depth: i64) -> (rt.Iface, bool) needs { rt.Go } {
-    return (codegen.Evaluator {}).of(e, depth)
-}
-
-// intLit pushes integer literal x as its type stores it: a ULong's bits,
-// and a UByte's or UShort's truncated, as 255u is the UByte stored as the
-// byte -1.
-@overflow(wrap)
-pub fn GenPtr.intLit(g: codegen.GenPtr, x: syntax.IntLitPtr) needs { rt.Go } {
-    match types.Repr(x.T()).K {
-        types.Long => {
-            g.code().Lconst(x.Val())
-        }
-        // also a ULong's bits
-        types.Byte => {
-            g.code().Iconst(x.Val().to_i8().to_i32())
-        }
-        types.Short => {
-            g.code().Iconst(x.Val().to_i16().to_i32())
-        }
-        _ => {
-            g.code().Iconst(x.Val().to_i32())
-        }
-    }
-}
-
-// constProp pushes the value of const property p: the value itself, as
-// kotlinc inlines it, or else its static field.
-@overflow(wrap)
-pub fn GenPtr.constProp(g: codegen.GenPtr, p: types.VarSymPtr) needs { rt.Go } {
-    let (v, ok) = codegen.constValue(p)
-    if ok {
-        v = codegen.canonicalNaN(v)
-        // NormalizeNaNValuesInConstContext
-    }
-    if (!ok) && !p.Constant().is_nil() {
-        let t1_ = p.Constant()
-        let t2_ = true
-        v = t1_
-        ok = t2_
-        // a compiled Kotlin one
-    }
-    if !ok {
-        let owner = p.Facade()
-        if p.Kind() != types.Global {
-            owner = p.ConstOwner().Name()
-        }
-        let t3_ = codegen.desc(p.Type())
-        g.code().FieldInsn(178, owner, p.Name(), t3_)
-        return
-    }
-    g.pushConst(v, p.Type())
-}
-
-// pushConst pushes constant v of type t, as constValue and
-// types.VarSym.Constant hold it.
-@overflow(wrap)
-pub fn GenPtr.pushConst(g: codegen.GenPtr, v: rt.Iface, t: types.Type) needs { rt.Go } {
-    let t1_ = v
-    match t1_.t {
-        // string
-        6 => {
-            let v = rt.Str { v: t1_.d }
-            g.code().Sconst(v)
-        }
-        // float64
-        27 => {
-            let v = std.f64.from_bits(t1_.d)
-            g.code().Dconst(v)
-        }
-        // float32
-        26 => {
-            let v = std.f64.from_bits(t1_.d).to_f32()
-            g.code().Fconst(v)
-        }
-        // int64
-        4 => {
-            let v = t1_.d.to_i64()
-            if codegen.desc(t).is("J") {
-                // a Long or a ULong
-                g.code().Lconst(v)
+            let holds: Option<bool> = if is_call {
+                call_compares(x.Op(), a, type_of(x.X()), b, type_of(x.Y()))
+            } else if left == .Boolean && x.Op() != syntax.EQ && x.Op() != syntax.NE {
+                // Only `compareTo` orders Booleans in ordinary code.
+                .None
+            } else if left == .Text || right == .Text || type_of(x.X()).N || type_of(x.Y()).N || to.K != types.Bool {
+                .None
             } else {
-                g.code().Iconst(v.to_i32())
+                compares(x.Op(), a, left, b, right)
             }
+            return if holds is .Some(is_true) { .Some(.Whole(if is_true { 1 } else { 0 })) } else { .None }
         }
+    }
+    if is_call { return apply(f, a, type_of(x.X()), b, type_of(x.Y()), to) }
+    if rules == .Folded && left == .Text && right.is_unsigned() { return .None }
+    constants.binary(f, a, left, b, right, kind_of(to))
+}
+
+/// What a comparison of constants gives, by their order: kotlinc doesn't compare floating-point numbers as the JVM does, but
+/// with -0.0 less than 0.0, and NaN equal to itself and larger than the others.
+priv fn compares(op: u8, a: constants.Constant, left: constants.Kind, b: Option<constants.Constant>, right: constants.Kind) -> Option<bool> needs { arena.Memory } {
+    let b = b ?? { return .None }
+    let order = constants.compare(a, left, b, right) ?? { return .None }
+    match op {
+        syntax.EQ => .Some(order == 0)
+        syntax.NE => .Some(order != 0)
+        syntax.LT => .Some(order < 0)
+        syntax.GT => .Some(order > 0)
+        syntax.LE => .Some(order <= 0)
+        syntax.GE => .Some(order >= 0)
+        _ => .None
+    }
+}
+
+/// What a comparison gives that calls `equals` or `compareTo`.
+priv fn call_compares(op: u8, a: constants.Constant, left: types.Type, b: Option<constants.Constant>, right: types.Type) -> Option<bool> needs { arena.Memory } {
+    if op != syntax.EQ && op != syntax.NE { return compares(op, a, kind_of(left), b, kind_of(right)) }
+    let same = constants.binary(.Equals, a, kind_of(left.NonNull()), b, kind_of(right.NonNull()), .Boolean) ?? { return .None }
+    .Some(same.is_zero() == (op == syntax.NE))
+}
+
+/// `s[i]` of a constant text.
+priv fn ConstantRules.character(rules: ConstantRules, x: syntax.IndexPtr, depth: u64) -> Option<constants.Constant> needs { arena.Memory } {
+    let text = type_of(x.X())
+    if x.Args().len() != 1 || text.K != types.String || text.N { return .None }
+    let index = x.Args().at(0)
+    let a = rules.value(x.X(), depth + 1) ?? { return .None }
+    let b = rules.value(index, depth + 1) ?? { return .None }
+    apply(.Get, a, text, .Some(b), type_of(index), type_of(x.as_node()))
+}
+
+/// Whether kotlinc also folds a call in ordinary code: bitwise functions and conversions of numbers, and `trimIndent()` and
+/// `trimMargin()` of the standard library.
+priv fn is_folded_call(x: syntax.CallPtr) -> bool needs { arena.Memory } {
+    let (m, is_member) = syntax.MemberPtr.narrow(x.Fun())
+    if !is_member || m.Safe() { return false }
+    match x.Builtin() {
+        types.Bitwise => return true
+        types.ToInt | types.ToLong | types.ToShort | types.ToByte | types.ToChar | types.ToFloat | types.ToDouble =>
+            return kind_of(type_of(m.X())) is .Int | .Long | .Short | .Byte | .Char | .Float | .Double
         _ => {}
     }
+    let f = x.Sym()
+    if f.is_nil() || !f.Facade().is("kotlin/text/StringsKt") || !f.Ext() || f.Recv_K() != types.String || f.Recv_N() { return false }
+    f.Name().is("trimIndent") && x.Args().len() == 0 || f.Name().is("trimMargin") && x.Args().len() <= 1
 }
 
-// objectQualifier reports whether x names an object, as O or a.b.O, or
-// a class's companion object by its class, which reading a const
-// through doesn't evaluate.
-@overflow(wrap)
-pub fn objectQualifier(x: syntax.Node) -> bool needs { rt.Go } {
-    match syntax.node(x) {
-        .Ident(x) => {
-            return !x.Object().is_nil() && x.Sym().is_nil()
-        }
-        .Member(x) => {
-            return !x.Object().is_nil()
-        }
-        _ => {}
-    }
-    return false
+/// The value of a call of `trimIndent()` or `trimMargin()`, which kotlinc folds in ordinary code.
+fn trimmed_constant(x: syntax.CallPtr) -> Option<constants.Constant> needs { arena.Memory } {
+    if is_folded_call(x) && !x.Sym().is_nil() && x.Sym().Facade().is("kotlin/text/StringsKt") { ConstantRules.Folded.call(x, 0) } else { .None }
 }
 
-// literalArithLong returns the value of arithmetic of integer literals
-// that is a Long because a Long is expected, val n: Long = 2147483647 + 1,
-// which kotlinc computes as Ints, overflowing as they do, and widens.
-@overflow(wrap)
-pub fn literalArithLong(x: syntax.BinaryPtr) -> (i64, bool) needs { rt.Go } {
-    if x.T_K() != types.Long || x.OpType_K() != types.Long {
-        return (0i64, false)
+/// A call of a function that kotlinc computes: `x.f()`, `x.f(y)` or `Char(code)`.
+priv fn ConstantRules.call(rules: ConstantRules, x: syntax.CallPtr, depth: u64) -> Option<constants.Constant> needs { arena.Memory } {
+    if x.Args().len() > 1 { return .None }
+    let to = type_of(x.as_node())
+    let argument: Option<constants.Constant> = .None
+    let argument_type = to
+    if x.Args().len() == 1 {
+        let y = x.Args().at(0)
+        argument = rules.value(y, depth + 1)
+        if argument.is_none() && !(syntax.node(y) is .NullLit(_)) { return .None }
+        argument_type = type_of(y)
     }
-    let (v, ok) = codegen.literalInt(x.as_node(), 0)
-    return (v.to_i64(), ok)
+    match syntax.node(x.Fun()) {
+        .Member(m) => {
+            if m.Safe() { return .None }
+            let f = called_function(x, m.Name().to_str()) ?? { return .None }
+            let value = rules.value(m.X(), depth + 1) ?? { return .None }
+            // `1 shl 40` where a Long is expected is one of Longs.
+            let from = if x.Builtin() == types.Bitwise { to } else { type_of(m.X()) }
+            if x.Args().len() == 1 { return apply(f, value, from, argument, argument_type, to) }
+            if from.N || to.N && f != .ToString { .None } else { constants.unary(f, value, kind_of(from), kind_of(to)) }
+        }
+        // `Char(code)`, whose range the checker has seen to.
+        .Ident(_) => if x.Builtin() == types.ToChar && argument is .Some(.Whole(code)) && argument_type.K == types.Int { .Some(.Whole(constants.Kind.Char.wrap(code))) } else { .None }
+        _ => .None
+    }
 }
 
-// constTrim computes a call of trimIndent() or trimMargin() on a
-// constant String, as evaluator.constTrim does.
-@overflow(wrap)
-pub fn constTrim(e: syntax.CallPtr, depth: i64) -> (rt.Str, bool) needs { rt.Go } {
-    return (codegen.Evaluator {}).constTrim(e, depth)
+/// Computes `x.f(y)`, whose type is `to`. `y` is none for `null`.
+priv fn apply(f: constants.Function, x: constants.Constant, from: types.Type, y: Option<constants.Constant>, other: types.Type, to: types.Type) -> Option<constants.Constant> needs { arena.Memory } {
+    if from.N || to.N { return .None }
+    constants.binary(f, x, kind_of(from), y, kind_of(if f == .Equals { other.NonNull() } else { other }), kind_of(to))
 }
 
-// defaultInit reports whether init, property p's initializer, is the
-// default value of p's field, which kotlinc doesn't store: a constant zero,
-// false or '\u0000' for a primitive field, but not -0.0, or null.
-@overflow(wrap)
-pub fn defaultInit(p: types.VarSymPtr, init: syntax.Node) -> bool needs { rt.Go } {
-    let d = codegen.desc(types.FieldType(p))
-    if d.len() != 1 {
-        let (_, null) = syntax.NullLitPtr.narrow(init)
-        return null
+/// The function that a call is of. The source may have another name for it, from an import.
+priv fn called_function(x: syntax.CallPtr, written: str) -> Option<constants.Function> needs { arena.Memory } {
+    if !x.Sym().is_nil() { return constants.Function.named(x.Sym().Name().to_str()) }
+    match x.Builtin() {
+        types.StrUppercase => .Some(.Uppercase)
+        types.StrLowercase => .Some(.Lowercase)
+        types.StrGet => .Some(.Get)
+        types.StrPlus => .Some(.Plus)
+        types.ToString => .Some(.ToString)
+        types.ToInt | types.ToLong | types.ToShort | types.ToByte | types.ToChar | types.ToFloat | types.ToDouble => .Some(.Convert)
+        _ => constants.Function.named(written)
     }
-    if syntax.node(init) is .IntLit(lit_) && lit_.Unsigned() {
-        return lit_.Val() == 0
-        // a UInt's or ULong's
-    }
-    let (v, _) = codegen.constOf(init, 0)
-    let t1_ = v
-    match t1_.t {
-        // int64
-        4 => {
-            let v = t1_.d.to_i64()
-            return v == 0
-        }
-        // float64
-        27 => {
-            let v = std.f64.from_bits(t1_.d)
-            return std.f64.to_bits(v) == 0
-        }
-        // float32
-        26 => {
-            let v = std.f64.from_bits(t1_.d).to_f32()
-            return std.f32.to_bits(v) == 0
-        }
-        _ => {}
-    }
-    return false
 }
 
-// constPool returns the constant pool entry of the value of const
-// property p, or 0 if kc can't compute it. A NaN is the canonical one,
-// as with Kotlin 2.5's NormalizeNaNValuesInConstContext.
-@overflow(wrap)
-pub fn constPool(c: classfile.ClassPtr, p: types.VarSymPtr) -> u16 needs { rt.Go } {
-    let (v, ok) = codegen.constValue(p)
-    if !ok {
-        return 0u16
+/// The value of arithmetic of integer literals that is a Long because one is expected, as in `val n: Long = 2147483647 + 1`
+/// or `val n: Long = -(1 shl 31)`. kotlinc computes it with Ints, which overflow, and widens the result.
+fn widened_literal(e: syntax.Node) -> Option<i64> needs { arena.Memory } {
+    let is_widened = match syntax.node(e) {
+        .Unary(x) => x.T_K() == types.Long && !x.T_N() && x.Call().is_nil() && (x.Op() == syntax.MINUS || x.Op() == syntax.PLUS)
+        .Binary(x) => x.T_K() == types.Long && x.OpType_K() == types.Long
+        .Call(x) => x.T_K() == types.Long && !x.T_N() && (x.Builtin() == types.OperatorFun || x.Builtin() == types.Bitwise)
+        _ => false
     }
-    v = codegen.canonicalNaN(v)
-    let t1_ = v
-    match t1_.t {
-        // string
-        6 => {
-            let v = rt.Str { v: t1_.d }
-            if classfile.ModifiedUTF8Len(v) > 65535 {
-                return 0u16
-                // too long for a ConstantValue: the initializer assigns it
+    if is_widened { literal_int(e, 0) } else { .None }
+}
+
+/// The value of arithmetic of integer literals without a type of their own, as Ints: with operators, and with the functions
+/// for them, as in `2.plus(1)` or `1.shl(3)`.
+priv fn literal_int(e: syntax.Node, depth: u64) -> Option<i64> needs { arena.Memory } {
+    if depth > 64 { return .None }
+    let (f, left, right): (constants.Function, syntax.Node, Option<syntax.Node>) = match syntax.node(e) {
+        .IntLit(x) => return if x.Long() || x.Unsigned() { .None } else { .Some(constants.Kind.Int.wrap(x.Val())) }
+        .Checked(x) => return literal_int(x.X(), depth + 1)
+        .Unary(x) => {
+            if !x.Call().is_nil() { return .None }
+            let f: constants.Function = match x.Op() {
+                syntax.MINUS => .UnaryMinus
+                syntax.PLUS => .UnaryPlus
+                _ => return .None
             }
-            return c.Pool().String(v)
+            (f, x.X(), .None)
         }
-        // float64
-        27 => {
-            let v = std.f64.from_bits(t1_.d)
-            return c.Pool().Double(v)
-        }
-        // float32
-        26 => {
-            let v = std.f64.from_bits(t1_.d).to_f32()
-            return c.Pool().Float(v)
-        }
-        // int64
-        4 => {
-            let v = t1_.d.to_i64()
-            if codegen.desc(p.Type()).is("J") {
-                // a Long or a ULong
-                return c.Pool().Long(v)
+        .Binary(x) => {
+            if !x.Call().is_nil() { return .None }
+            let f: constants.Function = match x.Op() {
+                syntax.PLUS => .Plus
+                syntax.MINUS => .Minus
+                syntax.STAR => .Times
+                syntax.SLASH => .Div
+                syntax.PERCENT => .Rem
+                _ => return .None
             }
-            return c.Pool().Int(v.to_i32())
+            (f, x.X(), .Some(x.Y()))
         }
-        _ => {}
-    }
-    return 0u16
-}
-
-// constDecls returns the consts whose fields class cd holds: an
-// object's, or its companion object's.
-@overflow(wrap)
-pub fn constDecls(cd: syntax.ClassDeclPtr) -> rt.Slice<syntax.PropDeclPtr> needs { rt.Go } {
-    let frame_ = rt.frame(2)
-    defer { rt.unframe(frame_) }
-    let out = rt.Ptr.at<rt.Slice<syntax.PropDeclPtr>>(frame_.at, rt.Slice<syntax.PropDeclPtr> {})
-    if cd.Object() && (cd.Sym().CompanionOf().is_nil() || codegen.interfaceCompanion(cd.Sym())) {
-        codegen.constDecls_add(out, cd)
-        // an interface's companion has them too, as kotlinc's
-    }
-    let items = cd.Members()
-    for index in 0i64..items.len() {
-        let m = items.at(index)
-        if syntax.node(m) is .ClassDecl(ccd) && !ccd.Sym().is_nil() && ccd.Sym() == cd.Sym().Companion() {
-            let n = out.get().len()
-            codegen.constDecls_add(out, ccd)
-            if cd.Sym().Interface() {
-                // An interface's fields are public: its companion keeps
-                // its private consts.
-                out.set(out.get().sub(0, n).push_all(rt.Slice.remove_matching(out.get().from(n), { item => codegen.constDecls_f2(item) })))
+        .Call(x) => {
+            let (m, is_member) = syntax.MemberPtr.narrow(x.Fun())
+            if !is_member || m.Safe() || x.Builtin() != types.OperatorFun && x.Builtin() != types.Bitwise || x.Args().len() > 1 { return .None }
+            let f = constants.Function.named(m.Name().to_str()) ?? { return .None }
+            let is_operator = if x.Args().len() == 0 {
+                f is .UnaryPlus | .UnaryMinus | .Inv
+            } else {
+                f is .Plus | .Minus | .Times | .Div | .Rem | .And | .Or | .Xor | .Shl | .Shr | .Ushr
             }
+            // These count as an operator in a call, which is one level more.
+            if !is_operator || f is .Plus | .Minus | .Times | .Div | .Rem && depth > 62 { return .None }
+            (f, m.X(), if x.Args().len() == 0 { .None } else { .Some(x.Args().at(0)) })
+        }
+        _ => return .None
+    }
+    let a = literal_int(left, depth + 1) ?? { return .None }
+    let result = if right is .Some(right) {
+        let b = literal_int(right, depth + 1) ?? { return .None }
+        constants.binary(f, .Whole(a), .Int, .Some(.Whole(b)), .Int, .Int)
+    } else {
+        constants.unary(f, .Whole(a), .Int, .Int)
+    }
+    if result is .Some(.Whole(n)) { .Some(n) } else { .None }
+}
+
+/// The name of the entry in `E.A.name`, which kotlinc computes without reading the entry, and so without initializing `E`.
+fn enum_name(x: syntax.MemberPtr) -> Option<arena.Bytes> needs { arena.Memory } {
+    if x.Safe() || x.Getter().is_nil() || !x.Getter().Name().is("name") || x.Getter().Params().len() != 0 { return .None }
+    enum_entry_name(x.X())
+}
+
+/// The name of the enum entry that an expression reads.
+priv fn enum_entry_name(e: syntax.Node) -> Option<arena.Bytes> needs { arena.Memory } { if enum_entry(e) is .Some(entry) { .Some(arena.Bytes.of_text(entry.Name())) } else { .None } }
+
+/// The enum entry that an expression reads: `E.A`, or `A`, which can have another name from an import.
+fn enum_entry(e: syntax.Node) -> Option<types.VarSymPtr> needs { arena.Memory } {
+    let entry = match syntax.node(e) {
+        .Ident(x) => if x.Sym().is_nil() && !x.Member().is_nil() { return enum_entry(x.Member().as_node()) } else { x.Sym() }
+        .Member(x) => if x.Field().is_nil() { x.Prop() } else { x.Field() }
+        _ => return .None
+    }
+    if entry.is_nil() || entry.Kind() != types.Static || entry.Owner().is_nil() { return .None }
+    entry.Owner().Ensure()
+    let name = entry.Name().raw()
+    if entry.Owner().Entries().view().any({ known => known.raw() == name }) { .Some(entry) } else { .None }
+}
+
+/// The value of a `const val` of the program, which kotlinc writes into the code that reads it and into its field. If there
+/// is none, the static initializer stores it and code reads the field.
+fn property_constant(p: types.VarSymPtr) -> Option<constants.Constant> needs { arena.Memory } {
+    let (declared, is_property) = syntax.PropDeclPtr.narrow(p.Decl())
+    if !is_property || !p.Const() || p.Type_N() { return .None }
+    let value = required_constant(declared.Init()) ?? { return .None }
+    if kind_of(p.Type()).holds(value) { .Some(value) } else { .None }
+}
+
+/// Pushes an integer literal: the bits of an unsigned one, so that `255u` as a UByte is the byte -1.
+pub fn GenPtr.intLit(g: codegen.GenPtr, x: syntax.IntLitPtr) needs { arena.Memory } {
+    match types.Repr(x.T()).K {
+        types.Long => g.long(x.Val())
+        types.Byte => g.int(x.Val().to_i8().to_i32())
+        types.Short => g.int(x.Val().to_i16().to_i32())
+        _ => g.int(x.Val().to_i32())
+    }
+}
+
+/// Pushes the value of a `const val`, or else of its field.
+pub fn GenPtr.constProp(g: codegen.GenPtr, p: types.VarSymPtr) needs { arena.Memory } {
+    if property_constant(p) is .Some(value) {
+        g.push_constant(value.with_usual_nan(), p.Type())
+    } else if !p.Constant().is_nil() {
+        // One of another module.
+        if known_constant(p.Constant()) is .Some(value) { g.push_constant(value, p.Type()) }
+    } else {
+        let owner = if p.Kind() == types.Global { p.Facade() } else { p.ConstOwner().Name() }
+        g.code().FieldInsn(178, owner, p.Name(), desc(p.Type()))
+    }
+}
+
+/// Pushes a constant as a value of type `t`.
+fn GenPtr.push_constant(g: codegen.GenPtr, value: constants.Constant, t: types.Type) needs { arena.Memory } {
+    match value {
+        .Text(text) => g.code().Sconst(text.text())
+        .Double(x) => g.code().Dconst(x)
+        .Float(x) => g.code().Fconst(x)
+        .Whole(n) => if holds_long(t) { g.long(n) } else { g.int(n.to_i32()) }
+    }
+}
+
+/// Whether the JVM has the values of a type as longs, as those of Long and ULong.
+priv fn holds_long(t: types.Type) -> bool needs { arena.Memory } { desc(t).is("J") }
+
+/// The number of the constant in a class that a field for a `const val` has as its value, or 0 if the static initializer
+/// has to store the value.
+fn field_constant(c: classfile.ClassPtr, p: types.VarSymPtr) -> u16 needs { arena.Memory } {
+    let value = property_constant(p) ?? { return 0 }
+    let pool = c.Pool()
+    match value.with_usual_nan() {
+        // The JVM has no constants for longer texts.
+        .Text(text) => if classfile.ModifiedUTF8Len(text.text()) > 65535 { 0 } else { pool.add({ all => all.string(text.view()) }) }
+        .Double(x) => pool.add({ all => all.double(x) })
+        .Float(x) => pool.add({ all => all.float(x) })
+        .Whole(n) => if holds_long(p.Type()) { pool.add({ all => all.long(n) }) } else { pool.add({ all => all.int(n.to_i32()) }) }
+    }
+}
+
+/// Whether an expression names an object, or a class for its companion object. Reading a constant through it doesn't
+/// evaluate it.
+fn names_object(e: syntax.Node) -> bool needs { arena.Memory } {
+    match syntax.node(e) {
+        .Ident(x) => !x.Object().is_nil() && x.Sym().is_nil()
+        .Member(x) => !x.Object().is_nil()
+        _ => false
+    }
+}
+
+/// Whether the initializer of a property is what its field has anyway, so that kotlinc doesn't store it: `null`, or a
+/// constant zero, `false` or `'\u0000'` for a primitive field, but not `-0.0`.
+fn is_default_value(p: types.VarSymPtr, init: syntax.Node) -> bool needs { arena.Memory } {
+    if desc(types.FieldType(p)).len() != 1 { return syntax.node(init) is .NullLit(_) }
+    if syntax.node(init) is .IntLit(literal) && literal.Unsigned() { return literal.Val() == 0 }
+    if constant_of(init) is .Some(value) { value.is_zero() } else { false }
+}
+
+/// The constants of an object or of a companion object whose fields a class has.
+fn constant_fields(d: syntax.ClassDeclPtr) -> Vec<syntax.PropDeclPtr> needs { arena.Memory } {
+    let found: Vec<syntax.PropDeclPtr> = []
+    // The companion object of an interface has them itself, and the interface those that aren't private.
+    if d.Object() && (d.Sym().CompanionOf().is_nil() || interfaceCompanion(d.Sym())) { add_constants(mut found, d, true) }
+    for member in d.Members().view() {
+        if syntax.node(member) is .ClassDecl(companion) && !companion.Sym().is_nil() && companion.Sym() == d.Sym().Companion() {
+            add_constants(mut found, companion, !d.Sym().Interface())
         }
     }
-    return out.get()
+    found
 }
 
-@overflow(wrap)
-pub fn constDecls_add(out: rt.Ptr<rt.Slice<syntax.PropDeclPtr>>, d: syntax.ClassDeclPtr) needs { rt.Go } {
-    let items = d.Members()
-    for index in 0i64..items.len() {
-        let m = items.at(index)
-        if syntax.node(m) is .PropDecl(pd) && !pd.Sym().is_nil() && pd.Sym().Const() {
-            out.set(out.get().push(pd))
-        }
+priv fn add_constants(mut found: Vec<syntax.PropDeclPtr>, d: syntax.ClassDeclPtr, with_private: bool) needs { arena.Memory } {
+    for member in d.Members().view() {
+        if syntax.node(member) is .PropDecl(p) && !p.Sym().is_nil() && p.Sym().Const() && (with_private || p.Visibility() != syntax.Private) { found.push(p) }
     }
 }
-
-@overflow(wrap)
-pub fn constDecls_f2(pd: syntax.PropDeclPtr) -> bool needs { rt.Go } {
-    return pd.Visibility() == syntax.Private
-}
-
-// RequiredConstValue computes the value of e, a checked constant
-// expression in a context where Kotlin requires a constant, such as an
-// annotation's argument, as ConstValue does, also with the standard
-// library's functions kotlinc evaluates there and unsigned arithmetic.
-// The checker compares the arguments of expect and actual annotations
-// with it.
-@overflow(wrap)
-pub fn RequiredConstValue(e: syntax.Node) -> (rt.Iface, bool) needs { rt.Go } {
-    return (codegen.Evaluator { full: true }).of(e, 0)
-}
-
-// reindent joins lines, cut by cut where it reports true, leaving out the
-// first and the last if they are blank, as Kotlin's reindent.
-@overflow(wrap)
-pub fn reindent(lines: rt.Slice<rt.Str>, cut: (rt.Str) -> (rt.Str, bool)) -> rt.Str needs { rt.Go } {
-    let out: rt.Slice<rt.Str> = rt.Slice<rt.Str> {}
-    let items = lines
-    for i in 0i64..items.len() {
-        let l = items.at(i)
-        if (i == 0 || i == (lines.len() - 1)) && codegen.blank(l) {
-            continue
-        }
-        let (c, ok) = cut(l)
-        if ok {
-            l = c
-        }
-        out = out.push(l)
-    }
-    return rt.Str.join(out, rt.text("\n"))
-}
-
-pub const MetaTime: rt.shared.Counter = rt.shared.Counter { h: 771798 }
-pub const collMember: types.ClassSymPtr = types.ClassSymPtr { h: 294953 }
-pub const inlineMu: rt.shared.Mutex = rt.shared.Mutex { h: 771799 }
-pub const unitClass: types.ClassSymPtr = types.ClassSymPtr { h: 295093 }
 
 /// The value of a constant of the companion object of `Int`, `Long`, `Short`, `Byte` or `Char`.
-priv fn companion_constant(companion: rt.Str, name: rt.Str) -> Option<i64> needs { rt.Go } {
-    if !companion.has_prefix(rt.text("kotlin/jvm/internal/")) { return .None }
-    let (min, max, bytes) = match companion.to_str() {
+priv fn companion_constant(companion: str, name: str) -> Option<i64> {
+    let (min, max, bytes) = match companion {
         "kotlin/jvm/internal/IntCompanionObject" => (-0x8000_0000i64, 0x7FFF_FFFFi64, 4i64)
         "kotlin/jvm/internal/LongCompanionObject" => (-0x7FFF_FFFF_FFFF_FFFFi64 - 1, 0x7FFF_FFFF_FFFF_FFFFi64, 8i64)
         "kotlin/jvm/internal/ShortCompanionObject" => (-0x8000i64, 0x7FFFi64, 2i64)
@@ -1373,13 +456,13 @@ priv fn companion_constant(companion: rt.Str, name: rt.Str) -> Option<i64> needs
         "kotlin/jvm/internal/CharCompanionObject" => (0i64, 0xFFFFi64, 2i64)
         _ => return .None
     }
-    let char = companion.is("kotlin/jvm/internal/CharCompanionObject")
-    match name.to_str() {
+    let is_char = min == 0
+    match name {
         "MIN_VALUE" => .Some(min)
         "MAX_VALUE" => .Some(max)
         "SIZE_BYTES" => .Some(bytes)
         "SIZE_BITS" => .Some(bytes * 8)
-        _ if !char => .None
+        _ if !is_char => .None
         "MIN_HIGH_SURROGATE" | "MIN_SURROGATE" => .Some(0xD800)
         "MAX_HIGH_SURROGATE" => .Some(0xDBFF)
         "MIN_LOW_SURROGATE" => .Some(0xDC00)
@@ -1387,3 +470,8 @@ priv fn companion_constant(companion: rt.Str, name: rt.Str) -> Option<i64> needs
         _ => .None
     }
 }
+
+pub const MetaTime: rt.shared.Counter = rt.shared.Counter { h: 771798 }
+pub const collMember: types.ClassSymPtr = types.ClassSymPtr { h: 294953 }
+pub const inlineMu: rt.shared.Mutex = rt.shared.Mutex { h: 771799 }
+pub const unitClass: types.ClassSymPtr = types.ClassSymPtr { h: 295093 }

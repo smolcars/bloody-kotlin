@@ -490,6 +490,13 @@ that returns one. None has a fix planned yet.
 - A type that needs an opt-in isn't reported where it is an inferred type
   argument, as for `l.forEach { }` on a list of that type.
 
+**Repeated warnings**
+
+- In a loop over the program's own map class whose `entries` has a type that
+  needs an opt-in, a call that returns the map is reported twice.
+- `class D : New { constructor(x: Int) }`, where `New` needs an opt-in, is also
+  reported at `constructor`, for the `super()` that isn't written.
+
 **Different exception**
 
 - A `null` from `J.get()` after `?:`, or used as a number, throws a

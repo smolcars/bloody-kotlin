@@ -77,6 +77,19 @@ inline fun <reified T> inInitializer(): R = object : R {
     val made = object : R { override fun go() = T::class.simpleName!!.length + 50 }
     override fun go() = made.go()
 }
+// The objects in a local class's constructors
+inline fun constructorDefault(): R = object : R {
+    override fun go(): Int {
+        class Local(val made: R = object : R { override fun go() = 52 })
+        return Local().made.go()
+    }
+}
+inline fun otherConstructor(): R = object : R {
+    override fun go(): Int {
+        class Local(val made: R) { constructor() : this(object : R { override fun go() = 53 }) }
+        return Local().made.go()
+    }
+}
 // FILE: Main.kt
 package app
 
@@ -88,5 +101,6 @@ fun main() {
     println("$last ${"abc".written} ${localClass().go()} ${innerClass().go()}")
     println("${inDefault().go()} ${inBody().go()} ${deeper().go()}")
     println("${reifiedLocalClass<String>().go()} ${reifiedLocalFunction<String>().go()} ${reifiedInDefault<String>().go()} ${reifiedInitializer<String>().go()}")
+    println("${constructorDefault().go()} ${otherConstructor().go()}")
     println("${named<String>().go()} ${inInitializer<String>().go()}")
 }

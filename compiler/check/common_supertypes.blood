@@ -1,0 +1,187 @@
+/// The common supertype of the types that meet, as those of the branches of an `if`
+namespace check
+
+/// A class that two types share as a supertype, and what each of them is as one of it
+@derive(Copy)
+priv struct SharedSupertype {
+    of_a: types.Type
+    of_b: types.Type
+}
+
+/// The common supertype of `a` and `b`. False if one is a range that has no type as a value.
+pub fn CheckerPtr.join(c: check.CheckerPtr, a: types.Type, b: types.Type) -> (types.Type, bool) needs { rt.Go } {
+    if a.K == types.Invalid || b.K == types.Invalid { return (types.InvalidType, true) }
+    if a.K == types.Nothing { return (b, true) }
+    if b.K == types.Nothing { return (a, true) }
+    if a.K == types.Null { return (c.nullableArg(b), b.K != types.Range) }
+    if b.K == types.Null { return (c.nullableArg(a), a.K != types.Range) }
+    if types.Type.same(a.NonNull(), b.NonNull()) { return (looser_about_null(a, b), true) }
+    // Where type arguments differ only in being platform types, K2 takes the first: a `MutableList<J>` for a `MutableList<J>` and a `MutableList<J!>`, but a `MutableList<J!>` the other way round.
+    if a.K == types.Class && b.K == types.Class && a.C == b.C && !a.A.is_nil() && a.N == b.N && a.P == b.P && c.sameType(a, b) { return (a, true) }
+    let (variable, is_open) = c.stubJoin(a, b)
+    if is_open { return (variable, true) }
+    if c.subtype(a, b) { return (above_other(b, a), true) }
+    if c.subtype(b, a) { return (above_other(a, b), true) }
+    if !check.isBuiltin(a) || !check.isBuiltin(b) { return (check.joinNull(c.commonSuper(a.NonNull(), b.NonNull(), 0, check.joinDepth(a, b)), a, b), true) }
+    if a.K == types.Range || b.K == types.Range { return (types.InvalidType, false) }
+    (check.joinNull(c.join_builtins(a, b), a, b), true)
+}
+
+/// Of two types that are the same but for null, the one that is a supertype of the other. A `T` and a `T!` give a `T!`, which isn't checked for null.
+priv fn looser_about_null(a: types.Type, b: types.Type) -> types.Type needs { rt.Go } {
+    if b.N && !b.P { return b }
+    if a.N && !a.P { return a }
+    // `T?` and a `T` that may be null give a `T?`.
+    if types.MayBeNull(b) || b.P { b } else { a }
+}
+
+/// `t`, the common supertype of `a` and `b`, with what is known of null: nullable if one of them is, or else a platform type if one of them is, as the `Comparable<*>!` of a `String!` and an `Int!`.
+pub fn joinNull(t: types.Type, a: types.Type, b: types.Type) -> types.Type needs { rt.Go } {
+    if is_surely_nullable(a) || is_surely_nullable(b) { return t.Nullable() }
+    if a.P || b.P { t.Platform() } else { t }
+}
+
+/// Whether null is a value of `t`, and that is known and not just possible, as for a platform type.
+fn is_surely_nullable(t: types.Type) -> bool needs { rt.Go } { types.MayBeNull(t) && !t.P }
+
+/// The common supertype of `t` and its subtype `u`: a platform type if one of them is, unless the other may be null. As in K2, an `Any` and a `String!` give an `Any!`, and an `Any!` and a `String?` an `Any?`. The `(Mutable)List<E>!`
+/// of Java and a `List<E>?` give a `List<E>?`. With a `MutableList<E>?` K2 gives a `(Mutable)List<E>?`, which is a platform type here.
+priv fn above_other(t: types.Type, u: types.Type) -> types.Type needs { rt.Go } {
+    if u.P && !t.N { return t.Platform() }
+    if !t.P || !u.N || u.P { return t }
+    if t.K != types.Class || t.C.ReadOnly().is_nil() { return t.Nullable() }
+    if t.A.is_nil() || u.K != types.Class || u.C.IsSubclassOf(t.C) { return t }
+    let read_only = types.Type { C: t.C.ReadOnly(), ..t }
+    read_only.Nullable()
+}
+
+/// The common supertype of `a` and `b`, neither of which is nullable: the intersection of all the classes that they share, or `Any`. Type arguments nest down to `limit` (see `joinDepth`), and `depth` counts how deep these are.
+pub fn CheckerPtr.commonSuper(c: check.CheckerPtr, a: types.Type, b: types.Type, depth: i64, limit: i64) -> types.Type needs { rt.Go } {
+    if a.IsIntersection() { return c.common_supertype_of_parts(a, b, depth, limit) }
+    if b.IsIntersection() { return c.common_supertype_of_parts(b, a, depth, limit) }
+    // The supertypes of a type parameter are its bounds, which may be type parameters as well: `A : S` and `B : S` give `S`.
+    let bound = a
+    let passed = 0
+    while bound.IsParam() && passed < 8 {
+        if b.IsParam() && c.subtype(b, bound.NonNull()) { return bound.NonNull() }
+        bound = bound.Param().Bound()
+        passed += 1
+    }
+    let a = if a.IsParam() { a.Param().Bound().NonNull() } else { a }
+    let shared = c.shared_supertypes(a, b)
+    if shared.is_empty() { return types.AnyType }
+    // Those that are no supertypes of others, as in K2: `A & B` for two classes that are both an `A` and a `B`. Only their type arguments are joined, as doing it for all of them would multiply the work with each level that arguments nest.
+    let nearest = rt.Slice<types.Type> {}
+    for own in shared {
+        if shared.any({ other => other.of_a.C != own.of_a.C && other.of_a.C.IsSubclassOf(own.of_a.C) }) { continue }
+        let joined = c.joinArgs(own.of_a, own.of_b, depth, limit, a, b)
+        if !check.intersectable(joined) && !mentions_no_parameter(joined) {
+            // It mentions a type parameter, and such a type is no part of an intersection here. So it is one class.
+            let chosen = shared[most_telling(shared)]
+            return if chosen.of_a.C == own.of_a.C { joined } else { c.joinArgs(chosen.of_a, chosen.of_b, depth, limit, a, b) }
+        }
+        nearest = nearest.push(joined)
+    }
+    if nearest.len() == 1 { nearest.at(0) } else { c.intersect(nearest) }
+}
+
+/// The supertypes of an intersection are those of its parts: `Base & Base2` and a class of `Base` and `Base3` give `Base & Base3` for `Base2 : Base3`.
+priv fn CheckerPtr.common_supertype_of_parts(c: check.CheckerPtr, intersection: types.Type, b: types.Type, depth: i64, limit: i64) -> types.Type needs { rt.Go } {
+    let parts = intersection.Param().Bounds()
+    let found = rt.Slice<types.Type> {}
+    for i in 0..parts.len() {
+        let joined = c.commonSuper(parts.at(i).NonNull(), b, depth, limit)
+        if joined.K == types.Any || found.any_match({ known => c.subtype(known, joined) }) { continue }
+        found = found.remove_matching({ known => c.subtype(joined, known) })
+        found = found.push(joined)
+    }
+    if found.len() == 0 { return types.AnyType }
+    if found.len() == 1 { return found.at(0) }
+    // First those that are parts themselves and that `b` is as well: `A<T>` for `B & A<T>` and `C & A<T>`.
+    let ordered = rt.Slice<types.Type> {}
+    let others = rt.Slice<types.Type> {}
+    for i in 0..found.len() {
+        let t = found.at(i)
+        if parts.any_match({ part => types.Type.same(part, t) }) && c.subtype(b, t) { ordered = ordered.push(t) } else { others = others.push(t) }
+    }
+    ordered = ordered.push_all(others)
+    // Types of generic classes may mention type parameters: `Box<T> & Box<out Super>` for `Box<T> & Box<SubA>` and `Box<T> & Box<SubB>`.
+    if ordered.any_match({ t => !check.intersectable(t) && (t.K != types.Class || t.HasVars()) }) { ordered.at(0) } else { c.intersect(ordered) }
+}
+
+/// The classes that `a` and `b` share, nearest to `a` first
+priv fn CheckerPtr.shared_supertypes(c: check.CheckerPtr, a: types.Type, b: types.Type) -> Vec<SharedSupertype> needs { rt.Go } {
+    let shared: Vec<SharedSupertype> = []
+    let supers = c.supertypes(a)
+    for i in 0..supers.len() {
+        let of_a = supers.at(i)
+        let (of_b, is_shared) = c.asSuper(b, of_a.C)
+        if !is_shared { continue }
+        if check.isBuiltin(a) {
+            // As subtyping sees it: a `String` is a `Comparable<String>`, and not the `Comparable<String!>` of `java.lang.String`. So with the `Comparable<Date!>` of a Java class it gives a `Comparable<String & Date>`, which a `String` is.
+            let (declared, is_supertype) = c.asSuper(a, of_a.C)
+            if is_supertype { of_a = declared }
+        }
+        shared.push(SharedSupertype { of_a: of_a, of_b: of_b })
+    }
+    shared
+}
+
+/// The place of the class that says most about the values if there can be only one: the first that is neither an interface which many unrelated classes implement nor one of Java, or else the first.
+priv fn most_telling(shared: [SharedSupertype]) -> u64 needs { rt.Go } {
+    for i in 0..shared.len() {
+        let class = shared[i].of_a.C
+        let is_java_interface = class.External() && class.Interface() && class.KProps().is_nil() && class.KotlinName().is_empty() && class.TypeParams().len() == 0
+        if !is_java_interface && !checks.is_marker_interface(class.Name().to_str()) { return i }
+    }
+    0
+}
+
+/// How deep the type arguments of the common supertype of `a` and `b` may nest: as deep as their own.
+fn joinDepth(a: types.Type, b: types.Type) -> i64 needs { rt.Go } { std.num.max(depth_of(a), depth_of(b)) }
+
+priv fn depth_of(t: types.Type) -> i64 needs { rt.Go } {
+    let deepest = 0i64
+    for i in 0..t.A.Len() {
+        let argument = t.A.Get(i)
+        deepest = std.num.max(deepest, if argument.V == types.Star { 1 } else { depth_of(argument.T) })
+    }
+    deepest + 1
+}
+
+/// Whether `t` is the type of a class and mentions no type parameter or variable but the intersections that joined arguments are: `Comparable<StringBuilder & StringBuffer>`.
+priv fn mentions_no_parameter(t: types.Type) -> bool needs { rt.Go } { t.K == types.Class && !t.HasVars() && !t.Has({ part => part.K == types.TypeParam && !part.IsIntersection() }) }
+
+/// The common supertype of two different built-in types that have a value: as in K2, `Number & Comparable<*>` of two numbers, `Comparable<*> & Serializable` of others and `Any` if one is `Unit`. `Number` comes first, as the type erases to it.
+fn CheckerPtr.join_builtins(c: check.CheckerPtr, a: types.Type, b: types.Type) -> types.Type needs { rt.Go } {
+    if a.K == types.Unit || b.K == types.Unit { return types.AnyType }
+    let number = c.u().ext().class(rt.text("java/lang/Number"))
+    let comparable = c.u().ext().class(rt.text("java/lang/Comparable"))
+    let serializable = c.u().ext().class(rt.text("java/io/Serializable"))
+    if number.is_nil() || comparable.is_nil() || serializable.is_nil() { return types.AnyType }
+    let comparable_to_some = types.GenericType(comparable, rt.slice_of([types.Arg { V: types.Star }]))
+    let are_numbers = a.Flex().NonNull().IsNumeric() && b.Flex().NonNull().IsNumeric()
+    c.intersect(if are_numbers { rt.slice_of([types.ClassType(number), comparable_to_some]) } else { rt.slice_of([comparable_to_some, types.ClassType(serializable)]) })
+}
+
+/// `t` as a nullable type. That of `Unit` is `Unit?`, of the class, though `Type.Nullable` keeps the built-in type.
+pub fn CheckerPtr.nullableArg(c: check.CheckerPtr, t: types.Type) -> types.Type needs { rt.Go } {
+    let object = if t.K == types.Unit { c.u().ext().class(rt.text("kotlin/Unit")) } else { types.ClassSymPtr {} }
+    if object.is_nil() { t.Nullable() } else { types.ClassType(object).Nullable() }
+}
+
+/// The common supertype of `a` and `b` if one has a variable that an inference around is still solving. In Kotlin joining branches is a call: its result is a variable above both, in a system that becomes part of that inference (see
+/// `joinRun`). So the `else` of `if (c) replaceTypeVariable(x) else DifferentType()` gives the variable no upper bound.
+pub fn CheckerPtr.stubJoin(c: check.CheckerPtr, a: types.Type, b: types.Type) -> (types.Type, bool) needs { rt.Go } {
+    let none = (types.InvalidType, false)
+    if c.stubs().len() == 0 || !c.hasStub(a) && !c.hasStub(b) { return none }
+    let s = check.newSystem(c)
+    let parameter = types.TypeParamSymPtr.new_(types.TypeParamSym { Name: rt.text("K") })
+    let joined = s.fresh(rt.slice_of([parameter]), arena.Table<types.TypeParamSymPtr, types.Arg> {}, syntax.Pos {}).get(parameter).T
+    s.sub(a, joined)
+    s.sub(b, joined)
+    let run = c.joinRun(s)
+    if !s.ok() || run.is_nil() { return none }
+    run.join(s)
+    (joined, true)
+}

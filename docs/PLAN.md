@@ -88,9 +88,9 @@ each part has one owner:
 | Part | Lines | Order |
 | --- | ---: | --- |
 | Runtime: `rt`, `parallel`, the server | 12,500 | Now. Its first step also removes 20,000 lines of bookkeeping from the other packages. |
-| Tables and type numbers: `gen`, `typeid` | 18,700 | Now |
+| Tables and type numbers: `gen`, `typeid` | 600 | Now |
 | Library packages: the small ones, `classfile`, `classpath`, `javasrc`, `types`, `driver`, `cmd` | 53,000 | Now, from the leaves up |
-| Test tools: `bench/inference`, `harness`, `inspect`, `classfile_test` | 5,000 | Now, after a shared proof in CI |
+| Test tools: `bench/inference`, `harness`, `classfile_test` | 5,000 | Now, after a shared proof in CI |
 | Syntax tree: `syntax`, `psi`, `lower` | 28,000 | After the switch to one parser |
 | Checks of declarations in `check` | 47,000 | After the open fixes |
 | Inference and calls in `check` | most of the rest | After the switch of literals and branches |
@@ -111,17 +111,13 @@ when its callers are written without the Go runtime:
 | Tables, and the results of calls | Tables and type numbers | done |
 | Constant values: [computed ones](../compiler/constants/value.blood), and [those of class files and symbols](../compiler/classfile/constant.blood), which become one enum with the Go-style heap gone | Code generation, Tables and type numbers | done |
 | Keys of maps that can hold several types | Tables and type numbers | done |
-| Walks over syntax trees by reflection | Syntax tree | open |
-| The `inspect` tool, once nothing else uses reflection | Tables and type numbers | open |
-| Callbacks (`rt.Func`) in the checks, `types`, `classpath`, `classfile`, `display`, `driver`, `cmd` | Tables and type numbers | open |
-| Callbacks of inference: `infer`, `lambda`, `pcla`, collection literals | Tables and type numbers | after the open changes of inference |
-| Callbacks that read Java and Kotlin classes, and 7 lookups of `javasrc` | Library classes | open |
-| Callbacks of the plugins | Plugins | open |
-| Callbacks of `codegen` | Code generation | open |
-| Callbacks of `parallel`, `cmap`, `host`; the deferred calls | Runtime | open |
-| Streams, files, errors and formatted text | Library packages | open |
+| Walks over syntax trees by reflection, and what described each type for them | Tables and type numbers | done |
+| Callbacks (`rt.Func`) of the checks, inference, `types`, `classpath`, `classfile`, `codegen`, `parallel`, threads and tests | Tables and type numbers | done |
+| Callbacks in tests of the driver, which small programs replace | Driver | open |
+| Streams and formatted text | Library packages | done |
+| Files and errors | Library packages | open |
 | [Variables of the process](../compiler/process/variables.blood) | Tables and type numbers | done |
-| The type numbers | Tables and type numbers | open |
+| The type numbers of errors, the only ones left | Library packages | open |
 
 [go_left.py](../tools/go_left.py) counts the uses of the Go runtime in each
 package. CI fails when a package gets more of them, unless others lose as many.
@@ -130,10 +126,8 @@ package. CI fails when a package gets more of them, unless others lose as many.
 
 | Where | What is left |
 | --- | --- |
-| `gen/data.blood`, `gen/text.blood` | 6,800 lines of startup data. Only the type table is in use, for `inspect`. All of it goes with that tool. |
-| `gen/call.blood` | 2,200 lines that map numbers to about 300 functions: callbacks in structs and slots, and those of the plugins and the libraries |
-| `gen/method.blood` | 24 interface tables with 83 cases. 7 keep `javasrc` independent of the class path. |
-| `typeid/ids.blood` | 38 type numbers, all in use |
+| `gen/call.blood` | 520 lines that map numbers to about 80 functions of the driver's tests |
+| `typeid/ids.blood` | Which of three kinds an error is. `failures.text_of` gives its text. |
 
 1. [x] Name the `anon` structs after what they hold.
 2. [x] Call the function directly where an interface table has one case or one
@@ -149,7 +143,8 @@ package. CI fails when a package gets more of them, unless others lose as many.
    - [x] Callbacks that are only passed on. They are Blood closures now. A local
      function that called itself through a slot is a plain function that takes
      what it uses.
-   - [ ] The callbacks that a struct or a slot keeps
+   - [x] The callbacks that a struct or a slot keeps, as [Fixup](../compiler/check/fixup.blood) of a constraint system,
+     [Swap](../compiler/codegen/swap.blood) of an inlined copy and [Work](../compiler/parallel/work.blood) of a thread
 4. [x] Native nodes: a tree holds `syntax.Node` values, not `rt.Iface` with a type number.
    - [x] `node(x).Type()`, `.Pos()` and `.set_Type(t)` match on the kind of node, in
      [expression.blood](../compiler/syntax/expression.blood). `m_Type`, `m_Pos` and `m_SetType` are gone.
@@ -157,15 +152,23 @@ package. CI fails when a package gets more of them, unless others lose as many.
      Tables that also know symbols go by where the record or the symbol is.
    - [x] Copy and walk trees by the kind of node, without reflection. [parts.blood](../compiler/syntax/parts.blood) lists
      what each kind of record holds.
-5. [ ] Turn the package variables into Blood constants. That removes the
+5. [x] Turn the package variables into Blood constants. That removes the
    startup data. The heap's layout depends on it.
    - [x] The name tables of the checker and the other packages
    - [x] Error values. Nothing compares errors any more: a [Failure](../compiler/failures/failure.blood) has a kind for what callers ask.
    - [x] Small objects and lists: annotation sites, number tables, system messages, the names a `@Suppress` may give
    - [x] The constants of `types.Type`, such as `types.IntType`
-   - [ ] The lists of types that can be compared and hashed
-   - [ ] Reflection over trees, and the type table
-6. [ ] Remove the type numbers that then have no use.
+   - [x] The lists of types that can be compared and hashed
+   - [x] Reflection over trees, and the type table
+6. [ ] Remove the type numbers that then have no use. Only errors still have one (`rt.Iface`):
+
+   | Where | What they hold | Owner |
+   | --- | --- | --- |
+   | `types`, `classpath`, `javasrc`, `classfile`, `parallel.Answer` | A class that is read, or an error | Library classes |
+   | `host`, `files`, `disk`, `archive`, `failures`, `syntax`, `psi`, `inline`, `metadump` | Errors, most of them in tests | Library packages |
+   | `driver` | Errors in tests | Driver |
+   | `parallel.Pool` | What is used again | Runtime |
+
 7. [x] Deferred calls, together with panics. A panic ends the process, or in
    code generation the compile, without running what was deferred. Nothing
    recovers from one.
@@ -260,8 +263,8 @@ Known limits outside both phases:
 - The compiler has never run on Windows.
 - Large modules take a lot of memory: DuckDuckGo's app module, 1,656 files,
   takes 9.3 GB.
-- The code still uses the translated [memory model](RUNTIME.md), shared
-  type tables and numbered callbacks. Blood 0.0.25 can't store a function
+- The code still uses the translated [memory model](RUNTIME.md), and the
+  tests a few numbered callbacks. Blood 0.0.25 can't store a function
   that reads this heap: a stored `fn(...)` can't use `rt.Go` from around it
   or open `std.Unsafe` or `rt.C` itself, and a C export can't be one. An enum
   with a case for each callback can, as in
@@ -301,7 +304,7 @@ the declarations, describes each one to the rules and reports what they return.
 
 ### The checks that follow control flow
 
-Another 29,000 lines of `check` follow control flow, compute constants and handle
+Another 35,500 lines of `check` follow control flow, compute constants and handle
 classes and names inside expressions. They are rewritten the same way, with one
 or more pull requests for each row.
 
@@ -317,8 +320,10 @@ or more pull requests for each row.
 | 8 | `flow`, `narrowing`, `funcnarrow`, `always_jumps` | 4,959 | yes |
 | 9 | `when`, `exceptions`, `equality` | 2,583 | yes |
 | 10 | `stmt` | 4,007 | yes |
+| 11 | `context`, `dsl`, `subtype` | 3,749 | yes |
+| 12 | `receiver` | 2,796 | |
 
-The other 117,000 lines resolve calls, types and expressions or belong to
+The other 110,500 lines resolve calls, types and expressions or belong to
 plugins. Calls and types are part of the new inference, step 2 above. The plugins
 move into packages of their own.
 

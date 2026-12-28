@@ -478,6 +478,8 @@ that returns one. None has a fix planned yet.
 
 - `java.lang.Throwable::getMessage` and `java.lang.Throwable("x").getMessage()`. For ours both
   names stand for Kotlin's `Throwable`. `(e as java.lang.Throwable).getMessage()` works.
+- `override fun getMessage(): Int` for a Kotlin interface, in an exception below a Java class
+  whose `getMessage()` is final. Ours takes the two for one method.
 - Compose: a `try` around an object whose initializer declares a local `val m by D()` with
   a composable `getValue` and never reads `m`.
 - A contract's `callsInPlace(f, EXACTLY_ONCE)` with

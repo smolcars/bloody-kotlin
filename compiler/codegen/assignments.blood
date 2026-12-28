@@ -1,0 +1,171 @@
+/// Assignments, `x += v`, `x++` and `--x` (see Lvalue for the places they store in)
+namespace codegen
+
+pub fn GenPtr.assign(g: codegen.GenPtr, s: syntax.AssignPtr) needs { arena.Memory } {
+    // Calls of operators that the checker made
+    if !s.Stmts().is_nil() { return g.stmts(s.Stmts()) }
+    let target = syntax.node(s.Target())
+    // `x[i] = v` is `x.set(i, v)`, and a property with context parameters has a setter with arguments.
+    let call = if target is .Index(x) && s.Op() == syntax.ASSIGN { x.Call() } else { codegen.accessCall(s.Target()) }
+    if !call.is_nil() {
+        g.call(call)
+        return g.pop(call.T())
+    }
+    if target is .Ident(name) && !name.Sym().is_nil() && name.Sym().UnitLocal() { return g.exprAs(s.Value(), types.UnitType) }
+    let place = g.lvalue(s.Target())
+    g.prepareLvalue(mut place)
+    if s.Op() == syntax.ASSIGN {
+        if target is .Member(m) && is_of_java(m) { g.set_javaArg(s.Value()) }
+        g.exprAs(s.Value(), place.t)
+        return g.storeLvalue(place)
+    }
+    g.dupRecv(place)
+    g.loadLvalue(place)
+    let own = place.t.Flex().NonNull()
+    if types.Type.same(own, types.StringType) {
+        g.appendString(place.t, s.Value())
+    } else {
+        // It's computed in the type of the operator: `c += 1` of a Char adds two Ints.
+        let t = s.OpType()
+        g.coerce(place.t, t)
+        g.exprAs(s.Value(), t)
+        g.op(arithOp(t, compoundOp(s.Op())))
+        g.convert(t, own)
+        g.coerce(own, place.t)
+    }
+    g.storeLvalue(place)
+}
+
+/// Whether an assignment of the member stores in a Java field or calls a Java setter.
+priv fn is_of_java(m: syntax.MemberPtr) -> bool needs { arena.Memory } { codegen.javaField(m.Field()) || codegen.javaField(m.Prop()) || !m.Setter().is_nil() && codegen.javaMember(m.Setter()) }
+
+/// The call of an accessor that reads or assigns `x`, a property with context parameters, or nil.
+pub fn accessCall(x: syntax.Node) -> syntax.CallPtr needs { arena.Memory } {
+    match syntax.node(x) {
+        .Ident(x) => x.Call()
+        .Member(x) => x.Call()
+        _ => syntax.CallPtr {}
+    }
+}
+
+// `++` and `--`
+
+/// Writes `x++` or `--x` whose value isn't used.
+pub fn GenPtr.incDec(g: codegen.GenPtr, u: syntax.UnaryPtr) needs { arena.Memory } {
+    if syntax.node(u.X()) is .Ident(name) {
+        let v = name.Sym()
+        let is_local = v.Kind() == .Local || v.Kind() == .Param
+        if types.Type.same(v.Type(), types.IntType) && !v.Boxed() && v.Delegate().is_nil() && is_local {
+            g.code().Iinc(g.slot(v), if u.Op() == syntax.DEC { -1 } else { 1 })
+            return
+        }
+    }
+    g.count_by_one_in(u, false)
+}
+
+/// Writes `x++`, and leaves the old value on the stack, or `++x` and the new one.
+pub fn GenPtr.incDecValue(g: codegen.GenPtr, u: syntax.UnaryPtr) needs { arena.Memory } { g.count_by_one_in(u, true) }
+
+priv fn GenPtr.count_by_one_in(g: codegen.GenPtr, u: syntax.UnaryPtr, is_used: bool) needs { arena.Memory } {
+    let place = g.lvalue(u.X())
+    g.prepareLvalue(mut place)
+    // Then the value is read again after the store, from the same receiver.
+    let is_read_again = u.Prefix() && place.reread
+    if is_read_again { g.dupRecv(place) }
+    g.dupRecv(place)
+    g.loadLvalue(place)
+    if is_used && !u.Prefix() { g.dupBelow(place, place.t) }
+    // The boxed value of a platform type is computed unboxed.
+    let t = place.t.Flex().NonNull()
+    g.coerce(place.t, t)
+    g.addOne(t, compoundOp(u.Op()))
+    // Byte, Short and Char keep their low bits.
+    g.convert(types.Wider(t, t), t)
+    g.coerce(t, place.t)
+    if is_used && u.Prefix() && !is_read_again { g.dupBelow(place, place.t) }
+    g.storeLvalue(place)
+    if is_read_again {
+        g.loadLvalue(place)
+        if !is_used { g.pop(place.t) }
+    }
+}
+
+/// Adds 1 to the value of type `t` on the stack, or subtracts it if `op` is `MINUS`.
+pub fn GenPtr.addOne(g: codegen.GenPtr, t: types.Type, op: u8) needs { arena.Memory } {
+    match t.kind {
+        .Long => g.long(1)
+        .Float => g.code().Fconst(1.0)
+        .Double => g.code().Dconst(1.0)
+        _ => g.int(1)
+    }
+    g.op(arithOp(t, op))
+}
+
+/// The instruction of an arithmetic operator for values of type `t`, which is Int, Long, Float or Double.
+pub fn arithOp(t: types.Type, op: u8) -> u8 needs { arena.Memory } {
+    let int_op = match op {
+        syntax.PLUS => jvm.IADD
+        syntax.MINUS => jvm.ISUB
+        syntax.STAR => jvm.IMUL
+        syntax.SLASH => jvm.IDIV
+        syntax.PERCENT => jvm.IREM
+        _ => return 0
+    }
+    // The ones for a long, a float and a double follow.
+    int_op + codegen.stackKind(t).to_u8()
+}
+
+/// The operator that `+=`, `++` and the others compute with.
+pub fn compoundOp(op: u8) -> u8 {
+    match op {
+        syntax.PLUS_EQ | syntax.INC => syntax.PLUS
+        syntax.MINUS_EQ | syntax.DEC => syntax.MINUS
+        syntax.STAR_EQ => syntax.STAR
+        syntax.SLASH_EQ => syntax.SLASH
+        _ => syntax.PERCENT
+    }
+}
+
+// Copies of the receiver and the value on the stack
+
+/// Pushes the receiver on the stack again, which prepareLvalue pushed.
+pub fn GenPtr.dupRecv(g: codegen.GenPtr, place: codegen.Lvalue) needs { arena.Memory } {
+    match place.recv {
+        1 => g.op(jvm.DUP)
+        2 => g.op(jvm.DUP2)
+        3 => {
+            let (object, wide) = g.keep_wide_receiver(place.wide)
+            g.load_wide_receiver(object, wide, place.wide)
+            g.load_wide_receiver(object, wide, place.wide)
+        }
+        _ => {}
+    }
+}
+
+/// Copies the value of type `t` on the stack below the receiver.
+pub fn GenPtr.dupBelow(g: codegen.GenPtr, place: codegen.Lvalue, t: types.Type) needs { arena.Memory } {
+    let is_wide = codegen.size(t) == 2
+    match place.recv {
+        0 => g.op(if is_wide { jvm.DUP2 } else { jvm.DUP })
+        1 => g.op(if is_wide { jvm.DUP2_X1 } else { jvm.DUP_X1 })
+        3 => {
+            let value = g.keep_value(t)
+            let (object, wide) = g.keep_wide_receiver(place.wide)
+            g.load(t, value)
+            g.load_wide_receiver(object, wide, place.wide)
+            g.load(t, value)
+        }
+        _ => g.op(if is_wide { jvm.DUP2_X2 } else { jvm.DUP_X2 })
+    }
+}
+
+/// Stores a receiver of three slots in locals, an object under a Long or Double of type `t`, since no instruction copies so many.
+priv fn GenPtr.keep_wide_receiver(g: codegen.GenPtr, t: types.Type) -> (i64, i64) needs { arena.Memory } {
+    let wide = g.keep_value(t)
+    (g.keep("Ljava/lang/Object;"), wide)
+}
+
+priv fn GenPtr.load_wide_receiver(g: codegen.GenPtr, object: i64, wide: i64, t: types.Type) needs { arena.Memory } {
+    g.local(jvm.ALOAD, object)
+    g.load(t, wide)
+}

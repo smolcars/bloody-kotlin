@@ -408,6 +408,8 @@ that returns one. None has a fix planned yet.
 
 **Refused, but valid**
 
+- `class C : A, B` with `interface B : A`, if `B` overrides `val x` with a body and
+  also has a `context(s: String) val x`. `class C : B, A` compiles.
 - `listOf(object : () -> String { ... }, { "b" })` where a `List<() -> String>`
   is expected.
 - `import kotlin.arrayOf as a`, and the same for the other functions that make

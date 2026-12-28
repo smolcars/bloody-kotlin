@@ -199,12 +199,105 @@ pub fn CheckerPtr.defaultImpls(c: check.CheckerPtr) needs { rt.Go } {
         let this = cls.This()
         let abstract = rt.Map.make<rt.Str, bool>(0)
         // overridden without a body
-        cls.Supertypes({ s => check.CheckerPtr_defaultImpls_super(abstract, c, this, cls, d, s) })
+        let supertypes = overriding_first(cls)
+        for i in 0i64..supertypes.len() { check.CheckerPtr_defaultImpls_super(abstract, c, this, cls, d, supertypes.at(i)) }
     }
 }
 
+/// Whether the bodies in the interface `s` are methods of its `DefaultImpls` that classes must call, or `s` is a class, which can
+/// take a body away. The bodies of an interface with JVM default methods are inherited, also if it has a `DefaultImpls` class
+/// (`-jvm-default=enable`).
+priv fn has_default_impls(s: types.ClassSymPtr) -> bool needs { rt.Go } {
+    if !s.External() { return !s.Interface() || s.HasDefaultImpls() }
+    s.Interface() && s.KotlinName().len() > 0 && s.Java().is_nil() && !s.JVMDefault()
+}
+
+/// `cls` and its supertypes that `defaultImpls` looks at, each after those that are below it: in `class C : A, B` with
+/// `interface B : A`, what `B` overrides comes before `A`'s member.
+priv fn overriding_first(cls: types.ClassSymPtr) -> rt.Slice<types.ClassSymPtr> needs { rt.Go } {
+    let left: rt.Slice<types.ClassSymPtr> = rt.Slice<types.ClassSymPtr> {}
+    cls.Supertypes({ s =>
+        if has_default_impls(s) { left = left.push(s) }
+        true
+    })
+    let ordered = rt.Slice.make<types.ClassSymPtr>(0, left.len())
+    while left.len() > 0 {
+        // Classes in a circle of supertypes, an error, have no first.
+        let next = left.find_index({ s => !left.any_match({ t => t != s && t.IsSubclassOf(s) }) })
+        let s = left.at(if next < 0 { 0 } else { next })
+        ordered = ordered.push(s)
+        left = left.duplicate().remove_matching({ t => t == s })
+    }
+    ordered
+}
+
+/// Whether a supertype of `cls` that has nothing to do with its supertype `s` `declares` a member too. The class must then declare
+/// it itself, and with a method that calls the body in `s` it would seem to. A superclass's generated call of a body that `s`
+/// overrides isn't a declaration.
+/// shortcut: not if one of the two is a library's, where the class calls one of the bodies although kotlinc refuses it. Until the
+/// checks of inherited members look at those of libraries.
+priv fn declared_beside(cls: types.ClassSymPtr, s: types.ClassSymPtr, declares: (types.ClassSymPtr) -> bool) -> bool needs { rt.Go } {
+    if s.External() { return false }
+    let found = false
+    cls.Supertypes({ t =>
+        if t != cls && !t.External() && !t.IsSubclassOf(s) && !s.IsSubclassOf(t) && declares(t) { found = true }
+        !found
+    })
+    found
+}
+
+priv fn CheckerPtr.has_function_beside(c: check.CheckerPtr, cls: types.ClassSymPtr, s: types.ClassSymPtr, g: types.FunSymPtr) -> bool needs { rt.Go } {
+    let this = cls.This()
+    declared_beside(cls, s, { t =>
+        let named = if g.Ext() { t.ExtMethods().get(g.Name()) } else { t.Methods().get(g.Name()) }
+        named.any_match({ f => !check.notInherited(f, cls) && !check.overriddenBody(f.Decl(), s) && c.sameParams(this, f, g) })
+    })
+}
+
+/// The context parameters of the property `name` that `s` declares, or none if it has several of that name.
+priv fn contexts_of_property(s: types.ClassSymPtr, name: rt.Str) -> rt.Slice<types.VarSymPtr> needs { rt.Go } {
+    let own = s.Prop(name)
+    if !own.is_nil() { return if own.Alt().is_nil() { own.Contexts() } else { rt.Slice<types.VarSymPtr> {} } }
+    let library = s.KProps().get(name)
+    if library.is_nil() || !library.Alt().is_nil() { rt.Slice<types.VarSymPtr> {} } else { library.Getter().Contexts() }
+}
+
+priv fn CheckerPtr.has_property_beside(c: check.CheckerPtr, cls: types.ClassSymPtr, s: types.ClassSymPtr, name: rt.Str) -> bool needs { rt.Go } {
+    let contexts = contexts_of_property(s, name)
+    declared_beside(cls, s, { t =>
+        let p = c.propLike(cls, t.Prop(name), contexts, s)
+        !p.is_nil() && !check.propNotInherited(p, cls) && !check.overriddenBody(p.Decl(), s) && !check.isJavaClass(t)
+    })
+}
+
+/// `getter` is the one of the extension property `name` in `s`.
+priv fn CheckerPtr.has_extension_property_beside(c: check.CheckerPtr, cls: types.ClassSymPtr, s: types.ClassSymPtr, name: rt.Str, getter: types.FunSymPtr) -> bool needs { rt.Go } {
+    let this = cls.This()
+    declared_beside(cls, s, { t =>
+        let theirs = c.memberSubst(this, t)
+        t.ExtProps().get(name).any_match({ g =>
+            // The type parameters of the two correspond by position.
+            let ours = c.overrideSubst(this, g, getter)
+            !check.notInherited(g, cls) && !check.overriddenBody(g.Decl(), s) && g.TypeParams().len() == getter.TypeParams().len() && c.sameType(types.Subst_Apply(theirs, g.Recv()), types.Subst_Apply(ours, getter.Recv())) && c.sameContextsIn(g.Contexts(), theirs, getter.Contexts(), ours)
+        })
+    })
+}
+
+/// What `defaultImpls` calls the function `f`: an override has the same key.
+priv fn function_key(f: types.FunSymPtr) -> rt.Str needs { rt.Go } {
+    let key = f.Name().concat(check.paramKey(f))
+    if f.TypeParams().len() == 0 { key } else { key.concat(rt.text("<")).concat(rt.Str.from_i64(f.TypeParams().len())) }
+}
+
+/// Whether the interface `s` declares the property `name` without a body. One with context parameters is another property.
+priv fn CheckerPtr.declares_abstract_property(c: check.CheckerPtr, cls: types.ClassSymPtr, s: types.ClassSymPtr, name: rt.Str) -> bool needs { rt.Go } {
+    let ours = c.propLike(cls, s.Prop(name), rt.Slice<types.VarSymPtr> {}, s)
+    let library = c.kpropLike(cls, s.KProps().get(name), rt.Slice<types.VarSymPtr> {}, s)
+    !ours.is_nil() && ours.Abstract() || !library.is_nil() && library.Getter().Abstract()
+}
+
 @overflow(wrap)
-pub fn CheckerPtr_defaultImpls_super(abstract: rt.Map<rt.Str, bool>, c: check.CheckerPtr, this: types.Type, cls: types.ClassSymPtr, d: syntax.ClassDeclPtr, s: types.ClassSymPtr) -> bool needs { rt.Go } {
+pub fn CheckerPtr_defaultImpls_super(abstract: rt.Map<rt.Str, bool>, c: check.CheckerPtr, this: types.Type, cls: types.ClassSymPtr, d: syntax.ClassDeclPtr, s: types.ClassSymPtr) needs { rt.Go } {
     rt.gc_enter()
     defer { rt.gc_leave() }
     let frame_ = rt.frame(1)
@@ -215,20 +308,13 @@ pub fn CheckerPtr_defaultImpls_super(abstract: rt.Map<rt.Str, bool>, c: check.Ch
         // member has no body to call: abstract class C : I {
         // abstract override fun f() }.
         check.declaredAbstract(s, abstract)
-        return true
-    }
-    if (!program) && ((!s.External()) || (!s.Interface()) || rt.Str.eq(s.KotlinName(), rt.Str { v: 0 }) || !s.Java().is_nil() || s.JVMDefault()) {
-        // A JVMDefault interface's bodies are default methods,
-        // which classes inherit, also if it has a DefaultImpls
-        // class (-jvm-default=enable).
-        return true
+        return
     }
     let impls = rt.Ptr.at<types.ClassSymPtr>(frame_.at, types.ClassSymPtr {})
     let items = check.delegable(s).push_all(check.delegableExts(s))
     for index in 0i64..items.len() {
         let g = items.at(index)
-        let t6_ = check.paramKey(g)
-        let key = g.Name().concat(t6_)
+        let key = function_key(g)
         if g.Ext() {
             key = rt.text("ext ").concat(key).concat(rt.text(" ")).concat(types.Subst_Apply(c.memberSubst(this, s), g.Recv()).String())
         }
@@ -236,7 +322,7 @@ pub fn CheckerPtr_defaultImpls_super(abstract: rt.Map<rt.Str, bool>, c: check.Ch
             abstract.set(key, true)
             continue
         }
-        if abstract.get(key) || c.implemented(cls, this, g) || check.forwardedAbove(cls, s) {
+        if abstract.get(key) || c.implemented(cls, this, g) || check.forwardedAbove(cls, s) || c.has_function_beside(cls, s, g) {
             continue
         }
         let name = s.Name().concat(rt.text("$$DefaultImpls"))
@@ -244,7 +330,7 @@ pub fn CheckerPtr_defaultImpls_super(abstract: rt.Map<rt.Str, bool>, c: check.Ch
             if impls.get().is_nil() {
                 impls.set(c.u().ext().class(name))
                 if impls.get().is_nil() {
-                    return true
+                    return
                 }
                 impls.get().Ensure()
             }
@@ -271,10 +357,10 @@ pub fn CheckerPtr_defaultImpls_super(abstract: rt.Map<rt.Str, bool>, c: check.Ch
         let p = items.at(index)
         let key = rt.text("prop ").concat(p.name)
         if p.getter.Abstract() {
-            abstract.set(key, true)
+            if c.declares_abstract_property(cls, s, p.name) { abstract.set(key, true) }
             continue
         }
-        if abstract.get(key) || c.propImplemented(cls, s, p.name) || check.forwardedAbove(cls, s) {
+        if abstract.get(key) || c.propImplemented(cls, s, p.name) || check.forwardedAbove(cls, s) || c.has_property_beside(cls, s, p.name) {
             continue
         }
         if (!program) && (!c.inImpls(s, impls, p.getter)) {
@@ -293,7 +379,7 @@ pub fn CheckerPtr_defaultImpls_super(abstract: rt.Map<rt.Str, bool>, c: check.Ch
             abstract.set(key, true)
             continue
         }
-        if abstract.get(key) || c.extPropImplemented(cls, this, s, p.name, recv) || check.forwardedAbove(cls, s) {
+        if abstract.get(key) || c.extPropImplemented(cls, this, s, p.name, recv) || check.forwardedAbove(cls, s) || c.has_extension_property_beside(cls, s, p.name, p.getter) {
             continue
         }
         if (!program) && (!c.inImpls(s, impls, p.getter)) {
@@ -301,7 +387,6 @@ pub fn CheckerPtr_defaultImpls_super(abstract: rt.Map<rt.Str, bool>, c: check.Ch
         }
         c.delegateExtProp(d, syntax.SuperTypePtr {}, s.Name().concat(rt.text("$$DefaultImpls")), p)
     }
-    return true
 }
 
 // settleDelegated completes the members that delegations, defaultImpls and
@@ -758,12 +843,11 @@ pub fn declaredAbstract(s: types.ClassSymPtr, abstract: rt.Map<rt.Str, bool>) ne
         match syntax.node(m) {
             .FunDecl(m) => {
                 if m.Recv().is_nil() && !m.Sym().is_nil() && m.Visibility() != syntax.Private && m.Sym().Abstract() {
-                    let t5_ = check.paramKey(m.Sym())
-                    abstract.set(m.Name().concat(t5_), true)
+                    abstract.set(function_key(m.Sym()), true)
                 }
             }
             .PropDecl(m) => {
-                if m.Recv().is_nil() && !m.Sym().is_nil() && m.Sym().Abstract() {
+                if m.Recv().is_nil() && !m.Sym().is_nil() && m.Sym().Abstract() && m.Contexts().len() == 0 {
                     abstract.set(rt.text("prop ").concat(m.Name()), true)
                 }
             }
@@ -1122,23 +1206,25 @@ pub fn CheckerPtr.propImplemented(c: check.CheckerPtr, cls: types.ClassSymPtr, s
     let frame_ = rt.frame(4)
     defer { rt.unframe(frame_) }
     let found = rt.Ptr.at<bool>(frame_.at, false)
-    cls.Supertypes({ o => check.CheckerPtr_propImplemented_super(s, name, found, o) })
+    // A property with other context parameters is another one.
+    let contexts = contexts_of_property(s, name)
+    cls.Supertypes({ o => c.propImplemented_super(cls, s, name, contexts, found, o) })
     return found.get()
 }
 
 @overflow(wrap)
-pub fn CheckerPtr_propImplemented_super(s: types.ClassSymPtr, name: rt.Str, found: rt.Ptr<bool>, o: types.ClassSymPtr) -> bool needs { rt.Go } {
+priv fn CheckerPtr.propImplemented_super(c: check.CheckerPtr, cls: types.ClassSymPtr, s: types.ClassSymPtr, name: rt.Str, contexts: rt.Slice<types.VarSymPtr>, found: rt.Ptr<bool>, o: types.ClassSymPtr) -> bool needs { rt.Go } {
     rt.gc_enter()
     defer { rt.gc_leave() }
     if o == s || (o.Interface() && (!o.IsSubclassOf(s))) {
         return true
     }
-    let p = o.Prop(name)
+    let p = c.propLike(cls, o.Prop(name), contexts, s)
     if !p.is_nil() {
         found.set((!p.Abstract()) && (!check.overriddenBody(p.Decl(), s)))
     } else if o.External() {
         o.Ensure()
-        let kp = o.KProps().get(name)
+        let kp = c.kpropLike(cls, o.KProps().get(name), contexts, s)
         if !kp.is_nil() {
             found.set(!kp.Getter().Abstract())
         }

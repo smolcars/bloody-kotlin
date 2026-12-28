@@ -17,6 +17,12 @@ class Text { inline operator fun getValue(owner: Any?, p: KProperty<*>): String 
 class Holder { val held by Text() }
 inline val String.twice: String get() = try { this + this } finally { println("twice") }
 suspend fun pause(n: Int): Int = n
+class Written(var text: String) {
+    operator fun getValue(owner: Any?, p: KProperty<*>): String = text
+    inline operator fun setValue(owner: Any?, p: KProperty<*>, value: String) { try { text = value } finally { println("written") } }
+}
+inline fun writes(w: Written): String { var local by w; local += "ok"; return local }
+fun written(w: Written): Nothing = error(writes(w))
 fun property(): Nothing { val local by Text(); error(local) }
 fun member(h: Holder): Nothing = error(h.held)
 suspend fun afterPause(n: Int): Nothing { val local by Text(); pause(n); error(local) }
@@ -25,7 +31,7 @@ suspend fun getter(n: Int): Nothing { val t = "$n"; pause(n); error(t.twice) }
 fun show(b: () -> Any?) { println(try { b() } catch (e: Throwable) { "${e::class.simpleName} ${e.message} ${e.cause?.message}" }) }
 fun start(b: suspend () -> Unit) = show { b.startCoroutine(Continuation(EmptyCoroutineContext) { it.getOrThrow() }) }
 fun main() {
-    show { property() }; show { member(Holder()) }; start { afterPause(1) }; start { getter(2) }
+    show { property() }; show { written(Written("w")) }; show { member(Holder()) }; start { afterPause(1) }; start { getter(2) }
     for (n in 0..3) {
         show { fail(n) }; show { checked(n) }; show { required(n) }; show { present(null, n) }; show { given(null, n) }
         show { todo(n) }; show { thrown(n) }; show { leaves(n) }; show { loops(n) }; show { nested(n) }

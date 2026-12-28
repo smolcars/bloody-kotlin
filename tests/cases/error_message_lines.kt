@@ -28,7 +28,11 @@ fun t3(): Nothing {
 fun t4(s: String): Nothing = error(
     s.reversed()
 )
+inline fun same(s: String) = s
+fun t5(s: String): Nothing = error(
+    same(s)
+)
 fun main() {
-    for (f in listOf<() -> Any>({ t1() }, { t2("") }, { t2("x") }, { t3() }, { t4("cba") }))
+    for (f in listOf<() -> Any>({ t1() }, { t2("") }, { t2("x") }, { t3() }, { t4("cba") }, { t5("own") }))
         println(try { f() } catch (e: Throwable) { "${e.message} ${e.stackTrace.first { it.methodName[0] == 't' }.lineNumber}" })
 }

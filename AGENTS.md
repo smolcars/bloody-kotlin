@@ -47,7 +47,8 @@ when the user approves each one.
   outcomes, including subtests. For Blood changes run `blood test`, then
   `blood check`, `blood lint` and a build of affected binaries.
 - Use `tools/build_blood.py`, `tools/compare_cases.py`,
-  `tools/compare_kotlin.py`, `tools/compare_outputs.py` and `tools/check_server.py` directly instead of raw `blood build` or ad-hoc
+  `tools/compare_kotlin.py`, `proof record-outputs`, `proof compare-records` and
+  `tools/check_server.py` directly instead of raw `blood build` or ad-hoc
   wrappers: they already stage incrementally, cache JetBrains outputs, run
   in parallel and reuse `-serve` where supported.
 - On fresh app outputs, account for every production, generated and unit-test

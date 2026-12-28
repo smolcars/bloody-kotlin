@@ -183,14 +183,16 @@ request that removes a program names it in `tests/baseline/removed.tsv`. See the
 differences](BASELINES.md#compiler-tests) and the [app instructions](APPS.md)
 for the fallback, generator and Android tests.
 
-To compare two builds on your own machine, keep the older executable and pass
-both to [compare_outputs.py](../tools/compare_outputs.py). It runs the Kotlin
-suites and `tests/cases` with a compiler that stands in for the two builds
-and reports every class, message or exit code that differs. It can compile
-the modules that a run of the apps recorded, too.
+To compare two builds on your own machine, record what each writes for all test
+programs and compare the records. The report has every class, message or exit
+code that differs. `--modules FOLDER` records the modules that a run of the
+apps left there instead. JetBrains' suites need `KOTLIN_SOURCE`.
 
 ```sh
-python3 tools/compare_outputs.py OLD NEW --kotlin "${KOTLIN_SOURCE:?}"
+results=${BLOODY_KOTLIN_WORK:?}/results
+"$BLOODY_KOTLIN_WORK/bin/proof" record-outputs "$results/old" --compiler OLD_COMPILER --any-result
+"$BLOODY_KOTLIN_WORK/bin/proof" record-outputs "$results/new" --compiler NEW_COMPILER --any-result
+"$BLOODY_KOTLIN_WORK/bin/proof" compare-records "$results/old" "$results/new"
 ```
 
 ## Tools in Blood

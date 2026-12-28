@@ -983,7 +983,9 @@ def check(case, text, binary, ours_only, runtime=None):
             elif not ours_only and compiled != accepted:
                 problems.append(f"{label}: {'compiled' if compiled else 'did not compile'}, unlike {JETBRAINS}\n{text}")
             elif not ours_only and "OTHER COLUMNS" in options and other_columns(found, reference) == sorted(options["OTHER COLUMNS"].split()):
-                pass
+                pass # The order isn't compared then.
+            elif not ours_only and "OTHER COLUMNS" in options and sorted(found) == reference:
+                problems.append(f"{label}: all columns are as {JETBRAINS}', so the line OTHER COLUMNS can go")
             elif not ours_only and (ours := sorted(found) if "NAMES" in options else found) != reference:
                 problems.append("\n".join([f"{label}: the messages differ", *difflib.unified_diff(reference, ours, JETBRAINS, OURS, lineterm="", n=0)]))
             elif not ours_only and "NAMES" in options and (places(found, printed) == places(printed, found)) == ("OTHER ORDER" in options):

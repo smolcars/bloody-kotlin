@@ -58,8 +58,8 @@ or code that both must reject or print the same warnings for. A file can also
 hold several small cases, as for the errors of a plugin. The
 [runner](../tools/compare_cases.py) describes the format. A library is built and used with every mix of the two
 compilers. For behavior of the command itself, add a failing check to
-[check_options.py](../tools/check_options.py) or, for files,
-[check_files.py](../tools/check_files.py). Run it again after the fix.
+[check_options.blood](../tools/proof/check_options.blood) or, for files,
+[check_files.blood](../tools/proof/check_files.blood). Run it again after the fix.
 
 ## Verification
 
@@ -123,7 +123,7 @@ proof check-gradle
 proof check-repeats
 ```
 
-[CI](../.github/workflows/ci.yml) runs these for every pull request and fails on any difference from the
+[CI](../.github/workflows/ci.yml) runs these for every pull request, except `proof check-gradle`, and fails on any difference from the
 baseline. A change that makes a report better also has to update the report.
 A pull request into a branch `proof/...` gets the job `check`, but not the long one, `programs`, so nothing builds the compiler there.
 `proof lost-programs` finds programs that got lost, but not native tests.

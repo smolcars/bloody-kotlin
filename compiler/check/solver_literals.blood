@@ -1,0 +1,248 @@
+namespace check
+
+// The integer literals that are passed for a type variable. They have no type of their own: what else is known of the variable gives them one.
+
+/// Whether all `literals` can be a `t`.
+pub fn litsFit(literals: arena.Row<syntax.IntLitPtr>, t: types.Type) -> bool needs { arena.Memory } { !literals.any_match({ literal => !check.fitsLit(literal, t) }) }
+
+/// Leaves the type of `literal` to the variable `v`. False if that is solved.
+pub fn SystemPtr.addLit(s: check.SystemPtr, v: types.Type, literal: syntax.IntLitPtr) -> bool needs { arena.Memory } {
+    let variable = s.byVar().get(v.Param())
+    if variable.is_nil() || variable.fixed() { return false }
+    variable.set_lits(variable.lits().with(literal))
+    true
+}
+
+/// The type that the literals of `v` have if nothing asks for another: Int, or UInt if the first is unsigned.
+priv fn SystemPtr.plain_literal(s: check.SystemPtr, v: check.TvarPtr) -> types.Type needs { arena.Memory } {
+    let first = v.lits().at(0)
+    if first.Unsigned() { s.c().unsignedLit(first, check.noWant) } else { types.IntType }
+}
+
+/// Whether the literals of `v`, for which `t` isn't their own type, can be passed for a `t`: they fit it, or it's the Comparable of a type that they fit.
+priv fn SystemPtr.takes_literals(s: check.SystemPtr, v: check.TvarPtr, t: types.Type) -> bool needs { arena.Memory } {
+    let c = s.c()
+    check.litsFit(v.lits(), t) || !c.subtype(s.plain_literal(v), t) && !v.lits().any_match({ literal => !c.comparableLit(literal.as_node(), t) })
+}
+
+/// The type of the literals of `v`: their own, unless one of `uppers` or a declared bound, as the Long of `C<T : Long>(1)`, asks for another that they fit.
+pub fn SystemPtr.litType(s: check.SystemPtr, v: check.TvarPtr, uppers: arena.Row<types.Type>) -> types.Type needs { arena.Memory } {
+    let plain = s.plain_literal(v)
+    // A Long before a `Comparable<Long>`.
+    for only_fitting in [true, false] {
+        let found = plain
+        for upper in uppers.view() {
+            if check.litsFit(v.lits(), upper) || !only_fitting && s.takes_literals(v, upper) { found = upper.NonNull() }
+        }
+        if !types.Type.same(found, plain) { return found }
+        for declared in v.v().Bounds().view() {
+            let bound = s.apply(declared)
+            if bound.HasVars() || s.c().subtype(plain, bound) { continue }
+            if check.litsFit(v.lits(), bound) || !only_fitting && s.takes_literals(v, bound) { return bound.NonNull() }
+        }
+    }
+    plain
+}
+
+/// The types that the literals of `v` take from the variables above it: a Long, Short, Byte or unsigned number that is all that is known below one of those.
+fn SystemPtr.literal_uppers(s: check.SystemPtr, v: check.TvarPtr) -> arena.Row<types.Type> needs { arena.Memory } {
+    let found = arena.Row<types.Type> {}
+    for upper in v.upper().view() {
+        let above = s.apply(upper)
+        if above.kind != .TypeVar || above.is_nullable { continue }
+        let other = s.byVar().get(above.Param())
+        if other.is_nil() || other.fixed() || other.lits().len() > 0 { continue }
+        // Those with variables are `v` itself or another variable below it.
+        let known = [t for t in s.applied(other.lower()) if !t.HasVars()]
+        if known.is_empty() || known.any({ t => !types.Type.same(t, known[0]) }) { continue }
+        let t = known[0]
+        if s.is_solved_first(v) && !other.upper().any_match({ bound => types.Type.same(s.apply(bound), t) }) { continue }
+        if (t.kind is .Long | .Short | .Byte || check.isUnsigned(t)) && !t.is_nullable { found.push(t) }
+    }
+    found
+}
+
+/// Whether a null makes `v`, which is inferred from literals, nullable: that of a branch or of a lambda's result, or one passed for a flexible T where the type of a declaration is expected. The T is
+/// an `Int?` in `val x: Int = J.two(1, null)`.
+// shortcut: without that type T stays an `Int!`, which accepts more than K2's `Int?`, when every place that takes a call as an argument tells it the parameter type.
+fn SystemPtr.is_nullable_literal(s: check.SystemPtr, v: check.TvarPtr) -> bool needs { arena.Memory } {
+    if v.lower().any_match({ t => t.is_nullable && !t.is_platform && t.kind != .Null }) { return false }
+    v.flexLower().any_match({ t => t.kind == .Null }) || s.flexNull(v) && v.wantUp().len() > 0 && v.argCall().is_nil()
+}
+
+/// Whether the literals of each variable can be of the types that it has to be below: not those of `f(1)` for `f(t: T)` once a `Box<String>` is a `Box<T>`.
+pub fn SystemPtr.litsFitUppers(s: check.SystemPtr) -> bool needs { arena.Memory } {
+    !s.vars().any_match({ v => !v.fixed() && v.lits().len() > 0 && !s.literals_fit_bounds(v) })
+}
+
+priv fn SystemPtr.literals_fit_bounds(s: check.SystemPtr, v: check.TvarPtr) -> bool needs { arena.Memory } {
+    let c = s.c()
+    let uppers = [t for t in s.applied(v.upper()) if !t.HasVars()]
+    let plain = s.plain_literal(v)
+    if uppers.any({ upper => !c.subtype(plain, upper) && !s.takes_literals(v, upper) }) { return false }
+    // One type for all of them: no Long is a `Comparable<Short>`.
+    let bounds = arena.Row.of(uppers)
+    for t in s.applied(v.v().Bounds()) { if !t.HasVars() { bounds.push(t) } }
+    let one = s.litType(v, bounds)
+    !bounds.any_match({ bound => !c.subtype(one, bound) })
+}
+
+/// `bounds` with what is known of their variables.
+priv fn SystemPtr.applied(s: check.SystemPtr, bounds: arena.Row<types.Type>) -> Vec<types.Type> needs { arena.Memory } { [s.apply(t) for t in bounds.view()] }
+
+/// Whether the literals of an unsolved variable get their type from the call that takes this one as an argument: nothing else gives them one, and an Int fits all bounds. It doesn't in `id(5)` for a
+/// `<T : Long> id(t: T)`.
+pub fn SystemPtr.freeLits(s: check.SystemPtr) -> bool needs { arena.Memory } {
+    s.vars().any_match({ v =>
+        if v.fixed() || v.lits().len() == 0 { return false }
+        // An Int of a reified variable that one that isn't joins with a Long, as in `pick(long, log(1))`, is still a Long where the call has to be one.
+        let above = s.linked(v, true)
+        let is_first = above.any_match({ w => s.is_solved_first(w) })
+        let is_typed = s.typedBelow(v) || above.any_match({ w => (w.reified() || !is_first) && s.typedBelow(w) })
+        !is_typed && s.has_free_uppers(v)
+    })
+}
+
+/// The unsolved variable that `t` is, or nil.
+priv fn SystemPtr.variable_at(s: check.SystemPtr, t: types.Type) -> check.TvarPtr needs { arena.Memory } { s.unfixedVar(s.apply(t).NonNull()) }
+
+/// Whether literals give `t`, the type of a call, and so another branch or the other side of an elvis can: a Long to `id(1)`, but not to `log(1)` for a reified T, nor to a `List<T>`.
+pub fn SystemPtr.openLits(s: check.SystemPtr, t: types.Type) -> bool needs { arena.Memory } {
+    let v = s.variable_at(t)
+    if v.is_nil() { return false }
+    let has_literals = s.linked(v, false).any_match({ below => below.lits().len() > 0 && s.has_free_uppers(below) })
+    has_literals && !s.typedBelow(v) && !s.settledBelow(v)
+}
+
+/// Whether `settledBelow` holds for the variable that `t` is.
+fn SystemPtr.settled(s: check.SystemPtr, t: types.Type) -> bool needs { arena.Memory } {
+    let v = s.variable_at(t)
+    !v.is_nil() && s.settledBelow(v)
+}
+
+/// Whether `typedBelow` holds for the variable that `t` is.
+fn SystemPtr.typed(s: check.SystemPtr, t: types.Type) -> bool needs { arena.Memory } {
+    let v = s.variable_at(t)
+    !v.is_nil() && s.typedBelow(v)
+}
+
+/// Whether the variable that `t` is has a type of other variables, as the T of `id(listOf(1))` is a `List<E>`.
+fn SystemPtr.wraps(s: check.SystemPtr, t: types.Type) -> bool needs { arena.Memory } {
+    let v = s.variable_at(t)
+    !v.is_nil() && s.linked(v, false).any_match({ w =>
+        w.lower().any_match({ lower =>
+            let below = s.apply(lower)
+            below.HasVars() && s.unfixedVar(below.NonNull()).is_nil()
+        })
+    })
+}
+
+/// `t` with the type of each variable that has to equal one: the V is the Long of a `MutableMap<String, Long>` that is a `MutableMap<K, V>`.
+fn SystemPtr.equated(s: check.SystemPtr, t: types.Type) -> types.Type needs { arena.Memory } {
+    let equal = arena.Table.new<types.TypeParamSymPtr, types.Arg>()
+    for v in s.vars().view() {
+        if v.fixed() { continue }
+        for upper in s.applied(v.upper()) {
+            if !upper.HasVars() && v.lower().any_match({ lower => types.Type.same(s.apply(lower), upper) }) { equal.set(v.v(), types.Arg { T: upper }) }
+        }
+    }
+    types.Subst_Apply(equal, s.apply(t))
+}
+
+/// Whether `v` or a variable below it has a value that is neither a literal nor null. It gives the literals their type, as the Long of `longs.getOrElse(0) { 0 }`, and nothing outside of the call does.
+fn SystemPtr.typedBelow(s: check.SystemPtr, v: check.TvarPtr) -> bool needs { arena.Memory } {
+    s.linked(v, false).any_match({ w =>
+        w.lower().any_match({ lower =>
+            let t = s.apply(lower)
+            s.unfixedVar(t.NonNull()).is_nil() && !(t.kind is .Nothing | .Null | .Invalid)
+        })
+    })
+}
+
+/// Whether Kotlin gives the literals of `v` or below it their type before it infers `v`, or for `v` itself: they are those of one that `is_solved_first`.
+fn SystemPtr.settledBelow(s: check.SystemPtr, v: check.TvarPtr) -> bool needs { arena.Memory } {
+    if !s.vars().any_match({ w => w.lits().len() > 0 && !w.fixed() }) { return false }
+    let below = s.linked(v, false)
+    below.any_match({ w =>
+        w.lits().len() > 0 && s.has_free_uppers(w) && s.linked(w, true).any_match({ above =>
+            above.reified() && below.any_match({ other => other == above }) && s.is_solved_first(above)
+        })
+    })
+}
+
+/// Whether Kotlin infers `v`, which has only literals, before the other variables, because it's reified. It's an Int then, whatever another argument or branch is. Not one that the `Comparable<T>` of a
+/// declared bound ties to its own literal or to another variable's.
+priv fn SystemPtr.is_solved_first(s: check.SystemPtr, v: check.TvarPtr) -> bool needs { arena.Memory } {
+    if !v.reified() || s.linked(v, true).any_match({ above => s.has_open_bound(above) }) { return false }
+    !s.vars().any_match({ w => !w.fixed() && w.lits().len() > 0 && w.v().Bounds().any_match({ bound => v.is_in_bound(bound) }) })
+}
+
+/// Whether a declared bound of `v` has an unsolved variable among its type arguments.
+priv fn SystemPtr.has_open_bound(s: check.SystemPtr, v: check.TvarPtr) -> bool needs { arena.Memory } {
+    v.v().Bounds().any_match({ declared =>
+        let bound = s.apply(declared)
+        bound.kind == .Class && bound.HasVars()
+    })
+}
+
+/// The bounds of `v` above it, the declared ones last.
+priv fn upper_bounds(v: check.TvarPtr) -> arena.Row<types.Type> needs { arena.Memory } { v.upper().clipped().with_all(v.v().Bounds()) }
+
+/// `v` and the unsolved variables above it, or below it.
+fn SystemPtr.linked(s: check.SystemPtr, v: check.TvarPtr, above: bool) -> arena.Row<check.TvarPtr> needs { arena.Memory } {
+    let found = arena.Row.of<check.TvarPtr>([v])
+    let seen = Set.new<check.TvarPtr>()
+    let _ = seen.insert(v)
+    let next = 0i64
+    while next < found.len() {
+        let bounds = if above { upper_bounds(found.at(next)) } else { found.at(next).lower() }
+        for bound in bounds.view() {
+            let other = s.variable_at(bound)
+            if !other.is_nil() && seen.insert(other) { found.push(other) }
+        }
+        next += 1
+    }
+    found
+}
+
+/// Whether the own type of the literals of `v` is below each upper bound of `v` and of the variables above it.
+priv fn SystemPtr.has_free_uppers(s: check.SystemPtr, v: check.TvarPtr) -> bool needs { arena.Memory } {
+    let plain = s.plain_literal(v)
+    let c = s.c()
+    !s.linked(v, true).any_match({ w =>
+        let own = arena.Table.with_room<types.TypeParamSymPtr, types.Arg>(1)
+        own.set(w.v(), types.Arg { T: plain })
+        upper_bounds(w).any_match({ upper =>
+            let open = s.apply(upper).NonNull()
+            // The `Comparable<T>` of a `<T : Comparable<T>>`
+            let bound = types.Subst_Apply(own, open)
+            if bound.kind == .Class && bound.HasVars() { return !c.asSuper(plain, bound.class).1 }
+            // A `Comparable<Long>` takes them as Longs, too.
+            let is_excluded = !c.subtype(plain, bound) && (check.litsFit(v.lits(), bound) || !s.takes_literals(v, bound))
+            s.unfixedVar(open).is_nil() && (bound.HasVars() || is_excluded)
+        })
+    })
+}
+
+/// Reports a signed and an unsigned literal that are passed for `v`, if all its arguments are literals or null: any other, as in `listOf("abc", 1, 5u)`, gives them a common supertype.
+fn SystemPtr.report_mixed_signs(s: check.SystemPtr, v: check.TvarPtr) needs { arena.Memory } {
+    if v.lits().len() == 0 { return }
+    let signed = syntax.IntLitPtr {}
+    let unsigned = syntax.IntLitPtr {}
+    for argument in v.args().view() {
+        match syntax.node(check.uncheck(argument)) {
+            .IntLit(literal) => {
+                if literal.Long() { return }
+                if literal.Unsigned() { if unsigned.is_nil() { unsigned = literal } } else if signed.is_nil() { signed = literal }
+            }
+            .NullLit(_) => {}
+            _ => return
+        }
+    }
+    if signed.is_nil() || unsigned.is_nil() { return }
+    let has_bound = s.applied(v.upper()).any({ upper => !upper.HasVars() && upper.kind != .Invalid && !(upper.kind == .Any && upper.is_nullable) })
+    if has_bound { return }
+    let (actual, expected) = if unsigned.P().Before(signed.P()) { ("UInt", "Int") } else { ("Int", "UInt") }
+    let message = arena.Bytes.of("type mismatch: inferred type is ${actual} but ${expected} was expected")
+    s.set_errs(s.errs().with(check.InferError { pos: v.pos(), name: arena.text("TYPE_MISMATCH"), msg: message }))
+}

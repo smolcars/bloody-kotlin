@@ -163,7 +163,7 @@ SHAPES = {
     "members/constants": Shape("testdata/constintrinsic", shapes.members, least=60),
     "members/lambdas": Shape("testdata/signatures/locals.kt", shapes.members, only=r"l/.*\$dflt.*\$1", least=20),
     **{f"signatures/{mode}": Shape("testdata/signatures", shapes.signatures, options, common=True, least=200) for mode, options in MODES.items()},
-    **{f"permitted/{target}": Shape("testdata/permitted", shapes.permitted, ("-jvm-target", target), least=20) for target in ("1.8", "17", "28")},
+    **{f"permitted/{target}": Shape("testdata/permitted", shapes.permitted, ("-jvm-target", target), least=20) for target in ("1.8", "11", "17", "28")},
     "inner_classes": Shape("testdata/innerclasses", shapes.inner_classes, common=True, least=20),
     "annotations/constants": Shape("testdata/constintrinsic", shapes.annotated),
     "annotations/local_classes": Shape("testdata/run/stdlibLocalClassAnnotations.kt", shapes.annotated, least=8),
@@ -186,6 +186,8 @@ SHAPES = {
        for name in ("Indices", "Reversed", "Progression")},
     "casts": Shape("checks/classes/casts.kt", shapes.instructions(shapes.cast), least=4),
     "casts/of_supertypes": Shape("checks/classes/supertypes/app", shapes.instructions(shapes.cast), least=4, library="checks/classes/supertypes/lib"),
+    "metadata": Shape("testdata/metadata", shapes.metadata, known="metadata", least=60),
+    "metadata/common": Shape("testdata/metadata-common", shapes.metadata, ("-Xmulti-platform", "-Xcommon-sources=common.kt"), known="metadata", least=8),
     "companion": Shape("checks/classes/companion.kt", shapes.instructions(shapes.own_use), least=4),
 }
 

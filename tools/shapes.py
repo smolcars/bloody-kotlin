@@ -4,6 +4,7 @@ Each function yields facts about one class, as what it is about and what is so.
 """
 import re
 
+import kotlin_metadata
 from classfile import (BRIDGE, CALLS, GETSTATIC, INVOKEDYNAMIC, INVOKESPECIAL, INVOKESTATIC, INVOKEVIRTUAL, LOOKUPSWITCH, PUTSTATIC,
                        TABLESWITCH, Reader, annotations)
 
@@ -78,26 +79,20 @@ def annotated(of):
         yield f"{of.name} says that it has annotations", bool(flags & 1)
 
 
+def metadata(of):
+    """All that the Kotlin metadata says, part by part."""
+    values = dict(of.annotations).get("Lkotlin/Metadata;")
+    for name, text in kotlin_metadata.read(values) if values else ():
+        yield f"{of.name} {name}", text
+
+
 def metadata_flags(of):
     """The flags in the Kotlin metadata of a class, or None for a file."""
-    metadata = dict(of.annotations).get("Lkotlin/Metadata;", {})
-    if metadata.get("k", (b"",))[0] != b"\0\0\0\1":
+    values = dict(of.annotations).get("Lkotlin/Metadata;", {})
+    if values.get("k", (b"",))[0] != b"\0\0\0\1":
         return None
-    # Each byte is a character. The first one says so. A class file has \0 as two bytes.
-    text = "".join(metadata["d1"]).encode(errors="surrogateescape").replace(b"\xc0\x80", b"\0").decode()
-    data = Reader(text.encode("latin-1")[1:])
-
-    def varint():
-        value, shift = 0, 0
-        while True:
-            byte = data.u1()
-            value |= (byte & 127) << shift
-            shift += 7
-            if byte < 128:
-                return value
-    data.bytes(varint())
-    # The first field, unless it has its default value.
-    return varint() if data.u1() == 8 else 6
+    # What isn't written has its default value.
+    return int(dict(kotlin_metadata.read(values)).get("flags", 6))
 
 
 def bridges(of):

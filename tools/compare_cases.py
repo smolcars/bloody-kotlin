@@ -719,8 +719,7 @@ class CaseRuntime:
             kt_args.append(f"-Xplugin={kotlin / 'lib' / jar if jar else os.environ['KC_METRO_PLUGIN']}")
         if friend:
             kt_args.append(f"-Xfriend-paths={friend}")
-        target = [] if "-jvm-target" in extra else ["-jvm-target", "17"]
-        kt_args.extend([*extra, *target, "-cp", classpath, "-d", str(out), *(str(s) for s in sources)])
+        kt_args.extend([*_target(extra), "-cp", classpath, "-d", str(out), *(str(s) for s in sources)])
 
         res = self._compile_pool.call("K", *kt_args) if self._compile_pool is not None else None
         if res is None:
@@ -747,7 +746,7 @@ class CaseRuntime:
             kc_args.append(f"-{plugin}")
         if friend:
             kc_args.extend(["-friend-paths", str(friend)])
-        kc_args.extend([*extra, "-jvm-target", "17", "-cp", str(classpath), "-d", str(out), *(str(s) for s in sources)])
+        kc_args.extend([*_target(extra), "-cp", str(classpath), "-d", str(out), *(str(s) for s in sources)])
         code, text = self.compile_with_ours(kc_args)
         java = [s for s in sources if s.suffix == ".java"]
         if code == 0 and java:
@@ -761,6 +760,11 @@ class CaseRuntime:
             if res is not None:
                 return res
         return run("java", "-Xverify:all", "-cp", full_cp, main_class)
+
+
+def _target(options):
+    """The options, with a JVM target if they have none."""
+    return options if "-jvm-target" in options else [*options, "-jvm-target", "17"]
 
 
 def compile_module(who, binary, plugin, sources, classpath, out, **options):
@@ -790,7 +794,7 @@ def _compile_module(who, binary, plugin, sources, classpath, out, runtime=None, 
         args.append(f"-Xplugin={kotlin / 'lib' / jar if jar else os.environ['KC_METRO_PLUGIN']}")
     if friend:
         args += ["-friend-paths", friend] if who == OURS else [f"-Xfriend-paths={friend}"]
-    code, text = run(*args, *extra, "-jvm-target", "17", "-cp", classpath, "-d", out, *sources)
+    code, text = run(*args, *_target(extra), "-cp", classpath, "-d", out, *sources)
     java = [s for s in sources if s.suffix == ".java"]
     if code == 0 and java:
         if runtime is not None:

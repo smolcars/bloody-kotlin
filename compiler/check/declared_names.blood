@@ -1,0 +1,135 @@
+/// Enters the names of a file into its package.
+namespace check
+
+/// Declares the file's top-level functions, properties, typealiases and classes.
+pub fn CheckerPtr.declare(c: check.CheckerPtr) needs { rt.Go } {
+    let file = c.file()
+    c.set_errs(c.errs().push_all(file.Errors()))
+    c.metroInsert()
+    c.serializableWith()
+    c.parcelize()
+    c.serialization()
+    c.set_pkg(c.u().pkg(file.Package()))
+    // The plugins may have added declarations.
+    let declarations = file.Decls()
+    for i in 0..declarations.len() {
+        let d = declarations.at(i)
+        if c.companionExtDecl(d) { continue }
+        match syntax.node(d) {
+            .FunDecl(function) => c.declare_function(function)
+            .PropDecl(property) => { if property.Recv().is_nil() { c.declare_property(property) } else { c.declareExtProp(property) } }
+            .TypeAliasDecl(alias) => c.declare_alias(alias)
+            .ClassDecl(class) => c.declare_class(class)
+            _ => {}
+        }
+    }
+}
+
+priv fn CheckerPtr.declare_function(c: check.CheckerPtr, d: syntax.FunDeclPtr) needs { rt.Go } {
+    let modifiers = syntax.ModifiersPtr { h: d.h }
+    let is_extension = !d.Recv().is_nil()
+    let f = types.FunSymPtr.new_(types.FunSym {
+        Name: d.Name(),
+        JVMName: check.jvmName(modifiers, rt.Str.empty()),
+        Facade: c.declFacade(d.Visibility()),
+        Decl: d.as_node(),
+        Ext: is_extension,
+        Hidden: modifiers.Hidden() || check.companionExt(modifiers, is_extension),
+        Private: check.privateMethod(modifiers, types.ClassSymPtr {}),
+        Module: c.partSuffix(d.Visibility()),
+    })
+    d.set_Sym(f)
+    let functions = c.pkg().Funs()
+    functions.set(d.Name(), functions.get(d.Name()).push(f))
+}
+
+priv fn CheckerPtr.declare_property(c: check.CheckerPtr, d: syntax.PropDeclPtr) needs { rt.Go } {
+    let name = d.Name()
+    // Only the file's own: private val x by lazy { } in two files don't conflict, nor do their fields x$delegate.
+    let is_private = d.Visibility() == syntax.Private || !d.DelegateOf().is_nil() && d.DelegateOf().Visibility() == syntax.Private
+    let (before, is_known) = c.fileVars().get2(name)
+    if !is_known && !is_private {
+        let (shared, is_shared) = c.pkg().Vars().get2(name)
+        before = shared
+        is_known = is_shared
+    }
+    // One with other context parameters.
+    let is_alternative = is_known && check.altProp(before, d)
+    if is_known && !is_alternative { c.report_about(d.P(), "REDECLARATION", "conflicting declarations: %s", [name]) }
+    let p = c.symbol_of_property(d, is_private)
+    d.set_Sym(p)
+    if is_alternative { check.addAlt(before, p) }
+    if is_known && !is_alternative {
+        // A read of the name is ambiguous then.
+        before.set_Ambiguous(true)
+        p.set_Ambiguous(true)
+    }
+    if is_known && !before.Alt().is_nil() { return }
+    if !is_private {
+        c.pkg().Vars().set(name, p)
+        return
+    }
+    if c.fileVars().is_nil() { c.set_fileVars(rt.Map.make<rt.Str, types.VarSymPtr>(0)) }
+    c.fileVars().set(name, p)
+    c.pkg().PrivateVars().set(name, p)
+}
+
+priv fn CheckerPtr.symbol_of_property(c: check.CheckerPtr, d: syntax.PropDeclPtr, is_private: bool) -> types.VarSymPtr needs { rt.Go } {
+    let modifiers = syntax.ModifiersPtr { h: d.h }
+    let field_annotation = modifiers.Find(rt.Str.empty(), rt.text("JvmField"))
+    let p = types.VarSymPtr.new_(types.VarSym {
+        Name: d.Name(),
+        Kind: types.Global,
+        Mutable: d.Mutable(),
+        Facade: c.file().Class(),
+        Decl: d.as_node(),
+        Const: d.Const(),
+        JvmField: !field_annotation.is_nil(),
+        JVMGetter: check.jvmName(modifiers, rt.text("get")),
+        JVMSetter: check.jvmName(modifiers, rt.text("set")),
+    })
+    if !c.file().Part().is_empty() && !is_private {
+        // The accessors of the facade call those of the part, which use its field.
+        p.set_Facade(c.file().Facade())
+        p.set_Part(c.file().Part())
+        if p.JvmField() { c.report(field_annotation.P(), "INAPPLICABLE_JVM_FIELD", "JvmField cannot be applied to top level property of a file annotated with JvmMultifileClass") }
+    }
+    let has_accessor = !d.Getter().is_nil() || !d.Setter().is_nil() || !d.Field().is_nil() || !d.DelegateOf().is_nil()
+    p.set_Private(d.Visibility() == syntax.Private && !has_accessor && !p.Const() && !p.JvmField())
+    p
+}
+
+/// Declares a typealias. As in kotlinc, a name keeps the meaning of its first declaration.
+priv fn CheckerPtr.declare_alias(c: check.CheckerPtr, d: syntax.TypeAliasDeclPtr) needs { rt.Go } {
+    let name = d.Name()
+    let is_known = c.pkg().Classes().get2(name).1 || c.pkg().Aliases().get2(name).1
+    if is_known { c.report_about(d.P(), "CLASSIFIER_REDECLARATION", "redeclaration: typealias %s", [name]) }
+    let alias = c.declareAlias(d, types.ClassSymPtr {})
+    if c.pkg().Aliases().get(name).is_nil() && c.pkg().Classes().get(name).is_nil() { c.pkg().Aliases().set(name, alias) }
+}
+
+priv fn CheckerPtr.declare_class(c: check.CheckerPtr, d: syntax.ClassDeclPtr) needs { rt.Go } {
+    let name = d.Name()
+    let is_known = (c.pkg().Classes().get2(name).1 || !c.pkg().Aliases().get(name).is_nil()) && !name.is(lower.NO_NAME)
+    if is_known { c.report_about(d.P(), "CLASSIFIER_REDECLARATION", "redeclaration: class %s", [name]) }
+    if d.Companion() { c.report(d.P(), "WRONG_MODIFIER_CONTAINING_DECLARATION", "modifier 'companion' is only allowed on objects in classes") }
+    let package = c.file().Package()
+    let prefix = if package.is_empty() { package } else { rt.Str.replace_all(package, rt.text("."), rt.text("/")).concat(rt.text("/")) }
+    let class = c.declareClass(d, prefix.concat(name), types.ClassSymPtr {})
+    if !is_known { c.pkg().Classes().set(name, class) }
+    c.u().set_builtinNames(c.u().builtinNames() || check.is_kotlin_type(name))
+}
+
+/// The class whose methods calls of a top-level function or accessor go to: the facade of the file. A private one of a file that is part of
+/// a multi-file class is in the part, which the methods of the facade call for the others.
+pub fn CheckerPtr.declFacade(c: check.CheckerPtr, visibility: u8) -> rt.Str needs { rt.Go } {
+    if visibility == syntax.Private && !c.file().Part().is_empty() { c.file().Part() } else { c.file().Facade() }
+}
+
+/// What the JVM name of a top-level function or accessor ends with: for a private one of a part of a multi-file class, `$` and the simple
+/// name of the part, so that those of different parts don't clash.
+pub fn CheckerPtr.partSuffix(c: check.CheckerPtr, visibility: u8) -> rt.Str needs { rt.Go } {
+    let part = c.file().Part()
+    if visibility != syntax.Private || part.is_empty() { return rt.Str.empty() }
+    rt.text("$$").concat(part.from(rt.native.last_index_byte_str(part, 47) + 1))
+}

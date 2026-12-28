@@ -1,747 +1,460 @@
+/// Functions and properties of a file or a class. What kotlinc refuses about properties is in `checks/properties.blood`.
 namespace check
 
 /// Checks the function `d`, a member of `class` or not: its default values, and its body unless inference already has.
 pub fn CheckerPtr.check_function(c: check.CheckerPtr, d: syntax.FunDeclPtr, class: types.ClassSymPtr) needs { rt.Go } {
     c.checkDefaults(d.Params(), class, d.Sym())
     if !check.hasBody(d) { return }
-    if !c.done().get(d.as_node().any()) { c.checkFun(d, class) }
+    if !c.is_done(.Body, d.h) { c.checkFun(d, class) }
     // Last, because it reads what the calls in the default values and in the body resolved to.
     if d.Inline() { c.inlineBodyChecks(d, class) }
 }
 
-@overflow(wrap)
+/// Checks the body of a function or an accessor, a member of `cls` or not, and infers its return type if it isn't written.
 pub fn CheckerPtr.checkFun(c: check.CheckerPtr, d: syntax.FunDeclPtr, cls: types.ClassSymPtr) needs { rt.Go } {
-    let frame_ = rt.frame(12)
-    defer { rt.unframe(frame_) }
-    let mark_ = rt.defer_mark()
-    defer { rt.defer_end(mark_) }
     c.pluginSerializer(d)
     c.parcelize_body(d, cls)
-    if check.inlinePropAccessor(d) {
-        // An inline property's accessor: its parameter, a setter's
-        // value, is an inline parameter.
-        rt.defer_call(rt.Func.of(506, rt.Ptr.new<(check.CheckerPtr, syntax.FunDeclPtr)>((c, d)).h))
-    }
     let sym = d.Sym()
-    let s = check.ScopePtr.new_(check.Scope {})
-    let p = d.AccessorOf()
-    if !p.is_nil() && p.HasField() && (!check.noField(p, d)) {
-        // An accessor's field is its property's backing field, of the
-        // type an explicit one, reported, is written with.
-        let t = p.Type()
-        if !p.FieldT().is_nil() {
-            t = p.FieldT().get_()
-        }
-        let _ = s.declare(types.VarSymPtr.new_(types.VarSym { Name: rt.text("field"), Kind: types.BackingField, Type: t, Mutable: p.Mutable(), Prop: p, Resolved: true }))
+    let scope = c.scope_of_function(d, cls)
+    c.set_state(check.State {
+        r#scope: scope,
+        cls: cls,
+        this: check.newThis(cls),
+        r#fn: sym,
+        retType: sym.Ret(),
+        retAllowed: true,
+        tparams: check.funTypeParams(sym, cls),
+        recvs: check.extRecvs(d),
+        ctxs: check.funContexts(d),
+        plugin: d.Plugin(),
+        inInlineFun: d.Inline() || check.inlineAccessorDecl(d) || !c.anon().get(cls).is_nil() && c.anon().get(cls).inInline(),
+    })
+    c.in_companion_code(check.blockFunOwner(d), check.companionExtFunOwner(d), sym.TypeParams(), { =>
+        c.inAnon(cls)
+        if sym.Suspend() { d.set_Continuation(c.anonName()) }
+        let deferred = c.deferred()
+        c.check_code(d, cls)
+        if d.Tailrec() { c.tailCalls(d) }
+        if is_suspend_main(d, cls) { d.set_Entry(c.anonName()) }
+        // Only then there are variables without an initializer.
+        if c.deferred() != deferred { c.check_assignments_of_function(d) }
+        if sym.Composable() { c.composeFunFlow(d) }
+    })
+    // The value that an inline property's setter gets is an inline parameter.
+    if is_inline_accessor(d) { c.check_parameter_uses(d) }
+}
+
+/// Runs `code`, which is in a companion block of the class `block` or in a companion extension of `extended`, or in neither if both are nil.
+priv fn CheckerPtr.in_companion_code(c: check.CheckerPtr, block: types.ClassSymPtr, extended: types.ClassSymPtr, parameters: rt.Slice<types.TypeParamSymPtr>, code: () -> ()) needs { rt.Go } {
+    let class = c.lookupCls()
+    if !block.is_nil() {
+        let _ = c.enterStatic(block, parameters)
+    } else if !extended.is_nil() {
+        let _ = c.enterCompanionExt(extended, parameters)
     }
-    check.declareNamedContexts(s, d)
-    let items = sym.Params()
-    for i in 0i64..items.len() {
-        let p = items.at(i)
-        if !rt.Str.eq(d.Property(), rt.Str { v: 0 }) && i < d.Params().len() && !d.Params().at(i).Sym().is_nil() {
-            p = d.Params().at(i).Sym()
-            // a setter's, of the type written (setterParamType)
-        }
-        let _ = s.declare(p)
+    code()
+    if !block.is_nil() || !extended.is_nil() { c.set_lookupCls(class) }
+}
+
+/// What the code of a function or an accessor sees first: `field`, the context parameters and the parameters.
+priv fn CheckerPtr.scope_of_function(c: check.CheckerPtr, d: syntax.FunDeclPtr, cls: types.ClassSymPtr) -> check.ScopePtr needs { rt.Go } {
+    let sym = d.Sym()
+    let scope = check.ScopePtr.new_(check.Scope {})
+    let p = d.AccessorOf()
+    if !p.is_nil() && p.HasField() && !is_field_unresolved(p, d) {
+        // An explicit backing field in a property with accessors is reported, but `field` has the type that is written for it.
+        let type = if p.FieldT().is_nil() { p.Type() } else { p.FieldT().get_() }
+        let _ = scope.declare(types.VarSymPtr.new_(types.VarSym { Name: rt.text("field"), Kind: types.BackingField, Type: type, Mutable: p.Mutable(), Prop: p, Resolved: true }))
+    }
+    check.declareNamedContexts(scope, d)
+    for i in 0..sym.Params().len() {
+        // The type that is written for a setter's parameter can be another than the property's (`setterParamType`).
+        let own = if d.Property().is_empty() || i >= d.Params().len() { types.VarSymPtr {} } else { d.Params().at(i).Sym() }
+        let _ = scope.declare(if own.is_nil() { sym.Params().at(i) } else { own })
     }
     if c.equalsBodyBound(d, cls) is .Some(bound) {
-        // The parameter of an equals with an equality bound is of the
-        // bound in its body.
-        let p = sym.Params().at(0)
-        let t = c.narrowedTo(p.Type(), bound, false)
-        if !types.Type.same(t, p.Type()) {
-            s.set_narrows(s.narrows().push(check.Narrow { sym: p, t: t }))
-        }
-        if bound.K == types.Class {
-            d.set_EqualsBound(types.TypePtr.new_(bound))
-        }
+        // The parameter of an `equals` with an equality bound has that type in its body.
+        let other = sym.Params().at(0)
+        let t = c.narrowedTo(other.Type(), bound, false)
+        if !types.Type.same(t, other.Type()) { scope.set_narrows(scope.narrows().push(check.Narrow { sym: other, t: t })) }
+        if bound.K == types.Class { d.set_EqualsBound(types.TypePtr.new_(bound)) }
     }
-    let t9_ = check.newThis(cls)
-    let t10_ = check.funTypeParams(sym, cls)
-    let t11_ = check.extRecvs(d)
-    let t12_ = check.funContexts(d)
-    let t13_ = d.Inline() || check.inlineAccessorDecl(d)
-    c.set_state(check.State { r#scope: s, cls: cls, this: t9_, r#fn: sym, retType: sym.Ret(), retAllowed: true, tparams: t10_, recvs: t11_, ctxs: t12_, plugin: d.Plugin(), inInlineFun: t13_ || (!c.anon().get(cls).is_nil() && c.anon().get(cls).inInline()) })
-    let k = check.blockFunOwner(d)
-    if !k.is_nil() {
-        rt.defer_call(rt.Func.of(507, rt.Ptr.new<rt.Func>(c.enterStatic(k, sym.TypeParams())).h))
-    } else {
-        let k = check.companionExtFunOwner(d)
-        if !k.is_nil() {
-            rt.defer_call(rt.Func.of(508, rt.Ptr.new<rt.Func>(c.enterCompanionExt(k, sym.TypeParams())).h))
-        }
-    }
-    c.inAnon(cls)
-    if sym.Suspend() {
-        d.set_Continuation(c.anonName())
-    }
-    if sym.Composable() {
-        rt.defer_call(rt.Func.of(509, rt.Ptr.new<(check.CheckerPtr, syntax.FunDeclPtr)>((c, d)).h))
-    }
-    let deferred = c.deferred()
-    rt.defer_call(rt.Func.of(510, rt.Ptr.at<(check.CheckerPtr, i64, syntax.FunDeclPtr)>(frame_.at, (c, deferred, d)).h))
-    if sym.Suspend() && cls.is_nil() && d.Name().is("main") && d.Recv().is_nil() && (d.Params().len() == 0 || check.mainArgs(sym)) {
-        rt.defer_call(rt.Func.of(511, rt.Ptr.at<(syntax.FunDeclPtr, check.CheckerPtr)>(frame_.at + 3, (d, c)).h))
-    }
-    if d.Tailrec() {
-        rt.defer_call(rt.Func.of(512, rt.Ptr.new<(check.CheckerPtr, syntax.FunDeclPtr)>((c, d)).h))
-    }
+    scope
+}
+
+/// Whether it's `suspend fun main()`, which gets a class that starts it.
+priv fn is_suspend_main(d: syntax.FunDeclPtr, cls: types.ClassSymPtr) -> bool needs { rt.Go } {
+    d.Sym().Suspend() && cls.is_nil() && d.Name().is("main") && d.Recv().is_nil() && (d.Params().len() == 0 || has_main_arguments(d.Sym()))
+}
+
+/// Whether the only parameter is an `Array<String>`.
+priv fn has_main_arguments(sym: types.FunSymPtr) -> bool needs { rt.Go } {
+    if sym.Params().len() != 1 { return false }
+    let (descriptor, is_known) = types.Desc(sym.Params().at(0).Type())
+    is_known && descriptor.is("[Ljava/lang/String;") && !sym.Params().at(0).Type_N()
+}
+
+priv fn CheckerPtr.check_code(c: check.CheckerPtr, d: syntax.FunDeclPtr, cls: types.ClassSymPtr) needs { rt.Go } {
+    let sym = d.Sym()
     if !d.Body().is_nil() {
         c.checkContractStmts(d.Body())
-        let t = c.block(d.Body(), check.noWant, false)
-        if sym.Ret_K() != types.Unit && (sym.Ret_K() != types.Invalid || check.placeholderRet(d)) && t.K != types.Nothing {
-            c.errorf(check.closing(d.Body()), rt.text("NO_RETURN_IN_FUNCTION_WITH_BLOCK_BODY"), rt.text("missing return statement in function '%s'"), rt.slice_at<rt.Iface>(frame_.at + 4, [bridge.text(d.Name())]))
-        }
-        return
-    }
-    if sym.Resolved() && sym.Ret_K() == types.Unit && check.delegateSetter(d) {
+        c.check_block_body(d)
+    } else if !sym.Resolved() {
+        // `return` needs a written return type. Those that are there are checked when the type is known.
+        c.set_retAllowed(false)
+        let returns = c.collect_returns()
+        let t = c.without_range(d.ExprBody(), c.type_of_body(d))
+        c.ambiguousAnon(d.as_node(), cls, t)
+        sym.set_Ret(c.approxIntersections(t))
+        if !check.keepsAnon(syntax.ModifiersPtr { h: d.h }, cls) { sym.set_Ret(check.approx(sym.Ret())) }
+        c.checkExprReturns(returns.get(), sym.Ret())
+    } else if sym.Ret_K() == types.Unit && check.delegateSetter(d) {
+        // It doesn't matter what `setValue` returns.
         let _ = c.value(d.ExprBody(), check.noWant)
-        // whatever setValue returns
-        return
-    }
-    if sym.Resolved() {
-        if check.implicitGetter(d) {
-            // var x = 1 get() = ...: of the initializer's type, which
-            // a return needs written all the same.
-            c.set_retAllowed(false)
-            let rets = rt.Ptr.new<rt.Slice<check.ExprRet>>(rt.Slice.make<check.ExprRet>(0, 0))
-            c.set_exprRets(rets)
-            rt.defer_call(rt.Func.of(513, rt.Ptr.at<(check.CheckerPtr, rt.Ptr<rt.Slice<check.ExprRet>>, types.FunSymPtr)>(frame_.at + 6, (c, rets, sym)).h))
-        }
-        let name = rt.text("RETURN_TYPE_MISMATCH")
-        if check.delegateGetter(d) {
-            name = rt.text("DELEGATE_SPECIAL_FUNCTION_RETURN_TYPE_MISMATCH")
-        }
-        let t20_ = c.checkedValue(d.ExprBody(), name, { => check.CheckerPtr_checkFun_check(c, d, sym) })
-        let t21_ = syntax.StartPos(d.ExprBody())
-        c.assignableExpr(t20_, sym.Ret(), d.ExprBody(), t21_, name)
-        return
-    }
-    c.set_retAllowed(false)
-    // `return` needs an explicit return type
-    let rets = rt.Ptr.new<rt.Slice<check.ExprRet>>(rt.Slice.make<check.ExprRet>(0, 0))
-    c.set_exprRets(rets)
-    let t22_ = c.standalone(d.ExprBody())
-    let t23_ = c.expr(t22_, check.noWant)
-    let t24_ = types.ApproxFlexNothing(t23_)
-    let t = c.safeUnit(d.ExprBody(), t24_)
-    rt.defer_call(rt.Func.of(514, rt.Ptr.at<(check.CheckerPtr, rt.Ptr<rt.Slice<check.ExprRet>>, types.FunSymPtr)>(frame_.at + 10, (c, rets, sym)).h))
-    if t.K == types.Range {
-        c.errorf(syntax.node(d.ExprBody()).Pos(), rt.Str { v: 0 }, rt.text("ranges are only supported in 'for' loops and 'in' checks"), rt.Slice<rt.Iface> {})
-        t = types.InvalidType
-    }
-    c.ambiguousAnon(d.as_node(), cls, t)
-    sym.set_Ret(c.approxIntersections(t))
-    if !check.keepsAnon(syntax.ModifiersPtr { h: d.h }, cls) {
-        sym.set_Ret(check.approx(sym.Ret()))
+    } else if check.implicitGetter(d) {
+        // `var x = 1 get() = ...` has the type of the initializer, but a `return` needs a written one all the same.
+        c.set_retAllowed(false)
+        let returns = c.collect_returns()
+        c.check_expression_body(d)
+        c.checkExprReturns(returns.get(), sym.Ret())
+    } else {
+        c.check_expression_body(d)
     }
 }
 
-@overflow(wrap)
-pub fn CheckerPtr_checkFun_go2(env: u32) needs { rt.Go } {
-    let (t4_, t5_) = (rt.Ptr<(check.CheckerPtr, syntax.FunDeclPtr)> { h: env }).get()
-    t4_.check_parameter_uses(t5_)
+/// Checks a body in braces, which must return a value if the function has a type for it.
+fn CheckerPtr.check_block_body(c: check.CheckerPtr, d: syntax.FunDeclPtr) needs { rt.Go } {
+    let t = c.block(d.Body(), check.noWant, false)
+    let returns_value = d.Sym().Ret_K() != types.Unit && (d.Sym().Ret_K() != types.Invalid || check.placeholderRet(d))
+    if returns_value && t.K != types.Nothing { c.refuse(closing_brace(d.Body()), ("NO_RETURN_IN_FUNCTION_WITH_BLOCK_BODY", "missing return statement in function '%s'"), [bridge.text(d.Name())]) }
 }
 
-@overflow(wrap)
-pub fn CheckerPtr_checkFun_go3(env: u32) needs { rt.Go } {
-    let t14_ = (rt.Ptr<rt.Func> { h: env }).get()
-    gen.call(t14_)
+/// The closing brace, where kotlinc reports what a block lacks at its end, or the block if it has none.
+priv fn closing_brace(b: syntax.BlockPtr) -> syntax.Pos needs { rt.Go } { if b.End_Line() > 0 { b.End() } else { b.P() } }
+
+/// Checks an expression body against the return type, which is known.
+priv fn CheckerPtr.check_expression_body(c: check.CheckerPtr, d: syntax.FunDeclPtr) needs { rt.Go } {
+    let ret = d.Sym().Ret()
+    let error = rt.text(if check.delegateGetter(d) { "DELEGATE_SPECIAL_FUNCTION_RETURN_TYPE_MISMATCH" } else { "RETURN_TYPE_MISMATCH" })
+    let t = c.checkedValue(d.ExprBody(), error, { => c.returnValue(d.ExprBody(), ret) })
+    c.assignableExpr(t, d.Sym().Ret(), d.ExprBody(), syntax.StartPos(d.ExprBody()), error)
 }
 
-@overflow(wrap)
-pub fn CheckerPtr_checkFun_go4(env: u32) needs { rt.Go } {
-    let t15_ = (rt.Ptr<rt.Func> { h: env }).get()
-    gen.call(t15_)
+/// Has the `return`s in an expression body collected, to check them later.
+fn CheckerPtr.collect_returns(c: check.CheckerPtr) -> rt.Ptr<rt.Slice<check.ExprRet>> needs { rt.Go } {
+    let returns = rt.Ptr.new<rt.Slice<check.ExprRet>>(rt.Slice.make<check.ExprRet>(0, 0))
+    c.set_exprRets(returns)
+    returns
 }
 
-@overflow(wrap)
-pub fn CheckerPtr_checkFun_go5(env: u32) needs { rt.Go } {
-    let (t16_, t17_) = (rt.Ptr<(check.CheckerPtr, syntax.FunDeclPtr)> { h: env }).get()
-    t16_.composeFunFlow(t17_)
+/// The type of an expression body whose function has no written one.
+fn CheckerPtr.type_of_body(c: check.CheckerPtr, d: syntax.FunDeclPtr) -> types.Type needs { rt.Go } {
+    let t = c.expr(c.standalone(d.ExprBody()), check.noWant)
+    c.safeUnit(d.ExprBody(), types.ApproxFlexNothing(t))
 }
 
-@overflow(wrap)
-pub fn CheckerPtr_checkFun_f6(env: u32) needs { rt.Go } {
-    let (c, deferred, d) = (rt.Ptr<(check.CheckerPtr, i64, syntax.FunDeclPtr)> { h: env }).get()
-    if c.deferred() != deferred {
-        c.funAssignment(d)
-        // only deferred locals are tracked
-    }
+/// Refuses `fun f() = 1..2`.
+fn CheckerPtr.without_range(c: check.CheckerPtr, x: syntax.Node, t: types.Type) -> types.Type needs { rt.Go } {
+    if t.K != types.Range { return t }
+    c.refuse(syntax.node(x).Pos(), ("", "ranges are only supported in 'for' loops and 'in' checks"), [])
+    types.InvalidType
 }
 
-@overflow(wrap)
-pub fn CheckerPtr_checkFun_f7(env: u32) needs { rt.Go } {
-    let (d, c) = (rt.Ptr<(syntax.FunDeclPtr, check.CheckerPtr)> { h: env }).get()
-    d.set_Entry(c.anonName())
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_checkFun_go8(env: u32) needs { rt.Go } {
-    let (t18_, t19_) = (rt.Ptr<(check.CheckerPtr, syntax.FunDeclPtr)> { h: env }).get()
-    t18_.tailCalls(t19_)
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_checkFun_f9(env: u32) needs { rt.Go } {
-    let (c, rets, sym) = (rt.Ptr<(check.CheckerPtr, rt.Ptr<rt.Slice<check.ExprRet>>, types.FunSymPtr)> { h: env }).get()
-    c.checkExprReturns(rets.get(), sym.Ret())
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_checkFun_check(c: check.CheckerPtr, d: syntax.FunDeclPtr, sym: types.FunSymPtr) -> types.Type needs { rt.Go } {
-    return c.returnValue(d.ExprBody(), sym.Ret())
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_checkFun_f11(env: u32) needs { rt.Go } {
-    let (c, rets, sym) = (rt.Ptr<(check.CheckerPtr, rt.Ptr<rt.Slice<check.ExprRet>>, types.FunSymPtr)> { h: env }).get()
-    c.checkExprReturns(rets.get(), sym.Ret())
-}
-
-// checkProp checks a property's initializer or getter, unless inference
-// already has.
-@overflow(wrap)
+/// Checks a property's initializer and accessors, unless inference already has.
 pub fn CheckerPtr.checkProp(c: check.CheckerPtr, d: syntax.PropDeclPtr, cls: types.ClassSymPtr) needs { rt.Go } {
     c.checkBackingField(d, cls)
-    if !d.Init().is_nil() && (!c.done().get(d.as_node().any())) {
-        c.checkPropInit(d, cls)
-    }
+    if !d.Init().is_nil() && !c.is_done(.Body, d.h) { c.checkPropInit(d, cls) }
     c.constInit(d)
-    if !d.Getter().is_nil() && (!c.done().get(d.Getter().as_node().any())) && check.hasBody(d.Getter()) {
-        c.checkFun(d.Getter(), cls)
-    }
-    if !d.Setter().is_nil() && !d.Setter().Sym().is_nil() && check.hasBody(d.Setter()) {
-        // nil: an extension property's without a getter
-        c.checkFun(d.Setter(), cls)
-    }
+    if !d.Getter().is_nil() && !c.is_done(.Body, d.Getter().h) && check.hasBody(d.Getter()) { c.checkFun(d.Getter(), cls) }
+    // The setter of an extension property without a getter has no symbol.
+    if !d.Setter().is_nil() && !d.Setter().Sym().is_nil() && check.hasBody(d.Setter()) { c.checkFun(d.Setter(), cls) }
     c.inlineAccessorChecks(d, cls)
 }
 
-// initScope makes the primary constructor parameters visible in property
-// initializers and init blocks, but for those that declare a property:
-// there, as kotlinc resolves it, the name is the property's, which reads
-// the property's current value, through an overriding getter if there is
-// one, and takes no smart cast unless the property is stable.
-@overflow(wrap)
+/// The primary constructor's parameters, as property initializers and init blocks see them. The name of one that declares a property is the property
+/// there, as in kotlinc. It reads the current value, through an overriding getter if there is one, and isn't smart cast unless the property is stable.
 pub fn CheckerPtr.initScope(c: check.CheckerPtr, cls: types.ClassSymPtr) -> check.ScopePtr needs { rt.Go } {
-    let s = check.ScopePtr.new_(check.Scope {})
-    let props = rt.Map.make<types.VarSymPtr, bool>(0)
-    if syntax.node(cls.Decl()) is .ClassDecl(cd) {
-        let items = cd.CtorParams()
-        for index in 0i64..items.len() {
-            let cp = items.at(index)
-            if cp.IsProp() {
-                props.set(cp.Sym(), true)
-            }
-        }
+    let scope = check.ScopePtr.new_(check.Scope {})
+    let properties = rt.Slice<types.VarSymPtr> {}
+    if syntax.node(cls.Decl()) is .ClassDecl(d) {
+        for i in 0..d.CtorParams().len() { if d.CtorParams().at(i).IsProp() { properties = properties.push(d.CtorParams().at(i).Sym()) } }
     }
-    let items = cls.CtorParams()
-    for index in 0i64..items.len() {
-        let p = items.at(index)
-        if !props.get(p) {
-            let _ = s.declare(p)
-        }
+    for i in 0..cls.CtorParams().len() {
+        let p = cls.CtorParams().at(i)
+        if !properties.any_match({ property => property == p }) { let _ = scope.declare(p) }
     }
-    return s
+    scope
 }
 
-// hasBody reports whether a function or an accessor has a body: an
-// abstract extension property's accessors don't.
-@overflow(wrap)
-pub fn hasBody(d: syntax.FunDeclPtr) -> bool needs { rt.Go } {
-    return !d.Body().is_nil() || !d.ExprBody().is_nil()
+/// The same as the superclass's constructor call and the delegates of interfaces see them: all are parameters.
+pub fn CheckerPtr.ctorScope(c: check.CheckerPtr, cls: types.ClassSymPtr) -> check.ScopePtr needs { rt.Go } {
+    let scope = check.ScopePtr.new_(check.Scope {})
+    for i in 0..cls.CtorParams().len() { let _ = scope.declare(cls.CtorParams().at(i)) }
+    scope
 }
 
-@overflow(wrap)
+/// Whether a function or an accessor has a body. The accessors of an abstract extension property have none.
+pub fn hasBody(d: syntax.FunDeclPtr) -> bool needs { rt.Go } { !d.Body().is_nil() || !d.ExprBody().is_nil() }
+
+/// Checks the initializer or the delegate of a property, a member of `cls` or not, and infers the property's type if it isn't written.
 pub fn CheckerPtr.checkPropInit(c: check.CheckerPtr, d: syntax.PropDeclPtr, cls: types.ClassSymPtr) needs { rt.Go } {
-    let mark_ = rt.defer_mark()
-    defer { rt.defer_end(mark_) }
+    let block = check.blockPropOwner(d)
+    let extended = if d.CompanionRecv().is_nil() || d.Sym().is_nil() { types.ClassSymPtr {} } else { d.Sym().CompanionRecv() }
     c.set_state(check.State { r#scope: check.ScopePtr.new_(check.Scope {}), cls: cls, this: check.newThis(cls), init: !cls.is_nil(), declName: d.Name(), plugin: d.Plugin() })
-    c.set_fileInit(cls.is_nil() && check.blockPropOwner(d).is_nil() && d.CompanionRecv().is_nil() && d.Recv().is_nil())
-    let k = check.blockPropOwner(d)
-    if !k.is_nil() {
-        rt.defer_call(rt.Func.of(516, rt.Ptr.new<rt.Func>(c.enterStatic(k, rt.Slice<types.TypeParamSymPtr> {})).h))
-    } else if !d.CompanionRecv().is_nil() && !d.Sym().is_nil() && !d.Sym().CompanionRecv().is_nil() {
-        rt.defer_call(rt.Func.of(517, rt.Ptr.new<rt.Func>(c.enterCompanionExt(d.Sym().CompanionRecv(), rt.Slice<types.TypeParamSymPtr> {})).h))
-    } else if !cls.is_nil() {
-        c.set_scope(c.initScope(cls))
-        c.set_tparams(cls.TypeParams())
-    }
-    c.inAnon(cls)
-    if d.DelegateOf().is_nil() && d.Recv().is_nil() {
-        // val <T> x = T::class: the initializer sees T (see resolveProp).
-        let items = d.TypeParams()
-        for index in 0i64..items.len() {
-            let tp = items.at(index)
-            if !tp.Sym().is_nil() {
-                c.set_tparams(c.tparams().clipped().push(tp.Sym()))
-            }
+    c.set_fileInit(cls.is_nil() && block.is_nil() && d.CompanionRecv().is_nil() && d.Recv().is_nil())
+    c.in_companion_code(block, extended, rt.Slice<types.TypeParamSymPtr> {}, { =>
+        if block.is_nil() && extended.is_nil() && !cls.is_nil() {
+            c.set_scope(c.initScope(cls))
+            c.set_tparams(cls.TypeParams())
         }
-    }
-    let p = d.DelegateOf()
-    if !p.is_nil() {
-        // The delegate sees the property's own type parameters.
-        let items = p.TypeParams()
-        for index in 0i64..items.len() {
-            let tp = items.at(index)
-            if !tp.Sym().is_nil() {
-                c.set_tparams(c.tparams().clipped().push(tp.Sym()))
-            }
+        c.inAnon(cls)
+        let of = d.DelegateOf()
+        if !of.is_nil() {
+            c.add_type_parameters(of.TypeParams())
+        } else if d.Recv().is_nil() {
+            // The initializer of `val <T> x = T::class` sees `T` too (see `resolveProp`).
+            c.add_type_parameters(d.TypeParams())
         }
+        if of.is_nil() { c.jvmFunctionInit(d.Type(), d.Init()) }
+        if d.Sym().Resolved() { c.check_initializer(d) } else { c.infer_property(d, cls) }
+    })
+}
+
+priv fn CheckerPtr.add_type_parameters(c: check.CheckerPtr, parameters: rt.Slice<syntax.TypeParamPtr>) needs { rt.Go } {
+    for i in 0..parameters.len() {
+        if !parameters.at(i).Sym().is_nil() { c.set_tparams(c.tparams().clipped().push(parameters.at(i).Sym())) }
     }
-    let sym = d.Sym()
-    if d.DelegateOf().is_nil() {
-        c.jvmFunctionInit(d.Type(), d.Init())
-    }
-    if sym.Resolved() {
-        c.markRecvParam(d.Init())
-        let prev = c.initExpr()
-        c.set_initExpr(d.Init())
-        let v = c.value(d.Init(), sym.Type())
-        c.set_initExpr(prev)
-        let n = c.errs().len()
-        let t7_ = check.initMismatchPos(d.Init(), d.EqP())
-        c.assignableExpr(v, sym.Type(), d.Init(), t7_, rt.text("INITIALIZER_TYPE_MISMATCH"))
-        c.noInferInit(d.Init(), n)
-        return
-    }
-    let t: types.Type = types.Type {}
-    let provided = check.noWant
-    let inferred = false
-    if !d.DelegateOf().is_nil() {
-        c.markDelegateRef(d.Init())
-    }
-    let n = c.errs().len()
-    if !d.DelegateOf().is_nil() {
-        rt.defer_call(rt.Func.of(518, rt.Ptr.new<(check.CheckerPtr, syntax.Node, i64)>((c, d.Init(), n)).h))
-    }
-    let want = c.delegateWant(d)
-    if want.K == types.Invalid && (check.delegateTyped(d.DelegateOf()) || check.untypedDelegate(d.DelegateOf())) {
-        inferred = true
-        let p = d.DelegateOf()
-        let owner = types.Type.Nullable(types.NothingType)
-        if !p.Ref().is_nil() && p.Ref().Recv() {
-            owner = p.Sym().Owner().This()
-        }
-        let pt = p.Sym().Type()
-        if p.Type().is_nil() {
-            pt = check.noWant
-        }
-        let t11_ = c.delegateThis(p)
-        let (t12_, t13_) = c.inferDelegate(d.Init(), pt, owner, t11_, p.Mutable())
-        t = t12_
-        provided = t13_
-    } else {
-        t = types.ApproxFlexNothing(c.delegateValueOf(c.standalone(d.Init()), want))
-        let (declared, cast) = c.smartCastFrom(d.Init(), t)
-        if cast && d.DelegateOf().is_nil() {
-            // As in K2, a property isn't smart cast as its initializer is.
-            t = declared
-        }
-    }
-    let p = d.DelegateOf()
-    if !p.is_nil() && !p.Recv().is_nil() && p.TypeParams().len() > 0 {
-        c.delegateUsesTypeParam(d.Init(), p, t)
-    }
-    let p = d.DelegateOf()
-    if !p.is_nil() && !p.Ref().is_nil() && t.K != types.Invalid {
-        t = c.provideDelegate(d, p, t, provided, inferred)
+}
+
+/// Checks an initializer against the property's type, which is known.
+priv fn CheckerPtr.check_initializer(c: check.CheckerPtr, d: syntax.PropDeclPtr) needs { rt.Go } {
+    c.markRecvParam(d.Init())
+    let around = c.initExpr()
+    c.set_initExpr(d.Init())
+    let t = c.value(d.Init(), d.Sym().Type())
+    c.set_initExpr(around)
+    let errors = c.errs().len()
+    c.assignableExpr(t, d.Sym().Type(), d.Init(), check.initMismatchPos(d.Init(), d.EqP()), rt.text("INITIALIZER_TYPE_MISMATCH"))
+    c.noInferInit(d.Init(), errors)
+}
+
+/// Infers the type of a property from its initializer, or that of the field that keeps a property's delegate.
+priv fn CheckerPtr.infer_property(c: check.CheckerPtr, d: syntax.PropDeclPtr, cls: types.ClassSymPtr) needs { rt.Go } {
+    let of = d.DelegateOf()
+    if !of.is_nil() { c.markDelegateRef(d.Init()) }
+    let errors = c.errs().len()
+    let (t, provided, is_inferred) = c.initializer_type(d)
+    if !of.is_nil() {
+        if !of.Recv().is_nil() && of.TypeParams().len() > 0 { c.delegateUsesTypeParam(d.Init(), of, t) }
+        if !of.Ref().is_nil() && t.K != types.Invalid { t = c.provideDelegate(d, of, t, provided, is_inferred) }
     }
     c.ambiguousAnon(d.as_node(), cls, t)
-    let (_, obj) = syntax.ObjectExprPtr.narrow(d.Init())
-    if obj && !d.DelegateOf().is_nil() {
-        // by object { operator fun getValue(...) }: its field, private,
-        // has the object's own type, whose operators the accessors call,
-        // as kotlinc's.
-        sym.set_Type(t)
-    } else {
-        sym.set_Type(c.approxIntersections(t))
-        if !d.DelegateOf().is_nil() && (!check.keepsAnon(syntax.ModifiersPtr { h: d.h }, cls)) {
-            sym.set_Type(check.approxTop(sym.Type()))
-        } else if !check.keepsAnon(syntax.ModifiersPtr { h: d.h }, cls) {
-            sym.set_Type(check.approx(sym.Type()))
-        }
+    d.Sym().set_Type(c.seen_type(d, cls, t))
+    // A constant is never null, also one that comes from a Java constant.
+    if d.Const() && d.Sym().Type_P() { d.Sym().set_Type(d.Sym().Type().NonNull()) }
+    if !of.is_nil() { c.recursiveRead(d.Init(), errors) }
+}
+
+/// The type of an initializer or a delegate, what the delegate's `provideDelegate` returns if that was inferred too, and whether it was.
+priv fn CheckerPtr.initializer_type(c: check.CheckerPtr, d: syntax.PropDeclPtr) -> (types.Type, types.Type, bool) needs { rt.Go } {
+    let of = d.DelegateOf()
+    let want = c.delegateWant(d)
+    if want.K == types.Invalid && (check.delegateTyped(of) || check.untypedDelegate(of)) {
+        let owner = if !of.Ref().is_nil() && of.Ref().Recv() { of.Sym().Owner().This() } else { types.Type.Nullable(types.NothingType) }
+        let type = if of.Type().is_nil() { check.noWant } else { of.Sym().Type() }
+        let (t, provided) = c.inferDelegate(d.Init(), type, owner, c.delegateThis(of), of.Mutable())
+        return (t, provided, true)
     }
-    if d.Const() && sym.Type_P() {
-        // A constant is never null: one of a Java constant has its type
-        // without the platform nullability.
-        sym.set_Type(sym.Type().NonNull())
-    }
+    let t = types.ApproxFlexNothing(c.delegateValueOf(c.standalone(d.Init()), want))
+    // As in K2, a property isn't smart cast as its initializer is.
+    let (declared, is_cast) = c.smartCastFrom(d.Init(), t)
+    (if is_cast && of.is_nil() { declared } else { t }, check.noWant, false)
 }
 
-@overflow(wrap)
-pub fn CheckerPtr_checkPropInit_go1(env: u32) needs { rt.Go } {
-    let t1_ = (rt.Ptr<rt.Func> { h: env }).get()
-    gen.call(t1_)
+/// The type that other code sees for a property whose initializer or delegate has the type `t`.
+priv fn CheckerPtr.seen_type(c: check.CheckerPtr, d: syntax.PropDeclPtr, cls: types.ClassSymPtr, t: types.Type) -> types.Type needs { rt.Go } {
+    let is_delegate = !d.DelegateOf().is_nil()
+    // The private field for `by object { operator fun getValue(...) }` has the object's own type, whose operators the accessors call.
+    if is_delegate && syntax.node(d.Init()) is .ObjectExpr(_) { return t }
+    let type = c.approxIntersections(t)
+    if check.keepsAnon(syntax.ModifiersPtr { h: d.h }, cls) { return type }
+    if is_delegate { check.approxTop(type) } else { check.approx(type) }
 }
 
-@overflow(wrap)
-pub fn CheckerPtr_checkPropInit_go2(env: u32) needs { rt.Go } {
-    let t2_ = (rt.Ptr<rt.Func> { h: env }).get()
-    gen.call(t2_)
+/// The property that a function is an accessor of, as it is declared.
+priv fn property_of(d: syntax.FunDeclPtr) -> Option<syntax.PropDeclPtr> needs { rt.Go } {
+    if d.AccessorOf().is_nil() { return .None }
+    if syntax.node(d.AccessorOf().Decl()) is .PropDecl(property) { .Some(property) } else { .None }
 }
 
-@overflow(wrap)
-pub fn CheckerPtr_checkPropInit_go3(env: u32) needs { rt.Go } {
-    let (t8_, t9_, t10_) = (rt.Ptr<(check.CheckerPtr, syntax.Node, i64)> { h: env }).get()
-    t8_.recursiveRead(t9_, t10_)
+/// Whether it's an accessor of an inline property, or is one with `inline` itself.
+priv fn is_inline_accessor(d: syntax.FunDeclPtr) -> bool needs { rt.Go } {
+    let .Some(property) = property_of(d) else { return false }
+    property.Inline() || d == property.Getter() && property.InlineGetter() || d == property.Setter() && property.InlineSetter()
 }
 
-// inlinePropAccessor reports whether d is an accessor of an inline property,
-// or an accessor marked inline.
-@overflow(wrap)
-pub fn inlinePropAccessor(d: syntax.FunDeclPtr) -> bool needs { rt.Go } {
-    if d.AccessorOf().is_nil() {
-        return false
-    }
-    let (pd, ok) = syntax.PropDeclPtr.narrow(d.AccessorOf().Decl())
-    if !ok {
-        return false
-    }
-    return pd.Inline() || (d == pd.Getter() && pd.InlineGetter()) || (d == pd.Setter() && pd.InlineSetter())
-}
-
-// noField reports whether field is unresolved in accessor d of property p,
-// as in K2: p has context parameters, which rule out a field, or d is the
-// getter p's type comes from, as p has neither a written type nor an
-// initializer.
-@overflow(wrap)
-pub fn noField(p: types.VarSymPtr, d: syntax.FunDeclPtr) -> bool needs { rt.Go } {
-    let (pd, ok) = syntax.PropDeclPtr.narrow(p.Decl())
-    return ok && (pd.Contexts().len() > 0 || (pd.Getter() == d && pd.Type().is_nil() && pd.Init().is_nil()))
-}
-
-// inlineAccessorDecl reports whether d is an inline property's accessor, or
-// one declared inline: inline val p get() = ..., val p inline get() = ....
-@overflow(wrap)
+/// The same by the accessor's name, as the accessor may not be the one that the property has.
 pub fn inlineAccessorDecl(d: syntax.FunDeclPtr) -> bool needs { rt.Go } {
-    if d.AccessorOf().is_nil() {
-        return false
-    }
-    let (pd, ok) = syntax.PropDeclPtr.narrow(d.AccessorOf().Decl())
-    return ok && (pd.Inline() || (d.Name().is("get") && pd.InlineGetter()) || (d.Name().is("set") && pd.InlineSetter()))
+    let .Some(property) = property_of(d) else { return false }
+    property.Inline() || d.Name().is("get") && property.InlineGetter() || d.Name().is("set") && property.InlineSetter()
 }
 
-// mainArgs reports whether a function's only parameter is an
-// Array<String>, as main's args.
-@overflow(wrap)
-pub fn mainArgs(sym: types.FunSymPtr) -> bool needs { rt.Go } {
-    if sym.Params().len() != 1 {
-        return false
-    }
-    let (d, ok) = types.Desc(sym.Params().at(0).Type())
-    return ok && d.is("[Ljava/lang/String;") && (!sym.Params().at(0).Type_N())
+/// Whether K2 doesn't resolve `field` in an accessor. A property with context parameters can't have one, and in the getter that the property's type
+/// comes from there's nothing to say what type it has.
+priv fn is_field_unresolved(p: types.VarSymPtr, d: syntax.FunDeclPtr) -> bool needs { rt.Go } {
+    let .PropDecl(property) = syntax.node(p.Decl()) else { return false }
+    property.Contexts().len() > 0 || property.Getter() == d && property.Type().is_nil() && property.Init().is_nil()
 }
 
-// closing returns the position of b's closing brace, where kotlinc reports
-// what a block lacks at its end, or of b if it has none.
-@overflow(wrap)
-pub fn closing(b: syntax.BlockPtr) -> syntax.Pos needs { rt.Go } {
-    if b.End_Line() > 0 {
-        return b.End()
-    }
-    return b.P()
-}
-
-// nothingLike reports whether t is Nothing, Nothing? or a type parameter
-// bounded by one, which no array can hold elements of.
-@overflow(wrap)
+/// Whether it's `Nothing`, `Nothing?` or a type parameter with one of them as a bound. No array can hold elements of those.
 pub fn nothingLike(t: types.Type) -> bool needs { rt.Go } {
-    match t.K {
-        types.Nothing | types.Null => {
-            return true
-        }
-        types.TypeParam => {
-            let tp = t.Param()
-            if !tp.is_nil() {
-                return tp.Bounds().any_match({ item => check.nothingLike_f1(item) })
-            }
-        }
-        _ => {}
-    }
-    return false
+    if t.K == types.TypeParam && !t.Param().is_nil() { return t.Param().Bounds().any_match({ bound => bound.K == types.Nothing || bound.K == types.Null }) }
+    t.K == types.Nothing || t.K == types.Null
 }
 
-@overflow(wrap)
-pub fn nothingLike_f1(b: types.Type) -> bool needs { rt.Go } {
-    return b.K == types.Nothing || b.K == types.Null
-}
-
-// varargPos returns the position of p's vararg modifier, where kotlinc
-// reports what is wrong with a vararg parameter, or of p.
-@overflow(wrap)
+/// The modifier `vararg`, where kotlinc reports what is wrong with the parameter, or the parameter.
 pub fn varargPos(p: syntax.ParamPtr) -> syntax.Pos needs { rt.Go } {
-    let items = p.Mods()
-    for index in 0i64..items.len() {
-        let m = items.at(index)
-        if m.Name.is("vararg") {
-            return m.P
-        }
-    }
-    return p.P()
+    let i = p.Mods().find_index({ m => m.Name.is("vararg") })
+    if i < 0 { p.P() } else { p.Mods().at(i).P }
 }
 
-// ctorScope makes primary constructor parameters visible, as they are in
-// the superclass's constructor call and the delegates of delegated
-// interfaces.
-@overflow(wrap)
-pub fn CheckerPtr.ctorScope(c: check.CheckerPtr, cls: types.ClassSymPtr) -> check.ScopePtr needs { rt.Go } {
-    let s = check.ScopePtr.new_(check.Scope {})
-    let items = cls.CtorParams()
-    for index in 0i64..items.len() {
-        let p = items.at(index)
-        let _ = s.declare(p)
-    }
-    return s
-}
-
-// usesField reports whether a property's accessor reads or assigns its
-// backing field, field. Like Kotlin, it goes by the name.
-@overflow(wrap)
+/// Whether an accessor reads or assigns the property's backing field. Like kotlinc, it goes by the name `field`.
 pub fn usesField(a: syntax.FunDeclPtr) -> bool needs { rt.Go } {
-    let frame_ = rt.frame(3)
-    defer { rt.unframe(frame_) }
-    if a.is_nil() {
-        return false
-    }
-    if check.fieldShadowedByParam(a) {
-        return false
-    }
-    let found = rt.Ptr.at<bool>(frame_.at, false)
-    if !a.Body().is_nil() {
-        check.usesField_walk(found, a.Body().as_node())
-    }
-    if !a.ExprBody().is_nil() {
-        check.usesField_walk(found, a.ExprBody())
-    }
-    return found.get()
+    if a.is_nil() || check.fieldShadowedByParam(a) { return false }
+    let is_found = false
+    look_for_field(a.Body().as_node(), mut is_found)
+    look_for_field(a.ExprBody(), mut is_found)
+    is_found
 }
 
-// usesField_walk visits the code in node with usesField_visit.
-@overflow(wrap)
-pub fn usesField_walk(found: rt.Ptr<bool>, node: syntax.Node) needs { rt.Go } {
-    syntax.Inspect(node, { n => check.usesField_visit(found, n) })
-}
+priv fn look_for_field(code: syntax.Node, mut is_found: bool) needs { rt.Go } { syntax.Inspect(code, { n => look_for_field_at(n, mut is_found) }) }
 
-// usesField_walkBlock visits the code in b with usesField_visit.
-@overflow(wrap)
-pub fn usesField_walkBlock(found: rt.Ptr<bool>, b: syntax.BlockPtr) needs { rt.Go } {
-    check.fieldInBlock(b, { n => check.usesField_visit(found, n) })
-}
-
-@overflow(wrap)
-pub fn usesField_visit(found: rt.Ptr<bool>, n: syntax.Node) -> bool needs { rt.Go } {
+/// Returns whether to go on in the node's parts.
+priv fn look_for_field_at(n: syntax.Node, mut is_found: bool) -> bool needs { rt.Go } {
     match syntax.node(n) {
-        .Call(n) => {
-            // The callee in field(...) is a function name, not a
-            // backing-field reference. The arguments can still read it.
-            if syntax.node(n.Fun()) is .Ident(id) && id.Name().is("field") {
-                let items = n.Args()
-                for index in 0i64..items.len() {
-                    let arg = items.at(index)
-                    check.usesField_walk(found, arg)
-                }
+        .Ident(x) => { if x.Name().is("field") { is_found = true } }
+        .Call(call) => {
+            // `field(...)` calls a function, but the arguments can read the field.
+            if syntax.node(call.Fun()) is .Ident(function) && function.Name().is("field") {
+                for i in 0..call.Args().len() { look_for_field(call.Args().at(i), mut is_found) }
                 return false
             }
         }
-        .Ident(n) => {
-            if n.Name().is("field") {
-                found.set(true)
-            }
-        }
-        .Block(n) => {
-            check.usesField_walkBlock(found, n)
+        .Block(block) => {
+            // Up to a variable named `field`
+            look_for_field_in_block(block, mut is_found)
             return false
         }
-        .ObjectExpr(n) => {
-            // An object literal's code sees the accessor's field, but its
-            // properties' accessors have their own.
-            let items = n.Decl().Supers()
-            for index in 0i64..items.len() {
-                let st = items.at(index)
-                if !st.Call().is_nil() {
-                    check.usesField_walk(found, st.Call().as_node())
-                }
-                check.usesField_walk(found, st.Delegate())
-            }
-            let items = n.Decl().Members()
-            for index in 0i64..items.len() {
-                let m = items.at(index)
-                match syntax.node(m) {
-                    .PropDecl(m) => {
-                        check.usesField_walk(found, m.Init())
-                    }
-                    .FunDecl(m) => {
-                        check.usesField_walk(found, m.Body().as_node())
-                        check.usesField_walk(found, m.ExprBody())
-                    }
-                    .InitBlock(m) => {
-                        check.usesField_walk(found, m.Body().as_node())
-                    }
-                    _ => {}
-                }
-            }
-        }
+        .ObjectExpr(object) => look_for_field_in_object(object.Decl(), mut is_found)
         _ => {}
     }
-    return !found.get()
+    !is_found
 }
 
-// abstractAccessor reports whether property d's getter, or setter if set,
-// is written abstract, without a body.
-@overflow(wrap)
-pub fn abstractAccessor(d: syntax.PropDeclPtr, set: bool) -> bool needs { rt.Go } {
-    let items = d.AccessorMods()
-    for i in 0i64..items.len() {
-        let ms = items.at(i)
-        if d.AccessorSets().at(i) != set {
-            continue
-        }
-        for index in 0i64..ms.len() {
-            let m = ms.at(index)
-            if m.Name.is("abstract") {
-                return true
+priv fn look_for_field_in_block(block: syntax.BlockPtr, mut is_found: bool) needs { rt.Go } { check.fieldInBlock(block, { n => look_for_field_at(n, mut is_found) }) }
+
+/// The code of an object expression sees the field, but the accessors of its properties have their own.
+priv fn look_for_field_in_object(d: syntax.ClassDeclPtr, mut is_found: bool) needs { rt.Go } {
+    for i in 0..d.Supers().len() {
+        let supertype = d.Supers().at(i)
+        if !supertype.Call().is_nil() { look_for_field(supertype.Call().as_node(), mut is_found) }
+        look_for_field(supertype.Delegate(), mut is_found)
+    }
+    for i in 0..d.Members().len() {
+        match syntax.node(d.Members().at(i)) {
+            .PropDecl(property) => look_for_field(property.Init(), mut is_found)
+            .FunDecl(function) => {
+                look_for_field(function.Body().as_node(), mut is_found)
+                look_for_field(function.ExprBody(), mut is_found)
             }
+            .InitBlock(block) => look_for_field(block.Body().as_node(), mut is_found)
+            _ => {}
         }
     }
-    return false
 }
 
-// jvmStaticInInterfaceCompanion reports @JvmStatic on a property of an
-// interface's companion object, or on its accessors, that isn't public,
-// or whose setter isn't (JVM_STATIC_ON_NON_PUBLIC_MEMBER): an
-// interface's static methods are public.
-@overflow(wrap)
+/// Whether a property's getter, or its setter, is written `abstract` and without a body.
+pub fn abstractAccessor(d: syntax.PropDeclPtr, set: bool) -> bool needs { rt.Go } {
+    for i in 0..d.AccessorMods().len() {
+        if d.AccessorSets().at(i) == set && d.AccessorMods().at(i).any_match({ m => m.Name.is("abstract") }) { return true }
+    }
+    false
+}
+
+/// Reports `@JvmStatic` on a property of an interface's companion object, or on an accessor, that isn't public.
 pub fn CheckerPtr.jvmStaticInInterfaceCompanion(c: check.CheckerPtr, d: syntax.PropDeclPtr) needs { rt.Go } {
-    let setter = d.Visibility()
-    if d.SetterVisP_Line() != 0 {
-        setter = d.SetterVis()
-    }
-    let a = (syntax.ModifiersPtr { h: d.h }).Find(rt.Str { v: 0 }, rt.text("JvmStatic"))
-    if !a.is_nil() && (d.Visibility() != syntax.Public || (d.Mutable() && setter != syntax.Public)) {
-        c.errorf(a.P(), rt.text("JVM_STATIC_ON_NON_PUBLIC_MEMBER"), rt.text("only public members in interface companion objects can be annotated with '@JvmStatic'"), rt.Slice<rt.Iface> {})
-    }
-    let a = (syntax.ModifiersPtr { h: d.h }).Find(rt.text("get"), rt.text("JvmStatic"))
-    if !a.is_nil() && d.Visibility() != syntax.Public {
-        c.errorf(a.P(), rt.text("JVM_STATIC_ON_NON_PUBLIC_MEMBER"), rt.text("only public members in interface companion objects can be annotated with '@JvmStatic'"), rt.Slice<rt.Iface> {})
-    }
-    let a = (syntax.ModifiersPtr { h: d.h }).Find(rt.text("set"), rt.text("JvmStatic"))
-    if !a.is_nil() && d.Mutable() && setter != syntax.Public {
-        c.errorf(a.P(), rt.text("JVM_STATIC_ON_NON_PUBLIC_MEMBER"), rt.text("only public members in interface companion objects can be annotated with '@JvmStatic'"), rt.Slice<rt.Iface> {})
+    let setter = if d.SetterVisP_Line() != 0 { d.SetterVis() } else { d.Visibility() }
+    let targets: [checks.StaticTarget; 3] = [.Property, .Getter, .Setter]
+    for target in targets {
+        let a = (syntax.ModifiersPtr { h: d.h }).Find(rt.Str.of(target.written()), rt.text("JvmStatic"))
+        if a.is_nil() || target.is_public(d.Visibility() == syntax.Public, d.Mutable(), setter == syntax.Public) { continue }
+        c.refuse(a.P(), ("JVM_STATIC_ON_NON_PUBLIC_MEMBER", "only public members in interface companion objects can be annotated with '@JvmStatic'"), [])
     }
 }
 
-// lateinitChecks reports the uses of lateinit that Kotlin forbids, on a
-// property or a local var (local). t is the type, or Invalid if it isn't
-// known yet: see lateinitType.
-@overflow(wrap)
+/// Reports where `lateinit` isn't allowed, on a property or on a local variable. `t` is the type, or `Invalid` if it isn't known yet. Then it's checked
+/// later (`lateinitType`).
 pub fn CheckerPtr.lateinitChecks(c: check.CheckerPtr, p: syntax.Pos, mutable: bool, init: bool, accessors: bool, local: bool, t: types.Type) needs { rt.Go } {
-    if !mutable {
-        c.errorf(p, rt.text("INAPPLICABLE_LATEINIT_MODIFIER"), rt.text("'lateinit' modifier is allowed only on mutable properties"), rt.Slice<rt.Iface> {})
-    } else if init {
-        c.errorf(p, rt.text("INAPPLICABLE_LATEINIT_MODIFIER"), rt.text("'lateinit' modifier is not allowed on properties with an initializer"), rt.Slice<rt.Iface> {})
-    } else if accessors {
-        c.errorf(p, rt.text("INAPPLICABLE_LATEINIT_MODIFIER"), rt.text("'lateinit' modifier is not allowed on properties with a custom getter or setter, or delegated ones"), rt.Slice<rt.Iface> {})
-    } else {
-        c.lateinitType(p, t, local)
+    match checks.lateinit_problem(mutable, init, accessors) {
+        .Some(problem) => c.refuse(p, (checks.LATEINIT_ERROR, problem), [])
+        .None => c.lateinitType(p, t, local)
     }
 }
 
-// initReported records that property v was reported as needing an
-// initializer where it is declared, which the constructor's code assigning
-// it doesn't change: its definite assignment isn't reported again.
-@overflow(wrap)
-pub fn CheckerPtr.initReported(c: check.CheckerPtr, v: types.VarSymPtr) needs { rt.Go } {
-    if c.mustInit().is_nil() {
-        c.set_mustInit(rt.Map.make<types.VarSymPtr, bool>(0))
+pub fn CheckerPtr.lateinitType(c: check.CheckerPtr, p: syntax.Pos, t: types.Type, local: bool) needs { rt.Go } {
+    let type: checks.LateinitType = if t.K == types.Invalid {
+        return
+    } else if types.MayBeNull(t) {
+        .Nullable
+    } else if t.IsPrimitive() {
+        .Primitive
+    } else if check.isUnsigned(t) {
+        .Unsigned
+    } else if t.K == types.Class && types.ClassSymPtr.Value(t.C) {
+        // By its modifier. The type of its value may not be known yet.
+        .ValueClass
+    } else {
+        return
     }
+    c.refuse(p, (checks.LATEINIT_ERROR, type.problem(local)), [])
+}
+
+/// Remembers that a property was reported to need an initializer. Then it isn't reported again that the constructor doesn't assign it.
+pub fn CheckerPtr.initReported(c: check.CheckerPtr, v: types.VarSymPtr) needs { rt.Go } {
+    if c.mustInit().is_nil() { c.set_mustInit(rt.Map.make<types.VarSymPtr, bool>(0)) }
     c.mustInit().set(v, true)
 }
 
-// lateinitType checks the type of a lateinit property, or a local var if
-// local: neither nullable nor primitive, nor a type parameter that can be
-// nullable, nor a value class's, as kotlinc's
-// FirInapplicableLateinitChecker words them. A value class is told by its
-// modifier, as its underlying value may not be resolved yet.
-@overflow(wrap)
-pub fn CheckerPtr.lateinitType(c: check.CheckerPtr, p: syntax.Pos, t: types.Type, local: bool) needs { rt.Go } {
-    let frame_ = rt.frame(6)
-    defer { rt.unframe(frame_) }
-    let what = rt.text("properties")
-    if local {
-        what = rt.text("local variables")
-    }
-    if t.K == types.Invalid {
-    } else if types.MayBeNull(t) {
-        c.errorf(p, rt.text("INAPPLICABLE_LATEINIT_MODIFIER"), rt.text("'lateinit' modifier is not allowed on properties of nullable types"), rt.Slice<rt.Iface> {})
-    } else if t.IsPrimitive() {
-        c.errorf(p, rt.text("INAPPLICABLE_LATEINIT_MODIFIER"), rt.text("'lateinit' modifier is not allowed on %s of primitive types"), rt.slice_at<rt.Iface>(frame_.at, [bridge.text(what)]))
-    } else if check.isUnsigned(t) {
-        c.errorf(p, rt.text("INAPPLICABLE_LATEINIT_MODIFIER"), rt.text("'lateinit' modifier is not allowed on %s of unsigned types"), rt.slice_at<rt.Iface>(frame_.at + 2, [bridge.text(what)]))
-    } else if t.K == types.Class && types.ClassSymPtr.Value(t.C) {
-        c.errorf(p, rt.text("INAPPLICABLE_LATEINIT_MODIFIER"), rt.text("'lateinit' modifier is not allowed on %s of inline class types"), rt.slice_at<rt.Iface>(frame_.at + 4, [bridge.text(what)]))
-    }
-}
+/// The getter of a `Unit` property returns the object `kotlin.Unit`, as kotlinc's does.
+pub fn unitGetter(g: types.FunSymPtr) needs { rt.Go } { if g.Ret_K() == types.Unit { g.set_BoxedRet(true) } }
 
-// unitGetter marks getter g of a property as kotlinc's: a Unit property's
-// returns the kotlin.Unit object.
-@overflow(wrap)
-pub fn unitGetter(g: types.FunSymPtr) needs { rt.Go } {
-    if g.Ret_K() == types.Unit {
-        g.set_BoxedRet(true)
-    }
-}
-
-// getterRetType checks the return type written on property d's getter,
-// get(): T, which must be the property's type, once that is known. One
-// that isn't is kotlinc's WRONG_GETTER_RETURN_TYPE, and the getter's body
-// is then checked with the type written.
-@overflow(wrap)
+/// Checks the type that is written on a getter, `get(): T`, once the property's type is known. If it's another one, the getter's body is checked with it.
 pub fn CheckerPtr.getterRetType(c: check.CheckerPtr, d: syntax.PropDeclPtr) needs { rt.Go } {
-    let frame_ = rt.frame(2)
-    defer { rt.unframe(frame_) }
-    let g = d.Getter()
-    if g.Ret().is_nil() || g.Ret() == d.Type() || !d.Field().is_nil() || g.Sym().is_nil() {
-        return
-    }
-    let t = c.resolveType(g.Ret())
-    let pt = d.Sym().Type()
-    if t.K == types.Invalid || pt.K == types.Invalid || types.Type.same(t, pt) || t.HasVars() || pt.HasVars() || (c.subtype(t, pt) && c.subtype(pt, t)) {
-        return
-        // the same type, or a platform type's other nullability
-    }
-    c.errorf(g.Ret().P(), rt.text("WRONG_GETTER_RETURN_TYPE"), rt.text("getter return type must be equal to the type of the property, i.e. '%s'"), rt.slice_at<rt.Iface>(frame_.at, [bridge.kotlin_type(d.Sym().Type())]))
-    g.Sym().set_Ret(t)
+    let getter = d.Getter()
+    if getter.Ret().is_nil() || getter.Ret() == d.Type() || !d.Field().is_nil() || getter.Sym().is_nil() { return }
+    let (written, type) = (c.resolveType(getter.Ret()), d.Sym().Type())
+    if written.K == types.Invalid || type.K == types.Invalid || types.Type.same(written, type) || written.HasVars() || type.HasVars() { return }
+    // They can still be the same type, if Java doesn't say whether one can be null.
+    if c.subtype(written, type) && c.subtype(type, written) { return }
+    c.refuse(getter.Ret().P(), ("WRONG_GETTER_RETURN_TYPE", "getter return type must be equal to the type of the property, i.e. '%s'"), [bridge.kotlin_type(type)])
+    getter.Sym().set_Ret(written)
 }
 
-// setterParamType checks the type written on a setter's parameter, set(v:
-// T), which must be the property's.
-@overflow(wrap)
+/// Checks the type that is written on a setter's parameter, `set(v: T)`. The setter's body sees the parameter as it is written, as in kotlinc. Those who
+/// assign the property still pass the property's type.
 pub fn CheckerPtr.setterParamType(c: check.CheckerPtr, d: syntax.PropDeclPtr) needs { rt.Go } {
-    let frame_ = rt.frame(2)
-    defer { rt.unframe(frame_) }
     let p = d.Setter().Params().at(0)
-    if p.Vararg() && !p.Sym().is_nil() && !d.Sym().is_nil() {
-        // set(vararg value), reported: an array in the setter's body,
-        // as in kotlinc.
-        let v = types.VarSymPtr.new_(p.Sym().get_())
-        v.set_Type(types.VarargArray(d.Sym().Type()))
-        p.set_Sym(v)
-    }
-    if p.Type().is_nil() || !d.Field().is_nil() {
-        return
-    }
-    let t = c.resolveType(p.Type())
-    if t.K != types.Invalid && !types.Type.same(t, d.Sym().Type()) {
-        c.errorf(p.P(), rt.text("WRONG_SETTER_PARAMETER_TYPE"), rt.text("setter parameter type must be equal to the type of the property, i.e. '%s'"), rt.slice_at<rt.Iface>(frame_.at, [bridge.kotlin_type(d.Sym().Type())]))
-        if !p.Sym().is_nil() {
-            // In the setter's body, the parameter is of the type
-            // written, as in kotlinc: field = value is a mismatch. Its
-            // callers still pass the property's type.
-            let v = types.VarSymPtr.new_(p.Sym().get_())
-            v.set_Type(t)
-            p.set_Sym(v)
-        }
-    }
+    // `set(vararg value)` is reported. In the body it's an array.
+    if p.Vararg() && !p.Sym().is_nil() && !d.Sym().is_nil() { give_own_type(p, types.VarargArray(d.Sym().Type())) }
+    if p.Type().is_nil() || !d.Field().is_nil() { return }
+    let written = c.resolveType(p.Type())
+    if written.K == types.Invalid || types.Type.same(written, d.Sym().Type()) { return }
+    c.refuse(p.P(), ("WRONG_SETTER_PARAMETER_TYPE", "setter parameter type must be equal to the type of the property, i.e. '%s'"), [bridge.kotlin_type(d.Sym().Type())])
+    if !p.Sym().is_nil() { give_own_type(p, written) }
+}
+
+priv fn give_own_type(p: syntax.ParamPtr, t: types.Type) needs { rt.Go } {
+    let v = types.VarSymPtr.new_(p.Sym().get_())
+    v.set_Type(t)
+    p.set_Sym(v)
 }

@@ -75,10 +75,11 @@ class Cases(unittest.TestCase):
         case = "// MESSAGES: -Werror\nfun main() {}\n"
         jetbrains = ((None, "jetbrains"), False, "/a/src/Main.kt:1:5: warning: unused.\nfun f() = 1\n    ^\n"
                      "/a/src/Main.kt:2:1: error: bad.")
-        same = ((None, "ours"), True, "/b/src/Main.kt:1:5: warning: unused\n/b/src/Main.kt:2:1: bad\n")
+        same = ((None, "ours"), False, "/b/src/Main.kt:1:5: warning: unused\n/b/src/Main.kt:2:1: bad\n")
         self.assertEqual(self.problems(case, [jetbrains, same]), [])
         for other in ("", same[2].replace("1:5", "1:6"), same[2].replace("warning: ", ""), same[2] + "Main.kt:3:1: more"):
-            self.assertEqual(len(self.problems(case, [jetbrains, (same[0], True, other)])), 1)
+            self.assertEqual(len(self.problems(case, [jetbrains, (same[0], False, other)])), 1)
+        self.assertEqual(len(self.problems(case, [jetbrains, (same[0], True, same[2])])), 1)
         silent = [((None, who), True, "") for who in ("jetbrains", "ours")]
         self.assertEqual(len(self.problems(case, silent)), 1)
 
@@ -93,13 +94,17 @@ class Cases(unittest.TestCase):
         other = case.format("// ONLY OURS: a.kt:1:3: BAD\n// ONLY JETBRAINS: a.kt:1:2: BAD\n")
         self.assertEqual(self.problems(other, [theirs, said("ours", same.replace("1:2", "1:3"))]), [])
         self.assertEqual(len(self.problems(other, [theirs, said("ours", same)])), 1)
+        silent = [((None, who), True, "") for who in ("jetbrains", "ours")]
+        self.assertEqual(self.problems(case.format(""), silent), [])
+        self.assertEqual(len(self.problems(case.format(""), [silent[0], said("ours", "")])), 1)
         gone = case.format("// ONLY JETBRAINS: a.kt:3:1: BAD\n")
         self.assertEqual(len(self.problems(gone, [theirs, said("ours", same)])), 1)
 
     def test_known_bug_must_still_be_there(self):
-        case = "// KNOWN BUG: why\n// FILE: lib/a.kt\nval a = 1\n// FILE: Main.kt\nfun main() {}\n"
+        case = "// KNOWN BUG: VerifyError\n// FILE: lib/a.kt\nval a = 1\n// FILE: Main.kt\nfun main() {}\n"
         fine, broken = (True, "exit 0\n"), (True, "exit 1\nVerifyError")
-        for ours, theirs, wrong in ((fine, broken, 0), (fine, fine, 1), (broken, broken, 1)):
+        other, refused = (True, "exit 1\nNoSuchMethodError"), (False, "VerifyError")
+        for ours, theirs, wrong in ((fine, broken, 0), (fine, fine, 1), (broken, broken, 1), (fine, other, 1), (fine, refused, 1)):
             found = [(("jetbrains", "jetbrains"), *fine), (("ours", "jetbrains"), *theirs), (("ours", "ours"), *ours)]
             self.assertEqual(len(self.problems(case, found)), wrong)
 

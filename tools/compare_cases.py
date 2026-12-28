@@ -6,14 +6,14 @@ A file is one case, or several if lines `// CASE: name` divide it. Each starts w
 Main uses. Every mix of compilers has to work then. Those under `hidden/` form one that only the library uses, and
 its classes aren't there when Main compiles, only when it runs. The same goes for the library's own package `hidden`.
 Those under `root/` are only there for options that name $SRC/root.
-The program is the `main` in Main.kt. Its classes from ours have to have line numbers, and no loop may start with
-values on the stack. Header lines, which may be anywhere, say
+The program is the `main` in Main.kt. The classes that ours writes have to have line numbers, and no loop in them may
+start with values on the stack. Header lines, which may be anywhere, say
   // PLUGIN: serialization    also compose, metro or parcelize, on both sides
   // LIBRARY: friend          Main is the library's test module, which sees its internals
   // REJECT: text             both must refuse Main with errors on the same lines, and our output must contain the text,
                               or each of several
   // OTHER LINES: reason      with REJECT, why ours are on other lines
-  // KNOWN BUG: reason        why JetBrains' Main, which must fail, doesn't work with our library
+  // KNOWN BUG: text          JetBrains' Main compiles with our library and then fails with this text, for now
   // UNSUPPORTED: text        the same text for ours alone, where JetBrains' compiler accepts Main or breaks
   // MESSAGES: options        with these options, if any, both must print the same errors and
                               warnings for Main, which doesn't run. $SRC is the sources' directory
@@ -762,7 +762,16 @@ class CaseRuntime:
         return run("java", "-Xverify:all", "-cp", full_cp, main_class)
 
 
-def compile_module(who, binary, plugin, sources, classpath, out, runtime=None, src_root=None, friend=None, extra=()):
+def compile_module(who, binary, plugin, sources, classpath, out, **options):
+    """Compile a module, and refuse classes of ours with wrong lines or loops."""
+    code, text = _compile_module(who, binary, plugin, sources, classpath, out, **options)
+    if code == 0 and who == OURS:
+        if wrong := [p for file in sorted(Path(out).rglob("*.class")) for p in class_problems(file.read_bytes())]:
+            return 1, "\n".join(["wrong classes", *wrong])
+    return code, text
+
+
+def _compile_module(who, binary, plugin, sources, classpath, out, runtime=None, src_root=None, friend=None, extra=()):
     if all(s.suffix == ".java" for s in sources):
         out.mkdir(exist_ok=True)
         return runtime.compile_java(sources, classpath, out) if runtime is not None else run("javac", "-proc:none", "-cp", classpath, "-d", out, *sources)
@@ -854,9 +863,6 @@ def outcomes(case, text, binary, ours_only, runtime=None):
                 extra=[*flags("MESSAGES", "NAMES", "OPTIONS"), *(["-Xrender-internal-diagnostic-names"] if "NAMES" in options else [])],
             )
             if code == 0 and not {"REJECT", "UNSUPPORTED", "MESSAGES", "NAMES"} & options.keys():
-                if b == OURS and (wrong := [p for file in sorted(out.rglob("*.class")) for p in class_problems(file.read_bytes())]):
-                    yield (a, b), True, "\n".join(["wrong classes", *wrong])
-                    continue
                 start = next(out.rglob("MainKt.class")).relative_to(out).with_suffix("")
                 main_class = ".".join(start.parts)
                 full_cp = f"{out}{os.pathsep}{classpath}{os.pathsep}{root / f'hidden-{a}'}"
@@ -899,14 +905,14 @@ def check(case, text, binary, ours_only, runtime=None):
     """Return a list of differences from JetBrains."""
     options = read(text)[0]
     expected = options.get("REJECT", options.get("UNSUPPORTED"))
-    problems, reference, lines = [], None, None
+    problems, reference, accepted, lines = [], None, None, None
     for who, compiled, text in outcomes(case, text, binary, ours_only, runtime=runtime):
         label = " then ".join(w for w in who if w)
         if len(who) == 1:
             problems.append(f"{label}: the library did not compile\n{text}")
         elif "KNOWN BUG" in options and who == (OURS, JETBRAINS):
-            if compiled and text.startswith("exit 0\n"):
-                problems.append(f"{label}: works, so the case needs no KNOWN BUG")
+            if not compiled or text.startswith("exit 0\n") or options["KNOWN BUG"] not in text:
+                problems.append(f"{label}: doesn't fail with {options['KNOWN BUG']}\n{text}")
         elif "UNSUPPORTED" in options and who[-1] == JETBRAINS:
             if error_lines(JETBRAINS, text):
                 problems.append(f"{label}: refuses this too, so the case needs REJECT\n{text}")
@@ -931,11 +937,13 @@ def check(case, text, binary, ours_only, runtime=None):
         elif {"MESSAGES", "NAMES"} & options.keys():
             found = message_names(text) if "NAMES" in options else messages(text)
             if who[-1] == JETBRAINS:
-                reference = found
-                if not found:
+                reference, accepted = found, compiled
+                if not (found or compiled and "NAMES" in options):
                     problems.append(f"{label}: printed no message\n{text}")
                 if "NAMES" in options:
                     reference = known(reference, options)
+            elif not ours_only and compiled != accepted:
+                problems.append(f"{label}: {'compiled' if compiled else 'did not compile'}, unlike {JETBRAINS}\n{text}")
             elif not ours_only and found != reference:
                 problems.append("\n".join([f"{label}: the messages differ", *difflib.unified_diff(reference, found, JETBRAINS, OURS, lineterm="", n=0)]))
         elif not compiled:

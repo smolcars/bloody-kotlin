@@ -1,3 +1,4 @@
+// LIBRARY OPTIONS: -jvm-default=disable
 // FILE: lib/WaitInline.kt
 package lib
 import kotlin.coroutines.*

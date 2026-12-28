@@ -356,8 +356,9 @@ def class_problems(data):
             if smap and line > smap.own_lines and not smap.covers(line):
                 problems.append(f"{name}: line {line} isn't in the source map")
         # Classes copied from the standard library for inlined calls keep its code. As kotlinc's, a static initializer that only
-        # creates $$delegatedProperties has no lines, nor do wrappers for Java's interfaces and Compose's holders of lambdas.
-        if not (lines or method.access & (SYNTHETIC | BRIDGE) or "$$inlined$" in of.name or "$sam$" in of.name or "ComposableSingletons$" in of.name or method.name == "<clinit>"):
+        # creates $$delegatedProperties has no lines, nor do wrappers for Java's interfaces and the getters of Compose's lambdas.
+        holder = "ComposableSingletons$" in of.name and (method.name == "<init>" or method.name.startswith("getLambda$"))
+        if not (lines or method.access & (SYNTHETIC | BRIDGE) or "$$inlined$" in of.name or "$sam$" in of.name or holder or method.name == "<clinit>"):
             problems.append(f"{name} has no line numbers")
         stacks = code.stacks()
         # HotSpot only compiles a loop while it runs if the stack is empty where it starts.

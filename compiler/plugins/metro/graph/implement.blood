@@ -1,0 +1,243 @@
+/// The members that a graph's class implements, and what is written into the program.
+namespace plugins.metro.graph
+
+/// Implements the abstract members of the graph.
+fn Planner.implement(mut p: Planner, g: GraphId) fails { Stop } {
+    for member in p.graphs[g.at].accessors.clone() { let _ = try p.implement_member(g, member, false) }
+    for member in p.graphs[g.at].optional_accessors.clone() { let _ = try p.implement_member(g, member, true) }
+    p.write_lifecycle(g)
+    if p.graphs[g.at].has_failed { fail Stop {} }
+}
+
+/// A property or function that returns a binding, a function that injects the members of its
+/// parameter, or one that creates a graph that extends this one.
+priv fn Planner.implement_member(mut p: Planner, g: GraphId, member: Member, is_optional: bool) fails { Stop } {
+    let is_unit = p.facts.is_unit(member.ty)
+    if member.params.len() == 1 && is_unit && !member.is_property && member.receiver.is_none() { return p.implement_injector(g, member)? }
+    if !member.params.is_empty() {
+        if member.receiver.is_none() && p.facts.class_of(member.ty) is .Some(class) && plugins.metro.has_role(p.facts.outline(class)?.annotations, .GraphExtension) {
+            return p.implement_creator(g, member, class)?
+        }
+        fail p.error(g, if is_unit { "inject functions must have exactly one parameter." } else { "inject functions must not return anything other than Unit." })
+    }
+    if is_unit { fail p.error(g, "graph accessor members must have a return type and cannot be Unit.") }
+    // The receiver of an extension plays no part, as with Metro.
+    let receiver = if member.receiver is .Some(own) {
+        let .Some(source) = p.facts.source(own.ty) else { fail p.unsupported(g, "kc can't name the receiver type ${p.facts.shown(own.ty)} of graph member ${member.name}") }
+        "$source."
+    } else { "" }
+    if member.is_mutable { fail p.error(g, "graph accessor ${member.name} must be a val") }
+    let request = p.request(member.ty, plugins.metro.qualifier_key(member.annotations))?
+    let ty = p.facts.source(member.ty)
+    if request.key is .None || ty is .None { fail p.unsupported(g, "kc can't name the type ${p.facts.shown(member.ty)} of graph member ${member.name}") }
+    request.name = member.name.clone()
+    request.is_optional = is_optional
+    let .Some(value) = p.value(g, request, "${member.owner_shown}.${member.name}")? else { return }
+    let name = "$receiver${quoted(member.name)}"
+    p.graphs[g.at].overrides.push(if member.is_property { "override val $name: ${ty ?? ""} get() = $value" } else { "override fun $name(): ${ty ?? ""} = $value" })
+}
+
+priv fn Planner.implement_injector(mut p: Planner, g: GraphId, member: Member) fails { Stop } {
+    let param = member.params[0]
+    let source = p.facts.source(param.ty)
+    if source is .None || p.facts.class_of(param.ty) is .None { fail p.unsupported(g, "kc can't inject the members of ${p.facts.shown(param.ty)}") }
+    p.plan.named.push(param.ty)
+    // The parameter keeps its name, as another one in an override gets a warning.
+    let target = quoted(param.name)
+    let statements = p.inject_members(g, param.ty, target, member.name, 0)?
+    p.graphs[g.at].overrides.push("override fun ${quoted(member.name)}($target: ${source ?? ""}) {\n${std.text.join(statements, "\n")}\n}")
+}
+
+/// Implements the function of the factory of a graph that extends this one, if it contributes to
+/// this graph.
+priv fn Planner.implement_creator(mut p: Planner, g: GraphId, member: Member, class: ClassId) fails { Stop } {
+    let .Some(child) = p.extension(g, class)? else { fail Stop {} }
+    let is_factory = if p.graphs[child.at].create.clone() is .Some(create) && p.graphs[child.at].factory is .Some(factory) {
+        (member.owner == factory || p.facts.is_subclass(member.owner, factory)?) && p.facts.is_same_member(member, create)
+    } else { false }
+    if !is_factory { fail p.error(g, "ad-hoc graph extension factories are not supported in Metro. Use `@GraphExtension.Factory` instead.") }
+    let (params, arguments) = p.passed_on(member)
+    p.graphs[g.at].overrides.push("override fun ${quoted(member.name)}($params): ${p.facts.written(member.ty)} = ${p.graphs[child.at].written}($arguments)")
+}
+
+/// The parameters of a function that overrides another, and the arguments that pass them on.
+fn Planner.passed_on(p: Planner, member: Member) -> (str, str) {
+    let params = ["${quoted(param.name)}: ${p.facts.written(param.ty)}" for param in member.params]
+    let arguments = [quoted(param.name) for param in member.params]
+    (std.text.join(params, ", "), std.text.join(arguments, ", "))
+}
+
+/// Implements an abstract member that binds what it gets as the type that it returns.
+fn Planner.implement_alias(mut p: Planner, g: GraphId, member: Member) fails { Stop } {
+    let .Some(from) = aliased(member) else { fail p.error(g, "@Binds ${member.name} must have one parameter or a receiver") }
+    let returned = p.facts.source(member.ty)
+    let given = p.facts.source(from.ty)
+    let declared = member.written_type_params.clone()
+    if returned is .None || given is .None || declared is .None { fail p.unsupported(g, "kc can't implement @Binds ${member.name}") }
+    let params = declared ?? ""
+    let from_type = given ?? ""
+    let ty = returned ?? ""
+    let name = quoted(member.name)
+    p.graphs[g.at].overrides.push(if member.is_property {
+        "override val $params$from_type.$name: $ty get() = this"
+    } else if member.receiver.is_some() {
+        "override fun $params$from_type.$name(): $ty = this"
+    } else {
+        "override fun $params$name(${quoted(from.name)}: $from_type): $ty = ${quoted(from.name)}"
+    })
+}
+
+/// Writes what the class does when it starts and when it is closed, as Metro does. An
+/// extension of a closeable graph first checks that that one is open. When its properties have
+/// their values, a graph calls its `@OnGraphInit` functions, and then a closeable extension
+/// registers with the closeable graph that it extends, which closes it first. `close` only
+/// acts once: it closes the extensions and calls the `@OnGraphClose` functions. Each can fail
+/// without stopping the others, and then the first failure is thrown.
+priv fn Planner.write_lifecycle(mut p: Planner, g: GraphId) {
+    let is_closeable = p.graphs[g.at].is_closeable
+    let above = if p.parent(g) is .Some(parent) && p.graphs[parent.at].is_closeable { p.name(parent, "L", 0) } else { "" }
+    let state = p.name(g, "L", 0)
+    let starts = p.callbacks(g, p.graphs[g.at].on_init.clone()) catch { Stop { .. } => [] }
+    if is_closeable && above != "" { starts.push("$above.addCloseableChild(this, $state)") }
+    let parts: Vec<str> = []
+    if above != "" { parts.push("init { $above.checkOpen() }") }
+    if is_closeable {
+        let close = "private val $state: dev.zacsweers.metro.internal.GraphLifecycleState = dev.zacsweers.metro.internal.GraphLifecycleState()\n"
+        close.push("override fun close() {\nif ($state.markClosed()) {\n")
+        if above != "" { close.push("try {\n") }
+        close.push("$state.closeChildren()\n")
+        let calls = p.callbacks(g, p.graphs[g.at].on_close.clone()) catch { Stop { .. } => [] }
+        for call in calls {
+            close.push("try { $call } catch (`$$e`: kotlin.Throwable) { $state.recordCloseFailure(`$$e`) }\n")
+        }
+        if above != "" { close.push("} finally { $above.removeChild($state) }\n") }
+        close.push("$state.throwCloseFailure()\n}\n}")
+        parts.push(close)
+    }
+    for field in p.graphs[g.at].fields { parts.push(field.clone()) }
+    p.graphs[g.at].fields = parts
+    // After the properties, which the functions can use.
+    if !starts.is_empty() { p.graphs[g.at].starts = "init {\n${std.text.join(starts, "\n")}\n}\n" }
+}
+
+/// The calls of functions of the graph, with what they need.
+priv fn Planner.callbacks(mut p: Planner, g: GraphId, members: [Member]) -> Vec<str> fails { Stop } {
+    let calls: Vec<str> = []
+    let missing = p.facts.missing
+    for member in members {
+        let requests: Vec<Request> = []
+        let values: Vec<Option<str>> = []
+        for param in member.params {
+            let .Some(request) = p.request_param(param)? else {
+                fail p.unsupported(g, "kc can't name the type ${param.shown} of ${member.name}'s parameter ${param.name}")
+            }
+            let value: Vec<Option<str>> = p.values(g, [request.clone()], "${member.owner_shown}.${member.name}") catch { Stop { .. } => {
+                p.facts.go_on(missing)?
+                [Option.None]
+            } }
+            values.push(value[0].clone())
+            requests.push(request)
+        }
+        calls.push("${quoted(member.name)}(${arguments([request.name.clone() for request in requests], values, member.is_kotlin)})")
+    }
+    p.facts.need_all(missing)?
+    calls
+}
+
+/// The graph's class. `head` is its declaration up to the name.
+fn Planner.class_source(p: Planner, g: GraphId, head: str) -> str {
+    let graph = p.graphs[g.at]
+    let supers: Vec<str> = ["${graph.source}${if graph.is_interface { "" } else { "()" }}"]
+    for s in graph.supers { supers.push(s.clone()) }
+    let source = "$head(${std.text.join(graph.params, ", ")}) : ${std.text.join(supers, ", ")} {\n"
+    for part in graph.fields { source.push("$part\n") }
+    for part in graph.overrides { source.push("$part\n") }
+    source.push("${graph.starts}}\n")
+    source
+}
+
+/// Adds the class `Impl` to the graph, and what creates one: to the companion object, and
+/// to a companion block, if the options ask for that.
+fn Planner.write(mut p: Planner, g: GraphId) fails { Stop } {
+    let creators = p.facts.options.creators
+    let graph = p.graphs[g.at].clone()
+    let companion = p.facts.class(graph.class)?.companion
+    let companion_is_graph = if companion is .Some(object) { p.facts.is_subclass(object, graph.class)? } else { false }
+    let creates = "operator fun invoke(): ${graph.source} = ${graph.source}.Impl()"
+    let companion_super = ""
+    let extends_factory = false
+    let block = creates.clone()
+    if graph.create is .Some(create) && graph.factory is .Some(id) {
+        let factory = p.facts.class(id)?
+        let name = factory.outline.source.clone()
+        let (params, arguments) = p.passed_on(create)
+        let implements = "override fun ${quoted(create.name)}($params): ${p.facts.written(create.ty)} = ${graph.source}.Impl($arguments)"
+        let in_companion = creators.has_companion() && factory.is_interface && !companion_is_graph
+        creates = "fun factory(): $name = $name.Impl"
+        if in_companion {
+            companion_super = name.clone()
+            creates = implements
+        } else {
+            // Without a companion, for an abstract class, and for a graph whose companion is
+            // the graph itself, whose delegation can call it before the companion exists.
+            let base = if factory.is_interface { "" } else { "()" }
+            p.plan.members.push((factory.outline.name.clone(), "object Impl : $name$base {\n$implements\n}"))
+        }
+        block = if !creators.has_block() { "" } else if factory.is_interface { p.copied_creator(graph, create, if in_companion { "${graph.source}.Companion" } else { "$name.Impl" })? } else { "fun factory(): $name = $name.Impl" }
+        extends_factory = in_companion
+    }
+    p.plan.members.push((graph.name.clone(), p.class_source(g, "class Impl internal constructor")))
+    if creators.has_block() { p.plan.members.push((graph.name.clone(), "companion {\n$block\n}\n")) }
+    if !creators.has_companion() { return }
+    if companion is .Some(object) {
+        let name = p.facts.outline(object)?.name
+        p.plan.members.push((name.clone(), creates))
+        if extends_factory { p.plan.supers.push((name, companion_super)) }
+    } else {
+        let extends = if extends_factory { " : $companion_super" } else { "" }
+        p.plan.members.push((graph.name.clone(), "companion object$extends {\n$creates\n}\n"))
+    }
+}
+
+/// The function of a graph's factory as a static one. `on` is the object that has the factory's
+/// function, to which its default values belong.
+priv fn Planner.copied_creator(mut p: Planner, graph: Graph, create: Member, on: str) -> str fails { Stop } {
+    let creator = p.facts.creator(graph.class, create)?
+    let (_, arguments) = p.passed_on(create)
+    let params: Vec<str> = []
+    let owners: Vec<str> = []
+    for i in 0..create.params.len() {
+        let owner = creator.default_owners[i].clone() ?? ""
+        let value = if owner == "" { "" } else { " = kotlin.with($on) { `$$metroDefault$$` }" }
+        params.push("${quoted(create.params[i].name)}: ${p.facts.written(create.params[i].ty)}$value")
+        owners.push(owner)
+    }
+    if owners.any({ owner => owner != "" }) { p.plan.default_owners = .Some(owners) }
+    "${creator.modifiers}fun ${quoted(create.name)}(${std.text.join(params, ", ")}): ${p.facts.written(create.ty)} = ${graph.source}.Impl($arguments)"
+}
+
+/// Writes the file with the class of a dynamic graph, and with its factory if the call creates one.
+fn Planner.plan_dynamic(mut p: Planner, g: GraphId, dynamic: Dynamic) fails { Stop } {
+    let graph = p.graphs[g.at].clone()
+    if dynamic.factory is .Some(factory) {
+        if graph.factory != .Some(factory) { fail p.error(g, "${p.facts.outline(factory)?.shown} is not the factory of graph ${graph.shown}") }
+    } else if graph.create is .Some(create) && !create.params.is_empty() {
+        fail p.error(g, "graph ${graph.shown} has a factory: call createDynamicGraphFactory")
+    }
+    p.implement(g)?
+    if dynamic.factory is .Some(id) && graph.create is .Some(create) {
+        let factory = p.facts.class(id)?
+        let fields: Vec<str> = []
+        let passed: Vec<str> = []
+        for i in 0..dynamic.containers.len() {
+            fields.push("private val `$$d$i`: ${p.facts.outline(dynamic.containers[i])?.source}")
+            passed.push("`$$d$i`")
+        }
+        let (params, arguments) = p.passed_on(create)
+        if arguments != "" { passed.push(arguments) }
+        let base = if factory.is_interface { "" } else { "()" }
+        p.graphs[g.at].fields.push("class Factory(${std.text.join(fields, ", ")}) : ${factory.outline.source}$base {\noverride fun ${quoted(create.name)}($params): ${p.facts.written(create.ty)} = ${dynamic.name}(${std.text.join(passed, ", ")})\n}")
+    }
+    let package = if dynamic.package == "" { "" } else { "package ${dynamic.package}\n\n" }
+    p.plan.file = "$package${p.class_source(g, "internal class ${dynamic.name}")}"
+}

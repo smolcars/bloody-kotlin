@@ -1,0 +1,282 @@
+/// Which local variables code assigns. All of this looks at names only: a local that is declared in the code hides those of its name after it.
+namespace check
+
+/// Calls `f` as `syntax.Inspect` does, for the members of objects too.
+pub fn inspect(node: syntax.Node, f: (syntax.Node) -> bool) needs { arena.Memory } { syntax.Inspect(node, { n => inspect_node(n, f) }) }
+
+priv fn inspect_node(n: syntax.Node, f: (syntax.Node) -> bool) -> bool needs { arena.Memory } {
+    if !f(n) { return false }
+    let .ObjectExpr(object) = syntax.node(n) else { return true }
+    for i in 0..object.Decl().Members().len() {
+        match syntax.node(object.Decl().Members().at(i)) {
+            .FunDecl(d) => inspect_function(d, f)
+            .PropDecl(d) => {
+                if !d.Init().is_nil() { check.inspect(d.Init(), f) }
+                if !d.Getter().is_nil() { inspect_function(d.Getter(), f) }
+            }
+            .InitBlock(d) => check.inspect(d.Body().as_node(), f)
+            _ => {}
+        }
+    }
+    true
+}
+
+priv fn inspect_function(d: syntax.FunDeclPtr, f: (syntax.Node) -> bool) needs { arena.Memory } {
+    check.inspect(d.Body().as_node(), f)
+    if !d.ExprBody().is_nil() { check.inspect(d.ExprBody(), f) }
+}
+
+/// Calls `see` for the nodes in `node` where `name` means what it does around it.
+priv fn inspect_uses(node: syntax.Node, name: arena.Bytes, see: (syntax.Node) -> bool) needs { arena.Memory } { check.inspect(node, { n => inspect_use(n, node, name, see) }) }
+
+priv fn inspect_use(n: syntax.Node, root: syntax.Node, name: arena.Bytes, see: (syntax.Node) -> bool) -> bool needs { arena.Memory } {
+    if syntax.node(n) is .Block(block) && !block.is_nil() && n != root {
+        for i in 0..block.Stmts().len() {
+            inspect_uses(block.Stmts().at(i), name, see)
+            if has_name(declared_names(block.Stmts().at(i)), name) { break }
+        }
+        return false
+    }
+    see(n)
+}
+
+/// The local variables that a statement declares
+fn declared_names(statement: syntax.Node) -> arena.Row<arena.Bytes> needs { arena.Memory } {
+    match syntax.node(statement) {
+        .VarStmt(variable) => arena.Row.of([variable.Name()])
+        .Destructure(d) => d.Names()
+        _ => arena.Row<arena.Bytes> {}
+    }
+}
+
+fn has_name(names: arena.Row<arena.Bytes>, name: arena.Bytes) -> bool needs { arena.Memory } { names.any_match({ other => other.eq(name) }) }
+
+/// The name that `node` assigns, if it's an assignment or an increment of one
+fn assigned_name(node: syntax.Node) -> Option<arena.Bytes> needs { arena.Memory } {
+    let target = match syntax.node(node) {
+        .Assign(assignment) => assignment.Target()
+        .Unary(unary) => { if unary.Op() == syntax.INC || unary.Op() == syntax.DEC { unary.X() } else { return .None } }
+        _ => { return .None }
+    }
+    if syntax.node(target) is .Ident(id) { .Some(id.Name()) } else { .None }
+}
+
+/// The names that `node` assigns, also in code nested in it.
+pub fn assignedNames(node: syntax.Node) -> arena.Table<arena.Bytes, bool> needs { arena.Memory } {
+    let names = arena.Table.new<arena.Bytes, bool>()
+    check.inspect(node, { n => add_assigned_names(n, names) })
+    names
+}
+
+priv fn add_assigned_names(n: syntax.Node, names: arena.Table<arena.Bytes, bool>) -> bool needs { arena.Memory } {
+    if syntax.node(n) is .Block(block) && !block.is_nil() {
+        let hidden = arena.Row<arena.Bytes> {}
+        for i in 0..block.Stmts().len() {
+            let assigned = check.assignedNames(block.Stmts().at(i)).keys()
+            for j in 0..assigned.len() { if !has_name(hidden, assigned.at(j)) { names.set(assigned.at(j), true) } }
+            hidden.push_all(declared_names(block.Stmts().at(i)))
+        }
+        return false
+    }
+    if assigned_name(n) is .Some(name) { names.set(name, true) }
+    true
+}
+
+/// The assignments of the local `name` in `node`: a lambda, a local function, a class or a loop. Not `x++`, as in K2.
+fn CheckerPtr.assignments_in(c: check.CheckerPtr, node: syntax.Node, name: arena.Bytes) -> arena.Row<syntax.AssignPtr> needs { arena.Memory } {
+    let key = check.FrameName { node: node, name: name }
+    if c.frameMemo().is_nil() { c.set_frameMemo(arena.Table.new<check.FrameName, arena.Row<syntax.AssignPtr>>()) }
+    if c.frameMemo().find(key) is .Some(known) { return known }
+    let found = arena.Row<syntax.AssignPtr> {}
+    inspect_uses(node, name, { n =>
+        if syntax.node(n) is .Assign(assignment) && is_name(assignment.Target(), name) { found.push(assignment) }
+        true
+    })
+    c.frameMemo().set(key, found)
+    found
+}
+
+priv fn is_name(x: syntax.Node, name: arena.Bytes) -> bool needs { arena.Memory } { if syntax.node(x) is .Ident(id) { id.Name().eq(name) } else { false } }
+
+/// The code of a lambda, a local function or an object: `frame` is the lambda, or one that stands for the others.
+priv fn is_code_of(n: syntax.Node, frame: syntax.LambdaPtr) -> bool needs { arena.Memory } {
+    match syntax.node(n) {
+        .Lambda(lambda) => lambda == frame
+        .LocalFun(function) => function.Frame() == frame
+        .ObjectExpr(object) => syntax.Pos.same(object.Decl().P(), frame.P())
+        _ => false
+    }
+}
+
+priv fn has_code_of(node: syntax.Node, frame: syntax.LambdaPtr) -> bool needs { arena.Memory } {
+    let is_found = false
+    check.inspect(node, { n =>
+        is_found = is_found || is_code_of(n, frame)
+        !is_found
+    })
+    is_found
+}
+
+/// How the code in a node runs compared with that of a frame
+@derive(Copy, Eq)
+priv enum RunsBeside {
+    /// It's the frame's.
+    Itself
+    /// It's nested code or a loop around the frame: any of it may run while the frame does.
+    Anytime
+    /// Only what comes after the frame may.
+    InOrder
+}
+
+priv fn runs_beside(n: syntax.Node, frame: syntax.LambdaPtr) -> RunsBeside needs { arena.Memory } {
+    match syntax.node(n) {
+        .Lambda(_) | .LocalFun(_) | .ObjectExpr(_) => { if is_code_of(n, frame) { .Itself } else { .Anytime } }
+        .While(_) | .For(_) => { if has_code_of(n, frame) { .Anytime } else { .InOrder } }
+        _ => .InOrder
+    }
+}
+
+priv fn is_after(p: syntax.Pos, frame: syntax.LambdaPtr) -> bool needs { arena.Memory } { check.posBefore(frame.P(), p) }
+
+/// The assignments of the local `v` in `statements` that may run while `frame` does. Not `x++`, as in K2.
+fn CheckerPtr.assignments_beside(c: check.CheckerPtr, statements: arena.Row<syntax.Node>, v: types.VarSymPtr, frame: syntax.LambdaPtr) -> arena.Row<syntax.AssignPtr> needs { arena.Memory } {
+    let key = check.VarFrame { v: v, frame: frame }
+    if c.outsideMemo().is_nil() { c.set_outsideMemo(arena.Table.new<check.VarFrame, arena.Row<syntax.AssignPtr>>()) }
+    if c.outsideMemo().find(key) is .Some(known) { return known }
+    let found = arena.Row<syntax.AssignPtr> {}
+    for i in 0..statements.len() {
+        inspect_uses(statements.at(i), v.Name(), { n =>
+            let runs = runs_beside(n, frame)
+            if runs == .Anytime { found.push_all(c.assignments_in(n, v.Name())) }
+            if syntax.node(n) is .Assign(assignment) && is_name(assignment.Target(), v.Name()) && is_after(assignment.P(), frame) { found.push(assignment) }
+            runs == .InOrder
+        })
+    }
+    c.outsideMemo().set(key, found)
+    found
+}
+
+/// Whether `statements` assign the local `name` where it may run while `frame` does, also with `x++`.
+fn is_assigned_beside(statements: arena.Row<syntax.Node>, name: arena.Bytes, frame: syntax.LambdaPtr) -> bool needs { arena.Memory } {
+    let is_found = false
+    for i in 0..statements.len() {
+        if is_found { break }
+        inspect_uses(statements.at(i), name, { n =>
+            if is_found { return false }
+            let runs = runs_beside(n, frame)
+            if runs == .Anytime { is_found = check.assignedNames(n).get(name) }
+            match syntax.node(n) {
+                .Assign(assignment) => if is_name(assignment.Target(), name) { is_found = is_after(assignment.P(), frame) }
+                .Unary(change) => if (change.Op() is syntax.INC | syntax.DEC) && is_name(change.X(), name) { is_found = is_after(change.P(), frame) }
+                _ => {}
+            }
+            runs == .InOrder && !is_found
+        })
+    }
+    is_found
+}
+
+/// Whether `node` assigns `null` to the local `name`, also in code nested in it.
+fn assigns_null(node: syntax.Node, name: arena.Bytes) -> bool needs { arena.Memory } {
+    let is_found = false
+    inspect_uses(node, name, { n =>
+        if syntax.node(n) is .Assign(assignment) && assignment.Op() == syntax.ASSIGN && is_name(assignment.Target(), name) {
+            is_found = is_found || syntax.node(assignment.Value()) is .NullLit(_)
+        }
+        !is_found
+    })
+    is_found
+}
+
+/// The same for the code of a function, also its default values.
+fn function_assigns_null(d: syntax.FunDeclPtr, name: arena.Bytes) -> bool needs { arena.Memory } {
+    for i in 0..d.Params().len() { if assigns_null(d.Params().at(i).Default(), name) { return true } }
+    assigns_null(d.Body().as_node(), name) || assigns_null(d.ExprBody(), name)
+}
+
+/// The names that `node` assigns, without itself. For blocks and statements nested in each other, each is only looked at once.
+pub fn CheckerPtr.assigns(c: check.CheckerPtr, node: syntax.Node) -> arena.Row<arena.Bytes> needs { arena.Memory } {
+    if c.assignsMemo().find(node) is .Some(known) { return known }
+    let names = arena.Row<arena.Bytes> {}
+    if syntax.node(node) is .Block(block) && !block.is_nil() {
+        let hidden = arena.Row<arena.Bytes> {}
+        for i in 0..block.Stmts().len() {
+            let statement = block.Stmts().at(i)
+            if assigned_name(statement) is .Some(name) && !has_name(hidden, name) { add_assigned_name(mut names, name) }
+            let nested = c.assigns(statement)
+            for j in 0..nested.len() { if !has_name(hidden, nested.at(j)) { add_assigned_name(mut names, nested.at(j)) } }
+            hidden.push_all(declared_names(statement))
+        }
+    } else {
+        syntax.Inspect(node, { n => n == node || c.add_nested_assigns(n, mut names) })
+    }
+    c.assignsMemo().set(node, names)
+    names
+}
+
+priv fn CheckerPtr.add_nested_assigns(c: check.CheckerPtr, n: syntax.Node, mut names: arena.Row<arena.Bytes>) -> bool needs { arena.Memory } {
+    let nested = match syntax.node(n) {
+        .Block(_) | .If(_) | .When(_) | .While(_) | .For(_) | .Try(_) | .Lambda(_) => c.assigns(n)
+        .ObjectExpr(_) => check.assignedNames(n).keys()
+        _ => {
+            if assigned_name(n) is .Some(name) { add_assigned_name(mut names, name) }
+            return true
+        }
+    }
+    for i in 0..nested.len() { add_assigned_name(mut names, nested.at(i)) }
+    false
+}
+
+priv fn add_assigned_name(mut names: arena.Row<arena.Bytes>, name: arena.Bytes) needs { arena.Memory } { if !has_name(names, name) { names.push(name) } }
+
+/// Whether the local `name` is only assigned by `++`, `--` and, unless `is_strict`, `op=` in `nodes`, and not in nested code.
+pub fn onlyIncDec(name: arena.Bytes, nodes: arena.Row<syntax.Node>, is_strict: bool) -> bool needs { arena.Memory } {
+    let is_only = true
+    for i in 0..nodes.len() {
+        if nodes.at(i).is_nil() { continue }
+        check.inspect(nodes.at(i), { n =>
+            match syntax.node(n) {
+                .Lambda(_) | .ObjectExpr(_) | .LocalFun(_) | .LocalClass(_) => {
+                    is_only = is_only && !check.assignedNames(n).get(name)
+                    return false
+                }
+                .Assign(assignment) => { if (is_strict || assignment.Op() == syntax.ASSIGN) && is_name(assignment.Target(), name) { is_only = false } }
+                _ => {}
+            }
+            is_only
+        })
+    }
+    is_only
+}
+
+/// The names that only code in `node` that may run at any time assigns: a lambda that isn't called in place, a local function, or a class.
+pub fn escapingAssigns(node: syntax.Node) -> arena.Row<arena.Bytes> needs { arena.Memory } {
+    let direct = arena.Row<arena.Bytes> {}
+    let escaping = arena.Row<arena.Bytes> {}
+    sort_assigns(node, false, mut direct, mut escaping)
+    escaping.remove_matching({ name => has_name(direct, name) })
+}
+
+/// Sorts the names that `node` assigns. All are `escaping` in code that `may_run_anytime`.
+priv fn sort_assigns(node: syntax.Node, may_run_anytime: bool, mut direct: arena.Row<arena.Bytes>, mut escaping: arena.Row<arena.Bytes>) needs { arena.Memory } {
+    syntax.Inspect(node, { n => n == node || sort_assign(n, may_run_anytime, mut direct, mut escaping) })
+}
+
+priv fn sort_assign(n: syntax.Node, may_run_anytime: bool, mut direct: arena.Row<arena.Bytes>, mut escaping: arena.Row<arena.Bytes>) -> bool needs { arena.Memory } {
+    match syntax.node(n) {
+        .Lambda(lambda) => {
+            sort_assigns(lambda.Body().as_node(), may_run_anytime || !runs_during_call(lambda), mut direct, mut escaping)
+            return false
+        }
+        .LocalFun(_) | .LocalClass(_) | .ObjectExpr(_) => {
+            escaping.push_all(check.assignedNames(n).keys())
+            return false
+        }
+        _ => {}
+    }
+    if assigned_name(n) is .Some(name) { if may_run_anytime { escaping.push(name) } else { direct.push(name) } }
+    true
+}
+
+/// Whether a lambda runs where it's passed: it's inlined, and not for a crossinline parameter, or a contract says so.
+fn runs_during_call(lambda: syntax.LambdaPtr) -> bool needs { arena.Memory } { lambda.InPlace() || lambda.Inline() && !lambda.Crossinline() }

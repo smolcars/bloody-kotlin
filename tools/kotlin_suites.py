@@ -385,7 +385,7 @@ class Suite:
                 if not answer["code"] and any(d.severity == "error" for d in now):
                     return Compiled(False, [], found, ("crash", "an error, but no exit code"))
                 if answer["code"]:
-                    crash = re.search(r"^(?:panic|fatal error): (.*)|^.*runtime error: .*", answer["out"], re.MULTILINE)
+                    crash = re.search(r"^(?:kc: internal compiler error|fatal error): .*|^.*runtime error: .*", answer["out"], re.MULTILINE)
                     if crash:
                         return Compiled(False, [], found, ("crash", crash[0]))
                     if not any(d.severity == "error" for d in now):

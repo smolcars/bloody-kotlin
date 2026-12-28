@@ -1,0 +1,260 @@
+/// Reads the declaration of a graph: its factory, its members, its containers and what
+/// contributes to its scopes.
+namespace plugins.metro.graph
+
+priv const ON_INIT: str = "dev/zacsweers/metro/OnGraphInit"
+priv const ON_CLOSE: str = "dev/zacsweers/metro/OnGraphClose"
+
+/// A class that contributes, and which of its annotations says so.
+priv struct Contribution {
+    class: ClassId
+    outline: Outline
+    index: u64
+}
+
+/// The containers in the order in which they are read.
+priv struct Containers {
+    order: Vec<ClassId> = []
+}
+
+/// `dynamic` are the containers of a dynamic graph.
+fn Planner.set_up(mut p: Planner, g: GraphId, role: plugins.metro.Role, factory_role: plugins.metro.Role, factory_name: str, dynamic: [ClassId]) fails { Stop } {
+    let missing = p.facts.missing
+    let class = p.facts.class(p.graphs[g.at].class)?
+    let shown = class.outline.shown.clone()
+    let annotations = class.outline.annotations.clone()
+    let .Some(annotation) = plugins.metro.with_role(annotations, role) else { fail Stop {} }
+    if !class.type_params.is_empty() {
+        fail p.unsupported(g, "Metro graphs with type parameters are not supported, as Metro 1.6.0 doesn't compile them")
+    }
+    if !class.is_interface && !class.is_abstract { fail p.error(g, "$shown must be an interface or an abstract class") }
+    let supertypes = p.facts.supertypes(p.graphs[g.at].class)?
+    p.graphs[g.at].is_closeable = supertypes.any({ s => s.1 == "dev/zacsweers/metro/CloseableGraph" })
+    if supertypes.any({ s => s.1 == "dev/zacsweers/metro/SuspendCloseableGraph" }) {
+        fail p.unsupported(g, "kc doesn't support Metro graphs that are SuspendCloseableGraphs")
+    }
+    if p.facts.key(class.ty, "") is .Some(key) {
+        p.add(g, Binding { key, ty: class.ty, what: shown.clone(), make: .Value { source: "this" }, owner: g })?
+    }
+    let scopes: Vec<str> = []
+    let first = annotation.class_value("scope")
+    if first != "" && first != "kotlin/Nothing" { scopes.push(first) }
+    for scope in annotation.classes("additionalScopes") { scopes.push(scope.clone()) }
+    for scope in scopes { let _ = p.graphs[g.at].scopes.insert(plugins.metro.single_in(scope)) }
+    for key in plugins.metro.scope_keys(annotations) { let _ = p.graphs[g.at].scopes.insert(key.clone()) }
+    // Anvil's argument is `exclude`.
+    for argument in ["excludes", "exclude"] {
+        for excluded in annotation.classes(argument) { let _ = p.graphs[g.at].excluded.insert(excluded.clone()) }
+    }
+    p.read_factory(g, factory_role, factory_name)?
+    let containers = Containers {}
+    p.read_factory_params(g, mut containers)?
+    let given = annotation.classes("bindingContainers")
+    if annotation.class != "dev/zacsweers/metro/DependencyGraph" && annotation.class != "dev/zacsweers/metro/GraphExtension" {
+        // Another framework's, as Dagger's `@Component(modules = ...)`.
+        for module in annotation.classes("modules") { given.push(module.clone()) }
+    }
+    for container in p.facts.all_named(given)? { let _ = try p.add_container(g, mut containers, container, "") }
+    let supers = p.read_contributions(g, scopes, mut containers)?
+    for s in supers { let _ = try p.facts.class(s) }
+    for s in supers {
+        let of = p.facts.class(s)?
+        let source = p.facts.source(of.ty)
+        if source is .Some(name) && of.type_params.is_empty() {
+            p.graphs[g.at].supers.push(name)
+        } else {
+            fail p.unsupported(g, "kc can't implement contributed interface ${of.outline.shown} with type parameters, as Metro 1.6.0 doesn't compile them")
+        }
+    }
+    p.read_members(g, class, supers)?
+    let next = 0u64
+    while next < containers.order.len() {
+        let container = containers.order[next]
+        next += 1
+        let outline = p.facts.outline(container)?
+        if plugins.metro.with_role(outline.annotations, .BindingContainer) is .Some(a) {
+            let all = p.facts.all_named(a.classes("includes")) catch { Stop { .. } => [] }
+            for included in all { let _ = try p.add_container(g, mut containers, included, "") }
+        }
+        let _ = try p.bind_container(g, container)
+    }
+    p.bind_dynamic(g, dynamic)?
+    // What isn't bound yet would be looked for elsewhere.
+    p.facts.need_all(missing)?
+    if p.graphs[g.at].has_failed { fail Stop {} }
+}
+
+/// Finds the factory in the graph's class, and its function.
+priv fn Planner.read_factory(mut p: Planner, g: GraphId, role: plugins.metro.Role, name: str) fails { Stop } {
+    let nested = p.facts.nested(p.graphs[g.at].class)? ?? []
+    let outlines = p.facts.outlines(nested)?
+    let found: Option<ClassId> = .None
+    for i in 0..nested.len() { if plugins.metro.has_role(outlines[i].annotations, role) { found = .Some(nested[i]) } }
+    let .Some(factory) = found else { return }
+    let class = p.facts.class(factory)?
+    let only_one = "$name ${class.outline.shown} must have a single abstract function"
+    let create: Option<Member> = .None
+    for member in p.facts.members(class.ty)? {
+        if !member.is_abstract { continue }
+        if create is .Some(_) { fail p.error(g, only_one) }
+        create = .Some(member.clone())
+    }
+    let .Some(function) = create else { fail p.error(g, only_one) }
+    if function.is_property { fail p.error(g, only_one) }
+    if !class.is_interface && !class.is_abstract { fail p.error(g, "$name ${class.outline.shown} must be an interface or an abstract class") }
+    p.graphs[g.at].factory = .Some(factory)
+    p.graphs[g.at].create = .Some(function.clone())
+}
+
+/// The graph keeps what its factory gets.
+priv fn Planner.read_factory_params(mut p: Planner, g: GraphId, mut containers: Containers) fails { Stop } {
+    let .Some(create) = p.graphs[g.at].create.clone() else { return }
+    let missing = p.facts.missing
+    for i in 0..create.params.len() {
+        if (try p.read_factory_param(g, i, create.params[i], mut containers)).is_err() { p.facts.go_on(missing)? }
+    }
+    p.facts.need_all(missing)?
+}
+
+priv fn Planner.read_factory_param(mut p: Planner, g: GraphId, i: u64, param: Param, mut containers: Containers) fails { Stop } {
+    let field = p.name(g, "p", i)
+    p.plan.named.push(param.ty)
+    let .Some(source) = p.facts.source(param.ty) else {
+        fail p.unsupported(g, "kc can't name the type ${p.facts.shown(param.ty)} of a graph factory parameter")
+    }
+    p.graphs[g.at].params.push("private val $field: $source")
+    if plugins.metro.has_role(param.annotations, .Provides) {
+        let key = p.facts.key(param.ty, plugins.metro.qualifier_key(param.annotations)) ?? ""
+        p.add(g, Binding { key, ty: param.ty, what: "@Provides parameter ${param.name}", make: .Value { source: field }, owner: g })?
+    } else if plugins.metro.has_class(param.annotations, "dev/zacsweers/metro/Includes") {
+        let .Some(included) = p.facts.class_of(param.ty) else { fail p.unsupported(g, "kc can't include ${p.facts.shown(param.ty)} in a graph") }
+        let key = p.facts.key(param.ty, "") ?? ""
+        p.add(g, Binding { key, ty: param.ty, what: "@Includes parameter ${param.name}", make: .Value { source: field.clone() }, owner: g })?
+        if plugins.metro.has_role(p.facts.outline(included)?.annotations, .BindingContainer) {
+            p.add_container(g, mut containers, included, field)?
+            p.graphs[g.at].container_types.insert(included, param.ty)
+        } else {
+            p.include(g, param.ty, included, field)?
+        }
+    } else {
+        fail p.error(g, "graph factory parameters must be annotated @Provides or @Includes: ${param.name}")
+    }
+}
+
+/// `instance` has the container, if it isn't no text.
+priv fn Planner.add_container(mut p: Planner, g: GraphId, mut containers: Containers, class: ClassId, instance: str) fails { Stop } {
+    if containers.order.any({ known => known == class }) || p.graphs[g.at].excluded.contains(p.facts.outline(class)?.name) { return }
+    if instance != "" { p.graphs[g.at].instances.insert(class, instance.clone()) }
+    containers.order.push(class)
+}
+
+/// Binds what the members of an included graph or interface return.
+priv fn Planner.include(mut p: Planner, g: GraphId, ty: plugins.metro.TypeId, class: ClassId, field: str) fails { Stop } {
+    let shown = p.facts.outline(class)?.shown
+    for member in p.facts.members(ty)? {
+        if !member.params.is_empty() || member.receiver.is_some() || p.facts.is_unit(member.ty) || !member.is_abstract { continue }
+        let .Some(key) = p.facts.key(member.ty, plugins.metro.qualifier_key(member.annotations)) else { continue }
+        let source = "$field.${quoted(member.name)}${if member.is_property { "" } else { "()" }}"
+        p.add(g, Binding { key, ty: member.ty, what: "$shown.${member.name}", make: .Value { source }, owner: g })?
+    }
+}
+
+/// Binds what contributes to the scopes. Gives the interfaces that the graph implements for them.
+priv fn Planner.read_contributions(mut p: Planner, g: GraphId, scopes: [str], mut containers: Containers) -> Vec<ClassId> fails { Stop } {
+    let found: Vec<Contribution> = []
+    let replaced: Set<str> = Set.new()
+    for scope in scopes {
+        let classes = p.facts.contributors(scope)?
+        let outlines = p.facts.outlines(classes)?
+        for i in 0..classes.len() {
+            for index in 0..outlines[i].annotations.len() {
+                let a = outlines[i].annotations[index]
+                if !a.contributes() || a.class_value("scope") != scope { continue }
+                for other in a.classes("replaces") { let _ = replaced.insert(other.clone()) }
+                found.push(Contribution { class: classes[i], outline: outlines[i].clone(), index })
+            }
+        }
+    }
+    let supers: Vec<ClassId> = []
+    let missing = p.facts.missing
+    for c in found {
+        let origin = if plugins.metro.with_role(c.outline.annotations, .Origin) is .Some(a) { a.class_value("value") } else { "" }
+        if [c.outline.name.clone(), origin].any({ name => name != "" && (replaced.contains(name) || p.graphs[g.at].excluded.contains(name)) }) { continue }
+        if (try p.read_contribution(g, c, mut containers, mut supers)).is_err() { p.facts.go_on(missing)? }
+    }
+    p.facts.need_all(missing)?
+    supers
+}
+
+priv fn Planner.read_contribution(mut p: Planner, g: GraphId, c: Contribution, mut containers: Containers, mut supers: Vec<ClassId>) fails { Stop } {
+    if c.outline.annotations[c.index].class != "dev/zacsweers/metro/ContributesTo" {
+        p.bind_contribution(g, c.class, c.outline, c.index)?
+    } else if plugins.metro.has_role(c.outline.annotations, .BindingContainer) {
+        p.add_container(g, mut containers, c.class, "")?
+    } else if !supers.any({ s => s == c.class }) && !p.facts.is_subclass(p.graphs[g.at].class, c.class)? {
+        supers.push(c.class)
+    }
+}
+
+/// Reads the members of the graph and of the interfaces that it implements.
+priv fn Planner.read_members(mut p: Planner, g: GraphId, class: Class, supers: [ClassId]) fails { Stop } {
+    let types: Vec<plugins.metro.TypeId> = [class.ty]
+    for s in supers { types.push(p.facts.class(s)?.ty) }
+    for ty in types { let _ = try p.facts.members(ty) }
+    let seen: Vec<Member> = []
+    let has_callbacks = false
+    for ty in types {
+        for member in p.facts.members(ty)? {
+            if seen.any({ other => p.facts.is_same_member(member, other) }) { continue }
+            seen.push(member.clone())
+            if [ON_INIT, ON_CLOSE].any({ name => plugins.metro.has_class(member.annotations, name) }) {
+                has_callbacks = true
+                p.read_callback(g, member)
+            } else {
+                let _ = try p.read_member(g, class, member)
+            }
+        }
+    }
+    // Those of the graph's companion blocks.
+    for member in p.facts.declared(p.graphs[g.at].class, .None)? {
+        if member.is_static && plugins.metro.has_role(member.annotations, .Provides) { let _ = try p.bind_provider(g, member, class.outline.source) }
+    }
+    if has_callbacks && !p.graphs[g.at].is_closeable {
+        let _ = p.error(g, "'${class.outline.shown}' has lifecycle callbacks, so it must implement CloseableGraph or SuspendCloseableGraph.")
+    }
+}
+
+priv fn Planner.read_callback(mut p: Planner, g: GraphId, member: Member) {
+    if member.is_suspend {
+        let _ = p.error(g, "suspend provider support is disabled. Enable the `enable-suspend-providers` compiler option or set `metro.enableSuspendProviders` to true.")
+    } else if !p.facts.is_unit(member.ty) {
+        let _ = p.error(g, "lifecycle callbacks must return Unit.")
+    } else if plugins.metro.has_class(member.annotations, ON_INIT) {
+        p.graphs[g.at].on_init.push(member.clone())
+    } else {
+        p.graphs[g.at].on_close.push(member.clone())
+    }
+}
+
+priv fn Planner.read_member(mut p: Planner, g: GraphId, class: Class, member: Member) fails { Stop } {
+    if member.has_role(.OptionalBinding) {
+        if member.is_abstract { fail p.error(g, "@OptionalBinding accessors must have a default body.") }
+        if !class.is_interface && member.owner == p.graphs[g.at].class && !member.is_open { fail p.error(g, "@OptionalBinding accessors must be open or abstract.") }
+        p.graphs[g.at].optional_accessors.push(member.clone())
+    } else if p.graphs[g.at].is_closeable && member.is_abstract && member.name == "close" && !member.is_property && member.receiver.is_none() && member.params.is_empty() {
+        // The graph closes what it has.
+    } else if member.is_generic && (member.has_role(.Provides) || member.has_role(.Binds)) {
+        // Of a generic supertype, which Metro doesn't bind: a request finds no binding, as with Metro.
+        if member.is_abstract && member.has_role(.Binds) { p.implement_alias(g, member)? }
+    } else if member.has_role(.Provides) {
+        p.bind_provider(g, member, "this")?
+    } else if member.has_role(.Binds) {
+        p.bind_alias(g, member, true)?
+    } else if member.has_role(.Multibinds) {
+        let declared = try p.declare_multi(g, member)
+        if member.is_abstract { p.graphs[g.at].accessors.push(member.clone()) }
+        declared?
+    } else if member.is_abstract {
+        p.graphs[g.at].accessors.push(member.clone())
+    }
+}

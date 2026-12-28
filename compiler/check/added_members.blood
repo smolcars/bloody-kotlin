@@ -1,0 +1,139 @@
+/// Declares members that aren't in the source of their class: each calls a delegate's member, or a body in an interface's `DefaultImpls`.
+namespace check
+
+/// `t`, a type of the member `f`, as Kotlin declares it. In Kotlin's own types that are Java's, as `T` in `Comparable<T>`, it isn't
+/// one that may be null.
+priv fn declared_type(f: types.FunSymPtr, t: types.Type) -> types.Type needs { arena.Memory } {
+    let declared = t
+    if declared.is_platform && library.has_kotlin_class(f.Owner().Name().view()) {
+        declared.is_nullable = false
+        declared.is_platform = false
+    }
+    declared
+}
+
+/// Names `f`, which calls `called`, by its own types: one can be a value class where `called` has a type parameter. Only a mangled
+/// name that the types of `called` give as well stays the one in the class file.
+priv fn name_by_types(f: types.FunSymPtr, called: types.FunSymPtr) needs { arena.Memory } {
+    // Nothing else may have named these classes, and whether one is a value class decides the name and the descriptor.
+    ensureClass(f.Ret())
+    ensureClass(f.Recv())
+    for p in f.Contexts().view() { ensureClass(p.Type()) }
+    for p in f.Params().view() { ensureClass(p.Type()) }
+    if !types.mangledName(f).eq(types.mangledName(called)) { f.set_JVMName(arena.Bytes {}) }
+}
+
+/// The parameter `p` with the type `t`.
+priv fn parameter_like(p: types.VarSymPtr, t: types.Type) -> types.VarSymPtr needs { arena.Memory } {
+    types.VarSymPtr.new_(types.VarSym { Name: p.Name(), Type: t, Kind: .Param, Resolved: true })
+}
+
+/// Adds a method to `d` that calls `called`, a member of a supertype, with the types that `d` sees. The caller enters it in the
+/// members of the class.
+fn CheckerPtr.add_implementation(c: check.CheckerPtr, d: syntax.ClassDeclPtr, implementation: CalledImplementation, called: types.FunSymPtr) -> types.FunSymPtr needs { arena.Memory } {
+    let class = d.Sym()
+    let owner = called.Owner()
+    let supertype = implementation.supertype
+    if called.Composable() && !c.u().compose() { c.report_undelegated(d, .ComposableFunction, called.Name()) }
+    let is_composable = called.Composable() && c.u().compose()
+    let substitution = rawOwn(c.memberSubst(class.This(), owner), called)
+    let call = syntax.DelegatedPtr.new_(syntax.Delegated { Target: called, Super: supertype, Impls: implementation.bodies, ExtProp: implementation.extension_property })
+    let f = types.FunSymPtr.new_(types.FunSym {
+        Name: called.Name()
+        // A Kotlin collection's `removeAt` is Java's `remove(int)`: the class has one with Kotlin's name, which the bridges call. So
+        // does CharSequence's `get`.
+        JVMName: if !owner.Java().is_nil() || library.has_kotlin_class(owner.Name().view()) { arena.Bytes {} } else { called.JVMName() }
+        TypeParams: called.TypeParams()
+        Owner: class
+        Decl: call.as_node()
+        Resolved: true
+        Ret: types.Subst_Apply(substitution, declared_type(called, called.Ret()))
+        Operator: called.Operator() && (!javaClass(owner) || operatorShape(called))
+        Infix: called.Infix()
+        Suspend: called.Suspend()
+        Hidden: called.Hidden()
+        Ext: called.Ext()
+    })
+    if called.Ext() { f.set_Recv(types.Subst_Apply(substitution, called.Recv())) }
+    for p in called.Contexts().view() { f.set_Contexts(f.Contexts().with(parameter_like(p, types.Subst_Apply(substitution, p.Type())))) }
+    let has_defaults = false
+    let parameters = called.Params()
+    for i in 0i64..parameters.len() {
+        let written = parameters.at(i)
+        let p = parameter_like(written, types.Subst_Apply(substitution, declared_type(called, written.Type())))
+        // The parameters of a Java method have no names: `p0`, `p1`, as in kotlinc.
+        if javaClass(owner) && written.Name().is("p") { p.set_Name(arena.text("p").concat(arena.Bytes.from_i64(i))) }
+        p.set_Vararg(written.Vararg())
+        p.set_Default(written.Default())
+        f.set_Params(f.Params().with(p))
+        if written.Default() { has_defaults = true }
+    }
+    // Omitted arguments go through the `name$$default` of the interface.
+    if has_defaults { f.set_DefaultsOf(if called.DefaultsOf().is_nil() { called } else { called.DefaultsOf() }) }
+    if is_composable && supertype.is_nil() {
+        // It passes the `Composer` and the flags of changes on to the body, as kotlinc's.
+        f.set_Composable(true)
+        f.set_ComposableGetter(called.ComposableGetter())
+        f.set_Changed(called.Changed())
+    }
+    name_by_types(f, called)
+    call.set_Sym(f)
+    d.set_Delegated(d.Delegated().with(call))
+    if is_composable && !supertype.is_nil() { c.add_composable_call(d, call, implementation) }
+    f
+}
+
+/// The context parameters of `f`, a member of a supertype of `class`, as `class` sees them.
+priv fn CheckerPtr.contexts_in(c: check.CheckerPtr, class: types.ClassSymPtr, f: types.FunSymPtr) -> arena.Row<types.VarSymPtr> needs { arena.Memory } {
+    let seen = arena.Row<types.VarSymPtr> {}
+    if f.Contexts().len() == 0 { return seen }
+    let substitution = c.memberSubst(class.This(), f.Owner())
+    for p in f.Contexts().view() { seen.push(parameter_like(p, types.Subst_Apply(substitution, p.Type()))) }
+    seen
+}
+
+/// Declares the property `p` of the interface `s` in `d`, with the type `t` that it has there. Its accessors call the interface's.
+fn CheckerPtr.add_delegated_property(c: check.CheckerPtr, d: syntax.ClassDeclPtr, s: types.ClassSymPtr, implementation: CalledImplementation, p: InterfaceProperty, t: types.Type) -> types.VarSymPtr needs { arena.Memory } {
+    let class = d.Sym()
+    let contexts = c.contexts_in(class, p.getter)
+    let getter = types.FunSymPtr.new_(types.FunSym { Name: p.getter.Name(), JVMName: p.getter.JVMName(), Owner: class, Ret: t, Resolved: true, Contexts: contexts })
+    if !s.Java().is_nil() || s.Name().is("java/lang/CharSequence") {
+        // `size` of a Kotlin collection is `getSize()` there, and `length` is `getLength()`.
+        getter.set_Name(types.GetterName(p.name))
+        getter.set_JVMName(arena.Bytes {})
+    } else {
+        name_by_types(getter, p.getter)
+    }
+    let read = syntax.DelegatedPtr.new_(syntax.Delegated { Sym: getter, Target: p.getter, Super: implementation.supertype, Impls: implementation.bodies })
+    getter.set_Decl(read.as_node())
+    d.set_Delegated(d.Delegated().with(read))
+    let is_composable = implementation.supertype.is_nil() && p.is_composable(s) && c.u().compose()
+    if is_composable {
+        // It passes the `Composer` on: see `add_implementation`.
+        make_composable_getter(getter)
+        read.set_Target(p.called_getter(s))
+    }
+    let property = types.VarSymPtr.new_(types.VarSym { Name: p.name, Type: t, Kind: .Prop, Mutable: !p.setter.is_nil(), Owner: class, Decl: read.as_node(), Resolved: true, Getter: getter, Composable: is_composable, Contexts: contexts })
+    let same_name = class.Prop(p.name)
+    if !same_name.is_nil() && c.propLike(class, same_name, contexts, class).is_nil() { addAlt(same_name, property) }
+    class.set_Props(class.Props().with(property))
+    if !p.setter.is_nil() {
+        let setter = types.FunSymPtr.new_(types.FunSym { Name: p.setter.Name(), JVMName: p.setter.JVMName(), Owner: class, Ret: types.UnitType, Resolved: true, Params: arena.Row.of<types.VarSymPtr>([new_value_parameter(t)]), Contexts: contexts })
+        name_by_types(setter, p.setter)
+        let write = syntax.DelegatedPtr.new_(syntax.Delegated { Sym: setter, Target: p.setter, Super: implementation.supertype, Impls: implementation.bodies })
+        setter.set_Decl(write.as_node())
+        property.set_Setter(setter)
+        d.set_Delegated(d.Delegated().with(write))
+    }
+    property
+}
+
+/// Declares the extension property `p` of an interface in `d`.
+fn CheckerPtr.add_extension_property(c: check.CheckerPtr, d: syntax.ClassDeclPtr, implementation: CalledImplementation, p: InterfaceExtensionProperty) needs { arena.Memory } {
+    let class = d.Sym()
+    let called = CalledImplementation { supertype: implementation.supertype, bodies: implementation.bodies, extension_property: p.name }
+    let getter = c.add_implementation(d, called, p.getter)
+    if !p.getter.ExtSetter().is_nil() { getter.set_ExtSetter(c.add_implementation(d, called, p.getter.ExtSetter())) }
+    if class.ExtProps().is_nil() { class.set_ExtProps(arena.Table.new<arena.Bytes, arena.Row<types.FunSymPtr>>()) }
+    class.ExtProps().set(p.name, class.ExtProps().get(p.name).with(getter))
+}

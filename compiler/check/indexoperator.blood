@@ -1,0 +1,99 @@
+/// `x[i]` and `x[i] = v`, which call the operators `get` and `set`, and the chains of safe calls that an index continues.
+namespace check
+
+/// Checks `x[i]` as a call of the operator `get`, or `x[i] = v` as one of `set`, whose value is the last argument.
+pub fn CheckerPtr.index(c: CheckerPtr, x: syntax.IndexPtr, name: arena.Bytes, args: arena.Row<syntax.Node>, want: types.Type) -> types.Type needs { arena.Memory } {
+    // The index of a safe call belongs to its chain: `a?.b[i]` is `a?.b?.get(i)` if b's type isn't nullable.
+    let is_safe = safeChain(x.X())
+    let member = syntax.MemberPtr.new_(syntax.Member { X: x.X(), Name: name, Safe: is_safe })
+    member.set_P(x.P())
+    let call = syntax.CallPtr.new_(syntax.Call { Fun: member.as_node(), Args: args })
+    call.set_P(x.P())
+    if name.is("set") { call.PassLast() }
+    if c.indexCalls().is_nil() { c.set_indexCalls(arena.Table.new<syntax.CallPtr, bool>()) }
+    c.indexCalls().set(call, true)
+    x.set_Call(call)
+    let before = c.errs().len()
+    let typ = c.expr(call.as_node(), want)
+    if c.errs().len() == before && (call.Invoke() || !call.Sym().is_nil() && call.Sym().Name().is("invoke")) {
+        // It invokes a property `get` of a function type, or an object `get`: neither is an operator.
+        let owner = if call.Invoke() { types.ClassSymPtr {} } else { call.Sym().Owner() }
+        let is_object = !owner.is_nil() && owner.Object() && owner.DisplayName().has_suffix(arena.text(".").concat(name))
+        let what = if is_object { "object" } else { "property" }
+        c.report(syntax.node(x.X()).Pos(), "NOT_FUNCTION_AS_OPERATOR", "$what '${name.to_str()}' cannot be used as operator")
+        return types.InvalidType
+    }
+    if c.incDecIndex() == 0 { c.name_missing_index_method(before, x.P(), name) }
+    if name.is("get") && c.is_unresolved_receiver(before, x.X()) && !c.has_error_at(before, x.P()) && c.errorRecvExts(name, syntax.CallPtr {}, types.InvalidType).len() == 0 {
+        // As K2, `foo[i]` of a name that doesn't resolve and `[][0]` of a literal also have no `get`, unless an extension takes the error
+        // type, as the standard library's do.
+        c.report(x.P(), "NO_GET_METHOD", "no get method providing array access")
+    }
+    let function = call.Sym()
+    if !function.is_nil() && !function.Operator() {
+        c.report(x.P(), "OPERATOR_MODIFIER_REQUIRED", "'operator' modifier is required on '${name.to_str()}' in '${function.Owner().DisplayName().to_str()}'")
+    }
+    if !is_safe { return typ }
+    let receiver = chainType(x.X())
+    // The call may have fixed the type variable of a builder's lambda, as OT of `otvOwner?.instance[Index]` in it.
+    if !c.stub(receiver.Flex()).is_nil() { receiver = c.fixedStub(receiver) }
+    if receiver.kind != .Invalid && types.MayBeNull(receiver) && !receiver.is_platform {
+        c.report(x.P(), "UNSAFE_CALL", "only safe (?.) or non-null asserted (!!.) calls are allowed on a nullable receiver of type ${c.shown(receiver)}")
+        return types.InvalidType
+    }
+    typ
+}
+
+/// Whether an expression ends a chain of safe calls that its index continues: `a?.b`, `a?.f()` or `a?.b[i]`. Parentheses end the chain:
+/// `(a?.b)[i]` indexes a nullable value.
+pub fn safeChain(x: syntax.Node) -> bool needs { arena.Memory } {
+    match syntax.node(x) {
+        .Member(member) => member.Safe() && !member.Paren()
+        .Index(index) => !index.Paren() && safeChain(index.X())
+        .Call(call) => {
+            if call.Paren() { return false }
+            match syntax.node(call.Fun()) {
+                .Member(function) => !call.Invoke() && function.Safe()
+                // `a?.f()(v)`: see safeChainInvoke.
+                .Call(_) | .Index(_) => safeChain(call.Fun())
+                _ => false
+            }
+        }
+        _ => false
+    }
+}
+
+/// The type of the end of such a chain on a receiver that isn't null, or the invalid type if the checker didn't record it.
+pub fn chainType(x: syntax.Node) -> types.Type needs { arena.Memory } {
+    match syntax.node(x) {
+        .Member(member) => member.SafeT()
+        .Call(call) => if syntax.node(call.Fun()) is .Member(function) { function.SafeT() } else { types.InvalidType }
+        .Index(index) => if index.Call().is_nil() { types.InvalidType } else { chainType(index.Call().as_node()) }
+        _ => types.InvalidType
+    }
+}
+
+/// Renames the errors from a number on that say that an index operator's `get` or `set` isn't found: kotlinc reports NO_GET_METHOD or
+/// NO_SET_METHOD in place of an unresolved reference.
+priv fn CheckerPtr.name_missing_index_method(c: CheckerPtr, before: i64, at: syntax.Pos, name: arena.Bytes) needs { arena.Memory } {
+    for error in c.errs().from(before).view() {
+        if !error.Name().is("UNRESOLVED_REFERENCE") || !syntax.Pos.same(error.Pos(), at) || !error.Msg().is("unresolved reference: ${name.to_str()}") { continue }
+        error.set_Name(if name.is("set") { arena.text("NO_SET_METHOD") } else { arena.text("NO_GET_METHOD") })
+        error.set_Msg(arena.Bytes.of("no ${name.to_str()} method providing array access"))
+    }
+}
+
+/// Whether the receiver, a name or a collection literal, is unresolved by one of the errors from a number on.
+priv fn CheckerPtr.is_unresolved_receiver(c: CheckerPtr, before: i64, x: syntax.Node) -> bool needs { arena.Memory } {
+    let may_be = match syntax.node(x) {
+        .Ident(_) => true
+        .Call(call) => call.Literal() || call.CL()
+        _ => false
+    }
+    let at = syntax.node(x).Pos()
+    may_be && c.errs().from(before).any_match({ error => syntax.Pos.same(error.Pos(), at) && error.Name().is("UNRESOLVED_REFERENCE") })
+}
+
+priv fn CheckerPtr.has_error_at(c: CheckerPtr, before: i64, at: syntax.Pos) -> bool needs { arena.Memory } {
+    c.errs().from(before).any_match({ error => syntax.Pos.same(error.Pos(), at) })
+}

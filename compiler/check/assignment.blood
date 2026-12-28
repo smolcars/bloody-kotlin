@@ -1,0 +1,237 @@
+/// Checks that variables are assigned before code reads them, and that a `val` is assigned once. This file has what the walk through the
+/// code keeps, and how it judges a read and an assignment.
+namespace check
+
+/// A variable whose assignments are checked: one declared without a value, a property with an initializer, or a `lateinit` property that
+/// may not need to be one.
+struct TrackedVariable {
+    symbol: types.VarSymPtr
+    /// How many lambdas are around its declaration.
+    depth: i64
+    /// Its initializer or delegate assigns it.
+    has_initializer: bool = false
+    is_delegated: bool = false
+    is_const: bool = false
+    is_lateinit: bool = false
+    /// The constructor code reads the `lateinit` property before it assigns it.
+    is_read_early: bool = false
+    /// Code that may run later or several times assigns the `lateinit` property.
+    is_set_elsewhere: bool = false
+    /// A constructor ends without assigning the property.
+    is_missing: bool = false
+    /// How many lambdas around the code are among several of one call that assign the variable.
+    concurrent: i64 = 0
+}
+
+/// A lambda whose code the walk is in, with what is assigned where it returns.
+struct WalkedLambda {
+    lambda: syntax.LambdaPtr
+    returns: Vec<checks.Flow> = []
+}
+
+/// A loop that the walk is in, with what is assigned at each `break` and `continue`.
+struct WalkedLoop {
+    node: syntax.Node
+    breaks: Vec<checks.Flow> = []
+    continues: Vec<checks.Flow> = []
+}
+
+/// The walk through the code of a function, or the code that initializes a class or a file, in the order in which it runs.
+struct AssignmentWalk {
+    c: check.CheckerPtr
+    /// The class whose constructor code it is, or nil.
+    class: types.ClassSymPtr
+    variables: Vec<TrackedVariable> = []
+    /// The place in `variables` plus one.
+    numbers: arena.Table<types.VarSymPtr, i64>
+    reported: arena.Table<syntax.Pos, bool>
+    /// How many lambdas, local functions and classes are around the code.
+    lambdas: i64 = 0
+    /// Of these, those that a contract says are called in place, by an inline function.
+    in_place: i64 = 0
+    /// Those that a contract says are called in place, by any function.
+    called_in_place: i64 = 0
+    /// Those passed to an inline function.
+    inlined: i64 = 0
+    /// How many of `once` are passed to functions of a library.
+    of_library: i64 = 0
+    /// How many local classes and object expressions are around the code. Another walk checks their own variables.
+    classes: i64 = 0
+    /// Above 0 while code is walked only for what it assigns, before another walk that reports.
+    quiet: i64 = 0
+    /// The lambdas around the code that are called exactly once.
+    once: Vec<WalkedLambda> = []
+    /// Those that an inline function may call any number of times.
+    repeated: Vec<WalkedLambda> = []
+    loops: Vec<WalkedLoop> = []
+    /// The code is the body of a secondary constructor. What is assigned at each of its `return`s is in `returns`.
+    in_constructor: bool = false
+    returns: Vec<checks.Flow> = []
+    /// For each `try` around the code, the variables that its body assigns.
+    tries: Vec<Vec<u64>> = []
+    /// The code is an object to which a class delegates an interface.
+    in_delegate: bool = false
+    /// It is an argument for the superclass of an object.
+    in_object_super: bool = false
+    /// It is a member of another object, used by its name alone, in such an argument.
+    is_bare_member: bool = false
+    in_const: bool = false
+    /// The companion object of the enum class whose constructor code it is.
+    companion: types.ClassSymPtr = types.ClassSymPtr {}
+    /// The enum entries that aren't created yet.
+    entries: arena.Table<types.VarSymPtr, bool> = arena.Table<types.VarSymPtr, bool> {}
+}
+
+fn CheckerPtr.assignment_walk(c: check.CheckerPtr, class: types.ClassSymPtr) -> AssignmentWalk needs { arena.Memory } {
+    AssignmentWalk { c: c, class: class, numbers: arena.Table.new<types.VarSymPtr, i64>(), reported: arena.Table.new<syntax.Pos, bool>() }
+}
+
+/// The number of a variable in `variables`, or none if it isn't tracked.
+fn AssignmentWalk.number_of(w: AssignmentWalk, v: types.VarSymPtr) -> Option<u64> needs { arena.Memory } {
+    let number = if v.is_nil() { 0 } else { w.numbers.get(v) }
+    if number == 0 { .None } else { .Some((number - 1).to_u64()) }
+}
+
+/// Tracks `v`, which is declared with this number of lambdas around it, and returns its number.
+fn AssignmentWalk.track(mut w: AssignmentWalk, v: types.VarSymPtr, depth: i64) -> u64 needs { arena.Memory } {
+    if w.number_of(v) is .Some(known) {
+        w.variables[known].depth = depth
+        return known
+    }
+    w.variables.push(TrackedVariable { symbol: v, depth: depth })
+    w.numbers.set(v, w.variables.len().to_i64())
+    w.variables.len() - 1
+}
+
+/// Tracks those of the properties `declarations` whose initializer or delegate assigns their field.
+fn AssignmentWalk.track_initialized(mut w: AssignmentWalk, declarations: arena.Row<syntax.Node>) needs { arena.Memory } {
+    for i in 0..declarations.len() {
+        let .PropDecl(d) = syntax.node(declarations.at(i)) else { continue }
+        let is_delegated = !d.DelegateOf().is_nil()
+        if !d.Recv().is_nil() || !is_delegated && (d.Init().is_nil() || !d.Field().is_nil()) { continue }
+        let v = initialized_by(d)
+        if v.is_nil() || v.Deferred() { continue }
+        let number = w.track(v, 0)
+        w.variables[number].has_initializer = true
+        if is_delegated { w.variables[number].is_delegated = true }
+        if v.Const() || d.Const() { w.variables[number].is_const = true }
+    }
+}
+
+/// The variable that the initializer of a property assigns. For the field of a delegate that is the property itself.
+priv fn initialized_by(d: syntax.PropDeclPtr) -> types.VarSymPtr needs { arena.Memory } { if d.DelegateOf().is_nil() { d.Sym() } else { d.DelegateOf().Sym() } }
+
+/// Walks the initializers and `init` blocks among `declarations`, in order.
+fn AssignmentWalk.initializers(mut w: AssignmentWalk, declarations: arena.Row<syntax.Node>, mut flow: checks.Flow) needs { arena.Memory } {
+    for i in 0..declarations.len() {
+        match syntax.node(declarations.at(i)) {
+            .PropDecl(d) => { w.initializer(d, mut flow) }
+            .InitBlock(d) => { w.block(d.Body(), mut flow) }
+            _ => {}
+        }
+    }
+}
+
+priv fn AssignmentWalk.initializer(mut w: AssignmentWalk, d: syntax.PropDeclPtr, mut flow: checks.Flow) needs { arena.Memory } {
+    if d.Init().is_nil() {
+        // kotlinc doesn't ask that a property that is declared after the code stops is initialized.
+        if flow.is_dead && w.number_of(d.Sym()) is .Some(number) { flow.set_assigned(number, true) }
+        return
+    }
+    w.in_const = d.Const()
+    w.expression(d.Init(), mut flow)
+    w.in_const = false
+    if w.number_of(initialized_by(d)) is .Some(number) && w.variables[number].has_initializer { flow.assign(number) }
+}
+
+/// Judges a read of `v` at `at`, where `flow` has what is assigned.
+fn AssignmentWalk.read(mut w: AssignmentWalk, v: types.VarSymPtr, at: syntax.Pos, flow: checks.Flow) needs { arena.Memory } {
+    let .Some(number) = w.number_of(v) else { return }
+    let is_assigned = flow.is_assigned(number)
+    if w.variables[number].is_lateinit {
+        // As in kotlinc, a read in a lambda that may run later doesn't count, but one in a lambda that runs in place or in a local class does.
+        if !is_assigned && !flow.is_dead && (w.lambdas == 0 || w.in_place > 0 || !w.once.is_empty() || w.classes > 0) { w.variables[number].is_read_early = true }
+        return
+    }
+    // kotlinc reports it in dead code too.
+    if is_assigned || w.quiet > 0 || w.classes > 0 || w.is_bare_member || w.reported.get(at) { return }
+    // A lambda may run once the property is assigned.
+    if (v.Kind() == .Prop || v.Kind() == .Global) && w.lambdas > 0 { return }
+    // The value of a const is known where it is read, so only the initializer of another one can read it too early.
+    if w.variables[number].is_const && !w.in_const { return }
+    if w.in_delegate && w.variables[number].is_delegated || w.of_library > 0 && w.variables[number].has_initializer { return }
+    w.reported.set(at, true)
+    w.c.report(at, "UNINITIALIZED_VARIABLE", "variable '${v.Name().to_str()}' must be initialized")
+}
+
+/// Judges an assignment of `v` at `at` and notes it.
+fn AssignmentWalk.assign(mut w: AssignmentWalk, v: types.VarSymPtr, at: syntax.Pos, mut flow: checks.Flow) needs { arena.Memory } {
+    let .Some(number) = w.number_of(v) else { return }
+    // Other checks report the assignment of one with an initializer.
+    if w.variables[number].has_initializer { return }
+    if w.variables[number].is_lateinit && (w.lambdas > 0 || w.classes > 0 || w.in_place > 0 || !w.once.is_empty() || w.inlined > 0) { w.variables[number].is_set_elsewhere = true }
+    let is_local_val = !v.Mutable() && v.Kind() == .Local
+    if w.classes > 0 {
+        if is_local_val && w.lambdas > w.variables[number].depth && w.quiet == 0 && !flow.is_dead { w.c.report(at, "CAPTURED_VAL_INITIALIZATION", CAPTURED) }
+        return
+    }
+    if !v.Mutable() && w.quiet == 0 && !w.assign_val(number, at, flow) { return }
+    if is_local_val {
+        for i in 0..w.once.len() {
+            let lambda = w.once[i].lambda
+            if (!lambda.Inline() || lambda.Copied()) && lambda.Captures().any_match({ captured => captured == v }) { v.set_InitInLambda(true) }
+        }
+    }
+    if !flow.is_dead { flow.set_assigned(number, true) }
+    flow.set_possible(number, true)
+    for i in 0..w.tries.len() { w.tries[i].push(number) }
+}
+
+priv const CAPTURED: str = "captured values cannot be initialized because of possible reassignments"
+
+/// Reports what is wrong with the assignment of a `val` at `at`. Returns whether the assignment counts for the code after it: as in
+/// kotlinc, one in a lambda that may run later doesn't.
+priv fn AssignmentWalk.assign_val(w: AssignmentWalk, number: u64, at: syntax.Pos, flow: checks.Flow) -> bool needs { arena.Memory } {
+    let is_member = w.variables[number].symbol.Kind() == .Prop
+    let lambdas = w.lambdas - w.variables[number].depth
+    if flow.is_dead {
+        // kotlinc checks code that no path reaches too.
+        if flow.may_be_assigned(number) && lambdas <= 0 { w.report_reassigned(at) }
+    } else if w.variables[number].concurrent > 0 {
+        w.report_captured(is_member, at)
+    } else if lambdas > w.called_in_place {
+        w.report_captured(is_member, at)
+        return false
+    } else if lambdas > 0 {
+        // The contracts of the lambdas around it say that they are called in place, but maybe more than once.
+        w.report_reassigned(at)
+    } else if is_member && w.once.any({ walked => !walked.lambda.Inline() || walked.lambda.Crossinline() }) {
+        // The lambda runs once, but in a method of its own, which can't assign a final field of the class.
+        w.c.report(at, "NON_INLINE_MEMBER_VAL_INITIALIZATION", "initialization of captured member values must be inlined")
+    } else if flow.may_be_assigned(number) {
+        w.report_reassigned(at)
+    }
+    true
+}
+
+priv fn AssignmentWalk.report_captured(w: AssignmentWalk, is_member: bool, at: syntax.Pos) needs { arena.Memory } {
+    if is_member {
+        w.c.report(at, "CAPTURED_MEMBER_VAL_INITIALIZATION", "initialization of captured member values is prohibited because of possible reassignments")
+    } else {
+        w.c.report(at, "CAPTURED_VAL_INITIALIZATION", CAPTURED)
+    }
+}
+
+priv fn AssignmentWalk.report_reassigned(w: AssignmentWalk, at: syntax.Pos) needs { arena.Memory } { w.c.report(at, "VAL_REASSIGNMENT", "val cannot be reassigned") }
+
+/// Reports the use of an enum's companion object in the code of its constructor, which runs before.
+fn AssignmentWalk.use_companion(w: AssignmentWalk, at: syntax.Pos) needs { arena.Memory } {
+    if w.quiet > 0 || w.lambdas > w.in_place || w.of_library > 0 { return }
+    w.c.report(at, "UNINITIALIZED_ENUM_COMPANION", "companion object of enum class '${w.companion.Outer().Name().to_str()}' is uninitialized here")
+}
+
+/// Reports a read of an enum entry that isn't created yet.
+fn AssignmentWalk.read_entry(w: AssignmentWalk, v: types.VarSymPtr, at: syntax.Pos) needs { arena.Memory } {
+    if v.is_nil() || !w.entries.get(v) || w.quiet > 0 || w.lambdas > w.inlined { return }
+    w.c.report(at, "UNINITIALIZED_ENUM_ENTRY", "enum entry '${v.Name().to_str()}' is uninitialized here")
+}

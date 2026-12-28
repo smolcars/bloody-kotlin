@@ -5,15 +5,23 @@ A file is one case, or several if lines `// CASE: name` divide it. Each starts w
 `// FILE: name` starts each source; text before the first one is Main.kt. Sources under `lib/` form a library that
 Main uses. Every mix of compilers has to work then. Those under `hidden/` form one that only the library uses, and
 its classes aren't there when Main compiles, only when it runs. The same goes for the library's own package `hidden`.
-The program is the `main` in Main.kt. Header lines, which may be anywhere, say
+Those under `root/` are only there for options that name $SRC/root.
+The program is the `main` in Main.kt. The classes that ours writes have to have line numbers, and no loop in them may
+start with values on the stack. Header lines, which may be anywhere, say
   // PLUGIN: serialization    also compose, metro or parcelize, on both sides
   // LIBRARY: friend          Main is the library's test module, which sees its internals
   // REJECT: text             both must refuse Main with errors on the same lines, and our output must contain the text,
                               or each of several
   // OTHER LINES: reason      with REJECT, why ours are on other lines
+  // KNOWN BUG: mix: text     with this mix, as `ours then jetbrains`, Main compiles and then fails with the text, for now
+  // WRONG CLASSES: text      a part of what is wrong with the lines or loops of our classes, for now
   // UNSUPPORTED: text        the same text for ours alone, where JetBrains' compiler accepts Main or breaks
   // MESSAGES: options        with these options, if any, both must print the same errors and
                               warnings for Main, which doesn't run. $SRC is the sources' directory
+  // NAMES: options           the same, but of the messages only the names, the places and their order are compared
+  // ONLY OURS: message       with NAMES, a message as `Main.kt:1:2: warning: NAME` that ours has and JetBrains' doesn't
+  // ONLY JETBRAINS: message  the other way round
+  // OTHER ORDER: reason      with NAMES, why ours are in another order, for now
   // OPTIONS: options         Main is compiled with these options. $METRO starts the name of one of Metro's
   // LIBRARY OPTIONS: options and the library with these
   // LIBRARY PLUGIN: name     only the library is compiled with this plugin
@@ -30,6 +38,7 @@ In a refused case of a file with several, each of our errors must have one of th
 import argparse
 import base64
 import binascii
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import difflib
 import hashlib
@@ -46,6 +55,7 @@ import threading
 import time
 
 from apps.artifacts import ROOT, verified_origin, workspace
+from classfile import class_problems
 
 CASES = ROOT / "tests/cases"
 WORKER_SOURCE = Path(__file__).resolve().parent / "CaseWorker.java"
@@ -54,8 +64,11 @@ PLUGINS = {"serialization": ("KC_SERIALIZATION_CP", "kotlinx-serialization-compi
            "compose": ("KC_COMPOSE_CP", "compose-compiler-plugin.jar"),
            "metro": ("KC_METRO_CP", None),
            "parcelize": (None, "parcelize-compiler.jar")}
-HEADERS = ("PLUGIN", "MESSAGES", "OPTIONS", "LIBRARY", "LIBRARY OPTIONS", "LIBRARY PLUGIN", "WITH", "JAVA", "OTHER LINES")
+HEADERS = ("PLUGIN", "MESSAGES", "NAMES", "OPTIONS", "LIBRARY", "LIBRARY OPTIONS", "LIBRARY PLUGIN", "WITH", "JAVA", "OTHER LINES", "OTHER ORDER")
 SEVERAL = ("REJECT", "UNSUPPORTED", "PRINTS")
+ONLY = ("ONLY OURS", "ONLY JETBRAINS")
+BUG = "KNOWN BUG"
+WRONG = "WRONG CLASSES"
 FACTORIES = ["-P", "plugin:dev.zacsweers.metro.compiler:generate-factories=true"]
 
 
@@ -77,15 +90,17 @@ def read(text):
             name = match[1]
         elif (match := re.match(r"// ([A-Z]{2,}(?: [A-Z]+)*):(.*)", line)) and match[1] in HEADERS:
             options[match[1]] = match[2].strip()
-        elif match and match[1] in SEVERAL:
+        elif match and match[1] in (*SEVERAL, *ONLY, BUG, WRONG):
             options.setdefault(match[1], []).append(match[2][1:])
         elif match:
             raise ValueError(f"No case has a header {match[1]}")
         else:
             files = modules.get(name.partition("/")[0], modules[""])
             files[name] = files.get(name, "") + line
-    if len({*SEVERAL, "MESSAGES"} & options.keys()) > 1:
+    if len({*SEVERAL, "MESSAGES", "NAMES"} & options.keys()) > 1:
         raise ValueError("A case expects one kind of result")
+    if set(ONLY) & options.keys() and "NAMES" not in options:
+        raise ValueError("Only the names of messages can have known differences")
     return options, modules["hidden"], modules["lib"], {k: v for k, v in modules[""].items() if v.strip()}
 
 
@@ -707,8 +722,7 @@ class CaseRuntime:
             kt_args.append(f"-Xplugin={kotlin / 'lib' / jar if jar else os.environ['KC_METRO_PLUGIN']}")
         if friend:
             kt_args.append(f"-Xfriend-paths={friend}")
-        target = [] if "-jvm-target" in extra else ["-jvm-target", "17"]
-        kt_args.extend([*extra, *target, "-cp", classpath, "-d", str(out), *(str(s) for s in sources)])
+        kt_args.extend([*_target(extra), "-cp", classpath, "-d", str(out), *(str(s) for s in sources)])
 
         res = self._compile_pool.call("K", *kt_args) if self._compile_pool is not None else None
         if res is None:
@@ -735,7 +749,7 @@ class CaseRuntime:
             kc_args.append(f"-{plugin}")
         if friend:
             kc_args.extend(["-friend-paths", str(friend)])
-        kc_args.extend([*extra, "-jvm-target", "17", "-cp", str(classpath), "-d", str(out), *(str(s) for s in sources)])
+        kc_args.extend([*_target(extra), "-cp", str(classpath), "-d", str(out), *(str(s) for s in sources)])
         code, text = self.compile_with_ours(kc_args)
         java = [s for s in sources if s.suffix == ".java"]
         if code == 0 and java:
@@ -751,7 +765,27 @@ class CaseRuntime:
         return run("java", "-Xverify:all", "-cp", full_cp, main_class)
 
 
-def compile_module(who, binary, plugin, sources, classpath, out, runtime=None, src_root=None, friend=None, extra=()):
+def _target(options):
+    """The options, with a JVM target if they have none."""
+    return options if "-jvm-target" in options else [*options, "-jvm-target", "17"]
+
+
+def compile_module(who, binary, plugin, sources, classpath, out, known=None, **options):
+    """Compile a module, and refuse classes of ours with wrong lines or loops, but for what is known. Sets what it finds of that."""
+    code, text = _compile_module(who, binary, plugin, sources, classpath, out, **options)
+    if code == 0 and who == OURS:
+        wrong = [p for file in sorted(Path(out).rglob("*.class")) for p in class_problems(file.read_bytes())]
+        for part in known or {}:
+            known[part] |= any(part in p for p in wrong)
+        if wrong := [p for p in wrong if not any(part in p for part in known or {})]:
+            return 1, "\n".join(["wrong classes", *wrong])
+    return code, text
+
+
+def _compile_module(who, binary, plugin, sources, classpath, out, runtime=None, src_root=None, friend=None, extra=()):
+    if all(s.suffix == ".java" for s in sources):
+        out.mkdir(exist_ok=True)
+        return runtime.compile_java(sources, classpath, out) if runtime is not None else run("javac", "-proc:none", "-cp", classpath, "-d", out, *sources)
     if who == JETBRAINS and runtime is not None:
         inferred_root = src_root or Path(os.path.commonpath([s.parent for s in sources]))
         return runtime.compile_jetbrains(plugin, sources, inferred_root, classpath, out, friend, extra)
@@ -766,7 +800,7 @@ def compile_module(who, binary, plugin, sources, classpath, out, runtime=None, s
         args.append(f"-Xplugin={kotlin / 'lib' / jar if jar else os.environ['KC_METRO_PLUGIN']}")
     if friend:
         args += ["-friend-paths", friend] if who == OURS else [f"-Xfriend-paths={friend}"]
-    code, text = run(*args, *extra, "-jvm-target", "17", "-cp", classpath, "-d", out, *sources)
+    code, text = run(*args, *_target(extra), "-cp", classpath, "-d", out, *sources)
     java = [s for s in sources if s.suffix == ".java"]
     if code == 0 and java:
         if runtime is not None:
@@ -786,7 +820,7 @@ def outcomes(case, text, binary, ours_only, runtime=None):
         libraries = PLUGINS[plugin][0]
         base += os.pathsep + (os.environ[libraries] if libraries else str(Path(os.environ["KOTLIN_HOME"]) / "lib/parcelize-runtime.jar"))
     base = os.pathsep.join([base, *(os.environ[name] for name in options.get("WITH", "").split())])
-    who = [OURS] if ours_only else [JETBRAINS, OURS]
+    who, known = [OURS] if ours_only else [JETBRAINS, OURS], dict.fromkeys(options.get(WRONG, []), False)
     with tempfile.TemporaryDirectory(prefix=f"case-{re.sub(r'[^A-Za-z0-9]+', '_', case)}-", dir=os.environ["TMPDIR"]) as scratch:
         root = Path(scratch)
         src_root = root / "src"
@@ -813,7 +847,7 @@ def outcomes(case, text, binary, ours_only, runtime=None):
             if hidden:
                 code, text = compile_module(
                     a, binary, plugin, [src_root / n for n in hidden], base, root / f"hidden-{a}",
-                    runtime=runtime, src_root=src_root, extra=["-module-name", "hidden"],
+                    known=known, runtime=runtime, src_root=src_root, extra=["-module-name", "hidden"],
                 )
                 if code:
                     yield (a,), False, text
@@ -821,7 +855,8 @@ def outcomes(case, text, binary, ours_only, runtime=None):
             code, text = compile_module(
                 a, binary, options.get("LIBRARY PLUGIN", plugin), [src_root / n for n in lib],
                 f"{base}{os.pathsep}{root / f'hidden-{a}'}" if hidden else base, out,
-                runtime=runtime, src_root=src_root, extra=[*flags("LIBRARY OPTIONS"), *(FACTORIES if (a, options.get("LIBRARY")) == (OURS, "factories") else [])],
+                known=known, runtime=runtime, src_root=src_root,
+                extra=[*flags("LIBRARY OPTIONS"), *(FACTORIES if (a, options.get("LIBRARY")) == (OURS, "factories") else [])],
             )
             if code:
                 yield (a,), False, text
@@ -835,11 +870,11 @@ def outcomes(case, text, binary, ours_only, runtime=None):
             classpath, out = libs[a] if lib else base, root / f"main-{a}-{b}"
             friend = root / f"lib-{a}" if options.get("LIBRARY") == "friend" else None
             code, text = compile_module(
-                b, binary, plugin, [src_root / n for n in main], classpath, out,
-                runtime=runtime, src_root=src_root, friend=friend,
-                extra=flags("MESSAGES", "OPTIONS"),
+                b, binary, plugin, [src_root / n for n in main if not n.startswith("root/")], classpath, out,
+                known=known, runtime=runtime, src_root=src_root, friend=friend,
+                extra=[*flags("MESSAGES", "NAMES", "OPTIONS"), *(["-Xrender-internal-diagnostic-names"] if "NAMES" in options else [])],
             )
-            if code == 0 and not {"REJECT", "UNSUPPORTED", "MESSAGES"} & options.keys():
+            if code == 0 and not {"REJECT", "UNSUPPORTED", "MESSAGES", "NAMES"} & options.keys():
                 start = next(out.rglob("MainKt.class")).relative_to(out).with_suffix("")
                 main_class = ".".join(start.parts)
                 full_cp = f"{out}{os.pathsep}{classpath}{os.pathsep}{root / f'hidden-{a}'}"
@@ -850,6 +885,9 @@ def outcomes(case, text, binary, ours_only, runtime=None):
                 yield (a, b), True, f"exit {code}\n{text}"
             else:
                 yield (a, b), code == 0, text
+        for part, found in known.items():
+            if not found:
+                yield (), True, f"No class of ours has the known problem `{part}`"
 
 
 def error_lines(who, text):
@@ -867,6 +905,22 @@ def messages(text):
     return [place + words for place, words in found]
 
 
+def message_names(text):
+    """The place and name of each error and warning in a compiler's output."""
+    return [re.sub(r"^(\S+: (?:warning: )?)\[([A-Z_0-9]+)\].*", r"\1\2", message) for message in messages(text)]
+
+
+def places(names, others):
+    """The places of the messages that the others have too, in the order in which they are printed."""
+    return list(dict.fromkeys(name.partition(": ")[0] for name in names if name in others))
+
+
+def known(found, options):
+    """What ours has to report where JetBrains' compiler reports what was found."""
+    ours, only = Counter(found), Counter(options.get("ONLY JETBRAINS", []))
+    return sorted((ours - only + Counter(options.get("ONLY OURS", []))).elements()) if only <= ours else [f"without {sorted((only - ours).elements())}"]
+
+
 def check(case, text, binary, ours_only, runtime=None):
     """Return a list of differences from JetBrains."""
     try:
@@ -874,11 +928,17 @@ def check(case, text, binary, ours_only, runtime=None):
     except ValueError as error:
         return [str(error)]
     expected = options.get("REJECT", options.get("UNSUPPORTED"))
-    problems, reference, lines = [], None, None
+    bugs = dict(bug.split(": ", 1) for bug in options.get(BUG, []))
+    problems, reference, accepted, lines, printed, with_theirs = [], None, None, None, [], None
     for who, compiled, text in outcomes(case, text, binary, ours_only, runtime=runtime):
         label = " then ".join(w for w in who if w)
-        if len(who) == 1:
+        if not who:
+            problems.append(text)
+        elif len(who) == 1:
             problems.append(f"{label}: the library did not compile\n{text}")
+        elif bug := bugs.pop(label, None):
+            if not compiled or text.startswith("exit 0\n") or bug not in text:
+                problems.append(f"{label}: doesn't fail with {bug}\n{text}")
         elif "UNSUPPORTED" in options and who[-1] == JETBRAINS:
             if error_lines(JETBRAINS, text):
                 problems.append(f"{label}: refuses this too, so the case needs REJECT\n{text}")
@@ -900,14 +960,24 @@ def check(case, text, binary, ours_only, runtime=None):
                 problems.append(f"{label}: has errors on the lines {sorted(error_lines(OURS, text))}, {JETBRAINS} on {sorted(lines)}\n{text}")
             elif "/" in case and not all(any(part in line for part in expected) for line in re.findall(r"^.*:\d+:\d+: (?!warning: ).*", text, re.M)):
                 problems.append(f"{label}: has other errors than {expected}\n{text}")
-        elif "MESSAGES" in options:
-            found = messages(text)
+        elif {"MESSAGES", "NAMES"} & options.keys():
+            found = message_names(text) if "NAMES" in options else messages(text)
             if who[-1] == JETBRAINS:
-                reference = found
-                if not found:
+                if who == (JETBRAINS, JETBRAINS):
+                    with_theirs = (compiled, found)
+                elif who == (OURS, JETBRAINS) and (compiled, found) != with_theirs:
+                    problems.append(f"{label}: has other messages than with {JETBRAINS}' library\n{text}")
+                reference, accepted = found, compiled
+                if not (found or compiled and "NAMES" in options):
                     problems.append(f"{label}: printed no message\n{text}")
-            elif not ours_only and found != reference:
-                problems.append("\n".join([f"{label}: the messages differ", *difflib.unified_diff(reference, found, JETBRAINS, OURS, lineterm="", n=0)]))
+                if "NAMES" in options:
+                    printed, reference = found, known(found, options)
+            elif not ours_only and compiled != accepted:
+                problems.append(f"{label}: {'compiled' if compiled else 'did not compile'}, unlike {JETBRAINS}\n{text}")
+            elif not ours_only and (ours := sorted(found) if "NAMES" in options else found) != reference:
+                problems.append("\n".join([f"{label}: the messages differ", *difflib.unified_diff(reference, ours, JETBRAINS, OURS, lineterm="", n=0)]))
+            elif not ours_only and "NAMES" in options and (places(found, printed) == places(printed, found)) == ("OTHER ORDER" in options):
+                problems.append(f"{label}: the order is {places(found, printed)}, {JETBRAINS}' is {places(printed, found)}")
         elif not compiled:
             problems.append(f"{label}: did not compile\n{text}")
         elif text.startswith("exit 0\n") is False:
@@ -920,7 +990,7 @@ def check(case, text, binary, ours_only, runtime=None):
             reference = text
         elif not ours_only and text != reference:
             problems.append(f"{label}: printed\n{text}\ninstead of\n{reference}")
-    return problems
+    return problems + [f"{label} didn't run" for label in bugs if not ours_only]
 
 
 def main():

@@ -1,0 +1,408 @@
+/// What a class's methods take over from the methods that they override: default values, nullability, read-only collections and parameter types.
+namespace check
+
+/// The methods with each one replaced that `change` gives another for. The list given isn't changed, as others hold it.
+priv fn replace_methods(methods: arena.Row<types.FunSymPtr>, change: (types.FunSymPtr) -> types.FunSymPtr) -> arena.Row<types.FunSymPtr> needs { arena.Memory } {
+    let result = methods
+    let is_copy = false
+    for i in 0..methods.len() {
+        let changed = change(methods.at(i))
+        if changed == methods.at(i) { continue }
+        if !is_copy { result = methods.duplicate() }
+        is_copy = true
+        result.set(i, changed)
+    }
+    result
+}
+
+/// `changed`, or a copy of the method to change if it's still the method itself.
+priv fn copy_to_change(f: types.FunSymPtr, changed: types.FunSymPtr) -> types.FunSymPtr needs { arena.Memory } { if changed == f { types.FunSymPtr.new_(f.get_()) } else { changed } }
+
+// Default values
+
+/// Gives a method of a class-path class that overrides a function with default values those values, as in Kotlin: an override's metadata
+/// declares none, and callers leave arguments out through the overridden function's name$default method, as for the program's overrides (see
+/// DefaultsOf).
+pub fn CheckerPtr.inheritExtDefaults(c: CheckerPtr, f: types.FunSymPtr) needs { arena.Memory } {
+    let owner = f.Owner()
+    if !f.Decl().is_nil() || owner.is_nil() || !owner.External() || f.Static() || f.Name().is("<init>") || f.Params().len() == 0 { return }
+    let done = if owner.Source() { parallel.cache(Universe_defaults, c.u().h) } else {
+        parallel.cache(TableShared_defaults, c.u().ext().ownerOf(owner.Name()).tableShared().h)
+    }
+    let once = done.Load(f) ?? done.LoadOrStore(f, parallel.Once.new()).0
+    once.perform({ => c.take_defaults(f) })
+}
+
+priv fn CheckerPtr.take_defaults(c: CheckerPtr, f: types.FunSymPtr) needs { arena.Memory } {
+    if declaresDefaults(f) { return }
+    let overridden = c.overridden(f.Owner(), f)
+    for i in 0..overridden.len() {
+        let g = overridden.at(i)
+        c.inheritExtDefaults(g)
+        let (declared, is_program) = syntax.FunDeclPtr.narrow(g.Decl())
+        if is_program && !funDeclaresDefaults(declared) && !g.DefaultsOf().is_nil() { g = g.DefaultsOf() }
+        if !gives_defaults(g, f) { continue }
+        for j in 0..f.Params().len() { f.Params().at(j).set_Default(g.Params().at(j).Default()) }
+        f.set_DefaultsOf(g)
+        return
+    }
+}
+
+/// Whether a function declares default values that a method overriding it takes: a class-path function, or one of the program's Kotlin
+/// functions for a Java class's override of it.
+priv fn gives_defaults(g: types.FunSymPtr, f: types.FunSymPtr) -> bool needs { arena.Memory } {
+    let (declared, is_program) = syntax.FunDeclPtr.narrow(g.Decl())
+    if is_program { funDeclaresDefaults(declared) && g.Params().len() == f.Params().len() } else { g.Decl().is_nil() && declaresDefaults(g) }
+}
+
+/// Whether a class-path function declares default values, rather than inheriting them.
+pub fn declaresDefaults(f: types.FunSymPtr) -> bool needs { arena.Memory } { f.DefaultsOf().is_nil() && f.Params().any_match({ p => p.Default() }) }
+
+/// Replaces each method without default values that also implements, in the class, an interface's method with default values with a copy that
+/// takes them, as Kotlin's intersection override does.
+///
+/// B's f of `class B : A(), I`, with A's `f(x: String)` and I's `f(x: String = "1")`. Callers leave arguments out through the interface
+/// method's name$default method (see DefaultsOf), as kotlinc does.
+pub fn CheckerPtr.intersectionDefaults(c: CheckerPtr, class: types.ClassSymPtr, methods: arena.Row<types.FunSymPtr>) -> arena.Row<types.FunSymPtr> needs { arena.Memory } {
+    replace_methods(methods, { f => c.with_defaults_of_interface(class, f) })
+}
+
+priv fn CheckerPtr.with_defaults_of_interface(c: CheckerPtr, class: types.ClassSymPtr, f: types.FunSymPtr) -> types.FunSymPtr needs { arena.Memory } {
+    if f.Static() || f.Params().len() == 0 || hasDefaults(f) { return f }
+    let implemented = types.FunSymPtr {}
+    class.Supertypes({ above =>
+        if above != f.Owner() && above.Interface() {
+            let methods = methodsNamed(above, f)
+            let i = methods.find_index({ g => !g.Static() && !g.Private() && hasDefaults(g) && c.sameParams(class.This(), f, g) })
+            if i >= 0 { implemented = methods.at(i) }
+        }
+        implemented.is_nil()
+    })
+    if implemented.is_nil() { return f }
+    let changed = types.FunSymPtr.new_(f.get_())
+    let params = arena.Row.zeros<types.VarSymPtr>(f.Params().len())
+    for i in 0..params.len() {
+        let param = types.VarSymPtr.new_(f.Params().at(i).get_())
+        param.set_Default(param.Default() || implemented.Params().at(i).Default())
+        params.set(i, param)
+    }
+    changed.set_Params(params)
+    changed.set_DefaultsOf(if implemented.DefaultsOf().is_nil() { implemented } else { implemented.DefaultsOf() })
+    // The result's type, when f's is inferred.
+    if !f.Resolved() && f.Infer() != .None { changed.set_Infer(.ResultOf(f, changed)) }
+    changed
+}
+
+// Types of Kotlin's methods for Java's
+
+/// Adds, for each Java method whose parameter is a kotlin.jvm.functions.FunctionN and which overrides a Kotlin function whose parameter there
+/// is a function type of more than 22 parameters, the JVM's FunctionN, a copy that takes the function type: as in Kotlin, both a lambda and a
+/// FunctionN are arguments.
+fn CheckerPtr.with_function_types(c: CheckerPtr, class: types.ClassSymPtr, methods: arena.Row<types.FunSymPtr>) -> arena.Row<types.FunSymPtr> needs { arena.Memory } {
+    let result = methods
+    for i in 0..methods.len() {
+        let f = methods.at(i)
+        if f.Static() || f.Owner().is_nil() || !isJavaClass(f.Owner()) || !f.Params().any_match({ p => functionNParam(p) }) { continue }
+        let overridden = types.FunSymPtr {}
+        class.Supertypes({ above =>
+            if above != f.Owner() && !isJavaClass(above) && f.Owner().IsSubclassOf(above) {
+                let named = above.Methods().get(f.Name())
+                let at = named.find_index({ g => !g.Static() && g.Params().len() == f.Params().len() && jvmDesc(g).eq(jvmDesc(f)) })
+                if at >= 0 { overridden = named.at(at) }
+            }
+            overridden.is_nil()
+        })
+        if overridden.is_nil() { continue }
+        let changed = types.FunSymPtr.new_(f.get_())
+        changed.set_Params(f.Params().duplicate())
+        for j in 0..f.Params().len() {
+            let typ = overridden.Params().at(j).Type()
+            if !functionNParam(f.Params().at(j)) || !typ.IsFunc() || types.ArgsPtr.Len(typ.args) <= 22 { continue }
+            let param = types.VarSymPtr.new_(f.Params().at(j).get_())
+            param.set_Type(typ)
+            changed.Params().set(j, param)
+        }
+        result = result.duplicate().with(changed)
+    }
+    result
+}
+
+pub fn functionNParam(p: types.VarSymPtr) -> bool needs { arena.Memory } {
+    let typ = p.Type().NonNull()
+    typ.kind == .Class && !typ.class.is_nil() && typ.class.Name().is("kotlin/jvm/functions/FunctionN")
+}
+
+/// Gives each Java method the nullability of the methods that it overrides, and the read-only collection type of its result.
+///
+/// As in Kotlin, an override inherits the nullability of its parameters, C's `foo(F x)` of A's `foo(@NotNull T x)`, and of its result, nullable
+/// for B's bar() of A's `@Nullable bar()`, in a class whose JSR-305 default only warns too. So for a result of a platform type that a Kotlin
+/// member it overrides gives as not null (see kotlins_result_is_not_null), as K2 enhances it, with the read-only collection type of the members
+/// that it overrides (see kotlins_result_is_read_only): `List<String>`, not `MutableList<String>`, for a java.util.List.
+pub fn CheckerPtr.enhancedOverrides(c: CheckerPtr, class: types.ClassSymPtr, methods: arena.Row<types.FunSymPtr>) -> arena.Row<types.FunSymPtr> needs { arena.Memory } {
+    replace_methods(methods, { f => c.with_overridden_types(f) })
+}
+
+priv fn CheckerPtr.with_overridden_types(c: CheckerPtr, f: types.FunSymPtr) -> types.FunSymPtr needs { arena.Memory } {
+    let owner = f.Owner()
+    if f.Static() || owner.is_nil() || f.Name().is("<init>") { return f }
+    let is_java = isJavaClass(owner)
+    let changed = f
+    let is_platform = f.Ret_is_platform() && !f.MergedRet()
+    if is_platform && (is_java || f.Platform() && !owner.Java().is_nil()) && kotlins_result_is_not_null(f) {
+        changed = types.FunSymPtr.new_(f.get_())
+        changed.set_Ret_is_platform(false)
+        changed.set_Ret_is_nullable(false)
+        let read_only = if f.Ret_kind() == .Class { f.Ret_class().ReadOnly() } else { types.ClassSymPtr {} }
+        if !read_only.is_nil() && kotlins_result_is_read_only(f, read_only) { changed.set_Ret_class(read_only) }
+    }
+    let is_result_kept = changed == f
+    let takes_null = is_result_kept && is_platform && f.Ret_kind() != .Invalid
+    // A Java collection result that no mutability annotation of its own makes read-only or mutable takes a read-only one from the methods
+    // that it overrides, as K2 enhances it, at report level warn for warnings.
+    let takes_read_only = is_result_kept && javaCollection(f.Ret()) && (f.Ret_is_platform() || f.Ret_may_be_mutable()) && f.WarnRetMut() == .Unsaid
+    if !is_java || !takes_null && !takes_read_only && !f.Params().any_match({ p => !p.Type().IsPrimitive() }) { return changed }
+    let result = OverriddenResult {}
+    if takes_null || takes_read_only {
+        owner.Supertypes({ above =>
+            if above != owner && isJavaClass(above) && !jdkPackage(above.Name()) { c.add_overridden_result(f, above, takes_null, takes_read_only, mut result) }
+            true
+        })
+    }
+    // A Java collection result that isn't null stays a platform type, as an annotated one does (see JavaLoad.enhance_result).
+    if result.is_not_null {
+        if !javaCollection(f.Ret()) {
+            changed = copy_to_change(f, changed)
+            changed.set_Ret(f.Ret().NonNull())
+        }
+    } else if result.is_nullable {
+        changed = copy_to_change(f, changed)
+        changed.set_Ret(nullableJava(f.Ret()))
+    }
+    if result.is_read_only {
+        changed = copy_to_change(f, changed)
+        changed.set_Ret_class(f.Ret_class().ReadOnly())
+        changed.set_Ret_may_be_mutable(false)
+    } else if result.warns_read_only {
+        changed = copy_to_change(f, changed)
+        changed.set_WarnRetMut(.ReadOnly)
+    }
+    let with_params = c.with_inherited_params(f)
+    if with_params == f { return changed }
+    if changed == f { return with_params }
+    changed.set_Params(with_params.Params())
+    changed.set_BoxedParams(with_params.BoxedParams())
+    changed
+}
+
+/// What the Java methods that one overrides say of its result, as K2 selects it for a covariant position: not null if one of them says so, else
+/// nullable if one does.
+priv struct OverriddenResult {
+    is_not_null: bool = false
+    is_nullable: bool = false
+    is_read_only: bool = false
+    warns_read_only: bool = false
+}
+
+/// Adds what the methods of a Java class that `f` overrides say. Only an annotation's nullability, not null-marked code's default nor the
+/// JDK's predefined one, which is only its own methods'.
+priv fn CheckerPtr.add_overridden_result(c: CheckerPtr, f: types.FunSymPtr, above: types.ClassSymPtr, takes_null: bool, takes_read_only: bool, mut result: OverriddenResult) needs { arena.Memory } {
+    let methods = above.Methods().get(f.Name())
+    for i in 0..methods.len() {
+        let g = methods.at(i)
+        if g.Static() || g.Private() || g.Params().len() != f.Params().len() || !jvmDesc(g).eq(jvmDesc(f)) && !c.substOverrides(f, g) { continue }
+        let typ = g.Ret()
+        if takes_read_only && typ.kind == .Class {
+            result.is_read_only = result.is_read_only || typ.class == f.Ret_class().ReadOnly()
+            result.warns_read_only = result.warns_read_only || g.WarnRetMut() == .ReadOnly
+        }
+        if takes_null && !typ.is_platform && typ.kind != .Invalid && !g.MarkedRet() {
+            result.is_not_null = result.is_not_null || !types.MayBeNull(typ)
+            result.is_nullable = result.is_nullable || typ.is_nullable
+        }
+    }
+}
+
+/// Whether a Java method overrides a Kotlin member whose result can't be null: a Kotlin class's, a built-in collection type's, or a built-in
+/// class's, as Any's toString().
+///
+/// K2 takes the nullability of a Java method's result from what it overrides, so that `StringBuilder().toString()` and
+/// `ArrayList<Int>().iterator()` aren't null. The method is a Java class's, or the Java interface's member of a built-in collection type that
+/// doesn't declare it, MutableList's iterator() that MutableCollection does.
+priv fn kotlins_result_is_not_null(f: types.FunSymPtr) -> bool needs { arena.Memory } {
+    let is_not_null = false
+    f.Owner().Supertypes({ above =>
+        is_not_null = above != f.Owner() && says_result_is_not_null(above, f)
+        !is_not_null
+    })
+    is_not_null
+}
+
+priv fn says_result_is_not_null(class: types.ClassSymPtr, f: types.FunSymPtr) -> bool needs { arena.Memory } {
+    // The Java classes that are Kotlin built-in ones: Any's `toString(): String`, CharSequence's `subSequence(): CharSequence`.
+    if class.Name().is("java/lang/Object") { return f.Name().is("toString") && f.Params().len() == 0 }
+    if class.Name().is("java/lang/CharSequence") && f.Name().is("subSequence") && f.Params().len() == 2 { return true }
+    if isJavaClass(class) { return false }
+    class.Methods().get(f.Name()).any_match({ g =>
+        is_kotlins_for(g, f) && g.TypeParams().len() == f.TypeParams().len() && g.Name().eq(f.Name()) && definitelyNonNull(g.Ret())
+    })
+}
+
+/// Whether a method that a Kotlin class declares is one that a Java method overrides.
+priv fn is_kotlins_for(g: types.FunSymPtr, f: types.FunSymPtr) -> bool needs { arena.Memory } {
+    !g.Static() && !g.Private() && !g.Platform() && g.Params().len() == f.Params().len() && jvmDesc(g).eq(jvmDesc(f))
+}
+
+/// Whether the Kotlin members that a Java method overrides return a read-only collection type, and none another type: List for a Kotlin
+/// interface's List result, not for ArrayList's iterator(), which overrides MutableCollection's.
+priv fn kotlins_result_is_read_only(f: types.FunSymPtr, read_only: types.ClassSymPtr) -> bool needs { arena.Memory } {
+    let is_read_only = false
+    let is_other = false
+    f.Owner().Supertypes({ above =>
+        if above != f.Owner() && !isJavaClass(above) {
+            let methods = above.Methods().get(f.Name())
+            for i in 0..methods.len() {
+                let g = methods.at(i)
+                if !is_kotlins_for(g, f) { continue }
+                if g.Ret_kind() == .Class && g.Ret_class() == read_only { is_read_only = true } else { is_other = true }
+            }
+        }
+        !is_other
+    })
+    is_read_only && !is_other
+}
+
+/// Whether a Java method overrides a method of a generic supertype through the type arguments that its class gives it: B's `bar(String x)` of
+/// A's `bar(T x)`, for a B that extends `A<String>`, whose descriptors differ.
+pub fn CheckerPtr.substOverrides(c: CheckerPtr, f: types.FunSymPtr, g: types.FunSymPtr) -> bool needs { arena.Memory } {
+    if g.TypeParams().len() != 0 || f.TypeParams().len() != 0 || g.Owner().is_nil() || g.Owner().TypeParams().len() == 0 { return false }
+    let args = c.memberSubst(f.Owner().This(), g.Owner())
+    if args.is_nil() { return false }
+    for i in 0..f.Params().len() {
+        if !has_same_descriptor(f.Params().at(i).Type(), types.Subst_ApplyIn(args, g.Params().at(i).Type())) { return false }
+    }
+    true
+}
+
+/// Whether two types of parameters are the same on the JVM: an Int and Java's Integer aren't.
+priv fn has_same_descriptor(a: types.Type, b: types.Type) -> bool needs { arena.Memory } {
+    let (first, is_first) = types.ParamDesc(a)
+    let (second, is_second) = types.ParamDesc(b)
+    is_first && is_second && first.eq(second)
+}
+
+// The first supertype's parameters
+
+/// Gives a Kotlin member that a class of the program inherits the parameter types of a Java method of the same parameters that a supertype
+/// written before the one it comes through has, as K2's intersection override takes the first supertype's signature.
+///
+/// Of `class X : Base, Derived()`, where Derived overrides Java's `Base.remove(String)` or only declares a `delete(s: String)`, `x.remove(s)`
+/// takes Base's `String!` and a `String?` (KT-50850). The parameters are the same as the class sees them, with the type arguments that it gives
+/// the supertypes: those of a `Base<T>`'s `delete(T)` and a Derived's `delete(s: String)` in a `class X : Base<String>, Derived()`. Not of a
+/// Kotlin parameter of a function type with context parameters, which K2's intersection keeps whichever supertype is first (see
+/// has_contextual_twin).
+fn CheckerPtr.with_first_parameters(c: CheckerPtr, class: types.ClassSymPtr, methods: arena.Row<types.FunSymPtr>) -> arena.Row<types.FunSymPtr> needs { arena.Memory } {
+    if class.External() && !class.FromKotlin() { return methods }
+    replace_methods(methods, { f =>
+        let params = c.first_parameters(class, f)
+        if params.is_nil() {
+            f
+        } else {
+            let changed = types.FunSymPtr.new_(f.get_())
+            changed.set_Params(params)
+            changed
+        }
+    })
+}
+
+/// The parameters that the first supertype gives a method of a class, or nil if they're its own.
+priv fn CheckerPtr.first_parameters(c: CheckerPtr, class: types.ClassSymPtr, f: types.FunSymPtr) -> arena.Row<types.VarSymPtr> needs { arena.Memory } {
+    let nothing = arena.Row<types.VarSymPtr> {}
+    let owner = f.Owner()
+    if f.Static() || owner.is_nil() || owner == class || isJavaClass(owner) || f.Params().len() == 0 { return nothing }
+    for i in 0..class.Supers().len() {
+        let above = class.Supers().at(i)
+        if above.kind != .Class || above.class == owner { return nothing }
+        if above.class.IsSubclassOf(owner) {
+            // f's supertype comes first: f is as that one has it.
+            if above.class.External() && !above.class.FromKotlin() { return nothing }
+            let params = nothing
+            let methods = c.javaMethods(above.class, f.Name())
+            for j in 0..methods.len() {
+                let g = methods.at(j)
+                // Not another function of the same erasure, which @JvmName tells apart.
+                if g != f && g.Owner() == owner && g.JVM().eq(f.JVM()) && paramKey(g).eq(paramKey(f)) { params = g.Params() }
+            }
+            return params
+        }
+        let methods = c.javaMethods(above.class, f.Name())
+        for j in 0..methods.len() {
+            let g = methods.at(j)
+            if g.Static() || g.Owner().is_nil() || !isJavaClass(g.Owner()) { continue }
+            if c.parameters_as(class, f, g) is .Some(params) { return params }
+        }
+    }
+    nothing
+}
+
+/// The parameters of a Kotlin method with the platform types of those of a Java method, if both have the same ones to a class that inherits
+/// both. They're nil if the Java method's types are no different.
+priv fn CheckerPtr.parameters_as(c: CheckerPtr, class: types.ClassSymPtr, f: types.FunSymPtr, g: types.FunSymPtr) -> Option<arena.Row<types.VarSymPtr>> needs { arena.Memory } {
+    if g.Params().len() != f.Params().len() || g.TypeParams().len() != f.TypeParams().len() || g.Ext() != f.Ext() || f.Contexts().len() > 0 { return .None }
+    let args = c.memberSubst(class.This(), f.Owner())
+    let javas = c.memberSubst(class.This(), g.Owner())
+    if f.TypeParams().len() > 0 {
+        // g's type parameters are f's by position, with the same bounds.
+        let with_params = arena.Table.new<types.TypeParamSymPtr, types.Arg>()
+        with_params.set_all(javas)
+        javas = with_params
+        for i in 0..g.TypeParams().len() { javas.set(g.TypeParams().at(i), types.Arg { T: types.ParamType(f.TypeParams().at(i)) }) }
+        for i in 0..g.TypeParams().len() {
+            if !c.sameType(types.Subst_ApplyExact(args, f.TypeParams().at(i).Bound()), types.Subst_ApplyExact(javas, g.TypeParams().at(i).Bound())) { return .None }
+        }
+    }
+    let params: Vec<types.VarSymPtr> = []
+    let differs = false
+    for i in 0..f.Params().len() {
+        let param = types.VarSymPtr.new_(f.Params().at(i).get_())
+        let own = param.Type()
+        let other = g.Params().at(i).Type()
+        if !types.Type.same(own, other) {
+            if own.NonNull().Contexts() > 0 || !c.sameType(types.Subst_ApplyExact(args, own), types.Subst_ApplyExact(javas, invariantArray(other))) { return .None }
+        }
+        let typ = platform_like(own, other)
+        if !types.Type.same(typ, own) {
+            if !has_same_descriptor(own, typ) { return .None }
+            differs = true
+        }
+        param.set_Type(typ)
+        params.push(param)
+    }
+    .Some(if differs { arena.Row.of<types.VarSymPtr>(params) } else { arena.Row<types.VarSymPtr> {} })
+}
+
+/// Java's array type, an `Array<(out) String!>!`, as the `Array<String!>!` that it also is. Another type stays.
+pub fn invariantArray(typ: types.Type) -> types.Type needs { arena.Memory } {
+    if !typ.IsArray() || types.ArgsPtr.Len(typ.args) != 1 || types.ArgsPtr.Get(typ.args, 0).variance != .Out { return typ }
+    let array = typ
+    array.args = types.MakeArgs(arena.Row.of<types.Arg>([types.Arg { T: invariantArray(types.ArgsPtr.Get(typ.args, 0).T) }]))
+    array
+}
+
+/// A Kotlin type as the platform type that Java's for the same type is, and so for its type arguments: `List<T!>!` for a `List<T>` and Java's
+/// `List<String>`, in terms of the Kotlin type's own type parameters.
+priv fn platform_like(typ: types.Type, javas: types.Type) -> types.Type needs { arena.Memory } {
+    let count = types.ArgsPtr.Len(typ.args)
+    if typ.kind != .Class || javas.kind != .Class || count != types.ArgsPtr.Len(javas.args) { return if javas.is_platform { typ.Platform() } else { typ } }
+    let result = javas
+    if count > 0 {
+        let args: Vec<types.Arg> = []
+        for i in 0..count {
+            let own = types.ArgsPtr.Get(typ.args, i)
+            let arg = if own.variance == .Star { own } else { types.ArgsPtr.Get(javas.args, i) }
+            if arg.variance != .Star { arg.T = platform_like(own.T, arg.T) }
+            args.push(arg)
+        }
+        result.args = types.MakeArgs(arena.Row.of<types.Arg>(args))
+    }
+    result
+}

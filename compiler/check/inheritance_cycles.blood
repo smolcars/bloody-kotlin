@@ -1,0 +1,224 @@
+/// Finds the classes that inherit from themselves.
+namespace check
+
+/// The classes of the class path in which a search for a cycle goes on.
+@derive(Copy)
+enum LibraryClasses {
+    None
+    /// Those of the program's Java sources: `class K : J()` where Java has `class J extends K`.
+    JavaSources
+    All
+}
+
+/// A search for the supertypes that lead to `target`.
+priv struct CycleSearch {
+    classes: check.ClassTablePtr
+    library: LibraryClasses
+    target: types.ClassSymPtr
+    seen: arena.Table<types.ClassSymPtr, bool>
+}
+
+/// Whether `target` is among the supertypes of `class`.
+fn CheckerPtr.inherits(c: check.CheckerPtr, class: types.ClassSymPtr, target: types.ClassSymPtr, library: LibraryClasses) -> bool needs { arena.Memory } {
+    CycleSearch { classes: c.u().ext(), library: library, target: target, seen: arena.Table.new<types.ClassSymPtr, bool>() }.finds_above(class)
+}
+
+/// Whether `class` is `target` or inherits from it.
+priv fn CheckerPtr.leads_to(c: check.CheckerPtr, class: types.ClassSymPtr, target: types.ClassSymPtr, library: LibraryClasses) -> bool needs { arena.Memory } { class == target || c.inherits(class, target, library) }
+
+priv fn CycleSearch.finds(search: CycleSearch, class: types.ClassSymPtr) -> bool needs { arena.Memory } { class == search.target || search.finds_above(class) }
+
+priv fn CycleSearch.goes_into(search: CycleSearch, class: types.ClassSymPtr) -> bool needs { arena.Memory } {
+    if !class.External() { return true }
+    match search.library {
+        .None => false
+        .JavaSources => search.classes.javaSource(class)
+        .All => true
+    }
+}
+
+priv fn CycleSearch.finds_above(search: CycleSearch, class: types.ClassSymPtr) -> bool needs { arena.Memory } {
+    if search.seen.get(class) || !search.goes_into(class) { return false }
+    search.seen.set(class, true)
+    if class.External() {
+        // A Java class has its supertypes with their type arguments only if it's generic.
+        class.Ensure()
+        if !class.Super().is_nil() && search.finds(class.Super()) { return true }
+        for i in 0..class.Interfaces().len() {
+            let s = class.Interfaces().at(i)
+            if !s.is_nil() && search.finds(s) { return true }
+        }
+        return false
+    }
+    for i in 0..class.Supers().len() { if search.finds(class.Supers().at(i).class) { return true } }
+    let (d, is_declared) = syntax.ClassDeclPtr.narrow(class.Decl())
+    if !is_declared { return false }
+    for i in 0..d.Supers().len() { if search.finds_around(d.Supers().at(i)) { return true } }
+    false
+}
+
+/// Whether a class around the supertype leads to the target, if the supertype is written through it, as `A.N` or with a typealias. To
+/// find N among the nested classes of A and its supertypes, kotlinc has to know those: `class E : E.EE()` is a cycle.
+priv fn CycleSearch.finds_around(search: CycleSearch, supertype: syntax.SuperTypePtr) -> bool needs { arena.Memory } {
+    if supertype.Type().is_nil() || supertype.T_kind() != .Class || supertype.T_class().is_nil() || !search.is_written_through_outer(supertype) { return false }
+    let outer = outer_class(supertype.T_class())
+    while !outer.is_nil() {
+        if search.finds(outer) { return true }
+        outer = outer_class(outer)
+    }
+    false
+}
+
+/// The class around a class of the class path can't depend on the program, but one of its Java sources can: `interface T : J.N` is a
+/// cycle if J extends a subtype of T.
+priv fn CycleSearch.is_written_through_outer(search: CycleSearch, supertype: syntax.SuperTypePtr) -> bool needs { arena.Memory } {
+    let class = supertype.T_class()
+    if !search.goes_into(class) || outer_class(class).is_nil() { return false }
+    let written = supertype.Type().Name()
+    let simple = class.Name().from(characters.last_index_any(class.Name(), arena.text("/$")) + 1)
+    written.contains(arena.text(".")) || !written.eq(simple)
+}
+
+/// The class around `class`, also one of the Java sources that isn't inner.
+priv fn outer_class(class: types.ClassSymPtr) -> types.ClassSymPtr needs { arena.Memory } {
+    if !class.External() { return class.Outer() }
+    class.Ensure()
+    if class.Outer().is_nil() { class.SourceOuter() } else { class.Outer() }
+}
+
+/// Finds the classes of the file that inherit from themselves. It runs for all files before `checkSupers` breaks the cycles, so that
+/// each class in one is reported.
+pub fn CheckerPtr.findCycles(c: check.CheckerPtr) needs { arena.Memory } {
+    // Classes of the class path can inherit from those of the program that take the place of theirs: an `interface ToSubstitute :
+    // Intermediate` is a cycle if the dependency has `interface Intermediate : ToSubstitute`.
+    let library: LibraryClasses = if c.u().shadowing() { .All } else { .JavaSources }
+    for i in 0..c.classes().len() {
+        let d = c.classes().at(i)
+        let class = d.Sym()
+        c.find_cycles_through_delegates(d, library)
+        if !c.inherits(class, class, library) { continue }
+        c.set_cyclic(c.cyclic().with(d))
+        c.report_cyclic_aliases(d, library)
+        for k in 0..d.Supers().len() {
+            let supertype = d.Supers().at(k)
+            if !supertype.Delegate().is_nil() || supertype.Type().is_nil() || supertype.T_kind() != .Class || supertype.T_class().is_nil() { continue }
+            if c.leads_to(supertype.T_class(), class, library) { c.drop_final_error(supertype) }
+        }
+        let kept = class.Supers().duplicate().remove_matching({ t => t.kind == .Class && c.leads_to(t.class, class, library) })
+        if c.cyclicKeep().is_nil() { c.set_cyclicKeep(arena.Table.new<syntax.ClassDeclPtr, arena.Row<types.Type>>()) }
+        c.cyclicKeep().set(d, kept)
+        c.choose_places(d, library)
+    }
+}
+
+/// Finds the cycles through a class delegated to. That is no supertype, but kotlinc finds `class C(c: C) : C by c`.
+priv fn CheckerPtr.find_cycles_through_delegates(c: check.CheckerPtr, d: syntax.ClassDeclPtr, library: LibraryClasses) needs { arena.Memory } {
+    for i in 0..d.Supers().len() {
+        let supertype = d.Supers().at(i)
+        let (t, is_class) = c.delegatedClasses().read(supertype)
+        if !is_class || !c.leads_to(t.class, d.Sym(), library) { continue }
+        c.drop_final_error(supertype)
+        if t.class == d.Sym() && !supertype.Delegate().is_nil() {
+            // `typealias H = G` for `class G : H by h` is recursive.
+            let alias = c.alias_of_supertype(d, supertype)
+            if !alias.is_nil() { c.report_recursive_alias(alias) }
+        }
+        c.report(supertype.Type().P(), "CYCLIC_INHERITANCE_HIERARCHY", "there's a cycle in the inheritance hierarchy for this type")
+    }
+}
+
+/// Drops the error that a supertype is final. kotlinc only reports the cycle through it.
+priv fn CheckerPtr.drop_final_error(c: check.CheckerPtr, supertype: syntax.SuperTypePtr) needs { arena.Memory } {
+    let at = supertype.Type().P()
+    c.set_errs(c.errs().remove_matching({ error => error.Name().is("FINAL_SUPERTYPE") && syntax.Pos.same(error.Pos(), at) }))
+}
+
+/// The program's typealias that a supertype of `d` names, or nil.
+priv fn CheckerPtr.alias_of_supertype(c: check.CheckerPtr, d: syntax.ClassDeclPtr, supertype: syntax.SuperTypePtr) -> types.AliasSymPtr needs { arena.Memory } {
+    let class = c.lookupCls()
+    c.set_lookupCls(d.Sym().Outer())
+    let alias = c.lookupAlias(supertype.Type().Name())
+    c.set_lookupCls(class)
+    if alias.is_nil() || alias.Decl().is_nil() || c.u().aliasFile().get(alias).is_nil() { types.AliasSymPtr {} } else { alias }
+}
+
+priv fn CheckerPtr.report_recursive_alias(c: check.CheckerPtr, alias: types.AliasSymPtr) needs { arena.Memory } {
+    let d = syntax.TypeAliasDeclPtr.expect(alias.Decl())
+    c.u().aliasFile().get(alias).report(d.Type().P(), "RECURSIVE_TYPEALIAS_EXPANSION", "recursive type alias in expansion: ${alias.Name().to_str()}")
+}
+
+/// Reports the typealiases among the supertypes of `d` that expand to it, or to a class nested in one of its cycle:
+///
+///     class A : B() { open class Nested<T> }
+///     typealias ANested<T> = A.Nested<T>
+///     open class B : ANested<Int>()
+priv fn CheckerPtr.report_cyclic_aliases(c: check.CheckerPtr, d: syntax.ClassDeclPtr, library: LibraryClasses) needs { arena.Memory } {
+    for i in 0..d.Supers().len() {
+        let supertype = d.Supers().at(i)
+        if supertype.Type().is_nil() || supertype.T_kind() != .Class { continue }
+        let alias = c.alias_of_supertype(d, supertype)
+        if alias.is_nil() { continue }
+        let is_recursive = supertype.T_class() == d.Sym()
+        let outer = supertype.T_class().Outer()
+        while !is_recursive && !outer.is_nil() {
+            is_recursive = c.leads_to(outer, d.Sym(), library)
+            outer = outer.Outer()
+        }
+        if is_recursive { c.report_recursive_alias(alias) }
+    }
+}
+
+/// Chooses where to report the cycle of the class `d`. Without a place, that's the class itself.
+priv fn CheckerPtr.choose_places(c: check.CheckerPtr, d: syntax.ClassDeclPtr, library: LibraryClasses) needs { arena.Memory } {
+    let class = d.Sym()
+    let is_shadowing = c.u().shadowing()
+    if !is_shadowing && c.is_closed_by_later_file(class, library) {
+        c.report_cycle_at(d, arena.Row<syntax.Pos> {})
+        return
+    }
+    // A cycle through the class path or Java is reported at the supertypes that lead back, or whose outer classes do: `interface T :
+    // J.Nested` for a J that inherits from T.
+    if !is_shadowing && c.inherits(class, class, .None) { return }
+    let places: Vec<syntax.Pos> = []
+    for i in 0..d.Supers().len() {
+        let supertype = d.Supers().at(i)
+        if supertype.Type().is_nil() || supertype.T_kind() != .Class { continue }
+        let s = supertype.T_class()
+        while !s.is_nil() && !c.leads_to(s, class, library) { s = outer_class(s) }
+        if !s.is_nil() { places.push(supertype.Type().P()) }
+    }
+    c.report_cycle_at(d, arena.Row.of<syntax.Pos>(places))
+}
+
+/// Whether another class of the cycle is in a later file. kotlinc resolves the supertypes of one file after the other, ordered by
+/// path, and only reports a cycle in the one that closes it:
+///
+///     open class A : B()   // a.kt: no error
+///     open class B : A()   // b.kt: CYCLIC_INHERITANCE_HIERARCHY
+priv fn CheckerPtr.is_closed_by_later_file(c: check.CheckerPtr, class: types.ClassSymPtr, library: LibraryClasses) -> bool needs { arena.Memory } {
+    let path = c.file().Path()
+    let walk = c.u().classFile().walk()
+    while walk.next() is .Some((other, value)) {
+        if value.cmp(path) > 0 && other != class && c.inherits(class, other, library) && c.inherits(other, class, library) { return true }
+    }
+    false
+}
+
+priv fn CheckerPtr.report_cycle_at(c: check.CheckerPtr, d: syntax.ClassDeclPtr, places: arena.Row<syntax.Pos>) needs { arena.Memory } {
+    if c.cyclicAt().is_nil() { c.set_cyclicAt(arena.Table.new<syntax.ClassDeclPtr, arena.Row<syntax.Pos>>()) }
+    c.cyclicAt().set(d, places)
+}
+
+/// Reports a supertype that is in a cycle, or that inherits from a class in one, if the class is of the program's Java sources: javac
+/// refuses `interface A extends A`. kotlinc runs out of stack when it generates code for a subclass.
+fn CheckerPtr.javaCycle(c: check.CheckerPtr, supertype: syntax.SuperTypePtr) needs { arena.Memory } {
+    if supertype.Type().is_nil() || supertype.T_kind() != .Class || supertype.T_class().is_nil() || !c.is_java_source(supertype.T_class()) { return }
+    let cyclic = types.ClassSymPtr {}
+    supertype.T_class().Supertypes({ s =>
+        if c.is_java_source(s) && c.inherits(s, s, .JavaSources) { cyclic = s }
+        cyclic.is_nil()
+    })
+    if !cyclic.is_nil() { c.report(supertype.Type().P(), "", "there's a cycle in the inheritance hierarchy of '${cyclic.DisplayName().to_str()}'") }
+}
+
+priv fn CheckerPtr.is_java_source(c: check.CheckerPtr, class: types.ClassSymPtr) -> bool needs { arena.Memory } { class.External() && c.u().ext().javaSource(class) }

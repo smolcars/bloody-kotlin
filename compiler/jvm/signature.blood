@@ -4,9 +4,15 @@ namespace jvm
 /// Where a signature names type variables, as in `TT;`. None if the text isn't a whole
 /// signature of a class, a method or a field.
 pub fn type_variables(text: [u8]) -> Option<Vec<Span>> {
-    let s = Signature { text: text }
-    s.whole() catch { Unreadable.NotASignature => return .None }
-    .Some(s.variables)
+    let s = Signature.of(text) ?? { return .None }
+    .Some([Span { start: name.start - 1, end: name.end + 1 } for name in s.variables()])
+}
+
+/// The names of the type variables, in the order of the text.
+priv fn Signature.variables(s: Signature) -> Vec<Span> {
+    let names: Vec<Span> = []
+    for t in s.types { if t is .Variable(name) { names.push(name) } }
+    names
 }
 
 /// Whether the method or class of a signature declares type parameter `name` itself, as `T` in
@@ -15,10 +21,8 @@ pub fn declares_type_parameter(text: [u8], name: [u8]) -> bool {
     let s = Signature { text: text }
     if !s.take('<') { return false }
     while !s.take('>') {
-        let start = s.at
-        s.type_parameter() catch { _ => return false }
-        let after = start + name.len()
-        if after < text.len() && text[start..after] == name && text[after] == ':' { return true }
+        let parameter = s.type_parameter() catch { _ => return false }
+        if s.name(parameter.name) == name { return true }
     }
     false
 }
@@ -26,21 +30,88 @@ pub fn declares_type_parameter(text: [u8], name: [u8]) -> bool {
 @derive(Copy)
 priv enum Unreadable { NotASignature }
 
-/// A signature that is read up to `at`, and the type variables in that part.
-priv struct Signature { text: [u8], at: u64 = 0, variables: Vec<Span> = [] }
+/// A type in a signature. Names are parts of its text.
+@derive(Copy)
+pub enum SignatureType {
+    /// The letter of a primitive type, or `V`.
+    Primitive(u8)
+    /// The reader of Java sources also writes the variable's class, where the name alone means another one: `T.p/G`.
+    Variable(Span)
+    Array(arena.Id<SignatureType>)
+    /// A class, and then each one inside of it that has type arguments of its own or of a class around it.
+    Class(arena.List<NamedClass>)
+}
+
+@derive(Copy)
+pub struct NamedClass { pub name: Span, pub arguments: arena.List<TypeArgument> }
+
+@derive(Copy)
+pub enum TypeArgument { Any, Exact(arena.Id<SignatureType>), Extends(arena.Id<SignatureType>), Super(arena.Id<SignatureType>) }
+
+@derive(Copy)
+pub struct SignatureParameter { pub name: Span, pub bounds: arena.List<SignatureBound> }
+
+/// A bound of a type parameter. Class files count the bounds, and also an empty first one: `T::LNamed;`.
+@derive(Copy)
+pub struct SignatureBound { pub number: u8, pub bound: arena.Id<SignatureType> }
+
+/// A signature that is read up to `at`, and the types in that part.
+pub struct Signature {
+    pub text: [u8]
+    priv is_descriptor: bool = false
+    priv at: u64 = 0
+    pub types: Vec<SignatureType> = []
+    pub classes: Vec<NamedClass> = []
+    pub arguments: Vec<TypeArgument> = []
+    pub bounds: Vec<SignatureBound> = []
+    pub type_parameters: Vec<SignatureParameter> = []
+    /// The supertypes of a class, the parameters of a method, or the type of a field.
+    pub parts: Vec<arena.Id<SignatureType>> = []
+    pub result: Option<arena.Id<SignatureType>> = .None
+}
+
+/// Reads the signature of a class, a method or a field.
+pub fn Signature.of(text: [u8]) -> Option<Signature> from { text } { (Signature { text: text }).read() }
+
+/// Reads the descriptor of a method or a field, where a class's name can have the characters of type arguments too.
+pub fn Signature.of_descriptor(text: [u8]) -> Option<Signature> from { text } { (Signature { text: text, is_descriptor: true }).read() }
+
+priv fn Signature.read(move s: Signature) -> Option<Signature> from { s } {
+    s.whole() catch { Unreadable.NotASignature => return .None }
+    .Some(move s)
+}
+
+/// The type that a field's descriptor or signature is. Nothing for the signature of a method or a class.
+pub fn Signature.only_type(s: Signature) -> Option<arena.Id<SignatureType>> {
+    if s.parts.len() == 1 && s.result is .None && s.type_parameters.is_empty() { .Some(s.parts[0]) } else { .None }
+}
+
+pub fn Signature.name(s: Signature, span: Span) -> [u8] from { s } { s.text[span.start.to_u64()..span.end.to_u64()] }
 
 priv fn Signature.whole(mut s: Signature) fails { Unreadable } {
     let generic = s.take('<')
-    if generic { while !s.take('>') { s.type_parameter()? } }
+    if generic {
+        while !s.take('>') {
+            let parameter = s.type_parameter()?
+            s.type_parameters.push(parameter)
+        }
+    }
     if s.take('(') {
-        while !s.take(')') { s.typ()? }
-        if !s.take('V') { s.typ()? }
-        while s.take('^') { s.reference()? }
+        while !s.take(')') {
+            let parameter = s.typ()?
+            s.parts.push(parameter)
+        }
+        s.result = .Some(if s.take('V') { arena.add(mut s.types, .Primitive('V')) } else { s.typ()? })
+        while s.take('^') { let _ = s.reference()? }
     } else {
         // A field has one type. A class has one for each supertype, which are classes.
         let class = generic || s.peek() == 'L'
-        s.reference()?
-        while class && s.peek() == 'L' { s.reference()? }
+        let first = if class { s.reference()? } else { s.typ()? }
+        s.parts.push(first)
+        while class && s.peek() == 'L' {
+            let next = s.reference()?
+            s.parts.push(next)
+        }
     }
     if s.at < s.text.len() { fail .NotASignature }
 }
@@ -54,47 +125,64 @@ priv fn Signature.is_at_parameter(s: Signature) -> bool {
 
 /// `T:Ljava/lang/Object;`, or `T::LNamed;` where the bound is an interface. The bound can also be
 /// missing: `T:`.
-priv fn Signature.type_parameter(mut s: Signature) fails { Unreadable } {
-    s.name()?
+priv fn Signature.type_parameter(mut s: Signature) -> SignatureParameter fails { Unreadable } {
+    let name = s.read_name()?
     if !s.take(':') { fail .NotASignature }
-    if s.peek() is 'L' | 'T' | '[' && !s.is_at_parameter() { s.reference()? }
-    while s.take(':') { s.reference()? }
+    let bounds: Vec<SignatureBound> = []
+    if s.peek() is 'L' | 'T' | '[' && !s.is_at_parameter() { bounds.push(SignatureBound { number: 0, bound: s.reference()? }) }
+    let number: u8 = 1
+    while s.take(':') {
+        bounds.push(SignatureBound { number: number, bound: s.reference()? })
+        if number < 255 { number += 1 }
+    }
+    SignatureParameter { name: name, bounds: arena.place(mut s.bounds, bounds) }
 }
 
-priv fn Signature.typ(mut s: Signature) fails { Unreadable } {
-    if s.peek() is 'B' | 'C' | 'D' | 'F' | 'I' | 'J' | 'S' | 'Z' { s.at += 1 } else { s.reference()? }
+priv fn Signature.typ(mut s: Signature) -> arena.Id<SignatureType> fails { Unreadable } {
+    let letter = s.peek()
+    if !(letter is 'B' | 'C' | 'D' | 'F' | 'I' | 'J' | 'S' | 'Z') { return s.reference()? }
+    s.at += 1
+    arena.add(mut s.types, .Primitive(letter))
 }
 
-priv fn Signature.reference(mut s: Signature) fails { Unreadable } {
-    let start = s.at
-    if s.take('[') { return s.typ()? }
+priv fn Signature.reference(mut s: Signature) -> arena.Id<SignatureType> fails { Unreadable } {
+    if s.take('[') {
+        let element = s.typ()?
+        return arena.add(mut s.types, .Array(element))
+    }
     if s.take('T') {
-        s.name()?
-        if !s.take(';') { fail .NotASignature }
-        s.variables.push(Span { start: start.to_u32(), end: s.at.to_u32() })
-        return
+        let start = s.at
+        while !(s.peek() is 0 | ';' | ':' | '<' | '>' | '[') { s.at += 1 }
+        let name = Span { start: start.to_u32(), end: s.at.to_u32() }
+        if s.at == start || !s.take(';') { fail .NotASignature }
+        return arena.add(mut s.types, .Variable(name))
     }
     if !s.take('L') { fail .NotASignature }
+    let classes: Vec<NamedClass> = []
     loop {
         // A class, and behind a `.` one inside of it.
-        s.name()?
-        if s.take('<') { while !s.take('>') { s.type_argument()? } }
-        if s.take(';') { return }
+        let name = s.read_name()?
+        let arguments: Vec<TypeArgument> = []
+        if s.take('<') { while !s.take('>') { arguments.push(s.type_argument()?) } }
+        classes.push(NamedClass { name: name, arguments: arena.place(mut s.arguments, arguments) })
+        if s.take(';') { return arena.add(mut s.types, .Class(arena.place(mut s.classes, classes))) }
         if !s.take('.') { fail .NotASignature }
     }
 }
 
-priv fn Signature.type_argument(mut s: Signature) fails { Unreadable } {
-    if s.take('*') { return }
-    let _ = s.take('+') || s.take('-')
-    s.reference()?
+priv fn Signature.type_argument(mut s: Signature) -> TypeArgument fails { Unreadable } {
+    if s.take('*') { return .Any }
+    if s.take('+') { return .Extends(s.reference()?) }
+    if s.take('-') { return .Super(s.reference()?) }
+    .Exact(s.reference()?)
 }
 
-/// Goes behind a name. It can have any character but these, so also `(`, `-` or `*`.
-priv fn Signature.name(mut s: Signature) fails { Unreadable } {
+/// Goes behind a name. It can have any character but these, so also `(`, `-` or `*`. That of a descriptor ends at the `;`.
+priv fn Signature.read_name(mut s: Signature) -> Span fails { Unreadable } {
     let start = s.at
-    while !(s.peek() is 0 | ';' | ':' | '<' | '>' | '.' | '[') { s.at += 1 }
+    while !(s.peek() is 0 | ';') && (s.is_descriptor || !(s.peek() is ':' | '<' | '>' | '.' | '[')) { s.at += 1 }
     if s.at == start { fail .NotASignature }
+    Span { start: start.to_u32(), end: s.at.to_u32() }
 }
 
 /// The next character, or 0 at the end.
@@ -129,6 +217,15 @@ test "type variables are found in signatures" {
     for text in misplaced { assert found(text) == "none" }
 }
 
+test "a class in a descriptor can have any name" {
+    let text = b"([Lp/A<B:C>;I)Lp/D;"
+    assert Signature.of(text) is .None
+    let .Some(s) = Signature.of_descriptor(text) else { assert false; return }
+    let .Array(element) = s.parts[0].of(s.types) else { assert false; return }
+    let .Class(names) = element.of(s.types) else { assert false; return }
+    assert s.parts.len() == 2 && s.name(names.at(s.classes, 0).name) == b"p/A<B:C>"
+}
+
 test "a signature declares its type parameters" {
     let text = b"<T:Ljava/lang/Object;Two::LTT;>(TT;TOne;)V"
     assert declares_type_parameter(text, b"T")
@@ -137,4 +234,54 @@ test "a signature declares its type parameters" {
     for name in others { assert !declares_type_parameter(text, name) }
     assert !declares_type_parameter(b"(TT;)V", b"T")
     assert !declares_type_parameter(b"<T", b"T")
+}
+
+/// A type with all its parts in brackets.
+priv fn shown(s: Signature, id: arena.Id<SignatureType>) -> str {
+    match id.of(s.types) {
+        .Primitive(letter) => std.text.from_utf8_lossy([letter])
+        .Variable(span) => std.text.from_utf8_lossy(s.name(span))
+        .Array(element) => "[${shown(s, element)}]"
+        .Class(classes) => {
+            let all = ""
+            for c in classes.of(s.classes) {
+                all.push("(${std.text.from_utf8_lossy(s.name(c.name))}")
+                for a in c.arguments.of(s.arguments) {
+                    all.push(match a {
+                        .Any => " *"
+                        .Exact(t) => " ${shown(s, t)}"
+                        .Extends(t) => " +${shown(s, t)}"
+                        .Super(t) => " -${shown(s, t)}"
+                    })
+                }
+                all.push(")")
+            }
+            all
+        }
+    }
+}
+
+test "a signature is read into types" {
+    let .Some(s) = Signature.of(b"<T:Ljava/lang/Object;U::LA;:LB<TT;>;>([[ILMap<-TT;+[TU;>.In<*>;TT.p/G;)V^TE;") else {
+        assert false
+        return
+    }
+    assert [std.text.from_utf8_lossy(s.name(p.name)) for p in s.type_parameters] == ["T", "U"]
+    let bounds = [(b.number, shown(s, b.bound)) for b in s.type_parameters[1].bounds.of(s.bounds)]
+    assert bounds == [(1u8, "(A)"), (2u8, "(B T)")]
+    assert [shown(s, part) for part in s.parts] == ["[[I]]", "(Map -T +[U])(In *)", "T.p/G"]
+    assert s.result is .Some(result) && shown(s, result) == "V"
+    let .Some(class) = Signature.of(b"LA;LB<LC;>;") else {
+        assert false
+        return
+    }
+    assert [shown(class, part) for part in class.parts] == ["(A)", "(B (C))"]
+    let .Some(field) = Signature.of(b"[J") else {
+        assert false
+        return
+    }
+    assert [shown(field, part) for part in field.parts] == ["[J]"]
+    assert field.only_type() is .Some(_)
+    assert class.only_type() is .None && s.only_type() is .None
+    assert Signature.of(b"()V") is .Some(method) && method.only_type() is .None
 }

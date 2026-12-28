@@ -1,2283 +1,698 @@
+/// Takes the `contract { }` off the start of functions, as it does nothing at run time, and describes it to `checks`, which knows what
+/// it says and what is wrong with it.
 namespace check
 
-// readCall returns the call of its getter that property read x is, if
-// the getter has a contract: a.p, p of an implicit receiver, or a
-// property with context parameters.
-@overflow(wrap)
-pub fn readCall(x: syntax.Node) -> syntax.CallPtr needs { rt.Go } {
-    match syntax.node(x) {
-        .Member(x) => {
-            return check.getterCall(x)
-        }
-        .Ident(x) => {
-            if !x.Call().is_nil() {
-                if check.hasContract(x.Call().Sym()) {
-                    return x.Call()
-                }
-                return syntax.CallPtr {}
-            }
-            if !x.Member().is_nil() {
-                return check.getterCall(x.Member())
-            }
-            if !x.Sym().is_nil() && x.Sym().Kind() == types.Global {
-                // A top-level property.
-                let g = x.Sym().Getter()
-                if g.is_nil() {
-                    g = x.Sym().contracts()[0]
-                }
-                if check.hasContract(g) {
-                    let call = syntax.CallPtr.new_(syntax.Call { Fun: x.as_node(), Sym: g })
-                    call.set_P(x.P())
-                    return call
-                }
-            }
-        }
-        _ => {}
-    }
-    return syntax.CallPtr {}
+/// A function or accessor that can have a contract.
+@derive(Copy)
+priv struct ContractPlace {
+    function: syntax.FunDeclPtr
+    /// The property of an accessor, or nil
+    property: syntax.PropDeclPtr
+    /// The class around it, or nil
+    class: syntax.ClassDeclPtr
 }
 
-// condReturnsType returns t, the type of call x, as its contract's
-// cond implies returnsNotNull() makes it where the arguments' types
-// tell that cond holds: not nullable (ConditionImpliesReturnsContracts).
-// Of a boxed primitive, Int? as Int, code generation unboxes the result.
-@overflow(wrap)
-pub fn CheckerPtr.condReturnsType(c: check.CheckerPtr, x: syntax.CallPtr, t: types.Type) -> types.Type needs { rt.Go } {
-    let f = x.Sym()
-    if f.is_nil() || f.CondReturns().len() == 0 || (!types.MayBeNull(t)) || t.HasVars() {
-        return t
-    }
-    let nn = t.NonNull()
-    if nn.K == types.TypeParam || (nn.K == types.Class && types.ClassSymPtr.Value(nn.C)) {
-        return t
-    }
-    if c.condReturnsNotNull(x) {
-        return nn
-    }
-    return t
-}
-
-// isNameRef reports whether x reads a variable or property by its name:
-// x, this or a.x, not a literal or a call.
-@overflow(wrap)
-pub fn isNameRef(x: syntax.Node) -> bool needs { rt.Go } {
-    match syntax.node(check.unchecked(x)) {
-        .Ident(_) | .This(_) => {
-            return true
-        }
-        .Member(x) => {
-            return check.isNameRef(x.X()) || !x.Prop().is_nil() || !x.Getter().is_nil()
-        }
-        _ => {}
-    }
-    return false
-}
-
-// condReturnsNotNull reports whether call x's contract's cond implies
-// returnsNotNull() holds for its arguments, as they are once it returns:
-// with what its returns() implies (this != null) tells.
-@overflow(wrap)
-pub fn CheckerPtr.condReturnsNotNull(c: check.CheckerPtr, x: syntax.CallPtr) -> bool needs { rt.Go } {
-    let f = x.Sym()
-    if f.is_nil() || f.CondReturns().len() == 0 {
-        return false
-    }
-    check.CheckerPtr.push(c)
-    defer { check.CheckerPtr.pop(c) }
-    let t2_ = c.contractNarrows(x, -1)
-    let t3_ = c.r#scope().narrows().push_all(t2_)
-    c.r#scope().set_narrows(t3_)
-    let items = f.CondReturns()
-    for index in 0i64..items.len() {
-        let e = items.at(index)
-        if e.Returns == 2 && c.condHolds(x, f, e) {
-            return true
-        }
-    }
-    return false
-}
-
-// condHolds reports whether the types of call x's arguments tell that
-// condition e of f's contract holds.
-@overflow(wrap)
-pub fn CheckerPtr.condHolds(c: check.CheckerPtr, x: syntax.CallPtr, f: types.FunSymPtr, e: types.Effect) -> bool needs { rt.Go } {
-    let arg = check.effectArg(x, f, e)
-    if arg.is_nil() || e.Holds {
-        return false
-    }
-    let at = syntax.node(arg).Type()
-    let (k, ok) = c.narrowKeyOf(arg)
-    if ok {
-        if check.isVar(k.sym) && c.nestedAssigns().get(k.sym).len() > 0 {
-            return false
-            // a var a closure assigns: K2 tells nothing of it
-        }
-        at = k.t
-    }
-    if at.K == types.Invalid || at.HasVars() {
-        return false
-    }
-    if e.Null && (!e.Not) {
-        return at.K == types.Null || (at.K == types.Nothing && at.N)
-    } else if e.Is.is_nil() {
-        return (!types.MayBeNull(at)) || c.impliedNotNull(arg)
-    }
-    let r#is = check.callTypeArgs(x, f, e.Is.get_())
-    if r#is.HasParams() {
-        return false
-    }
-    if !e.Not {
-        return c.subtype(at, r#is)
-    }
-    // x !is T: of a type no T is, or known not to be one.
-    if types.MayBeNull(at) && types.MayBeNull(r#is) {
-        return false
-    }
-    let nn = at.NonNull()
-    let ist = r#is.NonNull()
-    if nn.K == types.Null || nn.K == types.Nothing {
-        return (!types.MayBeNull(r#is)) || (nn.K == types.Nothing && (!at.N))
-    }
-    let (k, ok) = c.narrowKeyOf(arg)
-    if ok && ist.K == types.Class && c.knownNotIs(k, ist.C) {
-        return true
-    }
-    if nn.K == types.Any || ist.K == types.Any || c.subtype(nn, ist) || c.subtype(ist, nn) {
-        return false
-    }
-    // Unrelated types no value has both of: one of them final, or both
-    // classes, not interfaces.
-    return check.CheckerPtr_condHolds_final(nn) || check.CheckerPtr_condHolds_final(ist) || (check.CheckerPtr_condHolds_class(nn) && check.CheckerPtr_condHolds_class(ist))
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_condHolds_final(t: types.Type) -> bool needs { rt.Go } {
-    return t.K != types.Class || (types.ClassSymPtr.Final(t.C) && (!types.ClassSymPtr.Interface(t.C)))
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_condHolds_class(t: types.Type) -> bool needs { rt.Go } {
-    return t.K != types.Class || (!types.ClassSymPtr.Interface(t.C))
-}
-
-// effectArg returns the argument of call x of f that effect e is about,
-// or nil.
-@overflow(wrap)
-pub fn effectArg(x: syntax.CallPtr, f: types.FunSymPtr, e: types.Effect) -> syntax.Node needs { rt.Go } {
-    if e.Param < 0 {
-        let (m, ok) = syntax.MemberPtr.narrow(x.Fun())
-        if (!ok) || m.Safe() {
-            return syntax.Node {}
-        }
-        if syntax.node(m.X()) is .Checked(ch) {
-            return ch.X()
-        }
-        return m.X()
-    }
-    let i = e.Param - f.Params().len()
-    if i >= 0 {
-        if i < x.Ctx().len() {
-            return x.Ctx().at(i)
-        }
-        return syntax.Node {}
-    }
-    let items = x.Args()
-    for k in 0i64..items.len() {
-        let a = items.at(k)
-        let i = k
-        if k < x.ArgMap().len() {
-            i = x.ArgMap().at(k)
-        }
-        if i == e.Param {
-            return a
-        }
-    }
-    return syntax.Node {}
-}
-
-// impliedNotNull reports whether arg, a condition's argument, counts as
-// not null for a cond implies returnsNotNull() effect as K2 counts it:
-// a call, or a local val it initializes, whose function's
-// returnsNotNull() implies conditions that all hold for its arguments,
-// impliesReturn(returnNotNullImplies(x)) for a returnNotNullImplies(x)
-// whose contract says x is String, of an x that is one.
-@overflow(wrap)
-pub fn CheckerPtr.impliedNotNull(c: check.CheckerPtr, arg: syntax.Node) -> bool needs { rt.Go } {
-    let arg = arg
-    arg = check.unchecked(arg)
-    let (id, ok) = syntax.IdentPtr.narrow(arg)
-    if ok {
-        let v = id.Sym()
-        if v.is_nil() || v.Kind() != types.Local || v.Mutable() {
-            return false
-        }
-        let (d, ok) = syntax.VarStmtPtr.narrow(v.Decl())
-        if (!ok) || !d.Delegate().is_nil() || d.Init().is_nil() {
-            return false
-        }
-        arg = check.unchecked(d.Init())
-    }
-    let (x, ok) = syntax.CallPtr.narrow(arg)
-    if (!ok) || x.Sym().is_nil() || c.impliesDepth() > 8 {
-        return false
-    }
-    c.set_impliesDepth(c.impliesDepth() + 1)
-    defer { c.set_impliesDepth(c.impliesDepth() - 1) }
-    check.CheckerPtr.push(c)
-    defer { check.CheckerPtr.pop(c) }
-    let t3_ = c.contractNarrows(x, -1)
-    let t4_ = c.r#scope().narrows().push_all(t3_)
-    c.r#scope().set_narrows(t4_)
-    let found = false
-    let items = x.Sym().Implies()
-    for index in 0i64..items.len() {
-        let e = items.at(index)
-        if e.Returns != 2 {
-            continue
-        }
-        if e.Or.len() > 0 || (!c.condHolds(x, x.Sym(), e)) {
-            return false
-        }
-        found = true
-    }
-    return found
-}
-
-// callTypeArgs returns t, a type of f's contract, with f's type
-// parameters replaced by call x's type arguments: value is R for its R.
-@overflow(wrap)
-pub fn callTypeArgs(x: syntax.CallPtr, f: types.FunSymPtr, t: types.Type) -> types.Type needs { rt.Go } {
-    let targs = x.Reified()
-    if targs.is_nil() {
-        targs = x.ContractTypes()
-    }
-    if (!t.HasParams()) || targs.len() != f.TypeParams().len() {
-        return t
-    }
-    let sub = rt.Map.make<types.TypeParamSymPtr, types.Arg>(0)
-    let items = f.TypeParams()
-    for i in 0i64..items.len() {
-        let tp = items.at(i)
-        sub.set(tp, types.Arg { T: targs.at(i) })
-    }
-    return types.Subst_Apply(sub, t)
-}
-
-// knownNotIs reports whether the value of narrowing key k is known not to
-// be a cls, as after x !is Number for an Int.
-@overflow(wrap)
-pub fn CheckerPtr.knownNotIs(c: check.CheckerPtr, k: check.Narrow, cls: types.ClassSymPtr) -> bool needs { rt.Go } {
-    let s = c.r#scope()
-    while !s.is_nil() {
-        let items = s.narrows()
-        for index in 0i64..items.len() {
-            let n = items.at(index)
-            if n.sym != k.sym || n.recv != k.recv || n.not.is_nil() {
-                continue
-            }
-            if n.not.classes().any_match({ item => check.CheckerPtr_knownNotIs_f1(cls, item) }) {
-                return true
-            }
-        }
-        s = s.parent()
-    }
-    return false
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_knownNotIs_f1(cls: types.ClassSymPtr, e: types.ClassSymPtr) -> bool needs { rt.Go } {
-    return cls.IsSubclassOf(e)
-}
-
-// condContractNarrows returns the smart casts that the contract of call
-// x, a condition, gives where it is true and where it is false: those
-// of returns(true) and returns(false), and of returnsNotNull() and
-// returns(), which hold wherever it returned.
-@overflow(wrap)
-pub fn CheckerPtr.condContractNarrows(c: check.CheckerPtr, x: syntax.CallPtr) -> (rt.Slice<check.Narrow>, rt.Slice<check.Narrow>) needs { rt.Go } {
-    let whenTrue: rt.Slice<check.Narrow> = rt.Slice<check.Narrow> {}
-    let whenFalse: rt.Slice<check.Narrow> = rt.Slice<check.Narrow> {}
-    let both = c.contractNarrows(x, 2).push_all(c.contractNarrows(x, -1))
-    return (c.contractNarrows(x, 1).push_all(both), c.contractNarrows(x, 0).push_all(both))
-}
-
-// getterCall returns the call of its getter that reading property m is,
-// if the getter has a contract (AllowContractsOnPropertyAccessors): this
-// of the contract is m's receiver.
-@overflow(wrap)
-pub fn getterCall(m: syntax.MemberPtr) -> syntax.CallPtr needs { rt.Go } {
-    if !m.Call().is_nil() {
-        // One with context parameters: the call of its getter.
-        if check.hasContract(m.Call().Sym()) && (!m.Safe()) {
-            return m.Call()
-        }
-        return syntax.CallPtr {}
-    }
-    let g = check.getterOf(m)
-    if (!check.hasContract(g)) || m.Safe() {
-        return syntax.CallPtr {}
-    }
-    let call = syntax.CallPtr.new_(syntax.Call { Fun: m.as_node(), Sym: g })
-    call.set_P(m.P())
-    return call
-}
-
-// hasContract reports whether f's contract has effects that a call's
-// data flow reads.
-@overflow(wrap)
-pub fn hasContract(f: types.FunSymPtr) -> bool needs { rt.Go } {
-    return !f.is_nil() && (f.Implies().len() > 0 || f.CondReturns().len() > 0 || f.HoldsIn().len() > 0)
-}
-
-// getterOf returns the getter that reading property m calls, if known.
-@overflow(wrap)
-pub fn getterOf(m: syntax.MemberPtr) -> types.FunSymPtr needs { rt.Go } {
-    if !m.Getter().is_nil() {
-        return m.Getter()
-    } else if !m.Prop().is_nil() {
-        return m.Prop().Getter()
-    }
-    return types.FunSymPtr {}
-}
-
-// condReturnsAssigned narrows target, assigned the value of call, of a
-// boxed primitive type that cond implies returnsNotNull() makes not
-// nullable, to the primitive: x = x.inc(), or x++, of an Int? x (see
-// condReturnsType). The var holds the boxed value.
-@overflow(wrap)
-pub fn CheckerPtr.condReturnsAssigned(c: check.CheckerPtr, target: syntax.Node, call: syntax.CallPtr) needs { rt.Go } {
-    let (k, ok) = c.narrowKeyOf(target)
-    if (!ok) || (!types.MayBeNull(k.t)) || (!k.t.NonNull().IsPrimitive()) || (!c.condReturnsNotNull(call)) {
-        return
-    }
-    k.t = k.t.NonNull()
-    let t1_ = c.r#scope().narrows().push(k)
-    c.r#scope().set_narrows(t1_)
-}
-
-// setterCall returns the call of its setter that assignment s of a
-// property is, if the setter has a contract: its parameter is the
-// assigned value.
-@overflow(wrap)
-pub fn setterCall(s: syntax.AssignPtr) -> syntax.CallPtr needs { rt.Go } {
-    if s.Op() != syntax.ASSIGN {
-        return syntax.CallPtr {}
-    }
-    let f: types.FunSymPtr = types.FunSymPtr {}
-    match syntax.node(s.Target()) {
-        .Member(t) => {
-            if t.Safe() {
-                return syntax.CallPtr {}
-            }
-            f = check.setterOf(t)
-        }
-        .Ident(t) => {
-            // p = v, of a property of this or a top-level one.
-            if !t.Member().is_nil() {
-                if t.Member().Safe() {
-                    return syntax.CallPtr {}
-                }
-                f = check.setterOf(t.Member())
-            } else if !t.Sym().is_nil() && (t.Sym().Kind() == types.Global || t.Sym().Kind() == types.Prop) {
-                f = t.Sym().Setter()
-            }
-        }
-        _ => {
-            return syntax.CallPtr {}
-        }
-    }
-    if !check.hasContract(f) {
-        return syntax.CallPtr {}
-    }
-    let call = syntax.CallPtr.new_(syntax.Call { Fun: s.Target(), Sym: f, Args: rt.slice_of<syntax.Node>([s.Value()]) })
-    call.set_P(syntax.node(s.Target()).Pos())
-    return call
-}
-
-// setterOf returns the setter that assigning property m calls, if known.
-@overflow(wrap)
-pub fn setterOf(m: syntax.MemberPtr) -> types.FunSymPtr needs { rt.Go } {
-    if !m.Setter().is_nil() {
-        return m.Setter()
-    } else if !m.Getter().is_nil() && !m.Getter().ExtSetter().is_nil() {
-        return m.Getter().ExtSetter()
-    } else if !m.Prop().is_nil() {
-        return m.Prop().Setter()
-    }
-    return types.FunSymPtr {}
-}
-
-// iteratorNarrows returns the smart casts the contract of the iterator()
-// a for loop calls says hold once it returns: returns() implies
-// (this@iterator is Range) (AllowContractsOnSomeOperators).
-@overflow(wrap)
-pub fn CheckerPtr.iteratorNarrows(c: check.CheckerPtr, s: syntax.ForPtr) -> rt.Slice<check.Narrow> needs { rt.Go } {
-    let frame_ = rt.frame(80)
-    defer { rt.unframe(frame_) }
-    if !s.Iter().is_nil() && s.Iter().Implies().len() > 0 {
-        let m = { let t1_ = syntax.MemberPtr { h: frame_.at }; t1_.set_(syntax.Member { X: s.Range(), Name: rt.text("iterator") }); t1_ }
-        m.set_P(syntax.node(s.Range()).Pos())
-        let call = { let t2_ = syntax.CallPtr { h: frame_.at + 29 }; t2_.set_(syntax.Call { Fun: m.as_node(), Sym: s.Iter(), Operator: true }); t2_ }
-        call.set_P(m.P())
-        return c.contractNarrows(call, -1)
-    } else if !s.IterVar().is_nil() {
-        if syntax.node(check.unchecked(s.IterVar().Init())) is .Call(call) {
-            return c.contractNarrows(call, -1)
-        }
-    }
-    return rt.Slice<check.Narrow> {}
-}
-
-// checkContractStmts checks, as code, the statements of body b's contract
-// that aren't effects (see contractStmts), as K2 resolves the contract's
-// lambda: a call of the builder's functions without its arguments, an
-// extension called on a receiver it doesn't take. Only their errors are
-// kept, but for the uses of inline parameters.
-@overflow(wrap)
-pub fn CheckerPtr.checkContractStmts(c: check.CheckerPtr, b: syntax.BlockPtr) needs { rt.Go } {
-    let call = c.contractStmts().get(b)
-    if call.is_nil() {
-        return
-    }
-    let n = c.errs().len()
-    let nw = c.warns().len()
-    let _ = c.expr(call.as_node(), check.noWant)
-    // An inline parameter the contract names, holdsIn block, isn't a use
-    // of it.
-    c.set_errs(c.errs().sub(0, n).push_all(rt.Slice.remove_matching(c.errs().from(n), { item => check.CheckerPtr_checkContractStmts_f1(item) })))
-    let items = c.warns().from(nw)
-    for index in 0i64..items.len() {
-        let w = items.at(index)
-        c.warned().delete(check.WarnKey { p: w.Pos(), name: w.Name(), msg: w.Msg() })
-    }
-    c.set_warns(c.warns().sub(0, nw))
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_checkContractStmts_f1(e: syntax.ErrorPtr) -> bool needs { rt.Go } {
-    return e.Name().is("USAGE_IS_NOT_INLINABLE")
-}
-
-// resolveTypeQuiet resolves type ref as resolveType does, but reports
-// nothing: it returns the invalid type where resolveType reports an
-// error.
-@overflow(wrap)
-pub fn CheckerPtr.resolveTypeQuiet(c: check.CheckerPtr, ref: syntax.TypeRefPtr) -> types.Type needs { rt.Go } {
-    let n = c.errs().len()
-    let t = c.resolveType(ref)
-    if c.errs().len() > n {
-        c.set_errs(c.errs().sub(0, n))
-        return types.InvalidType
-    }
-    return t
-}
-
-// rvContractParams returns the indices in params of names, -1 for "this".
-@overflow(wrap)
-pub fn rvContractParams(names: rt.Slice<rt.Str>, params: rt.Slice<syntax.ParamPtr>) -> rt.Slice<i64> needs { rt.Go } {
-    let out: rt.Slice<i64> = rt.Slice<i64> {}
-    for index in 0i64..names.len() {
-        let n = names.at(index)
-        if n.is("this") {
-            out = out.push(-1)
-            continue
-        }
-        for i in 0i64..params.len() {
-            let p = params.at(i)
-            if rt.Str.eq(p.Name(), n) {
-                out = out.push(i)
-            }
-        }
-    }
-    return out
-}
-
-// contractEffects sets the effects of function d's contract on its
-// symbol, once its parameters are declared.
-@overflow(wrap)
-pub fn CheckerPtr.contractEffects(c: check.CheckerPtr, d: syntax.FunDeclPtr, sym: types.FunSymPtr) needs { rt.Go } {
-    c.contractEffectsOf(d, sym, !d.Recv().is_nil(), false)
-}
-
-@overflow(wrap)
-pub fn CheckerPtr.contractEffectsOf(c: check.CheckerPtr, d: syntax.FunDeclPtr, sym: types.FunSymPtr, recv: bool, accessor: bool) needs { rt.Go } {
-    let items = d.Implies()
-    for index in 0i64..items.len() {
-        let im = items.at(index)
-        let (e, ok) = c.contractEffect(im, d, sym, recv, accessor)
-        if ok {
-            sym.set_Implies(sym.Implies().push(e))
-        }
-    }
-    let items = d.CondReturns()
-    for index in 0i64..items.len() {
-        let im = items.at(index)
-        let (e, ok) = c.contractEffect(im, d, sym, recv, accessor)
-        if ok {
-            sym.set_CondReturns(sym.CondReturns().push(e))
-        }
-    }
-    let items = d.HoldsIn()
-    for index in 0i64..items.len() {
-        let h = items.at(index)
-        let l = check.contractParam(d, h.Lambda)
-        if l < 0 || l >= d.Params().len() {
-            continue
-        }
-        let eh = types.HoldsIn { Lambda: l }
-        let ok = true
-        let items = h.Conds
-        for index in 0i64..items.len() {
-            let im = items.at(index)
-            let (e, good) = c.contractEffect(im, d, sym, recv, accessor)
-            ok = ok && good
-            eh.Conds = eh.Conds.push(e)
-        }
-        if ok && eh.Conds.len() > 0 {
-            sym.set_HoldsIn(sym.HoldsIn().push(eh))
-        }
-    }
-    if d.ContractConds().len() > 0 {
-        let env_ = rt.Map.make<rt.Str, types.Type>(0)
-        let items = d.Params()
-        for i in 0i64..items.len() {
-            let p = items.at(i)
-            if i < sym.Params().len() {
-                env_.set(p.Name(), sym.Params().at(i).Type())
-            }
-        }
-        let items = d.ContractConds()
-        for index in 0i64..items.len() {
-            let cond = items.at(index)
-            let _ = c.contractCondWarnings(cond, env_, sym)
-        }
+/// Handles the contracts of all functions and accessors in these files.
+pub fn dropContracts(checkers: arena.Row<check.CheckerPtr>) needs { arena.Memory } {
+    for i in 0..checkers.len() {
+        let c = checkers.at(i)
+        c.drop_contracts_of(c.file().Decls(), syntax.ClassDeclPtr {}, imports_contract(c.file()))
     }
 }
 
-// contractEffect resolves effect im of the contract of function d, or an
-// accessor, whose this is a receiver if recv: its parameter, by its index
-// in sym, and the type of its is check.
-@overflow(wrap)
-pub fn CheckerPtr.contractEffect(c: check.CheckerPtr, im: syntax.Implies, d: syntax.FunDeclPtr, sym: types.FunSymPtr, recv: bool, accessor: bool) -> (types.Effect, bool) needs { rt.Go } {
-    if im.Or.len() > 0 || im.And.len() > 0 {
-        // A disjunction, or a conjunction among its alternatives: all
-        // its conditions must resolve.
-        let e = types.Effect { Returns: im.Returns, Param: -2 }
-        let items = im.Or
-        for index in 0i64..items.len() {
-            let alt = items.at(index)
-            let (a, ok) = c.contractEffect(alt, d, sym, recv, accessor)
-            if !ok {
-                return (e, false)
-            }
-            e.Or = e.Or.push(a)
-        }
-        let items = im.And
-        for index in 0i64..items.len() {
-            let part = items.at(index)
-            let (a, ok) = c.contractEffect(part, d, sym, recv, accessor)
-            if !ok {
-                return (e, false)
-            }
-            e.And = e.And.push(a)
-        }
-        return (e, true)
-    }
-    let e = types.Effect { Returns: im.Returns, Param: -2, Holds: im.Holds, Negated: im.Negated, Null: im.Null, Not: im.Not }
-    if im.Param.is("this") {
-        if recv {
-            e.Param = -1
-        }
-    } else {
-        e.Param = check.contractParam(d, im.Param)
-    }
-    if e.Param == (-2) {
-        return (e, false)
-    }
-    if !im.Is.is_nil() {
-        // As in x is T, T's type arguments may be left out where
-        // x's type gives them: this@bind is Either.Right.
-        let t5_ = im.Is
-        let t6_ = sym.Recv()
-        c.set_bareRef(t5_)
-        c.set_bareSubject(t6_)
-        if e.Param >= sym.Params().len() {
-            let i = e.Param - sym.Params().len()
-            if i < sym.Contexts().len() {
-                c.set_bareSubject(sym.Contexts().at(i).Type())
-            }
-        } else if e.Param >= 0 {
-            c.set_bareSubject(sym.Params().at(e.Param).Type())
-        }
-        let t = types.TypePtr.new_(c.resolveType(im.Is))
-        c.set_bareRef(syntax.TypeRefPtr {})
-        if t.K() == types.Invalid {
-            return (e, false)
-        }
-        if t.get_().IsParam() && (accessor || { let t7_ = t.get_().Param(); (!(sym.TypeParams().index_of(t7_, { a, b => a == b }) >= 0)) }) {
-            // Not the owner's: ERROR_IN_CONTRACT_DESCRIPTION (see
-            // contractDescription).
-            return (e, false)
-        }
-        e.Is = t
-        if !im.Not {
-            c.impossibleIs(syntax.TypeRefPtr.P(im.Is), c.bareSubject(), c.bareSubject(), t.get_(), false)
-        }
-    }
-    return (e, true)
+/// Whether `contract` is a function by its simple name.
+priv fn imports_contract(file: syntax.FilePtr) -> bool needs { arena.Memory } {
+    file.Imports().any_match({ i =>
+        if i.Path().is("kotlin.contracts") { i.Star() } else { i.Path().is("kotlin.contracts.contract") && (i.Alias().is_empty() || i.Alias().is("contract")) }
+    })
 }
 
-// contractParam returns the index of d's parameter name, as in metadata,
-// where a context parameter's follows the value parameters', or -2.
-@overflow(wrap)
-pub fn contractParam(d: syntax.FunDeclPtr, name: rt.Str) -> i64 needs { rt.Go } {
-    let items = d.Params()
-    for i in 0i64..items.len() {
-        let p = items.at(i)
-        if rt.Str.eq(p.Name(), name) {
-            return i
-        }
-    }
-    let items = d.Contexts()
-    for i in 0i64..items.len() {
-        let p = items.at(i)
-        if rt.Str.eq(p.Name(), name) && !p.Name().is("_") {
-            return d.Params().len() + i
-        }
-    }
-    return -2i64
-}
-
-// contractCondWarnings reports the checks in contract condition x, made
-// of parameters, null comparisons, is checks, !, && and ||, that the
-// parameters' types, env, decide, as kotlinc checks the condition as
-// an expression: SENSELESS_COMPARISON and USELESS_IS_CHECK. x && y sees
-// what x being true tells of the parameters, and x || y what x being
-// false does. It returns what x being true, and being false, tells.
-@overflow(wrap)
-pub fn CheckerPtr.contractCondWarnings(c: check.CheckerPtr, x: syntax.Node, env_: rt.Map<rt.Str, types.Type>, sym: types.FunSymPtr) -> (rt.Map<rt.Str, types.Type>, rt.Map<rt.Str, types.Type>) needs { rt.Go } {
-    let frame_ = rt.frame(8)
-    defer { rt.unframe(frame_) }
-    let onTrue: rt.Map<rt.Str, types.Type> = rt.Map<rt.Str, types.Type> {}
-    let onFalse: rt.Map<rt.Str, types.Type> = rt.Map<rt.Str, types.Type> {}
-    match syntax.node(x) {
-        .Unary(x) => {
-            if x.Op() == syntax.NOT {
-                let (t, f) = c.contractCondWarnings(x.X(), env_, sym)
-                return (f, t)
-            }
-        }
-        .Binary(x) => {
-            match x.Op() {
-                syntax.AND => {
-                    let (lt, _) = c.contractCondWarnings(x.X(), env_, sym)
-                    let t2_ = check.CheckerPtr_contractCondWarnings_with(env_, lt)
-                    let (rt_, _) = c.contractCondWarnings(x.Y(), t2_, sym)
-                    return (check.CheckerPtr_contractCondWarnings_with(lt, rt_), rt.Map<rt.Str, types.Type> {})
-                }
-                syntax.OR => {
-                    let (_, lf) = c.contractCondWarnings(x.X(), env_, sym)
-                    let t3_ = check.CheckerPtr_contractCondWarnings_with(env_, lf)
-                    let (_, rf) = c.contractCondWarnings(x.Y(), t3_, sym)
-                    return (rt.Map<rt.Str, types.Type> {}, check.CheckerPtr_contractCondWarnings_with(lf, rf))
-                }
-                syntax.EQ | syntax.NE | syntax.EQ_EQ_EQ | syntax.NOT_EQ_EQ => {
-                    if check.builderNullCheck(x.as_node()) {
-                        // The builder, never null.
-                        c.warnf(syntax.node(x.X()).Pos(), rt.text("SENSELESS_COMPARISON"), rt.text("condition is always '%v'"), rt.slice_at<rt.Iface>(frame_.at, [bridge.boolean(x.Op() == syntax.NE || x.Op() == syntax.NOT_EQ_EQ)]))
-                        return (rt.Map<rt.Str, types.Type> {}, rt.Map<rt.Str, types.Type> {})
-                    }
-                    let eq = x.Op() == syntax.EQ || x.Op() == syntax.EQ_EQ_EQ
-                    if check.isNullLit(x.X()) && check.isNullLit(x.Y()) {
-                        c.warnf(syntax.node(x.X()).Pos(), rt.text("SENSELESS_COMPARISON"), rt.text("condition is always '%v'"), rt.slice_at<rt.Iface>(frame_.at + 2, [bridge.boolean(eq)]))
-                        return (rt.Map<rt.Str, types.Type> {}, rt.Map<rt.Str, types.Type> {})
-                    }
-                    let (id, ok) = syntax.IdentPtr.narrow(x.X())
-                    let (_, null) = syntax.NullLitPtr.narrow(x.Y())
-                    if (!ok) || (!null) {
-                        return (rt.Map<rt.Str, types.Type> {}, rt.Map<rt.Str, types.Type> {})
-                    }
-                    let (t6_, t7_) = env_.get2(id.Name())
-                    let t = t6_
-                    ok = t7_
-                    if !ok {
-                        return (rt.Map<rt.Str, types.Type> {}, rt.Map<rt.Str, types.Type> {})
-                    }
-                    if check.definitelyNonNull(t) {
-                        c.warnf(syntax.node(x.X()).Pos(), rt.text("SENSELESS_COMPARISON"), rt.text("condition is always '%v'"), rt.slice_at<rt.Iface>(frame_.at + 4, [bridge.boolean(!eq)]))
-                        return (rt.Map<rt.Str, types.Type> {}, rt.Map<rt.Str, types.Type> {})
-                    }
-                    let nonNull = { let t8_ = rt.Map.make<rt.Str, types.Type>(1)
-{ let t9_ = t.NonNull(); t8_.set(id.Name(), t9_) }
-t8_ }
-                    if eq {
-                        return (rt.Map<rt.Str, types.Type> {}, nonNull)
-                    }
-                    return (nonNull, rt.Map<rt.Str, types.Type> {})
-                }
-                _ => {}
-            }
-        }
-        .Is(x) => {
-            let (id, ok) = syntax.IdentPtr.narrow(x.X())
-            if (!ok) || x.Ref().is_nil() {
-                return (rt.Map<rt.Str, types.Type> {}, rt.Map<rt.Str, types.Type> {})
-            }
-            let (t11_, t12_) = env_.get2(id.Name())
-            let t = t11_
-            ok = t12_
-            if (!ok) || (!check.certainCastType(t)) || t.K == types.Nothing || t.K == types.Null {
-                return (rt.Map<rt.Str, types.Type> {}, rt.Map<rt.Str, types.Type> {})
-            }
-            let t13_ = x.Ref()
-            let t14_ = t
-            c.set_bareRef(t13_)
-            c.set_bareSubject(t14_)
-            let target = c.resolveTypeQuiet(x.Ref())
-            c.set_bareRef(syntax.TypeRefPtr {})
-            if !check.certainCastType(target) {
-                return (rt.Map<rt.Str, types.Type> {}, rt.Map<rt.Str, types.Type> {})
-            }
-            if c.subtype(t, target) {
-                c.warnf(syntax.StartPos(x.as_node()), rt.text("USELESS_IS_CHECK"), rt.text("check for instance is always '%v'"), rt.slice_at<rt.Iface>(frame_.at + 6, [bridge.boolean(!x.Not())]))
-                return (rt.Map<rt.Str, types.Type> {}, rt.Map<rt.Str, types.Type> {})
-            }
-            if !c.subtype(target, t) {
-                return (rt.Map<rt.Str, types.Type> {}, rt.Map<rt.Str, types.Type> {})
-            }
-            let narrowed = { let t15_ = rt.Map.make<rt.Str, types.Type>(1)
-t15_.set(id.Name(), target)
-t15_ }
-            if x.Not() {
-                return (rt.Map<rt.Str, types.Type> {}, narrowed)
-            }
-            return (narrowed, rt.Map<rt.Str, types.Type> {})
-        }
-        _ => {}
-    }
-    return (rt.Map<rt.Str, types.Type> {}, rt.Map<rt.Str, types.Type> {})
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_contractCondWarnings_with(env_: rt.Map<rt.Str, types.Type>, more: rt.Map<rt.Str, types.Type>) -> rt.Map<rt.Str, types.Type> needs { rt.Go } {
-    if more.len() == 0 {
-        return env_
-    }
-    let m = rt.Map.make<rt.Str, types.Type>(env_.len() + more.len())
-    rt.Map.copy_entries(m, env_)
-    rt.Map.copy_entries(m, more)
-    return m
-}
-
-// builderNullCheck reports whether x compares an unlabeled this with
-// null in a contract: this is the ContractBuilder there, which kotlinc
-// reports the comparison of as senseless.
-@overflow(wrap)
-pub fn builderNullCheck(x: syntax.Node) -> bool needs { rt.Go } {
-    let (b, ok) = syntax.BinaryPtr.narrow(x)
-    if !ok {
-        return false
-    }
-    match b.Op() {
-        syntax.EQ | syntax.NE | syntax.EQ_EQ_EQ | syntax.NOT_EQ_EQ => {
-        }
-        _ => {
-            return false
-        }
-    }
-    let (t2_, t3_) = syntax.ThisPtr.narrow(b.X())
-    let th = t2_
-    ok = t3_
-    let (_, null) = syntax.NullLitPtr.narrow(b.Y())
-    return ok && null && rt.Str.eq(th.Label(), rt.Str { v: 0 })
-}
-
-// accessorEffects sets the effects of the contracts of property d's
-// accessors on their symbols (AllowContractsOnPropertyAccessors), once
-// the property's receiver is resolved: this@p is the receiver, the
-// extension receiver or the class's instance.
-@overflow(wrap)
-pub fn CheckerPtr.accessorEffects(c: check.CheckerPtr, d: syntax.PropDeclPtr) needs { rt.Go } {
-    let frame_ = rt.frame(1)
-    defer { rt.unframe(frame_) }
-    let borrowed = rt.Slice<types.FunSymPtr> {}
-    defer { for index in 0i64..borrowed.len() { borrowed.at(index).set_Recv(types.Type {}) } }
-    let items = rt.slice_at<syntax.FunDeclPtr>(frame_.at, [d.Getter(), d.Setter()])
-    for index in 0i64..items.len() {
-        let acc = items.at(index)
-        if !acc.is_nil() && !acc.Sym().is_nil() && (acc.Implies().len() > 0 || acc.CondReturns().len() > 0 || acc.HoldsIn().len() > 0 || acc.ContractConds().len() > 0) {
-            if acc.Sym().Recv_K() == types.Invalid && !acc.Sym().Owner().is_nil() {
-                borrowed = borrowed.push(acc.Sym())
-                let t4_ = acc.Sym().Owner().This()
-                acc.Sym().set_Recv(t4_)
-                // for this@C is T
-            }
-            c.contractEffectsOf(acc, acc.Sym(), true, true)
-        }
-    }
-}
-
-// holdsInScope returns s, with the smart casts of holdsInNarrows.
-@overflow(wrap)
-pub fn CheckerPtr.holdsInScope(c: check.CheckerPtr, s: check.ScopePtr, x: syntax.CallPtr, f: types.FunSymPtr, amap: rt.Slice<i64>, param: i64) -> check.ScopePtr needs { rt.Go } {
-    let ns = c.holdsInNarrows(x, f, amap, param)
-    if ns.is_nil() {
-        return s
-    }
-    return check.ScopePtr.new_(check.Scope { parent: s, narrows: ns, depth: s.depth() })
-}
-
-// contractNamesTypeParams reports whether a contract's effect of f
-// checks a value against a type that names f's type parameters, which
-// a call's type arguments give (see callTypeArgs).
-@overflow(wrap)
-pub fn contractNamesTypeParams(f: types.FunSymPtr) -> bool needs { rt.Go } {
-    let frame_ = rt.frame(1)
-    defer { rt.unframe(frame_) }
-    if f.TypeParams().len() == 0 {
-        return false
-    }
-    if check.contractNamesTypeParams_names(f.Implies()) || check.contractNamesTypeParams_names(f.CondReturns()) {
-        return true
-    }
-    return f.HoldsIn().any_match({ item => check.contractNamesTypeParams_f3(item) })
-}
-
-@overflow(wrap)
-pub fn contractNamesTypeParams_f2(e: types.Effect) -> bool needs { rt.Go } {
-    return (!e.Is.is_nil() && e.Is.get_().HasParams()) || check.contractNamesTypeParams_names(e.Or) || check.contractNamesTypeParams_names(e.And)
-}
-
-@overflow(wrap)
-pub fn contractNamesTypeParams_names(es: rt.Slice<types.Effect>) -> bool needs { rt.Go } {
-    return es.any_match({ item => check.contractNamesTypeParams_f2(item) })
-}
-
-@overflow(wrap)
-pub fn contractNamesTypeParams_f3(h: types.HoldsIn) -> bool needs { rt.Go } {
-    return check.contractNamesTypeParams_names(h.Conds)
-}
-
-// holdsInNarrows returns the smart casts that the holdsIn effects of f's
-// contract give in the lambda passed for its parameter param at call x,
-// whose arguments go to the parameters of amap: cond holdsIn block
-// (HoldsInContracts).
-@overflow(wrap)
-pub fn CheckerPtr.holdsInNarrows(c: check.CheckerPtr, x: syntax.CallPtr, f: types.FunSymPtr, amap: rt.Slice<i64>, param: i64) -> rt.Slice<check.Narrow> needs { rt.Go } {
-    let frame_ = rt.frame(51)
-    defer { rt.unframe(frame_) }
-    if f.is_nil() || param < 0 {
-        return rt.Slice<check.Narrow> {}
-    }
-    let out: rt.Slice<check.Narrow> = rt.Slice<check.Narrow> {}
-    let items = f.HoldsIn()
-    for index in 0i64..items.len() {
-        let h = items.at(index)
-        if h.Lambda != param {
-            continue
-        }
-        let call = { let t3_ = syntax.CallPtr { h: frame_.at }; t3_.set_(x.get_()); t3_ }
-        let t4_ = call
-        let t5_ = f
-        let t6_ = amap
-        call.set_Sym(t5_)
-        t4_.set_ArgMap(t6_)
-        out = out.push_all(c.effectNarrows(call, f, h.Conds, -1))
-    }
-    return out
-}
-
-// dropContracts removes the contract { } calls that start the bodies of
-// the checkers' functions, as kotlinc compiles them to nothing: the
-// effects they describe, as callsInPlace(block), aren't uses of block,
-// which an inline function may only invoke for its lambda to be
-// inlined. The files must import kotlin.contracts.contract, or call it
-// by its full name. It reports the contracts that don't describe
-// effects kotlinc can read.
-@overflow(wrap)
-pub fn dropContracts(checkers: rt.Slice<check.CheckerPtr>) needs { rt.Go } {
-    for index in 0i64..checkers.len() {
-        let c = checkers.at(index)
-        let f = c.file()
-        let imported = check.importsContract(f)
-        check.dropContracts_step(c, imported, f.Decls(), syntax.ClassDeclPtr {})
-    }
-}
-
-@overflow(wrap)
-pub fn dropContracts_step(c: check.CheckerPtr, imported: bool, ds: rt.Slice<syntax.Node>, cls: syntax.ClassDeclPtr) needs { rt.Go } {
-    let frame_ = rt.frame(1)
-    defer { rt.unframe(frame_) }
-    for index in 0i64..ds.len() {
-        let d = ds.at(index)
-        match syntax.node(d) {
-            .FunDecl(d) => {
-                let t6_ = check.typeParamNames(d.TypeParams())
-                let o = check.ContractOwner { r#fn: d, name: d.Name(), recv: !d.Recv().is_nil(), params: d.Params(), contexts: d.Contexts(), tparams: t6_ }
-                if !cls.is_nil() {
-                    let t7_ = check.classTypeParamNames(cls)
-                    let t8_ = cls.Name()
-                    let t9_ = t7_
-                    o.class = t8_
-                    o.outer = t9_
-                }
-                o.notAllowed = check.contractNotAllowed(syntax.ModifiersPtr { h: d.h }, cls)
-                if d.Operator() && check.is_operator_without_contract(d.Name()) {
-                    o.notAllowed = rt.text("contracts are not allowed for operator ").concat(d.Name())
-                }
-                let (t10_, t11_, t12_, t13_, t14_, t15_) = c.dropContract(d.Body(), imported, o)
-                d.set_Once(t10_)
-                d.set_InPlace(t11_)
-                d.set_AtLeastOnce(t12_)
-                d.set_Implies(t13_)
-                d.set_Calls(t14_)
-                d.set_ContractConds(t15_)
-                c.misplacedContracts(d.Body(), d.ExprBody(), imported)
-            }
+priv fn CheckerPtr.drop_contracts_of(c: check.CheckerPtr, declarations: arena.Row<syntax.Node>, class: syntax.ClassDeclPtr, is_imported: bool) needs { arena.Memory } {
+    for i in 0..declarations.len() {
+        match syntax.node(declarations.at(i)) {
+            .FunDecl(d) => c.drop_contract(ContractPlace { function: d, property: syntax.PropDeclPtr {}, class: class }, is_imported)
             .PropDecl(d) => {
-                let t16_ = check.typeParamNames(d.TypeParams())
-                let o = check.ContractOwner { name: d.Name(), recv: !d.Recv().is_nil(), contexts: d.Contexts(), outer: t16_ }
-                if !cls.is_nil() {
-                    let t17_ = check.classTypeParamNames(cls)
-                    let t18_ = o.outer.push_all(t17_)
-                    let t19_ = cls.Name()
-                    let t20_ = t18_
-                    o.class = t19_
-                    o.outer = t20_
-                }
-                o.notAllowed = check.contractNotAllowed(syntax.ModifiersPtr { h: d.h }, cls)
-                c.contractsIn(d.Init(), imported, false)
-                let items = rt.slice_at<syntax.FunDeclPtr>(frame_.at, [d.Getter(), d.Setter()])
-                for index in 0i64..items.len() {
-                    let acc = items.at(index)
-                    if acc.is_nil() {
-                        continue
-                    }
-                    let ao = o
-                    let t23_ = acc
-                    let t24_ = acc.Params()
-                    let t25_ = d
-                    ao.r#fn = t23_
-                    ao.params = t24_
-                    ao.accessor = t25_
-                    let (t26_, t27_, t28_, t29_, t30_, t31_) = c.dropContract(acc.Body(), imported, ao)
-                    acc.set_Once(t26_)
-                    acc.set_InPlace(t27_)
-                    acc.set_AtLeastOnce(t28_)
-                    acc.set_Implies(t29_)
-                    acc.set_Calls(t30_)
-                    acc.set_ContractConds(t31_)
-                    c.misplacedContracts(acc.Body(), acc.ExprBody(), imported)
+                c.report_contracts_in(d.Init(), is_imported, false)
+                for accessor in [d.Getter(), d.Setter()] {
+                    if !accessor.is_nil() { c.drop_contract(ContractPlace { function: accessor, property: d, class: class }, is_imported) }
                 }
             }
-            .ClassDecl(d) => {
-                check.dropContracts_step(c, imported, d.Members(), d)
-            }
+            .ClassDecl(d) => c.drop_contracts_of(d.Members(), d, is_imported)
             _ => {}
         }
     }
 }
 
-// contractInferenceErrors reports the reads of the contract statements
-// that aren't effects, once the declarations are resolved.
-@overflow(wrap)
-pub fn CheckerPtr.contractInferenceErrors(c: check.CheckerPtr) needs { rt.Go } {
-    let items = c.contractReads()
-    for index in 0i64..items.len() {
-        let r = items.at(index)
-        c.implicitTypeReads(r.x, r.o)
-        c.contractReflectionWarnings(r.x)
+priv fn CheckerPtr.drop_contract(c: check.CheckerPtr, place: ContractPlace, is_imported: bool) needs { arena.Memory } {
+    let d = place.function
+    if !d.Body().is_nil() && d.Body().Stmts().len() > 0 {
+        let x = expression_of(d.Body().Stmts().at(0))
+        if syntax.node(x) is .Call(call) && call.Args().len() == 1 && is_contract_function(call.Fun(), is_imported) { c.read_contract(place, call) }
     }
-    c.set_contractReads(rt.Slice<check.ContractRead> {})
+    // The other ones are in the wrong place.
+    let body = d.ExprBody()
+    if syntax.node(body) is .Call(call) && is_contract_call(call, is_imported) {
+        c.report_misplaced(call, .ExpressionBody)
+        body = syntax.Node {}
+        c.report_contracts_in(call.Args().at(0), is_imported, false)
+    }
+    c.report_contracts_in(d.Body().as_node(), is_imported, false)
+    c.report_contracts_in(body, is_imported, false)
 }
 
-// implicitTypeReads reports, as kotlinc does, the reads in x, a statement
-// of owner o's contract that isn't an effect, of properties declared in
-// source whose type is inferred from their initializers or getters: K2
-// resolves the contract before the bodies those types come from, and the
-// read's type is an error (INFERENCE_ERROR). The contract isn't checked,
-// so only reads of a property of this@owner or of an object named are
-// looked up: this@Result.p, or SampleObject.p, of a val p = run { 10 }.
-@overflow(wrap)
-pub fn CheckerPtr.implicitTypeReads(c: check.CheckerPtr, x: syntax.Node, o: check.ContractOwner) needs { rt.Go } {
-    if x.is_nil() || c.pkg().is_nil() {
-        return
-    }
-    syntax.Inspect(x, { n => check.CheckerPtr_implicitTypeReads_visit({ n => check.CheckerPtr_implicitTypeReads_get(o, c, n) }, c, n) })
+/// The expression that a statement is, or nil.
+priv fn expression_of(statement: syntax.Node) -> syntax.Node needs { arena.Memory } {
+    if syntax.node(statement) is .ExprStmt(s) { return s.X() }
+    if syntax.node(statement).is_expression() { statement } else { syntax.Node {} }
 }
 
-@overflow(wrap)
-pub fn CheckerPtr_implicitTypeReads_get(o: check.ContractOwner, c: check.CheckerPtr, e: syntax.Node) -> types.ClassSymPtr needs { rt.Go } {
-    match syntax.node(e) {
-        .This(e) => {
-            if !rt.Str.eq(o.class, rt.Str { v: 0 }) && (rt.Str.eq(e.Label(), o.class) || (rt.Str.eq(e.Label(), rt.Str { v: 0 }) && (!o.recv))) {
-                return c.lookupClass(o.class)
-            } else if o.recv && (rt.Str.eq(e.Label(), o.name) || rt.Str.eq(e.Label(), rt.Str { v: 0 })) && !o.r#fn.is_nil() && !o.r#fn.Sym().is_nil() {
-                return c.classOf(o.r#fn.Sym().Recv())
-            }
-        }
-        .Ident(e) => {
-            let cls = c.lookupClass(e.Name())
-            if !cls.is_nil() && cls.Object() {
-                return cls
-            }
-        }
-        _ => {}
+priv fn is_contract_function(function: syntax.Node, is_imported: bool) -> bool needs { arena.Memory } {
+    match syntax.node(function) {
+        .Ident(f) => is_imported && f.Name().is("contract")
+        .Member(f) => f.Name().is("contract") && check.qualifiedName(f.X()).is("kotlin.contracts")
+        _ => false
     }
-    return types.ClassSymPtr {}
 }
 
-@overflow(wrap)
-pub fn CheckerPtr_implicitTypeReads_visit(recvClass: (syntax.Node) -> types.ClassSymPtr, c: check.CheckerPtr, n: syntax.Node) -> bool needs { rt.Go } {
-    let frame_ = rt.frame(2)
-    defer { rt.unframe(frame_) }
-    let (m, ok) = syntax.MemberPtr.narrow(n)
-    if !ok {
-        return true
-    }
-    let cls = recvClass(m.X())
-    if cls.is_nil() || cls.External() {
-        return true
-    }
-    let p = c.memberProp(cls, m.Name())
-    if !p.is_nil() {
-        let (d, ok) = syntax.PropDeclPtr.narrow(p.Decl())
-        if ok && d.Type().is_nil() && (!d.Init().is_nil() || !d.Getter().is_nil()) {
-            c.errorf(syntax.StartPos(m.as_node()), rt.text("INFERENCE_ERROR"), rt.text("cannot infer the type of '%s' while resolving the contract"), rt.slice_at<rt.Iface>(frame_.at, [bridge.text(m.Name())]))
-            return false
-        }
-    }
-    return true
+/// Whether it is `contract { }`.
+priv fn is_contract_call(call: syntax.CallPtr, is_imported: bool) -> bool needs { arena.Memory } {
+    if call.Args().len() != 1 || !is_contract_function(call.Fun(), is_imported) { return false }
+    syntax.node(call.Args().at(0)) is .Lambda(l) && !l.Anon()
 }
 
-// qualifiedName returns a.b.c for the expression a.b.c of identifiers,
-// or "".
-@overflow(wrap)
-pub fn qualifiedName(x: syntax.Node) -> rt.Str needs { rt.Go } {
+/// `a.b.c` for an expression that is made of names, or "".
+pub fn qualifiedName(x: syntax.Node) -> arena.Bytes needs { arena.Memory } {
     match syntax.node(x) {
-        .Ident(x) => {
-            return x.Name()
-        }
+        .Ident(x) => x.Name()
         .Member(x) => {
-            let q = check.qualifiedName(x.X())
-            if !rt.Str.eq(q, rt.Str { v: 0 }) && (!x.Safe()) {
-                return q.concat(rt.text(".")).concat(x.Name())
+            let owner = check.qualifiedName(x.X())
+            if owner.is_empty() || x.Safe() { arena.Bytes {} } else { owner.concat(arena.text(".")).concat(x.Name()) }
+        }
+        _ => arena.Bytes {}
+    }
+}
+
+priv fn CheckerPtr.report_misplaced(c: check.CheckerPtr, contract: syntax.CallPtr, problem: checks.MisplacedContract) needs { arena.Memory } {
+    c.report(syntax.node(contract.Fun()).Pos(), "CONTRACT_NOT_ALLOWED", "${problem.text()}")
+}
+
+/// Reports the contracts in code where there can't be one. `is_local` if a local function or class is around it.
+priv fn CheckerPtr.report_contracts_in(c: check.CheckerPtr, code: syntax.Node, is_imported: bool, is_local: bool) needs { arena.Memory } {
+    let in_anonymous: Vec<u32> = []
+    syntax.Inspect(code, { n => c.report_contracts_at(syntax.node(n), is_imported, is_local, mut in_anonymous) })
+}
+
+/// `in_anonymous` has the contracts of anonymous functions. Returns whether to look inside the node.
+priv fn CheckerPtr.report_contracts_at(c: check.CheckerPtr, n: syntax.NodeKind, is_imported: bool, is_local: bool, mut in_anonymous: Vec<u32>) -> bool needs { arena.Memory } {
+    match n {
+        .Lambda(l) => {
+            if !l.Anon() || l.Body().is_nil() || l.Body().Stmts().len() == 0 { return true }
+            let first = l.Body().Stmts().at(0)
+            if syntax.node(first) is .ExprStmt(s) { first = s.X() }
+            if syntax.node(first) is .Call(call) && is_contract_call(call, is_imported) {
+                c.report_misplaced(call, .AnonymousFunction)
+                in_anonymous.push(call.h)
             }
         }
-        _ => {}
-    }
-    return rt.Str { v: 0 }
-}
-
-@overflow(wrap)
-pub fn importsContract(f: syntax.FilePtr) -> bool needs { rt.Go } {
-    let items = f.Imports()
-    for index in 0i64..items.len() {
-        let imp = items.at(index)
-        if (imp.Path().is("kotlin.contracts.contract") && (rt.Str.eq(imp.Alias(), rt.Str { v: 0 }) || imp.Alias().is("contract"))) || (imp.Star() && imp.Path().is("kotlin.contracts")) {
-            return true
-        }
-    }
-    return false
-}
-
-@overflow(wrap)
-pub fn typeParamNames(tps: rt.Slice<syntax.TypeParamPtr>) -> rt.Slice<rt.Str> needs { rt.Go } {
-    let out: rt.Slice<rt.Str> = rt.Slice<rt.Str> {}
-    for index in 0i64..tps.len() {
-        let tp = tps.at(index)
-        out = out.push(tp.Name())
-    }
-    return out
-}
-
-@overflow(wrap)
-pub fn classTypeParamNames(d: syntax.ClassDeclPtr) -> rt.Slice<rt.Str> needs { rt.Go } {
-    return check.typeParamNames(d.TypeParams())
-}
-
-// contractNotAllowed returns why a member, with modifiers mods, of class
-// cls (nil at top level) may not have a contract, or "": it is open,
-// abstract or an override, or an interface's.
-@overflow(wrap)
-pub fn contractNotAllowed(mods: syntax.ModifiersPtr, cls: syntax.ClassDeclPtr) -> rt.Str needs { rt.Go } {
-    let open = mods.Open() || mods.Abstract() || mods.Override()
-    if !cls.is_nil() && cls.Interface() && mods.Visibility() != syntax.Private {
-        open = true
-    }
-    if open {
-        return rt.text("contracts are not allowed for open or override functions")
-    }
-    return rt.Str { v: 0 }
-}
-
-// dropContract removes a block's first statement if it is contract { },
-// and returns the names of the parameters it says the function calls
-// exactly once, callsInPlace(f, InvocationKind.EXACTLY_ONCE), and in
-// place, callsInPlace(f, kind) of any kind, and its returns(value) implies (p != null) and (p is T) effects. imported says
-// whether contract may be called by its simple name.
-@overflow(wrap)
-pub fn CheckerPtr.dropContract(c: check.CheckerPtr, b: syntax.BlockPtr, imported: bool, o: check.ContractOwner) -> (rt.Map<rt.Str, bool>, rt.Map<rt.Str, bool>, rt.Map<rt.Str, bool>, rt.Slice<syntax.Implies>, rt.Slice<syntax.CallsEffect>, rt.Slice<syntax.Node>) needs { rt.Go } {
-    let frame_ = rt.frame(35)
-    defer { rt.unframe(frame_) }
-    let once = rt.Ptr.at<rt.Map<rt.Str, bool>>(frame_.at, rt.Map<rt.Str, bool> {})
-    let inPlace = rt.Ptr.at<rt.Map<rt.Str, bool>>(frame_.at + 1, rt.Map<rt.Str, bool> {})
-    let atLeast = rt.Ptr.at<rt.Map<rt.Str, bool>>(frame_.at + 2, rt.Map<rt.Str, bool> {})
-    let implies = rt.Ptr.at<rt.Slice<syntax.Implies>>(frame_.at + 3, rt.Slice<syntax.Implies> {})
-    let calls = rt.Ptr.at<rt.Slice<syntax.CallsEffect>>(frame_.at + 5, rt.Slice<syntax.CallsEffect> {})
-    let conds = rt.Ptr.at<rt.Slice<syntax.Node>>(frame_.at + 7, rt.Slice<syntax.Node> {})
-    if b.is_nil() || b.Stmts().len() == 0 {
-        return (rt.Map<rt.Str, bool> {}, rt.Map<rt.Str, bool> {}, rt.Map<rt.Str, bool> {}, rt.Slice<syntax.Implies> {}, rt.Slice<syntax.CallsEffect> {}, rt.Slice<syntax.Node> {})
-    }
-    let x: syntax.Node = syntax.Node {}
-    let t1_ = b.Stmts().at(0)
-    if syntax.node(t1_) is .ExprStmt(s) {
-        x = s.X()
-    } else if syntax.node(t1_).is_expression() {
-        let s = t1_
-        x = s
-    }
-    let (call, ok) = syntax.CallPtr.narrow(x)
-    if (!ok) || call.Args().len() != 1 || (!check.isContractFun(call.Fun(), imported)) {
-        return (rt.Map<rt.Str, bool> {}, rt.Map<rt.Str, bool> {}, rt.Map<rt.Str, bool> {}, rt.Slice<syntax.Implies> {}, rt.Slice<syntax.CallsEffect> {}, rt.Slice<syntax.Node> {})
-    }
-    let (t3_, t4_) = syntax.LambdaPtr.narrow(call.Args().at(0))
-    let l = t3_
-    ok = t4_
-    if (!ok) || l.Anon() {
-        if ok {
-            // contract(fun ContractBuilder.() { … }): of an anonymous
-            // function, which kotlinc reads no effects of.
-            c.errorf(syntax.node(call.Fun()).Pos(), rt.text("CONTRACT_NOT_ALLOWED"), rt.text("contracts are not allowed for anonymous functions"), rt.Slice<rt.Iface> {})
-            c.errorf(call.P(), rt.text("ERROR_IN_CONTRACT_DESCRIPTION"), rt.text("error in contract description: the contract's argument must be a lambda"), rt.Slice<rt.Iface> {})
-        } else {
-            c.errorf(syntax.node(call.Fun()).Pos(), rt.text("CONTRACT_NOT_ALLOWED"), rt.text("contract should be the first statement"), rt.Slice<rt.Iface> {})
-        }
-        return (rt.Map<rt.Str, bool> {}, rt.Map<rt.Str, bool> {}, rt.Map<rt.Str, bool> {}, rt.Slice<syntax.Implies> {}, rt.Slice<syntax.CallsEffect> {}, rt.Slice<syntax.Node> {})
-    }
-    let dropped = rt.Ptr.at<rt.Map<syntax.Node, bool>>(frame_.at + 9, rt.Map<syntax.Node, bool> {})
-    if !rt.Str.eq(o.notAllowed, rt.Str { v: 0 }) {
-        // As kotlinc, which checks the description no further, but
-        // reads the effects all the same.
-        c.errorf(syntax.node(call.Fun()).Pos(), rt.text("CONTRACT_NOT_ALLOWED"), rt.text("%s"), rt.slice_at<rt.Iface>(frame_.at + 10, [bridge.text(o.notAllowed)]))
-    } else {
-        dropped.set(c.contractDescription(b, call, l, o))
-    }
-    if !c.file().is_nil() && !c.file().Annotated().is_nil() {
-        syntax.Inspect(l.Body().as_node(), { n => check.CheckerPtr_dropContract_visit(c, n) })
-        let items = rt.slice_at<syntax.Node>(frame_.at + 12, [b.Stmts().at(0), x])
-        for index in 0i64..items.len() {
-            let n = items.at(index)
-            let (r#as, ok) = c.file().Annotated().get2(n)
-            if ok {
-                let t11_ = check.nodePos(n)
-                let t12_ = check.nodeEnd(n)
-                c.set_contractSuppress(check.annotationsRange(c.contractSuppress(), r#as, t11_, t12_))
-            }
-        }
-    }
-    b.set_Stmts(b.Stmts().from(1))
-    if c.contractAt().is_nil() {
-        c.set_contractAt(rt.Map.make<syntax.BlockPtr, syntax.Pos>(0))
-    }
-    let t14_ = syntax.node(call.Fun()).Pos()
-    c.contractAt().set(b, t14_)
-    c.contractBuilderCalls(b, l)
-    let this = c
-    syntax.Inspect(l.Body().as_node(), { n => check.CheckerPtr_dropContract_f2(dropped, o, conds, implies, this, b, calls, inPlace, once, atLeast, n) })
-    return (once.get(), inPlace.get(), atLeast.get(), implies.get(), calls.get(), conds.get())
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_dropContract_visit(c: check.CheckerPtr, n: syntax.Node) -> bool needs { rt.Go } {
-    let items = c.file().Annotated().get(n)
-    for index in 0i64..items.len() {
-        let a = items.at(index)
-        c.errorf(a.P, rt.text("ANNOTATION_IN_CONTRACT_ERROR"), rt.text("annotations are prohibited inside contracts"), rt.Slice<rt.Iface> {})
-    }
-    let (x, ok) = { if syntax.node(n).is_expression() { (n, true) } else { (syntax.Node {}, false) } }
-    if ok && syntax.IsInvalid(x) {
-        // Of nothing, which syntax errors leave out: kotlinc
-        // resolves them, @unresolved (see allAnnotations).
-        c.set_contractAnnots(c.contractAnnots().push_all(c.file().Annotated().get(n)))
-    }
-    // As kotlinc, they suppress what they name all the same.
-    let (r#as, ok) = c.file().Annotated().get2(n)
-    if ok {
-        let t7_ = check.nodePos(n)
-        let t8_ = check.nodeEnd(n)
-        c.set_contractSuppress(check.annotationsRange(c.contractSuppress(), r#as, t7_, t8_))
-    }
-    return true
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_dropContract_f2(dropped: rt.Ptr<rt.Map<syntax.Node, bool>>, o: check.ContractOwner, conds: rt.Ptr<rt.Slice<syntax.Node>>, implies: rt.Ptr<rt.Slice<syntax.Implies>>, this: check.CheckerPtr, b: syntax.BlockPtr, calls: rt.Ptr<rt.Slice<syntax.CallsEffect>>, inPlace: rt.Ptr<rt.Map<rt.Str, bool>>, once: rt.Ptr<rt.Map<rt.Str, bool>>, atLeast: rt.Ptr<rt.Map<rt.Str, bool>>, n: syntax.Node) -> bool needs { rt.Go } {
-    let frame_ = rt.frame(29)
-    defer { rt.unframe(frame_) }
-    let (c, ok) = syntax.CallPtr.narrow(n)
-    if !ok {
-        return true
-    }
-    if dropped.get().get(c.as_node()) {
-        return false
-    }
-    if syntax.node(c.Fun()) is .Member(m) && m.Name().is("implies") && c.Args().len() == 1 {
-        if o.simpleEffect(m.X()) && o.condition(c.Args().at(0)) {
-            conds.set(conds.get().push(c.Args().at(0)))
-        } else if o.condition(m.X()) && o.simpleEffect(c.Args().at(0)) {
-            conds.set(conds.get().push(m.X()))
-        } else if o.simpleEffect(m.X()) && check.builderNullCheck(c.Args().at(0)) {
-            // this != null: not a condition, but checked as one.
-            conds.set(conds.get().push(c.Args().at(0)))
-        }
-    }
-    let (ims, ok) = check.contractImplies(c)
-    if ok {
-        implies.set(implies.get().push_all(ims))
-        return false
-    }
-    let (im, ok) = check.condReturns(c)
-    if ok && !o.r#fn.is_nil() {
-        o.r#fn.set_CondReturns(o.r#fn.CondReturns().push(im))
-        return false
-    }
-    let (h, ok) = check.holdsIn(c)
-    if ok && !o.r#fn.is_nil() {
-        o.r#fn.set_HoldsIn(o.r#fn.HoldsIn().push(h))
-        return false
-    }
-    if c.Args().len() != 1 && c.Args().len() != 2 {
-        return true
-    }
-    let (r#fn, ok1) = syntax.IdentPtr.narrow(c.Fun())
-    let (p, ok2) = syntax.IdentPtr.narrow(c.Args().at(0))
-    let kind = { let t18_ = syntax.MemberPtr { h: frame_.at }; t18_.set_(syntax.Member { Name: rt.text("UNKNOWN") }); t18_ }
-    let ok3 = true
-    if c.Args().len() == 2 {
-        let (t20_, t21_) = syntax.MemberPtr.narrow(c.Args().at(1))
-        kind = t20_
-        ok3 = t21_
-    }
-    if ok1 && c.Args().len() == 1 && (r#fn.Name().is("returnsResultOf") || r#fn.Name().is("returnsParameter")) && o.value(c.Args().at(0)) {
-        // What the return value checker reads: the parameter, by
-        // name, or "this", the receiver.
-        let name = rt.text("this")
-        if ok2 {
-            name = p.Name()
-        }
-        if this.u().rvContracts().is_nil() {
-            this.u().set_rvContracts(rt.Map.make<syntax.BlockPtr, check.RvContractPtr>(0))
-        }
-        let rc = this.u().rvContracts().get(b)
-        if rc.is_nil() {
-            rc = check.RvContractPtr.new_(check.RvContract {})
-            this.u().rvContracts().set(b, rc)
-        }
-        if r#fn.Name().is("returnsResultOf") {
-            rc.set_resultOf(rc.resultOf().push(name))
-        } else {
-            rc.set_returned(rc.returned().push(name))
-        }
-        return true
-    }
-    if ok1 && ok2 && ok3 && r#fn.Name().is("callsInPlace") {
-        let t23_ = syntax.StartPos(c.as_node())
-        calls.set(calls.get().push(syntax.CallsEffect { P: t23_, Param: p.Name(), Kind: kind.Name() }))
-        if inPlace.get().is_nil() {
-            inPlace.set(rt.Map.make<rt.Str, bool>(0))
-        }
-        inPlace.get().set(p.Name(), true)
-        if kind.Name().is("EXACTLY_ONCE") {
-            if once.get().is_nil() {
-                once.set(rt.Map.make<rt.Str, bool>(0))
-            }
-            once.get().set(p.Name(), true)
-        }
-        if kind.Name().is("AT_LEAST_ONCE") {
-            if atLeast.get().is_nil() {
-                atLeast.set(rt.Map.make<rt.Str, bool>(0))
-            }
-            atLeast.get().set(p.Name(), true)
-        }
-    }
-    return true
-}
-
-// misplacedContracts reports the contract { } calls left in a function's
-// body, or its expression body, once dropContract took the one that may
-// start it (CONTRACT_NOT_ALLOWED): one that isn't the body's first
-// statement, an expression body, and any in a local function or a member
-// of a local class or object.
-@overflow(wrap)
-pub fn CheckerPtr.misplacedContracts(c: check.CheckerPtr, body: syntax.BlockPtr, exprBody: syntax.Node, imported: bool) needs { rt.Go } {
-    let exprBody = exprBody
-    if syntax.node(exprBody) is .Call(call) && c.contractCall(call, imported) {
-        c.errorf(syntax.node(call.Fun()).Pos(), rt.text("CONTRACT_NOT_ALLOWED"), rt.text("contracts are only allowed in function body blocks"), rt.Slice<rt.Iface> {})
-        exprBody = syntax.Node {}
-        let items = call.Args()
-        for index in 0i64..items.len() {
-            let a = items.at(index)
-            c.contractsIn(a, imported, false)
-        }
-    }
-    c.contractsIn(body.as_node(), imported, false)
-    c.contractsIn(exprBody, imported, false)
-}
-
-// contractsIn reports the contract { } calls in code n, in a local
-// declaration if local.
-@overflow(wrap)
-pub fn CheckerPtr.contractsIn(c: check.CheckerPtr, n: syntax.Node, imported: bool, local: bool) needs { rt.Go } {
-    let frame_ = rt.frame(6)
-    defer { rt.unframe(frame_) }
-    let anon_ = rt.Ptr.at<rt.Map<syntax.CallPtr, bool>>(frame_.at + 1, rt.Map<syntax.CallPtr, bool> {})
-    syntax.Inspect(n, { n => check.CheckerPtr_contractsIn_visit(c, imported, anon_, { d => check.CheckerPtr_contractsIn_each(c, imported, d) }, local, n) })
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_contractsIn_each(c: check.CheckerPtr, imported: bool, d: syntax.ClassDeclPtr) needs { rt.Go } {
-    let frame_ = rt.frame(1)
-    defer { rt.unframe(frame_) }
-    let items = d.Members()
-    for index in 0i64..items.len() {
-        let m = items.at(index)
-        match syntax.node(m) {
-            .FunDecl(m) => {
-                c.contractsIn(m.Body().as_node(), imported, true)
-                c.contractsIn(m.ExprBody(), imported, true)
-            }
-            .PropDecl(m) => {
-                let items = rt.slice_at<syntax.FunDeclPtr>(frame_.at, [m.Getter(), m.Setter()])
-                for index in 0i64..items.len() {
-                    let acc = items.at(index)
-                    if !acc.is_nil() {
-                        c.contractsIn(acc.Body().as_node(), imported, true)
-                        c.contractsIn(acc.ExprBody(), imported, true)
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_contractsIn_visit(c: check.CheckerPtr, imported: bool, anon_: rt.Ptr<rt.Map<syntax.CallPtr, bool>>, members: (syntax.ClassDeclPtr) -> (), local: bool, x: syntax.Node) -> bool needs { rt.Go } {
-    match syntax.node(x) {
-        .Lambda(x) => {
-            // fun(x: T) { contract { … } }: of an anonymous function.
-            if x.Anon() && !x.Body().is_nil() && x.Body().Stmts().len() > 0 {
-                let first: syntax.Node = x.Body().Stmts().at(0)
-                if syntax.node(first) is .ExprStmt(s) {
-                    first = s.X()
-                }
-                if syntax.node(first) is .Call(call) && c.contractCall(call, imported) {
-                    c.errorf(syntax.node(call.Fun()).Pos(), rt.text("CONTRACT_NOT_ALLOWED"), rt.text("contracts are not allowed for anonymous functions"), rt.Slice<rt.Iface> {})
-                    if anon_.get().is_nil() {
-                        anon_.set(rt.Map.make<syntax.CallPtr, bool>(0))
-                    }
-                    anon_.get().set(call, true)
-                }
-            }
-        }
-        .LocalFun(x) => {
-            c.contractsIn(x.Decl().Body().as_node(), imported, true)
-            c.contractsIn(x.Decl().ExprBody(), imported, true)
+        .LocalFun(f) => {
+            c.report_contracts_in(f.Decl().Body().as_node(), is_imported, true)
+            c.report_contracts_in(f.Decl().ExprBody(), is_imported, true)
             return false
         }
         .LocalClass(x) => {
-            members(x.Decl())
+            c.report_contracts_of_members(x.Decl().Members(), is_imported)
             return false
         }
-        .ObjectExpr(x) => {
-            members(x.Decl())
-        }
-        .Call(x) => {
-            if (!anon_.get().get(x)) && c.contractCall(x, imported) {
-                if local {
-                    c.errorf(syntax.node(x.Fun()).Pos(), rt.text("CONTRACT_NOT_ALLOWED"), rt.text("contracts are not allowed for local functions"), rt.Slice<rt.Iface> {})
-                } else {
-                    c.errorf(syntax.node(x.Fun()).Pos(), rt.text("CONTRACT_NOT_ALLOWED"), rt.text("contract should be the first statement"), rt.Slice<rt.Iface> {})
-                }
-            }
-        }
+        .ObjectExpr(x) => c.report_contracts_of_members(x.Decl().Members(), is_imported)
+        .Call(call) => if !in_anonymous.contains(call.h) && is_contract_call(call, is_imported) { c.report_misplaced(call, if is_local { .LocalFunction } else { .NotFirst }) }
         _ => {}
     }
-    return true
+    true
 }
 
-// contractCall reports whether call is contract { }.
-@overflow(wrap)
-pub fn CheckerPtr.contractCall(c: check.CheckerPtr, call: syntax.CallPtr, imported: bool) -> bool needs { rt.Go } {
-    if call.Args().len() != 1 || (!check.isContractFun(call.Fun(), imported)) {
-        return false
+priv fn CheckerPtr.report_contracts_of_members(c: check.CheckerPtr, members: arena.Row<syntax.Node>, is_imported: bool) needs { arena.Memory } {
+    for i in 0..members.len() {
+        let functions = match syntax.node(members.at(i)) {
+            .FunDecl(f) => [f, syntax.FunDeclPtr {}]
+            .PropDecl(p) => [p.Getter(), p.Setter()]
+            _ => { continue }
+        }
+        for f in functions {
+            if f.is_nil() { continue }
+            c.report_contracts_in(f.Body().as_node(), is_imported, true)
+            c.report_contracts_in(f.ExprBody(), is_imported, true)
+        }
     }
-    let (l, ok) = syntax.LambdaPtr.narrow(call.Args().at(0))
-    return ok && (!l.Anon())
 }
 
-// isContractFun says whether fun, called with a lambda that starts a
-// body, is kotlin.contracts.contract.
-@overflow(wrap)
-pub fn isContractFun(fun: syntax.Node, imported: bool) -> bool needs { rt.Go } {
-    match syntax.node(fun) {
-        .Ident(f) => {
-            return imported && f.Name().is("contract")
-        }
-        .Member(f) => {
-            return f.Name().is("contract") && check.qualifiedName(f.X()).is("kotlin.contracts")
-        }
-        _ => {}
-    }
-    return false
+/// Why there can't be a contract at all.
+priv fn ContractPlace.problem(p: ContractPlace) -> Option<checks.MisplacedContract> needs { arena.Memory } {
+    let f = p.function
+    if p.property.is_nil() && f.Operator() && checks.is_operator_without_contract(f.Name().to_str()) { return .Some(.Operator(f.Name().to_str())) }
+    let modifiers = syntax.ModifiersPtr { h: if p.property.is_nil() { f.h } else { p.property.h } }
+    let is_in_interface = !p.class.is_nil() && p.class.Interface() && modifiers.Visibility() != syntax.Private
+    if is_in_interface || modifiers.Open() || modifiers.Abstract() || modifiers.Override() { .Some(.Overridable) } else { .None }
 }
 
-// contractDescription reports the statements of the lambda of contract
-// call that aren't effects that kotlinc can read, as kotlinc's
-// ConeEffectExtractor does: returns(), returns(true, false or null),
-// returnsNotNull() and callsInPlace(p, kind), the first two of which may
-// imply a condition made of parameters, this@owner, true, false, is
-// checks, comparisons with null, !, && and ||.
-@overflow(wrap)
-pub fn CheckerPtr.contractDescription(c: check.CheckerPtr, b: syntax.BlockPtr, call: syntax.CallPtr, l: syntax.LambdaPtr, o: check.ContractOwner) -> rt.Map<syntax.Node, bool> needs { rt.Go } {
-    let frame_ = rt.frame(2)
-    defer { rt.unframe(frame_) }
-    let dropped: rt.Map<syntax.Node, bool> = rt.Map<syntax.Node, bool> {}
-    let bad: rt.Slice<syntax.Node> = rt.Slice<syntax.Node> {}
-    if l.Body().Stmts().len() == 0 {
-        c.errorf(call.P(), rt.text("ERROR_IN_CONTRACT_DESCRIPTION"), rt.text("error in contract description: the contract is empty"), rt.Slice<rt.Iface> {})
-        return rt.Map<syntax.Node, bool> {}
+priv fn ContractPlace.receiver(p: ContractPlace) -> syntax.TypeRefPtr needs { arena.Memory } { if p.property.is_nil() { p.function.Recv() } else { p.property.Recv() } }
+
+priv fn ContractPlace.name(p: ContractPlace) -> arena.Bytes needs { arena.Memory } { if p.property.is_nil() { p.function.Name() } else { p.property.Name() } }
+
+priv fn ContractPlace.describe(p: ContractPlace) -> checks.ContractOwner needs { arena.Memory } {
+    let receiver = p.receiver()
+    let outer: Vec<str> = []
+    if !p.property.is_nil() { add_type_parameters(p.property.TypeParams(), mut outer) }
+    if !p.class.is_nil() { add_type_parameters(p.class.TypeParams(), mut outer) }
+    let own: Vec<str> = []
+    if p.property.is_nil() { add_type_parameters(p.function.TypeParams(), mut own) }
+    checks.ContractOwner {
+        name: p.name().to_str(),
+        class: if p.class.is_nil() { "" } else { p.class.Name().to_str() },
+        has_receiver: !receiver.is_nil(),
+        parameters: parameter_names(p.function.Params()),
+        contexts: parameter_names(if p.property.is_nil() { p.function.Contexts() } else { p.property.Contexts() }),
+        type_parameters: own,
+        outer_type_parameters: outer,
+        has_nullable_boolean_receiver: !receiver.is_nil() && receiver.Nullable() && (receiver.Name().is("Boolean") || receiver.Name().is("kotlin.Boolean")),
     }
-    let items = l.Body().Stmts()
-    for index in 0i64..items.len() {
-        let s = items.at(index)
-        let x: syntax.Node = syntax.Node {}
-        let t3_ = s
-        if syntax.node(t3_) is .ExprStmt(s) {
-            x = s.X()
-        } else if syntax.node(t3_).is_expression() {
-            let s = t3_
-            x = s
-        }
-        if !x.is_nil() && syntax.IsInvalid(x) {
-            continue
-            // what syntax errors left out, which psi reports
-        }
-        let (p, ok) = o.contextCallsInPlace(x)
-        if ok && o.accessor.is_nil() {
-            // Of an accessor, kotlinc reports nothing (KT-79025).
-            // As kotlinc, at the contract call.
-            c.errorf(call.P(), rt.text("ERROR_IN_CONTRACT_DESCRIPTION"), rt.text("error in contract description: callsInPlace contract cannot be applied to context parameter '%s' because context arguments can never be lambdas"), rt.slice_at<rt.Iface>(frame_.at, [bridge.text(p)]))
-            continue
-        }
-        if !x.is_nil() && o.effect(x) {
-            if c.badEffect(x, call, o) {
-                if dropped.is_nil() {
-                    dropped = rt.Map.make<syntax.Node, bool>(0)
-                }
-                dropped.set(x, true)
-            }
-            continue
-        }
-        let p = l.P()
-        match syntax.node(s) {
-            .VarStmt(s) => {
-                p = s.P()
-            }
-            .Assign(s) => {
-                p = s.P()
-            }
-            .While(s) => {
-                p = s.P()
-            }
-            .For(s) => {
-                p = s.P()
-            }
-            .Destructure(s) => {
-                p = s.P()
-            }
-            _ => {}
-        }
-        if !x.is_nil() {
-            p = syntax.node(x).Pos()
-        }
-        c.errorf(p, rt.text("ERROR_IN_CONTRACT_DESCRIPTION"), rt.text("error in contract description: not an effect that a contract can declare"), rt.Slice<rt.Iface> {})
-        bad = bad.push(s)
-        if !x.is_nil() {
-            // Looked up once the declarations are (see
-            // contractInferenceErrors).
-            c.set_contractReads(c.contractReads().push(check.ContractRead { x: x, o: o }))
-        }
-        c.nullNullWarnings(x)
-    }
-    if bad.len() > 0 {
-        let body = syntax.BlockPtr.new_(l.Body().get_())
-        body.set_Stmts(bad)
-        let lam = syntax.LambdaPtr.new_(l.get_())
-        lam.set_Body(body)
-        let cc = syntax.CallPtr.new_(call.get_())
-        cc.set_Args(rt.slice_of<syntax.Node>([lam.as_node()]))
-        if c.contractStmts().is_nil() {
-            c.set_contractStmts(rt.Map.make<syntax.BlockPtr, syntax.CallPtr>(0))
-        }
-        c.contractStmts().set(b, cc)
-    }
-    return dropped
 }
 
-// contractBuilderCalls records the calls of each is_contract_builder in contract
-// lambda l, taken out of body b, for optInErrors.
-@overflow(wrap)
-pub fn CheckerPtr.contractBuilderCalls(c: check.CheckerPtr, b: syntax.BlockPtr, l: syntax.LambdaPtr) needs { rt.Go } {
-    syntax.Inspect(l.Body().as_node(), { n => check.CheckerPtr_contractBuilderCalls_visit(c, b, n) })
+priv fn add_type_parameters(parameters: arena.Row<syntax.TypeParamPtr>, mut names: Vec<str>) needs { arena.Memory } {
+    for i in 0..parameters.len() { names.push(parameters.at(i).Name().to_str()) }
 }
 
-@overflow(wrap)
-pub fn CheckerPtr_contractBuilderCalls_visit(c: check.CheckerPtr, b: syntax.BlockPtr, n: syntax.Node) -> bool needs { rt.Go } {
-    let (x, ok) = syntax.CallPtr.narrow(n)
-    if !ok {
-        return true
-    }
-    match syntax.node(x.Fun()) {
-        .Ident(f) => {
-            if check.is_contract_builder(f.Name()) && !f.Name().is("implies") {
-                c.addContractCall(b, f.P())
-            }
-        }
-        .Member(f) => {
-            // holdsIn called with a dot too, cond.holdsIn(block).
-            if (x.Infix() && f.Name().is("implies")) || f.Name().is("holdsIn") {
-                c.addContractCall(b, f.P())
-            }
-            if f.Name().is("holdsIn") || (x.Infix() && f.Name().is("implies") && (!check.isEffectCall(f.X()))) {
-                // cond holdsIn block and cond implies returns() are
-                // @ExperimentalExtendedContracts.
-                if c.extContractCalls().is_nil() {
-                    c.set_extContractCalls(rt.Map.make<syntax.BlockPtr, rt.Slice<syntax.Pos>>(0))
-                }
-                let t3_ = c.extContractCalls().get(b).push(f.P())
-                c.extContractCalls().set(b, t3_)
-            }
-        }
-        _ => {}
-    }
-    return true
+priv fn parameter_names(parameters: arena.Row<syntax.ParamPtr>) -> Vec<str> needs { arena.Memory } {
+    let names: Vec<str> = []
+    for i in 0..parameters.len() { names.push(parameters.at(i).Name().to_str()) }
+    names
 }
 
-// simpleEffect says whether x is returns(), returns(constant) or
-// returnsNotNull(), which may imply a condition.
-@overflow(wrap)
-pub fn ContractOwner.simpleEffect(o: check.ContractOwner, x: syntax.Node) -> bool needs { rt.Go } {
-    let (call, ok) = syntax.CallPtr.narrow(x)
-    if !ok {
-        return false
-    }
-    let (t2_, t3_) = syntax.IdentPtr.narrow(call.Fun())
-    let f = t2_
-    ok = t3_
-    if !ok {
-        return false
-    }
-    if (f.Name().is("returns") && call.Args().len() == 0) || (f.Name().is("returnsNotNull") && call.Args().len() == 0) {
-        return true
-    } else if f.Name().is("returns") && call.Args().len() == 1 {
-        match syntax.node(call.Args().at(0)) {
-            .BoolLit(_) | .NullLit(_) => {
-                return true
-            }
-            _ => {}
+/// Describes an expression in a contract.
+priv fn contract_expr(x: syntax.Node) -> checks.ContractExpr<syntax.Node> needs { arena.Memory } {
+    match syntax.node(x) {
+        .BoolLit(x) => .Boolean(x.Val())
+        .NullLit(_) => .Null
+        .Ident(x) => .Name(x.Name().to_str())
+        .This(x) => .This(x.Label().to_str())
+        .Member(m) => {
+            // Without a qualified name before it, the path is the last name with a dot.
+            let owner = check.qualifiedName(m.X())
+            .Path("${owner.to_str()}.${m.Name().to_str()}")
         }
-    }
-    return false
-}
-
-// condition says whether x is a condition an effect may imply.
-@overflow(wrap)
-pub fn ContractOwner.condition(o: check.ContractOwner, x: syntax.Node) -> bool needs { rt.Go } {
-    let t1_ = x
-    match syntax.node(t1_) {
-        .BoolLit(_) => {
-            return true
-        }
-        .Ident(_) | .This(_) => {
-            let x = t1_
-            return o.value(x)
+        .Unary(x) => if x.Op() == syntax.NOT { .Not(x.X()) } else { .Other }
+        .Binary(x) => match x.Op() {
+            syntax.AND => .And(x.X(), x.Y())
+            syntax.OR => .Or(x.X(), x.Y())
+            syntax.EQ | syntax.EQ_EQ_EQ => if syntax.node(x.Y()) is .NullLit(_) { .NullCheck { value: x.X(), is_null: true } } else { .Other }
+            syntax.NE | syntax.NOT_EQ_EQ => if syntax.node(x.Y()) is .NullLit(_) { .NullCheck { value: x.X(), is_null: false } } else { .Other }
+            _ => .Other
         }
         .Is(x) => {
-            return o.value(x.X())
+            let t = x.Ref()
+            let is_simple = !t.is_nil() && t.Args().len() == 0 && t.Params().is_nil()
+            .TypeCheck { value: x.X(), is_not: x.Not(), type: if is_simple { t.Name().to_str() } else { "" } }
         }
-        .As(x) => {
-            return o.value(x.X())
-        }
-        // read as an is check, as by kotlinc
+        .As(x) => .Cast(x.X())
         .Call(x) => {
-            let (op, l, r) = check.boolCall(x)
-            let t2_ = op
-            if t2_.is("and") || t2_.is("or") {
-                return o.condition(l) && o.condition(r)
-            } else if t2_.is("not") {
-                return o.condition(l)
+            let arguments: Vec<syntax.Node> = []
+            for i in 0..x.Args().len() { arguments.push(x.Args().at(i)) }
+            match syntax.node(x.Fun()) {
+                .Ident(f) => .Call { function: f.Name().to_str(), arguments: arguments }
+                .Member(f) => .MemberCall { receiver: f.X(), function: f.Name().to_str(), arguments: arguments, is_infix: x.Infix(), is_plain: !f.Safe() && x.TypeArgs().len() == 0 }
+                _ => .Other
             }
         }
-        .Unary(x) => {
-            return x.Op() == syntax.NOT && o.condition(x.X())
+        _ => .Other
+    }
+}
+
+/// Reads the contract that a function starts with and removes it. `call` is a call of `contract` with one argument.
+priv fn CheckerPtr.read_contract(c: check.CheckerPtr, place: ContractPlace, call: syntax.CallPtr) needs { arena.Memory } {
+    let (lambda, is_lambda) = syntax.LambdaPtr.narrow(call.Args().at(0))
+    if !is_lambda {
+        c.report_misplaced(call, .NotFirst)
+        return
+    }
+    if lambda.Anon() {
+        c.report_misplaced(call, .AnonymousFunction)
+        c.report_contract(call.P(), .NotALambda)
+        return
+    }
+    let d = place.function
+    let body = d.Body()
+    let owner = place.describe()
+    // Its effects are read even if there can't be a contract.
+    let refused = if place.problem() is .Some(problem) {
+        c.report_misplaced(call, problem)
+        []
+    } else {
+        c.check_statements(place, owner, call, lambda)
+    }
+    c.report_annotations(body.Stmts().at(0), call.as_node(), lambda)
+    body.set_Stmts(body.Stmts().from(1))
+    if c.contractAt().is_nil() { c.set_contractAt(arena.Table.new<syntax.BlockPtr, syntax.Pos>()) }
+    c.contractAt().set(body, syntax.node(call.Fun()).Pos())
+    syntax.Inspect(lambda.Body().as_node(), { n =>
+        if syntax.node(n) is .Call(x) { c.note_contract_call(body, x) }
+        true
+    })
+    syntax.Inspect(lambda.Body().as_node(), { n => !(syntax.node(n) is .Call(x)) || !refused.contains(x.h) && c.read_effect(d, owner, x) })
+}
+
+priv fn CheckerPtr.report_contract(c: check.CheckerPtr, at: syntax.Pos, problem: checks.ContractProblem) needs { arena.Memory } {
+    c.report(at, "ERROR_IN_CONTRACT_DESCRIPTION", "${problem.text()}")
+}
+
+/// Reports the statements of a contract that kotlinc can't read. Returns the effects that it refuses.
+priv fn CheckerPtr.check_statements(c: check.CheckerPtr, place: ContractPlace, owner: checks.ContractOwner, call: syntax.CallPtr, lambda: syntax.LambdaPtr) -> Vec<u32> needs { arena.Memory } {
+    let refused: Vec<u32> = []
+    let statements = lambda.Body().Stmts()
+    if statements.len() == 0 {
+        c.report_contract(call.P(), .Empty)
+        return refused
+    }
+    let others: arena.Row<syntax.Node> = arena.Row<syntax.Node> {}
+    for i in 0..statements.len() {
+        let x = expression_of(statements.at(i))
+        // The parser reports what is missing.
+        if !x.is_nil() && syntax.IsInvalid(x) { continue }
+        // For an accessor kotlinc says nothing (KT-79025).
+        if place.property.is_nil() && owner.context_called_in_place(x, { part => contract_expr(part) }) is .Some(name) {
+            c.report_contract(call.P(), .ContextInPlace(name))
+            continue
         }
-        .Binary(x) => {
-            match x.Op() {
-                syntax.AND | syntax.OR => {
-                    return o.condition(x.X()) && o.condition(x.Y())
+        if owner.is_effect(x, { part => contract_expr(part) }) {
+            if owner.problem_of(x, { part => contract_expr(part) }) is .Some(problem) {
+                let at = if problem is .NotOneCheck { syntax.StartPos(call.as_node()) } else { syntax.StartPos(x) }
+                c.report_contract(at, problem)
+                refused.push(x.h)
+            }
+            continue
+        }
+        c.report_contract(if x.is_nil() { statement_position(statements.at(i)) ?? lambda.P() } else { syntax.node(x).Pos() }, .NotAnEffect)
+        others.push(statements.at(i))
+        if x.is_nil() { continue }
+        // Its reads are looked up once there are symbols, see `contractInferenceErrors`.
+        let reader = check.ContractOwner { function: place.function, name: place.name(), class: if place.class.is_nil() { arena.Bytes {} } else { place.class.Name() }, has_receiver: owner.has_receiver }
+        c.set_contractReads(c.contractReads().with(check.ContractRead { x: x, o: reader }))
+        syntax.Inspect(x, { n => c.warn_null_comparison(syntax.node(n)) })
+    }
+    if others.len() > 0 { c.keep_statements(place.function.Body(), call, lambda, others) }
+    refused
+}
+
+priv fn statement_position(statement: syntax.Node) -> Option<syntax.Pos> needs { arena.Memory } {
+    match syntax.node(statement) {
+        .VarStmt(s) => .Some(s.P())
+        .Assign(s) => .Some(s.P())
+        .While(s) => .Some(s.P())
+        .For(s) => .Some(s.P())
+        .Destructure(s) => .Some(s.P())
+        _ => .None
+    }
+}
+
+/// Keeps a contract of only these statements, which are checked as code later, see `checkContractStmts`.
+priv fn CheckerPtr.keep_statements(c: check.CheckerPtr, function: syntax.BlockPtr, call: syntax.CallPtr, lambda: syntax.LambdaPtr, statements: arena.Row<syntax.Node>) needs { arena.Memory } {
+    let body = syntax.BlockPtr.new_(lambda.Body().get_())
+    body.set_Stmts(statements)
+    let kept_lambda = syntax.LambdaPtr.new_(lambda.get_())
+    kept_lambda.set_Body(body)
+    let kept = syntax.CallPtr.new_(call.get_())
+    kept.set_Args(arena.Row.of([kept_lambda.as_node()]))
+    if c.contractStmts().is_nil() { c.set_contractStmts(arena.Table.new<syntax.BlockPtr, syntax.CallPtr>()) }
+    c.contractStmts().set(function, kept)
+}
+
+/// Warns of `null == null`.
+priv fn CheckerPtr.warn_null_comparison(c: check.CheckerPtr, n: syntax.NodeKind) -> bool needs { arena.Memory } {
+    if n is .Binary(x) && check.isNullLit(x.X()) && check.isNullLit(x.Y()) {
+        match x.Op() {
+            syntax.EQ | syntax.EQ_EQ_EQ => c.warn_senseless(x, true)
+            syntax.NE | syntax.NOT_EQ_EQ => c.warn_senseless(x, false)
+            _ => {}
+        }
+    }
+    true
+}
+
+priv fn CheckerPtr.warn_senseless(c: check.CheckerPtr, x: syntax.BinaryPtr, answer: bool) needs { arena.Memory } {
+    c.warning(syntax.node(x.X()).Pos(), "SENSELESS_COMPARISON", "condition is always '${answer}'")
+}
+
+/// Reports the annotations inside a contract. They suppress warnings all the same, like those on the contract itself.
+priv fn CheckerPtr.report_annotations(c: check.CheckerPtr, statement: syntax.Node, call: syntax.Node, lambda: syntax.LambdaPtr) needs { arena.Memory } {
+    if c.file().is_nil() || c.file().Annotated().is_nil() { return }
+    syntax.Inspect(lambda.Body().as_node(), { n =>
+        let annotations = c.file().Annotated().get(n)
+        for i in 0..annotations.len() { c.report(annotations.at(i).P, "ANNOTATION_IN_CONTRACT_ERROR", "annotations are prohibited inside contracts") }
+        // kotlinc resolves those that have no expression after them.
+        if syntax.node(n).is_expression() && syntax.IsInvalid(n) { c.set_contractAnnots(c.contractAnnots().with_all(annotations)) }
+        c.suppress_in(n)
+        true
+    })
+    c.suppress_in(statement)
+    c.suppress_in(call)
+}
+
+priv fn CheckerPtr.suppress_in(c: check.CheckerPtr, n: syntax.Node) needs { arena.Memory } {
+    if c.file().Annotated().find(n) is .Some(annotations) && suppressed_range(annotations, check.nodePos(n), check.nodeEnd(n)) is .Some(range) { c.set_contractSuppress(c.contractSuppress().with(range)) }
+}
+
+/// Notes a call of a function of `ContractBuilder`, which needs an opt-in.
+priv fn CheckerPtr.note_contract_call(c: check.CheckerPtr, body: syntax.BlockPtr, x: syntax.CallPtr) needs { arena.Memory } {
+    match syntax.node(x.Fun()) {
+        .Ident(f) => if checks.is_contract_builder(f.Name().to_str()) && !f.Name().is("implies") { c.set_contractCalls(add_position(c.contractCalls(), body, f.P())) }
+        .Member(f) => {
+            let is_holds_in = f.Name().is("holdsIn")
+            if !is_holds_in && !(x.Infix() && f.Name().is("implies")) { return }
+            c.set_contractCalls(add_position(c.contractCalls(), body, f.P()))
+            // `condition holdsIn lambda` and `condition implies returns()` need one more.
+            if is_holds_in || !checks.is_returns_call(contract_expr(f.X())) { c.set_extContractCalls(add_position(c.extContractCalls(), body, f.P())) }
+        }
+        _ => {}
+    }
+}
+
+priv fn add_position(positions: arena.Table<syntax.BlockPtr, arena.Row<syntax.Pos>>, body: syntax.BlockPtr, at: syntax.Pos) -> arena.Table<syntax.BlockPtr, arena.Row<syntax.Pos>> needs { arena.Memory } {
+    let all = if positions.is_nil() { arena.Table.new<syntax.BlockPtr, arena.Row<syntax.Pos>>() } else { positions }
+    all.set(body, all.get(body).with(at))
+    all
+}
+
+/// Stores what a call in the contract of `d` says. Returns whether to look inside the call.
+priv fn CheckerPtr.read_effect(c: check.CheckerPtr, d: syntax.FunDeclPtr, owner: checks.ContractOwner, x: syntax.CallPtr) -> bool needs { arena.Memory } {
+    let node = x.as_node()
+    if owner.condition_of_effect(node, { part => contract_expr(part) }) is .Some(condition) { d.set_ContractConds(d.ContractConds().with(condition)) }
+    match checks.effect_of(node, { part => contract_expr(part) }) {
+        .Some(.Implies { returned, conditions }) => {
+            d.set_Implies(d.Implies().with_all(implied_all(returned_code(returned), conditions)))
+            false
+        }
+        .Some(.ImpliedBy { returned, condition }) => {
+            d.set_CondReturns(d.CondReturns().with(implied(returned_code(returned), condition)))
+            false
+        }
+        .Some(.HoldsIn { lambda, conditions }) => {
+            d.set_HoldsIn(d.HoldsIn().with(syntax.HoldsIn { Lambda: arena.Bytes.of(lambda), Conds: implied_all(returned_code(.Anything), conditions) }))
+            false
+        }
+        .Some(.CallsInPlace { parameter, kind }) => {
+            let name = arena.Bytes.of(parameter)
+            d.set_Calls(d.Calls().with(syntax.CallsEffect { P: syntax.StartPos(node), Param: name, Kind: arena.Bytes.of(kind) }))
+            d.set_InPlace(add_name(d.InPlace(), name))
+            if kind == "EXACTLY_ONCE" { d.set_Once(add_name(d.Once(), name)) }
+            if kind == "AT_LEAST_ONCE" { d.set_AtLeastOnce(add_name(d.AtLeastOnce(), name)) }
+            true
+        }
+        .None => {
+            match owner.returned_value_of(node, { part => contract_expr(part) }) {
+                .Some(.ReturnsResultOf(name)) => {
+                    let found = c.returned_values_of(d.Body())
+                    found.set_resultOf(found.resultOf().with(arena.Bytes.of(name)))
                 }
-                syntax.EQ | syntax.NE | syntax.EQ_EQ_EQ | syntax.NOT_EQ_EQ => {
-                    let (_, null) = syntax.NullLitPtr.narrow(x.Y())
-                    return null && o.value(x.X())
+                .Some(.ReturnsParameter(name)) => {
+                    let found = c.returned_values_of(d.Body())
+                    found.set_returned(found.returned().with(arena.Bytes.of(name)))
                 }
                 _ => {}
             }
+            true
         }
-        _ => {}
+        _ => true
     }
-    return false
 }
 
-// contractImplies reads returns(value), for true, false or null,
-// implies (p != null), (p is T) or
-// (p), for a Boolean p, or a conjunction of them, and returnsNotNull()
-// implies them, (x is Int && y is
-// String), each of which holds when the function returns the value.
-@overflow(wrap)
-pub fn contractImplies(c: syntax.CallPtr) -> (rt.Slice<syntax.Implies>, bool) needs { rt.Go } {
-    let frame_ = rt.frame(12)
-    defer { rt.unframe(frame_) }
-    let im = { let t1_ = syntax.ImpliesPtr { h: frame_.at }; t1_.set_(syntax.Implies {}); t1_ }
-    let (m, ok) = syntax.MemberPtr.narrow(c.Fun())
-    if (!ok) || !m.Name().is("implies") || c.Args().len() != 1 {
-        return (rt.Slice<syntax.Implies> {}, false)
-    }
-    let (t3_, t4_) = check.returnsValue(m.X())
-    let r = t3_
-    ok = t4_
-    if !ok {
-        return (rt.Slice<syntax.Implies> {}, false)
-    }
-    im.set_Returns(r)
-    let out = rt.Ptr.at<rt.Slice<syntax.Implies>>(frame_.at + 7, rt.Slice<syntax.Implies> {})
-    if !check.contractImplies_step(im, out, c.Args().at(0)) {
-        return (rt.Slice<syntax.Implies> {}, false)
-    }
-    return (out.get(), true)
+priv fn add_name(names: arena.Table<arena.Bytes, bool>, name: arena.Bytes) -> arena.Table<arena.Bytes, bool> needs { arena.Memory } {
+    let all = if names.is_nil() { arena.Table.new<arena.Bytes, bool>() } else { names }
+    all.set(name, true)
+    all
 }
 
-@overflow(wrap)
-pub fn contractImplies_step(im: syntax.ImpliesPtr, out: rt.Ptr<rt.Slice<syntax.Implies>>, x: syntax.Node) -> bool needs { rt.Go } {
-    let (l, r, ok) = check.conjunction(x)
-    if ok {
-        return check.contractImplies_step(im, out, l) && check.contractImplies_step(im, out, r)
-    }
-    let (alts, ok) = check.disjunctionOf(im.get_(), x)
-    if ok {
-        out.set(out.get().push(syntax.Implies { Returns: im.Returns(), Or: alts }))
-        return true
-    }
-    let (one, ok) = check.impliedCondition(im.get_(), x)
-    if ok {
-        out.set(out.get().push(one))
-    }
-    return ok
+/// What the checker of unused values knows of the function with this body.
+priv fn CheckerPtr.returned_values_of(c: check.CheckerPtr, body: syntax.BlockPtr) -> check.RvContractPtr needs { arena.Memory } {
+    if c.u().rvContracts().is_nil() { c.u().set_rvContracts(arena.Table.new<syntax.BlockPtr, check.RvContractPtr>()) }
+    let known = c.u().rvContracts().get(body)
+    if !known.is_nil() { return known }
+    known = check.RvContractPtr.new_(check.RvContract {})
+    c.u().rvContracts().set(body, known)
+    known
 }
 
-// condReturns reads cond implies returns(value), whose condition is a
-// single null or is check of a parameter, as kotlinc reads it
-// (ConditionImpliesReturnsContracts).
-@overflow(wrap)
-pub fn condReturns(c: syntax.CallPtr) -> (syntax.Implies, bool) needs { rt.Go } {
-    let (m, ok) = syntax.MemberPtr.narrow(c.Fun())
-    if (!ok) || !m.Name().is("implies") || c.Args().len() != 1 {
-        return (syntax.Implies {}, false)
-    }
-    let (t2_, t3_) = check.returnsValue(c.Args().at(0))
-    let r = t2_
-    ok = t3_
-    if !ok {
-        return (syntax.Implies {}, false)
-    }
-    let (t4_, t5_) = check.impliedCondition(syntax.Implies { Returns: r }, m.X())
-    let im = t4_
-    ok = t5_
-    if (!ok) || im.Holds {
-        return (im, false)
-    }
-    return (im, true)
+priv fn implied_all(returned: i64, conditions: [checks.ContractCondition<syntax.Node>]) -> arena.Row<syntax.Implies> needs { arena.Memory } {
+    let all: arena.Row<syntax.Implies> = arena.Row<syntax.Implies> {}
+    for i in 0..conditions.len() { all.push(implied(returned, conditions[i])) }
+    all
 }
 
-// holdsIn reads cond holdsIn lambda, of a conjunction of the conditions
-// impliedCondition reads (HoldsInContracts).
-@overflow(wrap)
-pub fn holdsIn(c: syntax.CallPtr) -> (syntax.HoldsIn, bool) needs { rt.Go } {
-    let frame_ = rt.frame(5)
-    defer { rt.unframe(frame_) }
-    let (m, ok) = syntax.MemberPtr.narrow(c.Fun())
-    if (!ok) || !m.Name().is("holdsIn") || c.Args().len() != 1 {
-        return (syntax.HoldsIn {}, false)
+/// A condition as the tree has it.
+priv fn implied(returned: i64, condition: checks.ContractCondition<syntax.Node>) -> syntax.Implies needs { arena.Memory } {
+    match condition {
+        .AnyOf(parts) => syntax.Implies { Returns: returned, Or: implied_all(returned, parts) }
+        .AllOf(parts) => syntax.Implies { Returns: returned, And: implied_all(returned, parts) }
+        .Test(name, fact) => {
+            let parameter = arena.Bytes.of(name)
+            match fact {
+                .Null => syntax.Implies { Returns: returned, Param: parameter, Null: true }
+                .NotNull => syntax.Implies { Returns: returned, Param: parameter }
+                .Is(x) => syntax.Implies { Returns: returned, Param: parameter, Is: checked_type(x) }
+                .IsNot(x) => syntax.Implies { Returns: returned, Param: parameter, Is: checked_type(x), Not: true }
+                .True => syntax.Implies { Returns: returned, Param: parameter, Holds: true }
+                .False => syntax.Implies { Returns: returned, Param: parameter, Holds: true, Negated: true }
+            }
+        }
     }
-    let (t3_, t4_) = syntax.IdentPtr.narrow(c.Args().at(0))
-    let l = t3_
-    ok = t4_
-    if !ok {
-        return (syntax.HoldsIn {}, false)
-    }
-    let h = { let t5_ = syntax.HoldsInPtr { h: frame_.at }; t5_.set_(syntax.HoldsIn { Lambda: l.Name() }); t5_ }
-    if !check.holdsIn_step(h, m.X()) {
-        return (syntax.HoldsIn {}, false)
-    }
-    return (h.get_(), true)
 }
 
-@overflow(wrap)
-pub fn holdsIn_step(h: syntax.HoldsInPtr, x: syntax.Node) -> bool needs { rt.Go } {
-    let (l, r, ok) = check.conjunction(x)
-    if ok {
-        return check.holdsIn_step(h, l) && check.holdsIn_step(h, r)
-    }
-    if syntax.node(x) is .BoolLit(b) && b.Val() {
-        return true
-    }
-    let (im, ok) = check.impliedCondition(syntax.Implies { Returns: -1 }, x)
-    if ok {
-        h.set_Conds(h.Conds().push(im))
-    }
-    return ok
-}
-
-// value says whether x is a parameter of the owner, or its receiver.
-@overflow(wrap)
-pub fn ContractOwner.value(o: check.ContractOwner, x: syntax.Node) -> bool needs { rt.Go } {
+/// The type in an `is` or `as`.
+priv fn checked_type(x: syntax.Node) -> syntax.TypeRefPtr needs { arena.Memory } {
     match syntax.node(x) {
-        .Ident(x) => {
-            let items = o.params
-            for index in 0i64..items.len() {
-                let p = items.at(index)
-                if rt.Str.eq(p.Name(), x.Name()) {
-                    return true
-                }
-            }
-            let items = o.contexts
-            for index in 0i64..items.len() {
-                let p = items.at(index)
-                if rt.Str.eq(p.Name(), x.Name()) && !p.Name().is("_") {
-                    return true
-                }
-            }
-        }
+        .Is(x) => x.Ref()
+        .As(x) => x.Ref()
+        _ => syntax.TypeRefPtr {}
+    }
+}
+
+/// Reports what the statements that aren't effects read, once the declarations are resolved.
+pub fn CheckerPtr.contractInferenceErrors(c: check.CheckerPtr) needs { arena.Memory } {
+    let reads = c.contractReads()
+    for i in 0..reads.len() {
+        let read = reads.at(i)
+        if !c.pkg().is_nil() { syntax.Inspect(read.x, { n => c.report_inferred_type(syntax.node(n), read.o) }) }
+        c.contractReflectionWarnings(read.x)
+    }
+    c.set_contractReads(arena.Row<check.ContractRead> {})
+}
+
+/// Reports a read of a property whose type comes from its initializer or getter. K2 resolves contracts before those. The contract isn't
+/// checked itself, so this only knows properties of the owner's `this` and of objects. Returns whether to look inside the node.
+priv fn CheckerPtr.report_inferred_type(c: check.CheckerPtr, n: syntax.NodeKind, owner: check.ContractOwner) -> bool needs { arena.Memory } {
+    let .Member(m) = n else { return true }
+    let class = c.class_in_contract(syntax.node(m.X()), owner)
+    if class.is_nil() || class.External() { return true }
+    let property = c.memberProp(class, m.Name())
+    if property.is_nil() { return true }
+    let .PropDecl(d) = syntax.node(property.Decl()) else { return true }
+    if !d.Type().is_nil() || d.Init().is_nil() && d.Getter().is_nil() { return true }
+    c.report(syntax.StartPos(m.as_node()), "INFERENCE_ERROR", "cannot infer the type of '${m.Name().to_str()}' while resolving the contract")
+    false
+}
+
+/// The class of `this` or of an object, or nil.
+priv fn CheckerPtr.class_in_contract(c: check.CheckerPtr, n: syntax.NodeKind, owner: check.ContractOwner) -> types.ClassSymPtr needs { arena.Memory } {
+    match n {
         .This(x) => {
-            // An unlabeled this is the ContractBuilder.
-            return !rt.Str.eq(x.Label(), rt.Str { v: 0 }) && (rt.Str.eq(x.Label(), o.name) || (rt.Str.eq(x.Label(), o.class) && (!o.recv)))
+            let label = x.Label()
+            if !owner.class.is_empty() && (label.eq(owner.class) || label.is_empty() && !owner.has_receiver) { return c.lookupClass(owner.class) }
+            let is_receiver = owner.has_receiver && (label.is_empty() || label.eq(owner.name)) && !owner.function.is_nil() && !owner.function.Sym().is_nil()
+            if is_receiver { c.classOf(owner.function.Sym().Recv()) } else { types.ClassSymPtr {} }
         }
-        _ => {}
+        .Ident(x) => {
+            let class = c.lookupClass(x.Name())
+            if class.is_nil() || class.Object() { class } else { types.ClassSymPtr {} }
+        }
+        _ => types.ClassSymPtr {}
     }
-    return false
 }
 
-// conjunction returns the operands of x if it is a && b or a and b.
-@overflow(wrap)
-pub fn conjunction(x: syntax.Node) -> (syntax.Node, syntax.Node, bool) needs { rt.Go } {
-    let l: rt.Iface = rt.Iface {}
-    let r: rt.Iface = rt.Iface {}
-    let ok: bool = false
+/// Checks the statements of the contract of `body` that aren't effects as code. Only their errors stay. Naming an inline parameter isn't
+/// a use of it.
+pub fn CheckerPtr.checkContractStmts(c: check.CheckerPtr, body: syntax.BlockPtr) needs { arena.Memory } {
+    let call = c.contractStmts().get(body)
+    if call.is_nil() { return }
+    let (errors, warnings) = (c.errs().len(), c.warns().len())
+    let _ = c.expr(call.as_node(), check.noWant)
+    let found = arena.Row.remove_matching(c.errs().from(errors), { e => e.Name().is("USAGE_IS_NOT_INLINABLE") })
+    c.set_errs(c.errs().sub(0, errors).with_all(found))
+    let unwanted = c.warns().from(warnings)
+    for i in 0..unwanted.len() {
+        let w = unwanted.at(i)
+        c.warned().remove(check.WarnKey { p: w.Pos(), name: w.Name(), msg: w.Msg() })
+    }
+    c.set_warns(c.warns().sub(0, warnings))
+}
+
+/// Resolves a type without reporting anything. A type with an error is the invalid one.
+pub fn CheckerPtr.resolveTypeQuiet(c: check.CheckerPtr, type: syntax.TypeRefPtr) -> types.Type needs { arena.Memory } {
+    let known = c.errs().len()
+    let t = c.resolveType(type)
+    if c.errs().len() == known { return t }
+    c.set_errs(c.errs().sub(0, known))
+    types.InvalidType
+}
+
+/// The numbers of the parameters with these names, and -1 for "this".
+pub fn rvContractParams(names: arena.Row<arena.Bytes>, parameters: arena.Row<syntax.ParamPtr>) -> arena.Row<i64> needs { arena.Memory } {
+    let numbers: arena.Row<i64> = arena.Row<i64> {}
+    for i in 0..names.len() {
+        if names.at(i).is("this") {
+            numbers.push(-1)
+            continue
+        }
+        for number in 0..parameters.len() {
+            if parameters.at(number).Name().eq(names.at(i)) { numbers.push(number) }
+        }
+    }
+    numbers
+}
+
+/// Gives the symbol of `d` what its contract says, once its parameters have types.
+pub fn CheckerPtr.contractEffects(c: check.CheckerPtr, d: syntax.FunDeclPtr, sym: types.FunSymPtr) needs { arena.Memory } {
+    c.set_effects(EffectOwner { function: d, sym: sym, has_receiver: !d.Recv().is_nil(), is_accessor: false })
+}
+
+/// Does the same for the accessors of `d`, once its receiver has a type. `this` is the receiver or an instance of the class.
+pub fn CheckerPtr.accessorEffects(c: check.CheckerPtr, d: syntax.PropDeclPtr) needs { arena.Memory } {
+    for accessor in [d.Getter(), d.Setter()] {
+        if accessor.is_nil() || accessor.Sym().is_nil() { continue }
+        if accessor.Implies().len() == 0 && accessor.CondReturns().len() == 0 && accessor.HoldsIn().len() == 0 && accessor.ContractConds().len() == 0 { continue }
+        let sym = accessor.Sym()
+        // For `this@Class is T` the class is the receiver as long as this takes.
+        let is_member = sym.Recv_kind() == .Invalid && !sym.Owner().is_nil()
+        if is_member { sym.set_Recv(sym.Owner().This()) }
+        c.set_effects(EffectOwner { function: accessor, sym: sym, has_receiver: true, is_accessor: true })
+        if is_member { sym.set_Recv(types.Type {}) }
+    }
+}
+
+@derive(Copy)
+priv struct EffectOwner {
+    function: syntax.FunDeclPtr
+    sym: types.FunSymPtr
+    has_receiver: bool
+    is_accessor: bool
+}
+
+priv fn CheckerPtr.set_effects(c: check.CheckerPtr, owner: EffectOwner) needs { arena.Memory } {
+    let (d, sym) = (owner.function, owner.sym)
+    for i in 0..d.Implies().len() {
+        if c.resolve_effect(d.Implies().at(i), owner) is .Some(effect) { sym.set_Implies(sym.Implies().with(effect)) }
+    }
+    for i in 0..d.CondReturns().len() {
+        if c.resolve_effect(d.CondReturns().at(i), owner) is .Some(effect) { sym.set_CondReturns(sym.CondReturns().with(effect)) }
+    }
+    for i in 0..d.HoldsIn().len() {
+        let holds_in = d.HoldsIn().at(i)
+        let .Some(lambda) = parameter_number(d, holds_in.Lambda) else { continue }
+        if lambda >= d.Params().len() { continue }
+        let conditions: arena.Row<types.Effect> = arena.Row<types.Effect> {}
+        for j in 0..holds_in.Conds.len() {
+            if c.resolve_effect(holds_in.Conds.at(j), owner) is .Some(effect) { conditions.push(effect) }
+        }
+        if conditions.len() == holds_in.Conds.len() && conditions.len() > 0 { sym.set_HoldsIn(sym.HoldsIn().with(types.HoldsIn { Lambda: lambda, Conds: conditions })) }
+    }
+    c.check_contract_conditions(owner)
+}
+
+/// The number of a parameter as metadata has it: context parameters come after the others.
+priv fn parameter_number(d: syntax.FunDeclPtr, name: arena.Bytes) -> Option<i64> needs { arena.Memory } {
+    let i = d.Params().find_index({ p => p.Name().eq(name) })
+    if i >= 0 { return .Some(i) }
+    let i = d.Contexts().find_index({ p => p.Name().eq(name) })
+    if i < 0 || name.is("_") { .None } else { .Some(d.Params().len() + i) }
+}
+
+/// Resolves the parameter and the type of an effect, or those of all its parts.
+priv fn CheckerPtr.resolve_effect(c: check.CheckerPtr, effect: syntax.Implies, owner: EffectOwner) -> Option<types.Effect> needs { arena.Memory } {
+    if effect.Or.len() > 0 || effect.And.len() > 0 {
+        let whole = types.Effect { Returns: effect.Returns, Param: -2 }
+        for i in 0..effect.Or.len() {
+            let .Some(part) = c.resolve_effect(effect.Or.at(i), owner) else { return .None }
+            whole.Or.push(part)
+        }
+        for i in 0..effect.And.len() {
+            let .Some(part) = c.resolve_effect(effect.And.at(i), owner) else { return .None }
+            whole.And.push(part)
+        }
+        return .Some(whole)
+    }
+    let sym = owner.sym
+    let parameter = if !effect.Param.is("this") {
+        let .Some(number) = parameter_number(owner.function, effect.Param) else { return .None }
+        number
+    } else if owner.has_receiver {
+        -1
+    } else {
+        return .None
+    }
+    let resolved = types.Effect { Returns: effect.Returns, Param: parameter, Holds: effect.Holds, Negated: effect.Negated, Null: effect.Null, Not: effect.Not }
+    if effect.Is.is_nil() { return .Some(resolved) }
+    // As in code, the type of the parameter gives the type arguments that aren't written.
+    c.set_bareRef(effect.Is)
+    c.set_bareSubject(sym.Recv())
+    let context = parameter - sym.Params().len()
+    if context >= 0 {
+        if context < sym.Contexts().len() { c.set_bareSubject(sym.Contexts().at(context).Type()) }
+    } else if parameter >= 0 {
+        c.set_bareSubject(sym.Params().at(parameter).Type())
+    }
+    let t = c.resolveType(effect.Is)
+    c.set_bareRef(syntax.TypeRefPtr {})
+    if t.kind == .Invalid { return .None }
+    // `ContractProblem.ForeignTypeParameter`
+    if t.IsParam() && (owner.is_accessor || sym.TypeParams().index_of(t.Param(), { p, q => p == q }) < 0) { return .None }
+    resolved.Is = types.TypePtr.new_(t)
+    if !effect.Not { c.impossibleIs(effect.Is.P(), c.bareSubject(), c.bareSubject(), t, false) }
+    .Some(resolved)
+}
+
+/// Warns of the checks in the conditions that the types of the parameters decide.
+priv fn CheckerPtr.check_contract_conditions(c: check.CheckerPtr, owner: EffectOwner) needs { arena.Memory } {
+    let (d, sym) = (owner.function, owner.sym)
+    if d.ContractConds().len() == 0 { return }
+    let known: Vec<(str, types.Type)> = []
+    for i in 0..d.Params().len() {
+        if i < sym.Params().len() { known.push((d.Params().at(i).Name().to_str(), sym.Params().at(i).Type())) }
+    }
+    for i in 0..d.ContractConds().len() {
+        let decided: Vec<(syntax.Node, bool)> = []
+        let _ = checks.check_condition(d.ContractConds().at(i), known, mut decided, { x => contract_expr(x) }, { x, t => c.outcome_of(x, t) })
+        for (x, answer) in decided {
+            match syntax.node(x) {
+                .Binary(x) => c.warn_senseless(x, answer)
+                _ => c.warning(syntax.StartPos(x), "USELESS_IS_CHECK", "check for instance is always '${answer}'")
+            }
+        }
+    }
+}
+
+/// Compares a check in a condition with the type of the parameter.
+priv fn CheckerPtr.outcome_of(c: check.CheckerPtr, x: syntax.Node, t: types.Type) -> checks.CheckOutcome<types.Type> needs { arena.Memory } {
     match syntax.node(x) {
         .Binary(x) => {
-            if x.Op() == syntax.AND {
-                return (x.X(), x.Y(), true)
-            }
-        }
-        .Call(x) => {
-            let (op, l, r) = check.boolCall(x)
-            if op.is("and") {
-                return (l, r, true)
-            }
-        }
-        _ => {}
-    }
-    return (syntax.Node {}, syntax.Node {}, false)
-}
-
-// impliedCondition reads one condition of a contract's implies, im with
-// its Returns set: p != null, p == null, p is T or p.
-@overflow(wrap)
-pub fn impliedCondition(im: syntax.Implies, cond: syntax.Node) -> (syntax.Implies, bool) needs { rt.Go } {
-    let frame_ = rt.frame(15)
-    defer { rt.unframe(frame_) }
-    let im = im
-    let p: syntax.Node = syntax.Node {}
-    match syntax.node(cond) {
-        .Binary(x) => {
-            let (_, null) = syntax.NullLitPtr.narrow(x.Y())
-            if !null {
-                return (im, false)
-            } else if x.Op() == syntax.EQ || x.Op() == syntax.EQ_EQ_EQ {
-                im.Null = true
-            } else if x.Op() != syntax.NE && x.Op() != syntax.NOT_EQ_EQ {
-                // p == null
-                return (im, false)
-            }
-            p = x.X()
+            let is_equal = x.Op() == syntax.EQ || x.Op() == syntax.EQ_EQ_EQ
+            if check.definitelyNonNull(t) { .Always(!is_equal) } else { .Narrows { is_true: !is_equal, type: t.NonNull() } }
         }
         .Is(x) => {
-            let t3_ = x.X()
-            let t4_ = x.Ref()
-            let t5_ = x.Not()
-            p = t3_
-            im.Is = t4_
-            im.Not = t5_
+            if x.Ref().is_nil() || !check.certainCastType(t) || t.kind == .Nothing || t.kind == .Null { return .Unknown }
+            c.set_bareRef(x.Ref())
+            c.set_bareSubject(t)
+            let checked = c.resolveTypeQuiet(x.Ref())
+            c.set_bareRef(syntax.TypeRefPtr {})
+            if !check.certainCastType(checked) { return .Unknown }
+            if c.subtype(t, checked) { return .Always(!x.Not()) }
+            if c.subtype(checked, t) { .Narrows { is_true: !x.Not(), type: checked } } else { .Unknown }
         }
-        .As(x) => {
-            let t6_ = x.X()
-            let t7_ = x.Ref()
-            p = t6_
-            im.Is = t7_
-        }
-        // p as T: p is T, as kotlinc reads it
-        .Call(x) => {
-            // p.not(), as !p.
-            let (op, l, _) = check.boolCall(x)
-            if !op.is("not") {
-                return (im, false)
-            }
-            return check.impliedCondition(im, ({ let t8_ = syntax.UnaryPtr { h: frame_.at }; t8_.set_(syntax.Unary { Op: syntax.NOT, X: l }); t8_ }).as_node())
-        }
-        .Ident(x) => {
-            let t9_ = x.as_node()
-            let t10_ = true
-            p = t9_
-            im.Holds = t10_
-        }
-        .This(x) => {
-            let t11_ = x.as_node()
-            let t12_ = true
-            p = t11_
-            im.Holds = t12_
-        }
-        // this@f holdsIn block
-        .Unary(x) => {
-            if x.Op() != syntax.NOT {
-                return (im, false)
-            }
-            // !(p == null) is p != null, !p is p being false, and !(p is T)
-            // is p !is T.
-            let (r#in, ok) = check.impliedCondition(im, x.X())
-            if !ok {
-                return (im, false)
-            }
-            if r#in.Holds {
-                r#in.Negated = !r#in.Negated
-            } else if !r#in.Is.is_nil() {
-                r#in.Not = !r#in.Not
-            } else {
-                r#in.Null = !r#in.Null
-            }
-            return (r#in, true)
-        }
-        _ => {
-            return (im, false)
-        }
+        _ => .Unknown
     }
-    match syntax.node(p) {
-        .Ident(p) => {
-            im.Param = p.Name()
-        }
-        .This(_) => {
-            // this, or this@f.
-            im.Param = rt.text("this")
-        }
-        _ => {
-            return (im, false)
-        }
-    }
-    return (im, true)
-}
-
-// boolCall returns the operation of x if it is a call of Boolean's and,
-// or or not, which kotlinc's contracts read as &&, || and !: "and" or
-// "or" with its receiver l and argument r, written infix or not, or
-// "not" with its receiver l.
-@overflow(wrap)
-pub fn boolCall(x: syntax.CallPtr) -> (rt.Str, syntax.Node, syntax.Node) needs { rt.Go } {
-    let op: rt.Str = rt.Str {}
-    let l: rt.Iface = rt.Iface {}
-    let r: rt.Iface = rt.Iface {}
-    let (m, ok) = syntax.MemberPtr.narrow(x.Fun())
-    if (!ok) || m.Safe() || x.TypeArgs().len() > 0 {
-        return (rt.Str { v: 0 }, syntax.Node {}, syntax.Node {})
-    }
-    if (m.Name().is("and") || m.Name().is("or")) && x.Args().len() == 1 {
-        let (_, isLambda) = syntax.LambdaPtr.narrow(x.Args().at(0))
-        if !isLambda {
-            return (m.Name(), m.X(), x.Args().at(0))
-        }
-    } else if m.Name().is("not") && x.Args().len() == 0 && (!x.Infix()) {
-        return (rt.text("not"), m.X(), syntax.Node {})
-    }
-    return (rt.Str { v: 0 }, syntax.Node {}, syntax.Node {})
-}
-
-// returnsValue reads a returns effect: -1 for returns(), 0 for
-// returns(false), 1 for returns(true), 2 for returnsNotNull() and 3 for
-// returns(null).
-@overflow(wrap)
-pub fn returnsValue(x: syntax.Node) -> (i64, bool) needs { rt.Go } {
-    let (ret, ok) = syntax.CallPtr.narrow(x)
-    if (!ok) || ret.Args().len() > 1 {
-        return (0i64, false)
-    }
-    let (t2_, t3_) = syntax.IdentPtr.narrow(ret.Fun())
-    let id = t2_
-    ok = t3_
-    if (!ok) || (!id.Name().is("returns") && !id.Name().is("returnsNotNull")) {
-        return (0i64, false)
-    }
-    if id.Name().is("returnsNotNull") {
-        return (2i64, ret.Args().len() == 0)
-    }
-    if ret.Args().len() == 0 {
-        return (-1i64, true)
-    }
-    match syntax.node(ret.Args().at(0)) {
-        .BoolLit(v) => {
-            if v.Val() {
-                return (1i64, true)
-            }
-            return (0i64, true)
-        }
-        .NullLit(_) => {
-            return (3i64, true)
-        }
-        _ => {}
-    }
-    return (0i64, false)
-}
-
-// disjunctionOf reads x, a || b or a or b, written with or without
-// parentheses around its operands, as the alternatives of a
-// disjunction, im with its Returns set: each operand is a condition
-// impliedCondition reads, another disjunction, whose alternatives it
-// takes, or a conjunction (see conjunctionOf), (a && b) || c.
-@overflow(wrap)
-pub fn disjunctionOf(im: syntax.Implies, x: syntax.Node) -> (rt.Slice<syntax.Implies>, bool) needs { rt.Go } {
-    let frame_ = rt.frame(4)
-    defer { rt.unframe(frame_) }
-    let l: syntax.Node = syntax.Node {}
-    let r: syntax.Node = syntax.Node {}
-    match syntax.node(x) {
-        .Binary(x) => {
-            if x.Op() != syntax.OR {
-                return (rt.Slice<syntax.Implies> {}, false)
-            }
-            let t2_ = x.X()
-            let t3_ = x.Y()
-            l = t2_
-            r = t3_
-        }
-        .Call(x) => {
-            let (op, a, b) = check.boolCall(x)
-            if !op.is("or") {
-                return (rt.Slice<syntax.Implies> {}, false)
-            }
-            let t4_ = a
-            let t5_ = b
-            l = t4_
-            r = t5_
-        }
-        _ => {
-            return (rt.Slice<syntax.Implies> {}, false)
-        }
-    }
-    let out: rt.Slice<syntax.Implies> = rt.Slice<syntax.Implies> {}
-    let items = rt.slice_at<syntax.Node>(frame_.at, [l, r])
-    for index in 0i64..items.len() {
-        let y = items.at(index)
-        let (alts, ok) = check.disjunctionOf(im, y)
-        if ok {
-            out = out.push_all(alts)
-            continue
-        }
-        let (parts, ok) = check.conjunctionOf(im, y)
-        if ok {
-            out = out.push(syntax.Implies { Returns: im.Returns, And: parts })
-            continue
-        }
-        let (one, ok) = check.impliedCondition(im, y)
-        if !ok {
-            return (rt.Slice<syntax.Implies> {}, false)
-        }
-        out = out.push(one)
-    }
-    return (out, true)
-}
-
-// conjunctionOf reads x, a && b or a and b, an alternative of a
-// disjunction, as the parts of a conjunction, im with its Returns set:
-// each operand is a condition impliedCondition reads, another
-// conjunction, whose parts it takes, or a disjunction (see
-// disjunctionOf), (a && (b || c)) || d.
-@overflow(wrap)
-pub fn conjunctionOf(im: syntax.Implies, x: syntax.Node) -> (rt.Slice<syntax.Implies>, bool) needs { rt.Go } {
-    let frame_ = rt.frame(4)
-    defer { rt.unframe(frame_) }
-    let (l, r, ok) = check.conjunction(x)
-    if !ok {
-        return (rt.Slice<syntax.Implies> {}, false)
-    }
-    let out: rt.Slice<syntax.Implies> = rt.Slice<syntax.Implies> {}
-    let items = rt.slice_at<syntax.Node>(frame_.at, [l, r])
-    for index in 0i64..items.len() {
-        let y = items.at(index)
-        let (parts, ok) = check.conjunctionOf(im, y)
-        if ok {
-            out = out.push_all(parts)
-            continue
-        }
-        let (alts, ok) = check.disjunctionOf(im, y)
-        if ok {
-            out = out.push(syntax.Implies { Returns: im.Returns, Or: alts })
-            continue
-        }
-        let (one, ok) = check.impliedCondition(im, y)
-        if !ok {
-            return (rt.Slice<syntax.Implies> {}, false)
-        }
-        out = out.push(one)
-    }
-    return (out, true)
-}
-
-@overflow(wrap)
-pub fn CheckerPtr.addContractCall(c: check.CheckerPtr, b: syntax.BlockPtr, p: syntax.Pos) needs { rt.Go } {
-    if c.contractCalls().is_nil() {
-        c.set_contractCalls(rt.Map.make<syntax.BlockPtr, rt.Slice<syntax.Pos>>(0))
-    }
-    let t2_ = c.contractCalls().get(b).push(p)
-    c.contractCalls().set(b, t2_)
-}
-
-// isEffectCall reports whether x is a call of returns or returnsNotNull.
-@overflow(wrap)
-pub fn isEffectCall(x: syntax.Node) -> bool needs { rt.Go } {
-    let (call, ok) = syntax.CallPtr.narrow(x)
-    if !ok {
-        return false
-    }
-    let (t2_, t3_) = syntax.IdentPtr.narrow(call.Fun())
-    let id = t2_
-    ok = t3_
-    return ok && (id.Name().is("returns") || id.Name().is("returnsNotNull"))
-}
-
-// contextCallsInPlace returns the name of the context parameter x is a
-// callsInPlace of, if it is one.
-@overflow(wrap)
-pub fn ContractOwner.contextCallsInPlace(o: check.ContractOwner, x: syntax.Node) -> (rt.Str, bool) needs { rt.Go } {
-    let (call, ok) = syntax.CallPtr.narrow(x)
-    if (!ok) || call.Args().len() == 0 {
-        return (rt.Str { v: 0 }, false)
-    }
-    {
-        let (f, ok) = syntax.IdentPtr.narrow(call.Fun())
-        if (!ok) || !f.Name().is("callsInPlace") {
-            return (rt.Str { v: 0 }, false)
-        }
-    }
-    let (t3_, t4_) = syntax.IdentPtr.narrow(call.Args().at(0))
-    let id = t3_
-    ok = t4_
-    if !ok {
-        return (rt.Str { v: 0 }, false)
-    }
-    let items = o.contexts
-    for index in 0i64..items.len() {
-        let p = items.at(index)
-        if rt.Str.eq(p.Name(), id.Name()) {
-            return (id.Name(), true)
-        }
-    }
-    return (rt.Str { v: 0 }, false)
-}
-
-// effect says whether x declares an effect.
-@overflow(wrap)
-pub fn ContractOwner.effect(o: check.ContractOwner, x: syntax.Node) -> bool needs { rt.Go } {
-    let (call, ok) = syntax.CallPtr.narrow(x)
-    if !ok {
-        return false
-    }
-    match syntax.node(call.Fun()) {
-        .Ident(f) => {
-            let t2_ = f.Name()
-            if t2_.is("callsInPlace") {
-                return (call.Args().len() == 1 || (call.Args().len() == 2 && check.invocationKind(call.Args().at(1)))) && o.value(call.Args().at(0))
-            } else if t2_.is("returnsResultOf") || t2_.is("returnsParameter") {
-                return call.Args().len() == 1 && o.value(call.Args().at(0))
-            }
-            return o.simpleEffect(x)
-        }
-        .Member(f) => {
-            if call.Args().len() != 1 {
-                return false
-            }
-            let t3_ = f.Name()
-            if t3_.is("implies") {
-                // returns() implies cond, or cond implies returns().
-                return (o.simpleEffect(f.X()) && o.condition(call.Args().at(0))) || (o.condition(f.X()) && o.simpleEffect(call.Args().at(0)))
-            } else if t3_.is("holdsIn") {
-                return o.condition(f.X()) && o.value(call.Args().at(0))
-            }
-        }
-        _ => {}
-    }
-    return false
-}
-
-// badEffect reports effect x of a contract, which effect accepts, if
-// kotlinc's FirContractChecker rejects it all the same
-// (ERROR_IN_CONTRACT_DESCRIPTION): a cond implies returnsNotNull() whose
-// cond isn't a single null or is check of a parameter, which kotlinc
-// reports at the contract call; a condition p is T where T is a type
-// parameter not the function's own, as its class's or, for an accessor,
-// its property's, whose check is erased (NotSelfTypeParameter); and a
-// condition that is a value of a type other than Boolean, as this@p of
-// a Boolean? receiver.
-@overflow(wrap)
-pub fn CheckerPtr.badEffect(c: check.CheckerPtr, x: syntax.Node, call: syntax.CallPtr, o: check.ContractOwner) -> bool needs { rt.Go } {
-    let frame_ = rt.frame(18)
-    defer { rt.unframe(frame_) }
-    let cl = syntax.CallPtr.expect(x)
-    let (m, ok) = syntax.MemberPtr.narrow(cl.Fun())
-    if !ok {
-        return false
-    }
-    let cond = m.X()
-    if m.Name().is("holdsIn") {
-    } else if m.Name().is("implies") && o.simpleEffect(cl.Args().at(0)) {
-        let (_, ok) = check.condReturns(cl)
-        if !ok {
-            c.errorf(syntax.StartPos(call.as_node()), rt.text("ERROR_IN_CONTRACT_DESCRIPTION"), rt.text("error in contract description: only 'null' and 'is' checks, not arbitrary expressions, may be used in this contract"), rt.Slice<rt.Iface> {})
-            return true
-        }
-    } else {
-        cond = cl.Args().at(0)
-    }
-    let bad = rt.Ptr.at<rt.Str>(frame_.at, rt.Str { v: 0 })
-    syntax.Inspect(cond, { n => check.CheckerPtr_badEffect_visit(bad, o, n) })
-    if !rt.Str.eq(bad.get(), rt.Str { v: 0 }) {
-        c.errorf(syntax.StartPos(x), rt.text("ERROR_IN_CONTRACT_DESCRIPTION"), rt.text("error in contract description: %s"), rt.slice_at<rt.Iface>(frame_.at + 16, [bridge.text(bad.get())]))
-        return true
-    }
-    return false
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_badEffect_visit(bad: rt.Ptr<rt.Str>, o: check.ContractOwner, n: syntax.Node) -> bool needs { rt.Go } {
-    let frame_ = rt.frame(4)
-    defer { rt.unframe(frame_) }
-    match syntax.node(n) {
-        .Is(n) => {
-            let t = n.Ref()
-            if rt.Str.eq(bad.get(), rt.Str { v: 0 }) && !t.is_nil() && t.Args().len() == 0 && t.Params().is_nil() && (o.outer.index_of(t.Name(), { a, b => rt.Str.eq(a, b) }) >= 0) && (!(o.tparams.index_of(t.Name(), { a, b => rt.Str.eq(a, b) }) >= 0)) {
-                bad.set(display.format(rt.text("type parameter '%s' does not belong to contract owner"), rt.slice_at<rt.Iface>(frame_.at, [bridge.text(t.Name())])))
-            }
-            return false
-        }
-        .Binary(n) => {
-            if n.Op() != syntax.AND && n.Op() != syntax.OR {
-                return false
-            }
-        }
-        .This(n) => {
-            if rt.Str.eq(bad.get(), rt.Str { v: 0 }) && o.nullableBoolRecv() {
-                bad.set(display.format(rt.text("'this@%s' is not a boolean expression"), rt.slice_at<rt.Iface>(frame_.at + 2, [bridge.text(n.Label())])))
-            }
-        }
-        _ => {}
-    }
-    return true
-}
-
-// nullNullWarnings reports the comparisons of two null literals in x, a
-// statement of a contract that isn't an effect, as kotlinc, which checks
-// the contract's lambda as an expression: SENSELESS_COMPARISON.
-@overflow(wrap)
-pub fn CheckerPtr.nullNullWarnings(c: check.CheckerPtr, x: syntax.Node) needs { rt.Go } {
-    if x.is_nil() {
-        return
-    }
-    syntax.Inspect(x, { n => check.CheckerPtr_nullNullWarnings_visit(c, n) })
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_nullNullWarnings_visit(c: check.CheckerPtr, n: syntax.Node) -> bool needs { rt.Go } {
-    let frame_ = rt.frame(2)
-    defer { rt.unframe(frame_) }
-    if syntax.node(n) is .Binary(b) && check.isNullLit(b.X()) && check.isNullLit(b.Y()) {
-        match b.Op() {
-            syntax.EQ | syntax.NE | syntax.EQ_EQ_EQ | syntax.NOT_EQ_EQ => {
-                let eq = b.Op() == syntax.EQ || b.Op() == syntax.EQ_EQ_EQ
-                c.warnf(syntax.node(b.X()).Pos(), rt.text("SENSELESS_COMPARISON"), rt.text("condition is always '%v'"), rt.slice_at<rt.Iface>(frame_.at, [bridge.boolean(eq)]))
-            }
-            _ => {}
-        }
-    }
-    return true
-}
-
-// nullableBoolRecv says whether the owner's extension receiver, as this@p
-// in a condition, is Boolean?.
-@overflow(wrap)
-pub fn ContractOwner.nullableBoolRecv(o: check.ContractOwner) -> bool needs { rt.Go } {
-    let r: syntax.TypeRefPtr = syntax.TypeRefPtr {}
-    if !o.accessor.is_nil() {
-        r = o.accessor.Recv()
-    } else if !o.r#fn.is_nil() {
-        r = o.r#fn.Recv()
-    }
-    return !r.is_nil() && r.Nullable() && (r.Name().is("Boolean") || r.Name().is("kotlin.Boolean"))
-}
-
-// invocationKind says whether x names an InvocationKind entry.
-@overflow(wrap)
-pub fn invocationKind(x: syntax.Node) -> bool needs { rt.Go } {
-    let name: rt.Str = rt.Str {}
-    match syntax.node(x) {
-        .Ident(x) => {
-            name = x.Name()
-        }
-        .Member(x) => {
-            let q = check.qualifiedName(x.X())
-            if !q.is("InvocationKind") && !q.is("kotlin.contracts.InvocationKind") {
-                return false
-            }
-            name = x.Name()
-        }
-        _ => {}
-    }
-    let t2_ = name
-    if t2_.is("EXACTLY_ONCE") || t2_.is("AT_LEAST_ONCE") || t2_.is("AT_MOST_ONCE") || t2_.is("UNKNOWN") {
-        return true
-    }
-    return false
-}
-
-priv const CONTRACT_BUILDERS: [str; 5] = ["returns", "returnsNotNull", "callsInPlace", "holdsIn", "implies"]
-
-/// Whether it's a function that says something in a contract.
-priv fn is_contract_builder(name: rt.Str) -> bool needs { rt.Go } {
-    CONTRACT_BUILDERS.any({ known => name.is(known) })
-}
-
-priv const OPERATORS_WITHOUT_CONTRACT: [str; 18] = [
-    "equals", "compareTo", "getValue", "setValue", "provideDelegate", "get", "set", "plus", "minus", "times",
-    "div", "rem", "plusAssign", "minusAssign", "timesAssign", "divAssign", "remAssign", "of",
-]
-
-/// Whether an operator function of this name can't have a contract.
-priv fn is_operator_without_contract(name: rt.Str) -> bool needs { rt.Go } {
-    OPERATORS_WITHOUT_CONTRACT.any({ known => name.is(known) })
 }

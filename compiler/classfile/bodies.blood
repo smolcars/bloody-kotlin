@@ -2,121 +2,115 @@
 /// shortcut: until inline and codegen use `jvm` values themselves.
 namespace classfile
 
-/// Finds the bodies of a class's methods, without reading them.
-pub fn NewMethodReader(data: rt.Slice<u8>) -> (MethodReaderPtr, rt.Iface) needs { rt.Go } {
-    let constants = jvm.Constants.of(data.raw()) catch { e => return (MethodReaderPtr {}, issue(e)) }
-    let r = jvm.Reader.open(data.raw(), constants)
-    let b = r.bodies() catch { e => return (MethodReaderPtr {}, issue(e)) }
-    let h = Handles.of_method(data, r.pool)
-    let methods = rt.Map.make<MethodKey, MethodEntryPtr>(b.methods.len().to_i64())
-    let order = [h.entry(place) for place in b.methods]
-    for entry in order {
-        let e = entry.get_()
-        methods.set(MethodKey { name: e.name, desc: e.desc }, entry)
-    }
-    let debug = if b.source_debug is .Some(span) {
-        let text = rt.Str.from_bytes(data.sub(span.start.to_i64(), span.end.to_i64()))
-        ClassDebugPtr.new_(ClassDebug { text: text, smap: parallel.Lazy.new<SMAPPtr>() })
-    } else { ClassDebugPtr {} }
-    let made = MethodReader {
-        data: data, constants: rt.slice_of_words(constants.starts), bootstrap_methods: rt.slice_of_words(b.bootstrap_methods), class: h.text(b.class), facade: h.text(b.facade),
-        source: h.text(b.source), debug: debug, methods: methods, order: listed(order),
-    }
-    (MethodReaderPtr.new_(made), rt.Iface {})
+/// The bodies of a class's methods, which are read when somebody asks for one.
+@derive(Copy)
+pub struct MethodReader {
+    /// The class file.
+    data: arena.Bytes
+    constants: arena.Row<u32>
+    bootstrap_methods: arena.Row<u32>
+    class: arena.Bytes
+    facade: arena.Bytes
+    pub source: arena.Bytes
+    /// What its SourceDebugExtension says.
+    pub source_debug: Option<arena.Bytes>
+    /// The same as a source map, or nil if it isn't one of kotlinc's.
+    line_map: parallel.Lazy<SMAPPtr>
+    methods: arena.Row<BodyEntry>
 }
 
-priv fn Handles.entry(mut h: Handles, m: jvm.BodyPlace) -> MethodEntryPtr needs { rt.Go } {
-    MethodEntryPtr.new_(MethodEntry {
-        name: h.text(m.name), desc: h.text(m.descriptor), access: m.access, class_constant: m.class.number,
-        name_constant: m.name.number, descriptor_constant: m.descriptor.number, start: m.place.start, end: m.place.end,
-        body: parallel.Lazy.new<parallel.Answer<MethodPtr>>(),
+@derive(Copy)
+struct BodyEntry {
+    place: jvm.BodyPlace
+    name: arena.Bytes
+    descriptor: arena.Bytes
+    body: parallel.Lazy<Result<MethodPtr, failures.Failure>>
+}
+
+/// Finds the bodies of a class's methods, without reading them.
+pub fn method_reader(file: [u8]) -> arena.Ref<MethodReader> needs { arena.Memory } fails { failures.Failure } {
+    let data = arena.Bytes.lasting(file)
+    let constants = jvm.Constants.of(file) catch { e => fail issue(e) }
+    let r = jvm.Reader.open(file, constants)
+    let b = r.bodies() catch { e => fail issue(e) }
+    let h = Handles.of(r.pool)
+    let methods = [BodyEntry {
+        place: m, name: some(h.text(m.name)), descriptor: some(h.text(m.descriptor)), body: parallel.Lazy.new<Result<MethodPtr, failures.Failure>>(),
+    } for m in b.methods]
+    arena.Ref.new(MethodReader {
+        data: data, constants: arena.Row.of(constants.starts), bootstrap_methods: arena.Row.of(b.bootstrap_methods), class: some(h.text(b.class)),
+        facade: some(h.text(b.facade)), source: some(h.text(b.source)),
+        source_debug: if b.source_debug is .Some(span) { .Some(data.sub(span.start.to_i64(), span.end.to_i64())) } else { .None },
+        line_map: parallel.Lazy.new<SMAPPtr>(), methods: arena.Row.of(methods),
     })
 }
 
-priv fn MethodReaderPtr.pool(r: MethodReaderPtr) -> jvm.Pool needs { rt.Go } { jvm.Pool { bytes: r.data().raw(), starts: r.constants().view() } }
+priv fn MethodReader.pool(r: MethodReader) -> jvm.Pool needs { arena.Memory } { jvm.Pool { bytes: r.data.view(), starts: r.constants.view() } }
 
 /// Reads the body of the method with a name and a descriptor, once for all who ask.
-pub fn MethodReaderPtr.ReadMethod(r: MethodReaderPtr, name: rt.Str, desc: rt.Str) -> (MethodPtr, rt.Iface) needs { rt.Go } {
-    let entry = r.methods().get(MethodKey { name: name, desc: desc })
-    if entry.is_nil() {
-        return (MethodPtr {}, display.failure(rt.text("%s%s: %w"), rt.slice_of<rt.Iface>([bridge.text(name), bridge.text(desc), ErrNotFound])))
-    }
-    let e = entry.get_()
-    e.body.answer({ => r.read_entry(e) })
+pub fn read_method(reader: arena.Ref<MethodReader>, name: [u8], descriptor: [u8]) -> MethodPtr needs { arena.Memory } fails { failures.Failure } {
+    for e in reader.get().methods.view() { if e.name.view() == name && e.descriptor.view() == descriptor { return e.read(reader)? } }
+    fail issue(.NoSuchMethod).within([name, descriptor])
 }
 
-priv fn MethodReaderPtr.read_entry(r: MethodReaderPtr, e: MethodEntry) -> (MethodPtr, rt.Iface) needs { rt.Go } {
-    let place = jvm.BodyPlace {
-        class: jvm.Text { number: e.class_constant }, access: e.access, name: jvm.Text { number: e.name_constant },
-        descriptor: jvm.Text { number: e.descriptor_constant },
-        place: jvm.Span { start: e.start, end: e.end },
-    }
-    let pool = r.pool()
-    let body = pool.body(place) catch { e2 => {
-        let names = rt.slice_of<rt.Iface>([bridge.text(r.class()), bridge.text(e.name), bridge.text(e.desc), issue(e2)])
-        return (MethodPtr {}, display.failure(rt.text("%s.%s%s: %w"), names))
-    } }
-    let h = Handles.of_method(r.data(), pool)
-    (MethodPtr.new_(h.body(body, r, e)), rt.Iface {})
+priv fn BodyEntry.read(e: BodyEntry, reader: arena.Ref<MethodReader>) -> MethodPtr needs { arena.Memory } fails { failures.Failure } {
+    let known = e.body.get({ => try e.read_body(reader) })
+    known?
 }
 
-/// Reads the body of the method with a name and a descriptor.
-pub fn ReadMethod(data: rt.Slice<u8>, name: rt.Str, desc: rt.Str) -> (MethodPtr, rt.Iface) needs { rt.Go } {
-    let (r, err) = NewMethodReader(data)
-    if err.is_nil() { r.ReadMethod(name, desc) } else { (MethodPtr {}, err) }
+priv fn BodyEntry.read_body(e: BodyEntry, reader: arena.Ref<MethodReader>) -> MethodPtr needs { arena.Memory } fails { failures.Failure } {
+    let pool = reader.get().pool()
+    let body = pool.body(e.place) catch { problem => fail issue(problem).within([reader.get().class.view(), ".", e.name.view(), e.descriptor.view()]) }
+    let h = Handles.of(pool)
+    MethodPtr.new_(h.body(body, reader, e))
 }
 
 /// Reads the bodies of all the methods of a class that have one.
-pub fn ReadMethods(data: rt.Slice<u8>) -> (rt.Slice<MethodPtr>, rt.Iface) needs { rt.Go } {
-    let (r, err) = NewMethodReader(data)
-    if !err.is_nil() { return (rt.Slice<MethodPtr> {}, err) }
+pub fn methods_of(file: [u8]) -> arena.Row<MethodPtr> needs { arena.Memory } fails { failures.Failure } {
+    let reader = method_reader(file)?
     let methods: Vec<MethodPtr> = []
-    let order = r.order()
-    for i in 0i64..order.len() {
-        let e = order.at(i).get_()
-        let (m, wrong) = r.ReadMethod(e.name, e.desc)
-        if !wrong.is_nil() { return (rt.Slice<MethodPtr> {}, wrong) }
-        methods.push(m)
-    }
-    (listed(methods), rt.Iface {})
+    for e in reader.get().methods.view() { methods.push(e.read(reader)?) }
+    listed(methods)
 }
 
-priv fn Handles.body(mut h: Handles, b: jvm.Body, r: MethodReaderPtr, e: MethodEntry) -> Method needs { rt.Go } {
+priv fn Handles.body(mut h: Handles, b: jvm.Body, reader: arena.Ref<MethodReader>, e: BodyEntry) -> Method needs { arena.Memory } {
+    let r = reader.get()
+    let descriptor = e.descriptor
     Method {
-        Class: r.class(), Facade: r.facade(), Access: e.access, Name: e.name, Desc: e.desc, MaxStack: b.max_stack.to_i64(),
-        MaxLocals: b.max_locals.to_i64(), Code: h.data.sub(b.code.start.to_i64(), b.code.end.to_i64()), CodeOff: b.code.start.to_i64(),
+        Class: r.class, Facade: r.facade, Access: e.place.access, Name: e.name, Desc: descriptor,
+        MaxLocals: b.max_locals.to_i64(), Code: r.data.sub(b.code.start.to_i64(), b.code.end.to_i64()), CodeOff: b.code.start.to_i64(),
         Handlers: listed([Handler {
             Start: handler.start.to_i64(), End: handler.end.to_i64(), Handler: handler.target.to_i64(), Catch: h.text(handler.class),
         } for handler in b.handlers]),
-        Frames: if b.frames is .Some(frames) { h.frames(frames, e.desc) } else { rt.Map<i64, FramePtr> {} },
+        Frames: if b.frames is .Some(frames) { h.frames(frames, descriptor) } else { arena.Table<i64, FramePtr> {} },
         Lines: listed([[line.at.to_i64(), line.number.to_i64()] for line in b.lines]),
         Vars: listed([LocalVar {
             Start: v.start.to_i64(), Length: v.length.to_i64(), Slot: v.slot.to_i64(), Name: h.text(v.name), Desc: h.text(v.descriptor),
         } for v in b.variables]),
-        Source: r.source(), debug: r.debug(), reader: r,
+        Source: r.source, reader: .Some(reader),
     }
 }
 
 /// The frames by offset.
-priv fn Handles.frames(mut h: Handles, frames: jvm.Frames, descriptor: rt.Str) -> rt.Map<i64, FramePtr> needs { rt.Go } {
-    let made = rt.Map.make<i64, FramePtr>(frames.list.len().to_i64())
+priv fn Handles.frames(mut h: Handles, frames: jvm.Frames, descriptor: arena.Bytes) -> arena.Table<i64, FramePtr> needs { arena.Memory } {
+    let made = arena.Table.with_room<i64, FramePtr>(frames.list.len().to_i64())
     let locals = FrameLocals {}
     for f in frames.list {
         h.change_locals(mut locals, frames, f.last, descriptor)
         let n = locals.types.len()
         let stack = h.types(f.stack.of(frames.stacks), descriptor)
-        made.set(f.at.to_i64(), FramePtr.new_(Frame { Locals: if n == 0 { rt.Slice<Vtype> {} } else { locals.types.first(n) }, Stack: stack }))
+        made.set(f.at.to_i64(), FramePtr.new_(Frame { Locals: if n == 0 { arena.Row<Vtype> {} } else { locals.types.first(n) }, Stack: stack }))
     }
     made
 }
 
 /// The locals of a frame, and their types with one for each slot: those behind longs and
 /// doubles have none.
-priv struct FrameLocals { ids: Vec<arena.Id<jvm.Local>> = [], types: rt.Slice<Vtype> = rt.Slice<Vtype> {} }
+priv struct FrameLocals { ids: Vec<arena.Id<jvm.Local>> = [], types: arena.Row<Vtype> = arena.Row<Vtype> {} }
 
 /// Goes on to the frame with this last local. What it has in common with the one before stays
 /// where it is, unless it adds other locals: earlier frames still have those behind it.
-priv fn Handles.change_locals(mut h: Handles, mut locals: FrameLocals, frames: jvm.Frames, last: Option<arena.Id<jvm.Local>>, descriptor: rt.Str) needs { rt.Go } {
+priv fn Handles.change_locals(mut h: Handles, mut locals: FrameLocals, frames: jvm.Frames, last: Option<arena.Id<jvm.Local>>, descriptor: arena.Bytes) needs { arena.Memory } {
     let added: Vec<arena.Id<jvm.Local>> = []
     let (count, slots) = (0u64, 0i64)
     let next = last
@@ -139,16 +133,16 @@ priv fn Handles.change_locals(mut h: Handles, mut locals: FrameLocals, frames: j
         let id = added[added.len() - 1 - i]
         let typ = id.of(frames.locals).typ
         locals.ids.push(id)
-        locals.types = locals.types.push(h.verification_type(typ, descriptor))
-        if typ is .Long | .Double { locals.types = locals.types.push(Vtype {}) }
+        locals.types.push(h.verification_type(typ, descriptor))
+        if typ is .Long | .Double { locals.types.push(Vtype {}) }
     }
 }
 
-priv fn Handles.types(mut h: Handles, types: [jvm.VerificationType], descriptor: rt.Str) -> rt.Slice<Vtype> needs { rt.Go } {
+priv fn Handles.types(mut h: Handles, types: [jvm.VerificationType], descriptor: arena.Bytes) -> arena.Row<Vtype> needs { arena.Memory } {
     listed([h.verification_type(typ, descriptor) for typ in types])
 }
 
-priv fn Handles.verification_type(mut h: Handles, typ: jvm.VerificationType, descriptor: rt.Str) -> Vtype needs { rt.Go } {
+priv fn Handles.verification_type(mut h: Handles, typ: jvm.VerificationType, descriptor: arena.Bytes) -> Vtype needs { arena.Memory } {
     match typ {
         .Top => Vtype {}
         .Int => Vtype { tag: 1 }
@@ -165,37 +159,28 @@ priv fn Handles.verification_type(mut h: Handles, typ: jvm.VerificationType, des
 
 /// The source map of the method's class, or nil if it has none, or one that isn't
 /// kotlinc's.
-pub fn MethodPtr.SMAP(m: MethodPtr) -> SMAPPtr needs { rt.Go } {
-    let debug = m.debug()
-    if debug.is_nil() { return SMAPPtr {} }
-    debug.smap().get({ => ParseSMAP(debug.text()) })
+pub fn MethodPtr.SMAP(m: MethodPtr) -> SMAPPtr needs { arena.Memory } {
+    let r = m.reader().get()
+    let text = r.source_debug ?? { return SMAPPtr {} }
+    r.line_map.get({ => ParseSMAP(text) })
 }
 
-/// The text of the source map of the method's class, or "".
-pub fn MethodPtr.SourceDebug(m: MethodPtr) -> rt.Str needs { rt.Go } { if m.debug().is_nil() { rt.Str {} } else { m.debug().text() } }
-
 /// The constants of the class that has the method.
-pub fn MethodPtr.pool(m: MethodPtr) -> jvm.Pool needs { rt.Go } { m.reader().pool() }
+pub fn MethodPtr.pool(m: MethodPtr) -> jvm.Pool needs { arena.Memory } { m.reader().get().pool() }
 
 /// Reads the instructions of the body.
-pub fn MethodPtr.instructions(m: MethodPtr) -> (jvm.Instructions, rt.Iface) needs { rt.Go } {
-    let found = m.pool().instructions(m.reader().bootstrap_methods().view(), m.Code().raw()) catch { e => return (jvm.Instructions {}, issue(e)) }
-    (found, rt.Iface {})
+pub fn MethodPtr.instructions(m: MethodPtr) -> jvm.Instructions needs { arena.Memory } fails { failures.Failure } {
+    m.pool().instructions(m.reader().get().bootstrap_methods.view(), m.Code().view()) catch { e => fail issue(e) }
 }
 
 /// The records of instructions, with their constants.
-pub fn MethodPtr.records(m: MethodPtr, found: jvm.Instructions) -> rt.Slice<Insn> needs { rt.Go } {
-    let h = Handles.of_method(m.reader().data(), m.pool())
+pub fn MethodPtr.records(m: MethodPtr, found: jvm.Instructions) -> arena.Row<Insn> needs { arena.Memory } {
+    let h = Handles.of(m.pool())
     let methods = [h.bootstrap_method(method, found.arguments) for method in found.bootstrap_methods]
     listed([h.instruction(i, found.cases, methods) for i in found.list])
 }
 
-pub fn MethodPtr.Decode(m: MethodPtr) -> (rt.Slice<Insn>, rt.Iface) needs { rt.Go } {
-    let (found, err) = m.instructions()
-    if err.is_nil() { (m.records(found), err) } else { (rt.Slice<Insn> {}, err) }
-}
-
-priv fn Handles.instruction(mut h: Handles, i: jvm.Instruction, cases: [jvm.Case], methods: [BootstrapPtr]) -> Insn needs { rt.Go } {
+priv fn Handles.instruction(mut h: Handles, i: jvm.Instruction, cases: [jvm.Case], methods: [BootstrapPtr]) -> Insn needs { arena.Memory } {
     let plain = Insn { Off: i.at.to_i64(), Op: i.opcode, Len: i.length.to_i64() }
     match i.operand {
         .None => plain
@@ -203,7 +188,7 @@ priv fn Handles.instruction(mut h: Handles, i: jvm.Instruction, cases: [jvm.Case
         .Real(n) => Insn { Float: n, ..plain }
         .Load(constant) => {
             let c = h.loadable(constant)
-            let (class, text) = if c.Kind == ConstClass { (c.Str, rt.Str {}) } else { (rt.Str {}, c.Str) }
+            let (class, text) = if c.Kind == ConstClass { (c.Str, arena.Bytes {}) } else { (arena.Bytes {}, c.Str) }
             Insn { Const: c.Kind, Int: c.Int, Float: c.Float, Str: text, Class: class, ..plain }
         }
         .Local(local) => Insn { Local: local.to_i64(), ..plain }
@@ -220,14 +205,14 @@ priv fn Handles.instruction(mut h: Handles, i: jvm.Instruction, cases: [jvm.Case
     }
 }
 
-priv fn Handles.bootstrap_method(mut h: Handles, m: jvm.BootstrapMethod, arguments: [jvm.Loadable]) -> BootstrapPtr needs { rt.Go } {
+priv fn Handles.bootstrap_method(mut h: Handles, m: jvm.BootstrapMethod, arguments: [jvm.Loadable]) -> BootstrapPtr needs { arena.Memory } {
     BootstrapPtr.new_(Bootstrap {
         Kind: m.kind, Owner: h.text(m.member.owner), Name: h.text(m.member.name), Desc: h.text(m.member.descriptor),
         Iface: m.member.in_interface, Args: listed([h.loadable(a) for a in m.arguments.of(arguments)]),
     })
 }
 
-priv fn Handles.loadable(mut h: Handles, constant: jvm.Loadable) -> Const needs { rt.Go } {
+priv fn Handles.loadable(mut h: Handles, constant: jvm.Loadable) -> Const needs { arena.Memory } {
     match constant {
         .Constant(.Int(n)) => Const { Kind: ConstInt, Int: n.to_i64() }
         .Constant(.Long(n)) => Const { Kind: ConstLong, Int: n }
@@ -241,7 +226,7 @@ priv fn Handles.loadable(mut h: Handles, constant: jvm.Loadable) -> Const needs 
 
 test "frames share the locals that they have in common" {
     provide { std.Unsafe, rt.C } {
-        let t = rt.boot("", 0)
+        let t = rt.boot("", process.BYTES)
         provide { rt.Thread.Live(t) } {
             let first: Option<arena.Id<jvm.Local>> = .Some(arena.Id { index: 0 })
             let frames = jvm.Frames {
@@ -253,15 +238,15 @@ test "frames share the locals that they have in common" {
                 list: [jvm.Frame { at: at, last: if last < 3 { .Some(arena.Id { index: last }) } else { .None }, stack: arena.List {} }
                     for (at, last) in [(0u64, 3u32), (4, 0), (6, 1), (8, 0), (9, 2), (12, 3), (15, 1)]],
             }
-            let h = Handles.of_method(rt.Slice.nil<u8>(), jvm.Pool { bytes: b"", starts: [] })
-            let made = h.frames(frames, rt.Str {})
+            let h = Handles.of(jvm.Pool { bytes: b"", starts: [] })
+            let made = h.frames(frames, arena.Bytes {})
             assert made.len() == 7
             for (at, wanted) in [(0i64, 0i64), (4, 1), (6, 3), (8, 1), (9, 2), (12, 0), (15, 3)] { assert made.get(at).Locals().len() == wanted }
             assert made.get(0).Locals().is_nil() && made.get(4).Locals().at(0).tag == 1
             assert made.get(6).Locals().at(1).tag == 4 && made.get(6).Locals().at(2).tag == 0 && made.get(9).Locals().at(1).tag == 2
             assert made.get(6).Locals().start() == made.get(8).Locals().start()
             // Nobody can write behind a frame's own locals.
-            let more = made.get(8).Locals().push(Vtype { tag: 3 })
+            let more = made.get(8).Locals().with(Vtype { tag: 3 })
             assert more.at(1).tag == 3 && made.get(6).Locals().at(1).tag == 4
         }
     }

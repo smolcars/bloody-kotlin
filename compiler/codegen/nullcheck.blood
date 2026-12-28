@@ -1,447 +1,275 @@
+/// The null checks that kotlinc puts into class files: of parameters, of what Java gives, of
+/// casts and of `lateinit` variables.
 namespace codegen
 
-// checkParam checks that the parameter of type t in slot isn't null, at
-// the start of the method being generated. name is the parameter's name
-// in the exception's message: "<this>" for an extension receiver, and
-// "<set-?>" for a default setter's.
-@overflow(wrap)
-pub fn GenPtr.checkParam(g: codegen.GenPtr, slot: i64, t: types.Type, name: rt.Str) needs { rt.Go } {
-    if !codegen.checked(t) {
-        return
-    }
-    g.code().Local(25, slot)
+/// Checks at the start of a method that its parameter in `slot` isn't null. `name` is what the
+/// exception calls it: `<this>` for an extension receiver, `<set-?>` for a default setter's.
+pub fn GenPtr.checkParam(g: codegen.GenPtr, slot: i64, t: types.Type, name: [u8]) needs { arena.Memory } {
+    if !checked(t) { return }
+    g.local(jvm.ALOAD, slot)
     if g.shared().opts_Stdlib() {
-        g.code().Sconst(name)
-        g.code().Invoke(184, rt.text("kotlin/jvm/internal/Intrinsics"), rt.text("checkNotNullParameter"), rt.text("(Ljava/lang/Object;Ljava/lang/String;)V"))
+        g.text(name)
+        g.call_intrinsic("checkNotNullParameter", "(Ljava/lang/Object;Ljava/lang/String;)V")
         return
     }
-    // Intrinsics names the method from the stack trace.
-    let method = rt.Str.replace_all(g.code().Class(), rt.text("/"), rt.text(".")).concat(rt.text(".")).concat(g.code().Name())
-    g.requireNonNull(rt.text("Parameter specified as non-null is null: method ").concat(method).concat(rt.text(", parameter ")).concat(name))
+    // The library finds the method in the stack trace.
+    let code = g.code().now()
+    g.require_not_null(joined([
+        "Parameter specified as non-null is null: method ", replaced(code.class.view(), '/', '.'), ".", code.name.view(), ", parameter ", name,
+    ]))
 }
 
-// checked reports whether a value of type t is null-checked when a
-// parameter or a non-null platform value has it: a non-null reference.
-@overflow(wrap)
-pub fn checked(t: types.Type) -> bool needs { rt.Go } {
-    let t = t
-    if types.Unboxed(t) {
-        // An unboxed value is its underlying value, which may be null:
-        // ChannelResult's Any?.
-        t = types.Repr(t)
+/// Checks the receiver and the parameters of a function that isn't private.
+pub fn GenPtr.checkParams(g: codegen.GenPtr, contexts: [types.VarSymPtr], receiver: types.VarSymPtr, params: [types.VarSymPtr]) needs { arena.Memory } {
+    for p in contexts { g.checkParam(g.slot(p), p.Type(), p.Name().view()) }
+    if !receiver.is_nil() { g.checkParam(g.slot(receiver), receiver.Type(), "<this>") }
+    for p in params {
+        g.checkParam(g.slot(p), p.Type(), shown_name(p.Name().view()))
+        if checked(p.Type()) { g.markNonNull(p) }
     }
-    if types.MayBeNull(t) || t.P {
-        return false
-    }
-    match t.K {
-        types.Unit | types.Nothing | types.Null | types.Invalid => {
-            return false
-        }
-        _ => {}
-    }
-    let d = codegen.desc(t)
-    return d.at(0) == 76 || d.at(0) == 91
 }
 
-// requireNonNull consumes the reference on the stack, throwing a
-// NullPointerException with message msg if it is null ("" for none).
-@overflow(wrap)
-pub fn GenPtr.requireNonNull(g: codegen.GenPtr, msg: rt.Str) needs { rt.Go } {
-    if rt.Str.eq(msg, rt.Str { v: 0 }) {
-        g.code().Invoke(184, rt.text("java/util/Objects"), rt.text("requireNonNull"), rt.text("(Ljava/lang/Object;)Ljava/lang/Object;"))
+/// What the exception calls a parameter, as with kotlinc: `$destruct$` for a destructured one,
+/// and `$unused$var$` for one named `_` of the method of a composable lambda's object.
+priv fn shown_name(name: [u8]) -> [u8] from { name } {
+    if name.starts_with("<destructured") { "$$destruct$" } else if name.starts_with("<unused") { "$$unused$$var$" } else { name }
+}
+
+fn is_reference(descriptor: [u8]) -> bool { !descriptor.is_empty() && descriptor[0] is 'L' | '[' }
+
+/// Whether a value of a type is checked when a parameter or a non-null platform value has it:
+/// a non-null reference.
+pub fn checked(t: types.Type) -> bool needs { arena.Memory } {
+    // An unboxed value is its underlying value, which may be null: ChannelResult's `Any?`.
+    let held = if types.Unboxed(t) { types.Repr(t) } else { t }
+    if types.MayBeNull(held) || held.is_platform { return false }
+    match held.kind {
+        .Unit | .Nothing | .Null | .Invalid => false
+        _ => is_reference(desc(held).view())
+    }
+}
+
+/// Throws a NullPointerException with a message, if not empty, if the reference on the stack is
+/// null, and takes it.
+priv fn GenPtr.require_not_null(g: codegen.GenPtr, message: [u8]) needs { arena.Memory } {
+    if message.is_empty() {
+        g.call_static("java/util/Objects", "requireNonNull", "(Ljava/lang/Object;)Ljava/lang/Object;")
     } else {
-        g.code().Sconst(msg)
-        g.code().Invoke(184, rt.text("java/util/Objects"), rt.text("requireNonNull"), rt.text("(Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/Object;"))
+        g.text(message)
+        g.call_static("java/util/Objects", "requireNonNull", "(Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/Object;")
     }
-    g.code().Op(87)
+    g.op(jvm.POP)
 }
 
-// maybeNull reports whether the value of x may be null although it is used
-// as one that isn't: it is of a platform type, or what a Java method or
-// field annotated as not null returned.
-pub fn maybeNull(x: syntax.Node) -> bool needs { rt.Go } {
-    codegen.nullBranch(x, true)
-}
+/// Whether the value of an expression may be null although it's used as one that isn't: it has a
+/// platform type, or is what a Java method or field annotated as not null returned.
+pub fn maybeNull(x: syntax.Node) -> bool needs { arena.Memory } { nullBranch(x, true) }
 
-// nullBranch is maybeNull, but unless annotated is set only of a platform type.
-pub fn nullBranch(x: syntax.Node, annotated: bool) -> bool needs { rt.Go } {
-    let t = syntax.node(x).Type()
-    if t.P || !codegen.checked(t) {
-        return t.P
-    }
+/// The same, but unless `annotated` is set only for a platform type.
+pub fn nullBranch(x: syntax.Node, annotated: bool) -> bool needs { arena.Memory } {
+    let t = type_of(x)
+    if t.is_platform || !checked(t) { return t.is_platform }
     match syntax.node(x) {
-        .If(x) => codegen.lastMaybeNull(x.Then(), annotated) || codegen.lastMaybeNull(x.Else(), annotated),
-        .When(x) => {
-            let branches = x.Branches()
-            for i in 0i64..branches.len() {
-                if codegen.lastMaybeNull(branches.at(i).Body(), annotated) {
-                    return true
-                }
-            }
-            false
-        }
-        .Try(x) => {
-            let catches = x.Catches()
-            for i in 0i64..catches.len() {
-                if codegen.lastMaybeNull(catches.at(i).Body(), annotated) {
-                    return true
-                }
-            }
-            codegen.lastMaybeNull(x.Body(), annotated)
-        }
-        .Binary(x) => x.Op() == syntax.ELVIS && codegen.nullBranch(x.Y(), annotated),
-        _ if !annotated => false,
-        .Call(x) => x.Ctor().is_nil() && (codegen.javaResult(x.Sym()) || codegen.lambdaMaybeNull(x)),
-        .Index(x) => !x.Call().is_nil() && codegen.javaResult(x.Call().Sym()),
-        .Member(x) => {
-            if !x.Getter().is_nil() {
-                return codegen.javaResult(x.Getter())
-            }
-            codegen.javaField(x.Field())
-        }
-        .Ident(x) => {
-            if !x.Getter().is_nil() {
-                return codegen.javaResult(x.Getter())
-            }
-            !x.Member().is_nil() && codegen.maybeNull(x.Member().as_node())
-        }
-        _ => false,
+        .If(x) => last_may_be_null(x.Then(), annotated) || last_may_be_null(x.Else(), annotated)
+        .When(x) => x.Branches().view().any({ b => last_may_be_null(b.Body(), annotated) })
+        .Try(x) => last_may_be_null(x.Body(), annotated) || x.Catches().view().any({ c => last_may_be_null(c.Body(), annotated) })
+        .Binary(x) => x.Op() == syntax.ELVIS && nullBranch(x.Y(), annotated)
+        _ if !annotated => false
+        .Call(x) => x.Ctor().is_nil() && (is_java_result(x.Sym()) || lambda_may_give_null(x))
+        .Index(x) => !x.Call().is_nil() && is_java_result(x.Call().Sym())
+        .Member(x) => if x.Getter().is_nil() { javaField(x.Field()) } else { is_java_result(x.Getter()) }
+        .Ident(x) => if x.Getter().is_nil() { !x.Member().is_nil() && maybeNull(x.Member().as_node()) } else { is_java_result(x.Getter()) }
+        _ => false
     }
 }
 
-// lastMaybeNull is nullBranch of the value of block b.
-fn lastMaybeNull(b: syntax.BlockPtr, annotated: bool) -> bool needs { rt.Go } {
-    if b.is_nil() || b.Stmts().len() == 0 {
-        return false
-    }
-    match syntax.node(b.Stmts().at(b.Stmts().len() - 1)) {
-        .ExprStmt(s) => codegen.nullBranch(s.X(), annotated),
-        _ => false,
-    }
+/// `nullBranch` for the value of a block.
+priv fn last_may_be_null(b: syntax.BlockPtr, annotated: bool) -> bool needs { arena.Memory } {
+    block_value(b) is .Some(value) && nullBranch(value, annotated)
 }
 
-// lambdaMaybeNull reports whether call x returns what a lambda does, as
-// run { f() }, whose type was inferred from a value that may be null: kotlinc
-// checks the call's result instead of the lambda's (see lambdaRet).
-fn lambdaMaybeNull(x: syntax.CallPtr) -> bool needs { rt.Go } {
-    let args = x.Args()
-    if x.Sym().is_nil() || x.Sym().ResultOf().len() == 0 {
-        return false
-    }
-    for i in 0i64..args.len() {
-        let k = if i < x.ArgMap().len() { x.ArgMap().at(i) } else { i }
-        if x.Sym().ResultOf().index_of(k, { a, b => a == b }) >= 0 {
-            match syntax.node(args.at(i)) {
-                .Lambda(l) => {
-                    return l.InferredRet() && codegen.lastMaybeNull(l.Body(), true)
-                }
-                _ => {}
-            }
-        }
+/// Whether a call returns what a lambda does, as `run { f() }`, whose type was inferred from a
+/// value that may be null: kotlinc checks the call's result instead of the lambda's.
+priv fn lambda_may_give_null(x: syntax.CallPtr) -> bool needs { arena.Memory } {
+    if x.Sym().is_nil() { return false }
+    let (args, given) = (x.Args().view(), x.ArgMap().view())
+    let from = x.Sym().ResultOf().view()
+    for i in 0..args.len() {
+        let parameter = if i < given.len() { given[i] } else { i.to_i64() }
+        if from.any({ k => k == parameter }) && syntax.node(args[i]) is .Lambda(l) { return l.InferredRet() && last_may_be_null(l.Body(), true) }
     }
     false
 }
 
-// javaResult reports whether f is a Java method that is annotated to return
-// no null.
-fn javaResult(f: types.FunSymPtr) -> bool needs { rt.Go } {
-    !f.is_nil() && codegen.javaMember(f) && !f.Ret().P && !types.MayBeNull(f.Ret())
-}
+/// Whether a function is a Java method that is annotated to return no null.
+priv fn is_java_result(f: types.FunSymPtr) -> bool needs { arena.Memory } { !f.is_nil() && javaMember(f) && !f.Ret().is_platform && !types.MayBeNull(f.Ret()) }
 
-// boxedResult reports whether x is a number or a Boolean that a Java method
-// annotated to return no null returned in its box.
-pub fn boxedResult(x: syntax.Node) -> bool needs { rt.Go } {
+/// Whether an expression is a number or a Boolean that a Java method annotated to return no null
+/// returned in its box.
+pub fn boxedResult(x: syntax.Node) -> bool needs { arena.Memory } {
+    let none = types.FunSymPtr {}
     let f = match syntax.node(x) {
-        .Call(x) => if x.Ctor().is_nil() { x.Sym() } else { types.FunSymPtr {} },
-        .Index(x) => if x.Call().is_nil() { types.FunSymPtr {} } else { x.Call().Sym() },
-        .Member(x) => x.Getter(),
-        .Ident(x) => if x.Getter().is_nil() && !x.Member().is_nil() { x.Member().Getter() } else { x.Getter() },
-        _ => types.FunSymPtr {},
+        .Call(x) => if x.Ctor().is_nil() { x.Sym() } else { none }
+        .Index(x) => if x.Call().is_nil() { none } else { x.Call().Sym() }
+        .Member(x) => x.Getter()
+        .Ident(x) => if x.Getter().is_nil() && !x.Member().is_nil() { x.Member().Getter() } else { x.Getter() }
+        _ => none
     }
-    codegen.javaResult(f) && f.Ret().IsPrimitive() && f.Desc().len() > 0 && classfile.RetDesc(f.Desc()).at(0) == 76
+    is_java_result(f) && f.Ret().IsPrimitive() && after_last(f.Desc().view(), ')').starts_with("L")
 }
 
-// javaField reports whether v is a Java field.
-pub fn javaField(v: types.VarSymPtr) -> bool needs { rt.Go } {
-    if v.is_nil() || v.Owner().is_nil() {
-        return false
-    }
+pub fn javaField(v: types.VarSymPtr) -> bool needs { arena.Memory } {
+    if v.is_nil() || v.Owner().is_nil() { return false }
     let c = v.Owner()
-    c.External() && rt.Str.eq(c.KotlinName(), rt.Str { v: 0 }) && c.Java().is_nil() && !c.FromKotlin()
+    c.External() && c.KotlinName().is_empty() && c.Java().is_nil() && !c.FromKotlin()
 }
 
-// unchecked returns t as a type to which exprAs converts without a check.
-pub fn unchecked(t: types.Type) -> types.Type needs { rt.Go } {
-    let t = t
-    if codegen.checked(t) && !types.Unboxed(t) {
-        t.P = true
-    }
-    t
+/// The type to which `exprAs` converts without a check.
+pub fn unchecked(t: types.Type) -> types.Type needs { arena.Memory } {
+    let loose = t
+    if checked(t) && !types.Unboxed(t) { loose.is_platform = true }
+    loose
 }
 
-// lambdaRet returns the type that the body of lambda l returns: as with
-// kotlinc, unchecked if it was inferred from the body, or is that of a Java
-// interface's method or of the function that l refers to.
-pub fn lambdaRet(l: syntax.LambdaPtr) -> types.Type needs { rt.Go } {
-    if l.InferredRet() || !l.Ref().is_nil() || (!l.SAM().is_nil() && codegen.javaMember(l.SAM())) {
-        return codegen.unchecked(l.Ret())
-    }
-    l.Ret()
+/// The type that the body of a lambda returns: as with kotlinc, unchecked if it was inferred from
+/// the body, or is that of a Java interface's method or of the function that the lambda refers to.
+pub fn lambdaRet(l: syntax.LambdaPtr) -> types.Type needs { arena.Memory } {
+    if l.InferredRet() || !l.Ref().is_nil() || !l.SAM().is_nil() && javaMember(l.SAM()) { unchecked(l.Ret()) } else { l.Ret() }
 }
 
-// checkPlatform checks the value of x on the stack, which may be null (see
-// maybeNull), where it is used as type to: it must not be null if to is a
-// primitive or a non-null reference type.
-@overflow(wrap)
-pub fn GenPtr.checkPlatform(g: codegen.GenPtr, x: syntax.Node, to: types.Type) needs { rt.Go } {
-    g.checkPlatformAs(x, to, syntax.node(x).Type())
-}
+/// Checks the value of `x` on the stack, which may be null, where it's used as a primitive or a
+/// non-null reference type.
+pub fn GenPtr.checkPlatform(g: codegen.GenPtr, x: syntax.Node, to: types.Type) needs { arena.Memory } { g.checkPlatformAs(x, to, type_of(x)) }
 
 /// The same for a value that is already converted to type `held`, which it stays.
-@overflow(wrap)
-fn GenPtr.checkPlatformAs(g: codegen.GenPtr, x: syntax.Node, to: types.Type, held: types.Type) needs { rt.Go } {
-    let boxed = !to.IsPrimitive() && codegen.boxedResult(x)
-    if (!g.code().Reachable()) || g.plugin() || !(to.IsPrimitive() || (codegen.checked(to) && !(x == g.javaArg()))) || !(boxed || codegen.maybeNull(x)) {
-        return
-    }
-    if syntax.node(x) is .Call(c) && !c.Sym().is_nil() && !c.Sym().Owner().is_nil() && c.Sym().Owner().Name().is("java/lang/Object") {
-        return
-        // Kotlin sees Object's members as Any's: toString() is a String
-    }
-    // As kotlinc, an erased value is checked before its cast.
+fn GenPtr.checkPlatformAs(g: codegen.GenPtr, x: syntax.Node, to: types.Type, held: types.Type) needs { arena.Memory } {
+    if !g.code().Reachable() || g.plugin() { return }
+    if !to.IsPrimitive() && (!checked(to) || g.is_java_argument(x)) { return }
+    let boxed = !to.IsPrimitive() && boxedResult(x)
+    if !boxed && !maybeNull(x) { return }
+    // Kotlin sees Object's members as Any's: `toString()` is a String.
+    if syntax.node(x) is .Call(c) && !c.Sym().is_nil() && !c.Sym().Owner().is_nil() && c.Sym().Owner().Name().is("java/lang/Object") { return }
+    // As with kotlinc, an erased value is checked before its cast.
     let (erased, uncast) = g.uncastErased()
-    if !uncast && (boxed || types.Repr(held).IsPrimitive() || (types.Unboxed(held) && !types.MayBeNull(held))) {
-        return
-    }
+    if !uncast && (boxed || types.Repr(held).IsPrimitive() || types.Unboxed(held) && !types.MayBeNull(held)) { return }
     g.checkNull(x, true)
-    if uncast {
-        g.castErased(erased, held)
-    }
+    if uncast { g.castErased(erased, held) }
 }
 
-// checkNull checks x, which is on the stack and stays there, for null. The
-// message names it if named is set.
-pub fn GenPtr.checkNull(g: codegen.GenPtr, x: syntax.Node, named: bool) needs { rt.Go } {
-    g.code().Op(89)
-    let (text, ok) = if named { codegen.platformText(x) } else { (rt.Str { v: 0 }, false) }
-    if !ok {
+/// Checks `x`, which is on the stack and stays there. The message names it if `named` is set.
+pub fn GenPtr.checkNull(g: codegen.GenPtr, x: syntax.Node, named: bool) needs { arena.Memory } {
+    g.op(jvm.DUP)
+    let name = if named { message_name(x) } else { [] }
+    if name.is_empty() {
         g.checkNotNull()
     } else if g.shared().opts_Stdlib() {
-        g.code().Sconst(text)
-        g.code().Invoke(184, rt.text("kotlin/jvm/internal/Intrinsics"), rt.text("checkNotNullExpressionValue"), rt.text("(Ljava/lang/Object;Ljava/lang/String;)V"))
+        g.text(name)
+        g.call_intrinsic("checkNotNullExpressionValue", "(Ljava/lang/Object;Ljava/lang/String;)V")
     } else {
-        g.requireNonNull(text.concat(rt.text(" must not be null")))
+        g.require_not_null(joined([name, " must not be null"]))
     }
 }
 
-// checkNotNull consumes the reference on the stack, throwing a
-// NullPointerException without a message if it is null.
-pub fn GenPtr.checkNotNull(g: codegen.GenPtr) needs { rt.Go } {
-    if g.shared().opts_Stdlib() {
-        g.code().Invoke(184, rt.text("kotlin/jvm/internal/Intrinsics"), rt.text("checkNotNull"), rt.text("(Ljava/lang/Object;)V"))
-    } else {
-        g.requireNonNull(rt.Str { v: 0 })
-    }
+/// Throws a NullPointerException without a message if the reference on the stack is null, and
+/// takes it.
+pub fn GenPtr.checkNotNull(g: codegen.GenPtr) needs { arena.Memory } {
+    if g.shared().opts_Stdlib() { g.call_intrinsic("checkNotNull", "(Ljava/lang/Object;)V") } else { g.require_not_null("") }
 }
 
-// platformText returns how kotlinc names an expression of a platform type
-// in the message of its null check: the method of a call or a getter,
-// with "(...)", or a field. A variable has no text: its check has no
-// message.
-@overflow(wrap)
-pub fn platformText(x: syntax.Node) -> (rt.Str, bool) needs { rt.Go } {
-    match syntax.node(x) {
-        .Call(x) => {
-            if !x.Sym().is_nil() {
-                return (x.Sym().JVM().concat(rt.text("(...)")), true)
-            }
-        }
-        .Index(x) => {
-            if !x.Call().is_nil() && !x.Call().Sym().is_nil() {
-                return (x.Call().Sym().JVM().concat(rt.text("(...)")), true)
-            }
-        }
-        .Member(x) => {
-            if !x.Getter().is_nil() {
-                return (x.Getter().JVM().concat(rt.text("(...)")), true)
-            } else if !x.Field().is_nil() {
-                return (x.Field().Name(), true)
-            } else if !x.Prop().is_nil() {
-                return (x.Prop().Name(), true)
-            }
-        }
+/// What kotlinc calls an expression of a platform type in the message of its check: the method of
+/// a call or a getter, with `(...)`, or a field. A variable has no name: its check has no message.
+priv fn message_name(x: syntax.Node) -> Vec<u8> needs { arena.Memory } {
+    let (method, field) = match syntax.node(x) {
+        .Call(x) => (x.Sym(), types.VarSymPtr {})
+        .Index(x) => (if x.Call().is_nil() { types.FunSymPtr {} } else { x.Call().Sym() }, types.VarSymPtr {})
+        .Member(x) => (x.Getter(), if x.Field().is_nil() { x.Prop() } else { x.Field() })
         .Ident(x) => {
-            if !x.Getter().is_nil() {
-                return (x.Getter().JVM().concat(rt.text("(...)")), true)
-            }
-            if !x.Member().is_nil() {
-                return codegen.platformText(x.Member().as_node())
-            }
+            if x.Getter().is_nil() && !x.Member().is_nil() { return message_name(x.Member().as_node()) }
+            (x.Getter(), types.VarSymPtr {})
         }
-        _ => {}
+        _ => return []
     }
-    return (rt.Str { v: 0 }, false)
+    if !method.is_nil() {
+        joined([method.JVM().view(), "(...)"])
+    } else if !field.is_nil() {
+        field.Name().view().to_vec()
+    } else {
+        []
+    }
 }
 
-// knownNonNull reports whether the value of x is never null in kotlinc's
-// bytecode: a string literal, a new object, or a parameter checked on entry
-// or a local holding one.
-@overflow(wrap)
-pub fn GenPtr.knownNonNull(g: codegen.GenPtr, x: syntax.Node) -> bool needs { rt.Go } {
+/// Whether the value of an expression is never null in kotlinc's bytecode: a string literal, a new
+/// object, or a parameter checked on entry or a local holding one.
+pub fn GenPtr.knownNonNull(g: codegen.GenPtr, x: syntax.Node) -> bool needs { arena.Memory } {
     match syntax.node(x) {
-        .StringLit(x) => {
-            let items = x.Parts()
-            for index in 0i64..items.len() {
-                let p = items.at(index)
-                if !p.X.is_nil() {
-                    return false
-                    // StringBuilder.toString's result
-                }
-            }
-            return true
-        }
-        .Call(x) => {
-            return (!x.Ctor().is_nil() && x.Outer().is_nil()) || x.Builtin() == types.NewInstance
-        }
+        // With a part, it's what `StringBuilder.toString` returns.
+        .StringLit(x) => !x.Parts().view().any({ p => !p.X.is_nil() })
+        .Call(x) => !x.Ctor().is_nil() && x.Outer().is_nil() || x.Builtin() == .NewInstance
+        // One with a smart cast may hold what a function returned.
         .Ident(x) => {
             let v = x.Sym()
-            if v.is_nil() || !x.Member().is_nil() || !x.Getter().is_nil() || !x.Call().is_nil() || !x.Object().is_nil() || v.Captured() {
-                return false
-            }
-            if v.Kind() != types.Local && v.Kind() != types.Param {
-                return false
-            }
-            return g.nonNull().get(v)
+            if v.is_nil() || !x.Member().is_nil() || !x.Getter().is_nil() || !x.Call().is_nil() || !x.Object().is_nil() || v.Captured() { return false }
+            (v.Kind() == .Local || v.Kind() == .Param) && g.nonNull().get(v)
         }
-        // checked: a smart cast one may hold what a function returned
-        .Binary(x) => {
-            // a ?: b, b never null.
-            return x.Op() == syntax.ELVIS && (syntax.node(x.Y()).Type().K == types.Nothing || g.knownNonNull(x.Y()))
-        }
-        _ => {}
+        .Binary(x) => x.Op() == syntax.ELVIS && (type_of(x.Y()).kind == .Nothing || g.knownNonNull(x.Y()))
+        _ => false
     }
-    return false
 }
 
-// markNonNull records that local or parameter v holds a value that is
-// never null, for knownNonNull.
-@overflow(wrap)
-pub fn GenPtr.markNonNull(g: codegen.GenPtr, v: types.VarSymPtr) needs { rt.Go } {
-    if g.nonNull().is_nil() {
-        g.set_nonNull(rt.Map.make<types.VarSymPtr, bool>(0))
-    }
-    g.nonNull().set(v, true)
+/// Whether a safe call on receiver `x`, of a type that can't be null, checks it anyway. A value of
+/// a non-null reference type may still be null at run time: the result of an unchecked cast to T,
+/// or a property read before it's initialized. kotlinc removes only the checks that it proves
+/// redundant.
+pub fn GenPtr.safeCallChecks(g: codegen.GenPtr, x: syntax.Node, t: types.Type) -> bool needs { arena.Memory } {
+    nullableRef(t) && !types.Unboxed(types.Erase(t)) && !g.knownNonNull(x)
 }
 
-// safeCallChecks reports whether a safe call on receiver x, of type t
-// that can't be null, checks it for null anyway. A value of a non-null
-// reference type may still be null at run time: the result of an
-// unchecked cast to T, or a property read before it is initialized. As
-// kotlinc, whose bytecode optimizer removes only the checks it proves
-// redundant, the check stays unless the value is known not to be null.
-@overflow(wrap)
-pub fn GenPtr.safeCallChecks(g: codegen.GenPtr, x: syntax.Node, t: types.Type) -> bool needs { rt.Go } {
-    return codegen.nullableRef(t) && (!types.Unboxed(types.Erase(t))) && (!g.knownNonNull(x))
-}
-
-// checkCastNotNull throws a NullPointerException if the reference on the
-// stack, which a cast to type to casts next, is null.
-@overflow(wrap)
-pub fn GenPtr.checkCastNotNull(g: codegen.GenPtr, to: types.Type) needs { rt.Go } {
-    let msg = rt.text("null cannot be cast to non-null type ").concat(codegen.kotlinName(to))
-    g.code().Op(89)
+/// Throws a NullPointerException if the reference on the stack, which a cast to type `to` casts
+/// next, is null.
+pub fn GenPtr.checkCastNotNull(g: codegen.GenPtr, to: types.Type) needs { arena.Memory } {
+    let message = joined(["null cannot be cast to non-null type ", kotlinName(to).view()])
+    g.op(jvm.DUP)
     if g.shared().opts_Stdlib() {
-        g.code().Sconst(msg)
-        g.code().Invoke(184, rt.text("kotlin/jvm/internal/Intrinsics"), rt.text("checkNotNull"), rt.text("(Ljava/lang/Object;Ljava/lang/String;)V"))
-        return
-    }
-    g.requireNonNull(msg)
-}
-
-// lateinit checks a lateinit property or local read on the stack.
-@overflow(wrap)
-pub fn GenPtr.lateinit(g: codegen.GenPtr, p: types.VarSymPtr) needs { rt.Go } {
-    if p.Lateinit() {
-        codegen.lateinitCheck(g.code(), p.Name(), g.shared().opts_Stdlib())
-    }
-}
-
-// lateinitCheck checks the value of lateinit property or local name on
-// the stack, which is null until it is assigned: then, as with kotlinc,
-// Intrinsics throws an UninitializedPropertyAccessException, or without
-// the standard library an IllegalStateException with its message.
-@overflow(wrap)
-pub fn lateinitCheck(code: classfile.CodePtr, name: rt.Str, stdlib: bool) needs { rt.Go } {
-    let done = classfile.NewLabel()
-    code.Op(89)
-    code.Jump(199, done)
-    code.Op(87)
-    if stdlib {
-        code.Sconst(name)
-        code.Invoke(184, rt.text("kotlin/jvm/internal/Intrinsics"), rt.text("throwUninitializedPropertyAccessException"), rt.text("(Ljava/lang/String;)V"))
-        code.Op(1)
+        g.text(message)
+        g.call_intrinsic("checkNotNull", "(Ljava/lang/Object;Ljava/lang/String;)V")
     } else {
-        code.New(rt.text("java/lang/IllegalStateException"))
-        code.Op(89)
-        code.Sconst(rt.text("lateinit property ").concat(name).concat(rt.text(" has not been initialized")))
-        code.Invoke(183, rt.text("java/lang/IllegalStateException"), rt.text("<init>"), rt.text("(Ljava/lang/String;)V"))
-        code.Op(191)
-    }
-    code.Place(done)
-}
-
-// checkParams checks the receiver and parameters of a function that isn't
-// private.
-@overflow(wrap)
-pub fn GenPtr.checkParams(g: codegen.GenPtr, ctx: rt.Slice<types.VarSymPtr>, recv: types.VarSymPtr, params: rt.Slice<types.VarSymPtr>) needs { rt.Go } {
-    for index in 0i64..ctx.len() {
-        let p = ctx.at(index)
-        g.checkParam(g.slot(p), p.Type(), p.Name())
-    }
-    if !recv.is_nil() {
-        g.checkParam(g.slot(recv), recv.Type(), rt.text("<this>"))
-    }
-    for index in 0i64..params.len() {
-        let p = params.at(index)
-        let t5_ = g.slot(p)
-        let t6_ = codegen.paramName(p.Name())
-        g.checkParam(t5_, p.Type(), t6_)
-        if codegen.checked(p.Type()) {
-            g.markNonNull(p)
-        }
+        g.require_not_null(message)
     }
 }
 
-// paramName is the name of a parameter named name in the exception's
-// message, as kotlinc names it: $destruct$ for a destructured one and
-// $unused$var$ for one named _, of the method of a composable lambda's
-// object (see check's composableSAM).
-@overflow(wrap)
-pub fn paramName(name: rt.Str) -> rt.Str needs { rt.Go } {
-    if rt.Str.has_prefix(name, rt.text("<destructured")) {
-        return rt.text("$$destruct$")
-    } else if rt.Str.has_prefix(name, rt.text("<unused")) {
-        return rt.text("$$unused$$var$")
-    }
-    return name
-}
-
-// castChecks reports whether cast x, of a value of type from to type to,
-// checks the value for null first: a cast to a non-null type, as kotlinc,
-// of a value that isn't known not to be null, even of a non-null type.
-@overflow(wrap)
-pub fn GenPtr.castChecks(g: codegen.GenPtr, x: syntax.AsPtr, r#from: types.Type, to: types.Type) -> bool needs { rt.Go } {
-    if x.Safe() || types.MayBeNull(to) || types.Unboxed(to) {
-        return false
-    }
+/// Whether a cast from one type to another checks the value for null first: a cast to a non-null
+/// type, as with kotlinc, of a value that isn't known not to be null, even of a non-null type.
+pub fn GenPtr.castChecks(g: codegen.GenPtr, x: syntax.AsPtr, from: types.Type, to: types.Type) -> bool needs { arena.Memory } {
+    if x.Safe() || types.MayBeNull(to) || types.Unboxed(to) { return false }
     let is_reified = x.Target().IsParam() && x.Target().Param().Reified()
-    if !is_reified && types.IsValue(r#from) && codegen.valueSubtype(r#from, to) {
-        // kotlinc doesn't cast a value class to what it is already, and lets
-        // null pass, as in u as Any for a UInt?.
-        return false
+    // kotlinc doesn't cast a value class to what it is already, and lets null pass, as in
+    // `u as Any` for a `UInt?`.
+    if !is_reified && types.IsValue(from) && valueSubtype(from, to) { return false }
+    let value = type_of(x.X())
+    if from.IsPrimitive() || types.Unboxed(from) && !types.MayBeNull(from) { return false }
+    if from.kind == .Nothing && !from.is_nullable || value.kind == .Unit && !value.is_nullable { return false }
+    types.MayBeNull(from) || from.is_platform || !g.knownNonNull(x.X())
+}
+
+/// Checks the value of a property or local on the stack, if it's a `lateinit` one, which is null
+/// until it's assigned: then, as with kotlinc, the library throws an
+/// UninitializedPropertyAccessException, and without it the code throws an IllegalStateException
+/// with its message.
+pub fn GenPtr.lateinit(g: codegen.GenPtr, p: types.VarSymPtr) needs { arena.Memory } {
+    if !p.Lateinit() { return }
+    let assigned = classfile.Label.new()
+    g.op(jvm.DUP)
+    g.branch(jvm.IFNONNULL, assigned)
+    g.op(jvm.POP)
+    if g.shared().opts_Stdlib() {
+        g.text(p.Name().view())
+        g.call_intrinsic("throwUninitializedPropertyAccessException", "(Ljava/lang/String;)V")
+        g.op(jvm.ACONST_NULL)
+    } else {
+        g.create("java/lang/IllegalStateException")
+        g.text(joined(["lateinit property ", p.Name().view(), " has not been initialized"]))
+        g.call_constructor("java/lang/IllegalStateException", "(Ljava/lang/String;)V")
+        g.op(jvm.ATHROW)
     }
-    if r#from.IsPrimitive() || (types.Unboxed(r#from) && !types.MayBeNull(r#from)) || (r#from.K == types.Nothing && (!r#from.N)) || (syntax.node(x.X()).Type().K == types.Unit && (!syntax.node(x.X()).Type().N)) {
-        return false
-    }
-    return types.MayBeNull(r#from) || r#from.P || (!g.knownNonNull(x.X()))
+    g.place(assigned)
 }

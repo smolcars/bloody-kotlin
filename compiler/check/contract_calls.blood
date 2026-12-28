@@ -1,0 +1,297 @@
+/// What the contract of a function says about a call of it: which arguments have narrower types after the call or inside a lambda, and
+/// whether it returns `null`.
+namespace check
+
+/// What a `returns` effect is about, as symbols and metadata have it.
+pub fn returned_code(returned: checks.Returned) -> i64 {
+    match returned {
+        .Anything => -1
+        .False => 0
+        .True => 1
+        .NotNull => 2
+        .Null => 3
+    }
+}
+
+/// The call of the getter that `x` stands for if it reads a property whose getter has a contract, or nil.
+pub fn readCall(x: syntax.Node) -> syntax.CallPtr needs { arena.Memory } {
+    match syntax.node(x) {
+        .Member(x) => getter_call(x)
+        .Ident(x) => {
+            if !x.Call().is_nil() { return if has_contract(x.Call().Sym()) { x.Call() } else { syntax.CallPtr {} } }
+            if !x.Member().is_nil() { return getter_call(x.Member()) }
+            // A top-level property
+            let v = x.Sym()
+            if v.is_nil() || v.Kind() != .Global { return syntax.CallPtr {} }
+            accessor_call(x.as_node(), if v.Getter().is_nil() { v.contracts()[0] } else { v.Getter() })
+        }
+        _ => syntax.CallPtr {}
+    }
+}
+
+priv fn getter_call(m: syntax.MemberPtr) -> syntax.CallPtr needs { arena.Memory } {
+    if m.Safe() { return syntax.CallPtr {} }
+    // One with context parameters has a call.
+    if !m.Call().is_nil() { return if has_contract(m.Call().Sym()) { m.Call() } else { syntax.CallPtr {} } }
+    let getter = if !m.Getter().is_nil() { m.Getter() } else if !m.Prop().is_nil() { m.Prop().Getter() } else { types.FunSymPtr {} }
+    accessor_call(m.as_node(), getter)
+}
+
+/// The call of the setter that an assignment of a property stands for if the setter has a contract, or nil.
+pub fn setterCall(s: syntax.AssignPtr) -> syntax.CallPtr needs { arena.Memory } {
+    if s.Op() != syntax.ASSIGN { return syntax.CallPtr {} }
+    let setter = match syntax.node(s.Target()) {
+        .Member(target) => setter_of(target)
+        .Ident(target) => {
+            let v = target.Sym()
+            if !target.Member().is_nil() {
+                setter_of(target.Member())
+            } else if !v.is_nil() && (v.Kind() == .Global || v.Kind() == .Prop) {
+                v.Setter()
+            } else {
+                types.FunSymPtr {}
+            }
+        }
+        _ => types.FunSymPtr {}
+    }
+    let call = accessor_call(s.Target(), setter)
+    if !call.is_nil() { call.set_Args(arena.Row.of([s.Value()])) }
+    call
+}
+
+priv fn setter_of(m: syntax.MemberPtr) -> types.FunSymPtr needs { arena.Memory } {
+    if m.Safe() { return types.FunSymPtr {} }
+    if !m.Setter().is_nil() { return m.Setter() }
+    if !m.Getter().is_nil() && !m.Getter().ExtSetter().is_nil() { return m.Getter().ExtSetter() }
+    if m.Prop().is_nil() { types.FunSymPtr {} } else { m.Prop().Setter() }
+}
+
+/// A call of an accessor if it has a contract, or nil.
+priv fn accessor_call(property: syntax.Node, accessor: types.FunSymPtr) -> syntax.CallPtr needs { arena.Memory } {
+    if !has_contract(accessor) { return syntax.CallPtr {} }
+    let call = syntax.CallPtr.new_(syntax.Call { Fun: property, Sym: accessor })
+    call.set_P(syntax.node(property).Pos())
+    call
+}
+
+/// Whether the contract of `f` says something that is known after a call.
+priv fn has_contract(f: types.FunSymPtr) -> bool needs { arena.Memory } { !f.is_nil() && (f.Implies().len() > 0 || f.CondReturns().len() > 0 || f.HoldsIn().len() > 0) }
+
+/// Whether `x` reads a variable or property by its name.
+pub fn isNameRef(x: syntax.Node) -> bool needs { arena.Memory } {
+    match syntax.node(check.unchecked(x)) {
+        .Ident(_) | .This(_) => true
+        .Member(x) => check.isNameRef(x.X()) || !x.Prop().is_nil() || !x.Getter().is_nil()
+        _ => false
+    }
+}
+
+/// The type of the call `x`, which would be `t`: without `null` if the arguments fit a `condition implies returnsNotNull()`. A
+/// primitive stays boxed, and codegen unboxes it.
+pub fn CheckerPtr.condReturnsType(c: check.CheckerPtr, x: syntax.CallPtr, t: types.Type) -> types.Type needs { arena.Memory } {
+    let f = x.Sym()
+    if f.is_nil() || f.CondReturns().len() == 0 || !types.MayBeNull(t) || t.HasVars() { return t }
+    let without_null = t.NonNull()
+    if without_null.kind == .TypeParam || without_null.kind == .Class && types.ClassSymPtr.Value(without_null.class) { return t }
+    if c.returns_not_null(x) { without_null } else { t }
+}
+
+/// Narrows `target` to a primitive when the call it is assigned can't return `null`, as in `x = x.inc()` for an `Int?`.
+pub fn CheckerPtr.condReturnsAssigned(c: check.CheckerPtr, target: syntax.Node, call: syntax.CallPtr) needs { arena.Memory } {
+    let (narrow, is_known) = c.narrowKeyOf(target)
+    if !is_known || !types.MayBeNull(narrow.t) || !narrow.t.NonNull().IsPrimitive() || !c.returns_not_null(call) { return }
+    narrow.t = narrow.t.NonNull()
+    c.r#scope().set_narrows(c.r#scope().narrows().with(narrow))
+}
+
+/// Whether the arguments of `x` fit a `condition implies returnsNotNull()` of its contract, with what `returns()` tells about them.
+priv fn CheckerPtr.returns_not_null(c: check.CheckerPtr, x: syntax.CallPtr) -> bool needs { arena.Memory } {
+    let f = x.Sym()
+    if f.is_nil() || f.CondReturns().len() == 0 { return false }
+    c.push_returned(x)
+    let fits = false
+    for i in 0..f.CondReturns().len() {
+        let effect = f.CondReturns().at(i)
+        if effect.Returns == returned_code(.NotNull) && c.is_condition_met(x, f, effect) {
+            fits = true
+            break
+        }
+    }
+    c.pop()
+    fits
+}
+
+/// Opens a scope with what is known once `x` has returned.
+priv fn CheckerPtr.push_returned(c: check.CheckerPtr, x: syntax.CallPtr) needs { arena.Memory } {
+    c.push()
+    let known = c.contractNarrows(x, returned_code(.Anything))
+    c.r#scope().set_narrows(c.r#scope().narrows().with_all(known))
+}
+
+/// Whether the types of the arguments of `x` tell that a condition in the contract of `f` is true.
+priv fn CheckerPtr.is_condition_met(c: check.CheckerPtr, x: syntax.CallPtr, f: types.FunSymPtr, effect: types.Effect) -> bool needs { arena.Memory } {
+    let argument = argument_of(x, f, effect.Param)
+    if argument.is_nil() || effect.Holds { return false }
+    let (narrow, is_known) = c.narrowKeyOf(argument)
+    // K2 tells nothing about a `var` that a closure assigns.
+    if is_known && check.isVar(narrow.sym) && c.nestedAssigns().get(narrow.sym).len() > 0 { return false }
+    let t = if is_known { narrow.t } else { syntax.node(argument).Type() }
+    if t.kind == .Invalid || t.HasVars() { return false }
+    if effect.Null && !effect.Not { return t.kind == .Null || t.kind == .Nothing && t.is_nullable }
+    if effect.Is.is_nil() { return !types.MayBeNull(t) || c.is_implied_not_null(argument) }
+    let checked = check.callTypeArgs(x, f, effect.Is.get_())
+    if checked.HasParams() { return false }
+    if !effect.Not { return c.subtype(t, checked) }
+    if types.MayBeNull(t) && types.MayBeNull(checked) { return false }
+    let (value, class) = (t.NonNull(), checked.NonNull())
+    if value.kind == .Null || value.kind == .Nothing { return !types.MayBeNull(checked) || value.kind == .Nothing && !t.is_nullable }
+    if is_known && class.kind == .Class && c.is_known_not_to_be(narrow, class.class) { return true }
+    if value.kind == .Any || class.kind == .Any || c.subtype(value, class) || c.subtype(class, value) { return false }
+    // No value has both of two types that aren't related if one of them is final or both are classes.
+    is_final(value) || is_final(class) || !is_interface(value) && !is_interface(class)
+}
+
+priv fn is_interface(t: types.Type) -> bool needs { arena.Memory } { t.kind == .Class && types.ClassSymPtr.Interface(t.class) }
+
+priv fn is_final(t: types.Type) -> bool needs { arena.Memory } { t.kind != .Class || types.ClassSymPtr.Final(t.class) && !is_interface(t) }
+
+/// The argument for a parameter by its number in a contract: the receiver before the first one, context arguments after the last one.
+priv fn argument_of(x: syntax.CallPtr, f: types.FunSymPtr, parameter: i64) -> syntax.Node needs { arena.Memory } {
+    if parameter < 0 {
+        let (m, is_member) = syntax.MemberPtr.narrow(x.Fun())
+        if !is_member || m.Safe() { return syntax.Node {} }
+        return if syntax.node(m.X()) is .Checked(receiver) { receiver.X() } else { m.X() }
+    }
+    let context = parameter - f.Params().len()
+    if context >= 0 { return if context < x.Ctx().len() { x.Ctx().at(context) } else { syntax.Node {} } }
+    for i in 0..x.Args().len() {
+        let place = if i < x.ArgMap().len() { x.ArgMap().at(i) } else { i }
+        if place == parameter { return x.Args().at(i) }
+    }
+    syntax.Node {}
+}
+
+/// Whether `argument` counts as not null for K2 although its type has `null`: a call, or a local `val` with it, whose
+/// `returnsNotNull()` implies only conditions that its arguments meet.
+priv fn CheckerPtr.is_implied_not_null(c: check.CheckerPtr, argument: syntax.Node) -> bool needs { arena.Memory } {
+    let argument = check.unchecked(argument)
+    if syntax.node(argument) is .Ident(id) {
+        let v = id.Sym()
+        if v.is_nil() || v.Kind() != .Local || v.Mutable() { return false }
+        let (d, is_variable) = syntax.VarStmtPtr.narrow(v.Decl())
+        if !is_variable || !d.Delegate().is_nil() || d.Init().is_nil() { return false }
+        argument = check.unchecked(d.Init())
+    }
+    let (x, is_call) = syntax.CallPtr.narrow(argument)
+    if !is_call || x.Sym().is_nil() || c.impliesDepth() > 8 { return false }
+    c.set_impliesDepth(c.impliesDepth() + 1)
+    c.push_returned(x)
+    let effects = x.Sym().Implies()
+    let (has_any, all_met) = (false, true)
+    for i in 0..effects.len() {
+        let effect = effects.at(i)
+        if effect.Returns != returned_code(.NotNull) { continue }
+        has_any = true
+        if effect.Or.len() > 0 || !c.is_condition_met(x, x.Sym(), effect) {
+            all_met = false
+            break
+        }
+    }
+    c.pop()
+    c.set_impliesDepth(c.impliesDepth() - 1)
+    has_any && all_met
+}
+
+/// Whether a value is known not to be of a class, as after `x !is Number` for an `Int`.
+priv fn CheckerPtr.is_known_not_to_be(c: check.CheckerPtr, value: check.Narrow, class: types.ClassSymPtr) -> bool needs { arena.Memory } {
+    let s = c.r#scope()
+    while !s.is_nil() {
+        for i in 0..s.narrows().len() {
+            let n = s.narrows().at(i)
+            if n.sym == value.sym && n.recv == value.recv && !n.not.is_nil() && n.not.classes().any_match({ other => class.IsSubclassOf(other) }) { return true }
+        }
+        s = s.parent()
+    }
+    false
+}
+
+/// A type in the contract of `f` with the type arguments of the call `x`.
+pub fn callTypeArgs(x: syntax.CallPtr, f: types.FunSymPtr, t: types.Type) -> types.Type needs { arena.Memory } {
+    let arguments = if x.Reified().is_nil() { x.ContractTypes() } else { x.Reified() }
+    if !t.HasParams() || arguments.len() != f.TypeParams().len() { return t }
+    let by_parameter = arena.Table.new<types.TypeParamSymPtr, types.Arg>()
+    for i in 0..arguments.len() { by_parameter.set(f.TypeParams().at(i), types.Arg { T: arguments.at(i) }) }
+    types.Subst_Apply(by_parameter, t)
+}
+
+/// `checked`, which the contract of `f` says that a parameter is, with the type arguments that `t`, the type of the argument, tells. A
+/// `Pending<String>` for an `AsyncStatus<T>` that `is Terminal<T>` is a `Terminal<String>`.
+pub fn CheckerPtr.contractArgs(c: check.CheckerPtr, f: types.FunSymPtr, parameter: i64, t: types.Type, checked: types.Type) -> types.Type needs { arena.Memory } {
+    if parameter >= f.Params().len() || f.TypeParams().len() == 0 { return checked }
+    let declared = (if parameter < 0 { f.Recv() } else { f.Params().at(parameter).Type() }).NonNull()
+    if declared.kind != .Class || declared.args.is_nil() { return checked }
+    let (actual, is_subtype) = c.asSuper(t.Flex().NonNull(), declared.class)
+    if !is_subtype || actual.args.is_nil() { return checked }
+    let by_parameter = arena.Table.new<types.TypeParamSymPtr, types.Arg>()
+    let arguments = types.ArgsPtr.List(declared.args)
+    for i in 0..arguments.len() {
+        let a = arguments.at(i)
+        if a.variance == .Star || a.T.kind != .TypeParam || a.T.is_nullable || f.TypeParams().index_of(types.Type.Param(a.T), { p, q => p == q }) < 0 { continue }
+        let known = types.ArgsPtr.Get(actual.args, i)
+        if known.variance != .Star && known.variance != .In && !types.Type.HasVars(known.T) { by_parameter.set(types.Type.Param(a.T), types.Arg { T: known.T }) }
+    }
+    if by_parameter.len() == 0 { checked } else { types.Subst_Apply(by_parameter, checked) }
+}
+
+/// What the contract of `x`, a condition, tells where it is true, and where it is false.
+pub fn CheckerPtr.condContractNarrows(c: check.CheckerPtr, x: syntax.CallPtr) -> (arena.Row<check.Narrow>, arena.Row<check.Narrow>) needs { arena.Memory } {
+    let always = c.contractNarrows(x, returned_code(.NotNull)).with_all(c.contractNarrows(x, returned_code(.Anything)))
+    (c.contractNarrows(x, returned_code(.True)).with_all(always), c.contractNarrows(x, returned_code(.False)).with_all(always))
+}
+
+/// What the contract of the `iterator()` that a loop calls tells about the range.
+pub fn CheckerPtr.iteratorNarrows(c: check.CheckerPtr, s: syntax.ForPtr) -> arena.Row<check.Narrow> needs { arena.Memory } {
+    if !s.Iter().is_nil() && s.Iter().Implies().len() > 0 {
+        let function = syntax.MemberPtr.new_(syntax.Member { X: s.Range(), Name: arena.text("iterator") })
+        function.set_P(syntax.node(s.Range()).Pos())
+        let call = syntax.CallPtr.new_(syntax.Call { Fun: function.as_node(), Sym: s.Iter(), Operator: true })
+        call.set_P(function.P())
+        return c.contractNarrows(call, returned_code(.Anything))
+    }
+    if !s.IterVar().is_nil() && syntax.node(check.unchecked(s.IterVar().Init())) is .Call(call) { return c.contractNarrows(call, returned_code(.Anything)) }
+    arena.Row<check.Narrow> {}
+}
+
+/// `s` with what the contract of `f` says that holds in the lambda for a parameter.
+pub fn CheckerPtr.holdsInScope(c: check.CheckerPtr, s: check.ScopePtr, x: syntax.CallPtr, f: types.FunSymPtr, places: arena.Row<i64>, parameter: i64) -> check.ScopePtr needs { arena.Memory } {
+    let known = c.holdsInNarrows(x, f, places, parameter)
+    if known.is_nil() { s } else { check.ScopePtr.new_(check.Scope { parent: s, narrows: known, depth: s.depth() }) }
+}
+
+/// What each `condition holdsIn lambda` of `f` tells in the lambda for a parameter. `places` has the parameters of the arguments.
+pub fn CheckerPtr.holdsInNarrows(c: check.CheckerPtr, x: syntax.CallPtr, f: types.FunSymPtr, places: arena.Row<i64>, parameter: i64) -> arena.Row<check.Narrow> needs { arena.Memory } {
+    let known: arena.Row<check.Narrow> = arena.Row<check.Narrow> {}
+    if f.is_nil() || parameter < 0 { return known }
+    for i in 0..f.HoldsIn().len() {
+        let effect = f.HoldsIn().at(i)
+        if effect.Lambda != parameter { continue }
+        let call = syntax.CallPtr.new_(x.get_())
+        call.set_Sym(f)
+        call.set_ArgMap(places)
+        known.push_all(c.effectNarrows(call, f, effect.Conds, returned_code(.Anything)))
+    }
+    known
+}
+
+/// Whether the contract of `f` checks a value against a type with type parameters of `f`.
+pub fn contractNamesTypeParams(f: types.FunSymPtr) -> bool needs { arena.Memory } {
+    f.TypeParams().len() > 0 && (names_type_parameters(f.Implies()) || names_type_parameters(f.CondReturns()) || f.HoldsIn().any_match({ effect => names_type_parameters(effect.Conds) }))
+}
+
+priv fn names_type_parameters(effects: arena.Row<types.Effect>) -> bool needs { arena.Memory } {
+    for i in 0..effects.len() {
+        let e = effects.at(i)
+        if !e.Is.is_nil() && e.Is.get_().HasParams() || names_type_parameters(e.Or) || names_type_parameters(e.And) { return true }
+    }
+    false
+}

@@ -1,0 +1,491 @@
+/// Reads the members, constructors and injected members of classes for Metro's plugin.
+namespace check
+
+/// `by` has what the parameters of a generic class stand for.
+priv fn seen_as(t: types.Type, by: arena.Table<types.TypeParamSymPtr, types.Arg>) -> types.Type needs { arena.Memory } { if by.len() == 0 { t } else { types.Subst_ApplyExact(by, t) } }
+
+/// The members of a type and of its supertypes, with the types that it sees, the first of each
+/// name and kind. One is abstract only if all of them are.
+fn Metro.members_of(mut m: Metro, of: types.Type) -> Vec<plugins.metro.graph.Member> needs { arena.Memory } {
+    let found: Vec<plugins.metro.graph.Member> = []
+    for s in supertypes_of(of.class) {
+        if s.Name().is("java/lang/Object") || s.KotlinName().is("kotlin/Any") { continue }
+        let by = m.seen_params(of, s)
+        for member in m.declared_members(s, by) {
+            if member.is_static { continue }
+            let place: Option<u64> = .None
+            for i in 0..found.len() {
+                if m.planner.facts.is_same_member(member, found[i]) {
+                    place = .Some(i)
+                    break
+                }
+            }
+            let .Some(i) = place else {
+                found.push(member.clone())
+                continue
+            }
+            found[i].is_abstract = found[i].is_abstract && member.is_abstract
+            if found[i].annotations.is_empty() { found[i].annotations = member.annotations.clone() }
+        }
+    }
+    found
+}
+
+/// What the parameters of `owner` are for a subtype of it.
+priv fn Metro.seen_params(m: Metro, of: types.Type, owner: types.ClassSymPtr) -> arena.Table<types.TypeParamSymPtr, types.Arg> needs { arena.Memory } {
+    if owner.TypeParams().len() == 0 || m.checkers.is_empty() || of.kind != .Class { return arena.Table<types.TypeParamSymPtr, types.Arg> {} }
+    let c = m.checker_of.lookup(of.class.h) ?? m.checkers[0]
+    c.memberSubst(of, owner)
+}
+
+/// The members that a class declares, those of its companion blocks as static ones.
+fn Metro.declared_members(mut m: Metro, class: types.ClassSymPtr, by: arena.Table<types.TypeParamSymPtr, types.Arg>) -> Vec<plugins.metro.graph.Member> needs { arena.Memory } {
+    class.Ensure()
+    if check.isSource(class) && syntax.node(class.Decl()) is .ClassDecl(d) {
+        let .Some(c) = m.checker_of.lookup(class.h) else { return [] }
+        return m.source_members(c, d, by)
+    }
+    m.file_members(class, by)
+}
+
+priv fn Metro.source_members(mut m: Metro, c: check.CheckerPtr, d: syntax.ClassDeclPtr, by: arena.Table<types.TypeParamSymPtr, types.Arg>) -> Vec<plugins.metro.graph.Member> needs { arena.Memory } {
+    let class = d.Sym()
+    let declared: Vec<syntax.Node> = []
+    for i in 0i64..d.Members().len() { declared.push(d.Members().at(i)) }
+    let blocks = check.companionBlocks(d)
+    for i in 0i64..blocks.len() { check.blockMembers(blocks.at(i), { member => declared.push(member) }) }
+    let found: Vec<plugins.metro.graph.Member> = []
+    for node in declared {
+        match syntax.node(node) {
+            .FunDecl(declaration) => {
+                let f = declaration.Sym()
+                if f.is_nil() || (f.Static() && !f.CompanionBlock()) { continue }
+                let member = m.function(f, class, by)
+                member.is_static = f.CompanionBlock()
+                member.is_open = declaration.Open() || declaration.Override()
+                member.annotations = m.of_source(c, declaration.Annotations(), class)
+                if !declaration.Recv().is_nil() && !declaration.RecvSym().is_nil() {
+                    let annotations = m.of_source(c, declaration.RecvAnnotations(), class)
+                    m.set_receiver(mut member, declaration.RecvSym().Type(), annotations, by)
+                }
+                for i in 0i64..declaration.Params().len() {
+                    let p = declaration.Params().at(i)
+                    member.params[i.to_u64()].annotations = m.of_source(c, p.Annotations(), class)
+                    member.params[i.to_u64()].has_default = !p.Default().is_nil()
+                }
+                found.push(member)
+            }
+            .PropDecl(declaration) => {
+                let v = declaration.Sym()
+                if v.is_nil() { continue }
+                let member = m.property(v.Name(), v.Type(), class, by)
+                member.is_mutable = v.Mutable()
+                member.is_abstract = v.Abstract()
+                member.is_static = v.CompanionBlock()
+                member.is_open = declaration.Open() || declaration.Override()
+                member.annotations = m.of_source(c, declaration.Annotations(), class)
+                if !declaration.Getter().is_nil() {
+                    for a in m.of_source(c, declaration.Getter().Annotations(), class) { member.annotations.push(a.clone()) }
+                }
+                if !declaration.Recv().is_nil() {
+                    let annotations = m.of_source(c, declaration.RecvAnnotations(), class)
+                    m.set_receiver(mut member, c.metroResolve(declaration.Recv(), class), annotations, by)
+                }
+                found.push(member)
+            }
+            _ => ()
+        }
+    }
+    found
+}
+
+priv fn Metro.function(mut m: Metro, f: types.FunSymPtr, class: types.ClassSymPtr, by: arena.Table<types.TypeParamSymPtr, types.Arg>) -> plugins.metro.graph.Member needs { arena.Memory } {
+    let member = m.property(f.Name(), f.Ret(), class, by)
+    member.is_property = false
+    member.is_abstract = f.Abstract()
+    member.is_suspend = f.Suspend()
+    member.type_params = numbered_params(f.TypeParams())
+    member.written_type_params = type_params_source(f.TypeParams())
+    for i in 0i64..f.Params().len() {
+        let p = f.Params().at(i)
+        member.is_generic = member.is_generic || (by.len() > 0 && p.Type().HasParams())
+        let t = seen_as(p.Type(), by)
+        member.params.push(m.param(p.Name(), t, t))
+    }
+    member
+}
+
+priv fn Metro.property(mut m: Metro, name: arena.Bytes, t: types.Type, class: types.ClassSymPtr, by: arena.Table<types.TypeParamSymPtr, types.Arg>) -> plugins.metro.graph.Member needs { arena.Memory } {
+    plugins.metro.graph.Member {
+        name: name.to_str()
+        owner: class_number(class)
+        owner_shown: class.DisplayName().to_str()
+        is_kotlin: is_of_kotlin(class)
+        is_ours: check.isSource(class)
+        is_property: true
+        is_generic: by.len() > 0 && t.HasParams()
+        ty: m.type_number(seen_as(t, by))
+    }
+}
+
+priv fn is_of_kotlin(class: types.ClassSymPtr) -> bool needs { arena.Memory } { check.isSource(class) || class.KotlinName().len() > 0 }
+
+/// `shown` is its type for messages.
+fn Metro.param(mut m: Metro, name: arena.Bytes, t: types.Type, shown: types.Type) -> plugins.metro.graph.Param needs { arena.Memory } {
+    plugins.metro.graph.Param { name: name.to_str(), ty: m.type_number(t), shown: shown.String().to_str() }
+}
+
+priv fn Metro.set_receiver(mut m: Metro, mut member: plugins.metro.graph.Member, t: types.Type, annotations: Vec<plugins.metro.Annotation>, by: arena.Table<types.TypeParamSymPtr, types.Arg>) needs { arena.Memory } {
+    let seen = seen_as(t, by)
+    let receiver = m.param(arena.Bytes {}, seen, seen)
+    receiver.annotations = annotations.clone()
+    member.receiver = .Some(receiver)
+    member.is_generic = member.is_generic || (by.len() > 0 && t.HasParams())
+}
+
+priv fn Metro.file_members(mut m: Metro, class: types.ClassSymPtr, by: arena.Table<types.TypeParamSymPtr, types.Arg>) -> Vec<plugins.metro.graph.Member> needs { arena.Memory } {
+    let is_kotlin = class.KotlinName().len() > 0
+    let found: Vec<plugins.metro.graph.Member> = []
+    let names = class.Methods().sorted_keys().view().to_vec()
+    if !is_kotlin {
+        // The static methods of a Java class too, which can provide something in a Dagger module.
+        let of_class = class.Statics().sorted_keys()
+        for i in 0i64..of_class.len() { if !names.any({ known => known.eq(of_class.at(i)) }) { names.push(of_class.at(i)) } }
+        names.sort_by({ a, b => a.to_str().cmp(b.to_str()) })
+    }
+    for name in names {
+        let functions = class.Methods().get(name).view().to_vec()
+        if !is_kotlin { for f in class.Statics().get(name).view() { functions.push(f) } }
+        for f in functions {
+            // A static function of an object is its declaration, but that of a class only calls its companion.
+            if (f.Static() && is_kotlin && !class.Object()) || f.Owner() != class { continue }
+            found.push(m.file_function(class, f, by))
+        }
+    }
+    let properties = class.KProps().sorted_keys()
+    for i in 0i64..properties.len() {
+        let property = class.KProps().get(properties.at(i))
+        let getter = property.Getter()
+        if getter.is_nil() || getter.Owner() != class { continue }
+        let member = m.property(properties.at(i), getter.Ret(), class, by)
+        member.is_mutable = !property.Setter().is_nil()
+        member.is_abstract = getter.Abstract()
+        let (_, annotations) = m.method_annotations(class, getter, true)
+        member.annotations = annotations
+        if getter.Ext() { m.set_receiver(mut member, getter.Recv(), [], by) }
+        found.push(member)
+    }
+    found
+}
+
+priv fn Metro.file_function(mut m: Metro, class: types.ClassSymPtr, f: types.FunSymPtr, by: arena.Table<types.TypeParamSymPtr, types.Arg>) -> plugins.metro.graph.Member needs { arena.Memory } {
+    let member = m.function(f, class, by)
+    member.is_static = f.Static()
+    let (method, annotations) = m.method_annotations(class, f, false)
+    member.annotations = annotations
+    // The receiver is the first parameter of the method.
+    let first = if f.Ext() { 1u64 } else { 0 }
+    if f.Ext() { m.set_receiver(mut member, f.Recv(), m.param_annotations(method, 0), by) }
+    for i in 0..member.params.len() {
+        member.params[i].annotations = m.param_annotations(method, i + first)
+        member.params[i].has_default = f.Params().at(i.to_i64()).Default()
+    }
+    member
+}
+
+priv fn Metro.param_annotations(mut m: Metro, method: Option<library.AnnotatedMember>, i: u64) -> Vec<plugins.metro.Annotation> needs { arena.Memory } {
+    let parameters = (method ?? { return [] }).parameters
+    if i < parameters.count.to_u64() { m.of_file(parameters.view()[i]) } else { [] }
+}
+
+/// The method in the class's file, if it's there, and the annotations of the function. Those of an interface
+/// can be in the class with its default implementations, and those of a property have a method of their own.
+priv fn Metro.method_annotations(mut m: Metro, class: types.ClassSymPtr, f: types.FunSymPtr, is_property: bool) -> (Option<library.AnnotatedMember>, Vec<plugins.metro.Annotation>) needs { arena.Memory } {
+    let first: Option<library.AnnotatedMember> = .None
+    let annotations: Vec<plugins.metro.Annotation> = []
+    let name = class.Name().to_str()
+    let descriptor = types.FunDesc(f)
+    let of_property = "${f.JVM().to_str()}$$annotations"
+    for found in [m.class_file(name), m.class_file("$name$$DefaultImpls")] {
+        let file = found ?? { continue }
+        for method in file.methods.view() {
+            let is_function = method.name.view() == f.JVM().view() && method.descriptor.view() == descriptor.view()
+            if is_function && first is .None { first = .Some(method) }
+            if is_function || (is_property && method.name.view() == std.bytes.of_str(of_property)) {
+                for a in m.of_file(method.annotations) { annotations.push(a.clone()) }
+            }
+        }
+    }
+    (first, annotations)
+}
+
+/// The constructor of a class that graphs call.
+struct InjectedConstructor {
+    symbol: types.FunSymPtr
+    /// Those of each parameter.
+    annotations: Vec<Vec<plugins.metro.Annotation>>
+    defaults: Vec<bool>
+    is_assisted: bool
+}
+
+/// None if the class isn't injected.
+fn Metro.injected_constructor_of(mut m: Metro, class: types.ClassSymPtr) -> Option<InjectedConstructor> needs { arena.Memory } {
+    let annotations = m.annotations_of(class)
+    let is_assisted = plugins.metro.has_role(annotations, .AssistedInject)
+    let is_injected = is_assisted || plugins.metro.has_role(annotations, .Inject) || (m.options.contributes_as_inject && annotations.any({ a => a.contributes_as_inject() }))
+    if check.isSource(class) && syntax.node(class.Decl()) is .ClassDecl(d) {
+        let .Some(c) = m.checker_of.lookup(class.h) else { return .None }
+        return m.source_constructor(c, d, is_injected, is_assisted)
+    }
+    class.Ensure()
+    let file = m.class_file(class.Name().to_str()) ?? { return .None }
+    let picked: Option<InjectedConstructor> = .None
+    for i in 0i64..class.Ctors().len() {
+        let f = class.Ctors().at(i)
+        let descriptor = types.FunDesc(f).to_str()
+        let method = constructor_method(file, descriptor) ?? { continue }
+        // Where a parameter is a value class, a constructor with a marker has the annotations.
+        let hidden = constructor_method(file, "${descriptor[..descriptor.len() - 2]}Lkotlin/jvm/internal/DefaultConstructorMarker;)V")
+        let own = m.of_file(method.annotations)
+        if hidden is .Some(marked) { for a in m.of_file(marked.annotations) { own.push(a.clone()) } }
+        let is_chosen = plugins.metro.has_role(own, .Inject) || plugins.metro.has_role(own, .AssistedInject)
+        if !is_chosen && (!is_injected || (picked is .Some(_) && class.Ctors().len() != 1)) { continue }
+        let of_params: Vec<Vec<plugins.metro.Annotation>> = []
+        let defaults: Vec<bool> = []
+        for j in 0..f.Params().len().to_u64() {
+            let of_param = m.param_annotations(.Some(method), j)
+            for a in m.param_annotations(hidden, j) { of_param.push(a.clone()) }
+            of_params.push(of_param)
+            defaults.push(f.Params().at(j.to_i64()).Default())
+        }
+        picked = .Some(InjectedConstructor { symbol: f, annotations: of_params, defaults, is_assisted: is_assisted || plugins.metro.has_role(own, .AssistedInject) })
+        if is_chosen { break }
+    }
+    picked
+}
+
+/// The constructor in a class's file.
+priv fn constructor_method(file: library.AnnotatedClass, descriptor: str) -> Option<library.AnnotatedMember> needs { arena.Memory } {
+    for method in file.methods.view() { if method.name.view() == b"<init>" && method.descriptor.view() == std.bytes.of_str(descriptor) { return .Some(method) } }
+    .None
+}
+
+priv fn Metro.source_constructor(mut m: Metro, c: check.CheckerPtr, d: syntax.ClassDeclPtr, is_injected: bool, is_assisted: bool) -> Option<InjectedConstructor> needs { arena.Memory } {
+    let class = d.Sym()
+    let primary: Option<InjectedConstructor> = .None
+    if d.HasPrimary() {
+        let own = m.of_source(c, d.CtorMods_Annotations(), class)
+        let is_own_assisted = plugins.metro.has_role(own, .AssistedInject)
+        let is_marked = is_own_assisted || plugins.metro.has_role(own, .Inject)
+        if is_injected || is_marked {
+            let annotations: Vec<Vec<plugins.metro.Annotation>> = []
+            let defaults: Vec<bool> = []
+            for i in 0i64..d.CtorParams().len() {
+                let p = d.CtorParams().at(i)
+                annotations.push(m.of_source(c, p.Modifiers_Annotations(), class))
+                defaults.push(!p.Default().is_nil())
+            }
+            primary = .Some(InjectedConstructor { symbol: class.Ctor(), annotations, defaults, is_assisted: is_assisted || is_own_assisted })
+            if is_marked { return primary }
+        }
+    }
+    // In a class that is injected because it contributes, a secondary one can be marked.
+    for i in 0i64..d.Members().len() {
+        let .SecondaryCtor(secondary) = syntax.node(d.Members().at(i)) else { continue }
+        if secondary.Sym().is_nil() { continue }
+        let own = m.of_source(c, secondary.Annotations(), class)
+        let is_own_assisted = plugins.metro.has_role(own, .AssistedInject)
+        if !is_own_assisted && !plugins.metro.has_role(own, .Inject) { continue }
+        let annotations: Vec<Vec<plugins.metro.Annotation>> = []
+        let defaults: Vec<bool> = []
+        for j in 0i64..secondary.Params().len() {
+            let p = secondary.Params().at(j)
+            annotations.push(m.of_source(c, p.Annotations(), class))
+            defaults.push(!p.Default().is_nil())
+        }
+        return .Some(InjectedConstructor { symbol: secondary.Sym(), annotations, defaults, is_assisted: is_own_assisted })
+    }
+    primary
+}
+
+/// The constructor that makes a value of a type.
+fn Metro.constructor_of(mut m: Metro, t: types.Type) -> Option<plugins.metro.graph.Constructor> needs { arena.Memory } {
+    if t.kind != .Class { return .None }
+    let .Some(constructor) = m.injected_constructor_of(t.class) else { return .None }
+    if constructor.symbol.is_nil() { return .None }
+    let by = arena.Table.new<types.TypeParamSymPtr, types.Arg>()
+    if !t.args.is_nil() {
+        let list = types.ArgsPtr.List(t.args)
+        for i in 0i64..t.class.TypeParams().len() { if i < list.len() { by.set(t.class.TypeParams().at(i), list.at(i)) } }
+    }
+    let params: Vec<plugins.metro.graph.Param> = []
+    for i in 0i64..constructor.symbol.Params().len() {
+        let p = constructor.symbol.Params().at(i)
+        let own = m.param(p.Name(), if by.len() == 0 { p.Type() } else { types.Subst_ApplyIn(by, p.Type()) }, p.Type())
+        if i.to_u64() < constructor.annotations.len() {
+            own.annotations = constructor.annotations[i.to_u64()].clone()
+            own.has_default = constructor.defaults[i.to_u64()]
+        }
+        params.push(own)
+    }
+    .Some(plugins.metro.graph.Constructor { params, is_assisted: constructor.is_assisted, is_kotlin: is_of_kotlin(t.class) })
+}
+
+/// The members of a type that are injected after its constructor ran, those of superclasses first.
+fn Metro.injections_of(mut m: Metro, t: types.Type) -> plugins.metro.graph.Injections needs { arena.Memory } {
+    let found = plugins.metro.graph.Injections {}
+    let classes: Vec<types.ClassSymPtr> = []
+    let s = if t.kind == .Class { t.class } else { types.ClassSymPtr {} }
+    while !s.is_nil() && !s.Name().is("java/lang/Object") {
+        s.Ensure()
+        classes.push(s)
+        s = s.Super()
+    }
+    for i in 0..classes.len() {
+        let class = classes[classes.len() - 1 - i]
+        let by = m.seen_params(t, class)
+        if check.isSource(class) && syntax.node(class.Decl()) is .ClassDecl(d) {
+            if m.checker_of.lookup(class.h) is .Some(c) { m.add_source_injections(c, d, by, mut found) }
+        } else {
+            m.add_file_injections(class, by, mut found)
+        }
+        if found.refused is .Some(_) { break }
+    }
+    found
+}
+
+priv fn Metro.add_source_injections(mut m: Metro, c: check.CheckerPtr, d: syntax.ClassDeclPtr, by: arena.Table<types.TypeParamSymPtr, types.Arg>, mut found: plugins.metro.graph.Injections) needs { arena.Memory } {
+    let class = d.Sym()
+    let owner_shown = class.DisplayName().to_str()
+    for i in 0i64..d.Members().len() {
+        match syntax.node(d.Members().at(i)) {
+            .PropDecl(p) => {
+                let annotations = m.of_source(c, without_accessors(p.Annotations()), class)
+                if p.Sym().is_nil() || !plugins.metro.has_role(annotations, .Inject) { continue }
+                let value = m.param(p.Name(), seen_as(p.Sym().Type(), by), p.Sym().Type())
+                value.annotations = annotations
+                let through: Option<str> = if p.Sym().Private() || p.Visibility() == syntax.Protected { .Some(metro_name(class)) } else { .None }
+                found.members.push(plugins.metro.graph.Injected { owner_shown: owner_shown.clone(), name: p.Name().to_str(), is_property: true, params: [value], through })
+            }
+            .FunDecl(f) => {
+                if f.Sym().is_nil() || !plugins.metro.has_role(m.of_source(c, without_accessors(f.Annotations()), class), .Inject) { continue }
+                let params: Vec<plugins.metro.graph.Param> = []
+                for j in 0i64..f.Sym().Params().len() {
+                    let p = f.Sym().Params().at(j)
+                    let value = m.param(p.Name(), seen_as(p.Type(), by), p.Type())
+                    value.annotations = m.of_source(c, f.Params().at(j).Annotations(), class)
+                    params.push(value)
+                }
+                found.members.push(plugins.metro.graph.Injected { owner_shown: owner_shown.clone(), name: f.Name().to_str(), is_property: false, params })
+            }
+            _ => ()
+        }
+    }
+}
+
+/// `ACC_STATIC` and `ACC_SYNTHETIC`.
+priv const NOT_INJECTED: u16 = 0x1008
+
+/// The fields of a class file with the annotation, which kotlinc writes for a property's, and then
+/// its methods.
+priv fn Metro.add_file_injections(mut m: Metro, class: types.ClassSymPtr, by: arena.Table<types.TypeParamSymPtr, types.Arg>, mut found: plugins.metro.graph.Injections) needs { arena.Memory } {
+    let file = m.class_file(class.Name().to_str()) ?? { return }
+    let owner_shown = class.DisplayName().to_str()
+    for field in file.fields.view() {
+        let annotations = m.of_file(field.annotations)
+        if (field.access & NOT_INJECTED) != 0 || !plugins.metro.has_role(annotations, .Inject) { continue }
+        let name = field.name.to_str()
+        let (t, getter, through) = match try m.injected_field(class, field) {
+            .Ok(of) => of
+            .Err(e) => {
+                found.refused = .Some(e.why.clone())
+                return
+            }
+        }
+        if getter != "" {
+            // The property has the annotations that aren't the field's, as a qualifier.
+            let of_property = "$getter$$annotations"
+            for method in file.methods.view() {
+                if method.name.view() != std.bytes.of_str(of_property) { continue }
+                for a in m.of_file(method.annotations) { annotations.push(a.clone()) }
+            }
+        }
+        let value = m.param(field.name, seen_as(t, by), t)
+        value.annotations = annotations
+        found.members.push(plugins.metro.graph.Injected { owner_shown: owner_shown.clone(), name, is_property: true, params: [value], through: if through { .Some(metro_name(class)) } else { .None } })
+    }
+    for method in file.methods.view() {
+        let name = method.name.to_str()
+        if name == "<init>" || (method.access & NOT_INJECTED) != 0 || name.ends_with("$$annotations") || !plugins.metro.has_role(m.of_file(method.annotations), .Inject) { continue }
+        let f = function_of(class, method)
+        if f.is_nil() || f.Ext() || f.Private() || f.Protected() {
+            found.refused = .Some("kc can't call $owner_shown.$name to inject it")
+            return
+        }
+        let params: Vec<plugins.metro.graph.Param> = []
+        for j in 0i64..f.Params().len() {
+            let p = f.Params().at(j)
+            let value = m.param(p.Name(), seen_as(p.Type(), by), p.Type())
+            value.annotations = m.param_annotations(.Some(method), j.to_u64())
+            params.push(value)
+        }
+        found.members.push(plugins.metro.graph.Injected { owner_shown: owner_shown.clone(), name: f.Name().to_str(), is_property: false, params })
+    }
+}
+
+/// The type of an injected field, the name of its property's getter, or no text, and whether only
+/// the class's members injector can set it.
+priv fn Metro.injected_field(m: Metro, class: types.ClassSymPtr, field: library.AnnotatedMember) -> (types.Type, str, bool) needs { arena.Memory } fails { plugins.metro.Unwritten } {
+    let name = field.name
+    let site = "${class.DisplayName().to_str()}.${name.to_str()}"
+    let property = class.KProps().get(name)
+    if !property.is_nil() && !property.Getter().is_nil() {
+        let setter = property.Setter()
+        if setter.is_nil() { fail plugins.metro.Unwritten { why: "kc can't inject $site, whose setter it can't call" } }
+        let is_hidden = setter.Protected() || setter.Private()
+        if is_hidden && m.injector_type(class, name).kind == .Invalid { fail plugins.metro.Unwritten { why: "kc can't inject $site without a public members injector" } }
+        return (property.Getter().Ret(), property.Getter().JVM().to_str(), is_hidden)
+    }
+    let is_private = (field.access & 2) != 0
+    for i in 0i64..class.Props().len() { if !is_private && class.Props().at(i).Name().eq(name) { return (class.Props().at(i).Type(), "", false) } }
+    // A private property isn't in the class path, but its injector is.
+    let t = m.injector_type(class, name)
+    if t.kind == .Invalid { fail plugins.metro.Unwritten { why: "kc can't inject $site, a field it can't set" } }
+    (t, types.GetterName(name).to_str(), true)
+}
+
+/// What the class's members injector takes for a field. Invalid if there is none.
+priv fn Metro.injector_type(m: Metro, class: types.ClassSymPtr, field: arena.Bytes) -> types.Type needs { arena.Memory } {
+    let companion = m.u.class_of(arena.Bytes.of("${class.Name().to_str()}$$${plugins.metro.INJECTOR}$$Companion"))
+    if companion.is_nil() { return types.Type {} }
+    companion.Ensure()
+    let functions = companion.Methods().get(arena.Bytes.of("inject${plugins.metro.capitalized(field.to_str())}"))
+    for i in 0i64..functions.len() {
+        let f = functions.at(i)
+        if !f.Private() && f.Params().len() == 2 && f.Params().at(0).Type_class() == class { return f.Params().at(1).Type() }
+    }
+    types.Type {}
+}
+
+/// The function of a class that is a method of its file, or nil.
+priv fn function_of(class: types.ClassSymPtr, method: library.AnnotatedMember) -> types.FunSymPtr needs { arena.Memory } {
+    let found = types.FunSymPtr {}
+    let walk = class.Methods().walk()
+    while walk.next() is .Some((_, value)) {
+        for f in value.view() {
+            if f.Owner() == class && f.JVM().view() == method.name.view() && types.FunDesc(f).view() == method.descriptor.view() { found = f }
+        }
+    }
+    found
+}
+
+/// Whether the class or a superclass has members that are injected.
+fn Metro.has_injected_members(mut m: Metro, class: types.ClassSymPtr) -> bool needs { arena.Memory } {
+    let s = class
+    while !s.is_nil() && !s.Name().is("java/lang/Object") {
+        if m.injects_members(s) { return true }
+        s.Ensure()
+        s = s.Super()
+    }
+    false
+}

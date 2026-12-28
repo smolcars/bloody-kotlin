@@ -1,0 +1,234 @@
+/// A list in memory that lives until the compile ends.
+namespace arena
+
+/// Elements in a row. `at` is the address of the first one, and 0 for no list, which reads as an empty one.
+///
+/// Copies and parts share the elements. As long as there is `room`, `push` puts the new element behind those of all of
+/// them, so only one of them may grow. `clipped` gives one that moves before it grows.
+@repr(C)
+@derive(Copy)
+pub struct Row<T> { at: u64 = 0, count: u32 = 0, room: u32 = 0 }
+
+/// The elements at an address that is not on the heap of a thread, such as a constant.
+@inline(always)
+pub fn Row.lit<T>(at: u64, count: u32) -> Row<T> { Row<T> { at: at, count: count, room: count } }
+
+@inline(always)
+pub fn Row.is_nil<T>(r: Row<T>) -> bool { r.at == 0 }
+
+@inline(always)
+pub fn Row.len<T>(r: Row<T>) -> i64 { r.count.to_i64() }
+
+/// The address of the first element.
+///
+/// The mask changes nothing, but it tells LLVM that `base() + address` is not 0. Without it the null
+/// check in `MutPtr.read` stays in every loop, which costs more than the mask in front of the loop.
+@inline(always)
+pub fn Row.start<T>(r: Row<T>) -> u64 { r.at & 0xf_ffff_ffff }
+
+/// The address of an element.
+@inline(always)
+@overflow(wrap)
+pub fn Row.addr<T>(r: Row<T>, i: i64) -> u64 needs { Memory } {
+    if !rt.CHECK { return r.start() + i.to_u32().to_u64() * std.mem.size_of<T>() }
+    if i.to_u64() >= r.count.to_u64() { rt.panic_index(i, r.count.to_i64()) }
+    r.start() + i.to_u64() * std.mem.size_of<T>()
+}
+
+@inline(always)
+pub fn Row.at<T: std.Copy>(r: Row<T>, i: i64) -> T needs { Memory } { rt.load<T>(r.addr(i)) }
+
+@inline(always)
+pub fn Row.set<T: std.Copy>(r: Row<T>, i: i64, move value: T) needs { Memory } { rt.store<T>(r.addr(i), move value) }
+
+/// The elements, until the next change.
+@inline(always)
+pub fn Row.view<T: std.Copy>(r: Row<T>) -> [T] needs { Memory } { rt.view_at<T>(r.start(), r.count.to_u64()) }
+
+/// `view` for bytes.
+@inline(always)
+pub fn Row.raw(r: Row<u8>) -> [u8] needs { Memory } { rt.bytes(r.start(), r.count.to_u64()) }
+
+/// A part, which shares the elements and what comes behind them.
+@inline(always)
+@overflow(wrap)
+pub fn Row.sub<T>(r: Row<T>, from: i64, to: i64) -> Row<T> needs { Memory } {
+    if rt.CHECK && (to.to_u64() > r.room.to_u64() || from.to_u64() > to.to_u64()) { rt.panic_slice(from, to, r.room.to_i64()) }
+    Row<T> { at: r.at + from.to_u64() * std.mem.size_of<T>(), count: (to - from).to_u32(), room: r.room - from.to_u32() }
+}
+
+@inline(always)
+pub fn Row.from<T>(r: Row<T>, i: i64) -> Row<T> needs { Memory } {
+    if rt.CHECK && i.to_u64() > r.count.to_u64() { rt.panic_slice(i, r.count.to_i64(), r.room.to_i64()) }
+    r.sub(i, r.count.to_i64())
+}
+
+/// A part that moves before it grows.
+@overflow(wrap)
+pub fn Row.clipped_part<T>(r: Row<T>, from: i64, to: i64) -> Row<T> needs { Memory } {
+    let part = r.sub(from, to)
+    Row<T> { at: part.at, count: part.count, room: part.count }
+}
+
+pub fn Row.first<T>(r: Row<T>, count: i64) -> Row<T> needs { Memory } { r.clipped_part(0, count) }
+pub fn Row.clipped<T>(r: Row<T>) -> Row<T> { Row<T> { at: r.at, count: r.count, room: r.count } }
+
+/// Removes the elements from a place on.
+pub fn Row.truncate<T>(mut r: Row<T>, count: i64) { if count < r.len() { r.count = count.to_u32() } }
+
+/// A list of zeros.
+@inline(always)
+pub fn Row.zeros<T>(count: i64) -> Row<T> needs { Memory } {
+    let r = Row.with_room<T>(count)
+    r.count = r.room
+    r
+}
+
+/// An empty list with room for some elements.
+@inline(always)
+@overflow(wrap)
+pub fn Row.with_room<T>(room: i64) -> Row<T> needs { Memory } {
+    if room.to_u64() > 0xffff_ffff { rt.panic_make() }
+    Row<T> { at: rt.alloc(room.to_u64() * std.mem.size_of<T>()).to_u64() * 8, count: 0, room: room.to_u32() }
+}
+
+/// A list of its own with these elements.
+@overflow(wrap)
+pub fn Row.of<T: std.Copy>(values: [T]) -> Row<T> needs { Memory } {
+    let r = Row.zeros<T>(values.len().to_i64())
+    r.fill(values)
+    r
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn Row.fill<T: std.Copy>(r: Row<T>, values: [T]) needs { Memory } {
+    for i in 0..values.len() {
+        let value: T = values[i]
+        rt.store<T>(r.start() + i * std.mem.size_of<T>(), move value)
+    }
+}
+
+/// The same in memory that is there already.
+pub fn Row.at_handle<T: std.Copy>(h: u32, values: [T]) -> Row<T> needs { Memory } {
+    let r = Row.lit<T>(rt.addr(h), values.len().to_u32())
+    r.fill(values)
+    r
+}
+
+/// The elements of all parts, or no list without any.
+pub fn Row.joined<T: std.Copy>(parts: [Row<T>]) -> Row<T> needs { Memory } {
+    let count = 0i64
+    for part in parts { count += part.len() }
+    if count == 0 { return Row {} }
+    let all = Row.with_room<T>(count)
+    for part in parts { all.push_all(part) }
+    all
+}
+
+/// The same value in every place.
+pub fn Row.filled<T: std.Copy>(count: i64, value: T) -> Row<T> needs { Memory } {
+    let all = Row.with_room<T>(count)
+    for _ in 0i64..count { all.push(value.clone()) }
+    all
+}
+
+/// A list of its own, or none.
+pub fn Row.duplicate<T: std.Copy>(r: Row<T>) -> Row<T> needs { Memory } {
+    if r.is_nil() { return Row<T> {} }
+    Row.with_room<T>(0).with_all(r)
+}
+
+/// Adds an element.
+@inline(always)
+@overflow(wrap)
+pub fn Row.push<T: std.Copy>(mut r: Row<T>, move value: T) needs { Memory } {
+    if r.count == r.room { r = r.moved(1) }
+    rt.store<T>(r.start() + r.count.to_u64() * std.mem.size_of<T>(), move value)
+    r.count += 1
+}
+
+/// Adds the elements of another list, or of a part of this one.
+@overflow(wrap)
+pub fn Row.push_all<T: std.Copy>(mut r: Row<T>, other: Row<T>) needs { Memory } {
+    if other.count == 0 { return }
+    if other.count > r.room - r.count { r = r.moved(other.count) }
+    rt.copy_mem(r.start() + r.count.to_u64() * std.mem.size_of<T>(), other.start(), other.count.to_u64() * std.mem.size_of<T>())
+    r.count += other.count
+}
+
+/// Adds some values.
+@inline(always)
+@overflow(wrap)
+pub fn Row.append<T: std.Copy>(mut r: Row<T>, values: [T]) needs { Memory } {
+    if values.is_empty() { return }
+    if values.len() > 0xffff_ffff - r.count.to_u64() { rt.panic_make() }
+    if values.len() > (r.room - r.count).to_u64() { r = r.moved(values.len().to_u32()) }
+    // The values can be a part of this list.
+    let size = std.mem.size_of<T>()
+    rt.copy_mem(r.start() + r.count.to_u64() * size, rt.address_of<T>(values) - rt.base(), values.len() * size)
+    r.count += values.len().to_u32()
+}
+
+/// This list with one more element. The old one may share its elements.
+@inline(always)
+pub fn Row.with<T: std.Copy>(r: Row<T>, move value: T) -> Row<T> needs { Memory } {
+    let longer = r
+    longer.push(move value)
+    longer
+}
+
+pub fn Row.with_all<T: std.Copy>(r: Row<T>, other: Row<T>) -> Row<T> needs { Memory } {
+    let longer = r
+    longer.push_all(other)
+    longer
+}
+
+pub fn Row.with_values<T: std.Copy>(r: Row<T>, values: [T]) -> Row<T> needs { Memory } {
+    let longer = r
+    longer.append(values)
+    longer
+}
+
+/// Writes over the first elements, and returns how many. The lists may overlap.
+@overflow(wrap)
+pub fn Row.copy_from<T: std.Copy>(r: Row<T>, other: Row<T>) -> i64 needs { Memory } {
+    let count = std.num.min(r.count, other.count)
+    rt.copy_mem(r.start(), other.start(), count.to_u64() * std.mem.size_of<T>())
+    count.to_i64()
+}
+
+/// Replaces the elements by zeros.
+@overflow(wrap)
+pub fn Row.clear<T: std.Copy>(r: Row<T>) needs { Memory } { rt.zero_mem(r.start(), r.count.to_u64() * std.mem.size_of<T>()) }
+
+/// The elements in a new place, with room for `more` of them.
+@inline(always)
+priv fn Row.moved<T: std.Copy>(r: Row<T>, more: u32) -> Row<T> needs { Memory } {
+    let new = moved_bytes(Row<u8> { at: r.at, count: r.count, room: r.room }, more, std.mem.size_of<T>())
+    Row<T> { at: new.at, count: new.count, room: new.room }
+}
+
+/// Small lists get twice the room, and large ones a quarter more. The size is rounded up to a multiple of 8, so a list
+/// of handles starts with room for two.
+///
+/// This is always a new place, even where the old one could grow: a copy may still be in use.
+@inline(never)
+@overflow(wrap)
+priv fn moved_bytes(r: Row<u8>, more: u32, size: u64) -> Row<u8> needs { Memory } {
+    let need = r.count.to_u64() + more.to_u64()
+    let old = r.room.to_u64()
+    let room = old * 2
+    if need > room {
+        room = need
+    } else if old >= 256 {
+        room = old
+        while room < need { room += (room + 768) >> 2 }
+    }
+    room = if size == 0 { need } else { ((room * size + 7) & ~7u64) / size }
+    if need > 0xffff_ffff { rt.panic(Bytes.of("runtime error: growslice: len out of range")) }
+    if room > 0xffff_ffff { room = 0xffff_ffff }
+    let at = rt.alloc(room * size).to_u64() * 8
+    rt.copy_mem(at, r.start(), r.count.to_u64() * size)
+    Row<u8> { at: at, count: r.count, room: room.to_u32() }
+}

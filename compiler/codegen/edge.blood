@@ -4,22 +4,38 @@
 namespace codegen
 
 /// A text that lives until the compile ends.
-fn lasting_text(text: [u8]) -> rt.Str needs { arena.Memory } { rt.Str.copy_bytes(text) }
+fn lasting_text(text: [u8]) -> arena.Bytes needs { arena.Memory } { arena.Bytes.of(text) }
 
 /// Type arguments that take the place of type parameters.
 @derive(Copy)
-struct Substitution { known: rt.Map<types.TypeParamSymPtr, types.Arg> = rt.Map<types.TypeParamSymPtr, types.Arg> {} }
+struct Substitution { known: arena.Table<types.TypeParamSymPtr, types.Arg> = arena.Table<types.TypeParamSymPtr, types.Arg> {} }
 
 fn Substitution.of(params: [types.TypeParamSymPtr], args: [types.Arg]) -> Substitution needs { arena.Memory } {
-    let known = rt.Map.make<types.TypeParamSymPtr, types.Arg>(params.len().to_i64())
+    let known = arena.Table.with_room<types.TypeParamSymPtr, types.Arg>(params.len().to_i64())
     for i in 0..params.len() { known.set(params[i], args[i]) }
     Substitution { known: known }
 }
+
+/// Those of a type for its class's parameters.
+fn Substitution.in_type(t: types.Type) -> Substitution needs { arena.Memory } {
+    if t.class.is_nil() { Substitution {} } else { Substitution.of_first(t.class.TypeParams().view(), arguments(t)) }
+}
+
+/// Those for the first type parameters, as many as there are.
+fn Substitution.of_first(params: [types.TypeParamSymPtr], args: [types.Arg]) -> Substitution needs { arena.Memory } {
+    let count = std.num.min(params.len(), args.len())
+    Substitution.of(params[0..count], args[0..count])
+}
+
+fn Substitution.is_empty(s: Substitution) -> bool needs { arena.Memory } { s.known.len() == 0 }
 
 /// A type with the arguments, as a declaration's result.
 fn Substitution.apply(s: Substitution, t: types.Type) -> types.Type needs { arena.Memory } {
     if s.known.len() == 0 { t } else { types.Subst_Apply(s.known, t) }
 }
+
+/// A type with the arguments, as a parameter's.
+fn Substitution.apply_in(s: Substitution, t: types.Type) -> types.Type needs { arena.Memory } { types.Subst_ApplyIn(s.known, t) }
 
 /// A type with the arguments, which aren't approximated: `Array2D<out Number>`
 /// is `Array<Array<out Number>>`.
@@ -28,26 +44,498 @@ fn Substitution.exactly(s: Substitution, t: types.Type) -> types.Type needs { ar
 }
 
 /// The arguments of a type, if it has some.
-fn arguments(t: types.Type) -> [types.Arg] needs { arena.Memory } { (if t.A.is_nil() { rt.Slice<types.Arg> {} } else { t.A.List() }).view() }
+fn arguments(t: types.Type) -> [types.Arg] needs { arena.Memory } { (if t.args.is_nil() { arena.Row<types.Arg> {} } else { t.args.List() }).view() }
 
 /// The type of an expression, or none for a statement.
 fn type_of_node(node: syntax.Node) -> Option<types.Type> needs { arena.Memory } { if syntax.node(node).is_expression() { .Some(syntax.node(node).Type()) } else { .None } }
+
+/// The type of an expression.
+fn type_of(x: syntax.Node) -> types.Type needs { arena.Memory } { syntax.node(x).Type() }
+
+fn descriptor_of(t: types.Type) -> arena.Bytes needs { arena.Memory } { desc(t) }
+
+/// The text of a constant expression, as a template shows it.
+fn constant_text(x: syntax.Node) -> Option<arena.Bytes> needs { arena.Memory } {
+    if syntax.node(x) is .NullLit(_) { return .Some(arena.text("null")) }
+    let k = kind_of(type_of(x))
+    let value = constant_of(x) ?? { return .None }
+    if k.is_unsigned() { .None } else { value.shown(k) }
+}
+
+/// The constant that a symbol or a class file has, to compute with. Symbols can outlive a compile, so that their texts aren't `Bytes`.
+pub fn known_constant(value: Option<classfile.Constant>) -> Option<constants.Constant> needs { arena.Memory } {
+    match value {
+        .Some(.Whole(n)) => .Some(.Whole(n))
+        .Some(.Float(x)) => .Some(.Float(x))
+        .Some(.Double(x)) => .Some(.Double(x))
+        .Some(.Text(text)) => .Some(.Text(text))
+        .None => .None
+    }
+}
+
+/// What constants have to know about a type.
+fn kind_of(t: types.Type) -> constants.Kind needs { arena.Memory } {
+    match t.kind {
+        .Bool => .Boolean
+        .Char => .Char
+        .Byte => .Byte
+        .Short => .Short
+        .Int => .Int
+        .Long => .Long
+        .Float => .Float
+        .Double => .Double
+        .String => .Text
+        .Any => .Any
+        .Class => {
+            if t.is_nullable || t.class.is_nil() { return .Other }
+            let name = t.class.Name().view()
+            if name == b"kotlin/UByte" {
+                .UByte
+            } else if name == b"kotlin/UShort" {
+                .UShort
+            } else if name == b"kotlin/UInt" {
+                .UInt
+            } else if name == b"kotlin/ULong" {
+                .ULong
+            } else {
+                .Other
+            }
+        }
+        _ => .Other
+    }
+}
+
+/// Notes that a local or parameter holds a value that is never null.
+pub fn GenPtr.markNonNull(g: codegen.GenPtr, v: types.VarSymPtr) needs { arena.Memory } {
+    if g.nonNull().is_nil() { g.set_nonNull(arena.Table.new<types.VarSymPtr, bool>()) }
+    g.nonNull().set(v, true)
+}
+
+/// Whether an expression is the argument that is passed to Java.
+fn GenPtr.is_java_argument(g: codegen.GenPtr, x: syntax.Node) -> bool needs { arena.Memory } { x == g.javaArg() }
 
 /// Whether a member is marked as one that the source doesn't have.
 fn is_synthetic(member: classfile.MemberRef) -> bool needs { arena.Memory } { member.Access() & 0x1000 != 0 }
 
 /// The files of the program's functions and accessors in files and classes.
-pub fn function_files(files: rt.Slice<syntax.FilePtr>) -> rt.Map<syntax.FunDeclPtr, syntax.FilePtr> needs { arena.Memory } {
-    let found = rt.Map.make<syntax.FunDeclPtr, syntax.FilePtr>(0)
+pub fn function_files(files: arena.Row<syntax.FilePtr>) -> arena.Table<syntax.FunDeclPtr, syntax.FilePtr> needs { arena.Memory } {
+    let found = arena.Table.new<syntax.FunDeclPtr, syntax.FilePtr>()
     for (d, file) in declared_functions(files.view()) { found.set(d, file) }
     found
 }
 
 /// Names the program's lambdas, and adds the files of local functions.
-pub fn OptionsPtr.name_lambdas(o: codegen.OptionsPtr, files: rt.Slice<syntax.FilePtr>) needs { arena.Memory } {
+pub fn OptionsPtr.name_lambdas(o: codegen.OptionsPtr, files: arena.Row<syntax.FilePtr>) needs { arena.Memory } {
     let found = LambdaNames.of(files.view())
-    let names = rt.Map.make<syntax.LambdaPtr, codegen.LambdaInfo>(found.names.len().to_i64())
+    let names = arena.Table.with_room<syntax.LambdaPtr, codegen.LambdaInfo>(found.names.len().to_i64())
     for (lambda, name, file) in found.names { names.set(lambda, codegen.LambdaInfo { name: lasting_text(name), file: file }) }
     for (d, file) in found.functions { o.Inlines().set(d, file) }
     o.set_Lambdas(names)
+}
+
+/// Reports a bug of the compiler.
+fn no_implicit_value() needs { arena.Memory } {
+    rt.panic(arena.text("kc: a reference's context argument that isn't an implicit value"))
+}
+
+fn no_owner_of_type_param() needs { arena.Memory } { rt.panic(arena.text("codegen: a type parameter without a class or function")) }
+
+/// A class for the file that codegen is at.
+fn GenPtr.new_class(g: codegen.GenPtr, access: u16, name: [u8]) -> classfile.ClassPtr needs { arena.Memory } {
+    let c = g.newClass(access, lasting_text(name), arena.text("java/lang/Object"))
+    c.set_SourceFile(lasting_text(after_last(g.file().Path().view(), '/')))
+    c
+}
+
+/// A generator for a class of the file whose code has no lines in the source.
+fn GenPtr.generator_for(g: codegen.GenPtr, c: classfile.ClassPtr) -> codegen.GenPtr needs { arena.Memory } {
+    codegen.GenPtr.new_(codegen.Gen { file: g.file(), shared: g.shared(), noLines: 1, cls: c })
+}
+
+/// Starts a class with these interfaces.
+fn GenPtr.start_class(g: codegen.GenPtr, access: u16, name: [u8], interfaces: [[u8]]) -> classfile.ClassPtr needs { arena.Memory } {
+    let c = g.new_class(access, name)
+    c.set_Interfaces(arena.Row.of<arena.Bytes>([lasting_text(interface) for interface in interfaces]))
+    g.set_cls(c)
+    c
+}
+
+fn GenPtr.add_field(g: codegen.GenPtr, access: u16, name: [u8], descriptor: [u8]) needs { arena.Memory } {
+    g.cls().AddField(access, lasting_text(name), lasting_text(descriptor))
+}
+
+/// Adds a finished class to those of the file, behind the ones that the source has.
+fn GenPtr.add_class(g: codegen.GenPtr, c: classfile.ClassPtr) needs { arena.Memory } {
+    g.shared().classes().set(c.Name(), c)
+    g.shared().set_later(g.shared().later().with(c.Name()))
+}
+
+/// Forgets the loops and `try` blocks of the method before, and names the methods of the lambdas in the new one.
+fn GenPtr.leave_blocks(g: codegen.GenPtr, lambda_prefix: [u8]) needs { arena.Memory } {
+    g.set_prefix(lasting_text(lambda_prefix))
+    g.set_loops(arena.Row<codegen.LoopLabels> {})
+    g.set_tries(arena.Row<codegen.TryCtxPtr> {})
+}
+
+/// Writes properties like those of a file. `field_class` gives the class for the field of one.
+fn GenPtr.write_properties(g: codegen.GenPtr, c: classfile.ClassPtr, properties: [syntax.PropDeclPtr], access: u16, field_class: types.VarSymPtr -> classfile.ClassPtr) needs { arena.Memory } {
+    let _ = g.topProps(c, arena.Row.of<syntax.PropDeclPtr>(properties), access, field_class)
+}
+
+/// Asks for an accessor of a private property's field, 1 to read it or 2 to write it.
+fn GenPtr.request_accessor(g: codegen.GenPtr, p: types.VarSymPtr, use: u8) needs { arena.Memory } {
+    let requested = g.shared().access()
+    requested.set(p, requested.get(p) | use)
+}
+
+/// Whether a class with this name is an interface of the program.
+fn GenPtr.is_program_interface(g: codegen.GenPtr, class: arena.Bytes) -> bool needs { arena.Memory } {
+    let d = g.shared().opts_Program().get(class)
+    !d.is_nil() && !d.Sym().is_nil() && d.Sym().Interface()
+}
+
+/// Pushes a private static field of another class with its accessor, which the class gets.
+fn GenPtr.get_with_accessor(g: codegen.GenPtr, class: arena.Bytes, name: [u8], descriptor: [u8]) needs { arena.Memory } {
+    let field = codegen.PrivateMethod { class: class, name: lasting_text(name), desc: lasting_text(descriptor), static: true, field: 178 }
+    g.shared().methods().set(field, true)
+    g.call_static(class.view(), field.accessor().view(), field.fieldAccessorDesc().view())
+}
+
+/// The text of an annotation's argument, empty if it isn't a string literal.
+fn argument_text(a: syntax.Annotation, name: [u8]) -> arena.Bytes needs { arena.Memory } {
+    syntax.AnnotationPtr.new_(a).Str(lasting_text(name)).0
+}
+
+fn method_descriptor(params: [types.VarSymPtr], result: types.Type) -> arena.Bytes needs { arena.Memory } {
+    methodDesc(arena.Row.of<types.VarSymPtr>(params), result)
+}
+
+/// The descriptor of the method for calls that omit arguments of one with a descriptor, whose last parameters are `params`.
+fn defaults_descriptor(descriptor: [u8], params: [types.VarSymPtr], marker: [u8]) -> arena.Bytes needs { arena.Memory } {
+    arena.Bytes.of(descriptor_with_masks(descriptor, params, params.len().to_i64(), marker))
+}
+
+/// The same for a function, with a descriptor that may have the receiver first.
+fn omitting_descriptor(descriptor: [u8], f: types.FunSymPtr) -> arena.Bytes needs { arena.Memory } {
+    arena.Bytes.of(descriptor_with_masks(descriptor, f.Params().view(), types.DefaultBits(f), "Ljava/lang/Object;"))
+}
+
+/// The same for a list and texts of the arena.
+pub fn defaultsDesc(descriptor: arena.Bytes, params: arena.Row<types.VarSymPtr>, n: i64, marker: arena.Bytes) -> arena.Bytes needs { arena.Memory } {
+    lasting_text(descriptor_with_masks(descriptor.view(), params.view(), n, marker.view()))
+}
+
+/// A descriptor with the boxes that parameters which can be omitted are passed in.
+fn boxed_defaults(descriptor: [u8], params: [types.VarSymPtr]) -> arena.Bytes needs { arena.Memory } {
+    types.BoxDefaults(lasting_text(descriptor), arena.Row.of<types.VarSymPtr>(params))
+}
+
+/// The descriptor that a type has as a parameter's or as a result, if kc has one for it.
+fn parameter_descriptor(t: types.Type) -> Option<arena.Bytes> needs { arena.Memory } {
+    let (descriptor, is_known) = types.ParamDesc(t)
+    if is_known { .Some(descriptor) } else { .None }
+}
+
+fn result_descriptor(t: types.Type) -> Option<arena.Bytes> needs { arena.Memory } {
+    let (descriptor, is_known) = types.Desc(t)
+    if is_known { .Some(descriptor) } else { .None }
+}
+
+fn known_descriptor(t: types.Type) -> Option<arena.Bytes> needs { arena.Memory } {
+    let (descriptor, is_known) = types.Desc(t)
+    if is_known { .Some(descriptor) } else { .None }
+}
+
+fn descriptor_of_member(params: [types.VarSymPtr], result: types.Type) -> Option<arena.Bytes> needs { arena.Memory } {
+    let (descriptor, is_known) = types.MethodDesc(arena.Row.of<types.VarSymPtr>(params), result)
+    if is_known { .Some(descriptor) } else { .None }
+}
+
+/// The declaration of a function that the source declares with `fun`, or nil.
+fn function_declaration(f: types.FunSymPtr) -> syntax.FunDeclPtr needs { arena.Memory } { if syntax.node(f.Decl()) is .FunDecl(d) { d } else { syntax.FunDeclPtr {} } }
+
+/// Whether a declaration has an annotation with a name, for no other target.
+fn has_annotation(m: syntax.ModifiersPtr, name: str) -> bool needs { arena.Memory } { !m.Find(arena.Bytes {}, arena.Bytes.of(name)).is_nil() }
+
+/// A constructor of the same class with other parameters.
+fn constructor_with(f: types.FunSymPtr, params: [types.VarSymPtr]) -> types.FunSymPtr needs { arena.Memory } {
+    types.FunSymPtr.new_(types.FunSym { Name: arena.text("<init>"), Owner: f.Owner(), Params: arena.Row.of<types.VarSymPtr>(params), Decl: f.Decl() })
+}
+
+/// A class's functions without a receiver, sorted by name.
+fn functions_by_name(class: types.ClassSymPtr) -> Vec<types.FunSymPtr> needs { arena.Memory } {
+    let found: Vec<types.FunSymPtr> = []
+    for name in class.Methods().sorted_keys().view() { for f in class.Methods().get(name).view() { found.push(f) } }
+    found
+}
+
+/// The same in the order in which they came to the class.
+fn functions_of(class: types.ClassSymPtr) -> Vec<types.FunSymPtr> needs { arena.Memory } {
+    let methods = class.Methods()
+    let found: Vec<types.FunSymPtr> = []
+    let walk = methods.walk()
+    while walk.next() is .Some((_, value)) {
+        for f in value.view() { found.push(f) }
+    }
+    found
+}
+
+/// The functions and accessors of a class of the class path, sorted by name, with nils for the accessors that properties don't have.
+fn library_members(class: types.ClassSymPtr) -> Vec<types.FunSymPtr> needs { arena.Memory } {
+    let found: Vec<types.FunSymPtr> = []
+    for f in functions_by_name(class) { found.push(f) }
+    for name in class.ExtMethods().sorted_keys().view() { for f in class.ExtMethods().get(name).view() { found.push(f) } }
+    for name in class.KProps().sorted_keys().view() {
+        let p = class.KProps().get(name)
+        found.push(p.Getter())
+        found.push(p.Setter())
+    }
+    for name in class.ExtProps().sorted_keys().view() {
+        for f in class.ExtProps().get(name).view() {
+            found.push(f)
+            found.push(f.ExtSetter())
+        }
+    }
+    found
+}
+
+/// The methods in the class file of a class, by name and descriptor, with their access flags.
+fn library_methods(class: types.ClassSymPtr) -> Vec<(arena.Bytes, u16)> needs { arena.Memory } {
+    let methods = class.JVMMethods()
+    let found: Vec<(arena.Bytes, u16)> = []
+    let walk = methods.walk()
+    while walk.next() is .Some((key, value)) {
+        found.push((key, value))
+    }
+    found
+}
+
+/// The getters of its Kotlin properties.
+fn kotlin_getters(class: types.ClassSymPtr) -> Vec<types.FunSymPtr> needs { arena.Memory } {
+    let properties = class.KProps()
+    let found: Vec<types.FunSymPtr> = []
+    let walk = properties.walk()
+    while walk.next() is .Some((_, value)) {
+        found.push(value.Getter())
+    }
+    found
+}
+
+/// Whether the program declares a class.
+fn GenPtr.is_program_class(g: codegen.GenPtr, class: types.ClassSymPtr) -> bool needs { arena.Memory } { !g.shared().opts_Program().get(class.Name()).is_nil() }
+
+/// Whether the class file of a class has a method. None if it can't be read.
+fn GenPtr.library_method(g: codegen.GenPtr, class: types.ClassSymPtr, name: [u8], descriptor: [u8]) -> Option<bool> needs { arena.Memory } {
+    let classes = g.shared().opts_ClassPath()
+    if classes.is_none() { return .None }
+    .Some(classes.class(class.Name().view())?.get().declares(name, descriptor))
+}
+
+/// Calls a private method of another class through its accessor, which the class gets.
+fn GenPtr.call_with_accessor(g: codegen.GenPtr, class: [u8], name: [u8], descriptor: [u8]) needs { arena.Memory } {
+    g.shared().methods().set(codegen.PrivateMethod { class: lasting_text(class), name: lasting_text(name), desc: lasting_text(descriptor) }, true)
+    g.call_static(class, joined(["access$", name]), with_first_param(descriptor, class_descriptor(class).view()))
+}
+
+/// A function with other parameters.
+fn with_params(f: types.FunSymPtr, params: [types.VarSymPtr]) -> types.FunSymPtr needs { arena.Memory } {
+    let changed = types.FunSymPtr.new_(f.get_())
+    changed.set_Params(arena.Row.of<types.VarSymPtr>(params))
+    changed.set_Desc(arena.text(""))
+    changed
+}
+
+/// Writes the constructor for calls that omit arguments of `f`, if some of its parameters have a default value.
+fn GenPtr.constructor_defaults(g: codegen.GenPtr, f: types.FunSymPtr, m: syntax.ModifiersPtr, params: [syntax.ParamPtr]) needs { arena.Memory } {
+    let declared = arena.Row.of<syntax.ParamPtr>(params)
+    if hasDefaults(declared) { g.defaultConstructor(f, m, declared) }
+}
+
+/// Writes the method for calls that omit arguments of an older version of a function, if some of its parameters have a
+/// default value.
+fn GenPtr.version_defaults(g: codegen.GenPtr, d: syntax.FunDeclPtr, owner: types.ClassSymPtr, f: types.FunSymPtr, params: [syntax.ParamPtr]) needs { arena.Memory } {
+    let declared = arena.Row.of<syntax.ParamPtr>(params)
+    if !hasDefaults(declared) { return }
+    let version = declared_with(d, f, params)
+    version.set_Body(syntax.BlockPtr {})
+    version.set_ExprBody(syntax.Node {})
+    g.defaults(version, owner)
+    g.cls().LastMethod().Deprecate()
+}
+
+/// Gives a function other parameters.
+fn set_parameters(f: types.FunSymPtr, params: [types.VarSymPtr], contexts: [types.VarSymPtr]) needs { arena.Memory } {
+    f.set_Params(arena.Row.of<types.VarSymPtr>(params))
+    f.set_Contexts(arena.Row.of<types.VarSymPtr>(contexts))
+}
+
+/// The declaration of a function with another symbol and parameters.
+fn declared_with(d: syntax.FunDeclPtr, f: types.FunSymPtr, params: [syntax.ParamPtr]) -> syntax.FunDeclPtr needs { arena.Memory } {
+    let changed = syntax.FunDeclPtr.new_(d.get_())
+    changed.set_Sym(f)
+    changed.set_Params(arena.Row.of<syntax.ParamPtr>(params))
+    changed
+}
+
+/// The modifiers of a class's primary constructor.
+pub fn constructor_modifiers(d: syntax.ClassDeclPtr) -> syntax.ModifiersPtr needs { arena.Memory } {
+    syntax.ModifiersPtr { h: syntax.ClassDecl_CtorMods.embedded(d.h) }
+}
+
+/// The parameters of a primary constructor. `vararg` is a modifier of a property there.
+pub fn constructor_params(properties: [syntax.CtorParamPtr]) -> Vec<syntax.ParamPtr> needs { arena.Memory } {
+    let params: Vec<syntax.ParamPtr> = []
+    for p in properties {
+        let own = syntax.ParamPtr.new_(p.Param())
+        own.set_Vararg(own.Vararg() || p.Modifiers_Vararg())
+        params.push(own)
+    }
+    params
+}
+
+fn is_synthetic_function(d: syntax.FunDeclPtr) -> bool needs { arena.Memory } { codegen.synthetic(syntax.ModifiersPtr { h: d.h }) != 0 }
+
+/// The elements of an array that an expression like `arrayOf(1, 2)` makes.
+fn array_elements(x: syntax.Node) -> Option<Vec<syntax.Node>> needs { arena.Memory } {
+    let (elements, is_array) = syntax.ArrayElems(x)
+    if is_array { .Some(elements.view().to_vec()) } else { .None }
+}
+
+/// Elements with those of the arrays that `*arrayOf(1, 2)` spreads.
+fn without_spreads(elements: [syntax.Node]) -> Vec<syntax.Node> needs { arena.Memory } {
+    syntax.FlattenSpreads(arena.Row.of<syntax.Node>(elements)).view().to_vec()
+}
+
+/// Reports an annotation's argument that kc can't write.
+fn no_argument(x: syntax.Node, t: types.Type) needs { arena.Memory } {
+    let at = syntax.node(x).Pos()
+    let problem = if required_constant(x) is .None { "kc can't compute this annotation argument" } else { "unsupported annotation argument of type ${t.String().to_str()}" }
+    rt.panic(arena.Bytes.of("${at.Line}:${at.Col}: $problem"))
+}
+
+fn set_interfaces(c: classfile.ClassPtr, interfaces: [[u8]]) needs { arena.Memory } {
+    c.set_Interfaces(arena.Row.of<arena.Bytes>([lasting_text(interface) for interface in interfaces]))
+}
+
+/// The descriptor of the method that has a property's annotations.
+fn annotations_descriptor(params: [u8], is_composable: bool) -> arena.Bytes needs { arena.Memory } {
+    let descriptor = lasting(["(", params, ")V"])
+    if is_composable { types.ComposeDesc(descriptor, 1) } else { descriptor }
+}
+
+/// Writes a static method that does nothing.
+fn write_empty_method(c: classfile.ClassPtr, access: u16, name: [u8], descriptor: [u8]) needs { arena.Memory } {
+    let code = c.NewMethod(access, lasting_text(name), lasting_text(descriptor))
+    for d in jvm_parameters(descriptor) { let _ = code.AllocLocal(d) }
+    code.Op(jvm.RETURN)
+    codegen.finishCode(code)
+}
+
+/// Notes the method that has a property's annotations, for the property's metadata.
+fn GenPtr.keep_annotations_method(g: codegen.GenPtr, p: types.VarSymPtr, name: [u8], descriptor: [u8]) needs { arena.Memory } {
+    g.shared().annotated().set(p, [lasting_text(name), lasting_text(descriptor)])
+}
+
+/// Copies the annotations of a class file's method to a method that calls it, whose parameters start at `first`.
+/// shortcut: those of a member of a Java source aren't copied until the class files made of it have their values.
+fn GenPtr.copy_library_annotations(g: codegen.GenPtr, m: classfile.MemberRef, member: Member, first: u64) needs { arena.Memory } {
+    let owner = member.owner
+    let found = owner.MethodAnnotations().method_annotations(owner, member.name, member.descriptor) catch { _ => return }
+    if found.deprecated {
+        m.Deprecate()
+        if owner.KotlinName().len() == 0 {
+            // Java's, as kotlinc reads it.
+            let message: classfile.WrittenValue = .Text(arena.text("Deprecated in Java"))
+            m.annotate(annotation_of_value(arena.text("Lkotlin/Deprecated;"), "message", message), true)
+        }
+    }
+    if owner.FromKotlin() { m.throw(found.throws.view()) }
+    g.copy_annotations(.Member(m), found.visible, true)
+    g.copy_annotations(.Member(m), found.invisible, false)
+    let (visible, invisible) = (found.visible_parameters, found.invisible_parameters)
+    for i in 0..visible.count.to_u64() { g.copy_annotations(.Parameter(m, first + i), visible.view()[i], true) }
+    for i in 0..invisible.count.to_u64() { g.copy_annotations(.Parameter(m, first + i), invisible.view()[i], false) }
+}
+
+priv fn GenPtr.copy_annotations(g: codegen.GenPtr, holder: Holder, annotations: arena.Row<library.Annotation>, visible: bool) needs { arena.Memory } {
+    for a in annotations.view() {
+        let class = a.class.view()
+        if class == b"Lorg/jetbrains/annotations/NotNull;" || class == b"Lorg/jetbrains/annotations/Nullable;" || class == b"Ljava/lang/Deprecated;" { continue }
+        let is_visible = visible
+        if !visible {
+            // A Java annotation class without a `@Retention` has that of class files, which kotlinc takes for the JVM's.
+            let found = g.shared().opts_ClassPath().class(a.class.sub(1, a.class.len() - 1).view())
+            is_visible = if found is .Some(annotation) { annotation.get().annotation.retention.is_empty() } else { false }
+        }
+        holder.add(copied_annotation(a), is_visible)
+    }
+}
+
+/// The parameters of annotation classes of the class path in the order that the checker found for an instance's default values.
+@derive(Copy)
+struct KnownParams { found: arena.Table<types.ClassSymPtr, arena.Row<types.VarSymPtr>> }
+
+fn KnownParams.at_call(x: syntax.CallPtr) -> KnownParams needs { arena.Memory } { KnownParams { found: x.Elements() } }
+
+fn KnownParams.of(k: KnownParams, class: types.ClassSymPtr) -> [types.VarSymPtr] needs { arena.Memory } {
+    let (params, _) = types.Elements_Params(k.found, class)
+    params.view()
+}
+
+/// Whether kc knows all of a default value.
+fn KnownParams.has_all(k: KnownParams, v: library.Value, t: types.Type) -> bool needs { arena.Memory } { types.is_known_value(k.found, v, t) }
+
+fn GenPtr.known_params(g: codegen.GenPtr) -> KnownParams needs { arena.Memory } { KnownParams { found: g.elements() } }
+fn GenPtr.set_known_params(g: codegen.GenPtr, k: KnownParams) needs { arena.Memory } { g.set_elements(k.found) }
+
+/// The methods of a class by name and descriptor, and whether each is final.
+@derive(Copy)
+struct MethodTable { finality: arena.Table<arena.Bytes, bool> }
+
+fn MethodTable.new() -> MethodTable needs { arena.Memory } { MethodTable { finality: arena.Table.new<arena.Bytes, bool>() } }
+fn MethodTable.set(t: MethodTable, method: arena.Bytes, is_final: bool) needs { arena.Memory } { t.finality.set(method, is_final) }
+fn MethodTable.has(t: MethodTable, method: arena.Bytes) -> bool needs { arena.Memory } { t.finality.has(method) }
+fn MethodTable.is_final(t: MethodTable, method: arena.Bytes) -> bool needs { arena.Memory } { t.finality.get(method) }
+
+fn MethodTable.all(t: MethodTable) -> Vec<(arena.Bytes, bool)> needs { arena.Memory } {
+    let found: Vec<(arena.Bytes, bool)> = []
+    let walk = t.finality.walk()
+    while walk.next() is .Some((key, value)) {
+        found.push((key, value))
+    }
+    found
+}
+
+/// The methods of a class that the compile's cache has.
+fn CachePtr.known_methods(cache: codegen.CachePtr, class: types.ClassSymPtr) -> Option<MethodTable> needs { arena.Memory } {
+    let .Some(finality) = parallel.cache(Cache_methods, cache.h).Load(class) else { return .None }
+    .Some(MethodTable { finality: finality })
+}
+
+fn CachePtr.keep_methods(cache: codegen.CachePtr, class: types.ClassSymPtr, methods: MethodTable) needs { arena.Memory } {
+    parallel.cache(Cache_methods, cache.h).Store(class, methods.finality)
+}
+
+fn has_text(texts: arena.Row<arena.Bytes>, text: arena.Bytes) -> bool needs { arena.Memory } {
+    for t in texts.view() { if t.view() == text.view() { return true } }
+    false
+}
+
+/// A member of a collection type, which only its JVM name is asked of.
+fn collection_member(name: [u8], params: [types.VarSymPtr], result: types.Type) -> types.FunSymPtr needs { arena.Memory } {
+    types.FunSymPtr.new_(types.FunSym { Name: lasting_text(name), Owner: codegen.collMember, Params: arena.Row.of<types.VarSymPtr>(params), Ret: result })
+}
+
+/// Parameters of type `Any?`.
+fn erased_params(count: u64) -> Vec<types.VarSymPtr> needs { arena.Memory } {
+    [types.VarSymPtr.new_(types.VarSym { Type: types.Type.Nullable(types.AnyType) }) for _ in 0..count]
+}
+
+/// The class that a descriptor names, as instructions take it: a name, or the descriptor of an array.
+pub fn className(descriptor: arena.Bytes) -> arena.Bytes needs { arena.Memory } { arena.Bytes.lasting(class_in(descriptor.view())) }
+
+/// Gives a class file its class's generic signature.
+fn sign_class(file: classfile.ClassPtr, class: types.ClassSymPtr, super: [u8]) needs { arena.Memory } {
+    let signature = class_signature(class, super, [name for name in file.Interfaces().view()]) ?? { return }
+    file.set_Signature(lasting_text(signature))
 }

@@ -1,0 +1,520 @@
+/// Makes the symbols of Kotlin's classes from their metadata and class files.
+namespace check
+
+/// A class whose symbol is being filled in.
+struct KotlinClassLoad {
+    /// How its members are read.
+    load: KotlinLoad
+    symbol: types.ClassSymPtr
+    file: library.JavaClass
+    class: library.KotlinClass
+}
+
+/// Says that a class is a value class, whose values are held unboxed, before anyone sees it. False for one that kotlinc can't
+/// see: its metadata says that it's a class of Kotlin's, but has neither its data nor a version, as a Java class with
+/// `@Metadata(k = 1)` has it.
+fn ClassTablePtr.read_value(t: check.ClassTablePtr, symbol: types.ClassSymPtr) -> bool needs { arena.Memory } {
+    let name = symbol.Name().view()
+    if library.is_from_java(name) { return true }
+    let found = t.cp().class(name) ?? { return true }
+    let data = (found.get().kotlin ?? { return true }).get()
+    if data.kind_written && data.kind == 1 && data.data.len() == 0 && data.version.len() == 0 { return false }
+    if data.class() is .Some(class) { t.read_underlying(symbol, class.get()) }
+    true
+}
+
+/// Gives a value class the type of its value, which can be a value class too: Compose's Color holds a ULong.
+fn ClassTablePtr.read_underlying(t: check.ClassTablePtr, symbol: types.ClassSymPtr, class: library.KotlinClass) needs { arena.Memory } {
+    if !class.class.has(metadata.CLASS_VALUE) || symbol.Value() { return }
+    let l = KotlinLoad { owner: symbol, ..t.reading(class.declared) }
+    let typ = class.underlying() ?? {
+        // One that isn't inlined, compiled with FullValueClasses, is an ordinary class.
+        if class.class.underlying_property.is_empty() { symbol.set_FullValue(true) }
+        return
+    }
+    // The type can name the class's type parameters, so these are made here, and the class keeps them when it's loaded. A bound
+    // that names the class itself would load it again, and isn't what the type is erased to: that's the first one.
+    let (parameters, scope) = (arena.Row<types.TypeParamSymPtr> {}, TypeScope {})
+    if !class.class.type_params.is_empty() && symbol.TypeParams().is_nil() {
+        parameters = l.new_type_params(class.class.type_params, .Class(symbol))
+        scope = scope.with(class.declared, class.class.type_params, parameters)
+        let _ = l.read_bounds(class.class.type_params, parameters, scope, class.name().view())
+    }
+    let made = l.typ(.Some(typ), scope) ?? { return }
+    if made.kind == .Invalid { return }
+    symbol.set_Value(true)
+    symbol.set_Underlying(underlying_property(symbol, class, made))
+    if !parameters.is_nil() { symbol.set_TypeParams(parameters) }
+}
+
+priv fn underlying_property(symbol: types.ClassSymPtr, class: library.KotlinClass, typ: types.Type) -> types.VarSymPtr needs { arena.Memory } {
+    let name = class.declared.text(class.class.underlying_property)
+    types.VarSymPtr.new_(types.VarSym { Name: name, Type: typ, Kind: .Prop, Owner: symbol, Resolved: true, Final: true })
+}
+
+/// Fills in a class from its metadata.
+fn ClassTablePtr.load_kotlin_class(t: check.ClassTablePtr, symbol: types.ClassSymPtr, file: library.JavaClass, class: library.KotlinClass) needs { arena.Memory } {
+    let start = rt.clock.now()
+    let load = KotlinLoad { owner: symbol, class: symbol.Name(), is_friend: t.friend(symbol.Name()), ..t.reading(class.declared) }
+    let l = KotlinClassLoad { load: load, symbol: symbol, file: file, class: class }
+    l.read_modifiers()
+    let has_bounds = l.read_type_params()
+    l.read_supertypes(has_bounds)
+    for a in class.declared.aliases(class.class.aliases) { l.read_alias(a) }
+    symbol.set_Methods(arena.Table.new<arena.Bytes, arena.Row<types.FunSymPtr>>())
+    symbol.set_Statics(arena.Table.new<arena.Bytes, arena.Row<types.FunSymPtr>>())
+    symbol.set_Fields(arena.Table.new<arena.Bytes, types.VarSymPtr>())
+    symbol.set_KProps(arena.Table.new<arena.Bytes, types.KPropPtr>())
+    if class.kind() == .Enum { l.read_entries() }
+    l.read_static_fields()
+    // Its members would name type parameters that kc doesn't support.
+    if symbol.TypeParams().is_nil() && !class.class.type_params.is_empty() { return }
+    l.read_methods()
+    for f in class.functions() { l.read_function(f) }
+    for p in class.properties() { l.read_property(p) }
+    if class.kind() == .Annotation { l.read_annotation_params() }
+    if class.kind() == .Class { for k in class.constructors() { l.read_constructor(k) } }
+    if symbol.Data() { l.annotate_components() }
+    overrideBoxes(symbol)
+    if t.tableShared().serialization() && class.kind() == .Class { l.load.table.libSerial(symbol, class, l.load) }
+    t.timed(start, (class.functions().len() + class.properties().len() + class.constructors().len()).to_i64())
+}
+
+priv fn KotlinClassLoad.read_modifiers(l: KotlinClassLoad) needs { arena.Memory } {
+    let (t, symbol, file, class) = (l.load.table, l.symbol, l.file, l.class.class)
+    let d = l.load.declared
+    let kind = l.class.kind()
+    let modality = metadata.Modality.of(class.flags)
+    symbol.set_KotlinName(l.class.name())
+    symbol.set_Deprecated(l.load.with_requirements(symbol.Deprecated(), class.requirements))
+    symbol.set_Interface(file.has(library.INTERFACE))
+    symbol.set_Fun(symbol.Interface() && class.has(metadata.CLASS_FUN))
+    symbol.set_RestrictsSuspension(file.invisible.has(b"Lkotlin/coroutines/RestrictsSuspension;"))
+    symbol.set_JVMDefault(symbol.Interface() && class.jvm_flags & metadata.JVM_DEFAULT_METHODS != 0)
+    symbol.set_JVMCompat(symbol.JVMDefault() && class.jvm_flags & metadata.JVM_DEFAULT_IMPLS != 0)
+    t.read_underlying(symbol, l.class)
+    if modality == .Sealed {
+        // A `when` over it is exhaustive if it covers these.
+        symbol.set_Sealed(true)
+        for name in d.names(class.sealed_subclasses) {
+            let subclass = t.class(jvm_name(name))
+            if !subclass.is_nil() { symbol.set_Subclasses(symbol.Subclasses().with(subclass)) }
+        }
+    }
+    symbol.set_Abstract(symbol.Interface() || modality == .Abstract || modality == .Sealed)
+    symbol.set_Final(!symbol.Interface() && modality == .Final)
+    symbol.set_Object(kind == .Object || kind == .Companion)
+    symbol.set_Data(class.has(metadata.CLASS_DATA))
+    if file.outer is .Some(outer) && !outer.class.is_empty() {
+        // A companion can be loaded before the class around it, whose metadata can also leave it out.
+        if kind == .Companion { symbol.set_CompanionOf(t.class(outer.class)) }
+        // The constructors of an inner class take the outer instance first, which a subclass's call passes. It sees the type
+        // parameters of the classes around it, after its own.
+        if class.has(metadata.CLASS_INNER) {
+            let around = t.class(outer.class)
+            if !around.is_nil() {
+                symbol.set_Inner(true)
+                symbol.set_Outer(around)
+            }
+        }
+    }
+    if !class.companion.is_empty() {
+        let companion = t.class(l.companion_name())
+        if !companion.is_nil() {
+            symbol.set_Companion(companion)
+            companion.set_CompanionOf(symbol)
+        }
+    }
+    // A protected nested class is public on the JVM.
+    let is_public = file.has(library.PUBLIC)
+    symbol.set_Private(!is_public || !l.load.sees_member(class.flags) && !checks.is_builtin_companion(symbol.Name().to_str()))
+    symbol.set_Internal(is_public && metadata.Visibility.of(class.flags) == .Internal)
+}
+
+priv fn KotlinClassLoad.companion_name(l: KotlinClassLoad) -> arena.Bytes needs { arena.Memory } {
+    l.symbol.Name().concat(arena.text("$")).concat(l.load.declared.text(l.class.class.companion))
+}
+
+/// Says whether kc supports the bounds of its type parameters.
+priv fn KotlinClassLoad.read_type_params(mut l: KotlinClassLoad) -> bool needs { arena.Memory } {
+    let (t, symbol, class) = (l.load.table, l.symbol, l.class.class)
+    let scopes = t.tableShared().known().scopes
+    let (scope, outer_params) = (TypeScope {}, arena.Row<types.TypeParamSymPtr> {})
+    if symbol.Inner() {
+        // The metadata of an inner class numbers its own after those of the classes around it.
+        let outer = symbol.Outer()
+        let (known, is_known) = scopes.Load(outer)
+        if !is_known {
+            outer.Ensure()
+            let (loaded, is_loaded) = scopes.Load(outer)
+            known = loaded
+            is_known = is_loaded
+        }
+        if is_known {
+            scope = known.get()
+            outer_params = outer.TypeParams()
+        }
+    }
+    let (parameters, is_supported) = (symbol.TypeParams(), true)
+    if symbol.Value() && parameters.len() > 0 && parameters.len() == class.type_params.len.to_i64() {
+        // Those that `read_underlying` made for the type of its value, now with all bounds.
+        scope = scope.with(l.load.declared, class.type_params, parameters)
+        is_supported = l.load.read_bounds(class.type_params, parameters, scope, b"")
+    } else {
+        let (made, inner, made_all) = l.load.type_params(class.type_params, .Class(symbol), scope)
+        parameters = made
+        scope = inner
+        is_supported = made_all
+    }
+    if outer_params.len() > 0 {
+        parameters = arena.Row.zeros<types.TypeParamSymPtr>(0).with_all(parameters).with_all(outer_params)
+        symbol.set_OuterParams(outer_params.len())
+    }
+    symbol.set_TypeParams(parameters)
+    l.load.scope = scope
+    scopes.Store(symbol, arena.Ref.new(scope))
+    if class.has(metadata.CLASS_VALUE) && symbol.Underlying().is_nil() && l.load.typ(class.underlying, scope) is .Some(typ) {
+        symbol.set_Value(true)
+        symbol.set_Underlying(underlying_property(symbol, l.class, typ))
+    }
+    is_supported
+}
+
+/// Without support for its type parameters or supertypes it only has the interfaces of its class file.
+priv fn KotlinClassLoad.read_supertypes(l: KotlinClassLoad, has_bounds: bool) needs { arena.Memory } {
+    let (t, symbol) = (l.load.table, l.symbol)
+    if !l.file.super.is_empty() {
+        let name = l.file.super
+        let class = t.class(name)
+        symbol.set_Super(if class.is_nil() { t.missingClass(name, 0) } else { class })
+    }
+    let is_supported = has_bounds
+    let supers: Vec<types.Type> = []
+    for super in l.load.declared.types(l.class.class.supers) {
+        let made = l.load.typ(.Some(super), l.load.scope)
+        if made is .Some(typ) { if typ.kind == .Class { supers.push(typ) } } else { is_supported = false }
+    }
+    if is_supported {
+        for super in supers { if super.class != symbol.Super() { symbol.set_Interfaces(symbol.Interfaces().with(super.class)) } }
+        symbol.set_Supers(if supers.is_empty() { arena.Row<types.Type> {} } else { arena.Row.of<types.Type>(supers) })
+        return
+    }
+    symbol.set_TypeParams(arena.Row<types.TypeParamSymPtr> {})
+    for name in l.file.interfaces.view() {
+        let interface = t.class(name)
+        if !interface.is_nil() { symbol.set_Interfaces(symbol.Interfaces().with(interface)) }
+    }
+}
+
+priv fn KotlinClassLoad.read_alias(l: KotlinClassLoad, a: metadata.TypeAlias) needs { arena.Memory } {
+    if !l.load.sees(a.flags) { return }
+    let name = l.load.declared.text(a.name)
+    let alias = l.load.alias(a, types.AliasSym { Name: name, Outer: l.symbol, Resolved: true }) ?? { return }
+    if l.symbol.Aliases().is_nil() { l.symbol.set_Aliases(arena.Table.new<arena.Bytes, types.AliasSymPtr>()) }
+    l.symbol.Aliases().set(name, alias)
+}
+
+/// The entries of an enum, which are static fields, and the methods that every enum has.
+priv fn KotlinClassLoad.read_entries(l: KotlinClassLoad) needs { arena.Memory } {
+    let symbol = l.symbol
+    let typ = types.ClassType(symbol)
+    symbol.set_Entries(arena.Row.zeros<arena.Bytes>(0))
+    for field in l.file.fields.view() {
+        if !field.has(library.ENUM) { continue }
+        let name = field.name
+        symbol.set_Entries(symbol.Entries().with(name))
+        symbol.Fields().set(name, types.VarSymPtr.new_(types.VarSym {
+            Name: name, Type: typ, Kind: .Static, Owner: symbol, Resolved: true, Annotations: texts(field.annotations),
+        }))
+    }
+    let value = types.VarSymPtr.new_(types.VarSym { Name: arena.text("value"), Type: types.StringType, Kind: .Param })
+    let value_of = types.FunSym { Name: arena.text("valueOf"), Owner: symbol, Static: true, Params: arena.Row.of<types.VarSymPtr>([value]), Ret: typ, Resolved: true }
+    let values = types.FunSym { Name: arena.text("values"), Owner: symbol, Static: true, Ret: types.ArrayOf(typ), Resolved: true }
+    for f in [value_of, values] { symbol.Statics().set(f.Name, arena.Row.of<types.FunSymPtr>([types.FunSymPtr.new_(f)])) }
+}
+
+/// The `const` and `@JvmField` properties of an object are static fields of it, and those of a companion are fields of the class
+/// around it. Metadata has their types: `ProtoAdapter<ByteString>` for `ProtoAdapter.BYTES`.
+priv fn KotlinClassLoad.read_static_fields(l: KotlinClassLoad) needs { arena.Memory } {
+    let t = l.load.table
+    if !l.class.class.companion.is_empty() {
+        let name = l.companion_name()
+        let companion: Option<library.KotlinClass> = .None
+        if t.ownerOf(name).cp().class(name.view()) is .Some(file) && file.get().kotlin_class() is .Some(class) { companion = .Some(class.get()) }
+        l.read_fields_of(companion, library.PUBLIC | library.PROTECTED, l.load.declared.text(l.class.class.companion).view())
+    }
+    let kind = l.class.kind()
+    if kind == .Object || kind == .Companion && checks.is_builtin_companion(l.symbol.Name().to_str()) { l.read_fields_of(.Some(l.class), library.PUBLIC, b"INSTANCE") }
+}
+
+priv fn KotlinClassLoad.read_fields_of(l: KotlinClassLoad, object: Option<library.KotlinClass>, visible: u16, instance: [u8]) needs { arena.Memory } {
+    let t = l.load.table
+    let properties: Option<library.FieldProperties> = if object is .Some(class) { .Some(class.field_properties()) } else { .None }
+    for field in l.file.fields.view() {
+        if !field.has(visible) || !field.has(library.STATIC) || field.has(library.SYNTHETIC | library.ENUM) || field.name.view() == instance { continue }
+        let property: Option<metadata.Property> = if properties is .Some(known) { known.find(field.name.view()) } else { .None }
+        let (typ, is_supported) = t.fieldType(field.descriptor)
+        if property is .Some(p) && object is .Some(class) {
+            // The field of a `lateinit` one is as visible as its setter, but Kotlin code uses the accessors.
+            if p.getter is .Some(_) { continue }
+            if p.receiver is .None && p.type_params.is_empty() && t.reading(class.declared).typ(p.typ, TypeScope {}) is .Some(known) {
+                typ = known
+                is_supported = true
+            }
+        }
+        if !is_supported || typ.kind == .Unit { continue }
+        let name = field.name
+        l.symbol.Fields().set(name, types.VarSymPtr.new_(types.VarSym {
+            Name: name, Type: typ, Kind: .Static, Owner: l.symbol, Resolved: true, Constant: field_value(field, field.details().constant),
+            Mutable: !field.has(library.FINAL), Protected: field.has(library.PROTECTED),
+        }))
+    }
+}
+
+priv fn KotlinClassLoad.read_methods(mut l: KotlinClassLoad) needs { arena.Memory } {
+    let methods = l.load.table.methods_of(l.file)
+    l.load.methods = .Some(methods)
+    if !l.symbol.Interface() { return }
+    for p in l.class.properties() {
+        if p.synthetic is .None || l.load.facts(p.synthetic) is .Some(_) { continue }
+        // An interface compiled with -jvm-default=disable has these methods in its DefaultImpls.
+        let name = l.symbol.Name().concat(arena.text("$$DefaultImpls"))
+        if l.load.table.cp().class(name.view()) is .Some(file) { methods.default_impls = .Some(library.Methods.of(file.get())) }
+        l.load.methods = .Some(methods)
+        return
+    }
+}
+
+/// The method of a declaration in the class file.
+priv fn KotlinClassLoad.method(l: KotlinClassLoad, signature: metadata.Signature) -> Option<library.JavaMember> needs { arena.Memory } {
+    l.load.methods?.find(l.load.declared.text(signature.name).view(), l.load.declared.text(signature.descriptor).view())
+}
+
+/// Whether a member of an object is a static method, as `@JvmStatic` makes it.
+priv fn KotlinClassLoad.is_static(l: KotlinClassLoad, method: Option<metadata.Signature>) -> bool needs { arena.Memory } {
+    l.symbol.Object() && method is .Some(signature) && l.method(signature) is .Some(member) && member.has(library.STATIC)
+}
+
+/// Remembers a member that other modules can't see, for the errors about its uses.
+priv fn KotlinClassLoad.keep_unseen(l: KotlinClassLoad, kind: str, name: arena.Bytes, flags: i32) needs { arena.Memory } {
+    if l.symbol.Unseen().is_nil() { l.symbol.set_Unseen(arena.Table.new<arena.Bytes, bool>()) }
+    l.symbol.Unseen().set(arena.Bytes.of(kind).concat(name), metadata.Visibility.of(flags) == .Internal)
+}
+
+/// Remembers an internal member, and whether it's abstract.
+priv fn KotlinClassLoad.keep_internal(l: KotlinClassLoad, key: arena.Bytes, flags: i32) needs { arena.Memory } {
+    if metadata.Visibility.of(flags) != .Internal || l.load.is_friend { return }
+    if l.symbol.InvisibleMembers().is_nil() { l.symbol.set_InvisibleMembers(arena.Table.new<arena.Bytes, bool>()) }
+    l.symbol.InvisibleMembers().set(key, metadata.Modality.of(flags) == .Abstract)
+}
+
+priv fn KotlinClassLoad.read_function(l: KotlinClassLoad, f: metadata.Function) needs { arena.Memory } {
+    let (load, symbol) = (l.load, l.symbol)
+    let origin = metadata.Origin.of(f.flags)
+    if origin == .Inherited { return }
+    let name = load.declared.text(f.name)
+    let is_seen = load.sees_member(f.flags)
+    if f.receiver is .None {
+        l.keep_internal(name.concat(arena.text("/")).concat(arena.Bytes.from_i64(f.params.len.to_i64())), f.flags)
+        if !is_seen { l.keep_unseen("fun ", name, f.flags) }
+    }
+    if !is_seen { return }
+    let made = load.function(f)
+    load.annotate(made, .Some(f.signature))
+    load.require(made, f.requirements)
+    let method = l.method(f.signature)
+    if method is .Some(m) {
+        // kotlinc takes a function as annotated with @Throws for the exceptions of its method: that annotation isn't in a class
+        // file.
+        made.set_Throws(texts(m.details().throws))
+        if made.Unsupported() && made.Inline().is_nil() && m.has(library.PUBLIC) && m.has(library.SYNTHETIC) {
+            // Calls can't choose the synthetic method of one that @Deprecated hides, but delegation implements it.
+            made = KotlinLoad { methods: .None, ..load }.function(f)
+            made.set_Hidden(true)
+        }
+    }
+    made.set_Synthesized(origin == .Synthesized)
+    if !l.choose_inlining(made, f, method) { return }
+    made.set_Protected(metadata.Visibility.of(f.flags) == .Protected)
+    made.set_Internal(metadata.Visibility.of(f.flags) == .Internal)
+    made.set_Final(symbol.Final() || !symbol.Interface() && metadata.Modality.of(f.flags) == .Final)
+    made.set_Static(l.is_static(.Some(f.signature)))
+    if made.Ext() {
+        // Called with the class as its dispatch receiver.
+        if symbol.ExtMethods().is_nil() { symbol.set_ExtMethods(arena.Table.new<arena.Bytes, arena.Row<types.FunSymPtr>>()) }
+        symbol.ExtMethods().set(name, symbol.ExtMethods().get(name).with(made))
+    } else if f.has(metadata.FUNCTION_STATIC) {
+        // One of a companion block is a static method of the class.
+        made.set_Static(true)
+        made.set_CompanionBlock(true)
+        made.set_Final(true)
+        symbol.Statics().set(name, symbol.Statics().get(name).with(made))
+    } else {
+        symbol.Methods().set(name, symbol.Methods().get(name).with(made))
+    }
+}
+
+/// Decides whether calls of a function copy its body, as kotlinc does, so that a lambda can return from the caller or suspend it.
+/// Says whether Kotlin code can call it at all.
+priv fn KotlinClassLoad.choose_inlining(l: KotlinClassLoad, f: types.FunSymPtr, of: metadata.Function, method: Option<library.JavaMember>) -> bool needs { arena.Memory } {
+    let symbol = l.symbol
+    let is_inline = of.has(metadata.FUNCTION_INLINE)
+    let is_plain = is_inline && f.Builtin() == .None
+    if symbol.Value() && !f.Synthesized() {
+        // A static method of the class, which takes the value first.
+        f.set_Impl(true)
+        f.set_Facade(symbol.Name())
+        if f.Inline().is_nil() && is_plain && !f.Unsupported() { f.set_Inline(l.load.inline_info(of, false)) }
+    } else if symbol.Interface() && is_plain && !(method is .Some(m) && !m.has(library.ABSTRACT | library.STATIC)) {
+        // Only with DECLARATION_CANT_BE_INLINED suppressed. -jvm-default=disable put its body in DefaultImpls, from where
+        // kotlinc fails to inline it.
+        f.set_Inline(types.InlineInfoPtr {})
+        f.set_Unsupported(true)
+        f.set_Why(arena.text("calling '").concat(f.Name()).concat(arena.text("' is not supported: it is an inline member of an interface compiled without JVM default methods, which kotlinc's JVM back end fails to inline")))
+        f.set_Feature(arena.text("inline interface member"))
+        return true
+    } else {
+        if f.Inline().is_nil() && is_plain && !f.Unsupported() { f.set_Inline(l.load.inline_info(of, false)) }
+        if !f.Inline().is_nil() { f.Inline().set_Owner(symbol.Name()) }
+    }
+    if !f.Inline().is_nil() {
+        f.set_Unsupported(false)
+        f.set_Why(arena.Bytes {})
+    }
+    f.Why().len() == 0 || f.Abstract()
+}
+
+priv fn KotlinClassLoad.read_property(l: KotlinClassLoad, p: metadata.Property) needs { arena.Memory } {
+    let (load, symbol) = (l.load, l.symbol)
+    let name = load.declared.text(p.name)
+    let is_seen = load.sees_member(p.flags)
+    let is_inherited = metadata.Origin.of(p.flags) == .Inherited
+    if p.has(metadata.PROPERTY_STATIC) {
+        if is_seen { l.read_static_property(p, name) }
+        return
+    }
+    if p.receiver is .Some(_) {
+        let getter = load.extension_property(p) ?? { return }
+        getter.set_Static(l.is_static(p.getter))
+        if !getter.ExtSetter().is_nil() { getter.ExtSetter().set_Static(l.is_static(p.setter)) }
+        if symbol.ExtProps().is_nil() { symbol.set_ExtProps(arena.Table.new<arena.Bytes, arena.Row<types.FunSymPtr>>()) }
+        symbol.ExtProps().set(name, symbol.ExtProps().get(name).with(getter))
+        return
+    }
+    if !is_inherited { l.keep_internal(arena.text("prop ").concat(name), p.flags) }
+    if p.getter is .None && p.field is .Some(field) && is_seen && l.has_instance_field(load.declared.text(field.name)) {
+        l.read_jvm_field(p, name, load.declared.text(field.name))
+        return
+    }
+    if !is_seen && !is_inherited { l.keep_unseen("prop ", name, p.flags) }
+    let made = load.property(p) ?? { return }
+    made.Getter().set_Static(l.is_static(p.getter))
+    if !made.Setter().is_nil() { made.Setter().set_Static(l.is_static(p.setter)) }
+    let known = symbol.KProps().get(name)
+    if !known.is_nil() && !sameContexts(known.Getter().Contexts(), made.Getter().Contexts()) { addKAlt(known, made) } else { symbol.KProps().set(name, made) }
+}
+
+priv fn KotlinClassLoad.has_instance_field(l: KotlinClassLoad, name: arena.Bytes) -> bool needs { arena.Memory } {
+    l.file.fields.view().any({ f => f.has(library.PUBLIC | library.PROTECTED) && !f.has(library.STATIC) && f.name.eq(name) })
+}
+
+/// A `@JvmField` property has a field and no accessors.
+priv fn KotlinClassLoad.read_jvm_field(l: KotlinClassLoad, p: metadata.Property, name: arena.Bytes, field: arena.Bytes) needs { arena.Memory } {
+    let typ = l.load.typ(p.typ, l.load.scope) ?? { return }
+    if l.symbol.JavaFields().is_nil() { l.symbol.set_JavaFields(arena.Table.new<arena.Bytes, types.VarSymPtr>()) }
+    let variable = types.VarSymPtr.new_(types.VarSym {
+        Name: field, Type: typ, Kind: .Prop, Owner: l.symbol, Resolved: true, Final: true, JvmField: true, Mutable: p.is_var(),
+        ReturnValue: p.result_status(), Protected: metadata.Visibility.of(p.flags) == .Protected,
+    })
+    l.load.annotate_variable(variable, p)
+    if variable.Deprecated().is_nil() || !variable.Deprecated().Level().is("HIDDEN") { l.symbol.JavaFields().set(name, variable) }
+}
+
+/// A property of a companion block. As the program's are for code generation, it's a top-level one whose facade is the class. Its
+/// accessors are static methods, also in an interface.
+priv fn KotlinClassLoad.read_static_property(l: KotlinClassLoad, p: metadata.Property, name: arena.Bytes) needs { arena.Memory } {
+    let (load, symbol) = (l.load, l.symbol)
+    if !p.type_params.is_empty() || p.contexts > 0 { return }
+    let typ = load.typ(p.typ, load.scope) ?? { return }
+    let variable = types.VarSymPtr.new_(types.VarSym {
+        Owner: symbol, CompanionBlock: true, Facade: symbol.Name(), InterfaceStatic: symbol.Interface(), Lateinit: p.has(metadata.PROPERTY_LATEINIT),
+        ..load.top_level_variable(p, typ)
+    })
+    if variable.Const() {
+        for field in l.file.fields.view() {
+            if field.name.view() == name.view() { variable.set_Constant(field_value(field, field.details().constant)) }
+        }
+    }
+    if symbol.StaticProps().is_nil() { symbol.set_StaticProps(arena.Table.new<arena.Bytes, arena.Row<types.VarSymPtr>>()) }
+    symbol.StaticProps().set(name, symbol.StaticProps().get(name).with(variable))
+}
+
+/// The constructor of an annotation class has no method. Its parameters are the annotation's.
+priv fn KotlinClassLoad.read_annotation_params(l: KotlinClassLoad) needs { arena.Memory } {
+    let constructors = l.class.constructors()
+    if constructors.is_empty() { return }
+    let params = l.load.params(constructors[0].params, l.load.scope).0
+    // An empty list, unlike none, says that this is a Kotlin annotation class.
+    l.symbol.set_AnnotationParams(if params.is_nil() { arena.Row.zeros<types.VarSymPtr>(0) } else { params })
+}
+
+/// Those of an abstract class are for its subclasses.
+priv fn KotlinClassLoad.read_constructor(l: KotlinClassLoad, k: metadata.Constructor) needs { arena.Memory } {
+    let (load, symbol) = (l.load, l.symbol)
+    let is_seen = load.sees_member(k.flags)
+    let is_internal = !is_seen && metadata.Visibility.of(k.flags) == .Internal
+    let typ = types.ClassType(symbol)
+    if symbol.Data() && !k.has(metadata.CONSTRUCTOR_SECONDARY) && !load.sees(k.flags) {
+        let (params, is_supported) = load.params(k.params, load.scope)
+        if is_supported {
+            symbol.set_HiddenPrimary(types.FunSymPtr.new_(types.FunSym { Name: arena.text("<init>"), Owner: symbol, Ret: typ, Resolved: true, Params: params }))
+        }
+    }
+    if !is_seen && !is_internal { return }
+    let descriptor = load.declared.text(k.signature.descriptor)
+    let takes_marker = false
+    // The constructor-impl of a value class is public.
+    if !(is_internal && symbol.Value()) && !load.can_call(k.signature, true) {
+        // One that takes a value class, as Compose's SolidColor(Color), is a synthetic one that also takes a marker.
+        let marker = arena.text("Lkotlin/jvm/internal/DefaultConstructorMarker;)V")
+        let method = l.method(k.signature) ?? { return }
+        if !descriptor.has_suffix(marker) || !method.has(library.PUBLIC | library.PROTECTED) { return }
+        descriptor = descriptor.trim_suffix(marker).concat(arena.text(")V"))
+        takes_marker = true
+    }
+    let (params, is_supported) = load.params(k.params, load.scope)
+    let made = types.FunSymPtr.new_(types.FunSym {
+        Name: arena.text("<init>"), Owner: symbol, Desc: descriptor, Ret: typ, Resolved: true, Marker: takes_marker, ReturnValue: k.result_status(),
+        Protected: metadata.Visibility.of(k.flags) == .Protected, Params: params, Unsupported: !is_supported,
+    })
+    matchJVM(made)
+    load.annotate(made, .Some(k.signature))
+    made.set_Hidden(!made.Deprecated().is_nil() && made.Deprecated().Level().is("HIDDEN"))
+    if is_internal { symbol.set_InternalCtors(symbol.InternalCtors().with(made)) } else { symbol.set_Ctors(symbol.Ctors().with(made)) }
+}
+
+/// The `componentN` functions of a data class need the same opt-in as the properties that they return, as in K2.
+priv fn KotlinClassLoad.annotate_components(l: KotlinClassLoad) needs { arena.Memory } {
+    for k in l.class.constructors() {
+        if k.has(metadata.CONSTRUCTOR_SECONDARY) { continue }
+        let params = l.load.declared.params(k.params)
+        for i in 0..params.len() {
+            for p in l.class.properties() {
+                if p.name != params[i].name { continue }
+                let facts = l.load.facts(p.synthetic) ?? { continue }
+                let components = l.symbol.Methods().get(arena.text("component").concat(arena.Bytes.from_i64(i.to_i64() + 1)))
+                for j in 0..components.len() {
+                    if components.at(j).Params().len() == 0 { components.at(j).set_PropAnnotations(texts(facts.annotations)) }
+                }
+            }
+        }
+    }
+}
+
+/// Whether the module sees the internal declarations of a class: of one in a friend path or, with the serialization plugin, of those in
+/// kotlinx.serialization that the plugin's code uses.
+pub fn ClassTablePtr.friend(t: ClassTablePtr, class: arena.Bytes) -> bool needs { arena.Memory } {
+    if t.cp().is_none() { return false }
+    let is_for_plugin = class.has_prefix(arena.text("kotlinx/serialization/internal/")) || class.is("kotlinx/serialization/UnknownFieldException")
+    t.cp().is_friend(class) || is_for_plugin && t.tableShared().serialization()
+}

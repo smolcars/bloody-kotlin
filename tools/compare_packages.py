@@ -17,12 +17,6 @@ from apps.artifacts import ROOT, VERIFIER, digest, verified_origin, workspace
 BASELINE = ROOT / "tests/baseline"
 FIXTURES = ROOT / "tests/fixtures"
 
-# Heavy driver tests whose subtests invoke kotlinc/JVM.
-_DRIVER_SHARD_WEIGHTS = {
-    "TestJavaInteropResolution": 8,
-    "TestRecoveredErrorNames": 7,
-}
-
 
 def parse_shard(spec):
     match = re.fullmatch(r"(\d+)/(\d+)", spec)
@@ -50,7 +44,7 @@ def shard_selection(selected, expected, interop, shard):
         elif package == "internal/driver":
             counts = Counter(case.partition("/")[0] for case in expected[package])
             for name in sorted(counts):
-                weight = _DRIVER_SHARD_WEIGHTS.get(name, max(1, (counts[name] + 2) // 3))
+                weight = max(1, (counts[name] + 2) // 3)
                 units.append((weight, package, name))
         else:
             weight = max(2, min(35, (len(expected[package]) + 29) // 30))
@@ -251,8 +245,8 @@ def test_environment(work):
             or not (real.is_relative_to(work) or nested_mount)):
         raise ValueError("Test temporary folder must be on the work volume")
     env = dict(os.environ, TMPDIR=str(tmp), TMP=str(tmp), TEMP=str(tmp),
-               HOME=str(work / "home"), KC_KOTLINC_CACHE=str(tmp.parent / "kotlinc-cache"))
-    for key in ("TEST_PACKAGE", "TEST_SHARD", "KC_UPDATE_WRAPCONTINUATION"):
+               HOME=str(work / "home"))
+    for key in ("TEST_PACKAGE", "TEST_SHARD"):
         env.pop(key, None)
     return env
 
@@ -438,18 +432,9 @@ def main():
     # Additional Blood-only integration checks have no upstream result.
     expected["filetree"] = {
         "TestEnvironment": "pass",
-        "TestHandles": "pass",
-        "TestPaths": "pass",
         "TestProcess": "pass",
-        "TestFindProgram": "pass",
         "TestArchives": "pass",
-        "TestInputs": "pass",
-        "TestFormatting": "pass",
-        "TestInspection": "pass",
-        "TestWalkAndCopy": "pass",
     }
-    for name in ("TestBracketedAnnotationErrorNames", "TestWarningsBesideSyntaxErrors", "TestJavaMembersOfMissingTypes"):
-        expected["internal/driver"][name] = "pass"
     interop = package_results((BASELINE / "interop.tsv").read_text().splitlines())["interop"]
     selected = args.packages or ["interop", *sorted(expected)]
     for package in selected:

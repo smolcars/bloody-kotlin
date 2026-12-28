@@ -1,0 +1,123 @@
+/// Calls of static functions, as `Math.max(a, b)`, and calls of a class's name that call an `invoke` operator.
+namespace check
+
+/// Checks the call `C.name(x)` of a static method, a member of a companion block or a companion extension.
+pub fn CheckerPtr.staticCall(c: CheckerPtr, x: syntax.CallPtr, member: syntax.MemberPtr, class: types.ClassSymPtr, want: types.Type, sink: SystemPtr) -> types.Type needs { arena.Memory } {
+    member.set_Static(class)
+    member.set_T(types.ClassType(class))
+    if !c.usable(class, syntax.node(member.X()).Pos()) { return c.refused_call(x) }
+    let name = member.Name()
+    let methods = javaStatics(class, name)
+    // A built-in collection type has none of the static methods of its Java class: `List.of()` is unresolved, `java.util.List.of()` isn't.
+    if !class.Java().is_nil() && !c.names_java_class(member.X(), class.Java()) { methods = leaving_out(methods, { f => !f.CompanionBlock() }) }
+    let extensions = c.companionExtsOf(class, name)
+    // Only the members of the companion block come before a companion extension.
+    if extensions.len() > 0 && (methods.len() == 0 || !c.blockStaticSeen(class, name)) { return c.resolve(x, methodCallees(extensions), want, sink) }
+    if methods.len() > 0 {
+        let t = c.resolve(x, methodCallees(methods), want, sink)
+        c.blockFeatureUse(member.P(), x.Sym(), types.VarSymPtr {})
+        return t
+    }
+    if c.hasStatic(class, name) || c.companionVarsOf(class, name).len() > 0 {
+        // A static field's value is invoked: `E.ENTRY(x)`.
+        member.set_Static(types.ClassSymPtr {})
+        member.set_T(types.Type {})
+        return c.invokeValue(x, c.member(member), want, sink)
+    }
+    c.refuse_static(member, class)
+    c.refused_call(x)
+}
+
+/// Reports a call of a static function that isn't there, by what the name means instead.
+priv fn CheckerPtr.refuse_static(c: CheckerPtr, member: syntax.MemberPtr, class: types.ClassSymPtr) needs { arena.Memory } {
+    let name = member.Name()
+    if class.External() && c.javaMethods(class, name).len() > 0 {
+        c.refuse(member.P(), checks.MemberCallProblem.NotStatic.error(), [name.to_str(), class.DisplayName().to_str()])
+        return
+    }
+    let unusable = hiddenMethod(class, name, true)
+    if !unusable.is_nil() && !c.file().SuppressInvisible() {
+        c.hiddenMethodError(member.P(), unusable)
+        return
+    }
+    // `D.f()` for a companion extension of `C`
+    if c.companionWrongRecv(member.P(), name, true) { return }
+    // `C.f()` for an extension of the instances of `C`
+    let has_extensions = langfeat.Set_On(c.u().features(), langfeat.CompanionExtensions) && !class.External()
+    if has_extensions && c.wrongReceiver(member.P(), name, false) { return }
+    c.refuse(member.P(), checks.MemberCallProblem.Unresolved.error(), [name.to_str()])
+}
+
+/// Checks the call `x` at `p` as `C.name(x)`.
+pub fn CheckerPtr.staticInvoke1(c: CheckerPtr, x: syntax.CallPtr, class: types.ClassSymPtr, name: arena.Bytes, p: syntax.Pos, want: types.Type, sink: SystemPtr) -> types.Type needs { arena.Memory } {
+    let id = syntax.IdentPtr.new_(syntax.Ident { Name: class.DisplayName(), Implicit: true })
+    id.set_P(p)
+    let member = syntax.MemberPtr.new_(syntax.Member { X: id.as_node(), Name: name })
+    member.set_P(p)
+    x.set_Fun(member.as_node())
+    c.staticCall(x, member, class, want, sink)
+}
+
+/// Whether `x` names the Java class of a built-in collection type by its Java name: `java.util.List`, or `List` with an import from
+/// `java.util`.
+priv fn CheckerPtr.names_java_class(c: CheckerPtr, x: syntax.Node, java: types.ClassSymPtr) -> bool needs { arena.Memory } {
+    let path = java.Name().replace_all(arena.text("/"), arena.text("."))
+    match syntax.node(x) {
+        .Member(member) => c.qualifiedName(member.as_node()).eq(path)
+        // If several star imports give the name, it's the default import's.
+        .Ident(id) => c.starQualifierDefault(id.Name()).is_nil() && c.file().Imports().any_match({ written => gives_name(written, path, id.Name()) })
+        _ => false
+    }
+}
+
+/// Whether an import gives the class at `path` the name `name`.
+priv fn gives_name(written: syntax.ImportPtr, path: arena.Bytes, name: arena.Bytes) -> bool needs { arena.Memory } {
+    let end = path.last_index(arena.text("."))
+    let simple = path.from(end + 1)
+    if written.Star() { return written.Path().eq(path.sub(0, end)) && name.eq(simple) }
+    written.Path().eq(path) && name.eq(if written.Alias().is_empty() { simple } else { written.Alias() })
+}
+
+// The `invoke` of a class or an object
+
+/// Whether an `invoke` operator of an object, a member or an extension, may take the arguments of a call.
+pub fn CheckerPtr.companionInvokes(c: CheckerPtr, object: types.ClassSymPtr, x: syntax.CallPtr) -> bool needs { arena.Memory } {
+    let invoke = arena.text("invoke")
+    if c.anyMayTake(c.javaMethods(object, invoke), x) { return true }
+    c.extCalleesFor(invoke, types.ClassType(object), x).any_match({ callee => callee.f.Operator() && c.mayTake(callee.f, x) })
+}
+
+/// Whether a static `invoke` operator of a class may take the arguments of a call: one of its companion block, or a static method of
+/// a Java class. K2 calls it before the companion object's if no constructor takes them. Without companion blocks it calls neither.
+pub fn CheckerPtr.staticInvokes(c: CheckerPtr, class: types.ClassSymPtr, x: syntax.CallPtr) -> bool needs { arena.Memory } {
+    if !langfeat.Set_On(c.u().features(), langfeat.CompanionBlocks) { return false }
+    let invoke = arena.text("invoke")
+    let methods = leaving_out(javaStatics(class, invoke), { f => !(f.CompanionBlock() && f.Operator()) && !isJavaClass(f.Owner()) })
+    let extensions = leaving_out(c.companionExtsOf(class, invoke), { f => !f.Operator() })
+    c.anyMayTake(methods, x) || c.anyMayTake(extensions, x)
+}
+
+/// Checks the call `C(x)` at `p` as `C.invoke(x)` of a static operator.
+pub fn CheckerPtr.staticInvoke(c: CheckerPtr, x: syntax.CallPtr, class: types.ClassSymPtr, p: syntax.Pos, want: types.Type, sink: SystemPtr) -> types.Type needs { arena.Memory } {
+    if c.invokeClasses().is_nil() { c.set_invokeClasses(arena.Table.new<syntax.CallPtr, types.ClassSymPtr>()) }
+    c.invokeClasses().set(x, class)
+    c.staticInvoke1(x, class, arena.text("invoke"), p, want, sink)
+}
+
+/// Whether an `invoke` operator of a companion object takes as many arguments as a call has, with their names, and no constructor
+/// does. Then it's the more applicable candidate, whose errors K2 reports: `C(null)` of a `C()` and a `Companion.invoke(x: Any)`. For a
+/// call with type arguments it has to be generic, and K2 reports their number: `C<Int, Int>("")` of a class `C<T>()` whose companion
+/// object has `fun <T> invoke(name: String)`.
+pub fn CheckerPtr.companionMapsOnly(c: CheckerPtr, companion: types.ClassSymPtr, constructors: arena.Row<types.FunSymPtr>, x: syntax.CallPtr) -> bool needs { arena.Memory } {
+    if constructors.len() == 0 || constructors.any_match({ f => mapArgs(f, x).1 }) { return false }
+    let has_type_arguments = x.TypeArgs().len() > 0
+    c.javaMethods(companion, arena.text("invoke")).any_match({ f => f.Operator() && (f.TypeParams().len() > 0) == has_type_arguments && mapArgs(f, x).1 })
+}
+
+/// Checks the call at `p` of a class's name, which calls the companion object's `invoke`. An operator that is imported as `invoke`
+/// isn't one: `f1.B(b)` with `import f1.times as invoke`.
+pub fn CheckerPtr.companionInvoke(c: CheckerPtr, x: syntax.CallPtr, p: syntax.Pos, want: types.Type, sink: SystemPtr) -> types.Type needs { arena.Memory } {
+    let t = c.call(x, want, sink)
+    if !x.Sym().is_nil() && renamedOperator(x.Sym(), arena.text("invoke")) { c.refuse(p, checks.MemberCallProblem.OtherOperator.error(), [x.Sym().Name().to_str()]) }
+    t
+}

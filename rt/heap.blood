@@ -8,8 +8,6 @@ namespace rt
 pub service Thread { fn block() -> u32; }
 pub layer Thread.Live(h: u32): Thread { fn block() -> u32 { h } }
 
-/// What every generated function needs.
-pub bundle Go = { std.Unsafe, C, Thread }
 /// What the code that runs before a thread has its block needs.
 pub bundle Early = { std.Unsafe, C }
 
@@ -37,8 +35,6 @@ pub const DATA: u64 = 0x40000
 priv const ST_NEXT: u64 = 0x10000
 /// Slices over the whole heap that turn an address into an atomic cell: see atomic.blood.
 pub const ST_ATOMICS: u64 = 0x10010
-/// Source of logical goroutine IDs.
-priv const ST_GOID: u64 = 0x10080
 /// The end of the program's constants and global variables.
 priv const ST_DATA_END: u64 = 0x10088
 /// How many processors there are, and Linux's number of the futex call (`u32` each).
@@ -50,12 +46,10 @@ priv const ST_HUGE: u64 = 0x100a0
 priv const ST_TEXTS: u64 = 0x100b8
 priv const ST_TEXT_LOCK: u64 = 0x100a8
 priv const ST_TEXT_USED: u64 = 0x100b0
-/// The address of the table that says what boxed values consist of: see `box_part`.
-pub const ST_BOXES: u64 = 0x10098
 /// For the death of the process: the last call (`u64`), and the block of the thread that dies for all.
 priv const ST_LAST_CALL: u64 = 0x100c0
 priv const ST_DYING: u64 = 0x100c8
-/// The state of the scheduler, see thread.blood.
+/// The state of the threads, see thread.blood.
 priv const ST_SCHED: u64 = 0x10200
 /// Signals, and the lock for starting processes on Windows: see process.blood.
 priv const ST_SIGNAL: u64 = 0x10280
@@ -67,15 +61,15 @@ pub const ST_OUT_BUFFER: u64 = 0x20000
 /// The thread's block. The next free unit and the end of its chunk, as handles (`u32`).
 priv const TB_NEXT: u64 = 0
 priv const TB_END: u64 = 4
-/// The address just after the last string that `Str.concat` built, which can grow in place.
+/// The address just after the last string that `arena.Bytes.concat` built, which can grow in place.
 pub const TB_TAIL: u64 = 8
 /// Scratch space for `bytes`, one pair of words.
 pub const TB_PAIR: u64 = 16
-/// The running goroutine, inherited across recovery helpers.
-priv const TB_GOID: u64 = 32
-/// What the thread sleeps on (see `Sched`), and the next one in the list of idle threads.
+/// A word that stays 0, for `sleep`, and the next one in the list of blocks without a thread.
 priv const TB_PARK: u64 = 48
 priv const TB_IDLE: u64 = 52
+/// What the thread runs.
+priv const TB_WORK: u64 = 56
 /// Scratch space for number formatting and small C structs.
 pub const TB_TEMP: u64 = 64
 /// Free blocks of the hash tables, one list for each power of two below 2^FREE_CLASSES.
@@ -86,17 +80,12 @@ priv const TB_HELD: u64 = 720
 priv const HELD_MOST: u32 = 30
 /// The buffer for paths and what the system returns: see os.blood.
 priv const TB_OS: u64 = 1016
-/// The end of the thread's stack of frames, and the first piece of it: see frame.blood.
-priv const TB_STACK: u64 = 1000
-priv const TB_STACKS: u64 = 1004
-/// See recover.blood: the deferred calls, the panic, the one that the function which
-/// starts now can recover, and what catches a panic of the goroutine. Each may be 0.
-priv const TB_DEFERS: u64 = 984
+/// What the panic says that ends the thread: see recover.blood.
 priv const TB_PANIC: u64 = 976
-priv const TB_DIRECT: u64 = 980
-priv const TB_CATCH: u64 = 1008
-/// What to call instead of ending the process, after a panic that nothing catches.
+/// What to call after a panic, instead of ending the process.
 priv const TB_LAST_CALL: u64 = 968
+/// The file that the thread works on, or an empty text.
+priv const TB_SUBJECT: u64 = 1000
 priv const TB_BYTES: u64 = 1024
 
 /// A thread takes this much from the shared heap at a time.
@@ -136,14 +125,14 @@ pub fn addr(h: u32) -> u64 needs { std.Unsafe } {
 
 @inline(always)
 @overflow(wrap)
-pub fn handle(at: u64) -> u32 needs { Go } {
-    if at >= TABLE { panic(Str.of("rt: address outside allocation range")) }
+pub fn handle(at: u64) -> u32 needs { arena.Memory } {
+    if at >= TABLE { panic(arena.Bytes.of("rt: address outside allocation range")) }
     if at & 7 == 0 { return (at >> 3).to_u32() }
     indirect(at)
 }
 
 @overflow(wrap)
-priv fn indirect(at: u64) -> u32 needs { Go } {
+priv fn indirect(at: u64) -> u32 needs { arena.Memory } {
     let index = (at * 11400714819323198485) >> 40
     for _ in 0u64..SLOTS {
         let slot = TABLE + 8 * index
@@ -169,7 +158,7 @@ pub fn tb(field: u64) -> u64 needs { Thread } { Thread.block().to_u64() * 8 + fi
 /// Allocates zeroed memory and returns its handle. Zero bytes give a valid handle too.
 @inline(always)
 @overflow(wrap)
-pub fn alloc(bytes: u64) -> u32 needs { Go } {
+pub fn alloc(bytes: u64) -> u32 needs { arena.Memory } {
     let at: u64 = load<u32>(tb(TB_NEXT)).to_u64()
     let next: u64 = at + ((bytes + 7) >> 3)
     if next > load<u32>(tb(TB_END)).to_u64() { return alloc_slow(bytes) }
@@ -180,7 +169,7 @@ pub fn alloc(bytes: u64) -> u32 needs { Go } {
 /// The chunk is full, or the object is large.
 @cold
 @overflow(wrap)
-priv fn alloc_slow(bytes: u64) -> u32 needs { Go } {
+priv fn alloc_slow(bytes: u64) -> u32 needs { arena.Memory } {
     if bytes >= LARGE {
         let h = reuse(size_class(bytes))
         if h == 0 { return take(bytes) }
@@ -204,7 +193,7 @@ priv fn alloc_slow(bytes: u64) -> u32 needs { Go } {
 
 /// A block of 2^k bytes that is, or was part of, one that was given back with `recycle`. 0 if there is none.
 @overflow(wrap)
-priv fn reuse(k: u64) -> u32 needs { Go } {
+priv fn reuse(k: u64) -> u32 needs { arena.Memory } {
     for j in k..FREE_CLASSES {
         let list = tb(TB_FREE) + j * 4
         let h = load<u32>(list)
@@ -289,7 +278,7 @@ priv fn count_huge(text: [u8]) -> u64 {
 /// chunk. Whoever owns it keeps its address.
 @inline(always)
 @overflow(wrap)
-pub fn extend(end: u64, more: u64) -> bool needs { Go } {
+pub fn extend(end: u64, more: u64) -> bool needs { arena.Memory } {
     let at: u64 = load<u32>(tb(TB_NEXT)).to_u64()
     if end != at << 3 { return false }
     let next: u64 = at + ((more + 7) >> 3)
@@ -301,7 +290,7 @@ pub fn extend(end: u64, more: u64) -> bool needs { Go } {
 /// Memory that was given back with `recycle`, or new memory. It is not zeroed.
 /// `bytes` is rounded up to a power of two.
 @overflow(wrap)
-pub fn alloc_dirty(bytes: u64) -> u32 needs { Go } {
+pub fn alloc_dirty(bytes: u64) -> u32 needs { arena.Memory } {
     let k = size_class(bytes)
     let list = tb(TB_FREE) + k * 4
     let h = load<u32>(list)
@@ -316,16 +305,16 @@ pub fn alloc_dirty(bytes: u64) -> u32 needs { Go } {
 /// Gives back a block of `alloc_dirty(bytes)` that nothing points to anymore. The thread uses it again: a
 /// large one for anything, a small one for `alloc_dirty`.
 @overflow(wrap)
-pub fn recycle(h: u32, bytes: u64) needs { Go } {
+pub fn recycle(h: u32, bytes: u64) needs { arena.Memory } {
     let list = tb(TB_FREE) + size_class(bytes) * 4
     store<u32>(h.to_u64() * 8, load<u32>(list))
     store<u32>(list, h)
 }
 
-/// The power of two that holds `bytes`, at least 8. Entries of a map and elements of a slice can have no size at all.
+/// The power of two that holds `bytes`, at least 8. Entries of a table and elements of a slice can have no size at all.
 @inline(always)
 @overflow(wrap)
-priv fn size_class(bytes: u64) -> u64 {
+pub fn size_class(bytes: u64) -> u64 {
     let last = if bytes == 0 { 0 } else { bytes - 1 }
     64 - (last | 7).leading_zeros()
 }
@@ -363,8 +352,6 @@ pub fn thread_block() -> u32 needs { Early } {
     let at = h.to_u64() * 8
     store<u32>(at + TB_NEXT, h + (TB_BYTES >> 3).to_u32())
     store<u32>(at + TB_END, h + (CHUNK >> 3).to_u32())
-    // The end of a piece that does not exist, so that the first frame gets a new one.
-    store<u32>(at + TB_STACK, STACK_UNITS - 1)
     h
 }
 

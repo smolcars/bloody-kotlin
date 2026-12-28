@@ -1,0 +1,406 @@
+/// The bindings that a graph and its containers declare.
+namespace plugins.metro.graph
+
+fn Planner.keep(mut p: Planner, move b: Binding) -> BindingId {
+    p.bindings.push(b)
+    BindingId { at: p.bindings.len() - 1 }
+}
+
+/// Adds a binding under its key.
+fn Planner.add(mut p: Planner, g: GraphId, move b: Binding) fails { Stop } {
+    if p.graphs[g.at].contributor is .Some(class) {
+        b.priority = p.contributed_priority(class, b.key)?
+        b.contributor = p.facts.outline(class)?.name
+    }
+    let key = b.key.clone()
+    let id = p.keep(b)
+    let known = p.graphs[g.at].bindings.lookup(key) ?? []
+    known.push(id)
+    p.graphs[g.at].bindings.insert(key, known)
+}
+
+/// The priority of the class's binding with a key.
+priv fn Planner.contributed_priority(mut p: Planner, class: ClassId, key: str) -> i64 fails { Stop } {
+    let annotations = p.facts.outline(class)?.annotations
+    let qualifier = plugins.metro.qualifier_key(annotations)
+    for i in 0..annotations.len() {
+        if annotations[i].class != plugins.metro.CONTRIBUTES_BINDING { continue }
+        let .Ok(ty) = p.facts.bound(class, i)? else { continue }
+        if p.facts.key(ty, qualifier) == .Some(key.clone()) { return priority(annotations[i]) }
+    }
+    LOWEST
+}
+
+priv fn priority(a: plugins.metro.Annotation) -> i64 { if a.value("priority") is .Some(.Number { value, .. }) { value } else { LOWEST } }
+
+/// A request for a type with a qualifier, which can be no text.
+fn Planner.request(mut p: Planner, ty: plugins.metro.TypeId, qualifier: str) -> Request fails { Stop } {
+    let written = p.facts.ty(ty)
+    let full = if written.is_platform { written.not_null } else { ty }
+    let wraps: Vec<Wraps> = []
+    let inner = p.facts.unwrapped(full, mut wraps)
+    let value_wraps: Vec<Wraps> = []
+    if p.facts.collection(inner) == .Some(.Map) {
+        let value = p.facts.unwrapped(p.facts.argument(inner, 1), mut value_wraps)
+        if !value_wraps.is_empty() && p.facts.class_type(inner) is .Some((_, _, args)) {
+            let variance: Variance = if args[1] is .Of { variance, .. } { variance } else { .None }
+            inner = p.facts.applied(.Map, [args[0], .Of { variance, ty: value }])? ?? inner
+        }
+    }
+    Request { key: p.facts.key(inner, qualifier), ty: inner, qualifier: qualifier.clone(), wraps, value_wraps, full }
+}
+
+/// How deep a request is that a value of type `ty` makes, which was asked for at `depth`. A class
+/// with type parameters can need longer and longer types without end, and any other can't.
+fn Facts.depth_of(f: Facts, need: Request, ty: plugins.metro.TypeId, depth: u64) -> u64 {
+    if !f.has_arguments(ty) || !f.has_arguments(need.ty) { return 0 }
+    depth + (if f.written(need.ty).len() > f.written(ty).len() { 1u64 } else { 0u64 })
+}
+
+/// What is inside of the types that are around it.
+priv fn Facts.unwrapped(f: Facts, ty: plugins.metro.TypeId, mut wraps: Vec<Wraps>) -> plugins.metro.TypeId {
+    let inner = ty
+    while f.wrapper(inner) is .Some(outer) {
+        wraps.push(outer)
+        inner = f.last_argument(inner)
+    }
+    inner
+}
+
+/// The request for a parameter. None if its type can't be written.
+fn Planner.request_param(mut p: Planner, param: Param) -> Option<Request> fails { Stop } {
+    let request = p.request(param.ty, plugins.metro.qualifier_key(param.annotations))?
+    if request.key is .None { return .None }
+    request.name = param.name.clone()
+    request.is_optional = param.has_default
+    .Some(request)
+}
+
+/// Binds what a member returns that is called on `on`.
+fn Planner.bind_provider(mut p: Planner, g: GraphId, member: Member, on: str) fails { Stop } {
+    if !member.type_params.is_empty() { return p.add_template(g, member, on, false) }
+    let b = p.provider(g, member, "", on)?
+    p.set_scope(g, mut b, plugins.metro.scope_keys(member.annotations))
+    p.bind(g, b, member.annotations)?
+}
+
+/// Binds the type that a member returns to the one that it gets. A member of the graph itself
+/// is implemented too.
+fn Planner.bind_alias(mut p: Planner, g: GraphId, member: Member, is_in_graph: bool) fails { Stop } {
+    if !member.type_params.is_empty() {
+        p.add_template(g, member, "", true)
+        if is_in_graph && member.is_abstract { p.implement_alias(g, member)? }
+        return
+    }
+    let b = p.alias(g, member)?
+    p.set_scope(g, mut b, plugins.metro.scope_keys(member.annotations))
+    let bound = try p.bind(g, b, member.annotations)
+    if is_in_graph && member.is_abstract { p.implement_alias(g, member)? }
+    bound?
+}
+
+fn Planner.alias(mut p: Planner, g: GraphId, member: Member) -> Binding fails { Stop } {
+    let .Some(from) = aliased(member) else { fail p.error(g, "@Binds ${member.name} must have one parameter or a receiver") }
+    let need = p.request(from.ty, plugins.metro.qualifier_key(from.annotations))?
+    if need.key is .None { fail p.unsupported(g, "kc can't name the type ${p.facts.shown(from.ty)} of @Binds ${member.name}") }
+    Binding { key: "", ty: member.ty, what: "@Binds ${member.owner_shown}.${member.name}", needs: [need], make: .Alias, owner: g }
+}
+
+/// The only parameter or the receiver.
+fn aliased(member: Member) -> Option<Param> {
+    if member.receiver is .Some(receiver) { return if member.params.is_empty() { .Some(receiver.clone()) } else { .None } }
+    if member.params.len() == 1 { .Some(member.params[0].clone()) } else { .None }
+}
+
+/// `type_arguments` are those that the call has, or no text.
+fn Planner.provider(mut p: Planner, g: GraphId, member: Member, type_arguments: str, on: str) -> Binding fails { Stop } {
+    if !member.params.is_empty() && member.is_property { fail p.unsupported(g, "kc can't call @Provides ${member.name}") }
+    let needs: Vec<Request> = []
+    if member.receiver is .Some(receiver) {
+        let need = p.request(receiver.ty, plugins.metro.qualifier_key(receiver.annotations))?
+        if need.key is .None { fail p.unsupported(g, "kc can't name the type ${p.facts.shown(receiver.ty)} of ${member.name}'s receiver") }
+        need.name = "<this>"
+        needs.push(need)
+    }
+    for param in member.params {
+        let .Some(need) = p.request_param(param)? else {
+            fail p.unsupported(g, "kc can't name the type ${param.shown} of ${member.name}'s parameter ${param.name}")
+        }
+        needs.push(need)
+    }
+    let call = Call {
+        name: "${quoted(member.name)}$type_arguments"
+        on: on.clone()
+        home: p.graphs[g.at].written.clone()
+        has_receiver: member.receiver.is_some()
+        is_property: member.is_property
+        is_kotlin: member.is_kotlin
+    }
+    let returned = p.facts.ty(member.ty)
+    // What Java returns counts as never null, as for Metro.
+    let ty = if returned.is_platform { returned.not_null } else { member.ty }
+    Binding { key: "", ty, what: "@Provides ${member.owner_shown}.${member.name}", needs, make: .Call { call }, owner: g }
+}
+
+/// Gives a binding the first of the scopes, which the graph has to have.
+fn Planner.set_scope(mut p: Planner, g: GraphId, mut b: Binding, scopes: [str]) {
+    if scopes.is_empty() { return }
+    b.scope = .Some(scopes[0].clone())
+    if !p.graphs[g.at].scopes.contains(scopes[0]) {
+        let _ = p.error(g, "[Metro/IncompatiblyScopedBindings] ${b.what} is scoped (${scopes[0]}), but graph ${p.graphs[g.at].shown} doesn't have that scope")
+    }
+}
+
+/// Keeps a member with type parameters for the types that are asked for.
+priv fn Planner.add_template(mut p: Planner, g: GraphId, member: Member, on: str, is_alias: bool) {
+    if plugins.metro.is_into_collection(member.annotations) {
+        // Metro doesn't make elements of a set or a map from it. For a member of the program
+        // that is reported at its declaration.
+        p.mark_failed(g)
+        if !member.is_ours { let _ = p.unsupported(g, "kc can't derive multibindings from ${member.name}, which has type parameters") }
+        return
+    }
+    p.graphs[g.at].templates.push(Template { member: member.clone(), on: on.clone(), is_alias, owner: g })
+}
+
+/// Binds the type of a binding, or adds it to a set or a map.
+priv fn Planner.bind(mut p: Planner, g: GraphId, move b: Binding, annotations: [plugins.metro.Annotation]) fails { Stop } {
+    let qualifier = plugins.metro.qualifier_key(annotations)
+    if plugins.metro.has_role(annotations, .IntoSet) {
+        let element = b.ty
+        p.add_to_set(g, element, qualifier, b, false)?
+    } else if plugins.metro.has_role(annotations, .ElementsIntoSet) {
+        let .Some((_, _, args)) = p.facts.class_type(b.ty) else { fail p.unsupported(g, "kc can't read the element type of @ElementsIntoSet ${b.what}") }
+        if args.len() != 1 { fail p.unsupported(g, "kc can't read the element type of @ElementsIntoSet ${b.what}") }
+        let element = p.facts.argument(b.ty, 0)
+        p.add_to_set(g, element, qualifier, b, true)?
+    } else if plugins.metro.has_role(annotations, .IntoMap) {
+        let .Some(key) = plugins.metro.map_key(annotations) else { fail p.error(g, "@IntoMap ${b.what} needs a map key annotation") }
+        p.add_to_map(g, key, qualifier, b)?
+    } else {
+        let .Some(key) = p.facts.key(b.ty, qualifier) else { fail p.unsupported(g, "kc can't name the type ${p.facts.shown(b.ty)} of ${b.what}") }
+        b.key = key
+        p.add(g, b)?
+    }
+}
+
+priv fn Planner.add_to_set(mut p: Planner, g: GraphId, element: plugins.metro.TypeId, qualifier: str, move b: Binding, is_collection: bool) fails { Stop } {
+    let set = p.facts.set_of(element)?
+    let multi = p.multi(g, set, qualifier)
+    let binding = p.keep(b)
+    p.multis[multi.at].elements.push(Element { binding, is_collection })
+}
+
+/// Adds a binding to a map under the key that an annotation has.
+priv fn Planner.add_to_map(mut p: Planner, g: GraphId, key: plugins.metro.Annotation, qualifier: str, move b: Binding) fails { Stop } {
+    let value = key.value("value") ?? (if key.arguments.is_empty() { .Number { tag: 0, value: 0 } } else { key.arguments[key.arguments.len() - 1].value.clone() })
+    let .Some(class) = p.facts.named(key.class)? else { fail p.unsupported(g, "unknown map key ${key.class}") }
+    let .Some(key_type) = p.facts.key_type(class)? else {
+        fail p.unsupported(g, "kc can't read the key type of map key ${p.facts.outline(class)?.shown}")
+    }
+    let source = match try value.write() {
+        .Ok(written) => written.clone()
+        .Err(e) => fail p.unsupported(g, e.why)
+    }
+    if value is .Class { .. } && p.facts.class_type(key_type) is .Some((_, "java/lang/Class", _)) {
+        // The key of an annotation from Java, as Dagger's `@ClassKey`.
+        source = "$source.java"
+    }
+    let map = p.facts.applied(.Map, [.Of { variance: .None, ty: key_type }, .Of { variance: .None, ty: b.ty }])? ?? b.ty
+    if p.facts.key(map, qualifier) is .None { fail p.unsupported(g, "kc can't name ${p.facts.shown(map)}") }
+    let multi = p.multi(g, map, qualifier)
+    let binding = p.keep(b)
+    p.multis[multi.at].elements.push(Element { binding, map_key: source, map_key_id: value.key() })
+}
+
+/// The set or map of a type, which can still be empty.
+priv fn Planner.multi(mut p: Planner, g: GraphId, ty: plugins.metro.TypeId, qualifier: str) -> MultiId {
+    let key = p.facts.multi_key(ty, qualifier)
+    if p.graphs[g.at].multis.lookup(key) is .Some(known) { return known }
+    p.multis.push(Multi { key: key.clone(), ty, is_map: p.facts.collection(ty) == .Some(.Map) })
+    let id = MultiId { at: p.multis.len() - 1 }
+    p.graphs[g.at].multis.insert(key, id)
+    id
+}
+
+/// Maps are found by the class of their keys, without its arguments.
+fn Facts.multi_key(f: Facts, ty: plugins.metro.TypeId, qualifier: str) -> str {
+    let name = match f.collection(ty) {
+        .Some(.Map) => {
+            let key = f.argument(ty, 0)
+            let class = if f.class_type(key) is .Some((_, name, _)) { name } else { f.written(key) }
+            "Map<$class,${f.written(f.argument(ty, 1))}>"
+        }
+        .Some(.Set) => "Set<${f.written(f.argument(ty, 0))}>"
+        .None => f.written(ty)
+    }
+    if qualifier == "" { name } else { "$name @$qualifier" }
+}
+
+/// Declares a set or a map, which then can be empty.
+fn Planner.declare_multi(mut p: Planner, g: GraphId, member: Member) fails { Stop } {
+    let request = p.request(member.ty, plugins.metro.qualifier_key(member.annotations))?
+    if request.key is .None || p.facts.collection(request.ty) is .None { fail p.error(g, "@Multibinds ${member.name} must return a Set or a Map") }
+    let multi = p.multi(g, request.ty, request.qualifier)
+    p.multis[multi.at].is_declared = true
+}
+
+/// Binds what the members of a container provide.
+fn Planner.bind_container(mut p: Planner, g: GraphId, container: ClassId) fails { Stop } {
+    let class = p.facts.class(container)?
+    let on = p.graphs[g.at].instances.lookup(container) ?? ""
+    if on == "" && class.is_object { on = class.outline.source.clone() }
+    for member in p.facts.declared(container, p.graphs[g.at].container_types.lookup(container))? {
+        if member.has_role(.BindsOptionalOf) {
+            let _ = try p.bind_optional(g, member)
+        } else if member.is_static {
+            // Another static member is one of Java or of a companion block.
+            if member.has_role(.Provides) { let _ = try p.bind_provider(g, member, class.outline.source) }
+        } else if member.has_role(.Provides) {
+            if on == "" && (class.is_interface || class.is_abstract) {
+                let what = if class.is_interface { "an interface" } else { "an abstract class" }
+                fail p.error(g, "abstract binding containers cannot contain @Provides callables ('${class.outline.shown}' is $what). Either convert it to an object class or move these declarations to its companion object.")
+            }
+            let instance = if on == "" { p.instance(g, container, class.outline.source) } else { on.clone() }
+            let _ = try p.bind_provider(g, member, instance)
+        } else if member.has_role(.Binds) {
+            let _ = try p.bind_alias(g, member, false)
+        } else if member.has_role(.Multibinds) {
+            let _ = try p.declare_multi(g, member)
+        }
+    }
+    let .Some(companion) = class.companion else { return }
+    if class.is_object { return }
+    let source = p.facts.outline(companion)?.source
+    for member in p.facts.declared(companion, .None)? {
+        if plugins.metro.has_role(member.annotations, .Provides) { let _ = try p.bind_provider(g, member, source) }
+    }
+}
+
+/// The property with the instance of a container, which the graph creates.
+priv fn Planner.instance(mut p: Planner, g: GraphId, container: ClassId, source: str) -> str {
+    if p.graphs[g.at].instances.lookup(container) is .Some(known) && known != "" { return known }
+    let name = p.name(g, "c", p.graphs[g.at].instances.len())
+    p.graphs[g.at].instances.insert(container, name.clone())
+    p.graphs[g.at].fields.push("private val $name: $source = $source()")
+    name
+}
+
+/// Binds a `java.util.Optional` with the value of a type, or without one if nothing binds it.
+priv fn Planner.bind_optional(mut p: Planner, g: GraphId, member: Member) fails { Stop } {
+    if !member.is_abstract || !member.params.is_empty() || member.receiver.is_some() || p.facts.is_unit(member.ty) {
+        fail p.error(g, "@BindsOptionalOf ${member.name} must be an abstract function without parameters that returns a type")
+    }
+    let need = p.request(member.ty, plugins.metro.qualifier_key(member.annotations))?
+    let refused = "kc can't name the type ${p.facts.shown(member.ty)} of @BindsOptionalOf ${member.name}"
+    let source = p.facts.source(need.full)
+    let optional = p.facts.applied(.Optional, [.Of { variance: .None, ty: need.full }])?
+    if need.key is .None || source is .None || optional is .None { fail p.unsupported(g, refused) }
+    need.name = member.name.clone()
+    need.is_optional = true
+    let ty = optional ?? need.full
+    let .Some(key) = p.facts.key(ty, need.qualifier) else { fail p.unsupported(g, refused) }
+    p.add(g, Binding { key, ty, what: "@BindsOptionalOf ${member.owner_shown}.${member.name}", needs: [need], make: .OptionalOf { source: source ?? "" }, owner: g })?
+}
+
+/// Binds what the containers of a dynamic graph provide, instead of what the graph has.
+fn Planner.bind_dynamic(mut p: Planner, g: GraphId, containers: [ClassId]) fails { Stop } {
+    let params: Vec<str> = []
+    let outlines = p.facts.outlines(containers)?
+    for i in 0..containers.len() {
+        let field = p.name(g, "d", i)
+        params.push("private val $field: ${outlines[i].source}")
+        let before: Map<str, u64> = Map.new()
+        for key in p.graphs[g.at].bindings.keys_view() { before.insert(key.clone(), (p.graphs[g.at].bindings.lookup(key) ?? []).len()) }
+        p.graphs[g.at].instances.insert(containers[i], field)
+        let _ = try p.bind_container(g, containers[i])
+        for key in before.keys_view() {
+            let count = before.lookup(key) ?? 0
+            let known = p.graphs[g.at].bindings.lookup(key) ?? []
+            if known.len() > count { p.graphs[g.at].bindings.insert(key.clone(), known.slice(count, known.len())) }
+        }
+    }
+    for param in p.graphs[g.at].params { params.push(param.clone()) }
+    p.graphs[g.at].params = params
+}
+
+/// Binds a class of a scope as another type, as its annotation at `index` says.
+fn Planner.bind_contribution(mut p: Planner, g: GraphId, class: ClassId, outline: Outline, index: u64) fails { Stop } {
+    let annotation = outline.annotations[index]
+    if !outline.is_ours { return p.bind_library_contribution(g, class, outline, index)? }
+    let bound = match p.facts.bound(class, index)? {
+        .Ok(ty) => ty
+        .Err(why) => fail p.unsupported(g, why)
+    }
+    let of = p.facts.class(class)?
+    let qualifier = plugins.metro.qualifier_key(outline.annotations)
+    let is_binding = annotation.class == plugins.metro.CONTRIBUTES_BINDING
+    if !of.type_params.is_empty() {
+        // That it can't be another contribution is reported at the class.
+        if !is_binding || !p.facts.options.derived_bindings {
+            p.mark_failed(g)
+            return
+        }
+        let bound_name = if p.facts.class_of(bound) is .Some(other) { p.facts.outline(other)?.shown } else { "" }
+        let own: Vec<plugins.metro.Annotation> = []
+        if plugins.metro.qualifier(outline.annotations) is .Some(a) { own.push(a) }
+        p.add_template(g, Member {
+            name: "bindsAs${bound_name.replace(".", "").replace("`", "")}"
+            owner: class
+            owner_shown: outline.shown.clone()
+            is_kotlin: true
+            is_ours: true
+            ty: bound
+            params: [Param { name: "instance", ty: of.ty, shown: p.facts.shown(of.ty) }]
+            annotations: own
+            type_params: of.type_params.clone()
+        }, "", true)
+        return
+    }
+    let need = p.request(of.ty, "")?
+    if need.key is .None { fail p.unsupported(g, "kc can't name ${outline.shown}") }
+    let b = Binding {
+        key: ""
+        ty: bound
+        what: "${outline.shown} as ${p.facts.shown(bound)}"
+        needs: [need]
+        make: .Alias
+        priority: priority(annotation)
+        contributor: outline.name.clone()
+        owner: g
+    }
+    if is_binding {
+        let .Some(key) = p.facts.key(bound, qualifier) else { fail p.unsupported(g, "kc can't name ${p.facts.shown(bound)}") }
+        b.key = key
+        p.add(g, b)?
+    } else if annotation.class == plugins.metro.CONTRIBUTES_INTO_SET {
+        p.add_to_set(g, bound, qualifier, b, false)?
+    } else {
+        let .Some(key) = plugins.metro.map_key(outline.annotations) else { fail p.unsupported(g, "@ContributesIntoMap needs a map key annotation on ${outline.shown}") }
+        p.add_to_map(g, key.key_of_class(outline.name, outline.source), qualifier, b)?
+    }
+}
+
+/// The compiler of another module wrote an interface for each scope into the class, with all that
+/// the class binds there.
+priv fn Planner.bind_library_contribution(mut p: Planner, g: GraphId, class: ClassId, outline: Outline, index: u64) fails { Stop } {
+    let scope = outline.annotations[index].class_value("scope")
+    let .Some(nested) = p.facts.nested(class)? else { fail p.unsupported(g, "kc can't read contributing class ${outline.shown}") }
+    let outlines = p.facts.outlines(nested)?
+    let is_found = false
+    for i in 0..nested.len() {
+        let .Some(a) = plugins.metro.of_class(outlines[i].annotations, "dev/zacsweers/metro/internal/MetroContribution") else { continue }
+        if a.class_value("scope") != scope { continue }
+        is_found = true
+        if p.graphs[g.at].instances.contains(nested[i]) { continue }
+        p.graphs[g.at].instances.insert(nested[i], "")
+        p.graphs[g.at].contributor = .Some(class)
+        let _ = try p.bind_container(g, nested[i])
+        p.graphs[g.at].contributor = .None
+    }
+    let first = 0u64
+    while first < index && outline.annotations[first].class != plugins.metro.CONTRIBUTES_BINDING { first += 1 }
+    if !is_found && first == index && outline.annotations[index].class == plugins.metro.CONTRIBUTES_BINDING {
+        fail p.unsupported(g, "kc can't find the contribution of ${outline.shown} to its scope: its class files have no MetroContribution interface")
+    }
+}

@@ -1,888 +1,276 @@
 namespace driver
 
-// CompileWarnings is Compile, which also returns the warnings, whether
-// or not the compile fails: those of the files checked, if they were.
-@overflow(wrap)
-pub fn CompileWarnings(paths: rt.Slice<rt.Str>, opts: driver.Options) -> (rt.Slice<syntax.ErrorPtr>, rt.Iface) needs { rt.Go } {
-    let frame_ = rt.frame(2)
-    defer { rt.unframe(frame_) }
-    let warnings = rt.Ptr.at<rt.Slice<syntax.ErrorPtr>>(frame_.at, rt.Slice<syntax.ErrorPtr> {})
-    let err: rt.Iface = rt.Iface {}
-    err = driver.compile(paths, opts, warnings)
-    return (warnings.get(), err)
+/// Compiles .kt files into class files in the output folder of the options and returns what was wrong: nothing if the compile
+/// succeeded. The .java files among them are the module's Java sources, whose declarations the Kotlin code sees, as
+/// kotlinc's; javac compiles them. The warnings are those of the files checked, if they were, also if the compile fails.
+pub fn compile(given: arena.Row<arena.Bytes>, opts: driver.Options, mut warnings: Vec<syntax.ErrorPtr>) -> Vec<Problem> needs { arena.Memory } {
+    // Runs after everything else that is deferred.
+    defer { rt.before_death(0) }
+    let major = classfile.target_major(opts.JVMTarget.view()) ?? { return stopped([b"unsupported JVM target ", display.quote_bytes(opts.JVMTarget.view()), b": 1.8, or 9 to 28"]) }
+    // The class files are created while the sources are parsed and checked: first those of the last compile to the folder, if
+    // they are known. A compile that fails removes them, and so does a bug that ends the process.
+    let created = Ahead.new(opts.OutDir)
+    parallel.before_death(.RemoveFiles(created))
+    defer { created.finish(arena.Row<arena.Bytes> {}) }
+    if opts.Libraries is .Some(all) && all.last_outputs(opts.OutDir) is .Some(last) { created.add(last.split(arena.text("\n"))) }
+    let sources = opts.sources(given) catch { e => return stopped([e.message()]) }
+    let start = rt.clock.now()
+    // The class path is indexed while the sources are parsed. Then the Kotlin standard library's default imports are read, also
+    // in the background: checking waits for a package only if it is not read yet.
+    let opening = Opening {
+        options: opts, java_paths: sources.java, java_roots: sources.roots, java: javasrc.Outside.new(),
+        opened: parallel.Group.new(), prefetched: parallel.Group.new(),
+        result: arena.Ref.new(ClassPath {}), prefetch: rt.shared.Counter.new(),
+    }
+    opening.opened.reserve()
+    opening.prefetched.start(.OpenClassPath(rt.Ptr.new(opening)))
+    // What the compile started in the background ends before it returns, also when it didn't need it.
+    defer {
+        opening.prefetched.join()
+        if opening.result.get().opened is .Some(opened) { opened.close() }
+    }
+    let (module, unread) = Module.parse(sources.kotlin, opts.Jobs)
+    if !unread.is_empty() { return failed_with(unread) }
+    if opts.ListLost { opts.list_lost(module.paths, module.files) }
+    let clash = duplicate_class(module.files.view())
+    if !clash.is_empty() { return if module.is_broken() { in_order(module.syntax_errors()) } else { clash } }
+    start = opts.phase("parse", start)
+    let found = opening.wait()
+    // Syntax errors are reported even if the class path can't be opened.
+    let opened = found.opened ?? { return if module.is_broken() { in_order(module.syntax_errors()) } else { failed_with(found.failures.view()) } }
+    let (cp, library) = (opened.path, opened.library)
+    // The classes that the Java sources name but don't declare. They have to be known before checking reads a Java source's class.
+    opening.java.set_path(cp)
+    if sources.java.len() > 0 { opening.java.set_kotlin(module.files.view()) }
+    if opts.Timing { opts.note_index(opened, rt.clock.elapsed(start)) }
+    start = rt.clock.now()
+    if module.is_broken() { return module.check_recovered(library, opts, major, mut warnings) }
+    // Listed here, not as they are created: the checker changes the declarations.
+    created.add(declared_classes(module.files))
+    if opts.Metro && !opts.MetroOptions.get(arena.text("enabled")).is("false") && check.uses_metro(module.files, opts.MetroOptions) {
+        library.set_MetroOptions(opts.MetroOptions)
+        let problems = module.add_metro(library, opts)
+        if !problems.is_empty() { return problems }
+        start = opts.phase("metro", start)
+    }
+    let errors: Vec<syntax.ErrorPtr> = []
+    for e in module.find_errors(library, opts, major).view() { if e.IsWarning() { warnings.push(e) } else { errors.push(e) } }
+    if !errors.is_empty() { return in_order(errors) }
+    start = opts.phase("check", start)
+    if opts.Timing {
+        opening.prefetched.join()
+        opts.note_library(opened, opening.prefetch.read())
+    }
+    failed_with(module.generate(cp, opts, major, created, start))
 }
 
-@overflow(wrap)
-pub fn compile(paths: rt.Slice<rt.Str>, opts: driver.Options, warnings: rt.Ptr<rt.Slice<syntax.ErrorPtr>>) -> rt.Iface needs { rt.Go } {
-    let frame_ = rt.frame(126)
-    defer { rt.unframe(frame_) }
-    let paths = rt.Ptr.new<rt.Slice<rt.Str>>(paths)
-    // Runs after everything else that is deferred.
-    defer { rt.before_death(rt.Func.nil()) }
-    let (major, ok) = classfile.TargetMajor(opts.JVMTarget)
-    if !ok {
-        return display.failure(rt.text("unsupported JVM target %q: 1.8, or 9 to 28"), rt.slice_at<rt.Iface>(frame_.at, [bridge.text(opts.JVMTarget)]))
-    }
-    // The class files are created while the sources are parsed and
-    // checked (see ahead): first those of the last compile to the
-    // directory, if they are known. A compile that fails removes them.
-    let created = driver.startAhead(opts.OutDir)
-    // So does a bug that ends the process.
-    rt.before_death(rt.Func.of(DYING, created.h))
-    let t2_at1_ = rt.Slice<rt.Str> {}
-    defer { created.finish(t2_at1_) }
-    let last = opts.Libraries.lastOutputs(opts.OutDir)
-    if !rt.Str.eq(last, rt.Str { v: 0 }) {
-        driver.AheadPtr.add(created, rt.Str.split(last, rt.text("\n")))
-    }
-    let javaPaths = rt.Ptr.new<rt.Slice<rt.Str>>(rt.Slice<rt.Str> {})
-    paths.set(paths.get().duplicate().remove_matching({ item => driver.compile_f2(javaPaths, item) }))
-    let javaRoot = rt.Map.make<rt.Str, rt.Str>(0)
-    // the root of each Java source of JavaSourceRoots
-    let items = opts.JavaSourceRoots
-    for index in 0i64..items.len() {
-        let root = items.at(index)
-        for path in disk.files(root.raw()) catch { e => return disk.failure(e) } {
-            if !path.view_of().ends_with(".java") { continue }
-            let p = rt.Str.copy_bytes(path)
-            if javaRoot.has(p) || javaPaths.get().index_of(p, { a, b => rt.Str.eq(a, b) }) >= 0 { continue }
-            javaPaths.set(javaPaths.get().push(p))
-            javaRoot.set(p, root)
+/// The source files of a compile.
+@derive(Copy)
+priv struct Sources {
+    kotlin: arena.Row<arena.Bytes>
+    java: arena.Row<arena.Bytes>
+    /// The source root of each Java file that wasn't given by itself.
+    roots: arena.Table<arena.Bytes, arena.Bytes>
+}
+
+priv fn Options.sources(o: Options, given: arena.Row<arena.Bytes>) -> Sources needs { arena.Memory } fails { disk.Error } {
+    let (kotlin, java) = (arena.Row<arena.Bytes> {}, arena.Row<arena.Bytes> {})
+    for path in given.view() { if path.has_suffix(arena.text(".java")) { java.push(path) } else { kotlin.push(path) } }
+    let roots = arena.Table.new<arena.Bytes, arena.Bytes>()
+    for root in o.JavaSourceRoots.view() {
+        for found in disk.files(root.view())? {
+            if !found.view_of().ends_with(".java") { continue }
+            let path = arena.Bytes.of(found)
+            if roots.has(path) || java.any_match({ other => other.eq(path) }) { continue }
+            java.push(path)
+            roots.set(path, root)
         }
     }
-    let start = { let t6_ = rt.Ptr<rt.clock.Stamp> { h: frame_.at + 4 }; t6_.set(rt.clock.now()); t6_ }
-    let phase = rt.Func.of(1, rt.Ptr.at<(driver.Options, rt.Ptr<rt.clock.Stamp>)>(frame_.at + 7, (opts, start)).h)
-    // The class path is indexed while the sources are parsed. Then the
-    // Kotlin standard library's default imports are read, also in the
-    // background: checking waits for a package only if it is not read yet.
-    // called once the compile is done with cp
-    // cp and lib's classes are opts.Libraries': see Libraries
-    let openCP = Opening { result: driver.CpResultPtr.new_(driver.CpResult {}), opened: parallel.Group.new(), prefetched: parallel.Group.new() }
-    // The classes the Java sources name that aren't theirs. The program's
-    // Kotlin classes are added once they are parsed, before checking reads
-    // any Java source's class.
-    let java = javasrc.Outside.new()
-    let prefetch = rt.Ptr.new<i64>(0i64)
-    openCP.opened.reserve()
-    openCP.prefetched.submit(rt.Func.of(16, rt.Ptr.new<(driver.Options, rt.Ptr<rt.Slice<rt.Str>>, rt.Map<rt.Str, rt.Str>, javasrc.Outside, Opening, rt.Ptr<i64>)>((opts, javaPaths, javaRoot, java, openCP, prefetch)).h))
-    // The compile leaves nothing running: what it started in the
-    // background ends before it returns, also when it didn't need it.
-    defer {
-        let r = openCP.wait()
-        openCP.prefetched.join()
-        if r.err.is_nil() {
-            gen.call(r.done)
-        }
-    }
-    let files = rt.Ptr.new<rt.Slice<syntax.FilePtr>>({ let t19_ = paths.get().len(); rt.Slice.make<syntax.FilePtr>(t19_, t19_) })
-    let srcs = { let t20_ = paths.get().len(); rt.Slice.make<rt.Str>(t20_, t20_) }
-    let errLists = { let t21_ = paths.get().len(); rt.Slice.make<rt.Slice<syntax.ErrorPtr>>(t21_, t21_) }
-    let softLists = { let t22_ = paths.get().len(); rt.Slice.make<rt.Slice<syntax.ErrorPtr>>(t22_, t22_) }
-    let ioErrs = { let t23_ = paths.get().len(); rt.Slice.make<rt.Iface>(t23_, t23_) }
-    parallel(paths.get().len(), opts.Jobs, .Parse {
-        paths: paths.get(), io_errors: ioErrs, sources: srcs, files: files.get(),
-        errors: errLists, warnings: softLists,
-    })
-    let err = failures.join(ioErrs)
-    if !err.is_nil() {
-        return err
-    }
-    // After syntax errors, the files are checked as far as the parser
-    // recovered them, as kotlinc does, for the errors it finds besides
-    // (see checkRecovered); a file the lexer rejects isn't.
-    let diags = rt.Slice<syntax.ErrorPtr> {}
-    let broken = false
-    let unrecovered = false
-    for i in 0i64..errLists.len() {
-        let es = errLists.at(i)
-        for index in 0i64..es.len() {
-            let e = es.at(index)
-            diags = diags.push(e)
-        }
-        broken = broken || (es.len() + softLists.at(i).len()) > 0
-        unrecovered = unrecovered || ((es.len() + softLists.at(i).len()) > 0 && files.get().at(i).is_nil())
-    }
-    // Until the checker runs, the errors that it could replace are reported too.
-    let early = diags.clipped()
-    for index in 0i64..softLists.len() {
-        let es = softLists.at(index)
-        for index in 0i64..es.len() {
-            let e = es.at(index)
-            early = early.push(e)
-        }
-    }
-    if opts.ListLost {
-        opts.list_lost(paths.get(), srcs, files.get(), unrecovered)
-    }
-    if unrecovered {
-        return in_order(early)
-    }
-    let classes = rt.Map.make<rt.Str, rt.Str>(0)
-    // the files' facades and parts, by name
-    let multifile = rt.Map.make<rt.Str, bool>(0)
-    // the multi-file classes' facades
-    let items = files.get()
-    for index in 0i64..items.len() {
-        let f = items.at(index)
-        if !f.HasFacade() {
-            continue
-            // a file of expect declarations, as a common one
-        }
-        let (prev, dup) = classes.get2(f.Class())
-        if dup && broken {
-            return in_order(early)
-            // as when only the syntax was checked
-        } else if dup {
-            let t39_ = f.Class()
-            return display.failure(rt.text("%s: duplicate JVM class name %s (also from %s)"), rt.slice_at<rt.Iface>(frame_.at + 50, [bridge.text(f.Path()), bridge.text(t39_), bridge.text(prev)]))
+    Sources { kotlin: kotlin, java: java, roots: roots }
+}
+
+/// The problem of two files whose classes have the same name, or of a file and a multi-file class, if there are such.
+priv fn duplicate_class(files: [syntax.FilePtr]) -> Vec<Problem> needs { arena.Memory } {
+    let classes = arena.Table.new<arena.Bytes, arena.Bytes>()
+    let facades = arena.Table.new<arena.Bytes, bool>()
+    for f in files {
+        // A file of expect declarations, as a common one, has none.
+        if !f.HasFacade() { continue }
+        if classes.find(f.Class()) is .Some(other) {
+            return stopped([f.Path().view(), b": duplicate JVM class name ", f.Class().view(), b" (also from ", other.view(), b")"])
         }
         classes.set(f.Class(), f.Path())
-        if !rt.Str.eq(f.Part(), rt.Str { v: 0 }) {
-            multifile.set(f.Facade(), true)
+        if !f.Part().is_empty() { facades.set(f.Facade(), true) }
+    }
+    for name in facades.keys().view() {
+        if classes.find(name) is .Some(other) {
+            return stopped([other.view(), b": duplicate JVM class name ", name.view(), b" (also a multi-file class)"])
         }
     }
-    let t40_ = multifile
-    let t41_ = t40_.first()
-    while t41_ >= 0 {
-        let name = t40_.key_at(t41_)
-        let (prev, dup) = classes.get2(name)
-        if dup && broken {
-            return in_order(early)
-        } else if dup {
-            return display.failure(rt.text("%s: duplicate JVM class name %s (also a multi-file class)"), rt.slice_at<rt.Iface>(frame_.at + 56, [bridge.text(prev), bridge.text(name)]))
-        }
-        t41_ = t40_.next(t41_)
-    }
-    gen.call_Str(phase, rt.text("parse"))
-    let r = openCP.wait()
-    if !r.err.is_nil() && broken {
-        return in_order(early)
-        // as without the class path
-    }
-    if !r.err.is_nil() {
-        return r.err
-    }
-    let cp = r.cp
-    java.set_path(cp)
-    if javaPaths.get().len() > 0 {
-        java.set_kotlin(files.get().view())
-    }
-    if opts.Timing && r.shared {
-        opts.note(display.format(rt.text("%-8s 0s (%d classes, indexed by an earlier compile; waited %v after parse)\n"), rt.slice_at<rt.Iface>(frame_.at + 60, [bridge.text(rt.text("index")), bridge.integer(cp.Len()), rt.Iface { t: typeid.T_time_Duration, d: rt.duration.round(rt.clock.elapsed(start.get()), rt.duration.MICROSECOND).to_u64() }])))
-    } else if opts.Timing {
-        opts.note(display.format(rt.text("%-8s %v (%d classes, concurrent with parse; waited %v after it)\n"), rt.slice_at<rt.Iface>(frame_.at + 66, [bridge.text(rt.text("index")), rt.Iface { t: typeid.T_time_Duration, d: rt.duration.round(cp.IndexTime(), rt.duration.MICROSECOND).to_u64() }, bridge.integer(cp.Len()), rt.Iface { t: typeid.T_time_Duration, d: rt.duration.round(rt.clock.elapsed(start.get()), rt.duration.MICROSECOND).to_u64() }])))
-    }
-    start.set(rt.clock.now())
-    if broken {
-        return driver.checkRecovered(files.get(), errLists, softLists, r.lib, opts, major, diags, warnings)
-    }
-    // Listed here, not as they are created: the checker changes the
-    // declarations.
-    driver.AheadPtr.add(created, driver.declaredClasses(files.get()))
-    if (opts.Metro && !opts.MetroOptions.get(rt.text("enabled")).is("false") && { let t42_ = check.MetroFiles(opts.MetroOptions); files.get().any_match({ item => gen.call_FilePtr__bool(t42_, item) }) }) {
-        r.lib.set_MetroOptions(opts.MetroOptions)
-        let err: rt.Iface = rt.Iface {}
-        let (t43_, t44_) = driver.planMetro(files.get(), srcs, r.lib, opts.Jobs, opts.Features)
-        files.set(t43_)
-        err = t44_
-        if !err.is_nil() {
-            return err
-        }
-        gen.call_Str(phase, rt.text("metro"))
-    }
-    let checkOpts = check.Options { Warnings: !opts.NoWarn, JVMTarget: major, ExtraWarnings: opts.ExtraWarnings, ExperimentalWarnings: opts.ExperimentalWarnings, ConsistentCopyVisibility: opts.ConsistentCopyVisibility, ExplicitAPI: opts.ExplicitAPI, ExplicitReturnTypes: opts.ExplicitReturnTypes, NotMultiplatform: !opts.MultiPlatform, Fragments: opts.Fragments, Lenient: opts.Lenient, SeparateKmp: opts.SeparateKmp && opts.MultiPlatform, ExpectActualClasses: opts.ExpectActualClasses, MatchExpects: opts.MultiPlatform, ReturnValues: opts.ReturnValues, EscapingFunctions: opts.EscapingFunctions, JvmExposeBoxed: opts.JvmExposeBoxed, KotlinPackage: !opts.AllowKotlinPackage, Features: opts.Features }
-    // The common fragments of a multiplatform module are checked first,
-    // each on its own (fragmentViews): the check of the whole module, as
-    // the platform's fragment sees it, is the one code generation uses.
-    let views = rt.Slice<syntax.ErrorPtr> {}
-    let commonPaths = rt.Map<rt.Str, bool> {}
-    if opts.MultiPlatform && opts.Fragments.len() > 1 {
-        let (t45_, t46_) = driver.fragmentViews(paths.get(), srcs, r.lib, opts.Jobs, checkOpts)
-        views = t45_
-        commonPaths = t46_
-    }
-    if opts.MultiPlatform {
-        check.ExpectView(files.get())
-    }
-    let checked = check.CheckOptions(files.get(), r.lib, opts.Jobs, checkOpts)
-    checked = driver.mergeViews(checked, views, commonPaths)
-    for index in 0i64..checked.len() {
-        let e = checked.at(index)
-        if e.IsWarning() {
-            warnings.set(warnings.get().push(e))
-        } else {
-            diags = diags.push(e)
-        }
-    }
-    if diags.len() > 0 {
-        return in_order(diags)
-    }
-    gen.call_Str(phase, rt.text("check"))
-    if opts.Timing {
-        openCP.prefetched.join()
-        if cp.HasKotlin() {
-            opts.note(display.format(rt.text("%-8s %v (Kotlin default imports, after index, concurrent with parse and check)\n"), rt.slice_at<rt.Iface>(frame_.at + 74, [bridge.text(rt.text("prefetch")), rt.Iface { t: typeid.T_time_Duration, d: rt.duration.round(prefetch.get(), rt.duration.MICROSECOND).to_u64() }])))
-        }
-        if r.shared {
-            opts.note(display.format(rt.text("(load, kmeta and inline: over all the compiles that share the class path)\n"), rt.Slice<rt.Iface> {}))
-        }
-        let (n, d) = cp.Loaded()
-        opts.note(display.format(rt.text("%-8s %v (%d classes, part of check and prefetch)\n"), rt.slice_at<rt.Iface>(frame_.at + 78, [bridge.text(rt.text("load")), rt.Iface { t: typeid.T_time_Duration, d: rt.duration.round(d, rt.duration.MICROSECOND).to_u64() }, bridge.integer(n)])))
-        if cp.HasKotlin() {
-            let (n, d) = cp.Kotlin().Get()
-            opts.note(display.format(rt.text("%-8s %v (%d Kotlin declarations from metadata, part of check and prefetch)\n"), rt.slice_at<rt.Iface>(frame_.at + 84, [bridge.text(rt.text("kmeta")), rt.Iface { t: typeid.T_time_Duration, d: rt.duration.round(d, rt.duration.MICROSECOND).to_u64() }, bridge.integer(n)])))
-            let (t49_, t50_) = cp.Inline().Get()
-            n = t49_
-            d = t50_
-            opts.note(display.format(rt.text("%-8s %v (%d bodies of inline functions read and analyzed, part of check)\n"), rt.slice_at<rt.Iface>(frame_.at + 90, [bridge.text(rt.text("inline")), rt.Iface { t: typeid.T_time_Duration, d: rt.duration.round(d, rt.duration.MICROSECOND).to_u64() }, bridge.integer(n)])))
-        }
-    }
-    let optional = check.OptionalExpects(files.get())
-    check.DropExpects(files.get())
-    codegen.HostCompanionStatics(files.get())
-    codegen.LowerHeldParams(files.get())
-    let err = disk.failed(try disk.make_folders(opts.OutDir.raw()))
-    if !err.is_nil() {
-        return err
-    }
-    // The interfaces of the function types the program uses.
-    let arities: u32 = 0u32
-    let items = files.get()
-    for index in 0i64..items.len() {
-        let f = items.at(index)
-        arities |= f.Arities()
-    }
-    // With the Kotlin standard library, function types are its interfaces.
-    if arities != 0 && (!cp.HasKotlin()) {
-        let err = disk.failed(try disk.make_folders(rt.paths.host().join([opts.OutDir, rt.paths.host().from_slash(rt.text("kc/jvm/functions/"))]).raw()))
-        if !err.is_nil() {
-            return err
-        }
-        let n: i64 = 0
-        while n < 23i64 {
-            if (arities & rt.shl<u32>(1u32, rt.shift_count(n))) != 0 {
-                let c = codegen.FunctionInterface(n)
-                let err = disk.failed(try disk.write(rt.paths.host().join([opts.OutDir, rt.paths.host().from_slash(c.Name).concat(rt.text(".class"))]).raw(), classfile.SetMajor(c.Bytes, major).raw()))
-                if !err.is_nil() {
-                    return err
-                }
-            }
-            n += 1
-        }
-    }
-    let genErrs = { let t53_ = files.get().len(); rt.Slice.make<rt.Iface>(t53_, t53_) }
-    let hasFacade = { let t54_ = files.get().len(); rt.Slice.make<bool>(t54_, t54_) }
-    // Classes go to directories by package, each created once.
-    let dirs = parallel.Cache.new()
-    let w = driver.ClassWriterPtr.new_(driver.ClassWriter { mkdir: rt.Func.of(21, dirs.h), major: major, ahead: created })
-    let genOpts = codegen.OptionsPtr.new_(codegen.Options { Stdlib: cp.HasKotlin(), Module: opts.ModuleName, Spilling: cp.Has(rt.text("kotlin/coroutines/jvm/internal/SpillingKt")) && (!opts.Debug), InlineScopes: opts.InlineScopes, Compose: opts.Compose, JVMDefaultCompat: opts.JVMDefaultCompat, JVMTarget: major, StringConcat: opts.StringConcat, JavaParameters: opts.JavaParameters, Cache: codegen.CachePtr.new_(codegen.Cache {}), APIVersion: opts.APIVersion, Program: codegen.ProgramClasses(files.get()), ClassFile: rt.Func.of(1, cp.h), Inlines: codegen.function_files(files.get()), PreRelease: langfeat.Set_PreRelease(opts.Features), AreEqual: langfeat.Set_On(opts.Features, langfeat.FullValueClasses) })
-    genOpts.name_lambdas(files.get())
-    if opts.Compose {
-        genOpts.set_ShouldExecute(driver.hasMethod(cp, rt.text("androidx/compose/runtime/Composer"), rt.text("shouldExecute"), rt.text("(ZI)Z")))
-    }
-    if opts.Compose && opts.FunctionKeyMeta {
-        genOpts.set_FunctionOffsets(rt.Map.make<syntax.FilePtr, rt.Func>(srcs.len()))
-        for i in 0i64..srcs.len() {
-            let src = srcs.at(i)
-            let t56_ = driver.functionOffsets(files.get().at(i).Path(), src)
-            genOpts.FunctionOffsets().set(files.get().at(i), t56_)
-        }
-    }
-    let parts = { let t57_ = files.get().len(); rt.Slice.make<classfile.ClassPtr>(t57_, t57_) }
-    // the files' parts of multi-file classes
-    parallel(files.get().len(), opts.Jobs, .Emit {
-        options: genOpts, sources: srcs, files: files.get(), errors: genErrs,
-        parts: parts, facades: hasFacade, writer: w, output: opts.OutDir,
-    })
-    let err = failures.join(genErrs)
-    if !err.is_nil() {
-        let _ = w.finish()
-        return err
-    }
-    // The facades of multi-file classes, from all their parts.
-    let byFacade = rt.Map.make<rt.Str, rt.Slice<classfile.ClassPtr>>(0)
-    let items = files.get()
-    for i in 0i64..items.len() {
-        let f = items.at(i)
-        if !parts.at(i).is_nil() {
-            let t62_ = byFacade.get(f.Facade()).push(parts.at(i))
-            byFacade.set(f.Facade(), t62_)
-        }
-    }
-    let t63_ = byFacade
-    let t64_ = t63_.first()
-    while t64_ >= 0 {
-        let name = t63_.key_at(t64_)
-        let ps = t63_.value_at(t64_)
-        let (c, err) = codegen.MultifileFacade(name, ps)
-        if !err.is_nil() {
-            let _ = w.finish()
-            return err
-        }
-        driver.ClassWriterPtr.write(w, opts.OutDir, c.Name, c.Bytes)
-        t64_ = t63_.next(t64_)
-    }
-    let annotations = codegen.OptionalAnnotations { declarations: metadata.Declarations.new() }
-    for o in optional.view() { annotations.add(o.File, o.Decl, genOpts.get_()) }
-    let err = failures.join(rt.slice_at<rt.Iface>(frame_.at + 100, [w.finish(), driver.writeModule(opts, files.get(), hasFacade, annotations)]))
-    if !err.is_nil() {
-        return err
-    }
-    opts.Libraries.setOutputs(opts.OutDir, w.names())
-    gen.call_Str(phase, rt.text("codegen"))
-    if opts.Timing {
-        opts.note(display.format(rt.text("%-8s %v (%d class files created ahead, concurrent with parse and check; %d more that weren't written, removed)\n"), rt.slice_at<rt.Iface>(frame_.at + 104, [bridge.text(rt.text("create")), rt.Iface { t: typeid.T_time_Duration, d: rt.duration.round(created.took(), rt.duration.MICROSECOND).to_u64() }, bridge.integer((created.files().len() - created.removed())), bridge.integer(created.removed())])))
-        opts.note(display.format(rt.text("%-8s %v (%d class files, part of codegen, summed over workers)\n"), rt.slice_at<rt.Iface>(frame_.at + 112, [bridge.text(rt.text("write")), rt.Iface { t: typeid.T_time_Duration, d: rt.duration.round((rt.shared.Counter { h: ClassWriter_nanos.embedded(w.h) }).read(), rt.duration.MICROSECOND).to_u64() }, rt.Iface { t: typeid.T_int64, d: (rt.shared.Counter { h: ClassWriter_count.embedded(w.h) }).read().to_u64() }])))
-        opts.note(display.format(rt.text("%-8s %v (Kotlin metadata, part of codegen, summed over workers)\n"), rt.slice_at<rt.Iface>(frame_.at + 122, [bridge.text(rt.text("meta")), rt.Iface { t: typeid.T_time_Duration, d: rt.duration.round(codegen.MetaTime.swap(0), rt.duration.MICROSECOND).to_u64() }])))
-    }
-    return rt.Iface {}
-}
-
-@overflow(wrap)
-pub fn compile_f2(javaPaths: rt.Ptr<rt.Slice<rt.Str>>, p: rt.Str) -> bool needs { rt.Go } {
-    if rt.Str.has_suffix(p, rt.text(".java")) {
-        javaPaths.set(javaPaths.get().push(p))
-        return true
-    }
-    return false
-}
-
-@overflow(wrap)
-pub fn compile_f4(env: u32, name: rt.Str) needs { rt.Go } {
-    let frame_ = rt.frame(4)
-    defer { rt.unframe(frame_) }
-    let (opts, start) = (rt.Ptr<(driver.Options, rt.Ptr<rt.clock.Stamp>)> { h: env }).get()
-    if opts.Timing {
-        let now = rt.clock.now()
-        opts.note(display.format(rt.text("%-8s %v\n"), rt.slice_at<rt.Iface>(frame_.at, [bridge.text(name), rt.Iface { t: typeid.T_time_Duration, d: rt.duration.round(now.since(start.get()), rt.duration.MICROSECOND).to_u64() }])))
-        start.set(now)
-    }
-}
-
-@overflow(wrap)
-pub fn compile_f6(env: u32) needs { rt.Go } {
-    let r = driver.CpResultPtr { h: env }
-    let _ = r.cp().Close()
-}
-
-@overflow(wrap)
-pub fn compile_f5(env: u32) needs { rt.Go } {
-    let (opts, javaPaths, javaRoot, java, opening, prefetch) = (rt.Ptr<(driver.Options, rt.Ptr<rt.Slice<rt.Str>>, rt.Map<rt.Str, rt.Str>, javasrc.Outside, Opening, rt.Ptr<i64>)> { h: env }).get()
-    let r = opening.result
-    if !opts.Libraries.is_nil() && javaPaths.get().len() == 0 {
-        // A shared library's default imports are read once: then
-        // Prefetch finds them read.
-        let (t7_, t8_, t9_, t10_, t11_) = driver.LibrariesPtr.get(opts.Libraries, opts)
-        let t12_ = r
-        let t13_ = r
-        let t14_ = r
-        let t15_ = r
-        r.set_cp(t7_)
-        t12_.set_lib(t8_)
-        t13_.set_done(t9_)
-        t14_.set_shared(t10_)
-        t15_.set_err(t11_)
-    } else {
-        let (t16_, t17_) = driver.openClassPath(opts)
-        let t18_ = r
-        r.set_cp(t16_)
-        t18_.set_err(t17_)
-        if r.err().is_nil() && javaPaths.get().len() > 0 {
-            r.set_err(driver.addJava(r.cp(), javaPaths.get(), javaRoot, opts.Jobs, java))
-        }
-        if r.err().is_nil() {
-            r.set_lib(driver.newLibrary(r.cp(), opts))
-            r.set_done(rt.Func.of(15, r.h))
-        }
-    }
-    let lib = r.lib()
-    opening.opened.finish()
-    if !lib.is_nil() {
-        let start = rt.clock.now()
-        lib.Prefetch()
-        prefetch.set(rt.clock.elapsed(start))
-    }
+    []
 }
 
 /// The class path that opens in the background, and the reading of its default imports after that.
 @repr(C)
 @derive(Copy)
-priv struct Opening { result: driver.CpResultPtr, opened: parallel.Group, prefetched: parallel.Group }
+pub struct Opening {
+    options: driver.Options
+    java_paths: arena.Row<arena.Bytes>
+    /// The root of each Java source that wasn't given by itself.
+    java_roots: arena.Table<arena.Bytes, arena.Bytes>
+    java: javasrc.Outside
+    opened: parallel.Group
+    prefetched: parallel.Group
+    result: arena.Ref<ClassPath>
+    /// How long the default imports took, in nanoseconds.
+    prefetch: rt.shared.Counter
+}
 
-priv fn Opening.wait(o: Opening) -> driver.CpResult needs { rt.Go } {
+/// The class path, or why there is none.
+@derive(Copy)
+priv struct ClassPath { opened: Option<Opened> = .None, failures: arena.Row<failures.Failure> = arena.Row {} }
+
+priv fn Opening.wait(o: Opening) -> ClassPath needs { arena.Memory } {
     o.opened.join()
-    o.result.get_()
+    o.result.get()
 }
 
-@overflow(wrap)
-pub fn compile_f10(env: u32, dir: rt.Str) -> rt.Iface needs { rt.Go } {
-    let dirs = parallel.Cache { h: env }
-    let (_, ok) = dirs.Load(bridge.text(dir))
-    if ok {
-        return rt.Iface {}
+pub fn open_in_background(opening: rt.Ptr<Opening>) needs { arena.Memory } {
+    let o = opening.get()
+    let failed: Vec<failures.Failure> = []
+    let opened = o.open(mut failed)
+    o.result.set(ClassPath { opened: opened, failures: arena.Row.of(failed) })
+    o.opened.finish()
+    if opened is .Some(found) {
+        let start = rt.clock.now()
+        found.library.Prefetch()
+        o.prefetch.set(rt.clock.elapsed(start))
     }
-    let err = disk.failed(try disk.make_folders(dir.raw()))
-    if err.is_nil() {
-        dirs.Store(bridge.text(dir), bridge.boolean(true))
-    }
-    return err
 }
 
-// openClassPath opens the class path opts names.
-@overflow(wrap)
-pub fn openClassPath(opts: driver.Options) -> (classpath.PathPtr, rt.Iface) needs { rt.Go } {
-    let jdk = opts.JDKHome
-    if rt.Str.eq(jdk, rt.Str { v: 0 }) && (!opts.NoJDK) {
-        // Without a JDK, programs can use everything but Java classes.
-        let (t1_, _) = classpath.FindJDK()
-        jdk = t1_
+priv fn Opening.open(o: Opening, mut failed: Vec<failures.Failure>) -> Option<Opened> needs { arena.Memory } {
+    let opts = o.options
+    if opts.Libraries is .Some(all) && o.java_paths.len() == 0 {
+        // A shared library's default imports are read once: then Prefetch finds them read.
+        return .Some(all.get(opts) catch { e => {
+            failed.push(e)
+            return .None
+        } })
     }
-    if rt.Str.eq(jdk, rt.Str { v: 0 }) {
-        return classpath.Open(rt.Str { v: 0 }, opts.ClassPath, opts.FriendPaths)
+    let path = open_class_path(opts, opts.ClassPath) catch { e => {
+        failed.push(e)
+        return .None
+    } }
+    if o.java_paths.len() > 0 {
+        failed = add_java(path, o.java_paths, o.java_roots, opts.Jobs, o.java)
+        if !failed.is_empty() {
+            path.close()
+            return .None
+        }
     }
-    return classpath.OpenRelease(jdk, opts.JDKRelease, opts.ClassPath, opts.FriendPaths)
+    .Some(Opened { path: path, library: library_over(path, opts) })
 }
 
-// addJava parses the module's Java sources and adds their classes to the
-// class path, ahead of its own.
-@overflow(wrap)
-pub fn addJava(cp: classpath.PathPtr, paths: rt.Slice<rt.Str>, roots: rt.Map<rt.Str, rt.Str>, jobs: i64, outside: javasrc.Outside) -> rt.Iface needs { rt.Go } {
-    let files = { let t1_ = paths.len(); rt.Slice.make<javasrc.FilePtr>(t1_, t1_) }
-    let errs = { let t2_ = paths.len(); rt.Slice.make<rt.Iface>(t2_, t2_) }
-    parallel(paths.len(), jobs, .Java {
-        paths: paths, errors: errs, files: files, roots: roots,
-    })
-    let err = failures.join(errs)
-    if !err.is_nil() {
-        return err
-    }
-    let _ = driver.addJavaSet(cp, files, outside)
-    return rt.Iface {}
+// Without a JDK, programs can use everything but Java classes.
+fn jdk_of(opts: driver.Options) -> arena.Bytes needs { arena.Memory } {
+    if !opts.JDKHome.is_empty() || opts.NoJDK { return opts.JDKHome }
+    classpath.find_jdk() catch { _ => arena.Bytes {} }
 }
 
-// newLibrary returns the library over cp, set up as opts says.
-@overflow(wrap)
-pub fn newLibrary(cp: classpath.PathPtr, opts: driver.Options) -> check.LibraryPtr needs { rt.Go } {
-    let lib = check.NewLibrary(cp)
-    lib.set_Module(opts.ModuleName)
-    lib.set_NoJVMDefault(opts.NoJVMDefault)
-    lib.set_JVMDefaultCompat(opts.JVMDefaultCompat)
-    lib.set_Parcelize(opts.Parcelize)
-    lib.set_ParcelAnnotations(opts.ParcelAnnotations)
-    lib.set_Compose(opts.Compose)
-    lib.set_OptIns(opts.OptIns)
-    lib.SetAPIVersion(opts.APIVersion)
-    lib.set_nullness(opts.Nullness)
-    if opts.JavaTypes {
-        lib.JavaTypes()
-    }
-    if opts.Serialization {
-        lib.EnableSerialization()
-    }
-    return lib
+fn open_class_path(opts: driver.Options, entries: arena.Row<arena.Bytes>) -> classpath.Path needs { arena.Memory } fails { failures.Failure } {
+    let home = jdk_of(opts)
+    classpath.open(home, if home.is_empty() { 0 } else { opts.JDKRelease }, entries, opts.FriendPaths)?
 }
 
-/// Parses a source file. If it has syntax errors, it returns all of them, as kotlinc reports them (see syntaxErrors), with
-/// the file as far as parsing recovered: without the declarations and statements that failed, or nil if it can't. The
-/// second list are errors where lowering is stricter than kotlinc's parser, which checkRecovered reports unless the checker
-/// reports an error on the same line.
-pub fn parse(path: rt.Str, src: rt.Str) -> (syntax.FilePtr, rt.Slice<syntax.ErrorPtr>, rt.Slice<syntax.ErrorPtr>) needs { rt.Go } {
+/// Parses the module's Java sources and adds their classes to the class path, ahead of its own.
+priv fn add_java(cp: classpath.Path, paths: arena.Row<arena.Bytes>, roots: arena.Table<arena.Bytes, arena.Bytes>, jobs: i64, outside: javasrc.Outside) -> Vec<failures.Failure> needs { arena.Memory } {
+    let files = arena.Row.zeros<javasrc.SourceFile>(paths.len())
+    let unread = reports(paths.len())
+    parallel(paths.len(), jobs, .Java { paths: paths, failed: unread, files: files, roots: roots })
+    let failed = reported(unread)
+    if failed.is_empty() {
+        let set = javasrc.SourceSet.of(files.view(), outside)
+        cp.add_sources(arena.Row.of<classpath.Source>([classpath.Source.of(name, set) for name in set.names().view()]))
+    }
+    failed
+}
+
+/// The library that a class path is to the checker, set up as the options say.
+fn library_over(path: classpath.Path, opts: driver.Options) -> check.LibraryPtr needs { arena.Memory } {
+    let library = check.NewLibrary(path)
+    library.set_Module(opts.ModuleName)
+    library.set_NoJVMDefault(opts.NoJVMDefault)
+    library.set_JVMDefaultCompat(opts.JVMDefaultCompat)
+    library.set_Parcelize(opts.Parcelize)
+    library.set_ParcelAnnotations(opts.ParcelAnnotations)
+    library.set_Compose(opts.Compose)
+    library.set_OptIns(opts.OptIns)
+    library.SetAPIVersion(opts.APIVersion)
+    library.set_nullness(opts.Nullness)
+    if opts.JavaTypes { library.JavaTypes() }
+    if opts.Serialization { library.EnableSerialization() }
+    library
+}
+
+/// Parses a source file. If it has syntax errors, it returns all of them, as kotlinc reports them (see `syntax_errors`), with
+/// the file as far as parsing recovered: without the declarations and statements that failed. The
+/// second list are errors where lowering is stricter than kotlinc's parser, which count unless the checker reports an
+/// error on the same line.
+pub fn parse(path: arena.Bytes, src: arena.Bytes) -> (syntax.FilePtr, arena.Row<syntax.ErrorPtr>, arena.Row<syntax.ErrorPtr>) needs { arena.Memory } {
     let s = psi.Parse(path, src)
     defer s.release()
     // A file with an error in its tree has errors even if lowering leaves them all to the checker.
-    if s.Diagnostics().len() == 0 {
-        let (file, errors) = lower.File(s)
-        if errors.len() == 0 { return (file, rt.Slice<syntax.ErrorPtr> {}, rt.Slice<syntax.ErrorPtr> {}) }
-    }
-    let (recovered, errors, left_out) = driver.lowerRecovering(s)
-    let reported = if recovered.is_nil() { rt.Slice<syntax.ErrorPtr> {} } else { recovered.Errors() }
-    let (hard, soft) = driver.syntaxErrors(path, src, s, errors, left_out, reported)
+    let (file, errors) = lower.File(s)
+    if s.Diagnostics().len() == 0 && errors.len() == 0 { return (file, arena.Row<syntax.ErrorPtr> {}, arena.Row<syntax.ErrorPtr> {}) }
+    let (recovered, left_out) = lower.FileRecovering(s)
+    let (hard, soft) = syntax_errors(path, src, s, errors.view(), left_out.view(), recovered.Errors().view())
     (recovered, hard, soft)
 }
 
-/// Notes what recovery left out of files: all of every file if one can't be recovered, as none is then checked.
-@overflow(wrap)
-priv fn Options.list_lost(o: Options, paths: rt.Slice<rt.Str>, sources: rt.Slice<rt.Str>, files: rt.Slice<syntax.FilePtr>, unrecovered: bool) needs { rt.Go } {
-    let text: Vec<u8> = []
-    for i in 0i64..files.len() {
-        let spans = if unrecovered {
-            let end = syntax.Pos { Line: rt.Str.count(sources.at(i), rt.text("\n")) + 2, Col: 1 }
-            rt.slice_of<syntax.Span>([syntax.Span { From: syntax.Pos { Line: 1, Col: 1 }, To: end }])
-        } else if files.at(i).Lost().is_nil() { continue } else { files.at(i).Lost().Dropped() }
-        for span in spans.view() {
-            text.push_bytes(paths.at(i).raw())
-            text.push_bytes(std.bytes.of_str("\t${span.From.Line}:${span.From.Col}-${span.To.Line}:${span.To.Col}\tdropped\n"))
-        }
-    }
-    o.note(rt.Str.copy_bytes(text))
-}
-
-priv fn Options.note(o: Options, text: rt.Str) needs { rt.Go } { o.Notes.set(o.Notes.get().concat(text)) }
-
-/// Joins errors in the order in which JetBrains' compiler prints them: by the path of the file, then by the position in it.
+/// The problems for errors in the order in which JetBrains' compiler prints them: by the path of the file, then by the position in it.
 /// Those at the same place stay as they were found.
-priv fn in_order(errors: rt.Slice<syntax.ErrorPtr>) -> rt.Iface needs { rt.Go } {
-    let sorted = rt.Slice.make<(rt.Str, syntax.ErrorPtr)>(0, errors.len())
-    let (path, key) = (rt.Str.empty(), rt.Str.empty())
-    for i in 0i64..errors.len() {
-        let error = errors.at(i)
+fn in_order(errors: [syntax.ErrorPtr]) -> Vec<Problem> needs { arena.Memory } {
+    let sorted = arena.Row.with_room<(arena.Bytes, syntax.ErrorPtr)>(errors.len().to_i64())
+    let (path, key) = (arena.Bytes {}, arena.Bytes {})
+    for error in errors {
         if !error.File().eq(path) {
             path = error.File()
             key = path_order(path)
         }
-        sorted = sorted.push((key, error))
+        sorted.push((key, error))
     }
     sorted.stable_sort_by({ a, b =>
-        let files = rt.Str.cmp(a.0, b.0)
+        let files = a.0.cmp(b.0)
         files < 0 || (files == 0 && before(a.1.Pos(), b.1.Pos()))
     })
-    let group = rt.Slice.make<rt.Iface>(0, sorted.len())
-    for i in 0i64..sorted.len() { group = group.push(sorted.at(i).1.as_node()) }
-    failures.join(group)
+    [Problem.Diagnostic(error) for (_, error) in sorted.view()]
 }
 
 /// A key that sorts files as JetBrains' compiler does: by the absolute path without `.` and `..`, however the file was given,
 /// and by its UTF-16 units, whose order differs from that of UTF-8's bytes outside the basic plane.
-priv fn path_order(path: rt.Str) -> rt.Str needs { rt.Go } {
+priv fn path_order(path: arena.Bytes) -> arena.Bytes needs { arena.Memory } {
     if path.is_empty() { return path }
-    let style = rt.paths.host()
-    let full = if style.windows {
-        let (full, unknown) = filetree.absolute(path)
-        if unknown.is_nil() { full } else { path }
-    } else if style.is_absolute(path) { style.clean(path) } else {
-        // Not `Getwd`, which can give a name with links in it: Java uses the folder itself.
-        style.join([rt.native.current_dir(rt.Ptr.new<i64>(0)), path])
-    }
+    let full = disk.absolute_without_links(path.view()) ?? { disk.clean(path.view()) }
     let key = Vec.new<u8>()
-    for given in jvmstring.units(full.raw()) {
+    for given in jvmstring.units(full) {
         // Java's `\` is a `/` here, also in a name on Linux, where a backslash is a character like any other.
         let unit = if given == 0x5c { 0x2f } else { given }
         key.push((unit >> 8).to_u8())
         key.push((unit & 255).to_u8())
     }
-    rt.Str.copy_bytes(key[0..key.len()])
+    arena.Bytes.of(key[0..key.len()])
 }
 
-@overflow(wrap)
-pub fn checkRecovered(files: rt.Slice<syntax.FilePtr>, errLists: rt.Slice<rt.Slice<syntax.ErrorPtr>>, softLists: rt.Slice<rt.Slice<syntax.ErrorPtr>>, lib: check.LibraryPtr, opts: driver.Options, major: u16, diags: rt.Slice<syntax.ErrorPtr>, warnings: rt.Ptr<rt.Slice<syntax.ErrorPtr>>) -> rt.Iface needs { rt.Go } {
-    let diags = diags
-    let syntaxLines = rt.Map.make<rt.Str, rt.Map<i64, syntax.ErrorLine>>(0)
-    let errLines = rt.Map.make<rt.Str, rt.Map<i64, bool>>(0)
-    // the lines with syntax errors. Only these hide what comes after them:
-    // kotlinc resolves the rest of a statement with an illegal escape.
-    for i in 0i64..errLists.len() {
-        let es = errLists.at(i)
-        let ps = rt.Slice<syntax.Pos> {}
-        let lines = rt.Map.make<i64, bool>(0)
-        for j in 0i64..es.len() {
-            let e = es.at(j)
-            if e.Name().is("SYNTAX") { ps = ps.push(e.Pos()) }
-            lines.set(e.Pos_Line(), true)
-        }
-        let t7_ = syntax.NewErrorLines(files.at(i), ps)
-        syntaxLines.set(files.at(i).Path(), t7_)
-        errLines.set(files.at(i).Path(), lines)
-    }
-    // A multiplatform module's expect declarations are matched with the
-    // actual ones that recovery kept, as in the module's check.
-    if opts.MultiPlatform {
-        check.ExpectView(files)
-    }
-    let checked = check.CheckOptions(files, lib, opts.Jobs, check.Options { JVMTarget: major, Warnings: true, Recovered: true, ExtraWarnings: opts.ExtraWarnings, ExperimentalWarnings: opts.ExperimentalWarnings, ConsistentCopyVisibility: opts.ConsistentCopyVisibility, ReturnValues: opts.ReturnValues, EscapingFunctions: opts.EscapingFunctions, KotlinPackage: !opts.AllowKotlinPackage, Features: opts.Features, NotMultiplatform: !opts.MultiPlatform, Fragments: opts.Fragments, Lenient: opts.Lenient, SeparateKmp: opts.SeparateKmp && opts.MultiPlatform, MatchExpects: opts.MultiPlatform, ExpectActualClasses: opts.ExpectActualClasses || (!opts.MultiPlatform) })
-    // Expect and actual classes aren't in Beta here unless the
-    // compilation is multiplatform and they are.
-    let checkerLines = rt.Map.make<rt.Str, rt.Map<i64, bool>>(0)
-    for index in 0i64..checked.len() {
-        let e = checked.at(index)
-        if e.IsWarning() {
-            warnings.set(warnings.get().push(e))
-            continue
-        }
-        if e.Name().is("SYNTAX") && errLines.get(e.File()).get(e.Pos_Line()) {
-            continue
-        }
-        if (!syntax.ErrorLines_Hides(syntaxLines.get(e.File()), e.Pos())) || e.Name().is("VARIABLE_WITH_NO_TYPE_NO_INITIALIZER") {
-            diags = diags.push(e)
-            if checkerLines.get(e.File()).is_nil() {
-                checkerLines.set(e.File(), rt.Map.make<i64, bool>(0))
-            }
-            checkerLines.get(e.File()).set(e.Pos_Line(), true)
-        }
-    }
-    for index in 0i64..softLists.len() {
-        let es = softLists.at(index)
-        for index in 0i64..es.len() {
-            let e = es.at(index)
-            if !checkerLines.get(e.File()).get(e.Pos_Line()) {
-                diags = diags.push(e)
-            }
-        }
-    }
-    return in_order(diags)
+/// A Java file of the source root `root` without the top-level classes that kotlinc doesn't find there. It looks a class pkg.Name up
+/// as the file pkg/Name.java under the root. So another class of that file, and every class of a file in another directory than
+/// its package's, are missing to the Kotlin code, which sees the Java types that name them as classes it can't access. So are the
+/// package's annotations of a package-info.java in another directory.
+fn found_in_root(file: javasrc.SourceFile, root: arena.Bytes) -> javasrc.SourceFile needs { arena.Memory } {
+    let inside = disk.inside(root.view(), file.path.view()) ?? { return file }
+    let path = rt.paths.host().to_slash(arena.Bytes.of(inside))
+    let start = path.last_index(arena.text("/")) + 1
+    let folder = path.sub(0, start).trim_suffix(arena.text("/"))
+    if !folder.eq(file.package().replace_all(arena.text("."), arena.text("/"))) { return file.with_only(.None) }
+    file.with_only(.Some(path.from(start).trim_suffix(arena.text(".java"))))
 }
 
-// planMetro returns the files, parsed again from srcs, to check with what
-// the Metro plugin adds to them, in lib, and the files of Kotlin it adds.
-@overflow(wrap)
-pub fn planMetro(files: rt.Slice<syntax.FilePtr>, srcs: rt.Slice<rt.Str>, lib: check.LibraryPtr, jobs: i64, features: u32) -> (rt.Slice<syntax.FilePtr>, rt.Iface) needs { rt.Go } {
-    let (plan, errs) = check.PlanMetro(files, lib, features)
-    if errs.len() > 0 {
-        return (rt.Slice<syntax.FilePtr> {}, in_order(errs))
-    }
-    let again = rt.Ptr.new<rt.Slice<syntax.FilePtr>>(rt.Slice.make<syntax.FilePtr>(files.len(), files.len() + plan.Files().len()))
-    parallel(files.len(), jobs, .Reparse {
-        output: again.get(), files: files, sources: srcs,
-    })
-    let items = plan.Files()
-    for index in 0i64..items.len() {
-        let f = items.at(index)
-        let (pf, perrs) = lower.parse(f.Path, f.Src)
-        if perrs.len() > 0 {
-            return (rt.Slice<syntax.FilePtr> {}, syntax.ErrorPtr.as_node(perrs.at(0)))
-        }
-        again.set(again.get().push(pf))
-    }
-    lib.set_MetroPlan(plan)
-    return (again.get(), rt.Iface {})
-}
-
-// hasMethod reports whether class name on class path cp has method
-// name with descriptor desc.
-@overflow(wrap)
-pub fn hasMethod(cp: classpath.PathPtr, class: rt.Str, name: rt.Str, desc: rt.Str) -> bool needs { rt.Go } {
-    let (info, err) = cp.Load(class)
-    if !err.is_nil() {
-        return false
-    }
-    let items = info.Methods()
-    for index in 0i64..items.len() {
-        let m = items.at(index)
-        if rt.Str.eq(m.Name, name) && rt.Str.eq(m.Desc, desc) {
-            return true
-        }
-    }
-    return false
-}
-
-// write writes the class file data of class name, in internal form, to
-// its file under outDir. An error stays with w. A name whose file would
-// not be under outDir is one, and nothing is written for it.
-@overflow(wrap)
-pub fn ClassWriterPtr.write(w: driver.ClassWriterPtr, outDir: rt.Str, name: rt.Str, data: rt.Slice<u8>) needs { rt.Go } {
-    let (path, err) = driver.classFilePath(outDir, name)
-    let mutex = rt.shared.Mutex { h: ClassWriter_mu.embedded(w.h) }
-    if err.is_nil() {
-        mutex.lock()
-        w.set_names(w.names().push(name))
-        w.set_paths(w.paths().push(path))
-        mutex.unlock()
-        let bytes = classfile.SetMajor(data, w.major())
-        let start = rt.clock.now()
-        err = gen.call_Str__error(w.mkdir(), rt.paths.host().dir(path))
-        if err.is_nil() { err = disk.failed(try disk.write(path.raw(), bytes.raw())) }
-        let _ = (rt.shared.Counter { h: ClassWriter_nanos.embedded(w.h) }).add(rt.clock.elapsed(start))
-        let _ = (rt.shared.Counter { h: ClassWriter_count.embedded(w.h) }).add(1)
-    }
-    if !err.is_nil() {
-        mutex.lock()
-        w.set_errs(w.errs().push(err))
-        mutex.unlock()
-    }
-}
-
-// finish returns the errors of the writes, which must be done. The files
-// created ahead that weren't written are removed.
-@overflow(wrap)
-pub fn ClassWriterPtr.finish(w: driver.ClassWriterPtr) -> rt.Iface needs { rt.Go } {
-    if !w.ahead().is_nil() {
-        w.ahead().finish(w.paths())
-    }
-    return failures.join(w.errs())
-}
-
-// writeModule writes META-INF/<module>.kotlin_module, which lists the
-// file facades of each package, as kotlinc does: Kotlin compilers and
-// reflection read it to find top-level declarations.
-// optional are the metadata of the module's optional annotation classes
-// without actual ones.
-@overflow(wrap)
-pub fn writeModule(opts: driver.Options, files: rt.Slice<syntax.FilePtr>, hasFacade: rt.Slice<bool>, optional: codegen.OptionalAnnotations) -> rt.Iface needs { rt.Go } {
-    let packages: Vec<metadata.ModulePackage> = []
-    // Where each one is.
-    let known = Map.new<Vec<u8>, u64>()
-    for i in 0i64..files.len() {
-        let f = files.at(i)
-        if !hasFacade.at(i) {
-            continue
-        }
-        let pkg = rt.Str { v: 0 }
-        let name = f.Class()
-        let j = rt.native.last_index_byte_str(name, 47)
-        if j >= 0 {
-            let t3_ = rt.Str.replace_all(name.sub(0, j), rt.text("/"), rt.text("."))
-            let t4_ = name.from(j + 1)
-            pkg = t3_
-            name = t4_
-        }
-        let part = metadata.ModulePart { name: name.raw().to_vec(), facade: [] }
-        if !rt.Str.eq(f.Part(), rt.Str { v: 0 }) {
-            let t5_ = rt.native.last_index_byte_str(f.Facade(), 47)
-            part.facade = f.Facade().from(t5_ + 1).raw().to_vec()
-        }
-        let at = known.lookup(pkg.raw().to_vec()) ?? packages.len()
-        if at == packages.len() {
-            known.insert(pkg.raw().to_vec(), at)
-            packages.push(metadata.ModulePackage { name: pkg.raw().to_vec(), parts: [] })
-        }
-        packages[at].parts.push(move part)
-    }
-    let module = opts.ModuleName
-    if rt.Str.eq(module, rt.Str { v: 0 }) {
-        module = rt.text("main")
-    }
-    let dir = rt.paths.host().join([opts.OutDir, rt.text("META-INF")])
-    let err = disk.failed(try disk.make_folders(dir.raw()))
-    if !err.is_nil() {
-        return err
-    }
-    // As kotlinc names it: a Gradle module name, root:project, has a ':'.
-    let file = rt.Str.replace_all(module, rt.text(":"), rt.text("_")).concat(rt.text(".kotlin_module"))
-    return disk.failed(try disk.write(rt.paths.host().join([dir, file]).raw(), metadata.write_module(move packages, optional.classes, optional.declarations)))
-}
-
-// classFilePath returns the path of the class file of class name, in
-// internal form (a/b/C), under outDir. The name's segments, separated by
-// '/', must not be empty, "." or "..", and it must have no backslash, a
-// separator on Windows: such a name, of a declaration in backticks or of
-// a method read from the class path, would put the file outside outDir.
-@overflow(wrap)
-pub fn classFilePath(outDir: rt.Str, name: rt.Str) -> (rt.Str, rt.Iface) needs { rt.Go } {
-    let frame_ = rt.frame(8)
-    defer { rt.unframe(frame_) }
-    let ok = rt.Ptr.at<bool>(frame_.at, !rt.Str.contains_rune(name, 92))
-    rt.Str.each_part(name, rt.text("/"), { part => validate_segment(ok, part) })
-    let rel = rt.paths.host().from_slash(name).concat(rt.text(".class"))
-    if (!ok.get()) || (!rt.paths.host().is_local(rel)) {
-        return (rt.Str { v: 0 }, display.failure(rt.text("can't write class %q: its name would put its file outside %s"), rt.slice_at<rt.Iface>(frame_.at + 2, [bridge.text(name), bridge.text(outDir)])))
-    }
-    return (rt.paths.host().join([outDir, rel]), rt.Iface {})
-}
-
-@overflow(wrap)
-priv fn validate_segment(ok: rt.Ptr<bool>, part: rt.Str) -> bool needs { rt.Go } {
-    let seg = part
-    ok.set(ok.get() && !rt.Str.eq(seg, rt.Str { v: 0 }) && !seg.is(".") && !seg.is(".."))
-    return true
-}
-
-/// The file of a tree with errors as far as it can be recovered, or nil if it can't; the first error of each declaration that
-/// `lower.File` refuses; and the errors of the declarations and statements left out of the file.
-pub fn lowerRecovering(s: psi.SnapshotPtr) -> (syntax.FilePtr, rt.Slice<syntax.ErrorPtr>, rt.Slice<syntax.ErrorPtr>) needs { rt.Go } {
-    let (file, errors, left_out) = (rt.Ptr.new<syntax.FilePtr>(syntax.FilePtr {}), rt.Ptr.new<rt.Slice<syntax.ErrorPtr>>(rt.Slice<syntax.ErrorPtr> {}), rt.Ptr.new<rt.Slice<syntax.ErrorPtr>>(rt.Slice<syntax.ErrorPtr> {}))
-    let catch_ = rt.catch_new()
-    rt.go(rt.Func.of(696, rt.Ptr.new<(u32, u32, psi.SnapshotPtr, rt.Ptr<syntax.FilePtr>, rt.Ptr<rt.Slice<syntax.ErrorPtr>>, rt.Ptr<rt.Slice<syntax.ErrorPtr>>)>((catch_, 0u32, s, file, errors, left_out)).h))
-    rt.catch_wait(catch_)
-    (file.get(), errors.get(), left_out.get())
-}
-
-pub fn lowerRecovering_run(env: u32) needs { rt.Go } {
-    let (catch_, _, s, file, errors, left_out) = (rt.Ptr<(u32, u32, psi.SnapshotPtr, rt.Ptr<syntax.FilePtr>, rt.Ptr<rt.Slice<syntax.ErrorPtr>>, rt.Ptr<rt.Slice<syntax.ErrorPtr>>)> { h: env }).get()
-    rt.catch_begin(catch_)
-    lowerRecovering_body(s, file, errors, left_out)
-    rt.catch_end()
-}
-
-priv fn lowerRecovering_body(s: psi.SnapshotPtr, file: rt.Ptr<syntax.FilePtr>, errors: rt.Ptr<rt.Slice<syntax.ErrorPtr>>, left_out: rt.Ptr<rt.Slice<syntax.ErrorPtr>>) needs { rt.Go } {
-    let frame_ = rt.frame(1)
-    defer { rt.unframe(frame_) }
-    let mark_ = rt.defer_mark()
-    defer { rt.defer_end(mark_) }
-    rt.defer_call(rt.recovering(rt.Func.of(695, rt.Ptr.at<(rt.Ptr<syntax.FilePtr>, rt.Ptr<rt.Slice<syntax.ErrorPtr>>)>(frame_.at, (file, left_out)).h)))
-    errors.set(lower.File(s).1)
-    let (recovered, refused) = lower.FileRecovering(s)
-    file.set(recovered)
-    left_out.set(refused)
-}
-
-@overflow(wrap)
-pub fn lowerRecovering_f1(env: u32) needs { rt.Go } {
-    let (f_res, errs_res) = (rt.Ptr<(rt.Ptr<syntax.FilePtr>, rt.Ptr<rt.Slice<syntax.ErrorPtr>>)> { h: env }).get()
-    let direct_ = rt.direct()
-    // A file with syntax errors can hold what lowering has no case for;
-    // it is then left unchecked, with those errors.
-    if !gen.recovered(direct_).is_nil() {
-        let t1_ = syntax.FilePtr {}
-        let t2_ = rt.Slice<syntax.ErrorPtr> {}
-        f_res.set(t1_)
-        errs_res.set(t2_)
-    }
-}
-
-// javaRootClasses leaves out of f, a Java source of the source root
-// root, the top-level classes that kotlinc doesn't find there: it looks
-// a class pkg.Name up as the file pkg/Name.java under the root, so
-// another class of that file, and every class of a file in another
-// directory than its package's, are missing to the Kotlin code, which
-// sees the Java types that name them as classes it can't access (as the
-// test infrastructure's java-sources directory has them). So are the
-// package's annotations of a package-info.java in another directory.
-@overflow(wrap)
-pub fn javaRootClasses(f: javasrc.FilePtr, root: rt.Str) needs { rt.Go } {
-    let rel = disk.inside(root.raw(), f.Path().raw()) ?? { return }
-    let (dir, file) = rt.paths.host().split(rt.paths.host().to_slash(rt.Str.copy_bytes(rel)))
-    if !rt.Str.eq(rt.Str.trim_suffix(dir, rt.text("/")), rt.Str.replace_all(f.Package(), rt.text("."), rt.text("/"))) {
-        f.keep_class(.None)
-        return
-    }
-    f.keep_class(.Some(rt.Str.trim_suffix(file, rt.text(".java"))))
-}
-
-// addJavaSet adds the classes of parsed Java sources files to the class
-// path, ahead of its own, and returns them.
-@overflow(wrap)
-pub fn addJavaSet(cp: classpath.PathPtr, files: rt.Slice<javasrc.FilePtr>, outside: javasrc.Outside) -> javasrc.SetPtr needs { rt.Go } {
-    let set = javasrc.NewSet(files)
-    set.set_outside(outside)
-    // The named Java modules of the sources' module-info.java files.
-    let modules = rt.Map.make<javasrc.FilePtr, rt.Func>(0)
-    let sources = rt.Slice<classpath.Source> {}
-    let items = set.Names()
-    for index in 0i64..items.len() {
-        let name = items.at(index)
-        let module = rt.Func {}
-        let f = set.Module(name)
-        if !f.is_nil() {
-            module = modules.get(f)
-            if module.is_nil() {
-                module = parallel.class_info(rt.Func.of(3, rt.Ptr.new<(javasrc.SetPtr, javasrc.FilePtr)>((set, f)).h))
-                modules.set(f, module)
-            }
-        }
-        let info = parallel.class_info(rt.Func.of(4, rt.Ptr.new<(javasrc.SetPtr, rt.Str)>((set, name)).h))
-        sources = sources.push(classpath.Source { name: name, info: info, module: module })
-    }
-    cp.AddSources(sources)
-    return set
-}
-
-@overflow(wrap)
-pub fn addJavaSet_f1(env: u32) -> (classfile.InfoPtr, rt.Iface) needs { rt.Go } {
-    let (set, f) = (rt.Ptr<(javasrc.SetPtr, javasrc.FilePtr)> { h: env }).get()
-    return set.ModuleInfo(f)
-}
-
-@overflow(wrap)
-pub fn addJavaSet_f2(env: u32) -> (classfile.InfoPtr, rt.Iface) needs { rt.Go } {
-    let (set, name) = (rt.Ptr<(javasrc.SetPtr, rt.Str)> { h: env }).get()
-    return set.Info(name)
-}
-
-// Compile compiles the given .kt files into class files in opts.OutDir.
-// The .java files among them are the module's Java sources, whose
-// declarations the Kotlin code sees, as kotlinc's; javac compiles them.
-// Diagnostics are returned as a joined error.
-@overflow(wrap)
-pub fn Compile(paths: rt.Slice<rt.Str>, opts: driver.Options) -> rt.Iface needs { rt.Go } {
-    let (_, err) = driver.CompileWarnings(paths, opts)
-    return err
-}

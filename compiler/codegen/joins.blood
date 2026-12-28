@@ -1,132 +1,111 @@
+/// The value of a branch can have another integer type than the whole `if`, `when`, `try`
+/// or `?:`. The 1 in `if (c) 1 else aLong` is an Int for K2, and the 300 in
+/// `val x: Long? = if (c) { 300 ?: return } else null` is a Long in an elvis that is an Int.
+/// As in kotlinc, the code converts such a value where the branches meet.
 namespace codegen
 
-// The value of a branch can have another integer type than the whole `if`, `when`, `try`
-// or `?:`. The 1 in `if (c) 1 else aLong` is an Int for K2, and the 300 in
-// `val x: Long? = if (c) { 300 ?: return } else null` is a Long in an elvis that is an Int.
-// As in kotlinc, the code converts such a value where the branches meet.
-
 /// Whether both are integer types, nullable or not, but not the same one.
-fn other_integer(a: types.Type, b: types.Type) -> bool needs { rt.Go } {
+fn other_integer(a: types.Type, b: types.Type) -> bool needs { arena.Memory } {
     let left = held_on_stack(a)
     let right = held_on_stack(b)
     if signed_integer(left) && signed_integer(right) {
-        left.K != right.K
+        left.kind != right.kind
     } else {
-        codegen.unsignedClass(left) && codegen.unsignedClass(right) && !rt.Str.eq(types.ClassSymPtr.Name(left.C), types.ClassSymPtr.Name(right.C))
+        unsignedClass(left) && unsignedClass(right) && left.class.Name().view() != right.class.Name().view()
     }
 }
 
 /// The type of the value on the stack. That of a `ULong & UInt` is a ULong, and that of a
 /// `T : Int?` an Int?.
-priv fn held_on_stack(t: types.Type) -> types.Type needs { rt.Go } {
+priv fn held_on_stack(t: types.Type) -> types.Type needs { arena.Memory } {
     let held = types.HeldAs(t)
     if held.IsParam() { types.Erase(held) } else { held }
 }
 
-fn is_integer(t: types.Type) -> bool needs { rt.Go } {
-    signed_integer(t) || codegen.unsignedClass(t)
+fn is_integer(t: types.Type) -> bool needs { arena.Memory } {
+    signed_integer(t) || unsignedClass(t)
 }
 
-priv fn signed_integer(t: types.Type) -> bool needs { rt.Go } {
-    t.K == types.Int || t.K == types.Long || t.K == types.Short || t.K == types.Byte
+priv fn signed_integer(t: types.Type) -> bool {
+    t.kind == .Int || t.kind == .Long || t.kind == .Short || t.kind == .Byte
 }
 
 /// The integer type `t` without its box.
-fn integer_value(t: types.Type) -> types.Type needs { rt.Go } {
+fn integer_value(t: types.Type) -> types.Type needs { arena.Memory } {
     let value = held_on_stack(t).NonNull()
-    value.B = false
+    value.is_boxed = false
     value
 }
 
 /// Converts the value on the stack to `to`, another integer type. Neither is nullable.
-fn GenPtr.convert_integer(g: codegen.GenPtr, from: types.Type, to: types.Type) needs { rt.Go } {
+fn GenPtr.convert_integer(g: codegen.GenPtr, from: types.Type, to: types.Type) needs { arena.Memory } {
     if signed_integer(from) {
         g.convert(from, to)
         return
     }
     g.keepCast()
-    let had = codegen.unsignedWidth(from)
-    let wants = codegen.unsignedWidth(to)
+    let had = kind_of(from).unsigned_width() ?? 0
+    let wants = kind_of(to).unsigned_width() ?? 0
     if had == 64 {
-        g.code().Op(136)
+        g.op(jvm.L2I)
     }
     if wants == 64 {
-        g.code().Op(133)
-        g.code().Lconst((1i64 << had) - 1)
-        g.code().Op(127)
+        g.op(jvm.I2L)
+        g.long((1i64 << had) - 1)
+        g.op(jvm.LAND)
     } else if wants < had && wants < 32 {
-        g.code().Op(if wants == 8 { 145 } else { 147 })
+        g.op(if wants == 8 { jvm.I2B } else { jvm.I2S })
     } else if had < 32 {
-        g.code().Iconst((1i32 << had.to_i32()) - 1)
-        g.code().Op(126)
+        g.int((1i32 << had.to_i32()) - 1)
+        g.op(jvm.IAND)
     }
 }
 
 /// Whether `x`, of type `own`, is of an integer type and has a branch of another one.
-fn converts_a_branch(x: syntax.Node, own: types.Type) -> bool needs { rt.Go } {
-    if !codegen.is_integer(types.HeldAs(own)) {
+fn converts_a_branch(x: syntax.Node, own: types.Type) -> bool needs { arena.Memory } {
+    if !is_integer(types.HeldAs(own)) {
         return false
     }
     match syntax.node(x) {
         .If(i) => {
-            if codegen.block_converts(i.Then(), own) || codegen.block_converts(i.Else(), own) {
+            if block_converts(i.Then(), own) || block_converts(i.Else(), own) {
                 return true
             }
-            codegen.chained_if(i) is .Some(link) && codegen.converts_a_branch(link.as_node(), own)
+            chained_if(i) is .Some(link) && converts_a_branch(link.as_node(), own)
         }
-        .When(w) => {
-            let branches = w.Branches()
-            for i in 0i64..branches.len() {
-                if codegen.block_converts(branches.at(i).Body(), own) {
-                    return true
-                }
-            }
-            false
-        }
-        .Try(t) => {
-            let catches = t.Catches()
-            for i in 0i64..catches.len() {
-                if codegen.block_converts(catches.at(i).Body(), own) {
-                    return true
-                }
-            }
-            codegen.block_converts(t.Body(), own)
-        }
+        .When(w) => w.Branches().view().any({ b => block_converts(b.Body(), own) })
+        .Try(t) => block_converts(t.Body(), own) || t.Catches().view().any({ c => block_converts(c.Body(), own) })
         .Binary(b) => {
             if b.Op() != syntax.ELVIS {
                 return false
             }
             // The right side of a value that is never null isn't evaluated.
-            let left = syntax.node(b.X()).Type()
-            let right_runs = types.MayBeNull(left) || codegen.nullableRef(left)
-            codegen.other_integer(left, own) || right_runs && codegen.other_integer(syntax.node(b.Y()).Type(), own)
+            let left = type_of(b.X())
+            let right_runs = types.MayBeNull(left) || nullableRef(left)
+            other_integer(left, own) || right_runs && other_integer(type_of(b.Y()), own)
         }
         _ => false
     }
 }
 
 /// The value after a jump, as in `{ return null; 2L }`, never gets there.
-priv fn block_converts(b: syntax.BlockPtr, own: types.Type) -> bool needs { rt.Go } {
-    if b.is_nil() || b.T_K() == types.Nothing {
+priv fn block_converts(b: syntax.BlockPtr, own: types.Type) -> bool needs { arena.Memory } {
+    if b.is_nil() || b.T_kind() == .Nothing {
         return false
     }
-    let value = codegen.block_value(b)
-    !value.is_nil() && codegen.other_integer(syntax.node(value).Type(), own)
+    block_value(b) is .Some(value) && other_integer(type_of(value), own)
 }
 
-/// The expression that ends `b`, or nil.
-priv fn block_value(b: syntax.BlockPtr) -> syntax.Node needs { rt.Go } {
-    if !b.is_nil() && b.Stmts().len() > 0 && syntax.node(b.Stmts().at(b.Stmts().len() - 1)) is .ExprStmt(s) {
-        s.X()
-    } else {
-        syntax.Node {}
-    }
+/// The expression that ends a block, if one does.
+fn block_value(b: syntax.BlockPtr) -> Option<syntax.Node> needs { arena.Memory } {
+    if b.is_nil() { return .None }
+    let all = b.Stmts().view()
+    if !all.is_empty() && syntax.node(all[all.len() - 1]) is .ExprStmt(s) { .Some(s.X()) } else { .None }
 }
 
 /// The `if` of an `else if`, which kotlinc makes one value with `x`. One in braces isn't.
-fn chained_if(x: syntax.IfPtr) -> Option<syntax.IfPtr> needs { rt.Go } {
-    let value = codegen.block_value(x.Else())
-    if !value.is_nil() && syntax.Pos.same(x.Else().End(), syntax.Pos {}) && syntax.node(value) is .If(link) && !link.Else().is_nil() {
+fn chained_if(x: syntax.IfPtr) -> Option<syntax.IfPtr> needs { arena.Memory } {
+    if block_value(x.Else()) is .Some(value) && syntax.Pos.same(x.Else().End(), syntax.Pos {}) && syntax.node(value) is .If(link) && !link.Else().is_nil() {
         .Some(link)
     } else {
         .None

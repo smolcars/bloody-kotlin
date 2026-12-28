@@ -1,0 +1,99 @@
+/// `a?.b = v`, `a?.b op= v` and `a?.b++`, which only do something if `a` isn't null
+namespace check
+
+/// The receiver of the last `?.` of a target that a safe call's chain ends in, the `a` of `a?.b` or `a?.b.f()[i][j]`, or nil.
+fn safe_receiver(x: syntax.Node) -> syntax.Node needs { arena.Memory } {
+    match syntax.node(x) {
+        .Member(m) => if m.Safe() && !m.Paren() { m.X() } else { syntax.Node {} }
+        .Call(call) => if syntax.node(call.Fun()) is .Member(m) && m.Safe() && !call.Invoke() && !call.Paren() { m.X() } else { syntax.Node {} }
+        .Index(index) => if index.Paren() { syntax.Node {} } else { safe_receiver(index.X()) }
+        _ => syntax.Node {}
+    }
+}
+
+/// The target `x` on `receiver`, which isn't null, instead of its `safe_receiver`: `t.b` or `t.b.f()[i][j]`. Its parts are copies that aren't checked yet.
+priv fn on_receiver(x: syntax.Node, receiver: syntax.Node) -> syntax.Node needs { arena.Memory } {
+    match syntax.node(x) {
+        .Member(m) => {
+            let copy = syntax.MemberPtr.new_(m.get_())
+            copy.set_X(receiver)
+            copy.set_Safe(false)
+            copy.as_node()
+        }
+        .Call(call) => {
+            let copy = syntax.CallPtr.new_(call.get_())
+            copy.set_Fun(on_receiver(call.Fun(), receiver))
+            copy.as_node()
+        }
+        .Index(index) => {
+            let copy = syntax.IndexPtr.new_(index.get_())
+            copy.set_X(on_receiver(index.X(), receiver))
+            copy.as_node()
+        }
+        _ => x
+    }
+}
+
+fn as_statement(x: syntax.Node) -> syntax.Node needs { arena.Memory } { syntax.ExprStmtPtr.new_(syntax.ExprStmt { X: x }).as_node() }
+
+priv fn block_of(statement: syntax.Node, at: syntax.Pos) -> syntax.BlockPtr needs { arena.Memory } { syntax.BlockPtr.new_(syntax.Block { P: at, Stmts: arena.Row.of([statement]) }) }
+
+/// Checks the receiver of a safe target into a temporary, `val t = a`, and returns that, `if (t != null)` and the target on `t`, which `build` makes. A variable that is known to be
+/// null has its declared type, like the receiver of a safe call (see `declaredIfNull`).
+pub fn CheckerPtr.safeIf(c: check.CheckerPtr, at: syntax.Pos, receiver: syntax.Node, build: (syntax.Node) -> syntax.Node) -> (syntax.VarStmtPtr, syntax.IfPtr, syntax.Node) needs { arena.Memory } {
+    let held = c.temp(at, arena.text("receiver"), receiver, c.declaredIfNull(receiver, c.value(receiver, check.noWant)))
+    let receiver_at = syntax.node(receiver).Pos()
+    let target = build(check.tempRef(held, receiver_at).as_node())
+    let null = syntax.NullLitPtr.new_(syntax.NullLit {})
+    null.set_P(receiver_at)
+    let condition = syntax.BinaryPtr.new_(syntax.Binary { Op: syntax.NE, X: check.tempRef(held, receiver_at).as_node(), Y: null.as_node() })
+    condition.set_P(receiver_at)
+    if c.safeConds().is_nil() { c.set_safeConds(arena.Table.new<syntax.BinaryPtr, bool>()) }
+    c.safeConds().set(condition, true)
+    let guarded = syntax.IfPtr.new_(syntax.If { Cond: condition.as_node() })
+    guarded.set_P(at)
+    (held, guarded, target)
+}
+
+/// Checks `a?.b = v` or `a?.b op= v` as `val t = a; if (t != null) t.b = v`.
+fn CheckerPtr.assign_safely(c: check.CheckerPtr, s: syntax.AssignPtr, receiver: syntax.Node) needs { arena.Memory } {
+    check.CheckerPtr.push(c)
+    let (held, guarded, target) = c.safeIf(s.P(), receiver, { t => on_receiver(s.Target(), t) })
+    // The value is only evaluated if the receiver isn't null, so what that says of the receivers before it holds there too.
+    c.add_narrows(c.equalNonNull(receiver, true))
+    let assignment = syntax.AssignPtr.new_(syntax.Assign { P: s.P(), Op: s.Op(), Target: target, Value: s.Value() })
+    guarded.set_Then(block_of(assignment.as_node(), s.P()))
+    let statement = as_statement(guarded.as_node())
+    let _ = c.stmt(statement, false, check.noWant)
+    if syntax.node(guarded.Cond()) is .Binary(condition) && syntax.node(condition.X()) is .Ident(read) {
+        // The condition itself reads the value that may be null.
+        read.set_Cast(false)
+        syntax.node(condition.X()).set_Type(held.Sym().Type())
+    }
+    s.set_Stmts(arena.Row.of([held.as_node(), statement]))
+    check.CheckerPtr.pop(c)
+}
+
+/// Checks `a?.b++`, `a?.b--`, `++a?.b` or `--a?.b` as `val t = a; if (t != null) t.b++`. Its value, if it is used, is null if `a` is.
+fn CheckerPtr.increment_safely(c: check.CheckerPtr, x: syntax.UnaryPtr, receiver: syntax.Node, is_value_used: bool) -> types.Type needs { arena.Memory } {
+    check.CheckerPtr.push(c)
+    let (held, guarded, target) = c.safeIf(x.P(), receiver, { t => on_receiver(x.X(), t) })
+    let increment = syntax.UnaryPtr.new_(syntax.Unary { Op: x.Op(), X: target, Prefix: x.Prefix() })
+    increment.set_P(x.P())
+    guarded.set_Then(block_of(as_statement(increment.as_node()), x.P()))
+    let t = types.UnitType
+    let result = guarded.as_node()
+    if is_value_used {
+        let null = syntax.NullLitPtr.new_(syntax.NullLit {})
+        null.set_P(x.P())
+        guarded.set_Else(block_of(as_statement(null.as_node()), x.P()))
+        t = c.value(result, check.noWant)
+        x.set_Stmts(arena.Row.of([held.as_node(), as_statement(check.checked(result, t).as_node())]))
+    } else {
+        let statement = as_statement(result)
+        let _ = c.stmt(statement, false, check.noWant)
+        x.set_Stmts(arena.Row.of([held.as_node(), statement]))
+    }
+    check.CheckerPtr.pop(c)
+    t
+}

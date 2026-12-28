@@ -1,0 +1,220 @@
+/// Walks calls and the lambdas that they take, which run as the contract of the called function says.
+namespace check
+
+/// A lambda that is walked after the other arguments of its call.
+struct PostponedLambda {
+    argument: i64
+    lambda: syntax.LambdaPtr
+    before: checks.Flow
+}
+
+fn AssignmentWalk.call(mut w: AssignmentWalk, x: syntax.CallPtr, mut flow: checks.Flow) needs { arena.Memory } {
+    let called = syntax.node(x.Fun())
+    if called is .Ident(_) && !w.companion.is_nil() && !x.Sym().is_nil() && x.Sym().Owner() == w.companion { w.use_companion(x.P()) }
+    match called {
+        // As in K2, a property that is called through an extension `invoke` isn't checked: `foo()` for `val foo: String` and
+        // `operator fun Any.invoke()`.
+        .Member(member) => { if !is_extension_invoke(x, member) { w.expression(x.Fun(), mut flow) } }
+        .Ident(_) => { if x.Invoke() { w.expression(x.Fun(), mut flow) } }
+        _ => { w.expression(x.Fun(), mut flow) }
+    }
+    if !(called is .Member(member) && member.Safe()) {
+        w.arguments(x, mut flow)
+        return
+    }
+    // The arguments don't run on null.
+    let inner = flow.clone()
+    w.arguments(x, mut inner)
+    flow.add_possible(inner)
+}
+
+priv fn is_extension_invoke(x: syntax.CallPtr, called: syntax.MemberPtr) -> bool needs { arena.Memory } {
+    if !x.Operator() || !called.Name().is("invoke") || x.Sym().is_nil() || !x.Sym().Ext() { return false }
+    syntax.node(check.unchecked(called.X())) is .Ident(name) && !name.Sym().is_nil() && name.Sym().Kind() == .Prop
+}
+
+priv fn AssignmentWalk.arguments(mut w: AssignmentWalk, x: syntax.CallPtr, mut flow: checks.Flow) needs { arena.Memory } {
+    let concurrent = w.assigned_by_several(x)
+    let postponed: Vec<PostponedLambda> = []
+    // What the lambdas that are called once assign.
+    let assigned: Vec<u64> = []
+    for k in 0..x.Args().len() {
+        let .Lambda(lambda) = syntax.node(x.Args().at(k)) else {
+            w.expression(x.Args().at(k), mut flow)
+            continue
+        }
+        if is_called_once(x, k) {
+            w.lambda_among_several(x, lambda, concurrent, mut assigned, mut flow)
+        } else if is_called_at_most_once(x, k) && concurrent.is_empty() {
+            // As in K2, it is code of the call that may not run: the `val` that it assigns may be assigned after the call.
+            let before = flow.clone()
+            w.run_in_place(x, lambda, mut flow)
+            flow = checks.meet([flow.clone(), before])
+        } else if has_other_arguments(x, k + 1) {
+            postponed.push(PostponedLambda { argument: k, lambda: lambda, before: flow.clone() })
+        } else {
+            w.lambda_argument(x, k, lambda, mut flow)
+        }
+    }
+    for i in 0..postponed.len() { w.postponed_lambda(x, postponed[i], mut flow) }
+}
+
+/// Whether the arguments of a call from `start` on have one that isn't a lambda.
+priv fn has_other_arguments(x: syntax.CallPtr, start: i64) -> bool needs { arena.Memory } { x.Args().from(start).any_match({ argument => !(syntax.node(argument) is .Lambda(_)) }) }
+
+/// Walks a lambda that its call runs exactly once. What another such lambda of the call assigns isn't assigned in this one, which may run
+/// first. `assigned` has what they assign, and `concurrent` the vals that two of them do.
+priv fn AssignmentWalk.lambda_among_several(mut w: AssignmentWalk, x: syntax.CallPtr, lambda: syntax.LambdaPtr, concurrent: [u64], mut assigned: Vec<u64>, mut flow: checks.Flow) needs { arena.Memory } {
+    let hidden = [v for v in assigned if flow.is_assigned(v)]
+    for i in 0..hidden.len() { flow.set_assigned(hidden[i], false) }
+    for i in 0..concurrent.len() { w.variables[concurrent[i]].concurrent += 1 }
+    let before = flow.clone()
+    w.run_in_place(x, lambda, mut flow)
+    for i in 0..concurrent.len() { w.variables[concurrent[i]].concurrent -= 1 }
+    let new = flow.assigned_since(before)
+    for i in 0..new.len() { assigned.push(new[i]) }
+    if !flow.is_dead { for i in 0..hidden.len() { flow.set_assigned(hidden[i], true) } }
+}
+
+/// Walks a lambda after the call's other arguments, as K2 does, since they may assign what it reads: `f({ x.length }, if (b) { x = ""; "" }
+/// else { x = ""; "" })`. But one that isn't inlined may read a `val` as soon as the call has it.
+priv fn AssignmentWalk.postponed_lambda(mut w: AssignmentWalk, x: syntax.CallPtr, postponed: PostponedLambda, mut flow: checks.Flow) needs { arena.Memory } {
+    let lambda = postponed.lambda
+    let inner = flow.clone()
+    if !lambda.Inline() && !lambda.InlineArg() {
+        let new = inner.assigned_since(postponed.before)
+        for i in 0..new.len() { if !w.variables[new[i]].symbol.Mutable() { inner.set_assigned(new[i], false) } }
+    }
+    let before = inner.clone()
+    w.lambda_argument(x, postponed.argument, lambda, mut inner)
+    flow.add_possible(inner)
+    let new = inner.assigned_since(before)
+    for i in 0..new.len() { flow.set_assigned(new[i], true) }
+}
+
+/// Walks a lambda that its call runs exactly once, or not at all, as code of the call: what it assigns is assigned after the call.
+priv fn AssignmentWalk.run_in_place(mut w: AssignmentWalk, x: syntax.CallPtr, lambda: syntax.LambdaPtr, mut flow: checks.Flow) needs { arena.Memory } {
+    let depth = w.once.len()
+    let of_library = if x.Sym().Decl().is_nil() { 1 } else { 0 }
+    w.once.push(WalkedLambda { lambda: lambda })
+    w.of_library += of_library
+    w.block(lambda.Body(), mut flow)
+    w.of_library -= of_library
+    let ends = w.once[depth].returns.clone()
+    w.once.truncate(depth)
+    ends.push(flow.clone())
+    flow = checks.meet(ends)
+}
+
+/// Walks the lambda `argument` of a call that doesn't run it exactly once.
+priv fn AssignmentWalk.lambda_argument(mut w: AssignmentWalk, x: syntax.CallPtr, argument: i64, lambda: syntax.LambdaPtr, mut flow: checks.Flow) needs { arena.Memory } {
+    let f = x.Sym()
+    let is_inline = !f.is_nil() && check.isInlineFun(f)
+    if is_inline && lambda.Inline() && !lambda.Crossinline() && !lambda.InPlace() {
+        w.repeated_lambda(lambda, mut flow)
+        return
+    }
+    let is_inlined = is_inline || !f.is_nil() && !f.Declared().is_nil()
+    let inlined: i64 = if is_inlined { 1 } else { 0 }
+    let called: i64 = if lambda.InPlace() { 1 } else { 0 }
+    w.inlined += inlined
+    w.called_in_place += called
+    w.in_place += inlined * called
+    let inner = w.later_lambda(lambda, mut flow)
+    w.inlined -= inlined
+    w.called_in_place -= called
+    w.in_place -= inlined * called
+    if inner.is_dead || f.is_nil() || !is_set_for(f.AtLeastOnce(), x, argument) { return }
+    // The contract says that the call runs it at least once.
+    for v in 0..w.variables.len() { if inner.is_assigned(v) && w.variables[v].depth <= w.lambdas { flow.set_assigned(v, true) } }
+}
+
+/// Walks a lambda that may run later, and returns what is assigned at its end.
+fn AssignmentWalk.later_lambda(mut w: AssignmentWalk, lambda: syntax.LambdaPtr, mut flow: checks.Flow) -> checks.Flow needs { arena.Memory } {
+    if !lambda.Ref().is_nil() { w.expression(lambda.Ref().BoundExpr(), mut flow) }
+    let inner = flow.clone()
+    w.lambdas += 1
+    w.block(lambda.Body(), mut inner)
+    w.lambdas -= 1
+    flow.add_possible(inner)
+    inner
+}
+
+/// Walks a lambda passed to an inline function whose contract doesn't say how it calls it. As in K2, it is code that may run any number of
+/// times, and goes round again where it returns or ends. So a `val` that it assigns is assigned again only if that code may run again: not in
+/// `unknownRun { x = 1; return }`.
+priv fn AssignmentWalk.repeated_lambda(mut w: AssignmentWalk, lambda: syntax.LambdaPtr, mut flow: checks.Flow) needs { arena.Memory } {
+    if !lambda.Ref().is_nil() { w.expression(lambda.Ref().BoundExpr(), mut flow) }
+    let first = flow.clone()
+    w.quiet += 1
+    w.lambda_once_around(lambda, mut first)
+    w.quiet -= 1
+    let second = flow.clone()
+    if !first.is_dead { second.add_possible(first) }
+    w.lambda_once_around(lambda, mut second)
+    // It may not run at all.
+    flow.add_possible(second)
+}
+
+priv fn AssignmentWalk.lambda_once_around(mut w: AssignmentWalk, lambda: syntax.LambdaPtr, mut flow: checks.Flow) needs { arena.Memory } {
+    let depth = w.repeated.len()
+    w.repeated.push(WalkedLambda { lambda: lambda })
+    w.inlined += 1
+    w.block(lambda.Body(), mut flow)
+    w.inlined -= 1
+    let ends = w.repeated[depth].returns.clone()
+    w.repeated.truncate(depth)
+    ends.push(flow.clone())
+    flow = checks.meet(ends)
+}
+
+/// The tracked vals that two or more of the lambdas that a call runs exactly once assign.
+priv fn AssignmentWalk.assigned_by_several(w: AssignmentWalk, x: syntax.CallPtr) -> Vec<u64> needs { arena.Memory } {
+    let lambdas: Vec<syntax.LambdaPtr> = []
+    for k in 0..x.Args().len() { if is_called_once(x, k) && syntax.node(x.Args().at(k)) is .Lambda(lambda) && !lambda.Body().is_nil() { lambdas.push(lambda) } }
+    if lambdas.len() < 2 { return [] }
+    let (once, several): (Vec<u64>, Vec<u64>) = ([], [])
+    for i in 0..lambdas.len() {
+        let assigned = w.vals_assigned_in(lambdas[i].Body())
+        for k in 0..assigned.len() {
+            let v = assigned[k]
+            if !once.contains(v) { once.push(v) } else if !several.contains(v) { several.push(v) }
+        }
+    }
+    several
+}
+
+/// The tracked vals without an initializer that `body` assigns, each once.
+priv fn AssignmentWalk.vals_assigned_in(w: AssignmentWalk, body: syntax.BlockPtr) -> Vec<u64> needs { arena.Memory } {
+    let targets: Vec<types.VarSymPtr> = []
+    syntax.Inspect(body.as_node(), { n =>
+        if syntax.node(n) is .Assign(st) { targets.push(own_target(st)) }
+        true
+    })
+    let found: Vec<u64> = []
+    for i in 0..targets.len() {
+        let .Some(number) = w.number_of(targets[i]) else { continue }
+        if !targets[i].Mutable() && !w.variables[number].has_initializer && !found.contains(number) { found.push(number) }
+    }
+    found
+}
+
+/// The variable, or the property of the class itself, that an assignment names, or nil.
+priv fn own_target(st: syntax.AssignPtr) -> types.VarSymPtr needs { arena.Memory } {
+    match syntax.node(st.Target()) {
+        .Ident(target) => target.Sym()
+        .Member(target) => if check.ownThis(target.X()) { target.Prop() } else { types.VarSymPtr {} }
+        _ => types.VarSymPtr {}
+    }
+}
+
+/// Whether the contract of the called function says that it calls the lambda `argument` exactly once.
+priv fn is_called_once(x: syntax.CallPtr, argument: i64) -> bool needs { arena.Memory } { !x.Sym().is_nil() && is_set_for(x.Sym().Once(), x, argument) }
+
+priv fn is_called_at_most_once(x: syntax.CallPtr, argument: i64) -> bool needs { arena.Memory } { !x.Sym().is_nil() && is_set_for(x.Sym().AtMostOnce(), x, argument) }
+
+/// What `flags`, which has one for each parameter of the called function, says for an argument.
+priv fn is_set_for(flags: arena.Row<bool>, x: syntax.CallPtr, argument: i64) -> bool needs { arena.Memory } {
+    let i = if x.ArgMap().is_nil() { argument } else { x.ArgMap().at(argument) }
+    i >= 0 && i < flags.len() && flags.at(i)
+}

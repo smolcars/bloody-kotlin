@@ -17,15 +17,15 @@ standard library in these locations.
 
 - `compiler/archive`, `compiler/display`, `compiler/failures`,
   `compiler/files`, `compiler/harness/inputs.blood`, `compiler/host`,
-  `compiler/inspect`, `compiler/numeric`, `compiler/options`, `compiler/parallel`, `compiler/protocol`,
-  `compiler/schedule`, `compiler/streams` and `compiler/text`, including
+  `compiler/numeric`, `compiler/options`, `compiler/parallel`, `compiler/protocol`,
+  `compiler/schedule` and `compiler/text`, including
   the Unicode range and case tables.
-- `rt/clock`, `rt/duration`, `rt/numbers`, `rt/order.blood`,
-  `rt/paths`, `rt/quoted`, `rt/scan.blood`, `rt/shared`, `rt/text.blood` and
+- `rt/clock`, `rt/duration`, `rt/numbers`, `rt/arena/order.blood`,
+  `rt/paths`, `rt/arena/scan.blood`, `rt/shared`, `rt/arena/text.blood` and
   `rt/utf8.blood`.
 
-The runtime includes project changes. The shared tables in `compiler/gen`
-and `compiler/typeid` include data from all three sources. Each part retains its own terms.
+The runtime includes project changes. The shared table in
+`compiler/typeid` includes data from all three sources. Each part retains its own terms.
 
 The reference compiler, Android apps and their build outputs are separate
 test inputs. This project is independent of JetBrains, Go and Blood.

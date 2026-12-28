@@ -31,12 +31,12 @@ run `blood build --self-profile` and read the line `access`.
 
 Blood 0.0.25 can pass a closure on but not store one. Replace a callback in a
 struct by an enum with a case for each, as `Lvalue` in
-[codegen](../compiler/codegen/lvalue.blood) does. Some structs still hold an
-`rt.Func`, a number that a table turns into a function.
+[codegen](../compiler/codegen/lvalue.blood) does. What a
+thread does is a value of [Work](../compiler/parallel/work.blood).
 
 `blood check` accepts a closure that directly calls the function it is written
 in, but `blood build` can refuse it with `bad_callback`. Put a small function in
-between, as [`approxArgs`](../compiler/check/anon.blood) is. So build after a
+between, as [`approx_arguments`](../compiler/check/anon.blood) is. So build after a
 change to closures. `blood check` alone doesn't prove that they compile.
 
 ## Server mode
@@ -84,6 +84,15 @@ python3 tools/check_options.py
 This checks what the options do, with the messages and exit codes in
 [tests/options.tsv](../tests/options.tsv), and what the compiler still finds in
 programs with syntax errors. `--compiler` checks another executable.
+
+```sh
+python3 tools/check_repeats.py
+```
+
+The compiler generates a program's files at the same time. This compiles
+programs in which one file copies the inline functions of the other 10 times
+each, and fails if the classes aren't always the same. `--compiler` checks
+another executable.
 
 To compare the speed of two versions, keep the older executable outside the
 checkout and pass it to `check_server.py` with `--baseline`. The order

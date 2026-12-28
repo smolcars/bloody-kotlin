@@ -2,33 +2,63 @@
 /// marks the code that runs in groups of its own. What it does and why is in plugins/compose.
 namespace check
 
-priv fn CheckerPtr.refuse_composable(c: check.CheckerPtr, at: syntax.Pos, why: plugins.compose.Refusal) needs { rt.Go } {
-    c.errorf(at, rt.Str.of(why.name()), rt.Str.of(why.text()), rt.Slice<rt.Iface> {})
+priv fn CheckerPtr.refuse_composable(c: check.CheckerPtr, at: syntax.Pos, why: plugins.compose.Refusal) needs { arena.Memory } {
+    c.report(at, why.name(), why.text())
 }
 
 /// Checks an expression that may read a property whose getter is composable.
-pub fn CheckerPtr.composeRead(c: check.CheckerPtr, x: syntax.Node) needs { rt.Go } {
+pub fn CheckerPtr.composeRead(c: check.CheckerPtr, x: syntax.Node) needs { arena.Memory } {
     match syntax.node(x) {
-        .Ident(x) => if is_composable_read(x.Sym(), x.Getter()) { c.composeCall(x.P(), x.Name(), types.FunSymPtr {}) }
+        .Ident(x) => if is_composable_read(x.Sym(), x.Getter()) || check.composableDelegate(x.Sym()) { c.composeCall(x.P(), x.Name(), types.FunSymPtr {}) }
         .Member(x) => if is_composable_read(x.Prop(), x.Getter()) { c.composeCall(x.P(), x.Name(), types.FunSymPtr {}) }
         _ => ()
     }
 }
 
-priv fn is_composable_read(property: types.VarSymPtr, getter: types.FunSymPtr) -> bool needs { rt.Go } {
+priv fn is_composable_read(property: types.VarSymPtr, getter: types.FunSymPtr) -> bool needs { arena.Memory } {
     (!property.is_nil() && property.Composable()) || (!getter.is_nil() && getter.Composable())
 }
 
-pub fn CheckerPtr.composeFunCall(c: check.CheckerPtr, p: syntax.Pos, f: types.FunSymPtr) needs { rt.Go } {
+pub fn CheckerPtr.composeFunCall(c: check.CheckerPtr, p: syntax.Pos, f: types.FunSymPtr) needs { arena.Memory } {
     if !f.is_nil() && f.Composable() { c.composeCall(p, f.Name(), f) }
 }
 
 /// Checks a call of a composable function, or of a composable getter if `f` is nil.
-pub fn CheckerPtr.composeCall(c: check.CheckerPtr, p: syntax.Pos, name: rt.Str, f: types.FunSymPtr) needs { rt.Go } {
+pub fn CheckerPtr.composeCall(c: check.CheckerPtr, p: syntax.Pos, name: arena.Bytes, f: types.FunSymPtr) needs { arena.Memory } {
     if !c.u().compose() {
-        c.unsupported(p, rt.text("compose"), rt.text("'%s' is @Composable: compile with -compose"), rt.slice_of<rt.Iface>([bridge.text(name)]))
+        c.unsupported(p, "compose", "'${name.to_str()}' is @Composable: compile with -compose")
         return
     }
+    c.refuse_composed_tries()
+    match c.compose_scope() {
+        .Composable => ()
+        .Other => c.refuse_composable(p, .CallOutside)
+        .Forbidden { lambda } => {
+            let l = c.lambdas().at(c.lambdas().len() - 1 - lambda.to_i64())
+            c.report(p, "CAPTURED_COMPOSABLE_INVOCATION", "Composable calls are not allowed inside the ${l.NoComposer().Name().to_str()} parameter of ${c.jumps().get(l).callee.to_str()}")
+        }
+        .Reference => c.refuse_reference(p, f)
+    }
+}
+
+/// The code that is being checked. An object expression's initializers are part of the code around it.
+priv fn CheckerPtr.compose_scope(c: check.CheckerPtr) -> plugins.compose.Scope needs { arena.Memory } {
+    let function = c.r#fn()
+    if function.is_nil() { function = c.defaultsOf() }
+    let is_composable = !function.is_nil() && function.Composable()
+    let around = c.lambdas_around()
+    let object = c.initialized_object()
+    if object.is_nil() || plugins.compose.own_code(around) is .Some(_) { return plugins.compose.scope_of(around, is_composable) }
+    let state = c.state()
+    c.set_state(c.anon().get(object).around().get_())
+    let outer = c.compose_scope()
+    c.set_state(state)
+    if outer is .Composable && syntax.node(object.Decl()) is .ClassDecl(d) { d.set_ComposesInit(true) }
+    if outer is .Forbidden { .. } { .Other } else { outer }
+}
+
+/// Describes the lambdas and references around the code in its function, the innermost first.
+priv fn CheckerPtr.lambdas_around(c: check.CheckerPtr) -> Vec<plugins.compose.Around> needs { arena.Memory } {
     let around: Vec<plugins.compose.Around> = []
     let innermost = c.lambdas().len() - 1
     for i in 0..innermost + 1 - c.base() {
@@ -38,22 +68,40 @@ pub fn CheckerPtr.composeCall(c: check.CheckerPtr, p: syntax.Pos, name: rt.Str, 
             is_inlined: l.Inline(), is_crossinline: c.jumps().get(l).crossinline,
         })
     }
-    let function = c.r#fn()
-    if function.is_nil() { function = c.defaultsOf() }
-    match plugins.compose.scope_of(around, !function.is_nil() && function.Composable()) {
-        .Composable => ()
-        .Other => c.refuse_composable(p, .CallOutside)
-        .Forbidden { lambda } => {
-            let l = c.lambdas().at(innermost - lambda.to_i64())
-            c.errorf(p, rt.text("CAPTURED_COMPOSABLE_INVOCATION"), rt.text("Composable calls are not allowed inside the %s parameter of %s"),
-                rt.slice_of<rt.Iface>([bridge.text(l.NoComposer().Name()), bridge.text(c.jumps().get(l).callee)]))
-        }
-        .Reference => c.refuse_reference(p, f)
+    around
+}
+
+/// The object expression whose initializers are being checked, or what it delegates an interface to.
+priv fn CheckerPtr.initialized_object(c: check.CheckerPtr) -> types.ClassSymPtr needs { arena.Memory } {
+    let object = if c.delegating() { c.staticCls() } else { c.cls() }
+    let runs = c.delegating() || (c.init() && !c.backingField())
+    if !runs || !c.r#fn().is_nil() || !c.defaultsOf().is_nil() || object.is_nil() || !object.Anonymous() { return types.ClassSymPtr {} }
+    if c.anon().get(object).is_nil() || c.anon().get(object).around().is_nil() { types.ClassSymPtr {} } else { object }
+}
+
+/// Reports each `try` whose body has the composable call that is being checked.
+priv fn CheckerPtr.refuse_composed_tries(c: check.CheckerPtr) needs { arena.Memory } {
+    let own = plugins.compose.own_code(c.lambdas_around())
+    // Those in a lambda that is code of its own count, but not those around it.
+    let outside = if own is .Some(i) { c.lambdas().len() - i.to_i64() } else { c.base() }
+    let t = c.tries()
+    while !t.is_nil() {
+        let found = t.get()
+        let is_reported = c.errs().any_match({ e => syntax.Pos.same(e.Pos(), found.x.P()) && e.Name().is("ILLEGAL_TRY_CATCH_AROUND_COMPOSABLE") })
+        if found.lambdas >= outside && !is_reported { c.refuse_composable(found.x.P(), .CallInTry) }
+        t = found.outer
+    }
+    let object = c.initialized_object()
+    if own is .None && !object.is_nil() {
+        let state = c.state()
+        c.set_state(c.anon().get(object).around().get_())
+        c.refuse_composed_tries()
+        c.set_state(state)
     }
 }
 
 /// Reports a reference to a composable that has a type that isn't composable.
-priv fn CheckerPtr.refuse_reference(c: check.CheckerPtr, p: syntax.Pos, f: types.FunSymPtr) needs { rt.Go } {
+priv fn CheckerPtr.refuse_reference(c: check.CheckerPtr, p: syntax.Pos, f: types.FunSymPtr) needs { arena.Memory } {
     let at = p
     let i = c.lambdas().len() - 1
     while i >= c.base() && c.lambdas().at(i).Ref().is_nil() { i -= 1 }
@@ -78,30 +126,39 @@ priv fn CheckerPtr.refuse_reference(c: check.CheckerPtr, p: syntax.Pos, f: types
         return
     }
     // The call around it wants such a type, as `takeT(::Item)` does for a `fun <T> takeT(f: (T) -> Unit)`.
-    c.errorf(at, rt.text("INAPPLICABLE_CANDIDATE"), rt.text("inapplicable candidate(s): %s"), rt.slice_of<rt.Iface>([bridge.text(check.defaultsSignature(f))]))
+    c.report(at, "INAPPLICABLE_CANDIDATE", "inapplicable candidate(s): ${check.signature_with_defaults(f).to_str()}")
 }
 
 /// Marks the groups in the body of a composable lambda, once it is checked. The code of
 /// an inlined one is part of the code around it, and a reference only calls the function.
-pub fn CheckerPtr.composeLambda(c: check.CheckerPtr, x: syntax.LambdaPtr) needs { rt.Go } {
+pub fn CheckerPtr.composeLambda(c: check.CheckerPtr, x: syntax.LambdaPtr) needs { arena.Memory } {
     if !x.Ref().is_nil() || x.Inline() { return }
     let _ = c.mark_groups([x.Body().as_node()], .Lambda)
 }
 
+/// Whether the composable members of `class` run every time, as the class is in a function. The object that a lambda becomes for
+/// a fun interface isn't such a class: its function is skipped like a composable lambda.
+pub fn is_local_to_compose(class: types.ClassSymPtr) -> bool needs { arena.Memory } {
+    if class.is_nil() || !is_in_local_class(class) { return false }
+    let (declaration, is_known) = syntax.ClassDeclPtr.narrow(class.Decl())
+    !is_known || !declaration.SAM()
+}
+
 /// Marks the groups in a composable function, and whether it runs in one that can't restart.
-pub fn CheckerPtr.composeFunFlow(c: check.CheckerPtr, d: syntax.FunDeclPtr) needs { rt.Go } {
+pub fn CheckerPtr.composeFunFlow(c: check.CheckerPtr, d: syntax.FunDeclPtr) needs { arena.Memory } {
     let f = d.Sym()
     let code: Vec<syntax.Node> = []
     for i in 0i64..d.Params().len() { code.push(d.Params().at(i).Default()) }
     if !d.Body().is_nil() { code.push(d.Body().as_node()) }
     code.push(d.ExprBody())
     let (_, is_local) = syntax.LocalFunPtr.narrow(f.Decl())
-    let explicit = c.composeAnno(d.Annotations(), rt.Str {}, rt.text("ExplicitGroupsComposable"))
+    is_local = is_local || is_local_to_compose(f.Owner())
+    let explicit = c.composeAnno(d.Annotations(), arena.Bytes {}, arena.text("ExplicitGroupsComposable"))
     let function = plugins.compose.Function {
-        returns_unit: f.Ret_K() == types.Unit && !f.Ret_N(), is_inline: d.Inline(), is_local, is_overridable: f.Overridable(),
+        returns_unit: f.Ret_kind() == .Unit && !f.Ret_is_nullable(), is_inline: d.Inline(), is_local, is_overridable: f.Overridable(),
         is_value_getter: f.ComposableGetter() && !f.Owner().is_nil() && f.Owner().Value(),
-        is_plain: c.composeAnno(d.Annotations(), rt.Str {}, rt.text("NonRestartableComposable"))
-            || c.composeAnno(d.Annotations(), rt.Str {}, rt.text("ReadOnlyComposable")),
+        is_plain: c.composeAnno(d.Annotations(), arena.Bytes {}, arena.text("NonRestartableComposable"))
+            || c.composeAnno(d.Annotations(), arena.Bytes {}, arena.text("ReadOnlyComposable")),
     }
     let returns_early = c.mark_groups(code, .Function { restarts: function.restarts() && !explicit, explicit })
     // As kotlinc's plugin does it, a function that can be overridden never restarts.
@@ -109,10 +166,9 @@ pub fn CheckerPtr.composeFunFlow(c: check.CheckerPtr, d: syntax.FunDeclPtr) need
     d.set_Group((returns_early && !explicit) || (f.Overridable() && has_body))
 }
 
-/// Marks the groups in code, and reports composable calls in a `try`. Gives back whether
-/// the code returns before its end.
-priv fn CheckerPtr.mark_groups(c: check.CheckerPtr, roots: [syntax.Node], owner: plugins.compose.Owner) -> bool needs { rt.Go } {
-    let r = CodeReader { c, groups: [], numbers: Map.new(), tries: [], last: syntax.JumpPtr {} }
+/// Marks the groups in code. Gives back whether the code returns before its end.
+priv fn CheckerPtr.mark_groups(c: check.CheckerPtr, roots: [syntax.Node], owner: plugins.compose.Owner) -> bool needs { arena.Memory } {
+    let r = CodeReader { c, groups: [], numbers: Map.new(), last: syntax.JumpPtr {} }
     for root in roots {
         let (b, is_block) = syntax.BlockPtr.narrow(root)
         if is_block && !b.is_nil() && b.Stmts().len() > 0 && syntax.node(b.Stmts().at(b.Stmts().len() - 1)) is .ExprStmt(s) {
@@ -124,8 +180,39 @@ priv fn CheckerPtr.mark_groups(c: check.CheckerPtr, roots: [syntax.Node], owner:
     for root in roots { r.read(mut code, root) }
     let groups = plugins.compose.groups(code, owner, r.groups.len())
     for i in 0..r.groups.len() { if groups.on[i] { r.groups[i].set(true) } }
-    for number in groups.refused { c.refuse_composable(r.tries[number.to_u64()], .CallInTry) }
     groups.returns_early
+}
+
+/// Marks the groups of the composable lambdas that are inlined in the initializers of object expression `d`.
+/// The code around them there has none.
+priv fn CheckerPtr.mark_initializers(c: check.CheckerPtr, d: syntax.ClassDeclPtr) needs { arena.Memory } {
+    if !d.ComposesInit() { return }
+    for i in 0i64..d.Supers().len() { c.mark_initializer(d.Supers().at(i).Delegate()) }
+    for i in 0i64..d.Members().len() {
+        match syntax.node(d.Members().at(i)) {
+            // Or what a property is delegated to.
+            .PropDecl(p) => c.mark_initializer(p.Init())
+            .InitBlock(b) => c.mark_initializer(b.Body().as_node())
+            _ => ()
+        }
+    }
+}
+
+priv fn CheckerPtr.mark_initializer(c: check.CheckerPtr, code: syntax.Node) needs { arena.Memory } {
+    syntax.Inspect(code, { n =>
+        match syntax.node(n) {
+            .ObjectExpr(o) => {
+                c.mark_initializers(o.Decl())
+                false
+            }
+            .Lambda(l) => {
+                if l.Inline() && l.Composable() { let _ = c.mark_groups([l.as_node()], .Lambda) }
+                l.Inline() && !l.Composable()
+            }
+            .LocalFun(_) | .LocalClass(_) => false
+            _ => true
+        }
+    })
 }
 
 /// Describes code to the plugin.
@@ -134,12 +221,11 @@ priv struct CodeReader {
     /// Where the syntax tree says whether there is a group, by the plugin's number.
     groups: Vec<rt.Ptr<bool>>
     numbers: Map<u32, plugins.compose.GroupId>
-    tries: Vec<syntax.Pos>
     /// The jump at the end of the code, if any. A `return` there doesn't leave it early.
     last: syntax.JumpPtr
 }
 
-priv fn CodeReader.group(mut r: CodeReader, mark: u32) -> plugins.compose.GroupId needs { rt.Go } {
+priv fn CodeReader.group(mut r: CodeReader, mark: u32) -> plugins.compose.GroupId needs { arena.Memory } {
     // The syntax tree has some code twice, for example the value that `val (a, b) = value` takes apart.
     if (try r.numbers.get(mark)) is .Ok(known) { return known }
     let number = plugins.compose.GroupId { index: r.groups.len().to_u32() }
@@ -148,20 +234,21 @@ priv fn CodeReader.group(mut r: CodeReader, mark: u32) -> plugins.compose.GroupI
     number
 }
 
-priv fn CodeReader.code(mut r: CodeReader, n: syntax.Node) -> Vec<plugins.compose.Code> needs { rt.Go } {
+priv fn CodeReader.code(mut r: CodeReader, n: syntax.Node) -> Vec<plugins.compose.Code> needs { arena.Memory } {
     let code: Vec<plugins.compose.Code> = []
     r.read(mut code, n)
     code
 }
 
-priv fn CodeReader.read(mut r: CodeReader, mut code: Vec<plugins.compose.Code>, n: syntax.Node) needs { rt.Go } {
+priv fn CodeReader.read(mut r: CodeReader, mut code: Vec<plugins.compose.Code>, n: syntax.Node) needs { arena.Memory } {
     syntax.Inspect(n, { n => r.node(mut code, n) })
 }
 
 /// Adds what a node does. True if the nodes in it have to be read too.
-priv fn CodeReader.node(mut r: CodeReader, mut code: Vec<plugins.compose.Code>, n: syntax.Node) -> bool needs { rt.Go } {
+priv fn CodeReader.node(mut r: CodeReader, mut code: Vec<plugins.compose.Code>, n: syntax.Node) -> bool needs { arena.Memory } {
     match syntax.node(n) {
-        .LocalFun(_) | .LocalClass(_) | .ObjectExpr(_) => ()
+        .ObjectExpr(n) => r.c.mark_initializers(n.Decl())
+        .LocalFun(_) | .LocalClass(_) => ()
         .If(n) => {
             let first = r.code(n.Cond())
             let branches: Vec<Vec<plugins.compose.Code>> = [r.code(n.Then().as_node()), r.code(n.Else().as_node())]
@@ -186,20 +273,21 @@ priv fn CodeReader.node(mut r: CodeReader, mut code: Vec<plugins.compose.Code>, 
             })
         }
         .For(n) => {
-            r.read(mut code, n.Range())
+            // The call of iterator() has the range in it.
+            r.read(mut code, if n.IterVar().is_nil() { n.Range() } else { n.IterVar().Init() })
+            let condition = r.code(n.HasNextX())
+            r.read(mut condition, n.NextX())
             code.push(.Loop {
-                condition: [], body: r.code(n.Body().as_node()), continued: check.continued(n.as_node(), n.Body()),
+                condition, body: r.code(n.Body().as_node()), continued: check.continued(n.as_node(), n.Body()),
                 group: r.group(syntax.For_Group.embedded(n.h)), body_group: r.group(syntax.For_BodyGroup.embedded(n.h)),
             })
         }
         .Try(n) => {
-            r.tries.push(n.P())
-            let number = (r.tries.len() - 1).to_u32()
             let body = r.code(n.Body().as_node())
             let handlers: Vec<plugins.compose.Code> = []
             for i in 0i64..n.Catches().len() { r.read(mut handlers, n.Catches().at(i).Body().as_node()) }
             r.read(mut handlers, n.Finally().as_node())
-            code.push(.Try { number, body, handlers })
+            code.push(.Try { body, handlers })
         }
         .Binary(n) => {
             if n.Op() != syntax.AND && n.Op() != syntax.OR && n.Op() != syntax.ELVIS { return true }
@@ -235,7 +323,7 @@ priv fn CodeReader.node(mut r: CodeReader, mut code: Vec<plugins.compose.Code>, 
     false
 }
 
-priv fn CodeReader.call(mut r: CodeReader, mut code: Vec<plugins.compose.Code>, x: syntax.CallPtr) needs { rt.Go } {
+priv fn CodeReader.call(mut r: CodeReader, mut code: Vec<plugins.compose.Code>, x: syntax.CallPtr) needs { arena.Memory } {
     let (m, is_member) = syntax.MemberPtr.narrow(x.Fun())
     let receiver = if is_member { r.code(m.X()) } else if x.Invoke() { r.code(x.Fun()) } else { [] }
     let arguments: Vec<plugins.compose.Code> = []
@@ -253,25 +341,25 @@ priv fn CodeReader.call(mut r: CodeReader, mut code: Vec<plugins.compose.Code>, 
     code.push(.Call { call, receiver, arguments, group: r.group(syntax.Call_Group.embedded(x.h)) })
 }
 
-priv fn CodeReader.lambda(mut r: CodeReader, x: syntax.LambdaPtr, is_argument: bool) -> plugins.compose.Code needs { rt.Go } {
+priv fn CodeReader.lambda(mut r: CodeReader, x: syntax.LambdaPtr, is_argument: bool) -> plugins.compose.Code needs { arena.Memory } {
     let notes = r.c.jumps().get(x)
     let lambda = plugins.compose.Lambda {
         composable: x.Composable(), inlined: x.Inline(), crossinline: notes.crossinline,
-        returns_value: x.Ret_K() != types.Unit || x.Ret_N(), singleton: x.Singleton(), forbids_calls: !x.NoComposer().is_nil(),
+        returns_value: x.Ret_kind() != .Unit || x.Ret_is_nullable(), singleton: x.Singleton(), forbids_calls: !x.NoComposer().is_nil(),
         dont_memoize: x.DontMemoize(), is_property: !x.KProp().is_nil(), is_key: notes.callee.is("key"), is_argument,
     }
     .Lambda { lambda, body: if x.Inline() { r.code(x.Body().as_node()) } else { [] } }
 }
 
 /// Whether the variable is delegated to an object whose `getValue` is composable.
-pub fn composableDelegate(v: types.VarSymPtr) -> bool needs { rt.Go } {
+pub fn composableDelegate(v: types.VarSymPtr) -> bool needs { arena.Memory } {
     if v.is_nil() || v.Delegate().is_nil() { return false }
     let (vs, ok) = syntax.VarStmtPtr.narrow(v.Decl())
     ok && !vs.Get().is_nil() && !vs.Get().Sym().is_nil() && vs.Get().Sym().Composable()
 }
 
 /// Whether a `continue` in the body belongs to the loop.
-priv fn continued(of: syntax.Node, body: syntax.BlockPtr) -> bool needs { rt.Go } {
+priv fn continued(of: syntax.Node, body: syntax.BlockPtr) -> bool needs { arena.Memory } {
     let found = false
     syntax.Inspect(body.as_node(), { n =>
         if syntax.node(n) is .Jump(j) && j.Kind() == syntax.CONTINUE && j.Loop() == of { found = true }
@@ -282,19 +370,19 @@ priv fn continued(of: syntax.Node, body: syntax.BlockPtr) -> bool needs { rt.Go 
 
 /// Whether one of the annotations is Compose's of this name, for `target`, which is
 /// empty for the declaration itself.
-pub fn CheckerPtr.composeAnno(c: check.CheckerPtr, annotations: rt.Slice<syntax.Annotation>, target: rt.Str, name: rt.Str) -> bool needs { rt.Go } {
+pub fn CheckerPtr.composeAnno(c: check.CheckerPtr, annotations: arena.Row<syntax.Annotation>, target: arena.Bytes, name: arena.Bytes) -> bool needs { arena.Memory } {
     for i in 0i64..annotations.len() {
         let a = annotations.at(i)
-        if a.Target.eq(target) && c.pluginAnno(a, rt.text("androidx.compose.runtime"), name) { return true }
+        if a.Target.eq(target) && c.pluginAnno(a, arena.text("androidx.compose.runtime"), name) { return true }
     }
     false
 }
 
 /// Marks a function that is annotated `@Composable`. `owner` is the class that it is a
 /// member of, or nil.
-pub fn CheckerPtr.composeFun(c: check.CheckerPtr, d: syntax.FunDeclPtr, owner: types.ClassSymPtr) needs { rt.Go } {
+pub fn CheckerPtr.composeFun(c: check.CheckerPtr, d: syntax.FunDeclPtr, owner: types.ClassSymPtr) needs { arena.Memory } {
     let f = d.Sym()
-    if !c.u().compose() || !c.composeAnno(d.Annotations(), rt.Str {}, rt.text("Composable")) { return }
+    if !c.u().compose() || !c.composeAnno(d.Annotations(), arena.Bytes {}, arena.text("Composable")) { return }
     let has_defaults = false
     for i in 0i64..d.Params().len() { has_defaults = has_defaults || !d.Params().at(i).Default().is_nil() }
     f.set_Composable(true)
@@ -306,17 +394,17 @@ pub fn CheckerPtr.composeFun(c: check.CheckerPtr, d: syntax.FunDeclPtr, owner: t
 }
 
 /// How many numbers say what a caller knows of the arguments.
-priv fn change_flags(params: i64, has_receiver: bool, is_member: bool) -> i64 needs { rt.Go } {
+priv fn change_flags(params: i64, has_receiver: bool, is_member: bool) -> i64 {
     types.ChangedInts(params + (if has_receiver { 1 } else { 0 }) + (if is_member { 1 } else { 0 }))
 }
 
 /// Marks a property whose getter is annotated `@Composable`. An abstract property without
 /// a getter is marked too, since its getter takes a composer like those that override it.
-pub fn CheckerPtr.composeGetter(c: check.CheckerPtr, d: syntax.PropDeclPtr, p: types.VarSymPtr, owner: types.ClassSymPtr, hasField: bool) needs { rt.Go } {
+pub fn CheckerPtr.composeGetter(c: check.CheckerPtr, d: syntax.PropDeclPtr, p: types.VarSymPtr, owner: types.ClassSymPtr, hasField: bool) needs { arena.Memory } {
     if !c.u().compose() { return }
     let getter = d.Getter()
-    let annotated = c.composeAnno(d.Annotations(), rt.text("get"), rt.text("Composable"))
-        || (!getter.is_nil() && c.composeAnno(getter.Annotations(), rt.Str {}, rt.text("Composable")))
+    let annotated = c.composeAnno(d.Annotations(), arena.text("get"), arena.text("Composable"))
+        || (!getter.is_nil() && c.composeAnno(getter.Annotations(), arena.Bytes {}, arena.text("Composable")))
     if !annotated { return }
     if plugins.compose.refuse_getter(d.Mutable(), hasField) is .Some(why) {
         c.refuse_composable(check.namePos(d.NameP(), d.P()), why)
@@ -339,7 +427,7 @@ pub fn CheckerPtr.composeGetter(c: check.CheckerPtr, d: syntax.PropDeclPtr, p: t
 /// these keys. The block is the last lambda, or `block = { ... }`: a lambda in the
 /// parentheses is a key. kotlinc's plugin leaves out keys that are spread arrays, and fails
 /// on a call with no others, or whose block isn't a lambda.
-pub fn CheckerPtr.composeKey(c: check.CheckerPtr, x: syntax.CallPtr, cl: check.CalleePtr) needs { rt.Go } {
+pub fn CheckerPtr.composeKey(c: check.CheckerPtr, x: syntax.CallPtr, cl: check.CalleePtr) needs { arena.Memory } {
     let keys = x.Args().len() - 1
     // The checker reports a missing block.
     if keys < 0 { return }
@@ -347,19 +435,19 @@ pub fn CheckerPtr.composeKey(c: check.CheckerPtr, x: syntax.CallPtr, cl: check.C
     let (block, is_lambda) = syntax.LambdaPtr.narrow(x.Args().at(keys))
     if !is_lambda || !block.Ref().is_nil() || cl.paramIndex(keys) != 1 {
         if keys > 0 {
-            c.unsupported(x.P(), rt.text("compose"), rt.text("key() with a block other than a lambda is not supported: kotlinc's Compose plugin fails to compile it"), rt.Slice<rt.Iface> {})
+            c.unsupported(x.P(), "compose", "key() with a block other than a lambda is not supported: kotlinc's Compose plugin fails to compile it")
         }
         return
     }
     block.set_Inline(true)
     let notes = c.jumps().get(block)
-    notes.callee = rt.text("key")
+    notes.callee = arena.text("key")
     notes.composable = true
     c.jumps().set(block, notes)
     if keys == 0 { return }
     let has_key = false
     for i in 0i64..keys { has_key = has_key || !check.isSpread(x.Args().at(i)) }
     if x.Name(0).len() > 0 || !has_key {
-        c.unsupported(x.P(), rt.text("compose"), rt.text("key() with only spread arrays of keys is not supported: kotlinc's Compose plugin fails to compile it"), rt.Slice<rt.Iface> {})
+        c.unsupported(x.P(), "compose", "key() with only spread arrays of keys is not supported: kotlinc's Compose plugin fails to compile it")
     }
 }

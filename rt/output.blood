@@ -19,10 +19,10 @@ priv fn out_buffer(fd: i32) -> u64 { ST_OUT_BUFFER + (fd.to_u64() - 1) * OUT_BUF
 
 /// Writes bytes to standard output (1) or standard error (2) through the buffer.
 @overflow(wrap)
-pub fn print(fd: i32, s: Str) needs { Go } {
+pub fn print(fd: i32, s: arena.Bytes) needs { arena.Memory } {
     lock(ST_OUT)
     flush_locked(3 - fd)
-    let n = s.v & STR_MAX
+    let n = s.v & arena.MAX_BYTES
     if load<u64>(out_len(fd)) + n > OUT_BUFFER { flush_locked(fd) }
     if n > OUT_BUFFER {
         write_out(fd, s.addr(), n)
@@ -37,17 +37,17 @@ pub fn print(fd: i32, s: Str) needs { Go } {
 }
 
 /// Writes out what `print` holds back. Call it before the program waits for a person.
-pub fn flush() needs { Go } {
+pub fn flush() needs { arena.Memory } {
     lock(ST_OUT)
     flush_locked(1)
     flush_locked(2)
     unlock(ST_OUT)
 }
 
-/// The same before the end by a signal. A goroutine can hold the lock and wait for a reader that has
+/// The same before the end by a signal. A thread can hold the lock and wait for a reader that has
 /// stopped to read, and then the program must end all the same.
 @overflow(wrap)
-priv fn flush_or_give_up() needs { Go } {
+priv fn flush_or_give_up() needs { arena.Memory } {
     let tries: u64 = 0
     while !atomic_cas_u32(ST_OUT, 0, 1) {
         if tries == 100 { return }
@@ -68,7 +68,7 @@ priv fn flush_or_give_up() needs { Go } {
 }
 
 @overflow(wrap)
-priv fn flush_locked(fd: i32) needs { Go } {
+priv fn flush_locked(fd: i32) needs { arena.Memory } {
     let n = load<u64>(out_len(fd))
     if n == 0 { return }
     put_u64(out_len(fd), 0)
@@ -78,25 +78,24 @@ priv fn flush_locked(fd: i32) needs { Go } {
 
 /// Writes everything. If nobody reads the pipe anymore the program ends, as in Go. There is nobody to
 /// tell about other errors.
-priv fn write_out(fd: i32, at: u64, n: u64) needs { Go } { if file_write(fd.to_i64(), at, n) == 0 - EPIPE { die_of(SIGPIPE) } }
+priv fn write_out(fd: i32, at: u64, n: u64) needs { arena.Memory } { if file_write(fd.to_i64(), at, n) == 0 - EPIPE { die_of(SIGPIPE) } }
 
 @inline(always)
-priv fn output_pending() -> bool needs { Go } {
+priv fn output_pending() -> bool needs { arena.Memory } {
     peek_u64(out_len(1)) | peek_u64(out_len(2)) != 0
 }
 
-/// Whether output waits that was printed a while ago. Goroutines ask when they start and before they
-/// wait, so it does not stay there until the end.
+/// Whether output waits that was printed a while ago. Threads ask before they wait, so it does not stay there until the end.
 @inline(always)
 @overflow(wrap)
-priv fn output_waits() -> bool needs { Go } {
+priv fn output_waits() -> bool needs { arena.Memory } {
     output_pending() && monotonic() - peek_u64(ST_OUT_FLUSHED).to_i64() > OUT_AGE
 }
 
 /// `os.Exit`.
 @cold
 @overflow(wrap)
-pub fn exit(code: i64) needs { Go } {
+pub fn exit(code: i64) needs { arena.Memory } {
     flush()
     leave_memory()
     // Windows has statuses of 32 bits without a sign, such as 0xc000013a.
@@ -111,90 +110,111 @@ pub fn never() { while true {} }
 
 /// Go's `panic` with text.
 @inline(always)
-pub fn panic(msg: Str) needs { Go } {
+pub fn panic(msg: arena.Bytes) needs { arena.Memory } {
     panics(msg)
     never()
 }
 @cold
-priv fn panics(msg: Str) needs { Go } { panic_with(Iface.nil(), msg) }
+priv fn panics(msg: arena.Bytes) needs { arena.Memory } { throw(msg) }
 
-/// The end of a program that does not recover: status 2.
+/// The end after a panic: status 2.
 @cold
-priv fn die(msg: Str) needs { Go } {
+priv fn die(msg: arena.Bytes) needs { arena.Memory } {
     let me = Thread.block()
     if !atomic_cas_u32(ST_DYING, 0, me) && atomic_load_u32(ST_DYING) != me { while true { sleep(1000000000) } }
-    print(2, Str.of("panic: "))
-    print(2, msg)
-    print(2, Str.of("\n\ngoroutine "))
-    print(2, Str.from_i64(load<u64>(tb(TB_GOID)).to_i64()))
-    print(2, Str.of(" [running]:\n"))
+    let file = if current_file().is_empty() { arena.Bytes {} } else { current_file().concat(arena.Bytes.of(": ")) }
+    // In one piece: the servers of a build write to the same log.
+    print(2, arena.Bytes.of("kc: internal compiler error: ").concat3(file, msg).concat(arena.Bytes.of("\n")))
     // Before the call, which can panic too.
-    let last = Func { v: atomic_swap_u64(ST_LAST_CALL, 0) }
-    if !last.is_nil() { C.call_func0(last.id(), last.env(), me) }
+    let last = atomic_swap_u64(ST_LAST_CALL, 0).to_u32()
+    if last != 0 { call(last) }
     exit(2)
 }
 
-/// Ends the process like a panic that nothing catches, but without the deferred calls: other threads may still use what
-/// those would take apart.
+/// Ends the process like a panic, even if this thread has a last call.
 @cold
-pub fn give_up(text: Str) needs { Go } {
+pub fn give_up(text: arena.Bytes) needs { arena.Memory } {
     release_locks()
     die(text)
 }
 
-/// What to do when a panic ends the process, such as removing what isn't finished. A nil function undoes it.
-pub fn before_death(f: Func) needs { Go } { atomic_store_u64(ST_LAST_CALL, f.v) }
+/// Names the file that this thread works on from now, for the message of a panic. It ends with what the thread runs.
+pub fn working_on(file: arena.Bytes) needs { arena.Memory } { store<arena.Bytes>(tb(TB_SUBJECT), file) }
+
+pub fn current_file() -> arena.Bytes needs { arena.Memory } { load<arena.Bytes>(tb(TB_SUBJECT)) }
+
+/// What to do when a panic ends the process, such as removing what isn't finished. 0 undoes it.
+pub fn before_death(work: u32) needs { arena.Memory } { atomic_store_u64(ST_LAST_CALL, work.to_u64()) }
 
 /// `panic` for the errors that Go's runtime finds.
 @inline(always)
-priv fn panic_runtime(msg: Str) needs { Go } {
+priv fn panic_runtime(msg: arena.Bytes) needs { arena.Memory } {
     runtime_panics(msg)
     never()
 }
 @cold
-priv fn runtime_panics(msg: Str) needs { Go } { panic(Str.of("runtime error: ").concat(msg)) }
+priv fn runtime_panics(msg: arena.Bytes) needs { arena.Memory } { panic(arena.Bytes.of("runtime error: ").concat(msg)) }
 
 @inline(always)
-pub fn panic_index(i: i64, len: i64) needs { Go } {
+pub fn panic_index(i: i64, len: i64) needs { arena.Memory } {
     index_panics(i, len)
     never()
 }
 @cold
-priv fn index_panics(i: i64, len: i64) needs { Go } { panic_runtime(index_message(i, len)) }
+priv fn index_panics(i: i64, len: i64) needs { arena.Memory } { panic_runtime(index_message(i, len)) }
 
-priv fn index_message(i: i64, len: i64) -> Str needs { Go } {
-    let m = Str.of("index out of range [").concat(Str.from_i64(i))
-    if i < 0 { return m.concat(Str.of("]")) }
-    m.concat(Str.of("] with length ")).concat(Str.from_i64(len))
+priv fn index_message(i: i64, len: i64) -> arena.Bytes needs { arena.Memory } {
+    let m = arena.Bytes.of("index out of range [").concat(arena.Bytes.from_i64(i))
+    if i < 0 { return m.concat(arena.Bytes.of("]")) }
+    m.concat(arena.Bytes.of("] with length ")).concat(arena.Bytes.from_i64(len))
 }
 
 /// The limit that `to` broke is the capacity, or the length.
 @inline(always)
-pub fn panic_slice(from: i64, to: i64, cap: i64) needs { Go } {
+pub fn panic_slice(from: i64, to: i64, cap: i64) needs { arena.Memory } {
     slice_panics(from, to, cap)
     never()
 }
 @inline(always)
-pub fn panic_slice_len(from: i64, to: i64, len: i64) needs { Go } {
+pub fn panic_slice_len(from: i64, to: i64, len: i64) needs { arena.Memory } {
     slice_len_panics(from, to, len)
     never()
 }
 @cold
-priv fn slice_panics(from: i64, to: i64, cap: i64) needs { Go } { panic_runtime(slice_message(from, to, cap, "capacity")) }
+priv fn slice_panics(from: i64, to: i64, cap: i64) needs { arena.Memory } { panic_runtime(slice_message(from, to, cap, "capacity")) }
 @cold
-priv fn slice_len_panics(from: i64, to: i64, len: i64) needs { Go } { panic_runtime(slice_message(from, to, len, "length")) }
+priv fn slice_len_panics(from: i64, to: i64, len: i64) needs { arena.Memory } { panic_runtime(slice_message(from, to, len, "length")) }
 
-priv fn slice_message(from: i64, to: i64, limit: i64, what: str) -> Str needs { Go } {
-    let m = Str.of("slice bounds out of range [")
+priv fn slice_message(from: i64, to: i64, limit: i64, what: str) -> arena.Bytes needs { arena.Memory } {
+    let m = arena.Bytes.of("slice bounds out of range [")
     if to < 0 || to > limit {
-        m = m.concat(Str.of(":")).concat(Str.from_i64(to)).concat(Str.of("]"))
+        m = m.concat(arena.Bytes.of(":")).concat(arena.Bytes.from_i64(to)).concat(arena.Bytes.of("]"))
         if to < 0 { return m }
-        return m.concat(Str.of(" with $what ")).concat(Str.from_i64(limit))
+        return m.concat(arena.Bytes.of(" with $what ")).concat(arena.Bytes.from_i64(limit))
     }
-    m = m.concat(Str.from_i64(from)).concat(Str.of(":"))
-    if from >= 0 { m = m.concat(Str.from_i64(to)) }
-    m.concat(Str.of("]"))
+    m = m.concat(arena.Bytes.from_i64(from)).concat(arena.Bytes.of(":"))
+    if from >= 0 { m = m.concat(arena.Bytes.from_i64(to)) }
+    m.concat(arena.Bytes.of("]"))
 }
+
+/// Whether indexes are checked. A release that has passed all tests can turn it off.
+pub const CHECK: bool = true
+
+/// The index of an element of an array with `n` elements.
+@inline(always)
+pub fn index(i: i64, n: i64) -> u64 needs { arena.Memory } {
+    if CHECK && i.to_u64() >= n.to_u64() { panic_index(i, n) }
+    i.to_u64()
+}
+
+/// The end when a list can't have this many elements.
+@inline(always)
+pub fn panic_make() needs { arena.Memory } {
+    make_panics()
+    never()
+}
+@cold
+priv fn make_panics() needs { arena.Memory } { panic_runtime(arena.Bytes.of("makeslice: len out of range")) }
 
 /// Ends the program when there is no heap to work with.
 @cold

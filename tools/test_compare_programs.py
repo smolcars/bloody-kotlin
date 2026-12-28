@@ -7,8 +7,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from classfile import ClassFile, SourceMap
-from compare_programs import (ABOUT_OPTIONS, Checker, Compiled, Diagnostic, class_problems, compare_errors, compare_function_keys, compare_output, compare_shapes,
+from classfile import ClassFile, SourceMap, class_problems
+from compare_programs import (ABOUT_OPTIONS, Checker, Compiled, Diagnostic, compare_errors, compare_function_keys, compare_output, compare_shapes,
                               entries, function_keys, marks)
 
 JAVA = """class A {
@@ -117,6 +117,10 @@ class Classes(unittest.TestCase):
         self.assertEqual(loop.stacks()[back[0][1]], 0)
         # The switch has three cases and its default, and each case a jump back.
         self.assertEqual(sorted(len(targets) for _, _, targets in pick.instructions() if targets), [1, 1, 1, 4])
+        self.assertEqual([at.value for at in pick.decoded() if at.value is not None], [[1, 2, 900000], 7, 9, 1])
+        self.assertEqual((sorted(loop.local_names), found.major >= 52), (["i", "n", "sum", "this"], True))
+        call = next(at for at in found.methods[0].code.decoded() if at.name)
+        self.assertEqual((call.owner, call.name, call.descriptor), ("java/lang/Object", "<init>", "()V"))
         self.assertEqual(class_problems(data), [])
 
     def test_loops_with_values_on_the_stack(self):
@@ -135,6 +139,7 @@ class Classes(unittest.TestCase):
     def test_line_numbers(self):
         self.assertEqual(class_problems(class_with(b"\xb1")), ["A.f()V has no line numbers"])
         self.assertEqual(class_problems(class_with(b"\xb1", name=b"A$$inlined$sort$1")), [])
+        self.assertEqual(class_problems(class_with(b"\xb1", name=b"ComposableSingletons$AKt")), ["ComposableSingletons$AKt.f()V has no line numbers"])
         self.assertEqual(class_problems(class_with(b"\xb1", lines((1, 5)))), ["A.f()V: line 5 starts at 1, and the code has 1 bytes"])
         self.assertEqual(class_problems(class_with(b"\xb1", lines((0, 0)))), ["A.f()V: line 0 starts at 0, and the code has 1 bytes"])
         smap = SMAP.encode()

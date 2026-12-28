@@ -1,0 +1,187 @@
+/// The smart casts at a point of the code, and those where several paths meet
+namespace check
+
+fn CheckerPtr.add_narrow(c: check.CheckerPtr, narrow: check.Narrow) needs { arena.Memory } { c.r#scope().set_narrows(c.r#scope().narrows().with(narrow)) }
+
+/// The smart casts in the current scope.
+pub fn CheckerPtr.flowState(c: check.CheckerPtr) -> arena.Table<check.FlowKey, types.Type> needs { arena.Memory } {
+    let state = arena.Table.new<check.FlowKey, types.Type>()
+    let scope = c.r#scope()
+    while !scope.is_nil() {
+        // The last ones count.
+        let i = scope.narrows().len() - 1
+        while i >= 0 {
+            let n = scope.narrows().at(i)
+            if !n.onlyNot && !state.has(flow_key(n)) { state.set(flow_key(n), n.t) }
+            i -= 1
+        }
+        scope = scope.parent()
+    }
+    state
+}
+
+/// Lets the next block that is checked record its smart casts at its end in the exit that this returns.
+pub fn CheckerPtr.watchExit(c: check.CheckerPtr) -> check.BranchExitPtr needs { arena.Memory } {
+    let exit = check.BranchExitPtr.new_(check.BranchExit {})
+    c.set_exitWatch(exit)
+    exit
+}
+
+/// An exit with the smart casts of the current scope and `narrows`: the way past an `if` without `else`, or a `when` without a branch that matches.
+pub fn CheckerPtr.startExit(c: check.CheckerPtr, narrows: arena.Row<check.Narrow>) -> check.BranchExitPtr needs { arena.Memory } {
+    check.CheckerPtr.push(c)
+    c.r#scope().set_narrows(narrows)
+    let exit = check.BranchExitPtr.new_(check.BranchExit {})
+    exit.record(c, types.UnitType)
+    check.CheckerPtr.pop(c)
+    exit
+}
+
+/// Records the smart casts in the current scope, at the end of a block of type `t`.
+pub fn BranchExitPtr.record(exit: check.BranchExitPtr, c: check.CheckerPtr, t: types.Type) needs { arena.Memory } {
+    if t.kind == .Nothing {
+        exit.set_jumped(true)
+        return
+    }
+    exit.set_state(c.flowState())
+    let scope = c.r#scope()
+    while !scope.is_nil() && scope.depth() == c.r#scope().depth() {
+        for i in 0..scope.aliased().len() {
+            let v = scope.aliased().at(i)
+            let same = c.sameAs().get(check.FlowKey { sym: v })
+            if same.len() == 0 { continue }
+            if exit.aliases().is_nil() { exit.set_aliases(arena.Table.new<types.VarSymPtr, arena.Row<check.Narrow>>()) }
+            exit.aliases().set(v, same.duplicate())
+        }
+        scope = scope.parent()
+    }
+}
+
+/// Adds the smart casts that hold after those of `exits` that don't jump, where they meet, for the rest of the current scope. If all jump, the code after is unreachable.
+pub fn CheckerPtr.merge(c: check.CheckerPtr, exits: arena.Row<check.BranchExitPtr>) needs { arena.Memory } {
+    let reached = arena.Row<check.BranchExitPtr> {}
+    let states = arena.Row<arena.Table<check.FlowKey, types.Type>> {}
+    for i in 0..exits.len() {
+        let exit = exits.at(i)
+        if exit.is_nil() || exit.jumped() || exit.state().is_nil() { continue }
+        reached.push(exit)
+        states.push(exit.state())
+    }
+    if reached.len() == 0 { return }
+    c.add_narrows(c.joinFlows(states))
+    c.merge_aliases(reached)
+}
+
+/// What holds where the paths that end in `states` meet, to add to the current scope: the one before they split, or one whose smart casts all of them have. What every path narrows has the
+/// common type, and a `var` that one assigns its declared one if they have none.
+pub fn CheckerPtr.joinFlows(c: check.CheckerPtr, states: arena.Row<arena.Table<check.FlowKey, types.Type>>) -> arena.Row<check.Narrow> needs { arena.Memory } {
+    let found = arena.Row<check.Narrow> {}
+    if states.len() == 0 { return found }
+    let walk = states.at(0).walk()
+    while walk.next() is .Some((key, value)) {
+        if !key.sym.is_nil() && c.joined_type(key, value, states.from(1)) is .Some(t) { found.push(check.Narrow { recv: key.recv, sym: key.sym, t: t }) }
+    }
+    // For the same order each time
+    found.sort_by({ a, b => check.cmpNarrow(a, b) < 0 })
+    found
+}
+
+/// The type of the value of `key`, a `first` on one path, where that meets those that end in `others`. None if it's the one that it has here, or there is none.
+priv fn CheckerPtr.joined_type(c: check.CheckerPtr, key: check.FlowKey, first: types.Type, others: arena.Row<arena.Table<check.FlowKey, types.Type>>) -> Option<types.Type> needs { arena.Memory } {
+    let is_var = key.recv.is_nil() && check.isVar(key.sym)
+    let declared = key.sym.Type()
+    let t = first
+    for i in 0..others.len() {
+        let (known, is_known) = others.at(i).read(key)
+        if !is_known && !is_var {
+            t = types.InvalidType
+            break
+        }
+        let other = if is_known { known } else { declared }
+        if types.Type.same(t, other) { continue }
+        let (common, has_common) = c.join(t, other)
+        t = if has_common { common } else { types.InvalidType }
+        if t.kind == .Invalid && !is_var { break }
+    }
+    // A platform value that is null on one path only has its platform type again, not a nullable one.
+    if declared.is_platform && t.kind != .Invalid && types.Type.same(t, declared.Nullable()) { t = declared }
+    let now = c.r#scope().narrowedMember(key.recv, key.sym, types.InvalidType)
+    if is_var {
+        if t.kind == .Invalid || !c.subtype(t, declared) { t = declared }
+    } else {
+        if t.kind == .Invalid { return .None }
+        // A property of a `var` that a path assigns may have a wider type after the paths than before.
+        let is_of_var = !key.recv.is_nil() && check.isVar(key.recv)
+        if !is_of_var && now.kind != .Invalid && !c.subtype(t, now) { return .None }
+    }
+    if types.Type.same(t, now) { .None } else { .Some(t) }
+}
+
+/// Orders smart casts of different values by name.
+pub fn cmpNarrow(a: check.Narrow, b: check.Narrow) -> i64 needs { arena.Memory } { name_of_narrowed(a).cmp(name_of_narrowed(b)) }
+
+priv fn name_of_narrowed(n: check.Narrow) -> arena.Bytes needs { arena.Memory } { if n.recv.is_nil() { n.sym.Name() } else { n.recv.Name().concat(arena.text(".")).concat(n.sym.Name()) } }
+
+/// Drops the smart casts of the local `variables` for the rest of the current scope. Unstable ones stay as they are.
+pub fn CheckerPtr.reset(c: check.CheckerPtr, variables: arena.Row<types.VarSymPtr>) needs { arena.Memory } {
+    for i in 0..variables.len() {
+        let v = variables.at(i)
+        c.add_narrow(check.Narrow { sym: v, t: v.Type(), unstable: c.r#scope().narrowedUnstable(v) })
+        c.drop_members(v)
+        c.unalias(v)
+    }
+}
+
+/// The same for those that the lambdas in the arguments of a call assign, for its later arguments, which K2 resolves before them, or that a lambda that may run at any time assigns. Their
+/// smart casts `before` are unstable there, not gone.
+pub fn CheckerPtr.resetUnstable(c: check.CheckerPtr, variables: arena.Row<types.VarSymPtr>, before: arena.Table<types.VarSymPtr, types.Type>) needs { arena.Memory } {
+    for i in 0..variables.len() {
+        let v = variables.at(i)
+        let (cast, was_cast) = before.read(v)
+        c.add_narrow(check.Narrow { sym: v, t: v.Type(), unstable: if was_cast && !types.Type.same(cast, v.Type()) { cast } else { c.r#scope().narrowedUnstable(v) } })
+        c.drop_members(v)
+        c.unalias(v)
+    }
+}
+
+/// The types that the local `variables` are smart cast to here, also if the smart cast is unstable.
+pub fn CheckerPtr.smartCasts(c: check.CheckerPtr, variables: arena.Row<types.VarSymPtr>) -> arena.Table<types.VarSymPtr, types.Type> needs { arena.Memory } {
+    let casts = arena.Table.new<types.VarSymPtr, types.Type>()
+    for i in 0..variables.len() {
+        let v = variables.at(i)
+        let t = c.r#scope().narrowed(v)
+        let unstable = c.r#scope().narrowedUnstable(v)
+        if !types.Type.same(t, v.Type()) { casts.set(v, t) } else if unstable.kind != .Invalid { casts.set(v, unstable) }
+    }
+    casts
+}
+
+/// Notes how many assignments in nested code are known of each variable and frame.
+pub fn CheckerPtr.markFlow(c: check.CheckerPtr) -> check.FlowMark needs { arena.Memory } {
+    let mark = check.FlowMark { nested: arena.Table.with_room<types.VarSymPtr, i64>(c.nestedAssigns().len()), frame: arena.Table.with_room<check.VarFrame, i64>(c.frameAssigns().len()) }
+    note_counts(c.nestedAssigns(), mark.nested)
+    note_counts(c.frameAssigns(), mark.frame)
+    mark
+}
+
+/// Forgets the assignments that were recorded since `mark`, those of the lambdas in a collection literal that was only checked to see whether it fits a type. They don't make the smart
+/// casts after it unstable.
+pub fn CheckerPtr.resetFlow(c: check.CheckerPtr, mark: check.FlowMark) needs { arena.Memory } {
+    cut_to_counts(c.nestedAssigns(), mark.nested)
+    cut_to_counts(c.frameAssigns(), mark.frame)
+}
+
+priv fn note_counts<K: rt.Key + std.Copy>(assigned: arena.Table<K, arena.Row<types.Type>>, counts: arena.Table<K, i64>) needs { arena.Memory } {
+    let walk = assigned.walk()
+    while walk.next() is .Some((key, value)) {
+        counts.set(key, value.len())
+    }
+}
+
+priv fn cut_to_counts<K: rt.Key + std.Copy>(assigned: arena.Table<K, arena.Row<types.Type>>, counts: arena.Table<K, i64>) needs { arena.Memory } {
+    let walk = assigned.walk()
+    while walk.next() is .Some((key, value)) {
+        let (count, was_known) = counts.read(key)
+        if !was_known { assigned.remove(key) } else if value.len() > count { assigned.set(key, value.clipped_part(0, count)) }
+    }
+}

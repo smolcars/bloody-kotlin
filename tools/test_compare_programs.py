@@ -57,7 +57,7 @@ class FakeRuntime:
     def __init__(self, code, text):
         self.answer, self.args = (code, text), None
 
-    def compile_with_ours(self, args, serve):
+    def compile_with_ours(self, args):
         self.args = args
         return self.answer
 

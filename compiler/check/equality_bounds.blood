@@ -1,0 +1,194 @@
+/// The equality bounds of types, which `-Xstrict-equals` turns on: `a == b` is only true if `b` is of the bound that the class of `a`
+/// has. The rules are in `checks`.
+namespace check
+
+pub fn CheckerPtr.strictEqualsOn(c: check.CheckerPtr) -> bool needs { rt.Go } { langfeat.Set_On(c.u().features(), langfeat.StrictEquals) }
+
+/// The smart cast that `a == b` gives `b`.
+pub fn CheckerPtr.equalityBoundNarrows(c: check.CheckerPtr, x: syntax.BinaryPtr) -> rt.Slice<check.Narrow> needs { rt.Go } {
+    if !c.strictEqualsOn() || x.Op() != syntax.EQ && x.Op() != syntax.NE { return rt.Slice<check.Narrow> {} }
+    c.cast_to_bound(syntax.node(x.X()).Type(), x.Y())
+}
+
+/// The smart cast that `a.equals(b)` or `a?.equals(b)` gives `b`.
+pub fn CheckerPtr.equalsCallNarrows(c: check.CheckerPtr, call: syntax.CallPtr) -> rt.Slice<check.Narrow> needs { rt.Go } {
+    let none = rt.Slice<check.Narrow> {}
+    if !c.strictEqualsOn() || call.Args().len() != 1 { return none }
+    let .Member(m) = syntax.node(call.Fun()) else { return none }
+    if !m.Name().is("equals") || call.Sym().is_nil() || !is_equals(call.Sym()) { return none }
+    c.cast_to_bound(syntax.node(m.X()).Type().NonNull(), call.Args().at(0))
+}
+
+/// The smart cast of the stable value `x` to the equality bound of `t`.
+priv fn CheckerPtr.cast_to_bound(c: check.CheckerPtr, t: types.Type, x: syntax.Node) -> rt.Slice<check.Narrow> needs { rt.Go } {
+    let none = rt.Slice<check.Narrow> {}
+    let .Some(bound) = c.equality_bound(t) else { return none }
+    let (narrow, is_stable) = c.narrowKeyOf(x)
+    if !is_stable || narrow.t.K == types.Invalid || c.subtype(narrow.t, bound) { return none }
+    narrow.t = c.narrowedTo(narrow.t, bound, false)
+    rt.slice_of([narrow])
+}
+
+/// Whether `f` overrides `equals` of `Any`.
+priv fn is_equals(f: types.FunSymPtr) -> bool needs { rt.Go } {
+    if !f.Name().is("equals") || f.Ext() || f.Static() || f.Owner().is_nil() || f.Params().len() != 1 || f.Contexts().len() > 0 { return false }
+    let t = f.Params().at(0).Type()
+    t.K == types.Any && (t.N || t.P) || t.K == types.Class && t.C.Name().is("java/lang/Object")
+}
+
+/// The equality bound of values of the type `t`, nullable if `t` is.
+priv fn CheckerPtr.equality_bound(c: check.CheckerPtr, t: types.Type) -> Option<types.Type> needs { rt.Go } {
+    let .Some(bound) = c.bound_of_values(t.Flex().NonNull(), 0) else { return .None }
+    .Some(if types.MayBeNull(t) { bound.Nullable() } else { bound })
+}
+
+/// The bound that the class of `t` has, or that the bounds of a type parameter or the parts of an intersection have together.
+priv fn CheckerPtr.bound_of_values(c: check.CheckerPtr, t: types.Type, depth: u64) -> Option<types.Type> needs { rt.Go } {
+    if depth > 10 { return .None }
+    if t.K == types.Class && !t.C.is_nil() {
+        let (bound, _) = c.classBound(t.C, 0)
+        return if bound.K == types.Invalid { .None } else { .Some(bound) }
+    }
+    if !t.IsParam() && !t.IsIntersection() { return .None }
+    let bounds: Vec<types.Type> = []
+    for i in 0..t.Param().Bounds().len() {
+        if c.bound_of_values(t.Param().Bounds().at(i).Flex().NonNull(), depth + 1) is .Some(bound) { add_bound(mut bounds, bound) }
+    }
+    c.common_bound(bounds)
+}
+
+priv fn add_bound(mut bounds: Vec<types.Type>, bound: types.Type) needs { rt.Go } {
+    if bound.K != types.Invalid && !bounds.any({ known => types.Type.same(known, bound) }) { bounds.push(bound) }
+}
+
+/// The bound that is a subtype of the others, or else their intersection, as kotlinc picks it.
+priv fn CheckerPtr.common_bound(c: check.CheckerPtr, bounds: [types.Type]) -> Option<types.Type> needs { rt.Go } {
+    if bounds.is_empty() { return .None }
+    if bounds.len() == 1 { return .Some(bounds[0]) }
+    if c.most_specific(bounds) is .Some(i) { return .Some(bounds[i]) }
+    .Some(c.intersect(rt.slice_of(bounds)))
+}
+
+/// The equality bound of the `equals` that `class` has, an invalid type if there is none, and the `equals` that it declares.
+pub fn CheckerPtr.classBound(c: check.CheckerPtr, class: types.ClassSymPtr, depth: i64) -> (types.Type, types.FunSymPtr) needs { rt.Go } {
+    if class.is_nil() || depth > 50 { return (types.InvalidType, types.FunSymPtr {}) }
+    let bounds = parallel.Cache { h: Universe_eqBounds.embedded(c.u().h) }
+    let key = rt.Iface { t: typeid.T_types_ClassSymPtr, d: class.h.to_u64() }
+    let (stored, is_stored) = bounds.Load(key)
+    if is_stored {
+        let known = rt.load<check.EqBound>(gen.expect(stored, typeid.T_check_eqBound).d * 8)
+        return (known.t, known.own)
+    }
+    class.Ensure()
+    let own = declared_equals(class)
+    let bound = if own.is_nil() {
+        if has_generated_equals(class) && !has_final_equals_above(class) { check.starProjected(class) } else { c.inherited_bound(class, depth, true) }
+    } else if own.Params().at(0).EqualityBound().is_nil() {
+        c.inherited_bound(class, depth, false)
+    } else {
+        own.Params().at(0).EqualityBound().get_()
+    }
+    bounds.Store(key, rt.Iface { t: typeid.T_check_eqBound, k: rt.KIND_COPY, d: rt.Ptr.new<check.EqBound>(check.EqBound { t: bound, own: own }).h.to_u64() })
+    (bound, own)
+}
+
+/// The `equals` that the class declares itself.
+priv fn declared_equals(class: types.ClassSymPtr) -> types.FunSymPtr needs { rt.Go } {
+    let functions = class.Methods().get(rt.text("equals"))
+    let place = functions.find_index({ f => f.Owner() == class && is_equals(f) && !f.Synthesized() && !(syntax.node(f.Decl()) is .Delegated(_)) })
+    if place < 0 { types.FunSymPtr {} } else { functions.at(place) }
+}
+
+/// Whether kotlinc generates an `equals` for the class if it declares none.
+fn has_generated_equals(class: types.ClassSymPtr) -> bool needs { rt.Go } { (class.Data() || class.Value() || class.FullValue() && class.Final()) && !class.Interface() }
+
+/// Whether a superclass has a final `equals`. The class has that one then, instead of a generated one.
+fn has_final_equals_above(class: types.ClassSymPtr) -> bool needs { rt.Go } {
+    let s = class.Super()
+    while !s.is_nil() {
+        s.Ensure()
+        if s.Methods().get(rt.text("equals")).any_match({ f => f.Owner() == s && is_equals(f) && f.Final() }) { return true }
+        s = s.Super()
+    }
+    false
+}
+
+/// The type of the class with a star for each type argument.
+pub fn starProjected(class: types.ClassSymPtr) -> types.Type needs { rt.Go } {
+    if class.TypeParams().len() == 0 { return types.ClassType(class) }
+    let stars = [types.Arg { V: types.Star } for _ in 0..class.TypeParams().len()]
+    types.GenericType(class, rt.slice_of(stars))
+}
+
+/// The bound that `class` inherits. `picks_narrowest` says whether it can be that of one supertype although others have wider ones:
+/// a declared `equals` without an annotation has the intersection of all.
+priv fn CheckerPtr.inherited_bound(c: check.CheckerPtr, class: types.ClassSymPtr, depth: i64, picks_narrowest: bool) -> types.Type needs { rt.Go } {
+    let supers = check.directSupers(class)
+    let bounds: Vec<types.Type> = []
+    for i in 0..supers.len() {
+        let (bound, _) = c.classBound(supers.at(i), depth + 1)
+        if picks_narrowest { add_bound(mut bounds, bound) } else if bound.K != types.Invalid { bounds.push(bound) }
+    }
+    if picks_narrowest { return c.common_bound(bounds) ?? types.InvalidType }
+    if bounds.is_empty() { types.InvalidType } else { c.intersect(rt.slice_of(bounds)) }
+}
+
+/// The type that the parameter of `d`, an `equals` of `class`, has in its body, if it has an equality bound.
+pub fn CheckerPtr.equalsBodyBound(c: check.CheckerPtr, d: syntax.FunDeclPtr, class: types.ClassSymPtr) -> Option<types.Type> needs { rt.Go } {
+    let f = d.Sym()
+    if !c.strictEqualsOn() || class.is_nil() || f.is_nil() || !is_equals(f) || f.Owner() != class { return .None }
+    let written = f.Params().at(0).EqualityBound()
+    if !written.is_nil() { return if written.K() == types.Invalid { .None } else { .Some(written.get_()) } }
+    let (inherited, own) = c.classBound(class, 0)
+    if own != f || inherited.K == types.Invalid { .None } else { .Some(inherited) }
+}
+
+/// Warns of `a == b` or `a != b` whose operands are outside each other's equality bounds. The checks of the operands' types have found
+/// nothing.
+pub fn CheckerPtr.equalityBoundWarnings(c: check.CheckerPtr, x: syntax.BinaryPtr) needs { rt.Go } {
+    if !c.strictEqualsOn() || x.Op() != syntax.EQ && x.Op() != syntax.NE { return }
+    let left = syntax.node(x.X()).Type()
+    let right = syntax.node(x.Y()).Type()
+    if left.K == types.Invalid || right.K == types.Invalid { return }
+    c.boundWarnings(syntax.StartPos(x.as_node()), check.originalType(x.X(), left), check.originalType(x.Y(), right), left, right)
+}
+
+/// Warns of the comparison at `at` of values of the types `left` and `right`, which were declared with the first two types. Smart casts
+/// can make a comparison fit that is only suspicious without them.
+pub fn CheckerPtr.boundWarnings(c: check.CheckerPtr, at: syntax.Pos, declared_left: types.Type, declared_right: types.Type, left: types.Type, right: types.Type) needs { rt.Go } {
+    let is_cast = !types.Type.same(declared_left, left) || !types.Type.same(declared_right, right)
+    let declared = c.comparability(declared_left, declared_right)
+    if !is_cast || declared is .OutsideLeftBound | .OutsideRightBound {
+        c.report_comparability(at, declared, left, right)
+    } else {
+        c.report_comparability(at, c.comparability(left, right), left, right)
+    }
+}
+
+/// As `checkEqualityApplicabilityByEqualityBounds` in `FirEqualityCompatibilityChecker`.
+priv fn CheckerPtr.comparability(c: check.CheckerPtr, left: types.Type, right: types.Type) -> checks.Comparability needs { rt.Go } {
+    let left_bound = c.equality_bound(left)
+    let right_bound = c.equality_bound(right)
+    if left_bound is .Some(bound) && c.are_never_same(bound, right) { return .OutsideLeftBound }
+    if right_bound is .Some(bound) && c.are_never_same(left, bound) { return .OutsideRightBound }
+    if left_bound is .Some(l) && right_bound is .Some(r) && !c.subtype(left.Flex().NonNull(), r.NonNull()) && !c.subtype(right.Flex().NonNull(), l.NonNull()) { return .Suspicious }
+    .Comparable
+}
+
+/// Whether no object is of both types.
+priv fn CheckerPtr.are_never_same(c: check.CheckerPtr, a: types.Type, b: types.Type) -> bool needs { rt.Go } {
+    let (of_a, is_a_known) = c.castInfo(a.Flex(), 0)
+    let (of_b, is_b_known) = c.castInfo(b.Flex(), 0)
+    is_a_known && is_b_known && c.rules1(of_a, of_b)
+}
+
+priv fn CheckerPtr.report_comparability(c: check.CheckerPtr, at: syntax.Pos, found: checks.Comparability, left: types.Type, right: types.Type) needs { rt.Go } {
+    match found {
+        .Comparable => {}
+        .OutsideLeftBound => c.warnf(at, rt.text("EQUALITY_NOT_APPLICABLE_BY_EQUALITY_BOUNDS"), rt.text("Equality operator is not applicable: equality bound type of left-hand side '%s' and type of right-hand side '%s' are incompatible."), rt.slice_of([bridge.kotlin_type(c.bound_or_any(left)), bridge.kotlin_type(right)]))
+        .OutsideRightBound => c.warnf(at, rt.text("EQUALITY_NOT_APPLICABLE_BY_EQUALITY_BOUNDS"), rt.text("Equality operator is not applicable: type of left-hand side '%s' and equality bound type of right-hand side '%s' are incompatible."), rt.slice_of([bridge.kotlin_type(left), bridge.kotlin_type(c.bound_or_any(right))]))
+        .Suspicious => c.warnf(at, rt.text("EQUALITY_SUSPICIOUS_BY_EQUALITY_BOUNDS"), rt.text("Suspicious equality: '%s' is not a subtype of '%s' and '%s' is not a subtype of '%s'."), rt.slice_of([bridge.kotlin_type(left), bridge.kotlin_type(c.bound_or_any(right)), bridge.kotlin_type(right), bridge.kotlin_type(c.bound_or_any(left))]))
+    }
+}
+
+priv fn CheckerPtr.bound_or_any(c: check.CheckerPtr, t: types.Type) -> types.Type needs { rt.Go } { c.equality_bound(t) ?? types.Type.Nullable(types.AnyType) }

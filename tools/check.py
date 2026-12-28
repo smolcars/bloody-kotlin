@@ -35,6 +35,7 @@ def checks(sources, apps):
     yield "test runner build", python("build_blood.py", "--tests")
     yield "small programs", python("compare_cases.py")
     yield "programs of each kind", python("compare_programs.py")
+    yield "options", python("check_options.py")
     yield "generated programs", python("compare_generated.py")
     yield "Kotlin conformance", python("compare_kotlin.py", sources)
     yield "package tests", python("compare_packages.py")

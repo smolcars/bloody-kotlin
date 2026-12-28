@@ -1,5 +1,7 @@
 // CASE: unit
 // NAMES:
+// ONLY OURS: Main.kt:5:16: warning: UNNECESSARY_SAFE_CALL
+// ONLY JETBRAINS: Main.kt:5:14: warning: UNNECESSARY_SAFE_CALL
 fun use(x: Any?) {}
 
 fun test() {
@@ -33,8 +35,9 @@ fun test() {
     val s = "\q"
 }
 // CASE: contextOnPackage
-// OPTIONS: -Xrender-internal-diagnostic-names
-// REJECT: [UNSUPPORTED]
+// NAMES:
+// ONLY OURS: Main.kt:5:5: warning: UNUSED_EXPRESSION
+// ONLY OURS: Main.kt:5:9: warning: EXPLICIT_TYPE_ARGUMENTS_IN_PROPERTY_ACCESS_WARNING
 context(s: String)
 package p
 

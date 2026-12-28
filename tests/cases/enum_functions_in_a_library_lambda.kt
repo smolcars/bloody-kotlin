@@ -1,4 +1,4 @@
-// KNOWN BUG: VerifyError
+// KNOWN BUG: ours then jetbrains: VerifyError
 // The lambda of parse has a stack map that says Object where its method returns the enum.
 // FILE: lib/EnumLib.kt
 package model

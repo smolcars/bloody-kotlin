@@ -22,6 +22,24 @@ abstract class A : Base()
 class B : A() { override fun prot() {} }
 // CASE: named arguments of a Java method
 // NAMES:
+// ONLY OURS: k.kt:1:30: NAMED_ARGUMENTS_NOT_ALLOWED
+// ONLY OURS: k.kt:2:37: NAMED_ARGUMENTS_NOT_ALLOWED
+// ONLY OURS: k.kt:2:37: NAMED_PARAMETER_NOT_FOUND
+// ONLY OURS: k.kt:3:28: NAMED_ARGUMENTS_NOT_ALLOWED
+// ONLY OURS: k.kt:3:35: NAMED_ARGUMENTS_NOT_ALLOWED
+// ONLY OURS: k.kt:3:35: NAMED_PARAMETER_NOT_FOUND
+// ONLY OURS: k.kt:3:47: NAMED_ARGUMENTS_NOT_ALLOWED
+// ONLY OURS: k.kt:4:70: NAMED_ARGUMENTS_NOT_ALLOWED
+// ONLY OURS: k.kt:4:70: NAMED_PARAMETER_NOT_FOUND
+// ONLY JETBRAINS: k.kt:1:19: NAMED_ARGUMENTS_NOT_ALLOWED
+// ONLY JETBRAINS: k.kt:2:19: NAMED_ARGUMENTS_NOT_ALLOWED
+// ONLY JETBRAINS: k.kt:2:19: NAMED_PARAMETER_NOT_FOUND
+// ONLY JETBRAINS: k.kt:3:20: NAMED_ARGUMENTS_NOT_ALLOWED
+// ONLY JETBRAINS: k.kt:3:31: NAMED_ARGUMENTS_NOT_ALLOWED
+// ONLY JETBRAINS: k.kt:3:31: NAMED_PARAMETER_NOT_FOUND
+// ONLY JETBRAINS: k.kt:3:39: NAMED_ARGUMENTS_NOT_ALLOWED
+// ONLY JETBRAINS: k.kt:4:56: NAMED_ARGUMENTS_NOT_ALLOWED
+// ONLY JETBRAINS: k.kt:4:56: NAMED_PARAMETER_NOT_FOUND
 // FILE: J.java
 public class J {
     public void foo(int javaName) {}
@@ -57,6 +75,12 @@ class Ok : Base() {
 }
 // CASE: override invisible
 // NAMES:
+// ONLY OURS: impl.kt:4:14: CANNOT_OVERRIDE_INVISIBLE_MEMBER
+// ONLY OURS: impl.kt:5:14: CANNOT_OVERRIDE_INVISIBLE_MEMBER
+// ONLY OURS: impl.kt:6:14: NOTHING_TO_OVERRIDE
+// ONLY JETBRAINS: impl.kt:4:5: CANNOT_OVERRIDE_INVISIBLE_MEMBER
+// ONLY JETBRAINS: impl.kt:5:5: CANNOT_OVERRIDE_INVISIBLE_MEMBER
+// ONLY JETBRAINS: impl.kt:6:5: NOTHING_TO_OVERRIDE
 // FILE: base/Base.java
 package base;
 public abstract class Base extends Root {
@@ -80,6 +104,10 @@ abstract class C : Base() {
 }
 // CASE: delegation to a class
 // NAMES:
+// ONLY OURS: impl.kt:3:1: CANNOT_OVERRIDE_INVISIBLE_MEMBER
+// ONLY OURS: impl.kt:3:1: CANNOT_OVERRIDE_INVISIBLE_MEMBER
+// ONLY JETBRAINS: impl.kt:3:7: CANNOT_OVERRIDE_INVISIBLE_MEMBER
+// ONLY JETBRAINS: impl.kt:3:7: CANNOT_OVERRIDE_INVISIBLE_MEMBER
 // FILE: base/Base.java
 package base;
 public abstract class Base extends Root {
@@ -99,6 +127,7 @@ import base.*
 class D(val x: Base) : Base by x
 // CASE: hidden static field
 // NAMES:
+// ONLY JETBRAINS: a.kt:3:12: UNRESOLVED_REFERENCE
 // FILE: J.java
 public class J {
     @kotlin.Deprecated(message = "field", level = kotlin.DeprecationLevel.HIDDEN)
@@ -113,6 +142,12 @@ fun f() {
 }
 // CASE: public nested in package-private
 // NAMES:
+// ONLY OURS: a.kt:2:1: INVISIBLE_REFERENCE
+// ONLY OURS: a.kt:4:15: EXPOSED_FUNCTION_RETURN_TYPE
+// ONLY OURS: a.kt:7:1: EXPOSED_FUNCTION_RETURN_TYPE
+// ONLY JETBRAINS: a.kt:2:10: INVISIBLE_REFERENCE
+// ONLY JETBRAINS: a.kt:4:19: EXPOSED_FUNCTION_RETURN_TYPE
+// ONLY JETBRAINS: a.kt:7:5: EXPOSED_FUNCTION_RETURN_TYPE
 // FILE: p/Foo.java
 package p;
 class Foo {
@@ -128,8 +163,8 @@ class Bar {
 fun top(): Nested? = null
 private fun priv(): Nested? = null
 // CASE: smart cast to an invisible type
-// OPTIONS: -Xrender-internal-diagnostic-names
-// REJECT: [UNRESOLVED_REFERENCE]
+// NAMES:
+// ONLY OURS: bar.kt:7:11: warning: RETURN_VALUE_NOT_USED
 // FILE: foo/PackagePrivateInterface.java
 package foo;
 interface PackagePrivateInterface {
@@ -189,9 +224,8 @@ public interface I {
 class K : I
 fun t() { val i = I { it.length > 0 } }
 // CASE: nested class and static method
-// OPTIONS: -Xrender-internal-diagnostic-names
-// REJECT: [OVERLOAD_RESOLUTION_AMBIGUITY]
-// REJECT: [UNRESOLVED_REFERENCE]
+// NAMES:
+// ONLY OURS: main.kt:6:13: warning: RETURN_VALUE_NOT_USED
 // FILE: W.java
 public class W {
     public static class E {

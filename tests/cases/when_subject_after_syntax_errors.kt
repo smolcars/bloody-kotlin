@@ -1,9 +1,5 @@
-// OPTIONS: -Xrender-internal-diagnostic-names
-// REJECT: [ILLEGAL_DECLARATION_IN_WHEN_SUBJECT]
-// REJECT: [NO_ELSE_IN_WHEN]
-// REJECT: [SYNTAX]
-// REJECT: [UNRESOLVED_REFERENCE]
-// REJECT: [INITIALIZER_REQUIRED_FOR_DESTRUCTURING_DECLARATION]
+// NAMES:
+// ONLY OURS: Main.kt:2:60: warning: UNUSED_LAMBDA_EXPRESSION
 fun foo() {
     when (val local: List<String> field = mutableListOf()) {
         else -> "2"

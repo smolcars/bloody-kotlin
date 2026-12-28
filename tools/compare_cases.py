@@ -13,7 +13,7 @@ start with values on the stack. Header lines, which may be anywhere, say
   // REJECT: text             both must refuse Main with errors on the same lines, and our output must contain the text,
                               or each of several
   // OTHER LINES: reason      with REJECT, why ours are on other lines
-  // KNOWN BUG: text          JetBrains' Main compiles with our library and then fails with this text, for now
+  // KNOWN BUG: mix: text     with this mix, as `ours then jetbrains`, Main compiles and then fails with the text, for now
   // UNSUPPORTED: text        the same text for ours alone, where JetBrains' compiler accepts Main or breaks
   // MESSAGES: options        with these options, if any, both must print the same errors and
                               warnings for Main, which doesn't run. $SRC is the sources' directory
@@ -62,9 +62,10 @@ PLUGINS = {"serialization": ("KC_SERIALIZATION_CP", "kotlinx-serialization-compi
            "compose": ("KC_COMPOSE_CP", "compose-compiler-plugin.jar"),
            "metro": ("KC_METRO_CP", None),
            "parcelize": (None, "parcelize-compiler.jar")}
-HEADERS = ("PLUGIN", "MESSAGES", "NAMES", "OPTIONS", "LIBRARY", "LIBRARY OPTIONS", "LIBRARY PLUGIN", "WITH", "JAVA", "OTHER LINES", "KNOWN BUG")
+HEADERS = ("PLUGIN", "MESSAGES", "NAMES", "OPTIONS", "LIBRARY", "LIBRARY OPTIONS", "LIBRARY PLUGIN", "WITH", "JAVA", "OTHER LINES")
 SEVERAL = ("REJECT", "UNSUPPORTED", "PRINTS")
 ONLY = ("ONLY OURS", "ONLY JETBRAINS")
+BUG = "KNOWN BUG"
 FACTORIES = ["-P", "plugin:dev.zacsweers.metro.compiler:generate-factories=true"]
 
 
@@ -86,7 +87,7 @@ def read(text):
             name = match[1]
         elif (match := re.match(r"// ([A-Z]{2,}(?: [A-Z]+)*):(.*)", line)) and match[1] in HEADERS:
             options[match[1]] = match[2].strip()
-        elif match and match[1] in SEVERAL + ONLY:
+        elif match and match[1] in (*SEVERAL, *ONLY, BUG):
             options.setdefault(match[1], []).append(match[2][1:])
         elif match:
             raise ValueError(f"No case has a header {match[1]}")
@@ -905,14 +906,15 @@ def check(case, text, binary, ours_only, runtime=None):
     """Return a list of differences from JetBrains."""
     options = read(text)[0]
     expected = options.get("REJECT", options.get("UNSUPPORTED"))
+    bugs = dict(bug.split(": ", 1) for bug in options.get(BUG, []))
     problems, reference, accepted, lines = [], None, None, None
     for who, compiled, text in outcomes(case, text, binary, ours_only, runtime=runtime):
         label = " then ".join(w for w in who if w)
         if len(who) == 1:
             problems.append(f"{label}: the library did not compile\n{text}")
-        elif "KNOWN BUG" in options and who == (OURS, JETBRAINS):
-            if not compiled or text.startswith("exit 0\n") or options["KNOWN BUG"] not in text:
-                problems.append(f"{label}: doesn't fail with {options['KNOWN BUG']}\n{text}")
+        elif bug := bugs.pop(label, None):
+            if not compiled or text.startswith("exit 0\n") or bug not in text:
+                problems.append(f"{label}: doesn't fail with {bug}\n{text}")
         elif "UNSUPPORTED" in options and who[-1] == JETBRAINS:
             if error_lines(JETBRAINS, text):
                 problems.append(f"{label}: refuses this too, so the case needs REJECT\n{text}")
@@ -958,7 +960,7 @@ def check(case, text, binary, ours_only, runtime=None):
             reference = text
         elif not ours_only and text != reference:
             problems.append(f"{label}: printed\n{text}\ninstead of\n{reference}")
-    return problems
+    return problems + [f"{label} didn't run" for label in bugs if not ours_only]
 
 
 def main():

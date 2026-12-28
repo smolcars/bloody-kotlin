@@ -167,6 +167,8 @@ fun main() {
 }
 // CASE: errors
 // NAMES:
+// ONLY OURS: Main.kt:17:10: INITIALIZER_TYPE_MISMATCH
+// ONLY JETBRAINS: Main.kt:17:17: INITIALIZER_TYPE_MISMATCH
 data class D(val first: String, val second: Int) {
     fun fn() = 1
 }
@@ -198,6 +200,7 @@ fun f(d: D, n: N, nd: D?, ds: List<D>) {
     if (true) { (val first5) }
 }
 // CASE: short form
+// NAMES:
 data class D(val first: String, val second: Int) {
     operator fun component3() = 3
 }
@@ -219,8 +222,6 @@ fun f(d: D, n: N, m: Map.Entry<String, Int>, ds: List<D>) {
     val [p, q] = d
     println("$first $second $second2 $first2 $s $a $b $c $x $key $value $value2 $p $q")
 }
-// FILE: Main.kt
-fun main() {}
 // CASE: short form of other names
 // NAMES: -Xname-based-destructuring=name-mismatch
 data class D(val first: String, val second: Int) {

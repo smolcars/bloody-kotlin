@@ -90,7 +90,7 @@ each part has one owner:
 | Runtime: `rt`, `parallel`, the server | 12,500 | Now. Its first step also removes 20,000 lines of bookkeeping from the other packages. |
 | Tables and type numbers: `gen`, `typeid` | 18,700 | Now |
 | Library packages: the small ones, `kmeta`, `classfile`, `classpath`, `javasrc`, `types`, `driver`, `cmd` | 53,000 | Now, from the leaves up |
-| Plugins: serialization, Metro | 13,800 | Now, in this order, each into a [package of its own](../compiler/plugins). Parcelize and Compose are done. |
+| Plugin: Metro | 7,900 | Now, into a [package of its own](../compiler/plugins). Parcelize, Compose and serialization are done. |
 | Test tools: `bench/inference`, `harness`, `inspect`, `classfile_test` | 5,000 | Now, after a shared proof in CI |
 | Syntax tree: `syntax`, `psi`, `lower` | 28,000 | After the switch to one parser |
 | Checks of declarations in `check` | 47,000 | After the open fixes |
@@ -134,11 +134,11 @@ package. CI fails when a package gets more of them, unless others lose as many.
 4. [ ] Native nodes: a tree holds `syntax.Node` values, not `rt.Iface` with a type number.
    - [x] `node(x).Type()`, `.Pos()` and `.set_Type(t)` match on the kind of node, in
      [expression.blood](../compiler/syntax/expression.blood). `m_Type`, `m_Pos` and `m_SetType` are gone.
-   - [x] `as_node()`, `narrow()`, `expect()` and `syntax.node(x)` are all that reads or writes a node's type number,
-     except where trees are copied by reflection.
+   - [x] `as_node()`, `narrow()`, `expect()` and `syntax.node(x)` are all that reads or writes a node's type number.
    - [x] `syntax.Node`, a type for nodes, in the trees, the tables and all packages. It is still laid out as `rt.Iface`,
-     because reflection copies and walks trees. `Node.of(x)` and `.any()` go from one to the other.
-   - [ ] Copy and walk trees by the kind of node, without reflection.
+     because symbols, tables and messages hold nodes as one. `Node.of(x)` and `.any()` go from one to the other.
+   - [x] Copy and walk trees by the kind of node, without reflection. [parts.blood](../compiler/syntax/parts.blood) lists
+     what each kind of record holds.
    - [ ] The enum itself, 8 bytes, replaces it. The type numbers of nodes go.
 5. [ ] Turn the package variables into Blood constants. That removes the
    startup data. The heap's layout depends on it.
@@ -278,10 +278,10 @@ the declarations, describes each one to the rules and reports what they return.
 | 8 | `inlinechecks`, `inlinevisible`, `inline` | 2,611 | yes |
 | 9 | `variance`, `bounds`, `typeparams` | 1,615 | but `variance` |
 | 10 | `visibility`, which every part uses | 1,530 | yes |
-| 11 | `annotation`, `annotations`, `annotresolve`, `annottypeargs`, `typeannot`, `jvmannot` and smaller ones | 5,721 | |
+| 11 | `annotation`, `annotations`, `annotresolve`, `annottypeargs`, `typeannot`, `jvmannot` and smaller ones | 5,721 | yes. The values of arguments, in `annotations`, and the calls that create annotations, in `annotation`, are part of the inference |
 | 12 | `expect`, `expectmatch` | 2,308 | yes. `jsig` moves with the reading of library classes |
 | 13 | `imports`, `starimports`, `platformclass` | 1,345 | yes, but for the lookup of imported names, which is part of the inference |
-| 14 | `ctor`, `defaults`, `assign`, `companion`, `backingfield`, `richerrors`, `optin`, `declare`, `members`, `class`, `delegation`, `tailrec`, `declinfer`, `value` | 19,438 | |
+| 14 | `ctor`, `defaults`, `assign`, `companion`, `backingfield`, `richerrors`, `optin`, `declare`, `members`, `class`, `delegation`, `tailrec`, `declinfer`, `value` | 19,438 | in part: `companion`, `backingfield`, `richerrors`, `tailrec`, `value` |
 
 ### The checks that follow control flow
 

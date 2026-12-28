@@ -139,12 +139,10 @@ package. CI fails when a package gets more of them, unless others lose as many.
    - [ ] The enum itself, 8 bytes, replaces it. The type numbers of nodes go.
 5. [ ] Turn the package variables into Blood constants. That removes the
    startup data. The heap's layout depends on it.
-   - [x] The checker's name tables. `pclaRefs` goes with the code that uses it.
-   - [ ] The tables of the other packages. Those of `syntax` and `inline` are left
-     until others are done with that code.
+   - [x] The name tables of the checker and the other packages
    - [x] Error values. They are numbers now, no objects ([known.blood](../compiler/failures/known.blood)).
    - [x] Small objects and lists: annotation sites, number tables, system messages, the names a `@Suppress` may give
-   - [ ] The constants of `types.Type`, such as `types.IntType`
+   - [x] The constants of `types.Type`, such as `types.IntType`
    - [ ] The lists of types that can be compared and hashed
    - [ ] Reflection over trees, and the type table
 6. [ ] Remove the type numbers that then have no use.

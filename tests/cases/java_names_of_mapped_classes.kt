@@ -1,0 +1,91 @@
+// Kotlin's own classes that stand for Java's don't have the members of Java's that they have under another name.
+// CASE: names that Kotlin doesn't have
+// NAMES:
+// OTHER COLUMNS: Main.kt:13:28 Main.kt:19:35 Main.kt:20:35 Main.kt:21:28 Main.kt:32:31
+// FILE: J.java
+public class J { public Throwable t; public java.util.List<String> l; public CharSequence c; }
+// FILE: JE.java
+public class JE extends RuntimeException { public String getMessage() { return "j"; } public Throwable getCause() { return null; } }
+// FILE: Main.kt
+open class Own : Exception()
+class Kept(override val message: String) : Exception()
+class Given(l: List<String>) : List<String> by l
+fun a1(e: Throwable) = e.getMessage()
+fun a2(e: Throwable?) = e?.getCause()
+fun a3(e: java.io.IOException) = e.getMessage()
+fun a4(j: J) = j.t.getMessage()
+fun a5() = JE().getMessage()
+fun a6() = JE().getCause()
+fun a7() = Own().getMessage()
+fun a8() = Kept("").getMessage()
+fun a9(e: Throwable) = with(e) { getMessage() }
+val b1 = Throwable::getMessage
+fun b2(e: Throwable) = e::getCause
+class B3 : Exception() { fun f() = getMessage() }
+class B4 : Exception() { fun f() = super.getMessage() }
+class B5 : JE() { fun f() = super.getCause() }
+class B6 : Exception() { override fun getMessage() = "x" }
+class B7 : Exception() { override fun getCause(): Throwable? = null }
+class B8 : JE() { override fun getMessage() = "x" }
+fun c1(c: CharSequence) = c.charAt(0)
+fun c2(c: StringBuilder) = c.charAt(0)
+fun c3(c: java.nio.CharBuffer) = c.charAt(0)
+fun c4(j: J) = j.c.charAt(0)
+fun c5(s: String) = s.charAt(0)
+fun d1(l: List<String>) = l.toArray()
+fun d2(l: MutableCollection<String>) = l.toArray(arrayOf(""))
+fun d3(m: HashMap<String, Int>) = m.values.toArray()
+fun d4(m: HashMap<String, Int>) = m.keys.toArray(arrayOf(""))
+fun d5(j: J) = j.l.toArray()
+fun d6(l: List<String>) = with(l) { toArray() }
+fun d7(l: List<String>) = Given(l).toArray()
+fun e1(a: Annotation) = a.annotationType()
+fun e2(a: Annotation) = a::annotationType
+// CASE: what Kotlin has instead
+// FILE: JE.java
+public class JE extends RuntimeException { public String getMessage() { return "j"; } public Throwable getCause() { return new Error("c"); } }
+// FILE: JM.java
+public interface JM { String getMessage(); }
+// FILE: JK.java
+public class JK extends Exception implements Shown { public JK() { super("jk"); } }
+// FILE: JS.java
+public class JS implements CharSequence {
+    public int length() { return 2; }
+    public char charAt(int i) { return (char) ('a' + i); }
+    public char charAt(String s) { return s.charAt(0); }
+    public CharSequence subSequence(int a, int b) { return this; }
+}
+// FILE: Main.kt
+interface Shown { val message: String? }
+class Own(m: String, c: Throwable?) : Exception(m, c) { fun both() = message + cause?.message + super.message + super.cause?.message }
+class Kept(override val message: String) : JE() { override val cause: Throwable? get() = super.cause }
+class Has(val m: String) { fun getMessage() = m; fun getCause() = m }
+class Sup(l: List<String>) : ArrayList<String>(l) { fun arrays() = super.toArray().size + super.toArray(arrayOf("")).size }
+@Retention annotation class Mark
+@Mark class Marked
+fun Throwable.getMessage() = "extension of $message"
+fun CharSequence.charAt(i: Int) = "extension at $i"
+fun <T> Collection<T>.toArray() = "extension of $size"
+fun JM.shown() = getMessage() + message
+
+fun main() {
+    val e: Throwable = Own("o", Error("c"))
+    println(e.message + e.cause?.message + e.localizedMessage + e.getLocalizedMessage() + e.getStackTrace().isEmpty() + e.suppressed.size)
+    println(Own("p", e).both()); println(e.getMessage()); println(with(e) { message + getMessage() })
+    println(JE().message + JE().cause?.message + JE().getMessage()); println(Kept("k").message + Kept("k").cause?.message)
+    val length: Int = e.message?.length ?: -1; println(length)
+    println((e as java.lang.Throwable).getMessage() + (e as java.lang.Throwable).getCause()?.message)
+    println(JK().message); val shown: Shown = JK(); println(shown.message)
+    println(Has("h").getMessage() + Has("h").getCause()); println(JM { "jm" }.shown())
+    println((Throwable::message)(e)); println((e::cause)()?.message)
+    val c: CharSequence = StringBuilder("text")
+    println(c[1]); println(c.get(2)); println(c.charAt(3)); println((c as java.lang.CharSequence).charAt(0)); println(c.length)
+    println(JS()[1]); println(JS().charAt("z")); println("abc".charAt(1)); println(java.nio.CharBuffer.wrap("buffer")[2])
+    val l = listOf("a", "b")
+    println(l.toArray()); println(l.toTypedArray().size); println((l as java.util.Collection<String>).toArray().size)
+    println((l as java.util.List<String>).toArray(arrayOf<String>()).size)
+    println(ArrayList(l).toArray().size); println(java.util.LinkedList(l).toArray(arrayOf("")).size)
+    println(with(l) { toArray() }); println(Sup(l).arrays())
+    val a: Annotation = Marked::class.java.annotations.first { it is Mark }
+    println(a.annotationClass.simpleName); println((a as java.lang.annotation.Annotation).annotationType().simpleName)
+}

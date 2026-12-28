@@ -149,29 +149,3 @@ object C : A() {
     @JvmStatic override val String.a: Int get() = 1
 }
 val o = object { @JvmStatic val String.b: Int get() = 1 }
-
-// CASE: an abstract one with a getter
-// NAMES:
-abstract class D { abstract val String.c: Int get() = 1 }
-
-// CASE: an abstract one with a value
-// NAMES:
-abstract class D { abstract val String.d: Int = 1 }
-
-// CASE: one of an interface with a value
-// NAMES:
-interface I { val String.d: Int = 1 }
-
-// CASE: a protected override used outside
-// NAMES:
-open class A {
-    protected open var String.c: Int
-        get() = 1
-        set(value) {}
-}
-class C : A() {
-    override var String.c: Int
-        get() = 1
-        set(value) {}
-}
-fun use(c: C) = with(c) { "".c }

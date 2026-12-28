@@ -274,6 +274,9 @@ that returns one. None has a fix planned yet.
 - A library's `inline fun <T> f(b: () -> T) = try { try { b() } finally { close() } }
   catch (e: IOException) { null }`: if the lambda returns from its caller and
   `close()` throws, the library's own `catch` and outer `finally` are skipped.
+- A public inline function that calls an inline member of its own object, which
+  calls the function's lambda: from another package, the call of a library that
+  ours compiled ends in an `IllegalAccessError`.
 - `null as T` with a `Comparable` for a reified `T` says "non-null type
   java.lang.Comparable" where JetBrains' says "kotlin.Comparable".
 - An object in an inline function keeps a `T` that isn't `reified` in its generic
@@ -401,6 +404,13 @@ that returns one. None has a fix planned yet.
 
 **Refused, but valid**
 
+- A lambda that returns from its caller, passed to a library's value class whose
+  `inline fun` calls it in a `try` with a `finally`.
+- An inline member of a library's value class whose object or lambda uses the
+  member's lambda, if ours compiled the library: JetBrains' can't inline it.
+- In a library's `inline fun`, a `finally` block that passes its lambda on after
+  other values, `h(1, block())` or `take(if (c) return 1 else v, block)`: a
+  `return` in that lambda is refused.
 - `listOf(object : () -> String { ... }, { "b" })` where a `List<() -> String>`
   is expected.
 - `import kotlin.arrayOf as a`, and the same for the other functions that make

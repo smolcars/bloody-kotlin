@@ -1,0 +1,276 @@
+/// Checks from what Gradle and the compilers recorded that one compiler compiled everything in an app. Gradle's exit code doesn't tell that.
+namespace app_report
+
+/// A line that a Gradle script in tools/apps recorded, or the file that `proof compile-app` left.
+@derive(std.Json)
+@std.Json(tag: "kind", rename_all: "camelCase")
+pub enum Event {
+    Environment { jdk: str, zone: str, available: Vec<str>, includes: Vec<str> }
+    /// A Kotlin task that Gradle planned.
+    Compile { task: str }
+    /// What a Kotlin task has to compile, and where its classes go.
+    Sources { task: str, output: str, files: Vec<str> }
+    /// A compiler succeeded. Ours says that the output folder was `fresh`, and JetBrains' has a version and the task.
+    Compiled { output: str, files: Vec<str>, sha256: str, fresh: Option<bool>, version: Option<str>, task: Option<str> }
+    /// A Kotlin task went on to Gradle's own compiler.
+    Fallback { task: str }
+    /// A test task that Gradle planned.
+    Suite { task: str }
+    Test {
+        task: str
+        @std.Json(rename: "className")
+        class: str
+        name: str
+        status: str
+        assertion: Option<str>
+    }
+    RunnerFailure { task: str }
+    /// The build failed only because of these test tasks.
+    Verification { tasks: Vec<str> }
+    End { task: str, skipped: Option<str>, failed: bool }
+}
+
+@derive(std.Json, Eq)
+pub struct Environment { zone: str, jdk: str, available: Vec<str>, includes: Vec<str> }
+
+/// What the audit found. It is saved as JSON, and the report of JetBrains' compiler is what ours has to match.
+@derive(std.Json)
+pub struct Report {
+    app: str = "", revision: str = "", variant: str = "", compiler: str = "", sha256: str = ""
+    /// The sources of each Kotlin task.
+    modules: Map<str, Vec<str>>
+    suites: Vec<str>
+    /// The task, class, name and status of each test.
+    tests: Vec<Vec<str>>
+    /// The task, class, name and assertion of each test that failed.
+    assertions: Vec<Vec<str>> = []
+    environment: Option<Environment>
+    /// The hash of each APK.
+    apks: Map<str, str> = Map.new()
+    provenance: Option<Map<str, str>>
+}
+
+/// A build to check. `sources` is the folder that has all Kotlin sources, and `sha256` belongs to the compiler that had to compile them.
+pub struct Build { app: str, sources: str, sha256: str, is_reference: bool, exit: std.sys.Exit }
+
+priv struct Task { output: str, files: Vec<str> }
+priv struct Compiled { files: Vec<str>, sha256: str, fresh: Option<bool>, version: Option<str>, task: Option<str> }
+priv struct End { skipped: Option<str>, failed: bool }
+
+/// Keeps what a task or folder may have only once.
+priv fn note<T>(mut found: Map<str, T>, kind: str, name: str, move value: T) fails { work.Refused } {
+    if found.contains(name) { fail work.refuse("duplicate $kind for $name") }
+    found.insert(name.clone(), value)
+}
+
+/// Reads what was recorded in a folder.
+pub fn read(folder: str) -> Vec<Event> needs { std.sys.Fs } fails { std.sys.IoError, work.Refused } {
+    let log = std.path.join(folder, "events.jsonl")
+    if !std.sys.Fs.exists(log)? { fail work.refuse("Gradle recorded nothing. See the private build log") }
+    let events: Vec<Event> = []
+    for line in work.read(log)?.lines() { events.push(event(line)?) }
+    events.append_move(compiled(folder)?)
+    events
+}
+
+/// The records of our compiler alone.
+pub fn compiled(folder: str) -> Vec<Event> needs { std.sys.Fs } fails { std.sys.IoError, work.Refused } {
+    let events: Vec<Event> = []
+    for entry in std.sys.Fs.list(folder)? {
+        if entry.name.starts_with("compiled-") && entry.name.ends_with(".json") { events.push(event(work.read(std.path.join(folder, entry.name))?)?) }
+    }
+    events
+}
+
+priv fn event(text: str) -> Event fails { work.Refused } {
+    let event = std.json.decode<Event>(text) catch { bad => fail work.refuse("A record of the build is wrong: ${bad.format()}") }
+    // A missing optional field is read as none, which would say here that the task ran.
+    if event is .End { .. } && !text.contains("\"skipped\":") { fail work.refuse("A record of the build is wrong: skipped is missing") }
+    event
+}
+
+/// Fails unless the right compiler compiled every source of every task anew, and every test task ran.
+pub fn audit(events: [Event], build: Build) -> Report fails { work.Refused } {
+    let (planned, suites, ended): (Map<str, bool>, Map<str, bool>, Map<str, End>) = (Map.new(), Map.new(), Map.new())
+    let (tasks, compiled): (Map<str, Task>, Map<str, Compiled>) = (Map.new(), Map.new())
+    let (tests, assertions, verified, environments): (Vec<Vec<str>>, Vec<Vec<str>>, Vec<Vec<str>>, Vec<Environment>) = ([], [], [], [])
+    for event in events {
+        match event {
+            .Environment { jdk, zone, available, includes } => environments.push(Environment { zone: zone.clone(), jdk: jdk.clone(), available: available.clone(), includes: includes.clone() })
+            .Compile { task } => note(mut planned, "compile", task, true)?
+            .Suite { task } => note(mut suites, "suite", task, true)?
+            .End { task, skipped, failed } => note(mut ended, "end", task, End { skipped: skipped.clone(), failed })?
+            .Sources { task, output, files } => note(mut tasks, "sources", task, Task { output: output.clone(), files: files.clone() })?
+            .Compiled { output, files, sha256, fresh, version, task } => {
+                note(mut compiled, "compiled", output, Compiled { files: files.clone(), sha256: sha256.clone(), fresh, version: version.clone(), task: task.clone() })?
+            }
+            .Fallback { task } => fail work.refuse("Gradle compiler fallback for $task")
+            .RunnerFailure { task } => fail work.refuse("test runner failed for $task")
+            .Verification { tasks } => {
+                let sorted = tasks.clone()
+                sorted.sort()
+                verified.push(sorted)
+            }
+            .Test { task, class, name, status, assertion } => {
+                if !(status is "SUCCESS" | "SKIPPED" | "FAILURE") { fail work.refuse("unexpected test result $status") }
+                tests.push([task.clone(), class.clone(), name.clone(), status.clone()])
+                if status != "FAILURE" { continue }
+                let what = assertion ?? ""
+                if what == "" { fail work.refuse("failed test without an assertion") }
+                assertions.push([task.clone(), class.clone(), name.clone(), what.clone()])
+            }
+        }
+    }
+    let failed: Vec<str> = []
+    for task in suites.keys_view() {
+        if ended.lookup(task) is .Some(end) && end.failed { failed.push(task.clone()) }
+    }
+    failed.sort()
+    // Gradle may only fail because of tests, and has to say so.
+    let as_expected = if failed.is_empty() { verified.is_empty() && build.exit is .Code(0) } else { verified == [failed] && build.exit is .Code(1) }
+    if !as_expected { fail work.refuse("Gradle failed outside of test verification") }
+    for task in ended.keys_view() { if !planned.contains(task) && !suites.contains(task) { fail work.refuse("incomplete task graph: $task") } }
+    for task in planned.keys_view() { if !ended.contains(task) { fail work.refuse("incomplete task graph: $task") } }
+    for task in suites.keys_view() { if !ended.contains(task) { fail work.refuse("incomplete task graph: $task") } }
+    for task in tasks.keys_view() { if !planned.contains(task) { fail work.refuse("unexpected compile task $task") } }
+    let modules: Map<str, Vec<str>> = Map.new()
+    for task in planned.keys_view() {
+        let .Some(end) = ended.lookup(task) else { continue }
+        if end.failed { fail work.refuse("compile failed for $task") }
+        let .Some(own) = tasks.lookup(task) else {
+            if end.skipped == .Some("NO-SOURCE") { continue }
+            fail work.refuse("did not run $task")
+        }
+        if end.skipped is .Some(_) { fail work.refuse("did not run $task") }
+        if own.files.is_empty() { continue }
+        let .Some(by) = compiled.remove(own.output) else { fail work.refuse("wrong or missing compiler for $task") }
+        if by.sha256 != build.sha256 { fail work.refuse("wrong or missing compiler for $task") }
+        if build.is_reference {
+            if by.version != .Some("2.5.0") || by.task != .Some(task.clone()) { fail work.refuse("wrong reference for $task") }
+        } else if by.fresh != .Some(true) {
+            fail work.refuse("no evidence of fresh output for $task")
+        }
+        // Multiplatform options such as -Xfragment-sources also end in .kt, but each source has to be an argument of its own.
+        if by.files.filter({ arg => !arg.starts_with("-") }) != own.files { fail work.refuse("compiler did not receive the expected Kotlin sources for $task") }
+        let names: Vec<str> = []
+        for file in own.files {
+            if !file.starts_with("${build.sources}/") { fail work.refuse("a source of $task is outside of the app") }
+            names.push(file[build.sources.len() + 1..].clone())
+        }
+        modules.insert(task.clone(), names)
+    }
+    if compiled.len() > 0 || modules.is_empty() { fail work.refuse("unexpected or missing compiler invocations") }
+    let names = suites.keys_view().to_vec()
+    names.sort()
+    check_suites(names, ended, tests, build.app)?
+    if build.app == "element" && (modules.lookup(":tests:uitests:compileDebugUnitTestKotlin") ?? []).len() != 7 { fail work.refuse("Expected all seven Element X screenshot module inputs") }
+    tests.sort()
+    assertions.sort()
+    if environments.len() != 1 || environments[0].zone != "America/New_York" { fail work.refuse("Missing or unexpected build environment") }
+    check_environment(environments[0], build.app, names)?
+    Report { modules, suites: names, tests, assertions, environment: .Some(environments[0].clone()), provenance: .None }
+}
+
+/// Every test task has to run and to have tests, but for one of Element X: it leaves out the screenshot tests, which is all it has.
+priv fn check_suites(suites: Vec<str>, ended: Map<str, End>, tests: Vec<Vec<str>>, app: str) fails { work.Refused } {
+    if tests.is_empty() && app != "gallery" { fail work.refuse("no test results") }
+    let empty = if app == "element" { ":tests:uitests:testDebugUnitTest" } else { "" }
+    if !empty.is_empty() && !suites.contains(empty) { fail work.refuse("missing expected empty task") }
+    // Whether a test of each task failed.
+    let results: Map<str, bool> = Map.new()
+    for row in tests {
+        if !suites.contains(row[0]) { fail work.refuse("unexpected test result") }
+        results.insert(row[0].clone(), row[3] == "FAILURE" || results.lookup(row[0]) == .Some(true))
+    }
+    for task in suites {
+        let .Some(end) = ended.lookup(task) else { continue }
+        let result = results.lookup(task)
+        if task == empty {
+            if result is .Some(_) || end.skipped is .Some(_) || end.failed { fail work.refuse("expected a successful empty test task for $task") }
+            continue
+        }
+        if end.skipped == .Some("NO-SOURCE") && result is .None { continue }
+        if result is .None || end.skipped is .Some(_) { fail work.refuse("missing test results for $task") }
+        if end.failed && result != .Some(true) { fail work.refuse("test runner failed for $task") }
+    }
+}
+
+/// Every test task that didn't run has to be a known one: another flavor of a module whose tests ran, or tests of the desktop.
+priv fn check_environment(found: Environment, app: str, suites: Vec<str>) fails { work.Refused } {
+    // Only the apps' own Gradle plugins are built outside of the main build.
+    let included: Vec<str> = match app {
+        "mihon" | "nia" => ["build-logic"]
+        "element" => ["plugins"]
+        "blixt" => ["gradle-plugin"]
+        _ => []
+    }
+    if found.includes != included { fail work.refuse("Unexpected included builds") }
+    let flavors: Vec<str> = match app {
+        "noah" => ["Mainnet", "Signet"]
+        "wikipedia" => ["Alpha", "Beta", "Custom", "Fdroid", "Prod"]
+        "tasks" => ["Googleplay"]
+        "gallery" | "element" => ["Gplay"]
+        "nia" => ["Prod"]
+        _ => []
+    }
+    for task in suites { if !found.available.contains(task) { fail work.refuse("Unit-test task absent from inventory") } }
+    for task in found.available {
+        if suites.contains(task) || (app == "tasks" && task == ":composeApp:desktopTest") { continue }
+        let steps = task.split(":")
+        let name = steps[steps.len() - 1].clone()
+        let project = task[..task.len() - name.len()]
+        let is_known = if app == "blixt" {
+            (project == ":app:" && is_blixt_variant(name) && suites.contains(":app:testChainregtestNormalDebugUnitTest"))
+                || (name == "testReleaseUnitTest" && suites.contains("${project}testDebugUnitTest"))
+        } else {
+            flavors.any({ flavor => name == "test${flavor}DebugUnitTest" })
+                && suites.any({ suite => suite.starts_with(project) && !suite[project.len()..].contains(":") && suite.ends_with("DebugUnitTest") })
+        }
+        if !is_known { fail work.refuse("unaccounted test task $task") }
+    }
+}
+
+/// React Native also has release and optimized debug tasks.
+priv fn is_blixt_variant(name: str) -> bool {
+    for chain in ["regtest", "testnet", "signet", "mainnet"] {
+        for mode in ["Normal", "Fakelnd"] {
+            for build in ["Debug", "DebugOptimized", "Release"] { if name == "testChain$chain$mode${build}UnitTest" { return true } }
+        }
+    }
+    false
+}
+
+/// Fails if a build isn't of the same sources as an earlier one, or if a test does worse in it.
+pub fn compare(before: Report, now: Report) fails { work.Refused } {
+    if before.app != now.app || before.revision != now.revision || before.variant != now.variant { fail work.refuse("Reference app, revision or variant differs") }
+    if sorted(before.apks.keys_view()) != sorted(now.apks.keys_view()) { fail work.refuse("APK splits changed") }
+    if before.environment != now.environment { fail work.refuse("build environment or available tasks changed") }
+    if before.modules != now.modules { fail work.refuse("Kotlin modules or sources changed") }
+    if before.suites != now.suites { fail work.refuse("unit-test tasks changed") }
+    // Several tests can have the same name.
+    if before.tests.len() != now.tests.len() || !added(names(before.tests), names(now.tests)).is_empty() { fail work.refuse("test inventory changed") }
+    let worse = added(before.tests, now.tests).filter { row => row[3] != "SUCCESS" }
+    if !worse.is_empty() { fail work.refuse("${worse.len()} new failing or skipped tests") }
+    if !added(before.assertions, now.assertions).is_empty() { fail work.refuse("failing assertion changed") }
+}
+
+priv fn sorted(names: [str]) -> Vec<str> {
+    let all = names.to_vec()
+    all.sort()
+    all
+}
+
+/// Tests without their results.
+priv fn names(tests: Vec<Vec<str>>) -> Vec<Vec<str>> { tests.map { row => row.slice(0, 3) } }
+
+/// The rows that are more often in `now` than in `before`, once for each time.
+priv fn added(before: Vec<Vec<str>>, now: Vec<Vec<str>>) -> Vec<Vec<str>> {
+    let left: Map<Vec<str>, u64> = Map.new()
+    for row in before { left.insert(row.clone(), (left.lookup(row) ?? 0) + 1) }
+    let more: Vec<Vec<str>> = []
+    for row in now {
+        let count = left.lookup(row) ?? 0
+        if count == 0 { more.push(row.clone()) } else { left.insert(row.clone(), count - 1) }
+    }
+    more
+}

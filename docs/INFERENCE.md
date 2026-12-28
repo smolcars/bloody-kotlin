@@ -21,6 +21,14 @@ types. The old code in [compiler/check](../compiler/check) decides the rest.
   passed for a type variable, as in `id { 1 }`, waits until the constraints or
   the other lambdas of the variable say what function type it has, or until it
   has to say that itself. Only the tests use this so far.
+- **Builders.** In `buildList { add(1) }` only the lambda's body says what its own
+  parameters are, which K2 calls PCLA. If nothing else is left to solve, the bodies of
+  all such lambdas of a call are checked one after the other, with unsolved variables in
+  their types. A call in one of them that has to do with such a variable is solved
+  together with the call of the builder, and so is every call there with a lambda or a
+  callable reference. A lambda is a builder only if a variable is *in* the type of a
+  parameter, as in `MutableList<T>`. One whose parameter is a `T` waits for the others,
+  unless it is in the body of a builder itself.
 - **Receivers.** A function type says how many of its first parameters are
   context parameters and whether the next one is a receiver, as K2's type
   attributes do. Such types are distinct, but every check of the constraints
@@ -71,6 +79,7 @@ Types live in one arena and equal types have equal IDs. Nothing is on the
 | [calls](../compiler/infer/calls.blood) | `FirSyntheticCallGenerator.kt`, `FirCallCompleter.kt`, `FirCallCompletionResultsWriterTransformer.kt` |
 | [functions](../compiler/infer/functions.blood) | `CreateFreshTypeVariableSubstitutorStage.kt`, `CollectTypeVariableUsagesInfo.kt` |
 | [lambdas](../compiler/infer/lambdas.blood) | `PostponedArgumentsAnalyzer.kt`, `ArgumentCheckingProcessor.kt`, `InferenceUtils.kt` |
+| [builders](../compiler/infer/builders.blood) | `FirPCLAInferenceSession.kt`, `tryToCompleteWithPCLA` in `ConstraintSystemCompleter.kt`, `approximateLambdaInputType` in `FirCallCompleter.kt` |
 | [openlambdas](../compiler/infer/openlambdas.blood) | `PostponedArgumentInputTypesResolver.kt`, `CheckLambdaAgainstTypeVariableContradiction` in `ResolutionStages.kt` |
 | [interfaces](../compiler/infer/interfaces.blood) | `FirSamResolver.kt`, `ArgumentCheckingProcessor.kt`, `CheckArguments.kt` |
 | [references](../compiler/infer/references.blood) | `CheckCallableReferenceExpectedType.kt`, `CallableReferenceAdaptation.kt`, `FirCallResolver.kt` |
@@ -115,61 +124,10 @@ These trees keep the old rules alive, such as `ownLits` and `unhintLits` in
 `literals.blood`. `tests/cases/literals_beside_a_generic_call.kt` fails without
 them. They can go when calls and lambdas move over.
 
-## Plan for builder inference
-
-A lambda such as the one of `buildList { add(1) }` is checked while a type variable in its
-parameters or receiver isn't solved yet. K2 calls this PCLA. It is not in the engine yet.
-This is how it should fit in. The K2 names are in `ConstraintSystemCompleter.kt` and
-`FirPCLAInferenceSession.kt`.
-
-**In `completion.blood`**
-
-- `Step` gets a case for it, say `Builder { i }`. `System.complete` returns it where its loop
-  now breaks because no variable is ready (K2's stage 7, `tryToCompleteWithPCLA`): for the
-  first waiting lambda, not a reference, whose `inputs` still mention an unsolved variable.
-  That is after `next_known`, `revise`, `next_input`, `next_open` and `next_ready` and before
-  `fail_unknown`. A partial completion never returns it.
-- `Extent` gets a third case for a call in such a body that uses a variable from outside
-  (`PCLA_POSTPONED_CALL`). Like `Full` it asks for the body of every lambda. Unlike `Full` it
-  settles no fork and reports no variable as unknown. `extent == .Full` is compared in several
-  places, so each needs a decision. A `match` finds them.
-
-**In `lambdas.blood`**
-
-- `Solver.next_stop` in `calls.blood` hands the lambda to `Solver.pause`, as it does for a
-  `Body`. `settle_inputs` must then leave the unsolved variables in place, and
-  `check_unwritten` must not refuse them. The comment of `Solver.inputs` promises final types,
-  which no longer holds.
-- `Solver.next_body` stays the only way to ask for a body. The caller has to know that the
-  types are open, so it needs a question such as `Solver.is_builder(lambda)`.
-- A call in the body that uses an outer variable stays unsolved. The paused call keeps a list
-  of them, and `Solver.add_unsolved` has to visit it, so that their variables and lambdas take
-  part when `Solver.answer` goes on. `Solver.finish_lambda` finishes them.
-- A call that uses no outer variable is solved on its own as today
-  (`mightBeAnalyzedAndCompletedIndependently`).
-- `System.set_aside` hides the faults and forks of the outer call from the body. Check whether
-  that is still right for forks when the body adds to the outer variables.
-- Member access on a value whose type is a variable needs a type at once. K2 solves the
-  variable then with what it knows and adds that as an equality
-  (`getAndSemiFixCurrentResultIfTypeVariable`). This needs a function of its own that can also
-  answer that nothing is known.
-
-**What doesn't change**
-
-- A body is checked once. Its types may mention variables until the outer call is done, and
-  are then replaced, not inferred again.
-- A trial undoes everything, also what a body added to the outer variables.
-- Until the checker asks for it, the engine alone uses this. The checker keeps its own builder
-  inference (`stubInference` in `compiler/check`) and never sees an open type. The step that
-  connects it converts such types in `infertypes.blood`.
-
-The tests belong in `lambdas_tests.blood`, in the notation used there. kotlinc 2.5.0 decides
-what is right, not its source, which can be of another version.
-
 ## Left out for now
 
-Lambdas whose parameters only the body determines, as in `buildList { add(1) }`.
-They are refused. Also `@NoInfer`, raw and dynamic types,
+`@NoInfer`, raw and dynamic types, builders whose own result decides which function
+is called, the rules for delegated properties in a builder,
 solving a variable by a bound that names it (`T : Comparable<T>`) and warnings
 about empty intersections. Comments marked `shortcut:` name the places in the
 code.
@@ -220,38 +178,65 @@ Each bug belongs to the last step it needs. A step's pull request says what beca
 
 **`tests/generated/known.tsv`**, 70 programs. They were 69 when the engine was first compared
 with them. Of the 68 that could be, 41 stayed wrong until calls are solved in the same
-system. The switch for branches changed the list a little since.
+system. The switch for branches changed the list a little since. Reduced to the smallest
+statements that are still wrong, with the functions of `tests/generated/Prelude.kt`:
 
-| Step | Programs | Which |
-| --- | --- | --- |
-| 1 | 6 | Only calls of functions with one candidate: `listOf`, `log`, `id`, `larger` |
-| 2 | 15 | An overload, `in`, an index or `+=` takes the call, as in `a(id(idn(-3) ?: 0))` or `it += id(-3)`. Also the slow one, "extension with a branch" |
-| 4 | 46 | A lambda is in the argument: `run`, `both`, `keyed`, `either`, `getOrElse` and the like |
-| 6 | 3 | `buildList` |
+| Step | Program | kotlinc | Here |
+| --- | --- | --- | --- |
+| 1 | `larger(1, 1u)` | an `Int`, and a `ClassCastException` | refused |
+| 1 | `longs.getOrNull(9) ?: log(null)` | `log<Nothing?>` | `log<Any?>` |
+| 2 | `a(idn(-3) ?: 0)`, also `n(..)`, `Index()[..]` and `Index() + (..)` | a `Long` | an `Int` |
+| 2 | `d(idn(1) ?: 2)` for a `d(Long)` and a `d(String)` | a `Long` | refused |
+| 2 | `c(log2(0, 1u))` for an `Int`, a `Long` or an `Any` | an `Any` | refused |
+| 2 | `h(longN ?: larger(1, -3))` for an `Any` | an `Int` | a `Long` |
+| 2 | `longs += id(-3)` for a `MutableList<Long>` | adds a `Long` | ambiguous |
+| 4 | `a(both(1, 0) { x, _ -> x })` | a `Long` | an `Int` |
+| 4 | `g(longN ?: later { -3 })` for an `Any` | an `Int` | a `Long` |
+| 4 | `longs.getOrElse(9) { id(1) }` | a `Long` | an `Int` in a `List<Long>` |
+| 4 | `long == (intN ?: run { 3 })` | compares | refused |
+| 4 | `runCatching { if (yes) 1u else 0 }.getOrDefault(2)` | refuses it | accepted |
+| 6 | `buildList { add(1); add(long) }` | two `Long`s | an `Int` and a `Long` |
 
 In a few of them kotlinc's program throws a `ClassCastException`, as in
 `val x = larger(1, 1u)`. Decide in the step whether to follow it.
 
-**"Still wrong with the old checker's part"** below has 9 causes from the random trees and
+**"Still wrong with the old checker's part"** below has the causes from the random trees and
 what was found since. Its last column names the step.
 
 **From programs written without knowing the compiler.** Both this compiler and the one before
-the new inference refuse them, and kotlinc accepts them. The steps are guesses until a small
-program shows the cause.
+the new inference refuse them, and kotlinc accepts them.
 
 | Step | Program |
 | --- | --- |
-| 1 | `e.wrap(t)` for a `fun <T, S : T?> Expr<in S>.wrap(v: T)` and an `e: Expr<Id<T>>` |
-| 1 or 4 | `with(o) { c.with(other) }` for an `o: Over<*>` |
-| 2 | `row[column] = 5` with a `set(Column<S>, S)` and a `set(Column<T>, E)` for an `E : Expression<S>`: ambiguous here |
-| 2 | `tag(type.kotlin)` for a `type: Class<out T>` and a `tag(KClass<T>)` |
-| 2 | `compare(a, b)` with a `compare(String, String)` in the companion and a member that takes a `T` |
-| 2 | `if (this is String) run(n) as V` with extensions `run` of `String`, `List` and `Map` |
-| 3 | `Comparator.comparing(Ep::published).thenComparing(Ep::added)` |
-| 3 | `listOf(Color::red, Color::green)` where Java overloads `red` |
-| 4 | `.then(comparator(names(), { it.size }, { it.time }))` |
-| 4 | `item?.let { with(it) { session.onClick() } }` for an `onClick: Session.() -> Unit` |
-| 5 | `debounce { if (it.isEmpty()) 0 else 300 }`, which has `@OverloadResolutionByLambdaReturnType` |
+| 1 | `e.wrap(t)` for a `fun <T, S : T?> Expr<in S>.wrap(v: T)`, an `e: Expr<Id<T>>` and a `T` of the caller. With `Int` for it, it works |
+| 1 | `c.with(other)` in a `fun Over<*>.f(c: C)`, for an `interface Over<T> { val other: T; fun C.with(t: T): C }`. The `T` of one implicit receiver is the same type each time it is used |
+| 2 | `put(Col<Int>(), 5)` for a `<T> put(Col<T>, T)` and a `<T, E : Ex<T>> put(Col<T>, E)`: the bound has to rule the second one out |
+| 2 | `r.tag(t.kotlin)` for a `t: Class<out T>`, a `<T : Any> tag(KClass<T>)` and a `<T> tag(Class<out T>)`. With only the first one it works |
+| 3 | `Color::red` alone, for a `red(int)` and a `red(long)` of Java: the narrowest one |
+| 3 | `z.thenComparing(Ep::b)`, which could also take a `Comparator` |
+| 4 | `a.then(cmp(names(), { it.a }))`: the lambda's `it` comes from what `then` takes |
+| 5 | `w { s -> if (s.isEmpty()) 0 else 300 }` for a `(String) -> Long` and a `(String) -> U`, with `@OverloadResolutionByLambdaReturnType`. `w { 0 }` works |
+
+[known_tests.blood](../compiler/infer/known_tests.blood) has those that the engine can answer
+alone.
+
+Three that looked like inference are lookups in `compiler/check`, so no step solves them:
+
+- `go(n)` in a `fun <V> V.a(n: Int) = if (this is String) go(n) else this`, for a
+  `fun String.go(n: Int)`. `this.go(n)` works.
+- `f(a.toString())` in a `class A<T : Any> { fun f(a: T) }` whose companion object has an
+  `f(String)`: the search has to go on to the companion.
+- `with(item) { session.onClick() }` for a `val onClick: Session.() -> Unit` of a class from a
+  library. `item.onClick(session)` works.
+
+Step 6 has to do this for builders, whose bodies have types with unsolved variables:
+
+- Ask `Solver.is_builder` before a body, and `Solver.receiver_type` before the lookup of a
+  member or an extension. It has to say what a variable is by then, or the code is wrong.
+- Pass a value whose type is open with `Solver.pass_to` where a type is expected.
+- Look at the types in the body, and whether they fit what was expected, when the builder's
+  call is done: `Solver.replaced` says what they became. The checker's own builder inference
+  (`stubInference` in `compiler/check`) can go then.
 
 ## Has to work before calls are connected
 

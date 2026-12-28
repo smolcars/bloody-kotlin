@@ -359,6 +359,28 @@ class Cases(unittest.TestCase):
                     self.assertEqual(rt.run_java(str(root / "Good"), "Good"), (0, "ok"))
                     self.assertNotEqual(rt._run_pool._procs[0].pid, before_pid)
 
+    def test_classes_that_the_program_never_uses_are_verified(self):
+        if os.name != "posix":
+            self.skipTest("_WorkerPool is POSIX-only")
+        if not shutil.which("javac"):
+            self.skipTest("JDK tools unavailable")
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "Main.java"
+            source.write_text('public class Main { public static void main(String[] a) { System.out.println("ran"); } }\n'
+                              'class Unused { static { System.out.println("initialized"); } static int one() { int x = 1; return x; } }\n')
+            subprocess.run(["javac", "-d", tmp, str(source)], check=True)
+            with patch.dict(os.environ, {"KC_KOTLINC_CACHE": "off"}), compare_cases.CaseRuntime(jobs=1, use_cache=False) as rt:
+                self.assertEqual(rt.run_java(tmp, "Main"), (0, "ran"))
+                # Store null where the JVM expects a number: iconst_1, istore_0 becomes aconst_null, istore_0.
+                unused = Path(tmp) / "Unused.class"
+                code = unused.read_bytes()
+                self.assertEqual(code.count(b"\x04\x3b"), 1)
+                unused.write_bytes(code.replace(b"\x04\x3b", b"\x01\x3b"))
+                code, text = rt.run_java(tmp, "Main")
+                self.assertEqual(code, 1)
+                self.assertTrue(text.startswith("Unused: java.lang.VerifyError"), text)
+                self.assertNotIn("ran", text.splitlines())
+
     def test_kc_pool_reuses_server_recycles_on_exit_and_fails_loudly_on_crash(self):
         if os.name != "posix":
             self.skipTest("_KcPool is POSIX-only")

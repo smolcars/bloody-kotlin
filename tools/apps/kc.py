@@ -31,6 +31,7 @@ def main(args):
             json.dump(dict(cwd=os.getcwd(), args=args), stream)
         return result.returncode
     row = dict(kind="compiled", output=str(destination), fresh=True,
+               classpath=args[args.index("-cp") + 1] if "-cp" in args else "",
                files=sorted(arg for arg in args if arg.endswith(".kt")),
                sha256=hashlib.sha256(compiler.read_bytes()).hexdigest())
     # Each subprocess writes its own record, even if several tasks finish

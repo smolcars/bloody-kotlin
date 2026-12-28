@@ -31,7 +31,8 @@ this order:
 
 1. [x] **Safety net.** CI runs the checks, Kotlin conformance, the small
    programs, the package tests and 3,030 generated programs on every pull
-   request. `tools/check.py` runs the whole check before a merge.
+   request. `tools/check.py` runs the whole check before a merge. The JVM
+   verifies every class of the small programs and the apps, used or not.
 2. [ ] **Native inference on K2's design.** Rebuild type inference in native
    Blood, following JetBrains' K2: `if`, `when`, `try` and `?:` are ordinary
    calls, number types stay open until the end and a failed attempt is undone

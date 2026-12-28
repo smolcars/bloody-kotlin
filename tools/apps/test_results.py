@@ -1,12 +1,14 @@
 import json
 import os
+import shutil
+import subprocess
 import unittest.mock
 import unittest
 from tempfile import TemporaryDirectory
 from pathlib import Path
 
 from results import compare, inspect
-from run import audit, build, clean_outputs, git, isolate, record_reference
+from run import audit, build, clean_outputs, git, isolate, record_reference, verify_classes
 
 
 class WorkspaceTest(unittest.TestCase):
@@ -301,6 +303,37 @@ class AuditTest(unittest.TestCase):
             self.report()
         result = inspect(self.events, self.root, "kc", False, allow_empty=True)
         self.assertEqual(result["tests"], [])
+
+    @unittest.skipUnless(shutil.which("javac"), "JDK tools unavailable")
+    def test_every_class_is_verified(self):
+        with TemporaryDirectory() as temp:
+            run = Path(temp)
+            out, library = run / "out", run / "library"
+            library.mkdir()
+            (run / "App.java").write_text("class Base {} class App extends Base { int one() { int x = 1; return x; } }")
+            subprocess.run(["javac", "-d", out, run / "App.java"], check=True)
+            (out / "Base.class").rename(library / "Base.class")
+            (run / "compiled-1.json").write_text(json.dumps(dict(output=str(out), classpath=str(run / "none"))))
+
+            def check(project):
+                (run / "events.jsonl").write_text("\n".join(json.dumps(e) for e in (
+                    dict(kind="sources", task=":app:compileKotlin", output=str(out)),
+                    dict(kind="classpath", project=project, files=[str(library)]))))
+                verify_classes(run)
+                return (run / "classes.log").read_text()
+
+            java = str(Path(shutil.which("java")).resolve().parents[1])
+            with unittest.mock.patch.dict(os.environ, JAVA25_HOME=java):
+                self.assertEqual(check(":app"), "1 classes verified, 0 of them refused\n")
+                with self.assertRaisesRegex(ValueError, "refuses"):
+                    check(":other")
+                # Store null where the JVM expects a number: iconst_1, istore_1 becomes aconst_null, istore_1.
+                app = out / "App.class"
+                self.assertEqual(app.read_bytes().count(b"\x04\x3c"), 1)
+                app.write_bytes(app.read_bytes().replace(b"\x04\x3c", b"\x01\x3c"))
+                with self.assertRaisesRegex(ValueError, "refuses"):
+                    check(":app")
+                self.assertIn("App: java.lang.VerifyError", (run / "classes.log").read_text())
 
 
 if __name__ == "__main__":

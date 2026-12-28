@@ -146,6 +146,26 @@ def audit(evidence, root, app, digest, reference, exit_code):
     return report
 
 
+def verify_classes(run):
+    """Make the JVM verify every class that our compiler wrote, also those that no test uses."""
+    events = [json.loads(line) for line in (run / "events.jsonl").read_text().splitlines()]
+    projects = {e["output"]: e["task"].rpartition(":")[0] or ":" for e in events if e["kind"] == "sources"}
+    paths = []
+    for file in sorted(run.glob("compiled-*.json")):
+        row = json.loads(file.read_text())
+        others = [f for e in events if e["kind"] == "classpath" and e["project"] == projects[row["output"]] for f in e["files"]]
+        paths.append(os.pathsep.join([row["output"], row["classpath"], *others]))
+    (run / "classpaths.txt").write_text("\n".join(paths) + "\n")
+    # Tasks has tests for Java 25, and an older JVM refuses their classes.
+    java = Path(os.environ.get("JAVA25_HOME") or os.environ["JAVA_HOME"]) / "bin/java"
+    with (run / "classes.log").open("w") as log:
+        code = subprocess.run([java, "-XX:-UsePerfData", HERE.parent / "CaseWorker.java", "verify", run / "classpaths.txt"],
+                              stdout=log, stderr=subprocess.STDOUT).returncode
+    print((run / "classes.log").read_text().splitlines()[-1])
+    if code:
+        raise ValueError(f"The JVM refuses classes. See classes.log in {run.name}")
+
+
 def record_reference(baseline, report):
     if baseline.exists():
         compare(json.loads(baseline.read_text()), report)
@@ -235,6 +255,7 @@ def build(work, app, compiler, held_out=False):
     else:
         expected = json.loads(baseline.read_text())
         compare(expected, report)
+        verify_classes(run)
 
 
 if __name__ == "__main__":

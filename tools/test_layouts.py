@@ -1,7 +1,7 @@
 """What is written down about the layout of a struct matches the struct.
 
 The type table in the startup data has the offsets of the fields, by which
-compiler/inspect copies and compares syntax trees. Nothing else notices when
+compiler/inspect finds them. Nothing else notices when
 they are wrong.
 """
 import ast
@@ -176,6 +176,22 @@ class LayoutTest(unittest.TestCase):
                     wrong.append(f"{inner} starts at {at}")
         self.assertGreater(used, 200)
         self.assertEqual(sorted(set(wrong)), [])
+
+    def test_parts_of_trees(self):
+        """Walks and copies of syntax trees see the fields that compiler/syntax/parts.blood lists."""
+        structs, listed = Layouts().structs, (ROOT / "syntax" / "parts.blood").read_text()
+        kinds = re.findall(r"^    (\w+),$", listed.split("enum RecordKind {")[1].split("\n}")[0], re.M)
+        self.assertGreater(len(kinds), 70)
+        missing = []
+        for kind in kinds:
+            body = re.search(rf"^        \.{kind} => \{{(.*?)(?: \}}|^        \}})$", listed[listed.index("pub fn parts("):], re.M | re.S)[1]
+            for field in split(structs[f"syntax.{kind}"]):
+                name, value = (p.strip() for p in field.split("=")[0].split(":", 1))
+                names = set(re.findall(r"rt\.Slice|rt\.Map|types\.(?:Type|TypePtr|VarSymPtr|FunSymPtr)\b|syntax\.\w+", value))
+                if names and not re.search(rf"\b{kind}_{name}\b", body):
+                    missing.append(f"{kind}.{name}")
+        # Maps that a declaration gets complete and that nothing changes, so copies share them.
+        self.assertEqual(missing, ["ClassDecl.PluginData", "FunDecl.Once", "FunDecl.InPlace", "FunDecl.AtLeastOnce"])
 
     def test_type_table(self):
         layouts, wrong, checked = Layouts(), [], 0

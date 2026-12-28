@@ -1,376 +1,210 @@
+/// Finds the calls of `tailrec` functions to themselves and describes them to `checks`.
+///
+/// A call is in tail position if its value is that of a return, of an expression body or of the last statement of the body, also in the
+/// branches of `if` and `when` and on the right of `?:`, `&&` and `||`, or if a return without a value follows it. In a lambda for an inline
+/// function only its returns from the function count.
 namespace check
 
-// tailCalls marks the calls of tailrec function d to itself that are in
-// tail position, which codegen turns into a jump back to the start of its
-// body, as kotlinc does: the value of a return, of the expression body,
-// or of the last statement of the body, through if and when branches and
-// the right side of ?:, && and ||, and a statement followed by a return
-// without a value, which leaves the function. In a lambda passed to an
-// inline function, so are the values of its returns from the function,
-// but not its last statement, which doesn't leave it: those jumps run
-// the finally blocks of the inlined body's trys they leave, as kotlinc's
-// do. Calls in other lambdas, local functions, object expressions and
-// try blocks aren't, and stay calls, which tailWarnings reports as
-// kotlinc does. Neither are a suspend function's in inline lambdas,
-// which codegen can't always turn into jumps. A composable function's
-// calls stay calls too: kotlinc's lowering runs after Compose's plugin,
-// which ends the function's trace and groups after every call.
-@overflow(wrap)
+/// Marks the tail calls of `d` to itself, which `codegen` turns into jumps to the start of its body, and warns of the others. A composable
+/// function's stay calls: Compose ends its groups after each call.
 pub fn CheckerPtr.tailCalls(c: check.CheckerPtr, d: syntax.FunDeclPtr) needs { rt.Go } {
     if !d.Sym().Composable() {
-        c.tailPositions(d, false, rt.Func.of(5, 0))
+        for call in tail_calls_of(d, false) { call.set_Tail(true) }
     }
-    // kotlinc finds more tail calls than codegen makes jumps of, but not
-    // those in code that can't run: it warns of the calls that are none
-    // of those, and that there are no tail calls only where none is one.
-    if (!c.tailWarnings(d)) && (!d.Body().is_nil() || !d.ExprBody().is_nil()) {
-        let p = d.P()
-        let items = d.Written()
-        for index in 0i64..items.len() {
-            let w = items.at(index)
-            if w.Name.is("tailrec") {
-                p = w.P
-            }
-        }
-        c.warnf(p, rt.text("NO_TAIL_CALLS_FOUND"), rt.text("a function is marked as tail-recursive but no tail calls are found"), rt.Slice<rt.Iface> {})
-    }
+    // kotlinc finds more of them than `codegen` can turn into jumps.
+    if (!d.Body().is_nil() || !d.ExprBody().is_nil()) && !c.report_self_calls(d) { c.add_report(tailrec_place(d), checks.TailCallProblem.NoneFound.report()) }
 }
 
-@overflow(wrap)
-pub fn CheckerPtr_tailCalls_f1(env: u32, call: syntax.CallPtr) needs { rt.Go } {
-    call.set_Tail(true)
+priv fn tailrec_place(d: syntax.FunDeclPtr) -> syntax.Pos needs { rt.Go } { (syntax.ModifiersPtr { h: d.h }).PosOf(rt.text("tailrec"), d.P()) }
+
+/// Reports `d`, a member of the class `class`, if it is `tailrec` and can be overridden.
+pub fn CheckerPtr.tailrecOnVirtual(c: check.CheckerPtr, d: syntax.FunDeclPtr, class: types.ClassSymPtr) needs { rt.Go } {
+    if !d.Tailrec() || class.is_nil() || d.Sym().is_nil() || d.Sym().Final() || class.Final() && class.Entries().is_nil() { return }
+    if d.Body().is_nil() && d.ExprBody().is_nil() && d.Sym().Abstract() { c.add_report(tailrec_place(d), checks.TailCallProblem.NoneFound.report()) }
+    c.add_report(tailrec_place(d), checks.TailCallProblem.OnVirtual.report())
 }
 
-// tailPositions calls mark with each call of tailrec function d to itself
-// in tail position, as tailCalls describes. With loose, it also takes
-// those kotlinc does that codegen doesn't make jumps of: calls on another
-// receiver, returns labeled with d's name and those in a suspend
-// function's inline lambdas. The left side of ?: is never one.
-@overflow(wrap)
-pub fn CheckerPtr.tailPositions(c: check.CheckerPtr, d: syntax.FunDeclPtr, loose: bool, mark: rt.Func) needs { rt.Go } {
-    let frame_ = rt.frame(9)
-    defer { rt.unframe(frame_) }
-    let sym = d.Sym()
-    let tail = rt.Ptr.at<rt.Func>(frame_.at, rt.Func {})
-    let tailStmt = rt.Func.of(1, tail.h)
-    let tailBlock = rt.Func.of(3, rt.Ptr.at<rt.Func>(frame_.at + 1, tailStmt).h)
-    tail.set(rt.Func.of(4, rt.Ptr.at<(types.FunSymPtr, bool, rt.Func, rt.Func, rt.Ptr<rt.Func>, syntax.FunDeclPtr)>(frame_.at + 2, (sym, loose, mark, tailBlock, tail, d)).h))
-    if !d.ExprBody().is_nil() {
-        syntax.Inspect(d.ExprBody(), { n => check.CheckerPtr_tailPositions_visit(loose, sym, tail, { s => check.CheckerPtr_tailPositions_tailStmt(tail, s) }, n) })
-        gen.call_Expr(tail.get(), d.ExprBody())
-    } else if !d.Body().is_nil() {
-        syntax.Inspect(d.Body().as_node(), { n => check.CheckerPtr_tailPositions_visit(loose, sym, tail, { s => check.CheckerPtr_tailPositions_tailStmt(tail, s) }, n) })
-        check.CheckerPtr_tailPositions_tailBlock({ s => check.CheckerPtr_tailPositions_tailStmt(tail, s) }, d.Body())
-    }
+priv fn body_of(d: syntax.FunDeclPtr) -> syntax.Node needs { rt.Go } { if d.ExprBody().is_nil() { d.Body().as_node() } else { d.ExprBody() } }
+
+priv struct TailCalls {
+    function: syntax.FunDeclPtr
+    /// Whether to take those that kotlinc does and `codegen` can't turn into jumps: on another receiver, of a return with the function's
+    /// name as its label, and in lambdas of a `suspend` function.
+    is_like_kotlinc: bool
+    calls: Vec<syntax.CallPtr>
+    /// Which calls these are: a return in another one finds its calls again.
+    is_found: Set<u32>
 }
 
-@overflow(wrap)
-pub fn CheckerPtr_tailPositions_tailStmt(tail: rt.Ptr<rt.Func>, s: syntax.Node) needs { rt.Go } {
-    if syntax.node(s) is .ExprStmt(s) {
-        gen.call_Expr(tail.get(), s.X())
-    }
+priv fn tail_calls_of(d: syntax.FunDeclPtr, is_like_kotlinc: bool) -> Vec<syntax.CallPtr> needs { rt.Go } {
+    let found = TailCalls { function: d, is_like_kotlinc: is_like_kotlinc, calls: [], is_found: Set.new<u32>() }
+    syntax.Inspect(body_of(d), { n => found.visit(n) })
+    if d.ExprBody().is_nil() { found.add_block(d.Body()) } else { found.add(d.ExprBody()) }
+    found.calls
 }
 
-pub fn CheckerPtr_tailPositions_f1(env: u32, s: syntax.Node) needs { rt.Go } {
-    let tail = rt.Ptr<rt.Func> { h: env }
-    check.CheckerPtr_tailPositions_tailStmt(tail, s)
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_tailPositions_tailBlock(tailStmt: (syntax.Node) -> (), b: syntax.BlockPtr) needs { rt.Go } {
-    if !b.is_nil() && b.Stmts().len() > 0 {
-        tailStmt(b.Stmts().at(b.Stmts().len() - 1))
-    }
-}
-
-pub fn CheckerPtr_tailPositions_f2(env: u32, b: syntax.BlockPtr) needs { rt.Go } {
-    let tailStmt = (rt.Ptr<rt.Func> { h: env }).get()
-    check.CheckerPtr_tailPositions_tailBlock({ n => gen.call_Stmt(tailStmt, n) }, b)
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_tailPositions_f3(env: u32, e: syntax.Node) needs { rt.Go } {
-    let (sym, loose, mark, tailBlock, tail, d) = (rt.Ptr<(types.FunSymPtr, bool, rt.Func, rt.Func, rt.Ptr<rt.Func>, syntax.FunDeclPtr)> { h: env }).get()
-    match syntax.node(e) {
-        .Call(e) => {
-            if e.Sym() == sym && (loose || check.selfCall(e, sym)) && (!(!sym.DefaultsOf().is_nil() && check.omitsArgs(e, sym))) {
-                gen.call_CallPtr(mark, e)
-            }
-        }
-        .If(e) => {
-            gen.call_BlockPtr(tailBlock, e.Then())
-            gen.call_BlockPtr(tailBlock, e.Else())
-        }
-        .When(e) => {
-            let items = e.Branches()
-            for index in 0i64..items.len() {
-                let br = items.at(index)
-                gen.call_BlockPtr(tailBlock, br.Body())
-            }
-        }
-        .Binary(e) => {
-            if e.Op() == syntax.ELVIS || e.Op() == syntax.AND || e.Op() == syntax.OR {
-                gen.call_Expr(tail.get(), e.Y())
-            }
-        }
-        .Jump(e) => {
-            if e.Kind() == syntax.RETURN && (rt.Str.eq(e.Label(), rt.Str { v: 0 }) || (loose && rt.Str.eq(e.Label(), d.Name()))) && !e.X().is_nil() {
-                gen.call_Expr(tail.get(), e.X())
-            }
-        }
-        _ => {}
-    }
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_tailPositions_visit(loose: bool, sym: types.FunSymPtr, tail: rt.Ptr<rt.Func>, tailStmt: (syntax.Node) -> (), n: syntax.Node) -> bool needs { rt.Go } {
+/// Adds the calls of returns in the function, and of statements before returns without a value.
+priv fn TailCalls.visit(mut found: TailCalls, n: syntax.Node) -> bool needs { rt.Go } {
     match syntax.node(n) {
-        .Lambda(n) => {
-            return n.Inline() && (loose || (!sym.Suspend()))
-        }
-        .LocalFun(_) | .ObjectExpr(_) | .Try(_) => {
-            return false
-        }
-        .Jump(n) => {
-            gen.call_Expr(tail.get(), n.as_node())
-        }
-        .Block(n) => {
-            let i = 1i64
-            while i < n.Stmts().len() {
-                if check.bareReturn(n.Stmts().at(i)) {
-                    tailStmt(n.Stmts().at(i - 1))
-                }
-                i += 1
-            }
+        .Lambda(l) => return l.Inline() && (found.is_like_kotlinc || !found.function.Sym().Suspend())
+        .LocalFun(_) | .ObjectExpr(_) | .Try(_) => return false
+        .Jump(_) => found.add(n)
+        .Block(b) => for i in 1..b.Stmts().len() {
+            if is_plain_return(b.Stmts().at(i)) { found.add_statement(b.Stmts().at(i - 1)) }
         }
         _ => {}
     }
-    return true
+    true
 }
 
-// tailWarnings reports, as kotlinc does, tailrec function d's calls of
-// itself that aren't tail calls: NON_TAIL_RECURSIVE_CALL where the
-// function goes on after it, in lambdas, local functions and object
-// expressions too, or where it is on another instance of d's class than
-// this, and TAIL_RECURSION_IN_TRY_IS_NOT_SUPPORTED where it is in a try,
-// catch or finally block. Calls in code that can't run aren't reported,
-// but those after a loop that never ends are judged as any.
-// It reports whether any call is a tail call to kotlinc.
-@overflow(wrap)
-pub fn CheckerPtr.tailWarnings(c: check.CheckerPtr, d: syntax.FunDeclPtr) -> bool needs { rt.Go } {
-    let frame_ = rt.frame(9)
-    defer { rt.unframe(frame_) }
-    let sym = d.Sym()
-    if sym.is_nil() || (d.Body().is_nil() && d.ExprBody().is_nil()) {
-        return false
-    }
-    let body: syntax.Node = d.Body().as_node()
-    if !d.ExprBody().is_nil() {
-        body = d.ExprBody()
-    }
-    let tail = rt.Map.make<syntax.CallPtr, bool>(0)
-    c.tailPositions(d, true, rt.Func.of(6, tail.h))
-    let calls = rt.Ptr.at<rt.Slice<syntax.CallPtr>>(frame_.at, rt.Slice<syntax.CallPtr> {})
-    let inTry = rt.Map.make<syntax.CallPtr, bool>(0)
-    let dead = rt.Map.make<syntax.CallPtr, bool>(0)
-    syntax.Inspect(body, { n => check.CheckerPtr_tailWarnings_step({ n_, m => check.CheckerPtr_tailWarnings_mark({ n => check.CheckerPtr_tailWarnings_self(sym, n) }, n_, m) }, inTry, c, dead, { n => check.CheckerPtr_tailWarnings_self(sym, n) }, calls, n) })
-    let valid = false
-    let items = calls.get()
-    for index in 0i64..items.len() {
-        let call = items.at(index)
-        if check.otherReceiver(call, sym) {
-            c.warnf(syntax.StartPos(call.as_node()), rt.text("NON_TAIL_RECURSIVE_CALL"), rt.text("recursive call is not a tail call"), rt.Slice<rt.Iface> {})
-        } else if dead.get(call) {
-        } else if !sym.DefaultsOf().is_nil() && check.omitsArgs(call, sym) {
-            // An override's call that takes an inherited default isn't
-            // one, in a try too.
-            c.warnf(syntax.StartPos(call.as_node()), rt.text("NON_TAIL_RECURSIVE_CALL"), rt.text("recursive call is not a tail call"), rt.Slice<rt.Iface> {})
-        } else if inTry.get(call) {
-            c.warnf(syntax.StartPos(call.as_node()), rt.text("TAIL_RECURSION_IN_TRY_IS_NOT_SUPPORTED"), rt.text("tail recursion optimization inside try/catch/finally is not supported"), rt.Slice<rt.Iface> {})
-        } else if !tail.get(call) {
-            c.warnf(syntax.StartPos(call.as_node()), rt.text("NON_TAIL_RECURSIVE_CALL"), rt.text("recursive call is not a tail call"), rt.Slice<rt.Iface> {})
-        } else {
-            valid = true
-        }
-    }
-    return valid
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_tailWarnings_f1(env: u32, call: syntax.CallPtr) needs { rt.Go } {
-    let tail = rt.Map<syntax.CallPtr, bool> { h: env }
-    tail.set(call, true)
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_tailWarnings_self(sym: types.FunSymPtr, n: syntax.Node) -> (syntax.CallPtr, bool) needs { rt.Go } {
-    let (call, ok) = syntax.CallPtr.narrow(n)
-    return (call, ok && call.Sym() == sym && (!call.Invoke()))
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_tailWarnings_visit(r#self: (syntax.Node) -> (syntax.CallPtr, bool), m: rt.Map<syntax.CallPtr, bool>, n: syntax.Node) -> bool needs { rt.Go } {
-    let (call, ok) = r#self(n)
-    if ok {
-        m.set(call, true)
-    }
-    return true
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_tailWarnings_mark(r#self: (syntax.Node) -> (syntax.CallPtr, bool), n: syntax.Node, m: rt.Map<syntax.CallPtr, bool>) needs { rt.Go } {
-    syntax.Inspect(n, { n => check.CheckerPtr_tailWarnings_visit(r#self, m, n) })
-}
-
-@overflow(wrap)
-pub fn CheckerPtr_tailWarnings_step(mark: (syntax.Node, rt.Map<syntax.CallPtr, bool>) -> (), inTry: rt.Map<syntax.CallPtr, bool>, c: check.CheckerPtr, dead: rt.Map<syntax.CallPtr, bool>, r#self: (syntax.Node) -> (syntax.CallPtr, bool), calls: rt.Ptr<rt.Slice<syntax.CallPtr>>, n: syntax.Node) -> bool needs { rt.Go } {
-    let frame_ = rt.frame(4)
-    defer { rt.unframe(frame_) }
-    match syntax.node(n) {
-        .Try(n) => {
-            mark(n.as_node(), inTry)
-        }
-        .Block(n) => {
-            // The code after a loop that never ends can run to kotlinc
-            // here: only what follows another jump is dead.
-            let (i, ok) = c.blockJumps().get2(n)
-            if ok && (i + 1) < n.Stmts().len() && (!check.isLoop(n.Stmts().at(i))) {
-                let items = n.Stmts().from(i + 1)
-                for index in 0i64..items.len() {
-                    let st = items.at(index)
-                    mark(st, dead)
-                }
-            }
-        }
-        .ObjectExpr(n) => {
-            check.walkCode(rt.slice_at<syntax.Node>(frame_.at, [n.Decl().as_node()]), { n => check.CheckerPtr_tailWarnings_step_again(mark, inTry, c, dead, r#self, calls, n) })
-            return false
-        }
-        .LocalClass(n) => {
-            check.walkCode(rt.slice_at<syntax.Node>(frame_.at + 2, [n.Decl().as_node()]), { n => check.CheckerPtr_tailWarnings_step_again(mark, inTry, c, dead, r#self, calls, n) })
-            return false
-        }
-        _ => {}
-    }
-    let (call, ok) = r#self(n)
-    if ok {
-        calls.set(calls.get().push(call))
-    }
-    return true
-}
-
-/// The same, for the closures in it: Blood refuses one that calls the function around it.
-pub fn CheckerPtr_tailWarnings_step_again(mark: (syntax.Node, rt.Map<syntax.CallPtr, bool>) -> (), inTry: rt.Map<syntax.CallPtr, bool>, c: check.CheckerPtr, dead: rt.Map<syntax.CallPtr, bool>, r#self: (syntax.Node) -> (syntax.CallPtr, bool), calls: rt.Ptr<rt.Slice<syntax.CallPtr>>, n: syntax.Node) -> bool needs { rt.Go } { check.CheckerPtr_tailWarnings_step(mark, inTry, c, dead, r#self, calls, n) }
-
-// isLoop reports whether s is a while or do-while loop.
-@overflow(wrap)
-pub fn isLoop(s: syntax.Node) -> bool needs { rt.Go } {
-    let (_, ok) = syntax.WhilePtr.narrow(s)
-    return ok
-}
-
-// otherReceiver reports whether call of member function f, a call of
-// itself, may be on another instance than this, which kotlinc doesn't
-// make a tail call: other than this of f's class, unless f is a member of
-// an object or of a companion block. An extension's receiver may be any.
-@overflow(wrap)
-pub fn otherReceiver(call: syntax.CallPtr, f: types.FunSymPtr) -> bool needs { rt.Go } {
-    if f.Owner().is_nil() || f.Ext() || f.Owner().Object() || f.CompanionBlock() {
-        return false
-    }
-    let (m, ok) = syntax.MemberPtr.narrow(call.Fun())
-    if !ok {
-        return false
-    }
-    let (t3_, t4_) = syntax.ThisPtr.narrow(m.X())
-    let t = t3_
-    ok = t4_
-    return (!ok) || !t.Recv().is_nil()
-}
-
-// omitsArgs reports whether call of f leaves out arguments of
-// parameters with default values. An override's, inherited, come from
-// the overridden function's name$default: kotlinc doesn't make such a
-// call a tail call (NO_TAIL_CALLS_FOUND).
-@overflow(wrap)
-pub fn omitsArgs(call: syntax.CallPtr, f: types.FunSymPtr) -> bool needs { rt.Go } {
-    let passed = { let t1_ = f.Params().len(); rt.Slice.make<bool>(t1_, t1_) }
-    let items = call.Args()
-    for i in 0i64..items.len() {
-        let j = i
-        if !call.ArgMap().is_nil() {
-            j = call.ArgMap().at(i)
-        }
-        if j >= 0 && j < passed.len() {
-            passed.set(j, true)
-        }
-    }
-    let items = f.Params()
-    for i in 0i64..items.len() {
-        let p = items.at(i)
-        if (!passed.at(i)) && (!p.Vararg()) {
-            return true
-        }
-    }
-    return false
-}
-
-// selfCall reports whether call of f has f's own receivers: this, the
-// object f is a member of, named (O.f(), C.f() for a companion's or a
-// companion block's), or for
-// a top-level extension function any receiver, which the jump passes as
-// the new one.
-@overflow(wrap)
-pub fn selfCall(call: syntax.CallPtr, f: types.FunSymPtr) -> bool needs { rt.Go } {
-    match syntax.node(call.Fun()) {
-        .Ident(_) => {
-            return true
-        }
-        .Member(r#fn) => {
-            // Not this of a lambda with a receiver, with(a) { f() }: a's f.
-            if syntax.node(r#fn.X()) is .This(t) && t.Recv().is_nil() && (!r#fn.Safe()) {
-                return true
-            }
-            if !f.Owner().is_nil() && (!r#fn.Safe()) && check.namedObject(r#fn.X()) == f.Owner() {
-                return true
-            }
-            // A companion block's function has no receiver: f() is C.f().
-            if f.CompanionBlock() && (!f.Ext()) && (!r#fn.Safe()) {
-                return true
-            }
-            return f.Ext() && f.Owner().is_nil() && (!r#fn.Safe()) && r#fn.Dispatch().is_nil()
-        }
-        _ => {}
-    }
-    return false
-}
-
-// bareReturn reports whether s is a return from the function without a
-// value.
-@overflow(wrap)
-pub fn bareReturn(s: syntax.Node) -> bool needs { rt.Go } {
-    let (es, ok) = syntax.ExprStmtPtr.narrow(s)
-    if !ok {
-        return false
-    }
-    let (t2_, t3_) = syntax.JumpPtr.narrow(es.X())
-    let j = t2_
-    ok = t3_
-    return ok && j.Kind() == syntax.RETURN && rt.Str.eq(j.Label(), rt.Str { v: 0 }) && j.Lambda().is_nil() && j.X().is_nil()
-}
-
-// namedObject returns the object, or companion object, that x names, or
-// nil.
-@overflow(wrap)
-pub fn namedObject(x: syntax.Node) -> types.ClassSymPtr needs { rt.Go } {
+/// Adds the calls in tail position in `x`, which is in tail position.
+priv fn TailCalls.add(mut found: TailCalls, x: syntax.Node) needs { rt.Go } {
+    let f = found.function.Sym()
     match syntax.node(x) {
-        .Ident(x) => {
-            return x.Object()
+        .Call(call) => if call.Sym() == f && (found.is_like_kotlinc || has_own_receivers(call, f)) && !takes_inherited_default(call, f) && found.is_found.insert(call.h) { found.calls.push(call) }
+        .If(x) => {
+            found.add_block(x.Then())
+            found.add_block(x.Else())
         }
-        .Member(x) => {
-            return x.Object()
+        .When(x) => for i in 0..x.Branches().len() { found.add_block(x.Branches().at(i).Body()) }
+        .Binary(x) => if x.Op() == syntax.ELVIS || x.Op() == syntax.AND || x.Op() == syntax.OR { found.add(x.Y()) }
+        .Jump(x) => {
+            let leaves_function = x.Label().is_empty() || found.is_like_kotlinc && x.Label().eq(found.function.Name())
+            if x.Kind() == syntax.RETURN && leaves_function && !x.X().is_nil() { found.add(x.X()) }
         }
         _ => {}
     }
-    return types.ClassSymPtr {}
+}
+
+priv fn TailCalls.add_block(mut found: TailCalls, b: syntax.BlockPtr) needs { rt.Go } {
+    if !b.is_nil() && b.Stmts().len() > 0 { found.add_statement(b.Stmts().at(b.Stmts().len() - 1)) }
+}
+
+priv fn TailCalls.add_statement(mut found: TailCalls, s: syntax.Node) needs { rt.Go } {
+    if syntax.node(s) is .ExprStmt(statement) { found.add(statement.X()) }
+}
+
+/// Whether `s` is a return from the function without a value.
+priv fn is_plain_return(s: syntax.Node) -> bool needs { rt.Go } {
+    let .ExprStmt(statement) = syntax.node(s) else { return false }
+    let .Jump(jump) = syntax.node(statement.X()) else { return false }
+    jump.Kind() == syntax.RETURN && jump.Label().is_empty() && jump.Lambda().is_nil() && jump.X().is_nil()
+}
+
+/// Warns of the calls of `d` to itself that aren't tail calls, also in lambdas, local functions and objects. Returns whether any call is
+/// a tail call to kotlinc.
+priv fn CheckerPtr.report_self_calls(c: check.CheckerPtr, d: syntax.FunDeclPtr) -> bool needs { rt.Go } {
+    let f = d.Sym()
+    if f.is_nil() { return false }
+    let found = SelfCalls { function: f, calls: [], in_try: Map.new<u32, bool>(), dead: Map.new<u32, bool>() }
+    syntax.Inspect(body_of(d), { n => found.visit(c, n) })
+    let last = Map.new<u32, bool>()
+    for call in tail_calls_of(d, true) { last.insert(call.h, true) }
+    let has_tail_call = false
+    for call in found.calls {
+        let is_on_other = is_on_other_instance(call, f)
+        let is_dead = found.dead.contains(call.h)
+        let described = checks.SelfCall {
+            is_last: last.contains(call.h),
+            is_on_other: is_on_other,
+            is_dead: is_dead,
+            takes_inherited_default: !is_on_other && !is_dead && takes_inherited_default(call, f),
+            is_in_try: found.in_try.contains(call.h),
+        }
+        match described.result() {
+            .TailCall => has_tail_call = true
+            .Ignored => {}
+            .Problem(problem) => c.add_report(syntax.StartPos(call.as_node()), problem.report())
+        }
+    }
+    has_tail_call
+}
+
+priv struct SelfCalls {
+    function: types.FunSymPtr
+    calls: Vec<syntax.CallPtr>
+    /// Those in a `try` and in code that can't run.
+    in_try: Map<u32, bool>
+    dead: Map<u32, bool>
+}
+
+priv fn SelfCalls.visit(mut found: SelfCalls, c: check.CheckerPtr, n: syntax.Node) -> bool needs { rt.Go } {
+    match syntax.node(n) {
+        .Try(_) => add_self_calls(mut found.in_try, n, found.function)
+        .Block(b) => {
+            // To kotlinc the code after a loop that never ends can run here. Only what follows another jump can't.
+            let (jump, has_jump) = c.blockJumps().get2(b)
+            if has_jump && jump + 1 < b.Stmts().len() && !(syntax.node(b.Stmts().at(jump)) is .While(_)) {
+                for i in jump + 1..b.Stmts().len() { add_self_calls(mut found.dead, b.Stmts().at(i), found.function) }
+            }
+        }
+        .ObjectExpr(object) => {
+            check.walk_code(rt.slice_of<syntax.Node>([object.Decl().as_node()]), { m => found.visit(c, m) })
+            return false
+        }
+        .LocalClass(class) => {
+            check.walk_code(rt.slice_of<syntax.Node>([class.Decl().as_node()]), { m => found.visit(c, m) })
+            return false
+        }
+        .Call(call) => if is_self_call(call, found.function) { found.calls.push(call) }
+        _ => {}
+    }
+    true
+}
+
+priv fn add_self_calls(mut calls: Map<u32, bool>, code: syntax.Node, f: types.FunSymPtr) needs { rt.Go } {
+    syntax.Inspect(code, { n =>
+        if syntax.node(n) is .Call(call) && is_self_call(call, f) { calls.insert(call.h, true) }
+        true
+    })
+}
+
+priv fn is_self_call(call: syntax.CallPtr, f: types.FunSymPtr) -> bool needs { rt.Go } { call.Sym() == f && !call.Invoke() }
+
+/// Whether the call of the member `f` may be on another instance than `this`. The receiver of an extension can be any.
+priv fn is_on_other_instance(call: syntax.CallPtr, f: types.FunSymPtr) -> bool needs { rt.Go } {
+    if f.Owner().is_nil() || f.Ext() || f.Owner().Object() || f.CompanionBlock() { return false }
+    let .Member(callee) = syntax.node(call.Fun()) else { return false }
+    match syntax.node(callee.X()) {
+        .This(this) => !this.Recv().is_nil()
+        _ => true
+    }
+}
+
+/// Whether the call leaves out an argument of the override `f`. Its default value is that of the overridden function.
+priv fn takes_inherited_default(call: syntax.CallPtr, f: types.FunSymPtr) -> bool needs { rt.Go } {
+    if f.DefaultsOf().is_nil() { return false }
+    let is_passed = [false for _ in 0..f.Params().len()]
+    for i in 0..call.Args().len() {
+        let parameter = if call.ArgMap().is_nil() { i } else { call.ArgMap().at(i) }
+        if parameter >= 0 && parameter < f.Params().len() { is_passed[parameter.to_u64()] = true }
+    }
+    for i in 0..is_passed.len() { if !is_passed[i] && !f.Params().at(i.to_i64()).Vararg() { return true } }
+    false
+}
+
+/// Whether the call has the receivers that `f` itself has: `this`, or the object that it is a member of. At the top level an extension's
+/// can be any, as the jump passes it on.
+priv fn has_own_receivers(call: syntax.CallPtr, f: types.FunSymPtr) -> bool needs { rt.Go } {
+    match syntax.node(call.Fun()) {
+        .Ident(_) => true
+        .Member(callee) => {
+            if callee.Safe() { return false }
+            // The `this` of a lambda has another receiver: `with(a) { this.f() }`.
+            if syntax.node(callee.X()) is .This(this) && this.Recv().is_nil() { return true }
+            if !f.Owner().is_nil() && named_object(callee.X()) == f.Owner() { return true }
+            // A function in a companion block has no receiver.
+            f.CompanionBlock() && !f.Ext() || f.Ext() && f.Owner().is_nil() && callee.Dispatch().is_nil()
+        }
+        _ => false
+    }
+}
+
+/// The object that `x` names, or nil.
+priv fn named_object(x: syntax.Node) -> types.ClassSymPtr needs { rt.Go } {
+    match syntax.node(x) {
+        .Ident(name) => name.Object()
+        .Member(name) => name.Object()
+        _ => types.ClassSymPtr {}
+    }
 }

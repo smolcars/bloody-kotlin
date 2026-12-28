@@ -16,8 +16,8 @@ class Lost(unittest.TestCase):
                  "tests/fixtures/testdata/run/c.out", "tests/fixtures/testdata/run/c.jvm17.out", "tests/fixtures/testdata/lib/d/app/main.kt",
                  "tests/fixtures/testdata/gen_expected.sh", "tests/fixtures/psi/testdata/e.kt", "tests/baseline/removed.tsv"]
         run = "tests/fixtures/testdata/run"
-        self.assertEqual(programs(files), dict.fromkeys([("tests/cases", "a"), ("tests/fixtures/checks", "b"), (run, "c"), (run, "c.jvm17"),
-                                                         ("tests/fixtures/testdata/lib", "d")], "pass"))
+        self.assertEqual(programs(files), dict.fromkeys([("tests/cases", "a"), ("tests/fixtures/checks", "b/x/y"), ("tests/fixtures/checks", "b/z"),
+                                                         (run, "c"), (run, "c.jvm17"), ("tests/fixtures/testdata/lib", "d/app/main")], "pass"))
 
 
 if __name__ == "__main__":

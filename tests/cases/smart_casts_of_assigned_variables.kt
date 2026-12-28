@@ -3,6 +3,9 @@ import kotlin.contracts.*
 class Node(val value: Int, val next: Node?)
 @OptIn(ExperimentalContracts::class) fun myRequire(c: Boolean) { contract { returns() implies c }; if (!c) throw IllegalStateException() }
 @OptIn(ExperimentalContracts::class) fun yes(c: Boolean): Boolean { contract { returns(true) implies c }; return c }
+@OptIn(ExperimentalContracts::class) fun myRequireLater(c: Boolean, message: () -> Any?) { contract { returns() implies c }; if (!c) throw IllegalStateException() }
+@OptIn(ExperimentalContracts::class) fun needs(x: Any?, y: Any?): Int { contract { returns() implies (x != null) }; return x!!.hashCode() }
+@OptIn(ExperimentalContracts::class) fun isThere(x: Any?, y: Any?): Boolean { contract { returns(true) implies (x != null) }; return x != null }
 fun two(a: Any?, b: Any?) = 1
 fun byContract(first: Int?) { var i = first; myRequire(i != null && i++ > 0); println(i + 1) }
 fun readByContract(next: () -> String?) { var line: String? = null; myRequire(next().also { line = it } != null && line != null); println(line.length) }
@@ -40,7 +43,15 @@ fun secondOfTwo(x: Int, first: String?) { when (x) { 1, first!!.length -> printl
 fun castInSecond(x: Int, first: Any?) { when (x) { 1, (first as Int) -> println(first); else -> println(first + 1) } }
 fun requiredInSecond(x: Any, first: Any?) { when (x) { 1, requireNotNull(first) -> println(first); else -> { val a: Any = first; println(a) } } }
 fun rangeInSecond(x: Int, first: String?) { when (x) { 1, in 2..first!!.length -> println("in"); else -> println(first.length) } }
+fun neededBefore(first: String?, c: Boolean) { var s = first; needs(s, if (c) { s = "needed"; 1 } else 2); println(s.length) }
+fun isThereBefore(first: String?, c: Boolean) { var s = first; if (isThere(s, if (c) { s = "there"; 1 } else 2)) println(s.length) }
+fun requiredProperty(first: Node, other: Node) { var n = first; requireNotNull(n.next) { n = other; "none" }; println(n.next.value) }
+fun requiredWithLaterLambda(first: String?) { var s = first; myRequireLater(s != null) { s = "later" }; println(s.length) }
+fun assignedAfterRun(first: String?, c: Boolean) { var s = first; two(run { s = null; 1 }, if (c) { s = "abc"; 1 } else { s = "x"; 2 }); println(s.length) }
+fun castAfterFinishedRun(first: String?) { var s = first; two(run { s = "abcd"; 1 }.hashCode(), s as String); println(s.length) }
 fun main() {
+    for (c in listOf(true, false)) { neededBefore("a", c); isThereBefore("ab", c); assignedAfterRun("a", c) }
+    isThereBefore(null, false); requiredProperty(Node(1, Node(2, null)), Node(3, null)); requiredWithLaterLambda("a"); castAfterFinishedRun(null)
     for (i in listOf(null, -1, 0, 1, 7)) { isTrue(i); trueIs(i); isNotFalse(i); notIsFalse(i); notByName(i); whenOfIt(i) }
     for (i in listOf(1, 7)) { byContract(i); byRequire(i) }
     for (i in listOf(null, 0, 1)) { ifByContract(i); unlessByContract(i) }

@@ -32,7 +32,16 @@ fun counted(first: Int?) { var i = first; when (true) { (i != null && i++ > 0) -
 fun countedInOr(first: Int?) { var i = first; when (true) { (i == null || i++ > 0) -> println(i); else -> println(i + 1) } }
 fun countedNot(first: Int?) { var i = first; when (false) { (i == null || i++ > 0) -> println(i + 1); else -> println(i) } }
 fun checkedAfterIt(c: Boolean) { var s: String? = "checked"; when (true) { (if (c) { s = null; false } else false) -> {}; (s != null) -> println(s.length); else -> println("null") } }
+fun same(s: String) = s
+fun secondAssigns(first: String?, c: Boolean) { var s = first; when (s) { null, if (c) { s = "abc"; "x" } else "yy" -> println("equal $s"); else -> println(s.length) } }
+fun secondReads(first: String?) { when (first) { null, same(first) -> println("same $first"); else -> println(first.length) } }
+fun thirdReads(first: String?) { when (first) { "a", null, same(first) -> println("same $first"); else -> println(first.length) } }
+fun secondReadsType(first: Any) { when (first) { !is String, first.uppercase() -> println("upper $first"); else -> println(first.length) } }
+fun secondReadsReceiver(first: Node?) { when (first?.next) { null, first.next -> println("same"); else -> println(first.value) } }
 fun main() {
+    for (s in listOf(null, "a", "x", "yy")) { secondAssigns(s, true); secondAssigns(s, false); secondReads(s); thirdReads(s) }
+    for (x in listOf(1, "a", "A")) secondReadsType(x)
+    for (n in listOf(null, Node(1, null), Node(1, Node(2, null)))) secondReadsReceiver(n)
     for (c in listOf(true, false)) {
         for (i in listOf(null, 0, 1, 2, 3, 5, 6, 7)) { afterNull(i, c); beforeIt(i, c); bothWays(i, c); bothWaysOfTheSecond(i, c); named(i, c); afterIt(i, c); println(value(i, c)) }
         for (x in listOf(1, 5, "a", "abc", StringBuilder("sb"), 1.5)) { fitting(x, c); ofOtherType(x, c); ofSeveralTypes(x, c) }

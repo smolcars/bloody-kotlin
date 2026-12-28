@@ -83,4 +83,26 @@ fun afterSecond(x: Int, first: String?) { when (x) { 1, first!!.length -> {}; el
     println(first.length) }
 fun afterLater(x: Int, first: String?) { when (x) { 1 -> {}; first!!.length -> {}; else -> {} }
     println(first.length) }
+fun castAfterRun(first: String?) { var s = first; two(run { s = null; 1 }, s as String)
+    println(s.length) }
+fun castAfterFittingRun(first: String?) { var s = first; two(run { s = "b"; 1 }, s as String)
+    println(s.length) }
+fun requiredAfterRun(first: String?) { var s = first; if (two(run { s = null; 1 }, requireNotNull(s)) > 0)
+    println(s.length) }
+fun castAfterRunInBranch(first: String?, c: Boolean) { var s = first; two(if (c) run { s = null; 1 } else 2, s as String)
+    println(s.length) }
+fun castAfterNestedRun(first: String?) { var s = first; two(two(run { s = null; 1 }, 1), s as String)
+    println(s.length) }
+fun castInSumAfterRun(first: String?) { var s = first; two(1 + run { s = null; 1 }, s as String)
+    println(s.length) }
+fun propertyAfterRun(first: Node) { var n = first; two(run { n = Node(1, null); 1 }, n.next!!)
+    println(n.next.value) }
+fun requiredWithMessage(first: String?) { var s = first; require(s != null) { s = null; "none" }
+    println(s.length) }
+fun requiredWithFittingMessage(first: String?, c: Boolean) { var s = first; check(s != null) { "${if (c) { s = "a"; 1 } else 2}" }
+    println(s.length) }
+fun requiredPropertyWithMessage(first: Node) { var n = first; require(n.next != null) { n = Node(1, null); "none" }
+    println(n.next.value) }
+fun requiredValueWithMessage(first: String?) { var s = first; requireNotNull(s) { s = null; "none" }
+    println(s.length) }
 fun main() {}

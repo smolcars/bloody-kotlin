@@ -63,4 +63,9 @@ fun ofTrue(first: String?, c: Boolean) { var s = first; when (true) { (s != null
     else -> println(s.length) } }
 fun ofTrueAfterNull(first: String?, c: Boolean) { var s = first; when (true) { (s == null) -> {}; (if (c) { s = null; false } else false) -> {}
     else -> println(s.length) } }
+fun same(s: String) = s
+fun afterNullInBranch(first: String?) { when (first) { null, same(first) ->
+    println(first.length); else -> {} } }
+fun secondAssignsNull(first: String?, c: Boolean) { var s = first; when (s) { null, if (c) { s = null; "x" } else "yy" -> {}
+    else -> println(s.length) } }
 fun main() {}

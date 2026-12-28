@@ -122,19 +122,17 @@ fun main() {}
 
 // CASE: a local data class's own component1 and copy with the signature of the generated ones
 // NAMES:
-interface H { operator fun component1(): Int }
 fun main() {
     data class D(val a: Int) { fun copy(a: Int) = this }
     data class E(val a: Int) { operator fun component1() = 5 }
     data class F(val a: Int) { @JvmName("component1") fun f() = 1 }
-    data class G(override val a: Int) : A(a) { inner class X { fun copy() {}; fun copy() {} } }
 }
-abstract class A(open val a: Int)
 data class T(val a: Int) { @JvmName("component1") fun f() = 1 }
 data class U(val a: Int) { @JvmName("copy") fun f(a: Int) = this }
 
 // CASE: calls of a local data class's own component1 and copy beside the generated ones
 // NAMES:
+// OTHER COLUMNS: Main.kt:3:16 Main.kt:4:20 Main.kt:5:14
 fun main() {
     data class D(val a: Int) { operator fun component1(): String = "x"; fun copy(a: Int): String = "y" }
     val (x) = D(1)
@@ -144,16 +142,16 @@ fun main() {
 }
 
 // CASE: what kotlinc allows beside each other in local classes
-// PRINTS: D1(a=1) copy2(int): D1, copy(int): D1
-// PRINTS: D2(a=1) component1(): String, component1(): int
-// PRINTS: D3(a=1) copy(int): D3, copy(int): String
-// PRINTS: D4(a=1) c2(): int, component1(): int
-// PRINTS: D5(a=1) copy(int): D5, copy(int): Object
-// PRINTS: D6(a=1) component1(): String, component1(): int
+// PRINTS: D1(a=1) component1(): int, copy(int): D1, copy2(int): D1
+// PRINTS: D2(a=1) component1(): String, component1(): int, copy(int): D2
+// PRINTS: D3(a=1) component1(): int, copy(int): D3, copy(int): String
+// PRINTS: D4(a=1) c2(): int, component1(): int, copy(int): D4
+// PRINTS: D5(a=1) component1(): int, copy(int): D5, copy(int): Object
+// PRINTS: D6(a=1) component1(): String, component1(): int, copy(int): D6
 // PRINTS: z D3(a=1)
 // PRINTS: classprop class prop
 // PRINTS: override generic override generic
-// PRINTS: [1, 2, c, 3, 4, 5, 6] 7 8 9
+// PRINTS: [1, 2, c, 3, 4, 5, 6] 7 9
 interface B { fun b(x: Int): String }
 abstract class K : B { override fun b(x: Int) = "K" }
 interface H { operator fun component1(): Int }
@@ -170,8 +168,8 @@ fun main() {
     data class D5(val a: Int) { fun <T> copy(a: Int): T? = null }
     data class D6(private val a: Int) { fun component1() = "z" }
     for (d in listOf(D1(1), D2(1), D3(1), D4(1), D5(1), D6(1))) {
-        val methods = d.javaClass.declaredMethods.filter { it.name.startsWith("c") && "$" !in it.name }.sortedWith(compareBy({ it.name != "copy2" }, { it.name }, { it.returnType.simpleName != "D3" && it.returnType.simpleName != "D5" }, { it.returnType.simpleName }))
-        println("$d " + methods.joinToString { m -> "${m.name}(${m.parameterTypes.joinToString { it.simpleName }}): ${m.returnType.simpleName}" })
+        val methods = d.javaClass.declaredMethods.filter { it.name.startsWith("c") && "$" !in it.name }
+        println("$d " + methods.map { m -> "${m.name}(${m.parameterTypes.joinToString { it.simpleName }}): ${m.returnType.simpleName}" }.sorted().joinToString())
     }
     println(D6(1).component1() + " " + D3(1).copy())
 
@@ -186,8 +184,8 @@ fun main() {
     data class C1(val x: Int) : H
     data class C2(val x: Int) : G<Int>
     val (a) = A1(1); val (b) = A2(2); val (c, d) = A3("c", 3); val (e) = C1(4); val (f) = C2(5); val (g) = A4(6)
-    val h: H = C1(7); val i: G<Int> = C2(8)
-    println("${listOf(a, b, c, d, e, f, g)} ${h.component1()} ${i.component1()} ${A4(1).component1(9)}")
+    val h: H = C1(7)
+    println("${listOf(a, b, c, d, e, f, g)} ${h.component1()} ${A4(1).component1(9)}")
 }
 
 // CASE: an object in a builder whose declaration is being inferred

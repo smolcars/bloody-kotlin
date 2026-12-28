@@ -29,7 +29,36 @@ public class Base { public void setPart(Integer x) {} }
 public class Mid extends Base { public Integer getPart() { return 1; } }
 // FILE: Parts.java
 public class Parts extends Mid implements HasPart {}
+// FILE: Text.java
+public class Text implements Generic<String> { public String getText() { return "class"; } }
+// FILE: AlsoText.java
+public interface AlsoText extends Generic<String> { String getText(); }
+// FILE: One.java
+public class One { public Integer getOne() { return 1; } }
+// FILE: Ones.java
+public class Ones extends One implements HasOne {}
+// FILE: Opens.java
+public class Opens extends Protected {
+    @Override public Integer getNumber() { return 2; }
+    @Override public Integer getOther() { return 3; }
+}
 // FILE: Main.kt
+interface Generic<T> { val text: T }
+interface OwnText : Generic<String> { override val text: String }
+class TwoTexts : Text(), AlsoText { override val text: String = "x" }
+class ThreeTexts : Text(), AlsoText, OwnText { override val text: String = "y" }
+
+interface HasOne { val one: Int? get() = 5 }
+interface GenericOne<T> { val one: T }
+class OneOnly : Ones(), GenericOne<Int?>
+
+abstract class Protected {
+    protected abstract val number: Int?
+    protected open val other: Int? = 1
+}
+interface Public { val number: Int?; val other: Int? }
+class IsPublic : Opens(), Public
+
 interface HasPart { var part: Int? }
 interface MorePart : HasPart { override var part: Int? }
 class OwnPart : Parts() { override var part: Int? = 3 }
@@ -76,6 +105,9 @@ fun main() {
         c.foo += 5
         println("${c.foo} ${c.bar} ${(c as G<Int>).foo} ${(c as Impl).foo}")
     }
+    for (t in listOf<Text>(TwoTexts(), ThreeTexts())) println(t.text + (t as AlsoText).text + (t as Generic<*>).text)
+    println("${OneOnly().one} ${(OneOnly() as GenericOne<*>).one} ${(OneOnly() as HasOne).one}")
+    println("${IsPublic().number} ${(IsPublic() as Public).other}")
     for (p in listOf<HasPart>(OwnPart(), BothParts())) {
         p.part = 4
         println(p.part)

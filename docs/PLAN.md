@@ -270,6 +270,9 @@ that returns one. None has a fix planned yet.
 - A private extension property of a superclass is chosen over a visible one, and
   can be used where JetBrains' refuses it. A subclass can't declare its own.
 - `d(h.s)` in `if (h?.s is A?)` calls `d(Any?)`, not `d(A?)`.
+- `print(try { mutableListOf("a") } catch ...)` beside a function of the program
+  `<T : MutableList<Any>> print(x: T)` calls Kotlin's. The type of a `try` isn't
+  inferred together with a type parameter's bound.
 - A suspend `fun interface` made of a lambda, `F<V> { ... }`, returns a value
   class without its box.
 - `J.nn()` isn't checked where a generic Kotlin function passes it on, as in

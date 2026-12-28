@@ -138,7 +138,7 @@ copied in and the solutions copied back, and a lambda is checked while its call
 is being solved.
 
 These trees keep the old rules alive, such as `ownLits` and `unhintLits` in
-`literals.blood`. `tests/cases/literals_beside_a_generic_call.kt` fails without
+`literal_retyping.blood`. `tests/cases/literals_beside_a_generic_call.kt` fails without
 them. They can go when calls and lambdas move over.
 
 ## Plan for builder inference

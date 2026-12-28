@@ -80,8 +80,8 @@ release wait until it is done.
 ### Until no Go is left
 
 Go is gone when `compiler/typeid` is deleted, `rt/` holds nothing that
-imitates Go, and no code uses `rt.Go`, `rt.Iface` or `rt.Str`. `rt.Map`,
-`rt.Slice`, `rt.Func` and `compiler/gen` are gone already. On 2026-12-28, 18,600 of 413,000 lines were in
+imitates Go, and no code uses `rt.Go` or `rt.Iface`. `rt.Map`, `rt.Slice`,
+`rt.Str`, `rt.Func` and `compiler/gen` are gone already. On 2026-12-28, 18,600 of 413,000 lines were in
 packages without any of these. Several people work on it at the same time, so
 each part has one owner:
 
@@ -320,7 +320,7 @@ or more pull requests for each row.
 | 9 | `when`, `exceptions`, `equality` | 2,583 | yes |
 | 10 | `stmt` | 4,007 | yes |
 | 11 | `context`, `dsl`, `subtype` | 3,749 | yes |
-| 12 | `receiver` | 2,796 | |
+| 12 | `receiver` | 2,796 | yes, but for `takeTypes` and which member comes before a value, which #233 changes |
 
 The other 110,500 lines resolve calls, types and expressions or belong to
 plugins. Calls and types are part of the new inference, step 2 above. The plugins

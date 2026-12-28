@@ -1,0 +1,360 @@
+/// The inference of a builder's type parameters from what the body of its lambda does with them, K2's PCLA. While the body is checked, those
+/// parameters are variables that are left open, stubs, and a run records which types they have to be above and below.
+namespace check
+
+/// Whether `t` mentions the variable `v`.
+priv fn names_variable(t: types.Type, v: types.TypeParamSymPtr) -> bool needs { arena.Memory } { t.Has({ part => part.kind == .TypeVar && part.Param() == v }) }
+
+priv fn bounds_of_variable(tv: check.TvarPtr) -> arena.Row<types.Type> needs { arena.Memory } { tv.lower().clipped().with_all(tv.upper()) }
+
+fn has_proper_bound(s: check.SystemPtr, tv: check.TvarPtr) -> bool needs { arena.Memory } {
+    tv.lower().any_match({ bound => s.proper(bound) }) || tv.upper().any_match({ bound => s.proper(bound) })
+}
+
+// The stubs in the current scope
+
+/// Whether `t` mentions a stub.
+pub fn CheckerPtr.hasStub(c: check.CheckerPtr, t: types.Type) -> bool needs { arena.Memory } { c.stubs().len() > 0 && t.Has({ part => !c.stub(part).is_nil() }) }
+
+/// Whether there are stubs, and `t` mentions no other variables than those.
+pub fn CheckerPtr.onlyStubs(c: check.CheckerPtr, t: types.Type) -> bool needs { arena.Memory } {
+    c.stubs().len() > 0 && !t.Has({ part => part.kind == .TypeVar && c.stub(part).is_nil() })
+}
+
+/// The run that infers `t`, if that is a stub.
+pub fn CheckerPtr.stub(c: check.CheckerPtr, t: types.Type) -> check.StubRunPtr needs { arena.Memory } {
+    if t.kind == .TypeVar { c.stubs().get(t.Param()) } else { check.StubRunPtr {} }
+}
+
+/// Whether `t` mentions a stub that `r` infers.
+fn CheckerPtr.has_stub_of(c: check.CheckerPtr, r: check.StubRunPtr, t: types.Type) -> bool needs { arena.Memory } {
+    t.Has({ part => part.kind == .TypeVar && c.stub(part) == r })
+}
+
+/// Whether `v` is one of the type parameters of the builder itself, not a variable of a call in its lambda.
+fn StubRunPtr.is_own(r: check.StubRunPtr, v: types.TypeParamSymPtr) -> bool needs { arena.Memory } { r.vars().index_of(v, { a, b => a == b }) >= 0 }
+
+/// Whether another builder's run is open beside `r`.
+pub fn StubRunPtr.nested(r: check.StubRunPtr) -> bool needs { arena.Memory } {
+    let runs = r.s().c().stubs().walk()
+    while runs.next() is .Some((_, other)) { if other != r { return true } }
+    false
+}
+
+// What a run records
+
+/// Records `t <: u` in `r`, unless it contradicts what is recorded or the declared bounds, and returns whether it fits. As in Kotlin, a candidate that would contradict them isn't applicable: after `setTypeVariable(TargetType())`, `consume(getTypeVariable())` calls `consume(Any)`, not `consume(DifferentType)`.
+///
+/// A bound `Any?`, of `consumeNullableAny(getTypeVariable())`, infers the variable if nothing else does, but not where a smart cast of the builder is in scope, as `this as DerivedBuildee<*>`: K2 has an intersection for `getTypeVariable()` there, which is an `Any?` whatever the variable is (KT-55281). Here it is the variable, so the bound isn't recorded, not for a value read before the cast either, for which K2 records it. The bound of a type argument counts, as that of `Controller<S>` to be a `Controller<out Any?>`.
+pub fn StubRunPtr.add(r: check.StubRunPtr, t: types.Type, u: types.Type) -> bool needs { arena.Memory } {
+    if u.kind == .Any && u.is_nullable && r.s().c().argNest() == 0 && r.castBuilder() { return true }
+    r.set_cons(r.cons().with([t, u]))
+    let (trial, _) = r.fixAll()
+    if trial.ok() && !trial.errs().from(r.s().errs().len()).any_match({ e => !e.msg.has_prefix(arena.text("cannot infer")) }) { return true }
+    r.set_cons(r.cons().sub(0, r.cons().len() - 1))
+    if check.pclaDebug.get() {
+        check.pcla_log("PCLA ${t.String().to_str()} <: ${u.String().to_str()} rejected:\n")
+        trial.pclaDump()
+    }
+    false
+}
+
+/// Records `t <: u` as the constraint number `at` of `r`, whatever those after it say. The ones that then contradict it are dropped, as `add` does.
+pub fn StubRunPtr.force(r: check.StubRunPtr, at: i64, t: types.Type, u: types.Type) needs { arena.Memory } {
+    let count = if at < r.cons().len() { at } else { r.cons().len() }
+    let later = r.cons().from(count).duplicate()
+    r.set_cons(r.cons().first(count).with([t, u]))
+    for constraint in later.view() { let _ = check.StubRunPtr.add(r, constraint[0], constraint[1]) }
+}
+
+/// Whether a value whose type has a type parameter of the builder as a type argument, as the receiver of its lambda, is smart cast to another class in the current scope.
+pub fn StubRunPtr.castBuilder(r: check.StubRunPtr) -> bool needs { arena.Memory } {
+    let current = r.s().c().r#scope()
+    while !current.is_nil() {
+        for narrowed in current.narrows().view() {
+            let declared = narrowed.sym.Type()
+            let is_cast = !narrowed.onlyNot && declared.kind == .Class && (narrowed.t.kind != .Class || narrowed.t.class != declared.class)
+            if is_cast && declared.Has({ part => part.kind == .TypeVar && r.is_own(part.Param()) }) { return true }
+        }
+        current = current.parent()
+    }
+    false
+}
+
+/// Whether a constraint of `r` relates the variable `v` to a type without variables: `Int <: E` of `add(42)`, not the `E <: E` of a call on the receiver.
+pub fn StubRunPtr.bounds(r: check.StubRunPtr, v: types.TypeParamSymPtr) -> bool needs { arena.Memory } {
+    r.cons().any_match({ k => names_variable(k[0], v) && !k[1].HasVars() || names_variable(k[1], v) && !k[0].HasVars() })
+}
+
+/// Records that the value at the end of a lambda that returns `Unit` is a `Unit` if its type has a stub and nothing recorded contradicts it, as Kotlin does: `build { getTypeVariable() }` makes the type parameter `Unit`, and `buildList { add(1); removeAt(0) }` leaves `E` an `Int`.
+pub fn CheckerPtr.stubTail(c: check.CheckerPtr, lr: check.LambdaResultPtr) needs { arena.Memory } {
+    let t = lr.tailType()
+    if t.kind == .Invalid { return }
+    let run = check.StubRunPtr {}
+    let _ = t.Has({ part =>
+        run = c.stub(part)
+        !run.is_nil()
+    })
+    if !run.is_nil() { let _ = check.StubRunPtr.add(run, t, types.UnitType) }
+}
+
+// The calls in the lambda that are inferred with it
+
+/// The run that the system `s` of a call in a builder's lambda joins, if any: one with a stub that a variable of `s` is related to, by its own bounds or by a constraint of the run. As in Kotlin, the call isn't inferred on its own then: for `f<E>(Buildee<out E>, E)`, `f(DifferentType())` on a `Buildee<PTV>` that `yield(TargetType())` bounds makes `E` their common supertype, and gives `PTV` no upper bound `DifferentType`.
+pub fn CheckerPtr.joinRun(c: check.CheckerPtr, s: check.SystemPtr) -> check.StubRunPtr needs { arena.Memory } {
+    if c.stubs().len() == 0 { return check.StubRunPtr {} }
+    // The innermost of nested builders fixes its variables first. The outer run then joins the check of the call with them fixed, as for `select(this@build.get(), get())` in `build { build2 { } }`.
+    let innermost = check.StubRunPtr {}
+    for tv in s.vars().view() {
+        if tv.fixed() { continue }
+        for bound in bounds_of_variable(tv).view() {
+            let _ = s.apply(bound).Has({ part =>
+                if part.kind == .TypeVar && s.byVar().get(part.Param()).is_nil() {
+                    let run = c.stub(part)
+                    if !run.is_nil() && (innermost.is_nil() || run.depth() > innermost.depth()) { innermost = run }
+                }
+                false
+            })
+        }
+    }
+    if !innermost.is_nil() { return innermost }
+    let runs = c.stubs().walk()
+    while runs.next() is .Some((_, run)) { if run.cons().any_match({ k => has_variable_of(s, k[0]) || has_variable_of(s, k[1]) }) { return run } }
+    check.StubRunPtr {}
+}
+
+/// Whether `t` mentions an open variable of `s`.
+fn has_variable_of(s: check.SystemPtr, t: types.Type) -> bool needs { arena.Memory } { t.Has({ part => part.kind == .TypeVar && s.isVar(part) }) }
+
+/// The run that the system `s` of a call in a branch joins, if nothing in the run bounds the stubs that the variables of `s` are related to. Of `buildList { if (b) removeLast() else add(42) }`, K2 can't infer `removeLast()` before it has joined the branches, but after `add(42)` it can.
+pub fn CheckerPtr.freeStubRun(c: check.CheckerPtr, s: check.SystemPtr) -> check.StubRunPtr needs { arena.Memory } {
+    let run = c.joinRun(s)
+    if run.is_nil() { return run }
+    for tv in s.vars().view() {
+        for bound in bounds_of_variable(tv).view() {
+            if s.apply(bound).Has({ part => part.kind == .TypeVar && c.stub(part) == run && run.bounds(part.Param()) }) { return check.StubRunPtr {} }
+        }
+    }
+    run
+}
+
+/// Adds the system `s` of a call to `r`. Its open variables are stubs until `r` ends, which infers them with its own.
+pub fn StubRunPtr.join(r: check.StubRunPtr, s: check.SystemPtr) needs { arena.Memory } {
+    r.set_joined(r.joined().with(s))
+    for tv in s.vars().view() {
+        if tv.fixed() { continue }
+        s.c().stubs().set(tv.v(), r)
+        r.set_extra(r.extra().with(tv.v()))
+    }
+}
+
+/// `join`, but a call that contradicts the run is set apart: the calls after it are checked without it, and it is completed on its own with what the run infers, which reports its mismatch. Nested builders keep one system. Which of their calls K2 reports depends on the order in which it fixes variables, and that isn't followed here.
+pub fn StubRunPtr.joinChecked(r: check.StubRunPtr, s: check.SystemPtr) needs { arena.Memory } {
+    if !s.ok() || r.depth() > 0 || r.nested() {
+        r.join(s)
+        return
+    }
+    let (before, _) = r.fixAll()
+    r.join(s)
+    if !before.ok() || before.errs().len() > r.s().errs().len() { return }
+    let (after, _) = r.fixAll()
+    if after.ok() { return }
+    s.set_apart(true)
+    if check.pclaDebug.get() {
+        check.pcla_log("PCLA joined call contradicts the run:\n")
+        after.pclaDump()
+    }
+}
+
+// The system of a run
+
+/// A copy of `s` that another system takes, without its errors and the work that is left for its end.
+priv fn copy_to_merge(s: check.SystemPtr) -> check.SystemPtr needs { arena.Memory } {
+    let copy = check.SystemPtr.clone_(s)
+    copy.set_fixups(arena.Row<check.Fixup> {})
+    copy.set_errs(arena.Row<check.InferError> {})
+    copy.set_lambdas(arena.Row<check.PendingLambda> {})
+    copy
+}
+
+/// The system that the builder's call and the calls in its lambda share, with no variable fixed, and the constraints of `r` that say something in it. The stubs are variables of that system, so those of the checker have to be put away: `saved` are the ones it had.
+pub fn StubRunPtr.build(r: check.StubRunPtr, saved: arena.Table<types.TypeParamSymPtr, check.StubRunPtr>) -> (check.SystemPtr, arena.Row<[types.Type; 2]>) needs { arena.Memory } {
+    let trial = check.SystemPtr.clone_(r.s())
+    for call in r.joined().view() {
+        // A call with an error reports it, and says nothing of the variables.
+        if call.ok() && !call.apart() { trial.merge(copy_to_merge(call)) }
+    }
+    r.merge_outer(trial, saved)
+    // A bound that is a variable of the system too has this one as its bound, as `sub` relates two variables of a system. Of `shareTypeInfo(42, materialize())`, `T <: FT` is one of `FT` as well, which the literal of `T` then infers.
+    for v in r.extra().view() {
+        let tv = trial.byVar().get(v)
+        if tv.is_nil() { continue }
+        let t = types.VarType(v)
+        for bound in tv.lower().view() {
+            let other = trial.unfixedVar(bound)
+            if other.is_nil() || other == tv || bound.is_nullable { continue }
+            // `V & Any <: t` is `V <: t?`.
+            trial.addUpper(other, if trial.apply(bound).is_not_null { t.Nullable() } else { t })
+        }
+        for bound in tv.upper().view() {
+            let other = trial.unfixedVar(bound)
+            if !other.is_nil() && other != tv { trial.addLower(other, t) }
+        }
+    }
+    let useful = r.useful(trial)
+    for constraint in useful.view() { trial.sub(constraint[0], constraint[1]) }
+    (trial, useful)
+}
+
+/// Adds the runs of outer builders to `trial`, the system of `r`, if a bound has a stub of theirs, as K2 has one system for nested builders. `r` fixes its own variables only.
+priv fn StubRunPtr.merge_outer(r: check.StubRunPtr, trial: check.SystemPtr, saved: arena.Table<types.TypeParamSymPtr, check.StubRunPtr>) needs { arena.Memory } {
+    let outer = arena.Row<check.StubRunPtr> {}
+    for v in r.extra().view() {
+        let tv = trial.byVar().get(v)
+        if tv.is_nil() { continue }
+        for bound in bounds_of_variable(tv).view() {
+            let _ = bound.Has({ part =>
+                if part.kind == .TypeVar && trial.byVar().get(part.Param()).is_nil() {
+                    let run = saved.get(part.Param())
+                    if !run.is_nil() && run.depth() < r.depth() && outer.index_of(run, { a, b => a == b }) < 0 { outer.push(run) }
+                }
+                false
+            })
+        }
+    }
+    for run in outer.view() {
+        trial.merge(check.SystemPtr.clone_(run.s()))
+        for call in run.joined().view() { if trial.byVar().get(call.vars().at(0).v()).is_nil() { trial.merge(copy_to_merge(call)) } }
+    }
+    for run in outer.view() {
+        for constraint in run.cons().view() {
+            let (t, u) = (constraint[0], constraint[1])
+            if !types.Type.same(t, u) && trial.owns(t) && trial.owns(u) { trial.sub(t, u) }
+        }
+    }
+}
+
+/// The constraints of `r` that say something in `trial`, a system with its variables. Trivial ones don't, nor do those with variables of other calls, which are finished. `Nothing` says something only of a variable of which nothing else does: `yield(throw e)` alone makes a `Buildee<Nothing>`.
+pub fn StubRunPtr.useful(r: check.StubRunPtr, trial: check.SystemPtr) -> arena.Row<[types.Type; 2]> needs { arena.Memory } {
+    let useful = arena.Row<[types.Type; 2]> {}
+    let of_nothing = arena.Row<[types.Type; 2]> {}
+    for constraint in r.cons().view() {
+        let (t, u) = (constraint[0], constraint[1])
+        if types.Type.same(t, u) || !trial.owns(t) || !trial.owns(u) { continue }
+        if t.kind == .Nothing { of_nothing.push(constraint) } else { useful.push(constraint) }
+    }
+    for constraint in of_nothing.view() {
+        if constraint[1].kind != .TypeVar { continue }
+        let v = constraint[1].Param()
+        if !useful.any_match({ k => names_variable(k[0], v) || names_variable(k[1], v) }) { useful.push(constraint) }
+    }
+    useful
+}
+
+/// The system that `r` shares with the calls in its lambda, with the variables of `r` fixed, and the constraints of `r` that say something in it.
+pub fn StubRunPtr.fixAll(r: check.StubRunPtr) -> (check.SystemPtr, arena.Row<[types.Type; 2]>) needs { arena.Memory } {
+    // The stubs are variables of the copy: its subtyping records nothing.
+    let c = r.s().c()
+    let saved = c.stubs()
+    c.set_stubs(arena.Table<types.TypeParamSymPtr, check.StubRunPtr> {})
+    let (trial, useful) = r.buildShared(saved)
+    trial.set_forks(trial.forks().with_all(r.forks()))
+    trial.set_wholeForks(true)
+    trial.set_pcla(true)
+    trial.resolveForks()
+    for v in r.vars().view() { trial.fixVarsIn(types.VarType(v)) }
+    // Until none is left that can be fixed: `T2` and `T3` give `R1` its lower bound `MyPair<T2, T3>`.
+    let is_done = false
+    while !is_done {
+        is_done = true
+        for v in r.extra().view() {
+            let tv = trial.byVar().get(v)
+            if tv.is_nil() || tv.fixed() || !is_fixable_by_bounds(trial, tv) { continue }
+            trial.fixVarsIn(types.VarType(v))
+            is_done = false
+        }
+    }
+    c.set_stubs(saved)
+    (trial, useful)
+}
+
+/// Whether `tv` can be fixed, or a variable that bounds it, as the `W` of `IRR` for `T3 <: IRR`.
+priv fn is_fixable_by_bounds(trial: check.SystemPtr, tv: check.TvarPtr) -> bool needs { arena.Memory } {
+    trial.fixable(tv) || bounds_of_variable(tv).any_match({ bound =>
+        let other = trial.unfixedVar(bound)
+        !other.is_nil() && other != tv && trial.fixable(other)
+    })
+}
+
+/// What a run infers: its system with the variables fixed, and the constraints on the builder's own variables that lead to it.
+@derive(Copy)
+pub struct SolvedRun {
+    system: check.SystemPtr
+    constraints: arena.Row<[types.Type; 2]>
+}
+
+/// What `r` infers, if its constraints agree and give each type parameter of the builder a type.
+pub fn StubRunPtr.solve(r: check.StubRunPtr) -> Option<check.SolvedRun> needs { arena.Memory } {
+    let (trial, useful) = r.fixAll()
+    let known = r.s().errs().len()
+    if check.pclaDebug.get() && (!trial.ok() || trial.errs().len() > known) {
+        check.pcla_log("PCLA not solved:\n")
+        trial.pclaDump()
+    }
+    if !trial.ok() && trial.errs().any_match({ e => e.msg.has_prefix(arena.text("type argument is not within its bounds")) }) {
+        // As in K2, a call whose variable gets a type out of its declared bound from the others is that call's error, which it reported: `consumeDifferentTypeSubtype(getTypeVariable())` with a `T : DifferentType`, after `setTypeVariable(TargetType())`. It says nothing of the variables, see `build`.
+        let i = r.joined().len()
+        while i > 0 && !trial.ok() {
+            i -= 1
+            let call = r.joined().at(i)
+            if !call.ok() { continue }
+            call.set_ok(false)
+            let (without, left) = r.fixAll()
+            if without.ok() {
+                trial = without
+                useful = left
+            } else {
+                call.set_ok(true)
+            }
+        }
+    }
+    if !trial.ok() { return .None }
+    // A variable of a joined call that nothing infers is that call's error, which it reports. The builder's own are inferred all the same, as K2 does for `setTypeVariable(TargetType()); consumeDifferentTypeSubtype(getTypeVariable())`.
+    for e in trial.errs().from(known).view() { if !r.extra().any_match({ v => is_not_inferred(trial, v, e) }) { return .None } }
+    for v in r.vars().view() {
+        let tv = trial.byVar().get(v)
+        if tv.is_nil() || !tv.fixed() || trial.vals().get(v).T.kind == .Invalid { return .None }
+    }
+    .Some(check.SolvedRun { system: trial, constraints: r.project(trial, useful) })
+}
+
+/// Whether `e` is the error that nothing infers the variable `v` of `trial`.
+priv fn is_not_inferred(trial: check.SystemPtr, v: types.TypeParamSymPtr, e: check.InferError) -> bool needs { arena.Memory } {
+    let tv = trial.byVar().get(v)
+    !tv.is_nil() && syntax.Pos.same(tv.pos(), e.pos) && e.msg.is("cannot infer type for type parameter '${v.Name().to_str()}'. Specify it explicitly.")
+}
+
+/// The constraints `useful`, solved by `trial`, as ones on the builder's own variables. Those with a variable of a joined call say what its value does: `FT <: T`, for the `T` of `shareTypeInfo` that is an `Int`, is `FT <: Int`.
+pub fn StubRunPtr.project(r: check.StubRunPtr, trial: check.SystemPtr, useful: arena.Row<[types.Type; 2]>) -> arena.Row<[types.Type; 2]> needs { arena.Memory } {
+    let values = arena.Table.new<types.TypeParamSymPtr, types.Arg>()
+    for v in r.extra().view() {
+        let tv = trial.byVar().get(v)
+        if !tv.is_nil() && tv.fixed() && trial.vals().get(v).T.kind != .Invalid { values.set(v, trial.vals().get(v)) }
+    }
+    // Their bounds say it too: `value` of `Buildee<EFT>.value`, on a `Buildee<FT>`, gives `FT` the value of `EFT`.
+    let constraints = useful
+    for call in r.joined().view() {
+        for tv in call.vars().view() {
+            let .Some(value) = values.find(tv.v()) else { continue }
+            for bound in tv.lower().view() { constraints.push([call.apply(bound), value.T]) }
+            for bound in tv.upper().view() { constraints.push([value.T, call.apply(bound)]) }
+        }
+    }
+    let own = arena.Row<[types.Type; 2]> {}
+    for constraint in constraints.view() {
+        let t = types.Subst_Apply(values, constraint[0])
+        let u = types.Subst_Apply(values, constraint[1])
+        if r.s().owns(t) && r.s().owns(u) && (t.HasVars() || u.HasVars()) { own.push([t, u]) }
+    }
+    own
+}

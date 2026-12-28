@@ -332,6 +332,7 @@ or more pull requests for each row.
 | 16 | In `lambda`: calls of function values, returns with a label | 1,082 | yes |
 | 17 | In `lambda`: what the last statement gives | 996 | yes |
 | 18 | In `lambda`: the lambda itself, its parameters, anonymous functions and references | 1,213 | yes |
+| 19 | In `lambda`: the inference of builders from the bodies of their lambdas | 1,511 | yes |
 
 The other 99,400 lines resolve calls, types and expressions or belong to
 plugins. Calls and types are part of the new inference, step 2 above. The plugins

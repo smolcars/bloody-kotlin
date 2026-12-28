@@ -95,3 +95,9 @@ val f = fun(__: Int) {}
 // CASE: are reserved in Kotlin, 11
 // NAMES:
 fun f() { val [a, __] = p }
+// CASE: 'val' on a loop's parameter
+// NAMES:
+fun f(r: IntRange) { for (val i in r) {} }
+// CASE: 'var' on a loop's parameters
+// NAMES:
+fun f(r: List<Pair<Int, Int>>) { for (var (a, b) in r) {} }

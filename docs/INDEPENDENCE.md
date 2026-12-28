@@ -33,7 +33,7 @@ remain in history.
 | Server protocol | [protocol](../compiler/protocol) reads and writes JSON lines. |
 | Profiles | [profile](../compiler/profile) writes CPU and memory profiles. |
 | Memory and host operations | [rt](../rt) implements handles, threads, strings, maps and slices. |
-| Tests | Native tests live in `*_tests.blood` beside the code. [Programs](../tests/cases) are judged by JetBrains' compiler. [kotlin_suites.py](../tools/kotlin_suites.py) runs Kotlin's own test data, which [kotlin_tests.py](../tools/kotlin_tests.py) reads. |
+| Tests | Native tests live in `*_tests.blood` beside the code. [Programs](../tests/cases) are judged by JetBrains' compiler. [kotlin_suites](../tools/proof/kotlin_suites.blood) runs Kotlin's own test data, which [kotlin_tests.py](../tools/kotlin_tests.py) reads. |
 
 `proof build`, one of the [tools in Blood](#tools-in-blood), keeps Blood's
 database in the work folder, so the next build only makes what changed
@@ -120,7 +120,7 @@ export PATH="$BLOODY_KOTLIN_WORK/bin:$PATH"
 proof build
 python3 tools/compare_cases.py
 python3 tools/compare_programs.py
-python3 tools/compare_generated.py
+proof compare-generated
 proof compare-kotlin "${KOTLIN_SOURCE:?}"
 proof check-files
 proof check-options
@@ -162,7 +162,7 @@ of kotlinc's. Name a
 kind or the start of a program's name to run only those, as in
 `python3 tools/compare_programs.py klib errors/smart`.
 
-[compare_generated.py](../tools/compare_generated.py) writes 3,000 random
+[compare_generated](../tools/proof/compare_generated.blood) writes 3,000 random
 statements from a fixed seed, about number literals, branches, overloads and
 lambdas, and 400 trees of branches alone. It also nests thirty kinds of call
 22 deep to find calls that take exponential time. Both compilers must accept the same statements and the
@@ -173,7 +173,7 @@ search further than CI does, against a build from before the change. This
 takes about seven minutes:
 
 ```sh
-python3 tools/compare_generated.py --seed 2 --count 20000 --trees 4000 --base OLD_COMPILER
+proof compare-generated --seed 2 --count 20000 --trees 4000 --base OLD_COMPILER
 ```
 
 Run `blood lint` separately and inspect all warnings. `blood test -k TEXT` runs

@@ -20,7 +20,18 @@ suspend fun all() {
     println(SizeTaker().take(Size(1f), Size(2f), null))
     val taker: Taker<Size> = SizeTaker()
     println(taker.take(Size(1f), Size(2f), null))
+    println(results(Result.success(1), Result.success(2)))
+    println(copied(Size(1f), Size(2f)) { "$it" })
+    val plainRef: suspend (Size, Size?) -> String = ::plain
+    println(plainRef(Size(1f), Size(2f)))
+    val memberRef: suspend (Size, Size?) -> String = Shape()::member
+    println(memberRef(Size(1f), Size(2f)))
+    println(Delegated(SizeTaker()).take(Size(1f), Size(2f), Size(3f)))
+    println(Nullable<Name>().take(Name("a")))
+    println(try { Nullable<Name>().take(J.nil(Name("a"))) } catch (e: NullPointerException) { "refused" })
+    println(Nullable<Name?>().take(J.nil(Name("a"))))
 }
+class Delegated(t: Taker<Size>) : Taker<Size> by t
 fun main() = ::all.startCoroutine(Continuation(EmptyCoroutineContext) { it.getOrThrow() })
 // FILE: lib/Lib.kt
 package l
@@ -39,5 +50,12 @@ class Shape {
     suspend fun Size.inside(a: Size, b: Size, c: Size?) = "$this $a $b $c"
     suspend fun result(size: Size, result: Result<Int>, lift: Size?) = "$size $result $lift"
 }
+suspend fun results(a: Result<Int>, b: Result<Int>?) = "$a $b ${a.getOrNull()}"
+suspend inline fun copied(size: Size, lift: Size?, block: (Size) -> String) = block(size) + lift
+@JvmInline value class Name(val value: String)
+class Nullable<T : Name?> { fun take(value: T): Any? = value }
 interface Taker<T> { suspend fun take(value: T, size: Size, lift: Size?): String }
 class SizeTaker : Taker<Size> { override suspend fun take(value: Size, size: Size, lift: Size?) = "$value $size $lift" }
+// FILE: lib/l/J.java
+package l;
+public class J { public static <T> T nil(T ignored) { return null; } }

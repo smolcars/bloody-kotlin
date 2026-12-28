@@ -24,6 +24,10 @@ suspend fun all() {
     println(o.one(Size(1f)))
     println(o.two(Size(1f), Size(2f)))
     println(o.mixed(5L, Size(1f), "s", Name("n")))
+    println(j.bounded(Size(1f), 2))
+    println(j.maybe(Name("n"), null))
+    println(j.results(Result.success(1)))
+    println(j.Inner(Size(1f)).held)
     println(By(NamedImpl()).name(Size(1f), Name("n")))
     val f: suspend (Size, Size) -> Any? = j::two
     println(f(Size(6f), Size(7f)))
@@ -61,6 +65,10 @@ public class J {
     public Object one(Size a, Continuation<? super String> c) { return "one " + a; }
     public Object two(Size a, Size b, Continuation<? super String> c) { return a + " " + b; }
     public Object mixed(long n, Size a, String s, Name b, Continuation<? super String> c) { return n + " " + a + " " + s + " " + b; }
+    public <T extends Size> Object bounded(T a, int n, Continuation<? super String> c) { return a + " " + n; }
+    public Object maybe(Name a, Name b, Continuation<? super String> c) { return a + " " + b; }
+    public Object results(kotlin.Result<Integer> a, Continuation<? super String> c) { return "" + a; }
+    public class Inner { public final Size held; public Inner(Size a) { held = a; } }
 }
 // FILE: lib/l/Named.java
 package l;

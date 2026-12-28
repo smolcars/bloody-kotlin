@@ -81,7 +81,6 @@ pub fn Parse_body(path: rt.Str, src: rt.Str, f_res: rt.Ptr<syntax.FilePtr>, errs
     f_res.get().set_SuppressDSL(p.suppressDSL())
     f_res.get().set_Annotated(p.annotated())
     f_res.get().set_AmbiguousLT(p.ltParen())
-    f_res.get().set_BadAnnotationArg(p.badAnnotationArg())
     syntax.ResolveReturnLabels(f_res.get(), p.deadLabels())
     syntax.FinishFile(f_res.get(), path)
     let t6_ = rt.Str.count(src, rt.text("\n"))
@@ -425,11 +424,28 @@ pub fn ParserPtr_decl_f1(env: u32) needs { rt.Go } {
 }
 
 // annotation parses an annotation: @Name, @a.b.Name(args), @file:Name(args)
-// or @[A B]. The arguments are kept as text: kc reads only a few
-// annotations, whose arguments are literals or names. An annotation in
+// or @[A B]. An annotation in
 // brackets has an empty Name.
 @overflow(wrap)
 pub fn ParserPtr.annotation(p: syntax.ParserPtr) -> syntax.Annotation needs { rt.Go } {
+    p.annotation_up_to(true)
+}
+
+/// Look past an annotation. Nothing is kept of it, because it is read later.
+@overflow(wrap)
+priv fn ParserPtr.pass_annotation(p: syntax.ParserPtr) -> syntax.Annotation needs { rt.Go } {
+    let before = p.get_()
+    p.set_annotated(rt.Map<rt.Iface, rt.Slice<syntax.Annotation>> {})
+    let annotation = p.annotation_up_to(false)
+    let after = p.i()
+    p.set_(before)
+    p.set_i(after)
+    annotation
+}
+
+/// Read an annotation, or only pass over its arguments.
+@overflow(wrap)
+priv fn ParserPtr.annotation_up_to(p: syntax.ParserPtr, reads_arguments: bool) -> syntax.Annotation needs { rt.Go } {
     rt.gc_enter()
     defer { rt.gc_leave() }
     let frame_ = rt.frame(15)
@@ -480,24 +496,18 @@ pub fn ParserPtr.annotation(p: syntax.ParserPtr) -> syntax.Annotation needs { rt
     if p.typeAnnotation() {
         let t = p.tok()
         if (t.Kind() == syntax.LPAREN && t.Pos_Line() == last.Pos.Line && { let t2_ = syntax.columns(last.Text); (t.Pos_Col() == (last.Pos.Col + t2_) || p.declAfter(p.matching(p.i()) + 1) || { let t3_ = p.matching(p.i()); (p.toks().at(t3_ + 1).Kind != syntax.ARROW && (!p.arrowIn(p.i()))) }) }) {
-            let end = p.matching(p.i())
-            a.set_Args(p.annotationArgs(p.i() + 1, end))
-            p.set_i(end + 1)
+            if reads_arguments { a.set_Args(p.annotationArgs()) } else { p.set_i(p.matching(p.i()) + 1) }
         }
     } else {
         let j = p.pastNL(p.i())
         if p.toks().at(j).Kind == syntax.LPAREN && (!p.valVar(p.pastNL(j + 1))) {
             p.set_i(j)
-            let end = p.matching(p.i())
-            a.set_Args(p.annotationArgs(p.i() + 1, end))
-            p.set_i(end + 1)
+            if reads_arguments { a.set_Args(p.annotationArgs()) } else { p.set_i(p.matching(p.i()) + 1) }
         }
     }
     p.set_introducedAt(p.introducedAt() || a.Is(rt.text("IntroducedAt")))
-    let (bad, arguments) = syntax.read_arguments(a.Args())
-    p.set_badAnnotationArg(bad || p.badAnnotationArg())
     if a.Name().is("Suppress") || a.Name().is("kotlin.Suppress") {
-        let (inv, sh, dsl) = syntax.suppressions(arguments)
+        let (inv, sh, dsl) = syntax.suppressions(a.Args())
         p.set_suppressInvisible(p.suppressInvisible() || inv)
         p.set_suppressShadowed(p.suppressShadowed() || sh)
         p.set_suppressDSL(p.suppressDSL() || dsl)
@@ -882,9 +892,13 @@ pub fn ParserPtr.parseClass(p: syntax.ParserPtr, m: syntax.Modifiers) -> syntax.
     if t.Kind() == syntax.AT || (t.Kind() == syntax.IDENT && !t.Text().is("where")) {
         let start = p.i()
         let later = p.later()
+        let annotated = p.annotated()
+        p.set_annotated(rt.Map<rt.Iface, rt.Slice<syntax.Annotation>> {})
         p.set_ctorMods(true)
         cd.set_CtorMods(p.modifiers())
         p.set_ctorMods(false)
+        let added = p.annotated()
+        p.set_annotated(annotated)
         if p.i() > start && !p.at(syntax.LPAREN) && !p.at(syntax.COLON) && !p.at(syntax.LBRACE) && !p.tok().Text().is("constructor") {
             // class A private class B: the next declaration's modifiers.
             p.set_i(start)
@@ -892,6 +906,7 @@ pub fn ParserPtr.parseClass(p: syntax.ParserPtr, m: syntax.Modifiers) -> syntax.
             cd.set_CtorMods(syntax.Modifiers {})
             return cd
         }
+        if annotated.is_nil() { p.set_annotated(added) } else { annotated.copy_entries(added) }
         syntax.NoContexts(syntax.ModifiersPtr { h: ClassDecl_CtorMods.embedded(cd.h) }, rt.text("primary constructors"), rt.Iface { t: typeid.T_syntax_parserPtr, d: p.h.to_u64() })
         let t = p.tok()
         if t.Kind() == syntax.IDENT && t.Text().is("constructor") {
@@ -2427,18 +2442,19 @@ pub fn ParserPtr.parseBody(p: syntax.ParserPtr) -> syntax.BlockPtr needs { rt.Go
     // annotated one, -> @Suppress("x") { ... }, whose annotations are
     // dropped but those with use-site targets, which the checker reports
     // (see UseSiteAnnotations).
-    let start = p.i()
-    let r#as: rt.Slice<syntax.Annotation> = rt.Slice<syntax.Annotation> {}
-    while p.at(syntax.AT) {
-        r#as = r#as.push(p.annotation())
-        p.skipNL()
-    }
-    if p.at(syntax.LBRACE) && (!p.lambdaParamsAt(p.i() + 1)) {
+    let after = p.i()
+    while p.toks().at(after).Kind == syntax.AT { after = p.pastNL(p.annotationEnd(after)) }
+    if p.toks().at(after).Kind == syntax.LBRACE && (!p.lambdaParamsAt(after + 1)) {
+        let r#as: rt.Slice<syntax.Annotation> = rt.Slice<syntax.Annotation> {}
+        while p.at(syntax.AT) {
+            r#as = r#as.push(p.annotation())
+            p.skipNL()
+        }
         let b = p.parseBlock()
         p.annotate(b.as_node(), syntax.UseSiteAnnotations(r#as))
         return b
     }
-    if r#as.len() == 0 && p.at(syntax.LABEL) && p.toks().at(p.i() + 1).Kind == syntax.LBRACE && (!p.lambdaParamsAt(p.i() + 2)) {
+    if p.at(syntax.LABEL) && p.toks().at(p.i() + 1).Kind == syntax.LBRACE && (!p.lambdaParamsAt(p.i() + 2)) {
         // while (c) a@ { ... }: a labeled block, as kotlinc's grammar
         // reads it (see lower's bodyOf), not a lambda that is never
         // invoked. Its label names no loop or function, so a jump to it
@@ -2446,7 +2462,6 @@ pub fn ParserPtr.parseBody(p: syntax.ParserPtr) -> syntax.BlockPtr needs { rt.Go
         let _ = syntax.ParserPtr.next(p)
         return p.parseBlock()
     }
-    p.set_i(start)
     if p.at(syntax.IDENT) && syntax.isModifier(p.tok().Text()) && p.toks().at(p.i() + 1).Kind == syntax.NL && syntax.canFollowModifier(p.peekAfterNL(p.i() + 1)) {
         // A body is an expression, not a declaration: value of else value above
         // a fun is a name.
@@ -2992,7 +3007,7 @@ pub fn ParserPtr_enumEntryBody_f1(env: u32) needs { rt.Go } {
 }
 
 // annotationEnd returns the index of the token after the annotation at j,
-// without reading it.
+// without reading its arguments.
 @overflow(wrap)
 pub fn ParserPtr.annotationEnd(p: syntax.ParserPtr, j: i64) -> i64 needs { rt.Go } {
     rt.gc_enter()
@@ -3004,7 +3019,7 @@ pub fn ParserPtr.annotationEnd(p: syntax.ParserPtr, j: i64) -> i64 needs { rt.Go
     let saved = p.i()
     rt.defer_call(rt.Func.of(557, rt.Ptr.at<(syntax.ParserPtr, i64)>(frame_.at, (p, saved)).h))
     p.set_i(j)
-    let _ = p.annotation()
+    let _ = p.pass_annotation()
     return p.i()
 }
 
@@ -3177,10 +3192,6 @@ pub fn ParserPtr.parsePostfix(p: syntax.ParserPtr) -> rt.Iface needs { rt.Go } {
                             x = p.parseCall(x, p.parseTypeArgs())
                             continue
                         }
-                        if !p.typed().is_nil() && p.typeArgsWithoutCall() {
-                            p.typeArgsOnly(x)
-                            continue
-                        }
                         if p.toks().at(p.i() + 1).Kind == syntax.LPAREN && p.gtInParens(p.i() + 1) {
                             p.set_ltParen(true)
                         }
@@ -3306,14 +3317,13 @@ pub fn ParserPtr.parsePostfix(p: syntax.ParserPtr) -> rt.Iface needs { rt.Go } {
                 }
                 let (r#fn, ok) = syntax.CallPtr.narrow(x)
                 ok = ok && !rt.iface_eq(x, paren)
-                let start = p.i()
+                let after = p.i()
+                while p.toks().at(after).Kind == syntax.AT { after = p.annotationEnd(after) }
+                let kind = p.toks().at(after).Kind
+                if kind != syntax.LBRACE && (kind != syntax.LABEL || !p.lambdaAfter(after)) { return x }
                 let r#as: rt.Slice<syntax.Annotation> = rt.Slice<syntax.Annotation> {}
                 while p.at(syntax.AT) {
                     r#as = r#as.push(p.annotation())
-                }
-                if (!p.at(syntax.LBRACE)) && ((!p.at(syntax.LABEL)) || (!p.lambdaAfter(p.i()))) {
-                    p.set_i(start)
-                    return x
                 }
                 let l = p.trailingLambda()
                 let items = r#as
@@ -3579,17 +3589,6 @@ pub fn ParserPtr.parsePrimary(p: syntax.ParserPtr) -> rt.Iface needs { rt.Go } {
             // An annotated expression, whose annotation can be on the line
             // before it (see File.Annotated, and annotateLambda).
             let a = p.annotation()
-            if p.annotationArg() {
-                match p.tok().Kind() {
-                    syntax.EOF | syntax.COMMA | syntax.RBRACK | syntax.RPAREN => {
-                        // @A(@B()): an annotation as an annotation's argument,
-                        // which kotlinc's grammar takes for an annotated
-                        // expression without its expression.
-                        p.errorLater(a.P, rt.text("annotations cannot be used as annotation arguments"), rt.Slice<rt.Iface> {})
-                    }
-                    _ => {}
-                }
-            }
             p.skipNL()
             let x = p.parsePrefix()
             if syntax.node(x) is .Lambda(l) {
@@ -3781,74 +3780,6 @@ pub fn ParserPtr.typeArgsAhead(p: syntax.ParserPtr) -> bool needs { rt.Go } {
         j += 1
     }
     (false)
-}
-
-// typeArgsWithoutCall reports whether the < at the current token opens
-// type arguments that no call follows, at the end of an annotation's
-// argument or before a dot, x<Int> and C<Int>.Companion, which
-// kotlinc's grammar reads as type arguments.
-@overflow(wrap)
-pub fn ParserPtr.typeArgsWithoutCall(p: syntax.ParserPtr) -> bool needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let depth = 0i64
-    let j = p.i()
-    loop {
-        match p.toks().at(j).Kind {
-            syntax.LT => {
-                depth += 1
-            }
-            syntax.GT => {
-                depth -= 1
-                if depth == 0 {
-                    match p.toks().at(j + 1).Kind {
-                        syntax.EOF | syntax.DOT | syntax.SAFE_DOT => {
-                            return true
-                        }
-                        _ => {}
-                    }
-                    return false
-                }
-            }
-            syntax.IDENT | syntax.DOT | syntax.COMMA | syntax.QUEST | syntax.STAR | syntax.IN | syntax.LPAREN | syntax.RPAREN | syntax.ARROW | syntax.COLON => {
-            }
-            _ => {
-                return false
-            }
-        }
-        j += 1
-    }
-    (false)
-}
-
-// typeArgsOnly parses the type arguments of x, a name or a member access
-// with no call (typeArgsWithoutCall), and records them in p.typed, as
-// psi's lowering does: a name before a dot is a qualifier with type
-// arguments, and else x is read as it is, with its type arguments
-// reported.
-@overflow(wrap)
-pub fn ParserPtr.typeArgsOnly(p: syntax.ParserPtr, x: rt.Iface) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let pos = p.tok().Pos()
-    let targs = p.parseTypeArgs()
-    let f = p.typed()
-    let (_, ok) = syntax.IdentPtr.narrow(x)
-    if ok && p.at(syntax.DOT) {
-        if f.QualifierTypeArgs().is_nil() {
-            f.set_QualifierTypeArgs(rt.Map.make<rt.Iface, syntax.Pos>(0))
-        }
-        f.QualifierTypeArgs().set(x, pos)
-        return
-    }
-    if f.PropTypeArgs().is_nil() {
-        f.set_PropTypeArgs(rt.Map.make<rt.Iface, syntax.Pos>(0))
-    }
-    f.PropTypeArgs().set(x, pos)
-    if f.PropTypeArgLists().is_nil() {
-        f.set_PropTypeArgLists(rt.Map.make<rt.Iface, rt.Slice<syntax.TypeArgPtr>>(0))
-    }
-    f.PropTypeArgLists().set(x, targs)
 }
 
 // gtInParens reports whether a > is between the ( at token j and its ).
@@ -4114,12 +4045,14 @@ pub fn ParserPtr.stringLit(p: syntax.ParserPtr, t: syntax.Token) -> rt.Iface nee
         let (toks, errs) = syntax.tokenizeAt(p.file(), part.Src, part.SrcPos)
         if errs.len() > 0 {
             p.set_err(errs.at(0))
+            p.set_later(p.later().push_all(errs.from(1)))
             gen.panic_value(rt.Iface { t: typeid.T_syntax_bailout, k: 3, d: rt.Ptr.new<syntax.Bailout>(syntax.Bailout {}).h.to_u64() })
         }
         let sub = syntax.ParserPtr.new_(syntax.Parser { file: p.file(), toks: toks, importAliases: p.importAliases() })
         ParserPtr_stringLit_f1(rt.Ptr.at<(syntax.ParserPtr, syntax.ParserPtr, syntax.StringLitPtr)>(frame_.at, (p, sub, s)).h)
         p.set_locals(p.locals() || sub.locals())
         p.set_introducedAt(p.introducedAt() || sub.introducedAt())
+        p.set_later(p.later().push_all(sub.later()))
     }
     return s.as_node()
 }
@@ -4133,6 +4066,7 @@ pub fn ParserPtr_stringLit_f2(env: u32) needs { rt.Go } {
     let r = gen.recovered(direct_)
     if !r.is_nil() {
         p.set_err(sub.err())
+        p.set_later(p.later().push_all(sub.later()))
         gen.panic_value({ let v_ = r; if v_.t == 0 { rt.Iface { t: typeid.T_runtime_PanicNilErrorPtr, d: rt.Ptr.new<u64>(0).h.to_u64() } } else { v_ } })
     }
 }
@@ -4234,18 +4168,10 @@ pub fn ParserPtr.anonFun(p: syntax.ParserPtr, label: rt.Str) -> syntax.LambdaPtr
         p.set_anonFuns(p.anonFuns() + 1)
         l.set_Label(syntax.InternalLabel(p.anonFuns()))
     }
-    if p.annotationArg() && p.at(syntax.IDENT) && p.toks().at(p.i() + 1).Kind == syntax.LPAREN {
-        // fun f() as an expression: as kotlinc, an error, and a function in an
-        // error expression.
-        p.errorLater(syntax.ParserPtr.next(p).Pos, rt.text("anonymous functions with names are prohibited"), rt.Slice<rt.Iface> {})
-        l.set_AnonNamed(true)
-    }
     if !p.at(syntax.LPAREN) {
-        // A receiver type, up to the dot before the parameters, or
-        // before a name, R.f().
+        // A receiver type, up to the dot before the parameters.
         let depth = 0i64
         let j = rt.Ptr.at<i64>(frame_.at, p.i())
-        let named = false
         while p.toks().at(j.get()).Kind != syntax.EOF {
             let k = p.toks().at(j.get()).Kind
             if k == syntax.LT || k == syntax.LPAREN {
@@ -4253,9 +4179,6 @@ pub fn ParserPtr.anonFun(p: syntax.ParserPtr, label: rt.Str) -> syntax.LambdaPtr
             } else if k == syntax.GT || k == syntax.RPAREN {
                 depth -= 1
             } else if depth == 0 && (k == syntax.DOT || k == syntax.SAFE_DOT) && p.toks().at(j.get() + 1).Kind == syntax.LPAREN {
-                break
-            } else if p.annotationArg() && depth == 0 && (k == syntax.DOT || k == syntax.SAFE_DOT) && p.toks().at(j.get() + 1).Kind == syntax.IDENT && p.toks().at(j.get() + 2).Kind == syntax.LPAREN {
-                named = true
                 break
             }
             j.set(j.get() + 1)
@@ -4269,10 +4192,6 @@ pub fn ParserPtr.anonFun(p: syntax.ParserPtr, label: rt.Str) -> syntax.LambdaPtr
             let _ = syntax.ParserPtr.next(p)
         } else {
             let _ = p.expect(syntax.DOT)
-        }
-        if named {
-            p.errorLater(syntax.ParserPtr.next(p).Pos, rt.text("anonymous functions with names are prohibited"), rt.Slice<rt.Iface> {})
-            l.set_AnonNamed(true)
         }
     }
     // The parameters, whose types the expected type can give.
@@ -4856,22 +4775,19 @@ pub fn ParserPtr.receiver(p: syntax.ParserPtr, fun: bool) -> (syntax.TypeRefPtr,
     let mark_ = rt.defer_mark()
     defer { rt.defer_end(mark_) }
     let r#as: rt.Slice<syntax.Annotation> = rt.Slice<syntax.Annotation> {}
-    let start = p.i()
     while p.at(syntax.AT) {
-        let a = p.annotation()
-        if !a.Target.is("receiver") {
-            p.set_i(start)
-            // the type's
-            break
-        }
-        r#as = r#as.push(a)
-        start = p.i()
+        let start = p.i()
+        let a = p.pass_annotation()
+        p.set_i(start)
+        // Another one is the type's.
+        if !a.Target.is("receiver") { break }
+        r#as = r#as.push(p.annotation())
     }
     let start = p.i()
     while p.at(syntax.AT) {
         p.set_typeAnnotation(true)
-        let _ = p.annotation()
-        // parseType's
+        // parseType reads its arguments.
+        let _ = p.pass_annotation()
         p.set_typeAnnotation(false)
     }
     let dot = p.receiverDot(fun)
@@ -5238,49 +5154,54 @@ pub fn ParserPtr.arrowIn(p: syntax.ParserPtr, i: i64) -> bool needs { rt.Go } {
     return false
 }
 
-// annotationArgs splits the tokens from i to end, an annotation's
-// arguments, at the commas between them.
+/// The arguments of an annotation, from the `(` on.
 @overflow(wrap)
-pub fn ParserPtr.annotationArgs(p: syntax.ParserPtr, i: i64, end: i64) -> rt.Slice<syntax.AnnotationArg> needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let frame_ = rt.frame(6)
-    defer { rt.unframe(frame_) }
-    let i = i
-    let args: rt.Slice<syntax.AnnotationArg> = rt.Slice<syntax.AnnotationArg> {}
-    while i < end {
-        while p.toks().at(i).Kind == syntax.NL {
-            i += 1
+priv fn ParserPtr.annotationArgs(p: syntax.ParserPtr) -> rt.Slice<syntax.AnnotationArg> needs { rt.Go } {
+    // What is around the annotation says nothing about its arguments.
+    let outer = p.get_()
+    p.set_noTrailing(false)
+    p.set_typeAnnotation(false)
+    p.set_typeArgs(0)
+    p.set_noUnion(false)
+    p.set_noIntersection(false)
+    p.set_ctorMods(false)
+    let args = rt.Slice<syntax.AnnotationArg> {}
+    let reported = p.later().len()
+    let _ = p.expect(syntax.LPAREN)
+    while !p.at(syntax.RPAREN) {
+        let arg = syntax.AnnotationArg {}
+        if p.at(syntax.IDENT) && p.toks().at(p.i() + 1).Kind == syntax.ASSIGN {
+            arg.Name = p.tok().Text()
+            p.set_i(p.i() + 2)
         }
-        if i >= end {
-            break
+        arg.P = p.tok().Pos()
+        if p.at(syntax.STAR) {
+            // *arrayOf(a, b), a vararg parameter's elements
+            let _ = syntax.ParserPtr.next(p)
+            let spread = syntax.SpreadPtr.new_(syntax.Spread { X: p.parseExpr() })
+            spread.set_P(arg.P)
+            arg.X = spread.as_node()
+        } else {
+            arg.X = p.parseExpr()
         }
-        let arg = { let t1_ = syntax.AnnotationArgPtr { h: frame_.at }; t1_.set_(syntax.AnnotationArg {}); t1_ }
-        if p.toks().at(i).Kind == syntax.IDENT && p.toks().at(i + 1).Kind == syntax.ASSIGN {
-            arg.set_Name(p.toks().at(i).Text)
-            i += 2
-        }
-        let start = i
-        while i < end && p.toks().at(i).Kind != syntax.COMMA {
-            match p.toks().at(i).Kind {
-                syntax.LPAREN | syntax.LBRACK | syntax.LBRACE => {
-                    i = p.matching(i)
-                }
-                syntax.LT => {
-                    i = p.typeArgsEnd(i)
-                }
-                _ => {}
-            }
-            // A<B, C>(x): its commas aren't the arguments'
-            i += 1
-        }
-        arg.set_Toks(syntax.AnnotationArgToks(p.toks().sub(start, i)))
-        arg.set_Imported(p.importAliases().get(syntax.only_name(arg.Toks())))
-        args = args.push(arg.get_())
-        i += 1
-        // the comma
+        arg.Imported = p.importAliases().get(syntax.only_name(arg.X))
+        args = args.push(arg)
+        if !p.comma() { break }
     }
-    return args
+    let _ = p.expect(syntax.RPAREN)
+    p.set_later(syntax.errors_in_argument(p.later(), reported))
+    p.set_noTrailing(outer.noTrailing)
+    p.set_typeAnnotation(outer.typeAnnotation)
+    p.set_typeArgs(outer.typeArgs)
+    p.set_noUnion(outer.noUnion)
+    p.set_noIntersection(outer.noIntersection)
+    p.set_ctorMods(outer.ctorMods)
+    p.set_destructPos(outer.destructPos)
+    // An @Suppress in an argument doesn't hold for the file.
+    p.set_suppressInvisible(outer.suppressInvisible)
+    p.set_suppressShadowed(outer.suppressShadowed)
+    p.set_suppressDSL(outer.suppressDSL)
+    args
 }
 
 // pastNL returns the index of the first token from i that isn't a
@@ -5303,157 +5224,6 @@ pub fn ParserPtr.valVar(p: syntax.ParserPtr, i: i64) -> bool needs { rt.Go } {
     defer { rt.gc_leave() }
     let k = p.toks().at(i).Kind
     return k == syntax.VAL || k == syntax.VAR
-}
-
-// typeArgsEnd returns the index of the > that closes the type arguments of
-// a call at the < at token i, or i if they aren't (see typeArgsAhead).
-@overflow(wrap)
-pub fn ParserPtr.typeArgsEnd(p: syntax.ParserPtr, i: i64) -> i64 needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let saved = p.i()
-    p.set_i(i)
-    let ahead = p.typeArgsAhead()
-    p.set_i(saved)
-    if !ahead {
-        return i
-    }
-    let j = i
-    let depth = 0i64
-    loop {
-        match p.toks().at(j).Kind {
-            syntax.LT => {
-                depth += 1
-            }
-            syntax.GT => {
-                depth -= 1
-                if depth == 0 {
-                    return j
-                }
-            }
-            _ => {}
-        }
-        j += 1
-    }
-    (0i64)
-}
-
-// AnnotationArgToks returns the tokens of an annotation's argument that
-// ParseAnnotatedArg parses, toks without EOF. In the argument's
-// parentheses the lexer keeps only the newlines in the body of a lambda
-// or an anonymous function, which end its statements, as in
-// @A({ val x = 1
-// x }).
-@overflow(wrap)
-pub fn AnnotationArgToks(toks: rt.Slice<syntax.Token>) -> rt.Slice<syntax.Token> needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let out: rt.Slice<syntax.Token> = rt.Slice<syntax.Token> {}
-    for index in 0i64..toks.len() {
-        let t = toks.at(index)
-        if t.Kind != syntax.EOF {
-            out = out.push(t)
-        }
-    }
-    return out
-}
-
-/// Parse an annotation's argument: an expression. Its error is a syntax error,
-/// or an anonymous function's name (ANONYMOUS_FUNCTION_WITH_NAME, in
-/// Error.Name). Also return the annotations of the expressions in it, as
-/// File.Annotated, @Target(@A AnnotationTarget.FIELD), and, with a syntax
-/// error, the errors kotlinc reports besides it: an annotation written as the
-/// argument, or an element of it, @A(@B()), whose expression is missing
-/// (ANNOTATION_USED_AS_ANNOTATION_ARGUMENT, as kotlinc's
-/// FirAnnotationExpressionChecker reports it). The type arguments of
-/// properties and qualifiers in it go to the file, if there is one.
-@overflow(wrap)
-pub fn parseAnnotatedArg_run(env: u32) needs { rt.Go } {
-    let (catch_, _, f, arg, x_res, annotated_res, err_res, also_res) = (rt.Ptr<(u32, u32, syntax.FilePtr, syntax.AnnotationArgPtr, rt.Ptr<rt.Iface>, rt.Ptr<rt.Map<rt.Iface, rt.Slice<syntax.Annotation>>>, rt.Ptr<syntax.ErrorPtr>, rt.Ptr<rt.Slice<syntax.ErrorPtr>>)> { h: env }).get()
-    rt.catch_begin(catch_)
-    parseAnnotatedArg_body(f, arg, x_res, annotated_res, err_res, also_res)
-    rt.catch_end()
-}
-
-@overflow(wrap)
-pub fn ParseAnnotatedArg(f: syntax.FilePtr, arg: syntax.AnnotationArgPtr) -> (rt.Iface, rt.Map<rt.Iface, rt.Slice<syntax.Annotation>>, syntax.ErrorPtr, rt.Slice<syntax.ErrorPtr>) needs { rt.Go } {
-    let x_res_out = rt.Ptr.new<rt.Iface>(rt.Iface {})
-    let annotated_res_out = rt.Ptr.new<rt.Map<rt.Iface, rt.Slice<syntax.Annotation>>>(rt.Map<rt.Iface, rt.Slice<syntax.Annotation>> {})
-    let err_res_out = rt.Ptr.new<syntax.ErrorPtr>(syntax.ErrorPtr {})
-    let also_res_out = rt.Ptr.new<rt.Slice<syntax.ErrorPtr>>(rt.Slice<syntax.ErrorPtr> {})
-    let catch_ = rt.catch_new()
-    rt.go(rt.Func.of(566, rt.Ptr.new<(u32, u32, syntax.FilePtr, syntax.AnnotationArgPtr, rt.Ptr<rt.Iface>, rt.Ptr<rt.Map<rt.Iface, rt.Slice<syntax.Annotation>>>, rt.Ptr<syntax.ErrorPtr>, rt.Ptr<rt.Slice<syntax.ErrorPtr>>)>((catch_, 0u32, f, arg, x_res_out, annotated_res_out, err_res_out, also_res_out)).h))
-    rt.catch_wait(catch_)
-    return (x_res_out.get(), annotated_res_out.get(), err_res_out.get(), also_res_out.get())
-}
-
-@overflow(wrap)
-pub fn parseAnnotatedArg_body(f: syntax.FilePtr, arg: syntax.AnnotationArgPtr, x_res: rt.Ptr<rt.Iface>, annotated_res: rt.Ptr<rt.Map<rt.Iface, rt.Slice<syntax.Annotation>>>, err_res: rt.Ptr<syntax.ErrorPtr>, also_res: rt.Ptr<rt.Slice<syntax.ErrorPtr>>) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let frame_ = rt.frame(3)
-    defer { rt.unframe(frame_) }
-    let mark_ = rt.defer_mark()
-    defer { rt.defer_end(mark_) }
-    let toks = arg.Toks()
-    if toks.len() == 0 {
-        return
-    }
-    let end = syntax.Token { Kind: syntax.EOF, Pos: toks.at(toks.len() - 1).Pos }
-    let p = syntax.ParserPtr.new_(syntax.Parser { file: if f.is_nil() { rt.Str {} } else { f.Path() }, toks: rt.Slice.make<syntax.Token>(0, toks.len() + 1).push_all(toks).push(end), annotationArg: true })
-    if !f.is_nil() {
-        p.set_typed(f)
-    }
-    rt.defer_call(rt.recovering(rt.Func.of(565, rt.Ptr.at<(syntax.ParserPtr, rt.Ptr<rt.Iface>, rt.Ptr<syntax.ErrorPtr>, rt.Ptr<rt.Slice<syntax.ErrorPtr>>)>(frame_.at, (p, x_res, err_res, also_res)).h)))
-    if p.at(syntax.STAR) {
-        // *arrayOf(a, b), a vararg parameter's elements
-        let pos = syntax.ParserPtr.next(p).Pos
-        let sp = syntax.SpreadPtr.new_(syntax.Spread { X: p.parseExpr() })
-        sp.set_P(pos)
-        x_res.set(sp.as_node())
-    } else {
-        x_res.set(p.parseExpr())
-    }
-    if !p.at(syntax.EOF) {
-        p.unexpected(rt.text("the end of the argument"))
-    }
-    let items = p.later()
-    for index in 0i64..items.len() {
-        let e = items.at(index)
-        // fun f() = 1, which kotlinc's grammar accepts and its raw FIR
-        // builder reports, leaving the argument out (it is returned all
-        // the same, as kotlinc still checks the functions' bodies).
-        // The checker reports the others with the argument.
-        if e.Name().is("ANONYMOUS_FUNCTION_WITH_NAME") {
-            err_res.set(e)
-            return
-        }
-    }
-    annotated_res.set(p.annotated())
-}
-
-@overflow(wrap)
-pub fn parseAnnotatedArg_f1(env: u32) needs { rt.Go } {
-    rt.gc_enter()
-    defer { rt.gc_leave() }
-    let (p, x_res, err_res, also_res) = (rt.Ptr<(syntax.ParserPtr, rt.Ptr<rt.Iface>, rt.Ptr<syntax.ErrorPtr>, rt.Ptr<rt.Slice<syntax.ErrorPtr>>)> { h: env }).get()
-    let direct_ = rt.direct()
-    let r = gen.recovered(direct_)
-    if !r.is_nil() {
-        let (_, ok) = { if r.t == typeid.T_syntax_bailout { (rt.load<syntax.Bailout>(r.d * 8), true) } else { (syntax.Bailout {}, false) } }
-        if !ok {
-            gen.panic_value({ let v_ = r; if v_.t == 0 { rt.Iface { t: typeid.T_runtime_PanicNilErrorPtr, d: rt.Ptr.new<u64>(0).h.to_u64() } } else { v_ } })
-        }
-        x_res.set(rt.Iface {})
-        err_res.set(p.err())
-        let items = p.later()
-        for index in 0i64..items.len() {
-            let e = items.at(index)
-            if e.Msg().is("annotations cannot be used as annotation arguments") {
-                also_res.set(also_res.get().push(e))
-            }
-        }
-    }
 }
 
 // skipDecl skips the declaration at p.i: up to a newline or ';' outside

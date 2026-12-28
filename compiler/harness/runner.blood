@@ -6,21 +6,22 @@ pub struct Runner { entries: arena.Row<Entry> }
 /// One runner owns the subtest counter for all selected packages.
 /// Only immediate children of top-level tests consume a turn.
 @derive(Copy)
-pub struct Session {
-    quiet: bool,
-    shard: i64,
-    count: i64,
-    turn: rt.Ptr<i64>,
+struct Session {
+    quiet: bool
+    /// This process runs one of every `count` turns, those with the rest `shard`.
+    shard: i64 = 0
+    count: i64 = 1
+    turn: i64 = 0
 }
 
-priv fn new_session(quiet: bool) -> rt.Ptr<Session> needs { arena.Memory } {
-    let options = Session { quiet: quiet, shard: 0, count: 1, turn: rt.Ptr.new<i64>(0) }
+priv fn Session.start(quiet: bool) -> arena.Ref<Session> needs { arena.Memory } {
+    let session = Session { quiet: quiet }
     let (index, total, found) = environment.get(arena.text("TEST_SHARD")).cut(arena.text("/"))
     if found {
-        options.shard = numeric.decimal(index) ?? 0
-        options.count = numeric.decimal(total) ?? 0
+        session.shard = numeric.decimal(index) ?? 0
+        session.count = numeric.decimal(total) ?? 0
     }
-    rt.Ptr.new<Session>(options)
+    arena.Ref.new(session)
 }
 
 priv fn matches(pattern: arena.Bytes, name: arena.Bytes) -> bool needs { arena.Memory } {
@@ -32,7 +33,8 @@ priv fn matches(pattern: arena.Bytes, name: arena.Bytes) -> bool needs { arena.M
     name.contains(word)
 }
 
-pub fn Runner.Run(runner: Runner) -> i64 needs { arena.Memory } {
+/// Runs the tests that the arguments name, and gives the exit code.
+pub fn Runner.run(runner: Runner) -> i64 needs { arena.Memory } {
     let args = rt.native.arguments()
     let flags = options.Flags.new("Usage of ${args.at(0).to_str()}:\n")
     flags.text("test.run", "", "")
@@ -47,7 +49,7 @@ pub fn Runner.Run(runner: Runner) -> i64 needs { arena.Memory } {
     let names = args.from(1 + given.taken.to_i64())
     if names.len() == 1 && names.at(0).is("list") {
         for i in 0i64..runner.entries.len() {
-            show(runner.entries.at(i).name.concat(arena.text("\n")))
+            show("${runner.entries.at(i).name.to_str()}\n")
         }
         return 0
     }
@@ -58,24 +60,20 @@ pub fn Runner.Run(runner: Runner) -> i64 needs { arena.Memory } {
         names = arena.Row<arena.Bytes> {}
         quiet = !given.on("test.v")
     }
-    let session = new_session(quiet)
-    let root = Report.start(arena.Bytes {}, Report {}, session)
+    let session = Session.start(quiet)
+    let root = Report.start(arena.Bytes {}, .None, session)
     for i in 0i64..runner.entries.len() {
         let entry = runner.entries.at(i)
         if names.len() > 0 && !names.any_match({ name => name.eq(entry.name) }) { continue }
         if !matches(pattern, entry.name) { continue }
-        let report = Report.start(entry.name, root, session)
-        report.run(.Registered(entry.body))
+        Report.start(entry.name, .Some(root), session).run(.Registered(entry.body))
     }
-    if root.failed() {
-        show(arena.text("FAIL\n"))
-        return 1
-    }
-    show(arena.text("PASS\n"))
-    0
+    let failed = root.has_failed()
+    show(if failed { "FAIL\n" } else { "PASS\n" })
+    if failed { 1 } else { 0 }
 }
 
-pub fn show(line: arena.Bytes) needs { arena.Memory } { rt.native.write_out(line.bytes()) }
+fn show(text: str) needs { arena.Memory } { rt.native.write_out(arena.Bytes.of(text).bytes()) }
 
 /// Enumeration, execution and nested callbacks have separate lifetimes.
 @derive(Copy)
@@ -89,84 +87,93 @@ pub enum Body {
 pub struct Invocation { report: Report, body: Body }
 
 pub fn Invocation.run(action: Invocation) needs { arena.Memory } {
-    let subject = Test { h: action.report.h }
+    let subject = Test { its: action.report }
     match action.body {
         .Registered(id) => execute(id, subject)
         .Nested(nested) => nested.run(subject)
         .Cleanup(cleanup) => cleanup.run()
     }
-    action.report.end().put(true)
+    action.report.state.get().end.put(true)
 }
 
+/// Runs something on a thread of its own, which ends early if the test gives up.
 priv fn Report.call(report: Report, body: Body) needs { arena.Memory } {
-    report.set_end(parallel.Queue.new<bool>())
     parallel.start(.Test(.Report(Invocation { report: report, body: body })))
-    let _ = report.end().take()
+    let _ = report.state.get().end.take()
 }
 
-priv fn Report.finish(report: Report) needs { arena.Memory } {
-    let mutex = report.mutex()
-    loop {
-        mutex.lock()
-        let actions = report.cleanups()
-        if actions.len() == 0 {
-            mutex.unlock()
-            return
-        }
-        let index = actions.len()-1
-        let cleanup = actions.at(index)
-        report.set_cleanups(actions.sub(0, index))
-        mutex.unlock()
-        // A cleanup may register additional cleanup actions.
-        report.call(.Cleanup(cleanup))
-    }
+/// Takes the cleanup to do next.
+priv fn Report.next_cleanup(report: Report) -> Option<Cleanup> needs { arena.Memory } {
+    report.change({ mut state =>
+        let left = state.cleanups.len()
+        let next: Option<Cleanup> = if left > 0 { .Some(state.cleanups.at(left - 1)) } else { .None }
+        if left > 0 { state.cleanups = state.cleanups.sub(0, left - 1) }
+        next
+    })
 }
 
 priv fn Report.run(report: Report, body: Body) needs { arena.Memory } {
-    let quiet = report.session().get().quiet
-    if !quiet { show(arena.text("=== RUN   ").concat(report.name()).concat(arena.text("\n"))) }
+    let (name, quiet) = (report.state.get().name.to_str(), report.state.get().session.get().quiet)
+    if !quiet { show("=== RUN   $name\n") }
     report.call(body)
-    report.finish()
-    let status = if report.failed() { arena.text("FAIL") } else if report.skipped() { arena.text("SKIP") } else { arena.text("PASS") }
-    if !quiet || report.failed() {
-        show(arena.text("--- ").concat(status).concat(arena.text(": ")).concat(report.name()).concat(arena.text("\n")))
-    }
+    // A cleanup may add others.
+    while report.next_cleanup() is .Some(cleanup) { report.call(.Cleanup(cleanup)) }
+    let end = report.now()
+    let status = if end.has_failed { "FAIL" } else if end.is_skipped { "SKIP" } else { "PASS" }
+    if !quiet || end.has_failed { show("--- $status: $name\n") }
 }
 
 /// Runs a test that is part of this one. False if it fails.
 pub fn Test.nest(subject: Test, label: arena.Bytes, nested: Nested) -> bool needs { arena.Memory } {
-    subject.child(label, .Nested(nested))
+    let whole = subject.report()
+    // Before the turn, so that a test has the same name in each process.
+    let name = whole.name_for(label)
+    let state = whole.state.get()
+    if state.parent is .Some(root) && root.state.get().parent is .None && !root.has_turn() { return true }
+    let part = Report.start(name, .Some(whole), state.session)
+    part.run(.Nested(nested))
+    !part.has_failed()
 }
 
-priv fn Test.child(subject: Test, label: arena.Bytes, body: Body) -> bool needs { arena.Memory } {
-    let parent = subject.report()
-    // Resolve duplicate names before sharding. Descendants stay together.
-    let name = parent.subName(label)
-    if !parent.parent().is_nil() && parent.parent().parent().is_nil() {
-        let session = parent.session().get()
-        let lock = parent.parent().mutex()
-        lock.lock()
-        let index = session.turn.get()
-        session.turn.set(index+1)
-        lock.unlock()
-        if rt.rem<i64>(index, session.count) != session.shard { return true }
+/// Whether this process runs the next test that is part of one of the root's.
+priv fn Report.has_turn(root: Report) -> bool needs { arena.Memory } {
+    let session = root.change({ mut state => state.session.update({ mut session =>
+        session.turn += 1
+        session
+    }) })
+    (session.turn - 1) % session.count == session.shard
+}
+
+/// The name of a nested test, with a number if another one has it already.
+priv fn Report.name_for(report: Report, label: arena.Bytes) -> arena.Bytes needs { arena.Memory } {
+    let name = arena.Bytes.of("${report.state.get().name.to_str()}/${word_of(label)}")
+    report.change({ mut state =>
+        let before = state.names.get(name)
+        state.names.set(name, before + 1)
+        let given = name
+        if before > 0 || label.is_empty() {
+            given = arena.Bytes.of("${name.to_str()}#${digits(before, 2)}")
+            state.names.set(given, state.names.get(given) + 1)
+        }
+        given
+    })
+}
+
+/// The label as one word: with `_` for each space, and characters that can't be printed as they are in a literal.
+priv fn word_of(label: arena.Bytes) -> str needs { arena.Memory } {
+    let word = ""
+    let at = 0i64
+    while at < label.len() {
+        let (character, width) = label.rune_at(at)
+        at += width
+        if rt.is_space(character) {
+            word.push("_")
+        } else if display.printable(character) {
+            word.push(arena.Bytes.from_rune(character).to_str())
+        } else {
+            let quoted = display.quote_character(character)
+            word.push(quoted[1..quoted.len() - 1])
+        }
     }
-    let child = Report.start(name, parent, parent.session())
-    child.run(body)
-    !child.failed()
-}
-
-priv fn Report.subName(report: Report, label: arena.Bytes) -> arena.Bytes needs { arena.Memory } {
-    let name = report.name().concat(arena.text("/")).concat(rewrite(label))
-    let mutex = report.mutex()
-    mutex.lock()
-    defer { mutex.unlock() }
-    if report.subs().is_nil() { report.set_subs(arena.Table.new<arena.Bytes, i64>()) }
-    let counts = report.subs()
-    let index = counts.get(name)
-    counts.set(name, index+1)
-    if index == 0 && !label.is_empty() { return name }
-    let numbered = arena.Bytes.of("${name.to_str()}#${harness.digits(index, 2)}")
-    counts.set(numbered, counts.get(numbered)+1)
-    numbered
+    word
 }

@@ -694,8 +694,8 @@ class CaseRuntime:
             self.cache_put(key, out, code, text)
         return code, text
 
-    def compile_with_ours(self, args):
-        return self._kc_pool.compile(args) if self._kc_pool is not None else run(self._compiler, *args)
+    def compile_with_ours(self, args, serve=True):
+        return self._kc_pool.compile(args) if serve and self._kc_pool is not None else run(self._compiler, *args)
 
     def compile_ours(self, plugin, sources, classpath, out, friend=None, extra=()):
         kc_args = []

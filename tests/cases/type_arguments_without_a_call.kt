@@ -38,6 +38,7 @@ fun test() {
 }
 // CASE: contextOnPackage
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 context(s: String)
 package p
 

@@ -19,7 +19,6 @@ fun h(s: String) = when (s) { "a" -> XYZ; else -> ABC }
 fun i(): Int? { val w = XYZ.value ?: return null; return w.get() }
 // CASE: object, class or package where a variable or value is expected
 // NAMES:
-// OTHER COLUMNS: Main.kt:4:9 Main.kt:5:9 Main.kt:6:14
 object O
 class K
 fun f() {
@@ -166,7 +165,6 @@ fun f() {
 }
 // CASE: += whose plusAssign is ambiguous through an error argument
 // NAMES: -XXLanguage:+ContextSensitiveResolutionUsingExpectedType
-// OTHER COLUMNS: Main.kt:4:5 Main.kt:6:5 Main.kt:7:5 Main.kt:8:5 Main.kt:9:5
 enum class Something { A, B }
 fun test() {
     val l = mutableListOf<Set<Something>>()

@@ -207,7 +207,6 @@ val p3: String
     @Ann get() = "foo"
 // CASE: elements of an annotation's array
 // NAMES:
-// OTHER COLUMNS: Main.kt:9:12
 annotation class AnnoString(val args: Array<String>)
 @Repeatable annotation class AnnoInt(vararg val args: Int)
 @Repeatable annotation class AnnoStrings(val args: Array<String>)
@@ -604,7 +603,7 @@ class Outer {
 }
 // CASE: annotation parameters' default values of another type that aren't constant
 // NAMES:
-// OTHER COLUMNS: Main.kt:4:35 Main.kt:6:44
+// OTHER COLUMNS: Main.kt:4:35
 fun skip() {}
 fun s(): String = ""
 annotation class A1(val e: Int = [{}])
@@ -802,7 +801,6 @@ class A {
 }
 // CASE: the name of another type mismatch in Suppress
 // NAMES:
-// OTHER COLUMNS: Main.kt:6:51
 // OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 @Suppress("ARGUMENT_TYPE_MISMATCH") val a: Int = ""
 @Suppress("INITIALIZER_TYPE_MISMATCH") fun f(n: Int): Int = f("")

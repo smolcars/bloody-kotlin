@@ -96,6 +96,13 @@ each part has one owner:
 | Inference and calls in `check` | most of the rest | After the switch of literals and branches |
 | Code generation: `inline`, `codegen` | 55,000 | After the open fixes |
 
+Speed and memory have no limits per change until then, except that nothing may
+get about twice as slow, run out of memory or get slow with the size of the
+input. A speed pass comes at the end.
+
+[go_left.py](../tools/go_left.py) counts the uses of the Go runtime in each
+package. CI fails when a package gets more of them, unless others lose as many.
+
 ### Mechanical leftovers
 
 | Where | What is left |
@@ -401,12 +408,6 @@ that returns one. None has a fix planned yet.
 
 **Refused, but valid**
 
-- `return` through two `finally` blocks of a library's inline functions that both
-  suspend: "'return' is not allowed here".
-- A `crossinline` and a `noinline` lambda that a library's inline function gives
-  to the same object.
-- A lambda in an inline function's `crossinline` lambda that uses the parameters
-  of both, over two levels: "local 5 is not allocated".
 - `listOf(object : () -> String { ... }, { "b" })` where a `List<() -> String>`
   is expected.
 - `import kotlin.arrayOf as a`, and the same for the other functions that make
@@ -495,6 +496,13 @@ that returns one. None has a fix planned yet.
 
 - A type that needs an opt-in isn't reported where it is an inferred type
   argument, as for `l.forEach { }` on a list of that type.
+
+**Repeated warnings**
+
+- In a loop over the program's own map class whose `entries` has a type that
+  needs an opt-in, a call that returns the map is reported twice.
+- `class D : New { constructor(x: Int) }`, where `New` needs an opt-in, is also
+  reported at `constructor`, for the `super()` that isn't written.
 
 **Different exception**
 

@@ -12,6 +12,16 @@ class Foo {
     fun f() = 42.f() // IMPLICIT_PROPERTY_TYPE_MAKES_BEHAVIOR_ORDER_DEPENDANT
 }
 
+// The safe call after it is resolved without the property.
+class Holds(val held: (Int) -> Int)
+fun Int.first(): Holds? = null
+
+class BeforeSafeCall {
+    val first = first()
+    fun first() = 42.first() // IMPLICIT_PROPERTY_TYPE_MAKES_BEHAVIOR_ORDER_DEPENDANT
+        ?.held(1)
+}
+
 class Bar {
     fun g() = "s2".g() // IMPLICIT_PROPERTY_TYPE_MAKES_BEHAVIOR_ORDER_DEPENDANT
     val g = g() // error

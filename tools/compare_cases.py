@@ -742,7 +742,7 @@ def outcomes(path, binary, ours_only, runtime=None):
         libraries = PLUGINS[plugin][0]
         base += os.pathsep + (os.environ[libraries] if libraries else str(Path(os.environ["KOTLIN_HOME"]) / "lib/parcelize-runtime.jar"))
     who = [OURS] if ours_only else [JETBRAINS, OURS]
-    with tempfile.TemporaryDirectory(prefix="case-", dir=os.environ["TMPDIR"]) as scratch:
+    with tempfile.TemporaryDirectory(prefix=f"case-{path.stem}-", dir=os.environ["TMPDIR"]) as scratch:
         root = Path(scratch)
         src_root = root / "src"
         for name, text in {**lib, **main}.items():

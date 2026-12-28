@@ -15,7 +15,7 @@
 # tests.
 #
 # And it regenerates testdata/klib/X.out for each kotlinc library test X/,
-# whose library kc inlines from kotlinc's classes (TestKotlincLibrary), and
+# whose library kc inlines from kotlinc's classes (compare_programs.py), and
 # whose Java sources javac compiles:
 # both are compiled with the flags of the first line of the library's
 # first file, "// kotlinc: <flags>"; a use/ directory is compiled by
@@ -131,7 +131,7 @@ for f in "$@"; do
 	case $base in
 	stdlibCoroutines*) cp=$kotlinx ;;
 	esac
-	# The kotlin command adds kotlin-reflect, which TestRun only puts on
+	# The kotlin command adds kotlin-reflect, which compare_programs.py only puts on
 	# the class path of stdlibReflect* programs.
 	reflect=-no-reflect
 	case $(basename "$name") in
@@ -156,7 +156,7 @@ for f in "$@"; do
 	echo "wrote $name.out"
 	# A program whose output differs at JVM target 17 (indy string
 	# concatenation reads its arguments last) keeps that output in
-	# X.jvm17.out, which TestRun reads under KC_TEST_JVM_TARGET=17.
+	# X.jvm17.out, which compare_programs.py compares with too.
 	if [ -f "$name.jvm17.out" ]; then
 		rm -rf "$out"
 		# shellcheck disable=SC2086 # flags and srcs are words

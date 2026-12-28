@@ -337,7 +337,7 @@ for the new one.
 | 4 | `intersect`, `warn_emptyinter` | yes, but for what the inference uses |
 | 5 | `delegatewant`, `resolvemisc` | yes |
 | 6 | `argmap`, `errorrecv`, `samecapt` | yes |
-| 7 | `pipeline`, `readiness`, `bodies`, `api` | |
+| 7 | `pipeline`, `bodies`, `api`; `readiness` goes with the old inference | yes |
 | 8 | `branches` | |
 
 ## Known gaps

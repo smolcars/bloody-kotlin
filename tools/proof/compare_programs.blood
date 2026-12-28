@@ -1,0 +1,151 @@
+/// Compiles the programs in tests/fixtures/testdata with our compiler and sees that it does what kotlinc does.
+///
+/// Each folder there has programs of one kind, and what kotlinc made of them (see gen_expected.sh):
+///   run           X.kt, or X/ with main.kt, prints X.out. If it runs without the standard library too, its name
+///                 doesn't start with stdlib. The classes have to have line numbers, and no loop may start with
+///                 values on the stack.
+///   errors        X.kt, or the module X/, has errors in the lines that end with `// ERROR text`, and in no others
+///   liberrors     the same for the module X/use, after X/lib and X/lib2. `// deps: names` leaves out the others
+///   lib           X/app prints X.out. Our compiler makes the library X/lib, and either of the two makes X/app
+///   klib          the other way round: kotlinc makes X/lib. It also makes X/use, which only sees our X/app
+///   javawarnings  X has `// WARNING NAME` where its Java classes, or those of the library, lead to a warning. They are
+///                 given as sources and then compiled. tests/fixtures/checks/shadowed is one more of them
+///   javasrc       one program whose Java and Kotlin classes use each other prints javasrc.out
+///   plugins       some programs need a compiler plugin and print X.out, or what they do when kotlinc compiles all of
+///                 them. More sources of X may be in tests/fixtures/checks
+///   shapes        the class files of the programs in program_shapes have to be as kotlinc's in some ways. The differences
+///                 that tests/fixtures/checks/shapes lists have to be there: `-` for what only kotlinc has, `+` for ours
+/// A first line `// kotlinc: options` has options for the module, and `// friend` lets it see internal names.
+///
+/// The kind `lenient` compiles the files of errors and run once more, with other options than theirs. Most errors then follow
+/// from another one, such as a missing class, and nothing says which are right, but the compiler may not break.
+namespace compare_programs
+
+/// How many problems of a program are shown, and how much of each, in characters.
+priv const MOST: u64 = 10
+priv const SHOWN: u64 = 1500
+
+/// Compile the programs in tests/fixtures/testdata and compare what they do with what kotlinc made of them. The start of tools/proof/compare_programs.blood describes their kinds.
+@derive(cli.Command)
+@cli.Command(name: "compare-programs")
+priv struct Options {
+    @cli.Command(positional, value_name: "NAME", help: "Only the tests whose names start so, as run/strings or klib")
+    names: Vec<str>
+    @cli.Command(value_name: "FILE", help: "Another build of our compiler")
+    compiler: Option<str>
+    @cli.Command(help: "Run kotlinc again and keep nothing of it")
+    no_cache: bool
+    @cli.Command(value_name: "COUNT", help: "How many run at a time, 4 by default")
+    jobs: Option<u64>
+}
+
+/// What all threads read.
+priv struct Task { checks: programs.Checks, all: Vec<programs.Program> }
+
+/// What a thread found, by the number of the program, and why it stopped if it did.
+priv struct Part { found: Vec<(u64, programs.Found)>, failure: str }
+
+/// Takes the next program until none is left.
+priv fn work_through(task: Task, next: std.sync.Atomic<u64>) -> Part needs { std.sys.Fs, std.sys.Process } {
+    let part = Part { found: [], failure: "" }
+    let worker = compilers.Worker.new(task.checks.setup)
+    loop {
+        let i = next.fetch_add(1, .SeqCst)
+        if i >= task.all.len() { break }
+        part.found.push((i, attempt(task, task.all[i], mut worker)))
+    }
+    compilers.Worker.close(move worker) catch {
+        work.Refused { why } => { part.failure = why }
+        std.sys.IoError { path, kind } => { part.failure = "$path: ${kind.message()}" }
+    }
+    part
+}
+
+/// Whatever goes wrong is a problem of the program.
+priv fn attempt(task: Task, program: programs.Program, mut worker: compilers.Worker) -> programs.Found needs { std.sys.Fs, std.sys.Process } {
+    try {
+        let folder = task.checks.setup.folder_for(program.name)?
+        defer compilers.remove(folder)
+        task.checks.check(mut worker, program, folder)?
+    } catch {
+        work.Refused { why } => programs.Found { problems: [why] }
+        std.sys.IoError { path, kind } => programs.Found { problems: ["$path: ${kind.message()}"] }
+    }
+}
+
+/// Whether all programs whose names start so ran.
+fn ran(names: Vec<str>, start: str) -> bool { names.is_empty() || names.any({ name => start.starts_with(name) }) }
+
+/// The options have to make a difference, or these compiles are no test. Only looks at those of which all ran.
+fn lenient_problems(names: Vec<str>, found: Vec<programs.Found>) -> Vec<str> {
+    let problems: Vec<str> = []
+    for (kind, _, option) in programs.LENIENT {
+        if !ran(names, "lenient/$kind/") { continue }
+        for what in ["compiled", "refused", "has unreachable code"] {
+            if what == "has unreachable code" && option != "-Wextra" { continue }
+            if !found.any({ one => one.lenient == kind && one.came_out.contains(what) }) { problems.push("lenient/$kind: no program $what") }
+        }
+    }
+    problems
+}
+
+/// Differences that are gone, and lists that nothing uses. Only looks at the lists of which all programs ran.
+priv fn shape_problems(checks: programs.Checks, names: Vec<str>, found: Vec<programs.Found>) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, work.Refused } {
+    let (problems, lists, folder): (Vec<str>, Vec<str>, str) = ([], [], "${checks.checks()}/shapes/")
+    for one in found { if !one.known.is_empty() && !lists.contains(one.known) { lists.push(one.known.clone()) } }
+    if names.is_empty() {
+        for path in trees.files(folder, ".txt")? {
+            let name = path[folder.len()..path.len() - ".txt".len()].clone()
+            if !lists.contains(name) { problems.push("No shape uses the list shapes/$name.txt") }
+        }
+    }
+    for list in lists {
+        if !ran(names, "shapes/$list/") { continue }
+        let known = checks.known_differences(list)?
+        known.sort()
+        for line in known { if !found.any({ one => one.known == list && one.differences.contains(line) }) { problems.push("shapes/$list doesn't have the known difference $line") } }
+    }
+    problems
+}
+
+pub fn main_(args: Vec<str>) -> u8 needs { work.System, std.tasks.Tasks } fails { std.sys.IoError, work.Refused, cli.Usage } {
+    let options = cli.parse<Options>(args)?
+    let jobs = options.jobs ?? 4
+    if jobs == 0 { fail work.refuse("--jobs must be at least 1") }
+    let (compiler, root) = (work.compiler(options.compiler)?, git.root()?)
+    let tmp = work.scratch("programs")?
+    defer std.test.TempDir.close_quiet(move tmp)
+    let checks = programs.Checks { setup: compilers.Setup.new(root, compiler, tmp.path(), !options.no_cache, true)?, root }
+    let all: Vec<programs.Program> = []
+    for kind in programs.KINDS { for program in checks.of_kind(kind)? { if options.names.is_empty() || options.names.any({ name => program.name.starts_with(name) }) { all.push(program.clone()) } } }
+    if all.is_empty() { fail work.refuse("No test has such a name") }
+    let task = Task { checks, all }
+    let next = std.sync.Atomic.new(0u64)
+    let parts = std.tasks.par_map([i for i in 0..std.num.min(jobs, task.all.len())], { _ => work_through(task, next) })
+    let results: Vec<(u64, programs.Found)> = []
+    for part in parts {
+        if !part.failure.is_empty() { fail work.refuse(part.failure) }
+        results.append_cloned(part.found)
+    }
+    results.sort_by { a, b => a.0.cmp(b.0) }
+    let (wrong, right, found): (u64, Vec<(str, u64)>, Vec<programs.Found>) = (0, [], [])
+    for (i, one) in results {
+        let name = task.all[i].name.clone()
+        if one.problems.is_empty() {
+            let kind = name.split("/")[0].clone()
+            if right.is_empty() || right[right.len() - 1].0 != kind { right.push((kind, 0)) }
+            let last = right.len() - 1
+            right[last].1 += 1
+        } else {
+            wrong += 1
+            std.sys.Stdio.write_out("FAIL $name\n")?
+            for problem in one.problems.slice(0, std.num.min(one.problems.len(), MOST)) { std.sys.Stdio.write_out("  ${lines.start(problem, SHOWN)}\n")? }
+        }
+        found.push(one.clone())
+    }
+    let problems = lenient_problems(options.names, found)
+    problems.append_move(shape_problems(task.checks, options.names, found)?)
+    for problem in problems { std.sys.Stdio.write_out("$problem\n")? }
+    std.sys.Stdio.write_out("${std.text.join(["${count} of $kind" for (kind, count) in right], ", ")}\n${task.all.len() - wrong} of ${task.all.len()} programs are right\n")?
+    if wrong == 0 && problems.is_empty() { 0 } else { 1 }
+}

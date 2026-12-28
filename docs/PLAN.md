@@ -118,7 +118,7 @@ before changing the pinned behavior.
 - [x] Fix the code that compiled but then crashed or did something else, and
   the seven causes behind most of the valid code ours rejected. The small
   programs that showed these bugs are in [tests/cases](../tests/cases).
-  [compare_cases.py](../tools/compare_cases.py) runs them with both compilers.
+  [compare_cases.blood](../tools/proof/compare_cases.blood) runs them with both compilers.
 - [x] Build the seven apps again and list what is left. No app builds with
   ours alone yet.
 
@@ -327,6 +327,12 @@ that returns one. None has a fix planned yet.
 - What a Java class or function gives for a type parameter that can be null, where no
   null fits: `fun <U> f(b: Box<U>): Any = b.get()` for a Java `class Box<T>`. The `U!`
   can be null for kotlinc, so it refuses this. For a `Box<String?>` ours does too.
+- `wait()`, `notify()`, `notifyAll()`, `getClass()`, `clone()` and `finalize()` on an `Any`.
+  `Any` and Java's `Object` are one class for ours, so it takes Java's members for both.
+- `override fun annotationType()` in a class that extends `Annotation`, for the same
+  reason: Kotlin's has no such member. Ours even asks for it.
+- `class K : Exception(), J` for a Java `interface J { Throwable getCause(); }`. Kotlin's
+  `Throwable` has only the property `cause`, so kotlinc misses the method.
 - Metro: `@ContributesIntoSet` on a class that has no constructor to inject.
 - Compose: a composable call inside `runCatching { }`.
 - Compose: a `@Composable operator fun setValue`.
@@ -339,10 +345,18 @@ that returns one. None has a fix planned yet.
   throw a `NoWhenBranchMatchedException`.
 - `-language-version` only changes the rules for `return` in a function with an
   expression body. With 2.2, context parameters and `@all:` still compile.
-- `@Suppress("INVISIBLE_REFERENCE")` or `@Suppress("INVISIBLE_MEMBER")` anywhere
-  in a file hides every use of a private, internal or protected declaration in
-  the whole file. With JetBrains', the first one hides only those inside what it
-  annotates, and the second one none.
+- Internal members of a library's classes stay refused in code with
+  `@Suppress("INVISIBLE_REFERENCE")`. JetBrains' compiler lets it use them.
+- In code with `@Suppress("INVISIBLE_REFERENCE")` a visible function comes before one
+  that only the annotation shows, but not everywhere. A private member still wins over
+  an extension, and a private function of another file over a library's. A hidden
+  `String?.f()` is called for a nullable receiver where `String.f()` is visible, which
+  JetBrains' compiler refuses as an unsafe call.
+- A private annotation class nested in a class of the program can be used as an
+  annotation outside it. One at the top level can't be used in other files.
+- A literal that rules out a generic function isn't seen when functions are compared.
+  `"".z(1, 'c')` for a `fun <T : Comparable<T>> String.z(a: T, b: T)` and a
+  `fun String.z(a: Any, b: Any)` is refused. JetBrains' compiler calls the second one.
 - `@Suppress` on a statement or an expression also hides what follows it on its
   last line: the second error in `@Suppress("DSL_SCOPE_VIOLATION") a(); a()`.
   Parameters and declarations without braces are the same. The syntax tree
@@ -470,6 +484,10 @@ that returns one. None has a fix planned yet.
 
 **Refused, but valid**
 
+- `java.lang.Throwable::getMessage` and `java.lang.Throwable("x").getMessage()`. For ours both
+  names stand for Kotlin's `Throwable`. `(e as java.lang.Throwable).getMessage()` works.
+- `override fun getMessage(): Int` for a Kotlin interface, in an exception below a Java class
+  whose `getMessage()` is final. Ours takes the two for one method.
 - Compose: a `try` around an object whose initializer declares a local `val m by D()` with
   a composable `getValue` and never reads `m`.
 - A contract's `callsInPlace(f, EXACTLY_ONCE)` with
@@ -493,15 +511,15 @@ that returns one. None has a fix planned yet.
   is one.
 - `D().u(1u, 2u)` for a Kotlin class that overrides a Java method with a boxed
   value class as parameter, `u(kotlin.UInt a, kotlin.UInt b)`: "ambiguous call".
-- `return` from a lambda through the `finally` of a value class's own
-  `inline fun`, called from another module.
+- `return` from a lambda of a `suspend inline fun` of a library's value class. Ours writes
+  no copy of such a member that others can inline.
+- `return` from a lambda that an inline member of a library's value class passes on to an
+  inline function, which passes it on again.
 - `::late.isInitialized` in an `init` block, for a `private lateinit var late` in a
   `companion { }` block of the class, with `-Xcompanion-blocks`: the compiler ends
   with an internal error.
 - Metro: a graph `G` in the default package beside a library's class `Impl`. Ours takes
   the generated `G.Impl` for it.
-- A lambda that returns from its caller, passed to a library's value class whose
-  `inline fun` calls it in a `try` with a `finally`.
 - An inline member of a library's value class whose object or lambda uses the
   member's lambda, if ours compiled the library: JetBrains' can't inline it.
 - In a library's `inline fun`, a `finally` block that passes its lambda on after

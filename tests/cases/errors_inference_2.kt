@@ -1,6 +1,5 @@
 // CASE: a call's type arguments only inapplicable candidates take
 // NAMES:
-// ONLY JETBRAINS: Main.kt:6:33: INVISIBLE_REFERENCE
 // OTHER COLUMNS: Main.kt:10:9 Main.kt:11:9 Main.kt:12:9 Main.kt:13:9
 @Suppress("INVISIBLE_MEMBER", "INVISIBLE_REFERENCE")
 fun <T> foo(x: @kotlin.internal.NoInfer T) {}

@@ -1,0 +1,196 @@
+namespace check
+
+// The checks of a call that need the types of its type variables, and run once these are inferred, see fixup.blood.
+
+/// Checks the receiver of an extension.
+fn check_receiver_later(kept: rt.Ptr<check.LateReceiver>, s: check.SystemPtr) needs { arena.Memory } {
+    let LateReceiver { recvParam, ts, best, c, f, x, targs, recvArg } = kept.get()
+    let receiver = best.get().get().callee.ext
+    let at = syntax.node(x.get().Fun).Pos()
+    let want = s.finalArg(recvParam)
+    let (view, is_capturable) = c.capturable(f, receiver, { parameter => takes_nothing(ts, best.get().get().callee.amap, parameter) })
+    if is_capturable { want = check.captured(view, recvParam, want) }
+    let reported = c.get().diagnostics.errs.len()
+    if check.errorArgRecv(receiver, f.get().Recv, f) {
+        c.report_receiver(at, f, receiver)
+        // K2 can't infer the type parameters in the type of the receiver from an error type, and reports each that is written at its type argument, the <Int> of _<Int>().
+        let parameters = f.get().TypeParams
+        let written = x.get().TypeArgs
+        for i in 0..written.len() {
+            let argument = written.at(i)
+            if i >= parameters.len() || argument.get().Underscore || argument.get().Padded { continue }
+            let p = parameters.at(i)
+            if f.get().Recv.Has({ part => part.kind == .TypeParam && part.Param() == p }) { c.report(argument.get().P, "CANNOT_INFER_PARAMETER_TYPE", "cannot infer type for type parameter '${p.get().Name.to_str()}'. Specify it explicitly.") }
+        }
+        return
+    }
+    // As in K2, an error type that a type argument gives, as in _<Unresolved>() on an Inv<Int>, is a mismatch. So is one that makes the candidate inapplicable, see `typeArgBounds`, as K2 checks the receiver first.
+    if x.get().TypeArgs.len() > 0 && (check.errorInvArg(receiver, want) || c.malformedTypeArg(x, targs.get()) && x.get().Args.any_match({ argument => !(syntax.node(argument) is .Lambda(_)) })) {
+        c.report_receiver(at, f, receiver)
+        return
+    }
+    if c.recvOutReported(x, best.get(), s) { return }
+    if c.contradictoryRecv(x, f, receiver) {
+        if recvArg { c.recvArgMismatch(x, f, receiver) }
+        return
+    }
+    if f.get().NoInferRecv && f.get().Recv.HasParams() {
+        // The mismatch of a @NoInfer receiver is the call's, 1.test2(""), see `noInferMismatch`.
+        c.assignable(receiver, want, syntax.StartPos(x.as_node()), arena.text("TYPE_MISMATCH"))
+    } else {
+        // A T? that is a Unit takes a Unit?: list?.add(x).ifNull { }.
+        c.recvAssignable(receiver, c.unitResult(f.get().Recv, want), at)
+        c.pclaRecvMismatch(x, receiver, want, reported)
+        c.openRecvMismatch(x, receiver, want, reported)
+        // K2 fixes the variables to the receiver first, so that the arguments that don't fit are wrong.
+        if c.is_receiver_reported(reported) && !check.delegateCall(x) && c.recvFirstMismatch(x, best.get(), ts) { c.set_errs(c.get().diagnostics.errs.erase(reported, reported + 1)) }
+        if recvArg && c.is_receiver_reported(reported) { c.recvArgMismatch(x, f, receiver) }
+    }
+    if c.get().diagnostics.errs.len() == reported { c.exactRecvMismatch(x, best.get(), ts, s) }
+}
+
+/// Whether an argument of type Nothing is passed for `parameter`, which fits a capture: a reference A<*>::foo passes one for the T of a fun <T> A<T>.foo(x: T).
+priv fn takes_nothing(arguments: arena.Row<types.Type>, mapping: arena.Row<i64>, parameter: i64) -> bool needs { arena.Memory } {
+    for i in 0..arguments.len() {
+        let t = arguments.at(i)
+        if t.kind == .Nothing && !t.is_nullable && (if mapping.is_nil() { i } else { mapping.at(i) }) == parameter { return true }
+    }
+    false
+}
+
+priv fn CheckerPtr.report_receiver(c: check.CheckerPtr, at: syntax.Pos, f: types.FunSymPtr, receiver: types.Type) needs { arena.Memory } {
+    c.report(at, "UNRESOLVED_REFERENCE_WRONG_RECEIVER", "candidate '${f.get().Name.to_str()}' is inapplicable because of a receiver type mismatch. Actual receiver type is '${c.shown(receiver)}'.")
+}
+
+/// Whether the first error after the first `reported` ones is that of a wrong receiver.
+priv fn CheckerPtr.is_receiver_reported(c: check.CheckerPtr, reported: i64) -> bool needs { arena.Memory } {
+    let errors = c.get().diagnostics.errs
+    errors.len() > reported && errors.at(reported).get().Name.is("UNRESOLVED_REFERENCE_WRONG_RECEIVER")
+}
+
+/// What was inferred for the type parameter `p` of the chosen function.
+priv fn inferred_argument(best: rt.Ptr<check.CandidatePtr>, s: check.SystemPtr, p: types.TypeParamSymPtr) -> types.Type needs { arena.Memory } { s.final(types.Subst_Apply(best.get().get().sub, types.ParamType(p))) }
+
+/// Warns of inferred type arguments outside of their bounds, at the name of the function, as K2 does.
+fn warn_inferred_bounds(x: syntax.CallPtr, f: types.FunSymPtr, c: check.CheckerPtr, best: rt.Ptr<check.CandidatePtr>, s: check.SystemPtr) needs { arena.Memory } {
+    let at = if syntax.node(x.get().Fun) is .Member(member) { member.get().exprBase.P } else { syntax.node(x.get().Fun).Pos() }
+    for p in f.get().TypeParams.view() { c.warnBoundViolated(at, p, inferred_argument(best, s, p)) }
+}
+
+/// Keeps the type arguments of a function whose contract names its type parameters.
+fn keep_contract_types(f: types.FunSymPtr, best: rt.Ptr<check.CandidatePtr>, x: syntax.CallPtr, s: check.SystemPtr) needs { arena.Memory } {
+    let kept: arena.Row<types.Type> = arena.Row<types.Type> {}
+    for p in f.get().TypeParams.view() { kept.push(inferred_argument(best, s, p)) }
+    x.set_ContractTypes(kept)
+}
+
+/// Reports type parameters that aren't reified and are passed for reified ones of a class. These are an error themselves, but the calls of the constructor are checked all the same, as those of an inline function.
+fn check_reified_class(best: rt.Ptr<check.CandidatePtr>, x: syntax.CallPtr, c: check.CheckerPtr, s: check.SystemPtr) needs { arena.Memory } {
+    let parameters = best.get().get().callee.tparams
+    let written = x.get().TypeArgs
+    for i in 0..parameters.len() {
+        let t = inferred_argument(best, s, parameters.at(i))
+        if !parameters.at(i).get().Reified || !t.IsParam() || t.Param().get().Reified { continue }
+        let at = if written.len() == parameters.len() { written.at(i).get().P } else { x.get().exprBase.P }
+        c.report(at, "TYPE_PARAMETER_AS_REIFIED", "cannot use '${t.Param().get().Name.to_str()}' as reified type parameter")
+    }
+}
+
+/// Notes what the warnings about inferred type arguments need.
+fn note_inferred_args(c: check.CheckerPtr, x: syntax.CallPtr, best: rt.Ptr<check.CandidatePtr>, f: types.FunSymPtr, want: types.Type, s: check.SystemPtr) needs { arena.Memory } {
+    let chosen = best.get().get()
+    let parameters = chosen.callee.tparams
+    c.notePlatformArgs(x.as_node(), parameters, chosen.sub, s)
+    // K2 doesn't warn of bounds without a common subtype if an argument didn't fit, as the call has lost its constraints then.
+    if chosen.failedArgs.len() == 0 { c.noteEmptyIntersection(x, parameters, chosen.sub, s) }
+    c.noteInferredBounds(x, parameters, parameters, chosen.sub, s)
+    c.dynamicTypeArgs(x, f, want, chosen.sub, s)
+}
+
+/// Makes the inferred Unit of a safe call that is an argument the Unit object or null.
+fn make_safe_unit(x: syntax.CallPtr, c: check.CheckerPtr, f: types.FunSymPtr, s: check.SystemPtr) needs { arena.Memory } { x.set_T(c.safeUnit(x.as_node(), c.unitResult(f.get().Ret, s.final(x.get().exprBase.T)))) }
+
+/// Checks the arguments against the types of the parameters, and notes the type of a vararg's array.
+fn check_args_later(kept: rt.Ptr<check.LateArgs>, s: check.SystemPtr) needs { arena.Memory } {
+    let late = kept.get()
+    // Which variables capture the projection of an argument: the T of cp(a: MutableList<T>, b: MutableList<T>) for a MutableList<out Number>. The capture of another argument is another type, see `secondCapture`.
+    let captures = arena.Table.new<types.TypeParamSymPtr, check.CaptureUsePtr>()
+    for i in 0..late.x.get().Args.len() { late.check_argument(s, i, captures) }
+    let c = late.c
+    for p in late.f.get().Params.view() {
+        if !p.get().Vararg { continue }
+        let t = s.final(types.Subst_ApplyIn(late.best.get().get().sub, p.get().Type))
+        let held = c.approxIntersections(t)
+        if !types.Type.same(held, t) {
+            // An array of A & B is one of their common supertype, unless the parameter's own class is an array of a closer one.
+            let own = types.Erase(p.get().Type)
+            if !c.subtype(types.VarargElem(held).NonNull(), types.VarargElem(own)) { held = own }
+        }
+        late.x.set_Vararg(held)
+    }
+}
+
+/// Checks one argument. `postponedLambda` checks lambdas.
+priv fn LateArgs.check_argument(late: LateArgs, s: check.SystemPtr, i: i64, captures: arena.Table<types.TypeParamSymPtr, check.CaptureUsePtr>) needs { arena.Memory } {
+    let LateArgs { x, params, lateSusps, c, best, f } = late
+    let argument = x.get().Args.at(i)
+    let p = params.at(i)
+    if syntax.node(argument) is .Lambda(_) { return }
+    if syntax.node(argument) is .Checked(converted) && !converted.get().SAM.is_nil() {
+        converted.set_T(s.final(p).NonNull())
+        return
+    }
+    let callee = check.CalleePtr { h: best.get().h }
+    if c.is_solved(best.get()) {
+        c.javaVariance(f, callee.param(i), argument, s.finalArg(p))
+        return
+    }
+    if lateSusps.get().get(i) {
+        x.get().Args.set(i, c.suspendConverted(argument, s.final(p)))
+        return
+    }
+    if syntax.node(argument) is .IntLit(literal) && !literal.Long() && check.fitsLit(literal, s.final(p)) { literal.set_T(s.final(p).NonNull()) }
+    let known = s.final(p)
+    argument = c.retypeArith(argument, known)
+    x.get().Args.set(i, argument)
+    if p.kind == .TypeVar && check.ownBranches(check.uncheck(argument)) { c.retypeLitValue(argument, known) }
+    let expected = s.finalArg(p)
+    // A variable that the Unit? of a safe call gave its type, which the Unit that it is written as stands for.
+    if expected.kind == .Unit && p.HasVars() && check.safeCallOf(argument) && syntax.node(argument).Type().is_nullable { return }
+    let want = check.captured(syntax.node(argument).Type(), p, expected)
+    let (other, itself, is_captured_twice) = check.secondCapture(syntax.node(argument).Type(), p, want, captures)
+    if is_captured_twice {
+        if !itself.is_nil() { c.report_uninferred_once(check.calleePos(x), itself) }
+        c.report(syntax.StartPos(argument), "ARGUMENT_TYPE_MISMATCH", "type mismatch: inferred type is ${c.shown(syntax.node(argument).Type())} but ${other.to_str()} was expected")
+        return
+    }
+    let literal = c.clArg(argument)
+    if !literal.is_nil() && c.clMismatch(literal, want) { return }
+    // That is the TYPE_MISMATCH of the call.
+    if s.get().inCaptMismatch && check.hasInArg(syntax.node(argument).Type()) && !c.subtype(syntax.node(argument).Type(), want) { return }
+    let reported = c.get().diagnostics.errs.len()
+    c.argAssignable(syntax.node(argument).Type(), want, x, callee, i)
+    if best.get().get().failedArgs.get(i) { c.report_failed_argument(argument, p, want, reported) }
+    c.javaVariance(f, callee.param(i), argument, s.finalArg(p))
+    // The type of an argument for an @Exact parameter must be the parameter's.
+    if callee.param(i).get().Exact && c.subtype(syntax.node(argument).Type(), want) && !c.subtype(want, syntax.node(argument).Type()) {
+        c.report(syntax.node(argument).Pos(), "ARGUMENT_TYPE_MISMATCH", "type mismatch: inferred type is ${c.shown(syntax.node(argument).Type())} but ${c.shown(want)} was expected")
+    }
+}
+
+priv fn CheckerPtr.report_uninferred_once(c: check.CheckerPtr, at: syntax.Pos, p: types.TypeParamSymPtr) needs { arena.Memory } {
+    let message = arena.Bytes.of("cannot infer type for type parameter '${p.get().Name.to_str()}'. Specify it explicitly.")
+    if c.get().diagnostics.errs.any_match({ error => error.get().Name.is("CANNOT_INFER_PARAMETER_TYPE") && error.get().Pos.Line == at.Line && error.get().Msg.eq(message) }) { return }
+    c.report(at, "CANNOT_INFER_PARAMETER_TYPE", "${message.to_str()}")
+}
+
+/// Reports an argument whose constraint didn't hold (see `argSub`) with the types that the failed system would have named, also if it fits the type that its variables have without it.
+priv fn CheckerPtr.report_failed_argument(c: check.CheckerPtr, argument: syntax.Node, p: types.Type, want: types.Type, reported: i64) needs { arena.Memory } {
+    let t = syntax.node(argument).Type()
+    let errors = c.get().diagnostics.errs
+    for error in errors.from(reported).view() {
+        if error.get().Name.is("ARGUMENT_TYPE_MISMATCH") { error.set_Msg(arena.Bytes.of("argument type mismatch: actual type is ${t.String().to_str()} but ${want.String().to_str()} was expected")) }
+    }
+    let at = syntax.StartPos(argument)
+    if errors.len() == reported && !errors.any_match({ error => syntax.Pos.same(error.get().Pos, at) }) { c.report(at, "ARGUMENT_TYPE_MISMATCH", "argument type mismatch: actual type is ${c.shown(t)} but ${c.shown(p)} was expected") }
+}

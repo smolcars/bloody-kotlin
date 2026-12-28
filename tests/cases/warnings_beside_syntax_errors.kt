@@ -11,7 +11,7 @@ fun g(): Int {
 }
 // CASE: statement lost
 // NAMES:
-// ONLY OURS: a.kt:1:23: warning: UNNECESSARY_SAFE_CALL
+// OTHER COLUMNS: a.kt:1:23
 // FILE: a.kt
 fun f(s: String) = s?.length
 // FILE: Main.kt
@@ -23,6 +23,7 @@ fun g(): Int {
 // CASE: declaration lost
 // NAMES:
 // ONLY JETBRAINS: Main.kt:3:12: RETURN_TYPE_MISMATCH
+// ONLY JETBRAINS: a.kt:1:21: warning: UNNECESSARY_SAFE_CALL
 // FILE: a.kt
 fun f(s: String) = s?.length
 // FILE: Main.kt

@@ -1,18 +1,26 @@
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from check_server import _JvmVerifier, peak_growth, program
+from check_server import _JvmVerifier, Server, program
 
 
 class ServerWorkload(unittest.TestCase):
-    def test_warm_growth_includes_interior_spike(self):
-        peaks = [900, 800, 700, 220, 210, 200, 221, 300, 205, 211, 212]
-        self.assertEqual(peak_growth([(0, 0, value) for value in peaks]), 80)
+    def test_a_server_that_ends_is_started_again(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fake = Path(directory) / "fake"
+            fake.write_text(f"#!{sys.executable}\nimport json, os\ninput()\n"
+                            "print(json.dumps(dict(code=0, out='', exit=True)))\n")
+            fake.chmod(0o700)
+            with Server(fake, directory) as server:
+                for _ in range(3):
+                    server.request([])
+            self.assertEqual((server.started, server.proc), (3, None))
 
     def test_program_uses_all_packages_and_files(self):
         with tempfile.TemporaryDirectory() as directory:

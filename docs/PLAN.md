@@ -315,7 +315,7 @@ the declarations, describes each one to the rules and reports what they return.
 
 ### The checks that follow control flow
 
-Another 43,300 lines of `check` follow control flow, compute constants and handle
+Another 48,700 lines of `check` follow control flow, compute constants and handle
 classes and names inside expressions. They are rewritten the same way, with one
 or more pull requests for each row.
 
@@ -336,8 +336,14 @@ or more pull requests for each row.
 | 13 | `expr`, `memberexpr` | 3,288 | yes |
 | 14 | `typecheck`: checks for a type, casts, smart casts | 1,585 | yes |
 | 15 | `operator`, `binary`: operators, ranges, elvis, compound assignments | 2,945 | yes |
+| 16 | In `lambda`: calls of function values, returns with a label | 1,082 | yes |
+| 17 | In `lambda`: what the last statement gives | 996 | yes |
+| 18 | In `lambda`: the lambda itself, its parameters, anonymous functions and references | 1,213 | yes |
+| 19 | In `lambda`: the check of the inputs, the body and the result type | 785 | yes |
+| 20 | In `lambda`: captures and function types | 252 | yes |
+| 21 | In `call`: calls without type parameters | 1,042 | yes |
 
-The other 102,700 lines resolve calls, types and expressions or belong to
+The other 97,300 lines resolve calls, types and expressions or belong to
 plugins. Calls and types are part of the new inference, step 2 above. The plugins
 move into packages of their own.
 
@@ -360,6 +366,9 @@ for the new one, but for builder inference (`pcla`, `builder_systems`,
 | 9 | the arguments and parameters in `call` | yes. The choice between overloads goes with the old inference |
 | 10 | `actualalias`, `explicitctx`, `warn_inferredbounds`, `unsupported_feature`, `assignable`, `litarith`, `warn_emptyinter`, `invoketower` | yes, but for `retypeArith`, `invokeTakes` and three functions on constraints, which the inference uses |
 | 11 | `java`, which held the calls of constructors, the search for extensions and the choice between a constructor and a function | yes |
+| 12 | the written type arguments and their bounds in `call` | yes |
+| 13 | `postponed`: the order of lambdas, their expected function types and calls in branches | yes |
+| 22 | `warn_paramname` | yes |
 
 ## Known gaps
 
@@ -444,6 +453,9 @@ that returns one. None has a fix planned yet.
 
 **Accepted, but refused by JetBrains'**
 
+- `j.foo(p = 1)` for a Java method `foo(int p)` that overrides Kotlin functions whose
+  parameter has other names. With `-Xexplicit-context-arguments`, also the name of a
+  context parameter that the overridden functions don't agree on.
 - A `when` on a value of a sealed type in the `else` branch of another `when` on
   the same value doesn't have to be exhaustive:
   `when (s) { A -> 1; else -> when (s) { A -> 2 } }`. A value that no branch takes
@@ -552,6 +564,11 @@ that returns one. None has a fix planned yet.
 
 **Different messages**
 
+- `d.foo(y = 1)` where the class names the parameter `x` and one of its supertypes `y`:
+  ours says that the name is ambiguous, and JetBrains' that there is no such parameter
+  and that a value is missing. Of two overloads, JetBrains' says that none applies.
+- Beside such errors ours also warns of the parameter names that supertypes don't agree
+  on, and JetBrains' only prints the errors.
 - `@N(x = 1, 2)` for a Java annotation `N`: ours says that named and positional
   arguments can't be mixed, and JetBrains' that Java annotations take only named
   ones. For `@N(value = "b", 1)`, ours says both.
@@ -741,6 +758,8 @@ that returns one. None has a fix planned yet.
 
 **Another column in a message**
 
+- An argument whose name doesn't exist, is ambiguous or isn't allowed is reported at its
+  value, where JetBrains' has the name.
 - An annotation that doesn't exist is reported at its `@`, where JetBrains' has
   the start of its name.
 - An unresolved name after `::` is reported at the `::`, where JetBrains' has the

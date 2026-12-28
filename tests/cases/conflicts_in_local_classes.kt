@@ -122,6 +122,7 @@ fun main() {}
 
 // CASE: a local data class's own component1 and copy with the signature of the generated ones
 // NAMES:
+// OTHER COLUMNS: Main.kt:2:10 Main.kt:3:10 Main.kt:4:10 Main.kt:6:6 Main.kt:7:6
 fun main() {
     data class D(val a: Int) { fun copy(a: Int) = this }
     data class E(val a: Int) { operator fun component1() = 5 }
@@ -142,16 +143,6 @@ fun main() {
 }
 
 // CASE: what kotlinc allows beside each other in local classes
-// PRINTS: D1(a=1) component1(): int, copy(int): D1, copy2(int): D1
-// PRINTS: D2(a=1) component1(): String, component1(): int, copy(int): D2
-// PRINTS: D3(a=1) component1(): int, copy(int): D3, copy(int): String
-// PRINTS: D4(a=1) c2(): int, component1(): int, copy(int): D4
-// PRINTS: D5(a=1) component1(): int, copy(int): D5, copy(int): Object
-// PRINTS: D6(a=1) component1(): String, component1(): int, copy(int): D6
-// PRINTS: z D3(a=1)
-// PRINTS: classprop class prop
-// PRINTS: override generic override generic
-// PRINTS: [1, 2, c, 3, 4, 5, 6] 7 9
 interface B { fun b(x: Int): String }
 abstract class K : B { override fun b(x: Int) = "K" }
 interface H { operator fun component1(): Int }

@@ -388,6 +388,8 @@ class Cases(unittest.TestCase):
                         self.assertIn("the JVM refuses a class\nUnused: java.lang.VerifyError", problem)
             broken = "none"
             self.assertEqual(compare_cases.check(case, Path("kc"), False, runtime=runtime), [])
+            with patch.object(compare_cases, "run", return_value=(-9, "")):
+                self.assertEqual(compare_cases.refusals(Path(tmp) / "killed", ""), "java exited with -9")
 
     def test_kc_pool_reuses_server_recycles_on_exit_and_fails_loudly_on_crash(self):
         if os.name != "posix":

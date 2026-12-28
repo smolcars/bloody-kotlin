@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run the test programs with a build of our compiler and record everything that it writes.
 
-The programs are tests/cases, those of compare_programs.py and compare_generated.py, and JetBrains' two suites. Each suite
+The programs are tests/cases, those of `proof compare-programs` and `proof compare-generated`, and JetBrains' two suites. Each suite
 passes or fails as it does without a record. The record in FOLDER has the exit code, the messages and
 the class files of every compile. Compare two of them with `proof compare-records`.
 
@@ -36,8 +36,8 @@ JOBS = int(os.environ.get("BLOODY_KOTLIN_JOBS", 4))
 def format_key(commit):
     """Names, together with the compiler's sources, the programs of a commit's tests and everything in this checkout that decides how they run and are recorded."""
     h = hashlib.sha256()
-    files = [TOOLS / name for name in ("record_outputs.py", *(f"proof/{name}.blood" for name in ("case_files", "compare_cases", "compare_programs", "compilers", "program_shapes", "programs", "server")),
-                                       "compare_cases.py", "compare_generated.py", "compare_kotlin.py", "kotlin_suites.py",
+    files = [TOOLS / name for name in ("record_outputs.py", *(f"proof/{name}.blood" for name in ("case_files", "compare_cases", "compare_generated", "compare_programs", "compilers", "dice", "generated", "program_shapes", "programs", "server")),
+                                       "compare_cases.py", "compare_kotlin.py", "kotlin_suites.py",
                                        "kotlin_tests.py", "compare_outputs.py",
                                        "CaseWorker.java", "inputs.tsv")]
     for file in files:
@@ -183,8 +183,7 @@ def stand_in(binary, folder, suite, tmp, *args):
 def run_tool(suite, proxy, env):
     """Run one of our comparisons. Return whether it passed."""
     end = ""
-    tool = [sys.executable, TOOLS / "compare_generated.py"] if suite == "generated" else ["proof", f"compare-{suite}"]
-    command = [*tool, "--compiler", proxy, "--jobs", str(JOBS)]
+    command = ["proof", f"compare-{suite}", "--compiler", proxy, "--jobs", str(JOBS)]
     with subprocess.Popen(command, cwd=ROOT, env=env, stdout=subprocess.PIPE, text=True) as tool:
         for line in tool.stdout:
             end = line.rstrip("\n")

@@ -65,12 +65,279 @@ priv fn ClassTablePtr.descriptor_type(t: check.ClassTablePtr, s: jvm.Signature, 
 priv fn parameters_of(s: jvm.Signature, is_vararg: bool) -> Option<Vec<arena.Id<jvm.SignatureType>>> {
     let parts = s.parts.clone()
     if is_vararg {
-        let .Some(.Array(element)) = parts.last_opt() is .Some(last) then { last.of(s.types) } else { return .None }
+        if parts.is_empty() { return .None }
+        let .Array(element) = parts[parts.len() - 1].of(s.types) else { return .None }
         parts[parts.len() - 1] = element
     }
-    .Some(parts)
+    .Some(move parts)
 }
 
 priv fn parameter(typ: types.Type) -> types.VarSymPtr needs { rt.Go } {
     types.VarSymPtr.new_(types.VarSym { Name: rt.text("p"), Type: typ, Kind: types.Param })
+}
+
+/// Gives a method its parameters and its result by its descriptor, and says whether Kotlin can have all these types.
+pub fn ClassTablePtr.read_descriptor(t: check.ClassTablePtr, method: types.FunSymPtr, s: jvm.Signature, is_vararg: bool, in_class_file: bool) -> bool needs { rt.Go } {
+    let all_ok = true
+    let parameters = parameters_of(s, is_vararg) ?? s.parts.clone()
+    for part in parameters {
+        let (typ, ok) = t.descriptor_type(s, part, in_class_file)
+        all_ok = all_ok && ok
+        method.set_Params(method.Params().push(parameter(typ)))
+    }
+    let .Some(part) = s.result else { return false }
+    let (result, ok) = t.descriptor_type(s, part, in_class_file)
+    method.set_Ret(result)
+    all_ok && ok
+}
+
+/// Gives a method its type parameters, and the types in its generic signature if Kotlin can have them, which it says.
+pub fn ClassTablePtr.read_method_signature(t: check.ClassTablePtr, method: types.FunSymPtr, member: library.JavaMember, details: library.MemberDetails, class: types.ClassSymPtr, marked: bool) -> bool needs { rt.Go } {
+    let .Some(s) = jvm.Signature.of(member.signature.view()) else { return false }
+    let parameters = parameters_of(s, member.has(library.VARARGS)) ?? s.parts.clone()
+    let r = SignatureReader { table: t, signature: move s, marked: marked }
+    if !method.Static() { r.known = class.TypeParams().view().to_vec() }
+    if t.javaSource(class) { r.source = class }
+    let owner = rt.Iface { t: typeid.T_types_FunSymPtr, d: method.h.to_u64() }
+    method.set_TypeParams(rt.slice_of<types.TypeParamSymPtr>(r.type_parameters(owner, details.bounds, details.type_nulls, false)))
+    let read = [parameter(r.typ(part)) for part in parameters]
+    let result = r.typ(r.signature.result ?? { return false })
+    if !r.ok || read.len().to_i64() != method.Params().len() { return false }
+    method.set_Params(rt.slice_of<types.VarSymPtr>(read))
+    method.set_Ret(result)
+    true
+}
+
+/// The type of a field by its signature, which can name type parameters of its class.
+pub fn ClassTablePtr.read_field_signature(t: check.ClassTablePtr, signature: [u8], known: rt.Slice<types.TypeParamSymPtr>, marked: bool) -> (types.Type, bool) needs { rt.Go } {
+    let .Some(s) = jvm.Signature.of(signature) else { return (types.InvalidType.get_(), false) }
+    let part = s.parts[0]
+    let r = SignatureReader { table: t, signature: move s, known: known.view().to_vec(), marked: marked }
+    let typ = r.typ(part)
+    (typ, r.ok)
+}
+
+/// Gives a class the type parameters and the supertypes in its generic signature. An inner class also has the type
+/// parameters of the class around it, after its own. In null-marked code a bound without an annotation isn't null.
+pub fn ClassTablePtr.read_class_signature(t: check.ClassTablePtr, symbol: types.ClassSymPtr, class: library.JavaClass, outer: rt.Slice<types.TypeParamSymPtr>, marked: bool) needs { rt.Go } {
+    if class.signature.is_empty() {
+        symbol.set_TypeParams(outer)
+        symbol.set_OuterParams(outer.len())
+        return
+    }
+    // Without a readable signature it keeps the supertypes without type arguments.
+    let .Some(s) = jvm.Signature.of(class.signature.view()) else { return }
+    let parts = s.parts.clone()
+    let r = SignatureReader { table: t, signature: move s, known: outer.view().to_vec(), marked: marked }
+    let owner = rt.Iface { t: typeid.T_types_ClassSymPtr, d: symbol.h.to_u64() }
+    let own = r.type_parameters(owner, class.bounds, class.type_nulls, true)
+    let (supers, for_warnings): (Vec<types.Type>, Vec<types.Type>) = ([], [])
+    for i in 0..parts.len() {
+        let typ = r.typ(parts[i])
+        if typ.K != types.Class { continue }
+        let warned = typ
+        if t.tableShared().javaTypes() {
+            let place: library.Place = if i == 0 { .Super } else { .Interface((i - 1).to_u16()) }
+            typ = with_type_use(typ, t.library().type_use_of_super(class.type_nulls, place, marked))
+            warned = with_type_use(typ, library.super_for_warnings(class.type_nulls, place))
+        }
+        supers.push(typ.NonNull())
+        for_warnings.push(warned.NonNull())
+    }
+    if !r.ok { return }
+    // Kotlin's is Comparable<in T>.
+    if symbol.Name().is("java/lang/Comparable") && own.len() == 1 { own[0].set_Var(types.In) }
+    symbol.set_TypeParams(rt.slice_of<types.TypeParamSymPtr>(own).push_all(outer))
+    symbol.set_OuterParams(outer.len())
+    symbol.set_Supers(rt.slice_of<types.Type>(supers))
+    let differs = false
+    for i in 0..supers.len() { differs = differs || !types.Type.same(supers[i], for_warnings[i]) }
+    if differs { symbol.set_WarnSupers(rt.slice_of<types.Type>(for_warnings)) }
+}
+
+fn SignatureReader.typ(mut r: SignatureReader, id: arena.Id<jvm.SignatureType>) -> types.Type needs { rt.Go } {
+    match id.of(r.signature.types) {
+        .Primitive(letter) => types.Type { K: types.DescKind(letter) }
+        .Variable(name) => r.variable(name)
+        .Array(element) => {
+            let of = r.typ(element)
+            if r.ok { types.ArrayOf(of).Platform() } else { types.InvalidType.get_() }
+        }
+        .Class(names) => r.class(names)
+    }
+}
+
+priv fn SignatureReader.variable(mut r: SignatureReader, span: jvm.Span) -> types.Type needs { rt.Go } {
+    let written = r.signature.name(span)
+    // The reader of Java sources names the class of a variable whose name alone means another one: `T.p/G`.
+    let dot = std.bytes.find_byte_opt(written, '.')
+    let name = if dot is .Some(at) { written[..at] } else { written }
+    for known in r.known {
+        if known.Name().raw() == name && (dot is .None || is_owned_by(known, written[name.len() + 1..])) { return java_parameter_type(known) }
+    }
+    if r.source.is_nil() {
+        // One of a class around it.
+        r.ok = false
+        return types.InvalidType.get_()
+    }
+    for (other, stranger) in r.strangers {
+        if r.signature.name(other) == written { return types.ParamType(stranger).Platform() }
+    }
+    let stranger = types.TypeParamSymPtr.new_(types.TypeParamSym {
+        Name: rt.Str.copy_bytes(name), Owner: rt.Iface { t: typeid.T_types_ClassSymPtr, d: r.source.h.to_u64() },
+    })
+    r.strangers.push((span, stranger))
+    types.ParamType(stranger).Platform()
+}
+
+priv fn is_owned_by(parameter: types.TypeParamSymPtr, class: [u8]) -> bool needs { rt.Go } {
+    let owner = parameter.Owner()
+    owner.t == typeid.T_types_ClassSymPtr && (types.ClassSymPtr { h: owner.d.to_u32() }).Name().raw() == class
+}
+
+/// The type of a use of a type parameter: a platform type, unless an annotation makes its bound not null.
+priv fn java_parameter_type(parameter: types.TypeParamSymPtr) -> types.Type needs { rt.Go } {
+    let typ = types.ParamType(parameter)
+    if parameter.JavaNotNull() && !parameter.JavaMarked() { typ } else { typ.Platform() }
+}
+
+priv fn SignatureReader.class(mut r: SignatureReader, names: arena.List<jvm.NamedClass>) -> types.Type needs { rt.Go } {
+    let name: Vec<u8> = []
+    // The type arguments of an inner class come before those of the class around it, like its type parameters.
+    let arguments: Vec<types.Arg> = []
+    for i in 0..names.len {
+        let part = names.at(r.signature.classes, i)
+        if i > 0 { name.push('$') }
+        name.append_copy(r.signature.name(part.name))
+        let own: Vec<types.Arg> = []
+        for j in 0..part.arguments.len { own.push(r.argument(part.arguments.at(r.signature.arguments, j))) }
+        own.append_copy(arguments)
+        arguments = own
+    }
+    let java_types = r.table.tableShared().javaTypes()
+    if names.len > 1 && !java_types { r.ok = false }
+    if !r.ok { return types.InvalidType.get_() }
+    if java_types && !r.in_bound && !r.marked { r.table.make_stars_flexible(name, mut arguments) }
+    if mapped_type(name) is .Some(known) { return known }
+    let class = r.table.class(rt.Str.copy_bytes(name))
+    if class.is_nil() { return types.InvalidType.get_() }
+    if name == b"java/lang/Iterable" || name == b"java/util/Iterator" {
+        // Iterable<? super T> would be Kotlin's Iterable<in T>, whose own type parameter is `out`.
+        for i in 0..arguments.len() { if arguments[i].V == types.In { arguments[i] = types.Arg { V: types.Star } } }
+    }
+    types.GenericType(class, rt.slice_of<types.Arg>(arguments)).Platform()
+}
+
+priv fn SignatureReader.argument(mut r: SignatureReader, argument: jvm.TypeArgument) -> types.Arg needs { rt.Go } {
+    match argument {
+        .Any => types.Arg { V: types.Star }
+        .Exact(id) => types.Arg { T: r.typ(id) }
+        .Extends(id) => types.Arg { V: types.Out, T: r.typ(id) }
+        .Super(id) => types.Arg { V: types.In, T: r.typ(id) }
+    }
+}
+
+/// Makes a `?` for a type parameter `out` its first bound, `C<out B!>`, if the annotations on that say so, as K2 does
+/// (FORCE_FLEXIBILITY). It's `out Any!` if a bound names a type parameter. So a call's variable for a `C<?>` is bounded.
+priv fn ClassTablePtr.make_stars_flexible(t: check.ClassTablePtr, name: [u8], mut arguments: Vec<types.Arg>) needs { rt.Go } {
+    if t.cp().is_nil() || !arguments.any({ a => a.V == types.Star }) { return }
+    let class = (t.cp().class(name) ?? { return }).get()
+    // K2 does it at the level warn too, though the annotations don't make the types of the bounds then.
+    let settings = t.tableShared().nullness()
+    if settings.jspecify == .Ignore { class = class.under(settings) }
+    if class.kotlin is .Some(_) || class.bounds.len() == 0 { return }
+    let .Some(s) = jvm.Signature.of(class.signature.view()) else { return }
+    let parameters = s.type_parameters.clone()
+    let r = SignatureReader { table: t, signature: move s, in_bound: true }
+    for i in 0..parameters.len() {
+        if i >= arguments.len() || arguments[i].V != types.Star || i >= class.bounds.len() || !library.makes_stars_flexible(class.bounds.at(i).view()) { continue }
+        let bound = types.AnyType.get_()
+        for j in 0..parameters[i].bounds.len {
+            r.ok = true
+            let read = r.typ(parameters[i].bounds.at(r.signature.bounds, j).bound)
+            if !r.ok || read.K == types.Invalid {
+                bound = types.AnyType.get_()
+                break
+            }
+            if j == 0 { bound = read.NonNull() }
+        }
+        arguments[i] = types.Arg { V: types.Out, T: bound.Platform() }
+    }
+}
+
+/// The type parameters that the signature declares. `annotations` has those on the top of the bounds of each.
+priv fn SignatureReader.type_parameters(mut r: SignatureReader, owner: rt.Iface, annotations: arena.Row<library.Names>, nulls: arena.Row<library.TypeNull>, of_class: bool) -> Vec<types.TypeParamSymPtr> needs { rt.Go } {
+    let declared = r.signature.type_parameters.clone()
+    if declared.is_empty() { return [] }
+    // All exist before the bounds are read, because a bound can name each: `E extends Enum<E>`.
+    let own: Vec<types.TypeParamSymPtr> = []
+    let is_library = !is_of_source(owner)
+    for i in 0..declared.len() {
+        own.push(types.TypeParamSymPtr.new_(types.TypeParamSym {
+            Name: rt.Str.copy_bytes(r.signature.name(declared[i].name)), Index: i.to_i64(), Owner: owner, Library: is_library,
+        }))
+    }
+    let known = own.clone()
+    known.append_copy(r.known)
+    r.known = known
+    let java_types = r.table.tableShared().javaTypes()
+    let marked = r.marked && java_types
+    for i in 0..own.len() {
+        let parameter = own[i]
+        let bounds = declared[i].bounds
+        for j in 0..bounds.len {
+            let bound = bounds.at(r.signature.bounds, j)
+            let typ = r.typ(bound.bound)
+            if java_types {
+                let number = i.to_u16()
+                let place: library.Place = if of_class { .ClassBound { parameter: number, bound: bound.number } } else { .MethodBound { parameter: number, bound: bound.number } }
+                typ = with_type_use(typ, library.type_use_of_bound(nulls, place, marked))
+            }
+            // Object is no bound in Kotlin.
+            if typ.K != types.Any && typ.K != types.Invalid { parameter.set_Bounds(parameter.Bounds().push(typ)) }
+        }
+        if !java_types { continue }
+        let on_bounds = if i < annotations.len() { annotations.at(i) } else { library.Names {} }
+        for j in 0i64..parameter.Bounds().len() { parameter.Bounds().set(j, with_mutability(parameter.Bounds().at(j), on_bounds.view())) }
+        let says = library.nullity_of(on_bounds.view())
+        if marked { mark_parameter(parameter, says) } else if bounds.len == 1 && !on_bounds.is_empty() { annotate_parameter(parameter, says) }
+    }
+    own
+}
+
+/// In null-marked code `T` and `T extends @NonNull Object` are `T : Any`, and `T extends @Nullable Object` is `T : Any?`,
+/// whose uses are still as its argument, not platform types.
+priv fn mark_parameter(parameter: types.TypeParamSymPtr, says: library.Nullity) needs { rt.Go } {
+    match says {
+        .Unspecified => ()
+        .Nullable => {
+            if parameter.Bounds().len() == 0 { parameter.set_JavaNullableBound(true) }
+            for j in 0i64..parameter.Bounds().len() { parameter.Bounds().set(j, parameter.Bounds().at(j).Nullable()) }
+        }
+        _ => {
+            parameter.set_JavaNotNull(true)
+            parameter.set_JavaMarked(says != .NotNull)
+            if parameter.Bounds().len() == 0 { parameter.set_Bounds(rt.slice_of<types.Type>([types.AnyType.get_()])) }
+        }
+    }
+}
+
+/// Elsewhere `T extends @NotNull Object` is `T : Any`. Of several bounds, K2 doesn't treat one that isn't null alike for
+/// every argument.
+priv fn annotate_parameter(parameter: types.TypeParamSymPtr, says: library.Nullity) needs { rt.Go } {
+    let bounds = parameter.Bounds()
+    if bounds.len() == 0 { parameter.set_JavaNullableBound(says == .Nullable) }
+    if says != .NotNull || bounds.len() > 0 && bounds.at(0).K == types.TypeParam { return }
+    parameter.set_JavaNotNull(true)
+    if bounds.len() == 0 {
+        parameter.set_Bounds(rt.slice_of<types.Type>([types.AnyType.get_()]))
+    } else {
+        bounds.set(0, bounds.at(0).NonNull())
+    }
+}
+
+/// Whether a type parameter's owner is a class of a check's own sources or a method of one. The library lives longer.
+priv fn is_of_source(owner: rt.Iface) -> bool needs { rt.Go } {
+    let class = if owner.t == typeid.T_types_FunSymPtr { (types.FunSymPtr { h: owner.d.to_u32() }).Owner() } else { types.ClassSymPtr { h: owner.d.to_u32() } }
+    !class.is_nil() && class.Source()
 }

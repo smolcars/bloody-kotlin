@@ -17,7 +17,7 @@ public class J {
 // FILE: Main.kt
 class Hidden(val s: String)
 fun use(s: String?) {
-    J.text().length
+    J.take(J.text())
     J.take(s)
     println(Hidden(J.text()).s)
 }

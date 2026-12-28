@@ -18,6 +18,9 @@ class K : Java(), GenericOverAbstract<Double>
 class L : Java(), BoxOverGeneric
 class M : JavaBox(), PlainBesideGeneric
 class N : Nullable(), PlainBesideGeneric
+class O : JavaBox(), Low
+class P : JavaBox(), LowWithBody
+class Q : JavaGeneric<Double>(), LowOverBox
 fun <T> call(g: Generic<T>, v: T) = g.setX(v)
 fun main() {
     Use.box(A()); Use.box(B()); call(C(), 1.0); call(D(), 1.0); Use.plain(E()); Use.plain(F())
@@ -27,6 +30,7 @@ fun main() {
     Use.box(H()); Use.abstractBox(I()); Use.abstractBox(J()); I().setX(6.0)
     Use.of(K(), 5.0); Use.of(L(), 5.0)
     Use.of(M(), 7.0); Use.beside(M()); Use.of(N(), 7.0); Use.beside(N())
+    Use.of(O(), 9.0); Use.of(P(), 9.0); Use.abstractBox(Q())
 }
 // FILE: lib/l/Java.java
 package l;
@@ -61,9 +65,24 @@ public interface BoxOverGeneric extends Of<Double> { @Override default void setX
 // FILE: lib/l/PlainBesideGeneric.java
 package l;
 public interface PlainBesideGeneric extends Of<Double> { default void setX(double v) { System.out.println("PlainBesideGeneric " + v); } }
+// FILE: lib/l/JavaGeneric.java
+package l;
+public class JavaGeneric<T> { public void setX(T v) { System.out.println("JavaGeneric " + v); } }
+// FILE: lib/l/Low.java
+package l;
+public interface Low extends k.Mid { @Override default void setX(double v) { System.out.println("Low " + v); } }
+// FILE: lib/l/LowWithBody.java
+package l;
+public interface LowWithBody extends k.MidWithBody { @Override default void setX(double v) { System.out.println("LowWithBody " + v); } }
+// FILE: lib/l/LowOverBox.java
+package l;
+public interface LowOverBox extends k.MidOverBox { @Override default void setX(double v) { System.out.println("LowOverBox " + v); } }
 // FILE: lib/l/Use.java
 package l;
 public class Use { public static void box(Box b) { b.setX(3.0); } public static void abstractBox(AbstractBox b) { b.setX(5.0); } public static <T> void of(Of<T> o, T v) { o.setX(v); } public static void beside(PlainBesideGeneric p) { p.setX(8.0); } public static void plain(Plain p) { p.setX(4.0); } }
 // FILE: lib/Lib.kt
-package lib
-class Lib
+package k
+import l.*
+interface Mid : Of<Double> { override fun setX(v: Double) }
+interface MidWithBody : Of<Double> { override fun setX(v: Double) { println("MidWithBody $v") } }
+interface MidOverBox : AbstractBox { override fun setX(v: Double) }

@@ -342,11 +342,12 @@ for the new one.
 | 1 | `csr`, `refshape`, `refgiveway`, `plugin` | yes |
 | 2 | `toplevel`, `typedqual`, with the rest of `imports` and `starimports` | yes |
 | 3 | `warn_staticlhs`, `warn_lhsargs` | yes |
-| 4 | `intersect`, `warn_emptyinter` | yes, but for what the inference uses |
+| 4 | `intersect` | yes, but for what the inference uses |
 | 5 | `delegatewant`, `resolvemisc` | yes |
 | 6 | `argmap`, `errorrecv`, `samecapt` | yes |
 | 7 | `pipeline`, `bodies`, `api`; `readiness` goes with the old inference | yes |
 | 8 | `branches` | yes, but for what the inference uses |
+| 10 | `actualalias`, `explicitctx`, `warn_inferredbounds`, `unsupported_feature`, `assignable`, `litarith`, `warn_emptyinter`, `invoketower` | yes, but for `retypeArith`, `invokeTakes` and three functions on constraints, which the inference uses |
 
 ## Known gaps
 

@@ -50,7 +50,7 @@ types. The old code in [compiler/check](../compiler/check) decides the rest.
   most. A variable is solved once, outside any trial. Assertions check this.
 
 Types live in one arena and equal types have equal IDs. Nothing is on the
-`rt.Go` heap.
+heap of `rt`.
 
 ## Which K2 file each part follows
 

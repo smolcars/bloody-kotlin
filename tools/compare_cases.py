@@ -21,6 +21,7 @@ start with values on the stack. Header lines, which may be anywhere, say
   // NAMES: options           the same, but of the messages only the names, the places and their order are compared
   // ONLY OURS: message       with NAMES, a message as `Main.kt:1:2: warning: NAME` that ours has and JetBrains' doesn't
   // ONLY JETBRAINS: message  the other way round
+  // OTHER ORDER: reason      with NAMES, why ours are in another order, for now
   // OPTIONS: options         Main is compiled with these options. $METRO starts the name of one of Metro's
   // LIBRARY OPTIONS: options and the library with these
   // LIBRARY PLUGIN: name     only the library is compiled with this plugin
@@ -63,7 +64,7 @@ PLUGINS = {"serialization": ("KC_SERIALIZATION_CP", "kotlinx-serialization-compi
            "compose": ("KC_COMPOSE_CP", "compose-compiler-plugin.jar"),
            "metro": ("KC_METRO_CP", None),
            "parcelize": (None, "parcelize-compiler.jar")}
-HEADERS = ("PLUGIN", "MESSAGES", "NAMES", "OPTIONS", "LIBRARY", "LIBRARY OPTIONS", "LIBRARY PLUGIN", "WITH", "JAVA", "OTHER LINES")
+HEADERS = ("PLUGIN", "MESSAGES", "NAMES", "OPTIONS", "LIBRARY", "LIBRARY OPTIONS", "LIBRARY PLUGIN", "WITH", "JAVA", "OTHER LINES", "OTHER ORDER")
 SEVERAL = ("REJECT", "UNSUPPORTED", "PRINTS")
 ONLY = ("ONLY OURS", "ONLY JETBRAINS")
 BUG = "KNOWN BUG"
@@ -971,7 +972,7 @@ def check(case, text, binary, ours_only, runtime=None):
                 problems.append(f"{label}: {'compiled' if compiled else 'did not compile'}, unlike {JETBRAINS}\n{text}")
             elif not ours_only and (ours := sorted(found) if "NAMES" in options else found) != reference:
                 problems.append("\n".join([f"{label}: the messages differ", *difflib.unified_diff(reference, ours, JETBRAINS, OURS, lineterm="", n=0)]))
-            elif not ours_only and "NAMES" in options and places(found, printed) != places(printed, found):
+            elif not ours_only and "NAMES" in options and (places(found, printed) == places(printed, found)) == ("OTHER ORDER" in options):
                 problems.append(f"{label}: the order is {places(found, printed)}, {JETBRAINS}' is {places(printed, found)}")
         elif not compiled:
             problems.append(f"{label}: did not compile\n{text}")

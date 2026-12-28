@@ -1,158 +1,136 @@
 namespace check
 
-/// Copy a parsed tree that has not been checked yet. Nodes that point to
-/// each other do so in the copy. With `embedded`, keep the position and
-/// type that every expression embeds.
-@overflow(wrap)
-priv fn copy_tree(to: inspect.Value, from: inspect.Value, seen: rt.Map<u64, inspect.Value>, embedded: bool) needs { rt.Go } {
-    match from.kind() {
-        .Pointer => {
-            if from.is_nil() { return }
-            // Parsing leaves symbols nil, so any symbol here is shared.
-            if !syntax.is_tree_type(from.typ.elem()) {
-                to.set(from)
-                return
-            }
-            let (known, found) = seen.get2(from.pointer())
-            if found {
-                to.set(known)
-                return
-            }
-            let node = inspect.zero(from.typ.elem())
-            seen.set(from.pointer(), node.reference())
-            copy_tree(node, from.elem(), seen, embedded)
-            to.set(node.reference())
-        }
-        .Interface => {
-            if from.is_nil() { return }
-            let node = inspect.zero(from.elem().typ)
-            copy_tree(node, from.elem(), seen, embedded)
-            to.set(node)
-        }
-        .Slice => {
-            if from.is_nil() { return }
-            let items = inspect.make_slice(from.typ, from.len())
-            for i in 0i64..from.len() { copy_tree(items.index(i), from.index(i), seen, embedded) }
-            to.set(items)
-        }
-        .Map => {
-            if from.is_nil() { return }
-            let table = inspect.make_map(from.typ, from.len())
-            let entries = from.entries()
-            while entries.next() is .Some(entry) {
-                let value = inspect.zero(from.typ.elem())
-                copy_tree(value, entry.value, seen, embedded)
-                table.set_entry(entry.key, value)
-            }
-            to.set(table)
-        }
-        .Struct => {
-            if !syntax.is_tree_type(from.typ) {
-                to.set(from)
-                return
-            }
-            let fields = from.typ.fields()
-            for i in 0i64..fields.len() {
-                let field = to.field(i)
-                if field.can_change() || (embedded && fields.at(i).embedded && field.kind() is .Struct) {
-                    copy_tree(field, from.field(i), seen, embedded)
+/// Copies parsed trees that have not been checked yet. Nodes that point to each other do so in the copy.
+@derive(Copy)
+pub struct Copier {
+    /// What the records became, by where they were.
+    copies: rt.Map<u32, (syntax.RecordKind, u32)>,
+    /// Whether expressions keep their positions and types.
+    is_exact: bool,
+}
+
+priv fn Copier.new(is_exact: bool) -> Copier needs { rt.Go } {
+    Copier { copies: rt.Map.make<u32, (syntax.RecordKind, u32)>(0), is_exact: is_exact }
+}
+
+priv fn Copier.node(c: Copier, n: syntax.Node) -> syntax.Node needs { rt.Go } {
+    if n.is_nil() { n } else { n.moved(c.record(syntax.record_kind(n), n.handle())) }
+}
+
+priv fn Copier.record(c: Copier, kind: syntax.RecordKind, h: u32) -> u32 needs { rt.Go } {
+    if h == 0 { return 0 }
+    let (known, found) = c.copies.get2(h)
+    if found { return known.1 }
+    let copy = rt.alloc(kind.size())
+    rt.copy_mem(rt.addr(copy), rt.addr(h), kind.size())
+    c.copies.set(h, (kind, copy))
+    if kind == .Call { (syntax.CallPtr { h: copy }).set_trailing(false) }
+    c.parts(kind, rt.addr(copy))
+    copy
+}
+
+/// Copies a record that is stored in another one. A closure can't call `parts` from inside it (see docs/RUNTIME.md).
+priv fn Copier.inline(c: Copier, kind: syntax.RecordKind, at: u64) needs { rt.Go } {
+    if kind == .ExprBase && !c.is_exact { rt.store<syntax.ExprBase>(at, syntax.ExprBase {}) } else { c.parts(kind, at) }
+}
+
+/// Replaces the parts of a copied record by copies.
+priv fn Copier.parts(c: Copier, kind: syntax.RecordKind, at: u64) needs { rt.Go } {
+    syntax.parts(kind, at, { part =>
+        match part {
+            .Node(slot) | .Loop(slot) => slot.set(c.node(slot.get()))
+            .Record(kind, slot) | .Around(kind, slot) => slot.set(c.record(kind, slot.get()))
+            .Inline(kind, at) => c.inline(kind, at)
+            .List(at, size) => copy_list(at, size)
+            .Serializers(slot) => {
+                let from = slot.get()
+                if !from.is_nil() {
+                    let to = rt.Map.make<rt.Str, syntax.Node>(from.len())
+                    let i = from.first()
+                    while i >= 0 {
+                        to.set(from.key_at(i), c.node(from.value_at(i)))
+                        i = from.next(i)
+                    }
+                    slot.set(to)
                 }
             }
+            .Elements(slot) => {
+                let from = slot.get()
+                if !from.is_nil() {
+                    let to = rt.Map.make<types.ClassSymPtr, rt.Slice<types.VarSymPtr>>(from.len())
+                    let i = from.first()
+                    while i >= 0 {
+                        to.set(from.key_at(i), from.value_at(i).duplicate())
+                        i = from.next(i)
+                    }
+                    slot.set(to)
+                }
+            }
+            // The parser makes no types and symbols, so any here are shared.
+            _ => {}
         }
-        _ => to.set(from)
-    }
+    })
 }
 
-priv fn copy_of<T: std.Copy>(move x: T, tag: u32, embedded: bool) -> T needs { rt.Go } {
-    let t = inspect.type_at(tag)
-    let copy = inspect.zero(t)
-    copy_tree(copy, inspect.at<T>(rt.Ptr.new<T>(move x), t), rt.Map.make<u64, inspect.Value>(0), embedded)
-    copy.read<T>()
+/// Gives the list at an address its own elements.
+priv fn copy_list(at: u64, size: u64) needs { rt.Go } {
+    let items = rt.load<rt.Slice<u8>>(at)
+    if items.is_nil() { return }
+    let copy = rt.addr(rt.alloc(items.len.to_u64() * size))
+    rt.copy_mem(copy, items.off, items.len.to_u64() * size)
+    rt.store<rt.Slice<u8>>(at, rt.Slice<u8> { off: copy, len: items.len, cap: items.len })
 }
 
-pub fn copy_expression(x: syntax.Node) -> syntax.Node needs { rt.Go } { copy_of<syntax.Node>(x, typeid.T_syntax_Expr, false) }
+pub fn copy_expression(x: syntax.Node) -> syntax.Node needs { rt.Go } { Copier.new(false).node(x) }
 /// Keep the positions and types of the expressions too.
-pub fn copy_checked_expression(x: syntax.Node) -> syntax.Node needs { rt.Go } { copy_of<syntax.Node>(x, typeid.T_syntax_Expr, true) }
-/// Also return what the pointers in the tree became in the copy, by their address.
-pub fn copy_expression_and_map(x: syntax.Node) -> (syntax.Node, rt.Map<u64, inspect.Value>) needs { rt.Go } {
-    let t = inspect.type_at(typeid.T_syntax_Expr)
-    let copy = inspect.zero(t)
-    let copies = rt.Map.make<u64, inspect.Value>(0)
-    copy_tree(copy, inspect.at<syntax.Node>(rt.Ptr.new<syntax.Node>(x), t), copies, true)
-    (copy.read<syntax.Node>(), copies)
+pub fn copy_checked_expression(x: syntax.Node) -> syntax.Node needs { rt.Go } { Copier.new(true).node(x) }
+/// Also return what the records in the tree became, by where they were.
+pub fn copy_expression_and_map(x: syntax.Node) -> (syntax.Node, rt.Map<u32, (syntax.RecordKind, u32)>) needs { rt.Go } {
+    let copier = Copier.new(true)
+    (copier.node(x), copier.copies)
 }
-pub fn copy_lambda(x: syntax.LambdaPtr) -> syntax.LambdaPtr needs { rt.Go } { copy_of<syntax.LambdaPtr>(x, typeid.T_syntax_LambdaPtr, false) }
-pub fn copy_type(x: syntax.TypeRefPtr) -> syntax.TypeRefPtr needs { rt.Go } { copy_of<syntax.TypeRefPtr>(x, typeid.T_syntax_TypeRefPtr_2, false) }
+pub fn copy_lambda(x: syntax.LambdaPtr) -> syntax.LambdaPtr needs { rt.Go } { syntax.LambdaPtr { h: Copier.new(false).record(.Lambda, x.h) } }
+pub fn copy_type(x: syntax.TypeRefPtr) -> syntax.TypeRefPtr needs { rt.Go } { syntax.TypeRefPtr { h: Copier.new(false).record(.TypeRef, x.h) } }
 pub fn copy_type_parameters(x: rt.Slice<syntax.TypeParamPtr>) -> rt.Slice<syntax.TypeParamPtr> needs { rt.Go } {
-    copy_of<rt.Slice<syntax.TypeParamPtr>>(x, typeid.T____syntax_TypeParam, false)
+    let copier = Copier.new(false)
+    let copies = rt.Slice.make<syntax.TypeParamPtr>(0, x.len())
+    for i in 0i64..x.len() { copies = copies.push(syntax.TypeParamPtr { h: copier.record(.TypeParam, x.at(i).h) }) }
+    copies
 }
 
 /// Replace each name used as an expression that is a key of `names`.
 pub fn replace_names(root: syntax.Node, names: rt.Map<rt.Str, syntax.Node>) needs { rt.Go } {
-    replace_in(inspect.of(root.any()), names, rt.Map.make<u64, bool>(0))
+    let slot = rt.Ptr.new<syntax.Node>(root)
+    replace_in(.Loop(rt.Slot<syntax.Node> { address: rt.addr(slot.h) }), names, rt.Map.make<u32, bool>(0))
 }
 
 /// A jump points back to its target, so remember the nodes already seen.
-@overflow(wrap)
-priv fn replace_in(v: inspect.Value, names: rt.Map<rt.Str, syntax.Node>, seen: rt.Map<u64, bool>) needs { rt.Go } {
-    match v.kind() {
-        .Pointer => {
-            if v.is_nil() || seen.get(v.pointer()) { return }
-            seen.set(v.pointer(), true)
-            replace_in(v.elem(), names, seen)
+priv fn replace_in(part: syntax.Part, names: rt.Map<rt.Str, syntax.Node>, seen: rt.Map<u32, bool>) needs { rt.Go } {
+    if part is .Node(slot) && syntax.node(slot.get()) is .Ident(name) && !name.is_nil() {
+        let (x, found) = names.get2(name.Name())
+        if found {
+            slot.set(x)
+            return
         }
-        .Interface => {
-            if v.is_nil() { return }
-            let (ident, is_name) = syntax.IdentPtr.narrow(syntax.Node.of(v.boxed()))
-            if is_name && v.can_change() && v.typ == inspect.type_at(typeid.T_syntax_Expr) {
-                let (x, found) = names.get2(ident.Name())
-                if found {
-                    v.write<syntax.Node>(x)
-                    return
-                }
-            }
-            replace_in(v.elem(), names, seen)
-        }
-        .Slice => {
-            for i in 0i64..v.len() { replace_in(v.index(i), names, seen) }
-        }
-        .Struct => {
-            if !syntax.is_tree_type(v.typ) { return }
-            for i in 0i64..v.fields() { replace_in(v.field(i), names, seen) }
-        }
-        _ => {}
     }
+    part.enter(seen, { inner => replace_in_below(inner, names, seen) })
 }
+/// `replace_in` for its closure, which can't call it directly (see docs/RUNTIME.md).
+priv fn replace_in_below(part: syntax.Part, names: rt.Map<rt.Str, syntax.Node>, seen: rt.Map<u32, bool>) needs { rt.Go } { replace_in(part, names, seen) }
 
-/// Move every node of a tree to one position. A zero position stays zero
+/// Move every part of some trees to one position. A zero position stays zero
 /// because it says that the tree lacks that part, such as a visibility.
-pub fn set_positions(root: rt.Iface, pos: syntax.Pos) needs { rt.Go } {
-    set_position(inspect.of(root), pos, rt.Map.make<u64, bool>(0))
+pub fn set_positions(roots: rt.Slice<syntax.Node>, pos: syntax.Pos) needs { rt.Go } {
+    let seen = rt.Map.make<u32, bool>(0)
+    for i in 0i64..roots.len() { set_position(.Node(rt.Slot<syntax.Node> { address: roots.addr(i) }), pos, seen) }
 }
 
-@overflow(wrap)
-priv fn set_position(v: inspect.Value, pos: syntax.Pos, seen: rt.Map<u64, bool>) needs { rt.Go } {
-    match v.kind() {
-        .Pointer => {
-            if v.is_nil() || seen.get(v.pointer()) { return }
-            seen.set(v.pointer(), true)
-            set_position(v.elem(), pos, seen)
-        }
-        .Interface => {
-            if !v.is_nil() { set_position(v.elem(), pos, seen) }
-        }
-        .Slice => {
-            for i in 0i64..v.len() { set_position(v.index(i), pos, seen) }
-        }
-        .Struct => {
-            if v.typ == inspect.type_at(typeid.T_syntax_Pos) {
-                if v.can_change() && !v.is_zero() { v.write<syntax.Pos>(pos) }
-                return
-            }
-            // Parsing leaves symbols nil.
-            if !syntax.is_tree_type(v.typ) { return }
-            for i in 0i64..v.fields() { set_position(v.field(i), pos, seen) }
-        }
-        _ => {}
+priv fn set_position(part: syntax.Part, pos: syntax.Pos, seen: rt.Map<u32, bool>) needs { rt.Go } {
+    if part is .Position(slot) {
+        if !syntax.Pos.same(slot.get(), syntax.Pos {}) { slot.set(pos) }
+        return
     }
+    part.enter(seen, { inner => set_position_below(inner, pos, seen) })
 }
+/// `set_position` for its closure, which can't call it directly (see docs/RUNTIME.md).
+priv fn set_position_below(part: syntax.Part, pos: syntax.Pos, seen: rt.Map<u32, bool>) needs { rt.Go } { set_position(part, pos, seen) }

@@ -433,7 +433,9 @@ class Checker:
         for name, shape in SHAPES.items():
             files, several = sorted(FIXTURES.glob(shape.programs)), "*" in shape.programs
             if not files or not several and len(files) > 1:
-                raise ValueError(f"{shape.programs} names no program")
+                # So it is when an older compiler is recorded with the programs of its time.
+                yield name, lambda work, shape=shape: [f"{shape.programs} names no program"]
+                continue
             for path in files:
                 yield f"{name}/{path.stem}" if several else name, partial(self.shape, shape, path, shape.known or name)
 

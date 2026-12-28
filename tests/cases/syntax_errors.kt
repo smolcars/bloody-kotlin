@@ -196,57 +196,45 @@ fun g() {
 }
 // CASE: 46 interface {}
 // NAMES:
-// ONLY JETBRAINS: Main.kt:3:14: ILLEGAL_ESCAPE
 interface {}
 fun f() {
     println("\q\z")
 }
 // CASE: 47 interface {}
 // NAMES:
-// ONLY JETBRAINS: Main.kt:3:17: WRONG_SETTER_RETURN_TYPE
 interface {}
 var u: String = ""
     set(value): Any { field = value }; val x = ::class
 // CASE: 48 var v: String =
 // NAMES:
-// ONLY JETBRAINS: Main.kt:2:17: WRONG_SETTER_RETURN_TYPE
 var v: String = ""
     set(value): String { field = value }; val c: Int = "s"
 // CASE: 49 fun f() {
 // NAMES:
-// ONLY JETBRAINS: Main.kt:2:24: ILLEGAL_ESCAPE
-// ONLY JETBRAINS: Main.kt:2:26: ILLEGAL_ESCAPE
 fun f() {
     val c: Int = "s"; "\q\z"
 }
 // CASE: 50 fun f() {
 // NAMES:
-// ONLY JETBRAINS: Main.kt:3:10: ILLEGAL_ESCAPE
 fun f() {
     println("\q" +
         "\z"); val d: Int = "s"
 }
 // CASE: 51 fun f() {
 // NAMES:
-// ONLY JETBRAINS: Main.kt:2:14: ILLEGAL_ESCAPE
 fun f() {
     println("\q" + missing)
 }
 // CASE: 52 fun f() {
 // NAMES:
-// ONLY JETBRAINS: Main.kt:2:30: ILLEGAL_ESCAPE
-// ONLY JETBRAINS: Main.kt:2:6: ILLEGAL_ESCAPE
 fun f() {
     "\q"; val c: Int = "s"; "\z"
 }
 // CASE: 53 fun f(z: Int) {
 // NAMES:
-// ONLY OURS: Main.kt:2:5: SYNTAX
-// ONLY OURS: Main.kt:7:1: SYNTAX
 // ONLY JETBRAINS: Main.kt:2:15: CANNOT_INFER_PARAMETER_TYPE
 // ONLY JETBRAINS: Main.kt:2:18: CANNOT_INFER_PARAMETER_TYPE
 // ONLY JETBRAINS: Main.kt:2:18: CANNOT_INFER_PARAMETER_TYPE
-// ONLY JETBRAINS: Main.kt:2:18: EXPRESSION_EXPECTED
 // ONLY JETBRAINS: Main.kt:2:18: NO_VALUE_FOR_PARAMETER
 // ONLY JETBRAINS: Main.kt:2:23: VARIABLE_WITH_NO_TYPE_NO_INITIALIZER
 fun f(z: Int) {
@@ -257,11 +245,9 @@ fun f(z: Int) {
 fun g() {}
 // CASE: 54 fun f() {
 // NAMES:
-// ONLY OURS: Main.kt:4:1: SYNTAX
 // ONLY JETBRAINS: Main.kt:2:15: CANNOT_INFER_PARAMETER_TYPE
 // ONLY JETBRAINS: Main.kt:2:18: CANNOT_INFER_PARAMETER_TYPE
 // ONLY JETBRAINS: Main.kt:2:18: CANNOT_INFER_PARAMETER_TYPE
-// ONLY JETBRAINS: Main.kt:2:18: EXPRESSION_EXPECTED
 // ONLY JETBRAINS: Main.kt:2:18: NO_VALUE_FOR_PARAMETER
 // ONLY JETBRAINS: Main.kt:2:22: VARIABLE_WITH_NO_TYPE_NO_INITIALIZER
 fun f() {
@@ -269,14 +255,11 @@ fun f() {
 }
 // CASE: 55 fun f() {
 // NAMES:
-// ONLY JETBRAINS: Main.kt:2:29: ILLEGAL_ESCAPE
-// ONLY JETBRAINS: Main.kt:2:31: ILLEGAL_ESCAPE
 fun f() {
     val r = 1 + val x = 2; "\q\z"
 }
 // CASE: 56 class D6 { operator fun getValue(a: Any
 // NAMES:
-// ONLY JETBRAINS: Main.kt:5:9: ACCESSOR_FOR_DELEGATED_PROPERTY
 // ONLY JETBRAINS: Main.kt:6:9: ACCESSOR_FOR_DELEGATED_PROPERTY
 class D6 { operator fun getValue(a: Any?, b: Any?) = 1
  operator fun setValue(a: Any?, b: Any?, c: Int) {} }
@@ -287,22 +270,18 @@ class C6 {
 }
 // CASE: 57 var s8 = 1
 // NAMES:
-// ONLY JETBRAINS: Main.kt:2:13: WRONG_SETTER_RETURN_TYPE
 var s8 = 1
     set(v): Int { field = v }
     get) = 1
 // CASE: 58 val e1 = 1 to val  emptyList()
 // NAMES:
-// ONLY OURS: Main.kt:5:1: SYNTAX
 // ONLY JETBRAINS: Main.kt:1:12: CANNOT_INFER_PARAMETER_TYPE
 // ONLY JETBRAINS: Main.kt:1:15: CANNOT_INFER_PARAMETER_TYPE
 // ONLY JETBRAINS: Main.kt:1:15: CANNOT_INFER_PARAMETER_TYPE
-// ONLY JETBRAINS: Main.kt:1:15: EXPRESSION_EXPECTED
 // ONLY JETBRAINS: Main.kt:1:15: NO_VALUE_FOR_PARAMETER
 // ONLY JETBRAINS: Main.kt:1:20: VARIABLE_WITH_NO_TYPE_NO_INITIALIZER
 // ONLY JETBRAINS: Main.kt:3:10: CANNOT_INFER_PARAMETER_TYPE
 // ONLY JETBRAINS: Main.kt:3:10: CANNOT_INFER_PARAMETER_TYPE
-// ONLY JETBRAINS: Main.kt:3:10: EXPRESSION_EXPECTED
 // ONLY JETBRAINS: Main.kt:3:10: NO_VALUE_FOR_PARAMETER
 // ONLY JETBRAINS: Main.kt:3:15: VARIABLE_WITH_NO_TYPE_NO_INITIALIZER
 // ONLY JETBRAINS: Main.kt:3:7: CANNOT_INFER_PARAMETER_TYPE
@@ -312,12 +291,9 @@ class C { val e2 =
 }
 // CASE: 59 fun g() {
 // NAMES:
-// ONLY OURS: Main.kt:2:5: SYNTAX
-// ONLY OURS: Main.kt:5:1: SYNTAX
 // ONLY JETBRAINS: Main.kt:3:11: CANNOT_INFER_PARAMETER_TYPE
 // ONLY JETBRAINS: Main.kt:3:14: CANNOT_INFER_PARAMETER_TYPE
 // ONLY JETBRAINS: Main.kt:3:14: CANNOT_INFER_PARAMETER_TYPE
-// ONLY JETBRAINS: Main.kt:3:14: EXPRESSION_EXPECTED
 // ONLY JETBRAINS: Main.kt:3:14: NO_VALUE_FOR_PARAMETER
 // ONLY JETBRAINS: Main.kt:3:19: VARIABLE_WITH_NO_TYPE_NO_INITIALIZER
 fun g() {
@@ -326,7 +302,6 @@ fun g() {
 }
 // CASE: 60 fun main() {
 // NAMES:
-// ONLY JETBRAINS: Main.kt:2:20: EXPRESSION_EXPECTED
 // ONLY JETBRAINS: Main.kt:2:20: ILLEGAL_SELECTOR
 fun main() {
     println(String.class)

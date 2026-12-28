@@ -10,7 +10,7 @@ and evidence are in the [archived docs](https://github.com/smolcars/bloody-kotli
 | Input | Pin |
 | --- | --- |
 | [JetBrains Kotlin](https://github.com/JetBrains/kotlin) | `v2.5.0`, commit `9e595e8c8769c928d75875e38cf9daa27f10105e` |
-| Blood / test JDK | 0.0.23 / 21 |
+| Blood / test JDK | 0.0.25 / 21 |
 | [App copies](apps.tsv) | Each row gives the name, GitHub repository, commit, Gradle root and variant |
 | [kc](https://github.com/barteo/kotlin-compiler-go), the original compiler | `a7c399348f5bd04eb8757572908e6fdac9b75885` |
 | [go2blood and runtime](https://github.com/smolcars/bloody-tsc), used for the translation | `c59089960f0240dcc98a32bc10d7ecee98e83ffc` |
@@ -191,7 +191,7 @@ Known limits outside both phases:
 - Large modules take a lot of memory: DuckDuckGo's app module, 1,656 files,
   takes 9.3 GB.
 - The code still uses the translated [memory model](RUNTIME.md), shared
-  type tables and numbered callbacks. Blood 0.0.23 can't store a function
+  type tables and numbered callbacks. Blood 0.0.25 can't store a function
   that reads this heap: a stored `fn(...)` can't use `rt.Go` from around it
   or open `std.Unsafe` or `rt.C` itself, and a C export can't be one. An enum
   with a case for each callback can, as in

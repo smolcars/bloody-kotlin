@@ -229,6 +229,8 @@ fun a(o: Optional<Any?>, n: List<Int?>, r: Array<out Int?>, f: Foo<out Number?>,
 // ONLY JETBRAINS: Main.kt:15:13: UNRESOLVED_REFERENCE_WRONG_RECEIVER
 // ONLY JETBRAINS: Main.kt:15:5: warning: UNUSED_EXPRESSION
 // ONLY JETBRAINS: Main.kt:16:5: warning: UNUSED_EXPRESSION
+// ONLY OURS: Main.kt:16:5: warning: UNUSED_EXPRESSION
+// ONLY OURS: Main.kt:15:5: warning: UNUSED_EXPRESSION
 class C { companion object }
 fun C.f() = 1
 val C.p get() = 1

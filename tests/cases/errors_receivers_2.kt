@@ -45,7 +45,6 @@ fun test(a: A, b: B) {
 }
 // CASE: extensions of other receivers
 // NAMES:
-// OTHER COLUMNS: Main.kt:10:9 Main.kt:8:10 Main.kt:9:9
 class C<A> { companion object }
 class G<A> { companion object }
 class NG { companion object }

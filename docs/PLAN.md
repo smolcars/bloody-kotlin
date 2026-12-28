@@ -263,7 +263,7 @@ the declarations, describes each one to the rules and reports what they return.
 | 7 | `inherited`, `inheritedprop`, `strict_equals`, `delegationself`, `delegationgeneric` | 2,590 | yes |
 | 8 | `inlinechecks`, `inlinevisible`, `inline` | 2,611 | yes |
 | 9 | `variance`, `bounds`, `typeparams` | 1,615 | but `variance` |
-| 10 | `visibility`, which every part uses | 1,530 | |
+| 10 | `visibility`, which every part uses | 1,530 | yes |
 | 11 | `annotation`, `annotations`, `annotresolve`, `annottypeargs`, `typeannot`, `jvmannot` and smaller ones | 5,721 | |
 | 12 | `expect`, `expectmatch`, `jsig` | 3,234 | |
 | 13 | `imports`, `starimports`, `platformclass` | 1,345 | |
